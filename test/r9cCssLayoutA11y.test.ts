@@ -357,7 +357,8 @@ describe("The set-up offer in a narrow window", () => {
 
 describe("R9C WCAG AA contrast & opacity fixes across all 27 themes", () => {
 	test("contrast-destroying opacity reductions are removed on muted/syntax/interactive text", () => {
-		expect(blockOf(styleCss, /\.cmd-center-keys\s*\{/)).not.toContain("opacity");
+		expect(blockOf(styleCss, /\.cmd-center-search\s*\{/)).not.toContain("opacity");
+		expect(blockOf(styleCss, /\.title-ticket\s*\{/)).not.toContain("opacity");
 		expect(blockOf(cmLiveCss, /\.cm-md-compact-btn\s*\{/)).not.toContain("opacity");
 		expect(blockOf(cmLiveCss, /\.cm-editor \.cm-md-task-done\s*\{/)).not.toContain("opacity");
 		expect(blockOf(cmLiveCss, /\.cm-editor \.cm-md-comment-line\s*\{/)).not.toContain("opacity");
@@ -486,8 +487,28 @@ describe("R9C responsive 900x800, uiScale=1.6, print/PDF & wrapping invariants",
 	test("MenuBar, StatusBar, Lightbox, FolioHeader, GraphFind & secondary bars truncate/wrap cleanly", () => {
 		const cmdCenter = blockOf(styleCss, /\.cmd-center\s*\{/);
 		expect(cmdCenter).toContain("flex: 0 4 auto;");
-		expect(cmdCenter).toContain("width: min(260px, 24vw);");
+		expect(cmdCenter).toContain("width: min(380px, 34vw);");
 		expect(cmdCenter).toContain("min-width: 0;");
+		expect(blockOf(styleCss, /\.cmd-center-search\s*\{/)).toContain("min-width: 0;");
+		expect(blockOf(styleCss, /\.title-ticket\s*\{/)).toContain("max-width: 136px;");
+
+		const menuBarSrc = read("src/view/MenuBar.tsx");
+		expect(menuBarSrc).toContain('aria-label="Command Center"');
+		expect(menuBarSrc).toContain('class="title-nav"');
+		expect(menuBarSrc).toContain('runCommand("go-back")');
+		expect(menuBarSrc).toContain('runCommand("go-forward")');
+		// Pin / active ticket control lives inside the unified .cmd-center box rather than as a separate pill beside it.
+		const cmdCenterMarkup = /class=\{\["cmd-center"[\s\S]*?<\/div>\s*<\/div>\s*<\/Show>/.exec(menuBarSrc)?.[0] ?? "";
+		expect(cmdCenterMarkup).toContain('class="cmd-center-search"');
+		expect(cmdCenterMarkup).toContain('class={["title-ticket"');
+		expect(cmdCenterMarkup).toContain('focusedTicket() ? "pinned" : "pin"');
+
+		// Verify 27-theme WCAG AA contrast for the embedded active ticket chip hover state on --cmd-bg.
+		for (const t of allOklchThemes()) {
+			const s = t.studio;
+			expect(contrast(s.fg, s.cmdBg), `${t.name} cmd-center-search fg`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mixSrgb(s.accent, 16, s.cmdBg)), `${t.name} title-ticket.active:hover`).toBeGreaterThanOrEqual(TEXT);
+		}
 
 		const menuPop = blockOf(styleCss, /\.menubar-menus \.menu-pop\s*\{/);
 		expect(menuPop).toContain("max-width: calc(100vw - 16px);");

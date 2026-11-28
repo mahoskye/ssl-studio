@@ -575,34 +575,58 @@ export function MenuBar() {
 			<span class="spacer" />
 			<Show when={state.workspace}>
 				<div class="title-center">
-					<button
-						class="cmd-center"
-						title={`Go to file…${keysFor("quick-open") ? ` (${keysFor("quick-open")})` : ""}`}
-						aria-label={`Go to file in ${state.workspace!.name}${keysFor("quick-open") ? ` (${keysFor("quick-open")})` : ""}`}
-						onClick={() => runCommand("quick-open")}
-					>
-						<Icon name="search" />
-						<span class="cmd-center-name">{state.workspace!.name}</span>
-						<Show when={keysFor("quick-open")}>
-							<span class="cmd-center-keys">{keysFor("quick-open")}</span>
-						</Show>
-					</button>
-					<Show when={hasAnyTickets()}>
+					<div class="title-nav" role="group" aria-label="Navigation">
 						<button
 							type="button"
-							class={["title-ticket", { active: Boolean(focusedTicket()) }]}
-							title={
-								focusedTicket()
-									? `Active working ticket: ${focusedTicket()} (coordinates Docs, Agent, Git, Search & Graph). Click to switch or clear.`
-									: "Set active working ticket (coordinates Docs, Agent, Git, Search & Graph)"
-							}
-							aria-label={focusedTicket() ? `Active working ticket: ${focusedTicket()}. Switch or clear.` : "Set active working ticket."}
-							onClick={() => void pickActiveTicket()}
+							class="title-nav-btn"
+							disabled={!canGo(-1)}
+							title={`Go Back${keysFor("go-back") ? ` (${keysFor("go-back")})` : ""}`}
+							aria-label={`Go Back${keysFor("go-back") ? ` (${keysFor("go-back")})` : ""}`}
+							onClick={() => runCommand("go-back")}
 						>
-							<Icon name={focusedTicket() ? "pinned" : "checklist"} />
-							<span class="title-ticket-label">{focusedTicket() || "Ticket"}</span>
+							<Icon name="arrow-left" />
 						</button>
-					</Show>
+						<button
+							type="button"
+							class="title-nav-btn"
+							disabled={!canGo(1)}
+							title={`Go Forward${keysFor("go-forward") ? ` (${keysFor("go-forward")})` : ""}`}
+							aria-label={`Go Forward${keysFor("go-forward") ? ` (${keysFor("go-forward")})` : ""}`}
+							onClick={() => runCommand("go-forward")}
+						>
+							<Icon name="arrow-right" />
+						</button>
+					</div>
+					<div class={["cmd-center", { "has-ticket": Boolean(focusedTicket()) }]} role="group" aria-label="Command Center">
+						<button
+							type="button"
+							class="cmd-center-search"
+							title={`Search files by name…${keysFor("quick-open") ? ` (${keysFor("quick-open")})` : ""}`}
+							aria-label={`Go to file in ${state.workspace!.name}${keysFor("quick-open") ? ` (${keysFor("quick-open")})` : ""}`}
+							onClick={() => runCommand("quick-open")}
+						>
+							<Icon name="search" class="cmd-center-icon" />
+							<span class="cmd-center-name">{state.workspace!.name}</span>
+						</button>
+						<Show when={hasAnyTickets()}>
+							<button
+								type="button"
+								class={["title-ticket", { active: Boolean(focusedTicket()) }]}
+								title={
+									focusedTicket()
+										? `Active working ticket: ${focusedTicket()} (coordinates Docs, Agent, Git, Search & Graph). Click to switch or clear.`
+										: "Pin active working ticket (coordinates Docs, Agent, Git, Search & Graph)"
+								}
+								aria-label={focusedTicket() ? `Active working ticket: ${focusedTicket()}. Switch or clear.` : "Pin active working ticket."}
+								onClick={() => void pickActiveTicket()}
+							>
+								<Icon name={focusedTicket() ? "pinned" : "pin"} />
+								<Show when={focusedTicket()}>
+									<span class="title-ticket-label">{focusedTicket()}</span>
+								</Show>
+							</button>
+						</Show>
+					</div>
 				</div>
 			</Show>
 			<span class="spacer" />

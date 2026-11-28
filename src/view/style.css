@@ -252,21 +252,33 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 /* One entry is at hand, whether the pointer or the arrow keys put it there. */
 .menubar-menus .menu-item:hover { background: none; }
 .menubar-menus .menu-item:focus { background: var(--selected); }
-/* Quiet recessed Command Center launcher & Active Ticket pill (Command Center hides below 920px so menus never crowd). */
-.title-center { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); flex: 0 1 auto; min-width: 0; max-width: 100%; }
-.cmd-center { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-3); flex: 0 4 auto; width: min(260px, 24vw); height: calc(24px * var(--ui-scale)); min-width: 0; max-width: 340px; overflow: hidden; padding: 0 var(--space-5); background: var(--cmd-bg); color: var(--muted); border: 1px solid transparent; border-radius: var(--radius-md); font-size: var(--text-md); transition: background-color 120ms ease, color 120ms ease; }
-.cmd-center:hover { background: var(--hover); color: var(--strong-fg); }
+/* VS Code-style Command Center: Back/Forward navigation arrows + unified search box with embedded ticket pin. */
+.title-center { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-1); flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.title-nav { display: inline-flex; align-items: center; gap: 1px; flex: none; }
+.title-nav-btn { display: inline-flex; align-items: center; justify-content: center; width: calc(22px * var(--ui-scale)); height: calc(22px * var(--ui-scale)); padding: 0; color: var(--muted); border-radius: var(--radius-sm); transition: background-color 120ms ease, color 120ms ease; }
+.title-nav-btn:hover:not(:disabled) { background: var(--hover); color: var(--strong-fg); }
+.title-nav-btn:disabled { opacity: 0.4; cursor: default; }
+.cmd-center { display: inline-flex; align-items: center; flex: 0 4 auto; width: min(380px, 34vw); height: calc(24px * var(--ui-scale)); min-width: 0; max-width: 440px; overflow: hidden; padding: 0; background: var(--cmd-bg); color: var(--fg); border: 1px solid color-mix(in srgb, var(--input-border) 72%, var(--border)); border-radius: var(--radius-md); font-size: var(--text-md); transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease; }
+.cmd-center:hover { border-color: var(--input-border); }
+.cmd-center:focus-within { border-color: var(--accent); }
+.cmd-center-search { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); flex: 1 1 0; min-width: 0; height: 100%; padding: 0 var(--space-3); background: transparent; color: var(--fg); border-radius: 0; font-size: var(--text-md); transition: background-color 120ms ease, color 120ms ease; }
+.cmd-center-search:hover { background: var(--hover); color: var(--strong-fg); }
+.cmd-center-search:focus-visible { outline-offset: -2px; }
+.cmd-center-icon { flex: none; font-size: calc(13px * var(--ui-scale)); color: var(--muted); }
+.cmd-center-search:hover .cmd-center-icon { color: var(--strong-fg); }
 .cmd-center-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cmd-center-keys { font-size: var(--text-xs); white-space: nowrap; }
-.title-ticket { display: inline-flex; align-items: center; gap: var(--space-2); height: calc(24px * var(--ui-scale)); max-width: 150px; min-width: 0; padding: 0 var(--space-4); background: var(--cmd-bg); color: var(--muted); border: 1px solid transparent; border-radius: var(--radius-md); font-size: var(--text-md); flex: 0 1 auto; transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease; }
+.title-ticket { display: inline-flex; align-items: center; justify-content: center; gap: 3px; flex: 0 1 auto; min-width: calc(20px * var(--ui-scale)); max-width: 136px; height: calc(18px * var(--ui-scale)); margin: 0 2px; padding: 0 4px; background: transparent; color: var(--muted); border: 1px solid transparent; border-radius: var(--radius-sm); font-size: var(--text-xs); transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease; }
 .title-ticket:hover { background: var(--hover); color: var(--strong-fg); }
-.title-ticket.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--cmd-bg)); border-color: color-mix(in srgb, var(--accent) 30%, transparent); font-weight: 500; }
-.title-ticket.active:hover { background: color-mix(in srgb, var(--accent) 18%, var(--cmd-bg)); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
-.title-ticket .codicon-glyph { font-size: calc(12px * var(--ui-scale)); }
+.title-ticket:focus-visible { outline-offset: -1px; }
+.title-ticket.active { padding: 0 6px; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--cmd-bg)); border-color: color-mix(in srgb, var(--accent) 28%, transparent); font-weight: 600; }
+.title-ticket.active:hover { color: var(--strong-fg); background: color-mix(in srgb, var(--accent) 16%, var(--cmd-bg)); border-color: color-mix(in srgb, var(--accent) 44%, transparent); }
+.title-ticket .codicon-glyph { flex: none; font-size: calc(11px * var(--ui-scale)); }
 .title-ticket-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-@media (max-width: 920px) { .cmd-center { display: none; } }
-@media (max-width: 680px) { .title-ticket:not(.active) { display: none; } .title-ticket { max-width: 110px; } }
-@media (prefers-reduced-motion: reduce) { .cmd-center, .title-ticket { transition: none; } }
+@media (max-width: 1040px) { .title-nav { display: none; } }
+@media (max-width: 900px) { .cmd-center { width: auto; max-width: 240px; } }
+@media (max-width: 780px) { .cmd-center-name { display: none; } .cmd-center-search { flex: 0 0 auto; padding: 0 var(--space-2); } .title-ticket { max-width: 112px; } }
+@media (max-width: 580px) { .title-ticket:not(.active) { display: none; } .title-ticket { max-width: 92px; } }
+@media (prefers-reduced-motion: reduce) { .title-nav-btn, .cmd-center, .cmd-center-search, .title-ticket { transition: none; } }
 /* The window's parts at the bar's far end: a button each, pressed while its part is showing, and a menu for the rest. */
 .layout-controls { display: flex; align-items: center; flex: none; gap: var(--space-1); }
 .layout-controls > button, .layout-controls > .menu > button { display: inline-flex; align-items: center; justify-content: center; width: var(--target); height: var(--target); padding: 0; color: var(--muted); border-radius: var(--radius-md); }

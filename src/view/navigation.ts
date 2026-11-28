@@ -3,7 +3,7 @@
 // switches (e.g. Palette Assistant -> Agent panel -> Mouse 4 back to Palette).
 // Pure trail logic lives in src/shared/navHistory.ts; this wires keyboard,
 // menu, and application-wide Mouse 4 / Mouse 5 back/forward navigation.
-import { createEffect, createMemo, onSettled, snapshot } from "solid-js";
+import { createEffect, createMemo, createSignal, onSettled, snapshot } from "solid-js";
 import { createMiddleClickGuard, isExplicitPasteKey } from "../shared/middleClickGuard";
 import { canGoBack, canGoForward, NO_TRAIL, stepTrail, TRAIL_LENGTH, trailRenamed, trailWithout, visited, type Place, type Trail } from "../shared/navHistory";
 import { resolvePlanMode } from "../shared/viewModes";
@@ -17,6 +17,12 @@ import { activePlanTab, requestPlanPaletteTab } from "./plan/planBridge";
 import { activePath, documents, notify, openFile, pathChanges, setState, state, type PanelId } from "./state";
 
 let trail: Trail = NO_TRAIL;
+const [trailTick, setTrailTick] = createSignal(0);
+function setTrail(next: Trail) {
+	if (next === trail) return;
+	trail = next;
+	setTrailTick((n) => n + 1);
+}
 /** Steps back or forward that are under way: where they pass and land is on the trail already. */
 let stepping = 0;
 
@@ -70,7 +76,7 @@ function isGraphViewKey(view?: string): boolean {
 /** The cursor or view came to rest somewhere, by the user's hand or by a jump. */
 export function noteCursor(place: Place) {
 	if (stepping) return;
-	trail = visited(trail, place.view === undefined ? { ...place, view: viewKeyFrom(snapshot(state)) } : place);
+	setTrail(visited(trail, place.view === undefined ? { ...place, view: viewKeyFrom(snapshot(state)) } : place));
 }
 
 /** Where the window currently stands: active file + cursor + screen/right-panel context. */
@@ -120,7 +126,7 @@ export function useNavigation() {
 	// Another folder is another trail.
 	const root = createMemo(() => state.workspace?.root);
 	createEffect(root, () => {
-		trail = NO_TRAIL;
+		setTrail(NO_TRAIL);
 	});
 
 	// Record file switches, centerView switches (editors/graph/welcome), and right-panel / plan-tab switches.
@@ -139,8 +145,8 @@ export function useNavigation() {
 
 	onSettled(() => {
 		// A file or folder renamed: the places in it go with it. Files gone: so are the places in them.
-		const renamed = (rename: (path: string) => string) => void (trail = trailRenamed(trail, rename));
-		const gone = (isGone: (path: string) => boolean) => void (trail = trailWithout(trail, isGone));
+		const renamed = (rename: (path: string) => string) => void setTrail(trailRenamed(trail, rename));
+		const gone = (isGone: (path: string) => boolean) => void setTrail(trailWithout(trail, isGone));
 		pathChanges.renamed.add(renamed);
 		pathChanges.gone.add(gone);
 
@@ -217,7 +223,10 @@ export function useNavigation() {
 	});
 }
 
-export const canGo = (by: 1 | -1) => (by < 0 ? canGoBack(trail) : canGoForward(trail));
+export const canGo = (by: 1 | -1) => {
+	trailTick();
+	return by < 0 ? canGoBack(trail) : canGoForward(trail);
+};
 
 /** One place back, or forward again. A place in a file that can no longer be opened is passed over, for the one beyond it. */
 export async function goAlong(by: 1 | -1): Promise<void> {
@@ -232,7 +241,7 @@ export async function goAlong(by: 1 | -1): Promise<void> {
 		const next = stepTrail(trail, by);
 		if (!next) return notify(by < 0 ? "There is nowhere to go back to." : "There is nowhere to go forward to.");
 		stepping++;
-		trail = next.trail;
+		setTrail(next.trail);
 		let isGraphPlace = false;
 		try {
 			const parsed = parseViewKey(next.place.view);
@@ -281,6 +290,6 @@ export async function goAlong(by: 1 | -1): Promise<void> {
 		const afterActive = afterState.groups[afterState.activeGroup]?.active ?? null;
 		if (isGraphPlace || !next.place.path || afterActive === next.place.path) return;
 		// It could not be opened (and the app has said why): its places are no use, and the cursor is where it was.
-		trail = trailWithout(from, (path) => path === next.place.path);
+		setTrail(trailWithout(from, (path) => path === next.place.path));
 	}
 }
