@@ -266,44 +266,46 @@ describe("local history serialization, numeric sorting, stray file safety, and b
 		mkdirSync(ws, { recursive: true });
 		const file = join(ws, "Script.ssl");
 		const history = new History(ws, base);
+		try {
+			// 13 distinct snapshots at the exact same millisecond, requested concurrently.
+			await Promise.all(Array.from({ length: 13 }, (_, i) => history.record(file, `version-${i}`, 5000)));
+			const list = history.list(file);
+			expect(list.length).toBe(13);
+			expect(list.map((s) => s.id)).toEqual([
+				"5000-12",
+				"5000-11",
+				"5000-10",
+				"5000-9",
+				"5000-8",
+				"5000-7",
+				"5000-6",
+				"5000-5",
+				"5000-4",
+				"5000-3",
+				"5000-2",
+				"5000-1",
+				"5000-0",
+			]);
+			expect(await history.read(file, "5000-12")).toBe("version-12");
 
-		// 13 distinct snapshots at the exact same millisecond, requested concurrently.
-		await Promise.all(Array.from({ length: 13 }, (_, i) => history.record(file, `version-${i}`, 5000)));
-		const list = history.list(file);
-		expect(list.length).toBe(13);
-		expect(list.map((s) => s.id)).toEqual([
-			"5000-12",
-			"5000-11",
-			"5000-10",
-			"5000-9",
-			"5000-8",
-			"5000-7",
-			"5000-6",
-			"5000-5",
-			"5000-4",
-			"5000-3",
-			"5000-2",
-			"5000-1",
-			"5000-0",
-		]);
-		expect(await history.read(file, "5000-12")).toBe("version-12");
+			// Place stray .txt files in a legacy bucket and remove 5000-0; next seq for 5000 must be 13, not 12.
+			const { rootKey, relKey } = historyKey(ws, file);
+			const bucketDir = join(base, rootKey, relKey);
+			mkdirSync(bucketDir, { recursive: true });
+			writeFileSync(join(bucketDir, "notes.txt"), "stray");
+			writeFileSync(join(bucketDir, "bad-seq.txt"), "stray");
+			expect(await history.remove(file, "5000-0")).toBe(true);
 
-		// Place stray .txt files in a legacy bucket and remove 5000-0; next seq for 5000 must be 13, not 12.
-		const { rootKey, relKey } = historyKey(ws, file);
-		const bucketDir = join(base, rootKey, relKey);
-		mkdirSync(bucketDir, { recursive: true });
-		writeFileSync(join(bucketDir, "notes.txt"), "stray");
-		writeFileSync(join(bucketDir, "bad-seq.txt"), "stray");
-		expect(await history.remove(file, "5000-0")).toBe(true);
-
-		await history.record(file, "version-13", 5000);
-		const after = history.list(file);
-		expect(after[0]?.id).toBe("5000-13");
-		expect(after.some((s) => s.id === "notes" || s.id === "bad-seq")).toBe(false);
-		expect(await history.read(file, "5000-12")).toBe("version-12");
-		expect(await history.read(file, "5000-13")).toBe("version-13");
-		expect(readdirSync(bucketDir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
-		history.close();
+			await history.record(file, "version-13", 5000);
+			const after = history.list(file);
+			expect(after[0]?.id).toBe("5000-13");
+			expect(after.some((s) => s.id === "notes" || s.id === "bad-seq")).toBe(false);
+			expect(await history.read(file, "5000-12")).toBe("version-12");
+			expect(await history.read(file, "5000-13")).toBe("version-13");
+			expect(readdirSync(bucketDir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+		} finally {
+			history.close();
+		}
 	});
 
 	test("skips snapshots exceeding MAX_SNAPSHOT_BYTES (2 MB)", async () => {
@@ -312,18 +314,21 @@ describe("local history serialization, numeric sorting, stray file safety, and b
 		mkdirSync(ws, { recursive: true });
 		const file = join(ws, "Big.ssl");
 		const history = new History(ws, base);
+		try {
+			const over = "a".repeat(MAX_SNAPSHOT_BYTES + 1);
+			await history.record(file, over, 1000);
+			expect(history.list(file)).toEqual([]);
 
-		const over = "a".repeat(MAX_SNAPSHOT_BYTES + 1);
-		await history.record(file, over, 1000);
-		expect(history.list(file)).toEqual([]);
+			// Multi-byte UTF-8 under 2M characters but over 2 MB bytes must also be skipped.
+			const overUtf8 = "é".repeat(Math.floor(MAX_SNAPSHOT_BYTES / 2) + 1);
+			await history.record(file, overUtf8, 2000);
+			expect(history.list(file)).toEqual([]);
 
-		// Multi-byte UTF-8 under 2M characters but over 2 MB bytes must also be skipped.
-		const overUtf8 = "é".repeat(Math.floor(MAX_SNAPSHOT_BYTES / 2) + 1);
-		await history.record(file, overUtf8, 2000);
-		expect(history.list(file)).toEqual([]);
-
-		await history.record(file, "small", 3000);
-		expect(history.list(file).length).toBe(1);
+			await history.record(file, "small", 3000);
+			expect(history.list(file).length).toBe(1);
+		} finally {
+			history.close();
+		}
 	});
 
 	test("historyKey normalizes separators, relative segments, and case when caseInsensitive", () => {

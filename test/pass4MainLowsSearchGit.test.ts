@@ -432,32 +432,40 @@ describe("4. local history: the copy made before a step that cannot be taken bac
 	test("a save's snapshot has a largest size; the copy before a discard or a replace has none", async () => {
 		const root = fresh("keep-large");
 		const history = new History(root, fresh("keep-large-history"));
-		const file = join(root, "data.sql");
-		const text = largeText();
-		expect(Buffer.byteLength(text, "utf8")).toBeGreaterThan(MAX_SNAPSHOT_BYTES);
-		// As a save: passed over, and said to be.
-		expect(await history.record(file, text)).toBe(false);
-		expect(history.list(file)).toEqual([]);
-		// As the copy of a file that is about to go: kept, whole.
-		await history.keep(file, text, 1000);
-		const list = history.list(file);
-		expect(list.length).toBe(1);
-		expect(list[0]!.size).toBe(Buffer.byteLength(text, "utf8"));
-		expect(await history.read(file, list[0]!.id)).toBe(text);
+		try {
+			const file = join(root, "data.sql");
+			const text = largeText();
+			expect(Buffer.byteLength(text, "utf8")).toBeGreaterThan(MAX_SNAPSHOT_BYTES);
+			// As a save: passed over, and said to be.
+			expect(await history.record(file, text)).toBe(false);
+			expect(history.list(file)).toEqual([]);
+			// As the copy of a file that is about to go: kept, whole.
+			await history.keep(file, text, 1000);
+			const list = history.list(file);
+			expect(list.length).toBe(1);
+			expect(list[0]!.size).toBe(Buffer.byteLength(text, "utf8"));
+			expect(await history.read(file, list[0]!.id)).toBe(text);
+		} finally {
+			history.close();
+		}
 	});
 
 	test("a text that is the newest snapshot already is not written twice, and a small one is kept as any snapshot is", async () => {
 		const root = fresh("keep-same");
 		const history = new History(root, fresh("keep-same-history"));
-		const file = join(root, "a.ssl");
-		await history.keep(file, ":RETURN 1;\n", 1000);
-		await history.keep(file, ":RETURN 1;\n", 2000);
-		expect(history.list(file).length).toBe(1);
-		await history.keep(file, ":RETURN 2;\n", 3000);
-		expect(history.list(file).map((snap) => snap.time)).toEqual([3000, 1000]);
-		// A save after it still says whether it wrote a snapshot.
-		expect(await history.record(file, ":RETURN 2;\n", 4000)).toBe(false);
-		expect(await history.record(file, ":RETURN 3;\n", 5000)).toBe(true);
+		try {
+			const file = join(root, "a.ssl");
+			await history.keep(file, ":RETURN 1;\n", 1000);
+			await history.keep(file, ":RETURN 1;\n", 2000);
+			expect(history.list(file).length).toBe(1);
+			await history.keep(file, ":RETURN 2;\n", 3000);
+			expect(history.list(file).map((snap) => snap.time)).toEqual([3000, 1000]);
+			// A save after it still says whether it wrote a snapshot.
+			expect(await history.record(file, ":RETURN 2;\n", 4000)).toBe(false);
+			expect(await history.record(file, ":RETURN 3;\n", 5000)).toBe(true);
+		} finally {
+			history.close();
+		}
 	});
 
 	test("a copy that cannot be written is a failure, not a copy passed over", async () => {
@@ -466,24 +474,32 @@ describe("4. local history: the copy made before a step that cannot be taken bac
 		const inTheWay = join(fresh("keep-fails-history"), "history");
 		writeFileSync(inTheWay, "in the way\n");
 		const history = new History(root, inTheWay);
-		let failed: unknown;
-		await history.keep(join(root, "a.ssl"), ":RETURN 1;\n").catch((e) => (failed = e));
-		expect(failed).toBeInstanceOf(Error);
-		expect(copyNotKept("data.sql", "ENOSPC: no space left on device, write")).toBe("no copy of data.sql could be kept in local history (ENOSPC: no space left on device, write): the file is left as it is");
+		try {
+			let failed: unknown;
+			await history.keep(join(root, "a.ssl"), ":RETURN 1;\n").catch((e) => (failed = e));
+			expect(failed).toBeInstanceOf(Error);
+			expect(copyNotKept("data.sql", "ENOSPC: no space left on device, write")).toBe("no copy of data.sql could be kept in local history (ENOSPC: no space left on device, write): the file is left as it is");
+		} finally {
+			history.close();
+		}
 	});
 
 	test("of the copies over a snapshot's size the last five are kept; the snapshots of saves are not counted among them", async () => {
 		const root = fresh("keep-few");
 		const history = new History(root, fresh("keep-few-history"));
-		const file = join(root, "data.sql");
-		await history.record(file, "-- small, first\n", 1);
-		for (let n = 1; n <= 7; n++) await history.keep(file, largeText(`-- copy ${n}\n`), 10 * n);
-		await history.record(file, "-- small, last\n", 100);
-		const list = history.list(file);
-		const large = list.filter((snap) => snap.size > MAX_SNAPSHOT_BYTES);
-		expect(large.map((snap) => snap.time)).toEqual([70, 60, 50, 40, 30]);
-		expect(await history.read(file, large[0]!.id)).toStartWith("-- copy 7\n");
-		expect(list.filter((snap) => snap.size <= MAX_SNAPSHOT_BYTES).map((snap) => snap.time)).toEqual([100, 1]);
+		try {
+			const file = join(root, "data.sql");
+			await history.record(file, "-- small, first\n", 1);
+			for (let n = 1; n <= 7; n++) await history.keep(file, largeText(`-- copy ${n}\n`), 10 * n);
+			await history.record(file, "-- small, last\n", 100);
+			const list = history.list(file);
+			const large = list.filter((snap) => snap.size > MAX_SNAPSHOT_BYTES);
+			expect(large.map((snap) => snap.time)).toEqual([70, 60, 50, 40, 30]);
+			expect(await history.read(file, large[0]!.id)).toStartWith("-- copy 7\n");
+			expect(list.filter((snap) => snap.size <= MAX_SNAPSHOT_BYTES).map((snap) => snap.time)).toEqual([100, 1]);
+		} finally {
+			history.close();
+		}
 	});
 
 	test("a replace in an open file is not made where its copy was not (source only: the panel needs a DOM to run)", () => {

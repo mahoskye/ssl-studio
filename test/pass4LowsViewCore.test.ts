@@ -634,6 +634,9 @@ describe("L6: local history that is not kept is said in the app", () => {
 					expect(sent("notice").length).toBe(1);
 
 					// And it fails again: that is news, and is said again.
+					// Reopen the same folder first so SQLite releases its Windows file lock before replacing the history directory
+					// (openFolder leaves `historyFailed` untouched, so this still verifies recovery cleared it above).
+					await backend.api.openFolder(root);
 					inTheWay();
 					await backend.api.write(file, ":RETURN 6;\n");
 					expect(readFileSync(file, "utf8")).toBe(":RETURN 6;\n");
