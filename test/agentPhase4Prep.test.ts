@@ -5,7 +5,7 @@ import { isFenceClose, matchFenceOpen, scanFencedBlocks, stripFencedBlocks, uncl
 import { isAllowedContextPath } from "../src/shared/paths";
 import type { DocFile } from "../src/shared/protocol";
 import { cut, MAX_WORK_PROMPT_CHARS, ticketsForFile, workFor, workLabel, workText } from "../src/shared/workContext";
-import { applySimpleUnifiedDiff, composeQuestion, createContextAccumulator, extractFencedBlocks } from "../src/view/agent/logic";
+import { applySimpleUnifiedDiff, composeQuestion, createContextAccumulator, extractFencedBlocks, Turns } from "../src/view/agent/logic";
 import { isAllowedContextPath as assistIsAllowed, parseQuestions, parseSpec } from "../src/view/plan/assist";
 
 const readSrc = (rel: string) => readFileSync(resolve(import.meta.dir, "..", rel), "utf8");
@@ -244,7 +244,7 @@ describe("Phase 4 — panel, tidy & rich handoff wiring invariants", () => {
 		expect(paletteSrc).toContain("stepDriftItems");
 	});
 
-	test("adversarial review regressions: CommonMark tab fences, diff EOF/overlap guards, and workspace/plan invariants", () => {
+	test("adversarial review regressions: CommonMark tab fences, diff EOF/overlap guards, and workspace/plan invariants", async () => {
 		// CommonMark §4.5: tab indentation (>=4 cols) is an indented code block, not a fenced code block.
 		expect(matchFenceOpen("\t```ssl")).toBeNull();
 		expect(isFenceClose("\t```", { ch: "`", len: 3 })).toBe(false);
@@ -336,15 +336,46 @@ describe("Phase 4 — panel, tidy & rich handoff wiring invariants", () => {
 		expect(stateSrc).toContain("const myInfoSeq = ++infoRefreshSeq;\n\tconst info = await backend.info();");
 		const jsonEdSrc = readSrc("src/view/settings/SettingsJsonEditor.tsx");
 		expect(jsonEdSrc).toContain("const savedScope = props.scope;");
-		expect(jsonEdSrc).toContain("await props.onSaved(savedScope);");
+		expect(jsonEdSrc).toContain("await props.onSaved(savedScope, prevEffectiveModel);");
+		expect(jsonEdSrc).toContain("if (preserveDraftAfterEditSeq === undefined || editSeq === preserveDraftAfterEditSeq)");
 		const settingsSrc = readSrc("src/view/Settings.tsx");
 		expect(settingsSrc).toContain("if (layers().user.lspPath !== prevLsp) await restartLsp();");
-		expect(settingsSrc).toContain("if (layers().user.agentModel !== prevModel) resetChatSession();");
+		expect(settingsSrc).toContain("resetChatSession();");
+		expect(settingsSrc.indexOf("resetChatSession();")).toBeLessThan(settingsSrc.indexOf("if (layers().user.lspPath !== prevLsp) await restartLsp();"));
 		expect(storeSrc.indexOf("if (!turnMatches) return;")).toBeLessThan(storeSrc.indexOf("turns.event(type, d);"));
 		expect(storeSrc).toContain('if (channel === "automation") log(message, "agent", "info");');
+		expect(storeSrc).toContain("export const currentModel = () => {\n\tconst configured = state.settings.agentModel;");
+		expect(storeSrc).toContain("export const currentModelNow = () => {");
+		expect(storeSrc).toContain("turns.rebind(prevSid, eventSid);");
+		expect(stateSrc).toContain("resetChatSession(false);");
+		expect(agentSrc).toContain("releasePreparing?.();\n\tconst reply = await ask(");
+		expect(bunAgentSrc).toContain("waiter.abort?.abort();\n\t\t\t\t\twaiter.resolve(\"failed\");");
 		const planRunSrc = readSrc("src/view/plan/run.ts");
 		expect(planRunSrc).toContain("const saved = await save(key, { format: false });\n\t\t\t\t\tif (!active()) return;");
+		expect(planRunSrc).toContain("await backend.write(file, final);\n\t\t\t\t\t} catch (err) {\n\t\t\t\t\t\tif (!active()) return;");
 		const tidySrc = readSrc("src/view/agent/tidy.ts");
 		expect(tidySrc).toContain("const saved = await save(key, { format: false });\n\t\t\t\tif (stillActive && !stillActive()) return;");
+		expect(tidySrc).toContain("await backend.write(noteFile, content);\n\t} catch (err) {\n\t\tif (stillActive && !stillActive()) return;");
+
+		// Round 5 behavioral test: Turns.rebind() switches live tracking from stale pre-bound session to backend fallback session.
+		const interrupted: string[] = [];
+		const turns = new Turns(async (sid) => {
+			interrupted.push(sid);
+		});
+		turns.begin("ses_stale");
+		turns.rebind("ses_stale", "ses_fresh");
+		const stopRes = await turns.stop();
+		expect(stopRes).toBe("stopped");
+		expect(interrupted).toEqual(["ses_fresh"]);
+		turns.end();
+
+		// Stop pressed BEFORE fallback session arrives immediately interrupts the fallback session on rebind.
+		interrupted.length = 0;
+		turns.begin("ses_stale2");
+		await turns.stop();
+		expect(interrupted).toEqual(["ses_stale2"]);
+		turns.rebind("ses_stale2", "ses_fresh2");
+		expect(interrupted).toEqual(["ses_stale2", "ses_fresh2"]);
+		turns.end();
 	});
 });

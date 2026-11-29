@@ -13,7 +13,7 @@ import { review, openReview, type Check } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import { parseCustomAgentDocument, parsePromptFileDocument, parseSkillDocument, type AgentCustomizationsSnapshot } from "../../shared/agentCustomizations";
 import { activeDoc, activePath, applyText, canonical, documents, notify, openFile, save, scriptsCameTo, setState, state } from "../state";
-import { agent, ask, chatSessionEpoch, chooseModel, clearEntries, clearSavedThreads, currentModel, deleteThread, interrupt, isSessionBreak, pinThread, resume, safely, setAgent, start, startNewThread, stop, switchThread, syncWorkspaceThreads, type Entry } from "./store";
+import { agent, ask, chatSessionEpoch, chooseModel, clearEntries, clearSavedThreads, currentModel, currentModelNow, deleteThread, interrupt, isSessionBreak, pinThread, resume, safely, setAgent, start, startNewThread, stop, switchThread, syncWorkspaceThreads, type Entry } from "./store";
 import {
 	applySimpleUnifiedDiff,
 	composeQuestion,
@@ -131,6 +131,7 @@ const [sentTick, setSentTick] = createSignal(0);
 /** Synchronous preparing lock held across async context assembly before `ask()` sets `agent.busy`. */
 const [preparing, setPreparing] = createSignal(false);
 let preparingLock = false;
+let preparingEpoch = 0;
 
 const CODE_FILE_RE = /\.(ssl|srvscr|ds|sql|ddl|pks|pkb|xfd|xml|js|ts|css|html)$/i;
 
@@ -148,6 +149,9 @@ function ensureAgentWorkspace(): boolean {
 	const curRoot = rawRoot ? canonical(rawRoot) : null;
 	if (curRoot === lastWorkspaceRoot) return false;
 	lastWorkspaceRoot = curRoot;
+	preparingEpoch++;
+	preparingLock = false;
+	setPreparing(false);
 	setPendingDraft((cur) => (cur && cur.originRoot !== (rawRoot ?? "") ? null : cur));
 	setActiveReplyIndex(undefined);
 	setDraft("");
@@ -600,6 +604,7 @@ async function runAskAbout(
 	includeSelection: boolean,
 	includeWork = false,
 	extra?: { ticket?: string; workOptions?: WorkTextOptions },
+	releasePreparing?: () => void,
 ) {
 	ensureAgentWorkspace();
 	const curState = snapshot(state);
@@ -646,7 +651,7 @@ async function runAskAbout(
 	// The conversation's session was ended while the context was being read (another model was picked, New, opencode
 	// stopped). What was prepared is what that session had not seen yet, and asking with its id would carry on the
 	// session that was just ended, on the model just changed away from: prepared again for the conversation as it is.
-	if (chatSessionEpoch() !== chatEpoch) return runAskAbout(question, includeSelection, includeWork, extra);
+	if (chatSessionEpoch() !== chatEpoch) return runAskAbout(question, includeSelection, includeWork, extra, releasePreparing);
 	if (snapshot(agent).busy) {
 		notify("The agent is still working on the last request.");
 		return false;
@@ -654,6 +659,9 @@ async function runAskAbout(
 	const text = composeQuestion(question, context && { ...context, file }, prepared.text || undefined);
 	const withWhat = [context ? `${file} ${context.label}` : "", ...prepared.labels].filter(Boolean).join("; ");
 	const isCatalogPrompt = /INDEX\.md|Update catalogs/i.test(question);
+	// Hand off synchronously to `ask()`, which sets `agent.busy = true` before its first await,
+	// so switching workspaces mid-turn cannot leave the new workspace stuck on "Preparing context…".
+	releasePreparing?.();
 	const reply = await ask(text, {
 		title: "SSL Studio chat",
 		keep: true,
@@ -697,13 +705,18 @@ export async function askAbout(
 		notify("The agent is still working on the last request.");
 		return false;
 	}
+	const myPrepEpoch = ++preparingEpoch;
+	const releasePreparing = () => {
+		if (preparingEpoch !== myPrepEpoch) return;
+		preparingLock = false;
+		setPreparing(false);
+	};
 	preparingLock = true;
 	setPreparing(true);
 	try {
-		return await runAskAbout(question, includeSelection, includeWork, extra);
+		return await runAskAbout(question, includeSelection, includeWork, extra, releasePreparing);
 	} finally {
-		preparingLock = false;
-		setPreparing(false);
+		releasePreparing();
 	}
 }
 
@@ -1723,7 +1736,7 @@ export function AgentPanel() {
 	const pickModel = async (select: HTMLSelectElement) => {
 		const saved = await safely("The model was not changed", () => chooseModel(select.value));
 		// Declined, or not saved: the list goes back to the model still in use.
-		if (!saved) select.value = currentModel();
+		if (!saved) select.value = currentModelNow();
 	};
 	const newConversation = () => {
 		const hadEntries = agent.entries.length > 0;

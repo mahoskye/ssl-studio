@@ -44,6 +44,15 @@ export class Turns {
 		this.wanted = false;
 	}
 
+	/** Replaces a stale pre-bound session ID when the backend falls back to creating a fresh session for the active turn. */
+	rebind(fromSessionID: string | null | undefined, toSessionID: string) {
+		if (!toSessionID || !this.asking) return;
+		if (fromSessionID && fromSessionID !== toSessionID) this.live.delete(fromSessionID);
+		const fresh = !this.live.has(toSessionID);
+		this.live.add(toSessionID);
+		if (this.wanted && fresh) void this.interrupt(toSessionID).catch(() => {});
+	}
+
 	/** One of the adapter's events (src/bun/agent.ts sends them for the IDE's own sessions only). */
 	event(type: string, data: { sessionID?: string } | null | undefined) {
 		const sessionID = data?.sessionID;

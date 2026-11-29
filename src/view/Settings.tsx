@@ -34,7 +34,7 @@ import {
 	type SettingsCategoryId,
 	type SettingsLayers,
 } from "../shared/settingsSchema";
-import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show, snapshot, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
 	EDITOR_COMMANDS,
@@ -905,14 +905,18 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 				fallback={
 					<SettingsJsonEditor
 						scope={activeScope()}
-						onSaved={async (savedScope) => {
+						onSaved={async (savedScope, prevEffectiveModel) => {
 							const prevLsp = layers().user.lspPath;
-							const prevModel = layers().user.agentModel;
+							const prevUserModel = layers().user.agentModel;
 							await refreshLayers();
 							if (savedScope === "user") {
+								const nextUserModel = layers().user.agentModel;
+								const nextEffectiveModel = snapshot(state).settings.agentModel;
+								if (nextUserModel !== prevUserModel || nextEffectiveModel !== prevEffectiveModel) {
+									resetChatSession();
+								}
 								if (layers().user.lspPath !== prevLsp) await restartLsp();
 								else await refreshInfo();
-								if (layers().user.agentModel !== prevModel) resetChatSession();
 							}
 						}}
 						onSwitchToUi={() => setJsonMode(false)}

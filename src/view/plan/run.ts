@@ -4,7 +4,7 @@
 // needs arrives in the prompt, and what it returns is applied after you agree.
 import { createStore, snapshot, untrack } from "solid-js";
 import { backend, fileExists } from "../backend";
-import { ask, agent, currentModel, interrupt, start } from "../agent/store";
+import { ask, agent, currentModelNow, interrupt, start } from "../agent/store";
 import { openReview, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { session } from "../lsp/session";
@@ -339,7 +339,7 @@ export function stopAssist(path: string) {
 export async function askAgent(path: string, stage: string, text: string, skills: string[], toolLimit?: number): Promise<string | null> {
 	const epoch = assistEpoch;
 	if (stopped.has(path)) throw new Stopped();
-	update(path, { progress: `${stage}: waiting for ${currentModel() || "the agent"}…` });
+	update(path, { progress: `${stage}: waiting for ${currentModelNow() || "the agent"}…` });
 	const reply = await ask(text, { title: `${stage}: ${rel(path)}`, skills, show: `${stage}: ${rel(path)}`, toolLimit, channel: "automation" });
 	if (epoch !== assistEpoch) throw new Stopped();
 	if (!reply) {
@@ -550,7 +550,12 @@ export function writeSpec(path: string) {
 				} else {
 					await backend.historyKeep(file).catch(() => {});
 					if (!active()) return;
-					await backend.write(file, final);
+					try {
+						await backend.write(file, final);
+					} catch (err) {
+						if (!active()) return;
+						throw err;
+					}
 				}
 				if (!active()) return;
 				setState((s) => {

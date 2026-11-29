@@ -16,7 +16,7 @@ import { session } from "./lsp/session";
 import { changedRanges, FORMAT_WHOLE_UP_TO, minimalReplace } from "./lsp/edits";
 import { ask, choose } from "./dialogs";
 import { closeComparison, closeReview, openReview } from "./editor/Review";
-import { flushCurrentThread, syncWorkspaceThreads } from "./agent/store";
+import { flushCurrentThread, resetChatSession, syncWorkspaceThreads } from "./agent/store";
 import { resetTidy } from "./agent/tidy";
 import { resetBuildRuns } from "./plan/buildRun";
 import { resetAssists } from "./plan/run";
@@ -623,6 +623,7 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 			if (seq !== openSeq) return;
 			if (back) {
 				session.setRoot(prevRoot);
+				resetChatSession(false);
 				void restartLsp();
 				const names = editedMeanwhile.length === 1 ? displayName(editedMeanwhile[0]!) : `${editedMeanwhile.length} files`;
 				notify(`${baseName(workspace.root)} was not opened: ${names} changed while it was being opened, and the changes could not be kept. Save or discard them, then open the folder again.`, "error");
@@ -637,6 +638,10 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	closeReview();
 	resetTidy();
 	syncWorkspaceThreads(canonical(workspace.root));
+	if (prevRoot && canonical(workspace.root) === canonical(prevRoot)) {
+		// Re-opening the same folder still clears backend agent sessions via `workspaceChanged(false)`.
+		resetChatSession(false);
+	}
 	settingsAsked++;
 	settingFailed = false;
 	setTabsReadyFlag(false);

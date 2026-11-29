@@ -258,10 +258,10 @@ function dropChatSession(s: { chatSession: string | null; entries: Entry[] }, cl
 	if (sessionBreakDue(s.entries)) s.entries = [...s.entries, { id: nextEntry++, role: "note", text: SESSION_BREAK }];
 }
 
-/** Ends the active chat session so the next turn starts fresh (e.g., after changing `agentModel` in Settings). */
-export function resetChatSession() {
+/** Ends the active chat session so the next turn starts fresh (e.g., after changing `agentModel` in Settings or reopening a workspace). */
+export function resetChatSession(closeRemote = true) {
 	setAgent((s) => {
-		dropChatSession(s);
+		dropChatSession(s, closeRemote);
 	});
 }
 
@@ -439,7 +439,7 @@ export function persistCurrentThread(): Promise<void> {
 	const id = cur.activeThreadId ?? `thr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 	const existing = cur.threads.find((t) => t.id === id);
 	const ticket = deriveThreadTicket(cur.entries);
-	const model = currentModel() || existing?.model;
+	const model = currentModelNow() || existing?.model;
 	const saved: SavedThread = {
 		id,
 		title: deriveThreadTitle(cur.entries),
@@ -737,9 +737,14 @@ on("agent", ({ type, data }) => {
 	const turnMatches = activeTurn !== null && activeTurn.epoch === turnEpoch && activeTurn.workspaceKey === activeWorkspaceKey;
 	if (!turnMatches) return;
 	const eventSid = typeof d?.sessionID === "string" && d.sessionID ? d.sessionID : "";
-	if (type === "session" && eventSid && activeTurn && !activeTurn.sessionID) {
-		activeTurn.sessionID = eventSid;
-		turns.event(type, d);
+	if (type === "session" && eventSid && activeTurn) {
+		const prevSid = activeTurn.sessionID;
+		if (!prevSid || prevSid !== eventSid) {
+			activeTurn.sessionID = eventSid;
+			turns.rebind(prevSid, eventSid);
+		} else {
+			turns.event(type, d);
+		}
 		return;
 	}
 	// Drop late deltas/events belonging to a previous session once the active turn is bound to a sessionID.
@@ -858,7 +863,17 @@ export async function stop() {
 	});
 }
 
+/** Reactive current model ref for Solid 2.0 JSX/memos (subscribes to `state.settings.agentModel` and `agent.models`). */
 export const currentModel = () => {
+	const configured = state.settings.agentModel;
+	if (configured) return configured;
+	const list = agent.models;
+	const local = list.find((m) => m.local && m.tools) ?? list.find((m) => m.local);
+	return local ? `${local.providerID}/${local.id}` : "";
+};
+
+/** Imperative snapshot of the current model ref for event handlers and async flows. */
+export const currentModelNow = () => {
 	const configured = snapshot(state).settings.agentModel;
 	if (configured) return configured;
 	const list = snapshot(agent).models;

@@ -3,7 +3,7 @@
 // reviewed like anything else it writes. Nothing here runs SSL, and the review says so.
 import { snapshot } from "solid-js";
 import { backend, fileExists } from "../backend";
-import { agent, currentModel, start } from "../agent/store";
+import { agent, currentModelNow, start } from "../agent/store";
 import { fenced, pickPrimarySslBlock } from "../agent/tidy";
 import { openReview, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
@@ -120,7 +120,7 @@ export function writeTests(path: string) {
 		const unresolved = [...new Set(reading.edges.filter((e) => !e.resolved).map((e) => e.target))];
 		// A model opencode does not list was called a local one here (`?? true`). What is not known to be local is not
 		// called local (`modelIsLocal`); with no model chosen opencode takes a local one, or refuses the turn.
-		const model = currentModel();
+		const model = currentModelNow();
 		const local = !model || modelIsLocal(snapshot(agent).models, model, snapshot(state).settings.agentOwnModels);
 		const checks: Check[] = [
 			{ label: "A test for every path", ok: !missing.length, detail: missing.length ? `nothing for ${missing.map((n) => `Path ${n}`).join(", ")}` : `${paths.length} ${paths.length === 1 ? "path" : "paths"}` },

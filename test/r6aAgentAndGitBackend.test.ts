@@ -701,6 +701,163 @@ describe("Agent backend security, SSE parser, lifecycle, and 200+ message sessio
 		expect(promptCount).toBe(3);
 	});
 
+	test("Agent.ask locks across skills wait, aborts beforeMessages without posting /prompt on SSE drop, and fails fast on terminal SSE loss", async () => {
+		const ws = join(rootTmp, "agent-r5-lifecycle-ws");
+		mkdirSync(ws, { recursive: true });
+		const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
+		const enc = new TextEncoder();
+		let promptCalls = 0;
+		let eventStatus = 200;
+
+		let holdSkills = false;
+		let skillHitResolve!: () => void;
+		let skillHit = new Promise<void>((r) => {
+			skillHitResolve = r;
+		});
+		let releaseSkills!: () => void;
+		let skillGate = new Promise<void>((r) => {
+			releaseSkills = r;
+		});
+
+		let holdBeforeMsg = false;
+		let beforeMsgHitResolve!: () => void;
+		const beforeMsgHit = new Promise<void>((r) => {
+			beforeMsgHitResolve = r;
+		});
+		let releaseBeforeMsg!: () => void;
+		const beforeMsgGate = new Promise<void>((r) => {
+			releaseBeforeMsg = r;
+		});
+
+		const srv = trackServer(
+			Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				idleTimeout: 0,
+				async fetch(req) {
+					const url = new URL(req.url);
+					const path = url.pathname;
+					if (path === "/api/info") return Response.json({ data: { version: "2.3.2" } });
+					if (path === "/api/model") {
+						return Response.json({
+							data: [{ providerID: "ollama", modelID: "qwen3:14b", name: "Qwen3", capabilities: { tools: true }, variants: [] }],
+						});
+					}
+					if (path === "/api/skill") {
+						if (holdSkills) {
+							holdSkills = false;
+							skillHitResolve();
+							await skillGate;
+						}
+						return Response.json({ data: [{ id: "ssl-style", name: "SSL Style" }] });
+					}
+					if (path === "/api/event") {
+						if (eventStatus !== 200) return new Response("unauthorized", { status: eventStatus });
+						return new Response(
+							new ReadableStream<Uint8Array>({
+								start(ctrl) {
+									streams.add(ctrl);
+									ctrl.enqueue(enc.encode('data: {"type":"server.connected","data":{}}\n\n'));
+								},
+								cancel(ctrl) {
+									streams.delete(ctrl as any);
+								},
+							}),
+							{ headers: { "content-type": "text/event-stream" } },
+						);
+					}
+					if (path === "/api/session" && req.method === "POST") {
+						return Response.json({ data: { id: "ses_r5" } });
+					}
+					if (path === "/api/session/ses_r5/message") {
+						if (holdBeforeMsg) {
+							holdBeforeMsg = false;
+							beforeMsgHitResolve();
+							await beforeMsgGate;
+						}
+						return Response.json({ data: [] });
+					}
+					if (path === "/api/session/ses_r5/prompt") {
+						promptCalls++;
+						setTimeout(() => {
+							for (const s of streams) {
+								s.enqueue(enc.encode(`data: ${JSON.stringify({ type: "session.execution.succeeded", data: { sessionID: "ses_r5" } })}\n\n`));
+							}
+						}, 10);
+						return Response.json({ data: { id: `inb_${promptCalls}` } });
+					}
+					return new Response("not found", { status: 404 });
+				},
+			}),
+		);
+
+		const agent = trackAgent(new Agent(() => {}, () => ws));
+		agent.configure({ serverUrl: `http://127.0.0.1:${srv.port}`, reconnectDelayMs: 20 });
+
+		// Turn 1 creates kept session.
+		const r1 = await agent.ask({ text: "init", keep: true });
+		expect(r1.outcome).toBe("succeeded");
+		expect(promptCalls).toBe(1);
+
+		// 1. Concurrent ask on same kept session while skills() is pending MUST be rejected immediately.
+		holdSkills = true;
+		const tSkills = agent.ask({ text: "with-skill", sessionID: r1.sessionID, skills: ["ssl-style"], keep: true });
+		await skillHit;
+		await expect(agent.ask({ text: "overtake", sessionID: r1.sessionID, keep: true })).rejects.toThrow(/already in progress/i);
+		releaseSkills();
+		expect((await tSkills).outcome).toBe("succeeded");
+		expect(promptCalls).toBe(2);
+
+		// 2. SSE drop during GET /message aborts beforeMessages, does NOT post /prompt, and returns failed immediately.
+		holdBeforeMsg = true;
+		const tDrop = agent.ask({ text: "drop-before-prompt", sessionID: r1.sessionID, keep: true, timeoutMs: 5000 });
+		await beforeMsgHit;
+		eventStatus = 401; // Make subsequent reconnect terminal (status -> failed).
+		for (const s of [...streams]) {
+			try {
+				s.close();
+			} catch {
+				// already closed
+			}
+		}
+		streams.clear();
+		const dropped = await tDrop;
+		releaseBeforeMsg();
+		expect(dropped.outcome).toBe("failed");
+		expect(dropped.error).toMatch(/Lost opencode's event stream/i);
+		expect(promptCalls).toBe(2); // POST /prompt was never called!
+
+		// 3. Terminal SSE failure during pre-waiter skills() await fails fast instead of hanging for turnTimeout.
+		eventStatus = 200;
+		const agent2 = trackAgent(new Agent(() => {}, () => ws));
+		agent2.configure({ serverUrl: `http://127.0.0.1:${srv.port}`, reconnectDelayMs: 20 });
+		const init2 = await agent2.ask({ text: "init2", keep: true });
+		expect(init2.outcome).toBe("succeeded");
+
+		skillHit = new Promise<void>((r) => {
+			skillHitResolve = r;
+		});
+		skillGate = new Promise<void>((r) => {
+			releaseSkills = r;
+		});
+		holdSkills = true;
+		const tFailPre = agent2.ask({ text: "pre-waiter-sse-loss", sessionID: init2.sessionID, skills: ["ssl-style"], keep: true, timeoutMs: 5000 });
+		await skillHit;
+		eventStatus = 401;
+		for (const s of [...streams]) {
+			try {
+				s.close();
+			} catch {
+				// already closed
+			}
+		}
+		streams.clear();
+		await Bun.sleep(60);
+		releaseSkills();
+		await expect(tFailPre).rejects.toThrow(/Lost opencode's event stream|stopped/i);
+		expect(promptCalls).toBe(3); // Only init2 posted /prompt; pre-waiter-sse-loss never reached /prompt!
+	});
+
 	test("firstUrl times out and kills hung children, rejects non-loopback stdout URLs, and drains heavy stderr without deadlock", async () => {
 		// 1. Hung child process times out cleanly and is killed.
 		const hung = Bun.spawn(["bun", "-e", "await Bun.sleep(60_000)"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });

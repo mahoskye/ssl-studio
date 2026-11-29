@@ -4,7 +4,7 @@
 // `.ssl-studio/plans/`, so closing the app loses nothing, paid work included.
 import { snapshot } from "solid-js";
 import { backend, fileExists } from "../backend";
-import { agent, currentModel, interrupt, start } from "../agent/store";
+import { agent, currentModelNow, interrupt, start } from "../agent/store";
 import { fenced, pickPrimarySslBlock } from "../agent/tidy";
 import { ask as askUser, choose } from "../dialogs";
 import { openReview, type Check } from "../editor/Review";
@@ -229,7 +229,7 @@ export async function read(text: string): Promise<Reading> {
 }
 
 /** The model the next turn goes to: the one chosen, as the setting reads at this moment, or the one opencode takes when none is. */
-const modelNow = () => snapshot(state).settings.agentModel || currentModel();
+const modelNow = () => snapshot(state).settings.agentModel || currentModelNow();
 /** Whether this build's next turn would go to a model that may cost money, with no cost budget agreed to (`unbudgeted`). */
 const noBudgetFor = (run: BuildRun) => unbudgeted(run, snapshot(agent).models, modelNow(), snapshot(state).settings.agentOwnModels);
 
@@ -409,7 +409,7 @@ export function startBuild(path: string) {
 		if (!active()) return;
 		const opencode = snapshot(agent).status;
 		if (opencode.state !== "ready") return notify(opencode.message || "opencode is not ready, so nothing can be built.", "error");
-		const model = currentModel();
+		const model = currentModelNow();
 		// With no model chosen and no local one found, opencode refuses the turn: it never falls back on a paid model.
 		const local = !model || modelIsLocal(snapshot(agent).models, model, snapshot(state).settings.agentOwnModels);
 		const carriesOn = (r: BuildRun | null): r is BuildRun => Boolean(r && planHashMatches(r.planHash, plan));

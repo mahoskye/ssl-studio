@@ -721,6 +721,7 @@ export class Agent implements AgentRuntime {
 			if (!controller.signal.aborted && epoch === this.startEpoch) {
 				for (const waiter of this.waiters.values()) {
 					waiter.failure = "Lost opencode's event stream before the turn ended.";
+					waiter.abort?.abort();
 					waiter.resolve("failed");
 				}
 				this.waiters.clear();
@@ -918,16 +919,10 @@ export class Agent implements AgentRuntime {
 	/** A fresh session, one prompt, the whole reply. */
 	async ask(input: AskInput): Promise<AgentReply> {
 		await this.ensure();
+		const sEpoch = this.startEpoch;
 		const wsEpoch = this.workspaceEpoch;
 		const root = this.root();
 		if (!root) throw new Error("Open a folder first.");
-		// A step without its skill would still answer, from nothing but the model's guesses.
-		if (input.skills?.length) {
-			const known = new Set((await this.skills(input.skills)).map((s) => s.id));
-			if (this.workspaceEpoch !== wsEpoch) throw new Error("Workspace changed before the agent request could start.");
-			const missing = input.skills.filter((id) => !known.has(id));
-			if (missing.length) throw new Error(`opencode does not have the skill ${missing.join(", ")}. Install the style guide's skills on this machine (ssl-style-guide).`);
-		}
 		let sessionID = input.sessionID && this.sessions.has(input.sessionID) ? input.sessionID : "";
 		const createdNow = !sessionID;
 		const turnLock = Symbol("turn");
@@ -939,20 +934,36 @@ export class Agent implements AgentRuntime {
 			this.activeSessions.set(sessionID, turnLock);
 			lockedSessionID = sessionID;
 		}
+		const ensureTurnStillValid = (stage: string) => {
+			if (this.startEpoch !== sEpoch || this.status.state !== "ready") {
+				throw new Error(this.status.message || `opencode stopped before ${stage}.`);
+			}
+			if (this.workspaceEpoch !== wsEpoch) {
+				throw new Error(`Workspace changed before ${stage}.`);
+			}
+			if (sessionID && (!this.sessions.has(sessionID) || this.activeSessions.get(sessionID) !== turnLock)) {
+				throw new Error("Session was closed before the request could start.");
+			}
+		};
 		try {
+			// A step without its skill would still answer, from nothing but the model's guesses.
+			if (input.skills?.length) {
+				const known = new Set((await this.skills(input.skills)).map((s) => s.id));
+				ensureTurnStillValid("the agent request could start");
+				const missing = input.skills.filter((id) => !known.has(id));
+				if (missing.length) throw new Error(`opencode does not have the skill ${missing.join(", ")}. Install the style guide's skills on this machine (ssl-style-guide).`);
+			}
 			if (sessionID) {
 				// Re-verify kept session's model against current billing/confirmation settings before sending a turn.
 				const keptModel = this.sessionModels.get(sessionID);
 				if (keptModel) {
 					await this.verifyModelAllowed(keptModel);
-					if (this.workspaceEpoch !== wsEpoch || !this.sessions.has(sessionID)) {
-						throw new Error("Session was closed before the request could start.");
-					}
+					ensureTurnStillValid("the request could start");
 				}
 			}
 			if (!sessionID) {
 				const model = await this.model();
-				if (this.workspaceEpoch !== wsEpoch) throw new Error("Workspace changed before the agent session could be created.");
+				ensureTurnStillValid("the agent session could be created");
 				const modelKey = `${model.providerID}/${model.id}`;
 				const mergedMcp = mergeMcpIntoOpencodeConfig(this.options.serverConfig, this.options.mcpServers ?? []);
 				const allowMcpTools = mergedMcp.activeToolServers.length > 0;
@@ -967,8 +978,13 @@ export class Agent implements AgentRuntime {
 				if (typeof createdID !== "string" || !createdID.trim()) {
 					throw new Error("opencode returned an invalid session ID.");
 				}
-				if (this.workspaceEpoch !== wsEpoch) {
-					void this.api("DELETE", `/api/session/${encodeURIComponent(createdID)}`).catch(() => {});
+				if (this.workspaceEpoch !== wsEpoch || this.startEpoch !== sEpoch || this.status.state !== "ready") {
+					if (this.startEpoch === sEpoch) {
+						void this.api("DELETE", `/api/session/${encodeURIComponent(createdID)}`).catch(() => {});
+					}
+					if (this.startEpoch !== sEpoch || this.status.state !== "ready") {
+						throw new Error(this.status.message || "opencode stopped while creating the agent session.");
+					}
 					throw new Error("Workspace changed while creating the agent session.");
 				}
 				sessionID = createdID;
@@ -1008,52 +1024,61 @@ export class Agent implements AgentRuntime {
 			let turnTimer: ReturnType<typeof setTimeout> | undefined;
 			let returnedReply = false;
 			try {
-				const beforeMessages = ((await this.api("GET", `/api/session/${encSession}/message?limit=50&order=desc`, undefined, undefined, turnAbort.signal))?.data ?? []) as any[];
-				let seenIds = this.seenMessages.get(sessionID);
-				if (!seenIds) {
-					seenIds = new Set<string>();
-					this.seenMessages.set(sessionID, seenIds);
+				let beforeMessages: any[] = [];
+				try {
+					beforeMessages = ((await this.api("GET", `/api/session/${encSession}/message?limit=50&order=desc`, undefined, undefined, turnAbort.signal))?.data ?? []) as any[];
+				} catch (err) {
+					if (!settled) throw err;
 				}
-				for (const m of beforeMessages) {
-					if (typeof m?.id === "string" && m.id) seenIds.add(m.id);
-				}
-				const beforeCount = beforeMessages.length;
-				// A copy: the session's own set grows with the turn's messages once it is over.
-				waiter.before = { seen: new Set(seenIds), count: beforeCount };
-
 				const turnTimeout =
 					typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
 						? input.timeoutMs
 						: TURN_TIMEOUT_MS;
-				turnTimer = setTimeout(() => {
-					turnAbort.abort();
-					waiter.resolve("timeout");
-				}, turnTimeout);
+				let seenIds = this.seenMessages.get(sessionID);
+				let beforeCount = 0;
+				if (!settled) {
+					if (!seenIds) {
+						seenIds = new Set<string>();
+						this.seenMessages.set(sessionID, seenIds);
+					}
+					for (const m of beforeMessages) {
+						if (typeof m?.id === "string" && m.id) seenIds.add(m.id);
+					}
+					beforeCount = beforeMessages.length;
+					// A copy: the session's own set grows with the turn's messages once it is over.
+					waiter.before = { seen: new Set(seenIds), count: beforeCount };
 
-				try {
-					await this.api(
-						"POST",
-						`/api/session/${encSession}/prompt`,
-						{ text: input.text, ...(input.skills?.length ? { skills: input.skills.map((id) => ({ id })) } : {}) },
-						Math.min(Math.max(PROMPT_TIMEOUT_MS, turnTimeout), turnTimeout + 5_000),
-						turnAbort.signal,
-					);
-				} catch (err) {
-					if (!settled) throw err;
+					turnTimer = setTimeout(() => {
+						turnAbort.abort();
+						waiter.resolve("timeout");
+					}, turnTimeout);
+
+					try {
+						await this.api(
+							"POST",
+							`/api/session/${encSession}/prompt`,
+							{ text: input.text, ...(input.skills?.length ? { skills: input.skills.map((id) => ({ id })) } : {}) },
+							Math.min(Math.max(PROMPT_TIMEOUT_MS, turnTimeout), turnTimeout + 5_000),
+							turnAbort.signal,
+						);
+					} catch (err) {
+						if (!settled) throw err;
+					}
 				}
 
+				const promptSent = waiter.before !== undefined;
 				const outcome = await done;
 				clearTimeout(turnTimer);
 				turnTimer = undefined;
 
-				if (outcome === "timeout") {
+				if (promptSent && outcome === "timeout") {
 					await this.api("POST", `/api/session/${encSession}/interrupt`).catch(() => {});
 				}
 
 				const fetchAfterMessages = async (): Promise<any[]> => {
 					const first = ((await this.api("GET", `/api/session/${encSession}/message?limit=50&order=desc`))?.data ?? []) as any[];
 					// If a busy turn produced >=50 brand-new messages (none previously seen), widen once so earlier messages aren't dropped.
-					if (first.length >= 50 && seenIds.size > 0 && !first.some((m) => typeof m?.id === "string" && seenIds.has(m.id))) {
+					if (first.length >= 50 && seenIds && seenIds.size > 0 && !first.some((m) => typeof m?.id === "string" && seenIds!.has(m.id))) {
 						const wider = ((await this.api("GET", `/api/session/${encSession}/message?limit=200&order=desc`).catch(() => null))?.data ?? null) as any[] | null;
 						if (Array.isArray(wider) && wider.length > first.length) return wider;
 					}
@@ -1061,26 +1086,30 @@ export class Agent implements AgentRuntime {
 				};
 
 				let afterMessages: any[] = [];
-				if (outcome === "interrupted" || outcome === "failed" || outcome === "timeout") {
-					if (this.sessions.has(sessionID)) {
-						try {
-							afterMessages = await fetchAfterMessages();
-						} catch {
-							// Server may have stopped or dropped the connection; never mask the real outcome/failure.
-							afterMessages = [];
+				if (promptSent) {
+					if (outcome === "interrupted" || outcome === "failed" || outcome === "timeout") {
+						if (this.workspaceEpoch === wsEpoch && this.startEpoch === sEpoch && this.sessions.has(sessionID)) {
+							try {
+								afterMessages = await fetchAfterMessages();
+							} catch {
+								// Server may have stopped or dropped the connection; never mask the real outcome/failure.
+								afterMessages = [];
+							}
 						}
+					} else {
+						afterMessages = await fetchAfterMessages();
 					}
-				} else {
-					afterMessages = await fetchAfterMessages();
 				}
 
-				const newMessages = extractNewMessages(afterMessages, seenIds, beforeCount);
-				for (const m of newMessages) {
-					if (typeof m?.id === "string" && m.id) {
-						seenIds.add(m.id);
-						if (seenIds.size > MAX_SEEN_MESSAGES) {
-							const oldest = seenIds.values().next().value;
-							if (oldest !== undefined) seenIds.delete(oldest);
+				const newMessages = promptSent && seenIds ? extractNewMessages(afterMessages, seenIds, beforeCount) : [];
+				if (seenIds) {
+					for (const m of newMessages) {
+						if (typeof m?.id === "string" && m.id) {
+							seenIds.add(m.id);
+							if (seenIds.size > MAX_SEEN_MESSAGES) {
+								const oldest = seenIds.values().next().value;
+								if (oldest !== undefined) seenIds.delete(oldest);
+							}
 						}
 					}
 				}
@@ -1118,11 +1147,13 @@ export class Agent implements AgentRuntime {
 					this.waiters.delete(sessionID);
 				}
 				// Clean up non-kept sessions AND any freshly created `keep: true` session that threw before returning its ID to the caller.
-				if (!input.keep || (createdNow && !returnedReply)) {
+				if ((!input.keep || (createdNow && !returnedReply)) && this.workspaceEpoch === wsEpoch && this.sessions.has(sessionID)) {
 					this.sessions.delete(sessionID);
 					this.sessionModels.delete(sessionID);
 					this.seenMessages.delete(sessionID);
-					void this.api("DELETE", `/api/session/${encSession}`).catch(() => {});
+					if (this.startEpoch === sEpoch) {
+						void this.api("DELETE", `/api/session/${encSession}`).catch(() => {});
+					}
 				}
 			}
 		} finally {

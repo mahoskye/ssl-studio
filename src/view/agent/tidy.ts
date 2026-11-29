@@ -142,7 +142,12 @@ async function writeNoteFile(
 			return;
 		}
 	}
-	await backend.write(noteFile, content);
+	try {
+		await backend.write(noteFile, content);
+	} catch (err) {
+		if (stillActive && !stillActive()) return;
+		throw err;
+	}
 }
 
 function matchesFenceLanguage(actual: string, wanted: string): boolean {
