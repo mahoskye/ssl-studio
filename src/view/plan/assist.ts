@@ -3,7 +3,8 @@
 // no model. Replies use marker lines rather than fences, since a spec holds
 // fences of its own, and parsing is lenient, because models close markers the
 // wrong way (docs/spikes/planning-mode.md).
-import { baseName, relativeTo } from "../../shared/paths";
+import { scanFencedBlocks } from "../../shared/markdownFences";
+import { baseName, isAllowedContextPath, relativeTo } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
 import { codeMatchesRef } from "../../shared/workContext";
 import type { Drift, Reading } from "./built";
@@ -41,15 +42,23 @@ export function readBlocks(text: string): Record<string, string> {
 	return blocks;
 }
 
-/** JSON from a block, with any fence a model put round it. Null when it does not parse. */
+/** JSON from a block, with any CommonMark fence a model put round it (safe when JSON strings contain backticks). Null when it does not parse. */
 function jsonOf(block: string | undefined): unknown {
 	if (!block) return null;
-	const inner = /```[\w-]*\s*\n([\s\S]*?)```/.exec(block)?.[1] ?? block;
-	try {
-		return JSON.parse(inner.trim());
-	} catch {
-		return null;
+	const fenced = scanFencedBlocks(block);
+	const candidates = [
+		...fenced.filter((b) => b.lang === "json" || b.lang === "jsonc" || b.lang === "").map((b) => b.code),
+		...fenced.filter((b) => b.lang !== "json" && b.lang !== "jsonc" && b.lang !== "").map((b) => b.code),
+		block,
+	];
+	for (const candidate of candidates) {
+		try {
+			return JSON.parse(candidate.trim());
+		} catch {
+			// Try next candidate block or raw text.
+		}
 	}
+	return null;
 }
 
 const isObject = (v: unknown): v is Record<string, any> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -205,17 +214,7 @@ export function parseContext(block: string | undefined): ContextRequest[] {
 		.slice(0, 6);
 }
 
-/** Whether a workspace-relative path requested by the agent may be auto-read (rejects absolute, traversal, and dot/hidden segments). */
-export function isAllowedContextPath(rel: string): boolean {
-	if (typeof rel !== "string") return false;
-	const trimmed = rel.trim();
-	if (!trimmed || trimmed.includes("\0")) return false;
-	const norm = trimmed.replace(/\\/g, "/");
-	if (norm.startsWith("/") || /^[A-Za-z]:/.test(norm)) return false;
-	const segments = norm.split("/").filter((s) => s.length > 0);
-	if (!segments.length) return false;
-	return segments.every((seg) => !seg.startsWith("."));
-}
+export { isAllowedContextPath };
 
 // --- the spec ---------------------------------------------------------------------------
 

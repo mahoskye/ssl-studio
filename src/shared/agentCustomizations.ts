@@ -1,7 +1,53 @@
 // Shared types, frontmatter parsers, templates, and MCP trust helpers for
 // VS Code-aligned Agent Customizations (Instructions, Skills, Custom Agents,
 // Prompt Files, and MCP Servers — ADR 0053).
-import { frontMatter } from "./frontMatter";
+import { frontMatter, quoteYamlText } from "./frontMatter";
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+/**
+ * Validates and normalizes an opencode server URL:
+ * - rejects credentials (`user:pass@`), query strings, fragments, and non-HTTP(S) schemes;
+ * - permits `http:` only on loopback (`127.0.0.1`, `localhost`, `[::1]`) and requires `https:` remotely;
+ * - when `requireLoopback` is true (child stdout `firstUrl`), rejects non-loopback hosts.
+ */
+export function validateAgentServerUrl(rawUrl: string, requireLoopback = false): string {
+	if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+		throw new Error("Agent server URL is empty.");
+	}
+	const trimmed = rawUrl.trim();
+	if (trimmed.includes("?") || trimmed.includes("#")) {
+		throw new Error("Agent server URL must not contain query parameters or fragments.");
+	}
+	if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*@/.test(trimmed)) {
+		throw new Error("Agent server URL must not contain credentials.");
+	}
+	let url: URL;
+	try {
+		url = new URL(trimmed);
+	} catch {
+		throw new Error(`Invalid agent server URL: ${trimmed.slice(0, 120)}`);
+	}
+	if (url.protocol !== "http:" && url.protocol !== "https:") {
+		throw new Error(`Unsupported agent server URL protocol: ${url.protocol}`);
+	}
+	if (url.username || url.password) {
+		throw new Error("Agent server URL must not contain credentials.");
+	}
+	if (url.search || url.hash) {
+		throw new Error("Agent server URL must not contain query parameters or fragments.");
+	}
+	const host = url.hostname.toLowerCase();
+	const isLoopback = LOOPBACK_HOSTS.has(host);
+	if (requireLoopback && !isLoopback) {
+		throw new Error(`Agent server URL must use a loopback address (127.0.0.1, localhost, or [::1]); got ${url.hostname}.`);
+	}
+	if (!isLoopback && url.protocol !== "https:") {
+		throw new Error("Remote agent server URL must use https: (http: is only permitted on loopback).");
+	}
+	const path = url.pathname === "/" ? "" : url.pathname.replace(/\/+$/, "");
+	return `${url.origin}${path}`;
+}
 
 export type CustomizationScope = "workspace" | "user";
 export type CustomizationKind = "instruction" | "skill" | "agent" | "prompt";
@@ -193,6 +239,25 @@ export function parsePromptFileDocument(
 	return { title, command: `/${slug}`, description, body };
 }
 
+const MCP_SERVER_ID_RE = /^[a-zA-Z0-9._-]+$/;
+const FORBIDDEN_IDS = new Set(["__proto__", "constructor", "prototype", ".", ".."]);
+
+/** Validates an MCP server ID (safe characters, no prototype pollution or path segments). */
+export function isValidMcpServerId(raw: string): boolean {
+	const id = raw.trim();
+	return Boolean(id) && !FORBIDDEN_IDS.has(id) && MCP_SERVER_ID_RE.test(id);
+}
+
+/** Validates that a remote MCP server URL uses http: or https:. */
+export function isValidMcpHttpUrl(raw: string): boolean {
+	try {
+		const parsed = new URL(raw.trim());
+		return parsed.protocol === "http:" || parsed.protocol === "https:";
+	} catch {
+		return false;
+	}
+}
+
 /** Canonical serialization used to fingerprint a workspace MCP server for tamper-evident trust verification. */
 export function canonicalMcpSignature(workspaceRoot: string, server: McpServerConfig): string {
 	const envEntries = server.env
@@ -206,7 +271,7 @@ export function canonicalMcpSignature(workspaceRoot: string, server: McpServerCo
 				.map(([k, v]) => [k, v])
 		: [];
 	return JSON.stringify({
-		v: 1,
+		v: 2,
 		root: workspaceRoot,
 		id: server.id,
 		transport: server.transport,
@@ -215,6 +280,7 @@ export function canonicalMcpSignature(workspaceRoot: string, server: McpServerCo
 		env: envEntries,
 		url: server.url ?? "",
 		headers: headerEntries,
+		allowTools: Boolean(server.allowTools),
 	});
 }
 
@@ -235,8 +301,9 @@ export function parseMcpConfigJson(text: string): Record<string, McpServerConfig
 	if (!table) return {};
 
 	const out: Record<string, McpServerConfig> = {};
-	for (const [id, entry] of Object.entries(table as Record<string, unknown>)) {
-		if (!id.trim() || id === "__proto__" || id === "constructor" || id === "prototype") continue;
+	for (const [rawId, entry] of Object.entries(table as Record<string, unknown>)) {
+		const id = rawId.trim();
+		if (!isValidMcpServerId(id)) continue;
 		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
 		const rec = entry as Record<string, unknown>;
 		const command = typeof rec.command === "string" && rec.command.trim() ? rec.command.trim() : undefined;
@@ -252,6 +319,8 @@ export function parseMcpConfigJson(text: string): Record<string, McpServerConfig
 						: url
 							? "http"
 							: "stdio";
+		if (transport === "stdio" && !command) continue;
+		if ((transport === "http" || transport === "sse") && (!url || !isValidMcpHttpUrl(url))) continue;
 		const args = Array.isArray(rec.args) ? rec.args.filter((a): a is string => typeof a === "string") : undefined;
 		const env =
 			rec.env && typeof rec.env === "object" && !Array.isArray(rec.env)
@@ -261,14 +330,14 @@ export function parseMcpConfigJson(text: string): Record<string, McpServerConfig
 			rec.headers && typeof rec.headers === "object" && !Array.isArray(rec.headers)
 				? Object.fromEntries(Object.entries(rec.headers).filter(([, v]) => typeof v === "string") as [string, string][])
 				: undefined;
-		out[id.trim()] = {
-			id: id.trim(),
+		out[id] = {
+			id,
 			transport,
-			...(command ? { command } : {}),
-			...(args?.length ? { args } : {}),
-			...(env && Object.keys(env).length ? { env } : {}),
-			...(url ? { url } : {}),
-			...(headers && Object.keys(headers).length ? { headers } : {}),
+			...(transport === "stdio" && command ? { command } : {}),
+			...(transport === "stdio" && args?.length ? { args } : {}),
+			...(transport === "stdio" && env && Object.keys(env).length ? { env } : {}),
+			...(transport !== "stdio" && url ? { url } : {}),
+			...(transport !== "stdio" && headers && Object.keys(headers).length ? { headers } : {}),
 			...(rec.disabled === true ? { disabled: true } : {}),
 			...(rec.allowTools === true ? { allowTools: true } : {}),
 		};
@@ -276,12 +345,16 @@ export function parseMcpConfigJson(text: string): Record<string, McpServerConfig
 	return out;
 }
 
-/** Merges trusted, enabled MCP servers into an `OPENCODE_CONFIG_CONTENT` JSON string without mutating global opencode config. */
+/** Merges trusted, enabled, tool-allowed MCP servers into an `OPENCODE_CONFIG_CONTENT` JSON string without mutating global opencode config. */
 export function mergeMcpIntoOpencodeConfig(
 	baseConfigJson: string | undefined,
 	servers: readonly McpServerEntry[],
 ): { configJson: string | undefined; activeToolServers: string[] } {
-	const active = servers.filter((s) => s.trusted && !s.disabled);
+	// Only servers that are trusted, enabled, and explicitly opted into `allowTools` are registered with opencode,
+	// because opencode has no per-server tool deny rule. User servers always take precedence over workspace IDs.
+	const active = servers
+		.filter((s) => s.trusted && !s.disabled && s.allowTools === true && isValidMcpServerId(s.id))
+		.sort((a, b) => (a.scope === b.scope ? a.id.localeCompare(b.id) : a.scope === "workspace" ? -1 : 1));
 	if (!active.length) {
 		return { configJson: baseConfigJson, activeToolServers: [] };
 	}
@@ -301,7 +374,7 @@ export function mergeMcpIntoOpencodeConfig(
 		base.mcp && typeof base.mcp === "object" && !Array.isArray(base.mcp)
 			? { ...(base.mcp as Record<string, unknown>) }
 			: {};
-	const activeToolServers: string[] = [];
+	const activeSet = new Set<string>();
 	for (const server of active) {
 		if (server.transport === "stdio" && server.command) {
 			existingMcp[server.id] = {
@@ -310,17 +383,18 @@ export function mergeMcpIntoOpencodeConfig(
 				...(server.env && Object.keys(server.env).length ? { environment: server.env } : {}),
 				enabled: true,
 			};
-			if (server.allowTools) activeToolServers.push(server.id);
-		} else if ((server.transport === "http" || server.transport === "sse") && server.url) {
+			activeSet.add(server.id);
+		} else if ((server.transport === "http" || server.transport === "sse") && server.url && isValidMcpHttpUrl(server.url)) {
 			existingMcp[server.id] = {
 				type: "remote",
 				url: server.url,
 				...(server.headers && Object.keys(server.headers).length ? { headers: server.headers } : {}),
 				enabled: true,
 			};
-			if (server.allowTools) activeToolServers.push(server.id);
+			activeSet.add(server.id);
 		}
 	}
+	const activeToolServers = [...activeSet].sort((a, b) => a.localeCompare(b));
 	if (!Object.keys(existingMcp).length) {
 		return { configJson: baseConfigJson, activeToolServers };
 	}
@@ -331,14 +405,15 @@ export function mergeMcpIntoOpencodeConfig(
 /** Generates a clean starter template when creating a new customization file from the UI. */
 export function customizationTemplate(req: CreateCustomizationRequest): string {
 	const slug = sanitizeCustomizationSlug(req.name) || "custom";
-	const title = req.name.trim() || slug;
-	const desc = req.description?.trim();
+	const title = req.name.trim().replace(/[\r\n]+/g, " ") || slug;
+	const desc = req.description?.trim().replace(/[\r\n]+/g, " ");
+	const applyTo = req.applyTo?.trim().replace(/[\r\n]+/g, " ");
 	switch (req.kind) {
 		case "skill":
 			return [
 				"---",
-				`name: ${slug}`,
-				`description: ${desc || "Describe what this skill helps with and when the agent should use it."}`,
+				`name: ${quoteYamlText(slug)}`,
+				`description: ${quoteYamlText(desc || "Describe what this skill helps with and when the agent should use it.")}`,
 				"---",
 				"",
 				`# ${title}`,
@@ -356,8 +431,8 @@ export function customizationTemplate(req: CreateCustomizationRequest): string {
 		case "agent":
 			return [
 				"---",
-				`name: ${title}`,
-				`description: ${desc || "Specialized agent persona for focused STARLIMS development tasks."}`,
+				`name: ${quoteYamlText(title)}`,
+				`description: ${quoteYamlText(desc || "Specialized agent persona for focused STARLIMS development tasks.")}`,
 				"skills: []",
 				"tools: []",
 				"---",
@@ -375,8 +450,8 @@ export function customizationTemplate(req: CreateCustomizationRequest): string {
 		case "instruction":
 			return [
 				"---",
-				`description: ${desc || "Project coding standard or workflow guideline."}`,
-				...(req.applyTo?.trim() ? [`applyTo: "${req.applyTo.trim()}"`] : []),
+				`description: ${quoteYamlText(desc || "Project coding standard or workflow guideline.")}`,
+				...(applyTo ? [`applyTo: ${quoteYamlText(applyTo)}`] : []),
 				"---",
 				"",
 				`# ${title}`,
@@ -387,9 +462,9 @@ export function customizationTemplate(req: CreateCustomizationRequest): string {
 		case "prompt":
 			return [
 				"---",
-				`name: ${slug}`,
-				`title: ${title}`,
-				`description: ${desc || "Reusable prompt template invoked with /" + slug + "."}`,
+				`name: ${quoteYamlText(slug)}`,
+				`title: ${quoteYamlText(title)}`,
+				`description: ${quoteYamlText(desc || "Reusable prompt template invoked with /" + slug + ".")}`,
 				"---",
 				"",
 				`# ${title}`,

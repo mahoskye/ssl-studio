@@ -2,7 +2,8 @@
 // (a supported range, ADR 0004).
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { validateAgentServerUrl } from "../shared/agentCustomizations";
 import type { ToolStatus } from "../shared/protocol";
 
 export const LSP_PIN = "0.33.1";
@@ -171,9 +172,31 @@ export function opencodeCommand(args: string[] = []): string[] {
 	return existsSync(exe) ? [exe, ...args] : shimCommand(found, args);
 }
 
-export async function findOpencode(): Promise<ToolStatus> {
-	const out = await run(opencodeCommand(["--version"]));
-	const version = out && /(\d+\.\d+\.\d+)/.exec(out)?.[1];
+export async function findOpencode(serverUrl?: string, commandOverride?: string[]): Promise<ToolStatus> {
+	if (serverUrl?.trim()) {
+		try {
+			const cleanUrl = validateAgentServerUrl(serverUrl, false);
+			return { ok: true, message: `Configured agent server: ${cleanUrl}` };
+		} catch (e: any) {
+			return { ok: false, message: String(e?.message ?? e) };
+		}
+	}
+	let cmd: string[];
+	if (commandOverride?.length) {
+		const exe = commandOverride[0]!;
+		const base = basename(exe).toLowerCase();
+		const isPlainOpencodeBinary = commandOverride.length === 1 && /^opencode(?:\.(?:exe|cmd|bat))?$/.test(base);
+		if (!isPlainOpencodeBinary) {
+			// Full custom server command override (e.g. SSL_STUDIO_OPENCODE="bun .../fake-opencode.ts" or "... serve --stdio").
+			return { ok: true, version: "custom" };
+		}
+		cmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(exe) ? shimCommand(exe, ["--version"]) : [exe, "--version"];
+	} else {
+		cmd = opencodeCommand(["--version"]);
+	}
+	const out = await run(cmd);
+	// Reject IPv4 octets like 127.0.0.1 or 10.2.3.1 via both negative lookbehind and negative lookahead.
+	const version = out && /(?<![\d.])(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?!\.\d)\b/.exec(out)?.[1];
 	if (!version) return { ok: false, message: "opencode not found on PATH: the Agent panel is off." };
 	const inRange = compareVersions(version, OPENCODE_RANGE.min) >= 0 && compareVersions(version, OPENCODE_RANGE.below) < 0;
 	return {

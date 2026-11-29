@@ -2,6 +2,7 @@
 // state, so the tests can run them against the recorded fake of opencode
 // (test/agentPanel.test.ts). store.ts, tidy.ts and Agent.tsx supply the
 // dialogs, the toasts and the backend.
+import { scanFencedBlocks, wrapInCodeFence } from "../../shared/markdownFences";
 
 export const errorText = (e: unknown) => String((e as { message?: unknown } | null)?.message ?? e);
 
@@ -41,6 +42,15 @@ export class Turns {
 		if (this.asking) return;
 		this.live.clear();
 		this.wanted = false;
+	}
+
+	/** Replaces a stale pre-bound session ID when the backend falls back to creating a fresh session for the active turn. */
+	rebind(fromSessionID: string | null | undefined, toSessionID: string) {
+		if (!toSessionID || !this.asking) return;
+		if (fromSessionID && fromSessionID !== toSessionID) this.live.delete(fromSessionID);
+		const fresh = !this.live.has(toSessionID);
+		this.live.add(toSessionID);
+		if (this.wanted && fresh) void this.interrupt(toSessionID).catch(() => {});
 	}
 
 	/** One of the adapter's events (src/bun/agent.ts sends them for the IDE's own sessions only). */
@@ -127,7 +137,7 @@ function fenceLangFor(file: string): string {
 	if (/\.jsx?$/.test(lower)) return "javascript";
 	if (/\.html?$/.test(lower)) return "html";
 	if (/\.css$/.test(lower)) return "css";
-	return "ssl";
+	return "";
 }
 
 /**
@@ -136,7 +146,7 @@ function fenceLangFor(file: string): string {
  */
 export function composeQuestion(question: string, code?: { file: string; label: string; code: string } | null, work?: string): string {
 	const parts = [...(work ? [work, "", "THE QUESTION:"] : []), question];
-	if (code) parts.push("", `About this code from ${code.file}, ${code.label}:`, `\`\`\`${fenceLangFor(code.file)}`, code.code, "```");
+	if (code) parts.push("", `About this code from ${code.file}, ${code.label}:`, wrapInCodeFence(code.code, fenceLangFor(code.file)));
 	if (code || work) parts.push("", `You cannot read files in this session; answer from ${code && work ? "the code and the documents above" : code ? "the code above" : "the documents above"}.`);
 	return parts.join("\n");
 }
@@ -197,13 +207,15 @@ export async function attempt<T>(what: string, work: () => T | Promise<T>, io: R
 	}
 }
 
-export type ContextSliceBreakdown = { label: string; chars: number; status: "pending" | "edited" | "sent" };
+export type ContextSliceBreakdown = { label: string; chars: number; status: "pending" | "edited" | "sent" | "dropped" };
 
 export type PreparedContextResult = {
 	text: string;
 	labels: string[];
 	slices: Map<string, string>;
 	breakdown: ContextSliceBreakdown[];
+	/** Labels of context slices omitted because the context character budget was full. */
+	dropped: string[];
 };
 
 /** Fast deterministic content fingerprint so mid-session edits to tickets/specs/files trigger an automatic delta re-send. */
@@ -218,7 +230,8 @@ export function hashContextText(s: string): string {
 
 /**
  * Incrementally enforces `maxChars` as context slices are added so slices that
- * do not fit are never added to `slices` / `labels` or permanently marked sent.
+ * do not fit are never added to `slices` / `labels` or permanently marked sent,
+ * while recording dropped labels so the UI can warn the user clearly.
  */
 export function createContextAccumulator(
 	alreadySent: ReadonlyMap<string, string>,
@@ -227,6 +240,7 @@ export function createContextAccumulator(
 ) {
 	const parts: string[] = [];
 	const labels: string[] = [];
+	const dropped: string[] = [];
 	const slices = new Map<string, string>();
 	const breakdown: ContextSliceBreakdown[] = [];
 	let usedChars = 0;
@@ -244,7 +258,11 @@ export function createContextAccumulator(
 		const remaining = maxChars - usedChars - sep;
 		let piece = trimmed;
 		if (piece.length > remaining) {
-			if (parts.length > 0 || maxChars <= 0) return false;
+			if (parts.length > 0 || maxChars <= 0) {
+				dropped.push(label);
+				breakdown.push({ label, chars: trimmed.length, status: "dropped" });
+				return false;
+			}
 			piece = truncate(trimmed, maxChars);
 		}
 		parts.push(piece);
@@ -260,6 +278,7 @@ export function createContextAccumulator(
 		labels,
 		slices,
 		breakdown,
+		dropped,
 	});
 
 	return { addSlice, finish };
@@ -269,32 +288,14 @@ export type FencedBlock = { lang: string; code: string };
 
 /**
  * Fence-depth-aware Markdown block extractor supporting ``` and ~~~ fences and
- * nested blocks. Preserves line-1 indentation and trailing spaces in diff hunks
- * by stripping only a single leading/trailing newline rather than `.trim()`.
+ * nested blocks. `scanFencedBlocks` already excludes the opening/closing fence
+ * newlines, so real leading/trailing blank lines inside a block (including blank
+ * diff context lines) are preserved intact.
  */
 export function extractFencedBlocks(markdown: string): FencedBlock[] {
-	const lines = markdown.replace(/\r\n/g, "\n").split("\n");
 	const blocks: FencedBlock[] = [];
-	let active: { ch: string; len: number; lang: string; lines: string[] } | null = null;
-	for (const line of lines) {
-		if (!active) {
-			const m = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line);
-			if (m) {
-				const ch = m[1]![0]!;
-				const info = m[2]!.trim();
-				if (ch === "`" && info.includes("`")) continue;
-				active = { ch, len: m[1]!.length, lang: (info.split(/\s+/)[0] ?? "").toLowerCase(), lines: [] };
-			}
-		} else {
-			const isClose = new RegExp(`^[ \\t]{0,3}${active.ch}{${active.len},}[ \\t]*$`).test(line);
-			if (isClose) {
-				const code = active.lines.join("\n").replace(/^\r?\n/, "").replace(/\r?\n$/, "");
-				if (code.trim().length > 0) blocks.push({ lang: active.lang, code });
-				active = null;
-			} else {
-				active.lines.push(line);
-			}
-		}
+	for (const b of scanFencedBlocks(markdown)) {
+		if (b.code.trim().length > 0) blocks.push({ lang: b.lang, code: b.code });
 	}
 	return blocks;
 }
@@ -354,12 +355,14 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 		lines: string[];
 		seenOld: number;
 		seenNew: number;
+		noNewlineAfterOld: boolean;
 		noNewlineAfterNew: boolean;
 	};
 
 	const hunks: Hunk[] = [];
 	let cur: Hunk | null = null;
 	let lastCompleted: Hunk | null = null;
+	let prevOldEnd = 0;
 	let sawDiffGit = false;
 	let oldHeader: { path: string | null; isAbsolute: boolean } | undefined;
 	let newHeader: { path: string | null; isAbsolute: boolean } | undefined;
@@ -374,7 +377,10 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 			if (/^@@\s+-\d+/.test(line)) return null;
 			if (/^\\ No newline at end of file/i.test(line)) {
 				const prevLine = cur.lines.at(-1);
-				if (prevLine && (prevLine[0] === "+" || prevLine[0] === " ")) cur.noNewlineAfterNew = true;
+				if (prevLine) {
+					if (prevLine[0] === "-" || prevLine[0] === " ") cur.noNewlineAfterOld = true;
+					if (prevLine[0] === "+" || prevLine[0] === " ") cur.noNewlineAfterNew = true;
+				}
 				continue;
 			}
 			if (line.startsWith(" ") || line === "") {
@@ -407,7 +413,19 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 			const newStart = Number(h[3]);
 			const newCount = h[4] !== undefined ? Number(h[4]) : 1;
 			if (oldCount === 0 && newCount === 0) return null;
-			cur = { oldStart, oldCount, newStart, newCount, lines: [], seenOld: 0, seenNew: 0, noNewlineAfterNew: false };
+			if (hunks.length > 0 && (oldCount > 0 ? oldStart < prevOldEnd : oldStart < prevOldEnd - 1)) return null;
+			prevOldEnd = oldCount > 0 ? oldStart + oldCount : oldStart + 1;
+			cur = {
+				oldStart,
+				oldCount,
+				newStart,
+				newCount,
+				lines: [],
+				seenOld: 0,
+				seenNew: 0,
+				noNewlineAfterOld: false,
+				noNewlineAfterNew: false,
+			};
 			hunks.push(cur);
 			lastCompleted = null;
 			continue;
@@ -416,7 +434,10 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 		if (/^\\ No newline at end of file/i.test(line)) {
 			if (!lastCompleted) return null;
 			const prevLine = lastCompleted.lines.at(-1);
-			if (prevLine && (prevLine[0] === "+" || prevLine[0] === " ")) lastCompleted.noNewlineAfterNew = true;
+			if (prevLine) {
+				if (prevLine[0] === "-" || prevLine[0] === " ") lastCompleted.noNewlineAfterOld = true;
+				if (prevLine[0] === "+" || prevLine[0] === " ") lastCompleted.noNewlineAfterNew = true;
+			}
 			continue;
 		}
 
@@ -454,36 +475,46 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 
 	if (cur !== null || !hunks.length) return null;
 
-	const headerToCheck = newHeader?.path ? newHeader : oldHeader?.path ? oldHeader : undefined;
-	if (headerToCheck && headerToCheck.path) {
-		if (headerToCheck.isAbsolute && !targetPath) return null;
-		if (targetPath && !diffHeaderMatchesTarget({ path: headerToCheck.path, isAbsolute: headerToCheck.isAbsolute }, targetPath)) {
+	for (const hdr of [oldHeader, newHeader]) {
+		if (!hdr?.path) continue;
+		if (hdr.isAbsolute && !targetPath) return null;
+		if (targetPath && !diffHeaderMatchesTarget({ path: hdr.path, isAbsolute: hdr.isAbsolute }, targetPath)) {
 			return null;
 		}
+	}
+	if (oldHeader?.path && newHeader?.path && !targetPath) {
+		const samePair =
+			diffHeaderMatchesTarget({ path: oldHeader.path, isAbsolute: oldHeader.isAbsolute }, newHeader.path) ||
+			diffHeaderMatchesTarget({ path: newHeader.path, isAbsolute: newHeader.isAbsolute }, oldHeader.path);
+		if (!samePair) return null;
 	}
 
 	const result = [...origLines];
 	let delta = 0;
+	let minPos = 0;
+	let lastHunkTouchedEnd = origLines.length === 0;
 	for (const hunk of hunks) {
 		const expectedOld = hunk.lines.filter((l) => l[0] === " " || l[0] === "-").map((l) => l.slice(1));
 		const nextNew = hunk.lines.filter((l) => l[0] === " " || l[0] === "+").map((l) => l.slice(1));
 		if (hunk.oldCount === 0) {
 			if (hunk.oldStart === 0 && original.length > 0) return null;
 			const pos = (hunk.oldStart === 0 ? 0 : hunk.oldStart) + delta;
-			if (pos < 0 || pos > result.length) return null;
+			if (pos < minPos || pos > result.length) return null;
+			lastHunkTouchedEnd = pos === result.length;
 			result.splice(pos, 0, ...nextNew);
 			delta += nextNew.length;
+			minPos = pos + nextNew.length;
 			continue;
 		}
 		if (hunk.oldStart === 0) return null;
 		const at = hunk.oldStart - 1 + delta;
 		const matchesAt = (pos: number) =>
-			pos >= 0 &&
+			pos >= minPos &&
 			pos + expectedOld.length <= result.length &&
 			expectedOld.every((line, idx) => result[pos + idx] === line);
 		let pos = at;
 		if (!matchesAt(pos)) {
-			// Search within +/-15 lines for shifted hunk context.
+			// Search within +/-15 lines for shifted hunk context without crossing earlier applied hunks.
 			let found = -1;
 			for (let off = 1; off <= 15; off++) {
 				if (matchesAt(at - off)) {
@@ -498,12 +529,23 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 			if (found < 0) return null;
 			pos = found;
 		}
+		lastHunkTouchedEnd = pos + expectedOld.length === result.length;
 		result.splice(pos, expectedOld.length, ...nextNew);
-		delta += nextNew.length - expectedOld.length;
+		delta += pos - at + nextNew.length - expectedOld.length;
+		minPos = pos + nextNew.length;
 	}
 
 	if (result.length === 0) return "";
 	const lastHunk = hunks[hunks.length - 1]!;
-	const finalTrailing = lastHunk.noNewlineAfterNew ? false : hasTrailingNewline;
+	let finalTrailing: boolean;
+	if (lastHunk.noNewlineAfterNew) {
+		finalTrailing = false;
+	} else if (origLines.length === 0) {
+		finalTrailing = true;
+	} else if (!hasTrailingNewline && lastHunkTouchedEnd && lastHunk.noNewlineAfterOld) {
+		finalTrailing = true;
+	} else {
+		finalTrailing = hasTrailingNewline;
+	}
 	return result.join(eol) + (finalTrailing ? eol : "");
 }

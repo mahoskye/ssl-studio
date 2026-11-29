@@ -1,9 +1,9 @@
 # Agent integration (running document)
 
-**Status:** Living design and tracking document (started 2026-11-21).
+**Status:** Living design and tracking document (started 2026-11-21; updated 2026-11-29).
 **Scope:** How agents integrate across SSL Studio's flowchart, Assistant tab, code generation, review, and test workflows.
 
-Agent execution for targeted builds is intentionally deferred until the chart, status language, and test surfaces settle. Placeholder build triggers are wired in the UI now so every entry point can be evaluated in context before turning on live agent runs (per `AGENTS.md`, no model is invoked automatically).
+Targeted single-step and stage-level autonomous builds are staged behind the Agent composer handoff until execution policy settles. Whole-plan builds (`startBuild`) and test-script generation (`writeTests`) run when an approved companion `.plan.md` or accepted build is ready, while every other trigger hands a scoped implementation brief into the Agent panel with the ticket, `.plan.json`, `.plan.md`, and target `.ssl` files pre-attached — never spending tokens automatically (per `AGENTS.md`).
 
 ## Code status indicator
 
@@ -27,34 +27,43 @@ Every step and decision on the flowchart carries a five-state code indicator com
 
 ## Build trigger entry points
 
-Users think about building from different places depending on whether they are scanning the whole flow, triaging health findings, or editing a single step. Each surface exposes a build trigger; until the agent pass lands, these triggers act as non-destructive placeholders that open the Assistant tab with a scheduled notice and never spend tokens.
+Users think about building from different places depending on whether they are scanning the whole flow, triaging health findings, or editing a single step. Every trigger opens either the live build pipeline (when an approved `.plan.md` exists) or a pre-grounded Agent composer draft with ticket, plan, spec, and target scripts attached.
 
-| Surface | Trigger | Scope | Status |
+| Surface | Trigger | Scope | Behaviour |
 | --- | --- | --- | --- |
-| Assistant tab | New build action | Whole plan / delta | Placeholder; wired later |
-| Node right-click | Build / rebuild | Single step | Placeholder menu item |
-| Stage right-click | Build stage | Steps in stage | Placeholder menu item |
-| Canvas right-click | Trigger new build | Whole plan | Placeholder menu item |
-| Clean indicator | Status pill menu | Whole plan / check | Placeholder in menu |
-| Chart `•••` menu | Trigger new build | Whole plan | Placeholder menu item |
-| Selected step | Build step button | Single step | Placeholder button |
-| Plan inspector | Build plan button | Whole plan | Placeholder button |
+| Assistant tab | Primary button | Whole plan / delta | Runs build if `.plan.md` is current; opens review if scripts wait; else drafts in Agent |
+| Node right-click | Build / rebuild | Single step | Opens Agent draft with step context, ticket, plan, and target `.ssl` scripts attached |
+| Stage right-click | Build stage | Steps in stage | Opens Agent draft scoped to stage ID with plan, spec, and target scripts attached |
+| Canvas right-click | Build plan | Whole plan | Runs build when `.plan.md` is current; otherwise opens grounded Agent draft |
+| Clean indicator | Status pill menu | Whole plan / check | Runs drift check, starts build, or opens grounded Agent draft |
+| Chart `•••` menu | Build plan | Whole plan | Runs build when `.plan.md` is current; otherwise opens grounded Agent draft |
+| Selected step | Step action btn | Single step | Opens drift fix draft when code drifted, or step implementation/rebuild draft in Agent |
+| Plan inspector | Build plan btn | Whole plan | Runs build when `.plan.md` is current; otherwise opens grounded Agent draft |
 
-### Scheduled trigger behaviour (current pass)
+### Trigger and handoff behaviour (current)
 
-- Clicking any scheduled build trigger shows a calm notice naming the requested scope (plan, stage, or step), switches Palette to the **Assistant** tab, and highlights the Build card.
-- No opencode session is created and no model is called by placeholder triggers.
-- Existing planning-mode actions (`Refine`, `Write spec`, `Build`, `Rebuild what changed`, `Write the test script`) remain available inside the Assistant tab for the recorded-fake self-test (`selftestCycle`).
+- Clicking a whole-plan build trigger starts `startBuild` when the companion `.plan.md` matches the current plan hash; otherwise it opens the **Agent** panel with a scoped brief and pre-attached context (`.plan.json`, `.plan.md`, target `.ssl` scripts, ticket, and `+ Governing docs`).
+- Clicking a single-step, stage, drift, or pre-build test trigger opens the **Agent** panel with a scoped draft and the same auto-attached files — never sending a prompt or spending tokens until you press **Send**.
+- Existing planning-mode actions (`Refine`, `Write plan doc`, `Build`, `Rebuild what changed`, `Write the test script`) run over the isolated `"automation"` channel so background automation never pollutes the interactive chat transcript.
+
+## Architecture foundation (prepared)
+
+Before adding further autonomous agent integrations, the agent subsystem was hardened across four layers:
+
+- **Security & trust boundaries:** Symlink-safe customization containment, `0o600` user config writes, sanitized child process environment, remote HTTPS auth enforcement, explicit `trusted && !disabled && allowTools === true` MCP tool gating, and paid-model confirmation across both Agent panel and Settings.
+- **Pluggable runtime seam:** `src/bun/agentRuntime.ts` defines `AgentRuntime` and structured `AgentReplyPart` (`text`, `reasoning`, `tool-call`), implemented by `src/bun/agent.ts` (`opencode`) so future runtimes can plug in without changing view or store callers.
+- **Per-workspace SQLite history (ADR 0052):** `src/bun/agentThreads.ts` stores threads per workspace with gzipped blob deduplication, pin/unpin protection, delete, and one-time migration from legacy `localStorage` threads.
+- **Isolated automation channel & shared primitives:** Tidy and Plan Assistant run on `channel: "automation"` separate from interactive chat, sharing canonical `isAllowedContextPath()` (`src/shared/paths.ts`) and CommonMark fence parsing (`src/shared/markdownFences.ts`).
 
 ## Assistant tab design
 
 The Assistant tab in Palette is the single home for agent collaboration on a plan. Rather than a flat list of headings, it is organized into five clear cards so status and next actions are visible at a glance:
 
-1. **Workflow header & primary actions:** Four-step status strip (`Spec`, `Build`, `Code`, `Tests`), primary build trigger, secondary `Refine` and `Write spec` buttons, and a compact model/cost line.
+1. **Workflow header & primary actions:** Four-step status strip (`Plan doc`, `Build`, `Code`, `Tests`), primary action button (`New build`, `Carry on building`, `Rebuild changes`, `Review scripts`, `Fix drift with Agent`, `Resolve stuck units`, `Draft build in Agent`, or `Up to date`), secondary `Refine`, `Write plan doc`, and `Stop` buttons, and a compact model/cost line.
 2. **Needs your input:** Open agent questions (with suggested answer chips and node jump links) and pending chart suggestions (`Accept all`, `Accept`, `Decline`), plus a collapsible history of answered decisions. Collapses cleanly when nothing awaits input.
 3. **Build & code sync:** Five-colour node status breakdown (`Green`, `Yellow`, `Red`, `Blue`, `Grey`) with clickable jump chips, changes since the last build, live build-run progress and review actions when active, and the `Chart and code` drift report with `Refresh`.
 4. **Tests & scenarios:** Always visible even before code is built. Shows total flowchart paths, interactive path walkthrough controls that light up the chart, linked test script status, and the test-script action.
-5. **Spec document:** Compact status card (`Approved`, `Out of date`, or `Not written`) with quick open and rewrite links.
+5. **Plan doc:** Compact status card (`Approved`, `Out of date`, or `Not written`) with quick open link.
 
 ## Flowchart-first testing
 
@@ -67,14 +76,14 @@ The flowchart defines the largest, cleanest grouping of test cases for a STARLIM
 - **Plan `Tests` section:** Collapsible summary in the Plan inspector showing all business test cases across the plan (`+ Add test` with optional step link), a one-click `Walk journeys on chart` bar, and a direct link to the generated STARLIMS test script if one exists.
 - **Canvas journey walkthrough bar:** When any journey is highlighted (from Selected step, Plan, Assistant, or the `•••` menu), a compact floating bar at the top of the chart shows `Journey #N of M`, the milestone summary, Previous/Next stepping, and a Clear button.
 
-### Scheduled for the agent pass
+### Scheduled for the next agent pass
 
 - **Targeted STARLIMS test updates:** When a step, decision, or custom business test case changes, ask the agent to add or update only the affected test procedures in `<Plan>Tests.ssl` rather than rewriting the whole test file.
 - **Manual STARLIMS run notes:** Since SSL runs inside STARLIMS, allow recording which journeys and business test cases were last verified in STARLIMS and flagging stale cases when a step turns Yellow.
 
-## Open questions for the agent pass
+## Open questions for the next agent pass
 
-- **Single-step build scope:** When triggering a build from a single Grey or Yellow step, should the agent edit the owning procedure directly, or refresh the spec first and confirm the diff?
+- **Single-step build scope:** When triggering an autonomous build from a single Grey or Yellow step, should the agent edit the owning procedure directly, or refresh the `.plan.md` first and confirm the diff?
 - **Stage-level builds:** Should building a stage generate/update only procedures mapped to nodes in that stage while leaving neighbouring stages untouched?
 - **Spec gate vs quick build:** Should `Trigger new build` automatically run a lightweight spec update when the chart has minor edits, or always stop for spec approval first?
 - **Model selection & budget:** Keep local models as default for `Refine` and drafts (per `AGENTS.md`), and require explicit confirmation with an estimated unit count before running a paid model on a multi-unit build.
@@ -87,3 +96,5 @@ The flowchart defines the largest, cleanest grouping of test cases for a STARLIM
 - [ADR 0004](adr/0004-opencode-through-its-service-api.md) — opencode service boundary and tool restrictions.
 - [ADR 0005](adr/0005-a-plan-is-a-document-of-its-own.md) — plan document model and code-as-source-of-truth rule.
 - [ADR 0013](adr/0013-the-agent-is-told-the-work-a-question-is-for.md) — ticket context passed to agent turns.
+- [ADR 0052](adr/0052-workspace-sqlite-storage-and-local-history.md) — per-workspace SQLite storage for history and agent threads.
+- [ADR 0053](adr/0053-settings-editor-and-agent-customizations.md) — Settings editor, Agent Customizations, and MCP trust.

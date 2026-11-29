@@ -1,7 +1,7 @@
 // Raw JSON editor view for User (`~/.config/ssl-studio/settings.json`) and
 // Workspace (`.ssl-studio/settings.json`) settings, toggled via `{}` in the
 // Settings Editor header (ADR 0053).
-import { createEffect, createMemo, createSignal, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, Show, snapshot } from "solid-js";
 import { jsonProblem } from "../../shared/jsonCheck";
 import type { SettingsScope } from "../../shared/protocol";
 import { backend } from "../backend";
@@ -10,7 +10,7 @@ import { loadSettings, notify, openFile, state } from "../state";
 
 export function SettingsJsonEditor(props: {
 	scope: SettingsScope;
-	onSaved: () => Promise<void> | void;
+	onSaved: (scope: SettingsScope, prevEffectiveModel?: string) => Promise<void> | void;
 	onSwitchToUi: () => void;
 }) {
 	const [filePath, setFilePath] = createSignal("");
@@ -22,24 +22,32 @@ export function SettingsJsonEditor(props: {
 	const [saving, setSaving] = createSignal(false);
 	const [error, setError] = createSignal("");
 	let reqSeq = 0;
+	let editSeq = 0;
+	let disposed = false;
+	onCleanup(() => {
+		disposed = true;
+	});
 
-	const reload = async (scope: SettingsScope) => {
+	const reload = async (scope: SettingsScope, preserveDraftAfterEditSeq?: number) => {
 		const seq = ++reqSeq;
-		setLoading(true);
+		if (preserveDraftAfterEditSeq === undefined) setLoading(true);
 		setError("");
 		try {
 			const res = await backend.settingsFile(scope);
-			if (seq !== reqSeq) return;
+			if (disposed || seq !== reqSeq) return;
 			setFilePath(res.path);
 			setExists(res.exists);
 			setInWorkspace(res.inWorkspace);
 			setOriginalText(res.text);
-			setDraft(res.text);
+			if (preserveDraftAfterEditSeq === undefined || editSeq === preserveDraftAfterEditSeq) {
+				editSeq++;
+				setDraft(res.text);
+			}
 		} catch (e: any) {
-			if (seq !== reqSeq) return;
+			if (disposed || seq !== reqSeq) return;
 			setError(String(e?.message ?? e));
 		} finally {
-			if (seq === reqSeq) setLoading(false);
+			if (!disposed && seq === reqSeq && preserveDraftAfterEditSeq === undefined) setLoading(false);
 		}
 	};
 
@@ -75,6 +83,7 @@ export function SettingsJsonEditor(props: {
 		if (liveProblem()) return;
 		try {
 			const parsed = JSON.parse(draft().trim() ? draft() : "{}");
+			editSeq++;
 			setDraft(JSON.stringify(parsed, null, 2) + "\n");
 		} catch {
 			// Guarded by liveProblem.
@@ -83,24 +92,34 @@ export function SettingsJsonEditor(props: {
 
 	const saveJson = async () => {
 		if (saving() || liveProblem()) return;
+		const savedScope = props.scope;
+		const savedRoot = snapshot(state).workspace?.root ?? "";
+		const myEditSeq = editSeq;
+		const prevEffectiveModel = snapshot(state).settings.agentModel;
+		const textToSave = draft();
+		const isStillShowing = () =>
+			!disposed && props.scope === savedScope && (savedScope !== "workspace" || (snapshot(state).workspace?.root ?? "") === savedRoot);
 		setSaving(true);
 		setError("");
 		try {
-			const res = await backend.saveSettingsFile(props.scope, draft());
+			const res = await backend.saveSettingsFile(savedScope, textToSave);
 			await loadSettings();
-			await props.onSaved();
-			await reload(props.scope);
+			if (isStillShowing()) {
+				await reload(savedScope, myEditSeq);
+			}
+			await props.onSaved(savedScope, prevEffectiveModel);
 			if (res.strippedUserOnly.length) {
 				notify(
 					`Saved workspace settings. Ignored user-only security keys: ${res.strippedUserOnly.join(", ")}.`,
 				);
 			} else {
-				notify(`Saved ${props.scope === "workspace" ? "Workspace" : "User"} settings.json.`);
+				notify(`Saved ${savedScope === "workspace" ? "Workspace" : "User"} settings.json.`);
 			}
 		} catch (e: any) {
-			setError(String(e?.message ?? e));
+			if (isStillShowing()) setError(String(e?.message ?? e));
+			else notify(`Failed to save ${savedScope === "workspace" ? "Workspace" : "User"} settings.json: ${e?.message ?? e}`, "error");
 		} finally {
-			setSaving(false);
+			if (!disposed) setSaving(false);
 		}
 	};
 
@@ -129,7 +148,7 @@ export function SettingsJsonEditor(props: {
 					<button type="button" disabled={Boolean(liveProblem()) || loading()} onClick={formatJson}>
 						Format
 					</button>
-					<button type="button" disabled={!dirty() || loading()} onClick={() => setDraft(originalText())}>
+					<button type="button" disabled={!dirty() || loading()} onClick={() => { editSeq++; setDraft(originalText()); }}>
 						Revert
 					</button>
 					<Show when={inWorkspace() && exists()}>
@@ -172,7 +191,10 @@ export function SettingsJsonEditor(props: {
 				spellcheck="false"
 				disabled={loading()}
 				value={draft()}
-				onInput={(e) => setDraft(e.currentTarget.value)}
+				onInput={(e) => {
+					editSeq++;
+					setDraft(e.currentTarget.value);
+				}}
 				onKeyDown={(e) => {
 					if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
 						e.preventDefault();

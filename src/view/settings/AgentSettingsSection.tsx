@@ -1,14 +1,18 @@
 // Agent & AI settings section inside the VS Code-style Settings Editor (ADR 0053):
 // exposes agentModel, agentOwnModels, agentServerUrl, and agentServerConfig with
 // clear User-only security lock guidance plus direct entry points to Agent Customizations & MCP.
-import { createEffect, createSignal, Show, untrack } from "solid-js";
+import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
+import { validateAgentServerUrl } from "../../shared/agentCustomizations";
+import { isLocalModelRef, parseModelRef } from "../../shared/agentModels";
 import type { Settings, SettingsScope } from "../../shared/protocol";
 import {
 	isSettingDefinedInScope,
 	SETTINGS_SCHEMA_MAP,
 	type SettingsLayers,
 } from "../../shared/settingsSchema";
+import { resetChatSession } from "../agent/store";
 import { openCustomizations } from "../commands";
+import { choose } from "../dialogs";
 import { Icon } from "../Icon";
 import { notify, state } from "../state";
 
@@ -21,15 +25,24 @@ function FieldInput(props: {
 	onCommit: (value: string) => Promise<boolean>;
 }) {
 	const [draft, setDraft] = createSignal(untrack(() => props.value));
+	let editSeq = 0;
+	let disposed = false;
+	onCleanup(() => {
+		disposed = true;
+	});
 	createEffect(
 		() => props.value,
 		(v) => {
+			editSeq++;
 			setDraft(v);
 		},
 	);
 	const commit = async () => {
-		const ok = await props.onCommit(draft());
-		if (!ok) setDraft(untrack(() => props.value));
+		const mySeq = ++editSeq;
+		const val = untrack(draft);
+		await props.onCommit(val);
+		// Snap back to the canonical persisted value (e.g. trimmed or normalized URL) only if the user hasn't typed again meanwhile.
+		if (!disposed && mySeq === editSeq) setDraft(untrack(() => props.value));
 	};
 	return (
 		<Show
@@ -43,7 +56,10 @@ function FieldInput(props: {
 					disabled={props.disabled}
 					placeholder={props.placeholder}
 					value={draft()}
-					onInput={(e) => setDraft(e.currentTarget.value)}
+					onInput={(e) => {
+						editSeq++;
+						setDraft(e.currentTarget.value);
+					}}
 					onChange={() => void commit()}
 					onKeyDown={(e) => {
 						if (e.isComposing || e.keyCode === 229) return;
@@ -63,7 +79,10 @@ function FieldInput(props: {
 				disabled={props.disabled}
 				placeholder={props.placeholder}
 				value={draft()}
-				onInput={(e) => setDraft(e.currentTarget.value)}
+				onInput={(e) => {
+					editSeq++;
+					setDraft(e.currentTarget.value);
+				}}
 				onChange={() => void commit()}
 			/>
 		</Show>
@@ -137,7 +156,11 @@ export function AgentSettingsSection(props: {
 								type="button"
 								class="settings-reset-btn"
 								title="Reset Default agent model"
-								onClick={() => void props.onSaveUser("agentModel", null)}
+								onClick={() => {
+									void props.onSaveUser("agentModel", null).then((ok) => {
+										if (ok) resetChatSession();
+									});
+								}}
 							>
 								<Icon name="discard" />
 							</button>
@@ -150,7 +173,29 @@ export function AgentSettingsSection(props: {
 							disabled={lockedInWorkspace()}
 							placeholder="e.g. ollama/qwen2.5-coder:32b"
 							value={state.settings.agentModel ?? ""}
-							onCommit={(raw) => props.onSaveUser("agentModel", raw.trim() || null)}
+							onCommit={async (raw) => {
+								const trimmed = raw.trim();
+								if (!trimmed) {
+									const saved = await props.onSaveUser("agentModel", null);
+									if (saved) resetChatSession();
+									return saved;
+								}
+								const parsed = parseModelRef(trimmed);
+								if (!parsed) {
+									notify(`Invalid model "${trimmed}". Expected "provider/model" (for example, ollama/qwen2.5-coder:32b).`, "error");
+									return false;
+								}
+								if (!isLocalModelRef(trimmed, state.settings.agentOwnModels)) {
+									const ok = await choose(
+										`${parsed.providerID}/${parsed.id} is not a local model and may incur provider charges. Set it as your default Agent model?`,
+										["Use paid model"],
+									);
+									if (!ok) return false;
+								}
+								const saved = await props.onSaveUser("agentModel", `${parsed.providerID}/${parsed.id}`);
+								if (saved) resetChatSession();
+								return saved;
+							}}
 						/>
 					</div>
 				</div>
@@ -220,7 +265,17 @@ export function AgentSettingsSection(props: {
 							disabled={lockedInWorkspace()}
 							placeholder="Leave empty to run private opencode server"
 							value={state.settings.agentServerUrl ?? ""}
-							onCommit={(raw) => props.onSaveUser("agentServerUrl", raw.trim() || null)}
+							onCommit={async (raw) => {
+								const trimmed = raw.trim();
+								if (!trimmed) return props.onSaveUser("agentServerUrl", null);
+								try {
+									const clean = validateAgentServerUrl(trimmed, false);
+									return props.onSaveUser("agentServerUrl", clean);
+								} catch (e: any) {
+									notify(String(e?.message ?? e), "error");
+									return false;
+								}
+							}}
 						/>
 					</div>
 				</div>

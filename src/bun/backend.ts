@@ -18,6 +18,7 @@ import { Unsaved, unsavedNotKept } from "./unsaved";
 import { fileKey, WorkspaceFiles } from "./workspace";
 import { Git } from "./git";
 import { Agent } from "./agent";
+import { AgentThreadsStore } from "./agentThreads";
 import { formatDocument } from "./format";
 import { TerminalManager } from "./terminal";
 
@@ -92,6 +93,7 @@ export type Host = {
 export function createBackend(host: Host, initial?: string) {
 	let files: WorkspaceFiles | null = null;
 	let history: History | null = null;
+	let agentThreads: AgentThreadsStore | null = null;
 	let lsp: LspProcess | null = null;
 	let lspPath = "";
 	let lspRestartSeq = 0;
@@ -112,7 +114,35 @@ export function createBackend(host: Host, initial?: string) {
 	const customizations = new CustomizationsStore(() => files?.root ?? null);
 	// SSL_STUDIO_OPENCODE replaces the opencode command (tests use test/fake-opencode.ts).
 	const command = parseOpencodeCommandEnv(process.env.SSL_STUDIO_OPENCODE);
-	const agent = new Agent((type, data) => host.emit("agent", { type, data }), () => files?.root ?? null, command);
+	const agent = new Agent(
+		(type, data) => host.emit("agent", { type, data }),
+		() => files?.root ?? null,
+		command,
+		(line) => {
+			if (!disposed) host.emit("output", { channel: "agent", text: line });
+		},
+	);
+	let agentConfigChain: Promise<void> = Promise.resolve();
+	const syncAgentConfig = (): Promise<void> => {
+		if (disposed) return Promise.resolve();
+		const run = agentConfigChain.then(async () => {
+			if (disposed) return;
+			const { effective, user } = await settings.load();
+			if (disposed) return;
+			const confirmedModels = typeof user.agentModel === "string" && user.agentModel.trim() ? [user.agentModel.trim()] : [];
+			const mcpServers = customizations.listMcpServers();
+			agent.configure({
+				serverConfig: effective.agentServerConfig,
+				serverUrl: effective.agentServerUrl,
+				model: effective.agentModel,
+				ownModels: effective.agentOwnModels,
+				confirmedModels,
+				mcpServers,
+			});
+		});
+		agentConfigChain = run.catch(() => {});
+		return run;
+	};
 
 	const need = () => {
 		if (!files) throw new Error("no workspace open");
@@ -199,7 +229,11 @@ export function createBackend(host: Host, initial?: string) {
 	async function loadInfo(): Promise<Info> {
 		const seq = ++infoSeq;
 		const { effective } = await settings.load();
-		const [lspStatus, opencode, systemDark] = await Promise.all([findLsp(effective.lspPath), findOpencode(), systemPrefersDark()]);
+		const [lspStatus, opencode, systemDark] = await Promise.all([
+			findLsp(effective.lspPath),
+			findOpencode(effective.agentServerUrl, command),
+			systemPrefersDark(),
+		]);
 		const next: Info = { systemDark, app: host.app, lsp: lspStatus, opencode, host: host.kind, selftest: Boolean(process.env.SSL_STUDIO_SELFTEST), selftestCycle: Boolean(process.env.SSL_STUDIO_SELFTEST_CYCLE), selftestClose: Boolean(process.env.SSL_STUDIO_SELFTEST_CLOSE) };
 		if (!disposed && seq === infoSeq) info = next;
 		return next;
@@ -210,14 +244,18 @@ export function createBackend(host: Host, initial?: string) {
 		// Validate and construct BEFORE tearing down the active workspace so a bad path leaves it intact.
 		const nextFiles = new WorkspaceFiles(path);
 		const nextHistory = new History(nextFiles.root);
+		const nextAgentThreads = new AgentThreadsStore(nextFiles.root);
 		const seq = ++openSeq;
 
 		const prevFiles = files;
 		const prevHistory = history;
+		const prevAgentThreads = agentThreads;
 		const prevLsp = lsp;
 		const prevAsked = asked;
+		const folderChanged = Boolean(prevFiles && fileKey(prevFiles.root) !== fileKey(nextFiles.root));
 		files = nextFiles;
 		history = nextHistory;
+		agentThreads = nextAgentThreads;
 		wasOpen.add(fileKey(nextFiles.root));
 		lsp = null;
 		lspPath = "";
@@ -225,10 +263,11 @@ export function createBackend(host: Host, initial?: string) {
 		asked = null;
 		prevFiles?.close();
 		prevHistory?.close();
+		prevAgentThreads?.close();
 		prevLsp?.stop();
 		if (prevLsp || lspState.state !== "stopped") emitLspState({ state: "stopped" });
 		prevAsked?.git.dispose();
-		if (prevFiles && fileKey(prevFiles.root) !== fileKey(nextFiles.root)) {
+		if (folderChanged) {
 			terminals.disposeAll();
 		}
 
@@ -245,10 +284,17 @@ export function createBackend(host: Host, initial?: string) {
 		// folder that is full, or read-only) the view stayed on the old folder with the backend on the new one, every
 		// save "outside the workspace".
 		try {
+			// Immediately interrupt/clear old workspace sessions and tear down a private opencode child when switching folders
+			// so Workspace A's cwd and MCP servers never leak into Workspace B.
+			await agent.workspaceChanged(folderChanged).catch((e) => console.error(`The agent's sessions of the folder before were not ended: ${e?.message ?? e}`));
+			if (!isStale()) {
+				await syncAgentConfig().catch((e) => console.error(`The agent's settings for the opened folder were not refreshed: ${e?.message ?? e}`));
+			}
 			await recent(nextFiles.root).catch((e) => console.error(`The list of recent folders was not written: ${e?.message ?? e}`));
 			if (isStale()) {
 				nextFiles.close();
 				nextHistory.close();
+				nextAgentThreads.close();
 				return { root: nextFiles.root, name: basename(nextFiles.root) };
 			}
 			if (restartSeq === lspRestartSeq) {
@@ -256,6 +302,7 @@ export function createBackend(host: Host, initial?: string) {
 				if (isStale()) {
 					nextFiles.close();
 					nextHistory.close();
+					nextAgentThreads.close();
 					return { root: nextFiles.root, name: basename(nextFiles.root) };
 				}
 				if (restartSeq === lspRestartSeq) {
@@ -283,10 +330,10 @@ export function createBackend(host: Host, initial?: string) {
 					}
 				}
 			}
-			await agent.workspaceChanged().catch((e) => console.error(`The agent's sessions of the folder before were not ended: ${e?.message ?? e}`));
 			if (isStale()) {
 				nextFiles.close();
 				nextHistory.close();
+				nextAgentThreads.close();
 				startedLsp?.stop();
 				return { root: nextFiles.root, name: basename(nextFiles.root) };
 			}
@@ -295,6 +342,7 @@ export function createBackend(host: Host, initial?: string) {
 			if (isStale()) {
 				nextFiles.close();
 				nextHistory.close();
+				nextAgentThreads.close();
 				startedLsp?.stop();
 				throw e;
 			}
@@ -803,17 +851,45 @@ export function createBackend(host: Host, initial?: string) {
 		linksTo: async (path) => linksTo(need(), path),
 		namesIn: async () => namesIn(need()),
 		settings: () => settings.load(),
-		saveSettings: (scope, patch) => settings.save(scope, patch),
+		saveSettings: async (scope, patch) => {
+			const res = await settings.save(scope, patch);
+			if (scope === "user") {
+				if (patch && ("agentServerUrl" in patch || "lspPath" in patch)) {
+					infoSeq++;
+					info = null;
+				}
+				await syncAgentConfig();
+			}
+			return res;
+		},
 		settingsFile: (scope) => settings.readFile(scope),
-		saveSettingsFile: (scope, text) => settings.writeFile(scope, text),
+		saveSettingsFile: async (scope, text) => {
+			const res = await settings.writeFile(scope, text);
+			if (scope === "user") {
+				infoSeq++;
+				info = null;
+				await syncAgentConfig();
+			}
+			return res;
+		},
 		customizations: async () => customizations.list(),
 		customizationRead: async (path) => customizations.read(path),
 		customizationSave: (path, text) => customizations.save(path, text),
 		customizationCreate: (request) => customizations.create(request),
 		customizationDelete: (path) => customizations.remove(path),
-		mcpSave: (scope, server) => customizations.saveMcpServer(scope, server),
-		mcpDelete: (scope, id) => customizations.deleteMcpServer(scope, id),
-		mcpSetTrust: (id, fingerprint, trusted) => customizations.setMcpTrust(id, fingerprint, trusted),
+		mcpSave: async (scope, server) => {
+			await customizations.saveMcpServer(scope, server);
+			await syncAgentConfig();
+		},
+		mcpDelete: async (scope, id) => {
+			const removed = await customizations.deleteMcpServer(scope, id);
+			if (removed) await syncAgentConfig();
+			return removed;
+		},
+		mcpSetTrust: async (id, fingerprint, trusted) => {
+			await customizations.setMcpTrust(id, fingerprint, trusted);
+			await syncAgentConfig();
+		},
 		themes: () => settings.themes(),
 		importTheme: async () => {
 			const path = await host.pick("file");
@@ -880,18 +956,50 @@ export function createBackend(host: Host, initial?: string) {
 		},
 		lspState: async () => lspState,
 		agent: async (method, args) => {
-			const { effective, user } = await settings.load();
-			const confirmedModels = typeof user.agentModel === "string" && user.agentModel.trim() ? [user.agentModel.trim()] : [];
-			const mcpServers = customizations.list().mcpServers;
-			agent.configure({
-				serverConfig: effective.agentServerConfig,
-				serverUrl: effective.agentServerUrl,
-				model: effective.agentModel,
-				ownModels: effective.agentOwnModels,
-				confirmedModels,
-				mcpServers,
-			});
+			if (disposed) throw new Error("backend is disposed");
+			if (method !== "status" && method !== "interrupt" && method !== "stop" && method !== "closeSession") {
+				await syncAgentConfig();
+			}
 			return agent.call(method, args);
+		},
+		agentThreadsList: async (expectedRoot) => {
+			if (disposed || !agentThreads || !files) return [];
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) return [];
+			return agentThreads.list();
+		},
+		agentThreadLoad: async (id, expectedRoot) => {
+			if (disposed || !agentThreads || !files) return null;
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) return null;
+			return agentThreads.load(id);
+		},
+		agentThreadSave: async (thread, expectedRoot) => {
+			if (disposed || !agentThreads || !files) throw new Error("no workspace open");
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) {
+				throw new Error("workspace changed before saving agent thread");
+			}
+			await agentThreads.save(thread);
+		},
+		agentThreadPin: async (id, pinned, expectedRoot) => {
+			if (disposed || !agentThreads || !files) return false;
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) return false;
+			return agentThreads.setPinned(id, pinned);
+		},
+		agentThreadDelete: async (id, expectedRoot) => {
+			if (disposed || !agentThreads || !files) return false;
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) return false;
+			return agentThreads.remove(id);
+		},
+		agentThreadsClear: async (keepPinned = true, expectedRoot) => {
+			if (disposed || !agentThreads || !files) return 0;
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) return 0;
+			return agentThreads.clear(keepPinned);
+		},
+		agentThreadsImportLegacy: async (threads, expectedRoot) => {
+			if (disposed || !agentThreads || !files) throw new Error("no workspace open");
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) {
+				throw new Error("workspace changed before migrating legacy agent threads");
+			}
+			return agentThreads.importLegacy(threads);
 		},
 		terminalProfiles: async () => terminals.profiles(),
 		terminalList: async () => terminals.list(),
@@ -975,6 +1083,8 @@ export function createBackend(host: Host, initial?: string) {
 			files = null;
 			history?.close();
 			history = null;
+			agentThreads?.close();
+			agentThreads = null;
 			lsp?.stop();
 			lsp = null;
 			lspPath = "";

@@ -13,7 +13,7 @@ import { review, openReview, type Check } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import { parseCustomAgentDocument, parsePromptFileDocument, parseSkillDocument, type AgentCustomizationsSnapshot } from "../../shared/agentCustomizations";
 import { activeDoc, activePath, applyText, canonical, documents, notify, openFile, save, scriptsCameTo, setState, state } from "../state";
-import { agent, ask, chatSessionEpoch, chooseModel, clearEntries, clearSavedThreads, currentModel, interrupt, isSessionBreak, resume, safely, setAgent, start, startNewThread, stop, switchThread, syncWorkspaceThreads, type Entry } from "./store";
+import { agent, ask, chatSessionEpoch, chooseModel, clearEntries, clearSavedThreads, currentModel, currentModelNow, deleteThread, interrupt, isSessionBreak, pinThread, resume, safely, setAgent, start, startNewThread, stop, switchThread, syncWorkspaceThreads, type Entry } from "./store";
 import {
 	applySimpleUnifiedDiff,
 	composeQuestion,
@@ -21,17 +21,19 @@ import {
 	createContextAccumulator,
 	extractFencedBlocks,
 	groupModels,
+	hashContextText,
 	modelRef,
 	stepAction,
 	type FencedBlock,
 	type PreparedContextResult,
 } from "./logic";
-import { followReplyLink, renderReply } from "./markdown";
-import { notePath, proposalOf, runStep, showReview, startTidy, STEPS, tidy } from "./tidy";
+import { buildReplyLinkIndex, followReplyKeyDown, followReplyLink, renderReply, type ReplyLinkIndex } from "./markdown";
+import { notePath, proposalOf, resetTidy, runStep, showReview, startTidy, STEPS, tidy } from "./tidy";
 import { isAllowedContextPath } from "../plan/assist";
 import { parseCsv } from "../../shared/csv";
 import { checkTables } from "../../shared/docTables";
 import { frontMatter, many, withFrontMatter } from "../../shared/frontMatter";
+import { wrapInCodeFence } from "../../shared/markdownFences";
 import { extractPlanTestCasesFromMarkdown, formatAgentThreadMarkdown, planMarkdownReviewExtraction, type ExtractedPlanTestCase } from "../../shared/menuBar";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { summarizePlanForPrompt } from "../../shared/planSummary";
@@ -41,7 +43,7 @@ import { keysIn, ticketColumn } from "../../shared/registryTickets";
 import { extractSchemaPreview, hasSchemaTables, referencedSchemaTables } from "../../shared/schemaIndex";
 import { renderTemplate } from "../../shared/templater";
 import { cut, docsGoverningFile, MAX_WORK_PROMPT_CHARS, ticketAtHand as listedTicketAtHand, ticketForFile, ticketWork, workFor, type WorkTextOptions } from "../../shared/workContext";
-import { backend } from "../backend";
+import { backend, fileExists } from "../backend";
 import { ask as askDialog, browseWorkspaceFile, choose, quickPick, quickPickMany } from "../dialogs";
 import { refreshDocAudit } from "../docAudit";
 import { gitStatus, gitVersion } from "../git";
@@ -51,13 +53,29 @@ import { appendNoteToTicket, promoteToKnowledge, saveAsSnippet, staleCatalogSumm
 import { languageFor } from "../editor/languages";
 import { recall, remember } from "../graph/canvas";
 
-/** Pending draft handed into AgentPanel from another panel (e.g. stale catalog reconciliation). */
-const [pendingDraft, setPendingDraft] = createSignal<{ text: string; cleanContext?: boolean; seq: number } | null>(null);
+export type AgentDraftOptions = {
+	cleanContext?: boolean;
+	ticket?: string;
+	attachFiles?: string[];
+	withGoverningDocs?: boolean;
+};
+
+/** Pending draft handed into AgentPanel from another panel (e.g. Plan handoffs, stale catalog reconciliation). */
+const [pendingDraft, setPendingDraft] = createSignal<(AgentDraftOptions & { text: string; originRoot: string; seq: number }) | null>(null);
 let draftSeq = 0;
 
 /** Opens the Agent panel and pre-fills the composer box with `text` (never auto-sends). */
-export function openAgentWithDraft(text: string, opts?: { cleanContext?: boolean }) {
-	setPendingDraft({ text, cleanContext: opts?.cleanContext, seq: ++draftSeq });
+export function openAgentWithDraft(text: string, opts?: AgentDraftOptions) {
+	ensureAgentWorkspace();
+	setPendingDraft({
+		text,
+		originRoot: snapshot(state).workspace?.root ?? "",
+		cleanContext: opts?.cleanContext,
+		ticket: opts?.ticket,
+		attachFiles: opts?.attachFiles,
+		withGoverningDocs: opts?.withGoverningDocs,
+		seq: ++draftSeq,
+	});
 	showPanel("agent");
 }
 
@@ -78,7 +96,10 @@ export function attachFileToAgent(path: string) {
 	notify(`Attached ${baseName(path)} to Agent context.`);
 }
 
-// Module-level Agent context controls so `Ctrl+Shift+H` (`commands.ts`) and `AgentPanel` share the exact same selections.
+// Module-level Agent context & draft controls so panel switches preserve unsent work and `Ctrl+Shift+H` shares the exact same selections.
+const [draft, setDraft] = createSignal("");
+const [withSelection, setWithSelection] = createSignal(true);
+const [activeReplyIndex, setActiveReplyIndex] = createSignal<ReplyLinkIndex | undefined>(undefined);
 const [withWork, setWithWork] = createSignal(recall("agent.withWork") !== "no");
 type AgentContextState = {
 	root: string | null;
@@ -110,6 +131,7 @@ const [sentTick, setSentTick] = createSignal(0);
 /** Synchronous preparing lock held across async context assembly before `ask()` sets `agent.busy`. */
 const [preparing, setPreparing] = createSignal(false);
 let preparingLock = false;
+let preparingEpoch = 0;
 
 const CODE_FILE_RE = /\.(ssl|srvscr|ds|sql|ddl|pks|pkb|xfd|xml|js|ts|css|html)$/i;
 
@@ -127,6 +149,13 @@ function ensureAgentWorkspace(): boolean {
 	const curRoot = rawRoot ? canonical(rawRoot) : null;
 	if (curRoot === lastWorkspaceRoot) return false;
 	lastWorkspaceRoot = curRoot;
+	preparingEpoch++;
+	preparingLock = false;
+	setPreparing(false);
+	setPendingDraft((cur) => (cur && cur.originRoot !== (rawRoot ?? "") ? null : cur));
+	setActiveReplyIndex(undefined);
+	setDraft("");
+	setWithSelection(true);
 	setAgentCtx((s) => {
 		s.root = curRoot;
 		s.pickedTicket = null;
@@ -205,6 +234,17 @@ export function currentAgentContext(): { includeWork: boolean; ticket: string; w
 	};
 }
 
+/** Human-readable status text for each Tidy step state. */
+const STEP_LABEL: Record<string, string> = {
+	pending: "Pending",
+	running: "Running",
+	review: "In review",
+	accepted: "Accepted",
+	rejected: "Rejected",
+	unchanged: "Unchanged",
+	failed: "Failed",
+};
+
 /** A step's state as a mark: not yet, under way, waiting to be looked at, taken, turned down, nothing to change, failed. */
 const STEP_ICON: Record<string, IconName> = { pending: "circle-outline", running: "sync", review: "eye", accepted: "pass-filled", rejected: "close", unchanged: "dash", failed: "error" };
 const NEW_CONVERSATION = "New conversation: the next question starts fresh. The agent will not see the earlier ones.";
@@ -240,13 +280,13 @@ function tableSearchPlace(doc: { model: monaco.editor.ITextModel; binary?: unkno
 		const editor = activeEditor();
 		const model = editor?.getModel();
 		const selection = editor?.getSelection();
-		if (model && selection && !selection.isEmpty()) return { model, selection };
+		if (model && !model.isDisposed() && selection && !selection.isEmpty()) return { model, selection };
 	}
-	return doc && !doc.binary ? { model: doc.model, selection: null } : null;
+	return doc && !doc.binary && !doc.model.isDisposed() ? { model: doc.model, selection: null } : null;
 }
 
-async function readForPrompt(path: string): Promise<string | null> {
-	const root = snapshot(state).workspace?.root;
+async function readForPrompt(path: string, rootOverride?: string): Promise<string | null> {
+	const root = rootOverride ?? snapshot(state).workspace?.root;
 	if (!root || !isInside(root, path)) return null;
 	const rel = relativeTo(root, path).replace(/\\/g, "/");
 	if (!isAllowedContextPath(rel)) return null;
@@ -256,7 +296,7 @@ async function readForPrompt(path: string): Promise<string | null> {
 }
 
 /** Builds ticket-filtered registry rows when a ticket is active, or a compact registry index when standalone. */
-async function buildRegistrySlice(all: DocFile[], ticketKey: string): Promise<string> {
+async function buildRegistrySlice(all: DocFile[], ticketKey: string, rootOverride?: string): Promise<string> {
 	const regs = all.filter((d) => d.group === "registries" && /\.(csv|tsv)$/i.test(d.name));
 	if (!regs.length) return "";
 	if (ticketKey) {
@@ -264,7 +304,7 @@ async function buildRegistrySlice(all: DocFile[], ticketKey: string): Promise<st
 		const knownSet = new Set([ticketLower]);
 		const parts: string[] = [];
 		for (const reg of regs) {
-			const csvText = await readForPrompt(reg.path);
+			const csvText = await readForPrompt(reg.path, rootOverride);
 			if (!csvText) continue;
 			const parsed = parseCsv(csvText);
 			const tCol = ticketColumn(parsed);
@@ -354,15 +394,6 @@ function formatGoverningDocExcerpt(doc: DocFile, raw: string): string {
 	return cut(body || clean, 1800);
 }
 
-function wrapDiffFence(body: string): string {
-	let ticks = 3;
-	for (const m of body.matchAll(/`{3,}/g)) {
-		if (m[0].length >= ticks) ticks = m[0].length + 1;
-	}
-	const fence = "`".repeat(ticks);
-	return `${fence}diff\n${body}\n${fence}`;
-}
-
 /** Fetches compact staged + unstaged unified diff via `backend.gitDiff` (falling back cleanly outside git). */
 async function buildGitDiffSlice(): Promise<string> {
 	const [stagedDiff, unstagedDiff] = await Promise.all([
@@ -370,8 +401,8 @@ async function buildGitDiffSlice(): Promise<string> {
 		backend.gitDiff({ maxBytes: 24000 }).catch(() => ""),
 	]);
 	const chunks: string[] = [];
-	if (stagedDiff.trim()) chunks.push(`STAGED GIT DIFF:\n${wrapDiffFence(cut(stagedDiff.trim(), 5500))}`);
-	if (unstagedDiff.trim()) chunks.push(`UNSTAGED GIT DIFF:\n${wrapDiffFence(cut(unstagedDiff.trim(), 5500))}`);
+	if (stagedDiff.trim()) chunks.push(`STAGED GIT DIFF:\n${wrapInCodeFence(cut(stagedDiff.trim(), 5500), "diff")}`);
+	if (unstagedDiff.trim()) chunks.push(`UNSTAGED GIT DIFF:\n${wrapInCodeFence(cut(unstagedDiff.trim(), 5500), "diff")}`);
 	if (!chunks.length) return "";
 	return cut(chunks.join("\n\n"), 9500);
 }
@@ -389,12 +420,15 @@ type PreparedContextSnapshot = {
 	activePath?: string | null;
 	activeDoc?: ReturnType<typeof activeDoc>;
 	gitStatus?: ReturnType<typeof gitStatus>;
+	activeCustomAgent?: AgentContextState["activeCustomAgent"];
+	attachedSkills?: AgentContextState["attachedSkills"];
 };
 
 /**
- * Computes the exact pending context delta (ticket work, Git diff, governing docs, schema,
- * referenced tables, registries, STATE.md, attached files) with content-hash change detection
- * and incremental `MAX_WORK_PROMPT_CHARS` budgeting so slices that don't fit are never marked sent.
+ * Computes the exact pending context delta (persona/skills, ticket work, Git diff,
+ * governing docs, schema, referenced tables, registries, STATE.md, attached files)
+ * with content-hash change detection and incremental `MAX_WORK_PROMPT_CHARS` budgeting
+ * so slices that don't fit are never marked sent.
  */
 async function prepareContextDelta(
 	ticket: string,
@@ -411,26 +445,60 @@ async function prepareContextDelta(
 	contextSnapshot?: PreparedContextSnapshot,
 ): Promise<PreparedContext> {
 	const curState = snapshot(state);
+	const ctxNow = snapshot(agentCtx);
 	const root = contextSnapshot?.root ?? (curState.workspace?.root ?? "");
 	const all = (contextSnapshot?.allDocs ?? untrack(docs)).filter((d) => d.exists && !isCatalog(d));
 	const activePathNow = contextSnapshot !== undefined ? (contextSnapshot.activePath ?? null) : (curState.groups[curState.activeGroup]?.active ?? null);
 	const activeDocNow = contextSnapshot !== undefined ? contextSnapshot.activeDoc : (activePathNow ? documents.get(activePathNow) : undefined);
 	const gitStatusNow = contextSnapshot !== undefined ? contextSnapshot.gitStatus : untrack(gitStatus);
+	const customAgent = contextSnapshot?.activeCustomAgent !== undefined ? contextSnapshot.activeCustomAgent : ctxNow.activeCustomAgent;
+	const attachedSkills = contextSnapshot?.attachedSkills !== undefined ? contextSnapshot.attachedSkills : ctxNow.attachedSkills;
 	const { addSlice, finish } = createContextAccumulator(alreadySent, MAX_WORK_PROMPT_CHARS, cut);
+
+	// 0. Selected Custom Agent persona & explicitly attached Skills come first so bulky optional slices never crowd them out (ADR 0053, ADR 0004).
+	if (customAgent) {
+		try {
+			const res = await backend.customizationRead(customAgent.path);
+			const parsed = parseCustomAgentDocument(res.text, customAgent.name);
+			if (parsed.body) {
+				addSlice(
+					`agent:${customAgent.id}`,
+					`agent:${parsed.name}`,
+					`CUSTOM AGENT PERSONA (${parsed.name}):\n${cut(parsed.body, 3200)}`,
+				);
+			}
+		} catch {
+			// Skip if persona file was removed.
+		}
+	}
+	for (const sk of attachedSkills) {
+		try {
+			const res = await backend.customizationRead(sk.path);
+			const parsed = parseSkillDocument(res.text, sk.name);
+			if (parsed.body) {
+				addSlice(
+					`skill:${sk.id}`,
+					`skill:${parsed.name}`,
+					`AGENT SKILL (${parsed.name}):\n${cut(parsed.body, 3500)}`,
+				);
+			}
+		} catch {
+			// Skip if skill file was removed.
+		}
+	}
 
 	// 1. Core ticket work (without standalone toggles so each slice is independently hash-tracked across Turn 1 and Turn 2+).
 	const sentByTicket = new Set<string>();
 	if (ticket) {
+		const ticketKey = `ticket:${ticket.toLowerCase()}`;
+		const wf = workFor(all, ticket);
 		const work = await untrack(() => workPrompt(ticket, { includeSchema: false, includeRegistries: false, includeState: false, ticketFiles: [] }));
-		if (work) {
-			if (addSlice(`ticket:${ticket.toLowerCase()}`, work.label, work.text)) {
-				const wf = workFor(all, ticket);
-				if (wf) {
-					sentByTicket.add(canonical(wf.ticket.path));
-					for (const s of wf.specs) sentByTicket.add(canonical(s.path));
-					for (const p of wf.plans ?? []) sentByTicket.add(canonical(p.path));
-				}
-			}
+		const addedNow = work ? addSlice(ticketKey, work.label, work.text) : false;
+		const alreadyCurrent = Boolean(work && work.text.trim() && alreadySent.get(ticketKey) === hashContextText(work.text.trim()));
+		if ((addedNow || alreadyCurrent) && wf) {
+			sentByTicket.add(canonical(wf.ticket.path));
+			for (const s of wf.specs) sentByTicket.add(canonical(s.path));
+			for (const p of (wf.plans ?? []).slice(0, 6)) sentByTicket.add(canonical(p.path));
 		}
 	}
 
@@ -446,7 +514,7 @@ async function prepareContextDelta(
 		for (const item of govItems) {
 			const dk = canonical(item.file.path);
 			if (sentByTicket.has(dk)) continue;
-			const raw = await readForPrompt(item.file.path);
+			const raw = await readForPrompt(item.file.path, root);
 			if (raw === null) continue;
 			const rel = relativeTo(root, item.file.path).replace(/\\/g, "/");
 			const excerpt = formatGoverningDocExcerpt(item.file, raw);
@@ -463,7 +531,7 @@ async function prepareContextDelta(
 	if (workOpts.includeState) {
 		const stDoc = all.find((d) => d.group === "project" && /^state\.md$/i.test(d.name));
 		if (stDoc) {
-			const txt = await readForPrompt(stDoc.path);
+			const txt = await readForPrompt(stDoc.path, root);
 			if (txt?.trim()) {
 				addSlice("state", "STATE.md", "PROJECT STATE (STATE.md):\n" + cut(txt.replace(/\r\n/g, "\n").trim(), 1800));
 			}
@@ -493,7 +561,7 @@ async function prepareContextDelta(
 		if (refTables.length) {
 			const blocks: string[] = [];
 			for (const tDoc of refTables) {
-				const raw = await readForPrompt(tDoc.path);
+				const raw = await readForPrompt(tDoc.path, root);
 				if (raw !== null) {
 					blocks.push(`### ${tDoc.title || tDoc.name}\n${extractSchemaPreview(tDoc, raw, 24)}`);
 				}
@@ -511,53 +579,20 @@ async function prepareContextDelta(
 	// 4. Project Registries (unified across Turn 1 and Turn 2+: ticket-filtered rows when a ticket is active!).
 	if (workOpts.includeRegistries) {
 		const regKey = ticket ? `registries:${ticket.toLowerCase()}` : "registries:all";
-		const regText = await buildRegistrySlice(all, ticket);
+		const regText = await buildRegistrySlice(all, ticket, root);
 		if (regText) addSlice(regKey, "registries", regText);
 	}
 
 	// 5. Attached files (strictly guarded inside the active workspace root and excluding hidden dotfiles).
 	for (const tf of workOpts.ticketFiles ?? []) {
 		if (!root || !isInside(root, tf.path) || !isAllowedContextPath(relativeTo(root, tf.path))) continue;
-		const content = await readForPrompt(tf.path);
+		const content = await readForPrompt(tf.path, root);
 		if (content !== null) {
 			addSlice(
 				`file:${canonical(tf.path)}`,
 				baseName(tf.rel),
 				`ATTACHED FILE ${tf.rel}:\n${cut(content.replace(/\r\n/g, "\n"), 3500)}`,
 			);
-		}
-	}
-
-	// 6. Selected Custom Agent persona & explicitly attached Skills (ADR 0053, deterministic prompt injection per ADR 0004).
-	const ctxNow = snapshot(agentCtx);
-	if (ctxNow.activeCustomAgent) {
-		try {
-			const res = await backend.customizationRead(ctxNow.activeCustomAgent.path);
-			const parsed = parseCustomAgentDocument(res.text, ctxNow.activeCustomAgent.name);
-			if (parsed.body) {
-				addSlice(
-					`agent:${ctxNow.activeCustomAgent.id}`,
-					`agent:${parsed.name}`,
-					`CUSTOM AGENT PERSONA (${parsed.name}):\n${cut(parsed.body, 3200)}`,
-				);
-			}
-		} catch {
-			// Skip if persona file was removed.
-		}
-	}
-	for (const sk of ctxNow.attachedSkills) {
-		try {
-			const res = await backend.customizationRead(sk.path);
-			const parsed = parseSkillDocument(res.text, sk.name);
-			if (parsed.body) {
-				addSlice(
-					`skill:${sk.id}`,
-					`skill:${parsed.name}`,
-					`AGENT SKILL (${parsed.name}):\n${cut(parsed.body, 3500)}`,
-				);
-			}
-		} catch {
-			// Skip if skill file was removed.
 		}
 	}
 
@@ -569,6 +604,7 @@ async function runAskAbout(
 	includeSelection: boolean,
 	includeWork = false,
 	extra?: { ticket?: string; workOptions?: WorkTextOptions },
+	releasePreparing?: () => void,
 ) {
 	ensureAgentWorkspace();
 	const curState = snapshot(state);
@@ -607,16 +643,25 @@ async function runAskAbout(
 			activePath: path,
 			activeDoc: path ? documents.get(path) : undefined,
 			gitStatus: untrack(gitStatus),
+			activeCustomAgent: ctx.activeCustomAgent,
+			attachedSkills: ctx.attachedSkills,
 		},
 	);
-	if (!sameWorkspace()) return;
+	if (!sameWorkspace()) return false;
 	// The conversation's session was ended while the context was being read (another model was picked, New, opencode
 	// stopped). What was prepared is what that session had not seen yet, and asking with its id would carry on the
 	// session that was just ended, on the model just changed away from: prepared again for the conversation as it is.
-	if (chatSessionEpoch() !== chatEpoch) return runAskAbout(question, includeSelection, includeWork, extra);
+	if (chatSessionEpoch() !== chatEpoch) return runAskAbout(question, includeSelection, includeWork, extra, releasePreparing);
+	if (snapshot(agent).busy) {
+		notify("The agent is still working on the last request.");
+		return false;
+	}
 	const text = composeQuestion(question, context && { ...context, file }, prepared.text || undefined);
 	const withWhat = [context ? `${file} ${context.label}` : "", ...prepared.labels].filter(Boolean).join("; ");
 	const isCatalogPrompt = /INDEX\.md|Update catalogs/i.test(question);
+	// Hand off synchronously to `ask()`, which sets `agent.busy = true` before its first await,
+	// so switching workspaces mid-turn cannot leave the new workspace stuck on "Preparing context…".
+	releasePreparing?.();
 	const reply = await ask(text, {
 		title: "SSL Studio chat",
 		keep: true,
@@ -629,7 +674,7 @@ async function runAskAbout(
 		},
 	});
 	// Discard post-await session & context hash updates if the workspace changed mid-turn.
-	if (!sameWorkspace()) return;
+	if (!sameWorkspace()) return true;
 	// Ended during the turn (see chatSessionEpoch): the reply's session is not the conversation's any more, so the
 	// next question starts a new one, with the model the picker now shows and the whole context.
 	if (reply && chatSessionEpoch() === chatEpoch) {
@@ -647,6 +692,7 @@ async function runAskAbout(
 			setSentTick((n) => n + 1);
 		}
 	}
+	return true;
 }
 
 export async function askAbout(
@@ -654,18 +700,23 @@ export async function askAbout(
 	includeSelection: boolean,
 	includeWork = false,
 	extra?: { ticket?: string; workOptions?: WorkTextOptions },
-) {
+): Promise<boolean> {
 	if (snapshot(agent).busy || preparingLock) {
 		notify("The agent is still working on the last request.");
-		return;
+		return false;
 	}
+	const myPrepEpoch = ++preparingEpoch;
+	const releasePreparing = () => {
+		if (preparingEpoch !== myPrepEpoch) return;
+		preparingLock = false;
+		setPreparing(false);
+	};
 	preparingLock = true;
 	setPreparing(true);
 	try {
-		await runAskAbout(question, includeSelection, includeWork, extra);
+		return await runAskAbout(question, includeSelection, includeWork, extra, releasePreparing);
 	} finally {
-		preparingLock = false;
-		setPreparing(false);
+		releasePreparing();
 	}
 }
 
@@ -763,9 +814,7 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 	}
 
 	const eol = original.includes("\r\n") ? "\r\n" : "\n";
-	const rawProposed = chosenBlock
-		? chosenBlock.code.replace(/^\r?\n/, "").replace(/\r?\n$/, "")
-		: replyText.trim();
+	const rawProposed = chosenBlock ? chosenBlock.code : replyText.trim();
 	let proposed = rawProposed.endsWith("\n") ? rawProposed : `${rawProposed}${eol}`;
 	let blocked: string | undefined;
 	const checks: Check[] = [];
@@ -773,7 +822,7 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 	if (isDiffBlock && chosenBlock) {
 		const patched = applySimpleUnifiedDiff(original, chosenBlock.code, targetPath);
 		if (patched !== null) {
-			proposed = patched.endsWith("\n") || !original.endsWith("\n") ? patched : `${patched}${eol}`;
+			proposed = patched;
 		} else {
 			blocked =
 				"This unified diff patch could not be cleanly applied to the target file (mismatched target, multi-file diff, or invalid hunk). Accepting is blocked so raw diff syntax cannot overwrite the file.";
@@ -897,7 +946,7 @@ async function saveReplyAsSpec(replyText: string, ticketKey?: string): Promise<s
 	const headingMatch = /^#\s+([^\r\n]+)/m.exec(replyText.trim());
 	const defaultTitle = headingMatch ? headingMatch[1]!.trim() : "";
 	const title = (await askDialog("Spec title", defaultTitle))?.trim();
-	if (!title) return null;
+	if (!title || snapshot(state).workspace?.root !== root) return null;
 	const fileSlug = slug(title);
 	if (!fileSlug) {
 		notify("Give the spec a title with at least one letter or digit.", "error");
@@ -906,15 +955,17 @@ async function saveReplyAsSpec(replyText: string, ticketKey?: string): Promise<s
 	const docsParts = (state.project.docs ?? "docs").split(/[\\/]/).filter((part) => part && part !== ".");
 	const specsDir = joinPath(root, ...docsParts, DOC_FOLDERS.specs);
 	const dest = joinPath(specsDir, `${fileSlug}.md`);
-	if ((await readForPrompt(dest)) !== null) {
+	if (await fileExists(dest)) {
+		if (snapshot(state).workspace?.root !== root) return null;
 		const OPEN_EXISTING = "Open existing spec";
 		const picked = await choose(`${relativeTo(root, dest)} already exists.`, [OPEN_EXISTING]);
-		if (picked === OPEN_EXISTING) {
+		if (picked === OPEN_EXISTING && snapshot(state).workspace?.root === root) {
 			await openFile(dest, { keep: true });
 			return dest;
 		}
 		return null;
 	}
+	if (snapshot(state).workspace?.root !== root) return null;
 	const linkedTicket = ticketKey?.trim() || state.settings.activeTicket?.trim() || ticketAtHand() || "";
 	const fmLines = [
 		"---",
@@ -955,7 +1006,7 @@ function SessionBreakLine(props: { text: string }) {
 
 /** One entry of the conversation. A reply is Markdown with 1-click actions to capture it into project docs or diff it in ReviewView. */
 function EntryView(props: { entry: Entry }) {
-	const html = createMemo(() => (props.entry.role === "agent" ? renderReply(props.entry.text) : ""));
+	const html = createMemo(() => (props.entry.role === "agent" ? renderReply(props.entry.text, activeReplyIndex()) : ""));
 	const entryTicket = () => props.entry.turn?.ticket;
 	const entryCode = () => props.entry.turn?.codePath;
 	const activeTicketForReply = () =>
@@ -1016,7 +1067,7 @@ function EntryView(props: { entry: Entry }) {
 				icon: "graph",
 			})),
 		});
-		if (!pickedPlan) return;
+		if (!pickedPlan || snapshot(state).workspace?.root !== root) return;
 
 		let selectedTests: ExtractedPlanTestCase[] = candidates;
 		if (candidates.length > 1) {
@@ -1033,13 +1084,14 @@ function EntryView(props: { entry: Entry }) {
 				initialSelected: candidates,
 				confirmLabel: "Add tests",
 			});
-			if (!picked || !picked.length) return;
+			if (!picked || !picked.length || snapshot(state).workspace?.root !== root) return;
 			selectedTests = picked;
 		}
 
 		const key = canonical(pickedPlan.path);
 		const open = documents.get(key);
 		const raw = open ? open.model.getValue() : await backend.read(pickedPlan.path).then((r) => (r.binary ? null : r.text), () => null);
+		if (snapshot(state).workspace?.root !== root) return;
 		if (raw === null) return notify(`Could not read ${baseName(pickedPlan.path)}.`, "error");
 		const parsed = parsePlan(raw);
 		if (!parsed.plan) return notify(`Could not parse ${baseName(pickedPlan.path)}: ${parsed.error}`, "error");
@@ -1067,12 +1119,15 @@ function EntryView(props: { entry: Entry }) {
 		const printed = printPlan(updated);
 		if (open) {
 			const clean = !state.dirty[key];
-			applyText(key, printed);
+			if (!applyText(key, printed)) {
+				return notify(`Could not update ${baseName(pickedPlan.path)} because its editor was closed.`, "error");
+			}
 			if (clean) await save(key, { format: false });
 		} else {
 			await backend.historyKeep(pickedPlan.path).catch(() => {});
 			await backend.write(pickedPlan.path, printed);
 		}
+		if (snapshot(state).workspace?.root !== root) return;
 		setState((s) => { s.treeVersion += 1; });
 		await openFile(pickedPlan.path, { keep: true });
 		notify(`Added ${added} test ${added === 1 ? "case" : "cases"} to ${baseName(pickedPlan.path)}.`);
@@ -1102,6 +1157,8 @@ function EntryView(props: { entry: Entry }) {
 		if (chosen) await saveAsSnippet(chosen.code, chosen.lang);
 	};
 	const answerOpenQuestion = async () => {
+		const root = snapshot(state).workspace?.root;
+		if (!root) return notify("Open a folder first.");
 		const questions = openQuestionsForTicket();
 		if (!questions.length) return;
 		let target: DocFile | null = questions[0]!;
@@ -1119,24 +1176,28 @@ function EntryView(props: { entry: Entry }) {
 				})),
 			});
 		}
-		if (!target) return;
+		if (!target || snapshot(state).workspace?.root !== root) return;
 		const WRITE_MARK = "Write answer & mark answered";
 		const WRITE_ONLY = "Write answer only";
 		const action = await choose(`Write this reply into "## Answer" of ${target.title || target.name}?`, [WRITE_MARK, WRITE_ONLY]);
-		if (!action) return;
+		if (!action || snapshot(state).workspace?.root !== root) return;
 		const key = canonical(target.path);
 		const open = documents.get(key);
 		const cur = open ? open.model.getValue() : await backend.read(target.path).then((r) => (r.binary ? null : r.text), () => null);
+		if (snapshot(state).workspace?.root !== root) return;
 		if (cur === null) return notify("Could not read the question document.", "error");
 		const { text: next, unmarked } = answeredQuestion(cur, props.entry.text, action === WRITE_MARK);
 		if (open) {
 			const clean = !state.dirty[key];
-			applyText(key, next);
+			if (!applyText(key, next)) {
+				return notify("Could not update the question document because its editor was closed.", "error");
+			}
 			if (clean) await save(key, { format: false });
 		} else {
 			await backend.historyKeep(target.path).catch(() => {});
 			await backend.write(target.path, next);
 		}
+		if (snapshot(state).workspace?.root !== root) return;
 		setState((s) => { s.treeVersion += 1; });
 		refreshDocAudit();
 		await openFile(target.path, { keep: true });
@@ -1146,7 +1207,7 @@ function EntryView(props: { entry: Entry }) {
 	return (
 		<div class={["entry", props.entry.role, { streaming: Boolean(props.entry.streaming) }]} aria-busy={props.entry.streaming ? "true" : undefined}>
 			<Show when={props.entry.role === "agent"} fallback={<pre>{props.entry.text}</pre>}>
-				<div class="md" innerHTML={html()} onClick={(e) => void followReplyLink(e)} />
+				<div class="md" innerHTML={html()} onClick={(e) => void followReplyLink(e)} onKeyDown={followReplyKeyDown} />
 				<Show when={!props.entry.streaming && props.entry.text.trim()}>
 					<div class="agent-reply-actions" role="group" aria-label="Capture reply">
 						<button type="button" class="link" title="Copy reply as Markdown" onClick={copyReply}>
@@ -1240,7 +1301,16 @@ export function AgentPanel() {
 			ensureAgentWorkspace();
 		},
 	);
-	const [draft, setDraft] = createSignal("");
+	const replyLinkIndex = createMemo(() => buildReplyLinkIndex(docs(), state.workspace?.root), {
+		equals: (a, b) => a.fingerprint === b.fingerprint,
+	});
+	setActiveReplyIndex(untrack(replyLinkIndex));
+	createEffect(
+		() => replyLinkIndex(),
+		(idx) => {
+			setActiveReplyIndex(idx);
+		},
+	);
 	/** The box the question is typed in, for a starter to hand the keyboard to. */
 	let box: HTMLTextAreaElement | undefined;
 	createEffect(
@@ -1248,19 +1318,45 @@ export function AgentPanel() {
 		(handed) => {
 			if (!handed) return;
 			let cancelled = false;
+			let awaitingConfirm = false;
 			void (async () => {
+				if ((snapshot(state).workspace?.root ?? "") !== handed.originRoot) {
+					setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
+					return;
+				}
 				const existing = untrack(draft).trim();
 				if (existing && existing !== handed.text.trim()) {
 					const REPLACE = "Replace draft";
+					awaitingConfirm = true;
 					const picked = await choose("Replace your current Agent draft?", [REPLACE]);
+					awaitingConfirm = false;
 					if (cancelled) return;
-					if (picked !== REPLACE) {
+					if (picked !== REPLACE || (snapshot(state).workspace?.root ?? "") !== handed.originRoot) {
 						setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
 						return;
 					}
 				}
-				if (cancelled) return;
+				if (cancelled || (snapshot(state).workspace?.root ?? "") !== handed.originRoot) {
+					setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
+					return;
+				}
 				setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
+				ensureAgentWorkspace();
+				const root = snapshot(state).workspace?.root ?? "";
+				if (root !== handed.originRoot) return;
+				const nextFiles: { path: string; rel: string }[] = [];
+				if (root && handed.attachFiles?.length) {
+					const seen = new Set<string>();
+					for (const rawPath of handed.attachFiles) {
+						if (!rawPath || !isInside(root, rawPath)) continue;
+						const rel = relativeTo(root, rawPath).replace(/\\/g, "/");
+						if (!isAllowedContextPath(rel)) continue;
+						const key = canonical(rawPath);
+						if (seen.has(key)) continue;
+						seen.add(key);
+						nextFiles.push({ path: rawPath, rel });
+					}
+				}
 				if (handed.cleanContext) {
 					setWithSelection(false);
 					setAgentCtx((s) => {
@@ -1272,6 +1368,30 @@ export function AgentPanel() {
 						s.withGitDiff = false;
 						s.withGoverningDocs = false;
 						s.attachedFiles = [];
+						s.attachedSkills = [];
+						s.activeCustomAgent = null;
+					});
+				}
+				const handoffTicket = handed.ticket?.trim();
+				if (handoffTicket) {
+					setAgentCtx((s) => {
+						s.pickedTicket = handoffTicket;
+					});
+					setWithWork(true);
+					remember("agent.withWork", "yes");
+				}
+				if (handed.withGoverningDocs) {
+					setAgentCtx((s) => {
+						s.withGoverningDocs = true;
+					});
+				}
+				if (nextFiles.length) {
+					setAgentCtx((s) => {
+						for (const f of nextFiles) {
+							if (!s.attachedFiles.some((cur) => canonical(cur.path) === canonical(f.path))) {
+								s.attachedFiles.push(f);
+							}
+						}
 					});
 				}
 				setDraft(handed.text);
@@ -1282,11 +1402,13 @@ export function AgentPanel() {
 			})();
 			return () => {
 				cancelled = true;
+				if (awaitingConfirm) {
+					setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
+				}
 			};
 		},
 	);
 	const [notSent, setNotSent] = createSignal("");
-	const [withSelection, setWithSelection] = createSignal(true);
 	const isBusy = () => agent.busy || preparing();
 	// Separate content edits from cursor-selection moves so moving the cursor never triggers gitDiff/disk reads.
 	const [contentEdited, setContentEdited] = createSignal(0);
@@ -1352,43 +1474,81 @@ export function AgentPanel() {
 		);
 	});
 	// Real measured next-turn delta size & token budget (approx 1 token ≈ 4 chars), debounced (350ms) and decoupled from cursor-selection moves.
-	const rawDeltaSrc = createMemo(() => {
-		const rawRoot = state.workspace?.root;
-		if (!rawRoot) return null;
-		const curRoot = canonical(rawRoot);
-		// Wait for ensureAgentWorkspace() to reset agentCtx before kicking off an initial or cross-workspace query.
-		if (agentCtx.root !== curRoot) return null;
-		const targetTicket = ticket();
-		const sendWork = Boolean(targetTicket) && (agentCtx.pickedTicket !== null || withWork());
-		const files = agentCtx.attachedFiles.map((f) => ({ path: f.path, rel: f.rel }));
-		const allDocs = docs();
-		const curPath = activePath() ?? "";
-		const curDoc = activeDoc();
-		const gitSt = gitStatus();
-		return {
-			root: rawRoot,
-			ticket: sendWork ? targetTicket : "",
-			schema: agentCtx.withSchema,
-			refTables: agentCtx.withRefTables,
-			refTableKey: agentCtx.withRefTables ? detectedRefTables().map((d) => canonical(d.path)).join(",") : "",
-			regs: agentCtx.withRegistries,
-			st: agentCtx.withState,
-			gitDiff: agentCtx.withGitDiff,
-			govDocs: agentCtx.withGoverningDocs,
-			gitVer: gitVersion(),
-			gitStatusSnapshot: gitSt,
-			docsSnapshot: allDocs,
-			docsSig: `${allDocs.length}:${allDocs.map((d) => `${d.path}|${d.exists ? 1 : 0}|${d.status ?? ""}|${d.rows ?? ""}`).join("\n")}`,
-			curPath,
-			activeDocSnapshot: curDoc,
-			files,
-			filesKey: files.map((f) => `${f.path}|${f.rel}`).join("\n"),
-			tree: state.treeVersion,
-			sent: sentTick(),
-			ed: contentEdited(),
-			session: agent.chatSession ?? "",
-		};
-	});
+	const rawDeltaSrc = createMemo(
+		() => {
+			const rawRoot = state.workspace?.root;
+			if (!rawRoot) return null;
+			const curRoot = canonical(rawRoot);
+			// Wait for ensureAgentWorkspace() to reset agentCtx before kicking off an initial or cross-workspace query.
+			if (agentCtx.root !== curRoot) return null;
+			const targetTicket = ticket();
+			const sendWork = Boolean(targetTicket) && (agentCtx.pickedTicket !== null || withWork());
+			const files = agentCtx.attachedFiles.map((f) => ({ path: f.path, rel: f.rel }));
+			const customAgent = agentCtx.activeCustomAgent ? { ...agentCtx.activeCustomAgent } : null;
+			const skills = agentCtx.attachedSkills.map((sk) => ({ ...sk }));
+			const allDocs = docs();
+			const curPath = activePath() ?? "";
+			const curDoc = activeDoc();
+			const gitSt = gitStatus();
+			return {
+				root: rawRoot,
+				ticket: sendWork ? targetTicket : "",
+				schema: agentCtx.withSchema,
+				refTables: agentCtx.withRefTables,
+				refTableKey: agentCtx.withRefTables ? detectedRefTables().map((d) => canonical(d.path)).join(",") : "",
+				regs: agentCtx.withRegistries,
+				st: agentCtx.withState,
+				gitDiff: agentCtx.withGitDiff,
+				govDocs: agentCtx.withGoverningDocs,
+				gitVer: gitVersion(),
+				gitStatusSnapshot: gitSt,
+				docsSnapshot: allDocs,
+				docsSig: `${allDocs.length}:${allDocs.map((d) => `${d.path}|${d.exists ? 1 : 0}|${d.title ?? ""}|${d.summary ?? ""}|${d.status ?? ""}|${d.ticket ?? ""}|${(d.tickets ?? []).join(",")}|${d.specs?.length ?? 0}|${d.plans?.length ?? 0}|${d.ticketFileCount ?? 0}|${d.rows ?? ""}`).join("\n")}`,
+				curPath,
+				activeDocSnapshot: curDoc,
+				files,
+				filesKey: files.map((f) => `${f.path}|${f.rel}`).join("\n"),
+				activeCustomAgent: customAgent,
+				customAgentKey: customAgent ? `${customAgent.id}|${customAgent.path}` : "",
+				attachedSkills: skills,
+				skillsKey: skills.map((sk) => `${sk.id}|${sk.path}`).join("\n"),
+				customVer: customizationsVersion(),
+				tree: state.treeVersion,
+				sent: sentTick(),
+				ed: contentEdited(),
+				session: agent.chatSession ?? "",
+			};
+		},
+		{
+			equals: (a, b) =>
+				a === b ||
+				Boolean(
+					a &&
+						b &&
+						a.root === b.root &&
+						a.ticket === b.ticket &&
+						a.schema === b.schema &&
+						a.refTables === b.refTables &&
+						a.refTableKey === b.refTableKey &&
+						a.regs === b.regs &&
+						a.st === b.st &&
+						a.gitDiff === b.gitDiff &&
+						a.govDocs === b.govDocs &&
+						a.gitVer === b.gitVer &&
+						a.docsSig === b.docsSig &&
+						a.curPath === b.curPath &&
+						a.activeDocSnapshot === b.activeDocSnapshot &&
+						a.filesKey === b.filesKey &&
+						a.customAgentKey === b.customAgentKey &&
+						a.skillsKey === b.skillsKey &&
+						a.customVer === b.customVer &&
+						a.tree === b.tree &&
+						a.sent === b.sent &&
+						a.ed === b.ed &&
+						a.session === b.session,
+				),
+		},
+	);
 	const [debouncedDeltaSrc, setDebouncedDeltaSrc] = createSignal<ReturnType<typeof rawDeltaSrc>>(null);
 	let deltaSrcInitialized = false;
 	createEffect(
@@ -1410,7 +1570,7 @@ export function AgentPanel() {
 	);
 	const [measuredDelta] = createAsyncQuery(debouncedDeltaSrc, (src) =>
 		untrack(async () => {
-			if (!src.root) return { chars: 0, breakdown: [] as PreparedContext["breakdown"] };
+			if (!src.root) return { chars: 0, breakdown: [] as PreparedContext["breakdown"], dropped: [] as string[] };
 			const curRoot = canonical(src.root);
 			const already = sentContext.session === (src.session || null) && sentContext.root === curRoot ? sentContext.hashes : new Map<string, string>();
 			const prepared = await prepareContextDelta(
@@ -1433,9 +1593,11 @@ export function AgentPanel() {
 					activePath: src.curPath || null,
 					activeDoc: src.activeDocSnapshot,
 					gitStatus: src.gitStatusSnapshot,
+					activeCustomAgent: src.activeCustomAgent,
+					attachedSkills: src.attachedSkills,
 				},
 			);
-			return { chars: prepared.text.length, breakdown: prepared.breakdown };
+			return { chars: prepared.text.length, breakdown: prepared.breakdown, dropped: prepared.dropped };
 		}),
 	);
 	const preSendEstimate = createMemo(() => {
@@ -1453,18 +1615,21 @@ export function AgentPanel() {
 			}
 		}
 		const delta = measuredDelta();
+		let droppedCount = 0;
 		if (delta) {
 			chars += delta.chars;
+			droppedCount = delta.dropped.length;
 			for (const b of delta.breakdown) {
 				if (b.status === "sent") parts.push(`${b.label} (sent)`);
+				else if (b.status === "dropped") parts.push(`${b.label} (omitted: over budget)`);
 				else if (b.status === "edited") parts.push(`${b.label} (updated ~${Math.ceil(b.chars / 4)} tok)`);
 				else parts.push(`${b.label} (~${Math.ceil(b.chars / 4)} tok)`);
 			}
 		}
 		const tokens = Math.ceil(chars / 4);
 		const activeModel = agent.models.find((m) => modelRef(m) === currentModel());
-		const warn = Boolean((!activeModel || activeModel.local) && tokens > 3500);
-		return { tokens, chars, warn, summary: parts.length ? parts.join(" + ") : "No context attached yet" };
+		const warn = Boolean(((!activeModel || activeModel.local) && tokens > 3500) || droppedCount > 0);
+		return { tokens, chars, warn, droppedCount, summary: parts.length ? parts.join(" + ") : "No context attached yet" };
 	});
 	const pickContextFile = async () => {
 		const root = snapshot(state).workspace?.root;
@@ -1494,7 +1659,11 @@ export function AgentPanel() {
 		});
 	};
 	const modelOf = (ref: string) => agent.models.find((m) => modelRef(m) === ref);
-	const usable = () => agent.models.filter((m) => m.tools);
+	const usable = () => agent.models.filter((m) => m.tools || m.local);
+	const currentModelInUsable = () => {
+		const cur = currentModel();
+		return Boolean(cur && usable().some((m) => modelRef(m) === cur));
+	};
 	const pickedTicketMissing = createMemo(() => {
 		const picked = agentCtx.pickedTicket;
 		return Boolean(picked) && !allTickets().some((t) => t.ticket === picked);
@@ -1516,11 +1685,11 @@ export function AgentPanel() {
 	);
 
 	// The conversation follows the reply as it is written, until the user scrolls up to read.
-	let scroller!: HTMLDivElement;
+	let scroller: HTMLDivElement | undefined;
 	let pinned = true;
 	const toEnd = () => {
 		pinned = true;
-		scroller.scrollTop = scroller.scrollHeight;
+		if (scroller) scroller.scrollTop = scroller.scrollHeight;
 	};
 	createEffect(
 		() => [agent.entries.reduce((n, e) => n + e.text.length, agent.entries.length), agent.busy] as const,
@@ -1541,40 +1710,50 @@ export function AgentPanel() {
 		setDraft(result.draft);
 		setNotSent(result.why ?? "");
 		if (result.send === null) return;
-		preparingLock = true;
-		setPreparing(true);
 		toEnd();
 		ensureAgentWorkspace();
+		const sendRoot = snapshot(state).workspace?.root ?? "";
 		const ctx = snapshot(agentCtx);
 		const targetTicket = ctx.pickedTicket === null ? resolvedAutoTicketNow() : ctx.pickedTicket;
 		const sendWork = Boolean(targetTicket) && (ctx.pickedTicket !== null || untrack(withWork));
-		void safely("The question was not sent", () =>
-			runAskAbout(result.send!, untrack(withSelection), sendWork, {
-				ticket: targetTicket,
-				workOptions: {
-					includeSchema: ctx.withSchema,
-					includeRegistries: ctx.withRegistries,
-					includeState: ctx.withState,
-					ticketFiles: ctx.attachedFiles,
-				},
-			}),
-		).finally(() => {
-			preparingLock = false;
-			setPreparing(false);
-		});
+		void (async () => {
+			const sent = await safely("The question was not sent", () =>
+				askAbout(result.send!, untrack(withSelection), sendWork, {
+					ticket: targetTicket,
+					workOptions: {
+						includeSchema: ctx.withSchema,
+						includeRegistries: ctx.withRegistries,
+						includeState: ctx.withState,
+						ticketFiles: ctx.attachedFiles,
+					},
+				}),
+			);
+			if (!sent && !untrack(draft).trim() && (snapshot(state).workspace?.root ?? "") === sendRoot) {
+				setDraft(result.send!);
+			}
+		})();
 	};
 	const pickModel = async (select: HTMLSelectElement) => {
 		const saved = await safely("The model was not changed", () => chooseModel(select.value));
 		// Declined, or not saved: the list goes back to the model still in use.
-		if (!saved) select.value = currentModel();
+		if (!saved) select.value = currentModelNow();
 	};
 	const newConversation = () => {
+		const hadEntries = agent.entries.length > 0;
 		sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
 		setSentTick((n) => n + 1);
-		startNewThread(NEW_CONVERSATION);
+		startNewThread();
+		if (hadEntries) notify(NEW_CONVERSATION);
 		toEnd();
 	};
-	const clearConversation = () => {
+	const clearConversation = async () => {
+		if (isBusy()) return;
+		const expectedRoot = snapshot(state).workspace?.root ?? "";
+		if (agent.entries.length > 0) {
+			const CLEAR = "Clear conversation";
+			if ((await choose("Clear the current conversation view?", [CLEAR], { danger: CLEAR })) !== CLEAR) return;
+		}
+		if ((snapshot(state).workspace?.root ?? "") !== expectedRoot || isBusy()) return;
 		sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
 		setSentTick((n) => n + 1);
 		clearEntries();
@@ -1588,39 +1767,114 @@ export function AgentPanel() {
 		return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 	};
 	const openThreadHistory = async () => {
-		if (agent.busy) return notify("Wait for the current reply to finish before switching conversations.");
+		if (isBusy()) return notify("Wait for the current reply to finish before switching conversations.");
+		const expectedRoot = snapshot(state).workspace?.root ?? "";
+		const stillValid = () => (snapshot(state).workspace?.root ?? "") === expectedRoot && !isBusy();
 		const threads = agent.threads;
 		if (!threads.length) return notify("No saved conversations for this workspace yet.");
+		const activeThread = agent.activeThreadId ? threads.find((t) => t.id === agent.activeThreadId) : undefined;
+		const hasPinned = threads.some((t) => t.pinned);
 		const NEW_ID = "__new__";
+		const TOGGLE_PIN = "__toggle_pin__";
+		const DELETE_CURRENT = "__delete_current__";
 		const CLEAR_ALL = "__clear_all__";
 		const picked = await quickPick<string>({
-			title: `Agent conversation history (${threads.length}/5)`,
-			placeholder: "Switch to a recent workspace thread…",
+			title: `Agent conversation history (${threads.length})`,
+			placeholder: "Switch to a saved workspace thread…",
 			items: [
-				...threads.map((t) => ({
-					label: t.title,
-					value: t.id,
-					checked: t.id === agent.activeThreadId,
-					badge: t.ticket ? { text: t.ticket, tone: "active" } : undefined,
-					detail: `${t.entries.filter((e) => e.role === "user" || e.role === "agent").length} msgs · ${formatThreadDate(t.updatedAt)}`,
-					icon: "note" as const,
-				})),
+				...threads.map((t) => {
+					const msgCount = t.entryCount ?? t.entries.filter((e) => e.role === "user" || e.role === "agent").length;
+					return {
+						label: t.title,
+						value: t.id,
+						checked: t.id === agent.activeThreadId,
+						badge: t.ticket
+							? { text: t.ticket, tone: "active" as const }
+							: t.pinned
+								? { text: "Pinned", tone: "muted" as const }
+								: undefined,
+						detail: `${t.pinned ? "Pinned · " : ""}${msgCount} ${msgCount === 1 ? "msg" : "msgs"} · ${formatThreadDate(t.updatedAt)}`,
+						icon: (t.pinned ? "pinned" : "note") as IconName,
+					};
+				}),
 				{ label: "Start new conversation", value: NEW_ID, icon: "add", divide: true },
-				{ label: "Clear saved thread history", value: CLEAR_ALL, icon: "trash", danger: true },
+				...(activeThread
+					? [
+							{
+								label: activeThread.pinned ? "Unpin current conversation" : "Pin current conversation",
+								value: TOGGLE_PIN,
+								icon: (activeThread.pinned ? "pin" : "pinned") as IconName,
+								detail: activeThread.pinned ? "Allow automatic pruning on clear" : "Keep across history clears and pruning",
+							},
+							{
+								label: "Delete current conversation",
+								value: DELETE_CURRENT,
+								icon: "trash" as const,
+								danger: true,
+							},
+						]
+					: []),
+				{
+					label: hasPinned ? "Clear unpinned thread history…" : "Clear saved thread history…",
+					value: CLEAR_ALL,
+					icon: "clear-all",
+					danger: true,
+				},
 			],
 		});
-		if (!picked) return;
+		if (!picked || !stillValid()) return;
 		if (picked === NEW_ID) {
 			newConversation();
 			return;
 		}
+		if (picked === TOGGLE_PIN && activeThread) {
+			const nextPinned = !activeThread.pinned;
+			const ok = await pinThread(activeThread.id, nextPinned);
+			if (ok && (snapshot(state).workspace?.root ?? "") === expectedRoot) {
+				notify(nextPinned ? "Pinned current conversation." : "Unpinned current conversation.");
+			}
+			return;
+		}
+		if (picked === DELETE_CURRENT && activeThread) {
+			const DELETE = "Delete conversation";
+			if ((await choose(`Delete "${activeThread.title}" from workspace history?`, [DELETE], { danger: DELETE })) !== DELETE) return;
+			if (!stillValid()) return;
+			const ok = await deleteThread(activeThread.id);
+			if (ok && (snapshot(state).workspace?.root ?? "") === expectedRoot) {
+				sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
+				setSentTick((n) => n + 1);
+				notify("Deleted conversation from workspace history.");
+			}
+			return;
+		}
 		if (picked === CLEAR_ALL) {
-			const CONFIRM = "Clear history";
-			if ((await choose("Clear all saved Agent conversation threads for this workspace?", [CONFIRM], { danger: CONFIRM })) !== CONFIRM) return;
-			sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
-			setSentTick((n) => n + 1);
-			clearSavedThreads();
-			notify("Cleared saved Agent history for this workspace.");
+			if (hasPinned) {
+				const CLEAR_UNPINNED = "Clear unpinned";
+				const CLEAR_EVERY = "Clear all (including pinned)";
+				const action = await choose("Clear saved Agent conversation threads for this workspace?", [CLEAR_UNPINNED, CLEAR_EVERY], {
+					danger: CLEAR_EVERY,
+				});
+				if ((action !== CLEAR_UNPINNED && action !== CLEAR_EVERY) || !stillValid()) return;
+				const keepPinned = action === CLEAR_UNPINNED;
+				const curAgent = snapshot(agent);
+				const activeIsPinned = Boolean(
+					curAgent.activeThreadId && curAgent.threads.find((t) => t.id === curAgent.activeThreadId)?.pinned,
+				);
+				if (!keepPinned || !activeIsPinned) {
+					sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
+					setSentTick((n) => n + 1);
+				}
+				clearSavedThreads(keepPinned);
+				notify(keepPinned ? "Cleared unpinned Agent history (pinned conversations kept)." : "Cleared all saved Agent history for this workspace.");
+			} else {
+				const CONFIRM = "Clear history";
+				if ((await choose("Clear all saved Agent conversation threads for this workspace?", [CONFIRM], { danger: CONFIRM })) !== CONFIRM) return;
+				if (!stillValid()) return;
+				sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
+				setSentTick((n) => n + 1);
+				clearSavedThreads(false);
+				notify("Cleared saved Agent history for this workspace.");
+			}
 			return;
 		}
 		sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
@@ -1679,9 +1933,11 @@ export function AgentPanel() {
 		}
 	};
 	const loadKeptPrompt = (file: DocFile) => {
+		const expectedRoot = snapshot(state).workspace?.root ?? "";
 		void (async () => {
 			try {
 				const words = await wordsOf(file);
+				if (unmounted || (snapshot(state).workspace?.root ?? "") !== expectedRoot) return;
 				if (!words) return notify(`${file.title || file.name} has no words in it yet.`);
 				let finalText = words;
 				if (words.includes("<%") || words.includes("{{")) {
@@ -1718,7 +1974,7 @@ export function AgentPanel() {
 						},
 						clipboard: () => navigator.clipboard?.readText().catch(() => "") ?? "",
 					});
-					if (rendered.cancelled) return;
+					if (rendered.cancelled || unmounted || (snapshot(state).workspace?.root ?? "") !== expectedRoot) return;
 					finalText = rendered.text;
 				}
 				setDraft(finalText);
@@ -1778,6 +2034,7 @@ export function AgentPanel() {
 	};
 	/** Grounds release-notes drafting in local Git commits for the active ticket + current Git diff + STATE.md. */
 	const runReleaseNotesStarter = async () => {
+		const expectedRoot = snapshot(state).workspace?.root ?? "";
 		const key = ticket();
 		if (!key) return;
 		setAgentCtx((s) => {
@@ -1785,6 +2042,7 @@ export function AgentPanel() {
 			s.withState = true;
 		});
 		const commits = await backend.gitTicketLog(key, 25).catch(() => []);
+		if (unmounted || (snapshot(state).workspace?.root ?? "") !== expectedRoot) return;
 		const basePrompt = releaseNotesStarterPrompt();
 		let fullPrompt = basePrompt;
 		if (commits.length) {
@@ -1811,11 +2069,19 @@ export function AgentPanel() {
 	const [customSnap, setCustomSnap] = createSignal<AgentCustomizationsSnapshot | null>(null);
 	createEffect(
 		() => [state.workspace?.root ?? "", customizationsVersion()] as const,
-		() => {
+		([expectedRoot]) => {
+			let cancelled = false;
 			void backend.customizations().then(
-				(snap) => setCustomSnap(snap),
-				() => setCustomSnap(null),
+				(snap) => {
+					if (!cancelled && (snapshot(state).workspace?.root ?? "") === expectedRoot) setCustomSnap(snap);
+				},
+				() => {
+					if (!cancelled && (snapshot(state).workspace?.root ?? "") === expectedRoot) setCustomSnap(null);
+				},
 			);
+			return () => {
+				cancelled = true;
+			};
 		},
 	);
 
@@ -1899,8 +2165,10 @@ export function AgentPanel() {
 				items.push({
 					label: `${pf.command} — ${pf.title}`,
 					run: () => {
+						const expectedRoot = snapshot(state).workspace?.root ?? "";
 						void backend.customizationRead(pf.path).then(
 							(res) => {
+								if (unmounted || (snapshot(state).workspace?.root ?? "") !== expectedRoot) return;
 								const parsed = parsePromptFileDocument(res.text, pf.name);
 								setDraft(parsed.body || res.text);
 								setNotSent("");
@@ -1980,14 +2248,16 @@ export function AgentPanel() {
 		if (totalCat) {
 			contextual.push({
 				label: `Reconcile ${totalCat === 1 ? "1 out-of-sync index" : `${totalCat} out-of-sync indexes`}`,
-				run: () =>
+				run: () => {
+					const expectedRoot = snapshot(state).workspace?.root ?? "";
 					void staleCatalogSummaryAsync().then(({ prompt }) => {
-						if (!prompt) return;
+						if (!prompt || unmounted || (snapshot(state).workspace?.root ?? "") !== expectedRoot) return;
 						setWithSelection(false);
 						setDraft(prompt);
 						setNotSent("");
 						box?.focus();
-					}),
+					});
+				},
 			});
 		}
 		if (contextual.length) {
@@ -2000,10 +2270,11 @@ export function AgentPanel() {
 		const doc = activeDoc();
 		if (!doc) return "Open an SSL file to tidy it.";
 		if (doc.model.getLanguageId() !== "ssl") return "Tidy works on SSL files. This is not one.";
-		if (agent.busy) return "The agent is still working on the last request.";
+		if (isBusy()) return "The agent is still working on the last request.";
 		if (tidy.steps.includes("review")) return "A step is under review. Accept or reject it first.";
 		return "";
 	};
+	const canDismissTidy = () => Boolean(tidy.path) && !tidy.steps.includes("running") && !tidy.steps.includes("review");
 
 	return (
 		<div class="panel-body agent" data-panel="agent">
@@ -2014,7 +2285,7 @@ export function AgentPanel() {
 						type="button"
 						class="agent-hdr-btn"
 						disabled={isBusy()}
-						title={agent.threads.length ? `Switch between ${agent.threads.length} saved workspace conversations` : "Conversation history (last 5 workspace threads)"}
+						title={agent.threads.length ? `Switch between ${agent.threads.length} saved workspace conversations` : "Conversation history"}
 						onClick={() => void safely("Could not open thread history", () => openThreadHistory())}
 					>
 						<Icon name="list-flat" />
@@ -2035,12 +2306,12 @@ export function AgentPanel() {
 					<Show
 						when={agent.status.state === "ready"}
 						fallback={
-							<button disabled={agent.status.state === "starting"} title={agent.status.state === "starting" ? "opencode is starting." : "Start the opencode server"} onClick={() => void start()}>
+							<button type="button" disabled={agent.status.state === "starting"} title={agent.status.state === "starting" ? "opencode is starting." : "Start the opencode server"} onClick={() => void start()}>
 								Start opencode
 							</button>
 						}
 					>
-						<button title="Stop the opencode server. A reply in progress ends with it." onClick={() => void stop()}>
+						<button type="button" title="Stop the opencode server. A reply in progress ends with it." onClick={() => void stop()}>
 							Stop opencode
 						</button>
 					</Show>
@@ -2070,7 +2341,7 @@ export function AgentPanel() {
 				fallback={
 					<p class="agent-note">
 						Model for a new session: <strong>{state.settings.agentModel || "the first local model opencode offers"}</strong>
-						{agent.models.length ? ". opencode offers no model that can use tools." : ". The list to choose from appears when opencode has started."}
+						{agent.models.length ? ". opencode offers no usable model." : ". The list to choose from appears when opencode has started."}
 					</p>
 				}
 			>
@@ -2078,9 +2349,13 @@ export function AgentPanel() {
 					Model for a new session
 					<select ref={modelSelectEl} value={currentModel()} onChange={(e) => void pickModel(e.currentTarget)}>
 						{/* A saved model opencode does not list must not read as the first one in the list. */}
-						<Show when={!modelOf(currentModel())?.tools}>
+						<Show when={!currentModelInUsable()}>
 							<option value={currentModel()} disabled>
-								{currentModel() ? `${currentModel()} (not in the list below)` : "No model chosen"}
+								{!currentModel()
+									? "No model chosen"
+									: modelOf(currentModel())
+										? `${currentModel()} (does not support tools)`
+										: `${currentModel()} (not in the list below)`}
 							</option>
 						</Show>
 						{/* Under headings: a provider may offer hundreds, and the ones on this machine come first. */}
@@ -2111,7 +2386,12 @@ export function AgentPanel() {
 				<div class="tidy-head">
 					<strong>Tidy</strong>
 					<span class="spacer" />
-					<button onClick={() => void safely("Tidy did not start", startTidy)} disabled={Boolean(tidyBlocked())} title={tidyBlocked() || (tidy.path && tidy.path === activePath() ? "Start again from step 1" : "Tidy the file in the editor, one reviewed step at a time")}>
+					<Show when={canDismissTidy()}>
+						<button type="button" onClick={() => resetTidy()} title="Close this tidy checklist">
+							Dismiss
+						</button>
+					</Show>
+					<button type="button" onClick={() => void safely("Tidy did not start", startTidy)} disabled={Boolean(tidyBlocked())} title={tidyBlocked() || (tidy.path && tidy.path === activePath() ? "Start again from step 1" : "Tidy the file in the editor, one reviewed step at a time")}>
 						{tidy.path && tidy.path === activePath() ? "Restart" : "This file"}
 					</button>
 				</div>
@@ -2119,7 +2399,7 @@ export function AgentPanel() {
 				<Show when={tidy.path}>
 					<For each={STEPS}>
 						{(step, i) => {
-							const action = () => stepAction(tidy.steps[i()]!, { busy: agent.busy, reviewOpen: review() !== null && review() === proposalOf(i()) });
+							const action = () => stepAction(tidy.steps[i()]!, { busy: isBusy(), reviewOpen: review() !== null && review() === proposalOf(i()) });
 							return (
 								<>
 									<div class={`tidy-step ${tidy.steps[i()]}`}>
@@ -2127,13 +2407,13 @@ export function AgentPanel() {
 										<span class="label">
 											{i() + 1}. {step.title}
 										</span>
-										<span class="meta">{tidy.steps[i()]}</span>
-										<button disabled={action().disabled} title={action().title} onClick={() => void (tidy.steps[i()] === "review" ? safely("The review did not open", () => showReview(i())) : runStep(i()))}>
+										<span class="meta">{STEP_LABEL[tidy.steps[i()]!] ?? tidy.steps[i()]}</span>
+										<button type="button" disabled={action().disabled} title={action().title} onClick={() => void (tidy.steps[i()] === "review" ? safely("The review did not open", () => showReview(i())) : runStep(i()))}>
 											{action().label}
 										</button>
 									</div>
 									<Show when={tidy.problems[i()]}>
-										<p class="tidy-problem">{tidy.problems[i()]}</p>
+										<p class="tidy-problem" role="status">{tidy.problems[i()]}</p>
 									</Show>
 								</>
 							);
@@ -2143,7 +2423,7 @@ export function AgentPanel() {
 				</Show>
 			</section>
 
-			<div class="conversation" ref={scroller} role="log" aria-live="polite" aria-label="Conversation with the agent" onScroll={() => (pinned = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < NEAR_END)}>
+			<div class="conversation" ref={scroller} role="log" aria-label="Conversation with the agent" onScroll={() => { if (scroller) pinned = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < NEAR_END; }}>
 				<For
 					each={agent.entries}
 					fallback={
@@ -2153,14 +2433,14 @@ export function AgentPanel() {
 							<ul class="agent-starters" aria-label="Questions to start from">
 								<Show when={changedCodeWithDocs().length > 0}>
 									<li>
-										<button title="Check governing docs for drift against your modified code files (attaches Git diff + governing docs)" onClick={() => runDocDriftStarter()}>
+										<button type="button" title="Check governing docs for drift against your modified code files (attaches Git diff + governing docs)" onClick={() => runDocDriftStarter()}>
 											Check doc drift for changed files ({changedCodeWithDocs().length})
 										</button>
 									</li>
 								</Show>
 								<Show when={ticket()}>
 									<li>
-										<button title={`Draft release notes and a STATE.md update for ${ticket()} grounded in local Git commits and diff`} onClick={() => void runReleaseNotesStarter()}>
+										<button type="button" title={`Draft release notes and a STATE.md update for ${ticket()} grounded in local Git commits and diff`} onClick={() => void runReleaseNotesStarter()}>
 											Draft release notes / STATE.md update ({ticket()})
 										</button>
 									</li>
@@ -2168,7 +2448,7 @@ export function AgentPanel() {
 								<For each={STARTERS}>
 									{(text) => (
 										<li>
-											<button title="Put this in the box below" onClick={() => (setDraft(text), setNotSent(""), box?.focus())}>
+											<button type="button" title="Put this in the box below" onClick={() => (setDraft(text), setNotSent(""), box?.focus())}>
 												{text}
 											</button>
 										</li>
@@ -2183,6 +2463,7 @@ export function AgentPanel() {
 										{(file) => (
 											<li>
 												<button
+													type="button"
 													title={`Put this prompt in the box below${file.summary ? `: ${file.summary}` : ""}`}
 													onClick={() => loadKeptPrompt(file)}
 												>
@@ -2202,8 +2483,14 @@ export function AgentPanel() {
 						</Show>
 					)}
 				</For>
-				<Show when={agent.busy && !agent.entries.some((e) => e.streaming)}>
-					<p class="agent-waiting">{agent.stopping ? "Stopping…" : "Waiting for the agent. A local model can take a while before its first words."}</p>
+				<Show when={isBusy() && !agent.entries.some((e) => e.streaming)}>
+					<p class="agent-waiting" role="status">
+						{preparing() && !agent.busy
+							? "Preparing context…"
+							: agent.stopping
+								? "Stopping…"
+								: "Waiting for the agent. A local model can take a while before its first words."}
+					</p>
 				</Show>
 			</div>
 			<form class="composer" onSubmit={(e) => (e.preventDefault(), send())}>
@@ -2368,6 +2655,7 @@ export function AgentPanel() {
 							<button
 								type="button"
 								class={["agent-ctx-chip", { active: Boolean(agentCtx.activeCustomAgent) }]}
+								aria-pressed={agentCtx.activeCustomAgent ? "true" : "false"}
 								title="Select a custom *.agent.md persona for this turn"
 								onClick={() => void pickCustomAgent()}
 							>
@@ -2380,6 +2668,7 @@ export function AgentPanel() {
 								<button
 									type="button"
 									class="agent-ctx-chip active"
+									aria-label={`Remove skill ${sk.name}`}
 									title={`Remove skill "${sk.name}" from prompt context`}
 									onClick={() => setAgentCtx((s) => { s.attachedSkills = s.attachedSkills.filter((x) => x.id !== sk.id); })}
 								>
@@ -2394,6 +2683,7 @@ export function AgentPanel() {
 								<button
 									type="button"
 									class="agent-ctx-chip active"
+									aria-label={`Remove attached file ${tf.rel}`}
 									title={`Remove ${tf.rel} from prompt context`}
 									onClick={() => setAgentCtx((s) => { s.attachedFiles = s.attachedFiles.filter((x) => x.path !== tf.path); })}
 								>
@@ -2409,7 +2699,7 @@ export function AgentPanel() {
 						New
 					</button>
 					<Show when={agent.entries.length > 0}>
-						<button type="button" aria-label="Clear conversation" disabled={isBusy()} title="Clear conversation history and return to starter prompts" onClick={clearConversation}>
+						<button type="button" aria-label="Clear conversation" disabled={isBusy()} title="Clear conversation view and return to starter prompts" onClick={() => void clearConversation()}>
 							Clear
 						</button>
 					</Show>
@@ -2417,12 +2707,12 @@ export function AgentPanel() {
 						Prompts
 					</Menu>
 					<span class="spacer" />
-					<Show when={preSendEstimate().tokens > 0}>
+					<Show when={preSendEstimate().tokens > 0 || preSendEstimate().droppedCount > 0}>
 						<span
 							class={["agent-token-meter", { warn: preSendEstimate().warn }]}
-							title={`Measured next-turn context: ${preSendEstimate().summary}${preSendEstimate().warn ? " (large for a 4K local model — consider trimming chips)" : ""}`}
+							title={`Measured next-turn context: ${preSendEstimate().summary}${preSendEstimate().droppedCount > 0 ? ` (${preSendEstimate().droppedCount} ${preSendEstimate().droppedCount === 1 ? "slice" : "slices"} omitted due to 18K budget)` : preSendEstimate().warn ? " (large for a 4K local model — consider trimming chips)" : ""}`}
 						>
-							~{preSendEstimate().tokens} tok
+							~{preSendEstimate().tokens} tok{preSendEstimate().droppedCount > 0 ? ` · ${preSendEstimate().droppedCount} omitted` : ""}
 						</span>
 					</Show>
 					<Show when={agent.busy}>

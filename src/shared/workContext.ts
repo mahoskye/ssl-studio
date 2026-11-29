@@ -1,5 +1,6 @@
 import { parseCsv } from "./csv";
 import { frontMatter } from "./frontMatter";
+import { isFenceClose, matchFenceOpen, unclosedFenceIn } from "./markdownFences";
 import { dirName, resolvePath } from "./paths";
 import { summarizePlanForPrompt } from "./planSummary";
 import { isCatalog, registryTitle, toneOf } from "./projectDocs";
@@ -160,12 +161,13 @@ export function isAllowedWorkAttachment(rel: string, path?: string): boolean {
 	return true;
 }
 
-/** What is sent, in a few words: "DEMO-103, 1 spec, 1 open question, 2 decisions". */
+/** What is sent, in a few words: "DEMO-103, 1 spec, 1 related ticket, 1 open question, 2 decisions". */
 export function workLabel(work: Work, options: WorkTextOptions = {}): string {
 	const safeTicketFiles = (options.ticketFiles ?? []).filter((tf) => isAllowedWorkAttachment(tf.rel, tf.path));
 	return [
 		work.ticket.ticket ?? work.ticket.name,
 		options.specs !== false && work.specs.length ? count(work.specs.length, "spec") : "",
+		options.plans !== false && work.plans?.length ? count(work.plans.length, "plan") : "",
 		work.related.length ? count(work.related.length, "related ticket") : "",
 		work.open.length ? count(work.open.length, "open question") : "",
 		work.answered.length ? count(work.answered.length, "answer") : "",
@@ -187,32 +189,13 @@ const EXTRA_FILE_CHARS = 3500;
 /** Hard upper character cap across the whole assembled work context so local Ollama models never OOM. */
 export const MAX_WORK_PROMPT_CHARS = 18_000;
 
-/** Returns the active unclosed CommonMark fenced code block in `snippet`, or null when all fences are balanced. */
-function unclosedCodeFence(snippet: string): { ch: string; len: number } | null {
-	let open: { ch: string; len: number } | null = null;
-	for (const line of snippet.split(/\r?\n/)) {
-		const m = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-		if (!m) continue;
-		const ch = m[1]![0]!;
-		const len = m[1]!.length;
-		const info = m[2]!;
-		if (!open) {
-			if (ch === "`" && info.includes("`")) continue;
-			open = { ch, len };
-		} else if (ch === open.ch && len >= open.len && info.trim() === "") {
-			open = null;
-		}
-	}
-	return open;
-}
-
 export function cut(text: string, limit: number): string {
 	if (text.length <= limit) return text;
 	const spaceAt = text.lastIndexOf(" ", limit);
 	// Never let lastIndexOf return -1 (spaceless minified JSON/XML/HL7) and slice(0, -1) the entire file!
 	const end = spaceAt > limit * 0.5 ? spaceAt : limit;
 	const head = text.slice(0, end);
-	const open = unclosedCodeFence(head);
+	const open = unclosedFenceIn(head);
 	return open ? `${head} … (cut short)\n${open.ch.repeat(open.len)}` : `${head} … (cut short)`;
 }
 /** A document's own words: without its front matter and its first heading, which the line above it already says. */
@@ -224,22 +207,17 @@ export function extractSection(text: string, heading: string): string {
 	const headingRe = new RegExp(`^#{1,6}\\s+${escapeRegExp(heading)}\\s*$`, "i");
 	const anyHeadingRe = /^#{1,6}\s/;
 	const lines = text.split(/\r?\n/);
-	let fence: { ch: string; len: number } | null = null;
+	let fence: { ch: "`" | "~"; len: number } | null = null;
 	let collecting = false;
 	const out: string[] = [];
 
 	for (const current of lines) {
-		const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(current);
 		if (!fence) {
-			if (fenceMatch) {
-				const ch = fenceMatch[1]![0]!;
-				const len = fenceMatch[1]!.length;
-				const info = fenceMatch[2]!;
-				if (!(ch === "`" && info.includes("`"))) {
-					fence = { ch, len };
-					if (collecting) out.push(current);
-					continue;
-				}
+			const open = matchFenceOpen(current);
+			if (open) {
+				fence = open;
+				if (collecting) out.push(current);
+				continue;
 			}
 			if (!collecting) {
 				if (headingRe.test(current)) collecting = true;
@@ -248,13 +226,8 @@ export function extractSection(text: string, heading: string): string {
 				out.push(current);
 			}
 		} else {
-			if (fenceMatch) {
-				const ch = fenceMatch[1]![0]!;
-				const len = fenceMatch[1]!.length;
-				const info = fenceMatch[2]!;
-				if (ch === fence.ch && len >= fence.len && info.trim() === "") {
-					fence = null;
-				}
+			if (isFenceClose(current, fence)) {
+				fence = null;
 			}
 			if (collecting) out.push(current);
 		}
@@ -267,7 +240,9 @@ const line = (file: DocFile) => `- ${file.ticket && !file.title?.startsWith(file
 /**
  * The work as text for a prompt. `read` gives a file's text, or null when it
  * cannot be read: the document is then said by its title alone. The specs are
- * left out for an agent that is about to write one.
+ * left out for an agent that is about to write one. High-signal constraints
+ * (open questions, answered questions, decisions) appear before long spec/plan
+ * bodies so MAX_WORK_PROMPT_CHARS truncation never drops them first.
  */
 export async function workText(work: Work, readFile: (path: string) => Promise<string | null>, options: WorkTextOptions = {}): Promise<string> {
 	// A prompt has plain line ends, whichever the files are written with.
@@ -286,6 +261,27 @@ export async function workText(work: Work, readFile: (path: string) => Promise<s
 		);
 	}
 	if (work.related.length) parts.push("", "RELATED TICKETS:", ...work.related.map(line));
+	if (work.open.length) parts.push("", "QUESTIONS NOBODY HAS ANSWERED YET (do not guess the answer; say what depends on it):", ...work.open.map(line));
+	if (work.answered.length) {
+		parts.push("", "QUESTIONS THAT WERE ANSWERED:");
+		for (const question of work.answered) {
+			const text = await read(question.path);
+			const answer = text === null ? "" : section(text, "Answer");
+			parts.push(`- ${question.title || question.name}${answer ? ` Answer: ${cut(answer.replace(/\s+/g, " "), ANSWER_CHARS)}` : ""}`);
+		}
+	}
+	if (work.decisions.length) {
+		parts.push("", "DECISIONS ALREADY MADE (keep to them):");
+		for (const dec of work.decisions) {
+			const text = await read(dec.path);
+			const decBody = text === null ? "" : section(text, "Decision");
+			if (decBody) {
+				parts.push(`- ${dec.title || dec.name}${dec.status ? ` (${dec.status})` : ""}. ${cut(decBody.replace(/\s+/g, " "), ANSWER_CHARS)}`);
+			} else {
+				parts.push(line(dec));
+			}
+		}
+	}
 	if (options.specs !== false) {
 		for (const spec of work.specs) {
 			const text = await read(spec.path);
@@ -314,27 +310,6 @@ export async function workText(work: Work, readFile: (path: string) => Promise<s
 		}
 		if (planSummaries.length) parts.push("", "PLANS:", ...planSummaries);
 		if (planDocSections.length) parts.push(...planDocSections);
-	}
-	if (work.open.length) parts.push("", "QUESTIONS NOBODY HAS ANSWERED YET (do not guess the answer; say what depends on it):", ...work.open.map(line));
-	if (work.answered.length) {
-		parts.push("", "QUESTIONS THAT WERE ANSWERED:");
-		for (const question of work.answered) {
-			const text = await read(question.path);
-			const answer = text === null ? "" : section(text, "Answer");
-			parts.push(`- ${question.title || question.name}${answer ? ` Answer: ${cut(answer.replace(/\s+/g, " "), ANSWER_CHARS)}` : ""}`);
-		}
-	}
-	if (work.decisions.length) {
-		parts.push("", "DECISIONS ALREADY MADE (keep to them):");
-		for (const dec of work.decisions) {
-			const text = await read(dec.path);
-			const decBody = text === null ? "" : section(text, "Decision");
-			if (decBody) {
-				parts.push(`- ${dec.title || dec.name}${dec.status ? ` (${dec.status})` : ""}. ${cut(decBody.replace(/\s+/g, " "), ANSWER_CHARS)}`);
-			} else {
-				parts.push(line(dec));
-			}
-		}
 	}
 	if (options.includeState && work.stateDoc) {
 		const st = await read(work.stateDoc.path);
@@ -1096,8 +1071,18 @@ export function ticketsForFile(
 	const here = real.find((f) => slashes(f.path).toLowerCase() === clean);
 	if (here) {
 		if (here.group === "tickets" && here.ticket) return [here.ticket];
-		if (here.group !== "registries" && here.tickets?.length) return [...here.tickets];
-		return [];
+		if (here.group === "registries") return [];
+		if (here.tickets?.length) return [...here.tickets];
+		const linked = docLinkedTickets(files, filePath).map((item) => item.ticket);
+		if (linked.length) {
+			linked.sort((a, b) => {
+				const aActive = toneOf(a.status) === "active" ? 0 : 1;
+				const bActive = toneOf(b.status) === "active" ? 0 : 1;
+				return aActive - bActive || (a.ticket ?? "").localeCompare(b.ticket ?? "", undefined, { numeric: true });
+			});
+			return linked.map((t) => t.ticket!);
+		}
+		// Fall through to ticketFolder & governing-doc checks when an indexed doc lacks ticket frontmatter.
 	}
 	const owner = real.find(
 		(f) => f.group === "tickets" && f.ticket && f.ticketFolder && clean.startsWith(`${slashes(f.ticketFolder).toLowerCase().replace(/\/+$/, "")}/`),

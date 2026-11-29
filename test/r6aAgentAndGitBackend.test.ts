@@ -2,12 +2,14 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Agent, firstUrl, isLocalModelRef, parseModelRef, validateAgentServerUrl } from "../src/bun/agent";
+import { Agent, extractNewMessages, firstUrl, isLocalModelRef, parseModelRef, validateAgentServerUrl } from "../src/bun/agent";
 import { createBackend, type Host } from "../src/bun/backend";
+import { CustomizationsStore } from "../src/bun/customizations";
 import { Git } from "../src/bun/git";
 import { dirs } from "../src/bun/paths";
 import { projectSettings, readProject } from "../src/bun/project";
 import { SettingsStore, USER_ONLY_SETTINGS } from "../src/bun/settings";
+import { findOpencode } from "../src/bun/tools";
 
 const rootTmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-r6a-")));
 const gitCfgDir = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-r6a-gitconfig-")));
@@ -568,6 +570,294 @@ describe("Agent backend security, SSE parser, lifecycle, and 200+ message sessio
 		expect(r2.text).toBe("Part 1 (turn-232)\nPart 2 (turn-232)");
 	});
 
+	test("Agent.ask holds per-session lock across pre-waiter verifyModelAllowed and post-execution fetchAfterMessages", async () => {
+		const ws = join(rootTmp, "agent-session-lock-ws");
+		mkdirSync(ws, { recursive: true });
+		const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
+		const enc = new TextEncoder();
+		const messages: any[] = [];
+		let seq = 0;
+		let promptCount = 0;
+
+		let holdModel = false;
+		let modelHitResolve!: () => void;
+		const modelHit = new Promise<void>((r) => {
+			modelHitResolve = r;
+		});
+		let releaseModel!: () => void;
+		const modelGate = new Promise<void>((r) => {
+			releaseModel = r;
+		});
+
+		let holdAfterMsg = false;
+		let afterMsgHitResolve!: () => void;
+		const afterMsgHit = new Promise<void>((r) => {
+			afterMsgHitResolve = r;
+		});
+		let releaseAfterMsg!: () => void;
+		const afterMsgGate = new Promise<void>((r) => {
+			releaseAfterMsg = r;
+		});
+
+		const srv = trackServer(
+			Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				idleTimeout: 0,
+				async fetch(req) {
+					const url = new URL(req.url);
+					const path = url.pathname;
+					if (path === "/api/info") return Response.json({ data: { version: "2.3.2" } });
+					if (path === "/api/model") {
+						if (holdModel) {
+							holdModel = false;
+							modelHitResolve?.();
+							await modelGate;
+						}
+						return Response.json({
+							data: [{ providerID: "ollama", modelID: "qwen3:14b", name: "Qwen3", capabilities: { tools: true }, variants: [] }],
+						});
+					}
+					if (path === "/api/event") {
+						return new Response(
+							new ReadableStream<Uint8Array>({
+								start(ctrl) {
+									streams.add(ctrl);
+									ctrl.enqueue(enc.encode('data: {"type":"server.connected","data":{}}\n\n'));
+								},
+								cancel(ctrl) {
+									streams.delete(ctrl as any);
+								},
+							}),
+							{ headers: { "content-type": "text/event-stream" } },
+						);
+					}
+					if (path === "/api/session" && req.method === "POST") {
+						return Response.json({ data: { id: "ses_lock" } });
+					}
+					if (path === "/api/session/ses_lock/message") {
+						if (holdAfterMsg && promptCount >= 2) {
+							holdAfterMsg = false;
+							afterMsgHitResolve?.();
+							await afterMsgGate;
+						}
+						const limit = Number(url.searchParams.get("limit") ?? 50);
+						const order = url.searchParams.get("order") ?? "asc";
+						const ordered = order === "desc" ? [...messages].reverse() : [...messages];
+						return Response.json({ data: ordered.slice(0, limit) });
+					}
+					if (path === "/api/session/ses_lock/prompt") {
+						const body = await req.json();
+						promptCount++;
+						setTimeout(() => {
+							messages.push(
+								{ id: `m_${++seq}`, type: "user", text: body.text },
+								{ id: `m_${++seq}`, type: "assistant", content: [{ type: "text", text: `Reply to ${body.text}` }], tokens: { input: 5, output: 5 }, cost: 0 },
+								{ id: `m_${++seq}`, type: "idle", outcome: "succeeded" },
+							);
+							for (const s of streams) {
+								s.enqueue(enc.encode(`data: ${JSON.stringify({ type: "session.execution.succeeded", data: { sessionID: "ses_lock" } })}\n\n`));
+							}
+						}, 10);
+						return Response.json({ data: { id: `inb_${promptCount}` } });
+					}
+					return new Response("not found", { status: 404 });
+				},
+			}),
+		);
+
+		const agent = trackAgent(new Agent(() => {}, () => ws));
+		agent.configure({ serverUrl: `http://127.0.0.1:${srv.port}` });
+
+		// Turn 1 establishes the kept session.
+		const r1 = await agent.ask({ text: "turn-1", keep: true });
+		expect(r1.outcome).toBe("succeeded");
+		expect(r1.text).toBe("Reply to turn-1");
+
+		// Turn 2 pauses first in verifyModelAllowed (pre-waiter), then in fetchAfterMessages (post-waiter).
+		holdModel = true;
+		holdAfterMsg = true;
+		const t2 = agent.ask({ text: "turn-2", sessionID: r1.sessionID, keep: true });
+		await modelHit;
+
+		// Concurrent ask during pre-waiter verifyModelAllowed must be rejected immediately.
+		await expect(agent.ask({ text: "overlap-pre", sessionID: r1.sessionID, keep: true })).rejects.toThrow(/already in progress/i);
+
+		releaseModel();
+		await afterMsgHit;
+
+		// Concurrent ask during post-execution fetchAfterMessages (after waiters.delete) must also be rejected immediately.
+		await expect(agent.ask({ text: "overlap-post", sessionID: r1.sessionID, keep: true })).rejects.toThrow(/already in progress/i);
+
+		releaseAfterMsg();
+		const r2 = await t2;
+		expect(r2.outcome).toBe("succeeded");
+		expect(r2.text).toBe("Reply to turn-2");
+
+		// Lock is released cleanly after Turn 2 finishes so Turn 3 succeeds.
+		const r3 = await agent.ask({ text: "turn-3", sessionID: r1.sessionID, keep: true });
+		expect(r3.outcome).toBe("succeeded");
+		expect(r3.text).toBe("Reply to turn-3");
+		expect(promptCount).toBe(3);
+	});
+
+	test("Agent.ask locks across skills wait, aborts beforeMessages without posting /prompt on SSE drop, and fails fast on terminal SSE loss", async () => {
+		const ws = join(rootTmp, "agent-r5-lifecycle-ws");
+		mkdirSync(ws, { recursive: true });
+		const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
+		const enc = new TextEncoder();
+		let promptCalls = 0;
+		let eventStatus = 200;
+
+		let holdSkills = false;
+		let skillHitResolve!: () => void;
+		let skillHit = new Promise<void>((r) => {
+			skillHitResolve = r;
+		});
+		let releaseSkills!: () => void;
+		let skillGate = new Promise<void>((r) => {
+			releaseSkills = r;
+		});
+
+		let holdBeforeMsg = false;
+		let beforeMsgHitResolve!: () => void;
+		const beforeMsgHit = new Promise<void>((r) => {
+			beforeMsgHitResolve = r;
+		});
+		let releaseBeforeMsg!: () => void;
+		const beforeMsgGate = new Promise<void>((r) => {
+			releaseBeforeMsg = r;
+		});
+
+		const srv = trackServer(
+			Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				idleTimeout: 0,
+				async fetch(req) {
+					const url = new URL(req.url);
+					const path = url.pathname;
+					if (path === "/api/info") return Response.json({ data: { version: "2.3.2" } });
+					if (path === "/api/model") {
+						return Response.json({
+							data: [{ providerID: "ollama", modelID: "qwen3:14b", name: "Qwen3", capabilities: { tools: true }, variants: [] }],
+						});
+					}
+					if (path === "/api/skill") {
+						if (holdSkills) {
+							holdSkills = false;
+							skillHitResolve();
+							await skillGate;
+						}
+						return Response.json({ data: [{ id: "ssl-style", name: "SSL Style" }] });
+					}
+					if (path === "/api/event") {
+						if (eventStatus !== 200) return new Response("unauthorized", { status: eventStatus });
+						return new Response(
+							new ReadableStream<Uint8Array>({
+								start(ctrl) {
+									streams.add(ctrl);
+									ctrl.enqueue(enc.encode('data: {"type":"server.connected","data":{}}\n\n'));
+								},
+								cancel(ctrl) {
+									streams.delete(ctrl as any);
+								},
+							}),
+							{ headers: { "content-type": "text/event-stream" } },
+						);
+					}
+					if (path === "/api/session" && req.method === "POST") {
+						return Response.json({ data: { id: "ses_r5" } });
+					}
+					if (path === "/api/session/ses_r5/message") {
+						if (holdBeforeMsg) {
+							holdBeforeMsg = false;
+							beforeMsgHitResolve();
+							await beforeMsgGate;
+						}
+						return Response.json({ data: [] });
+					}
+					if (path === "/api/session/ses_r5/prompt") {
+						promptCalls++;
+						setTimeout(() => {
+							for (const s of streams) {
+								s.enqueue(enc.encode(`data: ${JSON.stringify({ type: "session.execution.succeeded", data: { sessionID: "ses_r5" } })}\n\n`));
+							}
+						}, 10);
+						return Response.json({ data: { id: `inb_${promptCalls}` } });
+					}
+					return new Response("not found", { status: 404 });
+				},
+			}),
+		);
+
+		const agent = trackAgent(new Agent(() => {}, () => ws));
+		agent.configure({ serverUrl: `http://127.0.0.1:${srv.port}`, reconnectDelayMs: 20 });
+
+		// Turn 1 creates kept session.
+		const r1 = await agent.ask({ text: "init", keep: true });
+		expect(r1.outcome).toBe("succeeded");
+		expect(promptCalls).toBe(1);
+
+		// 1. Concurrent ask on same kept session while skills() is pending MUST be rejected immediately.
+		holdSkills = true;
+		const tSkills = agent.ask({ text: "with-skill", sessionID: r1.sessionID, skills: ["ssl-style"], keep: true });
+		await skillHit;
+		await expect(agent.ask({ text: "overtake", sessionID: r1.sessionID, keep: true })).rejects.toThrow(/already in progress/i);
+		releaseSkills();
+		expect((await tSkills).outcome).toBe("succeeded");
+		expect(promptCalls).toBe(2);
+
+		// 2. SSE drop during GET /message aborts beforeMessages, does NOT post /prompt, and returns failed immediately.
+		holdBeforeMsg = true;
+		const tDrop = agent.ask({ text: "drop-before-prompt", sessionID: r1.sessionID, keep: true, timeoutMs: 5000 });
+		await beforeMsgHit;
+		eventStatus = 401; // Make subsequent reconnect terminal (status -> failed).
+		for (const s of [...streams]) {
+			try {
+				s.close();
+			} catch {
+				// already closed
+			}
+		}
+		streams.clear();
+		const dropped = await tDrop;
+		releaseBeforeMsg();
+		expect(dropped.outcome).toBe("failed");
+		expect(dropped.error).toMatch(/Lost opencode's event stream/i);
+		expect(promptCalls).toBe(2); // POST /prompt was never called!
+
+		// 3. Terminal SSE failure during pre-waiter skills() await fails fast instead of hanging for turnTimeout.
+		eventStatus = 200;
+		const agent2 = trackAgent(new Agent(() => {}, () => ws));
+		agent2.configure({ serverUrl: `http://127.0.0.1:${srv.port}`, reconnectDelayMs: 20 });
+		const init2 = await agent2.ask({ text: "init2", keep: true });
+		expect(init2.outcome).toBe("succeeded");
+
+		skillHit = new Promise<void>((r) => {
+			skillHitResolve = r;
+		});
+		skillGate = new Promise<void>((r) => {
+			releaseSkills = r;
+		});
+		holdSkills = true;
+		const tFailPre = agent2.ask({ text: "pre-waiter-sse-loss", sessionID: init2.sessionID, skills: ["ssl-style"], keep: true, timeoutMs: 5000 });
+		await skillHit;
+		eventStatus = 401;
+		for (const s of [...streams]) {
+			try {
+				s.close();
+			} catch {
+				// already closed
+			}
+		}
+		streams.clear();
+		await Bun.sleep(60);
+		releaseSkills();
+		await expect(tFailPre).rejects.toThrow(/Lost opencode's event stream|stopped/i);
+		expect(promptCalls).toBe(3); // Only init2 posted /prompt; pre-waiter-sse-loss never reached /prompt!
+	});
+
 	test("firstUrl times out and kills hung children, rejects non-loopback stdout URLs, and drains heavy stderr without deadlock", async () => {
 		// 1. Hung child process times out cleanly and is killed.
 		const hung = Bun.spawn(["bun", "-e", "await Bun.sleep(60_000)"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
@@ -890,6 +1180,87 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 		}
 	});
 
+	test("Phase 2 lifecycle fixes: ask timeout aborts hung /prompt, closeSession removes kept sessions, invalid payload rejects, and findOpencode honors remote serverUrl", async () => {
+		// 1. findOpencode honors configured remote serverUrl without requiring local opencode on PATH.
+		const remoteInfo = await findOpencode("https://opencode.internal.example");
+		expect(remoteInfo.ok).toBe(true);
+
+		// 2. Agent ask payload validation + hung POST /prompt timeout + closeSession + SSE trailing frame.
+		const wsDir = join(rootTmp, "p2-agent-ws");
+		mkdirSync(wsDir, { recursive: true });
+		let deletedSessions: string[] = [];
+		let interruptedSessions: string[] = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(req) {
+				const url = new URL(req.url);
+				if (url.pathname === "/api/info") return Response.json({ data: { version: "2.3.2" } });
+				if (url.pathname === "/api/event") {
+					const stream = new ReadableStream({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "server.connected", data: {} })}\n\n`));
+						},
+					});
+					return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+				}
+				if (url.pathname === "/api/model") {
+					return Response.json({
+						data: [{ providerID: "ollama", id: "qwen-notools", name: "Qwen NoTools", capabilities: { tools: false } }],
+					});
+				}
+				if (req.method === "POST" && url.pathname === "/api/session") {
+					return Response.json({ data: { id: "sess-p2-1" } });
+				}
+				if (req.method === "GET" && url.pathname.endsWith("/message")) {
+					return Response.json({ data: [] });
+				}
+				if (req.method === "POST" && url.pathname.endsWith("/prompt")) {
+					// Simulate a hung /prompt endpoint until the client aborts.
+					await new Promise<void>((resolve) => {
+						req.signal.addEventListener("abort", () => resolve(), { once: true });
+						setTimeout(resolve, 10_000);
+					});
+					return new Response("aborted", { status: 499 });
+				}
+				if (req.method === "POST" && url.pathname.endsWith("/interrupt")) {
+					interruptedSessions.push(url.pathname);
+					return Response.json({ ok: true });
+				}
+				if (req.method === "DELETE" && url.pathname.startsWith("/api/session/")) {
+					deletedSessions.push(url.pathname);
+					return Response.json({ ok: true });
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const ag = new Agent(() => {}, () => wsDir);
+		try {
+			ag.configure({ serverUrl: `http://127.0.0.1:${server.port}` });
+			await ag.call("start", []);
+
+			// Invalid ask payload rejected cleanly.
+			await expect(ag.call("ask", [null])).rejects.toThrow(/invalid agent ask payload/);
+
+			// Tool-less local Ollama model is accepted as default local fallback, and short timeout aborts hung /prompt promptly.
+			const t0 = Date.now();
+			const reply = (await ag.call("ask", [{ text: "hello", keep: true, timeoutMs: 120 }])) as any;
+			expect(Date.now() - t0).toBeLessThan(2000);
+			expect(reply.outcome).toBe("timeout");
+			expect(reply.error).toMatch(/timed out/i);
+			expect(interruptedSessions.length).toBeGreaterThanOrEqual(1);
+
+			// closeSession cleans up kept session and sends DELETE.
+			expect(await ag.call("closeSession", ["sess-p2-1"])).toBe(true);
+			expect(await ag.call("closeSession", ["sess-p2-1"])).toBe(false);
+			await Bun.sleep(20);
+			expect(deletedSessions.some((p) => p.includes("sess-p2-1"))).toBe(true);
+		} finally {
+			ag.dispose();
+			server.stop(true);
+		}
+	});
+
 	test.skipIf(process.platform === "win32")("Git.spawn() enforces timeouts and kills hung child processes", async () => {
 		const { root, runGit } = initRepo("git-timeout");
 		const slowFile = join(root, "data.slow");
@@ -914,5 +1285,134 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 		} finally {
 			git.dispose();
 		}
+	});
+
+	test("adversarial review regressions: findOpencode URL/override validation, ascending extractNewMessages, and MCP file safety", async () => {
+		// findOpencode rejects insecure non-loopback HTTP and malformed URLs.
+		const badHttp = await findOpencode("http://example.com:4096");
+		expect(badHttp.ok).toBe(false);
+		const badProto = await findOpencode("file:///etc/passwd");
+		expect(badProto.ok).toBe(false);
+
+		// Custom command override (e.g. `bun test/fake-opencode.ts`) returns custom without misparsing IPv4 or hanging.
+		const custom = await findOpencode(undefined, ["bun", "test/fake-opencode.ts"]);
+		expect(custom.ok).toBe(true);
+		expect(custom.version).toBe("custom");
+
+		// extractNewMessages in ascending order with ID-less messages only returns messages AFTER the last seen baseline entry.
+		const ascending = [
+			{ id: "m1", role: "user", text: "old 1" },
+			{ role: "assistant", text: "old id-less between m1 and m2" },
+			{ id: "m2", role: "user", text: "old 2" },
+			{ role: "assistant", text: "new id-less reply" },
+		];
+		const extracted = extractNewMessages(ascending, new Set(["m1", "m2"]), 3);
+		expect(extracted).toEqual([{ role: "assistant", text: "new id-less reply" }]);
+
+		// Round 2: descending order with ONLY a new ID-less idle message returns it; Turn 1's ID-less idle never leaks into Turn 2;
+		// and all-ID-less descending `[user2, assistant1, user1]` returns `[user2]`.
+		const descOnlyIdle = [
+			{ type: "idle", outcome: "failed", error: "boom" },
+			{ id: "m2", type: "assistant", text: "turn 1" },
+			{ id: "m1", type: "user", text: "turn 1 prompt" },
+		];
+		expect(extractNewMessages(descOnlyIdle, new Set(["m1", "m2"]), 2)).toEqual([
+			{ type: "idle", outcome: "failed", error: "boom" },
+		]);
+		const descTurn2WithPriorIdle = [
+			{ id: "m3", type: "user", text: "turn 2" },
+			{ type: "idle", outcome: "succeeded" },
+			{ id: "m2", type: "assistant", text: "turn 1" },
+			{ id: "m1", type: "user", text: "turn 1 prompt" },
+		];
+		expect(extractNewMessages(descTurn2WithPriorIdle, new Set(["m1", "m2"]), 3)).toEqual([
+			{ id: "m3", type: "user", text: "turn 2" },
+		]);
+		const ascTurn2WithPriorIdle = [...descTurn2WithPriorIdle].reverse();
+		expect(extractNewMessages(ascTurn2WithPriorIdle, new Set(["m1", "m2"]), 3)).toEqual([
+			{ id: "m3", type: "user", text: "turn 2" },
+		]);
+		const allIdlessDesc = [
+			{ type: "user", text: "turn 2" },
+			{ type: "assistant", text: "turn 1 reply" },
+			{ type: "user", text: "turn 1" },
+		];
+		expect(extractNewMessages(allIdlessDesc, new Set(), 2, "desc")).toEqual([{ type: "user", text: "turn 2" }]);
+
+		// Round 3: >=50-message capped session (delta=0) retains in-turn ID-less assistant reply between m51 and m52 (desc & asc),
+		// and limit=50 -> limit=200 widening does not leak prior-turn ID-less idle older than oldest unseen ID'd message.
+		const descCapped = [
+			{ id: "m52", type: "idle", outcome: "succeeded" },
+			{ type: "assistant", text: "in-turn id-less reply" },
+			{ id: "m51", type: "user", text: "prompt" },
+			...Array.from({ length: 47 }, (_, i) => ({ id: `old-${i}`, type: "assistant", text: "old" })),
+		];
+		const seenOld47 = new Set(Array.from({ length: 47 }, (_, i) => `old-${i}`));
+		expect(extractNewMessages(descCapped, seenOld47, 50, "desc").map((m) => m.id ?? m.text)).toEqual([
+			"m51",
+			"in-turn id-less reply",
+			"m52",
+		]);
+		expect(extractNewMessages([...descCapped].reverse(), seenOld47, 50, "asc").map((m) => m.id ?? m.text)).toEqual([
+			"m51",
+			"in-turn id-less reply",
+			"m52",
+		]);
+		const descWidened = [
+			{ id: "new-2", type: "assistant", text: "new reply" },
+			{ id: "new-1", type: "user", text: "new prompt" },
+			{ type: "idle", outcome: "succeeded", prior: true },
+			...Array.from({ length: 75 }, (_, i) => ({ id: `old-${i}`, type: "assistant", text: "old" })),
+		];
+		expect(
+			extractNewMessages(descWidened, new Set(Array.from({ length: 75 }, (_, i) => `old-${i}`)), 50, "desc").map((m) => m.id ?? "idle"),
+		).toEqual(["new-1", "new-2"]);
+
+		// Round 2: findOpencode regex must NOT extract trailing 3 octets from IPv4 addresses like 10.2.3.1 or 127.0.0.1.
+		const ipv4Re = /(?<![\d.])(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?!\.\d)\b/;
+		expect(ipv4Re.exec('{"url":"http://127.0.0.1:4096"}')).toBeNull();
+		expect(ipv4Re.exec("10.2.3.1")).toBeNull();
+		expect(ipv4Re.exec("192.168.1.10")).toBeNull();
+		expect(ipv4Re.exec("opencode 2.2.5-rc.1")?.[1]).toBe("2.2.5-rc.1");
+
+		// CustomizationsStore refuses clobbering malformed mcp.json, allows whitespace-only file, preserves mcpServers & sibling keys (e.g. inputs), and rejects invalid transport.
+		const wsMcp = join(rootTmp, "mcp-safety-ws");
+		const cfgDir = join(rootTmp, "mcp-safety-cfg");
+		mkdirSync(join(wsMcp, ".ssl-studio"), { recursive: true });
+		mkdirSync(cfgDir, { recursive: true });
+		const store = new CustomizationsStore(() => wsMcp, () => cfgDir);
+
+		const wsMcpFile = join(wsMcp, ".ssl-studio", "mcp.json");
+		writeFileSync(wsMcpFile, "{ not valid json");
+		await expect(
+			store.saveMcpServer("workspace", { id: "demo", transport: "stdio", command: "node" }),
+		).rejects.toThrow(/invalid JSON/i);
+		expect(readFileSync(wsMcpFile, "utf8")).toBe("{ not valid json");
+
+		// Empty/whitespace-only mcp.json is treated as empty rather than throwing Unexpected EOF.
+		writeFileSync(wsMcpFile, "   \n");
+		await store.saveMcpServer("workspace", { id: "first", transport: "stdio", command: "node" });
+		expect(JSON.parse(readFileSync(wsMcpFile, "utf8")).servers?.first?.command).toBe("node");
+
+		// Preserves existing `"mcpServers"` root key (even when `"servers"` is an array) and sibling `"inputs"` across save & delete.
+		writeFileSync(
+			wsMcpFile,
+			JSON.stringify({ inputs: [{ id: "apiKey", type: "promptString" }], servers: [], mcpServers: { existing: { command: "echo" } } }, null, 2),
+		);
+		await expect(
+			store.saveMcpServer("workspace", { id: "bad", transport: "websocket" as any, command: "node" }),
+		).rejects.toThrow(/invalid mcp transport/i);
+		await store.saveMcpServer("workspace", { id: "added", transport: "http", url: "https://example.com/mcp" });
+		const savedJson = JSON.parse(readFileSync(wsMcpFile, "utf8"));
+		expect(savedJson.inputs).toEqual([{ id: "apiKey", type: "promptString" }]);
+		expect(savedJson.mcpServers?.existing).toBeDefined();
+		expect(savedJson.mcpServers?.added?.url).toBe("https://example.com/mcp");
+		expect(await store.deleteMcpServer("workspace", "added")).toBe(true);
+		const afterDelJson = JSON.parse(readFileSync(wsMcpFile, "utf8"));
+		expect(afterDelJson.inputs).toEqual([{ id: "apiKey", type: "promptString" }]);
+		expect(afterDelJson.mcpServers?.added).toBeUndefined();
+		expect(afterDelJson.mcpServers?.existing).toBeDefined();
+		// Prototype-inherited keys like "toString" must not match as existing MCP server IDs.
+		expect(await store.deleteMcpServer("workspace", "toString")).toBe(false);
 	});
 });

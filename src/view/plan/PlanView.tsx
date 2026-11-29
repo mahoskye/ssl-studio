@@ -5,7 +5,7 @@
 // model (ADR 0002). Assistant (Refine, Questions, Spec, Build, Tests) lives
 // cleanly in the Palette panel's Assistant tab so the chart stays unobstructed.
 import ELK from "elkjs/lib/elk.bundled.js";
-import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { baseName, dirName, joinPath, relativeTo } from "../../shared/paths";
 import { isCatalog, registryTitle, ticketKey, toneOf } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
@@ -131,7 +131,7 @@ import {
 } from "./model";
 import { builderRequests, registerPlanBridge, requestPlanPaletteTab, type ScheduledBuildScope } from "./planBridge";
 import "./planCanvas.css";
-import { assistOf, specPath, specState } from "./run";
+import { assistOf, planAgentHandoffOptions, specPath, specState } from "./run";
 import { writeTests } from "./testScript";
 
 type Box = { id: string; x: number; y: number; width: number; height: number; node?: PlanNode; lines: string[]; group?: string; memberCount?: number; pillWidth?: number };
@@ -1382,31 +1382,42 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		showPanel("palette");
 		requestPlanPaletteTab("assistant");
 	};
-	const openAgentWithPrompt = async (draft: string) => {
+	const openAgentWithPrompt = async (draft: string, curPlan: Plan, extraScripts?: readonly string[]) => {
+		const startRoot = snapshot(state).workspace?.root ?? "";
+		const opts = await planAgentHandoffOptions(props.path, curPlan, extraScripts);
+		if (!opts || (snapshot(state).workspace?.root ?? "") !== startRoot) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
-		openAgentWithDraft(draft, { cleanContext: true });
+		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		openAgentWithDraft(draft, opts);
 	};
 	const runPlanBuild = async () => {
+		const startRoot = snapshot(state).workspace?.root ?? "";
 		const p = plan();
 		if (!p) return;
-		if ((await specState(props.path)) === "current") {
+		const st = await specState(props.path);
+		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		if (st === "current") {
 			void startBuild(props.path);
 			return;
 		}
-		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
-		await openAgentWithPrompt(buildPlanAgentDraft(p, { planLabel: planRel, driftItems: driftFor(planUri() ?? "").items }));
+		const planRel = relativeTo(startRoot, props.path).replace(/\\/g, "/");
+		await openAgentWithPrompt(buildPlanAgentDraft(p, { planLabel: planRel, driftItems: driftFor(planUri() ?? "").items }), p);
 	};
 	const runBuildStep = async (nodeId: string) => {
 		const p = plan();
 		const node = p?.nodes.find((n) => n.id === nodeId);
 		if (!p || !node) return;
 		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
+		const stepUnits = linksOf(node.id);
+		const drift = driftFor(planUri() ?? "");
 		await openAgentWithPrompt(
 			buildStepAgentDraft(p, node.id, {
 				planLabel: planRel,
-				codeUnits: linksOf(node.id),
-				driftItems: driftFor(planUri() ?? "").items,
+				codeUnits: stepUnits,
+				driftItems: drift.items,
 			}),
+			p,
+			stepUnits.map((u) => drift.moved[u.name] ?? u.script),
 		);
 	};
 	const runBuildStage = async (groupIdOrName: string) => {
@@ -1419,6 +1430,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				planLabel: planRel,
 				driftItems: driftFor(planUri() ?? "").items,
 			}),
+			p,
 		);
 	};
 	const runFixDrift = async () => {
@@ -1430,7 +1442,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			return;
 		}
 		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
-		await openAgentWithPrompt(buildDriftAgentDraft(p, drift.items, { planLabel: planRel }));
+		await openAgentWithPrompt(buildDriftAgentDraft(p, drift.items, { planLabel: planRel }), p);
 	};
 	const runWriteTests = async (nodeId?: string) => {
 		const p = plan();
@@ -1440,17 +1452,16 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			return;
 		}
 		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
-		await openAgentWithPrompt(buildTestsAgentDraft(p, { planLabel: planRel, ...(nodeId ? { nodeId } : {}) }));
+		await openAgentWithPrompt(buildTestsAgentDraft(p, { planLabel: planRel, ...(nodeId ? { nodeId } : {}) }), p);
 	};
 	const triggerScheduledBuild = (scope: ScheduledBuildScope) => {
 		if (scope.kind === "node") {
 			if (scope.id) void runBuildStep(scope.id);
 			else void runPlanBuild();
 		} else if (scope.kind === "stage") {
-			void runBuildStage(scope.label);
+			void runBuildStage(scope.id || scope.label);
 		} else if (scope.kind === "tests") {
-			const maybeId = (scope as { id?: unknown }).id;
-			void runWriteTests(typeof maybeId === "string" && maybeId ? maybeId : undefined);
+			void runWriteTests(scope.id || undefined);
 		} else {
 			void runPlanBuild();
 		}
@@ -2675,8 +2686,6 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				activePathIndex,
 				setActivePathIndex,
 				stepActivePath,
-				scheduledNotice: () => null,
-				clearScheduledNotice: () => {},
 				triggerScheduledBuild,
 				openAssistant,
 				setPlanField: (field, value) => setPlanField(field, field === "ticket" ? ticketKey(value) : value),

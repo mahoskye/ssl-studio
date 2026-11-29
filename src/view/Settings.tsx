@@ -34,7 +34,7 @@ import {
 	type SettingsCategoryId,
 	type SettingsLayers,
 } from "../shared/settingsSchema";
-import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show, snapshot, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
 	EDITOR_COMMANDS,
@@ -49,6 +49,7 @@ import {
 import { startsEditorChord } from "../shared/menuBar";
 import { isInside, resolvePath } from "../shared/paths";
 import type { Settings, SettingsPatch, SettingsScope } from "../shared/protocol";
+import { resetChatSession } from "./agent/store";
 import { backend, inApp } from "./backend";
 import { commands, DEFAULT_KEYS, keymap, keysFor, onOpenSettings, openCustomizations } from "./commands";
 import { choose } from "./dialogs";
@@ -69,7 +70,7 @@ import { matchWords } from "./quickRank";
 import { AgentSettingsSection } from "./settings/AgentSettingsSection";
 import { SettingsJsonEditor } from "./settings/SettingsJsonEditor";
 import { StorageLimitsSection } from "./settings/StorageLimitsSection";
-import { loadSettings, notify, restartLsp, saveSetting, setState, state, syncLivePreviewMode } from "./state";
+import { loadSettings, notify, refreshInfo, restartLsp, saveSetting, setState, state, syncLivePreviewMode } from "./state";
 import { openStyleProfile } from "./StyleProfile";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 
@@ -266,6 +267,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		const saved = Boolean(await saveSetting({ [key]: value } as SettingsPatch, scopeOf(key)));
 		await refreshLayers();
 		if (key === "lspPath" && saved) await restartLsp();
+		else if (key === "agentServerUrl" && saved) await refreshInfo();
 		return saved;
 	};
 
@@ -273,6 +275,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		const saved = Boolean(await saveSetting({ [key]: value } as SettingsPatch, "user"));
 		await refreshLayers();
 		if (key === "lspPath" && saved) await restartLsp();
+		else if (key === "agentServerUrl" && saved) await refreshInfo();
 		return saved;
 	};
 
@@ -902,7 +905,20 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 				fallback={
 					<SettingsJsonEditor
 						scope={activeScope()}
-						onSaved={refreshLayers}
+						onSaved={async (savedScope, prevEffectiveModel) => {
+							const prevLsp = layers().user.lspPath;
+							const prevUserModel = layers().user.agentModel;
+							await refreshLayers();
+							if (savedScope === "user") {
+								const nextUserModel = layers().user.agentModel;
+								const nextEffectiveModel = snapshot(state).settings.agentModel;
+								if (nextUserModel !== prevUserModel || nextEffectiveModel !== prevEffectiveModel) {
+									resetChatSession();
+								}
+								if (layers().user.lspPath !== prevLsp) await restartLsp();
+								else await refreshInfo();
+							}
+						}}
 						onSwitchToUi={() => setJsonMode(false)}
 					/>
 				}

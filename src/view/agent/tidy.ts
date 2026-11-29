@@ -8,14 +8,15 @@
 // comments step changing comments only.
 import { createStore, snapshot } from "solid-js";
 import { localDay } from "../../shared/dates";
+import { scanFencedBlocks, stripFencedBlocks } from "../../shared/markdownFences";
 import { backend } from "../backend";
 import { openReview, type Check, type Review } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { codeOnly } from "../editor/textmate";
 import { session } from "../lsp/session";
-import { applyText, canonical, documents, keepTab, notify, save, state } from "../state";
+import { applyText, canonical, documents, keepTab, log, notify, save, state } from "../state";
 import { isAllowedContextPath } from "../plan/assist";
-import { addEntry, ask, safely } from "./store";
+import { agent, ask, interrupt, safely } from "./store";
 import type { StepState } from "./logic";
 import { baseName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { ticketForFile } from "../../shared/workContext";
@@ -58,6 +59,8 @@ export const notePath = (path: string, root: string | undefined = state.workspac
 };
 
 export function startTidy() {
+	if (snapshot(agent).busy) return notify("The agent is still working on the last request.");
+	if (snapshot(tidy).steps.includes("review")) return notify("A tidy step is already under review. Accept or reject it first.");
 	const cur = snapshot(state);
 	const path = cur.groups[cur.activeGroup]?.active ?? null;
 	const root = cur.workspace?.root;
@@ -74,8 +77,9 @@ export function startTidy() {
 	});
 }
 
-/** Clears tidy state and pending step proposals (e.g. when switching workspaces). */
+/** Clears tidy state and pending step proposals (e.g. when switching workspaces or dismissing the checklist). */
 export function resetTidy() {
+	const wasRunning = snapshot(tidy).steps.includes("running");
 	generation++;
 	proposals.clear();
 	setTidy((s) => {
@@ -83,6 +87,7 @@ export function resetTidy() {
 		s.steps = STEPS.map(() => "pending");
 		s.problems = STEPS.map(() => "");
 	});
+	if (wasRunning) void interrupt();
 }
 
 /** The proposal a step has under review, if any: the panel compares it with the review that is open. */
@@ -115,17 +120,34 @@ async function readNote(path: string, root: string | undefined = state.workspace
 	}
 }
 
-async function writeNoteFile(noteFile: string, content: string) {
+async function writeNoteFile(
+	noteFile: string,
+	content: string,
+	forceSave = false,
+	onApplied?: (appliedModelText: string) => void,
+	stillActive?: () => boolean,
+) {
 	const key = canonical(noteFile);
 	const open = documents.get(key);
 	if (open && !open.model.isDisposed()) {
-		const clean = !state.dirty[key];
-		if (applyText(key, content)) {
-			if (clean) await save(key, { format: false });
+		const shouldSave = forceSave || !state.dirty[key];
+		const alreadyApplied = open.model.getValue() === content;
+		if (alreadyApplied || applyText(key, content)) {
+			onApplied?.(open.model.getValue());
+			if (shouldSave) {
+				const saved = await save(key, { format: false });
+				if (stillActive && !stillActive()) return;
+				if (!saved) throw new Error(`Could not save ${baseName(noteFile)}.`);
+			}
 			return;
 		}
 	}
-	await backend.write(noteFile, content);
+	try {
+		await backend.write(noteFile, content);
+	} catch (err) {
+		if (stillActive && !stillActive()) return;
+		throw err;
+	}
 }
 
 function matchesFenceLanguage(actual: string, wanted: string): boolean {
@@ -141,35 +163,9 @@ function matchesFenceLanguage(actual: string, wanted: string): boolean {
  * closes on standalone line-start fences so ``` inside SSL comments/strings never truncates).
  */
 export function fenced(text: string, language: string): string[] {
-	const lines = text.replace(/\r\n/g, "\n").split("\n");
-	const blocks: string[] = [];
-	let active: { ch: string; len: number; lang: string; closeRe: RegExp; lines: string[] } | null = null;
-	for (const line of lines) {
-		if (!active) {
-			const m = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line);
-			if (m) {
-				const ch = m[1]![0]!;
-				const info = m[2]!.trim();
-				if (ch === "`" && info.includes("`")) continue;
-				const len = m[1]!.length;
-				active = {
-					ch,
-					len,
-					lang: (info.split(/\s+/)[0] ?? "").toLowerCase(),
-					closeRe: new RegExp(`^[ \\t]{0,3}${ch}{${len},}[ \\t]*$`),
-					lines: [],
-				};
-			}
-		} else if (active.closeRe.test(line)) {
-			if (matchesFenceLanguage(active.lang, language)) {
-				blocks.push(active.lines.join("\n"));
-			}
-			active = null;
-		} else {
-			active.lines.push(line);
-		}
-	}
-	return blocks;
+	return scanFencedBlocks(text)
+		.filter((b) => matchesFenceLanguage(b.lang, language))
+		.map((b) => b.code);
 }
 
 /**
@@ -190,27 +186,7 @@ export function pickPrimarySslBlock(blocks: readonly string[], originalText: str
 
 /** True only when the reply explicitly states `UNCHANGED` on its own line outside fenced code blocks. */
 export function isExplicitUnchanged(replyText: string): boolean {
-	const lines = replyText.replace(/\r\n/g, "\n").split("\n");
-	const prose: string[] = [];
-	let active: { ch: string; len: number; closeRe: RegExp } | null = null;
-	for (const line of lines) {
-		if (!active) {
-			const m = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line);
-			if (m) {
-				const ch = m[1]![0]!;
-				const info = m[2]!.trim();
-				if (!(ch === "`" && info.includes("`"))) {
-					const len = m[1]!.length;
-					active = { ch, len, closeRe: new RegExp(`^[ \\t]{0,3}${ch}{${len},}[ \\t]*$`) };
-					continue;
-				}
-			}
-			prose.push(line);
-		} else if (active.closeRe.test(line)) {
-			active = null;
-		}
-	}
-	return /^[ \t]*(?:[*_`]*unchanged[*_`]*)[\t .!]*$/im.test(prose.join("\n"));
+	return /^[ \t]*(?:[*_`]*unchanged[*_`]*)[\t .!]*$/im.test(stripFencedBlocks(replyText));
 }
 
 /**
@@ -237,6 +213,24 @@ async function callers(path: string, model: monaco.editor.ITextModel, root: stri
 	const walk = (list: monaco.languages.DocumentSymbol[]) =>
 		list.forEach((s) => (s.kind === monaco.languages.SymbolKind.Function || s.kind === monaco.languages.SymbolKind.Method ? procedures.push(s) : walk(s.children ?? [])));
 	walk(await session.documentSymbols(model).catch(() => []));
+	const fileLinesCache = new Map<string, string[] | null>();
+	const readCallerLine = async (filePath: string, lineIndex: number): Promise<string> => {
+		const key = canonical(filePath);
+		const open = documents.get(key);
+		if (open && !open.model.isDisposed()) {
+			const lineNum = lineIndex + 1;
+			return lineNum >= 1 && lineNum <= open.model.getLineCount() ? open.model.getLineContent(lineNum).trim() : "";
+		}
+		if (!fileLinesCache.has(key)) {
+			const text = await backend.read(filePath).then(
+				(f) => (f.binary ? null : f.text),
+				() => null,
+			);
+			fileLinesCache.set(key, text === null ? null : text.split(/\r?\n/));
+		}
+		const cached = fileLinesCache.get(key);
+		return cached?.[lineIndex]?.trim() ?? "";
+	};
 	for (const p of procedures) {
 		const refs = (await session
 			.request("textDocument/references", { textDocument: { uri: model.uri.toString() }, position: { line: p.selectionRange.startLineNumber - 1, character: p.selectionRange.startColumn - 1 }, context: { includeDeclaration: false } })
@@ -244,8 +238,8 @@ async function callers(path: string, model: monaco.editor.ITextModel, root: stri
 		for (const r of refs ?? []) {
 			const file = monaco.Uri.parse(r.uri).fsPath;
 			if (!isAllowedCaller(file)) continue;
-			const target = await session.ensureModel(r.uri);
-			lines.push(`${p.name} ← ${rel(file, root)}:${r.range.start.line + 1}: ${target?.getLineContent(r.range.start.line + 1).trim() ?? ""}`);
+			const snippet = await readCallerLine(file, r.range.start.line);
+			lines.push(`${p.name} ← ${rel(file, root)}:${r.range.start.line + 1}: ${snippet}`);
 		}
 	}
 	// Asked for with whether the scan read every file (`callersSaid`). A search that fails or gives no answer is, as
@@ -350,10 +344,18 @@ export function sameNote(a: string, b: string): boolean {
 /** The note with a step's entry after it: what is saved with an accepted step, and what is shown for one that changes no code. */
 const noteWithEntry = (note: string, heading: string, entry: string) => `${note.replace(/\s*$/, "")}\n\n## ${heading} (${localDay()})\n\n${entry.trim()}\n`;
 
-async function appendToNote(path: string, heading: string, entry: string, root: string | undefined = state.workspace?.root) {
+async function appendToNote(
+	path: string,
+	heading: string,
+	entry: string,
+	root: string | undefined = state.workspace?.root,
+	stillActive?: () => boolean,
+): Promise<boolean> {
 	const target = notePath(path, root);
 	const note = (await readNote(path, root)) ?? `# Tidy notes: ${rel(path, root)}\n`;
-	await writeNoteFile(target, noteWithEntry(note, heading, entry));
+	if (stillActive && !stillActive()) return false;
+	await writeNoteFile(target, noteWithEntry(note, heading, entry), false, undefined, stillActive);
+	return !stillActive || stillActive();
 }
 
 /** Runs one step. Whatever goes wrong, the step ends in a state it can be run again from. */
@@ -363,6 +365,9 @@ export async function runStep(index: number) {
 	const doc = path ? documents.get(path) : undefined;
 	if (!pinnedRoot || !path || !doc) return notify("The file being tidied is not open.");
 	if (!isInside(pinnedRoot, path)) return notify("The file being tidied is outside the open workspace.");
+	if (snapshot(agent).busy || snapshot(tidy).steps.includes("running")) {
+		return notify("A tidy step or agent request is already running.");
+	}
 	const pinnedRootCanon = canonical(pinnedRoot);
 	const startVersion = doc.model.getAlternativeVersionId();
 	const targetNote = notePath(path, pinnedRoot);
@@ -394,8 +399,10 @@ export async function runStep(index: number) {
 	 * only over that: a note that has changed since (another step's entry, the user's own lines) was written over
 	 * whole. And a text that is the note as it stands is not written at all.
 	 */
-	const proposeNote = (title: string, from: string, proposed: string, effect: string, states: { accepted: StepState; rejected: StepState }) =>
-		propose({
+	const proposeNote = (title: string, from: string, proposed: string, effect: string, states: { accepted: StepState; rejected: StepState }) => {
+		let appliedText: string | null = null;
+		let retryNeedsSave = false;
+		return propose({
 			title,
 			path: targetNote,
 			original: from,
@@ -403,29 +410,61 @@ export async function runStep(index: number) {
 			language: "markdown",
 			effect,
 			onAccept: async (final) => {
-				if (!stillSameWorkspace()) throw new Error("The workspace changed while this tidy step was running.");
+				if (mine !== generation || !stillSameWorkspace()) {
+					throw new Error("The workspace or tidy session changed while this tidy step was running.");
+				}
 				const now = (await readNote(path, pinnedRoot)) ?? "";
-				if (sameNote(now, final)) return mark("unchanged");
-				if (!sameNote(now, from)) throw new Error(`${rel(targetNote, pinnedRoot)} was changed after this tidy step read it. Reject and run the step again so that change is not written over.`);
-				await writeNoteFile(targetNote, final.replace(/\s*$/, "") + "\n");
+				if (mine !== generation || !stillSameWorkspace()) {
+					throw new Error("The workspace or tidy session changed while this tidy step was running.");
+				}
+				if (appliedText === null && sameNote(now, final)) return mark("unchanged");
+				if (!sameNote(now, from) && !(appliedText !== null && sameNote(now, appliedText))) {
+					throw new Error(`${rel(targetNote, pinnedRoot)} was changed after this tidy step read it. Reject and run the step again so that change is not written over.`);
+				}
+				const shouldSave = appliedText === null ? !state.dirty[canonical(targetNote)] : retryNeedsSave;
+				await writeNoteFile(
+					targetNote,
+					final.replace(/\s*$/, "") + "\n",
+					shouldSave,
+					(actual) => {
+						appliedText = actual;
+						retryNeedsSave = shouldSave;
+					},
+					() => mine === generation && stillSameWorkspace(),
+				);
+				if (mine !== generation || !stillSameWorkspace()) return;
 				mark(states.accepted);
 			},
 			onReject: () => mark(states.rejected),
 		});
+	};
 	await safely(
 		`Tidy step ${index + 1} (${step.title}) did not finish`,
 		async () => {
-			const note = await readNote(path, pinnedRoot);
-			if (index > 0 && !note && step.kind !== "note") return notify("Run the context step first: the later steps rely on its note.");
+			const prevState = snapshot(tidy).steps[index] ?? "pending";
 			mark("running");
+			const note = await readNote(path, pinnedRoot);
+			if (mine !== generation || !stillSameWorkspace()) return;
+			if (index > 0 && !note && step.kind !== "note") {
+				mark(prevState);
+				return notify("Run the context step first: the later steps rely on its note.");
+			}
 			const text = doc.model.getValue();
 			const found = step.kind === "note" ? await callers(path, doc.model, pinnedRoot) : undefined;
+			if (mine !== generation || !stillSameWorkspace()) return;
 			// Only attach governing ticket context on Step 0 (Context) using this script's actual linked ticket — never an unrelated active ticket!
 			const scriptTicket = index === 0 ? ticketForFile(docs(), path, pinnedRoot) : "";
 			const work = scriptTicket ? await workPrompt(scriptTicket, { specs: false }).catch(() => null) : null;
-			const reply = await ask(prompt(step, index, path, pinnedRoot, text, note, found, work?.text), { title: `Tidy ${step.title}: ${rel(path, pinnedRoot)}`, skills: [step.skill], show: `Tidy step ${index + 1}, ${step.title.toLowerCase()}: ${rel(path, pinnedRoot)}` });
 			if (mine !== generation || !stillSameWorkspace()) return;
-			if (!reply) return mark("failed", "The request did not go through: the conversation below says why.");
+			const reply = await ask(prompt(step, index, path, pinnedRoot, text, note, found, work?.text), {
+				title: `Tidy ${step.title}: ${rel(path, pinnedRoot)}`,
+				skills: [step.skill],
+				show: `Tidy step ${index + 1}, ${step.title.toLowerCase()}: ${rel(path, pinnedRoot)}`,
+				toolLimit: 4,
+				channel: "automation",
+			});
+			if (mine !== generation || !stillSameWorkspace()) return;
+			if (!reply) return mark("failed", "The request did not go through: see Output → Agent for details.");
 			if (reply.outcome !== "succeeded") return mark("failed", reply.outcome === "interrupted" ? `Stopped before it finished${reply.error ? `: ${reply.error}` : "."}` : `The reply ${reply.outcome === "timeout" ? "timed out" : "failed"}${reply.error ? `: ${reply.error}` : "."}`);
 			const markdown = fenced(reply.text, "markdown").join("\n\n") || (step.kind === "code" ? "" : reply.text.trim());
 
@@ -437,7 +476,7 @@ export async function runStep(index: number) {
 				// The note as it stands, sent back: it was put up for a review with nothing in it to see, and saved again.
 				if (sameNote(current, proposed)) {
 					mark("unchanged");
-					addEntry({ role: "note", text: `${step.title}: the note is as it was. There is nothing to review, and nothing was written.` });
+					log(`${step.title}: the note is as it was. There is nothing to review, and nothing was written.`, "agent", "info");
 					return;
 				}
 				return proposeNote(`Tidy ${index + 1}/6 ${step.title}`, current, proposed, `Accepting saves the right side as the context note, ${rel(targetNote, pinnedRoot)}.`, { accepted: "accepted", rejected: "rejected" });
@@ -446,7 +485,7 @@ export async function runStep(index: number) {
 			const code = pickPrimarySslBlock(fenced(reply.text, "ssl"), text);
 			if (!code) {
 				if (isExplicitUnchanged(reply.text)) {
-					addEntry({ role: "note", text: `${step.title}: no changes proposed (UNCHANGED).` });
+					log(`${step.title}: no changes proposed (UNCHANGED).`, "agent", "info");
 					if (!markdown.trim()) return mark("unchanged");
 					// The step's entry for the note is the agent's words as much as its code is. It was added to the note's
 					// file as it came, unseen, while the agent is told that what it returns is saved after a review: it is
@@ -460,11 +499,13 @@ export async function runStep(index: number) {
 						{ accepted: "unchanged", rejected: "unchanged" },
 					);
 				}
-				mark("failed", "The reply contained neither an ```ssl block nor UNCHANGED. Review the conversation and try again.");
-				addEntry({ role: "note", text: `${step.title}: reply did not contain an \`\`\`ssl block or UNCHANGED.` });
+				const excerpt = reply.text.trim().replace(/\s+/g, " ").slice(0, 240);
+				log(`Tidy ${step.title}: reply did not contain an \`\`\`ssl block or UNCHANGED.${excerpt ? ` Excerpt: ${excerpt}` : ""}`, "agent", "warn");
+				mark("failed", "The reply contained neither an ```ssl block nor UNCHANGED. See Output → Agent and try again.");
 				return;
 			}
 			const proposed = code.endsWith("\n") || !text.endsWith("\n") ? code : code + "\n";
+			let noteAppended = false;
 			await propose({
 				title: `Tidy ${index + 1}/6 ${step.title}`,
 				path,
@@ -481,13 +522,24 @@ export async function runStep(index: number) {
 					if (currentDoc.model.getAlternativeVersionId() !== startVersion) {
 						throw new Error(`${rel(path, pinnedRoot)} was edited after this tidy step started. Reject and run the step again so your edits are not overwritten.`);
 					}
-					// The note first: if it cannot be written, nothing has been applied and the review is still open.
-					if (markdown) await appendToNote(path, `Step ${index + 1}: ${step.title}`, markdown, pinnedRoot);
+					// Apply the undoable code edit synchronously first so no await gap sits between the version check and applyText.
 					if (!applyText(path, final)) {
 						throw new Error(`${rel(path, pinnedRoot)} could not be updated because its editor was closed.`);
 					}
+					let noteWarning = "";
+					const isActive = () => mine === generation && stillSameWorkspace();
+					if (markdown && !noteAppended && isActive()) {
+						try {
+							const wrote = await appendToNote(path, `Step ${index + 1}: ${step.title}`, markdown, pinnedRoot, isActive);
+							if (wrote) noteAppended = true;
+						} catch (e: any) {
+							if (!isActive()) return;
+							noteWarning = ` (Context note could not be updated: ${e?.message ?? e})`;
+						}
+					}
+					if (!isActive()) return;
 					mark("accepted");
-					notify(`${step.title} applied. Review and save the file; undo reverts it.`);
+					notify(`${step.title} applied. Review and save the file; undo reverts it.${noteWarning}`, noteWarning ? "error" : "info");
 				},
 				onReject: () => mark("rejected"),
 			});

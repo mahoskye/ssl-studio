@@ -450,6 +450,8 @@ function resetAll() {
 		s.dirty = {};
 		s.conflicts = {};
 		s.messages = [];
+		s.output = [];
+		s.outputEntries = [];
 		s.cursor = { line: 1, column: 1 };
 		s.lsp = { state: "stopped" };
 		s.settings = structuredClone(DEFAULT_SETTINGS);
@@ -510,7 +512,8 @@ describe("B8-6: nothing the agent wrote goes into the tidy note unseen, and a no
 	const NOTE = "# Tidy notes: Demo.ssl\n\nSets the due date of a sample.\n";
 	const UNCHANGED_WITH_ENTRY = "UNCHANGED\n\n```markdown\n- Nothing to guard: the procedure takes no parameters.\n```\n";
 	const step = (index: number) => snapshot(tidy).steps[index];
-	const said = () => snapshot(agent).entries.filter((e) => e.role === "note").map((e) => e.text);
+	// Tidy runs on the isolated "automation" channel and logs status notes to Output -> Agent without polluting interactive chat entries.
+	const said = () => snapshot(state).outputEntries.filter((e) => e.channel === "agent").map((e) => e.text);
 
 	async function tidying(reply: string, files: Record<string, string> = { [NOTE_FILE]: NOTE }) {
 		const ws = workspaceOf({ [SCRIPT]: ":PROCEDURE Demo;\n:ENDPROC;\n", ...files }, reply);
@@ -538,6 +541,7 @@ describe("B8-6: nothing the agent wrote goes into the tidy note unseen, and a no
 		expect(shown.proposed.endsWith(")\n\n- Nothing to guard: the procedure takes no parameters.\n")).toBe(true);
 		expect(shown.effect).toBe("Demo.ssl stays as it is. Accepting saves the right side as the context note, design/Demo.tidy.md.");
 		expect(said()).toContain("Guards: no changes proposed (UNCHANGED).");
+		expect(snapshot(agent).entries).toEqual([]);
 
 		// Accepted, with a word of the user's own added in the review: that is what is saved, once.
 		const final = `${shown.proposed}- Checked by hand.\n`;
@@ -567,6 +571,7 @@ describe("B8-6: nothing the agent wrote goes into the tidy note unseen, and a no
 		expect(ws.writes).toEqual([]);
 		expect(step(1)).toBe("unchanged");
 		expect(said()).toContain("Guards: no changes proposed (UNCHANGED).");
+		expect(snapshot(agent).entries).toEqual([]);
 	});
 
 	test("a context note that comes back as it is, is not put up for review and not written", async () => {

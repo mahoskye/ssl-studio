@@ -663,8 +663,16 @@ export interface BackendApi {
 	lspSend(message: string): Promise<void>;
 	lspRestart(): Promise<void>;
 	lspState(): Promise<LspState>;
-	/** Agent calls, forwarded to the opencode adapter (src/bun/agent.ts). */
+	/** Agent calls, forwarded to the active AgentRuntime adapter (src/bun/agent.ts). */
 	agent(method: string, args: unknown[]): Promise<unknown>;
+	/** Per-workspace SQLite Agent thread storage (ADR 0052). Optional `expectedRoot` guards against cross-workspace writes. */
+	agentThreadsList(expectedRoot?: string): Promise<AgentThreadSummary[]>;
+	agentThreadLoad(id: string, expectedRoot?: string): Promise<AgentThreadRecord | null>;
+	agentThreadSave(thread: AgentThreadRecord, expectedRoot?: string): Promise<void>;
+	agentThreadPin(id: string, pinned: boolean, expectedRoot?: string): Promise<boolean>;
+	agentThreadDelete(id: string, expectedRoot?: string): Promise<boolean>;
+	agentThreadsClear(keepPinned?: boolean, expectedRoot?: string): Promise<number>;
+	agentThreadsImportLegacy(threads: AgentThreadRecord[], expectedRoot?: string): Promise<number>;
 	/** Integrated Terminal: detected host shell profiles (bash, zsh, PowerShell, cmd, etc.). */
 	terminalProfiles(): Promise<TerminalProfile[]>;
 	/** Integrated Terminal: currently tracked terminal instances in this backend. */
@@ -711,7 +719,60 @@ export type BackendEvents = {
 
 export type AgentModel = { providerID: string; id: string; name: string; local: boolean; tools: boolean; variants: string[] };
 export type AgentStatus = { state: "off" | "starting" | "ready" | "failed"; version?: string; message?: string; model?: string };
-export type AgentReply = { sessionID: string; text: string; outcome: "succeeded" | "failed" | "interrupted" | "timeout"; tokens?: { input: number; output: number }; cost?: number; error?: string };
+export type AgentReplyPart =
+	| { type: "text"; text: string }
+	| { type: "reasoning"; text: string }
+	| { type: "tool-call"; tool: string; summary?: string };
+export type AgentReply = {
+	sessionID: string;
+	text: string;
+	outcome: "succeeded" | "failed" | "interrupted" | "timeout";
+	tokens?: { input: number; output: number };
+	cost?: number;
+	error?: string;
+	parts?: AgentReplyPart[];
+};
+
+export type AgentThreadTurnMeta = {
+	ticket?: string;
+	codePath?: string;
+	isCatalogPrompt?: boolean;
+};
+
+export type AgentThreadEntryRecord = {
+	role: "user" | "agent" | "note";
+	text: string;
+	meta?: string;
+	turn?: AgentThreadTurnMeta;
+	tokensIn?: number;
+	tokensOut?: number;
+	cost?: number;
+	createdAt?: number;
+};
+
+export type AgentThreadSummary = {
+	id: string;
+	title: string;
+	updatedAt: number;
+	createdAt?: number;
+	entryCount: number;
+	ticket?: string;
+	model?: string;
+	personaId?: string;
+	pinned?: boolean;
+};
+
+export type AgentThreadRecord = {
+	id: string;
+	title: string;
+	updatedAt: number;
+	createdAt?: number;
+	ticket?: string;
+	model?: string;
+	personaId?: string;
+	pinned?: boolean;
+	entries: AgentThreadEntryRecord[];
+};
 
 export type Call = { id: number; method: keyof BackendApi; args: unknown[] };
 export type Reply = { id: number; result?: unknown; error?: string };

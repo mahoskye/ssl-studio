@@ -153,3 +153,19 @@ export function relativePath(fromDir: string, to: string): string {
 
 /** The folders no listing of a workspace shows: version control, what is installed or built, and the app's own. */
 export const UNLISTED = [".git", "node_modules", ".ssl-studio", ".hutch", "dist", "build"] as const;
+
+/**
+ * Whether a workspace-relative path requested or attached for agent context may
+ * be auto-read: rejects non-strings, empty values, NUL bytes, absolute paths,
+ * drive-letter paths, traversal (`..`), and hidden dot-prefixed segments.
+ */
+export function isAllowedContextPath(rel: string): boolean {
+	if (typeof rel !== "string") return false;
+	const trimmed = rel.trim();
+	if (!trimmed || trimmed.includes("\0")) return false;
+	const norm = trimmed.replace(/\\/g, "/");
+	if (norm.startsWith("/") || /^[A-Za-z]:/.test(norm)) return false;
+	const segments = norm.split("/").filter((s) => s.length > 0);
+	if (!segments.length) return false;
+	return segments.every((seg) => !seg.startsWith("."));
+}

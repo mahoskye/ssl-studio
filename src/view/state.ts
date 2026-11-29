@@ -16,8 +16,10 @@ import { session } from "./lsp/session";
 import { changedRanges, FORMAT_WHOLE_UP_TO, minimalReplace } from "./lsp/edits";
 import { ask, choose } from "./dialogs";
 import { closeComparison, closeReview, openReview } from "./editor/Review";
-import { syncWorkspaceThreads } from "./agent/store";
+import { flushCurrentThread, resetChatSession, syncWorkspaceThreads } from "./agent/store";
 import { resetTidy } from "./agent/tidy";
+import { resetBuildRuns } from "./plan/buildRun";
+import { resetAssists } from "./plan/run";
 import { clearEditorViewStates } from "./editor/EditorGroup";
 import { invalidateImageCache } from "./editor/imageResolve";
 import { baseName, isInside, joinPath, plainFileError } from "../shared/paths";
@@ -576,6 +578,8 @@ export async function openFolder(path?: string) {
 	}
 }
 
+let infoRefreshSeq = 0;
+
 /** The rest of openFolder: sends the backend to the folder, and makes it the view's. */
 async function switchFolder(path: string | undefined, seq: number, droppedByChoice: Map<string, number | undefined>, versionOf: (path: string) => number | undefined) {
 	const curBeforeOpen = snapshot(state);
@@ -584,6 +588,9 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	// Clear prior LSP session state before the backend restarts the server for the new folder,
 	// so an early `lspState: running` notification cannot re-initialize against the old root.
 	session.reset();
+	// Persist the outgoing workspace's active Agent thread while its per-workspace SQLite DB is still open.
+	await flushCurrentThread();
+	if (seq !== openSeq) return;
 	const workspace = await guarded(() => backend.openFolder(path));
 	if (seq !== openSeq) return;
 	if (!workspace) {
@@ -616,6 +623,7 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 			if (seq !== openSeq) return;
 			if (back) {
 				session.setRoot(prevRoot);
+				resetChatSession(false);
 				void restartLsp();
 				const names = editedMeanwhile.length === 1 ? displayName(editedMeanwhile[0]!) : `${editedMeanwhile.length} files`;
 				notify(`${baseName(workspace.root)} was not opened: ${names} changed while it was being opened, and the changes could not be kept. Save or discard them, then open the folder again.`, "error");
@@ -623,9 +631,17 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 			}
 		}
 	}
+	// Reset plan assist/build epochs BEFORE closeReview() so closing a Stage 5 build review on folder switch
+	// cannot fire onReject() and push a ghost rejection prompt into the newly opened workspace.
+	resetAssists();
+	resetBuildRuns();
 	closeReview();
 	resetTidy();
 	syncWorkspaceThreads(canonical(workspace.root));
+	if (prevRoot && canonical(workspace.root) === canonical(prevRoot)) {
+		// Re-opening the same folder still clears backend agent sessions via `workspaceChanged(false)`.
+		resetChatSession(false);
+	}
 	settingsAsked++;
 	settingFailed = false;
 	setTabsReadyFlag(false);
@@ -662,11 +678,14 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	for (const doc of oldDocs) disposeDoc(doc);
 	await Promise.all([loadSettings(true), loadProject()]);
 	if (seq !== openSeq) return;
+	const myInfoSeq = ++infoRefreshSeq;
 	const info = await backend.info();
 	if (seq !== openSeq) return;
-	setState((s) => {
-		s.info = info;
-	});
+	if (myInfoSeq === infoRefreshSeq) {
+		setState((s) => {
+			s.info = info;
+		});
+	}
 	const lsp = await backend.lspState();
 	if (seq !== openSeq) return;
 	setState((s) => {
@@ -681,10 +700,22 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 /** Restarts the language server (re-resolving `lspPath`) and refreshes `state.info` so Settings and StatusBar stay current. */
 export async function restartLsp(): Promise<void> {
 	const seq = openSeq;
+	const myInfoSeq = ++infoRefreshSeq;
 	await guarded(async () => {
 		await backend.lspRestart();
 		const next = await backend.info();
+		if (myInfoSeq !== infoRefreshSeq) return;
 		if (next && seq === openSeq) setState((s) => { s.info = next; });
+	});
+}
+
+/** Refreshes `state.info` (LSP and opencode availability) after changing tool or server URL settings. */
+export async function refreshInfo(): Promise<void> {
+	const seq = openSeq;
+	const myInfoSeq = ++infoRefreshSeq;
+	await guarded(async () => {
+		const next = await backend.info();
+		if (next && seq === openSeq && myInfoSeq === infoRefreshSeq) setState((s) => { s.info = next; });
 	});
 }
 

@@ -2,7 +2,7 @@
 // five-state code status breakdown, open questions/suggestions, flowchart test
 // walkthroughs, and spec status. Answers and accepted suggestions are undoable
 // text edits on the plan (ADR 0002).
-import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { createDraft } from "../draft";
 import { createAsyncQuery } from "../asyncQuery";
 import { Icon } from "../Icon";
@@ -10,7 +10,7 @@ import { agent, currentModel, resume } from "../agent/store";
 import { choose } from "../dialogs";
 import { showPanel } from "../panels/registry";
 import { promoteToKnowledge } from "../projectDocs";
-import { documents, openFile, state } from "../state";
+import { canonical, documents, openFile, state } from "../state";
 import { baseName, joinPath } from "../../shared/paths";
 import { buildDriftAgentDraft, buildPlanAgentDraft, buildTestsAgentDraft, decisionsOf, describeSuggestion, planHashMatches, planTargetsOf, testsHashMatches, type Decision } from "./assist";
 import { planTestsOf, type Plan, type PlanNode, type PlanTestInput, type PlanTestPatch } from "./model";
@@ -19,22 +19,25 @@ import { anyChanges, builtOf, chartChanges, journeyDraft, pathSummary, planPaths
 import { CODE_INDICATOR_WORDS, type CodeIndicator } from "./chart";
 import { recheckPlan } from "./check";
 import { driftFor, openProcedure, openScript } from "./drift";
-import type { ScheduledBuildScope } from "./planBridge";
 import { TestCaseList, type TestCaseDraft } from "./PlanTests";
 import { writeTests } from "./testScript";
 import { answerUnit, discardRun, loadRun, retryUnit, reviewBuild, scriptsToReview, startBuild, stopBuild } from "./buildRun";
-import { acceptAll, acceptSuggestion, answer, assistOf, declineSuggestion, dismissWarning, refine, specPath, specState, stopAssist, writeSpec } from "./run";
+import { acceptAll, acceptSuggestion, answer, assistOf, declineSuggestion, dismissWarning, planAgentHandoffOptions, refine, specPath, specState, stopAssist, writeSpec } from "./run";
 
 const CODE_ORDER: readonly CodeIndicator[] = ["green", "yellow", "red", "blue", "grey"];
 
-/** Filters malformed or non-string entries out of `plan.decisions` so hand-edited JSON cannot crash the Assistant UI. */
+/** Filters malformed, non-string, or duplicate entries out of `plan.decisions` so hand-edited JSON cannot crash the Assistant UI. */
 export function safeDecisionsOf(plan: Plan): Decision[] {
 	const raw = decisionsOf(plan) as unknown[];
 	const out: Decision[] = [];
+	const seen = new Set<string>();
 	for (const d of raw) {
 		if (!d || typeof d !== "object" || Array.isArray(d)) continue;
 		const rec = d as Record<string, unknown>;
 		if (typeof rec.question !== "string" || !rec.question.trim()) continue;
+		const key = rec.question.trim().toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
 		const answer = typeof rec.answer === "string" ? rec.answer : undefined;
 		const node = typeof rec.node === "string" ? rec.node : undefined;
 		const suggested = Array.isArray(rec.suggested)
@@ -96,6 +99,36 @@ function DraftAnswerInput(props: { value: string; ariaLabel: string; onCommit: (
 	);
 }
 
+/** Explicit input + Submit button for a stuck build unit's question so users never have to guess to press Enter. */
+function StuckUnitAnswerInput(props: { ariaLabel: string; onSubmit: (value: string) => void }) {
+	const [val, setVal] = createSignal("");
+	const submit = () => {
+		const trimmed = val().trim();
+		if (!trimmed) return;
+		setVal("");
+		props.onSubmit(trimmed);
+	};
+	return (
+		<div class="plan-unit-answer">
+			<input
+				value={val()}
+				placeholder="Your answer"
+				aria-label={props.ariaLabel}
+				onInput={(e) => setVal(e.currentTarget.value)}
+				onKeyDown={(e) => {
+					if (e.key === "Enter") {
+						e.preventDefault();
+						submit();
+					}
+				}}
+			/>
+			<button type="button" disabled={!val().trim()} onClick={submit}>
+				Submit
+			</button>
+		</div>
+	);
+}
+
 /** Mounted while its plan shows, and hidden when collapsed: a build under way is not lost from sight for good. */
 export function PlanAssistant(props: {
 	path: string;
@@ -112,10 +145,6 @@ export function PlanAssistant(props: {
 	/** Five-state stoplight + grey + blue code counts from PlanView. */
 	codeCounts?: Record<CodeIndicator, number>;
 	nodesByCodeState?: (kind: CodeIndicator) => PlanNode[];
-	/** Optional legacy callbacks kept optional for callers. */
-	scheduledNotice?: string | null;
-	onClearScheduledNotice?: () => void;
-	onTriggerScheduled?: (scope: ScheduledBuildScope) => void;
 	onAddTestCase?: (input: PlanTestInput) => void;
 	onUpdateTestCase?: (id: string, patch: PlanTestPatch) => void;
 	onRemoveTestCase?: (id: string) => void;
@@ -141,7 +170,7 @@ export function PlanAssistant(props: {
 	const stale = () => Boolean(run() && !planHashMatches(run()!.planHash, props.plan));
 	const built = () => builtOf(props.plan);
 	const changes = () => chartChanges(props.plan, run());
-	const uri = () => documents.get(props.path)?.model.uri.toString();
+	const uri = () => (documents.get(canonical(props.path)) ?? documents.get(props.path))?.model.uri.toString();
 	const drift = () => driftFor(uri());
 	const paths = createMemo(() => props.allPaths ?? planPaths(props.plan));
 	const nodeIdSet = createMemo(() => new Set(props.plan.nodes.map((n) => n.id)));
@@ -160,6 +189,13 @@ export function PlanAssistant(props: {
 			untrack(() => {
 				void loadRun(p);
 			});
+		},
+	);
+	createEffect(
+		() => planPath(),
+		() => {
+			setPickedCodeState(null);
+			setLocalPath(null);
 		},
 	);
 	createEffect(
@@ -274,10 +310,54 @@ export function PlanAssistant(props: {
 		];
 	};
 
+	const isRunning = () => Boolean(a().running);
 	const canRealBuild = () =>
-		!a().running &&
+		!isRunning() &&
 		spec() === "current" &&
 		(run() && !stale() ? run()!.status !== "built" || run()!.units.some((u) => u.status === "pending") : !built()?.units.length || anyChanges(changes()));
+	const reviewableScripts = () => (run() && !stale() ? scriptsToReview(run()!, props.plan) : []);
+	const hasReviewableBuild = () => !isRunning() && reviewableScripts().length > 0;
+	const hasStuckOnly = () =>
+		Boolean(
+			!isRunning() &&
+				spec() === "current" &&
+				run() &&
+				!stale() &&
+				!canRealBuild() &&
+				!hasReviewableBuild() &&
+				run()!.units.some((u) => u.status === "stuck"),
+		);
+	const hasBuiltDriftOnly = () =>
+		Boolean(
+			!isRunning() &&
+				spec() === "current" &&
+				!canRealBuild() &&
+				!hasReviewableBuild() &&
+				!hasStuckOnly() &&
+				built()?.units.length &&
+				!anyChanges(changes()) &&
+				drift().items.length > 0,
+		);
+	const alreadyBuiltUnchanged = () =>
+		Boolean(
+			!isRunning() &&
+				spec() === "current" &&
+				!canRealBuild() &&
+				!hasReviewableBuild() &&
+				!hasStuckOnly() &&
+				built()?.units.length &&
+				!anyChanges(changes()) &&
+				drift().items.length === 0,
+		);
+	const heroSettled = () => !isRunning() && (alreadyBuiltUnchanged() || hasStuckOnly());
+	const runningLabel = () => {
+		const mode = a().running;
+		if (mode === "build") return "Building…";
+		if (mode === "refine") return "Refining…";
+		if (mode === "spec") return "Writing plan doc…";
+		if (mode === "tests") return "Writing tests…";
+		return "Working…";
+	};
 
 	const pickedNodes = createMemo(() => {
 		const k = pickedCodeState();
@@ -285,23 +365,47 @@ export function PlanAssistant(props: {
 		return props.nodesByCodeState(k);
 	});
 
-	const triggerBuildNow = () => {
-		if (spec() === "current") {
+	const triggerBuildNow = async () => {
+		if (hasReviewableBuild() && !canRealBuild()) {
+			void reviewBuild(props.path);
+			return;
+		}
+		if (hasStuckOnly() || alreadyBuiltUnchanged()) return;
+		if (hasBuiltDriftOnly()) {
+			await fixDriftWithAgent();
+			return;
+		}
+		if (spec() === "current" && canRealBuild()) {
 			void startBuild(props.path);
 			return;
 		}
+		const startRoot = snapshot(state).workspace?.root ?? "";
 		const draft = buildPlanAgentDraft(props.plan, { planLabel: baseName(props.path), driftItems: drift().items });
-		void import("../agent/Agent").then((m) => m.openAgentWithDraft(draft, { cleanContext: true }));
+		const opts = await planAgentHandoffOptions(props.path, props.plan);
+		if (!opts || (snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		const { openAgentWithDraft } = await import("../agent/Agent");
+		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		openAgentWithDraft(draft, opts);
 	};
 
-	const fixDriftWithAgent = () => {
+	const fixDriftWithAgent = async () => {
+		const startRoot = snapshot(state).workspace?.root ?? "";
 		const draft = buildDriftAgentDraft(props.plan, drift().items, { planLabel: baseName(props.path) });
-		void import("../agent/Agent").then((m) => m.openAgentWithDraft(draft, { cleanContext: true }));
+		const opts = await planAgentHandoffOptions(props.path, props.plan);
+		if (!opts || (snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		const { openAgentWithDraft } = await import("../agent/Agent");
+		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		openAgentWithDraft(draft, opts);
 	};
 
-	const draftTestsWithAgent = () => {
+	const draftTestsWithAgent = async () => {
+		const startRoot = snapshot(state).workspace?.root ?? "";
 		const draft = buildTestsAgentDraft(props.plan, { planLabel: baseName(props.path) });
-		void import("../agent/Agent").then((m) => m.openAgentWithDraft(draft, { cleanContext: true }));
+		const opts = await planAgentHandoffOptions(props.path, props.plan);
+		if (!opts || (snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		const { openAgentWithDraft } = await import("../agent/Agent");
+		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		openAgentWithDraft(draft, opts);
 	};
 
 	return (
@@ -311,17 +415,61 @@ export function PlanAssistant(props: {
 				<div class="pa-hero-actions">
 					<button
 						type="button"
-						class="primary pa-build-trigger"
-						disabled={Boolean(a().running)}
+						class={["pa-build-trigger", { primary: isRunning() || !heroSettled(), settled: heroSettled(), stuck: hasStuckOnly() }]}
+						disabled={isRunning() || heroSettled()}
 						title={
-							spec() === "current"
-								? "Build or update STARLIMS code from the approved plan doc"
-								: "Open Agent with a scoped implementation brief for this plan"
+							isRunning()
+								? a().progress || "Assistant is working…"
+								: hasReviewableBuild() && !canRealBuild()
+									? "Review the built scripts before applying them"
+									: hasStuckOnly()
+										? "Answer or retry stuck units below to continue"
+										: hasBuiltDriftOnly()
+											? "Code drifted from this plan; open Agent with drift details and attached scripts"
+											: alreadyBuiltUnchanged()
+												? "Built, and the chart and code are in sync"
+												: canRealBuild()
+													? "Build or update STARLIMS code from the approved plan doc"
+													: "Open Agent with a scoped implementation brief and attached plan/script context"
 						}
-						onClick={triggerBuildNow}
+						onClick={() => void triggerBuildNow()}
 					>
-						<Icon name="tools" />
-						<span>{run() && !stale() ? "Carry on building" : built()?.units.length && anyChanges(changes()) ? "Rebuild changes" : "New build"}</span>
+						<Icon
+							name={
+								isRunning()
+									? "sync"
+									: hasReviewableBuild() && !canRealBuild()
+										? "eye"
+										: hasStuckOnly()
+											? "warning"
+											: hasBuiltDriftOnly()
+												? "sparkle"
+												: alreadyBuiltUnchanged()
+													? "check"
+													: canRealBuild()
+														? "tools"
+														: "sparkle"
+							}
+						/>
+						<span>
+							{isRunning()
+								? runningLabel()
+								: hasReviewableBuild() && !canRealBuild()
+									? "Review scripts"
+									: hasStuckOnly()
+										? "Resolve stuck units"
+										: hasBuiltDriftOnly()
+											? "Fix drift with Agent"
+											: alreadyBuiltUnchanged()
+												? "Up to date"
+												: canRealBuild()
+													? run() && !stale()
+														? "Carry on building"
+														: built()?.units.length && anyChanges(changes())
+															? "Rebuild changes"
+															: "New build"
+													: "Draft build in Agent"}
+						</span>
 					</button>
 					<div class="pa-hero-secondary">
 						<button
@@ -341,8 +489,12 @@ export function PlanAssistant(props: {
 						>
 							Write plan doc
 						</button>
-						<Show when={a().running && a().running !== "build"}>
-							<button type="button" title="Stop the assistant; nothing in your files is changed" onClick={() => stopAssist(props.path)}>
+						<Show when={a().running}>
+							<button
+								type="button"
+								title="Stop the assistant; nothing in your files is changed"
+								onClick={() => (a().running === "build" ? stopBuild(props.path) : stopAssist(props.path))}
+							>
 								Stop
 							</button>
 						</Show>
@@ -393,11 +545,11 @@ export function PlanAssistant(props: {
 			</section>
 
 			<Show when={a().progress}>
-				<p class="plan-assist-progress">{a().progress}</p>
+				<p class="plan-assist-progress" role="status">{a().progress}</p>
 			</Show>
 			<For each={a().warnings}>
 				{(w) => (
-					<p class="plan-assist-warning">
+					<p class="plan-assist-warning" role="alert">
 						{w}{" "}
 						<button type="button" class="link" onClick={() => dismissWarning(props.path, w)}>
 							Dismiss
@@ -446,10 +598,19 @@ export function PlanAssistant(props: {
 											placeholder="Your answer"
 											aria-label={q().question}
 											onKeyDown={(e) => {
-												if (e.key === "Enter" && e.currentTarget.value.trim()) answer(props.path, q().question, e.currentTarget.value);
+												if (e.key === "Enter") {
+													const val = e.currentTarget.value.trim();
+													if (!val) return;
+													e.preventDefault();
+													e.currentTarget.value = "";
+													answer(props.path, q().question, val);
+												}
 											}}
 											onChange={(e) => {
-												if (e.currentTarget.value.trim()) answer(props.path, q().question, e.currentTarget.value);
+												const val = e.currentTarget.value.trim();
+												if (!val) return;
+												e.currentTarget.value = "";
+												answer(props.path, q().question, val);
 											}}
 										/>
 										<div class="pa-promote-row">
@@ -571,6 +732,7 @@ export function PlanAssistant(props: {
 														<button
 															type="button"
 															class={[`pa-code-pill ${kind}`, { active: active(), empty: count() === 0 }]}
+															aria-pressed={active() ? "true" : "false"}
 															disabled={count() === 0}
 															title={`${CODE_INDICATOR_WORDS[kind].label}: ${CODE_INDICATOR_WORDS[kind].detail}`}
 															onClick={() => setPickedCodeState((cur) => (cur === kind ? null : kind))}
@@ -672,12 +834,9 @@ export function PlanAssistant(props: {
 														</ul>
 													</Show>
 													<Show when={unit().status === "stuck" && unit().question && !unit().answer}>
-														<input
-															placeholder="Your answer"
-															aria-label={unit().question}
-															onKeyDown={(e) => {
-																if (e.key === "Enter") answerUnit(props.path, unit().name, e.currentTarget.value);
-															}}
+														<StuckUnitAnswerInput
+															ariaLabel={unit().question!}
+															onSubmit={(val) => answerUnit(props.path, unit().name, val)}
 														/>
 													</Show>
 													<Show when={unit().status === "stuck" && !a().running && !(unit().question && !unit().answer)}>
@@ -763,7 +922,7 @@ export function PlanAssistant(props: {
 										type="button"
 										class="pa-action-btn"
 										title="Open Agent with a scoped brief to reconcile these flowchart and code differences"
-										onClick={fixDriftWithAgent}
+										onClick={() => void fixDriftWithAgent()}
 									>
 										<Icon name="sparkle" />
 										<span>Fix drift with Agent</span>
@@ -895,7 +1054,7 @@ export function PlanAssistant(props: {
 										class="pa-action-btn"
 										disabled={Boolean(a().running)}
 										title="Open Agent with a scoped brief to draft a STARLIMS SSL test script covering these journeys and business test cases"
-										onClick={draftTestsWithAgent}
+										onClick={() => void draftTestsWithAgent()}
 									>
 										<Icon name="beaker" />
 										<span>Write tests with Agent</span>
