@@ -2,8 +2,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Agent, firstUrl, isLocalModelRef, parseModelRef, validateAgentServerUrl } from "../src/bun/agent";
+import { Agent, extractNewMessages, firstUrl, isLocalModelRef, parseModelRef, validateAgentServerUrl } from "../src/bun/agent";
 import { createBackend, type Host } from "../src/bun/backend";
+import { CustomizationsStore } from "../src/bun/customizations";
 import { Git } from "../src/bun/git";
 import { dirs } from "../src/bun/paths";
 import { projectSettings, readProject } from "../src/bun/project";
@@ -996,5 +997,53 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 		} finally {
 			git.dispose();
 		}
+	});
+
+	test("adversarial review regressions: findOpencode URL/override validation, ascending extractNewMessages, and MCP file safety", async () => {
+		// findOpencode rejects insecure non-loopback HTTP and malformed URLs.
+		const badHttp = await findOpencode("http://example.com:4096");
+		expect(badHttp.ok).toBe(false);
+		const badProto = await findOpencode("file:///etc/passwd");
+		expect(badProto.ok).toBe(false);
+
+		// Custom command override (e.g. `bun test/fake-opencode.ts`) returns custom without misparsing IPv4 or hanging.
+		const custom = await findOpencode(undefined, ["bun", "test/fake-opencode.ts"]);
+		expect(custom.ok).toBe(true);
+		expect(custom.version).toBe("custom");
+
+		// extractNewMessages in ascending order with ID-less messages only returns messages AFTER the last seen baseline entry.
+		const ascending = [
+			{ id: "m1", role: "user", text: "old 1" },
+			{ role: "assistant", text: "old id-less between m1 and m2" },
+			{ id: "m2", role: "user", text: "old 2" },
+			{ role: "assistant", text: "new id-less reply" },
+		];
+		const extracted = extractNewMessages(ascending, new Set(["m1", "m2"]), 3);
+		expect(extracted).toEqual([{ role: "assistant", text: "new id-less reply" }]);
+
+		// CustomizationsStore refuses clobbering malformed mcp.json, preserves mcpServers key, and rejects invalid transport.
+		const wsMcp = join(rootTmp, "mcp-safety-ws");
+		const cfgDir = join(rootTmp, "mcp-safety-cfg");
+		mkdirSync(join(wsMcp, ".ssl-studio"), { recursive: true });
+		mkdirSync(cfgDir, { recursive: true });
+		const store = new CustomizationsStore(() => wsMcp, () => cfgDir);
+
+		const wsMcpFile = join(wsMcp, ".ssl-studio", "mcp.json");
+		writeFileSync(wsMcpFile, "{ not valid json");
+		await expect(
+			store.saveMcpServer("workspace", { id: "demo", transport: "stdio", command: "node" }),
+		).rejects.toThrow(/invalid JSON/i);
+		expect(readFileSync(wsMcpFile, "utf8")).toBe("{ not valid json");
+
+		// Preserves existing `"mcpServers"` root key and rejects invalid transport.
+		writeFileSync(wsMcpFile, JSON.stringify({ mcpServers: { existing: { command: "echo" } } }, null, 2));
+		await expect(
+			store.saveMcpServer("workspace", { id: "bad", transport: "websocket" as any, command: "node" }),
+		).rejects.toThrow(/invalid mcp transport/i);
+		await store.saveMcpServer("workspace", { id: "added", transport: "http", url: "https://example.com/mcp" });
+		const savedJson = JSON.parse(readFileSync(wsMcpFile, "utf8"));
+		expect(savedJson.mcpServers?.existing).toBeDefined();
+		expect(savedJson.mcpServers?.added?.url).toBe("https://example.com/mcp");
+		expect(savedJson.servers).toBeUndefined();
 	});
 });

@@ -1882,7 +1882,8 @@ rect.plan-code-dot.red,
 	background: color-mix(in srgb, var(--button-bg) 88%, var(--strong-fg));
 }
 
-.pa-build-trigger.settled {
+.pa-build-trigger.settled,
+.pa-build-trigger.settled:disabled:hover {
 	background: var(--side-bg);
 	color: var(--fg);
 	border: 1px solid var(--border);
@@ -1892,6 +1893,10 @@ rect.plan-code-dot.red,
 
 .pa-build-trigger.settled .codicon-glyph {
 	color: var(--ok);
+}
+
+.pa-build-trigger.settled.stuck .codicon-glyph {
+	color: var(--warning);
 }
 
 .pa-hero-secondary {

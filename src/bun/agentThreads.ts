@@ -37,7 +37,11 @@ function encodeBlob(text: string): { sha256: string; rawBytes: number; storedByt
 
 function decodeBlob(encoding: string, data: Uint8Array): string {
 	if (encoding === "gzip") {
-		return Buffer.from(Bun.gunzipSync(data as Uint8Array<ArrayBuffer>)).toString("utf8");
+		try {
+			return Buffer.from(Bun.gunzipSync(data as Uint8Array<ArrayBuffer>)).toString("utf8");
+		} catch {
+			return "(corrupted compressed entry)";
+		}
 	}
 	return Buffer.from(data).toString("utf8");
 }
@@ -86,6 +90,7 @@ export class AgentThreadsStore {
 	private dbPath: string;
 	private db: Database | null = null;
 	private dbIdentity: { dev: number; ino: number } | null = null;
+	private closed = false;
 	private maxThreads: number;
 	private maxEntriesPerThread: number;
 	private maxAgeMs: number;
@@ -105,7 +110,19 @@ export class AgentThreadsStore {
 		this.workspaceBudgetBytes = options?.workspaceBudgetBytes ?? DEFAULT_AGENT_THREAD_BUDGET_BYTES;
 	}
 
+	private closeHandle(): void {
+		if (!this.db) return;
+		try {
+			this.db.close();
+		} catch {
+			// Ignore shutdown close errors.
+		}
+		this.db = null;
+		this.dbIdentity = null;
+	}
+
 	private ensureDb(create: boolean): Database | null {
+		if (this.closed) return null;
 		if (this.db) {
 			try {
 				const st = statSync(this.dbPath);
@@ -115,7 +132,7 @@ export class AgentThreadsStore {
 			} catch {
 				// DB file deleted/replaced externally; close stale handle and reopen below.
 			}
-			this.close();
+			this.closeHandle();
 		}
 		if (!create && !existsSync(this.dbPath)) return null;
 		mkdirSync(this.base, { recursive: true });
@@ -184,16 +201,10 @@ export class AgentThreadsStore {
 		}
 	}
 
-	/** Closes the underlying SQLite connection cleanly (releasing WAL and Windows file locks). */
+	/** Permanently closes the underlying SQLite connection so queued writes cannot reopen leaked handles (Windows EBUSY safety). */
 	close(): void {
-		if (!this.db) return;
-		try {
-			this.db.close();
-		} catch {
-			// Ignore shutdown close errors.
-		}
-		this.db = null;
-		this.dbIdentity = null;
+		this.closed = true;
+		this.closeHandle();
 	}
 
 	private gcBlobs(db: Database): void {
@@ -289,22 +300,23 @@ export class AgentThreadsStore {
 		};
 	}
 
-	private prune(db: Database, keepThreadId: string, now: number): boolean {
+	private prune(db: Database, keepThreadId: string, now: number, keepIsPinned = false): boolean {
 		let pruned = false;
 
-		// 1. Unpinned thread count cap.
+		// 1. Unpinned thread count cap (do not deduct a slot when the kept thread is pinned).
+		const unpinnedOffset = keepIsPinned ? this.maxThreads : Math.max(0, this.maxThreads - 1);
 		const excess = db
 			.query<{ id: string }, [string, number]>(
 				"SELECT id FROM threads WHERE pinned = 0 AND id != ? ORDER BY updated_at DESC LIMIT -1 OFFSET ?",
 			)
-			.all(keepThreadId, Math.max(0, this.maxThreads - 1));
+			.all(keepThreadId, unpinnedOffset);
 		for (const row of excess) {
 			db.query("DELETE FROM threads WHERE id = ?").run(row.id);
 			pruned = true;
 		}
 
 		// 2. Age / TTL pruning (only for real epoch timestamps; never evicts pinned threads).
-		if (now >= REAL_EPOCH_FLOOR && this.maxAgeMs > 0) {
+		if (Number.isFinite(now) && now >= REAL_EPOCH_FLOOR && this.maxAgeMs > 0) {
 			const cutoff = now - this.maxAgeMs;
 			const aged = db
 				.query("DELETE FROM threads WHERE pinned = 0 AND id != ? AND updated_at >= ? AND updated_at < ?")
@@ -338,8 +350,69 @@ export class AgentThreadsStore {
 		return pruned;
 	}
 
+	private upsertThreadInTx(db: Database, thread: AgentThreadRecord, cleanEntries: readonly AgentThreadEntryRecord[], now: number): boolean {
+		const id = thread.id.trim();
+		const title = (typeof thread.title === "string" && thread.title.trim() ? thread.title.trim() : "Agent conversation").slice(0, 160);
+		const safeNow = Number.isFinite(now) ? now : Date.now();
+		const updatedAt = typeof thread.updatedAt === "number" && Number.isFinite(thread.updatedAt) ? thread.updatedAt : safeNow;
+		const existing = db.query<{ created_at: number; pinned: number }, [string]>("SELECT created_at, pinned FROM threads WHERE id = ?").get(id);
+		const createdAt = existing?.created_at ?? (typeof thread.createdAt === "number" && Number.isFinite(thread.createdAt) ? thread.createdAt : updatedAt);
+		const pinned = thread.pinned !== undefined ? (thread.pinned ? 1 : 0) : (existing?.pinned ?? 0);
+
+		db.query(
+			`INSERT INTO threads (id, title, ticket, model, persona_id, pinned, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   title = excluded.title,
+			   ticket = excluded.ticket,
+			   model = excluded.model,
+			   persona_id = excluded.persona_id,
+			   pinned = excluded.pinned,
+			   updated_at = excluded.updated_at`,
+		).run(
+			id,
+			title,
+			thread.ticket?.trim() || null,
+			thread.model?.trim() || null,
+			thread.personaId?.trim() || null,
+			pinned,
+			createdAt,
+			updatedAt,
+		);
+		db.query("DELETE FROM entries WHERE thread_id = ?").run(id);
+		for (let seq = 0; seq < cleanEntries.length; seq++) {
+			const e = cleanEntries[seq]!;
+			const blob = encodeBlob(clampEntryText(e.text));
+			db.query("INSERT OR IGNORE INTO blobs (sha256, raw_bytes, stored_bytes, encoding, data) VALUES (?, ?, ?, ?, ?)").run(
+				blob.sha256,
+				blob.rawBytes,
+				blob.storedBytes,
+				blob.encoding,
+				blob.data,
+			);
+			db.query(
+				`INSERT INTO entries (thread_id, seq, role, blob_sha256, meta, turn_json, tokens_in, tokens_out, cost, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			).run(
+				id,
+				seq,
+				e.role,
+				blob.sha256,
+				e.meta ?? null,
+				e.turn ? JSON.stringify(e.turn) : null,
+				typeof e.tokensIn === "number" ? e.tokensIn : null,
+				typeof e.tokensOut === "number" ? e.tokensOut : null,
+				typeof e.cost === "number" ? e.cost : null,
+				typeof e.createdAt === "number" ? e.createdAt : null,
+			);
+		}
+		this.gcBlobs(db);
+		return this.prune(db, id, safeNow, pinned === 1);
+	}
+
 	/** Upserts a thread and its entries atomically, enforcing bounds and reclaiming orphaned blobs. */
-	async save(thread: AgentThreadRecord, now = thread.updatedAt || Date.now()): Promise<void> {
+	async save(thread: AgentThreadRecord, now?: number): Promise<void> {
+		if (this.closed) return;
 		const id = typeof thread.id === "string" ? thread.id.trim() : "";
 		if (!id) throw new Error("Agent thread ID is required.");
 		const rawEntries = Array.isArray(thread.entries) ? thread.entries : [];
@@ -347,90 +420,74 @@ export class AgentThreadsStore {
 			.filter((e) => e && (e.role === "user" || e.role === "agent" || e.role === "note") && typeof e.text === "string" && e.text.trim().length > 0)
 			.slice(-this.maxEntriesPerThread);
 		if (!cleanEntries.length) return;
+		const effectiveNow =
+			typeof now === "number" && Number.isFinite(now)
+				? now
+				: typeof thread.updatedAt === "number" && Number.isFinite(thread.updatedAt)
+					? thread.updatedAt
+					: Date.now();
 
 		await threadSerial.run(this.dbPath, async () => {
-			const db = this.ensureDb(true)!;
-			const title = (typeof thread.title === "string" && thread.title.trim() ? thread.title.trim() : "Agent conversation").slice(0, 160);
-			const updatedAt = typeof thread.updatedAt === "number" && Number.isFinite(thread.updatedAt) ? thread.updatedAt : now;
-			const existing = db.query<{ created_at: number; pinned: number }, [string]>("SELECT created_at, pinned FROM threads WHERE id = ?").get(id);
-			const createdAt = existing?.created_at ?? (typeof thread.createdAt === "number" && Number.isFinite(thread.createdAt) ? thread.createdAt : updatedAt);
-			const pinned = thread.pinned !== undefined ? (thread.pinned ? 1 : 0) : (existing?.pinned ?? 0);
-
+			if (this.closed) return;
+			const db = this.ensureDb(true);
+			if (!db) return;
 			let pruned = false;
 			const tx = db.transaction(() => {
-				db.query(
-					`INSERT INTO threads (id, title, ticket, model, persona_id, pinned, created_at, updated_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-					 ON CONFLICT(id) DO UPDATE SET
-					   title = excluded.title,
-					   ticket = excluded.ticket,
-					   model = excluded.model,
-					   persona_id = excluded.persona_id,
-					   pinned = excluded.pinned,
-					   updated_at = excluded.updated_at`,
-				).run(
-					id,
-					title,
-					thread.ticket?.trim() || null,
-					thread.model?.trim() || null,
-					thread.personaId?.trim() || null,
-					pinned,
-					createdAt,
-					updatedAt,
-				);
-				db.query("DELETE FROM entries WHERE thread_id = ?").run(id);
-				for (let seq = 0; seq < cleanEntries.length; seq++) {
-					const e = cleanEntries[seq]!;
-					const blob = encodeBlob(clampEntryText(e.text));
-					db.query("INSERT OR IGNORE INTO blobs (sha256, raw_bytes, stored_bytes, encoding, data) VALUES (?, ?, ?, ?, ?)").run(
-						blob.sha256,
-						blob.rawBytes,
-						blob.storedBytes,
-						blob.encoding,
-						blob.data,
-					);
-					db.query(
-						`INSERT INTO entries (thread_id, seq, role, blob_sha256, meta, turn_json, tokens_in, tokens_out, cost, created_at)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					).run(
-						id,
-						seq,
-						e.role,
-						blob.sha256,
-						e.meta ?? null,
-						e.turn ? JSON.stringify(e.turn) : null,
-						typeof e.tokensIn === "number" ? e.tokensIn : null,
-						typeof e.tokensOut === "number" ? e.tokensOut : null,
-						typeof e.cost === "number" ? e.cost : null,
-						typeof e.createdAt === "number" ? e.createdAt : null,
-					);
-				}
-				this.gcBlobs(db);
-				pruned = this.prune(db, id, now);
+				pruned = this.upsertThreadInTx(db, thread, cleanEntries, effectiveNow);
 			});
 			tx();
 			if (pruned) this.vacuumIncremental(db);
 		});
 	}
 
-	/** Imports legacy `localStorage` threads that are not already present in SQLite. Returns count imported. */
+	/** Atomically imports legacy `localStorage` threads that are not already present in SQLite. Returns count actually imported. */
 	async importLegacy(threads: readonly AgentThreadRecord[]): Promise<number> {
-		if (!Array.isArray(threads) || !threads.length) return 0;
-		let imported = 0;
+		if (this.closed || !Array.isArray(threads) || !threads.length) return 0;
+		const valid: { thread: AgentThreadRecord; entries: AgentThreadEntryRecord[] }[] = [];
+		const seenIds = new Set<string>();
 		for (const t of threads) {
-			if (!t || typeof t.id !== "string" || !t.id.trim()) continue;
-			const existing = this.load(t.id.trim());
-			if (existing) continue;
-			await this.save(t);
-			imported++;
+			if (!t || typeof t.id !== "string") continue;
+			const id = t.id.trim();
+			if (!id || seenIds.has(id)) continue;
+			const entries = (Array.isArray(t.entries) ? t.entries : [])
+				.filter((e: AgentThreadEntryRecord) => e && (e.role === "user" || e.role === "agent" || e.role === "note") && typeof e.text === "string" && e.text.trim().length > 0)
+				.slice(-this.maxEntriesPerThread);
+			if (!entries.length) continue;
+			seenIds.add(id);
+			valid.push({ thread: t, entries });
 		}
-		return imported;
+		if (!valid.length) return 0;
+
+		return threadSerial.run(this.dbPath, async () => {
+			if (this.closed) return 0;
+			const db = this.ensureDb(true);
+			if (!db) return 0;
+			let imported = 0;
+			let pruned = false;
+			const tx = db.transaction(() => {
+				for (const item of valid) {
+					const id = item.thread.id.trim();
+					const exists = db.query<{ id: string }, [string]>("SELECT id FROM threads WHERE id = ?").get(id);
+					if (exists) continue;
+					const effNow =
+						typeof item.thread.updatedAt === "number" && Number.isFinite(item.thread.updatedAt)
+							? item.thread.updatedAt
+							: Date.now();
+					if (this.upsertThreadInTx(db, item.thread, item.entries, effNow)) pruned = true;
+					imported++;
+				}
+			});
+			tx();
+			if (pruned) this.vacuumIncremental(db);
+			return imported;
+		});
 	}
 
 	/** Pins or unpins a saved thread (pinned threads are exempt from automatic pruning and default clear). */
 	async setPinned(id: string, pinned: boolean): Promise<boolean> {
-		if (!id || !id.trim()) return false;
+		if (this.closed || !id || !id.trim()) return false;
 		return threadSerial.run(this.dbPath, async () => {
+			if (this.closed) return false;
 			const db = this.ensureDb(false);
 			if (!db) return false;
 			const res = db.query("UPDATE threads SET pinned = ? WHERE id = ?").run(pinned ? 1 : 0, id.trim());
@@ -440,8 +497,9 @@ export class AgentThreadsStore {
 
 	/** Deletes a single thread and collects orphaned blobs. */
 	async remove(id: string): Promise<boolean> {
-		if (!id || !id.trim()) return false;
+		if (this.closed || !id || !id.trim()) return false;
 		return threadSerial.run(this.dbPath, async () => {
+			if (this.closed) return false;
 			const db = this.ensureDb(false);
 			if (!db) return false;
 			let changed = 0;
@@ -458,7 +516,9 @@ export class AgentThreadsStore {
 
 	/** Clears workspace agent threads (preserving pinned threads by default). Returns count of threads removed. */
 	async clear(keepPinned = true): Promise<number> {
+		if (this.closed) return 0;
 		return threadSerial.run(this.dbPath, async () => {
+			if (this.closed) return 0;
 			const db = this.ensureDb(false);
 			if (!db) return 0;
 			let removedThreads = 0;

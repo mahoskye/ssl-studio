@@ -3,6 +3,52 @@
 // Prompt Files, and MCP Servers — ADR 0053).
 import { frontMatter, quoteYamlText } from "./frontMatter";
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+/**
+ * Validates and normalizes an opencode server URL:
+ * - rejects credentials (`user:pass@`), query strings, fragments, and non-HTTP(S) schemes;
+ * - permits `http:` only on loopback (`127.0.0.1`, `localhost`, `[::1]`) and requires `https:` remotely;
+ * - when `requireLoopback` is true (child stdout `firstUrl`), rejects non-loopback hosts.
+ */
+export function validateAgentServerUrl(rawUrl: string, requireLoopback = false): string {
+	if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+		throw new Error("Agent server URL is empty.");
+	}
+	const trimmed = rawUrl.trim();
+	if (trimmed.includes("?") || trimmed.includes("#")) {
+		throw new Error("Agent server URL must not contain query parameters or fragments.");
+	}
+	if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*@/.test(trimmed)) {
+		throw new Error("Agent server URL must not contain credentials.");
+	}
+	let url: URL;
+	try {
+		url = new URL(trimmed);
+	} catch {
+		throw new Error(`Invalid agent server URL: ${trimmed.slice(0, 120)}`);
+	}
+	if (url.protocol !== "http:" && url.protocol !== "https:") {
+		throw new Error(`Unsupported agent server URL protocol: ${url.protocol}`);
+	}
+	if (url.username || url.password) {
+		throw new Error("Agent server URL must not contain credentials.");
+	}
+	if (url.search || url.hash) {
+		throw new Error("Agent server URL must not contain query parameters or fragments.");
+	}
+	const host = url.hostname.toLowerCase();
+	const isLoopback = LOOPBACK_HOSTS.has(host);
+	if (requireLoopback && !isLoopback) {
+		throw new Error(`Agent server URL must use a loopback address (127.0.0.1, localhost, or [::1]); got ${url.hostname}.`);
+	}
+	if (!isLoopback && url.protocol !== "https:") {
+		throw new Error("Remote agent server URL must use https: (http: is only permitted on loopback).");
+	}
+	const path = url.pathname === "/" ? "" : url.pathname.replace(/\/+$/, "");
+	return `${url.origin}${path}`;
+}
+
 export type CustomizationScope = "workspace" | "user";
 export type CustomizationKind = "instruction" | "skill" | "agent" | "prompt";
 

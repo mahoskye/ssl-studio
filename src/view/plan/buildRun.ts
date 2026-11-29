@@ -22,7 +22,7 @@ import { assembleScript, bannerFor, cutShort, DEFAULT_TOKEN_BUDGET, givenFromAcc
 import { builtFrom, builtOf, changeText, classifyUnits, nodePrints, recordBuilt, settleBuilt } from "./built";
 import { driftFor } from "./drift";
 import type { Plan } from "./model";
-import { askAgent, begin, latestAssistOf, planOf, readPlanDoc, savePlan, specPath, survey, updateAssist } from "./run";
+import { askAgent, begin, currentAssistEpoch, latestAssistOf, planOf, readPlanDoc, savePlan, specPath, survey, updateAssist } from "./run";
 
 export { bannerFor };
 
@@ -69,7 +69,8 @@ const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 /** The save of each run's file that is under way: the next one waits for it. */
 const saving = new Map<string, Promise<unknown>>();
 
-function publish(path: string, run: BuildRun | null, expectedRoot?: string): boolean {
+function publish(path: string, run: BuildRun | null, expectedRoot?: string, expectedEpoch?: number): boolean {
+	if (expectedEpoch !== undefined && expectedEpoch !== currentAssistEpoch()) return false;
 	const root = snapshot(state).workspace?.root;
 	if (!root || (expectedRoot && root !== expectedRoot)) return false;
 	updateAssist(path, { run: run && plain(run) });
@@ -78,9 +79,26 @@ function publish(path: string, run: BuildRun | null, expectedRoot?: string): boo
 	// be left holding an older state than the last, or one that does not read, which loses the build's progress.
 	const file = runFile(path, root);
 	const text = JSON.stringify(run, null, 1);
-	const next = (saving.get(file) ?? Promise.resolve()).then(() => backend.write(file, text)).catch(() => notify("Could not save the build's progress.", "error"));
+	const epochAtWrite = expectedEpoch ?? currentAssistEpoch();
+	const next = (saving.get(file) ?? Promise.resolve())
+		.then(() => {
+			if (epochAtWrite !== currentAssistEpoch() || snapshot(state).workspace?.root !== root) return;
+			return backend.write(file, text);
+		})
+		.catch(() => {
+			if (epochAtWrite === currentAssistEpoch() && snapshot(state).workspace?.root === root) {
+				notify("Could not save the build's progress.", "error");
+			}
+		});
 	saving.set(file, next);
 	return true;
+}
+
+/** Clears per-workspace build state (`building`, `stopping`, unread notices) on workspace switch. */
+export function resetBuildRuns() {
+	building.clear();
+	stopping.clear();
+	unread.clear();
 }
 
 /** Run files that could not be read, and were said to be: said once each, not every time the plan comes to the front. */
@@ -114,18 +132,20 @@ const TAKEN_BACK = (scripts: string[]) => `${scripts.join(", ")} no longer ${scr
  * and before a review opens.
  */
 export async function recheckAccepted(path: string) {
+	const epoch = currentAssistEpoch();
 	const root = snapshot(state).workspace?.root;
 	const run = latestAssistOf(path).run;
 	const plan = planOf(path);
 	if (!root || !run || !plan) return;
 	const gone = await unitsTakenBack(run, plan, root);
-	if (!gone.length || snapshot(state).workspace?.root !== root) return;
+	if (!gone.length || epoch !== currentAssistEpoch() || snapshot(state).workspace?.root !== root) return;
 	const prints = new Set(gone.map((u) => u.given!));
 	if (mutate(path, (r) => takeBack(r, prints, plan))) notify(TAKEN_BACK(scriptsOf(gone, plan)));
 }
 
 /** Picks a run back up when its plan opens. A unit caught mid-turn goes back to waiting. */
 export async function loadRun(path: string) {
+	const epoch = currentAssistEpoch();
 	const root = snapshot(state).workspace?.root;
 	if (!root) return;
 	// A run already taken up is not read again. Whether its accepted scripts still hold their code is: this is
@@ -136,7 +156,7 @@ export async function loadRun(path: string) {
 		(f) => f.text,
 		() => null,
 	);
-	if (!text || snapshot(state).workspace?.root !== root || latestAssistOf(path).run) return;
+	if (!text || epoch !== currentAssistEpoch() || snapshot(state).workspace?.root !== root || latestAssistOf(path).run) return;
 	try {
 		const raw: unknown = JSON.parse(text);
 		if (raw === null) return;
@@ -162,10 +182,10 @@ export async function loadRun(path: string) {
 		const gone = await unitsTakenBack(run, plan, root);
 		// Scripts may have been read meanwhile: the folder, the run and the plan are looked at again.
 		const still = planOf(path);
-		if (snapshot(state).workspace?.root !== root || latestAssistOf(path).run || !still || !planHashMatches(run.planHash, still)) return;
+		if (epoch !== currentAssistEpoch() || snapshot(state).workspace?.root !== root || latestAssistOf(path).run || !still || !planHashMatches(run.planHash, still)) return;
 		if (gone.length) {
 			takeBack(run, new Set(gone.map((u) => u.given!)), plan);
-			publish(path, run, root);
+			publish(path, run, root, epoch);
 			notify(TAKEN_BACK(scriptsOf(gone, plan)));
 		} else {
 			settleAccepted(run, plan);
@@ -213,29 +233,30 @@ const modelNow = () => snapshot(state).settings.agentModel || currentModel();
 /** Whether this build's next turn would go to a model that may cost money, with no cost budget agreed to (`unbudgeted`). */
 const noBudgetFor = (run: BuildRun) => unbudgeted(run, snapshot(agent).models, modelNow(), snapshot(state).settings.agentOwnModels);
 
-async function buildUnit(path: string, root: string, plan: Plan, spec: string, run: BuildRun, unit: BuildUnit, callable: string, skills: string[]) {
-	if (snapshot(state).workspace?.root !== root) return;
+async function buildUnit(path: string, root: string, runEpoch: number, plan: Plan, spec: string, run: BuildRun, unit: BuildUnit, callable: string, skills: string[]) {
+	const active = () => runEpoch === currentAssistEpoch() && snapshot(state).workspace?.root === root;
+	if (!active()) return;
 	unit.status = "running";
 	delete unit.problems;
-	publish(path, run, root);
+	publish(path, run, root, runEpoch);
 	const script = scriptOf(unit, plan);
 	const existing = await readScript(script, root);
-	if (snapshot(state).workspace?.root !== root) return;
+	if (!active()) return;
 	const spans = await spansIn(existing);
-	if (snapshot(state).workspace?.root !== root) return;
+	if (!active()) return;
 	const passed = run.units.filter((u) => u.status === "passed");
 	const banner = bannerFor(plan);
 	const others = passed.filter((u) => scriptOf(u, plan) === script);
 	const without = assembleScript(existing, banner, others, plan, spans);
 	const was = await read(without);
-	if (snapshot(state).workspace?.root !== root) return;
+	if (!active()) return;
 	// Taken away by hand since it was built: written again, as new.
 	const current = unit.change && existing !== null ? procedureText(existing, spans, unit.name) : null;
 	if (!current) delete unit.change;
 	const known = run.units.filter((u) => u.status === "passed" || u.status === "kept");
 	const ticketKey = (typeof plan.ticket === "string" && plan.ticket.trim()) || ticketForFile(docs(), path, root);
 	const work = ticketKey ? await workPrompt(ticketKey, { specs: false, plans: false }).catch(() => null) : null;
-	if (snapshot(state).workspace?.root !== root) return;
+	if (!active()) return;
 	const rawBase = unitPrompt(plan, spec, unit, known, callable, patternsFrom(TEMPLATES), current ? changeText(plan, unit, current) : "");
 	const base = work ? `${rawBase}\n\n${work.text}` : rawBase;
 	const units = run.units;
@@ -243,24 +264,24 @@ async function buildUnit(path: string, root: string, plan: Plan, spec: string, r
 	let problems: string[] = [];
 	let code: string | null = null;
 	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		// The model can be changed between two tries of one unit. No try goes to one that may cost money before a
 		// cost budget is agreed to: the unit waits, and the build stops and says why (`startBuild`).
 		if (noBudgetFor(run)) {
 			unit.status = "pending";
-			return publish(path, run, root);
+			return publish(path, run, root, runEpoch);
 		}
 		unit.attempts = attempt;
 		const spent = latestAssistOf(path);
 		const before = { tokens: spent.tokens, cost: spent.cost };
 		const reply = await askAgent(path, `Build ${unit.name} (try ${attempt} of ${MAX_ATTEMPTS})`, prompt, skills, TOOL_LIMIT);
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		const now = latestAssistOf(path);
 		run.tokens += now.tokens - before.tokens;
 		run.cost += now.cost - before.cost;
 		if (stopping.has(path)) {
 			unit.status = "pending";
-			return publish(path, run, root);
+			return publish(path, run, root, runEpoch);
 		}
 		if (reply === null) {
 			// A dropped stream cannot recover the turn: it is simply asked again. Not past the budget, though: what the
@@ -269,7 +290,7 @@ async function buildUnit(path: string, root: string, plan: Plan, spec: string, r
 			problems = ["The agent did not finish its turn."];
 			if (cutShort(run, attempt)) {
 				unit.status = "pending";
-				return publish(path, run, root);
+				return publish(path, run, root, runEpoch);
 			}
 			continue;
 		}
@@ -279,10 +300,10 @@ async function buildUnit(path: string, root: string, plan: Plan, spec: string, r
 			unit.status = "stuck";
 			unit.question = question;
 			unit.problems = [`It needs your answer: ${question}`];
-			return publish(path, run, root);
+			return publish(path, run, root, runEpoch);
 		}
 		const withUnit = code ? await read(assembleScript(existing, banner, [...others, { ...unit, code }], plan, spans)) : null;
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		problems = judgeUnit({
 			unit,
 			code,
@@ -299,28 +320,29 @@ async function buildUnit(path: string, root: string, plan: Plan, spec: string, r
 		if (!problems.length) {
 			const options = { tabSize: 4, insertSpaces: false };
 			unit.code = await session.formatText(code!, options).catch(() => code!);
-			if (snapshot(state).workspace?.root !== root) return;
+			if (!active()) return;
 			unit.status = "passed";
 			delete unit.draft;
 			// Its script may have been accepted already, with this unit stuck: it now has a unit to review again.
 			settleAccepted(run, plan);
-			return publish(path, run, root);
+			return publish(path, run, root, runEpoch);
 		}
 		// Out of budget with tries still to come: it waits, and is not stuck (`cutShort`).
 		if (cutShort(run, attempt)) {
 			unit.status = "pending";
-			return publish(path, run, root);
+			return publish(path, run, root, runEpoch);
 		}
 		prompt = retryPrompt(base, code, problems);
 	}
 	unit.status = "stuck";
 	unit.problems = problems;
 	if (code) unit.draft = code;
-	publish(path, run, root);
+	publish(path, run, root, runEpoch);
 }
 
-async function secondOpinion(path: string, root: string, plan: Plan, spec: string, run: BuildRun) {
-	if (snapshot(state).workspace?.root !== root) return;
+async function secondOpinion(path: string, root: string, runEpoch: number, plan: Plan, spec: string, run: BuildRun) {
+	const active = () => runEpoch === currentAssistEpoch() && snapshot(state).workspace?.root === root;
+	if (!active()) return;
 	const passed = run.units.filter((u) => u.status === "passed");
 	if (!passed.length || overBudget(run)) return;
 	const scripts: { path: string; text: string }[] = [];
@@ -331,7 +353,7 @@ async function secondOpinion(path: string, root: string, plan: Plan, spec: strin
 	const partial = run.units.some((u) => u.status === "kept" || u.change);
 	const ticketKey = (typeof plan.ticket === "string" && plan.ticket.trim()) || ticketForFile(docs(), path, root);
 	const work = ticketKey ? await workPrompt(ticketKey, { specs: false, plans: false }).catch(() => null) : null;
-	if (snapshot(state).workspace?.root !== root) return;
+	if (!active()) return;
 	const workContext = work?.text ? cut(work.text, MAX_WORK_PROMPT_CHARS) : "";
 	const review = reviewPrompt(plan, spec, scripts, partial ? passed.flatMap((u) => u.nodes ?? []) : undefined);
 	// Of the units as they are asked about: a unit can be put back in the queue while the turn is out.
@@ -339,7 +361,7 @@ async function secondOpinion(path: string, root: string, plan: Plan, spec: strin
 	// A turn like any other: not asked of a model that may cost money while the build has no cost budget.
 	if (noBudgetFor(run)) return notify(`The second opinion was not asked for: the model is now ${modelNow()}, which may cost money, and this build has no cost budget.`);
 	const reply = await askAgent(path, "A second opinion", workContext ? `${review}\n\n${workContext}` : review, [], TOOL_LIMIT);
-	if (snapshot(state).workspace?.root !== root) return;
+	if (!active()) return;
 	const now = latestAssistOf(path);
 	run.tokens += now.tokens - before.tokens;
 	run.cost += now.cost - before.cost;
@@ -357,12 +379,14 @@ export function startBuild(path: string) {
 	/** What to do when this build is over, however it ends. Nothing, for a call that never became a build. */
 	let ended = () => {};
 	return begin(path, "build", async () => {
+		const runEpoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
 		if (!root) return;
+		const active = () => runEpoch === currentAssistEpoch() && snapshot(state).workspace?.root === root;
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
 		const specText = await readPlanDoc(specPath(path));
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		if (!specText) return notify("Write and approve a plan doc first.");
 		const hash = planHash(plan);
 		if (!planHashMatches(specHash(specText), plan)) return notify("The plan has changed since its plan doc was approved. Write the plan doc again first.");
@@ -382,7 +406,7 @@ export function startBuild(path: string) {
 		// local, so a build on a paid model began with no cost budget. opencode is started first, as the first turn
 		// would have started it anyway.
 		if (snapshot(agent).status.state !== "ready" || !snapshot(agent).models.length) await start();
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		const opencode = snapshot(agent).status;
 		if (opencode.state !== "ready") return notify(opencode.message || "opencode is not ready, so nothing can be built.", "error");
 		const model = currentModel();
@@ -395,7 +419,7 @@ export function startBuild(path: string) {
 		// before the model was known to be one that may cost money.
 		if (!local && !(carriesOn(before) && before.budget.cost !== undefined)) {
 			const answer = await askUser(`${model} may cost money. Stop the build at what cost?`, "1");
-			if (snapshot(state).workspace?.root !== root || answer === null) return;
+			if (!active() || answer === null) return;
 			cost = Number(answer);
 			if (!Number.isFinite(cost) || cost <= 0) return notify("Give the budget as a number above zero.");
 		}
@@ -406,7 +430,7 @@ export function startBuild(path: string) {
 		let moreTokens = false;
 		if (carried && short?.cost && cost === undefined) {
 			const answer = await askUser(`The build has spent ${carried.cost.toFixed(2)}, and its budget was ${carried.budget.cost}. Stop it at what cost now?`, String(nextCostBudget(carried)));
-			if (snapshot(state).workspace?.root !== root || answer === null) return;
+			if (!active() || answer === null) return;
 			const raised = readCostBudget(answer, carried.cost);
 			if (raised === null) return notify(`Give the new budget as a number above the ${carried.cost.toFixed(2)} already spent.`);
 			cost = raised;
@@ -414,7 +438,7 @@ export function startBuild(path: string) {
 		if (carried && short?.tokens) {
 			const CARRY_ON = "Carry on";
 			const answer = await choose(`The build has used ${carried.tokens.toLocaleString()} tokens, and its budget was ${carried.budget.tokens.toLocaleString()}. Carry on for up to ${DEFAULT_TOKEN_BUDGET.toLocaleString()} more?`, [CARRY_ON]);
-			if (snapshot(state).workspace?.root !== root || answer !== CARRY_ON) return;
+			if (!active() || answer !== CARRY_ON) return;
 			moreTokens = true;
 		}
 		// Read after the question, not before it: what was changed in the run while the question was open is in it.
@@ -438,6 +462,7 @@ export function startBuild(path: string) {
 		building.set(path, run);
 		ended = () => {
 			if (building.get(path) === run) building.delete(path);
+			if (runEpoch !== currentAssistEpoch()) return;
 			// However the build ended, nothing is being built now. A build that left without saying so (the folder was
 			// changed under it, or something outside a unit threw) must not leave the run saying that it is.
 			const stored = latestAssistOf(path).run;
@@ -445,20 +470,20 @@ export function startBuild(path: string) {
 			requeueRunning(run);
 			if (run.status === "running") run.status = "stopped";
 			// The file is the other folder's to write when the folder has changed: only what is shown is put right.
-			if (!publish(path, run, root)) updateAssist(path, { run: plain(run) });
+			if (!publish(path, run, root, runEpoch) && runEpoch === currentAssistEpoch()) updateAssist(path, { run: plain(run) });
 		};
 		stopping.delete(path);
 		run.status = "running";
 		const skills = ((await backend.agent("skills", []).catch(() => [])) as { id: string }[]).map((s) => s.id);
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		if (!skills.includes("ssl-new-procedure")) return notify("The style guide's ssl-new-procedure skill is not installed, and building needs it.", "error");
 		updateAssist(path, { progress: "Surveying the workspace…" });
 		const callable = await survey(plan);
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		const spec = specText.split("\n## Units")[0]!.trim();
-		publish(path, run, root);
+		publish(path, run, root, runEpoch);
 		for (;;) {
-			if (snapshot(state).workspace?.root !== root) {
+			if (!active()) {
 				stopping.delete(path);
 				return;
 			}
@@ -482,8 +507,9 @@ export function startBuild(path: string) {
 			}
 			const unit = next.unit;
 			try {
-				await buildUnit(path, root, plan, spec, run, unit, callable, ["ssl-new-procedure"]);
+				await buildUnit(path, root, runEpoch, plan, spec, run, unit, callable, ["ssl-new-procedure"]);
 			} catch (e: any) {
+				if (!active()) return;
 				// A unit is marked as being built before its first turn. When building it threw (the language server
 				// gone, a script that could not be read), it stayed marked for the rest of the session: nothing took
 				// it up again, and the run ended "built" with the unit still shown as building. It is stuck, with the
@@ -496,7 +522,7 @@ export function startBuild(path: string) {
 				break;
 			}
 		}
-		if (snapshot(state).workspace?.root !== root) {
+		if (!active()) {
 			stopping.delete(path);
 			return;
 		}
@@ -505,13 +531,13 @@ export function startBuild(path: string) {
 		// It is asked for what has passed since it was last asked, whichever call that passed in (`passedPrint`).
 		if (run.status === "built" && run.reviewOf !== passedPrint(run.units, plan)) {
 			updateAssist(path, { progress: "Asking for a second opinion…" });
-			await secondOpinion(path, root, plan, spec, run);
+			await secondOpinion(path, root, runEpoch, plan, spec, run);
 		}
-		if (snapshot(state).workspace?.root !== root) {
+		if (!active()) {
 			stopping.delete(path);
 			return;
 		}
-		publish(path, run, root);
+		publish(path, run, root, runEpoch);
 		stopping.delete(path);
 		if (run.status === "built" && run.units.every((u) => u.status === "kept")) {
 			const latest = planOf(path);

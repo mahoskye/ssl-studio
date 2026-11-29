@@ -47,6 +47,9 @@ const TRUNC_SUFFIX = "\n… (truncated)";
 const threadStorageKey = (canonRoot: string) => `agent.threads.v1:${canonRoot}`;
 
 let activeWorkspaceKey: string | null = null;
+let activeRawRoot: string | null = null;
+/** Thread ID currently awaiting lazy SQLite load so an early `ask()` never saves empty entries over its full history. */
+let loadingThreadId: string | null = null;
 /** Monotonic epoch incremented on workspace switches / conversation resets so late turn events never bleed across workspaces. */
 let turnEpoch = 0;
 /** Monotonic counter for async SQLite thread hydration so stale RPC replies never overwrite a newer workspace or thread. */
@@ -249,6 +252,13 @@ function dropChatSession(s: { chatSession: string | null; entries: Entry[] }, cl
 	if (sessionBreakDue(s.entries)) s.entries = [...s.entries, { id: nextEntry++, role: "note", text: SESSION_BREAK }];
 }
 
+/** Ends the active chat session so the next turn starts fresh (e.g., after changing `agentModel` in Settings). */
+export function resetChatSession() {
+	setAgent((s) => {
+		dropChatSession(s);
+	});
+}
+
 let nextEntry = 1;
 /** The reply being written, by session: the entry its text goes into. */
 const streaming = new Map<string, number>();
@@ -307,17 +317,18 @@ function recordToSavedThread(rec: AgentThreadRecord): SavedThread {
 }
 
 /** Hydrates threads from per-workspace SQLite (ADR 0052) and performs one-time migration of legacy localStorage entries. */
-async function hydrateWorkspaceThreads(canonRoot: string, seq: number, legacy: SavedThread[]) {
+async function hydrateWorkspaceThreads(canonRoot: string, rawRoot: string | undefined, seq: number, legacy: SavedThread[]) {
 	try {
 		if (legacy.length > 0) {
-			await backend.agentThreadsImportLegacy(legacy);
+			await backend.agentThreadsImportLegacy(legacy, rawRoot);
+			if (seq !== hydrateSeq || activeWorkspaceKey !== canonRoot) return;
 			try {
 				localStorage.removeItem(threadStorageKey(canonRoot));
 			} catch {
 				// ignore storage removal errors
 			}
 		}
-		const summaries = await backend.agentThreadsList();
+		const summaries = await backend.agentThreadsList(rawRoot);
 		if (seq !== hydrateSeq || activeWorkspaceKey !== canonRoot) return;
 		if (!Array.isArray(summaries)) return;
 		const existingById = new Map(snapshot(agent).threads.map((t) => [t.id, t]));
@@ -325,9 +336,10 @@ async function hydrateWorkspaceThreads(canonRoot: string, seq: number, legacy: S
 		const cur = snapshot(agent);
 		// Only auto-restore the latest SQLite thread into the chat canvas if the user hasn't started typing/sending here.
 		if (!cur.busy && cur.entries.length === 0 && merged.length > 0) {
-			const loaded = await backend.agentThreadLoad(merged[0]!.id);
+			const loaded = await backend.agentThreadLoad(merged[0]!.id, rawRoot);
 			if (seq !== hydrateSeq || activeWorkspaceKey !== canonRoot) return;
-			if (loaded && loaded.entries.length > 0) {
+			const curAfter = snapshot(agent);
+			if (!curAfter.busy && curAfter.entries.length === 0 && loaded && loaded.entries.length > 0) {
 				const full = recordToSavedThread(loaded);
 				merged[0] = full;
 				const restored: Entry[] = full.entries.map((e) => ({ ...e, id: nextEntry++ }));
@@ -344,17 +356,20 @@ async function hydrateWorkspaceThreads(canonRoot: string, seq: number, legacy: S
 			s.threads = merged;
 		});
 	} catch {
-		// Backend disconnected (e.g., isolated unit test): localStorage fallback already loaded synchronously.
+		// Backend disconnected or workspace switched mid-hydration: keep legacy localStorage intact so nothing is lost.
 	}
 }
 
 /** Persists the active thread to per-workspace SQLite (ADR 0052), falling back to localStorage when disconnected. */
-export function persistCurrentThread() {
-	if (!activeWorkspaceKey) return;
+export function persistCurrentThread(): Promise<void> {
+	if (!activeWorkspaceKey) return Promise.resolve();
 	const rootKey = activeWorkspaceKey;
+	const expectedRoot = activeRawRoot ?? undefined;
 	const cur = snapshot(agent);
+	// Never overwrite a thread whose entries are still lazy-loading from SQLite.
+	if (loadingThreadId && cur.activeThreadId === loadingThreadId) return Promise.resolve();
 	const hasContent = cur.entries.some((e) => (e.role === "user" || e.role === "agent") && e.text.trim().length > 0);
-	if (!hasContent) return;
+	if (!hasContent) return Promise.resolve();
 	const cleanEntries: SavedThreadEntry[] = cur.entries
 		.filter((e) => e.text.trim().length > 0)
 		.slice(-MAX_SQLITE_ENTRIES)
@@ -364,7 +379,7 @@ export function persistCurrentThread() {
 			...(rest.meta ? { meta: rest.meta } : {}),
 			...(rest.turn ? { turn: { ...rest.turn } } : {}),
 		}));
-	if (!cleanEntries.length) return;
+	if (!cleanEntries.length) return Promise.resolve();
 	const id = cur.activeThreadId ?? `thr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 	const existing = cur.threads.find((t) => t.id === id);
 	const ticket = deriveThreadTicket(cur.entries);
@@ -388,24 +403,37 @@ export function persistCurrentThread() {
 		s.activeThreadId = id;
 		s.threads = next;
 	});
-	void backend.agentThreadSave(saved).catch(() => {
-		writeSavedThreads(rootKey, next);
-	});
+	return Promise.resolve()
+		.then(() => backend.agentThreadSave(saved, expectedRoot))
+		.catch(() => {
+			if (activeWorkspaceKey === rootKey) writeSavedThreads(rootKey, next);
+		});
 }
 
-/** Loads saved conversation threads for `canonRoot` on workspace open/switch (saving any outgoing thread first). */
-export function syncWorkspaceThreads(canonRoot: string | null) {
+/** Flushes the active workspace's conversation thread BEFORE `backend.openFolder()` tears down its SQLite store. */
+export function flushCurrentThread(): Promise<void> {
+	return persistCurrentThread();
+}
+
+/** Loads saved conversation threads for `canonRoot` on workspace open/switch (without writing outgoing entries into the new workspace). */
+export function syncWorkspaceThreads(canonRoot: string | null, rawRoot?: string | null) {
 	if (canonRoot === activeWorkspaceKey) return;
 	if (snapshot(agent).busy || turns.busy) {
 		void turns.stop().catch(() => {});
 		turns.end();
 		activeTurn = null;
 	}
-	persistCurrentThread();
+	loadingThreadId = null;
 	turnEpoch++;
 	const seq = ++hydrateSeq;
 	streaming.clear();
 	activeWorkspaceKey = canonRoot;
+	const resolvedRaw =
+		rawRoot ??
+		(canonRoot && snapshot(state).workspace?.root && canonical(snapshot(state).workspace!.root) === canonRoot
+			? snapshot(state).workspace!.root
+			: canonRoot);
+	activeRawRoot = resolvedRaw;
 	if (!canonRoot) {
 		setAgent((s) => {
 			s.busy = false;
@@ -439,7 +467,7 @@ export function syncWorkspaceThreads(canonRoot: string | null) {
 			dropChatSession(s, false);
 		});
 	}
-	void hydrateWorkspaceThreads(canonRoot, seq, loaded);
+	void hydrateWorkspaceThreads(canonRoot, resolvedRaw ?? undefined, seq, loaded);
 }
 
 /** Switches the conversation view to a previously saved thread from this workspace's History. */
@@ -451,8 +479,10 @@ export function switchThread(threadId: string) {
 	turnEpoch++;
 	const seq = ++hydrateSeq;
 	const rootKey = activeWorkspaceKey;
+	const rawRoot = activeRawRoot ?? undefined;
 	streaming.clear();
 	if (target.entries.length > 0) {
+		loadingThreadId = null;
 		const restored: Entry[] = target.entries.map((e) => ({ ...e, id: nextEntry++ }));
 		setAgent((s) => {
 			s.entries = restored;
@@ -461,43 +491,64 @@ export function switchThread(threadId: string) {
 		});
 		return;
 	}
+	loadingThreadId = target.id;
 	setAgent((s) => {
 		s.entries = [];
 		s.activeThreadId = target.id;
 		dropChatSession(s);
 	});
 	void backend
-		.agentThreadLoad(target.id)
+		.agentThreadLoad(target.id, rawRoot)
 		.then((rec) => {
-			if (!rec || seq !== hydrateSeq || activeWorkspaceKey !== rootKey) return;
+			if (loadingThreadId === target.id) loadingThreadId = null;
+			if (seq !== hydrateSeq || activeWorkspaceKey !== rootKey) return;
+			if (!rec) {
+				setAgent((s) => {
+					if (s.activeThreadId === target.id && s.entries.length === 0) s.activeThreadId = null;
+				});
+				return;
+			}
 			const full = recordToSavedThread(rec);
 			const restored: Entry[] = full.entries.map((e) => ({ ...e, id: nextEntry++ }));
 			setAgent((s) => {
 				s.threads = s.threads.map((t) => (t.id === full.id ? full : t));
-				if (s.activeThreadId === full.id) {
+				if (s.activeThreadId === full.id && !s.busy) {
 					s.entries = restored;
 					dropChatSession(s, false);
 				}
 			});
 		})
-		.catch(() => {});
+		.catch(() => {
+			if (loadingThreadId === target.id) loadingThreadId = null;
+			if (seq !== hydrateSeq || activeWorkspaceKey !== rootKey) return;
+			setAgent((s) => {
+				if (s.activeThreadId === target.id && s.entries.length === 0) s.activeThreadId = null;
+			});
+		});
 }
 
 /** Pins or unpins a saved thread (pinned threads are exempt from automatic pruning and default clear). */
-export async function pinThread(threadId: string, pinned: boolean) {
-	const ok = await backend.agentThreadPin(threadId, pinned).catch(() => true);
-	if (!ok) return;
+export async function pinThread(threadId: string, pinned: boolean): Promise<boolean> {
+	const rootKey = activeWorkspaceKey;
+	const rawRoot = activeRawRoot ?? undefined;
+	const ok = await backend.agentThreadPin(threadId, pinned, rawRoot).catch(() => false);
+	if (!ok || activeWorkspaceKey !== rootKey) return false;
 	setAgent((s) => {
 		s.threads = s.threads
 			.map((t) => (t.id === threadId ? { ...t, pinned: pinned || undefined } : t))
 			.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt);
 	});
+	return true;
 }
 
 /** Deletes a single saved thread from SQLite and local state. */
-export async function deleteThread(threadId: string) {
-	if (snapshot(agent).busy) return;
-	await backend.agentThreadDelete(threadId).catch(() => {});
+export async function deleteThread(threadId: string): Promise<boolean> {
+	if (snapshot(agent).busy) return false;
+	const rootKey = activeWorkspaceKey;
+	const rawRoot = activeRawRoot ?? undefined;
+	await backend.agentThreadDelete(threadId, rawRoot).catch(() => false);
+	if (activeWorkspaceKey !== rootKey || snapshot(agent).busy) return false;
+	if (loadingThreadId === threadId) loadingThreadId = null;
 	const next = snapshot(agent).threads.filter((t) => t.id !== threadId);
 	setAgent((s) => {
 		s.threads = next;
@@ -507,12 +558,14 @@ export async function deleteThread(threadId: string) {
 			dropChatSession(s);
 		}
 	});
+	return true;
 }
 
 /** Archives the current thread into History and starts a fresh conversation thread. */
 export function startNewThread(noteText?: string) {
 	if (snapshot(agent).busy) return;
 	persistCurrentThread();
+	loadingThreadId = null;
 	turnEpoch++;
 	hydrateSeq++;
 	streaming.clear();
@@ -527,6 +580,8 @@ export function startNewThread(noteText?: string) {
 /** Removes saved threads for the current workspace from SQLite and legacy localStorage. */
 export function clearSavedThreads(keepPinned = false) {
 	if (snapshot(agent).busy) return;
+	const rawRoot = activeRawRoot ?? undefined;
+	loadingThreadId = null;
 	turnEpoch++;
 	hydrateSeq++;
 	streaming.clear();
@@ -537,7 +592,7 @@ export function clearSavedThreads(keepPinned = false) {
 			// ignore
 		}
 	}
-	void backend.agentThreadsClear(keepPinned).catch(() => {});
+	void backend.agentThreadsClear(keepPinned, rawRoot).catch(() => {});
 	setAgent((s) => {
 		s.threads = keepPinned ? s.threads.filter((t) => t.pinned) : [];
 		if (!keepPinned || !s.threads.some((t) => t.id === s.activeThreadId)) {
@@ -551,6 +606,8 @@ export function clearSavedThreads(keepPinned = false) {
 export function clearEntries() {
 	if (snapshot(agent).busy) return;
 	turnEpoch++;
+	hydrateSeq++;
+	loadingThreadId = null;
 	streaming.clear();
 	setAgent((s) => {
 		s.entries = [];
@@ -765,7 +822,17 @@ export async function ask(
 	const channel = options.channel ?? "chat";
 	const root = snapshot(state).workspace?.root;
 	if (activeWorkspaceKey === null && root) {
-		syncWorkspaceThreads(canonical(root));
+		syncWorkspaceThreads(canonical(root), root);
+	}
+	if (channel === "chat") {
+		hydrateSeq++;
+		// If the user sends while a lazy-loaded SQLite thread hasn't arrived yet, start a new thread instead of overwriting its history.
+		if (loadingThreadId && snapshot(agent).activeThreadId === loadingThreadId) {
+			loadingThreadId = null;
+			setAgent((s) => {
+				s.activeThreadId = null;
+			});
+		}
 	}
 	const myWorkspace = activeWorkspaceKey;
 	const myEpoch = ++turnEpoch;

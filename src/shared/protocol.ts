@@ -665,14 +665,14 @@ export interface BackendApi {
 	lspState(): Promise<LspState>;
 	/** Agent calls, forwarded to the active AgentRuntime adapter (src/bun/agent.ts). */
 	agent(method: string, args: unknown[]): Promise<unknown>;
-	/** Per-workspace SQLite Agent thread storage (ADR 0052). */
-	agentThreadsList(): Promise<AgentThreadSummary[]>;
-	agentThreadLoad(id: string): Promise<AgentThreadRecord | null>;
-	agentThreadSave(thread: AgentThreadRecord): Promise<void>;
-	agentThreadPin(id: string, pinned: boolean): Promise<boolean>;
-	agentThreadDelete(id: string): Promise<boolean>;
-	agentThreadsClear(keepPinned?: boolean): Promise<number>;
-	agentThreadsImportLegacy(threads: AgentThreadRecord[]): Promise<number>;
+	/** Per-workspace SQLite Agent thread storage (ADR 0052). Optional `expectedRoot` guards against cross-workspace writes. */
+	agentThreadsList(expectedRoot?: string): Promise<AgentThreadSummary[]>;
+	agentThreadLoad(id: string, expectedRoot?: string): Promise<AgentThreadRecord | null>;
+	agentThreadSave(thread: AgentThreadRecord, expectedRoot?: string): Promise<void>;
+	agentThreadPin(id: string, pinned: boolean, expectedRoot?: string): Promise<boolean>;
+	agentThreadDelete(id: string, expectedRoot?: string): Promise<boolean>;
+	agentThreadsClear(keepPinned?: boolean, expectedRoot?: string): Promise<number>;
+	agentThreadsImportLegacy(threads: AgentThreadRecord[], expectedRoot?: string): Promise<number>;
 	/** Integrated Terminal: detected host shell profiles (bash, zsh, PowerShell, cmd, etc.). */
 	terminalProfiles(): Promise<TerminalProfile[]>;
 	/** Integrated Terminal: currently tracked terminal instances in this backend. */

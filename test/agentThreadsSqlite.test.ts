@@ -183,6 +183,122 @@ describe("AgentThreadsStore (SQLite per-workspace threads, ADR 0052)", () => {
 			}
 		});
 	});
+
+	test("closed store rejects queued writes without reopening handles, pinned saves preserve unpinned cap, and corrupted blobs degrade cleanly", async () => {
+		const base = join(rootTmp, "base-adv");
+		const ws = join(rootTmp, "ws-adv");
+		mkdirSync(ws, { recursive: true });
+		const store = new AgentThreadsStore(ws, base, { maxThreads: 3 });
+		try {
+			// Pinned save does not evict an extra unpinned thread (cap stays 3 unpinned + pinned).
+			await store.save({
+				id: "u1",
+				title: "Unpinned 1",
+				updatedAt: 1000,
+				entries: [{ role: "user", text: "one" }],
+			});
+			await store.save({
+				id: "u2",
+				title: "Unpinned 2",
+				updatedAt: 2000,
+				entries: [{ role: "user", text: "two" }],
+			});
+			await store.save({
+				id: "u3",
+				title: "Unpinned 3",
+				updatedAt: 3000,
+				entries: [{ role: "user", text: "three" }],
+			});
+			await store.save({
+				id: "p1",
+				title: "Pinned 1",
+				updatedAt: Number.POSITIVE_INFINITY,
+				pinned: true,
+				entries: [{ role: "user", text: "pinned" }],
+			});
+			const list = store.list();
+			expect(list.map((t) => t.id)).toEqual(["p1", "u3", "u2", "u1"]);
+			expect(Number.isFinite(list[0]!.updatedAt)).toBe(true);
+
+			// importLegacy ignores empty-entry records and counts only newly inserted threads atomically.
+			const imported = await store.importLegacy([
+				{ id: "empty-1", title: "Empty", updatedAt: 500, entries: [{ role: "user", text: "   " }] },
+				{ id: "u2", title: "Dup", updatedAt: 500, entries: [{ role: "user", text: "duplicate" }] },
+				{ id: "leg-real", title: "Real legacy", updatedAt: 4000, entries: [{ role: "user", text: "kept" }] },
+			]);
+			expect(imported).toBe(1);
+
+			// Corrupted gzip blob does not throw out of load().
+			await store.close();
+			const { rootKey } = historyKey(ws, ws);
+			const dbPath = join(base, `${rootKey}.sqlite`);
+			const rawDb = new Database(dbPath);
+			try {
+				rawDb.query("UPDATE blobs SET encoding = 'gzip', data = ?").run(new Uint8Array([0x00, 0xff, 0x13, 0x37]));
+			} finally {
+				rawDb.close();
+			}
+			const reopened = new AgentThreadsStore(ws, base, { maxThreads: 3 });
+			try {
+				const loaded = reopened.load("p1");
+				expect(loaded?.id).toBe("p1");
+				expect(loaded?.entries[0]?.text).toBe("(corrupted compressed entry)");
+			} finally {
+				await reopened.close();
+			}
+
+			// Calling save/list after close() never reopens or throws unhandled DB lock errors.
+			await store.save({
+				id: "after-close",
+				title: "Ignored",
+				updatedAt: 5000,
+				entries: [{ role: "user", text: "should not reopen" }],
+			});
+			expect(store.list()).toEqual([]);
+		} finally {
+			await store.close();
+		}
+	});
+
+	test("backend expectedRoot guards block cross-workspace writes and legacy migration mismatches", async () => {
+		await withDirs("guard-agent-threads", async () => {
+			const wsA = join(rootTmp, "ws-guard-a");
+			const wsB = join(rootTmp, "ws-guard-b");
+			mkdirSync(wsA, { recursive: true });
+			mkdirSync(wsB, { recursive: true });
+			const backend = createBackend(makeHost(), wsA);
+			try {
+				await backend.ready;
+				// Matching expectedRoot succeeds.
+				await backend.api.agentThreadSave(
+					{ id: "a1", title: "A thread", updatedAt: 100, entries: [{ role: "user", text: "hi A" }] },
+					wsA,
+				);
+				// Mismatched expectedRoot throws on save & importLegacy, and returns empty/null/false on reads & mutations.
+				await expect(
+					backend.api.agentThreadSave(
+						{ id: "b1", title: "Wrong WS", updatedAt: 200, entries: [{ role: "user", text: "leak" }] },
+						wsB,
+					),
+				).rejects.toThrow(/workspace changed/i);
+				await expect(
+					backend.api.agentThreadsImportLegacy(
+						[{ id: "b-leg", title: "Wrong legacy", updatedAt: 200, entries: [{ role: "user", text: "leak" }] }],
+						wsB,
+					),
+				).rejects.toThrow(/workspace changed/i);
+				expect(await backend.api.agentThreadsList(wsB)).toEqual([]);
+				expect(await backend.api.agentThreadLoad("a1", wsB)).toBeNull();
+				expect(await backend.api.agentThreadPin("a1", true, wsB)).toBe(false);
+				expect(await backend.api.agentThreadDelete("a1", wsB)).toBe(false);
+				expect(await backend.api.agentThreadsClear(false, wsB)).toBe(0);
+				// Workspace A thread remains untouched.
+				expect((await backend.api.agentThreadsList(wsA)).map((t) => t.id)).toEqual(["a1"]);
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
 });
 
 describe("AgentRuntime structured reply parts extraction", () => {

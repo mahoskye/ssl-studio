@@ -23,8 +23,9 @@ export type ScannedFenceBlock = {
 	endLine: number;
 };
 
-const FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/;
-const FENCE_CLOSE_RE = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/;
+// Per CommonMark §2.2 / §4.5, opening and closing fences may be indented by at most 3 spaces (never a tab).
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/;
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 
 /** Matches a CommonMark §4.5 opening fence line, ignoring inline code spans like ```` ```foo.ssl``` ````. */
 export function matchFenceOpen(line: string): FenceOpener | null {

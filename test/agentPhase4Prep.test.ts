@@ -241,5 +241,59 @@ describe("Phase 4 — panel, tidy & rich handoff wiring invariants", () => {
 		const paletteSrc = readSrc("src/view/panels/Palette.tsx");
 		expect(paletteSrc).toContain("planAgentHandoffOptions(");
 		expect(paletteSrc).not.toContain("scheduledNotice=");
+		expect(paletteSrc).toContain("stepDriftItems");
+	});
+
+	test("adversarial review regressions: CommonMark tab fences, diff EOF/overlap guards, and workspace/plan invariants", () => {
+		// CommonMark §4.5: tab indentation (>=4 cols) is an indented code block, not a fenced code block.
+		expect(matchFenceOpen("\t```ssl")).toBeNull();
+		expect(isFenceClose("\t```", { ch: "`", len: 3 })).toBe(false);
+		expect(scanFencedBlocks("\t```ssl\n:RETURN 1;\n\t```")).toEqual([]);
+
+		// applySimpleUnifiedDiff: deleting all lines yields "", replacing no-newline last line adds trailing newline,
+		// and overlapping/out-of-order hunks are rejected.
+		const deleteAll = ["--- a/src/Empty.ssl", "+++ /dev/null", "@@ -1,2 +0,0 @@", "-line1", "-line2"].join("\n");
+		expect(applySimpleUnifiedDiff("line1\nline2\n", deleteAll, "/ws/src/Empty.ssl")).toBe("");
+
+		const addTrailingNl = [
+			"--- a/src/NoNl.ssl",
+			"+++ b/src/NoNl.ssl",
+			"@@ -1,2 +1,2 @@",
+			" a",
+			"-b",
+			"\\ No newline at end of file",
+			"+b",
+		].join("\n");
+		expect(applySimpleUnifiedDiff("a\nb", addTrailingNl, "/ws/src/NoNl.ssl")).toBe("a\nb\n");
+
+		const overlapping = [
+			"@@ -1,2 +1,2 @@",
+			" a",
+			"-b",
+			"+B",
+			"@@ -2,2 +2,2 @@",
+			" b",
+			"-c",
+			"+C",
+		].join("\n");
+		expect(applySimpleUnifiedDiff("a\nb\nc\n", overlapping)).toBeNull();
+
+		// Workspace switch flushes active Agent thread BEFORE backend.openFolder and resets build runs cleanly.
+		const stateSrc = readSrc("src/view/state.ts");
+		expect(stateSrc.indexOf("await flushCurrentThread();")).toBeGreaterThan(0);
+		expect(stateSrc.indexOf("await flushCurrentThread();")).toBeLessThan(stateSrc.indexOf("backend.openFolder(path)"));
+		expect(stateSrc).toContain("resetBuildRuns();");
+
+		// PlanAssistant distinguishes drift, stuck-only, and non-current spec Hero states.
+		const paSrc = readSrc("src/view/plan/PlanAssistant.tsx");
+		expect(paSrc).toContain("hasStuckOnly");
+		expect(paSrc).toContain("hasBuiltDriftOnly");
+		expect(paSrc).toContain('"Draft build in Agent"');
+		expect(paSrc).toContain('"Fix drift with Agent"');
+		expect(paSrc).toContain('"Resolve stuck units"');
+
+		// Reference panel supports keyboard Enter/Space on inline code links and settled Hero button keeps hover contrast.
+		expect(readSrc("src/view/panels/Reference.tsx")).toContain("onKeyDown={followReplyKeyDown}");
+		expect(readSrc("src/view/plan/planCanvas.css")).toContain(".pa-build-trigger.settled:disabled:hover");
 	});
 });

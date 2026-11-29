@@ -2,7 +2,7 @@
 // workspace, the agent asks and suggests, then writes a spec for review. The code
 // is not touched here. As in the tidy steps, the agent has no file tools: what it
 // needs arrives in the prompt, and what it returns is applied after you agree.
-import { createStore, snapshot } from "solid-js";
+import { createStore, snapshot, untrack } from "solid-js";
 import { backend, fileExists } from "../backend";
 import { ask, agent, currentModel, interrupt, start } from "../agent/store";
 import { openReview, type Check } from "../editor/Review";
@@ -13,6 +13,7 @@ import { applyText, canonical, documents, keepTab, notify, save, setState, state
 import { workPrompt } from "../projectDocs";
 import { docs } from "../project";
 import { isInside, joinPath, relativeTo } from "../../shared/paths";
+import { workFor } from "../../shared/workContext";
 import { addQuestions, answerQuestion, applySuggestion, formatSurvey, isAllowedContextPath, looksCut, nounsOf, openQuestions, overLimit, parseContext, parseQuestions, parseSpec, parseSuggestions, planHash, planHashMatches, planTargetsOf, printSpec, readBlocks, refinePrompt, specHash, specPrompt, unaccounted, type ContextRequest, type Suggestion, type Survey } from "./assist";
 import type { BuildRun } from "./build";
 import { builtOf, revisionText, settledNodes } from "./built";
@@ -27,6 +28,10 @@ const blank = (): AssistState => ({ running: "", progress: "", warnings: [], sug
 
 const [assists, setAssists] = createStore<Record<string, AssistState>>({});
 const newIds = new Map<string, Map<string, string>>();
+let assistEpoch = 0;
+
+/** Monotonic epoch incremented on workspace reset so unwinding old runs cannot mutate or toast in a new/reopened workspace. */
+export const currentAssistEpoch = () => assistEpoch;
 
 export const assistOf = (path: string): AssistState => assists[path] ?? blank();
 export const latestAssistOf = (path: string): AssistState => snapshot(assists)[path] ?? blank();
@@ -40,6 +45,7 @@ export const updateAssist = update;
 
 /** Clears all per-plan assistant state (suggestions, running runs, warnings, tokens) on workspace switch. */
 export function resetAssists() {
+	assistEpoch++;
 	const active = snapshot(assists);
 	let hadRunning = false;
 	for (const [p, st] of Object.entries(active)) {
@@ -59,7 +65,7 @@ export function resetAssists() {
 /** Reads a companion `.plan.md` from its open editor buffer when open (honoring unsaved edits), or from disk otherwise. */
 export async function readPlanDoc(file: string): Promise<string | null> {
 	const open = documents.get(canonical(file));
-	if (open && !open.model.isDisposed()) return open.model.getValue();
+	if (open && !open.model.isDisposed()) return open.binary ? null : open.model.getValue();
 	return backend.read(file).then(
 		(f) => (f.binary ? null : f.text),
 		() => null,
@@ -69,34 +75,48 @@ export async function readPlanDoc(file: string): Promise<string | null> {
 /**
  * Builds lean, non-duplicative context options (ticket, step/target `.ssl` scripts,
  * and `.plan.json`/`.plan.md` when no workspace ticket already embeds them) for Plan→Agent handoffs.
+ * Returns `null` if the active workspace changes while checking files on disk.
  */
 export async function planAgentHandoffOptions(
 	planPath: string,
 	plan: Plan,
 	focusScripts?: readonly string[],
-): Promise<{ cleanContext: true; ticket?: string; attachFiles: string[]; withGoverningDocs: boolean }> {
+): Promise<{ cleanContext: true; ticket?: string; attachFiles: string[]; withGoverningDocs: boolean } | null> {
 	const root = snapshot(state).workspace?.root ?? "";
 	const attachFiles: string[] = [];
 	const seen = new Set<string>();
-	const addIfExists = async (candidate: string) => {
-		if (!root || !candidate || !isInside(root, candidate)) return;
+	const addIfExists = async (candidate: string): Promise<boolean> => {
+		if (!root || !candidate || !isInside(root, candidate)) return false;
 		const relPath = relativeTo(root, candidate).replace(/\\/g, "/");
-		if (!isAllowedContextPath(relPath)) return;
+		if (!isAllowedContextPath(relPath)) return false;
 		const key = canonical(candidate);
-		if (seen.has(key)) return;
+		if (seen.has(key)) return false;
 		if (documents.get(key) || (await fileExists(candidate))) {
+			if ((snapshot(state).workspace?.root ?? "") !== root) return false;
 			seen.add(key);
 			attachFiles.push(candidate);
+			return true;
 		}
+		return false;
 	};
-	const ticket = typeof plan.ticket === "string" && plan.ticket.trim() ? plan.ticket.trim() : undefined;
-	const hasIndexedTicket = Boolean(
-		ticket && docs().some((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === ticket.toLowerCase()),
+	const rawTicket = typeof plan.ticket === "string" && plan.ticket.trim() ? plan.ticket.trim() : undefined;
+	const allDocs = untrack(docs);
+	const indexedTicketDoc = rawTicket
+		? allDocs.find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === rawTicket.toLowerCase())
+		: undefined;
+	const ticket = indexedTicketDoc?.ticket;
+	// Only omit .plan.json / .plan.md when the indexed ticket's work context actually embeds them (workText caps plans at 6).
+	const includedPlanKeys = new Set(
+		ticket ? (workFor(allDocs, ticket)?.plans ?? []).slice(0, 6).map((p) => canonical(p.path)) : [],
 	);
-	// When the plan's ticket exists in workspace docs, Ticket context already includes the plan summary and companion .plan.md.
-	if (!hasIndexedTicket) {
+	const specFile = specPath(planPath);
+	if (!ticket || !includedPlanKeys.has(canonical(planPath))) {
 		await addIfExists(planPath);
-		await addIfExists(specPath(planPath));
+		if ((snapshot(state).workspace?.root ?? "") !== root) return null;
+	}
+	if (!ticket || !includedPlanKeys.has(canonical(specFile))) {
+		await addIfExists(specFile);
+		if ((snapshot(state).workspace?.root ?? "") !== root) return null;
 	}
 	const explicitFocus = (focusScripts ?? []).map((s) => s.trim()).filter(Boolean);
 	const fallbackScripts = [
@@ -105,16 +125,21 @@ export async function planAgentHandoffOptions(
 	]
 		.map((s) => s.trim())
 		.filter(Boolean);
-	const chosenScripts = [...new Set(explicitFocus.length ? explicitFocus : fallbackScripts)].slice(0, hasIndexedTicket ? 2 : 3);
-	for (const script of chosenScripts) {
+	const candidates = explicitFocus.length ? explicitFocus : fallbackScripts;
+	const scriptCap = ticket ? 2 : 3;
+	let attachedScripts = 0;
+	for (const script of candidates) {
+		if (attachedScripts >= scriptCap) break;
 		const full = root && isInside(root, script) ? script : root ? joinPath(root, script) : script;
-		await addIfExists(full);
+		if (await addIfExists(full)) attachedScripts++;
+		if ((snapshot(state).workspace?.root ?? "") !== root) return null;
 	}
+	if ((snapshot(state).workspace?.root ?? "") !== root) return null;
 	return {
 		cleanContext: true,
 		...(ticket ? { ticket } : {}),
 		attachFiles,
-		withGoverningDocs: !hasIndexedTicket,
+		withGoverningDocs: !ticket,
 	};
 }
 
@@ -302,9 +327,11 @@ export function stopAssist(path: string) {
 }
 
 export async function askAgent(path: string, stage: string, text: string, skills: string[], toolLimit?: number): Promise<string | null> {
+	const epoch = assistEpoch;
 	if (stopped.has(path)) throw new Stopped();
 	update(path, { progress: `${stage}: waiting for ${currentModel() || "the agent"}…` });
 	const reply = await ask(text, { title: `${stage}: ${rel(path)}`, skills, show: `${stage}: ${rel(path)}`, toolLimit, channel: "automation" });
+	if (epoch !== assistEpoch) throw new Stopped();
 	if (!reply) {
 		if (stopped.has(path)) throw new Stopped();
 		return null;
@@ -328,7 +355,9 @@ export async function askAgent(path: string, stage: string, text: string, skills
 
 export const begin = (path: string, running: AssistState["running"], work: () => Promise<void>) => {
 	if (inFlight.has(path) || latestAssistOf(path).running) return Promise.resolve();
-	if (!snapshot(state).workspace) return Promise.resolve(notify("Open a folder first."));
+	const root = snapshot(state).workspace?.root;
+	if (!root) return Promise.resolve(notify("Open a folder first."));
+	const epoch = assistEpoch;
 	inFlight.add(path);
 	stopped.delete(path);
 	// What the run finds is written into this document: its tab is not one to give up to the next file clicked.
@@ -341,8 +370,13 @@ export const begin = (path: string, running: AssistState["running"], work: () =>
 		task = Promise.reject(e);
 	}
 	return task
-		.catch((e: any) => (e instanceof Stopped ? notify("Stopped. Nothing was changed.") : notify(`${e?.message ?? e}`, "error")))
+		.catch((e: any) => {
+			if (epoch !== assistEpoch || snapshot(state).workspace?.root !== root) return;
+			if (e instanceof Stopped) notify("Stopped. Nothing was changed.");
+			else notify(`${e?.message ?? e}`, "error");
+		})
 		.finally(() => {
+			if (epoch !== assistEpoch) return;
 			inFlight.delete(path);
 			stopped.delete(path);
 			update(path, { running: "", progress: "" });
@@ -419,7 +453,13 @@ export function writeSpec(path: string) {
 		if (snapshot(state).workspace?.root !== root) return;
 		const limits = snapshot(state).settings.limits;
 		const file = specPath(path);
-		const original = (await readPlanDoc(file)) ?? "";
+		const originalRaw = await readPlanDoc(file);
+		if (snapshot(state).workspace?.root !== root) return;
+		if (originalRaw === null && (await fileExists(file))) {
+			if (snapshot(state).workspace?.root !== root) return;
+			return notify(`${rel(file, root)} exists but could not be read as text, so it will not be overwritten.`, "error");
+		}
+		const original = originalRaw ?? "";
 		if (snapshot(state).workspace?.root !== root) return;
 		// With code already built, this revises the spec, and only what changed needs saying.
 		const revision = revisionText(plan, original ? original.split("\n## Units")[0]!.trim() : null);
@@ -463,18 +503,27 @@ export function writeSpec(path: string) {
 			acceptLabel: "Approve the plan doc",
 			onAccept: async (final) => {
 				if (snapshot(state).workspace?.root !== root) return;
-				const currentDocText = (await readPlanDoc(file)) ?? "";
+				const currentRaw = await readPlanDoc(file);
 				if (snapshot(state).workspace?.root !== root) return;
+				if (currentRaw === null && originalRaw === null && (await fileExists(file))) {
+					throw new Error(`${rel(file, root)} exists on disk and could not be read as text, so it will not be overwritten.`);
+				}
+				const currentDocText = currentRaw ?? "";
 				if (currentDocText !== original) {
 					throw new Error(`${rel(file, root)} changed while this review was open. Reject and write the plan doc again so those edits are not overwritten.`);
 				}
 				const key = canonical(file);
 				const open = documents.get(key);
 				if (open && !open.model.isDisposed()) {
+					if (open.binary) {
+						throw new Error(`${rel(file, root)} is not a text file and cannot be overwritten.`);
+					}
 					if (!applyText(key, final)) {
 						throw new Error(`${rel(file, root)} could not be updated because its editor was closed.`);
 					}
-					await save(key, { format: false });
+					if (!(await save(key, { format: false }))) {
+						throw new Error(`${rel(file, root)} was updated in the editor but could not be saved to disk.`);
+					}
 				} else {
 					await backend.historyKeep(file).catch(() => {});
 					await backend.write(file, final);

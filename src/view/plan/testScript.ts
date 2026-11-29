@@ -19,7 +19,7 @@ import { builtOf, MAX_PATHS, pathsMissing, planPaths, recordTests, testsPrompt }
 import { readingOf } from "./drift";
 import { read, readScript, spansIn } from "./buildRun";
 import type { Plan } from "./model";
-import { askAgent, begin, planOf, savePlan, specPath, updateAssist } from "./run";
+import { askAgent, begin, planOf, readPlanDoc, savePlan, specPath, updateAssist } from "./run";
 
 const TOOL_LIMIT = 2;
 
@@ -78,10 +78,8 @@ export function writeTests(path: string) {
 		const code = await codeUnderTest(plan, root);
 		if (snapshot(state).workspace?.root !== root) return;
 		if (!code.length) return notify("The procedures this chart built are not there now.");
-		const spec = await backend.read(specPath(path)).then(
-			(f) => f.text.split("\n## Units")[0]!.trim(),
-			() => "",
-		);
+		const specText = await readPlanDoc(specPath(path));
+		const spec = specText ? specText.split("\n## Units")[0]!.trim() : "";
 		if (snapshot(state).workspace?.root !== root) return;
 		const file = testFile(path, plan);
 		// It goes beside the code it tests, wherever the plan's record says that is: held to what a build may write.

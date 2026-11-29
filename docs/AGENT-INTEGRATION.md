@@ -34,9 +34,9 @@ Users think about building from different places depending on whether they are s
 | Assistant tab | Primary button | Whole plan / delta | Runs build if `.plan.md` is current; opens review if scripts wait; else drafts in Agent |
 | Node right-click | Build / rebuild | Single step | Opens Agent draft with step context, ticket, plan, and target `.ssl` scripts attached |
 | Stage right-click | Build stage | Steps in stage | Opens Agent draft scoped to stage ID with plan, spec, and target scripts attached |
-| Canvas right-click | Trigger new build | Whole plan | Runs build when `.plan.md` is current; otherwise opens grounded Agent draft |
-| Clean indicator | Status pill menu | Whole plan / check | Runs drift check, opens review, or opens grounded Agent draft |
-| Chart `•••` menu | Trigger new build | Whole plan | Runs build when `.plan.md` is current; otherwise opens grounded Agent draft |
+| Canvas right-click | Build plan | Whole plan | Runs build when `.plan.md` is current; otherwise opens grounded Agent draft |
+| Clean indicator | Status pill menu | Whole plan / check | Runs drift check, starts build, or opens grounded Agent draft |
+| Chart `•••` menu | Build plan | Whole plan | Runs build when `.plan.md` is current; otherwise opens grounded Agent draft |
 | Selected step | Step action btn | Single step | Opens drift fix draft when code drifted, or step implementation/rebuild draft in Agent |
 | Plan inspector | Build plan btn | Whole plan | Runs build when `.plan.md` is current; otherwise opens grounded Agent draft |
 
@@ -59,7 +59,7 @@ Before adding further autonomous agent integrations, the agent subsystem was har
 
 The Assistant tab in Palette is the single home for agent collaboration on a plan. Rather than a flat list of headings, it is organized into five clear cards so status and next actions are visible at a glance:
 
-1. **Workflow header & primary actions:** Four-step status strip (`Plan doc`, `Build`, `Code`, `Tests`), primary action button (`New build`, `Carry on building`, `Rebuild changes`, `Review scripts`, or `Up to date`), secondary `Refine`, `Write plan doc`, and `Stop` buttons, and a compact model/cost line.
+1. **Workflow header & primary actions:** Four-step status strip (`Plan doc`, `Build`, `Code`, `Tests`), primary action button (`New build`, `Carry on building`, `Rebuild changes`, `Review scripts`, `Fix drift with Agent`, `Resolve stuck units`, `Draft build in Agent`, or `Up to date`), secondary `Refine`, `Write plan doc`, and `Stop` buttons, and a compact model/cost line.
 2. **Needs your input:** Open agent questions (with suggested answer chips and node jump links) and pending chart suggestions (`Accept all`, `Accept`, `Decline`), plus a collapsible history of answered decisions. Collapses cleanly when nothing awaits input.
 3. **Build & code sync:** Five-colour node status breakdown (`Green`, `Yellow`, `Red`, `Blue`, `Grey`) with clickable jump chips, changes since the last build, live build-run progress and review actions when active, and the `Chart and code` drift report with `Refresh`.
 4. **Tests & scenarios:** Always visible even before code is built. Shows total flowchart paths, interactive path walkthrough controls that light up the chart, linked test script status, and the test-script action.

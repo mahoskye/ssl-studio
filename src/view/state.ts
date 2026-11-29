@@ -16,8 +16,9 @@ import { session } from "./lsp/session";
 import { changedRanges, FORMAT_WHOLE_UP_TO, minimalReplace } from "./lsp/edits";
 import { ask, choose } from "./dialogs";
 import { closeComparison, closeReview, openReview } from "./editor/Review";
-import { syncWorkspaceThreads } from "./agent/store";
+import { flushCurrentThread, syncWorkspaceThreads } from "./agent/store";
 import { resetTidy } from "./agent/tidy";
+import { resetBuildRuns } from "./plan/buildRun";
 import { resetAssists } from "./plan/run";
 import { clearEditorViewStates } from "./editor/EditorGroup";
 import { invalidateImageCache } from "./editor/imageResolve";
@@ -585,6 +586,9 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	// Clear prior LSP session state before the backend restarts the server for the new folder,
 	// so an early `lspState: running` notification cannot re-initialize against the old root.
 	session.reset();
+	// Persist the outgoing workspace's active Agent thread while its per-workspace SQLite DB is still open.
+	await flushCurrentThread();
+	if (seq !== openSeq) return;
 	const workspace = await guarded(() => backend.openFolder(path));
 	if (seq !== openSeq) return;
 	if (!workspace) {
@@ -628,6 +632,7 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	resetTidy();
 	syncWorkspaceThreads(canonical(workspace.root));
 	resetAssists();
+	resetBuildRuns();
 	settingsAsked++;
 	settingFailed = false;
 	setTabsReadyFlag(false);

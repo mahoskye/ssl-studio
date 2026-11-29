@@ -388,7 +388,16 @@ describe("R6B — extractFencedBlocks & applySimpleUnifiedDiff safety", () => {
 
 		// @@ -0,0 succeeds ONLY on empty original and rejects non-empty original.
 		const newFileDiff = ["--- /dev/null", "+++ b/src/New.ssl", "@@ -0,0 +1,2 @@", "+:PROCEDURE Main;", "+:ENDPROC;"].join("\n");
-		expect(applySimpleUnifiedDiff("", newFileDiff, "/ws/src/New.ssl")).toBe(":PROCEDURE Main;\n:ENDPROC;");
+		expect(applySimpleUnifiedDiff("", newFileDiff, "/ws/src/New.ssl")).toBe(":PROCEDURE Main;\n:ENDPROC;\n");
+		const newFileNoTrailDiff = [
+			"--- /dev/null",
+			"+++ b/src/New.ssl",
+			"@@ -0,0 +1,2 @@",
+			"+:PROCEDURE Main;",
+			"+:ENDPROC;",
+			"\\ No newline at end of file",
+		].join("\n");
+		expect(applySimpleUnifiedDiff("", newFileNoTrailDiff, "/ws/src/New.ssl")).toBe(":PROCEDURE Main;\n:ENDPROC;");
 		expect(applySimpleUnifiedDiff("existing\n", newFileDiff, "/ws/src/New.ssl")).toBeNull();
 
 		// Declared hunk count mismatch must be rejected.

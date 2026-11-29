@@ -346,12 +346,14 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 		lines: string[];
 		seenOld: number;
 		seenNew: number;
+		noNewlineAfterOld: boolean;
 		noNewlineAfterNew: boolean;
 	};
 
 	const hunks: Hunk[] = [];
 	let cur: Hunk | null = null;
 	let lastCompleted: Hunk | null = null;
+	let prevOldEnd = 0;
 	let sawDiffGit = false;
 	let oldHeader: { path: string | null; isAbsolute: boolean } | undefined;
 	let newHeader: { path: string | null; isAbsolute: boolean } | undefined;
@@ -366,7 +368,10 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 			if (/^@@\s+-\d+/.test(line)) return null;
 			if (/^\\ No newline at end of file/i.test(line)) {
 				const prevLine = cur.lines.at(-1);
-				if (prevLine && (prevLine[0] === "+" || prevLine[0] === " ")) cur.noNewlineAfterNew = true;
+				if (prevLine) {
+					if (prevLine[0] === "-" || prevLine[0] === " ") cur.noNewlineAfterOld = true;
+					if (prevLine[0] === "+" || prevLine[0] === " ") cur.noNewlineAfterNew = true;
+				}
 				continue;
 			}
 			if (line.startsWith(" ") || line === "") {
@@ -399,7 +404,19 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 			const newStart = Number(h[3]);
 			const newCount = h[4] !== undefined ? Number(h[4]) : 1;
 			if (oldCount === 0 && newCount === 0) return null;
-			cur = { oldStart, oldCount, newStart, newCount, lines: [], seenOld: 0, seenNew: 0, noNewlineAfterNew: false };
+			if (hunks.length > 0 && (oldCount > 0 ? oldStart < prevOldEnd : oldStart < prevOldEnd - 1)) return null;
+			prevOldEnd = oldCount > 0 ? oldStart + oldCount : oldStart + 1;
+			cur = {
+				oldStart,
+				oldCount,
+				newStart,
+				newCount,
+				lines: [],
+				seenOld: 0,
+				seenNew: 0,
+				noNewlineAfterOld: false,
+				noNewlineAfterNew: false,
+			};
 			hunks.push(cur);
 			lastCompleted = null;
 			continue;
@@ -408,7 +425,10 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 		if (/^\\ No newline at end of file/i.test(line)) {
 			if (!lastCompleted) return null;
 			const prevLine = lastCompleted.lines.at(-1);
-			if (prevLine && (prevLine[0] === "+" || prevLine[0] === " ")) lastCompleted.noNewlineAfterNew = true;
+			if (prevLine) {
+				if (prevLine[0] === "-" || prevLine[0] === " ") lastCompleted.noNewlineAfterOld = true;
+				if (prevLine[0] === "+" || prevLine[0] === " ") lastCompleted.noNewlineAfterNew = true;
+			}
 			continue;
 		}
 
@@ -463,6 +483,7 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 	const result = [...origLines];
 	let delta = 0;
 	let minPos = 0;
+	let lastHunkTouchedEnd = origLines.length === 0;
 	for (const hunk of hunks) {
 		const expectedOld = hunk.lines.filter((l) => l[0] === " " || l[0] === "-").map((l) => l.slice(1));
 		const nextNew = hunk.lines.filter((l) => l[0] === " " || l[0] === "+").map((l) => l.slice(1));
@@ -470,6 +491,7 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 			if (hunk.oldStart === 0 && original.length > 0) return null;
 			const pos = (hunk.oldStart === 0 ? 0 : hunk.oldStart) + delta;
 			if (pos < minPos || pos > result.length) return null;
+			lastHunkTouchedEnd = pos === result.length;
 			result.splice(pos, 0, ...nextNew);
 			delta += nextNew.length;
 			minPos = pos + nextNew.length;
@@ -498,6 +520,7 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 			if (found < 0) return null;
 			pos = found;
 		}
+		lastHunkTouchedEnd = pos + expectedOld.length === result.length;
 		result.splice(pos, expectedOld.length, ...nextNew);
 		delta += pos - at + nextNew.length - expectedOld.length;
 		minPos = pos + nextNew.length;
@@ -505,6 +528,15 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 
 	if (result.length === 0) return "";
 	const lastHunk = hunks[hunks.length - 1]!;
-	const finalTrailing = lastHunk.noNewlineAfterNew ? false : hasTrailingNewline;
+	let finalTrailing: boolean;
+	if (lastHunk.noNewlineAfterNew) {
+		finalTrailing = false;
+	} else if (origLines.length === 0) {
+		finalTrailing = true;
+	} else if (!hasTrailingNewline && lastHunkTouchedEnd && lastHunk.noNewlineAfterOld) {
+		finalTrailing = true;
+	} else {
+		finalTrailing = hasTrailingNewline;
+	}
 	return result.join(eol) + (finalTrailing ? eol : "");
 }

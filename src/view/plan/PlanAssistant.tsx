@@ -2,7 +2,7 @@
 // five-state code status breakdown, open questions/suggestions, flowchart test
 // walkthroughs, and spec status. Answers and accepted suggestions are undoable
 // text edits on the plan (ADR 0002).
-import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { createDraft } from "../draft";
 import { createAsyncQuery } from "../asyncQuery";
 import { Icon } from "../Icon";
@@ -316,8 +316,36 @@ export function PlanAssistant(props: {
 		(run() && !stale() ? run()!.status !== "built" || run()!.units.some((u) => u.status === "pending") : !built()?.units.length || anyChanges(changes()));
 	const reviewableScripts = () => (run() && !stale() ? scriptsToReview(run()!, props.plan) : []);
 	const hasReviewableBuild = () => !a().running && reviewableScripts().length > 0;
+	const hasStuckOnly = () =>
+		Boolean(
+			spec() === "current" &&
+				run() &&
+				!stale() &&
+				!canRealBuild() &&
+				!hasReviewableBuild() &&
+				run()!.units.some((u) => u.status === "stuck"),
+		);
+	const hasBuiltDriftOnly = () =>
+		Boolean(
+			spec() === "current" &&
+				!canRealBuild() &&
+				!hasReviewableBuild() &&
+				!hasStuckOnly() &&
+				built()?.units.length &&
+				!anyChanges(changes()) &&
+				drift().items.length > 0,
+		);
 	const alreadyBuiltUnchanged = () =>
-		spec() === "current" && !canRealBuild() && !hasReviewableBuild() && Boolean(built()?.units.length) && !anyChanges(changes());
+		Boolean(
+			spec() === "current" &&
+				!canRealBuild() &&
+				!hasReviewableBuild() &&
+				!hasStuckOnly() &&
+				built()?.units.length &&
+				!anyChanges(changes()) &&
+				drift().items.length === 0,
+		);
+	const heroSettled = () => alreadyBuiltUnchanged() || hasStuckOnly();
 
 	const pickedNodes = createMemo(() => {
 		const k = pickedCodeState();
@@ -330,28 +358,41 @@ export function PlanAssistant(props: {
 			void reviewBuild(props.path);
 			return;
 		}
-		if (spec() === "current") {
-			if (alreadyBuiltUnchanged()) return;
+		if (hasStuckOnly() || alreadyBuiltUnchanged()) return;
+		if (hasBuiltDriftOnly()) {
+			await fixDriftWithAgent();
+			return;
+		}
+		if (spec() === "current" && canRealBuild()) {
 			void startBuild(props.path);
 			return;
 		}
+		const startRoot = snapshot(state).workspace?.root ?? "";
 		const draft = buildPlanAgentDraft(props.plan, { planLabel: baseName(props.path), driftItems: drift().items });
 		const opts = await planAgentHandoffOptions(props.path, props.plan);
+		if (!opts || (snapshot(state).workspace?.root ?? "") !== startRoot) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
+		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
 		openAgentWithDraft(draft, opts);
 	};
 
 	const fixDriftWithAgent = async () => {
+		const startRoot = snapshot(state).workspace?.root ?? "";
 		const draft = buildDriftAgentDraft(props.plan, drift().items, { planLabel: baseName(props.path) });
 		const opts = await planAgentHandoffOptions(props.path, props.plan);
+		if (!opts || (snapshot(state).workspace?.root ?? "") !== startRoot) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
+		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
 		openAgentWithDraft(draft, opts);
 	};
 
 	const draftTestsWithAgent = async () => {
+		const startRoot = snapshot(state).workspace?.root ?? "";
 		const draft = buildTestsAgentDraft(props.plan, { planLabel: baseName(props.path) });
 		const opts = await planAgentHandoffOptions(props.path, props.plan);
+		if (!opts || (snapshot(state).workspace?.root ?? "") !== startRoot) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
+		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
 		openAgentWithDraft(draft, opts);
 	};
 
@@ -362,30 +403,54 @@ export function PlanAssistant(props: {
 				<div class="pa-hero-actions">
 					<button
 						type="button"
-						class={["pa-build-trigger", { primary: !alreadyBuiltUnchanged(), settled: alreadyBuiltUnchanged() }]}
-						disabled={Boolean(a().running) || alreadyBuiltUnchanged()}
+						class={["pa-build-trigger", { primary: !heroSettled(), settled: heroSettled(), stuck: hasStuckOnly() }]}
+						disabled={Boolean(a().running) || heroSettled()}
 						title={
 							hasReviewableBuild() && !canRealBuild()
 								? "Review the built scripts before applying them"
-								: alreadyBuiltUnchanged()
-									? "Built, and the chart has not changed since"
-									: spec() === "current"
-										? "Build or update STARLIMS code from the approved plan doc"
-										: "Open Agent with a scoped implementation brief and attached plan/script context"
+								: hasStuckOnly()
+									? "Answer or retry stuck units below to continue"
+									: hasBuiltDriftOnly()
+										? "Code drifted from this plan; open Agent with drift details and attached scripts"
+										: alreadyBuiltUnchanged()
+											? "Built, and the chart and code are in sync"
+											: canRealBuild()
+												? "Build or update STARLIMS code from the approved plan doc"
+												: "Open Agent with a scoped implementation brief and attached plan/script context"
 						}
 						onClick={() => void triggerBuildNow()}
 					>
-						<Icon name={hasReviewableBuild() && !canRealBuild() ? "eye" : alreadyBuiltUnchanged() ? "check" : "tools"} />
+						<Icon
+							name={
+								hasReviewableBuild() && !canRealBuild()
+									? "eye"
+									: hasStuckOnly()
+										? "warning"
+										: hasBuiltDriftOnly()
+											? "sparkle"
+											: alreadyBuiltUnchanged()
+												? "check"
+												: canRealBuild()
+													? "tools"
+													: "sparkle"
+							}
+						/>
 						<span>
 							{hasReviewableBuild() && !canRealBuild()
 								? "Review scripts"
-								: alreadyBuiltUnchanged()
-									? "Up to date"
-									: run() && !stale()
-										? "Carry on building"
-										: built()?.units.length && anyChanges(changes())
-											? "Rebuild changes"
-											: "New build"}
+								: hasStuckOnly()
+									? "Resolve stuck units"
+									: hasBuiltDriftOnly()
+										? "Fix drift with Agent"
+										: alreadyBuiltUnchanged()
+											? "Up to date"
+											: canRealBuild()
+												? run() && !stale()
+													? "Carry on building"
+													: built()?.units.length && anyChanges(changes())
+														? "Rebuild changes"
+														: "New build"
+												: "Draft build in Agent"}
 						</span>
 					</button>
 					<div class="pa-hero-secondary">

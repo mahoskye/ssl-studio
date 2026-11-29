@@ -14,9 +14,9 @@ import { openReview, type Check, type Review } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { codeOnly } from "../editor/textmate";
 import { session } from "../lsp/session";
-import { applyText, canonical, documents, keepTab, notify, save, state } from "../state";
+import { applyText, canonical, documents, keepTab, log, notify, save, state } from "../state";
 import { isAllowedContextPath } from "../plan/assist";
-import { addEntry, agent, ask, interrupt, safely } from "./store";
+import { agent, ask, interrupt, safely } from "./store";
 import type { StepState } from "./logic";
 import { baseName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { ticketForFile } from "../../shared/workContext";
@@ -126,7 +126,9 @@ async function writeNoteFile(noteFile: string, content: string) {
 	if (open && !open.model.isDisposed()) {
 		const clean = !state.dirty[key];
 		if (applyText(key, content)) {
-			if (clean) await save(key, { format: false });
+			if (clean && !(await save(key, { format: false }))) {
+				throw new Error(`Could not save ${baseName(noteFile)}.`);
+			}
 			return;
 		}
 	}
@@ -340,6 +342,9 @@ export async function runStep(index: number) {
 	const doc = path ? documents.get(path) : undefined;
 	if (!pinnedRoot || !path || !doc) return notify("The file being tidied is not open.");
 	if (!isInside(pinnedRoot, path)) return notify("The file being tidied is outside the open workspace.");
+	if (snapshot(agent).busy || snapshot(tidy).steps.includes("running")) {
+		return notify("A tidy step or agent request is already running.");
+	}
 	const pinnedRootCanon = canonical(pinnedRoot);
 	const startVersion = doc.model.getAlternativeVersionId();
 	const targetNote = notePath(path, pinnedRoot);
@@ -392,9 +397,14 @@ export async function runStep(index: number) {
 	await safely(
 		`Tidy step ${index + 1} (${step.title}) did not finish`,
 		async () => {
-			const note = await readNote(path, pinnedRoot);
-			if (index > 0 && !note && step.kind !== "note") return notify("Run the context step first: the later steps rely on its note.");
+			const prevState = snapshot(tidy).steps[index] ?? "pending";
 			mark("running");
+			const note = await readNote(path, pinnedRoot);
+			if (mine !== generation || !stillSameWorkspace()) return;
+			if (index > 0 && !note && step.kind !== "note") {
+				mark(prevState);
+				return notify("Run the context step first: the later steps rely on its note.");
+			}
 			const text = doc.model.getValue();
 			const found = step.kind === "note" ? await callers(path, doc.model, pinnedRoot) : undefined;
 			if (mine !== generation || !stillSameWorkspace()) return;
@@ -410,7 +420,7 @@ export async function runStep(index: number) {
 				channel: "automation",
 			});
 			if (mine !== generation || !stillSameWorkspace()) return;
-			if (!reply) return mark("failed", "The request did not go through: the conversation below says why.");
+			if (!reply) return mark("failed", "The request did not go through: see Output → Agent for details.");
 			if (reply.outcome !== "succeeded") return mark("failed", reply.outcome === "interrupted" ? `Stopped before it finished${reply.error ? `: ${reply.error}` : "."}` : `The reply ${reply.outcome === "timeout" ? "timed out" : "failed"}${reply.error ? `: ${reply.error}` : "."}`);
 			const markdown = fenced(reply.text, "markdown").join("\n\n") || (step.kind === "code" ? "" : reply.text.trim());
 
@@ -422,7 +432,7 @@ export async function runStep(index: number) {
 				// The note as it stands, sent back: it was put up for a review with nothing in it to see, and saved again.
 				if (sameNote(current, proposed)) {
 					mark("unchanged");
-					addEntry({ role: "note", text: `${step.title}: the note is as it was. There is nothing to review, and nothing was written.` });
+					log(`${step.title}: the note is as it was. There is nothing to review, and nothing was written.`, "agent", "info");
 					return;
 				}
 				return proposeNote(`Tidy ${index + 1}/6 ${step.title}`, current, proposed, `Accepting saves the right side as the context note, ${rel(targetNote, pinnedRoot)}.`, { accepted: "accepted", rejected: "rejected" });
@@ -431,7 +441,7 @@ export async function runStep(index: number) {
 			const code = pickPrimarySslBlock(fenced(reply.text, "ssl"), text);
 			if (!code) {
 				if (isExplicitUnchanged(reply.text)) {
-					addEntry({ role: "note", text: `${step.title}: no changes proposed (UNCHANGED).` });
+					log(`${step.title}: no changes proposed (UNCHANGED).`, "agent", "info");
 					if (!markdown.trim()) return mark("unchanged");
 					// The step's entry for the note is the agent's words as much as its code is. It was added to the note's
 					// file as it came, unseen, while the agent is told that what it returns is saved after a review: it is
@@ -445,11 +455,13 @@ export async function runStep(index: number) {
 						{ accepted: "unchanged", rejected: "unchanged" },
 					);
 				}
-				mark("failed", "The reply contained neither an ```ssl block nor UNCHANGED. Review the conversation and try again.");
-				addEntry({ role: "note", text: `${step.title}: reply did not contain an \`\`\`ssl block or UNCHANGED.` });
+				const excerpt = reply.text.trim().replace(/\s+/g, " ").slice(0, 240);
+				log(`Tidy ${step.title}: reply did not contain an \`\`\`ssl block or UNCHANGED.${excerpt ? ` Excerpt: ${excerpt}` : ""}`, "agent", "warn");
+				mark("failed", "The reply contained neither an ```ssl block nor UNCHANGED. See Output → Agent and try again.");
 				return;
 			}
 			const proposed = code.endsWith("\n") || !text.endsWith("\n") ? code : code + "\n";
+			let noteAppended = false;
 			await propose({
 				title: `Tidy ${index + 1}/6 ${step.title}`,
 				path,
@@ -466,19 +478,21 @@ export async function runStep(index: number) {
 					if (currentDoc.model.getAlternativeVersionId() !== startVersion) {
 						throw new Error(`${rel(path, pinnedRoot)} was edited after this tidy step started. Reject and run the step again so your edits are not overwritten.`);
 					}
-					// The note first: if it cannot be written, nothing has been applied and the review is still open.
-					if (markdown) await appendToNote(path, `Step ${index + 1}: ${step.title}`, markdown, pinnedRoot);
-					if (!stillSameWorkspace()) throw new Error("The workspace changed while saving the tidy note.");
-					const postNoteDoc = documents.get(path);
-					if (!postNoteDoc) throw new Error(`${rel(path, pinnedRoot)} is no longer open. Open it again, then accept`);
-					if (postNoteDoc.model.getAlternativeVersionId() !== startVersion) {
-						throw new Error(`${rel(path, pinnedRoot)} was edited while saving the tidy note. Reject and run the step again so your edits are not overwritten.`);
-					}
+					// Apply the undoable code edit synchronously first so no await gap sits between the version check and applyText.
 					if (!applyText(path, final)) {
 						throw new Error(`${rel(path, pinnedRoot)} could not be updated because its editor was closed.`);
 					}
+					let noteWarning = "";
+					if (markdown && !noteAppended && stillSameWorkspace()) {
+						try {
+							await appendToNote(path, `Step ${index + 1}: ${step.title}`, markdown, pinnedRoot);
+							noteAppended = true;
+						} catch (e: any) {
+							noteWarning = ` (Context note could not be updated: ${e?.message ?? e})`;
+						}
+					}
 					mark("accepted");
-					notify(`${step.title} applied. Review and save the file; undo reverts it.`);
+					notify(`${step.title} applied. Review and save the file; undo reverts it.${noteWarning}`, noteWarning ? "error" : "info");
 				},
 				onReject: () => mark("rejected"),
 			});

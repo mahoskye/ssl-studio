@@ -9,7 +9,7 @@
 import { randomBytes } from "node:crypto";
 import type { Subprocess } from "bun";
 import type { AgentModel, AgentReply, AgentStatus } from "../shared/protocol";
-import { mergeMcpIntoOpencodeConfig, type McpServerEntry } from "../shared/agentCustomizations";
+import { mergeMcpIntoOpencodeConfig, validateAgentServerUrl, type McpServerEntry } from "../shared/agentCustomizations";
 import { extractReplyParts, type AgentRuntime } from "./agentRuntime";
 import { compareVersions, OPENCODE_RANGE, opencodeCommand, verbatim } from "./tools";
 import { isLocalModelRef, LOCAL_PROVIDERS, parseModelRef } from "../shared/agentModels";
@@ -95,43 +95,8 @@ type Waiter = {
  * (`127.0.0.1`, `localhost`, `[::1]`) or `https:` for remote hosts. When `requireLoopback`
  * is true (used for child stdout `firstUrl`), non-loopback hosts are always rejected.
  */
-export function validateAgentServerUrl(rawUrl: string, requireLoopback = false): string {
-	if (typeof rawUrl !== "string" || !rawUrl.trim()) {
-		throw new Error("Agent server URL is empty.");
-	}
-	const trimmed = rawUrl.trim();
-	if (trimmed.includes("?") || trimmed.includes("#")) {
-		throw new Error("Agent server URL must not contain query parameters or fragments.");
-	}
-	if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*@/.test(trimmed)) {
-		throw new Error("Agent server URL must not contain credentials.");
-	}
-	let url: URL;
-	try {
-		url = new URL(trimmed);
-	} catch {
-		throw new Error(`Invalid agent server URL: ${trimmed.slice(0, 120)}`);
-	}
-	if (url.protocol !== "http:" && url.protocol !== "https:") {
-		throw new Error(`Unsupported agent server URL protocol: ${url.protocol}`);
-	}
-	if (url.username || url.password) {
-		throw new Error("Agent server URL must not contain credentials.");
-	}
-	if (url.search || url.hash) {
-		throw new Error("Agent server URL must not contain query parameters or fragments.");
-	}
-	const host = url.hostname.toLowerCase();
-	const isLoopback = LOOPBACK_HOSTS.has(host);
-	if (requireLoopback && !isLoopback) {
-		throw new Error(`Agent server URL must use a loopback address (127.0.0.1, localhost, or [::1]); got ${url.hostname}.`);
-	}
-	if (!isLoopback && url.protocol !== "https:") {
-		throw new Error("Remote agent server URL must use https: (http: is only permitted on loopback).");
-	}
-	const path = url.pathname === "/" ? "" : url.pathname.replace(/\/+$/, "");
-	return `${url.origin}${path}`;
-}
+// Canonical opencode server URL validator shared with tools.ts and Settings UI.
+export { validateAgentServerUrl };
 
 // Which models are local is the view's to know too: the rule is in src/shared/agentModels.ts.
 export { isLocalModelRef, parseModelRef };
@@ -167,6 +132,10 @@ function isProcAlive(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined): bool
 	return Boolean(proc && proc.exitCode === null && proc.signalCode === null && !proc.killed);
 }
 
+function isWindowsCmdShim(command: readonly string[]): boolean {
+	return process.platform === "win32" && Boolean(command[0] && /(?:^|[\\/])cmd(?:\.exe)?$/i.test(command[0]));
+}
+
 function killProcessTree(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined, command: readonly string[], force = false) {
 	if (!proc) return;
 	try {
@@ -175,7 +144,9 @@ function killProcessTree(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined, c
 		// Already closed.
 	}
 	if (!isProcAlive(proc)) return;
-	if (force && process.platform === "win32" && command[0]?.toLowerCase() === "cmd.exe" && proc.pid) {
+	// On Windows, `proc.kill()` immediately TerminateProcesses `cmd.exe` without touching its grandchild server;
+	// invoke `taskkill /T /F` directly on cmd shims so the entire process tree is terminated cleanly.
+	if (isWindowsCmdShim(command) && proc.pid) {
 		try {
 			Bun.spawnSync(["taskkill", "/T", "/F", "/PID", String(proc.pid)], { stdout: "ignore", stderr: "ignore" });
 			return;
@@ -240,7 +211,7 @@ function drainStderr(
  * Extracts newly added messages from a post-turn `/message?limit=...&order=desc` response in chronological order,
  * avoiding the 200-message cliff on long sessions while remaining compatible with servers that omit message IDs.
  */
-function extractNewMessages(afterMessages: any[], seenIds: ReadonlySet<string>, beforeCount: number): any[] {
+export function extractNewMessages(afterMessages: any[], seenIds: ReadonlySet<string>, beforeCount: number): any[] {
 	if (!afterMessages.length) return [];
 	const detectDesc = (list: any[]): boolean => {
 		const firstUser = list.findIndex((m) => m?.type === "user");
@@ -265,15 +236,23 @@ function extractNewMessages(afterMessages: any[], seenIds: ReadonlySet<string>, 
 
 	let isDesc: boolean | null = null;
 	const firstSeenIdx = afterMessages.findIndex((m) => typeof m?.id === "string" && seenIds.has(m.id));
+	let lastSeenIdx = -1;
+	for (let i = afterMessages.length - 1; i >= 0; i--) {
+		const m = afterMessages[i];
+		if (typeof m?.id === "string" && seenIds.has(m.id)) {
+			lastSeenIdx = i;
+			break;
+		}
+	}
 	const firstUnseenIdx = afterMessages.findIndex((m) => typeof m?.id === "string" && m.id.length > 0 && !seenIds.has(m.id));
 	if (firstSeenIdx >= 0 && firstUnseenIdx >= 0) {
 		isDesc = firstUnseenIdx < firstSeenIdx;
 	}
-	// Preserve unseen ID'd messages AND any ID-less messages (e.g. an ID-less `idle` summary) that fall on the unseen side.
+	// Preserve unseen ID'd messages AND any ID-less messages (e.g. an ID-less `idle` summary) that strictly fall on the unseen side.
 	const unseen = afterMessages.filter((m, idx) => {
 		if (typeof m?.id === "string" && m.id.length > 0) return !seenIds.has(m.id);
 		if (firstSeenIdx < 0) return true;
-		return isDesc === true ? idx < firstSeenIdx : idx > firstSeenIdx;
+		return isDesc === true ? idx < firstSeenIdx : idx > lastSeenIdx;
 	});
 	if (unseen.length <= 1) return unseen;
 	if (isDesc === null) isDesc = detectDesc(unseen);
@@ -288,6 +267,7 @@ export class Agent implements AgentRuntime {
 	private status: AgentStatus = { state: "off" };
 	private starting?: Promise<void>;
 	private startEpoch = 0;
+	private workspaceEpoch = 0;
 	private skillsWarm = false;
 	private sessions = new Set<string>();
 	private sessionModels = new Map<string, string>();
@@ -317,6 +297,7 @@ export class Agent implements AgentRuntime {
 	}
 
 	async workspaceChanged(restartPrivateServer = false) {
+		this.workspaceEpoch++;
 		// Resolve, abort in-flight POST /prompt requests, and clear all pending waiters BEFORE clearing sessions.
 		for (const waiter of this.waiters.values()) {
 			waiter.abort?.abort();
@@ -442,12 +423,12 @@ export class Agent implements AgentRuntime {
 				const proc = Bun.spawn(this.command, { env, stdin: "pipe", stdout: "pipe", stderr: "pipe", cwd: this.root() ?? undefined, windowsVerbatimArguments: verbatim(this.command) });
 				spawned = proc;
 				if (stale()) {
-					killQuietly(proc);
+					killQuietly(proc, this.command);
 					throw new Error("opencode start cancelled.");
 				}
 				this.proc = proc;
 				const stderr = drainStderr(proc, this.onOutput);
-				const nextBase = await firstUrl(proc, this.options.startupTimeoutMs ?? FIRST_URL_TIMEOUT_MS, reqAbort.signal, stderr);
+				const nextBase = await firstUrl(proc, this.options.startupTimeoutMs ?? FIRST_URL_TIMEOUT_MS, reqAbort.signal, stderr, this.command);
 				if (stale()) {
 					killQuietly(proc, this.command);
 					throw new Error("opencode start cancelled.");
@@ -516,6 +497,7 @@ export class Agent implements AgentRuntime {
 
 	private teardown(emitOff: boolean) {
 		this.startEpoch++;
+		this.workspaceEpoch++;
 		this.starting = undefined;
 		this.skillsWarm = false;
 		this.events?.abort();
@@ -901,11 +883,13 @@ export class Agent implements AgentRuntime {
 	/** A fresh session, one prompt, the whole reply. */
 	async ask(input: AskInput): Promise<AgentReply> {
 		await this.ensure();
+		const wsEpoch = this.workspaceEpoch;
 		const root = this.root();
 		if (!root) throw new Error("Open a folder first.");
 		// A step without its skill would still answer, from nothing but the model's guesses.
 		if (input.skills?.length) {
 			const known = new Set((await this.skills(input.skills)).map((s) => s.id));
+			if (this.workspaceEpoch !== wsEpoch) throw new Error("Workspace changed before the agent request could start.");
 			const missing = input.skills.filter((id) => !known.has(id));
 			if (missing.length) throw new Error(`opencode does not have the skill ${missing.join(", ")}. Install the style guide's skills on this machine (ssl-style-guide).`);
 		}
@@ -919,10 +903,14 @@ export class Agent implements AgentRuntime {
 			const keptModel = this.sessionModels.get(sessionID);
 			if (keptModel) {
 				await this.verifyModelAllowed(keptModel);
+				if (this.workspaceEpoch !== wsEpoch || !this.sessions.has(sessionID)) {
+					throw new Error("Session was closed before the request could start.");
+				}
 			}
 		}
 		if (!sessionID) {
 			const model = await this.model();
+			if (this.workspaceEpoch !== wsEpoch) throw new Error("Workspace changed before the agent session could be created.");
 			const modelKey = `${model.providerID}/${model.id}`;
 			const mergedMcp = mergeMcpIntoOpencodeConfig(this.options.serverConfig, this.options.mcpServers ?? []);
 			const allowMcpTools = mergedMcp.activeToolServers.length > 0;
@@ -936,6 +924,10 @@ export class Agent implements AgentRuntime {
 			const createdID = created?.data?.id;
 			if (typeof createdID !== "string" || !createdID.trim()) {
 				throw new Error("opencode returned an invalid session ID.");
+			}
+			if (this.workspaceEpoch !== wsEpoch) {
+				void this.api("DELETE", `/api/session/${encodeURIComponent(createdID)}`).catch(() => {});
+				throw new Error("Workspace changed while creating the agent session.");
 			}
 			sessionID = createdID;
 			this.sessions.add(sessionID);
@@ -1098,6 +1090,7 @@ export async function firstUrl(
 	timeoutMs = FIRST_URL_TIMEOUT_MS,
 	signal?: AbortSignal,
 	stderr?: { tail: () => string; done: Promise<void> },
+	command: readonly string[] = [],
 ): Promise<string> {
 	const stderrDrain = stderr ?? drainStderr(proc);
 	const reader = proc.stdout.getReader();
@@ -1110,7 +1103,7 @@ export async function firstUrl(
 
 	const cancelAndKill = () => {
 		void reader.cancel().catch(() => {});
-		killQuietly(proc);
+		killQuietly(proc, command);
 	};
 
 	const timeoutPromise = new Promise<never>((_, reject) => {
@@ -1175,17 +1168,17 @@ export async function firstUrl(
 	try {
 		parsed = JSON.parse(line);
 	} catch {
-		killQuietly(proc);
+		killQuietly(proc, command);
 		throw new Error(`opencode returned invalid startup JSON: ${line.slice(0, 200)}`);
 	}
 	if (typeof parsed?.url !== "string" || !parsed.url.trim()) {
-		killQuietly(proc);
+		killQuietly(proc, command);
 		throw new Error("opencode did not report a server URL.");
 	}
 	try {
 		return validateAgentServerUrl(parsed.url, true);
 	} catch (e) {
-		killQuietly(proc);
+		killQuietly(proc, command);
 		throw e;
 	}
 }

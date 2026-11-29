@@ -302,14 +302,21 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 	 */
 	const sessionOwner = new Map<string, ServerWebSocket<unknown>>();
 	const activeAgentSessions = new Set<string>();
+	/** Sessions whose owning tab closed before the turn finished: drop late events instead of broadcasting them to other tabs. */
+	const orphanedSessions = new Set<string>();
 	const own = (sessionID: string, ws: ServerWebSocket<unknown>) => {
+		orphanedSessions.delete(sessionID);
 		sessionOwner.delete(sessionID);
 		sessionOwner.set(sessionID, ws);
 		if (sessionOwner.size > MAX_SESSION_OWNERS) sessionOwner.delete(sessionOwner.keys().next().value!);
 	};
 	const forgetOwner = (ws: ServerWebSocket<unknown>) => {
 		for (const [sid, owner] of sessionOwner) {
-			if (owner === ws) sessionOwner.delete(sid);
+			if (owner === ws) {
+				sessionOwner.delete(sid);
+				orphanedSessions.add(sid);
+				if (orphanedSessions.size > MAX_SESSION_OWNERS) orphanedSessions.delete(orphanedSessions.values().next().value!);
+			}
 		}
 	};
 	/** An event as the tabs are sent it: to the one tab it belongs to, or, shared by all (the workspace, the servers' states), to every tab. */
@@ -344,12 +351,21 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					const sessionID = agentEventSession(agentEvent);
 					// A session is announced from inside the call that asked for it, so the tab of that call is its tab.
 					const asker = agentEvent.type === "session" ? calling.getStore() : undefined;
-					if (sessionID && asker) own(sessionID, asker);
+					if (sessionID && asker) {
+						own(sessionID, asker);
+						activeAgentSessions.add(sessionID);
+					}
+					if (sessionID && /^session\.execution\.(succeeded|failed|interrupted)$/.test(agentEvent.type)) {
+						activeAgentSessions.delete(sessionID);
+						if (orphanedSessions.delete(sessionID)) return;
+					}
 					// opencode stopped: its sessions went with it.
 					if (agentEvent.type === "status" && /^(off|failed)$/.test(String((agentEvent.data as { state?: unknown } | null)?.state))) {
 						sessionOwner.clear();
 						activeAgentSessions.clear();
+						orphanedSessions.clear();
 					}
+					if (sessionID && orphanedSessions.has(sessionID)) return;
 					// A session nobody is known to have asked for is told to every tab, as all events were before.
 					return push(event, payload, sessionID ? sessionOwner.get(sessionID) : undefined);
 				}
@@ -463,16 +479,32 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 						trackedSession = sessionID;
 					}
 				}
+				if (call.method === "agent" && args[0] === "closeSession") {
+					const closedSid = (args[1] as unknown[] | undefined)?.[0];
+					if (typeof closedSid === "string" && closedSid) {
+						sessionOwner.delete(closedSid);
+						activeAgentSessions.delete(closedSid);
+						orphanedSessions.delete(closedSid);
+					}
+				}
+				const preOpenSessions = call.method === "openFolder" ? new Set([...sessionOwner.keys(), ...activeAgentSessions, ...orphanedSessions]) : null;
 				try {
 					reply ??= { id: call.id, result: await calling.run(ws, () => dispatch(backend.api, call.method, args)) };
-					if (call.method === "openFolder" && reply.result) {
-						sessionOwner.clear();
-						activeAgentSessions.clear();
+					if (preOpenSessions && reply.result) {
+						for (const sid of preOpenSessions) {
+							sessionOwner.delete(sid);
+							activeAgentSessions.delete(sid);
+							orphanedSessions.delete(sid);
+						}
 					}
 				} catch (e: any) {
 					reply = { id: call.id, error: String(e?.message ?? e) };
 				} finally {
 					if (trackedSession) activeAgentSessions.delete(trackedSession);
+					if (call.method === "agent" && args[0] === "ask") {
+						const resSid = (reply?.result as { sessionID?: unknown } | undefined)?.sessionID;
+						if (typeof resSid === "string" && resSid) activeAgentSessions.delete(resSid);
+					}
 				}
 				post(ws, JSON.stringify(reply));
 			},

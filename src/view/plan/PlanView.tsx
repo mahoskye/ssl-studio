@@ -5,7 +5,7 @@
 // model (ADR 0002). Assistant (Refine, Questions, Spec, Build, Tests) lives
 // cleanly in the Palette panel's Assistant tab so the chart stays unobstructed.
 import ELK from "elkjs/lib/elk.bundled.js";
-import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { baseName, dirName, joinPath, relativeTo } from "../../shared/paths";
 import { isCatalog, registryTitle, ticketKey, toneOf } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
@@ -1383,18 +1383,24 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		requestPlanPaletteTab("assistant");
 	};
 	const openAgentWithPrompt = async (draft: string, curPlan: Plan, extraScripts?: readonly string[]) => {
+		const startRoot = snapshot(state).workspace?.root ?? "";
 		const opts = await planAgentHandoffOptions(props.path, curPlan, extraScripts);
+		if (!opts || (snapshot(state).workspace?.root ?? "") !== startRoot) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
+		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
 		openAgentWithDraft(draft, opts);
 	};
 	const runPlanBuild = async () => {
+		const startRoot = snapshot(state).workspace?.root ?? "";
 		const p = plan();
 		if (!p) return;
-		if ((await specState(props.path)) === "current") {
+		const st = await specState(props.path);
+		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		if (st === "current") {
 			void startBuild(props.path);
 			return;
 		}
-		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
+		const planRel = relativeTo(startRoot, props.path).replace(/\\/g, "/");
 		await openAgentWithPrompt(buildPlanAgentDraft(p, { planLabel: planRel, driftItems: driftFor(planUri() ?? "").items }), p);
 	};
 	const runBuildStep = async (nodeId: string) => {

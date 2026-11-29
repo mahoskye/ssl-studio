@@ -35,7 +35,7 @@ import { focusRowsBelow, IconButton } from "./Rows";
 import { docsFolderGlob, searchFor } from "./Search";
 import { SectionSplitter } from "./SectionSplitter";
 import { recall, remember } from "../graph/canvas";
-import { followReplyLink, renderReply } from "../agent/markdown";
+import { followReplyKeyDown, followReplyLink, renderReply } from "../agent/markdown";
 import { serverDown, serverSilent } from "./server";
 
 import { matchingProjectDocsForReference } from "../../shared/editorDocHelpers";
@@ -525,6 +525,7 @@ export function Reference() {
 										class="md reference-doc"
 										innerHTML={renderReply(details()!)}
 										onClick={(e) => void followReplyLink(e)}
+										onKeyDown={followReplyKeyDown}
 									/>
 								</Show>
 							</Show>

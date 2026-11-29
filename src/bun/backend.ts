@@ -122,9 +122,12 @@ export function createBackend(host: Host, initial?: string) {
 			if (!disposed) host.emit("output", { channel: "agent", text: line });
 		},
 	);
+	let agentConfigSeq = 0;
 	const syncAgentConfig = async () => {
 		if (disposed) return;
+		const seq = ++agentConfigSeq;
 		const { effective, user } = await settings.load();
+		if (disposed || seq !== agentConfigSeq) return;
 		const confirmedModels = typeof user.agentModel === "string" && user.agentModel.trim() ? [user.agentModel.trim()] : [];
 		const mcpServers = customizations.listMcpServers();
 		agent.configure({
@@ -942,16 +945,45 @@ export function createBackend(host: Host, initial?: string) {
 			}
 			return agent.call(method, args);
 		},
-		agentThreadsList: async () => agentThreads?.list() ?? [],
-		agentThreadLoad: async (id) => agentThreads?.load(id) ?? null,
-		agentThreadSave: async (thread) => {
-			if (disposed || !agentThreads) return;
+		agentThreadsList: async (expectedRoot) => {
+			if (disposed || !agentThreads || !files) return [];
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) return [];
+			return agentThreads.list();
+		},
+		agentThreadLoad: async (id, expectedRoot) => {
+			if (disposed || !agentThreads || !files) return null;
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) return null;
+			return agentThreads.load(id);
+		},
+		agentThreadSave: async (thread, expectedRoot) => {
+			if (disposed || !agentThreads || !files) throw new Error("no workspace open");
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) {
+				throw new Error("workspace changed before saving agent thread");
+			}
 			await agentThreads.save(thread);
 		},
-		agentThreadPin: async (id, pinned) => (agentThreads ? agentThreads.setPinned(id, pinned) : false),
-		agentThreadDelete: async (id) => (agentThreads ? agentThreads.remove(id) : false),
-		agentThreadsClear: async (keepPinned = true) => (agentThreads ? agentThreads.clear(keepPinned) : 0),
-		agentThreadsImportLegacy: async (threads) => (agentThreads ? agentThreads.importLegacy(threads) : 0),
+		agentThreadPin: async (id, pinned, expectedRoot) => {
+			if (disposed || !agentThreads || !files) return false;
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) return false;
+			return agentThreads.setPinned(id, pinned);
+		},
+		agentThreadDelete: async (id, expectedRoot) => {
+			if (disposed || !agentThreads || !files) return false;
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) return false;
+			return agentThreads.remove(id);
+		},
+		agentThreadsClear: async (keepPinned = true, expectedRoot) => {
+			if (disposed || !agentThreads || !files) return 0;
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) return 0;
+			return agentThreads.clear(keepPinned);
+		},
+		agentThreadsImportLegacy: async (threads, expectedRoot) => {
+			if (disposed || !agentThreads || !files) throw new Error("no workspace open");
+			if (expectedRoot && fileKey(files.root) !== fileKey(expectedRoot)) {
+				throw new Error("workspace changed before migrating legacy agent threads");
+			}
+			return agentThreads.importLegacy(threads);
+		},
 		terminalProfiles: async () => terminals.profiles(),
 		terminalList: async () => terminals.list(),
 		terminalCreate: async (req) => {

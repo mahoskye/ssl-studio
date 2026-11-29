@@ -21,6 +21,7 @@ import {
 	createContextAccumulator,
 	extractFencedBlocks,
 	groupModels,
+	hashContextText,
 	modelRef,
 	stepAction,
 	type FencedBlock,
@@ -60,13 +61,14 @@ export type AgentDraftOptions = {
 };
 
 /** Pending draft handed into AgentPanel from another panel (e.g. Plan handoffs, stale catalog reconciliation). */
-const [pendingDraft, setPendingDraft] = createSignal<(AgentDraftOptions & { text: string; seq: number }) | null>(null);
+const [pendingDraft, setPendingDraft] = createSignal<(AgentDraftOptions & { text: string; originRoot: string; seq: number }) | null>(null);
 let draftSeq = 0;
 
 /** Opens the Agent panel and pre-fills the composer box with `text` (never auto-sends). */
 export function openAgentWithDraft(text: string, opts?: AgentDraftOptions) {
 	setPendingDraft({
 		text,
+		originRoot: snapshot(state).workspace?.root ?? "",
 		cleanContext: opts?.cleanContext,
 		ticket: opts?.ticket,
 		attachFiles: opts?.attachFiles,
@@ -145,6 +147,8 @@ function ensureAgentWorkspace(): boolean {
 	const curRoot = rawRoot ? canonical(rawRoot) : null;
 	if (curRoot === lastWorkspaceRoot) return false;
 	lastWorkspaceRoot = curRoot;
+	setPendingDraft(null);
+	setActiveReplyIndex(undefined);
 	setDraft("");
 	setWithSelection(true);
 	setAgentCtx((s) => {
@@ -484,11 +488,12 @@ async function prepareContextDelta(
 		const ticketKey = `ticket:${ticket.toLowerCase()}`;
 		const wf = workFor(all, ticket);
 		const work = await untrack(() => workPrompt(ticket, { includeSchema: false, includeRegistries: false, includeState: false, ticketFiles: [] }));
-		const includedInSession = (work ? addSlice(ticketKey, work.label, work.text) : false) || alreadySent.has(ticketKey);
-		if (includedInSession && wf) {
+		const addedNow = work ? addSlice(ticketKey, work.label, work.text) : false;
+		const alreadyCurrent = Boolean(work && work.text.trim() && alreadySent.get(ticketKey) === hashContextText(work.text.trim()));
+		if ((addedNow || alreadyCurrent) && wf) {
 			sentByTicket.add(canonical(wf.ticket.path));
 			for (const s of wf.specs) sentByTicket.add(canonical(s.path));
-			for (const p of wf.plans ?? []) sentByTicket.add(canonical(p.path));
+			for (const p of (wf.plans ?? []).slice(0, 6)) sentByTicket.add(canonical(p.path));
 		}
 	}
 
@@ -636,11 +641,15 @@ async function runAskAbout(
 			attachedSkills: ctx.attachedSkills,
 		},
 	);
-	if (!sameWorkspace()) return;
+	if (!sameWorkspace()) return false;
 	// The conversation's session was ended while the context was being read (another model was picked, New, opencode
 	// stopped). What was prepared is what that session had not seen yet, and asking with its id would carry on the
 	// session that was just ended, on the model just changed away from: prepared again for the conversation as it is.
 	if (chatSessionEpoch() !== chatEpoch) return runAskAbout(question, includeSelection, includeWork, extra);
+	if (snapshot(agent).busy) {
+		notify("The agent is still working on the last request.");
+		return false;
+	}
 	const text = composeQuestion(question, context && { ...context, file }, prepared.text || undefined);
 	const withWhat = [context ? `${file} ${context.label}` : "", ...prepared.labels].filter(Boolean).join("; ");
 	const isCatalogPrompt = /INDEX\.md|Update catalogs/i.test(question);
@@ -656,7 +665,7 @@ async function runAskAbout(
 		},
 	});
 	// Discard post-await session & context hash updates if the workspace changed mid-turn.
-	if (!sameWorkspace()) return;
+	if (!sameWorkspace()) return true;
 	// Ended during the turn (see chatSessionEpoch): the reply's session is not the conversation's any more, so the
 	// next question starts a new one, with the model the picker now shows and the whole context.
 	if (reply && chatSessionEpoch() === chatEpoch) {
@@ -674,6 +683,7 @@ async function runAskAbout(
 			setSentTick((n) => n + 1);
 		}
 	}
+	return true;
 }
 
 export async function askAbout(
@@ -681,15 +691,15 @@ export async function askAbout(
 	includeSelection: boolean,
 	includeWork = false,
 	extra?: { ticket?: string; workOptions?: WorkTextOptions },
-) {
+): Promise<boolean> {
 	if (snapshot(agent).busy || preparingLock) {
 		notify("The agent is still working on the last request.");
-		return;
+		return false;
 	}
 	preparingLock = true;
 	setPreparing(true);
 	try {
-		await runAskAbout(question, includeSelection, includeWork, extra);
+		return await runAskAbout(question, includeSelection, includeWork, extra);
 	} finally {
 		preparingLock = false;
 		setPreparing(false);
@@ -800,7 +810,7 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 	if (isDiffBlock && chosenBlock) {
 		const patched = applySimpleUnifiedDiff(original, chosenBlock.code, targetPath);
 		if (patched !== null) {
-			proposed = patched.endsWith("\n") || !original.endsWith("\n") ? patched : `${patched}${eol}`;
+			proposed = patched;
 		} else {
 			blocked =
 				"This unified diff patch could not be cleanly applied to the target file (mismatched target, multi-file diff, or invalid hunk). Accepting is blocked so raw diff syntax cannot overwrite the file.";
@@ -1282,6 +1292,7 @@ export function AgentPanel() {
 	const replyLinkIndex = createMemo(() => buildReplyLinkIndex(docs(), state.workspace?.root), {
 		equals: (a, b) => a.fingerprint === b.fingerprint,
 	});
+	setActiveReplyIndex(untrack(replyLinkIndex));
 	createEffect(
 		() => replyLinkIndex(),
 		(idx) => {
@@ -1297,6 +1308,10 @@ export function AgentPanel() {
 			let cancelled = false;
 			let awaitingConfirm = false;
 			void (async () => {
+				if ((snapshot(state).workspace?.root ?? "") !== handed.originRoot) {
+					setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
+					return;
+				}
 				const existing = untrack(draft).trim();
 				if (existing && existing !== handed.text.trim()) {
 					const REPLACE = "Replace draft";
@@ -1304,15 +1319,19 @@ export function AgentPanel() {
 					const picked = await choose("Replace your current Agent draft?", [REPLACE]);
 					awaitingConfirm = false;
 					if (cancelled) return;
-					if (picked !== REPLACE) {
+					if (picked !== REPLACE || (snapshot(state).workspace?.root ?? "") !== handed.originRoot) {
 						setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
 						return;
 					}
 				}
-				if (cancelled) return;
+				if (cancelled || (snapshot(state).workspace?.root ?? "") !== handed.originRoot) {
+					setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
+					return;
+				}
 				setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
 				ensureAgentWorkspace();
 				const root = snapshot(state).workspace?.root ?? "";
+				if (root !== handed.originRoot) return;
 				const nextFiles: { path: string; rel: string }[] = [];
 				if (root && handed.attachFiles?.length) {
 					const seen = new Set<string>();
@@ -1472,7 +1491,7 @@ export function AgentPanel() {
 				gitVer: gitVersion(),
 				gitStatusSnapshot: gitSt,
 				docsSnapshot: allDocs,
-				docsSig: `${allDocs.length}:${allDocs.map((d) => `${d.path}|${d.exists ? 1 : 0}|${d.status ?? ""}|${d.rows ?? ""}`).join("\n")}`,
+				docsSig: `${allDocs.length}:${allDocs.map((d) => `${d.path}|${d.exists ? 1 : 0}|${d.title ?? ""}|${d.summary ?? ""}|${d.status ?? ""}|${d.ticket ?? ""}|${(d.tickets ?? []).join(",")}|${d.specs?.length ?? 0}|${d.plans?.length ?? 0}|${d.ticketFileCount ?? 0}|${d.rows ?? ""}`).join("\n")}`,
 				curPath,
 				activeDocSnapshot: curDoc,
 				files,
@@ -1506,6 +1525,7 @@ export function AgentPanel() {
 						a.gitVer === b.gitVer &&
 						a.docsSig === b.docsSig &&
 						a.curPath === b.curPath &&
+						a.activeDocSnapshot === b.activeDocSnapshot &&
 						a.filesKey === b.filesKey &&
 						a.customAgentKey === b.customAgentKey &&
 						a.skillsKey === b.skillsKey &&
@@ -1680,20 +1700,26 @@ export function AgentPanel() {
 		if (result.send === null) return;
 		toEnd();
 		ensureAgentWorkspace();
+		const sendRoot = snapshot(state).workspace?.root ?? "";
 		const ctx = snapshot(agentCtx);
 		const targetTicket = ctx.pickedTicket === null ? resolvedAutoTicketNow() : ctx.pickedTicket;
 		const sendWork = Boolean(targetTicket) && (ctx.pickedTicket !== null || untrack(withWork));
-		void safely("The question was not sent", () =>
-			askAbout(result.send!, untrack(withSelection), sendWork, {
-				ticket: targetTicket,
-				workOptions: {
-					includeSchema: ctx.withSchema,
-					includeRegistries: ctx.withRegistries,
-					includeState: ctx.withState,
-					ticketFiles: ctx.attachedFiles,
-				},
-			}),
-		);
+		void (async () => {
+			const sent = await safely("The question was not sent", () =>
+				askAbout(result.send!, untrack(withSelection), sendWork, {
+					ticket: targetTicket,
+					workOptions: {
+						includeSchema: ctx.withSchema,
+						includeRegistries: ctx.withRegistries,
+						includeState: ctx.withState,
+						ticketFiles: ctx.attachedFiles,
+					},
+				}),
+			);
+			if (!sent && !untrack(draft).trim() && (snapshot(state).workspace?.root ?? "") === sendRoot) {
+				setDraft(result.send!);
+			}
+		})();
 	};
 	const pickModel = async (select: HTMLSelectElement) => {
 		const saved = await safely("The model was not changed", () => chooseModel(select.value));
@@ -1710,10 +1736,12 @@ export function AgentPanel() {
 	};
 	const clearConversation = async () => {
 		if (isBusy()) return;
+		const expectedRoot = snapshot(state).workspace?.root ?? "";
 		if (agent.entries.length > 0) {
 			const CLEAR = "Clear conversation";
 			if ((await choose("Clear the current conversation view?", [CLEAR], { danger: CLEAR })) !== CLEAR) return;
 		}
+		if ((snapshot(state).workspace?.root ?? "") !== expectedRoot || isBusy()) return;
 		sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
 		setSentTick((n) => n + 1);
 		clearEntries();
@@ -1728,6 +1756,8 @@ export function AgentPanel() {
 	};
 	const openThreadHistory = async () => {
 		if (isBusy()) return notify("Wait for the current reply to finish before switching conversations.");
+		const expectedRoot = snapshot(state).workspace?.root ?? "";
+		const stillValid = () => (snapshot(state).workspace?.root ?? "") === expectedRoot && !isBusy();
 		const threads = agent.threads;
 		if (!threads.length) return notify("No saved conversations for this workspace yet.");
 		const activeThread = agent.activeThreadId ? threads.find((t) => t.id === agent.activeThreadId) : undefined;
@@ -1780,24 +1810,29 @@ export function AgentPanel() {
 				},
 			],
 		});
-		if (!picked) return;
+		if (!picked || !stillValid()) return;
 		if (picked === NEW_ID) {
 			newConversation();
 			return;
 		}
 		if (picked === TOGGLE_PIN && activeThread) {
 			const nextPinned = !activeThread.pinned;
-			await pinThread(activeThread.id, nextPinned);
-			notify(nextPinned ? "Pinned current conversation." : "Unpinned current conversation.");
+			const ok = await pinThread(activeThread.id, nextPinned);
+			if (ok && (snapshot(state).workspace?.root ?? "") === expectedRoot) {
+				notify(nextPinned ? "Pinned current conversation." : "Unpinned current conversation.");
+			}
 			return;
 		}
 		if (picked === DELETE_CURRENT && activeThread) {
 			const DELETE = "Delete conversation";
 			if ((await choose(`Delete "${activeThread.title}" from workspace history?`, [DELETE], { danger: DELETE })) !== DELETE) return;
-			sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
-			setSentTick((n) => n + 1);
-			await deleteThread(activeThread.id);
-			notify("Deleted conversation from workspace history.");
+			if (!stillValid()) return;
+			const ok = await deleteThread(activeThread.id);
+			if (ok && (snapshot(state).workspace?.root ?? "") === expectedRoot) {
+				sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
+				setSentTick((n) => n + 1);
+				notify("Deleted conversation from workspace history.");
+			}
 			return;
 		}
 		if (picked === CLEAR_ALL) {
@@ -1807,15 +1842,22 @@ export function AgentPanel() {
 				const action = await choose("Clear saved Agent conversation threads for this workspace?", [CLEAR_UNPINNED, CLEAR_EVERY], {
 					danger: CLEAR_EVERY,
 				});
-				if (action !== CLEAR_UNPINNED && action !== CLEAR_EVERY) return;
+				if ((action !== CLEAR_UNPINNED && action !== CLEAR_EVERY) || !stillValid()) return;
 				const keepPinned = action === CLEAR_UNPINNED;
-				sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
-				setSentTick((n) => n + 1);
+				const curAgent = snapshot(agent);
+				const activeIsPinned = Boolean(
+					curAgent.activeThreadId && curAgent.threads.find((t) => t.id === curAgent.activeThreadId)?.pinned,
+				);
+				if (!keepPinned || !activeIsPinned) {
+					sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
+					setSentTick((n) => n + 1);
+				}
 				clearSavedThreads(keepPinned);
 				notify(keepPinned ? "Cleared unpinned Agent history (pinned conversations kept)." : "Cleared all saved Agent history for this workspace.");
 			} else {
 				const CONFIRM = "Clear history";
 				if ((await choose("Clear all saved Agent conversation threads for this workspace?", [CONFIRM], { danger: CONFIRM })) !== CONFIRM) return;
+				if (!stillValid()) return;
 				sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
 				setSentTick((n) => n + 1);
 				clearSavedThreads(false);

@@ -2,7 +2,7 @@
 // the snippets the project keeps in its knowledge base (ADR 0012), inserted
 // as they are written. When a plan chart is open, Palette switches cleanly to
 // business-analyst process shapes and stage navigation (ADR 0027).
-import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { snippetAsText, TEMPLATES, type Template } from "../../shared/houseStyle";
 import { CALLOUT_PRESETS } from "../../shared/markdownEdit";
@@ -502,13 +502,17 @@ export function Palette() {
 		if (!picked) return;
 		setGraphTicketHighlight(picked === CLEAR ? null : picked);
 	};
-	const fixPlanDriftWithAgent = async (planPath: string, curPlan: Plan, planUri?: string) => {
+	const fixPlanDriftWithAgent = async (planPath: string, curPlan: Plan, planUri?: string, focusItems?: readonly ReturnType<typeof driftFor>["items"][number][], focusScripts?: readonly string[]) => {
+		const startRoot = snapshot(state).workspace?.root ?? "";
 		const drift = driftFor(planUri ?? "");
-		if (!drift.items.length) return notify("No drift between chart and code right now.");
-		const planRel = relativeTo(state.workspace?.root, planPath).replace(/\\/g, "/");
-		const opts = await planAgentHandoffOptions(planPath, curPlan);
+		const items = focusItems?.length ? focusItems : drift.items;
+		if (!items.length) return notify("No drift between chart and code right now.");
+		const planRel = relativeTo(startRoot, planPath).replace(/\\/g, "/");
+		const opts = await planAgentHandoffOptions(planPath, curPlan, focusScripts);
+		if (!opts || (snapshot(state).workspace?.root ?? "") !== startRoot) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
-		openAgentWithDraft(buildDriftAgentDraft(curPlan, drift.items, { planLabel: planRel }), opts);
+		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		openAgentWithDraft(buildDriftAgentDraft(curPlan, items, { planLabel: planRel }), opts);
 	};
 	const setPlanTab = (tab: "design" | "assistant") => {
 		setPlanTabSignal(tab);
@@ -1561,6 +1565,13 @@ export function Palette() {
 																	}
 																	notify(`Linked document "${item.ref}" was not found.`);
 																};
+																const stepDriftItems = () => {
+																	const curNode = node();
+																	const unitNames = new Set(plan.selectedLinks().map((u) => u.name.toLowerCase()));
+																	return driftFor(plan.planUri() ?? "").items.filter(
+																		(d) => d.node === curNode.id || unitNames.has(d.unit.toLowerCase()),
+																	);
+																};
 																return (
 																	<div class="plan-inspector">
 																		<section class="plan-prop-section plan-step-section" aria-label={heading()}>
@@ -1584,14 +1595,21 @@ export function Palette() {
 																						type="button"
 																						class="plan-sched-btn compact"
 																						title={
-																							codeState() === "yellow" && driftFor(plan.planUri() ?? "").items.length > 0
+																							codeState() === "yellow" && stepDriftItems().length > 0
 																								? "Reconcile drift for this step with Agent"
 																								: "Build or update code for this step with Agent"
 																						}
 																						onClick={() => {
 																							const cur = p();
-																							if (codeState() === "yellow" && cur && driftFor(plan.planUri() ?? "").items.length > 0) {
-																								void fixPlanDriftWithAgent(plan.path, cur, plan.planUri());
+																							const items = stepDriftItems();
+																							if (codeState() === "yellow" && cur && items.length > 0) {
+																								void fixPlanDriftWithAgent(
+																									plan.path,
+																									cur,
+																									plan.planUri(),
+																									items,
+																									plan.selectedLinks().map((u) => u.script),
+																								);
 																							} else {
 																								const curNode = node();
 																								plan.triggerScheduledBuild({
@@ -1602,9 +1620,9 @@ export function Palette() {
 																							}
 																						}}
 																					>
-																						<Icon name={codeState() === "yellow" && driftFor(plan.planUri() ?? "").items.length > 0 ? "warning" : "tools"} />
+																						<Icon name={codeState() === "yellow" && stepDriftItems().length > 0 ? "warning" : "tools"} />
 																						<span>
-																							{codeState() === "yellow" && driftFor(plan.planUri() ?? "").items.length > 0
+																							{codeState() === "yellow" && stepDriftItems().length > 0
 																								? "Fix drift with Agent"
 																								: codeState() === "grey"
 																									? "Implement with Agent"

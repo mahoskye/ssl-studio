@@ -653,11 +653,38 @@ export class CustomizationsStore {
 		return { path: primary, boundary: root };
 	}
 
+	/** Reads and validates an existing MCP config file, refusing to silently clobber malformed/oversized JSON. */
+	private readExistingMcpFile(path: string, boundary: string): { map: Record<string, McpServerConfig>; rootKey: "servers" | "mcpServers" } | null {
+		if (!existsSync(path)) return null;
+		const existingRaw = readTextSafe(path, boundary);
+		if (!existingRaw) {
+			throw new Error(`Refusing to overwrite ${basename(path)}: the existing file is unreadable, oversized, or outside the allowed folder.`);
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(existingRaw.text);
+		} catch (e: any) {
+			throw new Error(`Refusing to overwrite ${basename(path)}: invalid JSON (${String(e?.message ?? e)}). Fix the file before saving.`);
+		}
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			throw new Error(`Refusing to overwrite ${basename(path)}: expected a JSON object at the root.`);
+		}
+		const rec = parsed as Record<string, unknown>;
+		const rootKey: "servers" | "mcpServers" =
+			rec.mcpServers && typeof rec.mcpServers === "object" && !Array.isArray(rec.mcpServers) && !(rec.servers && typeof rec.servers === "object")
+				? "mcpServers"
+				: "servers";
+		return { map: parseMcpConfigJson(existingRaw.text), rootKey };
+	}
+
 	/** Saves (creates or updates) an MCP server definition in User or Workspace `mcp.json`. */
 	async saveMcpServer(scope: CustomizationScope, server: McpServerConfig): Promise<void> {
 		const id = server.id.trim();
 		if (!isValidMcpServerId(id)) {
 			throw new Error("MCP server ID must contain only letters, numbers, dots, hyphens, or underscores.");
+		}
+		if (server.transport !== "stdio" && server.transport !== "http" && server.transport !== "sse") {
+			throw new Error(`Invalid MCP transport "${String(server.transport)}": expected stdio, http, or sse.`);
 		}
 		if (server.transport === "stdio" && !server.command?.trim()) {
 			throw new Error("A stdio MCP server requires a command.");
@@ -686,8 +713,9 @@ export class CustomizationsStore {
 				: { path: this.userMcpPath(), boundary: this.userConfigDir() };
 		const access: FileAccess = scope === "user" ? "private" : "shared";
 		await mcpSerial.run(targetInfo.path, async () => {
-			const existingRaw = readTextSafe(targetInfo.path, targetInfo.boundary);
-			const map = existingRaw ? parseMcpConfigJson(existingRaw.text) : {};
+			const loaded = this.readExistingMcpFile(targetInfo.path, targetInfo.boundary);
+			const map = loaded?.map ?? {};
+			const rootKey = loaded?.rootKey ?? (basename(targetInfo.path) === ".mcp.json" ? "mcpServers" : "servers");
 			map[id] = {
 				id,
 				transport: server.transport,
@@ -709,12 +737,13 @@ export class CustomizationsStore {
 				const { id: _ignored, ...rest } = v;
 				serversObj[k] = rest;
 			}
-			await atomicWriteText(targetInfo.path, JSON.stringify({ servers: serversObj }, null, 2) + "\n", access);
+			await atomicWriteText(targetInfo.path, JSON.stringify({ [rootKey]: serversObj }, null, 2) + "\n", access);
 		});
 	}
 
 	/** Removes an MCP server from User or Workspace `mcp.json` (or `.mcp.json`). */
-	async deleteMcpServer(scope: CustomizationScope, id: string): Promise<boolean> {
+	async deleteMcpServer(scope: CustomizationScope, rawId: string): Promise<boolean> {
+		const id = typeof rawId === "string" ? rawId.trim() : "";
 		if (!isValidMcpServerId(id)) return false;
 		const root = this.getRoot();
 		if (scope === "workspace" && !root) return false;
@@ -724,9 +753,9 @@ export class CustomizationsStore {
 				: { path: this.userMcpPath(), boundary: this.userConfigDir() };
 		const access: FileAccess = scope === "user" ? "private" : "shared";
 		return mcpSerial.run(targetInfo.path, async () => {
-			const existingRaw = readTextSafe(targetInfo.path, targetInfo.boundary);
-			if (!existingRaw) return false;
-			const map = parseMcpConfigJson(existingRaw.text);
+			const loaded = this.readExistingMcpFile(targetInfo.path, targetInfo.boundary);
+			if (!loaded) return false;
+			const { map, rootKey } = loaded;
 			if (!(id in map)) return false;
 			delete map[id];
 			const serversObj: Record<string, unknown> = {};
@@ -734,7 +763,7 @@ export class CustomizationsStore {
 				const { id: _ignored, ...rest } = v;
 				serversObj[k] = rest;
 			}
-			await atomicWriteText(targetInfo.path, JSON.stringify({ servers: serversObj }, null, 2) + "\n", access);
+			await atomicWriteText(targetInfo.path, JSON.stringify({ [rootKey]: serversObj }, null, 2) + "\n", access);
 			return true;
 		});
 	}
