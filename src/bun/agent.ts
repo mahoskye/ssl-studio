@@ -10,6 +10,7 @@ import { randomBytes } from "node:crypto";
 import type { Subprocess } from "bun";
 import type { AgentModel, AgentReply, AgentStatus } from "../shared/protocol";
 import { mergeMcpIntoOpencodeConfig, type McpServerEntry } from "../shared/agentCustomizations";
+import { extractReplyParts, type AgentRuntime } from "./agentRuntime";
 import { compareVersions, OPENCODE_RANGE, opencodeCommand, verbatim } from "./tools";
 import { isLocalModelRef, LOCAL_PROVIDERS, parseModelRef } from "../shared/agentModels";
 
@@ -279,7 +280,7 @@ function extractNewMessages(afterMessages: any[], seenIds: ReadonlySet<string>, 
 	return isDesc ? [...unseen].reverse() : unseen;
 }
 
-export class Agent {
+export class Agent implements AgentRuntime {
 	private proc?: Subprocess<"pipe", "pipe", "pipe">;
 	private dyingProcs = new Set<Subprocess<"pipe", "pipe", "pipe">>();
 	private base = "";
@@ -1046,6 +1047,7 @@ export class Agent {
 			}
 
 			const assistant = newMessages.filter((m) => m?.type === "assistant");
+			const parts = extractReplyParts(assistant);
 			const text = assistant
 				.flatMap((m) => (Array.isArray(m.content) ? m.content : []).filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text))
 				.join("\n");
@@ -1069,6 +1071,7 @@ export class Agent {
 				tokens,
 				cost,
 				error: error ? String(error.message ?? JSON.stringify(error)) : undefined,
+				...(!waiter.blocked && parts.length ? { parts } : {}),
 			};
 		} finally {
 			clearTimeout(turnTimer);

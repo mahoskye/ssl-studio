@@ -220,7 +220,7 @@ export function stopAssist(path: string) {
 export async function askAgent(path: string, stage: string, text: string, skills: string[], toolLimit?: number): Promise<string | null> {
 	if (stopped.has(path)) throw new Stopped();
 	update(path, { progress: `${stage}: waiting for ${currentModel() || "the agent"}…` });
-	const reply = await ask(text, { title: `${stage}: ${rel(path)}`, skills, show: `${stage}: ${rel(path)}`, toolLimit });
+	const reply = await ask(text, { title: `${stage}: ${rel(path)}`, skills, show: `${stage}: ${rel(path)}`, toolLimit, channel: "automation" });
 	if (!reply) {
 		if (stopped.has(path)) throw new Stopped();
 		return null;

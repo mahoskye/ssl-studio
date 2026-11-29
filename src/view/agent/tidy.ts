@@ -423,7 +423,13 @@ export async function runStep(index: number) {
 			// Only attach governing ticket context on Step 0 (Context) using this script's actual linked ticket — never an unrelated active ticket!
 			const scriptTicket = index === 0 ? ticketForFile(docs(), path, pinnedRoot) : "";
 			const work = scriptTicket ? await workPrompt(scriptTicket, { specs: false }).catch(() => null) : null;
-			const reply = await ask(prompt(step, index, path, pinnedRoot, text, note, found, work?.text), { title: `Tidy ${step.title}: ${rel(path, pinnedRoot)}`, skills: [step.skill], show: `Tidy step ${index + 1}, ${step.title.toLowerCase()}: ${rel(path, pinnedRoot)}` });
+			const reply = await ask(prompt(step, index, path, pinnedRoot, text, note, found, work?.text), {
+				title: `Tidy ${step.title}: ${rel(path, pinnedRoot)}`,
+				skills: [step.skill],
+				show: `Tidy step ${index + 1}, ${step.title.toLowerCase()}: ${rel(path, pinnedRoot)}`,
+				toolLimit: 4,
+				channel: "automation",
+			});
 			if (mine !== generation || !stillSameWorkspace()) return;
 			if (!reply) return mark("failed", "The request did not go through: the conversation below says why.");
 			if (reply.outcome !== "succeeded") return mark("failed", reply.outcome === "interrupted" ? `Stopped before it finished${reply.error ? `: ${reply.error}` : "."}` : `The reply ${reply.outcome === "timeout" ? "timed out" : "failed"}${reply.error ? `: ${reply.error}` : "."}`);

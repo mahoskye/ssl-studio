@@ -18,6 +18,7 @@ import { Unsaved, unsavedNotKept } from "./unsaved";
 import { fileKey, WorkspaceFiles } from "./workspace";
 import { Git } from "./git";
 import { Agent } from "./agent";
+import { AgentThreadsStore } from "./agentThreads";
 import { formatDocument } from "./format";
 import { TerminalManager } from "./terminal";
 
@@ -92,6 +93,7 @@ export type Host = {
 export function createBackend(host: Host, initial?: string) {
 	let files: WorkspaceFiles | null = null;
 	let history: History | null = null;
+	let agentThreads: AgentThreadsStore | null = null;
 	let lsp: LspProcess | null = null;
 	let lspPath = "";
 	let lspRestartSeq = 0;
@@ -235,15 +237,18 @@ export function createBackend(host: Host, initial?: string) {
 		// Validate and construct BEFORE tearing down the active workspace so a bad path leaves it intact.
 		const nextFiles = new WorkspaceFiles(path);
 		const nextHistory = new History(nextFiles.root);
+		const nextAgentThreads = new AgentThreadsStore(nextFiles.root);
 		const seq = ++openSeq;
 
 		const prevFiles = files;
 		const prevHistory = history;
+		const prevAgentThreads = agentThreads;
 		const prevLsp = lsp;
 		const prevAsked = asked;
 		const folderChanged = Boolean(prevFiles && fileKey(prevFiles.root) !== fileKey(nextFiles.root));
 		files = nextFiles;
 		history = nextHistory;
+		agentThreads = nextAgentThreads;
 		wasOpen.add(fileKey(nextFiles.root));
 		lsp = null;
 		lspPath = "";
@@ -251,6 +256,7 @@ export function createBackend(host: Host, initial?: string) {
 		asked = null;
 		prevFiles?.close();
 		prevHistory?.close();
+		prevAgentThreads?.close();
 		prevLsp?.stop();
 		if (prevLsp || lspState.state !== "stopped") emitLspState({ state: "stopped" });
 		prevAsked?.git.dispose();
@@ -278,6 +284,7 @@ export function createBackend(host: Host, initial?: string) {
 			if (isStale()) {
 				nextFiles.close();
 				nextHistory.close();
+				nextAgentThreads.close();
 				return { root: nextFiles.root, name: basename(nextFiles.root) };
 			}
 			if (restartSeq === lspRestartSeq) {
@@ -285,6 +292,7 @@ export function createBackend(host: Host, initial?: string) {
 				if (isStale()) {
 					nextFiles.close();
 					nextHistory.close();
+					nextAgentThreads.close();
 					return { root: nextFiles.root, name: basename(nextFiles.root) };
 				}
 				if (restartSeq === lspRestartSeq) {
@@ -315,6 +323,7 @@ export function createBackend(host: Host, initial?: string) {
 			if (isStale()) {
 				nextFiles.close();
 				nextHistory.close();
+				nextAgentThreads.close();
 				startedLsp?.stop();
 				return { root: nextFiles.root, name: basename(nextFiles.root) };
 			}
@@ -323,6 +332,7 @@ export function createBackend(host: Host, initial?: string) {
 			if (isStale()) {
 				nextFiles.close();
 				nextHistory.close();
+				nextAgentThreads.close();
 				startedLsp?.stop();
 				throw e;
 			}
@@ -927,11 +937,21 @@ export function createBackend(host: Host, initial?: string) {
 		lspState: async () => lspState,
 		agent: async (method, args) => {
 			if (disposed) throw new Error("backend is disposed");
-			if (method !== "status" && method !== "interrupt" && method !== "stop") {
+			if (method !== "status" && method !== "interrupt" && method !== "stop" && method !== "closeSession") {
 				await syncAgentConfig();
 			}
 			return agent.call(method, args);
 		},
+		agentThreadsList: async () => agentThreads?.list() ?? [],
+		agentThreadLoad: async (id) => agentThreads?.load(id) ?? null,
+		agentThreadSave: async (thread) => {
+			if (disposed || !agentThreads) return;
+			await agentThreads.save(thread);
+		},
+		agentThreadPin: async (id, pinned) => (agentThreads ? agentThreads.setPinned(id, pinned) : false),
+		agentThreadDelete: async (id) => (agentThreads ? agentThreads.remove(id) : false),
+		agentThreadsClear: async (keepPinned = true) => (agentThreads ? agentThreads.clear(keepPinned) : 0),
+		agentThreadsImportLegacy: async (threads) => (agentThreads ? agentThreads.importLegacy(threads) : 0),
 		terminalProfiles: async () => terminals.profiles(),
 		terminalList: async () => terminals.list(),
 		terminalCreate: async (req) => {
@@ -1014,6 +1034,8 @@ export function createBackend(host: Host, initial?: string) {
 			files = null;
 			history?.close();
 			history = null;
+			agentThreads?.close();
+			agentThreads = null;
 			lsp?.stop();
 			lsp = null;
 			lspPath = "";

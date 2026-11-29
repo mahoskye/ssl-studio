@@ -1,6 +1,6 @@
 // The Agent panel's state: opencode's status, models, the conversation.
 import { createStore, snapshot } from "solid-js";
-import type { AgentModel, AgentReply, AgentStatus } from "../../shared/protocol";
+import type { AgentModel, AgentReply, AgentStatus, AgentThreadRecord, AgentThreadSummary } from "../../shared/protocol";
 import { backend, on } from "../backend";
 import { canonical, log, notify, saveSetting, state } from "../state";
 import { choose } from "../dialogs";
@@ -30,11 +30,17 @@ export type SavedThread = {
 	title: string;
 	updatedAt: number;
 	ticket?: string;
+	model?: string;
+	personaId?: string;
+	pinned?: boolean;
+	entryCount?: number;
 	entries: SavedThreadEntry[];
 };
 
 const MAX_THREADS = 5;
+const MAX_SQLITE_THREADS = 100;
 const MAX_THREAD_ENTRIES = 40;
+const MAX_SQLITE_ENTRIES = 500;
 export const MAX_SAVED_ENTRY_CHARS = 16_000;
 export const MAX_SAVED_THREADS_CHARS = 256_000;
 const TRUNC_SUFFIX = "\n… (truncated)";
@@ -43,6 +49,8 @@ const threadStorageKey = (canonRoot: string) => `agent.threads.v1:${canonRoot}`;
 let activeWorkspaceKey: string | null = null;
 /** Monotonic epoch incremented on workspace switches / conversation resets so late turn events never bleed across workspaces. */
 let turnEpoch = 0;
+/** Monotonic counter for async SQLite thread hydration so stale RPC replies never overwrite a newer workspace or thread. */
+let hydrateSeq = 0;
 
 function clipSavedText(text: string, limit: number): string {
 	if (text.length <= limit) return text;
@@ -248,6 +256,7 @@ type ActiveTurn = {
 	epoch: number;
 	workspaceKey: string | null;
 	sessionID: string | null;
+	channel: "chat" | "automation";
 	meta?: EntryMeta;
 	streamedEntryId: number | null;
 };
@@ -264,15 +273,91 @@ export function addEntry(entry: Omit<Entry, "id">) {
 	return id;
 }
 
-/** Persists the active thread (capped to 5 threads × 40 entries) to per-workspace localStorage only. */
+function summaryToSavedThread(summary: AgentThreadSummary, existing?: SavedThread): SavedThread {
+	return {
+		id: summary.id,
+		title: summary.title,
+		updatedAt: summary.updatedAt,
+		...(summary.ticket ? { ticket: summary.ticket } : {}),
+		...(summary.model ? { model: summary.model } : {}),
+		...(summary.personaId ? { personaId: summary.personaId } : {}),
+		...(summary.pinned ? { pinned: true } : {}),
+		entryCount: summary.entryCount,
+		entries: existing?.entries ?? [],
+	};
+}
+
+function recordToSavedThread(rec: AgentThreadRecord): SavedThread {
+	return {
+		id: rec.id,
+		title: rec.title,
+		updatedAt: rec.updatedAt,
+		...(rec.ticket ? { ticket: rec.ticket } : {}),
+		...(rec.model ? { model: rec.model } : {}),
+		...(rec.personaId ? { personaId: rec.personaId } : {}),
+		...(rec.pinned ? { pinned: true } : {}),
+		entryCount: rec.entries.length,
+		entries: rec.entries.map((e) => ({
+			role: e.role,
+			text: e.text,
+			...(e.meta ? { meta: e.meta } : {}),
+			...(e.turn ? { turn: { ...e.turn } } : {}),
+		})),
+	};
+}
+
+/** Hydrates threads from per-workspace SQLite (ADR 0052) and performs one-time migration of legacy localStorage entries. */
+async function hydrateWorkspaceThreads(canonRoot: string, seq: number, legacy: SavedThread[]) {
+	try {
+		if (legacy.length > 0) {
+			await backend.agentThreadsImportLegacy(legacy);
+			try {
+				localStorage.removeItem(threadStorageKey(canonRoot));
+			} catch {
+				// ignore storage removal errors
+			}
+		}
+		const summaries = await backend.agentThreadsList();
+		if (seq !== hydrateSeq || activeWorkspaceKey !== canonRoot) return;
+		if (!Array.isArray(summaries)) return;
+		const existingById = new Map(snapshot(agent).threads.map((t) => [t.id, t]));
+		const merged = summaries.map((s) => summaryToSavedThread(s, existingById.get(s.id)));
+		const cur = snapshot(agent);
+		// Only auto-restore the latest SQLite thread into the chat canvas if the user hasn't started typing/sending here.
+		if (!cur.busy && cur.entries.length === 0 && merged.length > 0) {
+			const loaded = await backend.agentThreadLoad(merged[0]!.id);
+			if (seq !== hydrateSeq || activeWorkspaceKey !== canonRoot) return;
+			if (loaded && loaded.entries.length > 0) {
+				const full = recordToSavedThread(loaded);
+				merged[0] = full;
+				const restored: Entry[] = full.entries.map((e) => ({ ...e, id: nextEntry++ }));
+				setAgent((s) => {
+					s.threads = merged;
+					s.activeThreadId = full.id;
+					s.entries = restored;
+					dropChatSession(s, false);
+				});
+				return;
+			}
+		}
+		setAgent((s) => {
+			s.threads = merged;
+		});
+	} catch {
+		// Backend disconnected (e.g., isolated unit test): localStorage fallback already loaded synchronously.
+	}
+}
+
+/** Persists the active thread to per-workspace SQLite (ADR 0052), falling back to localStorage when disconnected. */
 export function persistCurrentThread() {
 	if (!activeWorkspaceKey) return;
+	const rootKey = activeWorkspaceKey;
 	const cur = snapshot(agent);
 	const hasContent = cur.entries.some((e) => (e.role === "user" || e.role === "agent") && e.text.trim().length > 0);
 	if (!hasContent) return;
 	const cleanEntries: SavedThreadEntry[] = cur.entries
 		.filter((e) => e.text.trim().length > 0)
-		.slice(-MAX_THREAD_ENTRIES)
+		.slice(-MAX_SQLITE_ENTRIES)
 		.map(({ id: _id, streaming: _s, sessionID: _sid, ...rest }) => ({
 			role: rest.role,
 			text: rest.text,
@@ -281,21 +366,31 @@ export function persistCurrentThread() {
 		}));
 	if (!cleanEntries.length) return;
 	const id = cur.activeThreadId ?? `thr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+	const existing = cur.threads.find((t) => t.id === id);
 	const ticket = deriveThreadTicket(cur.entries);
+	const model = currentModel() || existing?.model;
 	const saved: SavedThread = {
 		id,
 		title: deriveThreadTitle(cur.entries),
 		updatedAt: Date.now(),
 		...(ticket ? { ticket } : {}),
+		...(model ? { model } : {}),
+		...(existing?.personaId ? { personaId: existing.personaId } : {}),
+		...(existing?.pinned ? { pinned: true } : {}),
+		entryCount: cleanEntries.length,
 		entries: cleanEntries,
 	};
 	const others = cur.threads.filter((t) => t.id !== id);
-	const next = [saved, ...others].slice(0, MAX_THREADS);
+	const next = [saved, ...others]
+		.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
+		.slice(0, MAX_SQLITE_THREADS);
 	setAgent((s) => {
 		s.activeThreadId = id;
 		s.threads = next;
 	});
-	writeSavedThreads(activeWorkspaceKey, next);
+	void backend.agentThreadSave(saved).catch(() => {
+		writeSavedThreads(rootKey, next);
+	});
 }
 
 /** Loads saved conversation threads for `canonRoot` on workspace open/switch (saving any outgoing thread first). */
@@ -308,6 +403,7 @@ export function syncWorkspaceThreads(canonRoot: string | null) {
 	}
 	persistCurrentThread();
 	turnEpoch++;
+	const seq = ++hydrateSeq;
 	streaming.clear();
 	activeWorkspaceKey = canonRoot;
 	if (!canonRoot) {
@@ -343,6 +439,7 @@ export function syncWorkspaceThreads(canonRoot: string | null) {
 			dropChatSession(s, false);
 		});
 	}
+	void hydrateWorkspaceThreads(canonRoot, seq, loaded);
 }
 
 /** Switches the conversation view to a previously saved thread from this workspace's History. */
@@ -352,12 +449,63 @@ export function switchThread(threadId: string) {
 	const target = snapshot(agent).threads.find((t) => t.id === threadId);
 	if (!target) return;
 	turnEpoch++;
+	const seq = ++hydrateSeq;
+	const rootKey = activeWorkspaceKey;
 	streaming.clear();
-	const restored: Entry[] = target.entries.map((e) => ({ ...e, id: nextEntry++ }));
+	if (target.entries.length > 0) {
+		const restored: Entry[] = target.entries.map((e) => ({ ...e, id: nextEntry++ }));
+		setAgent((s) => {
+			s.entries = restored;
+			s.activeThreadId = target.id;
+			dropChatSession(s);
+		});
+		return;
+	}
 	setAgent((s) => {
-		s.entries = restored;
+		s.entries = [];
 		s.activeThreadId = target.id;
 		dropChatSession(s);
+	});
+	void backend
+		.agentThreadLoad(target.id)
+		.then((rec) => {
+			if (!rec || seq !== hydrateSeq || activeWorkspaceKey !== rootKey) return;
+			const full = recordToSavedThread(rec);
+			const restored: Entry[] = full.entries.map((e) => ({ ...e, id: nextEntry++ }));
+			setAgent((s) => {
+				s.threads = s.threads.map((t) => (t.id === full.id ? full : t));
+				if (s.activeThreadId === full.id) {
+					s.entries = restored;
+					dropChatSession(s, false);
+				}
+			});
+		})
+		.catch(() => {});
+}
+
+/** Pins or unpins a saved thread (pinned threads are exempt from automatic pruning and default clear). */
+export async function pinThread(threadId: string, pinned: boolean) {
+	const ok = await backend.agentThreadPin(threadId, pinned).catch(() => true);
+	if (!ok) return;
+	setAgent((s) => {
+		s.threads = s.threads
+			.map((t) => (t.id === threadId ? { ...t, pinned: pinned || undefined } : t))
+			.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt);
+	});
+}
+
+/** Deletes a single saved thread from SQLite and local state. */
+export async function deleteThread(threadId: string) {
+	if (snapshot(agent).busy) return;
+	await backend.agentThreadDelete(threadId).catch(() => {});
+	const next = snapshot(agent).threads.filter((t) => t.id !== threadId);
+	setAgent((s) => {
+		s.threads = next;
+		if (s.activeThreadId === threadId) {
+			s.activeThreadId = null;
+			s.entries = [];
+			dropChatSession(s);
+		}
 	});
 }
 
@@ -366,6 +514,7 @@ export function startNewThread(noteText?: string) {
 	if (snapshot(agent).busy) return;
 	persistCurrentThread();
 	turnEpoch++;
+	hydrateSeq++;
 	streaming.clear();
 	const entries: Entry[] = noteText ? [{ id: nextEntry++, role: "note", text: noteText }] : [];
 	setAgent((s) => {
@@ -375,10 +524,11 @@ export function startNewThread(noteText?: string) {
 	});
 }
 
-/** Removes all saved threads for the current workspace from localStorage. */
-export function clearSavedThreads() {
+/** Removes saved threads for the current workspace from SQLite and legacy localStorage. */
+export function clearSavedThreads(keepPinned = false) {
 	if (snapshot(agent).busy) return;
 	turnEpoch++;
+	hydrateSeq++;
 	streaming.clear();
 	if (activeWorkspaceKey) {
 		try {
@@ -387,11 +537,14 @@ export function clearSavedThreads() {
 			// ignore
 		}
 	}
+	void backend.agentThreadsClear(keepPinned).catch(() => {});
 	setAgent((s) => {
-		s.threads = [];
-		s.activeThreadId = null;
-		s.entries = [];
-		dropChatSession(s);
+		s.threads = keepPinned ? s.threads.filter((t) => t.pinned) : [];
+		if (!keepPinned || !s.threads.some((t) => t.id === s.activeThreadId)) {
+			s.activeThreadId = null;
+			s.entries = [];
+			dropChatSession(s);
+		}
 	});
 }
 
@@ -441,6 +594,13 @@ on("agent", ({ type, data }) => {
 	}
 	// Drop late deltas/events belonging to a previous session once the active turn is bound to a sessionID.
 	if (eventSid && activeTurn?.sessionID && eventSid !== activeTurn.sessionID) return;
+	// Automated workflow turns (Tidy, Plan stages) stay isolated from the user's interactive Agent Chat thread.
+	if (activeTurn?.channel === "automation") {
+		if (type === "guard") {
+			log(`Stopped automated turn: the agent reached for ${d?.tool}, which opencode runs without asking permission.`, "agent", "error");
+		}
+		return;
+	}
 	if (type === "guard") {
 		if (eventSid) finishStreaming(eventSid);
 		addEntry({ role: "note", text: `Stopped the turn: the agent reached for ${d?.tool}, which opencode runs without asking permission.`, sessionID: d?.sessionID });
@@ -584,52 +744,83 @@ export async function chooseModel(ref: string): Promise<boolean> {
 	return true;
 }
 
-/** One prompt; streams into the conversation; returns the reply. */
-export async function ask(text: string, options: { title?: string; skills?: string[]; show?: string; keep?: boolean; sessionID?: string; toolLimit?: number; turn?: EntryMeta } = {}): Promise<AgentReply | null> {
+/** One prompt; streams into the conversation (unless `channel: "automation"`); returns the reply. */
+export async function ask(
+	text: string,
+	options: {
+		title?: string;
+		skills?: string[];
+		show?: string;
+		keep?: boolean;
+		sessionID?: string;
+		toolLimit?: number;
+		turn?: EntryMeta;
+		channel?: "chat" | "automation";
+	} = {},
+): Promise<AgentReply | null> {
 	if (snapshot(agent).busy) {
 		notify("The agent is still working on the last request.");
 		return null;
 	}
+	const channel = options.channel ?? "chat";
 	const root = snapshot(state).workspace?.root;
 	if (activeWorkspaceKey === null && root) {
 		syncWorkspaceThreads(canonical(root));
 	}
 	const myWorkspace = activeWorkspaceKey;
 	const myEpoch = ++turnEpoch;
-	const turnState: ActiveTurn = { epoch: myEpoch, workspaceKey: myWorkspace, sessionID: options.sessionID ?? null, meta: options.turn, streamedEntryId: null };
+	const turnState: ActiveTurn = {
+		epoch: myEpoch,
+		workspaceKey: myWorkspace,
+		sessionID: options.sessionID ?? null,
+		channel,
+		meta: options.turn,
+		streamedEntryId: null,
+	};
 	const stillCurrent = () => turnEpoch === myEpoch && activeWorkspaceKey === myWorkspace;
 	setAgent((s) => {
 		s.busy = true;
 	});
 	activeTurn = turnState;
 	turns.begin(options.sessionID);
-	addEntry({ role: "user", text: options.show ?? text, ...(options.turn ? { turn: options.turn } : {}) });
+	if (channel === "chat") {
+		addEntry({ role: "user", text: options.show ?? text, ...(options.turn ? { turn: options.turn } : {}) });
+	}
 	try {
 		if (snapshot(agent).status.state !== "ready") await start();
 		if (!stillCurrent()) return null;
 		const statusNow = snapshot(agent).status;
 		if (statusNow.state !== "ready") {
 			const msg = statusNow.message || "opencode is not ready.";
-			addEntry({ role: "note", text: `failed: ${msg}` });
+			if (channel === "chat") addEntry({ role: "note", text: `failed: ${msg}` });
+			log(`agent turn failed: ${msg}`, "agent", "error");
 			return null;
 		}
 		const reply = (await backend.agent("ask", [{ text, title: options.title, skills: options.skills, keep: options.keep, sessionID: options.sessionID, toolLimit: options.toolLimit }])) as AgentReply;
 		if (!stillCurrent()) return null;
-		if (turnState.streamedEntryId === null && typeof reply.text === "string" && reply.text.length > 0) {
-			addEntry({ role: "agent", text: reply.text, sessionID: reply.sessionID, ...(options.turn ? { turn: options.turn } : {}) });
-		}
 		const cost = reply.cost ? `, cost ${reply.cost}` : "";
 		const outcome = reply.outcome === "interrupted" && turns.stopping ? "stopped by you" : reply.outcome;
-		addEntry({ role: "note", text: `${outcome} · ${reply.tokens?.input ?? 0} in / ${reply.tokens?.output ?? 0} out tokens${cost}${reply.error ? ` · ${reply.error}` : ""}` });
-		// A local model's context drops what does not fit without a word: the reply then answers a question it only half saw.
-		const cut = cutNote(looksCut(text.length, reply.tokens?.input ?? 0), Boolean(options.sessionID));
-		if (cut) addEntry({ role: "note", text: cut });
+		if (channel === "chat") {
+			if (turnState.streamedEntryId === null && typeof reply.text === "string" && reply.text.length > 0) {
+				addEntry({ role: "agent", text: reply.text, sessionID: reply.sessionID, ...(options.turn ? { turn: options.turn } : {}) });
+			}
+			addEntry({ role: "note", text: `${outcome} · ${reply.tokens?.input ?? 0} in / ${reply.tokens?.output ?? 0} out tokens${cost}${reply.error ? ` · ${reply.error}` : ""}` });
+			// A local model's context drops what does not fit without a word: the reply then answers a question it only half saw.
+			const cut = cutNote(looksCut(text.length, reply.tokens?.input ?? 0), Boolean(options.sessionID));
+			if (cut) addEntry({ role: "note", text: cut });
+		} else {
+			log(
+				`${options.show ?? options.title ?? "Automated agent turn"}: ${outcome} · ${reply.tokens?.input ?? 0} in / ${reply.tokens?.output ?? 0} out tokens${cost}${reply.error ? ` · ${reply.error}` : ""}`,
+				"agent",
+				reply.outcome !== "succeeded" && outcome !== "stopped by you" ? "error" : "info",
+			);
+		}
 		// A turn that did not finish is kept in Output too: the conversation can be cleared, and the reason is what gets fixed.
-		if (reply.outcome !== "succeeded" && outcome !== "stopped by you") log(`agent turn ${reply.outcome}${reply.error ? `: ${reply.error}` : ""}`);
+		if (channel === "chat" && reply.outcome !== "succeeded" && outcome !== "stopped by you") log(`agent turn ${reply.outcome}${reply.error ? `: ${reply.error}` : ""}`);
 		return reply;
 	} catch (e) {
-		if (stillCurrent()) addEntry({ role: "note", text: `failed: ${errorText(e)}` });
-		log(`agent request failed: ${errorText(e)}`);
+		if (stillCurrent() && channel === "chat") addEntry({ role: "note", text: `failed: ${errorText(e)}` });
+		log(`agent request failed: ${errorText(e)}`, "agent", "error");
 		return null;
 	} finally {
 		turns.end();
@@ -651,7 +842,7 @@ export async function ask(text: string, options: { title?: string; skills?: stri
 			s.busy = false;
 			s.stopping = false;
 		});
-		if (stillCurrent()) persistCurrentThread();
+		if (stillCurrent() && channel === "chat") persistCurrentThread();
 	}
 }
 
