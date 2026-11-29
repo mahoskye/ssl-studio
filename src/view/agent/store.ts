@@ -132,6 +132,14 @@ export function writeSavedThreads(
 	maxTotalChars = MAX_SAVED_THREADS_CHARS,
 ) {
 	const key = threadStorageKey(canonRoot);
+	if (threads.length === 0) {
+		try {
+			storage.removeItem(key);
+		} catch {
+			// ignore
+		}
+		return;
+	}
 	const candidate = trimThreadsForStorage(threads, maxEntryChars, maxTotalChars).map((t) => ({
 		...t,
 		entries: [...t.entries],
@@ -223,9 +231,13 @@ export function sessionBreakDue(entries: readonly { role: Entry["role"]; text: s
 }
 
 /** Ends the conversation's session: the next question starts a new one. What is on screen of the old one is marked off. */
-function dropChatSession(s: { chatSession: string | null; entries: Entry[] }) {
+function dropChatSession(s: { chatSession: string | null; entries: Entry[] }, closeRemote = true) {
+	const prevSession = s.chatSession;
 	s.chatSession = null;
 	chatEpoch++;
+	if (closeRemote && prevSession) {
+		void backend.agent("closeSession", [prevSession]).catch(() => {});
+	}
 	if (sessionBreakDue(s.entries)) s.entries = [...s.entries, { id: nextEntry++, role: "note", text: SESSION_BREAK }];
 }
 
@@ -235,6 +247,7 @@ const streaming = new Map<string, number>();
 type ActiveTurn = {
 	epoch: number;
 	workspaceKey: string | null;
+	sessionID: string | null;
 	meta?: EntryMeta;
 	streamedEntryId: number | null;
 };
@@ -288,16 +301,23 @@ export function persistCurrentThread() {
 /** Loads saved conversation threads for `canonRoot` on workspace open/switch (saving any outgoing thread first). */
 export function syncWorkspaceThreads(canonRoot: string | null) {
 	if (canonRoot === activeWorkspaceKey) return;
+	if (snapshot(agent).busy || turns.busy) {
+		void turns.stop().catch(() => {});
+		turns.end();
+		activeTurn = null;
+	}
 	persistCurrentThread();
 	turnEpoch++;
 	streaming.clear();
 	activeWorkspaceKey = canonRoot;
 	if (!canonRoot) {
 		setAgent((s) => {
+			s.busy = false;
+			s.stopping = false;
 			s.threads = [];
 			s.activeThreadId = null;
 			s.entries = [];
-			dropChatSession(s);
+			dropChatSession(s, false);
 		});
 		return;
 	}
@@ -306,17 +326,21 @@ export function syncWorkspaceThreads(canonRoot: string | null) {
 		const latest = loaded[0]!;
 		const restored: Entry[] = latest.entries.map((e) => ({ ...e, id: nextEntry++ }));
 		setAgent((s) => {
+			s.busy = false;
+			s.stopping = false;
 			s.threads = loaded;
 			s.activeThreadId = latest.id;
 			s.entries = restored;
-			dropChatSession(s);
+			dropChatSession(s, false);
 		});
 	} else {
 		setAgent((s) => {
+			s.busy = false;
+			s.stopping = false;
 			s.threads = [];
 			s.activeThreadId = null;
 			s.entries = [];
-			dropChatSession(s);
+			dropChatSession(s, false);
 		});
 	}
 }
@@ -372,6 +396,7 @@ export function clearSavedThreads() {
 }
 
 export function clearEntries() {
+	if (snapshot(agent).busy) return;
 	turnEpoch++;
 	streaming.clear();
 	setAgent((s) => {
@@ -384,6 +409,17 @@ export function clearEntries() {
 /** For work nobody waits for: a failure is shown and written to Output, never dropped. */
 export const safely = <T>(what: string, work: () => T | Promise<T>, failed?: (message: string) => void) => attempt(what, work, { notify, log }, failed);
 
+const finishStreaming = (sid: string) => {
+	const id = streaming.get(sid);
+	if (id !== undefined) {
+		setAgent((s) => {
+			const hit = s.entries.find((e) => e.id === id);
+			if (hit) hit.streaming = false;
+		});
+		streaming.delete(sid);
+	}
+};
+
 on("agent", ({ type, data }) => {
 	const d = data as any;
 	turns.event(type, d);
@@ -391,18 +427,26 @@ on("agent", ({ type, data }) => {
 		const nextStatus = d as AgentStatus;
 		setAgent((s) => {
 			s.status = nextStatus;
-			if (nextStatus?.state === "off" || nextStatus?.state === "failed") dropChatSession(s);
+			if (nextStatus?.state === "off" || nextStatus?.state === "failed") dropChatSession(s, false);
 		});
 		return;
 	}
 	// Drop late streaming/tool events from an older turn epoch or another workspace.
 	const turnMatches = activeTurn !== null && activeTurn.epoch === turnEpoch && activeTurn.workspaceKey === activeWorkspaceKey;
 	if (!turnMatches) return;
+	const eventSid = typeof d?.sessionID === "string" && d.sessionID ? d.sessionID : "";
+	if (type === "session" && eventSid && activeTurn && !activeTurn.sessionID) {
+		activeTurn.sessionID = eventSid;
+		return;
+	}
+	// Drop late deltas/events belonging to a previous session once the active turn is bound to a sessionID.
+	if (eventSid && activeTurn?.sessionID && eventSid !== activeTurn.sessionID) return;
 	if (type === "guard") {
+		if (eventSid) finishStreaming(eventSid);
 		addEntry({ role: "note", text: `Stopped the turn: the agent reached for ${d?.tool}, which opencode runs without asking permission.`, sessionID: d?.sessionID });
 	} else if (type === "session.text.delta") {
 		if (typeof d?.delta !== "string" || !d.delta) return;
-		const sid = typeof d.sessionID === "string" ? d.sessionID : "";
+		const sid = eventSid;
 		let id = streaming.get(sid);
 		if (id === undefined) {
 			id = addEntry({ role: "agent", text: "", sessionID: sid || undefined, streaming: true, ...(activeTurn?.meta ? { turn: activeTurn.meta } : {}) });
@@ -414,17 +458,11 @@ on("agent", ({ type, data }) => {
 			if (hit) hit.text += d.delta;
 		});
 	} else if (type === "session.tool.called") {
+		// Close any pre-tool streaming bubble so post-tool text renders chronologically below the tool note.
+		finishStreaming(eventSid);
 		addEntry({ role: "note", text: `tool: ${d?.input?.code ? "execute (code)" : JSON.stringify(d?.input).slice(0, 120)}`, sessionID: d?.sessionID });
 	} else if (/^session\.execution\.(succeeded|failed|interrupted)$/.test(type)) {
-		const sid = typeof d?.sessionID === "string" ? d.sessionID : "";
-		const id = streaming.get(sid);
-		if (id !== undefined) {
-			setAgent((s) => {
-				const hit = s.entries.find((e) => e.id === id);
-				if (hit) hit.streaming = false;
-			});
-		}
-		streaming.delete(sid);
+		finishStreaming(eventSid);
 	}
 });
 
@@ -457,31 +495,43 @@ export async function resume() {
 	});
 }
 
+let startingPromise: Promise<void> | null = null;
+
 export async function start() {
-	try {
-		const status = (await backend.agent("start", [])) as AgentStatus;
-		if (status.state === "off" || status.state === "failed") {
+	if (startingPromise) return startingPromise;
+	startingPromise = (async () => {
+		try {
+			const status = (await backend.agent("start", [])) as AgentStatus;
+			if (status.state === "off" || status.state === "failed") {
+				setAgent((s) => {
+					s.status = status;
+					dropChatSession(s, false);
+				});
+				if (status.message) log(`opencode ${status.state}: ${status.message}`, "agent", status.state === "failed" ? "error" : "info");
+			} else if (status.state === "ready") {
+				const models = (await backend.agent("models", [])) as AgentModel[];
+				setAgent((s) => {
+					s.status = status;
+					s.models = models;
+				});
+				log(`opencode ready${status.version ? ` (${status.version})` : ""}: ${models.length} model${models.length === 1 ? "" : "s"} available.`, "agent", "info");
+			} else {
+				setAgent((s) => {
+					s.status = status;
+				});
+			}
+		} catch (e) {
+			// The panel shows the message under the status line; Output keeps it.
 			setAgent((s) => {
-				s.status = status;
-				dropChatSession(s);
+				s.status = { state: "failed", message: errorText(e) };
+				dropChatSession(s, false);
 			});
-			if (status.message) log(`opencode ${status.state}: ${status.message}`, "agent", status.state === "failed" ? "error" : "info");
-		} else {
-			const models = (await backend.agent("models", [])) as AgentModel[];
-			setAgent((s) => {
-				s.status = status;
-				s.models = models;
-			});
-			log(`opencode ready${status.version ? ` (${status.version})` : ""}: ${models.length} model${models.length === 1 ? "" : "s"} available.`, "agent", "info");
+			log(`opencode did not start: ${errorText(e)}`, "agent", "error");
+		} finally {
+			startingPromise = null;
 		}
-	} catch (e) {
-		// The panel shows the message under the status line; Output keeps it.
-		setAgent((s) => {
-			s.status = { state: "failed", message: errorText(e) };
-			dropChatSession(s);
-		});
-		log(`opencode did not start: ${errorText(e)}`, "agent", "error");
-	}
+	})();
+	return startingPromise;
 }
 
 /** Stops the opencode server (not one reply: that is `interrupt`). */
@@ -490,14 +540,16 @@ export async function stop() {
 		const status = (await backend.agent("stop", [])) as AgentStatus;
 		setAgent((s) => {
 			s.status = status;
-			dropChatSession(s);
+			dropChatSession(s, false);
 		});
 	});
 }
 
 export const currentModel = () => {
-	if (state.settings.agentModel) return state.settings.agentModel;
-	const local = agent.models.find((m) => m.local && m.tools);
+	const configured = snapshot(state).settings.agentModel;
+	if (configured) return configured;
+	const list = snapshot(agent).models;
+	const local = list.find((m) => m.local && m.tools) ?? list.find((m) => m.local);
 	return local ? `${local.providerID}/${local.id}` : "";
 };
 
@@ -544,7 +596,7 @@ export async function ask(text: string, options: { title?: string; skills?: stri
 	}
 	const myWorkspace = activeWorkspaceKey;
 	const myEpoch = ++turnEpoch;
-	const turnState: ActiveTurn = { epoch: myEpoch, workspaceKey: myWorkspace, meta: options.turn, streamedEntryId: null };
+	const turnState: ActiveTurn = { epoch: myEpoch, workspaceKey: myWorkspace, sessionID: options.sessionID ?? null, meta: options.turn, streamedEntryId: null };
 	const stillCurrent = () => turnEpoch === myEpoch && activeWorkspaceKey === myWorkspace;
 	setAgent((s) => {
 		s.busy = true;

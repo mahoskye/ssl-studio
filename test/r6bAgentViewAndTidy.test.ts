@@ -645,6 +645,18 @@ describe("R6B — store.ts localStorage budget & Agent/Tidy wiring invariants", 
 		expect(stored.length).toBeLessThanOrEqual(1200);
 		const parsed = JSON.parse(stored);
 		expect(parsed[0].id).toBe("t0");
+
+		// Empty thread list removes the storage key cleanly.
+		writeSavedThreads("/ws/demo", [], mockStorage);
+		expect(stored).toBe("");
+	});
+
+	test("Phase 2 store.ts lifecycle guards: busy clearEntries, workspace-switch interrupt/clear, tool chronology split, and sessionID delta check", () => {
+		const storeSrc = readSrc("../src/view/agent/store.ts");
+		expect(storeSrc).toContain("if (snapshot(agent).busy) return;\n\tturnEpoch++;");
+		expect(storeSrc).toContain("if (eventSid && activeTurn?.sessionID && eventSid !== activeTurn.sessionID) return;");
+		expect(storeSrc).toContain("finishStreaming(eventSid);\n\t\taddEntry({ role: \"note\", text: `tool:");
+		expect(storeSrc).toContain("void backend.agent(\"closeSession\", [prevSession]).catch(() => {});");
 	});
 
 	test("store.ts, Agent.tsx, markdown.ts, and tidy.ts keep all Round 6B lifecycle & safety guards wired", () => {

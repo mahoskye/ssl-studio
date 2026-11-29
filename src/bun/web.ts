@@ -301,10 +301,16 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 	 * that text, and its Stop stopped that turn too.
 	 */
 	const sessionOwner = new Map<string, ServerWebSocket<unknown>>();
+	const activeAgentSessions = new Set<string>();
 	const own = (sessionID: string, ws: ServerWebSocket<unknown>) => {
 		sessionOwner.delete(sessionID);
 		sessionOwner.set(sessionID, ws);
 		if (sessionOwner.size > MAX_SESSION_OWNERS) sessionOwner.delete(sessionOwner.keys().next().value!);
+	};
+	const forgetOwner = (ws: ServerWebSocket<unknown>) => {
+		for (const [sid, owner] of sessionOwner) {
+			if (owner === ws) sessionOwner.delete(sid);
+		}
 	};
 	/** An event as the tabs are sent it: to the one tab it belongs to, or, shared by all (the workspace, the servers' states), to every tab. */
 	const push = (event: keyof BackendEvents, payload: unknown, only?: ServerWebSocket<unknown>) => {
@@ -340,7 +346,10 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					const asker = agentEvent.type === "session" ? calling.getStore() : undefined;
 					if (sessionID && asker) own(sessionID, asker);
 					// opencode stopped: its sessions went with it.
-					if (agentEvent.type === "status" && /^(off|failed)$/.test(String((agentEvent.data as { state?: unknown } | null)?.state))) sessionOwner.clear();
+					if (agentEvent.type === "status" && /^(off|failed)$/.test(String((agentEvent.data as { state?: unknown } | null)?.state))) {
+						sessionOwner.clear();
+						activeAgentSessions.clear();
+					}
 					// A session nobody is known to have asked for is told to every tab, as all events were before.
 					return push(event, payload, sessionID ? sessionOwner.get(sessionID) : undefined);
 				}
@@ -410,6 +419,7 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 				sockets.get(ws)?.closed();
 				sockets.delete(ws);
 				lspRoutes.forget(ws);
+				forgetOwner(ws);
 				// Give a reloading browser tab a fresh LSP process so its new `initialize` handshake succeeds.
 				if (sockets.size === 0) void backend.api.lspRestart().catch(() => {});
 			},
@@ -442,15 +452,27 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					if (text === null) reply = { id: call.id };
 					else args = [text, ...args.slice(1)];
 				}
+				let trackedSession: string | null = null;
 				if (call.method === "agent" && args[0] === "ask") {
-					// A tab that asks on a kept session is the tab its events are for, also after a reload gave it a new connection.
+					// A tab that asks on an idle kept session becomes its owner (including after a reload).
+					// Never hijack ownership while another tab's turn is actively in flight on that session.
 					const sessionID = (args[1] as { sessionID?: unknown }[] | undefined)?.[0]?.sessionID;
-					if (typeof sessionID === "string" && sessionID) own(sessionID, ws);
+					if (typeof sessionID === "string" && sessionID && !activeAgentSessions.has(sessionID)) {
+						own(sessionID, ws);
+						activeAgentSessions.add(sessionID);
+						trackedSession = sessionID;
+					}
 				}
 				try {
 					reply ??= { id: call.id, result: await calling.run(ws, () => dispatch(backend.api, call.method, args)) };
+					if (call.method === "openFolder" && reply.result) {
+						sessionOwner.clear();
+						activeAgentSessions.clear();
+					}
 				} catch (e: any) {
 					reply = { id: call.id, error: String(e?.message ?? e) };
+				} finally {
+					if (trackedSession) activeAgentSessions.delete(trackedSession);
 				}
 				post(ws, JSON.stringify(reply));
 			},

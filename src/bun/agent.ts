@@ -84,6 +84,8 @@ type Waiter = {
 	failure?: string;
 	/** The session's messages as they were before the turn's prompt was sent: what is new after them is the turn's. */
 	before?: { seen: ReadonlySet<string>; count: number };
+	/** Aborts an in-flight POST /prompt immediately on turn timeout or workspace switch. */
+	abort?: AbortController;
 };
 
 /**
@@ -164,7 +166,7 @@ function isProcAlive(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined): bool
 	return Boolean(proc && proc.exitCode === null && proc.signalCode === null && !proc.killed);
 }
 
-function killQuietly(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined) {
+function killProcessTree(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined, command: readonly string[], force = false) {
 	if (!proc) return;
 	try {
 		proc.stdin.end();
@@ -172,25 +174,60 @@ function killQuietly(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined) {
 		// Already closed.
 	}
 	if (!isProcAlive(proc)) return;
+	if (force && process.platform === "win32" && command[0]?.toLowerCase() === "cmd.exe" && proc.pid) {
+		try {
+			Bun.spawnSync(["taskkill", "/T", "/F", "/PID", String(proc.pid)], { stdout: "ignore", stderr: "ignore" });
+			return;
+		} catch {
+			// Fall through to direct kill.
+		}
+	}
 	try {
-		proc.kill();
+		proc.kill(force && process.platform !== "win32" ? "SIGKILL" : undefined);
 	} catch {
 		// Already exited.
 	}
 }
 
-/** Continuously drains child stderr into a bounded tail buffer so the pipe never fills and deadlocks opencode. */
-function drainStderr(proc: Subprocess<"pipe", "pipe", "pipe">): { tail: () => string; done: Promise<void> } {
+function killQuietly(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined, command: readonly string[] = []) {
+	killProcessTree(proc, command, false);
+}
+
+/** Continuously drains child stderr into a bounded tail buffer and optional Output callback so the pipe never fills and deadlocks opencode. */
+function drainStderr(
+	proc: Subprocess<"pipe", "pipe", "pipe">,
+	onLine?: (line: string) => void,
+): { tail: () => string; done: Promise<void> } {
 	const decoder = new TextDecoder();
 	let buf = "";
+	let lineBuf = "";
+	const emitLines = (flush = false) => {
+		if (!onLine) return;
+		const lines = lineBuf.split(/\r?\n/);
+		lineBuf = flush ? "" : (lines.pop() ?? "");
+		for (const line of lines) {
+			if (line.trim()) onLine(line);
+		}
+	};
 	const done = (async () => {
 		try {
 			for await (const chunk of proc.stderr) {
-				buf += decoder.decode(chunk, { stream: true });
+				const text = decoder.decode(chunk, { stream: true });
+				buf += text;
 				if (buf.length > STDERR_TAIL_BYTES) buf = buf.slice(buf.length - STDERR_TAIL_BYTES);
+				if (onLine) {
+					lineBuf += text;
+					if (lineBuf.length > STDERR_TAIL_BYTES) lineBuf = lineBuf.slice(lineBuf.length - STDERR_TAIL_BYTES);
+					emitLines(false);
+				}
 			}
-			buf += decoder.decode();
+			const tail = decoder.decode();
+			buf += tail;
 			if (buf.length > STDERR_TAIL_BYTES) buf = buf.slice(buf.length - STDERR_TAIL_BYTES);
+			if (onLine) {
+				lineBuf += tail;
+				emitLines(true);
+			}
 		} catch {
 			// Stream closed or process killed.
 		}
@@ -199,48 +236,58 @@ function drainStderr(proc: Subprocess<"pipe", "pipe", "pipe">): { tail: () => st
 }
 
 /**
- * Extracts newly added messages from a post-turn `/message?limit=50&order=desc` response in chronological order,
+ * Extracts newly added messages from a post-turn `/message?limit=...&order=desc` response in chronological order,
  * avoiding the 200-message cliff on long sessions while remaining compatible with servers that omit message IDs.
  */
 function extractNewMessages(afterMessages: any[], seenIds: ReadonlySet<string>, beforeCount: number): any[] {
 	if (!afterMessages.length) return [];
+	const detectDesc = (list: any[]): boolean => {
+		const firstUser = list.findIndex((m) => m?.type === "user");
+		const firstAssistant = list.findIndex((m) => m?.type === "assistant");
+		const firstIdle = list.findIndex((m) => m?.type === "idle");
+		if (firstUser >= 0 && firstAssistant >= 0) return firstAssistant < firstUser;
+		if (firstIdle >= 0 && firstAssistant >= 0) return firstIdle < firstAssistant;
+		const t0 = Number(list[0]?.created ?? list[0]?.createdAt ?? list[0]?.time);
+		const tLast = Number(list.at(-1)?.created ?? list.at(-1)?.createdAt ?? list.at(-1)?.time);
+		if (Number.isFinite(t0) && Number.isFinite(tLast) && t0 !== tLast) return t0 > tLast;
+		return false;
+	};
 	const hasIds = afterMessages.some((m) => typeof m?.id === "string" && m.id.length > 0);
 	if (!hasIds) {
+		const isDesc = detectDesc(afterMessages);
+		const delta = Math.max(0, afterMessages.length - beforeCount);
+		if (isDesc) {
+			return (beforeCount > 0 && afterMessages.length >= beforeCount ? afterMessages.slice(0, delta) : afterMessages).slice().reverse();
+		}
 		return afterMessages.length >= beforeCount ? afterMessages.slice(beforeCount) : afterMessages;
 	}
-	const unseen = afterMessages.filter((m) => typeof m?.id === "string" && m.id.length > 0 && !seenIds.has(m.id));
-	if (unseen.length <= 1) return unseen;
 
 	let isDesc: boolean | null = null;
 	const firstSeenIdx = afterMessages.findIndex((m) => typeof m?.id === "string" && seenIds.has(m.id));
-	const firstUnseenIdx = afterMessages.findIndex((m) => typeof m?.id === "string" && !seenIds.has(m.id));
+	const firstUnseenIdx = afterMessages.findIndex((m) => typeof m?.id === "string" && m.id.length > 0 && !seenIds.has(m.id));
 	if (firstSeenIdx >= 0 && firstUnseenIdx >= 0) {
 		isDesc = firstUnseenIdx < firstSeenIdx;
 	}
-	if (isDesc === null) {
-		const firstUser = unseen.findIndex((m) => m?.type === "user");
-		const firstAssistant = unseen.findIndex((m) => m?.type === "assistant");
-		const firstIdle = unseen.findIndex((m) => m?.type === "idle");
-		if (firstUser >= 0 && firstAssistant >= 0) isDesc = firstAssistant < firstUser;
-		else if (firstIdle >= 0 && firstAssistant >= 0) isDesc = firstIdle < firstAssistant;
-	}
-	if (isDesc === null) {
-		const t0 = Number(unseen[0]?.created ?? unseen[0]?.createdAt ?? unseen[0]?.time);
-		const tLast = Number(unseen.at(-1)?.created ?? unseen.at(-1)?.createdAt ?? unseen.at(-1)?.time);
-		if (Number.isFinite(t0) && Number.isFinite(tLast) && t0 !== tLast) {
-			isDesc = t0 > tLast;
-		}
-	}
+	// Preserve unseen ID'd messages AND any ID-less messages (e.g. an ID-less `idle` summary) that fall on the unseen side.
+	const unseen = afterMessages.filter((m, idx) => {
+		if (typeof m?.id === "string" && m.id.length > 0) return !seenIds.has(m.id);
+		if (firstSeenIdx < 0) return true;
+		return isDesc === true ? idx < firstSeenIdx : idx > firstSeenIdx;
+	});
+	if (unseen.length <= 1) return unseen;
+	if (isDesc === null) isDesc = detectDesc(unseen);
 	return isDesc ? [...unseen].reverse() : unseen;
 }
 
 export class Agent {
 	private proc?: Subprocess<"pipe", "pipe", "pipe">;
+	private dyingProcs = new Set<Subprocess<"pipe", "pipe", "pipe">>();
 	private base = "";
 	private auth = "";
 	private status: AgentStatus = { state: "off" };
 	private starting?: Promise<void>;
 	private startEpoch = 0;
+	private skillsWarm = false;
 	private sessions = new Set<string>();
 	private sessionModels = new Map<string, string>();
 	private seenMessages = new Map<string, Set<string>>();
@@ -254,6 +301,7 @@ export class Agent {
 		readonly root: () => string | null,
 		/** For tests: the opencode command. */
 		private command = [...opencodeCommand(), "serve", "--stdio", "--port", "0"],
+		private onOutput?: (line: string) => void,
 	) {}
 
 	configure(options: AgentOptions) {
@@ -267,9 +315,12 @@ export class Agent {
 		if (changed && this.status.state !== "off") this.stop();
 	}
 
-	async workspaceChanged() {
-		// Resolve and clear all pending waiters BEFORE clearing sessions so in-flight turns never hang.
-		for (const waiter of this.waiters.values()) waiter.resolve("interrupted");
+	async workspaceChanged(restartPrivateServer = false) {
+		// Resolve, abort in-flight POST /prompt requests, and clear all pending waiters BEFORE clearing sessions.
+		for (const waiter of this.waiters.values()) {
+			waiter.abort?.abort();
+			waiter.resolve("interrupted");
+		}
 		this.waiters.clear();
 		const ids = [...this.sessions];
 		this.sessions.clear();
@@ -277,6 +328,10 @@ export class Agent {
 		this.seenMessages.clear();
 		for (const id of ids) {
 			void this.api("DELETE", `/api/session/${encodeURIComponent(id)}`).catch(() => {});
+		}
+		// When switching to a different folder, stop a private opencode child so the old workspace's cwd and MCP servers never leak.
+		if (restartPrivateServer && !this.options.serverUrl && this.status.state !== "off") {
+			this.stop();
 		}
 	}
 
@@ -297,10 +352,17 @@ export class Agent {
 				return this.status;
 			case "models":
 				return this.models();
-			case "skills":
-				return this.skills();
-			case "ask":
-				return this.ask(args[0] as AskInput);
+			case "skills": {
+				const wanted = Array.isArray(args[0]) ? args[0].filter((x): x is string => typeof x === "string") : [];
+				return this.skills(wanted);
+			}
+			case "ask": {
+				const input = args[0] as AskInput | undefined;
+				if (!input || typeof input !== "object" || typeof input.text !== "string") {
+					throw new Error("invalid agent ask payload");
+				}
+				return this.ask(input);
+			}
 			case "interrupt": {
 				const sessionID = args[0];
 				if (typeof sessionID !== "string" || !this.sessions.has(sessionID)) {
@@ -308,8 +370,29 @@ export class Agent {
 				}
 				return this.api("POST", `/api/session/${encodeURIComponent(sessionID)}/interrupt`);
 			}
+			case "closeSession": {
+				const sessionID = args[0];
+				if (typeof sessionID !== "string" || !this.sessions.has(sessionID)) return false;
+				this.closeSession(sessionID);
+				return true;
+			}
 			default:
 				throw new Error(`unknown agent call: ${method}`);
+		}
+	}
+
+	closeSession(sessionID: string): void {
+		const waiter = this.waiters.get(sessionID);
+		if (waiter) {
+			waiter.abort?.abort();
+			waiter.resolve("interrupted");
+			this.waiters.delete(sessionID);
+		}
+		this.sessions.delete(sessionID);
+		this.sessionModels.delete(sessionID);
+		this.seenMessages.delete(sessionID);
+		if (this.base) {
+			void this.api("DELETE", `/api/session/${encodeURIComponent(sessionID)}`).catch(() => {});
 		}
 	}
 
@@ -362,33 +445,58 @@ export class Agent {
 					throw new Error("opencode start cancelled.");
 				}
 				this.proc = proc;
-				const stderr = drainStderr(proc);
-				this.base = await firstUrl(proc, this.options.startupTimeoutMs ?? FIRST_URL_TIMEOUT_MS, reqAbort.signal, stderr);
+				const stderr = drainStderr(proc, this.onOutput);
+				const nextBase = await firstUrl(proc, this.options.startupTimeoutMs ?? FIRST_URL_TIMEOUT_MS, reqAbort.signal, stderr);
 				if (stale()) {
-					killQuietly(proc);
+					killQuietly(proc, this.command);
 					throw new Error("opencode start cancelled.");
 				}
+				this.base = nextBase;
 				this.auth = basicAuth(password);
 				proc.exited.then(() => {
 					if (this.proc === proc && epoch === this.startEpoch) {
 						this.proc = undefined;
+						this.events?.abort();
+						this.events = undefined;
+						this.reqAbort?.abort();
+						this.reqAbort = undefined;
+						for (const waiter of this.waiters.values()) {
+							waiter.abort?.abort();
+							waiter.failure = "opencode stopped unexpectedly before the turn ended.";
+							waiter.resolve("failed");
+						}
+						this.waiters.clear();
+						this.sessions.clear();
+						this.sessionModels.clear();
+						this.seenMessages.clear();
 						this.setStatus({ state: "failed", message: "opencode stopped." });
 					}
 				});
 			}
 			const info = await this.api("GET", "/api/info");
 			if (stale()) {
-				killQuietly(spawned);
+				killQuietly(spawned, this.command);
 				throw new Error("opencode start cancelled.");
 			}
 			const version: string = info?.data?.version ?? info?.version;
 			if (!version || !(compareVersions(version, OPENCODE_RANGE.min) >= 0) || !(compareVersions(version, OPENCODE_RANGE.below) < 0)) {
 				throw new Error(`opencode ${version ?? "(unknown version)"} is outside the supported range ${OPENCODE_RANGE.min} to below ${OPENCODE_RANGE.below}.`);
 			}
-			// Await initial SSE headers acceptance (with clean fallback on error or stall) before reporting ready.
-			await Promise.race([this.subscribe(0, epoch), Bun.sleep(SSE_READY_TIMEOUT_MS)]);
+			// Await initial SSE headers acceptance (with clean timer cleanup) before reporting ready.
+			let sseTimer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				await Promise.race([
+					this.subscribe(0, epoch),
+					new Promise<void>((resolve) => {
+						sseTimer = setTimeout(resolve, SSE_READY_TIMEOUT_MS);
+						sseTimer.unref?.();
+					}),
+				]);
+			} finally {
+				if (sseTimer !== undefined) clearTimeout(sseTimer);
+			}
 			if (stale()) {
-				killQuietly(spawned);
+				killQuietly(spawned, this.command);
 				throw new Error("opencode start cancelled.");
 			}
 			if (this.status.state === "starting") {
@@ -396,82 +504,92 @@ export class Agent {
 			}
 		} catch (e: any) {
 			if (stale()) {
-				if (spawned && this.proc !== spawned) killQuietly(spawned);
+				if (spawned && this.proc !== spawned) killQuietly(spawned, this.command);
 				throw e;
 			}
-			this.stop();
+			this.teardown(false);
 			this.setStatus({ state: "failed", message: String(e?.message ?? e) });
 			throw e;
 		}
 	}
 
-	stop() {
+	private teardown(emitOff: boolean) {
 		this.startEpoch++;
 		this.starting = undefined;
+		this.skillsWarm = false;
 		this.events?.abort();
 		this.events = undefined;
 		this.reqAbort?.abort();
 		this.reqAbort = undefined;
-		for (const waiter of this.waiters.values()) waiter.resolve("interrupted");
+		for (const waiter of this.waiters.values()) {
+			waiter.abort?.abort();
+			waiter.resolve("interrupted");
+		}
 		this.waiters.clear();
 		this.sessions.clear();
 		this.sessionModels.clear();
 		this.seenMessages.clear();
 		if (this.proc) {
-			// Closing stdin stops a `serve --stdio` server.
+			// Closing stdin stops a `serve --stdio` server; escalate cleanly if it ignores stdin close.
 			const proc = this.proc;
 			this.proc = undefined;
+			this.dyingProcs.add(proc);
 			try {
 				proc.stdin.end();
 			} catch {
 				// Already closed.
 			}
+			let forceTimer: ReturnType<typeof setTimeout> | undefined;
 			const timer = setTimeout(() => {
-				try {
-					proc.kill();
-				} catch {
-					// Already exited.
-				}
+				killProcessTree(proc, this.command, false);
+				forceTimer = setTimeout(() => killProcessTree(proc, this.command, true), 500);
+				forceTimer.unref?.();
 			}, 3000);
-			void proc.exited.finally(() => clearTimeout(timer));
+			timer.unref?.();
+			void proc.exited.finally(() => {
+				clearTimeout(timer);
+				if (forceTimer !== undefined) clearTimeout(forceTimer);
+				this.dyingProcs.delete(proc);
+			});
 		}
-		if (this.status.state !== "failed") this.setStatus({ state: "off" });
+		if (emitOff && this.status.state !== "failed") this.setStatus({ state: "off" });
+	}
+
+	stop() {
+		this.teardown(true);
 	}
 
 	dispose() {
-		const proc = this.proc;
-		this.proc = undefined;
-		this.stop();
-		if (!proc) return;
-		try {
-			proc.stdin.end();
-		} catch {
-			// Already closed.
+		const procs: Subprocess<"pipe", "pipe", "pipe">[] = [...this.dyingProcs];
+		if (this.proc) {
+			procs.push(this.proc);
+			this.proc = undefined;
 		}
-		if (!isProcAlive(proc)) return;
-		if (process.platform === "win32" && this.command[0]?.toLowerCase() === "cmd.exe" && proc.pid) {
-			try {
-				Bun.spawnSync(["taskkill", "/T", "/F", "/PID", String(proc.pid)], { stdout: "ignore", stderr: "ignore" });
-				return;
-			} catch {
-				// Fall through to direct kill.
-			}
-		}
-		try {
-			proc.kill();
-		} catch {
-			// Already exited.
+		this.teardown(true);
+		for (const proc of procs) {
+			killProcessTree(proc, this.command, true);
+			this.dyingProcs.delete(proc);
 		}
 	}
 
-	private async api(method: string, path: string, body?: unknown, timeoutMs = this.options.apiTimeoutMs ?? API_TIMEOUT_MS): Promise<any> {
+	private async api(
+		method: string,
+		path: string,
+		body?: unknown,
+		timeoutMs = this.options.apiTimeoutMs ?? API_TIMEOUT_MS,
+		extraSignal?: AbortSignal,
+	): Promise<any> {
 		const controller = new AbortController();
 		const parentSignal = this.reqAbort?.signal;
 		let timedOut = false;
-		const onParentAbort = () => controller.abort();
+		const onAbort = () => controller.abort();
 		if (parentSignal) {
 			if (parentSignal.aborted) controller.abort();
-			else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+			else parentSignal.addEventListener("abort", onAbort, { once: true });
+		}
+		if (extraSignal) {
+			if (extraSignal.aborted) controller.abort();
+			else extraSignal.addEventListener("abort", onAbort, { once: true });
 		}
 		const timer = setTimeout(() => {
 			timedOut = true;
@@ -495,7 +613,8 @@ export class Agent {
 			throw e;
 		} finally {
 			clearTimeout(timer);
-			if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+			if (parentSignal) parentSignal.removeEventListener("abort", onAbort);
+			if (extraSignal) extraSignal.removeEventListener("abort", onAbort);
 		}
 	}
 
@@ -524,34 +643,46 @@ export class Agent {
 					throw new Error(`opencode GET /api/event: ${response.status}`);
 				}
 				resolveReady();
+				const connectedAt = Date.now();
 				void this.catchUp(epoch);
 
 				const decoder = new TextDecoder();
 				let buffer = "";
-				const drainFrames = () => {
+				const processBlock = (block: string) => {
+					const dataLines: string[] = [];
+					for (const line of block.split(/\r?\n/)) {
+						if (/^data:/.test(line)) {
+							// WHATWG SSE strips at most one leading ASCII space after `data:`, preserving tabs.
+							dataLines.push(line.replace(/^data: ?/, ""));
+						}
+					}
+					if (!dataLines.length) return;
+					const payload = dataLines.join("\n");
+					try {
+						const parsed = JSON.parse(payload);
+						if (parsed && typeof parsed === "object" && typeof parsed.type === "string") {
+							// Only reset reconnect attempts after a meaningful session event or sustained stream lifetime (not immediate server.connected drop loops).
+							if (parsed.type !== "server.connected" || Date.now() - connectedAt >= 2_000) {
+								attempt = 0;
+							}
+							this.dispatch(parsed);
+						}
+					} catch {
+						// Ignore malformed SSE frame or dispatch failure without dropping the stream.
+					}
+				};
+				const drainFrames = (flush = false) => {
 					for (;;) {
 						const match = /\r?\n\r?\n/.exec(buffer);
 						if (!match) break;
 						const block = buffer.slice(0, match.index);
 						buffer = buffer.slice(match.index + match[0].length);
-						const dataLines: string[] = [];
-						for (const line of block.split(/\r?\n/)) {
-							if (/^data:/.test(line)) {
-								dataLines.push(line.replace(/^data:\s?/, ""));
-							}
-						}
-						if (!dataLines.length) continue;
-						const payload = dataLines.join("\n");
-						try {
-							const parsed = JSON.parse(payload);
-							if (parsed && typeof parsed === "object" && typeof parsed.type === "string") {
-								// Reset retries ONLY after receiving a valid SSE event frame.
-								attempt = 0;
-								this.dispatch(parsed);
-							}
-						} catch {
-							// Ignore malformed SSE frame or dispatch failure without dropping the stream.
-						}
+						processBlock(block);
+					}
+					if (flush && buffer.trim()) {
+						const tail = buffer;
+						buffer = "";
+						processBlock(tail);
 					}
 				};
 
@@ -560,10 +691,10 @@ export class Agent {
 					if (buffer.length > MAX_SSE_BUFFER_CHARS) {
 						throw new Error("opencode event stream buffer exceeded limit.");
 					}
-					drainFrames();
+					drainFrames(false);
 				}
 				buffer += decoder.decode();
-				drainFrames();
+				drainFrames(true);
 			} catch {
 				// Aborted, HTTP error, or dropped; resolved cleanly below.
 				resolveReady();
@@ -611,7 +742,18 @@ export class Agent {
 					.reverse()
 					.find((m) => m?.type === "idle");
 				const outcome = /^(succeeded|failed|interrupted)$/.exec(String(idle?.outcome))?.[1] as AgentReply["outcome"] | undefined;
-				if (!outcome) continue;
+				if (!outcome) {
+					// Cancel any pending form that arrived while the SSE stream was down so the turn does not hang for 15 min.
+					const forms = ((await this.api("GET", `/api/session/${encodeURIComponent(sessionID)}/form`).catch(() => null))?.data ?? []) as any[];
+					if (Array.isArray(forms)) {
+						for (const f of forms) {
+							if (typeof f?.id === "string" && f.id) {
+								void this.api("DELETE", `/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(f.id)}`).catch(() => {});
+							}
+						}
+					}
+					continue;
+				}
 				if (outcome === "failed") waiter.failure = failureText(idle);
 				waiter.resolve(outcome);
 				this.waiters.delete(sessionID);
@@ -699,6 +841,10 @@ export class Agent {
 	 */
 	async skills(wanted: string[] = []): Promise<{ id: string; name: string; description?: string }[]> {
 		await this.ensure();
+		if (this.skillsWarm && wanted.length === 0) {
+			const list = ((await this.api("GET", "/api/skill"))?.data ?? []) as any[];
+			return list.map((s) => ({ id: s.id, name: s.name ?? s.id, description: s.description }));
+		}
 		const end = Date.now() + SKILLS_WAIT_MS;
 		let last = -1;
 		let steadySince = Date.now();
@@ -709,9 +855,12 @@ export class Agent {
 				steadySince = Date.now();
 			}
 			const found = wanted.length > 0 && wanted.every((id) => list.some((s) => s.id === id));
-			// A list that has stopped growing will not get what it lacks.
-			const settled = list.length > 0 && Date.now() - steadySince >= SKILLS_STEADY_MS;
-			if (found || settled || Date.now() >= end) return list.map((s) => ({ id: s.id, name: s.name ?? s.id, description: s.description }));
+			// A list that has stopped growing will not get what it lacks (also settle empty lists after SKILLS_STEADY_MS).
+			const settled = Date.now() - steadySince >= SKILLS_STEADY_MS;
+			if (found || settled || Date.now() >= end) {
+				if (settled || found) this.skillsWarm = true;
+				return list.map((s) => ({ id: s.id, name: s.name ?? s.id, description: s.description }));
+			}
 			await Bun.sleep(100);
 		}
 	}
@@ -760,6 +909,7 @@ export class Agent {
 			if (missing.length) throw new Error(`opencode does not have the skill ${missing.join(", ")}. Install the style guide's skills on this machine (ssl-style-guide).`);
 		}
 		let sessionID = input.sessionID && this.sessions.has(input.sessionID) ? input.sessionID : "";
+		const createdNow = !sessionID;
 		if (sessionID && this.waiters.has(sessionID)) {
 			throw new Error("A request is already in progress on this session.");
 		}
@@ -797,6 +947,7 @@ export class Agent {
 		}
 
 		const encSession = encodeURIComponent(sessionID);
+		const turnAbort = new AbortController();
 		let resolveDone!: (outcome: AgentReply["outcome"]) => void;
 		let settled = false;
 		const waiter: Waiter = {
@@ -807,6 +958,7 @@ export class Agent {
 			},
 			tools: 0,
 			toolLimit: input.toolLimit,
+			abort: turnAbort,
 		};
 		const done = new Promise<AgentReply["outcome"]>((resolve) => {
 			resolveDone = resolve;
@@ -814,8 +966,9 @@ export class Agent {
 		this.waiters.set(sessionID, waiter);
 
 		let turnTimer: ReturnType<typeof setTimeout> | undefined;
+		let returnedReply = false;
 		try {
-			const beforeMessages = ((await this.api("GET", `/api/session/${encSession}/message?limit=50&order=desc`))?.data ?? []) as any[];
+			const beforeMessages = ((await this.api("GET", `/api/session/${encSession}/message?limit=50&order=desc`, undefined, undefined, turnAbort.signal))?.data ?? []) as any[];
 			let seenIds = this.seenMessages.get(sessionID);
 			if (!seenIds) {
 				seenIds = new Set<string>();
@@ -828,15 +981,26 @@ export class Agent {
 			// A copy: the session's own set grows with the turn's messages once it is over.
 			waiter.before = { seen: new Set(seenIds), count: beforeCount };
 
-			const turnTimeout = input.timeoutMs ?? TURN_TIMEOUT_MS;
-			turnTimer = setTimeout(() => waiter.resolve("timeout"), turnTimeout);
+			const turnTimeout =
+				typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+					? input.timeoutMs
+					: TURN_TIMEOUT_MS;
+			turnTimer = setTimeout(() => {
+				turnAbort.abort();
+				waiter.resolve("timeout");
+			}, turnTimeout);
 
-			await this.api(
-				"POST",
-				`/api/session/${encSession}/prompt`,
-				{ text: input.text, ...(input.skills?.length ? { skills: input.skills.map((id) => ({ id })) } : {}) },
-				Math.max(PROMPT_TIMEOUT_MS, turnTimeout),
-			);
+			try {
+				await this.api(
+					"POST",
+					`/api/session/${encSession}/prompt`,
+					{ text: input.text, ...(input.skills?.length ? { skills: input.skills.map((id) => ({ id })) } : {}) },
+					Math.min(Math.max(PROMPT_TIMEOUT_MS, turnTimeout), turnTimeout + 5_000),
+					turnAbort.signal,
+				);
+			} catch (err) {
+				if (!settled) throw err;
+			}
 
 			const outcome = await done;
 			clearTimeout(turnTimer);
@@ -846,18 +1010,28 @@ export class Agent {
 				await this.api("POST", `/api/session/${encSession}/interrupt`).catch(() => {});
 			}
 
+			const fetchAfterMessages = async (): Promise<any[]> => {
+				const first = ((await this.api("GET", `/api/session/${encSession}/message?limit=50&order=desc`))?.data ?? []) as any[];
+				// If a busy turn produced >=50 brand-new messages (none previously seen), widen once so earlier messages aren't dropped.
+				if (first.length >= 50 && seenIds.size > 0 && !first.some((m) => typeof m?.id === "string" && seenIds.has(m.id))) {
+					const wider = ((await this.api("GET", `/api/session/${encSession}/message?limit=200&order=desc`).catch(() => null))?.data ?? null) as any[] | null;
+					if (Array.isArray(wider) && wider.length > first.length) return wider;
+				}
+				return first;
+			};
+
 			let afterMessages: any[] = [];
-			if (outcome === "interrupted" || outcome === "failed") {
+			if (outcome === "interrupted" || outcome === "failed" || outcome === "timeout") {
 				if (this.sessions.has(sessionID)) {
 					try {
-						afterMessages = ((await this.api("GET", `/api/session/${encSession}/message?limit=50&order=desc`))?.data ?? []) as any[];
+						afterMessages = await fetchAfterMessages();
 					} catch {
 						// Server may have stopped or dropped the connection; never mask the real outcome/failure.
 						afterMessages = [];
 					}
 				}
 			} else {
-				afterMessages = ((await this.api("GET", `/api/session/${encSession}/message?limit=50&order=desc`))?.data ?? []) as any[];
+				afterMessages = await fetchAfterMessages();
 			}
 
 			const newMessages = extractNewMessages(afterMessages, seenIds, beforeCount);
@@ -881,10 +1055,13 @@ export class Agent {
 				? { message: `Stopped: the agent tried ${waiter.blocked}, which opencode runs without a permission check.` }
 				: waiter.overLimit
 					? { message: `Stopped: the agent kept calling tools (more than ${waiter.toolLimit}), which can only waste the turn here.` }
-					: (assistant.map((m) => m.error).find(Boolean) ??
-						// A turn can fail before the model says anything: the model is not there, or its provider does not answer.
-						(outcome === "failed" ? { message: waiter.failure ?? NO_REASON } : undefined));
+					: outcome === "timeout"
+						? { message: `The agent turn timed out after ${turnTimeout >= 1000 ? `${Math.round(turnTimeout / 1000)} s` : `${turnTimeout} ms`}.` }
+						: (assistant.map((m) => m.error).find(Boolean) ??
+							// A turn can fail before the model says anything: the model is not there, or its provider does not answer.
+							(outcome === "failed" ? { message: waiter.failure ?? NO_REASON } : undefined));
 
+			returnedReply = true;
 			return {
 				sessionID,
 				text: waiter.blocked ? "" : text,
@@ -898,7 +1075,8 @@ export class Agent {
 			if (this.waiters.get(sessionID) === waiter) {
 				this.waiters.delete(sessionID);
 			}
-			if (!input.keep) {
+			// Clean up non-kept sessions AND any freshly created `keep: true` session that threw before returning its ID to the caller.
+			if (!input.keep || (createdNow && !returnedReply)) {
 				this.sessions.delete(sessionID);
 				this.sessionModels.delete(sessionID);
 				this.seenMessages.delete(sessionID);

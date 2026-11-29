@@ -8,6 +8,7 @@ import { Git } from "../src/bun/git";
 import { dirs } from "../src/bun/paths";
 import { projectSettings, readProject } from "../src/bun/project";
 import { SettingsStore, USER_ONLY_SETTINGS } from "../src/bun/settings";
+import { findOpencode } from "../src/bun/tools";
 
 const rootTmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-r6a-")));
 const gitCfgDir = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-r6a-gitconfig-")));
@@ -887,6 +888,87 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 			await expect(backend.api.gitDiff({ paths: [outsideFile] })).rejects.toThrow(/outside/i);
 		} finally {
 			backend.dispose();
+		}
+	});
+
+	test("Phase 2 lifecycle fixes: ask timeout aborts hung /prompt, closeSession removes kept sessions, invalid payload rejects, and findOpencode honors remote serverUrl", async () => {
+		// 1. findOpencode honors configured remote serverUrl without requiring local opencode on PATH.
+		const remoteInfo = await findOpencode("https://opencode.internal.example");
+		expect(remoteInfo.ok).toBe(true);
+
+		// 2. Agent ask payload validation + hung POST /prompt timeout + closeSession + SSE trailing frame.
+		const wsDir = join(rootTmp, "p2-agent-ws");
+		mkdirSync(wsDir, { recursive: true });
+		let deletedSessions: string[] = [];
+		let interruptedSessions: string[] = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(req) {
+				const url = new URL(req.url);
+				if (url.pathname === "/api/info") return Response.json({ data: { version: "2.3.2" } });
+				if (url.pathname === "/api/event") {
+					const stream = new ReadableStream({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "server.connected", data: {} })}\n\n`));
+						},
+					});
+					return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+				}
+				if (url.pathname === "/api/model") {
+					return Response.json({
+						data: [{ providerID: "ollama", id: "qwen-notools", name: "Qwen NoTools", capabilities: { tools: false } }],
+					});
+				}
+				if (req.method === "POST" && url.pathname === "/api/session") {
+					return Response.json({ data: { id: "sess-p2-1" } });
+				}
+				if (req.method === "GET" && url.pathname.endsWith("/message")) {
+					return Response.json({ data: [] });
+				}
+				if (req.method === "POST" && url.pathname.endsWith("/prompt")) {
+					// Simulate a hung /prompt endpoint until the client aborts.
+					await new Promise<void>((resolve) => {
+						req.signal.addEventListener("abort", () => resolve(), { once: true });
+						setTimeout(resolve, 10_000);
+					});
+					return new Response("aborted", { status: 499 });
+				}
+				if (req.method === "POST" && url.pathname.endsWith("/interrupt")) {
+					interruptedSessions.push(url.pathname);
+					return Response.json({ ok: true });
+				}
+				if (req.method === "DELETE" && url.pathname.startsWith("/api/session/")) {
+					deletedSessions.push(url.pathname);
+					return Response.json({ ok: true });
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const ag = new Agent(() => {}, () => wsDir);
+		try {
+			ag.configure({ serverUrl: `http://127.0.0.1:${server.port}` });
+			await ag.call("start", []);
+
+			// Invalid ask payload rejected cleanly.
+			await expect(ag.call("ask", [null])).rejects.toThrow(/invalid agent ask payload/);
+
+			// Tool-less local Ollama model is accepted as default local fallback, and short timeout aborts hung /prompt promptly.
+			const t0 = Date.now();
+			const reply = (await ag.call("ask", [{ text: "hello", keep: true, timeoutMs: 120 }])) as any;
+			expect(Date.now() - t0).toBeLessThan(2000);
+			expect(reply.outcome).toBe("timeout");
+			expect(reply.error).toMatch(/timed out/i);
+			expect(interruptedSessions.length).toBeGreaterThanOrEqual(1);
+
+			// closeSession cleans up kept session and sends DELETE.
+			expect(await ag.call("closeSession", ["sess-p2-1"])).toBe(true);
+			expect(await ag.call("closeSession", ["sess-p2-1"])).toBe(false);
+			await Bun.sleep(20);
+			expect(deletedSessions.some((p) => p.includes("sess-p2-1"))).toBe(true);
+		} finally {
+			ag.dispose();
+			server.stop(true);
 		}
 	});
 

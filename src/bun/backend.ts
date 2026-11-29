@@ -112,7 +112,14 @@ export function createBackend(host: Host, initial?: string) {
 	const customizations = new CustomizationsStore(() => files?.root ?? null);
 	// SSL_STUDIO_OPENCODE replaces the opencode command (tests use test/fake-opencode.ts).
 	const command = parseOpencodeCommandEnv(process.env.SSL_STUDIO_OPENCODE);
-	const agent = new Agent((type, data) => host.emit("agent", { type, data }), () => files?.root ?? null, command);
+	const agent = new Agent(
+		(type, data) => host.emit("agent", { type, data }),
+		() => files?.root ?? null,
+		command,
+		(line) => {
+			if (!disposed) host.emit("output", { channel: "agent", text: line });
+		},
+	);
 	const syncAgentConfig = async () => {
 		if (disposed) return;
 		const { effective, user } = await settings.load();
@@ -213,7 +220,11 @@ export function createBackend(host: Host, initial?: string) {
 	async function loadInfo(): Promise<Info> {
 		const seq = ++infoSeq;
 		const { effective } = await settings.load();
-		const [lspStatus, opencode, systemDark] = await Promise.all([findLsp(effective.lspPath), findOpencode(), systemPrefersDark()]);
+		const [lspStatus, opencode, systemDark] = await Promise.all([
+			findLsp(effective.lspPath),
+			findOpencode(effective.agentServerUrl, command),
+			systemPrefersDark(),
+		]);
 		const next: Info = { systemDark, app: host.app, lsp: lspStatus, opencode, host: host.kind, selftest: Boolean(process.env.SSL_STUDIO_SELFTEST), selftestCycle: Boolean(process.env.SSL_STUDIO_SELFTEST_CYCLE), selftestClose: Boolean(process.env.SSL_STUDIO_SELFTEST_CLOSE) };
 		if (!disposed && seq === infoSeq) info = next;
 		return next;
@@ -230,6 +241,7 @@ export function createBackend(host: Host, initial?: string) {
 		const prevHistory = history;
 		const prevLsp = lsp;
 		const prevAsked = asked;
+		const folderChanged = Boolean(prevFiles && fileKey(prevFiles.root) !== fileKey(nextFiles.root));
 		files = nextFiles;
 		history = nextHistory;
 		wasOpen.add(fileKey(nextFiles.root));
@@ -242,7 +254,7 @@ export function createBackend(host: Host, initial?: string) {
 		prevLsp?.stop();
 		if (prevLsp || lspState.state !== "stopped") emitLspState({ state: "stopped" });
 		prevAsked?.git.dispose();
-		if (prevFiles && fileKey(prevFiles.root) !== fileKey(nextFiles.root)) {
+		if (folderChanged) {
 			terminals.disposeAll();
 		}
 
@@ -259,6 +271,9 @@ export function createBackend(host: Host, initial?: string) {
 		// folder that is full, or read-only) the view stayed on the old folder with the backend on the new one, every
 		// save "outside the workspace".
 		try {
+			// Immediately interrupt/clear old workspace sessions and tear down a private opencode child when switching folders
+			// so Workspace A's cwd and MCP servers never leak into Workspace B.
+			await agent.workspaceChanged(folderChanged).catch((e) => console.error(`The agent's sessions of the folder before were not ended: ${e?.message ?? e}`));
 			await recent(nextFiles.root).catch((e) => console.error(`The list of recent folders was not written: ${e?.message ?? e}`));
 			if (isStale()) {
 				nextFiles.close();
@@ -297,7 +312,6 @@ export function createBackend(host: Host, initial?: string) {
 					}
 				}
 			}
-			await agent.workspaceChanged().catch((e) => console.error(`The agent's sessions of the folder before were not ended: ${e?.message ?? e}`));
 			if (isStale()) {
 				nextFiles.close();
 				nextHistory.close();

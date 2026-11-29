@@ -171,9 +171,13 @@ export function opencodeCommand(args: string[] = []): string[] {
 	return existsSync(exe) ? [exe, ...args] : shimCommand(found, args);
 }
 
-export async function findOpencode(): Promise<ToolStatus> {
-	const out = await run(opencodeCommand(["--version"]));
-	const version = out && /(\d+\.\d+\.\d+)/.exec(out)?.[1];
+export async function findOpencode(serverUrl?: string, commandOverride?: string[]): Promise<ToolStatus> {
+	if (serverUrl?.trim()) {
+		return { ok: true, message: `Configured agent server: ${serverUrl.trim()}` };
+	}
+	const cmd = commandOverride?.length ? [...commandOverride, "--version"] : opencodeCommand(["--version"]);
+	const out = await run(cmd);
+	const version = out && /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(out)?.[1];
 	if (!version) return { ok: false, message: "opencode not found on PATH: the Agent panel is off." };
 	const inRange = compareVersions(version, OPENCODE_RANGE.min) >= 0 && compareVersions(version, OPENCODE_RANGE.below) < 0;
 	return {
