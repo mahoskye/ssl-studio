@@ -295,5 +295,24 @@ describe("Phase 4 — panel, tidy & rich handoff wiring invariants", () => {
 		// Reference panel supports keyboard Enter/Space on inline code links and settled Hero button keeps hover contrast.
 		expect(readSrc("src/view/panels/Reference.tsx")).toContain("onKeyDown={followReplyKeyDown}");
 		expect(readSrc("src/view/plan/planCanvas.css")).toContain(".pa-build-trigger.settled:disabled:hover");
+
+		// Round 2: extractFencedBlocks preserves real trailing blank diff context line so applySimpleUnifiedDiff succeeds.
+		const diffMd = ["```diff", "@@ -1,3 +1,3 @@", " line1", "-old", "+new", "", "```"].join("\n");
+		const extractedBlocks = extractFencedBlocks(diffMd);
+		expect(extractedBlocks).toHaveLength(1);
+		expect(applySimpleUnifiedDiff("line1\nold\n\n", extractedBlocks[0]!.code)).toBe("line1\nnew\n\n");
+
+		// Round 2 wiring invariants: Agent handoff workspace sync, disposed-model guard, PlanAssistant active running Hero state,
+		// separated hydrateSeq/threadLoadSeq, checked deleteThread, and serialized syncAgentConfig.
+		const agentSrc = readSrc("src/view/agent/Agent.tsx");
+		expect(agentSrc).toContain("export function openAgentWithDraft(text: string, opts?: AgentDraftOptions) {\n\tensureAgentWorkspace();");
+		expect(agentSrc).toContain("!doc.model.isDisposed()");
+		expect(paSrc).toContain("const isRunning = () => Boolean(a().running);");
+		expect(paSrc).toContain('"Building…"');
+		const storeSrc = readSrc("src/view/agent/store.ts");
+		expect(storeSrc).toContain("let threadLoadSeq = 0;");
+		expect(storeSrc).toContain("const ok = await backend.agentThreadDelete(threadId, rawRoot).catch(() => false);");
+		const backendSrc = readSrc("src/bun/backend.ts");
+		expect(backendSrc).toContain("let agentConfigChain: Promise<void> = Promise.resolve();");
 	});
 });

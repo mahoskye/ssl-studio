@@ -293,17 +293,25 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 	const sockets = new Map<ServerWebSocket<unknown>, ReturnType<typeof createOutbox>>();
 	const post = (ws: ServerWebSocket<unknown>, text: string) => sockets.get(ws)?.send(text);
 	const lspRoutes = createLspRoutes<ServerWebSocket<unknown>>();
-	/** The tab whose call is being answered, wherever in that call's work an event is sent from. */
-	const calling = new AsyncLocalStorage<ServerWebSocket<unknown>>();
+	type CallContext = { ws: ServerWebSocket<unknown>; token: symbol; sessionId: string | null };
+	/** The tab and turn token whose call is being answered, wherever in that call's work an event is sent from. */
+	const calling = new AsyncLocalStorage<CallContext>();
 	/**
 	 * The tab each agent session belongs to: the one whose call started it, or last asked on it. A turn's events
 	 * went to every tab, and a tab that was itself waiting on a turn took another tab's for its own: it showed
 	 * that text, and its Stop stopped that turn too.
 	 */
 	const sessionOwner = new Map<string, ServerWebSocket<unknown>>();
-	const activeAgentSessions = new Set<string>();
+	/** Active in-flight agent turns keyed by sessionID -> per-call token so a stale finally never clears another tab's lock. */
+	const activeAgentSessions = new Map<string, symbol>();
 	/** Sessions whose owning tab closed before the turn finished: drop late events instead of broadcasting them to other tabs. */
 	const orphanedSessions = new Set<string>();
+	const orphan = (sessionID: string) => {
+		sessionOwner.delete(sessionID);
+		orphanedSessions.delete(sessionID);
+		orphanedSessions.add(sessionID);
+		if (orphanedSessions.size > MAX_SESSION_OWNERS) orphanedSessions.delete(orphanedSessions.values().next().value!);
+	};
 	const own = (sessionID: string, ws: ServerWebSocket<unknown>) => {
 		orphanedSessions.delete(sessionID);
 		sessionOwner.delete(sessionID);
@@ -312,11 +320,7 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 	};
 	const forgetOwner = (ws: ServerWebSocket<unknown>) => {
 		for (const [sid, owner] of sessionOwner) {
-			if (owner === ws) {
-				sessionOwner.delete(sid);
-				orphanedSessions.add(sid);
-				if (orphanedSessions.size > MAX_SESSION_OWNERS) orphanedSessions.delete(orphanedSessions.values().next().value!);
-			}
+			if (owner === ws) orphan(sid);
 		}
 	};
 	/** An event as the tabs are sent it: to the one tab it belongs to, or, shared by all (the workspace, the servers' states), to every tab. */
@@ -350,10 +354,15 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					const agentEvent = payload as BackendEvents["agent"];
 					const sessionID = agentEventSession(agentEvent);
 					// A session is announced from inside the call that asked for it, so the tab of that call is its tab.
-					const asker = agentEvent.type === "session" ? calling.getStore() : undefined;
-					if (sessionID && asker) {
-						own(sessionID, asker);
-						activeAgentSessions.add(sessionID);
+					const ctx = agentEvent.type === "session" ? calling.getStore() : undefined;
+					if (sessionID && ctx) {
+						ctx.sessionId = sessionID;
+						if (sockets.has(ctx.ws)) {
+							own(sessionID, ctx.ws);
+							activeAgentSessions.set(sessionID, ctx.token);
+						} else {
+							orphan(sessionID);
+						}
 					}
 					if (sessionID && /^session\.execution\.(succeeded|failed|interrupted)$/.test(agentEvent.type)) {
 						activeAgentSessions.delete(sessionID);
@@ -468,6 +477,7 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					if (text === null) reply = { id: call.id };
 					else args = [text, ...args.slice(1)];
 				}
+				const callCtx: CallContext = { ws, token: Symbol("call"), sessionId: null };
 				let trackedSession: string | null = null;
 				if (call.method === "agent" && args[0] === "ask") {
 					// A tab that asks on an idle kept session becomes its owner (including after a reload).
@@ -475,7 +485,7 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					const sessionID = (args[1] as { sessionID?: unknown }[] | undefined)?.[0]?.sessionID;
 					if (typeof sessionID === "string" && sessionID && !activeAgentSessions.has(sessionID)) {
 						own(sessionID, ws);
-						activeAgentSessions.add(sessionID);
+						activeAgentSessions.set(sessionID, callCtx.token);
 						trackedSession = sessionID;
 					}
 				}
@@ -487,9 +497,9 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 						orphanedSessions.delete(closedSid);
 					}
 				}
-				const preOpenSessions = call.method === "openFolder" ? new Set([...sessionOwner.keys(), ...activeAgentSessions, ...orphanedSessions]) : null;
+				const preOpenSessions = call.method === "openFolder" ? new Set([...sessionOwner.keys(), ...activeAgentSessions.keys(), ...orphanedSessions]) : null;
 				try {
-					reply ??= { id: call.id, result: await calling.run(ws, () => dispatch(backend.api, call.method, args)) };
+					reply ??= { id: call.id, result: await calling.run(callCtx, () => dispatch(backend.api, call.method, args)) };
 					if (preOpenSessions && reply.result) {
 						for (const sid of preOpenSessions) {
 							sessionOwner.delete(sid);
@@ -500,10 +510,14 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 				} catch (e: any) {
 					reply = { id: call.id, error: String(e?.message ?? e) };
 				} finally {
-					if (trackedSession) activeAgentSessions.delete(trackedSession);
+					const releaseSession = (sid: string | null) => {
+						if (sid && activeAgentSessions.get(sid) === callCtx.token) activeAgentSessions.delete(sid);
+					};
+					releaseSession(trackedSession);
+					releaseSession(callCtx.sessionId);
 					if (call.method === "agent" && args[0] === "ask") {
 						const resSid = (reply?.result as { sessionID?: unknown } | undefined)?.sessionID;
-						if (typeof resSid === "string" && resSid) activeAgentSessions.delete(resSid);
+						if (typeof resSid === "string" && resSid) releaseSession(resSid);
 					}
 				}
 				post(ws, JSON.stringify(reply));

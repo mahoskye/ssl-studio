@@ -654,12 +654,16 @@ export class CustomizationsStore {
 	}
 
 	/** Reads and validates an existing MCP config file, refusing to silently clobber malformed/oversized JSON. */
-	private readExistingMcpFile(path: string, boundary: string): { map: Record<string, McpServerConfig>; rootKey: "servers" | "mcpServers" } | null {
+	private readExistingMcpFile(
+		path: string,
+		boundary: string,
+	): { map: Record<string, McpServerConfig>; rootKey: "servers" | "mcpServers"; rawObj: Record<string, unknown> } | null {
 		if (!existsSync(path)) return null;
 		const existingRaw = readTextSafe(path, boundary);
 		if (!existingRaw) {
 			throw new Error(`Refusing to overwrite ${basename(path)}: the existing file is unreadable, oversized, or outside the allowed folder.`);
 		}
+		if (!existingRaw.text.trim()) return null;
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(existingRaw.text);
@@ -670,11 +674,10 @@ export class CustomizationsStore {
 			throw new Error(`Refusing to overwrite ${basename(path)}: expected a JSON object at the root.`);
 		}
 		const rec = parsed as Record<string, unknown>;
-		const rootKey: "servers" | "mcpServers" =
-			rec.mcpServers && typeof rec.mcpServers === "object" && !Array.isArray(rec.mcpServers) && !(rec.servers && typeof rec.servers === "object")
-				? "mcpServers"
-				: "servers";
-		return { map: parseMcpConfigJson(existingRaw.text), rootKey };
+		const hasServersObj = Boolean(rec.servers && typeof rec.servers === "object" && !Array.isArray(rec.servers));
+		const hasMcpServersObj = Boolean(rec.mcpServers && typeof rec.mcpServers === "object" && !Array.isArray(rec.mcpServers));
+		const rootKey: "servers" | "mcpServers" = hasMcpServersObj && !hasServersObj ? "mcpServers" : "servers";
+		return { map: parseMcpConfigJson(existingRaw.text), rootKey, rawObj: rec };
 	}
 
 	/** Saves (creates or updates) an MCP server definition in User or Workspace `mcp.json`. */
@@ -716,6 +719,7 @@ export class CustomizationsStore {
 			const loaded = this.readExistingMcpFile(targetInfo.path, targetInfo.boundary);
 			const map = loaded?.map ?? {};
 			const rootKey = loaded?.rootKey ?? (basename(targetInfo.path) === ".mcp.json" ? "mcpServers" : "servers");
+			const baseObj: Record<string, unknown> = loaded?.rawObj ? { ...loaded.rawObj } : {};
 			map[id] = {
 				id,
 				transport: server.transport,
@@ -737,7 +741,8 @@ export class CustomizationsStore {
 				const { id: _ignored, ...rest } = v;
 				serversObj[k] = rest;
 			}
-			await atomicWriteText(targetInfo.path, JSON.stringify({ [rootKey]: serversObj }, null, 2) + "\n", access);
+			baseObj[rootKey] = serversObj;
+			await atomicWriteText(targetInfo.path, JSON.stringify(baseObj, null, 2) + "\n", access);
 		});
 	}
 
@@ -755,7 +760,7 @@ export class CustomizationsStore {
 		return mcpSerial.run(targetInfo.path, async () => {
 			const loaded = this.readExistingMcpFile(targetInfo.path, targetInfo.boundary);
 			if (!loaded) return false;
-			const { map, rootKey } = loaded;
+			const { map, rootKey, rawObj } = loaded;
 			if (!(id in map)) return false;
 			delete map[id];
 			const serversObj: Record<string, unknown> = {};
@@ -763,7 +768,8 @@ export class CustomizationsStore {
 				const { id: _ignored, ...rest } = v;
 				serversObj[k] = rest;
 			}
-			await atomicWriteText(targetInfo.path, JSON.stringify({ [rootKey]: serversObj }, null, 2) + "\n", access);
+			const baseObj: Record<string, unknown> = { ...rawObj, [rootKey]: serversObj };
+			await atomicWriteText(targetInfo.path, JSON.stringify(baseObj, null, 2) + "\n", access);
 			return true;
 		});
 	}

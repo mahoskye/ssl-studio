@@ -483,10 +483,7 @@ export function startBuild(path: string) {
 		const spec = specText.split("\n## Units")[0]!.trim();
 		publish(path, run, root, runEpoch);
 		for (;;) {
-			if (!active()) {
-				stopping.delete(path);
-				return;
-			}
+			if (!active()) return;
 			if (stopping.has(path)) {
 				run.status = "stopped";
 				break;
@@ -522,10 +519,7 @@ export function startBuild(path: string) {
 				break;
 			}
 		}
-		if (!active()) {
-			stopping.delete(path);
-			return;
-		}
+		if (!active()) return;
 		// "Carry on building" is offered on a run that has finished too. With nothing left to build it built nothing,
 		// and still asked for the second opinion it already had: a turn of the model, and its cost, for each click.
 		// It is asked for what has passed since it was last asked, whichever call that passed in (`passedPrint`).
@@ -533,10 +527,7 @@ export function startBuild(path: string) {
 			updateAssist(path, { progress: "Asking for a second opinion…" });
 			await secondOpinion(path, root, runEpoch, plan, spec, run);
 		}
-		if (!active()) {
-			stopping.delete(path);
-			return;
-		}
+		if (!active()) return;
 		publish(path, run, root, runEpoch);
 		stopping.delete(path);
 		if (run.status === "built" && run.units.every((u) => u.status === "kept")) {
@@ -626,12 +617,16 @@ function recordAccepted(path: string, script: string, runOverride?: BuildRun | n
 
 /** Stage 5: one review per script, walked in turn. Nothing is applied until you accept it. */
 export async function reviewBuild(path: string) {
+	const epoch = currentAssistEpoch();
+	const startRoot = snapshot(state).workspace?.root;
+	const active = () => Boolean(startRoot && epoch === currentAssistEpoch() && snapshot(state).workspace?.root === startRoot);
 	// First, so that a script whose accepting was undone is among those reviewed (`recheckAccepted`).
 	await recheckAccepted(path);
-	const root = snapshot(state).workspace?.root;
+	if (!active()) return;
+	const root = startRoot!;
 	const current = latestAssistOf(path).run;
 	const plan = planOf(path);
-	if (!root || !current || !plan) return;
+	if (!current || !plan) return;
 	const run = plain(current);
 	const script = scriptsToReview(run, plan)[0];
 	if (!script) return notify("Nothing is waiting for review.");
@@ -640,16 +635,16 @@ export async function reviewBuild(path: string) {
 	const why = scriptProblem(script);
 	if (why) return notify(`The build cannot write ${script}: ${why}. Correct the plan's target scripts, or discard this build and write the plan doc again.`, "error");
 	const existing = await readScript(script, root);
-	if (snapshot(state).workspace?.root !== root) return;
+	if (!active()) return;
 	// The units this script has not been given. What it was given at an earlier review is in it already.
 	const passed = unitsToReview(run, plan).filter((u) => scriptOf(u, plan) === script);
 	/** What this review is of: asked again at the moment of accepting, and of rejecting (`reviewStale`). */
 	const shown = shownOf(script, passed);
 	const spans = await spansIn(existing);
-	if (snapshot(state).workspace?.root !== root) return;
+	if (!active()) return;
 	const proposed = assembleScript(existing, bannerFor(plan), passed, plan, spans);
 	const reading = await read(proposed);
-	if (snapshot(state).workspace?.root !== root) return;
+	if (!active()) return;
 	const unresolved = reading.edges.filter((e) => !e.resolved).map((e) => e.target);
 	const unbuilt = unbuiltNodes(plan, run);
 	// A model opencode does not list was called a local one here (`?? true`). What is not known to be local is not
@@ -672,10 +667,10 @@ export async function reviewBuild(path: string) {
 		note: opinionNote(run, plan),
 		acceptLabel: existing === null ? "Accept and create the file" : "Accept into the editor",
 		onAccept: async (final) => {
-			if (snapshot(state).workspace?.root !== root) return;
+			if (!active()) return;
 			// The plan records this, so it must be open; the script is what you see afterwards.
 			if (!planOf(path)) await openFile(path);
-			if (snapshot(state).workspace?.root !== root) return;
+			if (!active()) return;
 			// One question, asked here and not when the review opened: is what the review shows still what accepting
 			// would act on? The run it was opened from, the target script, and then the script's text. Where it is
 			// not, nothing is written and nothing is recorded: the error leaves the review open and says why.
@@ -688,16 +683,16 @@ export async function reviewBuild(path: string) {
 			// it: accepted over a script changed since, it took out whatever had been typed there meanwhile.
 			const changed = () => new Error(`${script} has changed since this review was opened, so nothing was written. Reject this review and open it again: it then shows the build against the script as it is now`);
 			const now = await readScript(script, root);
-			if (snapshot(state).workspace?.root !== root) return;
+			if (!active()) return;
 			if (!sameText(now, existing)) throw changed();
 			/** What the script would read as again with this accepting taken back (`BuildUnit.was`). */
 			let was: string[] = [];
 			if (now === null) {
 				// No script when the review opened, and none that reads now. One that is there is not written over.
 				if (await fileExists(full)) throw new Error(`${script} is there, and could not be read, so nothing was written`);
-				if (snapshot(state).workspace?.root !== root) return;
+				if (!active()) return;
 				await backend.write(full, final);
-				if (snapshot(state).workspace?.root !== root) return;
+				if (!active()) return;
 				setState((s) => {
 					s.treeVersion += 1;
 				});
@@ -705,7 +700,7 @@ export async function reviewBuild(path: string) {
 				await openFile(full);
 			} else {
 				await openFile(full);
-				if (snapshot(state).workspace?.root !== root) return;
+				if (!active()) return;
 				// From here to the edit nothing is waited for: the text is looked at once more, as it stands in the
 				// buffer. A script that could not be opened used to be reported as applied to, and recorded as
 				// accepted, though nothing had been written.
@@ -717,7 +712,7 @@ export async function reviewBuild(path: string) {
 				// Undone, the buffer reads as before; closed without saving, the script reads as it was last saved.
 				was = [...new Set([before, doc.savedText].map(textPrint))].filter((print) => print !== textPrint(final));
 			}
-			if (snapshot(state).workspace?.root !== root) return;
+			if (!active()) return;
 			const after = mutate(path, (r) => giveTo(r, shown, planNow, was));
 			recordAccepted(path, script, after);
 			notify(now === null ? `Created ${script}.` : `Applied to ${script}. Review and save it; undo reverts it.`);
@@ -725,7 +720,7 @@ export async function reviewBuild(path: string) {
 			if (after && scriptsToReview(after, latestPlan).length) void reviewBuild(path);
 		},
 		onReject: async () => {
-			if (snapshot(state).workspace?.root !== root) return;
+			if (!active()) return;
 			// A review is of one run and one target: where the build has changed since, or the target has, there is
 			// nothing of this review's to send back, and the new build's units are not sent back in its place.
 			const sendsBack = () => {
@@ -734,7 +729,7 @@ export async function reviewBuild(path: string) {
 			};
 			if (!sendsBack()) return;
 			const reason = await askUser(`What is wrong with ${script}? It goes back to the agent with your reason. Empty keeps it for later.`);
-			if (snapshot(state).workspace?.root !== root || !reason?.trim()) return;
+			if (!active() || !reason?.trim()) return;
 			mutate(path, (r) => {
 				const planNow = planOf(path) ?? plan;
 				const back = stillShown(shown, r, planNow);

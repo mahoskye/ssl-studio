@@ -122,22 +122,26 @@ export function createBackend(host: Host, initial?: string) {
 			if (!disposed) host.emit("output", { channel: "agent", text: line });
 		},
 	);
-	let agentConfigSeq = 0;
-	const syncAgentConfig = async () => {
-		if (disposed) return;
-		const seq = ++agentConfigSeq;
-		const { effective, user } = await settings.load();
-		if (disposed || seq !== agentConfigSeq) return;
-		const confirmedModels = typeof user.agentModel === "string" && user.agentModel.trim() ? [user.agentModel.trim()] : [];
-		const mcpServers = customizations.listMcpServers();
-		agent.configure({
-			serverConfig: effective.agentServerConfig,
-			serverUrl: effective.agentServerUrl,
-			model: effective.agentModel,
-			ownModels: effective.agentOwnModels,
-			confirmedModels,
-			mcpServers,
+	let agentConfigChain: Promise<void> = Promise.resolve();
+	const syncAgentConfig = (): Promise<void> => {
+		if (disposed) return Promise.resolve();
+		const run = agentConfigChain.then(async () => {
+			if (disposed) return;
+			const { effective, user } = await settings.load();
+			if (disposed) return;
+			const confirmedModels = typeof user.agentModel === "string" && user.agentModel.trim() ? [user.agentModel.trim()] : [];
+			const mcpServers = customizations.listMcpServers();
+			agent.configure({
+				serverConfig: effective.agentServerConfig,
+				serverUrl: effective.agentServerUrl,
+				model: effective.agentModel,
+				ownModels: effective.agentOwnModels,
+				confirmedModels,
+				mcpServers,
+			});
 		});
+		agentConfigChain = run.catch(() => {});
+		return run;
 	};
 
 	const need = () => {
@@ -283,6 +287,9 @@ export function createBackend(host: Host, initial?: string) {
 			// Immediately interrupt/clear old workspace sessions and tear down a private opencode child when switching folders
 			// so Workspace A's cwd and MCP servers never leak into Workspace B.
 			await agent.workspaceChanged(folderChanged).catch((e) => console.error(`The agent's sessions of the folder before were not ended: ${e?.message ?? e}`));
+			if (!isStale()) {
+				await syncAgentConfig().catch((e) => console.error(`The agent's settings for the opened folder were not refreshed: ${e?.message ?? e}`));
+			}
 			await recent(nextFiles.root).catch((e) => console.error(`The list of recent folders was not written: ${e?.message ?? e}`));
 			if (isStale()) {
 				nextFiles.close();
@@ -846,13 +853,19 @@ export function createBackend(host: Host, initial?: string) {
 		settings: () => settings.load(),
 		saveSettings: async (scope, patch) => {
 			const res = await settings.save(scope, patch);
-			if (scope === "user") await syncAgentConfig();
+			if (scope === "user") {
+				if (patch && ("agentServerUrl" in patch || "lspPath" in patch)) info = null;
+				await syncAgentConfig();
+			}
 			return res;
 		},
 		settingsFile: (scope) => settings.readFile(scope),
 		saveSettingsFile: async (scope, text) => {
 			const res = await settings.writeFile(scope, text);
-			if (scope === "user") await syncAgentConfig();
+			if (scope === "user") {
+				info = null;
+				await syncAgentConfig();
+			}
 			return res;
 		},
 		customizations: async () => customizations.list(),

@@ -211,23 +211,27 @@ function drainStderr(
  * Extracts newly added messages from a post-turn `/message?limit=...&order=desc` response in chronological order,
  * avoiding the 200-message cliff on long sessions while remaining compatible with servers that omit message IDs.
  */
-export function extractNewMessages(afterMessages: any[], seenIds: ReadonlySet<string>, beforeCount: number): any[] {
+export function extractNewMessages(
+	afterMessages: any[],
+	seenIds: ReadonlySet<string>,
+	beforeCount: number,
+	requestedOrder: "desc" | "asc" = "desc",
+): any[] {
 	if (!afterMessages.length) return [];
 	const detectDesc = (list: any[]): boolean => {
-		const firstUser = list.findIndex((m) => m?.type === "user");
-		const firstAssistant = list.findIndex((m) => m?.type === "assistant");
-		const firstIdle = list.findIndex((m) => m?.type === "idle");
-		if (firstUser >= 0 && firstAssistant >= 0) return firstAssistant < firstUser;
-		if (firstIdle >= 0 && firstAssistant >= 0) return firstIdle < firstAssistant;
 		const t0 = Number(list[0]?.created ?? list[0]?.createdAt ?? list[0]?.time);
 		const tLast = Number(list.at(-1)?.created ?? list.at(-1)?.createdAt ?? list.at(-1)?.time);
 		if (Number.isFinite(t0) && Number.isFinite(tLast) && t0 !== tLast) return t0 > tLast;
-		return false;
+		if (list[0]?.type === "idle" && list.at(-1)?.type !== "idle") return true;
+		if (list.at(-1)?.type === "idle" && list[0]?.type !== "idle") return false;
+		if (list[0]?.type === "assistant" && list.at(-1)?.type === "user") return true;
+		if (list[0]?.type === "user" && list.at(-1)?.type === "assistant") return false;
+		return requestedOrder === "desc";
 	};
+	const delta = Math.max(0, afterMessages.length - beforeCount);
 	const hasIds = afterMessages.some((m) => typeof m?.id === "string" && m.id.length > 0);
 	if (!hasIds) {
 		const isDesc = detectDesc(afterMessages);
-		const delta = Math.max(0, afterMessages.length - beforeCount);
 		if (isDesc) {
 			return (beforeCount > 0 && afterMessages.length >= beforeCount ? afterMessages.slice(0, delta) : afterMessages).slice().reverse();
 		}
@@ -245,14 +249,36 @@ export function extractNewMessages(afterMessages: any[], seenIds: ReadonlySet<st
 		}
 	}
 	const firstUnseenIdx = afterMessages.findIndex((m) => typeof m?.id === "string" && m.id.length > 0 && !seenIds.has(m.id));
+	let lastUnseenIdx = -1;
+	for (let i = afterMessages.length - 1; i >= 0; i--) {
+		const m = afterMessages[i];
+		if (typeof m?.id === "string" && m.id.length > 0 && !seenIds.has(m.id)) {
+			lastUnseenIdx = i;
+			break;
+		}
+	}
 	if (firstSeenIdx >= 0 && firstUnseenIdx >= 0) {
 		isDesc = firstUnseenIdx < firstSeenIdx;
+	} else if (firstSeenIdx >= 0) {
+		const hasBeforeSeen = firstSeenIdx > 0;
+		const hasAfterSeen = lastSeenIdx < afterMessages.length - 1;
+		if (hasBeforeSeen && !hasAfterSeen) isDesc = true;
+		else if (!hasBeforeSeen && hasAfterSeen) isDesc = false;
+		else isDesc = detectDesc(afterMessages);
 	}
-	// Preserve unseen ID'd messages AND any ID-less messages (e.g. an ID-less `idle` summary) that strictly fall on the unseen side.
+	// Preserve unseen ID'd messages AND ID-less messages (e.g. an ID-less `idle` summary) that strictly belong
+	// to this turn (newer than any unseen ID'd message, or within `delta` on the unseen side of seen messages).
 	const unseen = afterMessages.filter((m, idx) => {
 		if (typeof m?.id === "string" && m.id.length > 0) return !seenIds.has(m.id);
 		if (firstSeenIdx < 0) return true;
-		return isDesc === true ? idx < firstSeenIdx : idx > lastSeenIdx;
+		if (isDesc === true) {
+			if (idx >= firstSeenIdx) return false;
+			if (firstUnseenIdx >= 0 && idx < firstUnseenIdx) return true;
+			return beforeCount <= 0 || idx < delta;
+		}
+		if (idx <= lastSeenIdx) return false;
+		if (lastUnseenIdx >= 0 && idx > lastUnseenIdx) return true;
+		return beforeCount <= 0 || idx >= afterMessages.length - delta;
 	});
 	if (unseen.length <= 1) return unseen;
 	if (isDesc === null) isDesc = detectDesc(unseen);
@@ -311,9 +337,13 @@ export class Agent implements AgentRuntime {
 		for (const id of ids) {
 			void this.api("DELETE", `/api/session/${encodeURIComponent(id)}`).catch(() => {});
 		}
-		// When switching to a different folder, stop a private opencode child so the old workspace's cwd and MCP servers never leak.
-		if (restartPrivateServer && !this.options.serverUrl && this.status.state !== "off") {
-			this.stop();
+		// When switching to a different folder, clear workspace-scoped MCP config and stop a private opencode child
+		// so the old workspace's cwd and MCP servers never leak into the newly opened workspace.
+		if (restartPrivateServer) {
+			this.options.mcpServers = undefined;
+			if (!this.options.serverUrl && this.status.state !== "off") {
+				this.stop();
+			}
 		}
 	}
 

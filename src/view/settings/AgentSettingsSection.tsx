@@ -32,8 +32,9 @@ function FieldInput(props: {
 		},
 	);
 	const commit = async () => {
-		const ok = await props.onCommit(draft());
-		if (!ok) setDraft(untrack(() => props.value));
+		await props.onCommit(draft());
+		// Snap back to the canonical persisted value (e.g. trimmed or normalized URL) even when props.value didn't change.
+		setDraft(untrack(() => props.value));
 	};
 	return (
 		<Show

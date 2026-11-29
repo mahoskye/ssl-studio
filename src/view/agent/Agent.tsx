@@ -66,6 +66,7 @@ let draftSeq = 0;
 
 /** Opens the Agent panel and pre-fills the composer box with `text` (never auto-sends). */
 export function openAgentWithDraft(text: string, opts?: AgentDraftOptions) {
+	ensureAgentWorkspace();
 	setPendingDraft({
 		text,
 		originRoot: snapshot(state).workspace?.root ?? "",
@@ -147,7 +148,7 @@ function ensureAgentWorkspace(): boolean {
 	const curRoot = rawRoot ? canonical(rawRoot) : null;
 	if (curRoot === lastWorkspaceRoot) return false;
 	lastWorkspaceRoot = curRoot;
-	setPendingDraft(null);
+	setPendingDraft((cur) => (cur && cur.originRoot !== (rawRoot ?? "") ? null : cur));
 	setActiveReplyIndex(undefined);
 	setDraft("");
 	setWithSelection(true);
@@ -275,9 +276,9 @@ function tableSearchPlace(doc: { model: monaco.editor.ITextModel; binary?: unkno
 		const editor = activeEditor();
 		const model = editor?.getModel();
 		const selection = editor?.getSelection();
-		if (model && selection && !selection.isEmpty()) return { model, selection };
+		if (model && !model.isDisposed() && selection && !selection.isEmpty()) return { model, selection };
 	}
-	return doc && !doc.binary ? { model: doc.model, selection: null } : null;
+	return doc && !doc.binary && !doc.model.isDisposed() ? { model: doc.model, selection: null } : null;
 }
 
 async function readForPrompt(path: string, rootOverride?: string): Promise<string | null> {
@@ -800,9 +801,7 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 	}
 
 	const eol = original.includes("\r\n") ? "\r\n" : "\n";
-	const rawProposed = chosenBlock
-		? chosenBlock.code.replace(/^\r?\n/, "").replace(/\r?\n$/, "")
-		: replyText.trim();
+	const rawProposed = chosenBlock ? chosenBlock.code : replyText.trim();
 	let proposed = rawProposed.endsWith("\n") ? rawProposed : `${rawProposed}${eol}`;
 	let blocked: string | undefined;
 	const checks: Check[] = [];

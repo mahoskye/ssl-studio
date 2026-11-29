@@ -120,13 +120,14 @@ async function readNote(path: string, root: string | undefined = state.workspace
 	}
 }
 
-async function writeNoteFile(noteFile: string, content: string) {
+async function writeNoteFile(noteFile: string, content: string, forceSave = false) {
 	const key = canonical(noteFile);
 	const open = documents.get(key);
 	if (open && !open.model.isDisposed()) {
-		const clean = !state.dirty[key];
-		if (applyText(key, content)) {
-			if (clean && !(await save(key, { format: false }))) {
+		const shouldSave = forceSave || !state.dirty[key];
+		const alreadyApplied = open.model.getValue() === content;
+		if (alreadyApplied || applyText(key, content)) {
+			if (shouldSave && !(await save(key, { format: false }))) {
 				throw new Error(`Could not save ${baseName(noteFile)}.`);
 			}
 			return;
@@ -329,10 +330,18 @@ export function sameNote(a: string, b: string): boolean {
 /** The note with a step's entry after it: what is saved with an accepted step, and what is shown for one that changes no code. */
 const noteWithEntry = (note: string, heading: string, entry: string) => `${note.replace(/\s*$/, "")}\n\n## ${heading} (${localDay()})\n\n${entry.trim()}\n`;
 
-async function appendToNote(path: string, heading: string, entry: string, root: string | undefined = state.workspace?.root) {
+async function appendToNote(
+	path: string,
+	heading: string,
+	entry: string,
+	root: string | undefined = state.workspace?.root,
+	stillActive?: () => boolean,
+): Promise<boolean> {
 	const target = notePath(path, root);
 	const note = (await readNote(path, root)) ?? `# Tidy notes: ${rel(path, root)}\n`;
+	if (stillActive && !stillActive()) return false;
 	await writeNoteFile(target, noteWithEntry(note, heading, entry));
+	return true;
 }
 
 /** Runs one step. Whatever goes wrong, the step ends in a state it can be run again from. */
@@ -376,8 +385,10 @@ export async function runStep(index: number) {
 	 * only over that: a note that has changed since (another step's entry, the user's own lines) was written over
 	 * whole. And a text that is the note as it stands is not written at all.
 	 */
-	const proposeNote = (title: string, from: string, proposed: string, effect: string, states: { accepted: StepState; rejected: StepState }) =>
-		propose({
+	const proposeNote = (title: string, from: string, proposed: string, effect: string, states: { accepted: StepState; rejected: StepState }) => {
+		let appliedToEditor = false;
+		let retryNeedsSave = false;
+		return propose({
 			title,
 			path: targetNote,
 			original: from,
@@ -385,15 +396,28 @@ export async function runStep(index: number) {
 			language: "markdown",
 			effect,
 			onAccept: async (final) => {
-				if (!stillSameWorkspace()) throw new Error("The workspace changed while this tidy step was running.");
+				if (mine !== generation || !stillSameWorkspace()) {
+					throw new Error("The workspace or tidy session changed while this tidy step was running.");
+				}
 				const now = (await readNote(path, pinnedRoot)) ?? "";
-				if (sameNote(now, final)) return mark("unchanged");
-				if (!sameNote(now, from)) throw new Error(`${rel(targetNote, pinnedRoot)} was changed after this tidy step read it. Reject and run the step again so that change is not written over.`);
-				await writeNoteFile(targetNote, final.replace(/\s*$/, "") + "\n");
+				if (mine !== generation || !stillSameWorkspace()) {
+					throw new Error("The workspace or tidy session changed while this tidy step was running.");
+				}
+				if (!appliedToEditor && sameNote(now, final)) return mark("unchanged");
+				if (!sameNote(now, from) && !(appliedToEditor && sameNote(now, final))) {
+					throw new Error(`${rel(targetNote, pinnedRoot)} was changed after this tidy step read it. Reject and run the step again so that change is not written over.`);
+				}
+				if (!appliedToEditor) {
+					retryNeedsSave = !state.dirty[canonical(targetNote)];
+					appliedToEditor = true;
+				}
+				await writeNoteFile(targetNote, final.replace(/\s*$/, "") + "\n", retryNeedsSave);
+				if (mine !== generation || !stillSameWorkspace()) return;
 				mark(states.accepted);
 			},
 			onReject: () => mark(states.rejected),
 		});
+	};
 	await safely(
 		`Tidy step ${index + 1} (${step.title}) did not finish`,
 		async () => {
@@ -483,14 +507,17 @@ export async function runStep(index: number) {
 						throw new Error(`${rel(path, pinnedRoot)} could not be updated because its editor was closed.`);
 					}
 					let noteWarning = "";
-					if (markdown && !noteAppended && stillSameWorkspace()) {
+					const isActive = () => mine === generation && stillSameWorkspace();
+					if (markdown && !noteAppended && isActive()) {
 						try {
-							await appendToNote(path, `Step ${index + 1}: ${step.title}`, markdown, pinnedRoot);
-							noteAppended = true;
+							const wrote = await appendToNote(path, `Step ${index + 1}: ${step.title}`, markdown, pinnedRoot, isActive);
+							if (wrote) noteAppended = true;
 						} catch (e: any) {
+							if (!isActive()) return;
 							noteWarning = ` (Context note could not be updated: ${e?.message ?? e})`;
 						}
 					}
+					if (!isActive()) return;
 					mark("accepted");
 					notify(`${step.title} applied. Review and save the file; undo reverts it.${noteWarning}`, noteWarning ? "error" : "info");
 				},

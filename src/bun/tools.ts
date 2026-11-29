@@ -195,8 +195,8 @@ export async function findOpencode(serverUrl?: string, commandOverride?: string[
 		cmd = opencodeCommand(["--version"]);
 	}
 	const out = await run(cmd);
-	// Reject IPv4 octets like 127.0.0.1 via negative lookahead `(?!\.\d)`.
-	const version = out && /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?!\.\d)\b/.exec(out)?.[1];
+	// Reject IPv4 octets like 127.0.0.1 or 10.2.3.1 via both negative lookbehind and negative lookahead.
+	const version = out && /(?<![\d.])(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?!\.\d)\b/.exec(out)?.[1];
 	if (!version) return { ok: false, message: "opencode not found on PATH: the Agent panel is off." };
 	const inRange = compareVersions(version, OPENCODE_RANGE.min) >= 0 && compareVersions(version, OPENCODE_RANGE.below) < 0;
 	return {

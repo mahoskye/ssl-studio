@@ -69,7 +69,7 @@ import { matchWords } from "./quickRank";
 import { AgentSettingsSection } from "./settings/AgentSettingsSection";
 import { SettingsJsonEditor } from "./settings/SettingsJsonEditor";
 import { StorageLimitsSection } from "./settings/StorageLimitsSection";
-import { loadSettings, notify, restartLsp, saveSetting, setState, state, syncLivePreviewMode } from "./state";
+import { loadSettings, notify, refreshInfo, restartLsp, saveSetting, setState, state, syncLivePreviewMode } from "./state";
 import { openStyleProfile } from "./StyleProfile";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 
@@ -266,6 +266,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		const saved = Boolean(await saveSetting({ [key]: value } as SettingsPatch, scopeOf(key)));
 		await refreshLayers();
 		if (key === "lspPath" && saved) await restartLsp();
+		else if (key === "agentServerUrl" && saved) await refreshInfo();
 		return saved;
 	};
 
@@ -273,6 +274,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		const saved = Boolean(await saveSetting({ [key]: value } as SettingsPatch, "user"));
 		await refreshLayers();
 		if (key === "lspPath" && saved) await restartLsp();
+		else if (key === "agentServerUrl" && saved) await refreshInfo();
 		return saved;
 	};
 

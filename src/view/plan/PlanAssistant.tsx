@@ -310,15 +310,17 @@ export function PlanAssistant(props: {
 		];
 	};
 
+	const isRunning = () => Boolean(a().running);
 	const canRealBuild = () =>
-		!a().running &&
+		!isRunning() &&
 		spec() === "current" &&
 		(run() && !stale() ? run()!.status !== "built" || run()!.units.some((u) => u.status === "pending") : !built()?.units.length || anyChanges(changes()));
 	const reviewableScripts = () => (run() && !stale() ? scriptsToReview(run()!, props.plan) : []);
-	const hasReviewableBuild = () => !a().running && reviewableScripts().length > 0;
+	const hasReviewableBuild = () => !isRunning() && reviewableScripts().length > 0;
 	const hasStuckOnly = () =>
 		Boolean(
-			spec() === "current" &&
+			!isRunning() &&
+				spec() === "current" &&
 				run() &&
 				!stale() &&
 				!canRealBuild() &&
@@ -327,7 +329,8 @@ export function PlanAssistant(props: {
 		);
 	const hasBuiltDriftOnly = () =>
 		Boolean(
-			spec() === "current" &&
+			!isRunning() &&
+				spec() === "current" &&
 				!canRealBuild() &&
 				!hasReviewableBuild() &&
 				!hasStuckOnly() &&
@@ -337,7 +340,8 @@ export function PlanAssistant(props: {
 		);
 	const alreadyBuiltUnchanged = () =>
 		Boolean(
-			spec() === "current" &&
+			!isRunning() &&
+				spec() === "current" &&
 				!canRealBuild() &&
 				!hasReviewableBuild() &&
 				!hasStuckOnly() &&
@@ -345,7 +349,15 @@ export function PlanAssistant(props: {
 				!anyChanges(changes()) &&
 				drift().items.length === 0,
 		);
-	const heroSettled = () => alreadyBuiltUnchanged() || hasStuckOnly();
+	const heroSettled = () => !isRunning() && (alreadyBuiltUnchanged() || hasStuckOnly());
+	const runningLabel = () => {
+		const mode = a().running;
+		if (mode === "build") return "Building…";
+		if (mode === "refine") return "Refining…";
+		if (mode === "spec") return "Writing plan doc…";
+		if (mode === "tests") return "Writing tests…";
+		return "Working…";
+	};
 
 	const pickedNodes = createMemo(() => {
 		const k = pickedCodeState();
@@ -403,54 +415,60 @@ export function PlanAssistant(props: {
 				<div class="pa-hero-actions">
 					<button
 						type="button"
-						class={["pa-build-trigger", { primary: !heroSettled(), settled: heroSettled(), stuck: hasStuckOnly() }]}
-						disabled={Boolean(a().running) || heroSettled()}
+						class={["pa-build-trigger", { primary: isRunning() || !heroSettled(), settled: heroSettled(), stuck: hasStuckOnly() }]}
+						disabled={isRunning() || heroSettled()}
 						title={
-							hasReviewableBuild() && !canRealBuild()
-								? "Review the built scripts before applying them"
-								: hasStuckOnly()
-									? "Answer or retry stuck units below to continue"
-									: hasBuiltDriftOnly()
-										? "Code drifted from this plan; open Agent with drift details and attached scripts"
-										: alreadyBuiltUnchanged()
-											? "Built, and the chart and code are in sync"
-											: canRealBuild()
-												? "Build or update STARLIMS code from the approved plan doc"
-												: "Open Agent with a scoped implementation brief and attached plan/script context"
+							isRunning()
+								? a().progress || "Assistant is working…"
+								: hasReviewableBuild() && !canRealBuild()
+									? "Review the built scripts before applying them"
+									: hasStuckOnly()
+										? "Answer or retry stuck units below to continue"
+										: hasBuiltDriftOnly()
+											? "Code drifted from this plan; open Agent with drift details and attached scripts"
+											: alreadyBuiltUnchanged()
+												? "Built, and the chart and code are in sync"
+												: canRealBuild()
+													? "Build or update STARLIMS code from the approved plan doc"
+													: "Open Agent with a scoped implementation brief and attached plan/script context"
 						}
 						onClick={() => void triggerBuildNow()}
 					>
 						<Icon
 							name={
-								hasReviewableBuild() && !canRealBuild()
-									? "eye"
-									: hasStuckOnly()
-										? "warning"
-										: hasBuiltDriftOnly()
-											? "sparkle"
-											: alreadyBuiltUnchanged()
-												? "check"
-												: canRealBuild()
-													? "tools"
-													: "sparkle"
+								isRunning()
+									? "sync"
+									: hasReviewableBuild() && !canRealBuild()
+										? "eye"
+										: hasStuckOnly()
+											? "warning"
+											: hasBuiltDriftOnly()
+												? "sparkle"
+												: alreadyBuiltUnchanged()
+													? "check"
+													: canRealBuild()
+														? "tools"
+														: "sparkle"
 							}
 						/>
 						<span>
-							{hasReviewableBuild() && !canRealBuild()
-								? "Review scripts"
-								: hasStuckOnly()
-									? "Resolve stuck units"
-									: hasBuiltDriftOnly()
-										? "Fix drift with Agent"
-										: alreadyBuiltUnchanged()
-											? "Up to date"
-											: canRealBuild()
-												? run() && !stale()
-													? "Carry on building"
-													: built()?.units.length && anyChanges(changes())
-														? "Rebuild changes"
-														: "New build"
-												: "Draft build in Agent"}
+							{isRunning()
+								? runningLabel()
+								: hasReviewableBuild() && !canRealBuild()
+									? "Review scripts"
+									: hasStuckOnly()
+										? "Resolve stuck units"
+										: hasBuiltDriftOnly()
+											? "Fix drift with Agent"
+											: alreadyBuiltUnchanged()
+												? "Up to date"
+												: canRealBuild()
+													? run() && !stale()
+														? "Carry on building"
+														: built()?.units.length && anyChanges(changes())
+															? "Rebuild changes"
+															: "New build"
+													: "Draft build in Agent"}
 						</span>
 					</button>
 					<div class="pa-hero-secondary">

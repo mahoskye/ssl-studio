@@ -19,7 +19,7 @@ import { builtOf, MAX_PATHS, pathsMissing, planPaths, recordTests, testsPrompt }
 import { readingOf } from "./drift";
 import { read, readScript, spansIn } from "./buildRun";
 import type { Plan } from "./model";
-import { askAgent, begin, planOf, readPlanDoc, savePlan, specPath, updateAssist } from "./run";
+import { askAgent, begin, currentAssistEpoch, planOf, readPlanDoc, savePlan, specPath, updateAssist } from "./run";
 
 const TOOL_LIMIT = 2;
 
@@ -60,34 +60,36 @@ function problemsIn(code: string | null, reading: Awaited<ReturnType<typeof read
 
 export function writeTests(path: string) {
 	return begin(path, "tests", async () => {
+		const epoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
 		if (!root) return;
+		const active = () => epoch === currentAssistEpoch() && snapshot(state).workspace?.root === root;
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
 		if (!builtOf(plan)?.units.length) return notify("Accept a build first: the tests are written from its code.");
 		const { paths, truncated } = planPaths(plan);
 		if (!paths.length) return notify("Nothing leads from a start through this chart.");
 		if (snapshot(agent).status.state !== "ready") await start();
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		const opencode = snapshot(agent).status;
 		if (opencode.state !== "ready") return notify(opencode.message || "opencode is not ready, so tests cannot be written.", "error");
 		const skills = ((await backend.agent("skills", []).catch(() => [])) as { id: string }[]).map((s) => s.id);
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		if (!skills.includes("ssl-unit-test")) return notify("The style guide's ssl-unit-test skill is not installed, and writing the tests needs it.", "error");
 		updateAssist(path, { progress: "Reading the code under test…" });
 		const code = await codeUnderTest(plan, root);
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		if (!code.length) return notify("The procedures this chart built are not there now.");
 		const specText = await readPlanDoc(specPath(path));
 		const spec = specText ? specText.split("\n## Units")[0]!.trim() : "";
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		const file = testFile(path, plan);
 		// It goes beside the code it tests, wherever the plan's record says that is: held to what a build may write.
 		const why = scriptProblem(file);
 		if (why) return notify(`The tests cannot be written to ${file}: ${why}.`, "error");
 		const ticketKey = (typeof plan.ticket === "string" && plan.ticket.trim()) || ticketForFile(docs(), path, root);
 		const work = ticketKey ? await workPrompt(ticketKey, { specs: false, plans: false }).catch(() => null) : null;
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		const rawBase = testsPrompt(plan, baseName(file), paths, code, spec, patternsFrom(TEMPLATES));
 		const base = work ? `${rawBase}\n\n${work.text}` : rawBase;
 		let prompt = base;
@@ -95,25 +97,25 @@ export function writeTests(path: string) {
 		let reading: Awaited<ReturnType<typeof read>> | null = null;
 		let problems: string[] = [];
 		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-			if (snapshot(state).workspace?.root !== root) return;
+			if (!active()) return;
 			const reply = await askAgent(path, `Write the tests (try ${attempt} of ${MAX_ATTEMPTS})`, prompt, ["ssl-unit-test"], TOOL_LIMIT);
-			if (snapshot(state).workspace?.root !== root) return;
+			if (!active()) return;
 			if (reply === null) {
 				problems = ["The agent did not finish its turn."];
 				continue;
 			}
 			const attemptCode = pickPrimarySslBlock(fenced(reply, "ssl"), "") ?? null;
 			const attemptReading = attemptCode ? await read(attemptCode) : null;
-			if (snapshot(state).workspace?.root !== root) return;
+			if (!active()) return;
 			problems = problemsIn(attemptCode, attemptReading, paths.length);
 			if (attemptCode) (best = attemptCode), (reading = attemptReading);
 			if (!problems.length) break;
 			prompt = retryPrompt(base, attemptCode, problems);
 		}
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		if (!best || !reading) return notify(`The agent did not write a test script: ${problems[0] ?? "it gave no code."}`, "error");
 		const proposed = await session.formatText(best, { tabSize: 4, insertSpaces: false }).catch(() => best!);
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		const missing = pathsMissing(best, paths.length);
 		const unresolved = [...new Set(reading.edges.filter((e) => !e.resolved).map((e) => e.target))];
 		// A model opencode does not list was called a local one here (`?? true`). What is not known to be local is not
@@ -137,7 +139,7 @@ export function writeTests(path: string) {
 		 */
 		const offer = async (text: string, shown = false): Promise<void> => {
 			const existing = await readScript(file, root);
-			if (snapshot(state).workspace?.root !== root) return;
+			if (!active()) return;
 			const again = async (final: string) => {
 				notify(`${file} has changed since this review was opened, so nothing was written. The review now shows the tests against the script as it is.`);
 				await offer(final, true);
@@ -151,19 +153,19 @@ export function writeTests(path: string) {
 				note: problems.length ? `The agent did not get these right in ${MAX_ATTEMPTS} tries:\n\n${problems.map((p) => `- ${p}`).join("\n")}` : undefined,
 				acceptLabel: existing === null ? "Accept and create the file" : "Accept into the editor",
 				onAccept: async (final) => {
-					if (snapshot(state).workspace?.root !== root) return;
+					if (!active()) return;
 					if (!planOf(path)) await openFile(path);
-					if (snapshot(state).workspace?.root !== root) return;
+					if (!active()) return;
 					const full = joinPath(root, file);
 					const now = await readScript(file, root);
-					if (snapshot(state).workspace?.root !== root) return;
+					if (!active()) return;
 					if (!sameText(now, existing)) return again(final);
 					if (now === null) {
 						// No script when the review opened, and none that reads now. One that is there is not written over.
 						if (await fileExists(full)) throw new Error(`${file} is there, and could not be read, so nothing was written`);
-						if (snapshot(state).workspace?.root !== root) return;
+						if (!active()) return;
 						await backend.write(full, final);
-						if (snapshot(state).workspace?.root !== root) return;
+						if (!active()) return;
 						setState((s) => {
 							s.treeVersion += 1;
 						});
@@ -171,7 +173,7 @@ export function writeTests(path: string) {
 						await openFile(full);
 					} else {
 						await openFile(full);
-						if (snapshot(state).workspace?.root !== root) return;
+						if (!active()) return;
 						// From here to the edit nothing is waited for: the text is looked at once more, as it stands in the
 						// buffer. A script that could not be opened used to be reported as written, and recorded in the plan
 						// as its tests, though nothing had been written.
@@ -180,7 +182,7 @@ export function writeTests(path: string) {
 						if (!sameText(doc.model.getValue(), existing)) return again(final);
 						if (!applyText(monaco.Uri.file(full).fsPath, final)) throw new Error(`${file} could not be opened, so nothing was written`);
 					}
-					if (snapshot(state).workspace?.root !== root) return;
+					if (!active()) return;
 					const latest = planOf(path);
 					// Against `plan`, which the paths and the prompt were taken from, not the plan as it is by now.
 					if (latest) savePlan(path, recordTests(latest, file, plan));

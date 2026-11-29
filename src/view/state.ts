@@ -695,6 +695,15 @@ export async function restartLsp(): Promise<void> {
 	});
 }
 
+/** Refreshes `state.info` (LSP and opencode availability) after changing tool or server URL settings. */
+export async function refreshInfo(): Promise<void> {
+	const seq = openSeq;
+	await guarded(async () => {
+		const next = await backend.info();
+		if (next && seq === openSeq) setState((s) => { s.info = next; });
+	});
+}
+
 // --- the tabs a folder was left with ---------------------------------------------
 
 /** False while a folder is being opened: its tabs are not yet the ones to remember. */

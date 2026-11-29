@@ -350,7 +350,13 @@ export class AgentThreadsStore {
 		return pruned;
 	}
 
-	private upsertThreadInTx(db: Database, thread: AgentThreadRecord, cleanEntries: readonly AgentThreadEntryRecord[], now: number): boolean {
+	private upsertThreadInTx(
+		db: Database,
+		thread: AgentThreadRecord,
+		cleanEntries: readonly AgentThreadEntryRecord[],
+		now: number,
+		runPrune = true,
+	): boolean {
 		const id = thread.id.trim();
 		const title = (typeof thread.title === "string" && thread.title.trim() ? thread.title.trim() : "Agent conversation").slice(0, 160);
 		const safeNow = Number.isFinite(now) ? now : Date.now();
@@ -406,6 +412,7 @@ export class AgentThreadsStore {
 				typeof e.createdAt === "number" ? e.createdAt : null,
 			);
 		}
+		if (!runPrune) return false;
 		this.gcBlobs(db);
 		return this.prune(db, id, safeNow, pinned === 1);
 	}
@@ -465,16 +472,29 @@ export class AgentThreadsStore {
 			let imported = 0;
 			let pruned = false;
 			const tx = db.transaction(() => {
+				const insertedIds: string[] = [];
+				const nowMs = Date.now();
 				for (const item of valid) {
 					const id = item.thread.id.trim();
 					const exists = db.query<{ id: string }, [string]>("SELECT id FROM threads WHERE id = ?").get(id);
 					if (exists) continue;
-					const effNow =
+					const effUpdated =
 						typeof item.thread.updatedAt === "number" && Number.isFinite(item.thread.updatedAt)
 							? item.thread.updatedAt
-							: Date.now();
-					if (this.upsertThreadInTx(db, item.thread, item.entries, effNow)) pruned = true;
-					imported++;
+							: nowMs;
+					this.upsertThreadInTx(db, item.thread, item.entries, effUpdated, false);
+					insertedIds.push(id);
+				}
+				if (insertedIds.length > 0) {
+					// Run one global prune pass at current time so newest threads win, TTL applies uniformly,
+					// and older legacy threads never evict newer existing SQLite threads.
+					this.gcBlobs(db);
+					pruned = this.prune(db, "", nowMs, true);
+					for (const id of insertedIds) {
+						if (db.query<{ id: string }, [string]>("SELECT id FROM threads WHERE id = ?").get(id)) {
+							imported++;
+						}
+					}
 				}
 			});
 			tx();

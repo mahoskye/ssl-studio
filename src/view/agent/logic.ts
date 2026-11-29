@@ -279,14 +279,14 @@ export type FencedBlock = { lang: string; code: string };
 
 /**
  * Fence-depth-aware Markdown block extractor supporting ``` and ~~~ fences and
- * nested blocks. Preserves line-1 indentation and trailing spaces in diff hunks
- * by stripping only a single leading/trailing newline rather than `.trim()`.
+ * nested blocks. `scanFencedBlocks` already excludes the opening/closing fence
+ * newlines, so real leading/trailing blank lines inside a block (including blank
+ * diff context lines) are preserved intact.
  */
 export function extractFencedBlocks(markdown: string): FencedBlock[] {
 	const blocks: FencedBlock[] = [];
 	for (const b of scanFencedBlocks(markdown)) {
-		const code = b.code.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
-		if (code.trim().length > 0) blocks.push({ lang: b.lang, code });
+		if (b.code.trim().length > 0) blocks.push({ lang: b.lang, code: b.code });
 	}
 	return blocks;
 }

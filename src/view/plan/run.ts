@@ -125,7 +125,8 @@ export async function planAgentHandoffOptions(
 	]
 		.map((s) => s.trim())
 		.filter(Boolean);
-	const candidates = explicitFocus.length ? explicitFocus : fallbackScripts;
+	// Prioritize focused scripts first, then fall back to plan targets/built scripts if focused scripts no longer exist on disk.
+	const candidates = [...explicitFocus, ...fallbackScripts];
 	const scriptCap = ticket ? 2 : 3;
 	let attachedScripts = 0;
 	for (const script of candidates) {
@@ -289,10 +290,11 @@ async function readContext(requests: ContextRequest[]): Promise<string> {
 }
 
 /** The planning skill, when the style guide has provided it. */
-async function planningSkills(path: string): Promise<string[]> {
+async function planningSkills(path: string, isActive: () => boolean): Promise<string[]> {
 	if (snapshot(agent).status.state !== "ready") await start();
-	if (snapshot(agent).status.state !== "ready") return [];
+	if (!isActive() || snapshot(agent).status.state !== "ready") return [];
 	const skills = ((await backend.agent("skills", []).catch(() => [])) as { id: string }[]).map((s) => s.id);
+	if (!isActive()) return [];
 	if (skills.includes("ssl-plan")) return ["ssl-plan"];
 	warn(path, "The style guide's ssl-plan skill is not installed, so the agent has only a basic prompt to go on.");
 	return [];
@@ -384,10 +386,11 @@ export const begin = (path: string, running: AssistState["running"], work: () =>
 };
 
 /** The ticket a plan is for, with its behavior specs and decisions, leaving out plans so this chart/plan doc is not duplicated. */
-async function workOf(path: string, plan: Plan): Promise<string | undefined> {
+async function workOf(path: string, plan: Plan, isActive: () => boolean): Promise<string | undefined> {
 	const ticket = typeof plan.ticket === "string" ? plan.ticket.trim() : "";
 	if (!ticket) return undefined;
 	const work = await workPrompt(ticket, { plans: false });
+	if (!isActive()) return undefined;
 	if (!work) warn(path, `This plan is for ${ticket}, which is not among the project's tickets, so the agent is not told what the ticket asks.`);
 	return work?.text;
 }
@@ -396,35 +399,37 @@ const together = (...parts: (string | undefined | null)[]) => parts.filter(Boole
 /** Stage 2: the agent finds what the chart leaves undecided. */
 export function refine(path: string) {
 	return begin(path, "refine", async () => {
+		const epoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
 		if (!root) return;
+		const active = () => epoch === currentAssistEpoch() && snapshot(state).workspace?.root === root;
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
 		update(path, { progress: "Surveying the workspace…" });
 		const found = await survey(plan);
-		if (snapshot(state).workspace?.root !== root) return;
-		const skills = await planningSkills(path);
-		if (snapshot(state).workspace?.root !== root) return;
-		const work = await workOf(path, plan);
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
+		const skills = await planningSkills(path, active);
+		if (!active()) return;
+		const work = await workOf(path, plan, active);
+		if (!active()) return;
 		let extra: string | undefined;
 		let blocks: Record<string, string> = {};
 		for (let round = 0; round < 4; round++) {
 			const text = await askAgent(path, "Refine the plan", refinePrompt(plan, found, together(work, extra)), skills, ASSIST_TOOL_LIMIT);
-			if (snapshot(state).workspace?.root !== root || text === null) return;
+			if (!active() || text === null) return;
 			blocks = readBlocks(text);
 			const wanted = round < 3 ? parseContext(blocks.CONTEXT) : [];
 			if (wanted.length) {
 				update(path, { progress: "Reading what the agent asked for…" });
 				extra = await readContext(wanted);
-				if (snapshot(state).workspace?.root !== root) return;
+				if (!active()) return;
 				continue;
 			}
 			if (Object.keys(blocks).length) break;
 			if (round > 0) break;
 			extra = "Your last reply had none of the marker lines. Reply using only them.";
 		}
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		const questions = parseQuestions(blocks.QUESTIONS);
 		// The plan as it is now: you may have kept working while the agent thought.
 		const current = planOf(path) ?? plan;
@@ -440,41 +445,43 @@ export function refine(path: string) {
 /** Stage 3: the written spec. Open questions come first: in the spike, models guessed where they had asked. */
 export function writeSpec(path: string) {
 	return begin(path, "spec", async () => {
+		const epoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
 		if (!root) return;
+		const active = () => epoch === currentAssistEpoch() && snapshot(state).workspace?.root === root;
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
 		const open = openQuestions(plan);
 		if (open.length) return notify(`Answer ${open.length === 1 ? "the open question" : `the ${open.length} open questions`} first.`);
 		update(path, { progress: "Surveying the workspace…" });
 		const found = await survey(plan);
-		if (snapshot(state).workspace?.root !== root) return;
-		const skills = await planningSkills(path);
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
+		const skills = await planningSkills(path, active);
+		if (!active()) return;
 		const limits = snapshot(state).settings.limits;
 		const file = specPath(path);
 		const originalRaw = await readPlanDoc(file);
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		if (originalRaw === null && (await fileExists(file))) {
-			if (snapshot(state).workspace?.root !== root) return;
+			if (!active()) return;
 			return notify(`${rel(file, root)} exists but could not be read as text, so it will not be overwritten.`, "error");
 		}
 		const original = originalRaw ?? "";
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		// With code already built, this revises the spec, and only what changed needs saying.
 		const revision = revisionText(plan, original ? original.split("\n## Units")[0]!.trim() : null);
-		const work = await workOf(path, plan);
-		if (snapshot(state).workspace?.root !== root) return;
+		const work = await workOf(path, plan, active);
+		if (!active()) return;
 		let text = await askAgent(path, "Write the plan doc", specPrompt(plan, found, limits, together(work, revision)), skills, ASSIST_TOOL_LIMIT);
-		if (snapshot(state).workspace?.root !== root || text === null) return;
+		if (!active() || text === null) return;
 		let parsed = parseSpec(text);
 		const lacking = () => [!parsed.spec && "SPEC", !revision && !parsed.units.length && "UNITS", !revision && !parsed.map.length && "MAP"].filter(Boolean);
 		if (lacking().length) {
 			text = await askAgent(path, "Write the plan doc", specPrompt(plan, found, limits, [work, revision, `Your last reply lacked these blocks, or they did not parse as JSON: ${lacking().join(", ")}. Reply again with every block.`].filter(Boolean).join("\n\n")), skills, ASSIST_TOOL_LIMIT);
-			if (snapshot(state).workspace?.root !== root || text === null) return;
+			if (!active() || text === null) return;
 			parsed = parseSpec(text);
 		}
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!active()) return;
 		if (!parsed.spec) return warn(path, "The agent did not return a plan doc it could be read from. Try again, or choose another model.");
 		// Re-read the latest plan before saving questions so concurrent edits aren't clobbered.
 		const latest = planOf(path) ?? plan;
@@ -491,6 +498,7 @@ export function writeSpec(path: string) {
 			{ label: "Says what already exists", ok: /prior art/i.test(parsed.spec) },
 		];
 		const blocked = missing.length ? "Every node needs an answer before this can be approved. Reject it, and write it again." : over.length ? "A script goes over the size limit: the plan doc must split it (decision 0006). Reject it, and write it again." : undefined;
+		let appliedToEditor = false;
 		openReview({
 			title: `Plan doc: ${rel(file, root)}`,
 			path: file,
@@ -502,14 +510,15 @@ export function writeSpec(path: string) {
 			note: "A plan doc is the build's only memory. Nothing has been built, and the code is untouched.",
 			acceptLabel: "Approve the plan doc",
 			onAccept: async (final) => {
-				if (snapshot(state).workspace?.root !== root) return;
+				if (!active()) return;
 				const currentRaw = await readPlanDoc(file);
-				if (snapshot(state).workspace?.root !== root) return;
-				if (currentRaw === null && originalRaw === null && (await fileExists(file))) {
+				if (!active()) return;
+				if (currentRaw === null && (await fileExists(file))) {
+					if (!active()) return;
 					throw new Error(`${rel(file, root)} exists on disk and could not be read as text, so it will not be overwritten.`);
 				}
 				const currentDocText = currentRaw ?? "";
-				if (currentDocText !== original) {
+				if (currentDocText !== original && !(appliedToEditor && currentDocText === final)) {
 					throw new Error(`${rel(file, root)} changed while this review was open. Reject and write the plan doc again so those edits are not overwritten.`);
 				}
 				const key = canonical(file);
@@ -518,17 +527,21 @@ export function writeSpec(path: string) {
 					if (open.binary) {
 						throw new Error(`${rel(file, root)} is not a text file and cannot be overwritten.`);
 					}
-					if (!applyText(key, final)) {
-						throw new Error(`${rel(file, root)} could not be updated because its editor was closed.`);
+					if (!(appliedToEditor && currentDocText === final)) {
+						if (!applyText(key, final)) {
+							throw new Error(`${rel(file, root)} could not be updated because its editor was closed.`);
+						}
+						appliedToEditor = true;
 					}
 					if (!(await save(key, { format: false }))) {
 						throw new Error(`${rel(file, root)} was updated in the editor but could not be saved to disk.`);
 					}
 				} else {
 					await backend.historyKeep(file).catch(() => {});
+					if (!active()) return;
 					await backend.write(file, final);
 				}
-				if (snapshot(state).workspace?.root !== root) return;
+				if (!active()) return;
 				setState((s) => {
 					s.treeVersion += 1;
 				});

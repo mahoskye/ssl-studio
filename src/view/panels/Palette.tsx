@@ -1603,12 +1603,13 @@ export function Palette() {
 																							const cur = p();
 																							const items = stepDriftItems();
 																							if (codeState() === "yellow" && cur && items.length > 0) {
+																								const moved = driftFor(plan.planUri() ?? "").moved;
 																								void fixPlanDriftWithAgent(
 																									plan.path,
 																									cur,
 																									plan.planUri(),
 																									items,
-																									plan.selectedLinks().map((u) => u.script),
+																									plan.selectedLinks().map((u) => moved[u.name] ?? u.script),
 																								);
 																							} else {
 																								const curNode = node();

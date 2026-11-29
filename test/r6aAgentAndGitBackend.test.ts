@@ -1021,7 +1021,44 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 		const extracted = extractNewMessages(ascending, new Set(["m1", "m2"]), 3);
 		expect(extracted).toEqual([{ role: "assistant", text: "new id-less reply" }]);
 
-		// CustomizationsStore refuses clobbering malformed mcp.json, preserves mcpServers key, and rejects invalid transport.
+		// Round 2: descending order with ONLY a new ID-less idle message returns it; Turn 1's ID-less idle never leaks into Turn 2;
+		// and all-ID-less descending `[user2, assistant1, user1]` returns `[user2]`.
+		const descOnlyIdle = [
+			{ type: "idle", outcome: "failed", error: "boom" },
+			{ id: "m2", type: "assistant", text: "turn 1" },
+			{ id: "m1", type: "user", text: "turn 1 prompt" },
+		];
+		expect(extractNewMessages(descOnlyIdle, new Set(["m1", "m2"]), 2)).toEqual([
+			{ type: "idle", outcome: "failed", error: "boom" },
+		]);
+		const descTurn2WithPriorIdle = [
+			{ id: "m3", type: "user", text: "turn 2" },
+			{ type: "idle", outcome: "succeeded" },
+			{ id: "m2", type: "assistant", text: "turn 1" },
+			{ id: "m1", type: "user", text: "turn 1 prompt" },
+		];
+		expect(extractNewMessages(descTurn2WithPriorIdle, new Set(["m1", "m2"]), 3)).toEqual([
+			{ id: "m3", type: "user", text: "turn 2" },
+		]);
+		const ascTurn2WithPriorIdle = [...descTurn2WithPriorIdle].reverse();
+		expect(extractNewMessages(ascTurn2WithPriorIdle, new Set(["m1", "m2"]), 3)).toEqual([
+			{ id: "m3", type: "user", text: "turn 2" },
+		]);
+		const allIdlessDesc = [
+			{ type: "user", text: "turn 2" },
+			{ type: "assistant", text: "turn 1 reply" },
+			{ type: "user", text: "turn 1" },
+		];
+		expect(extractNewMessages(allIdlessDesc, new Set(), 2, "desc")).toEqual([{ type: "user", text: "turn 2" }]);
+
+		// Round 2: findOpencode regex must NOT extract trailing 3 octets from IPv4 addresses like 10.2.3.1 or 127.0.0.1.
+		const ipv4Re = /(?<![\d.])(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?!\.\d)\b/;
+		expect(ipv4Re.exec('{"url":"http://127.0.0.1:4096"}')).toBeNull();
+		expect(ipv4Re.exec("10.2.3.1")).toBeNull();
+		expect(ipv4Re.exec("192.168.1.10")).toBeNull();
+		expect(ipv4Re.exec("opencode 2.2.5-rc.1")?.[1]).toBe("2.2.5-rc.1");
+
+		// CustomizationsStore refuses clobbering malformed mcp.json, allows whitespace-only file, preserves mcpServers & sibling keys (e.g. inputs), and rejects invalid transport.
 		const wsMcp = join(rootTmp, "mcp-safety-ws");
 		const cfgDir = join(rootTmp, "mcp-safety-cfg");
 		mkdirSync(join(wsMcp, ".ssl-studio"), { recursive: true });
@@ -1035,15 +1072,28 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 		).rejects.toThrow(/invalid JSON/i);
 		expect(readFileSync(wsMcpFile, "utf8")).toBe("{ not valid json");
 
-		// Preserves existing `"mcpServers"` root key and rejects invalid transport.
-		writeFileSync(wsMcpFile, JSON.stringify({ mcpServers: { existing: { command: "echo" } } }, null, 2));
+		// Empty/whitespace-only mcp.json is treated as empty rather than throwing Unexpected EOF.
+		writeFileSync(wsMcpFile, "   \n");
+		await store.saveMcpServer("workspace", { id: "first", transport: "stdio", command: "node" });
+		expect(JSON.parse(readFileSync(wsMcpFile, "utf8")).servers?.first?.command).toBe("node");
+
+		// Preserves existing `"mcpServers"` root key (even when `"servers"` is an array) and sibling `"inputs"` across save & delete.
+		writeFileSync(
+			wsMcpFile,
+			JSON.stringify({ inputs: [{ id: "apiKey", type: "promptString" }], servers: [], mcpServers: { existing: { command: "echo" } } }, null, 2),
+		);
 		await expect(
 			store.saveMcpServer("workspace", { id: "bad", transport: "websocket" as any, command: "node" }),
 		).rejects.toThrow(/invalid mcp transport/i);
 		await store.saveMcpServer("workspace", { id: "added", transport: "http", url: "https://example.com/mcp" });
 		const savedJson = JSON.parse(readFileSync(wsMcpFile, "utf8"));
+		expect(savedJson.inputs).toEqual([{ id: "apiKey", type: "promptString" }]);
 		expect(savedJson.mcpServers?.existing).toBeDefined();
 		expect(savedJson.mcpServers?.added?.url).toBe("https://example.com/mcp");
-		expect(savedJson.servers).toBeUndefined();
+		expect(await store.deleteMcpServer("workspace", "added")).toBe(true);
+		const afterDelJson = JSON.parse(readFileSync(wsMcpFile, "utf8"));
+		expect(afterDelJson.inputs).toEqual([{ id: "apiKey", type: "promptString" }]);
+		expect(afterDelJson.mcpServers?.added).toBeUndefined();
+		expect(afterDelJson.mcpServers?.existing).toBeDefined();
 	});
 });

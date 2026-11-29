@@ -260,6 +260,34 @@ describe("AgentThreadsStore (SQLite per-workspace threads, ADR 0052)", () => {
 		}
 	});
 
+	test("importLegacy prunes once globally so newest threads win, existing SQLite threads aren't evicted by older legacy, and TTL applies", async () => {
+		const base = join(rootTmp, "base-import-order");
+		const ws = join(rootTmp, "ws-import-order");
+		mkdirSync(ws, { recursive: true });
+		const DAY = 24 * 60 * 60 * 1000;
+		const now = Date.now();
+		const store = new AgentThreadsStore(ws, base, { maxThreads: 2, maxAgeMs: 30 * DAY });
+		try {
+			// Pre-existing recent SQLite thread must never be evicted by older legacy threads.
+			await store.save(
+				{ id: "sq-new", title: "SQLite New", updatedAt: now - 1000, entries: [{ role: "user", text: "sqlite new" }] },
+				now,
+			);
+			// Newest-first legacy threads: one recent (should survive), one older (should be pruned by maxThreads=2),
+			// one expired unpinned (should be pruned by TTL), and one expired pinned (should survive).
+			const imported = await store.importLegacy([
+				{ id: "leg-recent", title: "Legacy Recent", updatedAt: now - 2000, entries: [{ role: "user", text: "recent" }] },
+				{ id: "leg-older", title: "Legacy Older", updatedAt: now - 5000, entries: [{ role: "user", text: "older" }] },
+				{ id: "leg-expired", title: "Legacy Expired", updatedAt: now - 90 * DAY, entries: [{ role: "user", text: "expired" }] },
+				{ id: "leg-pinned-old", title: "Legacy Pinned", updatedAt: now - 90 * DAY, pinned: true, entries: [{ role: "user", text: "pinned" }] },
+			]);
+			expect(imported).toBe(2);
+			expect(store.list().map((t) => t.id)).toEqual(["leg-pinned-old", "sq-new", "leg-recent"]);
+		} finally {
+			await store.close();
+		}
+	});
+
 	test("backend expectedRoot guards block cross-workspace writes and legacy migration mismatches", async () => {
 		await withDirs("guard-agent-threads", async () => {
 			const wsA = join(rootTmp, "ws-guard-a");

@@ -1409,14 +1409,15 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!p || !node) return;
 		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
 		const stepUnits = linksOf(node.id);
+		const drift = driftFor(planUri() ?? "");
 		await openAgentWithPrompt(
 			buildStepAgentDraft(p, node.id, {
 				planLabel: planRel,
 				codeUnits: stepUnits,
-				driftItems: driftFor(planUri() ?? "").items,
+				driftItems: drift.items,
 			}),
 			p,
-			stepUnits.map((u) => u.script),
+			stepUnits.map((u) => drift.moved[u.name] ?? u.script),
 		);
 	};
 	const runBuildStage = async (groupIdOrName: string) => {
