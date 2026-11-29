@@ -12,6 +12,7 @@ import { isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
 import type { MarkdownTemplate } from "../../shared/templater";
 import { backend } from "../backend";
+import { activeBlocksView } from "../blocks/blocksBridge";
 import { quickPick, type QuickPickOption } from "../dialogs";
 import { activeEditor } from "../editor/EditorGroup";
 import { activeLiveEditor } from "../editor/liveBridge";
@@ -131,6 +132,11 @@ export function insertTemplate(template: Template) {
 		live.insertText(snippetAsText(template.body()));
 		return;
 	}
+	const blocks = activeBlocksView();
+	if (blocks) {
+		blocks.insertText(snippetAsText(template.body()));
+		return;
+	}
 	const target = visibleMonacoEditor();
 	if (!target) return notify("Switch to an editable text view to insert a template.");
 	const { editor, model } = target;
@@ -247,7 +253,7 @@ export async function insertSnippet(file: DocFile, readSnippet: (f: DocFile) => 
 			live = activeLiveEditor();
 		}
 	}
-	if (!live && !visibleMonacoEditor()) return notify("Open an editable text view to insert a snippet into. Its row's title says where it is kept.");
+	if (!live && !activeBlocksView() && !visibleMonacoEditor()) return notify("Open an editable text view to insert a snippet into. Its row's title says where it is kept.");
 	let text: string;
 	try {
 		text = await readSnippet(file);
@@ -260,6 +266,11 @@ export async function insertSnippet(file: DocFile, readSnippet: (f: DocFile) => 
 	const curLive = activeLiveEditor();
 	if (curLive) {
 		curLive.insertText(formatSnippetForEditor(text, file.name, true), undefined, { asBlock: true });
+		return;
+	}
+	const curBlocks = activeBlocksView();
+	if (curBlocks) {
+		curBlocks.insertText(formatSnippetForEditor(text, file.name, false));
 		return;
 	}
 	const target = visibleMonacoEditor();
@@ -510,12 +521,21 @@ export function Palette() {
 			setPlanTab(req.tab);
 		},
 	);
+	const snippetCache = new Map<string, string>();
 	const wsRoot = createMemo(() => state.workspace?.root);
+	createEffect(
+		() => `${wsRoot() ?? ""}:${state.treeVersion}`,
+		() => {
+			snippetCache.clear();
+		},
+		{ defer: true },
+	);
 	createEffect(
 		() => wsRoot(),
 		() => {
 			asked = "";
 			askedMdSnippet = "";
+			snippetCache.clear();
 			setShown(null);
 			setShownMd(null);
 		},
@@ -690,7 +710,10 @@ export function Palette() {
 		asked = file.path;
 		const label = file.title || file.name;
 		void snippetText(file).then(
-			(text) => asked === file.path && setShown({ label, note: file.summary, text, path: file.path }),
+			(text) => {
+				snippetCache.set(file.path, text);
+				if (asked === file.path) setShown({ label, note: file.summary, text, path: file.path });
+			},
 			() => asked === file.path && setShown({ label, note: "It could not be read.", text: "", path: file.path }),
 		);
 	};
@@ -719,7 +742,11 @@ export function Palette() {
 								when={activeMdPath()}
 								fallback={
 									<>
-										<p class="hint">Click a template or a kept snippet, or press Enter on it, to insert it at the cursor; or drag a template into the editor. Tab then moves between a template's fields.</p>
+										<p class="hint">
+											{activeBlocksView()
+												? "Click a template or kept snippet, or press Enter, to insert after the selected block; or drag it onto any block."
+												: "Click a template or a kept snippet, or press Enter on it, to insert it at the cursor; or drag a template into the editor. Tab then moves between a template's fields."}
+										</p>
 										<Rows label="Templates">
 											<For each={groups()}>
 												{(group) => (
@@ -749,7 +776,20 @@ export function Palette() {
 												<RowGroup head="Kept in this project">
 													<For each={keptSnippets()}>
 														{(file) => (
-															<Row class="tree-row palette-item kept" key={file.path} onActivate={() => void insertSnippet(file)} onFocus={() => showSnippet(file)} onPoint={() => showSnippet(file)} title={[file.title || file.name, file.summary, file.path].filter(Boolean).join("\n")}>
+															<Row
+																class="tree-row palette-item kept"
+																key={file.path}
+																draggable={true}
+																onDragStart={(e) => {
+																	e.dataTransfer?.setData("application/x-ssl-studio-snippet", file.path);
+																	const cached = snippetCache.get(file.path);
+																	if (cached !== undefined) e.dataTransfer?.setData("text/plain", cached);
+																}}
+																onActivate={() => void insertSnippet(file)}
+																onFocus={() => showSnippet(file)}
+																onPoint={() => showSnippet(file)}
+																title={[file.title || file.name, file.summary, file.path].filter(Boolean).join("\n")}
+															>
 																<span class="label">{file.title || file.name}</span>
 																<span class="meta">{/\.sql$/i.test(file.name) ? "SQL" : /\.(ssl|srvscr|ds)$/i.test(file.name) ? "SSL" : ""}</span>
 															</Row>

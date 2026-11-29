@@ -477,12 +477,16 @@ describe("Blocks — a drop on a documented procedure lands above its doc block 
 		expect(zone).toContain("const parent = parentOf(n);\n\t\t\treturn parent ? dropLine(parent, n) : n.start;");
 		expect(zone).toContain("onDragOver: (e: DragEvent) => (e.preventDefault(), setDropAt(line())),");
 		expect(zone).toContain("onDrop: (e: DragEvent) => drop(e, line()),");
-		// The three zones (a block's header, a statement, a blank line) are the only ones, and none works its line out itself.
-		expect(src.match(/\{\.\.\.dropZone\(\(\) => p\.node\)\}/g)?.length).toBe(3);
-		expect(src.match(/dropZone\(/g)?.length).toBe(3);
+		// Every node drop zone routes through dropZone(() => p.node) (using dropLine(parent, n)),
+		// and the only other drop handler is lineDropZone for region-end and end-of-file targets.
+		const spreads = src.match(/\{\.\.\.dropZone\(\(\) => p\.node\)\}/g)?.length ?? 0;
+		expect(spreads).toBeGreaterThanOrEqual(4);
+		expect(src.match(/dropZone\(/g)?.length).toBe(spreads);
 		expect(src).not.toContain("dropZone(() => p.node.start)");
-		expect(src.match(/onDrop/g)?.length).toBe(1);
-		// The mark is drawn on the block that starts at the line: the doc block's header, for a drop on its procedure.
-		expect(src.match(/drop: dropAt\(\) === p\.node\.start/g)?.length).toBe(3);
+		expect(src.match(/onDrop/g)?.length).toBe(2);
+		expect(src).toContain("onDrop: (e: DragEvent) => drop(e, target()),");
+		// Procedure cards mark their drop line on the outer card group (group()[0]!.start, the doc block's line).
+		expect(src).toContain("drop: dropAt() === group()[0]!.start");
+		expect(src.match(/drop: dropAt\(\) === p\.node\.start/g)?.length).toBeGreaterThanOrEqual(4);
 	});
 });

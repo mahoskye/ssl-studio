@@ -887,6 +887,60 @@ describe("R8C P1 — workspace switch, cancel openFolder, watcher race, recentTa
 		expect(documents.has("/ws/slow.ssl")).toBe(false);
 	});
 
+	test("navigation goAlong restores SSL Blocks mode and card line on Back (even for nearby doc jumps) and returns to Text on Forward", async () => {
+		rpcHandler = (method, args) => {
+			if (method === "read" && args[0] === "/ws/blocks.ssl") return { text: "line\n".repeat(80), mtime: 1, encoding: "utf-8" };
+			return null;
+		};
+
+		await openFile("/ws/blocks.ssl");
+		const doc = documents.get("/ws/blocks.ssl")!;
+		let curLine = 47;
+		editors[0] = {
+			getModel: () => doc.model,
+			getPosition: () => ({ lineNumber: curLine, column: 1 }),
+			setPosition: (pos: { lineNumber: number; column: number }) => {
+				curLine = pos.lineNumber;
+			},
+			getDomNode: () => ({ offsetParent: {} }),
+		} as any;
+
+		// Wait out any prior test's 60ms stepping window.
+		await new Promise((r) => setTimeout(r, 70));
+
+		// Start in Blocks mode on procedure at line 47.
+		setState((s) => {
+			s.groups[0]!.mode = "blocks";
+			s.cursor = { line: 47, column: 1 };
+		});
+		flush();
+		noteCursor({ path: "/ws/blocks.ssl", line: 47, column: 1 });
+
+		// Jump to its doc block at line 41 (only 6 lines away, < FAR = 10) in Text mode.
+		setState((s) => {
+			s.groups[0]!.mode = "text";
+			s.cursor = { line: 41, column: 1 };
+		});
+		curLine = 41;
+		flush();
+		noteCursor({ path: "/ws/blocks.ssl", line: 41, column: 1 });
+
+		// Mouse Back / Alt+Left must switch back into Blocks mode at line 47 without leaving a stale reveal behind.
+		await goAlong(-1);
+		flush();
+		expect(state.groups[0]!.mode).toBe("blocks");
+		expect(state.cursor.line).toBe(47);
+		expect(curLine).toBe(47);
+		expect(takeReveal("/ws/blocks.ssl")).toBeUndefined();
+
+		// Wait for stepping settle, then Forward returns to Text mode at line 41 with a clean reveal.
+		await new Promise((r) => setTimeout(r, 70));
+		await goAlong(1);
+		flush();
+		expect(state.groups[0]!.mode).toBe("text");
+		expect(takeReveal("/ws/blocks.ssl")).toEqual({ line: 41, column: 1 });
+	});
+
 	test("backend.ts ignores messages/open on replaced sockets and guards reconnect with connectSeq", async () => {
 		const delivered: string[] = [];
 		const off = on("fileChanged", ({ path }) => delivered.push(path));

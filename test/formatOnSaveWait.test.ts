@@ -58,6 +58,11 @@ describe("a save does not wait on a language server that does not answer", () =>
 	});
 	beforeEach(async () => {
 		resetAll();
+		// Formatting on save is opt-in by default (ADR 0054); opt in here to exercise the save-time format wait.
+		setState((s) => {
+			s.settings.formatOnSave = true;
+		});
+		flush();
 		// The refusals reach the saves that waited, and the silence of the test before is over.
 		await sleep(0);
 	});
@@ -69,9 +74,10 @@ describe("a save does not wait on a language server that does not answer", () =>
 		await disconnectTestRpc();
 	});
 
-	test("the wait that ships is two seconds, and a quarter of a second while the server is silent", () => {
+	test("the wait that ships is two seconds, and a quarter of a second while the server is silent; formatting & indent are opt-in by default", () => {
 		expect(shipped).toEqual({ answering: 2000, silent: 250 });
-		expect(DEFAULT_SETTINGS.formatOnSave).toBe(true);
+		expect(DEFAULT_SETTINGS.formatOnSave).toBe(false);
+		expect(DEFAULT_SETTINGS.indentOnType).toBe(false);
 	});
 
 	test("a server that never finishes starting: the file is written when the wait is up, as typed, and it is said", async () => {

@@ -1,11 +1,15 @@
-// Blocks mode: the open file as region frames, procedure cards, control-flow
-// blocks and code chips. A view of the text, never a copy: every action here
-// is a text edit on the model the text editor shows, so one undo stack serves
-// both modes (ADR 0002).
-import { Icon } from "../Icon";
+// Blocks mode: a Script & Procedure Card Workbench over the open SSL file —
+// structured file overview, class card, color-coded region lanes, rich procedure
+// cards with doc summaries, visibility/parameter/call chips, cross-region drag
+// reordering, and clean line-numbered code expanded on demand. Always a view of
+// the text, never a copy: every edit hits the Monaco model directly so one undo
+// stack serves both modes (ADR 0002).
+import { Icon, type IconName } from "../Icon";
+import { Menu, type MenuItem } from "../Menu";
 import { createEffect, createMemo, createSignal, createStore, For, Match, onCleanup, reconcile, Show, Switch, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { findCodeCitations } from "../../shared/codeCitations";
+import { snippetAsText, TEMPLATES } from "../../shared/houseStyle";
 import { dirName, isInside, joinPath, relativeTo, resolvePath } from "../../shared/paths";
 import { isCatalog } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
@@ -17,12 +21,60 @@ import { editors } from "../editor/EditorGroup";
 import { regionColor } from "../editor/regions";
 import { lspAnswering, session } from "../lsp/session";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
+import { noteCursor } from "../navigation";
 import { docs, isMarkdown } from "../project";
 import { canonical, documents, notify, openFile, setState, state } from "../state";
-import { buildTree, cardMove, cardOf, cutOut, dropLine, editBoxHeight, editedLines, foldsOf, formatStaysWithin, keepDepth, linesWithEdits, openFolds, pathTo, procedureGroups, rawSpans, regionNameRefusal, spanAfterSwap, splitHeader, staleNotice, staleReason, swapLines, treeFromSyntax, type FoldMemory, type Node, type Span, type SymbolIn } from "./model";
+import { registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
+import {
+	baseIndentOf,
+	buildTree,
+	canRelocateSpan,
+	cardMove,
+	cardOf,
+	cutOut,
+	dedentForDisplay,
+	dropLine,
+	editBoxHeight,
+	editedLines,
+	extractScriptCalls,
+	foldsOf,
+	formatStaysWithin,
+	indentForDrop,
+	insertionLineFor,
+	keepDepth,
+	linesWithEdits,
+	openFolds,
+	parseBannerSummary,
+	parseClassSummary,
+	parseDocBlockSummary,
+	parseParamDefaults,
+	parseVisibilityAnnotation,
+	pathTo,
+	procedureGroups,
+	rawSpans,
+	regionNameRefusal,
+	relocateCard,
+	spanAfterSwap,
+	splitHeader,
+	staleNotice,
+	staleReason,
+	summarizeEntryNodes,
+	swapLines,
+	treeFromSyntax,
+	type CardCallRef,
+	type CardCallerRef,
+	type FoldMemory,
+	type Node,
+	type ProcCallInfo,
+	type Span,
+	type SymbolIn,
+} from "./model";
 
 import { ticketRefsIn, type TicketSegment } from "../../shared/editorDocHelpers";
 export { ticketRefsIn, type TicketSegment };
+
+const CARD_DRAG_MIME = "application/x-ssl-studio-card";
+type DraggedCardPayload = { kind: "procedure" | "region"; start: number; end: number; focusStart: number; name?: string };
 
 type BlockPlanBadge = { path: string; title: string; steps: number };
 type BlockDocCitation = { docPath: string; docTitle: string; docLine: number; from: number; to: number; drifted?: boolean };
@@ -45,7 +97,17 @@ function collectProcedureNames(node: Node): string[] {
 
 // What is folded outlives the view, which is made anew for each tab and each switch to Blocks (`FoldMemory`, model.ts).
 const collapsedByPath: FoldMemory = new Map();
+/** Which cards have their embedded code pane expanded on demand, remembered per file across tab/mode switches. */
+const codeOpenByPath = new Map<string, Set<string>>();
+/** Scroll position in Blocks mode, remembered per file so Back returns to the exact place. */
+const scrollTopByPath = new Map<string, number>();
 let collapsedRoot: string | undefined;
+
+function codeOpenFor(path: string): Set<string> {
+	let set = codeOpenByPath.get(path);
+	if (!set) codeOpenByPath.set(path, (set = new Set()));
+	return set;
+}
 
 function toSymbols(list: monaco.languages.DocumentSymbol[]): SymbolIn[] {
 	return list.map((s) => ({
@@ -79,7 +141,20 @@ export function BlocksView(props: { path: string; group: number }) {
 	 */
 	const [read, setRead] = createSignal(0);
 	const [editing, setEditing] = createSignal<string | null>(null);
-	const [dropAt, setDropAt] = createSignal<number | null>(null);
+	const [rawDropAt, setDropAt] = createSignal<number | null>(null);
+	const [draggingCard, setDraggingCard] = createSignal<DraggedCardPayload | null>(null);
+	const dropAt = () => {
+		const at = rawDropAt();
+		if (at === null) return null;
+		const drag = draggingCard();
+		return drag && !canRelocateSpan(tree.root, drag, drag.kind, at) ? null : at;
+	};
+	const [filterOpen, setFilterOpen] = createSignal(false);
+	const [filterText, setFilterText] = createSignal("");
+	const [rawBannerOpen, setRawBannerOpen] = createSignal(false);
+	const [codeOpenVersion, setCodeOpenVersion] = createSignal(0);
+	const [markersVersion, setMarkersVersion] = createSignal(0);
+	let filterInput: HTMLInputElement | undefined;
 	/** Why the structure could not be read, when it could not: said in the view, with a way to try again. */
 	const [failed, setFailed] = createSignal<string | null>(null);
 	const collapsed = () => foldsOf(collapsedByPath, props.path);
@@ -91,6 +166,12 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (!n.fold) return;
 		collapsed().has(n.fold) ? collapsed().delete(n.fold) : collapsed().add(n.fold);
 		setCollapseVersion((v) => v + 1);
+	};
+	const isCodeOpen = (key: string) => (codeOpenVersion(), codeOpenFor(props.path).has(key));
+	const toggleCodeOpen = (key: string) => {
+		const set = codeOpenFor(props.path);
+		set.has(key) ? set.delete(key) : set.add(key);
+		setCodeOpenVersion((v) => v + 1);
 	};
 
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -106,16 +187,43 @@ export function BlocksView(props: { path: string; group: number }) {
 		clearTimeout(timer);
 		timer = undefined;
 	});
-	// Clear per-file fold memory when switching workspaces.
+	// Clear per-file fold & expanded-code memory when switching workspaces.
 	const workspaceRoot = createMemo(() => state.workspace?.root);
 	createEffect(
 		() => workspaceRoot(),
 		(root) => {
 			if (collapsedRoot !== undefined && collapsedRoot !== root) {
 				collapsedByPath.clear();
+				codeOpenByPath.clear();
+				scrollTopByPath.clear();
 				setCollapseVersion((v) => v + 1);
+				setCodeOpenVersion((v) => v + 1);
 			}
 			collapsedRoot = root;
+		},
+	);
+	// Reset workbench filter when switching to another file.
+	createEffect(
+		() => props.path,
+		() => {
+			setFilterText("");
+			setFilterOpen(false);
+			setRawBannerOpen(false);
+		},
+		{ defer: true },
+	);
+	// Track live Monaco diagnostic markers for this file so cards show real error/warning badges.
+	createEffect(
+		() => props.path,
+		(path) => {
+			const model = documents.get(path)?.model;
+			if (!model || model.isDisposed()) return;
+			const uriStr = model.uri.toString();
+			const sub = monaco.editor.onDidChangeMarkers((uris) => {
+				if (uris.some((u) => u.toString() === uriStr)) setMarkersVersion((v) => v + 1);
+			});
+			setMarkersVersion((v) => v + 1);
+			return () => sub.dispose();
 		},
 	);
 	const pathAndLsp = createMemo(() => `${props.path}\u0000${state.lsp.state}`);
@@ -224,33 +332,49 @@ export function BlocksView(props: { path: string; group: number }) {
 		const comment = path.findIndex((n) => n.kind === "comment");
 		return (comment >= 0 ? path[comment] : path.at(-1))?.key ?? null;
 	};
-	const select = (n: Span, focusText = false) => {
-		const editor = editors[props.group];
+	const clampLine = (line: number) => {
 		const model = doc()?.model;
-		if (model && !model.isDisposed()) {
-			const lineCount = model.getLineCount();
-			const start = Math.max(1, Math.min(n.start, lineCount));
-			const end = Math.max(start, Math.min(n.end, lineCount));
-			const maxCol = model.getLineMaxColumn(end);
-			editor?.setSelection(new monaco.Range(start, 1, end, maxCol));
-		} else {
-			editor?.setSelection(new monaco.Range(n.start, 1, n.end, 1));
-		}
+		const lineCount = model && !model.isDisposed() ? model.getLineCount() : Math.max(1, line);
+		return Math.max(1, Math.min(line, lineCount));
+	};
+	/** Records the current Blocks scroll & card anchor on the Back/Forward trail before leaving Blocks mode or this file. */
+	const leaveBlocksForNav = (anchorLine?: number) => {
+		if (scroller) scrollTopByPath.set(props.path, scroller.scrollTop);
+		const backLine = clampLine(anchorLine ?? state.cursor.line ?? 1);
+		noteCursor({ path: props.path, line: backLine, column: 1 });
+	};
+	const select = (n: Span, focusText = false, anchorLine?: number) => {
+		const editor = editors[props.group];
+		const line = clampLine(n.start);
+		if (focusText) leaveBlocksForNav(anchorLine ?? state.cursor.line ?? line);
 		setState((s) => {
 			s.activeGroup = props.group;
-			s.cursor = { line: n.start, column: 1 };
+			s.cursor = { line, column: 1 };
 			if (focusText && s.groups[props.group]) s.groups[props.group]!.mode = "text";
 		});
+		// Keep a collapsed caret (nothing selected) so jumping to Text never highlights the whole block or comment.
+		editor?.setPosition({ lineNumber: line, column: 1 });
 		if (focusText) {
 			queueMicrotask(() => {
-				editor?.revealLineInCenter(n.start);
+				editor?.setPosition({ lineNumber: line, column: 1 });
+				editor?.revealLineInCenter(line);
 				editor?.focus();
+				noteCursor({ path: props.path, line, column: 1 });
 			});
 		}
 	};
 
 	const runBlockCommand = (n: Node, commandId: string) => {
 		select(n);
+		// Citation, decision, and agent-ask commands operate on the block's full line span.
+		const editor = editors[props.group];
+		const model = doc()?.model;
+		if (model && !model.isDisposed()) {
+			const lineCount = model.getLineCount();
+			const start = Math.max(1, Math.min(n.start, lineCount));
+			const end = Math.max(start, Math.min(n.end, lineCount));
+			editor?.setSelection(new monaco.Range(start, 1, end, model.getLineMaxColumn(end)));
+		}
 		void import("../commands").then((m) => m.runCommand(commandId));
 	};
 
@@ -280,24 +404,8 @@ export function BlocksView(props: { path: string; group: number }) {
 								title={`${td().ticket}${td().title ? `: ${td().title}` : ""}${td().status ? ` (${td().status})` : ""} — click to open ticket`}
 								onClick={(e) => {
 									e.stopPropagation();
+									leaveBlocksForNav();
 									void openFile(td().path);
-								}}
-								style={{
-									display: "inline-flex",
-									"align-items": "center",
-									padding: "0 6px",
-									margin: "0 1px",
-									"border-radius": "999px",
-									border: "1px solid color-mix(in srgb, var(--accent) 36%, transparent)",
-									background: "color-mix(in srgb, var(--accent) 12%, transparent)",
-									color: "var(--accent)",
-									"font-family": "var(--ui-font)",
-									"font-size": "var(--text-xs)",
-									"font-style": "normal",
-									"font-weight": "600",
-									"line-height": "1.45",
-									cursor: "pointer",
-									"vertical-align": "baseline",
 								}}
 							>
 								{seg.text}
@@ -438,6 +546,60 @@ export function BlocksView(props: { path: string; group: number }) {
 			if (!prev || (cit.drifted && !prev.drifted)) docSeen.set(k, cit);
 		}
 		return { plans: [...planSeen.values()], docs: [...docSeen.values()] };
+	};
+
+	// Live call relationships from starlims-lsp (`ssl/callGraph`) for procedure & entry cards.
+	const [callsRetry, setCallsRetry] = createSignal(0);
+	let callsRetryTimer: ReturnType<typeof setTimeout> | undefined;
+	onCleanup(() => {
+		clearTimeout(callsRetryTimer);
+		callsRetryTimer = undefined;
+	});
+	createEffect(
+		() => props.path,
+		() => {
+			clearTimeout(callsRetryTimer);
+			callsRetryTimer = undefined;
+			setCallsRetry(0);
+		},
+		{ defer: true },
+	);
+	const [scriptCalls] = createAsyncQuery(
+		() => (state.lsp.state === "running" && session.supports("ssl/callGraph") ? `${props.path}\u0000${read()}\u0000${callsRetry()}` : ""),
+		async (): Promise<Map<string, ProcCallInfo>> => {
+			const { path, model, attempt } = untrack(() => ({ path: props.path, model: doc()?.model, attempt: callsRetry() }));
+			if (!model || model.isDisposed()) return new Map();
+			const res = await session.request("ssl/callGraph", { textDocument: { uri: model.uri.toString() } }).catch(() => null);
+			if (res?.indexing && attempt < 5) {
+				clearTimeout(callsRetryTimer);
+				callsRetryTimer = setTimeout(() => setCallsRetry((v) => v + 1), 600);
+			}
+			return extractScriptCalls(res, path, (uri) => monaco.Uri.parse(uri).fsPath, canonical);
+		},
+	);
+
+	// Live Monaco diagnostics tallied per card span.
+	const fileMarkers = createMemo(() => {
+		markersVersion();
+		const model = doc()?.model;
+		if (!model || model.isDisposed()) return [] as monaco.editor.IMarker[];
+		return monaco.editor.getModelMarkers({ resource: model.uri });
+	});
+	const diagnosticsIn = (span: Span) => {
+		let errors = 0;
+		let warnings = 0;
+		let firstLine = 0;
+		for (const m of fileMarkers()) {
+			if (m.startLineNumber > span.end || m.endLineNumber < span.start) continue;
+			if (m.severity === monaco.MarkerSeverity.Error) {
+				errors++;
+				if (!firstLine) firstLine = m.startLineNumber;
+			} else if (m.severity === monaco.MarkerSeverity.Warning) {
+				warnings++;
+				if (!firstLine) firstLine = m.startLineNumber;
+			}
+		}
+		return { errors, warnings, firstLine };
 	};
 
 	const isTreeFresh = (model: monaco.editor.ITextModel | undefined): model is monaco.editor.ITextModel =>
@@ -703,18 +865,38 @@ export function BlocksView(props: { path: string; group: number }) {
 	const drop = (e: DragEvent, line: number) => {
 		e.preventDefault();
 		setDropAt(null);
+		setDraggingCard(null);
 		const model = doc()?.model;
 		if (!canChange(model)) return;
+		const cardRaw = e.dataTransfer?.getData(CARD_DRAG_MIME);
+		if (cardRaw) {
+			void dropCardPayload(cardRaw, line);
+			return;
+		}
 		const text = e.dataTransfer?.getData("text/plain");
-		if (!text) return;
-		const targetLine = Math.max(1, Math.min(line, model.getLineCount()));
+		if (!text) {
+			const snippetPath = e.dataTransfer?.getData("application/x-ssl-studio-snippet");
+			if (snippetPath) void dropSnippetFile(snippetPath, line);
+			return;
+		}
+		const lineCount = model.getLineCount();
+		const append = line > lineCount;
+		const lastLineEmpty = model.getLineContent(lineCount).length === 0;
+		const targetLine = append ? (lastLineEmpty ? lineCount : lineCount + 1) : Math.max(1, Math.min(line, lineCount));
+		const opts = model.getOptions();
+		const indentUnit = opts.insertSpaces ? " ".repeat(opts.tabSize) : "\t";
 		const eol = model.getEOL();
-		const inserted = text.replace(/\r?\n/g, "\n").replace(/\n?$/, "\n");
+		const inserted = indentForDrop(model.getLinesContent(), targetLine, text, tree.root, indentUnit).replace(/\n?$/, "\n");
 		model.pushStackElement();
-		model.pushEditOperations([], [{ range: new monaco.Range(targetLine, 1, targetLine, 1), text: inserted.replace(/\n/g, eol) }], () => null);
-		// The lines put in are formatted where they stand. How deep they sit in the block they were dropped into is
-		// not theirs alone to say: a format of the procedure, or the save, settles that.
-		notify("Inserted. Format or save to settle its layout.");
+		if (append) {
+			const lastCol = model.getLineMaxColumn(lineCount);
+			const prefix = lastLineEmpty ? "" : eol;
+			const body = inserted.replace(/\n$/, "");
+			model.pushEditOperations([], [{ range: new monaco.Range(lineCount, lastCol, lineCount, lastCol), text: `${prefix}${body.replace(/\n/g, eol)}` }], () => null);
+		} else {
+			model.pushEditOperations([], [{ range: new monaco.Range(targetLine, 1, targetLine, 1), text: inserted.replace(/\n/g, eol) }], () => null);
+		}
+		select(editedLines(targetLine, inserted, model.getLineCount()));
 		void formatEdited(editedLines(targetLine, inserted, model.getLineCount()));
 	};
 	/**
@@ -731,61 +913,339 @@ export function BlocksView(props: { path: string; group: number }) {
 		};
 		return {
 			onDragOver: (e: DragEvent) => (e.preventDefault(), setDropAt(line())),
-			onDragLeave: () => setDropAt(null),
+			onDragLeave: (e: DragEvent) => {
+				if (!(e.currentTarget as HTMLElement | null)?.contains(e.relatedTarget as globalThis.Node | null)) setDropAt(null);
+			},
 			onDrop: (e: DragEvent) => drop(e, line()),
 		};
 	};
 
 	// Out of the Tab order: the keys on the view do the same (see onKey), and the buttons show for the selected block.
+	const dropCardPayload = async (rawPayload: string, line: number) => {
+		const model = doc()?.model;
+		if (!canChange(model)) return;
+		let payload: DraggedCardPayload;
+		try {
+			payload = JSON.parse(rawPayload) as DraggedCardPayload;
+		} catch {
+			return;
+		}
+		const card: Span = { start: payload.start, end: payload.end };
+		if (!within(card)) return;
+		const kind = payload.kind === "region" ? "region" : "procedure";
+		if (!canRelocateSpan(tree.root, card, kind, line)) return;
+		const moved = relocateCard(model.getLinesContent(), card, line);
+		if (!moved) return;
+		const raw = rawSpans(tree.root, { start: moved.start, end: moved.end }).map(moved.mapSpan);
+		replaceLines(moved.start, moved.end, moved.lines.join("\n"), false);
+		noteOwnEdit();
+		await formatLines(moved.start, moved.start + moved.lines.length - 1, raw);
+		if (model.isDisposed() || doc()?.model !== model) return;
+		const focusOffset = Math.max(0, payload.focusStart - card.start);
+		const height = Math.max(0, card.end - payload.focusStart);
+		select({ start: moved.newStart + focusOffset, end: moved.newStart + focusOffset + height });
+		editedHere();
+	};
+	const insertRawAt = (line: number, text: string): boolean => {
+		const model = doc()?.model;
+		if (!canChange(model) || !text) return false;
+		const lineCount = model.getLineCount();
+		const append = line > lineCount;
+		const lastLineEmpty = model.getLineContent(lineCount).length === 0;
+		const targetLine = append ? (lastLineEmpty ? lineCount : lineCount + 1) : Math.max(1, Math.min(line, lineCount));
+		const opts = model.getOptions();
+		const indentUnit = opts.insertSpaces ? " ".repeat(opts.tabSize) : "\t";
+		const eol = model.getEOL();
+		const inserted = indentForDrop(model.getLinesContent(), targetLine, text, tree.root, indentUnit).replace(/\n?$/, "\n");
+		model.pushStackElement();
+		if (append) {
+			const lastCol = model.getLineMaxColumn(lineCount);
+			const prefix = lastLineEmpty ? "" : eol;
+			const body = inserted.replace(/\n$/, "");
+			model.pushEditOperations([], [{ range: new monaco.Range(lineCount, lastCol, lineCount, lastCol), text: `${prefix}${body.replace(/\n/g, eol)}` }], () => null);
+		} else {
+			model.pushEditOperations([], [{ range: new monaco.Range(targetLine, 1, targetLine, 1), text: inserted.replace(/\n/g, eol) }], () => null);
+		}
+		const span = editedLines(targetLine, inserted, model.getLineCount());
+		select(span);
+		void formatEdited(span);
+		return true;
+	};
+	const dropSnippetFile = async (snippetPath: string, line: number) => {
+		const startPath = props.path;
+		const startVer = doc()?.model.getVersionId();
+		let text: string;
+		try {
+			const res = await backend.read(snippetPath);
+			if (res.binary) return;
+			text = res.text;
+		} catch (e: any) {
+			return notify(`The snippet could not be read: ${e?.message ?? e}`, "error");
+		}
+		const model = doc()?.model;
+		if (props.path !== startPath || !model || model.isDisposed() || model.getVersionId() !== startVer) return;
+		insertRawAt(line, text);
+	};
+	const endLine = () => (doc()?.model.getLineCount() ?? 0) + 1;
+	const lineDropZone = (target: () => number) => ({
+		onDragOver: (e: DragEvent) => (e.preventDefault(), setDropAt(target())),
+		onDragLeave: (e: DragEvent) => {
+			if (!(e.currentTarget as HTMLElement | null)?.contains(e.relatedTarget as globalThis.Node | null)) setDropAt(null);
+		},
+		onDrop: (e: DragEvent) => drop(e, target()),
+	});
+	const addNewProcedure = () => {
+		const tpl = TEMPLATES.find((t) => t.id === "procedure");
+		if (!tpl) return;
+		const model = doc()?.model;
+		if (!canChange(model)) return;
+		const target = insertionLineFor(tree.root, selectedNode(), model.getLineCount(), isCollapsed);
+		insertRawAt(target, `\n${snippetAsText(tpl.body())}`);
+	};
+	const addNewRegion = async () => {
+		const model = doc()?.model;
+		if (!canChange(model)) return;
+		let name = await ask("Name of the new region");
+		while (name && regionNameRefusal(name)) {
+			notify(regionNameRefusal(name)!);
+			name = await ask("Name of the new region", name);
+		}
+		if (!name) return;
+		if (model.isDisposed() || doc()?.model !== model) return;
+		insertRawAt(endLine(), `\n/* region ${name};\n\n/* endregion;\n`);
+	};
+	const scrollToLocalProcedure = (procName: string, fromLine?: number) => {
+		const target = findProcedureByName(tree.root, procName);
+		if (!target) return;
+		leaveBlocksForNav(fromLine);
+		select(target);
+		noteCursor({ path: props.path, line: target.start, column: 1 });
+		const el = scroller?.querySelector<HTMLElement>(`[data-proc-name="${CSS.escape(procName.toLowerCase())}"]`);
+		el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+	};
+	const openCallTarget = (call: CardCallRef, anchorLine?: number) => {
+		if (call.kind === "local" && call.targetProc) {
+			scrollToLocalProcedure(call.targetProc, anchorLine);
+			return;
+		}
+		if (call.targetPath) {
+			leaveBlocksForNav(anchorLine);
+			void openFile(call.targetPath, call.targetLine ? { reveal: { line: call.targetLine } } : undefined);
+			return;
+		}
+		if (call.siteLine) select({ start: call.siteLine, end: call.siteLine }, true, anchorLine);
+	};
+	const scriptName = createMemo(() => props.path.replace(/\\/g, "/").split("/").pop()?.replace(/\.[^.]+$/, "") || "Script");
+	const openCallersPicker = (procName: string, callers: CardCallerRef[], anchorLine?: number) => {
+		if (!callers.length) return;
+		if (callers.length === 1) {
+			const c = callers[0]!;
+			if (c.local) {
+				if (c.name.endsWith(" (main)")) {
+					leaveBlocksForNav(anchorLine);
+					select({ start: c.line, end: c.line });
+					noteCursor({ path: props.path, line: c.line, column: 1 });
+					scroller?.querySelector<HTMLElement>(".wb-main-body")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+				} else {
+					scrollToLocalProcedure(c.name, anchorLine);
+				}
+			} else {
+				leaveBlocksForNav(anchorLine);
+				void openFile(c.path, { reveal: { line: c.line } });
+			}
+			return;
+		}
+		void (async () => {
+			const items: QuickPickOption<CardCallerRef>[] = callers.map((c) => ({
+				value: c,
+				label: c.name,
+				icon: c.local ? "symbol-method" : "go-to-file",
+				description: `Line ${c.line}`,
+				detail: c.local ? "This script" : relativeTo(state.workspace?.root, c.path).replace(/\\/g, "/"),
+			}));
+			const picked = await quickPick<CardCallerRef>({
+				title: `Callers of ${procName}`,
+				placeholder: "Filter callers…",
+				items,
+			});
+			if (!picked) return;
+			if (picked.local && !picked.name.endsWith(" (main)")) scrollToLocalProcedure(picked.name, anchorLine);
+			else if (picked.local) {
+				leaveBlocksForNav(anchorLine);
+				select({ start: picked.line, end: picked.line });
+				noteCursor({ path: props.path, line: picked.line, column: 1 });
+				scroller?.querySelector<HTMLElement>(".wb-main-body")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+			} else {
+				leaveBlocksForNav(anchorLine);
+				void openFile(picked.path, { reveal: { line: picked.line } });
+			}
+		})();
+	};
+	const findProcedureByName = (from: Node | null, name: string): Node | null => {
+		if (!from) return null;
+		const want = name.toLowerCase();
+		for (const c of from.children) {
+			if (c.kind === "procedure" && c.name?.toLowerCase() === want) return c;
+			const nested = findProcedureByName(c, name);
+			if (nested) return nested;
+		}
+		return null;
+	};
+	const cardGroupOf = (proc: Node): { group: Node[]; docNode?: Node; annNode?: Node; card: Span } => {
+		const parent = parentOf(proc);
+		if (!parent) return { group: [proc], card: { start: proc.start, end: proc.end } };
+		const group = procedureGroups(parent.children).find((g) => g.includes(proc)) ?? [proc];
+		const docNode = group.find((n) => n.kind === "comment" && n.doc);
+		const annNode = group.find((n) => n.kind === "comment" && !n.doc);
+		return { group, docNode, annNode, card: { start: group[0]!.start, end: group.at(-1)!.end } };
+	};
+	const belongsToProcedureCard = (node: Node): boolean => {
+		if (node.kind === "procedure") return false;
+		const parent = parentOf(node);
+		if (!parent) return false;
+		const group = procedureGroups(parent.children).find((g) => g.includes(node));
+		return Boolean(group && group.length > 1 && group.at(-1)?.kind === "procedure");
+	};
+	const openWorkbenchFilter = () => {
+		setFilterOpen(true);
+		queueMicrotask(() => {
+			filterInput?.focus();
+			filterInput?.select();
+		});
+	};
+
+	const moreMenuItems = (node: Node): MenuItem[] => {
+		select(node);
+		const items: MenuItem[] = [];
+		if (node.kind === "procedure") {
+			const { docNode } = cardGroupOf(node);
+			items.push({
+				label: `Show ${node.name || "procedure"} in Call Graph`,
+				run: () => void import("../graph/GraphView").then((m) => m.openGraphFocusedOn(props.path, node.name)),
+			});
+			if (docNode) {
+				items.push({
+					label: "Edit doc block in Text",
+					run: () => select(docNode, true, node.start),
+				});
+			}
+		}
+		items.push(
+			{ label: "Wrap in a region…", run: () => void wrap(node) },
+			"separator",
+			{ label: "Copy Markdown code citation", run: () => runBlockCommand(node, "copy-code-citation") },
+			{ label: "New decision about this block…", run: () => runBlockCommand(node, "new-decision") },
+			{ label: "Ask the Agent about this block…", run: () => runBlockCommand(node, "agent-ask") },
+			"separator",
+			{ label: "Delete block", keys: "Del", run: () => void remove(node) },
+		);
+		return items;
+	};
+
 	const Tools = (t: { node: Node }) => (
-		<span class="block-tools" onClick={(e) => e.stopPropagation()}>
-			<Show when={t.node.kind === "procedure"}>
-				<button
-					tabindex={-1}
-					title={`Show ${t.node.name || "procedure"} in Call Graph`}
-					aria-label="Show in Call Graph"
-					onClick={() => void import("../graph/GraphView").then((m) => m.openGraphFocusedOn(props.path, t.node.name))}
-				>
-					<Icon name="references" />
-				</button>
-			</Show>
-			<button tabindex={-1} title="Copy Markdown code citation" aria-label="Copy Markdown code citation" onClick={() => runBlockCommand(t.node, "copy-code-citation")}>
-				<Icon name="quote" />
-			</button>
-			<button tabindex={-1} title="New decision about this block…" aria-label="New decision about this block" onClick={() => runBlockCommand(t.node, "new-decision")}>
-				<Icon name="lightbulb" />
-			</button>
-			<button tabindex={-1} title="Ask the Agent about this block…" aria-label="Ask the Agent about this block" onClick={() => runBlockCommand(t.node, "agent-ask")}>
-				<Icon name="sparkle" />
-			</button>
-			<button tabindex={-1} title="Move up (Alt+Up)" aria-label="Move up" onClick={() => void move(t.node, -1)}>
+		<span class="block-tools" onClick={(e) => e.stopPropagation()} onDblClick={(e) => e.stopPropagation()}>
+			<button type="button" tabindex={-1} title="Move up (Alt+Up)" aria-label="Move up" onClick={() => void move(t.node, -1)}>
 				<Icon name="arrow-up" />
 			</button>
-			<button tabindex={-1} title="Move down (Alt+Down)" aria-label="Move down" onClick={() => void move(t.node, 1)}>
+			<button type="button" tabindex={-1} title="Move down (Alt+Down)" aria-label="Move down" onClick={() => void move(t.node, 1)}>
 				<Icon name="arrow-down" />
 			</button>
-			<button tabindex={-1} title="Wrap in a region" aria-label="Wrap in a region" onClick={() => void wrap(t.node)}>
-				<Icon name="symbol-namespace" />
-			</button>
-			<button tabindex={-1} title="Show in text" aria-label="Show in text" onClick={() => select(t.node, true)}>
+			<button type="button" tabindex={-1} title="Show in text" aria-label="Show in text" onClick={() => select(t.node, true)}>
 				<Icon name="go-to-file" />
 			</button>
-			<button tabindex={-1} title="Delete (Delete)" aria-label="Delete this block" onClick={() => void remove(t.node)}>
-				<Icon name="trash" />
-			</button>
+			<Menu floating label="More block actions" title="More actions…" items={() => moreMenuItems(t.node)}>
+				<Icon name="ellipsis" />
+			</Menu>
 		</span>
 	);
 
 	// --- the keyboard: the selected block is the one the text cursor is in -------------
 
-	/** Every block that is showing, top to bottom: a folded block hides what is in it. */
+	const procCodeKey = (n: Node) => n.fold ?? n.key;
+	const hasRawInside = (n: Node): boolean => rawSpans(n, { start: n.start, end: n.end }).length > 0;
+	const hasProceduresOrRegions = createMemo(() => {
+		const root = tree.root;
+		if (!root) return false;
+		return root.children.some((c) => c.kind === "region" || c.kind === "procedure");
+	});
+	const isEntryCodeOpen = (entryKey: string, defaultOpen = !hasProceduresOrRegions()) =>
+		(codeOpenVersion(), defaultOpen ? !codeOpenFor(props.path).has(`closed:${entryKey}`) : codeOpenFor(props.path).has(entryKey));
+	const toggleEntryCodeOpen = (entryKey: string, defaultOpen = !hasProceduresOrRegions()) => {
+		const set = codeOpenFor(props.path);
+		if (defaultOpen) {
+			const closedKey = `closed:${entryKey}`;
+			set.has(closedKey) ? set.delete(closedKey) : set.add(closedKey);
+		} else {
+			set.has(entryKey) ? set.delete(entryKey) : set.add(entryKey);
+		}
+		setCodeOpenVersion((v) => v + 1);
+	};
+
+	// Live workbench filter matching (procedures, regions, doc summaries, params, and calls).
+	const normFilter = createMemo(() => filterText().trim().toLowerCase());
+	const procMatchesFilter = (proc: Node): boolean => {
+		const q = normFilter();
+		if (!q) return true;
+		if (proc.name?.toLowerCase().includes(q)) return true;
+		if (proc.params?.some((param) => param.toLowerCase().includes(q))) return true;
+		const { docNode, annNode } = cardGroupOf(proc);
+		if (docNode && lines(docNode).toLowerCase().includes(q)) return true;
+		if (annNode && lines(annNode).toLowerCase().includes(q)) return true;
+		const calls = scriptCalls()?.get((proc.name ?? "").toLowerCase());
+		if (calls?.outgoing.some((c) => c.label.toLowerCase().includes(q))) return true;
+		return false;
+	};
+	const regionMatchesFilter = (region: Node): boolean => {
+		const q = normFilter();
+		if (!q) return true;
+		if (region.name?.toLowerCase().includes(q)) return true;
+		return region.children.some((c) => (c.kind === "procedure" && procMatchesFilter(c)) || (c.kind === "region" && regionMatchesFilter(c)));
+	};
+
+	const scriptStats = createMemo(() => {
+		read();
+		const root = tree.root;
+		const model = doc()?.model;
+		const totalLines = model && !model.isDisposed() ? model.getLineCount() : 0;
+		if (!root) return { regions: 0, procedures: 0, matchedProcedures: 0, isClass: false, totalLines };
+		let regions = 0;
+		let procedures = 0;
+		let matchedProcedures = 0;
+		let isClass = false;
+		const walk = (n: Node) => {
+			for (const c of n.children) {
+				if (c.kind === "region") regions++;
+				if (c.kind === "procedure") {
+					procedures++;
+					if (procMatchesFilter(c)) matchedProcedures++;
+				}
+				if (c.kind === "block" && c.classHead) isClass = true;
+				walk(c);
+			}
+		};
+		walk(root);
+		return { regions, procedures, matchedProcedures, isClass, totalLines };
+	});
+
+	/** Every block that is showing, top to bottom: folded regions and closed code frames stay skipped. */
 	const visible = () => {
 		const out: Node[] = [];
 		const walk = (n: Node) => {
 			for (const child of n.children) {
-				if (child.kind === "blank") continue;
+				if (child.kind === "blank" || belongsToProcedureCard(child)) continue;
+				if (child.kind === "procedure") {
+					if (!procMatchesFilter(child)) continue;
+					out.push(child);
+					if (isCodeOpen(procCodeKey(child)) || hasRawInside(child)) walk(child);
+					continue;
+				}
+				if (child.kind === "region") {
+					if (!regionMatchesFilter(child)) continue;
+					out.push(child);
+					if (!isCollapsed(child)) walk(child);
+					continue;
+				}
 				out.push(child);
-				// A comment's lines are not blocks of their own: the keys step over them.
 				if (!isCollapsed(child) && child.kind !== "comment") walk(child);
 			}
 		};
@@ -796,6 +1256,23 @@ export function BlocksView(props: { path: string; group: number }) {
 		const key = selectedKey();
 		return key ? visible().find((n) => n.key === key) ?? null : null;
 	};
+	// Expose this mounted BlocksView to the Palette panel so clicking a template or kept snippet inserts directly here.
+	createEffect(
+		() => ({ group: props.group, path: props.path }),
+		({ group, path }) => {
+			const handle: BlocksBridgeHandle = {
+				path,
+				insertText: (text: string) => {
+					const model = doc()?.model;
+					if (!canChange(model)) return false;
+					const target = insertionLineFor(tree.root, selectedNode(), model.getLineCount(), isCollapsed);
+					return insertRawAt(target, text);
+				},
+			};
+			registerBlocksView(group, handle);
+			return () => unregisterBlocksView(group, handle);
+		},
+	);
 	const editable = (n: Node) => n.kind === "text" || n.kind === "raw";
 	const onKey = (e: KeyboardEvent) => {
 		// An edit kept open because it could not be made yet is dropped with Escape from anywhere in the view, as
@@ -810,6 +1287,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		// Undo and redo are the text's own: one history for both views.
 		if (mod && key === "z") return done(), void editor?.trigger("blocks", e.shiftKey ? "redo" : "undo", null);
 		if (mod && key === "y") return done(), void editor?.trigger("blocks", "redo", null);
+		if (mod && key === "f") return done(), openWorkbenchFilter();
 		if (mod) return;
 		const list = visible();
 		const node = selectedNode();
@@ -822,6 +1300,14 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (key === "Home") return done(), go(list[0]);
 		if (key === "End") return done(), go(list.at(-1));
 		if (!node) return;
+		if (node.kind === "procedure") {
+			const cKey = procCodeKey(node);
+			if (key === "ArrowLeft" && isCodeOpen(cKey)) return done(), toggleCodeOpen(cKey);
+			if (key === "ArrowRight" && !isCodeOpen(cKey)) return done(), toggleCodeOpen(cKey);
+			if (key === "Enter" || key === " " || key === "F2") return done(), toggleCodeOpen(cKey);
+			if (key === "Delete") return done(), void remove(node);
+			return;
+		}
 		if (key === "ArrowLeft" && node.children.length && !isCollapsed(node)) return done(), toggle(node);
 		if (key === "ArrowRight" && node.children.length && isCollapsed(node)) return done(), toggle(node);
 		if (key === "Enter" || key === "F2") return done(), editable(node) ? setEditing(node.key) : headerParts(node) ? setEditing(conditionKey(node)) : toggle(node);
@@ -829,6 +1315,21 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (key === "Delete") return done(), void remove(node);
 	};
 	let scroller: HTMLDivElement | undefined;
+	let restoredScroll = false;
+	// Restore saved scroll position when returning to Blocks mode (e.g. via Mouse Back / Alt+Left).
+	createEffect(
+		() => ({ ready: Boolean(tree.root), path: props.path }),
+		({ ready, path }) => {
+			if (!ready || restoredScroll) return;
+			restoredScroll = true;
+			const savedTop = scrollTopByPath.get(path);
+			queueMicrotask(() => {
+				if (!scroller) return;
+				if (savedTop !== undefined) scroller.scrollTop = savedTop;
+				scroller.querySelector(".selected")?.scrollIntoView({ block: "nearest" });
+			});
+		},
+	);
 	// The selected block is kept in view, whether the keys here moved it or the text cursor did.
 	const selectedKeyMemo = createMemo(selectedKey);
 	createEffect(
@@ -881,8 +1382,7 @@ export function BlocksView(props: { path: string; group: number }) {
 							onBlur={(e) => commitCondition(props.node, e.currentTarget.value)}
 						/>
 					</Show>
-					{/* What closes the line stands against the condition, as it does in the text: "DueRule;", not "DueRule ;". */}
-					<span class={{ "b-tight": /^[;),]/.test((parts().after + parts().rest).trim()) }}>
+					<span class="b-after">
 						<Code text={(parts().after + parts().rest).trim()} />
 					</span>
 				</span>
@@ -890,73 +1390,22 @@ export function BlocksView(props: { path: string; group: number }) {
 		</Show>
 	);
 
-	// A procedure is drawn with its doc block, and the annotation between them, as one card.
-	const Children = (props: { node: Node }) => (
-		<For each={procedureGroups(props.node.children)} keyed={(g) => (g.find((c) => c.kind === "procedure") ?? g[0]!).key}>
-			{(group) => (
-				<Show when={group().length > 1} fallback={<Block node={group()[0]!} />}>
-					<div class="b-proc-group">
-						<For each={group()}>{(child) => <Block node={child} />}</For>
-					</div>
-				</Show>
-			)}
-		</For>
-	);
-
-	function Block(p: { node: Node }) {
+	/** Reusable governance & diagnostic badges strip for region, procedure, and entry cards. */
+	const GovernanceBadges = (p: { node: Node; span?: Span }) => {
 		const badges = () => badgesFor(p.node);
-		const bannerTickets = () => {
-			if (p.node.kind !== "comment" || p.node.start !== 1) return [];
-			const seen = new Set<string>();
-			const found: DocFile[] = [];
-			for (const seg of ticketRefsIn(lines(p.node), ticketLookup().keys)) {
-				if (!seg.ticket) continue;
-				const k = seg.ticket.toLowerCase();
-				if (seen.has(k)) continue;
-				const td = ticketLookup().byKey.get(k);
-				if (td) {
-					seen.add(k);
-					found.push(td);
-				}
-			}
-			return found.slice(0, 4);
-		};
-		const badgeStyle = (warn = false) => ({
-			display: "inline-flex",
-			"align-items": "center",
-			gap: "3px",
-			padding: "1px 7px",
-			"border-radius": "999px",
-			border: warn
-				? "1px solid color-mix(in srgb, var(--warning) 45%, transparent)"
-				: "1px solid var(--border)",
-			background: warn
-				? "color-mix(in srgb, var(--warning) 14%, transparent)"
-				: "color-mix(in srgb, var(--accent) 10%, transparent)",
-			color: warn ? "var(--warning)" : "var(--accent)",
-			"font-family": "var(--ui-font)",
-			"font-size": "var(--text-xs)",
-			"font-weight": "500",
-			"white-space": "nowrap",
-			cursor: "pointer",
-			flex: "none",
-		});
-		const header = (label: () => any, meta?: () => string | undefined) => (
-			<div class={["block-head", { drop: dropAt() === p.node.start }]} {...dropZone(() => p.node)} onClick={() => select(p.node)} onDblClick={() => toggle(p.node)}>
-				<button class="twisty" tabindex={-1} aria-label={isCollapsed(p.node) ? "Unfold" : "Fold"} aria-expanded={!isCollapsed(p.node) ? "true" : "false"} onClick={(e) => (e.stopPropagation(), toggle(p.node))}>
-					<Icon name={isCollapsed(p.node) ? "chevron-right" : "chevron-down"} />
-				</button>
-				<span class="block-label">{label()}</span>
+		const diag = () => diagnosticsIn(p.span ?? { start: p.node.start, end: p.node.end });
+		return (
+			<>
 				<Show when={badges().plans.length}>
 					<button
 						type="button"
-						class="block-plan-badge"
+						class="block-badge block-plan-badge"
 						title={`Linked plan: ${badges().plans.map((pl) => pl.title).join(", ")} — click to open`}
-						style={badgeStyle(false)}
 						onClick={(e) => {
 							e.stopPropagation();
 							const list = badges().plans;
 							if (list.length === 1) {
+								leaveBlocksForNav(p.node.start);
 								void openFile(list[0]!.path);
 								return;
 							}
@@ -973,7 +1422,10 @@ export function BlocksView(props: { path: string; group: number }) {
 									placeholder: "Filter governing plans…",
 									items,
 								});
-								if (picked) void openFile(picked.path);
+								if (picked) {
+									leaveBlocksForNav(p.node.start);
+									void openFile(picked.path);
+								}
 							})();
 						}}
 					>
@@ -988,14 +1440,14 @@ export function BlocksView(props: { path: string; group: number }) {
 						return (
 							<button
 								type="button"
-								class="block-doc-badge"
+								class={["block-badge block-doc-badge", { warn: drifted() }]}
 								title={`Cited by: ${list().map((c) => `${c.docTitle} (line ${c.docLine}${c.drifted ? ", drifted" : ""})`).join(", ")} — click to open`}
-								style={badgeStyle(drifted())}
 								onClick={(e) => {
 									e.stopPropagation();
 									const cur = list();
 									if (cur.length === 1) {
 										const first = cur[0]!;
+										leaveBlocksForNav(p.node.start);
 										void openFile(first.docPath, { reveal: { line: first.docLine } });
 										return;
 									}
@@ -1013,7 +1465,10 @@ export function BlocksView(props: { path: string; group: number }) {
 											placeholder: "Filter citing documents…",
 											items,
 										});
-										if (picked) void openFile(picked.docPath, { reveal: { line: picked.docLine } });
+										if (picked) {
+											leaveBlocksForNav(p.node.start);
+											void openFile(picked.docPath, { reveal: { line: picked.docLine } });
+										}
 									})();
 								}}
 							>
@@ -1023,149 +1478,78 @@ export function BlocksView(props: { path: string; group: number }) {
 						);
 					})()}
 				</Show>
-				<Show when={bannerTickets().length}>
-					<For each={bannerTickets()}>
-						{(td) => (
-							<button
-								type="button"
-								class="block-ticket-pill"
-								title={`${td.ticket}${td.title ? `: ${td.title}` : ""}${td.status ? ` (${td.status})` : ""} — click to open ticket`}
-								style={badgeStyle(false)}
-								onClick={(e) => {
-									e.stopPropagation();
-									void openFile(td.path);
-								}}
-							>
-								<Icon name="tag" />
-								<span>{td.ticket}</span>
-							</button>
-						)}
-					</For>
+				<Show when={diag().errors > 0}>
+					<button
+						type="button"
+						class="block-badge err"
+						title={`${diag().errors} ${diag().errors === 1 ? "error" : "errors"} — click to inspect in Text`}
+						onClick={(e) => {
+							e.stopPropagation();
+							select({ start: diag().firstLine || p.node.start, end: diag().firstLine || p.node.start }, true);
+						}}
+					>
+						<Icon name="error" />
+						<span>{diag().errors}</span>
+					</button>
 				</Show>
-				<Show when={meta?.()}>
-					{(text) => <span class="meta">{text()}</span>}
+				<Show when={diag().warnings > 0}>
+					<button
+						type="button"
+						class="block-badge warn"
+						title={`${diag().warnings} ${diag().warnings === 1 ? "warning" : "warnings"} — click to inspect in Text`}
+						onClick={(e) => {
+							e.stopPropagation();
+							select({ start: diag().firstLine || p.node.start, end: diag().firstLine || p.node.start }, true);
+						}}
+					>
+						<Icon name="warning" />
+						<span>{diag().warnings}</span>
+					</button>
 				</Show>
-				<Tools node={p.node} />
-			</div>
+			</>
 		);
-		const size = () => `${p.node.end - p.node.start + 1} lines`;
-		// Where it starts in the text, so that a block here and a line number in Problems or a diff are the same place.
-		const from = () => `line ${p.node.start}`;
+	};
+
+	const callIconFor = (call: CardCallRef): IconName => {
+		if (call.kind === "datasource") return "database";
+		if (call.kind === "class" || call.kind === "inherit") return "symbol-class";
+		if (call.kind === "local" || call.kind === "method") return "symbol-method";
+		if (call.kind === "unresolved") return call.label.includes(".") ? "go-to-file" : "symbol-method";
+		return "go-to-file";
+	};
+
+	/**
+	 * Flat, line-numbered, single-indented code renderer inside expanded cards.
+	 * Strips the enclosing procedure's base indentation so nested control flow renders
+	 * cleanly with real 1x indentation (zero CSS staircase / double-indentation).
+	 */
+	function CodeNode(p: { node: Node; baseIndent: string; procCloser?: boolean }) {
+		const lineIndent = () => {
+			const raw = firstLine(p.node);
+			const dedented = dedentForDisplay(raw, p.baseIndent);
+			return /^[ \t]*/.exec(dedented)![0];
+		};
 		return (
 			<Switch>
-				<Match when={p.node.kind === "region"}>
-					<section class={["b-region", { selected: selectedKey() === p.node.key }]} style={{ "--region": regionColor(p.node.name!) }}>
-						{header(() => <strong>{p.node.name}</strong>, () => `${from()} · ${size()} · ${p.node.children.filter((c) => c.kind === "procedure").length} procedures`)}
-						<Show when={!isCollapsed(p.node)}>
-							<div class="block-body">
-								<Children node={p.node} />
-							</div>
-						</Show>
-					</section>
-				</Match>
-				<Match when={p.node.kind === "procedure"}>
-					<section class={["b-procedure", { selected: selectedKey() === p.node.key }]}>
-						{header(
-							() => (
-								<>
-									<span class="proc-icon">ƒ</span> <strong>{p.node.name}</strong>
-									<span class="params">({p.node.params?.join(", ")})</span>
-								</>
-							),
-							() => `${from()} · ${size()}`,
-						)}
-						<Show when={!isCollapsed(p.node)}>
-							<div class="block-body">
-								<Children node={p.node} />
-							</div>
-						</Show>
-					</section>
-				</Match>
-				<Match when={p.node.kind === "block"}>
-					<section class={["b-block", { selected: selectedKey() === p.node.key, "b-class": Boolean(p.node.classHead) }]}>
-						{header(
-							() => (
-								<>
-									<Show when={p.node.classHead}>
-										<span class="class-mark" title="A class: its name, what it inherits and its fields">
-											class
-										</span>{" "}
-									</Show>
-									<HeadLine node={p.node} />
-								</>
-							),
-							() => (p.node.end - p.node.start > 1 ? size() : undefined),
-						)}
-						<Show when={!isCollapsed(p.node)}>
-							<div class="block-body">
-								<Children node={p.node} />
-							</div>
-						</Show>
-					</section>
-				</Match>
-				<Match when={p.node.kind === "comment"}>
-					<section class={["b-comment", { selected: selectedKey() === p.node.key, banner: p.node.start === 1, "b-doc": Boolean(p.node.doc) }]}>
-						{header(
-							() => (
-								<Switch
-									fallback={
-										<span class="comment-first">
-											<TicketLinkedText text={firstLine(p.node).trim()} />
-										</span>
-									}
-								>
-									<Match when={p.node.start === 1}>
-										<strong>File banner</strong>
-									</Match>
-									<Match when={p.node.doc}>
-										<span class="doc-mark">Doc block</span>
-									</Match>
-								</Switch>
-							),
-							size,
-						)}
-						<Show when={!isCollapsed(p.node)}>
-							<div class="block-body">
-								<pre class="comment-text">
-									<TicketLinkedText text={lines(p.node).split(/\r?\n/).slice(1).join("\n")} />
-								</pre>
-							</div>
-						</Show>
-					</section>
-				</Match>
-				<Match when={p.node.kind === "text"}>
-					<Show
-						when={editing() === p.node.key}
-						fallback={
-							<div class={["b-text", { selected: selectedKey() === p.node.key, drop: dropAt() === p.node.start }]} {...dropZone(() => p.node)} title="Double-click, or Enter, to edit" onClick={() => select(p.node)} onDblClick={() => beginEdit(p.node.key)}>
-								<Code text={lines(p.node)} />
-							</div>
-						}
-					>
-						<textarea
-							class="b-edit"
-							ref={(el) => opened(el, untrack(() => lines(p.node)))}
-							rows={p.node.end - p.node.start + 1}
-							onInput={(e) => fitEdit(e.currentTarget)}
-							onKeyDown={(e) => {
-								if (e.key === "Escape") {
-									e.preventDefault();
-									e.stopPropagation();
-									setEditing(null);
-								}
-								if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-									e.preventDefault();
-									e.stopPropagation();
-									commitEdit(p.node, e.currentTarget.value);
-								}
-							}}
-							onBlur={(e) => commitEdit(p.node, e.currentTarget.value)}
-						/>
-					</Show>
+				<Match when={p.node.kind === "blank"}>
+					<div class={["b-blank wb-code-blank", { drop: dropAt() === p.node.start }]} {...dropZone(() => p.node)} />
 				</Match>
 				<Match when={p.node.kind === "raw"}>
-					<div class={["b-text b-raw", { selected: selectedKey() === p.node.key }]} title="The language server could not read this; it is kept as written. Double-click, or Enter, to edit." onClick={() => select(p.node)} onDblClick={() => beginEdit(p.node.key)}>
-						<Show when={editing() === p.node.key} fallback={<Code text={lines(p.node)} />}>
+					<div
+						class={["b-text b-raw wb-code-raw", { selected: selectedKey() === p.node.key, drop: dropAt() === p.node.start }]}
+						{...dropZone(() => p.node)}
+						title="The language server could not read this; it is kept as written. Double-click, or Enter, to edit."
+						onClick={() => select(p.node)}
+						onDblClick={() => beginEdit(p.node.key)}
+					>
+						<div class="b-raw-head">
+							<span class="wb-gutter-num">{p.node.start}</span>
+							<span class="b-raw-tag">
+								<Icon name="warning" />
+								<span>Raw · unparsed</span>
+							</span>
+						</div>
+						<Show when={editing() === p.node.key} fallback={<Code text={dedentForDisplay(lines(p.node), p.baseIndent)} />}>
 							<textarea
 								class="b-edit"
 								ref={(el) => opened(el, untrack(() => lines(p.node)))}
@@ -1188,33 +1572,1224 @@ export function BlocksView(props: { path: string; group: number }) {
 						</Show>
 					</div>
 				</Match>
-				<Match when={p.node.kind === "blank"}>
-					<div class={["b-blank", { drop: dropAt() === p.node.start }]} {...dropZone(() => p.node)} />
+				<Match when={p.node.kind === "text" && p.procCloser && p.node.closer}>
+					<div
+						class={["wb-code-end-drop", { drop: dropAt() === p.node.start, selected: selectedKey() === p.node.key }]}
+						{...dropZone(() => p.node)}
+						title="Drop a template here to append to this procedure's body"
+						onClick={() => select(p.node)}
+					>
+						<Show when={dropAt() === p.node.start}>
+							<span class="b-drop-end-label">Drop at end of procedure</span>
+						</Show>
+					</div>
+				</Match>
+				<Match when={p.node.kind === "text"}>
+					<div class={["wb-code-row", { selected: selectedKey() === p.node.key, drop: dropAt() === p.node.start }]} {...dropZone(() => p.node)} onClick={() => select(p.node)}>
+						<button
+							type="button"
+							class="wb-gutter"
+							tabindex={-1}
+							title={`Line ${p.node.start} — click to open in Text`}
+							onClick={(e) => (e.stopPropagation(), select(p.node, true))}
+						>
+							{p.node.start}
+						</button>
+						<div class="wb-code-cell" title="Double-click, or Enter, to edit" onDblClick={() => beginEdit(p.node.key)}>
+							<Show when={editing() === p.node.key} fallback={<Code text={dedentForDisplay(lines(p.node), p.baseIndent)} />}>
+								<textarea
+									class="b-edit"
+									ref={(el) => opened(el, untrack(() => lines(p.node)))}
+									rows={p.node.end - p.node.start + 1}
+									onInput={(e) => fitEdit(e.currentTarget)}
+									onKeyDown={(e) => {
+										if (e.key === "Escape") {
+											e.preventDefault();
+											e.stopPropagation();
+											setEditing(null);
+										}
+										if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+											e.preventDefault();
+											e.stopPropagation();
+											commitEdit(p.node, e.currentTarget.value);
+										}
+									}}
+									onBlur={(e) => commitEdit(p.node, e.currentTarget.value)}
+								/>
+							</Show>
+						</div>
+					</div>
+				</Match>
+				<Match when={p.node.kind === "comment"}>
+					<div class={["wb-code-row is-comment", { selected: selectedKey() === p.node.key, drop: dropAt() === p.node.start }]} {...dropZone(() => p.node)} onClick={() => select(p.node)}>
+						<button
+							type="button"
+							class="wb-gutter"
+							tabindex={-1}
+							title={`Line ${p.node.start} — click to open in Text`}
+							onClick={(e) => (e.stopPropagation(), select(p.node, true))}
+						>
+							{p.node.start}
+						</button>
+						<pre class="wb-code-comment">
+							<TicketLinkedText text={dedentForDisplay(lines(p.node), p.baseIndent)} />
+						</pre>
+					</div>
+				</Match>
+				<Match when={p.node.kind === "block"}>
+					<>
+						<div class={["wb-code-row is-control", { selected: selectedKey() === p.node.key, drop: dropAt() === p.node.start }]} {...dropZone(() => p.node)} onClick={() => select(p.node)}>
+							<button
+								type="button"
+								class="wb-gutter"
+								tabindex={-1}
+								title={`Line ${p.node.start} — click to open in Text`}
+								onClick={(e) => (e.stopPropagation(), select(p.node, true))}
+							>
+								{p.node.start}
+							</button>
+							<div class="wb-code-cell">
+								<span class="wb-code-indent">{lineIndent()}</span>
+								<HeadLine node={p.node} />
+							</div>
+						</div>
+						<For each={p.node.children}>{(child) => <CodeNode node={child} baseIndent={p.baseIndent} />}</For>
+					</>
 				</Match>
 			</Switch>
 		);
 	}
 
+	// A procedure is drawn with its doc block, and the annotation between them, as one card.
+	const Children = (props: { node: Node }) => (
+		<For each={procedureGroups(props.node.children)} keyed={(g) => (g.find((c) => c.kind === "procedure") ?? g[0]!).key}>
+			{(group) => (
+				<Show when={group().length > 1} fallback={<Block node={group()[0]!} />}>
+					<div class={["b-proc-group", { drop: dropAt() === group()[0]!.start }]}>
+						<For each={group()}>{(child) => <Block node={child} />}</For>
+					</div>
+				</Show>
+			)}
+		</For>
+	);
+
+	function FileBannerCard(p: { node: Node; span?: Span }) {
+		const bannerSpan = (): Span => p.span ?? { start: p.node.start, end: p.node.end };
+		const bannerText = () => lines(bannerSpan());
+		const banner = () => parseBannerSummary(bannerText());
+		const bannerTickets = () => {
+			const seen = new Set<string>();
+			const found: DocFile[] = [];
+			for (const seg of ticketRefsIn(bannerText(), ticketLookup().keys)) {
+				if (!seg.ticket) continue;
+				const k = seg.ticket.toLowerCase();
+				if (seen.has(k)) continue;
+				const td = ticketLookup().byKey.get(k);
+				if (td) {
+					seen.add(k);
+					found.push(td);
+				}
+			}
+			return found.slice(0, 4);
+		};
+		const size = () => `${bannerSpan().end - bannerSpan().start + 1} lines`;
+		const latestDate = () => banner().modifications.at(-1)?.date ?? banner().date;
+		return (
+			<section class={["wb-card wb-banner", { selected: selectedKey() === p.node.key }]}>
+				<div class={["block-head", { drop: dropAt() === p.node.start }]} {...dropZone(() => p.node)} onClick={() => select(bannerSpan())} onDblClick={() => toggle(p.node)}>
+					<button type="button" class="twisty" tabindex={-1} aria-label={isCollapsed(p.node) ? "Unfold" : "Fold"} aria-expanded={!isCollapsed(p.node) ? "true" : "false"} onClick={(e) => (e.stopPropagation(), toggle(p.node))}>
+						<Icon name={isCollapsed(p.node) ? "chevron-right" : "chevron-down"} />
+					</button>
+					<span class="block-label wb-banner-title">
+						<Icon name="book" class="wb-title-icon" />
+						<strong>{banner().title || "File header"}</strong>
+					</span>
+					<For each={bannerTickets()}>
+						{(td) => (
+							<button
+								type="button"
+								class="block-badge block-ticket-pill"
+								title={`${td.ticket}${td.title ? `: ${td.title}` : ""}${td.status ? ` (${td.status})` : ""} — click to open ticket`}
+								onClick={(e) => {
+									e.stopPropagation();
+									leaveBlocksForNav(p.node.start);
+									void openFile(td.path);
+								}}
+							>
+								<Icon name="tag" />
+								<span>{td.ticket}</span>
+							</button>
+						)}
+					</For>
+					<Show when={banner().modifications.length > 0}>
+						<span class="wb-chip subtle" title="Modification entries in the file banner">
+							{banner().modifications.length} {banner().modifications.length === 1 ? "change" : "changes"}
+							{latestDate() ? ` · ${latestDate()}` : ""}
+						</span>
+					</Show>
+					<span class="block-head-spacer" aria-hidden="true" />
+					<span class="meta">{size()}</span>
+					<Tools node={p.node} />
+				</div>
+				<Show when={banner().description}>
+					<p class="wb-prose wb-banner-desc">
+						<TicketLinkedText text={banner().description} />
+					</p>
+				</Show>
+				<Show when={!isCollapsed(p.node)}>
+					<div class="wb-banner-details">
+						<Show when={banner().parameters}>
+							<div class="wb-kv">
+								<span class="wb-kv-label">Parameters</span>
+								<span class="wb-kv-val">
+									<TicketLinkedText text={banner().parameters!} />
+								</span>
+							</div>
+						</Show>
+						<Show when={banner().returns}>
+							<div class="wb-kv">
+								<span class="wb-kv-label">Returns</span>
+								<span class="wb-kv-val">
+									<TicketLinkedText text={banner().returns!} />
+								</span>
+							</div>
+						</Show>
+						<Show when={banner().modifications.length > 0}>
+							<div class="wb-kv">
+								<span class="wb-kv-label">History</span>
+								<ul class="wb-mod-list">
+									<For each={banner().modifications}>
+										{(m) => (
+											<li>
+												<Show when={m.date}>
+													<span class="wb-mod-date">{m.date}</span>
+												</Show>
+												<span>
+													<TicketLinkedText text={m.summary} />
+												</span>
+											</li>
+										)}
+									</For>
+								</ul>
+							</div>
+						</Show>
+						<div class="wb-card-foot">
+							<button type="button" class="wb-foot-btn" onClick={() => setRawBannerOpen((v) => !v)}>
+								<Icon name="code" />
+								<span>{rawBannerOpen() ? "Hide raw comment" : "View raw comment"}</span>
+							</button>
+							<button type="button" class="wb-foot-btn quiet" onClick={() => select(bannerSpan(), true)}>
+								<Icon name="go-to-file" />
+								<span>Edit in Text</span>
+							</button>
+						</div>
+						<Show when={rawBannerOpen()}>
+							<pre class="comment-text wb-raw-comment">
+								<TicketLinkedText text={bannerText()} />
+							</pre>
+						</Show>
+					</div>
+				</Show>
+			</section>
+		);
+	}
+
+	function ClassCard(p: { node: Node }) {
+		const info = () => {
+			read();
+			const model = doc()?.model;
+			return parseClassSummary(model && !model.isDisposed() ? model.getLinesContent() : [], p.node);
+		};
+		const inheritCall = () => scriptCalls()?.get("")?.outgoing.find((c) => c.kind === "inherit");
+		const codeKey = () => `class:${p.node.start}`;
+		const open = () => isCodeOpen(codeKey());
+		return (
+			<section class={["wb-card wb-class", { selected: selectedKey() === p.node.key }]}>
+				<div class={["block-head", { drop: dropAt() === p.node.start }]} {...dropZone(() => p.node)} onClick={() => select(p.node)} onDblClick={() => toggleCodeOpen(codeKey())}>
+					<Icon name="symbol-class" class="wb-class-icon" />
+					<span class="block-label">
+						<strong>{info().name}</strong>
+					</span>
+					<Show when={info().inherits}>
+						<button
+							type="button"
+							class="block-badge"
+							title={inheritCall()?.targetPath ? `Inherits ${info().inherits} — click to open base class` : `Inherits ${info().inherits}`}
+							onClick={(e) => {
+								e.stopPropagation();
+								const target = inheritCall();
+								if (target) openCallTarget(target);
+								else select(p.node, true);
+							}}
+						>
+							<span>inherits {info().inherits}</span>
+						</button>
+					</Show>
+					<GovernanceBadges node={p.node} />
+					<span class="block-head-spacer" aria-hidden="true" />
+					<span class="meta">line {p.node.start}</span>
+					<Tools node={p.node} />
+				</div>
+				<Show when={info().fields.length > 0}>
+					<div class="wb-card-meta">
+						<div class="wb-meta-row">
+							<span class="wb-meta-label">Fields</span>
+							<div class="wb-chips">
+								<For each={info().fields}>
+									{(f) => (
+										<span class="wb-chip code">
+											<Icon name="symbol-field" />
+											<span>{f}</span>
+										</span>
+									)}
+								</For>
+							</div>
+						</div>
+					</div>
+				</Show>
+				<div class="wb-card-foot">
+					<button type="button" class="wb-foot-btn" onClick={() => toggleCodeOpen(codeKey())}>
+						<Icon name={open() ? "chevron-up" : "code"} />
+						<span>{open() ? "Hide declaration" : `Show declaration (${p.node.end - p.node.start + 1} lines)`}</span>
+					</button>
+					<button type="button" class="wb-foot-btn quiet" onClick={() => select(p.node, true)}>
+						<Icon name="go-to-file" />
+						<span>Edit in Text</span>
+					</button>
+				</div>
+				<Show when={open()}>
+					<div class="wb-code-frame">
+						<div class="wb-code-row is-control" onClick={() => select(p.node)}>
+							<button type="button" class="wb-gutter" tabindex={-1} onClick={(e) => (e.stopPropagation(), select(p.node, true))}>
+								{p.node.start}
+							</button>
+							<div class="wb-code-cell">
+								<HeadLine node={p.node} />
+							</div>
+						</div>
+						<For each={p.node.children}>{(child) => <CodeNode node={child} baseIndent="" />}</For>
+					</div>
+				</Show>
+			</section>
+		);
+	}
+
+	function EntryCard(p: { nodes: Node[]; index: number; afterStructure: boolean; hasPriorMain: boolean; multiMain: boolean }) {
+		const summary = () => {
+			read();
+			const model = doc()?.model;
+			return summarizeEntryNodes(model && !model.isDisposed() ? model.getLinesContent() : [], p.nodes);
+		};
+		const entryKey = () => `entry:${p.index}`;
+		const span = (): Span => {
+			const s = summary();
+			return s ? { start: s.start, end: s.end } : { start: p.nodes[0]!.start, end: p.nodes.at(-1)!.end };
+		};
+		const lineCount = () => span().end - span().start + 1;
+		const topCallInfo = () => scriptCalls()?.get("");
+		const calls = () => {
+			const all = topCallInfo()?.outgoing.filter((c) => c.kind !== "inherit") ?? [];
+			if (!p.multiMain) return p.afterStructure ? [] : all;
+			const sp = span();
+			return all.filter((c) => (c.siteLine !== undefined ? c.siteLine >= sp.start && c.siteLine <= sp.end : !p.afterStructure));
+		};
+		const callers = () => (!p.afterStructure ? topCallInfo()?.callers ?? [] : []);
+		const resolvedIncludes = () => {
+			const map = new Map<string, CardCallRef>();
+			for (const inc of topCallInfo()?.includes ?? []) map.set(inc.label.toLowerCase(), inc);
+			return map;
+		};
+		const diag = () => diagnosticsIn(span());
+		const hasRaw = () => p.nodes.some((n) => hasRawInside(n));
+		const defaultOpen = () => p.afterStructure || !hasProceduresOrRegions();
+		const open = () => isEntryCodeOpen(entryKey(), defaultOpen()) || hasRaw();
+		const baseIndent = () => {
+			read();
+			const model = doc()?.model;
+			return model && !model.isDisposed() ? baseIndentOf(model.getLinesContent(), span()) : "";
+		};
+		const anchorNode = () => p.nodes.find((n) => n.kind !== "blank") ?? p.nodes[0]!;
+		const openInclude = (incName: string) => {
+			const target = resolvedIncludes().get(incName.toLowerCase());
+			if (target?.targetPath) {
+				leaveBlocksForNav(span().start);
+				void openFile(target.targetPath);
+			} else select(anchorNode(), true, span().start);
+		};
+		return (
+			<Show when={summary()}>
+				{(s) => (
+					<Switch>
+						<Match when={s().kind === "includes"}>
+							<div class={["wb-includes-bar", { selected: p.nodes.some((n) => selectedKey() === n.key), drop: dropAt() === span().start }]} {...lineDropZone(() => span().start)} onClick={() => select(anchorNode())}>
+								<span class="wb-meta-label">Includes</span>
+								<div class="wb-chips">
+									<For each={s().includes}>
+										{(inc) => (
+											<button
+												type="button"
+												class="wb-call-chip kind-external"
+												title={`Included script: ${inc} — click to open`}
+												onClick={(e) => (e.stopPropagation(), openInclude(inc))}
+											>
+												<Icon name="go-to-file" />
+												<span>{inc}</span>
+											</button>
+										)}
+									</For>
+								</div>
+								<button type="button" class="wb-foot-btn quiet" onClick={(e) => (e.stopPropagation(), select(span(), true, span().start))}>
+									<Icon name="go-to-file" />
+									<span>Edit in Text</span>
+								</button>
+							</div>
+						</Match>
+						<Match when={s().kind === "comments"}>
+							<div class={["wb-code-frame wb-standalone-code", { drop: dropAt() === span().start }]} {...lineDropZone(() => span().start)}>
+								<For each={p.nodes}>{(child) => <CodeNode node={child} baseIndent={baseIndent()} />}</For>
+							</div>
+						</Match>
+						<Match when={p.afterStructure}>
+							{/* Top-level executable code interleaved after a procedure or region: open by default so it stays unmistakable in source order. */}
+							<section class={["wb-card wb-main-cont", { selected: p.nodes.some((n) => selectedKey() === n.key) }]}>
+								<div
+									class={["block-head", { drop: dropAt() === span().start }]}
+									{...lineDropZone(() => span().start)}
+									onClick={() => select(anchorNode())}
+									onDblClick={() => toggleEntryCodeOpen(entryKey(), true)}
+								>
+									<button
+										type="button"
+										class="twisty"
+										tabindex={-1}
+										aria-label={open() ? "Hide top-level code" : "Show top-level code"}
+										aria-expanded={open() ? "true" : "false"}
+										onClick={(e) => (e.stopPropagation(), toggleEntryCodeOpen(entryKey(), true))}
+									>
+										<Icon name={open() ? "chevron-down" : "chevron-right"} />
+									</button>
+									<span class="block-label wb-cont-label" title="Top-level script code continuing outside procedures and regions">
+										<Icon name="code" class="wb-cont-icon" />
+										<span>{p.hasPriorMain ? `${scriptName()} · main (continued)` : `${scriptName()} · top-level code`}</span>
+									</span>
+									<Show when={diag().errors > 0}>
+										<button
+											type="button"
+											class="block-badge err"
+											title={`${diag().errors} ${diag().errors === 1 ? "error" : "errors"}`}
+											onClick={(e) => (e.stopPropagation(), select({ start: diag().firstLine || span().start, end: diag().firstLine || span().start }, true, span().start))}
+										>
+											<Icon name="error" />
+											<span>{diag().errors}</span>
+										</button>
+									</Show>
+									<Show when={diag().warnings > 0}>
+										<button
+											type="button"
+											class="block-badge warn"
+											title={`${diag().warnings} ${diag().warnings === 1 ? "warning" : "warnings"}`}
+											onClick={(e) => (e.stopPropagation(), select({ start: diag().firstLine || span().start, end: diag().firstLine || span().start }, true, span().start))}
+										>
+											<Icon name="warning" />
+											<span>{diag().warnings}</span>
+										</button>
+									</Show>
+									<span class="block-head-spacer" aria-hidden="true" />
+									<span class="meta">
+										L{span().start} · {lineCount()} {lineCount() === 1 ? "line" : "lines"}
+									</span>
+									<button type="button" class="wb-foot-btn quiet" onClick={(e) => (e.stopPropagation(), select(span(), true, span().start))}>
+										<Icon name="go-to-file" />
+										<span>Edit in Text</span>
+									</button>
+								</div>
+								<Show when={calls().length > 0}>
+									<div class="wb-card-meta">
+										<div class="wb-meta-row">
+											<span class="wb-meta-label">Calls</span>
+											<div class="wb-chips">
+												<For each={calls()}>
+													{(call) => (
+														<button
+															type="button"
+															class={["wb-call-chip", `kind-${call.kind}`]}
+															title={
+																call.kind === "unresolved"
+																	? `${call.relation}: ${call.label} — click to view call site`
+																	: `${call.relation}: ${call.label}${call.kind === "local" ? " — jump to card" : " — open target"}`
+															}
+															onClick={(e) => (e.stopPropagation(), openCallTarget(call, span().start))}
+														>
+															<Icon name={callIconFor(call)} />
+															<span>{call.label}</span>
+														</button>
+													)}
+												</For>
+											</div>
+										</div>
+									</div>
+								</Show>
+								<Show when={open()}>
+									<div class="wb-code-frame">
+										<For each={p.nodes}>{(child) => <CodeNode node={child} baseIndent={baseIndent()} />}</For>
+									</div>
+								</Show>
+							</section>
+						</Match>
+						<Match when={true}>
+							<section class={["wb-card wb-proc wb-main-body", { selected: p.nodes.some((n) => selectedKey() === n.key) }]}>
+								<div class={["block-head", { drop: dropAt() === span().start }]} {...lineDropZone(() => span().start)} onClick={() => select(anchorNode())} onDblClick={() => toggleEntryCodeOpen(entryKey(), defaultOpen())}>
+									<button
+										type="button"
+										class="twisty"
+										tabindex={-1}
+										aria-label={open() ? "Hide main body code" : "Show main body code"}
+										aria-expanded={open() ? "true" : "false"}
+										onClick={(e) => (e.stopPropagation(), toggleEntryCodeOpen(entryKey(), defaultOpen()))}
+									>
+										<Icon name={open() ? "chevron-down" : "chevron-right"} />
+									</button>
+									<span class="block-label">
+										<Icon name="symbol-method" class="proc-icon" /> <strong>{scriptName()}</strong>
+										<span class="params">({s().params.join(", ")})</span>
+									</span>
+									<span class="wb-vis-pill wb-main-pill" title="Top-level script body — executed when this script is called directly">
+										<span>main</span>
+									</span>
+									<Show when={diag().errors > 0}>
+										<button
+											type="button"
+											class="block-badge err"
+											title={`${diag().errors} ${diag().errors === 1 ? "error" : "errors"}`}
+											onClick={(e) => (e.stopPropagation(), select({ start: diag().firstLine || span().start, end: diag().firstLine || span().start }, true))}
+										>
+											<Icon name="error" />
+											<span>{diag().errors}</span>
+										</button>
+									</Show>
+									<Show when={diag().warnings > 0}>
+										<button
+											type="button"
+											class="block-badge warn"
+											title={`${diag().warnings} ${diag().warnings === 1 ? "warning" : "warnings"}`}
+											onClick={(e) => (e.stopPropagation(), select({ start: diag().firstLine || span().start, end: diag().firstLine || span().start }, true))}
+										>
+											<Icon name="warning" />
+											<span>{diag().warnings}</span>
+										</button>
+									</Show>
+									<span class="block-head-spacer" aria-hidden="true" />
+									<span class="meta">
+										L{span().start} · {lineCount()} {lineCount() === 1 ? "line" : "lines"}
+									</span>
+								</div>
+								<Show when={s().params.length > 0 || s().includes.length > 0 || calls().length > 0 || callers().length > 0}>
+									<div class="wb-card-meta">
+										<Show when={s().params.length > 0}>
+											<div class="wb-meta-row">
+												<span class="wb-meta-label">Params</span>
+												<div class="wb-chips">
+													<For each={s().params}>
+														{(param) => {
+															const def = () => s().defaults[param.toLowerCase()];
+															return (
+																<span class="wb-chip code" title={def() ? `${param} (default: ${def()})` : param}>
+																	<span>{param}</span>
+																	<Show when={def()}>
+																		{(d) => <span class="wb-param-def">= {d()}</span>}
+																	</Show>
+																</span>
+															);
+														}}
+													</For>
+												</div>
+											</div>
+										</Show>
+										<Show when={s().includes.length > 0}>
+											<div class="wb-meta-row">
+												<span class="wb-meta-label">Includes</span>
+												<div class="wb-chips">
+													<For each={s().includes}>
+														{(inc) => (
+															<button
+																type="button"
+																class="wb-call-chip kind-external"
+																title={`Included script: ${inc} — click to open`}
+																onClick={(e) => (e.stopPropagation(), openInclude(inc))}
+															>
+																<Icon name="go-to-file" />
+																<span>{inc}</span>
+															</button>
+														)}
+													</For>
+												</div>
+											</div>
+										</Show>
+										<Show when={calls().length > 0 || callers().length > 0}>
+											<div class="wb-meta-row">
+												<span class="wb-meta-label">Calls</span>
+												<div class="wb-chips">
+													<For each={calls()}>
+														{(call) => (
+															<button
+																type="button"
+																class={["wb-call-chip", `kind-${call.kind}`]}
+																title={
+																	call.kind === "unresolved"
+																		? `${call.relation}: ${call.label} — click to view call site`
+																		: `${call.relation}: ${call.label}${call.kind === "local" ? " — jump to card" : " — open target"}`
+																}
+																onClick={(e) => (e.stopPropagation(), openCallTarget(call, span().start))}
+															>
+																<Icon name={callIconFor(call)} />
+																<span>{call.label}</span>
+															</button>
+														)}
+													</For>
+													<Show when={callers().length > 0}>
+														<button
+															type="button"
+															class="wb-caller-chip"
+															title={`Called by: ${callers().map((c) => c.name).join(", ")}`}
+															onClick={(e) => (e.stopPropagation(), openCallersPicker(scriptName(), callers(), span().start))}
+														>
+															<Icon name="call-incoming" />
+															<span>
+																{callers().length} {callers().length === 1 ? "caller" : "callers"}
+															</span>
+														</button>
+													</Show>
+												</div>
+											</div>
+										</Show>
+									</div>
+								</Show>
+								<div class="wb-card-foot">
+									<button type="button" class="wb-foot-btn" onClick={() => toggleEntryCodeOpen(entryKey(), defaultOpen())}>
+										<Icon name={open() ? "chevron-up" : "code"} />
+										<span>{open() ? "Hide code" : `Show code (${lineCount()} lines)`}</span>
+									</button>
+									<button type="button" class="wb-foot-btn quiet" onClick={() => select(span(), true, span().start)}>
+										<Icon name="go-to-file" />
+										<span>Edit in Text</span>
+									</button>
+								</div>
+								<Show when={open()}>
+									<div class="wb-code-frame">
+										<For each={p.nodes}>{(child) => <CodeNode node={child} baseIndent={baseIndent()} />}</For>
+									</div>
+								</Show>
+							</section>
+						</Match>
+					</Switch>
+				)}
+			</Show>
+		);
+	}
+
+	function ProcedureCard(p: { node: Node }) {
+		const cardMeta = () => cardGroupOf(p.node);
+		const docInfo = () => {
+			const d = cardMeta().docNode;
+			return d ? parseDocBlockSummary(lines(d)) : null;
+		};
+		const visibility = () => {
+			const a = cardMeta().annNode;
+			return a ? parseVisibilityAnnotation(lines(a)) : null;
+		};
+		const paramDefaults = () => {
+			read();
+			const model = doc()?.model;
+			return parseParamDefaults(model && !model.isDisposed() ? model.getLinesContent() : [], p.node.children);
+		};
+		const callInfo = () => scriptCalls()?.get((p.node.name ?? "").toLowerCase());
+		const codeKey = () => procCodeKey(p.node);
+		const rawInside = () => hasRawInside(p.node);
+		const codeOpen = () => isCodeOpen(codeKey()) || rawInside();
+		const lineCount = () => p.node.end - p.node.start + 1;
+		const paramMap = () => {
+			const map = new Map<string, string>();
+			for (const pi of docInfo()?.params ?? []) map.set(pi.name.toLowerCase(), pi.description);
+			return map;
+		};
+		const params = () => {
+			if (p.node.params?.length) return p.node.params;
+			if (paramDefaults().params.length) return paramDefaults().params;
+			return (docInfo()?.params ?? []).map((pi) => pi.name);
+		};
+		const bodyBaseIndent = () => {
+			read();
+			const model = doc()?.model;
+			if (!model || model.isDisposed()) return "";
+			const lastBody = [...p.node.children].reverse().find((c) => c.kind !== "blank" && !c.closer);
+			if (!lastBody) return "";
+			return baseIndentOf(model.getLinesContent(), { start: p.node.start + 1, end: lastBody.end });
+		};
+		const onCardDragStart = (e: DragEvent) => {
+			const { card } = cardMeta();
+			const payload: DraggedCardPayload = { kind: "procedure", start: card.start, end: card.end, focusStart: p.node.start, name: p.node.name };
+			e.dataTransfer?.setData(CARD_DRAG_MIME, JSON.stringify(payload));
+			if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+			setDraggingCard(payload);
+		};
+		const onCardDragEnd = () => {
+			setDraggingCard(null);
+			setDropAt(null);
+		};
+		const isDraggingThis = () => draggingCard()?.kind === "procedure" && draggingCard()?.focusStart === p.node.start;
+		const hasSummaryContent = () =>
+			Boolean(
+				docInfo()?.description ||
+					params().length > 0 ||
+					docInfo()?.returns ||
+					(callInfo()?.outgoing.length ?? 0) > 0 ||
+					(callInfo()?.callers.length ?? 0) > 0,
+			);
+		return (
+			<Show when={procMatchesFilter(p.node)}>
+				<section
+					class={["wb-card wb-proc", { selected: selectedKey() === p.node.key, dragging: isDraggingThis(), drop: cardMeta().group.length === 1 && dropAt() === p.node.start }]}
+					data-proc-name={(p.node.name ?? "").toLowerCase()}
+				>
+					<div class="block-head" {...dropZone(() => p.node)} onClick={() => select(p.node)} onDblClick={() => toggleCodeOpen(codeKey())}>
+						<span
+							class="wb-drag-grip"
+							draggable="true"
+							title="Drag to reorder or move into another region"
+							aria-label={`Drag ${p.node.name || "procedure"}`}
+							onDragStart={onCardDragStart}
+							onDragEnd={onCardDragEnd}
+							onClick={(e) => e.stopPropagation()}
+						>
+							<Icon name="gripper" />
+						</span>
+						<span class="block-label">
+							<Icon name="symbol-method" class="proc-icon" /> <strong>{p.node.name}</strong>
+							<span class="params">({params().join(", ")})</span>
+						</span>
+						<Show when={visibility()}>
+							{(vis) => (
+								<span class={["wb-vis-pill", `vis-${vis()}`]} title={`Visibility: @${vis()}`}>
+									<Icon name={vis() === "private" ? "lock" : vis() === "protected" ? "shield" : "unlock"} />
+									<span>{vis()}</span>
+								</span>
+							)}
+						</Show>
+						<GovernanceBadges node={p.node} span={cardMeta().card} />
+						<span class="block-head-spacer" aria-hidden="true" />
+						<span class="meta">
+							L{p.node.start} · {lineCount()} {lineCount() === 1 ? "line" : "lines"}
+						</span>
+						<Tools node={p.node} />
+					</div>
+
+					<Show when={hasSummaryContent()}>
+						<div class="wb-proc-body">
+							<Show when={docInfo()?.description}>
+								{(desc) => (
+									<div class="wb-doc-callout">
+										<p class="wb-prose">
+											<TicketLinkedText text={desc()} />
+										</p>
+										<Show when={cardMeta().docNode}>
+											{(dn) => (
+												<button
+													type="button"
+													class="wb-doc-source"
+													title={`From doc comment above this procedure (lines ${dn().start}–${dn().end}) — click to open in Text`}
+													onClick={(e) => (e.stopPropagation(), select(dn(), true, p.node.start))}
+												>
+													<Icon name="note" />
+													<span>
+														Doc · L{dn().start}
+														{dn().end > dn().start ? `–${dn().end}` : ""}
+													</span>
+												</button>
+											)}
+										</Show>
+									</div>
+								)}
+							</Show>
+
+							<Show when={params().length > 0 || docInfo()?.returns || (callInfo()?.outgoing.length ?? 0) > 0 || (callInfo()?.callers.length ?? 0) > 0}>
+								<div class="wb-card-meta">
+									<Show when={params().length > 0}>
+										<div class="wb-meta-row">
+											<span class="wb-meta-label">Params</span>
+											<div class="wb-chips">
+												<For each={params()}>
+													{(param) => {
+														const key = param.toLowerCase();
+														const tip = () => paramMap().get(key);
+														const def = () => paramDefaults().defaults[key];
+														const title = () => {
+															const bits = [param];
+															if (def()) bits.push(`default: ${def()}`);
+															if (tip()) bits.push(tip()!);
+															return bits.join(" — ");
+														};
+														return (
+															<span class="wb-chip code" title={title()}>
+																<span>{param}</span>
+																<Show when={def()}>
+																	{(d) => <span class="wb-param-def">= {d()}</span>}
+																</Show>
+															</span>
+														);
+													}}
+												</For>
+											</div>
+										</div>
+									</Show>
+									<Show when={docInfo()?.returns}>
+										{(ret) => (
+											<div class="wb-meta-row">
+												<span class="wb-meta-label">Returns</span>
+												<span class="wb-meta-text">
+													<TicketLinkedText text={ret()} />
+												</span>
+											</div>
+										)}
+									</Show>
+									<Show when={(callInfo()?.outgoing.length ?? 0) > 0 || (callInfo()?.callers.length ?? 0) > 0}>
+										<div class="wb-meta-row">
+											<span class="wb-meta-label">Calls</span>
+											<div class="wb-chips">
+												<For each={callInfo()?.outgoing ?? []}>
+													{(call) => (
+														<button
+															type="button"
+															class={["wb-call-chip", `kind-${call.kind}`]}
+															title={
+																call.kind === "unresolved"
+																	? `${call.relation}: ${call.label} — click to view call site`
+																	: `${call.relation}: ${call.label}${call.kind === "local" ? " — jump to card" : " — open target"}`
+															}
+															onClick={(e) => (e.stopPropagation(), openCallTarget(call, p.node.start))}
+														>
+															<Icon name={callIconFor(call)} />
+															<span>{call.label}</span>
+														</button>
+													)}
+												</For>
+												<Show when={(callInfo()?.callers.length ?? 0) > 0}>
+													<button
+														type="button"
+														class="wb-caller-chip"
+														title={`Called by: ${(callInfo()?.callers ?? []).map((c) => c.name).join(", ")}`}
+														onClick={(e) => (e.stopPropagation(), openCallersPicker(p.node.name || "procedure", callInfo()?.callers ?? [], p.node.start))}
+													>
+														<Icon name="call-incoming" />
+														<span>
+															{callInfo()!.callers.length} {callInfo()!.callers.length === 1 ? "caller" : "callers"}
+														</span>
+													</button>
+												</Show>
+											</div>
+										</div>
+									</Show>
+								</div>
+							</Show>
+						</div>
+					</Show>
+
+					<div class="wb-card-foot">
+						<button
+							type="button"
+							class="wb-foot-btn"
+							aria-expanded={codeOpen() ? "true" : "false"}
+							onClick={(e) => (e.stopPropagation(), toggleCodeOpen(codeKey()))}
+						>
+							<Icon name={codeOpen() ? "chevron-up" : "code"} />
+							<span>{codeOpen() ? "Hide code" : `Show code (${lineCount()} lines)`}</span>
+						</button>
+						<button type="button" class="wb-foot-btn quiet" onClick={(e) => (e.stopPropagation(), select(p.node, true, p.node.start))}>
+							<Icon name="go-to-file" />
+							<span>Edit in Text</span>
+						</button>
+						<Show when={cardMeta().docNode}>
+							{(dn) => (
+								<button type="button" class="wb-foot-btn quiet" title={`Edit doc block (lines ${dn().start}–${dn().end})`} onClick={(e) => (e.stopPropagation(), select(dn(), true, p.node.start))}>
+									<Icon name="note" />
+									<span>Edit doc</span>
+								</button>
+							)}
+						</Show>
+						<Show when={rawInside()}>
+							<span class="b-raw-tag">
+								<Icon name="warning" />
+								<span>Unparsed code</span>
+							</span>
+						</Show>
+					</div>
+
+					<Show when={codeOpen()}>
+						<div class="wb-code-frame">
+							<For each={p.node.children}>{(child) => <CodeNode node={child} baseIndent={bodyBaseIndent()} procCloser={true} />}</For>
+						</div>
+					</Show>
+				</section>
+			</Show>
+		);
+	}
+
+	function Block(p: { node: Node }) {
+		if (belongsToProcedureCard(p.node)) return null;
+		const size = () => `${p.node.end - p.node.start + 1} lines`;
+		const from = () => `line ${p.node.start}`;
+		const laneEndLine = () => {
+			const closer = [...p.node.children].reverse().find((c) => c.closer);
+			return closer ? closer.start : p.node.end;
+		};
+		return (
+			<Switch>
+				<Match when={p.node.kind === "region"}>
+					<Show when={regionMatchesFilter(p.node)}>
+						{(() => {
+							const isTopLevelRegion = () => parentOf(p.node)?.kind === "file";
+							const isDraggingThisRegion = () => draggingCard()?.kind === "region" && draggingCard()?.start === p.node.start;
+							const onRegionDragStart = (e: DragEvent) => {
+								const payload: DraggedCardPayload = {
+									kind: "region",
+									start: p.node.start,
+									end: p.node.end,
+									focusStart: p.node.start,
+									name: p.node.name,
+								};
+								e.dataTransfer?.setData(CARD_DRAG_MIME, JSON.stringify(payload));
+								if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+								setDraggingCard(payload);
+							};
+							const onRegionDragEnd = () => {
+								setDraggingCard(null);
+								setDropAt(null);
+							};
+							const acceptProcDrop = () => draggingCard()?.kind === "procedure";
+							return (
+								<section class={["b-region wb-region", { selected: selectedKey() === p.node.key, dragging: isDraggingThisRegion() }]} style={{ "--region": regionColor(p.node.name!) }}>
+									<div class={["block-head", { drop: dropAt() === p.node.start }]} {...dropZone(() => p.node)} onClick={() => select(p.node)} onDblClick={() => toggle(p.node)}>
+										<Show when={isTopLevelRegion()}>
+											<span
+												class="wb-drag-grip"
+												draggable="true"
+												title={`Drag to reorder region ${p.node.name || ""}`}
+												aria-label={`Drag region ${p.node.name || ""}`}
+												onDragStart={onRegionDragStart}
+												onDragEnd={onRegionDragEnd}
+												onClick={(e) => e.stopPropagation()}
+											>
+												<Icon name="gripper" />
+											</span>
+										</Show>
+										<button type="button" class="twisty" tabindex={-1} aria-label={isCollapsed(p.node) ? "Unfold" : "Fold"} aria-expanded={!isCollapsed(p.node) ? "true" : "false"} onClick={(e) => (e.stopPropagation(), toggle(p.node))}>
+											<Icon name={isCollapsed(p.node) ? "chevron-right" : "chevron-down"} />
+										</button>
+										<span class="block-label">
+											<strong>{p.node.name}</strong>
+										</span>
+										<GovernanceBadges node={p.node} />
+										<span class="block-head-spacer" aria-hidden="true" />
+										<span class="meta">
+											{p.node.children.filter((c) => c.kind === "procedure").length} {p.node.children.filter((c) => c.kind === "procedure").length === 1 ? "procedure" : "procedures"} · {size()}
+										</span>
+										<Tools node={p.node} />
+									</div>
+									<Show when={!isCollapsed(p.node)}>
+										<div class="wb-region-body">
+											<Children node={p.node} />
+											<div
+												class={["wb-region-drop", { active: acceptProcDrop(), drop: dropAt() === laneEndLine() }]}
+												{...lineDropZone(laneEndLine)}
+											>
+												<Show when={acceptProcDrop() || dropAt() === laneEndLine()}>
+													<span class="b-drop-end-label">
+														{acceptProcDrop() ? `Drop here to move into ${p.node.name}` : `Drop at end of ${p.node.name}`}
+													</span>
+												</Show>
+											</div>
+										</div>
+									</Show>
+								</section>
+							);
+						})()}
+					</Show>
+				</Match>
+				<Match when={p.node.kind === "procedure"}>
+					<ProcedureCard node={p.node} />
+				</Match>
+				<Match when={p.node.kind === "block" && p.node.classHead}>
+					<ClassCard node={p.node} />
+				</Match>
+				<Match when={p.node.kind === "comment" && p.node.start === 1}>
+					<FileBannerCard node={p.node} />
+				</Match>
+				<Match when={p.node.kind === "raw"}>
+					<div class="wb-card wb-raw-card">
+						<CodeNode node={p.node} baseIndent="" />
+					</div>
+				</Match>
+				<Match when={p.node.kind === "text" && p.node.closer}>
+					{/* Region/container closing line (`/* endregion;`) is represented by the lane frame's own drop target. */}
+					{null}
+				</Match>
+				<Match when={p.node.kind === "blank"}>
+					{null}
+				</Match>
+				<Match when={true}>
+					{/* Standalone non-procedure node inside a region (e.g. a stray comment or statement). */}
+					<div class="wb-code-frame wb-standalone-code" title={from()}>
+						<CodeNode node={p.node} baseIndent="" />
+					</div>
+				</Match>
+			</Switch>
+		);
+	}
+
+	/** Partitions top-level file nodes in exact source order, grouping loose executable statements into EntryCard(s). */
+	type WorkbenchSlot =
+		| { kind: "banner"; key: string; node: Node; span: Span }
+		| { kind: "entry"; key: string; nodes: Node[]; index: number; afterStructure: boolean; hasPriorMain: boolean }
+		| { kind: "node"; key: string; node: Node }
+		| { kind: "group"; key: string; group: Node[] };
+
+	const topLevelSlots = createMemo<WorkbenchSlot[]>(() => {
+		read();
+		const root = tree.root;
+		if (!root) return [];
+		const model = doc()?.model;
+		const fileLines = model && !model.isDisposed() ? model.getLinesContent() : [];
+		const slots: WorkbenchSlot[] = [];
+		const groups = procedureGroups(root.children);
+		let startIdx = 0;
+
+		// Merge contiguous leading comment nodes starting at line 1 (e.g. multi-line SSL Data Source headers)
+		// into a single FileBannerCard so the whole header renders cleanly as File header.
+		if (groups.length > 0 && groups[0]!.length === 1 && groups[0]![0]!.kind === "comment" && groups[0]![0]!.start === 1) {
+			const first = groups[0]![0]!;
+			let endLine = first.end;
+			startIdx = 1;
+			while (
+				startIdx < groups.length &&
+				groups[startIdx]!.length === 1 &&
+				groups[startIdx]![0]!.kind === "comment" &&
+				!groups[startIdx]![0]!.doc &&
+				groups[startIdx]![0]!.start === endLine + 1
+			) {
+				endLine = groups[startIdx]![0]!.end;
+				startIdx++;
+			}
+			slots.push({ kind: "banner", key: first.key, node: first, span: { start: first.start, end: endLine } });
+		}
+
+		let entryBuf: Node[] = [];
+		let entryIdx = 0;
+		let seenStructure = false;
+		let seenExecutableMain = false;
+		const flushEntry = () => {
+			if (entryBuf.some((n) => n.kind !== "blank")) {
+				const first = entryBuf.find((n) => n.kind !== "blank")!;
+				const isMain = summarizeEntryNodes(fileLines, entryBuf)?.kind === "main";
+				slots.push({
+					kind: "entry",
+					key: `entry:${first.start}`,
+					nodes: entryBuf,
+					index: entryIdx++,
+					afterStructure: seenStructure,
+					hasPriorMain: seenExecutableMain,
+				});
+				if (isMain) seenExecutableMain = true;
+			}
+			entryBuf = [];
+		};
+		for (let i = startIdx; i < groups.length; i++) {
+			const group = groups[i]!;
+			if (group.length > 1 || group[0]!.kind === "procedure") {
+				flushEntry();
+				seenStructure = true;
+				const proc = group.find((c) => c.kind === "procedure") ?? group[0]!;
+				slots.push(group.length > 1 ? { kind: "group", key: proc.key, group } : { kind: "node", key: proc.key, node: proc });
+				continue;
+			}
+			const node = group[0]!;
+			if (node.kind === "region" || node.kind === "raw" || (node.kind === "block" && node.classHead) || (node.kind === "comment" && node.start === 1)) {
+				flushEntry();
+				if (node.kind === "region") seenStructure = true;
+				slots.push({ kind: "node", key: node.key, node });
+				continue;
+			}
+			entryBuf.push(node);
+		}
+		flushEntry();
+		return slots;
+	});
+
+	const mainSlotCount = createMemo(() => {
+		read();
+		const model = doc()?.model;
+		const fileLines = model && !model.isDisposed() ? model.getLinesContent() : [];
+		let count = 0;
+		for (const slot of topLevelSlots()) {
+			if (slot.kind === "entry" && summarizeEntryNodes(fileLines, slot.nodes)?.kind === "main") count++;
+		}
+		return count;
+	});
+
 	const collapseAll = (all: boolean) => {
+		const codeSet = codeOpenFor(props.path);
+		if (all) {
+			codeSet.clear();
+			for (const slot of topLevelSlots()) {
+				if (slot.kind === "entry" && (slot.afterStructure || !hasProceduresOrRegions())) {
+					codeSet.add(`closed:entry:${slot.index}`);
+				}
+			}
+		} else {
+			for (const slot of topLevelSlots()) {
+				if (slot.kind !== "entry") continue;
+				if (slot.afterStructure || !hasProceduresOrRegions()) codeSet.delete(`closed:entry:${slot.index}`);
+				else codeSet.add(`entry:${slot.index}`);
+			}
+		}
 		const walk = (n: Node) =>
 			n.children.forEach((c) => {
-				if (!c.fold) return;
-				if (c.kind === "procedure" || c.kind === "block" || c.kind === "comment") all ? collapsed().add(c.fold) : collapsed().delete(c.fold);
-				if (c.kind === "region" && !all) collapsed().delete(c.fold);
+				if (c.kind === "procedure") {
+					const k = procCodeKey(c);
+					if (all) codeSet.delete(k);
+					else codeSet.add(k);
+				}
+				if (c.fold) {
+					if (c.kind === "comment" || c.kind === "block") all ? collapsed().add(c.fold) : collapsed().delete(c.fold);
+					if (c.kind === "region" && !all) collapsed().delete(c.fold);
+				}
 				walk(c);
 			});
 		if (tree.root) walk(tree.root);
 		setCollapseVersion((v) => v + 1);
+		setCodeOpenVersion((v) => v + 1);
+	};
+
+	const totalDiag = createMemo(() => {
+		const model = doc()?.model;
+		if (!model || model.isDisposed()) return { errors: 0, warnings: 0, firstLine: 0 };
+		return diagnosticsIn({ start: 1, end: model.getLineCount() });
+	});
+
+	const statsLabel = () => {
+		const st = scriptStats();
+		const parts: string[] = [];
+		if (st.isClass) parts.push("Class");
+		if (st.regions > 0) parts.push(`${st.regions} ${st.regions === 1 ? "region" : "regions"}`);
+		if (st.procedures > 0) {
+			const unit = st.isClass ? (st.procedures === 1 ? "method" : "methods") : st.procedures === 1 ? "procedure" : "procedures";
+			parts.push(normFilter() ? `${st.matchedProcedures}/${st.procedures} ${unit}` : `${st.procedures} ${unit}`);
+		}
+		if (st.totalLines > 0) parts.push(`${st.totalLines} lines`);
+		return parts.join(" · ");
 	};
 
 	return (
 		<div class="blocks">
 			<div class="blocks-bar">
-				<span class="hint" title="Up and Down move between blocks. Left and Right fold and unfold. Enter edits. Alt+Up and Alt+Down move a block. Delete removes it. Ctrl+Z undoes.">
-					Blocks: a view of the text. Arrows move, Enter edits, Ctrl+Z undoes here and in Text.
+				<span class="wb-stats" title="Script structure overview. Ctrl+F filters; Alt+Up/Down reorders; Enter toggles code; Ctrl+Z undoes.">
+					{statsLabel() || "Script workbench"}
 				</span>
-				<button onClick={() => collapseAll(true)}>Collapse to signatures</button>
-				<button onClick={() => collapseAll(false)}>Expand all</button>
+				<Show when={totalDiag().errors > 0}>
+					<button
+						type="button"
+						class="block-badge err"
+						title={`${totalDiag().errors} ${totalDiag().errors === 1 ? "error" : "errors"} — click to open in Text`}
+						onClick={() => select({ start: totalDiag().firstLine || 1, end: totalDiag().firstLine || 1 }, true)}
+					>
+						<Icon name="error" />
+						<span>{totalDiag().errors}</span>
+					</button>
+				</Show>
+				<Show when={totalDiag().warnings > 0}>
+					<button
+						type="button"
+						class="block-badge warn"
+						title={`${totalDiag().warnings} ${totalDiag().warnings === 1 ? "warning" : "warnings"} — click to open in Text`}
+						onClick={() => select({ start: totalDiag().firstLine || 1, end: totalDiag().firstLine || 1 }, true)}
+					>
+						<Icon name="warning" />
+						<span>{totalDiag().warnings}</span>
+					</button>
+				</Show>
+				<div class="blocks-bar-acts">
+					<Show when={filterOpen() || filterText().length > 0}>
+						<div class="wb-filter-box">
+							<Icon name="search" class="wb-filter-icon" />
+							<input
+								ref={filterInput}
+								type="text"
+								class="wb-filter-input"
+								placeholder="Filter cards…"
+								aria-label="Filter regions and procedures"
+								value={filterText()}
+								onInput={(e) => setFilterText(e.currentTarget.value)}
+								onKeyDown={(e) => {
+									if (e.key === "Escape") {
+										e.preventDefault();
+										e.stopPropagation();
+										if (filterText()) setFilterText("");
+										else {
+											setFilterOpen(false);
+											scroller?.focus({ preventScroll: true });
+										}
+									}
+								}}
+								onBlur={() => {
+									if (!filterText().trim()) setFilterOpen(false);
+								}}
+							/>
+							<Show when={filterText().length > 0}>
+								<button
+									type="button"
+									class="wb-filter-clear"
+									aria-label="Clear filter"
+									title="Clear filter"
+									onMouseDown={(e) => e.preventDefault()}
+									onClick={() => {
+										setFilterText("");
+										filterInput?.focus();
+									}}
+								>
+									<Icon name="close" />
+								</button>
+							</Show>
+						</div>
+					</Show>
+					<Show when={!filterOpen() && !filterText().length}>
+						<button type="button" class="blocks-bar-btn icon-only" title="Filter regions and procedures (Ctrl+F)" aria-label="Filter regions and procedures" onClick={openWorkbenchFilter}>
+							<Icon name="search" />
+						</button>
+					</Show>
+					<Menu
+						floating
+						label="Add to script"
+						title="Add a procedure or region…"
+						class="wb-add-menu"
+						items={() => [
+							{ label: "New Procedure (with doc block)", run: addNewProcedure },
+							{ label: "New Region…", run: () => void addNewRegion() },
+						]}
+					>
+						<Icon name="add" />
+						<span class="blocks-bar-long">Add</span>
+					</Menu>
+					<button type="button" class="blocks-bar-btn" title="Collapse all expanded code panes and summaries" aria-label="Collapse all" onClick={() => collapseAll(true)}>
+						<Icon name="collapse-all" />
+						<span>
+							Collapse<span class="blocks-bar-long"> all</span>
+						</span>
+					</button>
+					<button type="button" class="blocks-bar-btn" title="Expand all regions and procedure code panes" aria-label="Expand all" onClick={() => collapseAll(false)}>
+						<Icon name="expand-all" />
+						<span>
+							Expand<span class="blocks-bar-long"> code</span>
+						</span>
+					</button>
+				</div>
 			</div>
 			<Show
 				when={tree.root}
@@ -1229,8 +2804,77 @@ export function BlocksView(props: { path: string; group: number }) {
 					</Show>
 				}
 			>
-				<div class="blocks-scroll" ref={scroller} tabindex={0} role="group" aria-label="Blocks of this script. Arrow keys move between blocks." onKeyDown={onKey}>
-					<Children node={tree.root!} />
+				<div
+					class="blocks-scroll"
+					ref={scroller}
+					tabindex={0}
+					role="group"
+					aria-label="Script and procedure workbench. Arrow keys move between cards."
+					onKeyDown={onKey}
+					onScroll={(e) => {
+						if (restoredScroll) scrollTopByPath.set(props.path, e.currentTarget.scrollTop);
+					}}
+				>
+					<For each={topLevelSlots()} keyed={(s) => s.key}>
+						{(slot) => (
+							<Switch>
+								<Match when={slot().kind === "banner"}>
+									<FileBannerCard
+										node={(slot() as Extract<WorkbenchSlot, { kind: "banner" }>).node}
+										span={(slot() as Extract<WorkbenchSlot, { kind: "banner" }>).span}
+									/>
+								</Match>
+								<Match when={slot().kind === "entry"}>
+									<Show when={!normFilter()}>
+										{(() => {
+											const es = () => slot() as Extract<WorkbenchSlot, { kind: "entry" }>;
+											return (
+												<EntryCard
+													nodes={es().nodes}
+													index={es().index}
+													afterStructure={es().afterStructure}
+													hasPriorMain={es().hasPriorMain}
+													multiMain={mainSlotCount() > 1}
+												/>
+											);
+										})()}
+									</Show>
+								</Match>
+								<Match when={slot().kind === "group"}>
+									{(() => {
+										const g = () => (slot() as Extract<WorkbenchSlot, { kind: "group" }>).group;
+										return (
+											<div class={["b-proc-group", { drop: dropAt() === g()[0]!.start }]}>
+												<For each={g()}>{(child) => <Block node={child} />}</For>
+											</div>
+										);
+									})()}
+								</Match>
+								<Match when={slot().kind === "node"}>
+									<Block node={(slot() as Extract<WorkbenchSlot, { kind: "node" }>).node} />
+								</Match>
+							</Switch>
+						)}
+					</For>
+					<Show when={normFilter() && scriptStats().procedures > 0 && scriptStats().matchedProcedures === 0}>
+						<div class="wb-empty-filter">
+							<p>No procedures or regions match “{filterText().trim()}”.</p>
+							<button type="button" class="blocks-bar-btn" onClick={() => setFilterText("")}>
+								Clear filter
+							</button>
+						</div>
+					</Show>
+					<div class={["b-drop-end", { active: Boolean(draggingCard()), drop: dropAt() === endLine() }]} {...lineDropZone(endLine)}>
+						<Show when={Boolean(draggingCard()) || dropAt() === endLine()}>
+							<span class="b-drop-end-label">
+								{draggingCard()?.kind === "region"
+									? "Drop here to move region to end of file"
+									: draggingCard()
+										? "Drop here to move to end of file (outside regions)"
+										: "Drop to append at end of file"}
+							</span>
+						</Show>
+					</div>
 				</div>
 			</Show>
 		</div>

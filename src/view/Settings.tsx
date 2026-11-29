@@ -1181,10 +1181,10 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 												id={ids.control}
 												aria-describedby={ids.hint}
 												type="checkbox"
-												checked={state.settings.indentOnType !== false}
+												checked={Boolean(state.settings.indentOnType)}
 												onChange={async (e) => {
 													const el = e.currentTarget;
-													if (!(await save("indentOnType", el.checked))) el.checked = untrack(() => state.settings.indentOnType !== false);
+													if (!(await save("indentOnType", el.checked))) el.checked = untrack(() => Boolean(state.settings.indentOnType));
 												}}
 											/>
 											<span>Indent SSL lines as formatter does</span>

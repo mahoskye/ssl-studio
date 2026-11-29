@@ -36,9 +36,18 @@ function isPlanChartActiveIn(src: typeof state): boolean {
 	return Boolean(doc && !doc.binary);
 }
 
-/** Encodes the active screen and right-side panel so panel switches join Back / Forward history. */
+function isBlocksActiveIn(src: typeof state): boolean {
+	if (src.centerView !== "editors") return false;
+	const group = src.groups[src.activeGroup];
+	const path = group?.active ?? null;
+	if (!path || group?.mode !== "blocks") return false;
+	const doc = documents.get(path);
+	return Boolean(doc && !doc.binary && doc.model.getLanguageId() === "ssl");
+}
+
+/** Encodes the active screen, SSL Blocks mode, and right-side panel so view switches join Back / Forward history. */
 function viewKeyFrom(src: typeof state): string {
-	const center = src.centerView;
+	const center = isBlocksActiveIn(src) ? "editors@blocks" : src.centerView;
 	const rightId = narrowPanels()
 		? (src.settings.layout.left && narrowHosted() ? narrowHosted()! : "")
 		: (src.settings.layout.right ? src.rightView : "");
@@ -52,6 +61,7 @@ function currentViewKey(): string {
 
 function parseViewKey(view?: string): {
 	center: "editors" | "graph" | "welcome";
+	editorMode: "blocks" | "text" | null;
 	graphFocus: string | null;
 	rightId: PanelId | "";
 	planTab: "design" | "assistant" | null;
@@ -59,13 +69,17 @@ function parseViewKey(view?: string): {
 	if (!view) return null;
 	const [centerPart = "", rightRaw = ""] = view.split("|");
 	const hashAt = centerPart.indexOf("#");
-	const centerRaw = hashAt >= 0 ? centerPart.slice(0, hashAt) : centerPart;
+	const centerAndMode = hashAt >= 0 ? centerPart.slice(0, hashAt) : centerPart;
 	const graphFocus = hashAt >= 0 ? centerPart.slice(hashAt + 1) || null : null;
+	const atIdx = centerAndMode.indexOf("@");
+	const centerRaw = atIdx >= 0 ? centerAndMode.slice(0, atIdx) : centerAndMode;
+	const modeRaw = atIdx >= 0 ? centerAndMode.slice(atIdx + 1) : "";
 	if (centerRaw !== "editors" && centerRaw !== "graph" && centerRaw !== "welcome") return null;
+	const editorMode: "blocks" | "text" | null = centerRaw === "editors" ? (modeRaw === "blocks" ? "blocks" : "text") : null;
 	const [rightIdRaw, tabRaw] = rightRaw.split(":");
 	const rightId = (rightIdRaw || "") as PanelId | "";
 	const planTab = tabRaw === "design" || tabRaw === "assistant" ? tabRaw : null;
-	return { center: centerRaw, graphFocus, rightId, planTab };
+	return { center: centerRaw, editorMode, graphFocus, rightId, planTab };
 }
 
 function isGraphViewKey(view?: string): boolean {
@@ -95,12 +109,15 @@ function here(): Place | null {
 		const at = live.getPosition();
 		return { path, line: at.lineNumber, column: at.column, view };
 	}
+	if (isBlocksActiveIn(cur)) {
+		return { path, line: cur.cursor.line || 1, column: cur.cursor.column || 1, view };
+	}
 	const editor = activeEditor();
 	const at = editor && editor.getModel() === documents.get(path)?.model ? editor.getPosition() : null;
 	return { path, line: at?.lineNumber ?? 1, column: at?.column ?? 1, view };
 }
 
-/** Restores the center view, optional graph focus node, right panel, and Palette plan tab recorded on a navigation stop. */
+/** Restores the center view, editor mode (Blocks/Text), optional graph focus node, right panel, and Palette plan tab recorded on a navigation stop. */
 function restoreView(view?: string, fallbackGraphFocus?: string) {
 	const parsed = parseViewKey(view);
 	if (!parsed) return;
@@ -109,6 +126,15 @@ function restoreView(view?: string, fallbackGraphFocus?: string) {
 		setState((s) => {
 			s.centerView = parsed.center;
 		});
+	}
+	if (parsed.center === "editors" && parsed.editorMode) {
+		const activeMode = cur.groups[cur.activeGroup]?.mode ?? "text";
+		if (activeMode !== parsed.editorMode) {
+			setState((s) => {
+				const g = s.groups[s.activeGroup];
+				if (g) g.mode = parsed.editorMode!;
+			});
+		}
 	}
 	if (parsed.center === "graph") {
 		const focusId = parsed.graphFocus || fallbackGraphFocus;
@@ -259,27 +285,45 @@ export async function goAlong(by: 1 | -1): Promise<void> {
 				}
 				restoreView(next.place.view, focusId);
 			} else {
+				const targetBlocks = parsed?.editorMode === "blocks";
 				if (next.place.path) {
 					const cur = here();
 					const curState = snapshot(state);
-					const curActive = curState.groups[curState.activeGroup]?.active ?? null;
+					const curGroup = curState.groups[curState.activeGroup];
+					const curActive = curGroup?.active ?? null;
+					const curMode = curGroup?.mode ?? "text";
 					const sameFile = curActive === next.place.path;
 					const movedCursor = sameFile && (!cur || cur.line !== next.place.line || cur.column !== next.place.column);
+					const modeChanged = Boolean(parsed?.editorMode && curMode !== parsed.editorMode);
+					// When switching from Blocks into Text, switch mode first so EditorGroup's reveal runs while Monaco is visible.
+					if (!targetBlocks && modeChanged) restoreView(next.place.view);
 					const needsFileOpen =
 						!sameFile ||
 						(parsed ? parsed.center === "editors" && curState.centerView !== "editors" : false) ||
-						movedCursor;
+						(!targetBlocks && (movedCursor || modeChanged));
 					if (needsFileOpen) {
 						// In the group that has the file open, this one first: a place in the other group is gone to there, not
 						// opened a second time here.
 						const groupIndex = curState.groups[curState.activeGroup]?.tabs.includes(next.place.path)
 							? curState.activeGroup
 							: curState.groups.findIndex((group) => group.tabs.includes(next.place.path));
-						await openFile(next.place.path, { reveal: { line: next.place.line, column: next.place.column }, ...(groupIndex >= 0 ? { group: groupIndex } : {}) });
+						await openFile(next.place.path, {
+							...(targetBlocks ? {} : { reveal: { line: next.place.line, column: next.place.column } }),
+							...(groupIndex >= 0 ? { group: groupIndex } : {}),
+						});
 						if (snapshot(state).workspace?.root !== startRoot) return;
 					}
 				}
 				restoreView(next.place.view);
+				if (targetBlocks && next.place.path) {
+					setState((s) => {
+						s.cursor = { line: next.place.line, column: next.place.column };
+					});
+					const editor = activeEditor();
+					if (editor && editor.getModel() === documents.get(next.place.path)?.model) {
+						editor.setPosition({ lineNumber: next.place.line, column: next.place.column });
+					}
+				}
 			}
 		} finally {
 			// Let reactive panel/editor effects settle before recording new stops again.

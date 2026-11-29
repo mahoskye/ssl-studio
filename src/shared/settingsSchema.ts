@@ -156,11 +156,11 @@ export function defaultValueForSetting(key: keyof Settings): unknown {
 		case "livePreview":
 		case "markdownReadingHighlight":
 		case "inlayHints":
-		case "indentOnType":
 		case "ctrlClickAddsCursor":
 		case "rulers":
 			return true;
 		case "wordWrap":
+		case "indentOnType":
 			return false;
 		case "rulerMargin":
 			return RULER_MARGIN;

@@ -53,7 +53,7 @@ export function installFormatterIndent(editor: monaco.editor.IStandaloneCodeEdit
 		if (applying || event.isUndoing || event.isRedoing || event.isFlush) return;
 		const model = editor.getModel();
 		if (!model || model.getLanguageId() !== "ssl" || !editor.hasTextFocus()) return;
-		if (state.settings.indentOnType === false || state.lsp.state !== "running") return;
+		if (!state.settings.indentOnType || state.lsp.state !== "running") return;
 		const typed = typedForIndent(event.changes);
 		if (!typed) return;
 		const mine = ++asked;

@@ -337,6 +337,7 @@ export function EditorGroup(props: { index: number }) {
 			renderWhitespace: "selection",
 			"semanticHighlighting.enabled": true,
 			inlayHints: { enabled: state.settings.inlayHints === false ? "off" : "on" },
+			autoIndent: state.settings.indentOnType ? "full" : "keep",
 			// Ctrl+click adds a cursor, as in Sublime Text (ADR 0034); the editor's own default is Alt+click.
 			multiCursorModifier: state.settings.ctrlClickAddsCursor === false ? "alt" : "ctrlCmd",
 			fixedOverflowWidgets: true,
@@ -462,8 +463,9 @@ export function EditorGroup(props: { index: number }) {
 				s.cursor = { line: e.position.lineNumber, column: e.position.column };
 			});
 			// Where the cursor comes to rest is somewhere to go back to. Not where the editor puts it as it takes a file
-			// up or puts it back as it was: the file coming to the front says that, once it is where it was asked to be.
-			if (shown && e.source !== "model" && e.source !== "restoreState") noteCursor({ path: shown, line: e.position.lineNumber, column: e.position.column });
+			// up or puts it back as it was, and not while Monaco is hidden behind Blocks/Markdown/Plan/Table views.
+			if (shown && isMonacoVisible() && e.source !== "model" && e.source !== "restoreState")
+				noteCursor({ path: shown, line: e.position.lineNumber, column: e.position.column });
 		});
 		const stop = revealSignal.listen((path) => {
 			if (state.activeGroup === props.index && path === group().active && shown === path && isMonacoVisible()) reveal(path);
@@ -539,10 +541,11 @@ export function EditorGroup(props: { index: number }) {
 			minimapEnabled: minimap(),
 			wordWrap: state.settings.wordWrap,
 			inlayHints: state.settings.inlayHints,
+			indentOnType: Boolean(state.settings.indentOnType),
 			ctrlClickAddsCursor: state.settings.ctrlClickAddsCursor,
 			rulerList: rulers(),
 		}),
-		({ ed, index, path, monacoShown, fontSize, codeFontSetting, minimapEnabled, wordWrap, inlayHints, ctrlClickAddsCursor, rulerList }) => {
+		({ ed, index, path, monacoShown, fontSize, codeFontSetting, minimapEnabled, wordWrap, inlayHints, indentOnType, ctrlClickAddsCursor, rulerList }) => {
 			if (!ed) return;
 			const activeCodeFont = codeFontSetting?.trim() ? resolveFontStack(codeFontSetting, DEFAULT_CODE_FONT) : codeFont || undefined;
 			const options: monaco.editor.IEditorOptions & monaco.editor.IGlobalEditorOptions = {
@@ -551,6 +554,7 @@ export function EditorGroup(props: { index: number }) {
 				minimap: { enabled: minimapEnabled },
 				wordWrap: wordWrap ? "on" : "off",
 				inlayHints: { enabled: inlayHints === false ? "off" : "on" },
+				autoIndent: indentOnType ? "full" : "keep",
 				multiCursorModifier: ctrlClickAddsCursor === false ? "alt" : "ctrlCmd",
 				rulers: rulerList,
 				lineNumbers: "on",

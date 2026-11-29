@@ -174,6 +174,7 @@ const { documents, setState, state } = await import("../src/view/state");
 const { editors } = await import("../src/view/editor/EditorGroup");
 const { openReview, closeReview } = await import("../src/view/editor/Review");
 const { registerLiveEditor } = await import("../src/view/editor/liveBridge");
+const { activeBlocksView, registerBlocksView, unregisterBlocksView } = await import("../src/view/blocks/blocksBridge");
 const { clampReferenceHeight, insertReferenceText, nextReferenceScratchUri } = await import("../src/view/panels/Reference");
 const { clampPaletteHeight, formatSnippetForEditor, insertMermaidInMd, insertSnippet, insertTableInMd, insertTemplate } = await import("../src/view/panels/Palette");
 const { createPointerTracker, navigableMenuEntries, stepKeptMenuKey } = await import("../src/view/panels/RowMenu");
@@ -407,6 +408,86 @@ describe("R8B-1 — Reference & Palette hidden-view/binary guards + Markdown Sou
 			expect(formatSnippetForEditor(":PROCEDURE Run;\r\n:ENDPROC;\r\n", "helper.ssl", true)).toBe("```ssl\n:PROCEDURE Run;\n:ENDPROC;\n```\n");
 			expect(formatSnippetForEditor(":PROCEDURE Run;\r\n:ENDPROC;\r\n", "helper.ssl", false)).toBe(":PROCEDURE Run;\n:ENDPROC;\n");
 		} finally {
+			documents.clear();
+			delete editors[0];
+		}
+	});
+
+	test("routes Palette insertTemplate and insertSnippet into active BlocksView while preserving hidden-view guards", async () => {
+		registerLiveEditor(0, undefined);
+		const ifTpl = TEMPLATES.find((t) => t.id === "if")!;
+		const snippetFile = {
+			path: "/w/docs/snippets/helper.ssl",
+			name: "helper.ssl",
+			exists: true,
+			group: "knowledge",
+			kind: "snippets",
+		} as any;
+		const received: string[] = [];
+		const handle = {
+			path: "/w/src/DueRules.ssl",
+			insertText: (text: string) => {
+				received.push(text);
+				return true;
+			},
+		};
+		const hiddenFake = makeFakeMonaco(":PROCEDURE Run;\n:ENDPROC;", { visible: false });
+		editors[0] = hiddenFake.editor;
+		setActiveTab("/w/src/DueRules.ssl", hiddenFake.model);
+		setState((s) => {
+			s.groups[0]!.mode = "blocks";
+		});
+		flush();
+		registerBlocksView(0, handle);
+
+		try {
+			expect(activeBlocksView()).toBe(handle);
+			insertTemplate(ifTpl);
+			await insertSnippet(snippetFile, async () => ":RETURN .T.;\r\n");
+			expect(received).toEqual([":IF condition;\n\t\n:ENDIF;\n", ":RETURN .T.;\n"]);
+			// Monaco was not touched directly when routed through BlocksView.
+			expect(hiddenFake.getText()).toBe(":PROCEDURE Run;\n:ENDPROC;");
+
+			// Guard: switching to Call Graph blocks BlocksView insertion too.
+			setState((s) => {
+				s.centerView = "graph";
+			});
+			flush();
+			expect(activeBlocksView()).toBeUndefined();
+			insertTemplate(ifTpl);
+			await insertSnippet(snippetFile, async () => ":RETURN .F.;");
+			expect(received).toHaveLength(2);
+
+			// Guard: ReviewView blocks BlocksView insertion too.
+			setState((s) => {
+				s.centerView = "editors";
+			});
+			flush();
+			await openReview({
+				title: "Diff",
+				original: "a",
+				proposed: "b",
+				language: "ssl",
+				compare: { left: "Before", right: "After" },
+				replaceable: true,
+				onAccept: () => {},
+			});
+			insertTemplate(ifTpl);
+			await insertSnippet(snippetFile, async () => ":RETURN .F.;");
+			expect(received).toHaveLength(2);
+			closeReview();
+
+			// Guard: switching back to text mode hides the blocks bridge even if still registered.
+			setState((s) => {
+				s.groups[0]!.mode = "text";
+			});
+			flush();
+			expect(activeBlocksView()).toBeUndefined();
+			expect(unregisterBlocksView(0, handle)).toBe(true);
+			expect(unregisterBlocksView(0, handle)).toBe(false);
+		} finally {
+			closeReview();
+			registerBlocksView(0, undefined);
 			documents.clear();
 			delete editors[0];
 		}

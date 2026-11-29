@@ -38,6 +38,7 @@ import {
 	serverSays,
 	serverSilent,
 	session,
+	setState,
 	sleep,
 	sslOutlineEmpty,
 	state,
@@ -559,6 +560,10 @@ describe("a language server that runs and does not answer is shown as not answer
 		// As shipped in proportion: a save waits less than the session does.
 		Object.assign(answerWait, { ms: 2000 });
 		Object.assign(formatOnSaveWait, { answering: 100, silent: 20 });
+		setState((s) => {
+			s.settings.formatOnSave = true;
+		});
+		flush();
 		await theBuildThatWasSeen();
 		const path = "/ws/Demo.ssl";
 		await openChanged(path);
@@ -585,6 +590,10 @@ describe("a language server that runs and does not answer is shown as not answer
 	});
 
 	test("a silence the session found first: the first save waits the short time only, and says it once", async () => {
+		setState((s) => {
+			s.settings.formatOnSave = true;
+		});
+		flush();
 		await theBuildThatWasSeen();
 		const path = "/ws/Demo.ssl";
 		await openChanged(path);
@@ -610,6 +619,10 @@ describe("a language server that runs and does not answer is shown as not answer
 	test("a server that answers the rest and is slow over one file's formatting is not called silent", async () => {
 		Object.assign(answerWait, { ms: 2000 });
 		Object.assign(formatOnSaveWait, { answering: 150, silent: 20 });
+		setState((s) => {
+			s.settings.formatOnSave = true;
+		});
+		flush();
 		// The outline and hovers are answered; the formatting is not.
 		await serverRuns((request) => (request.method === "initialize" ? handshake : request.method === FORMAT ? SILENT : request.method === "textDocument/documentSymbol" ? [] : null));
 		await session.waitReady();

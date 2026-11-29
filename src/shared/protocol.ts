@@ -726,7 +726,8 @@ export const defaultLayout = (): Settings["layout"] => ({ left: true, right: fal
 export const DEFAULT_SETTINGS: Settings = {
 	theme: "system",
 	fontSize: 13,
-	formatOnSave: true,
+	formatOnSave: false,
+	indentOnType: false,
 	minimap: true,
 	regionColors: {},
 	limits: { bytes: 50 * 1024, codeLines: 400, historyEntries: 3 },

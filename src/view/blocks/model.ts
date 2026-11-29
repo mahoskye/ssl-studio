@@ -302,6 +302,98 @@ export function keepDepth(original: string, typed: string): string {
 	return lines.map((line) => (line.trim() ? depth + line : line)).join("\n");
 }
 
+const leadingIndent = (line: string | undefined) => /^[ \t]*/.exec(line ?? "")![0];
+
+/** First non-blank, non-closer line's indentation inside a container, preferring lines at or after `fromLine`, then before. */
+function containerBodyIndent(lines: string[], parent: Node, fromLine: number): string | null {
+	const candidates = parent.children.filter((c) => c.kind !== "blank" && !c.closer);
+	const after = candidates.find((c) => c.start >= fromLine && lines[c.start - 1]?.trim());
+	if (after) return leadingIndent(lines[after.start - 1]);
+	for (let i = candidates.length - 1; i >= 0; i--) {
+		const c = candidates[i]!;
+		if (c.start < fromLine && lines[c.start - 1]?.trim()) return leadingIndent(lines[c.start - 1]);
+	}
+	return null;
+}
+
+/**
+ * Indents a dropped or Palette-inserted template/snippet to match the depth of `targetLine` (1-based).
+ * Uses only leading whitespace and the language server's syntax tree structure (ADR 0003: never parses SSL).
+ * Strips any uniform common indentation from `text` first so snippets copied from indented blocks land cleanly.
+ */
+export function indentForDrop(lines: string[], targetLine: number, text: string, root?: Node | null, indentUnit = "\t"): string {
+	const normalized = text.replace(/\r?\n/g, "\n");
+	const textLines = normalized.split("\n");
+	const nonBlank = textLines.filter((l) => l.trim().length > 0);
+	if (!nonBlank.length) return normalized;
+
+	let depth = "";
+	if (targetLine >= 1 && targetLine <= lines.length) {
+		const path = root ? pathTo(root, targetLine) : [];
+		const leaf = path.at(-1);
+		const parent = path.length >= 2 ? path.at(-2)! : root ?? null;
+		const lineText = lines[targetLine - 1] ?? "";
+		if (leaf?.closer && parent) {
+			const sibling = containerBodyIndent(lines, parent, targetLine);
+			if (sibling !== null) depth = sibling;
+			else if (parent.kind === "procedure" || parent.kind === "block") depth = leadingIndent(lines[parent.start - 1]) + indentUnit;
+			else if (parent.kind === "region") depth = leadingIndent(lines[parent.start - 1]);
+		} else if (lineText.trim().length > 0) {
+			depth = leadingIndent(lineText);
+		} else if (parent) {
+			const sibling = containerBodyIndent(lines, parent, targetLine);
+			if (sibling !== null) depth = sibling;
+			else if (parent.kind === "procedure" || parent.kind === "block") depth = leadingIndent(lines[parent.start - 1]) + indentUnit;
+			else if (parent.kind === "region") depth = leadingIndent(lines[parent.start - 1]);
+		}
+	}
+
+	// Dedent any common leading whitespace on non-blank lines so pre-indented snippets re-anchor cleanly.
+	let common = leadingIndent(nonBlank[0]);
+	for (const line of nonBlank.slice(1)) {
+		const cur = leadingIndent(line);
+		let i = 0;
+		while (i < common.length && i < cur.length && common[i] === cur[i]) i++;
+		common = common.slice(0, i);
+		if (!common) break;
+	}
+	const stripped = common ? textLines.map((l) => (l.startsWith(common) ? l.slice(common.length) : l)) : textLines;
+	if (!depth) return stripped.join("\n");
+	return stripped.map((l) => (l.trim().length > 0 ? depth + l : "")).join("\n");
+}
+
+function parentOfNode(root: Node, target: Node): Node | null {
+	for (const child of root.children) {
+		if (child === target) return root;
+		const found = parentOfNode(child, target);
+		if (found) return found;
+	}
+	return null;
+}
+
+/**
+ * 1-based line where a Palette click-to-insert should place new text in Blocks mode.
+ * Never splits a procedure from its doc block/annotation card (`cardOf`), never inserts a block
+ * inside a collapsed container, and inserts above container closers (`:ENDPROC;`, `:ENDIF;`, `/* endregion;`).
+ * Returns `lineCount + 1` to append at end of file.
+ */
+export function insertionLineFor(root: Node | null, selected: Node | null, lineCount: number, isCollapsed?: (n: Node) => boolean): number {
+	const count = Math.max(0, lineCount);
+	if (!root || count === 0) return 1;
+	if (!selected) return count + 1;
+	if (selected.closer) return selected.start;
+	const parent = parentOfNode(root, selected);
+	const card = parent ? cardOf(parent, selected) : { start: selected.start, end: selected.end };
+	if (selected.kind === "region" && !isCollapsed?.(selected)) {
+		const closer = [...selected.children].reverse().find((c) => c.closer);
+		if (closer) return closer.start;
+	}
+	if (selected.kind === "procedure") return card.end + 1;
+	// An annotation or doc block attached to a procedure card inserts after the whole card, never splitting it.
+	if (card.end > selected.end) return card.end + 1;
+	return selected.end + 1;
+}
+
 /**
  * Why a name cannot be written as a region's name, or null when it can. "Wrap in a region" writes the name into
  * a comment (`/* region Name;`), and a comment in SSL runs to its first semicolon and ends there: a name with one
@@ -594,4 +686,643 @@ export function splitHeader(text: string, keyword: string): { before: string; co
 	const condition = text.slice(open[0].length, -1).trimEnd();
 	if (!condition || /[\r\n]/.test(condition)) return null;
 	return { before: open[0], condition, after: text.slice(open[0].length + condition.length) };
+}
+
+// --- Script & Procedure Card Workbench helpers ---------------------------------
+// Plain-text comment metadata summaries, display dedenting, LSP call graph projection,
+// and atomic card relocation (zero SSL parsing, ADR 0002 & ADR 0003).
+
+export type BannerModification = { summary: string; author?: string; date?: string };
+export type BannerSummary = {
+	title?: string;
+	description: string;
+	parameters?: string;
+	returns?: string;
+	author?: string;
+	date?: string;
+	modifications: BannerModification[];
+	structured: boolean;
+};
+
+const isRuleLine = (s: string) => /^[/*=_-\s;]+$/.test(s);
+const cleanCommentLine = (line: string) =>
+	line
+		.replace(/^\s*\/\*+/, "")
+		.replace(/\*+\/\s*;?\s*$/, "")
+		.replace(/;\s*$/, "")
+		.replace(/^\s*\*\s?/, "");
+
+/**
+ * Extracts structured prose fields from a file banner comment already identified by the
+ * language server (`node.kind === "comment" && node.start === 1`). Supports standard
+ * Designer banners (Program Decision 0005), SSL Data Source banners, and freeform headers.
+ */
+export function parseBannerSummary(text: string): BannerSummary {
+	const rawLines = text.replace(/\r\n/g, "\n").split("\n");
+	const cleaned = rawLines.map((l) => cleanCommentLine(l));
+	const summary: BannerSummary = { description: "", modifications: [], structured: false };
+
+	let section: "description" | "parameters" | "returns" | "author" | "date" | "mod" | null = null;
+	let currentMod: BannerModification | null = null;
+	const descLines: string[] = [];
+	const paramLines: string[] = [];
+	const retLines: string[] = [];
+	const fallbackLines: string[] = [];
+
+	const pushValue = (target: string[], val: string) => {
+		const v = val.trim();
+		if (v && v !== "-") target.push(v);
+	};
+
+	for (const raw of cleaned) {
+		const trimmed = raw.trim();
+		if (!trimmed || isRuleLine(trimmed)) continue;
+
+		// Data Source banner fields: DATA SOURCE:, PURPOSE:, PARAMS:, RETURNS:, MODIFIED:
+		const dsMatch = /^(DATA\s+SOURCE|PURPOSE|PARAMS|RETURNS|MODIFIED)\s*:\s*(.*)$/i.exec(trimmed);
+		// Standard Designer banner fields: Description.. :, Parameters... :, Returns...... :, Author....... :, Date......... :, Modification. :
+		const stdMatch = /^(Description|Parameters|Returns|Author|Date|Modification)[\s.]*:\s*(.*)$/i.exec(trimmed);
+		const match = dsMatch ?? stdMatch;
+
+		if (match) {
+			summary.structured = true;
+			const key = match[1]!.toLowerCase().replace(/\s+/g, " ");
+			const val = match[2]!.trim();
+			if (key === "data source") {
+				summary.title = val || undefined;
+				section = null;
+			} else if (key === "description" || key === "purpose") {
+				section = "description";
+				pushValue(descLines, val);
+			} else if (key === "parameters" || key === "params") {
+				section = "parameters";
+				pushValue(paramLines, val);
+			} else if (key === "returns") {
+				section = "returns";
+				pushValue(retLines, val);
+			} else if (key === "modification" || key === "modified") {
+				currentMod = { summary: val === "-" ? "" : val };
+				if (currentMod.summary) summary.modifications.push(currentMod);
+				section = "mod";
+			} else if (key === "author") {
+				if (currentMod) currentMod.author = val || undefined;
+				else summary.author = val || undefined;
+				section = "author";
+			} else if (key === "date") {
+				if (currentMod) currentMod.date = val || undefined;
+				else summary.date = val || undefined;
+				section = "date";
+			}
+			continue;
+		}
+
+		// Continuation line for the current structured field, or plain fallback prose.
+		if (section === "description") pushValue(descLines, trimmed);
+		else if (section === "parameters") pushValue(paramLines, trimmed);
+		else if (section === "returns") pushValue(retLines, trimmed);
+		else if (section === "mod" && currentMod) {
+			currentMod.summary = currentMod.summary ? `${currentMod.summary} ${trimmed}` : trimmed;
+			if (!summary.modifications.includes(currentMod) && currentMod.summary) summary.modifications.push(currentMod);
+		} else {
+			fallbackLines.push(trimmed);
+		}
+	}
+
+	summary.description = descLines.join(" ") || (!summary.structured ? fallbackLines.slice(0, 3).join(" ") : "");
+	if (paramLines.length) summary.parameters = paramLines.join("; ");
+	if (retLines.length) summary.returns = retLines.join(" ");
+	return summary;
+}
+
+export type DocParamInfo = { name: string; description: string };
+export type DocBlockSummary = {
+	description: string;
+	params: DocParamInfo[];
+	returns?: string;
+	structured: boolean;
+};
+
+/**
+ * Extracts Description, Parameters, and Returns prose from a procedure doc block comment
+ * already identified by the language server (`node.doc === true`).
+ */
+export function parseDocBlockSummary(text: string): DocBlockSummary {
+	const cleaned = text.replace(/\r\n/g, "\n").split("\n").map(cleanCommentLine);
+	const out: DocBlockSummary = { description: "", params: [], structured: false };
+	let section: "procedure" | "description" | "parameters" | "returns" | null = null;
+	const descLines: string[] = [];
+	const retLines: string[] = [];
+	const fallbackLines: string[] = [];
+
+	for (const raw of cleaned) {
+		const trimmed = raw.trim();
+		if (!trimmed || isRuleLine(trimmed)) continue;
+
+		const field = /^(Procedure|Description|Parameters|Returns)\s*:\s*(.*)$/i.exec(trimmed);
+		if (field) {
+			out.structured = true;
+			const key = field[1]!.toLowerCase();
+			const val = field[2]!.trim();
+			if (key === "procedure") {
+				section = "procedure";
+			} else if (key === "description") {
+				section = "description";
+				if (val && val !== "-") descLines.push(val);
+			} else if (key === "parameters") {
+				section = "parameters";
+				if (val && val !== "-" && !/^none$/i.test(val)) {
+					const pm = /^([A-Za-z_][A-Za-z0-9_]*)\s*[-–—:]\s*(.*)$/.exec(val);
+					if (pm) out.params.push({ name: pm[1]!, description: pm[2]!.trim() });
+				}
+			} else if (key === "returns") {
+				section = "returns";
+				if (val && val !== "-" && !/^nothing$/i.test(val)) retLines.push(val);
+			}
+			continue;
+		}
+
+		if (section === "description") {
+			descLines.push(trimmed);
+		} else if (section === "returns") {
+			retLines.push(trimmed);
+		} else if (section === "parameters") {
+			const pm = /^([A-Za-z_][A-Za-z0-9_]*)\s*[-–—:]\s*(.*)$/.exec(trimmed);
+			if (pm) {
+				out.params.push({ name: pm[1]!, description: pm[2]!.trim() });
+			} else if (out.params.length) {
+				const last = out.params.at(-1)!;
+				last.description = last.description ? `${last.description} ${trimmed}` : trimmed;
+			}
+		} else if (section !== "procedure") {
+			fallbackLines.push(trimmed);
+		}
+	}
+
+	out.description = descLines.join(" ") || (!out.structured ? fallbackLines.join(" ") : "");
+	if (retLines.length) out.returns = retLines.join(" ");
+	return out;
+}
+
+/** Reads a 1-line visibility annotation comment attached to a procedure card (`/*@private;`, `/* @visibility public;`). */
+export function parseVisibilityAnnotation(text: string): "private" | "protected" | "public" | null {
+	const match = /@(?:visibility\s+)?(private|protected|public)\b/i.exec(text);
+	return match ? (match[1]!.toLowerCase() as "private" | "protected" | "public") : null;
+}
+
+export type ClassSummary = { name: string; inherits?: string; fields: string[] };
+
+/** Reads class name, parent class, and declared fields from the LSP-grouped `classHead` block. */
+export function parseClassSummary(lines: string[], classNode: Node): ClassSummary {
+	const first = lines[classNode.start - 1]?.trim() ?? "";
+	const name = splitHeader(first, "CLASS")?.condition ?? first;
+	let inherits: string | undefined;
+	const fields: string[] = [];
+	for (const child of classNode.children) {
+		if (child.kind !== "text") continue;
+		const text = lines.slice(child.start - 1, child.end).join(" ").trim();
+		if (child.keyword === "INHERIT") {
+			inherits = splitHeader(text, "INHERIT")?.condition ?? text;
+		} else if (child.keyword === "DECLARE") {
+			const list = splitHeader(text, "DECLARE")?.condition;
+			if (list) {
+				for (const item of list.split(",")) {
+					const clean = item.trim();
+					if (clean) fields.push(clean);
+				}
+			}
+		}
+	}
+	return { name, inherits, fields };
+}
+
+/** Computes the minimum common leading whitespace across non-blank lines in `span` (1-based inclusive). */
+export function baseIndentOf(lines: string[], span: Span): string {
+	let common: string | null = null;
+	for (let i = Math.max(1, span.start); i <= Math.min(lines.length, span.end); i++) {
+		const line = lines[i - 1] ?? "";
+		if (!line.trim()) continue;
+		const ind = leadingIndent(line);
+		if (common === null) {
+			common = ind;
+		} else {
+			let k = 0;
+			while (k < common.length && k < ind.length && common[k] === ind[k]) k++;
+			common = common.slice(0, k);
+		}
+		if (common === "") break;
+	}
+	return common ?? "";
+}
+
+/** Strips `baseIndent` (or common leading indentation) from each line for single-indented display in code frames. */
+export function dedentForDisplay(text: string, baseIndent?: string): string {
+	const rawLines = text.replace(/\r\n/g, "\n").split("\n");
+	let prefix = baseIndent;
+	if (prefix === undefined) {
+		const nonBlank = rawLines.filter((l) => l.trim().length > 0);
+		if (!nonBlank.length) return rawLines.join("\n");
+		prefix = leadingIndent(nonBlank[0]);
+		for (const l of nonBlank.slice(1)) {
+			const ind = leadingIndent(l);
+			let k = 0;
+			while (k < prefix.length && k < ind.length && prefix[k] === ind[k]) k++;
+			prefix = prefix.slice(0, k);
+			if (!prefix) break;
+		}
+	}
+	if (!prefix) return rawLines.join("\n");
+	return rawLines.map((l) => (l.startsWith(prefix!) ? l.slice(prefix!.length) : l)).join("\n");
+}
+
+export type RelocatedCard = {
+	/** Minimal 1-based inclusive span of lines to replace in the document. */
+	start: number;
+	end: number;
+	/** Replacement lines for `start..end`. */
+	lines: string[];
+	/** New 1-based start line of the moved card after replacement. */
+	newStart: number;
+	/** Maps any raw/unparsed span inside `start..end` to its post-move 1-based lines. */
+	mapSpan: (span: Span) => Span;
+};
+
+/**
+ * Moves a whole card (`card.start..card.end`, 1-based inclusive) to just before `targetLine`
+ * (1-based, or `lines.length + 1` to append at EOF) as a single contiguous replacement.
+ * Absorbs a duplicate adjacent blank line where the card leaves and ensures clean single blank-line
+ * separation where it lands. Returns null when the move is a no-op.
+ */
+export function relocateCard(lines: string[], card: Span, targetLine: number): RelocatedCard | null {
+	const count = lines.length;
+	if (card.start < 1 || card.end > count || card.start > card.end) return null;
+	const target = Math.max(1, Math.min(targetLine, count + 1));
+	if (target >= card.start && target <= card.end + 1) return null;
+
+	const cardBody = lines.slice(card.start - 1, card.end);
+	const movingDown = target > card.end + 1;
+
+	// Absorb at most one blank separator line left redundant when removing `card`.
+	let cutStart = card.start;
+	let cutEnd = card.end;
+	const hasBlankBefore = card.start > 1 && lines[card.start - 2]!.trim() === "";
+	const hasBlankAfter = card.end < count && lines[card.end]!.trim() === "";
+	if (hasBlankAfter && (card.start === 1 || hasBlankBefore) && (!movingDown || card.end + 1 < target)) {
+		cutEnd = card.end + 1;
+	} else if (hasBlankBefore && card.end === count && (movingDown || card.start - 1 > target)) {
+		cutStart = card.start - 1;
+	}
+
+	if (movingDown) {
+		const start = cutStart;
+		const end = target - 1;
+		const between = lines.slice(cutEnd, target - 1);
+		const needLeadBlank = between.length > 0 && between.at(-1)!.trim() !== "";
+		const needTrailBlank = target <= count && lines[target - 1]!.trim() !== "";
+		const out = [...between, ...(needLeadBlank ? [""] : []), ...cardBody, ...(needTrailBlank ? [""] : [])];
+		const newStart = start + between.length + (needLeadBlank ? 1 : 0);
+		const cardDelta = newStart - card.start;
+		const betweenDelta = start - (cutEnd + 1);
+		return {
+			start,
+			end,
+			lines: out,
+			newStart,
+			mapSpan: (s) => {
+				if (s.start >= card.start && s.end <= card.end) return { start: s.start + cardDelta, end: s.end + cardDelta };
+				if (s.start > cutEnd && s.end < target) return { start: s.start + betweenDelta, end: s.end + betweenDelta };
+				return s;
+			},
+		};
+	}
+
+	// Moving up: target < card.start
+	const start = target;
+	const end = cutEnd;
+	const between = lines.slice(target - 1, cutStart - 1);
+	const needLeadBlank = target > 1 && lines[target - 2]!.trim() !== "";
+	const needTrailBlank = between.length > 0 && between[0]!.trim() !== "";
+	const out = [...(needLeadBlank ? [""] : []), ...cardBody, ...(needTrailBlank ? [""] : []), ...between];
+	const newStart = start + (needLeadBlank ? 1 : 0);
+	const cardDelta = newStart - card.start;
+	const betweenDelta = newStart + cardBody.length + (needTrailBlank ? 1 : 0) - target;
+	return {
+		start,
+		end,
+		lines: out,
+		newStart,
+		mapSpan: (s) => {
+			if (s.start >= card.start && s.end <= card.end) return { start: s.start + cardDelta, end: s.end + cardDelta };
+			if (s.start >= target && s.end < cutStart) return { start: s.start + betweenDelta, end: s.end + betweenDelta };
+			return s;
+		},
+	};
+}
+
+/**
+ * Reports whether a dragged `procedure` or `region` card can legally land at `targetLine`
+ * (1-based line before which it will be inserted, or `lineCount + 1` for EOF):
+ * - Never a no-op drop inside or immediately adjacent to itself (`card.start..card.end + 1`).
+ * - Never inside a procedure body or class header.
+ * - For a dragged `region`, never inside another region (prevents accidental nesting) —
+ *   dropping at `otherRegion.start` (above it) or after `otherRegion.end` IS allowed.
+ */
+export function canRelocateSpan(
+	root: Node | null,
+	card: Span,
+	kind: "procedure" | "region",
+	targetLine: number,
+): boolean {
+	if (targetLine < 1) return false;
+	if (targetLine >= card.start && targetLine <= card.end + 1) return false;
+	if (!root) return true;
+	const first = root.children[0];
+	if (first && first.kind === "comment" && first.start === 1 && targetLine === 1) return false;
+	const blockedInside = (n: Node): boolean => {
+		for (const c of n.children) {
+			if (targetLine > c.start && targetLine <= c.end) {
+				if (c.kind === "procedure") return true;
+				if (c.kind === "block" && c.classHead) return true;
+				if (kind === "region" && c.kind === "region") return true;
+				if (blockedInside(c)) return true;
+			}
+		}
+		return false;
+	};
+	return !blockedInside(root);
+}
+
+export type CardCallRef = {
+	label: string;
+	targetPath?: string;
+	targetProc?: string;
+	targetLine?: number;
+	kind: "local" | "external" | "datasource" | "class" | "method" | "inherit" | "unresolved";
+	relation: string;
+	siteLine?: number;
+};
+
+export type CardCallerRef = {
+	name: string;
+	path: string;
+	line: number;
+	local: boolean;
+};
+
+export type ProcCallInfo = {
+	outgoing: CardCallRef[];
+	includes: CardCallRef[];
+	callers: CardCallerRef[];
+};
+
+export type CallGraphPayload = {
+	nodes?: { id: string; kind: string; name: string; container?: string; location?: { uri: string; range: { start: Position; end: Position } }; isClass?: boolean }[];
+	edges?: { from: string; to: string; kind?: string; target?: string; resolved?: boolean; location?: { uri: string; range: { start: Position; end: Position } } }[];
+};
+
+/**
+ * Projects an `ssl/callGraph` response into per-procedure (and top-level `""` script body)
+ * outgoing call pills, resolved include links, and incoming caller lists for `filePath`.
+ */
+export function extractScriptCalls(
+	graph: CallGraphPayload | null | undefined,
+	filePath: string,
+	toPath: (uri: string) => string,
+	canonicalPath: (path: string) => string = (p) => p,
+): Map<string, ProcCallInfo> {
+	const result = new Map<string, ProcCallInfo>();
+	if (!graph?.nodes?.length || !graph.edges?.length) return result;
+
+	const selfCanon = canonicalPath(filePath);
+	type NodeMeta = { id: string; kind: string; name: string; path: string; canon: string; line: number; isClass?: boolean };
+	const byId = new Map<string, NodeMeta>();
+	const scriptIds = new Set<string>();
+	const localProcNames = new Map<string, string>(); // nodeId -> lower proc name (or "" for script top-level)
+
+	for (const n of graph.nodes) {
+		const rawUri = n.location?.uri ?? n.container;
+		const path = rawUri ? toPath(rawUri) : "";
+		const canon = path ? canonicalPath(path) : "";
+		const line = (n.location?.range.start.line ?? 0) + 1;
+		const meta: NodeMeta = { id: n.id, kind: n.kind, name: n.name, path, canon, line, isClass: n.isClass };
+		byId.set(n.id, meta);
+		if (n.kind === "script") {
+			scriptIds.add(n.id);
+			if (canon === selfCanon) localProcNames.set(n.id, "");
+		} else if (canon === selfCanon && n.kind !== "unresolved" && n.kind !== "dataSource") {
+			localProcNames.set(n.id, n.name.toLowerCase());
+		}
+	}
+
+	const ensure = (key: string) => {
+		let info = result.get(key);
+		if (!info) result.set(key, (info = { outgoing: [], includes: [], callers: [] }));
+		return info;
+	};
+	const scriptLabel = (path: string) => path.replace(/\\/g, "/").split("/").pop()?.replace(/\.[^.]+$/, "") ?? "";
+	const selfName = scriptLabel(filePath) || "Main";
+
+	for (const e of graph.edges) {
+		const fromNode = byId.get(e.from);
+		const toNode = byId.get(e.to);
+		if (!fromNode || !toNode) continue;
+
+		const edgeKind = (e.kind ?? "call").toLowerCase();
+		const siteLine = e.location ? e.location.range.start.line + 1 : undefined;
+
+		// Outgoing edges from this file (either top-level script body "" or a procedure in this file).
+		const fromKey = localProcNames.get(e.from);
+		if (fromKey !== undefined) {
+			if (e.from === e.to) continue;
+			const info = ensure(fromKey);
+			if (edgeKind === "include") {
+				const incLabel = e.target || toNode.name || scriptLabel(toNode.path);
+				if (!info.includes.some((x) => x.label.toLowerCase() === incLabel.toLowerCase())) {
+					info.includes.push({
+						label: incLabel,
+						targetPath: toNode.path || undefined,
+						targetLine: toNode.line,
+						kind: "external",
+						relation: e.kind ?? "Include",
+						siteLine,
+					});
+				}
+				continue;
+			}
+
+			let kind: CardCallRef["kind"] = "external";
+			let label = toNode.name;
+			let targetProc: string | undefined;
+
+			if (toNode.kind === "unresolved" || e.resolved === false) {
+				kind = "unresolved";
+				label = e.target || toNode.name;
+			} else if (edgeKind.startsWith("inherit")) {
+				kind = "inherit";
+				label = toNode.name || scriptLabel(toNode.path);
+			} else if (edgeKind.startsWith("create")) {
+				kind = "class";
+				label = toNode.name || scriptLabel(toNode.path);
+			} else if (toNode.kind === "dataSource" || edgeKind === "runds") {
+				kind = "datasource";
+				label = e.target || toNode.name;
+			} else if (toNode.canon === selfCanon && !scriptIds.has(toNode.id)) {
+				kind = "local";
+				label = toNode.name;
+				targetProc = toNode.name;
+			} else if (edgeKind.startsWith("method")) {
+				kind = "method";
+				const owner = scriptLabel(toNode.path);
+				label = owner && toNode.canon !== selfCanon ? `${owner}:${toNode.name}` : toNode.name;
+				targetProc = toNode.name;
+			} else {
+				kind = "external";
+				const owner = scriptLabel(toNode.path);
+				label = scriptIds.has(toNode.id) ? (toNode.name || owner) : owner ? `${owner}.${toNode.name}` : toNode.name;
+				if (!scriptIds.has(toNode.id)) targetProc = toNode.name;
+			}
+
+			const dedup = `${kind}:${label.toLowerCase()}`;
+			if (!info.outgoing.some((x) => `${x.kind}:${x.label.toLowerCase()}` === dedup)) {
+				info.outgoing.push({
+					label,
+					targetPath: toNode.path || undefined,
+					targetProc,
+					targetLine: toNode.line,
+					kind,
+					relation: e.kind ?? "call",
+					siteLine,
+				});
+			}
+		}
+
+		// Incoming callers targeting a procedure OR the script's top-level main body (excluding Include/Inherit).
+		const toKey = localProcNames.get(e.to);
+		if (toKey !== undefined && e.from !== e.to && edgeKind !== "include" && !edgeKind.startsWith("inherit")) {
+			const info = ensure(toKey);
+			const isLocal = fromNode.canon === selfCanon;
+			const callerName = scriptIds.has(fromNode.id)
+				? isLocal
+					? `${selfName} (main)`
+					: scriptLabel(fromNode.path) || fromNode.name
+				: isLocal
+					? fromNode.name
+					: `${scriptLabel(fromNode.path)}.${fromNode.name}`;
+			const callerLine = siteLine ?? fromNode.line;
+			const dedup = `${fromNode.canon}:${callerName.toLowerCase()}`;
+			if (!info.callers.some((c) => `${canonicalPath(c.path)}:${c.name.toLowerCase()}` === dedup)) {
+				info.callers.push({ name: callerName, path: fromNode.path, line: callerLine, local: isLocal });
+			}
+		}
+	}
+
+	return result;
+}
+
+export type ParamDefaults = {
+	params: string[];
+	defaults: Record<string, string>;
+};
+
+/**
+ * Reads parameter names and default values straight from LSP-tagged `:PARAMETERS` and `:DEFAULT`
+ * statements inside a procedure or top-level script body (zero SSL parsing; relies on server keywords).
+ */
+export function parseParamDefaults(lines: string[], children: Node[]): ParamDefaults {
+	const params: string[] = [];
+	const defaults: Record<string, string> = {};
+	const seen = new Set<string>();
+	for (const n of children) {
+		if (n.kind !== "text") continue;
+		const text = lines.slice(n.start - 1, n.end).join(" ").trim();
+		if (n.keyword === "PARAMETERS") {
+			const list = splitHeader(text, "PARAMETERS")?.condition;
+			if (!list) continue;
+			for (const part of list.split(",")) {
+				const trimmed = part.trim();
+				if (!trimmed) continue;
+				const assign = /^([A-Za-z_][A-Za-z0-9_]*)\s*:=\s*(.+)$/.exec(trimmed);
+				const name = assign ? assign[1]! : trimmed;
+				const key = name.toLowerCase();
+				if (!seen.has(key)) {
+					seen.add(key);
+					params.push(name);
+				}
+				if (assign) defaults[key] = assign[2]!.trim();
+			}
+		} else if (n.keyword === "DEFAULT") {
+			const body = splitHeader(text, "DEFAULT")?.condition;
+			if (!body) continue;
+			const comma = body.indexOf(",");
+			if (comma > 0) {
+				const name = body.slice(0, comma).trim();
+				const val = body.slice(comma + 1).trim();
+				if (name && val) defaults[name.toLowerCase()] = val;
+			}
+		}
+	}
+	return { params, defaults };
+}
+
+export type EntrySummary = {
+	nodes: Node[];
+	start: number;
+	end: number;
+	includes: string[];
+	locals: string[];
+	params: string[];
+	defaults: Record<string, string>;
+	/**
+	 * Classifies top-level nodes outside banner, classHead, regions, and procedures:
+	 * - `"main"`: executable top-level script body (runs when the script is called directly)
+	 * - `"includes"`: `:INCLUDE` directives only (e.g. procedure library scripts with no main body)
+	 * - `"comments"`: stray top-level comments only (no executable code or includes)
+	 */
+	kind: "main" | "includes" | "comments";
+	/** Convenience flag: true when top-level nodes contain only `:INCLUDE` directives / comments. */
+	directivesOnly: boolean;
+};
+
+/** Summarizes top-level nodes outside banner, classHead, regions, and procedures. */
+export function summarizeEntryNodes(lines: string[], nodes: Node[]): EntrySummary | null {
+	const real = nodes.filter((n) => n.kind !== "blank");
+	if (!real.length) return null;
+	const includes: string[] = [];
+	const locals: string[] = [];
+	let hasExecutable = false;
+	for (const n of real) {
+		if (n.kind === "comment") continue;
+		if (n.kind !== "text") {
+			hasExecutable = true;
+			continue;
+		}
+		const text = lines.slice(n.start - 1, n.end).join(" ").trim();
+		if (n.keyword === "INCLUDE") {
+			const inc = splitHeader(text, "INCLUDE")?.condition;
+			if (inc) includes.push(inc);
+			continue;
+		}
+		hasExecutable = true;
+		if (n.keyword === "DECLARE") {
+			const dec = splitHeader(text, "DECLARE")?.condition;
+			if (dec) {
+				for (const item of dec.split(",")) {
+					const name = item.trim();
+					if (name) locals.push(name);
+				}
+			}
+		}
+	}
+	const { params, defaults } = parseParamDefaults(lines, real);
+	const kind: EntrySummary["kind"] = hasExecutable ? "main" : includes.length > 0 ? "includes" : "comments";
+	return {
+		nodes,
+		start: real[0]!.start,
+		end: real.at(-1)!.end,
+		includes,
+		locals,
+		params,
+		defaults,
+		kind,
+		directivesOnly: kind === "includes",
+	};
 }

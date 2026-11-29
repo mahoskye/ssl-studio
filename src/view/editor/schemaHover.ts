@@ -29,7 +29,6 @@ import { quickPick, type QuickPickOption } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { searchableText, sslFacts } from "../lsp/facts";
 import { session } from "../lsp/session";
-import { symbols } from "../panels/Objects";
 import { docs, isMarkdown } from "../project";
 import { activeDoc, activePath, canonical, documents, notify, openFile, state } from "../state";
 import { activeEditor } from "./EditorGroup";
@@ -191,15 +190,12 @@ const modelSymbolCache = new Map<string, { version: number; symbols: monaco.lang
 
 /**
  * Fetches starlims-lsp DocumentSymbols for any open SSL model (including non-active Split Editor panes),
- * cached per canonical path + model versionId (ADR 0003: zero SSL parsing in the IDE).
+ * strictly matched to the model's current `versionId` (never falling back to the Outline's debounced
+ * `symbols()` signal, which lags edits and causes CodeLenses to jump onto stale lines on every Enter).
  */
 async function documentSymbolsForModel(model: monaco.editor.ITextModel): Promise<monaco.languages.DocumentSymbol[]> {
 	if (model.isDisposed() || model.uri.scheme !== "file" || model.getLanguageId() !== "ssl") return [];
 	const filePath = canonical(model.uri.fsPath);
-	if (filePath === canonical(activePath() ?? "")) {
-		const activeSyms = symbols();
-		if (activeSyms.length) return activeSyms;
-	}
 	const version = model.getVersionId();
 	const hit = modelSymbolCache.get(filePath);
 	if (hit && hit.version === version) return hit.symbols;
@@ -1258,13 +1254,26 @@ export function registerSchemaHoverProviders(): void {
 
 	// Lightweight SSL CodeLensProvider using starlims-lsp symbols per URI (ADR 0003: zero SSL parsing; works across Split Editor panes).
 	const lensEmitter = new monaco.Emitter<monaco.languages.CodeLensProvider>();
+	// Tracks last known procedure count per file so transient syntax errors while typing (e.g. an unclosed :IF)
+	// keep Monaco's edit-tracked lenses anchored instead of collapsing and bouncing the viewport by ~18px.
+	const lastLensProcCount = new Map<string, number>();
 	const codeLensProvider: monaco.languages.CodeLensProvider = {
 		onDidChange: lensEmitter.event,
-		async provideCodeLenses(model) {
-			if (model.uri.scheme !== "file") return { lenses: [], dispose: () => {} };
+		async provideCodeLenses(model, token) {
+			if (model.uri.scheme !== "file" || token.isCancellationRequested) return null;
+			const startVersion = model.getVersionId();
 			const filePath = canonical(model.uri.fsPath);
 			const fileSyms = await documentSymbolsForModel(model);
+			if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== startVersion) return null;
 			const procs = flattenSymbols(fileSyms, PROC_SYMBOL_KINDS);
+			const prevCount = lastLensProcCount.get(filePath) ?? 0;
+			if (procs.length < prevCount && model.getValueLength() > 0) {
+				const hasError = monaco.editor
+					.getModelMarkers({ resource: model.uri })
+					.some((m) => m.severity === monaco.MarkerSeverity.Error);
+				if (hasError) return null;
+			}
+			lastLensProcCount.set(filePath, procs.length);
 			if (!procs.length) return { lenses: [], dispose: () => {} };
 
 			const allDocs = docs();
@@ -1284,6 +1293,7 @@ export function registerSchemaHoverProviders(): void {
 					citations: (await loadDocCitations(doc.path)).filter((c) => citationTargetsFile(doc.path, c, filePath, wsRoot)),
 				})),
 			);
+			if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== startVersion) return null;
 
 			const lenses: monaco.languages.CodeLens[] = [];
 			for (const proc of procs) {
@@ -1388,7 +1398,8 @@ export function registerSchemaHoverProviders(): void {
 	};
 	monaco.languages.registerCodeLensProvider("ssl", codeLensProvider);
 
-	// Refresh CodeLenses reactively whenever LSP state/symbols, workspace docs, or doc audit results update.
+	// Refresh CodeLenses reactively when workspace/LSP state, workspace docs, or doc audit results update.
+	// Do NOT re-fire on the Outline's debounced `symbols()` signal — Monaco already re-requests CodeLenses on edits.
 	runWithOwner(null, () =>
 		createRoot(() => {
 			const env = createMemo(
@@ -1397,10 +1408,11 @@ export function registerSchemaHoverProviders(): void {
 			);
 			createEffect(env, () => {
 				modelSymbolCache.clear();
+				lastLensProcCount.clear();
 				lensEmitter.fire(codeLensProvider);
 			});
 			createEffect(
-				() => [symbols(), docs(), docAuditData()] as const,
+				() => [docs(), docAuditData()] as const,
 				() => {
 					lensEmitter.fire(codeLensProvider);
 				},

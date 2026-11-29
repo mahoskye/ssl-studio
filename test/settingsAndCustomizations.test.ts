@@ -21,6 +21,7 @@ import { contrast, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import {
 	countModifiedSettings,
+	defaultValueForSetting,
 	isSettingDefinedInScope,
 	parseSettingsQuery,
 	SETTINGS_SCHEMA,
@@ -130,6 +131,14 @@ describe("Declarative settings schema & raw JSON settings file APIs (ADR 0053)",
 		expect(settingMatchesQuery(SETTINGS_SCHEMA_MAP.get("minimap")!, modQuery, layers, "workspace", matchWords)).toBe(false);
 		expect(SETTINGS_SCHEMA.some((s) => s.key === "agentModel" && s.category === "agent")).toBe(true);
 		expect(SETTINGS_SCHEMA.some((s) => s.key === "limits" && s.category === "storage")).toBe(true);
+		// Formatting on save and formatter-driven indentation are opt-in by default (ADR 0054).
+		expect(defaultValueForSetting("formatOnSave")).toBe(false);
+		expect(defaultValueForSetting("indentOnType")).toBe(false);
+		const sslIndentSrc = repoRead("src/view/editor/sslIndent.ts");
+		expect(sslIndentSrc).toContain("if (!state.settings.indentOnType ||");
+		const schemaHoverSrc = repoRead("src/view/editor/schemaHover.ts");
+		expect(schemaHoverSrc).not.toContain('from "../panels/Objects"');
+		expect(schemaHoverSrc).toContain("token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== startVersion");
 	});
 
 	test("SettingsStore readFile() and writeFile() validate JSON and strip USER_ONLY_SETTINGS in workspace scope", async () => {
