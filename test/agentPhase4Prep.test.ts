@@ -1,0 +1,245 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { isFenceClose, matchFenceOpen, scanFencedBlocks, stripFencedBlocks, unclosedFenceIn, wrapInCodeFence } from "../src/shared/markdownFences";
+import { isAllowedContextPath } from "../src/shared/paths";
+import type { DocFile } from "../src/shared/protocol";
+import { cut, MAX_WORK_PROMPT_CHARS, ticketsForFile, workFor, workLabel, workText } from "../src/shared/workContext";
+import { applySimpleUnifiedDiff, composeQuestion, createContextAccumulator, extractFencedBlocks } from "../src/view/agent/logic";
+import { isAllowedContextPath as assistIsAllowed, parseQuestions, parseSpec } from "../src/view/plan/assist";
+
+const readSrc = (rel: string) => readFileSync(resolve(import.meta.dir, "..", rel), "utf8");
+
+describe("Phase 4 — shared CommonMark fence primitives & canonical path guard", () => {
+	test("markdownFences handles nested backticks/tildes, inline spans, stripFencedBlocks, unclosedFenceIn, and wrapInCodeFence", () => {
+		expect(matchFenceOpen("```ssl")).toEqual({ ch: "`", len: 3, info: "ssl", lang: "ssl" });
+		// CommonMark §4.5: inline code span with backticks in info string is NOT a fence opener.
+		expect(matchFenceOpen("```foo.ssl```")).toBeNull();
+		expect(isFenceClose("````  ", { ch: "`", len: 3 })).toBe(true);
+		expect(isFenceClose("``", { ch: "`", len: 3 })).toBe(false);
+		expect(isFenceClose("~~~", { ch: "`", len: 3 })).toBe(false);
+
+		const nested = [
+			"Before prose",
+			"````markdown",
+			"Example:",
+			"```ssl",
+			":RETURN 1;",
+			"```",
+			"````",
+			"After prose",
+		].join("\n");
+		const blocks = scanFencedBlocks(nested);
+		expect(blocks).toHaveLength(1);
+		expect(blocks[0]!.lang).toBe("markdown");
+		expect(blocks[0]!.code).toContain("```ssl\n:RETURN 1;\n```");
+
+		expect(stripFencedBlocks(nested)).toBe("Before prose\nAfter prose");
+		expect(unclosedFenceIn("~~~ssl\n:RETURN 1;")).toEqual({ ch: "~", len: 3 });
+		expect(unclosedFenceIn("~~~ssl\n:RETURN 1;\n~~~")).toBeNull();
+
+		const wrapped = wrapInCodeFence("has ``` inside", "markdown");
+		expect(wrapped.startsWith("````markdown\n")).toBe(true);
+		expect(wrapped.endsWith("\n````")).toBe(true);
+	});
+
+	test("isAllowedContextPath is canonical in src/shared/paths.ts and re-exported by assist.ts", () => {
+		expect(assistIsAllowed).toBe(isAllowedContextPath);
+		expect(isAllowedContextPath("src/DueDates/Rule.ssl")).toBe(true);
+		expect(isAllowedContextPath(".env")).toBe(false);
+		expect(isAllowedContextPath("sub/.git/config")).toBe(false);
+		expect(isAllowedContextPath("../secret.ssl")).toBe(false);
+		expect(isAllowedContextPath("/etc/passwd")).toBe(false);
+		expect(isAllowedContextPath("C:\\secret.ssl")).toBe(false);
+	});
+
+	test("plan assist jsonOf parses JSON inside fenced blocks even when JSON strings contain triple backticks", () => {
+		const block = [
+			"````json",
+			JSON.stringify([{ question: "Should we keep ```ssl example``` in docs?", node: "n2" }]),
+			"````",
+		].join("\n");
+		const questions = parseQuestions(block);
+		expect(questions).toHaveLength(1);
+		expect(questions[0]!.question).toContain("```ssl example```");
+
+		const specReply = [
+			"<<<SPEC",
+			"## Prior art",
+			"Uses existing helper.",
+			">>>SPEC",
+			"<<<UNITS",
+			"````json",
+			JSON.stringify([{ name: "Run", script: "A/Run.ssl", nodes: ["n1"], lines: 12 }]),
+			"````",
+			">>>UNITS",
+			"<<<MAP",
+			JSON.stringify([{ node: "n1", becomes: "Run" }]),
+			">>>MAP",
+			"<<<QUESTIONS",
+			"[]",
+			">>>QUESTIONS",
+		].join("\n");
+		const parsed = parseSpec(specReply);
+		expect(parsed.units).toHaveLength(1);
+		expect(parsed.units[0]!.name).toBe("Run");
+	});
+});
+
+describe("Phase 4 — workContext priority, plan labels & reverse ticket attribution", () => {
+	test("workLabel includes attached plans and workText places open questions & decisions before bulky specs", async () => {
+		const files: DocFile[] = [
+			{ group: "tickets", name: "T-1.md", path: "/ws/docs/tickets/T-1.md", exists: true, ticket: "T-1", title: "Big ticket", status: "in progress" },
+			{ group: "specs", name: "spec1.md", path: "/ws/docs/specs/spec1.md", exists: true, title: "Spec 1", status: "draft", tickets: ["T-1"] },
+			{ group: "specs", name: "spec2.md", path: "/ws/docs/specs/spec2.md", exists: true, title: "Spec 2", status: "draft", tickets: ["T-1"] },
+			{ group: "specs", name: "spec3.md", path: "/ws/docs/specs/spec3.md", exists: true, title: "Spec 3", status: "draft", tickets: ["T-1"] },
+			{ group: "specs", name: "spec4.md", path: "/ws/docs/specs/spec4.md", exists: true, title: "Spec 4", status: "draft", tickets: ["T-1"] },
+			{ group: "specs", name: "spec5.md", path: "/ws/docs/specs/spec5.md", exists: true, title: "Spec 5", status: "draft", tickets: ["T-1"] },
+			{ group: "specs", name: "spec6.md", path: "/ws/docs/specs/spec6.md", exists: true, title: "Spec 6", status: "draft", tickets: ["T-1"] },
+			{ group: "plans", name: "Flow.plan.json", path: "/ws/design/Flow.plan.json", exists: true, title: "Flow", tickets: ["T-1"] },
+			{ group: "knowledge", kind: "questions", name: "q1.md", path: "/ws/docs/knowledge/questions/q1.md", exists: true, title: "Must retain open question?", status: "open", tickets: ["T-1"] },
+			{ group: "knowledge", kind: "decisions", name: "d1.md", path: "/ws/docs/knowledge/decisions/d1.md", exists: true, title: "Must retain ADR decision", status: "accepted", tickets: ["T-1"] },
+		];
+		const work = workFor(files, "T-1")!;
+		expect(workLabel(work)).toContain("1 plan");
+		expect(workLabel(work, { plans: false })).not.toContain("1 plan");
+
+		const bigSpec = `# Spec\n\n${"Lorem ipsum dolor sit amet. ".repeat(160)}`;
+		const text = await workText(work, async (p) => {
+			if (p.includes("/specs/")) return bigSpec;
+			if (p.endsWith("d1.md")) return "# ADR\n\n## Decision\nAlways keep audit trail.\n";
+			if (p.endsWith("T-1.md")) return "# T-1\n\nMain ticket goal.";
+			return null;
+		});
+		expect(text.length).toBeLessThanOrEqual(MAX_WORK_PROMPT_CHARS + 32);
+		expect(text).toContain("QUESTIONS NOBODY HAS ANSWERED YET");
+		expect(text).toContain("Must retain open question?");
+		expect(text).toContain("DECISIONS ALREADY MADE");
+		expect(text).toContain("Always keep audit trail.");
+		expect(text.indexOf("QUESTIONS NOBODY HAS ANSWERED YET")).toBeLessThan(text.indexOf("SPEC Spec 1"));
+	});
+
+	test("ticketsForFile resolves indexed specs without own frontmatter via reverse ticket specs: links and ticket folders", () => {
+		const files: DocFile[] = [
+			{
+				group: "tickets",
+				name: "T-9.md",
+				path: "/ws/docs/tickets/T-9/T-9.md",
+				exists: true,
+				ticket: "T-9",
+				title: "Sample workflow",
+				status: "in progress",
+				specs: ["docs/specs/LinkedOnlyFromTicket.md"],
+				ticketFolder: "/ws/docs/tickets/T-9",
+			},
+			{
+				group: "specs",
+				name: "LinkedOnlyFromTicket.md",
+				path: "/ws/docs/specs/LinkedOnlyFromTicket.md",
+				exists: true,
+				title: "Spec without own ticket frontmatter",
+			},
+			{
+				group: "docs",
+				name: "notes.md",
+				path: "/ws/docs/tickets/T-9/notes.md",
+				exists: true,
+				title: "Bundle note without frontmatter",
+			},
+			{
+				group: "registries",
+				name: "items.csv",
+				path: "/ws/docs/registries/items.csv",
+				exists: true,
+				tickets: ["T-9"],
+			},
+		];
+		expect(ticketsForFile(files, "/ws/docs/specs/LinkedOnlyFromTicket.md", "/ws")).toEqual(["T-9"]);
+		expect(ticketsForFile(files, "/ws/docs/tickets/T-9/notes.md", "/ws")).toEqual(["T-9"]);
+		// Multi-row CSV registries still do not claim a single file-level ticket.
+		expect(ticketsForFile(files, "/ws/docs/registries/items.csv", "/ws")).toEqual([]);
+	});
+});
+
+describe("Phase 4 — agent logic, diff safety & context accumulator", () => {
+	test("composeQuestion uses neutral fence for unknown extensions and expands fence around nested backticks", () => {
+		const unknown = composeQuestion("Explain", { file: "notes.hl7", label: "lines 1-2", code: "MSH|^~\\&" });
+		expect(unknown).toContain("```\nMSH|^~\\&\n```");
+		expect(unknown).not.toContain("```ssl");
+
+		const nested = composeQuestion("Check", { file: "docs/Spec.md", label: "lines 1-4", code: "```ssl\n:RETURN 1;\n```" });
+		expect(nested).toContain("````markdown\n```ssl\n:RETURN 1;\n```\n````");
+	});
+
+	test("applySimpleUnifiedDiff validates both ---/+++ headers and propagates shifted hunk delta monotonically", () => {
+		const orig = ["h1", "h2", "h3", "a", "b", "c", "d", "e", "f", "g"].join("\n") + "\n";
+		const mismatchedOldHeader = [
+			"--- a/src/OtherFile.ssl",
+			"+++ b/src/Target.ssl",
+			"@@ -1,2 +1,2 @@",
+			" h1",
+			"-h2",
+			"+H2",
+		].join("\n");
+		expect(applySimpleUnifiedDiff(orig, mismatchedOldHeader, "/ws/src/Target.ssl")).toBeNull();
+
+		// Both hunks shifted down by +3 lines relative to the diff header: hunk 2 should find its target via updated delta!
+		const shiftedTwoHunks = [
+			"--- a/src/Target.ssl",
+			"+++ b/src/Target.ssl",
+			"@@ -1,2 +1,3 @@",
+			" a",
+			"+a2",
+			" b",
+			"@@ -5,2 +6,2 @@",
+			" e",
+			"-f",
+			"+F",
+		].join("\n");
+		const patched = applySimpleUnifiedDiff(orig, shiftedTwoHunks, "/ws/src/Target.ssl");
+		expect(patched).toBe(["h1", "h2", "h3", "a", "a2", "b", "c", "d", "e", "F", "g"].join("\n") + "\n");
+	});
+
+	test("createContextAccumulator records dropped slices in finish().dropped and breakdown", () => {
+		const acc = createContextAccumulator(new Map(), 60, cut);
+		expect(acc.addSlice("a", "Persona", "X".repeat(45))).toBe(true);
+		expect(acc.addSlice("b", "BigDiff", "Y".repeat(40))).toBe(false);
+		const res = acc.finish();
+		expect(res.dropped).toEqual(["BigDiff"]);
+		expect(res.breakdown).toContainEqual({ label: "BigDiff", chars: 40, status: "dropped" });
+		expect(extractFencedBlocks("```ssl\n:RETURN 1;\n```")).toHaveLength(1);
+	});
+});
+
+describe("Phase 4 — panel, tidy & rich handoff wiring invariants", () => {
+	test("Agent.tsx, tidy.ts, PlanAssistant.tsx, PlanView.tsx, and Palette.tsx wire Phase 4 prep invariants", () => {
+		const agentSrc = readSrc("src/view/agent/Agent.tsx");
+		expect(agentSrc).toContain("s.attachedSkills = [];\n\t\t\t\t\t\ts.activeCustomAgent = null;");
+		expect(agentSrc).toContain("buildReplyLinkIndex(docs(), state.workspace?.root)");
+		expect(agentSrc).toContain("Clear unpinned");
+		expect(agentSrc).not.toContain('aria-live="polite" aria-label="Conversation with the agent"');
+
+		const tidySrc = readSrc("src/view/agent/tidy.ts");
+		expect(tidySrc).not.toContain("session.ensureModel(");
+		expect(tidySrc).toContain("if (wasRunning) void interrupt();");
+
+		const runSrc = readSrc("src/view/plan/run.ts");
+		expect(runSrc).toContain("export function resetAssists()");
+		expect(runSrc).toContain("export async function planAgentHandoffOptions(");
+
+		const testScriptSrc = readSrc("src/view/plan/testScript.ts");
+		expect(testScriptSrc).toContain('if (snapshot(agent).status.state !== "ready") await start();');
+		expect(testScriptSrc).toContain("pickPrimarySslBlock(");
+
+		const buildRunSrc = readSrc("src/view/plan/buildRun.ts");
+		expect(buildRunSrc).toContain("pickPrimarySslBlock(");
+
+		const planViewSrc = readSrc("src/view/plan/PlanView.tsx");
+		expect(planViewSrc).toContain("planAgentHandoffOptions(");
+		expect(planViewSrc).toContain("void runBuildStage(scope.id || scope.label);");
+
+		const paletteSrc = readSrc("src/view/panels/Palette.tsx");
+		expect(paletteSrc).toContain("planAgentHandoffOptions(");
+		expect(paletteSrc).not.toContain("scheduledNotice=");
+	});
+});

@@ -321,6 +321,8 @@ function renderTags(holder: HTMLTemplateElement) {
 			const pill = document.createElement("span");
 			pill.className = "md-tag";
 			pill.dataset.tag = tag;
+			pill.tabIndex = 0;
+			pill.setAttribute("role", "button");
 			pill.title = `Search workspace for ${tag}`;
 			pill.textContent = tag;
 			parts.append(pill);

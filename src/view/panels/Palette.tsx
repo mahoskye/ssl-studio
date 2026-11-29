@@ -39,7 +39,7 @@ import { NodeImplementation, PlanImplementation } from "../plan/PlanCodeDrilldow
 import { activePlanBridge, pendingField, planPaletteTabRequest, setActivePlanTab } from "../plan/planBridge";
 import "../plan/planExtra.css";
 import { NodeTests, PlanTests } from "../plan/PlanTests";
-import { assistOf } from "../plan/run";
+import { assistOf, planAgentHandoffOptions } from "../plan/run";
 import { docs, isMarkdown } from "../project";
 import { activeDoc, activePath, applyText, holdsPendingEdit, markdownMode, notify, openFile, planMode, setMarkdownMode, state } from "../state";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, loadMarkdownTemplates, manageTemplates, newNoteFromTemplate } from "../templater";
@@ -506,8 +506,9 @@ export function Palette() {
 		const drift = driftFor(planUri ?? "");
 		if (!drift.items.length) return notify("No drift between chart and code right now.");
 		const planRel = relativeTo(state.workspace?.root, planPath).replace(/\\/g, "/");
+		const opts = await planAgentHandoffOptions(planPath, curPlan);
 		const { openAgentWithDraft } = await import("../agent/Agent");
-		openAgentWithDraft(buildDriftAgentDraft(curPlan, drift.items, { planLabel: planRel }), { cleanContext: true });
+		openAgentWithDraft(buildDriftAgentDraft(curPlan, drift.items, { planLabel: planRel }), opts);
 	};
 	const setPlanTab = (tab: "design" | "assistant") => {
 		setPlanTabSignal(tab);
@@ -1583,7 +1584,7 @@ export function Palette() {
 																						type="button"
 																						class="plan-sched-btn compact"
 																						title={
-																							codeState() === "yellow"
+																							codeState() === "yellow" && driftFor(plan.planUri() ?? "").items.length > 0
 																								? "Reconcile drift for this step with Agent"
 																								: "Build or update code for this step with Agent"
 																						}
@@ -1601,9 +1602,9 @@ export function Palette() {
 																							}
 																						}}
 																					>
-																						<Icon name={codeState() === "yellow" ? "warning" : "tools"} />
+																						<Icon name={codeState() === "yellow" && driftFor(plan.planUri() ?? "").items.length > 0 ? "warning" : "tools"} />
 																						<span>
-																							{codeState() === "yellow"
+																							{codeState() === "yellow" && driftFor(plan.planUri() ?? "").items.length > 0
 																								? "Fix drift with Agent"
 																								: codeState() === "grey"
 																									? "Implement with Agent"
@@ -1836,9 +1837,6 @@ export function Palette() {
 											onStepActivePath={(by) => plan.stepActivePath(by)}
 											codeCounts={plan.codeStatusCounts()}
 											nodesByCodeState={(kind) => plan.nodesByCodeState(kind)}
-											scheduledNotice={plan.scheduledNotice()}
-											onClearScheduledNotice={() => plan.clearScheduledNotice()}
-											onTriggerScheduled={(scope) => plan.triggerScheduledBuild(scope)}
 											onAddTestCase={(input) => plan.addTestCase(input)}
 											onUpdateTestCase={(id, patch) => plan.updateTestCase(id, patch)}
 											onRemoveTestCase={(id) => plan.removeTestCase(id)}

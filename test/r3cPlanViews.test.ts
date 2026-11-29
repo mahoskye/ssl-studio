@@ -353,6 +353,7 @@ describe("PlanAssistant.tsx — decisions guard, manual drift, draft clearing", 
 				{ question: 999, answer: "yes" },
 				{ question: "   ", answer: "" },
 				{ question: "Retry on timeout?", answer: 123, node: 456, suggested: [null, 7, "Retry once", ""] },
+				{ question: "  retry on timeout? ", answer: "Duplicate ignored" },
 				{ question: "Notify supervisor?", answer: "Yes, for rush samples", node: "n2" },
 			] as any,
 		};

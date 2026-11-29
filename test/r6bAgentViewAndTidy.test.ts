@@ -109,7 +109,7 @@ mock.module("monaco-editor/editor/contrib/semanticTokens/browser/documentSemanti
 mock.module("monaco-editor/editor/editor.worker?worker", () => ({ default: class {} }));
 mock.module(`${resolve(import.meta.dir, "../src/view/editor/markdownLive.worker.ts")}?worker`, () => ({ default: class {} }));
 
-const { REPLY_PURIFY_CONFIG, replyKeepsAttribute, rewriteFileLinksBeforeParse } = await import("../src/view/agent/markdown");
+const { REPLY_PURIFY_CONFIG, buildReplyLinkIndex, replyKeepsAttribute, rewriteFileLinksBeforeParse } = await import("../src/view/agent/markdown");
 const { evaluateTidyChecks, fenced, isExplicitUnchanged, notePath, pickPrimarySslBlock } = await import("../src/view/agent/tidy");
 const { MAX_SAVED_ENTRY_CHARS, trimThreadsForStorage, writeSavedThreads } = await import("../src/view/agent/store");
 const { codeOnly } = await import("../src/view/editor/textmate");
@@ -279,6 +279,22 @@ describe("R6B — markdown.ts exfiltration/spoofing hardening & inline backtick 
 		expect(lines[3]).toBe("`inside_fence.ssl` must not be linkified");
 		// Linkification resumes after the real closing fence.
 		expect(lines[5]).toContain("[`after.ssl`](file-ref://after.ssl)");
+	});
+
+	test("rewriteFileLinksBeforeParse ignores space-separated prose commands and buildReplyLinkIndex tracks metadata fingerprints", () => {
+		const out = rewriteFileLinksBeforeParse("Run `open Orders.ssl` and inspect `src/Orders.ssl:14`.");
+		expect(out).toContain("`open Orders.ssl`");
+		expect(out).not.toContain("file-ref://open%20Orders.ssl");
+		expect(out).toContain("[`src/Orders.ssl:14`](file-ref://src%2FOrders.ssl%3A14)");
+
+		const baseDocs: DocFile[] = [
+			{ group: "tickets", name: "T-1.md", path: "/ws/docs/tickets/T-1.md", exists: true, ticket: "T-1", title: "Demo", status: "open" },
+		];
+		const idx1 = buildReplyLinkIndex(baseDocs, "/ws");
+		const idx2 = buildReplyLinkIndex([{ ...baseDocs[0]! }], "/ws");
+		const idx3 = buildReplyLinkIndex([{ ...baseDocs[0]!, status: "done" }], "/ws");
+		expect(idx1.fingerprint).toBe(idx2.fingerprint);
+		expect(idx1.fingerprint).not.toBe(idx3.fingerprint);
 	});
 });
 

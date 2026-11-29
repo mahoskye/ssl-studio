@@ -8,6 +8,7 @@
 // comments step changing comments only.
 import { createStore, snapshot } from "solid-js";
 import { localDay } from "../../shared/dates";
+import { scanFencedBlocks, stripFencedBlocks } from "../../shared/markdownFences";
 import { backend } from "../backend";
 import { openReview, type Check, type Review } from "../editor/Review";
 import { monaco } from "../editor/monaco";
@@ -15,7 +16,7 @@ import { codeOnly } from "../editor/textmate";
 import { session } from "../lsp/session";
 import { applyText, canonical, documents, keepTab, notify, save, state } from "../state";
 import { isAllowedContextPath } from "../plan/assist";
-import { addEntry, ask, safely } from "./store";
+import { addEntry, agent, ask, interrupt, safely } from "./store";
 import type { StepState } from "./logic";
 import { baseName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { ticketForFile } from "../../shared/workContext";
@@ -58,6 +59,8 @@ export const notePath = (path: string, root: string | undefined = state.workspac
 };
 
 export function startTidy() {
+	if (snapshot(agent).busy) return notify("The agent is still working on the last request.");
+	if (snapshot(tidy).steps.includes("review")) return notify("A tidy step is already under review. Accept or reject it first.");
 	const cur = snapshot(state);
 	const path = cur.groups[cur.activeGroup]?.active ?? null;
 	const root = cur.workspace?.root;
@@ -74,8 +77,9 @@ export function startTidy() {
 	});
 }
 
-/** Clears tidy state and pending step proposals (e.g. when switching workspaces). */
+/** Clears tidy state and pending step proposals (e.g. when switching workspaces or dismissing the checklist). */
 export function resetTidy() {
+	const wasRunning = snapshot(tidy).steps.includes("running");
 	generation++;
 	proposals.clear();
 	setTidy((s) => {
@@ -83,6 +87,7 @@ export function resetTidy() {
 		s.steps = STEPS.map(() => "pending");
 		s.problems = STEPS.map(() => "");
 	});
+	if (wasRunning) void interrupt();
 }
 
 /** The proposal a step has under review, if any: the panel compares it with the review that is open. */
@@ -141,35 +146,9 @@ function matchesFenceLanguage(actual: string, wanted: string): boolean {
  * closes on standalone line-start fences so ``` inside SSL comments/strings never truncates).
  */
 export function fenced(text: string, language: string): string[] {
-	const lines = text.replace(/\r\n/g, "\n").split("\n");
-	const blocks: string[] = [];
-	let active: { ch: string; len: number; lang: string; closeRe: RegExp; lines: string[] } | null = null;
-	for (const line of lines) {
-		if (!active) {
-			const m = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line);
-			if (m) {
-				const ch = m[1]![0]!;
-				const info = m[2]!.trim();
-				if (ch === "`" && info.includes("`")) continue;
-				const len = m[1]!.length;
-				active = {
-					ch,
-					len,
-					lang: (info.split(/\s+/)[0] ?? "").toLowerCase(),
-					closeRe: new RegExp(`^[ \\t]{0,3}${ch}{${len},}[ \\t]*$`),
-					lines: [],
-				};
-			}
-		} else if (active.closeRe.test(line)) {
-			if (matchesFenceLanguage(active.lang, language)) {
-				blocks.push(active.lines.join("\n"));
-			}
-			active = null;
-		} else {
-			active.lines.push(line);
-		}
-	}
-	return blocks;
+	return scanFencedBlocks(text)
+		.filter((b) => matchesFenceLanguage(b.lang, language))
+		.map((b) => b.code);
 }
 
 /**
@@ -190,27 +169,7 @@ export function pickPrimarySslBlock(blocks: readonly string[], originalText: str
 
 /** True only when the reply explicitly states `UNCHANGED` on its own line outside fenced code blocks. */
 export function isExplicitUnchanged(replyText: string): boolean {
-	const lines = replyText.replace(/\r\n/g, "\n").split("\n");
-	const prose: string[] = [];
-	let active: { ch: string; len: number; closeRe: RegExp } | null = null;
-	for (const line of lines) {
-		if (!active) {
-			const m = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line);
-			if (m) {
-				const ch = m[1]![0]!;
-				const info = m[2]!.trim();
-				if (!(ch === "`" && info.includes("`"))) {
-					const len = m[1]!.length;
-					active = { ch, len, closeRe: new RegExp(`^[ \\t]{0,3}${ch}{${len},}[ \\t]*$`) };
-					continue;
-				}
-			}
-			prose.push(line);
-		} else if (active.closeRe.test(line)) {
-			active = null;
-		}
-	}
-	return /^[ \t]*(?:[*_`]*unchanged[*_`]*)[\t .!]*$/im.test(prose.join("\n"));
+	return /^[ \t]*(?:[*_`]*unchanged[*_`]*)[\t .!]*$/im.test(stripFencedBlocks(replyText));
 }
 
 /**
@@ -237,6 +196,24 @@ async function callers(path: string, model: monaco.editor.ITextModel, root: stri
 	const walk = (list: monaco.languages.DocumentSymbol[]) =>
 		list.forEach((s) => (s.kind === monaco.languages.SymbolKind.Function || s.kind === monaco.languages.SymbolKind.Method ? procedures.push(s) : walk(s.children ?? [])));
 	walk(await session.documentSymbols(model).catch(() => []));
+	const fileLinesCache = new Map<string, string[] | null>();
+	const readCallerLine = async (filePath: string, lineIndex: number): Promise<string> => {
+		const key = canonical(filePath);
+		const open = documents.get(key);
+		if (open && !open.model.isDisposed()) {
+			const lineNum = lineIndex + 1;
+			return lineNum >= 1 && lineNum <= open.model.getLineCount() ? open.model.getLineContent(lineNum).trim() : "";
+		}
+		if (!fileLinesCache.has(key)) {
+			const text = await backend.read(filePath).then(
+				(f) => (f.binary ? null : f.text),
+				() => null,
+			);
+			fileLinesCache.set(key, text === null ? null : text.split(/\r?\n/));
+		}
+		const cached = fileLinesCache.get(key);
+		return cached?.[lineIndex]?.trim() ?? "";
+	};
 	for (const p of procedures) {
 		const refs = (await session
 			.request("textDocument/references", { textDocument: { uri: model.uri.toString() }, position: { line: p.selectionRange.startLineNumber - 1, character: p.selectionRange.startColumn - 1 }, context: { includeDeclaration: false } })
@@ -244,8 +221,8 @@ async function callers(path: string, model: monaco.editor.ITextModel, root: stri
 		for (const r of refs ?? []) {
 			const file = monaco.Uri.parse(r.uri).fsPath;
 			if (!isAllowedCaller(file)) continue;
-			const target = await session.ensureModel(r.uri);
-			lines.push(`${p.name} ← ${rel(file, root)}:${r.range.start.line + 1}: ${target?.getLineContent(r.range.start.line + 1).trim() ?? ""}`);
+			const snippet = await readCallerLine(file, r.range.start.line);
+			lines.push(`${p.name} ← ${rel(file, root)}:${r.range.start.line + 1}: ${snippet}`);
 		}
 	}
 	// Asked for with whether the scan read every file (`callersSaid`). A search that fails or gives no answer is, as
@@ -420,9 +397,11 @@ export async function runStep(index: number) {
 			mark("running");
 			const text = doc.model.getValue();
 			const found = step.kind === "note" ? await callers(path, doc.model, pinnedRoot) : undefined;
+			if (mine !== generation || !stillSameWorkspace()) return;
 			// Only attach governing ticket context on Step 0 (Context) using this script's actual linked ticket — never an unrelated active ticket!
 			const scriptTicket = index === 0 ? ticketForFile(docs(), path, pinnedRoot) : "";
 			const work = scriptTicket ? await workPrompt(scriptTicket, { specs: false }).catch(() => null) : null;
+			if (mine !== generation || !stillSameWorkspace()) return;
 			const reply = await ask(prompt(step, index, path, pinnedRoot, text, note, found, work?.text), {
 				title: `Tidy ${step.title}: ${rel(path, pinnedRoot)}`,
 				skills: [step.skill],
@@ -489,6 +468,12 @@ export async function runStep(index: number) {
 					}
 					// The note first: if it cannot be written, nothing has been applied and the review is still open.
 					if (markdown) await appendToNote(path, `Step ${index + 1}: ${step.title}`, markdown, pinnedRoot);
+					if (!stillSameWorkspace()) throw new Error("The workspace changed while saving the tidy note.");
+					const postNoteDoc = documents.get(path);
+					if (!postNoteDoc) throw new Error(`${rel(path, pinnedRoot)} is no longer open. Open it again, then accept`);
+					if (postNoteDoc.model.getAlternativeVersionId() !== startVersion) {
+						throw new Error(`${rel(path, pinnedRoot)} was edited while saving the tidy note. Reject and run the step again so your edits are not overwritten.`);
+					}
 					if (!applyText(path, final)) {
 						throw new Error(`${rel(path, pinnedRoot)} could not be updated because its editor was closed.`);
 					}

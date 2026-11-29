@@ -5,7 +5,7 @@
 import { snapshot } from "solid-js";
 import { backend, fileExists } from "../backend";
 import { agent, currentModel, interrupt, start } from "../agent/store";
-import { fenced } from "../agent/tidy";
+import { fenced, pickPrimarySslBlock } from "../agent/tidy";
 import { ask as askUser, choose } from "../dialogs";
 import { openReview, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
@@ -22,7 +22,7 @@ import { assembleScript, bannerFor, cutShort, DEFAULT_TOKEN_BUDGET, givenFromAcc
 import { builtFrom, builtOf, changeText, classifyUnits, nodePrints, recordBuilt, settleBuilt } from "./built";
 import { driftFor } from "./drift";
 import type { Plan } from "./model";
-import { askAgent, begin, latestAssistOf, planOf, savePlan, specPath, survey, updateAssist } from "./run";
+import { askAgent, begin, latestAssistOf, planOf, readPlanDoc, savePlan, specPath, survey, updateAssist } from "./run";
 
 export { bannerFor };
 
@@ -273,7 +273,7 @@ async function buildUnit(path: string, root: string, plan: Plan, spec: string, r
 			}
 			continue;
 		}
-		code = fenced(reply, "ssl").at(-1) ?? null;
+		code = pickPrimarySslBlock(fenced(reply, "ssl"), existing ?? "") ?? null;
 		const question = code ? null : questionIn(reply);
 		if (question && !unit.answer) {
 			unit.status = "stuck";
@@ -361,10 +361,7 @@ export function startBuild(path: string) {
 		if (!root) return;
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
-		const specText = await backend.read(specPath(path)).then(
-			(f) => f.text,
-			() => null,
-		);
+		const specText = await readPlanDoc(specPath(path));
 		if (snapshot(state).workspace?.root !== root) return;
 		if (!specText) return notify("Write and approve a plan doc first.");
 		const hash = planHash(plan);

@@ -16,9 +16,9 @@ export type PlanStageSummary = {
 
 export type ScheduledBuildScope =
 	| { kind: "plan"; label?: string }
-	| { kind: "stage"; label: string }
+	| { kind: "stage"; id?: string; label: string }
 	| { kind: "node"; id: string; label: string }
-	| { kind: "tests"; label?: string };
+	| { kind: "tests"; id?: string; label?: string };
 
 export type ActivePlanBridge = {
 	path: string;
@@ -40,8 +40,6 @@ export type ActivePlanBridge = {
 	activePathIndex: () => number | null;
 	setActivePathIndex: (index: number | null) => void;
 	stepActivePath: (by: 1 | -1) => void;
-	scheduledNotice: () => string | null;
-	clearScheduledNotice: () => void;
 	triggerScheduledBuild: (scope: ScheduledBuildScope) => void;
 	openAssistant: () => void;
 	setPlanField: (field: "title" | "goal" | "ticket", value: string) => void;

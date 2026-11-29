@@ -3,21 +3,24 @@
 // is not touched here. As in the tidy steps, the agent has no file tools: what it
 // needs arrives in the prompt, and what it returns is applied after you agree.
 import { createStore, snapshot } from "solid-js";
-import { backend } from "../backend";
+import { backend, fileExists } from "../backend";
 import { ask, agent, currentModel, interrupt, start } from "../agent/store";
 import { openReview, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { session } from "../lsp/session";
 import { describeElement } from "../panels/Reference";
-import { applyText, canonical, documents, keepTab, notify, setState, state } from "../state";
+import { applyText, canonical, documents, keepTab, notify, save, setState, state } from "../state";
 import { workPrompt } from "../projectDocs";
-import { joinPath, relativeTo } from "../../shared/paths";
+import { docs } from "../project";
+import { isInside, joinPath, relativeTo } from "../../shared/paths";
 import { addQuestions, answerQuestion, applySuggestion, formatSurvey, isAllowedContextPath, looksCut, nounsOf, openQuestions, overLimit, parseContext, parseQuestions, parseSpec, parseSuggestions, planHash, planHashMatches, planTargetsOf, printSpec, readBlocks, refinePrompt, specHash, specPrompt, unaccounted, type ContextRequest, type Suggestion, type Survey } from "./assist";
 import type { BuildRun } from "./build";
-import { revisionText, settledNodes } from "./built";
+import { builtOf, revisionText, settledNodes } from "./built";
 import { parsePlan, printPlan, type Plan } from "./model";
 
 export { isAllowedContextPath };
+
+const ASSIST_TOOL_LIMIT = 2;
 
 export type AssistState = { running: "" | "refine" | "spec" | "build" | "tests"; progress: string; warnings: string[]; suggestions: Suggestion[]; tokens: number; cost: number; specVersion: number; run: BuildRun | null };
 const blank = (): AssistState => ({ running: "", progress: "", warnings: [], suggestions: [], tokens: 0, cost: 0, specVersion: 0, run: null });
@@ -34,6 +37,86 @@ const update = (path: string, patch: Partial<AssistState>) => {
 	});
 };
 export const updateAssist = update;
+
+/** Clears all per-plan assistant state (suggestions, running runs, warnings, tokens) on workspace switch. */
+export function resetAssists() {
+	const active = snapshot(assists);
+	let hadRunning = false;
+	for (const [p, st] of Object.entries(active)) {
+		if (st?.running) {
+			hadRunning = true;
+			stopped.add(p);
+		}
+	}
+	inFlight.clear();
+	newIds.clear();
+	setAssists((s) => {
+		for (const k of Object.keys(s)) delete s[k];
+	});
+	if (hadRunning) void interrupt();
+}
+
+/** Reads a companion `.plan.md` from its open editor buffer when open (honoring unsaved edits), or from disk otherwise. */
+export async function readPlanDoc(file: string): Promise<string | null> {
+	const open = documents.get(canonical(file));
+	if (open && !open.model.isDisposed()) return open.model.getValue();
+	return backend.read(file).then(
+		(f) => (f.binary ? null : f.text),
+		() => null,
+	);
+}
+
+/**
+ * Builds lean, non-duplicative context options (ticket, step/target `.ssl` scripts,
+ * and `.plan.json`/`.plan.md` when no workspace ticket already embeds them) for Plan→Agent handoffs.
+ */
+export async function planAgentHandoffOptions(
+	planPath: string,
+	plan: Plan,
+	focusScripts?: readonly string[],
+): Promise<{ cleanContext: true; ticket?: string; attachFiles: string[]; withGoverningDocs: boolean }> {
+	const root = snapshot(state).workspace?.root ?? "";
+	const attachFiles: string[] = [];
+	const seen = new Set<string>();
+	const addIfExists = async (candidate: string) => {
+		if (!root || !candidate || !isInside(root, candidate)) return;
+		const relPath = relativeTo(root, candidate).replace(/\\/g, "/");
+		if (!isAllowedContextPath(relPath)) return;
+		const key = canonical(candidate);
+		if (seen.has(key)) return;
+		if (documents.get(key) || (await fileExists(candidate))) {
+			seen.add(key);
+			attachFiles.push(candidate);
+		}
+	};
+	const ticket = typeof plan.ticket === "string" && plan.ticket.trim() ? plan.ticket.trim() : undefined;
+	const hasIndexedTicket = Boolean(
+		ticket && docs().some((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === ticket.toLowerCase()),
+	);
+	// When the plan's ticket exists in workspace docs, Ticket context already includes the plan summary and companion .plan.md.
+	if (!hasIndexedTicket) {
+		await addIfExists(planPath);
+		await addIfExists(specPath(planPath));
+	}
+	const explicitFocus = (focusScripts ?? []).map((s) => s.trim()).filter(Boolean);
+	const fallbackScripts = [
+		...planTargetsOf(plan),
+		...(builtOf(plan)?.units.map((u) => u.script) ?? []),
+	]
+		.map((s) => s.trim())
+		.filter(Boolean);
+	const chosenScripts = [...new Set(explicitFocus.length ? explicitFocus : fallbackScripts)].slice(0, hasIndexedTicket ? 2 : 3);
+	for (const script of chosenScripts) {
+		const full = root && isInside(root, script) ? script : root ? joinPath(root, script) : script;
+		await addIfExists(full);
+	}
+	return {
+		cleanContext: true,
+		...(ticket ? { ticket } : {}),
+		attachFiles,
+		withGoverningDocs: !hasIndexedTicket,
+	};
+}
 
 /** The companion plan doc (`<Name>.plan.md`) beside a plan's flowchart (`<Name>.plan.json`, ADR 0033). */
 export const planDocPath = (planPath: string) => planPath.replace(/\.plan\.json$/i, ".plan.md");
@@ -183,6 +266,7 @@ async function readContext(requests: ContextRequest[]): Promise<string> {
 /** The planning skill, when the style guide has provided it. */
 async function planningSkills(path: string): Promise<string[]> {
 	if (snapshot(agent).status.state !== "ready") await start();
+	if (snapshot(agent).status.state !== "ready") return [];
 	const skills = ((await backend.agent("skills", []).catch(() => [])) as { id: string }[]).map((s) => s.id);
 	if (skills.includes("ssl-plan")) return ["ssl-plan"];
 	warn(path, "The style guide's ssl-plan skill is not installed, so the agent has only a basic prompt to go on.");
@@ -292,7 +376,7 @@ export function refine(path: string) {
 		let extra: string | undefined;
 		let blocks: Record<string, string> = {};
 		for (let round = 0; round < 4; round++) {
-			const text = await askAgent(path, "Refine the plan", refinePrompt(plan, found, together(work, extra)), skills);
+			const text = await askAgent(path, "Refine the plan", refinePrompt(plan, found, together(work, extra)), skills, ASSIST_TOOL_LIMIT);
 			if (snapshot(state).workspace?.root !== root || text === null) return;
 			blocks = readBlocks(text);
 			const wanted = round < 3 ? parseContext(blocks.CONTEXT) : [];
@@ -335,21 +419,18 @@ export function writeSpec(path: string) {
 		if (snapshot(state).workspace?.root !== root) return;
 		const limits = snapshot(state).settings.limits;
 		const file = specPath(path);
-		const original = await backend.read(file).then(
-			(f) => f.text,
-			() => "",
-		);
+		const original = (await readPlanDoc(file)) ?? "";
 		if (snapshot(state).workspace?.root !== root) return;
 		// With code already built, this revises the spec, and only what changed needs saying.
 		const revision = revisionText(plan, original ? original.split("\n## Units")[0]!.trim() : null);
 		const work = await workOf(path, plan);
 		if (snapshot(state).workspace?.root !== root) return;
-		let text = await askAgent(path, "Write the plan doc", specPrompt(plan, found, limits, together(work, revision)), skills);
+		let text = await askAgent(path, "Write the plan doc", specPrompt(plan, found, limits, together(work, revision)), skills, ASSIST_TOOL_LIMIT);
 		if (snapshot(state).workspace?.root !== root || text === null) return;
 		let parsed = parseSpec(text);
 		const lacking = () => [!parsed.spec && "SPEC", !revision && !parsed.units.length && "UNITS", !revision && !parsed.map.length && "MAP"].filter(Boolean);
 		if (lacking().length) {
-			text = await askAgent(path, "Write the plan doc", specPrompt(plan, found, limits, [work, revision, `Your last reply lacked these blocks, or they did not parse as JSON: ${lacking().join(", ")}. Reply again with every block.`].filter(Boolean).join("\n\n")), skills);
+			text = await askAgent(path, "Write the plan doc", specPrompt(plan, found, limits, [work, revision, `Your last reply lacked these blocks, or they did not parse as JSON: ${lacking().join(", ")}. Reply again with every block.`].filter(Boolean).join("\n\n")), skills, ASSIST_TOOL_LIMIT);
 			if (snapshot(state).workspace?.root !== root || text === null) return;
 			parsed = parseSpec(text);
 		}
@@ -372,6 +453,7 @@ export function writeSpec(path: string) {
 		const blocked = missing.length ? "Every node needs an answer before this can be approved. Reject it, and write it again." : over.length ? "A script goes over the size limit: the plan doc must split it (decision 0006). Reject it, and write it again." : undefined;
 		openReview({
 			title: `Plan doc: ${rel(file, root)}`,
+			path: file,
 			original,
 			proposed: printSpec(parsed.spec, parsed.units, parsed.map, planHash(plan)),
 			language: "markdown",
@@ -381,7 +463,22 @@ export function writeSpec(path: string) {
 			acceptLabel: "Approve the plan doc",
 			onAccept: async (final) => {
 				if (snapshot(state).workspace?.root !== root) return;
-				await backend.write(file, final);
+				const currentDocText = (await readPlanDoc(file)) ?? "";
+				if (snapshot(state).workspace?.root !== root) return;
+				if (currentDocText !== original) {
+					throw new Error(`${rel(file, root)} changed while this review was open. Reject and write the plan doc again so those edits are not overwritten.`);
+				}
+				const key = canonical(file);
+				const open = documents.get(key);
+				if (open && !open.model.isDisposed()) {
+					if (!applyText(key, final)) {
+						throw new Error(`${rel(file, root)} could not be updated because its editor was closed.`);
+					}
+					await save(key, { format: false });
+				} else {
+					await backend.historyKeep(file).catch(() => {});
+					await backend.write(file, final);
+				}
 				if (snapshot(state).workspace?.root !== root) return;
 				setState((s) => {
 					s.treeVersion += 1;
@@ -403,10 +500,7 @@ export function answer(path: string, question: string, text: string) {
 
 /** Whether a spec exists, and whether the plan has moved on from it. */
 export async function specState(path: string): Promise<"none" | "current" | "stale"> {
-	const text = await backend.read(specPath(path)).then(
-		(f) => f.text,
-		() => null,
-	);
+	const text = await readPlanDoc(specPath(path));
 	if (text === null) return "none";
 	const plan = planOf(path);
 	return plan && planHashMatches(specHash(text), plan) ? "current" : "stale";

@@ -18,6 +18,7 @@ import { ask, choose } from "./dialogs";
 import { closeComparison, closeReview, openReview } from "./editor/Review";
 import { syncWorkspaceThreads } from "./agent/store";
 import { resetTidy } from "./agent/tidy";
+import { resetAssists } from "./plan/run";
 import { clearEditorViewStates } from "./editor/EditorGroup";
 import { invalidateImageCache } from "./editor/imageResolve";
 import { baseName, isInside, joinPath, plainFileError } from "../shared/paths";
@@ -626,6 +627,7 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	closeReview();
 	resetTidy();
 	syncWorkspaceThreads(canonical(workspace.root));
+	resetAssists();
 	settingsAsked++;
 	settingFailed = false;
 	setTabsReadyFlag(false);

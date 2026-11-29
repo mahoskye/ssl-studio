@@ -131,7 +131,7 @@ import {
 } from "./model";
 import { builderRequests, registerPlanBridge, requestPlanPaletteTab, type ScheduledBuildScope } from "./planBridge";
 import "./planCanvas.css";
-import { assistOf, specPath, specState } from "./run";
+import { assistOf, planAgentHandoffOptions, specPath, specState } from "./run";
 import { writeTests } from "./testScript";
 
 type Box = { id: string; x: number; y: number; width: number; height: number; node?: PlanNode; lines: string[]; group?: string; memberCount?: number; pillWidth?: number };
@@ -1382,9 +1382,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		showPanel("palette");
 		requestPlanPaletteTab("assistant");
 	};
-	const openAgentWithPrompt = async (draft: string) => {
+	const openAgentWithPrompt = async (draft: string, curPlan: Plan, extraScripts?: readonly string[]) => {
+		const opts = await planAgentHandoffOptions(props.path, curPlan, extraScripts);
 		const { openAgentWithDraft } = await import("../agent/Agent");
-		openAgentWithDraft(draft, { cleanContext: true });
+		openAgentWithDraft(draft, opts);
 	};
 	const runPlanBuild = async () => {
 		const p = plan();
@@ -1394,19 +1395,22 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			return;
 		}
 		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
-		await openAgentWithPrompt(buildPlanAgentDraft(p, { planLabel: planRel, driftItems: driftFor(planUri() ?? "").items }));
+		await openAgentWithPrompt(buildPlanAgentDraft(p, { planLabel: planRel, driftItems: driftFor(planUri() ?? "").items }), p);
 	};
 	const runBuildStep = async (nodeId: string) => {
 		const p = plan();
 		const node = p?.nodes.find((n) => n.id === nodeId);
 		if (!p || !node) return;
 		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
+		const stepUnits = linksOf(node.id);
 		await openAgentWithPrompt(
 			buildStepAgentDraft(p, node.id, {
 				planLabel: planRel,
-				codeUnits: linksOf(node.id),
+				codeUnits: stepUnits,
 				driftItems: driftFor(planUri() ?? "").items,
 			}),
+			p,
+			stepUnits.map((u) => u.script),
 		);
 	};
 	const runBuildStage = async (groupIdOrName: string) => {
@@ -1419,6 +1423,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				planLabel: planRel,
 				driftItems: driftFor(planUri() ?? "").items,
 			}),
+			p,
 		);
 	};
 	const runFixDrift = async () => {
@@ -1430,7 +1435,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			return;
 		}
 		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
-		await openAgentWithPrompt(buildDriftAgentDraft(p, drift.items, { planLabel: planRel }));
+		await openAgentWithPrompt(buildDriftAgentDraft(p, drift.items, { planLabel: planRel }), p);
 	};
 	const runWriteTests = async (nodeId?: string) => {
 		const p = plan();
@@ -1440,17 +1445,16 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			return;
 		}
 		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
-		await openAgentWithPrompt(buildTestsAgentDraft(p, { planLabel: planRel, ...(nodeId ? { nodeId } : {}) }));
+		await openAgentWithPrompt(buildTestsAgentDraft(p, { planLabel: planRel, ...(nodeId ? { nodeId } : {}) }), p);
 	};
 	const triggerScheduledBuild = (scope: ScheduledBuildScope) => {
 		if (scope.kind === "node") {
 			if (scope.id) void runBuildStep(scope.id);
 			else void runPlanBuild();
 		} else if (scope.kind === "stage") {
-			void runBuildStage(scope.label);
+			void runBuildStage(scope.id || scope.label);
 		} else if (scope.kind === "tests") {
-			const maybeId = (scope as { id?: unknown }).id;
-			void runWriteTests(typeof maybeId === "string" && maybeId ? maybeId : undefined);
+			void runWriteTests(scope.id || undefined);
 		} else {
 			void runPlanBuild();
 		}
@@ -2675,8 +2679,6 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				activePathIndex,
 				setActivePathIndex,
 				stepActivePath,
-				scheduledNotice: () => null,
-				clearScheduledNotice: () => {},
 				triggerScheduledBuild,
 				openAssistant,
 				setPlanField: (field, value) => setPlanField(field, field === "ticket" ? ticketKey(value) : value),

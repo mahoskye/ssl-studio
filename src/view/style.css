@@ -2178,7 +2178,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .plan-node.selected rect.node-shape, .plan-node.selected polygon.node-shape { stroke: var(--accent); stroke-width: 2.5; }
 .plan-node.origin rect.node-shape, .plan-node.origin polygon.node-shape { stroke: var(--accent); stroke-width: 2.5; stroke-dasharray: 2 3; }
 .plan-change { margin: 0 0 var(--space-2); }
-.plan-drift { margin: 0 0 var(--space-3); }
+.plan-drift { margin: 0 0 var(--space-3); overflow-wrap: anywhere; }
 .plan-drift.warning { color: var(--warning); }
 .plan-unit { padding: var(--space-3) 0 var(--space-3) var(--space-4); margin-bottom: var(--space-2); border-left: 2px solid var(--border); }
 .plan-unit p { margin: 0 0 var(--space-2); }
@@ -2187,6 +2187,9 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .plan-unit.stuck { border-left-color: var(--error); }
 .plan-unit.skipped { border-left-color: var(--warning); }
 .plan-unit input { width: 100%; box-sizing: border-box; }
+.plan-unit-answer { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }
+.plan-unit-answer input { flex: 1; min-width: 0; }
+.plan-unit-answer button { flex: none; min-height: var(--target); }
 .plan-problems { margin: var(--space-1) 0 var(--space-3); padding-left: var(--space-6); color: var(--error); }
 .plan-assist > button.primary { margin: var(--space-2) 0; }
 

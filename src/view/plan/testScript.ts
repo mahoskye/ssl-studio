@@ -3,8 +3,8 @@
 // reviewed like anything else it writes. Nothing here runs SSL, and the review says so.
 import { snapshot } from "solid-js";
 import { backend, fileExists } from "../backend";
-import { agent, currentModel } from "../agent/store";
-import { fenced } from "../agent/tidy";
+import { agent, currentModel, start } from "../agent/store";
+import { fenced, pickPrimarySslBlock } from "../agent/tidy";
 import { openReview, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { session } from "../lsp/session";
@@ -67,6 +67,10 @@ export function writeTests(path: string) {
 		if (!builtOf(plan)?.units.length) return notify("Accept a build first: the tests are written from its code.");
 		const { paths, truncated } = planPaths(plan);
 		if (!paths.length) return notify("Nothing leads from a start through this chart.");
+		if (snapshot(agent).status.state !== "ready") await start();
+		if (snapshot(state).workspace?.root !== root) return;
+		const opencode = snapshot(agent).status;
+		if (opencode.state !== "ready") return notify(opencode.message || "opencode is not ready, so tests cannot be written.", "error");
 		const skills = ((await backend.agent("skills", []).catch(() => [])) as { id: string }[]).map((s) => s.id);
 		if (snapshot(state).workspace?.root !== root) return;
 		if (!skills.includes("ssl-unit-test")) return notify("The style guide's ssl-unit-test skill is not installed, and writing the tests needs it.", "error");
@@ -100,7 +104,7 @@ export function writeTests(path: string) {
 				problems = ["The agent did not finish its turn."];
 				continue;
 			}
-			const attemptCode = fenced(reply, "ssl").at(-1) ?? null;
+			const attemptCode = pickPrimarySslBlock(fenced(reply, "ssl"), "") ?? null;
 			const attemptReading = attemptCode ? await read(attemptCode) : null;
 			if (snapshot(state).workspace?.root !== root) return;
 			problems = problemsIn(attemptCode, attemptReading, paths.length);

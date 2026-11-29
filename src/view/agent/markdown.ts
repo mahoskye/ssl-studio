@@ -5,8 +5,10 @@
 import DOMPurify from "dompurify";
 import { Marked } from "marked";
 import { findHeadingLine } from "../../shared/markdownEdit";
+import { isFenceClose, matchFenceOpen } from "../../shared/markdownFences";
 import { docByName, namedLink } from "../../shared/namedLinks";
 import { isInside, resolvePath } from "../../shared/paths";
+import type { DocFile } from "../../shared/protocol";
 import { backend } from "../backend";
 import { finishMarkdown, type NameResolver, type TicketRef } from "../editor/markdownHtml";
 import { searchFor } from "../panels/Search";
@@ -90,7 +92,8 @@ function sanitizer(): typeof DOMPurify {
 
 const WORKSPACE_FILE_EXT = "(?:ssl|srvscr|ds|sql|ddl|pks|pkb|xfd|hl7|astm|ini|config|svg|md|markdown|csv|tsv|json|toml|ya?ml|xml|xsd|txt|ts|tsx|js|css)";
 const SINGLE_FILE_COLON_LINK_RE = new RegExp(`\\[([^\\]]+)\\]\\(([^\\s()/:]+\\.${WORKSPACE_FILE_EXT}:\\d+(?:-\\d+)?)\\)`, "gi");
-const BACKTICK_PATH_RE = new RegExp("`([A-Za-z0-9_./\\\\ -]+\\." + WORKSPACE_FILE_EXT + "(?::\\d+(?:-\\d+)?|#L\\d+(?:-L?\\d+)?)?)`", "gi");
+// Require non-whitespace path tokens so prose commands like `` `open foo.ssl` `` are never falsely linkified.
+const BACKTICK_PATH_RE = new RegExp("`([A-Za-z0-9_./\\\\-]+\\." + WORKSPACE_FILE_EXT + "(?::\\d+(?:-\\d+)?|#L\\d+(?:-L?\\d+)?)?)`", "gi");
 
 /** Finds `[label](url)` Markdown link ranges on a line so backtick auto-linkification never nests links inside links. */
 function existingLinkRanges(line: string): [number, number][] {
@@ -108,29 +111,18 @@ function existingLinkRanges(line: string): [number, number][] {
 export function rewriteFileLinksBeforeParse(text: string): string {
 	// Skip fenced code blocks while rewriting prose lines.
 	const lines = text.replace(/\r\n/g, "\n").split("\n");
-	let fence: { ch: string; len: number } | null = null;
+	let fence: { ch: "`" | "~"; len: number } | null = null;
 	const out: string[] = [];
 	for (const line of lines) {
-		const fm = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-		if (fm) {
-			const ch = fm[1]![0]!;
-			const len = fm[1]!.length;
-			const info = fm[2]!;
-			if (!fence) {
-				// Per CommonMark §4.5, a backtick fence's info string cannot contain backticks
-				// (lines like ```` ```foo.ssl``` ```` are inline code spans, not opening fences).
-				if (!(ch === "`" && info.includes("`"))) {
-					fence = { ch, len };
-					out.push(line);
-					continue;
-				}
-			} else if (ch === fence.ch && len >= fence.len && info.trim() === "") {
-				fence = null;
+		if (!fence) {
+			const open = matchFenceOpen(line);
+			if (open) {
+				fence = open;
 				out.push(line);
 				continue;
 			}
-		}
-		if (fence) {
+		} else {
+			if (isFenceClose(line, fence)) fence = null;
 			out.push(line);
 			continue;
 		}
@@ -149,13 +141,20 @@ export function rewriteFileLinksBeforeParse(text: string): string {
 	return out.join("\n");
 }
 
-/** Clean HTML for a reply. Resolves [[wikilinks]], ticket keys, and workspace file paths as safe clickable links. */
-export function renderReply(text: string): string {
-	const root = state.workspace?.root;
-	const all = docs();
+export type ReplyLinkIndex = {
+	fingerprint: string;
+	tickets: TicketRef[];
+	named: NameResolver;
+};
+
+/** Precomputes ticket and wikilink resolvers once per doc-list metadata change so rendering N replies never re-scans `docs()`. */
+export function buildReplyLinkIndex(all: readonly DocFile[], root?: string): ReplyLinkIndex {
+	const existing = all.filter((d) => d.exists);
 	const tickets: TicketRef[] = [];
-	for (const d of all) {
-		if (d.exists && d.group === "tickets" && d.ticket) {
+	const sigParts: string[] = [root ?? ""];
+	for (const d of existing) {
+		sigParts.push(`${d.path}\0${d.name}\0${d.title ?? ""}\0${d.status ?? ""}\0${d.group}\0${d.ticket ?? ""}`);
+		if (d.group === "tickets" && d.ticket) {
 			tickets.push({
 				key: d.ticket,
 				href: `ticket:${encodeURIComponent(d.ticket)}`,
@@ -166,15 +165,21 @@ export function renderReply(text: string): string {
 	const named: NameResolver = (name) => {
 		const parsed = namedLink(name);
 		if (!parsed) return null;
-		const found = root ? docByName(parsed.name, all, root) : null;
+		const found = root ? docByName(parsed.name, existing, root) : null;
 		if (!found) return null;
 		return {
 			href: `wiki:${encodeURIComponent(name)}`,
 			about: [found.title || found.name, found.status ? `(${found.status})` : ""].filter(Boolean).join(" "),
 		};
 	};
+	return { fingerprint: sigParts.join("\n"), tickets, named };
+}
+
+/** Clean HTML for a reply. Resolves [[wikilinks]], ticket keys, and workspace file paths as safe clickable links. */
+export function renderReply(text: string, index?: ReplyLinkIndex): string {
+	const resolved = index ?? buildReplyLinkIndex(docs(), state.workspace?.root);
 	const clean = sanitizer().sanitize(replyMarkup(text), REPLY_PURIFY_CONFIG);
-	return finishMarkdown(clean, { tickets: tickets.length ? tickets : undefined, named });
+	return finishMarkdown(clean, { tickets: resolved.tickets.length ? resolved.tickets : undefined, named: resolved.named });
 }
 
 function safeDecode(value: string): string {
@@ -183,6 +188,18 @@ function safeDecode(value: string): string {
 	} catch {
 		return value;
 	}
+}
+
+/** Keyboard activation (Enter / Space) for inline `.md-tag` badges inside rendered agent replies. */
+export function followReplyKeyDown(e: KeyboardEvent) {
+	if (e.key !== "Enter" && e.key !== " ") return;
+	const targetEl = e.target as HTMLElement | null;
+	const tagEl = targetEl?.closest<HTMLElement>(".md-tag");
+	if (!tagEl) return;
+	const tag = tagEl.dataset.tag || tagEl.textContent?.trim() || "";
+	if (!tag) return;
+	e.preventDefault();
+	searchFor(tag.startsWith("#") ? tag : `#${tag}`, { include: "", exclude: "", wholeWord: true });
 }
 
 /** A link in a reply never navigates the app: workspace files, [[wikilinks]], ticket keys, #tags, and #L10-L20 / #heading anchors open cleanly. */
@@ -227,6 +244,7 @@ export async function followReplyLink(e: MouseEvent) {
 		if (parsed.heading) {
 			const open = documents.get(canonical(found.path));
 			const text = open ? open.model.getValue() : await backend.read(found.path).then((r) => r.text, () => "");
+			if (state.workspace?.root !== root) return;
 			const line = findHeadingLine(text, parsed.heading);
 			void openFile(found.path, line ? { reveal: { line } } : {});
 		} else {
@@ -268,6 +286,7 @@ export async function followReplyLink(e: MouseEvent) {
 	// If bare filename (no slash) didn't match a root file directly, look up matching workspace file by basename.
 	if (!relative.includes("/")) {
 		const allFiles = await backend.files().catch(() => []);
+		if (state.workspace?.root !== root) return;
 		const targetLow = canonical(target);
 		const rootMatch = allFiles.find((f) => canonical(f) === targetLow);
 		if (rootMatch && isInside(root, rootMatch)) {
@@ -287,9 +306,11 @@ export async function followReplyLink(e: MouseEvent) {
 		} else {
 			const open = documents.get(canonical(target));
 			const text = open ? open.model.getValue() : await backend.read(target).then((r) => r.text, () => "");
+			if (state.workspace?.root !== root) return;
 			const foundLine = findHeadingLine(text, safeDecode(rawHash));
 			if (foundLine) lineNum = foundLine;
 		}
 	}
+	if (state.workspace?.root !== root) return;
 	void openFile(target, lineNum ? { reveal: { line: lineNum, ...(endLineNum ? { endLine: endLineNum } : {}) } } : {});
 }

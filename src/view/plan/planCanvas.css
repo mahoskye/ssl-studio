@@ -1877,9 +1877,21 @@ rect.plan-code-dot.red,
 	font-weight: 600;
 }
 
-.pa-build-trigger:hover {
+.pa-build-trigger:not(:disabled):hover {
 	filter: none;
 	background: color-mix(in srgb, var(--button-bg) 88%, var(--strong-fg));
+}
+
+.pa-build-trigger.settled {
+	background: var(--side-bg);
+	color: var(--fg);
+	border: 1px solid var(--border);
+	opacity: 0.92;
+	cursor: default;
+}
+
+.pa-build-trigger.settled .codicon-glyph {
+	color: var(--ok);
 }
 
 .pa-hero-secondary {
