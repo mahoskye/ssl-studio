@@ -242,6 +242,7 @@ export class Agent {
 	private starting?: Promise<void>;
 	private startEpoch = 0;
 	private sessions = new Set<string>();
+	private sessionModels = new Map<string, string>();
 	private seenMessages = new Map<string, Set<string>>();
 	private waiters = new Map<string, Waiter>();
 	private events?: AbortController;
@@ -256,9 +257,12 @@ export class Agent {
 	) {}
 
 	configure(options: AgentOptions) {
-		const prevConfig = mergeMcpIntoOpencodeConfig(this.options.serverConfig, this.options.mcpServers ?? []).configJson;
-		const nextConfig = mergeMcpIntoOpencodeConfig(options.serverConfig, options.mcpServers ?? []).configJson;
-		const changed = prevConfig !== nextConfig || options.serverUrl !== this.options.serverUrl;
+		const prevMerged = mergeMcpIntoOpencodeConfig(this.options.serverConfig, this.options.mcpServers ?? []);
+		const nextMerged = mergeMcpIntoOpencodeConfig(options.serverConfig, options.mcpServers ?? []);
+		const changed =
+			prevMerged.configJson !== nextMerged.configJson ||
+			prevMerged.activeToolServers.join("\0") !== nextMerged.activeToolServers.join("\0") ||
+			options.serverUrl !== this.options.serverUrl;
 		this.options = options;
 		if (changed && this.status.state !== "off") this.stop();
 	}
@@ -269,6 +273,7 @@ export class Agent {
 		this.waiters.clear();
 		const ids = [...this.sessions];
 		this.sessions.clear();
+		this.sessionModels.clear();
 		this.seenMessages.clear();
 		for (const id of ids) {
 			void this.api("DELETE", `/api/session/${encodeURIComponent(id)}`).catch(() => {});
@@ -330,11 +335,23 @@ export class Agent {
 		let spawned: Subprocess<"pipe", "pipe", "pipe"> | undefined;
 		try {
 			if (this.options.serverUrl) {
-				this.base = validateAgentServerUrl(this.options.serverUrl, false);
-				this.auth = basicAuth(process.env.OPENCODE_SERVER_PASSWORD ?? "");
+				const validatedUrl = validateAgentServerUrl(this.options.serverUrl, false);
+				const host = new URL(validatedUrl).hostname.toLowerCase();
+				const serverPassword = process.env.OPENCODE_SERVER_PASSWORD ?? "";
+				if (!LOOPBACK_HOSTS.has(host) && !serverPassword) {
+					throw new Error("Remote agent server requires OPENCODE_SERVER_PASSWORD to be set in the environment.");
+				}
+				this.base = validatedUrl;
+				this.auth = basicAuth(serverPassword);
 			} else {
 				const password = randomBytes(24).toString("base64url");
-				const env: Record<string, string> = { ...(process.env as Record<string, string>), OPENCODE_PASSWORD: password };
+				const env: Record<string, string> = {};
+				for (const [k, v] of Object.entries(process.env)) {
+					if (v !== undefined && k !== "OPENCODE_SERVER_PASSWORD" && k !== "OPENCODE_CONFIG_CONTENT") {
+						env[k] = v;
+					}
+				}
+				env.OPENCODE_PASSWORD = password;
 				const merged = mergeMcpIntoOpencodeConfig(this.options.serverConfig, this.options.mcpServers ?? []);
 				if (merged.configJson) env.OPENCODE_CONFIG_CONTENT = merged.configJson;
 				// The npm shim under a path with a space is a line written out for cmd.exe: Windows is given it as written.
@@ -398,6 +415,7 @@ export class Agent {
 		for (const waiter of this.waiters.values()) waiter.resolve("interrupted");
 		this.waiters.clear();
 		this.sessions.clear();
+		this.sessionModels.clear();
 		this.seenMessages.clear();
 		if (this.proc) {
 			// Closing stdin stops a `serve --stdio` server.
@@ -698,28 +716,34 @@ export class Agent {
 		}
 	}
 
+	/** Verifies that `modelRef` is either local or explicitly confirmed under current billing settings. */
+	private async verifyModelAllowed(modelRef: string): Promise<{ providerID: string; id: string }> {
+		const parsed = parseModelRef(modelRef);
+		if (!parsed) {
+			throw new Error(`Invalid agent model "${modelRef}". Expected "provider/model".`);
+		}
+		const confirmed = new Set(
+			(this.options.confirmedModels ?? [])
+				.map((ref) => parseModelRef(ref)?.normalized)
+				.filter((ref): ref is string => Boolean(ref)),
+		);
+		const isLocal = isLocalModelRef(modelRef, this.options.ownModels);
+		const isConfirmed = this.options.allowPaidModel === true || confirmed.has(parsed.normalized);
+		const catalog = await this.models().catch(() => null);
+		const matched = catalog?.find((m) => `${m.providerID.toLowerCase()}/${m.id.toLowerCase()}` === parsed.normalized);
+		if (!isLocal && !matched?.local && !isConfirmed) {
+			throw new Error(`Model "${parsed.providerID}/${parsed.id}" is not a local model and has not been confirmed. Choose it in the Agent panel (or add it to agentOwnModels) first.`);
+		}
+		return matched ? { providerID: matched.providerID, id: matched.id } : { providerID: parsed.providerID, id: parsed.id };
+	}
+
 	/** The model for new sessions: the chosen one (verified local or user-confirmed), else the first local one. Never an unconfirmed paid model. */
 	private async model(): Promise<{ providerID: string; id: string }> {
 		if (this.options.model?.trim()) {
-			const parsed = parseModelRef(this.options.model);
-			if (!parsed) {
-				throw new Error(`Invalid agent model "${this.options.model}". Expected "provider/model".`);
-			}
-			const confirmed = new Set(
-				(this.options.confirmedModels ?? [])
-					.map((ref) => parseModelRef(ref)?.normalized)
-					.filter((ref): ref is string => Boolean(ref)),
-			);
-			const isLocal = isLocalModelRef(this.options.model, this.options.ownModels);
-			const isConfirmed = this.options.allowPaidModel === true || confirmed.has(parsed.normalized);
-			const catalog = await this.models().catch(() => null);
-			const matched = catalog?.find((m) => `${m.providerID.toLowerCase()}/${m.id.toLowerCase()}` === parsed.normalized);
-			if (!isLocal && !matched?.local && !isConfirmed) {
-				throw new Error(`Model "${parsed.providerID}/${parsed.id}" is not a local model and has not been confirmed. Choose it in the Agent panel (or add it to agentOwnModels) first.`);
-			}
-			return matched ? { providerID: matched.providerID, id: matched.id } : { providerID: parsed.providerID, id: parsed.id };
+			return this.verifyModelAllowed(this.options.model);
 		}
-		const local = (await this.models()).find((m) => m.local && m.tools);
+		const catalog = await this.models();
+		const local = catalog.find((m) => m.local && m.tools) ?? catalog.find((m) => m.local);
 		if (!local) throw new Error("No local model found. Choose a model in the Agent panel (a paid provider asks first).");
 		return { providerID: local.providerID, id: local.id };
 	}
@@ -739,10 +763,18 @@ export class Agent {
 		if (sessionID && this.waiters.has(sessionID)) {
 			throw new Error("A request is already in progress on this session.");
 		}
+		if (sessionID) {
+			// Re-verify kept session's model against current billing/confirmation settings before sending a turn.
+			const keptModel = this.sessionModels.get(sessionID);
+			if (keptModel) {
+				await this.verifyModelAllowed(keptModel);
+			}
+		}
 		if (!sessionID) {
 			const model = await this.model();
-			this.setStatus({ ...this.status, model: `${model.providerID}/${model.id}` });
-			const allowMcpTools = (this.options.mcpServers ?? []).some((s) => s.trusted && !s.disabled && s.allowTools);
+			const modelKey = `${model.providerID}/${model.id}`;
+			const mergedMcp = mergeMcpIntoOpencodeConfig(this.options.serverConfig, this.options.mcpServers ?? []);
+			const allowMcpTools = mergedMcp.activeToolServers.length > 0;
 			const sessionDeny = allowMcpTools ? DENY.filter((action) => !MCP_RESOURCE_TOOLS.has(action)) : DENY;
 			const created = await this.api("POST", "/api/session", {
 				title: input.title ?? "SSL Studio",
@@ -756,6 +788,8 @@ export class Agent {
 			}
 			sessionID = createdID;
 			this.sessions.add(sessionID);
+			this.sessionModels.set(sessionID, modelKey);
+			this.setStatus({ ...this.status, model: modelKey });
 			this.emit("session", { sessionID, title: input.title, model });
 		}
 		if (this.waiters.has(sessionID)) {
@@ -866,6 +900,7 @@ export class Agent {
 			}
 			if (!input.keep) {
 				this.sessions.delete(sessionID);
+				this.sessionModels.delete(sessionID);
 				this.seenMessages.delete(sessionID);
 				void this.api("DELETE", `/api/session/${encSession}`).catch(() => {});
 			}

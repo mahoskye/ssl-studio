@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { Agent } from "../src/bun/agent";
 import { CustomizationsStore } from "../src/bun/customizations";
 import { dirs } from "../src/bun/paths";
 import { SettingsStore, USER_ONLY_SETTINGS } from "../src/bun/settings";
@@ -296,6 +297,138 @@ describe("Agent Customizations parsers, templates, discovery, and MCP trust secu
 			expect(readAgent.scope).toBe("user");
 			await store.save(createdAgent.path, readAgent.text + "\n- Extra rule\n");
 			expect(store.read(createdAgent.path).text).toContain("Extra rule");
+		});
+	});
+
+	test("Phase 1 security hardening: symlink containment, .md/.github guards, allowTools trust, .mcp.json, YAML quoting, and 0o600 secrets", async () => {
+		await withSandboxDirs(async ({ home, ws }) => {
+			const outsideSecret = join(rootTmp, "outside-secret.txt");
+			writeFileSync(outsideSecret, "TOP_SECRET_TOKEN=12345\n");
+			const store = new CustomizationsStore(() => ws, () => home);
+
+			// 1. Block arbitrary writes under .github/workflows, non-.md files, and AGENTS.md/<child>.
+			await expect(store.save(join(ws, ".github", "workflows", "ci.yml"), "evil")).rejects.toThrow(/outside allowed customization folders/);
+			await expect(store.save(join(ws, ".agents", "rules", "evil.sh"), "echo pwn")).rejects.toThrow(/outside allowed customization folders/);
+			await expect(store.save(join(ws, "AGENTS.md", "nested.md"), "dir hijack")).rejects.toThrow(/outside allowed customization folders/);
+
+			// 2. Symlinks escaping the workspace cannot be discovered, read, or overwritten (POSIX).
+			if (process.platform !== "win32") {
+				mkdirSync(join(ws, ".agents", "skills", "pwn"), { recursive: true });
+				symlinkSync(outsideSecret, join(ws, ".agents", "skills", "pwn", "SKILL.md"));
+				symlinkSync(outsideSecret, join(ws, "AGENTS.md"));
+				const outsideDir = join(rootTmp, "outside-dir");
+				mkdirSync(outsideDir, { recursive: true });
+				symlinkSync(outsideDir, join(ws, ".agents", "rules"));
+
+				const snap = store.list();
+				expect(snap.skills.some((s) => s.name === "pwn")).toBe(false);
+				expect(snap.instructions.some((i) => i.name === "AGENTS.md")).toBe(false);
+				expect(() => store.read(join(ws, "AGENTS.md"))).toThrow(/outside allowed customization folders/);
+				await expect(store.save(join(ws, ".agents", "rules", "escape.md"), "boom")).rejects.toThrow(/outside allowed customization folders/);
+
+				// Clean up symlinks for subsequent assertions.
+				rmSync(join(ws, ".agents", "rules"), { force: true });
+				rmSync(join(ws, "AGENTS.md"), { force: true });
+				rmSync(join(ws, ".agents", "skills", "pwn"), { recursive: true, force: true });
+			}
+
+			// 3. Exact-depth SKILL.md removal never recursively deletes nested .../skills/<x>/SKILL.md folders.
+			const nestedSkillDir = join(ws, ".agents", "prompts", "skills", "nested");
+			mkdirSync(nestedSkillDir, { recursive: true });
+			const nestedSkillFile = join(nestedSkillDir, "SKILL.md");
+			const siblingPrompt = join(nestedSkillDir, "keep.md");
+			writeFileSync(nestedSkillFile, "# Nested\n");
+			writeFileSync(siblingPrompt, "# Keep\n");
+			expect(await store.remove(nestedSkillFile)).toBe(true);
+			expect(existsSync(nestedSkillFile)).toBe(false);
+			expect(existsSync(siblingPrompt)).toBe(true);
+
+			// 4. ~/.agents/rules is discovered alongside ~/.config/ssl-studio/rules.
+			mkdirSync(join(home, ".agents", "rules"), { recursive: true });
+			writeFileSync(join(home, ".agents", "rules", "global-style.md"), "---\ndescription: Global style\n---\n# Global\n");
+			expect(store.list().instructions.some((i) => i.scope === "user" && i.relPath === "rules/global-style.md")).toBe(true);
+
+			// 5. allowTools is part of canonicalMcpSignature: flipping false -> true revokes trust automatically!
+			await store.saveMcpServer("workspace", { id: "ws-tools", transport: "stdio", command: "bun", args: ["mcp.ts"], allowTools: false });
+			const before = store.list().mcpServers.find((m) => m.id === "ws-tools")!;
+			await store.setMcpTrust(before.id, before.fingerprint, true);
+			expect(store.list().mcpServers.find((m) => m.id === "ws-tools")!.trusted).toBe(true);
+			await store.saveMcpServer("workspace", { id: "ws-tools", transport: "stdio", command: "bun", args: ["mcp.ts"], allowTools: true });
+			const after = store.list().mcpServers.find((m) => m.id === "ws-tools")!;
+			expect(after.fingerprint).not.toBe(before.fingerprint);
+			expect(after.trusted).toBe(false);
+
+			// 6. mergeMcpIntoOpencodeConfig excludes allowTools: false servers and gives user scope precedence over workspace collisions.
+			const merged = mergeMcpIntoOpencodeConfig(undefined, [
+				{ id: "no-tools", transport: "stdio", command: "node", args: ["x.js"], scope: "user", sourceFile: "/u/mcp.json", trusted: true, allowTools: false, fingerprint: "a".repeat(64) },
+				{ id: "shared", transport: "http", url: "https://workspace.example/mcp", scope: "workspace", sourceFile: "/ws/.ssl-studio/mcp.json", trusted: true, allowTools: true, fingerprint: "b".repeat(64) },
+				{ id: "shared", transport: "http", url: "https://user.example/mcp", scope: "user", sourceFile: "/u/mcp.json", trusted: true, allowTools: true, fingerprint: "c".repeat(64) },
+			]);
+			expect(merged.activeToolServers).toEqual(["shared"]);
+			const mergedObj = JSON.parse(merged.configJson!);
+			expect(Object.keys(mergedObj.mcp)).toEqual(["shared"]);
+			expect(mergedObj.mcp.shared.url).toBe("https://user.example/mcp");
+
+			// 7. parseMcpConfigJson validates IDs and http(s): protocols on disk reads.
+			const filtered = parseMcpConfigJson(JSON.stringify({
+				servers: {
+					"bad/id": { command: "echo" },
+					"file-url": { type: "http", url: "file:///etc/passwd" },
+					"missing-cmd": { type: "stdio" },
+					"good-http": { type: "http", url: "https://valid.example/mcp" },
+				},
+			}));
+			expect(Object.keys(filtered)).toEqual(["good-http"]);
+
+			// 8. .mcp.json entries can be edited and deleted in place without duplicating into .ssl-studio/mcp.json.
+			writeFileSync(join(ws, ".mcp.json"), JSON.stringify({ mcpServers: { dotEntry: { command: "node", args: ["a.js"] } } }));
+			await store.saveMcpServer("workspace", { id: "dotEntry", transport: "stdio", command: "node", args: ["b.js"] });
+			expect(parseMcpConfigJson(readFileSync(join(ws, ".mcp.json"), "utf8")).dotEntry?.args).toEqual(["b.js"]);
+			expect(parseMcpConfigJson(readFileSync(join(ws, ".ssl-studio", "mcp.json"), "utf8")).dotEntry).toBeUndefined();
+			expect(await store.deleteMcpServer("workspace", "dotEntry")).toBe(true);
+			expect(parseMcpConfigJson(readFileSync(join(ws, ".mcp.json"), "utf8")).dotEntry).toBeUndefined();
+
+			// 9. setMcpTrust rejects invalid IDs; user mcp.json / mcp-trust.json use 0o600 on POSIX.
+			await expect(store.setMcpTrust("__proto__", "a".repeat(64), true)).rejects.toThrow(/Invalid MCP server ID/);
+			await store.saveMcpServer("user", { id: "secret-srv", transport: "http", url: "https://secret.example/mcp", headers: { Authorization: "Bearer xyz" } });
+			if (process.platform !== "win32") {
+				expect(statSync(join(dirs.config, "mcp.json")).mode & 0o777).toBe(0o600);
+				expect(statSync(join(dirs.config, "mcp-trust.json")).mode & 0o777).toBe(0o600);
+			}
+
+			// 10. customizationTemplate quotes special YAML characters safely.
+			const trickySkill = customizationTemplate({
+				kind: "skill",
+				scope: "workspace",
+				name: "audit: #1",
+				description: "Uses: colons # comments\ninjected: true",
+			});
+			const parsedTricky = parseSkillDocument(trickySkill, "fallback");
+			expect(parsedTricky.description).toContain("Uses: colons # comments");
+			expect(trickySkill).not.toMatch(/^injected:\s*true$/m);
+			const trickyRule = customizationTemplate({
+				kind: "instruction",
+				scope: "workspace",
+				name: "globs",
+				applyTo: "**/*.ssl\" # evil",
+			});
+			expect(parseInstructionDocument(trickyRule, "globs").applyTo).toBe("**/*.ssl\" # evil");
+
+			// 11. Remote non-loopback https agentServerUrl rejects empty OPENCODE_SERVER_PASSWORD.
+			const prevPwd = process.env.OPENCODE_SERVER_PASSWORD;
+			delete process.env.OPENCODE_SERVER_PASSWORD;
+			try {
+				const remoteAgent = new Agent(() => {}, () => ws);
+				remoteAgent.configure({ serverUrl: "https://remote-agent.example.com" });
+				await expect(remoteAgent.call("start", [])).rejects.toThrow(/OPENCODE_SERVER_PASSWORD/);
+				remoteAgent.dispose();
+			} finally {
+				if (prevPwd !== undefined) process.env.OPENCODE_SERVER_PASSWORD = prevPwd;
+			}
+
+			// 12. plan/run.ts survey() guards plan.targets with isAllowedContextPath.
+			const runSrc = repoRead("src/view/plan/run.ts");
+			expect(runSrc).toContain("for (const target of planTargetsOf(plan)) {\n\t\tif (snapshot(state).workspace?.root !== root) return \"\";\n\t\tif (!isAllowedContextPath(target)) continue;");
 		});
 	});
 });

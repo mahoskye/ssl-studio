@@ -2,6 +2,7 @@
 // exposes agentModel, agentOwnModels, agentServerUrl, and agentServerConfig with
 // clear User-only security lock guidance plus direct entry points to Agent Customizations & MCP.
 import { createEffect, createSignal, Show, untrack } from "solid-js";
+import { isLocalModelRef, parseModelRef } from "../../shared/agentModels";
 import type { Settings, SettingsScope } from "../../shared/protocol";
 import {
 	isSettingDefinedInScope,
@@ -9,6 +10,7 @@ import {
 	type SettingsLayers,
 } from "../../shared/settingsSchema";
 import { openCustomizations } from "../commands";
+import { choose } from "../dialogs";
 import { Icon } from "../Icon";
 import { notify, state } from "../state";
 
@@ -150,7 +152,23 @@ export function AgentSettingsSection(props: {
 							disabled={lockedInWorkspace()}
 							placeholder="e.g. ollama/qwen2.5-coder:32b"
 							value={state.settings.agentModel ?? ""}
-							onCommit={(raw) => props.onSaveUser("agentModel", raw.trim() || null)}
+							onCommit={async (raw) => {
+								const trimmed = raw.trim();
+								if (!trimmed) return props.onSaveUser("agentModel", null);
+								const parsed = parseModelRef(trimmed);
+								if (!parsed) {
+									notify(`Invalid model "${trimmed}". Expected "provider/model" (for example, ollama/qwen2.5-coder:32b).`, "error");
+									return false;
+								}
+								if (!isLocalModelRef(trimmed, state.settings.agentOwnModels)) {
+									const ok = await choose(
+										`${parsed.providerID}/${parsed.id} is not a local model and may incur provider charges. Set it as your default Agent model?`,
+										["Use paid model"],
+									);
+									if (!ok) return false;
+								}
+								return props.onSaveUser("agentModel", `${parsed.providerID}/${parsed.id}`);
+							}}
 						/>
 					</div>
 				</div>

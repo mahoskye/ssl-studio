@@ -119,6 +119,7 @@ export async function survey(plan: Plan): Promise<string> {
 	found.callGraph = [...new Set(found.callGraph)].slice(0, 20);
 	for (const target of planTargetsOf(plan)) {
 		if (snapshot(state).workspace?.root !== root) return "";
+		if (!isAllowedContextPath(target)) continue;
 		const text = await backend.read(joinPath(root, target)).then(
 			(f) => f.text,
 			() => null,

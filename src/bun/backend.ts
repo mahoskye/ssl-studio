@@ -113,6 +113,20 @@ export function createBackend(host: Host, initial?: string) {
 	// SSL_STUDIO_OPENCODE replaces the opencode command (tests use test/fake-opencode.ts).
 	const command = parseOpencodeCommandEnv(process.env.SSL_STUDIO_OPENCODE);
 	const agent = new Agent((type, data) => host.emit("agent", { type, data }), () => files?.root ?? null, command);
+	const syncAgentConfig = async () => {
+		if (disposed) return;
+		const { effective, user } = await settings.load();
+		const confirmedModels = typeof user.agentModel === "string" && user.agentModel.trim() ? [user.agentModel.trim()] : [];
+		const mcpServers = customizations.listMcpServers();
+		agent.configure({
+			serverConfig: effective.agentServerConfig,
+			serverUrl: effective.agentServerUrl,
+			model: effective.agentModel,
+			ownModels: effective.agentOwnModels,
+			confirmedModels,
+			mcpServers,
+		});
+	};
 
 	const need = () => {
 		if (!files) throw new Error("no workspace open");
@@ -803,17 +817,35 @@ export function createBackend(host: Host, initial?: string) {
 		linksTo: async (path) => linksTo(need(), path),
 		namesIn: async () => namesIn(need()),
 		settings: () => settings.load(),
-		saveSettings: (scope, patch) => settings.save(scope, patch),
+		saveSettings: async (scope, patch) => {
+			const res = await settings.save(scope, patch);
+			if (scope === "user") await syncAgentConfig();
+			return res;
+		},
 		settingsFile: (scope) => settings.readFile(scope),
-		saveSettingsFile: (scope, text) => settings.writeFile(scope, text),
+		saveSettingsFile: async (scope, text) => {
+			const res = await settings.writeFile(scope, text);
+			if (scope === "user") await syncAgentConfig();
+			return res;
+		},
 		customizations: async () => customizations.list(),
 		customizationRead: async (path) => customizations.read(path),
 		customizationSave: (path, text) => customizations.save(path, text),
 		customizationCreate: (request) => customizations.create(request),
 		customizationDelete: (path) => customizations.remove(path),
-		mcpSave: (scope, server) => customizations.saveMcpServer(scope, server),
-		mcpDelete: (scope, id) => customizations.deleteMcpServer(scope, id),
-		mcpSetTrust: (id, fingerprint, trusted) => customizations.setMcpTrust(id, fingerprint, trusted),
+		mcpSave: async (scope, server) => {
+			await customizations.saveMcpServer(scope, server);
+			await syncAgentConfig();
+		},
+		mcpDelete: async (scope, id) => {
+			const removed = await customizations.deleteMcpServer(scope, id);
+			if (removed) await syncAgentConfig();
+			return removed;
+		},
+		mcpSetTrust: async (id, fingerprint, trusted) => {
+			await customizations.setMcpTrust(id, fingerprint, trusted);
+			await syncAgentConfig();
+		},
 		themes: () => settings.themes(),
 		importTheme: async () => {
 			const path = await host.pick("file");
@@ -880,17 +912,10 @@ export function createBackend(host: Host, initial?: string) {
 		},
 		lspState: async () => lspState,
 		agent: async (method, args) => {
-			const { effective, user } = await settings.load();
-			const confirmedModels = typeof user.agentModel === "string" && user.agentModel.trim() ? [user.agentModel.trim()] : [];
-			const mcpServers = customizations.list().mcpServers;
-			agent.configure({
-				serverConfig: effective.agentServerConfig,
-				serverUrl: effective.agentServerUrl,
-				model: effective.agentModel,
-				ownModels: effective.agentOwnModels,
-				confirmedModels,
-				mcpServers,
-			});
+			if (disposed) throw new Error("backend is disposed");
+			if (method !== "status" && method !== "interrupt" && method !== "stop") {
+				await syncAgentConfig();
+			}
 			return agent.call(method, args);
 		},
 		terminalProfiles: async () => terminals.profiles(),
