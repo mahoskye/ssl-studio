@@ -190,14 +190,18 @@ describe("searching some files, and replacing", () => {
 describe("local history", () => {
 	test("records changed saves only, newest first", async () => {
 		const history = new History(join(dir, "ws"), join(dir, "history"));
-		const path = join(dir, "ws", "b.ssl");
-		await history.record(path, "one", 1000);
-		await history.record(path, "one", 2000);
-		await history.record(path, "two", 3000);
-		const list = history.list(path);
-		expect(list.map((s) => s.time)).toEqual([3000, 1000]);
-		expect(await history.read(path, list[1]!.id)).toBe("one");
-		await expect(history.read(path, "../x")).rejects.toThrow();
+		try {
+			const path = join(dir, "ws", "b.ssl");
+			await history.record(path, "one", 1000);
+			await history.record(path, "one", 2000);
+			await history.record(path, "two", 3000);
+			const list = history.list(path);
+			expect(list.map((s) => s.time)).toEqual([3000, 1000]);
+			expect(await history.read(path, list[1]!.id)).toBe("one");
+			await expect(history.read(path, "../x")).rejects.toThrow();
+		} finally {
+			history.close();
+		}
 	});
 });
 

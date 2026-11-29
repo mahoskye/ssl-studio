@@ -31,6 +31,7 @@ import {
 	canRelocateSpan,
 	cardMove,
 	cardOf,
+	chooseCardPlacement,
 	cutOut,
 	dedentForDisplay,
 	dropLine,
@@ -54,6 +55,7 @@ import {
 	rawSpans,
 	regionNameRefusal,
 	relocateCard,
+	resolveRelocateTarget,
 	spanAfterSwap,
 	splitHeader,
 	staleNotice,
@@ -74,7 +76,8 @@ import { ticketRefsIn, type TicketSegment } from "../../shared/editorDocHelpers"
 export { ticketRefsIn, type TicketSegment };
 
 const CARD_DRAG_MIME = "application/x-ssl-studio-card";
-type DraggedCardPayload = { kind: "procedure" | "region"; start: number; end: number; focusStart: number; name?: string };
+type DraggedCardPayload = { path: string; kind: "procedure" | "region"; start: number; end: number; focusStart: number; name?: string };
+type CardDropTarget = { targetLine: number; anchorStart: number; edge: "above" | "below" | "end"; label: string };
 
 type BlockPlanBadge = { path: string; title: string; steps: number };
 type BlockDocCitation = { docPath: string; docTitle: string; docLine: number; from: number; to: number; drifted?: boolean };
@@ -140,14 +143,17 @@ export function BlocksView(props: { path: string; group: number }) {
 	 * on showing what it said before.
 	 */
 	const [read, setRead] = createSignal(0);
+	const [treePath, setTreePath] = createSignal<string | null>(null);
 	const [editing, setEditing] = createSignal<string | null>(null);
 	const [rawDropAt, setDropAt] = createSignal<number | null>(null);
 	const [draggingCard, setDraggingCard] = createSignal<DraggedCardPayload | null>(null);
-	const dropAt = () => {
-		const at = rawDropAt();
-		if (at === null) return null;
-		const drag = draggingCard();
-		return drag && !canRelocateSpan(tree.root, drag, drag.kind, at) ? null : at;
+	const [cardDrop, setCardDrop] = createSignal<CardDropTarget | null>(null);
+	// When dragging a card, unified top/bottom seam placement (`cardDrop`) owns all visual feedback;
+	// `dropAt` remains active for Palette snippet / external text drops.
+	const dropAt = () => (draggingCard() ? null : rawDropAt());
+	const isCardDrop = (start: number, edge: "above" | "below" | "end") => {
+		const cd = cardDrop();
+		return Boolean(cd && cd.anchorStart === start && cd.edge === edge);
 	};
 	const [filterOpen, setFilterOpen] = createSignal(false);
 	const [filterText, setFilterText] = createSignal("");
@@ -202,13 +208,16 @@ export function BlocksView(props: { path: string; group: number }) {
 			collapsedRoot = root;
 		},
 	);
-	// Reset workbench filter when switching to another file.
+	// Reset workbench filter and any in-flight drag state when switching to another file.
 	createEffect(
 		() => props.path,
 		() => {
 			setFilterText("");
 			setFilterOpen(false);
 			setRawBannerOpen(false);
+			setDraggingCard(null);
+			setCardDrop(null);
+			setDropAt(null);
 		},
 		{ defer: true },
 	);
@@ -295,6 +304,7 @@ export function BlocksView(props: { path: string; group: number }) {
 						if (s.root && s.root.key === root.key) reconcile(root, "key")(s.root);
 						else s.root = root;
 					});
+					setTreePath(path);
 					setRead((v) => v + 1);
 					// The banner opens folded; long files open as a region outline. Once for a file, the first time it is
 					// read: set by each new view, as it was, the folds the user had opened were closed again on every way back.
@@ -864,13 +874,25 @@ export function BlocksView(props: { path: string; group: number }) {
 	};
 	const drop = (e: DragEvent, line: number) => {
 		e.preventDefault();
+		e.stopPropagation();
+		const activeCardDrop = cardDrop();
 		setDropAt(null);
+		setCardDrop(null);
 		setDraggingCard(null);
 		const model = doc()?.model;
 		if (!canChange(model)) return;
 		const cardRaw = e.dataTransfer?.getData(CARD_DRAG_MIME);
 		if (cardRaw) {
-			void dropCardPayload(cardRaw, line);
+			let parsed: DraggedCardPayload | null = null;
+			try {
+				parsed = JSON.parse(cardRaw) as DraggedCardPayload;
+			} catch {
+				return;
+			}
+			// Never apply a card drag originating from another open file (e.g. a Split Editor pane).
+			if (parsed.path && parsed.path !== props.path) return;
+			const targetLine = activeCardDrop?.targetLine ?? resolveCardDropFromEvent(e, parsed)?.targetLine;
+			void dropCardPayload(cardRaw, targetLine ?? line);
 			return;
 		}
 		const text = e.dataTransfer?.getData("text/plain");
@@ -914,7 +936,10 @@ export function BlocksView(props: { path: string; group: number }) {
 		return {
 			onDragOver: (e: DragEvent) => (e.preventDefault(), setDropAt(line())),
 			onDragLeave: (e: DragEvent) => {
-				if (!(e.currentTarget as HTMLElement | null)?.contains(e.relatedTarget as globalThis.Node | null)) setDropAt(null);
+				if (!(e.currentTarget as HTMLElement | null)?.contains(e.relatedTarget as globalThis.Node | null)) {
+					const target = line();
+					setDropAt((prev) => (prev === target ? null : prev));
+				}
 			},
 			onDrop: (e: DragEvent) => drop(e, line()),
 		};
@@ -930,16 +955,20 @@ export function BlocksView(props: { path: string; group: number }) {
 		} catch {
 			return;
 		}
+		if (payload.path && payload.path !== props.path) return;
 		const card: Span = { start: payload.start, end: payload.end };
 		if (!within(card)) return;
 		const kind = payload.kind === "region" ? "region" : "procedure";
-		if (!canRelocateSpan(tree.root, card, kind, line)) return;
-		const moved = relocateCard(model.getLinesContent(), card, line);
+		const content = model.getLinesContent();
+		const targetLine = resolveRelocateTarget(tree.root, card, kind, line, content);
+		if (targetLine === null) return;
+		const moved = relocateCard(content, card, targetLine);
 		if (!moved) return;
-		const raw = rawSpans(tree.root, { start: moved.start, end: moved.end }).map(moved.mapSpan);
-		replaceLines(moved.start, moved.end, moved.lines.join("\n"), false);
+		const autoFormat = Boolean(state.settings.formatOnSave);
+		const raw = autoFormat ? rawSpans(tree.root, { start: moved.start, end: moved.end }).map(moved.mapSpan) : [];
+		replaceLines(moved.start, moved.end, moved.lines.join("\n"), !autoFormat);
 		noteOwnEdit();
-		await formatLines(moved.start, moved.start + moved.lines.length - 1, raw);
+		if (autoFormat) await formatLines(moved.start, moved.start + moved.lines.length - 1, raw);
 		if (model.isDisposed() || doc()?.model !== model) return;
 		const focusOffset = Math.max(0, payload.focusStart - card.start);
 		const height = Math.max(0, card.end - payload.focusStart);
@@ -990,10 +1019,81 @@ export function BlocksView(props: { path: string; group: number }) {
 	const lineDropZone = (target: () => number) => ({
 		onDragOver: (e: DragEvent) => (e.preventDefault(), setDropAt(target())),
 		onDragLeave: (e: DragEvent) => {
-			if (!(e.currentTarget as HTMLElement | null)?.contains(e.relatedTarget as globalThis.Node | null)) setDropAt(null);
+			if (!(e.currentTarget as HTMLElement | null)?.contains(e.relatedTarget as globalThis.Node | null)) {
+				const at = target();
+				setDropAt((prev) => (prev === at ? null : prev));
+			}
 		},
 		onDrop: (e: DragEvent) => drop(e, target()),
 	});
+	/** Resolves a unified top/bottom seam (or end-zone) target for a dragged procedure or region card. */
+	const resolveCardDropFromEvent = (e: DragEvent, drag: DraggedCardPayload): CardDropTarget | null => {
+		const model = doc()?.model;
+		const content = model && !model.isDisposed() ? model.getLinesContent() : undefined;
+		const el = e.target as HTMLElement | null;
+		if (!el) return null;
+		const dragName = drag.name ? `Move ${drag.name}` : "Move";
+
+		if (el.closest(".b-drop-end-zone")) {
+			const eof = endLine();
+			if (!canRelocateSpan(tree.root, drag, drag.kind, eof, content)) return null;
+			return { targetLine: eof, anchorStart: eof, edge: "end", label: `${dragName} to end of file` };
+		}
+
+		if (drag.kind === "procedure") {
+			const regZone = el.closest<HTMLElement>(".wb-region-drop-zone");
+			if (regZone) {
+				const targetLine = Number(regZone.dataset.laneEndLine);
+				const regName = regZone.dataset.laneName || "region";
+				const isEmpty = regZone.dataset.laneEmpty === "true";
+				if (Number.isFinite(targetLine) && canRelocateSpan(tree.root, drag, "procedure", targetLine, content)) {
+					return {
+						targetLine,
+						anchorStart: targetLine,
+						edge: "end",
+						label: isEmpty ? `${dragName} into ${regName}` : `${dragName} to end of ${regName}`,
+					};
+				}
+				return null;
+			}
+		}
+
+		const selector =
+			drag.kind === "region"
+				? '[data-card-kind="region"], [data-card-kind="entry"], [data-card-kind="class"], [data-card-kind="banner"]'
+				: '[data-card-kind="procedure"], [data-card-kind="item"], [data-card-kind="nested-region"], [data-card-kind="entry"], [data-card-kind="class"], [data-card-kind="banner"], [data-card-kind="region"]';
+		const cardEl = el.closest<HTMLElement>(selector);
+		if (!cardEl) return null;
+		const start = Number(cardEl.dataset.cardStart);
+		const end = Number(cardEl.dataset.cardEnd);
+		if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+		const rect = cardEl.getBoundingClientRect();
+		const preferBelow = e.clientY > 0 ? e.clientY > rect.top + rect.height / 2 : false;
+		const placed = chooseCardPlacement(tree.root, drag, drag.kind, { start, end }, preferBelow, content);
+		if (!placed) return null;
+		const targetName = cardEl.dataset.cardLabel || cardEl.dataset.cardKind || "block";
+		return {
+			targetLine: placed.targetLine,
+			anchorStart: start,
+			edge: placed.edge,
+			label: `${dragName} ${placed.edge} ${targetName}`,
+		};
+	};
+	const updateCardDrop = (e: DragEvent) => {
+		const drag = draggingCard();
+		if (!drag) return;
+		// Only show a drop seam where a child dropZone/lineDropZone called preventDefault() and will receive the drop.
+		if (!e.defaultPrevented) {
+			setCardDrop(null);
+			return;
+		}
+		const next = resolveCardDropFromEvent(e, drag);
+		setCardDrop((prev) =>
+			prev && next && prev.targetLine === next.targetLine && prev.anchorStart === next.anchorStart && prev.edge === next.edge && prev.label === next.label
+				? prev
+				: next,
+		);
+	};
 	const addNewProcedure = () => {
 		const tpl = TEMPLATES.find((t) => t.id === "procedure");
 		if (!tpl) return;
@@ -1315,17 +1415,18 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (key === "Delete") return done(), void remove(node);
 	};
 	let scroller: HTMLDivElement | undefined;
-	let restoredScroll = false;
-	// Restore saved scroll position when returning to Blocks mode (e.g. via Mouse Back / Alt+Left).
+	let restoredScrollForPath: string | null = null;
+	// Restore saved scroll position when returning to Blocks mode (e.g. via Mouse Back / Alt+Left)
+	// or switching between SSL tabs while staying in Blocks mode.
 	createEffect(
-		() => ({ ready: Boolean(tree.root), path: props.path }),
+		() => ({ ready: treePath() === props.path && Boolean(tree.root), path: props.path }),
 		({ ready, path }) => {
-			if (!ready || restoredScroll) return;
-			restoredScroll = true;
-			const savedTop = scrollTopByPath.get(path);
+			if (!ready || restoredScrollForPath === path) return;
+			restoredScrollForPath = path;
+			const savedTop = scrollTopByPath.get(path) ?? 0;
 			queueMicrotask(() => {
-				if (!scroller) return;
-				if (savedTop !== undefined) scroller.scrollTop = savedTop;
+				if (!scroller || restoredScrollForPath !== path) return;
+				scroller.scrollTop = savedTop;
 				scroller.querySelector(".selected")?.scrollIntoView({ block: "nearest" });
 			});
 		},
@@ -1660,6 +1761,16 @@ export function BlocksView(props: { path: string; group: number }) {
 		);
 	}
 
+	/** Vivid, zero-layout-shift insertion line + badge floating cleanly on a seam (or inline in end zones). */
+	const DropSlot = (p: { label: string; position?: "top" | "bottom" | "inline" }) => (
+		<div class={["wb-drop-slot", { "is-bottom": p.position === "bottom", "is-inline": p.position === "inline" }]} aria-hidden="true">
+			<span class="wb-drop-dot" />
+			<span class="wb-drop-line" />
+			<span class="wb-drop-badge">{p.label}</span>
+			<span class="wb-drop-line" />
+		</div>
+	);
+
 	// A procedure is drawn with its doc block, and the annotation between them, as one card.
 	const Children = (props: { node: Node }) => (
 		<For each={procedureGroups(props.node.children)} keyed={(g) => (g.find((c) => c.kind === "procedure") ?? g[0]!).key}>
@@ -1667,6 +1778,9 @@ export function BlocksView(props: { path: string; group: number }) {
 				<Show when={group().length > 1} fallback={<Block node={group()[0]!} />}>
 					<div class={["b-proc-group", { drop: dropAt() === group()[0]!.start }]}>
 						<For each={group()}>{(child) => <Block node={child} />}</For>
+						<Show when={dropAt() === group()[0]!.start}>
+							<DropSlot label={`Drop above ${group().find((c) => c.kind === "procedure")?.name || "procedure"}`} />
+						</Show>
 					</div>
 				</Show>
 			)}
@@ -1695,42 +1809,53 @@ export function BlocksView(props: { path: string; group: number }) {
 		const size = () => `${bannerSpan().end - bannerSpan().start + 1} lines`;
 		const latestDate = () => banner().modifications.at(-1)?.date ?? banner().date;
 		return (
-			<section class={["wb-card wb-banner", { selected: selectedKey() === p.node.key }]}>
-				<div class={["block-head", { drop: dropAt() === p.node.start }]} {...dropZone(() => p.node)} onClick={() => select(bannerSpan())} onDblClick={() => toggle(p.node)}>
-					<button type="button" class="twisty" tabindex={-1} aria-label={isCollapsed(p.node) ? "Unfold" : "Fold"} aria-expanded={!isCollapsed(p.node) ? "true" : "false"} onClick={(e) => (e.stopPropagation(), toggle(p.node))}>
-						<Icon name={isCollapsed(p.node) ? "chevron-right" : "chevron-down"} />
-					</button>
-					<span class="block-label wb-banner-title">
-						<Icon name="book" class="wb-title-icon" />
-						<strong>{banner().title || "File header"}</strong>
-					</span>
-					<For each={bannerTickets()}>
-						{(td) => (
-							<button
-								type="button"
-								class="block-badge block-ticket-pill"
-								title={`${td.ticket}${td.title ? `: ${td.title}` : ""}${td.status ? ` (${td.status})` : ""} — click to open ticket`}
-								onClick={(e) => {
-									e.stopPropagation();
-									leaveBlocksForNav(p.node.start);
-									void openFile(td.path);
-								}}
-							>
-								<Icon name="tag" />
-								<span>{td.ticket}</span>
-							</button>
-						)}
-					</For>
-					<Show when={banner().modifications.length > 0}>
-						<span class="wb-chip subtle" title="Modification entries in the file banner">
-							{banner().modifications.length} {banner().modifications.length === 1 ? "change" : "changes"}
-							{latestDate() ? ` · ${latestDate()}` : ""}
+			<div
+				class="wb-drop-host"
+				data-card-kind="banner"
+				data-card-start={bannerSpan().start}
+				data-card-end={bannerSpan().end}
+				data-card-label={banner().title || "File header"}
+			>
+				<Show when={dropAt() === p.node.start}>
+					<DropSlot label={`Drop above ${banner().title || "File header"}`} />
+				</Show>
+				<section class={["wb-card wb-banner", { selected: selectedKey() === p.node.key, drop: dropAt() === p.node.start, "drop-below": isCardDrop(bannerSpan().start, "below") }]}>
+					<div class="wb-card-drop-surface" {...dropZone(() => p.node)}>
+					<div class={["block-head", { drop: dropAt() === p.node.start }]} onClick={() => select(bannerSpan())} onDblClick={() => toggle(p.node)}>
+						<button type="button" class="twisty" tabindex={-1} aria-label={isCollapsed(p.node) ? "Unfold" : "Fold"} aria-expanded={!isCollapsed(p.node) ? "true" : "false"} onClick={(e) => (e.stopPropagation(), toggle(p.node))}>
+							<Icon name={isCollapsed(p.node) ? "chevron-right" : "chevron-down"} />
+						</button>
+						<span class="block-label wb-banner-title">
+							<Icon name="book" class="wb-title-icon" />
+							<strong>{banner().title || "File header"}</strong>
 						</span>
-					</Show>
-					<span class="block-head-spacer" aria-hidden="true" />
-					<span class="meta">{size()}</span>
-					<Tools node={p.node} />
-				</div>
+						<For each={bannerTickets()}>
+							{(td) => (
+								<button
+									type="button"
+									class="block-badge block-ticket-pill"
+									title={`${td.ticket}${td.title ? `: ${td.title}` : ""}${td.status ? ` (${td.status})` : ""} — click to open ticket`}
+									onClick={(e) => {
+										e.stopPropagation();
+										leaveBlocksForNav(p.node.start);
+										void openFile(td.path);
+									}}
+								>
+									<Icon name="tag" />
+									<span>{td.ticket}</span>
+								</button>
+							)}
+						</For>
+						<Show when={banner().modifications.length > 0}>
+							<span class="wb-chip subtle" title="Modification entries in the file banner">
+								{banner().modifications.length} {banner().modifications.length === 1 ? "change" : "changes"}
+								{latestDate() ? ` · ${latestDate()}` : ""}
+							</span>
+						</Show>
+						<span class="block-head-spacer" aria-hidden="true" />
+						<span class="meta">{size()}</span>
+						<Tools node={p.node} />
+					</div>
 				<Show when={banner().description}>
 					<p class="wb-prose wb-banner-desc">
 						<TicketLinkedText text={banner().description} />
@@ -1790,7 +1915,12 @@ export function BlocksView(props: { path: string; group: number }) {
 						</Show>
 					</div>
 				</Show>
-			</section>
+				</div>
+				</section>
+				<Show when={isCardDrop(bannerSpan().start, "below")}>
+					<DropSlot position="bottom" label={cardDrop()!.label} />
+				</Show>
+			</div>
 		);
 	}
 
@@ -1804,32 +1934,43 @@ export function BlocksView(props: { path: string; group: number }) {
 		const codeKey = () => `class:${p.node.start}`;
 		const open = () => isCodeOpen(codeKey());
 		return (
-			<section class={["wb-card wb-class", { selected: selectedKey() === p.node.key }]}>
-				<div class={["block-head", { drop: dropAt() === p.node.start }]} {...dropZone(() => p.node)} onClick={() => select(p.node)} onDblClick={() => toggleCodeOpen(codeKey())}>
-					<Icon name="symbol-class" class="wb-class-icon" />
-					<span class="block-label">
-						<strong>{info().name}</strong>
-					</span>
-					<Show when={info().inherits}>
-						<button
-							type="button"
-							class="block-badge"
-							title={inheritCall()?.targetPath ? `Inherits ${info().inherits} — click to open base class` : `Inherits ${info().inherits}`}
-							onClick={(e) => {
-								e.stopPropagation();
-								const target = inheritCall();
-								if (target) openCallTarget(target);
-								else select(p.node, true);
-							}}
-						>
-							<span>inherits {info().inherits}</span>
-						</button>
-					</Show>
-					<GovernanceBadges node={p.node} />
-					<span class="block-head-spacer" aria-hidden="true" />
-					<span class="meta">line {p.node.start}</span>
-					<Tools node={p.node} />
-				</div>
+			<div
+				class="wb-drop-host"
+				data-card-kind="class"
+				data-card-start={p.node.start}
+				data-card-end={p.node.end}
+				data-card-label={info().name || "Class"}
+			>
+				<Show when={isCardDrop(p.node.start, "above") || dropAt() === p.node.start}>
+					<DropSlot label={cardDrop()?.label ?? `Drop above ${info().name || "Class"}`} />
+				</Show>
+				<section class={["wb-card wb-class", { selected: selectedKey() === p.node.key, drop: isCardDrop(p.node.start, "above") || dropAt() === p.node.start, "drop-below": isCardDrop(p.node.start, "below") }]}>
+					<div class="wb-card-drop-surface" {...dropZone(() => p.node)}>
+					<div class={["block-head", { drop: dropAt() === p.node.start }]} onClick={() => select(p.node)} onDblClick={() => toggleCodeOpen(codeKey())}>
+						<Icon name="symbol-class" class="wb-class-icon" />
+						<span class="block-label">
+							<strong>{info().name}</strong>
+						</span>
+						<Show when={info().inherits}>
+							<button
+								type="button"
+								class="block-badge"
+								title={inheritCall()?.targetPath ? `Inherits ${info().inherits} — click to open base class` : `Inherits ${info().inherits}`}
+								onClick={(e) => {
+									e.stopPropagation();
+									const target = inheritCall();
+									if (target) openCallTarget(target);
+									else select(p.node, true);
+								}}
+							>
+								<span>inherits {info().inherits}</span>
+							</button>
+						</Show>
+						<GovernanceBadges node={p.node} />
+						<span class="block-head-spacer" aria-hidden="true" />
+						<span class="meta">line {p.node.start}</span>
+						<Tools node={p.node} />
+					</div>
 				<Show when={info().fields.length > 0}>
 					<div class="wb-card-meta">
 						<div class="wb-meta-row">
@@ -1857,6 +1998,7 @@ export function BlocksView(props: { path: string; group: number }) {
 						<span>Edit in Text</span>
 					</button>
 				</div>
+				</div>
 				<Show when={open()}>
 					<div class="wb-code-frame">
 						<div class="wb-code-row is-control" onClick={() => select(p.node)}>
@@ -1870,7 +2012,11 @@ export function BlocksView(props: { path: string; group: number }) {
 						<For each={p.node.children}>{(child) => <CodeNode node={child} baseIndent="" />}</For>
 					</div>
 				</Show>
-			</section>
+				</section>
+				<Show when={isCardDrop(p.node.start, "below")}>
+					<DropSlot position="bottom" label={cardDrop()!.label} />
+				</Show>
+			</div>
 		);
 	}
 
@@ -1921,211 +2067,149 @@ export function BlocksView(props: { path: string; group: number }) {
 				{(s) => (
 					<Switch>
 						<Match when={s().kind === "includes"}>
-							<div class={["wb-includes-bar", { selected: p.nodes.some((n) => selectedKey() === n.key), drop: dropAt() === span().start }]} {...lineDropZone(() => span().start)} onClick={() => select(anchorNode())}>
-								<span class="wb-meta-label">Includes</span>
-								<div class="wb-chips">
-									<For each={s().includes}>
-										{(inc) => (
-											<button
-												type="button"
-												class="wb-call-chip kind-external"
-												title={`Included script: ${inc} — click to open`}
-												onClick={(e) => (e.stopPropagation(), openInclude(inc))}
-											>
-												<Icon name="go-to-file" />
-												<span>{inc}</span>
-											</button>
-										)}
-									</For>
+							<div
+								class="wb-drop-host"
+								data-card-kind="entry"
+								data-card-start={span().start}
+								data-card-end={span().end}
+								data-card-label="Includes"
+							>
+								<Show when={isCardDrop(span().start, "above") || dropAt() === span().start}>
+									<DropSlot label={cardDrop()?.label ?? "Drop above Includes"} />
+								</Show>
+								<div class="wb-card-drop-surface" {...lineDropZone(() => span().start)}>
+									<div
+										class={[
+											"wb-includes-bar",
+											{
+												selected: p.nodes.some((n) => selectedKey() === n.key),
+												drop: isCardDrop(span().start, "above") || dropAt() === span().start,
+												"drop-below": isCardDrop(span().start, "below"),
+											},
+										]}
+										onClick={() => select(anchorNode())}
+									>
+										<span class="wb-meta-label">Includes</span>
+										<div class="wb-chips">
+											<For each={s().includes}>
+												{(inc) => (
+													<button
+														type="button"
+														class="wb-call-chip kind-external"
+														title={`Included script: ${inc} — click to open`}
+														onClick={(e) => (e.stopPropagation(), openInclude(inc))}
+													>
+														<Icon name="go-to-file" />
+														<span>{inc}</span>
+													</button>
+												)}
+											</For>
+										</div>
+										<button type="button" class="wb-foot-btn quiet" onClick={(e) => (e.stopPropagation(), select(span(), true, span().start))}>
+											<Icon name="go-to-file" />
+											<span>Edit in Text</span>
+										</button>
+									</div>
 								</div>
-								<button type="button" class="wb-foot-btn quiet" onClick={(e) => (e.stopPropagation(), select(span(), true, span().start))}>
-									<Icon name="go-to-file" />
-									<span>Edit in Text</span>
-								</button>
+								<Show when={isCardDrop(span().start, "below")}>
+									<DropSlot position="bottom" label={cardDrop()!.label} />
+								</Show>
 							</div>
 						</Match>
 						<Match when={s().kind === "comments"}>
-							<div class={["wb-code-frame wb-standalone-code", { drop: dropAt() === span().start }]} {...lineDropZone(() => span().start)}>
-								<For each={p.nodes}>{(child) => <CodeNode node={child} baseIndent={baseIndent()} />}</For>
+							<div
+								class="wb-drop-host"
+								data-card-kind="entry"
+								data-card-start={span().start}
+								data-card-end={span().end}
+								data-card-label="comment"
+							>
+								<Show when={isCardDrop(span().start, "above")}>
+									<DropSlot label={cardDrop()!.label} />
+								</Show>
+								<div class={["wb-code-frame wb-standalone-code", { drop: isCardDrop(span().start, "above") || dropAt() === span().start, "drop-below": isCardDrop(span().start, "below") }]}>
+									<For each={p.nodes}>{(child) => <CodeNode node={child} baseIndent={baseIndent()} />}</For>
+								</div>
+								<Show when={isCardDrop(span().start, "below")}>
+									<DropSlot position="bottom" label={cardDrop()!.label} />
+								</Show>
 							</div>
 						</Match>
 						<Match when={p.afterStructure}>
 							{/* Top-level executable code interleaved after a procedure or region: open by default so it stays unmistakable in source order. */}
-							<section class={["wb-card wb-main-cont", { selected: p.nodes.some((n) => selectedKey() === n.key) }]}>
-								<div
-									class={["block-head", { drop: dropAt() === span().start }]}
-									{...lineDropZone(() => span().start)}
-									onClick={() => select(anchorNode())}
-									onDblClick={() => toggleEntryCodeOpen(entryKey(), true)}
+							<div
+								class="wb-drop-host"
+								data-card-kind="entry"
+								data-card-start={span().start}
+								data-card-end={span().end}
+								data-card-label={p.hasPriorMain ? `${scriptName()} · main (continued)` : `${scriptName()} · top-level code`}
+							>
+								<Show when={isCardDrop(span().start, "above") || dropAt() === span().start}>
+									<DropSlot label={cardDrop()?.label ?? `Drop above ${p.hasPriorMain ? `${scriptName()} · main (continued)` : `${scriptName()} · top-level code`}`} />
+								</Show>
+								<section
+									class={[
+										"wb-card wb-main-cont",
+										{
+											selected: p.nodes.some((n) => selectedKey() === n.key),
+											drop: isCardDrop(span().start, "above") || dropAt() === span().start,
+											"drop-below": isCardDrop(span().start, "below"),
+										},
+									]}
 								>
-									<button
-										type="button"
-										class="twisty"
-										tabindex={-1}
-										aria-label={open() ? "Hide top-level code" : "Show top-level code"}
-										aria-expanded={open() ? "true" : "false"}
-										onClick={(e) => (e.stopPropagation(), toggleEntryCodeOpen(entryKey(), true))}
-									>
-										<Icon name={open() ? "chevron-down" : "chevron-right"} />
-									</button>
-									<span class="block-label wb-cont-label" title="Top-level script code continuing outside procedures and regions">
-										<Icon name="code" class="wb-cont-icon" />
-										<span>{p.hasPriorMain ? `${scriptName()} · main (continued)` : `${scriptName()} · top-level code`}</span>
-									</span>
-									<Show when={diag().errors > 0}>
+									<div class="wb-card-drop-surface" {...lineDropZone(() => span().start)}>
+										<div
+											class={["block-head", { drop: dropAt() === span().start }]}
+											onClick={() => select(anchorNode())}
+											onDblClick={() => toggleEntryCodeOpen(entryKey(), true)}
+										>
 										<button
 											type="button"
-											class="block-badge err"
-											title={`${diag().errors} ${diag().errors === 1 ? "error" : "errors"}`}
-											onClick={(e) => (e.stopPropagation(), select({ start: diag().firstLine || span().start, end: diag().firstLine || span().start }, true, span().start))}
+											class="twisty"
+											tabindex={-1}
+											aria-label={open() ? "Hide top-level code" : "Show top-level code"}
+											aria-expanded={open() ? "true" : "false"}
+											onClick={(e) => (e.stopPropagation(), toggleEntryCodeOpen(entryKey(), true))}
 										>
-											<Icon name="error" />
-											<span>{diag().errors}</span>
+											<Icon name={open() ? "chevron-down" : "chevron-right"} />
 										</button>
-									</Show>
-									<Show when={diag().warnings > 0}>
-										<button
-											type="button"
-											class="block-badge warn"
-											title={`${diag().warnings} ${diag().warnings === 1 ? "warning" : "warnings"}`}
-											onClick={(e) => (e.stopPropagation(), select({ start: diag().firstLine || span().start, end: diag().firstLine || span().start }, true, span().start))}
-										>
-											<Icon name="warning" />
-											<span>{diag().warnings}</span>
-										</button>
-									</Show>
-									<span class="block-head-spacer" aria-hidden="true" />
-									<span class="meta">
-										L{span().start} · {lineCount()} {lineCount() === 1 ? "line" : "lines"}
-									</span>
-									<button type="button" class="wb-foot-btn quiet" onClick={(e) => (e.stopPropagation(), select(span(), true, span().start))}>
-										<Icon name="go-to-file" />
-										<span>Edit in Text</span>
-									</button>
-								</div>
-								<Show when={calls().length > 0}>
-									<div class="wb-card-meta">
-										<div class="wb-meta-row">
-											<span class="wb-meta-label">Calls</span>
-											<div class="wb-chips">
-												<For each={calls()}>
-													{(call) => (
-														<button
-															type="button"
-															class={["wb-call-chip", `kind-${call.kind}`]}
-															title={
-																call.kind === "unresolved"
-																	? `${call.relation}: ${call.label} — click to view call site`
-																	: `${call.relation}: ${call.label}${call.kind === "local" ? " — jump to card" : " — open target"}`
-															}
-															onClick={(e) => (e.stopPropagation(), openCallTarget(call, span().start))}
-														>
-															<Icon name={callIconFor(call)} />
-															<span>{call.label}</span>
-														</button>
-													)}
-												</For>
-											</div>
-										</div>
-									</div>
-								</Show>
-								<Show when={open()}>
-									<div class="wb-code-frame">
-										<For each={p.nodes}>{(child) => <CodeNode node={child} baseIndent={baseIndent()} />}</For>
-									</div>
-								</Show>
-							</section>
-						</Match>
-						<Match when={true}>
-							<section class={["wb-card wb-proc wb-main-body", { selected: p.nodes.some((n) => selectedKey() === n.key) }]}>
-								<div class={["block-head", { drop: dropAt() === span().start }]} {...lineDropZone(() => span().start)} onClick={() => select(anchorNode())} onDblClick={() => toggleEntryCodeOpen(entryKey(), defaultOpen())}>
-									<button
-										type="button"
-										class="twisty"
-										tabindex={-1}
-										aria-label={open() ? "Hide main body code" : "Show main body code"}
-										aria-expanded={open() ? "true" : "false"}
-										onClick={(e) => (e.stopPropagation(), toggleEntryCodeOpen(entryKey(), defaultOpen()))}
-									>
-										<Icon name={open() ? "chevron-down" : "chevron-right"} />
-									</button>
-									<span class="block-label">
-										<Icon name="symbol-method" class="proc-icon" /> <strong>{scriptName()}</strong>
-										<span class="params">({s().params.join(", ")})</span>
-									</span>
-									<span class="wb-vis-pill wb-main-pill" title="Top-level script body — executed when this script is called directly">
-										<span>main</span>
-									</span>
-									<Show when={diag().errors > 0}>
-										<button
-											type="button"
-											class="block-badge err"
-											title={`${diag().errors} ${diag().errors === 1 ? "error" : "errors"}`}
-											onClick={(e) => (e.stopPropagation(), select({ start: diag().firstLine || span().start, end: diag().firstLine || span().start }, true))}
-										>
-											<Icon name="error" />
-											<span>{diag().errors}</span>
-										</button>
-									</Show>
-									<Show when={diag().warnings > 0}>
-										<button
-											type="button"
-											class="block-badge warn"
-											title={`${diag().warnings} ${diag().warnings === 1 ? "warning" : "warnings"}`}
-											onClick={(e) => (e.stopPropagation(), select({ start: diag().firstLine || span().start, end: diag().firstLine || span().start }, true))}
-										>
-											<Icon name="warning" />
-											<span>{diag().warnings}</span>
-										</button>
-									</Show>
-									<span class="block-head-spacer" aria-hidden="true" />
-									<span class="meta">
-										L{span().start} · {lineCount()} {lineCount() === 1 ? "line" : "lines"}
-									</span>
-								</div>
-								<Show when={s().params.length > 0 || s().includes.length > 0 || calls().length > 0 || callers().length > 0}>
-									<div class="wb-card-meta">
-										<Show when={s().params.length > 0}>
-											<div class="wb-meta-row">
-												<span class="wb-meta-label">Params</span>
-												<div class="wb-chips">
-													<For each={s().params}>
-														{(param) => {
-															const def = () => s().defaults[param.toLowerCase()];
-															return (
-																<span class="wb-chip code" title={def() ? `${param} (default: ${def()})` : param}>
-																	<span>{param}</span>
-																	<Show when={def()}>
-																		{(d) => <span class="wb-param-def">= {d()}</span>}
-																	</Show>
-																</span>
-															);
-														}}
-													</For>
-												</div>
-											</div>
+										<span class="block-label wb-cont-label" title="Top-level script code continuing outside procedures and regions">
+											<Icon name="code" class="wb-cont-icon" />
+											<span>{p.hasPriorMain ? `${scriptName()} · main (continued)` : `${scriptName()} · top-level code`}</span>
+										</span>
+										<Show when={diag().errors > 0}>
+											<button
+												type="button"
+												class="block-badge err"
+												title={`${diag().errors} ${diag().errors === 1 ? "error" : "errors"}`}
+												onClick={(e) => (e.stopPropagation(), select({ start: diag().firstLine || span().start, end: diag().firstLine || span().start }, true, span().start))}
+											>
+												<Icon name="error" />
+												<span>{diag().errors}</span>
+											</button>
 										</Show>
-										<Show when={s().includes.length > 0}>
-											<div class="wb-meta-row">
-												<span class="wb-meta-label">Includes</span>
-												<div class="wb-chips">
-													<For each={s().includes}>
-														{(inc) => (
-															<button
-																type="button"
-																class="wb-call-chip kind-external"
-																title={`Included script: ${inc} — click to open`}
-																onClick={(e) => (e.stopPropagation(), openInclude(inc))}
-															>
-																<Icon name="go-to-file" />
-																<span>{inc}</span>
-															</button>
-														)}
-													</For>
-												</div>
-											</div>
+										<Show when={diag().warnings > 0}>
+											<button
+												type="button"
+												class="block-badge warn"
+												title={`${diag().warnings} ${diag().warnings === 1 ? "warning" : "warnings"}`}
+												onClick={(e) => (e.stopPropagation(), select({ start: diag().firstLine || span().start, end: diag().firstLine || span().start }, true, span().start))}
+											>
+												<Icon name="warning" />
+												<span>{diag().warnings}</span>
+											</button>
 										</Show>
-										<Show when={calls().length > 0 || callers().length > 0}>
+										<span class="block-head-spacer" aria-hidden="true" />
+										<span class="meta">
+											L{span().start} · {lineCount()} {lineCount() === 1 ? "line" : "lines"}
+										</span>
+										<button type="button" class="wb-foot-btn quiet" onClick={(e) => (e.stopPropagation(), select(span(), true, span().start))}>
+											<Icon name="go-to-file" />
+											<span>Edit in Text</span>
+										</button>
+									</div>
+									<Show when={calls().length > 0}>
+										<div class="wb-card-meta">
 											<div class="wb-meta-row">
 												<span class="wb-meta-label">Calls</span>
 												<div class="wb-chips">
@@ -2146,40 +2230,191 @@ export function BlocksView(props: { path: string; group: number }) {
 															</button>
 														)}
 													</For>
-													<Show when={callers().length > 0}>
-														<button
-															type="button"
-															class="wb-caller-chip"
-															title={`Called by: ${callers().map((c) => c.name).join(", ")}`}
-															onClick={(e) => (e.stopPropagation(), openCallersPicker(scriptName(), callers(), span().start))}
-														>
-															<Icon name="call-incoming" />
-															<span>
-																{callers().length} {callers().length === 1 ? "caller" : "callers"}
-															</span>
-														</button>
-													</Show>
 												</div>
 											</div>
+										</div>
+									</Show>
+									</div>
+									<Show when={open()}>
+										<div class="wb-code-frame">
+											<For each={p.nodes}>{(child) => <CodeNode node={child} baseIndent={baseIndent()} />}</For>
+										</div>
+									</Show>
+								</section>
+								<Show when={isCardDrop(span().start, "below")}>
+									<DropSlot position="bottom" label={cardDrop()!.label} />
+								</Show>
+							</div>
+						</Match>
+						<Match when={true}>
+							<div
+								class="wb-drop-host"
+								data-card-kind="entry"
+								data-card-start={span().start}
+								data-card-end={span().end}
+								data-card-label={`${scriptName()} (main)`}
+							>
+								<Show when={isCardDrop(span().start, "above") || dropAt() === span().start}>
+									<DropSlot label={cardDrop()?.label ?? `Drop above ${scriptName()} (main)`} />
+								</Show>
+								<section
+									class={[
+										"wb-card wb-proc wb-main-body",
+										{
+											selected: p.nodes.some((n) => selectedKey() === n.key),
+											drop: isCardDrop(span().start, "above") || dropAt() === span().start,
+											"drop-below": isCardDrop(span().start, "below"),
+										},
+									]}
+								>
+									<div class="wb-card-drop-surface" {...lineDropZone(() => span().start)}>
+										<div class={["block-head", { drop: dropAt() === span().start }]} onClick={() => select(anchorNode())} onDblClick={() => toggleEntryCodeOpen(entryKey(), defaultOpen())}>
+										<button
+											type="button"
+											class="twisty"
+											tabindex={-1}
+											aria-label={open() ? "Hide main body code" : "Show main body code"}
+											aria-expanded={open() ? "true" : "false"}
+											onClick={(e) => (e.stopPropagation(), toggleEntryCodeOpen(entryKey(), defaultOpen()))}
+										>
+											<Icon name={open() ? "chevron-down" : "chevron-right"} />
+										</button>
+										<span class="block-label">
+											<Icon name="symbol-method" class="proc-icon" /> <strong>{scriptName()}</strong>
+											<span class="params">({s().params.join(", ")})</span>
+										</span>
+										<span class="wb-vis-pill wb-main-pill" title="Top-level script body — executed when this script is called directly">
+											<span>main</span>
+										</span>
+										<Show when={diag().errors > 0}>
+											<button
+												type="button"
+												class="block-badge err"
+												title={`${diag().errors} ${diag().errors === 1 ? "error" : "errors"}`}
+												onClick={(e) => (e.stopPropagation(), select({ start: diag().firstLine || span().start, end: diag().firstLine || span().start }, true))}
+											>
+												<Icon name="error" />
+												<span>{diag().errors}</span>
+											</button>
 										</Show>
+										<Show when={diag().warnings > 0}>
+											<button
+												type="button"
+												class="block-badge warn"
+												title={`${diag().warnings} ${diag().warnings === 1 ? "warning" : "warnings"}`}
+												onClick={(e) => (e.stopPropagation(), select({ start: diag().firstLine || span().start, end: diag().firstLine || span().start }, true))}
+											>
+												<Icon name="warning" />
+												<span>{diag().warnings}</span>
+											</button>
+										</Show>
+										<span class="block-head-spacer" aria-hidden="true" />
+										<span class="meta">
+											L{span().start} · {lineCount()} {lineCount() === 1 ? "line" : "lines"}
+										</span>
 									</div>
-								</Show>
-								<div class="wb-card-foot">
-									<button type="button" class="wb-foot-btn" onClick={() => toggleEntryCodeOpen(entryKey(), defaultOpen())}>
-										<Icon name={open() ? "chevron-up" : "code"} />
-										<span>{open() ? "Hide code" : `Show code (${lineCount()} lines)`}</span>
-									</button>
-									<button type="button" class="wb-foot-btn quiet" onClick={() => select(span(), true, span().start)}>
-										<Icon name="go-to-file" />
-										<span>Edit in Text</span>
-									</button>
-								</div>
-								<Show when={open()}>
-									<div class="wb-code-frame">
-										<For each={p.nodes}>{(child) => <CodeNode node={child} baseIndent={baseIndent()} />}</For>
+									<Show when={s().params.length > 0 || s().includes.length > 0 || calls().length > 0 || callers().length > 0}>
+										<div class="wb-card-meta">
+											<Show when={s().params.length > 0}>
+												<div class="wb-meta-row">
+													<span class="wb-meta-label">Params</span>
+													<div class="wb-chips">
+														<For each={s().params}>
+															{(param) => {
+																const def = () => s().defaults[param.toLowerCase()];
+																return (
+																	<span class="wb-chip code" title={def() ? `${param} (default: ${def()})` : param}>
+																		<span>{param}</span>
+																		<Show when={def()}>
+																			{(d) => <span class="wb-param-def">= {d()}</span>}
+																		</Show>
+																	</span>
+																);
+															}}
+														</For>
+													</div>
+												</div>
+											</Show>
+											<Show when={s().includes.length > 0}>
+												<div class="wb-meta-row">
+													<span class="wb-meta-label">Includes</span>
+													<div class="wb-chips">
+														<For each={s().includes}>
+															{(inc) => (
+																<button
+																	type="button"
+																	class="wb-call-chip kind-external"
+																	title={`Included script: ${inc} — click to open`}
+																	onClick={(e) => (e.stopPropagation(), openInclude(inc))}
+																>
+																	<Icon name="go-to-file" />
+																	<span>{inc}</span>
+																</button>
+															)}
+														</For>
+													</div>
+												</div>
+											</Show>
+											<Show when={calls().length > 0 || callers().length > 0}>
+												<div class="wb-meta-row">
+													<span class="wb-meta-label">Calls</span>
+													<div class="wb-chips">
+														<For each={calls()}>
+															{(call) => (
+																<button
+																	type="button"
+																	class={["wb-call-chip", `kind-${call.kind}`]}
+																	title={
+																		call.kind === "unresolved"
+																			? `${call.relation}: ${call.label} — click to view call site`
+																			: `${call.relation}: ${call.label}${call.kind === "local" ? " — jump to card" : " — open target"}`
+																	}
+																	onClick={(e) => (e.stopPropagation(), openCallTarget(call, span().start))}
+																>
+																	<Icon name={callIconFor(call)} />
+																	<span>{call.label}</span>
+																</button>
+															)}
+														</For>
+														<Show when={callers().length > 0}>
+															<button
+																type="button"
+																class="wb-caller-chip"
+																title={`Called by: ${callers().map((c) => c.name).join(", ")}`}
+																onClick={(e) => (e.stopPropagation(), openCallersPicker(scriptName(), callers(), span().start))}
+															>
+																<Icon name="call-incoming" />
+																<span>
+																	{callers().length} {callers().length === 1 ? "caller" : "callers"}
+																</span>
+															</button>
+														</Show>
+													</div>
+												</div>
+											</Show>
+										</div>
+									</Show>
+									<div class="wb-card-foot">
+										<button type="button" class="wb-foot-btn" onClick={() => toggleEntryCodeOpen(entryKey(), defaultOpen())}>
+											<Icon name={open() ? "chevron-up" : "code"} />
+											<span>{open() ? "Hide code" : `Show code (${lineCount()} lines)`}</span>
+										</button>
+										<button type="button" class="wb-foot-btn quiet" onClick={() => select(span(), true, span().start)}>
+											<Icon name="go-to-file" />
+											<span>Edit in Text</span>
+										</button>
 									</div>
+									</div>
+									<Show when={open()}>
+										<div class="wb-code-frame">
+											<For each={p.nodes}>{(child) => <CodeNode node={child} baseIndent={baseIndent()} />}</For>
+										</div>
+									</Show>
+								</section>
+								<Show when={isCardDrop(span().start, "below")}>
+									<DropSlot position="bottom" label={cardDrop()!.label} />
 								</Show>
-							</section>
+							</div>
 						</Match>
 					</Switch>
 				)}
@@ -2226,17 +2461,27 @@ export function BlocksView(props: { path: string; group: number }) {
 			return baseIndentOf(model.getLinesContent(), { start: p.node.start + 1, end: lastBody.end });
 		};
 		const onCardDragStart = (e: DragEvent) => {
+			if ((e.target as HTMLElement | null)?.closest("button, input, textarea, a")) {
+				e.preventDefault();
+				return;
+			}
 			const { card } = cardMeta();
-			const payload: DraggedCardPayload = { kind: "procedure", start: card.start, end: card.end, focusStart: p.node.start, name: p.node.name };
+			const payload: DraggedCardPayload = { path: props.path, kind: "procedure", start: card.start, end: card.end, focusStart: p.node.start, name: p.node.name };
 			e.dataTransfer?.setData(CARD_DRAG_MIME, JSON.stringify(payload));
 			if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+			setCardDrop(null);
+			setDropAt(null);
 			setDraggingCard(payload);
 		};
 		const onCardDragEnd = () => {
 			setDraggingCard(null);
+			setCardDrop(null);
 			setDropAt(null);
 		};
 		const isDraggingThis = () => draggingCard()?.kind === "procedure" && draggingCard()?.focusStart === p.node.start;
+		const isStandaloneDrop = () => cardMeta().group.length === 1 && dropAt() === p.node.start;
+		const isDropAbove = () => isCardDrop(cardMeta().card.start, "above") || isStandaloneDrop();
+		const isDropBelow = () => isCardDrop(cardMeta().card.start, "below");
 		const hasSummaryContent = () =>
 			Boolean(
 				docInfo()?.description ||
@@ -2247,22 +2492,41 @@ export function BlocksView(props: { path: string; group: number }) {
 			);
 		return (
 			<Show when={procMatchesFilter(p.node)}>
-				<section
-					class={["wb-card wb-proc", { selected: selectedKey() === p.node.key, dragging: isDraggingThis(), drop: cardMeta().group.length === 1 && dropAt() === p.node.start }]}
-					data-proc-name={(p.node.name ?? "").toLowerCase()}
+				<div
+					class="wb-drop-host"
+					data-card-kind="procedure"
+					data-card-start={cardMeta().card.start}
+					data-card-end={cardMeta().card.end}
+					data-card-label={p.node.name || "procedure"}
 				>
-					<div class="block-head" {...dropZone(() => p.node)} onClick={() => select(p.node)} onDblClick={() => toggleCodeOpen(codeKey())}>
-						<span
-							class="wb-drag-grip"
-							draggable="true"
-							title="Drag to reorder or move into another region"
-							aria-label={`Drag ${p.node.name || "procedure"}`}
-							onDragStart={onCardDragStart}
-							onDragEnd={onCardDragEnd}
-							onClick={(e) => e.stopPropagation()}
-						>
-							<Icon name="gripper" />
-						</span>
+					<Show when={isDropAbove()}>
+						<DropSlot label={cardDrop()?.label ?? `Drop above ${p.node.name || "procedure"}`} />
+					</Show>
+					<section
+						class={[
+							"wb-card wb-proc is-draggable",
+							{
+								selected: selectedKey() === p.node.key,
+								dragging: isDraggingThis(),
+								drop: isCardDrop(cardMeta().card.start, "above") || (cardMeta().group.length === 1 && dropAt() === p.node.start),
+								"drop-below": isDropBelow(),
+							},
+						]}
+						data-proc-name={(p.node.name ?? "").toLowerCase()}
+					>
+						<div class="wb-card-drop-surface" {...dropZone(() => p.node)}>
+							<div
+								class="block-head"
+								draggable="true"
+								title="Drag header to reorder or move into another region; double-click to toggle code"
+								onDragStart={onCardDragStart}
+								onDragEnd={onCardDragEnd}
+								onClick={() => select(p.node)}
+								onDblClick={() => toggleCodeOpen(codeKey())}
+							>
+								<span class="wb-drag-grip" aria-label={`Drag ${p.node.name || "procedure"}`}>
+									<Icon name="gripper" />
+								</span>
 						<span class="block-label">
 							<Icon name="symbol-method" class="proc-icon" /> <strong>{p.node.name}</strong>
 							<span class="params">({params().join(", ")})</span>
@@ -2421,14 +2685,19 @@ export function BlocksView(props: { path: string; group: number }) {
 								<span>Unparsed code</span>
 							</span>
 						</Show>
-					</div>
-
-					<Show when={codeOpen()}>
-						<div class="wb-code-frame">
-							<For each={p.node.children}>{(child) => <CodeNode node={child} baseIndent={bodyBaseIndent()} procCloser={true} />}</For>
 						</div>
+						</div>
+
+						<Show when={codeOpen()}>
+							<div class="wb-code-frame">
+								<For each={p.node.children}>{(child) => <CodeNode node={child} baseIndent={bodyBaseIndent()} procCloser={true} />}</For>
+							</div>
+						</Show>
+					</section>
+					<Show when={isDropBelow()}>
+						<DropSlot position="bottom" label={cardDrop()!.label} />
 					</Show>
-				</section>
+				</div>
 			</Show>
 		);
 	}
@@ -2449,7 +2718,12 @@ export function BlocksView(props: { path: string; group: number }) {
 							const isTopLevelRegion = () => parentOf(p.node)?.kind === "file";
 							const isDraggingThisRegion = () => draggingCard()?.kind === "region" && draggingCard()?.start === p.node.start;
 							const onRegionDragStart = (e: DragEvent) => {
+								if (!isTopLevelRegion() || (e.target as HTMLElement | null)?.closest("button, input, textarea, a")) {
+									e.preventDefault();
+									return;
+								}
 								const payload: DraggedCardPayload = {
+									path: props.path,
 									kind: "region",
 									start: p.node.start,
 									end: p.node.end,
@@ -2458,56 +2732,99 @@ export function BlocksView(props: { path: string; group: number }) {
 								};
 								e.dataTransfer?.setData(CARD_DRAG_MIME, JSON.stringify(payload));
 								if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+								setCardDrop(null);
+								setDropAt(null);
 								setDraggingCard(payload);
 							};
 							const onRegionDragEnd = () => {
 								setDraggingCard(null);
+								setCardDrop(null);
 								setDropAt(null);
 							};
 							const acceptProcDrop = () => draggingCard()?.kind === "procedure";
+							const isEmptyLane = () => !p.node.children.some((c) => c.kind === "procedure");
+							const isLaneDropAbove = () => isCardDrop(p.node.start, "above") || dropAt() === p.node.start;
+							const isLaneDropBelow = () => isCardDrop(p.node.start, "below");
+							const isLaneEndDrop = () => isCardDrop(laneEndLine(), "end") || dropAt() === laneEndLine();
 							return (
-								<section class={["b-region wb-region", { selected: selectedKey() === p.node.key, dragging: isDraggingThisRegion() }]} style={{ "--region": regionColor(p.node.name!) }}>
-									<div class={["block-head", { drop: dropAt() === p.node.start }]} {...dropZone(() => p.node)} onClick={() => select(p.node)} onDblClick={() => toggle(p.node)}>
-										<Show when={isTopLevelRegion()}>
-											<span
-												class="wb-drag-grip"
-												draggable="true"
-												title={`Drag to reorder region ${p.node.name || ""}`}
-												aria-label={`Drag region ${p.node.name || ""}`}
-												onDragStart={onRegionDragStart}
-												onDragEnd={onRegionDragEnd}
-												onClick={(e) => e.stopPropagation()}
-											>
-												<Icon name="gripper" />
+								<section
+									class={[
+										"b-region wb-region",
+										{
+											"is-draggable": isTopLevelRegion(),
+											selected: selectedKey() === p.node.key,
+											dragging: isDraggingThisRegion(),
+											drop: isLaneDropAbove(),
+											"drop-below": isLaneDropBelow(),
+										},
+									]}
+									style={{ "--region": regionColor(p.node.name!) }}
+									data-card-kind={isTopLevelRegion() ? "region" : "nested-region"}
+									data-card-start={p.node.start}
+									data-card-end={p.node.end}
+									data-card-label={p.node.name || "region"}
+								>
+									<Show when={isLaneDropAbove()}>
+										<DropSlot label={cardDrop()?.label ?? `Drop above ${p.node.name || "region"}`} />
+									</Show>
+									<div class="wb-card-drop-surface" {...dropZone(() => p.node)}>
+										<div
+											class={["block-head", { drop: dropAt() === p.node.start }]}
+											draggable={isTopLevelRegion() ? "true" : undefined}
+											title={isTopLevelRegion() ? `Drag header to reorder region ${p.node.name || ""}; double-click to fold` : undefined}
+											onDragStart={onRegionDragStart}
+											onDragEnd={onRegionDragEnd}
+											onClick={() => select(p.node)}
+											onDblClick={() => toggle(p.node)}
+										>
+											<Show when={isTopLevelRegion()}>
+												<span class="wb-drag-grip" aria-label={`Drag region ${p.node.name || ""}`}>
+													<Icon name="gripper" />
+												</span>
+											</Show>
+											<button type="button" class="twisty" tabindex={-1} aria-label={isCollapsed(p.node) ? "Unfold" : "Fold"} aria-expanded={!isCollapsed(p.node) ? "true" : "false"} onClick={(e) => (e.stopPropagation(), toggle(p.node))}>
+												<Icon name={isCollapsed(p.node) ? "chevron-right" : "chevron-down"} />
+											</button>
+											<span class="block-label">
+												<strong>{p.node.name}</strong>
 											</span>
-										</Show>
-										<button type="button" class="twisty" tabindex={-1} aria-label={isCollapsed(p.node) ? "Unfold" : "Fold"} aria-expanded={!isCollapsed(p.node) ? "true" : "false"} onClick={(e) => (e.stopPropagation(), toggle(p.node))}>
-											<Icon name={isCollapsed(p.node) ? "chevron-right" : "chevron-down"} />
-										</button>
-										<span class="block-label">
-											<strong>{p.node.name}</strong>
-										</span>
-										<GovernanceBadges node={p.node} />
-										<span class="block-head-spacer" aria-hidden="true" />
-										<span class="meta">
-											{p.node.children.filter((c) => c.kind === "procedure").length} {p.node.children.filter((c) => c.kind === "procedure").length === 1 ? "procedure" : "procedures"} · {size()}
-										</span>
-										<Tools node={p.node} />
+											<GovernanceBadges node={p.node} />
+											<span class="block-head-spacer" aria-hidden="true" />
+											<span class="meta">
+												{p.node.children.filter((c) => c.kind === "procedure").length} {p.node.children.filter((c) => c.kind === "procedure").length === 1 ? "procedure" : "procedures"} · {size()}
+											</span>
+											<Tools node={p.node} />
+										</div>
 									</div>
 									<Show when={!isCollapsed(p.node)}>
 										<div class="wb-region-body">
 											<Children node={p.node} />
 											<div
-												class={["wb-region-drop", { active: acceptProcDrop(), drop: dropAt() === laneEndLine() }]}
+												class="wb-region-drop-zone"
+												data-lane-end-line={laneEndLine()}
+												data-lane-name={p.node.name || "region"}
+												data-lane-empty={isEmptyLane() ? "true" : "false"}
 												{...lineDropZone(laneEndLine)}
 											>
-												<Show when={acceptProcDrop() || dropAt() === laneEndLine()}>
-													<span class="b-drop-end-label">
-														{acceptProcDrop() ? `Drop here to move into ${p.node.name}` : `Drop at end of ${p.node.name}`}
-													</span>
-												</Show>
+												<div class={["wb-region-drop", { "is-empty-target": acceptProcDrop() && isEmptyLane() && !isLaneEndDrop(), drop: isLaneEndDrop() }]}>
+													<Show
+														when={isLaneEndDrop()}
+														fallback={
+															<Show when={acceptProcDrop() && isEmptyLane()}>
+																<span class="b-drop-end-label">
+																	{draggingCard()?.name ? `Drop ${draggingCard()!.name} into ${p.node.name}` : `Drop into ${p.node.name}`}
+																</span>
+															</Show>
+														}
+													>
+														<DropSlot position="inline" label={cardDrop()?.label ?? `Drop at end of ${p.node.name}`} />
+													</Show>
+												</div>
 											</div>
 										</div>
+									</Show>
+									<Show when={isLaneDropBelow()}>
+										<DropSlot position="bottom" label={cardDrop()!.label} />
 									</Show>
 								</section>
 							);
@@ -2524,8 +2841,22 @@ export function BlocksView(props: { path: string; group: number }) {
 					<FileBannerCard node={p.node} />
 				</Match>
 				<Match when={p.node.kind === "raw"}>
-					<div class="wb-card wb-raw-card">
-						<CodeNode node={p.node} baseIndent="" />
+					<div
+						class="wb-drop-host"
+						data-card-kind={parentOf(p.node)?.kind === "file" ? "entry" : "item"}
+						data-card-start={p.node.start}
+						data-card-end={p.node.end}
+						data-card-label="unparsed code"
+					>
+						<Show when={isCardDrop(p.node.start, "above")}>
+							<DropSlot label={cardDrop()!.label} />
+						</Show>
+						<div class={["wb-card wb-raw-card", { drop: isCardDrop(p.node.start, "above"), "drop-below": isCardDrop(p.node.start, "below") }]}>
+							<CodeNode node={p.node} baseIndent="" />
+						</div>
+						<Show when={isCardDrop(p.node.start, "below")}>
+							<DropSlot position="bottom" label={cardDrop()!.label} />
+						</Show>
 					</div>
 				</Match>
 				<Match when={p.node.kind === "text" && p.node.closer}>
@@ -2537,8 +2868,22 @@ export function BlocksView(props: { path: string; group: number }) {
 				</Match>
 				<Match when={true}>
 					{/* Standalone non-procedure node inside a region (e.g. a stray comment or statement). */}
-					<div class="wb-code-frame wb-standalone-code" title={from()}>
-						<CodeNode node={p.node} baseIndent="" />
+					<div
+						class="wb-drop-host"
+						data-card-kind="item"
+						data-card-start={p.node.start}
+						data-card-end={p.node.end}
+						data-card-label={p.node.kind === "comment" ? "comment" : `line ${p.node.start}`}
+					>
+						<Show when={isCardDrop(p.node.start, "above")}>
+							<DropSlot label={cardDrop()!.label} />
+						</Show>
+						<div class={["wb-code-frame wb-standalone-code", { drop: isCardDrop(p.node.start, "above"), "drop-below": isCardDrop(p.node.start, "below") }]} title={from()}>
+							<CodeNode node={p.node} baseIndent="" />
+						</div>
+						<Show when={isCardDrop(p.node.start, "below")}>
+							<DropSlot position="bottom" label={cardDrop()!.label} />
+						</Show>
 					</div>
 				</Match>
 			</Switch>
@@ -2811,8 +3156,14 @@ export function BlocksView(props: { path: string; group: number }) {
 					role="group"
 					aria-label="Script and procedure workbench. Arrow keys move between cards."
 					onKeyDown={onKey}
+					onDragOver={updateCardDrop}
+					onDragLeave={(e) => {
+						if (!(e.currentTarget as HTMLElement | null)?.contains(e.relatedTarget as globalThis.Node | null)) {
+							setCardDrop(null);
+						}
+					}}
 					onScroll={(e) => {
-						if (restoredScroll) scrollTopByPath.set(props.path, e.currentTarget.scrollTop);
+						if (restoredScrollForPath === props.path) scrollTopByPath.set(props.path, e.currentTarget.scrollTop);
 					}}
 				>
 					<For each={topLevelSlots()} keyed={(s) => s.key}>
@@ -2845,6 +3196,9 @@ export function BlocksView(props: { path: string; group: number }) {
 										const g = () => (slot() as Extract<WorkbenchSlot, { kind: "group" }>).group;
 										return (
 											<div class={["b-proc-group", { drop: dropAt() === g()[0]!.start }]}>
+												<Show when={dropAt() === g()[0]!.start}>
+													<DropSlot label={`Drop above ${g().find((c) => c.kind === "procedure")?.name || "procedure"}`} />
+												</Show>
 												<For each={g()}>{(child) => <Block node={child} />}</For>
 											</div>
 										);
@@ -2864,16 +3218,26 @@ export function BlocksView(props: { path: string; group: number }) {
 							</button>
 						</div>
 					</Show>
-					<div class={["b-drop-end", { active: Boolean(draggingCard()), drop: dropAt() === endLine() }]} {...lineDropZone(endLine)}>
-						<Show when={Boolean(draggingCard()) || dropAt() === endLine()}>
-							<span class="b-drop-end-label">
-								{draggingCard()?.kind === "region"
-									? "Drop here to move region to end of file"
-									: draggingCard()
-										? "Drop here to move to end of file (outside regions)"
-										: "Drop to append at end of file"}
-							</span>
-						</Show>
+					<div class="b-drop-end-zone" {...lineDropZone(endLine)}>
+						{(() => {
+							const isEofDrop = () => isCardDrop(endLine(), "end") || dropAt() === endLine();
+							return (
+								<div class={["b-drop-end", { active: Boolean(draggingCard()) && !isEofDrop(), drop: isEofDrop() }]}>
+									<Show
+										when={isEofDrop()}
+										fallback={
+											<Show when={Boolean(draggingCard())}>
+												<span class="b-drop-end-label">
+													{draggingCard()?.kind === "region" ? "Drop at end of file" : "Drop at end of file (outside regions)"}
+												</span>
+											</Show>
+										}
+									>
+										<DropSlot position="inline" label={cardDrop()?.label ?? "Drop at end of file"} />
+									</Show>
+								</div>
+							);
+						})()}
 					</div>
 				</div>
 			</Show>

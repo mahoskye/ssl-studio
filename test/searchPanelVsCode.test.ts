@@ -260,10 +260,10 @@ describe("VS Code Search panel — Preserve Case (AB) & Use Excludes (exclude) b
 
 			const ws = new WorkspaceFiles(dir);
 			const withExcludes = await ws.searchScan("DueDate", {});
-			expect(withExcludes.hits.map((h) => h.path.slice(dir.length + 1)).sort()).toEqual(["keep.bak", "src/Rule.ssl"]);
+			expect(withExcludes.hits.map((h) => h.path.slice(dir.length + 1).split("\\").join("/")).sort()).toEqual(["keep.bak", "src/Rule.ssl"]);
 
 			const withoutExcludes = await ws.searchScan("DueDate", { useExcludes: false });
-			expect(withoutExcludes.hits.map((h) => h.path.slice(dir.length + 1)).sort()).toEqual([
+			expect(withoutExcludes.hits.map((h) => h.path.slice(dir.length + 1).split("\\").join("/")).sort()).toEqual([
 				"dist/Bundle.ssl",
 				"generated/Auto.ssl",
 				"keep.bak",
