@@ -120,13 +120,19 @@ async function readNote(path: string, root: string | undefined = state.workspace
 	}
 }
 
-async function writeNoteFile(noteFile: string, content: string, forceSave = false) {
+async function writeNoteFile(
+	noteFile: string,
+	content: string,
+	forceSave = false,
+	onApplied?: (appliedModelText: string) => void,
+) {
 	const key = canonical(noteFile);
 	const open = documents.get(key);
 	if (open && !open.model.isDisposed()) {
 		const shouldSave = forceSave || !state.dirty[key];
 		const alreadyApplied = open.model.getValue() === content;
 		if (alreadyApplied || applyText(key, content)) {
+			onApplied?.(open.model.getValue());
 			if (shouldSave && !(await save(key, { format: false }))) {
 				throw new Error(`Could not save ${baseName(noteFile)}.`);
 			}
@@ -386,7 +392,7 @@ export async function runStep(index: number) {
 	 * whole. And a text that is the note as it stands is not written at all.
 	 */
 	const proposeNote = (title: string, from: string, proposed: string, effect: string, states: { accepted: StepState; rejected: StepState }) => {
-		let appliedToEditor = false;
+		let appliedText: string | null = null;
 		let retryNeedsSave = false;
 		return propose({
 			title,
@@ -403,15 +409,15 @@ export async function runStep(index: number) {
 				if (mine !== generation || !stillSameWorkspace()) {
 					throw new Error("The workspace or tidy session changed while this tidy step was running.");
 				}
-				if (!appliedToEditor && sameNote(now, final)) return mark("unchanged");
-				if (!sameNote(now, from) && !(appliedToEditor && sameNote(now, final))) {
+				if (appliedText === null && sameNote(now, final)) return mark("unchanged");
+				if (!sameNote(now, from) && !(appliedText !== null && sameNote(now, appliedText))) {
 					throw new Error(`${rel(targetNote, pinnedRoot)} was changed after this tidy step read it. Reject and run the step again so that change is not written over.`);
 				}
-				if (!appliedToEditor) {
-					retryNeedsSave = !state.dirty[canonical(targetNote)];
-					appliedToEditor = true;
-				}
-				await writeNoteFile(targetNote, final.replace(/\s*$/, "") + "\n", retryNeedsSave);
+				const shouldSave = appliedText === null ? !state.dirty[canonical(targetNote)] : retryNeedsSave;
+				await writeNoteFile(targetNote, final.replace(/\s*$/, "") + "\n", shouldSave, (actual) => {
+					appliedText = actual;
+					retryNeedsSave = shouldSave;
+				});
 				if (mine !== generation || !stillSameWorkspace()) return;
 				mark(states.accepted);
 			},

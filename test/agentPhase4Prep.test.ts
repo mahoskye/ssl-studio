@@ -311,8 +311,20 @@ describe("Phase 4 — panel, tidy & rich handoff wiring invariants", () => {
 		expect(paSrc).toContain('"Building…"');
 		const storeSrc = readSrc("src/view/agent/store.ts");
 		expect(storeSrc).toContain("let threadLoadSeq = 0;");
-		expect(storeSrc).toContain("const ok = await backend.agentThreadDelete(threadId, rawRoot).catch(() => false);");
+		expect(storeSrc).toContain("ok = await backend.agentThreadDelete(threadId, rawRoot);");
+		expect(storeSrc).toContain("const isOwnTurn = activeTurn === turnState;");
+		expect(storeSrc).toContain("deletedThreadIds");
 		const backendSrc = readSrc("src/bun/backend.ts");
 		expect(backendSrc).toContain("let agentConfigChain: Promise<void> = Promise.resolve();");
+		expect(backendSrc).toContain("infoSeq++;\n\t\t\t\t\tinfo = null;");
+
+		// Round 3 invariants: resetAssists/resetBuildRuns run BEFORE closeReview, searchableText guards disposal,
+		// and web.ts never drops activeAgentSessions unconditionally on session.execution.*.
+		expect(stateSrc.indexOf("resetAssists();")).toBeLessThan(stateSrc.indexOf("closeReview();"));
+		expect(stateSrc.indexOf("resetBuildRuns();")).toBeLessThan(stateSrc.indexOf("closeReview();"));
+		expect(stateSrc).toContain("let infoRefreshSeq = 0;");
+		const factsSrc = readSrc("src/view/lsp/facts.ts");
+		expect(factsSrc.match(/if \(model\.isDisposed\(\)\) return "";/g)?.length).toBeGreaterThanOrEqual(3);
+		expect(readSrc("src/bun/web.ts")).not.toContain("activeAgentSessions.delete(sessionID)");
 	});
 });

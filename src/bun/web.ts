@@ -364,10 +364,6 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 							orphan(sessionID);
 						}
 					}
-					if (sessionID && /^session\.execution\.(succeeded|failed|interrupted)$/.test(agentEvent.type)) {
-						activeAgentSessions.delete(sessionID);
-						if (orphanedSessions.delete(sessionID)) return;
-					}
 					// opencode stopped: its sessions went with it.
 					if (agentEvent.type === "status" && /^(off|failed)$/.test(String((agentEvent.data as { state?: unknown } | null)?.state))) {
 						sessionOwner.clear();

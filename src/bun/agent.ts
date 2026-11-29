@@ -266,18 +266,19 @@ export function extractNewMessages(
 		else if (!hasBeforeSeen && hasAfterSeen) isDesc = false;
 		else isDesc = detectDesc(afterMessages);
 	}
-	// Preserve unseen ID'd messages AND ID-less messages (e.g. an ID-less `idle` summary) that strictly belong
-	// to this turn (newer than any unseen ID'd message, or within `delta` on the unseen side of seen messages).
+	// Preserve unseen ID'd messages AND ID-less messages (e.g. an ID-less `idle` summary or reply) that strictly
+	// belong to this turn: anchored to the OLDEST unseen ID'd message when one exists (surviving limit-cap truncation
+	// without leaking prior-turn ID-less summaries on limit widening), falling back to `delta` only when no unseen ID'd message exists.
 	const unseen = afterMessages.filter((m, idx) => {
 		if (typeof m?.id === "string" && m.id.length > 0) return !seenIds.has(m.id);
 		if (firstSeenIdx < 0) return true;
 		if (isDesc === true) {
 			if (idx >= firstSeenIdx) return false;
-			if (firstUnseenIdx >= 0 && idx < firstUnseenIdx) return true;
+			if (lastUnseenIdx >= 0) return idx < lastUnseenIdx;
 			return beforeCount <= 0 || idx < delta;
 		}
 		if (idx <= lastSeenIdx) return false;
-		if (lastUnseenIdx >= 0 && idx > lastUnseenIdx) return true;
+		if (firstUnseenIdx >= 0) return idx > firstUnseenIdx;
 		return beforeCount <= 0 || idx >= afterMessages.length - delta;
 	});
 	if (unseen.length <= 1) return unseen;

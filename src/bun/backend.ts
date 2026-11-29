@@ -854,7 +854,10 @@ export function createBackend(host: Host, initial?: string) {
 		saveSettings: async (scope, patch) => {
 			const res = await settings.save(scope, patch);
 			if (scope === "user") {
-				if (patch && ("agentServerUrl" in patch || "lspPath" in patch)) info = null;
+				if (patch && ("agentServerUrl" in patch || "lspPath" in patch)) {
+					infoSeq++;
+					info = null;
+				}
 				await syncAgentConfig();
 			}
 			return res;
@@ -863,6 +866,7 @@ export function createBackend(host: Host, initial?: string) {
 		saveSettingsFile: async (scope, text) => {
 			const res = await settings.writeFile(scope, text);
 			if (scope === "user") {
+				infoSeq++;
 				info = null;
 				await syncAgentConfig();
 			}

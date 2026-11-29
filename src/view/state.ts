@@ -628,11 +628,13 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 			}
 		}
 	}
+	// Reset plan assist/build epochs BEFORE closeReview() so closing a Stage 5 build review on folder switch
+	// cannot fire onReject() and push a ghost rejection prompt into the newly opened workspace.
+	resetAssists();
+	resetBuildRuns();
 	closeReview();
 	resetTidy();
 	syncWorkspaceThreads(canonical(workspace.root));
-	resetAssists();
-	resetBuildRuns();
 	settingsAsked++;
 	settingFailed = false;
 	setTabsReadyFlag(false);
@@ -685,12 +687,16 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	await restoreTabs();
 }
 
+let infoRefreshSeq = 0;
+
 /** Restarts the language server (re-resolving `lspPath`) and refreshes `state.info` so Settings and StatusBar stay current. */
 export async function restartLsp(): Promise<void> {
 	const seq = openSeq;
+	const myInfoSeq = ++infoRefreshSeq;
 	await guarded(async () => {
 		await backend.lspRestart();
 		const next = await backend.info();
+		if (myInfoSeq !== infoRefreshSeq) return;
 		if (next && seq === openSeq) setState((s) => { s.info = next; });
 	});
 }
@@ -698,9 +704,10 @@ export async function restartLsp(): Promise<void> {
 /** Refreshes `state.info` (LSP and opencode availability) after changing tool or server URL settings. */
 export async function refreshInfo(): Promise<void> {
 	const seq = openSeq;
+	const myInfoSeq = ++infoRefreshSeq;
 	await guarded(async () => {
 		const next = await backend.info();
-		if (next && seq === openSeq) setState((s) => { s.info = next; });
+		if (next && seq === openSeq && myInfoSeq === infoRefreshSeq) setState((s) => { s.info = next; });
 	});
 }
 

@@ -1051,6 +1051,35 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 		];
 		expect(extractNewMessages(allIdlessDesc, new Set(), 2, "desc")).toEqual([{ type: "user", text: "turn 2" }]);
 
+		// Round 3: >=50-message capped session (delta=0) retains in-turn ID-less assistant reply between m51 and m52 (desc & asc),
+		// and limit=50 -> limit=200 widening does not leak prior-turn ID-less idle older than oldest unseen ID'd message.
+		const descCapped = [
+			{ id: "m52", type: "idle", outcome: "succeeded" },
+			{ type: "assistant", text: "in-turn id-less reply" },
+			{ id: "m51", type: "user", text: "prompt" },
+			...Array.from({ length: 47 }, (_, i) => ({ id: `old-${i}`, type: "assistant", text: "old" })),
+		];
+		const seenOld47 = new Set(Array.from({ length: 47 }, (_, i) => `old-${i}`));
+		expect(extractNewMessages(descCapped, seenOld47, 50, "desc").map((m) => m.id ?? m.text)).toEqual([
+			"m51",
+			"in-turn id-less reply",
+			"m52",
+		]);
+		expect(extractNewMessages([...descCapped].reverse(), seenOld47, 50, "asc").map((m) => m.id ?? m.text)).toEqual([
+			"m51",
+			"in-turn id-less reply",
+			"m52",
+		]);
+		const descWidened = [
+			{ id: "new-2", type: "assistant", text: "new reply" },
+			{ id: "new-1", type: "user", text: "new prompt" },
+			{ type: "idle", outcome: "succeeded", prior: true },
+			...Array.from({ length: 75 }, (_, i) => ({ id: `old-${i}`, type: "assistant", text: "old" })),
+		];
+		expect(
+			extractNewMessages(descWidened, new Set(Array.from({ length: 75 }, (_, i) => `old-${i}`)), 50, "desc").map((m) => m.id ?? "idle"),
+		).toEqual(["new-1", "new-2"]);
+
 		// Round 2: findOpencode regex must NOT extract trailing 3 octets from IPv4 addresses like 10.2.3.1 or 127.0.0.1.
 		const ipv4Re = /(?<![\d.])(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?!\.\d)\b/;
 		expect(ipv4Re.exec('{"url":"http://127.0.0.1:4096"}')).toBeNull();
@@ -1095,5 +1124,7 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 		expect(afterDelJson.inputs).toEqual([{ id: "apiKey", type: "promptString" }]);
 		expect(afterDelJson.mcpServers?.added).toBeUndefined();
 		expect(afterDelJson.mcpServers?.existing).toBeDefined();
+		// Prototype-inherited keys like "toString" must not match as existing MCP server IDs.
+		expect(await store.deleteMcpServer("workspace", "toString")).toBe(false);
 	});
 });

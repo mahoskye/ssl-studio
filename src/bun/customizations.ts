@@ -640,10 +640,10 @@ export class CustomizationsStore {
 		const dotMcp = this.workspaceDotMcpPath(root);
 		const primaryRaw = readTextSafe(primary, root);
 		const primaryMap = primaryRaw ? parseMcpConfigJson(primaryRaw.text) : {};
-		if (!(id in primaryMap)) {
+		if (!Object.hasOwn(primaryMap, id)) {
 			const dotRaw = readTextSafe(dotMcp, root);
 			const dotMap = dotRaw ? parseMcpConfigJson(dotRaw.text) : {};
-			if (id in dotMap && isContainedWithin(root, dotMcp, true)) {
+			if (Object.hasOwn(dotMap, id) && isContainedWithin(root, dotMcp, true)) {
 				return { path: dotMcp, boundary: root };
 			}
 		}
@@ -761,7 +761,7 @@ export class CustomizationsStore {
 			const loaded = this.readExistingMcpFile(targetInfo.path, targetInfo.boundary);
 			if (!loaded) return false;
 			const { map, rootKey, rawObj } = loaded;
-			if (!(id in map)) return false;
+			if (!Object.hasOwn(map, id)) return false;
 			delete map[id];
 			const serversObj: Record<string, unknown> = {};
 			for (const [k, v] of Object.entries(map).sort(([a], [b]) => a.localeCompare(b))) {

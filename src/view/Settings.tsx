@@ -904,7 +904,10 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 				fallback={
 					<SettingsJsonEditor
 						scope={activeScope()}
-						onSaved={refreshLayers}
+						onSaved={async () => {
+							await refreshLayers();
+							if (activeScope() === "user") await refreshInfo();
+						}}
 						onSwitchToUi={() => setJsonMode(false)}
 					/>
 				}

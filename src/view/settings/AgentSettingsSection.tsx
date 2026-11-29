@@ -1,7 +1,7 @@
 // Agent & AI settings section inside the VS Code-style Settings Editor (ADR 0053):
 // exposes agentModel, agentOwnModels, agentServerUrl, and agentServerConfig with
 // clear User-only security lock guidance plus direct entry points to Agent Customizations & MCP.
-import { createEffect, createSignal, Show, untrack } from "solid-js";
+import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
 import { validateAgentServerUrl } from "../../shared/agentCustomizations";
 import { isLocalModelRef, parseModelRef } from "../../shared/agentModels";
 import type { Settings, SettingsScope } from "../../shared/protocol";
@@ -25,16 +25,24 @@ function FieldInput(props: {
 	onCommit: (value: string) => Promise<boolean>;
 }) {
 	const [draft, setDraft] = createSignal(untrack(() => props.value));
+	let editSeq = 0;
+	let disposed = false;
+	onCleanup(() => {
+		disposed = true;
+	});
 	createEffect(
 		() => props.value,
 		(v) => {
+			editSeq++;
 			setDraft(v);
 		},
 	);
 	const commit = async () => {
-		await props.onCommit(draft());
-		// Snap back to the canonical persisted value (e.g. trimmed or normalized URL) even when props.value didn't change.
-		setDraft(untrack(() => props.value));
+		const mySeq = ++editSeq;
+		const val = untrack(draft);
+		await props.onCommit(val);
+		// Snap back to the canonical persisted value (e.g. trimmed or normalized URL) only if the user hasn't typed again meanwhile.
+		if (!disposed && mySeq === editSeq) setDraft(untrack(() => props.value));
 	};
 	return (
 		<Show
@@ -48,7 +56,10 @@ function FieldInput(props: {
 					disabled={props.disabled}
 					placeholder={props.placeholder}
 					value={draft()}
-					onInput={(e) => setDraft(e.currentTarget.value)}
+					onInput={(e) => {
+						editSeq++;
+						setDraft(e.currentTarget.value);
+					}}
 					onChange={() => void commit()}
 					onKeyDown={(e) => {
 						if (e.isComposing || e.keyCode === 229) return;
@@ -68,7 +79,10 @@ function FieldInput(props: {
 				disabled={props.disabled}
 				placeholder={props.placeholder}
 				value={draft()}
-				onInput={(e) => setDraft(e.currentTarget.value)}
+				onInput={(e) => {
+					editSeq++;
+					setDraft(e.currentTarget.value);
+				}}
 				onChange={() => void commit()}
 			/>
 		</Show>

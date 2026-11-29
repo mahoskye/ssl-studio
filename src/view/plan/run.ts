@@ -125,15 +125,23 @@ export async function planAgentHandoffOptions(
 	]
 		.map((s) => s.trim())
 		.filter(Boolean);
-	// Prioritize focused scripts first, then fall back to plan targets/built scripts if focused scripts no longer exist on disk.
-	const candidates = [...explicitFocus, ...fallbackScripts];
 	const scriptCap = ticket ? 2 : 3;
 	let attachedScripts = 0;
-	for (const script of candidates) {
-		if (attachedScripts >= scriptCap) break;
-		const full = root && isInside(root, script) ? script : root ? joinPath(root, script) : script;
-		if (await addIfExists(full)) attachedScripts++;
-		if ((snapshot(state).workspace?.root ?? "") !== root) return null;
+	const attachCandidates = async (list: readonly string[]): Promise<boolean> => {
+		for (const script of list) {
+			if (attachedScripts >= scriptCap) break;
+			const full = root && isInside(root, script) ? script : root ? joinPath(root, script) : script;
+			if (await addIfExists(full)) attachedScripts++;
+			if ((snapshot(state).workspace?.root ?? "") !== root) return false;
+		}
+		return true;
+	};
+	// Attach focused scripts when specified; fall back to plan targets/built scripts only if none of the focused scripts exist on disk.
+	if (explicitFocus.length) {
+		if (!(await attachCandidates(explicitFocus))) return null;
+	}
+	if (attachedScripts === 0) {
+		if (!(await attachCandidates(fallbackScripts))) return null;
 	}
 	if ((snapshot(state).workspace?.root ?? "") !== root) return null;
 	return {
@@ -498,7 +506,7 @@ export function writeSpec(path: string) {
 			{ label: "Says what already exists", ok: /prior art/i.test(parsed.spec) },
 		];
 		const blocked = missing.length ? "Every node needs an answer before this can be approved. Reject it, and write it again." : over.length ? "A script goes over the size limit: the plan doc must split it (decision 0006). Reject it, and write it again." : undefined;
-		let appliedToEditor = false;
+		let appliedText: string | null = null;
 		openReview({
 			title: `Plan doc: ${rel(file, root)}`,
 			path: file,
@@ -518,7 +526,7 @@ export function writeSpec(path: string) {
 					throw new Error(`${rel(file, root)} exists on disk and could not be read as text, so it will not be overwritten.`);
 				}
 				const currentDocText = currentRaw ?? "";
-				if (currentDocText !== original && !(appliedToEditor && currentDocText === final)) {
+				if (currentDocText !== original && !(appliedText !== null && currentDocText === appliedText)) {
 					throw new Error(`${rel(file, root)} changed while this review was open. Reject and write the plan doc again so those edits are not overwritten.`);
 				}
 				const key = canonical(file);
@@ -527,11 +535,12 @@ export function writeSpec(path: string) {
 					if (open.binary) {
 						throw new Error(`${rel(file, root)} is not a text file and cannot be overwritten.`);
 					}
-					if (!(appliedToEditor && currentDocText === final)) {
+					const eolNormalizedFinal = final.replace(/\r?\n/g, open.model.getEOL());
+					if (appliedText === null || currentDocText !== eolNormalizedFinal) {
 						if (!applyText(key, final)) {
 							throw new Error(`${rel(file, root)} could not be updated because its editor was closed.`);
 						}
-						appliedToEditor = true;
+						appliedText = open.model.getValue();
 					}
 					if (!(await save(key, { format: false }))) {
 						throw new Error(`${rel(file, root)} was updated in the editor but could not be saved to disk.`);

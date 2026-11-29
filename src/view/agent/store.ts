@@ -56,6 +56,10 @@ let turnEpoch = 0;
 let hydrateSeq = 0;
 /** Monotonic counter for per-thread lazy-load / auto-restore (bumped on thread switch, new/clear conversation, or chat ask). */
 let threadLoadSeq = 0;
+/** Thread IDs deleted in this workspace session so an in-flight hydration cannot resurrect them. */
+const deletedThreadIds = new Set<string>();
+/** Thread IDs mutated locally (saved or pinned) in this workspace session so stale SQLite summaries cannot clobber them. */
+const locallyMutatedThreads = new Set<string>();
 
 function clipSavedText(text: string, limit: number): string {
 	if (text.length <= limit) return text;
@@ -343,12 +347,22 @@ async function hydrateWorkspaceThreads(
 			const existingById = new Map(currentThreads.map((t) => [t.id, t]));
 			const byId = new Map<string, SavedThread>();
 			for (const s of summaries) {
-				byId.set(s.id, summaryToSavedThread(s, existingById.get(s.id)));
+				if (deletedThreadIds.has(s.id)) continue;
+				const existing = existingById.get(s.id);
+				// Never let a stale SQLite summary clobber newer local metadata (pin/title/updatedAt/entries) mutated while hydration was in flight.
+				if (existing && locallyMutatedThreads.has(s.id)) {
+					byId.set(s.id, existing);
+				} else {
+					byId.set(s.id, summaryToSavedThread(s, existing));
+				}
 			}
-			if (loadedRecord) byId.set(loadedRecord.id, loadedRecord);
+			if (loadedRecord && !deletedThreadIds.has(loadedRecord.id)) {
+				const existing = existingById.get(loadedRecord.id);
+				byId.set(loadedRecord.id, existing && locallyMutatedThreads.has(loadedRecord.id) ? existing : loadedRecord);
+			}
 			// Preserve any newly created local thread persisted while agentThreadsList was in flight.
 			for (const t of currentThreads) {
-				if (!byId.has(t.id)) byId.set(t.id, t);
+				if (!deletedThreadIds.has(t.id) && !byId.has(t.id)) byId.set(t.id, t);
 			}
 			return [...byId.values()]
 				.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
@@ -357,11 +371,26 @@ async function hydrateWorkspaceThreads(
 		const cur = snapshot(agent);
 		const merged = mergeList(cur.threads);
 		// Only auto-restore the latest SQLite thread into the chat canvas if the user hasn't started typing/sending or switched threads.
-		if (loadSeq === threadLoadSeq && !cur.busy && cur.entries.length === 0 && !cur.activeThreadId && merged.length > 0) {
+		if (
+			loadSeq === threadLoadSeq &&
+			!cur.busy &&
+			cur.entries.length === 0 &&
+			!cur.activeThreadId &&
+			merged.length > 0 &&
+			!deletedThreadIds.has(merged[0]!.id)
+		) {
 			const loaded = await backend.agentThreadLoad(merged[0]!.id, rawRoot);
 			if (seq !== hydrateSeq || activeWorkspaceKey !== canonRoot) return;
 			const curAfter = snapshot(agent);
-			if (loadSeq === threadLoadSeq && !curAfter.busy && curAfter.entries.length === 0 && !curAfter.activeThreadId && loaded && loaded.entries.length > 0) {
+			if (
+				loadSeq === threadLoadSeq &&
+				!curAfter.busy &&
+				curAfter.entries.length === 0 &&
+				!curAfter.activeThreadId &&
+				loaded &&
+				!deletedThreadIds.has(loaded.id) &&
+				loaded.entries.length > 0
+			) {
 				const full = recordToSavedThread(loaded);
 				const finalThreads = mergeList(curAfter.threads, full);
 				const restored: Entry[] = full.entries.map((e) => ({ ...e, id: nextEntry++ }));
@@ -426,15 +455,22 @@ export function persistCurrentThread(): Promise<void> {
 	const next = [saved, ...others]
 		.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
 		.slice(0, MAX_SQLITE_THREADS);
+	deletedThreadIds.delete(id);
+	locallyMutatedThreads.add(id);
 	setAgent((s) => {
 		s.activeThreadId = id;
 		s.threads = next;
 	});
-	return Promise.resolve()
-		.then(() => backend.agentThreadSave(saved, expectedRoot))
-		.catch(() => {
+	// Dispatch synchronously on the current tick (never microtask-deferred) so any subsequent delete/pin/clear
+	// queues strictly behind this save on the backend's serialized SQLite queue.
+	try {
+		return Promise.resolve(backend.agentThreadSave(saved, expectedRoot)).catch(() => {
 			if (activeWorkspaceKey === rootKey) writeSavedThreads(rootKey, next);
 		});
+	} catch {
+		if (activeWorkspaceKey === rootKey) writeSavedThreads(rootKey, next);
+		return Promise.resolve();
+	}
 }
 
 /** Flushes the active workspace's conversation thread BEFORE `backend.openFolder()` tears down its SQLite store. */
@@ -451,6 +487,8 @@ export function syncWorkspaceThreads(canonRoot: string | null, rawRoot?: string 
 		activeTurn = null;
 	}
 	loadingThreadId = null;
+	deletedThreadIds.clear();
+	locallyMutatedThreads.clear();
 	turnEpoch++;
 	const seq = ++hydrateSeq;
 	const loadSeq = ++threadLoadSeq;
@@ -561,6 +599,7 @@ export async function pinThread(threadId: string, pinned: boolean): Promise<bool
 	const rawRoot = activeRawRoot ?? undefined;
 	const ok = await backend.agentThreadPin(threadId, pinned, rawRoot).catch(() => false);
 	if (!ok || activeWorkspaceKey !== rootKey) return false;
+	locallyMutatedThreads.add(threadId);
 	setAgent((s) => {
 		s.threads = s.threads
 			.map((t) => (t.id === threadId ? { ...t, pinned: pinned || undefined } : t))
@@ -569,15 +608,38 @@ export async function pinThread(threadId: string, pinned: boolean): Promise<bool
 	return true;
 }
 
-/** Deletes a single saved thread from SQLite and local state. */
+/** Deletes a single saved thread from SQLite (or local fallback if absent from SQLite) and local state. */
 export async function deleteThread(threadId: string): Promise<boolean> {
 	if (snapshot(agent).busy) return false;
 	const rootKey = activeWorkspaceKey;
 	const rawRoot = activeRawRoot ?? undefined;
-	const ok = await backend.agentThreadDelete(threadId, rawRoot).catch(() => false);
-	if (!ok || activeWorkspaceKey !== rootKey || snapshot(agent).busy) return false;
+	let ok: boolean;
+	try {
+		ok = await backend.agentThreadDelete(threadId, rawRoot);
+	} catch {
+		return false;
+	}
+	if (activeWorkspaceKey !== rootKey || snapshot(agent).busy) return false;
+	if (!ok) {
+		// Distinguish "already absent from SQLite (e.g. localStorage fallback / pruned)" from a multi-tab workspace mismatch.
+		const ws = await backend.workspace().catch(() => null);
+		if (!ws || canonical(ws.root) !== rootKey || activeWorkspaceKey !== rootKey || snapshot(agent).busy) return false;
+	}
+	deletedThreadIds.add(threadId);
+	locallyMutatedThreads.delete(threadId);
 	if (loadingThreadId === threadId) loadingThreadId = null;
-	const next = snapshot(agent).threads.filter((t) => t.id !== threadId);
+	const cur = snapshot(agent);
+	if (cur.activeThreadId === threadId) threadLoadSeq++;
+	const next = cur.threads.filter((t) => t.id !== threadId);
+	if (rootKey) {
+		try {
+			if (localStorage.getItem(threadStorageKey(rootKey)) !== null) {
+				writeSavedThreads(rootKey, next);
+			}
+		} catch {
+			// ignore localStorage errors
+		}
+	}
 	setAgent((s) => {
 		s.threads = next;
 		if (s.activeThreadId === threadId) {
@@ -610,6 +672,8 @@ export function clearSavedThreads(keepPinned = false) {
 	if (snapshot(agent).busy) return;
 	const rawRoot = activeRawRoot ?? undefined;
 	loadingThreadId = null;
+	deletedThreadIds.clear();
+	locallyMutatedThreads.clear();
 	turnEpoch++;
 	hydrateSeq++;
 	threadLoadSeq++;
@@ -919,8 +983,11 @@ export async function ask(
 		log(`agent request failed: ${errorText(e)}`, "agent", "error");
 		return null;
 	} finally {
-		turns.end();
-		if (activeTurn === turnState) activeTurn = null;
+		const isOwnTurn = activeTurn === turnState;
+		if (isOwnTurn) {
+			turns.end();
+			activeTurn = null;
+		}
 		// A turn that ended without its closing event (a lost stream) must not stay marked as being written.
 		if (stillCurrent()) {
 			const ids = [...streaming.values()];
@@ -934,10 +1001,12 @@ export async function ask(
 			}
 			streaming.clear();
 		}
-		setAgent((s) => {
-			s.busy = false;
-			s.stopping = false;
-		});
+		if (isOwnTurn || stillCurrent()) {
+			setAgent((s) => {
+				s.busy = false;
+				s.stopping = false;
+			});
+		}
 		if (stillCurrent() && channel === "chat") persistCurrentThread();
 	}
 }

@@ -162,8 +162,9 @@ export function writeTests(path: string) {
 					if (!sameText(now, existing)) return again(final);
 					if (now === null) {
 						// No script when the review opened, and none that reads now. One that is there is not written over.
-						if (await fileExists(full)) throw new Error(`${file} is there, and could not be read, so nothing was written`);
+						const exists = await fileExists(full);
 						if (!active()) return;
+						if (exists) throw new Error(`${file} is there, and could not be read, so nothing was written`);
 						await backend.write(full, final);
 						if (!active()) return;
 						setState((s) => {
