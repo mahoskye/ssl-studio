@@ -976,6 +976,7 @@ export function relocateCard(lines: string[], card: Span, targetLine: number): R
 		const start = cutStart;
 		const end = target - 1;
 		const between = lines.slice(cutEnd, target - 1);
+		if (!between.some((l) => l.trim() !== "")) return null;
 		const needLeadBlank = between.length > 0 && between.at(-1)!.trim() !== "";
 		const needTrailBlank = target <= count && lines[target - 1]!.trim() !== "";
 		const out = [...between, ...(needLeadBlank ? [""] : []), ...cardBody, ...(needTrailBlank ? [""] : [])];
@@ -999,6 +1000,7 @@ export function relocateCard(lines: string[], card: Span, targetLine: number): R
 	const start = target;
 	const end = cutEnd;
 	const between = lines.slice(target - 1, cutStart - 1);
+	if (!between.some((l) => l.trim() !== "")) return null;
 	const needLeadBlank = target > 1 && lines[target - 2]!.trim() !== "";
 	const needTrailBlank = between.length > 0 && between[0]!.trim() !== "";
 	const out = [...(needLeadBlank ? [""] : []), ...cardBody, ...(needTrailBlank ? [""] : []), ...between];
@@ -1031,9 +1033,22 @@ export function canRelocateSpan(
 	card: Span,
 	kind: "procedure" | "region",
 	targetLine: number,
+	lines?: readonly string[],
 ): boolean {
 	if (targetLine < 1) return false;
 	if (targetLine >= card.start && targetLine <= card.end + 1) return false;
+	if (lines) {
+		const gapStart = targetLine > card.end ? card.end + 1 : targetLine;
+		const gapEnd = targetLine > card.end ? targetLine - 1 : card.start - 1;
+		let hasContentBetween = false;
+		for (let l = gapStart; l <= gapEnd; l++) {
+			if (lines[l - 1]?.trim()) {
+				hasContentBetween = true;
+				break;
+			}
+		}
+		if (!hasContentBetween) return false;
+	}
 	if (!root) return true;
 	const first = root.children[0];
 	if (first && first.kind === "comment" && first.start === 1 && targetLine === 1) return false;
@@ -1041,7 +1056,8 @@ export function canRelocateSpan(
 		for (const c of n.children) {
 			if (targetLine > c.start && targetLine <= c.end) {
 				if (c.kind === "procedure") return true;
-				if (c.kind === "block" && c.classHead) return true;
+				if (c.kind === "block") return true;
+				if (c.kind === "comment") return true;
 				if (kind === "region" && c.kind === "region") return true;
 				if (blockedInside(c)) return true;
 			}
@@ -1049,6 +1065,93 @@ export function canRelocateSpan(
 		return false;
 	};
 	return !blockedInside(root);
+}
+
+/**
+ * Resolves a hovered drop line for a dragged procedure or region card so visual
+ * indicators (`dropAt`) and drop execution (`dropCardPayload`) always agree:
+ * - Returns `rawTargetLine` when `canRelocateSpan` allows it directly.
+ * - When dragging a `region` over any line inside another top-level region `R`,
+ *   snaps to `R.start` (above `R`) if legal — making the whole region a drop target
+ *   without ever nesting regions.
+ * - When dragging a `procedure` over any line inside another procedure `P` (e.g. when
+ *   `P`'s embedded code frame is expanded), snaps to `dropLine(parent, P)` (above `P`'s
+ *   card and doc block) if legal — never nesting procedures.
+ * - When dragging over a line inside a top-level control-flow block (e.g. `:IF`/`:TRY`),
+ *   snaps to the block's first line if legal — never inserting inside control flow.
+ * - Returns `null` for self-drops, no-op blank-gap adjacencies, or illegal targets.
+ */
+export function resolveRelocateTarget(
+	root: Node | null,
+	card: Span,
+	kind: "procedure" | "region",
+	rawTargetLine: number,
+	lines?: readonly string[],
+): number | null {
+	if (canRelocateSpan(root, card, kind, rawTargetLine, lines)) return rawTargetLine;
+	if (!root || rawTargetLine < 1) return null;
+	if (rawTargetLine >= card.start && rawTargetLine <= card.end) return null;
+	if (kind === "region") {
+		for (const c of root.children) {
+			if ((c.kind === "region" || c.kind === "block") && rawTargetLine > c.start && rawTargetLine <= c.end) {
+				return canRelocateSpan(root, card, kind, c.start, lines) ? c.start : null;
+			}
+		}
+		return null;
+	}
+	const findEnclosingTarget = (parent: Node): number | null => {
+		for (const c of parent.children) {
+			if (rawTargetLine > c.start && rawTargetLine <= c.end) {
+				if (c.kind === "procedure") {
+					const top = dropLine(parent, c);
+					return canRelocateSpan(root, card, kind, top, lines) ? top : null;
+				}
+				if (c.kind === "block" && !c.classHead) {
+					return canRelocateSpan(root, card, kind, c.start, lines) ? c.start : null;
+				}
+				const nested = findEnclosingTarget(c);
+				if (nested !== null) return nested;
+			}
+		}
+		return null;
+	};
+	return findEnclosingTarget(root);
+}
+
+export type CardPlacement = {
+	/** 1-based line passed to `relocateCard`. */
+	targetLine: number;
+	/** Which seam of the hovered card the indicator sits on. */
+	edge: "above" | "below";
+};
+
+/**
+ * Picks whether a dragged `procedure` or `region` card should land `"above"` or `"below"`
+ * a hovered card (`hovered`, 1-based inclusive) based on the pointer's vertical half (`preferBelow`):
+ * - Tries the preferred edge first (`below` -> `hovered.end + 1`, `above` -> `hovered.start`).
+ * - If the preferred edge is illegal or a blank-gap no-op (e.g. dragging `ApplyDueDates` over the
+ *   top half of `PlanDueDate`, or `PlanDueDate` over the bottom half of `ApplyDueDates`), falls
+ *   back to the opposite edge when legal — so move-above and move-below work identically with zero
+ *   dead half-cards.
+ * - Returns `null` when hovering the dragged card itself (or anything inside it) or when neither
+ *   edge produces a real move.
+ */
+export function chooseCardPlacement(
+	root: Node | null,
+	dragged: Span,
+	kind: "procedure" | "region",
+	hovered: Span,
+	preferBelow: boolean,
+	lines?: readonly string[],
+): CardPlacement | null {
+	if (hovered.start >= dragged.start && hovered.end <= dragged.end) return null;
+	const above: CardPlacement = { targetLine: hovered.start, edge: "above" };
+	const below: CardPlacement = { targetLine: hovered.end + 1, edge: "below" };
+	const order = preferBelow ? [below, above] : [above, below];
+	for (const candidate of order) {
+		if (canRelocateSpan(root, dragged, kind, candidate.targetLine, lines)) return candidate;
+	}
+	return null;
 }
 
 export type CardCallRef = {

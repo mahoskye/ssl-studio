@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { contrast, TEXT } from "../src/shared/contrast";
+import { contrast, pickAccentFg, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import {
 	baseIndentOf,
 	canRelocateSpan,
+	chooseCardPlacement,
 	dedentForDisplay,
 	extractScriptCalls,
 	indentForDrop,
@@ -16,6 +17,7 @@ import {
 	parseParamDefaults,
 	parseVisibilityAnnotation,
 	relocateCard,
+	resolveRelocateTarget,
 	summarizeEntryNodes,
 	treeFromSyntax,
 	type Node,
@@ -436,7 +438,125 @@ describe("Script & Procedure Card Workbench — metadata, dedenting, call graph 
 		const after = [...lines.slice(0, moved.start - 1), ...moved.lines, ...lines.slice(moved.end)];
 		expect(after.indexOf("/* region Due dates;")).toBeLessThan(after.indexOf("/* region Loading;"));
 		expect(after.indexOf("/* region Loading;")).toBeLessThan(after.indexOf('UsrMes("between");'));
-		expect(after.join("\n")).not.toContain("\n\n\n");
+		// Blank-only gap adjacency is a no-op (dropping ApplyA directly onto the next card when only a blank line separates them).
+		const twoProcs = [
+			"/* region Due dates;",
+			":PROCEDURE ApplyA;",
+			"\t:RETURN 1;",
+			":ENDPROC;",
+			"",
+			":PROCEDURE PlanB;",
+			"\t:RETURN 2;",
+			":ENDPROC;",
+			"/* endregion;",
+		];
+		const twoSyntax: SyntaxNodeIn[] = [
+			{
+				kind: "region",
+				name: "Due dates",
+				range: span(1, 9),
+				closerRange: span(9, 9),
+				children: [
+					{ kind: "procedure", name: "ApplyA", range: span(2, 4), closerRange: span(4, 4), children: [{ kind: "statement", keyword: "RETURN", range: span(3, 3) }] },
+					{ kind: "procedure", name: "PlanB", range: span(6, 8), closerRange: span(8, 8), children: [{ kind: "statement", keyword: "RETURN", range: span(7, 7) }] },
+				],
+			},
+		];
+		const twoRoot = treeFromSyntax(twoProcs, twoSyntax);
+		expect(canRelocateSpan(twoRoot, { start: 2, end: 4 }, "procedure", 6, twoProcs)).toBe(false);
+		expect(relocateCard(twoProcs, { start: 2, end: 4 }, 6)).toBeNull();
+		// Moving PlanB above ApplyA IS a real move!
+		expect(canRelocateSpan(twoRoot, { start: 6, end: 8 }, "procedure", 2, twoProcs)).toBe(true);
+		expect(relocateCard(twoProcs, { start: 6, end: 8 }, 2)).not.toBeNull();
+
+		// resolveRelocateTarget snaps a dragged region over any child inside a sibling region to that sibling's top seam (never nesting!).
+		expect(resolveRelocateTarget(root, dueDates, "region", 4, lines)).toBe(3); // hovering LoadA inside Loading -> above Loading
+		expect(resolveRelocateTarget(root, dueDates, "region", 7, lines)).toBe(3); // hovering Loading endregion -> above Loading
+		expect(resolveRelocateTarget(root, dueDates, "region", 12, lines)).toBeNull(); // hovering own child inside Due dates -> null
+		expect(resolveRelocateTarget(root, loading, "region", 12, lines)).toBe(11); // hovering ApplyB inside Due dates (with UsrMes between) -> above Due dates
+
+		// Dragging a procedure over an expanded sibling procedure's body snaps cleanly above that sibling's card (including its doc block).
+		expect(resolveRelocateTarget(twoRoot, { start: 6, end: 8 }, "procedure", 3, twoProcs)).toBe(2);
+		expect(resolveRelocateTarget(twoRoot, { start: 2, end: 4 }, "procedure", 7, twoProcs)).toBeNull(); // no-op gap
+
+		// Control-flow blocks (:IF/:ENDIF) never accept procedures or regions dropped inside them; hovering inside snaps to the block's first line.
+		const ifLines = [
+			"/* region Loading;",
+			":PROCEDURE LoadA;",
+			"\t:RETURN 1;",
+			":ENDPROC;",
+			"/* endregion;",
+			"",
+			":IF 1=2;",
+			'\tUsrMes("yeah");',
+			":ENDIF;",
+			"",
+			"/* region Due dates;",
+			":PROCEDURE ApplyB;",
+			"\t:RETURN 2;",
+			":ENDPROC;",
+			"/* endregion;",
+		];
+		const ifSyntax: SyntaxNodeIn[] = [
+			{
+				kind: "region",
+				name: "Loading",
+				range: span(1, 5),
+				closerRange: span(5, 5),
+				children: [{ kind: "procedure", name: "LoadA", range: span(2, 4), closerRange: span(4, 4), children: [{ kind: "statement", keyword: "RETURN", range: span(3, 3) }] }],
+			},
+			{
+				kind: "if",
+				range: span(7, 9),
+				closerRange: span(9, 9),
+				children: [{ kind: "branch", keyword: "IF", range: span(7, 8), children: [{ kind: "statement", range: span(8, 8) }] }],
+			},
+			{
+				kind: "region",
+				name: "Due dates",
+				range: span(11, 15),
+				closerRange: span(15, 15),
+				children: [{ kind: "procedure", name: "ApplyB", range: span(12, 14), closerRange: span(14, 14), children: [{ kind: "statement", keyword: "RETURN", range: span(13, 13) }] }],
+			},
+		];
+		const ifRoot = treeFromSyntax(ifLines, ifSyntax);
+		expect(canRelocateSpan(ifRoot, { start: 11, end: 15 }, "region", 8, ifLines)).toBe(false);
+		expect(canRelocateSpan(ifRoot, { start: 12, end: 14 }, "procedure", 8, ifLines)).toBe(false);
+		expect(resolveRelocateTarget(ifRoot, { start: 11, end: 15 }, "region", 8, ifLines)).toBe(7);
+		expect(resolveRelocateTarget(ifRoot, { start: 12, end: 14 }, "procedure", 8, ifLines)).toBe(7);
+
+		// chooseCardPlacement unifies move-above and move-below across both procedures and regions:
+		// 1) Adjacent procedures: dragging ApplyA onto PlanB (top OR bottom half) lands below PlanB inside the region;
+		//    dragging PlanB onto ApplyA (top OR bottom half) lands above ApplyA.
+		expect(chooseCardPlacement(twoRoot, { start: 2, end: 4 }, "procedure", { start: 6, end: 8 }, false, twoProcs)).toEqual({ targetLine: 9, edge: "below" });
+		expect(chooseCardPlacement(twoRoot, { start: 2, end: 4 }, "procedure", { start: 6, end: 8 }, true, twoProcs)).toEqual({ targetLine: 9, edge: "below" });
+		expect(chooseCardPlacement(twoRoot, { start: 6, end: 8 }, "procedure", { start: 2, end: 4 }, false, twoProcs)).toEqual({ targetLine: 2, edge: "above" });
+		expect(chooseCardPlacement(twoRoot, { start: 6, end: 8 }, "procedure", { start: 2, end: 4 }, true, twoProcs)).toEqual({ targetLine: 2, edge: "above" });
+		// Applying the "below PlanB" relocation keeps ApplyA inside Due dates, right below PlanB.
+		const movedBelow = relocateCard(twoProcs, { start: 2, end: 4 }, 9)!;
+		expect(movedBelow).not.toBeNull();
+		const afterBelow = [...twoProcs.slice(0, movedBelow.start - 1), ...movedBelow.lines, ...twoProcs.slice(movedBelow.end)];
+		expect(afterBelow.indexOf(":PROCEDURE PlanB;")).toBeLessThan(afterBelow.indexOf(":PROCEDURE ApplyA;"));
+		expect(afterBelow.indexOf(":PROCEDURE ApplyA;")).toBeLessThan(afterBelow.indexOf("/* endregion;"));
+
+		// 2) Regions with interleaved code: top half of Due dates lands above Due dates, bottom half lands below Due dates.
+		expect(chooseCardPlacement(ifRoot, { start: 1, end: 5 }, "region", { start: 11, end: 15 }, false, ifLines)).toEqual({ targetLine: 11, edge: "above" });
+		expect(chooseCardPlacement(ifRoot, { start: 1, end: 5 }, "region", { start: 11, end: 15 }, true, ifLines)).toEqual({ targetLine: 16, edge: "below" });
+		expect(chooseCardPlacement(ifRoot, { start: 11, end: 15 }, "region", { start: 1, end: 5 }, false, ifLines)).toEqual({ targetLine: 1, edge: "above" });
+		expect(chooseCardPlacement(ifRoot, { start: 11, end: 15 }, "region", { start: 1, end: 5 }, true, ifLines)).toEqual({ targetLine: 6, edge: "below" });
+		// Self-hover always returns null.
+		expect(chooseCardPlacement(ifRoot, { start: 11, end: 15 }, "region", { start: 11, end: 15 }, true, ifLines)).toBeNull();
+		// Line-1 file banner cannot accept above, so even top-half falls back cleanly to below banner.
+		expect(chooseCardPlacement(root, dueDates, "region", { start: 1, end: 1 }, false, lines)).toEqual({ targetLine: 2, edge: "below" });
+
+		// Multi-line comment blocks can never be split by dropping a card inside them.
+		const multiCommentLines = ["/* line 1", " * line 2", " * line 3;", "", ":PROCEDURE A;", "\t:RETURN 1;", ":ENDPROC;"];
+		const multiCommentRoot = treeFromSyntax(multiCommentLines, [
+			{ kind: "comment", range: span(1, 3) },
+			{ kind: "procedure", name: "A", range: span(5, 7), closerRange: span(7, 7), children: [{ kind: "statement", keyword: "RETURN", range: span(6, 6) }] },
+		]);
+		expect(canRelocateSpan(multiCommentRoot, { start: 5, end: 7 }, "procedure", 2, multiCommentLines)).toBe(false);
+		expect(canRelocateSpan(multiCommentRoot, { start: 5, end: 7 }, "procedure", 3, multiCommentLines)).toBe(false);
 	});
 
 	test("extractScriptCalls separates includes from outgoing calls and tracks callers for procedures and main script body", () => {
@@ -574,6 +694,7 @@ describe("Blocks builder — 27-theme WCAG AA contrast and UI hygiene invariants
 			expect(contrast(s.muted, s.sideBg), `${name} wb-doc-source on card`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.muted, s.bg), `${name} wb-param-def`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.fg, s.sideBg), `${name} wb-prose on card / wb-includes-bar`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(pickAccentFg(s.accent), s.accent), `${name} wb-drop-badge`).toBeGreaterThanOrEqual(TEXT);
 		}
 	});
 
@@ -605,7 +726,14 @@ describe("Blocks builder — 27-theme WCAG AA contrast and UI hygiene invariants
 		expect(blocksSrc).toContain("wb-includes-bar");
 		expect(blocksSrc).toContain("wb-main-body");
 		expect(blocksSrc).toContain("wb-main-cont");
-		expect(blocksSrc).toContain("canRelocateSpan");
+		expect(blocksSrc).toContain("wb-drop-slot");
+		expect(blocksSrc).toContain("wb-card-drop-surface");
+		expect(blocksSrc).toContain("chooseCardPlacement");
+		expect(blocksSrc).toContain("if (!e.defaultPrevented)");
+		expect(blocksSrc).toContain("payload.path !== props.path");
+		expect(blocksSrc).toContain("restoredScrollForPath");
+		expect(blocksSrc).toContain("nested-region");
+		expect(blocksSrc).toContain("resolveRelocateTarget");
 		expect(blocksSrc).toContain("onRegionDragStart");
 		expect(blocksSrc).not.toContain("Script entry");
 		expect(blocksSrc).not.toContain("No doc block description");
@@ -617,6 +745,7 @@ describe("Blocks builder — 27-theme WCAG AA contrast and UI hygiene invariants
 		// CSS uses container query on .blocks, flex: none on scroll children (prevents flex collapse), and display:none overlay .block-tools.
 		expect(css).toContain("container-name: blocks;");
 		expect(css).toContain(".blocks-scroll > * { flex: none; }");
+		expect(css).toContain(".wb-drop-badge { flex: 0 1 auto; min-width: 0; max-width: calc(100% - 30px); overflow: hidden; text-overflow: ellipsis;");
 		expect(css).toContain(".block-tools { display: none;");
 		expect(css).toContain(".block-head:has(.block-tools [aria-expanded=\"true\"]) .block-tools");
 		expect(css).not.toContain(".block-head:has([aria-expanded=\"true\"]) .block-tools");
