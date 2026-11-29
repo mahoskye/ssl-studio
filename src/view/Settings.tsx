@@ -49,6 +49,7 @@ import {
 import { startsEditorChord } from "../shared/menuBar";
 import { isInside, resolvePath } from "../shared/paths";
 import type { Settings, SettingsPatch, SettingsScope } from "../shared/protocol";
+import { resetChatSession } from "./agent/store";
 import { backend, inApp } from "./backend";
 import { commands, DEFAULT_KEYS, keymap, keysFor, onOpenSettings, openCustomizations } from "./commands";
 import { choose } from "./dialogs";
@@ -904,9 +905,15 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 				fallback={
 					<SettingsJsonEditor
 						scope={activeScope()}
-						onSaved={async () => {
+						onSaved={async (savedScope) => {
+							const prevLsp = layers().user.lspPath;
+							const prevModel = layers().user.agentModel;
 							await refreshLayers();
-							if (activeScope() === "user") await refreshInfo();
+							if (savedScope === "user") {
+								if (layers().user.lspPath !== prevLsp) await restartLsp();
+								else await refreshInfo();
+								if (layers().user.agentModel !== prevModel) resetChatSession();
+							}
 						}}
 						onSwitchToUi={() => setJsonMode(false)}
 					/>

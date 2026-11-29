@@ -578,6 +578,8 @@ export async function openFolder(path?: string) {
 	}
 }
 
+let infoRefreshSeq = 0;
+
 /** The rest of openFolder: sends the backend to the folder, and makes it the view's. */
 async function switchFolder(path: string | undefined, seq: number, droppedByChoice: Map<string, number | undefined>, versionOf: (path: string) => number | undefined) {
 	const curBeforeOpen = snapshot(state);
@@ -671,11 +673,14 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	for (const doc of oldDocs) disposeDoc(doc);
 	await Promise.all([loadSettings(true), loadProject()]);
 	if (seq !== openSeq) return;
+	const myInfoSeq = ++infoRefreshSeq;
 	const info = await backend.info();
 	if (seq !== openSeq) return;
-	setState((s) => {
-		s.info = info;
-	});
+	if (myInfoSeq === infoRefreshSeq) {
+		setState((s) => {
+			s.info = info;
+		});
+	}
 	const lsp = await backend.lspState();
 	if (seq !== openSeq) return;
 	setState((s) => {
@@ -686,8 +691,6 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	log(`opened ${workspace.root}`);
 	await restoreTabs();
 }
-
-let infoRefreshSeq = 0;
 
 /** Restarts the language server (re-resolving `lspPath`) and refreshes `state.info` so Settings and StatusBar stay current. */
 export async function restartLsp(): Promise<void> {

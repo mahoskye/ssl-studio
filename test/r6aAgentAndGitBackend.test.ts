@@ -570,6 +570,137 @@ describe("Agent backend security, SSE parser, lifecycle, and 200+ message sessio
 		expect(r2.text).toBe("Part 1 (turn-232)\nPart 2 (turn-232)");
 	});
 
+	test("Agent.ask holds per-session lock across pre-waiter verifyModelAllowed and post-execution fetchAfterMessages", async () => {
+		const ws = join(rootTmp, "agent-session-lock-ws");
+		mkdirSync(ws, { recursive: true });
+		const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
+		const enc = new TextEncoder();
+		const messages: any[] = [];
+		let seq = 0;
+		let promptCount = 0;
+
+		let holdModel = false;
+		let modelHitResolve!: () => void;
+		const modelHit = new Promise<void>((r) => {
+			modelHitResolve = r;
+		});
+		let releaseModel!: () => void;
+		const modelGate = new Promise<void>((r) => {
+			releaseModel = r;
+		});
+
+		let holdAfterMsg = false;
+		let afterMsgHitResolve!: () => void;
+		const afterMsgHit = new Promise<void>((r) => {
+			afterMsgHitResolve = r;
+		});
+		let releaseAfterMsg!: () => void;
+		const afterMsgGate = new Promise<void>((r) => {
+			releaseAfterMsg = r;
+		});
+
+		const srv = trackServer(
+			Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				idleTimeout: 0,
+				async fetch(req) {
+					const url = new URL(req.url);
+					const path = url.pathname;
+					if (path === "/api/info") return Response.json({ data: { version: "2.3.2" } });
+					if (path === "/api/model") {
+						if (holdModel) {
+							holdModel = false;
+							modelHitResolve?.();
+							await modelGate;
+						}
+						return Response.json({
+							data: [{ providerID: "ollama", modelID: "qwen3:14b", name: "Qwen3", capabilities: { tools: true }, variants: [] }],
+						});
+					}
+					if (path === "/api/event") {
+						return new Response(
+							new ReadableStream<Uint8Array>({
+								start(ctrl) {
+									streams.add(ctrl);
+									ctrl.enqueue(enc.encode('data: {"type":"server.connected","data":{}}\n\n'));
+								},
+								cancel(ctrl) {
+									streams.delete(ctrl as any);
+								},
+							}),
+							{ headers: { "content-type": "text/event-stream" } },
+						);
+					}
+					if (path === "/api/session" && req.method === "POST") {
+						return Response.json({ data: { id: "ses_lock" } });
+					}
+					if (path === "/api/session/ses_lock/message") {
+						if (holdAfterMsg && promptCount >= 2) {
+							holdAfterMsg = false;
+							afterMsgHitResolve?.();
+							await afterMsgGate;
+						}
+						const limit = Number(url.searchParams.get("limit") ?? 50);
+						const order = url.searchParams.get("order") ?? "asc";
+						const ordered = order === "desc" ? [...messages].reverse() : [...messages];
+						return Response.json({ data: ordered.slice(0, limit) });
+					}
+					if (path === "/api/session/ses_lock/prompt") {
+						const body = await req.json();
+						promptCount++;
+						setTimeout(() => {
+							messages.push(
+								{ id: `m_${++seq}`, type: "user", text: body.text },
+								{ id: `m_${++seq}`, type: "assistant", content: [{ type: "text", text: `Reply to ${body.text}` }], tokens: { input: 5, output: 5 }, cost: 0 },
+								{ id: `m_${++seq}`, type: "idle", outcome: "succeeded" },
+							);
+							for (const s of streams) {
+								s.enqueue(enc.encode(`data: ${JSON.stringify({ type: "session.execution.succeeded", data: { sessionID: "ses_lock" } })}\n\n`));
+							}
+						}, 10);
+						return Response.json({ data: { id: `inb_${promptCount}` } });
+					}
+					return new Response("not found", { status: 404 });
+				},
+			}),
+		);
+
+		const agent = trackAgent(new Agent(() => {}, () => ws));
+		agent.configure({ serverUrl: `http://127.0.0.1:${srv.port}` });
+
+		// Turn 1 establishes the kept session.
+		const r1 = await agent.ask({ text: "turn-1", keep: true });
+		expect(r1.outcome).toBe("succeeded");
+		expect(r1.text).toBe("Reply to turn-1");
+
+		// Turn 2 pauses first in verifyModelAllowed (pre-waiter), then in fetchAfterMessages (post-waiter).
+		holdModel = true;
+		holdAfterMsg = true;
+		const t2 = agent.ask({ text: "turn-2", sessionID: r1.sessionID, keep: true });
+		await modelHit;
+
+		// Concurrent ask during pre-waiter verifyModelAllowed must be rejected immediately.
+		await expect(agent.ask({ text: "overlap-pre", sessionID: r1.sessionID, keep: true })).rejects.toThrow(/already in progress/i);
+
+		releaseModel();
+		await afterMsgHit;
+
+		// Concurrent ask during post-execution fetchAfterMessages (after waiters.delete) must also be rejected immediately.
+		await expect(agent.ask({ text: "overlap-post", sessionID: r1.sessionID, keep: true })).rejects.toThrow(/already in progress/i);
+
+		releaseAfterMsg();
+		const r2 = await t2;
+		expect(r2.outcome).toBe("succeeded");
+		expect(r2.text).toBe("Reply to turn-2");
+
+		// Lock is released cleanly after Turn 2 finishes so Turn 3 succeeds.
+		const r3 = await agent.ask({ text: "turn-3", sessionID: r1.sessionID, keep: true });
+		expect(r3.outcome).toBe("succeeded");
+		expect(r3.text).toBe("Reply to turn-3");
+		expect(promptCount).toBe(3);
+	});
+
 	test("firstUrl times out and kills hung children, rejects non-loopback stdout URLs, and drains heavy stderr without deadlock", async () => {
 		// 1. Hung child process times out cleanly and is killed.
 		const hung = Bun.spawn(["bun", "-e", "await Bun.sleep(60_000)"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });

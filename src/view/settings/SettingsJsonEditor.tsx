@@ -10,7 +10,7 @@ import { loadSettings, notify, openFile, state } from "../state";
 
 export function SettingsJsonEditor(props: {
 	scope: SettingsScope;
-	onSaved: () => Promise<void> | void;
+	onSaved: (scope: SettingsScope) => Promise<void> | void;
 	onSwitchToUi: () => void;
 }) {
 	const [filePath, setFilePath] = createSignal("");
@@ -83,22 +83,27 @@ export function SettingsJsonEditor(props: {
 
 	const saveJson = async () => {
 		if (saving() || liveProblem()) return;
+		const savedScope = props.scope;
+		const savedRoot = state.workspace?.root ?? "";
 		setSaving(true);
 		setError("");
 		try {
-			const res = await backend.saveSettingsFile(props.scope, draft());
+			const res = await backend.saveSettingsFile(savedScope, draft());
 			await loadSettings();
-			await props.onSaved();
-			await reload(props.scope);
+			await props.onSaved(savedScope);
+			if (props.scope === savedScope && (savedScope !== "workspace" || (state.workspace?.root ?? "") === savedRoot)) {
+				await reload(savedScope);
+			}
 			if (res.strippedUserOnly.length) {
 				notify(
 					`Saved workspace settings. Ignored user-only security keys: ${res.strippedUserOnly.join(", ")}.`,
 				);
 			} else {
-				notify(`Saved ${props.scope === "workspace" ? "Workspace" : "User"} settings.json.`);
+				notify(`Saved ${savedScope === "workspace" ? "Workspace" : "User"} settings.json.`);
 			}
 		} catch (e: any) {
-			setError(String(e?.message ?? e));
+			if (props.scope === savedScope) setError(String(e?.message ?? e));
+			else notify(`Failed to save ${savedScope === "workspace" ? "Workspace" : "User"} settings.json: ${e?.message ?? e}`, "error");
 		} finally {
 			setSaving(false);
 		}

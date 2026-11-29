@@ -326,5 +326,25 @@ describe("Phase 4 — panel, tidy & rich handoff wiring invariants", () => {
 		const factsSrc = readSrc("src/view/lsp/facts.ts");
 		expect(factsSrc.match(/if \(model\.isDisposed\(\)\) return "";/g)?.length).toBeGreaterThanOrEqual(3);
 		expect(readSrc("src/bun/web.ts")).not.toContain("activeAgentSessions.delete(sessionID)");
+
+		// Round 4 invariants: per-session activeSessions lock in Agent, switchFolder infoRefreshSeq guard,
+		// scope-pinned SettingsJsonEditor save with lspPath/agentModel side effects, filtered turns.event &
+		// automation-isolated interrupt() in store.ts, and post-save stale-workspace guards in run.ts and tidy.ts.
+		const bunAgentSrc = readSrc("src/bun/agent.ts");
+		expect(bunAgentSrc).toContain("private activeSessions = new Map<string, symbol>();");
+		expect(bunAgentSrc).toContain("this.activeSessions.set(sessionID, turnLock);");
+		expect(stateSrc).toContain("const myInfoSeq = ++infoRefreshSeq;\n\tconst info = await backend.info();");
+		const jsonEdSrc = readSrc("src/view/settings/SettingsJsonEditor.tsx");
+		expect(jsonEdSrc).toContain("const savedScope = props.scope;");
+		expect(jsonEdSrc).toContain("await props.onSaved(savedScope);");
+		const settingsSrc = readSrc("src/view/Settings.tsx");
+		expect(settingsSrc).toContain("if (layers().user.lspPath !== prevLsp) await restartLsp();");
+		expect(settingsSrc).toContain("if (layers().user.agentModel !== prevModel) resetChatSession();");
+		expect(storeSrc.indexOf("if (!turnMatches) return;")).toBeLessThan(storeSrc.indexOf("turns.event(type, d);"));
+		expect(storeSrc).toContain('if (channel === "automation") log(message, "agent", "info");');
+		const planRunSrc = readSrc("src/view/plan/run.ts");
+		expect(planRunSrc).toContain("const saved = await save(key, { format: false });\n\t\t\t\t\tif (!active()) return;");
+		const tidySrc = readSrc("src/view/agent/tidy.ts");
+		expect(tidySrc).toContain("const saved = await save(key, { format: false });\n\t\t\t\tif (stillActive && !stillActive()) return;");
 	});
 });

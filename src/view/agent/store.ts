@@ -725,7 +725,6 @@ const finishStreaming = (sid: string) => {
 
 on("agent", ({ type, data }) => {
 	const d = data as any;
-	turns.event(type, d);
 	if (type === "status") {
 		const nextStatus = d as AgentStatus;
 		setAgent((s) => {
@@ -740,10 +739,14 @@ on("agent", ({ type, data }) => {
 	const eventSid = typeof d?.sessionID === "string" && d.sessionID ? d.sessionID : "";
 	if (type === "session" && eventSid && activeTurn && !activeTurn.sessionID) {
 		activeTurn.sessionID = eventSid;
+		turns.event(type, d);
 		return;
 	}
 	// Drop late deltas/events belonging to a previous session once the active turn is bound to a sessionID.
 	if (eventSid && activeTurn?.sessionID && eventSid !== activeTurn.sessionID) return;
+	// Drop pre-session late events from an earlier session before the active turn receives its own `session` event.
+	if (eventSid && activeTurn && !activeTurn.sessionID) return;
+	turns.event(type, d);
 	// Automated workflow turns (Tidy, Plan stages) stay isolated from the user's interactive Agent Chat thread.
 	if (activeTurn?.channel === "automation") {
 		if (type === "guard") {
@@ -1018,6 +1021,8 @@ export async function ask(
 export async function interrupt() {
 	if (!turns.busy) return;
 	const first = !turns.stopping;
+	const turnAtStart = activeTurn;
+	const channel = turnAtStart?.channel ?? "chat";
 	setAgent((s) => {
 		s.stopping = true;
 	});
@@ -1026,5 +1031,9 @@ export async function interrupt() {
 	setAgent((s) => {
 		s.stopping = turns.stopping;
 	});
-	if (result === "waiting" && first && turns.stopping) addEntry({ role: "note", text: "Stopping: opencode has not started on this request yet. It will be stopped as soon as it does." });
+	if (result === "waiting" && first && turns.stopping && activeTurn === turnAtStart) {
+		const message = "Stopping: opencode has not started on this request yet. It will be stopped as soon as it does.";
+		if (channel === "automation") log(message, "agent", "info");
+		else addEntry({ role: "note", text: message });
+	}
 }

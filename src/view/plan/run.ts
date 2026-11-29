@@ -542,7 +542,9 @@ export function writeSpec(path: string) {
 						}
 						appliedText = open.model.getValue();
 					}
-					if (!(await save(key, { format: false }))) {
+					const saved = await save(key, { format: false });
+					if (!active()) return;
+					if (!saved) {
 						throw new Error(`${rel(file, root)} was updated in the editor but could not be saved to disk.`);
 					}
 				} else {

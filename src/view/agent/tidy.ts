@@ -125,6 +125,7 @@ async function writeNoteFile(
 	content: string,
 	forceSave = false,
 	onApplied?: (appliedModelText: string) => void,
+	stillActive?: () => boolean,
 ) {
 	const key = canonical(noteFile);
 	const open = documents.get(key);
@@ -133,8 +134,10 @@ async function writeNoteFile(
 		const alreadyApplied = open.model.getValue() === content;
 		if (alreadyApplied || applyText(key, content)) {
 			onApplied?.(open.model.getValue());
-			if (shouldSave && !(await save(key, { format: false }))) {
-				throw new Error(`Could not save ${baseName(noteFile)}.`);
+			if (shouldSave) {
+				const saved = await save(key, { format: false });
+				if (stillActive && !stillActive()) return;
+				if (!saved) throw new Error(`Could not save ${baseName(noteFile)}.`);
 			}
 			return;
 		}
@@ -346,8 +349,8 @@ async function appendToNote(
 	const target = notePath(path, root);
 	const note = (await readNote(path, root)) ?? `# Tidy notes: ${rel(path, root)}\n`;
 	if (stillActive && !stillActive()) return false;
-	await writeNoteFile(target, noteWithEntry(note, heading, entry));
-	return true;
+	await writeNoteFile(target, noteWithEntry(note, heading, entry), false, undefined, stillActive);
+	return !stillActive || stillActive();
 }
 
 /** Runs one step. Whatever goes wrong, the step ends in a state it can be run again from. */
@@ -414,10 +417,16 @@ export async function runStep(index: number) {
 					throw new Error(`${rel(targetNote, pinnedRoot)} was changed after this tidy step read it. Reject and run the step again so that change is not written over.`);
 				}
 				const shouldSave = appliedText === null ? !state.dirty[canonical(targetNote)] : retryNeedsSave;
-				await writeNoteFile(targetNote, final.replace(/\s*$/, "") + "\n", shouldSave, (actual) => {
-					appliedText = actual;
-					retryNeedsSave = shouldSave;
-				});
+				await writeNoteFile(
+					targetNote,
+					final.replace(/\s*$/, "") + "\n",
+					shouldSave,
+					(actual) => {
+						appliedText = actual;
+						retryNeedsSave = shouldSave;
+					},
+					() => mine === generation && stillSameWorkspace(),
+				);
 				if (mine !== generation || !stillSameWorkspace()) return;
 				mark(states.accepted);
 			},

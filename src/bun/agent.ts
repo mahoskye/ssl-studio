@@ -299,6 +299,7 @@ export class Agent implements AgentRuntime {
 	private sessions = new Set<string>();
 	private sessionModels = new Map<string, string>();
 	private seenMessages = new Map<string, Set<string>>();
+	private activeSessions = new Map<string, symbol>();
 	private waiters = new Map<string, Waiter>();
 	private events?: AbortController;
 	private reqAbort?: AbortController;
@@ -331,6 +332,7 @@ export class Agent implements AgentRuntime {
 			waiter.resolve("interrupted");
 		}
 		this.waiters.clear();
+		this.activeSessions.clear();
 		const ids = [...this.sessions];
 		this.sessions.clear();
 		this.sessionModels.clear();
@@ -401,6 +403,7 @@ export class Agent implements AgentRuntime {
 			waiter.resolve("interrupted");
 			this.waiters.delete(sessionID);
 		}
+		this.activeSessions.delete(sessionID);
 		this.sessions.delete(sessionID);
 		this.sessionModels.delete(sessionID);
 		this.seenMessages.delete(sessionID);
@@ -540,6 +543,7 @@ export class Agent implements AgentRuntime {
 			waiter.resolve("interrupted");
 		}
 		this.waiters.clear();
+		this.activeSessions.clear();
 		this.sessions.clear();
 		this.sessionModels.clear();
 		this.seenMessages.clear();
@@ -926,187 +930,204 @@ export class Agent implements AgentRuntime {
 		}
 		let sessionID = input.sessionID && this.sessions.has(input.sessionID) ? input.sessionID : "";
 		const createdNow = !sessionID;
-		if (sessionID && this.waiters.has(sessionID)) {
-			throw new Error("A request is already in progress on this session.");
-		}
+		const turnLock = Symbol("turn");
+		let lockedSessionID: string | null = null;
 		if (sessionID) {
-			// Re-verify kept session's model against current billing/confirmation settings before sending a turn.
-			const keptModel = this.sessionModels.get(sessionID);
-			if (keptModel) {
-				await this.verifyModelAllowed(keptModel);
-				if (this.workspaceEpoch !== wsEpoch || !this.sessions.has(sessionID)) {
-					throw new Error("Session was closed before the request could start.");
-				}
+			if (this.activeSessions.has(sessionID) || this.waiters.has(sessionID)) {
+				throw new Error("A request is already in progress on this session.");
 			}
+			this.activeSessions.set(sessionID, turnLock);
+			lockedSessionID = sessionID;
 		}
-		if (!sessionID) {
-			const model = await this.model();
-			if (this.workspaceEpoch !== wsEpoch) throw new Error("Workspace changed before the agent session could be created.");
-			const modelKey = `${model.providerID}/${model.id}`;
-			const mergedMcp = mergeMcpIntoOpencodeConfig(this.options.serverConfig, this.options.mcpServers ?? []);
-			const allowMcpTools = mergedMcp.activeToolServers.length > 0;
-			const sessionDeny = allowMcpTools ? DENY.filter((action) => !MCP_RESOURCE_TOOLS.has(action)) : DENY;
-			const created = await this.api("POST", "/api/session", {
-				title: input.title ?? "SSL Studio",
-				location: { directory: root },
-				model,
-				permissions: sessionDeny.map((action) => ({ action, resource: "*", effect: "deny" })),
-			});
-			const createdID = created?.data?.id;
-			if (typeof createdID !== "string" || !createdID.trim()) {
-				throw new Error("opencode returned an invalid session ID.");
-			}
-			if (this.workspaceEpoch !== wsEpoch) {
-				void this.api("DELETE", `/api/session/${encodeURIComponent(createdID)}`).catch(() => {});
-				throw new Error("Workspace changed while creating the agent session.");
-			}
-			sessionID = createdID;
-			this.sessions.add(sessionID);
-			this.sessionModels.set(sessionID, modelKey);
-			this.setStatus({ ...this.status, model: modelKey });
-			this.emit("session", { sessionID, title: input.title, model });
-		}
-		if (this.waiters.has(sessionID)) {
-			throw new Error("A request is already in progress on this session.");
-		}
-
-		const encSession = encodeURIComponent(sessionID);
-		const turnAbort = new AbortController();
-		let resolveDone!: (outcome: AgentReply["outcome"]) => void;
-		let settled = false;
-		const waiter: Waiter = {
-			resolve: (outcome) => {
-				if (settled) return;
-				settled = true;
-				resolveDone(outcome);
-			},
-			tools: 0,
-			toolLimit: input.toolLimit,
-			abort: turnAbort,
-		};
-		const done = new Promise<AgentReply["outcome"]>((resolve) => {
-			resolveDone = resolve;
-		});
-		this.waiters.set(sessionID, waiter);
-
-		let turnTimer: ReturnType<typeof setTimeout> | undefined;
-		let returnedReply = false;
 		try {
-			const beforeMessages = ((await this.api("GET", `/api/session/${encSession}/message?limit=50&order=desc`, undefined, undefined, turnAbort.signal))?.data ?? []) as any[];
-			let seenIds = this.seenMessages.get(sessionID);
-			if (!seenIds) {
-				seenIds = new Set<string>();
-				this.seenMessages.set(sessionID, seenIds);
+			if (sessionID) {
+				// Re-verify kept session's model against current billing/confirmation settings before sending a turn.
+				const keptModel = this.sessionModels.get(sessionID);
+				if (keptModel) {
+					await this.verifyModelAllowed(keptModel);
+					if (this.workspaceEpoch !== wsEpoch || !this.sessions.has(sessionID)) {
+						throw new Error("Session was closed before the request could start.");
+					}
+				}
 			}
-			for (const m of beforeMessages) {
-				if (typeof m?.id === "string" && m.id) seenIds.add(m.id);
+			if (!sessionID) {
+				const model = await this.model();
+				if (this.workspaceEpoch !== wsEpoch) throw new Error("Workspace changed before the agent session could be created.");
+				const modelKey = `${model.providerID}/${model.id}`;
+				const mergedMcp = mergeMcpIntoOpencodeConfig(this.options.serverConfig, this.options.mcpServers ?? []);
+				const allowMcpTools = mergedMcp.activeToolServers.length > 0;
+				const sessionDeny = allowMcpTools ? DENY.filter((action) => !MCP_RESOURCE_TOOLS.has(action)) : DENY;
+				const created = await this.api("POST", "/api/session", {
+					title: input.title ?? "SSL Studio",
+					location: { directory: root },
+					model,
+					permissions: sessionDeny.map((action) => ({ action, resource: "*", effect: "deny" })),
+				});
+				const createdID = created?.data?.id;
+				if (typeof createdID !== "string" || !createdID.trim()) {
+					throw new Error("opencode returned an invalid session ID.");
+				}
+				if (this.workspaceEpoch !== wsEpoch) {
+					void this.api("DELETE", `/api/session/${encodeURIComponent(createdID)}`).catch(() => {});
+					throw new Error("Workspace changed while creating the agent session.");
+				}
+				sessionID = createdID;
+				if (this.activeSessions.has(sessionID) || this.waiters.has(sessionID)) {
+					throw new Error("A request is already in progress on this session.");
+				}
+				this.activeSessions.set(sessionID, turnLock);
+				lockedSessionID = sessionID;
+				this.sessions.add(sessionID);
+				this.sessionModels.set(sessionID, modelKey);
+				this.setStatus({ ...this.status, model: modelKey });
+				this.emit("session", { sessionID, title: input.title, model });
 			}
-			const beforeCount = beforeMessages.length;
-			// A copy: the session's own set grows with the turn's messages once it is over.
-			waiter.before = { seen: new Set(seenIds), count: beforeCount };
+			if (this.waiters.has(sessionID)) {
+				throw new Error("A request is already in progress on this session.");
+			}
 
-			const turnTimeout =
-				typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
-					? input.timeoutMs
-					: TURN_TIMEOUT_MS;
-			turnTimer = setTimeout(() => {
-				turnAbort.abort();
-				waiter.resolve("timeout");
-			}, turnTimeout);
+			const encSession = encodeURIComponent(sessionID);
+			const turnAbort = new AbortController();
+			let resolveDone!: (outcome: AgentReply["outcome"]) => void;
+			let settled = false;
+			const waiter: Waiter = {
+				resolve: (outcome) => {
+					if (settled) return;
+					settled = true;
+					resolveDone(outcome);
+				},
+				tools: 0,
+				toolLimit: input.toolLimit,
+				abort: turnAbort,
+			};
+			const done = new Promise<AgentReply["outcome"]>((resolve) => {
+				resolveDone = resolve;
+			});
+			this.waiters.set(sessionID, waiter);
 
+			let turnTimer: ReturnType<typeof setTimeout> | undefined;
+			let returnedReply = false;
 			try {
-				await this.api(
-					"POST",
-					`/api/session/${encSession}/prompt`,
-					{ text: input.text, ...(input.skills?.length ? { skills: input.skills.map((id) => ({ id })) } : {}) },
-					Math.min(Math.max(PROMPT_TIMEOUT_MS, turnTimeout), turnTimeout + 5_000),
-					turnAbort.signal,
-				);
-			} catch (err) {
-				if (!settled) throw err;
-			}
-
-			const outcome = await done;
-			clearTimeout(turnTimer);
-			turnTimer = undefined;
-
-			if (outcome === "timeout") {
-				await this.api("POST", `/api/session/${encSession}/interrupt`).catch(() => {});
-			}
-
-			const fetchAfterMessages = async (): Promise<any[]> => {
-				const first = ((await this.api("GET", `/api/session/${encSession}/message?limit=50&order=desc`))?.data ?? []) as any[];
-				// If a busy turn produced >=50 brand-new messages (none previously seen), widen once so earlier messages aren't dropped.
-				if (first.length >= 50 && seenIds.size > 0 && !first.some((m) => typeof m?.id === "string" && seenIds.has(m.id))) {
-					const wider = ((await this.api("GET", `/api/session/${encSession}/message?limit=200&order=desc`).catch(() => null))?.data ?? null) as any[] | null;
-					if (Array.isArray(wider) && wider.length > first.length) return wider;
+				const beforeMessages = ((await this.api("GET", `/api/session/${encSession}/message?limit=50&order=desc`, undefined, undefined, turnAbort.signal))?.data ?? []) as any[];
+				let seenIds = this.seenMessages.get(sessionID);
+				if (!seenIds) {
+					seenIds = new Set<string>();
+					this.seenMessages.set(sessionID, seenIds);
 				}
-				return first;
-			};
+				for (const m of beforeMessages) {
+					if (typeof m?.id === "string" && m.id) seenIds.add(m.id);
+				}
+				const beforeCount = beforeMessages.length;
+				// A copy: the session's own set grows with the turn's messages once it is over.
+				waiter.before = { seen: new Set(seenIds), count: beforeCount };
 
-			let afterMessages: any[] = [];
-			if (outcome === "interrupted" || outcome === "failed" || outcome === "timeout") {
-				if (this.sessions.has(sessionID)) {
-					try {
-						afterMessages = await fetchAfterMessages();
-					} catch {
-						// Server may have stopped or dropped the connection; never mask the real outcome/failure.
-						afterMessages = [];
+				const turnTimeout =
+					typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+						? input.timeoutMs
+						: TURN_TIMEOUT_MS;
+				turnTimer = setTimeout(() => {
+					turnAbort.abort();
+					waiter.resolve("timeout");
+				}, turnTimeout);
+
+				try {
+					await this.api(
+						"POST",
+						`/api/session/${encSession}/prompt`,
+						{ text: input.text, ...(input.skills?.length ? { skills: input.skills.map((id) => ({ id })) } : {}) },
+						Math.min(Math.max(PROMPT_TIMEOUT_MS, turnTimeout), turnTimeout + 5_000),
+						turnAbort.signal,
+					);
+				} catch (err) {
+					if (!settled) throw err;
+				}
+
+				const outcome = await done;
+				clearTimeout(turnTimer);
+				turnTimer = undefined;
+
+				if (outcome === "timeout") {
+					await this.api("POST", `/api/session/${encSession}/interrupt`).catch(() => {});
+				}
+
+				const fetchAfterMessages = async (): Promise<any[]> => {
+					const first = ((await this.api("GET", `/api/session/${encSession}/message?limit=50&order=desc`))?.data ?? []) as any[];
+					// If a busy turn produced >=50 brand-new messages (none previously seen), widen once so earlier messages aren't dropped.
+					if (first.length >= 50 && seenIds.size > 0 && !first.some((m) => typeof m?.id === "string" && seenIds.has(m.id))) {
+						const wider = ((await this.api("GET", `/api/session/${encSession}/message?limit=200&order=desc`).catch(() => null))?.data ?? null) as any[] | null;
+						if (Array.isArray(wider) && wider.length > first.length) return wider;
+					}
+					return first;
+				};
+
+				let afterMessages: any[] = [];
+				if (outcome === "interrupted" || outcome === "failed" || outcome === "timeout") {
+					if (this.sessions.has(sessionID)) {
+						try {
+							afterMessages = await fetchAfterMessages();
+						} catch {
+							// Server may have stopped or dropped the connection; never mask the real outcome/failure.
+							afterMessages = [];
+						}
+					}
+				} else {
+					afterMessages = await fetchAfterMessages();
+				}
+
+				const newMessages = extractNewMessages(afterMessages, seenIds, beforeCount);
+				for (const m of newMessages) {
+					if (typeof m?.id === "string" && m.id) {
+						seenIds.add(m.id);
+						if (seenIds.size > MAX_SEEN_MESSAGES) {
+							const oldest = seenIds.values().next().value;
+							if (oldest !== undefined) seenIds.delete(oldest);
+						}
 					}
 				}
-			} else {
-				afterMessages = await fetchAfterMessages();
-			}
 
-			const newMessages = extractNewMessages(afterMessages, seenIds, beforeCount);
-			for (const m of newMessages) {
-				if (typeof m?.id === "string" && m.id) {
-					seenIds.add(m.id);
-					if (seenIds.size > MAX_SEEN_MESSAGES) {
-						const oldest = seenIds.values().next().value;
-						if (oldest !== undefined) seenIds.delete(oldest);
-					}
+				const assistant = newMessages.filter((m) => m?.type === "assistant");
+				const parts = extractReplyParts(assistant);
+				const text = assistant
+					.flatMap((m) => (Array.isArray(m.content) ? m.content : []).filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text))
+					.join("\n");
+				const tokens = assistant.reduce((t, m) => ({ input: t.input + (m.tokens?.input ?? 0), output: t.output + (m.tokens?.output ?? 0) }), { input: 0, output: 0 });
+				const cost = assistant.reduce((c, m) => c + (m.cost ?? 0), 0);
+				const error = waiter.blocked
+					? { message: `Stopped: the agent tried ${waiter.blocked}, which opencode runs without a permission check.` }
+					: waiter.overLimit
+						? { message: `Stopped: the agent kept calling tools (more than ${waiter.toolLimit}), which can only waste the turn here.` }
+						: outcome === "timeout"
+							? { message: `The agent turn timed out after ${turnTimeout >= 1000 ? `${Math.round(turnTimeout / 1000)} s` : `${turnTimeout} ms`}.` }
+							: (assistant.map((m) => m.error).find(Boolean) ??
+								// A turn can fail before the model says anything: the model is not there, or its provider does not answer.
+								(outcome === "failed" ? { message: waiter.failure ?? NO_REASON } : undefined));
+
+				returnedReply = true;
+				return {
+					sessionID,
+					text: waiter.blocked ? "" : text,
+					outcome: waiter.blocked || waiter.overLimit ? "interrupted" : outcome,
+					tokens,
+					cost,
+					error: error ? String(error.message ?? JSON.stringify(error)) : undefined,
+					...(!waiter.blocked && parts.length ? { parts } : {}),
+				};
+			} finally {
+				clearTimeout(turnTimer);
+				if (this.waiters.get(sessionID) === waiter) {
+					this.waiters.delete(sessionID);
+				}
+				// Clean up non-kept sessions AND any freshly created `keep: true` session that threw before returning its ID to the caller.
+				if (!input.keep || (createdNow && !returnedReply)) {
+					this.sessions.delete(sessionID);
+					this.sessionModels.delete(sessionID);
+					this.seenMessages.delete(sessionID);
+					void this.api("DELETE", `/api/session/${encSession}`).catch(() => {});
 				}
 			}
-
-			const assistant = newMessages.filter((m) => m?.type === "assistant");
-			const parts = extractReplyParts(assistant);
-			const text = assistant
-				.flatMap((m) => (Array.isArray(m.content) ? m.content : []).filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text))
-				.join("\n");
-			const tokens = assistant.reduce((t, m) => ({ input: t.input + (m.tokens?.input ?? 0), output: t.output + (m.tokens?.output ?? 0) }), { input: 0, output: 0 });
-			const cost = assistant.reduce((c, m) => c + (m.cost ?? 0), 0);
-			const error = waiter.blocked
-				? { message: `Stopped: the agent tried ${waiter.blocked}, which opencode runs without a permission check.` }
-				: waiter.overLimit
-					? { message: `Stopped: the agent kept calling tools (more than ${waiter.toolLimit}), which can only waste the turn here.` }
-					: outcome === "timeout"
-						? { message: `The agent turn timed out after ${turnTimeout >= 1000 ? `${Math.round(turnTimeout / 1000)} s` : `${turnTimeout} ms`}.` }
-						: (assistant.map((m) => m.error).find(Boolean) ??
-							// A turn can fail before the model says anything: the model is not there, or its provider does not answer.
-							(outcome === "failed" ? { message: waiter.failure ?? NO_REASON } : undefined));
-
-			returnedReply = true;
-			return {
-				sessionID,
-				text: waiter.blocked ? "" : text,
-				outcome: waiter.blocked || waiter.overLimit ? "interrupted" : outcome,
-				tokens,
-				cost,
-				error: error ? String(error.message ?? JSON.stringify(error)) : undefined,
-				...(!waiter.blocked && parts.length ? { parts } : {}),
-			};
 		} finally {
-			clearTimeout(turnTimer);
-			if (this.waiters.get(sessionID) === waiter) {
-				this.waiters.delete(sessionID);
-			}
-			// Clean up non-kept sessions AND any freshly created `keep: true` session that threw before returning its ID to the caller.
-			if (!input.keep || (createdNow && !returnedReply)) {
-				this.sessions.delete(sessionID);
-				this.sessionModels.delete(sessionID);
-				this.seenMessages.delete(sessionID);
-				void this.api("DELETE", `/api/session/${encSession}`).catch(() => {});
+			if (lockedSessionID && this.activeSessions.get(lockedSessionID) === turnLock) {
+				this.activeSessions.delete(lockedSessionID);
 			}
 		}
 	}
