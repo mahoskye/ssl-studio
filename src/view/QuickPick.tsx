@@ -3,6 +3,7 @@
 // What it lists is said by the first character in it (src/shared/quickPrefix.ts): the box opens with
 // that character, and typing another, or taking it out, lists something else without closing the box.
 import { FileMark } from "./FileMark";
+import { Icon } from "./Icon";
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js";
 import { createAsyncQuery } from "./asyncQuery";
 import { backend } from "./backend";
@@ -15,21 +16,21 @@ import { Modal } from "./modal";
 import { isPlanPath } from "./plan/model";
 import { fileTier, filterCommands, isScript, matchWords, orderCommands, rankSymbols } from "./quickRank";
 import { csvColumns, mdSections, planStages, symbols as fileSymbols } from "./panels/Objects";
-import { activeDoc, activePath, canonical, documents, markdownMode, openFile, setState, state } from "./state";
+import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMode, openFile, relativeInWorkspace, setState, state, workspaceKey } from "./state";
 import { docs, isMarkdown, isTable } from "./project";
 import { parseCsv } from "../shared/csv";
 import { findHeadingLine } from "../shared/markdownEdit";
 import { csvColumnOutline, hasOutline, markdownSectionTree, planStageOutline, type MarkdownSection } from "../shared/outline";
 import { isCatalog, registryTitle, toneOf } from "../shared/projectDocs";
 import type { DocFile } from "../shared/protocol";
-import { baseName, relativeTo } from "../shared/paths";
+import { baseName } from "../shared/paths";
 import { fileTarget, lineAsked, parseQuickFacets, prefixFor, QUICK_PREFIXES, readQuick, type QuickMode } from "../shared/quickPrefix";
 
 /**
  * `detail` follows the label on its line (a path, a shortcut); `note` is the quieter line below. `stay` keeps the
  * box open after the row is picked: the row changed what the box lists.
  */
-type Item = { label: string; detail?: string; note?: string; divide?: boolean; /** A file's name, for its mark beside the label. */ file?: string; stay?: boolean; run: () => void };
+type Item = { label: string; detail?: string; note?: string; divide?: boolean; /** A file's name, for its mark beside the label. */ file?: string; readOnly?: boolean; stay?: boolean; run: () => void };
 
 const TITLES: Record<QuickMode, string> = {
 	files: "Go to file",
@@ -127,8 +128,8 @@ function Picker(props: { mode: QuickMode }) {
 	const [selected, setSelected] = createSignal(0);
 	const [failed, setFailed] = createSignal("");
 	const close = () => setState((s) => { s.quickPick = null; });
-	const rel = (path: string) => relativeTo(state.workspace?.root, path);
-	const failedKey = createMemo(() => `${mode()}\0${state.workspace?.root ?? ""}`);
+	const rel = (path: string) => relativeInWorkspace(path);
+	const failedKey = createMemo(() => `${mode()}\0${workspaceKey()}`);
 	createEffect(
 		() => failedKey(),
 		() => {
@@ -136,7 +137,7 @@ function Picker(props: { mode: QuickMode }) {
 		},
 	);
 	const [files] = createAsyncQuery(
-		() => (mode() === "files" && state.workspace?.root ? state.workspace.root : (false as const)),
+		() => (mode() === "files" && state.workspace?.root ? `${workspaceKey()}#${state.treeVersion}` : (false as const)),
 		() => {
 			setFailed("");
 			return backend.files().catch((e: any) => {
@@ -304,6 +305,7 @@ function Picker(props: { mode: QuickMode }) {
 				label: f.title || baseName(f.path),
 				detail: [f.status, f.tags.length ? f.tags.slice(0, 2).map((t) => `#${t}`).join(" ") : "", f.rel].filter(Boolean).join(" · "),
 				file: baseName(f.path),
+				readOnly: isPathReadOnly(f.path),
 				run: () => void openFile(f.path, asked.at ? { reveal: asked.at, keep: true } : { keep: true }),
 			}));
 		}
@@ -467,6 +469,7 @@ function Picker(props: { mode: QuickMode }) {
 			return {
 				label: s.name,
 				detail: `${s.containerName ? s.containerName + " · " : ""}${rel(path)}`,
+				readOnly: isPathReadOnly(path),
 				run: () => void openFile(path, { reveal: { line: r.start.line + 1, column: r.start.character + 1 } }),
 			};
 		});
@@ -652,6 +655,11 @@ function Picker(props: { mode: QuickMode }) {
 							onMouseDown={(e) => e.button === 0 && (e.preventDefault(), pick(item))}
 						>
 							<Show when={item.file}>{(name) => <FileMark name={name()} />}</Show>
+							<Show when={item.readOnly}>
+								<span class="quick-ro-lock" title="Read-only folder">
+									<Icon name="lock" />
+								</span>
+							</Show>
 							<span class="label">{item.label}</span>
 							<span class={["detail", { "quick-keys": mode() === "commands" }]}>
 								{item.detail}

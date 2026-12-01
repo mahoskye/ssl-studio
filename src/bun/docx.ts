@@ -449,8 +449,11 @@ function parseSizeAndAlt(raw: string): { alt: string; width?: number; height?: n
 
 const ESCAPES_RELATIVE = /^\.\.(?:[\\/]|$)/;
 
-export function isWithinRoot(rootDir: string, candidate: string): boolean {
-	const resolvedRoot = resolve(rootDir);
+export function isWithinRoot(rootDir: string | readonly string[], candidate: string): boolean {
+	if (Array.isArray(rootDir)) {
+		return rootDir.some((r) => isWithinRoot(r, candidate));
+	}
+	const resolvedRoot = resolve(rootDir as string);
 	const resolvedCand = resolve(candidate);
 	const rel = relative(resolvedRoot, resolvedCand);
 	if (ESCAPES_RELATIVE.test(rel) || isAbsolute(rel)) return false;
@@ -507,6 +510,7 @@ function resolveFolderUnderRoot(workspaceRoot: string | undefined, folder: strin
 type DocxContext = {
 	baseDir?: string;
 	workspaceRoot?: string;
+	workspaceRoots?: readonly string[];
 	attachmentsFolder?: string;
 	docsFolder?: string;
 	mermaidPngs?: Record<string, string>;
@@ -565,6 +569,7 @@ function createDocxContext(
 	const ctx: DocxContext = {
 		baseDir: options.baseDir,
 		workspaceRoot: options.workspaceRoot,
+		workspaceRoots: options.workspaceRoots,
 		attachmentsFolder: options.attachmentsFolder,
 		docsFolder: options.docsFolder,
 		mermaidPngs: options.mermaidPngs,
@@ -687,7 +692,12 @@ function createDocxContext(
 			}
 
 			const boundary = ctx.workspaceRoot || ctx.baseDir;
-			if (!boundary || !clean) return null;
+			const boundaries = ctx.workspaceRoots?.length
+				? ctx.workspaceRoots
+				: boundary
+					? [boundary]
+					: [];
+			if (!boundaries.length || !clean) return null;
 
 			const attachDir = resolveFolderUnderRoot(ctx.workspaceRoot, ctx.attachmentsFolder);
 			const docsDir = resolveFolderUnderRoot(ctx.workspaceRoot, ctx.docsFolder);
@@ -699,7 +709,7 @@ function createDocxContext(
 			};
 
 			if (clean.startsWith("/")) {
-				if (ctx.workspaceRoot) pushCand(join(ctx.workspaceRoot, clean.slice(1)));
+				for (const r of boundaries) pushCand(join(r, clean.slice(1)));
 			} else {
 				if (ctx.baseDir) {
 					pushCand(resolve(ctx.baseDir, clean));
@@ -715,16 +725,16 @@ function createDocxContext(
 					pushCand(join(docsDir, "attachments", clean));
 					pushCand(join(docsDir, "attachments", basename(clean)));
 				}
-				if (ctx.workspaceRoot) {
-					pushCand(join(ctx.workspaceRoot, "docs", "attachments", clean));
-					pushCand(join(ctx.workspaceRoot, "docs", "attachments", basename(clean)));
-					pushCand(join(ctx.workspaceRoot, clean));
-					pushCand(join(ctx.workspaceRoot, "assets", clean));
+				for (const r of boundaries) {
+					pushCand(join(r, "docs", "attachments", clean));
+					pushCand(join(r, "docs", "attachments", basename(clean)));
+					pushCand(join(r, clean));
+					pushCand(join(r, "assets", clean));
 				}
 			}
 
 			for (const cand of candidates) {
-				if (!isWithinRoot(boundary, cand)) continue;
+				if (!isWithinRoot(boundaries, cand)) continue;
 				try {
 					if (!existsSync(cand)) continue;
 					const st = statSync(cand);
@@ -1809,6 +1819,7 @@ export type DocxBuildOptions = {
 	markdown: string;
 	baseDir?: string;
 	workspaceRoot?: string;
+	workspaceRoots?: readonly string[];
 	attachmentsFolder?: string;
 	docsFolder?: string;
 	meta?: Record<string, string>;

@@ -10,6 +10,8 @@ import { loadSettings, notify, openFile, state } from "../state";
 
 export function SettingsJsonEditor(props: {
 	scope: SettingsScope;
+	folderRoot?: string;
+	readOnly?: boolean;
 	onSaved: (scope: SettingsScope, prevEffectiveModel?: string) => Promise<void> | void;
 	onSwitchToUi: () => void;
 }) {
@@ -28,12 +30,12 @@ export function SettingsJsonEditor(props: {
 		disposed = true;
 	});
 
-	const reload = async (scope: SettingsScope, preserveDraftAfterEditSeq?: number) => {
+	const reload = async (scope: SettingsScope, folderRoot?: string, preserveDraftAfterEditSeq?: number) => {
 		const seq = ++reqSeq;
 		if (preserveDraftAfterEditSeq === undefined) setLoading(true);
 		setError("");
 		try {
-			const res = await backend.settingsFile(scope);
+			const res = await backend.settingsFile(scope, folderRoot);
 			if (disposed || seq !== reqSeq) return;
 			setFilePath(res.path);
 			setExists(res.exists);
@@ -52,9 +54,9 @@ export function SettingsJsonEditor(props: {
 	};
 
 	createEffect(
-		() => [props.scope, state.workspace?.root ?? ""] as const,
-		([scope]) => {
-			void reload(scope);
+		() => [props.scope, props.folderRoot ?? "", state.workspace?.root ?? ""] as const,
+		([scope, folderRoot]) => {
+			void reload(scope, folderRoot || undefined);
 		},
 	);
 
@@ -80,7 +82,7 @@ export function SettingsJsonEditor(props: {
 	});
 
 	const formatJson = () => {
-		if (liveProblem()) return;
+		if (props.readOnly || liveProblem()) return;
 		try {
 			const parsed = JSON.parse(draft().trim() ? draft() : "{}");
 			editSeq++;
@@ -91,33 +93,38 @@ export function SettingsJsonEditor(props: {
 	};
 
 	const saveJson = async () => {
-		if (saving() || liveProblem()) return;
+		if (props.readOnly || saving() || liveProblem()) return;
 		const savedScope = props.scope;
+		const savedFolderRoot = props.folderRoot;
 		const savedRoot = snapshot(state).workspace?.root ?? "";
 		const myEditSeq = editSeq;
 		const prevEffectiveModel = snapshot(state).settings.agentModel;
 		const textToSave = draft();
 		const isStillShowing = () =>
-			!disposed && props.scope === savedScope && (savedScope !== "workspace" || (snapshot(state).workspace?.root ?? "") === savedRoot);
+			!disposed &&
+			props.scope === savedScope &&
+			(savedScope !== "folder" || props.folderRoot === savedFolderRoot) &&
+			(savedScope === "user" || (snapshot(state).workspace?.root ?? "") === savedRoot);
 		setSaving(true);
 		setError("");
+		const scopeLabel = savedScope === "folder" ? "Folder" : savedScope === "workspace" ? "Workspace" : "User";
 		try {
-			const res = await backend.saveSettingsFile(savedScope, textToSave);
+			const res = await backend.saveSettingsFile(savedScope, textToSave, savedFolderRoot);
 			await loadSettings();
 			if (isStillShowing()) {
-				await reload(savedScope, myEditSeq);
+				await reload(savedScope, savedFolderRoot, myEditSeq);
 			}
 			await props.onSaved(savedScope, prevEffectiveModel);
 			if (res.strippedUserOnly.length) {
 				notify(
-					`Saved workspace settings. Ignored user-only security keys: ${res.strippedUserOnly.join(", ")}.`,
+					`Saved ${scopeLabel.toLowerCase()} settings. Ignored user-only security keys: ${res.strippedUserOnly.join(", ")}.`,
 				);
 			} else {
-				notify(`Saved ${savedScope === "workspace" ? "Workspace" : "User"} settings.json.`);
+				notify(`Saved ${scopeLabel} settings.json.`);
 			}
 		} catch (e: any) {
 			if (isStillShowing()) setError(String(e?.message ?? e));
-			else notify(`Failed to save ${savedScope === "workspace" ? "Workspace" : "User"} settings.json: ${e?.message ?? e}`, "error");
+			else notify(`Failed to save ${scopeLabel} settings.json: ${e?.message ?? e}`, "error");
 		} finally {
 			if (!disposed) setSaving(false);
 		}
@@ -135,9 +142,15 @@ export function SettingsJsonEditor(props: {
 				<div class="settings-json-meta">
 					<Icon name="json" />
 					<span class="settings-json-path" title={filePath()}>
-						{filePath() || (props.scope === "workspace" ? ".ssl-studio/settings.json" : "settings.json")}
+						{filePath() || (props.scope !== "user" ? ".ssl-studio/settings.json" : "settings.json")}
 					</span>
-					<Show when={!exists()}>
+					<Show when={props.readOnly}>
+						<span class="settings-pill lock">
+							<Icon name="lock" />
+							<span>Read-only</span>
+						</span>
+					</Show>
+					<Show when={!exists() && !props.readOnly}>
 						<span class="settings-pill muted">New file on save</span>
 					</Show>
 					<Show when={dirty()}>
@@ -145,14 +158,14 @@ export function SettingsJsonEditor(props: {
 					</Show>
 				</div>
 				<div class="settings-json-acts">
-					<button type="button" disabled={Boolean(liveProblem()) || loading()} onClick={formatJson}>
+					<button type="button" disabled={Boolean(props.readOnly) || Boolean(liveProblem()) || loading()} onClick={formatJson}>
 						Format
 					</button>
-					<button type="button" disabled={!dirty() || loading()} onClick={() => { editSeq++; setDraft(originalText()); }}>
+					<button type="button" disabled={Boolean(props.readOnly) || !dirty() || loading()} onClick={() => { editSeq++; setDraft(originalText()); }}>
 						Revert
 					</button>
 					<Show when={inWorkspace() && exists()}>
-						<button type="button" title="Open .ssl-studio/settings.json in Monaco" onClick={openInMonaco}>
+						<button type="button" title="Open settings file in Monaco" onClick={openInMonaco}>
 							<Icon name="go-to-file" />
 							<span>Open File</span>
 						</button>
@@ -160,7 +173,7 @@ export function SettingsJsonEditor(props: {
 					<button
 						type="button"
 						class="primary"
-						disabled={saving() || loading() || Boolean(liveProblem()) || !dirty()}
+						disabled={Boolean(props.readOnly) || saving() || loading() || Boolean(liveProblem()) || !dirty()}
 						onClick={() => void saveJson()}
 					>
 						{saving() ? "Saving…" : "Save JSON"}
@@ -168,14 +181,14 @@ export function SettingsJsonEditor(props: {
 				</div>
 			</div>
 
-			<Show when={props.scope === "workspace"}>
+			<Show when={props.scope !== "user"}>
 				<p class="settings-json-note">
 					<Icon name="lock" />
 					<span>
 						Security keys (<code>lspPath</code>, <code>agentServerUrl</code>, <code>agentServerConfig</code>,{" "}
 						<code>agentOwnModels</code>, <code>agentModel</code>, <code>debugServerUrl</code>,{" "}
 						<code>debugServerAuthMode</code>, <code>debugAdapterCommand</code>, <code>debugAdapterArgs</code>,{" "}
-						<code>debugDefaultBackend</code>, and keybindings) are ignored in Workspace settings and must be set in{" "}
+						<code>debugDefaultBackend</code>, and keybindings) are ignored in Workspace and Folder settings and must be set in{" "}
 						<strong>User</strong> settings.
 					</span>
 				</p>
@@ -189,11 +202,13 @@ export function SettingsJsonEditor(props: {
 
 			<textarea
 				class="settings-json-editor"
-				aria-label={`${props.scope === "workspace" ? "Workspace" : "User"} settings.json`}
+				aria-label={`${props.scope === "folder" ? "Folder" : props.scope === "workspace" ? "Workspace" : "User"} settings.json`}
 				spellcheck="false"
+				readonly={Boolean(props.readOnly)}
 				disabled={loading()}
 				value={draft()}
 				onInput={(e) => {
+					if (props.readOnly) return;
 					editSeq++;
 					setDraft(e.currentTarget.value);
 				}}

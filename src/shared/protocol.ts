@@ -30,7 +30,44 @@ import type { GitStatus } from "./gitStatus";
 
 export type Entry = { name: string; path: string; kind: "file" | "dir"; size: number };
 
-export type Workspace = { root: string; name: string };
+export type WorkspaceFolder = {
+	/** Resolved absolute path to the folder root. */
+	path: string;
+	/** Display name (custom workspace alias or folder basename). */
+	name: string;
+	/** True for the single primary folder (owns project.toml, Docs, Tickets, Schema, default cwd). */
+	primary?: boolean;
+	/** True when this folder is locked read-only (ADR 0056). */
+	readOnly?: boolean;
+};
+
+export type Workspace = {
+	/** Primary folder's absolute path (always matches the primary folder in `folders`). */
+	root: string;
+	/** Display name (workspace file stem, `<primary> (Workspace)`, or folder basename). */
+	name: string;
+	/** Stable identity key for workspace-wide state (`workspaceFile` or primary root). */
+	id?: string;
+	/** Absolute path to the `.ssl-workspace` or `.code-workspace` file when file-backed. */
+	workspaceFile?: string;
+	/** Ordered list of open folders (always non-empty on live workspaces; exactly one `primary: true`). */
+	folders?: WorkspaceFolder[];
+};
+
+export type WorkspaceGitRepo = {
+	/** Absolute path of the workspace folder representing this repository. */
+	root: string;
+	/** Resolved top-level directory of the git repository (null when `root` is not inside a git repository). */
+	repoTop?: string | null;
+	/** Display name of the workspace folder. */
+	name: string;
+	/** All workspace folder roots sharing this repository top-level directory. */
+	folderRoots?: string[];
+	/** True when this repository covers a read-only workspace folder (disables mutating git actions). */
+	readOnly?: boolean;
+	/** Git status for this folder/repository (null outside a git repository). */
+	status: GitStatus | null;
+};
 
 /**
  * A file as it was read. `encoding` is what its text is written in. A file that is not text (`binary`) has no text
@@ -435,7 +472,7 @@ export type DocAuditResult = {
 	truncatedFolders?: { folder: string; limit: number; total?: number }[];
 };
 
-export type SettingsScope = "user" | "workspace";
+export type SettingsScope = "user" | "workspace" | "folder";
 /** What to change in one settings file. A value of null takes the setting out of that file. */
 export type SettingsPatch = { [K in keyof Settings]?: Settings[K] | null };
 
@@ -443,8 +480,24 @@ export type LspState = { state: "starting" | "running" | "restarting" | "stopped
 
 export interface BackendApi {
 	info(): Promise<Info>;
-	/** Opens `path`, or asks with a folder dialog when it is absent. Null when cancelled. */
+	/** Opens `path` (a folder OR a `.ssl-workspace`/`.code-workspace` file), or asks with a folder dialog when absent. Null when cancelled. */
 	openFolder(path?: string): Promise<Workspace | null>;
+	/** Opens a `.ssl-workspace` or `.code-workspace` file, or asks with a file dialog when `path` is absent. Null when cancelled. */
+	openWorkspace(path?: string): Promise<Workspace | null>;
+	/** Adds a folder to the open workspace (or opens it when none is open). Null when cancelled. */
+	addWorkspaceFolder(path?: string, options?: { readOnly?: boolean; primary?: boolean; name?: string }): Promise<Workspace | null>;
+	/** Removes a folder from a multi-root workspace (throws when trying to remove the sole remaining folder). */
+	removeWorkspaceFolder(path: string): Promise<Workspace>;
+	/** Updates per-folder flags (`primary`, `readOnly`, or display `name`) in the open workspace. */
+	setWorkspaceFolderOptions(path: string, options: { primary?: boolean; readOnly?: boolean; name?: string }): Promise<Workspace>;
+	/** Reorders the folders in the open workspace. */
+	reorderWorkspaceFolders(paths: string[]): Promise<Workspace>;
+	/** Saves the open workspace configuration to `<dir>/<fileName>` (`.ssl-workspace`). Null when cancelled. */
+	saveWorkspaceAs(dir?: string, fileName?: string): Promise<Workspace | null>;
+	/** Closes the active workspace back to the Welcome screen. */
+	closeWorkspace(): Promise<void>;
+	/** Opens a new independent window (Electrobun desktop); returns false in browser host. */
+	newWindow(target?: string): Promise<boolean>;
 	workspace(): Promise<Workspace | null>;
 	recent(): Promise<string[]>;
 	removeRecent(path: string): Promise<string[]>;
@@ -466,43 +519,45 @@ export interface BackendApi {
 	rename(from: string, to: string): Promise<void>;
 	/** Keeps a file as it is on disk now in its local history, where it is text: before something is about to write over it. */
 	historyKeep(path: string): Promise<void>;
-	/** What git says has changed in the workspace, each file by its whole path. Null when it is not in a repository, or there is no git. */
-	gitStatus(): Promise<GitStatus | null>;
+	/** What git says has changed in the workspace (or `repoRoot`), each file by its whole path. Null outside a repo or without git. */
+	gitStatus(repoRoot?: string): Promise<GitStatus | null>;
+	/** Git status for every folder/repository in the open workspace (deduplicated by shared repo top-level). */
+	gitRepos(): Promise<WorkspaceGitRepo[]>;
 	/** A file's text in the last commit ("head") or as it is staged ("index"); null when it was not there, or was not text. */
 	gitBase(path: string, from: "head" | "index"): Promise<string | null>;
 	/** Recent Git commits touching `path` (following renames). Empty outside a repository. */
 	gitLog(path: string, limit?: number): Promise<GitCommit[]>;
 	/** Local Git commits whose subject/body mentions `ticketKey`, with changed file paths (ADR 0022). */
-	gitTicketLog(ticketKey: string, limit?: number): Promise<TicketGitCommit[]>;
+	gitTicketLog(ticketKey: string, limit?: number, repoRoot?: string): Promise<TicketGitCommit[]>;
 	/** Recent local Git commits on HEAD with branch/tag refs, parent SHAs, and changed files (ADR 0022). */
-	gitRecentLog(limit?: number): Promise<GitGraphCommit[]>;
-	/** Initializes a new local Git repository in the workspace folder when none encloses it (ADR 0022). */
-	gitInit(): Promise<GitActionResult>;
+	gitRecentLog(limit?: number, repoRoot?: string): Promise<GitGraphCommit[]>;
+	/** Initializes a new local Git repository in the workspace folder (or `repoRoot`) when none encloses it (ADR 0022). */
+	gitInit(repoRoot?: string): Promise<GitActionResult>;
 	/** A file's text at a specific Git commit SHA (using its path in that commit when renamed). Null when binary or absent. */
 	gitShow(path: string, sha: string, repoPath?: string): Promise<string | null>;
 	/** Local unified diff (staged or working tree), optionally filtered to specific workspace paths and byte-capped (ADR 0022). */
-	gitDiff(options?: { staged?: boolean; paths?: string[]; maxBytes?: number }): Promise<string>;
+	gitDiff(options?: { staged?: boolean; paths?: string[]; maxBytes?: number; repoRoot?: string }): Promise<string>;
 	/** Local Git tags sorted newest first (ADR 0022). */
-	gitTags(): Promise<{ name: string; sha: string; time: number }[]>;
+	gitTags(repoRoot?: string): Promise<{ name: string; sha: string; time: number }[]>;
 	/** Short/full HEAD commit SHA for audit manifests (null outside git or unborn HEAD). */
-	gitHeadSha(): Promise<string | null>;
+	gitHeadSha(repoRoot?: string): Promise<string | null>;
 	/** Local Git commits in `from..to` range with changed file statuses (ADR 0022). */
-	gitRangeLog(from: string, to?: string, limit?: number): Promise<TicketGitCommit[]>;
+	gitRangeLog(from: string, to?: string, limit?: number, repoRoot?: string): Promise<TicketGitCommit[]>;
 	/** Before (`sha~1`) and after (`sha`) file text for a single Git commit diff. */
 	gitCommitFile(path: string, sha: string, repoPath?: string): Promise<{ before: string | null; after: string | null }>;
 	/** Single-line Git blame attribution (`git blame -L line,line --porcelain`). Null outside a repo or on untracked lines. */
 	gitBlameLine(path: string, line: number): Promise<GitBlameLine | null>;
 	/** Local Git branches sorted with current branch first. Null outside a repository. */
-	gitBranches(): Promise<GitBranchesResult | null>;
+	gitBranches(repoRoot?: string): Promise<GitBranchesResult | null>;
 	/** Switches to an existing local Git branch. */
-	gitCheckout(branch: string): Promise<GitActionResult>;
+	gitCheckout(branch: string, repoRoot?: string): Promise<GitActionResult>;
 	/** Pushes, pops, or lists local Git stash entries. */
-	gitStash(action: "push" | "pop" | "list", message?: string): Promise<GitStashResult>;
+	gitStash(action: "push" | "pop" | "list", message?: string, repoRoot?: string): Promise<GitStashResult>;
 	/** Puts files into the next commit as they are now; takes them out of it again. */
 	gitStage(paths: string[]): Promise<void>;
 	gitUnstage(paths: string[]): Promise<void>;
 	/** Commits what is staged. Says what git said of it, in a line. */
-	gitCommit(message: string): Promise<string>;
+	gitCommit(message: string, repoRoot?: string): Promise<string>;
 	/**
 	 * Lets a file's changes that are not staged go: a followed file goes back to what git has of it, and a file git
 	 * does not follow goes to the trash. The file as it was is kept in its local history first.
@@ -652,12 +707,12 @@ export interface BackendApi {
 	/** The links by name ([[name]]) in the workspace's Markdown documents, as they stand on disk. */
 	namesIn(): Promise<NameIn[]>;
 	/** `problems`: a settings file that is there and does not read as settings, by its path and the place that is wrong; none of it is used. */
-	settings(): Promise<{ effective: Settings; user: Partial<Settings>; workspace: Partial<Settings>; problems?: string[] }>;
-	saveSettings(scope: SettingsScope, patch: SettingsPatch): Promise<Settings>;
-	/** Reads the raw JSON text of User or Workspace `settings.json` for the Settings (JSON) view. */
-	settingsFile(scope: SettingsScope): Promise<{ path: string; text: string; exists: boolean; inWorkspace: boolean }>;
-	/** Validates and atomically writes raw JSON text for User or Workspace `settings.json`. */
-	saveSettingsFile(scope: SettingsScope, text: string): Promise<{ effective: Settings; strippedUserOnly: string[] }>;
+	settings(folderRoot?: string): Promise<{ effective: Settings; user: Partial<Settings>; workspace: Partial<Settings>; folder?: Partial<Settings>; problems?: string[] }>;
+	saveSettings(scope: SettingsScope, patch: SettingsPatch, folderRoot?: string): Promise<Settings>;
+	/** Reads the raw JSON text of User, Workspace, or Folder settings for the Settings (JSON) view. */
+	settingsFile(scope: SettingsScope, folderRoot?: string): Promise<{ path: string; text: string; exists: boolean; inWorkspace: boolean; readOnly?: boolean }>;
+	/** Validates and atomically writes raw JSON text for User, Workspace, or Folder settings. */
+	saveSettingsFile(scope: SettingsScope, text: string, folderRoot?: string): Promise<{ effective: Settings; strippedUserOnly: string[] }>;
 	/** Discovers Instructions, Skills, Custom Agents, Prompt Files, and MCP Servers across Workspace and User scopes (ADR 0053). */
 	customizations(): Promise<AgentCustomizationsSnapshot>;
 	/** Reads a customization file inside an allowed workspace or user customization directory. */
@@ -760,6 +815,8 @@ export type BackendEvents = {
 	terminalExit: { id: string; exitCode: number | null; signal?: string | null };
 	/** Debugger session state transitions, output, SQL trace, Data Source results, and DB diffs (ADR 0055). */
 	debug: DebugEvent;
+	/** Emitted when workspace folders, primary designation, read-only flags, or workspace file change (ADR 0056). */
+	workspaceChanged: { workspace: Workspace | null };
 };
 
 export type AgentModel = { providerID: string; id: string; name: string; local: boolean; tools: boolean; variants: string[] };

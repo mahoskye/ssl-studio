@@ -19,7 +19,7 @@ import { docAuditData, refreshDocAudit } from "../docAudit";
 import { monaco } from "../editor/monaco";
 import { diagnostics } from "../lsp/session";
 import { size } from "../StatusBar";
-import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, notify, openFile, save, setState, state } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, isInsideWorkspace, isPrimaryReadOnly, notify, openFile, relativeInWorkspace, save, setState, state } from "../state";
 import { baseName, dirName, isInside, relativeTo } from "../../shared/paths";
 import { symbols } from "./Objects";
 import { SeverityMark, SEVERITY } from "./Problems";
@@ -881,7 +881,7 @@ export function Health() {
 		const CREATE_DOC = "Create schema doc…";
 		const ADD_CSV = "Add to database.csv";
 		const SHOW = "Show in the Explorer";
-		const inWs = Boolean(state.workspace && isInside(state.workspace.root, ref.path));
+		const inWs = isInsideWorkspace(ref.path);
 		const items: RowMenuEntry[] = [OPEN, "separator", CREATE_DOC, ADD_CSV, ...(inWs ? (["separator", SHOW] as RowMenuEntry[]) : [])];
 		const picked = await chooseFromMenu(ref.object, items, at);
 		if (picked === OPEN) await openFile(ref.path, { reveal: { line: ref.line } });
@@ -991,7 +991,7 @@ export function Health() {
 				: issue.fix?.kind === "reciprocal-adr"
 					? `Add ${issue.fix.field}: ${issue.fix.value}`
 					: "";
-		const inWs = Boolean(state.workspace && isInside(state.workspace.root, issue.path));
+		const inWs = isInsideWorkspace(issue.path);
 		const items: RowMenuEntry[] = [
 			OPEN,
 			...(FIX ? (["separator", FIX] as RowMenuEntry[]) : []),
@@ -1026,7 +1026,7 @@ export function Health() {
 		const PREVIEW = "Preview image";
 		const SHOW = "Show in the Explorer";
 		const TRASH = "Move to trash…";
-		const inWs = Boolean(state.workspace && isInside(state.workspace.root, imgPath));
+		const inWs = isInsideWorkspace(imgPath);
 		const items: RowMenuEntry[] = [PREVIEW, ...(inWs ? [SHOW] : []), "separator", { label: TRASH, value: TRASH, danger: true }];
 		const picked = await chooseFromMenu(baseName(imgPath), items, at);
 		if (picked === PREVIEW) await openFile(imgPath);
@@ -1488,9 +1488,8 @@ export function Health() {
 	const activeRelativeDir = createMemo(() => {
 		const path = activePath();
 		if (!path) return "";
-		const root = state.workspace?.root;
-		if (!root || !isInside(root, path)) return "";
-		const rel = relativeTo(root, path).split("\\").join("/");
+		if (!isInsideWorkspace(path)) return "";
+		const rel = relativeInWorkspace(path).split("\\").join("/");
 		const dir = dirName(rel);
 		return dir === "." || dir === rel ? "" : dir;
 	});
@@ -1550,6 +1549,12 @@ export function Health() {
 					<Icon name="ellipsis" />
 				</Menu>
 			</div>
+			<Show when={isPrimaryReadOnly()}>
+				<div class="panel-ro-banner" role="status">
+					<Icon name="lock" />
+					<span>Primary folder is read-only — audits remain live; quick fixes and doc repairs are disabled.</span>
+				</div>
+			</Show>
 
 			{/* Top-level scope split: active document vs workspace-wide project governance */}
 			<div class="health-tabs" role="tablist" aria-label="Health scope">

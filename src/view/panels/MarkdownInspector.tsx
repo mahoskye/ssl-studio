@@ -89,7 +89,7 @@ import {
 	unlinkSchemaDocSql,
 	withTitleFrontMatter,
 } from "../projectDocs";
-import { activePath, canonical, documents, holdsPendingEdit, markdownMode, notify, openFile, save, setState, state } from "../state";
+import { activePath, canonical, documents, holdsPendingEdit, isPathReadOnly, markdownMode, notify, openFile, save, setState, state } from "../state";
 import {
 	chooseDefaultLinksTab,
 	computeMinimalTextChange,
@@ -212,7 +212,7 @@ export function MarkdownInspector() {
 	});
 	const isRead = createMemo(() => {
 		const p = path();
-		return Boolean(p && markdownMode(p) === "read");
+		return Boolean(p && (markdownMode(p) === "read" || isPathReadOnly(p)));
 	});
 
 	const [text, setText] = createSignal("");
@@ -1764,6 +1764,12 @@ export function MarkdownInspector() {
 
 	return (
 		<div class="md-inspector" aria-label="Markdown document information">
+			<Show when={path() && isPathReadOnly(path()!)}>
+				<div class="panel-ro-banner" role="status">
+					<Icon name="lock" />
+					<span>Read-only file — metadata and frontmatter editing are disabled.</span>
+				</div>
+			</Show>
 			{/* Compact Action Strip */}
 			<div class="md-insp-toolbar" role="toolbar" aria-label="Document actions">
 				<Show when={!isRead()}>

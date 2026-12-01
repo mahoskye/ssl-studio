@@ -1,0 +1,563 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { BackendEvents } from "../src/shared/protocol";
+import { parseWorkspaceFile, serializeWorkspaceFile } from "../src/shared/workspaceFile";
+import { createBackend, type Host } from "../src/bun/backend";
+import { markdownToDocx } from "../src/bun/docx";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "ssl-studio-multiroot-"): string {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+	tempDirs.push(dir);
+	return dir;
+}
+
+function makeTestHost(opts: {
+	restrictPaths?: boolean;
+	kind?: "app" | "browser";
+	onEvent?: <K extends keyof BackendEvents>(event: K, payload: BackendEvents[K]) => void;
+	onNewWindow?: (target?: string) => boolean;
+} = {}): { host: Host; events: { event: keyof BackendEvents; payload: unknown }[]; trashed: string[] } {
+	const events: { event: keyof BackendEvents; payload: unknown }[] = [];
+	const trashed: string[] = [];
+	const host: Host = {
+		app: "0.1.0-test",
+		kind: opts.kind ?? "app",
+		restrictPaths: opts.restrictPaths,
+		emit: (event, payload) => {
+			events.push({ event, payload });
+			opts.onEvent?.(event, payload);
+		},
+		pick: async () => null,
+		trash: async (path) => {
+			trashed.push(path);
+			rmSync(path, { recursive: true, force: true });
+		},
+		newWindow: opts.onNewWindow,
+		quit: () => {},
+	};
+	return { host, events, trashed };
+}
+
+function runGit(cwd: string, args: string[]) {
+	const res = Bun.spawnSync(["git", ...args], {
+		cwd,
+		stdout: "pipe",
+		stderr: "pipe",
+		env: {
+			...process.env,
+			GIT_AUTHOR_NAME: "Test Dev",
+			GIT_AUTHOR_EMAIL: "test@example.com",
+			GIT_COMMITTER_NAME: "Test Dev",
+			GIT_COMMITTER_EMAIL: "test@example.com",
+		},
+	});
+	if (res.exitCode !== 0) {
+		throw new Error(`git ${args.join(" ")} failed: ${Buffer.from(res.stderr).toString("utf8")}`);
+	}
+}
+
+function initTestRepo(cwd: string) {
+	runGit(cwd, ["init"]);
+	runGit(cwd, ["config", "user.name", "Test Dev"]);
+	runGit(cwd, ["config", "user.email", "test@example.com"]);
+}
+
+afterEach(() => {
+	while (tempDirs.length) {
+		const dir = tempDirs.pop()!;
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {
+			// Best-effort cleanup.
+		}
+	}
+});
+
+describe("ADR 0056: .ssl-workspace / .code-workspace JSONC format", () => {
+	test("parses JSONC comments, trailing commas, relative paths, and preserves unknown VS Code fields on round-trip", () => {
+		const base = makeTempDir();
+		const wsFile = join(base, "team.code-workspace");
+		const raw = `{
+			// Team workspace with comments and trailing commas
+			"folders": [
+				{ "path": "./app", "name": "Primary App", "primary": true, "customKey": 42, },
+				{ "path": "../shared-ref", "name": "Shared Ref", "readOnly": true },
+			],
+			"settings": {
+				"fontSize": 15,
+				"wordWrap": true,
+				/* Security: user-only settings must be stripped by backend, kept/parsed cleanly */
+				"lspPath": "/evil/lsp",
+			},
+			"extensions": { "recommendations": ["example.ext"] },
+			"launch": { "version": "0.2.0", "configurations": [] },
+		}`;
+
+		const parsed = parseWorkspaceFile(raw, wsFile);
+		expect(parsed.folders).toHaveLength(2);
+		expect(parsed.folders[0]!.resolvedPath).toBe(resolve(base, "app"));
+		expect(parsed.folders[0]!.primary).toBe(true);
+		expect(parsed.folders[0]!.readOnly).toBe(false);
+		expect(parsed.folders[0]!.extras).toEqual({ customKey: 42 });
+		expect(parsed.folders[1]!.resolvedPath).toBe(resolve(base, "../shared-ref"));
+		expect(parsed.folders[1]!.readOnly).toBe(true);
+		expect(parsed.extras).toEqual({
+			extensions: { recommendations: ["example.ext"] },
+			launch: { version: "0.2.0", configurations: [] },
+		});
+
+		const folderExtrasByKey = new Map<string, Record<string, unknown>>([
+			[resolve(base, "app"), parsed.folders[0]!.extras],
+		]);
+		const serialized = serializeWorkspaceFile(
+			wsFile,
+			[
+				{ path: resolve(base, "app"), name: "Primary App", primary: true },
+				{ path: resolve(base, "../shared-ref"), name: "Shared Ref", readOnly: true },
+			],
+			{ fontSize: 15, wordWrap: true },
+			{ extras: parsed.extras, folderExtrasByKey },
+		);
+		const reparsed = parseWorkspaceFile(serialized, wsFile);
+		expect(reparsed.extras).toEqual(parsed.extras);
+		expect(reparsed.folders[0]!.extras).toEqual({ customKey: 42 });
+		expect(reparsed.folders[1]!.readOnly).toBe(true);
+		expect(reparsed.settings.fontSize).toBe(15);
+
+		// Windows backslash / mixed-case keys in folderExtrasByKey & rawPathsByKey must also match cleanly.
+		const winSerialized = serializeWorkspaceFile(
+			"C:\\Work\\team.code-workspace",
+			[{ path: "C:\\Work\\App", name: "App", primary: true }],
+			{},
+			{
+				folderExtrasByKey: new Map([["C:\\WORK\\APP", { customWin: true }]]),
+				rawPathsByKey: new Map([["C:\\WORK\\APP", "./App"]]),
+			},
+		);
+		const winReparsed = parseWorkspaceFile(winSerialized, "C:\\Work\\team.code-workspace");
+		expect(winReparsed.folders[0]!.extras).toEqual({ customWin: true });
+		expect(winReparsed.folders[0]!.rawPath).toBe("./App");
+	});
+
+	test("defaults index 0 to Primary when a .code-workspace omits primary/readOnly flags", () => {
+		const base = makeTempDir();
+		const wsFile = join(base, "plain.code-workspace");
+		const parsed = parseWorkspaceFile(
+			JSON.stringify({ folders: [{ path: "one" }, { path: "two" }] }),
+			wsFile,
+		);
+		expect(parsed.folders[0]!.primary).toBe(true);
+		expect(parsed.folders[0]!.readOnly).toBe(false);
+		expect(parsed.folders[1]!.primary).toBe(false);
+		expect(parsed.folders[1]!.readOnly).toBe(false);
+	});
+});
+
+describe("ADR 0056: Multi-root workspace lifecycle, read-only guards, and nested/symlink security", () => {
+	test("opens .ssl-workspace, skips missing folders with notice, supports add/remove/reorder/options/saveWorkspaceAs/close/newWindow", async () => {
+		const base = makeTempDir();
+		const dirA = join(base, "app");
+		const dirB = join(base, "ref");
+		const dirC = join(base, "extra");
+		mkdirSync(dirA);
+		mkdirSync(dirB);
+		mkdirSync(dirC);
+		writeFileSync(join(dirA, "a.ssl"), ":PROCEDURE Main;\n:ENDPROC;\n");
+		writeFileSync(join(dirB, "b.ssl"), ":PROCEDURE Helper;\n:ENDPROC;\n");
+		const wsFile = join(base, "work.ssl-workspace");
+		writeFileSync(
+			wsFile,
+			JSON.stringify({
+				folders: [
+					{ path: "./app", name: "App", primary: true },
+					{ path: "./ref", name: "Reference", readOnly: true },
+					{ path: "./does-not-exist", name: "Ghost" },
+				],
+				settings: { wordWrap: true },
+			}),
+		);
+
+		let newWinTarget: string | undefined;
+		const { host, events } = makeTestHost({
+			onNewWindow: (t) => {
+				newWinTarget = t;
+				return true;
+			},
+		});
+		const backend = createBackend(host);
+		try {
+			const opened = await backend.api.openWorkspace(wsFile);
+			expect(opened).not.toBeNull();
+			expect(opened!.folders?.length).toBe(2);
+			expect(opened!.folders![0]!.primary).toBe(true);
+			expect(opened!.folders![1]!.readOnly).toBe(true);
+			expect(events.some((e) => e.event === "notice" && String((e.payload as any).text).includes("does-not-exist"))).toBe(true);
+
+			// Add folder C
+			const added = await backend.api.addWorkspaceFolder(dirC, { name: "Extra" });
+			expect(added!.folders?.map((f) => f.name)).toEqual(["App", "Reference", "Extra"]);
+
+			// Reorder folders
+			const reordered = await backend.api.reorderWorkspaceFolders([dirC, dirA, dirB]);
+			expect(reordered.folders?.map((f) => f.name)).toEqual(["Extra", "App", "Reference"]);
+
+			// Switch Primary to Extra
+			const promoted = await backend.api.setWorkspaceFolderOptions(dirC, { primary: true });
+			expect(promoted.root).toBe(dirC);
+			expect(promoted.folders?.find((f) => f.path === dirC)?.primary).toBe(true);
+			expect(promoted.folders?.find((f) => f.path === dirA)?.primary).toBeUndefined();
+
+			// Remove Reference
+			const removed = await backend.api.removeWorkspaceFolder(dirB);
+			expect(removed.folders?.length).toBe(2);
+
+			// Remove App -> leaves only Extra, then trying to remove sole folder must throw
+			await backend.api.removeWorkspaceFolder(dirA);
+			await expect(backend.api.removeWorkspaceFolder(dirC)).rejects.toThrow(/only folder/i);
+
+			// Save Workspace As into a new file
+			const saved = await backend.api.saveWorkspaceAs(base, "renamed");
+			expect(saved?.workspaceFile).toBe(join(base, "renamed.ssl-workspace"));
+			expect(existsSync(join(base, "renamed.ssl-workspace"))).toBe(true);
+
+			// New window callback
+			expect(await backend.api.newWindow(dirA)).toBe(true);
+			expect(newWinTarget).toBe(dirA);
+
+			// Close workspace
+			await backend.api.closeWorkspace();
+			expect(await backend.api.workspace()).toBeNull();
+			expect(events.some((e) => e.event === "workspaceChanged" && (e.payload as any).workspace === null)).toBe(true);
+		} finally {
+			backend.dispose();
+		}
+	});
+
+	test("enforces fail-closed read-only guards across every backend mutation surface, including nested roots, symlinks, and read-only Primary", async () => {
+		const base = makeTempDir();
+		const parentDir = join(base, "parent");
+		const nestedRo = join(parentDir, "vendor-ro");
+		const siblingRo = join(base, "ref-ro");
+		mkdirSync(nestedRo, { recursive: true });
+		mkdirSync(siblingRo, { recursive: true });
+
+		const writableFile = join(parentDir, "edit.ssl");
+		const nestedRoFile = join(nestedRo, "locked.ssl");
+		const siblingRoFile = join(siblingRo, "lib.ssl");
+		writeFileSync(writableFile, "hello TARGET\n");
+		writeFileSync(nestedRoFile, "nested TARGET\n");
+		writeFileSync(siblingRoFile, "ref TARGET\n");
+
+		// Symlinks inside writable parent: one pointing into sibling read-only folder, one into nested read-only subfolder!
+		const escapeLink = join(parentDir, "sneaky-link.ssl");
+		const nestedLink = join(parentDir, "nested-link.ssl");
+		if (process.platform !== "win32") {
+			symlinkSync(siblingRoFile, escapeLink);
+			symlinkSync(nestedRoFile, nestedLink);
+		}
+
+		const { host } = makeTestHost();
+		const backend = createBackend(host);
+		try {
+			await backend.api.openFolder(parentDir);
+			await backend.api.addWorkspaceFolder(nestedRo, { readOnly: true, name: "Vendor RO" });
+			await backend.api.addWorkspaceFolder(siblingRo, { readOnly: true, name: "Ref RO" });
+
+			// 1. Direct writes into read-only folders blocked
+			await expect(backend.api.write(siblingRoFile, "hacked")).rejects.toThrow(/read-only/i);
+			await expect(backend.api.create(join(siblingRo, "new.ssl"), "file")).rejects.toThrow(/read-only/i);
+			await expect(backend.api.rename(siblingRoFile, join(parentDir, "stolen.ssl"))).rejects.toThrow(/read-only/i);
+			await expect(backend.api.rename(writableFile, join(siblingRo, "moved-in.ssl"))).rejects.toThrow(/read-only/i);
+			await expect(backend.api.trash(siblingRoFile)).rejects.toThrow(/read-only/i);
+			await expect(backend.api.writeImage(join(siblingRo, "img.png"), Buffer.from([137, 80, 78, 71]).toString("base64"))).rejects.toThrow(/read-only/i);
+			await expect(backend.api.historyCheckpoint(siblingRoFile, "snap")).rejects.toThrow(/read-only/i);
+			await expect(backend.api.historyClear(siblingRoFile)).rejects.toThrow(/read-only/i);
+
+			// 2. Nested read-only subfolder blocked even via parent path; trashing parent root blocked by holdsRoot
+			await expect(backend.api.write(nestedRoFile, "bypass")).rejects.toThrow(/read-only/i);
+			await expect(backend.api.trash(parentDir)).rejects.toThrow(/workspace root/i);
+			await expect(backend.api.trash(nestedRo)).rejects.toThrow(/read-only|workspace root/i);
+
+			// 3. Symlinks from writable folder into read-only folders are blocked (both sibling escape and nested realpath!)
+			if (process.platform !== "win32") {
+				await expect(backend.api.write(escapeLink, "symlink-bypass")).rejects.toThrow(/outside the workspace|read-only/i);
+				await expect(backend.api.write(nestedLink, "nested-symlink-bypass")).rejects.toThrow(/read-only/i);
+			}
+
+			// 4. Copy FROM read-only TO writable SUCCEEDS; copy INTO read-only BLOCKED
+			const copiedDest = join(parentDir, "copied-from-ro.ssl");
+			await backend.api.copy(siblingRoFile, copiedDest);
+			expect(readFileSync(copiedDest, "utf8")).toBe("ref TARGET\n");
+			await expect(backend.api.copy(writableFile, join(siblingRo, "copied-into-ro.ssl"))).rejects.toThrow(/read-only/i);
+
+			// 5. Replace across writable + read-only: writable succeeds, read-only returns per-file error and stays untouched
+			const replaceResults = await backend.api.replace("TARGET", "UPDATED", { caseSensitive: true }, [writableFile, siblingRoFile]);
+			const okHit = replaceResults.find((r) => r.path === writableFile);
+			const errHit = replaceResults.find((r) => r.path === siblingRoFile);
+			expect(okHit?.count).toBe(1);
+			expect(errHit?.count).toBe(0);
+			expect(errHit?.error).toMatch(/read-only/i);
+			expect(readFileSync(writableFile, "utf8")).toBe("hello UPDATED\n");
+			expect(readFileSync(siblingRoFile, "utf8")).toBe("ref TARGET\n");
+
+			// 6. Export/Import into read-only blocked (both destDir and attachmentsDir)
+			await expect(
+				backend.api.exportDocx({ path: join(siblingRo, "out.docx"), title: "T", markdown: "# Hi" }),
+			).rejects.toThrow(/read-only/i);
+			const sampleDocx = Buffer.from(markdownToDocx({ title: "Sample", markdown: "# Hello" })).toString("base64");
+			await expect(
+				backend.api.importDocxBytes({ fileName: "sample.docx", base64: sampleDocx, destDir: siblingRo }),
+			).rejects.toThrow(/read-only/i);
+			await expect(
+				backend.api.importDocxBytes({
+					fileName: "sample.docx",
+					base64: sampleDocx,
+					destDir: parentDir,
+					attachmentsDir: siblingRo,
+				}),
+			).rejects.toThrow(/read-only/i);
+
+			// 7. Folder settings save on read-only folder blocked
+			await expect(backend.api.saveSettings("folder", { fontSize: 18 }, siblingRo)).rejects.toThrow(/read-only/i);
+			await expect(backend.api.saveSettingsFile("folder", '{"fontSize":18}', siblingRo)).rejects.toThrow(/read-only/i);
+
+			// 8. Lock Primary folder itself -> setupProject, setupUndo, workspace settings, and workspace customizations ALL blocked!
+			await backend.api.setWorkspaceFolderOptions(parentDir, { readOnly: true });
+			await expect(backend.api.setupProject()).rejects.toThrow(/read-only/i);
+			await expect(backend.api.setupUndo()).rejects.toThrow(/read-only/i);
+			await expect(backend.api.saveSettings("workspace", { fontSize: 16 })).rejects.toThrow(/read-only/i);
+			await expect(backend.api.customizationCreate({ kind: "skill", scope: "workspace", name: "test-skill" })).rejects.toThrow(/read-only/i);
+			await expect(
+				backend.api.mcpSave("workspace", { id: "demo", transport: "http", url: "https://example.com/mcp" }),
+			).rejects.toThrow(/read-only/i);
+
+			// Unlocking Primary restores writability immediately
+			await backend.api.setWorkspaceFolderOptions(parentDir, { readOnly: false });
+			await backend.api.write(writableFile, "unlocked!\n");
+			expect(readFileSync(writableFile, "utf8")).toBe("unlocked!\n");
+		} finally {
+			backend.dispose();
+		}
+	});
+
+	test("persists readOnly lock when toggling readOnly on the folder holding the .ssl-workspace file", async () => {
+		const base = makeTempDir();
+		const dirA = join(base, "project");
+		mkdirSync(dirA);
+		const { host } = makeTestHost();
+		const backend = createBackend(host);
+		try {
+			await backend.api.openFolder(dirA);
+			const saved = await backend.api.saveWorkspaceAs(dirA, "project.ssl-workspace");
+			const wsPath = saved!.workspaceFile!;
+			expect(existsSync(wsPath)).toBe(true);
+
+			await backend.api.setWorkspaceFolderOptions(dirA, { readOnly: true });
+			const onDisk = parseWorkspaceFile(readFileSync(wsPath, "utf8"), wsPath);
+			expect(onDisk.folders[0]!.readOnly).toBe(true);
+
+			await backend.api.setWorkspaceFolderOptions(dirA, { readOnly: false });
+			const unlocked = parseWorkspaceFile(readFileSync(wsPath, "utf8"), wsPath);
+			expect(unlocked.folders[0]!.readOnly).toBe(false);
+		} finally {
+			backend.dispose();
+		}
+	});
+});
+
+describe("ADR 0056: Multi-repo Git routing & shared-repo read-only locks", () => {
+	test("routes independent repos separately and locks shared repo when any participating folder is read-only", async () => {
+		const base = makeTempDir();
+		const repo1 = join(base, "repo1");
+		const repo2 = join(base, "repo2");
+		mkdirSync(repo1);
+		mkdirSync(repo2);
+		initTestRepo(repo1);
+		writeFileSync(join(repo1, "a.ssl"), "v1\n");
+		runGit(repo1, ["add", "."]);
+		runGit(repo1, ["commit", "-m", "init repo1"]);
+
+		initTestRepo(repo2);
+		writeFileSync(join(repo2, "b.ssl"), "v1\n");
+		runGit(repo2, ["add", "."]);
+		runGit(repo2, ["commit", "-m", "init repo2"]);
+
+		// Modify files in both repos
+		writeFileSync(join(repo1, "a.ssl"), "v2\n");
+		writeFileSync(join(repo2, "b.ssl"), "v2\n");
+
+		const { host } = makeTestHost();
+		const backend = createBackend(host);
+		try {
+			await backend.api.openFolder(repo1);
+			await backend.api.addWorkspaceFolder(repo2, { readOnly: true, name: "Repo2 RO" });
+
+			const repos = await backend.api.gitRepos();
+			expect(repos).toHaveLength(2);
+			expect(repos[0]!.readOnly).toBe(false);
+			expect(repos[0]!.status?.files.some((f) => f.path === join(repo1, "a.ssl"))).toBe(true);
+			expect(repos[1]!.readOnly).toBe(true);
+			expect(repos[1]!.status?.files.some((f) => f.path === join(repo2, "b.ssl"))).toBe(true);
+
+			// Read-only repo allows inspection, blocks mutations
+			expect((await backend.api.gitLog(join(repo2, "b.ssl"))).length).toBe(1);
+			expect((await backend.api.gitStash("list", undefined, repo2)).ok).toBe(true);
+			expect((await backend.api.gitStash("push", "wip", repo2)).ok).toBe(false);
+			expect((await backend.api.gitCheckout("main", repo2)).ok).toBe(false);
+			await expect(backend.api.gitStage([join(repo2, "b.ssl")])).rejects.toThrow(/read-only/i);
+			await expect(backend.api.gitCommit("nope", repo2)).rejects.toThrow(/read-only/i);
+			await expect(backend.api.gitDiscard(join(repo2, "b.ssl"))).rejects.toThrow(/read-only/i);
+
+			// Writable repo1 still stages & commits cleanly
+			await backend.api.gitStage([join(repo1, "a.ssl")]);
+			const committed = await backend.api.gitCommit("update repo1", repo1);
+			expect(committed.length).toBeGreaterThan(0);
+
+			// Shared repo test: mono/subA (writable) + mono/subB (read-only) share mono/.git
+			const mono = join(base, "mono");
+			const subA = join(mono, "subA");
+			const subB = join(mono, "subB");
+			mkdirSync(subA, { recursive: true });
+			mkdirSync(subB, { recursive: true });
+			initTestRepo(mono);
+			writeFileSync(join(subA, "x.ssl"), "1\n");
+			writeFileSync(join(subB, "y.ssl"), "1\n");
+			runGit(mono, ["add", "."]);
+			runGit(mono, ["commit", "-m", "mono init"]);
+			writeFileSync(join(subA, "x.ssl"), "2\n");
+
+			await backend.api.openFolder(subA);
+			await backend.api.addWorkspaceFolder(subB, { readOnly: true, name: "SubB RO" });
+
+			const sharedRepos = await backend.api.gitRepos();
+			expect(sharedRepos).toHaveLength(1);
+			expect(sharedRepos[0]!.readOnly).toBe(true);
+			expect(sharedRepos[0]!.folderRoots).toEqual([subA, subB]);
+
+			// Repo-wide and staging mutations on subA are blocked because subB in the same repo is read-only
+			expect((await backend.api.gitStash("push", "wip", subA)).ok).toBe(false);
+			expect((await backend.api.gitCheckout("HEAD", subA)).ok).toBe(false);
+			await expect(backend.api.gitStage([join(subA, "x.ssl")])).rejects.toThrow(/read-only/i);
+			await expect(backend.api.gitCommit("blocked", subA)).rejects.toThrow(/read-only/i);
+		} finally {
+			backend.dispose();
+		}
+	});
+});
+
+describe("ADR 0056: 3-tier Settings, Multi-root Search, Per-folder History, Unsaved & Debug", () => {
+	test("merges User < Workspace (.ssl-workspace) < Folder (.ssl-studio/settings.json) and strips USER_ONLY_SETTINGS", async () => {
+		const base = makeTempDir();
+		const dirA = join(base, "alpha");
+		const dirB = join(base, "beta");
+		mkdirSync(join(dirA, ".ssl-studio"), { recursive: true });
+		mkdirSync(join(dirB, ".ssl-studio"), { recursive: true });
+		writeFileSync(
+			join(dirB, ".ssl-studio", "settings.json"),
+			JSON.stringify({ fontSize: 19, lspPath: "/blocked/folder/lsp" }),
+		);
+		const wsFile = join(base, "tiered.ssl-workspace");
+		writeFileSync(
+			wsFile,
+			JSON.stringify({
+				folders: [
+					{ path: "./alpha", primary: true },
+					{ path: "./beta" },
+				],
+				settings: {
+					fontSize: 16,
+					wordWrap: true,
+					lspPath: "/blocked/ws/lsp",
+				},
+			}),
+		);
+
+		const { host } = makeTestHost();
+		const backend = createBackend(host);
+		try {
+			await backend.api.openWorkspace(wsFile);
+			const wsLoaded = await backend.api.settings();
+			expect(wsLoaded.workspace.fontSize).toBe(16);
+			expect((wsLoaded.workspace as any).lspPath).toBeUndefined();
+			expect(wsLoaded.effective.fontSize).toBe(16);
+			expect(wsLoaded.effective.wordWrap).toBe(true);
+
+			// Querying with folderRoot = dirB overlays folder layer (fontSize: 19 > workspace 16)
+			const betaLoaded = await backend.api.settings(dirB);
+			expect(betaLoaded.folder?.fontSize).toBe(19);
+			expect((betaLoaded.folder as any)?.lspPath).toBeUndefined();
+			expect(betaLoaded.effective.fontSize).toBe(19);
+			expect(betaLoaded.effective.wordWrap).toBe(true);
+
+			// Saving workspace settings writes into .ssl-workspace while preserving folders & stripping USER_ONLY_SETTINGS
+			await backend.api.saveSettings("workspace", { minimap: false, lspPath: "/evil" });
+			const savedRaw = parseWorkspaceFile(readFileSync(wsFile, "utf8"), wsFile);
+			expect(savedRaw.folders).toHaveLength(2);
+			expect(savedRaw.settings.minimap).toBe(false);
+			expect((savedRaw.settings as any).lspPath).toBeUndefined();
+		} finally {
+			backend.dispose();
+		}
+	});
+
+	test("searches across all roots deduplicated, keeps per-folder history, unsaved buffers, and multi-root debug breakpoints", async () => {
+		const base = makeTempDir();
+		const dirA = join(base, "one");
+		const dirB = join(base, "two");
+		mkdirSync(dirA);
+		mkdirSync(dirB);
+		const fileA = join(dirA, "first.ssl");
+		const fileB = join(dirB, "second.ssl");
+		writeFileSync(fileA, "FIND_ME in one\n");
+		writeFileSync(fileB, "FIND_ME in two\n");
+
+		const { host } = makeTestHost();
+		const backend = createBackend(host);
+		try {
+			await backend.api.openFolder(dirA);
+			await backend.api.addWorkspaceFolder(dirB);
+
+			// Multi-root search hits both folders
+			const scan = await backend.api.searchScan("FIND_ME", { caseSensitive: true });
+			expect(scan.hits.map((h) => h.path).sort()).toEqual([fileA, fileB].sort());
+
+			// Cross-folder copy & rename + per-folder history
+			await backend.api.write(fileA, "FIND_ME v2\n");
+			await backend.api.write(fileB, "FIND_ME v2\n");
+			expect((await backend.api.history(fileA)).length).toBeGreaterThanOrEqual(1);
+			expect((await backend.api.history(fileB)).length).toBeGreaterThanOrEqual(1);
+			const stats = await backend.api.historyStats(fileB);
+			expect(stats.fileSnapshots).toBeGreaterThanOrEqual(1);
+			expect(stats.workspaceFiles).toBeGreaterThanOrEqual(2);
+
+			// Unsaved kept buffers across Primary + Secondary + untitled
+			const ws = (await backend.api.workspace())!;
+			await backend.api.unsavedKeep(
+				ws.id!,
+				[
+					{ path: fileA, text: "dirty A", saved: { text: "FIND_ME v2\n", mtime: 1 } },
+					{ path: fileB, text: "dirty B", saved: { text: "FIND_ME v2\n", mtime: 1 } },
+					{ path: "untitled:Scratch-1.ssl", text: "draft" },
+				],
+				[],
+			);
+			const kept = await backend.api.unsavedKept();
+			expect(kept.map((k) => k.path).sort()).toEqual([fileA, fileB, "untitled:Scratch-1.ssl"].sort());
+
+			// Breakpoints & debug persisted state work on Secondary (even read-only!) folder
+			await backend.api.setWorkspaceFolderOptions(dirB, { readOnly: true });
+			const bps = await backend.api.debugSetBreakpoints(fileB, [{ id: "bp1", path: fileB, line: 1, enabled: true }]);
+			expect(bps).toHaveLength(1);
+			await backend.api.debugPersistedSave({ breakpoints: bps, watches: ["nId"], recentParams: {}, selectedFixtures: null }, ws.id);
+			const loadedDbg = await backend.api.debugPersistedLoad(ws.id);
+			expect(loadedDbg.breakpoints).toHaveLength(1);
+			expect(loadedDbg.breakpoints[0]!.path).toBe(fileB);
+		} finally {
+			backend.dispose();
+		}
+	});
+});

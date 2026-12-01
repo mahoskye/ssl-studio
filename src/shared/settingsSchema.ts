@@ -194,7 +194,7 @@ export function defaultValueForSetting(key: keyof Settings): unknown {
 	}
 }
 
-export type SettingsLayers = { user: Partial<Settings>; workspace: Partial<Settings> };
+export type SettingsLayers = { user: Partial<Settings>; workspace: Partial<Settings>; folder?: Partial<Settings> };
 
 /** True when `key` is explicitly set in `scope`'s settings layer (or for `theme`, also considers `themeMaterial`). */
 export function isSettingDefinedInScope(key: keyof Settings, layers: SettingsLayers, scope: SettingsScope): boolean {
@@ -208,21 +208,21 @@ export function isSettingDefinedInScope(key: keyof Settings, layers: SettingsLay
 	}
 	const val = layer[key];
 	if (val === undefined) return false;
-	if (scope === "workspace") return true;
+	if (scope !== "user") return true;
 	return !settingValueEqual(val, defaultValueForSetting(key));
 }
 
-/** True when `key` is modified in either layer (or in the specified `scope` when provided). */
+/** True when `key` is modified in any layer (or in the specified `scope` when provided). */
 export function isSettingModified(key: keyof Settings, layers: SettingsLayers, scope?: SettingsScope): boolean {
 	if (scope) return isSettingDefinedInScope(key, layers, scope);
-	return isSettingDefinedInScope(key, layers, "user") || isSettingDefinedInScope(key, layers, "workspace");
+	return isSettingDefinedInScope(key, layers, "user") || isSettingDefinedInScope(key, layers, "workspace") || isSettingDefinedInScope(key, layers, "folder");
 }
 
 /** Counts visible schema settings modified in `scope` (plus customized keybinding overrides for User scope). */
 export function countModifiedSettings(layers: SettingsLayers, scope: SettingsScope): number {
 	let count = 0;
 	for (const meta of SETTINGS_SCHEMA) {
-		if (scope === "workspace" && meta.scope === "user") continue;
+		if (scope !== "user" && meta.scope === "user") continue;
 		if (isSettingDefinedInScope(meta.key, layers, scope)) count++;
 	}
 	if (scope === "user") {

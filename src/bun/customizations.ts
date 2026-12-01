@@ -188,7 +188,14 @@ export class CustomizationsStore {
 	constructor(
 		private readonly getRoot: () => string | null,
 		private readonly getHome: () => string = homedir,
+		private readonly isReadOnly?: (path: string) => boolean,
 	) {}
+
+	private assertWritable(path: string, scope: CustomizationScope): void {
+		if (scope === "workspace" && this.isReadOnly?.(path)) {
+			throw new Error("This workspace folder is read-only. Make the folder writable to modify workspace customizations.");
+		}
+	}
 
 	private userConfigDir(): string {
 		return dirs.config;
@@ -564,6 +571,7 @@ export class CustomizationsStore {
 	/** Atomically saves edits to a customization file inside an allowed customization root. */
 	async save(rawPath: string, text: string): Promise<void> {
 		const { path, scope } = this.resolveAllowedPath(rawPath);
+		this.assertWritable(path, scope);
 		if (Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES) {
 			throw new Error("Customization file exceeds maximum size (512 KB).");
 		}
@@ -598,6 +606,7 @@ export class CustomizationsStore {
 		}
 		// Double-check allowed root containment (including symlink checks on existing ancestors).
 		const { path, scope } = this.resolveAllowedPath(target);
+		this.assertWritable(path, scope);
 		await fileSerial.run(foldFor(path)(path), async () => {
 			if (existsSync(path)) {
 				throw new Error(`A ${req.kind} named "${slug}" already exists at ${path}.`);
@@ -609,7 +618,8 @@ export class CustomizationsStore {
 
 	/** Deletes a customization file (or dedicated skill folder when deleting `<skillsRoot>/<slug>/SKILL.md`) inside an allowed root. */
 	async remove(rawPath: string): Promise<boolean> {
-		const { path, skillRoot } = this.resolveAllowedPath(rawPath);
+		const { path, scope, skillRoot } = this.resolveAllowedPath(rawPath);
+		this.assertWritable(path, scope);
 		return fileSerial.run(foldFor(path)(path), async () => {
 			if (!existsSync(path)) return false;
 			if (skillRoot && basename(path).toLowerCase() === "skill.md") {
@@ -714,6 +724,7 @@ export class CustomizationsStore {
 			scope === "workspace"
 				? this.resolveWorkspaceMcpTarget(root!, id)
 				: { path: this.userMcpPath(), boundary: this.userConfigDir() };
+		this.assertWritable(targetInfo.path, scope);
 		const access: FileAccess = scope === "user" ? "private" : "shared";
 		await mcpSerial.run(targetInfo.path, async () => {
 			const loaded = this.readExistingMcpFile(targetInfo.path, targetInfo.boundary);
@@ -756,6 +767,7 @@ export class CustomizationsStore {
 			scope === "workspace"
 				? this.resolveWorkspaceMcpTarget(root!, id)
 				: { path: this.userMcpPath(), boundary: this.userConfigDir() };
+		this.assertWritable(targetInfo.path, scope);
 		const access: FileAccess = scope === "user" ? "private" : "shared";
 		return mcpSerial.run(targetInfo.path, async () => {
 			const loaded = this.readExistingMcpFile(targetInfo.path, targetInfo.boundary);

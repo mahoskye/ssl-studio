@@ -26,22 +26,25 @@ export function copyName(name: string, taken: (name: string) => boolean, kind: "
 }
 
 const samePath = (a: string, b: string) => isInside(a, b) && isInside(b, a);
+const rootsOf = (root: string | readonly string[]) => (typeof root === "string" ? [root] : root);
 
 /** Why something cannot be moved into a folder, or "" when it can. */
-export function moveProblem(from: string, into: string, root: string): string {
-	if (isInside(from, root)) return "The workspace folder itself cannot be moved from here.";
-	if (!isInside(root, from)) return `${baseName(from)} is outside the workspace.`;
-	if (!isInside(root, into)) return "That folder is outside the workspace.";
+export function moveProblem(from: string, into: string, root: string | readonly string[]): string {
+	const roots = rootsOf(root);
+	if (roots.some((r) => isInside(from, r))) return "The workspace folder itself cannot be moved from here.";
+	if (!roots.some((r) => isInside(r, from))) return `${baseName(from)} is outside the workspace.`;
+	if (!roots.some((r) => isInside(r, into))) return "That folder is outside the workspace.";
 	if (isInside(from, into)) return `${baseName(from)} cannot be moved into itself.`;
 	if (samePath(dirName(from), into)) return `${baseName(from)} is already in ${baseName(into)}.`;
 	return "";
 }
 
 /** Why something cannot be copied into a folder, or "" when it can. A copy beside the original is fine: it gets a new name. */
-export function copyProblem(from: string, into: string, root: string): string {
-	if (isInside(from, root)) return "The workspace folder itself cannot be copied from here.";
-	if (!isInside(root, from)) return `${baseName(from)} is outside the workspace.`;
-	if (!isInside(root, into)) return "That folder is outside the workspace.";
+export function copyProblem(from: string, into: string, root: string | readonly string[]): string {
+	const roots = rootsOf(root);
+	if (roots.some((r) => isInside(from, r))) return "The workspace folder itself cannot be copied from here.";
+	if (!roots.some((r) => isInside(r, from))) return `${baseName(from)} is outside the workspace.`;
+	if (!roots.some((r) => isInside(r, into))) return "That folder is outside the workspace.";
 	if (isInside(from, into)) return `${baseName(from)} cannot be copied into itself.`;
 	return "";
 }

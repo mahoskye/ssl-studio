@@ -42,8 +42,32 @@ jobs:
 
       - name: Electrobun runtime and Hutch
         run: |
-          npx --yes electrobun@2.0.5 prepare
-          hutch_bin="$(find "$HOME/.hutch/npm/electrobun/2.0.5" -type f \( -name hutch -o -name hutch.exe \) -path '*/bin/*' | head -1)"
+          # Retry transient Hutch artifact-index hiccups (e.g. HTTP 618), and on Windows Git Bash shadow
+          # only `tar` with Windows bsdtar during `prepare` so any PowerShell fallback extracts C:\ paths
+          # without picking up GNU /usr/bin/tar (or System32's WSL bash.exe / find.exe).
+          prep_path="$PATH"
+          if [ -f "/c/Windows/System32/tar.exe" ]; then
+            tar_shim="${RUNNER_TEMP:-/tmp}/win-bsdtar"
+            mkdir -p "$tar_shim"
+            cp /c/Windows/System32/tar.exe "$tar_shim/tar.exe"
+            prep_path="$tar_shim:$PATH"
+          fi
+          for attempt in 1 2 3; do
+            if PATH="$prep_path" npx --yes electrobun@2.0.5 prepare; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::electrobun@2.0.5 prepare failed after 3 attempts"
+              exit 1
+            fi
+            echo "electrobun prepare attempt $attempt failed; retrying in 5s..."
+            sleep 5
+          done
+          hutch_bin="$(find "$HOME/.hutch/npm/electrobun/2.0.5" -type f \( -name hutch -o -name hutch.exe \) -path '*/bin/*' 2>/dev/null | head -1)"
+          if [ -z "$hutch_bin" ]; then
+            hutch_bin="$(find "$HOME/.hutch" -maxdepth 3 -type f \( -name hutch -o -name hutch.exe \) -path '*/bin/*' 2>/dev/null | head -1)"
+          fi
+          test -n "$hutch_bin" || { echo "::error::Hutch binary not found under $HOME/.hutch"; exit 1; }
           echo "$(dirname "$hutch_bin")" >> "$GITHUB_PATH"
 
       - name: Packages
@@ -75,3 +99,4 @@ jobs:
           name: ssl-studio-${{ matrix.os }}
           path: artifacts/
           if-no-files-found: error
+          retention-days: ${{ github.event_name == 'pull_request' && 14 || 90 }}

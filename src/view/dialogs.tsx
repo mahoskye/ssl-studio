@@ -29,7 +29,7 @@ import { FileMark } from "./FileMark";
 import { Icon, type IconName } from "./Icon";
 import { Modal } from "./modal";
 import { fileTier, matchWords } from "./quickRank";
-import { canonical } from "./state";
+import { canonical, relativeInWorkspace, workspaceFolders } from "./state";
 
 const [activeOverlay, setActiveOverlay] = createSignal<DialogOverlay | null>(null);
 const queue = DialogQueue.unified(setActiveOverlay);
@@ -540,6 +540,9 @@ type BrowserRow =
 function FileBrowserModal(props: { req: FileBrowserRequest }) {
 	const req = props.req;
 	const listId = createUniqueId();
+	const wsFolders = () => workspaceFolders();
+	const multiRoot = () => wsFolders().length > 1 && wsFolders().some((f) => canonical(f.path) === canonical(req.root));
+	const [activeRoot, setActiveRoot] = createSignal(req.root);
 	const [dir, setDir] = createSignal(req.initialDir);
 	const [query, setQuery] = createSignal("");
 	const [selected, setSelected] = createSignal(0);
@@ -555,13 +558,15 @@ function FileBrowserModal(props: { req: FileBrowserRequest }) {
 	);
 
 	const breadcrumbs = createMemo(() => {
-		const rootName = baseName(req.root) || "Workspace";
-		const rel = relativeTo(req.root, dir()).replace(/\\/g, "/");
-		if (!rel || rel === ".") return [{ label: rootName, path: req.root }];
+		const curRoot = activeRoot();
+		const matchedFolder = wsFolders().find((f) => canonical(f.path) === canonical(curRoot));
+		const rootName = matchedFolder?.name || baseName(curRoot) || "Workspace";
+		const rel = relativeTo(curRoot, dir()).replace(/\\/g, "/");
+		if (!rel || rel === ".") return [{ label: rootName, path: curRoot }];
 		const parts = rel.split("/").filter(Boolean);
-		const out = [{ label: rootName, path: req.root }];
-		let acc = req.root;
-		const sep = req.root.includes("\\") ? "\\" : "/";
+		const out = [{ label: rootName, path: curRoot }];
+		let acc = curRoot;
+		const sep = curRoot.includes("\\") ? "\\" : "/";
 		for (const part of parts) {
 			acc = acc.endsWith(sep) ? `${acc}${part}` : `${acc}${sep}${part}`;
 			out.push({ label: part, path: acc });
@@ -576,7 +581,7 @@ function FileBrowserModal(props: { req: FileBrowserRequest }) {
 			const ranked: { row: Extract<BrowserRow, { kind: "file" }>; tier: number }[] = [];
 			for (const full of wsFiles) {
 				if (req.exclude.has(canonical(full))) continue;
-				const rel = relativeTo(req.root, full).replace(/\\/g, "/");
+				const rel = (multiRoot() ? relativeInWorkspace(full) : relativeTo(req.root, full)).replace(/\\/g, "/");
 				const tier = fileTier(q, rel);
 				if (tier === null) continue;
 				const name = baseName(full);
@@ -591,8 +596,9 @@ function FileBrowserModal(props: { req: FileBrowserRequest }) {
 		}
 
 		const out: BrowserRow[] = [];
-		const atRoot = canonical(dir()) === canonical(req.root);
-		if (atRoot && req.pinned.length) {
+		const curRoot = activeRoot();
+		const atRoot = canonical(dir()) === canonical(curRoot);
+		if (atRoot && canonical(curRoot) === canonical(req.root) && req.pinned.length) {
 			const availPinned = req.pinned.filter((p) => !req.exclude.has(canonical(p.path)));
 			for (const p of availPinned) {
 				out.push({
@@ -607,7 +613,7 @@ function FileBrowserModal(props: { req: FileBrowserRequest }) {
 		}
 		if (!atRoot) {
 			const parent = dirName(dir());
-			if (isInside(req.root, parent)) {
+			if (isInside(curRoot, parent)) {
 				out.push({ kind: "up", label: "..", dir: parent });
 			}
 		}
@@ -618,7 +624,7 @@ function FileBrowserModal(props: { req: FileBrowserRequest }) {
 		let firstAfterPinned = out.length > 0 && atRoot;
 		for (const e of list) {
 			if (e.kind === "file" && req.exclude.has(canonical(e.path))) continue;
-			const rel = relativeTo(req.root, e.path).replace(/\\/g, "/");
+			const rel = (multiRoot() ? relativeInWorkspace(e.path) : relativeTo(curRoot, e.path)).replace(/\\/g, "/");
 			if (e.kind === "dir") {
 				out.push({ kind: "dir", label: e.name, path: e.path, rel, divide: firstAfterPinned });
 			} else {
@@ -673,6 +679,34 @@ function FileBrowserModal(props: { req: FileBrowserRequest }) {
 					<Icon name="close" />
 				</button>
 			</div>
+			<Show when={!query().trim() && multiRoot()}>
+				<div class="file-browser-roots" role="tablist" aria-label="Workspace folders">
+					<For each={wsFolders()}>
+						{(folder) => {
+							const on = () => canonical(activeRoot()) === canonical(folder.path);
+							return (
+								<button
+									type="button"
+									role="tab"
+									aria-selected={on() ? "true" : "false"}
+									class={["file-browser-root-pill", { active: on() }]}
+									onClick={() => {
+										setActiveRoot(folder.path);
+										setDir(folder.path);
+										setSelected(0);
+										inputEl?.focus();
+									}}
+								>
+									<span>{folder.name}</span>
+									<Show when={folder.readOnly}>
+										<Icon name="lock" />
+									</Show>
+								</button>
+							);
+						}}
+					</For>
+				</div>
+			</Show>
 			<Show when={!query().trim()}>
 				<nav class="file-browser-crumbs" aria-label="Current folder">
 					<For each={breadcrumbs()}>
@@ -715,10 +749,10 @@ function FileBrowserModal(props: { req: FileBrowserRequest }) {
 					else if (e.key === "PageUp") (e.preventDefault(), move(-8));
 					else if (e.key === "Home" && !query()) (e.preventDefault(), setSelected(0));
 					else if (e.key === "End" && !query()) (e.preventDefault(), setSelected(Math.max(0, rows().length - 1)));
-					else if (e.key === "Backspace" && !query() && canonical(dir()) !== canonical(req.root)) {
+					else if (e.key === "Backspace" && !query() && canonical(dir()) !== canonical(activeRoot())) {
 						e.preventDefault();
 						const parent = dirName(dir());
-						if (isInside(req.root, parent)) (setDir(parent), setSelected(0));
+						if (isInside(activeRoot(), parent)) (setDir(parent), setSelected(0));
 					} else if (e.key === "Enter") {
 						e.preventDefault();
 						e.stopPropagation();

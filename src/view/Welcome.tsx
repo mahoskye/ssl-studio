@@ -3,8 +3,9 @@ import { createEffect, For, Show } from "solid-js";
 import { createAsyncQuery } from "./asyncQuery";
 import { backend, inApp } from "./backend";
 import { ask } from "./dialogs";
-import { canonical, openFolder, recentVersion, setState, state } from "./state";
+import { canonical, openFolder, openWorkspaceFile, recentVersion, setState, state } from "./state";
 import { baseName } from "../shared/paths";
+import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { FileMark } from "./FileMark";
 
 /** What a folder opens to, for someone who has not seen it: each view by its name, and what it is for. */
@@ -45,6 +46,11 @@ export function Welcome() {
 		const path = await ask("Folder to open (absolute path)");
 		if (path) await openFolder(path);
 	};
+	const openWorkspace = async () => {
+		if (inApp) return openWorkspaceFile();
+		const path = await ask("Workspace file to open (.ssl-workspace or .code-workspace path)");
+		if (path) await openWorkspaceFile(path);
+	};
 	return (
 		<div class="welcome">
 			<h1>SSL Studio</h1>
@@ -56,6 +62,9 @@ export function Welcome() {
 				<Show when={keys("open-folder")}>
 					<kbd>{keys("open-folder")}</kbd>
 				</Show>
+				<button onClick={() => void openWorkspace()}>
+					Open workspace…
+				</button>
 				<Show when={state.workspace}>
 					<button onClick={() => setState((s) => { s.centerView = "editors"; })}>
 						Return to {state.workspace!.name}
@@ -67,18 +76,30 @@ export function Welcome() {
 				<ul class="recent">
 					<For each={recent()}>
 						{(path) => {
-							const current = () => Boolean(state.workspace && canonical(state.workspace.root) === canonical(path));
+							const isWs = isWorkspaceFilePath(path);
+							const current = () =>
+								Boolean(
+									state.workspace &&
+										(isWs
+											? state.workspace.workspaceFile && canonical(state.workspace.workspaceFile) === canonical(path)
+											: !state.workspace.workspaceFile && canonical(state.workspace.root) === canonical(path)),
+								);
+							const label = isWs ? baseName(path).replace(/\.(ssl|code)-workspace$/i, "") : baseName(path);
 							return (
 								<li>
 									<button
 										title={current() ? `Return to ${path}` : `Open ${path}`}
 										onClick={() => {
 											if (current()) setState((s) => { s.centerView = "editors"; });
+											else if (isWs) void openWorkspaceFile(path);
 											else void openFolder(path);
 										}}
 									>
-										<FileMark name={path} folder={{ open: current() }} />
-										<span class="recent-name">{baseName(path)}</span>
+										<FileMark name={path} folder={isWs ? undefined : { open: current() }} />
+										<span class="recent-name">{label}</span>
+										<Show when={isWs}>
+											<span class="welcome-recent-badge">Workspace</span>
+										</Show>
 										<Show when={current()}>
 											<span class="recent-current">Open now</span>
 										</Show>

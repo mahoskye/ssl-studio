@@ -14,7 +14,7 @@ import { openReview, type Check, type Review } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { codeOnly } from "../editor/textmate";
 import { session } from "../lsp/session";
-import { applyText, canonical, documents, keepTab, log, notify, save, state } from "../state";
+import { applyText, canonical, documents, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, keepTab, log, notify, save, state } from "../state";
 import { isAllowedContextPath } from "../plan/assist";
 import { agent, ask, interrupt, safely } from "./store";
 import type { StepState } from "./logic";
@@ -65,7 +65,9 @@ export function startTidy() {
 	const path = cur.groups[cur.activeGroup]?.active ?? null;
 	const root = cur.workspace?.root;
 	if (!path || documents.get(path)?.model.getLanguageId() !== "ssl") return notify("Open an SSL file to tidy.");
-	if (!root || !isInside(root, path)) return notify("Open an SSL file inside the workspace to tidy.");
+	if (!root || !isInsideWorkspace(path, cur.workspace)) return notify("Open an SSL file inside the workspace to tidy.");
+	if (isPathReadOnly(path, cur.workspace)) return notify("Cannot tidy a file inside a read-only workspace folder.", "error");
+	if (isPrimaryReadOnly(cur.workspace)) return notify("Cannot tidy while the Primary workspace folder is read-only (tidy notes are written to Primary design/).", "error");
 	generation++;
 	// The steps are proposed for this file: its tab stays while they are.
 	keepTab(path);
@@ -360,11 +362,14 @@ async function appendToNote(
 
 /** Runs one step. Whatever goes wrong, the step ends in a state it can be run again from. */
 export async function runStep(index: number) {
-	const pinnedRoot = snapshot(state).workspace?.root;
+	const pinnedWs = snapshot(state).workspace;
+	const pinnedRoot = pinnedWs?.root;
 	const path = snapshot(tidy).path;
 	const doc = path ? documents.get(path) : undefined;
 	if (!pinnedRoot || !path || !doc) return notify("The file being tidied is not open.");
-	if (!isInside(pinnedRoot, path)) return notify("The file being tidied is outside the open workspace.");
+	if (!isInsideWorkspace(path, pinnedWs)) return notify("The file being tidied is outside the open workspace.");
+	if (isPathReadOnly(path, pinnedWs)) return notify("Cannot tidy a file inside a read-only workspace folder.", "error");
+	if (isPrimaryReadOnly(pinnedWs)) return notify("Cannot tidy while the Primary workspace folder is read-only.", "error");
 	if (snapshot(agent).busy || snapshot(tidy).steps.includes("running")) {
 		return notify("A tidy step or agent request is already running.");
 	}

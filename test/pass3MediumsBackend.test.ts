@@ -344,8 +344,8 @@ describe("4. opening a folder when the list of recent folders cannot be written"
 			try {
 				await expect(backend.api.recent()).resolves.toEqual(expect.any(Array));
 				const opened = await backend.api.openFolder(wsB);
-				expect(opened).toEqual({ root: wsB, name: "open-b" });
-				expect(await backend.api.workspace()).toEqual({ root: wsB, name: "open-b" });
+				expect(opened).toMatchObject({ root: wsB, name: "open-b" });
+				expect(await backend.api.workspace()).toMatchObject({ root: wsB, name: "open-b" });
 				// The folder is whole: its files are written, and the one before is not this backend's any more.
 				await backend.api.write(join(wsB, "b.ssl"), ":RETURN 3;\n");
 				expect(readFileSync(join(wsB, "b.ssl"), "utf8")).toBe(":RETURN 3;\n");

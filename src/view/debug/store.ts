@@ -26,7 +26,7 @@ import { isDataSourceName } from "../../shared/lexicalTokens";
 import { baseName, isInside, resolvePath } from "../../shared/paths";
 import { backend, on } from "../backend";
 import { ask, choose } from "../dialogs";
-import { activePath, canonical, documents, isUntitled, notify, openFile, pathChanges, save, setState, state } from "../state";
+import { activePath, canonical, documents, isInsideWorkspace, isUntitled, notify, openFile, pathChanges, save, setState, state } from "../state";
 
 export type DebugConsoleTab = "console" | "result" | "sql" | "diff";
 
@@ -483,16 +483,17 @@ function startWorkspaceHydration(seq: number, canonRoot: string, rawRoot: string
 			const rawBps = Array.isArray(persisted.breakpoints) ? persisted.breakpoints : [];
 			const rawWatches = Array.isArray(persisted.watches) ? persisted.watches : [];
 			const rawParams = persisted.recentParams && typeof persisted.recentParams === "object" ? persisted.recentParams : {};
+			const insideWs = (p: string) => isInside(rawRoot, p) || isInsideWorkspace(p, snapshot(state).workspace);
 			const rawFixtures =
 				persisted.selectedFixtures === null || persisted.selectedFixtures === undefined
 					? null
 					: Array.isArray(persisted.selectedFixtures)
-						? persisted.selectedFixtures.filter((f) => isInside(rawRoot, f))
+						? persisted.selectedFixtures.filter((f) => insideWs(f))
 						: null;
 			// Ensure hydrated breakpoints have unique IDs (guards legacy persisted IDs).
 			const seenIds = new Set<string>();
 			const safeBps = rawBps
-				.filter((b) => isInside(rawRoot, b.path))
+				.filter((b) => insideWs(b.path))
 				.map((b) => {
 					const id = b.id && !seenIds.has(b.id) ? b.id : createBpId();
 					seenIds.add(id);
@@ -644,9 +645,15 @@ export function syncDebugWorkspace(canonRoot: string | null, rawRoot?: string | 
 	startWorkspaceHydration(seq, canonRoot, rawRoot);
 }
 
+function pathInActiveWorkspace(path: string, fallbackRoot?: string | null): boolean {
+	if (fallbackRoot && isInside(fallbackRoot, path)) return true;
+	const ws = snapshot(state).workspace;
+	return Boolean(ws && isInsideWorkspace(path, ws));
+}
+
 /** Reconciles local UI session & inspection state to a backend snapshot (or resets to idle if outside workspace/null). */
 function reconcileSessionSnapshot(next: DebugSessionState | null | undefined) {
-	const inWorkspace = Boolean(next && activeWorkspaceRaw && (!next.targetPath || isInside(activeWorkspaceRaw, next.targetPath)));
+	const inWorkspace = Boolean(next && activeWorkspaceRaw && (!next.targetPath || pathInActiveWorkspace(next.targetPath, activeWorkspaceRaw)));
 	if (inWorkspace && next) {
 		acceptedSessionId = next.sessionId;
 		const clearInspection = next.phase !== "paused" && next.phase !== "replaying";
@@ -696,7 +703,7 @@ export async function hydrateActiveDebugSession(): Promise<void> {
 		if (!st || wsEpoch !== hydrateSeq || activeWorkspaceRaw !== wsRoot || debugStateSeq !== startStateSeq) return;
 		const isLive = st.phase === "launching" || st.phase === "running" || st.phase === "paused" || st.phase === "replaying";
 		if (!isLive) return;
-		if (st.targetPath && !isInside(wsRoot, st.targetPath)) return;
+		if (st.targetPath && !pathInActiveWorkspace(st.targetPath, wsRoot)) return;
 		if (awaitingNewSession || (acceptedSessionId && st.sessionId && acceptedSessionId !== st.sessionId)) return;
 		reconcileSessionSnapshot(st);
 	} catch {
@@ -977,7 +984,7 @@ export async function refreshWatches(frameId?: number, expectedSeq?: number) {
 async function revealFrameLocation(path?: string, line?: number) {
 	if (!path || !line) return;
 	const root = snapshot(state).workspace?.root;
-	if (!root || !isInside(root, path)) return;
+	if (!root || !pathInActiveWorkspace(path, root)) return;
 	const wsEpoch = hydrateSeq;
 	const mySeq = ++revealSeq;
 	lastRevealTarget = { path, line, wsEpoch };
@@ -990,7 +997,7 @@ async function revealFrameLocation(path?: string, line?: number) {
 		const latestRoot = snapshot(state).workspace?.root;
 		if (
 			latestRoot &&
-			isInside(latestRoot, latest.path) &&
+			pathInActiveWorkspace(latest.path, latestRoot) &&
 			(canonical(activePath() ?? "") !== canonical(latest.path) || canonical(path) !== canonical(latest.path) || line !== latest.line)
 		) {
 			await openFile(latest.path, { reveal: { line: latest.line, column: 1, preserveFocus: true } });
@@ -1003,7 +1010,7 @@ on("debug", (event: DebugEvent) => {
 		case "state": {
 			if (!activeWorkspaceRaw) return;
 			const next = event.state;
-			if (next.targetPath && !isInside(activeWorkspaceRaw, next.targetPath)) return;
+			if (next.targetPath && !pathInActiveWorkspace(next.targetPath, activeWorkspaceRaw)) return;
 			if (awaitingNewSession) {
 				if (next.phase === "launching") {
 					awaitingNewSession = false;
@@ -1083,7 +1090,7 @@ on("debug", (event: DebugEvent) => {
 			});
 			break;
 		case "breakpoints": {
-			if (!activeWorkspaceRaw || !isInside(activeWorkspaceRaw, event.path)) return;
+			if (!activeWorkspaceRaw || !pathInActiveWorkspace(event.path, activeWorkspaceRaw)) return;
 			const canonPath = canonical(event.path);
 			// Ignore pushed backend breakpoint echoes while local mutations for this file are in flight.
 			if ((bpPendingCount.get(canonPath) ?? 0) > 0) return;
@@ -1104,7 +1111,7 @@ export function breakpointsForPath(path: string | null): DebugBreakpoint[] {
 
 async function applyBreakpointsForFile(path: string, nextForFile: DebugBreakpoint[]) {
 	const root = snapshot(state).workspace?.root;
-	if (!root || !isInside(root, path)) return;
+	if (!root || !pathInActiveWorkspace(path, root)) return;
 	const canonPath = canonical(path);
 	bpMutatedDuringHydrate = true;
 	setDebug((s) => {
@@ -1437,7 +1444,7 @@ export async function launchDebug(opts: {
 		notify("Open a folder first.");
 		return false;
 	}
-	if (!isInside(root, opts.path)) {
+	if (!pathInActiveWorkspace(opts.path, root)) {
 		notify("Target file must be inside the open workspace.", "error");
 		return false;
 	}

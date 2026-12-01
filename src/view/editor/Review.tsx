@@ -12,8 +12,8 @@ import { initialReviewLayout, reviewLayoutKey, type ReviewFormat, type ReviewLay
 import { Icon } from "../Icon";
 import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from "solid-js";
 import { choose } from "../dialogs";
-import { canonical, keepTab, state, notify } from "../state";
-import { baseName, isInside, joinPath, relativeTo } from "../../shared/paths";
+import { canonical, isInsideWorkspace, isPathReadOnly, keepTab, relativeInWorkspace, state, notify } from "../state";
+import { baseName, joinPath, relativeTo } from "../../shared/paths";
 import { recall, remember } from "../graph/canvas";
 import { CenterTabStrip } from "./CenterTabStrip";
 import { observeMarkerHoverSeverity } from "./hoverSeverity";
@@ -97,7 +97,7 @@ const flow = reviewFlow<Review>({
 export const openReview = (r: Review): Promise<boolean> => {
 	// What is accepted here is written into the file's document: a tab it has for a look is kept, so that the next
 	// file clicked does not take the document away under the review. A comparison writes nothing, and keeps nothing.
-	if (!r.compare && r.path && state.workspace) keepTab(canonical(isInside(state.workspace.root, r.path) ? r.path : joinPath(state.workspace.root, ...r.path.split(/[\\/]/))));
+	if (!r.compare && r.path && state.workspace) keepTab(canonical(isInsideWorkspace(r.path) ? r.path : joinPath(state.workspace.root, ...r.path.split(/[\\/]/))));
 	return flow.open(r);
 };
 /** Force-closes any open review without prompting, notifying its owner via `onReject`. */
@@ -357,12 +357,17 @@ export function ReviewView() {
 	const isCodeDiff = () => diffLayout() === "split" || diffLayout() === "inline";
 	const renderedDiff = createMemo(() => (isMdReview && diffLayout() === "rendered" ? buildRenderedMarkdownDiff(r.original, liveProposed()) : null));
 	const csvDiff = createMemo(() => (isCsvReview && diffLayout() === "table" ? diffCsvTables(r.original, liveProposed()) : null));
-	const isReadOnly = Boolean(r.compare || r.readOnly || r.acceptSide === "original");
+	const targetFullPath = r.path && state.workspace
+		? canonical(isInsideWorkspace(r.path) ? r.path : joinPath(state.workspace.root, ...r.path.split(/[\\/]/)))
+		: r.path;
+	const targetIsReadOnly = Boolean(!r.compare && targetFullPath && isPathReadOnly(targetFullPath));
+	const isReadOnly = Boolean(r.compare || r.readOnly || r.acceptSide === "original" || targetIsReadOnly);
+	const blockedReason = r.blocked ?? (targetIsReadOnly ? "This file is in a read-only workspace folder. Unlock the folder to apply changes." : undefined);
 	const leftLabel = r.compare?.left ?? r.sides?.left ?? "Now";
 	const rightLabel = r.compare?.right ?? r.sides?.right ?? "Proposed";
 	const label = r.acceptLabel ?? "Accept";
 	const rejectLabel = r.rejectLabel ?? "Reject";
-	const file = () => (r.path ? relativeTo(state.workspace?.root, r.path) : "");
+	const file = () => (r.path ? (isInsideWorkspace(r.path) ? relativeInWorkspace(r.path) : relativeTo(state.workspace?.root, r.path)) : "");
 	const tabTitle = r.path ? (r.compare ? `${baseName(r.path)} (diff)` : `Review: ${baseName(r.path)}`) : r.title;
 	const effect = r.effect ?? `"${label}" applies the ${r.acceptSide === "original" ? "left" : "right"} side.`;
 
@@ -490,6 +495,7 @@ export function ReviewView() {
 	let isRejecting = false;
 	const accept = async () => {
 		if (isBusy || isRejecting || busy() || rejecting() || r.blocked || !proposedModel) return;
+		if (blockedReason) return;
 		isBusy = true;
 		setBusy(true);
 		setError("");
@@ -583,7 +589,7 @@ export function ReviewView() {
 								</button>
 							}
 						>
-							<button class="primary" disabled={Boolean(r.blocked) || busy() || rejecting()} title={r.blocked ?? (busy() ? "Accepting…" : effect)} onClick={() => void accept()}>
+							<button class="primary" disabled={Boolean(blockedReason) || busy() || rejecting()} title={blockedReason ?? (busy() ? "Accepting…" : effect)} onClick={() => void accept()}>
 								{label}
 							</button>
 							<button disabled={busy() || rejecting()} title={busy() ? "Wait for the accept to finish." : `${rejectLabel}: close this review and change nothing (Esc)`} onClick={() => void reject()}>
@@ -597,10 +603,10 @@ export function ReviewView() {
 						Not accepted: {error().replace(/\.$/, "")}. Nothing was lost: the proposed text is still here. Try again, or reject.
 					</p>
 				</Show>
-				<Show when={r.checks?.length || r.note || r.blocked}>
+				<Show when={r.checks?.length || r.note || blockedReason}>
 					<div class="review-info">
-						<Show when={r.blocked}>
-							<p class="review-blocked">{r.blocked}</p>
+						<Show when={blockedReason}>
+							<p class="review-blocked">{blockedReason}</p>
 						</Show>
 						<Show when={r.checks?.length}>
 							<ul class="checks">

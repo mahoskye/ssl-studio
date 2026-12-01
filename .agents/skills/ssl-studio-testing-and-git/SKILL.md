@@ -15,6 +15,8 @@ bun test
 node node_modules/vite/bin/vite.js build
 ```
 
+CI and the shipped Electrobun app run **Bun 1.4.4** (installed locally by Hutch under `~/.hutch/toolchains/bun/1.4.4/`). When available, also run the test suite with that Bun 1.4.4 binary before pushing so runtime differences (such as `bun:sqlite` column-name preservation or TOML parsing) never fail in CI.
+
 When adding UI surfaces or tinted tokens, also write unit tests covering pure logic and WCAG AA contrast across all 27 built-in themes in `src/shared/themes.ts`.
 
 ## Source-Invariant Test Map

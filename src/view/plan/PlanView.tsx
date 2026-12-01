@@ -25,7 +25,7 @@ import { Menu, type MenuItem } from "../Menu";
 import { showPanel } from "../panels/registry";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { docs, isMarkdown } from "../project";
-import { activePath, applyText, canonical, documents, notify, openedForALook, openFile, planMode, setPlanMode, setState, state } from "../state";
+import { activePath, applyText, canonical, documents, isPathReadOnly, notify, openedForALook, openFile, planMode, setPlanMode, setState, state } from "../state";
 import { PlanTextView } from "./PlanTextView";
 import {
 	alignPlanNodes,
@@ -1539,6 +1539,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		notify(`Copied ${clip.nodes.length} ${clip.nodes.length === 1 ? "step" : "steps"}.`);
 	};
 	const pasteSelection = () => {
+		if (isPathReadOnly(props.path)) {
+			notify("This folder is read-only. Unlock the folder to edit this plan.");
+			return;
+		}
 		const p = plan();
 		if (!p) return;
 		const res = pasteSteps(p, props.path, direction());
@@ -1572,6 +1576,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	// --- Plan Mutations (each is one undoable text edit on doc.model) ---------
 
 	const apply = (next: Plan, selectId?: string | null) => {
+		if (isPathReadOnly(props.path)) {
+			notify("This folder is read-only. Unlock the folder to edit this plan.");
+			return;
+		}
 		const lead = selected();
 		const multi = selectedIds();
 		const printed = printPlan(next);

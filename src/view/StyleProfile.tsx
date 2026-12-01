@@ -9,7 +9,7 @@ import { choose } from "./dialogs";
 import { diagnostics, session } from "./lsp/session";
 import { monaco } from "./editor/monaco";
 import { Modal } from "./modal";
-import { loadSettings, notify, state } from "./state";
+import { isPathReadOnly, isPrimaryReadOnly, loadSettings, notify, state } from "./state";
 
 /**
  * A few untidy lines, written for this dialog, that touch what the profile
@@ -124,8 +124,17 @@ export function StyleProfile() {
 		return task;
 	};
 
+	const workspaceReadOnly = () => {
+		const ws = state.workspace;
+		if (!ws) return false;
+		return ws.workspaceFile ? isPathReadOnly(ws.workspaceFile) : isPrimaryReadOnly();
+	};
 	const set = (path: PathKey, value: unknown) => {
 		const targetScope = scope();
+		if (targetScope === "workspace" && workspaceReadOnly()) {
+			notify("Cannot edit workspace style settings while workspace settings are read-only.", "error");
+			return;
+		}
 		let nextSsl: Record<string, any> = {};
 		setLayers((prev) => {
 			nextSsl = setPath(prev[targetScope], path, value);
@@ -136,6 +145,10 @@ export function StyleProfile() {
 
 	const preset = (stylePreset: "house" | "server") => {
 		const targetScope = scope();
+		if (targetScope === "workspace" && workspaceReadOnly()) {
+			notify("Cannot edit workspace style settings while workspace settings are read-only.", "error");
+			return;
+		}
 		setLayers((prev) => ({
 			...prev,
 			...(targetScope === "user" ? { userPreset: stylePreset } : { workspacePreset: stylePreset }),
@@ -146,6 +159,10 @@ export function StyleProfile() {
 	const whose = () => (scope() === "user" ? "my" : "this project's");
 	const clearAll = async () => {
 		const targetScope = scope();
+		if (targetScope === "workspace" && workspaceReadOnly()) {
+			notify("Cannot clear workspace style settings while workspace settings are read-only.", "error");
+			return;
+		}
 		const label = targetScope === "user" ? "my" : "this project's";
 		const answer = await choose(`Clear all of ${label} overrides? Every value goes back to what it inherits, and this cannot be undone.`, ["Clear overrides"], { danger: "Clear overrides" });
 		if (!answer) return;

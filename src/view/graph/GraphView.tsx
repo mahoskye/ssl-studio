@@ -23,7 +23,7 @@ import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onC
 import { level } from "../../shared/houseStyle";
 import { backend } from "../backend";
 import { regionColor } from "../editor/regions";
-import { canonical, documents, notify, openFile, openToSide, restartLsp, setState, state } from "../state";
+import { canonical, documents, isInsideWorkspace, notify, openFile, openToSide, restartLsp, setState, state } from "../state";
 import { canvasMeasure, clearLabels, clearOf, fitShare, fitView, legibleScale, mapArea, nodeClicks, outOfSight, nearest, recall, remember, reveal, smoothEdgePath, smoothEdgePoint, wheelZoom, zoomAt, type Click, type Point } from "./canvas";
 import { loadGraph } from "./load";
 import { Minimap, type MapBox } from "./Minimap";
@@ -34,7 +34,7 @@ import { registerGraphBridge } from "./graphBridge";
 import { lspAnswering, session } from "../lsp/session";
 import { aroundFocus, callList, choices, computeImpactAnalysis, formatImpactMarkdown, sameStep, dirId, graphIdle, keptFolds, withoutUnresolved, fold, gather, isFolderEnd, FOLD_ABOVE, foldId, isDir, isFold, RELATION_WORDS, scriptOf, ticketSubgraphFilter, topLabel, UNRESOLVED, visible, type Direction, type DrawnEdge, type Filter, type FocusLink, type Graph, type ImpactDocSummary, type ImpactNode, type ImpactReport, type ListedProc, relationOf, type Relation } from "./model";
 import { asksFirst, chosenKey, layoutGate, openedFoldedNote, openingFolds, openingSize, pictureSize, shownWords, sizeOf, unfoldQuestion, type Chosen, type PictureSize } from "./unfold";
-import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
+import { baseName, dirName, joinPath, relativeTo } from "../../shared/paths";
 import { submenuOrInline, type RowMenuEntry } from "../../shared/contextMenu";
 
 type Box = {
@@ -1610,7 +1610,7 @@ export function GraphView() {
 			const RELATIVE = "Copy path in the project";
 			const NAME = "Copy name";
 			const SHOW = "Show in the Explorer";
-			const inWs = Boolean(state.workspace && isInside(state.workspace.root, boxPath));
+			const inWs = isInsideWorkspace(boxPath);
 			const rawLabels = gov.map((g) => {
 				const base =
 					g.file.group === "registries"
@@ -3004,7 +3004,7 @@ export function GraphView() {
 															title={`Open test script ${ts}`}
 															onClick={() => {
 																if (!state.workspace?.root) return;
-																const full = isInside(state.workspace.root, ts) ? ts : joinPath(state.workspace.root, ts);
+																const full = isInsideWorkspace(ts) ? ts : joinPath(state.workspace.root, ts);
 																void openFile(full);
 															}}
 														>

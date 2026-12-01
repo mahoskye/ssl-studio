@@ -2,7 +2,17 @@
 // Documents are Monaco models; the text in them is the source of truth
 // (ADR 0002).
 import { createSignal, createStore, flush, onFlush, reconcile, snapshot } from "solid-js";
-import { DEFAULT_SETTINGS, type Info, type KeptText, type LspState, type Project, type Settings, type SettingsPatch, type ThemeFile, type Workspace } from "../shared/protocol";
+import { DEFAULT_SETTINGS, type Info, type KeptText, type LspState, type Project, type Settings, type SettingsPatch, type SettingsScope, type ThemeFile, type Workspace, type WorkspaceFolder } from "../shared/protocol";
+import {
+	folderForPath as findWorkspaceFolder,
+	isInsideAnyRoot,
+	isPathInReadOnlyFolder,
+	isWorkspaceFilePath,
+	primaryFolderOf,
+	relativeInWorkspace as relativeInWs,
+	workspaceFoldersOf,
+	workspaceKeyOf,
+} from "../shared/workspaceFile";
 import { inferOutputChannel, inferOutputLevel, type OutputChannelId, type OutputChannelSelection, type OutputEntry, type OutputLevel } from "../shared/outputChannels";
 import { backend, on } from "./backend";
 import { removeRecentGroup, resetRecentTabs } from "./recentTabs";
@@ -205,6 +215,36 @@ export const activeDoc = () => {
 	return path ? docs.get(path) : undefined;
 };
 
+// --- Multi-root workspace reactive helpers (ADR 0056) -----------------------------
+
+/** Ordered open folders for `ws` (always non-empty when a workspace is open, with one Primary). */
+export const workspaceFolders = (ws: Workspace | null = state.workspace): WorkspaceFolder[] => workspaceFoldersOf(ws);
+
+/** The Primary folder (owns project.toml, Docs, default Terminal cwd, and LSP rootUri). */
+export const primaryFolder = (ws: Workspace | null = state.workspace): WorkspaceFolder | null => primaryFolderOf(ws);
+
+/** True when more than one folder is open in the current workspace. */
+export const isMultiRootWorkspace = (ws: Workspace | null = state.workspace): boolean => workspaceFoldersOf(ws).length > 1;
+
+/** Stable workspace identity key for tabs, panels, recent files, and debug state persistence. */
+export const workspaceKey = (ws: Workspace | null = state.workspace): string | null => workspaceKeyOf(ws);
+
+/** Most specific workspace folder enclosing `path` (handles nested roots via longest match). */
+export const folderForPath = (path: string, ws: Workspace | null = state.workspace): WorkspaceFolder | null => findWorkspaceFolder(workspaceFoldersOf(ws), path);
+
+/** True when `path` lies inside any open folder of `ws`. */
+export const isInsideWorkspace = (path: string, ws: Workspace | null = state.workspace): boolean => isInsideAnyRoot(workspaceFoldersOf(ws), path);
+
+/** True when `path` resides in a workspace folder marked read-only. */
+export const isPathReadOnly = (path: string | null | undefined, ws: Workspace | null = state.workspace): boolean =>
+	Boolean(path && !isUntitled(path) && isPathInReadOnlyFolder(workspaceFoldersOf(ws), path));
+
+/** True when the Primary workspace folder is marked read-only. */
+export const isPrimaryReadOnly = (ws: Workspace | null = state.workspace): boolean => Boolean(primaryFolderOf(ws)?.readOnly);
+
+/** Workspace-relative display path (`<folderName>/<rel>` in multi-root workspaces, `<rel>` in single-root). */
+export const relativeInWorkspace = (path: string, ws: Workspace | null = state.workspace): string => relativeInWs(workspaceFoldersOf(ws), path);
+
 async function guarded<T>(work: () => Promise<T>): Promise<T | undefined> {
 	try {
 		return await work();
@@ -391,7 +431,7 @@ export function forgetKeptRecord() {
 /** What there is to keep and to forget just now, with what the record of it would then be. Null with nothing to do. */
 function unsavedToKeep(skip?: (path: string) => boolean) {
 	const cur = snapshot(state);
-	const root = cur.workspace?.root;
+	const root = workspaceKey(cur.workspace);
 	if (!root) return null;
 	const keep: KeptText[] = [];
 	const versions = new Map<string, KeptVersion>();
@@ -557,14 +597,23 @@ function writeKeptForFolder(): Promise<void> | undefined {
 }
 
 export async function openFolder(path?: string) {
+	await openWorkspaceVia(path, "folder");
+}
+
+/** Opens a `.ssl-workspace` or `.code-workspace` file (or asks with a file dialog when `path` is omitted). */
+export async function openWorkspaceFile(path?: string) {
+	await openWorkspaceVia(path, "workspace");
+}
+
+async function openWorkspaceVia(path: string | undefined, kind: "folder" | "workspace") {
 	// Leaving a folder asks nothing: what is unsaved in it is kept, and comes back when it is opened again (ADR 0042).
-	if (!(await leaveUnsavedKept("Opening another folder closes them."))) return;
+	if (!(await leaveUnsavedKept(kind === "workspace" ? "Opening another workspace closes them." : "Opening another folder closes them."))) return;
 	// What is unsaved here and not kept by now was asked about and is to be dropped, as it stands now (see below).
-	const versionOf = (path: string) => docs.get(path)?.model.getAlternativeVersionId();
+	const versionOf = (p: string) => docs.get(p)?.model.getAlternativeVersionId();
 	const droppedByChoice = new Map(
 		snapshotUnsavedPaths()
-			.filter((path) => !isKept(path))
-			.map((path) => [path, versionOf(path)]),
+			.filter((p) => !isKept(p))
+			.map((p) => [p, versionOf(p)]),
 	);
 	const seq = ++openSeq;
 	// From here until the folder is open, or the opening is called off, nothing kept for a folder is sent on its
@@ -574,7 +623,7 @@ export async function openFolder(path?: string) {
 		const written = writeKeptForFolder();
 		if (written) await written;
 		// Another folder was asked for while that was written: its own opening goes on, and this one is dropped.
-		if (seq === openSeq) await switchFolder(path, seq, droppedByChoice, versionOf);
+		if (seq === openSeq) await switchFolder(path, seq, droppedByChoice, versionOf, kind);
 	} finally {
 		if (!--foldersOpening) for (const due of afterFolderOpened.splice(0)) due();
 	}
@@ -582,10 +631,19 @@ export async function openFolder(path?: string) {
 
 let infoRefreshSeq = 0;
 
-/** The rest of openFolder: sends the backend to the folder, and makes it the view's. */
-async function switchFolder(path: string | undefined, seq: number, droppedByChoice: Map<string, number | undefined>, versionOf: (path: string) => number | undefined) {
+/** The rest of openFolder / openWorkspaceFile: sends the backend to the target, and makes it the view's. */
+async function switchFolder(
+	path: string | undefined,
+	seq: number,
+	droppedByChoice: Map<string, number | undefined>,
+	versionOf: (path: string) => number | undefined,
+	kind: "folder" | "workspace" = "folder",
+) {
 	const curBeforeOpen = snapshot(state);
-	const prevRoot = curBeforeOpen.workspace?.root ?? null;
+	const prevWs = curBeforeOpen.workspace;
+	const prevRoot = prevWs?.root ?? null;
+	const prevKey = workspaceKey(prevWs);
+	const prevFolders = prevWs ? workspaceFolders(prevWs) : [];
 	const prevLspRunning = curBeforeOpen.lsp.state === "running";
 	// Clear prior LSP session state before the backend restarts the server for the new folder,
 	// so an early `lspState: running` notification cannot re-initialize against the old root.
@@ -594,7 +652,7 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	await flushCurrentThread();
 	await flushDebugPersistedState();
 	if (seq !== openSeq) return;
-	const workspace = await guarded(() => backend.openFolder(path));
+	const workspace = await guarded(() => (kind === "workspace" ? backend.openWorkspace(path) : backend.openFolder(path)));
 	if (seq !== openSeq) return;
 	if (!workspace) {
 		if (prevRoot) {
@@ -608,29 +666,30 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 		}
 		return;
 	}
+	const nextKey = workspaceKey(workspace) ?? workspace.root;
 	// Typed in while the folder was being chosen or opened: what is unsaved was kept before these edits were made,
 	// and from here every open document is dropped. They are kept as the rest was, for the folder being left, which
 	// the backend still takes them for though it is in the new one by now.
 	// Not what was asked about above: a file the user chose to discard is dropped, unless it was typed in again.
 	commitPendingEdits();
-	const dropped = (path: string) => droppedByChoice.has(path) && droppedByChoice.get(path) === versionOf(path);
-	const notKept = () => snapshotUnsavedPaths().filter((path) => !dropped(path) && !isKept(path));
+	const dropped = (p: string) => droppedByChoice.has(p) && droppedByChoice.get(p) === versionOf(p);
+	const notKept = () => snapshotUnsavedPaths().filter((p) => !dropped(p) && !isKept(p));
 	if (prevRoot && notKept().length) {
 		await keepUnsaved(dropped);
 		if (seq !== openSeq) return;
 		// And where they could not be kept: the backend is in the new folder, where the edited files cannot be saved,
 		// so it is sent back to the folder they belong to and the open is called off.
 		const editedMeanwhile = notKept();
-		if (editedMeanwhile.length && canonical(workspace.root) !== canonical(prevRoot)) {
-			const back = await guarded(() => backend.openFolder(prevRoot));
+		if (editedMeanwhile.length && canonical(nextKey) !== canonical(prevKey ?? prevRoot)) {
+			const back = await guarded(() => (prevWs?.workspaceFile ? backend.openWorkspace(prevWs.workspaceFile) : backend.openFolder(prevRoot)));
 			if (seq !== openSeq) return;
 			if (back) {
-				session.setRoot(prevRoot);
+				session.setRoot(prevRoot, prevFolders);
 				resetChatSession(false);
-				syncDebugWorkspace(canonical(prevRoot), prevRoot, true);
+				syncDebugWorkspace(canonical(prevKey ?? prevRoot), prevRoot, true);
 				void restartLsp();
 				const names = editedMeanwhile.length === 1 ? displayName(editedMeanwhile[0]!) : `${editedMeanwhile.length} files`;
-				notify(`${baseName(workspace.root)} was not opened: ${names} changed while it was being opened, and the changes could not be kept. Save or discard them, then open the folder again.`, "error");
+				notify(`${workspace.name || baseName(workspace.root)} was not opened: ${names} changed while it was being opened, and the changes could not be kept. Save or discard them, then open the workspace again.`, "error");
 				return;
 			}
 		}
@@ -642,11 +701,12 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	closeReview();
 	resetTidy();
 	syncWorkspaceThreads(canonical(workspace.root));
-	syncDebugWorkspace(canonical(workspace.root), workspace.root);
-	if (prevRoot && canonical(workspace.root) === canonical(prevRoot)) {
+	if (nextKey !== workspace.root) syncDebugWorkspace(canonical(nextKey), workspace.root);
+	else syncDebugWorkspace(canonical(workspace.root), workspace.root);
+	if (prevKey && canonical(nextKey) === canonical(prevKey)) {
 		// Re-opening the same folder still clears backend agent & debug sessions via `workspaceChanged()`.
 		resetChatSession(false);
-		syncDebugWorkspace(canonical(workspace.root), workspace.root, true);
+		syncDebugWorkspace(canonical(nextKey), workspace.root, true);
 	}
 	settingsAsked++;
 	settingFailed = false;
@@ -654,8 +714,6 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	closedTabs.length = 0;
 	pendingReveal.clear();
 	resetRecentTabs();
-	loadRecentFilesForWorkspace(workspace.root);
-	void refreshRecentFolders();
 	const oldDocs = [...docs.values()];
 	docs.clear();
 	// What was kept of those documents is the folder's that was left: none of it is on record for this one.
@@ -679,6 +737,8 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 		s.project = null;
 		s.setupDismissed = false;
 	});
+	loadRecentFilesForWorkspace(nextKey);
+	void refreshRecentFolders();
 	// Commit cleared groups before disposing old Monaco models so editors detach first.
 	flush();
 	clearEditorViewStates();
@@ -701,8 +761,308 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	});
 	session.setRoot(workspace.root);
 	if (lsp.state === "running") void session.start(workspace.root).catch(() => {});
-	log(`opened ${workspace.root}`);
+	log(`opened ${workspace.workspaceFile ?? workspace.root}`);
 	await restoreTabs();
+}
+
+/** Applies a live workspace update (add/remove/options/reorder/saveAs) and refreshes affected subsystems. */
+async function applyLiveWorkspaceChange(
+	nextWs: Workspace,
+	opts: { prevPrimary?: string | null; prevKey?: string | null; closedFolder?: string } = {},
+) {
+	const prevPrimary = opts.prevPrimary ?? snapshot(state).workspace?.root ?? null;
+	const prevKey = opts.prevKey ?? workspaceKey(snapshot(state).workspace);
+	const nextKey = workspaceKey(nextWs) ?? nextWs.root;
+	const primaryChanged = Boolean(prevPrimary && canonical(prevPrimary) !== canonical(nextWs.root));
+	const keyChanged = Boolean(prevKey && canonical(prevKey) !== canonical(nextKey));
+
+	setState((s) => {
+		s.workspace = nextWs;
+		s.treeVersion += 1;
+		s.kindVersion += 1;
+	});
+	session.setRoot(nextWs.root, workspaceFolders(nextWs));
+
+	if (opts.closedFolder) {
+		// Close any clean open tabs that are no longer inside any remaining workspace folder.
+		const cur = snapshot(state);
+		for (let gi = cur.groups.length - 1; gi >= 0; gi--) {
+			const tabs = [...(cur.groups[gi]?.tabs ?? [])];
+			for (const tab of tabs) {
+				if (isUntitled(tab) || isInsideWorkspace(tab, nextWs)) continue;
+				if (!cur.dirty[tab]) {
+					await closeTab(tab, gi, { discard: true, pinned: true });
+				}
+			}
+		}
+	}
+
+	if (keyChanged && prevKey) {
+		// Migrate persisted tabs, views, and recent files to the new workspace key (e.g. after Save Workspace As).
+		rememberTabs();
+		rememberViews();
+		persistRecentFiles(nextKey, recentFilesSig());
+		syncDebugWorkspace(canonical(nextKey), nextWs.root);
+	}
+	if (primaryChanged) {
+		syncWorkspaceThreads(canonical(nextWs.root));
+		await Promise.all([loadProject(), loadSettings()]);
+	} else {
+		await loadSettings();
+	}
+	void refreshRecentFolders();
+}
+
+/** Adds a folder to the open workspace (or opens it when no workspace is open). */
+export async function addWorkspaceFolder(
+	path?: string,
+	options?: { readOnly?: boolean; primary?: boolean; name?: string },
+): Promise<Workspace | null> {
+	const curWs = snapshot(state).workspace;
+	if (!curWs && !options) {
+		await openFolder(path);
+		return snapshot(state).workspace;
+	}
+	const prevPrimary = curWs?.root ?? null;
+	const prevKey = workspaceKey(curWs);
+	const updated = await guarded(() => backend.addWorkspaceFolder(path, options));
+	if (!updated) return null;
+	if (!curWs) {
+		// Opened fresh workspace from Welcome via addWorkspaceFolder.
+		await openFolder(updated.workspaceFile ?? updated.root);
+		return snapshot(state).workspace;
+	}
+	await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
+	const addedFolder = workspaceFolders(updated).at(-1);
+	if (addedFolder) notify(`Added “${addedFolder.name}” to workspace.`);
+	return updated;
+}
+
+/** Removes a folder from a multi-root workspace after confirming any unsaved edits inside it. */
+export async function removeWorkspaceFolder(folderPath: string): Promise<boolean> {
+	const cur = snapshot(state);
+	const ws = cur.workspace;
+	if (!ws) return false;
+	const folders = workspaceFolders(ws);
+	if (folders.length <= 1) {
+		notify("Cannot remove the only folder in the workspace. Use Close Workspace instead.");
+		return false;
+	}
+	const target = folders.find((f) => canonical(f.path) === canonical(folderPath));
+	if (!target) return false;
+	// Check dirty tabs that belong exclusively to the folder being removed.
+	const remainingWs: Workspace = { ...ws, folders: folders.filter((f) => f !== target) };
+	const dirtyLeaving = snapshotUnsavedPaths().filter(
+		(p) => !isUntitled(p) && isInside(target.path, p) && !isInsideWorkspace(p, remainingWs),
+	);
+	if (dirtyLeaving.length) {
+		const choice = await choose(
+			`“${target.name}” has ${dirtyLeaving.length === 1 ? "1 unsaved file" : `${dirtyLeaving.length} unsaved files`} (${namesOf(dirtyLeaving)}).`,
+			["Save & Remove", "Discard & Remove"],
+			{ danger: "Discard & Remove" },
+		);
+		if (!choice) return false;
+		if (choice === "Save & Remove") {
+			for (const p of dirtyLeaving) {
+				if (!(await save(p))) return false;
+			}
+		} else {
+			for (const p of dirtyLeaving) {
+				for (let gi = snapshot(state).groups.length - 1; gi >= 0; gi--) {
+					if (snapshot(state).groups[gi]?.tabs.includes(p)) {
+						await closeTab(p, gi, { discard: true, pinned: true });
+					}
+				}
+			}
+		}
+	}
+	const prevPrimary = ws.root;
+	const prevKey = workspaceKey(ws);
+	const updated = await guarded(() => backend.removeWorkspaceFolder(target.path));
+	if (!updated) return false;
+	await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey, closedFolder: target.path });
+	notify(`Removed “${target.name}” from workspace.`);
+	return true;
+}
+
+/** Designates `folderPath` as the Primary workspace folder (owning project.toml, Docs, and LSP rootUri). */
+export async function setPrimaryFolder(folderPath: string): Promise<boolean> {
+	const ws = snapshot(state).workspace;
+	if (!ws) return false;
+	const target = workspaceFolders(ws).find((f) => canonical(f.path) === canonical(folderPath));
+	if (!target || target.primary) return false;
+	const prevPrimary = ws.root;
+	const prevKey = workspaceKey(ws);
+	const updated = await guarded(() => backend.setWorkspaceFolderOptions(target.path, { primary: true }));
+	if (!updated) return false;
+	await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
+	notify(`“${target.name}” is now the Primary workspace folder.`);
+	return true;
+}
+
+/** Toggles a folder's Read-Only protection (prompting first if locking a folder with unsaved edits). */
+export async function setFolderReadOnly(folderPath: string, readOnly: boolean): Promise<boolean> {
+	const ws = snapshot(state).workspace;
+	if (!ws) return false;
+	const target = workspaceFolders(ws).find((f) => canonical(f.path) === canonical(folderPath));
+	if (!target || Boolean(target.readOnly) === readOnly) return false;
+	if (readOnly) {
+		commitPendingEdits();
+		const dirtyInFolder = snapshotUnsavedPaths().filter(
+			(p) => !isUntitled(p) && folderForPath(p, ws)?.path === target.path,
+		);
+		if (dirtyInFolder.length) {
+			const choice = await choose(
+				`“${target.name}” has ${dirtyInFolder.length === 1 ? "1 unsaved file" : `${dirtyInFolder.length} unsaved files`} (${namesOf(dirtyInFolder)}).`,
+				["Save & Lock", "Discard & Lock"],
+				{ danger: "Discard & Lock" },
+			);
+			if (!choice) return false;
+			if (choice === "Save & Lock") {
+				for (const p of dirtyInFolder) {
+					if (!(await save(p))) return false;
+				}
+			} else {
+				for (const p of dirtyInFolder) {
+					await revert(p);
+				}
+			}
+		}
+	}
+	const prevPrimary = ws.root;
+	const prevKey = workspaceKey(ws);
+	const updated = await guarded(() => backend.setWorkspaceFolderOptions(target.path, { readOnly }));
+	if (!updated) return false;
+	await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
+	notify(readOnly ? `“${target.name}” marked read-only.` : `“${target.name}” is now writable.`);
+	return true;
+}
+
+/** Renames a folder's display label in the workspace (does not rename on disk). */
+export async function renameWorkspaceFolder(folderPath: string, name: string): Promise<boolean> {
+	const ws = snapshot(state).workspace;
+	if (!ws) return false;
+	const prevPrimary = ws.root;
+	const prevKey = workspaceKey(ws);
+	const updated = await guarded(() => backend.setWorkspaceFolderOptions(folderPath, { name }));
+	if (!updated) return false;
+	await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
+	return true;
+}
+
+/** Reorders folders in the open workspace. */
+export async function reorderWorkspaceFolders(orderedPaths: string[]): Promise<boolean> {
+	const ws = snapshot(state).workspace;
+	if (!ws) return false;
+	const prevPrimary = ws.root;
+	const prevKey = workspaceKey(ws);
+	const updated = await guarded(() => backend.reorderWorkspaceFolders(orderedPaths));
+	if (!updated) return false;
+	await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
+	return true;
+}
+
+/** Saves the open workspace configuration to a `.ssl-workspace` file. */
+export async function saveWorkspaceAs(dir?: string, fileName?: string): Promise<Workspace | null> {
+	const cur = snapshot(state);
+	const ws = cur.workspace;
+	if (!ws) {
+		notify("Open a folder first to save a workspace.", "error");
+		return null;
+	}
+	let targetDir = dir;
+	let targetName = fileName;
+	if (!targetDir && !targetName) {
+		const primary = primaryFolder(ws);
+		const writableDefault = workspaceFolders(ws).find((f) => !f.readOnly) ?? primary;
+		const suggestedStem = ws.workspaceFile
+			? baseName(ws.workspaceFile)
+			: `${primary?.name ?? ws.name}.ssl-workspace`;
+		if (cur.info?.host === "app") {
+			const entered = (await ask("Workspace file name (.ssl-workspace)", suggestedStem))?.trim();
+			if (!entered) return null;
+			targetName = isWorkspaceFilePath(entered) ? entered : `${entered}.ssl-workspace`;
+			// Leave `targetDir` undefined so desktop host opens native folder picker.
+		} else {
+			const defaultPath = writableDefault ? joinPath(writableDefault.path, suggestedStem) : suggestedStem;
+			const entered = (await ask("Save workspace file as (.ssl-workspace)", defaultPath))?.trim();
+			if (!entered) return null;
+			targetDir = isWorkspaceFilePath(entered) ? entered : `${entered}.ssl-workspace`;
+		}
+	}
+	const prevPrimary = ws.root;
+	const prevKey = workspaceKey(ws);
+	const updated = await guarded(() => backend.saveWorkspaceAs(targetDir, targetName));
+	if (!updated) return null;
+	await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
+	notify(`Saved workspace to ${baseName(updated.workspaceFile ?? updated.name)}.`);
+	return updated;
+}
+
+/** Closes the open workspace and returns to the Welcome screen. */
+export async function closeWorkspace(): Promise<boolean> {
+	if (!snapshot(state).workspace) return true;
+	if (!(await leaveUnsavedKept("Closing the workspace would lose them."))) return false;
+	const seq = ++openSeq;
+	foldersOpening++;
+	try {
+		const written = writeKeptForFolder();
+		if (written) await written;
+		if (seq !== openSeq) return false;
+		session.reset();
+		await flushCurrentThread();
+		await flushDebugPersistedState();
+		if (seq !== openSeq) return false;
+		await guarded(() => backend.closeWorkspace());
+		if (seq !== openSeq) return false;
+		resetAssists();
+		resetBuildRuns();
+		closeReview();
+		resetTidy();
+		resetChatSession(false);
+		settingsAsked++;
+		settingFailed = false;
+		setTabsReadyFlag(false);
+		closedTabs.length = 0;
+		pendingReveal.clear();
+		resetRecentTabs();
+		const oldDocs = [...docs.values()];
+		docs.clear();
+		forgetKeptRecord();
+		settingsProblemsSaid = [];
+		setState((s) => {
+			s.workspace = null;
+			s.groups = [{ tabs: [], active: null }];
+			s.activeGroup = 0;
+			s.dirty = {};
+			s.conflicts = {};
+			s.bottomMaximized = false;
+			s.messages = [];
+			s.centerView = "editors";
+			s.treeVersion += 1;
+			s.project = null;
+			s.setupDismissed = false;
+		});
+		loadRecentFilesForWorkspace(null);
+		flush();
+		clearEditorViewStates();
+		invalidateImageCache();
+		for (const doc of oldDocs) disposeDoc(doc);
+		await loadSettings(true);
+		return true;
+	} finally {
+		if (!--foldersOpening) for (const due of afterFolderOpened.splice(0)) due();
+	}
+}
+
+/** Opens a new independent Electrobun window (or a new browser tab in browser host). */
+export async function openNewWindow(target?: string): Promise<void> {
+	const opened = await guarded(() => backend.newWindow(target));
+	if (opened) return;
+	if (typeof window !== "undefined" && typeof window.open === "function") {
+		const win = window.open(window.location.href, "_blank", "noopener");
+		if (!win) notify("Pop-up blocked — allow pop-ups or open this URL in a new browser tab.");
+	}
 }
 
 /** Restarts the language server (re-resolving `lspPath`) and refreshes `state.info` so Settings and StatusBar stay current. */
@@ -741,11 +1101,11 @@ export const isTabsReady = tabsReady;
 /** Keeps which files are open in this folder, for the next time it is opened. */
 export function rememberTabs() {
 	const cur = snapshot(state);
-	const root = cur.workspace?.root;
-	if (!root || !tabsReadyNow) return;
+	const key = workspaceKey(cur.workspace);
+	if (!key || !tabsReadyNow) return;
 	// A document with no file yet has its place among the tabs too: it comes back there if it has text that was
 	// kept (ADR 0042), and one left empty has nothing to come back with and is passed over (restoreTabs).
-	remember(tabsKey(root), packTabs(cur.groups, cur.activeGroup));
+	remember(tabsKey(key), packTabs(cur.groups, cur.activeGroup));
 }
 
 /** The side panels there are, and the bottom ones: what a kept choice must be one of. */
@@ -755,8 +1115,8 @@ const BOTTOM_VIEWS: readonly BottomView[] = ["problems", "output", "terminal", "
 /** Keeps which side panel, bottom panel and right panel are showing in this folder, for the next time it is opened. */
 export function rememberViews() {
 	const cur = snapshot(state);
-	const root = cur.workspace?.root;
-	if (root && tabsReadyNow) remember(viewsKey(root), packViews(cur.leftView, cur.bottomView, cur.rightView));
+	const key = workspaceKey(cur.workspace);
+	if (key && tabsReadyNow) remember(viewsKey(key), packViews(cur.leftView, cur.bottomView, cur.rightView));
 }
 
 /**
@@ -799,7 +1159,8 @@ function takeSkipTabsOnce(): boolean {
 
 export async function restoreTabs() {
 	const curStart = snapshot(state);
-	const root = curStart.workspace?.root;
+	const wsStart = curStart.workspace;
+	const root = workspaceKey(wsStart);
 	// A self-test starts from no tabs remembered, and leaves none behind for the next run. What was unsaved when
 	// the folder was left comes back in one too (ADR 0042): the check of the close reads it (selftestClose.ts).
 	if (curStart.info?.selftest || curStart.info?.selftestClose) {
@@ -842,10 +1203,10 @@ export async function restoreTabs() {
 					if (kept && attachUntitledKept(kept)) tabs.push(path);
 					continue;
 				}
-				if (!isInside(root, path)) continue;
+				if (!isInsideWorkspace(path, wsStart)) continue;
 				try {
 					const loaded = (await loadDoc(path, true)).path;
-					if (snapshot(state).workspace?.root !== root) {
+					if (workspaceKey(snapshot(state).workspace) !== root) {
 						letGoIfOnlyRead(loaded);
 						return;
 					}
@@ -855,7 +1216,7 @@ export async function restoreTabs() {
 				}
 			}
 			// The folder may have been changed for another while these were read.
-			if (snapshot(state).workspace?.root !== root) return;
+			if (workspaceKey(snapshot(state).workspace) !== root) return;
 			// And a file may have gone while the others were read: it is no longer there to have a tab.
 			for (const path of [...tabs]) if (!docs.has(path)) tabs.splice(tabs.indexOf(path), 1);
 			if (!tabs.length && index > 0) continue;
@@ -892,15 +1253,15 @@ export async function restoreTabs() {
 		// app: one may be there without the other) gets a tab of its own.
 		await openKeptPending(root);
 	} finally {
-		if (snapshot(state).workspace?.root === root) {
+		if (workspaceKey(snapshot(state).workspace) === root) {
 			if (root && recentFilesSig().length === 0) {
 				const cur = snapshot(state);
 				const ordered: string[] = [];
 				const active = cur.groups[cur.activeGroup]?.active;
-				if (active && !isUntitled(active) && isInside(root, active)) ordered.push(canonical(active));
+				if (active && !isUntitled(active) && isInsideWorkspace(active, cur.workspace)) ordered.push(canonical(active));
 				for (const g of cur.groups) {
 					for (const tab of g.tabs) {
-						if (!isUntitled(tab) && isInside(root, tab)) {
+						if (!isUntitled(tab) && isInsideWorkspace(tab, cur.workspace)) {
 							const c = canonical(tab);
 							if (!ordered.includes(c)) ordered.push(c);
 						}
@@ -933,11 +1294,12 @@ async function recallUnsaved(root: string): Promise<boolean> {
 	} catch (e) {
 		log(`the unsaved text kept for ${baseName(root)} could not be read: ${e instanceof Error ? e.message : String(e)}`);
 	}
-	if (epoch !== keptEpoch || snapshot(state).workspace?.root !== root) return false;
+	const curWs = snapshot(state).workspace;
+	if (epoch !== keptEpoch || workspaceKey(curWs) !== root) return false;
 	for (const each of Array.isArray(kept) ? kept : []) {
 		if (!each || typeof each.path !== "string" || typeof each.text !== "string") continue;
 		const path = canonical(each.path);
-		if (isUntitled(path) || isInside(root, path)) keptPending.set(path, { ...each, path });
+		if (isUntitled(path) || isInsideWorkspace(path, curWs)) keptPending.set(path, { ...each, path });
 	}
 	return true;
 }
@@ -958,7 +1320,7 @@ function sayKeptRestored() {
 /** Opens a tab for each unsaved text that no document has taken up yet, in the group at hand. */
 async function openKeptPending(root: string) {
 	for (const kept of [...keptPending.values()]) {
-		if (snapshot(state).workspace?.root !== root) return;
+		if (workspaceKey(snapshot(state).workspace) !== root) return;
 		if (keptPending.get(kept.path) !== kept) continue;
 		let path: string;
 		if (isUntitled(kept.path)) {
@@ -970,7 +1332,7 @@ async function openKeptPending(root: string) {
 			} catch {
 				continue;
 			}
-			if (snapshot(state).workspace?.root !== root) return void letGoIfOnlyRead(path);
+			if (workspaceKey(snapshot(state).workspace) !== root) return void letGoIfOnlyRead(path);
 			// The file has that text by now: nothing of it is unsaved, and it needs no tab for it.
 			if (!snapshot(state).dirty[path]) {
 				letGoIfOnlyRead(path);
@@ -984,7 +1346,7 @@ async function openKeptPending(root: string) {
 			g.active ??= path;
 		});
 	}
-	if (snapshot(state).workspace?.root === root) sayKeptRestored();
+	if (workspaceKey(snapshot(state).workspace) === root) sayKeptRestored();
 }
 
 export async function loadProject() {
@@ -1055,7 +1417,7 @@ let knownSaved: { root: string | undefined; settings: Settings } | null = null;
  * Saves a setting, and answers with the settings as the save left them (nothing when it failed, which has been
  * said): what to ask whether the setting took, since what is on screen may by then be a later save's.
  */
-export async function saveSetting(patch: SettingsPatch, scope: "user" | "workspace" = "user"): Promise<Settings | undefined> {
+export async function saveSetting(patch: SettingsPatch, scope: SettingsScope = "user", folderRoot?: string): Promise<Settings | undefined> {
 	const startRoot = snapshot(state).workspace?.root;
 	// Snapshot and clone before incrementing settingsOut so a proxy or uncloneable input never leaks settingsOut > 0.
 	const immediate: Partial<Record<(typeof WORKED_OUT_HERE)[number], unknown>> = {};
@@ -1088,7 +1450,7 @@ export async function saveSetting(patch: SettingsPatch, scope: "user" | "workspa
 			// Preserve the WORKED_OUT_HERE synchronous visibility contract across back-to-back writes in one tick.
 			flush();
 		}
-		effective = await guarded(() => backend.saveSettings(scope, plainPatch));
+		effective = await guarded(() => (folderRoot !== undefined ? backend.saveSettings(scope, plainPatch, folderRoot) : backend.saveSettings(scope, plainPatch)));
 	} finally {
 		settingsOut--;
 	}
@@ -1541,6 +1903,12 @@ function attachKept(path: string, kept: KeptText, file: { text: string; mtime: n
 }
 
 session.sslSettings = () => snapshot(state).settings.ssl ?? {};
+session.isPathReadOnly = (p) => isPathReadOnly(p, snapshot(state).workspace);
+session.workspaceFoldersFor = (root) => {
+	const ws = snapshot(state).workspace;
+	if (ws && canonical(ws.root) === canonical(root)) return workspaceFolders(ws);
+	return [{ path: root, name: baseName(root) }];
+};
 
 setFormattingHost({
 	sqlBodyLine: async (model) => {
@@ -1578,7 +1946,7 @@ setFormattingHost({
 session.ensureModel = async (uri) => {
 	const path = monaco.Uri.parse(uri).fsPath;
 	const ws = snapshot(state).workspace;
-	if (!ws || !isInside(ws.root, path)) return null;
+	if (!ws || !isInsideWorkspace(path, ws)) return null;
 	try {
 		return (await loadDoc(path)).model;
 	} catch {
@@ -1726,7 +2094,7 @@ function persistRecentFiles(root: string, list: readonly string[]) {
 	}
 }
 
-/** Loads persisted recent files for `root`, filtering out malformed or out-of-workspace entries. */
+/** Loads persisted recent files for `root` (workspace key), filtering out malformed or out-of-workspace entries. */
 export function loadRecentFilesForWorkspace(root: string | null) {
 	if (!root) {
 		setRecentFilesSig([]);
@@ -1743,10 +2111,13 @@ export function loadRecentFilesForWorkspace(root: string | null) {
 			setRecentFilesSig([]);
 			return;
 		}
+		const curWs = snapshot(state).workspace;
 		const seen = new Set<string>();
 		const safe: string[] = [];
 		for (const item of parsed) {
-			if (typeof item !== "string" || !item || isUntitled(item) || !isInside(root, item)) continue;
+			if (typeof item !== "string" || !item || isUntitled(item)) continue;
+			const inside = curWs ? isInsideWorkspace(item, curWs) : isInside(root, item);
+			if (!inside) continue;
 			const c = canonical(item);
 			if (seen.has(c)) continue;
 			seen.add(c);
@@ -1761,12 +2132,13 @@ export function loadRecentFilesForWorkspace(root: string | null) {
 
 /** Records a workspace file as the most recently opened file. */
 export function recordRecentFile(path: string) {
-	const root = snapshot(state).workspace?.root;
-	if (!root || !path || isUntitled(path) || !isInside(root, path)) return;
+	const ws = snapshot(state).workspace;
+	const key = workspaceKey(ws);
+	if (!ws || !key || !path || isUntitled(path) || !isInsideWorkspace(path, ws)) return;
 	const canon = canonical(path);
 	const next = mergeRecentPath(recentFilesSig(), canon, MAX_RECENT_FILES, canonical);
 	setRecentFilesSig(next);
-	persistRecentFiles(root, next);
+	persistRecentFiles(key, next);
 }
 
 /** Refreshes the list of recently opened workspace folders from the backend. */
@@ -1802,7 +2174,7 @@ export async function removeRecentFolder(path: string): Promise<void> {
 
 /** Clears recently opened workspaces, per-workspace recent files, and closed-tab history. */
 export async function clearRecentHistory(): Promise<void> {
-	const root = snapshot(state).workspace?.root;
+	const key = workspaceKey(snapshot(state).workspace);
 	const seq = ++recentFoldersSeq;
 	if (typeof backend.clearRecent === "function") {
 		await backend.clearRecent();
@@ -1812,7 +2184,7 @@ export async function clearRecentHistory(): Promise<void> {
 	}
 	closedTabs.length = 0;
 	setRecentFilesSig([]);
-	if (root) persistRecentFiles(root, []);
+	if (key) persistRecentFiles(key, []);
 	setRecentVersionSig((n) => n + 1);
 }
 
@@ -2041,8 +2413,8 @@ pathChanges.renamed.add((rename) => {
 		const next = applyRecentPathRename(cur, rename, canonical);
 		if (next.length !== cur.length || next.some((p, i) => p !== cur[i])) {
 			setRecentFilesSig(next);
-			const root = snapshot(state).workspace?.root;
-			if (root) persistRecentFiles(root, next);
+			const key = workspaceKey(snapshot(state).workspace);
+			if (key) persistRecentFiles(key, next);
 		}
 	}
 	for (let i = 0; i < closedTabs.length; i++) {
@@ -2056,8 +2428,8 @@ pathChanges.gone.add((gone) => {
 		const next = applyRecentPathDelete(cur, gone, canonical);
 		if (next.length !== cur.length) {
 			setRecentFilesSig(next);
-			const root = snapshot(state).workspace?.root;
-			if (root) persistRecentFiles(root, next);
+			const key = workspaceKey(snapshot(state).workspace);
+			if (key) persistRecentFiles(key, next);
 		}
 	}
 	for (let i = closedTabs.length - 1; i >= 0; i--) {
@@ -2375,7 +2747,9 @@ export async function save(
 	// First save of a floating untitled buffer: ask for a path, write to disk, and promote the tab.
 	if (isUntitled(path)) {
 		if (options.unasked) return options.unasked("it has no file name yet, and one cannot be asked for here", true), false;
-		const root = snapshot(state).workspace?.root;
+		const ws = snapshot(state).workspace;
+		const writableBase = ws ? (workspaceFolders(ws).find((f) => !f.readOnly)?.path ?? ws.root) : undefined;
+		const root = writableBase ?? ws?.root;
 		const suggested = `${displayName(path)}.ssl`;
 		const entered = (await ask(root ? "Save file as (relative to workspace, or absolute path)" : "Save file as (absolute path)", suggested))?.trim();
 		if (!entered) return false;
@@ -2383,6 +2757,10 @@ export async function save(
 		const isAbs = entered.startsWith("/") || /^[A-Za-z]:[\\/]/.test(entered);
 		if (!isAbs && !root) return notify("Open a folder or enter an absolute file path to save.", "error"), false;
 		const target = canonical(isAbs ? entered : joinPath(root!, ...entered.split(/[\\/]/).filter(Boolean)));
+		if (isPathReadOnly(target, snapshot(state).workspace)) {
+			notify("Cannot save into a read-only workspace folder. Choose a writable folder or unlock it first.", "error");
+			return false;
+		}
 		const onDisk = await backend
 			.sizes([target])
 			.then((sizes) => Boolean(sizes && (target in sizes || Object.keys(sizes).some((k) => canonical(k) === target))))
@@ -2466,6 +2844,12 @@ export async function save(
 	}
 	// A picture, or other bytes: there is no text of it here to save.
 	if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to save here.`), options.unasked?.("it is not text"), false;
+	if (isPathReadOnly(path, snapshot(state).workspace)) {
+		const folder = folderForPath(path, snapshot(state).workspace);
+		notify(`“${folder?.name ?? baseName(path)}” is marked read-only. Unlock the folder to save changes.`, "error");
+		options.unasked?.("its workspace folder is read-only");
+		return false;
+	}
 	if (!(await settleConflict(doc, options.unasked))) return false;
 	if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
 	const curBeforeFormat = snapshot(state);
@@ -2665,6 +3049,11 @@ export function setDocumentLanguage(path: string, languageId: string, chosen = t
 
 /** Replaces a document's text with one undoable edit over the part that changed. */
 export function applyText(path: string, text: string): boolean {
+	if (isPathReadOnly(path, snapshot(state).workspace)) {
+		const folder = folderForPath(path, snapshot(state).workspace);
+		notify(`“${folder?.name ?? baseName(path)}” is marked read-only. Unlock the folder to edit.`, "error");
+		return false;
+	}
 	const doc = docs.get(path);
 	if (!doc || doc.model.isDisposed()) return false;
 	const edit = minimalReplace(doc.model.getValue(), text.replace(/\r?\n/g, doc.model.getEOL()));
@@ -2805,7 +3194,7 @@ export async function fileChangedOnDisk(changed: string) {
 		return;
 	}
 	const cur = snapshot(state);
-	if (!cur.workspace || cur.workspace.root !== startRoot || !isInside(cur.workspace.root, path)) return;
+	if (!cur.workspace || cur.workspace.root !== startRoot || !isInsideWorkspace(path, cur.workspace)) return;
 	told(true);
 	// It may have been let go, or moved away, while the file was read.
 	if (!doc || docs.get(path) !== doc || doc.model.isDisposed()) return;
@@ -2833,11 +3222,38 @@ export async function fileChangedOnDisk(changed: string) {
 		setState((s) => {
 			s.conflicts[path] = true;
 		});
-	} else if (!cur.dirty[path] && cur.workspace && isInside(cur.workspace.root, path)) {
+	} else if (!cur.dirty[path] && cur.workspace && isInsideWorkspace(path, cur.workspace)) {
 		applyFileToDoc(path, doc, file);
 		log(`reloaded ${path} after an external change`);
 	}
 }
+
+// Keep workspace folder state in sync when another window/tab or backend updates workspace metadata.
+on("workspaceChanged", ({ workspace }) => {
+	if (foldersOpening > 0) return;
+	const curWs = snapshot(state).workspace;
+	if (!workspace) {
+		if (!curWs) return;
+		setState((s) => {
+			s.workspace = null;
+			s.treeVersion += 1;
+			s.kindVersion += 1;
+		});
+		session.reset();
+		return;
+	}
+	const prevPrimary = curWs?.root ?? null;
+	setState((s) => {
+		s.workspace = workspace;
+		s.treeVersion += 1;
+		s.kindVersion += 1;
+	});
+	session.setRoot(workspace.root, workspaceFolders(workspace));
+	if (prevPrimary && canonical(prevPrimary) !== canonical(workspace.root)) {
+		syncWorkspaceThreads(canonical(workspace.root));
+		void Promise.all([loadProject(), loadSettings()]);
+	}
+});
 
 // The backend has something to say that no call's answer carries (a save whose copy for local history was not made).
 on("notice", (said) => {

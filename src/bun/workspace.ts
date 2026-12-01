@@ -284,9 +284,20 @@ const IMAGE_MAX_BYTES = 20 * 1024 * 1024;
  */
 export const READ_MAX_BYTES = 20 * 1024 * 1024;
 
+/** Paths (normalized via fileKey) this process wrote recently; shared across roots so nested watchers suppress self-writes. */
+const sharedOwnWrites = new Map<string, number>();
+
+export function markProcessOwnWrite(full: string) {
+	const now = Date.now();
+	for (const [k, ts] of sharedOwnWrites) {
+		if (now - ts > OWN_WRITE_TTL_MS) sharedOwnWrites.delete(k);
+	}
+	sharedOwnWrites.set(fileKey(full), now);
+}
+
 export class WorkspaceFiles {
 	readonly root: string;
-	private readonly realRoot: string;
+	readonly realRoot: string;
 	private watcher?: FSWatcher;
 	/** How long work on a folder waits for the saves inside it to stop coming, in milliseconds. */
 	static quietMs = 10_000;
@@ -294,8 +305,6 @@ export class WorkspaceFiles {
 	static searchTimeoutMs = SEARCH_TIMEOUT_MS;
 	/** How a folder is moved: the system's rename, once. Here so that a test can make it fail as Windows does. */
 	static moveFolder: (from: string, to: string) => void = renameSync;
-	/** Paths (normalized via fileKey) this process wrote recently; their watch events are not external changes. */
-	private ownWrites = new Map<string, number>();
 
 	constructor(root: string) {
 		this.root = resolve(root);
@@ -463,11 +472,7 @@ export class WorkspaceFiles {
 	}
 
 	private markOwnWrite(full: string) {
-		const now = Date.now();
-		for (const [k, ts] of this.ownWrites) {
-			if (now - ts > OWN_WRITE_TTL_MS) this.ownWrites.delete(k);
-		}
-		this.ownWrites.set(fileKey(full), now);
+		markProcessOwnWrite(full);
 	}
 
 	/**
@@ -857,13 +862,18 @@ export class WorkspaceFiles {
 	 * The budget is looked at between lines, and for a regular expression between the matches of a line. One match
 	 * cannot be cut short: while the expression runs nothing else does, here as anywhere.
 	 */
-	async searchScan(query: string, options: SearchOptions, open?: readonly OpenText[]): Promise<{ hits: SearchHit[]; timedOut: boolean; marks?: Record<string, string> }> {
+	async searchScan(
+		query: string,
+		options: SearchOptions,
+		open?: readonly OpenText[],
+		budget?: { deadline?: number; limit?: number; seenKeys?: Set<string>; folderName?: string; skipOpenScan?: boolean },
+	): Promise<{ hits: SearchHit[]; timedOut: boolean; marks?: Record<string, string> }> {
 		const marks: Record<string, string> | undefined = open ? {} : undefined;
 		const answer = (hits: SearchHit[], timedOut: boolean) => (marks ? { hits, timedOut, marks } : { hits, timedOut });
 		if (!query) return answer([], false);
 		// A text too large to search is searched no more for being open than the file is on disk (`SEARCH_MAX_BYTES`).
 		const named = (open ?? []).filter((each) => typeof each?.path === "string");
-		const texts = named.filter((each): each is { path: string; text: string } => typeof each.text === "string" && each.text.length <= SEARCH_MAX_TEXT);
+		const texts = budget?.skipOpenScan ? [] : named.filter((each): each is { path: string; text: string } => typeof each.text === "string" && each.text.length <= SEARCH_MAX_TEXT);
 		const noFiles = options.paths !== undefined && options.paths.length === 0;
 		if (noFiles && !texts.length) return answer([], false);
 		const isRegex = Boolean(options.regex);
@@ -874,15 +884,21 @@ export class WorkspaceFiles {
 			options.paths !== undefined
 				? new Set(options.paths.map((p) => foldPath(normRel(p))))
 				: null;
-		// The files that are open with unsaved changes, by where they are in the folder: what is on disk of them is
+		const absPathSet =
+			options.paths !== undefined
+				? new Set(options.paths.filter((p) => isAbsolute(p)).map((p) => fileKey(resolve(p))))
+				: null;
+		// The files that are open with unsaved changes, by canonical key: what is on disk of them is
 		// not what the editor shows, and is not read.
-		const openRel = new Set(named.filter((each) => isAbsolute(each.path)).map((each) => foldPath(normRel(relative(this.root, resolve(each.path))))));
+		const openKeys = new Set(named.filter((each) => isAbsolute(each.path)).map((each) => fileKey(resolve(each.path))));
 		const hits: SearchHit[] = [];
 		const unsaved: SearchHit[] = [];
-		const deadline = performance.now() + WorkspaceFiles.searchTimeoutMs;
+		const deadline = budget?.deadline ?? performance.now() + WorkspaceFiles.searchTimeoutMs;
+		const hitLimit = Math.max(0, budget?.limit ?? SEARCH_LIMIT);
 		const clock = isRegex ? { until: deadline, late: false } : undefined;
 		/** One text's lines, its hits added to `into`. Says why it stopped short: the budget ran out, or the list is full. */
-		const scan = (path: string, text: string, into: SearchHit[]): "time" | "full" | undefined => {
+		const scan = (path: string, text: string, into: SearchHit[], maxTotal: number): "time" | "full" | undefined => {
+			if (into.length >= maxTotal) return "full";
 			const before = into.length;
 			try {
 				const lines = text.split(/\r?\n/);
@@ -891,7 +907,7 @@ export class WorkspaceFiles {
 					const line = lines[i]!;
 					if (isRegex && line.length > REGEX_MAX_LINE_LENGTH) continue;
 					// The same walk a replace makes over the line: what is listed is what would be replaced.
-					for (const match of matchesOn(line, pattern, "", false, SEARCH_LIMIT - into.length, clock)) {
+					for (const match of matchesOn(line, pattern, "", false, maxTotal - into.length, clock)) {
 						const { text: excerpt, textOffset } = excerptForMatch(line, match.column, match.length);
 						into.push({
 							path,
@@ -903,7 +919,7 @@ export class WorkspaceFiles {
 							...(match.groups ? { groups: match.groups } : {}),
 							...(match.named ? { named: match.named } : {}),
 						});
-						if (into.length >= SEARCH_LIMIT) return "full";
+						if (into.length >= maxTotal) return "full";
 					}
 					if (clock?.late) return "time";
 				}
@@ -916,11 +932,11 @@ export class WorkspaceFiles {
 		const all = () => (unsaved.length ? [...hits, ...unsaved] : hits);
 		for (const each of texts) {
 			if (performance.now() > deadline) return answer(all(), true);
-			const cut = scan(each.path, each.text, unsaved);
+			const cut = scan(each.path, each.text, unsaved, SEARCH_LIMIT);
 			if (cut === "time") return answer(all(), true);
 			if (cut === "full") break;
 		}
-		if (noFiles) return answer(all(), false);
+		if (noFiles || hitLimit <= 0) return answer(all(), false);
 		const useExcludes = options.useExcludes !== false;
 		const gitignored = useExcludes && pathSet === null ? loadGitignoreMatcher(this.root) : null;
 		const walkFiles = () => {
@@ -932,14 +948,27 @@ export class WorkspaceFiles {
 			}
 			return this.walk(this.root, true);
 		};
+		const folderPrefix = budget?.folderName ? `${budget.folderName}/` : "";
 		for (const path of walkFiles()) {
 			if (performance.now() > deadline) return answer(all(), true);
+			const key = fileKey(path);
+			if (budget?.seenKeys) {
+				if (budget.seenKeys.has(key)) continue;
+				budget.seenKeys.add(key);
+			}
 			if (imageType(path)) continue;
 			const relPath = normRel(relative(this.root, path));
-			if (pathSet !== null && !pathSet.has(foldPath(relPath))) continue;
+			const prefixedRel = folderPrefix ? `${folderPrefix}${relPath}` : relPath;
+			if (pathSet !== null) {
+				const matched =
+					(absPathSet !== null && absPathSet.has(key)) ||
+					pathSet.has(foldPath(relPath)) ||
+					(folderPrefix !== "" && pathSet.has(foldPath(prefixedRel)));
+				if (!matched) continue;
+			}
 			if (gitignored && gitignored(relPath)) continue;
-			if (!filter(relPath)) continue;
-			if (openRel.size && openRel.has(foldPath(relPath))) continue;
+			if (!filter(relPath) && (!folderPrefix || !filter(prefixedRel))) continue;
+			if (openKeys.size && openKeys.has(key)) continue;
 			try {
 				const st = statSync(path);
 				if (!st.isFile() || st.size > SEARCH_MAX_BYTES) continue;
@@ -955,7 +984,7 @@ export class WorkspaceFiles {
 			if (looksBinary(sniff, true)) continue;
 			const text = await textOf(path);
 			if (text.includes("\u0000")) continue;
-			const cut = scan(path, text, hits);
+			const cut = scan(path, text, hits, hitLimit);
 			if (cut) return answer(all(), cut === "time");
 		}
 		return answer(all(), false);
@@ -1068,7 +1097,7 @@ export class WorkspaceFiles {
 				const repository = event === "rename" && rel === ".git";
 				if (!repository && (rel.split(/[\\/]/).some((part) => SKIP.has(part)) || rel.endsWith(TMP_SUFFIX))) return;
 				const path = join(this.root, rel);
-				const own = this.ownWrites.get(fileKey(path));
+				const own = sharedOwnWrites.get(fileKey(path));
 				if (own && Date.now() - own < 1500) return;
 				onChange(path);
 			});
@@ -1084,6 +1113,5 @@ export class WorkspaceFiles {
 	close() {
 		this.watcher?.close();
 		this.watcher = undefined;
-		this.ownWrites.clear();
 	}
 }

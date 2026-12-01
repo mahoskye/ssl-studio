@@ -35,6 +35,7 @@ import { isDebugSessionActive, isDebugSteppingActive } from "./debug/store";
 import { baseName, dirName, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
 import { defaultLayout, type DocFile, type Settings } from "../shared/protocol";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
+import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { resolveMarkdownMode, resolvePlanMode, resolveTableTextMode } from "../shared/viewModes";
 import { installRecentTabs, stepRecent } from "./recentTabs";
 import { goAlong } from "./navigation";
@@ -82,6 +83,7 @@ import { stepScale, UI_SCALE } from "./uiScale";
 import {
 	activeDoc,
 	activePath,
+	addWorkspaceFolder,
 	applyText,
 	canonical,
 	clearRecentHistory,
@@ -89,6 +91,7 @@ import {
 	closeOtherTabs,
 	closeTab,
 	closeTabsToRight,
+	closeWorkspace,
 	displayName,
 	documents,
 	newUntitled,
@@ -96,6 +99,7 @@ import {
 	focusSidePanel,
 	hasClosedTabs,
 	heldFromBefore,
+	isPathReadOnly,
 	isUntitled,
 	keepTab,
 	nextTab,
@@ -103,21 +107,32 @@ import {
 	openFile,
 	openFolder,
 	openLinePicker,
+	openNewWindow,
 	openToSide,
+	openWorkspaceFile,
 	previousTab,
+	primaryFolder,
 	recentFiles,
 	refreshRecentFolders,
+	relativeInWorkspace,
+	removeWorkspaceFolder,
+	renameWorkspaceFolder,
 	reopenClosedTab,
+	reorderWorkspaceFolders,
 	restartLsp,
 	revert,
+	saveWorkspaceAs,
 	sendTabAcross,
+	setFolderReadOnly,
 	setMarkdownMode,
 	setPlanMode,
+	setPrimaryFolder,
 	setTableTextMode,
 	shiftTab,
 	save,
 	saveAll,
 	saveSetting,
+	workspaceFolders,
 	setState,
 	split,
 	state,
@@ -229,7 +244,8 @@ export async function copyPath(kind: "whole" | "relative" | "name", path = activ
 	const root = state.workspace?.root;
 	// The path from the folder is kept with forward slashes; where the folder's own are the other kind, so are these.
 	const backward = Boolean(root && root.includes("\\") && !root.includes("/"));
-	const text = kind === "relative" && root ? (backward ? relativeTo(root, path).replace(/\//g, "\\") : relativeTo(root, path)) : path;
+	const rel = root ? relativeInWorkspace(path) : path;
+	const text = kind === "relative" && root ? (backward ? rel.replace(/\//g, "\\") : rel) : path;
 	await copyText(text, `Copied ${text}`);
 }
 
@@ -338,8 +354,16 @@ const zoom = (by: 1 | -1 | 0) => void saveSetting({ uiScale: by ? stepScale(stat
 
 export const commands: Command[] = [
 	// Files and tabs
+	{ id: "new-window", label: "File: New Window", detail: "Open a new SSL Studio window", run: () => void openNewWindow() },
 	{ id: "open-folder", label: "Open folder…", run: () => void openFolderCommand() },
-	{ id: "open-recent", label: "File: Open Recent…", detail: "Switch to a recently opened folder or jump to a recent workspace file", run: () => void openRecentCommand() },
+	{ id: "open-workspace", label: "File: Open Workspace from File…", detail: "Open a .ssl-workspace or .code-workspace file", run: () => void openWorkspaceCommand() },
+	{ id: "add-workspace-folder", label: "Workspaces: Add Folder to Workspace…", detail: "Add another folder to the current workspace", run: () => void addWorkspaceFolderCommand() },
+	{ id: "remove-workspace-folder", label: "Workspaces: Remove Folder from Workspace…", detail: "Remove a folder from the current workspace without deleting files on disk", run: () => void removeWorkspaceFolderCommand() },
+	{ id: "save-workspace-as", label: "Workspaces: Save Workspace As…", detail: "Save the open folders, Primary/Read-Only flags, and workspace settings to a .ssl-workspace file", run: () => void saveWorkspaceAsCommand() },
+	{ id: "manage-workspace-folders", label: "Workspaces: Manage Workspace Folders…", detail: "Set Primary folder, toggle Read-Only, rename labels, reorder, or remove folders", run: () => void manageWorkspaceFoldersCommand() },
+	{ id: "toggle-primary-readonly", label: "Workspaces: Toggle Primary Folder Read-Only", detail: "Lock or unlock edits in the Primary workspace folder", run: () => void togglePrimaryReadOnlyCommand() },
+	{ id: "close-workspace", label: "File: Close Workspace", detail: "Close the current folder or multi-root workspace and return to Welcome", run: () => void closeWorkspace() },
+	{ id: "open-recent", label: "File: Open Recent…", detail: "Switch to a recently opened folder, workspace, or recent file", run: () => void openRecentCommand() },
 	{ id: "clear-recent", label: "File: Clear Recently Opened…", detail: "Clear recently opened folders, recent workspace files, and closed-tab history", run: () => void clearRecentCommand() },
 	{ id: "quick-open", label: "Go to file…", run: () => setState((s) => { s.quickPick = "files"; }) },
 	{ id: "quick-outline", label: "Go to symbol in file…", detail: "Procedures, regions, headings, or sections in the active file", run: () => (activePathNow() ? setState((s) => { s.quickPick = "outline"; }) : notify("Open a file first.")) },
@@ -736,6 +760,7 @@ async function formatActiveDocument() {
 	const path = activePath();
 	const doc = activeDoc();
 	if (!path || !doc || doc.binary) return notify("Open a text file to format.");
+	if (isPathReadOnly(path)) return notify("Cannot format a file inside a read-only workspace folder.", "error");
 	if (isPlanPath(path)) return notify("Plan files keep their own layout.");
 	const languageId = doc.model.getLanguageId();
 	if (languageId === "ssl") {
@@ -1063,46 +1088,194 @@ async function openFolderCommand() {
 	if (path) await openFolder(path);
 }
 
+async function openWorkspaceCommand() {
+	if (inApp) return openWorkspaceFile();
+	const path = await ask("Workspace file to open (.ssl-workspace or .code-workspace path)", state.workspace?.workspaceFile ?? "");
+	if (path) await openWorkspaceFile(path);
+}
+
+async function addWorkspaceFolderCommand() {
+	if (!snapshot(state).workspace) return notify("Open a folder first.");
+	if (inApp) return addWorkspaceFolder();
+	const path = await ask("Folder to add to workspace (absolute path)");
+	if (path) await addWorkspaceFolder(path);
+}
+
+async function saveWorkspaceAsCommand() {
+	const ws = snapshot(state).workspace;
+	if (!ws) return notify("Open a folder first.");
+	if (inApp) return saveWorkspaceAs();
+	const suggested = ws.workspaceFile ?? joinPath(dirName(ws.root), `${baseName(ws.root)}.ssl-workspace`);
+	const path = await ask("Save workspace as (.ssl-workspace absolute path)", suggested);
+	if (path) await saveWorkspaceAs(path);
+}
+
+async function togglePrimaryReadOnlyCommand() {
+	const pf = primaryFolder();
+	if (!pf) return notify("Open a folder first.");
+	await setFolderReadOnly(pf.path, !pf.readOnly);
+}
+
+async function removeWorkspaceFolderCommand() {
+	const folders = workspaceFolders();
+	if (folders.length <= 1) return notify("A workspace must keep at least one folder. Use Close Workspace to close it.");
+	const picked = await quickPick<string>({
+		title: "Remove Folder from Workspace",
+		placeholder: "Choose a folder to remove (files on disk are untouched)…",
+		items: folders.map((f) => ({
+			label: f.name,
+			description: [f.primary ? "Primary" : "", f.readOnly ? "Read-only" : ""].filter(Boolean).join(" · ") || undefined,
+			detail: f.path,
+			icon: f.readOnly ? "lock" : "folder",
+			value: f.path,
+		})),
+	});
+	if (picked) await removeWorkspaceFolder(picked);
+}
+
+async function manageWorkspaceFoldersCommand() {
+	const folders = workspaceFolders();
+	if (!folders.length) return notify("Open a folder first.");
+	const picked = await quickPick<string>({
+		title: "Manage Workspace Folders",
+		placeholder: "Choose a workspace folder to configure, or add a folder…",
+		items: [
+			...folders.map((f, idx) => ({
+				label: f.name,
+				description: [f.primary ? "Primary" : "", f.readOnly ? "Read-only" : "Writable", `#${idx + 1}`].filter(Boolean).join(" · "),
+				detail: f.path,
+				icon: f.readOnly ? ("lock" as const) : ("folder" as const),
+				value: f.path,
+			})),
+			{
+				label: "Add Folder to Workspace…",
+				description: "Attach another folder alongside the open ones",
+				icon: "add" as const,
+				value: "__add__",
+			},
+		],
+	});
+	if (!picked) return;
+	if (picked === "__add__") {
+		await addWorkspaceFolderCommand();
+		return;
+	}
+	const idx = folders.findIndex((f) => canonical(f.path) === canonical(picked));
+	const folder = idx >= 0 ? folders[idx] : undefined;
+	if (!folder) return;
+	const actions: QuickPickOption<string>[] = [];
+	if (!folder.primary) {
+		actions.push({
+			label: "Set as Primary Folder",
+			description: "Owns Docs, project.toml, terminal cwd, and workspace defaults",
+			icon: "home",
+			value: "primary",
+		});
+	}
+	actions.push({
+		label: folder.readOnly ? "Make Writable" : "Mark as Read-Only",
+		description: folder.readOnly ? "Allow edits, saves, and file/git mutations in this folder" : "Block edits, saves, and file/git mutations in this folder",
+		icon: folder.readOnly ? "unlock" : "lock",
+		value: "readonly",
+	});
+	actions.push({
+		label: "Rename Label…",
+		description: `Currently “${folder.name}” (does not rename on disk)`,
+		icon: "edit",
+		value: "rename",
+	});
+	if (idx > 0) {
+		actions.push({ label: "Move Folder Up", icon: "arrow-up", value: "up" });
+	}
+	if (idx < folders.length - 1) {
+		actions.push({ label: "Move Folder Down", icon: "arrow-down", value: "down" });
+	}
+	if (folders.length > 1) {
+		actions.push({
+			label: "Remove Folder from Workspace",
+			description: "Files on disk remain untouched",
+			icon: "remove",
+			value: "remove",
+		});
+	}
+	const action = await quickPick<string>({
+		title: `Folder: ${folder.name}`,
+		placeholder: `Choose an action for ${folder.name}…`,
+		items: actions,
+	});
+	if (!action) return;
+	if (action === "primary") await setPrimaryFolder(folder.path);
+	else if (action === "readonly") await setFolderReadOnly(folder.path, !folder.readOnly);
+	else if (action === "rename") {
+		const next = (await ask("Folder label in workspace", folder.name))?.trim();
+		if (next && next !== folder.name) await renameWorkspaceFolder(folder.path, next);
+	} else if (action === "up" || action === "down") {
+		const nextOrder = folders.map((f) => f.path);
+		const swap = action === "up" ? idx - 1 : idx + 1;
+		[nextOrder[idx], nextOrder[swap]] = [nextOrder[swap]!, nextOrder[idx]!];
+		await reorderWorkspaceFolders(nextOrder);
+	} else if (action === "remove") {
+		await removeWorkspaceFolder(folder.path);
+	}
+}
+
 async function openRecentCommand() {
 	const folders = await refreshRecentFolders();
 	const cur = snapshot(state);
-	const root = cur.workspace?.root ?? null;
+	const ws = cur.workspace;
+	const root = ws?.root ?? null;
 	const files = root ? recentFiles() : [];
 	if (!folders.length && !files.length) {
 		notify("No recently opened folders or files.");
 		return;
 	}
 	const currentCanon = root ? canonical(root) : null;
-	const options: QuickPickOption<{ kind: "folder" | "file"; path: string }>[] = [];
+	const wsFileCanon = ws?.workspaceFile ? canonical(ws.workspaceFile) : null;
+	const options: QuickPickOption<{ kind: "folder" | "workspace" | "file"; path: string }>[] = [];
 	for (const folder of folders) {
-		const isCurrent = Boolean(currentCanon && canonical(folder) === currentCanon);
+		const isWs = isWorkspaceFilePath(folder);
+		const folderCanon = canonical(folder);
+		const isCurrent = isWs
+			? Boolean(wsFileCanon && folderCanon === wsFileCanon)
+			: Boolean(!wsFileCanon && currentCanon && folderCanon === currentCanon && (ws?.folders?.length ?? 1) <= 1);
 		const fmt = formatRecentFolderItem(folder);
 		options.push({
 			label: fmt.label,
 			description: isCurrent ? (fmt.hint ? `Open now · ${fmt.hint}` : "Open now") : fmt.hint || undefined,
 			detail: folder,
-			icon: "folder",
-			value: { kind: "folder", path: folder },
+			icon: isWs ? "layers" : "folder",
+			value: { kind: isWs ? "workspace" : "folder", path: folder },
 		});
 	}
 	for (const file of files) {
 		const fmt = formatRecentFileItem(file, root);
+		const relWs = ws ? relativeInWorkspace(file, ws) : file;
 		options.push({
 			label: fmt.label,
 			description: fmt.hint || undefined,
-			detail: root ? relativeTo(root, file) : file,
+			detail: relWs,
 			icon: "file",
 			value: { kind: "file", path: file },
 		});
 	}
 	const picked = await quickPick({
 		title: "Open Recent",
-		placeholder: "Type to filter recent folders and files…",
+		placeholder: "Type to filter recent workspaces, folders, and files…",
 		items: options,
 	});
 	if (!picked) return;
+	if (picked.kind === "workspace") {
+		if (wsFileCanon && canonical(picked.path) === wsFileCanon) {
+			setState((s) => {
+				s.centerView = "editors";
+			});
+		} else {
+			await openWorkspaceFile(picked.path);
+		}
+		return;
+	}
 	if (picked.kind === "folder") {
-		if (currentCanon && canonical(picked.path) === currentCanon) {
+		if (!wsFileCanon && currentCanon && canonical(picked.path) === currentCanon && (ws?.folders?.length ?? 1) <= 1) {
 			setState((s) => {
 				s.centerView = "editors";
 			});
@@ -1922,13 +2095,80 @@ async function gitBlameLineCommand() {
 	}
 }
 
-async function gitSwitchBranchCommand() {
-	if (!state.workspace) return notify("Open a folder first.");
-	const info = await backend.gitBranches().catch(() => null);
+async function resolveGitCommandRepo(
+	actionLabel: string,
+	explicitRepoRoot?: string,
+	allowReadOnly = false,
+): Promise<{ root?: string; name?: string } | null> {
+	if (!state.workspace) {
+		notify("Open a folder first.");
+		return null;
+	}
+	const { gitRepos, repoForPath } = await import("./git");
+	const { branchLabel } = await import("../shared/gitStatus");
+	const allRepos = gitRepos() ?? [];
+	const withGit = allRepos.filter((r) => r.status !== null);
+
+	if (explicitRepoRoot) {
+		const hit = allRepos.find((r) => canonical(r.root) === canonical(explicitRepoRoot));
+		if (!allowReadOnly && (hit?.readOnly || isPathReadOnly(explicitRepoRoot))) {
+			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
+			return null;
+		}
+		return { root: explicitRepoRoot, name: hit?.name };
+	}
+
+	if (withGit.length > 1) {
+		const active = repoForPath(activePath());
+		const ordered = [...withGit].sort((a, b) => {
+			if (active && canonical(a.root) === canonical(active.root)) return -1;
+			if (active && canonical(b.root) === canonical(active.root)) return 1;
+			return 0;
+		});
+		const chosen = await quickPick<string>({
+			title: `Select repository — ${actionLabel}`,
+			placeholder: "Choose a Git repository…",
+			items: ordered.map((r) => ({
+				label: r.name,
+				value: r.root,
+				icon: r.readOnly ? "lock" : "repo",
+				description: r.status ? branchLabel(r.status) : undefined,
+				detail: r.readOnly ? "Read-only folder" : r.root,
+			})),
+		});
+		if (!chosen) return null;
+		const hit = ordered.find((r) => canonical(r.root) === canonical(chosen));
+		if (!allowReadOnly && (hit?.readOnly || isPathReadOnly(chosen))) {
+			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
+			return null;
+		}
+		return { root: chosen, name: hit?.name };
+	}
+
+	const sole = withGit[0];
+	if (sole) {
+		if (!allowReadOnly && (sole.readOnly || isPathReadOnly(sole.root))) {
+			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
+			return null;
+		}
+		return { root: sole.root, name: sole.name };
+	}
+	if (!allowReadOnly && isPathReadOnly(state.workspace.root)) {
+		notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
+		return null;
+	}
+	return {};
+}
+
+export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
+	const target = await resolveGitCommandRepo("Switch Branch", explicitRepoRoot, false);
+	if (!target) return;
+	const info = await backend.gitBranches(target.root).catch(() => null);
 	if (!info) return notify("This folder is not in a Git repository.");
 	if (!info.branches.length) return notify("No local Git branches were found.");
+	const prefix = target.name ? `${target.name} — ` : "";
 	const picked = await quickPick<string>({
-		title: `Switch Git branch (current: ${info.current || "detached"})`,
+		title: `${prefix}Switch Git branch (current: ${info.current || "detached"})`,
 		placeholder: "Filter local branches…",
 		items: info.branches.map((b) => ({
 			label: b.name,
@@ -1941,41 +2181,52 @@ async function gitSwitchBranchCommand() {
 	});
 	if (!picked) return;
 	if (picked === info.current) return notify(`Already on branch ${picked}.`);
-	const res = await backend.gitCheckout(picked).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+	const res = await backend.gitCheckout(picked, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 	const { refreshGit } = await import("./git");
 	await refreshGit();
 	setState((s) => { s.treeVersion += 1; });
 	notify(res.message || (res.ok ? `Switched to branch ${picked}.` : `Could not switch to branch ${picked}.`), res.ok ? "info" : "error");
 }
 
-async function gitStashCommand() {
-	if (!state.workspace) return notify("Open a folder first.");
-	const listed = await backend.gitStash("list").catch(() => null);
+async function gitSwitchBranchCommand() {
+	await gitSwitchBranchForRepo();
+}
+
+export async function gitStashForRepo(explicitRepoRoot?: string) {
+	const target = await resolveGitCommandRepo("Git Stash", explicitRepoRoot, true);
+	if (!target) return;
+	const targetReadOnly = Boolean(target.root && isPathReadOnly(target.root));
+	const listed = await backend.gitStash("list", undefined, target.root).catch(() => null);
 	if (!listed || !listed.ok) {
 		return notify(listed?.message || "This folder is not in a Git repository.", "error");
 	}
 	const entries = listed.entries ?? [];
+	const prefix = target.name ? `${target.name} — ` : "";
 	const action = await quickPick<"push" | "pop" | "list">({
-		title: "Git stash",
+		title: `${prefix}Git stash`,
 		placeholder: "Choose a stash action…",
 		items: [
-			{
-				label: "Stash working changes (push)…",
-				value: "push",
-				detail: "Save uncommitted changes with an optional message",
-				icon: "layers",
-			},
-			{
-				label: "Pop latest stash",
-				value: "pop",
-				detail: entries[0] ? `${entries[0].ref}: ${entries[0].message}` : "Apply and remove the latest stash entry",
-				icon: "discard",
-			},
+			...(!targetReadOnly
+				? [
+						{
+							label: "Stash working changes (push)…",
+							value: "push" as const,
+							detail: "Save uncommitted changes with an optional message",
+							icon: "layers" as const,
+						},
+						{
+							label: "Pop latest stash",
+							value: "pop" as const,
+							detail: entries[0] ? `${entries[0].ref}: ${entries[0].message}` : "Apply and remove the latest stash entry",
+							icon: "discard" as const,
+						},
+					]
+				: []),
 			{
 				label: `List stashes (${entries.length})`,
-				value: "list",
+				value: "list" as const,
 				detail: entries.length ? "Inspect saved local stash entries" : "No stashes saved",
-				icon: "list-flat",
+				icon: "list-flat" as const,
 			},
 		],
 	});
@@ -1985,14 +2236,14 @@ async function gitStashCommand() {
 		const defaultMsg = ticketAtHand() ? `${ticketAtHand()}: WIP` : "";
 		const msg = await ask("Stash message (optional)", defaultMsg);
 		if (msg === null) return;
-		const res = await backend.gitStash("push", msg.trim() || undefined).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+		const res = await backend.gitStash("push", msg.trim() || undefined, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 		await refreshGit();
 		setState((s) => { s.treeVersion += 1; });
 		notify(res.message || (res.ok ? "Stashed working changes." : "Could not stash changes."), res.ok ? "info" : "error");
 		return;
 	}
 	if (action === "pop") {
-		const res = await backend.gitStash("pop").catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+		const res = await backend.gitStash("pop", undefined, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 		await refreshGit();
 		setState((s) => { s.treeVersion += 1; });
 		notify(res.message || (res.ok ? "Popped latest stash." : "Could not pop stash."), res.ok ? "info" : "error");
@@ -2003,7 +2254,7 @@ async function gitStashCommand() {
 		return;
 	}
 	await quickPick<string>({
-		title: `Local Git stashes (${entries.length})`,
+		title: `${prefix}Local Git stashes (${entries.length})`,
 		placeholder: "Filter stashes…",
 		items: entries.map((e) => ({
 			label: e.ref,
@@ -2014,12 +2265,17 @@ async function gitStashCommand() {
 	});
 }
 
+async function gitStashCommand() {
+	await gitStashForRepo();
+}
+
 /**
  * Every default shortcut: the one place a command's keys are written down.
  * A command may have more than one (a key that differs between layouts).
  */
 const KEYS: Record<string, string> = {
 	"ctrl+o": "open-folder",
+	"ctrl+shift+n": "new-window",
 	"ctrl+p": "quick-open",
 	"ctrl+shift+o": "quick-outline",
 	"ctrl+t": "symbols",

@@ -4,7 +4,7 @@
 import { For, Show } from "solid-js";
 import { createAsyncQuery } from "./asyncQuery";
 import { baseName } from "../shared/paths";
-import { state } from "./state";
+import { isMultiRootWorkspace, isPrimaryReadOnly, state, workspaceFolders } from "./state";
 
 /** The commands offered, in the order someone arriving would want them, each with what it is for. "setup-project" is offered only until it is done. */
 const WAYS_IN: readonly (readonly [id: string, label: string, what: string])[] = [
@@ -15,6 +15,7 @@ const WAYS_IN: readonly (readonly [id: string, label: string, what: string])[] =
 	["graph", "Call graph", "The scripts and the calls between them"],
 	["new-plan", "New plan…", "A flow chart of what to build"],
 	["new-doc", "New document…", "In the project's docs"],
+	["add-workspace-folder", "Add folder to workspace…", "Open another folder alongside this one (writable or read-only)"],
 	["setup-project", "Set up project", "Settings, README, AGENTS"],
 	["command-palette", "All commands", ""],
 ];
@@ -24,13 +25,32 @@ export function Start() {
 	const ways = () => {
 		const all = loaded();
 		if (!all) return [];
-		return WAYS_IN.filter(([id]) => (id !== "setup-project" || !state.project?.configured) && all.commands.some((c) => c.id === id)).map(([id, label, what]) => ({ id, label, what, keys: all.keysFor(id) }));
+		const primaryRo = isPrimaryReadOnly();
+		return WAYS_IN.filter(
+			([id]) =>
+				(id !== "setup-project" || (!state.project?.configured && !primaryRo)) &&
+				all.commands.some((c) => c.id === id),
+		).map(([id, label, what]) => ({ id, label, what, keys: all.keysFor(id) }));
 	};
-	const name = () => state.project?.name?.trim() || (state.workspace ? baseName(state.workspace.root) : "SSL Studio");
+	const name = () =>
+		isMultiRootWorkspace()
+			? state.workspace!.name
+			: state.project?.name?.trim() || (state.workspace ? state.workspace.name || baseName(state.workspace.root) : "SSL Studio");
+	const subtitle = () => {
+		if (isMultiRootWorkspace()) {
+			const list = workspaceFolders();
+			const roCount = list.filter((f) => f.readOnly).length;
+			const parts = [`${list.length} folders`];
+			if (roCount) parts.push(`${roCount} read-only`);
+			if (state.workspace?.workspaceFile) parts.push(baseName(state.workspace.workspaceFile));
+			return parts.join(" · ");
+		}
+		return state.project?.description?.trim() || state.workspace?.root;
+	};
 	return (
 		<div class="start">
 			<h2>{name()}</h2>
-			<p class="hint">{state.project?.description?.trim() || state.workspace?.root}</p>
+			<p class="hint">{subtitle()}</p>
 			<ul class="start-ways" aria-label="Ways in">
 				<For each={ways()}>
 					{(way) => (
