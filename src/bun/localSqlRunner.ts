@@ -1,0 +1,1211 @@
+// Built-in local SQL Data Source & `.sql` fixture runner using ephemeral in-memory bun:sqlite (ADR 0015, 0038, 0055).
+// Operates strictly on SQL text and SQL-mode data source directives — contains no SSL parser.
+import { Database } from "bun:sqlite";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+	coerceDebugParamValue,
+	type DebugDataSourceResult,
+	type DebugDbDiff,
+	type DebugParamInput,
+	type DebugSqlEvent,
+	type DebugTableDiff,
+} from "../shared/debugProtocol";
+import { splitAtLine } from "../shared/sqlDataSource";
+import { isPathInsideRoot } from "./workspace";
+
+const DEFAULT_MAX_ROWS = 1000;
+const HARD_MAX_ROWS = 10_000;
+const MAX_SQL_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_TOTAL_FIXTURE_BYTES = 16 * 1024 * 1024;
+const MAX_WORKER_STDOUT_BYTES = 16 * 1024 * 1024;
+const MAX_WORKER_STDERR_BYTES = 256 * 1024;
+const SNAPSHOT_MAX_ROWS_PER_TABLE = 5000;
+const DEFAULT_LOCAL_SQL_TIMEOUT_MS = 15_000;
+
+export type LocalSqlRunOptions = {
+	sqlText: string;
+	isDataSource: boolean;
+	/** Optional 0-based line where SQL body starts (from `sqlBodyStart` / LSP lexical tokens, ADR 0038). */
+	sqlStartLine?: number | null;
+	parameters: DebugParamInput[];
+	fixturePaths: string[];
+	/** Optional workspace root used to re-verify fixture confinement inside worker/direct calls. */
+	workspaceRoot?: string;
+	rollback?: boolean;
+	maxRows?: number;
+};
+
+export type LocalSqlRunOutput = {
+	result: DebugDataSourceResult;
+	sqlEvents: DebugSqlEvent[];
+	dbDiff: DebugDbDiff;
+	elapsedMs: number;
+	warnings: string[];
+};
+
+/** Thrown when a target SQL statement fails after partial SQL trace events have been recorded. */
+export class LocalSqlExecutionError extends Error {
+	constructor(
+		message: string,
+		readonly sqlEvents: DebugSqlEvent[],
+		readonly elapsedMs: number,
+	) {
+		super(message);
+		this.name = "LocalSqlExecutionError";
+	}
+}
+
+function stripInlineSqlComment(val: string): string {
+	let out = "";
+	let i = 0;
+	while (i < val.length) {
+		const ch = val[i]!;
+		const next = i + 1 < val.length ? val[i + 1]! : "";
+		if (ch === "'" || ch === '"' || ch === "[" || ch === "`") {
+			const end = skipQuotedSqlToken(val, i);
+			out += val.slice(i, end);
+			i = end;
+			continue;
+		}
+		if (ch === "-" && next === "-") {
+			const nl = val.indexOf("\n", i + 2);
+			if (nl < 0) break;
+			out += "\n";
+			i = nl + 1;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			const end = val.indexOf("*/", i + 2);
+			if (end < 0) break;
+			i = end + 2;
+			continue;
+		}
+		out += ch;
+		i++;
+	}
+	return out.trim().replace(/;+\s*$/, "").trim();
+}
+
+/** Finds the first `;` starting at `start` outside quotes/comments, or `-1` if none. */
+function findDirectiveSemicolon(raw: string, start: number): number {
+	let i = start;
+	const len = raw.length;
+	while (i < len) {
+		const ch = raw[i]!;
+		const next = i + 1 < len ? raw[i + 1]! : "";
+		if (ch === "-" && next === "-") {
+			const nl = raw.indexOf("\n", i + 2);
+			i = nl < 0 ? len : nl + 1;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			const end = raw.indexOf("*/", i + 2);
+			i = end < 0 ? len : end + 2;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === "[" || ch === "`") {
+			i = skipQuotedSqlToken(raw, i);
+			continue;
+		}
+		if (ch === ";") return i;
+		i++;
+	}
+	return -1;
+}
+
+const SQL_STMT_START_RE =
+	/^\(*\s*(?:SELECT|WITH|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|REPLACE|VALUES|PRAGMA|EXPLAIN|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|ATTACH|DETACH|VACUUM|ANALYZE|REINDEX|MERGE|EXEC|EXECUTE|CALL)\b/i;
+const SQL_NON_STANDALONE_BARE_KW_RE =
+	/^\s*(?:SELECT|WITH|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|REPLACE|VALUES|PRAGMA|EXPLAIN|ATTACH|DETACH|SAVEPOINT|RELEASE|MERGE|EXEC|EXECUTE|CALL)\s*(?:,|;|$)/i;
+const SQL_STANDALONE_BARE_KW_RE = /^\s*(?:BEGIN|COMMIT|ROLLBACK|VACUUM|ANALYZE|REINDEX)\s*(?:,|;|$)/i;
+
+/**
+ * Scans a leading data-source directive starting at `directiveStart` (up to `semi` or EOF),
+ * tracking SQL quotes and single-/multi-line comments accurately across newlines.
+ * Detects cleanly when a semicolon-less directive crosses into a subsequent `:DIRECTIVE`
+ * or SQL statement (even on the same line after an inline `/* ... *\/` comment, across multi-line
+ * block comments, or across multi-line quoted string defaults).
+ */
+function inspectDirectiveBoundary(
+	text: string,
+	directiveStart: number,
+	lineEnd: number,
+	semi: number,
+): { crosses: boolean; fallbackEnd: number; fallbackNext: number } {
+	const len = text.length;
+	const limit = semi >= 0 ? semi : len;
+	let fallbackEnd = lineEnd < 0 ? len : lineEnd;
+	let fallbackNext = lineEnd < 0 ? len : lineEnd + 1;
+
+	let i = directiveStart;
+	let atLineStart = false;
+	let afterBlockComment = false;
+	let lastSigChar = "";
+
+	while (i < limit) {
+		const ch = text[i]!;
+		const next = i + 1 < limit ? text[i + 1]! : "";
+		if (ch === "\n") {
+			atLineStart = true;
+			afterBlockComment = false;
+			i++;
+			continue;
+		}
+		if (ch === " " || ch === "\t" || ch === "\r") {
+			i++;
+			continue;
+		}
+		if (ch === "-" && next === "-") {
+			const nl = text.indexOf("\n", i + 2);
+			if (nl < 0 || nl >= limit) break;
+			i = nl + 1;
+			atLineStart = true;
+			afterBlockComment = false;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			const openedBeforeLineEnd = lineEnd >= 0 && i < lineEnd;
+			const closeIdx = text.indexOf("*/", i + 2);
+			if (closeIdx < 0 || closeIdx >= limit) {
+				if (openedBeforeLineEnd) {
+					fallbackEnd = limit;
+					fallbackNext = limit;
+				}
+				break;
+			}
+			if (text.slice(i + 2, closeIdx).includes("\n")) {
+				atLineStart = true;
+			}
+			const afterComment = closeIdx + 2;
+			if (openedBeforeLineEnd && afterComment > fallbackEnd) {
+				fallbackEnd = afterComment;
+				fallbackNext = afterComment;
+			}
+			afterBlockComment = true;
+			i = afterComment;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === "[" || ch === "`") {
+			const openedBeforeLineEnd = lineEnd >= 0 && i < lineEnd;
+			const afterQuote = Math.min(limit, skipQuotedSqlToken(text, i));
+			if (openedBeforeLineEnd && afterQuote > fallbackEnd) {
+				fallbackEnd = afterQuote;
+				fallbackNext = afterQuote;
+			}
+			atLineStart = false;
+			afterBlockComment = false;
+			lastSigChar = ch;
+			i = afterQuote;
+			continue;
+		}
+		const pastFirstLine = lineEnd >= 0 && i > lineEnd && atLineStart;
+		if (i > directiveStart && (pastFirstLine || afterBlockComment)) {
+			// Another directive (`:NULLASBLANK`, `:PARAMETERS`) — not assignment operator `:=`!
+			if (ch === ":" && next !== "=") {
+				return { crosses: true, fallbackEnd: i, fallbackNext: i };
+			}
+			const rest = text.slice(i, limit);
+			if (SQL_STMT_START_RE.test(rest)) {
+				const isParamIdent =
+					SQL_NON_STANDALONE_BARE_KW_RE.test(rest) ||
+					(lastSigChar === "," && SQL_STANDALONE_BARE_KW_RE.test(rest));
+				if (!isParamIdent) {
+					return { crosses: true, fallbackEnd: i, fallbackNext: i };
+				}
+			}
+		}
+		atLineStart = false;
+		afterBlockComment = false;
+		lastSigChar = ch;
+		i++;
+	}
+	return { crosses: false, fallbackEnd, fallbackNext };
+}
+
+/**
+ * Splits a SQL-mode `.ds` file into leading data-source directives (`:NULLASBLANK := true;`,
+ * `:INVARIANTDATECOLUMNS := ...;`, `:PARAMETERS ...;`) and the SQL body, preserving SQL
+ * on the same line after a directive or `/* ... *\/` comment and handling `;` inside quotes.
+ */
+export function stripSqlDataSourceDirectives(
+	raw: string,
+	sqlStartLine?: number | null,
+): { sql: string; nullAsBlank: boolean; directives: string[] } {
+	const directives: string[] = [];
+	let nullAsBlank = false;
+
+	const scanDirectives = (text: string): number => {
+		let i = 0;
+		const len = text.length;
+		while (i < len) {
+			while (i < len && /\s/.test(text[i]!)) i++;
+			if (i >= len) break;
+			if (text[i] === "-" && text[i + 1] === "-") {
+				const nl = text.indexOf("\n", i + 2);
+				i = nl < 0 ? len : nl + 1;
+				continue;
+			}
+			if (text[i] === "/" && text[i + 1] === "*") {
+				const end = text.indexOf("*/", i + 2);
+				if (end < 0) return len;
+				i = end + 2;
+				while (i < len && (text[i] === " " || text[i] === "\t")) i++;
+				if (text[i] === ";") i++;
+				continue;
+			}
+			if (text[i] === ":") {
+				const semi = findDirectiveSemicolon(text, i);
+				const lineEnd = text.indexOf("\n", i);
+				const bound = inspectDirectiveBoundary(text, i, lineEnd, semi);
+				const useSemi = !bound.crosses && semi >= 0;
+				const endPos = useSemi ? semi : bound.fallbackEnd;
+				const nextPos = useSemi ? semi + 1 : bound.fallbackNext;
+				const snippet = text.slice(i, endPos).trim();
+				const assignMatch = /^:([A-Za-z_][A-Za-z0-9_]*)\s*:=\s*([\s\S]+)$/.exec(snippet);
+				if (assignMatch) {
+					const name = assignMatch[1]!.toUpperCase();
+					const cleaned = stripInlineSqlComment(assignMatch[2]!);
+					directives.push(`${name}=${cleaned}`);
+					if (name === "NULLASBLANK") {
+						const low = cleaned.toLowerCase();
+						nullAsBlank = low === "true" || low === ".t." || low === "1";
+					}
+					i = nextPos;
+					continue;
+				}
+				if (/^:PARAMETERS\b/i.test(snippet)) {
+					directives.push("PARAMETERS");
+					i = nextPos;
+					continue;
+				}
+			}
+			break;
+		}
+		return i;
+	};
+
+	// When LSP / sqlDataSource.ts already identified the SQL start line (ADR 0038), honor it directly.
+	if (typeof sqlStartLine === "number" && Number.isInteger(sqlStartLine) && sqlStartLine > 0) {
+		const { above, body } = splitAtLine(raw, sqlStartLine);
+		scanDirectives(above);
+		return { sql: body.trim(), nullAsBlank, directives };
+	}
+
+	const bodyOffset = scanDirectives(raw);
+	return {
+		sql: raw.slice(bodyOffset).trim(),
+		nullAsBlank,
+		directives,
+	};
+}
+
+/**
+ * Skips a quoted/bracketed SQL token starting at `i` (`'...'`, `"..."`, `[...]`, or `` `...` ``),
+ * returning the index immediately after its closing delimiter.
+ */
+function skipQuotedSqlToken(sql: string, start: number): number {
+	const len = sql.length;
+	const open = sql[start]!;
+	const close = open === "[" ? "]" : open;
+	let i = start + 1;
+	while (i < len) {
+		if (sql[i] === close) {
+			if (i + 1 < len && sql[i + 1] === close) {
+				i += 2;
+				continue;
+			}
+			return i + 1;
+		}
+		i++;
+	}
+	return len;
+}
+
+/**
+ * Splits a SQL script into individual statements on `;` outside SQL string literals, quoted/bracketed
+ * identifiers, comments, and `CREATE TRIGGER ... BEGIN ... END` bodies.
+ */
+export function splitSqlStatements(sql: string): string[] {
+	const out: string[] = [];
+	let start = 0;
+	let i = 0;
+	const len = sql.length;
+	let inTrigger = false;
+	let triggerBeginDepth = 0;
+	let triggerCaseDepth = 0;
+	let seenCreate = false;
+
+	const resetStmtState = () => {
+		inTrigger = false;
+		triggerBeginDepth = 0;
+		triggerCaseDepth = 0;
+		seenCreate = false;
+	};
+
+	while (i < len) {
+		const ch = sql[i]!;
+		const next = i + 1 < len ? sql[i + 1]! : "";
+		if (ch === "-" && next === "-") {
+			const nl = sql.indexOf("\n", i + 2);
+			i = nl < 0 ? len : nl + 1;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			const end = sql.indexOf("*/", i + 2);
+			i = end < 0 ? len : end + 2;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === "[" || ch === "`") {
+			i = skipQuotedSqlToken(sql, i);
+			continue;
+		}
+		// Track keywords for `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ... END;`
+		// Only transition after `CREATE [TEMP|TEMPORARY]`; any other keyword (e.g. `TABLE`) clears `seenCreate`
+		// so columns named `trigger`/`begin` inside `CREATE TABLE` never swallow subsequent statements.
+		if (/[A-Za-z_]/.test(ch)) {
+			const wordStart = i;
+			i++;
+			while (i < len && /[A-Za-z0-9_]/.test(sql[i]!)) i++;
+			const word = sql.slice(wordStart, i).toUpperCase();
+			if (!inTrigger) {
+				if (word === "CREATE") {
+					seenCreate = true;
+				} else if (seenCreate && (word === "TEMP" || word === "TEMPORARY")) {
+					// Stay in CREATE [TEMP|TEMPORARY] state.
+				} else if (seenCreate && word === "TRIGGER") {
+					inTrigger = true;
+					seenCreate = false;
+				} else {
+					seenCreate = false;
+				}
+			} else {
+				if (word === "BEGIN") {
+					triggerBeginDepth++;
+				} else if (word === "CASE") {
+					triggerCaseDepth++;
+				} else if (word === "END") {
+					if (triggerCaseDepth > 0) triggerCaseDepth--;
+					else if (triggerBeginDepth > 0) triggerBeginDepth--;
+				}
+			}
+			continue;
+		}
+		if (ch === ";" && (!inTrigger || triggerBeginDepth === 0)) {
+			const stmt = sql.slice(start, i).trim();
+			if (stmt && hasExecutableSqlContent(stmt)) out.push(stmt);
+			start = i + 1;
+			resetStmtState();
+		}
+		i++;
+	}
+	const tail = sql.slice(start).trim();
+	if (tail && hasExecutableSqlContent(tail)) out.push(tail);
+	return out;
+}
+
+function hasExecutableSqlContent(sql: string): boolean {
+	const stripped = stripLeadingSqlNoise(sql);
+	return stripped.length > 0;
+}
+
+function stripLeadingSqlNoise(sql: string): string {
+	let i = 0;
+	const len = sql.length;
+	while (i < len) {
+		while (i < len && /\s/.test(sql[i]!)) i++;
+		if (i >= len) break;
+		if (sql[i] === "-" && sql[i + 1] === "-") {
+			const nl = sql.indexOf("\n", i + 2);
+			i = nl < 0 ? len : nl + 1;
+			continue;
+		}
+		if (sql[i] === "/" && sql[i + 1] === "*") {
+			const end = sql.indexOf("*/", i + 2);
+			i = end < 0 ? len : end + 2;
+			continue;
+		}
+		break;
+	}
+	return sql.slice(i);
+}
+
+function leadingSqlKeyword(sql: string): string {
+	let rest = stripLeadingSqlNoise(sql);
+	while (rest.startsWith("(")) {
+		rest = stripLeadingSqlNoise(rest.slice(1));
+	}
+	const m = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(rest);
+	return m ? m[1]!.toUpperCase() : "";
+}
+
+const NO_ARG_READONLY_PRAGMAS = new Set(["DATABASE_LIST", "ENCODING"]);
+const ARG_READONLY_PRAGMAS = new Set(["TABLE_INFO", "TABLE_XINFO", "INDEX_LIST", "INDEX_INFO", "INDEX_XINFO", "FOREIGN_KEY_LIST"]);
+const SAFE_PRAGMA_ARG_RE = /^\(\s*(?:"(?:""|[^"])*"|'(?:''|[^'])*'|`(?:``|[^`])*`|\[(?:\]\]|[^\]])*\]|[A-Za-z_][A-Za-z0-9_]*)\s*\)$/;
+
+function stripExplainPrefix(sql: string): string {
+	let rest = stripLeadingSqlNoise(sql);
+	const m = /^EXPLAIN\b/i.exec(rest);
+	if (!m) return rest;
+	rest = stripLeadingSqlNoise(rest.slice(m[0].length));
+	const qp = /^QUERY\b/i.exec(rest);
+	if (qp) {
+		const afterQ = stripLeadingSqlNoise(rest.slice(qp[0].length));
+		const pl = /^PLAN\b/i.exec(afterQ);
+		if (pl) return stripLeadingSqlNoise(afterQ.slice(pl[0].length));
+	}
+	return rest;
+}
+
+/**
+ * Enforces in-memory SQLite sandbox invariants (blocks host filesystem access via
+ * `ATTACH DATABASE`, `DETACH`, `VACUUM INTO`, `load_extension`, and mutating `PRAGMA`s).
+ */
+export function assertSafeLocalSqlStatement(stmt: string, isFixture: boolean): void {
+	const unwrapped = stripExplainPrefix(stmt);
+	const kw = leadingSqlKeyword(unwrapped);
+	if (kw === "ATTACH" || kw === "DETACH" || kw === "VACUUM") {
+		throw new Error(`SQL statement "${kw}" is blocked in the local in-memory SQLite sandbox.`);
+	}
+	if (kw === "PRAGMA") {
+		const rest = stripLeadingSqlNoise(unwrapped).slice(6);
+		const afterPragma = stripLeadingSqlNoise(rest);
+		const m = /^(?:main\s*\.\s*)?([A-Za-z_][A-Za-z0-9_]*)([\s\S]*)$/i.exec(afterPragma);
+		const pragmaName = m ? m[1]!.toUpperCase() : "";
+		const cleanTail = m ? stripLeadingSqlNoise(m[2]!).trim() : "";
+		if (isFixture && pragmaName === "FOREIGN_KEYS") return;
+		if (!isFixture && NO_ARG_READONLY_PRAGMAS.has(pragmaName) && cleanTail === "") return;
+		if (!isFixture && ARG_READONLY_PRAGMAS.has(pragmaName) && SAFE_PRAGMA_ARG_RE.test(cleanTail)) return;
+		throw new Error(`PRAGMA "${pragmaName || "unknown"}" is blocked in the local in-memory SQLite sandbox.`);
+	}
+	// Defense-in-depth scan outside string literals/comments for load_extension(
+	let i = 0;
+	const len = stmt.length;
+	while (i < len) {
+		const ch = stmt[i]!;
+		const next = i + 1 < len ? stmt[i + 1]! : "";
+		if (ch === "-" && next === "-") {
+			const nl = stmt.indexOf("\n", i + 2);
+			i = nl < 0 ? len : nl + 1;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			const end = stmt.indexOf("*/", i + 2);
+			i = end < 0 ? len : end + 2;
+			continue;
+		}
+		if (ch === "'") {
+			i = skipQuotedSqlToken(stmt, i);
+			continue;
+		}
+		if (ch === '"' || ch === "[" || ch === "`") {
+			const end = skipQuotedSqlToken(stmt, i);
+			const close = ch === "[" ? "]" : ch;
+			const inner = stmt.slice(i + 1, end > i + 1 && stmt[end - 1] === close ? end - 1 : end).replaceAll(close + close, close);
+			if (inner.toLowerCase() === "load_extension") {
+				throw new Error(`SQL function "load_extension" is blocked in the local in-memory SQLite sandbox.`);
+			}
+			i = end;
+			continue;
+		}
+		if (/[A-Za-z_]/.test(ch)) {
+			const start = i;
+			i++;
+			while (i < len && /[A-Za-z0-9_]/.test(stmt[i]!)) i++;
+			const word = stmt.slice(start, i).toLowerCase();
+			if (word === "load_extension") {
+				throw new Error(`SQL function "load_extension" is blocked in the local in-memory SQLite sandbox.`);
+			}
+			continue;
+		}
+		i++;
+	}
+}
+
+function toSqliteBindValue(val: unknown): string | number | bigint | boolean | Uint8Array | null {
+	if (val === undefined || val === null) return null;
+	if (typeof val === "string" || typeof val === "number" || typeof val === "bigint" || typeof val === "boolean") {
+		return val;
+	}
+	if (val instanceof Uint8Array) return val;
+	return JSON.stringify(val);
+}
+
+function normalizeCellValue(cell: unknown): unknown {
+	if (cell instanceof Uint8Array) {
+		const hex = Array.from(cell.subarray(0, 64), (b) => b.toString(16).padStart(2, "0")).join("");
+		return cell.length > 64 ? `0x${hex}… (${cell.length} bytes)` : `0x${hex}`;
+	}
+	if (typeof cell === "number" && !Number.isFinite(cell)) {
+		return String(cell);
+	}
+	return cell;
+}
+
+function rawCellKey(cell: unknown): string {
+	if (cell === null || cell === undefined) return "N";
+	if (cell instanceof Uint8Array) {
+		if (cell.length <= 64) {
+			return `B:${cell.length}:${Buffer.from(cell).toString("hex")}`;
+		}
+		const digest = new Bun.CryptoHasher("sha256").update(cell).digest("hex");
+		return `B:${cell.length}:${digest}`;
+	}
+	if (typeof cell === "number") {
+		if (!Number.isFinite(cell)) return `NF:${String(cell)}`;
+		return `F:${Object.is(cell, -0) ? "0" : String(cell)}`;
+	}
+	if (typeof cell === "string") return `S:${JSON.stringify(cell)}`;
+	if (typeof cell === "bigint") return `I:${cell.toString()}`;
+	return `O:${JSON.stringify(cell)}`;
+}
+
+function rawRowKey(row: unknown[]): string {
+	return row.map(rawCellKey).join("\u001f");
+}
+
+/**
+ * Rewrites STARLIMS `?paramName?` placeholders (outside SQL strings, quoted/bracketed identifiers,
+ * and comments) into positional `?` and resolves values safely from `paramMap` (case-insensitive).
+ */
+export function bindStarlimsSqlParams(
+	sql: string,
+	paramMap: ReadonlyMap<string, unknown>,
+): { sql: string; values: unknown[]; boundRecord: Record<string, unknown>; missing: string[] } {
+	let out = "";
+	const values: unknown[] = [];
+	const boundRecord: Record<string, unknown> = {};
+	const missing: string[] = [];
+	const missingSet = new Set<string>();
+	const len = sql.length;
+	let i = 0;
+
+	while (i < len) {
+		const ch = sql[i]!;
+		const next = i + 1 < len ? sql[i + 1]! : "";
+		if (ch === "-" && next === "-") {
+			const nl = sql.indexOf("\n", i + 2);
+			const end = nl < 0 ? len : nl + 1;
+			out += sql.slice(i, end);
+			i = end;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			const endIdx = sql.indexOf("*/", i + 2);
+			const end = endIdx < 0 ? len : endIdx + 2;
+			out += sql.slice(i, end);
+			i = end;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === "[" || ch === "`") {
+			const end = skipQuotedSqlToken(sql, i);
+			out += sql.slice(i, end);
+			i = end;
+			continue;
+		}
+		if (ch === "?" && (i === 0 || sql[i - 1] !== "?")) {
+			const re = /\?([A-Za-z_][A-Za-z0-9_]*)\?/y;
+			re.lastIndex = i;
+			const match = re.exec(sql);
+			if (match) {
+				const name = match[1]!;
+				const key = name.toLowerCase();
+				if (paramMap.has(key)) {
+					const rawVal = paramMap.get(key);
+					const boundVal = toSqliteBindValue(rawVal);
+					values.push(boundVal);
+					Object.defineProperty(boundRecord, name, {
+						value: rawVal === undefined ? null : rawVal,
+						enumerable: true,
+						writable: true,
+						configurable: true,
+					});
+				} else {
+					values.push(null);
+					Object.defineProperty(boundRecord, name, {
+						value: null,
+						enumerable: true,
+						writable: true,
+						configurable: true,
+					});
+					if (!missingSet.has(key)) {
+						missingSet.add(key);
+						missing.push(name);
+					}
+				}
+				out += "?";
+				i += match[0].length;
+				continue;
+			}
+		}
+		out += ch;
+		i++;
+	}
+
+	return { sql: out, values, boundRecord, missing };
+}
+
+type TableSnapshot = { columns: string[]; rows: unknown[][]; rowKeys: string[]; totalCount: number };
+
+function quoteSqliteIdent(name: string): string {
+	return `"${name.replace(/"/g, '""')}"`;
+}
+
+function snapshotDatabase(db: Database): Map<string, TableSnapshot> {
+	// Always qualify with `main` so `CREATE TEMP TABLE <name>` never shadows real `main` tables in DB Diff.
+	const tables = db
+		.query("SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+		.all() as { name: string }[];
+	const map = new Map<string, TableSnapshot>();
+	for (const { name } of tables) {
+		const quoted = quoteSqliteIdent(name);
+		// Use main.table_xinfo (hidden !== 1) so GENERATED ALWAYS STORED/VIRTUAL columns returned by SELECT * stay aligned.
+		const pragma = db.query(`PRAGMA main.table_xinfo(${quoted})`).all() as { name: string; hidden: number }[];
+		const columns = pragma.filter((c) => c.hidden !== 1).map((c) => c.name);
+		const countRow = db.query(`SELECT COUNT(*) AS c FROM main.${quoted}`).get() as { c: number } | null;
+		const totalCount = Number(countRow?.c ?? 0);
+		const rawRows = (db.query(`SELECT * FROM main.${quoted} LIMIT ${SNAPSHOT_MAX_ROWS_PER_TABLE}`).values() as unknown[][] | null) ?? [];
+		const rows = rawRows.map((r) => r.map(normalizeCellValue));
+		const rowKeys = rawRows.map(rawRowKey);
+		map.set(name, { columns, rows, rowKeys, totalCount });
+	}
+	return map;
+}
+
+function diffDatabaseSnapshots(before: Map<string, TableSnapshot>, after: Map<string, TableSnapshot>): DebugDbDiff {
+	const allNames = new Set([...before.keys(), ...after.keys()]);
+	const tables: DebugTableDiff[] = [];
+	let changed = false;
+
+	for (const name of [...allNames].sort()) {
+		const b = before.get(name) ?? { columns: after.get(name)?.columns ?? [], rows: [], rowKeys: [], totalCount: 0 };
+		const a = after.get(name) ?? { columns: b.columns, rows: [], rowKeys: [], totalCount: 0 };
+		const beforeCounts = new Map<string, { row: unknown[]; count: number }>();
+		for (let i = 0; i < b.rows.length; i++) {
+			const k = b.rowKeys[i]!;
+			const hit = beforeCounts.get(k);
+			if (hit) hit.count++;
+			else beforeCounts.set(k, { row: b.rows[i]!, count: 1 });
+		}
+		const inserted: unknown[][] = [];
+		for (let i = 0; i < a.rows.length; i++) {
+			const k = a.rowKeys[i]!;
+			const hit = beforeCounts.get(k);
+			if (hit && hit.count > 0) {
+				hit.count--;
+			} else {
+				inserted.push(a.rows[i]!);
+			}
+		}
+		const deleted: unknown[][] = [];
+		for (const { row, count } of beforeCounts.values()) {
+			for (let i = 0; i < count; i++) deleted.push(row);
+		}
+		const columnsChanged = b.columns.length !== a.columns.length || b.columns.some((col, idx) => col !== a.columns[idx]);
+		if (inserted.length > 0 || deleted.length > 0 || !before.has(name) || !after.has(name) || b.totalCount !== a.totalCount || columnsChanged) {
+			changed = true;
+			tables.push({
+				table: name,
+				columns: a.columns.length ? a.columns : b.columns,
+				inserted: inserted.slice(0, 200),
+				deleted: deleted.slice(0, 200),
+				insertedTotal: inserted.length,
+				deletedTotal: deleted.length,
+				beforeCount: b.totalCount,
+				afterCount: a.totalCount,
+			});
+		}
+	}
+
+	return { changed, tables };
+}
+
+/**
+ * Discovers default SQL fixture files in `<workspace>/<schemaFolder>/database/*.sql`, DDL before seeds.
+ * Strictly verifies both the directory and every file resolve inside `workspaceRoot` (no symlink escapes).
+ */
+export function discoverWorkspaceSqlFixtures(workspaceRoot: string, schemaFolder = "schema"): string[] {
+	const dir = join(workspaceRoot, schemaFolder, "database");
+	if (!existsSync(dir)) return [];
+	if (!isPathInsideRoot(workspaceRoot, dir, true)) return [];
+	let names: string[];
+	try {
+		if (!statSync(dir).isDirectory()) return [];
+		names = readdirSync(dir)
+			.filter((name) => /\.sql$/i.test(name))
+			.sort((a, b) => a.localeCompare(b));
+	} catch {
+		return [];
+	}
+	const ddls: string[] = [];
+	const seeds: string[] = [];
+	for (const name of names) {
+		const full = join(dir, name);
+		try {
+			if (!isPathInsideRoot(workspaceRoot, full, true)) continue;
+			if (!statSync(full).isFile()) continue;
+		} catch {
+			continue;
+		}
+		if (/seed|fixture|data/i.test(name)) seeds.push(full);
+		else ddls.push(full);
+	}
+	return [...ddls, ...seeds];
+}
+
+function dbChangeSignature(db: Database): { totalChanges: number; schemaVersion: number } {
+	const ch = db.query("SELECT total_changes() AS c").get() as { c: number } | null;
+	const sv = db.query("PRAGMA schema_version").get() as { schema_version: number } | null;
+	return { totalChanges: Number(ch?.c ?? 0), schemaVersion: Number(sv?.schema_version ?? 0) };
+}
+
+function assertOnlyMainDatabase(db: Database): void {
+	// Allow only SQLite's built-in in-memory `main` and lazy `temp` (`CREATE TEMP TABLE`) with empty file paths.
+	const dbs = db.query("PRAGMA database_list").all() as { name?: string; file?: string }[];
+	for (const d of dbs) {
+		const name = String(d?.name ?? "").toLowerCase();
+		const file = String(d?.file ?? "");
+		if ((name !== "main" && name !== "temp") || file !== "") {
+			throw new Error("Local SQLite sandbox violation: attached or file-backed databases are not permitted.");
+		}
+	}
+}
+
+function readBoundedSqlFile(filePath: string, workspaceRoot?: string): string {
+	if (workspaceRoot && !isPathInsideRoot(workspaceRoot, filePath, true)) {
+		throw new Error(`SQL fixture path is outside the workspace: ${filePath}`);
+	}
+	const st = statSync(filePath);
+	if (!st.isFile()) {
+		throw new Error(`SQL fixture is not a regular file: ${filePath}`);
+	}
+	if (st.size > MAX_SQL_FILE_BYTES) {
+		throw new Error(`SQL fixture "${basename(filePath)}" exceeds the 4 MB size limit.`);
+	}
+	return readFileSync(filePath, "utf8");
+}
+
+/**
+ * Executes a SQL-mode `.ds` file or `.sql` script against an ephemeral in-memory SQLite fixture DB.
+ */
+export function runLocalSqlDataSource(options: LocalSqlRunOptions): LocalSqlRunOutput {
+	const startedAt = performance.now();
+	if (Buffer.byteLength(options.sqlText, "utf8") > MAX_SQL_FILE_BYTES) {
+		throw new Error("Target SQL file exceeds the 4 MB local runner limit.");
+	}
+	const maxRows =
+		typeof options.maxRows === "number" && Number.isFinite(options.maxRows)
+			? Math.min(HARD_MAX_ROWS, Math.max(1, Math.trunc(options.maxRows)))
+			: DEFAULT_MAX_ROWS;
+	const warnings: string[] = [];
+	const sqlEvents: DebugSqlEvent[] = [];
+	let nextSqlId = 1;
+
+	const paramMap = new Map<string, unknown>();
+	for (const p of options.parameters) {
+		const name = p.name.trim();
+		if (!name) continue;
+		paramMap.set(name.toLowerCase(), coerceDebugParamValue(p));
+	}
+
+	const { sql: bodySql, nullAsBlank } = options.isDataSource
+		? stripSqlDataSourceDirectives(options.sqlText, options.sqlStartLine)
+		: { sql: options.sqlText.trim(), nullAsBlank: false };
+
+	const statements = splitSqlStatements(bodySql);
+	if (!statements.length) {
+		throw new Error("No executable SQL statement was found in the target file.");
+	}
+
+	// Validate all target statements upfront against the SQLite sandbox rules.
+	for (const stmt of statements) {
+		assertSafeLocalSqlStatement(stmt, false);
+	}
+
+	const managesOwnTransaction = statements.some((s) => {
+		const kw = leadingSqlKeyword(s);
+		return kw === "BEGIN" || kw === "COMMIT" || kw === "END" || kw === "ROLLBACK";
+	});
+
+	const db = new Database(":memory:");
+	try {
+		// Harden in-memory SQLite against schema triggers, disk temp files, and memory bombs.
+		db.exec("PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY; PRAGMA max_page_count = 16384;");
+
+		// Load DDL before seed scripts (deduplicating repeated paths & matching basename so `schema/database/` never skews ordering).
+		db.exec("PRAGMA foreign_keys = OFF;");
+		const seenFixtures = new Set<string>();
+		const uniqueFixtures: string[] = [];
+		for (const fp of options.fixturePaths) {
+			const norm = process.platform === "win32" ? resolve(fp).toLowerCase() : resolve(fp);
+			if (seenFixtures.has(norm)) continue;
+			seenFixtures.add(norm);
+			uniqueFixtures.push(fp);
+		}
+		const orderedFixtures = uniqueFixtures.sort((a, b) => {
+			const baseA = basename(a);
+			const baseB = basename(b);
+			const aSeed = /seed|fixture|data/i.test(baseA) ? 1 : 0;
+			const bSeed = /seed|fixture|data/i.test(baseB) ? 1 : 0;
+			return aSeed - bSeed || baseA.localeCompare(baseB) || a.localeCompare(b);
+		});
+		let totalFixtureBytes = 0;
+		for (const fixturePath of orderedFixtures) {
+			const fixtureSql = readBoundedSqlFile(fixturePath, options.workspaceRoot);
+			totalFixtureBytes += Buffer.byteLength(fixtureSql, "utf8");
+			if (totalFixtureBytes > MAX_TOTAL_FIXTURE_BYTES) {
+				throw new Error("Total SQL fixture size exceeds the 16 MB local runner limit.");
+			}
+			const fixtureStmts = splitSqlStatements(fixtureSql);
+			for (const stmt of fixtureStmts) {
+				assertSafeLocalSqlStatement(stmt, true);
+				const q = db.query(stmt);
+				try {
+					q.run();
+				} catch (e: any) {
+					throw new Error(`Fixture ${basename(fixturePath)}: ${String(e?.message ?? e)}`);
+				} finally {
+					q.finalize();
+				}
+			}
+		}
+		assertOnlyMainDatabase(db);
+		db.exec("PRAGMA foreign_keys = ON;");
+
+		const beforeSig = dbChangeSignature(db);
+		const beforeSnap = snapshotDatabase(db);
+		let lastResult: DebugDataSourceResult = {
+			columns: [],
+			rows: [],
+			rowCount: 0,
+			truncated: false,
+			nullAsBlank,
+		};
+
+		const wrapInTxn = Boolean(options.rollback) && !managesOwnTransaction;
+		if (wrapInTxn) db.exec("BEGIN TRANSACTION;");
+		let afterSnap: Map<string, TableSnapshot> | null = null;
+		let dbDiff: DebugDbDiff = { changed: false, tables: [] };
+
+		try {
+			for (const rawStmt of statements) {
+				const bound = bindStarlimsSqlParams(rawStmt, paramMap);
+				if (bound.missing.length) {
+					warnings.push(`Unbound SQL parameter${bound.missing.length === 1 ? "" : "s"} defaulted to NULL: ${bound.missing.join(", ")}`);
+				}
+				const t0 = performance.now();
+				try {
+					const query = db.query(bound.sql);
+					try {
+						const uniqueNames = query.columnNames;
+						const declaredCount = query.declaredTypes.length;
+						const colCount = Math.max(uniqueNames.length, declaredCount);
+						if (colCount > 0) {
+							const hasDuplicateColumns = declaredCount > uniqueNames.length;
+							let columns = uniqueNames;
+							const renderedRows: unknown[][] = [];
+							const nullCells: boolean[][] = [];
+							let truncated = false;
+							if (hasDuplicateColumns) {
+								// Try wrapping read queries in a bounded subquery so streaming caps runaway queries at
+								// `maxRows + 1` AND SQLite auto-disambiguates duplicate column names (e.g., `ID`, `ID:1`).
+								const leadKw = leadingSqlKeyword(rawStmt);
+								let wrappedQuery: ReturnType<Database["query"]> | null = null;
+								if (leadKw === "SELECT" || leadKw === "WITH" || leadKw === "VALUES") {
+									try {
+										// Trailing newline guarantees any trailing `-- comment` in `bound.sql` never swallows `)`.
+										const cand = db.query(`SELECT * FROM (${bound.sql}\n) LIMIT ${maxRows + 1}`);
+										if (cand.columnNames.length === colCount) {
+											wrappedQuery = cand;
+										} else {
+											cand.finalize();
+										}
+									} catch {
+										wrappedQuery = null;
+									}
+								}
+								if (wrappedQuery) {
+									try {
+										columns = wrappedQuery.columnNames;
+										warnings.push("Query returned duplicate column names; duplicate columns were auto-numbered. Add column aliases (AS) to label each column.");
+										for (const rowObj of wrappedQuery.iterate(...(bound.values as any[])) as Iterable<Record<string, unknown>>) {
+											if (renderedRows.length >= maxRows) {
+												truncated = true;
+												break;
+											}
+											const rowNulls: boolean[] = [];
+											const mapped = columns.map((col) => {
+												const rawCell = rowObj[col];
+												const isNull = rawCell === null || rawCell === undefined;
+												rowNulls.push(isNull);
+												return isNull && nullAsBlank ? "" : normalizeCellValue(rawCell);
+											});
+											nullCells.push(rowNulls);
+											renderedRows.push(mapped);
+										}
+									} finally {
+										wrappedQuery.finalize();
+									}
+								} else {
+									columns = Array.from({ length: colCount }, (_, i) => `col_${i + 1}`);
+									warnings.push("Query returned duplicate column names; positional columns (col_1, col_2, …) were used. Add column aliases (AS) to label each column.");
+									const allRows = (query.values(...(bound.values as any[])) as unknown[][] | null) ?? [];
+									truncated = allRows.length > maxRows;
+									const slice = truncated ? allRows.slice(0, maxRows) : allRows;
+									for (const row of slice) {
+										const rowNulls: boolean[] = [];
+										const mapped = row.map((rawCell) => {
+											const isNull = rawCell === null || rawCell === undefined;
+											rowNulls.push(isNull);
+											return isNull && nullAsBlank ? "" : normalizeCellValue(rawCell);
+										});
+										nullCells.push(rowNulls);
+										renderedRows.push(mapped);
+									}
+								}
+							} else {
+								for (const rowObj of query.iterate(...(bound.values as any[])) as Iterable<Record<string, unknown>>) {
+									if (renderedRows.length >= maxRows) {
+										truncated = true;
+										break;
+									}
+									const rowNulls: boolean[] = [];
+									const mapped = columns.map((col) => {
+										const rawCell = rowObj[col];
+										const isNull = rawCell === null || rawCell === undefined;
+										rowNulls.push(isNull);
+										return isNull && nullAsBlank ? "" : normalizeCellValue(rawCell);
+									});
+									nullCells.push(rowNulls);
+									renderedRows.push(mapped);
+								}
+							}
+							const elapsed = Math.round((performance.now() - t0) * 100) / 100;
+							lastResult = {
+								columns,
+								rows: renderedRows,
+								nullCells,
+								rowCount: renderedRows.length,
+								truncated,
+								elapsedMs: elapsed,
+								nullAsBlank,
+							};
+							sqlEvents.push({
+								id: nextSqlId++,
+								sql: rawStmt,
+								params: Object.keys(bound.boundRecord).length ? bound.boundRecord : undefined,
+								elapsedMs: elapsed,
+								rowCount: renderedRows.length,
+								timestamp: Date.now(),
+							});
+						} else {
+							const info = query.run(...(bound.values as any[]));
+							const elapsed = Math.round((performance.now() - t0) * 100) / 100;
+							sqlEvents.push({
+								id: nextSqlId++,
+								sql: rawStmt,
+								params: Object.keys(bound.boundRecord).length ? bound.boundRecord : undefined,
+								elapsedMs: elapsed,
+								rowCount: Number(info?.changes ?? 0),
+								timestamp: Date.now(),
+							});
+						}
+					} finally {
+						query.finalize();
+					}
+					assertOnlyMainDatabase(db);
+				} catch (e: any) {
+					const msg = String(e?.message ?? e);
+					sqlEvents.push({
+						id: nextSqlId++,
+						sql: rawStmt,
+						params: Object.keys(bound.boundRecord).length ? bound.boundRecord : undefined,
+						elapsedMs: Math.round((performance.now() - t0) * 100) / 100,
+						error: msg,
+						timestamp: Date.now(),
+					});
+					throw new LocalSqlExecutionError(msg, sqlEvents, Math.round((performance.now() - startedAt) * 100) / 100);
+				}
+			}
+
+			const afterSig = dbChangeSignature(db);
+			if (afterSig.totalChanges !== beforeSig.totalChanges || afterSig.schemaVersion !== beforeSig.schemaVersion) {
+				// Snapshot mutations BEFORE rollback so the DB Diff panel shows what the run would change.
+				afterSnap = snapshotDatabase(db);
+				dbDiff = diffDatabaseSnapshots(beforeSnap, afterSnap);
+			}
+			if (wrapInTxn && db.inTransaction) db.exec("ROLLBACK;");
+		} catch (err) {
+			if (wrapInTxn && db.inTransaction) {
+				try {
+					db.exec("ROLLBACK;");
+				} catch {
+					// Already rolled back.
+				}
+			}
+			throw err;
+		}
+
+		const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
+		lastResult.elapsedMs = lastResult.elapsedMs ?? elapsedMs;
+		return {
+			result: lastResult,
+			sqlEvents,
+			dbDiff,
+			elapsedMs,
+			warnings,
+		};
+	} finally {
+		db.close();
+	}
+}
+
+async function readBoundedStream(
+	stream: ReadableStream<Uint8Array>,
+	maxBytes: number,
+	onOverflow: () => void,
+): Promise<string> {
+	const reader = stream.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			total += value.byteLength;
+			if (total > maxBytes) {
+				onOverflow();
+				await reader.cancel().catch(() => {});
+				throw new Error(`Local SQL worker output exceeded the ${Math.round(maxBytes / 1024)} KB size limit.`);
+			}
+			chunks.push(value);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	const combined = new Uint8Array(total);
+	let offset = 0;
+	for (const c of chunks) {
+		combined.set(c, offset);
+		offset += c.byteLength;
+	}
+	return new TextDecoder("utf-8").decode(combined);
+}
+
+/**
+ * Runs `runLocalSqlDataSource` inside an isolated short-lived Bun subprocess when running from
+ * source so runaway queries (e.g. infinite recursive CTEs) can be terminated immediately with
+ * SIGKILL on timeout or cancellation without blocking the IDE backend event loop. Falls back to
+ * in-process execution inside bundled single-file desktop builds.
+ */
+export async function runLocalSqlDataSourceAsync(
+	options: LocalSqlRunOptions,
+	timeoutMs = DEFAULT_LOCAL_SQL_TIMEOUT_MS,
+	signal?: AbortSignal,
+): Promise<LocalSqlRunOutput> {
+	if (signal?.aborted) {
+		throw new Error("Local SQL execution was cancelled.");
+	}
+	const safeTimeout = Number.isFinite(timeoutMs) ? Math.min(60_000, Math.max(500, Math.trunc(timeoutMs))) : DEFAULT_LOCAL_SQL_TIMEOUT_MS;
+	let spawnArgs: string[] | null = null;
+	let spawnCwd: string | undefined;
+	const isBunRuntime = basename(process.execPath).toLowerCase().includes("bun");
+	if (isBunRuntime) {
+		try {
+			const cand = fileURLToPath(new URL("./localSqlWorker.ts", import.meta.url));
+			if (existsSync(cand)) {
+				spawnArgs = [process.execPath, "--no-env-file", "--no-install", "--no-addons", "run", cand];
+				spawnCwd = dirname(cand);
+			} else {
+				// Packaged Electrobun builds bundle `src/bun/index.ts` -> `bun/index.js`; re-exec in worker mode before GUI init.
+				const selfEntry = fileURLToPath(import.meta.url);
+				if (existsSync(selfEntry) && /(?:^|[\\/])index\.[cm]?js$/i.test(selfEntry)) {
+					spawnArgs = [process.execPath, "--no-env-file", "--no-install", "--no-addons", "run", selfEntry, "--local-sql-worker"];
+					spawnCwd = dirname(selfEntry);
+				}
+			}
+		} catch {
+			spawnArgs = null;
+		}
+	}
+	if (!spawnArgs) {
+		return runLocalSqlDataSource(options);
+	}
+
+	const proc = Bun.spawn(spawnArgs, {
+		cwd: spawnCwd,
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+
+	let cancelled: Error | null = null;
+	const killProc = (reason: Error) => {
+		if (!cancelled) cancelled = reason;
+		try {
+			proc.kill("SIGKILL");
+		} catch {
+			// Already exited.
+		}
+	};
+	const onAbort = () => killProc(new Error("Local SQL execution was cancelled."));
+	const timer = setTimeout(
+		() => killProc(new Error(`Local SQL execution timed out after ${Math.round(safeTimeout / 1000)}s.`)),
+		safeTimeout,
+	);
+	signal?.addEventListener("abort", onAbort, { once: true });
+
+	try {
+		let stdoutText = "";
+		let stderrText = "";
+		try {
+			const writePromise = (async () => {
+				try {
+					proc.stdin.write(JSON.stringify(options));
+					await proc.stdin.end();
+				} catch {
+					// Ignore EPIPE when worker exits or is killed early.
+				}
+			})();
+			const [out, err] = await Promise.all([
+				readBoundedStream(proc.stdout, MAX_WORKER_STDOUT_BYTES, () =>
+					killProc(new Error("Local SQL worker output exceeded the 16 MB size limit.")),
+				),
+				readBoundedStream(proc.stderr, MAX_WORKER_STDERR_BYTES, () =>
+					killProc(new Error("Local SQL worker error output exceeded size limit.")),
+				),
+				writePromise,
+			]);
+			stdoutText = out;
+			stderrText = err;
+			await proc.exited;
+		} catch (ioErr) {
+			if (cancelled) throw cancelled;
+			throw ioErr;
+		}
+		if (cancelled) throw cancelled;
+		if (!stdoutText.trim()) {
+			throw new Error(stderrText.trim() || "Local SQL worker exited without output.");
+		}
+		const msg = JSON.parse(stdoutText) as
+			| { ok: true; output: LocalSqlRunOutput }
+			| { ok: false; message: string; sqlEvents?: DebugSqlEvent[]; elapsedMs?: number };
+		if (msg.ok) return msg.output;
+		if (msg.sqlEvents) {
+			throw new LocalSqlExecutionError(msg.message || "Local SQL execution failed.", msg.sqlEvents, msg.elapsedMs ?? 0);
+		}
+		throw new Error(msg.message || "Local SQL execution failed.");
+	} finally {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", onAbort);
+		if (proc.exitCode === null) {
+			try {
+				proc.kill("SIGKILL");
+			} catch {
+				// Ignore.
+			}
+		}
+	}
+}

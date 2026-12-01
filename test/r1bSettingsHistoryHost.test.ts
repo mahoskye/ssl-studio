@@ -8,7 +8,7 @@ import { createFrameReader, frame, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES } from ".
 import { History, historyKey, MAX_SNAPSHOT_BYTES } from "../src/bun/history";
 import { LspProcess } from "../src/bun/lsp";
 import { dirs, resolveDirs } from "../src/bun/paths";
-import { merge, recent, SettingsStore, USER_ONLY_SETTINGS } from "../src/bun/settings";
+import { clearRecent, merge, recent, removeRecent, SettingsStore, USER_ONLY_SETTINGS } from "../src/bun/settings";
 import { fileUriForDbus, openFileCommand } from "../src/bun/system";
 import { compareVersions } from "../src/bun/tools";
 import { fitWindow } from "../src/bun/window";
@@ -39,7 +39,21 @@ function withTempDirs<T>(fn: (d: { config: string; data: string; state: string }
 
 describe("settings security, shape safety, atomic saves, and themes", () => {
 	test("USER_ONLY_SETTINGS contains executable, server, billing trust, and keybinding keys", () => {
-		expect([...USER_ONLY_SETTINGS].sort()).toEqual(["agentModel", "agentOwnModels", "agentServerConfig", "agentServerUrl", "editorKeys", "keys", "lspPath", "markdownKeys"]);
+		expect([...USER_ONLY_SETTINGS].sort()).toEqual([
+			"agentModel",
+			"agentOwnModels",
+			"agentServerConfig",
+			"agentServerUrl",
+			"debugAdapterArgs",
+			"debugAdapterCommand",
+			"debugDefaultBackend",
+			"debugServerAuthMode",
+			"debugServerUrl",
+			"editorKeys",
+			"keys",
+			"lspPath",
+			"markdownKeys",
+		]);
 	});
 
 	test("load() strips USER_ONLY_SETTINGS from workspace layer while honoring user layer", async () => {
@@ -208,6 +222,12 @@ describe("settings security, shape safety, atomic saves, and themes", () => {
 			await Promise.all([recent(dirA), recent(dirB), recent(dirA)]);
 			expect(await recent()).toEqual([dirA, dirB]);
 			expect(readdirSync(state)).toEqual(["recent.json"]);
+
+			expect(await removeRecent(dirA)).toEqual([dirB]);
+			expect(await recent()).toEqual([dirB]);
+
+			await clearRecent();
+			expect(await recent()).toEqual([]);
 		});
 	});
 

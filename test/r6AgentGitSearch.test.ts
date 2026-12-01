@@ -6,6 +6,7 @@ import {
 	extractPlanTestCasesFromMarkdown,
 	formatAgentThreadMarkdown,
 	initialReviewLayout,
+	flattenBarEntries,
 	MENU_BAR,
 	planLineBreadcrumb,
 	planMarkdownReviewExtraction,
@@ -203,8 +204,8 @@ describe("Wave 2 — Capture-phase keybinding guards & Round 6 MenuBar / Command
 			expect(registeredIds.has(id)).toBe(true);
 		}
 
-		const menuCmdIds = MENU_BAR.flatMap((menu) => menu.entries).flatMap((entry) =>
-			entry !== "separator" && "command" in entry ? [entry.command] : [],
+		const menuCmdIds = MENU_BAR.flatMap((menu) => flattenBarEntries(menu.entries)).flatMap((entry) =>
+			"command" in entry ? [entry.command] : [],
 		);
 		expect(menuCmdIds.filter((id) => !registeredIds.has(id))).toEqual([]);
 

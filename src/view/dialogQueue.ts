@@ -12,6 +12,8 @@ export type Request = {
 	value?: string;
 	/** A prompt has a text input; a choice has only buttons. */
 	input: boolean;
+	/** Mask input characters (`type="password"`) for runtime credentials/tokens. */
+	secret?: boolean;
 	/** The buttons before "Cancel", which every dialog has. */
 	buttons: string[];
 	/** The button that cannot be undone: never the Enter default. */
@@ -160,13 +162,14 @@ export class DialogQueue {
 	}
 
 	/** A prompt: the text entered, or null when cancelled. */
-	ask(title: string, value = ""): Promise<string | null> {
+	ask(title: string, value = "", options?: { secret?: boolean }): Promise<string | null> {
 		return new Promise((resolve) =>
 			this.push({
 				kind: "dialog",
 				title,
 				value,
 				input: true,
+				secret: options?.secret,
 				buttons: ["OK"],
 				resolve: (a) => resolve(a && a.button === "OK" ? a.value : null),
 			}),

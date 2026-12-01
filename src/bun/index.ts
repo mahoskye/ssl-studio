@@ -1,12 +1,23 @@
 // The desktop app: one Electrobun window, the backend over Electrobun's RPC.
 //
 //   hutch run start [folder]
-import Electrobun, { BrowserView, BrowserWindow, Screen, Utils } from "electrobun/main";
 import type { ElectrobunEvent, ElectrobunRPCSchema, RPCSchema } from "electrobun/main";
 import type { BackendEvents } from "../shared/protocol";
-import { createBackend, dispatch } from "./backend";
-import { fitWindow } from "./window";
 import { homedir } from "node:os";
+
+// Isolated subprocess mode for Local SQL Data Source runs in packaged desktop builds (ADR 0055).
+// Checked before importing Electrobun/GUI modules so worker runs never touch windowing or RPC.
+if (process.argv.includes("--local-sql-worker")) {
+	const { runLocalSqlWorkerFromStdin } = await import("./localSqlWorker");
+	await runLocalSqlWorkerFromStdin();
+	process.exit(0);
+}
+
+const [{ default: Electrobun, BrowserView, BrowserWindow, Screen, Utils }, { createBackend, dispatch }, { fitWindow }] = await Promise.all([
+	import("electrobun/main"),
+	import("./backend"),
+	import("./window"),
+]);
 
 type Schema = {
 	bun: RPCSchema<{ requests: { invoke: { params: { method: string; args: unknown[] }; response: unknown } }; messages: {} }>;

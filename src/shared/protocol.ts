@@ -9,6 +9,19 @@ import type {
 	McpServerConfig,
 } from "./agentCustomizations";
 import type { CsvTableConfig } from "./csvFormat";
+import type {
+	DebugBackendKind,
+	DebugBreakpoint,
+	DebugEvaluateResult,
+	DebugEvent,
+	DebugHealthResult,
+	DebugLaunchRequest,
+	DebugPersistedState,
+	DebugScope,
+	DebugServerAuthMode,
+	DebugSessionState,
+	DebugVariable,
+} from "./debugProtocol";
 import type { FormatDocumentRequest, FormatDocumentResult, SqlDialect } from "./format";
 import type { OutputChannelId, OutputLevel } from "./outputChannels";
 import type { TerminalCreateRequest, TerminalInfo, TerminalProfile } from "./terminal";
@@ -330,6 +343,16 @@ export type Settings = {
 	agentServerConfig?: string;
 	/** Attach to a running opencode server instead of starting one ("url"; password from OPENCODE_SERVER_PASSWORD). */
 	agentServerUrl?: string;
+	/** Primary STARLIMS Dev Debug Bridge URL (https://... or loopback http://127.0.0.1:...); User-only (ADR 0055). */
+	debugServerUrl?: string;
+	/** Authentication mode for STARLIMS Dev Debug Bridge; User-only (ADR 0055). */
+	debugServerAuthMode?: DebugServerAuthMode;
+	/** External clean-room DAP adapter executable path for offline SSL debugging; User-only (ADR 0055). */
+	debugAdapterCommand?: string;
+	/** Optional CLI arguments for the external DAP adapter; User-only (ADR 0055). */
+	debugAdapterArgs?: string[];
+	/** Preferred default debugger backend ("starlims-http" | "local-sql" | "dap-stdio"); User-only (ADR 0055). */
+	debugDefaultBackend?: DebugBackendKind;
 	/** Shortcut overrides: key ("ctrl+shift+x") to command id; "" unbinds a default. */
 	keys: Record<string, string>;
 	/**
@@ -424,6 +447,8 @@ export interface BackendApi {
 	openFolder(path?: string): Promise<Workspace | null>;
 	workspace(): Promise<Workspace | null>;
 	recent(): Promise<string[]>;
+	removeRecent(path: string): Promise<string[]>;
+	clearRecent(): Promise<void>;
 	list(dir: string): Promise<Entry[]>;
 	/** Every file in the workspace (for quick open), up to a limit. */
 	files(): Promise<string[]>;
@@ -685,6 +710,24 @@ export interface BackendApi {
 	terminalResize(id: string, cols: number, rows: number): Promise<void>;
 	/** Integrated Terminal: terminates and removes a terminal instance. */
 	terminalKill(id: string): Promise<void>;
+	/** Debugger & Data Source Runner (ADR 0055). */
+	debugState(): Promise<DebugSessionState>;
+	debugHealth(backend: DebugBackendKind, authSecret?: string): Promise<DebugHealthResult>;
+	debugLaunch(request: DebugLaunchRequest): Promise<DebugSessionState>;
+	debugStop(): Promise<void>;
+	debugContinue(): Promise<void>;
+	debugPause(): Promise<void>;
+	debugStepOver(): Promise<void>;
+	debugStepInto(): Promise<void>;
+	debugStepOut(): Promise<void>;
+	debugStepBack(): Promise<void>;
+	debugReplayJump(stepIndex: number): Promise<void>;
+	debugSetBreakpoints(path: string, breakpoints: DebugBreakpoint[]): Promise<DebugBreakpoint[]>;
+	debugScopes(frameId: number): Promise<DebugScope[]>;
+	debugVariables(variablesReference: number): Promise<DebugVariable[]>;
+	debugEvaluate(expression: string, frameId?: number, context?: "watch" | "repl" | "hover"): Promise<DebugEvaluateResult>;
+	debugPersistedLoad(expectedRoot?: string): Promise<DebugPersistedState>;
+	debugPersistedSave(next: DebugPersistedState, expectedRoot?: string): Promise<void>;
 	/** Self-test mode (SSL_STUDIO_SELFTEST=<report path>): the UI reports, then the app quits. */
 	selftestDone(report: object): Promise<void>;
 	/** Writes the self-test's report as it stands and stays open: the close check is read from outside while it runs. */
@@ -715,6 +758,8 @@ export type BackendEvents = {
 	terminalData: { id: string; data: string };
 	/** Emitted when an integrated Terminal's shell process exits. */
 	terminalExit: { id: string; exitCode: number | null; signal?: string | null };
+	/** Debugger session state transitions, output, SQL trace, Data Source results, and DB diffs (ADR 0055). */
+	debug: DebugEvent;
 };
 
 export type AgentModel = { providerID: string; id: string; name: string; local: boolean; tools: boolean; variants: string[] };

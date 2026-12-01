@@ -15,7 +15,7 @@ import {
 	pressShown,
 	type EditorChord,
 } from "../src/shared/editorKeymap";
-import { MENU_BAR } from "../src/shared/menuBar";
+import { flattenBarEntries, MENU_BAR } from "../src/shared/menuBar";
 import { bindable, effectiveKeys, rebind, unbind } from "../src/view/keys";
 
 /** One press as the editor reports it. */
@@ -44,7 +44,7 @@ describe("the list of the editor's commands", () => {
 	test("goes by the names the menus use for the same commands", () => {
 		const inMenus = new Map<string, string>();
 		for (const menu of MENU_BAR) {
-			for (const entry of menu.entries) if (entry !== "separator" && "editor" in entry) inMenus.set(entry.editor, entry.label);
+			for (const entry of flattenBarEntries(menu.entries)) if ("editor" in entry) inMenus.set(entry.editor, entry.label);
 		}
 		const differing = EDITOR_COMMANDS.filter((command) => inMenus.has(command.id) && inMenus.get(command.id) !== command.label).map((command) => `${command.label} / ${inMenus.get(command.id)}`);
 		expect(differing).toEqual([]);

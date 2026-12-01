@@ -1,36 +1,39 @@
-// The menu bar across the top of the window: File, Edit, Selection, View, Go
-// and Help. What each menu holds is data (src/shared/menuBar.ts); this draws
-// it, gives it the keyboard, and runs what is chosen.
+// The menu bar across the top of the window: File, Edit, Selection, View, Go,
+// Run and Help. What each menu holds is data (src/shared/menuBar.ts); this
+// draws it with cascading submenus, gives it the keyboard, and runs what is
+// chosen.
 //
 // The keyboard, as a menu bar has it everywhere: F10 goes to the bar, Alt and
-// a menu's first letter opens that menu, Left and Right go from menu to menu,
-// Up and Down through a menu, a letter to the next entry that starts with it,
-// Enter runs, Escape closes the menu and then leaves the bar. Leaving puts the
-// keyboard back where it was.
+// a menu's first letter opens that menu, Left and Right go from menu to menu
+// (and open/close cascading submenus), Up and Down through a menu, a letter to
+// the next entry that starts with it, Enter runs, Escape backs out of a submenu
+// or closes the menu and then leaves the bar. Leaving puts the keyboard back
+// where it was.
 //
 // An entry that cannot run now is still an entry: the keyboard lands on it,
-// and the menu's last line says why it cannot.
+// and its tooltip and accessible status announce why it cannot.
 //
 // At the bar's far end are the window's parts as buttons: the side panel, the
 // bottom panel and the right panel, each shown or hidden by a press, and a
 // menu for the rest of the layout.
-import { createMemo, createSignal, createUniqueId, For, onFlush, onSettled, Show } from "solid-js";
-import { clampMenuBarLeftOffset } from "../shared/contextMenu";
-import { FIELD_COMMANDS, letterItem, MENU_BAR, missing, stepMenu, type BarEntry, type Has } from "../shared/menuBar";
+import { createMemo, createSignal, createUniqueId, For, onFlush, onSettled, Show, snapshot } from "solid-js";
+import { clampMenuBarLeftOffset, placeSubmenu, type RectBox } from "../shared/contextMenu";
+import { FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, missing, stepMenu, type BarEntry, type Has } from "../shared/menuBar";
 import { isEditorCommand } from "../shared/editorKeymap";
 import { keymap, keysFor, onOpenMenu, runCommand } from "./commands";
+import { debug, isDebuggableFile, isDebugLaunchPending, isDebugSessionActive, isRunnablePath } from "./debug/store";
 import { Icon } from "./Icon";
 import { crowdedOut, isPanelAvailable, isShown, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, showPanel, sideOf } from "./panels/registry";
 import { activeEditor } from "./editor/EditorGroup";
 import { baseEditorKeys, displayEditorKey, editorKeysOf } from "./editor/editorKeys";
 import { activeLiveEditor, hasTableFind, openReadFind, openTableFind } from "./editor/liveBridge";
 import { review } from "./editor/Review";
-import { Menu, nextItem, type MenuItem } from "./Menu";
+import { Menu, type MenuItem } from "./Menu";
 import { canGo } from "./navigation";
 import { isPlanPath } from "./plan/model";
 import { docs, isMarkdown, isTable } from "./project";
 import { pickActiveTicket } from "./projectDocs";
-import { activeDoc, activePath, documents, focusEditor, markdownMode, notify, planMode, setState, state, tableTextMode } from "./state";
+import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, markdownMode, notify, openFile, openFolder, planMode, recentFiles, recentFolders, refreshRecentFolders, setState, state, tableTextMode } from "./state";
 
 /** A file is in front, not the call graph or a review of changes. */
 const inFront = () => state.centerView === "editors" && !review();
@@ -154,48 +157,235 @@ export async function runInBox(box: HTMLElement, name: (typeof FIELD_COMMANDS)[s
 const PASTE = "editor.action.clipboardPasteAction";
 const NO_PASTE = "This window cannot read the clipboard: paste with the keyboard";
 
+type BarMenuLeaf = {
+	kind: "item";
+	label: string;
+	detail?: string;
+	title?: string;
+	keys?: string;
+	run: () => void;
+	why?: string;
+};
+
+type BarMenuSub = {
+	kind: "submenu";
+	label: string;
+	dynamic?: "open-recent";
+	children: BarMenuEntry[];
+};
+
+const MAX_RECENT_SUBMENU_FOLDERS = 6;
+const MAX_RECENT_SUBMENU_FILES = 6;
+
+function buildOpenRecentEntries(now: Has): BarMenuEntry[] {
+	const root = snapshot(state).workspace?.root ?? null;
+	const rootCanon = root ? canonical(root) : null;
+	const folders = recentFolders();
+	const files = root ? recentFiles() : [];
+	const closedAvailable = hasClosedTabs();
+	const out: BarMenuEntry[] = [
+		{
+			kind: "item",
+			label: "Reopen Closed Editor",
+			keys: keysFor("reopen-tab"),
+			run: () => runCommand("reopen-tab"),
+			why: !now.folder ? "Open a folder first" : !closedAvailable ? "No recently closed tabs" : "",
+		},
+		"separator",
+	];
+	const shownFolders = folders.slice(0, MAX_RECENT_SUBMENU_FOLDERS);
+	const shownFiles = files.slice(0, MAX_RECENT_SUBMENU_FILES);
+	if (shownFolders.length) {
+		for (const folder of shownFolders) {
+			const isCurrent = Boolean(rootCanon && canonical(folder) === rootCanon);
+			const fmt = formatRecentFolderItem(folder);
+			out.push({
+				kind: "item",
+				label: fmt.label,
+				detail: isCurrent ? (fmt.hint ? `Open · ${fmt.hint}` : "Open") : fmt.hint || undefined,
+				title: folder,
+				run: () => {
+					if (isCurrent) {
+						setState((s) => {
+							s.centerView = "editors";
+						});
+					} else {
+						void openFolder(folder);
+					}
+				},
+			});
+		}
+	}
+	if (shownFolders.length && shownFiles.length) out.push("separator");
+	if (shownFiles.length) {
+		for (const file of shownFiles) {
+			const fmt = formatRecentFileItem(file, root);
+			out.push({
+				kind: "item",
+				label: fmt.label,
+				detail: fmt.hint || undefined,
+				title: file,
+				run: () => void openFile(file, { keep: true }),
+			});
+		}
+	}
+	if (!shownFolders.length && !shownFiles.length) {
+		out.push({
+			kind: "item",
+			label: "No recently opened folders or files",
+			run: () => {},
+			why: "Open a folder or file to populate recent history",
+		});
+	}
+	out.push(
+		"separator",
+		{
+			kind: "item",
+			label: "More…",
+			keys: keysFor("open-recent"),
+			run: () => runCommand("open-recent"),
+			why: !folders.length && !files.length ? "No recently opened folders or files" : "",
+		},
+		"separator",
+		{
+			kind: "item",
+			label: "Clear Recently Opened…",
+			keys: keysFor("clear-recent"),
+			run: () => runCommand("clear-recent"),
+			why: !folders.length && !files.length && !closedAvailable ? "No recently opened items to clear" : "",
+		},
+	);
+	return out;
+}
+
+type BarMenuEntry = "separator" | BarMenuLeaf | BarMenuSub;
+
+type OpenBarSub = {
+	entry: BarMenuSub;
+	parentIdx: number;
+	rect: RectBox;
+	triggerEl: HTMLButtonElement;
+	focusFirst: boolean;
+};
+
+/** Context-aware active-debug stepping shortcuts (ADR 0034 & ADR 0055), shown in the Run menu unless overridden. */
+const ACTIVE_DEBUG_KEY_HINTS: Record<string, { key: string; label: string }> = {
+	"debug-continue": { key: "f5", label: "F5" },
+	"debug-stop": { key: "shift+f5", label: "Shift+F5" },
+	"debug-step-over": { key: "f10", label: "F10" },
+	"debug-step-into": { key: "f11", label: "F11" },
+	"debug-step-out": { key: "shift+f11", label: "Shift+F11" },
+};
+
+function commandKeysLabel(id: string): string {
+	const bound = keysFor(id);
+	if (bound) return bound;
+	const hint = ACTIVE_DEBUG_KEY_HINTS[id];
+	if (!hint) return "";
+	const overrides = snapshot(state).settings.keys ?? {};
+	const overridden = Object.entries(overrides).some(([k, v]) => (Boolean(v) && k.trim().toLowerCase() === hint.key) || v === id);
+	return overridden ? "" : hint.label;
+}
+
+function debugCommandWhy(commandId: string, now: Has): string {
+	if (!commandId.startsWith("debug-")) return "";
+	const snap = snapshot(debug);
+	const sess = snap.session;
+	switch (commandId) {
+		case "debug-run": {
+			if (!now.folder) return "";
+			if (isDebugLaunchPending()) return "Launch already in progress";
+			const candidate = snap.pinnedTarget || activePath();
+			if (!candidate || !isRunnablePath(candidate) || !isDebuggableFile(candidate) || documents.get(canonical(candidate))?.binary) {
+				return "Open or pin an SSL script, Data Source (.ds), or SQL file first";
+			}
+			return "";
+		}
+		case "debug-stop":
+			return now.folder && !isDebugSessionActive() ? "No active debug session" : "";
+		case "debug-continue":
+		case "debug-step-over":
+		case "debug-step-into":
+		case "debug-step-out":
+			return now.folder && sess.phase !== "paused" && sess.phase !== "replaying" ? "Pause or replay a debug session first" : "";
+		case "debug-step-back":
+			if (!now.folder) return "";
+			if (sess.phase !== "replaying") return "Available in Trace Replay mode";
+			return (sess.replayIndex ?? 0) <= 0 ? "Already at the first trace step" : "";
+		case "debug-pause":
+			return now.folder && (sess.phase !== "running" || sess.backend !== "dap-stdio") ? "Available while a live DAP session is running" : "";
+		case "debug-clear-breakpoints":
+			return now.folder && snap.breakpoints.length === 0 ? "No breakpoints set" : "";
+		case "debug-toggle-breakpoint":
+		case "debug-conditional-breakpoint":
+		case "debug-logpoint":
+			return now.text && !isDebuggableFile(activePath()) ? "For SSL scripts, Data Sources (.ds), and SQL files" : "";
+		default:
+			return "";
+	}
+}
+
+/** Next non-separator entry in a menu panel (disabled items remain focusable so their reason is read aloud). */
+function nextBarItem(entries: readonly BarMenuEntry[], from: number, by: 1 | -1): number {
+	if (!entries.length) return -1;
+	for (let step = 1; step <= entries.length; step++) {
+		const at = (((from + by * step) % entries.length) + entries.length) % entries.length;
+		if (entries[at] !== "separator") return at;
+	}
+	return from;
+}
+
 /** A menu's entries as they are now, with the keys they have. One that cannot run says why. `box` is the text box the keyboard was in. */
-function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null): MenuItem[] {
+function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null): BarMenuEntry[] {
 	const now = has();
 	const bytes = now.file && documents.get(activePath()!)?.binary ? "The open file is not text" : "";
-	return entries.map((entry): MenuItem => {
-		if (entry === "separator") return "separator";
-		if ("command" in entry) {
-			const lifted = NON_TEXT_OK_COMMANDS.has(entry.command) && now.file && inFront() && !bytes;
-			const effective = lifted ? { ...now, text: true } : now;
-			const way = ({ "go-back": -1, "go-forward": 1 } as Record<string, 1 | -1>)[entry.command];
-			const nowhere = way && !canGo(way) ? (way < 0 ? "Nowhere to go back to yet" : "Nowhere to go forward to") : "";
-			return { label: entry.label, keys: keysFor(entry.command), run: () => runCommand(entry.command), why: missing(entry, effective) || nowhere };
-		}
-		// A web view that may not read the clipboard cannot paste from a menu; the key still does.
-		const noPaste = entry.editor === PASTE && !navigator.clipboard?.readText ? NO_PASTE : "";
-		const inBox = FIELD_COMMANDS[entry.editor];
-		// With the keyboard in a text box, the box's own commands work on the box, and the code's are not for it.
-		if (box) {
-			if (!inBox) return { label: entry.label, keys: editorKeys(entry.editor), run: () => {}, why: "For the code: the keyboard is in a text box" };
-			const readOnlyWhy = MUTATING_BOX_COMMANDS.has(inBox) ? boxCannotEdit(box) : "";
-			return { label: entry.label, keys: editorKeys(entry.editor), run: () => void runInBox(box, inBox), why: readOnlyWhy || noPaste };
-		}
-		// Undo and redo reach text that is not shown as text (blocks, a page), but not a file that is behind something else.
-		// A picture, or other bytes, has no text to undo anything in.
-		const graphFind = entry.editor === "actions.find" && state.centerView === "graph" && !review();
-		const planFind = entry.editor === "actions.find" && now.file && inFront() && !bytes && isPlanPath(activePath()!);
-		const readFind = entry.editor === "actions.find" && now.file && inFront() && !bytes && isMarkdown(activePath()!);
-		const tableFind =
-			(entry.editor === "actions.find" || entry.editor === "editor.action.startFindReplaceAction") &&
-			now.file &&
-			inFront() &&
-			!bytes &&
-			hasTableFind();
-		const quickOutline = entry.editor === "editor.action.quickOutline" && now.file && inFront() && !bytes;
-		const effective = graphFind
-			? { ...now, file: true, text: true }
-			: planFind || readFind || tableFind || quickOutline
-				? { ...now, text: true }
-				: now;
-		const behind = graphFind ? "" : bytes || (!effective.text && now.file && !inFront() ? "The file is not in front" : "");
-		return { label: entry.label, keys: editorKeys(entry.editor), run: () => runEditor(entry.editor, now.text), why: missing(entry, effective) || behind || noPaste };
-	});
+	const build = (list: readonly BarEntry[]): BarMenuEntry[] =>
+		list.map((entry): BarMenuEntry => {
+			if (entry === "separator") return "separator";
+			if (isBarSubmenu(entry)) {
+				if (entry.dynamic === "open-recent") {
+					return { kind: "submenu", label: entry.label, dynamic: "open-recent", children: buildOpenRecentEntries(now) };
+				}
+				return { kind: "submenu", label: entry.label, children: build(entry.entries) };
+			}
+			if ("command" in entry) {
+				const lifted = NON_TEXT_OK_COMMANDS.has(entry.command) && now.file && inFront() && !bytes;
+				const effective = lifted ? { ...now, text: true } : now;
+				const way = ({ "go-back": -1, "go-forward": 1 } as Record<string, 1 | -1>)[entry.command];
+				const nowhere = way && !canGo(way) ? (way < 0 ? "Nowhere to go back to yet" : "Nowhere to go forward to") : "";
+				const why = missing(entry, effective) || nowhere || debugCommandWhy(entry.command, effective);
+				return { kind: "item", label: entry.label, keys: commandKeysLabel(entry.command), run: () => runCommand(entry.command), why };
+			}
+			// A web view that may not read the clipboard cannot paste from a menu; the key still does.
+			const noPaste = entry.editor === PASTE && !navigator.clipboard?.readText ? NO_PASTE : "";
+			const inBox = FIELD_COMMANDS[entry.editor];
+			// With the keyboard in a text box, the box's own commands work on the box, and the code's are not for it.
+			if (box) {
+				if (!inBox) return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => {}, why: "For the code: the keyboard is in a text box" };
+				const readOnlyWhy = MUTATING_BOX_COMMANDS.has(inBox) ? boxCannotEdit(box) : "";
+				return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => void runInBox(box, inBox), why: readOnlyWhy || noPaste };
+			}
+			// Undo and redo reach text that is not shown as text (blocks, a page), but not a file that is behind something else.
+			// A picture, or other bytes, has no text to undo anything in.
+			const graphFind = entry.editor === "actions.find" && state.centerView === "graph" && !review();
+			const planFind = entry.editor === "actions.find" && now.file && inFront() && !bytes && isPlanPath(activePath()!);
+			const readFind = entry.editor === "actions.find" && now.file && inFront() && !bytes && isMarkdown(activePath()!);
+			const tableFind =
+				(entry.editor === "actions.find" || entry.editor === "editor.action.startFindReplaceAction") &&
+				now.file &&
+				inFront() &&
+				!bytes &&
+				hasTableFind();
+			const quickOutline = entry.editor === "editor.action.quickOutline" && now.file && inFront() && !bytes;
+			const effective = graphFind
+				? { ...now, file: true, text: true }
+				: planFind || readFind || tableFind || quickOutline
+					? { ...now, text: true }
+					: now;
+			const behind = graphFind ? "" : bytes || (!effective.text && now.file && !inFront() ? "The file is not in front" : "");
+			return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => runEditor(entry.editor, now.text), why: missing(entry, effective) || behind || noPaste };
+		});
+	return build(entries);
 }
 
 /**
@@ -340,27 +530,93 @@ function LayoutControls() {
 export function MenuBar() {
 	/** The menu that is open, by its place in the bar. */
 	const [open, setOpen] = createSignal<number | null>(null);
-	const [items, setItems] = createSignal<MenuItem[]>([]);
-	/** The entry the keyboard is on, for the line that says why it cannot run. */
-	const [onItem, setOnItem] = createSignal(-1);
+	const [items, setItems] = createSignal<BarMenuEntry[]>([]);
+	/** Open cascading submenu stack: index 0 is a child of root (depth 0), index 1 of depth 1, etc. */
+	const [trail, setTrail] = createSignal<OpenBarSub[]>([]);
+	/** The entry the keyboard is on, by panel depth and index, for the line that says why it cannot run. */
+	const [focusedItem, setFocusedItem] = createSignal<{ depth: number; index: number }>({ depth: -1, index: -1 });
 	/** The one name Tab stops on: the bar is one stop, and the arrow keys go along it. */
 	const [stop, setStop] = createSignal(0);
 	const whyId = createUniqueId();
 	let bar!: HTMLDivElement;
 	let list: HTMLDivElement | undefined;
+	let openTimer: ReturnType<typeof setTimeout> | null = null;
+	let closeTimer: ReturnType<typeof setTimeout> | null = null;
+	let menuOpenSeq = 0;
 	/** What had the keyboard before the bar took it. */
 	let before: HTMLElement | null = null;
 	/** The bar is moving the keyboard itself: what it hears of that is not the user leaving. */
 	let moving = false;
 
+	const clearOpenTimer = () => {
+		if (openTimer) {
+			clearTimeout(openTimer);
+			openTimer = null;
+		}
+	};
+	const clearCloseTimer = () => {
+		if (closeTimer) {
+			clearTimeout(closeTimer);
+			closeTimer = null;
+		}
+	};
+	const clearTimers = () => {
+		clearOpenTimer();
+		clearCloseTimer();
+	};
+
 	const names = () => [...bar.querySelectorAll<HTMLElement>(".menubar-name")];
-	const rows = () => (open() === null ? [] : [...(list?.querySelectorAll<HTMLElement>("[data-item]") ?? [])]);
-	const why = () => {
-		const item = items()[onItem()];
-		return open() !== null && item && item !== "separator" ? (item.why ?? "") : "";
+	const panelEl = (depth: number): HTMLDivElement | undefined =>
+		depth === 0 ? list : (bar.querySelector<HTMLDivElement>(`[data-menubar-depth="${depth}"]`) ?? undefined);
+	const entriesAt = (depth: number): BarMenuEntry[] => (depth === 0 ? items() : (trail()[depth - 1]?.entry.children ?? []));
+	const rowsAt = (depth: number): HTMLElement[] => {
+		const el = panelEl(depth);
+		return el ? [...el.querySelectorAll<HTMLElement>(":scope > [data-item]")] : [];
+	};
+	const focusItemAt = (depth: number, index: number) => {
+		if (index < 0) return;
+		const row = rowsAt(depth)[index];
+		if (!row) return;
+		moving = true;
+		row.focus({ preventScroll: true });
+		setFocusedItem({ depth, index });
+		moving = false;
+	};
+	const activeWhy = () => {
+		if (open() === null) return "";
+		const cur = focusedItem();
+		if (cur.depth < 0) return "";
+		const item = entriesAt(cur.depth)[cur.index];
+		return item && item !== "separator" && item.kind === "item" ? (item.why ?? "") : "";
 	};
 	const outside = (e: MouseEvent) => {
 		if (!bar.contains(e.target as Node)) shut("nowhere");
+	};
+
+	const placeSub = (el: HTMLDivElement, sub: OpenBarSub, subDepth: number, applyFocus: boolean) => {
+		if (!el.isConnected) return;
+		const vw = document.documentElement.clientWidth || window.innerWidth;
+		const vh = document.documentElement.clientHeight || window.innerHeight;
+		el.style.maxWidth = `${Math.max(160, vw - 16)}px`;
+		const triggerRect = sub.triggerEl.isConnected ? sub.triggerEl.getBoundingClientRect() : sub.rect;
+		const anchor: RectBox = { left: triggerRect.left, right: triggerRect.right, top: triggerRect.top, bottom: triggerRect.bottom };
+		const box = el.getBoundingClientRect();
+		const placed = placeSubmenu(
+			anchor,
+			{ width: Math.max(box.width, el.offsetWidth), height: Math.max(box.height, el.scrollHeight) },
+			{ width: vw, height: vh },
+			4,
+			8,
+			5,
+		);
+		el.style.left = `${placed.left}px`;
+		el.style.top = `${placed.top}px`;
+		el.style.maxHeight = `${placed.maxHeight}px`;
+		el.style.zIndex = `${Math.min(64, 61 + subDepth)}`;
+		if (applyFocus && sub.focusFirst) {
+			const first = nextBarItem(sub.entry.children, -1, 1);
+			if (first >= 0) focusItemAt(subDepth, first);
+		}
 	};
 
 	const reposition = () => {
@@ -374,23 +630,114 @@ export function MenuBar() {
 		const rect = el.getBoundingClientRect();
 		const offset = clampMenuBarLeftOffset(rect.left, rect.width, vw, margin);
 		if (offset !== 0) el.style.left = `${offset}px`;
+		const activeTrail = trail();
+		for (let i = 0; i < activeTrail.length; i++) {
+			const subDepth = i + 1;
+			const subEl = panelEl(subDepth);
+			if (subEl && subEl.isConnected) placeSub(subEl, activeTrail[i]!, subDepth, false);
+		}
+	};
+
+	const openSubAt = (depth: number, parentIdx: number, entry: BarMenuSub, triggerEl: HTMLButtonElement, focusFirst: boolean) => {
+		clearTimers();
+		const existing = trail()[depth];
+		if (existing && existing.parentIdx === parentIdx) {
+			if (focusFirst) {
+				const first = nextBarItem(entry.children, -1, 1);
+				if (first >= 0) focusItemAt(depth + 1, first);
+			}
+			return;
+		}
+		const r = triggerEl.getBoundingClientRect();
+		const rect: RectBox = { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+		setTrail((prev) => [...prev.slice(0, depth), { entry, parentIdx, rect, triggerEl, focusFirst }]);
+	};
+
+	const closeSubFrom = (depth: number, refocusTrigger = false) => {
+		clearTimers();
+		const closing = trail()[depth];
+		if (trail().length <= depth && !refocusTrigger) return;
+		const activePanel = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>("[data-menubar-depth]");
+		const activeDepth = activePanel ? Number(activePanel.dataset.menubarDepth) : -1;
+		const shouldRefocus = refocusTrigger || activeDepth > depth;
+		moving = true;
+		setTrail((prev) => (prev.length > depth ? prev.slice(0, depth) : prev));
+		if (shouldRefocus && closing?.triggerEl.isConnected) {
+			closing.triggerEl.focus({ preventScroll: true });
+			setFocusedItem({ depth, index: closing.parentIdx });
+		}
+		moving = false;
+	};
+
+	const scheduleOpenSub = (depth: number, parentIdx: number, entry: BarMenuSub, triggerEl: HTMLButtonElement) => {
+		clearCloseTimer();
+		const current = trail()[depth];
+		if (current && current.parentIdx === parentIdx) return;
+		clearOpenTimer();
+		const delay = current ? 55 : 95;
+		openTimer = setTimeout(() => {
+			openTimer = null;
+			if (open() !== null && triggerEl.isConnected) openSubAt(depth, parentIdx, entry, triggerEl, false);
+		}, delay);
+	};
+
+	const scheduleCloseSub = (depth: number) => {
+		clearOpenTimer();
+		if (trail().length <= depth) return;
+		clearCloseTimer();
+		closeTimer = setTimeout(() => {
+			closeTimer = null;
+			closeSubFrom(depth, false);
+		}, 160);
 	};
 
 	/** Opens a menu. From the keyboard the first entry has the keyboard; from the mouse the menu's name keeps it. */
 	const show = (index: number, keyboard: boolean) => {
+		clearTimers();
+		const mySeq = ++menuOpenSeq;
 		// What has the keyboard now, when it is not the bar already: a text box there has the Edit menu to itself.
 		const from = bar.contains(document.activeElement) ? before : (document.activeElement as HTMLElement | null);
-		const loaded = itemsOf(MENU_BAR[index]!.entries, textBox(from));
+		const menuDef = MENU_BAR[index]!;
+		const loaded = itemsOf(menuDef.entries, textBox(from));
+		const prevFoldersKey = recentFolders().join("\0");
 		moving = true;
+		setTrail([]);
 		setItems(loaded);
-		setOnItem(-1);
+		setFocusedItem({ depth: -1, index: -1 });
 		setOpen(index);
 		setStop(index);
 		document.addEventListener("mousedown", outside, true);
 		window.addEventListener("resize", reposition);
 		names()[index]?.focus();
 		moving = false;
-		if (keyboard) onFlush(() => rows()[nextItem(loaded, -1, 1)]?.focus());
+		if (keyboard) onFlush(() => focusItemAt(0, nextBarItem(loaded, -1, 1)));
+		if (menuDef.entries.some((e) => isBarSubmenu(e) && e.dynamic === "open-recent")) {
+			void refreshRecentFolders().then((fresh) => {
+				if (mySeq !== menuOpenSeq || open() !== index) return;
+				if (fresh.join("\0") === prevFoldersKey) return;
+				const refreshedChildren = buildOpenRecentEntries(has());
+				const wasFocusedInRecent = Boolean(
+					(document.activeElement as HTMLElement | null)?.closest('[data-menubar-depth="1"]') &&
+						trail()[0]?.entry.dynamic === "open-recent",
+				);
+				moving = true;
+				setItems((cur) =>
+					cur.map((it) =>
+						it !== "separator" && it.kind === "submenu" && it.dynamic === "open-recent"
+							? { ...it, children: refreshedChildren }
+							: it,
+					),
+				);
+				setTrail((cur) =>
+					cur.map((sub) =>
+						sub.entry.dynamic === "open-recent"
+							? { ...sub, entry: { ...sub.entry, children: refreshedChildren }, focusFirst: wasFocusedInRecent }
+							: sub,
+					),
+				);
+				moving = false;
+			});
+		}
 	};
 	/** The keyboard goes back to what had it; to the editor when that is gone. */
 	const leave = () => {
@@ -400,9 +747,13 @@ export function MenuBar() {
 		else focusEditor();
 	};
 	const shut = (to: "before" | "name" | "nowhere") => {
+		clearTimers();
+		menuOpenSeq++;
 		const at = open();
 		// Taking the menu away takes the entry that had the keyboard with it: that is not the keyboard leaving the bar.
 		moving = true;
+		setTrail([]);
+		setFocusedItem({ depth: -1, index: -1 });
 		setOpen(null);
 		list = undefined;
 		document.removeEventListener("mousedown", outside, true);
@@ -416,6 +767,7 @@ export function MenuBar() {
 		onOpenMenu((index) => (index === undefined ? names()[stop()]?.focus() : show(index, true)));
 		window.addEventListener("mousemove", track, true);
 		return () => {
+			clearTimers();
 			onOpenMenu(null);
 			document.removeEventListener("mousedown", outside, true);
 			window.removeEventListener("resize", reposition);
@@ -428,7 +780,7 @@ export function MenuBar() {
 		list = el;
 		queueMicrotask(reposition);
 	};
-	const pick = (item: Exclude<MenuItem, "separator">) => {
+	const pick = (item: BarMenuLeaf) => {
 		// One that cannot run stays where it is, saying why.
 		if (item.why) return;
 		shut("before");
@@ -438,41 +790,146 @@ export function MenuBar() {
 	const onKey = (e: KeyboardEvent) => {
 		if (e.ctrlKey || e.metaKey || e.altKey) return;
 		const at = open();
-		const all = items();
-		const on = rows().indexOf(document.activeElement as HTMLElement);
-		const menu = at ?? names().indexOf(document.activeElement as HTMLElement);
+		const activeEl = document.activeElement as HTMLElement | null;
+		const activePanel = activeEl?.closest<HTMLElement>("[data-menubar-depth]");
+		const depth = at !== null && activePanel ? Number(activePanel.dataset.menubarDepth) : -1;
+		const panelEntries = depth >= 0 ? entriesAt(depth) : items();
+		const on = depth >= 0 && activeEl ? rowsAt(depth).indexOf(activeEl) : -1;
+		const menu = at ?? names().indexOf(activeEl as HTMLElement);
 		if (menu < 0) return;
+
 		const beside = (by: 1 | -1) => {
 			const to = stepMenu(menu, by);
 			if (at !== null) return show(to, true);
 			setStop(to);
 			names()[to]?.focus();
 		};
-		const to = (index: number) => rows()[index]?.focus();
-		if (e.key === "ArrowRight") beside(1);
-		else if (e.key === "ArrowLeft") beside(-1);
-		else if (e.key === "ArrowDown") at === null ? show(menu, true) : to(nextItem(all, on, 1));
-		else if (e.key === "ArrowUp") {
-			if (at !== null) to(nextItem(all, on < 0 ? all.length : on, -1));
-			else {
-				show(menu, false);
-				onFlush(() => to(nextItem(items(), items().length, -1)));
+		const moveInPanel = (targetDepth: number, index: number) => {
+			if (index < 0) return;
+			focusItemAt(targetDepth, index);
+			const openChild = trail()[targetDepth];
+			if (openChild && openChild.parentIdx !== index) closeSubFrom(targetDepth, false);
+		};
+
+		if (e.key === "ArrowRight") {
+			if (at !== null && depth >= 0 && on >= 0) {
+				const curEntry = panelEntries[on];
+				if (curEntry && curEntry !== "separator" && curEntry.kind === "submenu") {
+					openSubAt(depth, on, curEntry, activeEl as HTMLButtonElement, true);
+				} else {
+					beside(1);
+				}
+			} else {
+				beside(1);
 			}
-		} else if (e.key === "Home" && at !== null) to(nextItem(all, -1, 1));
-		else if (e.key === "End" && at !== null) to(nextItem(all, all.length, -1));
-		else if (e.key === "Escape") at === null ? leave() : shut("name");
-		else if (e.key === "Tab" && at !== null) shut("before");
-		else if (e.key.length === 1 && e.key !== " " && at !== null) {
+		} else if (e.key === "ArrowLeft") {
+			if (at !== null && depth > 0) closeSubFrom(depth - 1, true);
+			else beside(-1);
+		} else if (e.key === "ArrowDown") {
+			if (at === null) show(menu, true);
+			else if (depth < 0) moveInPanel(0, nextBarItem(items(), -1, 1));
+			else moveInPanel(depth, nextBarItem(panelEntries, on, 1));
+		} else if (e.key === "ArrowUp") {
+			if (at === null) {
+				show(menu, false);
+				onFlush(() => focusItemAt(0, nextBarItem(items(), items().length, -1)));
+			} else if (depth < 0) {
+				moveInPanel(0, nextBarItem(items(), items().length, -1));
+			} else {
+				moveInPanel(depth, nextBarItem(panelEntries, on < 0 ? panelEntries.length : on, -1));
+			}
+		} else if (e.key === "Home" && at !== null) {
+			const targetDepth = depth >= 0 ? depth : 0;
+			moveInPanel(targetDepth, nextBarItem(entriesAt(targetDepth), -1, 1));
+		} else if (e.key === "End" && at !== null) {
+			const targetDepth = depth >= 0 ? depth : 0;
+			const targetEntries = entriesAt(targetDepth);
+			moveInPanel(targetDepth, nextBarItem(targetEntries, targetEntries.length, -1));
+		} else if (e.key === "Escape") {
+			if (at === null) leave();
+			else if (depth > 0) closeSubFrom(depth - 1, true);
+			else shut("name");
+		} else if (e.key === "Tab" && at !== null) {
+			shut("before");
+		} else if (e.key.length === 1 && e.key !== " " && at !== null) {
+			const targetDepth = depth >= 0 ? depth : 0;
+			const targetEntries = entriesAt(targetDepth);
 			const found = letterItem(
-				all.map((item) => (item === "separator" ? null : item.label)),
+				targetEntries.map((item) => (item === "separator" ? null : item.label)),
 				e.key,
-				on,
+				depth >= 0 ? on : -1,
 			);
-			if (found >= 0) to(found);
+			if (found >= 0) moveInPanel(targetDepth, found);
 		} else return;
 		e.preventDefault();
 		e.stopPropagation();
 	};
+
+	const renderPanelEntries = (panelEntries: BarMenuEntry[], depth: number) => (
+		<>
+			<For each={panelEntries}>
+				{(item, at) => {
+					if (item === "separator") return <div class="menu-sep" role="separator" data-item />;
+					if (item.kind === "submenu") {
+						const isSubOpen = () => trail()[depth]?.parentIdx === at();
+						return (
+							<button
+								type="button"
+								class={["menu-item menu-sub-trigger", { "sub-open": isSubOpen() }]}
+								role="menuitem"
+								aria-haspopup="menu"
+								aria-expanded={isSubOpen() ? "true" : "false"}
+								data-item
+								tabindex={-1}
+								onFocus={() => setFocusedItem({ depth, index: at() })}
+								onMouseMove={(e) => {
+									if (!pointed) return;
+									if (document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true });
+									scheduleOpenSub(depth, at(), item, e.currentTarget);
+								}}
+								onClick={(e) => {
+									e.stopPropagation();
+									openSubAt(depth, at(), item, e.currentTarget, e.detail === 0);
+								}}
+							>
+								<span class="menu-label">{item.label}</span>
+								<Icon name="chevron-right" class="menu-sub-arrow" />
+							</button>
+						);
+					}
+					return (
+						<button
+							type="button"
+							class="menu-item"
+							role="menuitem"
+							data-item
+							tabindex={-1}
+							// Not the button's own "disabled": the keyboard must be able to land on it to hear why.
+							aria-disabled={item.why ? "true" : undefined}
+							aria-describedby={item.why ? whyId : undefined}
+							title={item.why || item.title || undefined}
+							onFocus={() => setFocusedItem({ depth, index: at() })}
+							// The pointer and the arrow keys move the same mark: there is one entry at hand, not two.
+							onMouseMove={(e) => {
+								if (!pointed) return;
+								if (document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true });
+								scheduleCloseSub(depth);
+							}}
+							onClick={() => pick(item)}
+						>
+							<span class="menu-label">{item.label}</span>
+							<Show when={item.detail}>
+								<span class="menu-detail">{item.detail}</span>
+							</Show>
+							<Show when={item.keys}>
+								<span class="menu-keys">{item.keys}</span>
+							</Show>
+						</button>
+					);
+				}}
+			</For>
+		</>
+	);
 
 	const hasAnyTickets = createMemo(() => docs().some((d) => d.exists && d.group === "tickets" && Boolean(d.ticket)));
 	const focusedTicket = createMemo(() => state.settings.activeTicket?.trim() || "");
@@ -534,43 +991,53 @@ export function MenuBar() {
 							</button>
 							<Show when={open() === index()}>
 								{/* A press on the menu's own ground leaves the keyboard where it is and the menu open. */}
-								<div class="menu-pop" role="menu" aria-label={menu.name} ref={place} onMouseDown={(e) => e.preventDefault()}>
-									<For each={items()}>
-										{(item, at) =>
-											item === "separator" ? (
-												<div class="menu-sep" role="separator" data-item />
-											) : (
-												<button
-													class="menu-item"
-													role="menuitem"
-													data-item
-													tabindex={-1}
-													// Not the button's own "disabled": the keyboard must be able to land on it to hear why.
-													aria-disabled={item.why ? "true" : undefined}
-													aria-describedby={item.why ? whyId : undefined}
-													title={item.why || undefined}
-													onFocus={() => setOnItem(at())}
-													// The pointer and the arrow keys move the same mark: there is one entry at hand, not two.
-													onMouseMove={(e) => pointed && document.activeElement !== e.currentTarget && e.currentTarget.focus({ preventScroll: true })}
-													onClick={() => pick(item)}
-												>
-													<span class="menu-label">{item.label}</span>
-													<Show when={item.keys}>
-														<span class="menu-keys">{item.keys}</span>
-													</Show>
-												</button>
-											)
-										}
-									</For>
-									{/* Why the entry at hand cannot run. Always there, so that what reads the screen aloud hears it change. */}
-									<div class={["menu-why", { shown: Boolean(why()) }]} id={whyId} role="status">
-										{why()}
-									</div>
+								<div
+									class="menu-pop"
+									role="menu"
+									aria-label={menu.name}
+									data-menubar-depth="0"
+									ref={place}
+									onMouseDown={(e) => e.preventDefault()}
+									onMouseEnter={() => clearCloseTimer()}
+									onScroll={() => {
+										if (trail().length > 0) closeSubFrom(0, false);
+									}}
+								>
+									{renderPanelEntries(items(), 0)}
 								</div>
 							</Show>
 						</span>
 					)}
 				</For>
+				<For each={trail()}>
+					{(sub, levelIdx) => {
+						const subDepth = () => levelIdx() + 1;
+						return (
+							<div
+								class="menu-pop menubar-submenu"
+								role="menu"
+								aria-label={sub.entry.label}
+								data-menubar-depth={String(subDepth())}
+								ref={(el) => {
+									const d = subDepth();
+									queueMicrotask(() => placeSub(el, sub, d, true));
+								}}
+								style={{ left: `${sub.rect.right - 4}px`, top: `${sub.rect.top - 5}px` }}
+								onMouseDown={(e) => e.preventDefault()}
+								onMouseEnter={() => clearTimers()}
+								onScroll={() => {
+									if (trail().length > subDepth()) closeSubFrom(subDepth(), false);
+								}}
+							>
+								{renderPanelEntries(sub.entry.children, subDepth())}
+							</div>
+						);
+					}}
+				</For>
+				{/* Screen-reader announcement for disabled menu items (visual hint stays in native tooltip). */}
+				<div class="visually-hidden" id={whyId} role="status">
+					{activeWhy()}
+				</div>
 			</div>
 			<span class="spacer" />
 			<Show when={state.workspace}>

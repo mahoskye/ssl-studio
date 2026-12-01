@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { extractCommentSpans, findCommentDocRefsInLines, matchingProjectDocsForReference, ticketRefsIn } from "../src/shared/editorDocHelpers";
-import { MENU_BAR } from "../src/shared/menuBar";
+import { flattenBarEntries, MENU_BAR } from "../src/shared/menuBar";
 import type { DocFile } from "../src/shared/protocol";
 
 const ROOT = "/ws";
@@ -133,7 +133,7 @@ describe("MENU_BAR command coverage and view architecture guards", () => {
 		const cmdSource = readFileSync(join(import.meta.dir, "../src/view/commands.ts"), "utf8");
 		const registeredIds = new Set([...cmdSource.matchAll(/\{ id: "([a-z0-9-]+)"/g)].map((m) => m[1]!));
 
-		const menuCmdIds = MENU_BAR.flatMap((m) => m.entries).flatMap((e) => (e !== "separator" && "command" in e ? [e.command] : []));
+		const menuCmdIds = MENU_BAR.flatMap((m) => flattenBarEntries(m.entries)).flatMap((e) => ("command" in e ? [e.command] : []));
 		expect(menuCmdIds.filter((id) => !registeredIds.has(id))).toEqual([]);
 
 		// Verify all required Round 5 command ids exist in commands.ts.

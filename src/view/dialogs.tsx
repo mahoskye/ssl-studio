@@ -109,9 +109,9 @@ export function browseWorkspaceFile(options: {
 	});
 }
 
-/** Asks for a line of text. Null when cancelled. */
-export function ask(title: string, value = ""): Promise<string | null> {
-	return queue.ask(title, value);
+/** Asks for a line of text. Null when cancelled. Pass `{ secret: true }` to mask runtime credentials. */
+export function ask(title: string, value = "", options?: { secret?: boolean }): Promise<string | null> {
+	return queue.ask(title, value, options);
 }
 
 /**
@@ -943,7 +943,11 @@ function Dialog(props: { request: Request }) {
 	const inputId = createUniqueId();
 	let input: HTMLInputElement | undefined;
 	const enter = defaultButton(request);
-	const finish = (button: string | null) => queue.finish(request, button ? { button, value: input?.value ?? "" } : null);
+	const finish = (button: string | null) => {
+		const value = input?.value ?? "";
+		if (request.secret && input) input.value = "";
+		queue.finish(request, button ? { button, value } : null);
+	};
 	return (
 		<Modal
 			class="dialog"
@@ -965,7 +969,15 @@ function Dialog(props: { request: Request }) {
 			>
 				<label for={inputId}>
 					<span id={titleId}>{request.title}</span>
-					<input id={inputId} ref={input} value={request.value ?? ""} data-autofocus="select" autocomplete="off" spellcheck="false" />
+					<input
+						id={inputId}
+						type={request.secret ? "password" : "text"}
+						ref={input}
+						value={request.value ?? ""}
+						data-autofocus="select"
+						autocomplete={request.secret ? "new-password" : "off"}
+						spellcheck="false"
+					/>
 				</label>
 			</Show>
 			<div class={["buttons", { list: Boolean(request.details) }]}>

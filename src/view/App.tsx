@@ -19,6 +19,9 @@ import { clampScale } from "./uiScale";
 import { Explorer } from "./panels/Explorer";
 import { History } from "./panels/History";
 import { GitPanel } from "./panels/Git";
+import { DebugPanel } from "./panels/Debug";
+import { DebugConsole, DebugConsoleHeaderActions } from "./panels/DebugConsole";
+import { debug, isDebugActiveReactive } from "./debug/store";
 import { changedCount, useGit } from "./git";
 import { Objects, useSymbols } from "./panels/Objects";
 import { Output, OutputHeaderActions, Problems, ProblemsHeaderActions, scopedCounts } from "./panels/Problems";
@@ -261,6 +264,9 @@ function PanelBody(props: { id: PanelId }) {
 			</Match>
 			<Match when={props.id === "git"}>
 				<GitPanel />
+			</Match>
+			<Match when={props.id === "debug"}>
+				<DebugPanel />
 			</Match>
 			<Match when={props.id === "history"}>
 				<History />
@@ -944,9 +950,18 @@ export function App() {
 			docAuditData().issues.filter((i) => i.level === "note").length +
 			docAuditData().unusedAttachments.length,
 	);
-	const panelBadge = (id: PanelId) => (id === "health" ? badgeText(healthWarnings()) : id === "git" ? badgeText(changedCount()) : "");
-	const panelBadgeTone = (id: PanelId): "warn" | "accent" => (id === "git" ? "accent" : "warn");
+	const panelBadge = (id: PanelId) =>
+		id === "health" ? badgeText(healthWarnings())
+		: id === "git" ? badgeText(changedCount())
+		: id === "debug" ? badgeText(debug.breakpoints.filter((b) => b.enabled).length)
+		: "";
+	const panelBadgeTone = (id: PanelId): "warn" | "accent" => (id === "git" || id === "debug" ? "accent" : "warn");
 	const panelBadgeNote = (id: PanelId) => {
+		if (id === "debug") {
+			const n = debug.breakpoints.filter((b) => b.enabled).length;
+			if (isDebugActiveReactive()) return `Debug session ${debug.session.phase}`;
+			return n ? `${n} active ${n === 1 ? "breakpoint" : "breakpoints"}` : undefined;
+		}
 		if (id === "git") {
 			const n = changedCount();
 			return n ? `${n} pending ${n === 1 ? "change" : "changes"}` : undefined;
@@ -1189,6 +1204,18 @@ export function App() {
 									<span class="count">{terminalCount()}</span>
 								</Show>
 							</button>
+							<button
+								role="tab"
+								aria-selected={state.bottomView === "debug" ? "true" : "false"}
+								class={{ active: state.bottomView === "debug" }}
+								title="Debug Console, Data Source Result Grid, SQL Trace and DB Diff"
+								onClick={() => setState((s) => { s.bottomView = "debug"; })}
+							>
+								Debug Console
+								<Show when={debug.result && debug.result.rowCount > 0}>
+									<span class="count">{debug.result!.rowCount}</span>
+								</Show>
+							</button>
 							<span class="spacer" />
 							<div class="bottom-tab-acts">
 								<Show when={state.bottomView === "problems"}>
@@ -1199,6 +1226,9 @@ export function App() {
 								</Show>
 								<Show when={state.bottomView === "terminal"}>
 									<TerminalHeaderActions />
+								</Show>
+								<Show when={state.bottomView === "debug"}>
+									<DebugConsoleHeaderActions />
 								</Show>
 								<button
 									class="bottom-action"
@@ -1226,6 +1256,9 @@ export function App() {
 										</Match>
 										<Match when={state.bottomView === "terminal"}>
 											<Terminal />
+										</Match>
+										<Match when={state.bottomView === "debug"}>
+											<DebugConsole />
 										</Match>
 									</Switch>
 								</RegionBoundary>

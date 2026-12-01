@@ -107,10 +107,11 @@ const lines = (s: Sym) => s.range.endLineNumber - s.range.startLineNumber + 1;
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
 const [symbols, setSymbols] = createSignal<Sym[]>([]);
+const [symbolsReadyPath, setSymbolsReadyPath] = createSignal<string | null>(null);
 const [mdSections, setMdSections] = createSignal<MarkdownSection[]>([]);
 const [csvColumns, setCsvColumns] = createSignal<CsvColumnSummary[]>([]);
 const [planStages, setPlanStages] = createSignal<PlanOutlineStage[]>([]);
-export { symbols, mdSections, csvColumns, planStages };
+export { symbols, symbolsReadyPath, mdSections, csvColumns, planStages };
 
 /** Where the list for the current file stands, so the panel can say which. */
 const [reading, setReading] = createSignal<"idle" | "reading" | "read" | "failed">("idle");
@@ -135,8 +136,10 @@ export function useSymbols() {
 		() => deps(),
 		([path]) => {
 			clearTimeout(timer);
-			const doc = activeDoc();
+			const canonPath = path ? canonical(path) : null;
+			const doc = canonPath ? documents.get(canonPath) : undefined;
 			setSymbols([]);
+			setSymbolsReadyPath(null);
 			setMdSections([]);
 			setCsvColumns([]);
 			setPlanStages([]);
@@ -146,6 +149,7 @@ export function useSymbols() {
 			if (isPlanPath(path)) {
 				const readPlan = () => {
 					setPlanStages(planStageOutline(doc.model.getValue()));
+					setSymbolsReadyPath(canonPath);
 					setReading("read");
 				};
 				readPlan();
@@ -164,6 +168,7 @@ export function useSymbols() {
 					const val = doc.model.getValue();
 					setMdSections(markdownSectionTree(val));
 					setSymbols(outline("markdown", val).map((item) => asSymbol(item, doc.model)));
+					setSymbolsReadyPath(canonPath);
 					setReading("read");
 				};
 				readMd();
@@ -182,6 +187,7 @@ export function useSymbols() {
 					const val = doc.model.getValue();
 					setCsvColumns(csvColumnOutline(val));
 					setSymbols(outline("csv", val).map((item) => asSymbol(item, doc.model)));
+					setSymbolsReadyPath(canonPath);
 					setReading("read");
 				};
 				readCsv();
@@ -197,7 +203,11 @@ export function useSymbols() {
 
 			// A document that is not SSL is outlined here, from its own text: nothing is asked of the language server.
 			if (hasOutline(doc.model.getLanguageId())) {
-				const read = () => (setSymbols(outline(doc.model.getLanguageId(), doc.model.getValue()).map((item) => asSymbol(item, doc.model))), setReading("read"));
+				const read = () => (
+					setSymbols(outline(doc.model.getLanguageId(), doc.model.getValue()).map((item) => asSymbol(item, doc.model))),
+					setSymbolsReadyPath(canonPath),
+					setReading("read")
+				);
 				read();
 				const sub = doc.model.onDidChangeContent(() => {
 					clearTimeout(timer);
@@ -208,7 +218,10 @@ export function useSymbols() {
 					sub.dispose();
 				};
 			}
-			if (doc.model.getLanguageId() !== "ssl") return;
+			if (doc.model.getLanguageId() !== "ssl") {
+				setSymbolsReadyPath(canonPath);
+				return;
+			}
 			let current = true;
 			let reqSeq = 0;
 			const load = () => {
@@ -217,11 +230,13 @@ export function useSymbols() {
 					(list) => {
 						if (!current || seq !== reqSeq) return;
 						setSymbols(list);
+						setSymbolsReadyPath(canonPath);
 						setReading("read");
 					},
 					(e) => {
 						if (!current || seq !== reqSeq) return;
 						setSymbols([]);
+						setSymbolsReadyPath(null);
 						setFailure(String(e?.message ?? e));
 						setReading("failed");
 					},
