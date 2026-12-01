@@ -60,6 +60,12 @@ function runGit(cwd: string, args: string[]) {
 	}
 }
 
+function initTestRepo(cwd: string) {
+	runGit(cwd, ["init"]);
+	runGit(cwd, ["config", "user.name", "Test Dev"]);
+	runGit(cwd, ["config", "user.email", "test@example.com"]);
+}
+
 afterEach(() => {
 	while (tempDirs.length) {
 		const dir = tempDirs.pop()!;
@@ -370,12 +376,12 @@ describe("ADR 0056: Multi-repo Git routing & shared-repo read-only locks", () =>
 		const repo2 = join(base, "repo2");
 		mkdirSync(repo1);
 		mkdirSync(repo2);
-		runGit(repo1, ["init"]);
+		initTestRepo(repo1);
 		writeFileSync(join(repo1, "a.ssl"), "v1\n");
 		runGit(repo1, ["add", "."]);
 		runGit(repo1, ["commit", "-m", "init repo1"]);
 
-		runGit(repo2, ["init"]);
+		initTestRepo(repo2);
 		writeFileSync(join(repo2, "b.ssl"), "v1\n");
 		runGit(repo2, ["add", "."]);
 		runGit(repo2, ["commit", "-m", "init repo2"]);
@@ -417,7 +423,7 @@ describe("ADR 0056: Multi-repo Git routing & shared-repo read-only locks", () =>
 			const subB = join(mono, "subB");
 			mkdirSync(subA, { recursive: true });
 			mkdirSync(subB, { recursive: true });
-			runGit(mono, ["init"]);
+			initTestRepo(mono);
 			writeFileSync(join(subA, "x.ssl"), "1\n");
 			writeFileSync(join(subB, "y.ssl"), "1\n");
 			runGit(mono, ["add", "."]);
