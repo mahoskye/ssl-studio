@@ -42,9 +42,29 @@ jobs:
 
       - name: Electrobun runtime and Hutch
         run: |
-          npx --yes electrobun@2.0.5 prepare
-          hutch_bin="$(find "$HOME/.hutch/npm/electrobun/2.0.5" -type f \( -name hutch -o -name hutch.exe \) -path '*/bin/*' | head -1)"
-          test -n "$hutch_bin" || { echo "::error::Hutch binary not found under $HOME/.hutch/npm/electrobun/2.0.5"; exit 1; }
+          # Retry transient Hutch artifact-index hiccups (e.g. HTTP 618), and on Windows Git Bash scope
+          # System32 ahead of /usr/bin during `prepare` so any PowerShell fallback uses Windows bsdtar
+          # instead of GNU tar (which misreads C:\ as a remote host) while keeping GNU `find` below.
+          prep_path="$PATH"
+          if [ -d "/c/Windows/System32" ]; then
+            prep_path="/c/Windows/System32:$PATH"
+          fi
+          for attempt in 1 2 3; do
+            if PATH="$prep_path" npx --yes electrobun@2.0.5 prepare; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::electrobun@2.0.5 prepare failed after 3 attempts"
+              exit 1
+            fi
+            echo "electrobun prepare attempt $attempt failed; retrying in 5s..."
+            sleep 5
+          done
+          hutch_bin="$(find "$HOME/.hutch/npm/electrobun/2.0.5" -type f \( -name hutch -o -name hutch.exe \) -path '*/bin/*' 2>/dev/null | head -1)"
+          if [ -z "$hutch_bin" ]; then
+            hutch_bin="$(find "$HOME/.hutch" -maxdepth 3 -type f \( -name hutch -o -name hutch.exe \) -path '*/bin/*' 2>/dev/null | head -1)"
+          fi
+          test -n "$hutch_bin" || { echo "::error::Hutch binary not found under $HOME/.hutch"; exit 1; }
           echo "$(dirname "$hutch_bin")" >> "$GITHUB_PATH"
 
       - name: Packages
