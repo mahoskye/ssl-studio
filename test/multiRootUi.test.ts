@@ -279,6 +279,8 @@ describe("Multi-root workspaces — shared helpers, tabs, Explorer menus, File m
 			expect(contrast(s.strongFg, mixSrgb(s.warning, 16, s.statusBg)), `${name} .status-readonly-pill`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.strongFg, mixSrgb(s.warning, 12, s.sideBg)), `${name} .panel-ro-banner`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.strongFg, s.selected), `${name} .git-repo-hdr.active`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mixSrgb(s.strongFg, 5, s.sideBg)), `${name} .git-repo-hdr.focused`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mixSrgb(s.strongFg, 3, s.sideBg)), `${name} .git-repo-section-head`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.strongFg, mixSrgb(s.accent, 16, s.panelBg)), `${name} .file-browser-root-pill.active / .welcome-recent-badge`).toBeGreaterThanOrEqual(TEXT);
 		}
 	});
@@ -296,6 +298,11 @@ describe("Multi-root workspaces — shared helpers, tabs, Explorer menus, File m
 		expect(repoRead("src/view/editor/Review.tsx")).toContain("isPathReadOnly(targetFullPath)");
 		expect(repoRead("src/view/panels/Explorer.tsx")).toContain("WorkspaceRootRow");
 		expect(repoRead("src/view/panels/Git.tsx")).toContain("git-repos-list");
+		expect(repoRead("src/view/panels/Git.tsx")).toContain("RepoChangesSection");
+		expect(repoRead("src/view/panels/Git.tsx")).toContain("Source Control Repositories");
+		expect(repoRead("src/view/panels/Git.tsx")).toContain("git-repo-section-head");
+		expect(repoRead("src/view/commands.ts")).toContain("export async function gitSwitchBranchForRepo(");
+		expect(repoRead("src/view/commands.ts")).toContain("export async function gitStashForRepo(");
 		expect(repoRead("src/view/panels/Search.tsx")).toContain("skippedReadOnly");
 		expect(repoRead("src/view/panels/History.tsx")).toContain("isReadOnlyFile");
 		expect(repoRead("src/view/Settings.tsx")).toContain("settings-folder-select");

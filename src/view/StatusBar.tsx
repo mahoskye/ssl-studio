@@ -25,7 +25,7 @@ import { languageName } from "./editor/languages";
 import { monaco } from "./editor/monaco";
 import { review } from "./editor/Review";
 import { measureKept } from "./editor/textmate";
-import { branchText, changedCount, gitStatus } from "./git";
+import { branchText, changedCount, gitRepos, gitStatus, repoForPath } from "./git";
 import { lspAnswering } from "./lsp/session";
 import { counts, scopedCounts } from "./panels/Problems";
 import { formatScopedProblemsTooltip } from "./panels/problemsModel";
@@ -359,21 +359,28 @@ export function StatusBar() {
 				<span class={`status-dot ${agentInfo().tone}`} aria-hidden="true" />
 				<span>{agentInfo().label}</span>
 			</button>
-			<Show when={gitStatus()}>
-				<button
-					class="item git-item"
-					title={`On the branch ${branchText()}${changedCount() ? `; ${changedCount()} ${changedCount() === 1 ? "file has" : "files have"} changed since the last commit` : "; nothing has changed since the last commit"}. Show Source control.`}
-					aria-label={`Branch ${gitStatus()!.branch || "none"}${gitStatus()!.ahead ? `, ${gitStatus()!.ahead} ahead` : ""}${gitStatus()!.behind ? `, ${gitStatus()!.behind} behind` : ""}, ${changedCount()} changed ${changedCount() === 1 ? "file" : "files"}. Show Source control.`}
-					onClick={() => showPanel("git")}
-				>
-					<span class="codicon-glyph" aria-hidden="true">
-						{"\uec6f"}
-					</span>
-					{branchText()}
-					<Show when={changedCount()}>
-						<span class="git-count">{changedCount()}</span>
-					</Show>
-				</button>
+			<Show when={branchText()}>
+				{(() => {
+					const activeRepo = () => repoForPath(activePath()) ?? gitRepos()?.find((r) => r.status) ?? null;
+					const activeSt = () => activeRepo()?.status ?? gitStatus();
+					const repoPrefix = () => ((gitRepos()?.length ?? 0) > 1 && activeRepo()?.name ? `${activeRepo()!.name}: ` : "");
+					return (
+						<button
+							class="item git-item"
+							title={`${repoPrefix()}On the branch ${branchText()}${changedCount() ? `; ${changedCount()} ${changedCount() === 1 ? "file has" : "files have"} changed since the last commit` : "; nothing has changed since the last commit"}. Show Source control.`}
+							aria-label={`${repoPrefix()}Branch ${activeSt()?.branch || "none"}${activeSt()?.ahead ? `, ${activeSt()!.ahead} ahead` : ""}${activeSt()?.behind ? `, ${activeSt()!.behind} behind` : ""}, ${changedCount()} changed ${changedCount() === 1 ? "file" : "files"}. Show Source control.`}
+							onClick={() => showPanel("git")}
+						>
+							<span class="codicon-glyph" aria-hidden="true">
+								{"\uec6f"}
+							</span>
+							{branchText()}
+							<Show when={changedCount()}>
+								<span class="git-count">{changedCount()}</span>
+							</Show>
+						</button>
+					);
+				})()}
 			</Show>
 			<button
 				class="item"

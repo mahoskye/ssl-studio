@@ -2095,13 +2095,80 @@ async function gitBlameLineCommand() {
 	}
 }
 
-async function gitSwitchBranchCommand() {
-	if (!state.workspace) return notify("Open a folder first.");
-	const info = await backend.gitBranches().catch(() => null);
+async function resolveGitCommandRepo(
+	actionLabel: string,
+	explicitRepoRoot?: string,
+	allowReadOnly = false,
+): Promise<{ root?: string; name?: string } | null> {
+	if (!state.workspace) {
+		notify("Open a folder first.");
+		return null;
+	}
+	const { gitRepos, repoForPath } = await import("./git");
+	const { branchLabel } = await import("../shared/gitStatus");
+	const allRepos = gitRepos() ?? [];
+	const withGit = allRepos.filter((r) => r.status !== null);
+
+	if (explicitRepoRoot) {
+		const hit = allRepos.find((r) => canonical(r.root) === canonical(explicitRepoRoot));
+		if (!allowReadOnly && (hit?.readOnly || isPathReadOnly(explicitRepoRoot))) {
+			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
+			return null;
+		}
+		return { root: explicitRepoRoot, name: hit?.name };
+	}
+
+	if (withGit.length > 1) {
+		const active = repoForPath(activePath());
+		const ordered = [...withGit].sort((a, b) => {
+			if (active && canonical(a.root) === canonical(active.root)) return -1;
+			if (active && canonical(b.root) === canonical(active.root)) return 1;
+			return 0;
+		});
+		const chosen = await quickPick<string>({
+			title: `Select repository — ${actionLabel}`,
+			placeholder: "Choose a Git repository…",
+			items: ordered.map((r) => ({
+				label: r.name,
+				value: r.root,
+				icon: r.readOnly ? "lock" : "repo",
+				description: r.status ? branchLabel(r.status) : undefined,
+				detail: r.readOnly ? "Read-only folder" : r.root,
+			})),
+		});
+		if (!chosen) return null;
+		const hit = ordered.find((r) => canonical(r.root) === canonical(chosen));
+		if (!allowReadOnly && (hit?.readOnly || isPathReadOnly(chosen))) {
+			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
+			return null;
+		}
+		return { root: chosen, name: hit?.name };
+	}
+
+	const sole = withGit[0];
+	if (sole) {
+		if (!allowReadOnly && (sole.readOnly || isPathReadOnly(sole.root))) {
+			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
+			return null;
+		}
+		return { root: sole.root, name: sole.name };
+	}
+	if (!allowReadOnly && isPathReadOnly(state.workspace.root)) {
+		notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
+		return null;
+	}
+	return {};
+}
+
+export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
+	const target = await resolveGitCommandRepo("Switch Branch", explicitRepoRoot, false);
+	if (!target) return;
+	const info = await backend.gitBranches(target.root).catch(() => null);
 	if (!info) return notify("This folder is not in a Git repository.");
 	if (!info.branches.length) return notify("No local Git branches were found.");
+	const prefix = target.name ? `${target.name} — ` : "";
 	const picked = await quickPick<string>({
-		title: `Switch Git branch (current: ${info.current || "detached"})`,
+		title: `${prefix}Switch Git branch (current: ${info.current || "detached"})`,
 		placeholder: "Filter local branches…",
 		items: info.branches.map((b) => ({
 			label: b.name,
@@ -2114,41 +2181,52 @@ async function gitSwitchBranchCommand() {
 	});
 	if (!picked) return;
 	if (picked === info.current) return notify(`Already on branch ${picked}.`);
-	const res = await backend.gitCheckout(picked).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+	const res = await backend.gitCheckout(picked, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 	const { refreshGit } = await import("./git");
 	await refreshGit();
 	setState((s) => { s.treeVersion += 1; });
 	notify(res.message || (res.ok ? `Switched to branch ${picked}.` : `Could not switch to branch ${picked}.`), res.ok ? "info" : "error");
 }
 
-async function gitStashCommand() {
-	if (!state.workspace) return notify("Open a folder first.");
-	const listed = await backend.gitStash("list").catch(() => null);
+async function gitSwitchBranchCommand() {
+	await gitSwitchBranchForRepo();
+}
+
+export async function gitStashForRepo(explicitRepoRoot?: string) {
+	const target = await resolveGitCommandRepo("Git Stash", explicitRepoRoot, true);
+	if (!target) return;
+	const targetReadOnly = Boolean(target.root && isPathReadOnly(target.root));
+	const listed = await backend.gitStash("list", undefined, target.root).catch(() => null);
 	if (!listed || !listed.ok) {
 		return notify(listed?.message || "This folder is not in a Git repository.", "error");
 	}
 	const entries = listed.entries ?? [];
+	const prefix = target.name ? `${target.name} — ` : "";
 	const action = await quickPick<"push" | "pop" | "list">({
-		title: "Git stash",
+		title: `${prefix}Git stash`,
 		placeholder: "Choose a stash action…",
 		items: [
-			{
-				label: "Stash working changes (push)…",
-				value: "push",
-				detail: "Save uncommitted changes with an optional message",
-				icon: "layers",
-			},
-			{
-				label: "Pop latest stash",
-				value: "pop",
-				detail: entries[0] ? `${entries[0].ref}: ${entries[0].message}` : "Apply and remove the latest stash entry",
-				icon: "discard",
-			},
+			...(!targetReadOnly
+				? [
+						{
+							label: "Stash working changes (push)…",
+							value: "push" as const,
+							detail: "Save uncommitted changes with an optional message",
+							icon: "layers" as const,
+						},
+						{
+							label: "Pop latest stash",
+							value: "pop" as const,
+							detail: entries[0] ? `${entries[0].ref}: ${entries[0].message}` : "Apply and remove the latest stash entry",
+							icon: "discard" as const,
+						},
+					]
+				: []),
 			{
 				label: `List stashes (${entries.length})`,
-				value: "list",
+				value: "list" as const,
 				detail: entries.length ? "Inspect saved local stash entries" : "No stashes saved",
-				icon: "list-flat",
+				icon: "list-flat" as const,
 			},
 		],
 	});
@@ -2158,14 +2236,14 @@ async function gitStashCommand() {
 		const defaultMsg = ticketAtHand() ? `${ticketAtHand()}: WIP` : "";
 		const msg = await ask("Stash message (optional)", defaultMsg);
 		if (msg === null) return;
-		const res = await backend.gitStash("push", msg.trim() || undefined).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+		const res = await backend.gitStash("push", msg.trim() || undefined, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 		await refreshGit();
 		setState((s) => { s.treeVersion += 1; });
 		notify(res.message || (res.ok ? "Stashed working changes." : "Could not stash changes."), res.ok ? "info" : "error");
 		return;
 	}
 	if (action === "pop") {
-		const res = await backend.gitStash("pop").catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+		const res = await backend.gitStash("pop", undefined, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 		await refreshGit();
 		setState((s) => { s.treeVersion += 1; });
 		notify(res.message || (res.ok ? "Popped latest stash." : "Could not pop stash."), res.ok ? "info" : "error");
@@ -2176,7 +2254,7 @@ async function gitStashCommand() {
 		return;
 	}
 	await quickPick<string>({
-		title: `Local Git stashes (${entries.length})`,
+		title: `${prefix}Local Git stashes (${entries.length})`,
 		placeholder: "Filter stashes…",
 		items: entries.map((e) => ({
 			label: e.ref,
@@ -2185,6 +2263,10 @@ async function gitStashCommand() {
 			icon: "layers",
 		})),
 	});
+}
+
+async function gitStashCommand() {
+	await gitStashForRepo();
 }
 
 /**
