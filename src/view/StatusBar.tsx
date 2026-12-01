@@ -18,6 +18,7 @@ import {
 import { countHistoryEntries, type SizeReport } from "../shared/houseStyle";
 import { encodingName, eolName } from "../shared/fileKind";
 import { agent } from "./agent/store";
+import { debug, isDebugActiveReactive } from "./debug/store";
 import { useDocAudit } from "./docAudit";
 import { pickLanguageMode } from "./editor/languagePicker";
 import { languageName } from "./editor/languages";
@@ -384,6 +385,30 @@ export function StatusBar() {
 					<Icon name="error" /> {counts().errors} <Icon name="warning" /> {counts().warnings}
 				</span>
 			</button>
+			<Show when={isDebugActiveReactive() || debug.session.phase === "failed"}>
+				<button
+					class={[
+						"item",
+						"status-service",
+						"debug-status-item",
+						{
+							warn: debug.session.phase === "paused" || debug.session.phase === "replaying",
+							err: debug.session.phase === "failed",
+						},
+					]}
+					title={`Debugger: ${debug.session.phase}${debug.session.backend ? ` (${debug.session.backend})` : ""}${debug.session.stoppedText ? ` — ${debug.session.stoppedText}` : ""}. Show Run and Debug.`}
+					aria-label={`Debugger ${debug.session.phase}. Show Run and Debug.`}
+					onClick={() => showPanel("debug")}
+				>
+					<span
+						class={`status-dot ${debug.session.phase === "failed" ? "error" : debug.session.phase === "paused" || debug.session.phase === "replaying" ? "warn" : "ok"}`}
+						aria-hidden="true"
+					/>
+					<span>
+						Debug: {debug.session.phase === "replaying" ? `Replay ${(debug.session.replayIndex ?? 0) + 1}/${debug.session.replayCount ?? 0}` : debug.session.phase}
+					</span>
+				</button>
+			</Show>
 			<span class="spacer" />
 			<Show when={sizeWarning()}>
 				{(w) => {

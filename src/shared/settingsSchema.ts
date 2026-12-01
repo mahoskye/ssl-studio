@@ -7,7 +7,7 @@ import { RULER_MARGIN } from "./houseStyle";
 import { DEFAULT_MATERIAL } from "./oklchTheme";
 import { DEFAULT_SETTINGS, type Settings, type SettingsScope } from "./protocol";
 
-export type SettingsCategoryId = "appearance" | "editor" | "markdown" | "ssl" | "agent" | "storage" | "keyboard";
+export type SettingsCategoryId = "appearance" | "editor" | "markdown" | "ssl" | "debug" | "agent" | "storage" | "keyboard";
 
 export type SettingsCategoryInfo = {
 	id: SettingsCategoryId;
@@ -20,6 +20,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategoryInfo[] = [
 	{ id: "editor", label: "Editor", description: "Formatting, SQL dialect, minimap, wrapping, rulers, and CSV tables" },
 	{ id: "markdown", label: "Markdown & Docs", description: "Live Preview, reading highlight, attachments, and templates" },
 	{ id: "ssl", label: "SSL & Language Server", description: "starlims-lsp binary path and style profile" },
+	{ id: "debug", label: "Debugger & Runner", description: "STARLIMS Dev bridge URL, auth mode, offline DAP adapter, and default backend" },
 	{ id: "agent", label: "Agent & AI", description: "Default model, local models, opencode server, skills, and MCP" },
 	{ id: "storage", label: "History & Limits", description: "House-style script limits and SQLite local history storage" },
 	{ id: "keyboard", label: "Keyboard Shortcuts", description: "Global shell, code editor, and Markdown keybindings" },
@@ -32,6 +33,11 @@ export const USER_ONLY_SETTING_KEYS: ReadonlySet<keyof Settings> = new Set<keyof
 	"agentServerConfig",
 	"agentOwnModels",
 	"agentModel",
+	"debugServerUrl",
+	"debugServerAuthMode",
+	"debugAdapterCommand",
+	"debugAdapterArgs",
+	"debugDefaultBackend",
 	"keys",
 	"editorKeys",
 	"markdownKeys",
@@ -55,7 +61,7 @@ export const SETTINGS_SCHEMA: readonly SettingMeta[] = [
 	{ key: "uiFont", category: "appearance", label: "Interface font", description: "Chrome, tabs and panels; empty uses the system sans-serif", scope: "any", keywords: ["font", "family", "sans"] },
 	{ key: "codeFont", category: "appearance", label: "Code font", description: "Editor, Blocks, Tables and Output; empty uses the system monospace", scope: "any", keywords: ["font", "monospace", "family"] },
 	{ key: "readFont", category: "appearance", label: "Reading font", description: "Optional face for rendered Markdown Read view; empty matches the interface font", scope: "any", keywords: ["font", "serif", "markdown"] },
-	{ key: "menuBar", category: "appearance", label: "Menu bar", description: "File, Edit, Selection, View, Go and Help across the top of the window", scope: "any", keywords: ["chrome", "top", "bar"] },
+	{ key: "menuBar", category: "appearance", label: "Menu bar", description: "File, Edit, Selection, View, Go, Run and Help across the top of the window", scope: "any", keywords: ["chrome", "top", "bar"] },
 
 	// Editor
 	{ key: "formatOnSave", category: "editor", label: "Format changed lines on save", description: "Only the lines changed since the last save", scope: "any", keywords: ["format", "save", "prettier"] },
@@ -78,6 +84,13 @@ export const SETTINGS_SCHEMA: readonly SettingMeta[] = [
 	// SSL & Language Server
 	{ key: "lspPath", category: "ssl", label: "Language server program", description: "Leave empty to have it found automatically", scope: "user", keywords: ["starlims-lsp", "binary", "path", "executable"], userOnlyReason: "Executable paths can only be configured in User settings." },
 	{ key: "stylePreset", category: "ssl", label: "Style profile preset", description: "Base ruleset for SSL formatting and diagnostics: House style or language server defaults", scope: "any", keywords: ["ssl", "house", "server", "formatter", "lint"] },
+
+	// Debugger & Runner (ADR 0055)
+	{ key: "debugDefaultBackend", category: "debug", label: "Default debug backend", description: "Preferred execution target: STARLIMS Dev bridge (primary), local SQL fixture runner, or offline DAP adapter", scope: "user", keywords: ["debug", "runner", "starlims", "sql", "dap", "backend"], userOnlyReason: "Debug execution targets can only be configured in User settings." },
+	{ key: "debugServerUrl", category: "debug", label: "STARLIMS Dev bridge URL", description: "Non-production https://... or loopback http://127.0.0.1:... URL for live STARLIMS script and data source execution", scope: "user", keywords: ["debug", "starlims", "bridge", "server", "url", "dev"], userOnlyReason: "Remote server URLs can only be configured in User settings." },
+	{ key: "debugServerAuthMode", category: "debug", label: "STARLIMS bridge auth mode", description: "Authentication header sent to the STARLIMS Dev bridge (none for local proxy, bearer, basic, or header token)", scope: "user", keywords: ["debug", "auth", "token", "bearer", "basic", "starlims"], userOnlyReason: "Authentication modes can only be configured in User settings." },
+	{ key: "debugAdapterCommand", category: "debug", label: "Offline DAP adapter command", description: "Optional clean-room external DAP binary path for offline SSL script stepping when STARLIMS Dev is unreachable", scope: "user", keywords: ["debug", "dap", "adapter", "offline", "binary", "executable"], userOnlyReason: "Executable paths can only be configured in User settings." },
+	{ key: "debugAdapterArgs", category: "debug", label: "Offline DAP adapter arguments", description: "Optional command-line arguments passed to the external DAP adapter executable", scope: "user", keywords: ["debug", "dap", "args", "arguments", "offline"], userOnlyReason: "Executable arguments can only be configured in User settings." },
 
 	// Agent & AI
 	{ key: "agentModel", category: "agent", label: "Default agent model", description: "Model reference (providerID/modelID) used for new Agent sessions; local models need no cost confirmation", scope: "user", keywords: ["ai", "llm", "ollama", "opencode", "model"], userOnlyReason: "Billing and default model trust can only be configured in User settings." },
@@ -149,7 +162,12 @@ export function defaultValueForSetting(key: keyof Settings): unknown {
 		case "agentServerUrl":
 		case "agentServerConfig":
 		case "activeTicket":
+		case "debugServerUrl":
+		case "debugAdapterCommand":
+		case "debugDefaultBackend":
 			return "";
+		case "debugServerAuthMode":
+			return "none";
 		case "uiScale":
 			return 1;
 		case "menuBar":
@@ -169,6 +187,7 @@ export function defaultValueForSetting(key: keyof Settings): unknown {
 		case "csvTable":
 			return DEFAULT_CSV_TABLE_CONFIG;
 		case "agentOwnModels":
+		case "debugAdapterArgs":
 			return [];
 		default:
 			return DEFAULT_SETTINGS[key];

@@ -68,6 +68,8 @@ import { bindable, conflict, displayKey, isModifierKey, keyNamesForPlatform, key
 import { Modal } from "./modal";
 import { matchWords } from "./quickRank";
 import { AgentSettingsSection } from "./settings/AgentSettingsSection";
+import { DebugSettingsSection } from "./settings/DebugSettingsSection";
+import { clearSessionAuthSecret } from "./debug/store";
 import { SettingsJsonEditor } from "./settings/SettingsJsonEditor";
 import { StorageLimitsSection } from "./settings/StorageLimitsSection";
 import { loadSettings, notify, refreshInfo, restartLsp, saveSetting, setState, state, syncLivePreviewMode } from "./state";
@@ -471,7 +473,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 				handleCaptureKey(e);
 			};
 			window.addEventListener("keydown", listener, true);
-			onCleanup(() => window.removeEventListener("keydown", listener, true));
+			return () => window.removeEventListener("keydown", listener, true);
 		},
 	);
 
@@ -908,12 +910,17 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 						onSaved={async (savedScope, prevEffectiveModel) => {
 							const prevLsp = layers().user.lspPath;
 							const prevUserModel = layers().user.agentModel;
+							const prevDebugUrl = layers().user.debugServerUrl;
+							const prevDebugAuth = layers().user.debugServerAuthMode;
 							await refreshLayers();
 							if (savedScope === "user") {
 								const nextUserModel = layers().user.agentModel;
 								const nextEffectiveModel = snapshot(state).settings.agentModel;
 								if (nextUserModel !== prevUserModel || nextEffectiveModel !== prevEffectiveModel) {
 									resetChatSession();
+								}
+								if (layers().user.debugServerUrl !== prevDebugUrl || layers().user.debugServerAuthMode !== prevDebugAuth) {
+									clearSessionAuthSecret();
 								}
 								if (layers().user.lspPath !== prevLsp) await restartLsp();
 								else await refreshInfo();
@@ -1416,6 +1423,19 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 							</section>
 						</Show>
 
+						<Show when={showCat("debug")}>
+							<section class="settings-group" aria-label="Debugger & Runner">
+								<h3>Debugger &amp; Runner</h3>
+								<DebugSettingsSection
+									scope={activeScope()}
+									layers={layers()}
+									visibleKeys={visibleSchemaKeys()}
+									onSaveUser={saveUserOnly}
+									onSwitchToUser={() => setActiveScope("user")}
+								/>
+							</section>
+						</Show>
+
 						<Show when={showCat("agent")}>
 							<section class="settings-group" aria-label="Agent & AI">
 								<h3>Agent &amp; AI</h3>
@@ -1567,6 +1587,10 @@ export function SettingsDialog() {
 			setSettingsQuery("");
 			setJsonMode(false);
 			setActiveCategory("keyboard");
+		} else if (trimmed.toLowerCase() === "debug") {
+			setSettingsQuery("");
+			setJsonMode(false);
+			setActiveCategory("debug");
 		} else {
 			setSettingsQuery(raw);
 			setJsonMode(false);

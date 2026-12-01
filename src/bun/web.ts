@@ -441,8 +441,11 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 				sockets.delete(ws);
 				lspRoutes.forget(ws);
 				forgetOwner(ws);
-				// Give a reloading browser tab a fresh LSP process so its new `initialize` handshake succeeds.
-				if (sockets.size === 0) void backend.api.lspRestart().catch(() => {});
+				// Give a reloading browser tab a fresh LSP process and stop any orphaned debug adapter subprocess.
+				if (sockets.size === 0) {
+					void backend.api.debugStop().catch(() => {});
+					void backend.api.lspRestart().catch(() => {});
+				}
 			},
 			async message(ws, message) {
 				let raw: unknown;

@@ -58,6 +58,7 @@ export const PANELS: { id: PanelId; icon: string; title: string; home: Side; whe
 	{ id: "reference", icon: "\ueaa4", title: "Reference: built-in functions, classes and keywords", home: "left" },
 	{ id: "search", icon: "\uea6d", title: "Search", home: "left" },
 	{ id: "git", icon: "\uea68", title: "Source control: what has changed, and the next commit", home: "left" },
+	{ id: "debug", icon: "\ueb91", title: "Run and Debug: scripts, data sources, breakpoints and variables", home: "left" },
 	{ id: "history", icon: "\uea82", title: "History: local snapshots and Git commits", home: "left" },
 	{ id: "agent", icon: "\uec10", title: "Agent", home: "right" },
 	{ id: "health", icon: "\ueb31", title: "Health: the open script against the house style", home: "left" },
@@ -162,7 +163,7 @@ export function focusPanel(id: PanelId) {
 	const host = document.querySelector<HTMLElement>(`[data-panel="${id}"]`) ?? document.querySelector<HTMLElement>(sideOf(id) === "left" ? ".sidebar" : ".rightbar");
 	const list = host?.querySelector<HTMLElement>("[data-rows]");
 	const target =
-		host?.querySelector<HTMLElement>("[data-autofocus]") ??
+		host?.querySelector<HTMLElement>("[data-autofocus]:not(:disabled)") ??
 		list?.querySelector<HTMLElement>('[data-row][tabindex="0"]') ??
 		list?.querySelector<HTMLElement>("[data-row]") ??
 		list ??

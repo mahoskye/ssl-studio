@@ -31,9 +31,10 @@ import { insertTemplate } from "./panels/Palette";
 import { TEMPLATES } from "../shared/houseStyle";
 import { askAbout, attachFileToAgent } from "./agent/Agent";
 import { startTidy } from "./agent/tidy";
+import { isDebugSessionActive, isDebugSteppingActive } from "./debug/store";
 import { baseName, dirName, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
 import { defaultLayout, type DocFile, type Settings } from "../shared/protocol";
-import { EDITOR_CHORD_WAIT, menuForLetter, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
+import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
 import { resolveMarkdownMode, resolvePlanMode, resolveTableTextMode } from "../shared/viewModes";
 import { installRecentTabs, stepRecent } from "./recentTabs";
 import { goAlong } from "./navigation";
@@ -83,6 +84,7 @@ import {
 	activePath,
 	applyText,
 	canonical,
+	clearRecentHistory,
 	closeAllTabs,
 	closeOtherTabs,
 	closeTab,
@@ -92,6 +94,7 @@ import {
 	newUntitled,
 	focusEditor,
 	focusSidePanel,
+	hasClosedTabs,
 	heldFromBefore,
 	isUntitled,
 	keepTab,
@@ -102,6 +105,8 @@ import {
 	openLinePicker,
 	openToSide,
 	previousTab,
+	recentFiles,
+	refreshRecentFolders,
 	reopenClosedTab,
 	restartLsp,
 	revert,
@@ -167,7 +172,7 @@ function toggleMaximizeBottom() {
 		s.bottomMaximized = !s.bottomMaximized;
 	});
 }
-const showBottom = (view: "problems" | "output" | "terminal") => {
+const showBottom = (view: "problems" | "output" | "terminal" | "debug") => {
 	if (!snapshot(state).workspace) return notify("Open a folder first.");
 	setState((s) => {
 		s.bottomView = view;
@@ -334,6 +339,8 @@ const zoom = (by: 1 | -1 | 0) => void saveSetting({ uiScale: by ? stepScale(stat
 export const commands: Command[] = [
 	// Files and tabs
 	{ id: "open-folder", label: "Open folder…", run: () => void openFolderCommand() },
+	{ id: "open-recent", label: "File: Open Recent…", detail: "Switch to a recently opened folder or jump to a recent workspace file", run: () => void openRecentCommand() },
+	{ id: "clear-recent", label: "File: Clear Recently Opened…", detail: "Clear recently opened folders, recent workspace files, and closed-tab history", run: () => void clearRecentCommand() },
 	{ id: "quick-open", label: "Go to file…", run: () => setState((s) => { s.quickPick = "files"; }) },
 	{ id: "quick-outline", label: "Go to symbol in file…", detail: "Procedures, regions, headings, or sections in the active file", run: () => (activePathNow() ? setState((s) => { s.quickPick = "outline"; }) : notify("Open a file first.")) },
 	{ id: "symbols", label: "Go to symbol…", detail: "Anywhere in the workspace", run: () => setState((s) => { s.quickPick = "symbols"; }) },
@@ -534,11 +541,73 @@ export const commands: Command[] = [
 		});
 	} },
 	{ id: "git", label: "Show Source control", detail: "What has changed since the last commit, and the next commit", run: () => showWorkspacePanel("git") },
+	{ id: "debug-panel", label: "Show Run and Debug", detail: "Scripts, data sources, breakpoints, variables and watches", run: () => showWorkspacePanel("debug") },
 	{ id: "history", label: "Show History", detail: "Local snapshots on save and Git commit history", run: () => showWorkspacePanel("history") },
 	{ id: "health", label: "Show Health", detail: "The script against the house style", run: () => showWorkspacePanel("health") },
 	{ id: "agent", label: "Show Agent", run: () => showWorkspacePanel("agent") },
 	{ id: "problems", label: "Show Problems", run: () => showBottom("problems") },
 	{ id: "output", label: "Show Output", run: () => showBottom("output") },
+	{ id: "debug-console", label: "Show Debug Console", detail: "REPL, Data Source Result Grid, SQL Trace and DB Diff", run: () => showBottom("debug") },
+	{ id: "debug-run", label: "Debug: Run / Debug current file", detail: "Run the active SSL script, Data Source (.ds), or SQL file", run: () => {
+		if (!snapshot(state).workspace) return notify("Open a folder first.");
+		void Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
+			marks.flushActiveDebugMarks();
+			return m.runActiveFileInDebugger();
+		});
+	} },
+	{ id: "debug-toggle-breakpoint", label: "Debug: Toggle breakpoint", detail: "Toggle a breakpoint on the current editor line", run: () => {
+		const cur = snapshot(state);
+		const p = activePathNow();
+		const line = cur.cursor.line;
+		if (cur.centerView !== "editors" || !p || line < 1) return;
+		void Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
+			marks.flushActiveDebugMarks();
+			if (!m.isDebuggableFile(p)) return notify("Breakpoints are supported in SSL scripts, Data Sources (.ds), and SQL files.");
+			return m.toggleBreakpoint(p, line);
+		});
+	} },
+	{ id: "debug-conditional-breakpoint", label: "Debug: Add Conditional Breakpoint…", detail: "Add or edit a breakpoint condition on the current editor line", run: () => {
+		const cur = snapshot(state);
+		const p = activePathNow();
+		const line = cur.cursor.line;
+		if (cur.centerView !== "editors" || !p || line < 1) return;
+		void Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
+			marks.flushActiveDebugMarks();
+			if (!m.isDebuggableFile(p)) return notify("Breakpoints are supported in SSL scripts, Data Sources (.ds), and SQL files.");
+			return m.editBreakpointDetails(p, line, "condition");
+		});
+	} },
+	{ id: "debug-logpoint", label: "Debug: Add Logpoint…", detail: "Add or edit a logpoint message on the current editor line", run: () => {
+		const cur = snapshot(state);
+		const p = activePathNow();
+		const line = cur.cursor.line;
+		if (cur.centerView !== "editors" || !p || line < 1) return;
+		void Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
+			marks.flushActiveDebugMarks();
+			if (!m.isDebuggableFile(p)) return notify("Breakpoints are supported in SSL scripts, Data Sources (.ds), and SQL files.");
+			return m.editBreakpointDetails(p, line, "logMessage");
+		});
+	} },
+	{ id: "debug-clear-breakpoints", label: "Debug: Remove All Breakpoints", detail: "Remove every breakpoint saved in this workspace", run: () => {
+		if (!snapshot(state).workspace) return notify("Open a folder first.");
+		void import("./debug/store").then(async (m) => {
+			const count = snapshot(m.debug).breakpoints.length;
+			if (!count) return notify("No breakpoints set.");
+			const CLEAR = "Remove All";
+			const label = count === 1 ? "Remove the 1 breakpoint in this workspace?" : `Remove all ${count} breakpoints in this workspace?`;
+			if ((await choose(label, [CLEAR], { danger: CLEAR })) === CLEAR) {
+				await m.clearAllBreakpoints();
+			}
+		});
+	} },
+	{ id: "debug-settings", label: "Debug: Open Debugger Settings…", detail: "Configure STARLIMS Dev Bridge, default backend, and offline DAP adapter", run: () => openSettings("debug") },
+	{ id: "debug-continue", label: "Debug: Continue", detail: "Resume a paused debug session or jump to next trace breakpoint", run: () => void import("./debug/store").then((m) => m.continueDebug()) },
+	{ id: "debug-step-over", label: "Debug: Step Over", detail: "Step to the next statement", run: () => void import("./debug/store").then((m) => m.stepOverDebug()) },
+	{ id: "debug-step-into", label: "Debug: Step Into", detail: "Step into a procedure, method, or data source call", run: () => void import("./debug/store").then((m) => m.stepIntoDebug()) },
+	{ id: "debug-step-out", label: "Debug: Step Out", detail: "Step out of the current frame", run: () => void import("./debug/store").then((m) => m.stepOutDebug()) },
+	{ id: "debug-step-back", label: "Debug: Step Back", detail: "Step backward in Trace Replay mode", run: () => void import("./debug/store").then((m) => m.stepBackDebug()) },
+	{ id: "debug-pause", label: "Debug: Pause", detail: "Pause a running DAP session", run: () => void import("./debug/store").then((m) => m.pauseDebug()) },
+	{ id: "debug-stop", label: "Debug: Stop", detail: "Stop the active debug session", run: () => void import("./debug/store").then((m) => m.stopDebug()) },
 	{ id: "terminal", label: "View: Toggle Terminal", detail: "Open or hide the integrated shell terminal in the bottom panel", run: toggleTerminal },
 	{ id: "terminal-new", label: "Terminal: Create New Terminal", detail: "Spawn a new interactive shell session in the workspace folder", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
@@ -566,7 +635,7 @@ export const commands: Command[] = [
 	{ id: "toggle-right-panel", label: "Toggle right panel", detail: "The panel docked on the right: the Agent, unless another was moved there", run: () => toggleSideOf("right") },
 	{ id: "reset-layout", label: "Reset the layout", detail: "Every panel back on its own side and at its first size", run: resetLayout },
 	{ id: "menu-bar", label: "Focus the menu bar", detail: "Then the arrow keys. Alt and a menu's first letter opens that menu", run: () => void (openMenu() || notify(MENU_HIDDEN)) },
-	{ id: "toggle-menu-bar", label: "Toggle menu bar", detail: "File, Edit, Selection, View, Go and Help across the top of the window", run: () => void toggleMenuBar() },
+	{ id: "toggle-menu-bar", label: "Toggle menu bar", detail: "File, Edit, Selection, View, Go, Run and Help across the top of the window", run: () => void toggleMenuBar() },
 	{ id: "move-panel", label: "Move left panel to the right", detail: "The one that is open", run: () => { const cur = snapshot(state); if (cur.workspace && cur.settings.layout.left) movePanel(cur.leftView); } },
 	{ id: "move-panel-back", label: "Move right panel to the left", detail: "The one that is open", run: () => { const cur = snapshot(state); if (cur.workspace && cur.settings.layout.right) movePanel(cur.rightView); } },
 	// The agent
@@ -992,6 +1061,75 @@ async function openFolderCommand() {
 	// A browser tab has no folder dialog: ask for a path instead.
 	const path = await ask("Folder to open (absolute path)", state.workspace?.root ?? "");
 	if (path) await openFolder(path);
+}
+
+async function openRecentCommand() {
+	const folders = await refreshRecentFolders();
+	const cur = snapshot(state);
+	const root = cur.workspace?.root ?? null;
+	const files = root ? recentFiles() : [];
+	if (!folders.length && !files.length) {
+		notify("No recently opened folders or files.");
+		return;
+	}
+	const currentCanon = root ? canonical(root) : null;
+	const options: QuickPickOption<{ kind: "folder" | "file"; path: string }>[] = [];
+	for (const folder of folders) {
+		const isCurrent = Boolean(currentCanon && canonical(folder) === currentCanon);
+		const fmt = formatRecentFolderItem(folder);
+		options.push({
+			label: fmt.label,
+			description: isCurrent ? (fmt.hint ? `Open now · ${fmt.hint}` : "Open now") : fmt.hint || undefined,
+			detail: folder,
+			icon: "folder",
+			value: { kind: "folder", path: folder },
+		});
+	}
+	for (const file of files) {
+		const fmt = formatRecentFileItem(file, root);
+		options.push({
+			label: fmt.label,
+			description: fmt.hint || undefined,
+			detail: root ? relativeTo(root, file) : file,
+			icon: "file",
+			value: { kind: "file", path: file },
+		});
+	}
+	const picked = await quickPick({
+		title: "Open Recent",
+		placeholder: "Type to filter recent folders and files…",
+		items: options,
+	});
+	if (!picked) return;
+	if (picked.kind === "folder") {
+		if (currentCanon && canonical(picked.path) === currentCanon) {
+			setState((s) => {
+				s.centerView = "editors";
+			});
+		} else {
+			await openFolder(picked.path);
+		}
+		return;
+	}
+	await openFile(picked.path, { keep: true });
+}
+
+async function clearRecentCommand() {
+	const folders = await refreshRecentFolders();
+	const files = recentFiles();
+	if (!folders.length && !files.length && !hasClosedTabs()) {
+		notify("No recently opened items to clear.");
+		return;
+	}
+	const CLEAR = "Clear Recently Opened";
+	const picked = await choose("Clear all recently opened folders and files?", [CLEAR], { danger: CLEAR });
+	if (picked !== CLEAR) return;
+	try {
+		await clearRecentHistory();
+		notify("Cleared recently opened history.");
+	} catch (e: any) {
+		notify(`Could not clear recent history: ${String(e?.message ?? e)}`, "error");
+	}
 }
 
 async function generateErDiagramCommand() {
@@ -1932,6 +2070,8 @@ const KEYS: Record<string, string> = {
 	"ctrl+shift+`": "terminal-new",
 	"ctrl+shift+~": "terminal-new",
 	"ctrl+shift+m": "problems",
+	"ctrl+shift+f5": "debug-run",
+	"ctrl+f9": "debug-toggle-breakpoint",
 	"ctrl+,": "settings",
 	// Not Ctrl+Shift+A: that is the editor's block comment on Linux.
 	"ctrl+shift+h": "agent-ask",
@@ -2052,6 +2192,44 @@ export function installKeys() {
 			}
 			const overrides = state.settings.keys ?? {};
 			const map = keymap();
+			// Context-aware active-debug stepping shortcuts (ADR 0034 & ADR 0055):
+			// only intercept F5/F10/F11/Shift+F11 while paused/replaying (and Shift+F5 while active)
+			// so normal editing keeps Sublime Text shortcuts (F5/F9 Sort Lines, F10 Menu Bar) untouched,
+			// and never block Settings shortcut capture, menus, or explicit user keybinding overrides.
+			if (isDebugSessionActive() && !targetEl?.closest(".term-xterm")) {
+				const inProtectedSurface =
+					snapshot(state).centerView === "settings" ||
+					Boolean(targetEl?.closest('[data-view="settings"], .settings-view, .row-menu, .menu-pop'));
+				if (!inProtectedSurface) {
+					const ACTIVE_DEBUG_KEYS: Record<string, string> = isDebugSteppingActive()
+						? {
+								f5: "debug-continue",
+								"shift+f5": "debug-stop",
+								f10: "debug-step-over",
+								f11: "debug-step-into",
+								"shift+f11": "debug-step-out",
+							}
+						: { "shift+f5": "debug-stop" };
+					const activeDebugCmd = pressed.map((k) => ACTIVE_DEBUG_KEYS[k]).find(Boolean);
+					// Respect explicit non-empty user overrides across shell, code editor, and Markdown shortcuts
+					// (cleared keys `{ "f10": "" }` stay unbound without blocking F10 Step Over).
+					const inLiveTextEarly = inMarkdownText && Boolean(targetEl?.closest(".cm-editor"));
+					const hasActiveOverride = (rec: Record<string, string> | undefined) =>
+						Boolean(rec && Object.entries(rec).some(([k, v]) => Boolean(v) && pressed.includes(k.trim().toLowerCase())));
+					const userCustomized =
+						Boolean(activeDebugCmd) &&
+						(hasActiveOverride(overrides) ||
+							Object.values(overrides).includes(activeDebugCmd!) ||
+							((inCodeEditor || inLiveTextEarly) && hasActiveOverride(state.settings.editorKeys)) ||
+							(inMarkdownText && hasActiveOverride(state.settings.markdownKeys)));
+					if (activeDebugCmd && !userCustomized) {
+						e.preventDefault();
+						e.stopPropagation();
+						runCommand(activeDebugCmd);
+						return;
+					}
+				}
+			}
 			const { id } = resolveCommandKey(e, map, onMac, overrides);
 			// While the integrated Terminal holds focus, pass shell control keys (Ctrl+C/D/L/R/W/K/A/E,
 			// Alt+B/F, menu-bar Alt+F/E/V, etc.) directly to xterm/PTY except explicit shell-escape commands.

@@ -130,7 +130,8 @@ program's decisions:
 
 ## Not in scope
 
-- Connecting to a STARLIMS server, checking scripts in or out, or running
-  them. The IDE edits files on disk. Running code in the sandbox may come
-  later as an optional, configured command (roadmap, later).
+- Checking scripts in or out of STARLIMS Designer or running against
+  Production servers. Opt-in debugging and data-source testing connect only
+  to a user-configured non-production STARLIMS Dev bridge, local workspace
+  SQL fixtures, or an external clean-room DAP adapter (ADR 0055).
 - Any SSL knowledge of the IDE's own (see AGENTS.md).

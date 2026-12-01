@@ -38,6 +38,7 @@ import { isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
 import { docsGoverningFile, ticketForFile } from "../../shared/workContext";
 import { TableView } from "./TableView";
 import { FileView } from "./FileView";
+import { useDebugMarks } from "./debugMarks";
 import { useGitMarks } from "./gitMarks";
 import { installCommentCommands } from "./sslComments";
 import { installFormatterIndent } from "./sslIndent";
@@ -332,6 +333,7 @@ export function EditorGroup(props: { index: number }) {
 			theme: "studio",
 			automaticLayout: true,
 			fontSize: state.settings.fontSize,
+			glyphMargin: true,
 			minimap: { enabled: minimap() },
 			wordWrap: state.settings.wordWrap ? "on" : "off",
 			renderWhitespace: "selection",
@@ -402,6 +404,7 @@ export function EditorGroup(props: { index: number }) {
 			createRoot((dispose) => {
 				disposeGitMarks = dispose;
 				useGitMarks(editor, () => group().active);
+				useDebugMarks(editor, () => group().active);
 			});
 		});
 		// The editor keeps Ctrl+F12 for "Go to definition" to where it is told it is in a web view, where F12 alone
@@ -508,9 +511,9 @@ export function EditorGroup(props: { index: number }) {
 	tabLeaving.add(leaving);
 	onCleanup(() => tabLeaving.delete(leaving));
 
-	function reveal(path: string) {
+	function reveal(path: string): ReturnType<typeof takeReveal> {
 		const r = takeReveal(path);
-		if (!r) return;
+		if (!r) return undefined;
 		const model = editor.getModel();
 		const endLine = r.endLine ?? r.line;
 		const endCol =
@@ -521,7 +524,8 @@ export function EditorGroup(props: { index: number }) {
 		const range = new monaco.Range(r.line, r.column ?? 1, endLine, endCol);
 		editor.setSelection(range);
 		editor.revealRangeInCenterIfOutsideViewport(range, monaco.editor.ScrollType.Immediate);
-		editor.focus();
+		if (!r.preserveFocus) editor.focus();
+		return r;
 	}
 
 	/** The code's own font, as the editor had it when it was made. */
@@ -582,8 +586,8 @@ export function EditorGroup(props: { index: number }) {
 					const view = viewStates.get(`${index}:${path}`) ?? lastViews.get(path!);
 					if (view) ed.restoreViewState(view);
 					const isActiveGroup = state.activeGroup === index;
-					if (isActiveGroup && monacoShown) reveal(path!);
-					if (isActiveGroup && !openedForALook(path!) && monacoShown) ed.focus();
+					const revealed = isActiveGroup && monacoShown ? reveal(path!) : undefined;
+					if (isActiveGroup && !openedForALook(path!) && monacoShown && !revealed?.preserveFocus) ed.focus();
 				}
 			});
 		},

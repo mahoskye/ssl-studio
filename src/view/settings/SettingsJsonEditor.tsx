@@ -173,7 +173,9 @@ export function SettingsJsonEditor(props: {
 					<Icon name="lock" />
 					<span>
 						Security keys (<code>lspPath</code>, <code>agentServerUrl</code>, <code>agentServerConfig</code>,{" "}
-						<code>agentOwnModels</code>, <code>agentModel</code>, and keybindings) are ignored in Workspace settings and must be set in{" "}
+						<code>agentOwnModels</code>, <code>agentModel</code>, <code>debugServerUrl</code>,{" "}
+						<code>debugServerAuthMode</code>, <code>debugAdapterCommand</code>, <code>debugAdapterArgs</code>,{" "}
+						<code>debugDefaultBackend</code>, and keybindings) are ignored in Workspace settings and must be set in{" "}
 						<strong>User</strong> settings.
 					</span>
 				</p>

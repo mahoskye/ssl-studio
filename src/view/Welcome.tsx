@@ -1,9 +1,9 @@
 // Shown until a folder is open.
-import { For, Show } from "solid-js";
+import { createEffect, For, Show } from "solid-js";
 import { createAsyncQuery } from "./asyncQuery";
 import { backend, inApp } from "./backend";
 import { ask } from "./dialogs";
-import { canonical, openFolder, setState, state } from "./state";
+import { canonical, openFolder, recentVersion, setState, state } from "./state";
 import { baseName } from "../shared/paths";
 import { FileMark } from "./FileMark";
 
@@ -22,9 +22,15 @@ const ALSO: readonly (readonly [id: string, label: string])[] = [
 ];
 
 export function Welcome() {
-	const [recent] = createAsyncQuery(
+	const [recent, { refetch }] = createAsyncQuery(
 		() => state.workspace?.root ?? "",
 		() => backend.recent().catch(() => [] as string[]),
+	);
+	createEffect(
+		() => recentVersion(),
+		(v) => {
+			if (v > 0) refetch();
+		},
 	);
 	// commands.ts imports the editors, so it is loaded here when it is needed, not at the top.
 	const commandsPromise = import("./commands").catch(() => null);

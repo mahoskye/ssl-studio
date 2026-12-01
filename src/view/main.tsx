@@ -12,7 +12,8 @@ import "./editor/opener";
 import { loadGrammar } from "./editor/textmate";
 import { registerProviders, session } from "./lsp/session";
 import { syncWorkspaceThreads } from "./agent/store";
-import { canonical, keepUnsavedOnLeave, loadProject, loadSettings, log, notify, notSavedText, reloadWithoutTabs, restoreTabs, saveAllUnasked, setState, state, unsavedPaths } from "./state";
+import { flushDebugPersistedState, hydrateActiveDebugSession, syncDebugWorkspace } from "./debug/store";
+import { canonical, keepUnsavedOnLeave, loadProject, loadRecentFilesForWorkspace, loadSettings, log, notify, notSavedText, refreshRecentFolders, reloadWithoutTabs, restoreTabs, saveAllUnasked, setState, state, unsavedPaths } from "./state";
 import { applyFonts, applyTheme, resolveTheme, shapeEditorMenus } from "./themes/themes";
 
 export const errors: string[] = [];
@@ -68,14 +69,18 @@ async function start() {
 	// Closing or reloading the window with edits that are not on disk asks nothing: their text is sent to be kept
 	// as the page goes, a cell still being typed in with it, and comes back with the folder (ADR 0042).
 	window.addEventListener("beforeunload", () => keepUnsavedOnLeave());
+	window.addEventListener("beforeunload", () => void flushDebugPersistedState(true));
 	onConnectionLost(() => notify("The connection to SSL Studio was lost, so nothing can be read or saved. Reload the page: unsaved text comes back as it was kept before the connection was lost. What was typed since is not kept, so copy it out first.", "error"));
 	// The app may have been started with a folder: pick it up.
 	const workspace = await backend.workspace();
+	void refreshRecentFolders();
 	if (workspace) {
 		setState((s) => {
 			s.workspace = workspace;
 		});
 		syncWorkspaceThreads(canonical(workspace.root));
+		syncDebugWorkspace(canonical(workspace.root), workspace.root);
+		loadRecentFilesForWorkspace(workspace.root);
 		const lsp = await backend.lspState();
 		setState((s) => {
 			s.lsp = lsp;
@@ -174,6 +179,7 @@ async function start() {
 	);
 	// The folder opens with the files it was left with.
 	await restoreTabs();
+	if (workspace) void hydrateActiveDebugSession();
 	if (state.info?.selftestClose) void import("./selftestClose").then((m) => m.selftestClose());
 	else if (state.info?.selftest) void import("./selftest").then((m) => m.selftest());
 }

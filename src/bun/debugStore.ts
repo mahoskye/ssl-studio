@@ -1,0 +1,324 @@
+// Per-workspace SQLite persistence for non-secret Debugger state (ADR 0052 & ADR 0055):
+// breakpoints, watch expressions, recent parameter drafts, and selected SQL fixtures.
+// Credentials and auth tokens are NEVER stored here.
+import { Database } from "bun:sqlite";
+import { existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import type { DebugBreakpoint, DebugParamInput, DebugPersistedState } from "../shared/debugProtocol";
+import { historyKey } from "./history";
+import { dirs } from "./paths";
+import { Serial } from "./serial";
+import { fileKey, isPathInsideRoot } from "./workspace";
+
+const SCHEMA_VERSION = "1";
+const MAX_BREAKPOINTS = 500;
+const MAX_WATCHES = 100;
+const MAX_RECENT_PARAM_TARGETS = 60;
+const MAX_FIXTURES = 100;
+const MAX_TEXT_LEN = 4096;
+const STATE_KEY = "workspace_debug_state";
+
+const debugStoreSerial = new Serial();
+
+export function emptyDebugPersistedState(): DebugPersistedState {
+	return {
+		breakpoints: [],
+		watches: [],
+		recentParams: {},
+		selectedFixtures: null,
+	};
+}
+
+function capString(val: unknown, maxLen = MAX_TEXT_LEN): string {
+	if (typeof val !== "string") return "";
+	return val.length > maxLen ? val.slice(0, maxLen) : val;
+}
+
+function sanitizeBreakpoints(raw: unknown, root?: string): DebugBreakpoint[] {
+	if (!Array.isArray(raw)) return [];
+	const out: DebugBreakpoint[] = [];
+	const seen = new Set<string>();
+	for (const item of raw) {
+		if (!item || typeof item !== "object") continue;
+		const bp = item as Record<string, unknown>;
+		const rawPath = capString(bp.path).trim();
+		const line = typeof bp.line === "number" && Number.isInteger(bp.line) && bp.line >= 1 ? bp.line : 0;
+		if (!rawPath || !line) continue;
+		let path = rawPath;
+		if (root) {
+			if (!isAbsolute(rawPath)) continue;
+			path = resolve(rawPath);
+			if (!isPathInsideRoot(root, path, true)) continue;
+		}
+		const key = `${fileKey(path)}\0${line}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const cond = capString(bp.condition).trim();
+		const hitCond = capString(bp.hitCondition).trim();
+		const logMsg = capString(bp.logMessage).trim();
+		const id = capString(bp.id, 512).trim();
+		out.push({
+			id: id || `bp_${path}_${line}`,
+			path,
+			line,
+			enabled: bp.enabled !== false,
+			...(cond ? { condition: cond } : {}),
+			...(hitCond ? { hitCondition: hitCond } : {}),
+			...(logMsg ? { logMessage: logMsg } : {}),
+		});
+		if (out.length >= MAX_BREAKPOINTS) break;
+	}
+	return out;
+}
+
+function sanitizeWatches(raw: unknown): string[] {
+	if (!Array.isArray(raw)) return [];
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const item of raw) {
+		if (typeof item !== "string") continue;
+		const trimmed = capString(item).trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		out.push(trimmed);
+		if (out.length >= MAX_WATCHES) break;
+	}
+	return out;
+}
+
+const VALID_PARAM_TYPES = new Set(["string", "number", "boolean", "date", "null", "json"]);
+
+function sanitizeRecentParams(raw: unknown): Record<string, DebugParamInput[]> {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+	const entries: [string, DebugParamInput[]][] = [];
+	for (const [target, list] of Object.entries(raw as Record<string, unknown>)) {
+		const safeTarget = capString(target, 1024);
+		if (!safeTarget || safeTarget === "__proto__" || safeTarget === "constructor" || safeTarget === "prototype") continue;
+		if (!Array.isArray(list)) continue;
+		const params: DebugParamInput[] = [];
+		for (const item of list) {
+			if (!item || typeof item !== "object") continue;
+			const p = item as Record<string, unknown>;
+			const name = capString(p.name, 256).trim();
+			if (!name) continue;
+			const type = typeof p.type === "string" && VALID_PARAM_TYPES.has(p.type) ? (p.type as DebugParamInput["type"]) : "string";
+			const value = typeof p.value === "string" ? capString(p.value) : capString(String(p.value ?? ""));
+			params.push({ name, type, value });
+			if (params.length >= 64) break;
+		}
+		entries.push([safeTarget, params]);
+	}
+	// Retain the most recently updated targets (tail) rather than silently dropping the 61st+ target.
+	const kept = entries.length > MAX_RECENT_PARAM_TARGETS ? entries.slice(-MAX_RECENT_PARAM_TARGETS) : entries;
+	const out: Record<string, DebugParamInput[]> = {};
+	for (const [k, v] of kept) out[k] = v;
+	return out;
+}
+
+function sanitizeFixtures(raw: unknown, root?: string): string[] | null {
+	if (raw === null || raw === undefined) return null;
+	if (!Array.isArray(raw)) return null;
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const item of raw) {
+		if (typeof item !== "string") continue;
+		const rawPath = capString(item).trim();
+		if (!rawPath) continue;
+		let trimmed = rawPath;
+		if (root) {
+			if (!isAbsolute(rawPath)) continue;
+			trimmed = resolve(rawPath);
+			if (!isPathInsideRoot(root, trimmed, true)) continue;
+		}
+		const k = fileKey(trimmed);
+		if (seen.has(k)) continue;
+		seen.add(k);
+		out.push(trimmed);
+		if (out.length >= MAX_FIXTURES) break;
+	}
+	return out;
+}
+
+export function sanitizePersistedDebugState(raw: unknown, root?: string): DebugPersistedState {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return emptyDebugPersistedState();
+	const obj = raw as Record<string, unknown>;
+	return {
+		breakpoints: sanitizeBreakpoints(obj.breakpoints, root),
+		watches: sanitizeWatches(obj.watches),
+		recentParams: sanitizeRecentParams(obj.recentParams),
+		selectedFixtures: sanitizeFixtures(obj.selectedFixtures, root),
+	};
+}
+
+function isCorruptSqliteError(err: unknown): boolean {
+	const msg = String((err as any)?.message ?? err ?? "").toLowerCase();
+	const code = String((err as any)?.code ?? "").toUpperCase();
+	return (
+		code === "SQLITE_CORRUPT" ||
+		code === "SQLITE_NOTADB" ||
+		msg.includes("database disk image is malformed") ||
+		msg.includes("file is not a database") ||
+		msg.includes("not a database")
+	);
+}
+
+export class DebugStateStore {
+	readonly root: string;
+	private readonly rootFileKey: string;
+	private dbPath: string;
+	private db: Database | null = null;
+	private dbIdentity: { dev: number; ino: number } | null = null;
+	private closed = false;
+
+	constructor(workspaceRoot: string) {
+		this.root = resolve(workspaceRoot);
+		this.rootFileKey = fileKey(this.root);
+		const { rootKey } = historyKey(this.root, this.root);
+		this.dbPath = join(dirs.data, "debug", `${rootKey}.sqlite`);
+	}
+
+	private assertRoot(expectedRoot?: string): boolean {
+		if (this.closed) return false;
+		if (!expectedRoot) return true;
+		return fileKey(expectedRoot) === this.rootFileKey;
+	}
+
+	private closeHandle() {
+		if (!this.db) return;
+		try {
+			this.db.close();
+		} catch {
+			// Ignore close error on already-closed handle.
+		}
+		this.db = null;
+		this.dbIdentity = null;
+	}
+
+	private quarantineCorruptDb() {
+		this.closeHandle();
+		const stamp = Date.now();
+		for (const suffix of ["", "-wal", "-shm"]) {
+			const target = `${this.dbPath}${suffix}`;
+			if (!existsSync(target)) continue;
+			try {
+				if (suffix === "") renameSync(target, `${target}.corrupt-${stamp}`);
+				else unlinkSync(target);
+			} catch {
+				try {
+					unlinkSync(target);
+				} catch {
+					// Best-effort recovery.
+				}
+			}
+		}
+	}
+
+	private openDb(create: boolean): Database | null {
+		if (this.closed) return null;
+		if (this.db) {
+			try {
+				const st = statSync(this.dbPath);
+				if (this.dbIdentity && (st.dev !== this.dbIdentity.dev || st.ino !== this.dbIdentity.ino)) {
+					this.closeHandle();
+				}
+			} catch {
+				this.closeHandle();
+			}
+		}
+		if (this.db) return this.db;
+		if (!create && !existsSync(this.dbPath)) return null;
+		mkdirSync(join(dirs.data, "debug"), { recursive: true });
+		const db = new Database(this.dbPath, { create: true });
+		try {
+			// Mandatory PRAGMA order (ssl-studio-storage skill & ADR 0052).
+			db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+			db.exec("PRAGMA journal_mode = WAL;");
+			db.exec("PRAGMA synchronous = NORMAL;");
+			db.exec("PRAGMA busy_timeout = 5000;");
+			db.exec("PRAGMA foreign_keys = ON;");
+			db.exec(`
+				CREATE TABLE IF NOT EXISTS meta (
+					key TEXT PRIMARY KEY,
+					value TEXT NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS debug_state (
+					key TEXT PRIMARY KEY,
+					json TEXT NOT NULL,
+					updated_at INTEGER NOT NULL
+				);
+			`);
+			db.query("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
+		} catch (err) {
+			try {
+				db.close();
+			} catch {
+				// Ignore secondary close error.
+			}
+			throw err;
+		}
+		try {
+			const st = statSync(this.dbPath);
+			this.dbIdentity = { dev: st.dev, ino: st.ino };
+		} catch {
+			this.dbIdentity = null;
+		}
+		this.db = db;
+		return db;
+	}
+
+	async load(expectedRoot?: string): Promise<DebugPersistedState> {
+		if (!this.assertRoot(expectedRoot)) return emptyDebugPersistedState();
+		return debugStoreSerial.run(this.dbPath, async () => {
+			if (!this.assertRoot(expectedRoot)) return emptyDebugPersistedState();
+			try {
+				const db = this.openDb(false);
+				if (!db) return emptyDebugPersistedState();
+				const row = db.query("SELECT json FROM debug_state WHERE key = ?").get(STATE_KEY) as { json?: string } | null;
+				if (!row?.json) return emptyDebugPersistedState();
+				return sanitizePersistedDebugState(JSON.parse(row.json), this.root);
+			} catch (err) {
+				if (isCorruptSqliteError(err)) {
+					this.quarantineCorruptDb();
+				}
+				return emptyDebugPersistedState();
+			}
+		});
+	}
+
+	async save(next: DebugPersistedState, expectedRoot?: string): Promise<void> {
+		if (!this.assertRoot(expectedRoot)) return;
+		const clean = sanitizePersistedDebugState(next, this.root);
+		await debugStoreSerial.run(this.dbPath, async () => {
+			if (!this.assertRoot(expectedRoot)) return;
+			const writeOnce = () => {
+				const db = this.openDb(true);
+				if (!db) return;
+				const payload = JSON.stringify(clean);
+				const now = Date.now();
+				db.transaction(() => {
+					db.query("INSERT INTO debug_state (key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at").run(
+						STATE_KEY,
+						payload,
+						now,
+					);
+				})();
+				db.exec("PRAGMA incremental_vacuum(64);");
+			};
+			try {
+				writeOnce();
+			} catch (err) {
+				if (isCorruptSqliteError(err)) {
+					this.quarantineCorruptDb();
+					writeOnce();
+					return;
+				}
+				throw err;
+			}
+		});
+	}
+
+	close() {
+		this.closed = true;
+		this.closeHandle();
+	}
+}

@@ -17,6 +17,7 @@ import { changedRanges, FORMAT_WHOLE_UP_TO, minimalReplace } from "./lsp/edits";
 import { ask, choose } from "./dialogs";
 import { closeComparison, closeReview, openReview } from "./editor/Review";
 import { flushCurrentThread, resetChatSession, syncWorkspaceThreads } from "./agent/store";
+import { flushDebugPersistedState, syncDebugWorkspace } from "./debug/store";
 import { resetTidy } from "./agent/tidy";
 import { resetBuildRuns } from "./plan/buildRun";
 import { resetAssists } from "./plan/run";
@@ -31,6 +32,7 @@ import { trackDoc, trackJson, trackToml, trackXml } from "./docCheck";
 import { recall, remember } from "./graph/canvas";
 import { packTabs, packViews, tabsKey, unpackTabs, unpackViews, viewsKey } from "./editor/sessionTabs";
 import { movedAcross, othersOf, placed, previewed, rightOf, withPin } from "../shared/tabOrder";
+import { applyRecentPathDelete, applyRecentPathRename, mergeRecentPath } from "../shared/menuBar";
 import {
 	MARKDOWN_MODE_KEY,
 	PLAN_MODE_KEY,
@@ -63,11 +65,11 @@ export type Group = {
 	/** The tab opened for a look (one click in a list): the next such file takes its place. Shown in italics. */
 	preview?: string | null;
 };
-export type PanelId = "explorer" | "objects" | "palette" | "reference" | "search" | "history" | "health" | "agent" | "docs" | "git";
+export type PanelId = "explorer" | "objects" | "palette" | "reference" | "search" | "history" | "health" | "agent" | "docs" | "git" | "debug";
 /** @deprecated names kept for readers: both sides hold any panel. */
 export type LeftView = PanelId;
 export type RightView = PanelId;
-export type BottomView = "problems" | "output" | "terminal";
+export type BottomView = "problems" | "output" | "terminal" | "debug";
 export type Message = { id: number; kind: "info" | "error"; text: string; action?: { label: string; run: () => void } };
 /** What "Save" was able to do: a caller that goes on to close or discard must check it. */
 export type Saved = boolean;
@@ -588,8 +590,9 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	// Clear prior LSP session state before the backend restarts the server for the new folder,
 	// so an early `lspState: running` notification cannot re-initialize against the old root.
 	session.reset();
-	// Persist the outgoing workspace's active Agent thread while its per-workspace SQLite DB is still open.
+	// Persist the outgoing workspace's active Agent thread & debounced debug state while their per-workspace SQLite DBs are still open.
 	await flushCurrentThread();
+	await flushDebugPersistedState();
 	if (seq !== openSeq) return;
 	const workspace = await guarded(() => backend.openFolder(path));
 	if (seq !== openSeq) return;
@@ -624,6 +627,7 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 			if (back) {
 				session.setRoot(prevRoot);
 				resetChatSession(false);
+				syncDebugWorkspace(canonical(prevRoot), prevRoot, true);
 				void restartLsp();
 				const names = editedMeanwhile.length === 1 ? displayName(editedMeanwhile[0]!) : `${editedMeanwhile.length} files`;
 				notify(`${baseName(workspace.root)} was not opened: ${names} changed while it was being opened, and the changes could not be kept. Save or discard them, then open the folder again.`, "error");
@@ -638,9 +642,11 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	closeReview();
 	resetTidy();
 	syncWorkspaceThreads(canonical(workspace.root));
+	syncDebugWorkspace(canonical(workspace.root), workspace.root);
 	if (prevRoot && canonical(workspace.root) === canonical(prevRoot)) {
-		// Re-opening the same folder still clears backend agent sessions via `workspaceChanged(false)`.
+		// Re-opening the same folder still clears backend agent & debug sessions via `workspaceChanged()`.
 		resetChatSession(false);
+		syncDebugWorkspace(canonical(workspace.root), workspace.root, true);
 	}
 	settingsAsked++;
 	settingFailed = false;
@@ -648,6 +654,8 @@ async function switchFolder(path: string | undefined, seq: number, droppedByChoi
 	closedTabs.length = 0;
 	pendingReveal.clear();
 	resetRecentTabs();
+	loadRecentFilesForWorkspace(workspace.root);
+	void refreshRecentFolders();
 	const oldDocs = [...docs.values()];
 	docs.clear();
 	// What was kept of those documents is the folder's that was left: none of it is on record for this one.
@@ -741,8 +749,8 @@ export function rememberTabs() {
 }
 
 /** The side panels there are, and the bottom ones: what a kept choice must be one of. */
-const LEFT_VIEWS: readonly PanelId[] = ["explorer", "objects", "palette", "reference", "search", "history", "health", "agent", "docs", "git"];
-const BOTTOM_VIEWS: readonly BottomView[] = ["problems", "output", "terminal"];
+const LEFT_VIEWS: readonly PanelId[] = ["explorer", "objects", "palette", "reference", "search", "history", "health", "agent", "docs", "git", "debug"];
+const BOTTOM_VIEWS: readonly BottomView[] = ["problems", "output", "terminal", "debug"];
 
 /** Keeps which side panel, bottom panel and right panel are showing in this folder, for the next time it is opened. */
 export function rememberViews() {
@@ -885,6 +893,25 @@ export async function restoreTabs() {
 		await openKeptPending(root);
 	} finally {
 		if (snapshot(state).workspace?.root === root) {
+			if (root && recentFilesSig().length === 0) {
+				const cur = snapshot(state);
+				const ordered: string[] = [];
+				const active = cur.groups[cur.activeGroup]?.active;
+				if (active && !isUntitled(active) && isInside(root, active)) ordered.push(canonical(active));
+				for (const g of cur.groups) {
+					for (const tab of g.tabs) {
+						if (!isUntitled(tab) && isInside(root, tab)) {
+							const c = canonical(tab);
+							if (!ordered.includes(c)) ordered.push(c);
+						}
+					}
+				}
+				if (ordered.length) {
+					const seeded = ordered.slice(0, MAX_RECENT_FILES);
+					setRecentFilesSig(seeded);
+					persistRecentFiles(root, seeded);
+				}
+			}
 			sayKeptRestored();
 			setTabsReadyFlag(true);
 			rememberTabs();
@@ -1559,7 +1586,7 @@ session.ensureModel = async (uri) => {
 	}
 };
 
-export type Reveal = { line: number; column?: number; endLine?: number; endColumn?: number };
+export type Reveal = { line: number; column?: number; endLine?: number; endColumn?: number; preserveFocus?: boolean };
 const pendingReveal = new Map<string, Reveal>();
 export const takeReveal = (path: string) => {
 	const reveal = pendingReveal.get(path);
@@ -1641,6 +1668,7 @@ export async function openFile(path: string, options: { group?: number; reveal?:
 		flush();
 		letGoIfOnlyRead(replaced);
 	}
+	if (!isUntitled(path)) recordRecentFile(path);
 	onFlush(() => {
 		const wasLook = openedForALook(path);
 		if (lookedAt === path) lookedAt = null;
@@ -1673,6 +1701,120 @@ export const revealSignal = (() => {
 
 /** Tabs closed in this session, newest last, for "Reopen closed tab". */
 const closedTabs: string[] = [];
+
+export const hasClosedTabs = () => closedTabs.length > 0;
+
+// --- Recently opened workspaces & per-workspace recent files (VS Code Open Recent) ---
+
+const MAX_RECENT_FILES = 25;
+const [recentFoldersSig, setRecentFoldersSig] = createSignal<string[]>([]);
+const [recentFilesSig, setRecentFilesSig] = createSignal<string[]>([]);
+const [recentVersionSig, setRecentVersionSig] = createSignal(0);
+let recentFoldersSeq = 0;
+
+const recentFilesKey = (root: string) => `recent-files:${canonical(root)}`;
+
+export const recentFolders = recentFoldersSig;
+export const recentFiles = recentFilesSig;
+export const recentVersion = recentVersionSig;
+
+function persistRecentFiles(root: string, list: readonly string[]) {
+	try {
+		remember(recentFilesKey(root), JSON.stringify(list));
+	} catch {
+		// Storage unavailable or full; keep in-memory list working.
+	}
+}
+
+/** Loads persisted recent files for `root`, filtering out malformed or out-of-workspace entries. */
+export function loadRecentFilesForWorkspace(root: string | null) {
+	if (!root) {
+		setRecentFilesSig([]);
+		return;
+	}
+	const raw = recall(recentFilesKey(root));
+	if (!raw) {
+		setRecentFilesSig([]);
+		return;
+	}
+	try {
+		const parsed = JSON.parse(raw);
+		if (!Array.isArray(parsed)) {
+			setRecentFilesSig([]);
+			return;
+		}
+		const seen = new Set<string>();
+		const safe: string[] = [];
+		for (const item of parsed) {
+			if (typeof item !== "string" || !item || isUntitled(item) || !isInside(root, item)) continue;
+			const c = canonical(item);
+			if (seen.has(c)) continue;
+			seen.add(c);
+			safe.push(c);
+			if (safe.length >= MAX_RECENT_FILES) break;
+		}
+		setRecentFilesSig(safe);
+	} catch {
+		setRecentFilesSig([]);
+	}
+}
+
+/** Records a workspace file as the most recently opened file. */
+export function recordRecentFile(path: string) {
+	const root = snapshot(state).workspace?.root;
+	if (!root || !path || isUntitled(path) || !isInside(root, path)) return;
+	const canon = canonical(path);
+	const next = mergeRecentPath(recentFilesSig(), canon, MAX_RECENT_FILES, canonical);
+	setRecentFilesSig(next);
+	persistRecentFiles(root, next);
+}
+
+/** Refreshes the list of recently opened workspace folders from the backend. */
+export async function refreshRecentFolders(): Promise<string[]> {
+	if (typeof backend.recent !== "function") return recentFoldersSig();
+	const seq = ++recentFoldersSeq;
+	try {
+		const list = await backend.recent();
+		if (seq === recentFoldersSeq && Array.isArray(list)) {
+			setRecentFoldersSig(list);
+			return list;
+		}
+	} catch {
+		// Backend unavailable.
+	}
+	return recentFoldersSig();
+}
+
+/** Removes one folder from the persisted recently opened workspaces list. */
+export async function removeRecentFolder(path: string): Promise<void> {
+	if (typeof backend.removeRecent !== "function") return;
+	const seq = ++recentFoldersSeq;
+	try {
+		const surviving = await backend.removeRecent(path);
+		if (seq === recentFoldersSeq && Array.isArray(surviving)) {
+			setRecentFoldersSig(surviving);
+			setRecentVersionSig((n) => n + 1);
+		}
+	} catch (e: any) {
+		notify(`Could not update recent folders: ${String(e?.message ?? e)}`, "error");
+	}
+}
+
+/** Clears recently opened workspaces, per-workspace recent files, and closed-tab history. */
+export async function clearRecentHistory(): Promise<void> {
+	const root = snapshot(state).workspace?.root;
+	const seq = ++recentFoldersSeq;
+	if (typeof backend.clearRecent === "function") {
+		await backend.clearRecent();
+	}
+	if (seq === recentFoldersSeq) {
+		setRecentFoldersSig([]);
+	}
+	closedTabs.length = 0;
+	setRecentFilesSig([]);
+	if (root) persistRecentFiles(root, []);
+	setRecentVersionSig((n) => n + 1);
+}
 
 /** Says whether the tab closed: a refused or failed save keeps it open. */
 export async function closeTab(path: string, group = snapshot(state).activeGroup, options: { discard?: boolean; pinned?: boolean } = {}): Promise<boolean> {
@@ -1892,6 +2034,36 @@ export const pathChanges = {
 	renamed: new Set<(rename: (path: string) => string) => void>(),
 	gone: new Set<(gone: (path: string) => boolean) => void>(),
 };
+
+pathChanges.renamed.add((rename) => {
+	const cur = recentFilesSig();
+	if (cur.length) {
+		const next = applyRecentPathRename(cur, rename, canonical);
+		if (next.length !== cur.length || next.some((p, i) => p !== cur[i])) {
+			setRecentFilesSig(next);
+			const root = snapshot(state).workspace?.root;
+			if (root) persistRecentFiles(root, next);
+		}
+	}
+	for (let i = 0; i < closedTabs.length; i++) {
+		closedTabs[i] = rename(closedTabs[i]!);
+	}
+});
+
+pathChanges.gone.add((gone) => {
+	const cur = recentFilesSig();
+	if (cur.length) {
+		const next = applyRecentPathDelete(cur, gone, canonical);
+		if (next.length !== cur.length) {
+			setRecentFilesSig(next);
+			const root = snapshot(state).workspace?.root;
+			if (root) persistRecentFiles(root, next);
+		}
+	}
+	for (let i = closedTabs.length - 1; i >= 0; i--) {
+		if (gone(canonical(closedTabs[i]!))) closedTabs.splice(i, 1);
+	}
+});
 
 /**
  * Lets go of a document that was only read (a search's results, a definition peeked at): it has no tab, so nobody

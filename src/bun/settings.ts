@@ -4,7 +4,8 @@
 // goes the other way, the user's over the project's (SettingsStore.load).
 import { randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync, statSync, writeSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { DEBUG_AUTH_MODES, DEBUG_BACKENDS } from "../shared/debugProtocol";
 import { SQL_DIALECTS } from "../shared/format";
 import { jsonProblem } from "../shared/jsonCheck";
 import { parseJsonc } from "../shared/jsonc";
@@ -21,7 +22,21 @@ import { assertPathInsideRoot, resolveRealPath } from "./workspace";
  * Settings that control executable paths, remote servers, billing trust, or personal keybindings: never honored from
  * workspace files. One thing is let through, and not by this list: the local model a project names (`load`).
  */
-export const USER_ONLY_SETTINGS = new Set(["lspPath", "agentServerUrl", "agentServerConfig", "agentOwnModels", "agentModel", "keys", "editorKeys", "markdownKeys"]);
+export const USER_ONLY_SETTINGS = new Set([
+	"lspPath",
+	"agentServerUrl",
+	"agentServerConfig",
+	"agentOwnModels",
+	"agentModel",
+	"debugServerUrl",
+	"debugServerAuthMode",
+	"debugAdapterCommand",
+	"debugAdapterArgs",
+	"debugDefaultBackend",
+	"keys",
+	"editorKeys",
+	"markdownKeys",
+]);
 
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const OBJECT_KEYS = new Set(["layout", "limits", "regionColors", "keys", "editorKeys", "markdownKeys", "ssl"]);
@@ -97,6 +112,11 @@ const SETTING_RULES: Partial<Record<keyof Settings, Rule>> = {
 	agentOwnModels: "strings",
 	agentServerConfig: "string",
 	agentServerUrl: "string",
+	debugServerUrl: "string",
+	debugServerAuthMode: { oneOf: DEBUG_AUTH_MODES },
+	debugAdapterCommand: "string",
+	debugAdapterArgs: "strings",
+	debugDefaultBackend: { oneOf: DEBUG_BACKENDS },
 	keys: { each: "string" },
 	editorKeys: { each: "string" },
 	markdownKeys: { each: "string" },
@@ -590,6 +610,7 @@ export class SettingsStore {
 }
 
 const recentSaves = new Serial();
+const MAX_RECENT_WORKSPACES = 15;
 
 /** Recently opened workspaces, newest first. */
 export async function recent(add?: string): Promise<string[]> {
@@ -598,9 +619,35 @@ export async function recent(add?: string): Promise<string[]> {
 		const raw = await readJson<unknown[]>(path, [], Array.isArray);
 		let list = raw.filter((p): p is string => typeof p === "string" && p.length > 0);
 		if (add) {
-			list = [add, ...list.filter((p) => p !== add)].slice(0, 10);
+			list = [add, ...list.filter((p) => p !== add)].slice(0, MAX_RECENT_WORKSPACES);
 			await atomicWrite(path, JSON.stringify(list, null, 2) + "\n");
 		}
 		return list.filter((p) => existsSync(p));
+	});
+}
+
+/** Removes one folder from the recently opened workspace list and returns the surviving entries. */
+export async function removeRecent(target: string): Promise<string[]> {
+	return recentSaves.run("recent", async () => {
+		const path = join(dirs.state, "recent.json");
+		const raw = await readJson<unknown[]>(path, [], Array.isArray);
+		const fold = (p: string) => {
+			const norm = resolve(p);
+			return process.platform === "win32" || process.platform === "darwin" ? norm.toLowerCase() : norm;
+		};
+		const wanted = target ? fold(target) : "";
+		const list = raw
+			.filter((p): p is string => typeof p === "string" && p.length > 0)
+			.filter((p) => p !== target && (!wanted || fold(p) !== wanted));
+		await atomicWrite(path, JSON.stringify(list, null, 2) + "\n");
+		return list.filter((p) => existsSync(p));
+	});
+}
+
+/** Clears the persisted list of recently opened workspaces. */
+export async function clearRecent(): Promise<void> {
+	return recentSaves.run("recent", async () => {
+		const path = join(dirs.state, "recent.json");
+		await atomicWrite(path, "[]\n");
 	});
 }

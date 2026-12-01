@@ -24,6 +24,7 @@ Each surface of SSL Studio follows a clear product precedent unless a STARLIMS-s
 | Markdown & notes | Obsidian | Seamless Live/Read/Source modes, Properties, wikilinks, embeds, slash commands |
 | CSV registries | Excel / Sheets | Grid Enter-down/Tab-across, range selection, fill-down, inline pill pickers, grouping |
 | Plans & graphs | Excalidraw / Miro | Direct canvas manipulation, clean context controls, non-overlapping drawers |
+| Debugger & DS | VS Code | Gutter breakpoints, stepping toolbar, Stack/Vars/Watch sidebar, Console/Grid/SQL/Diff tabs |
 
 ### Dialogs, menus, and pickers (VS Code standard)
 

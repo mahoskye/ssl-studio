@@ -512,11 +512,10 @@ describe("R9C responsive 900x800, uiScale=1.6, print/PDF & wrapping invariants",
 
 		const menuPop = blockOf(styleCss, /\.menubar-menus \.menu-pop\s*\{/);
 		expect(menuPop).toContain("max-width: calc(100vw - 16px);");
-
-		const menuWhy = blockOf(styleCss, /\.menu-why\s*\{/);
-		expect(menuWhy).toContain("position: sticky;");
-		expect(menuWhy).toContain("bottom: 0;");
-		expect(menuWhy).toContain("background: var(--side-bg);");
+		// Disabled menu item reasons stay in native tooltip + visually-hidden live status (no visible bottom footer bar).
+		expect(menuBarSrc).toContain('class="visually-hidden" id={whyId} role="status"');
+		expect(menuBarSrc).not.toContain("menu-why");
+		expect(styleCss).not.toMatch(/\.menu-why\s*\{/);
 
 		const gitItem = blockOf(styleCss, /\.statusbar \.git-item\s*\{\s*flex:/);
 		expect(gitItem).toContain("flex: 0 1 auto;");

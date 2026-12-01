@@ -11,7 +11,7 @@ import { decode } from "./encoding";
 import { copyNotKept, History, historyNotKept } from "./history";
 import { LspProcess } from "./lsp";
 import { catalogFilesOf, docAudit, docsTruncated, EXPORT_TYPES, fileManifest, linksTo, listDocs, namesIn, readExport, readProject, setupProject, tomlProblem, undoSetup } from "./project";
-import { recent, SettingsStore } from "./settings";
+import { clearRecent, recent, removeRecent, SettingsStore } from "./settings";
 import { CustomizationsStore } from "./customizations";
 import { findLsp, findOpencode } from "./tools";
 import { Unsaved, unsavedNotKept } from "./unsaved";
@@ -19,6 +19,8 @@ import { fileKey, WorkspaceFiles } from "./workspace";
 import { Git } from "./git";
 import { Agent } from "./agent";
 import { AgentThreadsStore } from "./agentThreads";
+import { DebugManager } from "./debug";
+import { DebugStateStore, emptyDebugPersistedState } from "./debugStore";
 import { formatDocument } from "./format";
 import { TerminalManager } from "./terminal";
 
@@ -94,6 +96,8 @@ export function createBackend(host: Host, initial?: string) {
 	let files: WorkspaceFiles | null = null;
 	let history: History | null = null;
 	let agentThreads: AgentThreadsStore | null = null;
+	let debugStore: DebugStateStore | null = null;
+	let projectSchemaFolder = "schema";
 	let lsp: LspProcess | null = null;
 	let lspPath = "";
 	let lspRestartSeq = 0;
@@ -101,6 +105,7 @@ export function createBackend(host: Host, initial?: string) {
 	let infoSeq = 0;
 	let lspState: LspState = { state: "stopped" };
 	let openSeq = 0;
+	let debugLaunchSeq = 0;
 	let closing = false;
 	let disposed = false;
 
@@ -122,6 +127,18 @@ export function createBackend(host: Host, initial?: string) {
 			if (!disposed) host.emit("output", { channel: "agent", text: line });
 		},
 	);
+	const debug = new DebugManager(
+		(event) => {
+			if (!disposed) host.emit("debug", event);
+		},
+		() => {
+			const ws = files;
+			return ws ? { root: ws.root, inside: (p) => ws.inside(p), schemaFolder: projectSchemaFolder } : null;
+		},
+		(line, level) => {
+			if (!disposed) host.emit("output", { channel: "studio", level, text: `[Debug] ${line}` });
+		},
+	);
 	let agentConfigChain: Promise<void> = Promise.resolve();
 	const syncAgentConfig = (): Promise<void> => {
 		if (disposed) return Promise.resolve();
@@ -139,6 +156,20 @@ export function createBackend(host: Host, initial?: string) {
 				confirmedModels,
 				mcpServers,
 			});
+			debug.configure({
+				serverUrl: effective.debugServerUrl,
+				serverAuthMode: effective.debugServerAuthMode,
+				adapterCommand: effective.debugAdapterCommand,
+				adapterArgs: effective.debugAdapterArgs,
+				defaultBackend: effective.debugDefaultBackend,
+			});
+			const wsRoot = files?.root;
+			if (wsRoot) {
+				const proj = await readProject(wsRoot).catch(() => null);
+				if (!disposed && files?.root === wsRoot) {
+					projectSchemaFolder = proj?.schema || "schema";
+				}
+			}
 		});
 		agentConfigChain = run.catch(() => {});
 		return run;
@@ -245,17 +276,22 @@ export function createBackend(host: Host, initial?: string) {
 		const nextFiles = new WorkspaceFiles(path);
 		const nextHistory = new History(nextFiles.root);
 		const nextAgentThreads = new AgentThreadsStore(nextFiles.root);
+		const nextDebugStore = new DebugStateStore(nextFiles.root);
 		const seq = ++openSeq;
+		debugLaunchSeq++;
 
 		const prevFiles = files;
 		const prevHistory = history;
 		const prevAgentThreads = agentThreads;
+		const prevDebugStore = debugStore;
 		const prevLsp = lsp;
 		const prevAsked = asked;
 		const folderChanged = Boolean(prevFiles && fileKey(prevFiles.root) !== fileKey(nextFiles.root));
 		files = nextFiles;
 		history = nextHistory;
 		agentThreads = nextAgentThreads;
+		debugStore = nextDebugStore;
+		projectSchemaFolder = "schema";
 		wasOpen.add(fileKey(nextFiles.root));
 		lsp = null;
 		lspPath = "";
@@ -264,6 +300,7 @@ export function createBackend(host: Host, initial?: string) {
 		prevFiles?.close();
 		prevHistory?.close();
 		prevAgentThreads?.close();
+		prevDebugStore?.close();
 		prevLsp?.stop();
 		if (prevLsp || lspState.state !== "stopped") emitLspState({ state: "stopped" });
 		prevAsked?.git.dispose();
@@ -284,17 +321,30 @@ export function createBackend(host: Host, initial?: string) {
 		// folder that is full, or read-only) the view stayed on the old folder with the backend on the new one, every
 		// save "outside the workspace".
 		try {
-			// Immediately interrupt/clear old workspace sessions and tear down a private opencode child when switching folders
-			// so Workspace A's cwd and MCP servers never leak into Workspace B.
-			await agent.workspaceChanged(folderChanged).catch((e) => console.error(`The agent's sessions of the folder before were not ended: ${e?.message ?? e}`));
-			if (!isStale()) {
-				await syncAgentConfig().catch((e) => console.error(`The agent's settings for the opened folder were not refreshed: ${e?.message ?? e}`));
-			}
-			await recent(nextFiles.root).catch((e) => console.error(`The list of recent folders was not written: ${e?.message ?? e}`));
+			// Immediately interrupt/clear old workspace sessions and tear down private child processes when switching folders
+			// so Workspace A's state, breakpoints, cwd, and MCP servers never leak into Workspace B.
+			await debug.workspaceChanged().catch((e) => console.error(`The debug session of the folder before was not ended: ${e?.message ?? e}`));
 			if (isStale()) {
 				nextFiles.close();
 				nextHistory.close();
 				nextAgentThreads.close();
+				nextDebugStore.close();
+				return { root: nextFiles.root, name: basename(nextFiles.root) };
+			}
+			await agent.workspaceChanged(folderChanged).catch((e) => console.error(`The agent's sessions of the folder before were not ended: ${e?.message ?? e}`));
+			if (!isStale()) {
+				const proj = await readProject(nextFiles.root).catch(() => null);
+				if (!isStale() && proj?.schema) projectSchemaFolder = proj.schema;
+				await syncAgentConfig().catch((e) => console.error(`The agent's settings for the opened folder were not refreshed: ${e?.message ?? e}`));
+				if (!isStale()) {
+					await recent(nextFiles.root).catch((e) => console.error(`The list of recent folders was not written: ${e?.message ?? e}`));
+				}
+			}
+			if (isStale()) {
+				nextFiles.close();
+				nextHistory.close();
+				nextAgentThreads.close();
+				nextDebugStore.close();
 				return { root: nextFiles.root, name: basename(nextFiles.root) };
 			}
 			if (restartSeq === lspRestartSeq) {
@@ -303,6 +353,7 @@ export function createBackend(host: Host, initial?: string) {
 					nextFiles.close();
 					nextHistory.close();
 					nextAgentThreads.close();
+					nextDebugStore.close();
 					return { root: nextFiles.root, name: basename(nextFiles.root) };
 				}
 				if (restartSeq === lspRestartSeq) {
@@ -334,6 +385,7 @@ export function createBackend(host: Host, initial?: string) {
 				nextFiles.close();
 				nextHistory.close();
 				nextAgentThreads.close();
+				nextDebugStore.close();
 				startedLsp?.stop();
 				return { root: nextFiles.root, name: basename(nextFiles.root) };
 			}
@@ -343,6 +395,7 @@ export function createBackend(host: Host, initial?: string) {
 				nextFiles.close();
 				nextHistory.close();
 				nextAgentThreads.close();
+				nextDebugStore.close();
 				startedLsp?.stop();
 				throw e;
 			}
@@ -361,6 +414,8 @@ export function createBackend(host: Host, initial?: string) {
 		},
 		workspace: async () => (files ? { root: files.root, name: basename(files.root) } : null),
 		recent: () => recent(),
+		removeRecent: (path) => removeRecent(path),
+		clearRecent: () => clearRecent(),
 		list: async (dir) => need().list(dir),
 		files: async () => {
 			const all: string[] = [];
@@ -561,7 +616,14 @@ export function createBackend(host: Host, initial?: string) {
 			if (!hist) return 0;
 			return path ? hist.clearFile(ws.inside(path), keepPinned) : hist.clearWorkspace(keepPinned);
 		},
-		project: async () => readProject(need().root),
+		project: async () => {
+			const wsRoot = need().root;
+			const proj = await readProject(wsRoot);
+			if (!disposed && files?.root === wsRoot) {
+				projectSchemaFolder = proj.schema || "schema";
+			}
+			return proj;
+		},
 		setupProject: async () => setupProject(need().root),
 		setupPreview: async () => setupProject(need().root, true),
 		setupUndo: async () => undoSetup(need().root),
@@ -1024,6 +1086,77 @@ export function createBackend(host: Host, initial?: string) {
 		terminalKill: async (id) => {
 			terminals.kill(id);
 		},
+		debugState: async () => debug.currentState(),
+		debugHealth: async (backendKind, authSecret) => {
+			if (disposed) throw new Error("backend is disposed");
+			await syncAgentConfig();
+			if (disposed) throw new Error("backend is disposed");
+			return debug.health(backendKind, authSecret);
+		},
+		debugLaunch: async (request) => {
+			if (disposed) throw new Error("backend is disposed");
+			const seq = ++debugLaunchSeq;
+			await syncAgentConfig();
+			if (disposed) throw new Error("backend is disposed");
+			if (seq !== debugLaunchSeq) return debug.currentState();
+			return debug.launch(request);
+		},
+		debugStop: async () => {
+			debugLaunchSeq++;
+			await debug.stop();
+		},
+		debugContinue: async () => {
+			if (disposed) return;
+			await debug.continue();
+		},
+		debugPause: async () => {
+			if (disposed) return;
+			await debug.pause();
+		},
+		debugStepOver: async () => {
+			if (disposed) return;
+			await debug.stepOver();
+		},
+		debugStepInto: async () => {
+			if (disposed) return;
+			await debug.stepInto();
+		},
+		debugStepOut: async () => {
+			if (disposed) return;
+			await debug.stepOut();
+		},
+		debugStepBack: async () => {
+			if (disposed) return;
+			await debug.stepBack();
+		},
+		debugReplayJump: async (stepIndex) => {
+			if (disposed) return;
+			await debug.replayJump(stepIndex);
+		},
+		debugSetBreakpoints: async (path, breakpoints) => {
+			if (disposed) throw new Error("backend is disposed");
+			return debug.setBreakpoints(path, breakpoints);
+		},
+		debugScopes: async (frameId) => {
+			if (disposed) return [];
+			return debug.scopes(frameId);
+		},
+		debugVariables: async (variablesReference) => {
+			if (disposed) return [];
+			return debug.variables(variablesReference);
+		},
+		debugEvaluate: async (expression, frameId, context) => {
+			if (disposed) return { result: "", variablesReference: 0 };
+			return debug.evaluate(expression, frameId, context);
+		},
+		debugPersistedLoad: async (expectedRoot) => {
+			if (disposed || !debugStore) return emptyDebugPersistedState();
+			return debugStore.load(expectedRoot);
+		},
+		debugPersistedSave: async (next, expectedRoot) => {
+			if (disposed || !debugStore) return;
+			await debugStore.save(next, expectedRoot);
+		},
 		clipboard: async (text) => {
 			if (!host.clipboard) return false;
 			host.clipboard(text);
@@ -1076,6 +1209,7 @@ export function createBackend(host: Host, initial?: string) {
 			if (disposed) return;
 			disposed = true;
 			openSeq++;
+			debugLaunchSeq++;
 			lspRestartSeq++;
 			infoSeq++;
 			info = null;
@@ -1085,6 +1219,9 @@ export function createBackend(host: Host, initial?: string) {
 			history = null;
 			agentThreads?.close();
 			agentThreads = null;
+			debugStore?.close();
+			debugStore = null;
+			debug.dispose();
 			lsp?.stop();
 			lsp = null;
 			lspPath = "";

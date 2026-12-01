@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { sentenceCase } from "../src/shared/editorKeymap";
-import { MENU_BAR } from "../src/shared/menuBar";
+import { flattenBarEntries, MENU_BAR } from "../src/shared/menuBar";
 import { rankSymbols } from "../src/view/quickRank";
 
 const source = (path: string) => readFileSync(join(import.meta.dir, "..", path), "utf8");
@@ -42,7 +42,7 @@ describe("one command palette", () => {
 	});
 
 	test("the menus ask for the app's box for a line, and have no list of the editor's apart", () => {
-		const entries = MENU_BAR.flatMap((menu) => menu.entries).filter((entry) => entry !== "separator");
+		const entries = MENU_BAR.flatMap((menu) => flattenBarEntries(menu.entries));
 		expect(entries.find((entry) => entry.label === "Go to line…")).toEqual({ label: "Go to line…", command: "go-to-line", needs: "text" });
 		expect(entries.some((entry) => "command" in entry && entry.command === "editor-commands")).toBe(false);
 	});

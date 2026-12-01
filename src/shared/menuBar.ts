@@ -2,9 +2,11 @@
 // what each one runs and what it needs before it can run. No DOM and no app
 // state; the bar itself (src/view/MenuBar.tsx) draws this and runs it.
 //
-// The menus are the ones an editor is expected to have (File, Edit, Selection,
-// View, Go, Help), and hold what is already a command here or in the text
+// The menus follow VS Code's menu bar (File, Edit, Selection, View, Go, Run,
+// Help) with cascading submenus so every top-level menu fits cleanly without
+// scrolling. Every leaf holds what is already a command here or in the text
 // editor: a menu is a way to find a command, not a second place to keep one.
+import { baseName, dirName, relativeTo } from "./paths";
 import { matchesOn, REGEX_MAX_LINE_LENGTH } from "./searchPattern";
 
 /** What has to be there before an entry can run. */
@@ -13,19 +15,40 @@ export type Needs = "folder" | "file" | "text";
 /** What the window has now. `text` is a file shown as text, which the text editor's own commands act on. */
 export type Has = { folder: boolean; file: boolean; text: boolean };
 
-export type BarEntry =
-	| "separator"
+/** A cascading submenu of related entries (`dynamic` lets MenuBar augment static entries with live lists). */
+export type BarSubmenu = { label: string; entries: BarEntry[]; dynamic?: "open-recent" };
+
+/** A leaf entry that invokes either an app command or a text editor command. */
+export type BarLeafEntry =
 	/** One of the app's commands, by its id. */
 	| { label: string; command: string; needs?: Needs }
 	/** One of the text editor's own commands, by its id there. */
 	| { label: string; editor: string; needs: "file" | "text" };
 
+export type BarEntry = "separator" | BarLeafEntry | BarSubmenu;
+
 /** A menu: its name, the letter Alt opens it with, and its entries. */
 export type BarMenu = { name: string; letter: string; entries: BarEntry[] };
+
+export function isBarSubmenu(entry: BarEntry): entry is BarSubmenu {
+	return entry !== "separator" && "entries" in entry;
+}
+
+/** Recursively collects every leaf entry in display order (skipping separators and submenu headers). */
+export function flattenBarEntries(entries: readonly BarEntry[]): BarLeafEntry[] {
+	const out: BarLeafEntry[] = [];
+	for (const entry of entries) {
+		if (entry === "separator") continue;
+		if (isBarSubmenu(entry)) out.push(...flattenBarEntries(entry.entries));
+		else out.push(entry);
+	}
+	return out;
+}
 
 const text = (label: string, editor: string): BarEntry => ({ label, editor, needs: "text" });
 const forFile = (label: string, command: string): BarEntry => ({ label, command, needs: "file" });
 const forFolder = (label: string, command: string): BarEntry => ({ label, command, needs: "folder" });
+const sub = (label: string, entries: BarEntry[], dynamic?: BarSubmenu["dynamic"]): BarSubmenu => (dynamic ? { label, entries, dynamic } : { label, entries });
 
 export const MENU_BAR: BarMenu[] = [
 	{
@@ -34,57 +57,90 @@ export const MENU_BAR: BarMenu[] = [
 		entries: [
 			forFolder("New untitled file", "new-untitled"),
 			forFolder("New file or folder…", "new-file"),
+			sub("New Document", [
+				forFolder("New ticket…", "new-ticket"),
+				forFolder("New spec…", "new-spec"),
+				forFolder("New plan…", "new-plan"),
+				forFolder("New note from template…", "md-new-from-template"),
+				"separator",
+				forFolder("New decision…", "new-decision"),
+				forFolder("New question…", "new-question"),
+				forFolder("New table…", "new-table"),
+			]),
 			{ label: "Open folder…", command: "open-folder" },
-			"separator",
-			forFolder("New ticket…", "new-ticket"),
-			forFolder("New spec…", "new-spec"),
-			forFolder("New plan…", "new-plan"),
-			forFolder("New note from template…", "md-new-from-template"),
-			forFolder("New decision…", "new-decision"),
-			forFolder("New question…", "new-question"),
-			forFolder("New table…", "new-table"),
-			"separator",
-			forFolder("Import tickets…", "import-tickets"),
-			forFolder("Import Word / HTML doc…", "import-legacy-doc"),
-			forFolder("Generate table doc from SQL…", "generate-schema-doc"),
-			forFolder("Generate Mermaid ER diagram…", "generate-er-diagram"),
-			forFolder("Import Mermaid flowchart as Plan…", "import-mermaid-plan"),
-			forFile("Link document to ticket…", "link-doc-to-ticket"),
-			forFile("Set document status…", "set-doc-status"),
-			forFile("Record document approval…", "record-doc-approval"),
-			forFolder("Generate test execution protocol…", "generate-test-protocol"),
-			forFolder("Release readiness overview…", "release-readiness"),
-			forFolder("Update catalogs", "update-catalogs"),
-			forFolder("Close out active ticket…", "closeout-ticket"),
-			forFolder("Onboard existing workspace…", "onboard-workspace"),
+			sub(
+				"Open Recent",
+				[
+					forFolder("Reopen closed tab", "reopen-tab"),
+					"separator",
+					{ label: "More…", command: "open-recent" },
+					"separator",
+					{ label: "Clear Recently Opened…", command: "clear-recent" },
+				],
+				"open-recent",
+			),
 			"separator",
 			forFile("Save", "save"),
 			forFile("Save all", "save-all"),
 			forFile("Revert file", "revert"),
 			"separator",
-			forFile("Export as standalone HTML…", "export-doc-html"),
-			forFile("Export as Word (.docx)…", "export-docx"),
-			forFile("Print / Save as PDF…", "print-doc"),
-			forFile("Copy as Jira / Confluence markup", "copy-doc-jira"),
-			forFile("Copy as HTML", "copy-doc-html"),
-			forFolder("Export ticket release packet…", "export-ticket-packet"),
-			forFolder("Export deployment manifest…", "export-deployment-manifest"),
-			forFolder("Export Release Bundle…", "export-release-bundle"),
-			forFolder("Export Traceability Matrix (RTM)…", "export-rtm"),
+			sub("Import & Generate", [
+				forFolder("Import tickets…", "import-tickets"),
+				forFolder("Import Word / HTML doc…", "import-legacy-doc"),
+				forFolder("Import Mermaid flowchart as Plan…", "import-mermaid-plan"),
+				"separator",
+				forFolder("Generate table doc from SQL…", "generate-schema-doc"),
+				forFolder("Generate Mermaid ER diagram…", "generate-er-diagram"),
+				forFolder("Generate test execution protocol…", "generate-test-protocol"),
+			]),
+			sub("Document & Project", [
+				forFile("Link document to ticket…", "link-doc-to-ticket"),
+				forFile("Set document status…", "set-doc-status"),
+				forFile("Record document approval…", "record-doc-approval"),
+				"separator",
+				forFolder("Release readiness overview…", "release-readiness"),
+				forFolder("Close out active ticket…", "closeout-ticket"),
+				forFolder("Update catalogs", "update-catalogs"),
+				forFolder("Onboard existing workspace…", "onboard-workspace"),
+			]),
+			sub("Share / Export", [
+				forFile("Export as standalone HTML…", "export-doc-html"),
+				forFile("Export as Word (.docx)…", "export-docx"),
+				forFile("Print / Save as PDF…", "print-doc"),
+				"separator",
+				forFile("Copy as Jira / Confluence markup", "copy-doc-jira"),
+				forFile("Copy as HTML", "copy-doc-html"),
+				"separator",
+				forFolder("Export ticket release packet…", "export-ticket-packet"),
+				forFolder("Export deployment manifest…", "export-deployment-manifest"),
+				forFolder("Export Release Bundle…", "export-release-bundle"),
+				forFolder("Export Traceability Matrix (RTM)…", "export-rtm"),
+			]),
 			"separator",
 			forFolder("Rename…", "rename-file"),
 			forFolder("Move to trash…", "trash-file"),
-			forFile("Copy path", "copy-path"),
-			forFile("Copy path in the project", "copy-relative-path"),
-			forFile("Copy file name", "copy-file-name"),
+			sub("Copy Path", [
+				forFile("Copy path", "copy-path"),
+				forFile("Copy path in the project", "copy-relative-path"),
+				forFile("Copy file name", "copy-file-name"),
+			]),
 			"separator",
 			forFile("Close tab", "close"),
-			forFile("Close other tabs", "close-others"),
-			forFile("Close all tabs", "close-all"),
-			forFolder("Reopen closed tab", "reopen-tab"),
+			sub("Close Tabs", [
+				forFile("Close other tabs", "close-others"),
+				forFile("Close tabs to the right", "close-right"),
+				forFile("Close all tabs", "close-all"),
+			]),
 			"separator",
-			forFolder("Project settings", "project-settings"),
-			{ label: "Settings…", command: "settings" },
+			sub("Preferences", [
+				{ label: "Settings…", command: "settings" },
+				{ label: "Open Settings (JSON)", command: "settings-json" },
+				forFolder("Project settings", "project-settings"),
+				{ label: "Keyboard shortcuts…", command: "keyboard-shortcuts" },
+				"separator",
+				{ label: "Edit style profile…", command: "style-profile" },
+				{ label: "Agent Customizations…", command: "agent-customizations" },
+			]),
 		],
 	},
 	{
@@ -107,17 +163,23 @@ export const MENU_BAR: BarMenu[] = [
 			text("Toggle line comment", "editor.action.commentLine"),
 			text("Toggle block comment", "editor.action.blockComment"),
 			{ label: "Format document", command: "format", needs: "text" },
-			{ label: "Wrap in region…", command: "wrap-region", needs: "text" },
-			{ label: "Copy for Designer", command: "copy-designer", needs: "text" },
 			"separator",
-			{ label: "Insert template…", command: "md-insert-template", needs: "text" },
-			{ label: "Insert / update table of contents", command: "md-toc", needs: "text" },
-			{ label: "Format code block", command: "md-format-code-block", needs: "text" },
-			{ label: "Rename heading across workspace…", command: "rename-heading", needs: "text" },
-			forFolder("Rename tag across workspace…", "rename-tag"),
-			{ label: "Copy Markdown code citation", command: "copy-code-citation", needs: "text" },
-			{ label: "Copy Markdown code citation + excerpt", command: "copy-code-citation-excerpt", needs: "text" },
-			{ label: "Add selection to registry…", command: "add-selection-to-registry", needs: "text" },
+			sub("SSL & Code", [
+				{ label: "Wrap in region…", command: "wrap-region", needs: "text" },
+				{ label: "Copy for Designer", command: "copy-designer", needs: "text" },
+				"separator",
+				{ label: "Copy Markdown code citation", command: "copy-code-citation", needs: "text" },
+				{ label: "Copy Markdown code citation + excerpt", command: "copy-code-citation-excerpt", needs: "text" },
+				{ label: "Add selection to registry…", command: "add-selection-to-registry", needs: "text" },
+			]),
+			sub("Markdown", [
+				{ label: "Insert template…", command: "md-insert-template", needs: "text" },
+				{ label: "Insert / update table of contents", command: "md-toc", needs: "text" },
+				{ label: "Format code block", command: "md-format-code-block", needs: "text" },
+				"separator",
+				{ label: "Rename heading across workspace…", command: "rename-heading", needs: "text" },
+				forFolder("Rename tag across workspace…", "rename-tag"),
+			]),
 		],
 	},
 	{
@@ -149,40 +211,51 @@ export const MENU_BAR: BarMenu[] = [
 		entries: [
 			{ label: "All commands…", command: "command-palette" },
 			"separator",
+			sub("Appearance", [
+				forFolder("Toggle side bar", "toggle-sidebar"),
+				forFolder("Toggle bottom panel", "toggle-panel"),
+				forFolder("Toggle maximized panel", "toggle-panel-maximize"),
+				forFolder("Toggle right panel", "toggle-right-panel"),
+				{ label: "Hide the menu bar", command: "toggle-menu-bar" },
+				"separator",
+				{ label: "Zoom in", command: "zoom-in" },
+				{ label: "Zoom out", command: "zoom-out" },
+				{ label: "Reset zoom", command: "zoom-reset" },
+				"separator",
+				forFolder("Reset the layout", "reset-layout"),
+			]),
+			sub("Editor Layout", [
+				forFile("Split editor", "split"),
+				forFile("Toggle blocks view", "blocks"),
+				"separator",
+				forFile("Toggle Markdown Live / Read view", "toggle-markdown-mode"),
+				forFile("Split Read preview to side", "split-markdown-read"),
+				{ label: "Toggle Markdown reading highlight", command: "toggle-markdown-reading-highlight" },
+			]),
+			"separator",
 			forFolder("Explorer", "explorer"),
 			forFolder("Search", "search"),
-			forFolder("Docs", "docs"),
-			forFolder("Document outline", "objects"),
-			forFolder("Palette", "palette"),
-			forFolder("Reference", "reference"),
 			forFolder("Source control", "git"),
-			forFolder("History", "history"),
-			forFolder("Health", "health"),
-			forFolder("Agent", "agent"),
+			forFolder("Run and Debug", "debug-panel"),
+			forFolder("Docs", "docs"),
+			sub("More Views", [
+				forFolder("Document outline", "objects"),
+				forFolder("Palette", "palette"),
+				forFolder("Reference", "reference"),
+				forFolder("History", "history"),
+				forFolder("Health", "health"),
+				forFolder("Agent", "agent"),
+				"separator",
+				forFolder("Call graph", "graph"),
+			]),
 			"separator",
 			forFolder("Problems", "problems"),
 			forFolder("Output", "output"),
+			forFolder("Debug Console", "debug-console"),
 			forFolder("Terminal", "terminal"),
 			forFolder("New terminal", "terminal-new"),
-			forFolder("Call graph", "graph"),
 			"separator",
-			forFolder("Toggle side bar", "toggle-sidebar"),
-			forFolder("Toggle bottom panel", "toggle-panel"),
-			forFolder("Toggle maximized panel", "toggle-panel-maximize"),
-			forFolder("Toggle right panel", "toggle-right-panel"),
-			{ label: "Hide the menu bar", command: "toggle-menu-bar" },
-			forFolder("Reset the layout", "reset-layout"),
-			"separator",
-			forFile("Split editor", "split"),
-			forFile("Toggle blocks view", "blocks"),
-			forFile("Toggle Markdown Live / Read view", "toggle-markdown-mode"),
-			forFile("Split Read preview to side", "split-markdown-read"),
-			{ label: "Toggle Markdown reading highlight", command: "toggle-markdown-reading-highlight" },
 			{ label: "Toggle word wrap", command: "word-wrap" },
-			"separator",
-			{ label: "Zoom in", command: "zoom-in" },
-			{ label: "Zoom out", command: "zoom-out" },
-			{ label: "Reset zoom", command: "zoom-reset" },
 		],
 	},
 	{
@@ -192,31 +265,62 @@ export const MENU_BAR: BarMenu[] = [
 			forFolder("Back", "go-back"),
 			forFolder("Forward", "go-forward"),
 			"separator",
+			sub("Switch Editor", [
+				forFile("Tab used before", "recent-tab"),
+				forFile("Next tab", "next-tab"),
+				forFile("Previous tab", "previous-tab"),
+			]),
+			"separator",
 			forFolder("Go to file…", "quick-open"),
 			forFolder("Go to symbol in the workspace…", "symbols"),
 			forFile("Go to symbol in file…", "quick-outline"),
 			{ label: "Go to line…", command: "go-to-line", needs: "text" },
 			"separator",
-			forFolder("Switch active working ticket…", "switch-active-ticket"),
-			forFolder("Open active ticket to side", "open-active-ticket-side"),
-			forFile("Open governing doc…", "open-governing-doc"),
-			forFile("Open schema doc at cursor…", "open-schema-at-cursor"),
-			forFile("Open link at cursor", "open-link"),
-			forFile("Git line blame (commit & ticket)", "git-blame-line"),
-			"separator",
-			forFile("Fold all headings", "md-fold-all"),
-			forFile("Unfold all headings", "md-unfold-all"),
-			"separator",
 			text("Go to definition", "editor.action.revealDefinition"),
 			text("Go to references", "editor.action.goToReferences"),
 			text("Go to bracket", "editor.action.jumpToBracket"),
 			"separator",
+			sub("Project & Docs", [
+				forFolder("Switch active working ticket…", "switch-active-ticket"),
+				forFolder("Open active ticket to side", "open-active-ticket-side"),
+				"separator",
+				forFile("Open governing doc…", "open-governing-doc"),
+				forFile("Open schema doc at cursor…", "open-schema-at-cursor"),
+				forFile("Open link at cursor", "open-link"),
+				forFile("Git line blame (commit & ticket)", "git-blame-line"),
+				"separator",
+				forFile("Fold all headings", "md-fold-all"),
+				forFile("Unfold all headings", "md-unfold-all"),
+			]),
+			"separator",
 			text("Next problem", "editor.action.marker.nextInFiles"),
 			text("Previous problem", "editor.action.marker.prevInFiles"),
+		],
+	},
+	{
+		name: "Run",
+		letter: "r",
+		entries: [
+			forFolder("Start Debugging", "debug-run"),
+			forFolder("Stop Debugging", "debug-stop"),
 			"separator",
-			forFile("Tab used before", "recent-tab"),
-			forFile("Next tab", "next-tab"),
-			forFile("Previous tab", "previous-tab"),
+			forFolder("Continue", "debug-continue"),
+			forFolder("Pause", "debug-pause"),
+			forFolder("Step Over", "debug-step-over"),
+			forFolder("Step Into", "debug-step-into"),
+			forFolder("Step Out", "debug-step-out"),
+			forFolder("Step Back", "debug-step-back"),
+			"separator",
+			{ label: "Toggle Breakpoint", command: "debug-toggle-breakpoint", needs: "text" },
+			sub("New Breakpoint", [
+				{ label: "Conditional Breakpoint…", command: "debug-conditional-breakpoint", needs: "text" },
+				{ label: "Logpoint…", command: "debug-logpoint", needs: "text" },
+			]),
+			forFolder("Remove All Breakpoints", "debug-clear-breakpoints"),
+			"separator",
+			forFolder("Show Run and Debug", "debug-panel"),
+			forFolder("Show Debug Console", "debug-console"),
+			{ label: "Debugger Settings…", command: "debug-settings" },
 		],
 	},
 	{
@@ -239,10 +343,89 @@ const WHY: Record<Needs, string> = {
 
 /** Why an entry cannot run now, in a few words; "" when it can. */
 export function missing(entry: BarEntry, has: Has): string {
-	if (entry === "separator" || !("needs" in entry) || !entry.needs) return "";
+	if (entry === "separator" || isBarSubmenu(entry) || !("needs" in entry) || !entry.needs) return "";
 	// A file shown as text is a file, and a file is in a folder or on its own: each is asked for by name.
 	if (entry.needs === "text" && !has.file) return WHY.file;
 	return has[entry.needs] ? "" : WHY[entry.needs];
+}
+
+// --- Pure Open Recent helpers (MRU list management & compact path display) ---
+
+/** Moves `path` to the front of a bounded MRU list, deduplicating by `keyOf`. */
+export function mergeRecentPath(list: readonly string[], path: string, limit = 25, keyOf: (p: string) => string = (p) => p): string[] {
+	const trimmed = path.trim();
+	if (!trimmed) return [...list].slice(0, limit);
+	const key = keyOf(trimmed);
+	return [trimmed, ...list.filter((item) => keyOf(item) !== key)].slice(0, limit);
+}
+
+/** Updates a recent-path MRU list in place after a file or folder rename, deduplicating collisions. */
+export function applyRecentPathRename(
+	list: readonly string[],
+	rename: (p: string) => string,
+	keyOf: (p: string) => string = (p) => p,
+): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const p of list) {
+		const next = rename(p);
+		const k = keyOf(next);
+		if (seen.has(k)) continue;
+		seen.add(k);
+		out.push(next);
+	}
+	return out;
+}
+
+/** Removes deleted files or directories from a recent-path MRU list. */
+export function applyRecentPathDelete(
+	list: readonly string[],
+	gone: (p: string) => boolean,
+	keyOf: (p: string) => string = (p) => p,
+): string[] {
+	return list.filter((p) => !gone(keyOf(p)));
+}
+
+/** Formats a path compactly for menu/QuickPick secondary hints, collapsing home prefixes and keeping trailing segments. */
+export function compactRecentPath(rawPath: string, maxLen = 36): string {
+	const norm = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
+	if (!norm) return "";
+	const homeShort = norm.replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)/, "~").replace(/^[A-Za-z]:\/Users\/[^/]+(?=\/|$)/i, "~");
+	if (homeShort.length <= maxLen) return homeShort;
+	const parts = homeShort.split("/").filter(Boolean);
+	if (parts.length <= 1) return `…${homeShort.slice(-(maxLen - 1))}`;
+	let tail = parts[parts.length - 1]!;
+	for (let i = parts.length - 2; i >= 0; i--) {
+		const candidate = `${parts[i]}/${tail}`;
+		if (candidate.length + 2 > maxLen) break;
+		tail = candidate;
+	}
+	const prefix = homeShort.startsWith("~/") ? "~/" : "";
+	const prefixed = prefix && !tail.startsWith("~") ? `${prefix}…/${tail}` : `…/${tail}`;
+	return prefixed.length <= maxLen + 4 ? prefixed : `…/${tail}`;
+}
+
+/** Formats a recent folder for menu/QuickPick display: folder name as label, parent directory as quiet hint. */
+export function formatRecentFolderItem(fullPath: string): { label: string; hint: string } {
+	const label = baseName(fullPath) || fullPath;
+	const parent = dirName(fullPath);
+	const hint = parent && parent !== fullPath ? compactRecentPath(parent, 32) : "";
+	return { label, hint };
+}
+
+/** Formats a recent workspace file for menu/QuickPick display: file name as label, workspace-relative folder as quiet hint. */
+export function formatRecentFileItem(fullPath: string, workspaceRoot: string | null): { label: string; hint: string } {
+	const label = baseName(fullPath) || fullPath;
+	if (workspaceRoot) {
+		const rel = relativeTo(workspaceRoot, fullPath);
+		const relDir = dirName(rel);
+		if (relDir && relDir !== "." && relDir !== rel) {
+			return { label, hint: compactRecentPath(relDir, 30) };
+		}
+		return { label, hint: "" };
+	}
+	const parent = dirName(fullPath);
+	return { label, hint: parent && parent !== fullPath ? compactRecentPath(parent, 30) : "" };
 }
 
 /**
