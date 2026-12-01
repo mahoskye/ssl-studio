@@ -6,9 +6,9 @@ import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { monaco } from "../editor/monaco";
 import { docAuditData } from "../docAudit";
 import { diagnostics, type Diagnostic } from "../lsp/session";
-import { activePath, canonical, displayName, isUntitled, openFile, state } from "../state";
+import { activePath, canonical, displayName, isInsideWorkspace, isUntitled, openFile, relativeInWorkspace, state } from "../state";
 import { docIssueCode } from "../../shared/contextMenu";
-import { baseName, dirName, isInside, relativeTo } from "../../shared/paths";
+import { baseName, dirName } from "../../shared/paths";
 import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
 import { Menu } from "../Menu";
 import { focusRowsBelow, Row, Rows } from "./Rows";
@@ -318,7 +318,7 @@ export function Problems() {
 
 	const rel = (uri: string) => {
 		if (isUntitled(uri)) return displayName(uri);
-		return relativeTo(state.workspace?.root, problemPath(uri));
+		return relativeInWorkspace(problemPath(uri));
 	};
 
 	const openCanonPaths = createMemo(() => {
@@ -379,10 +379,9 @@ export function Problems() {
 		const path = activePath();
 		if (!path) return null;
 		const name = isUntitled(path) ? displayName(path) : baseName(path);
-		const root = state.workspace?.root;
 		let dir = "";
-		if (!isUntitled(path) && root && isInside(root, path)) {
-			const r = relativeTo(root, path).split("\\").join("/");
+		if (!isUntitled(path) && isInsideWorkspace(path)) {
+			const r = relativeInWorkspace(path).split("\\").join("/");
 			const d = dirName(r);
 			dir = d === "." || d === r ? "" : d;
 		}

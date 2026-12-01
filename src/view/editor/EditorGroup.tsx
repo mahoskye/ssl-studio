@@ -12,7 +12,8 @@ import { tabShown } from "../recentTabs";
 import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "./monaco";
-import { activePath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, isUntitled, keepTab, markdownMode, moveTab, newUntitled, notify, openFile, openToSide, planMode, revealSignal, revert, save, saveAll, saveSetting, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook } from "../state";
+import { activePath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isUntitled, keepTab, markdownMode, moveTab, newUntitled, notify, openFile, openToSide, planMode, relativeInWorkspace, revealSignal, revert, save, saveAll, saveSetting, setFolderReadOnly, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook } from "../state";
+import { choose } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { requestHealthScope } from "../panels/healthModel";
 import { showPanel } from "../panels/registry";
@@ -26,7 +27,7 @@ import { flatRegions, regionColor, symbolPath } from "./regions";
 import { BlocksView } from "../blocks/BlocksView";
 import { isPlanPath } from "../plan/model";
 import { PlanView } from "../plan/PlanView";
-import { baseName, dirName, isInside, relativePath, relativeTo } from "../../shared/paths";
+import { baseName, dirName, relativePath, relativeTo } from "../../shared/paths";
 import { linkWritten } from "../../shared/docLinks";
 import { DRAG_TYPE, dragEffect, dropEffectFor, droppedFileNote, droppedInComment, droppedNoteLanguage, effectAllowedFor, extractCommentSpans } from "../../shared/editorDocHelpers";
 import { sslCommentSpans } from "./textmate";
@@ -128,10 +129,11 @@ export function EditorGroup(props: { index: number }) {
 	const activeLang = () => (state.kindVersion >= 0 && group().active ? documents.get(group().active!)?.model.getLanguageId() : undefined);
 	const isSsl = () => activeLang() === "ssl" && !showFile();
 	const isSql = () => (activeLang() === "sql" || activeLang() === "pgsql" || activeLang() === "mysql") && !showFile();
+	const activeReadOnly = () => isPathReadOnly(group().active);
 	const canFormat = () => {
 		const path = group().active;
 		const lang = activeLang();
-		if (!path || !lang || showFile() || isPlan()) return false;
+		if (!path || !lang || showFile() || isPlan() || activeReadOnly()) return false;
 		return lang === "ssl" || canFormatNonSsl(lang, path);
 	};
 	const formatDisabled = () => activeLang() === "ssl" && state.lsp.state !== "running";
@@ -233,6 +235,13 @@ export function EditorGroup(props: { index: number }) {
 	const folioFolder = () => {
 		const path = group().active;
 		if (!path || isUntitled(path)) return "";
+		if (isMultiRootWorkspace()) {
+			const owner = folderForPath(path);
+			if (owner) {
+				const relDir = relativeTo(owner.path, dirName(path));
+				return relDir && relDir !== "." ? `${owner.name}/${relDir}` : owner.name;
+			}
+		}
 		const rel = relativeTo(state.workspace?.root, dirName(path));
 		return rel === "." ? "" : rel;
 	};
@@ -548,8 +557,9 @@ export function EditorGroup(props: { index: number }) {
 			indentOnType: Boolean(state.settings.indentOnType),
 			ctrlClickAddsCursor: state.settings.ctrlClickAddsCursor,
 			rulerList: rulers(),
+			readOnly: activeReadOnly(),
 		}),
-		({ ed, index, path, monacoShown, fontSize, codeFontSetting, minimapEnabled, wordWrap, inlayHints, indentOnType, ctrlClickAddsCursor, rulerList }) => {
+		({ ed, index, path, monacoShown, fontSize, codeFontSetting, minimapEnabled, wordWrap, inlayHints, indentOnType, ctrlClickAddsCursor, rulerList, readOnly }) => {
 			if (!ed) return;
 			const activeCodeFont = codeFontSetting?.trim() ? resolveFontStack(codeFontSetting, DEFAULT_CODE_FONT) : codeFont || undefined;
 			const options: monaco.editor.IEditorOptions & monaco.editor.IGlobalEditorOptions = {
@@ -561,6 +571,8 @@ export function EditorGroup(props: { index: number }) {
 				autoIndent: indentOnType ? "full" : "keep",
 				multiCursorModifier: ctrlClickAddsCursor === false ? "alt" : "ctrlCmd",
 				rulers: rulerList,
+				readOnly,
+				readOnlyMessage: { value: "This folder is marked read-only. Unlock the folder to edit." },
 				lineNumbers: "on",
 				lineDecorationsWidth: 10,
 				renderLineHighlight: "line",
@@ -652,7 +664,7 @@ export function EditorGroup(props: { index: number }) {
 			if (path && at >= 0) queueMicrotask(() => tabs.get(path)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
 		},
 	);
-	const labels = () => tabLabels(group().tabs, state.workspace?.root);
+	const labels = () => tabLabels(group().tabs, state.workspace);
 	const activate = (path: string, focus = false) => {
 		setState((s) => {
 			s.activeGroup = props.index;
@@ -702,7 +714,7 @@ export function EditorGroup(props: { index: number }) {
 		const SIDE = "Open to the side";
 		const SIDE_READ = isMarkdown(path) ? "Open Read preview to the side" : "";
 		const untitled = isUntitled(path);
-		const inFolder = !untitled && Boolean(state.workspace && isInside(state.workspace.root, path));
+		const inFolder = !untitled && Boolean(state.workspace && isInsideWorkspace(path));
 		const bulkClose: RowMenuEntry[] = [
 			...(othersOf(g.tabs, g.pinned ?? [], path).length ? [OTHERS] : []),
 			...(rightOf(g.tabs, g.pinned ?? [], path).length ? [RIGHT] : []),
@@ -805,16 +817,22 @@ export function EditorGroup(props: { index: number }) {
 			return { label, keys: keysFor(id) || undefined, run: inThisGroup(() => found?.run()), disabled: !found || !path, why: found ? none : "Not available" };
 		};
 		const untitled = isUntitled(path);
+		const readOnly = isPathReadOnly(path);
+		const roWhy = "This folder is read-only";
+		const editCommand = (id: string, label: string): MenuItem => {
+			const baseItem = command(id, label);
+			return typeof baseItem === "string" || !readOnly ? baseItem : { ...baseItem, disabled: true, why: roWhy };
+		};
 		const hasOtherClosable = othersOf(g.tabs, g.pinned ?? [], path).length > 0;
 		return [
-			{ label: "Save", keys: keysFor("save") || undefined, run: inThisGroup(() => void save(path)), disabled: !path || (!state.dirty[path] && !untitled), why: path ? "Nothing to save" : none },
+			{ label: "Save", keys: keysFor("save") || undefined, run: inThisGroup(() => void save(path)), disabled: !path || readOnly || (!state.dirty[path] && !untitled), why: readOnly ? roWhy : path ? "Nothing to save" : none },
 			{ label: "Save all", keys: keysFor("save-all") || undefined, run: () => void saveAll(), disabled: !Object.values(state.dirty).some(Boolean), why: "Nothing to save" },
 			{ label: "Revert to the file on disk", run: inThisGroup(() => path && void revert(path)), disabled: !path || untitled || !state.dirty[path], why: !path ? none : untitled ? "Not saved on disk yet" : "No unsaved changes" },
 			"separator",
-			command("format", "Format document"),
+			editCommand("format", "Format document"),
 			command("copy-designer", "Copy for Designer"),
-			command("wrap-region", "Wrap the selected lines in a region…"),
-			command("tidy", "Tidy this file with the agent"),
+			editCommand("wrap-region", "Wrap the selected lines in a region…"),
+			editCommand("tidy", "Tidy this file with the agent"),
 			"separator",
 			{ label: "Split editor", keys: keysFor("split") || undefined, run: inThisGroup(split), disabled: !path, why: none },
 			{ label: "Close other tabs", run: inThisGroup(() => void closeOtherTabs(path, props.index)), disabled: !hasOtherClosable, why: "No other tabs" },
@@ -1027,6 +1045,7 @@ export function EditorGroup(props: { index: number }) {
 										pinned: Boolean(group().pinned?.includes(path)),
 										// Opened for a look by one click in a list: its name is in italics until it is kept.
 										preview: group().preview === path,
+										"read-only": isPathReadOnly(path),
 										"drop-before": dropAt()?.group === props.index && dropAt()?.before === path,
 									},
 								]}
@@ -1058,9 +1077,9 @@ export function EditorGroup(props: { index: number }) {
 									tabEl = el;
 									tabs.set(path, el);
 								}}
-								title={`${isUntitled(path) ? `${base(path)} (unsaved buffer)` : path}${state.conflicts[path] ? "\nChanged on disk since you opened it" : state.dirty[path] ? "\nUnsaved changes" : ""}${group().preview === path ? "\nOpened for a look: the next file clicked takes this tab. Double-click the tab, or press Enter on it, to keep it." : ""}`}
+								title={`${isUntitled(path) ? `${base(path)} (unsaved buffer)` : path}${isPathReadOnly(path) ? "\nRead-only workspace folder" : ""}${state.conflicts[path] ? "\nChanged on disk since you opened it" : state.dirty[path] ? "\nUnsaved changes" : ""}${group().preview === path ? "\nOpened for a look: the next file clicked takes this tab. Double-click the tab, or press Enter on it, to keep it." : ""}`}
 								tabindex={group().active === path ? 0 : -1}
-								aria-label={`${labels().get(path) ?? base(path)}${group().preview === path ? ", opened for a look" : ""}${group().pinned?.includes(path) ? ", pinned" : ""}${state.conflicts[path] ? ", changed on disk" : state.dirty[path] ? ", unsaved changes" : ""}`}
+								aria-label={`${labels().get(path) ?? base(path)}${isPathReadOnly(path) ? ", read-only" : ""}${group().preview === path ? ", opened for a look" : ""}${group().pinned?.includes(path) ? ", pinned" : ""}${state.conflicts[path] ? ", changed on disk" : state.dirty[path] ? ", unsaved changes" : ""}`}
 								aria-selected={group().active === path ? "true" : "false"}
 								aria-haspopup="menu"
 								onKeyDown={(e) => e.target === e.currentTarget && onTabKey(e, path)}
@@ -1097,6 +1116,9 @@ export function EditorGroup(props: { index: number }) {
 							>
 								<FileMark name={base(path)} />
 								<span class="name">{labels().get(path) ?? base(path)}</span>
+								<Show when={isPathReadOnly(path)}>
+									<Icon name="lock" class="tab-lock" />
+								</Show>
 								<Show when={state.conflicts[path]}>
 									<span class="conflict-mark" aria-label="changed on disk">
 										!
@@ -1280,6 +1302,24 @@ export function EditorGroup(props: { index: number }) {
 								</Show>
 							</div>
 							<div class="folio-actions">
+								<Show when={activeReadOnly()}>
+									<button
+										type="button"
+										class="folio-readonly-pill"
+										title={`“${folderForPath(group().active!)?.name ?? "This folder"}” is marked read-only. Click to unlock.`}
+										aria-label="Read-only folder. Click to unlock."
+										onClick={() => {
+											const folder = group().active ? folderForPath(group().active!) : null;
+											if (!folder) return;
+											void choose(`Unlock “${folder.name}” so files inside it can be edited?`, ["Make Writable"]).then((ans) => {
+												if (ans === "Make Writable") void setFolderReadOnly(folder.path, false);
+											});
+										}}
+									>
+										<Icon name="lock" />
+										<span>Read-only</span>
+									</button>
+								</Show>
 								<Show when={folioAlert()}>
 									{(alert) => (
 										<Show
@@ -1458,6 +1498,12 @@ export function EditorGroup(props: { index: number }) {
 							const model = editor.getModel();
 							const curPath = group().active;
 							if (!model || !curPath) return;
+							if (isPathReadOnly(curPath)) {
+								e.preventDefault();
+								e.stopPropagation();
+								notify("This folder is read-only. Unlock the folder to insert text.");
+								return;
+							}
 							e.preventDefault();
 							e.stopPropagation();
 							const hit = editor.getTargetAtClientPoint(e.clientX, e.clientY);
@@ -1472,10 +1518,9 @@ export function EditorGroup(props: { index: number }) {
 								const title = droppedDoc?.title?.trim() || baseName(droppedPath).replace(/\.[^.]+$/, "") || baseName(droppedPath);
 								snippet = `[${title}](${relLink})`;
 							} else if (noteLang) {
-								const root = state.workspace?.root;
 								const rel =
-									root && isInside(root, droppedPath)
-										? relativeTo(root, droppedPath).replace(/\\/g, "/")
+									state.workspace && isInsideWorkspace(droppedPath)
+										? relativeInWorkspace(droppedPath).replace(/\\/g, "/")
 										: relativePath(dirName(curPath), droppedPath).replace(/\\/g, "/");
 								// Where a comment is in SSL is the grammar's to say, the one the colours come from (ADR 0003).
 								// Null where it cannot be known, and then no comment is written (see `droppedFileNote`).
@@ -1493,10 +1538,9 @@ export function EditorGroup(props: { index: number }) {
 								}
 								snippet = note;
 							} else {
-								const root = state.workspace?.root;
 								snippet =
-									root && isInside(root, droppedPath)
-										? relativeTo(root, droppedPath).replace(/\\/g, "/")
+									state.workspace && isInsideWorkspace(droppedPath)
+										? relativeInWorkspace(droppedPath).replace(/\\/g, "/")
 										: relativePath(dirName(curPath), droppedPath).replace(/\\/g, "/");
 							}
 							const range = new monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column);

@@ -13,7 +13,7 @@ import { loadGrammar } from "./editor/textmate";
 import { registerProviders, session } from "./lsp/session";
 import { syncWorkspaceThreads } from "./agent/store";
 import { flushDebugPersistedState, hydrateActiveDebugSession, syncDebugWorkspace } from "./debug/store";
-import { canonical, keepUnsavedOnLeave, loadProject, loadRecentFilesForWorkspace, loadSettings, log, notify, notSavedText, refreshRecentFolders, reloadWithoutTabs, restoreTabs, saveAllUnasked, setState, state, unsavedPaths } from "./state";
+import { canonical, keepUnsavedOnLeave, loadProject, loadRecentFilesForWorkspace, loadSettings, log, notify, notSavedText, refreshRecentFolders, reloadWithoutTabs, restoreTabs, saveAllUnasked, setState, state, unsavedPaths, workspaceKey } from "./state";
 import { applyFonts, applyTheme, resolveTheme, shapeEditorMenus } from "./themes/themes";
 
 export const errors: string[] = [];
@@ -79,8 +79,10 @@ async function start() {
 			s.workspace = workspace;
 		});
 		syncWorkspaceThreads(canonical(workspace.root));
-		syncDebugWorkspace(canonical(workspace.root), workspace.root);
-		loadRecentFilesForWorkspace(workspace.root);
+		const wsKey = workspaceKey(workspace) ?? workspace.root;
+		if (wsKey !== workspace.root) syncDebugWorkspace(canonical(wsKey), workspace.root);
+		else syncDebugWorkspace(canonical(workspace.root), workspace.root);
+		loadRecentFilesForWorkspace(wsKey);
 		const lsp = await backend.lspState();
 		setState((s) => {
 			s.lsp = lsp;

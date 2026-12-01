@@ -207,7 +207,7 @@ describe("web.ts live HTTP & WebSocket hardening", () => {
 			const okPromise = nextReply();
 			ws.send(JSON.stringify({ id: 3, method: "workspace", args: [] }));
 			const okReply = await okPromise;
-			expect(okReply).toEqual({ id: 3, result: { root: wsDir, name: "ws" } });
+			expect(okReply).toMatchObject({ id: 3, result: { root: wsDir, name: "ws" } });
 
 			ws.close();
 		} finally {
@@ -632,12 +632,12 @@ describe("backend.ts security, dispatch, imports/exports, and lifecycle hardenin
 		try {
 			// Failed open() leaves workspace A intact and readable
 			await expect(backend.api.openFolder(join(rootTmp, "does-not-exist-xyz"))).rejects.toThrow();
-			expect(await backend.api.workspace()).toEqual({ root: wsA, name: "open-ws-a" });
+			expect(await backend.api.workspace()).toMatchObject({ root: wsA, name: "open-ws-a" });
 			expect((await backend.api.read(join(wsA, "a.ssl"))).text).toBe(":RETURN 'A';\n");
 
 			// Concurrent open() resolves cleanly to the latest requested workspace
 			await Promise.all([backend.api.openFolder(wsB), backend.api.openFolder(wsC)]);
-			expect(await backend.api.workspace()).toEqual({ root: wsC, name: "open-ws-c" });
+			expect(await backend.api.workspace()).toMatchObject({ root: wsC, name: "open-ws-c" });
 			expect((await backend.api.read(join(wsC, "c.ssl"))).text).toBe(":RETURN 'C';\n");
 		} finally {
 			backend.dispose();

@@ -44,7 +44,7 @@ import { MenuBar } from "./MenuBar";
 import { useNavigation } from "./navigation";
 import { StatusBar } from "./StatusBar";
 import { applyFonts, applyTheme, resolveTheme } from "./themes/themes";
-import { activePath, dismiss, focusEditor, focusRequest, isTabsReady, keepForFolder, keepUnsavedSoon, markdownMode, notify, openFolder, planMode, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, tableTextMode, unsavedPaths, type PanelId } from "./state";
+import { activePath, dismiss, displayName, focusEditor, focusRequest, isPathReadOnly, isTabsReady, isUntitled, keepForFolder, keepUnsavedSoon, markdownMode, notify, openFolder, planMode, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, tableTextMode, unsavedPaths, type PanelId } from "./state";
 import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, loadOutlineMemory, loadPlanPaletteMemory, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, sideOf, togglePanel } from "./panels/registry";
 import { transitionOutlineAvailability, transitionPanelAvailability } from "./panels/outlineState";
 import { isPlanPath } from "./plan/model";
@@ -477,6 +477,21 @@ export function App() {
 			queueMicrotask(() => {
 				syncingPlanPalette = Math.max(0, syncingPlanPalette - 1);
 			});
+		},
+	);
+	// Keep browser tab / native window title synced with active file, read-only badge, and workspace name.
+	createEffect(
+		() => {
+			const ws = state.workspace;
+			const active = activePath();
+			const fileLabel = active ? `${displayName(active)}${!isUntitled(active) && isPathReadOnly(active) ? " [Read-only]" : ""}` : "";
+			if (!ws) return "SSL Studio";
+			return fileLabel ? `${fileLabel} — ${ws.name} — SSL Studio` : `${ws.name} — SSL Studio`;
+		},
+		(title) => {
+			if (typeof document !== "undefined" && document.title !== title) {
+				document.title = title;
+			}
 		},
 	);
 	// Record user-driven activation or deactivation of Palette while viewing a plan chart.

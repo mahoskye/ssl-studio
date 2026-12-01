@@ -919,7 +919,7 @@ describe("B9-4: the window is not closed over text still being typed, nor over u
 	test("the desktop host asks the guard on both ways to close, and the view answers a request by having the unsaved text kept (source text)", () => {
 		// Electrobun cannot be run here: these are the two ends the tests above stand between.
 		const host = readSrc("../src/bun/index.ts");
-		expect(host).toContain('window.on("will-close", (event: unknown) => {\n\tif (!backend.mayClose())');
+		expect(host).toMatch(/window\.on\("will-close", \(event: unknown\) => \{\s+if \(!backend\.mayClose\(\)\)/);
 		expect(host).toContain('Electrobun.events.on("before-quit"');
 		expect(host.match(/backend\.mayClose\(\)/g)?.length).toBe(2);
 		const view = readSrc("../src/view/state.ts");

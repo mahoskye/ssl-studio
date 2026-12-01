@@ -13,7 +13,7 @@ import { ask } from "../dialogs";
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
 import { chooseFromMenu } from "./RowMenu";
-import { notify, state } from "../state";
+import { isMultiRootWorkspace, notify, state, workspaceFolders } from "../state";
 
 type TerminalRuntime = {
 	id: string;
@@ -267,13 +267,14 @@ export function resetAllTerminalViews() {
 
 export const terminalCount = () => terminals().length;
 
-export async function createTerminal(profileId?: string, title?: string): Promise<TerminalInfo | null> {
+export async function createTerminal(profileId?: string, title?: string, cwd?: string): Promise<TerminalInfo | null> {
 	ensureBackendListeners();
 	void ensureProfilesLoaded();
 	try {
 		const created = await backend.terminalCreate({
 			profileId,
 			title,
+			...(cwd ? { cwd } : {}),
 			cols: 80,
 			rows: 24,
 		});
@@ -416,6 +417,15 @@ export function TerminalHeaderActions() {
 				label: "New Default Terminal",
 				run: () => void createTerminal(),
 			});
+		}
+		if (isMultiRootWorkspace()) {
+			items.push("separator");
+			for (const folder of workspaceFolders()) {
+				items.push({
+					label: `New Terminal in ${folder.name}`,
+					run: () => void createTerminal(undefined, folder.name, folder.path),
+				});
+			}
 		}
 		return items;
 	};

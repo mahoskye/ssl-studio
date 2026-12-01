@@ -154,7 +154,7 @@ import { chooseFromMenu, rowMenuOpen, type RowMenuEntry } from "../panels/RowMen
 import { FilterBox, filterToggle } from "../FilterBox";
 import { searchFor } from "../panels/Search";
 import { docs } from "../project";
-import { canonical, documents, holdsPendingEdit, notify, openFile, revealSignal, saveSetting, state, takeReveal, type Reveal } from "../state";
+import { canonical, documents, folderForPath, holdsPendingEdit, isPathReadOnly, notify, openFile, revealSignal, saveSetting, state, takeReveal, type Reveal } from "../state";
 import { CsvCodeCheckDialog } from "./CsvCodeCheckDialog";
 import { CsvFormatDialog } from "./CsvFormatDialog";
 import { registerTableColumnJump, registerTableFind } from "./liveBridge";
@@ -601,8 +601,17 @@ export function TableView(props: { path: string; group?: number }) {
 	 * with no header row made the file a comma-separated one, and so did a sort, a move or a delete that put a row
 	 * holding a bare comma first.
 	 */
+	const isReadOnly = () => isPathReadOnly(props.path);
+	const notifyReadOnly = () => {
+		const folder = folderForPath(props.path);
+		notify(`“${folder?.name ?? baseName(props.path)}” is marked read-only. Unlock the folder to edit this table.`);
+	};
 	const keptEdits = (edits: readonly OffsetTextEdit[]): readonly OffsetTextEdit[] | null => {
 		if (!model) return null;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return null;
+		}
 		const raw = model.getValue();
 		const readWith = parseCurrentCsv(raw).delimiter;
 		const kept = csvEditsKeepingDelimiter(raw, edits, readWith, csvDelimiterForPath(props.path));
@@ -1001,7 +1010,25 @@ export function TableView(props: { path: string; group?: number }) {
 		return style;
 	};
 	/** The cell currently being edited (either an existing row or the blank final ghost row). */
-	const [editing, setEditing] = createSignal<EditingCell | null>(null);
+	const [editing, setEditingRaw] = createSignal<EditingCell | null>(null);
+	const setEditing = (next: EditingCell | null | ((prev: EditingCell | null) => EditingCell | null)) => {
+		if (typeof next === "function") {
+			setEditingRaw((prev) => {
+				const resolved = next(prev);
+				if (resolved && isReadOnly()) {
+					notifyReadOnly();
+					return null;
+				}
+				return resolved;
+			});
+			return;
+		}
+		if (next && isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
+		setEditingRaw(next);
+	};
 	/** Live inline editor draft + custom cell picker popover state (replaces native `<datalist>`). */
 	const [editDraft, setEditDraft] = createSignal("");
 	const [editDirty, setEditDirty] = createSignal(false);
@@ -3207,6 +3234,10 @@ export function TableView(props: { path: string; group?: number }) {
 	/** Applies one edit of the text, from `start` up to `end`, as one undoable step. Nothing outside it is written (ADR 0002). */
 	const applyTextEdit = (edit: { start: number; end: number; text: string }) => {
 		if (!model) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const from = model.getPositionAt(edit.start);
 		const to = model.getPositionAt(edit.end);
 		model.pushStackElement();
@@ -3444,6 +3475,10 @@ export function TableView(props: { path: string; group?: number }) {
 	const applyFullText = (nextText: string, message?: string) => {
 		if (!model) return;
 		const fullRange = model.getFullModelRange();
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		model.pushStackElement();
 		model.pushEditOperations([], [{ range: fullRange, text: nextText }], () => null);
 		model.pushStackElement();
@@ -3459,6 +3494,10 @@ export function TableView(props: { path: string; group?: number }) {
 	 */
 	const applyTextEdits = (edits: readonly OffsetTextEdit[], message?: string) => {
 		if (!model) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const ops = [...edits]
 			.sort((a, b) => b.start - a.start || b.end - a.end)
 			.map((ed) => {

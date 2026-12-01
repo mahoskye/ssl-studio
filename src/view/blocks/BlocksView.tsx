@@ -23,7 +23,7 @@ import { lspAnswering, session } from "../lsp/session";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { noteCursor } from "../navigation";
 import { docs, isMarkdown } from "../project";
-import { canonical, documents, notify, openFile, setState, state } from "../state";
+import { canonical, documents, folderForPath, isPathReadOnly, notify, openFile, setState, state } from "../state";
 import { registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
 import {
 	baseIndentOf,
@@ -622,6 +622,13 @@ export function BlocksView(props: { path: string; group: number }) {
 	const canChange = (model: monaco.editor.ITextModel | undefined): model is monaco.editor.ITextModel => {
 		// A file that is closed has no blocks to change, and nothing to say.
 		const open = Boolean(model && !model.isDisposed());
+		if (isPathReadOnly(props.path)) {
+			if (open) {
+				const folder = folderForPath(props.path);
+				notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit blocks.`);
+			}
+			return false;
+		}
 		if (isTreeFresh(model)) return true;
 		if (open) notify(staleNotice(staleReason(state.lsp.state, session.answering), "change"));
 		return false;
@@ -643,6 +650,7 @@ export function BlocksView(props: { path: string; group: number }) {
 
 	/** Replaces lines start..end (1-based) with `text`, as one undoable edit (or open for a following `formatLines`). */
 	const replaceLines = (start: number, end: number, text: string | null, closeUndo = true) => {
+		if (isPathReadOnly(props.path)) return;
 		const model = doc()?.model;
 		if (!model || model.isDisposed()) return;
 		const eol = model.getEOL();
@@ -825,6 +833,11 @@ export function BlocksView(props: { path: string; group: number }) {
 	 * not be made yet and was kept, and opening the next would close it with what was typed in it.
 	 */
 	const beginEdit = (key: string) => {
+		if (isPathReadOnly(props.path)) {
+			const folder = folderForPath(props.path);
+			notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`);
+			return;
+		}
 		const open = editing();
 		if (open && open !== key) return notify("Another edit is still open here. Confirm it, or press Escape to drop it, first.");
 		setEditing(key);

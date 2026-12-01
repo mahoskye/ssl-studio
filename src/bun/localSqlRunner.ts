@@ -33,6 +33,8 @@ export type LocalSqlRunOptions = {
 	fixturePaths: string[];
 	/** Optional workspace root used to re-verify fixture confinement inside worker/direct calls. */
 	workspaceRoot?: string;
+	/** Optional list of workspace roots for multi-root workspaces. */
+	workspaceRoots?: string[];
 	rollback?: boolean;
 	maxRows?: number;
 };
@@ -772,8 +774,9 @@ function assertOnlyMainDatabase(db: Database): void {
 	}
 }
 
-function readBoundedSqlFile(filePath: string, workspaceRoot?: string): string {
-	if (workspaceRoot && !isPathInsideRoot(workspaceRoot, filePath, true)) {
+function readBoundedSqlFile(filePath: string, workspaceRoot?: string, workspaceRoots?: readonly string[]): string {
+	const roots = workspaceRoots?.length ? workspaceRoots : workspaceRoot ? [workspaceRoot] : [];
+	if (roots.length && !roots.some((r) => isPathInsideRoot(r, filePath, true))) {
 		throw new Error(`SQL fixture path is outside the workspace: ${filePath}`);
 	}
 	const st = statSync(filePath);
@@ -852,7 +855,7 @@ export function runLocalSqlDataSource(options: LocalSqlRunOptions): LocalSqlRunO
 		});
 		let totalFixtureBytes = 0;
 		for (const fixturePath of orderedFixtures) {
-			const fixtureSql = readBoundedSqlFile(fixturePath, options.workspaceRoot);
+			const fixtureSql = readBoundedSqlFile(fixturePath, options.workspaceRoot, options.workspaceRoots);
 			totalFixtureBytes += Buffer.byteLength(fixtureSql, "utf8");
 			if (totalFixtureBytes > MAX_TOTAL_FIXTURE_BYTES) {
 				throw new Error("Total SQL fixture size exceeds the 16 MB local runner limit.");
@@ -898,12 +901,15 @@ export function runLocalSqlDataSource(options: LocalSqlRunOptions): LocalSqlRunO
 				try {
 					const query = db.query(bound.sql);
 					try {
-						const uniqueNames = query.columnNames;
+						const rawNames = query.columnNames;
 						const declaredCount = query.declaredTypes.length;
-						const colCount = Math.max(uniqueNames.length, declaredCount);
+						const colCount = Math.max(rawNames.length, declaredCount);
 						if (colCount > 0) {
-							const hasDuplicateColumns = declaredCount > uniqueNames.length;
-							let columns = uniqueNames;
+							// Bun 1.3 deduplicates `query.columnNames` (`declaredCount > rawNames.length`);
+							// Bun 1.4+ returns all column names including duplicates (`new Set(rawNames).size < rawNames.length`).
+							const hasDuplicateColumns =
+								declaredCount > rawNames.length || new Set(rawNames).size < rawNames.length;
+							let columns = rawNames;
 							const renderedRows: unknown[][] = [];
 							const nullCells: boolean[][] = [];
 							let truncated = false;
@@ -916,7 +922,7 @@ export function runLocalSqlDataSource(options: LocalSqlRunOptions): LocalSqlRunO
 									try {
 										// Trailing newline guarantees any trailing `-- comment` in `bound.sql` never swallows `)`.
 										const cand = db.query(`SELECT * FROM (${bound.sql}\n) LIMIT ${maxRows + 1}`);
-										if (cand.columnNames.length === colCount) {
+										if (cand.columnNames.length === colCount && new Set(cand.columnNames).size === colCount) {
 											wrappedQuery = cand;
 										} else {
 											cand.finalize();

@@ -12,7 +12,7 @@ import { searchableText, searchableTextNow } from "../lsp/facts";
 import { review, openReview, type Check } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import { parseCustomAgentDocument, parsePromptFileDocument, parseSkillDocument, type AgentCustomizationsSnapshot } from "../../shared/agentCustomizations";
-import { activeDoc, activePath, applyText, canonical, documents, notify, openFile, save, scriptsCameTo, setState, state } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, isInsideWorkspace, notify, openFile, relativeInWorkspace, save, scriptsCameTo, setState, state } from "../state";
 import { agent, ask, chatSessionEpoch, chooseModel, clearEntries, clearSavedThreads, currentModel, currentModelNow, deleteThread, interrupt, isSessionBreak, pinThread, resume, safely, setAgent, start, startNewThread, stop, switchThread, syncWorkspaceThreads, type Entry } from "./store";
 import {
 	applySimpleUnifiedDiff,
@@ -82,9 +82,9 @@ export function openAgentWithDraft(text: string, opts?: AgentDraftOptions) {
 /** Attaches a workspace text file to the next Agent turn context and focuses the Agent panel. */
 export function attachFileToAgent(path: string) {
 	ensureAgentWorkspace();
-	const root = snapshot(state).workspace?.root;
-	if (!root || !isInside(root, path)) return notify("That file is not in this workspace.", "error");
-	const rel = relativeTo(root, path).replace(/\\/g, "/");
+	const ws = snapshot(state).workspace;
+	if (!ws || !isInsideWorkspace(path, ws)) return notify("That file is not in this workspace.", "error");
+	const rel = relativeInWorkspace(path, ws).replace(/\\/g, "/");
 	if (!isAllowedContextPath(rel)) return notify("Hidden files and dotfiles cannot be attached to Agent context.", "error");
 	const key = canonical(path);
 	setAgentCtx((s) => {
@@ -218,10 +218,10 @@ export function currentAgentContext(): { includeWork: boolean; ticket: string; w
 	const auto = resolvedAutoTicketNow();
 	const ticket = picked === null ? auto : picked;
 	const includeWork = Boolean(ticket) && (picked !== null || untrack(withWork));
-	const root = snapshot(state).workspace?.root ?? "";
-	const safeFiles = !root
+	const ws = snapshot(state).workspace;
+	const safeFiles = !ws
 		? []
-		: ctx.attachedFiles.filter((f) => isInside(root, f.path) && isAllowedContextPath(relativeTo(root, f.path)));
+		: ctx.attachedFiles.filter((f) => isInsideWorkspace(f.path, ws) && isAllowedContextPath(relativeInWorkspace(f.path, ws)));
 	return {
 		includeWork,
 		ticket,
@@ -762,9 +762,9 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 	const curActive = activePath() || "";
 	const openCur = preferredPath || curActive;
 	const candidates: { label: string; path: string }[] = [];
-	if (openCur && isInside(root, openCur) && isAllowedContextPath(relativeTo(root, openCur))) {
+	if (openCur && isInsideWorkspace(openCur) && isAllowedContextPath(relativeInWorkspace(openCur))) {
 		const tag = preferredPath && canonical(preferredPath) !== canonical(curActive) ? "(from turn)" : "(active file)";
-		candidates.push({ label: `${relativeTo(root, openCur)} ${tag}`, path: openCur });
+		candidates.push({ label: `${relativeInWorkspace(openCur)} ${tag}`, path: openCur });
 	}
 	const PICK_OTHER = "Choose another workspace file…";
 	let targetPath = candidates[0]?.path ?? "";
@@ -778,14 +778,14 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 			title: "Select workspace file to diff against",
 			root,
 		});
-		if (!chosen || !isInside(root, chosen.path)) return;
-		if (!isAllowedContextPath(relativeTo(root, chosen.path))) {
+		if (!chosen || !isInsideWorkspace(chosen.path)) return;
+		if (!isAllowedContextPath(relativeInWorkspace(chosen.path))) {
 			return notify("Hidden files and dotfiles cannot be modified from an Agent diff proposal.", "error");
 		}
 		targetPath = chosen.path;
 	}
 
-	const rel = relativeTo(root, targetPath).replace(/\\/g, "/");
+	const rel = relativeInWorkspace(targetPath).replace(/\\/g, "/");
 	const target = await readReviewTarget(targetPath);
 	if ("refused" in target) return notify(reviewTargetRefusal(rel, target) ?? `${rel} could not be read.`, "error");
 	const original = target.text;
@@ -1646,8 +1646,8 @@ export function AgentPanel() {
 			pinnedLabel: ticket() || "Ticket",
 			exclude: curAttached.map((f) => f.path),
 		});
-		if (!picked || snapshot(state).workspace?.root !== root || !isInside(root, picked.path)) return;
-		const rel = relativeTo(root, picked.path).replace(/\\/g, "/");
+		if (!picked || snapshot(state).workspace?.root !== root || !isInsideWorkspace(picked.path, snapshot(state).workspace)) return;
+		const rel = relativeInWorkspace(picked.path, snapshot(state).workspace).replace(/\\/g, "/");
 		if (!isAllowedContextPath(rel)) {
 			notify("Hidden files and dotfiles cannot be attached to Agent context.", "error");
 			return;

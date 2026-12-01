@@ -72,7 +72,7 @@ import { DebugSettingsSection } from "./settings/DebugSettingsSection";
 import { clearSessionAuthSecret } from "./debug/store";
 import { SettingsJsonEditor } from "./settings/SettingsJsonEditor";
 import { StorageLimitsSection } from "./settings/StorageLimitsSection";
-import { loadSettings, notify, refreshInfo, restartLsp, saveSetting, setState, state, syncLivePreviewMode } from "./state";
+import { canonical, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, loadSettings, notify, refreshInfo, restartLsp, saveSetting, setState, state, syncLivePreviewMode, workspaceFolders } from "./state";
 import { openStyleProfile } from "./StyleProfile";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 
@@ -89,15 +89,24 @@ const onMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigat
 const [modalOpen, setModalOpen] = createSignal(false);
 const [settingsQuery, setSettingsQuery] = createSignal("");
 const [activeScope, setActiveScope] = createSignal<SettingsScope>("user");
+const [selectedFolderRoot, setSelectedFolderRoot] = createSignal("");
 const [activeCategory, setActiveCategory] = createSignal<NavCategory>("all");
 const [jsonMode, setJsonMode] = createSignal(false);
-const [layers, setLayers] = createSignal<SettingsLayers>({ user: {}, workspace: {} });
+const [layers, setLayers] = createSignal<SettingsLayers>({ user: {}, workspace: {}, folder: {} });
 const [layersNonce, setLayersNonce] = createSignal(0);
 
-function refreshLayers() {
-	return backend.settings().then(
+function effectiveFolderRoot(): string | undefined {
+	const folders = workspaceFolders();
+	if (!folders.length) return undefined;
+	const chosen = selectedFolderRoot();
+	if (chosen && folders.some((f) => canonical(f.path) === canonical(chosen))) return chosen;
+	return folders.find((f) => f.primary)?.path ?? folders[0]?.path;
+}
+
+function refreshLayers(folderRoot = activeScope() === "folder" ? effectiveFolderRoot() : undefined) {
+	return backend.settings(folderRoot).then(
 		(s) => {
-			setLayers({ user: s.user, workspace: s.workspace });
+			setLayers({ user: s.user, workspace: s.workspace, folder: s.folder ?? {} });
 			setLayersNonce((n) => n + 1);
 		},
 		() => {},
@@ -243,21 +252,42 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 	const [keyContextFilter, setKeyContextFilter] = createSignal<ShortcutContextFilter>("all");
 	const chordFirst = () => (chord() && chord()!.id === capturing() ? chord()!.first : "");
 
-	// Reset workspace scope back to User when no workspace is open.
+	// Reset workspace/folder scope cleanly when no workspace is open or workspace returns to single-root.
 	createEffect(
-		() => !state.workspace && activeScope() === "workspace",
-		(reset) => {
-			if (reset) setActiveScope("user");
+		() => ({ hasWs: Boolean(state.workspace), multi: isMultiRootWorkspace(), scope: activeScope() }),
+		({ hasWs, multi, scope }) => {
+			if (!hasWs && scope !== "user") setActiveScope("user");
+			else if (hasWs && !multi && scope === "folder") setActiveScope("workspace");
 		},
 	);
 
-	// Reload layers whenever workspace changes or the Settings tab opens.
+	// Reload layers whenever workspace, selected folder, scope, or Settings tab visibility changes.
 	createEffect(
-		() => [state.workspace?.root ?? "", state.centerView === "settings" || modalOpen()] as const,
-		([, visible]) => {
-			if (visible) void refreshLayers();
+		() => [state.workspace?.root ?? "", activeScope(), effectiveFolderRoot() ?? "", state.centerView === "settings" || modalOpen()] as const,
+		([, , folderRoot, visible]) => {
+			if (visible) void refreshLayers(activeScope() === "folder" ? folderRoot || undefined : undefined);
 		},
 	);
+
+	const selectedFolder = createMemo(() => {
+		const root = effectiveFolderRoot();
+		if (!root) return null;
+		return workspaceFolders().find((f) => canonical(f.path) === canonical(root)) ?? null;
+	});
+
+	const workspaceScopeReadOnly = createMemo(() => {
+		const ws = state.workspace;
+		if (!ws) return false;
+		if (ws.workspaceFile) return isPathReadOnly(ws.workspaceFile);
+		return isPrimaryReadOnly();
+	});
+
+	const scopeReadOnly = createMemo(() => {
+		const sc = activeScope();
+		if (sc === "user") return false;
+		if (sc === "folder") return Boolean(selectedFolder()?.readOnly);
+		return workspaceScopeReadOnly();
+	});
 
 	const scopeOf = (key: keyof Settings): SettingsScope => {
 		if (USER_ONLY_SETTING_KEYS.has(key)) return "user";
@@ -265,8 +295,16 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		return activeScope();
 	};
 
+	const targetFolderRootFor = (scope: SettingsScope): string | undefined =>
+		scope === "folder" ? effectiveFolderRoot() : undefined;
+
 	const save = async <K extends keyof Settings>(key: K, value: Settings[K] | null): Promise<boolean> => {
-		const saved = Boolean(await saveSetting({ [key]: value } as SettingsPatch, scopeOf(key)));
+		const sc = scopeOf(key);
+		if (sc !== "user" && scopeReadOnly()) {
+			notify("Cannot modify settings in a read-only workspace or folder scope.", "error");
+			return false;
+		}
+		const saved = Boolean(await saveSetting({ [key]: value } as SettingsPatch, sc, targetFolderRootFor(sc)));
 		await refreshLayers();
 		if (key === "lspPath" && saved) await restartLsp();
 		else if (key === "agentServerUrl" && saved) await refreshInfo();
@@ -604,17 +642,27 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		return isThemeMaterial(state.settings.themeMaterial) ? state.settings.themeMaterial : DEFAULT_MATERIAL;
 	};
 	const pickTone = async (tone: "system" | ThemeTone): Promise<boolean> => {
+		const sc = scopeOf("theme");
+		if (sc !== "user" && scopeReadOnly()) {
+			notify("Cannot modify settings in a read-only workspace or folder scope.", "error");
+			return false;
+		}
 		const mat = activeMaterial();
 		const patch: SettingsPatch =
 			tone === "system" ? { theme: "system", themeMaterial: mat } : { theme: oklchThemeId(tone, mat), themeMaterial: mat };
-		const saved = Boolean(await saveSetting(patch, scopeOf("theme")));
+		const saved = Boolean(await saveSetting(patch, sc, targetFolderRootFor(sc)));
 		await refreshLayers();
 		return saved;
 	};
 	const pickMaterial = (mat: ThemeMaterial) => {
+		const sc = scopeOf("theme");
+		if (sc !== "user" && scopeReadOnly()) {
+			notify("Cannot modify settings in a read-only workspace or folder scope.", "error");
+			return;
+		}
 		const p = parsedOklch();
 		const nextTheme = state.settings.theme === "system" ? "system" : oklchThemeId(p?.tone ?? DEFAULT_DARK_TONE, mat);
-		void saveSetting({ theme: nextTheme, themeMaterial: mat }, scopeOf("theme")).then(refreshLayers);
+		void saveSetting({ theme: nextTheme, themeMaterial: mat }, sc, targetFolderRootFor(sc)).then(() => refreshLayers());
 	};
 
 	const categoryCount = (catId: SettingsCategoryId): number => {
@@ -642,6 +690,10 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		void layersNonce();
 		return state.workspace ? countModifiedSettings(layers(), "workspace") : 0;
 	});
+	const folderModCount = createMemo(() => {
+		void layersNonce();
+		return isMultiRootWorkspace() ? countModifiedSettings(layers(), "folder") : 0;
+	});
 
 	const filterMenuItems = (): MenuItem[] => {
 		const pq = parsedQuery();
@@ -668,12 +720,15 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		const meta = () => SETTINGS_SCHEMA_MAP.get(p.setting)!;
 		const catLabel = () => SETTINGS_CATEGORIES.find((c) => c.id === meta().category)?.label ?? "";
 		const ids = { control: createUniqueId(), label: createUniqueId(), hint: createUniqueId() };
-		const locked = () => activeScope() === "workspace" && USER_ONLY_SETTING_KEYS.has(p.setting);
-		const modified = () => !locked() && isSettingDefinedInScope(p.setting, layers(), activeScope());
+		const userOnlyLocked = () => activeScope() !== "user" && USER_ONLY_SETTING_KEYS.has(p.setting);
+		const locked = () => userOnlyLocked() || scopeReadOnly();
+		const modified = () => !userOnlyLocked() && isSettingDefinedInScope(p.setting, layers(), activeScope());
 		const note = () => settingScopeNote(p.setting, layers(), activeScope(), Boolean(state.workspace));
 		const resetSetting = async () => {
+			if (scopeReadOnly()) return;
+			const sc = scopeOf(p.setting);
 			if (p.setting === "theme") {
-				await saveSetting({ theme: null, themeMaterial: null }, scopeOf("theme"));
+				await saveSetting({ theme: null, themeMaterial: null }, sc, targetFolderRootFor(sc));
 				await refreshLayers();
 				return;
 			}
@@ -697,16 +752,22 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 								</span>
 							)}
 						</Show>
-						<Show when={locked()}>
+						<Show when={userOnlyLocked()}>
 							<button type="button" class="link settings-unlock-link" onClick={() => setActiveScope("user")}>
 								Edit in User
 							</button>
 						</Show>
-						<Show when={modified()}>
+						<Show when={modified() && !scopeReadOnly()}>
 							<button
 								type="button"
 								class="settings-reset-btn"
-								title={activeScope() === "workspace" ? `Clear workspace override for ${meta().label}` : `Reset ${meta().label} to default`}
+								title={
+									activeScope() === "folder"
+										? `Clear folder override for ${meta().label}`
+										: activeScope() === "workspace"
+											? `Clear workspace override for ${meta().label}`
+											: `Reset ${meta().label} to default`
+								}
 								aria-label={`Reset ${meta().label}`}
 								onClick={() => void resetSetting()}
 							>
@@ -894,12 +955,61 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 						class={["settings-scope-tab", { active: activeScope() === "workspace" }]}
 						onClick={() => state.workspace && setActiveScope("workspace")}
 					>
+						<Show when={workspaceScopeReadOnly()}>
+							<Icon name="lock" />
+						</Show>
 						<span>Workspace{state.workspace ? ` (${state.workspace.name})` : ""}</span>
 						<Show when={wsModCount() > 0}>
 							<span class="settings-tab-count">{wsModCount()}</span>
 						</Show>
 					</button>
+					<Show when={isMultiRootWorkspace()}>
+						<button
+							type="button"
+							role="tab"
+							aria-selected={activeScope() === "folder" ? "true" : "false"}
+							title="Per-folder settings overrides (.ssl-studio/settings.json inside a folder)"
+							class={["settings-scope-tab", { active: activeScope() === "folder" }]}
+							onClick={() => setActiveScope("folder")}
+						>
+							<Show when={selectedFolder()?.readOnly}>
+								<Icon name="lock" />
+							</Show>
+							<span>Folder</span>
+							<Show when={folderModCount() > 0}>
+								<span class="settings-tab-count">{folderModCount()}</span>
+							</Show>
+						</button>
+						<Show when={activeScope() === "folder"}>
+							<select
+								class="settings-folder-select"
+								aria-label="Target workspace folder"
+								value={effectiveFolderRoot() ?? ""}
+								onChange={(e) => setSelectedFolderRoot(e.currentTarget.value)}
+							>
+								<For each={workspaceFolders()}>
+									{(f) => (
+										<option value={f.path}>
+											{f.name}
+											{f.primary ? " (Primary)" : ""}
+											{f.readOnly ? " — Read-only" : ""}
+										</option>
+									)}
+								</For>
+							</select>
+						</Show>
+					</Show>
 				</div>
+				<Show when={scopeReadOnly()}>
+					<div class="panel-ro-banner settings-ro-banner" role="status">
+						<Icon name="lock" />
+						<span>
+							{activeScope() === "folder" && selectedFolder()
+								? `“${selectedFolder()!.name}” is read-only — folder settings cannot be edited until unlocked.`
+								: "Workspace settings are read-only — unlock the Primary folder (or save the workspace to a writable .ssl-workspace file), or edit in User scope."}
+						</span>
+					</div>
+				</Show>
 			</div>
 
 			<Show
@@ -907,6 +1017,8 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 				fallback={
 					<SettingsJsonEditor
 						scope={activeScope()}
+						folderRoot={activeScope() === "folder" ? effectiveFolderRoot() : undefined}
+						readOnly={scopeReadOnly()}
 						onSaved={async (savedScope, prevEffectiveModel) => {
 							const prevLsp = layers().user.lspPath;
 							const prevUserModel = layers().user.agentModel;
@@ -961,6 +1073,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 
 					{/* Right Settings Content */}
 					<div class="settings-content">
+						<fieldset class="settings-ro-fieldset" disabled={scopeReadOnly()}>
 						<Show when={showCat("appearance")}>
 							<section class="settings-group" aria-label="Appearance">
 								<h3>Appearance</h3>
@@ -1548,6 +1661,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 								</div>
 							</section>
 						</Show>
+						</fieldset>
 
 						<Show when={!anySettingVisible()}>
 							<p class="settings-empty">

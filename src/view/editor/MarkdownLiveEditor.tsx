@@ -43,6 +43,7 @@ import { exportDocAs, recordDocApproval } from "../projectDocs";
 import {
 	canonical,
 	documents,
+	isPathReadOnly,
 	notify,
 	openFile,
 	openedForALook,
@@ -194,7 +195,8 @@ async function readFileText(path: string): Promise<string> {
 export function MarkdownLiveEditor(props: { path: string; group: number; mode?: "live" | "read" }) {
 	const doc = documents.get(props.path);
 	const model = doc?.model;
-	const isRead = () => props.mode === "read";
+	const isReadOnlyFile = () => isPathReadOnly(props.path);
+	const isRead = () => props.mode === "read" || isReadOnlyFile();
 	const [text, setText] = createSignal(model?.getValue() ?? "");
 	const [hoverCard, setHoverCard] = createSignal<HoverCardState | null>(null);
 	const [selBubble, setSelBubble] = createSignal<SelectionBubbleState | null>(null);
@@ -616,6 +618,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 
 	/** Toggles a `[ ]` / `[x]` checkbox at document offset `bracketPos`, working in BOTH Live and Read modes. */
 	const toggleCheckboxAt = (bracketPos: number) => {
+		if (isReadOnlyFile()) {
+			notify("This folder is read-only. Unlock the folder to toggle checkboxes.");
+			return;
+		}
 		if (!cmView) return;
 		if (bracketPos + 2 > cmView.state.doc.length) return;
 		const ch = cmView.state.sliceDoc(bracketPos + 1, bracketPos + 2);
@@ -1186,7 +1192,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			else if (cursorLink?.kind === "href") void followLink(cursorLink.href);
 			else if (cursorLink?.kind === "ticket") followTicket(cursorLink.key);
 		} else if (picked === EDIT_YAML) {
-			if (!yamlSpan() && model) {
+			if (!yamlSpan() && model && !isReadOnlyFile()) {
 				const eol = model.getEOL();
 				const stem = baseName(props.path).replace(/\.(md|markdown)$/i, "");
 				const starter = `---${eol}title: ${quoteYamlScalar(stem)}${eol}---${eol}${eol}`;
@@ -1238,7 +1244,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		lastSyncPos = -1;
 	};
 	const pushTransactionToModel = (tr: Transaction) => {
-		if (!model || !tr.docChanged || syncingFromModel) return;
+		if (!model || !tr.docChanged || syncingFromModel || isReadOnlyFile()) return;
 		const startDoc = tr.startState.doc;
 		const edits: monaco.editor.IIdentifiedSingleEditOperation[] = [];
 		let firstFromA = -1;

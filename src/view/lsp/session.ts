@@ -120,12 +120,19 @@ export class LspSession {
 	private readyFlag = false;
 	private epoch = 0;
 	private root = "";
+	private folders: { path: string; name: string }[] = [];
 	private versions = new Map<string, number>();
 	private tracked = new Map<string, () => void>();
 	server: ServerInfo | null = null;
 	capabilities: Record<string, any> = {};
 	/** The style profile's `ssl` settings, sent at start and on change. */
 	sslSettings: () => Record<string, unknown> = () => ({});
+	/** Optional scope-aware style settings lookup for `workspace/configuration` `scopeUri`. */
+	sslSettingsForUri?: (uri?: string) => Record<string, unknown>;
+	/** Optional provider returning the active workspace's folders for multi-root `initialize.workspaceFolders`. */
+	workspaceFoldersFor?: (root: string) => readonly { path: string; name?: string }[];
+	/** Returns true when `fsPath` belongs to a read-only workspace folder (guards rename & formatting). */
+	isPathReadOnly: (fsPath: string) => boolean = () => false;
 	/** Loads a model for a URI the server pointed at (definition, references). */
 	ensureModel: (uri: string) => Promise<monaco.editor.ITextModel | null> = async () => null;
 	/** Optional sink for LSP lifecycle & `window/logMessage` entries routed to the Output panel. */
@@ -143,7 +150,10 @@ export class LspSession {
 		this.client.on("window/logMessage", onServerMsg);
 		this.client.on("window/showMessage", onServerMsg);
 		this.client.onRequest("workspace/configuration", (params) =>
-			(params?.items ?? []).map((item: { section?: string }) => (item.section === "ssl" ? this.sslSettings() : item.section ? null : { ssl: this.sslSettings() })),
+			(params?.items ?? []).map((item: { scopeUri?: string; section?: string }) => {
+				const ssl = this.sslSettingsForUri ? this.sslSettingsForUri(item.scopeUri) : this.sslSettings();
+				return item.section === "ssl" ? ssl : item.section ? null : { ssl };
+			}),
 		);
 		this.client.onRequest("client/registerCapability", () => null);
 		this.client.onRequest("window/workDoneProgress/create", () => null);
@@ -152,7 +162,7 @@ export class LspSession {
 			if (state.state === "restarting" || state.state === "stopped" || state.state === "failed") {
 				this.handleDown(state.state);
 			}
-			if (state.state === "running" && this.root) void this.start(this.root).catch(() => {});
+			if (state.state === "running" && this.root) void this.start(this.root, this.folders).catch(() => {});
 		});
 	}
 
@@ -185,18 +195,37 @@ export class LspSession {
 	/** Clears session state and LSP diagnostics (e.g. when switching or closing a workspace). */
 	reset(): void {
 		this.root = "";
+		this.folders = [];
 		this.server = null;
 		this.capabilities = {};
 		this.handleDown("reset");
 	}
 
-	/** Records the open workspace root so a server that starts or recovers later initializes cleanly. */
-	setRoot(root: string): void {
-		this.root = root;
+	private normalizeFolders(root: string, folders?: readonly { path: string; name?: string }[]): { path: string; name: string }[] {
+		const raw = folders?.length
+			? folders.map((f) => ({ path: f.path, name: f.name?.trim() || baseName(f.path) }))
+			: [{ path: root, name: baseName(root) }];
+		// Place the Primary folder (`root`) first so `workspaceFolders[0].uri === rootUri`.
+		const primaryIdx = raw.findIndex((f) => f.path === root);
+		if (primaryIdx > 0) {
+			const [primary] = raw.splice(primaryIdx, 1);
+			raw.unshift(primary!);
+		}
+		return raw;
 	}
 
-	start(root: string) {
+	/** Records the open workspace root and folders so a server that starts or recovers later initializes cleanly. */
+	setRoot(root: string, folders?: readonly { path: string; name?: string }[]): void {
 		this.root = root;
+		const resolved = folders ?? (root ? this.workspaceFoldersFor?.(root) : undefined);
+		this.folders = root ? this.normalizeFolders(root, resolved) : [];
+	}
+
+	start(root: string, folders?: readonly { path: string; name?: string }[]) {
+		this.root = root;
+		const resolved = folders ?? this.workspaceFoldersFor?.(root) ?? (this.folders.length ? this.folders : undefined);
+		this.folders = this.normalizeFolders(root, resolved);
+		const workspaceFolders = this.folders.map((f) => ({ uri: monaco.Uri.file(f.path).toString(), name: f.name }));
 		const myEpoch = ++this.epoch;
 		this.readyFlag = false;
 		this.resetVersions();
@@ -206,7 +235,7 @@ export class LspSession {
 					processId: null,
 					initializationOptions: { ssl: this.sslSettings() },
 					rootUri: monaco.Uri.file(root).toString(),
-					workspaceFolders: [{ uri: monaco.Uri.file(root).toString(), name: baseName(root) }],
+					workspaceFolders,
 					capabilities: {
 						textDocument: {
 							synchronization: { didSave: true },
@@ -1013,6 +1042,9 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 			// console and nowhere else: the box closed, nothing changed and nothing was said. So it is told as well.
 			const refuse = (reason: string) => (tell(reason), { edits: [], rejectReason: reason });
 			if (!isServed(model)) return refuse("Nothing to rename here.");
+			if (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath)) {
+				return refuse("Cannot rename inside a read-only workspace folder. Unlock the folder first.");
+			}
 			const edits: monaco.languages.IWorkspaceTextEdit[] = [];
 			try {
 				const edit: any = await session.request("textDocument/rename", { ...doc(model), position: toPosition(position), newName });
@@ -1020,6 +1052,13 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 				for (const change of edit?.documentChanges ?? []) {
 					if (!change?.textDocument?.uri || !Array.isArray(change.edits)) continue;
 					changes[change.textDocument.uri] = [...(changes[change.textDocument.uri] ?? []), ...change.edits];
+				}
+				for (const [uri, list] of Object.entries(changes)) {
+					if (!list?.length) continue;
+					const parsed = monaco.Uri.parse(uri);
+					if (parsed.scheme === "file" && session.isPathReadOnly(parsed.fsPath)) {
+						return refuse("Cannot rename: this symbol is also referenced in a read-only workspace folder. Unlock that folder to rename across files.");
+					}
 				}
 				for (const [uri, list] of Object.entries(changes)) {
 					if (!list?.length) continue;
@@ -1035,6 +1074,13 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 		async resolveRenameLocation(model, position) {
 			if (!isServed(model)) {
 				return { range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column), text: "", rejectReason: "Nothing to rename here." };
+			}
+			if (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath)) {
+				return {
+					range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column),
+					text: "",
+					rejectReason: "This folder is read-only. Unlock the folder to rename symbols.",
+				};
 			}
 			let result: any;
 			try {
@@ -1067,6 +1113,7 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 	monaco.languages.registerDocumentFormattingEditProvider("ssl", {
 		async provideDocumentFormattingEdits(model, options) {
 			if (!isServed(model) || model.isDisposed()) return [];
+			if (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath)) return [];
 			const version = model.getVersionId();
 			const uri = model.uri.toString();
 			let edits: any;
@@ -1085,6 +1132,7 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 	monaco.languages.registerDocumentRangeFormattingEditProvider("ssl", {
 		async provideDocumentRangeFormattingEdits(model, range, options) {
 			if (!isServed(model) || model.isDisposed()) return [];
+			if (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath)) return [];
 			const version = model.getVersionId();
 			// The selected lines as "Format document" leaves them, as a save takes its changed lines (ADR 0037, ADR 0043).
 			// The server's range format indents what it is given from its first line: two lines of an :IF, the first

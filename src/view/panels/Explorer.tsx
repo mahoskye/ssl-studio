@@ -6,17 +6,76 @@
 import { Icon } from "../Icon";
 import { FileMark } from "../FileMark";
 import { createEffect, createMemo, createSignal, createStore, For, onSettled, reconcile, Show } from "solid-js";
-import type { DocFile, Entry } from "../../shared/protocol";
+import type { DocFile, Entry, WorkspaceFolder } from "../../shared/protocol";
 import { level } from "../../shared/houseStyle";
 import { backend } from "../backend";
 import { ask, choose, quickPick } from "../dialogs";
-import { activePath, canonical, closeAllTabs, closeTab, fileRemoved, fileRenamed, focusEditor, heldFromBefore, isUntitled, notify, openFile, openToSide, saveAll, scriptsCameTo, setState, state } from "../state";
+import {
+	activePath,
+	addWorkspaceFolder,
+	canonical,
+	closeAllTabs,
+	closeTab,
+	fileRemoved,
+	fileRenamed,
+	focusEditor,
+	folderForPath,
+	heldFromBefore,
+	isInsideWorkspace,
+	isMultiRootWorkspace,
+	isPathReadOnly,
+	isPrimaryReadOnly,
+	isUntitled,
+	notify,
+	openFile,
+	openToSide,
+	relativeInWorkspace,
+	removeWorkspaceFolder,
+	renameWorkspaceFolder,
+	saveAll,
+	scriptsCameTo,
+	setFolderReadOnly,
+	setPrimaryFolder,
+	setState,
+	state,
+	workspaceFolders,
+	workspaceKey,
+} from "../state";
 import { closeComparison } from "../editor/Review";
 import { baseName, dirName, isInside, joinPath, relativeTo, resolvePath } from "../../shared/paths";
 import { imageType, looksBinary, utf16Kind } from "../../shared/fileKind";
 import { DRAG_TYPE, dragEffect, effectAllowedFor } from "../../shared/editorDocHelpers";
 import { htmlToMarkdown } from "../../shared/htmlToMarkdown";
-import { ATTACH_TO_AGENT, COPY, COPY_NAME, COPY_PATH, COPY_RELATIVE, CUT, FIND_IN_FOLDER, folderFor, holdsRoot, menuEntriesFor, nameProblem, NEW_FILE, NEW_FOLDER, OPEN, OPEN_GOVERNING_DOC, OPEN_SIDE, openFolders, PASTE, RENAME, retarget, SCHEMA_FROM_SQL, TRASH, without } from "./explorerMenu";
+import {
+	ADD_FOLDER_TO_WORKSPACE,
+	ATTACH_TO_AGENT,
+	COPY,
+	COPY_NAME,
+	COPY_PATH,
+	COPY_RELATIVE,
+	CUT,
+	FIND_IN_FOLDER,
+	folderFor,
+	holdsRoot,
+	menuEntriesFor,
+	nameProblem,
+	NEW_FILE,
+	NEW_FOLDER,
+	OPEN,
+	OPEN_GOVERNING_DOC,
+	OPEN_SIDE,
+	openFolders,
+	PASTE,
+	REMOVE_FOLDER_FROM_WORKSPACE,
+	RENAME,
+	RENAME_FOLDER_LABEL,
+	retarget,
+	SCHEMA_FROM_SQL,
+	SET_PRIMARY_FOLDER,
+	TOGGLE_FOLDER_READONLY,
+	TRASH,
+	without,
+} from "./explorerMenu";
 import { copyName, copyProblem, folderOf, moveProblem, type Clip } from "./explorerMoves";
 import { chooseFromMenu } from "./RowMenu";
 import { showPanel } from "./registry";
@@ -26,7 +85,7 @@ import { docs } from "../project";
 import { isCatalog } from "../../shared/projectDocs";
 import { buildDocNameIndex, lookupInIndex } from "../../shared/namedLinks";
 import { docsGoverningFile, ticketWork } from "../../shared/workContext";
-import { gitStatus } from "../git";
+import { gitKindMapForAll, gitStatus } from "../git";
 import { changeLetter } from "../../shared/gitStatus";
 import { focusRowsBelow, IconButton, Row, Rows, type Point, type RowsApi } from "./Rows";
 import { outlineAnyOpen, outlineHasExpandable, outlineMenuItems, SymbolOutline, toggleOutlineCollapseAll } from "./Objects";
@@ -207,6 +266,10 @@ function Listed(props: { listing: Listing; path: string; depth: number }) {
 	);
 }
 
+const allWorkspaceRoots = () => workspaceFolders().map((f) => f.path);
+/** Track workspace folder roots that have already been auto-expanded in multi-root mode. */
+const seenMultiRoots = new Set<string>();
+
 function EntryRow(props: { entry: Entry; depth: number }) {
 	const isDir = () => props.entry.kind === "dir";
 	const open = () => isDir() && expanded().has(props.entry.path);
@@ -217,7 +280,8 @@ function EntryRow(props: { entry: Entry; depth: number }) {
 	const entry = (): Entry => ({ ...props.entry });
 	const isCut = () => clip()?.cut === true && clip()?.path === props.entry.path;
 	const isDirty = () => !isDir() && Boolean(state.dirty[canonical(props.entry.path)]);
-	const gitKind = () => (isDir() ? null : (gitKindMapFor(gitStatus()).get(canonical(props.entry.path)) ?? null));
+	const readOnly = () => isPathReadOnly(props.entry.path);
+	const gitKind = () => (isDir() ? null : (gitKindMapForAll().get(canonical(props.entry.path)) ?? null));
 	return (
 		<>
 			<Row
@@ -226,7 +290,7 @@ function EntryRow(props: { entry: Entry; depth: number }) {
 				level={props.depth + 1}
 				expanded={isDir() ? open() : undefined}
 				selected={selected()}
-				classList={{ selected: selected(), cut: isCut(), "drop-into": isDir() && dropInto() === props.entry.path }}
+				classList={{ selected: selected(), cut: isCut(), "drop-into": isDir() && !readOnly() && dropInto() === props.entry.path }}
 				style={indent(props.depth)}
 				title={props.entry.path}
 				draggable={true}
@@ -312,8 +376,82 @@ function EntryRow(props: { entry: Entry; depth: number }) {
 	);
 }
 
+function WorkspaceRootRow(props: { folder: WorkspaceFolder }) {
+	const open = () => expanded().has(props.folder.path);
+	const listing = useListing(() => open() && ([props.folder.path, state.treeVersion] as const));
+	const read = () => open() && listing.path === props.folder.path;
+	const entry = (): Entry => ({ name: props.folder.name, path: props.folder.path, kind: "dir", size: 0 });
+	return (
+		<>
+			<Row
+				role="treeitem"
+				key={props.folder.path}
+				level={1}
+				expanded={open()}
+				class="explorer-root"
+				classList={{
+					"is-primary": Boolean(props.folder.primary),
+					"is-readonly": Boolean(props.folder.readOnly),
+					"drop-into": !props.folder.readOnly && dropInto() === props.folder.path,
+				}}
+				style={indent(0)}
+				title={`${props.folder.name} — ${props.folder.path}${props.folder.primary ? " (Primary)" : ""}${props.folder.readOnly ? " (Read-only)" : ""}`}
+				onDragOver={(e) => {
+					e.stopPropagation();
+					dragOver(e, props.folder.path);
+				}}
+				onDrop={(e) => {
+					e.stopPropagation();
+					void dropOn(e, props.folder.path);
+				}}
+				onChord={(e) => {
+					const action = ({ v: PASTE } as Record<string, string>)[e.key.toLowerCase()] ?? ({ KeyV: PASTE } as Record<string, string>)[e.code];
+					if (!action) return false;
+					void act(action, entry(), { home: props.folder.path, follow: true });
+					return true;
+				}}
+				onActivate={() => toggle(props.folder.path)}
+				onToggle={() => toggle(props.folder.path)}
+				onFocus={() => setFocused(entry())}
+				onMenu={(at) => void rootFolderMenu(props.folder, at)}
+			>
+				<span class="twisty" aria-hidden="true">
+					<Icon name={open() ? "chevron-down" : "chevron-right"} />
+				</span>
+				<FileMark name={props.folder.name} folder={{ open: open() }} />
+				<span class="label explorer-root-name">{props.folder.name}</span>
+				<Show when={props.folder.primary}>
+					<span class="ws-badge ws-badge-primary" title="Primary folder (owns Docs, project.toml, and workspace defaults)">
+						Primary
+					</span>
+				</Show>
+				<Show when={props.folder.readOnly}>
+					<span class="ws-badge ws-badge-ro" title="Read-only folder (edits, saves, and file/git mutations blocked)">
+						<Icon name="lock" />
+						<span>Read-only</span>
+					</span>
+				</Show>
+			</Row>
+			<Show when={open()}>
+				<div role="group">
+					<Show when={read() && !listing.error && !listing.entries.length}>
+						<Row role="treeitem" key={`${props.folder.path}?empty`} level={2} class="tree-row tree-note" style={indent(1)}>
+							<span class="label">This folder is empty.</span>
+						</Row>
+					</Show>
+					<Listed listing={listing} path={props.folder.path} depth={1} />
+				</div>
+			</Show>
+		</>
+	);
+}
+
 /** Asks for a name and makes the file or folder. Returns the path the keyboard should go back to. */
 async function create(parent: string, kind: "file" | "dir"): Promise<string | null> {
+	if (isPathReadOnly(parent)) {
+		notify(`Cannot create a ${kind === "file" ? "file" : "folder"} inside a read-only workspace folder.`, "error");
+		return null;
+	}
 	const name = (await ask(`${kind === "file" ? NEW_FILE : NEW_FOLDER} in ${baseName(parent)}`))?.trim();
 	if (!name) return null;
 	const problem = nameProblem(name);
@@ -340,7 +478,8 @@ function ticketDocForEntry(entry: Entry) {
 }
 
 async function rename(entry: Entry): Promise<string | null> {
-	if (!state.workspace || holdsRoot(state.workspace.root, entry.path)) return notify("The workspace folder itself cannot be renamed from here.", "error"), null;
+	if (!state.workspace || holdsRoot(allWorkspaceRoots(), entry.path)) return notify("The workspace folder itself cannot be renamed from here.", "error"), null;
+	if (isPathReadOnly(entry.path)) return notify("Cannot rename files inside a read-only workspace folder.", "error"), null;
 	// Delegate ticket files and bundle folders with a ticket key to bundle-aware `renameTicket` so sibling folders and references stay in sync.
 	const ticketDoc = ticketDocForEntry(entry);
 	if (ticketDoc?.ticket) {
@@ -368,7 +507,8 @@ async function rename(entry: Entry): Promise<string | null> {
 }
 
 async function trash(entry: Entry): Promise<string | null> {
-	if (!state.workspace || holdsRoot(state.workspace.root, entry.path)) return notify("The workspace folder itself cannot be moved to the trash from here.", "error"), null;
+	if (!state.workspace || holdsRoot(allWorkspaceRoots(), entry.path)) return notify("The workspace folder itself cannot be moved to the trash from here.", "error"), null;
+	if (isPathReadOnly(entry.path)) return notify("Cannot move files inside a read-only workspace folder to the trash.", "error"), null;
 	// Delegate ticket bundle files/folders to `trashTicket` so Layout 1 & Layout 2 folders are never stranded on disk.
 	const ticketDoc = ticketDocForEntry(entry);
 	if (ticketDoc?.ticketFolder) {
@@ -458,10 +598,12 @@ async function trash(entry: Entry): Promise<string | null> {
 
 /** Moves a file or folder into another folder, under its own name. Returns where it is now. */
 async function moveInto(from: { path: string; kind: "file" | "dir" }, into: string, options: { ask: boolean }): Promise<string | null> {
-	const root = state.workspace?.root;
-	if (!root) return null;
-	const problem = moveProblem(from.path, into, root);
+	const roots = allWorkspaceRoots();
+	if (!roots.length) return null;
+	const problem = moveProblem(from.path, into, roots);
 	if (problem) return notify(problem), null;
+	if (isPathReadOnly(from.path)) return notify("Cannot move files out of a read-only workspace folder.", "error"), null;
+	if (isPathReadOnly(into)) return notify("Cannot move files into a read-only workspace folder.", "error"), null;
 	const name = baseName(from.path);
 	// A drop is easily made by a slip of the hand: it asks. A paste was asked for twice already.
 	if (options.ask && (await choose(`Move ${from.kind === "dir" ? `the folder ${name} and everything in it` : name} into ${baseName(into)}?`, ["Move"])) !== "Move") return null;
@@ -480,10 +622,11 @@ async function moveInto(from: { path: string; kind: "file" | "dir" }, into: stri
 
 /** Copies a file or folder into a folder: under its own name, or as "… copy" where that name is taken. */
 async function copyInto(from: { path: string; kind: "file" | "dir" }, into: string): Promise<string | null> {
-	const root = state.workspace?.root;
-	if (!root) return null;
-	const problem = copyProblem(from.path, into, root);
+	const roots = allWorkspaceRoots();
+	if (!roots.length) return null;
+	const problem = copyProblem(from.path, into, roots);
 	if (problem) return notify(problem), null;
+	if (isPathReadOnly(into)) return notify("Cannot copy files into a read-only workspace folder.", "error"), null;
 	// Names are compared without case: on Windows and on a Mac, two that differ only by case are one file.
 	const there = new Set((await backend.list(into)).map((entry) => entry.name.toLowerCase()));
 	const taken = (name: string) => there.has(name.toLowerCase());
@@ -540,11 +683,34 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 			return;
 		}
 		if (action === FIND_IN_FOLDER) {
-			const rel = state.workspace ? relativeTo(state.workspace.root, entry.kind === "dir" ? entry.path : dirName(entry.path)) : "";
+			const targetDir = entry.kind === "dir" ? entry.path : dirName(entry.path);
+			const rel = relativeInWorkspace(targetDir);
 			findInFolder(rel === "." ? "" : rel);
 			return;
 		}
-		if (action === SCHEMA_FROM_SQL) {
+		if (action === ADD_FOLDER_TO_WORKSPACE) {
+			await addWorkspaceFolder();
+			return;
+		}
+		if (action === REMOVE_FOLDER_FROM_WORKSPACE) {
+			await removeWorkspaceFolder(entry.path);
+			return;
+		}
+		if (action === SET_PRIMARY_FOLDER) {
+			await setPrimaryFolder(entry.path);
+			back = entry.path;
+		} else if (action === TOGGLE_FOLDER_READONLY) {
+			const folder = folderForPath(entry.path);
+			if (folder) await setFolderReadOnly(folder.path, !folder.readOnly);
+			back = entry.path;
+		} else if (action === RENAME_FOLDER_LABEL) {
+			const folder = folderForPath(entry.path);
+			if (folder) {
+				const next = (await ask("Folder label in workspace", folder.name))?.trim();
+				if (next && next !== folder.name) await renameWorkspaceFolder(folder.path, next);
+			}
+			back = entry.path;
+		} else if (action === SCHEMA_FROM_SQL) {
 			await generateSchemaDocFromSql(entry.path);
 			back = entry.path;
 		} else if (action === OPEN_GOVERNING_DOC) {
@@ -588,7 +754,8 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 		else if (action === RENAME) back = await rename(entry);
 		else if (action === TRASH) back = await trash(entry);
 		else if (action === CUT || action === COPY) {
-			if (state.workspace && holdsRoot(state.workspace.root, entry.path)) notify(`The workspace folder itself cannot be ${action === CUT ? "cut" : "copied"} from here.`);
+			if (state.workspace && holdsRoot(allWorkspaceRoots(), entry.path)) notify(`The workspace folder itself cannot be ${action === CUT ? "cut" : "copied"} from here.`);
+			else if (action === CUT && isPathReadOnly(entry.path)) notify("Cannot cut files from a read-only workspace folder. Use Copy instead.", "error");
 			else {
 				setClip({ path: entry.path, kind: entry.kind, cut: action === CUT });
 				// Said, since nothing on screen shows a copy, and a cut row is only dimmed.
@@ -682,9 +849,14 @@ function isExternalFileDrag(e: DragEvent): boolean {
 }
 
 async function importExternalFiles(files: File[], into: string): Promise<void> {
-	const root = state.workspace?.root;
-	if (!root || (canonical(into) !== canonical(root) && !isInside(root, into))) {
-		notify("Drop files inside the workspace folder.", "error");
+	const owner = folderForPath(into);
+	const root = owner?.path ?? state.workspace?.root;
+	if (!root || !isInsideWorkspace(into)) {
+		notify("Drop files inside a workspace folder.", "error");
+		return;
+	}
+	if (isPathReadOnly(into)) {
+		notify("Cannot import files into a read-only workspace folder.", "error");
 		return;
 	}
 	const configuredAttach = state.settings.attachmentsFolder?.trim();
@@ -802,16 +974,16 @@ async function importExternalFiles(files: File[], into: string): Promise<void> {
 
 /** A row or external OS file is dragged over a folder: highlight when it can be moved or imported there. */
 function dragOver(e: DragEvent, into: string) {
-	const root = state.workspace?.root;
-	if (!root) return setDropInto(null);
+	const roots = allWorkspaceRoots();
+	if (!roots.length || isPathReadOnly(into)) return setDropInto(null);
 	if (isExternalFileDrag(e)) {
-		if (canonical(into) !== canonical(root) && !isInside(root, into)) return setDropInto(null);
+		if (!isInsideWorkspace(into)) return setDropInto(null);
 		e.preventDefault();
 		if (e.dataTransfer) e.dataTransfer.dropEffect = dragEffect("os-files", "explorer-folder");
 		setDropInto(into);
 		return;
 	}
-	if (!dragging || moveProblem(dragging.path, into, root)) return setDropInto(null);
+	if (!dragging || isPathReadOnly(dragging.path) || moveProblem(dragging.path, into, roots)) return setDropInto(null);
 	e.preventDefault();
 	// Said here each time: a row allows a copy too (for the editors), and a folder left to the browser's own
 	// choice would show the move as a copy.
@@ -841,22 +1013,46 @@ async function dropOn(e: DragEvent, into: string) {
 
 const BINARY_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|ico|pdf|docx?|xlsx?|pptx?|zip|7z|tar|gz|rar|exe|dll|so|dylib|bin|sdp|woff2?|ttf|otf|mp3|mp4|wav|avi|mov)$/i;
 
+async function rootFolderMenu(folder: WorkspaceFolder, at: Point) {
+	const folders = workspaceFolders();
+	const entry: Entry = { name: folder.name, path: folder.path, kind: "dir", size: 0 };
+	const entries = menuEntriesFor("dir", folder.path, allWorkspaceRoots(), clip() !== null, {
+		readOnly: Boolean(folder.readOnly),
+		workspaceFolder: {
+			primary: Boolean(folder.primary),
+			readOnly: Boolean(folder.readOnly),
+			canRemove: folders.length > 1,
+		},
+	});
+	const action = await chooseFromMenu(`Folder ${folder.name}`, entries, at);
+	await act(action, entry, { home: folder.path, follow: true });
+}
+
 async function entryMenu(entry: Entry, at: Point) {
 	const root = state.workspace?.root;
 	if (!root) return;
 	const scope = scopedFolder();
-	const viewRoot = scope?.path ?? root;
-	const isRoot = holdsRoot(viewRoot, entry.path);
-	const title = isRoot ? (scope ? `New in ${baseName(viewRoot)}` : "New in the workspace folder") : `Actions for ${entry.name}`;
+	const roots = scope ? [scope.path] : allWorkspaceRoots();
+	const isRoot = holdsRoot(roots, entry.path);
+	const readOnly = isPathReadOnly(entry.path);
+	if (isRoot && !scope) {
+		const folder = folderForPath(entry.path) ?? workspaceFolders()[0];
+		if (folder) {
+			await rootFolderMenu(folder, at);
+			return;
+		}
+	}
+	const title = isRoot ? (scope ? `New in ${baseName(scope.path)}` : "New in the workspace folder") : `Actions for ${entry.name}`;
 	const extra =
 		entry.kind === "file" && !isRoot
 			? {
-					sql: /\.(sql|ddl|pks|pkb)$/i.test(entry.name),
+					sql: !isPrimaryReadOnly() && /\.(sql|ddl|pks|pkb)$/i.test(entry.name),
 					governingCount: docsGoverningFile(docs(), entry.path, root).length,
 					attachable: !BINARY_EXT_RE.test(entry.name),
+					readOnly,
 				}
-			: undefined;
-	const action = await chooseFromMenu(title, menuEntriesFor(entry.kind, entry.path, viewRoot, clip() !== null, extra), at);
+			: { readOnly };
+	const action = await chooseFromMenu(title, menuEntriesFor(entry.kind, entry.path, roots, clip() !== null, extra), at);
 	await act(action, entry, { home: isRoot ? undefined : entry.path, follow: true });
 }
 
@@ -867,8 +1063,8 @@ function target(verb: string): { entry: Entry; where: { home?: string; follow: b
 	const path = activePath();
 	if (!root) notify("Open a folder first.");
 	else if (row) return { entry: row, where: { home: row.path, follow: true } };
-	else if (path && isInside(root, path)) return { entry: { name: baseName(path), path, kind: "file", size: 0 }, where: { follow: false } };
-	else notify(`Nothing to ${verb}: put the keyboard on a row in the Explorer, or open a file from this folder.`);
+	else if (path && isInsideWorkspace(path)) return { entry: { name: baseName(path), path, kind: "file", size: 0 }, where: { follow: false } };
+	else notify(`Nothing to ${verb}: put the keyboard on a row in the Explorer, or open a file from this workspace.`);
 	return null;
 }
 
@@ -879,18 +1075,20 @@ export const trashFile = (path: string) => act(TRASH, { path, name: baseName(pat
 
 /** Shows a file's or a folder's row in the Explorer, the folders above it opened, and puts the keyboard on it. */
 export function showInExplorer(path: string) {
-	const root = state.workspace?.root;
-	if (!root || !isInside(root, path)) return notify("That file is not in this folder.");
+	const owner = folderForPath(path);
+	if (!state.workspace || !owner) return notify("That file is not in this workspace.");
 	// If Explorer is scoped to a subfolder that doesn't contain `path` (or IS `path`), step back to the full workspace first.
 	let scope = scopedFolder();
 	if (scope && (canonical(path) === canonical(scope.path) || !isInside(scope.path, path))) {
 		setScopedFolder(null);
 		scope = null;
 	}
-	const viewRoot = scope?.path ?? root;
-	// The folder itself has no row of its own: its rows are shown, and the keyboard goes where it last was among them.
-	const top = isInside(path, viewRoot);
+	const multi = !scope && isMultiRootWorkspace();
+	const viewRoot = scope?.path ?? owner.path;
+	// In single-root, the folder itself has no row of its own; in multi-root, each root folder has its own expandable row.
+	const top = !multi && isInside(path, viewRoot);
 	const above: string[] = [];
+	if (multi) above.push(owner.path);
 	const viewRootCanon = canonical(viewRoot);
 	for (let dir = dirName(path); !top && canonical(dir) !== viewRootCanon && isInside(viewRoot, dir); dir = dirName(dir)) above.push(dir);
 	setExpanded((set) => new Set([...set, ...above]));
@@ -912,8 +1110,7 @@ export function showInExplorer(path: string) {
 
 /** Opens Explorer focused directly on `folderPath` (e.g. a ticket bundle folder) with an easy back button to All files. */
 export function browseFolderInExplorer(folderPath: string, label?: string) {
-	const root = state.workspace?.root;
-	if (!root || !isInside(root, folderPath)) return notify("That folder is not in this workspace.");
+	if (!state.workspace || !isInsideWorkspace(folderPath)) return notify("That folder is not in this workspace.");
 	setWsOpen(true);
 	remember("explorer.workspace", "open");
 	setScopedFolder({ path: folderPath, label });
@@ -935,13 +1132,18 @@ export function browseFolderInExplorer(folderPath: string, label?: string) {
 
 /** Command palette: a new file beside the focused row (inside it, for a folder), else beside the active file. */
 export async function explorerNewFile(): Promise<void> {
-	const root = state.workspace?.root;
-	if (!root) return notify("Open a folder first.");
-	const viewRoot = scopedFolder()?.path ?? root;
+	const roots = allWorkspaceRoots();
+	if (!roots.length) return notify("Open a folder first.");
+	const scope = scopedFolder();
+	const targetRoots = scope ? [scope.path] : roots;
 	const row = focused();
 	const active = activePath();
-	const scopedActive = active && isInside(viewRoot, active) ? active : null;
-	const folder = folderFor(row, scopedActive, viewRoot);
+	const scopedActive = active && targetRoots.some((r) => isInside(r, active)) ? active : null;
+	let folder = folderFor(row, scopedActive, targetRoots);
+	if (isPathReadOnly(folder) && !scope) {
+		const writable = workspaceFolders().find((f) => !f.readOnly);
+		if (writable) folder = writable.path;
+	}
 	await act(NEW_FILE, { name: baseName(folder), path: folder, kind: "dir", size: 0 }, { home: row?.path, follow: false });
 }
 
@@ -958,10 +1160,11 @@ export async function explorerDelete(): Promise<void> {
 }
 
 export function Explorer() {
+	const multiRoot = () => !scopedFolder() && isMultiRootWorkspace();
 	const activeRootPath = () => scopedFolder()?.path ?? state.workspace?.root ?? "";
 	const activeRootName = () => scopedFolder()?.label ?? (scopedFolder() ? baseName(scopedFolder()!.path) : state.workspace?.name ?? "");
-	const root = useListing(() => (activeRootPath() ? ([activeRootPath(), state.treeVersion] as const) : null));
-	const read = () => Boolean(activeRootPath()) && root.path === activeRootPath();
+	const root = useListing(() => (!multiRoot() && activeRootPath() ? ([activeRootPath(), state.treeVersion] as const) : null));
+	const read = () => multiRoot() || (Boolean(activeRootPath()) && root.path === activeRootPath());
 	const rootMenu = (at: Point) => activeRootPath() && void entryMenu({ name: activeRootName(), path: activeRootPath(), kind: "dir", size: 0 }, at);
 	// A row stays "the focused row" while a dialog, the palette, its own menu or the menu bar has the keyboard, and no longer.
 	const forget = (e: FocusEvent) => !(e.target as Element | null)?.closest?.(".explorer, .overlay, .quickpick, .row-menu, .menubar") && setFocused(null);
@@ -977,35 +1180,53 @@ export function Explorer() {
 	// The folders that were open in this workspace are open again next time. A self-test starts from a closed tree.
 	const keeps = () => !state.info?.selftest && !state.info?.selftestClose;
 	const workspaceRoot = createMemo(() => state.workspace?.root);
+	const wsKey = createMemo(() => workspaceKey());
+	const folderPathsSig = createMemo(() => allWorkspaceRoots().join("\n"));
 	createEffect(
-		() => workspaceRoot(),
-		(root) => {
+		() => ({ root: workspaceRoot(), key: wsKey(), sig: folderPathsSig() }),
+		({ root, key }) => {
+			const roots = allWorkspaceRoots();
 			if (root !== lastWorkspaceRoot) {
 				lastWorkspaceRoot = root;
 				setClip(null);
+				seenMultiRoots.clear();
 			}
 			const cur = scopedFolder();
-			if (cur && (!root || !isInside(root, cur.path))) setScopedFolder(null);
-			if (!root) {
+			if (cur && (!roots.length || !roots.some((r) => isInside(r, cur.path)))) setScopedFolder(null);
+			if (!root || !key) {
 				recalledFor = undefined;
 				setExpanded(new Set<string>());
 				return;
 			}
+			const isMulti = roots.length > 1;
 			// Once for a workspace, not each time the panel comes back: what was opened while another panel was
 			// showing (the folders above a file another panel asked to be shown here) is not shut again by the
 			// panel's return. Folders opened before the first showing are kept beside the ones remembered.
-			if (!keeps() || recalledFor === root) return;
-			recalledFor = root;
-			setExpanded((set) => new Set([...openFolders(recall(`tree:${root}`), root), ...[...set].filter((path) => isInside(root, path))]));
+			if (keeps() && recalledFor !== key) {
+				recalledFor = key;
+				const kept = openFolders(recall(`tree:${key}`) ?? (key !== root ? recall(`tree:${root}`) : null), roots);
+				const autoOpen = isMulti && !kept.length ? roots : [];
+				for (const r of roots) seenMultiRoots.add(r);
+				setExpanded((set) => new Set([...kept, ...autoOpen, ...[...set].filter((path) => roots.some((r) => isInside(r, path)))]));
+				return;
+			}
+			if (isMulti) {
+				// Auto-expand newly added root folders in multi-root mode so their contents are immediately visible.
+				const added = roots.filter((r) => !seenMultiRoots.has(r));
+				if (added.length) {
+					for (const r of added) seenMultiRoots.add(r);
+					setExpanded((set) => new Set([...set, ...added]));
+				}
+			}
 		},
 	);
 	createEffect(
-		() => ({ root: state.workspace?.root, open: [...expanded()], keep: keeps() }),
-		({ root, open, keep }) => {
+		() => ({ key: wsKey(), open: [...expanded()], keep: keeps() }),
+		({ key, open, keep }) => {
 			// Only what was recalled for this workspace is written back for it. On a change of folder this effect
 			// runs before the one above has recalled the new folder's tree, with the previous folder's set still in
 			// hand: written then, it replaced the new folder's remembered tree, which came up shut for good.
-			if (root && keep && recalledFor === root) remember(`tree:${root}`, JSON.stringify(open));
+			if (key && keep && recalledFor === key) remember(`tree:${key}`, JSON.stringify(open));
 		},
 	);
 	const [openEdOpen, setOpenEdOpen] = createSignal(recall("explorer.openEditors") !== "closed");
@@ -1067,8 +1288,14 @@ export function Explorer() {
 				groupIndex,
 				active: state.activeGroup === groupIndex && g.active === path && state.centerView === "editors",
 				dirty: Boolean(state.dirty[path]),
+				readOnly: !isUntitled(path) && isPathReadOnly(path),
 				name: path.startsWith("untitled:") ? path.slice("untitled:".length) : baseName(path),
 				folder: path.startsWith("untitled:") ? "" : (() => {
+					const owner = folderForPath(path);
+					if (isMultiRootWorkspace() && owner) {
+						const sub = relativeTo(owner.path, dirName(path));
+						return sub === "." || !sub ? owner.name : `${owner.name}/${sub}`;
+					}
 					const rel = state.workspace ? relativeTo(state.workspace.root, dirName(path)) : "";
 					return rel === "." ? "" : rel;
 				})(),
@@ -1078,6 +1305,7 @@ export function Explorer() {
 	const anyOpen = () => {
 		const base = activeRootPath();
 		if (!base) return false;
+		if (multiRoot()) return expanded().size > 0;
 		if (!scopedFolder()) return expanded().size > 0;
 		for (const p of expanded()) if (p !== base && isInside(base, p)) return true;
 		return false;
@@ -1085,6 +1313,18 @@ export function Explorer() {
 	const toggleAllFolders = () => {
 		const base = activeRootPath();
 		if (!base) return;
+		if (multiRoot()) {
+			const rootSet = new Set(allWorkspaceRoots());
+			const hasSub = [...expanded()].some((p) => !rootSet.has(p));
+			if (hasSub) {
+				setExpanded(new Set(allWorkspaceRoots()));
+			} else if (anyOpen()) {
+				setExpanded(new Set<string>());
+			} else {
+				setExpanded(new Set(allWorkspaceRoots()));
+			}
+			return;
+		}
 		if (anyOpen()) {
 			if (!scopedFolder()) setExpanded(new Set<string>());
 			else setExpanded((set) => new Set([...set].filter((p) => !isInside(base, p))));
@@ -1093,26 +1333,39 @@ export function Explorer() {
 			setExpanded((set) => new Set([...set, ...dirs]));
 		}
 	};
+	const canCreateInWorkspace = () => {
+		if (scopedFolder()) return !isPathReadOnly(scopedFolder()!.path);
+		return workspaceFolders().some((f) => !f.readOnly);
+	};
 	const newInTarget = (kind: "file" | "dir") => {
-		const base = activeRootPath();
-		if (!base) return;
+		const roots = scopedFolder() ? [scopedFolder()!.path] : allWorkspaceRoots();
+		if (!roots.length) return;
 		const row = focused();
-		const targetRow = row && isInside(base, row.path) ? row : null;
-		const folder = folderFor(targetRow, scopedFolder() ? null : activePath(), base);
+		const targetRow = row && roots.some((r) => isInside(r, row.path)) ? row : null;
+		let folder = folderFor(targetRow, scopedFolder() ? null : activePath(), roots);
+		if (isPathReadOnly(folder) && !scopedFolder()) {
+			const writable = workspaceFolders().find((f) => !f.readOnly);
+			if (writable) folder = writable.path;
+		}
 		setWsOpen(true);
 		void act(kind === "file" ? NEW_FILE : NEW_FOLDER, { name: baseName(folder), path: folder, kind: "dir", size: 0 }, { home: targetRow?.path, follow: false });
 	};
 	return (
 		<div
-			class={["panel-body explorer", { "drop-root": dropInto() !== null && dropInto() === activeRootPath() }]}
+			class={["panel-body explorer", { "drop-root": !multiRoot() && dropInto() !== null && dropInto() === activeRootPath() }]}
 			data-panel="explorer"
 			// Below the rows, or between them: the active root folder (workspace or scoped ticket folder).
-			onDragOver={(e) => activeRootPath() && dragOver(e, activeRootPath())}
+			onDragOver={(e) => !multiRoot() && activeRootPath() && dragOver(e, activeRootPath())}
 			onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && setDropInto(null)}
-			onDrop={(e) => activeRootPath() && void dropOn(e, activeRootPath())}
+			onDrop={(e) => !multiRoot() && activeRootPath() && void dropOn(e, activeRootPath())}
 		>
 			<div class="panel-title">
 				<span>Explorer</span>
+				<Show when={state.workspace}>
+					<div class="explorer-title-actions">
+						<IconButton label="Add folder to workspace" title="Add Folder to Workspace…" icon="add" onClick={() => void addWorkspaceFolder()} />
+					</div>
+				</Show>
 			</div>
 
 			{/* VS Code-style Open Editors accordion section */}
@@ -1180,6 +1433,11 @@ export function Explorer() {
 													</Show>
 												</button>
 												<FileMark name={item().name} />
+												<Show when={item().readOnly}>
+													<span class="open-editor-lock" title="Read-only">
+														<Icon name="lock" />
+													</span>
+												</Show>
 												<span class="label">{item().name}</span>
 												<Show when={item().folder}>
 													<span class="meta open-editor-folder">{item().folder}</span>
@@ -1205,15 +1463,23 @@ export function Explorer() {
 			</Show>
 
 			{/* Collapsible Workspace root section (or focused subfolder scope, e.g. a ticket bundle folder) */}
-			<section class={["explorer-section explorer-workspace", { open: wsOpen(), scoped: Boolean(scopedFolder()) }]} aria-label={`Folder ${activeRootName()}`}>
+			<section class={["explorer-section explorer-workspace", { open: wsOpen(), scoped: Boolean(scopedFolder()), multi: multiRoot() }]} aria-label={`Folder ${activeRootName()}`}>
 				<div class="explorer-section-head">
 					<button class="explorer-section-toggle" aria-expanded={wsOpen() ? "true" : "false"} onClick={toggleWs}>
 						<Icon name={wsOpen() ? "chevron-down" : "chevron-right"} class="twisty" />
 						<span class="explorer-section-title">{activeRootName()}</span>
+						<Show when={!multiRoot() && !scopedFolder() && isPrimaryReadOnly()}>
+							<span class="ws-badge ws-badge-ro" title="This folder is read-only">
+								<Icon name="lock" />
+								<span>Read-only</span>
+							</span>
+						</Show>
 					</button>
 					<div class="explorer-section-actions">
-						<IconButton label="New file" title="New file…" icon="new-file" onClick={() => newInTarget("file")} />
-						<IconButton label="New folder" title="New folder…" icon="new-folder" onClick={() => newInTarget("dir")} />
+						<Show when={canCreateInWorkspace()}>
+							<IconButton label="New file" title="New file…" icon="new-file" onClick={() => newInTarget("file")} />
+							<IconButton label="New folder" title="New folder…" icon="new-folder" onClick={() => newInTarget("dir")} />
+						</Show>
 						<IconButton label="Refresh explorer" title="Refresh" icon="refresh" onClick={refresh} />
 						<IconButton
 							label={anyOpen() ? "Collapse all folders" : "Expand top-level folders"}
@@ -1227,7 +1493,7 @@ export function Explorer() {
 					{(scope) => {
 						const scopedTicket = () =>
 							docs().find((d) => d.exists && d.group === "tickets" && d.ticketFolder && canonical(d.ticketFolder) === canonical(scope().path));
-						const relScope = () => relativeTo(state.workspace?.root, scope().path).split("\\").join("/");
+						const relScope = () => relativeInWorkspace(scope().path).split("\\").join("/");
 						return (
 							<div class="explorer-scope-bar" role="region" aria-label={`Focused on ${activeRootName()}`}>
 								<button
@@ -1266,22 +1532,28 @@ export function Explorer() {
 				</Show>
 				<Show when={wsOpen()}>
 					<div class="explorer-workspace-body">
-						<Show when={!read()}>
+						<Show when={!multiRoot() && !read()}>
 							<p class="hint">Reading the folder…</p>
 						</Show>
-						<Show when={read() && !root.error && !root.entries.length}>
-							<p class="hint">This folder is empty. Use New file above to add one.</p>
+						<Show when={!multiRoot() && read() && !root.error && !root.entries.length}>
+							<p class="hint">This folder is empty.{canCreateInWorkspace() ? " Use New file above to add one." : ""}</p>
 						</Show>
 						<Rows
 							role="tree"
 							label={`Files in ${activeRootName() || "the workspace"}`}
 							api={(rows) => (tree = rows)}
 							onContextMenu={(e) => {
+								if (multiRoot()) return;
 								e.preventDefault();
 								rootMenu({ x: e.clientX, y: e.clientY });
 							}}
 						>
-							<Listed listing={root} path={activeRootPath()} depth={0} />
+							<Show
+								when={multiRoot()}
+								fallback={<Listed listing={root} path={activeRootPath()} depth={0} />}
+							>
+								<For each={workspaceFolders()}>{(folder) => <WorkspaceRootRow folder={folder} />}</For>
+							</Show>
 						</Rows>
 					</div>
 				</Show>

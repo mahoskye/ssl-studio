@@ -6,7 +6,7 @@
 import { createEffect, createMemo, onCleanup } from "solid-js";
 import { lineChanges } from "../../shared/lineDiff";
 import { backend } from "../backend";
-import { gitStatus, gitVersion } from "../git";
+import { gitStatus, gitVersion, repoForPath } from "../git";
 import { documents, isUntitled } from "../state";
 import { monaco } from "./monaco";
 
@@ -51,7 +51,11 @@ export function useGitMarks(editor: monaco.editor.IStandaloneCodeEditor, active:
 
 	// The file shown, and what git has of it, either of which may change.
 	const source = createMemo(
-		() => [active(), gitVersion(), Boolean(gitStatus())] as const,
+		() => {
+			const p = active();
+			const hasRepo = Boolean(p ? repoForPath(p)?.status ?? gitStatus() : gitStatus());
+			return [p, gitVersion(), hasRepo] as const;
+		},
 		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] },
 	);
 	createEffect(source, ([path, , repository], before) => {

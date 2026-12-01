@@ -5,19 +5,22 @@
 import { createEffect, createMemo, createSignal, onSettled, snapshot } from "solid-js";
 import { branchLabel, changeWord, type GitFile, type GitStatus } from "../shared/gitStatus";
 import { baseName, isInside, relativeTo } from "../shared/paths";
+import type { WorkspaceGitRepo } from "../shared/protocol";
 import { backend } from "./backend";
 import { choose } from "./dialogs";
 import { openReview } from "./editor/Review";
 import { languageFor } from "./editor/languages";
-import { canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, log, notify, revert, setState, state } from "./state";
+import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isPathReadOnly, log, notify, relativeInWorkspace, revert, setState, state } from "./state";
 
-/** What git says: null outside a repository (or with no git), undefined before it was first asked. */
+/** What git says for the Primary folder: null outside a repository (or with no git), undefined before it was first asked. */
 const [status, setStatus] = createSignal<GitStatus | null | undefined>(undefined);
+/** Per-repository statuses across all workspace folders (deduplicated by git top-level). */
+const [repos, setRepos] = createSignal<WorkspaceGitRepo[] | undefined>(undefined);
 /** Why git could not be asked, when it could not. */
 const [failure, setFailure] = createSignal("");
 /** Counts up whenever what git has of the files may have changed: the marks in the editors' margins are read again. */
 const [gitVersion, setGitVersion] = createSignal(0);
-export { failure as gitFailure, gitVersion, status as gitStatus };
+export { failure as gitFailure, repos as gitRepos, gitVersion, status as gitStatus };
 
 let asking = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -25,34 +28,100 @@ let statusRoot: string | undefined;
 /** `state.treeVersion` value bumped by `discard()` right before its direct `refreshGit()` call, so the deferred effect does not trigger a duplicate status poll. */
 let suppressedTreeVersion = -1;
 
+type GitChangeKind = NonNullable<GitFile["unstaged"] | GitFile["staged"]>;
+const reposKindCache = new WeakMap<WorkspaceGitRepo[], Map<string, GitChangeKind>>();
+
+/** Builds/caches a canonical-path -> git-change Map across all workspace repos so Explorer rows look up status in O(1). */
+export function gitKindMapForAll(): Map<string, GitChangeKind> {
+	const list = repos();
+	if (list && list.length) {
+		let map = reposKindCache.get(list);
+		if (!map) {
+			map = new Map();
+			for (const repo of list) {
+				if (!repo.status) continue;
+				for (const f of repo.status.files) {
+					const key = canonical(f.path);
+					if (map.has(key)) continue;
+					const kind = f.unstaged ?? f.staged ?? null;
+					if (kind) map.set(key, kind);
+				}
+			}
+			reposKindCache.set(list, map);
+		}
+		return map;
+	}
+	const st = status();
+	if (!st) return new Map();
+	const map = new Map<string, GitChangeKind>();
+	for (const f of st.files) {
+		const key = canonical(f.path);
+		if (map.has(key)) continue;
+		const kind = f.unstaged ?? f.staged ?? null;
+		if (kind) map.set(key, kind);
+	}
+	return map;
+}
+
+/** Finds the workspace git repository that owns `path` (longest matching folder root wins). */
+export function repoForPath(path: string | null | undefined): WorkspaceGitRepo | null {
+	if (!path) return null;
+	const list = repos();
+	if (!list?.length) return null;
+	let best: WorkspaceGitRepo | null = null;
+	let bestLen = -1;
+	for (const repo of list) {
+		const roots = repo.folderRoots?.length ? repo.folderRoots : [repo.root];
+		for (const r of roots) {
+			if (isInside(r, path) && r.length > bestLen) {
+				best = repo;
+				bestLen = r.length;
+			}
+		}
+	}
+	return best;
+}
+
 /** Asks git again, now. Answers that come back out of order are dropped. */
 export async function refreshGit(): Promise<void> {
 	clearTimeout(timer);
 	const mine = ++asking;
-	const root = snapshot(state).workspace?.root;
+	const ws = snapshot(state).workspace;
+	const root = ws?.root;
 	if (!root) {
 		statusRoot = undefined;
 		setFailure("");
 		setStatus(undefined);
+		setRepos(undefined);
 		return;
 	}
 	if (statusRoot !== root) {
 		setStatus(undefined);
+		setRepos(undefined);
 		setFailure("");
 	}
 	try {
 		const next = await backend.gitStatus();
 		if (mine !== asking || snapshot(state).workspace?.root !== root) return;
+		const rawRepos = await backend.gitRepos().catch(() => null);
+		if (mine !== asking || snapshot(state).workspace?.root !== root) return;
 		const firstForRoot = statusRoot !== root;
 		statusRoot = root;
 		setFailure("");
 		setStatus(next);
+		if (Array.isArray(rawRepos)) {
+			setRepos(rawRepos);
+		} else {
+			const primary = ws.folders?.find((f) => f.primary) ?? ws.folders?.[0];
+			setRepos([{ root, name: ws.name, readOnly: Boolean(primary?.readOnly), status: next }]);
+		}
 		if (firstForRoot && next) {
 			log(`Repository ready on ${branchLabel(next)} (${next.files.length} changed ${next.files.length === 1 ? "file" : "files"}).`, "git", "info");
 		}
 	} catch (e: any) {
 		if (mine !== asking || snapshot(state).workspace?.root !== root) return;
 		if (statusRoot !== root) setStatus(undefined);
+		if (statusRoot !== root) setRepos(undefined);
 		const msg = String(e?.message ?? e);
 		setFailure(msg);
 		log(`git status failed: ${msg}`, "git", "error");
@@ -72,9 +141,21 @@ export function useGit() {
 	createEffect(root, () => {
 		statusRoot = undefined;
 		setStatus(undefined);
+		setRepos(undefined);
 		setFailure("");
 		void refreshGit();
 	});
+	// Refresh multi-repo list whenever workspace folders or read-only/primary flags change without resetting Primary root.
+	const foldersSig = createMemo(() =>
+		(state.workspace?.folders ?? []).map((f) => `${f.path}|${f.name}|${f.primary ? 1 : 0}|${f.readOnly ? 1 : 0}`).join("\n"),
+	);
+	createEffect(
+		foldersSig,
+		() => {
+			if (snapshot(state).workspace) void refreshGit();
+		},
+		{ defer: true },
+	);
 	// A save, a new file, a rename, a change on disk: each moves the tree's version.
 	createEffect(
 		() => state.treeVersion,
@@ -110,13 +191,29 @@ export const isOwnRepository = (file: GitFile): boolean => file.repository === t
 const ownRepositoryNote = (file: GitFile, asked: string) =>
 	`${baseName(file.path)} is a folder with a git repository of its own: git here does not look inside it. ${asked} Open that folder to work with what is in it.`;
 
-export const branchText = () => (status() ? branchLabel(status()!) : "");
-export const changedCount = () => status()?.files.length ?? 0;
+export const branchText = () => {
+	const activeRepo = repoForPath(activePath());
+	if (activeRepo?.status) return branchLabel(activeRepo.status);
+	if (status()) return branchLabel(status()!);
+	const firstWithRepo = repos()?.find((r) => r.status);
+	return firstWithRepo?.status ? branchLabel(firstWithRepo.status) : "";
+};
+export const changedCount = () => {
+	const list = repos();
+	if (list && list.length > 0) {
+		return list.reduce((sum, r) => sum + (r.status?.files.length ?? 0), 0);
+	}
+	return status()?.files.length ?? 0;
+};
 
 const failed = (what: string) => (e: any) => notify(`${what}: ${String(e?.message ?? e)}`, "error");
 
 export async function stage(files: GitFile[]): Promise<void> {
 	if (!files.length) return;
+	if (files.some((f) => isPathReadOnly(f.path) || repoForPath(f.path)?.readOnly)) {
+		notify("Cannot stage files in a read-only workspace folder.", "error");
+		return;
+	}
 	await backend.gitStage(files.map((file) => file.path)).then(
 		async () => {
 			await refreshGit();
@@ -144,16 +241,27 @@ export function unstagePaths(files: readonly GitFile[], root?: string | null): s
 	return paths;
 }
 
-export async function unstage(files: GitFile[]): Promise<void> {
-	const paths = unstagePaths(files, state.workspace?.root);
+export async function unstage(files: GitFile[], repoRoot?: string): Promise<void> {
+	if (files.some((f) => isPathReadOnly(f.path) || repoForPath(f.path)?.readOnly)) {
+		notify("Cannot unstage files in a read-only workspace folder.", "error");
+		return;
+	}
+	const paths = unstagePaths(files, repoRoot ?? state.workspace?.root);
 	if (!paths.length) return;
 	await backend.gitUnstage(paths).then(refreshGit, failed("Not unstaged"));
 }
 
 /** Commits what is staged. True when it was made. */
-export async function commit(message: string): Promise<boolean> {
+export async function commit(message: string, repoRoot?: string): Promise<boolean> {
+	const primaryRoot = state.workspace?.root ?? "";
+	const targetRoot = repoRoot ?? primaryRoot;
+	const targetRepo = targetRoot ? repos()?.find((r) => canonical(r.root) === canonical(targetRoot)) : undefined;
+	if (targetRepo?.readOnly || (targetRoot && isPathReadOnly(targetRoot))) {
+		notify("Cannot commit in a read-only workspace folder.", "error");
+		return false;
+	}
 	try {
-		const said = await backend.gitCommit(message);
+		const said = await backend.gitCommit(message, repoRoot);
 		log(`git commit: ${said}`, "git", "info");
 		notify(`Committed: ${said}`);
 		await refreshGit();
@@ -172,6 +280,10 @@ export async function commit(message: string): Promise<boolean> {
 export async function discard(file: GitFile): Promise<void> {
 	// Not asked, and not done: the backend refuses it too (`Git.follows`).
 	if (isOwnRepository(file)) return notify(ownRepositoryNote(file, "It is not discarded or moved to the trash from here."));
+	if (isPathReadOnly(file.path) || repoForPath(file.path)?.readOnly) {
+		notify("Cannot discard changes in a read-only workspace folder.", "error");
+		return;
+	}
 	const root = state.workspace?.root;
 	const canon = canonical(file.path);
 	const name = baseName(file.path);
@@ -219,6 +331,10 @@ export async function discard(file: GitFile): Promise<void> {
 export async function discardMany(files: readonly GitFile[], scopeLabel?: string): Promise<void> {
 	const eligible = files.filter((f) => f.unstaged && f.unstaged !== "conflict" && !isOwnRepository(f));
 	if (!eligible.length) return;
+	if (eligible.some((f) => isPathReadOnly(f.path) || repoForPath(f.path)?.readOnly)) {
+		notify("Cannot discard changes in a read-only workspace folder.", "error");
+		return;
+	}
 	if (eligible.length === 1) return discard(eligible[0]!);
 	const root = state.workspace?.root;
 	const untracked = eligible.filter((f) => f.unstaged === "untracked");
@@ -276,7 +392,7 @@ export async function showChange(file: GitFile, staged: boolean): Promise<void> 
 	const root = state.workspace?.root;
 	const req = ++showingChange;
 	const stale = () => req !== showingChange || state.workspace?.root !== root;
-	const name = relativeTo(root, file.path);
+	const name = relativeInWorkspace(file.path) || relativeTo(root, file.path);
 	const kind = staged ? file.staged : file.unstaged;
 	// A folder has no text to show: it was read as a file, and said it "could not be compared".
 	if (!staged && isOwnRepository(file)) return notify(ownRepositoryNote(file, "There is no change of it to show here."));

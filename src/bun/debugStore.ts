@@ -2,6 +2,7 @@
 // breakpoints, watch expressions, recent parameter drafts, and selected SQL fixtures.
 // Credentials and auth tokens are NEVER stored here.
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import type { DebugBreakpoint, DebugParamInput, DebugPersistedState } from "../shared/debugProtocol";
@@ -34,8 +35,19 @@ function capString(val: unknown, maxLen = MAX_TEXT_LEN): string {
 	return val.length > maxLen ? val.slice(0, maxLen) : val;
 }
 
-function sanitizeBreakpoints(raw: unknown, root?: string): DebugBreakpoint[] {
+function normalizeRoots(roots?: string | readonly string[]): string[] {
+	if (!roots) return [];
+	return typeof roots === "string" ? [roots] : [...roots];
+}
+
+function isInsideAnyDebugRoot(roots: readonly string[], candidate: string): boolean {
+	if (!roots.length) return true;
+	return roots.some((r) => isPathInsideRoot(r, candidate, true));
+}
+
+function sanitizeBreakpoints(raw: unknown, roots?: string | readonly string[]): DebugBreakpoint[] {
 	if (!Array.isArray(raw)) return [];
+	const rootList = normalizeRoots(roots);
 	const out: DebugBreakpoint[] = [];
 	const seen = new Set<string>();
 	for (const item of raw) {
@@ -45,10 +57,10 @@ function sanitizeBreakpoints(raw: unknown, root?: string): DebugBreakpoint[] {
 		const line = typeof bp.line === "number" && Number.isInteger(bp.line) && bp.line >= 1 ? bp.line : 0;
 		if (!rawPath || !line) continue;
 		let path = rawPath;
-		if (root) {
+		if (rootList.length) {
 			if (!isAbsolute(rawPath)) continue;
 			path = resolve(rawPath);
-			if (!isPathInsideRoot(root, path, true)) continue;
+			if (!isInsideAnyDebugRoot(rootList, path)) continue;
 		}
 		const key = `${fileKey(path)}\0${line}`;
 		if (seen.has(key)) continue;
@@ -115,9 +127,10 @@ function sanitizeRecentParams(raw: unknown): Record<string, DebugParamInput[]> {
 	return out;
 }
 
-function sanitizeFixtures(raw: unknown, root?: string): string[] | null {
+function sanitizeFixtures(raw: unknown, roots?: string | readonly string[]): string[] | null {
 	if (raw === null || raw === undefined) return null;
 	if (!Array.isArray(raw)) return null;
+	const rootList = normalizeRoots(roots);
 	const out: string[] = [];
 	const seen = new Set<string>();
 	for (const item of raw) {
@@ -125,10 +138,10 @@ function sanitizeFixtures(raw: unknown, root?: string): string[] | null {
 		const rawPath = capString(item).trim();
 		if (!rawPath) continue;
 		let trimmed = rawPath;
-		if (root) {
+		if (rootList.length) {
 			if (!isAbsolute(rawPath)) continue;
 			trimmed = resolve(rawPath);
-			if (!isPathInsideRoot(root, trimmed, true)) continue;
+			if (!isInsideAnyDebugRoot(rootList, trimmed)) continue;
 		}
 		const k = fileKey(trimmed);
 		if (seen.has(k)) continue;
@@ -139,14 +152,14 @@ function sanitizeFixtures(raw: unknown, root?: string): string[] | null {
 	return out;
 }
 
-export function sanitizePersistedDebugState(raw: unknown, root?: string): DebugPersistedState {
+export function sanitizePersistedDebugState(raw: unknown, roots?: string | readonly string[]): DebugPersistedState {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return emptyDebugPersistedState();
 	const obj = raw as Record<string, unknown>;
 	return {
-		breakpoints: sanitizeBreakpoints(obj.breakpoints, root),
+		breakpoints: sanitizeBreakpoints(obj.breakpoints, roots),
 		watches: sanitizeWatches(obj.watches),
 		recentParams: sanitizeRecentParams(obj.recentParams),
-		selectedFixtures: sanitizeFixtures(obj.selectedFixtures, root),
+		selectedFixtures: sanitizeFixtures(obj.selectedFixtures, roots),
 	};
 }
 
@@ -164,22 +177,30 @@ function isCorruptSqliteError(err: unknown): boolean {
 
 export class DebugStateStore {
 	readonly root: string;
+	readonly workspaceId: string;
 	private readonly rootFileKey: string;
+	private readonly getRoots: () => readonly string[];
 	private dbPath: string;
 	private db: Database | null = null;
 	private dbIdentity: { dev: number; ino: number } | null = null;
 	private closed = false;
 
-	constructor(workspaceRoot: string) {
+	constructor(workspaceRoot: string, opts?: { workspaceId?: string; getRoots?: () => readonly string[] }) {
 		this.root = resolve(workspaceRoot);
 		this.rootFileKey = fileKey(this.root);
-		const { rootKey } = historyKey(this.root, this.root);
-		this.dbPath = join(dirs.data, "debug", `${rootKey}.sqlite`);
+		this.workspaceId = opts?.workspaceId ?? this.root;
+		this.getRoots = opts?.getRoots ?? (() => [this.root]);
+		const key =
+			this.workspaceId === this.root
+				? historyKey(this.root, this.root).rootKey
+				: createHash("sha256").update(this.workspaceId).digest("hex").slice(0, 16);
+		this.dbPath = join(dirs.data, "debug", `${key}.sqlite`);
 	}
 
 	private assertRoot(expectedRoot?: string): boolean {
 		if (this.closed) return false;
 		if (!expectedRoot) return true;
+		if (expectedRoot === this.workspaceId) return true;
 		return fileKey(expectedRoot) === this.rootFileKey;
 	}
 
@@ -275,7 +296,7 @@ export class DebugStateStore {
 				if (!db) return emptyDebugPersistedState();
 				const row = db.query("SELECT json FROM debug_state WHERE key = ?").get(STATE_KEY) as { json?: string } | null;
 				if (!row?.json) return emptyDebugPersistedState();
-				return sanitizePersistedDebugState(JSON.parse(row.json), this.root);
+				return sanitizePersistedDebugState(JSON.parse(row.json), this.getRoots());
 			} catch (err) {
 				if (isCorruptSqliteError(err)) {
 					this.quarantineCorruptDb();
@@ -287,7 +308,7 @@ export class DebugStateStore {
 
 	async save(next: DebugPersistedState, expectedRoot?: string): Promise<void> {
 		if (!this.assertRoot(expectedRoot)) return;
-		const clean = sanitizePersistedDebugState(next, this.root);
+		const clean = sanitizePersistedDebugState(next, this.getRoots());
 		await debugStoreSerial.run(this.dbPath, async () => {
 			if (!this.assertRoot(expectedRoot)) return;
 			const writeOnce = () => {

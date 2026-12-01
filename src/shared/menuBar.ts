@@ -8,6 +8,7 @@
 // editor: a menu is a way to find a command, not a second place to keep one.
 import { baseName, dirName, relativeTo } from "./paths";
 import { matchesOn, REGEX_MAX_LINE_LENGTH } from "./searchPattern";
+import { isWorkspaceFilePath } from "./workspaceFile";
 
 /** What has to be there before an entry can run. */
 export type Needs = "folder" | "file" | "text";
@@ -67,6 +68,8 @@ export const MENU_BAR: BarMenu[] = [
 				forFolder("New question…", "new-question"),
 				forFolder("New table…", "new-table"),
 			]),
+			{ label: "New Window", command: "new-window" },
+			"separator",
 			{ label: "Open folder…", command: "open-folder" },
 			sub(
 				"Open Recent",
@@ -79,6 +82,14 @@ export const MENU_BAR: BarMenu[] = [
 				],
 				"open-recent",
 			),
+			sub("Workspace", [
+				{ label: "Open Workspace from File…", command: "open-workspace" },
+				forFolder("Add Folder to Workspace…", "add-workspace-folder"),
+				forFolder("Save Workspace As…", "save-workspace-as"),
+				forFolder("Manage Workspace Folders…", "manage-workspace-folders"),
+				"separator",
+				forFolder("Close Workspace", "close-workspace"),
+			]),
 			"separator",
 			forFile("Save", "save"),
 			forFile("Save all", "save-all"),
@@ -117,16 +128,17 @@ export const MENU_BAR: BarMenu[] = [
 				forFolder("Export Traceability Matrix (RTM)…", "export-rtm"),
 			]),
 			"separator",
-			forFolder("Rename…", "rename-file"),
-			forFolder("Move to trash…", "trash-file"),
+			sub("File Actions", [
+				forFolder("Rename…", "rename-file"),
+				forFolder("Move to trash…", "trash-file"),
+			]),
 			sub("Copy Path", [
 				forFile("Copy path", "copy-path"),
 				forFile("Copy path in the project", "copy-relative-path"),
 				forFile("Copy file name", "copy-file-name"),
 			]),
-			"separator",
-			forFile("Close tab", "close"),
 			sub("Close Tabs", [
+				forFile("Close tab", "close"),
 				forFile("Close other tabs", "close-others"),
 				forFile("Close tabs to the right", "close-right"),
 				forFile("Close all tabs", "close-all"),
@@ -405,9 +417,12 @@ export function compactRecentPath(rawPath: string, maxLen = 36): string {
 	return prefixed.length <= maxLen + 4 ? prefixed : `…/${tail}`;
 }
 
-/** Formats a recent folder for menu/QuickPick display: folder name as label, parent directory as quiet hint. */
+/** Formats a recent folder or workspace file for menu/QuickPick display. */
 export function formatRecentFolderItem(fullPath: string): { label: string; hint: string } {
-	const label = baseName(fullPath) || fullPath;
+	const rawName = baseName(fullPath) || fullPath;
+	const label = isWorkspaceFilePath(fullPath)
+		? `${rawName.replace(/\.(ssl|code)-workspace$/i, "")} (Workspace)`
+		: rawName;
 	const parent = dirName(fullPath);
 	const hint = parent && parent !== fullPath ? compactRecentPath(parent, 32) : "";
 	return { label, hint };

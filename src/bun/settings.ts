@@ -56,7 +56,7 @@ function clonePlain(obj: Record<string, unknown>): Record<string, unknown> {
 	return out;
 }
 
-function stripUserOnly<T extends Record<string, unknown>>(obj: T): Partial<Settings> {
+export function stripUserOnly<T extends Record<string, unknown>>(obj: T): Partial<Settings> {
 	const out: Record<string, unknown> = {};
 	for (const [k, v] of Object.entries(obj)) {
 		if (UNSAFE_KEYS.has(k) || USER_ONLY_SETTINGS.has(k)) continue;
@@ -210,7 +210,7 @@ function readOnly(path: string): boolean {
  * Writes the file beside itself and moves it into place. `again` ends what is said when the file cannot be
  * written and that is the user's to put right: what there is to do next, in the words of what was asked for.
  */
-async function atomicWrite(named: string, content: string, access: Access = "private", again = "then try again"): Promise<void> {
+export async function atomicWrite(named: string, content: string, access: Access = "private", again = "then try again"): Promise<void> {
 	// A settings file that is a link (kept in a repository of dotfiles and linked into place) is written where the
 	// link leads. The temporary file renamed over the link's own name left a plain file in its place, and the file
 	// in the repository kept the old settings.
@@ -383,28 +383,68 @@ function deepMerge(base: unknown, over: unknown): Record<string, unknown> {
 	return out;
 }
 
+export type SettingsContext = {
+	primaryRoot: () => string | null;
+	workspaceFile?: () => string | null;
+	isReadOnly?: (path: string) => boolean;
+	hasFolder?: (root: string) => boolean;
+	readWorkspaceFileSettings?: () => Promise<{ held: Record<string, unknown>; wrong?: string }>;
+	saveWorkspaceFileSettings?: (settings: Record<string, unknown>) => Promise<void>;
+};
+
 export class SettingsStore {
-	constructor(private root: () => string | null) {}
+	private readonly ctx: SettingsContext;
+
+	constructor(rootOrCtx: (() => string | null) | SettingsContext) {
+		this.ctx = typeof rootOrCtx === "function" ? { primaryRoot: rootOrCtx } : rootOrCtx;
+	}
 
 	/** The saves of the settings, one after another. */
 	private saves = new Serial();
 
-	private path(scope: SettingsScope) {
-		const root = this.root();
-		if (scope === "workspace") {
-			if (!root) throw new Error("no workspace open");
-			return assertPathInsideRoot(root, join(workspaceDir(root), "settings.json"), true);
+	private root(): string | null {
+		return this.ctx.primaryRoot();
+	}
+
+	private usingWorkspaceFile(scope: SettingsScope): boolean {
+		return scope === "workspace" && Boolean(this.ctx.workspaceFile?.());
+	}
+
+	private resolveFolderRoot(scope: SettingsScope, folderRoot?: string): string | null {
+		if (scope === "user") return null;
+		if (scope === "folder") {
+			const target = folderRoot ?? this.root();
+			if (!target) throw new Error("no workspace folder selected");
+			if (this.ctx.hasFolder && !this.ctx.hasFolder(target)) {
+				throw new Error(`Folder is not part of the open workspace: ${target}`);
+			}
+			return target;
 		}
-		return join(dirs.config, "settings.json");
+		// scope === "workspace"
+		const primary = this.root();
+		if (!primary) throw new Error("no workspace open");
+		return primary;
+	}
+
+	private path(scope: SettingsScope, folderRoot?: string) {
+		if (scope === "user") return join(dirs.config, "settings.json");
+		if (this.usingWorkspaceFile(scope)) return this.ctx.workspaceFile!()!;
+		const targetRoot = this.resolveFolderRoot(scope, folderRoot)!;
+		return assertPathInsideRoot(targetRoot, join(workspaceDir(targetRoot), "settings.json"), true);
+	}
+
+	private assertScopeWritable(scope: SettingsScope, targetPath: string) {
+		if (scope === "user") return;
+		if (this.ctx.isReadOnly?.(targetPath)) {
+			throw new Error("Cannot modify settings in a read-only workspace folder.");
+		}
 	}
 
 	/**
-	 * The settings as they are, from every file. A file that is there and does not read as settings (a comma too
-	 * many after an edit by hand) gives none, and the others are still used: it used to count as no file at all,
-	 * without a word. Now it is named in `problems`, with the place in it that is wrong, and in the log once; and
-	 * it is not written over until it is mended (`held`). Each value is taken by its setting's rule (`checked`).
+	 * The settings as they are, from every file. Precedence:
+	 * User < Primary project.toml < Workspace (.ssl-workspace or Primary .ssl-studio/settings.json) < Folder (.ssl-studio/settings.json).
 	 */
-	async load() {
+	async load(folderRoot?: string) {
 		const problems: string[] = [];
 		const read = async (path: string) => {
 			const { held, wrong } = await readSettings(path);
@@ -412,96 +452,133 @@ export class SettingsStore {
 			return held;
 		};
 		const user = checked(await read(this.path("user")));
-		const root = this.root();
+		const primaryRoot = this.root();
 		let rawWorkspace: Record<string, unknown> = {};
-		if (root) {
-			try {
-				rawWorkspace = await read(this.path("workspace"));
-			} catch {
-				// Reject symlinked workspace `.ssl-studio` escaping outside `root` without blocking user settings load.
-				rawWorkspace = {};
+		if (primaryRoot) {
+			if (this.usingWorkspaceFile("workspace") && this.ctx.readWorkspaceFileSettings) {
+				const wfRes = await this.ctx.readWorkspaceFileSettings();
+				if (wfRes.wrong) {
+					problems.push(`${this.ctx.workspaceFile!()} ${wfRes.wrong}, so none of its workspace settings are used.`);
+				}
+				rawWorkspace = wfRes.held;
+			} else {
+				try {
+					rawWorkspace = await read(this.path("workspace"));
+				} catch {
+					// Reject symlinked workspace `.ssl-studio` escaping outside `primaryRoot` without blocking user settings load.
+					rawWorkspace = {};
+				}
 			}
 		}
+
+		let rawFolder: Record<string, unknown> | undefined;
+		const effectiveFolderRoot = folderRoot && (!this.ctx.hasFolder || this.ctx.hasFolder(folderRoot)) ? folderRoot : undefined;
+		// When a `.ssl-workspace` is open OR an explicit non-primary folder is queried, also load that folder's `.ssl-studio/settings.json`.
+		const shouldReadFolder = Boolean(
+			effectiveFolderRoot &&
+				(this.usingWorkspaceFile("workspace") || !primaryRoot || resolve(effectiveFolderRoot) !== resolve(primaryRoot)),
+		);
+		if (shouldReadFolder && effectiveFolderRoot) {
+			try {
+				const fPath = assertPathInsideRoot(effectiveFolderRoot, join(workspaceDir(effectiveFolderRoot), "settings.json"), true);
+				rawFolder = await read(fPath);
+			} catch {
+				rawFolder = {};
+			}
+		}
+
 		const said = problems.join("\n");
 		if (said && said !== unreadSaid) console.error(said);
 		unreadSaid = said;
 		const workspace = checked(stripUserOnly(rawWorkspace));
-		const chosen: Partial<Settings> = root ? projectSettings(await readProject(root)) : {};
+		const folder = rawFolder !== undefined ? checked(stripUserOnly(rawFolder)) : undefined;
+		const chosen: Partial<Settings> = primaryRoot ? projectSettings(await readProject(primaryRoot)) : {};
 		const project = stripUserOnly(chosen as Record<string, unknown>);
-		const effective = merge(user, project, workspace);
-		// The model a project names (`[agent] model` in project.toml) is the model until the user chooses their own.
-		// It was stripped with the settings a workspace may not set, so it was never applied. It is not laid over the
-		// user's as the project's other settings are: the model picker saves the user's choice, and a project's model
-		// on top would hide it. A folder never picks what is paid for, so only a local model is taken:
-		// `projectSettings` gives no other, and it is asked once more here.
+		const effective = folder ? merge(user, project, workspace, folder) : merge(user, project, workspace);
 		const own = typeof user.agentModel === "string" && user.agentModel.trim() !== "";
 		if (!own && isLocalModelRef(chosen.agentModel)) effective.agentModel = chosen.agentModel;
-		return { effective, user, workspace, ...(problems.length ? { problems } : {}) };
+		return {
+			effective,
+			user,
+			workspace,
+			...(folder !== undefined ? { folder } : {}),
+			...(problems.length ? { problems } : {}),
+		};
 	}
 
-	/**
-	 * Saves of the settings go one after another, whichever file they are for. Each reads its file, changes it and
-	 * writes it: asked for at once, two used to read it before either had written, and the later one wrote the
-	 * earlier one's change away. One after another for both files, so that what a save answers with (the settings
-	 * as they now are, read from both) is never read while the other file is being written, and the answers come
-	 * in the order the saves were asked for.
-	 *
-	 * The file is written beside itself and moved into place, so that it is never half there. A file that is there
-	 * and does not read as settings is not written over: a patch alone would have taken its place, and with it
-	 * everything the file held. Nor is a file the user may not write (`atomicWrite`): the save fails and says so.
-	 * A save the view makes by itself (the layout, a moment after a panel is moved) says that once for a folder
-	 * and not at every move (App.tsx), as it does for a file that does not read.
-	 */
-	async save(scope: SettingsScope, patch: SettingsPatch) {
-		const root = scope === "workspace" ? this.root() : null;
-		const path = this.path(scope);
+	async save(scope: SettingsScope, patch: SettingsPatch, folderRoot?: string) {
+		const isWsFile = this.usingWorkspaceFile(scope);
+		const targetRoot = scope === "user" || isWsFile ? null : this.resolveFolderRoot(scope, folderRoot);
+		const path = this.path(scope, folderRoot);
+		this.assertScopeWritable(scope, path);
 		return this.saves.run("settings", async () => {
-			if (scope === "workspace") assertPathInsideRoot(root!, path, true);
-			const current = await this.held(path);
-			// A value of null takes the setting out of this file, so the layer below shows through.
-			// (undefined cannot say it: it does not survive the trip from the view.)
+			this.assertScopeWritable(scope, path);
+			if (targetRoot) assertPathInsideRoot(targetRoot, path, true);
+			let current: Partial<Settings>;
+			if (isWsFile && this.ctx.readWorkspaceFileSettings) {
+				const res = await this.ctx.readWorkspaceFileSettings();
+				if (res.wrong) throw new Error(`${path} ${res.wrong}, so it is not written over.`);
+				current = res.held as Partial<Settings>;
+			} else {
+				current = await this.held(path);
+			}
 			const next: Record<string, unknown> = {};
 			for (const [key, value] of Object.entries(current)) {
 				if (UNSAFE_KEYS.has(key)) continue;
-				if (scope === "workspace" && USER_ONLY_SETTINGS.has(key)) continue;
+				if (scope !== "user" && USER_ONLY_SETTINGS.has(key)) continue;
 				next[key] = value;
 			}
 			if (isPlainObject(patch)) {
 				for (const [key, value] of Object.entries(patch)) {
 					if (UNSAFE_KEYS.has(key) || value === undefined) continue;
-					if (scope === "workspace" && USER_ONLY_SETTINGS.has(key)) continue;
+					if (scope !== "user" && USER_ONLY_SETTINGS.has(key)) continue;
 					if (value === null) delete next[key];
 					else next[key] = value;
 				}
 			}
-			if (scope === "workspace") assertPathInsideRoot(root!, path, true);
-			await atomicWrite(path, JSON.stringify(next, null, 2) + "\n", scope === "workspace" ? "shared" : "private", "and change the setting again");
-			return (await this.load()).effective;
+			if (isWsFile && this.ctx.saveWorkspaceFileSettings) {
+				await this.ctx.saveWorkspaceFileSettings(next);
+			} else {
+				if (targetRoot) assertPathInsideRoot(targetRoot, path, true);
+				await atomicWrite(path, JSON.stringify(next, null, 2) + "\n", scope === "user" ? "private" : "shared", "and change the setting again");
+			}
+			return (await this.load(folderRoot)).effective;
 		});
 	}
 
-	/** Reads the raw JSON text of User or Workspace `settings.json` for the Settings (JSON) editor. */
-	async readFile(scope: SettingsScope): Promise<{ path: string; text: string; exists: boolean; inWorkspace: boolean }> {
-		const root = scope === "workspace" ? this.root() : null;
-		const path = this.path(scope);
-		if (scope === "workspace") assertPathInsideRoot(root!, path, true);
+	/** Reads the raw JSON text of User, Workspace, or Folder settings for the Settings (JSON) editor. */
+	async readFile(scope: SettingsScope, folderRoot?: string): Promise<{ path: string; text: string; exists: boolean; inWorkspace: boolean; readOnly?: boolean }> {
+		const isWsFile = this.usingWorkspaceFile(scope);
+		const targetRoot = scope === "user" || isWsFile ? null : this.resolveFolderRoot(scope, folderRoot);
+		const path = this.path(scope, folderRoot);
+		if (targetRoot) assertPathInsideRoot(targetRoot, path, true);
+		const readOnly = scope !== "user" && Boolean(this.ctx.isReadOnly?.(path));
+		if (isWsFile && this.ctx.readWorkspaceFileSettings) {
+			const res = await this.ctx.readWorkspaceFileSettings();
+			if (res.wrong) throw new Error(`${path} ${res.wrong}`);
+			const text = JSON.stringify(res.held, null, 2) + "\n";
+			return { path, text, exists: existsSync(path), inWorkspace: true, ...(readOnly ? { readOnly } : {}) };
+		}
 		try {
 			const text = await Bun.file(path).text();
-			return { path, text, exists: true, inWorkspace: scope === "workspace" };
+			return { path, text, exists: true, inWorkspace: scope !== "user", ...(readOnly ? { readOnly } : {}) };
 		} catch (e: any) {
 			if (e?.code === "ENOENT" || e?.code === "ENOTDIR") {
-				return { path, text: "{\n}\n", exists: false, inWorkspace: scope === "workspace" };
+				return { path, text: "{\n}\n", exists: false, inWorkspace: scope !== "user", ...(readOnly ? { readOnly } : {}) };
 			}
 			throw e;
 		}
 	}
 
-	/** Validates and atomically writes raw JSON text for User or Workspace `settings.json`. */
-	async writeFile(scope: SettingsScope, rawText: string): Promise<{ effective: Settings; strippedUserOnly: string[] }> {
-		const root = scope === "workspace" ? this.root() : null;
-		const path = this.path(scope);
+	/** Validates and atomically writes raw JSON text for User, Workspace, or Folder settings. */
+	async writeFile(scope: SettingsScope, rawText: string, folderRoot?: string): Promise<{ effective: Settings; strippedUserOnly: string[] }> {
+		const isWsFile = this.usingWorkspaceFile(scope);
+		const targetRoot = scope === "user" || isWsFile ? null : this.resolveFolderRoot(scope, folderRoot);
+		const path = this.path(scope, folderRoot);
+		this.assertScopeWritable(scope, path);
 		return this.saves.run("settings", async () => {
-			if (scope === "workspace") assertPathInsideRoot(root!, path, true);
+			this.assertScopeWritable(scope, path);
+			if (targetRoot) assertPathInsideRoot(targetRoot, path, true);
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(rawText.trim() ? rawText : "{}");
@@ -522,16 +599,20 @@ export class SettingsStore {
 			const strippedUserOnly: string[] = [];
 			for (const [key, value] of Object.entries(parsed)) {
 				if (UNSAFE_KEYS.has(key) || value === undefined || value === null) continue;
-				if (scope === "workspace" && USER_ONLY_SETTINGS.has(key)) {
+				if (scope !== "user" && USER_ONLY_SETTINGS.has(key)) {
 					strippedUserOnly.push(key);
 					continue;
 				}
 				next[key] = value;
 			}
-			if (scope === "workspace") assertPathInsideRoot(root!, path, true);
-			const formatted = JSON.stringify(next, null, 2) + "\n";
-			await atomicWrite(path, formatted, scope === "workspace" ? "shared" : "private", "and save settings again");
-			return { effective: (await this.load()).effective, strippedUserOnly };
+			if (isWsFile && this.ctx.saveWorkspaceFileSettings) {
+				await this.ctx.saveWorkspaceFileSettings(next);
+			} else {
+				if (targetRoot) assertPathInsideRoot(targetRoot, path, true);
+				const formatted = JSON.stringify(next, null, 2) + "\n";
+				await atomicWrite(path, formatted, scope === "user" ? "private" : "shared", "and save settings again");
+			}
+			return { effective: (await this.load(folderRoot)).effective, strippedUserOnly };
 		});
 	}
 

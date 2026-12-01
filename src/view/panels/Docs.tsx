@@ -61,7 +61,7 @@ import { folderParts, folderSaid, IMPORT_TICKETS, kindOf, NEW_DOCUMENT, NEW_FOLD
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { schemaList, schemaRowTitle } from "../../shared/schemaList";
 import { isArchivedTicket as isArchivedTicketPath, shownRows, workList, type WorkSort } from "../../shared/workList";
-import { activePath, applyText, canonical, documents, fileRenamed, notify, openFile, openToSide, save, saveSetting, setState, state } from "../state";
+import { activePath, applyText, canonical, documents, fileRenamed, isPrimaryReadOnly, notify, openFile, openToSide, save, saveSetting, setState, state } from "../state";
 import { gitStatus } from "../git";
 import { docAuditData, refreshDocAudit } from "../docAudit";
 import { changeLetter } from "../../shared/gitStatus";
@@ -1963,39 +1963,41 @@ export function Docs() {
 		>
 			<div class="panel-title">
 				<span>Docs</span>
-				<Menu floating label="New document, export, import, or update the catalogs" title="New…: a ticket, spec, plan, decision, question, snippet, prompt, registry, table, interface message, file layout or document. Also: import, export, onboard, update catalogs" items={() => [
-					{ label: "New ticket…", run: () => void newTicket() },
-					{ label: "Import tickets…", run: () => void importTickets() },
-					{ label: "New spec…", run: () => void newSpec() },
-					{ label: "New plan…", run: () => void import("../commands").then((m) => m.runCommand("new-plan")) },
-					"separator",
-					{ label: "New decision…", run: () => void newKnowledge("decisions") },
-					{ label: "New question…", run: () => void newKnowledge("questions") },
-					{ label: "New snippet…", run: () => void newKnowledge("snippets") },
-					{ label: "New prompt…", run: () => void newKnowledge("prompts") },
-					{ label: "New reference note…", run: () => void newKnowledge("reference") },
-					"separator",
-					{ label: "New registry…", run: () => void newRegistry() },
-					{ label: "Update file manifest", run: () => void updateManifest() },
-					"separator",
-					...SCHEMAS.map((kind) => ({ label: newOfKind(kind), run: () => void newSchema(kind.id) })),
-					{ label: "Generate table doc from SQL…", run: () => void generateSchemaDocFromSql() },
-					"separator" as const,
-					{ label: "New document…", run: () => void newDoc() },
-					{ label: "New from template…", run: () => void newNoteFromTemplate() },
-					{ label: "Customize templates…", run: () => void manageTemplates() },
-					{ label: "Project state…", run: () => void newState() },
-					{ label: "Update catalogs", run: () => void updateCatalogs() },
-					{ label: "Start folder catalogs", run: () => void startFolderCatalogs() },
-					"separator" as const,
-					{ label: "Release Readiness…", run: () => void openReleaseReadiness() },
-					{ label: "Export Release Bundle…", run: () => void exportReleaseBundle() },
-					{ label: "Export Traceability Matrix (RTM)…", run: () => void exportRtm() },
-					{ label: "Import Word / HTML doc…", run: () => void importLegacyDoc() },
-					{ label: "Onboard existing workspace…", run: () => void onboardBrownfieldWorkspace() },
-				]}>
-					<Icon name="add" />
-				</Menu>
+				<Show when={!isPrimaryReadOnly()}>
+					<Menu floating label="New document, export, import, or update the catalogs" title="New…: a ticket, spec, plan, decision, question, snippet, prompt, registry, table, interface message, file layout or document. Also: import, export, onboard, update catalogs" items={() => [
+						{ label: "New ticket…", run: () => void newTicket() },
+						{ label: "Import tickets…", run: () => void importTickets() },
+						{ label: "New spec…", run: () => void newSpec() },
+						{ label: "New plan…", run: () => void import("../commands").then((m) => m.runCommand("new-plan")) },
+						"separator",
+						{ label: "New decision…", run: () => void newKnowledge("decisions") },
+						{ label: "New question…", run: () => void newKnowledge("questions") },
+						{ label: "New snippet…", run: () => void newKnowledge("snippets") },
+						{ label: "New prompt…", run: () => void newKnowledge("prompts") },
+						{ label: "New reference note…", run: () => void newKnowledge("reference") },
+						"separator",
+						{ label: "New registry…", run: () => void newRegistry() },
+						{ label: "Update file manifest", run: () => void updateManifest() },
+						"separator",
+						...SCHEMAS.map((kind) => ({ label: newOfKind(kind), run: () => void newSchema(kind.id) })),
+						{ label: "Generate table doc from SQL…", run: () => void generateSchemaDocFromSql() },
+						"separator" as const,
+						{ label: "New document…", run: () => void newDoc() },
+						{ label: "New from template…", run: () => void newNoteFromTemplate() },
+						{ label: "Customize templates…", run: () => void manageTemplates() },
+						{ label: "Project state…", run: () => void newState() },
+						{ label: "Update catalogs", run: () => void updateCatalogs() },
+						{ label: "Start folder catalogs", run: () => void startFolderCatalogs() },
+						"separator" as const,
+						{ label: "Release Readiness…", run: () => void openReleaseReadiness() },
+						{ label: "Export Release Bundle…", run: () => void exportReleaseBundle() },
+						{ label: "Export Traceability Matrix (RTM)…", run: () => void exportRtm() },
+						{ label: "Import Word / HTML doc…", run: () => void importLegacyDoc() },
+						{ label: "Onboard existing workspace…", run: () => void onboardBrownfieldWorkspace() },
+					]}>
+						<Icon name="add" />
+					</Menu>
+				</Show>
 				<Menu
 					floating
 					class={filtering() ? "docs-filter-menu on" : "docs-filter-menu"}
@@ -2040,10 +2042,21 @@ export function Docs() {
 			<Show when={state.project?.error}>
 				<p class="hint warn">project.toml could not be read, so the defaults apply: {state.project!.error}</p>
 			</Show>
+			<Show when={isPrimaryReadOnly()}>
+				<div class="panel-ro-banner" role="status">
+					<Icon name="lock" />
+					<span>Primary folder is read-only — documents can be read, while creating, editing, and project setup are disabled.</span>
+				</div>
+			</Show>
 			<Show when={state.project && !state.project.configured}>
 				<div class="docs-setup">
 					<p class="hint">This folder is not set up as a project yet.</p>
-					<button class="primary" onClick={() => void setUpProject()}>
+					<button
+						class="primary"
+						disabled={isPrimaryReadOnly()}
+						title={isPrimaryReadOnly() ? "Unlock the Primary folder to set up project docs" : undefined}
+						onClick={() => !isPrimaryReadOnly() && void setUpProject()}
+					>
 						Set up project
 					</button>
 				</div>

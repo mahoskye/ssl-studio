@@ -5,12 +5,12 @@ import { createEffect, createMemo, createSignal, For, onSettled, Show } from "so
 import type { JSX } from "@solidjs/web";
 import { submenuOrInline, type RowMenuEntry } from "../../shared/contextMenu";
 import { createMiddleCloseTracker } from "../../shared/middleClickGuard";
-import { isInside, joinPath } from "../../shared/paths";
+import { joinPath } from "../../shared/paths";
 import { othersOf, rightOf } from "../../shared/tabOrder";
 import { FileMark } from "../FileMark";
 import { Icon, type IconName } from "../Icon";
 import { chooseFromMenu } from "../panels/RowMenu";
-import { canonical, closeTab, displayName, isUntitled, keepTab, newUntitled, notify, setState, state, togglePin } from "../state";
+import { canonical, closeTab, displayName, isInsideWorkspace, isPathReadOnly, isUntitled, keepTab, newUntitled, notify, setState, state, togglePin } from "../state";
 import { closeComparison, review } from "./Review";
 import { tabLabels } from "./tabs";
 
@@ -22,7 +22,7 @@ export function CenterTabStrip(props: {
 	children: JSX.Element;
 }) {
 	const group = () => state.groups[state.activeGroup] ?? state.groups[0] ?? { tabs: [], active: null };
-	const labels = createMemo(() => tabLabels(group().tabs, state.workspace?.root));
+	const labels = createMemo(() => tabLabels(group().tabs, state.workspace));
 
 	let tabsHost: HTMLDivElement | undefined;
 	const middleClose = createMiddleCloseTracker();
@@ -66,7 +66,7 @@ export function CenterTabStrip(props: {
 		const raw = activeReview.path;
 		if (raw.startsWith("untitled:")) return raw;
 		const root = state.workspace?.root;
-		if (root && !isInside(root, raw) && !raw.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(raw)) {
+		if (root && !isInsideWorkspace(raw) && !raw.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(raw)) {
 			return canonical(joinPath(root, ...raw.split(/[\\/]/)));
 		}
 		return canonical(raw);
@@ -120,7 +120,7 @@ export function CenterTabStrip(props: {
 		const NAME = "Copy file name";
 		const SHOW = "Show in the Explorer";
 		const untitled = isUntitled(path);
-		const inFolder = !untitled && Boolean(state.workspace && isInside(state.workspace.root, path));
+		const inFolder = !untitled && Boolean(state.workspace && isInsideWorkspace(path));
 		const bulkClose: RowMenuEntry[] = [
 			...(othersOf(g.tabs, g.pinned ?? [], path).length ? [OTHERS] : []),
 			...(rightOf(g.tabs, g.pinned ?? [], path).length ? [RIGHT] : []),
@@ -200,6 +200,7 @@ export function CenterTabStrip(props: {
 											conflict: Boolean(state.conflicts[path]),
 											pinned: Boolean(group().pinned?.includes(path)),
 											preview: group().preview === path,
+											"read-only": isPathReadOnly(path),
 										},
 									]}
 									role="tab"
@@ -238,6 +239,9 @@ export function CenterTabStrip(props: {
 								>
 									<FileMark name={displayName(path)} />
 									<span class="name">{labels().get(path) ?? displayName(path)}</span>
+									<Show when={isPathReadOnly(path)}>
+										<Icon name="lock" class="tab-lock" />
+									</Show>
 									<Show when={state.conflicts[path]}>
 										<span class="conflict-mark" aria-label="changed on disk">
 											!

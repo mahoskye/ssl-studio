@@ -118,7 +118,9 @@ type DapPending = {
 
 type WorkspaceContext = {
 	root: string;
+	roots?: string[];
 	inside: (path: string) => string;
+	relativeToOwner?: (path: string) => string;
 	schemaFolder?: string;
 };
 
@@ -273,8 +275,24 @@ function resolveWorkspacePath(ws: WorkspaceContext, rawPath: unknown): string | 
 	if (typeof rawPath !== "string") return undefined;
 	const trimmed = rawPath.trim();
 	if (!trimmed) return undefined;
+	if (isAbsolute(trimmed)) {
+		try {
+			return ws.inside(trimmed);
+		} catch {
+			return undefined;
+		}
+	}
+	const roots = ws.roots?.length ? ws.roots : [ws.root];
+	for (const r of roots) {
+		try {
+			const candidate = ws.inside(join(r, trimmed));
+			if (existsSync(candidate)) return candidate;
+		} catch {
+			// Try next root.
+		}
+	}
 	try {
-		return ws.inside(isAbsolute(trimmed) ? trimmed : join(ws.root, trimmed));
+		return ws.inside(join(ws.root, trimmed));
 	} catch {
 		return undefined;
 	}
@@ -798,7 +816,7 @@ export class DebugManager {
 		this.setState({ ...this.state, phase: "running" });
 		this.emitOutput(
 			"console",
-			`Running ${relative(ws.root, safeTarget)} in Local SQLite (${fixtures.length} fixture${fixtures.length === 1 ? "" : "s"}${req.rollback ? ", rollback" : ""})…`,
+			`Running ${ws.relativeToOwner ? ws.relativeToOwner(safeTarget) : relative(ws.root, safeTarget)} in Local SQLite (${fixtures.length} fixture${fixtures.length === 1 ? "" : "s"}${req.rollback ? ", rollback" : ""})…`,
 			safeTarget,
 		);
 
@@ -814,6 +832,7 @@ export class DebugManager {
 					parameters: req.parameters ?? [],
 					fixturePaths: fixtures,
 					workspaceRoot: ws.root,
+					workspaceRoots: ws.roots ?? [ws.root],
 					rollback: req.rollback,
 					maxRows: clampMaxRows(req.maxRows, 1000),
 				},
@@ -889,7 +908,7 @@ export class DebugManager {
 				throw new Error(healthRes.message || "STARLIMS Dev bridge health check failed.");
 			}
 
-			const relTarget = relative(ws.root, safeTarget).replace(/\\/g, "/");
+			const relTarget = (ws.relativeToOwner ? ws.relativeToOwner(safeTarget) : relative(ws.root, safeTarget)).replace(/\\/g, "/");
 			const starlimsName = deriveStarlimsTargetName(relTarget);
 			const isDs = req.targetKind === "datasource" || isDataSourceName(safeTarget);
 			const route = isDs ? "/run-datasource" : req.traceMode ? "/trace-script" : "/run-script";

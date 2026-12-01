@@ -14,7 +14,7 @@ import { session } from "../lsp/session";
 import type { DocFile, SearchHit } from "../../shared/protocol";
 import { backend } from "../backend";
 import { choose, quickPick } from "../dialogs";
-import { activePath, canonical, displayName, documents, fileChangedOnDisk, isUntitled, notify, openFile, openToSide, save, saveAll, setState, state } from "../state";
+import { activePath, canonical, displayName, documents, fileChangedOnDisk, isInsideWorkspace, isPathReadOnly, isUntitled, notify, openFile, openToSide, relativeInWorkspace, save, saveAll, setState, state, workspaceKey } from "../state";
 import { baseName, isInside, relativeTo } from "../../shared/paths";
 import { parseCsv } from "../../shared/csv";
 import { createFileFilter, folderPattern } from "../../shared/fileGlob";
@@ -255,10 +255,9 @@ export function stepSearchResult(dir: 1 | -1): boolean {
 			if (arr) arr.push(line);
 			else byPath.set(line.path, [line]);
 		}
-		const root = state.workspace?.root;
 		const fileGroups: SearchFileGroup[] = [...byPath].map(([path, fileLines]) => ({
 			path,
-			relPath: isUntitled(path) ? displayName(path) : relativeTo(root, path),
+			relPath: isUntitled(path) ? displayName(path) : relativeInWorkspace(path),
 			lines: fileLines,
 			matchCount: fileLines.reduce((n, l) => n + l.matches.length, 0),
 		}));
@@ -284,7 +283,7 @@ export function stepSearchResult(dir: 1 | -1): boolean {
 		if (!prev.size) return prev;
 		const next = new Set(prev);
 		next.delete(`file:${target.path}`);
-		const relPath = isUntitled(target.path) ? "" : relativeTo(state.workspace?.root, target.path).replace(/\\/g, "/");
+		const relPath = isUntitled(target.path) ? "" : relativeInWorkspace(target.path).replace(/\\/g, "/");
 		const parts = relPath.split("/").slice(0, -1);
 		let acc = "";
 		for (const part of parts) {
@@ -594,7 +593,7 @@ export function Search() {
 	);
 
 	const [workspaceFiles] = createAsyncQuery(
-		() => (state.workspace?.root ? `${state.workspace.root}#${state.treeVersion}` : false),
+		() => (state.workspace?.root ? `${workspaceKey()}#${state.treeVersion}` : false),
 		() => backend.files().catch(() => [] as string[]),
 	);
 
@@ -848,8 +847,8 @@ export function Search() {
 					if (!baseInclude.trim() && !hasDocMetaFilters && !hasHeadingFilter && !hasTaskFilter) hasOpenUntitled = true;
 					continue;
 				}
-				if (root && isInside(root, tabPath)) {
-					const relPath = relativeTo(root, tabPath).replace(/\\/g, "/");
+				if (isInsideWorkspace(tabPath)) {
+					const relPath = relativeInWorkspace(tabPath).replace(/\\/g, "/");
 					if (!openFilter(relPath)) continue;
 					if ((hasHeadingFilter || hasTaskFilter) && !/\.(md|markdown)$/i.test(relPath)) continue;
 					openRelPaths.push(relPath);
@@ -902,8 +901,8 @@ export function Search() {
 				if (openTabSet && !openTabSet.has(at)) continue;
 				if (isUntitled(at)) {
 					if (openTabSet ? Boolean(baseInclude.trim()) || hasDocMetaFilters || hasHeadingFilter || hasTaskFilter : Boolean(effectiveInclude.trim()) || pathAllowSet !== null) continue;
-				} else if (root && isInside(root, at)) {
-					const relPath = relativeTo(root, at).replace(/\\/g, "/");
+				} else if (isInsideWorkspace(at)) {
+					const relPath = relativeInWorkspace(at).replace(/\\/g, "/");
 					if (pathAllowSet !== null && !pathAllowSet.has(relPath)) continue;
 					if (!dirtyFilter(relPath)) continue;
 				} else {
@@ -1102,7 +1101,7 @@ export function Search() {
 		setDismissedLines(new Set<string>());
 	};
 
-	const rel = (path: string) => (isUntitled(path) ? displayName(path) : relativeTo(state.workspace?.root, path));
+	const rel = (path: string) => (isUntitled(path) ? displayName(path) : relativeInWorkspace(path));
 	const matchesIn = (list: LineHit[]) => list.reduce((n, line) => n + line.matches.length, 0);
 
 	const groups = createMemo(() => {
@@ -1533,15 +1532,21 @@ export function Search() {
 		const options = searched();
 		const with_ = replacement();
 		const rawGroups = groups();
-		const activeGroups = target
+		const matchedGroups = target
 			? rawGroups
 					.filter(([p]) => p === target.path)
 					.map(([p, lines]) => [p, target.line !== undefined ? lines.filter((l) => l.line === target.line) : lines] as [string, LineHit[]])
 					.filter(([, lines]) => lines.length > 0)
 			: rawGroups;
-		if (!activeGroups.length) return;
+		if (!matchedGroups.length) return;
+		const activeGroups = matchedGroups.filter(([p]) => !isPathReadOnly(p));
+		const skippedReadOnly = matchedGroups.length - activeGroups.length;
+		if (!activeGroups.length) {
+			notify("Cannot replace: all matching files are inside read-only workspace folders.", "error");
+			return;
+		}
 		const paths = activeGroups.map(([path]) => path);
-		const total = target ? activeGroups.reduce((n, [, lines]) => n + matchesIn(lines), 0) : visibleHits().length;
+		const total = activeGroups.reduce((n, [, lines]) => n + matchesIn(lines), 0);
 		const protect = safeDocs();
 		const keepCase = preserveCase();
 		// What was listed and the texts it was found in, as they are now: asked for again after a wait, they could be another search's.
@@ -1696,7 +1701,8 @@ export function Search() {
 			const differs = done !== total && !failed.length && !skippedProtected && !skippedJson.length && !changed.length
 				? ` ${count(total, "match", "matches")} were listed: a file has changed since the search.`
 				: "";
-			const note = `Replaced ${count(done, "match", "matches")} in ${count(files, "file")}.${protectedNote}${differs}`;
+			const readOnlyNote = skippedReadOnly ? ` Skipped ${count(skippedReadOnly, "read-only file")}.` : "";
+			const note = `Replaced ${count(done, "match", "matches")} in ${count(files, "file")}.${protectedNote}${differs}${readOnlyNote}`;
 			if (unsaved.length) {
 				notify(
 					`${note} ${unsaved.length === 1 ? `${baseName(unsaved[0]!)} had unsaved changes: it is changed in the editor and not saved.` : `${unsaved.length} files had unsaved changes: they are changed in the editor and not saved.`}`,
@@ -1731,7 +1737,11 @@ export function Search() {
 		const query = effectiveAsked() || asked();
 		const options = searched();
 		const with_ = replacement();
-		const activeGroups = groups();
+		const activeGroups = groups().filter(([p]) => !isPathReadOnly(p));
+		if (!activeGroups.length) {
+			notify("Cannot preview replace: all matching files are inside read-only workspace folders.");
+			return;
+		}
 		const protect = safeDocs();
 		const listed = listedBy();
 		const searchedAs = marks();
@@ -1884,12 +1894,14 @@ export function Search() {
 	};
 
 	const replaceInFile = (path: string) => {
+		if (isPathReadOnly(path)) return notify("Cannot replace inside a read-only workspace folder.", "error");
 		if (noReplace()) return notify(`${noReplace()}.`);
 		pendingReplaceTarget = { path };
 		void executeReplace(true);
 	};
 
 	const replaceInLine = (path: string, line: number) => {
+		if (isPathReadOnly(path)) return notify("Cannot replace inside a read-only workspace folder.", "error");
 		if (noReplace()) return notify(`${noReplace()}.`);
 		pendingReplaceTarget = { path, line };
 		void executeReplace(true);
@@ -1919,7 +1931,7 @@ export function Search() {
 
 	const openHitMenu = async (line: LineHit, at: Point) => {
 		const first = line.matches[0]!;
-		const canReplace = replacing() && !noReplace();
+		const canReplace = replacing() && !noReplace() && !isPathReadOnly(line.path);
 		const entries: RowMenuEntry[] = [
 			{ label: "Open Match", value: "open", keys: "Enter" },
 			{ label: "Open to the Side", value: "side" },
@@ -1949,7 +1961,7 @@ export function Search() {
 	};
 
 	const openFileMenu = async (path: string, lines: readonly LineHit[], at: Point) => {
-		const canReplace = replacing() && !noReplace();
+		const canReplace = replacing() && !noReplace() && !isPathReadOnly(path);
 		const entries: RowMenuEntry[] = [
 			{ label: "Open File", value: "open" },
 			{ label: "Open to the Side", value: "side" },
@@ -2054,7 +2066,7 @@ export function Search() {
 				? becomes(props.line)
 				: null,
 		);
-		const canReplace = () => replacing() && !noReplace();
+		const canReplace = () => replacing() && !noReplace() && !isPathReadOnly(props.line.path);
 		return (
 			<Row
 				class="tree-row hit"
@@ -2165,7 +2177,8 @@ export function Search() {
 		const foldKey = () => `file:${props.path}`;
 		const open = () => !isCollapsed(foldKey());
 		const split = () => splitResultPath(props.relPath);
-		const canReplace = () => replacing() && !noReplace();
+		const readOnly = () => isPathReadOnly(props.path);
+		const canReplace = () => replacing() && !noReplace() && !readOnly();
 		return (
 			<>
 				<Row
@@ -2176,7 +2189,7 @@ export function Search() {
 					key={foldKey()}
 					style={{ "padding-left": `${6 + props.depth * 14}px` }}
 					label={split().name}
-					title={props.path}
+					title={readOnly() ? `${props.path} (Read-only)` : props.path}
 					onActivate={() => toggleCollapsed(foldKey())}
 					onKeep={() => {
 						void openFile(props.path, { keep: true });
@@ -2194,6 +2207,11 @@ export function Search() {
 					<IndentGuides depth={props.depth} />
 					<Icon name={open() ? "chevron-down" : "chevron-right"} class="twisty" />
 					<FileMark name={props.path} />
+					<Show when={readOnly()}>
+						<span class="search-ro-lock" title="Read-only folder">
+							<Icon name="lock" />
+						</span>
+					</Show>
 					<span class="search-file-label">
 						<span class="search-file-name">{split().name}</span>
 						<Show when={props.showDir && split().dir}>

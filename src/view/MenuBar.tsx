@@ -19,6 +19,7 @@
 import { createMemo, createSignal, createUniqueId, For, onFlush, onSettled, Show, snapshot } from "solid-js";
 import { clampMenuBarLeftOffset, placeSubmenu, type RectBox } from "../shared/contextMenu";
 import { FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, missing, stepMenu, type BarEntry, type Has } from "../shared/menuBar";
+import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { isEditorCommand } from "../shared/editorKeymap";
 import { keymap, keysFor, onOpenMenu, runCommand } from "./commands";
 import { debug, isDebuggableFile, isDebugLaunchPending, isDebugSessionActive, isRunnablePath } from "./debug/store";
@@ -33,7 +34,7 @@ import { canGo } from "./navigation";
 import { isPlanPath } from "./plan/model";
 import { docs, isMarkdown, isTable } from "./project";
 import { pickActiveTicket } from "./projectDocs";
-import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, markdownMode, notify, openFile, openFolder, planMode, recentFiles, recentFolders, refreshRecentFolders, setState, state, tableTextMode } from "./state";
+import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, markdownMode, notify, openFile, openFolder, openWorkspaceFile, planMode, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode } from "./state";
 
 /** A file is in front, not the call graph or a review of changes. */
 const inFront = () => state.centerView === "editors" && !review();
@@ -178,8 +179,10 @@ const MAX_RECENT_SUBMENU_FOLDERS = 6;
 const MAX_RECENT_SUBMENU_FILES = 6;
 
 function buildOpenRecentEntries(now: Has): BarMenuEntry[] {
-	const root = snapshot(state).workspace?.root ?? null;
+	const ws = snapshot(state).workspace;
+	const root = ws?.root ?? null;
 	const rootCanon = root ? canonical(root) : null;
+	const wsFileCanon = ws?.workspaceFile ? canonical(ws.workspaceFile) : null;
 	const folders = recentFolders();
 	const files = root ? recentFiles() : [];
 	const closedAvailable = hasClosedTabs();
@@ -197,7 +200,11 @@ function buildOpenRecentEntries(now: Has): BarMenuEntry[] {
 	const shownFiles = files.slice(0, MAX_RECENT_SUBMENU_FILES);
 	if (shownFolders.length) {
 		for (const folder of shownFolders) {
-			const isCurrent = Boolean(rootCanon && canonical(folder) === rootCanon);
+			const folderCanon = canonical(folder);
+			const isWsFile = isWorkspaceFilePath(folder);
+			const isCurrent = isWsFile
+				? Boolean(wsFileCanon && folderCanon === wsFileCanon)
+				: Boolean(!wsFileCanon && rootCanon && folderCanon === rootCanon && (ws?.folders?.length ?? 1) <= 1);
 			const fmt = formatRecentFolderItem(folder);
 			out.push({
 				kind: "item",
@@ -209,6 +216,8 @@ function buildOpenRecentEntries(now: Has): BarMenuEntry[] {
 						setState((s) => {
 							s.centerView = "editors";
 						});
+					} else if (isWsFile) {
+						void openWorkspaceFile(folder);
 					} else {
 						void openFolder(folder);
 					}
@@ -220,10 +229,12 @@ function buildOpenRecentEntries(now: Has): BarMenuEntry[] {
 	if (shownFiles.length) {
 		for (const file of shownFiles) {
 			const fmt = formatRecentFileItem(file, root);
+			const relWs = ws ? relativeInWorkspace(file, ws) : "";
+			const wsHint = relWs && relWs.includes("/") ? relWs.slice(0, relWs.lastIndexOf("/")) : fmt.hint;
 			out.push({
 				kind: "item",
 				label: fmt.label,
-				detail: fmt.hint || undefined,
+				detail: wsHint || undefined,
 				title: file,
 				run: () => void openFile(file, { keep: true }),
 			});

@@ -285,7 +285,7 @@ export function agentEventSession(payload: BackendEvents["agent"]): string | und
 /** As many agent sessions as the host remembers the tab of. */
 const MAX_SESSION_OWNERS = 500;
 
-export function startWebHost(options?: { port?: number; dist?: string; folder?: string; token?: string; quit?: () => void }) {
+export function startWebHost(options?: { port?: number; dist?: string; folder?: string | string[]; token?: string; quit?: () => void }) {
 	const port = options?.port ?? Number(process.env.PORT ?? 5190);
 	const dist = resolve(options?.dist ?? join(import.meta.dir, "../../dist"));
 	const folder = options?.folder;
@@ -496,10 +496,13 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 						orphanedSessions.delete(closedSid);
 					}
 				}
-				const preOpenSessions = call.method === "openFolder" ? new Set([...sessionOwner.keys(), ...activeAgentSessions.keys(), ...orphanedSessions]) : null;
+				const preOpenSessions =
+					call.method === "openFolder" || call.method === "openWorkspace" || call.method === "closeWorkspace"
+						? new Set([...sessionOwner.keys(), ...activeAgentSessions.keys(), ...orphanedSessions])
+						: null;
 				try {
 					reply ??= { id: call.id, result: await calling.run(callCtx, () => dispatch(backend.api, call.method, args)) };
-					if (preOpenSessions && reply.result) {
+					if (preOpenSessions && (reply.result || call.method === "closeWorkspace")) {
 						for (const sid of preOpenSessions) {
 							sessionOwner.delete(sid);
 							activeAgentSessions.delete(sid);
@@ -545,7 +548,8 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 }
 
 if (import.meta.main) {
-	const folder = process.argv[2] ?? process.env.SSL_STUDIO_FOLDER;
+	const cliArgs = process.argv.slice(2).filter((a) => !a.startsWith("-"));
+	const folder = cliArgs.length > 1 ? cliArgs : (cliArgs[0] ?? process.env.SSL_STUDIO_FOLDER);
 	const { server, stop } = startWebHost({ folder });
 	let shuttingDown = false;
 	const shutdown = () => {
@@ -556,5 +560,6 @@ if (import.meta.main) {
 	};
 	process.on("SIGINT", shutdown);
 	process.on("SIGTERM", shutdown);
-	console.log(`SSL Studio (browser host) on http://127.0.0.1:${server.port}/${folder ? ` with ${folder}` : ""}`);
+	const label = Array.isArray(folder) ? folder.join(", ") : folder;
+	console.log(`SSL Studio (browser host) on http://127.0.0.1:${server.port}/${label ? ` with ${label}` : ""}`);
 }

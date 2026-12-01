@@ -11,7 +11,7 @@ import {
 	type DebugVariable,
 } from "../../shared/debugProtocol";
 import { isDataSourceName } from "../../shared/lexicalTokens";
-import { baseName, isInside, relativeTo, resolvePath } from "../../shared/paths";
+import { baseName, relativeTo, resolvePath } from "../../shared/paths";
 import { backend } from "../backend";
 import { openSettings } from "../commands";
 import {
@@ -54,7 +54,7 @@ import { flushActiveDebugMarks } from "../editor/debugMarks";
 import { monaco } from "../editor/monaco";
 import { Icon } from "../Icon";
 import { lspReadyEpoch, session } from "../lsp/session";
-import { activePath, canonical, documents, notify, openFile, state } from "../state";
+import { activePath, canonical, documents, isInsideWorkspace, notify, openFile, state } from "../state";
 import { symbols, symbolsReadyPath } from "./Objects";
 
 const PARAM_TYPES: readonly DebugParamType[] = ["string", "number", "boolean", "date", "null", "json"];
@@ -273,9 +273,8 @@ export function DebugPanel() {
 		return !doc?.binary;
 	};
 	const targetPath = createMemo(() => {
-		const r = root();
 		const pinned = debug.pinnedTarget;
-		if (pinned && r && isInside(r, pinned) && isRunnableNonBinary(pinned)) return pinned;
+		if (pinned && isInsideWorkspace(pinned) && isRunnableNonBinary(pinned)) return pinned;
 		const cur = activePath();
 		return isRunnableNonBinary(cur) ? cur : null;
 	});

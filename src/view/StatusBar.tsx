@@ -34,7 +34,8 @@ import { showPanel } from "./panels/registry";
 import { chooseFromMenu } from "./panels/RowMenu";
 import { isPlanPath } from "./plan/model";
 import { isMarkdown, isTable } from "./project";
-import { activeDoc, activePath, displayName, markdownMode, notify, openLinePicker, planMode, restartLsp, setState, state, tableTextMode } from "./state";
+import { choose } from "./dialogs";
+import { activeDoc, activePath, displayName, folderForPath, isPathReadOnly, markdownMode, notify, openLinePicker, planMode, restartLsp, setFolderReadOnly, setState, state, tableTextMode } from "./state";
 
 const [size, setSize] = createSignal<SizeReport | null>(null);
 export { size };
@@ -140,6 +141,10 @@ function menuPoint(anchor: HTMLElement | undefined, height: number) {
 export async function chooseIndentation(anchor?: HTMLElement) {
 	const doc = activeDoc();
 	if (!doc || doc.binary || doc.model.isDisposed()) return;
+	if (isPathReadOnly(doc.path)) {
+		notify("This folder is read-only. Unlock the folder to change indentation.");
+		return;
+	}
 	const now = doc.model.getOptions();
 	const { activeEditor } = await import("./editor/EditorGroup");
 	const editor = activeEditor();
@@ -184,6 +189,10 @@ const CRLF = "CRLF: two characters, as on Windows";
 export async function chooseLineEnds(anchor?: HTMLElement) {
 	const doc = activeDoc();
 	if (!doc || doc.binary || doc.model.isDisposed()) return;
+	if (isPathReadOnly(doc.path)) {
+		notify("This folder is read-only. Unlock the folder to change line ends.");
+		return;
+	}
 	const now = eolName(doc.model.getEOL());
 	const picked = await chooseFromMenu(
 		`Line ends of this file, now ${now}`,
@@ -300,6 +309,8 @@ export function StatusBar() {
 
 	const shownEol = createMemo(() => (surface().showTextMeta && eol() ? eolName(eol()) : null));
 
+	const activeReadOnly = createMemo(() => isPathReadOnly(activePath()));
+
 	const rightLabel = createMemo(() => {
 		void state.kindVersion;
 		const s = surface();
@@ -410,6 +421,25 @@ export function StatusBar() {
 				</button>
 			</Show>
 			<span class="spacer" />
+			<Show when={activeReadOnly()}>
+				<button
+					type="button"
+					class="item status-readonly-pill"
+					title={`“${folderForPath(activePath()!)?.name ?? "This folder"}” is marked read-only. Click to unlock.`}
+					aria-label="Read-only folder. Click to unlock."
+					onClick={() => {
+						const p = activePath();
+						const folder = p ? folderForPath(p) : null;
+						if (!folder) return;
+						void choose(`Unlock “${folder.name}” so files inside it can be edited?`, ["Make Writable"]).then((ans) => {
+							if (ans === "Make Writable") void setFolderReadOnly(folder.path, false);
+						});
+					}}
+				>
+					<Icon name="lock" />
+					<span>Read-only</span>
+				</button>
+			</Show>
 			<Show when={sizeWarning()}>
 				{(w) => {
 					const isOver = () => w().alerts.some((a) => a.severity === "over");
@@ -470,32 +500,50 @@ export function StatusBar() {
 			</Show>
 			<Show when={surface().showTextMeta && indent()}>
 				{(now) => (
-					<button
-						class="item tier-3"
-						aria-haspopup="menu"
-						title={`${now().spaces ? `Indented with spaces, ${now().size} to a level` : `Indented with tabs, drawn ${now().size} wide`}. Click to change it.`}
-						aria-label={`Indentation: ${indentName(now().spaces, now().size)}. Change it.`}
-						onClick={(e) => {
-							void chooseIndentation(e.currentTarget);
-						}}
+					<Show
+						when={!activeReadOnly()}
+						fallback={
+							<span class="item tier-3" title={`${indentName(now().spaces, now().size)} (read-only folder)`}>
+								{indentName(now().spaces, now().size)}
+							</span>
+						}
 					>
-						{indentName(now().spaces, now().size)}
-					</button>
+						<button
+							class="item tier-3"
+							aria-haspopup="menu"
+							title={`${now().spaces ? `Indented with spaces, ${now().size} to a level` : `Indented with tabs, drawn ${now().size} wide`}. Click to change it.`}
+							aria-label={`Indentation: ${indentName(now().spaces, now().size)}. Change it.`}
+							onClick={(e) => {
+								void chooseIndentation(e.currentTarget);
+							}}
+						>
+							{indentName(now().spaces, now().size)}
+						</button>
+					</Show>
 				)}
 			</Show>
 			<Show when={shownEol()}>
 				{(lineEnd) => (
-					<button
-						class="item tier-3"
-						aria-haspopup="menu"
-						title={`Lines end in ${lineEnd()}. Click to change them all.`}
-						aria-label={`Line ends: ${lineEnd()}. Change them.`}
-						onClick={(e) => {
-							void chooseLineEnds(e.currentTarget);
-						}}
+					<Show
+						when={!activeReadOnly()}
+						fallback={
+							<span class="item tier-3" title={`Lines end in ${lineEnd()} (read-only folder)`}>
+								{lineEnd()}
+							</span>
+						}
 					>
-						{lineEnd()}
-					</button>
+						<button
+							class="item tier-3"
+							aria-haspopup="menu"
+							title={`Lines end in ${lineEnd()}. Click to change them all.`}
+							aria-label={`Line ends: ${lineEnd()}. Change them.`}
+							onClick={(e) => {
+								void chooseLineEnds(e.currentTarget);
+							}}
+						>
+							{lineEnd()}
+						</button>
+					</Show>
 				)}
 			</Show>
 			<Show when={rightLabel()}>

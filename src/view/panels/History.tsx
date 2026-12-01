@@ -9,10 +9,10 @@ import { createAsyncQuery } from "../asyncQuery";
 import { backend } from "../backend";
 import { ask, choose } from "../dialogs";
 import { closeReview, openComparison, openReview, review } from "../editor/Review";
-import { gitStatus, gitVersion, refreshGit } from "../git";
+import { gitStatus, gitVersion, refreshGit, repoForPath } from "../git";
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
-import { activeDoc, activePath, applyText, documents, historyChanged, notify, state } from "../state";
+import { activeDoc, activePath, applyText, documents, historyChanged, isInsideWorkspace, isPathReadOnly, notify, state, workspaceFolders } from "../state";
 import {
 	filterHistoryTimeline,
 	filterLabel,
@@ -89,11 +89,18 @@ export function History() {
 	});
 
 	const currentPath = createMemo(() => activePath());
-	const isWorkspaceFile = createMemo(() => {
-		const path = currentPath();
-		const root = state.workspace?.root ?? "";
-		return Boolean(path && !path.startsWith("untitled:") && Boolean(root && isInside(root, path)));
+	const inWorkspace = (path: string | null | undefined, root: string) =>
+		Boolean(
+			path &&
+				((!path.startsWith("untitled:") && Boolean(root && isInside(root, path))) ||
+					(!path.startsWith("untitled:") && isInsideWorkspace(path))),
+		);
+	const isWorkspaceFile = createMemo(() => inWorkspace(currentPath(), state.workspace?.root ?? ""));
+	const isReadOnlyFile = createMemo(() => {
+		const p = currentPath();
+		return Boolean(p && !p.startsWith("untitled:") && isPathReadOnly(p));
 	});
+	const canClearWorkspaceHistory = createMemo(() => workspaceFolders().some((f) => !f.readOnly));
 
 	createEffect(
 		() => currentPath(),
@@ -122,21 +129,25 @@ export function History() {
 	const [history] = createAsyncQuery(
 		() => [activePath(), version(), state.workspace?.root ?? ""] as const,
 		([path, , root]): Promise<{ path: string; rows: Loaded<Snapshot>[]; error: string }> | { path: string; rows: Loaded<Snapshot>[]; error: string } =>
-			path && !path.startsWith("untitled:") && Boolean(root && isInside(root, path))
-				? backend.history(path).then(
-						(list) => ({ path, rows: list.map((snap): Loaded<Snapshot> => ({ ...snap, forPath: path })), error: "" }),
-						(e) => ({ path, rows: [] as Loaded<Snapshot>[], error: String(e?.message ?? e) }),
+			inWorkspace(path, root)
+				? backend.history(path!).then(
+						(list) => ({ path: path!, rows: list.map((snap): Loaded<Snapshot> => ({ ...snap, forPath: path! })), error: "" }),
+						(e) => ({ path: path!, rows: [] as Loaded<Snapshot>[], error: String(e?.message ?? e) }),
 					)
 				: { path: path ?? "", rows: [] as Loaded<Snapshot>[], error: "" },
 	);
 
 	const [commits] = createAsyncQuery(
-		() => [activePath(), gitVersion(), Boolean(gitStatus()), state.workspace?.root ?? ""] as const,
+		() => {
+			const p = activePath();
+			const inRepo = Boolean(p ? repoForPath(p)?.status ?? gitStatus() : gitStatus());
+			return [p, gitVersion(), inRepo, state.workspace?.root ?? ""] as const;
+		},
 		([path, , inRepo, root]): Promise<{ path: string; rows: Loaded<GitCommit>[] }> | { path: string; rows: Loaded<GitCommit>[] } =>
-			path && inRepo && !path.startsWith("untitled:") && Boolean(root && isInside(root, path))
-				? backend.gitLog(path, 50).then(
-						(list) => ({ path, rows: list.map((commit): Loaded<GitCommit> => ({ ...commit, forPath: path })) }),
-						() => ({ path, rows: [] as Loaded<GitCommit>[] }),
+			inRepo && inWorkspace(path, root)
+				? backend.gitLog(path!, 50).then(
+						(list) => ({ path: path!, rows: list.map((commit): Loaded<GitCommit> => ({ ...commit, forPath: path! })) }),
+						() => ({ path: path!, rows: [] as Loaded<GitCommit>[] }),
 					)
 				: { path: path ?? "", rows: [] as Loaded<GitCommit>[] },
 	);
@@ -146,7 +157,7 @@ export function History() {
 		([path, , root]): Promise<{ path: string; data: HistoryStats | null }> | { path: string; data: HistoryStats | null } =>
 			root
 				? backend
-						.historyStats(path && !path.startsWith("untitled:") && isInside(root, path) ? path : undefined)
+						.historyStats(inWorkspace(path, root) ? path! : undefined)
 						.then(
 							(data) => ({ path: path ?? "", data }),
 							() => ({ path: path ?? "", data: null }),
@@ -608,7 +619,8 @@ export function History() {
 	const saveCheckpoint = async () => {
 		const path = currentPath();
 		const root = state.workspace?.root ?? "";
-		if (!path || path.startsWith("untitled:") || !root || !isInside(root, path)) return;
+		if (!inWorkspace(path, root) || !path) return;
+		if (isPathReadOnly(path)) return notify("Cannot save checkpoints for files in a read-only workspace folder.", "error");
 		const doc = activeDoc();
 		if (!doc || doc.model.isDisposed()) return notify("Open the file again to save a checkpoint.", "error");
 		if (doc.binary) return notify(`${baseName(path)} is not text: checkpoints only apply to text files.`);
@@ -630,6 +642,7 @@ export function History() {
 	const editSnapshotLabel = async (snap: Loaded<Snapshot>) => {
 		const path = fileOf(snap);
 		if (!path) return;
+		if (isPathReadOnly(path)) return notify("Cannot modify snapshot labels in a read-only workspace folder.", "error");
 		const next = await ask(`Label for snapshot (${shortTime(snap.time)})`, snap.label ?? "");
 		if (next === null) return;
 		try {
@@ -646,6 +659,7 @@ export function History() {
 	const togglePinSnapshot = async (snap: Loaded<Snapshot>) => {
 		const path = fileOf(snap);
 		if (!path) return;
+		if (isPathReadOnly(path)) return notify("Cannot pin or unpin snapshots in a read-only workspace folder.", "error");
 		const nextPinned = !snap.pinned;
 		try {
 			const ok = await backend.historyLabel(path, snap.id, snap.label ?? null, nextPinned);
@@ -662,6 +676,7 @@ export function History() {
 	const deleteSnapshot = async (snap: Loaded<Snapshot>) => {
 		const path = fileOf(snap);
 		if (!path) return;
+		if (isPathReadOnly(path)) return notify("Cannot delete snapshots in a read-only workspace folder.", "error");
 		const picked = await choose(`Delete snapshot "${sourceTitle(snap)}" (${when(snap.time)})? This cannot be undone.`, ["Delete snapshot"]);
 		if (picked !== "Delete snapshot") return;
 		try {
@@ -682,7 +697,8 @@ export function History() {
 	const clearFileHistory = async (keepPinned: boolean) => {
 		const path = currentPath();
 		const root = state.workspace?.root ?? "";
-		if (!path || path.startsWith("untitled:") || !root || !isInside(root, path)) return;
+		if (!inWorkspace(path, root) || !path) return;
+		if (isPathReadOnly(path)) return notify("Cannot clear history for files in a read-only workspace folder.", "error");
 		const prompt = keepPinned
 			? `Clear unpinned local snapshots for ${baseName(path)}? Pinned checkpoints will be kept.`
 			: `Clear ALL local snapshots (including pinned checkpoints) for ${baseName(path)}? This cannot be undone.`;
@@ -703,8 +719,9 @@ export function History() {
 	};
 
 	const clearWorkspaceHistory = async () => {
+		if (!canClearWorkspaceHistory()) return notify("All workspace folders are read-only.", "error");
 		const picked = await choose(
-			"Clear unpinned local snapshots across the entire workspace? Pinned checkpoints will be kept.",
+			"Clear unpinned local snapshots across writable workspace folders? Pinned checkpoints will be kept.",
 			["Clear workspace history"],
 		);
 		if (picked !== "Clear workspace history") return;
@@ -745,17 +762,26 @@ export function History() {
 		const TOGGLE_PIN = snap.pinned ? "Unpin checkpoint" : "Pin checkpoint";
 		const SET_BASE = base?.key === rev.key ? "Clear compare base" : "Compare with… (select as base)";
 		const DELETE = "Delete snapshot…";
-		const entries: RowMenuEntry[] = [
-			CMP_CURRENT,
-			...(CMP_PREV ? [CMP_PREV] : []),
-			...(CMP_BASE ? [CMP_BASE] : []),
-			"separator",
-			EDIT_LABEL,
-			TOGGLE_PIN,
-			SET_BASE,
-			"separator",
-			DELETE,
-		];
+		const readOnly = isPathReadOnly(path);
+		const entries: RowMenuEntry[] = readOnly
+			? [
+					CMP_CURRENT,
+					...(CMP_PREV ? [CMP_PREV] : []),
+					...(CMP_BASE ? [CMP_BASE] : []),
+					"separator",
+					SET_BASE,
+				]
+			: [
+					CMP_CURRENT,
+					...(CMP_PREV ? [CMP_PREV] : []),
+					...(CMP_BASE ? [CMP_BASE] : []),
+					"separator",
+					EDIT_LABEL,
+					TOGGLE_PIN,
+					SET_BASE,
+					"separator",
+					DELETE,
+				];
 		const picked = await chooseFromMenu(rev.label, entries, at);
 		if (!picked || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc) return;
 		if (picked === CMP_CURRENT) void showSnapshot(snap);
@@ -819,17 +845,18 @@ export function History() {
 	const moreMenuItems = (): MenuItem[] => {
 		const st = activeStats();
 		const hasFile = isWorkspaceFile();
+		const ro = isReadOnlyFile();
 		const hasSnaps = snapshots().length > 0;
 		const hasWorkspaceSnaps = (st?.workspaceSnapshots ?? 0) > 0;
 		return [
 			{ label: formatStorageSummary(st), disabled: true, run: () => {} },
 			{ label: formatWorkspaceStorageSummary(st), disabled: true, run: () => {} },
 			"separator",
-			{ label: "Save Checkpoint…", disabled: !hasFile, run: () => void saveCheckpoint() },
-			{ label: "Clear Unpinned File History…", disabled: !hasFile || !hasSnaps, run: () => void clearFileHistory(true) },
-			{ label: "Clear All File History…", disabled: !hasFile || !hasSnaps, run: () => void clearFileHistory(false) },
+			{ label: "Save Checkpoint…", disabled: !hasFile || ro, run: () => void saveCheckpoint() },
+			{ label: "Clear Unpinned File History…", disabled: !hasFile || !hasSnaps || ro, run: () => void clearFileHistory(true) },
+			{ label: "Clear All File History…", disabled: !hasFile || !hasSnaps || ro, run: () => void clearFileHistory(false) },
 			"separator",
-			{ label: "Clear Unpinned Workspace History…", disabled: !hasWorkspaceSnaps, run: () => void clearWorkspaceHistory() },
+			{ label: "Clear Unpinned Workspace History…", disabled: !hasWorkspaceSnaps || !canClearWorkspaceHistory(), run: () => void clearWorkspaceHistory() },
 		];
 	};
 
@@ -856,9 +883,9 @@ export function History() {
 				<div class="history-title-actions">
 					<button
 						type="button"
-						title="Save Pinned Checkpoint…"
+						title={isReadOnlyFile() ? "Read-only folder (checkpoints disabled)" : "Save Pinned Checkpoint…"}
 						aria-label="Save Pinned Checkpoint"
-						disabled={!isWorkspaceFile()}
+						disabled={!isWorkspaceFile() || isReadOnlyFile()}
 						onClick={() => void saveCheckpoint()}
 					>
 						<Icon name="bookmark" />
@@ -897,6 +924,13 @@ export function History() {
 						<span>{filterLabel(filter())}</span>
 						<Icon name="close" />
 					</button>
+				</div>
+			</Show>
+
+			<Show when={isReadOnlyFile()}>
+				<div class="panel-ro-banner" role="status">
+					<Icon name="lock" />
+					<span>Read-only folder — diffs and time-travel playback are available; restore, checkpoints, and deletes are disabled.</span>
 				</div>
 			</Show>
 
@@ -1093,15 +1127,17 @@ export function History() {
 																	when={baseRev() && !isBase()}
 																	fallback={
 																		<>
-																			<button
-																				type="button"
-																				tabindex={-1}
-																				title={snap.pinned ? "Unpin checkpoint" : "Pin checkpoint"}
-																				aria-label={snap.pinned ? `Unpin ${rev().label}` : `Pin ${rev().label}`}
-																				onClick={() => void togglePinSnapshot(snap)}
-																			>
-																				<Icon name={snap.pinned ? "pinned" : "pin"} />
-																			</button>
+																			<Show when={!isReadOnlyFile()}>
+																				<button
+																					type="button"
+																					tabindex={-1}
+																					title={snap.pinned ? "Unpin checkpoint" : "Pin checkpoint"}
+																					aria-label={snap.pinned ? `Unpin ${rev().label}` : `Pin ${rev().label}`}
+																					onClick={() => void togglePinSnapshot(snap)}
+																				>
+																					<Icon name={snap.pinned ? "pinned" : "pin"} />
+																				</button>
+																			</Show>
 																			<button
 																				type="button"
 																				tabindex={-1}
@@ -1111,15 +1147,17 @@ export function History() {
 																			>
 																				<Icon name={isBase() ? "close" : "diff"} />
 																			</button>
-																			<button
-																				type="button"
-																				tabindex={-1}
-																				title="Delete snapshot…"
-																				aria-label={`Delete ${rev().label}`}
-																				onClick={() => void deleteSnapshot(snap)}
-																			>
-																				<Icon name="trash" />
-																			</button>
+																			<Show when={!isReadOnlyFile()}>
+																				<button
+																					type="button"
+																					tabindex={-1}
+																					title="Delete snapshot…"
+																					aria-label={`Delete ${rev().label}`}
+																					onClick={() => void deleteSnapshot(snap)}
+																				>
+																					<Icon name="trash" />
+																				</button>
+																			</Show>
 																		</>
 																	}
 																>
