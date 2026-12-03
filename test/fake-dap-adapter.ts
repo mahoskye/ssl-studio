@@ -47,7 +47,7 @@ function buildSteps(params: { name: string; value: unknown }[]): StepSnap[] {
 	const sampleId = params.find((p) => p.name.toLowerCase() === "ssampleid")?.value ?? "S-1001";
 	return [
 		{ line: 5, frameName: procedureName, locals: { sSampleId: sampleId, nDays: 0, aRows: [] } },
-		{ line: 8, frameName: procedureName, locals: { sSampleId: sampleId, nDays: 3, aRows: [["BAL-01", "2026-11-18"]] } },
+		{ line: 8, frameName: procedureName, locals: { sSampleId: sampleId, nDays: 3, aRows: [["EQ-01", "2026-11-18"]] } },
 		{ line: 12, frameName: `${procedureName} -> Helper`, locals: { sSampleId: sampleId, nDays: 4, oRule: { mode: "ROUTINE", active: true } } },
 	];
 }

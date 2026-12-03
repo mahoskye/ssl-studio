@@ -22,7 +22,7 @@
     {
       "sampleId": "S-1002",
       "priority": "ROUTINE",
-      "instrumentId": "BAL-01",
+      "instrumentId": "EQ-01",
       "dueOn": "2026-11-23",
       "status": "DUE_NEXT_DAY",
       "workingDaysLeft": 1

@@ -83,14 +83,14 @@ _______________________________________________________________________________
 
 :PROCEDURE TestLineWithInstrument;
 	/* From Wednesday 18, S-1002 is the third row. Left: Thursday 19, Friday 20,
-	   Monday 23. BAL-01 is out on 18 and 19: next available on Friday 20, and 2
+	   Monday 23. EQ-01 is out on 18 and 19: next available on Friday 20, and 2
 	   days out up to the due date;
 	:DECLARE aResult, sExpected;
 
 	aResult := DoProc("Report", {5, DateFromNumbers(2026, 11, 18)});
 	sExpected := "S-1002 is due soon: due 2026-11-23, working days left 3. ";
 	sExpected += "Routine: 3 working days. ";
-	sExpected += "BAL-01: next available 2026-11-20, days out up to the due date 2";
+	sExpected += "EQ-01: next available 2026-11-20, days out up to the due date 2";
 
 	:RETURN {"A line with an instrument", sExpected, aResult[2][2][3][4]};
 :ENDPROC;

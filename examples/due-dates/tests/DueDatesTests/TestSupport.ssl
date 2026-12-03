@@ -127,11 +127,11 @@ _______________________________________________________________________________
 /*
  * Procedure: DemoOutages
  * Description: Builds the outages of schema/database/demo.sql.
- * Returns: BAL-01 out 18 and 19 November 2026, HPLC-02 out 1 to 3 December 2026
+ * Returns: EQ-01 out 18 and 19 November 2026, HPLC-02 out 1 to 3 December 2026
 ;
 :PROCEDURE DemoOutages;
 	:RETURN {
-		{"BAL-01", DateFromNumbers(2026, 11, 18), DateFromNumbers(2026, 11, 19)},
+		{"EQ-01", DateFromNumbers(2026, 11, 18), DateFromNumbers(2026, 11, 19)},
 		{"HPLC-02", DateFromNumbers(2026, 12, 1), DateFromNumbers(2026, 12, 3)}
 	};
 :ENDPROC;

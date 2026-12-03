@@ -33,7 +33,7 @@ _______________________________________________________________________________
 	:DECLARE aOutage, dFrom, dTo, nIndex, sOutageOf, sWanted;
 
 	/* Ids are typed by people in two tables, so both sides are compared trimmed
-	   and in upper case: "bal-01 " in a row is still BAL-01;
+	   and in upper case: "eq-01 " in a row is still EQ-01;
 	sWanted := Upper(AllTrim(sInstrumentId));
 
 	/* Work that needs no instrument is never held up by an outage;

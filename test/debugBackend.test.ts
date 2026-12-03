@@ -137,7 +137,7 @@ describe("Local SQL Data Source runner (ADR 0038 & ADR 0055)", () => {
 		expect(run.result.columns).toEqual(["INSTRUMENT_ID", "FROM_ON", "TO_ON"]);
 		expect(run.result.rowCount).toBe(2);
 		expect(run.result.rows).toEqual([
-			["BAL-01", "2026-11-18", "2026-11-19"],
+			["EQ-01", "2026-11-18", "2026-11-19"],
 			["HPLC-02", "2026-12-01", "2026-12-03"],
 		]);
 		expect(run.sqlEvents).toHaveLength(1);

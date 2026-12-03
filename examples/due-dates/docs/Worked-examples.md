@@ -7,7 +7,7 @@ Three facts decide every example:
 
 - 2026-11-16 is a Monday.
 - Thursday 2026-11-26 is a holiday.
-- The balance `BAL-01` is out on Wednesday 2026-11-18 and Thursday 2026-11-19.
+- Bench unit `EQ-01` is out on Wednesday 2026-11-18 and Thursday 2026-11-19.
 
 | Sample | Due | What it shows |
 | --- | --- | --- |
@@ -28,10 +28,10 @@ Received Monday 2026-11-16. Routine, 3 days, no instrument.
 
 ## S-1002: an outage and a weekend
 
-Received Monday 2026-11-16. Routine, 3 days, needs `BAL-01`.
+Received Monday 2026-11-16. Routine, 3 days, needs `EQ-01`.
 
 - Counts: Tue 17, Fri 20, Mon 23.
-- Does not count: Wed 18 and Thu 19 (`BAL-01` is out), Sat 21 and Sun 22.
+- Does not count: Wed 18 and Thu 19 (`EQ-01` is out), Sat 21 and Sun 22.
 - **Due 2026-11-23.** `S-1001` is the same sample without the instrument.
 
 ## S-1003: a routine sample skips Saturday

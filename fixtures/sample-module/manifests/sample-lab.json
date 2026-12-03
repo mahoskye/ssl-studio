@@ -97,7 +97,7 @@
       "name": "ActiveIds flattens the identifiers",
       "script": "Applications/SAMPLE_LAB/EQUIPMENT_CALIBRATION/Server Scripts/GetEquipment.srvscr",
       "expected_result": [
-        "BAL-01",
+        "EQ-01",
         "MC-06",
         "PH-02",
         "SC-05",
@@ -394,7 +394,7 @@
         {
           "procedure": "LimitsFor",
           "args": [
-            "BAL-01"
+            "EQ-01"
           ]
         }
       ]
@@ -467,7 +467,7 @@
           "LATER"
         ],
         [
-          "BAL-01",
+          "EQ-01",
           "2027-01-15T00:00:00",
           "LATER"
         ]
@@ -660,12 +660,12 @@
     {
       "name": "CalibrationBase loads the row and describes it",
       "script": "Applications/SAMPLE_LAB/EQUIPMENT_CALIBRATION/Server Scripts/CalibrationBase.srvscr",
-      "expected_result": "BAL-01: Analytical balance",
+      "expected_result": "EQ-01: Bench unit",
       "expected_warning_messages": [
         "Use of non-string literals"
       ],
       "args": [
-        "bal-01"
+        "eq-01"
       ],
       "class_calls": [
         {
@@ -681,7 +681,7 @@
         "Use of non-string literals"
       ],
       "args": [
-        "BAL-01"
+        "EQ-01"
       ],
       "class_calls": [
         {
@@ -697,7 +697,7 @@
         "Use of non-string literals"
       ],
       "args": [
-        "BAL-01"
+        "EQ-01"
       ],
       "class_calls": [
         {
@@ -850,7 +850,7 @@
         "Use of non-string literals"
       ],
       "args": [
-        "BAL-01",
+        "EQ-01",
         "abc"
       ],
       "expected_logs": [
@@ -865,7 +865,7 @@
         "Use of non-string literals"
       ],
       "args": [
-        "BAL-01",
+        "EQ-01",
         0.5
       ],
       "globals": {},
@@ -894,7 +894,7 @@
           ]
         },
         {
-          "sql": "select date(LAST_CALIBRATED) from SAMPLE_EQUIPMENT where EQUIPMENT_ID = 'BAL-01'",
+          "sql": "select date(LAST_CALIBRATED) from SAMPLE_EQUIPMENT where EQUIPMENT_ID = 'EQ-01'",
           "expected_rows": [
             [
               "2026-01-15"

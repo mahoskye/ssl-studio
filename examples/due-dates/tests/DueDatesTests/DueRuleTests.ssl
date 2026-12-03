@@ -47,18 +47,18 @@ _______________________________________________________________________________
 :ENDPROC;
 
 :PROCEDURE TestOutagePushesDueDate;
-	/* S-1002: the same on BAL-01, out on 18 and 19: Tuesday, Friday and Monday count;
+	/* S-1002: the same on EQ-01, out on 18 and 19: Tuesday, Friday and Monday count;
 	:DECLARE dActual, oRule;
 
 	oRule := ExecFunction("DueDatesTests.TestSupport.NewRule", {3});
-	dActual := oRule:DueDate(DateFromNumbers(2026, 11, 16), "BAL-01");
+	dActual := oRule:DueDate(DateFromNumbers(2026, 11, 16), "EQ-01");
 
 	:RETURN {"S-1002: an outage pushes the due date", "20261123", dActual};
 :ENDPROC;
 
 :PROCEDURE TestOtherOutageIgnored;
 	/* Not in the worked examples: S-1002 on HPLC-02, which is not out until
-	   December. The BAL-01 outage does not apply to it;
+	   December. The EQ-01 outage does not apply to it;
 	:DECLARE dActual, oRule;
 
 	oRule := ExecFunction("DueDatesTests.TestSupport.NewRule", {3});

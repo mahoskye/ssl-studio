@@ -6,7 +6,7 @@ create table SAMPLE_UNITS (UNIT_CODE text, UNIT_NAME text, UNIT_TYPE text);
 create table SAMPLE_STATUS (STATUS_CODE text, STATUS_NAME text);
 create table LIMSCOUNTERS (TABLNAME text, FLDNAME text, PREFIX text, LIMSCOUNTER integer);
 insert into LIMSCOUNTERS (TABLNAME, FLDNAME, PREFIX, LIMSCOUNTER) values ('SAMPLE_CALIBRATION', 'CALIBRATION_ID', NULL, 100);
-insert into SAMPLE_EQUIPMENT values ('BAL-01', 'Analytical balance', 'A', 365, '2026-01-15');
+insert into SAMPLE_EQUIPMENT values ('EQ-01', 'Bench unit', 'A', 365, '2026-01-15');
 insert into SAMPLE_EQUIPMENT values ('PH-02', 'pH meter', 'A', 90, '2026-10-01');
 insert into SAMPLE_EQUIPMENT values ('OV-03', 'Drying oven', 'I', 180, NULL);
 insert into SAMPLE_EQUIPMENT values ('TH-04', 'Thermometer', 'A', 30, '2026-10-20');

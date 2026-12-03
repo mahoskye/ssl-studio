@@ -341,7 +341,7 @@ describe("R10A: examples/due-dates consistency", () => {
 		expect(fixture.rows).toEqual([
 			{ sampleId: "S-1001", priority: "ROUTINE", instrumentId: null, dueOn: "2026-11-19", status: "DUE_LATE", workingDaysLeft: -1 },
 			{ sampleId: "S-1004", priority: "RUSH", instrumentId: null, dueOn: "2026-11-21", status: "DUE_NEXT_DAY", workingDaysLeft: 1 },
-			{ sampleId: "S-1002", priority: "ROUTINE", instrumentId: "BAL-01", dueOn: "2026-11-23", status: "DUE_NEXT_DAY", workingDaysLeft: 1 },
+			{ sampleId: "S-1002", priority: "ROUTINE", instrumentId: "EQ-01", dueOn: "2026-11-23", status: "DUE_NEXT_DAY", workingDaysLeft: 1 },
 			{ sampleId: "S-1003", priority: "ROUTINE", instrumentId: null, dueOn: "2026-11-23", status: "DUE_NEXT_DAY", workingDaysLeft: 1 },
 		]);
 	});

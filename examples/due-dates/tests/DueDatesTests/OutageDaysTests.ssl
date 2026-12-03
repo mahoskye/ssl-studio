@@ -37,10 +37,10 @@ _______________________________________________________________________________
 /* region Counting;
 
 :PROCEDURE TestOutageDaysInSpan;
-	/* In the week from Monday 16 to Sunday 22, BAL-01 is out on 18 and 19;
+	/* In the week from Monday 16 to Sunday 22, EQ-01 is out on 18 and 19;
 	:DECLARE aArgs, nActual;
 
-	aArgs := {"BAL-01", DateFromNumbers(2026, 11, 16), DateFromNumbers(2026, 11, 22)};
+	aArgs := {"EQ-01", DateFromNumbers(2026, 11, 16), DateFromNumbers(2026, 11, 22)};
 	AAdd(aArgs, ExecFunction("DueDatesTests.TestSupport.DemoOutages"));
 	nActual := ExecFunction("DueDates.Availability.OutageDays", aArgs);
 
@@ -48,14 +48,14 @@ _______________________________________________________________________________
 :ENDPROC;
 
 :PROCEDURE TestOutageDaysOverlapOnce;
-	/* A second outage, 19 to 20, overlaps the first. In the same week BAL-01 is
+	/* A second outage, 19 to 20, overlaps the first. In the same week EQ-01 is
 	   out on 18, 19 and 20, and the 19th is counted once;
 	:DECLARE aArgs, aOutages, dFrom, nActual;
 
 	dFrom := DateFromNumbers(2026, 11, 16);
 	aOutages := ExecFunction("DueDatesTests.TestSupport.DemoOutages");
-	AAdd(aOutages, {"BAL-01", dFrom + 3, dFrom + 4});
-	aArgs := {"BAL-01", dFrom, dFrom + 6, aOutages};
+	AAdd(aOutages, {"EQ-01", dFrom + 3, dFrom + 4});
+	aArgs := {"EQ-01", dFrom, dFrom + 6, aOutages};
 	nActual := ExecFunction("DueDates.Availability.OutageDays", aArgs);
 
 	:RETURN {"Overlapping outages count a day once", 3, nActual};
@@ -81,7 +81,7 @@ _______________________________________________________________________________
 	:DECLARE aArgs, dFrom, nActual;
 
 	dFrom := DateFromNumbers(2026, 11, 19);
-	aArgs := {"BAL-01", dFrom, dFrom - 3};
+	aArgs := {"EQ-01", dFrom, dFrom - 3};
 	AAdd(aArgs, ExecFunction("DueDatesTests.TestSupport.DemoOutages"));
 	nActual := ExecFunction("DueDates.Availability.OutageDays", aArgs);
 
@@ -92,7 +92,7 @@ _______________________________________________________________________________
 	/* Empty case: a span with no first day is not walked, and has no days out;
 	:DECLARE aArgs, nActual;
 
-	aArgs := {"BAL-01", CToD(""), DateFromNumbers(2026, 11, 22)};
+	aArgs := {"EQ-01", CToD(""), DateFromNumbers(2026, 11, 22)};
 	AAdd(aArgs, ExecFunction("DueDatesTests.TestSupport.DemoOutages"));
 	nActual := ExecFunction("DueDates.Availability.OutageDays", aArgs);
 
@@ -103,7 +103,7 @@ _______________________________________________________________________________
 	/* Empty case: a span with no last day is not walked either;
 	:DECLARE aArgs, nActual;
 
-	aArgs := {"BAL-01", DateFromNumbers(2026, 11, 16), CToD("")};
+	aArgs := {"EQ-01", DateFromNumbers(2026, 11, 16), CToD("")};
 	AAdd(aArgs, ExecFunction("DueDatesTests.TestSupport.DemoOutages"));
 	nActual := ExecFunction("DueDates.Availability.OutageDays", aArgs);
 

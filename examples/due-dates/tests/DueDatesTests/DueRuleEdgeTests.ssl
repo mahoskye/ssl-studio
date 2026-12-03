@@ -37,12 +37,12 @@ _______________________________________________________________________________
 /* region Days that do not count;
 
 :PROCEDURE TestOutageOnTheLastDay;
-	/* Monday 16, 2 days, on BAL-01. Tuesday 17 counts, and Wednesday 18 would be
-	   the due day but BAL-01 is out on 18 and 19: the count finishes on Friday 20;
+	/* Monday 16, 2 days, on EQ-01. Tuesday 17 counts, and Wednesday 18 would be
+	   the due day but EQ-01 is out on 18 and 19: the count finishes on Friday 20;
 	:DECLARE dActual, oRule;
 
 	oRule := ExecFunction("DueDatesTests.TestSupport.NewRule", {2});
-	dActual := oRule:DueDate(DateFromNumbers(2026, 11, 16), "BAL-01");
+	dActual := oRule:DueDate(DateFromNumbers(2026, 11, 16), "EQ-01");
 
 	:RETURN {"An outage on the day the count would finish", "20261120", dActual};
 :ENDPROC;
@@ -69,11 +69,11 @@ _______________________________________________________________________________
 :ENDPROC;
 
 :PROCEDURE TestTrimmedInstrumentId;
-	/* S-1002 with its instrument typed as " bal-01 ": the BAL-01 outage still applies;
+	/* S-1002 with its instrument typed as " eq-01 ": the EQ-01 outage still applies;
 	:DECLARE dActual, oRule;
 
 	oRule := ExecFunction("DueDatesTests.TestSupport.NewRule", {3});
-	dActual := oRule:DueDate(DateFromNumbers(2026, 11, 16), " bal-01 ");
+	dActual := oRule:DueDate(DateFromNumbers(2026, 11, 16), " eq-01 ");
 
 	:RETURN {"A padded lower-case id still has its outage", "20261123", dActual};
 :ENDPROC;
