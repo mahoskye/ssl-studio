@@ -4,7 +4,7 @@
 import { For, Show } from "solid-js";
 import { createAsyncQuery } from "./asyncQuery";
 import { baseName } from "../shared/paths";
-import { isMultiRootWorkspace, isPrimaryReadOnly, state, workspaceFolders } from "./state";
+import { isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, state, workspaceFolders } from "./state";
 
 /** The commands offered, in the order someone arriving would want them, each with what it is for. "setup-project" is offered only until it is done. */
 const WAYS_IN: readonly (readonly [id: string, label: string, what: string])[] = [
@@ -20,17 +20,34 @@ const WAYS_IN: readonly (readonly [id: string, label: string, what: string])[] =
 	["command-palette", "All commands", ""],
 ];
 
+/** Creation commands on Start that write into the Primary folder and are hidden when Primary is read-only. */
+export const PRIMARY_WRITE_WAYS: ReadonlySet<string> = new Set(["setup-project", "new-ticket", "new-plan", "new-doc"]);
+
+/** Filters `WAYS_IN` for the active project configuration, Primary read-only state, and available command IDs. */
+export function visibleStartWays(opts: {
+	configured: boolean;
+	primaryReadOnly: boolean;
+	availableIds: ReadonlySet<string>;
+}) {
+	return WAYS_IN.filter(
+		([id]) =>
+			(id !== "setup-project" || !opts.configured) &&
+			(!opts.primaryReadOnly || !PRIMARY_WRITE_WAYS.has(id)) &&
+			opts.availableIds.has(id),
+	);
+}
+
 export function Start() {
 	const [loaded] = createAsyncQuery(() => import("./commands"));
 	const ways = () => {
 		const all = loaded();
 		if (!all) return [];
-		const primaryRo = isPrimaryReadOnly();
-		return WAYS_IN.filter(
-			([id]) =>
-				(id !== "setup-project" || (!state.project?.configured && !primaryRo)) &&
-				all.commands.some((c) => c.id === id),
-		).map(([id, label, what]) => ({ id, label, what, keys: all.keysFor(id) }));
+		const availableIds = new Set(all.commands.map((c) => c.id));
+		return visibleStartWays({
+			configured: Boolean(state.project?.configured),
+			primaryReadOnly: isPrimaryReadOnly(),
+			availableIds,
+		}).map(([id, label, what]) => ({ id, label, what, keys: all.keysFor(id) }));
 	};
 	const name = () =>
 		isMultiRootWorkspace()
@@ -39,7 +56,7 @@ export function Start() {
 	const subtitle = () => {
 		if (isMultiRootWorkspace()) {
 			const list = workspaceFolders();
-			const roCount = list.filter((f) => f.readOnly).length;
+			const roCount = list.filter((f) => isPathReadOnly(f.path)).length;
 			const parts = [`${list.length} folders`];
 			if (roCount) parts.push(`${roCount} read-only`);
 			if (state.workspace?.workspaceFile) parts.push(baseName(state.workspace.workspaceFile));

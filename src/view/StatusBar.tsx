@@ -12,6 +12,7 @@ import {
 	lspIndicator,
 	planStepSummary,
 	resolveStatusSurface,
+	showsDocumentReadOnly,
 	sslSizeAlerts,
 	tableGridSummary,
 } from "../shared/statusBar";
@@ -35,7 +36,7 @@ import { chooseFromMenu } from "./panels/RowMenu";
 import { isPlanPath } from "./plan/model";
 import { isMarkdown, isTable } from "./project";
 import { choose } from "./dialogs";
-import { activeDoc, activePath, displayName, folderForPath, isPathReadOnly, markdownMode, notify, openLinePicker, planMode, restartLsp, setFolderReadOnly, setState, state, tableTextMode } from "./state";
+import { activeDoc, activePath, displayName, folderForPath, isPathReadOnly, markdownMode, notify, openLinePicker, planMode, readOnlyFolderForPath, restartLsp, setFolderReadOnly, setState, state, tableTextMode } from "./state";
 
 const [size, setSize] = createSignal<SizeReport | null>(null);
 export { size };
@@ -309,7 +310,7 @@ export function StatusBar() {
 
 	const shownEol = createMemo(() => (surface().showTextMeta && eol() ? eolName(eol()) : null));
 
-	const activeReadOnly = createMemo(() => isPathReadOnly(activePath()));
+	const activeReadOnly = createMemo(() => showsDocumentReadOnly(surface().kind) && isPathReadOnly(activePath()));
 
 	const rightLabel = createMemo(() => {
 		void state.kindVersion;
@@ -371,9 +372,7 @@ export function StatusBar() {
 							aria-label={`${repoPrefix()}Branch ${activeSt()?.branch || "none"}${activeSt()?.ahead ? `, ${activeSt()!.ahead} ahead` : ""}${activeSt()?.behind ? `, ${activeSt()!.behind} behind` : ""}, ${changedCount()} changed ${changedCount() === 1 ? "file" : "files"}. Show Source control.`}
 							onClick={() => showPanel("git")}
 						>
-							<span class="codicon-glyph" aria-hidden="true">
-								{"\uec6f"}
-							</span>
+							<Icon name="git-branch" />
 							{branchText()}
 							<Show when={changedCount()}>
 								<span class="git-count">{changedCount()}</span>
@@ -432,11 +431,11 @@ export function StatusBar() {
 				<button
 					type="button"
 					class="item status-readonly-pill"
-					title={`“${folderForPath(activePath()!)?.name ?? "This folder"}” is marked read-only. Click to unlock.`}
+					title={`“${(readOnlyFolderForPath(activePath()!) ?? folderForPath(activePath()!))?.name ?? "This folder"}” is marked read-only. Click to unlock.`}
 					aria-label="Read-only folder. Click to unlock."
 					onClick={() => {
 						const p = activePath();
-						const folder = p ? folderForPath(p) : null;
+						const folder = p ? (readOnlyFolderForPath(p) ?? folderForPath(p)) : null;
 						if (!folder) return;
 						void choose(`Unlock “${folder.name}” so files inside it can be edited?`, ["Make Writable"]).then((ans) => {
 							if (ans === "Make Writable") void setFolderReadOnly(folder.path, false);

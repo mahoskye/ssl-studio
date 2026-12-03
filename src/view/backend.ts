@@ -241,7 +241,9 @@ export const backend = new Proxy({} as BackendApi, {
 		if (typeof method === "symbol" || method === "then" || method === "toJSON") return undefined;
 		return (...args: unknown[]) => {
 			if (!caller) return Promise.reject(new Error("backend not connected"));
-			return caller(method, args);
+			let end = args.length;
+			while (end > 0 && args[end - 1] === undefined) end--;
+			return caller(method, end === args.length ? args : args.slice(0, end));
 		};
 	},
 });

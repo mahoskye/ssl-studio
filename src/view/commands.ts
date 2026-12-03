@@ -25,7 +25,7 @@ import { session, sslFormatFailure } from "./lsp/session";
 import { symbols } from "./panels/Objects";
 import { symbolPath } from "./editor/regions";
 import { openStyleProfile } from "./StyleProfile";
-import { movePanel, panelOn, resetOutlineActive, resetPlanPaletteActive, showPanel, toggleSide } from "./panels/registry";
+import { crowdedOut, movePanel, narrowHosted, narrowPanels, panelOn, resetOutlineActive, resetPlanPaletteActive, setNarrowHosted, showPanel, sideOf, toggleSide } from "./panels/registry";
 import { explorerDelete, explorerNewFile, explorerRename, showInExplorer } from "./panels/Explorer";
 import { insertTemplate } from "./panels/Palette";
 import { TEMPLATES } from "../shared/houseStyle";
@@ -99,7 +99,9 @@ import {
 	focusSidePanel,
 	hasClosedTabs,
 	heldFromBefore,
+	isInsideWorkspace,
 	isPathReadOnly,
+	isPrimaryReadOnly,
 	isUntitled,
 	keepTab,
 	nextTab,
@@ -112,6 +114,7 @@ import {
 	openWorkspaceFile,
 	previousTab,
 	primaryFolder,
+	readOnlyFolderForPath,
 	recentFiles,
 	refreshRecentFolders,
 	relativeInWorkspace,
@@ -168,6 +171,7 @@ function toggleSideOf(side: "left" | "right") {
  */
 function resetLayout() {
 	const cur = snapshot(state);
+	setNarrowHosted(null);
 	setState((s) => {
 		s.bottomMaximized = false;
 		s.settings.layout = { ...defaultLayout(), dock: {} };
@@ -262,6 +266,11 @@ function openLinkAtCursor() {
 
 /** Runs an Obsidian Markdown formatting action in whichever text engine (CodeMirror Live or Monaco Source) is active. */
 function runMarkdownEdit(id: string) {
+	const p = activePath();
+	if (p && isPathReadOnly(p)) {
+		notify("Cannot edit a file inside a read-only workspace folder.", "error");
+		return;
+	}
 	const live = activeLiveEditor();
 	if (live) {
 		live.runAction(id);
@@ -629,7 +638,7 @@ export const commands: Command[] = [
 	{ id: "debug-step-over", label: "Debug: Step Over", detail: "Step to the next statement", run: () => void import("./debug/store").then((m) => m.stepOverDebug()) },
 	{ id: "debug-step-into", label: "Debug: Step Into", detail: "Step into a procedure, method, or data source call", run: () => void import("./debug/store").then((m) => m.stepIntoDebug()) },
 	{ id: "debug-step-out", label: "Debug: Step Out", detail: "Step out of the current frame", run: () => void import("./debug/store").then((m) => m.stepOutDebug()) },
-	{ id: "debug-step-back", label: "Debug: Step Back", detail: "Step backward in Trace Replay mode", run: () => void import("./debug/store").then((m) => m.stepBackDebug()) },
+	{ id: "debug-step-back", label: "Debug: Step Back", detail: "Step backward in Trace Replay or a capable DAP session", run: () => void import("./debug/store").then((m) => m.stepBackDebug()) },
 	{ id: "debug-pause", label: "Debug: Pause", detail: "Pause a running DAP session", run: () => void import("./debug/store").then((m) => m.pauseDebug()) },
 	{ id: "debug-stop", label: "Debug: Stop", detail: "Stop the active debug session", run: () => void import("./debug/store").then((m) => m.stopDebug()) },
 	{ id: "terminal", label: "View: Toggle Terminal", detail: "Open or hide the integrated shell terminal in the bottom panel", run: toggleTerminal },
@@ -660,8 +669,8 @@ export const commands: Command[] = [
 	{ id: "reset-layout", label: "Reset the layout", detail: "Every panel back on its own side and at its first size", run: resetLayout },
 	{ id: "menu-bar", label: "Focus the menu bar", detail: "Then the arrow keys. Alt and a menu's first letter opens that menu", run: () => void (openMenu() || notify(MENU_HIDDEN)) },
 	{ id: "toggle-menu-bar", label: "Toggle menu bar", detail: "File, Edit, Selection, View, Go, Run and Help across the top of the window", run: () => void toggleMenuBar() },
-	{ id: "move-panel", label: "Move left panel to the right", detail: "The one that is open", run: () => { const cur = snapshot(state); if (cur.workspace && cur.settings.layout.left) movePanel(cur.leftView); } },
-	{ id: "move-panel-back", label: "Move right panel to the left", detail: "The one that is open", run: () => { const cur = snapshot(state); if (cur.workspace && cur.settings.layout.right) movePanel(cur.rightView); } },
+	{ id: "move-panel", label: "Move left panel to the right", detail: "The one that is open", run: () => moveActiveSidePanel("left") },
+	{ id: "move-panel-back", label: "Move right panel to the left", detail: "The one that is open", run: () => moveActiveSidePanel("right") },
 	// The agent
 	{ id: "agent-ask", label: "Ask the agent…", detail: "About the selection", run: () => void askCommand() },
 	{ id: "attach-file-to-agent", label: "Agent: Attach active file to Agent", detail: "Attach the open workspace file to the next Agent turn context", run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); attachFileToAgent(p); } },
@@ -680,6 +689,27 @@ export const commands: Command[] = [
 	{ id: "keyboard-shortcuts", label: "Show keyboard shortcuts…", detail: "Every command's keys, to look up and to change", run: () => openSettings("keyboard") },
 	{ id: "about", label: "About SSL Studio", detail: "Its version, and the language server's and the agent's", run: about },
 ];
+
+/** Moves the currently visible side panel on `side` to the opposite side, matching narrow-hosted & crowding guards in MenuBar. */
+export function moveActiveSidePanel(side: "left" | "right"): boolean {
+	const cur = snapshot(state);
+	if (!cur.workspace) return false;
+	const hosted = narrowPanels() ? narrowHosted() : null;
+	if (side === "left") {
+		if (!cur.settings.layout.left || crowdedOut("left")) return false;
+		if (hosted && sideOf(hosted) === "right") return false;
+		movePanel(cur.leftView);
+		return true;
+	}
+	if (hosted && sideOf(hosted) === "right") {
+		if (!cur.settings.layout.left || crowdedOut("left")) return false;
+		movePanel(hosted);
+		return true;
+	}
+	if (narrowPanels() || !cur.settings.layout.right || crowdedOut("right")) return false;
+	movePanel(cur.rightView);
+	return true;
+}
 
 /** The commands run from the command list this session, newest first (ten are kept). */
 /** What the palette calls one of the text editor's commands, so that it is not taken for one of the app's. */
@@ -748,6 +778,7 @@ async function formatActiveCodeBlock() {
 	if (!path || !doc || doc.binary || doc.model.getLanguageId() !== "markdown") {
 		return notify("Place the cursor inside a fenced code block in a Markdown document.");
 	}
+	if (isPathReadOnly(path)) return notify("Cannot format a file inside a read-only workspace folder.", "error");
 	const live = activeLiveEditor();
 	const line = live ? live.getPosition().lineNumber : (activeEditor()?.getPosition()?.lineNumber ?? 1);
 	const outcome = await formatFenceInModel(doc.model, line);
@@ -841,6 +872,10 @@ async function wrapInRegion() {
 	const model = editor?.getModel();
 	const selection = editor?.getSelection();
 	if (!doc || doc.binary || !editor || !editor.getDomNode()?.offsetParent || !model || !selection) return;
+	if (isPathReadOnly(doc.path)) {
+		notify("Cannot edit a file inside a read-only workspace folder.", "error");
+		return;
+	}
 	const name = await ask("Name of the new region");
 	if (!name) return;
 	if (model.isDisposed() || editor.getModel() !== model) return;
@@ -891,6 +926,7 @@ async function openProjectSettings() {
 /** A new plan in the project's plans folder (`design/` by default), opened as its chart (ADR 0005). */
 async function newPlanCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
+	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to create a plan.", "error");
 	const startRoot = state.workspace.root;
 	const name = (await ask("Name of the new plan"))?.trim();
 	if (!name) return;
@@ -948,12 +984,13 @@ async function upsertMarkdownToc() {
 	const path = activePath();
 	const doc = activeDoc();
 	if (!path || !doc || !isMarkdown(path)) return notify("Open a Markdown document first.");
+	if (isPathReadOnly(path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
 	const { upsertTocBlock } = await import("../shared/markdownEdit");
 	const before = doc.model.getValue();
 	const { text, updated } = upsertTocBlock(before);
 	if (!updated) return notify("No H2–H4 headings found (or table of contents is already up to date).");
 	const { applyText } = await import("./state");
-	applyText(path, text);
+	if (!applyText(path, text)) return;
 	notify("Updated table of contents.");
 }
 
@@ -1032,20 +1069,22 @@ async function copyCodeCitation(withExcerpt: boolean) {
 
 	const wsRoot = state.workspace?.root;
 	const rawOtherMd = state.groups.find((g, idx) => idx !== state.activeGroup && g.active && isMarkdown(g.active))?.active ?? null;
-	const otherMd = rawOtherMd && !isUntitled(rawOtherMd) && (!wsRoot || isInside(wsRoot, rawOtherMd)) ? rawOtherMd : null;
+	const otherMd = rawOtherMd && !isUntitled(rawOtherMd) && ((!wsRoot || isInside(wsRoot, rawOtherMd)) || isInsideWorkspace(rawOtherMd)) ? rawOtherMd : null;
 	const lastMd = lastActiveMarkdownPath();
-	const validLastMd = lastMd && !isUntitled(lastMd) && lastMd !== path && (!wsRoot || isInside(wsRoot, lastMd)) ? lastMd : null;
+	const validLastMd = lastMd && !isUntitled(lastMd) && lastMd !== path && ((!wsRoot || isInside(wsRoot, lastMd)) || isInsideWorkspace(lastMd)) ? lastMd : null;
 	const mdBase = otherMd ?? validLastMd;
 	let relHref: string;
 	if (mdBase) {
 		relHref = relativePath(dirName(mdBase), path).split("\\").join("/");
 	} else if (wsRoot) {
-		relHref = `/${relativeTo(wsRoot, path).split("\\").join("/")}`;
+		const rel = isInside(wsRoot, path) ? relativeTo(wsRoot, path) : relativeInWorkspace(path);
+		relHref = `/${rel.split("\\").join("/")}`;
 	} else {
 		relHref = baseName(path);
 	}
 	const lineRef = fromLine === toLine ? `#L${fromLine}` : `#L${fromLine}-L${toLine}`;
-	const label = `${wsRoot ? relativeTo(wsRoot, path).split("\\").join("/") : baseName(path)}${lineRef}`;
+	const labelPath = wsRoot ? (isInside(wsRoot, path) ? relativeTo(wsRoot, path) : relativeInWorkspace(path)) : baseName(path);
+	const label = `${labelPath.split("\\").join("/")}${lineRef}`;
 	const citation = `[${label}](${linkWritten(relHref)}${lineRef})`;
 
 	if (!withExcerpt) {
@@ -1096,24 +1135,20 @@ async function openWorkspaceCommand() {
 
 async function addWorkspaceFolderCommand() {
 	if (!snapshot(state).workspace) return notify("Open a folder first.");
-	if (inApp) return addWorkspaceFolder();
-	const path = await ask("Folder to add to workspace (absolute path)");
-	if (path) await addWorkspaceFolder(path);
+	await addWorkspaceFolder();
 }
 
 async function saveWorkspaceAsCommand() {
-	const ws = snapshot(state).workspace;
-	if (!ws) return notify("Open a folder first.");
-	if (inApp) return saveWorkspaceAs();
-	const suggested = ws.workspaceFile ?? joinPath(dirName(ws.root), `${baseName(ws.root)}.ssl-workspace`);
-	const path = await ask("Save workspace as (.ssl-workspace absolute path)", suggested);
-	if (path) await saveWorkspaceAs(path);
+	if (!snapshot(state).workspace) return notify("Open a folder first.");
+	await saveWorkspaceAs();
 }
 
 async function togglePrimaryReadOnlyCommand() {
 	const pf = primaryFolder();
 	if (!pf) return notify("Open a folder first.");
-	await setFolderReadOnly(pf.path, !pf.readOnly);
+	const blocker = readOnlyFolderForPath(pf.path);
+	if (blocker) await setFolderReadOnly(blocker.path, false);
+	else await setFolderReadOnly(pf.path, true);
 }
 
 async function removeWorkspaceFolderCommand() {
@@ -1122,13 +1157,16 @@ async function removeWorkspaceFolderCommand() {
 	const picked = await quickPick<string>({
 		title: "Remove Folder from Workspace",
 		placeholder: "Choose a folder to remove (files on disk are untouched)…",
-		items: folders.map((f) => ({
-			label: f.name,
-			description: [f.primary ? "Primary" : "", f.readOnly ? "Read-only" : ""].filter(Boolean).join(" · ") || undefined,
-			detail: f.path,
-			icon: f.readOnly ? "lock" : "folder",
-			value: f.path,
-		})),
+		items: folders.map((f) => {
+			const effRo = isPathReadOnly(f.path);
+			return {
+				label: f.name,
+				description: [f.primary ? "Primary" : "", effRo ? "Read-only" : ""].filter(Boolean).join(" · ") || undefined,
+				detail: f.path,
+				icon: effRo ? "lock" : "folder",
+				value: f.path,
+			};
+		}),
 	});
 	if (picked) await removeWorkspaceFolder(picked);
 }
@@ -1140,13 +1178,16 @@ async function manageWorkspaceFoldersCommand() {
 		title: "Manage Workspace Folders",
 		placeholder: "Choose a workspace folder to configure, or add a folder…",
 		items: [
-			...folders.map((f, idx) => ({
-				label: f.name,
-				description: [f.primary ? "Primary" : "", f.readOnly ? "Read-only" : "Writable", `#${idx + 1}`].filter(Boolean).join(" · "),
-				detail: f.path,
-				icon: f.readOnly ? ("lock" as const) : ("folder" as const),
-				value: f.path,
-			})),
+			...folders.map((f, idx) => {
+				const effRo = isPathReadOnly(f.path);
+				return {
+					label: f.name,
+					description: [f.primary ? "Primary" : "", effRo ? "Read-only" : "Writable", `#${idx + 1}`].filter(Boolean).join(" · "),
+					detail: f.path,
+					icon: effRo ? ("lock" as const) : ("folder" as const),
+					value: f.path,
+				};
+			}),
 			{
 				label: "Add Folder to Workspace…",
 				description: "Attach another folder alongside the open ones",
@@ -1163,6 +1204,7 @@ async function manageWorkspaceFoldersCommand() {
 	const idx = folders.findIndex((f) => canonical(f.path) === canonical(picked));
 	const folder = idx >= 0 ? folders[idx] : undefined;
 	if (!folder) return;
+	const blocker = !folder.readOnly ? readOnlyFolderForPath(folder.path) : null;
 	const actions: QuickPickOption<string>[] = [];
 	if (!folder.primary) {
 		actions.push({
@@ -1173,9 +1215,13 @@ async function manageWorkspaceFoldersCommand() {
 		});
 	}
 	actions.push({
-		label: folder.readOnly ? "Make Writable" : "Mark as Read-Only",
-		description: folder.readOnly ? "Allow edits, saves, and file/git mutations in this folder" : "Block edits, saves, and file/git mutations in this folder",
-		icon: folder.readOnly ? "unlock" : "lock",
+		label: folder.readOnly ? "Make Writable" : blocker ? `Unlock “${blocker.name}”` : "Mark as Read-Only",
+		description: folder.readOnly
+			? "Allow edits, saves, and file/git mutations in this folder"
+			: blocker
+				? `Enclosing folder “${blocker.name}” is read-only — unlock it to allow edits`
+				: "Block edits, saves, and file/git mutations in this folder",
+		icon: folder.readOnly || blocker ? "unlock" : "lock",
 		value: "readonly",
 	});
 	actions.push({
@@ -1205,7 +1251,11 @@ async function manageWorkspaceFoldersCommand() {
 	});
 	if (!action) return;
 	if (action === "primary") await setPrimaryFolder(folder.path);
-	else if (action === "readonly") await setFolderReadOnly(folder.path, !folder.readOnly);
+	else if (action === "readonly") {
+		if (folder.readOnly) await setFolderReadOnly(folder.path, false);
+		else if (blocker) await setFolderReadOnly(blocker.path, false);
+		else await setFolderReadOnly(folder.path, true);
+	}
 	else if (action === "rename") {
 		const next = (await ask("Folder label in workspace", folder.name))?.trim();
 		if (next && next !== folder.name) await renameWorkspaceFolder(folder.path, next);
@@ -1391,7 +1441,7 @@ async function generateErDiagramCommand() {
 	if (unread.length) notify(`${unreadSaid}The diagram is drawn without ${unread.length === 1 ? "that file" : "those files"}.`, "error");
 
 	const diagram = generateMermaidErDiagram(tables);
-	const canInsert = Boolean(active && isMarkdown(active) && (activeLiveEditor() || activeEditor()?.getDomNode()?.offsetParent));
+	const canInsert = Boolean(active && isMarkdown(active) && !isPathReadOnly(active) && (activeLiveEditor() || activeEditor()?.getDomNode()?.offsetParent));
 	const picked = await quickPick<"copy" | "insert" | "save">({
 		title: `Mermaid ER diagram (${tables.length} ${tables.length === 1 ? "table" : "tables"})`,
 		placeholder: "Choose what to do with the generated diagram…",
@@ -1414,6 +1464,10 @@ async function generateErDiagramCommand() {
 		return;
 	}
 	if (picked === "insert") {
+		if (active && isPathReadOnly(active)) {
+			notify("Cannot edit a file inside a read-only workspace folder.", "error");
+			return;
+		}
 		const live = activeLiveEditor();
 		if (live) {
 			live.insertText(`${diagram}\n`, undefined, { asBlock: true });
@@ -1430,6 +1484,10 @@ async function generateErDiagramCommand() {
 			editor.focus();
 			notify("Inserted Mermaid ER diagram.");
 		}
+		return;
+	}
+	if (isPrimaryReadOnly()) {
+		notify("The Primary workspace folder is read-only. Unlock it to save the ER diagram.", "error");
 		return;
 	}
 
@@ -1855,6 +1913,7 @@ const CLIPBOARD_WAITING = "The clipboard was not read: this window is still wait
 async function importMermaidPlanCommand() {
 	const wsRoot = state.workspace?.root;
 	if (!wsRoot) return notify("Open a folder first.");
+	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to import a plan.", "error");
 	const elsewhere = () => state.workspace?.root !== wsRoot;
 	// Asked for before anything else, while the key or the click that ran the command still counts as the user's:
 	// a web view may refuse a read of the clipboard that comes later.
@@ -2017,7 +2076,7 @@ async function importMermaidPlanCommand() {
 async function gitBlameLineCommand() {
 	const root = state.workspace?.root;
 	const p = activePath();
-	if (!root || !p || !isInside(root, p)) return notify("Open a workspace file first.");
+	if (!root || !p || !isInsideWorkspace(p)) return notify("Open a workspace file first.");
 	const line = activeLiveEditor()?.getPosition().lineNumber ?? activeEditor()?.getPosition()?.lineNumber ?? state.cursor.line ?? 1;
 	const blame = await backend.gitBlameLine(p, line).catch(() => null);
 	if (!blame) {
@@ -2099,7 +2158,7 @@ async function resolveGitCommandRepo(
 	actionLabel: string,
 	explicitRepoRoot?: string,
 	allowReadOnly = false,
-): Promise<{ root?: string; name?: string } | null> {
+): Promise<{ root?: string; name?: string; readOnly?: boolean } | null> {
 	if (!state.workspace) {
 		notify("Open a folder first.");
 		return null;
@@ -2111,11 +2170,12 @@ async function resolveGitCommandRepo(
 
 	if (explicitRepoRoot) {
 		const hit = allRepos.find((r) => canonical(r.root) === canonical(explicitRepoRoot));
-		if (!allowReadOnly && (hit?.readOnly || isPathReadOnly(explicitRepoRoot))) {
+		const readOnly = Boolean(hit?.readOnly || isPathReadOnly(explicitRepoRoot));
+		if (!allowReadOnly && readOnly) {
 			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
 			return null;
 		}
-		return { root: explicitRepoRoot, name: hit?.name };
+		return { root: explicitRepoRoot, name: hit?.name, readOnly };
 	}
 
 	if (withGit.length > 1) {
@@ -2138,26 +2198,29 @@ async function resolveGitCommandRepo(
 		});
 		if (!chosen) return null;
 		const hit = ordered.find((r) => canonical(r.root) === canonical(chosen));
-		if (!allowReadOnly && (hit?.readOnly || isPathReadOnly(chosen))) {
+		const readOnly = Boolean(hit?.readOnly || isPathReadOnly(chosen));
+		if (!allowReadOnly && readOnly) {
 			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
 			return null;
 		}
-		return { root: chosen, name: hit?.name };
+		return { root: chosen, name: hit?.name, readOnly };
 	}
 
 	const sole = withGit[0];
 	if (sole) {
-		if (!allowReadOnly && (sole.readOnly || isPathReadOnly(sole.root))) {
+		const readOnly = Boolean(sole.readOnly || isPathReadOnly(sole.root));
+		if (!allowReadOnly && readOnly) {
 			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
 			return null;
 		}
-		return { root: sole.root, name: sole.name };
+		return { root: sole.root, name: sole.name, readOnly };
 	}
-	if (!allowReadOnly && isPathReadOnly(state.workspace.root)) {
+	const rootReadOnly = isPathReadOnly(state.workspace.root);
+	if (!allowReadOnly && rootReadOnly) {
 		notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
 		return null;
 	}
-	return {};
+	return { readOnly: rootReadOnly };
 }
 
 export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
@@ -2195,7 +2258,7 @@ async function gitSwitchBranchCommand() {
 export async function gitStashForRepo(explicitRepoRoot?: string) {
 	const target = await resolveGitCommandRepo("Git Stash", explicitRepoRoot, true);
 	if (!target) return;
-	const targetReadOnly = Boolean(target.root && isPathReadOnly(target.root));
+	const targetReadOnly = Boolean(target.readOnly || (target.root && isPathReadOnly(target.root)));
 	const listed = await backend.gitStash("list", undefined, target.root).catch(() => null);
 	if (!listed || !listed.ok) {
 		return notify(listed?.message || "This folder is not in a Git repository.", "error");

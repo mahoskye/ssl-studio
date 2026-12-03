@@ -154,6 +154,8 @@ export type StatusSurfaceKind =
 	| "none"
 	| "welcome"
 	| "graph"
+	| "settings"
+	| "customizations"
 	| "review"
 	| "binary"
 	| "plan-chart"
@@ -163,6 +165,11 @@ export type StatusSurfaceKind =
 	| "markdown-read"
 	| "markdown-live"
 	| "text";
+
+/** Returns true only when the active status surface represents an open file rather than a non-editor screen. */
+export function showsDocumentReadOnly(kind: StatusSurfaceKind): boolean {
+	return kind !== "none" && kind !== "welcome" && kind !== "graph" && kind !== "settings" && kind !== "customizations";
+}
 
 export type StatusSurface = {
 	kind: StatusSurfaceKind;
@@ -210,6 +217,8 @@ export function resolveStatusSurface(input: StatusSurfaceInput): StatusSurface {
 
 	if (input.centerView === "welcome") return quiet("welcome", null);
 	if (input.centerView === "graph") return quiet("graph", "Call Graph");
+	if (input.centerView === "settings") return quiet("settings", "Settings");
+	if (input.centerView === "customizations") return quiet("customizations", "Agent Customizations");
 	if (input.inReview) return quiet("review", input.reviewLanguage ?? null);
 	if (!input.path) return quiet("none", null);
 	if (input.binary) return quiet("binary", input.binary.image ? "Picture" : "Not text");

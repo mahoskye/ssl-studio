@@ -870,7 +870,8 @@ export function Health() {
 		const OPEN_DOC = "Open schema document";
 		const OPEN_SQL = `Open ${baseName(item.sqlPath)}`;
 		const SYNC = "Sync from SQL…";
-		const picked = await chooseFromMenu(item.table, [OPEN_DOC, OPEN_SQL, "separator", SYNC], at);
+		const items: RowMenuEntry[] = isPrimaryReadOnly() ? [OPEN_DOC, OPEN_SQL] : [OPEN_DOC, OPEN_SQL, "separator", SYNC];
+		const picked = await chooseFromMenu(item.table, items, at);
 		if (picked === OPEN_DOC) await openFile(item.schemaPath);
 		else if (picked === OPEN_SQL) await openFile(item.sqlPath);
 		else if (picked === SYNC) await syncSchemaFromSql(item.sqlPath, item.schemaPath);
@@ -882,7 +883,11 @@ export function Health() {
 		const ADD_CSV = "Add to database.csv";
 		const SHOW = "Show in the Explorer";
 		const inWs = isInsideWorkspace(ref.path);
-		const items: RowMenuEntry[] = [OPEN, "separator", CREATE_DOC, ADD_CSV, ...(inWs ? (["separator", SHOW] as RowMenuEntry[]) : [])];
+		const items: RowMenuEntry[] = [
+			OPEN,
+			...(!isPrimaryReadOnly() ? (["separator", CREATE_DOC, ADD_CSV] as RowMenuEntry[]) : []),
+			...(inWs ? (["separator", SHOW] as RowMenuEntry[]) : []),
+		];
 		const picked = await chooseFromMenu(ref.object, items, at);
 		if (picked === OPEN) await openFile(ref.path, { reveal: { line: ref.line } });
 		else if (picked === CREATE_DOC) await createSchemaForUndocRef(ref);
@@ -994,7 +999,7 @@ export function Health() {
 		const inWs = isInsideWorkspace(issue.path);
 		const items: RowMenuEntry[] = [
 			OPEN,
-			...(FIX ? (["separator", FIX] as RowMenuEntry[]) : []),
+			...(FIX && !isPrimaryReadOnly() ? (["separator", FIX] as RowMenuEntry[]) : []),
 			...(inWs ? (["separator", SHOW] as RowMenuEntry[]) : []),
 		];
 		const picked = await chooseFromMenu(baseName(issue.path), items, at);
@@ -1005,7 +1010,8 @@ export function Health() {
 	const openTaskMenu = async (task: OpenTaskItem, at: Point) => {
 		const OPEN = "Open at line";
 		const TICK = "Mark task done";
-		const picked = await chooseFromMenu(task.ticket ? `${task.ticket} task` : baseName(task.path), [OPEN, "separator", TICK], at);
+		const items: RowMenuEntry[] = isPrimaryReadOnly() ? [OPEN] : [OPEN, "separator", TICK];
+		const picked = await chooseFromMenu(task.ticket ? `${task.ticket} task` : baseName(task.path), items, at);
 		if (picked === OPEN) await openFile(task.path, { reveal: { line: task.line } });
 		else if (picked === TICK) await tickOpenTask(task);
 	};
@@ -1014,7 +1020,7 @@ export function Health() {
 		const OPEN_TARGET = `Open ${baseName(issue.targetPath)} at L${issue.citation.from}`;
 		const REANCHOR = issue.reanchor ? `Re-anchor to L${issue.reanchor.from}-L${issue.reanchor.to}` : "";
 		const REFRESH = issue.kind === "drifted" ? "Refresh excerpt from live file…" : "";
-		const fixes = [...(REANCHOR ? [REANCHOR] : []), ...(REFRESH ? [REFRESH] : [])];
+		const fixes = isPrimaryReadOnly() ? [] : [...(REANCHOR ? [REANCHOR] : []), ...(REFRESH ? [REFRESH] : [])];
 		const items: RowMenuEntry[] = [OPEN_DOC, OPEN_TARGET, ...(fixes.length ? (["separator", ...fixes] as RowMenuEntry[]) : [])];
 		const picked = await chooseFromMenu("Code citation", items, at);
 		if (picked === OPEN_DOC) await openFile(issue.docPath, { reveal: { line: issue.docLine } });
@@ -1027,7 +1033,11 @@ export function Health() {
 		const SHOW = "Show in the Explorer";
 		const TRASH = "Move to trash…";
 		const inWs = isInsideWorkspace(imgPath);
-		const items: RowMenuEntry[] = [PREVIEW, ...(inWs ? [SHOW] : []), "separator", { label: TRASH, value: TRASH, danger: true }];
+		const items: RowMenuEntry[] = [
+			PREVIEW,
+			...(inWs ? [SHOW] : []),
+			...(!isPrimaryReadOnly() ? (["separator", { label: TRASH, value: TRASH, danger: true }] as RowMenuEntry[]) : []),
+		];
 		const picked = await chooseFromMenu(baseName(imgPath), items, at);
 		if (picked === PREVIEW) await openFile(imgPath);
 		else if (picked === SHOW) (await import("./Explorer")).showInExplorer(imgPath);
@@ -1098,13 +1108,14 @@ export function Health() {
 								: check.fix?.kind === "record-approval"
 									? "Record approval…"
 									: "";
-		const picked = await chooseFromMenu("What to do about it", [open, ...(put ? (["separator", put] as RowMenuEntry[]) : [])], at);
+		const picked = await chooseFromMenu("What to do about it", [open, ...(put && !isPrimaryReadOnly() ? (["separator", put] as RowMenuEntry[]) : [])], at);
 		if (picked === open) await openCheck(check);
 		else if (picked && picked === put) fix(check);
 	};
 	const bindTaskSpace = (taskSource: () => readonly OpenTaskItem[]) => {
 		let boundEl: HTMLElement | undefined;
 		const onTaskSpace = (e: KeyboardEvent) => {
+			if (isPrimaryReadOnly()) return;
 			if (e.key !== " " || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
 			const row = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-row]");
 			const rowKey = row?.dataset.row;
@@ -1179,7 +1190,7 @@ export function Health() {
 							<Icon name={check.level === "warn" ? "warning" : "circle-small-filled"} />
 						</span>
 						<span class="label">{check.text}</span>
-						<Show when={check.fix}>
+						<Show when={check.fix && !isPrimaryReadOnly()}>
 							{/* For the pointer. From the keyboard the row's menu has it: a control inside a row is not a stop of its own (ADR 0010). */}
 							<span class="health-row-acts">
 								<button type="button" class="link" tabindex={-1} title={fixTitle(check)} onClick={(e) => (e.stopPropagation(), fix(check))}>
@@ -1220,7 +1231,7 @@ export function Health() {
 									<span class="meta">L{issue.line}</span>
 								</Show>
 							</span>
-							<Show when={issue.fix}>
+							<Show when={issue.fix && !isPrimaryReadOnly()}>
 								<span class="health-row-acts">
 									<button
 										type="button"
@@ -1261,17 +1272,19 @@ export function Health() {
 						<span class="label">
 							<strong>{item.table}</strong> <span class="meta">{driftCountsLabel(item)}</span>
 						</span>
-						<span class="health-row-acts">
-							<button
-								type="button"
-								class="link"
-								tabindex={-1}
-								title={`Sync ${baseName(item.schemaPath)} from ${baseName(item.sqlPath)}`}
-								onClick={(e) => (e.stopPropagation(), void syncSchemaFromSql(item.sqlPath, item.schemaPath))}
-							>
-								Sync SQL
-							</button>
-						</span>
+						<Show when={!isPrimaryReadOnly()}>
+							<span class="health-row-acts">
+								<button
+									type="button"
+									class="link"
+									tabindex={-1}
+									title={`Sync ${baseName(item.schemaPath)} from ${baseName(item.sqlPath)}`}
+									onClick={(e) => (e.stopPropagation(), void syncSchemaFromSql(item.sqlPath, item.schemaPath))}
+								>
+									Sync SQL
+								</button>
+							</span>
+						</Show>
 					</Row>
 				)}
 			</For>
@@ -1298,26 +1311,28 @@ export function Health() {
 								<strong>{ref.object}</strong>{" "}
 								<span class="meta">{showFileMeta ? `${baseName(ref.path)}:${ref.line}` : `L${ref.line}`}</span>
 							</span>
-							<span class="health-row-acts">
-								<button
-									type="button"
-									class="link"
-									tabindex={-1}
-									title={`Create a database schema doc for ${ref.object}`}
-									onClick={(e) => (e.stopPropagation(), void createSchemaForUndocRef(ref))}
-								>
-									Schema doc
-								</button>
-								<button
-									type="button"
-									class="link"
-									tabindex={-1}
-									title={`Add ${ref.object} to registries/database.csv citing ${relativeTo(state.workspace?.root, ref.path)}`}
-									onClick={(e) => (e.stopPropagation(), void addUndocRefToDatabaseCsv(ref))}
-								>
-									+ CSV
-								</button>
-							</span>
+							<Show when={!isPrimaryReadOnly()}>
+								<span class="health-row-acts">
+									<button
+										type="button"
+										class="link"
+										tabindex={-1}
+										title={`Create a database schema doc for ${ref.object}`}
+										onClick={(e) => (e.stopPropagation(), void createSchemaForUndocRef(ref))}
+									>
+										Schema doc
+									</button>
+									<button
+										type="button"
+										class="link"
+										tabindex={-1}
+										title={`Add ${ref.object} to registries/database.csv citing ${relativeTo(state.workspace?.root, ref.path)}`}
+										onClick={(e) => (e.stopPropagation(), void addUndocRefToDatabaseCsv(ref))}
+									>
+										+ CSV
+									</button>
+								</span>
+							</Show>
 						</Row>
 					)}
 				</For>
@@ -1344,7 +1359,7 @@ export function Health() {
 							<Icon name={issue.level === "warn" ? "warning" : "circle-small-filled"} />
 						</span>
 						<span class="label">{issue.text}</span>
-						<Show when={issue.reanchor || issue.kind === "drifted"}>
+						<Show when={!isPrimaryReadOnly() && (issue.reanchor || issue.kind === "drifted")}>
 							<span class="health-row-acts">
 								<Show when={issue.reanchor}>
 									<button
@@ -1394,9 +1409,10 @@ export function Health() {
 								type="button"
 								class="task-tick-btn"
 								tabindex={-1}
-								title="Mark task done (Space)"
+								disabled={isPrimaryReadOnly()}
+								title={isPrimaryReadOnly() ? "Primary folder is read-only" : "Mark task done (Space)"}
 								aria-label={`Mark done: ${task.text}`}
-								onClick={(e) => (e.stopPropagation(), void tickOpenTask(task))}
+								onClick={(e) => (e.stopPropagation(), !isPrimaryReadOnly() && void tickOpenTask(task))}
 							>
 								<Icon name="circle-outline" />
 							</button>
@@ -1734,7 +1750,7 @@ export function Health() {
 												<h3 title="Markdown #L citations pointing at this script that drifted or went out of range">
 													Citations to this script <span class="meta">{activeFileView().citations.length}</span>
 												</h3>
-												<Show when={activeFileView().citations.some((c) => Boolean(c.reanchor))}>
+												<Show when={!isPrimaryReadOnly() && activeFileView().citations.some((c) => Boolean(c.reanchor))}>
 													<button type="button" class="link health-sec-action" onClick={() => void reanchorAll(activeFileView().citations)}>
 														Re-anchor all
 													</button>
@@ -1775,7 +1791,7 @@ export function Health() {
 												<h3>
 													Code citations <span class="meta">{activeFileView().citations.length}</span>
 												</h3>
-												<Show when={activeFileView().citations.some((c) => Boolean(c.reanchor))}>
+												<Show when={!isPrimaryReadOnly() && activeFileView().citations.some((c) => Boolean(c.reanchor))}>
 													<button type="button" class="link health-sec-action" onClick={() => void reanchorAll(activeFileView().citations)}>
 														Re-anchor all
 													</button>
@@ -2082,7 +2098,7 @@ export function Health() {
 							open={secOpen("work")}
 							onToggle={() => toggleSec("work")}
 							action={
-								<Show when={bulkMends().checks >= 2}>
+								<Show when={!isPrimaryReadOnly() && bulkMends().checks >= 2}>
 									<button
 										type="button"
 										class="link health-sec-action"
@@ -2120,7 +2136,7 @@ export function Health() {
 							open={secOpen("citations")}
 							onToggle={() => toggleSec("citations")}
 							action={
-								<Show when={reanchorableCitations().length > 0}>
+								<Show when={!isPrimaryReadOnly() && reanchorableCitations().length > 0}>
 									<button
 										type="button"
 										class="link health-sec-action"
@@ -2190,14 +2206,16 @@ export function Health() {
 							open={secOpen("orphans")}
 							onToggle={() => toggleSec("orphans")}
 							action={
-								<button
-									type="button"
-									class="link health-sec-action"
-									title={`Move all ${filteredOrphans().length} unused attachments to the trash`}
-									onClick={() => void trashAllOrphans()}
-								>
-									Trash all…
-								</button>
+								<Show when={!isPrimaryReadOnly()}>
+									<button
+										type="button"
+										class="link health-sec-action"
+										title={`Move all ${filteredOrphans().length} unused attachments to the trash`}
+										onClick={() => void trashAllOrphans()}
+									>
+										Trash all…
+									</button>
+								</Show>
 							}
 						>
 							<Rows class="health-rows" role="listbox" label="Unused attachment images">
@@ -2207,11 +2225,11 @@ export function Health() {
 											class="check-row health-row clickable"
 											key={imgPath}
 											label={baseName(imgPath)}
-											title={`Unused attachment ${relativeTo(state.workspace?.root, imgPath)}. Click to preview; Delete moves to trash.`}
+											title={`Unused attachment ${relativeTo(state.workspace?.root, imgPath)}. Click to preview${isPrimaryReadOnly() ? "." : "; Delete moves to trash."}`}
 											onActivate={() => void openFile(imgPath)}
 											onMenu={(at) => void orphanMenu(imgPath, at)}
 											onKey={(e) => {
-												if (e.key !== "Delete") return false;
+												if (isPrimaryReadOnly() || e.key !== "Delete") return false;
 												void trashOrphanAttachment(imgPath);
 												return true;
 											}}
@@ -2220,17 +2238,19 @@ export function Health() {
 												<Icon name="file-media" />
 											</span>
 											<span class="label">{baseName(imgPath)}</span>
-											<span class="health-row-acts">
-												<button
-													type="button"
-													class="link"
-													tabindex={-1}
-													title={`Move ${baseName(imgPath)} to trash (Delete)`}
-													onClick={(e) => (e.stopPropagation(), void trashOrphanAttachment(imgPath))}
-												>
-													Trash
-												</button>
-											</span>
+											<Show when={!isPrimaryReadOnly()}>
+												<span class="health-row-acts">
+													<button
+														type="button"
+														class="link"
+														tabindex={-1}
+														title={`Move ${baseName(imgPath)} to trash (Delete)`}
+														onClick={(e) => (e.stopPropagation(), void trashOrphanAttachment(imgPath))}
+													>
+														Trash
+													</button>
+												</span>
+											</Show>
 										</Row>
 									)}
 								</For>

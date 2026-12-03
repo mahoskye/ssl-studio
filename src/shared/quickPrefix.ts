@@ -107,3 +107,19 @@ export function parseQuickFacets(query: string): QuickFacets {
 		.trim();
 	return { text, tags, statuses, types };
 }
+
+/**
+ * Returns "Home" or "End" only for an unmodified list-jump key press.
+ * Shift+Home/End (text selection) and Ctrl/Cmd/Alt combinations belong to the text box.
+ */
+export function isPlainListJumpKey(e: {
+	key: string;
+	shiftKey?: boolean;
+	ctrlKey?: boolean;
+	metaKey?: boolean;
+	altKey?: boolean;
+}): "Home" | "End" | null {
+	if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return null;
+	if (e.key === "Home" || e.key === "End") return e.key;
+	return null;
+}

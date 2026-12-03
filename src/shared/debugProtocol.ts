@@ -121,6 +121,8 @@ export type DebugLaunchRequest = {
 	procedure?: string;
 	/** Optional unsaved editor text for local-sql or opted-in dev bridge execution. */
 	source?: string;
+	/** Optional 0-based line where SQL body starts (from `sqlBodyStart` / LSP lexical tokens, ADR 0038); `null` = confirmed SSL `.ds`. */
+	sqlStartLine?: number | null;
 	parameters: DebugParamInput[];
 	fixtures?: string[];
 	stopOnEntry?: boolean;
@@ -159,6 +161,15 @@ export type DebugPersistedState = {
 	selectedFixtures: string[] | null;
 };
 
+export type DebugAdapterCapabilities = {
+	supportsStepBack?: boolean;
+	supportsConditionalBreakpoints?: boolean;
+	supportsHitConditionalBreakpoints?: boolean;
+	supportsLogPoints?: boolean;
+	supportsEvaluateForHovers?: boolean;
+	supportsConfigurationDoneRequest?: boolean;
+};
+
 export type DebugSessionState = {
 	sessionId: string | null;
 	phase: DebugSessionPhase;
@@ -170,6 +181,8 @@ export type DebugSessionState = {
 	stoppedReason?: string;
 	stoppedText?: string;
 	frames: DebugStackFrame[];
+	/** Capabilities advertised by the active DAP adapter during `initialize`. */
+	capabilities?: DebugAdapterCapabilities;
 	/** 0-based cursor into captured traceFrames when `phase === "replaying"`. */
 	replayIndex?: number;
 	replayCount?: number;
@@ -274,8 +287,9 @@ export function coerceDebugParamValue(param: DebugParamInput): unknown {
 }
 
 /**
- * Extracts unique STARLIMS SQL `?paramName?` placeholders in first-appearance order,
- * ignoring SQL string literals (`'...'`) and SQL comments (`-- ...`, `/* ... * /`).
+ * Extracts unique STARLIMS SQL `?paramName?` and T-SQL `@paramName` placeholders (excluding `@@system`
+ * variables) in first-appearance order, ignoring SQL string literals (`'...'`), quoted/bracketed/backtick
+ * identifiers, and SQL comments (`-- ...`, `/* ... * /`).
  * Operates strictly on SQL text (ADR 0015 / ADR 0038).
  */
 export function extractSqlPlaceholders(sql: string): string[] {
@@ -376,6 +390,29 @@ export function extractSqlPlaceholders(sql: string): string[] {
 				}
 				i += match[0].length;
 				continue;
+			}
+		}
+		// T-SQL / SQL Data Source @paramName placeholder (excluding @@system variables and identifier/email suffixes)
+		if (ch === "@") {
+			if (next === "@") {
+				i += 2;
+				while (i < len && (sql[i] === "@" || /[A-Za-z0-9_]/.test(sql[i]!))) i++;
+				continue;
+			}
+			if (i === 0 || !/[A-Za-z0-9_.$@]/.test(sql[i - 1]!)) {
+				const re = /@([A-Za-z_][A-Za-z0-9_]*)/y;
+				re.lastIndex = i;
+				const match = re.exec(sql);
+				if (match) {
+					const name = match[1]!;
+					const key = name.toLowerCase();
+					if (!seen.has(key)) {
+						seen.add(key);
+						names.push(name);
+					}
+					i += match[0].length;
+					continue;
+				}
 			}
 		}
 		i++;

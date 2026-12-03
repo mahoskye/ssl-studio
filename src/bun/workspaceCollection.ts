@@ -14,7 +14,7 @@ import {
 import { renameReplacing } from "./atomic";
 import { Serial } from "./serial";
 import { atomicWrite, stripUserOnly } from "./settings";
-import { fileKey, isPathInsideRoot, markProcessOwnWrite, resolveRealPath, WorkspaceFiles } from "./workspace";
+import { fileKey, heldAcrossPaths, isPathInsideRoot, markProcessOwnWrite, resolveRealPath, WorkspaceFiles } from "./workspace";
 
 const withSep = (p: string) => (p.endsWith(sep) ? p : p + sep);
 const SEARCH_LIMIT = 2000;
@@ -60,15 +60,16 @@ export class WorkspaceCollection {
 		this.ensureSinglePrimary();
 	}
 
-	static fromFolder(rootPath: string, options: { readOnly?: boolean; name?: string } = {}): WorkspaceCollection {
+	static fromFolder(rootPath: string, options?: { readOnly?: boolean; name?: string } | null): WorkspaceCollection {
+		const opts = options ?? {};
 		const wf = new WorkspaceFiles(rootPath);
 		return new WorkspaceCollection([
 			{
 				path: wf.root,
 				realRoot: wf.realRoot,
-				name: options.name?.trim() || basename(wf.root),
+				name: opts.name?.trim() || basename(wf.root),
 				primary: true,
-				readOnly: Boolean(options.readOnly),
+				readOnly: Boolean(opts.readOnly),
 				files: wf,
 			},
 		]);
@@ -265,35 +266,44 @@ export class WorkspaceCollection {
 	}
 
 	/**
-	 * Fail-closed read-only check: resolves the real filesystem target of `targetPath`
-	 * (following symlinks) and finds the most specific workspace folder enclosing it.
-	 * Prevents writing into a read-only folder via a parent writable root or symlink.
+	 * Fail-closed read-only check (ADR 0056): resolves the real filesystem target of `targetPath`
+	 * (following symlinks) and fails closed whenever ANY read-only workspace folder encloses it.
+	 * Prevents writing into a read-only folder via a parent writable root, a nested writable child
+	 * beneath a read-only parent, or a symlink.
 	 */
 	readOnlyOwner(targetPath: string): ManagedWorkspaceFolder | null {
 		const full = resolve(targetPath);
-		let resolvedReal = full;
+		let resolvedReal: string | null = null;
 		try {
 			resolvedReal = resolveRealPath(full, targetPath);
 		} catch {
-			// If symlink depth exceeded or broken, fail closed by checking lexical owner.
-			const lex = this.findOwner(targetPath);
-			return lex?.readOnly ? lex : null;
+			// Broken/cyclic symlink or EACCES: fall back to lexical prefix containment below.
 		}
+		const fullNorm = normCompare(full);
 		let best: ManagedWorkspaceFolder | null = null;
 		let bestLen = -1;
 		for (const folder of this._folders) {
-			if (!isPathInsideRoot(folder.realRoot, resolvedReal, false) && !isPathInsideRoot(folder.path, full, false)) continue;
-			// Prefer matches against realRoot (which catches symlink escapes into read-only roots).
-			const realMatches = isPathInsideRoot(folder.realRoot, resolvedReal, false);
-			if (!realMatches) continue;
-			if (folder.realRoot.length > bestLen) {
+			if (!folder.readOnly) continue;
+			const realMatches = resolvedReal !== null && isPathInsideRoot(folder.realRoot, resolvedReal, false);
+			const folderNorm = normCompare(folder.path);
+			const lexMatches =
+				isPathInsideRoot(folder.path, full, false) ||
+				(resolvedReal === null && (fullNorm === folderNorm || fullNorm.startsWith(withSep(folderNorm))));
+			if (!realMatches && !lexMatches) continue;
+			const len = realMatches ? folder.realRoot.length : folder.path.length;
+			if (len > bestLen) {
 				best = folder;
-				bestLen = folder.realRoot.length;
+				bestLen = len;
 			}
 		}
-		if (best) return best.readOnly ? best : null;
-		const owner = this.findOwner(targetPath);
-		return owner?.readOnly ? owner : null;
+		return best;
+	}
+
+	private readOnlyWorkspaceFileError(): Error {
+		const name = this._workspaceFile ? basename(this._workspaceFile) : "workspace file";
+		return new Error(
+			`Workspace file "${name}" is inside a read-only folder. Unlock that folder or use Save Workspace As… to save workspace changes.`,
+		);
 	}
 
 	isReadOnly(targetPath: string): boolean {
@@ -387,33 +397,41 @@ export class WorkspaceCollection {
 		if (srcOwner === dstOwner) {
 			return srcOwner.files.rename(srcFull, dstFull);
 		}
-		// Cross-folder rename between two writable roots.
+		// Cross-folder rename between two writable roots, serialized via shared write locks (`heldAcrossPaths`).
 		const srcKey = fileKey(srcFull);
 		const dstKey = fileKey(dstFull);
 		if (dstKey === srcKey || dstKey.startsWith(withSep(srcKey))) {
 			throw new Error(`${basename(srcFull)} cannot be moved into itself`);
 		}
-		let exists = false;
-		try {
-			lstatSync(dstFull);
-			exists = true;
-		} catch (e: any) {
-			if (e?.code !== "ENOENT") throw e;
-		}
-		if (exists) throw new Error(`already exists: ${basename(dstFull)}`);
-		mkdirSync(dirname(dstFull), { recursive: true });
-		markProcessOwnWrite(srcFull);
-		markProcessOwnWrite(dstFull);
-		try {
-			const isDir = lstatSync(srcFull).isDirectory();
-			if (isDir) WorkspaceFiles.moveFolder(srcFull, dstFull);
-			else await renameReplacing(srcFull, dstFull);
-		} catch (e: any) {
-			if (e?.code !== "EXDEV") throw e;
-			// Cross-device fallback: copy cleanly, verify target, then remove source.
-			cpSync(srcFull, dstFull, { recursive: true, force: false, errorOnExist: true });
-			rmSync(srcFull, { recursive: true, force: true });
-		}
+		await heldAcrossPaths(
+			[srcFull, dstFull],
+			async () => {
+				this.assertWritable(srcFull);
+				this.assertWritable(dstFull);
+				let exists = false;
+				try {
+					lstatSync(dstFull);
+					exists = true;
+				} catch (e: any) {
+					if (e?.code !== "ENOENT") throw e;
+				}
+				if (exists) throw new Error(`already exists: ${basename(dstFull)}`);
+				mkdirSync(dirname(dstFull), { recursive: true });
+				markProcessOwnWrite(srcFull);
+				markProcessOwnWrite(dstFull);
+				try {
+					const isDir = lstatSync(srcFull).isDirectory();
+					if (isDir) WorkspaceFiles.moveFolder(srcFull, dstFull);
+					else await renameReplacing(srcFull, dstFull);
+				} catch (e: any) {
+					if (e?.code !== "EXDEV") throw e;
+					// Cross-device fallback: copy cleanly, verify target, then remove source.
+					cpSync(srcFull, dstFull, { recursive: true, force: false, errorOnExist: true });
+					rmSync(srcFull, { recursive: true, force: true });
+				}
+			},
+			this.root,
+		);
 	}
 
 	async copy(from: string, to: string): Promise<void> {
@@ -430,26 +448,34 @@ export class WorkspaceCollection {
 		if (dstKey === srcKey || dstKey.startsWith(withSep(srcKey))) {
 			throw new Error(`${basename(srcFull)} cannot be copied into itself`);
 		}
-		let exists = false;
-		try {
-			lstatSync(dstFull);
-			exists = true;
-		} catch (e: any) {
-			if (e?.code !== "ENOENT") throw e;
-		}
-		if (exists) throw new Error(`already exists: ${basename(dstFull)}`);
-		mkdirSync(dirname(dstFull), { recursive: true });
-		markProcessOwnWrite(dstFull);
-		try {
-			cpSync(srcFull, dstFull, { recursive: true, force: false, errorOnExist: true });
-		} catch (e) {
-			try {
-				rmSync(dstFull, { recursive: true, force: true });
-			} catch {
-				// Best-effort cleanup of partial cross-folder copy.
-			}
-			throw e;
-		}
+		await heldAcrossPaths(
+			[srcFull, dstFull],
+			async () => {
+				this.inside(srcFull);
+				this.assertWritable(dstFull);
+				let exists = false;
+				try {
+					lstatSync(dstFull);
+					exists = true;
+				} catch (e: any) {
+					if (e?.code !== "ENOENT") throw e;
+				}
+				if (exists) throw new Error(`already exists: ${basename(dstFull)}`);
+				mkdirSync(dirname(dstFull), { recursive: true });
+				markProcessOwnWrite(dstFull);
+				try {
+					cpSync(srcFull, dstFull, { recursive: true, force: false, errorOnExist: true });
+				} catch (e) {
+					try {
+						rmSync(dstFull, { recursive: true, force: true });
+					} catch {
+						// Best-effort cleanup of partial cross-folder copy.
+					}
+					throw e;
+				}
+			},
+			this.root,
+		);
 	}
 
 	async search(query: string, options: SearchOptions): Promise<SearchHit[]> {
@@ -522,7 +548,11 @@ export class WorkspaceCollection {
 
 	// --- Live multi-root folder mutations -----------------------------------
 
-	async addFolder(folderPath: string, options: { readOnly?: boolean; primary?: boolean; name?: string } = {}): Promise<{ added: ManagedWorkspaceFolder; primaryChanged: boolean }> {
+	async addFolder(folderPath: string, options?: { readOnly?: boolean; primary?: boolean; name?: string } | null): Promise<{ added: ManagedWorkspaceFolder; primaryChanged: boolean }> {
+		const opts = options ?? {};
+		if (this._workspaceFile && this.isReadOnly(this._workspaceFile)) {
+			throw this.readOnlyWorkspaceFileError();
+		}
 		const wf = new WorkspaceFiles(folderPath);
 		const rk = fileKey(wf.realRoot);
 		const existing = this._folders.find((f) => fileKey(f.realRoot) === rk || fileKey(f.path) === fileKey(wf.root));
@@ -531,12 +561,14 @@ export class WorkspaceCollection {
 			throw new Error(`Folder "${existing.name}" is already in this workspace.`);
 		}
 		const prevPrimary = this.primary.path;
+		const prevFolders = [...this._folders];
+		const prevPrimaries = prevFolders.map((f) => f.primary);
 		const managed: ManagedWorkspaceFolder = {
 			path: wf.root,
 			realRoot: wf.realRoot,
-			name: options.name?.trim() || basename(wf.root),
-			primary: Boolean(options.primary),
-			readOnly: Boolean(options.readOnly),
+			name: opts.name?.trim() || basename(wf.root),
+			primary: Boolean(opts.primary),
+			readOnly: Boolean(opts.readOnly),
 			files: wf,
 		};
 		if (managed.primary) {
@@ -544,8 +576,15 @@ export class WorkspaceCollection {
 		}
 		this._folders.push(managed);
 		this.ensureSinglePrimary();
+		try {
+			await this.persistIfFileBacked();
+		} catch (err) {
+			this._folders = prevFolders;
+			for (let i = 0; i < prevFolders.length; i++) prevFolders[i]!.primary = prevPrimaries[i]!;
+			wf.close();
+			throw err;
+		}
 		this.rewatch();
-		await this.persistIfFileBacked();
 		return { added: managed, primaryChanged: fileKey(this.primary.path) !== fileKey(prevPrimary) };
 	}
 
@@ -553,39 +592,79 @@ export class WorkspaceCollection {
 		if (this._folders.length <= 1) {
 			throw new Error("Cannot remove the only folder in the workspace. Close the workspace instead.");
 		}
+		if (this._workspaceFile && this.isReadOnly(this._workspaceFile)) {
+			throw this.readOnlyWorkspaceFileError();
+		}
 		const target = this.findFolderByRoot(folderPath);
 		if (!target) throw new Error(`Folder is not in this workspace: ${folderPath}`);
 		const prevPrimary = this.primary.path;
-		target.files.close();
+		const prevFolders = [...this._folders];
+		const prevPrimaries = prevFolders.map((f) => f.primary);
+		const targetKey = normCompare(target.path);
+		const hadExtra = this._folderExtras.has(targetKey);
+		const prevExtra = this._folderExtras.get(targetKey);
+		const hadRawPath = this._rawPaths.has(targetKey);
+		const prevRawPath = this._rawPaths.get(targetKey);
 		this._folders = this._folders.filter((f) => f !== target);
-		this._folderExtras.delete(normCompare(target.path));
-		this._rawPaths.delete(normCompare(target.path));
+		this._folderExtras.delete(targetKey);
+		this._rawPaths.delete(targetKey);
 		this.ensureSinglePrimary();
+		try {
+			await this.persistIfFileBacked();
+		} catch (err) {
+			this._folders = prevFolders;
+			for (let i = 0; i < prevFolders.length; i++) prevFolders[i]!.primary = prevPrimaries[i]!;
+			if (hadExtra && prevExtra !== undefined) this._folderExtras.set(targetKey, prevExtra);
+			if (hadRawPath && prevRawPath !== undefined) this._rawPaths.set(targetKey, prevRawPath);
+			throw err;
+		}
+		target.files.close();
 		this.rewatch();
-		await this.persistIfFileBacked();
 		return { removed: target, primaryChanged: fileKey(this.primary.path) !== fileKey(prevPrimary) };
 	}
 
 	async setFolderOptions(
 		folderPath: string,
-		options: { primary?: boolean; readOnly?: boolean; name?: string },
+		options?: { primary?: boolean; readOnly?: boolean; name?: string } | null,
 	): Promise<{ folder: ManagedWorkspaceFolder; primaryChanged: boolean; readOnlyChanged: boolean }> {
+		const opts = options ?? {};
 		const target = this.findFolderByRoot(folderPath);
 		if (!target) throw new Error(`Folder is not in this workspace: ${folderPath}`);
 		const prevPrimary = this.primary.path;
+		const prevPrimaries = this._folders.map((f) => f.primary);
 		const prevReadOnly = target.readOnly;
+		const prevName = target.name;
 		const wsFileWasWritable = Boolean(this._workspaceFile && !this.isReadOnly(this._workspaceFile));
-		if (options.primary === true) {
+		if (this._workspaceFile && !wsFileWasWritable) {
+			// When the workspace file lives inside a read-only folder, only allow an unlock that makes the file writable again.
+			if (opts.readOnly !== false) {
+				throw this.readOnlyWorkspaceFileError();
+			}
+			target.readOnly = false;
+			const stillReadOnly = this.isReadOnly(this._workspaceFile);
+			target.readOnly = prevReadOnly;
+			if (stillReadOnly) {
+				throw this.readOnlyWorkspaceFileError();
+			}
+		}
+		if (opts.primary === true) {
 			for (const f of this._folders) f.primary = f === target;
 		}
-		if (typeof options.readOnly === "boolean") {
-			target.readOnly = options.readOnly;
+		if (typeof opts.readOnly === "boolean") {
+			target.readOnly = opts.readOnly;
 		}
-		if (typeof options.name === "string") {
-			target.name = options.name.trim() || basename(target.path);
+		if (typeof opts.name === "string") {
+			target.name = opts.name.trim() || basename(target.path);
 		}
 		this.ensureSinglePrimary();
-		await this.persistIfFileBacked(wsFileWasWritable && options.readOnly === true);
+		try {
+			await this.persistIfFileBacked(wsFileWasWritable && opts.readOnly === true);
+		} catch (err) {
+			for (let i = 0; i < this._folders.length; i++) this._folders[i]!.primary = prevPrimaries[i]!;
+			target.readOnly = prevReadOnly;
+			target.name = prevName;
+			throw err;
+		}
 		return {
 			folder: target,
 			primaryChanged: fileKey(this.primary.path) !== fileKey(prevPrimary),
@@ -594,6 +673,11 @@ export class WorkspaceCollection {
 	}
 
 	async reorderFolders(orderedPaths: readonly string[]): Promise<void> {
+		if (this._workspaceFile && this.isReadOnly(this._workspaceFile)) {
+			throw this.readOnlyWorkspaceFileError();
+		}
+		const prevFolders = [...this._folders];
+		const prevPrimaries = prevFolders.map((f) => f.primary);
 		const ordered: ManagedWorkspaceFolder[] = [];
 		const used = new Set<ManagedWorkspaceFolder>();
 		for (const p of orderedPaths) {
@@ -608,7 +692,13 @@ export class WorkspaceCollection {
 		}
 		this._folders = ordered;
 		this.ensureSinglePrimary();
-		await this.persistIfFileBacked();
+		try {
+			await this.persistIfFileBacked();
+		} catch (err) {
+			this._folders = prevFolders;
+			for (let i = 0; i < prevFolders.length; i++) prevFolders[i]!.primary = prevPrimaries[i]!;
+			throw err;
+		}
 	}
 
 	// --- Workspace file (.ssl-workspace / .code-workspace) persistence -------
@@ -633,14 +723,17 @@ export class WorkspaceCollection {
 			if (this.isReadOnly(filePath)) {
 				throw new Error("Workspace file resides in a read-only folder. Unlock the folder before saving workspace settings.");
 			}
-			// Preserve latest extras from disk if file exists.
+			// Preserve latest extras from disk; refuse to overwrite a corrupt workspace file (ERR-07).
 			if (existsSync(filePath)) {
+				let parsed;
 				try {
-					const parsed = parseWorkspaceFile(await Bun.file(filePath).text(), filePath);
-					this._extras = parsed.extras;
-				} catch {
-					// Keep in-memory extras if disk parse failed.
+					parsed = parseWorkspaceFile(await Bun.file(filePath).text(), filePath);
+				} catch (e: any) {
+					throw new Error(
+						`Workspace file "${basename(filePath)}" could not be read (${String(e?.message ?? e)}). Fix it by hand before saving workspace settings.`,
+					);
 				}
+				this._extras = parsed.extras;
 			}
 			const text = serializeWorkspaceFile(filePath, this.toWorkspace().folders!, safeSettings as Partial<Settings>, {
 				extras: this._extras,
@@ -683,17 +776,22 @@ export class WorkspaceCollection {
 	private async persistIfFileBacked(forcePersistLock = false): Promise<void> {
 		if (!this._workspaceFile) return;
 		const filePath = this._workspaceFile;
-		if (!forcePersistLock && this.isReadOnly(filePath)) return;
+		if (!forcePersistLock && this.isReadOnly(filePath)) {
+			throw this.readOnlyWorkspaceFileError();
+		}
 		await workspaceFileSaves.run(fileKey(filePath), async () => {
 			let settingsOnDisk: Record<string, unknown> = {};
 			if (existsSync(filePath)) {
+				let parsed;
 				try {
-					const parsed = parseWorkspaceFile(await Bun.file(filePath).text(), filePath);
-					settingsOnDisk = stripUserOnly(parsed.settings as Record<string, unknown>);
-					this._extras = parsed.extras;
-				} catch {
-					// Preserve empty settings on parse failure rather than throwing on folder toggle.
+					parsed = parseWorkspaceFile(await Bun.file(filePath).text(), filePath);
+				} catch (e: any) {
+					throw new Error(
+						`Workspace file "${basename(filePath)}" could not be read (${String(e?.message ?? e)}). Fix it by hand or use Save Workspace As… before modifying folders.`,
+					);
 				}
+				settingsOnDisk = stripUserOnly(parsed.settings as Record<string, unknown>);
+				this._extras = parsed.extras;
 			}
 			const text = serializeWorkspaceFile(filePath, this.toWorkspace().folders!, settingsOnDisk as Partial<Settings>, {
 				extras: this._extras,

@@ -295,7 +295,7 @@ describe("Multi-root workspaces — shared helpers, tabs, Explorer menus, File m
 		expect(repoRead("src/view/editor/TableView.tsx")).toContain("isPathReadOnly(props.path)");
 		expect(repoRead("src/view/blocks/BlocksView.tsx")).toContain("isPathReadOnly(props.path)");
 		expect(repoRead("src/view/plan/PlanView.tsx")).toContain("isPathReadOnly(props.path)");
-		expect(repoRead("src/view/editor/Review.tsx")).toContain("isPathReadOnly(targetFullPath)");
+		expect(repoRead("src/view/editor/Review.tsx")).toContain("isPathReadOnly(targetFullPath())");
 		expect(repoRead("src/view/panels/Explorer.tsx")).toContain("WorkspaceRootRow");
 		expect(repoRead("src/view/panels/Git.tsx")).toContain("git-repos-list");
 		expect(repoRead("src/view/panels/Git.tsx")).toContain("RepoChangesSection");

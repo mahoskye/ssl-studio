@@ -113,7 +113,7 @@ export async function refreshGit(): Promise<void> {
 			setRepos(rawRepos);
 		} else {
 			const primary = ws.folders?.find((f) => f.primary) ?? ws.folders?.[0];
-			setRepos([{ root, name: ws.name, readOnly: Boolean(primary?.readOnly), status: next }]);
+			setRepos([{ root, name: ws.name, readOnly: Boolean(primary && isPathReadOnly(primary.path, ws)), status: next }]);
 		}
 		if (firstForRoot && next) {
 			log(`Repository ready on ${branchLabel(next)} (${next.files.length} changed ${next.files.length === 1 ? "file" : "files"}).`, "git", "info");

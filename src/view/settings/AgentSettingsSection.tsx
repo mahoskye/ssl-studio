@@ -96,7 +96,7 @@ export function AgentSettingsSection(props: {
 	onSaveUser: <K extends keyof Settings>(key: K, value: Settings[K] | null) => Promise<boolean>;
 	onSwitchToUser: () => void;
 }) {
-	const lockedInWorkspace = () => props.scope === "workspace";
+	const lockedInWorkspace = () => props.scope !== "user";
 	const meta = (key: keyof Settings) => SETTINGS_SCHEMA_MAP.get(key)!;
 	const isMod = (key: keyof Settings) => isSettingDefinedInScope(key, props.layers, "user");
 
@@ -135,7 +135,7 @@ export function AgentSettingsSection(props: {
 				<div class="settings-lock-banner" role="note">
 					<Icon name="lock" />
 					<span>
-						Agent server URLs, billing trust, and default model overrides are <strong>User-only</strong> for security and cannot be changed in Workspace settings.
+						Agent server URLs, billing trust, and default model overrides are <strong>User-only</strong> for security and cannot be changed in Workspace or Folder settings.
 					</span>
 					<button type="button" class="link" onClick={props.onSwitchToUser}>
 						Switch to User settings

@@ -216,7 +216,7 @@ function DocRow(props: { file: DocFile; depth?: number }) {
 					panel.clear();
 					return true;
 				}
-				if (!props.file.exists || (e.key !== "F2" && e.key !== "Delete")) return false;
+				if (!props.file.exists || isPrimaryReadOnly() || (e.key !== "F2" && e.key !== "Delete")) return false;
 				const own = Boolean(state.project && canonical(props.file.path) === canonical(state.project.path));
 				if (own) return false;
 				void (e.key === "F2" ? import("./Explorer").then((m) => m.renameFile(props.file.path)) : import("./Explorer").then((m) => m.trashFile(props.file.path)));
@@ -533,21 +533,27 @@ async function rowMenu(file: DocFile, at: Point) {
 			]
 		: [];
 
-	const workflowSection: RowMenuEntry[] = [
-		...statusSubmenu,
-		...(markdown && !catalog ? [RECORD_APPROVAL] : []),
-		...(catalog || manifest ? [UPDATE] : []),
-		...(isTicket && file.ticket ? [NEW_SUBTICKET, CLONE_TICKET, SPLIT_SUBTICKET, CLOSEOUT_TICKET] : []),
-		...(isTicket
-			? file.ticketFolder
-				? [{ label: "Ticket folder", children: [NEW_TICKET_FILE, SHOW_TICKET_FOLDER] }]
-				: [CREATE_TICKET_FOLDER]
-			: []),
-		...(isAnsweredQuestion ? [PROMOTE_DECISION] : []),
-		...(isSchemaSql ? [DOC_FROM_SQL] : []),
-		...(isSchemaDbMd ? [SQL_FROM_DOC, LINK_SQL_SOURCE] : []),
-		...(isSchemaItem ? [FIND_IN_CODE] : []),
-	];
+	const ro = isPrimaryReadOnly();
+	const workflowSection: RowMenuEntry[] = ro
+		? [
+				...(isTicket && file.ticketFolder ? [{ label: "Ticket folder", children: [SHOW_TICKET_FOLDER] }] : []),
+				...(isSchemaItem ? [FIND_IN_CODE] : []),
+			]
+		: [
+				...statusSubmenu,
+				...(markdown && !catalog ? [RECORD_APPROVAL] : []),
+				...(catalog || manifest ? [UPDATE] : []),
+				...(isTicket && file.ticket ? [NEW_SUBTICKET, CLONE_TICKET, SPLIT_SUBTICKET, CLOSEOUT_TICKET] : []),
+				...(isTicket
+					? file.ticketFolder
+						? [{ label: "Ticket folder", children: [NEW_TICKET_FILE, SHOW_TICKET_FOLDER] }]
+						: [CREATE_TICKET_FOLDER]
+					: []),
+				...(isAnsweredQuestion ? [PROMOTE_DECISION] : []),
+				...(isSchemaSql ? [DOC_FROM_SQL] : []),
+				...(isSchemaDbMd ? [SQL_FROM_DOC, LINK_SQL_SOURCE] : []),
+				...(isSchemaItem ? [FIND_IN_CODE] : []),
+			];
 
 	const exportChildren: RowMenuEntry[] = markdown
 		? [
@@ -569,7 +575,7 @@ async function rowMenu(file: DocFile, at: Point) {
 							EXPORT_MANIFEST_DOCX,
 							"separator",
 							EXPORT_TICKET_RTM,
-							GEN_TEST_PROTOCOL,
+							...(!ro ? [GEN_TEST_PROTOCOL] : []),
 						] as RowMenuEntry[])
 					: []),
 			]
@@ -584,27 +590,27 @@ async function rowMenu(file: DocFile, at: Point) {
 			]
 		: [];
 
-	const lifecycleSection: RowMenuEntry[] = [
-		...(isTicket ? [archived ? UNARCHIVE_TICKET : ARCHIVE_TICKET] : []),
-		...(isArchivableDoc ? [ARCHIVE_RETIRE] : []),
-		...(own ? [] : [{ label: RENAME, value: RENAME, keys: "F2" }]),
-	];
+	const lifecycleSection: RowMenuEntry[] = ro
+		? []
+		: [
+				...(isTicket ? [archived ? UNARCHIVE_TICKET : ARCHIVE_TICKET] : []),
+				...(isArchivableDoc ? [ARCHIVE_RETIRE] : []),
+				...(own ? [] : [{ label: RENAME, value: RENAME, keys: "F2" }]),
+			];
 
+	if (!file.exists && ro) return;
 	const items: RowMenuEntry[] = file.exists
 		? [
 				OPEN,
 				SIDE,
 				...(isTicket && file.ticket ? [SET_ACTIVE_TICKET] : []),
-				"separator",
-				...workflowSection,
-				"separator",
-				...exportSection,
+				...(workflowSection.length ? (["separator", ...workflowSection] as RowMenuEntry[]) : []),
+				...(exportSection.length ? (["separator", ...exportSection] as RowMenuEntry[]) : []),
 				"separator",
 				{ label: "Copy path", children: [PATH, RELATIVE, NAME] },
 				SHOW,
-				"separator",
-				...lifecycleSection,
-				...(own ? [] : (["separator", { label: TRASH, value: TRASH, keys: "Delete", danger: true }] as RowMenuEntry[])),
+				...(lifecycleSection.length ? (["separator", ...lifecycleSection] as RowMenuEntry[]) : []),
+				...(own || ro ? [] : (["separator", { label: TRASH, value: TRASH, keys: "Delete", danger: true }] as RowMenuEntry[])),
 			]
 		: [CREATE];
 	const picked = await chooseFromMenu(`Actions for ${file.ticket ?? file.title ?? file.name}`, items, at);
@@ -731,7 +737,7 @@ function ItemRow(props: {
 					panel.clear();
 					return true;
 				}
-				if (e.key !== "F2" && e.key !== "Delete") return false;
+				if (isPrimaryReadOnly() || (e.key !== "F2" && e.key !== "Delete")) return false;
 				const isTicket = props.file.group === "tickets" && !isCatalog(props.file);
 				void (e.key === "F2"
 					? isTicket ? renameTicket(props.file) : import("./Explorer").then((m) => m.renameFile(props.file.path))
@@ -904,7 +910,9 @@ async function headMenu(section: DocSection, title: string, at: Point) {
 		docs().some(
 			(d) => d.exists && d.group === "tickets" && !isCatalog(d) && !isArchivedTicket(d) && !isArchivedTicketPath(d) && toneOf(d.status) === "done",
 		);
-	const entries = sectionMenuEntries(section, { archiveAllDone: hasDoneTickets ? ARCHIVE_ALL_DONE : undefined });
+	const entries = isPrimaryReadOnly()
+		? [SHOW_FOLDER]
+		: sectionMenuEntries(section, { archiveAllDone: hasDoneTickets ? ARCHIVE_ALL_DONE : undefined });
 	const picked = await chooseFromMenu(`Actions for ${title}, in ${folderSaid(folder)}`, entries, at);
 	if (!picked) return;
 	if (picked === ARCHIVE_ALL_DONE) return void archiveAllDoneTickets();
@@ -1921,16 +1929,22 @@ export function Docs() {
 		const BUNDLE = `Release Bundle / RTM (${selectedTicketCount()} tickets)…`;
 		const ARCHIVE = `Archive (${selectedArchivableCount()} selected)…`;
 		const CLEAR = "Clear selection";
-		const entries: RowMenuEntry[] = [
-			STATUS,
-			TAG,
-			RELEASE,
-			GOV,
-			...(selectedTicketCount() > 0 ? ["separator" as const, BUNDLE] : []),
-			...(selectedArchivableCount() > 0 ? [ARCHIVE] : []),
-			"separator",
-			CLEAR,
-		];
+		const ro = isPrimaryReadOnly();
+		const entries: RowMenuEntry[] = ro
+			? [
+					...(selectedTicketCount() > 0 ? [BUNDLE, "separator" as const] : []),
+					CLEAR,
+				]
+			: [
+					STATUS,
+					TAG,
+					RELEASE,
+					GOV,
+					...(selectedTicketCount() > 0 ? ["separator" as const, BUNDLE] : []),
+					...(selectedArchivableCount() > 0 ? [ARCHIVE] : []),
+					"separator",
+					CLEAR,
+				];
 		const picked = await chooseFromMenu(`${n} selected documents`, entries, at);
 		if (picked === STATUS) await bulkSetStatus();
 		else if (picked === TAG) await bulkAddTag();
@@ -2082,9 +2096,11 @@ export function Docs() {
 						</span>
 					</span>
 					<div class="docs-stale-actions">
-						<button type="button" class="docs-stale-btn" title="Rewrite out-of-date or missing INDEX.md catalogs now (manual reconciliation)" onClick={() => void updateCatalogs()}>
-							Update
-						</button>
+						<Show when={!isPrimaryReadOnly()}>
+							<button type="button" class="docs-stale-btn" title="Rewrite out-of-date or missing INDEX.md catalogs now (manual reconciliation)" onClick={() => void updateCatalogs()}>
+								Update
+							</button>
+						</Show>
 						<button type="button" class="docs-stale-btn" title="Open Agent with a reconciliation prompt for out-of-date or missing catalogs" onClick={askAgentToReconcile}>
 							Agent
 						</button>
@@ -2203,24 +2219,28 @@ export function Docs() {
 						</div>
 					</div>
 					<div style={{ display: "flex", "flex-wrap": "wrap", gap: "4px" }}>
-						<button type="button" class="docs-stale-btn" onClick={() => void bulkSetStatus()}>
-							Set status…
-						</button>
-						<button type="button" class="docs-stale-btn" onClick={() => void bulkAddTag()}>
-							Add tag…
-						</button>
-						<button type="button" class="docs-stale-btn" onClick={() => void bulkSetRelease()}>
-							Set release…
-						</button>
-						<button type="button" class="docs-stale-btn" onClick={() => void bulkGovernance()}>
-							Governance…
-						</button>
+						<Show when={!isPrimaryReadOnly()}>
+							<button type="button" class="docs-stale-btn" onClick={() => void bulkSetStatus()}>
+								Set status…
+							</button>
+							<button type="button" class="docs-stale-btn" onClick={() => void bulkAddTag()}>
+								Add tag…
+							</button>
+							<button type="button" class="docs-stale-btn" onClick={() => void bulkSetRelease()}>
+								Set release…
+							</button>
+							<button type="button" class="docs-stale-btn" onClick={() => void bulkGovernance()}>
+								Governance…
+							</button>
+						</Show>
 						<button type="button" class="docs-stale-btn" disabled={!selectedTicketCount()} onClick={() => void bulkBundleOrRtm()}>
 							Bundle / RTM…
 						</button>
-						<button type="button" class="docs-stale-btn" disabled={!selectedArchivableCount()} onClick={() => void bulkArchive()}>
-							Archive…
-						</button>
+						<Show when={!isPrimaryReadOnly()}>
+							<button type="button" class="docs-stale-btn" disabled={!selectedArchivableCount()} onClick={() => void bulkArchive()}>
+								Archive…
+							</button>
+						</Show>
 					</div>
 				</div>
 			</Show>
@@ -2282,7 +2302,8 @@ export function Docs() {
 											const FILTER = activeTag()?.toLowerCase() === tag.toLowerCase() ? "Clear tag filter" : `Filter Docs by #${tag}`;
 											const SEARCH = `Search workspace for #${tag} (YAML + prose)`;
 											const RENAME_TAG = `Rename #${tag} across workspace…`;
-											const picked = await chooseFromMenu(`Tag #${tag}`, [FILTER, SEARCH, "separator", RENAME_TAG], at);
+											const tagItems: RowMenuEntry[] = isPrimaryReadOnly() ? [FILTER, SEARCH] : [FILTER, SEARCH, "separator", RENAME_TAG];
+											const picked = await chooseFromMenu(`Tag #${tag}`, tagItems, at);
 											if (!picked) return;
 											if (picked === FILTER) setActiveTag((cur) => (cur?.toLowerCase() === tag.toLowerCase() ? null : tag));
 											else if (picked === SEARCH) {

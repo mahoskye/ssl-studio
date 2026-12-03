@@ -12,7 +12,7 @@ import { activeLiveEditor, jumpToTableColumn, liveSelectionVersion, onSplitScrol
 import { mdOutline } from "../editor/mdOutline";
 import { monaco } from "../editor/monaco";
 import { lspReadyEpoch, session } from "../lsp/session";
-import { activeDoc, activePath, canonical, documents, markdownMode, notify, openFile, setState, state } from "../state";
+import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMode, notify, openFile, setState, state } from "../state";
 import { cycleRegionColor, isRegion, regionColor, symbolPath } from "../editor/regions";
 import { isPlanPath, PROCEDURE_DRAG } from "../plan/model";
 import { docs, docsLoading, isMarkdown, isTable } from "../project";
@@ -491,7 +491,11 @@ const sortSections = (list: MarkdownSection[], mode: OutlineSort): MarkdownSecti
 };
 
 /** Applies a minimal-range single undoable edit to the active Monaco model (ADR 0002). */
-function applyMinimalModelEdit(model: monaco.editor.ITextModel, nextText: string): boolean {
+export function applyMinimalModelEdit(model: monaco.editor.ITextModel, nextText: string): boolean {
+	if (model.uri.scheme === "file" && isPathReadOnly(canonical(model.uri.fsPath))) {
+		notify("Cannot edit a file inside a read-only workspace folder.", "error");
+		return false;
+	}
 	const prev = model.getValue();
 	if (prev === nextText) return false;
 	let start = 0;
@@ -674,6 +678,10 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 	};
 
 	const commitSectionTransform = (path: string, nextText: string, newLine: number) => {
+		if (isPathReadOnly(path)) {
+			notify("Cannot edit a file inside a read-only workspace folder.", "error");
+			return;
+		}
 		const doc = activeDoc();
 		if (!doc) return;
 		if (!applyMinimalModelEdit(doc.model, nextText)) return;
@@ -697,6 +705,10 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 		const doc = activeDoc();
 		const path = activePath();
 		if (!doc || !path || !isMarkdown(path)) return;
+		if (isPathReadOnly(path)) {
+			notify("Cannot edit a file inside a read-only workspace folder.", "error");
+			return;
+		}
 		const moved = moveMarkdownSection(doc.model.getValue(), sec.line, direction);
 		if (!moved) return;
 		commitSectionTransform(path, moved.text, moved.newLine);
@@ -706,6 +718,10 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 		const doc = activeDoc();
 		const path = activePath();
 		if (!doc || !path || !isMarkdown(path)) return;
+		if (isPathReadOnly(path)) {
+			notify("Cannot edit a file inside a read-only workspace folder.", "error");
+			return;
+		}
 		const moved = moveMarkdownSectionTo(doc.model.getValue(), fromLine, toLine, place);
 		if (!moved.changed) return;
 		commitSectionTransform(path, moved.text, moved.newLine);
@@ -715,6 +731,10 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 		const doc = activeDoc();
 		const path = activePath();
 		if (!doc || !path || !isMarkdown(path)) return;
+		if (isPathReadOnly(path)) {
+			notify("Cannot edit a file inside a read-only workspace folder.", "error");
+			return;
+		}
 		const text = doc.model.getValue();
 		const res = action === "promote" ? promoteMarkdownSection(text, sec.line) : demoteMarkdownSection(text, sec.line);
 		if (!res.changed) return;
@@ -724,6 +744,7 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 	const openSectionMenu = async (sec: MarkdownSection, at: Point) => {
 		const path = activePath();
 		if (!path) return;
+		const isRo = isPathReadOnly(path);
 		const inPositionOrder = outlineSort() === "position";
 		const info = findSectionInfo(mdSections(), (s) => s.line === sec.line);
 		const canMoveUp = Boolean(inPositionOrder && info && info.index > 0);
@@ -735,13 +756,13 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 			{ label: "Jump to section", value: "jump" },
 			"separator",
 			{ label: `Copy link ([[${stem}#${sec.text}]])`, value: "copy-link" },
-			{ label: "Rename heading across workspace…", value: "rename-heading" },
+			{ label: "Rename heading across workspace…", value: "rename-heading", disabled: isRo },
 			"separator",
-			{ label: "Promote heading (#)", value: "promote", keys: "Alt+Shift+Left", disabled: !canPromote },
-			{ label: "Demote heading (#)", value: "demote", keys: "Alt+Shift+Right", disabled: !canDemote },
+			{ label: "Promote heading (#)", value: "promote", keys: "Alt+Shift+Left", disabled: isRo || !canPromote },
+			{ label: "Demote heading (#)", value: "demote", keys: "Alt+Shift+Right", disabled: isRo || !canDemote },
 			"separator",
-			{ label: "Move section up", value: "move-up", keys: "Alt+Up", disabled: !canMoveUp },
-			{ label: "Move section down", value: "move-down", keys: "Alt+Down", disabled: !canMoveDown },
+			{ label: "Move section up", value: "move-up", keys: "Alt+Up", disabled: isRo || !canMoveUp },
+			{ label: "Move section down", value: "move-down", keys: "Alt+Down", disabled: isRo || !canMoveDown },
 		];
 		const picked = await chooseFromMenu(`Actions for ${sec.text}`, entries, at);
 		if (!picked) return;
@@ -762,7 +783,7 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 		}
 	};
 
-	const canReorder = () => !filter() && outlineSort() === "position";
+	const canReorder = () => !filter() && outlineSort() === "position" && !isPathReadOnly(activePath());
 
 	const canDropSection = (fromLine: number, target: MarkdownSection, place: "before" | "after" | "inside"): boolean => {
 		if (fromLine === target.line) return false;

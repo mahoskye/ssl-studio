@@ -13,9 +13,10 @@ if (process.argv.includes("--local-sql-worker")) {
 	process.exit(0);
 }
 
-const [{ default: Electrobun, BrowserView, BrowserWindow, Screen, Utils }, { createBackend, dispatch }, { fitWindow }] = await Promise.all([
+const [{ default: Electrobun, BrowserView, BrowserWindow, Screen, Utils }, { createBackend, dispatch }, { MultiWindowCoordinator }, { fitWindow }] = await Promise.all([
 	import("electrobun/main"),
 	import("./backend"),
+	import("./multiWindow"),
 	import("./window"),
 ]);
 
@@ -30,26 +31,29 @@ const initialTarget = cliTargets.length > 1 ? cliTargets : (cliTargets[0] ?? pro
 type ManagedWindow = {
 	window: InstanceType<typeof BrowserWindow>;
 	backend: ReturnType<typeof createBackend>;
+	mayClose: () => boolean;
+	closeWindow: () => void;
 	disposeOnce: () => void;
 };
 
-const windows = new Set<ManagedWindow>();
+const coordinator = new MultiWindowCoordinator<ManagedWindow>(() => Utils.quit());
 
 function disposeAllWindows() {
-	for (const entry of [...windows]) entry.disposeOnce();
+	coordinator.disposeAll();
 }
 
 function spawnWindow(target?: string | string[]) {
 	let rpcReady = false;
 	let windowRef: InstanceType<typeof BrowserWindow> | null = null;
+	let entryRef: ManagedWindow | null = null;
 
 	const backend = createBackend(
 		{
 			app: "0.1.0",
 			kind: "app",
 			quit: () => {
-				if (windows.size <= 1) Utils.quit();
-				else windowRef?.close();
+				if (entryRef) coordinator.requestWindowQuit(entryRef);
+				else Utils.quit();
 			},
 			newWindow: async (nextTarget) => {
 				spawnWindow(nextTarget);
@@ -100,7 +104,7 @@ function spawnWindow(target?: string | string[]) {
 
 	const workArea = Screen.getPrimaryDisplay().workArea;
 	const baseFrame = fitWindow(workArea);
-	const cascade = (windows.size % 6) * 26;
+	const cascade = (coordinator.size % 6) * 26;
 	const frame = {
 		...baseFrame,
 		x: Math.min(baseFrame.x + cascade, Math.max(workArea.x, workArea.x + workArea.width - baseFrame.width)),
@@ -121,11 +125,18 @@ function spawnWindow(target?: string | string[]) {
 		if (disposed) return;
 		disposed = true;
 		rpcReady = false;
-		windows.delete(entry);
+		if (entryRef) coordinator.unregister(entryRef);
 		backend.dispose();
 	};
-	const entry: ManagedWindow = { window, backend, disposeOnce };
-	windows.add(entry);
+	const entry: ManagedWindow = {
+		window,
+		backend,
+		mayClose: () => backend.mayClose(),
+		closeWindow: () => windowRef?.close(),
+		disposeOnce,
+	};
+	entryRef = entry;
+	coordinator.register(entry);
 
 	// Electrobun asks before a window closes, and takes no for an answer: with
 	// unsaved edits the window stays for the moment it takes the view to have
@@ -143,15 +154,9 @@ function spawnWindow(target?: string | string[]) {
 
 // Cmd+Q / Dock Quit / Utils.quit() also have unsaved work kept first across every open window.
 Electrobun.events.on("before-quit", (event: ElectrobunEvent<{}, { allow: boolean }>) => {
-	let blocked = false;
-	for (const { backend } of [...windows]) {
-		if (!backend.mayClose()) blocked = true;
-	}
-	if (blocked) {
+	if (!coordinator.beforeQuit()) {
 		event.response = { allow: false };
-		return;
 	}
-	disposeAllWindows();
 });
 
 process.on("exit", disposeAllWindows);

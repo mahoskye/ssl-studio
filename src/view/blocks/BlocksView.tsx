@@ -23,7 +23,7 @@ import { lspAnswering, session } from "../lsp/session";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { noteCursor } from "../navigation";
 import { docs, isMarkdown } from "../project";
-import { canonical, documents, folderForPath, isPathReadOnly, notify, openFile, setState, state } from "../state";
+import { canonical, documents, folderForPath, isPathReadOnly, notify, openFile, readOnlyFolderForPath, setState, state } from "../state";
 import { registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
 import {
 	baseIndentOf,
@@ -624,7 +624,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		const open = Boolean(model && !model.isDisposed());
 		if (isPathReadOnly(props.path)) {
 			if (open) {
-				const folder = folderForPath(props.path);
+				const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
 				notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit blocks.`);
 			}
 			return false;
@@ -834,7 +834,7 @@ export function BlocksView(props: { path: string; group: number }) {
 	 */
 	const beginEdit = (key: string) => {
 		if (isPathReadOnly(props.path)) {
-			const folder = folderForPath(props.path);
+			const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
 			notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`);
 			return;
 		}

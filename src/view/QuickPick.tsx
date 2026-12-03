@@ -7,7 +7,7 @@ import { Icon } from "./Icon";
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js";
 import { createAsyncQuery } from "./asyncQuery";
 import { backend } from "./backend";
-import { commands, editorCommands, keysShownFor, recentCommands, runCommand } from "./commands";
+import { commands, editorCommands, keymap, keysShownFor, recentCommands, resolveCommandKey, runCommand } from "./commands";
 import { jumpToTableColumn } from "./editor/liveBridge";
 import { mdOutline } from "./editor/mdOutline";
 import { monaco } from "./editor/monaco";
@@ -24,7 +24,7 @@ import { csvColumnOutline, hasOutline, markdownSectionTree, planStageOutline, ty
 import { isCatalog, registryTitle, toneOf } from "../shared/projectDocs";
 import type { DocFile } from "../shared/protocol";
 import { baseName } from "../shared/paths";
-import { fileTarget, lineAsked, parseQuickFacets, prefixFor, QUICK_PREFIXES, readQuick, type QuickMode } from "../shared/quickPrefix";
+import { fileTarget, isPlainListJumpKey, lineAsked, parseQuickFacets, prefixFor, QUICK_PREFIXES, readQuick, type QuickMode } from "../shared/quickPrefix";
 
 /**
  * `detail` follows the label on its line (a path, a shortcut); `note` is the quieter line below. `stay` keeps the
@@ -118,8 +118,25 @@ export function symbolsFor<S extends { name: string }>(held: { query: string; li
 	return rankSymbols(query, held.list);
 }
 
-function Picker(props: { mode: QuickMode }) {
+type PickerOpenMode = Exclude<QuickMode, "help">;
+
+/** Maps global palette command IDs to their QuickPick mode for in-place switching while QuickPick is open. */
+export const QUICK_PICK_COMMAND_MODE: Readonly<Record<string, PickerOpenMode>> = {
+	"quick-open": "files",
+	"command-palette": "commands",
+	"go-to-line": "line",
+	"quick-outline": "outline",
+	symbols: "symbols",
+};
+
+/** Returns the QuickPick mode for a palette command ID, or null for non-palette commands. */
+export function quickModeForCommand(commandId: string | undefined): PickerOpenMode | null {
+	return commandId ? (QUICK_PICK_COMMAND_MODE[commandId] ?? null) : null;
+}
+
+function Picker(props: { mode: PickerOpenMode }) {
 	const listId = createUniqueId();
+	let inputEl: HTMLInputElement | undefined;
 	/** What is in the box, the first character included. */
 	const [text, setText] = createSignal(prefixFor(props.mode));
 	const read = createMemo(() => readQuick(text()));
@@ -128,6 +145,33 @@ function Picker(props: { mode: QuickMode }) {
 	const [selected, setSelected] = createSignal(0);
 	const [failed, setFailed] = createSignal("");
 	const close = () => setState((s) => { s.quickPick = null; });
+	const [pendingEnter, setPendingEnter] = createSignal(false);
+	const switchMode = (next: PickerOpenMode) => {
+		const nextText = prefixFor(next);
+		setText(nextText);
+		setSelected(0);
+		setPendingEnter(false);
+		if (state.quickPick !== next) {
+			setState((s) => {
+				s.quickPick = next;
+			});
+		}
+		queueMicrotask(() => {
+			if (!inputEl) return;
+			inputEl.focus();
+			inputEl.setSelectionRange(nextText.length, nextText.length);
+		});
+	};
+	createEffect(
+		() => props.mode,
+		(nextMode, prevMode) => {
+			if (prevMode === undefined || nextMode === prevMode) return;
+			const nextText = prefixFor(nextMode);
+			if (text() !== nextText) setText(nextText);
+			setSelected(0);
+			setPendingEnter(false);
+		},
+	);
 	const rel = (path: string) => relativeInWorkspace(path);
 	const failedKey = createMemo(() => `${mode()}\0${workspaceKey()}`);
 	createEffect(
@@ -277,6 +321,7 @@ function Picker(props: { mode: QuickMode }) {
 								label: `${f.title || baseName(f.path)} › ${h.text}`,
 								detail: `H${h.level} · line ${h.line} · ${f.rel}`,
 								file: baseName(f.path),
+								readOnly: isPathReadOnly(f.path),
 								run: () => void openFile(f.path, { reveal: { line: h.line, column: 1 }, keep: true }),
 							});
 							if (expanded.length >= 100) break;
@@ -287,6 +332,7 @@ function Picker(props: { mode: QuickMode }) {
 							label: `${f.title || baseName(f.path)} #${headingQ}`,
 							detail: f.rel,
 							file: baseName(f.path),
+							readOnly: isPathReadOnly(f.path),
 							run: () =>
 								void (async () => {
 									await openFile(f.path, { keep: true });
@@ -460,6 +506,7 @@ function Picker(props: { mode: QuickMode }) {
 			label: docDisplayTitle(d),
 			detail: [`#${tag}`, d.status, rel(d.path)].filter(Boolean).join(" · "),
 			file: baseName(d.path),
+			readOnly: isPathReadOnly(d.path),
 			run: () => void openFile(d.path, { keep: true }),
 		}));
 
@@ -499,6 +546,7 @@ function Picker(props: { mode: QuickMode }) {
 					label: `${title} › ${h.text}`,
 					detail: `H${h.level} · line ${h.line} · ${rel(d.path)}`,
 					file: baseName(d.path),
+					readOnly: isPathReadOnly(d.path),
 					run: () => void openFile(d.path, { reveal: { line: h.line, column: 1 }, keep: true }),
 				});
 			}
@@ -521,6 +569,7 @@ function Picker(props: { mode: QuickMode }) {
 				label: docDisplayTitle(d),
 				detail: `${d.status ? `${d.status} · ` : ""}${rel(d.path)}`,
 				file: baseName(d.path),
+				readOnly: isPathReadOnly(d.path),
 				run: () => void openFile(d.path, { keep: true }),
 			}));
 
@@ -533,6 +582,7 @@ function Picker(props: { mode: QuickMode }) {
 					label: baseName(tf.path),
 					detail: `${d.ticket ? `${d.ticket} file · ` : ""}${rel(tf.path)}`,
 					file: baseName(tf.path),
+					readOnly: isPathReadOnly(tf.path),
 					run: () => void openFile(tf.path, { keep: true }),
 				});
 				if (ticketFileItems.length >= 25) break;
@@ -561,7 +611,6 @@ function Picker(props: { mode: QuickMode }) {
 		},
 	);
 	// Enter pressed while the list is still empty and loading picks once it arrives.
-	const [pendingEnter, setPendingEnter] = createSignal(false);
 	const loading = () => (mode() === "files" && files.loading) || (mode() === "symbols" && (symbolsPending() || symbols.loading));
 	createEffect(
 		() => (pendingEnter() && !loading() ? { pick: true as const, item: items()[selected()] } : { pick: false as const }),
@@ -613,8 +662,25 @@ function Picker(props: { mode: QuickMode }) {
 		setSelected(index);
 	};
 	return (
-		<Modal class="quickpick" top asked label={TITLES[mode()]} onClose={close}>
+		<Modal
+			class="quickpick"
+			top
+			asked
+			label={TITLES[mode()]}
+			onClose={close}
+			onKey={(e) => {
+				if (e.isComposing || e.keyCode === 229 || e.getModifierState?.("AltGraph")) return false;
+				const { id } = resolveCommandKey(e, keymap(), undefined, state.settings.keys ?? {});
+				const target = quickModeForCommand(id);
+				if (!target) return false;
+				e.preventDefault();
+				e.stopImmediatePropagation();
+				switchMode(target);
+				return true;
+			}}
+		>
 			<input
+				ref={inputEl}
 				data-autofocus
 				role="combobox"
 				aria-label={TITLES[mode()]}
@@ -634,6 +700,8 @@ function Picker(props: { mode: QuickMode }) {
 					else if (e.key === "ArrowUp") (e.preventDefault(), move(-1));
 					else if (e.key === "PageDown") (e.preventDefault(), move(PAGE));
 					else if (e.key === "PageUp") (e.preventDefault(), move(-PAGE));
+					else if (isPlainListJumpKey(e) === "Home" && !query()) (e.preventDefault(), setSelected(0));
+					else if (isPlainListJumpKey(e) === "End" && !query()) (e.preventDefault(), setSelected(Math.max(0, items().length - 1)));
 					else if (e.key === "Enter") {
 						e.preventDefault();
 						e.stopPropagation();
@@ -680,8 +748,8 @@ function Picker(props: { mode: QuickMode }) {
 
 export function QuickPick() {
 	return (
-		<Show when={state.quickPick} keyed>
-			{(mode) => <Picker mode={mode} />}
+		<Show when={state.quickPick}>
+			{(mode) => <Picker mode={mode()} />}
 		</Show>
 	);
 }

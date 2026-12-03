@@ -48,7 +48,7 @@ import {
 } from "../shared/editorKeymap";
 import { startsEditorChord } from "../shared/menuBar";
 import { isInside, resolvePath } from "../shared/paths";
-import type { Settings, SettingsPatch, SettingsScope } from "../shared/protocol";
+import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type SettingsScope } from "../shared/protocol";
 import { resetChatSession } from "./agent/store";
 import { backend, inApp } from "./backend";
 import { commands, DEFAULT_KEYS, keymap, keysFor, onOpenSettings, openCustomizations } from "./commands";
@@ -72,7 +72,7 @@ import { DebugSettingsSection } from "./settings/DebugSettingsSection";
 import { clearSessionAuthSecret } from "./debug/store";
 import { SettingsJsonEditor } from "./settings/SettingsJsonEditor";
 import { StorageLimitsSection } from "./settings/StorageLimitsSection";
-import { canonical, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, loadSettings, notify, refreshInfo, restartLsp, saveSetting, setState, state, syncLivePreviewMode, workspaceFolders } from "./state";
+import { canonical, isMultiRootWorkspace, isPathReadOnly, isWorkspaceSettingsReadOnly, loadSettings, notify, refreshInfo, restartLsp, saveSetting, setState, state, syncLivePreviewMode, workspaceFolders } from "./state";
 import { openStyleProfile } from "./StyleProfile";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 
@@ -82,7 +82,7 @@ type ShortcutContextFilter = "all" | "global" | "editor" | "markdown" | "modifie
 /** What a row of Markdown's keys is recorded under: its commands are the shell's too, and have a row in that list. */
 const MARKDOWN_ROW = "markdown-key:";
 
-const FONT = { min: 8, max: 32, normal: 13 };
+const FONT = { min: 8, max: 40, normal: 13 };
 const onMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
 
 // Shared view state so SettingsDialog (modal fallback when no workspace is open) and SettingsView (center tab) stay in sync.
@@ -93,7 +93,9 @@ const [selectedFolderRoot, setSelectedFolderRoot] = createSignal("");
 const [activeCategory, setActiveCategory] = createSignal<NavCategory>("all");
 const [jsonMode, setJsonMode] = createSignal(false);
 const [layers, setLayers] = createSignal<SettingsLayers>({ user: {}, workspace: {}, folder: {} });
+const [effectiveView, setEffectiveView] = createSignal<Settings | null>(null);
 const [layersNonce, setLayersNonce] = createSignal(0);
+let layersSeq = 0;
 
 function effectiveFolderRoot(): string | undefined {
 	const folders = workspaceFolders();
@@ -103,14 +105,66 @@ function effectiveFolderRoot(): string | undefined {
 	return folders.find((f) => f.primary)?.path ?? folders[0]?.path;
 }
 
-function refreshLayers(folderRoot = activeScope() === "folder" ? effectiveFolderRoot() : undefined) {
-	return backend.settings(folderRoot).then(
+function refreshLayers(folderRoot?: string) {
+	const seq = ++layersSeq;
+	const multi = isMultiRootWorkspace();
+	const targetFolder = folderRoot ?? (multi ? effectiveFolderRoot() : undefined);
+	if (activeScope() === "folder" && targetFolder) {
+		return backend.settings(targetFolder).then(
+			(s) => {
+				if (seq !== layersSeq) return;
+				setLayers({ user: s.user, workspace: s.workspace, folder: s.folder ?? {} });
+				setEffectiveView(s.effective);
+				setLayersNonce((n) => n + 1);
+			},
+			() => {},
+		);
+	}
+	if (multi && targetFolder) {
+		return Promise.all([backend.settings(), backend.settings(targetFolder).catch(() => null)]).then(
+			([base, dir]) => {
+				if (seq !== layersSeq) return;
+				setLayers({ user: base.user, workspace: base.workspace, folder: dir?.folder ?? {} });
+				setEffectiveView(base.effective);
+				setLayersNonce((n) => n + 1);
+			},
+			() => {},
+		);
+	}
+	return backend.settings().then(
 		(s) => {
+			if (seq !== layersSeq) return;
 			setLayers({ user: s.user, workspace: s.workspace, folder: s.folder ?? {} });
+			setEffectiveView(s.effective);
 			setLayersNonce((n) => n + 1);
 		},
 		() => {},
 	);
+}
+
+/** Resolves the classic/imported `<select>` value so unknown or deleted theme IDs fall back to Warm Material (`"__warm__"`) instead of rendering blank. */
+export function themeSelectValueFor(themeId: string | undefined, customThemes: readonly { id: string }[]): string {
+	const id = themeId ?? "system";
+	if (id === "system" || parseOklchThemeId(id) !== null) return "__warm__";
+	if (id === "dark" || id === "light") return id;
+	if (customThemes.some((t) => t.id === id)) return id;
+	return "__warm__";
+}
+
+/** Computes User-scope side effects (chat reset, debug auth clear, LSP restart) from pre-save vs post-save User layers. */
+export function diffUserJsonSideEffects(
+	prevUser: Partial<Settings>,
+	nextUser: Partial<Settings>,
+	prevEffectiveModel: string | undefined,
+	nextEffectiveModel: string | undefined,
+): { resetChat: boolean; clearDebugAuth: boolean; restartLsp: boolean } {
+	return {
+		resetChat: nextUser.agentModel !== prevUser.agentModel || nextEffectiveModel !== prevEffectiveModel,
+		clearDebugAuth:
+			nextUser.debugServerUrl !== prevUser.debugServerUrl ||
+			nextUser.debugServerAuthMode !== prevUser.debugServerAuthMode,
+		restartLsp: nextUser.lspPath !== prevUser.lspPath,
+	};
 }
 
 /** Clamps a numeric setting cleanly; empty or non-finite input falls back to `fallback`, while finite `0` clamps to `min`. */
@@ -250,6 +304,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 	const [refused, setRefused] = createSignal("");
 	const [chord, setChord] = createSignal<{ id: string; first: string } | null>(null);
 	const [keyContextFilter, setKeyContextFilter] = createSignal<ShortcutContextFilter>("all");
+	let pendingJsonPrevUser: Partial<Settings> | null = null;
 	const chordFirst = () => (chord() && chord()!.id === capturing() ? chord()!.first : "");
 
 	// Reset workspace/folder scope cleanly when no workspace is open or workspace returns to single-root.
@@ -261,11 +316,13 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		},
 	);
 
-	// Reload layers whenever workspace, selected folder, scope, or Settings tab visibility changes.
+	const externalSettingsKey = createMemo(() => JSON.stringify({ ...state.settings, layout: undefined }));
+
+	// Reload layers whenever workspace, workspaceFile, selected folder, scope, external settings, or Settings tab visibility changes.
 	createEffect(
-		() => [state.workspace?.root ?? "", activeScope(), effectiveFolderRoot() ?? "", state.centerView === "settings" || modalOpen()] as const,
-		([, , folderRoot, visible]) => {
-			if (visible) void refreshLayers(activeScope() === "folder" ? folderRoot || undefined : undefined);
+		() => [state.workspace?.root ?? "", state.workspace?.workspaceFile ?? "", activeScope(), effectiveFolderRoot() ?? "", externalSettingsKey(), state.centerView === "settings" || modalOpen()] as const,
+		([, , , folderRoot, , visible]) => {
+			if (visible) void refreshLayers(folderRoot || undefined);
 		},
 	);
 
@@ -275,17 +332,13 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		return workspaceFolders().find((f) => canonical(f.path) === canonical(root)) ?? null;
 	});
 
-	const workspaceScopeReadOnly = createMemo(() => {
-		const ws = state.workspace;
-		if (!ws) return false;
-		if (ws.workspaceFile) return isPathReadOnly(ws.workspaceFile);
-		return isPrimaryReadOnly();
-	});
+	const workspaceScopeReadOnly = createMemo(() => isWorkspaceSettingsReadOnly(state.workspace));
+	const shownSettings = (): Settings => effectiveView() ?? state.settings;
 
 	const scopeReadOnly = createMemo(() => {
 		const sc = activeScope();
 		if (sc === "user") return false;
-		if (sc === "folder") return Boolean(selectedFolder()?.readOnly);
+		if (sc === "folder") return Boolean(selectedFolder() && isPathReadOnly(selectedFolder()!.path));
 		return workspaceScopeReadOnly();
 	});
 
@@ -304,8 +357,13 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 			notify("Cannot modify settings in a read-only workspace or folder scope.", "error");
 			return false;
 		}
+		const prevLivePreview = snapshot(state).settings.livePreview !== false;
 		const saved = Boolean(await saveSetting({ [key]: value } as SettingsPatch, sc, targetFolderRootFor(sc)));
 		await refreshLayers();
+		if (saved && key === "livePreview") {
+			const nextLivePreview = snapshot(state).settings.livePreview !== false;
+			if (nextLivePreview !== prevLivePreview) syncLivePreviewMode(nextLivePreview);
+		}
 		if (key === "lspPath" && saved) await restartLsp();
 		else if (key === "agentServerUrl" && saved) await refreshInfo();
 		return saved;
@@ -323,7 +381,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		const check = validateWorkspaceFolderSetting(input.value);
 		if (!check.ok) {
 			notify(check.error, "error");
-			const fallback = state.settings[key] ?? "";
+			const fallback = shownSettings()[key] ?? "";
 			input.value = fallback;
 			return fallback;
 		}
@@ -350,6 +408,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		if (pq.modifiedOnly) chips.push({ token: "@modified", label: "Modified" });
 		if (pq.scopeFilter === "user") chips.push({ token: "@user", label: "User overrides" });
 		if (pq.scopeFilter === "workspace") chips.push({ token: "@workspace", label: "Workspace overrides" });
+		if (pq.scopeFilter === "folder") chips.push({ token: "@folder", label: "Folder overrides" });
 		if (pq.userOnly) chips.push({ token: "@security", label: "User-only security" });
 		return chips;
 	});
@@ -535,7 +594,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 			}
 			return false;
 		};
-		const baseEd = baseEditorKeys() ?? {};
+		const baseEd = baseEditorKeys();
 		const rows: ShortcutRow[] = [];
 		for (const c of commands) {
 			rows.push({
@@ -548,16 +607,18 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 				modified: isCmdModified(c.id, shellChanges, DEFAULT_KEYS),
 			});
 		}
-		for (const cmd of EDITOR_COMMANDS) {
-			rows.push({
-				rowId: cmd.id,
-				commandId: cmd.id,
-				label: editorCommandLabel(cmd.id),
-				context: "Code Editor",
-				contextKey: "editor",
-				keysText: editorKeysFor(cmd.id),
-				modified: isCmdModified(cmd.id, edChanges, baseEd),
-			});
+		if (baseEd) {
+			for (const cmd of EDITOR_COMMANDS) {
+				rows.push({
+					rowId: cmd.id,
+					commandId: cmd.id,
+					label: editorCommandLabel(cmd.id),
+					context: "Code Editor",
+					contextKey: "editor",
+					keysText: editorKeysFor(cmd.id),
+					modified: isCmdModified(cmd.id, edChanges, baseEd),
+				});
+			}
 		}
 		for (const cmd of MARKDOWN_COMMANDS) {
 			rows.push({
@@ -577,7 +638,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		const pq = parsedQuery();
 		const ctx = keyContextFilter();
 		return allShortcutRows().filter((row) => {
-			if (pq.scopeFilter === "workspace") return false;
+			if (pq.scopeFilter === "workspace" || pq.scopeFilter === "folder") return false;
 			if ((pq.modifiedOnly || ctx === "modified") && !row.modified) return false;
 			if (ctx !== "all" && ctx !== "modified" && row.contextKey !== ctx) return false;
 			if (!pq.text) return true;
@@ -613,33 +674,52 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 		notify("Keyboard shortcuts restored to defaults.");
 	};
 
+	createEffect(
+		() => [baseEditorKeys() !== null, keyContextFilter()] as const,
+		([hasEd, ctx]) => {
+			if (!hasEd && ctx === "editor") setKeyContextFilter("all");
+		},
+	);
+
+	const shortcutContextPills = createMemo(() => {
+		const pills: [ShortcutContextFilter, string][] = [
+			["all", "All"],
+			["global", "Global"],
+		];
+		if (baseEditorKeys()) pills.push(["editor", "Code Editor"]);
+		pills.push(["markdown", "Markdown"], ["modified", "Modified"]);
+		return pills;
+	});
+
 	const importTheme = async () => {
 		if (!inApp) notify("Importing a theme uses the system file dialog and is only available in the desktop app.");
+		if (!inApp) return;
 		try {
 			const added = await backend.importTheme();
 			if (!added) return;
 			await loadSettings();
-			await save("theme", added.id);
+			await saveUserOnly("theme", added.id);
 			notify(`Imported theme “${added.name}”.`);
 		} catch (e: any) {
 			notify(`Could not import theme: ${String(e?.message ?? e)}`, "error");
 		}
 	};
 
-	const scale = () => clampScale(state.settings.uiScale);
+	const scale = () => clampScale(shownSettings().uiScale);
 	const serverStatusText = () => {
 		const lsp = state.info?.lsp;
 		if (!lsp?.path) return lsp?.message ?? "Not found.";
 		return `${state.lsp.state === "running" ? "Running" : `Not running (${state.lsp.state})`}: ${lsp.path}${lsp.version ? `, version ${lsp.version}` : ""}${lsp.message ? `. ${lsp.message}` : ""}`;
 	};
 
-	const parsedOklch = () => parseOklchThemeId(state.settings.theme);
-	const isWarmMode = () => state.settings.theme === "system" || parsedOklch() !== null;
-	const themeSelectValue = () => (isWarmMode() ? "__warm__" : state.settings.theme);
+	const parsedOklch = () => parseOklchThemeId(shownSettings().theme);
+	const themeSelectValue = () => themeSelectValueFor(shownSettings().theme, state.themes);
+	const isWarmMode = () => themeSelectValue() === "__warm__";
 	const activeMaterial = (): ThemeMaterial => {
 		const p = parsedOklch();
 		if (p) return p.material;
-		return isThemeMaterial(state.settings.themeMaterial) ? state.settings.themeMaterial : DEFAULT_MATERIAL;
+		const mat = shownSettings().themeMaterial;
+		return isThemeMaterial(mat) ? mat : DEFAULT_MATERIAL;
 	};
 	const pickTone = async (tone: "system" | ThemeTone): Promise<boolean> => {
 		const sc = scopeOf("theme");
@@ -661,7 +741,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 			return;
 		}
 		const p = parsedOklch();
-		const nextTheme = state.settings.theme === "system" ? "system" : oklchThemeId(p?.tone ?? DEFAULT_DARK_TONE, mat);
+		const nextTheme = shownSettings().theme === "system" ? "system" : oklchThemeId(p?.tone ?? DEFAULT_DARK_TONE, mat);
 		void saveSetting({ theme: nextTheme, themeMaterial: mat }, sc, targetFolderRootFor(sc)).then(() => refreshLayers());
 	};
 
@@ -702,6 +782,9 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 			{ label: "User overrides (@user)", checked: pq.scopeFilter === "user", run: () => toggleQueryToken("@user") },
 			...(state.workspace
 				? [{ label: "Workspace overrides (@workspace)", checked: pq.scopeFilter === "workspace", run: () => toggleQueryToken("@workspace") }]
+				: []),
+			...(isMultiRootWorkspace()
+				? [{ label: "Folder overrides (@folder)", checked: pq.scopeFilter === "folder", run: () => toggleQueryToken("@folder") }]
 				: []),
 			{ label: "User-only security settings (@security)", checked: pq.userOnly, run: () => toggleQueryToken("@security") },
 		];
@@ -787,7 +870,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 	};
 
 	const FontControl = (p: { id: string; hintId: string; setting: "uiFont" | "codeFont" | "readFont"; presets: readonly FontPreset[]; placeholder: string; disabled?: boolean }) => {
-		const current = () => (state.settings[p.setting] ?? "").trim();
+		const current = () => (shownSettings()[p.setting] ?? "").trim();
 		const isPreset = () => p.presets.some((item) => item.id === current());
 		const [customizing, setCustomizing] = createSignal(false);
 		const showInput = () => customizing() || !isPreset();
@@ -877,7 +960,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 							floating
 							class={activeFilterChips().length > 0 ? "docs-filter-menu on" : "docs-filter-menu"}
 							label={activeFilterChips().length > 0 ? "Filter settings: active" : "Filter settings"}
-							title="Filter Settings (@modified, @user, @workspace)"
+							title={isMultiRootWorkspace() ? "Filter Settings (@modified, @user, @workspace, @folder)" : "Filter Settings (@modified, @user, @workspace)"}
 							items={filterMenuItems}
 						>
 							<Icon name={activeFilterChips().length > 0 ? "filter-filled" : "filter"} />
@@ -972,7 +1055,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 							class={["settings-scope-tab", { active: activeScope() === "folder" }]}
 							onClick={() => setActiveScope("folder")}
 						>
-							<Show when={selectedFolder()?.readOnly}>
+							<Show when={selectedFolder() && isPathReadOnly(selectedFolder()!.path)}>
 								<Icon name="lock" />
 							</Show>
 							<span>Folder</span>
@@ -992,7 +1075,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 										<option value={f.path}>
 											{f.name}
 											{f.primary ? " (Primary)" : ""}
-											{f.readOnly ? " — Read-only" : ""}
+											{isPathReadOnly(f.path) ? " — Read-only" : ""}
 										</option>
 									)}
 								</For>
@@ -1010,6 +1093,14 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 						</span>
 					</div>
 				</Show>
+				<Show when={!scopeReadOnly() && activeScope() === "folder" && state.workspace && !state.workspace.workspaceFile && selectedFolder()?.primary}>
+					<div class="panel-ro-banner settings-ro-banner" role="note">
+						<Icon name="info" />
+						<span>
+							In an untitled workspace, settings for the Primary folder share <code>.ssl-studio/settings.json</code> with Workspace scope. Save the workspace as a <code>.ssl-workspace</code> file to separate them.
+						</span>
+					</div>
+				</Show>
 			</div>
 
 			<Show
@@ -1019,19 +1110,35 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 						scope={activeScope()}
 						folderRoot={activeScope() === "folder" ? effectiveFolderRoot() : undefined}
 						readOnly={scopeReadOnly()}
+						onBeforeSave={() => {
+							const loaded = layersNonce() > 0;
+							const curUser = layers().user;
+							const eff = snapshot(state).settings;
+							pendingJsonPrevUser = loaded
+								? { ...curUser }
+								: {
+										lspPath: eff.lspPath,
+										agentModel: eff.agentModel,
+										debugServerUrl: eff.debugServerUrl,
+										debugServerAuthMode: eff.debugServerAuthMode,
+									};
+						}}
 						onSaved={async (savedScope, prevEffectiveModel) => {
-							const prevLsp = layers().user.lspPath;
-							const prevUserModel = layers().user.agentModel;
-							const prevDebugUrl = layers().user.debugServerUrl;
-							const prevDebugAuth = layers().user.debugServerAuthMode;
+							const prevUser = pendingJsonPrevUser ?? layers().user;
+							pendingJsonPrevUser = null;
+							const prevLsp = prevUser.lspPath;
 							await refreshLayers();
 							if (savedScope === "user") {
-								const nextUserModel = layers().user.agentModel;
-								const nextEffectiveModel = snapshot(state).settings.agentModel;
-								if (nextUserModel !== prevUserModel || nextEffectiveModel !== prevEffectiveModel) {
+								const effects = diffUserJsonSideEffects(
+									prevUser,
+									layers().user,
+									prevEffectiveModel,
+									snapshot(state).settings.agentModel,
+								);
+								if (effects.resetChat) {
 									resetChatSession();
 								}
-								if (layers().user.debugServerUrl !== prevDebugUrl || layers().user.debugServerAuthMode !== prevDebugAuth) {
+								if (effects.clearDebugAuth) {
 									clearSessionAuthSecret();
 								}
 								if (layers().user.lspPath !== prevLsp) await restartLsp();
@@ -1073,7 +1180,6 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 
 					{/* Right Settings Content */}
 					<div class="settings-content">
-						<fieldset class="settings-ro-fieldset" disabled={scopeReadOnly()}>
 						<Show when={showCat("appearance")}>
 							<section class="settings-group" aria-label="Appearance">
 								<h3>Appearance</h3>
@@ -1091,8 +1197,9 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 												<div class="settings-theme-bar" role="group" aria-label="Surface tone" aria-describedby={ids.hint}>
 													<button
 														type="button"
-														aria-pressed={state.settings.theme === "system" ? "true" : "false"}
-														class={{ active: state.settings.theme === "system" }}
+														disabled={ids.disabled}
+														aria-pressed={shownSettings().theme === "system" ? "true" : "false"}
+														class={{ active: shownSettings().theme === "system" }}
 														onClick={() => void pickTone("system")}
 													>
 														System
@@ -1101,6 +1208,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 														{(tone) => (
 															<button
 																type="button"
+																disabled={ids.disabled}
 																aria-pressed={parsedOklch()?.tone === tone ? "true" : "false"}
 																class={{ active: parsedOklch()?.tone === tone }}
 																onClick={() => void pickTone(tone)}
@@ -1118,6 +1226,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 															return (
 																<button
 																	type="button"
+																	disabled={ids.disabled}
 																	class={["settings-swatch", { active: active() }]}
 																	aria-pressed={active() ? "true" : "false"}
 																	onClick={() => pickMaterial(mat)}
@@ -1133,6 +1242,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 													<select
 														ref={themeSelectEl}
 														id={ids.control}
+														disabled={ids.disabled}
 														aria-label="Classic or imported theme"
 														aria-describedby={ids.hint}
 														value={themeSelectValue()}
@@ -1161,16 +1271,16 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 								<SettingRow setting="uiScale">
 									{(ids) => (
 										<div class="settings-stepper" role="group" aria-labelledby={ids.label} aria-describedby={ids.hint}>
-											<button type="button" aria-label="Smaller" disabled={scale() <= UI_SCALE.min} onClick={() => void save("uiScale", stepScale(scale(), -1))}>
+											<button type="button" aria-label="Smaller" disabled={ids.disabled || scale() <= UI_SCALE.min} onClick={() => void save("uiScale", stepScale(scale(), -1))}>
 												<Icon name="remove" />
 											</button>
 											<output id={ids.control} aria-live="polite">
 												{Math.round(scale() * 100)}%
 											</output>
-											<button type="button" aria-label="Larger" disabled={scale() >= UI_SCALE.max} onClick={() => void save("uiScale", stepScale(scale(), 1))}>
+											<button type="button" aria-label="Larger" disabled={ids.disabled || scale() >= UI_SCALE.max} onClick={() => void save("uiScale", stepScale(scale(), 1))}>
 												<Icon name="add" />
 											</button>
-											<button type="button" disabled={scale() === UI_SCALE.normal} onClick={() => void save("uiScale", UI_SCALE.normal)}>
+											<button type="button" disabled={ids.disabled || scale() === UI_SCALE.normal} onClick={() => void save("uiScale", UI_SCALE.normal)}>
 												Reset
 											</button>
 										</div>
@@ -1181,10 +1291,11 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 										<DraftInput
 											id={ids.control}
 											aria-describedby={ids.hint}
+											disabled={ids.disabled}
 											type="number"
 											min={FONT.min}
 											max={FONT.max}
-											value={String(state.settings.fontSize)}
+											value={String(shownSettings().fontSize)}
 											onKeyDown={commitOnEnter}
 											onCommit={async (raw, el) => {
 												const next = clampNumericSetting(raw, FONT.min, FONT.max, FONT.normal);
@@ -1196,13 +1307,13 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 									)}
 								</SettingRow>
 								<SettingRow setting="uiFont">
-									{(ids) => <FontControl id={ids.control} hintId={ids.hint} setting="uiFont" presets={UI_FONT_PRESETS} placeholder="e.g. IBM Plex Sans" />}
+									{(ids) => <FontControl id={ids.control} hintId={ids.hint} disabled={ids.disabled} setting="uiFont" presets={UI_FONT_PRESETS} placeholder="e.g. IBM Plex Sans" />}
 								</SettingRow>
 								<SettingRow setting="codeFont">
-									{(ids) => <FontControl id={ids.control} hintId={ids.hint} setting="codeFont" presets={CODE_FONT_PRESETS} placeholder="e.g. JetBrains Mono" />}
+									{(ids) => <FontControl id={ids.control} hintId={ids.hint} disabled={ids.disabled} setting="codeFont" presets={CODE_FONT_PRESETS} placeholder="e.g. JetBrains Mono" />}
 								</SettingRow>
 								<SettingRow setting="readFont">
-									{(ids) => <FontControl id={ids.control} hintId={ids.hint} setting="readFont" presets={READ_FONT_PRESETS} placeholder="e.g. Source Serif 4" />}
+									{(ids) => <FontControl id={ids.control} hintId={ids.hint} disabled={ids.disabled} setting="readFont" presets={READ_FONT_PRESETS} placeholder="e.g. Source Serif 4" />}
 								</SettingRow>
 								<SettingRow setting="menuBar">
 									{(ids) => (
@@ -1210,11 +1321,12 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 											<input
 												id={ids.control}
 												aria-describedby={ids.hint}
+												disabled={ids.disabled}
 												type="checkbox"
-												checked={state.settings.menuBar !== false}
+												checked={shownSettings().menuBar !== false}
 												onChange={async (e) => {
 													const el = e.currentTarget;
-													if (!(await save("menuBar", el.checked))) el.checked = untrack(() => state.settings.menuBar !== false);
+													if (!(await save("menuBar", el.checked))) el.checked = untrack(() => shownSettings().menuBar !== false);
 												}}
 											/>
 											<span>Show top menu bar</span>
@@ -1233,11 +1345,12 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 											<input
 												id={ids.control}
 												aria-describedby={ids.hint}
+												disabled={ids.disabled}
 												type="checkbox"
-												checked={state.settings.formatOnSave}
+												checked={shownSettings().formatOnSave}
 												onChange={async (e) => {
 													const el = e.currentTarget;
-													if (!(await save("formatOnSave", el.checked))) el.checked = untrack(() => state.settings.formatOnSave);
+													if (!(await save("formatOnSave", el.checked))) el.checked = untrack(() => shownSettings().formatOnSave);
 												}}
 											/>
 											<span>Format modified lines on save</span>
@@ -1249,10 +1362,11 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 										<select
 											id={ids.control}
 											aria-describedby={ids.hint}
-											value={state.settings.sqlDialect ?? DEFAULT_SQL_DIALECT}
+											disabled={ids.disabled}
+											value={shownSettings().sqlDialect ?? DEFAULT_SQL_DIALECT}
 											onChange={async (e) => {
 												const el = e.currentTarget;
-												if (!(await save("sqlDialect", el.value as SqlDialect))) el.value = untrack(() => state.settings.sqlDialect ?? DEFAULT_SQL_DIALECT);
+												if (!(await save("sqlDialect", el.value as SqlDialect))) el.value = untrack(() => shownSettings().sqlDialect ?? DEFAULT_SQL_DIALECT);
 											}}
 										>
 											<For each={SQL_DIALECTS}>{(d) => <option value={d.id}>{d.label}</option>}</For>
@@ -1265,11 +1379,12 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 											<input
 												id={ids.control}
 												aria-describedby={ids.hint}
+												disabled={ids.disabled}
 												type="checkbox"
-												checked={state.settings.minimap}
+												checked={shownSettings().minimap}
 												onChange={async (e) => {
 													const el = e.currentTarget;
-													if (!(await save("minimap", el.checked))) el.checked = untrack(() => state.settings.minimap);
+													if (!(await save("minimap", el.checked))) el.checked = untrack(() => shownSettings().minimap);
 												}}
 											/>
 											<span>Show code minimap</span>
@@ -1282,11 +1397,12 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 											<input
 												id={ids.control}
 												aria-describedby={ids.hint}
+												disabled={ids.disabled}
 												type="checkbox"
-												checked={Boolean(state.settings.wordWrap)}
+												checked={Boolean(shownSettings().wordWrap)}
 												onChange={async (e) => {
 													const el = e.currentTarget;
-													if (!(await save("wordWrap", el.checked))) el.checked = untrack(() => Boolean(state.settings.wordWrap));
+													if (!(await save("wordWrap", el.checked))) el.checked = untrack(() => Boolean(shownSettings().wordWrap));
 												}}
 											/>
 											<span>Wrap long lines</span>
@@ -1299,11 +1415,12 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 											<input
 												id={ids.control}
 												aria-describedby={ids.hint}
+												disabled={ids.disabled}
 												type="checkbox"
-												checked={state.settings.inlayHints !== false}
+												checked={shownSettings().inlayHints !== false}
 												onChange={async (e) => {
 													const el = e.currentTarget;
-													if (!(await save("inlayHints", el.checked))) el.checked = untrack(() => state.settings.inlayHints !== false);
+													if (!(await save("inlayHints", el.checked))) el.checked = untrack(() => shownSettings().inlayHints !== false);
 												}}
 											/>
 											<span>Show parameter inlay hints</span>
@@ -1316,11 +1433,12 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 											<input
 												id={ids.control}
 												aria-describedby={ids.hint}
+												disabled={ids.disabled}
 												type="checkbox"
-												checked={Boolean(state.settings.indentOnType)}
+												checked={Boolean(shownSettings().indentOnType)}
 												onChange={async (e) => {
 													const el = e.currentTarget;
-													if (!(await save("indentOnType", el.checked))) el.checked = untrack(() => Boolean(state.settings.indentOnType));
+													if (!(await save("indentOnType", el.checked))) el.checked = untrack(() => Boolean(shownSettings().indentOnType));
 												}}
 											/>
 											<span>Indent SSL lines as formatter does</span>
@@ -1333,11 +1451,12 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 											<input
 												id={ids.control}
 												aria-describedby={ids.hint}
+												disabled={ids.disabled}
 												type="checkbox"
-												checked={state.settings.ctrlClickAddsCursor !== false}
+												checked={shownSettings().ctrlClickAddsCursor !== false}
 												onChange={async (e) => {
 													const el = e.currentTarget;
-													if (!(await save("ctrlClickAddsCursor", el.checked))) el.checked = untrack(() => state.settings.ctrlClickAddsCursor !== false);
+													if (!(await save("ctrlClickAddsCursor", el.checked))) el.checked = untrack(() => shownSettings().ctrlClickAddsCursor !== false);
 												}}
 											/>
 											<span>Ctrl+click adds cursor (Sublime style)</span>
@@ -1350,11 +1469,12 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 											<input
 												id={ids.control}
 												aria-describedby={ids.hint}
+												disabled={ids.disabled}
 												type="checkbox"
-												checked={state.settings.rulers !== false}
+												checked={shownSettings().rulers !== false}
 												onChange={async (e) => {
 													const el = e.currentTarget;
-													if (!(await save("rulers", el.checked))) el.checked = untrack(() => state.settings.rulers !== false);
+													if (!(await save("rulers", el.checked))) el.checked = untrack(() => shownSettings().rulers !== false);
 												}}
 											/>
 											<span>Show column ruler</span>
@@ -1369,8 +1489,8 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 											type="number"
 											min="0"
 											max="60"
-											disabled={state.settings.rulers === false}
-											value={String(state.settings.rulerMargin ?? RULER_MARGIN)}
+											disabled={ids.disabled || shownSettings().rulers === false}
+											value={String(shownSettings().rulerMargin ?? RULER_MARGIN)}
 											onKeyDown={commitOnEnter}
 											onCommit={async (raw, el) => {
 												const next = clampNumericSetting(raw, 0, 60, RULER_MARGIN);
@@ -1383,13 +1503,14 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 								</SettingRow>
 								<SettingRow setting="csvTable">
 									{(ids) => {
-										const cfg = () => effectiveCsvTableConfig(state.settings.csvTable);
+										const cfg = () => effectiveCsvTableConfig(shownSettings().csvTable);
 										return (
 											<div class="settings-csv-control">
 												<label class="settings-check">
 													<input
 														id={ids.control}
 														aria-describedby={ids.hint}
+														disabled={ids.disabled}
 														type="checkbox"
 														checked={cfg().badgeFormatting}
 														onChange={async (e) => {
@@ -1401,9 +1522,10 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 													/>
 													<span>Format CSV status columns as colored badges</span>
 												</label>
-												<Show when={Boolean(state.settings.csvTable)}>
+												<Show when={Boolean(shownSettings().csvTable)}>
 													<button
 														type="button"
+														disabled={ids.disabled}
 														title="Restore default STARLIMS + Registry CSV column badge rules"
 														onClick={() => void save("csvTable", cloneCsvTableConfig(DEFAULT_CSV_TABLE_CONFIG))}
 													>
@@ -1426,13 +1548,12 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 											<input
 												id={ids.control}
 												aria-describedby={ids.hint}
+												disabled={ids.disabled}
 												type="checkbox"
-												checked={state.settings.livePreview !== false}
+												checked={shownSettings().livePreview !== false}
 												onChange={async (e) => {
 													const el = e.currentTarget;
-													const checked = el.checked;
-													if (await save("livePreview", checked)) syncLivePreviewMode(checked);
-													else el.checked = untrack(() => state.settings.livePreview !== false);
+													if (!(await save("livePreview", el.checked))) el.checked = untrack(() => shownSettings().livePreview !== false);
 												}}
 											/>
 											<span>Enable Obsidian-style Live Preview</span>
@@ -1445,12 +1566,13 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 											<input
 												id={ids.control}
 												aria-describedby={ids.hint}
+												disabled={ids.disabled}
 												type="checkbox"
-												checked={state.settings.markdownReadingHighlight !== false}
+												checked={shownSettings().markdownReadingHighlight !== false}
 												onChange={async (e) => {
 													const el = e.currentTarget;
 													if (!(await save("markdownReadingHighlight", el.checked))) {
-														el.checked = untrack(() => state.settings.markdownReadingHighlight !== false);
+														el.checked = untrack(() => shownSettings().markdownReadingHighlight !== false);
 													}
 												}}
 											/>
@@ -1463,9 +1585,10 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 										<DraftInput
 											id={ids.control}
 											aria-describedby={ids.hint}
+											disabled={ids.disabled}
 											type="text"
 											placeholder="docs/attachments"
-											value={state.settings.attachmentsFolder ?? ""}
+											value={shownSettings().attachmentsFolder ?? ""}
 											onKeyDown={commitOnEnter}
 											onCommit={(_raw, el) => saveRelFolder("attachmentsFolder", el)}
 										/>
@@ -1476,9 +1599,10 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 										<DraftInput
 											id={ids.control}
 											aria-describedby={ids.hint}
+											disabled={ids.disabled}
 											type="text"
 											placeholder="docs/templates"
-											value={state.settings.templatesFolder ?? ""}
+											value={shownSettings().templatesFolder ?? ""}
 											onKeyDown={commitOnEnter}
 											onCommit={(_raw, el) => saveRelFolder("templatesFolder", el)}
 										/>
@@ -1496,11 +1620,12 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 											<select
 												id={ids.control}
 												aria-describedby={ids.hint}
-												value={state.settings.stylePreset}
+												disabled={ids.disabled}
+												value={shownSettings().stylePreset}
 												onChange={async (e) => {
 													const el = e.currentTarget;
 													if (!(await save("stylePreset", el.value as "house" | "server"))) {
-														el.value = untrack(() => state.settings.stylePreset);
+														el.value = untrack(() => shownSettings().stylePreset);
 													}
 												}}
 											>
@@ -1568,6 +1693,8 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 								<StorageLimitsSection
 									scope={activeScope()}
 									layers={layers()}
+									limits={shownSettings().limits ?? DEFAULT_SETTINGS.limits}
+									readOnly={scopeReadOnly()}
 									showLimits={visibleSchemaKeys().has("limits")}
 									onSave={save}
 								/>
@@ -1588,7 +1715,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 									</button>
 								</div>
 
-								<Show when={activeScope() === "workspace"}>
+								<Show when={activeScope() !== "user"}>
 									<div class="settings-lock-banner" role="note">
 										<Icon name="lock" />
 										<span>Keyboard shortcuts are personal and always saved in <strong>User</strong> settings.</span>
@@ -1596,24 +1723,18 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 								</Show>
 
 								<div class="settings-kb-filters" role="group" aria-label="Filter shortcut context">
-									{(
-										[
-											["all", "All"],
-											["global", "Global"],
-											["editor", "Code Editor"],
-											["markdown", "Markdown"],
-											["modified", "Modified"],
-										] as const
-									).map(([id, text]) => (
-										<button
-											type="button"
-											class={["settings-kb-pill", { active: keyContextFilter() === id }]}
-											aria-pressed={keyContextFilter() === id ? "true" : "false"}
-											onClick={() => setKeyContextFilter(id)}
-										>
-											{text}
-										</button>
-									))}
+									<For each={shortcutContextPills()}>
+										{([id, text]) => (
+											<button
+												type="button"
+												class={["settings-kb-pill", { active: keyContextFilter() === id }]}
+												aria-pressed={keyContextFilter() === id ? "true" : "false"}
+												onClick={() => setKeyContextFilter(id)}
+											>
+												{text}
+											</button>
+										)}
+									</For>
 								</div>
 
 								<Show when={refused()}>
@@ -1661,7 +1782,6 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 								</div>
 							</section>
 						</Show>
-						</fieldset>
 
 						<Show when={!anySettingVisible()}>
 							<p class="settings-empty">

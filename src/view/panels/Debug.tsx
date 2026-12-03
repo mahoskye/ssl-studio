@@ -11,12 +11,14 @@ import {
 	type DebugVariable,
 } from "../../shared/debugProtocol";
 import { isDataSourceName } from "../../shared/lexicalTokens";
-import { baseName, relativeTo, resolvePath } from "../../shared/paths";
+import { baseName, resolvePath } from "../../shared/paths";
+import { splitAtLine } from "../../shared/sqlDataSource";
 import { backend } from "../backend";
 import { openSettings } from "../commands";
 import {
 	addWatch,
 	autoDebugBackend,
+	cachedDataSourceSqlStartLine,
 	clearAllBreakpoints,
 	clearSessionAuthSecret,
 	continueDebug,
@@ -54,7 +56,7 @@ import { flushActiveDebugMarks } from "../editor/debugMarks";
 import { monaco } from "../editor/monaco";
 import { Icon } from "../Icon";
 import { lspReadyEpoch, session } from "../lsp/session";
-import { activePath, canonical, documents, isInsideWorkspace, notify, openFile, state } from "../state";
+import { activePath, canonical, documents, isInsideWorkspace, notify, openFile, relativeInWorkspace, state } from "../state";
 import { symbols, symbolsReadyPath } from "./Objects";
 
 const PARAM_TYPES: readonly DebugParamType[] = ["string", "number", "boolean", "date", "null", "json"];
@@ -633,12 +635,34 @@ export function DebugPanel() {
 			if (isSql) {
 				const canonP = canonical(p);
 				const doc = isOpen ? documents.get(canonP) : undefined;
-				const text =
+				let text =
 					doc && !doc.binary && !doc.model.isDisposed()
 						? doc.model.getValue()
 						: closedSql && closedSql.path === canonP
 							? closedSql.text
 							: "";
+				const sqlLine =
+					doc && typeof doc.sqlBodyLine === "number"
+						? doc.sqlBodyLine
+						: cachedDataSourceSqlStartLine(p);
+				if (typeof sqlLine === "number" && sqlLine > 0) {
+					text = splitAtLine(text, sqlLine).body;
+				} else if (isDataSourceName(p) && /^\s*\/\*/.test(text) && !text.includes("*/")) {
+					// Skip leading SSL `;`-terminated header banner comments (`/* ...;`) when LSP sqlBodyLine is unavailable (offline/cold pinned .ds).
+					let idx = 0;
+					while (idx < text.length) {
+						while (idx < text.length && /\s/.test(text[idx]!)) idx++;
+						if (text[idx] === "/" && text[idx + 1] === "*") {
+							const semi = text.indexOf(";", idx + 2);
+							if (semi >= 0) {
+								idx = semi + 1;
+								continue;
+							}
+						}
+						break;
+					}
+					text = text.slice(idx);
+				}
 				discovered = extractSqlPlaceholders(text);
 			} else if (proc) {
 				discovered = procs.find((pr) => pr.name === proc)?.params ?? [];
@@ -710,15 +734,27 @@ export function DebugPanel() {
 		},
 	);
 
-	const updateParamById = (id: string, patch: Partial<DebugParamInput>) => {
-		const next = params().map((p) => {
-			if (p.id !== id) return p;
-			const updated = { ...p, ...patch };
-			if (patch.type === "null") updated.value = "";
-			else if (patch.type === "boolean" && !/^(?:true|false)$/i.test(updated.value.trim())) updated.value = "false";
-			return updated;
+	const readLatestParams = (): ParamRow[] => {
+		let latest: ParamRow[] = [];
+		setParams((prev) => {
+			latest = prev;
+			return prev;
 		});
-		setParams(next);
+		return latest;
+	};
+
+	const updateParamById = (id: string, patch: Partial<DebugParamInput>) => {
+		let next: ParamRow[] = [];
+		setParams((prev) => {
+			next = prev.map((p) => {
+				if (p.id !== id) return p;
+				const updated = { ...p, ...patch };
+				if (patch.type === "null") updated.value = "";
+				else if (patch.type === "boolean" && !/^(?:true|false)$/i.test(updated.value.trim())) updated.value = "false";
+				return updated;
+			});
+			return next;
+		});
 		const key = targetParamKey();
 		if (key) {
 			locallyEditedKeys.add(key);
@@ -727,8 +763,11 @@ export function DebugPanel() {
 	};
 
 	const removeParamById = (id: string) => {
-		const next = params().filter((p) => p.id !== id);
-		setParams(next);
+		let next: ParamRow[] = [];
+		setParams((prev) => {
+			next = prev.filter((p) => p.id !== id);
+			return next;
+		});
 		const key = targetParamKey();
 		if (key) {
 			locallyEditedKeys.add(key);
@@ -737,12 +776,14 @@ export function DebugPanel() {
 	};
 
 	const addParam = () => {
-		const cur = params();
-		const used = new Set(cur.map((p) => p.name.toLowerCase()));
-		let n = cur.length + 1;
-		while (used.has(`parg${n}`)) n++;
-		const next: ParamRow[] = [...cur, makeParamRow({ name: `pArg${n}`, type: "string", value: "" })];
-		setParams(next);
+		let next: ParamRow[] = [];
+		setParams((prev) => {
+			const used = new Set(prev.map((p) => p.name.toLowerCase()));
+			let n = prev.length + 1;
+			while (used.has(`parg${n}`)) n++;
+			next = [...prev, makeParamRow({ name: `pArg${n}`, type: "string", value: "" })];
+			return next;
+		});
 		const key = targetParamKey();
 		if (key) {
 			locallyEditedKeys.add(key);
@@ -814,7 +855,7 @@ export function DebugPanel() {
 			return;
 		}
 		const chosenBackend = backendKind();
-		const plainParams = params().map(stripParamRow);
+		const plainParams = readLatestParams().map(stripParamRow);
 		const key = targetParamKey();
 		const cur = snapshot(debug);
 		const proc = kind === "script" && cur.selectedProcedurePath === canonical(p) ? cur.selectedProcedure || undefined : undefined;
@@ -854,8 +895,10 @@ export function DebugPanel() {
 	const phase = () => debug.session.phase;
 	const isReplaying = () => phase() === "replaying";
 	const isPausedOrReplaying = () => phase() === "paused" || phase() === "replaying";
+	const canStepBack = () =>
+		isReplaying() || (phase() === "paused" && debug.session.backend === "dap-stdio" && Boolean(debug.session.capabilities?.supportsStepBack));
 
-	const relLabel = (p: string) => (root() ? relativeTo(root(), p) : baseName(p));
+	const relLabel = (p: string) => (state.workspace ? relativeInWorkspace(p) : baseName(p));
 
 	const backendLabel = (b: DebugBackendKind) =>
 		b === "starlims-http" ? "STARLIMS Dev Bridge" : b === "local-sql" ? "Local SQL Fixture" : "Offline DAP Adapter";
@@ -900,13 +943,13 @@ export function DebugPanel() {
 						<button type="button" class="debug-tb-btn" title="Step Out (Shift+F11)" aria-label="Step Out" onClick={() => void stepOutDebug()}>
 							<Icon name="debug-step-out" />
 						</button>
-						<Show when={isReplaying()}>
+						<Show when={canStepBack()}>
 							<button
 								type="button"
 								class="debug-tb-btn"
-								title="Step Back in Trace Replay"
+								title={isReplaying() ? "Step Back in Trace Replay" : "Step Back"}
 								aria-label="Step Back"
-								disabled={(debug.session.replayIndex ?? 0) <= 0}
+								disabled={isReplaying() && (debug.session.replayIndex ?? 0) <= 0}
 								onClick={() => void stepBackDebug()}
 							>
 								<Icon name="debug-step-back" />
@@ -1407,11 +1450,12 @@ export function DebugPanel() {
 												type="button"
 												class={["debug-stack-row", { active: isSelected() }]}
 												aria-current={isSelected() ? "true" : undefined}
+												title={fr.path ? `${relLabel(fr.path)}:${fr.line}` : `external:${fr.line}`}
 												onClick={() => void selectDebugFrame(fr.id)}
 											>
 												<span class="debug-stack-name">{fr.name}</span>
 												<span class="debug-stack-loc">
-													{fr.path ? baseName(fr.path) : "external"}:{fr.line}
+													{fr.path ? relLabel(fr.path) : "external"}:{fr.line}
 												</span>
 											</button>
 										);
@@ -1449,7 +1493,7 @@ export function DebugPanel() {
 										<div class="debug-bp-row">
 											<input
 												type="checkbox"
-												aria-label={`Enable breakpoint at ${baseName(bp().path)} line ${bp().line}`}
+												aria-label={`Enable breakpoint at ${relLabel(bp().path)} line ${bp().line}`}
 												checked={bp().enabled}
 												onChange={(e) => void setBreakpointEnabled(bp(), e.currentTarget.checked)}
 											/>
@@ -1458,14 +1502,14 @@ export function DebugPanel() {
 												class="debug-bp-jump"
 												title={
 													bp().condition
-														? `Condition: ${bp().condition}`
+														? `${relLabel(bp().path)}:${bp().line} — Condition: ${bp().condition}`
 														: bp().logMessage
-															? `Logpoint: ${bp().logMessage}`
+															? `${relLabel(bp().path)}:${bp().line} — Logpoint: ${bp().logMessage}`
 															: `${relLabel(bp().path)}:${bp().line}`
 												}
 												onClick={() => void openFile(bp().path, { reveal: { line: bp().line, column: 1 } })}
 											>
-												<span class="debug-bp-file">{baseName(bp().path)}</span>
+												<span class="debug-bp-file">{relLabel(bp().path)}</span>
 												<span class="debug-bp-line">:{bp().line}</span>
 												<Show when={bp().condition}>
 													<span class="debug-bp-tag" title={bp().condition}>if</span>
@@ -1477,8 +1521,8 @@ export function DebugPanel() {
 											<button
 												type="button"
 												class="debug-row-rm"
-												title={`Remove breakpoint at ${baseName(bp().path)} line ${bp().line}`}
-												aria-label={`Remove breakpoint at ${baseName(bp().path)} line ${bp().line}`}
+												title={`Remove breakpoint at ${relLabel(bp().path)} line ${bp().line}`}
+												aria-label={`Remove breakpoint at ${relLabel(bp().path)} line ${bp().line}`}
 												onClick={() => void removeBreakpoint(bp())}
 											>
 												<Icon name="close" />

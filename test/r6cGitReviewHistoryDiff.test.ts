@@ -404,7 +404,7 @@ describe("Round 6B frontend repair regression guards", () => {
 	test("state.ts, CenterTabStrip.tsx, and commands.ts hooks are wired cleanly", () => {
 		const stateSrc = readSrc("../src/view/state.ts");
 		expect(stateSrc).toContain("closeReview();");
-		expect(stateSrc).toContain("syncWorkspaceThreads(canonical(workspace.root));");
+		expect(stateSrc).toContain("syncWorkspaceThreads(canonical(nextKey), nextKey);");
 		expect(stateSrc).toContain("export function applyText(path: string, text: string): boolean");
 		expect(stateSrc).toContain("if (!doc || doc.model.isDisposed()) return false;");
 

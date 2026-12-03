@@ -258,6 +258,73 @@ export function isValidMcpHttpUrl(raw: string): boolean {
 	}
 }
 
+/**
+ * Splits a shell-style argument string (supporting `'...'`, `"..."`, and backslash escapes)
+ * into an argument array without corrupting paths or flags containing spaces.
+ */
+export function parseShellArgs(raw: string): string[] {
+	const args: string[] = [];
+	let cur = "";
+	let inToken = false;
+	let quote: "'" | '"' | null = null;
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i]!;
+		if (quote === null) {
+			if (/\s/.test(ch)) {
+				if (inToken) {
+					args.push(cur);
+					cur = "";
+					inToken = false;
+				}
+			} else if (ch === "'" || ch === '"') {
+				quote = ch;
+				inToken = true;
+			} else if (ch === "\\") {
+				inToken = true;
+				if (i + 1 < raw.length) {
+					cur += raw[++i]!;
+				} else {
+					cur += "\\";
+				}
+			} else {
+				inToken = true;
+				cur += ch;
+			}
+		} else if (quote === "'") {
+			if (ch === "'") {
+				quote = null;
+			} else {
+				cur += ch;
+			}
+		} else {
+			if (ch === '"') {
+				quote = null;
+			} else if (ch === "\\" && i + 1 < raw.length && (raw[i + 1] === '"' || raw[i + 1] === "\\")) {
+				cur += raw[++i]!;
+			} else {
+				cur += ch;
+			}
+		}
+	}
+	if (inToken) args.push(cur);
+	return args;
+}
+
+/**
+ * Formats an MCP argument array back into a shell-quoted input string that
+ * round-trips losslessly through `parseShellArgs()`.
+ */
+export function formatShellArgs(args: readonly string[] | undefined): string {
+	if (!args || args.length === 0) return "";
+	return args
+		.map((arg) => {
+			if (arg === "") return '""';
+			if (/[\s"'\\]/.test(arg)) return `"${arg.replace(/([\\"])/g, "\\$1")}"`;
+			return arg;
+		})
+		.join(" ");
+}
+
 /** Canonical serialization used to fingerprint a workspace MCP server for tamper-evident trust verification. */
 export function canonicalMcpSignature(workspaceRoot: string, server: McpServerConfig): string {
 	const envEntries = server.env

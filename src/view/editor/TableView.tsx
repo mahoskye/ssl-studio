@@ -154,7 +154,7 @@ import { chooseFromMenu, rowMenuOpen, type RowMenuEntry } from "../panels/RowMen
 import { FilterBox, filterToggle } from "../FilterBox";
 import { searchFor } from "../panels/Search";
 import { docs } from "../project";
-import { canonical, documents, folderForPath, holdsPendingEdit, isPathReadOnly, notify, openFile, revealSignal, saveSetting, state, takeReveal, type Reveal } from "../state";
+import { canonical, documents, folderForPath, holdsPendingEdit, isPathReadOnly, notify, openFile, readOnlyFolderForPath, revealSignal, saveSetting, state, takeReveal, type Reveal } from "../state";
 import { CsvCodeCheckDialog } from "./CsvCodeCheckDialog";
 import { CsvFormatDialog } from "./CsvFormatDialog";
 import { registerTableColumnJump, registerTableFind } from "./liveBridge";
@@ -603,7 +603,7 @@ export function TableView(props: { path: string; group?: number }) {
 	 */
 	const isReadOnly = () => isPathReadOnly(props.path);
 	const notifyReadOnly = () => {
-		const folder = folderForPath(props.path);
+		const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
 		notify(`“${folder?.name ?? baseName(props.path)}” is marked read-only. Unlock the folder to edit this table.`);
 	};
 	const keptEdits = (edits: readonly OffsetTextEdit[]): readonly OffsetTextEdit[] | null => {

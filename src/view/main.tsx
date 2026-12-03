@@ -78,9 +78,9 @@ async function start() {
 		setState((s) => {
 			s.workspace = workspace;
 		});
-		syncWorkspaceThreads(canonical(workspace.root));
 		const wsKey = workspaceKey(workspace) ?? workspace.root;
-		if (wsKey !== workspace.root) syncDebugWorkspace(canonical(wsKey), workspace.root);
+		syncWorkspaceThreads(canonical(wsKey), wsKey);
+		if (wsKey !== workspace.root) syncDebugWorkspace(canonical(wsKey), workspace.root, false, wsKey);
 		else syncDebugWorkspace(canonical(workspace.root), workspace.root);
 		loadRecentFilesForWorkspace(wsKey);
 		const lsp = await backend.lspState();

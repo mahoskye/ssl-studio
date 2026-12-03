@@ -34,7 +34,7 @@ import { canGo } from "./navigation";
 import { isPlanPath } from "./plan/model";
 import { docs, isMarkdown, isTable } from "./project";
 import { pickActiveTicket } from "./projectDocs";
-import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, markdownMode, notify, openFile, openFolder, openWorkspaceFile, planMode, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode } from "./state";
+import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, isInsideWorkspace, markdownMode, notify, openFile, openFolder, openWorkspaceFile, planMode, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode } from "./state";
 
 /** A file is in front, not the call graph or a review of changes. */
 const inFront = () => state.centerView === "editors" && !review();
@@ -306,7 +306,8 @@ function debugCommandWhy(commandId: string, now: Has): string {
 		case "debug-run": {
 			if (!now.folder) return "";
 			if (isDebugLaunchPending()) return "Launch already in progress";
-			const candidate = snap.pinnedTarget || activePath();
+			const pinned = snap.pinnedTarget && isInsideWorkspace(snap.pinnedTarget) ? snap.pinnedTarget : null;
+			const candidate = pinned || activePath();
 			if (!candidate || !isRunnablePath(candidate) || !isDebuggableFile(candidate) || documents.get(canonical(candidate))?.binary) {
 				return "Open or pin an SSL script, Data Source (.ds), or SQL file first";
 			}
@@ -321,8 +322,13 @@ function debugCommandWhy(commandId: string, now: Has): string {
 			return now.folder && sess.phase !== "paused" && sess.phase !== "replaying" ? "Pause or replay a debug session first" : "";
 		case "debug-step-back":
 			if (!now.folder) return "";
-			if (sess.phase !== "replaying") return "Available in Trace Replay mode";
-			return (sess.replayIndex ?? 0) <= 0 ? "Already at the first trace step" : "";
+			if (sess.phase === "replaying") {
+				return (sess.replayIndex ?? 0) <= 0 ? "Already at the first trace step" : "";
+			}
+			if (sess.phase === "paused" && sess.backend === "dap-stdio" && sess.capabilities?.supportsStepBack) {
+				return "";
+			}
+			return "Available in Trace Replay or DAP adapters supporting Step Back";
 		case "debug-pause":
 			return now.folder && (sess.phase !== "running" || sess.backend !== "dap-stdio") ? "Available while a live DAP session is running" : "";
 		case "debug-clear-breakpoints":

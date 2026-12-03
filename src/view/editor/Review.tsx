@@ -357,12 +357,16 @@ export function ReviewView() {
 	const isCodeDiff = () => diffLayout() === "split" || diffLayout() === "inline";
 	const renderedDiff = createMemo(() => (isMdReview && diffLayout() === "rendered" ? buildRenderedMarkdownDiff(r.original, liveProposed()) : null));
 	const csvDiff = createMemo(() => (isCsvReview && diffLayout() === "table" ? diffCsvTables(r.original, liveProposed()) : null));
-	const targetFullPath = r.path && state.workspace
-		? canonical(isInsideWorkspace(r.path) ? r.path : joinPath(state.workspace.root, ...r.path.split(/[\\/]/)))
-		: r.path;
-	const targetIsReadOnly = Boolean(!r.compare && targetFullPath && isPathReadOnly(targetFullPath));
-	const isReadOnly = Boolean(r.compare || r.readOnly || r.acceptSide === "original" || targetIsReadOnly);
-	const blockedReason = r.blocked ?? (targetIsReadOnly ? "This file is in a read-only workspace folder. Unlock the folder to apply changes." : undefined);
+	const targetFullPath = createMemo(() =>
+		r.path && state.workspace
+			? canonical(isInsideWorkspace(r.path) ? r.path : joinPath(state.workspace.root, ...r.path.split(/[\\/]/)))
+			: r.path,
+	);
+	const targetIsReadOnly = createMemo(() => Boolean(!r.compare && targetFullPath() && isPathReadOnly(targetFullPath())));
+	const isReadOnly = createMemo(() => Boolean(r.compare || r.readOnly || r.acceptSide === "original" || targetIsReadOnly()));
+	const blockedReason = createMemo(
+		() => r.blocked ?? (targetIsReadOnly() ? "This file is in a read-only workspace folder. Unlock the folder to apply changes." : undefined),
+	);
 	const leftLabel = r.compare?.left ?? r.sides?.left ?? "Now";
 	const rightLabel = r.compare?.right ?? r.sides?.right ?? "Proposed";
 	const label = r.acceptLabel ?? "Accept";
@@ -435,7 +439,7 @@ export function ReviewView() {
 			renderSideBySide: diffLayout() !== "inline",
 			useInlineViewWhenSpaceIsLimited: false,
 			originalEditable: false,
-			readOnly: isReadOnly,
+			readOnly: isReadOnly(),
 			fontSize: state.settings.fontSize,
 			...(codeFont ? { fontFamily: codeFont } : {}),
 			fixedOverflowWidgets: true,
@@ -470,17 +474,19 @@ export function ReviewView() {
 			proposed.dispose();
 		};
 	});
-	// Both sides follow the Font size, Code font, and explicit Side-by-Side / Inline layout choice.
+	// Both sides follow the Font size, Code font, read-only state, and explicit Side-by-Side / Inline layout choice.
 	createEffect(
 		() => ({
 			fontSize: state.settings.fontSize,
 			fontFamily: state.settings.codeFont?.trim() ? resolveFontStack(state.settings.codeFont, DEFAULT_CODE_FONT) : undefined,
 			sideBySide: diffLayout() !== "inline",
 			codeDiff: isCodeDiff(),
+			readOnly: isReadOnly(),
 		}),
-		({ fontSize, fontFamily, sideBySide, codeDiff }) => {
+		({ fontSize, fontFamily, sideBySide, codeDiff, readOnly }) => {
 			editor?.updateOptions({
 				fontSize,
+				readOnly,
 				renderSideBySide: sideBySide,
 				useInlineViewWhenSpaceIsLimited: false,
 				...(fontFamily ? { fontFamily } : {}),
@@ -490,12 +496,12 @@ export function ReviewView() {
 	);
 
 	// Undoing every edit counts as not edited: the version id goes back with the text.
-	const edited = () => !isReadOnly && Boolean(proposedModel && !proposedModel.isDisposed() && proposedModel.getAlternativeVersionId() !== untouched);
+	const edited = () => !isReadOnly() && Boolean(proposedModel && !proposedModel.isDisposed() && proposedModel.getAlternativeVersionId() !== untouched);
 	let isBusy = false;
 	let isRejecting = false;
 	const accept = async () => {
 		if (isBusy || isRejecting || busy() || rejecting() || r.blocked || !proposedModel) return;
-		if (blockedReason) return;
+		if (blockedReason()) return;
 		isBusy = true;
 		setBusy(true);
 		setError("");
@@ -589,7 +595,7 @@ export function ReviewView() {
 								</button>
 							}
 						>
-							<button class="primary" disabled={Boolean(blockedReason) || busy() || rejecting()} title={blockedReason ?? (busy() ? "Accepting…" : effect)} onClick={() => void accept()}>
+							<button class="primary" disabled={Boolean(blockedReason()) || busy() || rejecting()} title={blockedReason() ?? (busy() ? "Accepting…" : effect)} onClick={() => void accept()}>
 								{label}
 							</button>
 							<button disabled={busy() || rejecting()} title={busy() ? "Wait for the accept to finish." : `${rejectLabel}: close this review and change nothing (Esc)`} onClick={() => void reject()}>
@@ -603,10 +609,10 @@ export function ReviewView() {
 						Not accepted: {error().replace(/\.$/, "")}. Nothing was lost: the proposed text is still here. Try again, or reject.
 					</p>
 				</Show>
-				<Show when={r.checks?.length || r.note || blockedReason}>
+				<Show when={r.checks?.length || r.note || blockedReason()}>
 					<div class="review-info">
-						<Show when={blockedReason}>
-							<p class="review-blocked">{blockedReason}</p>
+						<Show when={blockedReason()}>
+							<p class="review-blocked">{blockedReason()}</p>
 						</Show>
 						<Show when={r.checks?.length}>
 							<ul class="checks">
@@ -635,7 +641,7 @@ export function ReviewView() {
 						<span>{leftLabel}</span>
 						<span>
 							{rightLabel}{" "}
-							<Show when={!isReadOnly && diffLayout() === "split"}>
+							<Show when={!isReadOnly() && diffLayout() === "split"}>
 								<span class="hint">you can edit this side</span>
 							</Show>
 							<span class="diff-size">{size()}</span>
@@ -648,7 +654,7 @@ export function ReviewView() {
 							{leftLabel}
 							<Icon name="arrow-right" class="diff-inline-sep" />
 							{rightLabel}
-							<Show when={!isReadOnly}>
+							<Show when={!isReadOnly()}>
 								<span class="hint">you can edit the proposed lines</span>
 							</Show>
 						</span>

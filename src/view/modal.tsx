@@ -45,6 +45,9 @@ function keepInside(e: KeyboardEvent, dialog: HTMLElement) {
 	}
 }
 
+/** Keys yielded to an open RowMenu above a modal (including ArrowLeft/ArrowRight for submenu navigation). */
+export const ROW_MENU_MODAL_KEYS: readonly string[] = ["Escape", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Enter", "Tab"];
+
 // One listener for all modals, ahead of the keymap's (commands.ts) and of
 // anything in the page: the modal on top sees the key first.
 if (typeof window !== "undefined") {
@@ -57,7 +60,7 @@ if (typeof window !== "undefined") {
 			// A menu opened over the dialog (a right-click in one of its boxes) has the keys while it is open: Escape shuts
 			// the menu, not the dialog under it.
 			// Only the keys the menu uses. Tab is one of them: it shuts the menu and moves nothing, in a dialog as elsewhere.
-			if (rowMenuOpen() && ((e.target instanceof Element && e.target.closest(".row-menu")) || ["Escape", "ArrowDown", "ArrowUp", "Enter", "Tab"].includes(e.key))) return;
+			if (rowMenuOpen() && ((e.target instanceof Element && e.target.closest(".row-menu")) || ROW_MENU_MODAL_KEYS.includes(e.key))) return;
 			if (top.key(e)) return;
 			if (e.key === "Escape") {
 				e.preventDefault();

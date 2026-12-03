@@ -278,13 +278,39 @@ export function isInsideAnyRoot(folders: readonly WorkspaceFolder[], targetPath:
 }
 
 /**
- * True when `targetPath` falls inside a read-only workspace folder.
- * Uses longest-prefix ownership first, and fails closed if any read-only folder directly encloses `targetPath`
- * without a more specific writable child overriding it.
+ * Finds the enclosing read-only workspace folder governing `targetPath` (ADR 0056).
+ * Fails closed across all descendants: returns the outermost (shortest-prefix) enclosing
+ * read-only folder so unlock flows always target an active enclosing lock cleanly.
+ */
+export function readOnlyFolderForPath(folders: readonly WorkspaceFolder[], targetPath: string | null | undefined): WorkspaceFolder | null {
+	if (!targetPath || !folders.length) return null;
+	let best: WorkspaceFolder | null = null;
+	let bestLen = Infinity;
+	for (const folder of folders) {
+		if (!folder.readOnly || !isInside(folder.path, targetPath)) continue;
+		const len = normKey(folder.path).length;
+		if (len < bestLen) {
+			best = folder;
+			bestLen = len;
+		}
+	}
+	return best;
+}
+
+/**
+ * True when `targetPath` falls inside ANY read-only workspace folder (ADR 0056).
+ * Fails closed across all descendants: if an enclosing parent root is read-only,
+ * nested child roots cannot carve out writability beneath it.
  */
 export function isPathInReadOnlyFolder(folders: readonly WorkspaceFolder[], targetPath: string | null | undefined): boolean {
-	const owner = folderForPath(folders, targetPath);
-	return Boolean(owner?.readOnly);
+	return readOnlyFolderForPath(folders, targetPath) !== null;
+}
+
+/** True when two workspace IDs/paths refer to the same workspace across slash and Windows drive-letter casing. */
+export function sameWorkspaceId(a: string | null | undefined, b: string | null | undefined): boolean {
+	if (!a || !b) return false;
+	if (a === b) return true;
+	return normKey(a) === normKey(b);
 }
 
 /**

@@ -12,6 +12,7 @@ import {
 	toggleInlineWrap,
 } from "../../shared/markdownEdit";
 import { listEnter } from "../../shared/markdownText";
+import { canonical, isPathReadOnly, notify } from "../state";
 import { monaco } from "./monaco";
 
 /** Enter, when it is typing a line's end: not while a list of suggestions, a snippet or a rename has the key. */
@@ -48,6 +49,10 @@ function applyOffsetEdit(
 export function runMonacoMarkdownAction(editor: monaco.editor.IStandaloneCodeEditor, id: string): boolean {
 	const model = editor.getModel();
 	if (!model || model.getLanguageId() !== "markdown") return false;
+	if (model.uri.scheme === "file" && isPathReadOnly(canonical(model.uri.fsPath))) {
+		notify("Cannot edit a file inside a read-only workspace folder.", "error");
+		return false;
+	}
 	switch (id) {
 		case "md-bold":
 			applyOffsetEdit(editor, "md-bold", (t, a, b) => toggleInlineWrap(t, a, b, "**"));

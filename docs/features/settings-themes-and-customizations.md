@@ -1,0 +1,227 @@
+# Feature: Settings, Themes & Customizations
+
+- **Status:** `Active`
+- **Area:** `src/bun/settings.ts`, `src/bun/customizations.ts`, `src/shared/{settingsSchema,styleProfile,houseStyle,oklchTheme,contrast,fonts,agentCustomizations,editorKeymap}.ts`, `src/view/{Settings,StyleProfile,uiScale}.*`, `src/view/settings/*`, `src/view/themes/*`
+- **Last Verified:** `2026-12-01`
+- **Related Docs:** [ADR 0006](../adr/0006-a-project-has-settings-a-readme-and-an-agents-file.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0039](../adr/0039-the-code-editors-keys-can-be-changed-in-settings.md), [ADR 0041](../adr/0041-the-live-editors-keys-and-markdowns-follow-settings.md), [ADR 0053](../adr/0053-settings-editor-and-agent-customizations.md), [ADR 0054](../adr/0054-formatting-and-indentation-are-opt-in.md), [UI-DESIGN.md](../UI-DESIGN.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Debugger & Data Source Runner](debugger-and-datasource-runner.md), [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0003](../adr/0003-the-language-server-owns-ssl.md), [ADR 0004](../adr/0004-opencode-through-its-service-api.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0023](../adr/0023-the-windows-graphics-and-menus-are-its-own.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0036](../adr/0036-indentation-while-typing-is-asked-of-the-formatter.md), [ADR 0050](../adr/0050-a-filter-is-out-of-sight-until-it-is-asked-for.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0055](../adr/0055-pluggable-debugger-and-data-source-runner.md), [ADR 0056](../adr/0056-multi-root-workspaces.md)
+
+---
+
+## 1. Purpose & Scope
+
+**Problem solved:** STARLIMS developers need layered, hand-editable preferences (User, `project.toml`, Workspace, and per-Folder), a calm WCAG AA color and typography system across 27 built-in themes plus VS Code JSON theme imports, a dedicated SSL language-server Style Profile dialog, rebindable Global/Code-Editor/Markdown shortcuts, and a file-first Agent Customizations hub (Instructions, Skills, Custom Agents, Prompt Files, and trust-gated MCP Servers) that prevents untrusted repositories from silently executing binaries, overriding remote servers, or incurring paid model charges.
+
+**Non-goals (explicitly out of scope):**
+- Implementing SSL formatting or linting rules inside SSL Studio; `StyleProfile` and `HOUSE_STYLE` only choose options owned by `starlims-lsp` (ADR 0003).
+- Writing back to `.ssl-studio/project.toml`; the IDE reads `project.toml` as a settings layer but never rewrites it (ADR 0006).
+- Storing credentials, API tokens, or the opencode service password inside `settings.json`, SQLite, or `localStorage`.
+- Owning Debugger backend semantics (`DebugSettingsSection.tsx` is cross-linked to [Debugger & Data Source Runner](debugger-and-datasource-runner.md)) or multi-root workspace Folder management mechanics (cross-linked to [Multi-Root Workspaces](multi-root-workspaces.md)).
+- Auto-trusting workspace MCP servers or executing autonomous agent skill discovery on local models (ADR 0053).
+
+---
+
+## 2. Current Behavior
+
+Observable, testable requirements backed by ADRs `0006`, `0027`, `0039`, `0041`, `0053`, `0054`, [UI-DESIGN.md](../UI-DESIGN.md), and confirmed user decisions (Q1–Q7).
+
+| ID | Behavior | Trigger | Expected outcome |
+| --- | --- | --- | --- |
+| `REQ-01` | Layered settings | Load / save setting | Merges `DEFAULT < User < project.toml < Workspace < Folder`; User `agentModel` wins over project. |
+| `REQ-02` | Settings surface | `Ctrl+,` / menu | Opens center tab (`CenterTabStrip`) with workspace open; falls back to `<Modal>` on Welcome. |
+| `REQ-03` | Scope tabs & notes | Switch scope tab | Shows `User`, `Workspace`, and multi-root `Folder` tabs with modified counts and override pills. |
+| `REQ-04` | Search & filters | Type or funnel menu | Filters settings by text plus `@modified`, `@user`, `@workspace`, `@folder`, `@security` chips. |
+| `REQ-05` | Per-setting reset | Click row Reset | Shows accent left gutter on modified rows; Reset clears active scope via `null` patch. |
+| `REQ-06` | Settings (JSON) | Toggle `JSON` btn | Edits raw `settings.json` with live line/col errors, Format, Revert, Open File, and `Ctrl+S`. |
+| `REQ-07` | OKLCH 5x5 themes | Pick Tone/Material | Generates 25 WCAG AA palettes (`5 Tones x 5 Materials`) plus `System` OS dark/light sync. |
+| `REQ-08` | Classic & import | Select / `Import…` | Supports `Studio Dark`/`Light` and desktop `.json`/`.jsonc` import applied to User scope. |
+| `REQ-09` | Fonts & UI scale | Font / scale ctrl | Applies sanitized `--ui-font`, `--code-font`, `--read-font`, `--ui-scale`, and `--code-size`. |
+| `REQ-10` | Editor & MD prefs | Toggle / edit field | Applies opt-in `formatOnSave`/`indentOnType`, SQL dialect, rulers, CSV badges, MD Live & folders. |
+| `REQ-11` | Style Profile | `Style Profile…` | Edits `stylePreset`, `ssl.*` per User/Workspace/Folder (multi-root), and live LSP preview. |
+| `REQ-12` | Agent settings UI | Agent & AI section | Edits User-only `agentModel` (paid confirm), `agentOwnModels`, `agentServerUrl`, server JSON. |
+| `REQ-13` | History & limits | Storage section | Shows SQLite history stats, Primary-RO-gated `Clear Unpinned…`, and scoped house-style `limits`. |
+| `REQ-14` | Unified shortcuts | Keyboard section | Lists Global, Code Editor (`Ctrl+K` chords, hidden if unreadable), and Markdown shortcuts. |
+| `REQ-15` | Live editor keys | Rebind editor key | Syncs 1-press Code Editor bindings to Live editor; resolves Markdown > Editor > Shell order. |
+| `REQ-16` | Customizations hub | Open Customizations | Opens center tab (or Welcome modal) for Instructions, Skills, Custom Agents, Prompts, and MCP. |
+| `REQ-17` | Customization CRUD | New / Edit / Delete | Creates templated `.md` files, edits inline or opens in editor, confirms file/skill deletion. |
+| `REQ-18` | MCP server CRUD | Add/Edit/Toggle/Del | Manages `stdio`/`http`/`sse` in `mcp.json`/`.mcp.json`; edit keeps `env`/`headers` & quoted args. |
+| `REQ-19` | MCP trust gate | Save/Trust WS MCP | Workspace MCP starts untrusted; trust binds SHA-256 fingerprint and auto-revokes on any change. |
+| `REQ-20` | Opencode MCP sync | Save/Delete/Trust | Injects only `trusted && !disabled && allowTools` MCP servers into private opencode config. |
+
+**Behavioral details:**
+- For `REQ-01`, `SettingsStore.load()` layers `DEFAULT_SETTINGS < User (~/.config/ssl-studio/settings.json) < Primary project.toml < Workspace (.ssl-workspace or Primary .ssl-studio/settings.json) < Folder (.ssl-studio/settings.json)` and merges `HOUSE_STYLE` beneath `ssl` unless `stylePreset === "server"`. The sole reverse-precedence rule is `agentModel`: a built-in local model from `project.toml` (`isLocalModelRef(chosen.agentModel)` restricted strictly to `ollama`, `lmstudio`, `llama.cpp`, `llamacpp`, `local`) applies only when User `agentModel` is empty; `agentOwnModels` and non-local/workspace `agentModel` values are never honored from repository files. Multi-root Folder routing and read-only layout fallback follow [Multi-Root Workspaces](multi-root-workspaces.md).
+- For `REQ-02`, `openSettings(arg)` supports special routes: `"__json__"` opens JSON mode, `"keyboard"` focuses Keyboard Shortcuts, `"debug"` focuses Debugger & Runner, and any other string pre-fills the search box. Under `Split Warm` (`oklch:split:*`), Settings and Customizations remain dark-chrome (consistent with modals, panels, and IDE chrome).
+- For `REQ-03` and `REQ-05`, `isSettingDefinedInScope("theme", layers, scope)` treats any explicitly defined `theme` or `themeMaterial` in `workspace` or `folder` scope (including overriding a User theme back to `"system"`) as modified so the modified left gutter, Reset button, `"Overrides User setting"` badge, tab counts, and `@modified`/`@workspace`/`@folder` filters stay accurate. `AgentSettingsSection` locks in both `Workspace` and `Folder` scopes (`props.scope !== "user"`), and Keyboard Shortcuts displays its User-scope note in both non-User scopes.
+- For `REQ-06`, saving `Settings (JSON)` triggers `syncLivePreviewMode()` when `livePreview` changed, and in `user` scope triggers `restartLsp()` when `lspPath` changed (otherwise `refreshInfo()`), resets the Agent chat session if `agentModel` changed, and clears in-memory debug auth secrets if `debugServerUrl` or `debugServerAuthMode` changed. Writing `Settings (JSON)` reformats JSON with 2-space indentation, drops `null`/`undefined` and prototype-polluting keys, and reports stripped `USER_ONLY_SETTINGS` keys in a toast.
+- For `REQ-07` and `REQ-08`, `applyTheme()` writes all 44 CSS custom properties, sets `data-theme`, `data-editor-theme`, and `colorScheme`, updates Monaco theme `"studio"`, mirrors `.mtk*` rules into `#studio-code-tokens` for CodeMirror code blocks, overwrites `menu.*` tokens with chrome colors, and shapes Monaco's Shadow DOM menus (`MENU_SHAPE`). Clicking `Import…` in Settings copies the chosen file to `~/.config/ssl-studio/themes/<id>.json` and applies `"theme": "custom:<id>"` to `User` scope so workspace/folder settings never reference machine-local theme files.
+- For `REQ-09` and `REQ-10`, `fontSize` clamps consistently to `8..40px` across backend `SETTING_RULES`, `Settings.tsx`, and `App.tsx`. `csvTable`'s inline `Reset rules` button writes `cloneCsvTableConfig(DEFAULT_CSV_TABLE_CONFIG)` into the active scope while the row's Reset icon clears `csvTable` with `null`.
+- For `REQ-11`, `StyleProfile` exposes `For me (every project)` (`user`), `For this project` (`workspace`), and in multi-root workspaces a `For a folder` (`folder`) scope with folder selector, loading/saving per-folder `ssl` & `stylePreset` while enforcing `scopeLocked()` on read-only Workspace or Folder scopes. `Clear overrides` writes `{ ssl: {} }`, `(project: …)` / `(folder: …)` annotations show higher-layer overrides, `Rules` lists `ssl.diagnostics.rules` + live LSP codes, and the `LateSamples` LSP preview debounces `150ms`.
+- For `REQ-13`, `StorageLimitsSection` reads effective `limits` from the active scope view (`shownSettings()`), displays `settingScopeNote("limits", ...)`, reverts empty or invalid/`badInput` inputs back to the current/inherited value (requiring explicit `0` to disable an advisory limit), and disables `Clear Unpinned…` specifically when `isPrimaryReadOnly()` is true (independent of which Settings scope tab is active).
+- For `REQ-14`, `Keyboard Shortcuts` is hidden under `All Settings` unless explicitly selected in the TOC or matched by a non-empty search query, and Code Editor rows are hidden when `baseEditorKeys()` is `null` (ADR 0039).
+- For `REQ-16` and `REQ-17`, `CustomizationsStore.list()` discovers `.agents/{skills,agents,prompts,rules}`, `.github/{copilot-instructions.md,skills,agents,prompts,instructions}`, `AGENTS.md`, `docs/knowledge/prompts`, `~/.config/ssl-studio/{skills,agents,prompts,rules}`, and `~/.agents/{skills,agents,prompts,rules}` (skipping `README.md`/`index.md` and files `> 512 KB`). The UI hides Delete on `AGENTS.md`, `copilot-instructions.md`, and `docs/knowledge/prompts/*` (`source === "knowledge"`).
+- For `REQ-18` and `REQ-20`, workspace MCP discovery deduplicates by ID with `.ssl-studio/mcp.json` winning over `.mcp.json`, while edits/deletes of existing `.mcp.json` entries update `.mcp.json` in place. Editing an MCP server in `CustomizationsView` preserves its existing `env` and `headers` untouched and parses/formats shell-quoted `args` so arguments containing spaces round-trip cleanly. When merging into `OPENCODE_CONFIG_CONTENT`, User MCP servers take precedence over Workspace servers sharing an ID.
+
+---
+
+## 3. Contracts, Settings & Knobs
+
+Feature-owned knobs (`KNOB-*`) and contracts (`CTR-*`). Debugger settings (`debugDefaultBackend`, `debugServerUrl`, `debugServerAuthMode`, `debugAdapterCommand`, `debugAdapterArgs`) are owned by [Debugger & Data Source Runner](debugger-and-datasource-runner.md), and multi-root folder flags/order are owned by [Multi-Root Workspaces](multi-root-workspaces.md).
+
+| ID | Knob / Contract | Values / Default | Rules & bounds |
+| --- | --- | --- | --- |
+| `KNOB-01` | `theme` & material | `system` + `walnut` | `system`, `oklch:<tone>:<mat>` (5x5), `dark`, `light`, `custom:<id>` (imports save User). |
+| `KNOB-02` | `uiScale`/`fontSize` | `1` / `13` (def) | `uiScale` `0.8..1.6` step `0.1`; `fontSize` `8..40px` across backend, Settings UI, and App. |
+| `KNOB-03` | Font stack slots | `""` (system def) | `uiFont`, `codeFont`, `readFont`; curated presets or custom local family; sanitized. |
+| `KNOB-04` | `menuBar` | `true` (def), bool | Shows/hides top menu bar across window; scope any. |
+| `KNOB-05` | Opt-in formatting | `false`, `tsql` def | `formatOnSave` (`false`), `indentOnType` (`false`, ADR 0054), `sqlDialect` (`tsql`/`plsql`). |
+| `KNOB-06` | Editor display | See defaults | `minimap` (`true`), `wordWrap` (`false`), `inlayHints` (`true`), `ctrlClickAddsCursor` (`true`). |
+| `KNOB-07` | Rulers & CSV | `true`, `10`, badges | `rulers` (`true`), `rulerMargin` (`0..60`, def `10`), `csvTable` (`badgeFormatting` + rules). |
+| `KNOB-08` | Markdown & Docs | `true`, `""` (def) | `livePreview` (`true`), `markdownReadingHighlight` (`true`), relative attach/template dirs. |
+| `KNOB-09` | SSL & Style | `house`, `{}`, `""` | `stylePreset` (`house`/`server`), `ssl` (User/WS/Folder), User-only `lspPath` (restarts LSP). |
+| `KNOB-10` | Agent AI knobs | `""`, `[]` (def) | User-only `agentModel`, `agentOwnModels`, `agentServerUrl`, `agentServerConfig`. |
+| `KNOB-11` | House limits | `51200/400/3` (def) | `limits.{bytes,codeLines,historyEntries}` (`>= 0`; explicit `0` = off; empty reverts). |
+| `KNOB-12` | Keybinding maps | `{}` (User-only) | `keys`, `editorKeys` (1/2-press `Ctrl+K`), `markdownKeys` (1-press); `""` unbinds. |
+| `KNOB-13` | Settings filters | `all`, `""`, UI | `@modified`/`@user`/`@workspace`/`@folder`/`@security`, TOC category, JSON toggle, kb ctx. |
+| `KNOB-14` | Customizations UI | `skills`, `all`, `""` | 5 section tabs, scope filter (`all`/`workspace`/`user`), search query, inline drawer. |
+| `KNOB-15` | MCP server knobs | `stdio`, untrusted | `transport` (`stdio`/`http`/`sse`), cmd/quoted args/env or url/headers, `disabled`/`allowTools`. |
+| `CTR-01` | `USER_ONLY` list | 13 security keys | `USER_ONLY_SETTINGS` equals `USER_ONLY_SETTING_KEYS`; stripped on non-User load/save/write. |
+| `CTR-02` | Schema type rules | `SETTING_RULES` | `checked()` drops wrong types & clamps numbers; unknown/raw values stay intact on `save()`. |
+| `CTR-03` | Atomic & perms | `atomicWrite()` | Temp + `O_NOFOLLOW` + rename; follows safe symlinks; respects OS RO; `0o600` private files. |
+| `CTR-04` | Settings RPC API | `BackendApi` | `settings`, `saveSettings`, `settingsFile`, `saveSettingsFile`, `themes`, `importTheme`. |
+| `CTR-05` | Customizations RPC | `BackendApi` | `customizations`, `customization{Read,Save,Create,Delete}`, `mcp{Save,Delete,SetTrust}`. |
+| `CTR-06` | Path confinement | Allowed roots only | Lexical + realpath check inside allowed customization dirs; `.md` only; `<= 512 KB`; safe slug. |
+| `CTR-07` | MCP fingerprint | SHA-256 v2 JSON | Binds `(root, id, transport, command, args, env, url, headers, allowTools)` in `0o600` trust map. |
+| `CTR-08` | 27-theme WCAG AA | 25 OKLCH + 2 Classic | Emits 44 CSS vars; `>= 4.5:1` text, `>= 3.0:1` edges; Split Warm keeps Settings dark-chrome. |
+| `CTR-09` | Theme/font safety | Sanitized inputs | Strips untrusted `studio`/polarity, filters bad hex/tokens; `resolveFontStack` blocks CSS inject. |
+| `CTR-10` | Keymap contract | `editorKeymap.ts` | `EDITOR_COMMANDS`/`MARKDOWN_COMMANDS` align with menus; rejects bare & OS-editing shortcuts. |
+| `CTR-11` | A11y & narrow UI | WCAG & `<= 620px` | Keyboard-operable tabs/filters/capture, `:focus-visible`, Codicons, `@container` collapse. |
+| `CTR-12` | Secret boundary | Private `0o600` | User `mcp.json`/`mcp-trust.json` `0o600`; remote `agentServerUrl` needs `https:` + password. |
+
+**Cross-cutting links:**
+- Multi-root 3-tier settings (`Folder` scope, `@folder`, untitled Primary sharing, local layout fallback): [Multi-Root Workspaces](multi-root-workspaces.md)
+- Debugger settings controls (`DebugSettingsSection.tsx`, `debug*` keys, session auth secret clearing): [Debugger & Data Source Runner](debugger-and-datasource-runner.md)
+- Shared IPC protocol & `Settings` / `DEFAULT_SETTINGS` / `BackendApi` types: `src/shared/protocol.ts`
+- OKLCH tone/material curves, Folio Bento chrome, and typography policy: [UI-DESIGN.md](../UI-DESIGN.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md)
+- SQLite local history retention, compaction, and plain-file dotfile rules: [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), `.agents/skills/ssl-studio-storage/SKILL.md`
+- UI precedents, Solid 2.0.3 idioms, Codicons, and 27-theme WCAG AA standard: [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), `.agents/skills/ssl-studio-ui-standards/SKILL.md`
+
+---
+
+## 4. States & Failure Modes
+
+Lifecycle states (`STATE-*`) and validation/error recovery modes (`ERR-*`).
+
+| ID | State / Trigger | Expected | Recovery |
+| --- | --- | --- | --- |
+| `STATE-01` | No workspace open | `<Modal>` fallback | Workspace/Folder tabs disabled; User settings & customizations remain editable. |
+| `STATE-02` | Workspace open | `CenterTabStrip` | Settings (`Ctrl+,`) & Customizations open as center tabs; `openSettings` routes work. |
+| `STATE-03` | Concurrent saves | Serialized writes | Backend `Serial` orders writes; `saveSetting` syncs `WORKED_OUT_HERE` & drops stale replies. |
+| `STATE-04` | OS theme changes | Live media sync | Under `theme: "system"`, `prefers-color-scheme` changes update OKLCH tone immediately. |
+| `STATE-05` | Read-only scope | Locked w/ escapes | Locks scope writes while keeping `Edit in User`, `Switch to User`, nav links & Shortcuts active. |
+| `STATE-06` | External change | Reload & sync | `project.toml`, `StyleProfile`, commands & workspace switches refresh layers & close stale forms. |
+| `STATE-07` | StyleProfile view | Live LSP sample | Debounces `150ms` and colorizes formatted sample; shows hint when LSP/folder unavailable. |
+| `STATE-08` | Shortcut capture | Keydown listener | Captures 1-press or `Ctrl+K` chord; `Esc`/click cancels; conflicts confirm via `choose()`. |
+| `STATE-09` | MCP trust flow | Untrusted -> Trust | New/edited WS MCP disables `allowTools` until trusted; any edit revokes trust automatically. |
+| `ERR-01` | Corrupt JSON file | Report & preserve | Reports file + line/col once (`problems`), uses defaults/other layers, refuses overwrite. |
+| `ERR-02` | Invalid JSON edit | Inline alert | `SettingsJsonEditor` blocks save; backend `writeFile()` rejects invalid syntax or non-object. |
+| `ERR-03` | OS RO file / dir | Named refusal | `atomicWrite()` refuses RO files & unwritable dirs by name; keeps original file & mode. |
+| `ERR-04` | Escape / bad slug | Reject mutation | Blocks escaping symlinks, outside-root customization paths, invalid slugs, & `..` folders. |
+| `ERR-05` | Malformed theme | Sanitize/fallback | `importTheme()` rejects bad JSONC/non-object; `applyTheme()` strips invalid colors/tokens. |
+| `ERR-06` | Bad Agent input | Inline error toast | Rejects malformed model, non-HTTPS/credentialed URL, non-object JSON config; snaps draft back. |
+| `ERR-07` | Malformed MCP | Preserve & reject | Refuses to clobber invalid/oversized `mcp.json`; rejects bad ID/transport/URL; keeps siblings. |
+| `ERR-08` | Disallowed key | Inline alert | Refuses bare letters, OS editing keys, macOS bare `Ctrl+<letter>`, non-US editor keys. |
+| `ERR-09` | Failed save | Rollback state | `saveSetting()` notifies error and reconciles `state.settings` to disk or `knownSaved`. |
+| `ERR-10` | Browser import | Early return note | Browser host notifies desktop-only limitation and returns early without calling `importTheme`. |
+
+---
+
+## 5. Design Deltas
+
+Append-only log of changes from the initial design.
+
+| Date | Change | Replaced | Why |
+| --- | --- | --- | --- |
+| `2026-12-01` | Initial brownfield | — | Drafted from ADRs `0006/0027/0039/0041/0053/0054`, `UI-DESIGN.md`, and code. |
+| `2026-12-01` | Confirmed Q1-Q7 | Draft & B1-B9 | Locked 8..40px font, Folder StyleProfile, User importTheme, MCP preserve, RO escapes & sync. |
+| `2026-12-01` | QA Pass 1 ratchets | D1-D5 gaps | Pre-save JSON diff, livePreview Reset, StyleProfile folder hints & reload, theme select fallback. |
+| `2026-12-01` | QA Pass 2 ratchet | N1 untitled dup | Suppress duplicate `(folder: …)` badges when untitled multi-root Primary shares workspace settings. |
+
+---
+
+## 6. Verification & Traceability
+
+Default-FAIL traceability matrix. Status becomes `PASS` only after observed test execution and independent `qa-evaluator` verification.
+
+| ID | Status | Layer | Proof / note |
+| --- | --- | --- | --- |
+| `REQ-01` | `PASS` | `unit, pairwise` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `REQ-02` | `PASS` | `unit, live-ui` | `test/settingsViewAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `REQ-03` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `REQ-04` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `REQ-05` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `REQ-06` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `REQ-07` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `REQ-08` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `REQ-09` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `REQ-10` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `REQ-11` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `REQ-12` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `REQ-13` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `REQ-14` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `REQ-15` | `PASS` | `unit` | `test/settingsAssurance.test.ts`, `test/liveEditorKeys.test.ts` |
+| `REQ-16` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `REQ-17` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `REQ-18` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `REQ-19` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `REQ-20` | `PASS` | `unit, contract` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `KNOB-03` | `PASS` | `pairwise, live-ui` | `test/settingsAssurance.test.ts`, `test/r9bThemesContrastFonts.test.ts` |
+| `KNOB-04` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/savesAtOnce.test.ts` |
+| `KNOB-05` | `PASS` | `pairwise` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `KNOB-06` | `PASS` | `pairwise` | `test/settingsAssurance.test.ts`, `test/pass3LowsBackendFiles.test.ts` |
+| `KNOB-07` | `PASS` | `pairwise` | `test/settingsAssurance.test.ts`, `test/houseStyle.test.ts` |
+| `KNOB-08` | `PASS` | `pairwise` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `KNOB-09` | `PASS` | `pairwise, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `KNOB-10` | `PASS` | `pairwise, live-ui` | `test/settingsAssurance.test.ts`, `test/r1bSettingsHistoryHost.test.ts` |
+| `KNOB-11` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `KNOB-12` | `PASS` | `pairwise` | `test/settingsAssurance.test.ts`, `test/editorKeymap.test.ts` |
+| `KNOB-13` | `PASS` | `pairwise, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `KNOB-14` | `PASS` | `pairwise, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `KNOB-15` | `PASS` | `pairwise, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `CTR-01` | `PASS` | `contract` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `CTR-02` | `PASS` | `contract` | `test/settingsAssurance.test.ts`, `test/pass3LowsBackendFiles.test.ts` |
+| `CTR-03` | `PASS` | `contract` | `test/settingsAssurance.test.ts`, `test/pass4LowsBackendFiles.test.ts` |
+| `CTR-04` | `PASS` | `contract` | `test/settingsAssurance.test.ts`, `test/multiRootAssurance.test.ts` |
+| `CTR-05` | `PASS` | `contract` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `CTR-06` | `PASS` | `contract` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `CTR-07` | `PASS` | `contract` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `CTR-08` | `PASS` | `contract` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `CTR-09` | `PASS` | `contract` | `test/settingsAssurance.test.ts`, `test/r9bThemesContrastFonts.test.ts` |
+| `CTR-10` | `PASS` | `contract` | `test/settingsAssurance.test.ts`, `test/editorKeymap.test.ts` |
+| `CTR-11` | `PASS` | `contract, live-ui` | `test/settingsViewAssurance.test.ts`, `test/r9cCssLayoutA11y.test.ts` |
+| `CTR-12` | `PASS` | `contract` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `STATE-01` | `PASS` | `state-machine` | `test/settingsViewAssurance.test.ts` |
+| `STATE-02` | `PASS` | `state-machine` | `test/settingsViewAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `STATE-03` | `PASS` | `state-machine` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `STATE-04` | `PASS` | `state-machine` | `test/settingsViewAssurance.test.ts`, `test/r9bThemesContrastFonts.test.ts` |
+| `STATE-05` | `PASS` | `state-machine` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `STATE-06` | `PASS` | `state-machine` | `test/settingsViewAssurance.test.ts` |
+| `STATE-07` | `PASS` | `state-machine` | `test/settingsViewAssurance.test.ts`, `test/solid2AuditPanels.test.ts` |
+| `STATE-08` | `PASS` | `state-machine` | `test/settingsViewAssurance.test.ts`, `test/editorKeymap.test.ts` |
+| `STATE-09` | `PASS` | `state-machine` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `ERR-01` | `PASS` | `unit` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `ERR-02` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts`, `test/settingsAndCustomizations.test.ts` |
+| `ERR-03` | `PASS` | `unit` | `test/settingsAssurance.test.ts`, `test/pass4LowsBackendFiles.test.ts` |
+| `ERR-04` | `PASS` | `unit` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `ERR-05` | `PASS` | `unit` | `test/settingsAssurance.test.ts`, `test/settingsViewAssurance.test.ts` |
+| `ERR-06` | `PASS` | `unit, live-ui` | `test/settingsAssurance.test.ts` |
+| `ERR-07` | `PASS` | `unit` | `test/settingsAssurance.test.ts`, `test/r6aAgentAndGitBackend.test.ts` |
+| `ERR-08` | `PASS` | `unit` | `test/settingsAssurance.test.ts`, `test/keys.test.ts` |
+| `ERR-09` | `PASS` | `state-machine` | `test/settingsViewAssurance.test.ts` |
+| `ERR-10` | `PASS` | `unit, live-ui` | `test/settingsViewAssurance.test.ts` |
+
+---
+
+## 7. Open Questions & Ambiguities
+
+- None. All Phase 1 questions (Q1–Q7) were confirmed by the user on 2026-12-01 and incorporated into Sections 1–4 above.

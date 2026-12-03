@@ -44,12 +44,12 @@ import { MenuBar } from "./MenuBar";
 import { useNavigation } from "./navigation";
 import { StatusBar } from "./StatusBar";
 import { applyFonts, applyTheme, resolveTheme } from "./themes/themes";
-import { activePath, dismiss, displayName, focusEditor, focusRequest, isPathReadOnly, isTabsReady, isUntitled, keepForFolder, keepUnsavedSoon, markdownMode, notify, openFolder, planMode, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, tableTextMode, unsavedPaths, type PanelId } from "./state";
+import { activePath, dismiss, displayName, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isPrimaryReadOnly, isTabsReady, isUntitled, isWorkspaceSettingsReadOnly, keepForFolder, keepUnsavedSoon, markdownMode, notify, openFolder, planMode, rememberLocalLayout, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, tableTextMode, unsavedPaths, workspaceKey, type PanelId } from "./state";
 import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, loadOutlineMemory, loadPlanPaletteMemory, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, sideOf, togglePanel } from "./panels/registry";
 import { transitionOutlineAvailability, transitionPanelAvailability } from "./panels/outlineState";
 import { isPlanPath } from "./plan/model";
 import { Welcome } from "./Welcome";
-import { ACTIVITY, BOTTOM_MIN, canFitBothPanels, CENTER_MIN, crowdedSides, dragBottomPanel, dragHorizontalPanel, EDITOR_MIN_HEIGHT, fitPanels, horizontalChrome, LEFT_MIN, RIGHT_MIN } from "./layout";
+import { ACTIVITY, BOTTOM_MIN, canFitBothPanels, CENTER_MIN, crowdedSides, dragBottomPanel, dragHorizontalPanel, EDITOR_MIN_HEIGHT, fitPanels, formatWindowTitle, horizontalChrome, LEFT_MIN, RIGHT_MIN } from "./layout";
 
 
 
@@ -175,26 +175,26 @@ function useTheme() {
 function useLayoutPersistence(isTemporaryNarrowLeft: () => boolean) {
 	/** The folder whose layout was last refused a save, which has been said: said again for another folder. */
 	let layoutRefused: string | null = null;
-	let lastRoot: string | undefined;
+	let lastKey: string | null = null;
 	let wasReady = false;
 	const persistedKey = createMemo(
 		() => {
 			const current = state.settings.layout;
 			const persisted = isTemporaryNarrowLeft() ? { ...current, left: false } : current;
-			return [state.workspace?.root, isTabsReady(), JSON.stringify(persisted)] as const;
+			return [workspaceKey(state.workspace), isTabsReady(), JSON.stringify(persisted)] as const;
 		},
 		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] },
 	);
 	createEffect(
 		() => persistedKey(),
-		([root, ready, layout], previous) => {
+		([wsKey, ready, layout], previous) => {
 			if (previous === undefined) {
-				lastRoot = root;
+				lastKey = wsKey;
 				wasReady = ready;
 				return;
 			}
-			if (root !== lastRoot) {
-				lastRoot = root;
+			if (wsKey !== lastKey) {
+				lastKey = wsKey;
 				wasReady = ready;
 				return;
 			}
@@ -206,9 +206,18 @@ function useLayoutPersistence(isTemporaryNarrowLeft: () => boolean) {
 				wasReady = true;
 				return;
 			}
+			const snap = snapshot(state);
+			const ws = snap.workspace;
 			// The self-test opens the fixture itself, not a copy: it leaves no trace in it.
-			if (!root || snapshot(state).info?.selftest) return;
-			const targetRoot = root;
+			if (!wsKey || !ws || snap.info?.selftest) return;
+			// When workspace settings are read-only, silently fall back to local layout persistence
+			// so panel toggles and resizes never pop an error toast.
+			if (isWorkspaceSettingsReadOnly(ws)) {
+				rememberLocalLayout(wsKey, JSON.parse(layout));
+				layoutRefused = null;
+				return;
+			}
+			const targetRoot = ws.root;
 			// A moment after the layout stops changing, and only into the folder it is the layout of: when another
 			// folder is opened first, it is written before the backend leaves this one, or not at all (keepForFolder).
 			return keepForFolder(targetRoot, () =>
@@ -309,6 +318,14 @@ function PanelButton(props: { id: PanelId; badge?: string; badgeNote?: string; b
 
 export function App() {
 	useTheme();
+	// Dynamically apply per-folder effective settings whenever the active editor file or folder settings change.
+	createEffect(
+		() => [activePath(), state.workspace?.root ?? "", folderSettingsNonce()] as const,
+		() => {
+			syncActiveFolderSettings();
+		},
+		{ defer: true },
+	);
 	// A changed style profile goes to the language server, which re-checks, and to the scripts that are open:
 	// what Tab writes in one that has no indentation yet is the profile's.
 	const sslJson = createMemo(() => JSON.stringify(state.settings.ssl));
@@ -479,14 +496,17 @@ export function App() {
 			});
 		},
 	);
-	// Keep browser tab / native window title synced with active file, read-only badge, and workspace name.
+	// Keep browser tab / native window title synced with active center view, active file, read-only badge, and workspace name.
 	createEffect(
 		() => {
 			const ws = state.workspace;
 			const active = activePath();
-			const fileLabel = active ? `${displayName(active)}${!isUntitled(active) && isPathReadOnly(active) ? " [Read-only]" : ""}` : "";
-			if (!ws) return "SSL Studio";
-			return fileLabel ? `${fileLabel} — ${ws.name} — SSL Studio` : `${ws.name} — SSL Studio`;
+			const activeFileLabel = active ? `${displayName(active)}${!isUntitled(active) && isPathReadOnly(active) ? " [Read-only]" : ""}` : "";
+			return formatWindowTitle({
+				centerView: state.centerView,
+				workspaceName: ws?.name,
+				activeFileLabel,
+			});
 		},
 		(title) => {
 			if (typeof document !== "undefined" && document.title !== title) {
@@ -707,11 +727,13 @@ export function App() {
 		},
 	);
 
-	// Per-mode bottom panel memory (ADR 0027): default open in Code, hidden in Graph/Plan/Docs/Table/Review/Welcome.
-	type ModeKey = "code" | "plan" | "graph" | "doc" | "table" | "review" | "welcome";
+	// Per-mode bottom panel memory (ADR 0027): default open in Code, hidden in Graph/Plan/Docs/Table/Review/Welcome/Settings/Customizations.
+	type ModeKey = "code" | "plan" | "graph" | "doc" | "table" | "review" | "welcome" | "settings" | "customizations";
 	const activeMode = createMemo<ModeKey>(() => {
 		if (state.centerView === "graph") return "graph";
 		if (state.centerView === "welcome") return "welcome";
+		if (state.centerView === "settings") return "settings";
+		if (state.centerView === "customizations") return "customizations";
 		if (review()) return "review";
 		const path = activePath();
 		if (path) {
@@ -721,7 +743,17 @@ export function App() {
 		}
 		return "code";
 	});
-	const DEFAULT_BOTTOM_BY_MODE: Record<ModeKey, boolean> = { code: true, plan: false, graph: false, doc: false, table: false, review: false, welcome: false };
+	const DEFAULT_BOTTOM_BY_MODE: Record<ModeKey, boolean> = {
+		code: true,
+		plan: false,
+		graph: false,
+		doc: false,
+		table: false,
+		review: false,
+		welcome: false,
+		settings: false,
+		customizations: false,
+	};
 	const bottomByMode: Record<ModeKey, boolean> = { ...DEFAULT_BOTTOM_BY_MODE };
 	let syncingBottomMode = 0;
 	let bottomModeRoot: string | undefined;
@@ -793,7 +825,7 @@ export function App() {
 		ro.observe(centerEl);
 		return () => ro.disconnect();
 	});
-	const setupBarVisible = createMemo(() => Boolean(state.project && !state.project.configured && !state.setupDismissed));
+	const setupBarVisible = createMemo(() => Boolean(state.project && !state.project.configured && !state.setupDismissed && !isPrimaryReadOnly()));
 	createEffect(
 		() => setupBarVisible(),
 		() => {
@@ -1017,9 +1049,7 @@ export function App() {
 						})
 					}
 				>
-					<span class="codicon-glyph" aria-hidden="true">
-						{"\uebb9"}
-					</span>
+					<Icon name="type-hierarchy" />
 				</button>
 				<span class="spacer" />
 				<Show when={PANELS.some((p) => sideOf(p.id) === "right" && isPanelAvailable(p.id))}>
@@ -1027,14 +1057,10 @@ export function App() {
 				</Show>
 				<For each={PANELS.filter((p) => sideOf(p.id) === "right" && isPanelAvailable(p.id))}>{(p) => <PanelButton id={p.id} badge={panelBadge(p.id)} badgeNote={panelBadgeNote(p.id)} badgeTone={panelBadgeTone(p.id)} />}</For>
 				<button title={`All commands${shortcut("command-palette")}`} aria-label="All commands" onClick={() => setState((s) => { s.quickPick = "commands"; })}>
-					<span class="codicon-glyph" aria-hidden="true">
-						{"\ueb94"}
-					</span>
+					<Icon name="menu" />
 				</button>
 				<button title={`Settings${shortcut("settings")}`} aria-label="Settings" onClick={() => commands.find((c) => c.id === "settings")!.run()}>
-					<span class="codicon-glyph" aria-hidden="true">
-						{"\ueaf8"}
-					</span>
+					<Icon name="gear" />
 				</button>
 			</nav>
 			<Show when={fit().left > 0 && state.workspace}>
@@ -1080,7 +1106,7 @@ export function App() {
 				/>
 			</Show>
 			<main class="center" ref={centerEl}>
-				<Show when={state.project && !state.project.configured && !state.setupDismissed && !state.info?.selftest}>
+				<Show when={setupBarVisible() && !state.info?.selftest}>
 					<div class="setup-bar" role="status">
 						<span>This folder is not set up as a project. Setting it up adds project settings, a README and an AGENTS file; nothing is overwritten.</span>
 						{/* The two answers keep together: where the text has too little room beside them, they go under it as a pair. */}
@@ -1172,66 +1198,65 @@ export function App() {
 					/>
 					<section class={["bottom", { "snap-hidden": snapHide() === "bottom", maximized: isBottomMaximized() }]} aria-label="Bottom panel">
 						<div
-							class="bottom-tabs"
-							role="tablist"
-							aria-label="Bottom panel"
+							class="bottom-bar"
 							onDblClick={(e) => {
 								if (!(e.target as HTMLElement).closest("button, select, input")) setState((s) => { s.bottomMaximized = !s.bottomMaximized; });
 							}}
 						>
-							<button
-								role="tab"
-								aria-selected={state.bottomView === "problems" ? "true" : "false"}
-								class={{ active: state.bottomView === "problems" }}
-								title={formatScopedProblemsTooltip(scopedCounts().activeLabel, scopedCounts().active, scopedCounts().project)}
-								onClick={() => setState((s) => { s.bottomView = "problems"; })}
-							>
-								Problems{" "}
-								<Show
-									when={scopedCounts().active.total > 0}
-									fallback={<span class="count">{scopedCounts().total.total}</span>}
+							<div class="bottom-tabs" role="tablist" aria-label="Bottom panel">
+								<button
+									role="tab"
+									aria-selected={state.bottomView === "problems" ? "true" : "false"}
+									class={{ active: state.bottomView === "problems" }}
+									title={formatScopedProblemsTooltip(scopedCounts().activeLabel, scopedCounts().active, scopedCounts().project)}
+									onClick={() => setState((s) => { s.bottomView = "problems"; })}
 								>
-									<span class={`count active-file${scopedCounts().active.errors > 0 ? " error" : scopedCounts().active.warnings > 0 ? " warn" : ""}`}>
-										{scopedCounts().active.total}
-									</span>
-									<Show when={scopedCounts().project.total > 0}>
-										<span class="count project-extra">+{scopedCounts().project.total}</span>
+									Problems{" "}
+									<Show
+										when={scopedCounts().active.total > 0}
+										fallback={<span class="count">{scopedCounts().total.total}</span>}
+									>
+										<span class={`count active-file${scopedCounts().active.errors > 0 ? " error" : scopedCounts().active.warnings > 0 ? " warn" : ""}`}>
+											{scopedCounts().active.total}
+										</span>
+										<Show when={scopedCounts().project.total > 0}>
+											<span class="count project-extra">+{scopedCounts().project.total}</span>
+										</Show>
 									</Show>
-								</Show>
-							</button>
-							<button
-								role="tab"
-								aria-selected={state.bottomView === "output" ? "true" : "false"}
-								class={{ active: state.bottomView === "output" }}
-								onClick={() => setState((s) => { s.bottomView = "output"; })}
-							>
-								Output
-							</button>
-							<button
-								role="tab"
-								aria-selected={state.bottomView === "terminal" ? "true" : "false"}
-								class={{ active: state.bottomView === "terminal" }}
-								title={`Terminal${shortcut("terminal")}`}
-								onClick={() => setState((s) => { s.bottomView = "terminal"; })}
-							>
-								Terminal
-								<Show when={terminalCount() > 1}>
-									<span class="count">{terminalCount()}</span>
-								</Show>
-							</button>
-							<button
-								role="tab"
-								aria-selected={state.bottomView === "debug" ? "true" : "false"}
-								class={{ active: state.bottomView === "debug" }}
-								title="Debug Console, Data Source Result Grid, SQL Trace and DB Diff"
-								onClick={() => setState((s) => { s.bottomView = "debug"; })}
-							>
-								Debug Console
-								<Show when={debug.result && debug.result.rowCount > 0}>
-									<span class="count">{debug.result!.rowCount}</span>
-								</Show>
-							</button>
-							<span class="spacer" />
+								</button>
+								<button
+									role="tab"
+									aria-selected={state.bottomView === "output" ? "true" : "false"}
+									class={{ active: state.bottomView === "output" }}
+									onClick={() => setState((s) => { s.bottomView = "output"; })}
+								>
+									Output
+								</button>
+								<button
+									role="tab"
+									aria-selected={state.bottomView === "terminal" ? "true" : "false"}
+									class={{ active: state.bottomView === "terminal" }}
+									title={`Terminal${shortcut("terminal")}`}
+									onClick={() => setState((s) => { s.bottomView = "terminal"; })}
+								>
+									Terminal
+									<Show when={terminalCount() > 1}>
+										<span class="count">{terminalCount()}</span>
+									</Show>
+								</button>
+								<button
+									role="tab"
+									aria-selected={state.bottomView === "debug" ? "true" : "false"}
+									class={{ active: state.bottomView === "debug" }}
+									title="Debug Console, Data Source Result Grid, SQL Trace and DB Diff"
+									onClick={() => setState((s) => { s.bottomView = "debug"; })}
+								>
+									Debug Console
+									<Show when={debug.result && debug.result.rowCount > 0}>
+										<span class="count">{debug.result!.rowCount}</span>
+									</Show>
+								</button>
+							</div>
 							<div class="bottom-tab-acts">
 								<Show when={state.bottomView === "problems"}>
 									<ProblemsHeaderActions />

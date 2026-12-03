@@ -8,7 +8,7 @@ import { joinPath } from "../shared/paths";
 import { backend } from "./backend";
 import { ask, choose } from "./dialogs";
 import { showPanel } from "./panels/registry";
-import { fileRemoved, heldFromBefore, loadProject, loadSettings, notify, openFile, setState, state } from "./state";
+import { fileRemoved, heldFromBefore, isPrimaryReadOnly, loadProject, loadSettings, notify, openFile, setState, state } from "./state";
 
 const [docs, setDocs] = createSignal<DocFile[]>([]);
 const [docsLoading, setDocsLoading] = createSignal(false);
@@ -92,6 +92,7 @@ export const setupQuestion = (folder: string, files: string[]) =>
  */
 export async function setUpProject() {
 	if (!state.workspace) return notify("Open a folder first.");
+	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to set up the project.", "error");
 	const startRoot = state.workspace.root;
 	let made: string[];
 	try {
@@ -128,6 +129,7 @@ export async function setUpProject() {
  */
 export async function undoSetUp() {
 	if (!state.workspace) return notify("Open a folder first.");
+	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to undo project setup.", "error");
 	const root = state.workspace.root;
 	let result: { removed: string[]; kept: string[] };
 	try {
@@ -157,6 +159,7 @@ export const newDoc = () => newDocIn();
  */
 export async function newDocIn(folder?: string): Promise<boolean> {
 	if (!state.workspace || !state.project) return notify("Open a folder first."), false;
+	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to create a document.", "error"), false;
 	const startRoot = state.workspace.root;
 	const into = folderParts(folder ?? state.project.docs);
 	// A slash in the name is a folder, not part of the name: said, since it is not what a title's slash means.
@@ -193,6 +196,7 @@ export async function newDocIn(folder?: string): Promise<boolean> {
  */
 export async function newFolderIn(folder: string, first: boolean | ((made: string) => Promise<boolean>)): Promise<boolean> {
 	if (!state.workspace || !state.project) return notify("Open a folder first."), false;
+	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to create a folder.", "error"), false;
 	const startRoot = state.workspace.root;
 	const into = folderParts(folder);
 	const typed = (await ask(`Name of the new folder in ${folderSaid(into.join("/"))}`))?.trim();

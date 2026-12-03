@@ -7,6 +7,7 @@ import { createRoot, createSignal, flush } from "solid-js";
 import { docKindOf } from "../src/shared/projectDocs";
 import { docIcon, fileIcon } from "../src/view/fileIcon";
 import { filterKey, filterMenuItem, filterToggle } from "../src/view/FilterBox";
+import { ICON, type IconName } from "../src/view/icons";
 
 const source = (path: string) => readFileSync(join(import.meta.dir, "..", path), "utf8");
 
@@ -170,7 +171,11 @@ describe("the Docs panel marks a document by its kind", () => {
 		expect(new Set(glyphs.map((g) => g.kind))).toEqual(new Set(["doc"]));
 		expect(glyphs.every((g) => g.glyph !== fileIcon("x.md").glyph)).toBe(true);
 		expect(docIcon({ name: "files.csv", group: "registries" }).kind).toBe("data");
-		const panelIcons = [...source("src/view/panels/registry.ts").matchAll(/icon: "\\u([0-9a-f]{4})"/g)].map((m) => String.fromCodePoint(parseInt(m[1]!, 16)));
+		const registrySrc = source("src/view/panels/registry.ts");
+		const panelIcons = [
+			...[...registrySrc.matchAll(/icon: ICON(?:\.([a-z0-9_]+)|\["([a-z0-9-]+)"\])/g)].map((m) => ICON[(m[1] ?? m[2]) as IconName]),
+			...[...registrySrc.matchAll(/icon: "\\u([0-9a-f]{4})"/g)].map((m) => String.fromCodePoint(parseInt(m[1]!, 16))),
+		];
 		expect(panelIcons.length).toBeGreaterThan(5);
 		for (const g of glyphs) expect(panelIcons).not.toContain(g.glyph);
 		expect(source("src/view/panels/Docs.tsx")).not.toContain("<FileMark name={props.file.name} />");

@@ -12,7 +12,7 @@ import { tabShown } from "../recentTabs";
 import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "./monaco";
-import { activePath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isUntitled, keepTab, markdownMode, moveTab, newUntitled, notify, openFile, openToSide, planMode, relativeInWorkspace, revealSignal, revert, save, saveAll, saveSetting, setFolderReadOnly, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook } from "../state";
+import { activePath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isUntitled, keepTab, markdownMode, moveTab, newUntitled, notify, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, revealSignal, revert, save, saveAll, saveSetting, setFolderReadOnly, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook } from "../state";
 import { choose } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { requestHealthScope } from "../panels/healthModel";
@@ -1306,10 +1306,10 @@ export function EditorGroup(props: { index: number }) {
 									<button
 										type="button"
 										class="folio-readonly-pill"
-										title={`“${folderForPath(group().active!)?.name ?? "This folder"}” is marked read-only. Click to unlock.`}
+										title={`“${(readOnlyFolderForPath(group().active!) ?? folderForPath(group().active!))?.name ?? "This folder"}” is marked read-only. Click to unlock.`}
 										aria-label="Read-only folder. Click to unlock."
 										onClick={() => {
-											const folder = group().active ? folderForPath(group().active!) : null;
+											const folder = group().active ? (readOnlyFolderForPath(group().active!) ?? folderForPath(group().active!)) : null;
 											if (!folder) return;
 											void choose(`Unlock “${folder.name}” so files inside it can be edited?`, ["Make Writable"]).then((ans) => {
 												if (ans === "Make Writable") void setFolderReadOnly(folder.path, false);

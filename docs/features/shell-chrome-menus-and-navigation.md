@@ -1,0 +1,335 @@
+# Shell Chrome, Menus & Navigation
+
+**Status:** `Active`
+**Area:** `src/shared/{menuBar,contextMenu,statusBar,quickPrefix,navHistory,tabOrder,middleClickGuard,viewModes}.ts`, `src/view/{App,MenuBar,Menu,QuickPick,StatusBar,Start,Welcome,modal,dialogs,dialogQueue,contextMenu,keys,layout,navigation,quickRank,recentTabs,commands,state,main,icons,Icon,RegionBoundary,FilterBox,style.css}.*`, `src/view/panels/{registry,outlineState,SectionSplitter,RowMenu}.*`, `src/view/editor/CenterTabStrip.tsx`, `src/bun/{window,index,web,backend,settings}.ts`
+**Last Verified:** `2026-12-02`
+**Related Docs:**
+[ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md),
+[ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md),
+[ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md),
+[ADR 0010](../adr/0010-everything-works-from-the-keyboard.md),
+[ADR 0020](../adr/0020-the-shell-does-what-vs-code-does-and-stays-its-own.md),
+[ADR 0023](../adr/0023-the-windows-graphics-and-menus-are-its-own.md),
+[ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md),
+[ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md),
+[ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md),
+[ADR 0039](../adr/0039-the-code-editors-keys-can-be-changed-in-settings.md),
+[ADR 0042](../adr/0042-closing-keeps-unsaved-work-and-asks-nothing.md),
+[ADR 0044](../adr/0044-one-command-palette.md),
+[ADR 0047](../adr/0047-symbol-search-matches-initials-where-the-list-is-whole.md),
+[ADR 0048](../adr/0048-indentation-and-line-ends-are-set-as-in-vs-code.md),
+[ADR 0049](../adr/0049-the-status-bar-starts-with-the-services.md),
+[ADR 0050](../adr/0050-a-filter-is-out-of-sight-until-it-is-asked-for.md),
+[UI-DESIGN.md](../UI-DESIGN.md),
+[ARCHITECTURE.md](../ARCHITECTURE.md),
+[Multi-Root Workspaces](multi-root-workspaces.md),
+[Debugger & Data Source Runner](debugger-and-datasource-runner.md),
+[Settings, Themes & Customizations](settings-themes-and-customizations.md)
+
+---
+
+## 1. Purpose & Scope
+
+### Problem Solved
+Provides the Folio Bento IDE shell framing SSL Studio across the Electrobun
+desktop window and the loopback browser host: top bar, activity rail,
+resizable/dockable side and bottom panels, tab strip, cascading in-window
+menus, floating context menus, unified QuickPick / Command Palette, FIFO
+modal and picker dialogs, view-aware status bar, Back/Forward and MRU
+navigation, global shortcut routing, start/welcome surfaces, toast notices,
+and crash recovery.
+
+### Out of Scope / Non-Goals
+- **No SSL parsing or formatting:** All SSL syntax, symbol, diagnostic, and
+  formatting facts come from `starlims-lsp` ([ADR 0003](../adr/0003-the-language-server-owns-ssl.md)).
+- **Settings, Themes, Fonts & Keymap editor UI:** Owned by
+  [Settings, Themes & Customizations](settings-themes-and-customizations.md);
+  this spec covers only how the shell consumes those settings (`menuBar`,
+  `uiScale`, `keys`, theme tokens).
+- **Multi-root folder membership, read-only rules & `.ssl-workspace`:**
+  Owned by [Multi-Root Workspaces](multi-root-workspaces.md); this spec covers
+  how shell chrome reflects them (recent items, badges, layout fallback).
+- **Debugger / Data Source Runner execution:** Owned by
+  [Debugger & Data Source Runner](debugger-and-datasource-runner.md); this spec
+  covers only the `Run` menu slot, StatusBar debug pill placement, and active
+  debug shortcut routing.
+- **Monaco / CodeMirror internal editing & LSP features:** Owned by the Code
+  Editor / Markdown subsystems; this spec covers only tab-strip hosting,
+  merged palette actions, and the Sublime-over-shell shortcut boundary.
+
+---
+
+## 2. Current Behavior
+
+| ID | Capability | Source | Behavior summary |
+| --- | --- | --- | --- |
+| `REQ-01` | Bento shell & title | ADR 0027, 0032 | Renders top bar, rail, side/bottom panes, center card, status bar, view-aware title. |
+| `REQ-02` | SplitView sashes | ADR 0020, 0032 | Pointer & keyboard drag resize panes; 50% snap hides; double-click resets sizes. |
+| `REQ-03` | Panel docking | ADR 0020, 0032 | 11 side panels dock left/right; context-gated `objects` & `palette` auto-show cleanly. |
+| `REQ-04` | Narrow hosting | ADR 0032 | When `!canFitBothPanels`, right panels host in left slot; `reset`/move match `MenuBar`. |
+| `REQ-05` | Unified Top Bar | ADR 0020, 0032 | Home toggle, 7 menus, Back/Forward arrows, Command Center + ticket, layout controls. |
+| `REQ-06` | In-window MenuBar | ADR 0020, 0023 | 7 menus, `Alt`/`F10` nav, `Open Recent`, text-box edits; `menuBar:false` hides bar. |
+| `REQ-07` | Floating RowMenu | ADR 0023, 0032 | Anchored `Menu` & `RowMenu` clamp/flip in viewport, support submenus & kept-focus box. |
+| `REQ-08` | Unified QuickPick | ADR 0044, 0047 | Single palette routes prefixes, switches mode in place, plain `Home`/`End`, RO lock. |
+| `REQ-09` | Modals & Queue | ADR 0009, 0032 | FIFO queue serializes `ask`, `choose`, `quickPick`, `quickPickMany`, file browser. |
+| `REQ-10` | Lean StatusBar | ADR 0048, 0049 | Services on left; quiet right side on `settings`/`customizations`/`graph`/`welcome`. |
+| `REQ-11` | Nav trail & mouse | ADR 0020, 0032 | 50-stop Back/Forward (`FAR=10`) across editors & center views (`Alt+Left/Right`, M4/5). |
+| `REQ-12` | Tabs & MRU walk | ADR 0020, 0032 | `CenterTabStrip` roving-tabindex tabs, pins, preview reuse, `Ctrl+Tab` MRU, reopen. |
+| `REQ-13` | Shortcut routing | ADR 0010, 0034 | Routes IME/modal/chord/Markdown/Debug/Terminal/Editor/Sublime-over-shell/Shell keys. |
+| `REQ-14` | Start & Welcome | ADR 0032 | `Start` & `.setup-bar` hide RO Primary writes; `Welcome` guards multi-root `Open now`. |
+| `REQ-15` | Quiet filter bar | ADR 0050 | `FilterBox` stays hidden behind funnel until invoked; `Down` jumps to rows below. |
+| `REQ-16` | Toasts & recovery | Confirmed | Deduped 5-toast stack; `RegionBoundary` isolates panes; root crash offers `Save all`. |
+| `REQ-17` | Desktop hot-exit | ADR 0042 | `fitWindow` clamps/cascades desktop window; `mayClose` flushes unsaved work silently. |
+| `REQ-18` | Browser web host | Confirmed | Loopback HTTP/WS server injects meta token/CSP, confines static files, muxes LSP. |
+
+### Behavioral Details
+
+- **Bento shell, SplitView, title & panel docking (`REQ-01`..`REQ-04`):** `App.tsx`
+  hosts 11 side panels (`explorer`, `docs`, `objects`, `palette`, `reference`,
+  `search`, `git`, `debug`, `history`, `agent`, `health`) plus bottom views
+  (`problems`, `output`, `terminal`, `debug`). `formatWindowTitle` updates
+  `document.title` to `<ViewName> — <workspace> — SSL Studio` on `Call Graph`,
+  `Projects`, `Settings`, and `Agent Customizations` (and `<ViewName> — SSL Studio`
+  when opened without a workspace). `layout.ts` enforces VS Code SplitView
+  minimums (`ACTIVITY = 44`, `CENTER_MIN = 220`, `LEFT_MIN = 170`,
+  `RIGHT_MIN = 170`, `BOTTOM_MIN = 80`, `EDITOR_MIN_HEIGHT = 80`,
+  `SNAP_RATIO = 0.5`), superseding `UI-DESIGN.md`'s earlier constants.
+  `SectionSplitter` handles inner vertical splits (`16px` / `64px` Shift).
+  Whenever `!canFitBothPanels(width, chrome)` (`<612px` at `uiScale=1` with
+  narrow `splitter=4`, `<604px` with default chrome), `narrowPanels` activates:
+  right-docked panels host in the left sidebar (`narrowHosted` +
+  `narrow-dock-bar`, restoring via `narrowOpenedLeft` on widen), `resetLayout()`
+  clears `narrowHosted`, and `moveActiveSidePanel` matches `MenuBar.tsx`
+  narrow-hosted and `crowdedOut` guards. Inside `.bottom`, `.bottom-bar` pairs a
+  scrollable `.bottom-tabs` (`flex: 1 1 0; min-width: 72px; overflow-x: auto`)
+  with a non-sticky `.bottom-tab-acts`, wrapping onto two compact rows at
+  `<=520px` for `Output`, `<=360px` for `Terminal`, and `<=240px` for all tabs
+  so neither tabs nor maximize/close buttons ever collapse or clip.
+  Per-mode `bottomByMode` defaults bottom hidden on `welcome`, `graph`,
+  `settings`, `customizations`, `doc`, `plan`, `table`, and `review`.
+- **Top Bar, MenuBar & Floating Menus (`REQ-05`..`REQ-07`):** `MenuBar.tsx`
+  renders the Home/Projects toggle, 7 canonical menus (`File`, `Edit`,
+  `Selection`, `View`, `Go`, `Run`, `Help`), Back/Forward arrows, Command
+  Center search pill + active ticket pin, and right-side LayoutControls +
+  right-panel switcher. Top-anchored root MenuBar dropdowns scroll vertically
+  via CSS `max-height: calc(100vh - var(--menubar-height) - var(--status-height))`
+  and clamp horizontally via `clampMenuBarLeftOffset`. When `menuBar` is
+  `false` (`scope: "any"`), `<MenuBar />` unmounts completely, `F10` /
+  `Focus the menu bar` notifies `MENU_HIDDEN`, `Alt+<letter>` is inactive, and
+  `Toggle menu bar` restores the bar. Hover intent timers (`95ms` open / `55ms`
+  or `45ms` switch / `160ms` close) and `createPointerTracker` prevent synthetic
+  hover jumps. `App.tsx` suppresses native webview context menus globally,
+  routing editable text boxes to a kept-focus `RowMenu`.
+- **Unified QuickPick (`REQ-08`):** `QuickPick.tsx` and `quickPrefix.ts` route
+  bare file queries (capped at `200` displayed / `20_000` walked) with facets
+  (`tag:`, `status:`, `type:`), `file#heading`, and `file:line:col`; `>`
+  commands (merging Monaco/CM6 actions per ADR 0044); `@` file outline; `#`
+  workspace symbols (`120ms` debounce, ADR 0047 loose initials fallback); `:`
+  line:col; and `?` help. Pressing any palette shortcut (`Ctrl+P`,
+  `Ctrl+Shift+P`, `F1`, `Ctrl+G`, `Ctrl+Shift+O`, `Ctrl+T`, `Ctrl+Shift+R`)
+  while `QuickPick` is topmost switches mode in place without closing the modal.
+  Unmodified `Home`/`End` (`isPlainListJumpKey`) jump to first/last item when
+  the query is empty while `Shift+Home`/`Shift+End` select input text (including
+  the leading prefix), and all file-backed items (`files`, `file#heading`,
+  `#tag`, workspace headings, docs, code symbols, ticket files) show the
+  `readOnly` lock badge when applicable.
+  `pendingEnter` picks on async settle and `setTimeout(..., 0)` prevents CM6
+  stray newlines.
+- **Modals, Dialogs & StatusBar (`REQ-09`, `REQ-10`):** `DialogQueue`
+  serializes `ask`, `choose`, `quickPick`, `quickPickMany`, and
+  `browseWorkspaceFile` FIFO. `shouldUseQuickPick` routes `>3` buttons, `>=2`
+  with details, or any button `>34` chars to top-center `ChooseQuickPick`,
+  keeping `<=3`-button `danger` prompts as compact centered modals.
+  `StatusBar.tsx` renders services left-to-right (LSP, Agent, Git, Problems,
+  Search progress, Debug pill) and suppresses file cursor, encoding, indent,
+  EOL, language picker, size alerts, and `Read-only` pill on quiet non-editor
+  surfaces (`welcome`, `graph`, `settings`, `customizations`, `none`).
+- **Navigation, Tabs, Start/Welcome & Chrome Services (`REQ-11`..`REQ-18`):**
+  `navHistory.ts` retains `50` stops (`TRAIL_LENGTH = 50`) with a `10`-line
+  same-file distance threshold (`FAR = 10`, coalescing deltas `<= 9`);
+  `navigation.ts` restores `editors`, `graph`, `welcome`, `settings`, and
+  `customizations` without stamping hidden files, keeps an open right panel
+  open when stepping to a stop with empty `rightId`, and calls
+  `resetNavigationTrail()` on workspace change to invalidate stale settle timers.
+  `CenterTabStrip` provides roving tabindex (`0` on focused tab, `-1` on others)
+  with `ArrowLeft`/`ArrowRight`/`Home`/`End`/`Enter`/`Space`. `Start.tsx` hides
+  Primary-write creation buttons (`setup-project`, `new-ticket`, `new-plan`,
+  `new-doc`) and `App.tsx` hides `.setup-bar` when Primary is read-only.
+  `Welcome.tsx` checks `(folders?.length ?? 1) <= 1` so untitled multi-root
+  workspaces never mislabel Primary as `"Open now"`. `recallLocalLayout`
+  sanitizes field types when reading local layout fallback from `localStorage`.
+  `state.ts` deduplicates toasts, caps at 5, auto-dismisses info after `4000ms`
+  (`20000ms` with action), and persists errors to Output. Desktop `index.ts`
+  cascades windows `(windowCount % 6) * 26px` from `fitWindow()` (`1400x900`).
+
+---
+
+## 3. Contracts, Settings & Knobs
+
+### 3.1 Settings, Shortcuts & Knobs
+
+| ID | Knob | Default | Effect & scope |
+| --- | --- | --- | --- |
+| `KNOB-01` | `layout.{l,r,b}` | `t, f, t` | Shows/hides left, right, bottom panes; workspace setting or RO localStorage. |
+| `KNOB-02` | `layout.*Width/H` | `260,360,200` | Preferred pane sizes (px); clamped to `170 / 170 / 80` SplitView minimums. |
+| `KNOB-03` | `layout.dock` | `{}` | Per-panel `"left" \| "right"` dock override; falls back to `PANELS[i].home`. |
+| `KNOB-04` | `bottomMax/ByMode` | `false` / map | Session bottom maximize & per-mode memory (hidden on `settings`/`customizations`). |
+| `KNOB-05` | `menuBar` | `true` | `true` shows top bar; `false` unmounts bar & `F10` warns `MENU_HIDDEN` (scope `any`). |
+| `KNOB-06` | `outline/palette` | `"on"` | LocalStorage `outline.active:<root>` & `plan.palette.active:<root>` (`"on"\|"off"`). |
+| `KNOB-07` | `view.*.mode` | mode defaults | LocalStorage `view.markdown.mode`, `view.plan.mode`, `view.table.text` (`viewModes`). |
+| `KNOB-08` | QuickPick prefix | none (files) | Leading `>`, `@`, `#`, `:`, `?`, facets, `#heading`, plus in-place shortcut switch. |
+| `KNOB-09` | `keys` / platform | `DEFAULT_KEYS` | User-only shell keymap; macOS `Cmd` map + `Cmd+-` zoom guard, never workspace-set. |
+| `KNOB-10` | Recent caps | `15` / `25` | `recent.json` holds 15 deduped workspaces (`sameRecentPath`); 25 files; 6+6 in menu. |
+| `KNOB-11` | `uiScale` | `1` | Chrome scale (`0.8..1.6`); user setting owned by Settings spec (cross-linked). |
+| `KNOB-12` | `FilterBox` open | `false` | Funnel-gated panel filter starts closed and clears/hides on `Escape` (ADR 0050). |
+
+### 3.2 Contracts & Boundaries
+
+| ID | Contract | Owner | Invariant |
+| --- | --- | --- | --- |
+| `CTR-01` | MenuBar catalog | `menuBar.ts` | 7 menus (`F,E,S,V,G,R,H`), `<=17` rows, no menu-only cmds, narrow parity, disabled+why. |
+| `CTR-02` | Menu clamp & flip | `contextMenu` | `placeMenu`, `placeSubmenu`, `placeAnchoredMenu`, `clampMenuBarLeftOffset` fit viewport. |
+| `CTR-03` | Z-index tiers | `style.css` | Monotonic stack: `1..8` chrome, `60..70` menus, `80` sheets, `82` toasts, `83..85` asks. |
+| `CTR-04` | Modal inert/focus | `modal.tsx` | Marks siblings `inert` except `.toasts`/`.row-menu-host`; yields arrows to `RowMenu`. |
+| `CTR-05` | DialogQueue/danger | `dialogQueue` | FIFO dialog serialization; `shouldUseQuickPick` thresholds; danger never default. |
+| `CTR-06` | Shortcut priority | `keys.ts` | Sublime `EDITING_KEYS_OVER_SHELL` & 5s chord wait beat shell; workspace `keys` stripped. |
+| `CTR-07` | Codicon graphics | `icons.ts` | All chrome icons use `ICON` (checked vs `codiconsLibrary.js`); zero raw `\ue...` PUA. |
+| `CTR-08` | Keyboard & ARIA | `App/MenuBar` | Roving tabindex (`CenterTabStrip`, menus, rows) & ARIA states; reduced motion honored. |
+| `CTR-09` | Theme AA contrast | `style.css` | Chrome tokens meet 27-theme WCAG AA (`>=4.5:1` text, `>=3:1` UI) & Split Warm isolation. |
+| `CTR-10` | Tab & paste guard | `tabOrder.ts` | `MiddleClickGuard` (`250ms`) stops X11 paste; pinned tabs always stay left of unpinned. |
+| `CTR-11` | Hot-exit close | `index.ts` | `mayClose` holds `will-close` once to flush; 2s hung-view fallback; ADR 0009 on IO fail. |
+| `CTR-12` | Web host security | `web.ts` | Loopback `127.0.0.1`, Host/Origin/token/CSP, symlink-safe static, `256 MiB` outbox cap. |
+
+### 3.3 Cross-Cutting Contract Links
+
+| Topic | Owner doc | Link | Boundary note |
+| --- | --- | --- | --- |
+| Settings & themes | Settings spec | [settings-themes](settings-themes-and-customizations.md) | Owns `menuBar`, `uiScale`, 27 themes, `keys` UI, `USER_ONLY_SETTINGS`. |
+| Multi-root & RO | Multi-root spec | [multi-root](multi-root-workspaces.md) | Owns `.ssl-workspace`, folder badges, Primary RO enforcement. |
+| Debug & Run menu | Debugger spec | [debugger](debugger-and-datasource-runner.md) | Owns `Run` command implementations, active debug keys, runner pill. |
+| Visual standards | UI Design | [UI-DESIGN.md](../UI-DESIGN.md) | Owns Bento visual hierarchy, spacing, density, C1–C13 visual criteria. |
+| RPC protocol | Architecture | [ARCHITECTURE.md](../ARCHITECTURE.md) | Owns `Backend` / `Event` channel contracts (`src/shared/protocol.ts`). |
+
+---
+
+## 4. States & Failure Modes
+
+### 4.1 Lifecycle & Operating States
+
+| ID | State | Trigger | Behavior |
+| --- | --- | --- | --- |
+| `STATE-01` | No-workspace | `workspace=null` | Shows `Welcome`; disables workspace-scoped menus, activity buttons, status actions. |
+| `STATE-02` | Workspace Start | 0 tabs in group | Shows `Start` with setup/new/open/recent actions; hides RO Primary write actions. |
+| `STATE-03` | Wide 3-pane | `canFitBothPanels` | Renders enabled left & right panes side-by-side (`>=612px` at `uiScale=1`). |
+| `STATE-04` | Narrow hosted | `!canFitBothPanels` | Opens right-docked panels in left slot (`<612px` at `uiScale=1`); restores on widen. |
+| `STATE-05` | Crowded viewport | `width < needed` | `fitPanels` hides right then left (`{0,0}`); top bar collapses at `1040/900/780/580px`. |
+| `STATE-06` | Auto-panel switch | Active doc change | `outlineState` opens/closes `objects` & `palette` without stomping user-selected pane. |
+| `STATE-07` | MRU Tab walk | Hold `Ctrl+Tab` | `walkHolds` steps MRU order while modifier held; releasing modifier commits front tab. |
+| `STATE-08` | Modal/RowMenu/IME | Overlay or IME | Modal yields nav & submenu arrows to `RowMenu`; IME (`isComposing`/229) & AltGr bypass. |
+| `STATE-09` | Async QuickPick | Typing in `#`/`@` | `120ms` debounce; `pendingEnter` picks on settle; stale seq or workspace switch aborts. |
+
+### 4.2 Failure & Recovery Modes
+
+| ID | Failure mode | Trigger | Recovery |
+| --- | --- | --- | --- |
+| `ERR-01` | Disabled command | Missing prereq | Item stays focusable with `aria-disabled="true"` and `WHY` reason; invoke is safe no-op. |
+| `ERR-02` | Clipboard denied | Host/perm error | `FIELD_COMMANDS` & `backend.clipboard` catch rejection and surface notice cleanly. |
+| `ERR-03` | Async menu/pick | Loader/LSP reject | `Menu` & `QuickPick` clear loading state, render fallback text, never lock modal/focus. |
+| `ERR-04` | Missing nav file | File deleted | `goAlong` skips/prunes dead stops; `reopenClosedTab` notices missing file cleanly. |
+| `ERR-05` | Layout save fail | RO or disk error | RO workspace writes layout to localStorage; IO error warns once per workspace. |
+| `ERR-06` | Corrupt storage | Bad JSON shape | `recent.json`, `viewModes`, `outlineState`, local layout ignore bad values & use default. |
+| `ERR-07` | UI render crash | Uncaught throw | `RegionBoundary` offers `Try again`; root `<Errored>` offers `Save all` & safe reload. |
+| `ERR-08` | Non-finite bounds | `NaN`/`Infinity` | `fitWindow` uses `1400x900` default; `fitPanels` clamps invalid dimensions safely to `0`. |
+| `ERR-09` | Hot-exit failure | IO fail or hang | IO fail reverts to ADR 0009 prompt; hung view closes after 2s using typed snapshot. |
+| `ERR-10` | Host/WS violation | Bad origin/frame | `web.ts` returns `403/401/404`, drops bad WS frames, closes socket over `256 MiB` outbox. |
+
+---
+
+## 5. Design Deltas
+
+| Date | Change | Impact | Rationale |
+| --- | --- | --- | --- |
+| `2026-12-01` | Initial draft | `REQ-01`..`ERR-10` | Brownfield draft from ADRs 0007–0050, UI-DESIGN, code & tests. |
+| `2026-12-02` | Q1–Q7 & B1–B9 | `REQ-01`..`ERR-10` | Confirmed Q1–Q7 intent, fixed B1–B9 defects, added 61-ID assurance suites. |
+| `2026-12-02` | Pass 1 ratchets | `REQ-01`..`ERR-06` | Fixed Pass 1 defects #1–#10 (narrow reset, crowding, Shift+Home, RO bar, bottom clip). |
+| `2026-12-02` | Pass 2 ratchet | `REQ-01`, `STATE-04` | Wrapped narrow `.bottom-bar` (`<=360px` Output/Terminal, `<=240px` all) to stop 0px tabs. |
+| `2026-12-02` | Pass 3 ratchet | `REQ-01`, `STATE-05` | Raised Output `.bottom-bar` wrap to `<=520px` (`P3-1`), eliminating mid-width tab clip. |
+
+---
+
+## 6. Verification & Traceability
+
+All 61 IDs independently verified `PASS` by fresh-context `qa-evaluator`
+across Passes 1–4 (deterministic suites + live multi-width & 2-theme visual
+verification).
+
+| ID | Status | Layer | Proof / note |
+| --- | --- | --- | --- |
+| `REQ-01` | `PASS` | `live-ui` | `test/shellChromeAssurance.test.ts`, `test/shell.test.ts` |
+| `REQ-02` | `PASS` | `unit` | `test/shellChromeAssurance.test.ts`, `test/shell.test.ts` |
+| `REQ-03` | `PASS` | `unit` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `REQ-04` | `PASS` | `state-machine` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `REQ-05` | `PASS` | `live-ui` | `test/shellChromeAssurance.test.ts`, `test/menuBar.test.ts` |
+| `REQ-06` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/menuBar.test.ts` |
+| `REQ-07` | `PASS` | `unit` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `REQ-08` | `PASS` | `pairwise` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `REQ-09` | `PASS` | `state-machine` | `test/shellChromeAssurance.test.ts`, `test/dialogQueue.test.ts` |
+| `REQ-10` | `PASS` | `pairwise` | `test/shellChromeAssurance.test.ts`, `test/statusBar.test.ts` |
+| `REQ-11` | `PASS` | `state-machine` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `REQ-12` | `PASS` | `state-machine` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `REQ-13` | `PASS` | `pairwise` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `REQ-14` | `PASS` | `live-ui` | `test/shellChromeViewAssurance.test.ts`, `test/r9aChromeMenusDialogs.test.ts` |
+| `REQ-15` | `PASS` | `unit` | `test/shellChromeViewAssurance.test.ts`, `test/uxPolish.test.ts` |
+| `REQ-16` | `PASS` | `unit` | `test/shellChromeViewAssurance.test.ts`, `test/r8cStateKeysQuickPick.test.ts` |
+| `REQ-17` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/r1bSettingsHistoryHost.test.ts` |
+| `REQ-18` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/r1aBackendSecurity.test.ts` |
+| `KNOB-01` | `PASS` | `pairwise` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `KNOB-02` | `PASS` | `unit` | `test/shellChromeAssurance.test.ts`, `test/shell.test.ts` |
+| `KNOB-03` | `PASS` | `unit` | `test/shellChromeAssurance.test.ts`, `test/panels.test.ts` |
+| `KNOB-04` | `PASS` | `state-machine` | `test/shellChromeViewAssurance.test.ts`, `test/r8bPanelsAndMenus.test.ts` |
+| `KNOB-05` | `PASS` | `live-ui` | `test/shellChromeAssurance.test.ts`, `test/menuBar.test.ts` |
+| `KNOB-06` | `PASS` | `state-machine` | `test/shellChromeAssurance.test.ts`, `test/panels.test.ts` |
+| `KNOB-07` | `PASS` | `unit` | `test/shellChromeAssurance.test.ts`, `test/uxPolish.test.ts` |
+| `KNOB-08` | `PASS` | `pairwise` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `KNOB-09` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `KNOB-10` | `PASS` | `unit` | `test/shellChromeAssurance.test.ts`, `test/r1bSettingsHistoryHost.test.ts` |
+| `KNOB-11` | `PASS` | `live-ui` | `test/shellChromeAssurance.test.ts`, `test/r9bThemesContrastFonts.test.ts` |
+| `KNOB-12` | `PASS` | `unit` | `test/shellChromeViewAssurance.test.ts`, `test/uxPolish.test.ts` |
+| `CTR-01` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `CTR-02` | `PASS` | `unit` | `test/shellChromeAssurance.test.ts`, `test/contextMenu.test.ts` |
+| `CTR-03` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/r9cCssLayoutA11y.test.ts` |
+| `CTR-04` | `PASS` | `unit` | `test/shellChromeViewAssurance.test.ts`, `test/r9aChromeMenusDialogs.test.ts` |
+| `CTR-05` | `PASS` | `state-machine` | `test/shellChromeAssurance.test.ts`, `test/dialogQueue.test.ts` |
+| `CTR-06` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/keys.test.ts` |
+| `CTR-07` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/icons.test.ts` |
+| `CTR-08` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `CTR-09` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/r9bThemesContrastFonts.test.ts` |
+| `CTR-10` | `PASS` | `unit` | `test/shellChromeAssurance.test.ts`, `test/middleClickGuard.test.ts` |
+| `CTR-11` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/r1aBackendSecurity.test.ts` |
+| `CTR-12` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/r1aBackendSecurity.test.ts` |
+| `STATE-01` | `PASS` | `live-ui` | `test/shellChromeViewAssurance.test.ts`, `test/menuBar.test.ts` |
+| `STATE-02` | `PASS` | `live-ui` | `test/shellChromeViewAssurance.test.ts`, `test/r9aChromeMenusDialogs.test.ts` |
+| `STATE-03` | `PASS` | `unit` | `test/shellChromeAssurance.test.ts`, `test/shell.test.ts` |
+| `STATE-04` | `PASS` | `state-machine` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `STATE-05` | `PASS` | `unit` | `test/shellChromeAssurance.test.ts`, `test/shell.test.ts` |
+| `STATE-06` | `PASS` | `state-machine` | `test/shellChromeAssurance.test.ts`, `test/panels.test.ts` |
+| `STATE-07` | `PASS` | `state-machine` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `STATE-08` | `PASS` | `state-machine` | `test/shellChromeViewAssurance.test.ts`, `test/keys.test.ts` |
+| `STATE-09` | `PASS` | `state-machine` | `test/shellChromeViewAssurance.test.ts`, `test/r8cStateKeysQuickPick.test.ts` |
+| `ERR-01` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/menuBar.test.ts` |
+| `ERR-02` | `PASS` | `unit` | `test/shellChromeViewAssurance.test.ts`, `test/r9aChromeMenusDialogs.test.ts` |
+| `ERR-03` | `PASS` | `unit` | `test/shellChromeViewAssurance.test.ts`, `test/r9aChromeMenusDialogs.test.ts` |
+| `ERR-04` | `PASS` | `state-machine` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `ERR-05` | `PASS` | `unit` | `test/shellChromeViewAssurance.test.ts`, `test/r8cStateKeysQuickPick.test.ts` |
+| `ERR-06` | `PASS` | `unit` | `test/shellChromeAssurance.test.ts`, `test/shellChromeViewAssurance.test.ts` |
+| `ERR-07` | `PASS` | `unit` | `test/shellChromeViewAssurance.test.ts`, `test/solid2AuditCore.test.ts` |
+| `ERR-08` | `PASS` | `unit` | `test/shellChromeAssurance.test.ts`, `test/r1bSettingsHistoryHost.test.ts` |
+| `ERR-09` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/r1aBackendSecurity.test.ts` |
+| `ERR-10` | `PASS` | `contract` | `test/shellChromeAssurance.test.ts`, `test/r1aBackendSecurity.test.ts` |
+
+---
+
+## 7. Open Questions & Ambiguities
+
+None — all Q1–Q7 product-intent decisions were confirmed by the user and all
+B1–B9 defects were ratcheted with regression tests in Phase 2.

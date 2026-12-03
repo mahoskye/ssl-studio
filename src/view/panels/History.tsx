@@ -100,7 +100,7 @@ export function History() {
 		const p = currentPath();
 		return Boolean(p && !p.startsWith("untitled:") && isPathReadOnly(p));
 	});
-	const canClearWorkspaceHistory = createMemo(() => workspaceFolders().some((f) => !f.readOnly));
+	const canClearWorkspaceHistory = createMemo(() => workspaceFolders().some((f) => !isPathReadOnly(f.path)));
 
 	createEffect(
 		() => currentPath(),

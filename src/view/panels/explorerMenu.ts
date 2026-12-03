@@ -53,7 +53,7 @@ export type ExplorerMenuExtra = {
 	governingCount?: number;
 	attachable?: boolean;
 	readOnly?: boolean;
-	workspaceFolder?: { primary: boolean; readOnly: boolean; canRemove: boolean };
+	workspaceFolder?: { primary: boolean; readOnly: boolean; readOnlyBlockerName?: string; canRemove: boolean };
 };
 
 /** True for a workspace folder root and for anything that holds it: never renamed or trashed from here. */
@@ -88,14 +88,19 @@ export function menuEntriesFor(
 	if (extra?.workspaceFolder) {
 		const wf = extra.workspaceFolder;
 		const entries: MenuEntry[] = [];
-		if (!wf.readOnly) {
+		if (!readOnly) {
 			entries.push(item(NEW_FILE, "New file…"), item(NEW_FOLDER, "New folder…"), "separator");
 		}
 		entries.push(item(FIND_IN_FOLDER));
 		if (paste.length) entries.push("separator", ...paste);
 		entries.push("separator", item(ADD_FOLDER_TO_WORKSPACE));
 		if (!wf.primary) entries.push(item(SET_PRIMARY_FOLDER));
-		entries.push(item(TOGGLE_FOLDER_READONLY, wf.readOnly ? "Make Writable" : "Mark as Read-Only"));
+		const toggleLabel = wf.readOnly
+			? "Make Writable"
+			: wf.readOnlyBlockerName
+				? `Unlock “${wf.readOnlyBlockerName}”`
+				: "Mark as Read-Only";
+		entries.push(item(TOGGLE_FOLDER_READONLY, toggleLabel));
 		entries.push(item(RENAME_FOLDER_LABEL));
 		entries.push("separator", item(COPY_PATH));
 		if (wf.canRemove) entries.push("separator", item(REMOVE_FOLDER_FROM_WORKSPACE));

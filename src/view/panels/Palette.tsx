@@ -41,7 +41,7 @@ import "../plan/planExtra.css";
 import { NodeTests, PlanTests } from "../plan/PlanTests";
 import { assistOf, planAgentHandoffOptions } from "../plan/run";
 import { docs, isMarkdown } from "../project";
-import { activeDoc, activePath, applyText, holdsPendingEdit, markdownMode, notify, openFile, planMode, setMarkdownMode, state } from "../state";
+import { activeDoc, activePath, applyText, holdsPendingEdit, isPathReadOnly, markdownMode, notify, openFile, planMode, setMarkdownMode, state } from "../state";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, loadMarkdownTemplates, manageTemplates, newNoteFromTemplate } from "../templater";
 import { IconButton, Row, RowGroup, Rows, setFolds } from "./Rows";
 import { SectionSplitter } from "./SectionSplitter";
@@ -127,6 +127,7 @@ export function insertTemplate(template: Template) {
 	if (state.centerView !== "editors" || review()) return notify("Switch to an editable text view to insert a template.");
 	const doc = activeDoc();
 	if (!doc || doc.binary) return notify("Open an editable text file to insert a template.");
+	if (isPathReadOnly(doc.path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
 	const live = activeLiveEditor();
 	if (live) {
 		live.insertText(snippetAsText(template.body()));
@@ -188,6 +189,10 @@ async function ensureEditableMd() {
 		notify("Open a Markdown document to insert that block.");
 		return null;
 	}
+	if (isPathReadOnly(doc.path)) {
+		notify("Cannot edit a file inside a read-only workspace folder.", "error");
+		return null;
+	}
 	const startRoot = state.workspace?.root;
 	if (!activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent) {
 		if (markdownMode(path) === "read") {
@@ -242,6 +247,7 @@ export async function insertSnippet(file: DocFile, readSnippet: (f: DocFile) => 
 	if (state.centerView !== "editors" || review()) return notify("Switch to an editable text view to insert a snippet.");
 	const startDoc = activeDoc();
 	if (!startDoc || startDoc.binary) return notify("Open an editable text file to insert a snippet into. Its row's title says where it is kept.");
+	if (isPathReadOnly(startDoc.path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
 	const startRoot = state.workspace?.root;
 	const path = activePath();
 	let live = activeLiveEditor();
@@ -263,6 +269,7 @@ export async function insertSnippet(file: DocFile, readSnippet: (f: DocFile) => 
 	if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || activePath() !== path) return;
 	const curDoc = activeDoc();
 	if (!curDoc || curDoc.binary) return;
+	if (isPathReadOnly(curDoc.path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
 	const curLive = activeLiveEditor();
 	if (curLive) {
 		curLive.insertText(formatSnippetForEditor(text, file.name, true), undefined, { asBlock: true });

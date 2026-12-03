@@ -11,6 +11,7 @@ import { jsonProblem } from "../shared/jsonCheck";
 import { parseJsonc } from "../shared/jsonc";
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type SettingsScope, type ThemeFile } from "../shared/protocol";
 import { HOUSE_STYLE } from "../shared/styleProfile";
+import { sameWorkspaceId } from "../shared/workspaceFile";
 import { isLocalModelRef } from "./agent";
 import { renameReplacing } from "./atomic";
 import { dirs, workspaceDir } from "./paths";
@@ -476,7 +477,7 @@ export class SettingsStore {
 		// When a `.ssl-workspace` is open OR an explicit non-primary folder is queried, also load that folder's `.ssl-studio/settings.json`.
 		const shouldReadFolder = Boolean(
 			effectiveFolderRoot &&
-				(this.usingWorkspaceFile("workspace") || !primaryRoot || resolve(effectiveFolderRoot) !== resolve(primaryRoot)),
+				(this.usingWorkspaceFile("workspace") || !primaryRoot || !sameWorkspaceId(effectiveFolderRoot, primaryRoot)),
 		);
 		if (shouldReadFolder && effectiveFolderRoot) {
 			try {
@@ -491,10 +492,16 @@ export class SettingsStore {
 		if (said && said !== unreadSaid) console.error(said);
 		unreadSaid = said;
 		const workspace = checked(stripUserOnly(rawWorkspace));
-		const folder = rawFolder !== undefined ? checked(stripUserOnly(rawFolder)) : undefined;
+		const sharedPrimaryFolder = Boolean(
+			effectiveFolderRoot &&
+				!this.usingWorkspaceFile("workspace") &&
+				primaryRoot &&
+				sameWorkspaceId(effectiveFolderRoot, primaryRoot),
+		);
+		const folder = rawFolder !== undefined ? checked(stripUserOnly(rawFolder)) : sharedPrimaryFolder ? workspace : undefined;
 		const chosen: Partial<Settings> = primaryRoot ? projectSettings(await readProject(primaryRoot)) : {};
 		const project = stripUserOnly(chosen as Record<string, unknown>);
-		const effective = folder ? merge(user, project, workspace, folder) : merge(user, project, workspace);
+		const effective = rawFolder !== undefined && folder ? merge(user, project, workspace, folder) : merge(user, project, workspace);
 		const own = typeof user.agentModel === "string" && user.agentModel.trim() !== "";
 		if (!own && isLocalModelRef(chosen.agentModel)) effective.agentModel = chosen.agentModel;
 		return {
@@ -693,6 +700,17 @@ export class SettingsStore {
 const recentSaves = new Serial();
 const MAX_RECENT_WORKSPACES = 15;
 
+/** Canonical path comparator for recent workspace entries (normalizes separators/trailing slashes, case-folds on Windows/macOS). */
+export function sameRecentPath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
+	if (!a || !b) return false;
+	if (a === b) return true;
+	const fold = (p: string) => {
+		const norm = resolve(p);
+		return platform === "win32" || platform === "darwin" ? norm.toLowerCase() : norm;
+	};
+	return fold(a) === fold(b);
+}
+
 /** Recently opened workspaces, newest first. */
 export async function recent(add?: string): Promise<string[]> {
 	return recentSaves.run("recent", async () => {
@@ -700,7 +718,8 @@ export async function recent(add?: string): Promise<string[]> {
 		const raw = await readJson<unknown[]>(path, [], Array.isArray);
 		let list = raw.filter((p): p is string => typeof p === "string" && p.length > 0);
 		if (add) {
-			list = [add, ...list.filter((p) => p !== add)].slice(0, MAX_RECENT_WORKSPACES);
+			const normalizedAdd = resolve(add);
+			list = [normalizedAdd, ...list.filter((p) => !sameRecentPath(p, normalizedAdd))].slice(0, MAX_RECENT_WORKSPACES);
 			await atomicWrite(path, JSON.stringify(list, null, 2) + "\n");
 		}
 		return list.filter((p) => existsSync(p));
@@ -712,14 +731,9 @@ export async function removeRecent(target: string): Promise<string[]> {
 	return recentSaves.run("recent", async () => {
 		const path = join(dirs.state, "recent.json");
 		const raw = await readJson<unknown[]>(path, [], Array.isArray);
-		const fold = (p: string) => {
-			const norm = resolve(p);
-			return process.platform === "win32" || process.platform === "darwin" ? norm.toLowerCase() : norm;
-		};
-		const wanted = target ? fold(target) : "";
 		const list = raw
 			.filter((p): p is string => typeof p === "string" && p.length > 0)
-			.filter((p) => p !== target && (!wanted || fold(p) !== wanted));
+			.filter((p) => !sameRecentPath(p, target));
 		await atomicWrite(path, JSON.stringify(list, null, 2) + "\n");
 		return list.filter((p) => existsSync(p));
 	});

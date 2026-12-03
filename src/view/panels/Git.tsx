@@ -23,7 +23,7 @@ import { branchText, commit, discard, discardMany, gitFailure, gitRepos, gitStat
 import { recall, remember } from "../graph/canvas";
 import { docs } from "../project";
 import { appendNoteToTicket, staleCatalogSummary, ticketAtHand, updateCatalogs, updateManifest } from "../projectDocs";
-import { activePath, canonical, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, openFile, state } from "../state";
+import { activePath, canonical, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, openFile, state, workspaceKey } from "../state";
 import {
 	buildGitFileTree,
 	collectGitTreeFolderKeys,
@@ -179,7 +179,7 @@ export function GitPanel() {
 	};
 	const clearRepoFilter = () => setSelectedRepoRoots(new Set<string>());
 	createEffect(
-		() => state.workspace?.root,
+		() => workspaceKey(state.workspace) || undefined,
 		(root) => {
 			if (root !== messageRoot) {
 				messageRoot = root;

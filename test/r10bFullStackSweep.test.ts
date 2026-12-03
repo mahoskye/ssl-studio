@@ -399,7 +399,7 @@ describe("R10B #2 — Startup workspace syncWorkspaceThreads & ask() defense-in-
 	test("main.tsx syncs workspace threads immediately on startup workspace load", () => {
 		const mainSrc = readSrc("src/view/main.tsx");
 		expect(mainSrc).toContain('import { syncWorkspaceThreads } from "./agent/store";');
-		expect(mainSrc).toMatch(/setState\(\(s\)\s*=>\s*\{\s*s\.workspace = workspace;\s*\}\);\s*syncWorkspaceThreads\(canonical\(workspace\.root\)\);/);
+		expect(mainSrc).toMatch(/setState\(\(s\)\s*=>\s*\{\s*s\.workspace = workspace;\s*\}\);\s*const wsKey = workspaceKey\(workspace\) \?\? workspace\.root;\s*syncWorkspaceThreads\(canonical\(wsKey\), wsKey\);/);
 	});
 });
 
@@ -589,7 +589,7 @@ describe("R10B #4 — resetTidy() clears tidy store and proposals across workspa
 
 		// Verify openFolder() invokes resetTidy() beside closeReview() and syncWorkspaceThreads().
 		const stateSrc = readSrc("src/view/state.ts");
-		expect(stateSrc).toMatch(/closeReview\(\);\s*resetTidy\(\);\s*syncWorkspaceThreads\(canonical\(workspace\.root\)\);/);
+		expect(stateSrc).toMatch(/closeReview\(\);\s*resetTidy\(\);\s*syncWorkspaceThreads\(canonical\(nextKey\), nextKey\);/);
 	});
 });
 

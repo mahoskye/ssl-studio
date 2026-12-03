@@ -222,3 +222,25 @@ export const dockedView = <T extends string>(shown: T, docked: readonly T[]): T 
  * neither is taken for showing.
  */
 export const crowdedSides = (open: { left: boolean; right: boolean }, fit: { left: number; right: number }): { left: boolean; right: boolean } => ({ left: open.left && !fit.left, right: open.right && !fit.right });
+
+/** Formats the native window / browser tab title for the active center surface, document, and workspace. */
+export function formatWindowTitle(opts: {
+	centerView: "editors" | "graph" | "welcome" | "settings" | "customizations";
+	workspaceName?: string | null;
+	activeFileLabel?: string;
+}): string {
+	const viewLabel =
+		opts.centerView === "graph"
+			? "Call Graph"
+			: opts.centerView === "welcome"
+				? "Projects"
+				: opts.centerView === "settings"
+					? "Settings"
+					: opts.centerView === "customizations"
+						? "Agent Customizations"
+						: opts.activeFileLabel || "";
+	if (!opts.workspaceName) {
+		return viewLabel && opts.centerView !== "welcome" ? `${viewLabel} — SSL Studio` : "SSL Studio";
+	}
+	return viewLabel ? `${viewLabel} — ${opts.workspaceName} — SSL Studio` : `${opts.workspaceName} — SSL Studio`;
+}

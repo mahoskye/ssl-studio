@@ -6,12 +6,13 @@ import { jsonProblem } from "../../shared/jsonCheck";
 import type { SettingsScope } from "../../shared/protocol";
 import { backend } from "../backend";
 import { Icon } from "../Icon";
-import { loadSettings, notify, openFile, state } from "../state";
+import { loadSettings, notify, openFile, state, syncLivePreviewMode } from "../state";
 
 export function SettingsJsonEditor(props: {
 	scope: SettingsScope;
 	folderRoot?: string;
 	readOnly?: boolean;
+	onBeforeSave?: (scope: SettingsScope) => void;
 	onSaved: (scope: SettingsScope, prevEffectiveModel?: string) => Promise<void> | void;
 	onSwitchToUi: () => void;
 }) {
@@ -99,6 +100,7 @@ export function SettingsJsonEditor(props: {
 		const savedRoot = snapshot(state).workspace?.root ?? "";
 		const myEditSeq = editSeq;
 		const prevEffectiveModel = snapshot(state).settings.agentModel;
+		const prevLivePreview = snapshot(state).settings.livePreview !== false;
 		const textToSave = draft();
 		const isStillShowing = () =>
 			!disposed &&
@@ -109,8 +111,11 @@ export function SettingsJsonEditor(props: {
 		setError("");
 		const scopeLabel = savedScope === "folder" ? "Folder" : savedScope === "workspace" ? "Workspace" : "User";
 		try {
+			props.onBeforeSave?.(savedScope);
 			const res = await backend.saveSettingsFile(savedScope, textToSave, savedFolderRoot);
 			await loadSettings();
+			const nextLivePreview = snapshot(state).settings.livePreview !== false;
+			if (nextLivePreview !== prevLivePreview) syncLivePreviewMode(nextLivePreview);
 			if (isStillShowing()) {
 				await reload(savedScope, savedFolderRoot, myEditSeq);
 			}

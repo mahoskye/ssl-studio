@@ -14,6 +14,17 @@ import { canonical, closeTab, displayName, isInsideWorkspace, isPathReadOnly, is
 import { closeComparison, review } from "./Review";
 import { tabLabels } from "./tabs";
 
+/** Computes the next tab index for roving-tabindex navigation inside a horizontal `role="tablist"`. */
+export function nextTabStripIndex(count: number, current: number, key: string): number | null {
+	if (count <= 0) return null;
+	const clamped = Math.max(0, Math.min(current, count - 1));
+	if (key === "ArrowRight") return (clamped + 1) % count;
+	if (key === "ArrowLeft") return (clamped - 1 + count) % count;
+	if (key === "Home") return 0;
+	if (key === "End") return count - 1;
+	return null;
+}
+
 export function CenterTabStrip(props: {
 	title: string;
 	tooltip?: string;
@@ -28,6 +39,22 @@ export function CenterTabStrip(props: {
 	const middleClose = createMiddleCloseTracker();
 	const [canScrollLeft, setCanScrollLeft] = createSignal(false);
 	const [canScrollRight, setCanScrollRight] = createSignal(false);
+	const [focusedTab, setFocusedTab] = createSignal<string>("__virtual__");
+	const tabKeys = createMemo(() => [...group().tabs, "__virtual__"]);
+	const activeFocusKey = createMemo(() => (tabKeys().includes(focusedTab()) ? focusedTab() : "__virtual__"));
+	const handleTabListKeyDown = (e: KeyboardEvent, currentKey: string) => {
+		const keys = tabKeys();
+		const idx = keys.indexOf(currentKey);
+		const next = nextTabStripIndex(keys.length, idx >= 0 ? idx : keys.length - 1, e.key);
+		if (next === null) return false;
+		e.preventDefault();
+		const targetKey = keys[next]!;
+		setFocusedTab(targetKey);
+		const el = tabsHost?.querySelectorAll<HTMLElement>('[role="tab"]')[next];
+		el?.focus();
+		el?.scrollIntoView({ block: "nearest", inline: "nearest" });
+		return true;
+	};
 	const updateTabOverflow = () => {
 		const el = tabsHost;
 		if (!el) return (setCanScrollLeft(false), setCanScrollRight(false));
@@ -205,8 +232,20 @@ export function CenterTabStrip(props: {
 									]}
 									role="tab"
 									aria-selected="false"
-									tabindex={-1}
+									tabindex={activeFocusKey() === path ? 0 : -1}
 									title={path}
+									onFocus={() => setFocusedTab(path)}
+									onKeyDown={(e) => {
+										if (handleTabListKeyDown(e, path)) return;
+										if (e.key === "Enter" || e.key === " ") {
+											if (e.target instanceof Element && e.target.closest("button")) return;
+											e.preventDefault();
+											activateFile(path);
+										} else if (e.key === "Escape") {
+											e.preventDefault();
+											props.onClose();
+										}
+									}}
 									onMouseDown={(e) => {
 										if (e.button === 1) {
 											e.preventDefault();
@@ -282,8 +321,9 @@ export function CenterTabStrip(props: {
 							class="tab active virtual-tab"
 							role="tab"
 							aria-selected="true"
-							tabindex={0}
+							tabindex={activeFocusKey() === "__virtual__" ? 0 : -1}
 							title={props.tooltip ?? props.title}
+							onFocus={() => setFocusedTab("__virtual__")}
 							onMouseDown={(e) => {
 								if (e.button === 1) {
 									e.preventDefault();
@@ -305,6 +345,7 @@ export function CenterTabStrip(props: {
 								middleClose.auxClick("__virtual__", () => props.onClose());
 							}}
 							onKeyDown={(e) => {
+								if (handleTabListKeyDown(e, "__virtual__")) return;
 								if (e.key === "Escape") {
 									e.preventDefault();
 									props.onClose();

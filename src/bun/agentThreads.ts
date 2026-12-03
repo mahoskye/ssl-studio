@@ -10,6 +10,7 @@ import type { AgentThreadEntryRecord, AgentThreadRecord, AgentThreadSummary } fr
 import { historyKey } from "./history";
 import { dirs } from "./paths";
 import { Serial } from "./serial";
+import { fileKey } from "./workspace";
 
 export const DEFAULT_MAX_AGENT_THREADS = 100;
 export const DEFAULT_MAX_AGENT_ENTRIES_PER_THREAD = 500;
@@ -57,6 +58,8 @@ export type AgentThreadsOptions = {
 	maxEntriesPerThread?: number;
 	maxAgeMs?: number;
 	workspaceBudgetBytes?: number;
+	/** Optional workspace identity path (e.g. `.ssl-workspace` file) so saved workspaces keep threads across Primary switches. */
+	workspaceId?: string;
 };
 
 type ThreadRow = {
@@ -85,6 +88,7 @@ type EntryJoinRow = {
 };
 
 export class AgentThreadsStore {
+	readonly workspaceId: string;
 	private normalizedRoot: string;
 	private rootKey: string;
 	private dbPath: string;
@@ -102,7 +106,11 @@ export class AgentThreadsStore {
 		options?: AgentThreadsOptions,
 	) {
 		this.normalizedRoot = resolve(root);
-		this.rootKey = historyKey(this.normalizedRoot, this.normalizedRoot).rootKey;
+		this.workspaceId = options?.workspaceId ? resolve(options.workspaceId) : this.normalizedRoot;
+		this.rootKey =
+			this.workspaceId === this.normalizedRoot
+				? historyKey(this.normalizedRoot, this.normalizedRoot).rootKey
+				: createHash("sha256").update(fileKey(this.workspaceId)).digest("hex").slice(0, 16);
 		this.dbPath = join(this.base, `${this.rootKey}.sqlite`);
 		this.maxThreads = Math.max(1, options?.maxThreads ?? DEFAULT_MAX_AGENT_THREADS);
 		this.maxEntriesPerThread = Math.max(1, options?.maxEntriesPerThread ?? DEFAULT_MAX_AGENT_ENTRIES_PER_THREAD);

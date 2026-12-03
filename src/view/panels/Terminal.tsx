@@ -13,7 +13,7 @@ import { ask } from "../dialogs";
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
 import { chooseFromMenu } from "./RowMenu";
-import { isMultiRootWorkspace, notify, state, workspaceFolders } from "../state";
+import { isMultiRootWorkspace, notify, state, workspaceFolders, workspaceKey } from "../state";
 
 type TerminalRuntime = {
 	id: string;
@@ -566,14 +566,14 @@ export function Terminal() {
 		});
 	};
 
-	// Reset client runtimes cleanly whenever the open workspace changes.
+	// Reset client runtimes cleanly whenever the open workspace identity changes (keeps live shells across Primary switches in a saved workspace).
 	createEffect(
-		() => state.workspace?.root ?? null,
-		(root) => {
-			if (trackedWorkspaceRoot !== null && root !== trackedWorkspaceRoot) {
+		() => workspaceKey(state.workspace) || null,
+		(key) => {
+			if (trackedWorkspaceRoot !== null && key !== trackedWorkspaceRoot) {
 				resetAllTerminalViews();
 			}
-			trackedWorkspaceRoot = root;
+			trackedWorkspaceRoot = key;
 		},
 	);
 

@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import type { DebugBreakpoint, DebugParamInput, DebugPersistedState } from "../shared/debugProtocol";
+import { sameWorkspaceId } from "../shared/workspaceFile";
 import { historyKey } from "./history";
 import { dirs } from "./paths";
 import { Serial } from "./serial";
@@ -175,10 +176,20 @@ function isCorruptSqliteError(err: unknown): boolean {
 	);
 }
 
+function normalizeWorkspaceIdForStore(rawId: string): { id: string; key: string } {
+	// On POSIX, avoid calling path.resolve() on synthetic/Windows drive or UNC paths (e.g. C:\Work\App.ssl-workspace).
+	if (process.platform !== "win32" && (/^[a-zA-Z]:[\\/]/.test(rawId) || rawId.startsWith("\\\\"))) {
+		return { id: rawId, key: rawId.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() };
+	}
+	const resolved = resolve(rawId);
+	return { id: resolved, key: fileKey(resolved) };
+}
+
 export class DebugStateStore {
 	readonly root: string;
 	readonly workspaceId: string;
 	private readonly rootFileKey: string;
+	private readonly workspaceIdFileKey: string;
 	private readonly getRoots: () => readonly string[];
 	private dbPath: string;
 	private db: Database | null = null;
@@ -188,20 +199,38 @@ export class DebugStateStore {
 	constructor(workspaceRoot: string, opts?: { workspaceId?: string; getRoots?: () => readonly string[] }) {
 		this.root = resolve(workspaceRoot);
 		this.rootFileKey = fileKey(this.root);
-		this.workspaceId = opts?.workspaceId ?? this.root;
+		if (opts?.workspaceId) {
+			const norm = normalizeWorkspaceIdForStore(opts.workspaceId);
+			this.workspaceId = norm.id;
+			this.workspaceIdFileKey = norm.key;
+		} else {
+			this.workspaceId = this.root;
+			this.workspaceIdFileKey = this.rootFileKey;
+		}
 		this.getRoots = opts?.getRoots ?? (() => [this.root]);
 		const key =
-			this.workspaceId === this.root
+			this.workspaceIdFileKey === this.rootFileKey
 				? historyKey(this.root, this.root).rootKey
-				: createHash("sha256").update(this.workspaceId).digest("hex").slice(0, 16);
-		this.dbPath = join(dirs.data, "debug", `${key}.sqlite`);
+				: createHash("sha256").update(this.workspaceIdFileKey).digest("hex").slice(0, 16);
+		const normalizedPath = join(dirs.data, "debug", `${key}.sqlite`);
+		// Preserve backwards compatibility if an existing DB was written under the pre-normalization workspaceId hash.
+		if (!existsSync(normalizedPath) && opts?.workspaceId && this.workspaceIdFileKey !== this.rootFileKey) {
+			const legacyKey = createHash("sha256").update(opts.workspaceId).digest("hex").slice(0, 16);
+			const legacyPath = join(dirs.data, "debug", `${legacyKey}.sqlite`);
+			if (legacyPath !== normalizedPath && existsSync(legacyPath)) {
+				this.dbPath = legacyPath;
+				return;
+			}
+		}
+		this.dbPath = normalizedPath;
 	}
 
 	private assertRoot(expectedRoot?: string): boolean {
 		if (this.closed) return false;
 		if (!expectedRoot) return true;
-		if (expectedRoot === this.workspaceId) return true;
-		return fileKey(expectedRoot) === this.rootFileKey;
+		if (sameWorkspaceId(expectedRoot, this.workspaceId)) return true;
+		const expectedKey = normalizeWorkspaceIdForStore(expectedRoot).key;
+		return expectedKey === this.workspaceIdFileKey || expectedKey === this.rootFileKey;
 	}
 
 	private closeHandle() {
@@ -334,6 +363,36 @@ export class DebugStateStore {
 					return;
 				}
 				throw err;
+			}
+		});
+	}
+
+	/** Lazily prunes persisted breakpoints/fixtures outside current workspace roots on disk without creating a DB if none exists. */
+	async pruneToCurrentRoots(): Promise<void> {
+		if (this.closed) return;
+		await debugStoreSerial.run(this.dbPath, async () => {
+			if (this.closed) return;
+			try {
+				const db = this.openDb(false);
+				if (!db) return;
+				const row = db.query("SELECT json FROM debug_state WHERE key = ?").get(STATE_KEY) as { json?: string } | null;
+				if (!row?.json) return;
+				const clean = sanitizePersistedDebugState(JSON.parse(row.json), this.getRoots());
+				const nextJson = JSON.stringify(clean);
+				if (nextJson === row.json) return;
+				const now = Date.now();
+				db.transaction(() => {
+					db.query("INSERT INTO debug_state (key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at").run(
+						STATE_KEY,
+						nextJson,
+						now,
+					);
+				})();
+				db.exec("PRAGMA incremental_vacuum(64);");
+			} catch (err) {
+				if (isCorruptSqliteError(err)) {
+					this.quarantineCorruptDb();
+				}
 			}
 		});
 	}

@@ -2,7 +2,7 @@
 import { createStore, snapshot } from "solid-js";
 import type { AgentModel, AgentReply, AgentStatus, AgentThreadRecord, AgentThreadSummary } from "../../shared/protocol";
 import { backend, on } from "../backend";
-import { canonical, log, notify, saveSetting, state } from "../state";
+import { canonical, log, notify, saveSetting, state, workspaceKey } from "../state";
 import { choose } from "../dialogs";
 import { looksCut } from "../plan/assist";
 import { attempt, cutNote, decideModel, errorText, Turns } from "./logic";
@@ -494,10 +494,11 @@ export function syncWorkspaceThreads(canonRoot: string | null, rawRoot?: string 
 	const loadSeq = ++threadLoadSeq;
 	streaming.clear();
 	activeWorkspaceKey = canonRoot;
+	const curWsKey = workspaceKey(snapshot(state).workspace);
 	const resolvedRaw =
 		rawRoot ??
-		(canonRoot && snapshot(state).workspace?.root && canonical(snapshot(state).workspace!.root) === canonRoot
-			? snapshot(state).workspace!.root
+		(canonRoot && curWsKey && canonical(curWsKey) === canonRoot
+			? curWsKey
 			: canonRoot);
 	activeRawRoot = resolvedRaw;
 	if (!canonRoot) {
@@ -931,9 +932,9 @@ export async function ask(
 		return null;
 	}
 	const channel = options.channel ?? "chat";
-	const root = snapshot(state).workspace?.root;
-	if (activeWorkspaceKey === null && root) {
-		syncWorkspaceThreads(canonical(root), root);
+	const curWsKey = workspaceKey(snapshot(state).workspace);
+	if (activeWorkspaceKey === null && curWsKey) {
+		syncWorkspaceThreads(canonical(curWsKey), curWsKey);
 	}
 	if (channel === "chat") {
 		threadLoadSeq++;

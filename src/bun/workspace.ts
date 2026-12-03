@@ -295,6 +295,41 @@ export function markProcessOwnWrite(full: string) {
 	sharedOwnWrites.set(fileKey(full), now);
 }
 
+/**
+ * Runs `work` while holding serialized write locks on every path in `paths` (and waiting for
+ * in-flight saves inside any directory among `paths` to go quiet), shared across all roots.
+ */
+export async function heldAcrossPaths<T>(paths: string[], work: () => Promise<T> | T, labelRoot?: string): Promise<T> {
+	const quiet = async <R>(folders: string[], own: string[], fn: () => Promise<R> | R): Promise<R> => {
+		const inside = folders.map((folder) => withSep(fileKey(folder)));
+		const until = Date.now() + WorkspaceFiles.quietMs;
+		for (;;) {
+			const pending = writes.pending((other) => !own.includes(other) && inside.some((folder) => other.startsWith(folder)));
+			if (!pending.length) return fn();
+			const left = until - Date.now();
+			if (left <= 0) {
+				const names = folders.map((folder) => (labelRoot ? relative(labelRoot, folder) || basename(folder) : basename(folder))).join(", ");
+				throw new Error(`${names} is being saved into without a pause, so nothing was done to it. Try again in a moment.`);
+			}
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			await Promise.race([Promise.all(pending), new Promise<void>((resolve) => (timer = setTimeout(resolve, left)))]);
+			clearTimeout(timer);
+		}
+	};
+	const folders = paths.filter(isFolder);
+	const keys = [...new Set(paths.map(fileKey))];
+	if (folders.length) await quiet(folders, keys, () => undefined);
+	let letGo!: () => void;
+	const done = new Promise<void>((resolve) => (letGo = resolve));
+	const taken = keys.map((key) => new Promise<void>((got) => void writes.run(key, () => (got(), done))));
+	try {
+		await Promise.all(taken);
+		return await (folders.length ? quiet(folders, keys, work) : work());
+	} finally {
+		letGo();
+	}
+}
+
 export class WorkspaceFiles {
 	readonly root: string;
 	readonly realRoot: string;
@@ -428,47 +463,8 @@ export class WorkspaceFiles {
 	 * saved when the work starts (moved or thrown away in the middle of a save inside it, the folder would have come
 	 * back with that one file in it).
 	 */
-	private async held<T>(paths: string[], work: () => Promise<T> | T): Promise<T> {
-		const folders = paths.filter(isFolder);
-		const keys = [...new Set(paths.map(fileKey))];
-		// A folder is waited for before the files are taken, so that work on it does not hold its own name while it
-		// waits; and looked at once more when they are held, for a save asked for in between.
-		if (folders.length) await this.quiet(folders, keys, () => undefined);
-		// A place is taken in every file's line in this one turn (with no folder among them, the turn the work was
-		// asked for): work and saves of one file keep the order they were asked in, whatever the files are called,
-		// and two pieces of work on the same files stand in the same order in every line, so neither waits for the
-		// other without end. Each place is kept until the work is done.
-		let letGo!: () => void;
-		const done = new Promise<void>((resolve) => (letGo = resolve));
-		const taken = keys.map((key) => new Promise<void>((got) => void writes.run(key, () => (got(), done))));
-		try {
-			await Promise.all(taken);
-			return await (folders.length ? this.quiet(folders, keys, work) : work());
-		} finally {
-			letGo();
-		}
-	}
-
-	/**
-	 * Waits until nothing in these folders is being saved or waiting to be (the files this work holds itself
-	 * apart), and then does the work in the same turn as that last look: nothing can be asked for between the two.
-	 * Not for ever: a folder saved into without a pause for this long, or held by work that is itself waiting for
-	 * this (two folders moved into each other at once), is said to be busy, and the work is not done.
-	 */
-	private async quiet<T>(folders: string[], own: string[], work: () => Promise<T> | T): Promise<T> {
-		const inside = folders.map((folder) => withSep(fileKey(folder)));
-		const until = Date.now() + WorkspaceFiles.quietMs;
-		for (;;) {
-			const pending = writes.pending((other) => !own.includes(other) && inside.some((folder) => other.startsWith(folder)));
-			if (!pending.length) return work();
-			const left = until - Date.now();
-			if (left <= 0) throw new Error(`${folders.map((folder) => relative(this.root, folder) || basename(folder)).join(", ")} is being saved into without a pause, so nothing was done to it. Try again in a moment.`);
-			// Until what is under way has ended, or the time is up, whichever comes first: what is waited for may
-			// itself be waiting for this.
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			await Promise.race([Promise.all(pending), new Promise<void>((resolve) => (timer = setTimeout(resolve, left)))]);
-			clearTimeout(timer);
-		}
+	private held<T>(paths: string[], work: () => Promise<T> | T): Promise<T> {
+		return heldAcrossPaths(paths, work, this.root);
 	}
 
 	private markOwnWrite(full: string) {

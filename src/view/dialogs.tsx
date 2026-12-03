@@ -13,6 +13,7 @@ import {
 	toggleMultiSelectIndex,
 } from "../shared/contextMenu";
 import { baseName, dirName, isInside, relativeTo } from "../shared/paths";
+import { isPlainListJumpKey } from "../shared/quickPrefix";
 import { backend } from "./backend";
 import {
 	defaultButton,
@@ -29,7 +30,7 @@ import { FileMark } from "./FileMark";
 import { Icon, type IconName } from "./Icon";
 import { Modal } from "./modal";
 import { fileTier, matchWords } from "./quickRank";
-import { canonical, relativeInWorkspace, workspaceFolders } from "./state";
+import { canonical, isPathReadOnly, relativeInWorkspace, workspaceFolders } from "./state";
 
 const [activeOverlay, setActiveOverlay] = createSignal<DialogOverlay | null>(null);
 const queue = DialogQueue.unified(setActiveOverlay);
@@ -206,8 +207,8 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 						else if (e.key === "ArrowUp") (e.preventDefault(), move(-1));
 						else if (e.key === "PageDown") (e.preventDefault(), move(8));
 						else if (e.key === "PageUp") (e.preventDefault(), move(-8));
-						else if (e.key === "Home" && !query()) (e.preventDefault(), setSelected(0));
-						else if (e.key === "End" && !query()) (e.preventDefault(), setSelected(Math.max(0, filtered().length - 1)));
+						else if (isPlainListJumpKey(e) === "Home" && !query()) (e.preventDefault(), setSelected(0));
+						else if (isPlainListJumpKey(e) === "End" && !query()) (e.preventDefault(), setSelected(Math.max(0, filtered().length - 1)));
 						else if (e.key === "Enter") (e.preventDefault(), e.stopPropagation(), pick(filtered()[selected()]));
 					}}
 				/>
@@ -443,8 +444,8 @@ function QuickPickManyModal(props: { req: QuickPickManyRequest }) {
 					else if (e.key === "ArrowUp") (e.preventDefault(), move(-1));
 					else if (e.key === "PageDown") (e.preventDefault(), move(8));
 					else if (e.key === "PageUp") (e.preventDefault(), move(-8));
-					else if (e.key === "Home" && !query()) (e.preventDefault(), setNavigatingList(true), setFocused(0));
-					else if (e.key === "End" && !query()) (e.preventDefault(), setNavigatingList(true), setFocused(Math.max(0, filtered().length - 1)));
+					else if (isPlainListJumpKey(e) === "Home" && !query()) (e.preventDefault(), setNavigatingList(true), setFocused(0));
+					else if (isPlainListJumpKey(e) === "End" && !query()) (e.preventDefault(), setNavigatingList(true), setFocused(Math.max(0, filtered().length - 1)));
 					else if (e.key === " " && (!query() || navigatingList())) {
 						e.preventDefault();
 						toggleFocused();
@@ -698,7 +699,7 @@ function FileBrowserModal(props: { req: FileBrowserRequest }) {
 									}}
 								>
 									<span>{folder.name}</span>
-									<Show when={folder.readOnly}>
+									<Show when={isPathReadOnly(folder.path)}>
 										<Icon name="lock" />
 									</Show>
 								</button>
@@ -747,8 +748,8 @@ function FileBrowserModal(props: { req: FileBrowserRequest }) {
 					else if (e.key === "ArrowUp") (e.preventDefault(), move(-1));
 					else if (e.key === "PageDown") (e.preventDefault(), move(8));
 					else if (e.key === "PageUp") (e.preventDefault(), move(-8));
-					else if (e.key === "Home" && !query()) (e.preventDefault(), setSelected(0));
-					else if (e.key === "End" && !query()) (e.preventDefault(), setSelected(Math.max(0, rows().length - 1)));
+					else if (isPlainListJumpKey(e) === "Home" && !query()) (e.preventDefault(), setSelected(0));
+					else if (isPlainListJumpKey(e) === "End" && !query()) (e.preventDefault(), setSelected(Math.max(0, rows().length - 1)));
 					else if (e.key === "Backspace" && !query() && canonical(dir()) !== canonical(activeRoot())) {
 						e.preventDefault();
 						const parent = dirName(dir());
@@ -921,8 +922,8 @@ function ChooseQuickPick(props: { request: Request }) {
 						else if (e.key === "ArrowUp") (e.preventDefault(), move(-1));
 						else if (e.key === "PageDown") (e.preventDefault(), move(8));
 						else if (e.key === "PageUp") (e.preventDefault(), move(-8));
-						else if (e.key === "Home" && !query() && filtered().length) (e.preventDefault(), setExplicitPick(true), setSelected(0));
-						else if (e.key === "End" && !query() && filtered().length) (e.preventDefault(), setExplicitPick(true), setSelected(filtered().length - 1));
+						else if (isPlainListJumpKey(e) === "Home" && !query() && filtered().length) (e.preventDefault(), setExplicitPick(true), setSelected(0));
+						else if (isPlainListJumpKey(e) === "End" && !query() && filtered().length) (e.preventDefault(), setExplicitPick(true), setSelected(filtered().length - 1));
 						else if (e.key === "Enter") {
 							e.preventDefault();
 							e.stopPropagation();

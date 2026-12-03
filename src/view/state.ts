@@ -9,12 +9,13 @@ import {
 	isPathInReadOnlyFolder,
 	isWorkspaceFilePath,
 	primaryFolderOf,
+	readOnlyFolderForPath as findReadOnlyFolder,
 	relativeInWorkspace as relativeInWs,
 	workspaceFoldersOf,
 	workspaceKeyOf,
 } from "../shared/workspaceFile";
 import { inferOutputChannel, inferOutputLevel, type OutputChannelId, type OutputChannelSelection, type OutputEntry, type OutputLevel } from "../shared/outputChannels";
-import { backend, on } from "./backend";
+import { backend, inApp, on } from "./backend";
 import { removeRecentGroup, resetRecentTabs } from "./recentTabs";
 import { monaco } from "./editor/monaco";
 import { languageFor, setFormattingHost } from "./editor/languages";
@@ -27,7 +28,7 @@ import { changedRanges, FORMAT_WHOLE_UP_TO, minimalReplace } from "./lsp/edits";
 import { ask, choose } from "./dialogs";
 import { closeComparison, closeReview, openReview } from "./editor/Review";
 import { flushCurrentThread, resetChatSession, syncWorkspaceThreads } from "./agent/store";
-import { flushDebugPersistedState, syncDebugWorkspace } from "./debug/store";
+import { flushDebugPersistedState, migrateDebugWorkspaceKey, pruneDebugStateForWorkspace, syncDebugWorkspace } from "./debug/store";
 import { resetTidy } from "./agent/tidy";
 import { resetBuildRuns } from "./plan/buildRun";
 import { resetAssists } from "./plan/run";
@@ -98,6 +99,8 @@ type Doc = {
 	validatorDispose?: () => void;
 	/** Of a data source read as SQL: the line (from 0) its SQL starts on (ADR 0038). Not set for one that is SSL. */
 	sqlBodyLine?: number;
+	/** True once `starlims-lsp` answered `lexicalTokens` for the current document version (distinguishes confirmed SSL `.ds` from offline LSP). */
+	sqlBodyChecked?: boolean;
 	/** The language mode was chosen by hand. Nothing changes it then but another choice. */
 	languageChosen?: boolean;
 };
@@ -239,8 +242,58 @@ export const isInsideWorkspace = (path: string, ws: Workspace | null = state.wor
 export const isPathReadOnly = (path: string | null | undefined, ws: Workspace | null = state.workspace): boolean =>
 	Boolean(path && !isUntitled(path) && isPathInReadOnlyFolder(workspaceFoldersOf(ws), path));
 
-/** True when the Primary workspace folder is marked read-only. */
-export const isPrimaryReadOnly = (ws: Workspace | null = state.workspace): boolean => Boolean(primaryFolderOf(ws)?.readOnly);
+/** Returns the enclosing read-only workspace folder locking `path` (or null when writable). */
+export const readOnlyFolderForPath = (path: string | null | undefined, ws: Workspace | null = state.workspace): WorkspaceFolder | null =>
+	path && !isUntitled(path) ? findReadOnlyFolder(workspaceFoldersOf(ws), path) : null;
+
+/** True when the Primary workspace folder (or any enclosing ancestor root) is marked read-only. */
+export const isPrimaryReadOnly = (ws: Workspace | null = state.workspace): boolean => {
+	const pf = primaryFolderOf(ws);
+	return Boolean(pf && isPathReadOnly(pf.path, ws));
+};
+
+/** True when Workspace-scope settings cannot be written (workspace file or untitled Primary is read-only). */
+export const isWorkspaceSettingsReadOnly = (ws: Workspace | null = state.workspace): boolean => {
+	if (!ws) return false;
+	if (ws.workspaceFile) return isPathReadOnly(ws.workspaceFile, ws);
+	return isPrimaryReadOnly(ws);
+};
+
+const localLayoutKey = (key: string) => `layout.local.v1:${canonical(key)}`;
+
+/** Persists panel layout locally (browser/webview localStorage) when workspace settings are read-only. */
+export function rememberLocalLayout(wsKey: string, layout: Settings["layout"]) {
+	remember(localLayoutKey(wsKey), JSON.stringify(layout));
+}
+
+/** Recalls a local layout fallback saved for a read-only workspace, sanitizing corrupt or wrong-typed fields. */
+export function recallLocalLayout(wsKey: string): Partial<Settings["layout"]> | null {
+	const raw = recall(localLayoutKey(wsKey));
+	if (!raw) return null;
+	try {
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+		const src = parsed as Record<string, unknown>;
+		const out: Partial<Settings["layout"]> = {};
+		if (typeof src.left === "boolean") out.left = src.left;
+		if (typeof src.right === "boolean") out.right = src.right;
+		if (typeof src.bottom === "boolean") out.bottom = src.bottom;
+		if (typeof src.leftWidth === "number" && Number.isFinite(src.leftWidth) && src.leftWidth > 0) out.leftWidth = src.leftWidth;
+		if (typeof src.rightWidth === "number" && Number.isFinite(src.rightWidth) && src.rightWidth > 0) out.rightWidth = src.rightWidth;
+		if (typeof src.bottomHeight === "number" && Number.isFinite(src.bottomHeight) && src.bottomHeight > 0) out.bottomHeight = src.bottomHeight;
+		if (src.dock && typeof src.dock === "object" && !Array.isArray(src.dock)) {
+			const cleanDock: Partial<Record<PanelId, "left" | "right">> = {};
+			for (const [k, v] of Object.entries(src.dock as Record<string, unknown>)) {
+				if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+				if (v === "left" || v === "right") cleanDock[k as PanelId] = v;
+			}
+			out.dock = cleanDock;
+		}
+		return out;
+	} catch {
+		return null;
+	}
+}
 
 /** Workspace-relative display path (`<folderName>/<rel>` in multi-root workspaces, `<rel>` in single-root). */
 export const relativeInWorkspace = (path: string, ws: Workspace | null = state.workspace): string => relativeInWs(workspaceFoldersOf(ws), path);
@@ -686,7 +739,7 @@ async function switchFolder(
 			if (back) {
 				session.setRoot(prevRoot, prevFolders);
 				resetChatSession(false);
-				syncDebugWorkspace(canonical(prevKey ?? prevRoot), prevRoot, true);
+				syncDebugWorkspace(canonical(prevKey ?? prevRoot), prevRoot, true, prevKey ?? prevRoot);
 				void restartLsp();
 				const names = editedMeanwhile.length === 1 ? displayName(editedMeanwhile[0]!) : `${editedMeanwhile.length} files`;
 				notify(`${workspace.name || baseName(workspace.root)} was not opened: ${names} changed while it was being opened, and the changes could not be kept. Save or discard them, then open the workspace again.`, "error");
@@ -700,14 +753,16 @@ async function switchFolder(
 	resetBuildRuns();
 	closeReview();
 	resetTidy();
-	syncWorkspaceThreads(canonical(workspace.root));
-	if (nextKey !== workspace.root) syncDebugWorkspace(canonical(nextKey), workspace.root);
+	syncWorkspaceThreads(canonical(nextKey), nextKey);
+	if (nextKey !== workspace.root) syncDebugWorkspace(canonical(nextKey), workspace.root, false, nextKey);
 	else syncDebugWorkspace(canonical(workspace.root), workspace.root);
 	if (prevKey && canonical(nextKey) === canonical(prevKey)) {
 		// Re-opening the same folder still clears backend agent & debug sessions via `workspaceChanged()`.
 		resetChatSession(false);
-		syncDebugWorkspace(canonical(nextKey), workspace.root, true);
+		syncDebugWorkspace(canonical(nextKey), workspace.root, true, nextKey);
 	}
+	folderEffectiveSettings.clear();
+	setFolderSettingsVersion((v) => v + 1);
 	settingsAsked++;
 	settingFailed = false;
 	setTabsReadyFlag(false);
@@ -797,15 +852,24 @@ async function applyLiveWorkspaceChange(
 		}
 	}
 
+	// Update workspace debug key BEFORE pruning so saves pass the new workspaceId (never dropped by assertRoot)
+	// and live mutations (Save Workspace As, untitled Primary switch/removal) preserve remaining UI debug state.
 	if (keyChanged && prevKey) {
 		// Migrate persisted tabs, views, and recent files to the new workspace key (e.g. after Save Workspace As).
 		rememberTabs();
 		rememberViews();
 		persistRecentFiles(nextKey, recentFilesSig());
-		syncDebugWorkspace(canonical(nextKey), nextWs.root);
+		syncWorkspaceThreads(canonical(nextKey), nextKey);
+		if (opts.closedFolder) pruneDebugStateForWorkspace(nextWs, false);
+		await migrateDebugWorkspaceKey(canonical(nextKey), nextWs.root, nextKey);
+	} else if (primaryChanged) {
+		if (opts.closedFolder) pruneDebugStateForWorkspace(nextWs, false);
+		await migrateDebugWorkspaceKey(canonical(nextKey), nextWs.root, nextKey);
+	} else if (opts.closedFolder) {
+		pruneDebugStateForWorkspace(nextWs);
 	}
 	if (primaryChanged) {
-		syncWorkspaceThreads(canonical(nextWs.root));
+		if (!keyChanged) resetChatSession(false);
 		await Promise.all([loadProject(), loadSettings()]);
 	} else {
 		await loadSettings();
@@ -818,6 +882,11 @@ export async function addWorkspaceFolder(
 	path?: string,
 	options?: { readOnly?: boolean; primary?: boolean; name?: string },
 ): Promise<Workspace | null> {
+	if (!path && !inApp) {
+		const entered = (await ask("Folder to add to workspace (absolute path)"))?.trim();
+		if (!entered) return null;
+		path = entered;
+	}
 	const curWs = snapshot(state).workspace;
 	if (!curWs && !options) {
 		await openFolder(path);
@@ -878,6 +947,7 @@ export async function removeWorkspaceFolder(folderPath: string): Promise<boolean
 	}
 	const prevPrimary = ws.root;
 	const prevKey = workspaceKey(ws);
+	await flushDebugPersistedState();
 	const updated = await guarded(() => backend.removeWorkspaceFolder(target.path));
 	if (!updated) return false;
 	await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey, closedFolder: target.path });
@@ -893,6 +963,7 @@ export async function setPrimaryFolder(folderPath: string): Promise<boolean> {
 	if (!target || target.primary) return false;
 	const prevPrimary = ws.root;
 	const prevKey = workspaceKey(ws);
+	await flushDebugPersistedState();
 	const updated = await guarded(() => backend.setWorkspaceFolderOptions(target.path, { primary: true }));
 	if (!updated) return false;
 	await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
@@ -909,7 +980,7 @@ export async function setFolderReadOnly(folderPath: string, readOnly: boolean): 
 	if (readOnly) {
 		commitPendingEdits();
 		const dirtyInFolder = snapshotUnsavedPaths().filter(
-			(p) => !isUntitled(p) && folderForPath(p, ws)?.path === target.path,
+			(p) => !isUntitled(p) && isInside(target.path, p),
 		);
 		if (dirtyInFolder.length) {
 			const choice = await choose(
@@ -974,7 +1045,7 @@ export async function saveWorkspaceAs(dir?: string, fileName?: string): Promise<
 	let targetName = fileName;
 	if (!targetDir && !targetName) {
 		const primary = primaryFolder(ws);
-		const writableDefault = workspaceFolders(ws).find((f) => !f.readOnly) ?? primary;
+		const writableDefault = workspaceFolders(ws).find((f) => !isPathReadOnly(f.path, ws)) ?? primary;
 		const suggestedStem = ws.workspaceFile
 			? baseName(ws.workspaceFile)
 			: `${primary?.name ?? ws.name}.ssl-workspace`;
@@ -984,7 +1055,11 @@ export async function saveWorkspaceAs(dir?: string, fileName?: string): Promise<
 			targetName = isWorkspaceFilePath(entered) ? entered : `${entered}.ssl-workspace`;
 			// Leave `targetDir` undefined so desktop host opens native folder picker.
 		} else {
-			const defaultPath = writableDefault ? joinPath(writableDefault.path, suggestedStem) : suggestedStem;
+			const reusableExisting =
+				ws.workspaceFile && isInsideWorkspace(ws.workspaceFile, ws) && !isPathReadOnly(ws.workspaceFile, ws)
+					? ws.workspaceFile
+					: null;
+			const defaultPath = reusableExisting ?? (writableDefault ? joinPath(writableDefault.path, suggestedStem) : suggestedStem);
 			const entered = (await ask("Save workspace file as (.ssl-workspace)", defaultPath))?.trim();
 			if (!entered) return null;
 			targetDir = isWorkspaceFilePath(entered) ? entered : `${entered}.ssl-workspace`;
@@ -992,6 +1067,7 @@ export async function saveWorkspaceAs(dir?: string, fileName?: string): Promise<
 	}
 	const prevPrimary = ws.root;
 	const prevKey = workspaceKey(ws);
+	await flushDebugPersistedState();
 	const updated = await guarded(() => backend.saveWorkspaceAs(targetDir, targetName));
 	if (!updated) return null;
 	await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
@@ -1019,7 +1095,10 @@ export async function closeWorkspace(): Promise<boolean> {
 		resetBuildRuns();
 		closeReview();
 		resetTidy();
-		resetChatSession(false);
+		syncWorkspaceThreads(null);
+		syncDebugWorkspace(null, null);
+		folderEffectiveSettings.clear();
+		setFolderSettingsVersion((v) => v + 1);
 		settingsAsked++;
 		settingFailed = false;
 		setTabsReadyFlag(false);
@@ -1379,17 +1458,91 @@ async function recheckSettingsProblems() {
 	if (read && snapshot(state).workspace?.root === startRoot) saySettingsProblems(read.problems ?? []);
 }
 
+/** Workspace-level effective settings (User + Workspace, without a specific Folder override). */
+let workspaceBaseSettings: Settings = structuredClone(DEFAULT_SETTINGS);
+/** Cached per-folder effective settings keyed by canonical folder path (User + Workspace + Folder). */
+const folderEffectiveSettings = new Map<string, Settings>();
+const [folderSettingsVersion, setFolderSettingsVersion] = createSignal(0);
+export const folderSettingsNonce = folderSettingsVersion;
+
+/** Effective settings resolved for `path` (applying per-folder overrides when present). */
+export function effectiveSettingsForPath(path: string | null | undefined, ws: Workspace | null = snapshot(state).workspace): Settings {
+	void folderSettingsVersion();
+	if (path && !isUntitled(path) && ws) {
+		const folder = folderForPath(path, ws);
+		if (folder) {
+			const cached = folderEffectiveSettings.get(canonical(folder.path));
+			if (cached) return cached;
+		}
+	}
+	return workspaceBaseSettings;
+}
+
+/** Applies the active editor file's effective folder settings onto `state.settings` without altering `layout`. */
+export function syncActiveFolderSettings(ws: Workspace | null = snapshot(state).workspace) {
+	const cur = snapshot(state);
+	const active = cur.groups[cur.activeGroup]?.active ?? null;
+	const target = effectiveSettingsForPath(active, ws);
+	const { layout: _onDisk, ...rest } = target;
+	setState((s) => {
+		reconcile({ ...rest, layout: snapshot(s.settings.layout) }, null)(s.settings);
+	});
+}
+
+async function refreshFolderSettingsCache(ws: Workspace | null, startRoot: string | undefined): Promise<void> {
+	if (!ws) {
+		folderEffectiveSettings.clear();
+		setFolderSettingsVersion((v) => v + 1);
+		return;
+	}
+	const folders = workspaceFoldersOf(ws);
+	if (!ws.workspaceFile && folders.length <= 1) {
+		folderEffectiveSettings.clear();
+		setFolderSettingsVersion((v) => v + 1);
+		return;
+	}
+	const entries = await Promise.all(
+		folders.map((folder) =>
+			backend
+				.settings(folder.path)
+				.then((res) => [canonical(folder.path), structuredClone(res.effective)] as const)
+				.catch(() => null),
+		),
+	);
+	if (snapshot(state).workspace?.root !== startRoot) return;
+	folderEffectiveSettings.clear();
+	for (const entry of entries) {
+		if (entry) folderEffectiveSettings.set(entry[0], entry[1]);
+	}
+	setFolderSettingsVersion((v) => v + 1);
+}
+
 export async function loadSettings(fresh = false) {
-	const startRoot = snapshot(state).workspace?.root;
+	const startWs = snapshot(state).workspace;
+	const startRoot = startWs?.root;
 	const [{ effective, problems = [] }, themes] = await Promise.all([backend.settings(), backend.themes()]);
 	if (snapshot(state).workspace?.root !== startRoot) return;
 	// A settings file with a slip in it gives none of its settings. Without a word here the app started with the
 	// defaults and the person's own settings seemed lost, until the next change of a setting was refused.
 	saySettingsProblems(problems);
+	workspaceBaseSettings = structuredClone(effective);
 	knownSaved = { root: startRoot, settings: structuredClone(effective) };
-	const { layout: _onDisk, ...rest } = effective;
+	await refreshFolderSettingsCache(snapshot(state).workspace, startRoot);
+	if (snapshot(state).workspace?.root !== startRoot) return;
+	const cur = snapshot(state);
+	const active = cur.groups[cur.activeGroup]?.active ?? null;
+	const activeEffective = effectiveSettingsForPath(active, cur.workspace);
+	let freshEffective = activeEffective;
+	if (fresh && cur.workspace && isWorkspaceSettingsReadOnly(cur.workspace)) {
+		const wsKey = workspaceKeyOf(cur.workspace);
+		const localLayout = wsKey ? recallLocalLayout(wsKey) : null;
+		if (localLayout) {
+			freshEffective = { ...activeEffective, layout: { ...activeEffective.layout, ...localLayout } };
+		}
+	}
+	const { layout: _onDisk, ...rest } = activeEffective;
 	setState((s) => {
-		reconcile(fresh ? effective : { ...rest, layout: snapshot(s.settings.layout) }, null)(s.settings);
+		reconcile(fresh ? freshEffective : { ...rest, layout: snapshot(s.settings.layout) }, null)(s.settings);
 		s.themes = themes;
 	});
 }
@@ -1455,9 +1608,19 @@ export async function saveSetting(patch: SettingsPatch, scope: SettingsScope = "
 		settingsOut--;
 	}
 	const sameWorkspace = snapshot(state).workspace?.root === startRoot;
+	const isFolderScope = scope === "folder";
+	const resolvedFolderRoot = isFolderScope ? (folderRoot ?? startRoot) : undefined;
 	if (!effective && sameWorkspace) settingFailed = true;
 	// Whether or not it is shown (below): an answer is the settings as the save left them on disk.
-	if (effective && sameWorkspace) knownSaved = { root: startRoot, settings: structuredClone(effective) };
+	if (effective && sameWorkspace) {
+		if (isFolderScope && resolvedFolderRoot) {
+			folderEffectiveSettings.set(canonical(resolvedFolderRoot), structuredClone(effective));
+			setFolderSettingsVersion((v) => v + 1);
+		} else {
+			workspaceBaseSettings = structuredClone(effective);
+			knownSaved = { root: startRoot, settings: structuredClone(effective) };
+		}
+	}
 	// A file on record as not reading may be the one this save has just written, which then reads again: a file
 	// that does not is never written over. Left on record, the same slip made in it later was taken for the one
 	// already said, and was not said. Only a reading tells which files still do not read.
@@ -1465,13 +1628,38 @@ export async function saveSetting(patch: SettingsPatch, scope: SettingsScope = "
 	// Saves land, and answer, in the order they were asked for, and each answer is the settings as they then are:
 	// the answer to a save asked for after this one holds this one's change too, and this older answer is not put
 	// over what has been shown since.
-	if (effective && sameWorkspace && mine === settingsAsked) {
-		// What comes back is the settings as they are on disk. The layout is the view's own, and is saved a moment
-		// after it changes (App.tsx): the one on disk may be older, and must not come back over the one on screen.
-		const { layout: _onDisk, ...rest } = effective;
-		setState((s) => {
-			reconcile("layout" in patch ? effective : { ...rest, layout: snapshot(s.settings.layout) }, null)(s.settings);
-		});
+	if (effective && sameWorkspace) {
+		if (isFolderScope && resolvedFolderRoot) {
+			const cur = snapshot(state);
+			const active = cur.groups[cur.activeGroup]?.active ?? null;
+			const activeFolder = active && !isUntitled(active) ? folderForPath(active, cur.workspace) : null;
+			if (mine === settingsAsked && activeFolder && canonical(activeFolder.path) === canonical(resolvedFolderRoot)) {
+				const { layout: _onDisk, ...rest } = effective;
+				setState((s) => {
+					reconcile({ ...rest, layout: snapshot(s.settings.layout) }, null)(s.settings);
+				});
+			}
+			if ("ssl" in plainPatch || "stylePreset" in plainPatch) {
+				session.configure();
+				setHouseIndentEverywhere();
+			}
+		} else {
+			const wsNow = snapshot(state).workspace;
+			if (wsNow && (wsNow.workspaceFile || workspaceFoldersOf(wsNow).length > 1)) {
+				await refreshFolderSettingsCache(wsNow, startRoot);
+			}
+			if (mine === settingsAsked && snapshot(state).workspace?.root === startRoot) {
+				const cur = snapshot(state);
+				const active = cur.groups[cur.activeGroup]?.active ?? null;
+				const activeTarget = effectiveSettingsForPath(active, cur.workspace);
+				// What comes back is the settings as they are on disk. The layout is the view's own, and is saved a moment
+				// after it changes (App.tsx): the one on disk may be older, and must not come back over the one on screen.
+				const { layout: _onDisk, ...rest } = activeTarget;
+				setState((s) => {
+					reconcile("layout" in patch ? { ...activeTarget, layout: effective.layout } : { ...rest, layout: snapshot(s.settings.layout) }, null)(s.settings);
+				});
+			}
+		}
 	}
 	// A save that failed has said so. What is on screen may then hold a value shown at once that was never saved,
 	// or lack one from an answer passed over above: it is put back to what is on disk, once every save asked for
@@ -1480,17 +1668,36 @@ export async function saveSetting(patch: SettingsPatch, scope: SettingsScope = "
 	if (!settingsOut && settingFailed) {
 		settingFailed = false;
 		const asked = settingsAsked;
-		const curRoot = snapshot(state).workspace?.root;
+		const curWs = snapshot(state).workspace;
+		const curRoot = curWs?.root;
+		const initialActive = snapshot(state).groups[snapshot(state).activeGroup]?.active ?? null;
+		const initialFolder = initialActive && !isUntitled(initialActive) ? folderForPath(initialActive, curWs) : null;
 		let unread = "";
 		const disk = await backend.settings().then(
 			(read) => read.effective,
 			(e) => void (unread = String(e?.message ?? e)),
 		);
+		if (disk && curWs && (curWs.workspaceFile || workspaceFoldersOf(curWs).length > 1)) {
+			await refreshFolderSettingsCache(curWs, curRoot);
+		}
 		if (asked === settingsAsked && snapshot(state).workspace?.root === curRoot) {
-			if (disk) knownSaved = { root: curRoot, settings: structuredClone(disk) };
+			if (disk) {
+				workspaceBaseSettings = structuredClone(disk);
+				knownSaved = { root: curRoot, settings: structuredClone(disk) };
+			}
+			const cur = snapshot(state);
+			const active = cur.groups[cur.activeGroup]?.active ?? null;
+			const activeFolder = active && !isUntitled(active) ? folderForPath(active, cur.workspace) : initialFolder;
+			const cachedFolder = activeFolder ? folderEffectiveSettings.get(canonical(activeFolder.path)) : undefined;
 			// The disk could not be read either: what was last known to be saved is what is shown, and that is said.
 			// Left as it was, the value that was never saved stayed on screen as though it had been.
-			const saved = disk ?? (knownSaved && knownSaved.root === curRoot ? structuredClone(knownSaved.settings) : undefined);
+			const saved = disk
+				? effectiveSettingsForPath(active, cur.workspace)
+				: (cachedFolder
+					? structuredClone(cachedFolder)
+					: knownSaved && knownSaved.root === curRoot
+						? structuredClone(knownSaved.settings)
+						: undefined);
 			if (saved) {
 				const { layout: _onDisk, ...rest } = saved;
 				setState((s) => {
@@ -1584,7 +1791,8 @@ export const canonical = (path: string) => (isUntitled(path) ? path : monaco.Uri
  */
 function setHouseIndent(model: monaco.editor.ITextModel) {
 	if (model.isDisposed() || model.getLanguageId() !== "ssl") return;
-	const ssl = snapshot(state).settings.ssl;
+	const filePath = model.uri.scheme === "file" ? canonical(model.uri.fsPath) : null;
+	const ssl = effectiveSettingsForPath(filePath, snapshot(state).workspace).ssl;
 	const size = Number(getPath(ssl, "format.indentSize") ?? SERVER_DEFAULTS.format.indentSize);
 	const spaces = (getPath(ssl, "format.indentStyle") ?? SERVER_DEFAULTS.format.indentStyle) === "space";
 	model.detectIndentation(spaces, Number.isInteger(size) && size > 0 ? size : 4);
@@ -1811,6 +2019,7 @@ async function readDataSource(doc: Doc): Promise<void> {
 	if (model.isDisposed() || model.getVersionId() !== version || docs.get(doc.path) !== doc) return;
 	const body = sqlBodyStart(model.getValue(), lexical);
 	doc.sqlBodyLine = body ?? undefined;
+	doc.sqlBodyChecked = lexical !== null;
 	if (doc.languageChosen) return;
 	const now = model.getLanguageId();
 	const want = body === null ? "ssl" : isSqlLanguage(now) ? now : "sql";
@@ -1821,6 +2030,7 @@ async function readDataSource(doc: Doc): Promise<void> {
 function followDataSource(doc: Doc) {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const written = doc.model.onDidChangeContent(() => {
+		doc.sqlBodyChecked = false;
 		clearTimeout(timer);
 		timer = setTimeout(() => void readDataSource(doc), 400);
 	});
@@ -1903,6 +2113,19 @@ function attachKept(path: string, kept: KeptText, file: { text: string; mtime: n
 }
 
 session.sslSettings = () => snapshot(state).settings.ssl ?? {};
+session.sslSettingsForUri = (uri) => {
+	if (uri) {
+		try {
+			const parsed = monaco.Uri.parse(uri);
+			if (parsed.scheme === "file") {
+				return effectiveSettingsForPath(canonical(parsed.fsPath), snapshot(state).workspace).ssl ?? {};
+			}
+		} catch {
+			// Fall back to active workspace SSL settings on malformed URI.
+		}
+	}
+	return snapshot(state).settings.ssl ?? {};
+};
 session.isPathReadOnly = (p) => isPathReadOnly(p, snapshot(state).workspace);
 session.workspaceFoldersFor = (root) => {
 	const ws = snapshot(state).workspace;
@@ -2748,7 +2971,7 @@ export async function save(
 	if (isUntitled(path)) {
 		if (options.unasked) return options.unasked("it has no file name yet, and one cannot be asked for here", true), false;
 		const ws = snapshot(state).workspace;
-		const writableBase = ws ? (workspaceFolders(ws).find((f) => !f.readOnly)?.path ?? ws.root) : undefined;
+		const writableBase = ws ? (workspaceFolders(ws).find((f) => !isPathReadOnly(f.path, ws))?.path ?? ws.root) : undefined;
 		const root = writableBase ?? ws?.root;
 		const suggested = `${displayName(path)}.ssl`;
 		const entered = (await ask(root ? "Save file as (relative to workspace, or absolute path)" : "Save file as (absolute path)", suggested))?.trim();
@@ -2845,7 +3068,7 @@ export async function save(
 	// A picture, or other bytes: there is no text of it here to save.
 	if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to save here.`), options.unasked?.("it is not text"), false;
 	if (isPathReadOnly(path, snapshot(state).workspace)) {
-		const folder = folderForPath(path, snapshot(state).workspace);
+		const folder = readOnlyFolderForPath(path, snapshot(state).workspace) ?? folderForPath(path, snapshot(state).workspace);
 		notify(`“${folder?.name ?? baseName(path)}” is marked read-only. Unlock the folder to save changes.`, "error");
 		options.unasked?.("its workspace folder is read-only");
 		return false;
@@ -3050,7 +3273,7 @@ export function setDocumentLanguage(path: string, languageId: string, chosen = t
 /** Replaces a document's text with one undoable edit over the part that changed. */
 export function applyText(path: string, text: string): boolean {
 	if (isPathReadOnly(path, snapshot(state).workspace)) {
-		const folder = folderForPath(path, snapshot(state).workspace);
+		const folder = readOnlyFolderForPath(path, snapshot(state).workspace) ?? folderForPath(path, snapshot(state).workspace);
 		notify(`“${folder?.name ?? baseName(path)}” is marked read-only. Unlock the folder to edit.`, "error");
 		return false;
 	}
@@ -3228,31 +3451,174 @@ export async function fileChangedOnDisk(changed: string) {
 	}
 }
 
-// Keep workspace folder state in sync when another window/tab or backend updates workspace metadata.
-on("workspaceChanged", ({ workspace }) => {
+let remoteWorkspaceSeq = 0;
+
+/**
+ * Reconciles this view when another browser tab or the backend broadcasts `workspaceChanged`
+ * (ADR 0056 / browser-host shared-backend reconciliation).
+ */
+export async function handleRemoteWorkspaceChange(workspace: Workspace | null): Promise<void> {
 	if (foldersOpening > 0) return;
+	const seq = ++remoteWorkspaceSeq;
 	const curWs = snapshot(state).workspace;
+
 	if (!workspace) {
 		if (!curWs) return;
+		resetAssists();
+		resetBuildRuns();
+		closeReview();
+		resetTidy();
+		syncWorkspaceThreads(null);
+		syncDebugWorkspace(null, null);
+		folderEffectiveSettings.clear();
+		setFolderSettingsVersion((v) => v + 1);
+		settingsAsked++;
+		settingFailed = false;
+		setTabsReadyFlag(false);
+		closedTabs.length = 0;
+		pendingReveal.clear();
+		resetRecentTabs();
+		const oldDocs = [...docs.values()];
+		docs.clear();
+		forgetKeptRecord();
+		settingsProblemsSaid = [];
 		setState((s) => {
 			s.workspace = null;
+			s.groups = [{ tabs: [], active: null }];
+			s.activeGroup = 0;
+			s.dirty = {};
+			s.conflicts = {};
+			s.bottomMaximized = false;
+			s.centerView = "editors";
 			s.treeVersion += 1;
 			s.kindVersion += 1;
+			s.project = null;
+			s.setupDismissed = false;
 		});
+		loadRecentFilesForWorkspace(null);
+		flush();
+		clearEditorViewStates();
+		invalidateImageCache();
+		for (const doc of oldDocs) disposeDoc(doc);
 		session.reset();
+		await loadSettings(true);
+		if (seq === remoteWorkspaceSeq) notify("Workspace was closed in another tab.");
 		return;
 	}
-	const prevPrimary = curWs?.root ?? null;
+
+	const prevKey = workspaceKey(curWs);
+	const nextKey = workspaceKey(workspace) ?? workspace.root;
+	const prevFolderPaths = new Set(workspaceFolders(curWs).map((f) => canonical(f.path)));
+	const nextFolderPaths = workspaceFolders(workspace).map((f) => canonical(f.path));
+	const overlaps =
+		Boolean(curWs) &&
+		(Boolean(prevKey && canonical(prevKey) === canonical(nextKey)) ||
+			nextFolderPaths.some((p) => prevFolderPaths.has(p)));
+
+	// Full workspace switch in another tab (or opened from Welcome): cleanly tear down old docs & state first.
+	if (!curWs || !overlaps) {
+		const hadWs = Boolean(curWs);
+		resetAssists();
+		resetBuildRuns();
+		closeReview();
+		resetTidy();
+		syncWorkspaceThreads(canonical(nextKey), nextKey);
+		syncDebugWorkspace(canonical(nextKey), workspace.root, false, nextKey);
+		folderEffectiveSettings.clear();
+		setFolderSettingsVersion((v) => v + 1);
+		settingsAsked++;
+		settingFailed = false;
+		setTabsReadyFlag(false);
+		closedTabs.length = 0;
+		pendingReveal.clear();
+		resetRecentTabs();
+		const oldDocs = [...docs.values()];
+		docs.clear();
+		forgetKeptRecord();
+		settingsProblemsSaid = [];
+		setState((s) => {
+			s.workspace = workspace;
+			s.groups = [{ tabs: [], active: null }];
+			s.activeGroup = 0;
+			s.dirty = {};
+			s.conflicts = {};
+			s.bottomMaximized = false;
+			s.centerView = "editors";
+			s.treeVersion += 1;
+			s.kindVersion += 1;
+			s.project = null;
+			s.setupDismissed = false;
+		});
+		loadRecentFilesForWorkspace(nextKey);
+		void refreshRecentFolders();
+		flush();
+		clearEditorViewStates();
+		invalidateImageCache();
+		for (const doc of oldDocs) disposeDoc(doc);
+		session.reset();
+		session.setRoot(workspace.root, workspaceFolders(workspace));
+		await Promise.all([loadSettings(true), loadProject()]);
+		if (seq !== remoteWorkspaceSeq || foldersOpening > 0) return;
+		const lsp = await backend.lspState().catch(() => null);
+		if (seq !== remoteWorkspaceSeq || foldersOpening > 0) return;
+		if (lsp) {
+			setState((s) => {
+				reconcile(lsp, null)(s.lsp);
+			});
+			if (lsp.state === "running") void session.start(workspace.root).catch(() => {});
+		}
+		await restoreTabs();
+		if (hadWs && seq === remoteWorkspaceSeq) notify(`Switched to workspace “${workspace.name}” in another tab.`);
+		return;
+	}
+
+	// Same workspace mutated live in another tab (add/remove/lock/reorder/Primary/Save Workspace As).
+	const prevPrimary = curWs.root;
+	const primaryChanged = canonical(prevPrimary) !== canonical(workspace.root);
+	const keyChanged = Boolean(prevKey && canonical(prevKey) !== canonical(nextKey));
 	setState((s) => {
 		s.workspace = workspace;
 		s.treeVersion += 1;
 		s.kindVersion += 1;
 	});
 	session.setRoot(workspace.root, workspaceFolders(workspace));
-	if (prevPrimary && canonical(prevPrimary) !== canonical(workspace.root)) {
-		syncWorkspaceThreads(canonical(workspace.root));
-		void Promise.all([loadProject(), loadSettings()]);
+
+	// Close any clean open tabs belonging to folders removed in another tab.
+	const cur = snapshot(state);
+	const strandedDirty: string[] = [];
+	for (let gi = cur.groups.length - 1; gi >= 0; gi--) {
+		const tabs = [...(cur.groups[gi]?.tabs ?? [])];
+		for (const tab of tabs) {
+			if (isUntitled(tab) || isInsideWorkspace(tab, workspace)) continue;
+			if (!cur.dirty[tab]) {
+				await closeTab(tab, gi, { discard: true, pinned: true });
+			} else {
+				strandedDirty.push(tab);
+			}
+		}
 	}
+	if (seq !== remoteWorkspaceSeq || foldersOpening > 0) return;
+	if (strandedDirty.length) {
+		notify(`A folder was removed in another tab; unsaved tabs (${namesOf(strandedDirty)}) were kept open.`, "error");
+	}
+	const folderRemoved = nextFolderPaths.length < prevFolderPaths.size || [...prevFolderPaths].some((p) => !nextFolderPaths.includes(p));
+	if (keyChanged) {
+		if (folderRemoved) pruneDebugStateForWorkspace(workspace, false);
+		syncWorkspaceThreads(canonical(nextKey), nextKey);
+		await migrateDebugWorkspaceKey(canonical(nextKey), workspace.root, nextKey);
+	} else if (primaryChanged) {
+		if (folderRemoved) pruneDebugStateForWorkspace(workspace, false);
+		resetChatSession(false);
+		await migrateDebugWorkspaceKey(canonical(nextKey), workspace.root, nextKey);
+	} else if (folderRemoved) {
+		pruneDebugStateForWorkspace(workspace);
+	}
+	await (primaryChanged ? Promise.all([loadProject(), loadSettings()]) : loadSettings());
+}
+
+// Keep workspace folder state in sync when another window/tab or backend updates workspace metadata.
+on("workspaceChanged", ({ workspace }) => {
+	void handleRemoteWorkspaceChange(workspace);
 });
 
 // The backend has something to say that no call's answer carries (a save whose copy for local history was not made).
@@ -3268,6 +3634,7 @@ on("closeRequested", async () => {
 	if (closePromptOpen) return;
 	closePromptOpen = true;
 	try {
+		await flushDebugPersistedState();
 		if (await leaveUnsavedKept("Closing the window would lose them.")) await backend.closeWindow();
 	} finally {
 		closePromptOpen = false;

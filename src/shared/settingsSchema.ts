@@ -112,7 +112,7 @@ export type ParsedSettingsQuery = {
 	userOnly: boolean;
 };
 
-/** Parses VS Code-style search tokens (`@modified`, `@user`, `@workspace`, `@userOnly` / `@security`) alongside free text. */
+/** Parses VS Code-style search tokens (`@modified`, `@user`, `@workspace`, `@folder`, `@userOnly` / `@security`) alongside free text. */
 export function parseSettingsQuery(raw: string): ParsedSettingsQuery {
 	const trimmed = raw.trim();
 	if (!trimmed) return { raw, text: "", modifiedOnly: false, scopeFilter: null, userOnly: false };
@@ -125,6 +125,7 @@ export function parseSettingsQuery(raw: string): ParsedSettingsQuery {
 		if (low === "@modified") modifiedOnly = true;
 		else if (low === "@user") scopeFilter = "user";
 		else if (low === "@workspace") scopeFilter = "workspace";
+		else if (low === "@folder") scopeFilter = "folder";
 		else if (low === "@security" || low === "@useronly" || low === "@tag:useronly") userOnly = true;
 		else words.push(part);
 	}
@@ -201,6 +202,9 @@ export function isSettingDefinedInScope(key: keyof Settings, layers: SettingsLay
 	const layer = layers[scope];
 	if (!layer) return false;
 	if (key === "theme") {
+		if (scope !== "user") {
+			return layer.theme !== undefined || layer.themeMaterial !== undefined;
+		}
 		return (
 			(layer.theme !== undefined && !settingValueEqual(layer.theme, defaultValueForSetting("theme"))) ||
 			(layer.themeMaterial !== undefined && !settingValueEqual(layer.themeMaterial, defaultValueForSetting("themeMaterial")))
@@ -241,16 +245,31 @@ export function settingScopeNote(
 	hasWorkspace: boolean,
 ): { text: string; tone: "muted" | "accent" | "lock" } | null {
 	const meta = SETTINGS_SCHEMA_MAP.get(key);
-	if (USER_ONLY_SETTING_KEYS.has(key) && activeScope === "workspace") {
+	if (USER_ONLY_SETTING_KEYS.has(key) && activeScope !== "user") {
 		return {
-			text: meta?.userOnlyReason ?? "User setting only — cannot be overridden by a workspace file.",
+			text: meta?.userOnlyReason ?? "User setting only — cannot be overridden by a workspace or folder file.",
 			tone: "lock",
 		};
 	}
 	const inUser = isSettingDefinedInScope(key, layers, "user");
 	const inWs = hasWorkspace && isSettingDefinedInScope(key, layers, "workspace");
+	const inFolder = hasWorkspace && isSettingDefinedInScope(key, layers, "folder");
+	if (activeScope === "folder") {
+		if (inFolder) {
+			return {
+				text: inWs ? "Overrides Workspace setting" : inUser ? "Overrides User setting" : "Modified in Folder",
+				tone: "accent",
+			};
+		}
+		if (inWs) return { text: "Inherited from Workspace", tone: "muted" };
+		if (inUser) return { text: "Inherited from User", tone: "muted" };
+		return null;
+	}
 	if (activeScope === "user" && inWs) {
 		return { text: "Also modified in Workspace", tone: "accent" };
+	}
+	if (activeScope === "user" && inFolder) {
+		return { text: "Also modified in Folder", tone: "accent" };
 	}
 	if (activeScope === "workspace" && inWs) {
 		return { text: inUser ? "Overrides User setting" : "Modified in Workspace", tone: "accent" };
@@ -274,6 +293,7 @@ export function settingMatchesQuery(
 ): boolean {
 	if (parsed.userOnly && meta.scope !== "user") return false;
 	if (parsed.scopeFilter === "workspace" && !isSettingDefinedInScope(meta.key, layers, "workspace")) return false;
+	if (parsed.scopeFilter === "folder" && !isSettingDefinedInScope(meta.key, layers, "folder")) return false;
 	if (parsed.scopeFilter === "user" && !isSettingDefinedInScope(meta.key, layers, "user")) return false;
 	if (parsed.modifiedOnly && !isSettingModified(meta.key, layers, activeScope)) return false;
 	if (!parsed.text) return true;

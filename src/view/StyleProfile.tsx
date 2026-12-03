@@ -1,15 +1,16 @@
-// The style profile editor: the language server's `ssl` settings, per user
-// or per workspace, with the house preset (decisions 0002, 0005, 0006).
+// The style profile editor: the language server's `ssl` settings, per user,
+// per workspace, or per multi-root folder, with the house preset (decisions 0002, 0005, 0006, 0056).
 import { Icon } from "./Icon";
 import { createEffect, createMemo, createSignal, createUniqueId, For, onSettled, Show, untrack } from "solid-js";
 import { createAsyncQuery } from "./asyncQuery";
+import type { SettingsScope } from "../shared/protocol";
 import { getPath, HOUSE_STYLE, SERVER_DEFAULTS, RULE_LEVELS, SECTIONS, setPath, type Field, type PathKey } from "../shared/styleProfile";
 import { backend } from "./backend";
 import { choose } from "./dialogs";
 import { diagnostics, session } from "./lsp/session";
 import { monaco } from "./editor/monaco";
 import { Modal } from "./modal";
-import { isPathReadOnly, isPrimaryReadOnly, loadSettings, notify, state } from "./state";
+import { canonical, isMultiRootWorkspace, isPathReadOnly, isWorkspaceSettingsReadOnly, loadSettings, notify, state, workspaceFolders } from "./state";
 
 /**
  * A few untidy lines, written for this dialog, that touch what the profile
@@ -36,47 +37,128 @@ sText:=sText+aRows[nIndex][1]+chr(13);
 type LayersState = {
 	user: Record<string, any>;
 	workspace: Record<string, any>;
+	folder: Record<string, any>;
 	userPreset: "house" | "server" | undefined;
 	workspacePreset: "house" | "server" | undefined;
+	folderPreset: "house" | "server" | undefined;
 };
+
+/**
+ * True when the selected multi-root folder has its own distinct settings file separate from Workspace scope
+ * (false in single-root workspaces and for the Primary folder of an untitled multi-root workspace, which shares `.ssl-studio/settings.json`).
+ */
+export function hasSeparateStyleFolderLayer(
+	isMultiRoot: boolean,
+	hasWorkspaceFile: boolean,
+	isPrimarySelected: boolean,
+): boolean {
+	return isMultiRoot && (hasWorkspaceFile || !isPrimarySelected);
+}
+
+/** Computes higher-layer `(project: …)` / `(folder: …)` override annotations for a style profile path. */
+export function higherLayerStyleOverride(
+	scope: SettingsScope,
+	path: PathKey,
+	layers: Pick<LayersState, "workspace" | "folder">,
+	hasWorkspace: boolean,
+	hasSeparateFolder: boolean,
+): { label: string; title: string } | null {
+	if (!hasWorkspace || scope === "folder") return null;
+	const wsVal = scope === "user" ? getPath(layers.workspace, path) : undefined;
+	const folderVal = hasSeparateFolder ? getPath(layers.folder, path) : undefined;
+	if (wsVal !== undefined && folderVal !== undefined) {
+		return {
+			label: `(project: ${String(wsVal)}, folder: ${String(folderVal)})`,
+			title: `Overridden in this project (${String(wsVal)}) and selected folder (${String(folderVal)})`,
+		};
+	}
+	if (folderVal !== undefined) {
+		return {
+			label: `(folder: ${String(folderVal)})`,
+			title: `Overridden in selected folder (${String(folderVal)})`,
+		};
+	}
+	if (wsVal !== undefined) {
+		return {
+			label: `(project: ${String(wsVal)})`,
+			title: `Overridden in this project (${String(wsVal)})`,
+		};
+	}
+	return null;
+}
 
 const [open, setOpen] = createSignal(false);
 export const openStyleProfile = () => setOpen(true);
 
 export function StyleProfile() {
-	const [scope, setScope] = createSignal<"user" | "workspace">("user");
-	const [layers, setLayers] = createSignal<LayersState>({ user: {}, workspace: {}, userPreset: undefined, workspacePreset: undefined });
+	const [scope, setScope] = createSignal<SettingsScope>("user");
+	const [selectedFolderRoot, setSelectedFolderRoot] = createSignal("");
+	const [layers, setLayers] = createSignal<LayersState>({
+		user: {},
+		workspace: {},
+		folder: {},
+		userPreset: undefined,
+		workspacePreset: undefined,
+		folderPreset: undefined,
+	});
 	/** Why the settings could not be read: said in the dialog, not swallowed. */
 	const [loadError, setLoadError] = createSignal("");
 	const titleId = createUniqueId();
 	const presetId = createUniqueId();
 	let writeChain: Promise<void> = Promise.resolve();
 	let pendingWrites = 0;
+	let reloadSeq = 0;
 
-	const reload = async () => {
+	const effectiveFolderRoot = (): string | undefined => {
+		const folders = workspaceFolders();
+		if (!folders.length) return undefined;
+		const chosen = selectedFolderRoot();
+		if (chosen && folders.some((f) => canonical(f.path) === canonical(chosen))) return chosen;
+		return folders.find((f) => f.primary)?.path ?? folders[0]?.path;
+	};
+
+	const selectedFolder = createMemo(() => {
+		const root = effectiveFolderRoot();
+		if (!root) return null;
+		return workspaceFolders().find((f) => canonical(f.path) === canonical(root)) ?? null;
+	});
+
+	const reload = async (folderRoot?: string) => {
+		const seq = ++reloadSeq;
+		const targetFolder = folderRoot ?? (isMultiRootWorkspace() ? effectiveFolderRoot() : undefined);
 		try {
-			const s = await backend.settings();
+			const s = targetFolder ? await backend.settings(targetFolder) : await backend.settings();
+			if (seq !== reloadSeq) return;
 			setLayers({
 				user: s.user.ssl ?? {},
 				workspace: s.workspace.ssl ?? {},
+				folder: s.folder?.ssl ?? {},
 				userPreset: s.user.stylePreset,
 				workspacePreset: s.workspace.stylePreset,
+				folderPreset: s.folder?.stylePreset,
 			});
 			setLoadError("");
 		} catch (e: any) {
+			if (seq !== reloadSeq) return;
 			setLoadError(String(e?.message ?? e));
 		}
 	};
 	createEffect(
-		() => open(),
-		(isOpen) => {
-			if (isOpen) void reload();
+		() => [open(), state.workspace?.root ?? "", state.workspace?.workspaceFile ?? "", effectiveFolderRoot() ?? ""] as const,
+		([isOpen, , , folderRoot]) => {
+			if (isOpen) void reload(folderRoot || undefined);
 		},
 	);
 	createEffect(
 		() => !state.workspace && scope() === "workspace",
 		(reset) => {
 			if (reset) setScope("user");
+		},
+	);
+	createEffect(
+		() => (!state.workspace || !isMultiRootWorkspace()) && scope() === "folder",
+		(reset) => {
+			if (reset) setScope(state.workspace ? "workspace" : "user");
 		},
 	);
 	const current = () => layers()[scope()];
@@ -106,17 +188,18 @@ export function StyleProfile() {
 	);
 
 	// Serialize writes and apply optimistic updates to `layers()` so rapid clicks chain cleanly instead of overwriting each other.
-	const enqueueSave = (targetScope: "user" | "workspace", patch: Record<string, unknown>) => {
+	const enqueueSave = (targetScope: SettingsScope, patch: Record<string, unknown>, folderRoot?: string) => {
 		pendingWrites++;
 		const task = writeChain.then(async () => {
 			try {
-				await backend.saveSettings(targetScope, patch);
+				await backend.saveSettings(targetScope, patch, targetScope === "folder" ? folderRoot : undefined);
 			} catch (e: any) {
 				notify(String(e?.message ?? e), "error");
 			} finally {
 				pendingWrites--;
 				if (pendingWrites === 0) {
 					await Promise.all([reload(), loadSettings()]);
+					if (targetScope === "folder" && state.lsp.state === "running") session.configure();
 				}
 			}
 		});
@@ -124,15 +207,14 @@ export function StyleProfile() {
 		return task;
 	};
 
-	const workspaceReadOnly = () => {
-		const ws = state.workspace;
-		if (!ws) return false;
-		return ws.workspaceFile ? isPathReadOnly(ws.workspaceFile) : isPrimaryReadOnly();
-	};
+	const workspaceReadOnly = () => isWorkspaceSettingsReadOnly(state.workspace);
+	const folderReadOnly = () => Boolean(selectedFolder() && isPathReadOnly(selectedFolder()!.path));
+	const scopeLocked = () => (scope() === "workspace" && workspaceReadOnly()) || (scope() === "folder" && folderReadOnly());
 	const set = (path: PathKey, value: unknown) => {
 		const targetScope = scope();
-		if (targetScope === "workspace" && workspaceReadOnly()) {
-			notify("Cannot edit workspace style settings while workspace settings are read-only.", "error");
+		const targetFolder = targetScope === "folder" ? effectiveFolderRoot() : undefined;
+		if ((targetScope === "workspace" && workspaceReadOnly()) || (targetScope === "folder" && folderReadOnly())) {
+			notify("Cannot edit style settings in a read-only workspace or folder scope.", "error");
 			return;
 		}
 		let nextSsl: Record<string, any> = {};
@@ -140,43 +222,60 @@ export function StyleProfile() {
 			nextSsl = setPath(prev[targetScope], path, value);
 			return { ...prev, [targetScope]: nextSsl };
 		});
-		void enqueueSave(targetScope, { ssl: nextSsl });
+		void enqueueSave(targetScope, { ssl: nextSsl }, targetFolder);
 	};
 
 	const preset = (stylePreset: "house" | "server") => {
 		const targetScope = scope();
-		if (targetScope === "workspace" && workspaceReadOnly()) {
-			notify("Cannot edit workspace style settings while workspace settings are read-only.", "error");
+		const targetFolder = targetScope === "folder" ? effectiveFolderRoot() : undefined;
+		if ((targetScope === "workspace" && workspaceReadOnly()) || (targetScope === "folder" && folderReadOnly())) {
+			notify("Cannot edit style settings in a read-only workspace or folder scope.", "error");
 			return;
 		}
 		setLayers((prev) => ({
 			...prev,
-			...(targetScope === "user" ? { userPreset: stylePreset } : { workspacePreset: stylePreset }),
+			...(targetScope === "user"
+				? { userPreset: stylePreset }
+				: targetScope === "folder"
+					? { folderPreset: stylePreset }
+					: { workspacePreset: stylePreset }),
 		}));
-		void enqueueSave(targetScope, { stylePreset });
+		void enqueueSave(targetScope, { stylePreset }, targetFolder);
 	};
 
-	const whose = () => (scope() === "user" ? "my" : "this project's");
+	const whose = () =>
+		scope() === "user"
+			? "my"
+			: scope() === "folder"
+				? selectedFolder()
+					? `${selectedFolder()!.name}'s`
+					: "this folder's"
+				: "this project's";
 	const clearAll = async () => {
 		const targetScope = scope();
-		if (targetScope === "workspace" && workspaceReadOnly()) {
-			notify("Cannot clear workspace style settings while workspace settings are read-only.", "error");
+		const targetFolder = targetScope === "folder" ? effectiveFolderRoot() : undefined;
+		if ((targetScope === "workspace" && workspaceReadOnly()) || (targetScope === "folder" && folderReadOnly())) {
+			notify("Cannot clear style settings in a read-only workspace or folder scope.", "error");
 			return;
 		}
-		const label = targetScope === "user" ? "my" : "this project's";
+		const label = whose();
 		const answer = await choose(`Clear all of ${label} overrides? Every value goes back to what it inherits, and this cannot be undone.`, ["Clear overrides"], { danger: "Clear overrides" });
 		if (!answer) return;
 		setLayers((prev) => ({ ...prev, [targetScope]: {} }));
-		await enqueueSave(targetScope, { ssl: {} });
+		await enqueueSave(targetScope, { ssl: {} }, targetFolder);
 	};
 
 	const userBaseStyle = () => ((layers().userPreset ?? "house") === "server" ? {} : HOUSE_STYLE);
-	const effectiveBaseStyle = () => ((layers().workspacePreset ?? state.settings.stylePreset) === "server" ? {} : HOUSE_STYLE);
+	const effectiveBaseStyle = () => ((layers().workspacePreset ?? layers().userPreset ?? state.settings.stylePreset) === "server" ? {} : HOUSE_STYLE);
+	const folderBaseStyle = () => ((layers().folderPreset ?? layers().workspacePreset ?? layers().userPreset ?? state.settings.stylePreset) === "server" ? {} : HOUSE_STYLE);
 
-	/** Displayed value for the selected scope (`user`: baseStyle + user; `workspace`: full effective). */
+	/** Displayed value for the selected scope (`user`: baseStyle + user; `workspace`: effective; `folder`: workspace + folder). */
 	const displayed = (path: PathKey) => {
 		if (scope() === "user") {
 			return getPath(layers().user, path) ?? getPath(userBaseStyle(), path) ?? getPath(SERVER_DEFAULTS, path);
+		}
+		if (scope() === "folder") {
+			return getPath(layers().folder, path) ?? getPath(layers().workspace, path) ?? getPath(layers().user, path) ?? getPath(folderBaseStyle(), path) ?? getPath(SERVER_DEFAULTS, path);
 		}
 		return getPath(layers().workspace, path) ?? getPath(layers().user, path) ?? getPath(effectiveBaseStyle(), path) ?? getPath(state.settings.ssl, path) ?? getPath(SERVER_DEFAULTS, path);
 	};
@@ -186,22 +285,40 @@ export function StyleProfile() {
 		if (scope() === "user") {
 			return getPath(userBaseStyle(), path) ?? getPath(SERVER_DEFAULTS, path);
 		}
+		if (scope() === "folder") {
+			return getPath(layers().workspace, path) ?? getPath(layers().user, path) ?? getPath(folderBaseStyle(), path) ?? getPath(SERVER_DEFAULTS, path);
+		}
 		return getPath(layers().user, path) ?? getPath(effectiveBaseStyle(), path) ?? getPath(SERVER_DEFAULTS, path);
 	};
 
-	/** Non-undefined when viewing user scope and the open workspace overrides this path. */
-	const workspaceOverride = (path: PathKey) => (scope() === "user" && state.workspace ? getPath(layers().workspace, path) : undefined);
+	/** True when the selected folder is a separate override layer (not sharing Primary's untitled workspace file). */
+	const hasSeparateFolderLayer = () =>
+		hasSeparateStyleFolderLayer(
+			isMultiRootWorkspace(),
+			Boolean(state.workspace?.workspaceFile),
+			Boolean(selectedFolder()?.primary),
+		);
+
+	/** Higher-layer override badge (`(project: …)` / `(folder: …)`) when viewing a lower scope. */
+	const higherOverride = (path: PathKey) =>
+		higherLayerStyleOverride(scope(), path, layers(), Boolean(state.workspace), hasSeparateFolderLayer());
 
 	const displayedRule = (rule: string): string => {
 		const path = ["diagnostics", "rules", rule] as const;
 		if (scope() === "user") {
 			return getPath(layers().user, path) ?? getPath(userBaseStyle(), path) ?? "default";
 		}
+		if (scope() === "folder") {
+			return getPath(layers().folder, path) ?? getPath(layers().workspace, path) ?? getPath(layers().user, path) ?? getPath(folderBaseStyle(), path) ?? "default";
+		}
 		return getPath(layers().workspace, path) ?? getPath(layers().user, path) ?? getPath(effectiveBaseStyle(), path) ?? getPath(state.settings.ssl, path) ?? "default";
 	};
 
 	const inheritedRule = (rule: string): string | undefined => {
 		const path = ["diagnostics", "rules", rule] as const;
+		if (scope() === "folder") {
+			return getPath(layers().workspace, path) ?? getPath(layers().user, path) ?? getPath(folderBaseStyle(), path);
+		}
 		if (scope() === "workspace") {
 			return getPath(layers().user, path) ?? getPath(effectiveBaseStyle(), path);
 		}
@@ -222,7 +339,7 @@ export function StyleProfile() {
 
 	const rules = () => {
 		const seen = new Set<string>();
-		for (const src of [state.settings.ssl, layers().user, layers().workspace, userBaseStyle()]) {
+		for (const src of [state.settings.ssl, layers().user, layers().workspace, layers().folder, userBaseStyle()]) {
 			for (const k of Object.keys(getPath(src, ["diagnostics", "rules"]) ?? {})) seen.add(k);
 		}
 		for (const list of Object.values(diagnostics)) for (const d of list ?? []) if (d.code) seen.add(d.code);
@@ -278,17 +395,21 @@ export function StyleProfile() {
 	const Input = (props: { field: Field }) => {
 		const f = props.field;
 		const own = () => getPath(current(), f.path) !== undefined;
-		const wsOverride = () => workspaceOverride(f.path);
+		const override = () => higherOverride(f.path);
 		return (
 			<label
 				class={["profile-field", { own: own() }]}
-				title={wsOverride() !== undefined ? `Overridden in this project (${String(wsOverride())})` : own() ? `Set in ${scope()} settings` : "Inherited"}
+				title={override()?.title ?? (own() ? `Set in ${scope()} settings` : "Inherited")}
 			>
 				<span>
 					{f.label}
-					<Show when={wsOverride() !== undefined}>
-						{" "}
-						<span class="hint">(project: {String(wsOverride())})</span>
+					<Show when={override()}>
+						{(ov) => (
+							<>
+								{" "}
+								<span class="hint">{ov().label}</span>
+							</>
+						)}
 					</Show>
 				</span>
 				{f.kind === "boolean" ? (
@@ -326,19 +447,54 @@ export function StyleProfile() {
 				<div class="profile-head">
 					<h2 id={titleId}>Style profile</h2>
 					<span class="spacer" />
-					<select aria-label="Whose profile this is" value={scope()} onChange={(e) => setScope(e.currentTarget.value as any)}>
+					<select aria-label="Whose profile this is" value={scope()} onChange={(e) => setScope(e.currentTarget.value as SettingsScope)}>
 						<option value="user">For me (every project)</option>
 						<option value="workspace" disabled={!state.workspace}>
 							For this project
 						</option>
+						<Show when={isMultiRootWorkspace()}>
+							<option value="folder">For a folder</option>
+						</Show>
 					</select>
+					<Show when={isMultiRootWorkspace() && scope() === "folder"}>
+						<select
+							class="settings-folder-select"
+							aria-label="Target workspace folder"
+							value={effectiveFolderRoot() ?? ""}
+							onChange={(e) => setSelectedFolderRoot(e.currentTarget.value)}
+						>
+							<For each={workspaceFolders()}>
+								{(f) => (
+									<option value={f.path}>
+										{f.name}
+										{f.primary ? " (Primary)" : ""}
+										{isPathReadOnly(f.path) ? " — Read-only" : ""}
+									</option>
+								)}
+							</For>
+						</select>
+					</Show>
 				</div>
 				<p class="hint">
-					These are the language server's own settings; it formats and checks with them. Workspace values override yours; both live outside the code.
+					These are the language server's own settings; it formats and checks with them. Workspace and folder values override yours; all live outside the code.
 				</p>
-				<Show when={scope() === "user" && state.workspace && (Object.keys(layers().workspace).length > 0 || (layers().workspacePreset && layers().workspacePreset !== (layers().userPreset ?? "house")))}>
+				<Show
+					when={
+						state.workspace &&
+						((scope() === "user" &&
+							(Object.keys(layers().workspace).length > 0 ||
+								(layers().workspacePreset && layers().workspacePreset !== (layers().userPreset ?? "house")) ||
+								(hasSeparateFolderLayer() &&
+									(Object.keys(layers().folder).length > 0 ||
+										(layers().folderPreset && layers().folderPreset !== (layers().workspacePreset ?? layers().userPreset ?? "house")))))) ||
+							(scope() === "workspace" &&
+								hasSeparateFolderLayer() &&
+								(Object.keys(layers().folder).length > 0 ||
+									(layers().folderPreset && layers().folderPreset !== (layers().workspacePreset ?? layers().userPreset ?? "house")))))
+					}
+				>
 					<p class="hint">
-						This project has workspace overrides in effect; fields marked “(project: …)” use this project's value instead of yours.
+						Higher-layer overrides are in effect; fields marked “(project: …)” or “(folder: …)” use that higher scope's value instead.
 					</p>
 				</Show>
 				<Show when={loadError()}>
@@ -346,47 +502,76 @@ export function StyleProfile() {
 						The settings could not be read: {loadError()}
 					</p>
 				</Show>
+				<Show when={scopeLocked()}>
+					<div class="panel-ro-banner" role="status">
+						<Icon name="lock" />
+						<span>
+							{scope() === "folder" && selectedFolder()
+								? `“${selectedFolder()!.name}” is read-only — unlock this folder (or switch scope) to edit its style settings.`
+								: "Workspace style settings are read-only — unlock the workspace folder (or switch to User scope) to edit."}
+						</span>
+					</div>
+				</Show>
+				<Show when={!scopeLocked() && scope() === "folder" && state.workspace && !state.workspace.workspaceFile && selectedFolder()?.primary}>
+					<div class="panel-ro-banner" role="note">
+						<Icon name="info" />
+						<span>
+							In an untitled workspace, style settings for the Primary folder share <code>.ssl-studio/settings.json</code> with Workspace scope. Save as a <code>.ssl-workspace</code> file to separate them.
+						</span>
+					</div>
+				</Show>
 				<div class="profile-presets">
 					<label for={presetId}>Start from</label>
 					<select
 						id={presetId}
-						value={scope() === "user" ? (layers().userPreset ?? "house") : (layers().workspacePreset ?? state.settings.stylePreset)}
+						disabled={scopeLocked()}
+						value={
+							scope() === "user"
+								? (layers().userPreset ?? "house")
+								: scope() === "folder"
+									? (layers().folderPreset ?? layers().workspacePreset ?? layers().userPreset ?? state.settings.stylePreset)
+									: (layers().workspacePreset ?? layers().userPreset ?? state.settings.stylePreset)
+						}
 						onChange={(e) => preset(e.currentTarget.value as "house" | "server")}
 					>
 						<option value="house">the house style</option>
 						<option value="server">the server's defaults</option>
 					</select>
-					<button onClick={() => void clearAll()} disabled={!Object.keys(current()).length}>
+					<button onClick={() => void clearAll()} disabled={scopeLocked() || !Object.keys(current()).length}>
 						Clear {whose()} overrides
 					</button>
 				</div>
 				<div class="profile-sections">
 					<For each={SECTIONS}>
 						{(section) => (
-							<fieldset>
+							<fieldset disabled={scopeLocked()}>
 								<legend>{section.title}</legend>
 								<For each={section.fields}>{(f) => <Input field={f} />}</For>
 							</fieldset>
 						)}
 					</For>
-					<fieldset>
+					<fieldset disabled={scopeLocked()}>
 						<legend>Rules</legend>
 						<Show when={rules().length} fallback={<p class="hint">Rules appear here once the server reports them in an open file.</p>}>
 							<For each={rules()}>
 								{(rule) => {
 									const path = ["diagnostics", "rules", rule] as const;
 									const own = () => getPath(current(), path) !== undefined;
-									const wsOverride = () => workspaceOverride(path);
+									const override = () => higherOverride(path);
 									return (
 										<label
 											class={["profile-field", { own: own() }]}
-											title={wsOverride() !== undefined ? `Overridden in this project (${String(wsOverride())})` : own() ? `Set in ${scope()} settings` : "Inherited"}
+											title={override()?.title ?? (own() ? `Set in ${scope()} settings` : "Inherited")}
 										>
 											<span>
 												{rule}
-												<Show when={wsOverride() !== undefined}>
-													{" "}
-													<span class="hint">(project: {String(wsOverride())})</span>
+												<Show when={override()}>
+													{(ov) => (
+														<>
+															{" "}
+															<span class="hint">{ov().label}</span>
+														</>
+													)}
 												</Show>
 											</span>
 											<select value={displayedRule(rule)} onChange={(e) => setRule(rule, e.currentTarget.value)}>

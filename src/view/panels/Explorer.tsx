@@ -29,6 +29,7 @@ import {
 	notify,
 	openFile,
 	openToSide,
+	readOnlyFolderForPath,
 	relativeInWorkspace,
 	removeWorkspaceFolder,
 	renameWorkspaceFolder,
@@ -381,6 +382,11 @@ function WorkspaceRootRow(props: { folder: WorkspaceFolder }) {
 	const listing = useListing(() => open() && ([props.folder.path, state.treeVersion] as const));
 	const read = () => open() && listing.path === props.folder.path;
 	const entry = (): Entry => ({ name: props.folder.name, path: props.folder.path, kind: "dir", size: 0 });
+	const effectiveRo = () => isPathReadOnly(props.folder.path);
+	const blockerName = () => {
+		const b = readOnlyFolderForPath(props.folder.path);
+		return b && canonical(b.path) !== canonical(props.folder.path) ? b.name : null;
+	};
 	return (
 		<>
 			<Row
@@ -388,14 +394,14 @@ function WorkspaceRootRow(props: { folder: WorkspaceFolder }) {
 				key={props.folder.path}
 				level={1}
 				expanded={open()}
-				class="explorer-root"
+				class="tree-row explorer-root"
 				classList={{
 					"is-primary": Boolean(props.folder.primary),
-					"is-readonly": Boolean(props.folder.readOnly),
-					"drop-into": !props.folder.readOnly && dropInto() === props.folder.path,
+					"is-readonly": effectiveRo(),
+					"drop-into": !effectiveRo() && dropInto() === props.folder.path,
 				}}
 				style={indent(0)}
-				title={`${props.folder.name} — ${props.folder.path}${props.folder.primary ? " (Primary)" : ""}${props.folder.readOnly ? " (Read-only)" : ""}`}
+				title={`${props.folder.name} — ${props.folder.path}${props.folder.primary ? " (Primary)" : ""}${effectiveRo() ? (blockerName() ? ` (Read-only via ${blockerName()})` : " (Read-only)") : ""}`}
 				onDragOver={(e) => {
 					e.stopPropagation();
 					dragOver(e, props.folder.path);
@@ -425,8 +431,15 @@ function WorkspaceRootRow(props: { folder: WorkspaceFolder }) {
 						Primary
 					</span>
 				</Show>
-				<Show when={props.folder.readOnly}>
-					<span class="ws-badge ws-badge-ro" title="Read-only folder (edits, saves, and file/git mutations blocked)">
+				<Show when={effectiveRo()}>
+					<span
+						class="ws-badge ws-badge-ro"
+						title={
+							blockerName()
+								? `Read-only via enclosing folder “${blockerName()}” (edits, saves, and file/git mutations blocked)`
+								: "Read-only folder (edits, saves, and file/git mutations blocked)"
+						}
+					>
 						<Icon name="lock" />
 						<span>Read-only</span>
 					</span>
@@ -701,7 +714,14 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 			back = entry.path;
 		} else if (action === TOGGLE_FOLDER_READONLY) {
 			const folder = folderForPath(entry.path);
-			if (folder) await setFolderReadOnly(folder.path, !folder.readOnly);
+			if (folder) {
+				if (folder.readOnly) await setFolderReadOnly(folder.path, false);
+				else {
+					const blocker = readOnlyFolderForPath(folder.path);
+					if (blocker) await setFolderReadOnly(blocker.path, false);
+					else await setFolderReadOnly(folder.path, true);
+				}
+			}
 			back = entry.path;
 		} else if (action === RENAME_FOLDER_LABEL) {
 			const folder = folderForPath(entry.path);
@@ -1016,11 +1036,14 @@ const BINARY_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|ico|pdf|docx?|xlsx?|pptx?|zip|7
 async function rootFolderMenu(folder: WorkspaceFolder, at: Point) {
 	const folders = workspaceFolders();
 	const entry: Entry = { name: folder.name, path: folder.path, kind: "dir", size: 0 };
+	const effectiveRo = isPathReadOnly(folder.path);
+	const blocker = effectiveRo ? readOnlyFolderForPath(folder.path) : null;
 	const entries = menuEntriesFor("dir", folder.path, allWorkspaceRoots(), clip() !== null, {
-		readOnly: Boolean(folder.readOnly),
+		readOnly: effectiveRo,
 		workspaceFolder: {
 			primary: Boolean(folder.primary),
 			readOnly: Boolean(folder.readOnly),
+			readOnlyBlockerName: blocker && canonical(blocker.path) !== canonical(folder.path) ? blocker.name : undefined,
 			canRemove: folders.length > 1,
 		},
 	});
@@ -1141,7 +1164,7 @@ export async function explorerNewFile(): Promise<void> {
 	const scopedActive = active && targetRoots.some((r) => isInside(r, active)) ? active : null;
 	let folder = folderFor(row, scopedActive, targetRoots);
 	if (isPathReadOnly(folder) && !scope) {
-		const writable = workspaceFolders().find((f) => !f.readOnly);
+		const writable = workspaceFolders().find((f) => !isPathReadOnly(f.path));
 		if (writable) folder = writable.path;
 	}
 	await act(NEW_FILE, { name: baseName(folder), path: folder, kind: "dir", size: 0 }, { home: row?.path, follow: false });
@@ -1335,7 +1358,7 @@ export function Explorer() {
 	};
 	const canCreateInWorkspace = () => {
 		if (scopedFolder()) return !isPathReadOnly(scopedFolder()!.path);
-		return workspaceFolders().some((f) => !f.readOnly);
+		return workspaceFolders().some((f) => !isPathReadOnly(f.path));
 	};
 	const newInTarget = (kind: "file" | "dir") => {
 		const roots = scopedFolder() ? [scopedFolder()!.path] : allWorkspaceRoots();
@@ -1344,7 +1367,7 @@ export function Explorer() {
 		const targetRow = row && roots.some((r) => isInside(r, row.path)) ? row : null;
 		let folder = folderFor(targetRow, scopedFolder() ? null : activePath(), roots);
 		if (isPathReadOnly(folder) && !scopedFolder()) {
-			const writable = workspaceFolders().find((f) => !f.readOnly);
+			const writable = workspaceFolders().find((f) => !isPathReadOnly(f.path));
 			if (writable) folder = writable.path;
 		}
 		setWsOpen(true);

@@ -22,6 +22,18 @@ const ALSO: readonly (readonly [id: string, label: string])[] = [
 	["settings", "Settings"],
 ];
 
+/** True when `path` is already the currently open single-folder or `.ssl-workspace` workspace. */
+export function isCurrentRecentWorkspace(
+	ws: { root: string; workspaceFile?: string; folders?: readonly unknown[] } | null | undefined,
+	path: string,
+): boolean {
+	if (!ws) return false;
+	if (isWorkspaceFilePath(path)) {
+		return Boolean(ws.workspaceFile && canonical(ws.workspaceFile) === canonical(path));
+	}
+	return Boolean(!ws.workspaceFile && (ws.folders?.length ?? 1) <= 1 && canonical(ws.root) === canonical(path));
+}
+
 export function Welcome() {
 	const [recent, { refetch }] = createAsyncQuery(
 		() => state.workspace?.root ?? "",
@@ -77,13 +89,7 @@ export function Welcome() {
 					<For each={recent()}>
 						{(path) => {
 							const isWs = isWorkspaceFilePath(path);
-							const current = () =>
-								Boolean(
-									state.workspace &&
-										(isWs
-											? state.workspace.workspaceFile && canonical(state.workspace.workspaceFile) === canonical(path)
-											: !state.workspace.workspaceFile && canonical(state.workspace.root) === canonical(path)),
-								);
+							const current = () => isCurrentRecentWorkspace(state.workspace, path);
 							const label = isWs ? baseName(path).replace(/\.(ssl|code)-workspace$/i, "") : baseName(path);
 							return (
 								<li>

@@ -26,7 +26,7 @@ import { listWorkspaceImages } from "./editor/imageResolve";
 import { activeLiveEditor } from "./editor/liveBridge";
 import { isMarkdown } from "./project";
 import { ticketAtHand } from "./projectDocs";
-import { activePath, applyText, canonical, documents, fileRemoved, markdownMode, notify, openFile, setMarkdownMode, setState, state } from "./state";
+import { activePath, applyText, canonical, documents, fileRemoved, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, openFile, setMarkdownMode, setState, state } from "./state";
 
 /** Ensures a Markdown file is editable without pulling users out of Source mode if they prefer it. */
 function ensureEditableMarkdown(path: string, group?: number) {
@@ -191,6 +191,11 @@ async function pickTemplate(title: string): Promise<MarkdownTemplate | null> {
 
 /** Inserts a text snippet at the active editor's cursor (Live CM6 or Monaco Source), optionally landing at `cursorOffset`. */
 function insertIntoActiveEditor(text: string, cursorOffset: number | null, opts?: { asBlock?: boolean }): boolean {
+	const curPath = activePath();
+	if (curPath && isPathReadOnly(curPath)) {
+		notify("Cannot edit a file inside a read-only workspace folder.", "error");
+		return false;
+	}
 	const live = activeLiveEditor();
 	if (live) {
 		live.insertText(text, cursorOffset ?? undefined, opts);
@@ -239,6 +244,10 @@ export async function insertMarkdownTemplate(explicit?: MarkdownTemplate): Promi
 	const path = activePath();
 	if (!path || !isMarkdown(path)) {
 		notify("Open a Markdown document to insert a template.");
+		return;
+	}
+	if (isPathReadOnly(path)) {
+		notify("Cannot edit a file inside a read-only workspace folder.", "error");
 		return;
 	}
 	const startRoot = state.workspace?.root;
@@ -347,6 +356,10 @@ export async function newNoteFromTemplate(explicit?: MarkdownTemplate): Promise<
 		notify("Open a folder first.");
 		return;
 	}
+	if (isPrimaryReadOnly()) {
+		notify("The Primary workspace folder is read-only. Unlock it to create a note from a template.", "error");
+		return;
+	}
 	const tpl = explicit ?? (await pickTemplate("New note from template"));
 	if (!tpl || state.workspace?.root !== root) return;
 
@@ -423,6 +436,10 @@ export async function manageTemplates(copyBuiltin?: MarkdownTemplate): Promise<v
 	const root = state.workspace?.root;
 	if (!dir || !root) {
 		notify("Open a folder first.");
+		return;
+	}
+	if (isPrimaryReadOnly()) {
+		notify("The Primary workspace folder is read-only. Unlock it to customize templates.", "error");
 		return;
 	}
 	const startRoot = root;
@@ -603,6 +620,10 @@ export async function insertCalloutInteractive(presetType?: string): Promise<voi
 		notify("Open a Markdown document to insert a callout.");
 		return;
 	}
+	if (isPathReadOnly(path)) {
+		notify("Cannot edit a file inside a read-only workspace folder.", "error");
+		return;
+	}
 	const startRoot = state.workspace?.root;
 	const canonPath = canonical(path);
 	if (!activeDocIfCurrent(startRoot, canonPath)) return;
@@ -643,6 +664,10 @@ export async function insertImageInteractive(): Promise<void> {
 	const path = activePath();
 	if (!path || !isMarkdown(path)) {
 		notify("Open a Markdown document to insert an image.");
+		return;
+	}
+	if (isPathReadOnly(path)) {
+		notify("Cannot edit a file inside a read-only workspace folder.", "error");
 		return;
 	}
 	const startRoot = state.workspace?.root;

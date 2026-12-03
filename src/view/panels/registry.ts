@@ -4,6 +4,7 @@
 import { createSignal, snapshot } from "solid-js";
 import { hasOutline } from "../../shared/outline";
 import { recall, remember } from "../graph/canvas";
+import { ICON } from "../icons";
 import { dockedView } from "../layout";
 import { isPlanPath } from "../plan/model";
 import { activeDoc, activePath, focusEditor, planMode, setState, state, type PanelId } from "../state";
@@ -20,12 +21,12 @@ export const isPlanChartActive = (): boolean => {
 
 export type Side = "left" | "right";
 export const PANELS: { id: PanelId; icon: string; title: string; home: Side; when?: () => boolean }[] = [
-	// Every icon is a Codicon, from the font Monaco already ships: one family, drawn the same on every system.
-	{ id: "explorer", icon: "\ueaf0", title: "Explorer", home: "left" },
-	{ id: "docs", icon: "\ueb9c", title: "Docs: README, AGENTS and the project's documents", home: "left" },
+	// Every icon is a named Codicon from ICON (checked against Monaco's codiconsLibrary.js).
+	{ id: "explorer", icon: ICON.files, title: "Explorer", home: "left" },
+	{ id: "docs", icon: ICON.library, title: "Docs: README, AGENTS and the project's documents", home: "left" },
 	{
 		id: "objects",
-		icon: "\ueb86",
+		icon: ICON["list-tree"],
 		title: "Document outline: headings, regions and procedures of the open file",
 		home: "right",
 		when: () => {
@@ -40,7 +41,7 @@ export const PANELS: { id: PanelId; icon: string; title: string; home: Side; whe
 	},
 	{
 		id: "palette",
-		icon: "\ueb5c",
+		icon: ICON["symbol-color"],
 		title: "Palette: templates, callouts, plan shapes, or call graph controls",
 		home: "left",
 		when: () => {
@@ -55,13 +56,13 @@ export const PANELS: { id: PanelId; icon: string; title: string; home: Side; whe
 			return (isPlanPath(path) && planMode(path) !== "source") || lang === "ssl" || lang === "markdown";
 		},
 	},
-	{ id: "reference", icon: "\ueaa4", title: "Reference: built-in functions, classes and keywords", home: "left" },
-	{ id: "search", icon: "\uea6d", title: "Search", home: "left" },
-	{ id: "git", icon: "\uea68", title: "Source control: what has changed, and the next commit", home: "left" },
-	{ id: "debug", icon: "\ueb91", title: "Run and Debug: scripts, data sources, breakpoints and variables", home: "left" },
-	{ id: "history", icon: "\uea82", title: "History: local snapshots and Git commits", home: "left" },
-	{ id: "agent", icon: "\uec10", title: "Agent", home: "right" },
-	{ id: "health", icon: "\ueb31", title: "Health: the open script against the house style", home: "left" },
+	{ id: "reference", icon: ICON.book, title: "Reference: built-in functions, classes and keywords", home: "left" },
+	{ id: "search", icon: ICON.search, title: "Search", home: "left" },
+	{ id: "git", icon: ICON["source-control"], title: "Source control: what has changed, and the next commit", home: "left" },
+	{ id: "debug", icon: ICON["debug-alt"], title: "Run and Debug: scripts, data sources, breakpoints and variables", home: "left" },
+	{ id: "history", icon: ICON.history, title: "History: local snapshots and Git commits", home: "left" },
+	{ id: "agent", icon: ICON.sparkle, title: "Agent", home: "right" },
+	{ id: "health", icon: ICON.pulse, title: "Health: the open script against the house style", home: "left" },
 ];
 
 /** Whether a panel is relevant to the current document/view context (shown in the rail). */

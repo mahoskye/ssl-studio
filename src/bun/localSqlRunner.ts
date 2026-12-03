@@ -238,7 +238,7 @@ export function stripSqlDataSourceDirectives(
 	const directives: string[] = [];
 	let nullAsBlank = false;
 
-	const scanDirectives = (text: string): number => {
+	const scanDirectives = (text: string, sslHeader = false): number => {
 		let i = 0;
 		const len = text.length;
 		while (i < len) {
@@ -251,7 +251,16 @@ export function stripSqlDataSourceDirectives(
 			}
 			if (text[i] === "/" && text[i + 1] === "*") {
 				const end = text.indexOf("*/", i + 2);
-				if (end < 0) return len;
+				if (end < 0) {
+					if (sslHeader) {
+						const semi = text.indexOf(";", i + 2);
+						if (semi >= 0) {
+							i = semi + 1;
+							continue;
+						}
+					}
+					return len;
+				}
 				i = end + 2;
 				while (i < len && (text[i] === " " || text[i] === "\t")) i++;
 				if (text[i] === ";") i++;
@@ -291,11 +300,12 @@ export function stripSqlDataSourceDirectives(
 	// When LSP / sqlDataSource.ts already identified the SQL start line (ADR 0038), honor it directly.
 	if (typeof sqlStartLine === "number" && Number.isInteger(sqlStartLine) && sqlStartLine > 0) {
 		const { above, body } = splitAtLine(raw, sqlStartLine);
-		scanDirectives(above);
+		scanDirectives(above, true);
 		return { sql: body.trim(), nullAsBlank, directives };
 	}
 
-	const bodyOffset = scanDirectives(raw);
+	// Even without LSP `sqlStartLine`, allow STARLIMS SSL `;`-terminated header banners (`/* ...;` with no `*/`).
+	const bodyOffset = scanDirectives(raw, true);
 	return {
 		sql: raw.slice(bodyOffset).trim(),
 		nullAsBlank,
@@ -568,8 +578,9 @@ function rawRowKey(row: unknown[]): string {
 }
 
 /**
- * Rewrites STARLIMS `?paramName?` placeholders (outside SQL strings, quoted/bracketed identifiers,
- * and comments) into positional `?` and resolves values safely from `paramMap` (case-insensitive).
+ * Rewrites STARLIMS `?paramName?` and T-SQL `@paramName` placeholders (excluding `@@system` variables,
+ * SQL strings, quoted/bracketed/backtick identifiers, and comments) into positional `?` and resolves
+ * values safely from `paramMap` (case-insensitive).
  */
 export function bindStarlimsSqlParams(
 	sql: string,
@@ -582,6 +593,34 @@ export function bindStarlimsSqlParams(
 	const missingSet = new Set<string>();
 	const len = sql.length;
 	let i = 0;
+
+	const bindName = (name: string) => {
+		const key = name.toLowerCase();
+		if (paramMap.has(key)) {
+			const rawVal = paramMap.get(key);
+			const boundVal = toSqliteBindValue(rawVal);
+			values.push(boundVal);
+			Object.defineProperty(boundRecord, name, {
+				value: rawVal === undefined ? null : rawVal,
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
+		} else {
+			values.push(null);
+			Object.defineProperty(boundRecord, name, {
+				value: null,
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
+			if (!missingSet.has(key)) {
+				missingSet.add(key);
+				missing.push(name);
+			}
+		}
+		out += "?";
+	};
 
 	while (i < len) {
 		const ch = sql[i]!;
@@ -611,34 +650,28 @@ export function bindStarlimsSqlParams(
 			re.lastIndex = i;
 			const match = re.exec(sql);
 			if (match) {
-				const name = match[1]!;
-				const key = name.toLowerCase();
-				if (paramMap.has(key)) {
-					const rawVal = paramMap.get(key);
-					const boundVal = toSqliteBindValue(rawVal);
-					values.push(boundVal);
-					Object.defineProperty(boundRecord, name, {
-						value: rawVal === undefined ? null : rawVal,
-						enumerable: true,
-						writable: true,
-						configurable: true,
-					});
-				} else {
-					values.push(null);
-					Object.defineProperty(boundRecord, name, {
-						value: null,
-						enumerable: true,
-						writable: true,
-						configurable: true,
-					});
-					if (!missingSet.has(key)) {
-						missingSet.add(key);
-						missing.push(name);
-					}
-				}
-				out += "?";
+				bindName(match[1]!);
 				i += match[0].length;
 				continue;
+			}
+		}
+		if (ch === "@") {
+			if (next === "@") {
+				const startAt = i;
+				i += 2;
+				while (i < len && (sql[i] === "@" || /[A-Za-z0-9_]/.test(sql[i]!))) i++;
+				out += sql.slice(startAt, i);
+				continue;
+			}
+			if (i === 0 || !/[A-Za-z0-9_.$@]/.test(sql[i - 1]!)) {
+				const re = /@([A-Za-z_][A-Za-z0-9_]*)/y;
+				re.lastIndex = i;
+				const match = re.exec(sql);
+				if (match) {
+					bindName(match[1]!);
+					i += match[0].length;
+					continue;
+				}
 			}
 		}
 		out += ch;
@@ -789,6 +822,25 @@ function readBoundedSqlFile(filePath: string, workspaceRoot?: string, workspaceR
 	return readFileSync(filePath, "utf8");
 }
 
+const SSL_DS_ERROR =
+	"This Data Source (.ds) is written in SSL, not SQL. Switch the debugger backend to STARLIMS Dev Bridge or an Offline DAP Adapter to run SSL Data Sources.";
+
+const SSL_BODY_START_RE =
+	/^:(?:DECLARE|RETURN|IF|ELSE|ELSEIF|ENDIF|FOR|NEXT|WHILE|ENDWHILE|TRY|CATCH|ENDTRY|PROCEDURE|ENDPROC|BEGINCASE|CASE|OTHERWISE|ENDCASE|DEFAULT|CLASS|INHERIT|INCLUDE|REGION|ENDREGION|EXITFOR|EXITWHILE|LOOP|PARAMETERS)\b/i;
+
+function looksLikeSslDataSource(raw: string, bodySql: string): boolean {
+	if (SSL_BODY_START_RE.test(bodySql) || /^[A-Za-z_][A-Za-z0-9_]*\s*:=/.test(bodySql)) {
+		return true;
+	}
+	if (!bodySql) {
+		const openBlock = raw.indexOf("/*");
+		if (openBlock >= 0 && raw.indexOf("*/", openBlock + 2) < 0 && raw.indexOf(";", openBlock + 2) >= 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /**
  * Executes a SQL-mode `.ds` file or `.sql` script against an ephemeral in-memory SQLite fixture DB.
  */
@@ -812,9 +864,17 @@ export function runLocalSqlDataSource(options: LocalSqlRunOptions): LocalSqlRunO
 		paramMap.set(name.toLowerCase(), coerceDebugParamValue(p));
 	}
 
+	if (options.isDataSource && options.sqlStartLine === null) {
+		throw new Error(SSL_DS_ERROR);
+	}
+
 	const { sql: bodySql, nullAsBlank } = options.isDataSource
 		? stripSqlDataSourceDirectives(options.sqlText, options.sqlStartLine)
 		: { sql: options.sqlText.trim(), nullAsBlank: false };
+
+	if (options.isDataSource && looksLikeSslDataSource(options.sqlText, bodySql)) {
+		throw new Error(SSL_DS_ERROR);
+	}
 
 	const statements = splitSqlStatements(bodySql);
 	if (!statements.length) {
@@ -1110,6 +1170,7 @@ export async function runLocalSqlDataSourceAsync(
 	options: LocalSqlRunOptions,
 	timeoutMs = DEFAULT_LOCAL_SQL_TIMEOUT_MS,
 	signal?: AbortSignal,
+	runOpts?: { forceInProcess?: boolean },
 ): Promise<LocalSqlRunOutput> {
 	if (signal?.aborted) {
 		throw new Error("Local SQL execution was cancelled.");
@@ -1118,7 +1179,7 @@ export async function runLocalSqlDataSourceAsync(
 	let spawnArgs: string[] | null = null;
 	let spawnCwd: string | undefined;
 	const isBunRuntime = basename(process.execPath).toLowerCase().includes("bun");
-	if (isBunRuntime) {
+	if (isBunRuntime && !runOpts?.forceInProcess) {
 		try {
 			const cand = fileURLToPath(new URL("./localSqlWorker.ts", import.meta.url));
 			if (existsSync(cand)) {
@@ -1137,7 +1198,11 @@ export async function runLocalSqlDataSourceAsync(
 		}
 	}
 	if (!spawnArgs) {
-		return runLocalSqlDataSource(options);
+		const out = runLocalSqlDataSource(options);
+		out.warnings.unshift(
+			"Local SQL runner fell back to in-process execution because the worker subprocess was unavailable; timeout and Stop cannot interrupt runaway queries in this build.",
+		);
+		return out;
 	}
 
 	const proc = Bun.spawn(spawnArgs, {

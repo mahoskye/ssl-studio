@@ -467,7 +467,7 @@ describe("R9A P1 — dialogs.tsx IME guards, QuickPickMany focus & keys, non-sea
 		expect(src).toContain("aria-activedescendant={!req.searchable && filtered().length ? `${listId}-${selected()}` : undefined}");
 		// FileBrowserModal refocuses inputEl on breadcrumb click and handles Home/End
 		expect(src).toContain("onClick={() => (setDir(crumb.path), setSelected(0), inputEl?.focus())}");
-		expect(src).toContain('else if (e.key === "End" && !query()) (e.preventDefault(), setSelected(Math.max(0, rows().length - 1)))');
+		expect(src).toContain('else if (isPlainListJumpKey(e) === "End" && !query()) (e.preventDefault(), setSelected(Math.max(0, rows().length - 1)))');
 	});
 });
 

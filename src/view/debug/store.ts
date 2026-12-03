@@ -24,6 +24,7 @@ import {
 import { isSqlLanguage } from "../../shared/format";
 import { isDataSourceName } from "../../shared/lexicalTokens";
 import { baseName, isInside, resolvePath } from "../../shared/paths";
+import type { Workspace } from "../../shared/protocol";
 import { backend, on } from "../backend";
 import { ask, choose } from "../dialogs";
 import { activePath, canonical, documents, isInsideWorkspace, isUntitled, notify, openFile, pathChanges, save, setState, state } from "../state";
@@ -95,6 +96,7 @@ let nextBpId = 1;
 let nextBpReqSeq = 1;
 let activeWorkspaceCanon: string | null = null;
 let activeWorkspaceRaw: string | null = null;
+let activeWorkspaceId: string | null = null;
 let hydrateSeq = 0;
 let hydratingWorkspace = false;
 let hydratePendingPersist = false;
@@ -120,6 +122,8 @@ const bpFileSeq = new Map<string, number>();
 const bpPendingCount = new Map<string, number>();
 /** Caches LSP/Monaco-verified language IDs for `.ds` paths so closing a pinned SQL `.ds` tab keeps `"local-sql"` auto-detection. */
 const knownDataSourceLang = new Map<string, string>();
+/** Caches LSP-detected SQL start line (`doc.sqlBodyLine`) across tab close for pinned SQL `.ds` files. */
+const knownDataSourceSqlStartLine = new Map<string, number>();
 /** Caches last ready LSP document symbols per workspace path across DebugPanel unmount/remount, tab close, and rename/delete. */
 const cachedDebugSymbolsByPath = new Map<string, readonly unknown[]>();
 
@@ -290,17 +294,47 @@ export function isSqlDataSourcePath(path: string | null): boolean {
 	if (doc && !doc.binary && !doc.model.isDisposed()) {
 		const lang = doc.model.getLanguageId();
 		knownDataSourceLang.set(canon, lang);
+		if (typeof doc.sqlBodyLine === "number") knownDataSourceSqlStartLine.set(canon, doc.sqlBodyLine);
+		else if (doc.sqlBodyChecked) knownDataSourceSqlStartLine.delete(canon);
 		return isSqlLanguage(lang);
 	}
 	const cached = knownDataSourceLang.get(canon);
 	return cached ? isSqlLanguage(cached) : false;
 }
 
+/** Returns the last known 0-based SQL body start line for a `.ds` file (surviving tab close for pinned files). */
+export function cachedDataSourceSqlStartLine(path: string | null): number | undefined {
+	if (!path || !isDataSourceName(path)) return undefined;
+	const canon = canonical(path);
+	const doc = documents.get(canon);
+	if (doc && !doc.binary && !doc.model.isDisposed()) {
+		if (typeof doc.sqlBodyLine === "number") {
+			knownDataSourceSqlStartLine.set(canon, doc.sqlBodyLine);
+			return doc.sqlBodyLine;
+		}
+		if (doc.sqlBodyChecked) return undefined;
+	}
+	return knownDataSourceSqlStartLine.get(canon);
+}
+
+/** True when `backendKind` can execute `targetPath` without immediate type mismatch rejection. */
+export function isBackendCompatibleWithTarget(backendKind: DebugBackendKind, targetPath?: string | null): boolean {
+	if (!targetPath) return true;
+	if (backendKind === "local-sql") {
+		return isSqlDataSourcePath(targetPath);
+	}
+	if (backendKind === "starlims-http") {
+		return !(isSqlPath(targetPath) && !isDataSourceName(targetPath));
+	}
+	return true;
+}
+
 /** Auto-detected backend for `targetPath` (ignoring any manual `debug.backendChoice` override). */
 export function autoDebugBackend(targetPath?: string | null): DebugBackendKind {
 	// Track kindVersion reactively so async SQL-vs-SSL `.ds` detection updates the chosen backend!
 	void state.kindVersion;
-	if (state.settings.debugDefaultBackend) return state.settings.debugDefaultBackend;
+	const pref = state.settings.debugDefaultBackend;
+	if (pref && isBackendCompatibleWithTarget(pref, targetPath)) return pref;
 	if (targetPath && isSqlDataSourcePath(targetPath)) {
 		return "local-sql";
 	}
@@ -333,8 +367,8 @@ function appendConsoleEntry(entry: DebugOutputEntry) {
 function persistWorkspaceDebugState(sync = false): Promise<void> {
 	clearTimeout(persistTimer);
 	persistTimer = undefined;
-	const rootRaw = activeWorkspaceRaw;
-	if (!rootRaw) return inFlightPersist;
+	const expectedId = activeWorkspaceId ?? activeWorkspaceRaw;
+	if (!expectedId) return inFlightPersist;
 	// Never overwrite persisted SQLite slices while workspace hydration is still in flight; flush right after merge.
 	if (hydratingWorkspace) {
 		hydratePendingPersist = true;
@@ -350,14 +384,14 @@ function persistWorkspaceDebugState(sync = false): Promise<void> {
 	if (typeof backend.debugPersistedSave === "function") {
 		if (sync) {
 			// Synchronous dispatch for `beforeunload` so the RPC frame goes out before browser teardown.
-			const p = Promise.resolve(backend.debugPersistedSave(payload, rootRaw))
+			const p = Promise.resolve(backend.debugPersistedSave(payload, expectedId))
 				.then(() => undefined)
 				.catch(() => undefined);
 			inFlightPersist = p;
 			return p;
 		}
 		const p = inFlightPersist
-			.then(() => Promise.resolve(backend.debugPersistedSave(payload, rootRaw)))
+			.then(() => Promise.resolve(backend.debugPersistedSave(payload, expectedId)))
 			.then(() => undefined)
 			.catch(() => undefined);
 		inFlightPersist = p;
@@ -462,7 +496,8 @@ function startWorkspaceHydration(seq: number, canonRoot: string, rawRoot: string
 		return;
 	}
 	hydratingWorkspace = true;
-	void Promise.resolve(backend.debugPersistedLoad(rawRoot)).then(
+	const expectedId = activeWorkspaceId ?? rawRoot;
+	void Promise.resolve(backend.debugPersistedLoad(expectedId)).then(
 		(persisted) => {
 			if (seq !== hydrateSeq || activeWorkspaceCanon !== canonRoot) return;
 			hydratingWorkspace = false;
@@ -552,9 +587,15 @@ function startWorkspaceHydration(seq: number, canonRoot: string, rawRoot: string
 	);
 }
 
-export function syncDebugWorkspace(canonRoot: string | null, rawRoot?: string | null, force = false) {
+export function syncDebugWorkspace(canonRoot: string | null, rawRoot?: string | null, force = false, workspaceId?: string | null) {
 	ensurePathChangeHooks();
-	if (canonRoot === activeWorkspaceCanon && !force) return;
+	const nextId = workspaceId ?? rawRoot ?? null;
+	if (canonRoot === activeWorkspaceCanon && !force) {
+		// Keep Primary root and workspace identity synchronized on live Primary switches (same workspace.id).
+		if (rawRoot) activeWorkspaceRaw = rawRoot;
+		if (nextId) activeWorkspaceId = nextId;
+		return;
+	}
 	if (canonRoot === activeWorkspaceCanon && force) {
 		// Same-folder reopen or rollback: backend DebugManager wiped breakpoints via workspaceChanged();
 		// restart hydration if an earlier load against the closed DebugStateStore was still in flight.
@@ -580,6 +621,7 @@ export function syncDebugWorkspace(canonRoot: string | null, rawRoot?: string | 
 		});
 		if (canonRoot && rawRoot) {
 			activeWorkspaceRaw = rawRoot;
+			activeWorkspaceId = nextId ?? rawRoot;
 			if (hydratingWorkspace) {
 				const seq = ++hydrateSeq;
 				startWorkspaceHydration(seq, canonRoot, rawRoot);
@@ -591,6 +633,7 @@ export function syncDebugWorkspace(canonRoot: string | null, rawRoot?: string | 
 	}
 	activeWorkspaceCanon = canonRoot;
 	activeWorkspaceRaw = rawRoot ?? null;
+	activeWorkspaceId = nextId;
 	const seq = ++hydrateSeq;
 	hydratingWorkspace = false;
 	hydratePendingPersist = false;
@@ -616,6 +659,7 @@ export function syncDebugWorkspace(canonRoot: string | null, rawRoot?: string | 
 	bpFileSeq.clear();
 	bpPendingCount.clear();
 	knownDataSourceLang.clear();
+	knownDataSourceSqlStartLine.clear();
 	cachedDebugSymbolsByPath.clear();
 	confirmedNonProdUrls.clear();
 	setDebug((s) => {
@@ -646,9 +690,122 @@ export function syncDebugWorkspace(canonRoot: string | null, rawRoot?: string | 
 }
 
 function pathInActiveWorkspace(path: string, fallbackRoot?: string | null): boolean {
-	if (fallbackRoot && isInside(fallbackRoot, path)) return true;
 	const ws = snapshot(state).workspace;
-	return Boolean(ws && isInsideWorkspace(path, ws));
+	if (ws) return isInsideWorkspace(path, ws);
+	return Boolean(fallbackRoot && isInside(fallbackRoot, path));
+}
+
+/**
+ * Updates the active workspace key/root in-place on live workspace mutations (`saveWorkspaceAs`,
+ * untitled Primary switch/removal) WITHOUT wiping live UI breakpoints/watches/params/fixtures,
+ * then persists the live state to the new `workspaceId` SQLite store and re-syncs breakpoints.
+ */
+export async function migrateDebugWorkspaceKey(
+	canonRoot: string | null,
+	rawRoot?: string | null,
+	workspaceId?: string | null,
+): Promise<void> {
+	const nextId = workspaceId ?? rawRoot ?? null;
+	activeWorkspaceCanon = canonRoot;
+	activeWorkspaceRaw = rawRoot ?? null;
+	activeWorkspaceId = nextId;
+	if (!canonRoot || !rawRoot) {
+		hydrateSeq++;
+		hydratingWorkspace = false;
+		hydratePendingPersist = false;
+		return;
+	}
+	if (hydratingWorkspace) {
+		// Re-hydrate against the newly migrated workspaceId (already migrated by backend syncLiveMutation)
+		// so the invalidated prior load cannot strand `hydratingWorkspace === true` permanently.
+		const seq = ++hydrateSeq;
+		startWorkspaceHydration(seq, canonRoot, rawRoot);
+		return;
+	}
+	await persistWorkspaceDebugState(false);
+	const bps = snapshot(debug).breakpoints;
+	if (bps.length) pushBreakpointsToBackend(bps);
+}
+
+/** Prunes breakpoints, pinned targets, selected fixtures, active removed-root session, and procedure caches belonging to removed workspace folders. */
+export function pruneDebugStateForWorkspace(ws: Workspace | null, persist = true): void {
+	if (!ws) return;
+	const inWs = (p: string) => isInsideWorkspace(p, ws);
+	for (const k of [...knownDataSourceLang.keys()]) {
+		if (!inWs(k)) knownDataSourceLang.delete(k);
+	}
+	for (const k of [...knownDataSourceSqlStartLine.keys()]) {
+		if (!inWs(k)) knownDataSourceSqlStartLine.delete(k);
+	}
+	for (const k of [...cachedDebugSymbolsByPath.keys()]) {
+		if (!inWs(k)) cachedDebugSymbolsByPath.delete(k);
+	}
+	const cur = snapshot(debug);
+	let changed = false;
+	const sessionOutside = Boolean(cur.session.targetPath && !inWs(cur.session.targetPath));
+	if (sessionOutside) {
+		changed = true;
+		acceptedSessionId = null;
+		inspectSeq++;
+		revealSeq++;
+		lastRevealTarget = null;
+	}
+	const nextBps = cur.breakpoints.filter((bp) => {
+		if (!inWs(bp.path)) {
+			changed = true;
+			return false;
+		}
+		return true;
+	});
+	if (nextBps.length !== cur.breakpoints.length) {
+		// Invalidate any in-flight setBreakpoints responses and clear pending counters so surviving files are never silenced.
+		bpEpoch++;
+		bpFileSeq.clear();
+		bpPendingCount.clear();
+	}
+	let nextFixtures = cur.selectedFixtures;
+	if (cur.selectedFixtures !== null) {
+		const filtered = cur.selectedFixtures.filter((f) => inWs(f));
+		if (filtered.length !== cur.selectedFixtures.length) {
+			changed = true;
+			nextFixtures = filtered;
+		}
+	}
+	let nextPinned = cur.pinnedTarget;
+	if (cur.pinnedTarget && !inWs(cur.pinnedTarget)) {
+		changed = true;
+		nextPinned = null;
+	}
+	let nextProc = cur.selectedProcedure;
+	let nextProcPath = cur.selectedProcedurePath;
+	if (cur.selectedProcedurePath && !inWs(cur.selectedProcedurePath)) {
+		changed = true;
+		nextProc = "";
+		nextProcPath = null;
+	}
+	let nextTopLevel = cur.selectedProcedureTopLevelPath;
+	if (cur.selectedProcedureTopLevelPath && !inWs(cur.selectedProcedureTopLevelPath)) {
+		changed = true;
+		nextTopLevel = null;
+	}
+	if (!changed) return;
+	setDebug((s) => {
+		if (sessionOutside) {
+			s.session = idleSession();
+			s.activeFrameId = null;
+			s.scopes = [];
+			s.variables = {};
+			s.expandedRefs = {};
+			s.watchResults = {};
+		}
+		s.breakpoints = nextBps;
+		s.selectedFixtures = nextFixtures;
+		s.pinnedTarget = nextPinned;
+		s.selectedProcedure = nextProc;
+		s.selectedProcedurePath = nextProcPath;
+		s.selectedProcedureTopLevelPath = nextTopLevel;
+	});
+	if (persist) void persistWorkspaceDebugState();
 }
 
 /** Reconciles local UI session & inspection state to a backend snapshot (or resets to idle if outside workspace/null). */
@@ -724,6 +881,13 @@ function ensurePathChangeHooks() {
 			if (renamed !== oldCanon) {
 				knownDataSourceLang.delete(oldCanon);
 				knownDataSourceLang.set(canonical(renamed), lang);
+			}
+		}
+		for (const [oldCanon, startLine] of [...knownDataSourceSqlStartLine.entries()]) {
+			const renamed = rename(oldCanon);
+			if (renamed !== oldCanon) {
+				knownDataSourceSqlStartLine.delete(oldCanon);
+				knownDataSourceSqlStartLine.set(canonical(renamed), startLine);
 			}
 		}
 		for (const [oldCanon, syms] of [...cachedDebugSymbolsByPath.entries()]) {
@@ -841,6 +1005,9 @@ function ensurePathChangeHooks() {
 	pathChanges.gone.add((gone) => {
 		for (const k of [...knownDataSourceLang.keys()]) {
 			if (gone(k)) knownDataSourceLang.delete(k);
+		}
+		for (const k of [...knownDataSourceSqlStartLine.keys()]) {
+			if (gone(k)) knownDataSourceSqlStartLine.delete(k);
 		}
 		for (const k of [...cachedDebugSymbolsByPath.keys()]) {
 			if (gone(k)) cachedDebugSymbolsByPath.delete(k);
@@ -1458,9 +1625,18 @@ export async function launchDebug(opts: {
 		const openDoc = documents.get(canonTarget);
 		const isDirty = Boolean(snapshot(state).dirty[canonTarget]);
 		let sourceToSend = opts.source;
+		let sqlStartLine: number | null | undefined;
 		if (openDoc && !openDoc.binary) {
 			if (chosenBackend === "local-sql") {
 				sourceToSend = sourceToSend ?? openDoc.model.getValue();
+				if (opts.targetKind === "datasource" || isDataSourceName(opts.path)) {
+					if (typeof openDoc.sqlBodyLine === "number") {
+						sqlStartLine = openDoc.sqlBodyLine;
+						knownDataSourceSqlStartLine.set(canonTarget, openDoc.sqlBodyLine);
+					} else if (openDoc.sqlBodyChecked && !isSqlLanguage(openDoc.model.getLanguageId())) {
+						sqlStartLine = null;
+					}
+				}
 			} else if (chosenBackend === "starlims-http" && isDirty) {
 				sourceToSend = sourceToSend ?? openDoc.model.getValue();
 			} else if (chosenBackend === "dap-stdio" && isDirty) {
@@ -1471,6 +1647,9 @@ export async function launchDebug(opts: {
 					return false;
 				}
 			}
+		} else if (chosenBackend === "local-sql" && (opts.targetKind === "datasource" || isDataSourceName(opts.path))) {
+			const cachedLine = knownDataSourceSqlStartLine.get(canonTarget);
+			if (typeof cachedLine === "number") sqlStartLine = cachedLine;
 		}
 
 		const guard = await ensureBridgeAuthAndConfirmation(chosenBackend, () => myLaunchSeq !== launchSeq);
@@ -1526,6 +1705,7 @@ export async function launchDebug(opts: {
 			path: opts.path,
 			procedure: opts.procedure || undefined,
 			source: sourceToSend,
+			...(sqlStartLine !== undefined ? { sqlStartLine } : {}),
 			parameters: opts.parameters.map((p) => ({ ...p })),
 			fixtures,
 			stopOnEntry: opts.stopOnEntry ?? cur.stopOnEntry,
@@ -1578,7 +1758,8 @@ export async function launchDebug(opts: {
 
 export async function runActiveFileInDebugger() {
 	const cur = snapshot(debug);
-	const candidate = cur.pinnedTarget || activePath();
+	const pinned = cur.pinnedTarget && isInsideWorkspace(cur.pinnedTarget) ? cur.pinnedTarget : null;
+	const candidate = pinned || activePath();
 	if (!candidate || !isRunnablePath(candidate) || !isDebuggableFile(candidate)) {
 		notify("Open an SSL script (.ssl, .srvscr), Data Source (.ds), or SQL file (.sql) first.");
 		return;

@@ -25,6 +25,14 @@ function setTrail(next: Trail) {
 }
 /** Steps back or forward that are under way: where they pass and land is on the trail already. */
 let stepping = 0;
+let trailEpoch = 0;
+
+/** Clears the Back/Forward trail and any in-flight step counter (used on workspace reset and tests). */
+export function resetNavigationTrail() {
+	trailEpoch++;
+	stepping = 0;
+	setTrail(NO_TRAIL);
+}
 
 function isPlanChartActiveIn(src: typeof state): boolean {
 	if (src.centerView !== "editors") return false;
@@ -59,8 +67,8 @@ function currentViewKey(): string {
 	return viewKeyFrom(state);
 }
 
-function parseViewKey(view?: string): {
-	center: "editors" | "graph" | "welcome";
+export function parseViewKey(view?: string): {
+	center: "editors" | "graph" | "welcome" | "settings" | "customizations";
 	editorMode: "blocks" | "text" | null;
 	graphFocus: string | null;
 	rightId: PanelId | "";
@@ -74,7 +82,15 @@ function parseViewKey(view?: string): {
 	const atIdx = centerAndMode.indexOf("@");
 	const centerRaw = atIdx >= 0 ? centerAndMode.slice(0, atIdx) : centerAndMode;
 	const modeRaw = atIdx >= 0 ? centerAndMode.slice(atIdx + 1) : "";
-	if (centerRaw !== "editors" && centerRaw !== "graph" && centerRaw !== "welcome") return null;
+	if (
+		centerRaw !== "editors" &&
+		centerRaw !== "graph" &&
+		centerRaw !== "welcome" &&
+		centerRaw !== "settings" &&
+		centerRaw !== "customizations"
+	) {
+		return null;
+	}
 	const editorMode: "blocks" | "text" | null = centerRaw === "editors" ? (modeRaw === "blocks" ? "blocks" : "text") : null;
 	const [rightIdRaw, tabRaw] = rightRaw.split(":");
 	const rightId = (rightIdRaw || "") as PanelId | "";
@@ -97,9 +113,9 @@ export function noteCursor(place: Place) {
 function here(): Place | null {
 	const cur = snapshot(state);
 	const view = viewKeyFrom(cur);
-	// Non-editor center screens (Call Graph, Welcome) must not stamp a background editor's
-	// file path or cursor line > 1, which would mistakenly trigger `openFile` on Back/Forward.
-	if (cur.centerView === "graph" || cur.centerView === "welcome") {
+	// Non-editor center screens (Call Graph, Welcome, Settings, Agent Customizations) must not stamp
+	// a background editor's file path or cursor line > 1, which would mistakenly trigger `openFile` on Back/Forward.
+	if (cur.centerView !== "editors") {
 		return { path: "", line: 1, column: 1, view };
 	}
 	const path = cur.groups[cur.activeGroup]?.active ?? "";
@@ -152,7 +168,7 @@ export function useNavigation() {
 	// Another folder is another trail.
 	const root = createMemo(() => state.workspace?.root);
 	createEffect(root, () => {
-		setTrail(NO_TRAIL);
+		resetNavigationTrail();
 	});
 
 	// Record file switches, centerView switches (editors/graph/welcome), and right-panel / plan-tab switches.
@@ -266,6 +282,7 @@ export async function goAlong(by: 1 | -1): Promise<void> {
 		const from = trail;
 		const next = stepTrail(trail, by);
 		if (!next) return notify(by < 0 ? "There is nowhere to go back to." : "There is nowhere to go forward to.");
+		const stepEpoch = trailEpoch;
 		stepping++;
 		setTrail(next.trail);
 		let isGraphPlace = false;
@@ -327,7 +344,9 @@ export async function goAlong(by: 1 | -1): Promise<void> {
 			}
 		} finally {
 			// Let reactive panel/editor effects settle before recording new stops again.
-			setTimeout(() => stepping--, 60);
+			setTimeout(() => {
+				if (stepEpoch === trailEpoch) stepping = Math.max(0, stepping - 1);
+			}, 60);
 		}
 		const afterState = snapshot(state);
 		if (afterState.workspace?.root !== startRoot) return;

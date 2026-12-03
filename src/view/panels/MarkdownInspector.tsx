@@ -355,7 +355,7 @@ export function MarkdownInspector() {
 
 	// --- Model Editing (ADR 0002: single source of truth via Monaco model) ---
 	const applyDocTextUpdate = (nextText: string, coalesceUndo = false, d = activeMdDoc()) => {
-		if (!d) return;
+		if (!d || isPathReadOnly(d.path)) return;
 		const prev = d.model.getValue();
 		const diff = computeMinimalTextChange(prev, nextText);
 		if (!diff) return;
@@ -1409,6 +1409,10 @@ export function MarkdownInspector() {
 		const origPath = path();
 		if (!origPath) return;
 		if (!forPath || canonical(forPath) !== origPath) return;
+		if (isPathReadOnly(mention.path)) {
+			notify("Cannot edit a file inside a read-only workspace folder.", "error");
+			return;
+		}
 		const res = unlinkedMentions();
 		if (unlinkedMentions.loading || !res || res.path !== origPath) return;
 		const root = state.workspace?.root;
@@ -1419,6 +1423,10 @@ export function MarkdownInspector() {
 		const openDoc = documents.get(key);
 		const curText = openDoc ? openDoc.model.getValue() : await readFileText(mention.path);
 		if (path() !== origPath) return;
+		if (isPathReadOnly(mention.path)) {
+			notify("Cannot edit a file inside a read-only workspace folder.", "error");
+			return;
+		}
 		const next = linkifyMentionInText(curText, mention.line, mention.column, mention.matchedText, wikiName);
 		if (!next || next === curText) {
 			notify("That mention moved or was already updated.");
@@ -2969,7 +2977,12 @@ export function MarkdownInspector() {
 													<button
 														type="button"
 														class="md-insp-mini-btn"
-														title={`Convert "${m.matchedText}" into a [[wikilink]] in ${called(canonical(m.path))}`}
+														disabled={isPathReadOnly(m.path)}
+														title={
+															isPathReadOnly(m.path)
+																? "Read-only folder — unlock to link this mention"
+																: `Convert "${m.matchedText}" into a [[wikilink]] in ${called(canonical(m.path))}`
+														}
 														onClick={() => void linkifyUnlinkedMention(m, ownerPath)}
 													>
 														<Icon name="references" />

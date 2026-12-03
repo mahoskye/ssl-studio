@@ -14,6 +14,7 @@ import {
 	formatDebugValue,
 	isLoopbackDebugHost,
 	validateDebugServerUrl,
+	type DebugAdapterCapabilities,
 	type DebugBackendKind,
 	type DebugBreakpoint,
 	type DebugDbDiff,
@@ -453,6 +454,7 @@ export class DebugManager {
 	private dapProc?: Subprocess<"pipe", "pipe", "pipe">;
 	private dapCommand = "";
 	private dapInitialized = false;
+	private dapCapabilities: DebugAdapterCapabilities = {};
 	private dapSeq = 1;
 	private dapPending = new Map<number, DapPending>();
 	private dapInitializedResolve?: () => void;
@@ -481,7 +483,11 @@ export class DebugManager {
 	}
 
 	currentState(): DebugSessionState {
-		return { ...this.state, frames: [...this.state.frames] };
+		return {
+			...this.state,
+			frames: [...this.state.frames],
+			...(this.state.capabilities ? { capabilities: { ...this.state.capabilities } } : {}),
+		};
 	}
 
 	private setState(next: DebugSessionState) {
@@ -714,11 +720,17 @@ export class DebugManager {
 		if (activeProc && this.dapInitialized && isProcAlive(activeProc) && this.state.backend === "dap-stdio") {
 			try {
 				return await this.syncDapBreakpointsForFile(activeProc, epoch, safePath, normalized, syncSeq);
-			} catch {
-				// Adapter exited mid-sync; ignore if a newer setBreakpoints call superseded this one.
+			} catch (err: any) {
+				// Adapter exited or rejected setBreakpoints; ignore if a newer setBreakpoints call superseded this one.
 				if (this.bpSyncSeq.get(pathKey) !== syncSeq) {
 					return this.breakpointsByPath.get(pathKey)?.list ?? [];
 				}
+				const errMsg = String(err?.message ?? "Breakpoint rejected by adapter.");
+				const unverified = normalized.map((bp) => (bp.enabled ? { ...bp, verified: false, message: errMsg } : bp));
+				if (unverified.length === 0) this.breakpointsByPath.delete(pathKey);
+				else this.breakpointsByPath.set(pathKey, { path: safePath, list: unverified });
+				this.emit({ type: "breakpoints", path: safePath, breakpoints: unverified });
+				return unverified;
 			}
 		}
 		this.emit({ type: "breakpoints", path: safePath, breakpoints: normalized });
@@ -823,12 +835,19 @@ export class DebugManager {
 		const controller = new AbortController();
 		this.activeAbort = controller;
 		const timeoutMs = clampTimeoutMs(req.timeoutMs, 15_000);
+		const safeSqlStartLine =
+			req.sqlStartLine === null
+				? null
+				: typeof req.sqlStartLine === "number" && Number.isInteger(req.sqlStartLine) && req.sqlStartLine >= 0
+					? req.sqlStartLine
+					: undefined;
 		let run;
 		try {
 			run = await runLocalSqlDataSourceAsync(
 				{
 					sqlText,
 					isDataSource: req.targetKind === "datasource" || isDataSourceName(safeTarget),
+					sqlStartLine: safeSqlStartLine,
 					parameters: req.parameters ?? [],
 					fixturePaths: fixtures,
 					workspaceRoot: ws.root,
@@ -1097,6 +1116,34 @@ export class DebugManager {
 		}
 	}
 
+	private traceBreakpointsSnapshot(): { pauseKeys: Set<string>; logpoints: Map<string, string[]> } {
+		const pauseKeys = new Set<string>();
+		const logpoints = new Map<string, string[]>();
+		for (const [k, entry] of this.breakpointsByPath) {
+			for (const b of entry.list) {
+				if (!b.enabled) continue;
+				const key = `${k}\0${b.line}`;
+				if (b.logMessage?.trim()) {
+					const list = logpoints.get(key) ?? [];
+					list.push(b.logMessage.trim());
+					logpoints.set(key, list);
+				} else {
+					pauseKeys.add(key);
+				}
+			}
+		}
+		return { pauseKeys, logpoints };
+	}
+
+	private emitTraceLogpointsForFrame(frame: DebugTraceFrame, logpoints: ReadonlyMap<string, string[]>) {
+		if (!frame.path || logpoints.size === 0) return;
+		const msgs = logpoints.get(`${fileKey(frame.path)}\0${frame.line}`);
+		if (!msgs) return;
+		for (const msg of msgs) {
+			this.emitOutput("console", `[Logpoint] ${msg}`, frame.path, frame.line);
+		}
+	}
+
 	private enterTraceReplay(
 		sessionId: string,
 		backend: DebugBackendKind,
@@ -1132,21 +1179,20 @@ export class DebugManager {
 			});
 		if (!this.traceFrames.length) return false;
 
-		// Jump to the first frame matching an enabled breakpoint if any, else frame 0.
+		// Jump to the first frame matching an enabled pause breakpoint (normal/conditional) if any, else frame 0.
+		// Enabled logpoints emit their message to Debug Console without pausing.
+		const { pauseKeys, logpoints } = this.traceBreakpointsSnapshot();
 		let startIdx = 0;
 		let hitBreakpoint = false;
-		const bpLines = new Set<string>();
-		for (const [k, entry] of this.breakpointsByPath) {
-			for (const b of entry.list) {
-				if (b.enabled) bpLines.add(`${k}\0${b.line}`);
-			}
-		}
-		if (bpLines.size > 0) {
-			const hit = this.traceFrames.findIndex((f) => f.path && bpLines.has(`${fileKey(f.path)}\0${f.line}`));
+		if (pauseKeys.size > 0) {
+			const hit = this.traceFrames.findIndex((f) => f.path && pauseKeys.has(`${fileKey(f.path)}\0${f.line}`));
 			if (hit >= 0) {
 				startIdx = hit;
 				hitBreakpoint = true;
 			}
+		}
+		for (let i = 0; i <= startIdx; i++) {
+			this.emitTraceLogpointsForFrame(this.traceFrames[i]!, logpoints);
 		}
 		// Invalidate any in-flight DAP `refreshDapStack()` so it cannot overwrite `"replaying"` back to `"paused"`.
 		this.stopSeq++;
@@ -1223,6 +1269,7 @@ export class DebugManager {
 		const argv = [cmd, ...(this.config.adapterArgs ?? [])];
 		this.dapCommand = cmd;
 		this.dapInitialized = false;
+		this.dapCapabilities = {};
 		this.dapThreadId = 1;
 		this.dapExitCode = undefined;
 		this.clearDapExitFallback();
@@ -1320,7 +1367,7 @@ export class DebugManager {
 		});
 
 		try {
-			await this.sendDapRequestOn(proc, "initialize", {
+			const initBody = await this.sendDapRequestOn(proc, "initialize", {
 				clientID: "ssl-studio",
 				clientName: "SSL Studio",
 				adapterID: "ssl",
@@ -1333,6 +1380,16 @@ export class DebugManager {
 				cleanupSpawned();
 				return this.currentState();
 			}
+			const caps: DebugAdapterCapabilities = {
+				supportsStepBack: Boolean(initBody?.supportsStepBack),
+				supportsConditionalBreakpoints: Boolean(initBody?.supportsConditionalBreakpoints),
+				supportsHitConditionalBreakpoints: Boolean(initBody?.supportsHitConditionalBreakpoints),
+				supportsLogPoints: Boolean(initBody?.supportsLogPoints),
+				supportsEvaluateForHovers: Boolean(initBody?.supportsEvaluateForHovers),
+				supportsConfigurationDoneRequest: Boolean(initBody?.supportsConfigurationDoneRequest),
+			};
+			this.dapCapabilities = caps;
+			this.state = { ...this.state, capabilities: { ...caps } };
 
 			const launchPromise = this.sendDapRequestOn(proc, "launch", {
 				workspaceRoot: ws.root,
@@ -1660,10 +1717,18 @@ export class DebugManager {
 				...(typeof r?.message === "string" && r.message ? { message: r.message } : {}),
 			};
 		});
-		if (updated.length === 0) this.breakpointsByPath.delete(pathKey);
-		else this.breakpointsByPath.set(pathKey, { path: safePath, list: updated });
-		this.emit({ type: "breakpoints", path: safePath, breakpoints: updated });
-		return updated;
+		// Deduplicate distinct breakpoints that the adapter snapped onto the same executable line (1 BP per line).
+		const deduped: DebugBreakpoint[] = [];
+		const seenLines = new Set<number>();
+		for (const bp of updated) {
+			if (seenLines.has(bp.line)) continue;
+			seenLines.add(bp.line);
+			deduped.push(bp);
+		}
+		if (deduped.length === 0) this.breakpointsByPath.delete(pathKey);
+		else this.breakpointsByPath.set(pathKey, { path: safePath, list: deduped });
+		this.emit({ type: "breakpoints", path: safePath, breakpoints: deduped });
+		return deduped;
 	}
 
 	private sendDapRequestOn(
@@ -1734,13 +1799,11 @@ export class DebugManager {
 	async continue(): Promise<void> {
 		if (this.state.phase === "replaying") {
 			const cur = this.state.replayIndex ?? 0;
-			const bpLines = new Set<string>();
-			for (const [k, entry] of this.breakpointsByPath) {
-				for (const b of entry.list) if (b.enabled) bpLines.add(`${k}\0${b.line}`);
-			}
+			const { pauseKeys, logpoints } = this.traceBreakpointsSnapshot();
 			for (let i = cur + 1; i < this.traceFrames.length; i++) {
 				const f = this.traceFrames[i]!;
-				if (f.path && bpLines.has(`${fileKey(f.path)}\0${f.line}`)) {
+				this.emitTraceLogpointsForFrame(f, logpoints);
+				if (f.path && pauseKeys.has(`${fileKey(f.path)}\0${f.line}`)) {
 					this.selectTraceFrame(i, "breakpoint");
 					return;
 				}
@@ -1757,9 +1820,19 @@ export class DebugManager {
 		await this.dapRequest("pause", { threadId: this.dapThreadId });
 	}
 
+	private stepForwardReplay() {
+		const cur = this.state.replayIndex ?? 0;
+		const nextIdx = cur + 1;
+		if (nextIdx < this.traceFrames.length) {
+			const { logpoints } = this.traceBreakpointsSnapshot();
+			this.emitTraceLogpointsForFrame(this.traceFrames[nextIdx]!, logpoints);
+		}
+		this.selectTraceFrame(nextIdx, "step");
+	}
+
 	async stepOver(): Promise<void> {
 		if (this.state.phase === "replaying") {
-			this.selectTraceFrame((this.state.replayIndex ?? 0) + 1, "step");
+			this.stepForwardReplay();
 			return;
 		}
 		if (this.state.backend !== "dap-stdio") return;
@@ -1768,7 +1841,7 @@ export class DebugManager {
 
 	async stepInto(): Promise<void> {
 		if (this.state.phase === "replaying") {
-			this.selectTraceFrame((this.state.replayIndex ?? 0) + 1, "step");
+			this.stepForwardReplay();
 			return;
 		}
 		if (this.state.backend !== "dap-stdio") return;
@@ -1777,7 +1850,7 @@ export class DebugManager {
 
 	async stepOut(): Promise<void> {
 		if (this.state.phase === "replaying") {
-			this.selectTraceFrame((this.state.replayIndex ?? 0) + 1, "step");
+			this.stepForwardReplay();
 			return;
 		}
 		if (this.state.backend !== "dap-stdio") return;
@@ -1790,6 +1863,7 @@ export class DebugManager {
 			return;
 		}
 		if (this.state.backend === "dap-stdio") {
+			if (!this.dapCapabilities.supportsStepBack) return;
 			await this.runDapMotion("stepBack");
 		}
 	}
@@ -1911,6 +1985,7 @@ export class DebugManager {
 		this.activeAbort = undefined;
 		this.clearDapExitFallback();
 		this.dapExitCode = undefined;
+		this.dapCapabilities = {};
 		this.dapInitializedResolve?.();
 		this.dapInitializedResolve = undefined;
 		this.traceFrames = [];
@@ -1936,6 +2011,50 @@ export class DebugManager {
 		}
 	}
 
+	/** Removes cached breakpoints (and stops any active session) whose files no longer lie inside any open workspace folder. */
+	async pruneBreakpointsOutsideWorkspace(): Promise<void> {
+		const ws = this.getWorkspace();
+		if (!ws) {
+			this.breakpointsByPath.clear();
+			this.bpSyncSeq.clear();
+			if (this.state.phase !== "idle") await this.stop();
+			return;
+		}
+		const removedPaths: string[] = [];
+		for (const [k, entry] of [...this.breakpointsByPath.entries()]) {
+			try {
+				ws.inside(entry.path);
+			} catch {
+				removedPaths.push(entry.path);
+				this.breakpointsByPath.delete(k);
+				this.bpSyncSeq.delete(k);
+			}
+		}
+		// If the active debug session targets a file inside the removed folder, tear it down cleanly.
+		if (this.state.phase !== "idle" && this.state.targetPath) {
+			let targetInside = true;
+			try {
+				ws.inside(this.state.targetPath);
+			} catch {
+				targetInside = false;
+			}
+			if (!targetInside) {
+				await this.stop();
+				return;
+			}
+		}
+		// If a live DAP session continues on a remaining folder, clear ghost breakpoints for removed-folder files.
+		const activeProc = this.dapProc;
+		if (activeProc && this.dapInitialized && isProcAlive(activeProc) && this.state.backend === "dap-stdio" && removedPaths.length > 0) {
+			for (const removedPath of removedPaths) {
+				await this.sendDapRequestOn(activeProc, "setBreakpoints", {
+					source: { path: removedPath, name: basename(removedPath) },
+					breakpoints: [],
+				}).catch(() => {});
+			}
+		}
+	}
+
 	async workspaceChanged(): Promise<void> {
 		this.breakpointsByPath.clear();
 		this.bpSyncSeq.clear();
@@ -1948,6 +2067,7 @@ export class DebugManager {
 		this.stopSeq++;
 		this.clearDapExitFallback();
 		this.dapExitCode = undefined;
+		this.dapCapabilities = {};
 		this.dapInitializedResolve?.();
 		this.dapInitializedResolve = undefined;
 		this.activeAbort?.abort();
