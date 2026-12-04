@@ -1,0 +1,642 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Feature Assurance, Wave 2 · SSL Studio</title>
+<meta name="description" content="Putting SSL Studio's core editing, file explorer, Git review, search and SQLite local history engines through living specs, pairwise and state-machine suites, and fresh read-only QA (2–3 December 2026).">
+<style>
+:root {
+	--bg: #fbf8f3;
+	--surface: #ffffff;
+	--fg: #23201c;
+	--muted: #6b645a;
+	--rule: #e6dfd3;
+	--accent: #a4471d;
+	--accent-fg: #ffffff;
+	--accent-soft: #f6e6db;
+	--code-bg: #f1ece4;
+	--good: #2f6f3e;
+	--good-soft: #e3f0e4;
+	--warn: #8a5a00;
+	--warn-soft: #f8edd3;
+	--danger: #9e2a2b;
+	--danger-soft: #fae4e4;
+	--shadow: 0 1px 2px rgba(40, 30, 20, .06), 0 4px 16px rgba(40, 30, 20, .05);
+	color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+	:root:not([data-theme="light"]) {
+		--bg: #1b1916;
+		--surface: #24211d;
+		--fg: #ece6dc;
+		--muted: #a49b8e;
+		--rule: #38332c;
+		--accent: #e88a5a;
+		--accent-fg: #1b1916;
+		--accent-soft: #3a2a20;
+		--code-bg: #2c2823;
+		--good: #8fcf9c;
+		--good-soft: #1f3324;
+		--warn: #e2b55c;
+		--warn-soft: #3a2f18;
+		--danger: #f28b8b;
+		--danger-soft: #3d2020;
+		--shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 4px 16px rgba(0, 0, 0, .25);
+		color-scheme: dark;
+	}
+}
+:root[data-theme="dark"] {
+	--bg: #1b1916;
+	--surface: #24211d;
+	--fg: #ece6dc;
+	--muted: #a49b8e;
+	--rule: #38332c;
+	--accent: #e88a5a;
+	--accent-fg: #1b1916;
+	--accent-soft: #3a2a20;
+	--code-bg: #2c2823;
+	--good: #8fcf9c;
+	--good-soft: #1f3324;
+	--warn: #e2b55c;
+	--warn-soft: #3a2f18;
+	--danger: #f28b8b;
+	--danger-soft: #3d2020;
+	--shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 4px 16px rgba(0, 0, 0, .25);
+	color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--fg);
+	font: 17px/1.65 Charter, "Bitstream Charter", "Sitka Text", Cambria, Georgia, serif;
+}
+.ui { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif; }
+code, kbd, pre { font-family: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace; font-size: .86em; }
+code { background: var(--code-bg); padding: .1em .35em; border-radius: 4px; overflow-wrap: anywhere; }
+kbd {
+	display: inline-block;
+	padding: .05em .4em;
+	border: 1px solid var(--rule);
+	border-bottom-width: 2px;
+	border-radius: 5px;
+	background: var(--surface);
+	font-size: .8em;
+	line-height: 1.4;
+	white-space: nowrap;
+}
+a { color: var(--accent); text-underline-offset: 2px; }
+a:hover { text-decoration-thickness: 2px; }
+
+.wrap { max-width: 720px; margin: 0 auto; padding: 0 16px; }
+header.masthead { padding: 56px 0 28px; border-bottom: 1px solid var(--rule); }
+.kicker { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); font-weight: 600; margin: 0 0 14px; }
+.kicker a { color: inherit; text-decoration: none; }
+.kicker a:hover { text-decoration: underline; }
+h1 { font-size: clamp(30px, 5.4vw, 44px); line-height: 1.12; letter-spacing: -.01em; margin: 0 0 16px; font-weight: 700; }
+.dek { font-size: 20px; line-height: 1.5; color: var(--muted); margin: 0 0 22px; }
+.byline { font-size: 14px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.byline span { min-width: 0; }
+
+.stats {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 12px;
+	margin: 28px 0 8px;
+}
+.stat { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 14px 14px 12px; box-shadow: var(--shadow); }
+.stat b { display: block; font-size: 26px; line-height: 1.1; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+.stat span { display: block; font-size: 13px; color: var(--muted); margin-top: 6px; line-height: 1.35; }
+@media (max-width: 640px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+nav.toc { margin: 32px 0 8px; padding: 18px 20px; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; }
+nav.toc h2 { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
+nav.toc ol { margin: 0; padding-left: 22px; font-size: 15px; line-height: 1.7; columns: 2; column-gap: 28px; }
+nav.toc li { break-inside: avoid; }
+@media (max-width: 640px) { nav.toc ol { columns: 1; } }
+
+article h2 {
+	font-size: 27px;
+	line-height: 1.25;
+	margin: 56px 0 14px;
+	letter-spacing: -.005em;
+	scroll-margin-top: 16px;
+}
+article h2 .num { color: var(--accent); font-weight: 600; margin-right: 8px; font-size: .8em; }
+article h3 { font-size: 19px; margin: 32px 0 8px; line-height: 1.35; }
+article p, article li { margin: 0 0 1em; }
+article ul, article ol { padding-left: 24px; margin: 0 0 1.2em; }
+article li { margin-bottom: .55em; }
+article li::marker { color: var(--muted); }
+
+.adr { font-size: 12px; font-weight: 600; letter-spacing: .03em; color: var(--accent); background: var(--accent-soft); padding: 2px 7px; border-radius: 999px; white-space: nowrap; vertical-align: 2px; margin-left: 4px; }
+.pill-good { font-size: 12px; font-weight: 600; color: var(--good); background: var(--good-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.pill-warn { font-size: 12px; font-weight: 600; color: var(--warn); background: var(--warn-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.pill-danger { font-size: 12px; font-weight: 700; color: var(--danger); background: var(--danger-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+
+.callout { border-left: 3px solid var(--accent); background: var(--surface); padding: 14px 18px; margin: 1.6em 0; border-radius: 0 8px 8px 0; box-shadow: var(--shadow); }
+.callout p:last-child { margin-bottom: 0; }
+.callout .label { display: block; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); font-weight: 700; margin-bottom: 4px; }
+.callout.lesson { border-left-color: var(--warn); }
+.callout.lesson .label { color: var(--warn); }
+
+.compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 1.4em 0; }
+.compare > div { border-radius: 8px; padding: 12px 14px; font-size: 15px; line-height: 1.5; }
+.compare .before { background: var(--warn-soft); }
+.compare .before.p0 { background: var(--danger-soft); }
+.compare .after { background: var(--good-soft); }
+.compare h4 { margin: 0 0 4px; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; }
+.compare .before h4 { color: var(--warn); }
+.compare .before.p0 h4 { color: var(--danger); }
+.compare .after h4 { color: var(--good); }
+.compare p { margin: 0; }
+@media (max-width: 560px) { .compare { grid-template-columns: 1fr; } }
+
+/* Interactive editorial widgets (styled natively in site/ tokens) */
+.interactive-box { margin: 1.6em 0; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 18px 20px; box-shadow: var(--shadow); }
+.tab-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.tab-btn {
+	font: 600 13px/1.2 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+	padding: 7px 12px;
+	border-radius: 999px;
+	border: 1px solid var(--rule);
+	background: var(--bg);
+	color: var(--fg);
+	cursor: pointer;
+	transition: border-color .15s, background-color .15s, color .15s;
+}
+.tab-btn:hover { border-color: var(--accent); }
+.tab-btn[aria-selected="true"], .tab-btn[aria-pressed="true"] {
+	background: var(--accent);
+	border-color: var(--accent);
+	color: var(--accent-fg);
+}
+.tab-btn:focus-visible, .theme-toggle:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.sub-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 12px; }
+.sub-header h3 { margin: 0; font-size: 20px; }
+.seg-bar { display: flex; height: 12px; border-radius: 999px; overflow: hidden; background: var(--code-bg); margin: 10px 0 8px; }
+.seg-legend { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 13px; color: var(--muted); margin-bottom: 16px; font-variant-numeric: tabular-nums; }
+.seg-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.seg-dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+.seg-req { background: var(--accent); }
+.seg-knob { background: var(--warn); }
+.seg-ctr { background: var(--good); }
+.seg-state { background: #5a6f8f; }
+.seg-err { background: #8f4f6b; }
+:root[data-theme="dark"] .seg-state { background: #86a4cf; }
+:root[data-theme="dark"] .seg-err { background: #cf8ca8; }
+@media (prefers-color-scheme: dark) {
+	:root:not([data-theme="light"]) .seg-state { background: #86a4cf; }
+	:root:not([data-theme="light"]) .seg-err { background: #cf8ca8; }
+}
+
+.pass-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 14px 0 16px; }
+.pass-card { background: var(--bg); border: 1px solid var(--rule); border-radius: 8px; padding: 10px 11px; font-size: 13px; line-height: 1.4; }
+.pass-card.pass-ok { background: var(--good-soft); border-color: transparent; }
+.pass-card strong { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin-bottom: 3px; }
+.pass-card.pass-ok strong { color: var(--good); }
+@media (max-width: 600px) { .pass-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+.bug-list { display: grid; gap: 12px; }
+.bug-card { border: 1px solid var(--rule); border-radius: 8px; background: var(--bg); overflow: hidden; }
+.bug-card-body { padding: 13px 15px; }
+.bug-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.bug-card h4 { margin: 0 0 6px; font-size: 16.5px; line-height: 1.3; }
+.bug-card p { margin: 0; font-size: 15px; line-height: 1.5; color: var(--muted); }
+.bug-ratchet { padding: 9px 15px; background: var(--good-soft); border-top: 1px solid var(--rule); font-size: 13.5px; line-height: 1.45; }
+.bug-ratchet strong { color: var(--good); }
+
+figure.bar { margin: 1.6em 0; padding: 16px 18px; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; box-shadow: var(--shadow); }
+figure.bar figcaption { font-size: 14px; color: var(--muted); margin-bottom: 12px; }
+.barrow { display: grid; grid-template-columns: 148px 1fr; align-items: center; gap: 10px; margin: 9px 0; font-size: 13.5px; }
+.barrow .track { position: relative; height: 26px; background: var(--code-bg); border-radius: 5px; overflow: hidden; }
+.barrow .fill { height: 100%; border-radius: 5px; display: flex; align-items: center; padding-left: 10px; color: #fff; font-weight: 600; font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.barrow .fill.a { background: #a4471d; }
+.barrow .fill.b { background: #2f6f3e; }
+.barrow .fill.c { background: #5a6f8f; }
+.barrow .fill.d { background: #8a5a00; }
+.barrow .fill.e { background: #7a4962; }
+@media (max-width: 480px) { .barrow { grid-template-columns: 108px 1fr; font-size: 12.5px; } }
+
+.progress-meter { margin: 1.4em 0; padding: 14px 18px; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; box-shadow: var(--shadow); }
+.progress-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 14px; margin-bottom: 8px; }
+.progress-head strong { font-variant-numeric: tabular-nums; }
+.progress-track { height: 12px; background: var(--code-bg); border-radius: 999px; overflow: hidden; display: flex; }
+.progress-w1 { background: #5a6f8f; }
+.progress-w2 { background: var(--good); }
+.progress-foot { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 8px; font-size: 12.5px; color: var(--muted); }
+
+.wave3-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 1.2em 0; }
+.wave3-item { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 12px 14px; font-size: 14.5px; line-height: 1.45; }
+.wave3-item strong { display: block; margin-bottom: 3px; }
+.wave3-item span { color: var(--muted); font-size: 13.5px; }
+@media (max-width: 560px) { .wave3-grid { grid-template-columns: 1fr; } }
+
+footer { margin: 64px 0 0; padding: 28px 0 56px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 14px; }
+footer p { margin: 0 0 .6em; }
+.theme-toggle {
+	position: absolute; top: 12px; right: 12px;
+	border: 1px solid var(--rule); background: var(--surface); color: var(--fg);
+	border-radius: 999px; padding: 6px 12px; font-size: 13px; cursor: pointer; box-shadow: var(--shadow);
+}
+.theme-toggle:hover { border-color: var(--accent); }
+@media (max-width: 480px) { body { font-size: 16.5px; } .dek { font-size: 18px; } header.masthead { padding-top: 52px; } .interactive-box { padding: 14px; } }
+@media print { .theme-toggle, .tab-row { display: none; } }
+</style>
+</head>
+<body>
+<button class="theme-toggle ui" type="button" aria-label="Switch between light and dark">Theme</button>
+
+<div class="wrap">
+<header class="masthead">
+	<p class="kicker ui"><a href="../">SSL Studio</a> · Feature assurance · 2–3 December 2026</p>
+	<h1>Hardening the core: editing, files, Git, search, and local history</h1>
+	<p class="dek">Wave 1 built the reusable assurance harness around SSL Studio's shell, debugger, settings and workspaces. Wave 2 aimed it straight at the five everyday engines that hold your code on disk&mdash;and caught three genuine data-loss bugs before they ever reached a user.</p>
+	<div class="byline ui">
+		<span>5 living specs in <code>docs/features/</code></span>
+		<span>9 / 18 subsystems verified (583 / 583 IDs)</span>
+		<span>Written from Wave 2 specs, tests and independent QA passes</span>
+	</div>
+	<div class="stats ui" role="list">
+		<div class="stat" role="listitem"><b>320 / 320</b><span>Wave 2 spec IDs verified PASS (583 cumulative across Waves 1–2)</span></div>
+		<div class="stat" role="listitem"><b>92</b><span>defects ratcheted Red &rarr; Green (58 spec audit &middot; 34 independent QA)</span></div>
+		<div class="stat" role="listitem"><b>4,792</b><span>passing CI-parity Bun 1.4.4 tests across 217 files (up from 4,480)</span></div>
+		<div class="stat" role="listitem"><b>11,387</b><span>lines of new spec-derived tests in 10 suites (47 / 47 mutants killed)</span></div>
+	</div>
+</header>
+
+<nav class="toc ui" aria-label="Contents">
+	<h2>Contents</h2>
+	<ol>
+		<li><a href="#halfway">Halfway across the IDE</a></li>
+		<li><a href="#p0">Three P0 data-loss bugs that looked green</a></li>
+		<li><a href="#intent">Guarding the oracle: 33 intent calls</a></li>
+		<li><a href="#subsystems">Wave 2 subsystem explorer</a></li>
+		<li><a href="#bugs">Standout bugs by discovery layer</a></li>
+		<li><a href="#contrast">27 themes, narrow panes, and source invariants</a></li>
+		<li><a href="#checks">How Wave 2 was verified</a></li>
+		<li><a href="#lessons">What held up, and Wave 3 next</a></li>
+	</ol>
+</nav>
+
+<article>
+
+<h2 id="halfway"><span class="num ui">1</span>Halfway across the IDE</h2>
+<p>In <a href="../wave-1-feature-assurance/">Wave 1</a> we built the global <code>feature-assurance</code> workflow&mdash;living specs with an oracle guard, black-box pairwise and state-machine backing, and a fresh read-only <code>qa-evaluator</code> bounded to three passes&mdash;and verified four foundational subsystems. Wave 2 pointed that same machine at the five engines every developer touches dozens of times an hour:</p>
+<p>Code Editor, LSP &amp; Formatting (<span class="adr ui">ADR 0002</span> <span class="adr ui">ADR 0003</span> <span class="adr ui">ADR 0054</span>), Explorer &amp; Workspace Files (<span class="adr ui">ADR 0009</span> <span class="adr ui">ADR 0021</span>), Source Control &amp; Review (<span class="adr ui">ADR 0022</span> <span class="adr ui">ADR 0032</span>), Search &amp; Replace (<span class="adr ui">ADR 0050</span>), and Local History &amp; Snapshots (<span class="adr ui">ADR 0052</span>).</p>
+
+<div class="progress-meter ui">
+	<div class="progress-head">
+		<span>Rollout progress across all 18 SSL Studio subsystems</span>
+		<strong>9 / 18 PASS (50%) &middot; 583 / 583 IDs</strong>
+	</div>
+	<div class="progress-track" role="img" aria-label="9 of 18 subsystems verified: 4 in Wave 1 and 5 in Wave 2">
+		<div class="progress-w1" style="width: 22.22%"></div>
+		<div class="progress-w2" style="width: 27.78%"></div>
+	</div>
+	<div class="progress-foot">
+		<span><strong>Wave 1:</strong> 4 subsystems (263 IDs)</span>
+		<span><strong>Wave 2:</strong> 5 subsystems (320 IDs)</span>
+		<span><strong>Remaining:</strong> Wave 3 (5 authoring projections) &middot; Wave 4 (4 auxiliary surfaces)</span>
+	</div>
+</div>
+
+<figure class="bar ui">
+	<figcaption>Verified Wave 2 spec IDs (320 total: 102 REQ &middot; 49 KNOB &middot; 62 CTR &middot; 52 STATE &middot; 55 ERR)</figcaption>
+	<div class="barrow"><span>Code Editor &amp; LSP</span><div class="track"><div class="fill a" style="width: 100%">76 / 76 PASS</div></div></div>
+	<div class="barrow"><span>Explorer &amp; Files</span><div class="track"><div class="fill b" style="width: 89.5%">68 / 68 PASS</div></div></div>
+	<div class="barrow"><span>Search &amp; Replace</span><div class="track"><div class="fill c" style="width: 81.6%">62 / 62 PASS</div></div></div>
+	<div class="barrow"><span>Git &amp; Review</span><div class="track"><div class="fill d" style="width: 77.6%">59 / 59 PASS</div></div></div>
+	<div class="barrow"><span>Local History</span><div class="track"><div class="fill e" style="width: 72.4%">55 / 55 PASS</div></div></div>
+</figure>
+
+<h2 id="p0"><span class="num ui">2</span>Three P0 data-loss bugs that looked green</h2>
+<p>Before Wave 2 began, SSL Studio already had 4,480 passing tests across 207 files. None of those suites failed on the three defects below, because every one of them lived in the seam between an async boundary, a multi-root folder layout, and an error path.</p>
+
+<div class="compare ui">
+	<div class="before p0"><h4>P0 · Editor hot-exit untitled migration</h4><p><code>Unsaved.migrateUntitled</code> dropped an active Primary untitled draft when reconciling legacy untitled files across workspace root layouts.</p></div>
+	<div class="after"><h4>Ratcheted fix · Pass 1 QA</h4><p>Preserved active Primary untitled precedence unconditionally, audited encoding and recovery paths, and locked regression tests in <code>editorLspAssurance.test.ts</code>.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before p0"><h4>P0 · Cross-device folder rename cleanup</h4><p>In <code>WorkspaceCollection.rename()</code>, the <code>EXDEV</code> fallback copied the directory and ran <code>rmSync(source)</code> inside the same error catch&mdash;a post-copy failure could trigger cleanup against the wrong path or collide on <code>ERR_FS_CP_EEXIST</code>.</p></div>
+	<div class="after"><h4>Ratcheted fix · Pass 2 QA</h4><p>Isolated copy-failure partial cleanup from source removal, refused overwriting existing destinations on copy races, and verified with a 90-step seeded filesystem state machine.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before p0"><h4>P0 · Cross-root history migration race</h4><p><code>History.migrateTo()</code> awaited legacy <code>.txt</code> reads and deleted source SQLite rows without re-checking <code>this.closed || target.closed</code> or requiring <code>{ committed: true }</code> from the destination transaction.</p></div>
+	<div class="after"><h4>Ratcheted fix · Pass 2 &rarr; 4 QA</h4><p>Gated source deletion strictly on post-await open handles and committed writes, then closed a Pass 3 follow-up (<code>D8</code>) where synchronous <code>onQuarantine &rarr; close()</code> reopened a leaked SQLite handle.</p></div>
+</div>
+
+<div class="callout">
+	<span class="label ui">Why the fresh evaluator caught all three</span>
+	<p>Every single P0 was discovered by the read-only <code>qa-evaluator</code> running outside the builder's assumptions&mdash;injecting faulted copy hooks, closing stores mid-<code>await</code>, and testing multi-root boundary sequences that happy-path unit tests rarely construct.</p>
+</div>
+
+<h2 id="intent"><span class="num ui">3</span>Guarding the oracle: 33 intent calls</h2>
+<p>Just like Wave 1, each subsystem paused after Phase 1 before writing a single test so accidental legacy behavior never got memorialized as a contract. Across Wave 2, 33 product-intent ambiguities were settled explicitly and recorded in <code>Design Deltas</code>:</p>
+
+<div class="compare ui">
+	<div class="before"><h4>Ambiguity · Formatting &amp; YAML configs</h4><p>Prettier's default config search could walk outside the workspace or accept unexpected non-Prettier YAML rules, and Markdown fenced-block indentation had a subtle quirk against ADR 0045.</p></div>
+	<div class="after"><h4>Confirmed intent · Editor &amp; LSP</h4><p>Clamp Prettier discovery strictly inside the workspace (including <code>.prettierrc.yml</code>), keep <code>keepIndentedCodeSpaces</code> as intended truth, and layer multi-root <code>sqlDialect</code> without clobbering workspace defaults.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before"><h4>Ambiguity · Browser host trash &amp; untracked discard</h4><p>Both Explorer and Source Control offered "Move to trash&hellip;" in browser-host mode (<code>!inApp</code>), prompting the user only to fail after confirmation with a desktop-only error.</p></div>
+	<div class="after"><h4>Confirmed intent · Explorer &amp; Git</h4><p>Omit trash actions in browser mode up front, exclude untracked files from bulk <code>Discard All</code> with a clear desktop-only notice, and keep OS trash strictly desktop-guarded.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before"><h4>Ambiguity · Git branch switch, stash &amp; Review Escape</h4><p>Branch switches and stashes ran directly on disk with unsaved editor buffers open, <code>List stashes</code> entries did nothing on click, and pressing <kbd>Escape</kbd> after clicking a diff in Source Control did nothing until clicking inside <code>ReviewView</code>.</p></div>
+	<div class="after"><h4>Confirmed intent · Source Control</h4><p>Prompt via <code>choose()</code> listing dirty files before branch/stash mutations and reconcile clean open tabs immediately; offer local <code>Apply</code>/<code>Pop</code> on listed <code>stash@{n}</code> entries; keep sidebar focus for arrow browsing while adding a bubble-phase shell <kbd>Escape</kbd> fallback.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before"><h4>Ambiguity · Cross-root history &amp; corrupt SQLite DB</h4><p>Cross-root file renames seeded only one <code>save</code> snapshot (dropping pins, labels and moved folder trees), and a corrupt <code>&lt;rootKey&gt;.sqlite</code> permanently blocked History, Git Discard and Search Replace until deleted by hand.</p></div>
+	<div class="after"><h4>Confirmed intent · Local History</h4><p>Migrate full snapshot history across folder DBs on cross-root file and folder renames (and sync <code>multi-root-workspaces.md</code> <code>STATE-10</code>); auto-quarantine corrupt DBs to <code>.corrupt-&lt;ts&gt;</code> with a one-time notice; record <code>Before Restore</code> snapshots; and let row activation compare directly against an active Compare Base.</p></div>
+</div>
+
+<p>Search &amp; Replace likewise settled six sharp calls: keeping immediate apply on inline single-line/file hover buttons while preserving remaining dismissed rows across the refresh, keeping root-only <code>.gitignore</code> for speed, keeping <kbd>Ctrl+Shift+H</kbd> on Ask Agent, surfacing skipped read-only file counts up front in both Replace Preview and Replace All confirmation, and auto-running Explorer's <em>Find in folder&hellip;</em> immediately so stale results can never be bulk-replaced.</p>
+
+<h2 id="subsystems"><span class="num ui">4</span>Wave 2 subsystem explorer</h2>
+<p>Inspect each of the five Wave 2 subsystems below for its spec breakdown, QA convergence across passes, deterministic backing, diff-mutation kill rate and live browser checks.</p>
+
+<div class="interactive-box ui">
+	<div id="subTabs" class="tab-row" role="tablist" aria-label="Wave 2 subsystems">
+		<button type="button" class="tab-btn" role="tab" aria-selected="true" data-sub="editor">Editor &amp; LSP (76)</button>
+		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-sub="explorer">Explorer &amp; Files (68)</button>
+		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-sub="git">Git &amp; Review (59)</button>
+		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-sub="search">Search &amp; Replace (62)</button>
+		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-sub="history">Local History (55)</button>
+	</div>
+	<div id="subView"></div>
+</div>
+
+<h2 id="bugs"><span class="num ui">5</span>Standout bugs by discovery layer</h2>
+<p>Across 92 ratcheted defects, each discovery layer again pulled its own weight: Phase 1 spec audits exposed multi-root path mismatches, keyboard capture hijacks and silent review-closing hazards; fresh-context QA probes uncovered all three P0 data-loss bugs and JSON-RPC <code>null</code> coercion traps; live Chromium sweeps caught narrow-viewport Markdown diff collisions and panel-switch state wipes.</p>
+
+<div class="interactive-box ui">
+	<div id="bugFilters" class="tab-row" role="group" aria-label="Filter bugs by discovery layer">
+		<button type="button" class="tab-btn" aria-pressed="true" data-filter="all">All layers (14)</button>
+		<button type="button" class="tab-btn" aria-pressed="false" data-filter="spec">Spec audit (5)</button>
+		<button type="button" class="tab-btn" aria-pressed="false" data-filter="probe">Fresh-context probes (5)</button>
+		<button type="button" class="tab-btn" aria-pressed="false" data-filter="visual">Live visual QA (4)</button>
+	</div>
+	<div id="bugList" class="bug-list"></div>
+</div>
+
+<h2 id="contrast"><span class="num ui">6</span>27 themes, narrow panes, and source invariants</h2>
+<p>Wave 2 reinforced two quality rules that are easy to break accidentally during deep refactors:</p>
+<ul>
+	<li><strong>Real WCAG AA contrast across all 27 built-in themes (<span class="adr ui">ADR 0007</span> <span class="adr ui">ADR 0027</span>):</strong> In <code>Review.tsx</code>, an inline <code>&lt;style&gt;</code> block overrode <code>style.css</code> with <code>color: var(--error)</code> / <code>var(--ok)</code> on 22% tinted backgrounds, failing 4.5:1 on pastel and light themes. Removing that inline style, switching removed CSV diff rows to <code>var(--fg)</code>, and dialing Search's <code>.docs-tag-active</code> tint from 14% to 10% (lifting Classic Light from 4.33:1 to 4.61:1) brought every Wave 2 surface cleanly above AA&mdash;including Split Warm's mixed light-editor / dark-chrome polarity.</li>
+	<li><strong>Zero broken source-invariant contracts:</strong> SSL Studio's core panels (<code>History.tsx</code>, <code>Search.tsx</code>, <code>Git.tsx</code>, <code>style.css</code>, <code>history.ts</code>) carry structural guard tests locking prior fixes such as <code>closeComparison()</code> ownership, process timeouts and CSS a11y rules. Every Wave 2 spec cataloged those invariants up front under <code>CTR-*</code>, and all source-invariant suites stayed 100% green across both runtimes.</li>
+</ul>
+
+<h2 id="checks"><span class="num ui">7</span>How Wave 2 was verified</h2>
+<ul>
+	<li><strong>Cross-spec traceability audit:</strong> <code>audit_spec_traceability.py --repo-root . --strict-tables --fail-on-unverified --check-test-tags docs/features/</code> exits <code>0</code> across all <strong>9 verified specs</strong> (<code>583 / 583 IDs PASS</code>, <code>0</code> fail, <code>0</code> unverified, <code>0</code> waived).</li>
+	<li><strong>Documentation table discipline (ADR 0008):</strong> <code>bun test test/docTables.test.ts</code> passes <code>9 / 9</code> with zero findings on every spec and on <code>docs/features/README.md</code>.</li>
+	<li><strong>Type check and production bundle:</strong> <code>tsc --noEmit -p .</code> exits <code>0</code>; <code>vite build</code> transforms <code>3,012</code> modules cleanly.</li>
+	<li><strong>Dual-runtime full test suite:</strong> Default Bun <code>1.3.3</code> passes <strong>4,791 tests</strong> (<code>2</code> skipped, <code>0</code> fail, <code>1,123,992</code> assertions across <code>217</code> files); CI-parity <strong>Bun 1.4.4</strong> passes <strong>4,792 tests</strong> (<code>1</code> skipped, <code>0</code> fail, <code>1,122,314</code> assertions across <code>217</code> files)&mdash;up by <strong>+312 tests</strong> from the end of Wave 1.</li>
+	<li><strong>Diff-mutation sanity checks:</strong> <strong>47 / 47 targeted diff-mutants killed (100%)</strong> across all five Wave 2 features (<code>6</code> Editor/LSP, <code>12</code> Explorer/Files, <code>7</code> Git/Review, <code>10</code> Search/Replace, <code>12</code> Local History).</li>
+	<li><strong>Live 4-point visual verification:</strong> Every Wave 2 subsystem ran in headless Chromium against isolated <code>/tmp</code> single-root and multi-root sandboxes across Wide Dark (<code>1440&times;900</code>, Slate Dusk), Wide Light (<code>1440&times;900</code>, Paper), Narrow Light (<code>720&times;800</code>, Paper) and Narrow Dark (<code>720&times;800</code>, Slate Dusk)&mdash;plus Split Warm polarity checks&mdash;with zero console or page errors and clean teardown.</li>
+	<li><strong>Public repository hygiene:</strong> Verified zero work STARLIMS code, deployment hosts, credentials, or legacy demo identifiers anywhere in the Wave 2 diff.</li>
+</ul>
+
+<h2 id="lessons"><span class="num ui">8</span>What held up, and Wave 3 next</h2>
+<div class="callout lesson">
+	<span class="label ui">Lesson 1 · Multi-root breaks implicit path assumptions everywhere</span>
+	<p>Adding a second workspace folder exposed quiet bugs in almost every Wave 2 engine: Search's combined include/exclude glob stopped excluding <code>docs/**</code>, Git's shared-repo status double-counted <code>stagedOutside</code>, Explorer dropped expanded roots across multi&rarr;single&rarr;multi switches, and Editor's <code>sqlDialect</code> clobbered workspace settings. Putting multi-root into every pairwise matrix and live sandbox caught them systematically.</p>
+</div>
+<div class="callout lesson">
+	<span class="label ui">Lesson 2 · Stopping honestly at Pass 3 still pays off</span>
+	<p>On Local History, Pass 3 of <code>qa-evaluator</code> passed 100% of live visual checks and all 16 earlier ratchets, yet still spotted one last re-entrancy edge case (<code>D8</code>: synchronous <code>onQuarantine &rarr; close()</code> inside <code>ensureDb()</code>). Pausing cleanly at the 3-pass cap and running one targeted backend closure pass killed the bug cleanly without endless drifting.</p>
+</div>
+
+<h3>Up next: Wave 3</h3>
+<p>With all core editing, filesystem, Git, search and local-history foundations verified (<code>9 / 18 PASS</code>), Wave 3 moves into SSL Studio's rich authoring projections and visual workspaces:</p>
+<div class="wave3-grid ui">
+	<div class="wave3-item"><strong>1. Markdown Live Preview &amp; Inspector</strong><span>CodeMirror 6 live preview, wiki links, properties inspector &amp; templater (<span class="adr">0028</span> <span class="adr">0041</span>).</span></div>
+	<div class="wave3-item"><strong>2. Working Documents, Tickets &amp; Exports</strong><span><code>project.toml</code>, tickets, specs, catalogs, imports &amp; DOCX export (<span class="adr">0012–0031</span>).</span></div>
+	<div class="wave3-item"><strong>3. CSV Registries &amp; Table Editor</strong><span>Lossless text-backed CSV/TSV grid editor &amp; registry integrity checks (<span class="adr">0019</span>).</span></div>
+	<div class="wave3-item"><strong>4. Blocks View &amp; Call Graph</strong><span>SSL Blocks projection &amp; ELK workspace call graph staying faithful to text (<span class="adr">0002</span> <span class="adr">0011</span>).</span></div>
+	<div class="wave3-item"><strong>5. Planning Mode &amp; Flowcharts</strong><span>Flowchart plans, ELK chart editing, drift detection &amp; plan build (<span class="adr">0005</span> <span class="adr">0033</span>).</span></div>
+</div>
+
+</article>
+
+<footer class="ui">
+	<p>Written from the Wave 2 living specs (<code>docs/features/</code>), test suites and independent <code>qa-evaluator</code> runs across 2–3 December 2026.</p>
+	<p><a href="../">All writing</a> &middot; <a href="https://github.com/mahoskye/ssl-studio">The repository</a> &middot; <a href="../wave-1-feature-assurance/">Previous: Wave 1 feature assurance</a></p>
+</footer>
+</div>
+
+<script>
+(() => {
+	// Shared site/ theme toggle (matches site/index.html & site/wave-1-feature-assurance/)
+	const root = document.documentElement;
+	const toggle = document.querySelector(".theme-toggle");
+	let saved = null;
+	try { saved = localStorage.getItem("blog-theme"); } catch {}
+	if (saved === "light" || saved === "dark") root.dataset.theme = saved;
+	const current = () => root.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+	const updateToggle = () => { toggle.textContent = current() === "dark" ? "Light" : "Dark"; };
+	updateToggle();
+	toggle.addEventListener("click", () => {
+		const next = current() === "dark" ? "light" : "dark";
+		root.dataset.theme = next;
+		try { localStorage.setItem("blog-theme", next); } catch {}
+		updateToggle();
+	});
+	matchMedia("(prefers-color-scheme: dark)").addEventListener("change", updateToggle);
+
+	// Interactive Wave 2 subsystem explorer
+	const subs = {
+		editor: {
+			title: "Code Editor, LSP & Formatting",
+			spec: "docs/features/code-editor-lsp-and-formatting.md",
+			total: 76,
+			counts: { REQ: 24, KNOB: 12, CTR: 14, STATE: 12, ERR: 14 },
+			intent: 7,
+			mutants: "6 / 6 killed",
+			passes: [
+				{ step: "Phase 1", text: "76 IDs drafted · 7 intent calls & 13 bugs (B1–B13)", ok: false },
+				{ step: "Pass 1 QA", text: "5 defects (incl. P0 untitled migration & YAML rc)", ok: false },
+				{ step: "Pass 2 QA", text: "Multi-root sqlDialect & 720px Format clip fixed", ok: false },
+				{ step: "Pass 3 QA", text: "76 / 76 PASS · 4-point visual matrix clean", ok: true }
+			],
+			backing: [
+				"2,883 lines across editorLspAssurance.test.ts (53 tests) & editorLspViewAssurance.test.ts (38 tests)",
+				"Pairwise formatter/encoding/keymap matrices + LSP silence, save-format & hot-exit state machines",
+				"6 / 6 targeted diff-mutants killed across Prettier clamping, untitled migration & dialect scoping"
+			],
+			visual: "4-point matrix PASS (1440×900 & 720×800 · Slate Dusk & Paper) · narrow .folio-actions Format button wraps cleanly with 0px overflow."
+		},
+		explorer: {
+			title: "Explorer & Workspace Files",
+			spec: "docs/features/explorer-and-workspace-files.md",
+			total: 68,
+			counts: { REQ: 22, KNOB: 10, CTR: 14, STATE: 10, ERR: 12 },
+			intent: 7,
+			mutants: "12 / 12 killed",
+			passes: [
+				{ step: "Phase 1", text: "68 IDs drafted · 7 intent calls & 11 bugs (B1–B11)", ok: false },
+				{ step: "Pass 1 QA", text: "5 defects (D1–D5: .avif attach, EXDEV & clip prune)", ok: false },
+				{ step: "Pass 2 QA", text: "P0 EXDEV rmSync, EEXIST copy race & multi-root UX", ok: false },
+				{ step: "Pass 3 QA", text: "68 / 68 PASS · 4-point visual matrix clean", ok: true }
+			],
+			backing: [
+				"2,419 lines across explorerFilesAssurance.test.ts (22 tests) & explorerFilesViewAssurance.test.ts (42 tests)",
+				"13-row context-menu & 8-row accordion pairwise matrices + 90-step FS oracle & 120-step UI state machines",
+				"12 / 12 targeted diff-mutants killed across confinement, atomic write, watcher suppression & EXDEV guards"
+			],
+			visual: "4-point matrix PASS · live browser-host trash omission, multi-root expansion, FilterBox & 27-theme WCAG AA verified."
+		},
+		git: {
+			title: "Source Control & Review",
+			spec: "docs/features/source-control-and-review.md",
+			total: 59,
+			counts: { REQ: 20, KNOB: 8, CTR: 11, STATE: 10, ERR: 10 },
+			intent: 8,
+			mutants: "7 / 7 killed",
+			passes: [
+				{ step: "Phase 1", text: "59 IDs drafted · 8 intent calls & 12 bugs (B1–B12)", ok: false },
+				{ step: "Pass 1 QA", text: "6 defects (D1–D6: narrow MD collision & stagedOutside)", ok: false },
+				{ step: "Pass 2 QA", text: "D7 narrow diff-size clip & D8 multi-repo Init gate", ok: false },
+				{ step: "Pass 3 QA", text: "59 / 59 PASS · 4-point visual matrix clean", ok: true }
+			],
+			backing: [
+				"2,025 lines across gitReviewAssurance.test.ts (28 tests) & gitReviewViewAssurance.test.ts (17 tests)",
+				"12-row pairwise knob matrix (109/109 pairs), 35-step real-Git FSM & 45-step reviewFlow FSM",
+				"27-theme WCAG AA contrast sweep (incl. Split Warm & stacked tints) + 7 / 7 diff-mutants killed"
+			],
+			visual: "4-point matrix + 218px worst-case narrow ReviewView PASS · Rendered MD stacking, Escape close from sidebar & merge-commit Graph verified live."
+		},
+		search: {
+			title: "Search & Replace",
+			spec: "docs/features/search-and-replace.md",
+			total: 62,
+			counts: { REQ: 18, KNOB: 12, CTR: 12, STATE: 10, ERR: 10 },
+			intent: 6,
+			mutants: "10 / 10 killed",
+			passes: [
+				{ step: "Phase 1", text: "62 IDs drafted · 6 intent calls & 13 bugs (B1–B13)", ok: false },
+				{ step: "Pass 1 QA", text: "3 defects (D1 panel remount wipe, D2/D3 async races)", ok: false },
+				{ step: "Pass 2 QA", text: "62 / 62 PASS · 4-point visual & live flow clean", ok: true },
+				{ step: "CTR-10", text: "All 8 source-invariant guard suites 100% green", ok: true }
+			],
+			backing: [
+				"2,223 lines across searchReplaceAssurance.test.ts (20 tests) & searchReplaceViewAssurance.test.ts (32 tests)",
+				"Pairwise Matrices #1 & #2 + 3 seeded state machines + multi-root 2,000-match cap & timeout tests",
+				"Classic Light .docs-tag-active lifted 4.33:1 → 4.61:1 AA + 10 / 10 diff-mutants killed"
+			],
+			visual: "4-point matrix PASS · live Alt+R without opening Run menu, RO disclosure in Replace Preview, and D1 panel-switch dismissal preservation verified."
+		},
+		history: {
+			title: "Local History & Snapshots",
+			spec: "docs/features/local-history-and-snapshots.md",
+			total: 55,
+			counts: { REQ: 18, KNOB: 7, CTR: 11, STATE: 10, ERR: 9 },
+			intent: 5,
+			mutants: "12 / 12 killed",
+			passes: [
+				{ step: "Phase 1", text: "55 IDs drafted · 5 intent calls & 9 bugs (B1–B9)", ok: false },
+				{ step: "Pass 1 QA", text: "4 defects (D1–D4: JSON-RPC null & slider snap-back)", ok: false },
+				{ step: "Pass 2 QA", text: "3 defects (P0 D5 migrateTo race, D6 closed, D7 0m)", ok: false },
+				{ step: "Pass 3 → 4", text: "Paused on D8 quarantine close → fixed → 55/55 PASS", ok: true }
+			],
+			backing: [
+				"1,837 lines across localHistoryAssurance.test.ts (28 tests) & localHistoryViewAssurance.test.ts (32 tests)",
+				"8-row SQLite retention matrix (40/40 pairs) + 20-row UI matrix (104/104 pairs) + 85- & 75-step FSMs",
+				"12 / 12 diff-mutants killed + 12/12 corrupt-DB sync-close probes & all 12+ source-invariant suites PASS"
+			],
+			visual: "4-point matrix PASS · @container <=260px metadata hiding, slider snap-back, Compare Base click, Before Restore filter & \"just now\" verified live."
+		}
+	};
+
+	const subTabs = Array.from(document.querySelectorAll("#subTabs [role='tab']"));
+	const subView = document.getElementById("subView");
+	const renderSub = (key) => {
+		const s = subs[key];
+		subTabs.forEach((b) => b.setAttribute("aria-selected", String(b.dataset.sub === key)));
+		const pct = (k) => ((s.counts[k] / s.total) * 100).toFixed(2) + "%";
+		subView.innerHTML = `
+			<div class="sub-header">
+				<h3>${s.title}</h3>
+				<div><span class="pill-good">${s.total} / ${s.total} PASS</span> <span class="adr">${s.intent} intent calls</span> <span class="pill-warn">${s.mutants}</span></div>
+			</div>
+			<div style="font-size:13px;color:var(--muted);margin-bottom:4px;">Spec: <code>${s.spec}</code></div>
+			<div class="seg-bar" role="img" aria-label="${s.counts.REQ} REQ, ${s.counts.KNOB} KNOB, ${s.counts.CTR} CTR, ${s.counts.STATE} STATE, ${s.counts.ERR} ERR">
+				<div class="seg-req" style="width:${pct("REQ")}" title="REQ: ${s.counts.REQ}"></div>
+				<div class="seg-knob" style="width:${pct("KNOB")}" title="KNOB: ${s.counts.KNOB}"></div>
+				<div class="seg-ctr" style="width:${pct("CTR")}" title="CTR: ${s.counts.CTR}"></div>
+				<div class="seg-state" style="width:${pct("STATE")}" title="STATE: ${s.counts.STATE}"></div>
+				<div class="seg-err" style="width:${pct("ERR")}" title="ERR: ${s.counts.ERR}"></div>
+			</div>
+			<div class="seg-legend">
+				<span><i class="seg-dot seg-req"></i>${s.counts.REQ} REQ</span>
+				<span><i class="seg-dot seg-knob"></i>${s.counts.KNOB} KNOB</span>
+				<span><i class="seg-dot seg-ctr"></i>${s.counts.CTR} CTR</span>
+				<span><i class="seg-dot seg-state"></i>${s.counts.STATE} STATE</span>
+				<span><i class="seg-dot seg-err"></i>${s.counts.ERR} ERR</span>
+			</div>
+			<div class="pass-strip">
+				${s.passes.map((p) => `<div class="pass-card ${p.ok ? "pass-ok" : ""}"><strong>${p.step}</strong>${p.text}</div>`).join("")}
+			</div>
+			<ul style="margin:0 0 12px;padding-left:20px;font-size:14.5px;line-height:1.55;">
+				${s.backing.map((item) => `<li style="margin-bottom:4px;">${item}</li>`).join("")}
+			</ul>
+			<p style="margin:0;font-size:13.5px;color:var(--muted);"><strong>Live QA:</strong> ${s.visual}</p>
+		`;
+	};
+	subTabs.forEach((b) => b.addEventListener("click", () => renderSub(b.dataset.sub)));
+	renderSub("editor");
+
+	// Filterable bug-ratchet cards
+	const bugs = [
+		{ layer: "spec", tag: "Spec audit", sev: "P1", area: "Search & Replace", title: "Multi-root slash-anchored excludes (including Code only) stopped excluding files", desc: "searchScan combined include and exclude into one filter and OR'd relPath with prefixedRel, so exclude: \"docs/**\" failed on \"App/docs/spec.md\" and never excluded docs/**, design/** or schema/**.", ratchet: "Added createMultiRootFileFilter(include, exclude) evaluating include and exclude independently across both path forms." },
+		{ layer: "spec", tag: "Spec audit", sev: "P1", area: "Search & Replace", title: "Alt+R inside Search was hijacked in capture phase by the Run menu", desc: "Search advertised Use Regular Expression (Alt+R), but commands.ts intercepted Alt+R in window capture phase for menuForLetter(\"r\") and opened the Run menu before Search saw the keystroke.", ratchet: "Added shouldLetSearchHandleAltKey() exempting Alt+C/W/R/P inside [data-panel=\"search\"] and verified live in Chromium." },
+		{ layer: "spec", tag: "Spec audit", sev: "P1", area: "Local History", title: "History Exit could silently destroy an unrelated Agent or Tidy review", desc: "History mutated ownReviewOpen = true before awaiting openReview/openComparison and ignored a Keep-reviewing refusal—clicking Exit then force-closed the active Agent/Tidy review and its edits.", ratchet: "Tracked review ownership via createHistoryReviewTracker + currentReviewSync() and locked a 75-step review/scrubber state machine." },
+		{ layer: "spec", tag: "Spec audit", sev: "P1", area: "Source Control & Review", title: "Clicking a Git diff while Settings or Call Graph was active opened ReviewView invisibly", desc: "openReview() and openComparison() never switched state.centerView back to \"editors\", leaving diffs hidden behind non-editor views; bulk discardMany() also skipped unsaved editor buffer warnings.", ratchet: "Switched centerView to \"editors\" on review open and added unsaved-buffer warnings before bulk discard." },
+		{ layer: "spec", tag: "Spec audit", sev: "P1", area: "Search & Replace", title: "Malformed regex fused with whole-word boundary wrapper instead of throwing", desc: "Wrapping whole-word queries before validating options.regex let broken patterns like ([unclosed or trailing \\ merge into the boundary class.", ratchet: "Validated new RegExp(source, flags) before applying whole-word wrappers and killed a diff-mutant on the guard." },
+		{ layer: "probe", tag: "Fresh-context probes", sev: "P0", area: "Code Editor & LSP", title: "Unsaved.migrateUntitled dropped active Primary untitled buffers on reconciliation", desc: "Pass 1 qa-evaluator probed multi-root hot-exit untitled migration and caught active Primary drafts losing precedence; Pass 1 also caught .prettierrc.yml bypassing workspace config clamping.", ratchet: "Preserved active Primary untitled precedence, clamped YAML Prettier lookup to the workspace, and ratcheted both in editorLspAssurance.test.ts." },
+		{ layer: "probe", tag: "Fresh-context probes", sev: "P0", area: "Explorer & Files", title: "Cross-device EXDEV folder rename mixed copy cleanup with source deletion", desc: "Pass 2 qa-evaluator fault-injected EXDEV failures in WorkspaceCollection.rename() and caught post-copy errors sharing the cleanup catch with source rmSync, plus an ERR_FS_CP_EEXIST race.", ratchet: "Isolated EXDEV copy-failure cleanup from source rmSync, guarded copy EEXIST races, and killed 12/12 backend mutants." },
+		{ layer: "probe", tag: "Fresh-context probes", sev: "P0", area: "Local History", title: "Cross-root history migrateTo() could delete source snapshots after a close or failed write", desc: "Pass 2 qa-evaluator closed stores mid-await during migrateTo() and caught source SQLite and legacy .txt rows being deleted without checking target.closed or { committed: true }; Pass 3 caught D8 sync onQuarantine → close() reopening a handle.", ratchet: "Re-checked closed handles post-await, gated source deletion on committed writes, and guarded ensureDb() after quarantine (12/12 sync-close probes pass)." },
+		{ layer: "probe", tag: "Fresh-context probes", sev: "P1", area: "Local History", title: "JSON-RPC null optional arguments crashed historyKeep, historyLabel and historyClear", desc: "Pass 1 qa-evaluator sent explicit null optional arguments over RPC (matching JSON.stringify([arg, undefined])), bypassing default parameter values across four history RPC handlers.", ratchet: "Normalized null optional RPC arguments in backend.ts across all history endpoints with Red→Green tests." },
+		{ layer: "probe", tag: "Fresh-context probes", sev: "P2", area: "Source Control & Review", title: "Shared-repo multi-root double-counted stagedOutside and hid browser untracked skip notices", desc: "Pass 1 qa-evaluator caught gitRepos() double-counting stagedOutside across sibling roots in one repo, and Git.tsx pre-filtering untracked files before discardMany() so browser-host skip notices never fired.", ratchet: "Deduplicated shared-repo stagedOutside counts and moved browser-host untracked filtering inside discardMany()." },
+		{ layer: "visual", tag: "Live visual QA", sev: "P1", area: "Source Control & Review", title: "Narrow 720px Rendered Markdown diff panes collided and clipped diff-size headers", desc: "Pass 1 and Pass 2 narrow Chromium sweeps caught side-by-side rendered Markdown panes overlapping text at <=720px and .diff-sides/.diff-size clipping off the right edge at 218px center width.", ratchet: "Stacked rendered Markdown panes in a column with narrow pane labels, wrapped .diff-size cleanly, and verified exact DOM rects at 720×800." },
+		{ layer: "visual", tag: "Live visual QA", sev: "P1", area: "Search & Replace", title: "Switching Search → Explorer → Search after Find in Folder wiped Restore N dismissals", desc: "Pass 1 live Chromium exploration caught unconsumed scopeRunTick and focusTick signals re-firing Search on every panel remount and clearing dismissed rows.", ratchet: "Added consumeScopeRunTick() / consumeFocusTick(), zeroed both on workspace reset, and verified live across panel switches in Pass 2." },
+		{ layer: "visual", tag: "Live visual QA", sev: "P2", area: "Code Editor & LSP", title: "Narrow 720×800 editor folio header clipped the Format button", desc: "Pass 2 narrow viewport checks caught .folio-actions overflowing when long filenames shared the header row with action buttons.", ratchet: "Wrapped .folio-actions cleanly at narrow widths and verified zero horizontal overflow in both Paper and Slate Dusk." },
+		{ layer: "visual", tag: "Live visual QA", sev: "P2", area: "Local History", title: "Rejected timeline slider drag left native range thumb desynced from displayed revision", desc: "Pass 1 QA caught dragging .history-slider onto a blocked revision (Keep reviewing or binary file) leaving the native <input type=\"range\"> thumb stuck at the rejected tick.", ratchet: "Added syncSliderDom() ref synchronization so rejected drags snap cleanly back, verified live in Pass 3 Chrome." }
+	];
+
+	const filterBtns = Array.from(document.querySelectorAll("#bugFilters .tab-btn"));
+	const bugList = document.getElementById("bugList");
+	const renderBugs = (filter) => {
+		filterBtns.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.filter === filter)));
+		const shown = filter === "all" ? bugs : bugs.filter((b) => b.layer === filter);
+		bugList.innerHTML = shown.map((b) => `
+			<div class="bug-card">
+				<div class="bug-card-body">
+					<div class="bug-meta">
+						<span class="${b.sev === "P0" ? "pill-danger" : b.sev === "P1" ? "adr" : "pill-warn"}">${b.sev}</span>
+						<span>${b.tag}</span>
+						<span>·</span>
+						<span>${b.area}</span>
+					</div>
+					<h4>${b.title}</h4>
+					<p>${b.desc}</p>
+				</div>
+				<div class="bug-ratchet"><strong>Ratchet:</strong> ${b.ratchet}</div>
+			</div>
+		`).join("");
+	};
+	filterBtns.forEach((b) => b.addEventListener("click", () => renderBugs(b.dataset.filter)));
+	renderBugs("all");
+})();
+</script>
+</body>
+</html>
