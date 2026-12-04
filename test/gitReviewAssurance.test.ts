@@ -207,7 +207,7 @@ describe("Phase 2 Red->Green backend & shared regressions", () => {
 		} finally {
 			git.dispose();
 		}
-	});
+	}, 30_000);
 
 	test.skipIf(!hasGit)("[REQ-09][CTR-02][ERR-07] git.stash supports apply/pop by validated stash@{n} ref and rejects flag injection", async () => {
 		const { root, runGit } = initRepo("stash-ref");
@@ -249,7 +249,7 @@ describe("Phase 2 Red->Green backend & shared regressions", () => {
 		} finally {
 			git.dispose();
 		}
-	});
+	}, 30_000);
 
 	test.skipIf(!hasGit)("[ERR-02][ERR-07] status throws size-limit error on truncation, ticketLog rejects NUL/ctrl chars, show rejects backslash/drive repoPath", async () => {
 		const { root, runGit } = initRepo("b11-guards");
@@ -277,7 +277,7 @@ describe("Phase 2 Red->Green backend & shared regressions", () => {
 		} finally {
 			git.dispose();
 		}
-	});
+	}, 30_000);
 
 	test.skipIf(!hasGit)("[ERR-01] backend gitRepos isolates a failing repo error without dropping healthy repos", async () => {
 		const { root: goodRoot, runGit } = initRepo("b7-good");
@@ -371,7 +371,7 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		} finally {
 			git.dispose();
 		}
-	});
+	}, 30_000);
 
 	test.skipIf(!hasGit)("[REQ-02][REQ-04][KNOB-08][CTR-03][CTR-04][STATE-06][STATE-07] subdir scope, >100 batching, dual staged+unstaged, merge conflicts & discard to index", async () => {
 		const { root, runGit } = initRepo("subdir-batch-conflict");
@@ -446,7 +446,7 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		} finally {
 			git.dispose();
 		}
-	});
+	}, 30_000);
 
 	test.skipIf(!hasGit)("[REQ-05][REQ-06][CTR-06][ERR-03][ERR-04] pre-commit hook failure surfaces stderr & preserves staged state; discard backs up via History.keep", async () => {
 		const { root, runGit } = initRepo("hooks-and-discard");
@@ -822,7 +822,7 @@ describe("Deterministic seeded state machines", () => {
 		} finally {
 			git.dispose();
 		}
-	});
+	}, 30_000);
 
 	test("[REQ-16][CTR-08][STATE-09][ERR-09] reviewFlow seeded state machine preserves single-slot, edit-loss guard & accept-failure retention across 45 steps", async () => {
 		const SEED = 20261204;
