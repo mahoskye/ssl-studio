@@ -14,10 +14,10 @@ import { session } from "../lsp/session";
 import type { DocFile, SearchHit } from "../../shared/protocol";
 import { backend } from "../backend";
 import { choose, quickPick } from "../dialogs";
-import { activePath, canonical, displayName, documents, fileChangedOnDisk, isInsideWorkspace, isPathReadOnly, isUntitled, notify, openFile, openToSide, relativeInWorkspace, save, saveAll, setState, state, workspaceKey } from "../state";
+import { activePath, canonical, displayName, documents, fileChangedOnDisk, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, notify, openFile, openToSide, relativeInWorkspace, save, saveAll, setState, state, workspaceKey } from "../state";
 import { baseName, isInside, relativeTo } from "../../shared/paths";
 import { parseCsv } from "../../shared/csv";
-import { createFileFilter, folderPattern } from "../../shared/fileGlob";
+import { createMultiRootFileFilter, folderPattern } from "../../shared/fileGlob";
 import { frontMatter, HEADING, many, one, plainMarkdown } from "../../shared/frontMatter";
 import { overlapsProtectedSpan, planLineBreadcrumb, protectedMarkdownSpans, type TextSpan } from "../../shared/menuBar";
 import { DOC_FOLDERS, isCatalog, toneOf } from "../../shared/projectDocs";
@@ -52,9 +52,12 @@ import {
 	byLine,
 	collectTreeFolderKeys,
 	formatPlaceTrail,
+	formatReadOnlySkipNote,
 	markedColumns,
 	parseDocFilterTokens,
+	pruneSearchHitsToWorkspace,
 	resolveSearchQuery,
+	searchScopeMoved,
 	searchShortfall,
 	segments,
 	shortfallBlocksReplace,
@@ -66,6 +69,7 @@ import {
 	type ParsedDocFilters,
 	type SearchFileGroup,
 	type SearchScopeKind,
+	type SearchScopeSnapshot,
 	type SearchTreeNode,
 } from "./searchLines";
 
@@ -104,6 +108,7 @@ export function findInFolder(relFolder: string) {
 	setExclude(scope.exclude);
 	setChoosing(true);
 	setFocusTick((n) => n + 1);
+	if (typed()) setScopeRunTick((n) => n + 1);
 	showPanel("search");
 }
 
@@ -154,13 +159,14 @@ export function replaceInModel(model: monaco.editor.ITextModel, edits: readonly 
  * left as it is. Null when the text is not the one that was searched (`replaceSearched`). Every replace worked
  * out in the window comes through here: the preview, the check of a plan, and the replace in an open file.
  */
+let activePreserveCase: boolean | null = null;
 function replaceGuarded(path: string, text: string, mark: string | undefined, listed: readonly SearchHit[] | undefined, with_: string, regex: boolean, protect: boolean, maxSamples: number) {
 	const spans = protect && /\.(md|markdown)$/i.test(path) ? protectedMarkdownSpans(text) : null;
 	return replaceSearched(text, mark, listed, with_, regex, {
 		skip: spans ? (match) => overlapsProtectedSpan(match.column, match.length, spans.get(match.line)) : undefined,
 		json: protect && /\.plan\.json$/i.test(path),
 		maxSamples,
-		preserveCase: preserveCase(),
+		preserveCase: activePreserveCase ?? preserveCase(),
 	});
 }
 
@@ -177,6 +183,23 @@ function hitsByPath(hits: readonly SearchHit[]): Map<string, SearchHit[]> {
 
 const [request, setRequest] = createSignal<({ query: string; preserveScope?: boolean } & SearchOptions) | null>(null);
 const [focusTick, setFocusTick] = createSignal(0);
+const [scopeRunTick, setScopeRunTick] = createSignal(0);
+/** Consumes a pending `focusTick` once so sidebar remounts never replay stale focus triggers (D1). */
+export function consumeFocusTick(): boolean {
+	if (!focusTick()) return false;
+	setFocusTick(0);
+	return true;
+}
+/** Consumes a pending `scopeRunTick` once so sidebar remounts never re-run Search and wipe dismissed rows (D1). */
+export function consumeScopeRunTick(): boolean {
+	if (!scopeRunTick()) return false;
+	setScopeRunTick(0);
+	return true;
+}
+/** Read-only snapshot of pending Search trigger ticks (used by lifecycle regression tests). */
+export const peekPendingTicks = () => ({ focus: focusTick(), scopeRun: scopeRunTick() });
+/** Sets the typed Search box signal (used by lifecycle regression tests). */
+export const setTypedForTest = (query: string) => void setTyped(query);
 /** Shows the Search panel with this searched for: a table cell or code check asks where a value appears in code. */
 export function searchFor(query: string, options: SearchOptions = {}) {
 	setRequest({ query, ...options });
@@ -202,6 +225,8 @@ const [asked, setAsked] = createSignal("");
 const [effectiveAsked, setEffectiveAsked] = createSignal("");
 /** The switches and the files the results on screen were found with: a replace uses these, not what has been changed since. */
 const [searched, setSearched] = createSignal<SearchOptions & { syntheticQuery?: boolean; openEditorsOnly?: boolean }>({});
+/** The `files to include` / `files to exclude` scope that produced the current results (B4 scope-drift guard). */
+const [searchedDetails, setSearchedDetails] = createSignal<SearchScopeSnapshot>({ choosing: false, include: "", exclude: "" });
 const [failure, setFailure] = createSignal("");
 const [docFilterNote, setDocFilterNote] = createSignal("");
 /** True when post-filters (`heading:` / `task:`) narrowed results to specific lines within files. */
@@ -224,6 +249,8 @@ const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set());
 const [activeHitKey, setActiveHitKey] = createSignal<string | null>(null);
 /** Optional single-file or single-line scope handed to `executeReplace` by inline row Replace buttons. */
 let pendingReplaceTarget: { path: string; line?: number } | null = null;
+/** Preserves remaining dismissed files/lines across the refresh right after an inline single-line/file replace (Q2). */
+let keepDismissedOnNextRun = false;
 /** Active debounce timer for live typing search, cleared on workspace switch, unmount, or explicit run. */
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 function clearDebounce() {
@@ -235,7 +262,8 @@ function clearDebounce() {
 /** Document-level Markdown protected-span cache for open editors keyed by canonical path and model version. */
 const openMdSpanCache = new Map<string, { version: number; spans: Map<number, TextSpan[]> }>();
 let latest = 0;
-let lastWorkspaceRoot: string | undefined;
+let lastWorkspaceKey: string | undefined;
+let lastFolderSig: string | undefined;
 
 /** Steps forward (F4) or backward (Shift+F4) through visible search results from anywhere in the IDE. */
 export function stepSearchResult(dir: 1 | -1): boolean {
@@ -307,11 +335,15 @@ async function copyTextLocal(text: string, said: string) {
 }
 
 /** Clears workspace-scoped Search state whenever the open workspace changes (A -> B). */
-function resetSearchState() {
+export function resetSearchState() {
 	clearDebounce();
 	latest++;
 	replaceBusy = false;
+	activePreserveCase = null;
 	pendingReplaceTarget = null;
+	keepDismissedOnNextRun = false;
+	setFocusTick(0);
+	setScopeRunTick(0);
 	setReplaceActive(false);
 	setHits([]);
 	setMarks({});
@@ -319,6 +351,7 @@ function resetSearchState() {
 	setAsked("");
 	setEffectiveAsked("");
 	setSearched({});
+	setSearchedDetails({ choosing: false, include: "", exclude: "" });
 	setFailure("");
 	setDocFilterNote("");
 	setLineFiltered(false);
@@ -577,20 +610,57 @@ export function Search() {
 	let historyIdx = -1;
 	let historyDraft = "";
 
-	const workspaceRoot = createMemo(() => state.workspace?.root ?? "");
+	const currentWsKey = createMemo(() => workspaceKey() ?? "");
 	createEffect(
-		() => workspaceRoot(),
-		(currentRoot) => {
-			if (lastWorkspaceRoot === undefined) {
-				lastWorkspaceRoot = currentRoot;
+		() => currentWsKey(),
+		(nextKey) => {
+			if (lastWorkspaceKey === undefined) {
+				lastWorkspaceKey = nextKey;
 				return;
 			}
-			if (currentRoot !== lastWorkspaceRoot) {
-				lastWorkspaceRoot = currentRoot;
+			if (nextKey !== lastWorkspaceKey) {
+				lastWorkspaceKey = nextKey;
+				lastFolderSig = undefined;
 				resetSearchState();
 			}
 		},
 	);
+	const currentFolderSig = createMemo(() =>
+		(state.workspace?.folders ?? (state.workspace ? [{ path: state.workspace.root }] : []))
+			.map((f) => canonical(f.path))
+			.join("\n"),
+	);
+	createEffect(
+		() => currentFolderSig(),
+		(sig) => {
+			if (lastFolderSig === undefined) {
+				lastFolderSig = sig;
+				return;
+			}
+			if (sig === lastFolderSig) return;
+			lastFolderSig = sig;
+			// When a secondary folder is removed in place in a multi-root workspace, drop stale out-of-workspace hits.
+			const keepPath = (p: string) => isUntitled(p) || isInsideWorkspace(p);
+			const next = pruneSearchHitsToWorkspace(hits(), marks(), keepPath);
+			if (next.pruned) {
+				setHits(next.hits);
+				setMarks(next.marks);
+				setActiveHitKey((cur) => {
+					if (!cur) return null;
+					const colon = cur.lastIndexOf(":");
+					const p = colon > 0 ? cur.slice(0, colon) : cur;
+					return keepPath(p) ? cur : null;
+				});
+			}
+		},
+	);
+
+	const folderRelFor = (absPath: string): string => {
+		const owner = folderForPath(absPath);
+		if (owner) return relativeTo(owner.path, absPath).replace(/\\/g, "/");
+		const root = state.workspace?.root;
+		return root ? relativeTo(root, absPath).replace(/\\/g, "/") : relativeInWorkspace(absPath).replace(/\\/g, "/");
+	};
 
 	const [workspaceFiles] = createAsyncQuery(
 		() => (state.workspace?.root ? `${workspaceKey()}#${state.treeVersion}` : false),
@@ -614,7 +684,7 @@ export function Search() {
 		const pathSet = new Set<string>();
 		const addRel = (absPath: string) => {
 			if (!root || !isInside(root, absPath)) return;
-			const relPath = relativeTo(root, absPath).replace(/\\/g, "/");
+			const relPath = relativeInWorkspace(absPath).replace(/\\/g, "/");
 			if (relPath) pathSet.add(relPath);
 		};
 		const addTicketTree = (ticketDoc: typeof found) => {
@@ -684,8 +754,6 @@ export function Search() {
 		setLineFiltered(false);
 		setTruncated(false);
 		setTimedOut(false);
-		setDismissedFiles(new Set<string>());
-		setDismissedLines(new Set<string>());
 		if (!rawQuery) {
 			setHits([]);
 			setAsked("");
@@ -693,10 +761,22 @@ export function Search() {
 			setStatus("idle");
 			setMarks({});
 			setSearched({});
+			setSearchedDetails({ choosing: false, include: "", exclude: "" });
 			setFailure("");
+			setDismissedFiles(new Set<string>());
+			setDismissedLines(new Set<string>());
+			keepDismissedOnNextRun = false;
 			setCollapsed(new Set<string>());
 			setActiveHitKey(null);
 			return;
+		}
+		const startWsKey = workspaceKey();
+		const sameWorkspace = () => state.workspace?.root === startRoot && workspaceKey() === startWsKey;
+		const keepDismissed = keepDismissedOnNextRun;
+		keepDismissedOnNextRun = false;
+		if (!keepDismissed) {
+			setDismissedFiles(new Set<string>());
+			setDismissedLines(new Set<string>());
 		}
 		if (rawQuery !== prevAsked) {
 			setCollapsed(new Set<string>());
@@ -719,7 +799,6 @@ export function Search() {
 
 		const baseInclude = curChoosing ? curInclude : "";
 		const baseExclude = curChoosing ? curExclude : "";
-		const root = startRoot;
 		const activeTicket = curTicketScopeKey && activeTicketScope()?.key === curTicketScopeKey ? activeTicketScope() : null;
 		const isScopeActive = (inc: string, exc = "") =>
 			!curTicketScopeKey && !curOpenOnly && (curChoosing ? curInclude.trim() === inc && curExclude.trim() === exc : !inc && !exc);
@@ -750,7 +829,7 @@ export function Search() {
 					}
 				}),
 			);
-			if (mine !== latest || state.workspace?.root !== startRoot) return;
+			if (mine !== latest || !sameWorkspace()) return;
 		}
 
 		const resolved = resolveSearchQuery({
@@ -805,11 +884,11 @@ export function Search() {
 			// Intersect with active ticket paths or include/exclude scope instead of overwriting them.
 			if (effectivePaths !== undefined) {
 				const ticketPathSet = new Set(effectivePaths.map((p) => p.replace(/\\/g, "/")));
-				matchedDocs = matchedDocs.filter((d) => ticketPathSet.has(relativeTo(root, d.path).replace(/\\/g, "/")));
+				matchedDocs = matchedDocs.filter((d) => ticketPathSet.has(relativeInWorkspace(d.path).replace(/\\/g, "/")));
 			}
 			if (baseInclude.trim() || baseExclude.trim()) {
-				const scopeFilter = createFileFilter(baseInclude, baseExclude);
-				matchedDocs = matchedDocs.filter((d) => scopeFilter(relativeTo(root, d.path).replace(/\\/g, "/")));
+				const scopeFilter = createMultiRootFileFilter(baseInclude, baseExclude);
+				matchedDocs = matchedDocs.filter((d) => scopeFilter(folderRelFor(d.path), relativeInWorkspace(d.path).replace(/\\/g, "/")));
 			}
 			setDocFilterNote(`${filterNotes.join(" ")} (${matchedDocs.length} ${matchedDocs.length === 1 ? "doc" : "docs"})`);
 			if (!matchedDocs.length) {
@@ -817,11 +896,12 @@ export function Search() {
 				setMarks({});
 				setTruncated(false);
 				setSearched({ regex: effectiveRegex, caseSensitive: effectiveCase, wholeWord: effectiveWhole, ...(syntheticQuery ? { syntheticQuery: true } : {}), ...(curOpenOnly ? { openEditorsOnly: true } : {}) });
+				setSearchedDetails({ choosing: curChoosing, include: curInclude, exclude: curExclude });
 				setStatus("done");
 				return;
 			}
 			allowedDocSet = new Set(matchedDocs.map((d) => canonical(d.path)));
-			effectivePaths = matchedDocs.map((d) => relativeTo(root, d.path).replace(/\\/g, "/"));
+			effectivePaths = matchedDocs.map((d) => relativeInWorkspace(d.path).replace(/\\/g, "/"));
 			effectiveInclude = "";
 			effectiveExclude = "";
 		} else if (hasHeadingFilter || hasTaskFilter) {
@@ -836,7 +916,7 @@ export function Search() {
 		// Restrict to currently open editor tabs when VS Code's "Search only in Open Editors" toggle is active.
 		const openTabSet = curOpenOnly ? new Set(state.groups.flatMap((g) => g.tabs).map(canonical)) : null;
 		if (openTabSet) {
-			const openFilter = createFileFilter(effectiveInclude, effectiveExclude);
+			const openFilter = createMultiRootFileFilter(effectiveInclude, effectiveExclude);
 			const openRelPaths: string[] = [];
 			let hasOpenUntitled = false;
 			for (const tabPath of openTabSet) {
@@ -849,7 +929,7 @@ export function Search() {
 				}
 				if (isInsideWorkspace(tabPath)) {
 					const relPath = relativeInWorkspace(tabPath).replace(/\\/g, "/");
-					if (!openFilter(relPath)) continue;
+					if (!openFilter(folderRelFor(tabPath), relPath)) continue;
 					if ((hasHeadingFilter || hasTaskFilter) && !/\.(md|markdown)$/i.test(relPath)) continue;
 					openRelPaths.push(relPath);
 				}
@@ -867,6 +947,7 @@ export function Search() {
 				setMarks({});
 				setTruncated(false);
 				setSearched({ regex: effectiveRegex, caseSensitive: effectiveCase, wholeWord: effectiveWhole, paths: [], ...(syntheticQuery ? { syntheticQuery: true } : {}), openEditorsOnly: true });
+				setSearchedDetails({ choosing: curChoosing, include: curInclude, exclude: curExclude });
 				setEffectiveAsked(effectiveQuery);
 				setLineFiltered(hasHeadingFilter || hasTaskFilter);
 				setStatus("done");
@@ -884,6 +965,7 @@ export function Search() {
 			...(curUseExcludes ? {} : { useExcludes: false }),
 		};
 		setSearched({ ...backendOptions, ...(syntheticQuery ? { syntheticQuery: true } : {}), ...(curOpenOnly ? { openEditorsOnly: true } : {}) });
+		setSearchedDetails({ choosing: curChoosing, include: curInclude, exclude: curExclude });
 		setEffectiveAsked(effectiveQuery);
 		setLineFiltered(hasHeadingFilter || hasTaskFilter);
 
@@ -892,7 +974,7 @@ export function Search() {
 			// text is searched and not what is on disk of it. The backend searches them, in place of the files of their
 			// names: the expression is not run here (see `replaceInModel`).
 			const open: OpenText[] = [];
-			const dirtyFilter = createFileFilter(effectiveInclude, effectiveExclude);
+			const dirtyFilter = createMultiRootFileFilter(effectiveInclude, effectiveExclude);
 			const pathAllowSet = effectivePaths !== undefined ? new Set(effectivePaths.map((p) => p.replace(/\\/g, "/"))) : null;
 			for (const [docPath, doc] of documents) {
 				const at = canonical(docPath);
@@ -904,7 +986,7 @@ export function Search() {
 				} else if (isInsideWorkspace(at)) {
 					const relPath = relativeInWorkspace(at).replace(/\\/g, "/");
 					if (pathAllowSet !== null && !pathAllowSet.has(relPath)) continue;
-					if (!dirtyFilter(relPath)) continue;
+					if (!dirtyFilter(folderRelFor(at), relPath)) continue;
 				} else {
 					continue;
 				}
@@ -919,7 +1001,7 @@ export function Search() {
 			for (const [index, batch] of openBatches(open).entries()) {
 				// Asked for with whether the scan was cut short: a scan that ran out of time gives only some of what is there.
 				const scan = await backend.searchScan(effectiveQuery, index ? { ...backendOptions, paths: [] } : backendOptions, batch);
-				if (mine !== latest || state.workspace?.root !== startRoot) return;
+				if (mine !== latest || !sameWorkspace()) return;
 				merged = merged.concat(scan.hits);
 				Object.assign(found, scan.marks);
 				ranOutOfTime = scan.timedOut;
@@ -939,7 +1021,7 @@ export function Search() {
 						let lines = fullLinesCache.get(canon);
 						if (!lines) {
 							const docText = await currentTextFor(h.path);
-							if (mine !== latest || state.workspace?.root !== startRoot) return;
+							if (mine !== latest || !sameWorkspace()) return;
 							lines = docText.split(/\r?\n/);
 							fullLinesCache.set(canon, lines);
 						}
@@ -969,7 +1051,7 @@ export function Search() {
 			setHits(merged);
 			setStatus("done");
 		} catch (e: any) {
-			if (mine !== latest || state.workspace?.root !== startRoot) return;
+			if (mine !== latest || !sameWorkspace()) return;
 			setHits([]);
 			setTruncated(false);
 			setTimedOut(false);
@@ -1004,10 +1086,31 @@ export function Search() {
 		() => focusTick(),
 		(tick) => {
 			if (!tick || !input) return;
+			if (!consumeFocusTick()) return;
 			queueMicrotask(() => {
 				if (!input.isConnected) return;
 				input.focus();
 				input.select();
+			});
+		},
+	);
+
+	// Re-run search immediately when `findInFolder()` scopes to a folder while a query is already typed (B4 / Q6 / D1).
+	createEffect(
+		() => scopeRunTick(),
+		(tick) => {
+			if (!tick) return;
+			if (!consumeScopeRunTick()) return;
+			const q = typed();
+			if (!q) return;
+			void run({
+				query: q,
+				include: include(),
+				exclude: exclude(),
+				choosing: choosing(),
+				ticketScopeKey: ticketScopeKey(),
+				openEditorsOnly: openEditorsOnly(),
+				record: false,
 			});
 		},
 	);
@@ -1517,6 +1620,8 @@ export function Search() {
 		// pressed, that is no longer the text on screen: nothing is replaced until the box and the list agree again.
 		const moved = searchBoxMoved(asked(), typed());
 		if (moved) return moved;
+		const scopeDrift = searchScopeMoved(searchedDetails(), { choosing: choosing(), include: include(), exclude: exclude() });
+		if (scopeDrift) return scopeDrift;
 		// A list cut short by the match limit or by the scan's time budget is not all there is to replace.
 		return shortfallBlocksReplace(shortfall(), SEARCH_LIMIT);
 	};
@@ -1525,6 +1630,8 @@ export function Search() {
 		pendingReplaceTarget = null;
 		if (replaceBusy || noReplace(true)) return;
 		const startRoot = state.workspace?.root;
+		const startWsKey = workspaceKey();
+		const sameWorkspace = () => state.workspace?.root === startRoot && workspaceKey() === startWsKey;
 		const startSearchId = latest;
 		// What the box held when the list was found: the search made again after the replace is that one.
 		const searchedFor = asked();
@@ -1556,6 +1663,7 @@ export function Search() {
 		const searchedAs = marks();
 
 		replaceBusy = true;
+		activePreserveCase = keepCase;
 		setReplaceActive(true);
 		let handoffToPreview = false;
 		let ranReplace = false;
@@ -1563,19 +1671,21 @@ export function Search() {
 			if (!skipConfirm) {
 				// The question names what is replaced: the text that was searched, with the switches it was searched with.
 				const prompt = replaceQuestion({ query, regex: options.regex, caseSensitive: options.caseSensitive, wholeWord: options.wholeWord, replacement: with_, matches: total, files: paths.length, safeDocs: protect });
+				const roTail = formatReadOnlySkipNote(skippedReadOnly, "sentence");
+				const fullPrompt = roTail ? `${prompt} ${roTail}` : prompt;
 				if (paths.length > 1) {
 					const REPLACE = "Replace all";
 					const PREVIEW = "Preview changes…";
-					const answer = await choose(prompt, [REPLACE, PREVIEW]);
-					if (state.workspace?.root !== startRoot || latest !== startSearchId) return;
+					const answer = await choose(fullPrompt, [REPLACE, PREVIEW]);
+					if (!sameWorkspace() || latest !== startSearchId) return;
 					if (answer === PREVIEW) {
 						handoffToPreview = true;
 						break replaceBody;
 					}
 					if (answer !== REPLACE) return;
 				} else {
-					const answer = await choose(prompt, ["Replace"]);
-					if (state.workspace?.root !== startRoot || latest !== startSearchId) return;
+					const answer = await choose(fullPrompt, ["Replace"]);
+					if (!sameWorkspace() || latest !== startSearchId) return;
 					if (answer !== "Replace") return;
 				}
 			}
@@ -1595,7 +1705,7 @@ export function Search() {
 			const asSearched: Record<string, string> = {};
 			try {
 				for (const [path, fileLines] of activeGroups) {
-					if (state.workspace?.root !== startRoot) return;
+					if (!sameWorkspace()) return;
 					const at = canonical(path);
 					const allowedLines = target?.line !== undefined ? new Set([target.line]) : allowedLinesFor(path, fileLines);
 					const mark = searchedAs[path];
@@ -1627,7 +1737,7 @@ export function Search() {
 						continue;
 					}
 					if (!sim.count) continue;
-					const wasUnsaved = Boolean(state.dirty[at]);
+					const wasUnsaved = Boolean(state.dirty[at]) || isUntitled(at);
 					if (!wasUnsaved) {
 						// The file as it was goes into local history first, as the question said it would. Where that copy
 						// could not be made the file is left and said so: the replace went on without it, and was then saved.
@@ -1635,7 +1745,7 @@ export function Search() {
 							() => "",
 							(e: any) => String(e?.message ?? e),
 						);
-						if (state.workspace?.root !== startRoot) return;
+						if (!sameWorkspace()) return;
 						if (notKept) {
 							failed.push(`${baseName(path)}: its copy for local history was not made (${notKept})`);
 							continue;
@@ -1653,7 +1763,7 @@ export function Search() {
 					if (wasUnsaved) unsaved.push(path);
 					else {
 						const saved = await save(at, { format: false });
-						if (state.workspace?.root !== startRoot) return;
+						if (!sameWorkspace()) return;
 						if (!saved) failed.push(`${baseName(path)}: it is changed in the editor, and could not be saved`);
 					}
 				}
@@ -1668,7 +1778,7 @@ export function Search() {
 						...(Object.keys(linesByPath).length ? { linesByPath } : {}),
 					};
 					const results = await backend.replace(query, with_, replaceOptions, onDiskPaths);
-					if (state.workspace?.root !== startRoot) return;
+					if (!sameWorkspace()) return;
 					for (const result of results) {
 						if (result.changed) {
 							changed.push(result.path);
@@ -1683,15 +1793,16 @@ export function Search() {
 						if (!result.count) continue;
 						done += result.count;
 						files++;
+						historyChanged.fire(canonical(result.path));
 						await fileChangedOnDisk(result.path);
-						if (state.workspace?.root !== startRoot) return;
+						if (!sameWorkspace()) return;
 					}
 				}
 			} catch (e: any) {
-				if (state.workspace?.root !== startRoot) return;
+				if (!sameWorkspace()) return;
 				failed.push(String(e?.message ?? e));
 			}
-			if (state.workspace?.root !== startRoot) return;
+			if (!sameWorkspace()) return;
 			setState((s) => {
 				s.treeVersion += 1;
 			});
@@ -1717,13 +1828,16 @@ export function Search() {
 			if (failed.length) notify(`Not replaced: ${failed.join("; ")}`, "error");
 		} finally {
 			replaceBusy = false;
+			activePreserveCase = null;
 			setReplaceActive(false);
 		}
 		if (handoffToPreview) {
-			if (state.workspace?.root === startRoot && latest === startSearchId) await previewReplace();
+			if (sameWorkspace() && latest === startSearchId) await previewReplace();
 			return;
 		}
-		if (ranReplace && state.workspace?.root === startRoot) {
+		if (ranReplace && sameWorkspace() && latest === startSearchId) {
+			// Preserve remaining dismissed files/lines after inline single-line/file replace (Q2).
+			if (target) keepDismissedOnNextRun = true;
 			// The search that was replaced from, made again: not whatever has been typed in the box meanwhile, which
 			// nobody pressed Enter on.
 			await run({ query: searchedFor });
@@ -1733,11 +1847,16 @@ export function Search() {
 	const previewReplace = async () => {
 		if (replaceBusy || noReplace(true)) return;
 		const startRoot = state.workspace?.root;
+		const startWsKey = workspaceKey();
+		const sameWorkspace = () => state.workspace?.root === startRoot && workspaceKey() === startWsKey;
 		const startSearchId = latest;
 		const query = effectiveAsked() || asked();
 		const options = searched();
 		const with_ = replacement();
-		const activeGroups = groups().filter(([p]) => !isPathReadOnly(p));
+		const keepCase = preserveCase();
+		const rawGroups = groups();
+		const activeGroups = rawGroups.filter(([p]) => !isPathReadOnly(p));
+		const skippedReadOnly = rawGroups.length - activeGroups.length;
 		if (!activeGroups.length) {
 			notify("Cannot preview replace: all matching files are inside read-only workspace folders.");
 			return;
@@ -1764,13 +1883,14 @@ export function Search() {
 		let changedCount = 0;
 
 		replaceBusy = true;
+		activePreserveCase = keepCase;
 		setReplaceActive(true);
 		let applyAfter = false;
 		let openTarget: { path: string; line?: number } | null = null;
 		try {
 			for (const [path, fileLines] of activeGroups) {
 				const text = await currentTextFor(path);
-				if (state.workspace?.root !== startRoot || latest !== startSearchId) return;
+				if (!sameWorkspace() || latest !== startSearchId) return;
 				const res = replaceGuarded(path, text, searchedAs[path], listed.get(path), with_, Boolean(options.regex), protect, 1);
 				// A file that is not the text that was searched any more (or cannot be read now) is shown as that: the
 				// replace leaves it as it is, and what it would have become cannot be told from another text.
@@ -1822,11 +1942,12 @@ export function Search() {
 			}
 
 			const readyFiles = rows.filter((r) => r.count > 0 && !r.invalidJson).length;
+			const roDetail = formatReadOnlySkipNote(skippedReadOnly, "detail");
 			const APPLY = "__apply__";
 			const picked = await quickPick<string>({
 				// "Apply" below replaces with no further question, so what is replaced is named here too.
 				title: replacePreviewTitle({ query, regex: options.regex, caseSensitive: options.caseSensitive, wholeWord: options.wholeWord, replacement: with_, matches: totalMatches, files: readyFiles }),
-				placeholder: "Apply replace or pick a file to inspect…",
+				placeholder: roDetail ? `Apply replace or inspect a file (${roDetail})…` : "Apply replace or pick a file to inspect…",
 				items: [
 					...(totalMatches > 0
 						? [
@@ -1835,6 +1956,7 @@ export function Search() {
 									value: APPLY,
 									icon: "check" as const,
 									detail: [
+										roDetail,
 										totalProtected ? `${totalProtected} protected skipped` : "",
 										invalidCount ? `${invalidCount} invalid JSON skipped` : "",
 										changedCount ? `${changedCount} changed since the search skipped` : "",
@@ -1854,9 +1976,9 @@ export function Search() {
 						detail: r.skippedProtected && !r.invalidJson ? `${r.skippedProtected} protected` : undefined,
 					})),
 				],
-				empty: "No eligible matches remain to replace.",
+				empty: roDetail ? `No eligible matches remain to replace (${roDetail}).` : "No eligible matches remain to replace.",
 			});
-			if (state.workspace?.root !== startRoot || latest !== startSearchId) return;
+			if (!sameWorkspace() || latest !== startSearchId) return;
 			if (!picked) return;
 			if (picked === APPLY) {
 				applyAfter = true;
@@ -1866,13 +1988,14 @@ export function Search() {
 			}
 		} finally {
 			replaceBusy = false;
+			activePreserveCase = null;
 			setReplaceActive(false);
 		}
 		if (applyAfter) {
-			if (state.workspace?.root === startRoot && latest === startSearchId) await executeReplace(true);
+			if (sameWorkspace() && latest === startSearchId) await executeReplace(true);
 			return;
 		}
-		if (openTarget && state.workspace?.root === startRoot) {
+		if (openTarget && sameWorkspace()) {
 			await openFile(openTarget.path, { keep: true, ...(openTarget.line ? { reveal: { line: openTarget.line } } : {}) });
 		}
 	};
@@ -2001,7 +2124,6 @@ export function Search() {
 		if (!picked) return;
 		if (picked === "find") {
 			findInFolder(relDir);
-			if (typed()) void run({ include: folderScope(relDir).include, exclude: "", choosing: true, ticketScopeKey: null, openEditorsOnly: false });
 		} else if (picked === "copy-rel") void copyTextLocal(relDir, `Copied ${relDir}`);
 		else if (picked === "dismiss") dismissFiles(filePaths);
 	};
@@ -2473,6 +2595,7 @@ export function Search() {
 									spellcheck="false"
 									autocomplete="off"
 									aria-label="Search"
+									aria-invalid={status() === "failed" ? "true" : undefined}
 									placeholder="Search"
 									onKeyDown={(e) => {
 										const el = e.currentTarget;
@@ -2705,6 +2828,7 @@ export function Search() {
 									<button
 										type="button"
 										class={{ on: hasQueryToken(tok) }}
+										aria-pressed={hasQueryToken(tok) ? "true" : "false"}
 										title={`Filter Docs by #${bucket.tag} (${bucket.count})`}
 										onClick={() => toggleQueryToken(tok)}
 									>
@@ -2720,6 +2844,7 @@ export function Search() {
 									<button
 										type="button"
 										class={{ on: hasQueryToken(tok) }}
+										aria-pressed={hasQueryToken(tok) ? "true" : "false"}
 										title={`Filter Docs by ${tok}${st.count ? ` (${st.count})` : ""}`}
 										onClick={() => toggleQueryToken(tok)}
 									>
@@ -2731,6 +2856,7 @@ export function Search() {
 						<button
 							type="button"
 							class={{ on: hasQueryToken("task:open") }}
+							aria-pressed={hasQueryToken("task:open") ? "true" : "false"}
 							title="Match unchecked checklist tasks (- [ ])"
 							onClick={() => toggleQueryToken("task:open")}
 						>

@@ -112,7 +112,7 @@ mock.module(`${resolve(import.meta.dir, "../src/view/editor/markdownLive.worker.
 const { REPLY_PURIFY_CONFIG, buildReplyLinkIndex, replyKeepsAttribute, rewriteFileLinksBeforeParse } = await import("../src/view/agent/markdown");
 const { evaluateTidyChecks, fenced, isExplicitUnchanged, notePath, pickPrimarySslBlock } = await import("../src/view/agent/tidy");
 const { MAX_SAVED_ENTRY_CHARS, trimThreadsForStorage, writeSavedThreads } = await import("../src/view/agent/store");
-const { codeOnly } = await import("../src/view/editor/textmate");
+const { codeOnly, resetGrammarForTest } = await import("../src/view/editor/textmate");
 
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, rel), "utf8").replace(/\r\n/g, "\n");
 
@@ -466,6 +466,7 @@ describe("R6B — cut() open-fence closure & incremental context budgeting", () 
 
 describe("R6B — textmate.ts codeOnly unloaded guard & token-boundary preservation", () => {
 	test("codeOnly returns null when grammar is not loaded yet", () => {
+		resetGrammarForTest();
 		expect(codeOnly(":IF x;")).toBeNull();
 		expect(codeOnly(":IF x;", undefined)).toBeNull();
 	});

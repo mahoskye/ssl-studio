@@ -1052,7 +1052,7 @@ describe("Spec-Derived Backend Contracts, CLI, Primary Ownership, Git, Search, H
 				await backend.api.openFolder(dirA);
 				await backend.api.addWorkspaceFolder(dirB);
 
-				// STATE-10: Cross-root rename moves file and seeds destination folder history.
+				// STATE-10 / Q3: Cross-root rename moves file and migrates full history (or seeds if no prior history).
 				await backend.api.rename(srcFile, dstFile);
 				expect(existsSync(srcFile)).toBe(false);
 				expect(existsSync(dstFile)).toBe(true);
@@ -1179,14 +1179,15 @@ describe("Pass 1 QA Bug Ratchets (Red -> Green)", () => {
 					{ path: dirB, name: "beta", primary: false, readOnly: false },
 				]);
 				writeFileSync(wsFile, validText);
-				// Note: POSIX root bypasses 0444; lock parent dir (0555) when non-root so atomicWrite temp file creation fails deterministically.
-				const roDir = join(root, "ro-ws-dir");
-				mkdirSync(roDir);
-				const saved2 = (await backend.api.saveWorkspaceAs(roDir, "locked.ssl-workspace"))!;
-				wsFile = saved2.workspaceFile!;
-				chmodSync(roDir, 0o555);
-				try {
-					if (process.getuid?.() !== 0) {
+				// Note: POSIX root bypasses 0444; lock parent dir (0555) when non-root POSIX so atomicWrite temp file creation fails deterministically.
+				// Windows chmodSync on directories does not block creating temp files inside the directory.
+				if (process.platform !== "win32" && process.getuid?.() !== 0) {
+					const roDir = join(root, "ro-ws-dir");
+					mkdirSync(roDir);
+					const saved2 = (await backend.api.saveWorkspaceAs(roDir, "locked.ssl-workspace"))!;
+					wsFile = saved2.workspaceFile!;
+					chmodSync(roDir, 0o555);
+					try {
 						await expect(backend.api.addWorkspaceFolder(dirC)).rejects.toThrow();
 						expect((await backend.api.workspace())!.folders?.map((f) => f.path)).toEqual([dirA, dirB]);
 
@@ -1198,9 +1199,9 @@ describe("Pass 1 QA Bug Ratchets (Red -> Green)", () => {
 
 						await expect(backend.api.reorderWorkspaceFolders([dirB, dirA])).rejects.toThrow();
 						expect((await backend.api.workspace())!.folders?.map((f) => f.path)).toEqual([dirA, dirB]);
+					} finally {
+						chmodSync(roDir, 0o755);
 					}
-				} finally {
-					chmodSync(roDir, 0o755);
 				}
 			} finally {
 				backend.dispose();

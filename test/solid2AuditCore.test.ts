@@ -324,6 +324,7 @@ const {
 	fileRemoved,
 	fileRenamed,
 	focusRequest,
+	forgetKeptRecord,
 	holdsPendingEdit,
 	loadSettings,
 	moveTab,
@@ -419,6 +420,7 @@ function resetAll() {
 	}
 	for (const doc of [...documents.values()]) doc.model?.dispose?.();
 	documents.clear();
+	forgetKeptRecord();
 	fakeModels.clear();
 	storage.clear();
 	resetRecentTabs();

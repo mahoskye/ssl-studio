@@ -5,7 +5,7 @@
 // comes from the language server and the formatter's grammar (ADR 0003).
 // Non-SSL formatting runs through the backend's Prettier + XML + sql-formatter
 // pipeline (ADR 0015, ADR 0029).
-import { canFormatNonSsl, DEFAULT_SQL_DIALECT, FORMATTABLE_NON_SSL_LANGUAGES, linesInFile, type SqlDialect, type SqlKeywordCase } from "../../shared/format";
+import { canFormatNonSsl, DEFAULT_SQL_DIALECT, fixedSqlDialectFor, FORMATTABLE_NON_SSL_LANGUAGES, linesInFile, type SqlDialect, type SqlKeywordCase } from "../../shared/format";
 import {
 	fenceAtLine,
 	fenceFormatTarget,
@@ -22,7 +22,7 @@ import { splitAtLine } from "../../shared/sqlDataSource";
 import { baseName } from "../../shared/paths";
 import { backend } from "../backend";
 import { selectedLines } from "../lsp/edits";
-import { linesFromFormatted } from "../lsp/session";
+import { linesFromFormatted, toSmallEdits } from "../lsp/session";
 import { monaco } from "./monaco";
 import "monaco-editor/languages/definitions/markdown/register";
 import "monaco-editor/languages/definitions/sql/register";
@@ -272,10 +272,11 @@ type FormattingOptions = {
 };
 
 type FormattingHost = {
-	options(): FormattingOptions;
+	options(path?: string): FormattingOptions;
 	/** The line (from 0) an open data source's SQL starts on, where it has been read as an SQL data source (ADR 0038). */
 	sqlBodyLine?(model: monaco.editor.ITextModel): Promise<number | undefined>;
-	formatSsl(code: string): Promise<{ ok: true; text: string } | { ok: false; error: string; lspOffline?: boolean }>;
+	formatSsl(code: string, path?: string): Promise<{ ok: true; text: string } | { ok: false; error: string; lspOffline?: boolean }>;
+	isReadOnly?(path: string): boolean;
 	onError(error: string, path: string): void;
 	onNotice?(message: string): void;
 };
@@ -285,6 +286,22 @@ let formattingHost: FormattingHost = {
 	formatSsl: async () => ({ ok: false, error: "The language server is not running; restart it to format SSL code.", lspOffline: true }),
 	onError: () => {},
 };
+
+const isModelReadOnly = (model: monaco.editor.ITextModel) =>
+	model.uri.scheme === "file" && Boolean(formattingHost.isReadOnly?.(model.uri.fsPath || model.uri.path));
+
+function minimalWholeEdits(model: monaco.editor.ITextModel, text: string) {
+	const fullRange = model.getFullModelRange();
+	return toSmallEdits(model, [
+		{
+			range: {
+				start: { line: fullRange.startLineNumber - 1, character: fullRange.startColumn - 1 },
+				end: { line: fullRange.endLineNumber - 1, character: fullRange.endColumn - 1 },
+			},
+			newText: text,
+		},
+	]).map((e) => ({ range: e.range, text: e.text ?? "" }));
+}
 
 let lastFormatError: { uri: string; at: number } | null = null;
 
@@ -312,13 +329,13 @@ export async function formatCodeFence(
 	const currentBody = formatFenceBodyForMarkdown(fence.code, fence.linePrefix, eol);
 
 	if (target.languageId === "ssl") {
-		const res = await formattingHost.formatSsl(fence.code);
+		const res = await formattingHost.formatSsl(fence.code, markdownPath);
 		if (!res.ok) return res;
 		const nextBody = formatFenceBodyForMarkdown(res.text, fence.linePrefix, eol);
 		return { ok: true, body: nextBody, changed: nextBody !== currentBody };
 	}
 
-	const extra = formattingHost.options();
+	const extra = formattingHost.options(markdownPath);
 	try {
 		const res = await backend.formatDocument({
 			path: virtualFencePath(markdownPath, { rawLang: fence.rawLang, languageId: target.languageId }),
@@ -376,6 +393,7 @@ export async function formatFenceInModel(
 	lineNumber: number,
 ): Promise<"changed" | "unchanged" | "error" | "none"> {
 	if (model.isDisposed()) return "none";
+	if (isModelReadOnly(model)) return "unchanged";
 	const version = model.getVersionId();
 	const path = model.uri.fsPath || model.uri.path;
 	const text = model.getValue();
@@ -407,17 +425,22 @@ async function computeNonSslFormat(
 	model: monaco.editor.ITextModel,
 	indent: { tabSize: number; insertSpaces: boolean },
 ): Promise<{ ok: true; text: string; changed: boolean } | { ok: false }> {
+	if (isModelReadOnly(model)) return { ok: true, text: model.getValue(), changed: false };
 	const languageId = model.getLanguageId();
 	const uri = model.uri.toString();
 	const path = model.uri.fsPath || model.uri.path;
 	if (!canFormatNonSsl(languageId, path)) return { ok: true, text: model.getValue(), changed: false };
 	const whole = model.getValue();
 	// Of an SQL data source the SQL is formatted and what stands above it is left as it is: the directives there
-	// (`:PARAMETERS …;`) are SSL, which no SQL formatter is to be given. One not read as SQL yet is left alone.
+	// (`:PARAMETERS …;`) are SSL, which no SQL formatter is to be given. One with no detected SQL body tells the user (Q6).
 	const bodyLine = isDataSourceName(path) ? await formattingHost.sqlBodyLine?.(model) : 0;
-	if (bodyLine === undefined) return { ok: true, text: whole, changed: false };
+	if (bodyLine === undefined) {
+		lastFormatError = { uri, at: Date.now() };
+		formattingHost.onNotice?.(`${baseName(path)} has no detected SQL query body to format as SQL.`);
+		return { ok: false };
+	}
 	const { above, body: text } = splitAtLine(whole, bodyLine);
-	const extra = formattingHost.options();
+	const extra = formattingHost.options(path);
 	// A JSON document on one line has no layout of its own to keep, and Prettier would leave it on its line where
 	// it fits: it is sent with each of its objects opened, and laid out from there (ADR 0040).
 	const sent = languageId === "json" ? (jsonOpenedOut(text) ?? text) : text;
@@ -429,7 +452,7 @@ async function computeNonSslFormat(
 			tabSize: indent.tabSize,
 			insertSpaces: indent.insertSpaces,
 			printWidth: extra.printWidth,
-			sqlDialect: extra.sqlDialect,
+			sqlDialect: fixedSqlDialectFor(path, languageId) ?? extra.sqlDialect,
 			sqlKeywordCase: extra.sqlKeywordCase,
 		});
 		if (!result.ok) {
@@ -467,17 +490,44 @@ async function computeNonSslFormat(
 
 /** Formats a non-SSL model directly (used for Markdown Live mode where Monaco is hidden). */
 export async function formatNonSslModel(model: monaco.editor.ITextModel): Promise<"changed" | "unchanged" | "error"> {
-	if (model.isDisposed()) return "unchanged";
+	if (model.isDisposed() || isModelReadOnly(model)) return "unchanged";
 	const version = model.getVersionId();
 	const opts = model.getOptions();
 	const res = await computeNonSslFormat(model, { tabSize: opts.tabSize, insertSpaces: opts.insertSpaces });
 	if (model.isDisposed() || model.getVersionId() !== version) return "unchanged";
 	if (!res.ok) return "error";
 	if (!res.changed) return "unchanged";
+	const edits = minimalWholeEdits(model, res.text);
+	if (!edits.length) return "unchanged";
 	model.pushStackElement();
-	model.pushEditOperations([], [{ range: model.getFullModelRange(), text: res.text }], () => null);
+	model.pushEditOperations([], edits, () => null);
 	model.pushStackElement();
 	return "changed";
+}
+
+export async function provideNonSslDocumentFormattingEdits(
+	model: monaco.editor.ITextModel,
+	options: { tabSize: number; insertSpaces: boolean },
+) {
+	if (model.isDisposed() || isModelReadOnly(model)) return [];
+	const version = model.getVersionId();
+	const res = await computeNonSslFormat(model, options);
+	if (model.isDisposed() || model.getVersionId() !== version) return [];
+	if (!res.ok || !res.changed) return [];
+	return minimalWholeEdits(model, res.text);
+}
+
+export async function provideNonSslRangeFormattingEdits(
+	model: monaco.editor.ITextModel,
+	range: monaco.Range,
+	options: { tabSize: number; insertSpaces: boolean },
+) {
+	if (model.isDisposed() || isModelReadOnly(model)) return [];
+	const version = model.getVersionId();
+	const res = await computeNonSslFormat(model, options);
+	if (model.isDisposed() || model.getVersionId() !== version) return [];
+	if (!res.ok || !res.changed) return [];
+	return (linesFromFormatted(model, res.text, selectedLines(range)) ?? []).map((e) => ({ range: e.range, text: e.text ?? "" }));
 }
 
 // "Format document" for non-SSL companion files via the backend Prettier + XML + sql-formatter
@@ -485,26 +535,12 @@ export async function formatNonSslModel(model: monaco.editor.ITextModel): Promis
 // .plan.json keeps its own deterministic line-per-node layout.
 for (const languageId of FORMATTABLE_NON_SSL_LANGUAGES) {
 	monaco.languages.registerDocumentFormattingEditProvider(languageId, {
-		async provideDocumentFormattingEdits(model, options) {
-			if (model.isDisposed()) return [];
-			const version = model.getVersionId();
-			const res = await computeNonSslFormat(model, options);
-			if (model.isDisposed() || model.getVersionId() !== version) return [];
-			if (!res.ok || !res.changed) return [];
-			return [{ range: model.getFullModelRange(), text: res.text }];
-		},
+		provideDocumentFormattingEdits: (model, options) => provideNonSslDocumentFormattingEdits(model, options),
 	});
 	// Format Selection: the selected lines as "Format document" leaves them (ADR 0043). With no provider for a range,
 	// the editor's action did nothing and said nothing.
 	monaco.languages.registerDocumentRangeFormattingEditProvider(languageId, {
-		async provideDocumentRangeFormattingEdits(model, range, options) {
-			if (model.isDisposed()) return [];
-			const version = model.getVersionId();
-			const res = await computeNonSslFormat(model, options);
-			if (model.isDisposed() || model.getVersionId() !== version) return [];
-			if (!res.ok || !res.changed) return [];
-			return (linesFromFormatted(model, res.text, selectedLines(range)) ?? []).map((e) => ({ range: e.range, text: e.text ?? "" }));
-		},
+		provideDocumentRangeFormattingEdits: (model, range, options) => provideNonSslRangeFormattingEdits(model, range, options),
 	});
 }
 

@@ -36,7 +36,7 @@ import { chooseFromMenu } from "./panels/RowMenu";
 import { isPlanPath } from "./plan/model";
 import { isMarkdown, isTable } from "./project";
 import { choose } from "./dialogs";
-import { activeDoc, activePath, displayName, folderForPath, isPathReadOnly, markdownMode, notify, openLinePicker, planMode, readOnlyFolderForPath, restartLsp, setFolderReadOnly, setState, state, tableTextMode } from "./state";
+import { activeDoc, activePath, canonical, displayName, folderForPath, isPathReadOnly, markdownMode, notify, openLinePicker, planMode, readOnlyFolderForPath, restartLsp, setFolderReadOnly, setState, state, tableTextMode } from "./state";
 
 const [size, setSize] = createSignal<SizeReport | null>(null);
 export { size };
@@ -362,14 +362,38 @@ export function StatusBar() {
 			</button>
 			<Show when={branchText()}>
 				{(() => {
-					const activeRepo = () => repoForPath(activePath()) ?? gitRepos()?.find((r) => r.status) ?? null;
+					const activeRepo = () => {
+						const hit = repoForPath(activePath());
+						if (hit?.status) return hit;
+						const list = gitRepos();
+						const primaryRoot = state.workspace?.root;
+						const primary = primaryRoot
+							? list?.find(
+									(r) =>
+										Boolean(r.status) &&
+										(canonical(r.root) === canonical(primaryRoot) ||
+											Boolean(r.folderRoots?.some((fr) => canonical(fr) === canonical(primaryRoot)))),
+								)
+							: undefined;
+						return primary ?? list?.find((r) => r.status) ?? null;
+					};
 					const activeSt = () => activeRepo()?.status ?? gitStatus();
-					const repoPrefix = () => ((gitRepos()?.length ?? 0) > 1 && activeRepo()?.name ? `${activeRepo()!.name}: ` : "");
+					const multiRepos = () => (gitRepos()?.length ?? 0) > 1;
+					const repoPrefix = () => (multiRepos() && activeRepo()?.name ? `${activeRepo()!.name}: ` : "");
+					const countSummary = () => {
+						const total = changedCount();
+						if (!total) return "nothing has changed since the last commit";
+						if (multiRepos() && activeRepo()?.status) {
+							const local = activeRepo()!.status!.files.length;
+							if (local !== total) return `${local} in ${activeRepo()!.name}, ${total} total changed`;
+						}
+						return `${total} ${total === 1 ? "file has" : "files have"} changed since the last commit`;
+					};
 					return (
 						<button
 							class="item git-item"
-							title={`${repoPrefix()}On the branch ${branchText()}${changedCount() ? `; ${changedCount()} ${changedCount() === 1 ? "file has" : "files have"} changed since the last commit` : "; nothing has changed since the last commit"}. Show Source control.`}
-							aria-label={`${repoPrefix()}Branch ${activeSt()?.branch || "none"}${activeSt()?.ahead ? `, ${activeSt()!.ahead} ahead` : ""}${activeSt()?.behind ? `, ${activeSt()!.behind} behind` : ""}, ${changedCount()} changed ${changedCount() === 1 ? "file" : "files"}. Show Source control.`}
+							title={`${repoPrefix()}On the branch ${branchText()}; ${countSummary()}. Show Source control.`}
+							aria-label={`${repoPrefix()}Branch ${activeSt()?.branch || "none"}${activeSt()?.ahead ? `, ${activeSt()!.ahead} ahead` : ""}${activeSt()?.behind ? `, ${activeSt()!.behind} behind` : ""}, ${countSummary()}. Show Source control.`}
 							onClick={() => showPanel("git")}
 						>
 							<Icon name="git-branch" />

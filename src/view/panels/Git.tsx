@@ -11,7 +11,7 @@ import { branchLabel, changeLetter, changeWord, commitProblem, GIT_ACTIONS, rowM
 import { draftCommitMessage, formatTicketChangelog } from "../../shared/markdownDiff";
 import { detectBranchTicketMismatch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
-import { baseName, dirName, isInside, relativeTo, resolvePath } from "../../shared/paths";
+import { baseName, isInside, relativeTo, resolvePath } from "../../shared/paths";
 import type { DocFile, GitGraphCommit, TicketGitCommit, WorkspaceGitRepo } from "../../shared/protocol";
 import { codeMatchesRef, docsGoverningFile, ticketsForFile, ticketWork } from "../../shared/workContext";
 import { backend } from "../backend";
@@ -19,17 +19,25 @@ import { docAuditData } from "../docAudit";
 import { languageFor } from "../editor/languages";
 import { openComparison } from "../editor/Review";
 import { FileMark } from "../FileMark";
-import { branchText, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, isOwnRepository, refreshGit, repoForPath, showChange, stage, unstage } from "../git";
+import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, isOwnRepository, refreshGit, repoForPath, showChange, stage, unstage } from "../git";
 import { recall, remember } from "../graph/canvas";
 import { docs } from "../project";
 import { appendNoteToTicket, staleCatalogSummary, ticketAtHand, updateCatalogs, updateManifest } from "../projectDocs";
 import { activePath, canonical, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, openFile, state, workspaceKey } from "../state";
 import {
 	buildGitFileTree,
+	canOfferGitInit,
 	collectGitTreeFolderKeys,
 	commitSubjectMetrics,
+	folderRowMenuEntries,
+	folderTrailInRepo,
 	formatRelativeCommitTime,
 	parseGitDecorations,
+	parseStoredGraphOpen,
+	parseStoredViewMode,
+	pruneRepoDrafts,
+	relPathInRepo,
+	resolveTicketCommitKey,
 	type GitTreeNode,
 } from "./gitTree";
 import { chooseFromMenu } from "./RowMenu";
@@ -41,18 +49,16 @@ const VIEW_MODE_KEY = "git.viewMode";
 const GRAPH_OPEN_KEY = "git.graphOpen";
 const REPOS_OPEN_KEY = "git.reposOpen";
 
-/** What the next commit is to say. Kept while the panel is away: a message half written is not lost to a look at another panel. */
-const [message, setMessage] = createSignal("");
-/** Per-repository commit message drafts for multi-root workspaces (keyed by canonical repo root). */
+/** Per-repository commit message drafts (keyed by canonical repo root). Kept across panel hides and live folder edits. */
 const [repoMessages, setRepoMessages] = createSignal<Record<string, string>>({});
 const [busy, setBusy] = createSignal(false);
 const [busyRepos, setBusyRepos] = createSignal<Set<string>>(new Set());
 const [initializing, setInitializing] = createSignal(false);
 const [initializingRepos, setInitializingRepos] = createSignal<Set<string>>(new Set());
 /** Tree view (compacted folders) vs flat file list, persisted across reloads like VS Code. */
-const [treeView, setTreeView] = createSignal(recall(VIEW_MODE_KEY) === "tree");
+const [treeView, setTreeView] = createSignal(parseStoredViewMode(recall(VIEW_MODE_KEY)) === "tree");
 /** Bottom Graph (recent local commits) accordion open state, persisted across reloads (defaults open). */
-const [graphOpen, setGraphOpen] = createSignal(recall(GRAPH_OPEN_KEY) !== "false");
+const [graphOpen, setGraphOpen] = createSignal(parseStoredGraphOpen(recall(GRAPH_OPEN_KEY)));
 /** Top Source Control Repositories accordion open state in multi-root workspaces (defaults open). */
 const [reposOpen, setReposOpen] = createSignal(recall(REPOS_OPEN_KEY) !== "false");
 let messageRoot: string | undefined;
@@ -64,7 +70,12 @@ const GitTreeDepthContext = createContext<{ depth: () => number; showDir: () => 
 	showDir: () => true,
 });
 /** Carries owning repository metadata into `FileRow` / `GitTreeNodeView` inside stacked multi-root repo sections. */
-const GitRepoContext = createContext<{ root: () => string; readOnly: () => boolean } | null>(null);
+const GitRepoContext = createContext<{
+	root: () => string;
+	repoTop: () => string | null;
+	folderRoots: () => readonly string[] | undefined;
+	readOnly: () => boolean;
+} | null>(null);
 
 /** As many files as a list shows: a folder of thousands that git was never told to ignore must not become thousands of rows. */
 const ROWS_SHOWN = 500;
@@ -101,9 +112,8 @@ function formatCommitDate(ms: number): string {
 const [selectedRepoRoots, setSelectedRepoRoots] = createSignal<Set<string>>(new Set());
 /** Focused repository root driving Graph, Ticket commits, and header overflow actions in multi-root workspaces. */
 const [focusedRepoRoot, setFocusedRepoRoot] = createSignal<string | null>(null);
-/** Filters a file's context menu to read-only actions when the repository/folder is locked. */
-function filterReadOnlyGitMenu(entries: RowMenuEntry[]): RowMenuEntry[] {
-	const blocked = new Set<string>([STAGE, UNSTAGE, DISCARD, TRASH]);
+/** Filters blocked action values from a Git context menu and collapses redundant separators. */
+function filterGitMenuByValues(entries: RowMenuEntry[], blocked: Set<string>): RowMenuEntry[] {
 	const out: RowMenuEntry[] = [];
 	for (const entry of entries) {
 		if (entry === "separator") {
@@ -119,6 +129,14 @@ function filterReadOnlyGitMenu(entries: RowMenuEntry[]): RowMenuEntry[] {
 	}
 	while (out.length && out[out.length - 1] === "separator") out.pop();
 	return out;
+}
+/** Filters a file's context menu to read-only actions when the repository/folder is locked. */
+function filterReadOnlyGitMenu(entries: RowMenuEntry[]): RowMenuEntry[] {
+	return filterGitMenuByValues(entries, new Set<string>([STAGE, UNSTAGE, DISCARD, TRASH]));
+}
+/** Omits OS-trash action in browser host where moving files to trash is unavailable (Q2). */
+function filterBrowserTrashMenu(entries: RowMenuEntry[]): RowMenuEntry[] {
+	return filterGitMenuByValues(entries, new Set<string>([TRASH]));
 }
 
 export function GitPanel() {
@@ -183,10 +201,15 @@ export function GitPanel() {
 		(root) => {
 			if (root !== messageRoot) {
 				messageRoot = root;
-				setMessage("");
-				setRepoMessages({});
-				setSelectedRepoRoots(new Set<string>());
-				setFocusedRepoRoot(null);
+				const activeRoots = (state.workspace?.folders ?? []).map((f) => canonical(f.path));
+				if (!activeRoots.length && state.workspace?.root) activeRoots.push(canonical(state.workspace.root));
+				setRepoMessages((prev) => pruneRepoDrafts(prev, activeRoots));
+				setSelectedRepoRoots((prev) => {
+					const keep = new Set(activeRoots);
+					const next = new Set([...prev].filter((k) => keep.has(k)));
+					return next.size ? next : new Set<string>();
+				});
+				setFocusedRepoRoot((prev) => (prev && activeRoots.includes(canonical(prev)) ? prev : null));
 			}
 		},
 	);
@@ -194,7 +217,12 @@ export function GitPanel() {
 	const changes = () => (currentStatus() ? unstagedOf(currentStatus()!) : []);
 	const conflicts = createMemo(() => changes().filter((f) => f.unstaged === "conflict"));
 	const ordinaryChanges = createMemo(() => changes().filter((f) => f.unstaged !== "conflict"));
-	const discardableChanges = createMemo(() => ordinaryChanges().filter((f) => !isOwnRepository(f)));
+	const isDiscardableFile = (f: GitFile) =>
+		Boolean(f.unstaged && f.unstaged !== "conflict" && !isOwnRepository(f) && (f.unstaged !== "untracked" || canTrashInHost()));
+	const discardableChanges = createMemo(() => ordinaryChanges().filter(isDiscardableFile));
+	const primaryRepo = createMemo(() => repoList().find((r) => isPrimaryRepo(r)) ?? null);
+	const primaryStatus = () => primaryRepo()?.status ?? gitStatus();
+	const primaryReadOnly = () => Boolean(primaryRepo()?.readOnly || isPrimaryReadOnly());
 	/** Files staged above the workspace's folder: not listed, and in the commit all the same. */
 	const above = () => currentStatus()?.stagedOutside ?? 0;
 	const stagedTotal = () => staged().length + above();
@@ -209,9 +237,9 @@ export function GitPanel() {
 		return fromFile || ticketAtHand() || "";
 	});
 	const displayedCommitTicket = createMemo(() =>
-		commitScope() === "file" ? fileTicketKey() || activeTicketKey() : activeTicketKey() || fileTicketKey(),
+		resolveTicketCommitKey(commitScope(), activeTicketKey(), fileTicketKey()),
 	);
-	const branchMismatch = createMemo(() => detectBranchTicketMismatch(currentStatus()?.branch, activeTicketKey()));
+	const branchMismatch = createMemo(() => detectBranchTicketMismatch(primaryStatus()?.branch, activeTicketKey()));
 	const runGitCmd = async (id: string) => {
 		const { runCommand } = await import("../commands");
 		runCommand(id);
@@ -252,9 +280,13 @@ export function GitPanel() {
 		remember(REPOS_OPEN_KEY, next ? "true" : "false");
 	};
 
-	const relOfIn = (path: string, root?: string) => {
-		const rel = relativeTo(root || currentRepoRoot() || state.workspace?.root, path);
-		return rel === path ? baseName(path) : rel;
+	const relOfIn = (
+		path: string,
+		repo?: { root: string; repoTop?: string | null; folderRoots?: readonly string[] } | string,
+	) => {
+		if (typeof repo === "string") return relPathInRepo(path, repo || currentRepoRoot() || state.workspace?.root);
+		const target = repo ?? currentRepo();
+		return relPathInRepo(path, target?.root || state.workspace?.root, target?.repoTop, target?.folderRoots);
 	};
 	const relOf = (path: string) => relOfIn(path);
 
@@ -284,9 +316,9 @@ export function GitPanel() {
 				if (rOrdinary.length) keys.push(`repo:${rk}:changes`);
 				if (treeView()) {
 					keys.push(
-						...collectGitTreeFolderKeys(buildGitFileTree(rConflicts.slice(0, ROWS_SHOWN).map((file) => ({ file, relPath: relOfIn(file.path, repo.root) })), `repo:${rk}:merge`)),
-						...collectGitTreeFolderKeys(buildGitFileTree(rStaged.slice(0, ROWS_SHOWN).map((file) => ({ file, relPath: relOfIn(file.path, repo.root) })), `repo:${rk}:staged`)),
-						...collectGitTreeFolderKeys(buildGitFileTree(rOrdinary.slice(0, ROWS_SHOWN).map((file) => ({ file, relPath: relOfIn(file.path, repo.root) })), `repo:${rk}:changes`)),
+						...collectGitTreeFolderKeys(buildGitFileTree(rConflicts.slice(0, ROWS_SHOWN).map((file) => ({ file, relPath: relOfIn(file.path, repo) })), `repo:${rk}:merge`)),
+						...collectGitTreeFolderKeys(buildGitFileTree(rStaged.slice(0, ROWS_SHOWN).map((file) => ({ file, relPath: relOfIn(file.path, repo) })), `repo:${rk}:staged`)),
+						...collectGitTreeFolderKeys(buildGitFileTree(rOrdinary.slice(0, ROWS_SHOWN).map((file) => ({ file, relPath: relOfIn(file.path, repo) })), `repo:${rk}:changes`)),
 					);
 				}
 			}
@@ -324,7 +356,9 @@ export function GitPanel() {
 	// newly added .ssl/.sql/.ds files missing from files.csv/database.csv, and stale INDEX.md catalogs.
 	const docDrift = createMemo(() => {
 		const root = state.workspace?.root;
-		const stFiles = staged();
+		const pSt = primaryStatus();
+		const stFiles = pSt ? stagedOf(pSt) : [];
+		const chFiles = pSt ? unstagedOf(pSt) : [];
 		type EmptyDrift = {
 			governing: { file: DocFile; reason: string; unstaged?: GitFile }[];
 			citations: NonNullable<ReturnType<typeof docAuditData>["citationIssues"]>;
@@ -354,7 +388,7 @@ export function GitPanel() {
 		const allDocs = docs();
 		const docsByCanon = new Map(allDocs.filter((d) => d.exists).map((d) => [canonical(d.path), d]));
 		const stagedSet = new Set(stFiles.map((f) => canonical(f.path)));
-		const unstagedByPath = new Map(changes().map((f) => [canonical(f.path), f]));
+		const unstagedByPath = new Map(chFiles.map((f) => [canonical(f.path), f]));
 		const stagedCode = stFiles.filter((f) => CODE_OR_SQL_RE.test(f.path));
 
 		// 1. Untouched governing docs for staged code/SQL files
@@ -531,28 +565,32 @@ export function GitPanel() {
 		},
 		async ({ root, key }) => backend.gitTicketLog(key, 15, root).catch(() => []),
 	);
-	const problem = () =>
-		repoReadOnly()
-			? "This workspace folder is read-only"
-			: busy()
-				? "The commit is being made"
-				: commitProblem(currentStatus() ?? null, message());
-	const subjectMetrics = createMemo(() => commitSubjectMetrics(message()));
-	const folderIn = (path: string, root?: string) => {
-		const dir = relativeTo(root || currentRepoRoot() || state.workspace?.root, dirName(path));
-		return dir === dirName(path) || !dir ? "" : dir;
-	};
 	const messageForRepo = (repoRoot: string): string => repoMessages()[canonical(repoRoot)] ?? "";
 	const setMessageForRepo = (repoRoot: string, next: string | ((prev: string) => string)) => {
 		const key = canonical(repoRoot);
+		if (!key) return;
 		setRepoMessages((prev) => {
 			const cur = prev[key] ?? "";
 			const val = typeof next === "function" ? next(cur) : next;
 			return { ...prev, [key]: val };
 		});
 	};
+	const message = () => messageForRepo(currentRepoRoot());
+	const setMessage = (next: string | ((prev: string) => string)) => setMessageForRepo(currentRepoRoot(), next);
 	const isRepoBusy = (repoRoot: string) => busyRepos().has(canonical(repoRoot));
 	const isRepoInitializing = (repoRoot: string) => initializingRepos().has(canonical(repoRoot));
+	const problem = () =>
+		repoReadOnly()
+			? "This workspace folder is read-only"
+			: busy() || isRepoBusy(currentRepoRoot())
+				? "The commit is being made"
+				: commitProblem(currentStatus() ?? null, message());
+	const subjectMetrics = createMemo(() => commitSubjectMetrics(message()));
+	const folderIn = (path: string, repo?: { root?: string | null; repoTop?: string | null; folderRoots?: readonly string[] } | string) => {
+		if (typeof repo === "string") return folderTrailInRepo(path, repo || currentRepoRoot() || state.workspace?.root);
+		const target = repo ?? currentRepo();
+		return folderTrailInRepo(path, target?.root || state.workspace?.root, target?.repoTop, target?.folderRoots);
+	};
 	/** Candidate ticket prefixes inferred from staged files first, then active focus / changed files, then active file. */
 	const suggestedTicketsFor = (stFiles: readonly GitFile[], chFiles: readonly GitFile[]) => {
 		const allDocs = docs();
@@ -638,7 +676,8 @@ export function GitPanel() {
 		const entries = !isStaged && isOwnRepository(file) ? ownRepositoryMenu(inWorkspace) : rowMenuEntries(file, isStaged, inWorkspace);
 		const fileRepo = repoForPath(file.path);
 		const isRo = Boolean(fileRepo?.readOnly || isPathReadOnly(file.path) || (!multiRepo() && repoReadOnly()));
-		const finalEntries = isRo ? filterReadOnlyGitMenu(entries) : entries;
+		const hostFiltered = canTrashInHost() ? entries : filterBrowserTrashMenu(entries);
+		const finalEntries = isRo ? filterReadOnlyGitMenu(hostFiltered) : hostFiltered;
 		const action = await chooseFromMenu(`Actions for ${baseName(file.path)}`, finalEntries, at);
 		if (action === SHOW) await showChange(file, isStaged);
 		else await act(action, file, fileRepo?.root);
@@ -760,8 +799,28 @@ export function GitPanel() {
 		if (drafted) setMessageForRepo(repo.root, drafted);
 	};
 	const stageFolderFiles = async (files: readonly GitFile[]) => {
-		const stageable = files.filter((f) => f.unstaged !== "conflict" && !isOwnRepository(f));
-		if (stageable.length) await stage(stageable);
+		await stageAllFiles(files);
+	};
+	const folderMenu = async (
+		folder: Extract<GitTreeNode, { kind: "folder" }>,
+		isStaged: boolean,
+		isMerge: boolean,
+		repoRoot: string | undefined,
+		readOnly: boolean,
+		at: Point,
+	) => {
+		const discardable = folder.files.filter(isDiscardableFile);
+		const entries = folderRowMenuEntries({
+			staged: isStaged,
+			isMerge,
+			discardableCount: discardable.length,
+			readOnly,
+		});
+		if (!entries.length) return;
+		const action = await chooseFromMenu(`Actions for ${folder.relDir}`, entries, at);
+		if (action === STAGE) await stageFolderFiles(folder.files);
+		else if (action === UNSTAGE) await unstage(folder.files, repoRoot);
+		else if (action === DISCARD) await discardMany(folder.files, folder.relDir);
 	};
 	type CommitFileEntry = TicketGitCommit["files"][number];
 	const openCommitFileDiff = async (commitItem: TicketGitCommit, f: CommitFileEntry) => {
@@ -839,25 +898,51 @@ export function GitPanel() {
 	const moreMenuItems = (): MenuItem[] => {
 		const ro = repoReadOnly();
 		if (!currentStatus()) {
+			const canInit = canOfferGitInit({
+				multiRepo: multiRepo(),
+				gitFailure: gitFailure(),
+				repoError: currentRepo()?.error,
+			});
 			return [
-				{
-					label: "Initialize Repository",
-					disabled: ro,
-					why: ro ? "Read-only workspace folder" : undefined,
-					run: () => void initRepo(),
-				},
-				"separator",
+				...(canInit
+					? [
+							{
+								label: "Initialize Repository",
+								disabled: ro,
+								why: ro ? "Read-only workspace folder" : undefined,
+								run: () => void (multiRepo() && currentRepoRoot() ? initRepoFor(currentRepoRoot(), ro) : initRepo()),
+							},
+							"separator" as const,
+						]
+					: []),
+				...(multiRepo()
+					? [
+							{ label: "Show Line Commit & Ticket (Blame)", run: () => void runGitCmd("git-blame-line") },
+							"separator" as const,
+							{ label: "Show Repositories", checked: reposOpen(), run: toggleReposOpen },
+							{ label: "View as Tree", checked: treeView(), run: toggleViewMode },
+							{ label: "Show Graph", checked: graphOpen(), run: toggleGraphOpen },
+							"separator" as const,
+						]
+					: []),
 				{ label: "Refresh", run: () => void refreshGit() },
 			];
 		}
 		const prob = problem();
+		const activeRepo = multiRepo() ? currentRepo() : null;
 		return [
-			{ label: "Commit", keys: "Ctrl+Enter", disabled: Boolean(prob), why: prob || undefined, run: () => void make() },
+			{
+				label: "Commit",
+				keys: "Ctrl+Enter",
+				disabled: Boolean(prob),
+				why: prob || undefined,
+				run: () => void (activeRepo ? makeForRepo(activeRepo) : make()),
+			},
 			{
 				label: "Draft Commit Message",
 				disabled: ro || !staged().length,
 				why: ro ? "Read-only workspace folder" : staged().length ? undefined : "Stage files first to draft a commit message",
-				run: draftMessage,
+				run: () => (activeRepo ? draftMessageForRepo(activeRepo) : draftMessage()),
 			},
 			"separator",
 			{
@@ -873,7 +958,7 @@ export function GitPanel() {
 			{
 				label: "Discard All Changes…",
 				disabled: ro || !discardableChanges().length,
-				run: () => void discardMany(discardableChanges()),
+				run: () => void discardMany(ordinaryChanges()),
 			},
 			"separator",
 			{ label: "Switch Branch…", disabled: ro, why: ro ? "Read-only workspace folder" : undefined, run: () => void runGitSwitchBranch(currentRepoRoot() || undefined) },
@@ -896,6 +981,10 @@ export function GitPanel() {
 		const treeCtx = useContext(GitTreeDepthContext);
 		const repoCtx = useContext(GitRepoContext);
 		const rowRoot = () => repoCtx?.root() ?? (currentRepoRoot() || state.workspace?.root || "");
+		const rowRepoInfo = () =>
+			repoCtx
+				? { root: repoCtx.root(), repoTop: repoCtx.repoTop(), folderRoots: repoCtx.folderRoots() }
+				: currentRepo() ?? { root: rowRoot(), repoTop: null, folderRoots: undefined };
 		const rowRo = () => Boolean(repoCtx ? repoCtx.readOnly() : repoReadOnly());
 		const kind = () => (props.staged ? props.file.staged : props.file.unstaged)!;
 		const name = () => baseName(props.file.path);
@@ -913,8 +1002,8 @@ export function GitPanel() {
 				label={name()}
 				title={
 					own()
-						? `${relativeTo(rowRoot(), props.file.path)}: a folder with a git repository of its own. git here does not look inside it, and it is not discarded or moved to the trash from this list. The menu key has more.`
-						: `${relativeTo(rowRoot(), props.file.path)}: ${changeWord(kind())}${props.file.from ? `, was ${relativeTo(rowRoot(), props.file.from)}` : ""}. Enter shows the change; the menu key has more.`
+						? `${relOfIn(props.file.path, rowRepoInfo())}: a folder with a git repository of its own. git here does not look inside it, and it is not discarded or moved to the trash from this list. The menu key has more.`
+						: `${relOfIn(props.file.path, rowRepoInfo())}: ${changeWord(kind())}${props.file.from ? `, was ${relOfIn(props.file.from, rowRepoInfo())}` : ""}. Enter shows the change; the menu key has more.`
 				}
 				onActivate={() => void showChange(props.file, props.staged)}
 				onMenu={(at) => void menu(props.file, props.staged, at)}
@@ -926,13 +1015,16 @@ export function GitPanel() {
 					<Show when={own()}>
 						<span class="git-folder">{OWN_REPOSITORY}</span>
 					</Show>
-					<Show when={showDir() && folderIn(props.file.path, rowRoot())}>
-						<span class="git-folder">{folderIn(props.file.path, rowRoot())}</span>
+					<Show when={props.staged && isOwnRepository(props.file)}>
+						<span class="git-folder">{OWN_REPOSITORY}</span>
+					</Show>
+					<Show when={showDir() && folderIn(props.file.path, rowRepoInfo())}>
+						<span class="git-folder">{folderIn(props.file.path, rowRepoInfo())}</span>
 					</Show>
 				</span>
 				{/* Zero-width-cost hover overlay matching VS Code: Open File, Discard, Stage/Unstage. */}
 				<span class="git-acts" onClick={(e) => e.stopPropagation()}>
-					<Show when={!own() && kind() !== "deleted"}>
+					<Show when={!own() && !isOwnRepository(props.file) && kind() !== "deleted"}>
 						<button
 							type="button"
 							tabindex={-1}
@@ -944,7 +1036,7 @@ export function GitPanel() {
 						</button>
 					</Show>
 					<Show when={!props.staged && kind() !== "conflict" && !own()}>
-						<Show when={!rowRo() && !isPathReadOnly(props.file.path)}>
+						<Show when={!rowRo() && !isPathReadOnly(props.file.path) && (kind() !== "untracked" || canTrashInHost())}>
 							<button type="button" tabindex={-1} title={kind() === "untracked" ? "Move to trash…" : "Discard changes…"} aria-label={`${kind() === "untracked" ? "Move to trash" : "Discard the changes to"} ${name()}`} onClick={() => void discard(props.file)}>
 								<Icon name="discard" />
 							</button>
@@ -977,7 +1069,7 @@ export function GitPanel() {
 			>
 				{(folderNode) => {
 					const open = () => !isCollapsed(folderNode().key);
-					const folderDiscardable = () => folderNode().files.filter((f) => f.unstaged && f.unstaged !== "conflict" && !isOwnRepository(f));
+					const folderDiscardable = () => folderNode().files.filter(isDiscardableFile);
 					return (
 						<>
 							<Row
@@ -991,6 +1083,7 @@ export function GitPanel() {
 								title={`${folderNode().relDir} (${folderNode().count} ${folderNode().count === 1 ? "change" : "changes"})`}
 								onActivate={() => toggleCollapsed(folderNode().key)}
 								onToggle={() => toggleCollapsed(folderNode().key)}
+								onMenu={(at) => void folderMenu(folderNode(), props.staged, Boolean(props.isMerge), nodeRoot(), nodeRo(), at)}
 							>
 								<IndentGuides depth={props.depth} />
 								<Icon name={open() ? "chevron-down" : "chevron-right"} class="twisty" />
@@ -1003,7 +1096,7 @@ export function GitPanel() {
 											tabindex={-1}
 											title={`Discard Changes in ${folderNode().relDir}…`}
 											aria-label={`Discard changes in ${folderNode().relDir}`}
-											onClick={() => void discardMany(folderDiscardable(), folderNode().relDir)}
+											onClick={() => void discardMany(folderNode().files, folderNode().relDir)}
 										>
 											<Icon name="discard" />
 										</button>
@@ -1064,6 +1157,243 @@ export function GitPanel() {
 			</div>
 		);
 	};
+	const BranchMismatchBanner = () => (
+		<Show when={branchMismatch()}>
+			{(mismatch) => (
+				<div class="git-branch-mismatch" role="status" aria-label="Branch and active ticket mismatch">
+					<div class="git-branch-mismatch-msg">
+						<Icon name="warning" />
+						<span>
+							Branch is <strong>{mismatch().branchTicket}</strong>, active ticket is <strong>{mismatch().activeTicket}</strong>.
+						</span>
+					</div>
+					<Show when={!primaryReadOnly()}>
+						<div class="git-branch-mismatch-acts">
+							<button
+								type="button"
+								class="link"
+								onClick={() => void runGitSwitchBranch(primaryRepo()?.root || state.workspace?.root || undefined)}
+							>
+								Switch branch…
+							</button>
+							<button
+								type="button"
+								class="link"
+								onClick={() => void runGitStash(primaryRepo()?.root || state.workspace?.root || undefined)}
+							>
+								Stash…
+							</button>
+						</div>
+					</Show>
+				</div>
+			)}
+		</Show>
+	);
+	const DocDriftAdvisory = () => (
+		<Show when={docDrift().total > 0}>
+			<div class="git-drift" role="region" aria-label="Documentation drift advisory">
+				<button
+					type="button"
+					class="git-drift-toggle"
+					aria-expanded={driftOpen() ? "true" : "false"}
+					title="Non-blocking pre-commit checklist: governing docs, open ticket tasks/questions, plan specs, staged Markdown issues, registries, citations, and catalogs"
+					onClick={() => setDriftOpen((v) => !v)}
+				>
+					<Icon name={driftOpen() ? "chevron-down" : "chevron-right"} class="twisty" />
+					<Icon name="note" class="git-drift-icon" />
+					<span class="git-drift-title">
+						Doc readiness · {docDrift().total} {docDrift().total === 1 ? "note" : "notes"}
+					</span>
+				</button>
+				<Show when={driftOpen()}>
+					<div class="git-drift-body">
+						<Show when={docDrift().governing.length > 0}>
+							<p class="git-drift-sub">Untouched governing docs</p>
+							<ul class="git-drift-list">
+								<For each={docDrift().governing.slice(0, 8)}>
+									{(item) => (
+										<li>
+											<span class="git-drift-label" title={`${relativeTo(state.workspace?.root, item.file.path)} (${item.reason})`}>
+												{item.file.ticket ? `${item.file.ticket}: ` : ""}
+												{item.file.title || item.file.name}
+												<span class="meta"> · {item.reason}</span>
+											</span>
+											<span class="git-drift-acts">
+												<button type="button" class="link" onClick={() => void openFile(item.file.path, { keep: true })}>
+													Open
+												</button>
+												<Show when={!primaryReadOnly() && item.unstaged}>
+													{(gf) => (
+														<button type="button" class="link" title="Stage this modified doc for the commit" onClick={() => void stage([gf()])}>
+															Stage
+														</button>
+													)}
+												</Show>
+											</span>
+										</li>
+									)}
+								</For>
+							</ul>
+						</Show>
+						<Show when={docDrift().stalePlanSpecs.length > 0}>
+							<p class="git-drift-sub">Staged plans with stale or unstaged plan docs</p>
+							<ul class="git-drift-list">
+								<For each={docDrift().stalePlanSpecs.slice(0, 6)}>
+									{(item) => (
+										<li>
+											<span class="git-drift-label" title={`${relativeTo(state.workspace?.root, item.specPath)} (${item.reason})`}>
+												{baseName(item.specPath)} <span class="meta">· {item.reason}</span>
+											</span>
+											<span class="git-drift-acts">
+												<button type="button" class="link" onClick={() => void openFile(item.specPath, { keep: true })}>
+													Open
+												</button>
+												<Show when={!primaryReadOnly() && item.unstaged}>
+													{(gf) => (
+														<button type="button" class="link" title="Stage companion plan doc alongside plan" onClick={() => void stage([gf()])}>
+															Stage
+														</button>
+													)}
+												</Show>
+											</span>
+										</li>
+									)}
+								</For>
+							</ul>
+						</Show>
+						<Show when={docDrift().mdIssues.length > 0}>
+							<p class="git-drift-sub">Issues in staged Markdown ({docDrift().mdIssues.length})</p>
+							<ul class="git-drift-list">
+								<For each={docDrift().mdIssues.slice(0, 6)}>
+									{(iss) => (
+										<li>
+											<span class="git-drift-label" title={`${iss.label}: ${iss.detail}`}>
+												{iss.label} <span class="meta">· {iss.detail}</span>
+											</span>
+											<span class="git-drift-acts">
+												<button type="button" class="link" onClick={() => void openFile(iss.path, { reveal: { line: iss.line }, keep: true })}>
+													Open
+												</button>
+											</span>
+										</li>
+									)}
+								</For>
+								<Show when={docDrift().mdIssues.length > 6}>
+									<li class="meta">… and {docDrift().mdIssues.length - 6} more</li>
+								</Show>
+							</ul>
+						</Show>
+						<Show when={docDrift().openTasks.length > 0}>
+							<p class="git-drift-sub">Open ticket tasks ({docDrift().openTasks.length})</p>
+							<ul class="git-drift-list">
+								<For each={docDrift().openTasks.slice(0, 6)}>
+									{(t) => (
+										<li>
+											<span class="git-drift-label" title={`${t.name}:${t.line} — ${t.text}`}>
+												{t.ticket ? `${t.ticket}: ` : ""}{t.text}
+											</span>
+											<span class="git-drift-acts">
+												<button type="button" class="link" onClick={() => void openFile(t.path, { reveal: { line: t.line }, keep: true })}>
+													Open
+												</button>
+											</span>
+										</li>
+									)}
+								</For>
+								<Show when={docDrift().openTasks.length > 6}>
+									<li class="meta">… and {docDrift().openTasks.length - 6} more</li>
+								</Show>
+							</ul>
+						</Show>
+						<Show when={docDrift().openQuestions.length > 0}>
+							<p class="git-drift-sub">Open ticket questions ({docDrift().openQuestions.length})</p>
+							<ul class="git-drift-list">
+								<For each={docDrift().openQuestions.slice(0, 6)}>
+									{(q) => (
+										<li>
+											<span class="git-drift-label" title={relativeTo(state.workspace?.root, q.path)}>
+												{q.title || q.name}
+											</span>
+											<span class="git-drift-acts">
+												<button type="button" class="link" onClick={() => void openFile(q.path, { keep: true })}>
+													Open
+												</button>
+											</span>
+										</li>
+									)}
+								</For>
+							</ul>
+						</Show>
+						<Show when={docDrift().unregisteredAdded.length > 0}>
+							<p class="git-drift-sub">New scripts/SQL missing from registries</p>
+							<ul class="git-drift-list">
+								<For each={docDrift().unregisteredAdded.slice(0, 6)}>
+									{(u) => (
+										<li>
+											<span class="git-drift-label" title={`${u.rel} is not yet listed in ${u.missingIn}`}>
+												{baseName(u.path)} <span class="meta">· missing in {u.missingIn}</span>
+											</span>
+											<span class="git-drift-acts">
+												<button type="button" class="link" onClick={() => void openFile(u.targetReg.path, { keep: true })}>
+													Open
+												</button>
+											</span>
+										</li>
+									)}
+								</For>
+								<Show when={docDrift().hasFilesReg && !primaryReadOnly()}>
+									<li>
+										<span class="meta">Refresh files.csv manifest to include newly added files</span>
+										<span class="git-drift-acts">
+											<button type="button" class="link" onClick={() => void updateManifest()}>
+												Update manifest
+											</button>
+										</span>
+									</li>
+								</Show>
+							</ul>
+						</Show>
+						<Show when={docDrift().citations.length > 0}>
+							<p class="git-drift-sub">Drifted #L citations into staged files</p>
+							<ul class="git-drift-list">
+								<For each={docDrift().citations.slice(0, 6)}>
+									{(ci) => (
+										<li>
+											<span class="git-drift-label" title={ci.text}>
+												{baseName(ci.docPath)}:{ci.docLine} <span class="meta">({ci.kind})</span>
+											</span>
+											<span class="git-drift-acts">
+												<button type="button" class="link" onClick={() => void openFile(ci.docPath, { reveal: { line: ci.docLine }, keep: true })}>
+													Open
+												</button>
+											</span>
+										</li>
+									)}
+								</For>
+							</ul>
+						</Show>
+						<Show when={docDrift().staleCatalogCount > 0 && !primaryReadOnly()}>
+							<div class="git-drift-catalog">
+								<span>
+									{docDrift().staleCatalogCount === 1
+										? "1 INDEX.md catalog out of sync"
+										: `${docDrift().staleCatalogCount} INDEX.md catalogs out of sync`}
+								</span>
+								<button
+									type="button"
+									class="link"
+									title="Manually reconcile out-of-date INDEX.md catalogs (ADR 0031)"
+									onClick={() => void updateCatalogs()}
+								>
+									Update catalogs
+								</button>
+							</div>
+						</Show>
+					</div>
+				</Show>
+			</div>
+		</Show>
+	);
 	const RepoChangesSection = (props: { repo: WorkspaceGitRepo }) => {
 		const repoKey = () => canonical(props.repo.root);
 		const foldKey = () => `repo:${repoKey()}`;
@@ -1075,7 +1405,7 @@ export function GitPanel() {
 		const rChanges = () => (st() ? unstagedOf(st()!) : []);
 		const rConflicts = createMemo(() => rChanges().filter((f) => f.unstaged === "conflict"));
 		const rOrdinary = createMemo(() => rChanges().filter((f) => f.unstaged !== "conflict"));
-		const rDiscardable = createMemo(() => rOrdinary().filter((f) => !isOwnRepository(f)));
+		const rDiscardable = createMemo(() => rOrdinary().filter(isDiscardableFile));
 		const rAbove = () => st()?.stagedOutside ?? 0;
 		const rStagedTotal = () => rStaged().length + rAbove();
 		const totalCount = () => st()?.files.length ?? 0;
@@ -1097,7 +1427,7 @@ export function GitPanel() {
 				? buildGitFileTree(
 						rStaged()
 							.slice(0, ROWS_SHOWN)
-							.map((file) => ({ file, relPath: relOfIn(file.path, props.repo.root) })),
+							.map((file) => ({ file, relPath: relOfIn(file.path, props.repo) })),
 						`${foldKey()}:staged`,
 					)
 				: [],
@@ -1107,7 +1437,7 @@ export function GitPanel() {
 				? buildGitFileTree(
 						rOrdinary()
 							.slice(0, ROWS_SHOWN)
-							.map((file) => ({ file, relPath: relOfIn(file.path, props.repo.root) })),
+							.map((file) => ({ file, relPath: relOfIn(file.path, props.repo) })),
 						`${foldKey()}:changes`,
 					)
 				: [],
@@ -1117,7 +1447,7 @@ export function GitPanel() {
 				? buildGitFileTree(
 						rConflicts()
 							.slice(0, ROWS_SHOWN)
-							.map((file) => ({ file, relPath: relOfIn(file.path, props.repo.root) })),
+							.map((file) => ({ file, relPath: relOfIn(file.path, props.repo) })),
 						`${foldKey()}:merge`,
 					)
 				: [],
@@ -1187,9 +1517,21 @@ export function GitPanel() {
 					</div>
 				</div>
 				<Show when={open()}>
-					<GitRepoContext value={{ root: () => props.repo.root, readOnly: isRo }}>
+					<GitRepoContext
+						value={{
+							root: () => props.repo.root,
+							repoTop: () => props.repo.repoTop ?? null,
+							folderRoots: () => props.repo.folderRoots,
+							readOnly: isRo,
+						}}
+					>
 						<div class="git-repo-section-body">
-							<Show when={st() === null}>
+							<Show when={props.repo.error}>
+								<p class="hint warn" role="alert">
+									git could not be asked: {props.repo.error}
+								</p>
+							</Show>
+							<Show when={!props.repo.error && st() === null}>
 								<div class="git-empty-repo compact">
 									<p class="hint">{props.repo.name} doesn't have a Git repository.</p>
 									<button
@@ -1211,6 +1553,10 @@ export function GitPanel() {
 										<Icon name="lock" />
 										<span>Read-only folder — diffs, log, and blame remain viewable; staging, discarding, and commits are disabled.</span>
 									</div>
+								</Show>
+								<Show when={isPrim()}>
+									<BranchMismatchBanner />
+									<DocDriftAdvisory />
 								</Show>
 								<Show when={!isRo()}>
 									<form class="git-commit" onSubmit={(e) => (e.preventDefault(), void makeForRepo(props.repo))}>
@@ -1337,7 +1683,7 @@ export function GitPanel() {
 																	label={`Discard all changes in ${props.repo.name}`}
 																	title="Discard All Changes…"
 																	icon="discard"
-																	onClick={() => void discardMany(rDiscardable(), props.repo.name)}
+																	onClick={() => void discardMany(rOrdinary(), props.repo.name)}
 																/>
 															</Show>
 															<IconButton
@@ -1458,7 +1804,7 @@ export function GitPanel() {
 												</span>
 											</Show>
 											<span class="git-repo-branch">
-												{repo.status ? branchLabel(repo.status) : "no git"}
+												{repo.status ? branchLabel(repo.status) : repo.error ? "git error" : "no git"}
 											</span>
 											<Show when={count() > 0}>
 												<span class="git-count-pill">{count()}</span>
@@ -1498,7 +1844,7 @@ export function GitPanel() {
 					</For>
 				</div>
 			</Show>
-			<Show when={!multiRepo() && currentStatus() === null}>
+			<Show when={!multiRepo() && currentStatus() === null && !gitFailure()}>
 				<div class="git-empty-repo">
 					<p class="hint">
 						The folder currently open doesn't have a Git repository. Initialize a local repository to track changes, stage files, and commit directly from SSL Studio.
@@ -1544,229 +1890,8 @@ export function GitPanel() {
 						<IconButton label="Line blame" title="Show Git commit & ticket for the current line" icon="eye" onClick={() => void runGitCmd("git-blame-line")} />
 					</div>
 				</div>
-				<Show when={branchMismatch()}>
-					{(mismatch) => (
-						<div class="git-branch-mismatch" role="status" aria-label="Branch and active ticket mismatch">
-							<div class="git-branch-mismatch-msg">
-								<Icon name="warning" />
-								<span>
-									Branch is <strong>{mismatch().branchTicket}</strong>, active ticket is <strong>{mismatch().activeTicket}</strong>.
-								</span>
-							</div>
-							<div class="git-branch-mismatch-acts">
-								<button type="button" class="link" onClick={() => void runGitCmd("git-switch-branch")}>
-									Switch branch…
-								</button>
-								<button type="button" class="link" onClick={() => void runGitCmd("git-stash")}>
-									Stash…
-								</button>
-							</div>
-						</div>
-					)}
-				</Show>
-				<Show when={docDrift().total > 0}>
-					<div class="git-drift" role="region" aria-label="Documentation drift advisory">
-						<button
-							type="button"
-							class="git-drift-toggle"
-							aria-expanded={driftOpen() ? "true" : "false"}
-							title="Non-blocking pre-commit checklist: governing docs, open ticket tasks/questions, plan specs, staged Markdown issues, registries, citations, and catalogs"
-							onClick={() => setDriftOpen((v) => !v)}
-						>
-							<Icon name={driftOpen() ? "chevron-down" : "chevron-right"} class="twisty" />
-							<Icon name="note" class="git-drift-icon" />
-							<span class="git-drift-title">
-								Doc readiness · {docDrift().total} {docDrift().total === 1 ? "note" : "notes"}
-							</span>
-						</button>
-						<Show when={driftOpen()}>
-							<div class="git-drift-body">
-								<Show when={docDrift().governing.length > 0}>
-									<p class="git-drift-sub">Untouched governing docs</p>
-									<ul class="git-drift-list">
-										<For each={docDrift().governing.slice(0, 8)}>
-											{(item) => (
-												<li>
-													<span class="git-drift-label" title={`${relativeTo(state.workspace?.root, item.file.path)} (${item.reason})`}>
-														{item.file.ticket ? `${item.file.ticket}: ` : ""}
-														{item.file.title || item.file.name}
-														<span class="meta"> · {item.reason}</span>
-													</span>
-													<span class="git-drift-acts">
-														<button type="button" class="link" onClick={() => void openFile(item.file.path, { keep: true })}>
-															Open
-														</button>
-														<Show when={!repoReadOnly() && item.unstaged}>
-															{(gf) => (
-																<button type="button" class="link" title="Stage this modified doc for the commit" onClick={() => void stage([gf()])}>
-																	Stage
-																</button>
-															)}
-														</Show>
-													</span>
-												</li>
-											)}
-										</For>
-									</ul>
-								</Show>
-								<Show when={docDrift().stalePlanSpecs.length > 0}>
-									<p class="git-drift-sub">Staged plans with stale or unstaged plan docs</p>
-									<ul class="git-drift-list">
-										<For each={docDrift().stalePlanSpecs.slice(0, 6)}>
-											{(item) => (
-												<li>
-													<span class="git-drift-label" title={`${relativeTo(state.workspace?.root, item.specPath)} (${item.reason})`}>
-														{baseName(item.specPath)} <span class="meta">· {item.reason}</span>
-													</span>
-													<span class="git-drift-acts">
-														<button type="button" class="link" onClick={() => void openFile(item.specPath, { keep: true })}>
-															Open
-														</button>
-														<Show when={!repoReadOnly() && item.unstaged}>
-															{(gf) => (
-																<button type="button" class="link" title="Stage companion plan doc alongside plan" onClick={() => void stage([gf()])}>
-																	Stage
-																</button>
-															)}
-														</Show>
-													</span>
-												</li>
-											)}
-										</For>
-									</ul>
-								</Show>
-								<Show when={docDrift().mdIssues.length > 0}>
-									<p class="git-drift-sub">Issues in staged Markdown ({docDrift().mdIssues.length})</p>
-									<ul class="git-drift-list">
-										<For each={docDrift().mdIssues.slice(0, 6)}>
-											{(iss) => (
-												<li>
-													<span class="git-drift-label" title={`${iss.label}: ${iss.detail}`}>
-														{iss.label} <span class="meta">· {iss.detail}</span>
-													</span>
-													<span class="git-drift-acts">
-														<button type="button" class="link" onClick={() => void openFile(iss.path, { reveal: { line: iss.line }, keep: true })}>
-															Open
-														</button>
-													</span>
-												</li>
-											)}
-										</For>
-										<Show when={docDrift().mdIssues.length > 6}>
-											<li class="meta">… and {docDrift().mdIssues.length - 6} more</li>
-										</Show>
-									</ul>
-								</Show>
-								<Show when={docDrift().openTasks.length > 0}>
-									<p class="git-drift-sub">Open ticket tasks ({docDrift().openTasks.length})</p>
-									<ul class="git-drift-list">
-										<For each={docDrift().openTasks.slice(0, 6)}>
-											{(t) => (
-												<li>
-													<span class="git-drift-label" title={`${t.name}:${t.line} — ${t.text}`}>
-														{t.ticket ? `${t.ticket}: ` : ""}{t.text}
-													</span>
-													<span class="git-drift-acts">
-														<button type="button" class="link" onClick={() => void openFile(t.path, { reveal: { line: t.line }, keep: true })}>
-															Open
-														</button>
-													</span>
-												</li>
-											)}
-										</For>
-										<Show when={docDrift().openTasks.length > 6}>
-											<li class="meta">… and {docDrift().openTasks.length - 6} more</li>
-										</Show>
-									</ul>
-								</Show>
-								<Show when={docDrift().openQuestions.length > 0}>
-									<p class="git-drift-sub">Open ticket questions ({docDrift().openQuestions.length})</p>
-									<ul class="git-drift-list">
-										<For each={docDrift().openQuestions.slice(0, 6)}>
-											{(q) => (
-												<li>
-													<span class="git-drift-label" title={relativeTo(state.workspace?.root, q.path)}>
-														{q.title || q.name}
-													</span>
-													<span class="git-drift-acts">
-														<button type="button" class="link" onClick={() => void openFile(q.path, { keep: true })}>
-															Open
-														</button>
-													</span>
-												</li>
-											)}
-										</For>
-									</ul>
-								</Show>
-								<Show when={docDrift().unregisteredAdded.length > 0}>
-									<p class="git-drift-sub">New scripts/SQL missing from registries</p>
-									<ul class="git-drift-list">
-										<For each={docDrift().unregisteredAdded.slice(0, 6)}>
-											{(u) => (
-												<li>
-													<span class="git-drift-label" title={`${u.rel} is not yet listed in ${u.missingIn}`}>
-														{baseName(u.path)} <span class="meta">· missing in {u.missingIn}</span>
-													</span>
-													<span class="git-drift-acts">
-														<button type="button" class="link" onClick={() => void openFile(u.targetReg.path, { keep: true })}>
-															Open
-														</button>
-													</span>
-												</li>
-											)}
-										</For>
-										<Show when={docDrift().hasFilesReg && !isPrimaryReadOnly()}>
-											<li>
-												<span class="meta">Refresh files.csv manifest to include newly added files</span>
-												<span class="git-drift-acts">
-													<button type="button" class="link" onClick={() => void updateManifest()}>
-														Update manifest
-													</button>
-												</span>
-											</li>
-										</Show>
-									</ul>
-								</Show>
-								<Show when={docDrift().citations.length > 0}>
-									<p class="git-drift-sub">Drifted #L citations into staged files</p>
-									<ul class="git-drift-list">
-										<For each={docDrift().citations.slice(0, 6)}>
-											{(ci) => (
-												<li>
-													<span class="git-drift-label" title={ci.text}>
-														{baseName(ci.docPath)}:{ci.docLine} <span class="meta">({ci.kind})</span>
-													</span>
-													<span class="git-drift-acts">
-														<button type="button" class="link" onClick={() => void openFile(ci.docPath, { reveal: { line: ci.docLine }, keep: true })}>
-															Open
-														</button>
-													</span>
-												</li>
-											)}
-										</For>
-									</ul>
-								</Show>
-								<Show when={docDrift().staleCatalogCount > 0 && !isPrimaryReadOnly()}>
-									<div class="git-drift-catalog">
-										<span>
-											{docDrift().staleCatalogCount === 1
-												? "1 INDEX.md catalog out of sync"
-												: `${docDrift().staleCatalogCount} INDEX.md catalogs out of sync`}
-										</span>
-										<button
-											type="button"
-											class="link"
-											title="Manually reconcile out-of-date INDEX.md catalogs (ADR 0031)"
-											onClick={() => void updateCatalogs()}
-										>
-											Update catalogs
-										</button>
-									</div>
-								</Show>
-							</div>
-						</Show>
-					</div>
-				</Show>
+				<BranchMismatchBanner />
+				<DocDriftAdvisory />
 				<Show when={!repoReadOnly()}>
 					<form class="git-commit" onSubmit={(e) => (e.preventDefault(), void make())}>
 						<Show when={visibleTicketChips().length > 0}>
@@ -1889,7 +2014,7 @@ export function GitPanel() {
 														label="Discard all changes"
 														title="Discard All Changes…"
 														icon="discard"
-														onClick={() => void discardMany(discardableChanges())}
+														onClick={() => void discardMany(ordinaryChanges())}
 													/>
 												</Show>
 												<IconButton label="Stage all" title="Stage All Changes" icon="add" onClick={() => void stageAll()} />
@@ -1958,9 +2083,9 @@ export function GitPanel() {
 													<button
 														type="button"
 														class="git-graph-row"
-														aria-expanded={expanded() ? "true" : "false"}
+														aria-expanded={c.files.length > 0 ? (expanded() ? "true" : "false") : undefined}
 														title={`${c.shortSha} · ${c.author} · ${new Date(c.time).toLocaleString()}\n${c.subject}${c.files.length ? `\n${c.files.length} changed ${c.files.length === 1 ? "file" : "files"} (click to inspect)` : ""}`}
-														onClick={() => setExpandedCommit(expanded() ? null : c.sha)}
+														onClick={() => c.files.length > 0 && setExpandedCommit(expanded() ? null : c.sha)}
 													>
 														<span class="git-graph-rail" aria-hidden="true">
 															<span class={["git-graph-line top", { hide: idx() === 0 }]} />
@@ -2010,6 +2135,13 @@ export function GitPanel() {
 																						f,
 																						e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : { x: box.left + 16, y: box.bottom },
 																					);
+																				}}
+																				onKeyDown={(e) => {
+																					if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+																						e.preventDefault();
+																						const box = e.currentTarget.getBoundingClientRect();
+																						void commitFileMenu(c, f, { x: box.left + 16, y: box.bottom });
+																					}
 																				}}
 																			>
 																				<span class={`git-letter ${stClass}`}>{f.status[0] ?? "M"}</span>

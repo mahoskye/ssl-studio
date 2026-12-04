@@ -40,7 +40,10 @@ export function installFormatterIndent(editor: monaco.editor.IStandaloneCodeEdit
 		if (now === null || now === was) return;
 		const cursors = editor.getSelections() ?? [];
 		const shift = (lineNumber: number, column: number) => (lineNumber === line ? columnAfterIndent(column, was, now) : column);
-		const moved = cursors.map((s) => new monaco.Selection(s.selectionStartLineNumber, shift(s.selectionStartLineNumber, s.selectionStartColumn), s.positionLineNumber, shift(s.positionLineNumber, s.positionColumn)));
+		const moved = cursors.map((s) => {
+			const Ctor = monaco.Selection ?? (s.constructor as typeof monaco.Selection);
+			return new Ctor(s.selectionStartLineNumber, shift(s.selectionStartLineNumber, s.selectionStartColumn), s.positionLineNumber, shift(s.positionLineNumber, s.positionColumn));
+		});
 		applying = true;
 		try {
 			editor.executeEdits("indent", [{ range: new monaco.Range(line, 1, line, was.length + 1), text: now }], () => moved);
@@ -53,7 +56,7 @@ export function installFormatterIndent(editor: monaco.editor.IStandaloneCodeEdit
 		if (applying || event.isUndoing || event.isRedoing || event.isFlush) return;
 		const model = editor.getModel();
 		if (!model || model.getLanguageId() !== "ssl" || !editor.hasTextFocus()) return;
-		if (!state.settings.indentOnType || state.lsp.state !== "running") return;
+		if (!state.settings.indentOnType || state.lsp.state !== "running" || !session.answering) return;
 		const typed = typedForIndent(event.changes);
 		if (!typed) return;
 		const mine = ++asked;

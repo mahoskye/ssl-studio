@@ -49,7 +49,7 @@ export function createAsyncQuery<S, T>(
 		const count = bump();
 		if (key === false || key === null || key === undefined) return false;
 		const last = begun();
-		return !last || last[0] !== key || last[1] !== count;
+		return !last || !Object.is(last[0], key) || last[1] !== count;
 	});
 
 	if (maybeFetcher && src) {
@@ -58,6 +58,7 @@ export function createAsyncQuery<S, T>(
 			([key, count]) => {
 				const runId = ++seq;
 				if (key === false || key === null || key === undefined) {
+					setBegun(undefined);
 					setLoading(false);
 					setError(undefined);
 					setValue(undefined);
@@ -156,6 +157,8 @@ export function createAsyncQuery<S, T>(
 			},
 			mutate: (v) => {
 				++seq;
+				const currentKey = src ? untrack(src) : true;
+				setBegun(currentKey === false || currentKey === null || currentKey === undefined ? undefined : ([currentKey, untrack(bump)] as const));
 				setLoading(false);
 				setError(undefined);
 				setValue(() => v);

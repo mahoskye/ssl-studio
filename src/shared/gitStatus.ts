@@ -61,14 +61,33 @@ export function parseStatus(text: string): GitStatus {
 		} else if (entry.startsWith("1 ")) {
 			// 1 XY sub mH mI mW hH hI path: the path is the rest, spaces and all.
 			const parts = entry.split(" ");
-			status.files.push({ path: parts.slice(8).join(" "), staged: change(parts[1]![0]!), unstaged: change(parts[1]![1]!) });
+			const submodule = parts[2]?.startsWith("S");
+			status.files.push({
+				path: parts.slice(8).join(" "),
+				staged: change(parts[1]![0]!),
+				unstaged: change(parts[1]![1]!),
+				...(submodule ? { repository: true as const } : {}),
+			});
 		} else if (entry.startsWith("2 ")) {
 			// 2 XY sub mH mI mW hH hI Xscore path, and the name it had as the entry after.
 			const parts = entry.split(" ");
-			status.files.push({ path: parts.slice(9).join(" "), staged: change(parts[1]![0]!), unstaged: change(parts[1]![1]!), from: entries[++at] });
+			const submodule = parts[2]?.startsWith("S");
+			status.files.push({
+				path: parts.slice(9).join(" "),
+				staged: change(parts[1]![0]!),
+				unstaged: change(parts[1]![1]!),
+				from: entries[++at],
+				...(submodule ? { repository: true as const } : {}),
+			});
 		} else if (entry.startsWith("u ")) {
 			const parts = entry.split(" ");
-			status.files.push({ path: parts.slice(10).join(" "), staged: null, unstaged: "conflict" });
+			const submodule = parts[2]?.startsWith("S");
+			status.files.push({
+				path: parts.slice(10).join(" "),
+				staged: null,
+				unstaged: "conflict",
+				...(submodule ? { repository: true as const } : {}),
+			});
 		} else if (entry.startsWith("? ")) status.files.push({ path: entry.slice(2), staged: null, unstaged: "untracked" });
 	}
 	if (status.detached) status.branch = oid.slice(0, 7);
@@ -118,21 +137,22 @@ export const GIT_ACTIONS = {
  * file in conflict is not let go from here; a file git does not follow has nothing to go back to, so it goes to
  * the trash.
  */
-export function rowActions(file: GitFile, staged: boolean): string[] {
+export function rowActions(file: GitFile, staged: boolean, canTrash = true): string[] {
 	const kind = staged ? file.staged : file.unstaged;
-	const letGo = staged || kind === "conflict" ? [] : [kind === "untracked" ? GIT_ACTIONS.trash : GIT_ACTIONS.discard];
+	const letGo = staged || kind === "conflict" ? [] : kind === "untracked" ? (canTrash ? [GIT_ACTIONS.trash] : []) : [GIT_ACTIONS.discard];
 	return [GIT_ACTIONS.show, ...(kind === "deleted" ? [] : [GIT_ACTIONS.open]), staged ? GIT_ACTIONS.unstage : GIT_ACTIONS.stage, ...letGo];
 }
 
 /** Sectioned context-menu entries for a Git row: inspect, index, path/reveal, and isolated destructive discard. */
-export function rowMenuEntries(file: GitFile, staged: boolean, inWorkspace = true): RowMenuEntry[] {
+export function rowMenuEntries(file: GitFile, staged: boolean, inWorkspace = true, canTrash = true): RowMenuEntry[] {
 	const kind = staged ? file.staged : file.unstaged;
 	const deleted = kind === "deleted";
-	const letGo = staged || kind === "conflict" ? null : kind === "untracked" ? GIT_ACTIONS.trash : GIT_ACTIONS.discard;
+	const ownRepo = file.repository === true;
+	const letGo = staged || kind === "conflict" || ownRepo ? null : kind === "untracked" ? (canTrash ? GIT_ACTIONS.trash : null) : GIT_ACTIONS.discard;
 	return [
-		GIT_ACTIONS.show,
-		...(deleted ? [] : [GIT_ACTIONS.open]),
-		"separator",
+		...(ownRepo ? [] : [GIT_ACTIONS.show]),
+		...(deleted || ownRepo ? [] : [GIT_ACTIONS.open]),
+		...(ownRepo ? [] : (["separator"] as RowMenuEntry[])),
 		staged ? GIT_ACTIONS.unstage : GIT_ACTIONS.stage,
 		"separator",
 		{
@@ -146,4 +166,10 @@ export function rowMenuEntries(file: GitFile, staged: boolean, inWorkspace = tru
 		...(deleted || !inWorkspace ? [] : [GIT_ACTIONS.showInExplorer]),
 		...(letGo ? (["separator", { label: letGo, value: letGo, danger: true }] as RowMenuEntry[]) : []),
 	];
+}
+
+/** Counts lines in a saved file matching `git blame`'s 1-based line indexing (ignoring one final trailing newline). */
+export function countDiskLines(text: string): number {
+	if (!text) return 0;
+	return text.replace(/\r?\n$/, "").split(/\r?\n/).length;
 }

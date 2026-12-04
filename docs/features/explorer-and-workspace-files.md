@@ -1,0 +1,257 @@
+# Feature: Explorer & Workspace Files
+
+- **Status:** `Active`
+- **Area:** `src/bun/{workspace,atomic,paths,serial,backend,system,index,web}.ts`, `src/shared/{paths,fileGlob,fileKind}.ts`, `src/view/panels/{Explorer,explorerMenu,explorerMoves}.*`, `src/view/{FileMark,fileIcon,FilterBox,state,commands,style.css}.*`
+- **Last Verified:** `2026-12-03`
+- **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0019](../adr/0019-a-file-is-written-back-in-what-it-was-written-in.md), [ADR 0021](../adr/0021-what-the-shell-does-to-files-it-does-without-loss.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0050](../adr/0050-a-filter-is-out-of-sight-until-it-is-asked-for.md), [ADR 0051](../adr/0051-each-kind-of-document-has-its-own-mark.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+
+---
+
+## 1. Purpose & Scope
+
+**Problem solved:** STARLIMS developers browse, organize, create, rename, move,
+copy, import, and delete project scripts, data sources, companion configs, and
+working documents inside one or more workspace folders. Explorer & Workspace
+Files provides the lazy-loaded VS Code-style file tree, Open Editors and
+Outline accordion sections, OS drag-and-drop import, lossless file operations
+that keep tabs/links/LSP/history in sync (ADR 0021), safety guards that prevent
+accidental loss or root destruction (ADR 0009), atomic serialized disk I/O with
+strict path and symlink confinement, recursive external-change watching, shared
+path/glob/binary primitives, file/document icons, and the quiet ADR 0050
+`FilterBox`.
+
+**Non-goals (explicitly out of scope):**
+- Owning multi-root folder membership (add/remove/reorder/Primary/alias),
+  `.ssl-workspace` persistence, or fail-closed Read-Only folder policy
+  (cross-linked to [Multi-Root Workspaces](multi-root-workspaces.md); this spec
+  covers how Explorer renders and respects them).
+- Owning character-encoding decoding/encoding (`src/bun/encoding.ts`), unsaved
+  hot-exit (`src/bun/unsaved.ts`), Monaco/CodeMirror editing, save-conflict
+  modals, or `FileView` rendering (cross-linked to
+  [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md)).
+- Owning `Rows`/`RowMenu`/`Menu` shell infrastructure, `QuickPick`, global
+  shortcut dispatch, or panel docking (cross-linked to
+  [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)).
+- Owning Workspace Search & Replace UI (`Search.tsx`), Git status computation
+  (`src/bun/git.ts`), Local History SQLite storage (`src/bun/history.ts`), or
+  project document indexing/refactoring (`src/view/projectDocs.ts`); only the
+  underlying `WorkspaceFiles` primitives and Explorer hooks are covered here.
+- Writing to the OS clipboard for file cut/copy/paste or syncing files across
+  separate workspaces via clipboard (ADR 0021).
+
+---
+
+## 2. Current Behavior
+
+Observable, testable requirements backed by ADRs `0009`, `0021`, `0050`, `0051`,
+`docs/VSCODE-AUDIT.md`, and confirmed user decisions (`Q1`–`Q7`).
+
+| ID | Behavior | Trigger | Expected outcome |
+| --- | --- | --- | --- |
+| `REQ-01` | Lazy directory tree | Mount / expand dir | Lists 1 dir at a time, dirs first (case-insensitive), skips `UNLISTED`, symlinks & tmp files. |
+| `REQ-02` | Open & preview file | Click / Enter / menu | Single-click/Space opens preview tab (or toggles dir); double-click/Enter keeps; open to side. |
+| `REQ-03` | Row badges & marks | Render tree row | Shows `FileMark`, script size badge (`limits.bytes`), dirty dot, Git letter & dir notes. |
+| `REQ-04` | Create file / dir | Menu / toolbar / cmd | `New file…` & `New folder…` expand nested dirs, respect scope, refuse taken/invalid names. |
+| `REQ-05` | Lossless rename | `F2` / menu / cmd | Renames (incl. `sub/x`, case-only); tabs, edits, expanded tree, clip, LSP, history & docs follow. |
+| `REQ-06` | Safe move to trash | `Del` / menu / cmd | Scans refs, confirms w/ danger button, closes clean tabs, keeps dirty open; desktop-only guard. |
+| `REQ-07` | Cut, copy & paste | `Ctrl+X/C/V` / menu | App-only clip; cut dims row + SR label; paste moves unprompted or copies as `… copy [N]`. |
+| `REQ-08` | Internal drag-drop | Drag row onto dir | Asks `"Move …?"`, moves via rename (retargets `clip`); blocks root, self, same-dir & RO drops. |
+| `REQ-09` | External OS drop | Drop OS files | Imports `<=20 MB`: `.docx`/`.html`->`.md`, images, UTF-16/UTF-8/Win-1252 text; blocks bins. |
+| `REQ-10` | Copy path & name | Submenu / palette | Copies whole path, project-relative path (native slashes), or name; notifies on clipboard error. |
+| `REQ-11` | Explorer sections | Click / drag sash | Collapsible `Open editors` (`aria-current`), `Workspace`, & `Outline` (`FilterBox`), collapse all. |
+| `REQ-12` | Subfolder scope bar | `browseFolder…` | Scopes tree to subfolder w/ `All files` back, rel path, open-ticket & folder search buttons. |
+| `REQ-13` | Reveal in Explorer | Tab menu / palette | Clears incompatible scope, expands ancestors, opens Explorer & polls up to `2s` to focus row. |
+| `REQ-14` | Tree state memory | Reload / switch ws | Remembers `tree:<wsKey>`, section folds & splitter heights; clean during selftest. |
+| `REQ-15` | Context menus | Right-click / key | Sectioned menu w/ `Copy path`, `Reveal`, danger trash (desktop), SQL/doc/safe-Agent items. |
+| `REQ-16` | Binary & img guard | Read / write / img | Detects images by ext & binaries by NUL sniff (`8000 B`); never reads/overwrites binaries as text. |
+| `REQ-17` | External file watch | Disk change outside | Coalesced `fs.watch` skips `UNLISTED`/tmp/own writes; reloads clean tabs, flags dirty conflicts. |
+| `REQ-18` | Live path hygiene | Create / move / del | `heldFromBefore` blocks reuse of paths w/ lingering tabs/unsaved edits; drops read-only caches. |
+| `REQ-19` | System open/reveal | Explorer / FileView | Confines path & spawns OS open/reveal w/o shell (`open -R`, `/select,"…"`, D-Bus/xdg) & cmd. |
+| `REQ-20` | Globs & path utils | Search / docs / UI | Shared `fileGlob` (commas, braces, `**`, escapes) & cross-platform `paths` (`plainFileError`). |
+| `REQ-21` | Quiet `FilterBox` | `Ctrl+F` / menu | Hidden until asked or non-empty; blur hides empty; Escape clears text then moves focus below. |
+| `REQ-22` | File & doc marks | Explorer / Docs/tab | `fileIcon`/`docIcon`/`FileMark` map compound exts (incl. SQL dialects) & doc kinds (`aria-hidden`). |
+
+**Behavioral details:**
+- For `REQ-01`, `WorkspaceFiles.list()` skips `UNLISTED` folders, `*.ssl-studio-tmp` temporary files, and symlinks (`!d.isDirectory() && !d.isFile()`, confirmed in Q5 to match `walk()` and avoid duplicate tree branches/cycles). `useListing()` uses Solid `reconcile(entries, "path")` so stable rows keep DOM focus and open child state across refreshes, loading newly opened folders immediately (`0ms`) while coalescing rapid `treeVersion` refreshes (`50ms`).
+- For `REQ-04`, Command Palette exposes separate `"New file…"` (`new-file` / `explorerNewFile()`) and `"New folder…"` (`new-folder` / `explorerNewFolder()`) commands matching Explorer's toolbar and context menu (Q1), both filtering `focused()` against active `scopedFolder()` just like `newInTarget()` (B7). Multi-segment creates (`a/b/c.ssl`) and renames (`sub/moved.ssl`) expand every newly created intermediate ancestor folder below the view root so the target row stays visible and receives focus (B9).
+- For `REQ-05` and `REQ-06`, Explorer delegates ticket files and ticket bundle folders with a ticket key to `renameTicket()` / `trashTicket()` so sibling folders and ticket references stay aligned. Non-ticket trash runs a pre-delete reference scan over Markdown path links (`backend.linksTo`), `[[wikilinks]]` (`backend.namesIn`), governing docs (`docsGoverningFile`), `.plan.json` `nodeDocs`, and ticket work groups, surfacing affected counts in the danger confirmation dialog (ADR 0009). In the browser host (`!inApp`), `Move to trash` is omitted from Explorer's context menu and `Delete` / palette trash exits immediately with a clear desktop-only notice before running the impact scan or opening the confirmation dialog (Q2).
+- For `REQ-07` and `REQ-08`, `copyName()` inserts `" copy"` (then `" copy 2"`, ...) before the first non-leading dot for files (preserving compound extensions like `.plan.json`, `.spec.md`, `.env`) and at the end for folders (`v1.2 notes copy`). Copying a file or folder containing unsaved open edits copies disk contents and notifies the user (ADR 0021). Both `rename()` and drag-drop `moveInto()` retarget `clip()` via trailing-separator-safe `retarget()` (B2, B6).
+- For `REQ-09`, external OS file drops (`importExternalFiles`) sanitize filenames via `sanitizeDropName()` (stripping control chars, illegal path chars, edge dots/spaces, and reserved `.ssl-studio-tmp` suffixes, B8), auto-deduplicate collisions via `copyName()` + `backend.sizes()` (up to 50 attempts), check `heldFromBefore()`, convert `.docx` via `backend.importDocxBytes()` and `.html`/`.htm` via `htmlToMarkdown()` to `.md` (Q4), write images via `backend.writeImage()`, decode text via `decodeDroppedText()` (UTF-16 BOM/unmarked -> fatal UTF-8 -> Windows-1252), and reject other binary files with `NOT_DROPPABLE`.
+- For `REQ-11`, `Explorer` has collapsible `Open editors` (lightweight list with `aria-current="true"` on the active row, dirty dots that swap to `×` on `:hover` and `:focus-visible`, close buttons, read-only locks, and `Save all` / `Close all` actions, Q7/B10), `Workspace` tree (`New file`, `New folder`, `Refresh`, `Collapse all` / `Expand top-level` with 2-stage multi-root collapse), and `Outline` (ADR 0050 `<FilterBox>`). Section and scope-bar action buttons use square icon-button sizing (`var(--target)` / `20px`, B4).
+- For `REQ-15` and `REQ-19`, Explorer context menus include `Reveal in File Manager` for files, folders, and root rows (including read-only ones), mirrored by Command Palette `"Reveal in File Manager"` (`reveal-in-file-manager`) and `File → File Actions` (Q3). `"Attach to Agent"` is shown only for non-binary files passing `isAllowedContextPath()` against their owning root (hiding `.env` and other dotfiles, Q6).
+- For `REQ-16` and `REQ-22`, `imageType()` recognizes `png`, `jpg`, `jpeg`, `gif`, `webp`, `bmp`, `ico`, and `avif` (SVG is text). `looksBinary()` treats NUL bytes within `SNIFF_BYTES` (`8000`) as binary while allowing UTF-16 with BOM (except UTF-32 BOMs, UTF-16 NUL code units `00 00`, or truncated odd-length UTF-16) and unmarked ASCII-heavy UTF-16 (`>=4` bytes, NULs on one side only, `>=40%` NULs). `WorkspaceFiles.write()` refuses image paths unconditionally and refuses binary bytes unless `asText === true` (ADR 0021). `fileIcon.ts` maps `.ddl`, `.pks`, `.pkb`, `.pls`, `.pgsql`, and `.mysql` to `"data"` alongside `.sql`/`.ds`/`.ds.txt`/`.csv`/`.tsv` (Q6).
+- For `REQ-17`, `WorkspaceFiles.watch()` guards callbacks against stale/disposed watcher handles (`this.watcher !== watcher`, B5), coalesces rapid same-path OS duplicates (`30ms` batch cleared on `close()`), skips `UNLISTED`/`*.ssl-studio-tmp` (except `.git` rename) and own writes (`1.5s`, covering `write`, `writeBytes`, `writeImage`, `create`, `rename`, and `copy`, B5), and delivers `fileChanged` to `fileChangedOnDisk()`, which coalesces `treeVersion` bumps across bursts (`60ms`, B11) while reconciling open tabs and LSP immediately.
+
+---
+
+## 3. Contracts, Settings & Knobs
+
+Feature-owned knobs (`KNOB-*`) and contracts (`CTR-*`). App-wide settings UI,
+multi-root folder management, encoding details, and shell chrome live in
+sibling specs linked below.
+
+| ID | Knob / Contract | Values / Default | Rules & bounds |
+| --- | --- | --- | --- |
+| `KNOB-01` | Open Editors state | `open` def, `120px` | `explorer.openEditors` + `.h` clamped `56..360` (`resizeOpenEditorsHeight`). |
+| `KNOB-02` | Workspace fold | `open` def, `closed` | `explorer.workspace` persisted; auto-opens on reveal, scope, or new file/dir. |
+| `KNOB-03` | Outline fold/size | `open` def, `210px` | `explorer.outline` + `.h` clamped `80..480`; ADR 0050 `FilterBox` via menu/`Ctrl+F`. |
+| `KNOB-04` | `tree:<wsKey>` | `[]` (JSON paths) | Persisted expanded dirs; sanitized by `openFolders`; disabled during selftest. |
+| `KNOB-05` | `limits.bytes` | `51200` (50 KB def) | Drives Explorer script size badge (`near` / `over`) via `houseStyle.level()`. |
+| `KNOB-06` | `attachmentsFolder` | `""` (`docs/attach`) | Destination folder for images extracted from `.docx` files dropped into Explorer. |
+| `KNOB-07` | Explorer shortcuts | `F2`, `Del`, `X/C/V` | `Ctrl+Shift+E`, `Shift+F10`/`ContextMenu`, arrows, `KeyX/C/V` layout fallback, `700ms` typeahead. |
+| `KNOB-08` | Caps & timeouts | Module constants | `20 MiB` read/img/drop; `8000 B` sniff; `20k` files; `10s` `quietMs`; `30ms` watch; `40` link. |
+| `KNOB-09` | `UNLISTED` & tmp | 6 dirs + suffix | `.git`, `node_modules`, `.ssl-studio`, `.hutch`, `dist`, `build`, `*.ssl-studio-tmp` hidden. |
+| `KNOB-10` | Drag MIME & effect | `DRAG_TYPE` pairs | `explorer-row` (`copyMove` -> `move` on dir); OS `"Files"` (`copy` on dir). |
+| `CTR-01` | Path confinement | `inside()` + real | Lexical + `resolveRealPath()` blocks escapes, dangling links, loops & siblings (`foldsCase`). |
+| `CTR-02` | Atomic disk write | Temp + `rename` | `.pid.<hex>.ssl-studio-tmp` (`O_EXCL`, `O_NOFOLLOW`), keeps mode, 6x Win retry, cleans temp. |
+| `CTR-03` | Symlink & hardlink | `landing` + `linked` | Writes follow internal symlinks; hard links (`nlink>1`) write in place serialized by `dev:ino`. |
+| `CTR-04` | Serial write locks | `Serial` + `held` | Per-`fileKey` FIFO (`writes`), waits for folder saves (`quietMs`), isolates failures per caller. |
+| `CTR-05` | Root protection | `holdsRoot` guard | Refuses rename, move, copy, cut, discard, or trash on any workspace root or ancestor (ADR 0009). |
+| `CTR-06` | No-overwrite ops | `lstat` + `wx`/cp | `create`/`rename`/`copy` verify `source`, refuse taken/dangling targets, never leave orphan dirs. |
+| `CTR-07` | Binary/image RPC | `imageType` + cap | `image`/`writeImage` validate ext & `20 MiB` pre-decode; `write` blocks imgs & bins (`!asText`). |
+| `CTR-08` | XDG app dirs | `resolveDirs()` | `XDG_*_HOME` win everywhere, else Win `APPDATA`/`LOCALAPPDATA` or POSIX `~/.config`/`.local`. |
+| `CTR-09` | Context path guard | `isAllowedContext…` | Rejects non-string, empty, NUL, abs/drive paths, `..`, and any dot-prefixed segment. |
+| `CTR-10` | Glob & ReDoS guard | `src/shared/fileGlob` | Collapses `***+` and `**/**`; `literalPattern`/`folderPattern` escape `,{}*?[ ` & edge spaces. |
+| `CTR-11` | Drop name hygiene | `sanitizeDropName` | Strips control, illegal chars (`\/:*?"<>`, pipe), edge dots/spaces & `.ssl-studio-tmp`; fallback. |
+| `CTR-12` | Backend file RPC | `BackendApi` + evt | `list`, `files`, `sizes`, `read`, `write`, `create`, `rename`, `copy`, `trash`, `image`, `writeImage`, reveal. |
+| `CTR-13` | Tree a11y & CSS | ARIA tree + AA | `role="tree"`/`treeitem`, `aria-current`, SR cut text, square icon buttons, 27-theme AA contrast. |
+| `CTR-14` | Public boundary | `AGENTS.md` | No work STARLIMS code, deployment hosts, staff names, opencode transcripts, or secrets in repo. |
+
+**Cross-cutting links:**
+- Multi-root folder management, `.ssl-workspace` persistence, `WorkspaceCollection`, and fail-closed Read-Only locks: [Multi-Root Workspaces](multi-root-workspaces.md)
+- Character encoding (`src/bun/encoding.ts`), unsaved hot-exit (`src/bun/unsaved.ts`), save conflict resolution, and `FileView`: [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md)
+- `Rows` roving-tabindex navigation, `RowMenu` / `Menu` clamping, `QuickPick`, and shell-wide `FilterBox` adoption: [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+- Shared IPC types (`Entry`, `FileText`, `BackendApi`): `src/shared/protocol.ts`
+- Storage layers, XDG directories, and SQLite local history write hooks: `.agents/skills/ssl-studio-storage/SKILL.md`
+- UI precedents, Solid 2.0.3 rules, Codicons, and 27-theme WCAG AA contrast: `.agents/skills/ssl-studio-ui-standards/SKILL.md`
+
+---
+
+## 4. States & Failure Modes
+
+Lifecycle states (`STATE-*`) and failure/recovery paths (`ERR-*`).
+
+| ID | State / Trigger | Expected | Recovery |
+| --- | --- | --- | --- |
+| `STATE-01` | Empty dir / root | Clear empty hint | Ready for first `New file`, `New folder`, paste, or OS file drop without reload. |
+| `STATE-02` | Loading / stale | `"Reading…"` hint | Stale async `backend.list` callbacks dropped on cleanup; bursts coalesce cleanly. |
+| `STATE-03` | Unreadable folder | `not readable` row | Inline error row with `Enter` or toolbar `Refresh` retry once permissions are fixed. |
+| `STATE-04` | Cut clip pending | Dimmed `.cut` row | Cleared on paste/trash/ws switch/root removal; kept if paste target exists; retargeted on move. |
+| `STATE-05` | Scoped subfolder | Scope back bar | Retargets on rename/move; clears on trash, root removal, `All files`, or outside reveal. |
+| `STATE-06` | Workspace switch | Clean tree reset | Prunes removed roots from `expanded`/`clip`/`seenMultiRoots`; recalls `tree:<wsKey>` once. |
+| `STATE-07` | External disk edit | Sync or conflict | Clean tab reloads in place; binary tab bumps `kindVersion`; dirty tab flags conflict. |
+| `STATE-08` | External delete | Keep open tab | Tells LSP `exists=false`, drops read-only non-tab caches; open tab stays so edits survive. |
+| `STATE-09` | Trash w/ dirty tab | Keep dirty tab | Closes clean tabs, notifies dirty tab stays open (`save to put back`); `heldFromBefore` guards path. |
+| `STATE-10` | Concurrent I/O | Serialized order | `Serial` + `heldAcrossPaths` + `linked` finish without mixed bytes, lost saves, or deadlock. |
+| `ERR-01` | Path escape / loop | Reject `outside` | Blocks `..`, sibling prefix, outside/dangling symlinks & loops (`>40`) before disk access. |
+| `ERR-02` | Invalid name | Inline toast err | Rejects empty, `.`, `..`, empty slash segments, control/NUL chars & `*.ssl-studio-tmp`. |
+| `ERR-03` | Target exists | Reject `already` | Blocks overwrite of file, dir, or dangling link; allows same-inode case-only rename only. |
+| `ERR-04` | Self / descendant | Refuse move/copy | Blocks moving/copying dir into itself/descendant (incl. symlink) & moving to current parent. |
+| `ERR-05` | Read-only target | Refuse write | Blocks OS read-only file (`W_OK`), unwritable dir (names file+dir, not tmp) & IDE RO folder. |
+| `ERR-06` | Busy folder | Abort at `quietMs` | Fails after `10s` of nonstop saves (`"without a pause"`); leaves folder intact for retry. |
+| `ERR-07` | Folder rename err | Fail in 1 turn | `moveFolder` does not sleep-retry on Win `EPERM` so late saves cannot recreate old folder. |
+| `ERR-08` | Oversized file/img | Reject `>20 MiB` | `read` (`EFBIG`), `image`, `writeImage` (pre-decode), and OS drop fail fast w/ size limit. |
+| `ERR-09` | Binary overwrite | Refuse text write | `write` blocks images & binaries (`!asText`); OS drop rejects non-image/non-`.docx` binaries. |
+| `ERR-10` | Browser host trash | Guard & refuse | Omits menu trash in `!inApp`; `Delete`/cmd notifies desktop-only pre-modal; `web.ts` throws. |
+| `ERR-11` | Missing/partial cp | No orphan dirs | Checks `source` before `mkdirSync`; mid-copy error removes partial `target` (`EEXIST` intact). |
+| `ERR-12` | Watcher error | Non-fatal fallback | Drops stale callbacks post-`close()`; catches watcher errors; manual Refresh still works. |
+
+---
+
+## 5. Design Deltas
+
+Append-only log of changes from the initial living spec.
+
+| Date | Change | Replaced | Why |
+| --- | --- | --- | --- |
+| `2026-12-03` | Brownfield draft | — | Phase 1 oracle-guarded inventory from ADRs 0009, 0021, 0050 & code. |
+| `2026-12-03` | Q1–Q7 & B1–B11 fixes | Draft tags | User confirmed Q1–Q7; split New file/folder, Reveal, browser trash guard & B1–B11. |
+| `2026-12-03` | Pass 1 QA ratchets | D1–D5 bugs | Persist auto-open ws on create, same-root clip/root prune, .avif guard, EXDEV cleanup. |
+| `2026-12-03` | Pass 2 QA ratchets | D6–D8 bugs | Isolate EXDEV copy cleanup from rmSync, clear seenMultiRoots in single-root, copy EEXIST. |
+
+---
+
+## 6. Verification & Traceability
+
+Default-FAIL traceability matrix. All 68/68 IDs verified `PASS` by Phase 2
+deterministic suites and Phase 3 independent `qa-evaluator` Pass 3 (including
+live browser 4-point visual matrix).
+
+| ID | Status | Layer | Proof / note |
+| --- | --- | --- | --- |
+| `REQ-01` | `PASS` | `unit, live-ui` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (list/sort/links) |
+| `REQ-02` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/r8bPanelsAndMenus.test.ts` (tree keys & reveal) |
+| `REQ-03` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (sizes, git marks, limits.bytes & 27-theme contrast) |
+| `REQ-04` | `PASS` | `unit, live-ui` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (create/Q1/B7/B9) |
+| `REQ-05` | `PASS` | `unit, live-ui` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (rename/B6/B9) |
+| `REQ-06` | `PASS` | `unit, live-ui` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (trash & Q2) |
+| `REQ-07` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/explorerMoves.test.ts` (cut/copy/paste/clip) |
+| `REQ-08` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/explorerMoves.test.ts` (drag/drop & B2) |
+| `REQ-09` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (OS file drop, Q4 HTML->MD, .docx, UTF-16/Win-1252) |
+| `REQ-10` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (copyPath whole/rel/name/Win/clipboard error fallback) |
+| `REQ-11` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (Open Editors Q7/B10 & hasOpenExplorerFolders D3) |
+| `REQ-12` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (browseFolderInExplorer & retargetScopedFolder B6/B7) |
+| `REQ-13` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (showInExplorer sidebar/open/unscope/ancestor expand) |
+| `REQ-14` | `PASS` | `unit` | `test/explorerFilesViewAssurance.test.ts` (accordion localStorage persistence & height clamps) |
+| `REQ-15` | `PASS` | `pairwise, live-ui` | `test/explorerFilesViewAssurance.test.ts` (13-row pairwise menu, Q2/Q3/Q6 & .avif attach D4) |
+| `REQ-16` | `PASS` | `unit, contract` | `test/explorerFilesAssurance.test.ts`, `test/fileKind.test.ts` (binary/image detection & 20 MiB) |
+| `REQ-17` | `PASS` | `unit, state-machine` | `test/explorerFilesAssurance.test.ts` (B5 own-write suppression, stale guard, B11 coalescing) |
+| `REQ-18` | `PASS` | `unit, state-machine` | `test/explorerFilesViewAssurance.test.ts` (B11 fileChangedOnDisk burst debounce & live sync) |
+| `REQ-19` | `PASS` | `unit, contract` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (Q3 system/reveal) |
+| `REQ-20` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts`, `test/paths.test.ts`, `test/fileGlob.test.ts` |
+| `REQ-21` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/filtersAndMarks.test.ts` (ADR 0050 FilterBox) |
+| `REQ-22` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/fileIcon.test.ts` (Q6 SQL dialects & FileMark) |
+| `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/explorerFilesViewAssurance.test.ts` (8-row pairwise matrix & section persistence keys) |
+| `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/explorerFilesViewAssurance.test.ts` (8-row matrix, D1 create auto-open & Outline filter) |
+| `KNOB-03` | `PASS` | `pairwise, live-ui` | `test/explorerFilesViewAssurance.test.ts` (clampExplorerHeight & resizeOpenEditorsHeight) |
+| `KNOB-04` | `PASS` | `unit` | `test/explorerFilesViewAssurance.test.ts` (openFolders & persistExplorerTreeIfAllowed selftest) |
+| `KNOB-05` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (DEFAULT_SETTINGS.limits.bytes near/over thresholds) |
+| `KNOB-06` | `PASS` | `unit` | `test/explorerFilesViewAssurance.test.ts` (resolveDropAttachmentsDir custom/docs/default) |
+| `KNOB-07` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (explorerChordAction, row keys & rowMoves tree nav) |
+| `KNOB-08` | `PASS` | `unit, contract` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (B5/B11 timers) |
+| `KNOB-09` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (UNLISTED & B8) |
+| `KNOB-10` | `PASS` | `contract` | `test/explorerFilesViewAssurance.test.ts` (DRAG_TYPE, effectAllowedFor & dragEffect pairs) |
+| `CTR-01` | `PASS` | `contract, unit` | `test/explorerFilesAssurance.test.ts`, `test/r1aBackendSecurity.test.ts` (confinement/symlinks) |
+| `CTR-02` | `PASS` | `contract, unit` | `test/explorerFilesAssurance.test.ts`, `test/pass3LowsBackendFiles.test.ts` (atomic write/retry) |
+| `CTR-03` | `PASS` | `contract, unit` | `test/explorerFilesAssurance.test.ts`, `test/pass4LowsBackendFiles.test.ts` (symlink/hardlink) |
+| `CTR-04` | `PASS` | `state-machine` | `test/explorerFilesAssurance.test.ts` (Serial FIFO, isolation, heldAcrossPaths & quietMs) |
+| `CTR-05` | `PASS` | `contract, unit` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (root protection) |
+| `CTR-06` | `PASS` | `contract, unit` | `test/explorerFilesAssurance.test.ts` (B1 lstat-before-mkdir, no-overwrite & 90-step FS oracle) |
+| `CTR-07` | `PASS` | `contract, unit` | `test/explorerFilesAssurance.test.ts`, `test/pass4LowsBackendFiles.test.ts` (image/binary RPC cap) |
+| `CTR-08` | `PASS` | `contract, unit` | `test/explorerFilesAssurance.test.ts` (resolveDirs XDG priority & relative env ignore) |
+| `CTR-09` | `PASS` | `contract, unit` | `test/explorerFilesAssurance.test.ts`, `test/paths.test.ts` (isAllowedContextPath guard) |
+| `CTR-10` | `PASS` | `contract, unit` | `test/explorerFilesAssurance.test.ts`, `test/fileGlob.test.ts` (ReDoS-safe glob & escaping) |
+| `CTR-11` | `PASS` | `contract, unit` | `test/explorerFilesViewAssurance.test.ts` (B8 sanitizeDropName control/illegal/tmp hygiene) |
+| `CTR-12` | `PASS` | `contract` | `test/explorerFilesAssurance.test.ts` (BackendApi file RPCs & confinement) |
+| `CTR-13` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (ARIA tree, Q7 aria-current, B4/B10 CSS, 27-theme AA) |
+| `CTR-14` | `PASS` | `contract` | `test/explorerFilesAssurance.test.ts` (public-repo data boundary hygiene scan) |
+| `STATE-01` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (useListing empty folder state) |
+| `STATE-02` | `PASS` | `unit, state-machine` | `test/explorerFilesViewAssurance.test.ts` (useListing loading, stale-drop & B11 burst debounce) |
+| `STATE-03` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (useListing unreadable folder EACCES & retry recovery) |
+| `STATE-04` | `PASS` | `state-machine` | `test/explorerFilesViewAssurance.test.ts` (120-step UI state-machine: clip clear/keep/retarget B2) |
+| `STATE-05` | `PASS` | `state-machine` | `test/explorerFilesViewAssurance.test.ts` (120-step UI state-machine: scoped folder B6/B7) |
+| `STATE-06` | `PASS` | `state-machine` | `test/explorerFilesViewAssurance.test.ts` (120-step UI state-machine: B3 root removal pruning) |
+| `STATE-07` | `PASS` | `unit, state-machine` | `test/explorerFilesViewAssurance.test.ts` (fileChangedOnDisk clean reload, conflict & kindVersion) |
+| `STATE-08` | `PASS` | `unit, state-machine` | `test/explorerFilesViewAssurance.test.ts` (external delete keeps open tab & drops non-tab cache) |
+| `STATE-09` | `PASS` | `unit, state-machine` | `test/explorerFilesViewAssurance.test.ts` (fileRemoved dirty tab & heldFromBefore guard) |
+| `STATE-10` | `PASS` | `state-machine` | `test/explorerFilesAssurance.test.ts` (Serial concurrency & 90-step seeded FS state-machine) |
+| `ERR-01` | `PASS` | `unit, contract` | `test/explorerFilesAssurance.test.ts` (path escape, sibling prefix, outside/dangling/loop links) |
+| `ERR-02` | `PASS` | `unit` | `test/explorerFilesViewAssurance.test.ts` (B8 nameProblem invalid/NUL/control/tmp rejection) |
+| `ERR-03` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts` (target exists refusal & same-inode case-only rename) |
+| `ERR-04` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (self/descendant) |
+| `ERR-05` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts` (OS read-only file/dir & IDE RO write refusal) |
+| `ERR-06` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts` (heldAcrossPaths quietMs timeout on busy folder) |
+| `ERR-07` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts` (moveFolder fails in 1 turn without sleep-retry) |
+| `ERR-08` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (>20 MiB caps) |
+| `ERR-09` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (binary guard) |
+| `ERR-10` | `PASS` | `unit, live-ui` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (Q2 web trash) |
+| `ERR-11` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts` (B1 missing-source no orphans & D5 EXDEV partial cleanup) |
+| `ERR-12` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts` (B5 post-close watcher guard & non-fatal error handling) |
+
+---
+
+## 7. Open Questions & Ambiguities
+
+*(All Phase 1 questions Q1–Q7 resolved by user confirmation on 2026-12-03.)*
+
+- None.

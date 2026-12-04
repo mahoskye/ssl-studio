@@ -6,6 +6,7 @@
 // Help) with cascading submenus so every top-level menu fits cleanly without
 // scrolling. Every leaf holds what is already a command here or in the text
 // editor: a menu is a way to find a command, not a second place to keep one.
+import { leadingTemplateLines } from "./frontMatter";
 import { baseName, dirName, relativeTo } from "./paths";
 import { matchesOn, REGEX_MAX_LINE_LENGTH } from "./searchPattern";
 import { isWorkspaceFilePath } from "./workspaceFile";
@@ -57,7 +58,7 @@ export const MENU_BAR: BarMenu[] = [
 		letter: "f",
 		entries: [
 			forFolder("New untitled file", "new-untitled"),
-			forFolder("New file or folder…", "new-file"),
+			forFolder("New file…", "new-file"),
 			sub("New Document", [
 				forFolder("New ticket…", "new-ticket"),
 				forFolder("New spec…", "new-spec"),
@@ -129,8 +130,11 @@ export const MENU_BAR: BarMenu[] = [
 			]),
 			"separator",
 			sub("File Actions", [
+				forFolder("New folder…", "new-folder"),
 				forFolder("Rename…", "rename-file"),
 				forFolder("Move to trash…", "trash-file"),
+				"separator",
+				forFolder("Reveal in File Manager", "reveal-in-file-manager"),
 			]),
 			sub("Copy Path", [
 				forFile("Copy path", "copy-path"),
@@ -972,20 +976,23 @@ export function protectedMarkdownSpans(text: string): Map<number, TextSpan[]> {
 		out.set(lineNum, list);
 	};
 
-	// 1. YAML frontmatter delimiters & keys
+	// 1. YAML frontmatter delimiters & keys (handles UTF-8 BOM and leading `<!-- template: ... -->` headers)
 	let bodyStartIdx = 0;
-	if (lines.length >= 2 && /^---[ \t]*$/.test(lines[0]!)) {
+	const firstClean = lines[0]?.replace(/^\uFEFF/, "") ?? "";
+	const probeLines = lines.length ? [firstClean, ...lines.slice(1)] : [];
+	const fmStartIdx = leadingTemplateLines(probeLines);
+	if (lines.length >= fmStartIdx + 2 && /^---[ \t]*$/.test(probeLines[fmStartIdx]!)) {
 		let fmEndIdx = -1;
-		for (let i = 1; i < lines.length; i++) {
+		for (let i = fmStartIdx + 1; i < lines.length; i++) {
 			if (/^(?:---|\.\.\.)[ \t]*$/.test(lines[i]!)) {
 				fmEndIdx = i;
 				break;
 			}
 		}
-		if (fmEndIdx > 0) {
-			add(1, 0, lines[0]!.length);
+		if (fmEndIdx > fmStartIdx) {
+			add(fmStartIdx + 1, 0, lines[fmStartIdx]!.length);
 			add(fmEndIdx + 1, 0, lines[fmEndIdx]!.length);
-			for (let i = 1; i < fmEndIdx; i++) {
+			for (let i = fmStartIdx + 1; i < fmEndIdx; i++) {
 				const km = /^([ \t]*[A-Za-z0-9_.-]+[ \t]*:)/.exec(lines[i]!);
 				if (km) add(i + 1, 0, km[1]!.length);
 			}

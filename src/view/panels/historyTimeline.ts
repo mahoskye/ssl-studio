@@ -172,7 +172,7 @@ export function formatRelativeTime(time: number, now = Date.now()): string {
 	const diff = now - time;
 	if (diff < 0) return "just now";
 	const sec = Math.floor(diff / 1000);
-	if (sec < 45) return "just now";
+	if (sec < 60) return "just now";
 	const min = Math.floor(sec / 60);
 	if (min < 60) return `${min}m ago`;
 	const hrs = Math.floor(min / 60);
@@ -235,5 +235,119 @@ export function formatLineDelta(added: number | undefined, removed: number | und
 	return {
 		addedText: a ? `+${a}` : "",
 		removedText: r ? `−${r}` : "",
+	};
+}
+
+/**
+ * Orders any two revisions chronologically (older first, newer second) with sequence tie-breaking
+ * for same-millisecond snapshots and commits (B4).
+ */
+export function orderRevisionsChronologically<T extends { time: number; seq: number }>(a: T, b: T): [T, T] {
+	if (a.time !== b.time) return a.time < b.time ? [a, b] : [b, a];
+	return a.seq <= b.seq ? [a, b] : [b, a];
+}
+
+/**
+ * Resolves the scrubber's numeric slider index (`0..N-1` for a revision, `N` for Current) and
+ * whether an active non-null key is still present in the filtered chronological list (B3).
+ */
+export function resolveScrubberIndex(items: readonly { key: string }[], scrubKey: string | null): { index: number; found: boolean } {
+	if (!scrubKey || scrubKey === "current") {
+		return { index: items.length, found: scrubKey === "current" };
+	}
+	const idx = items.findIndex((item) => item.key === scrubKey);
+	return idx >= 0 ? { index: idx, found: true } : { index: items.length, found: false };
+}
+
+/**
+ * Formats the Time-Travel Scrubber header counter cleanly, never producing an impossible `N+1 / N`
+ * index when a filter hides or removes the previously scrubbed revision (B3).
+ */
+export function scrubberHeaderText(scrubKey: string | null, activeIndex: number, total: number): string {
+	if (total <= 0 || scrubKey === null) return "Time travel";
+	if (scrubKey === "current") return `Current (${total}/${total})`;
+	if (activeIndex < 0 || activeIndex >= total) return "Time travel";
+	return `${activeIndex + 1} / ${total}`;
+}
+
+/**
+ * Decides what activating (clicking or pressing Enter/Space on) a timeline row does when a
+ * Compare Base may be active (Q4): clears base if clicking the base itself, compares directly
+ * against base for any other row, or compares against Current when no base is set.
+ */
+export function resolveRowActivation(
+	base: { key: string } | null,
+	rowKey: string,
+): "compare-current" | "compare-base" | "clear-base" {
+	if (!base) return "compare-current";
+	if (base.key === rowKey) return "clear-base";
+	return "compare-base";
+}
+
+/**
+ * Classifies how History.tsx should react to a `historyChanged` broadcast (B2):
+ * empty string `""` signals a workspace-wide clear (e.g. Settings) and resets cache/base/scrub;
+ * active file path refreshes the timeline; another file path refreshes workspace stats only.
+ */
+export function resolveHistoryChangedEffect(
+	changedPath: string,
+	activePath: string | null | undefined,
+): "workspace-reset" | "active-refresh" | "stats-only" {
+	if (!changedPath) return "workspace-reset";
+	if (changedPath === activePath) return "active-refresh";
+	return "stats-only";
+}
+
+/**
+ * Tracks exact Review ownership for the History panel so awaiting `openReview`/`openComparison`
+ * never mutates scrubber/base state when the user keeps an open Agent/Tidy review, never
+ * force-closes another panel's review on Exit/file-switch, and cleanly closes History's own
+ * replaceable review on file switch (B1).
+ */
+export function createHistoryReviewTracker<R>() {
+	let own: R | null = null;
+	let seq = 0;
+
+	return {
+		async open(openFn: () => Promise<boolean>, getCurrent: () => R | null): Promise<boolean> {
+			const req = ++seq;
+			const opened = await openFn();
+			if (!opened || req !== seq) return false;
+			own = getCurrent();
+			return true;
+		},
+		/** Clears ownership if another panel closed or replaced History's review; returns true when cleared. */
+		syncExternalReview(current: R | null): boolean {
+			if (own !== null && current !== own) {
+				own = null;
+				return true;
+			}
+			return false;
+		},
+		/** Closes the open review ONLY when it is still the exact review owned by History. */
+		closeOwnIfActive(getCurrent: () => R | null, closeFn: () => void): boolean {
+			seq++;
+			const target = own;
+			own = null;
+			if (target !== null && getCurrent() === target) {
+				closeFn();
+				return true;
+			}
+			return false;
+		},
+		/** Marks ownership cleared without calling close (e.g. when ReviewView itself closed via onReject). */
+		clearIfOwned(target: R): boolean {
+			if (own === target) {
+				own = null;
+				return true;
+			}
+			return false;
+		},
+		isOwn(current: R | null): boolean {
+			return own !== null && current === own;
+		},
+		currentOwned(): R | null {
+			return own;
+		},
 	};
 }

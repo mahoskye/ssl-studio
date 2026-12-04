@@ -134,7 +134,7 @@ import {
 	type WorkTextOptions,
 } from "../shared/workContext";
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, isPathReadOnly, isPrimaryReadOnly, notify, openFile, revert, save, saveSetting, setState, state } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, openFile, revert, save, saveSetting, setState, state } from "./state";
 
 const today = () => localDay();
 const root = () => state.workspace?.root ?? "";
@@ -6471,6 +6471,7 @@ export async function exportRtm(
 /** Syncs an already-open editor buffer from disk after an import writes over its path so `savedText`/`mtime` stay aligned without double-writing. */
 async function syncImportedBuffer(importedPath: string): Promise<void> {
 	const key = canonical(importedPath);
+	historyChanged.fire(key);
 	if (!documents.get(key)) return;
 	try {
 		await changingOnDisk(importedPath, () => revert(key));

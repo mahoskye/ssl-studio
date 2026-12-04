@@ -1,7 +1,7 @@
 // What the Explorer offers for a file or a folder, and what it refuses. Pure,
 // so it can be tested.
 import type { RowMenuEntry } from "../../shared/contextMenu";
-import { dirName, isInside } from "../../shared/paths";
+import { dirName, isInside, relativeTo } from "../../shared/paths";
 
 export const OPEN = "Open";
 export const OPEN_SIDE = "Open to the side";
@@ -17,6 +17,7 @@ export const PASTE = "Paste";
 export const COPY_PATH = "Copy path";
 export const COPY_RELATIVE = "Copy path in the project";
 export const COPY_NAME = "Copy name";
+export const REVEAL_IN_FILE_MANAGER = "Reveal in File Manager";
 export const SCHEMA_FROM_SQL = "Generate / sync schema doc from SQL…";
 export const OPEN_GOVERNING_DOC = "Open governing doc…";
 export const ATTACH_TO_AGENT = "Attach to Agent";
@@ -39,6 +40,7 @@ export type Action =
 	| typeof COPY_PATH
 	| typeof COPY_RELATIVE
 	| typeof COPY_NAME
+	| typeof REVEAL_IN_FILE_MANAGER
 	| typeof SCHEMA_FROM_SQL
 	| typeof OPEN_GOVERNING_DOC
 	| typeof ATTACH_TO_AGENT
@@ -53,6 +55,8 @@ export type ExplorerMenuExtra = {
 	governingCount?: number;
 	attachable?: boolean;
 	readOnly?: boolean;
+	/** False in browser host where OS trash is unavailable; omits Move to trash from menus. Defaults to true. */
+	canTrash?: boolean;
 	workspaceFolder?: { primary: boolean; readOnly: boolean; readOnlyBlockerName?: string; canRemove: boolean };
 };
 
@@ -84,6 +88,7 @@ export function menuEntriesFor(
 ): MenuEntry[] {
 	const item = (value: Action, label: string = value, keys?: string, danger?: boolean): MenuEntry => ({ label, value, keys, danger });
 	const readOnly = Boolean(extra?.readOnly ?? extra?.workspaceFolder?.readOnly);
+	const allowTrash = extra?.canTrash !== false;
 	const paste: MenuEntry[] = canPaste && !readOnly ? [item(PASTE, PASTE, "Ctrl+V")] : [];
 	if (extra?.workspaceFolder) {
 		const wf = extra.workspaceFolder;
@@ -102,13 +107,13 @@ export function menuEntriesFor(
 				: "Mark as Read-Only";
 		entries.push(item(TOGGLE_FOLDER_READONLY, toggleLabel));
 		entries.push(item(RENAME_FOLDER_LABEL));
-		entries.push("separator", item(COPY_PATH));
+		entries.push("separator", item(COPY_PATH), item(REVEAL_IN_FILE_MANAGER));
 		if (wf.canRemove) entries.push("separator", item(REMOVE_FOLDER_FROM_WORKSPACE));
 		return entries;
 	}
 	if (holdsRoot(root, path)) {
 		if (readOnly) {
-			return [item(FIND_IN_FOLDER), "separator", item(COPY_PATH)];
+			return [item(FIND_IN_FOLDER), "separator", item(COPY_PATH), item(REVEAL_IN_FILE_MANAGER)];
 		}
 		return [
 			item(NEW_FILE, "New file…"),
@@ -118,6 +123,7 @@ export function menuEntriesFor(
 			...(paste.length ? (["separator", ...paste] as MenuEntry[]) : []),
 			"separator",
 			item(COPY_PATH),
+			item(REVEAL_IN_FILE_MANAGER),
 		];
 	}
 	const clipGroup: MenuEntry[] = readOnly
@@ -127,11 +133,12 @@ export function menuEntriesFor(
 		label: "Copy path",
 		children: [item(COPY_PATH), item(COPY_RELATIVE), item(COPY_NAME)],
 	};
+	const revealItem = item(REVEAL_IN_FILE_MANAGER);
 	const renameItem = item(RENAME, RENAME, "F2");
-	const trashItem = item(TRASH, TRASH, "Delete", true);
+	const trashSection: MenuEntry[] = allowTrash ? ["separator", item(TRASH, TRASH, "Delete", true)] : [];
 	if (kind === "dir") {
 		if (readOnly) {
-			return [item(FIND_IN_FOLDER), "separator", ...clipGroup, "separator", pathSubmenu];
+			return [item(FIND_IN_FOLDER), "separator", ...clipGroup, "separator", pathSubmenu, revealItem];
 		}
 		return [
 			item(NEW_FILE, "New file…"),
@@ -142,10 +149,10 @@ export function menuEntriesFor(
 			...clipGroup,
 			"separator",
 			pathSubmenu,
+			revealItem,
 			"separator",
 			renameItem,
-			"separator",
-			trashItem,
+			...trashSection,
 		];
 	}
 	const docGroup: MenuEntry[] = [];
@@ -163,6 +170,7 @@ export function menuEntriesFor(
 			...clipGroup,
 			"separator",
 			pathSubmenu,
+			revealItem,
 		];
 	}
 	return [
@@ -173,18 +181,21 @@ export function menuEntriesFor(
 		...clipGroup,
 		"separator",
 		pathSubmenu,
+		revealItem,
 		"separator",
 		renameItem,
-		"separator",
-		trashItem,
+		...trashSection,
 	];
 }
 
 /** Why a typed name cannot be used, or "" when it can. */
 export function nameProblem(name: string): string {
-	const parts = name.trim().split(/[\\/]/);
-	if (!name.trim()) return "A name is needed.";
-	if (parts.some((part) => !part || part === "." || part === "..")) return `“${name.trim()}” is not a name that can be used here.`;
+	const trimmed = name.trim();
+	if (!trimmed) return "A name is needed.";
+	if (/[\u0000-\u001f\u007f]/.test(trimmed)) return "That name contains control characters that cannot be used here.";
+	const parts = trimmed.split(/[\\/]/);
+	if (parts.some((part) => !part || part === "." || part === "..")) return `“${trimmed}” is not a name that can be used here.`;
+	if (parts.some((part) => part.toLowerCase().endsWith(".ssl-studio-tmp"))) return "Names ending in .ssl-studio-tmp are reserved for temporary saves.";
 	return "";
 }
 
@@ -202,12 +213,49 @@ export function folderFor(focused: { path: string; kind: "file" | "dir" } | null
 
 /** Paths as they are after `from` was renamed to `to`: the path itself and everything under it follow. */
 export function retarget(paths: Iterable<string>, from: string, to: string): string[] {
-	return [...paths].map((path) => (path === from ? to : isInside(from, path) ? to + path.slice(from.length) : path));
+	const cleanFrom = from.replace(/[\\/]+$/, "");
+	const cleanTo = to.replace(/[\\/]+$/, "");
+	if (!cleanFrom) return [...paths];
+	const sep = cleanTo.includes("\\") && !cleanTo.includes("/") ? "\\" : "/";
+	return [...paths].map((path) => {
+		if (!isInside(cleanFrom, path)) return path;
+		const rel = relativeTo(cleanFrom, path);
+		if (!rel) return cleanTo;
+		return `${cleanTo}${sep}${sep === "\\" ? rel.replace(/\//g, "\\") : rel}`;
+	});
 }
 
 /** Paths left after `removed` went: it and everything under it are dropped. */
 export function without(paths: Iterable<string>, removed: string): string[] {
 	return [...paths].filter((path) => !isInside(removed, path));
+}
+
+/** Retains only paths lying inside at least one of the currently open workspace `roots`. */
+export function prunePathsToRoots(paths: Iterable<string>, roots: readonly string[]): string[] {
+	if (!roots.length) return [];
+	return [...paths].filter((path) => roots.some((r) => isInside(r, path)));
+}
+
+/**
+ * Returns every ancestor folder of `entryPath` strictly inside `viewRoot` (and optionally
+ * `viewRoot` itself when `includeRoot` is true, as in multi-root Explorer mode).
+ */
+export function ancestorDirs(entryPath: string, viewRoot: string, includeRoot = false): string[] {
+	const out: string[] = [];
+	if (!viewRoot || !isInside(viewRoot, entryPath)) return out;
+	const cleanRoot = viewRoot.replace(/[\\/]+$/, "");
+	for (let dir = dirName(entryPath); dir && isInside(cleanRoot, dir); ) {
+		const sameAsRoot = isInside(cleanRoot, dir) && isInside(dir, cleanRoot);
+		if (sameAsRoot) {
+			if (includeRoot) out.push(viewRoot);
+			break;
+		}
+		out.push(dir);
+		const next = dirName(dir);
+		if (!next || next === dir) break;
+		dir = next;
+	}
+	return out;
 }
 
 /** The open folders as they were kept, read with suspicion: only paths inside the workspace count. */

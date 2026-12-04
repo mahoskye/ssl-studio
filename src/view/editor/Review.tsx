@@ -4,15 +4,16 @@
 // until the accept has worked, so a failed write loses nothing.
 import DOMPurify from "dompurify";
 import { marked } from "marked";
-import { parseCsv } from "../../shared/csv";
 import { DEFAULT_CODE_FONT, resolveFontStack } from "../../shared/fonts";
 import { frontMatter } from "../../shared/frontMatter";
 import { diffMarkdownBlocks, diffPlainTextHtml, type MarkdownDiffRow } from "../../shared/markdownDiff";
 import { initialReviewLayout, reviewLayoutKey, type ReviewFormat, type ReviewLayout } from "../../shared/menuBar";
 import { Icon } from "../Icon";
-import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onSettled, Show, snapshot, untrack } from "solid-js";
 import { choose } from "../dialogs";
-import { canonical, isInsideWorkspace, isPathReadOnly, keepTab, relativeInWorkspace, state, notify } from "../state";
+import { modalOpen } from "../modal";
+import { rowMenuOpen } from "../panels/RowMenu";
+import { canonical, isInsideWorkspace, isPathReadOnly, keepTab, relativeInWorkspace, setState, state, notify } from "../state";
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
 import { recall, remember } from "../graph/canvas";
 import { CenterTabStrip } from "./CenterTabStrip";
@@ -20,7 +21,7 @@ import { observeMarkerHoverSeverity } from "./hoverSeverity";
 import { languageFor } from "./languages";
 import { finishMarkdown, hydrateMathInElement } from "./markdownHtml";
 import { monaco } from "./monaco";
-import { changeSize, reviewFlow } from "./reviewFlow";
+import { changeSize, diffCsvTables, filterDiffRows, reviewFlow, shouldCloseComparisonOnEscape } from "./reviewFlow";
 
 /** `ok: null` is a check that could not be made, or a fact to keep in mind: it is never shown as a pass. */
 export type Check = { label: string; ok: boolean | null; detail?: string };
@@ -75,6 +76,8 @@ export type ComparisonInput = {
 const [review, setReview] = createSignal<Review | null>(null);
 /** Synchronous mirror of `review()` so Solid 2 deferred writes never cause stale read-after-write in `reviewFlow` or `closeComparison`. */
 let currentReview: Review | null = null;
+/** Reads the synchronous active review mirror for ownership checks without Solid 2 flush lag. */
+export const currentReviewSync = (): Review | null => currentReview;
 export { review };
 
 const flow = reviewFlow<Review>({
@@ -82,6 +85,11 @@ const flow = reviewFlow<Review>({
 	show: (r) => {
 		currentReview = r;
 		setReview(r);
+		if (r && snapshot(state).centerView !== "editors") {
+			setState((s) => {
+				s.centerView = "editors";
+			});
+		}
 	},
 	// Looked up when asked, not when this module loads: state.ts and this file import each other.
 	choose: (title, buttons) => choose(title, buttons),
@@ -120,12 +128,6 @@ export function openComparison(input: ComparisonInput): Promise<boolean> {
 	});
 }
 export const compareTexts = openComparison;
-
-type CsvDiffRow = {
-	kind: "same" | "added" | "removed" | "modified";
-	oldCells?: string[];
-	newCells?: string[];
-};
 
 const FORBID_TAGS = [
 	"script",
@@ -237,95 +239,6 @@ function buildRenderedMarkdownDiff(beforeText: string, afterText: string): Rende
 	});
 
 	return { fmBeforeHtml, fmAfterHtml, fmChanged, rows, stats: diff.stats };
-}
-
-/** Computes a structured row/cell diff between two CSV/TSV texts. Uses col-0 key alignment when keys are unique, else positional LCS. */
-function diffCsvTables(originalText: string, proposedText: string): {
-	headers: { old: string; cur: string; changed: boolean }[];
-	rows: CsvDiffRow[];
-	stats: { added: number; removed: number; modified: number; same: number };
-} {
-	const left = parseCsv(originalText);
-	const right = parseCsv(proposedText);
-	const leftHeaders = left.header.map((c) => c.text);
-	const rightHeaders = right.header.map((c) => c.text);
-	const colCount = Math.max(leftHeaders.length, rightHeaders.length);
-	const headers = Array.from({ length: colCount }, (_, i) => {
-		const o = leftHeaders[i] ?? "";
-		const n = rightHeaders[i] ?? "";
-		return { old: o, cur: n, changed: o !== n };
-	});
-
-	const pad = (cells: { text: string }[]) => Array.from({ length: colCount }, (_, i) => cells[i]?.text ?? "");
-	const oldRows = left.rows.map(pad);
-	const newRows = right.rows.map(pad);
-
-	const uniqueKeys = (rows: string[][]) => {
-		if (!rows.length) return true;
-		const seen = new Set<string>();
-		for (const r of rows) {
-			const k = (r[0] ?? "").trim().toLowerCase();
-			if (!k || seen.has(k)) return false;
-			seen.add(k);
-		}
-		return true;
-	};
-
-	const diffRows: CsvDiffRow[] = [];
-	const stats = { added: 0, removed: 0, modified: 0, same: 0 };
-
-	if ((oldRows.length > 0 || newRows.length > 0) && uniqueKeys(oldRows) && uniqueKeys(newRows)) {
-		const oldByKey = new Map(oldRows.map((r) => [r[0]!.trim().toLowerCase(), r]));
-		const matchedOld = new Set<string>();
-		for (const nr of newRows) {
-			const k = nr[0]!.trim().toLowerCase();
-			const or = oldByKey.get(k);
-			if (!or) {
-				diffRows.push({ kind: "added", newCells: nr });
-				stats.added++;
-			} else {
-				matchedOld.add(k);
-				const same = or.every((v, i) => v === nr[i]);
-				if (same) {
-					diffRows.push({ kind: "same", oldCells: or, newCells: nr });
-					stats.same++;
-				} else {
-					diffRows.push({ kind: "modified", oldCells: or, newCells: nr });
-					stats.modified++;
-				}
-			}
-		}
-		for (const or of oldRows) {
-			const k = or[0]!.trim().toLowerCase();
-			if (!matchedOld.has(k)) {
-				diffRows.push({ kind: "removed", oldCells: or });
-				stats.removed++;
-			}
-		}
-	} else {
-		const maxLen = Math.max(oldRows.length, newRows.length);
-		for (let i = 0; i < maxLen; i++) {
-			const or = oldRows[i];
-			const nr = newRows[i];
-			if (or && nr) {
-				const same = or.every((v, idx) => v === nr[idx]);
-				if (same) {
-					diffRows.push({ kind: "same", oldCells: or, newCells: nr });
-					stats.same++;
-				} else {
-					diffRows.push({ kind: "modified", oldCells: or, newCells: nr });
-					stats.modified++;
-				}
-			} else if (nr) {
-				diffRows.push({ kind: "added", newCells: nr });
-				stats.added++;
-			} else if (or) {
-				diffRows.push({ kind: "removed", oldCells: or });
-				stats.removed++;
-			}
-		}
-	}
-	return { headers, rows: diffRows, stats };
 }
 
 export function ReviewView() {
@@ -462,7 +375,33 @@ export function ReviewView() {
 			if (isCodeDiff()) diff.getModifiedEditor().focus();
 			else root.focus();
 		}
+		// Q5: When opened from the Source Control sidebar, keep sidebar focus for arrow browsing while letting
+		// unhandled Escape close read-only comparisons (respecting inputs, editors, terminal, modals & menus per ADR 0034).
+		const onWindowEscape = (e: KeyboardEvent) => {
+			const target = e.target instanceof Element ? e.target : document.activeElement;
+			const inInteractiveTarget = Boolean(
+				target?.closest(
+					'input, textarea, select, [contenteditable="true"], [contenteditable=""], .monaco-editor, .cm-editor, .term-xterm, .menu-pop, .row-menu, .row-menu-host, .overlay, [role="dialog"], [role="menu"]',
+				),
+			);
+			if (
+				!shouldCloseComparisonOnEscape({
+					isCompare: Boolean(r.compare),
+					key: e.key,
+					defaultPrevented: e.defaultPrevented,
+					isComposing: Boolean(e.isComposing || e.keyCode === 229),
+					modalOpen: modalOpen() || rowMenuOpen(),
+					inInteractiveTarget,
+				})
+			) {
+				return;
+			}
+			e.preventDefault();
+			void reject();
+		};
+		if (r.compare) window.addEventListener("keydown", onWindowEscape);
 		return () => {
+			if (r.compare) window.removeEventListener("keydown", onWindowEscape);
 			if (syncFrame) cancelAnimationFrame(syncFrame);
 			sized.dispose();
 			synced.dispose();
@@ -637,7 +576,7 @@ export function ReviewView() {
 				</Show>
 				{/* Column headers bound strictly to the active diff layout (Defect B11 fix). */}
 				<Show when={diffLayout() === "split" || diffLayout() === "rendered"}>
-					<div class="diff-sides" aria-hidden="true">
+					<div class={["diff-sides", { rendered: diffLayout() === "rendered" }]} aria-hidden="true">
 						<span>{leftLabel}</span>
 						<span>
 							{rightLabel}{" "}
@@ -667,7 +606,7 @@ export function ReviewView() {
 				<div class="diff-host" ref={host} style={{ display: isCodeDiff() ? undefined : "none" }} />
 				<Show when={diffLayout() === "rendered" && renderedDiff()}>
 					{(diff) => {
-						const visibleRows = () => (mdOnlyChanged() ? diff().rows.filter((row) => row.kind !== "same") : diff().rows);
+						const visibleRows = () => filterDiffRows(diff().rows, mdOnlyChanged());
 						const showFm = () => Boolean((diff().fmBeforeHtml || diff().fmAfterHtml) && (!mdOnlyChanged() || diff().fmChanged));
 						const hasAnyVisible = () => visibleRows().length > 0 || showFm();
 						createEffect(
@@ -687,18 +626,6 @@ export function ReviewView() {
 						);
 						return (
 							<div class="review-md-wrap">
-								<style>{`
-									.review-md-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--editor-bg, var(--bg)); }
-									.md-diff-block { position: relative; padding: var(--space-2) var(--space-3); margin-bottom: var(--space-2); border-radius: var(--radius-sm); border-left: 3px solid transparent; }
-									.md-diff-block > :first-child { margin-top: 0; }
-									.md-diff-block > :last-child { margin-bottom: 0; }
-									.md-diff-block.md-diff-added { background: color-mix(in srgb, var(--ok) 10%, transparent); border-left-color: var(--ok); }
-									.md-diff-block.md-diff-removed { background: color-mix(in srgb, var(--error) 10%, transparent); border-left-color: var(--error); }
-									.md-diff-block.md-diff-modified { background: color-mix(in srgb, var(--warning) 8%, transparent); border-left-color: var(--warning); }
-									.md-diff-del { background: color-mix(in srgb, var(--error) 22%, transparent); color: var(--error); text-decoration: line-through; padding: 0 2px; border-radius: 2px; }
-									.md-diff-ins { background: color-mix(in srgb, var(--ok) 22%, transparent); color: var(--ok); text-decoration: none; border-bottom: 1.5px solid var(--ok); padding: 0 2px; border-radius: 2px; font-weight: 500; }
-									.md-diff-placeholder { min-height: 28px; padding: var(--space-2) var(--space-3); margin-bottom: var(--space-2); border: 1px dashed var(--border); border-radius: var(--radius-sm); color: var(--muted); font-size: var(--text-xs); font-style: italic; display: flex; align-items: center; opacity: 0.78; }
-								`}</style>
 								<div class="review-csv-bar">
 									<span class="review-csv-stats">
 										<span class="csv-stat added">+{diff().stats.added} added</span>
@@ -729,6 +656,7 @@ export function ReviewView() {
 											ref={(el) => (leftPaneEl = el)}
 											onScroll={() => syncRenderedScroll("left")}
 										>
+											<div class="review-rendered-pane-label" aria-hidden="true">{leftLabel}</div>
 											<Show when={showFm()}>
 												<Show
 													when={diff().fmBeforeHtml}
@@ -755,6 +683,7 @@ export function ReviewView() {
 											ref={(el) => (rightPaneEl = el)}
 											onScroll={() => syncRenderedScroll("right")}
 										>
+											<div class="review-rendered-pane-label" aria-hidden="true">{rightLabel}</div>
 											<Show when={showFm()}>
 												<Show
 													when={diff().fmAfterHtml}
@@ -784,7 +713,7 @@ export function ReviewView() {
 				</Show>
 				<Show when={diffLayout() === "table" && csvDiff()}>
 					{(diff) => {
-						const visibleRows = () => (csvOnlyChanged() ? diff().rows.filter((row) => row.kind !== "same") : diff().rows);
+						const visibleRows = () => filterDiffRows(diff().rows, csvOnlyChanged());
 						return (
 							<div class="review-csv-wrap">
 								<div class="review-csv-bar">

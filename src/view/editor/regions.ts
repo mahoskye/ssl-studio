@@ -1,7 +1,7 @@
 // Region colours: kept in workspace settings by region name, never in the
 // code (VISION). The palette stays readable on light and dark backgrounds.
 import { monaco } from "./monaco";
-import { saveSetting, state } from "../state";
+import { isWorkspaceSettingsReadOnly, notify, saveSetting, state } from "../state";
 
 export const REGION_PALETTE = ["#9d7cd8", "#5b8def", "#2aa198", "#d4a017", "#e07a4f", "#d16d9e", "#6a9f4b", "#3fa7c4"];
 
@@ -13,6 +13,10 @@ export const regionColor = (name: string) =>
 
 /** The region's colour moves one step through the palette: forwards, or back to the one before. */
 export function cycleRegionColor(name: string, step: 1 | -1 = 1) {
+	if (state.workspace && isWorkspaceSettingsReadOnly()) {
+		notify("Cannot save region colors while workspace settings are read-only.", "error");
+		return;
+	}
 	const size = REGION_PALETTE.length;
 	const next = REGION_PALETTE[(REGION_PALETTE.indexOf(regionColor(name)) + step + size) % size]!;
 	void saveSetting({ regionColors: { ...state.settings.regionColors, [name]: next } }, state.workspace ? "workspace" : "user");

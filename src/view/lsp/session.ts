@@ -162,8 +162,15 @@ export class LspSession {
 			if (state.state === "restarting" || state.state === "stopped" || state.state === "failed") {
 				this.handleDown(state.state);
 			}
-			if (state.state === "running" && this.root) void this.start(this.root, this.folders).catch(() => {});
+			if (state.state === "running" && this.root) void this.ensureStarted(this.root, this.folders).catch(() => {});
 		});
+	}
+
+	private starting = false;
+	private startKey = "";
+
+	private folderKey(root: string, folders: readonly { path: string; name: string }[]) {
+		return `${root}\0${folders.map((f) => `${f.path}\t${f.name}`).join("\0")}`;
 	}
 
 	private abortScratchWaiters() {
@@ -181,6 +188,8 @@ export class LspSession {
 
 	private handleDown(reason: string) {
 		this.epoch++;
+		this.starting = false;
+		this.startKey = "";
 		this.readyFlag = false;
 		setLspReadyEpoch(0);
 		this.initialized = null;
@@ -221,10 +230,28 @@ export class LspSession {
 		this.folders = root ? this.normalizeFolders(root, resolved) : [];
 	}
 
+	/** Starts LSP initialization for the current process if not already ready or in flight for this root and folders (B2). */
+	ensureStarted(root: string, folders?: readonly { path: string; name?: string }[]) {
+		const resolved = folders ?? this.workspaceFoldersFor?.(root) ?? (this.folders.length ? this.folders : undefined);
+		const normalized = this.normalizeFolders(root, resolved);
+		const key = this.folderKey(root, normalized);
+		if (this.initialized && this.startKey === key && (this.readyFlag || this.starting)) {
+			return this.initialized;
+		}
+		return this.start(root, normalized);
+	}
+
 	start(root: string, folders?: readonly { path: string; name?: string }[]) {
 		this.root = root;
 		const resolved = folders ?? this.workspaceFoldersFor?.(root) ?? (this.folders.length ? this.folders : undefined);
-		this.folders = this.normalizeFolders(root, resolved);
+		const normalized = this.normalizeFolders(root, resolved);
+		const key = this.folderKey(root, normalized);
+		if (this.starting && this.initialized && this.startKey === key) {
+			return this.initialized;
+		}
+		this.folders = normalized;
+		this.startKey = key;
+		this.starting = true;
 		const workspaceFolders = this.folders.map((f) => ({ uri: monaco.Uri.file(f.path).toString(), name: f.name }));
 		const myEpoch = ++this.epoch;
 		this.readyFlag = false;
@@ -253,6 +280,7 @@ export class LspSession {
 					},
 				});
 				if (this.epoch !== myEpoch) return;
+				this.starting = false;
 				this.server = result?.serverInfo ?? null;
 				this.capabilities = result?.capabilities ?? {};
 				this.client.notify("initialized", {});
@@ -269,6 +297,7 @@ export class LspSession {
 				for (const listener of this.readyListeners) listener();
 			} catch (err) {
 				if (this.epoch === myEpoch) {
+					this.starting = false;
 					this.readyFlag = false;
 					this.initialized = null;
 				}
@@ -581,6 +610,7 @@ export class LspSession {
 		stop();
 		const hadOpen = (this.versions.get(uri) ?? 0) > 0;
 		this.versions.delete(uri);
+		this.symbolAnswers.delete(uri);
 		if (this.readyFlag && hadOpen) this.client.notify("textDocument/didClose", { textDocument: { uri } });
 		setOwnerDiagnostics(uri, LSP_MARKER_OWNER, null);
 		if (!model.isDisposed()) monaco.editor.setModelMarkers(model, LSP_MARKER_OWNER, []);

@@ -150,9 +150,9 @@ Append-only log of changes from the initial design.
 | --- | --- | --- | --- |
 | `2026-12-02` | Initial brownfield | — | Drafted from ADR 0055, ADR 0038, protocol docs, and PR #10 code for assurance. |
 | `2026-12-02` | Confirmed & Active | Draft & Q1–Q7 | Locked smart Auto fallback, DAP Step Back, logpoints, `@param`, fallback warn, SSL `.ds` err, BUG-1..7. |
-| `2026-12-02` | Pass 1 QA ratchets | Pass 1 findings | Ratcheted D1–D7: offline/pinned `.ds`, key migrate, session stop, BP/stack labels, narrow CSS, Solid updaters. |
-| `2026-12-02` | Pass 2 QA ratchets | Pass 2 findings | Ratcheted P2-D1..D4: mid-hydrate key migrate, `bpPendingCount` clear, DB root prune/migrate, `.ds` cache hooks. |
-| `2026-12-02` | Pass 3 QA ratchet | `P3-D1` race | Guarded `syncLiveMutation` & `removeWorkspaceFolder` against concurrent switch/close/dispose (`backend.ts`). |
+| `2026-12-02` | Pass 1 QA ratchets | Pass 1 findings | Ratcheted D1–D7: `.ds` pins, key migrate, stop, BP/stack labels, narrow CSS, Solid updaters. |
+| `2026-12-02` | Pass 2 QA ratchets | Pass 2 findings | Ratcheted P2-D1..D4: hydrate key migrate, `bpPendingCount`, DB root prune, `.ds` cache hooks. |
+| `2026-12-02` | Pass 3 QA ratchet | `P3-D1` race | Guarded `syncLiveMutation` & folder removal against concurrent switch/close/dispose. |
 
 ---
 

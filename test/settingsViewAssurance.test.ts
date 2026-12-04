@@ -555,69 +555,94 @@ describe("Pass 1 QA Bug Ratchets — D1, D2, D3, D4, D5 (Red -> Green)", () => {
 
 describe("Runtime Theme Engine & State Rollback [REQ-01][REQ-07][REQ-08][CTR-08][STATE-03][STATE-04][ERR-01][ERR-05][ERR-09]", () => {
 	test("[REQ-07][REQ-08][CTR-08][ERR-05] resolveTheme, applyTheme, and sanitizeTokenColors handle System polarity, Split Warm, and hostile imported themes", () => {
-		// System resolves cleanly for dark vs light OS preference
-		const sysDark = resolveTheme("system", [], true, "walnut");
-		const sysLight = resolveTheme("system", [], false, "moss");
-		expect(sysDark.chromeDark).toBe(true);
-		expect(sysLight.chromeDark).toBe(false);
-
-		// Split Warm sets data-theme="dark" and data-editor-theme="light" and bumps themeVersion
-		const beforeRev = themeVersion();
-		const split = resolveTheme("oklch:split:walnut", [], true);
-		applyTheme(split);
-		flush();
-		expect(themeVersion()).toBe(beforeRev + 1);
-		expect((globalThis as any).document.documentElement.dataset.theme).toBe("dark");
-		expect((globalThis as any).document.documentElement.dataset.editorTheme).toBe("light");
-		expect(cssProps.get("--bg")).toBe(split.studio!.bg);
-		expect(cssProps.get("--editor-bg")).toBe(split.studio!.editorBg);
-		expect(definedThemes.studio?.base).toBe("vs");
-
-		// ERR-05: Imported custom theme strips untrusted internal studio/chromeDark/editorDark & rejects non-hex CSS values
-		const hostile = resolveTheme(
-			"custom:hostile",
-			[
-				{
-					id: "custom:hostile",
-					json: JSON.stringify({
-						name: "Hostile",
-						type: "dark",
-						chromeDark: false,
-						editorDark: false,
-						studio: { bg: "javascript:alert(1)" },
-						colors: {
-							"editor.background": "#121314",
-							"editor.foreground": "red; background: url(evil)",
-							"focusBorder": "#336699",
-						},
-						tokenColors: [
-							{ scope: "keyword", settings: { foreground: "#aabbcc", fontStyle: "bold" } },
-							{ scope: "string", settings: { foreground: "expression(alert(1))", background: "nothex" } },
-							"not-an-object",
-						],
-					}),
+		const prevDocument = (globalThis as any).document;
+		cssProps.clear();
+		(globalThis as any).document = {
+			documentElement: {
+				dataset: {} as Record<string, string>,
+				style: {
+					colorScheme: "",
+					setProperty(k: string, v: string) {
+						cssProps.set(k, v);
+					},
+					getPropertyValue(k: string) {
+						return cssProps.get(k) ?? "";
+					},
 				},
-			],
-			true,
-		);
-		expect(hostile.studio).toBeUndefined();
-		expect(hostile.chromeDark).toBeUndefined();
-		expect(hostile.editorDark).toBeUndefined();
-		const sanitizedTokens = sanitizeTokenColors(hostile.tokenColors);
-		expect(sanitizedTokens).toHaveLength(2);
-		expect(sanitizedTokens[0]!.settings.foreground).toBe("#aabbcc");
-		expect(sanitizedTokens[1]!.settings.foreground).toBeUndefined();
-		expect(sanitizedTokens[1]!.settings.background).toBeUndefined();
+			},
+			createElement: () => ({ id: "", style: {}, dataset: {}, textContent: "" }),
+			getElementById: () => null,
+			head: { append() {} },
+			querySelector: () => null,
+			querySelectorAll: () => [],
+		};
+		try {
+			// System resolves cleanly for dark vs light OS preference
+			const sysDark = resolveTheme("system", [], true, "walnut");
+			const sysLight = resolveTheme("system", [], false, "moss");
+			expect(sysDark.chromeDark).toBe(true);
+			expect(sysLight.chromeDark).toBe(false);
 
-		applyTheme(hostile);
-		expect(cssProps.get("--bg")).toBe("#121314");
-		expect(cssProps.get("--fg")).not.toContain("url(");
-		expect(definedThemes.studio?.colors["editor.foreground"]).not.toContain("url(");
+			// Split Warm sets data-theme="dark" and data-editor-theme="light" and bumps themeVersion
+			const beforeRev = themeVersion();
+			const split = resolveTheme("oklch:split:walnut", [], true);
+			applyTheme(split);
+			flush();
+			expect(themeVersion()).toBe(beforeRev + 1);
+			expect((globalThis as any).document.documentElement.dataset.theme).toBe("dark");
+			expect((globalThis as any).document.documentElement.dataset.editorTheme).toBe("light");
+			expect(cssProps.get("--bg")).toBe(split.studio!.bg);
+			expect(cssProps.get("--editor-bg")).toBe(split.studio!.editorBg);
+			expect(definedThemes.studio?.base).toBe("vs");
 
-		// Broken custom JSON falls back cleanly to OKLCH default without throwing
-		const brokenFallback = resolveTheme("custom:broken", [{ id: "custom:broken", json: "{ not json" }], true, "steel");
-		expect(brokenFallback.chromeDark).toBe(true);
-		expect(brokenFallback.studio).toBeDefined();
+			// ERR-05: Imported custom theme strips untrusted internal studio/chromeDark/editorDark & rejects non-hex CSS values
+			const hostile = resolveTheme(
+				"custom:hostile",
+				[
+					{
+						id: "custom:hostile",
+						json: JSON.stringify({
+							name: "Hostile",
+							type: "dark",
+							chromeDark: false,
+							editorDark: false,
+							studio: { bg: "javascript:alert(1)" },
+							colors: {
+								"editor.background": "#121314",
+								"editor.foreground": "red; background: url(evil)",
+								"focusBorder": "#336699",
+							},
+							tokenColors: [
+								{ scope: "keyword", settings: { foreground: "#aabbcc", fontStyle: "bold" } },
+								{ scope: "string", settings: { foreground: "expression(alert(1))", background: "nothex" } },
+								"not-an-object",
+							],
+						}),
+					},
+				],
+				true,
+			);
+			expect(hostile.studio).toBeUndefined();
+			expect(hostile.chromeDark).toBeUndefined();
+			expect(hostile.editorDark).toBeUndefined();
+			const sanitizedTokens = sanitizeTokenColors(hostile.tokenColors);
+			expect(sanitizedTokens).toHaveLength(2);
+			expect(sanitizedTokens[0]!.settings.foreground).toBe("#aabbcc");
+			expect(sanitizedTokens[1]!.settings.foreground).toBeUndefined();
+			expect(sanitizedTokens[1]!.settings.background).toBeUndefined();
+
+			applyTheme(hostile);
+			expect(cssProps.get("--bg")).toBe("#121314");
+			expect(cssProps.get("--fg")).not.toContain("url(");
+			expect(definedThemes.studio?.colors["editor.foreground"]).not.toContain("url(");
+
+			// Broken custom JSON falls back cleanly to OKLCH default without throwing
+			const brokenFallback = resolveTheme("custom:broken", [{ id: "custom:broken", json: "{ not json" }], true, "steel");
+			expect(brokenFallback.chromeDark).toBe(true);
+			expect(brokenFallback.studio).toBeDefined();
+		} finally {
+			(globalThis as any).document = prevDocument;
+		}
 	});
 
 	test("[REQ-01][STATE-03][ERR-01][ERR-09] loadSettings deduplicates problems and saveSetting updates WORKED_OUT_HERE immediately and rolls back on failure", async () => {

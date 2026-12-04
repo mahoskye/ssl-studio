@@ -35,6 +35,8 @@ function normCompare(p: string): string {
 }
 
 export class WorkspaceCollection {
+	/** Overridable only in fault-injection tests to simulate mid-copy / EEXIST races during cross-root operations. */
+	static copyEntries = cpSync;
 	private _folders: ManagedWorkspaceFolder[];
 	private _workspaceFile?: string;
 	private _extras: Record<string, unknown>;
@@ -416,18 +418,34 @@ export class WorkspaceCollection {
 					if (e?.code !== "ENOENT") throw e;
 				}
 				if (exists) throw new Error(`already exists: ${basename(dstFull)}`);
+				const isDir = lstatSync(srcFull).isDirectory();
 				mkdirSync(dirname(dstFull), { recursive: true });
 				markProcessOwnWrite(srcFull);
 				markProcessOwnWrite(dstFull);
 				try {
-					const isDir = lstatSync(srcFull).isDirectory();
 					if (isDir) WorkspaceFiles.moveFolder(srcFull, dstFull);
 					else await renameReplacing(srcFull, dstFull);
+					markProcessOwnWrite(srcFull);
+					markProcessOwnWrite(dstFull);
 				} catch (e: any) {
 					if (e?.code !== "EXDEV") throw e;
-					// Cross-device fallback: copy cleanly, verify target, then remove source.
-					cpSync(srcFull, dstFull, { recursive: true, force: false, errorOnExist: true });
+					// Cross-device fallback: wrap ONLY copy in partial-dst cleanup so a post-copy rmSync(src)
+					// failure can never destroy the complete destination copy (prevents permanent data loss).
+					try {
+						WorkspaceCollection.copyEntries(srcFull, dstFull, { recursive: true, force: false, errorOnExist: true });
+					} catch (copyErr: any) {
+						if (copyErr?.code !== "EEXIST" && copyErr?.code !== "ERR_FS_CP_EEXIST") {
+							try {
+								rmSync(dstFull, { recursive: true, force: true });
+							} catch {
+								// Best-effort cleanup of partial cross-device copy.
+							}
+						}
+						throw copyErr;
+					}
+					markProcessOwnWrite(dstFull);
 					rmSync(srcFull, { recursive: true, force: true });
+					markProcessOwnWrite(srcFull);
 				}
 			},
 			this.root,
@@ -461,15 +479,19 @@ export class WorkspaceCollection {
 					if (e?.code !== "ENOENT") throw e;
 				}
 				if (exists) throw new Error(`already exists: ${basename(dstFull)}`);
+				lstatSync(srcFull);
 				mkdirSync(dirname(dstFull), { recursive: true });
 				markProcessOwnWrite(dstFull);
 				try {
-					cpSync(srcFull, dstFull, { recursive: true, force: false, errorOnExist: true });
-				} catch (e) {
-					try {
-						rmSync(dstFull, { recursive: true, force: true });
-					} catch {
-						// Best-effort cleanup of partial cross-folder copy.
+					WorkspaceCollection.copyEntries(srcFull, dstFull, { recursive: true, force: false, errorOnExist: true });
+					markProcessOwnWrite(dstFull);
+				} catch (e: any) {
+					if (e?.code !== "EEXIST" && e?.code !== "ERR_FS_CP_EEXIST") {
+						try {
+							rmSync(dstFull, { recursive: true, force: true });
+						} catch {
+							// Best-effort cleanup of partial cross-folder copy.
+						}
 					}
 					throw e;
 				}

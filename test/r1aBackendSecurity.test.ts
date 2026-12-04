@@ -184,7 +184,13 @@ describe("web.ts live HTTP & WebSocket hardening", () => {
 
 			const nextReply = () =>
 				new Promise<any>((resolve) => {
-					ws.addEventListener("message", (ev) => resolve(JSON.parse(String(ev.data))), { once: true });
+					const onMsg = (ev: MessageEvent) => {
+						const msg = JSON.parse(String(ev.data));
+						if (!("id" in msg)) return; // ignore async server-push events (e.g. lspState)
+						ws.removeEventListener("message", onMsg);
+						resolve(msg);
+					};
+					ws.addEventListener("message", onMsg);
 				});
 
 			// Malformed JSON is ignored without closing socket

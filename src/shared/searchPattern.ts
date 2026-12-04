@@ -140,12 +140,12 @@ export function searchPattern(query: string, options: SearchOptions = {}): RegEx
 	const source = options.regex ? query : literal(query);
 	const flags = `g${options.caseSensitive ? "" : "i"}`;
 	if (!options.wholeWord) return new RegExp(source, flags);
+	// Validate user regex standalone first so an unclosed `[` or trailing `\` cannot fuse with the whole-word wrapper.
+	if (options.regex) new RegExp(source, flags);
 	try {
 		return new RegExp(`${STARTS}(?:${source})${ENDS}`, `${flags}u`);
 	} catch (strict) {
 		if (!options.regex) throw strict;
-		// What cannot be read either way is the expression's own fault, and says so as it would without whole words.
-		new RegExp(source, flags);
 		return new RegExp(`${PLAIN_STARTS}(?:${source})${PLAIN_ENDS}`, flags);
 	}
 }

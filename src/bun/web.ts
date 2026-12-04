@@ -229,7 +229,9 @@ function jsonObject(text: string): Record<string, unknown> | null {
  * goes to the server under a number of the host's own, and its answer goes back, under the tab's number, to the
  * tab that asked and to no other. What the server says unasked (diagnostics, logs) concerns the workspace and
  * goes to every tab. What the server asks (its configuration) goes to every tab too, and the first answer is the
- * answer: the rest are not sent on. It reads the JSON-RPC envelope only, never what is in a message.
+ * answer: the rest are not sent on. A shared LSP process only accepts one `initialize`/`initialized` handshake, so
+ * the first tab's `initialize` response is cached and replayed to additional tabs (or coalesced while in flight)
+ * while duplicate `initialized` notifications are suppressed until `reset()`.
  */
 export function createLspRoutes<Tab>() {
 	let next = 1;
@@ -237,40 +239,93 @@ export function createLspRoutes<Tab>() {
 	const asked = new Map<number, { tab: Tab; id: unknown }>();
 	/** Requests of the server that no tab has answered yet. */
 	const serverAsked = new Set<string>();
+	/** Cached `initialize` response envelope (replayed with each joining tab's request id). */
+	let initCached: Record<string, unknown> | null = null;
+	/** Server-assigned id of the in-flight `initialize` request, if any. */
+	let initInFlightId: number | null = null;
+	/** Additional tabs that sent `initialize` while the first tab's handshake was still in flight. */
+	const initWaiters: { tab: Tab; id: unknown }[] = [];
+	/** Whether an `initialized` notification has already been forwarded to the current server. */
+	let initializedSent = false;
 	const has = (id: unknown) => id !== undefined && id !== null;
 	return {
 		/** A tab's message as the server is to be given it, or null for one that is not sent on. */
-		fromTab(tab: Tab, text: string): string | null {
+		fromTab(tab: Tab, text: string, replay?: (msg: { tab: Tab; text: string }) => void): string | null {
 			const message = jsonObject(text);
-			if (!message || !has(message.id)) return text;
+			if (!message) return text;
+			if (!has(message.id)) {
+				if (message.method === "initialized") {
+					if (initializedSent) return null;
+					initializedSent = true;
+				}
+				return text;
+			}
 			if (typeof message.method === "string") {
+				if (message.method === "initialize") {
+					if (initCached !== null) {
+						replay?.({ tab, text: JSON.stringify({ ...initCached, id: message.id }) });
+						return null;
+					}
+					if (initInFlightId !== null) {
+						initWaiters.push({ tab, id: message.id });
+						return null;
+					}
+					const id = next++;
+					initInFlightId = id;
+					asked.set(id, { tab, id: message.id });
+					return JSON.stringify({ ...message, id });
+				}
 				const id = next++;
 				asked.set(id, { tab, id: message.id });
 				return JSON.stringify({ ...message, id });
 			}
 			return serverAsked.delete(JSON.stringify(message.id)) ? text : null;
 		},
-		/** A server's message as a tab is to be given it: `tab` is the one it is for, absent when it is for all. Null when the tab that asked is gone. */
-		fromServer(text: string): { text: string; tab?: Tab } | null {
+		/** A server's message as a tab is to be given it: `tab` is the one it is for, absent when it is for all. Extra queued `initialize` waiters are delivered via `extra`. Null when the tab that asked is gone. */
+		fromServer(text: string, extra?: (msg: { text: string; tab: Tab }) => void): { text: string; tab?: Tab } | null {
 			const message = jsonObject(text);
 			if (!message || !has(message.id)) return { text };
 			if (typeof message.method === "string") {
 				serverAsked.add(JSON.stringify(message.id));
 				return { text };
 			}
-			const route = typeof message.id === "number" ? asked.get(message.id) : undefined;
+			const serverId = typeof message.id === "number" ? message.id : undefined;
+			if (serverId !== undefined && serverId === initInFlightId) {
+				initInFlightId = null;
+				const waiters = initWaiters.splice(0);
+				const primary = asked.get(serverId);
+				asked.delete(serverId);
+				if ("result" in message && !("error" in message)) {
+					initCached = { ...message };
+				}
+				const deliveries: { text: string; tab: Tab }[] = [];
+				if (primary) deliveries.push({ text: JSON.stringify({ ...message, id: primary.id }), tab: primary.tab });
+				for (const w of waiters) deliveries.push({ text: JSON.stringify({ ...message, id: w.id }), tab: w.tab });
+				if (deliveries.length === 0) return null;
+				const [first, ...rest] = deliveries;
+				for (const item of rest) extra?.(item);
+				return first!;
+			}
+			const route = serverId !== undefined ? asked.get(serverId) : undefined;
 			if (!route) return null;
-			asked.delete(message.id as number);
+			asked.delete(serverId!);
 			return { text: JSON.stringify({ ...message, id: route.id }), tab: route.tab };
 		},
 		/** A tab closed: nothing is owed to it. */
 		forget(tab: Tab) {
 			for (const [id, route] of asked) if (route.tab === tab) asked.delete(id);
+			for (let i = initWaiters.length - 1; i >= 0; i--) {
+				if (initWaiters[i]!.tab === tab) initWaiters.splice(i, 1);
+			}
 		},
 		/** The server stopped or started anew: it answers nothing asked before, and numbers its own requests from the start. */
 		reset() {
 			asked.clear();
 			serverAsked.clear();
+			initCached = null;
+			initInFlightId = null;
+			initWaiters.length = 0;
+			initializedSent = false;
 		},
 	};
 }
@@ -345,8 +400,10 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 				}),
 			emit: (event, payload) => {
 				if (event === "lsp") {
-					const routed = lspRoutes.fromServer(payload as string);
+					const extras: { text: string; tab: ServerWebSocket<unknown> }[] = [];
+					const routed = lspRoutes.fromServer(payload as string, (item) => extras.push(item));
 					if (routed) push(event, routed.text, routed.tab);
+					for (const item of extras) push(event, item.text, item.tab);
 					return;
 				}
 				if (event === "lspState" && (payload as LspState).state !== "running") lspRoutes.reset();
@@ -470,9 +527,10 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 				const call = raw as Call;
 				let args = call.args;
 				let reply: Reply | undefined;
+				const lspReplays: { tab: ServerWebSocket<unknown>; text: string }[] = [];
 				if (call.method === "lspSend" && typeof args[0] === "string") {
-					const text = lspRoutes.fromTab(ws, args[0]);
-					// An answer to the server that another tab has already given: taken, and not sent on.
+					const text = lspRoutes.fromTab(ws, args[0], (r) => lspReplays.push(r));
+					// An answer to the server that another tab has already given, a cached/queued initialize, or duplicate initialized: taken, and not sent on.
 					if (text === null) reply = { id: call.id };
 					else args = [text, ...args.slice(1)];
 				}
@@ -523,6 +581,9 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					}
 				}
 				post(ws, JSON.stringify(reply));
+				for (const item of lspReplays) {
+					if (sockets.has(item.tab)) push("lsp", item.text, item.tab);
+				}
 			},
 		},
 	});

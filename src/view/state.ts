@@ -19,7 +19,8 @@ import { backend, inApp, on } from "./backend";
 import { removeRecentGroup, resetRecentTabs } from "./recentTabs";
 import { monaco } from "./editor/monaco";
 import { languageFor, setFormattingHost } from "./editor/languages";
-import { DEFAULT_SQL_DIALECT, isSqlLanguage } from "../shared/format";
+import { defaultExtensionForLanguage } from "../shared/languages";
+import { DEFAULT_SQL_DIALECT, fixedSqlDialectFor, isSqlLanguage, sqlDialectInfo, type SqlDialect } from "../shared/format";
 import { isDataSourceName } from "../shared/lexicalTokens";
 import { sqlBodyStart } from "../shared/sqlDataSource";
 import { getPath, SERVER_DEFAULTS } from "../shared/styleProfile";
@@ -460,7 +461,7 @@ const isKept = (path: string) => {
 	if (!doc || !was || was.model !== doc.model || was.version !== doc.model.getAlternativeVersionId()) return false;
 	return !isUntitled(path) || was.language === doc.model.getLanguageId();
 };
-const keptBases = new Map<string, { text: string; mtime: number }>();
+const keptBases = new Map<string, { text: string; mtime: number; encoding?: string }>();
 /** Counts the folders opened: what a keep learned of one folder is not put on record for the next. */
 let keptEpoch = 0;
 /** The unsaved text kept for the open folder that no document has taken up yet, by path (restoreTabs). */
@@ -488,20 +489,26 @@ function unsavedToKeep(skip?: (path: string) => boolean) {
 	if (!root) return null;
 	const keep: KeptText[] = [];
 	const versions = new Map<string, KeptVersion>();
-	const bases = new Map<string, { text: string; mtime: number }>();
+	const bases = new Map<string, { text: string; mtime: number; encoding?: string }>();
 	for (const path of snapshotUnsavedPaths()) {
 		const doc = docs.get(path);
 		if (!doc || doc.model.isDisposed() || doc.binary || skip?.(path)) continue;
 		const base = keptBases.get(path);
-		const sameBase = isUntitled(path) || (base !== undefined && base.mtime === doc.mtime && base.text === doc.savedText);
+		const docEncoding = doc.encoding && doc.encoding !== "utf-8" ? doc.encoding : undefined;
+		const sameBase = isUntitled(path) || (base !== undefined && base.mtime === doc.mtime && base.text === doc.savedText && base.encoding === docEncoding);
 		if (isKept(path) && sameBase) continue;
 		versions.set(path, versionNow(doc));
 		const text = doc.model.getValue();
 		if (isUntitled(path)) keep.push({ path, text, language: doc.model.getLanguageId() });
 		else {
 			// The file as these edits found it goes along once: the backend keeps it with the text until it is told another.
-			bases.set(path, { text: doc.savedText, mtime: doc.mtime });
-			keep.push(sameBase ? { path, text } : { path, text, saved: { text: doc.savedText, mtime: doc.mtime } });
+			const encodingToSend = docEncoding ?? (base?.encoding ? "utf-8" : undefined);
+			bases.set(path, { text: doc.savedText, mtime: doc.mtime, ...(docEncoding ? { encoding: docEncoding } : {}) });
+			keep.push(
+				sameBase
+					? { path, text }
+					: { path, text, saved: { text: doc.savedText, mtime: doc.mtime }, ...(encodingToSend ? { encoding: encodingToSend } : {}) },
+			);
 		}
 	}
 	const drop = [...keptVersions.keys()].filter((path) => !cur.dirty[path] || !docs.has(path) || skip?.(path));
@@ -815,7 +822,7 @@ async function switchFolder(
 		reconcile(lsp, null)(s.lsp);
 	});
 	session.setRoot(workspace.root);
-	if (lsp.state === "running") void session.start(workspace.root).catch(() => {});
+	if (lsp.state === "running") void session.ensureStarted(workspace.root, workspaceFolders(workspace)).catch(() => {});
 	log(`opened ${workspace.workspaceFile ?? workspace.root}`);
 	await restoreTabs();
 }
@@ -870,6 +877,14 @@ async function applyLiveWorkspaceChange(
 	}
 	if (primaryChanged) {
 		if (!keyChanged) resetChatSession(false);
+		let hadUntitled = false;
+		for (const p of [...keptVersions.keys()]) {
+			if (isUntitled(p)) {
+				keptVersions.delete(p);
+				hadUntitled = true;
+			}
+		}
+		if (hadUntitled || snapshotUnsavedPaths().some((p) => isUntitled(p))) keepUnsavedSoon(0);
 		await Promise.all([loadProject(), loadSettings()]);
 	} else {
 		await loadSettings();
@@ -1139,7 +1154,7 @@ export async function openNewWindow(target?: string): Promise<void> {
 	const opened = await guarded(() => backend.newWindow(target));
 	if (opened) return;
 	if (typeof window !== "undefined" && typeof window.open === "function") {
-		const win = window.open(window.location.href, "_blank", "noopener");
+		const win = window.open(window.location?.href ?? "", "_blank", "noopener");
 		if (!win) notify("Pop-up blocked — allow pop-ups or open this URL in a new browser tab.");
 	}
 }
@@ -1476,6 +1491,67 @@ export function effectiveSettingsForPath(path: string | null | undefined, ws: Wo
 		}
 	}
 	return workspaceBaseSettings;
+}
+
+/** Live effective settings for a document path: per-folder override in multi-root workspaces, else reactive `state.settings`. */
+export function liveSettingsForPath(path: string | null | undefined, ws: Workspace | null = snapshot(state).workspace): Settings {
+	void folderSettingsVersion();
+	if (path && !isUntitled(path) && ws && (ws.workspaceFile || workspaceFoldersOf(ws).length > 1)) {
+		const folder = folderForPath(path, ws);
+		if (folder) {
+			const cached = folderEffectiveSettings.get(canonical(folder.path));
+			if (cached) return cached;
+		}
+	}
+	return state.settings;
+}
+
+/**
+ * Updates `sqlDialect` for the active SQL document without clobbering unrelated scopes. Inspects the
+ * effective settings layers (`user` < `workspace` < `folder`) first so a secondary folder override only
+ * writes to that folder (or refuses cleanly if read-only) and never mutates `.ssl-workspace` or Primary
+ * folder settings. Returns true only when the effective dialect for `path` actually changed to `dialect`.
+ */
+export async function applySqlDialectForPath(dialect: SqlDialect, path: string | null | undefined): Promise<boolean> {
+	if (fixedSqlDialectFor(path ?? undefined)) return false;
+	const ws = snapshot(state).workspace;
+	const folder = ws && path && !isUntitled(path) ? folderForPath(path, ws) : null;
+	const isDistinctFolder = Boolean(folder && ws && (Boolean(ws.workspaceFile) || canonical(folder.path) !== canonical(ws.root)));
+	const layers = await backend.settings(folder?.path).catch(() => null);
+
+	// 1. Folder layer overrides sqlDialect for this file -> update ONLY this folder (never touch workspace/Primary).
+	if (isDistinctFolder && folder && layers?.folder?.sqlDialect !== undefined) {
+		if (isPathReadOnly(folder.path, ws)) {
+			const actual = sqlDialectInfo(liveSettingsForPath(path).sqlDialect);
+			notify(`Cannot switch SQL dialect: “${folder.name}” is read-only and its folder settings keep ${actual.label} active.`, "error");
+			return false;
+		}
+		const savedFolder = await saveSetting({ sqlDialect: dialect }, "folder", folder.path);
+		return Boolean(savedFolder && liveSettingsForPath(path).sqlDialect === dialect);
+	}
+
+	// 2. Workspace layer overrides sqlDialect -> update Workspace if writable, else distinct writable Folder, else refuse cleanly.
+	if (ws && layers?.workspace?.sqlDialect !== undefined) {
+		if (!isWorkspaceSettingsReadOnly(ws)) {
+			const savedWs = await saveSetting({ sqlDialect: dialect }, "workspace");
+			return Boolean(savedWs && liveSettingsForPath(path).sqlDialect === dialect);
+		}
+		if (isDistinctFolder && folder && !isPathReadOnly(folder.path, ws)) {
+			const savedFolder = await saveSetting({ sqlDialect: dialect }, "folder", folder.path);
+			return Boolean(savedFolder && liveSettingsForPath(path).sqlDialect === dialect);
+		}
+		const actual = sqlDialectInfo(liveSettingsForPath(path).sqlDialect);
+		notify(`Cannot switch SQL dialect: read-only workspace settings keep ${actual.label} active.`, "error");
+		return false;
+	}
+
+	// 3. No Workspace/Folder override -> write User scope only.
+	const savedUser = await saveSetting({ sqlDialect: dialect });
+	if (!savedUser) return false;
+	if (liveSettingsForPath(path).sqlDialect === dialect) return true;
+	const actual = sqlDialectInfo(liveSettingsForPath(path).sqlDialect);
+	notify(`Saved user SQL dialect, but a read-only workspace or folder override still keeps ${actual.label} active.`, "error");
+	return false;
 }
 
 /** Applies the active editor file's effective folder settings onto `state.settings` without altering `layout`. */
@@ -2100,10 +2176,15 @@ function attachKept(path: string, kept: KeptText, file: { text: string; mtime: n
 	const mtime = same ? file!.mtime : kept.saved && kept.saved.mtime !== file?.mtime ? kept.saved.mtime : -1;
 	const base = { text: kept.saved?.text ?? "", mtime };
 	const doc = attach(path, kept.text, base);
-	if (file && !file.binary) doc.encoding = file.encoding;
+	const fileEncoding = file && !file.binary ? file.encoding : undefined;
+	const restoredEncoding =
+		!fileEncoding || (kept.encoding && kept.encoding !== "utf-8" && (same || fileEncoding === "utf-8"))
+			? (kept.encoding ?? fileEncoding)
+			: fileEncoding;
+	if (restoredEncoding) doc.encoding = restoredEncoding;
 	// The backend has this text already, with this file under it.
 	keptVersions.set(path, { model: doc.model, version: doc.model.getAlternativeVersionId() });
-	if (kept.saved) keptBases.set(path, { text: kept.saved.text, mtime: kept.saved.mtime });
+	if (kept.saved) keptBases.set(path, { text: kept.saved.text, mtime: kept.saved.mtime, ...(restoredEncoding && restoredEncoding !== "utf-8" ? { encoding: restoredEncoding } : {}) });
 	setState((s) => {
 		s.dirty[path] = true;
 		if (file && !same) s.conflicts[path] = true;
@@ -2141,26 +2222,31 @@ setFormattingHost({
 		await readDataSource(doc);
 		return doc.sqlBodyLine;
 	},
-	options: () => ({
-		printWidth: Number(getPath(state.settings.ssl, "format.maxLineLength") ?? SERVER_DEFAULTS.format.maxLineLength),
-		sqlDialect: state.settings.sqlDialect ?? DEFAULT_SQL_DIALECT,
-		sqlKeywordCase: getPath(state.settings.ssl, "format.sql.keywordCase") ?? SERVER_DEFAULTS.format.sql.keywordCase,
-	}),
-	formatSsl: async (code) => {
+	options: (path) => {
+		const s = liveSettingsForPath(path, snapshot(state).workspace);
+		return {
+			printWidth: Number(getPath(s.ssl, "format.maxLineLength") ?? SERVER_DEFAULTS.format.maxLineLength),
+			sqlDialect: s.sqlDialect ?? DEFAULT_SQL_DIALECT,
+			sqlKeywordCase: getPath(s.ssl, "format.sql.keywordCase") ?? SERVER_DEFAULTS.format.sql.keywordCase,
+		};
+	},
+	formatSsl: async (code, path) => {
 		if (state.lsp.state !== "running") {
 			return { ok: false, error: "Start or restart the language server to format SSL code.", lspOffline: true };
 		}
 		try {
-			const indentStyle = getPath(state.settings.ssl, "format.indentStyle") ?? SERVER_DEFAULTS.format.indentStyle;
-			const tabSize = Number(getPath(state.settings.ssl, "format.indentSize") ?? SERVER_DEFAULTS.format.indentSize);
+			const s = liveSettingsForPath(path, snapshot(state).workspace);
+			const indentStyle = getPath(s.ssl, "format.indentStyle") ?? SERVER_DEFAULTS.format.indentStyle;
+			const tabSize = Number(getPath(s.ssl, "format.indentSize") ?? SERVER_DEFAULTS.format.indentSize);
 			const input = code.replace(/\r\n/g, "\n");
 			const normalized = input.endsWith("\n") ? input : `${input}\n`;
-			const formatted = await session.formatText(normalized, { tabSize, insertSpaces: indentStyle === "space" });
+			const formatted = await session.formatText(normalized, { tabSize, insertSpaces: indentStyle === "space" }, path);
 			return { ok: true, text: formatted };
 		} catch (err: any) {
 			return { ok: false, error: String(err?.message ?? err) };
 		}
 	},
+	isReadOnly: (p) => isPathReadOnly(p, snapshot(state).workspace),
 	onError: (error, path) => notify(`Could not format ${displayName(path)}: ${error}`, "error"),
 	onNotice: (message) => notify(message),
 });
@@ -2419,7 +2505,7 @@ export async function closeTab(path: string, group = snapshot(state).activeGroup
 	if (!curBefore.groups[group]?.tabs.includes(path)) return true;
 	// A pinned tab stays until it is let go: a close by key or by pointer says so and leaves it.
 	if (curBefore.groups[group]!.pinned?.includes(path) && !options.pinned) {
-		notify(`${baseName(path)} is pinned. Unpin it to close it: right-click its tab.`);
+		notify(`${displayName(path)} is pinned. Unpin it to close it: right-click its tab.`);
 		return false;
 	}
 	let closePath = path;
@@ -2973,7 +3059,7 @@ export async function save(
 		const ws = snapshot(state).workspace;
 		const writableBase = ws ? (workspaceFolders(ws).find((f) => !isPathReadOnly(f.path, ws))?.path ?? ws.root) : undefined;
 		const root = writableBase ?? ws?.root;
-		const suggested = `${displayName(path)}.ssl`;
+		const suggested = `${displayName(path)}${defaultExtensionForLanguage(doc.model.getLanguageId())}`;
 		const entered = (await ask(root ? "Save file as (relative to workspace, or absolute path)" : "Save file as (absolute path)", suggested))?.trim();
 		if (!entered) return false;
 		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
@@ -3000,6 +3086,17 @@ export async function save(
 			if (answer !== "Overwrite") return false;
 			if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
 		}
+		const curBeforeFormat = snapshot(state);
+		if (
+			options.format !== false &&
+			liveSettingsForPath(target, curBeforeFormat.workspace).formatOnSave &&
+			doc.model.getLanguageId() === "ssl" &&
+			languageFor(target) === "ssl" &&
+			curBeforeFormat.lsp.state === "running"
+		) {
+			await formatChanged(doc);
+			if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
+		}
 		const version = doc.model.getAlternativeVersionId();
 		const text = doc.model.getValue();
 		const created = await guarded(async () => {
@@ -3015,7 +3112,7 @@ export async function save(
 		let wasBinary = false;
 		if (existing && !existing.model.isDisposed()) {
 			wasBinary = Boolean(existing.binary);
-			existing.encoding = "utf-8";
+			existing.encoding = created.encoding ?? existing.encoding ?? doc.encoding ?? "utf-8";
 			existing.binary = undefined;
 			existing.savedText = text;
 			existing.mtime = created.mtime;
@@ -3034,7 +3131,7 @@ export async function save(
 			realDoc = existing;
 		} else {
 			realDoc = attach(target, currentText, { text, mtime: created.mtime });
-			realDoc.encoding = "utf-8";
+			realDoc.encoding = created.encoding ?? doc.encoding ?? "utf-8";
 		}
 		setState((s) => {
 			for (const g of s.groups) {
@@ -3076,7 +3173,8 @@ export async function save(
 	if (!(await settleConflict(doc, options.unasked))) return false;
 	if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
 	const curBeforeFormat = snapshot(state);
-	if (options.format !== false && curBeforeFormat.settings.formatOnSave && doc.model.getLanguageId() === "ssl" && curBeforeFormat.lsp.state === "running") {
+	const docSettings = liveSettingsForPath(path, curBeforeFormat.workspace);
+	if (options.format !== false && docSettings.formatOnSave && doc.model.getLanguageId() === "ssl" && curBeforeFormat.lsp.state === "running") {
 		await formatChanged(doc);
 		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
 	}
@@ -3084,7 +3182,7 @@ export async function save(
 	// A table Excel wrote keeps its bare LF inside cells: the model made every line end of it CRLF when it was opened.
 	const text = tableTextToWrite(path, doc.model.getValue(), doc.savedText);
 	// "It was read as text": a file that holds a zero byte the user typed is still theirs to save.
-	let result: { mtime: number };
+	let result: { mtime: number; encoding?: string };
 	try {
 		result = await backend.write(path, text, true, doc.encoding);
 	} catch (e: any) {
@@ -3099,6 +3197,7 @@ export async function save(
 	doc.savedText = text;
 	doc.savedVersion = version;
 	doc.mtime = result.mtime;
+	if (result.encoding) doc.encoding = result.encoding;
 	const stillDirty = doc.model.getAlternativeVersionId() !== version && doc.model.getValue() !== text;
 	setState((s) => {
 		s.dirty[path] = stillDirty;
@@ -3372,7 +3471,33 @@ export async function revert(path: string) {
 	applyFileToDoc(path, doc, file);
 }
 
-on("fileChanged", ({ path }) => fileChangedOnDisk(path));
+const WATCHER_TREE_DEBOUNCE_MS = 60;
+let watcherTreeTimer: ReturnType<typeof setTimeout> | undefined;
+let watcherTreeRoot: string | undefined;
+
+function cancelWatcherTreeRefresh() {
+	if (watcherTreeTimer !== undefined) {
+		clearTimeout(watcherTreeTimer);
+		watcherTreeTimer = undefined;
+	}
+	watcherTreeRoot = undefined;
+}
+
+function scheduleWatcherTreeRefresh(root: string | undefined) {
+	watcherTreeRoot = root;
+	if (watcherTreeTimer !== undefined) return;
+	watcherTreeTimer = setTimeout(() => {
+		watcherTreeTimer = undefined;
+		const expectedRoot = watcherTreeRoot;
+		watcherTreeRoot = undefined;
+		if (snapshot(state).workspace?.root !== expectedRoot) return;
+		setState((s) => {
+			s.treeVersion += 1;
+		});
+	}, WATCHER_TREE_DEBOUNCE_MS);
+}
+
+on("fileChanged", ({ path }) => fileChangedOnDisk(path, { deferTree: true }));
 
 /** Files the app itself is about to change on disk, and will see to afterwards: what the watcher says of them meanwhile is not news. */
 const awaited = new Set<string>();
@@ -3388,14 +3513,19 @@ export async function changingOnDisk<T>(path: string, change: () => Promise<T>):
 }
 
 /** A file was changed on disk by something other than a save here: the tree, the language server and an open copy follow. */
-export async function fileChangedOnDisk(changed: string) {
+export async function fileChangedOnDisk(changed: string, options?: { deferTree?: boolean }) {
 	const path = canonical(changed);
 	if (awaited.has(path)) return;
 	const startRoot = snapshot(state).workspace?.root;
 	invalidateImageCache(path);
-	setState((s) => {
-		s.treeVersion += 1;
-	});
+	if (options?.deferTree) {
+		scheduleWatcherTreeRefresh(startRoot);
+	} else {
+		cancelWatcherTreeRefresh();
+		setState((s) => {
+			s.treeVersion += 1;
+		});
+	}
 	const doc = docs.get(path);
 	// The kinds of file the server asks to be told about.
 	const script = isScript(path);
@@ -3464,6 +3594,7 @@ export async function handleRemoteWorkspaceChange(workspace: Workspace | null): 
 
 	if (!workspace) {
 		if (!curWs) return;
+		cancelWatcherTreeRefresh();
 		resetAssists();
 		resetBuildRuns();
 		closeReview();
@@ -3556,16 +3687,16 @@ export async function handleRemoteWorkspaceChange(workspace: Workspace | null): 
 		invalidateImageCache();
 		for (const doc of oldDocs) disposeDoc(doc);
 		session.reset();
-		session.setRoot(workspace.root, workspaceFolders(workspace));
 		await Promise.all([loadSettings(true), loadProject()]);
 		if (seq !== remoteWorkspaceSeq || foldersOpening > 0) return;
+		session.setRoot(workspace.root, workspaceFolders(workspace));
 		const lsp = await backend.lspState().catch(() => null);
 		if (seq !== remoteWorkspaceSeq || foldersOpening > 0) return;
 		if (lsp) {
 			setState((s) => {
 				reconcile(lsp, null)(s.lsp);
 			});
-			if (lsp.state === "running") void session.start(workspace.root).catch(() => {});
+			if (lsp.state === "running") void session.ensureStarted(workspace.root, workspaceFolders(workspace)).catch(() => {});
 		}
 		await restoreTabs();
 		if (hadWs && seq === remoteWorkspaceSeq) notify(`Switched to workspace “${workspace.name}” in another tab.`);
@@ -3609,6 +3740,14 @@ export async function handleRemoteWorkspaceChange(workspace: Workspace | null): 
 	} else if (primaryChanged) {
 		if (folderRemoved) pruneDebugStateForWorkspace(workspace, false);
 		resetChatSession(false);
+		let hadUntitled = false;
+		for (const p of [...keptVersions.keys()]) {
+			if (isUntitled(p)) {
+				keptVersions.delete(p);
+				hadUntitled = true;
+			}
+		}
+		if (hadUntitled || snapshotUnsavedPaths().some((p) => isUntitled(p))) keepUnsavedSoon(0);
 		await migrateDebugWorkspaceKey(canonical(nextKey), workspace.root, nextKey);
 	} else if (folderRemoved) {
 		pruneDebugStateForWorkspace(workspace);

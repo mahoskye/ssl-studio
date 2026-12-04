@@ -34,7 +34,7 @@ import {
 	type OpenText,
 	type SearchOptions,
 } from "../shared/searchPattern";
-import { createFileFilter, globMatcher } from "../shared/fileGlob";
+import { createMultiRootFileFilter, globMatcher } from "../shared/fileGlob";
 import { replaceSafeInText } from "../shared/menuBar";
 import { renameReplacing } from "./atomic";
 import { decode, encode, encodingOf, isEncoding, looksBinary, textOf, type Encoding } from "./encoding";
@@ -72,7 +72,10 @@ function loadGitignoreMatcher(root: string): ((relPath: string) => boolean) | nu
 		const dirOnly = pat.endsWith("/");
 		pat = pat.replace(/\/+$/, "");
 		if (!pat) continue;
-		const escaped = pat.replace(/,/g, "[,]");
+		// .gitignore does not support comma lists or `{a,b}` brace globs; escape them literally for `globMatcher`.
+		const escaped = pat.replace(/\[([,{}*?[ ])\]|([,{}])/g, (_m, mark?: string, ch?: string) =>
+			mark !== undefined ? `[[]${mark === "," || mark === "{" || mark === "}" ? `[${mark}]` : mark}]` : `[${ch}]`,
+		);
 		rules.push({ negated, dirOnly, test: globMatcher(escaped) });
 	}
 	if (!rules.length) return null;
@@ -330,14 +333,25 @@ export async function heldAcrossPaths<T>(paths: string[], work: () => Promise<T>
 	}
 }
 
+export function shouldIgnoreWatchEvent(event: string, rel: string): boolean {
+	// The `.git` folder itself appearing or going (git init, a clone, a repository removed) is told of, so
+	// that source control asks git again; what changes inside it is not.
+	const repository = event === "rename" && rel === ".git";
+	return !repository && (rel.split(/[\\/]/).some((part) => SKIP.has(part)) || rel.endsWith(TMP_SUFFIX));
+}
+
 export class WorkspaceFiles {
 	readonly root: string;
 	readonly realRoot: string;
 	private watcher?: FSWatcher;
+	private watchTimer?: ReturnType<typeof setTimeout>;
+	private watchPending = new Set<string>();
 	/** How long work on a folder waits for the saves inside it to stop coming, in milliseconds. */
 	static quietMs = 10_000;
 	/** Safety time budget (ms) for `search()` across workspace files. */
 	static searchTimeoutMs = SEARCH_TIMEOUT_MS;
+	/** Coalesce window (ms) for deduplicating burst OS watcher events per path. */
+	static watchCoalesceMs = 30;
 	/** How a folder is moved: the system's rename, once. Here so that a test can make it fail as Windows does. */
 	static moveFolder: (from: string, to: string) => void = renameSync;
 
@@ -638,7 +652,7 @@ export class WorkspaceFiles {
 			throw new Error(`${relative(this.root, full)}: ${e?.message ?? e}`);
 		}
 		await this.atomicWriteFile(full, bytes, prevMode);
-		return { mtime: statSync(full).mtimeMs };
+		return { mtime: statSync(full).mtimeMs, encoding };
 	}
 
 	async create(path: string, kind: "file" | "dir") {
@@ -655,20 +669,24 @@ export class WorkspaceFiles {
 			if (exists) throw new Error(`already exists: ${relative(this.root, full)}`);
 			if (kind === "dir") {
 				mkdirSync(dirname(full), { recursive: true });
+				this.markOwnWrite(full);
 				try {
 					mkdirSync(full);
 				} catch (e: any) {
 					if (e?.code === "EEXIST") throw new Error(`already exists: ${relative(this.root, full)}`);
 					throw e;
 				}
+				this.markOwnWrite(full);
 			} else {
 				mkdirSync(dirname(full), { recursive: true });
+				this.markOwnWrite(full);
 				try {
 					await writeFile(full, "", { flag: "wx" });
 				} catch (e: any) {
 					if (e?.code === "EEXIST") throw new Error(`already exists: ${relative(this.root, full)}`);
 					throw e;
 				}
+				this.markOwnWrite(full);
 			}
 		});
 	}
@@ -716,8 +734,12 @@ export class WorkspaceFiles {
 				}
 				if (targetExists) throw new Error(`already exists: ${relative(this.root, target)}`);
 			}
+			// Verify source exists before creating any target parent directories (never leave orphan folders on ENOENT).
+			lstatSync(source);
 			// A name with a folder in it moves the file there, and the folder is made if it is not there yet.
 			mkdirSync(dirname(target), { recursive: true });
+			this.markOwnWrite(source);
+			this.markOwnWrite(target);
 			// A folder is moved in this one turn, with no second try. That nothing in it is being saved was looked at
 			// in this turn (`quiet`), and holds only until the turn ends: tried again after a wait, as a file's rename is
 			// on Windows, a save asked for in between brought the old folder back with that one file in it, and both
@@ -725,6 +747,8 @@ export class WorkspaceFiles {
 			// rename can wait and try again.
 			if (isFolder(source)) WorkspaceFiles.moveFolder(source, target);
 			else await renameReplacing(source, target);
+			this.markOwnWrite(source);
+			this.markOwnWrite(target);
 		});
 	}
 
@@ -789,9 +813,13 @@ export class WorkspaceFiles {
 				if (e?.code !== "ENOENT") throw e;
 			}
 			if (targetExists) throw new Error(`already exists: ${relative(this.root, target)}`);
+			// Verify source exists before creating target parent directories (never leave orphan folders on ENOENT).
+			lstatSync(source);
 			mkdirSync(dirname(target), { recursive: true });
+			this.markOwnWrite(target);
 			try {
 				await cp(source, target, { recursive: true, errorOnExist: true, force: false });
+				this.markOwnWrite(target);
 			} catch (e: any) {
 				if (e?.code !== "EEXIST" && e?.code !== "ERR_FS_CP_EEXIST") {
 					try {
@@ -874,7 +902,7 @@ export class WorkspaceFiles {
 		if (noFiles && !texts.length) return answer([], false);
 		const isRegex = Boolean(options.regex);
 		const pattern = open && isRegex ? withGroups(searchPattern(query, options)) : searchPattern(query, options);
-		const filter = createFileFilter(options.include, options.exclude);
+		const filter = createMultiRootFileFilter(options.include, options.exclude);
 		const normRel = (p: string) => p.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
 		const pathSet =
 			options.paths !== undefined
@@ -963,7 +991,7 @@ export class WorkspaceFiles {
 				if (!matched) continue;
 			}
 			if (gitignored && gitignored(relPath)) continue;
-			if (!filter(relPath) && (!folderPrefix || !filter(prefixedRel))) continue;
+			if (!filter(relPath, folderPrefix ? prefixedRel : undefined)) continue;
 			if (openKeys.size && openKeys.has(key)) continue;
 			try {
 				const st = statSync(path);
@@ -1082,20 +1110,38 @@ export class WorkspaceFiles {
 	}
 
 	watch(onChange: (path: string) => void) {
-		this.watcher?.close();
-		this.watcher = undefined;
+		this.close();
 		try {
 			const watcher = watch(this.root, { recursive: true }, (event, name) => {
+				if (this.watcher !== watcher) return;
 				if (!name) return;
 				const rel = String(name);
-				// The `.git` folder itself appearing or going (git init, a clone, a repository removed) is told of, so
-				// that source control asks git again; what changes inside it is not.
-				const repository = event === "rename" && rel === ".git";
-				if (!repository && (rel.split(/[\\/]/).some((part) => SKIP.has(part)) || rel.endsWith(TMP_SUFFIX))) return;
+				if (shouldIgnoreWatchEvent(event, rel)) return;
 				const path = join(this.root, rel);
 				const own = sharedOwnWrites.get(fileKey(path));
 				if (own && Date.now() - own < 1500) return;
-				onChange(path);
+				const delay = WorkspaceFiles.watchCoalesceMs;
+				if (delay <= 0) {
+					onChange(path);
+					return;
+				}
+				this.watchPending.add(path);
+				if (this.watchTimer !== undefined) return;
+				this.watchTimer = setTimeout(() => {
+					this.watchTimer = undefined;
+					if (this.watcher !== watcher) {
+						this.watchPending.clear();
+						return;
+					}
+					const batch = [...this.watchPending];
+					this.watchPending.clear();
+					for (const changedPath of batch) {
+						if (this.watcher !== watcher) return;
+						const recentOwn = sharedOwnWrites.get(fileKey(changedPath));
+						if (recentOwn && Date.now() - recentOwn < 1500) continue;
+						onChange(changedPath);
+					}
+				}, delay);
 			});
 			watcher.on("error", () => {
 				// Async watcher errors must never crash the host process.
@@ -1107,6 +1153,11 @@ export class WorkspaceFiles {
 	}
 
 	close() {
+		if (this.watchTimer !== undefined) {
+			clearTimeout(this.watchTimer);
+			this.watchTimer = undefined;
+		}
+		this.watchPending.clear();
 		this.watcher?.close();
 		this.watcher = undefined;
 	}
