@@ -495,18 +495,25 @@ describe("Core Pattern, Encoding, Boundaries, RPC & Failure Modes", () => {
 
 				// ERR-09: Binary, PNG image, and >4 MiB files are never corrupted
 				expect(await backend.api.replace("old", "new", {}, [binPath, imgPath, bigPath])).toEqual([]);
+			} finally {
+				backend.dispose();
+			}
 
-				// ERR-06: History keep failure aborts replace without touching file
-				rmSync(join(data, "history"), { recursive: true, force: true });
-				mkdirSync(data, { recursive: true });
-				writeFileSync(join(data, "history"), "blocker-file\n");
+			// ERR-06: History keep failure aborts replace without touching file
+			// (Disposed previous backend first so Windows releases the SQLite handle before replacing data/history with a blocking file.)
+			rmSync(join(data, "history"), { recursive: true, force: true });
+			mkdirSync(data, { recursive: true });
+			writeFileSync(join(data, "history"), "blocker-file\n");
+			const backend2 = createBackend(host, root);
+			try {
+				await backend2.ready;
 				const beforeUtf16 = Buffer.from(readFileSync(utf16Path));
-				const histErr = await backend.api.replace("new_val", "later_val", {}, [utf16Path]);
+				const histErr = await backend2.api.replace("new_val", "later_val", {}, [utf16Path]);
 				expect(histErr[0]?.count).toBe(0);
 				expect(histErr[0]?.error).toBeTruthy();
 				expect(Buffer.from(readFileSync(utf16Path)).equals(beforeUtf16)).toBe(true);
 			} finally {
-				backend.dispose();
+				backend2.dispose();
 			}
 		});
 	});

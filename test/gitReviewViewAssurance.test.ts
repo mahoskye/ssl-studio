@@ -249,15 +249,13 @@ async function withMockBackendWs<T>(
 	};
 	(globalThis as any).window.location = nextLoc;
 	(globalThis as any).location = nextLoc;
-	const { connect } = await import("../src/view/backend");
-	connect();
-	const deadline = Date.now() + 2000;
-	while (clients.size === 0 && Date.now() < deadline) await Bun.sleep(5);
 	const push = <K extends keyof BackendEvents>(event: K, payload: BackendEvents[K]) => {
 		const msg = JSON.stringify({ event, payload });
 		for (const ws of clients) ws.send(msg);
 	};
 	try {
+		const { connect } = await import("../src/view/backend");
+		await connect();
 		return await fn({ push });
 	} finally {
 		for (const ws of clients) {

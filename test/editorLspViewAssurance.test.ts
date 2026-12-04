@@ -671,7 +671,7 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 	});
 
 	test("[REQ-09] B6: multi-cursor SSL comment toggle merges boundary-sharing line ranges instead of dropping lines", async () => {
-		const { loadGrammar } = await import("../src/view/editor/textmate");
+		const { loadGrammar, resetGrammarForTest } = await import("../src/view/editor/textmate");
 		const monacoMod = await import("../src/view/editor/monaco");
 
 		// Use fetch shim so loadGrammar + loadLanguageConfiguration read from src/view/public/.
@@ -687,28 +687,31 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 		} finally {
 			globalThis.fetch = origFetch;
 		}
-
-		const model = createFakeModel("a := 1;\nb := 2;\nc := 3;\nd := 4;\n", "ssl", makeUri("file", "/ws/multi.ssl"));
-		// Two non-overlapping selections sharing line 2: L2:C1..C3 and L2:C5..L4:C2.
-		const selections = [new FakeSelection(2, 1, 2, 3), new FakeSelection(2, 5, 4, 2)];
-		const fakeEditor: any = {
-			getModel: () => model,
-			getSelections: () => selections,
-			pushUndoStop: () => {},
-			executeEdits: (_src: string, edits: { range: FakeRange; text: string }[]) => {
-				model.pushEditOperations([], edits);
-				return true;
-			},
-		};
-		const ran = toggleSslComment(fakeEditor, { of: "lines", how: "toggle" });
-		expect(ran).toBe(true);
-		const out = model.getLinesContent();
-		// Lines 2, 3, AND 4 must all be commented — none dropped after boundary line 2!
-		expect(out[0]).toBe("a := 1;");
-		expect(out[1]).toBe("/* b := 2;");
-		expect(out[2]).toBe("/* c := 3;");
-		expect(out[3]).toBe("/* d := 4;");
-		model.dispose();
+		try {
+			const model = createFakeModel("a := 1;\nb := 2;\nc := 3;\nd := 4;\n", "ssl", makeUri("file", "/ws/multi.ssl"));
+			// Two non-overlapping selections sharing line 2: L2:C1..C3 and L2:C5..L4:C2.
+			const selections = [new FakeSelection(2, 1, 2, 3), new FakeSelection(2, 5, 4, 2)];
+			const fakeEditor: any = {
+				getModel: () => model,
+				getSelections: () => selections,
+				pushUndoStop: () => {},
+				executeEdits: (_src: string, edits: { range: FakeRange; text: string }[]) => {
+					model.pushEditOperations([], edits);
+					return true;
+				},
+			};
+			const ran = toggleSslComment(fakeEditor, { of: "lines", how: "toggle" });
+			expect(ran).toBe(true);
+			const out = model.getLinesContent();
+			// Lines 2, 3, AND 4 must all be commented — none dropped after boundary line 2!
+			expect(out[0]).toBe("a := 1;");
+			expect(out[1]).toBe("/* b := 2;");
+			expect(out[2]).toBe("/* c := 3;");
+			expect(out[3]).toBe("/* d := 4;");
+			model.dispose();
+		} finally {
+			resetGrammarForTest();
+		}
 	});
 
 	test("[REQ-22] B7: closing a pinned untitled tab displays 'Untitled-1' without raw 'untitled:' prefix", async () => {
@@ -1149,7 +1152,7 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 	});
 
 	test("[REQ-09] [ERR-08] toggleSslComment aborts all edits and notifies when any opener would land inside an SSL string", async () => {
-		const { loadGrammar } = await import("../src/view/editor/textmate");
+		const { loadGrammar, resetGrammarForTest } = await import("../src/view/editor/textmate");
 		const monacoMod = await import("../src/view/editor/monaco");
 		const origFetch = globalThis.fetch;
 		(globalThis as any).fetch = async (url: string) => new Response(readFileSync(join(import.meta.dir, "../src/view/public", url.replace(/^\//, ""))));
@@ -1159,22 +1162,26 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 		} finally {
 			globalThis.fetch = origFetch;
 		}
-		const model = createFakeModel('s := "line one\nline two";\n', "ssl", makeUri("file", "/ws/str.ssl"));
-		let editCalls = 0;
-		const fakeEditor: any = {
-			getModel: () => model,
-			getSelections: () => [new FakeSelection(2, 1, 2, 1)],
-			pushUndoStop: () => {},
-			executeEdits: () => {
-				editCalls++;
-				return true;
-			},
-		};
-		expect(toggleSslComment(fakeEditor, { of: "lines", how: "toggle" })).toBe(true);
-		flush();
-		expect(editCalls).toBe(0);
-		expect(snapshot(state).messages.some((m) => /inside a string/i.test(m.text))).toBe(true);
-		model.dispose();
+		try {
+			const model = createFakeModel('s := "line one\nline two";\n', "ssl", makeUri("file", "/ws/str.ssl"));
+			let editCalls = 0;
+			const fakeEditor: any = {
+				getModel: () => model,
+				getSelections: () => [new FakeSelection(2, 1, 2, 1)],
+				pushUndoStop: () => {},
+				executeEdits: () => {
+					editCalls++;
+					return true;
+				},
+			};
+			expect(toggleSslComment(fakeEditor, { of: "lines", how: "toggle" })).toBe(true);
+			flush();
+			expect(editCalls).toBe(0);
+			expect(snapshot(state).messages.some((m) => /inside a string/i.test(m.text))).toBe(true);
+			model.dispose();
+		} finally {
+			resetGrammarForTest();
+		}
 	});
 
 	test("[REQ-10] [KNOB-02] [STATE-05] sslIndent respects default opt-out, adjusts indent on Enter/; when enabled, and drops stale/drifted replies", async () => {

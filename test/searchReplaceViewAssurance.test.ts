@@ -773,8 +773,8 @@ describe("Keyboard Routing, Shortcuts & B3/Q4 [REQ-02][REQ-03][REQ-10][KNOB-01][
 				return null;
 			}
 		}
-		if (!hadHTMLElement) (globalThis as any).HTMLElement = FakeEl;
-		if (!hadElement) (globalThis as any).Element = (globalThis as any).HTMLElement;
+		(globalThis as any).HTMLElement = FakeEl;
+		(globalThis as any).Element = FakeEl;
 
 		const beforeCount = windowListeners.get("keydown")?.size ?? 0;
 		installKeys();
@@ -787,15 +787,14 @@ describe("Keyboard Routing, Shortcuts & B3/Q4 [REQ-02][REQ-03][REQ-10][KNOB-01][
 			openedMenuIdx = idx;
 		});
 		try {
-			const ElCtor = (globalThis as any).Element;
-			const inSearchTarget = Object.assign(new ElCtor(), {
+			const inSearchTarget = Object.assign(new FakeEl(), {
 				tagName: "INPUT",
 				closest(sel: string) {
 					if (sel === '[data-panel="search"]') return {};
 					return null;
 				},
 			});
-			const outsideTarget = Object.assign(new ElCtor(), {
+			const outsideTarget = Object.assign(new FakeEl(), {
 				tagName: "DIV",
 				closest() {
 					return null;

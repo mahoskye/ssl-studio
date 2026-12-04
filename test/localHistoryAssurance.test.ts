@@ -443,13 +443,15 @@ describe("Spec-Derived Backend Contracts [REQ-01..09][REQ-15..18][CTR-01..06][CT
 			expect(computeLineDelta("a\r\nb\r\n", "a\nb\n")).toEqual({ added: 0, removed: 0 });
 			expect(computeLineDelta("a\rb\r", "a\nb\n")).toEqual({ added: 0, removed: 0 });
 
-			// STATE-07: External DB unlink is detected via dev/ino and cleanly reopened on next write.
-			unlinkSync(dbPath);
-			for (const suffix of ["-wal", "-shm"]) rmSync(`${dbPath}${suffix}`, { force: true });
-			expect(hist.list(fileA)).toEqual([]);
-			expect(await hist.record(fileA, ":RETURN 'reborn';\n", 5000, "save")).toBe(true);
-			expect(hist.list(fileA).length).toBe(1);
-			expect(await hist.read(fileA, "5000-0")).toBe(":RETURN 'reborn';\n");
+			// STATE-07: External DB unlink while handle is open is detected via dev/ino and cleanly reopened on next write (POSIX; Windows locks open SQLite handles against unlink).
+			if (process.platform !== "win32") {
+				unlinkSync(dbPath);
+				for (const suffix of ["-wal", "-shm"]) rmSync(`${dbPath}${suffix}`, { force: true });
+				expect(hist.list(fileA)).toEqual([]);
+				expect(await hist.record(fileA, ":RETURN 'reborn';\n", 5000, "save")).toBe(true);
+				expect(hist.list(fileA).length).toBe(1);
+				expect(await hist.read(fileA, "5000-0")).toBe(":RETURN 'reborn';\n");
+			}
 		} finally {
 			hist.close();
 		}
@@ -522,14 +524,21 @@ describe("Spec-Derived Backend Contracts [REQ-01..09][REQ-15..18][CTR-01..06][CT
 				await backend.api.trash(file);
 				expect(existsSync(file)).toBe(false);
 				expect((await backend.api.history(file)).length).toBeGreaterThanOrEqual(2);
+			} finally {
+				backend.dispose();
+			}
 
-				// ERR-04: Unwritable history base -> write() still succeeds and emits historyNotKept ONCE per failure cause, resetting on recovery.
-				writeFileSync(file, ":RETURN 'pre';\n");
-				rmSync(join(data, "history"), { recursive: true, force: true });
-				writeFileSync(join(data, "history"), "blocking file");
+			// ERR-04: Unwritable history base -> write() still succeeds and emits historyNotKept ONCE per failure cause, resetting on recovery.
+			// (Disposed previous backend first so Windows releases the SQLite handle before replacing data/history with a blocking file.)
+			writeFileSync(file, ":RETURN 'pre';\n");
+			rmSync(join(data, "history"), { recursive: true, force: true });
+			writeFileSync(join(data, "history"), "blocking file");
+			const backend2 = createBackend(host, ws);
+			try {
+				await backend2.ready;
 				const noticeBefore = notices.length;
-				await backend.api.write(file, ":RETURN 'saved-while-blocked-1';\n");
-				await backend.api.write(file, ":RETURN 'saved-while-blocked-2';\n");
+				await backend2.api.write(file, ":RETURN 'saved-while-blocked-1';\n");
+				await backend2.api.write(file, ":RETURN 'saved-while-blocked-2';\n");
 				expect(readFileSync(file, "utf8")).toBe(":RETURN 'saved-while-blocked-2';\n");
 				// Exactly ONE historyNotKept notice emitted despite 2 consecutive failing saves.
 				expect(notices.length - noticeBefore).toBe(1);
@@ -539,10 +548,10 @@ describe("Spec-Derived Backend Contracts [REQ-01..09][REQ-15..18][CTR-01..06][CT
 
 				// Remove blocker -> next save writes snapshot and clears the latch!
 				rmSync(join(data, "history"), { force: true });
-				await backend.api.write(file, ":RETURN 'recovered';\n");
-				expect((await backend.api.history(file)).length).toBe(1);
+				await backend2.api.write(file, ":RETURN 'recovered';\n");
+				expect((await backend2.api.history(file)).length).toBe(1);
 			} finally {
-				backend.dispose();
+				backend2.dispose();
 			}
 		});
 	});
