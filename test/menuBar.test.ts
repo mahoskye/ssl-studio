@@ -148,13 +148,13 @@ describe("what an entry needs", () => {
 		expect(missing(named("File", "Settings…"), nothing)).toBe("");
 		expect(missing(named("Run", "Debugger Settings…"), nothing)).toBe("");
 		expect(missing(named("Help", "About SSL Studio"), nothing)).toBe("");
-		expect(missing(named("File", "New file or folder…"), nothing)).toBe("Open a folder first");
+		expect(missing(named("File", "New file…"), nothing)).toBe("Open a folder first");
 		expect(missing(named("File", "Save"), nothing)).toBe("Open a file first");
 		expect(missing(named("Run", "Start Debugging"), nothing)).toBe("Open a folder first");
 	});
 
 	test("a folder is enough for what is about the folder", () => {
-		expect(missing(named("File", "New file or folder…"), folder)).toBe("");
+		expect(missing(named("File", "New file…"), folder)).toBe("");
 		expect(missing(named("Go", "Go to file…"), folder)).toBe("");
 		expect(missing(named("File", "Save"), folder)).toBe("Open a file first");
 	});

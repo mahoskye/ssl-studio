@@ -72,6 +72,47 @@ export const languageFor = (path: string): string => LANGUAGES.find((l) => l.ext
 /** A language by the name a person would call it: "TOML", not "toml"; unknown ids default to Plain Text. */
 export const languageName = (id: string | undefined): string => LANGUAGES.find((l) => l.id === id)?.name ?? "Plain Text";
 
+const DEFAULT_EXTENSIONS: Record<string, string> = {
+	ssl: ".ssl",
+	sql: ".sql",
+	pgsql: ".pgsql",
+	mysql: ".mysql",
+	xml: ".xml",
+	json: ".json",
+	javascript: ".js",
+	typescript: ".ts",
+	html: ".html",
+	css: ".css",
+	scss: ".scss",
+	less: ".less",
+	csharp: ".cs",
+	vb: ".vb",
+	razor: ".cshtml",
+	powershell: ".ps1",
+	bat: ".bat",
+	shell: ".sh",
+	markdown: ".md",
+	csv: ".csv",
+	yaml: ".yaml",
+	toml: ".toml",
+	ini: ".ini",
+	python: ".py",
+	java: ".java",
+	cpp: ".cpp",
+	php: ".php",
+	dockerfile: ".dockerfile",
+	graphql: ".graphql",
+	r: ".r",
+	perl: ".pl",
+	ruby: ".rb",
+	go: ".go",
+	rust: ".rs",
+	fsharp: ".fs",
+};
+
+/** Default Save-As extension for an untitled document based on its Language Mode (defaults to `.ssl` for SSL / Plain Text). */
+export const defaultExtensionForLanguage = (id: string | undefined): string => (id && DEFAULT_EXTENSIONS[id]) || ".ssl";
+
 export type LanguagePickerEntry = {
 	id: string;
 	label: string;

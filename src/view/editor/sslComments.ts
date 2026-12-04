@@ -38,8 +38,13 @@ export function toggleSslComment(editor: monaco.editor.ICodeEditor, { of, how }:
 		};
 		const range = of === "lines" || selection.isEmpty() ? lineRange(lines, picked) : picked;
 		const last = ranges.at(-1);
-		// Two cursors on one line, or two selections that share a line, are one request for that line.
-		if (last && (range.start.line < last.end.line || (range.start.line === last.end.line && range.start.column <= last.end.column))) continue;
+		// Two cursors on one line, or selections that overlap or share a boundary, merge into one range (B6).
+		if (last && (range.start.line < last.end.line || (range.start.line === last.end.line && range.start.column <= last.end.column))) {
+			if (range.end.line > last.end.line || (range.end.line === last.end.line && range.end.column > last.end.column)) {
+				last.end = range.end;
+			}
+			continue;
+		}
 		ranges.push(range);
 	}
 	const seen = new Set<string>();

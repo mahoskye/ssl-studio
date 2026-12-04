@@ -65,8 +65,10 @@ export type WorkspaceGitRepo = {
 	folderRoots?: string[];
 	/** True when this repository covers a read-only workspace folder (disables mutating git actions). */
 	readOnly?: boolean;
-	/** Git status for this folder/repository (null outside a git repository). */
+	/** Git status for this folder/repository (null outside a git repository or when status failed). */
 	status: GitStatus | null;
+	/** Per-repository error message when git could not be queried for this folder. */
+	error?: string;
 };
 
 /**
@@ -276,6 +278,8 @@ export type KeptText = {
 	saved?: { text: string; mtime: number };
 	/** The language of a document that has no file yet. */
 	language?: string;
+	/** Non-default encoding (`windows-1252`, `utf-16le`, `utf-16be`, `utf-8-bom`) kept with a file's unsaved draft. */
+	encoding?: string;
 };
 export type GitCommit = { sha: string; shortSha: string; time: number; author: string; subject: string; path: string };
 export type TicketGitCommit = { sha: string; shortSha: string; time: number; author: string; subject: string; files: { status: string; path: string; repoPath?: string; inWorkspace?: boolean }[] };
@@ -514,11 +518,11 @@ export interface BackendApi {
 	 * `encoding` is the one the text was read in (`FileText.encoding`), which it is written in again; without one,
 	 * the file's is worked out from its bytes on disk.
 	 */
-	write(path: string, text: string, asText?: boolean, encoding?: string): Promise<{ mtime: number }>;
+	write(path: string, text: string, asText?: boolean, encoding?: string): Promise<{ mtime: number; encoding?: string }>;
 	create(path: string, kind: "file" | "dir"): Promise<void>;
 	rename(from: string, to: string): Promise<void>;
-	/** Keeps a file as it is on disk now in its local history, where it is text: before something is about to write over it. */
-	historyKeep(path: string): Promise<void>;
+	/** Keeps a file (from disk, or explicit `text`) in its local history with `source` (default `"replace"`), bypassing the 2 MiB save cap. */
+	historyKeep(path: string, text?: string, source?: SnapshotSource): Promise<void>;
 	/** What git says has changed in the workspace (or `repoRoot`), each file by its whole path. Null outside a repo or without git. */
 	gitStatus(repoRoot?: string): Promise<GitStatus | null>;
 	/** Git status for every folder/repository in the open workspace (deduplicated by shared repo top-level). */
@@ -551,8 +555,8 @@ export interface BackendApi {
 	gitBranches(repoRoot?: string): Promise<GitBranchesResult | null>;
 	/** Switches to an existing local Git branch. */
 	gitCheckout(branch: string, repoRoot?: string): Promise<GitActionResult>;
-	/** Pushes, pops, or lists local Git stash entries. */
-	gitStash(action: "push" | "pop" | "list", message?: string, repoRoot?: string): Promise<GitStashResult>;
+	/** Pushes, pops, applies (optionally by validated `stash@{n}` ref in `message`), or lists local Git stash entries. */
+	gitStash(action: "push" | "pop" | "apply" | "list", message?: string, repoRoot?: string): Promise<GitStashResult>;
 	/** Puts files into the next commit as they are now; takes them out of it again. */
 	gitStage(paths: string[]): Promise<void>;
 	gitUnstage(paths: string[]): Promise<void>;

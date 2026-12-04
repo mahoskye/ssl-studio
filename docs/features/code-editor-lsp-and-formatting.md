@@ -1,0 +1,249 @@
+# Feature: Code Editor, LSP & Formatting
+
+- **Status:** `Active`
+- **Area:** `src/bun/{lsp,frames,tools,format,encoding,unsaved,backend,web}.ts`, `src/shared/{format,formatterIndent,fencedFormat,jsonFormat,commentToggle,editorKeymap,editorDocHelpers,languages,jsonc,sqlDataSource,lexicalTokens}.ts`, `src/view/lsp/{client,edits,facts,session}.ts`, `src/view/draft.ts`, `src/view/editor/{EditorGroup,CenterTabStrip,FileView,monaco,textmate,languages,languagePicker,semantic,editorKeys,sslComments,sslIndent,regions,hoverPreview,hoverSeverity,schemaHover,tabs,sessionTabs,opener}.*`, `src/view/{state,commands,StatusBar}.*`
+- **Last Verified:** `2026-12-02`
+- **Related Docs:** [ARCHITECTURE.md](../ARCHITECTURE.md), [LSP-REQUESTS.md](../LSP-REQUESTS.md), [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0003](../adr/0003-the-language-server-owns-ssl.md), [ADR 0015](../adr/0015-non-ssl-files-formatted-by-prettier-and-sql-formatter.md), [ADR 0019](../adr/0019-files-are-kept-in-the-encoding-they-came-in.md), [ADR 0029](../adr/0029-unified-formatting-across-markdown-fences-and-companions.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0035](../adr/0035-ssl-comment-toggle-uses-the-editors-grammar.md), [ADR 0036](../adr/0036-indentation-while-typing-is-asked-of-the-formatter.md), [ADR 0037](../adr/0037-format-on-save-takes-its-lines-from-a-format-of-the-document.md), [ADR 0038](../adr/0038-an-sql-data-source-is-edited-as-sql-and-kept-with-the-server.md), [ADR 0039](../adr/0039-the-code-editors-keys-can-be-changed-in-settings.md), [ADR 0040](../adr/0040-a-json-document-on-one-line-is-laid-out-by-format-document.md), [ADR 0041](../adr/0041-the-live-editors-keys-and-markdowns-follow-settings.md), [ADR 0042](../adr/0042-unsaved-text-is-kept-for-when-its-folder-is-opened-again.md), [ADR 0043](../adr/0043-format-selection-takes-its-lines-from-a-format-of-the-document.md), [ADR 0045](../adr/0045-a-format-never-changes-what-the-code-says.md), [ADR 0046](../adr/0046-indentation-is-shown-in-the-status-bar-and-changed-there.md), [ADR 0047](../adr/0047-symbol-search-finds-initials-and-letters-in-order.md), [ADR 0048](../adr/0048-line-endings-can-be-changed-from-the-status-bar.md), [ADR 0054](../adr/0054-formatting-and-indentation-are-opt-in.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Debugger & Data Source Runner](debugger-and-datasource-runner.md), [Settings, Themes & Customizations](settings-themes-and-customizations.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+
+---
+
+## 1. Purpose & Scope
+
+**Problem solved:** STARLIMS developers need a reliable, text-first Monaco code editor (ADR 0002) backed exclusively by `starlims-lsp` for every SSL language fact (ADR 0003), paired with safe Prettier / `sql-formatter` formatting for STARLIMS companion files and Markdown code fences (ADRs 0015, 0029, 0040, 0045), Sublime Text editing ergonomics (ADR 0034), lossless file encoding and line-ending round-tripping (ADRs 0019, 0046, 0048), crash- and close-safe unsaved hot-exit drafts (ADR 0042), and resilient LSP crash/silence recovery so saving and editing never hang on a stuck server.
+
+**Non-goals (explicitly out of scope):**
+- Parsing, tokenizing, linting, or formatting SSL inside SSL Studio; every SSL fact comes from `starlims-lsp` (ADR 0003).
+- Owning Settings UI, Style Profile dialog, theme generation, or keybinding editor chrome (cross-linked to [Settings, Themes & Customizations](settings-themes-and-customizations.md)).
+- Owning multi-root workspace collection management, `.ssl-workspace` persistence, or Folder-level settings UI (cross-linked to [Multi-Root Workspaces](multi-root-workspaces.md)).
+- Owning breakpoint/debugger gutter semantics or SQL `.ds` execution (cross-linked to [Debugger & Data Source Runner](debugger-and-datasource-runner.md)).
+- Owning `CenterTabStrip` roving-tabindex shell chrome, `StatusBar` surface layout, or global shortcut routing (cross-linked to [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)).
+- Owning CodeMirror 6 Markdown Live authoring internals, Blocks view projection, Call Graph rendering, CSV Table Grid, or Plan Flowchart editor internals (only their shared document model / formatting / pending-edit hooks are covered here).
+
+---
+
+## 2. Current Behavior
+
+Observable, testable requirements backed by ADRs `0002`, `0003`, `0015`, `0019`, `0029`, `0034`–`0043`, `0045`–`0048`, `0054`, [ARCHITECTURE.md](../ARCHITECTURE.md), [LSP-REQUESTS.md](../LSP-REQUESTS.md), and confirmed user decisions (Q1–Q7).
+
+| ID | Behavior | Trigger | Expected outcome |
+| --- | --- | --- | --- |
+| `REQ-01` | LSP owns SSL | Any SSL feature | Every SSL token, diagnostic, symbol, fold, hover, completion, rename & format comes from LSP. |
+| `REQ-02` | LSP start & watch | Open WS / crash | Resolves pinned `0.33.1`, spawns `--stdio`, restarts `<=3/60s`, detects `5s` silence. |
+| `REQ-03` | LSP doc sync | Open/edit/save/cls | Syncs `file:`/`untitled:` SSL & `.ds` models; serves scoped `workspace/configuration`. |
+| `REQ-04` | SSL IntelliSense | Type / hover / def | Provides completion (`:` trigger, `typedLead`, snippets), hover, sig help, def & refs. |
+| `REQ-05` | SSL rename | `F2` / rename cmd | Runs `prepareRename`, blocks RO targets, applies edits, reports refusals clearly. |
+| `REQ-06` | Workspace symbols | `#` in QuickPick | Uses `workspace/symbol` under `500` cap; falls back to open-doc loose match at/over cap. |
+| `REQ-07` | Syntax & semantic | Open / theme chg | Loads `ssl.tmLanguage.json`; maps 7x5 semantic tokens via theme rules, drops unstyled. |
+| `REQ-08` | Custom LSP facts | Facts / graph / DS | Uses `ssl/{lexicalTokens,syntaxTree,callGraph}`; filters `.ssl-studio/` scratch URIs. |
+| `REQ-09` | SSL comments | Toggle comment cmd | Replaces 4 Monaco comment cmds using grammar `/* ... ;`; merges multi-cursor ranges. |
+| `REQ-10` | SSL indent on type | Enter / `;` typed | Opt-in (`false` def); asks formatter via probe, skips while silent, adjusts indent only. |
+| `REQ-11` | Format on save | `Ctrl+S` on SSL | Opt-in (`false` def, per-folder); formats changed SSL lines/procs & untitled first save. |
+| `REQ-12` | Format selection | Format selection | Aligns selected lines from whole-doc format (`<=400k` SSL; falls back to range format). |
+| `REQ-13` | Non-SSL format | Format cmd / fence | Formats SQL, Prettier companions & MD fences w/ minimal edits, RO guard & fixed dialects. |
+| `REQ-14` | Format safety | Format MD/XML/SQL | Keeps MD fenced/indented spaces, XML balance, Oracle/PG/MySQL dialects & SQL tokens. |
+| `REQ-15` | One-line JSON | Format `.json` | Opens single-line `.json` objects before Prettier; keeps multi-line/`.jsonc`/fences; fallback. |
+| `REQ-16` | SQL Data Sources | Open/edit `.ds` | Detects SQL via `ssl/lexicalTokens`, keeps LSP, formats body, notifies if no SQL body. |
+| `REQ-17` | Sublime keymap | Editor focused | Installs OS Sublime keys, frees `Ctrl+M`, applies `editorKeys`, keeps Editor > Shell. |
+| `REQ-18` | Encoding & EOL | Read/save/EOL pick | Preserves UTF-8/BOM/UTF-16LE/BE/Win-1252 (incl. Save-As/hot-exit); undoable LF/CRLF. |
+| `REQ-19` | Indent & lang mode | StatusBar pickers | Detects/converts Tabs/Spaces (`1..8`); picks Language Mode w/ `Auto Detect` & validators. |
+| `REQ-20` | Unsaved hot-exit | Type/close/reopen | Keeps dirty, untitled & encoding per folder; migrates untitled on Primary change. |
+| `REQ-21` | Save & conflicts | `Ctrl+S` / SaveAll | Serializes atomic writes, suggests lang ext on Save-As, & resolves disk conflicts. |
+| `REQ-22` | Tabs & splits | Open/split/restore | Manages 1–2 groups, preview/pin, disambiguated labels, viewState, opener & tab restore. |
+| `REQ-23` | Editor UI chrome | Active tab shown | Folio header (fixed SQL pill), breadcrumbs, RO-safe regions, `FileView` & hover cards. |
+| `REQ-24` | Schema & Designer | Hover/click/copy | Schema/ticket/doc hover, links, def, completions, CodeLens & `Copy for Designer`. |
+
+**Behavioral details:**
+- For `REQ-01` and `REQ-03`, `LspSession` tracks both `file:` and `untitled:` models (`isServed`) while ignoring internal `inmemory://` preview models. `readByServer` tracks SSL models and SQL-mode `.ds`/`.ds.txt` data sources (sent with `languageId: "ssl"` so `starlims-lsp` still reads headers/symbols, ADR 0038). Multi-owner diagnostics (`publishFindings`) keep `"starlims-lsp"`, `"json"`, `"xml"`, and `"toml"` markers isolated per owner. `LspSession.ensureStarted()` coalesces duplicate `running` / workspace-change starts so a live `starlims-lsp` process never receives a second `initialize`, and `untrack(model)` clears cached `symbolAnswers`.
+- For `REQ-04`, completion forwards LSP `CompletionContext` (`triggerKind` translated `+1` from Monaco to LSP) and computes `typedLead` so leading punctuation (`:`, `.`, `->`, `::`) is replaced rather than duplicated when the server omits `textEdit`, while adding `filterText` when needed for snippet filtering.
+- For `REQ-06`, when `workspace/symbol` returns `WORKSPACE_SYMBOL_CAP` (`500`) results, `session.looseSymbols()` runs initials/subsequence matching over open documents' `documentSymbol` lists and `QuickPick` explains why workspace-wide loose matching was capped (ADR 0047). Pressing `Enter` while `#` results are still loading queues `pendingEnter` until fresh results land.
+- For `REQ-07`, `textmate.ts` loads `onig.wasm` and `ssl.tmLanguage.json`, drives `measureKept()` incrementally for the script size meter, and supplies `sslCommentSpans()` for comment toggle and file-drop comment detection. `semantic.ts` translates server token indices onto `LEGEND` (7 types × 5 modifiers, including `label`), honors `semanticTokenColors` (`:ssl` qualifier) over VS Code `tokenColors` scope fallbacks, and drops unstyled tokens while preserving delta positions.
+- For `REQ-09`, `sslComments.ts` registers overrides for `commentLine`, `addCommentLine`, `removeCommentLine`, and `blockComment`. For SSL it merges overlapping/boundary-sharing multi-cursor ranges before computing non-overlapping `CommentEdit`s from `sslCommentSpans()`, closes incomplete selections with ` ;`, removes standalone hand-written `/*` / `;` lines on uncomment, and aborts all edits with a notice if any opener would land inside a string (`withEdits`, ADR 0035). Non-SSL models delegate back to Monaco's native actions.
+- For `REQ-10`, when `indentOnType` is `false` (default, ADR 0054), Monaco runs with `autoIndent: "keep"` and `sslIndent.ts` makes no formatter calls. When `true`, `autoIndent: "full"` applies and `sslIndent.ts` short-circuits whenever `!session.answering` (avoiding queued requests over a silent server); otherwise it sends `newLineQuestion` (`INDENT_PROBE` prefixed with `UNREAD = " \t \t "`) on Enter or `ownLineQuestion` on line-ending `;` via `session.formatText`, adjusting only leading whitespace if the buffer has not drifted (ADR 0036).
+- For `REQ-11`, `save(path)` resolves `effectiveSettingsForPath(path).formatOnSave` per folder (multi-root safe) and runs `formatChanged()` on existing SSL files as well as first saves of untitled SSL buffers when opted in. `formatChanged()` diffs `doc.savedText` vs current lines (`changedRanges`), widens ranges to enclosing procedures (`widenToProcedures`, capped at `MAX_WIDENED_LINES = 600` lines), formats via `formatRangesAsDocument` (`<= FORMAT_WHOLE_UP_TO = 400_000` chars) or `formatRanges(..., small=true)` fallback, and applies `smallEdits` as one undo step (`applyAsOneStep`, ADR 0037). Saving waits at most `2000ms` (`250ms` when silent) and never blocks writing to disk.
+- For `REQ-13`, `REQ-14`, and `REQ-16`, non-SSL whole-document formatting resolves per-document folder options (`effectiveSettingsForPath(path)`), enforces `isPathReadOnly` guards across providers and direct helpers (`formatNonSslModel`, `formatFenceInModel`), applies minimal edits (`toSmallEdits` / `smallEdits`) so cursor and markers stay steady, enforces fixed dialects (`.pks`/`.pkb`/`.pls` -> `plsql`, `.pgsql`/`pgsql` -> `postgresql`, `.mysql`/`mysql` -> `mysql`), keeps `.prettierrc` scoped exclusively to Prettier languages (never SQL, which follows StatusBar/editor indentation), and preserves trailing spaces in both fenced and indented Markdown code blocks (`keepCodeBlockSpaces`, `keepIndentedCodeSpaces`) plus `<!-- template: ... -->` headers before YAML frontmatter. When a `.ds` file in manual SQL mode has no detected SQL body (`sqlBodyLine === undefined`), formatting notifies clearly instead of claiming `"is already formatted"`.
+- For `REQ-15`, `jsonOpenedOut()` inserts a newline after each non-empty `{` on single-line valid JSON documents so Prettier lays out properties line-by-line; multi-line JSON, `.jsonc`, and Markdown code fences are left to Prettier as-is (ADR 0040). If the backend RPC is unreachable, plain `.json` falls back to zero-dependency `formatJson()`.
+- For `REQ-17`, `setEditorKeys()` disposes prior rules before re-applying OS-specific Sublime bindings and User `editorKeys` overrides (ADR 0034, 0039). `readEditorKeys()` reads Monaco's `_standaloneKeybindingService` once at startup (hiding editor key rows in Settings if unavailable). `editorHasKey()` / `liveTakesKey()` resolve precedence with shell shortcuts (cross-linked to [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)).
+- For `REQ-18`, `REQ-20`, and `REQ-21`, `Unsaved` stores per-document atomic JSON under `dirs.state/unsaved/<rootKey>/` (including optional non-UTF-8 `encoding` in `Stored` v1), never inside the workspace, and migrates `untitled:` drafts across multi-root Primary promotion. First save of an untitled buffer suggests an extension matching its chosen Language Mode (defaulting `.ssl` for `ssl`/`plaintext`), and overwriting an existing disk file syncs `realDoc.encoding` from the backend's actual written encoding rather than hardcoding `"utf-8"`. On reopen, `restoreTabs()` restores kept drafts (skipping empty untitleds), flags disk-changed files in `state.conflicts`, resurrects deleted files with their saved encoding and a notice, and drops drafts that already match disk. `skipTabsOnce` keeps drafts on disk without opening tabs and restores them lazily on `openFile()`.
+- For `REQ-22`, `REQ-23`, and `REQ-24`, pinned-tab close notices use `displayName(path)` (avoiding raw `untitled:` prefixes). `EditorGroup.tsx` renders the Folio header (displaying fixed-dialect SQL files `.pks`/`.pkb`/`.pls`/`.pgsql`/`.mysql` as a non-switchable read-only dialect indicator, and generic `.sql`/SQL `.ds` with a switchable dialect menu), breadcrumbs, RO-guarded region color cycling (`regions.ts`), `FileView` for binary/images (`markdownEmbedFor`), `hoverPreview` cards, `hoverSeverity` marker tinting, and language-aware file-drop notes (`droppedFileNote`). `schemaHover.ts` adds schema/ticket/doc hovers, document links, definitions, completions, and SSL CodeLens (`hasSchemaTables` gated so projects without schema docs trigger no extra LSP work). `copyForDesigner` formats the selection, enclosing procedure, or whole SSL file via `session.formatText` before copying.
+
+---
+
+## 3. Contracts, Settings & Knobs
+
+Feature-owned knobs (`KNOB-*`) and contracts (`CTR-*`). Global Settings UI, theme rules, and multi-root Folder management live in sibling specs linked below.
+
+| ID | Knob / Contract | Values / Default | Rules & bounds |
+| --- | --- | --- | --- |
+| `KNOB-01` | `formatOnSave` | `false` (def), bool | Opt-in SSL format-on-save (ADR 0054); wait `2000ms` answering / `250ms` silent. |
+| `KNOB-02` | `indentOnType` | `false` (def), bool | Opt-in Enter/`;` SSL indent (ADR 0036, 0054); Monaco `autoIndent` `"full"` vs `"keep"`. |
+| `KNOB-03` | `sqlDialect` | `"tsql"` (def) | `tsql`/`plsql`/`sql`/`postgresql`/`mysql`/`sqlite`; `.pks/.pkb/.pls/.pgsql/.mysql` fixed. |
+| `KNOB-04` | `ssl.*` / preset | `"house"` + `{}` | `stylePreset` (`house`/`server`) & `ssl` format/lint config via `workspace/configuration`. |
+| `KNOB-05` | `lspPath` | `""` (User-only) | Custom `starlims-lsp` path; restarts LSP & refreshes `info` on change. |
+| `KNOB-06` | Editor display | See defaults | `minimap` (`>=640px`), `wordWrap`, `inlayHints`, `ctrlClickAddsCursor`, `rulers`/`rulerMargin`. |
+| `KNOB-07` | `editorKeys` | `{}` (User-only) | 1-press or `Ctrl+K` 2-press rebinds & `""` unbinds over Sublime base map (ADR 0039). |
+| `KNOB-08` | Model indent | `4`, `tabs` (SSL) | StatusBar `tabSize` `1..8`, `insertSpaces`, Convert, Detect; governs SQL (ADR 0046). |
+| `KNOB-09` | Model EOL & lang | Auto-detected | StatusBar `LF`/`CRLF` undoable `pushEOL` (ADR 0048); Language Mode w/ `Auto Detect`. |
+| `KNOB-10` | `regionColors` | `{}` (WS scope) | 8-color palette overrides keyed by SSL region name; respects read-only workspace. |
+| `KNOB-11` | `.prettierrc` rc | Static JSON/YAML | Upward search to folder root; Prettier-only (not SQL); clamped/typed 19 safe keys. |
+| `KNOB-12` | Caps & timers | Module constants | `answerWait` `5s`; `KEEP_AFTER` `1s`; `FORMAT_WHOLE_UP_TO` `400k`; `MAX_WIDENED_LINES` `600`. |
+| `CTR-01` | LSP framing | `Content-Length` | `MAX_HEADER_BYTES` `64 KiB`, `MAX_MESSAGE_BYTES` `64 MiB`; strict length + resync. |
+| `CTR-02` | LSP pin & search | `0.33.1` | `lspPath -> STARLIMS_LSP -> app/bin -> vendor -> PATH -> ~/dev`; `5s` `--version` check. |
+| `CTR-03` | LSP process tree | `--stdio` child | Windows `.cmd/.bat` via `cmd.exe` + `taskkill /T /F /PID`; `2s` stop grace; exit kill. |
+| `CTR-04` | Web LSP mux | `createLspRoutes` | Rewrites req IDs, caches/replays `initialize`, dedupes server reqs, restarts at `0` tabs. |
+| `CTR-05` | Custom LSP v1 | `experimental.ssl` | `ssl/syntaxTree`, `ssl/callGraph`, `ssl/lexicalTokens` capability-gated (`LSP-REQUESTS`). |
+| `CTR-06` | Sole SSL owner | `canFormatNonSsl` | Refuses `ssl`, `.ssl`/`.srvscr`, & non-SQL `.ds`; `.plan.json` unchanged (ADR 0003). |
+| `CTR-07` | Text truth edits | `edits.ts` | `toMinimalEdits`/`toSmallEdits`/`formattedParts` keep untouched lines, cursor & surrogates. |
+| `CTR-08` | Format guards | `bun/format.ts` | XML balance + `preserve`, `sqlTokenLost`, fenced/indented MD spaces, template guard. |
+| `CTR-09` | Encoding rules | `encoding.ts` | Strict UTF-8, BOM priority, rejects UTF-32/odd UTF-16/NUL; write returns actual encoding. |
+| `CTR-10` | Unsaved store | `unsaved.ts` | Atomic `f-<relKey>.json`/`u-<sha1>.json` w/ optional `encoding`; migrates on Primary swap. |
+| `CTR-11` | Close handoff | `mayClose()` | Blocks close on `unsaved > 0` or `typing`; emits `closeRequested`; `2s` hang escape. |
+| `CTR-12` | Read-only guards | `isPathReadOnly` | Blocks save, `applyText`, rename, SSL & non-SSL format, EOL/indent & region colors on RO. |
+| `CTR-13` | Drag-drop table | `DRAG_PAIRS` | Aligns `effectAllowed`/`dropEffect`; `droppedFileNote` checks comments (`50k` SSL cap). |
+| `CTR-14` | Public boundary | `AGENTS.md` | No work STARLIMS code, deployment hosts, staff names, transcripts, or secrets in repo. |
+
+**Cross-cutting links:**
+- Settings UI, Style Profile dialog, `USER_ONLY_SETTINGS`, and Shortcuts UI: [Settings, Themes & Customizations](settings-themes-and-customizations.md)
+- Multi-root workspace roots, read-only folders, and Folder settings layering: [Multi-Root Workspaces](multi-root-workspaces.md)
+- Breakpoint gutter decorations and SQL `.ds` execution: [Debugger & Data Source Runner](debugger-and-datasource-runner.md)
+- `CenterTabStrip` roving tabindex, `StatusBar` surface resolution, and shell key precedence: [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+- Custom `starlims-lsp` protocol requests and upstream defect tracking: [docs/LSP-REQUESTS.md](../LSP-REQUESTS.md)
+- SQLite local history snapshots on write and storage boundaries: `.agents/skills/ssl-studio-storage/SKILL.md`
+
+---
+
+## 4. States & Failure Modes
+
+Lifecycle states (`STATE-*`) and error/recovery modes (`ERR-*`).
+
+| ID | State / Trigger | Expected | Recovery |
+| --- | --- | --- | --- |
+| `STATE-01` | LSP lifecycle | `stopped->running` | Auto-restarts `<=3` crashes in `60s`; 4th crash enters `failed` until manual restart. |
+| `STATE-02` | LSP silence | `lspAnswering=false` | `5s` unanswered (or save `noAnswer`) flips silence; late reply or restart clears it. |
+| `STATE-03` | Save format race | Version & timeout | Skips late format edits after save/drift; `Save All` pays `2s` wait once if silent. |
+| `STATE-04` | SQL `.ds` check | Async re-detect | Switches `.ds` between `ssl` & `sql` on open/LSP-ready/edit unless `languageChosen`. |
+| `STATE-05` | Indent type race | Stale drop | Discards formatter indent reply if model disposed, version changed, or cursor moved. |
+| `STATE-06` | Hot-exit keep | Debounced + flush | `1s` debounce on typing; immediate flush on dirty change, `beforeunload`, close & switch. |
+| `STATE-07` | Hot-exit restore | Reopen workspace | Restores dirty/untitled tabs, flags disk `conflicts`, resurrects deleted, drops matching. |
+| `STATE-08` | Conflict review | `Compare` diff | Re-checks disk & in-app edits on `Keep mine and save`; reopens diff if either drifted. |
+| `STATE-09` | Tabs & splits | 1–2 groups | Clamps split close, drops stale `openFile`/`restoreTabs` across WS switch, saves viewState. |
+| `STATE-10` | Untitled promote | First save as | Confirms overwrite, reuses open model in place w/o duplicate listeners, clears untitled. |
+| `STATE-11` | Language switch | Mode changed | Disposes old JSON/XML/TOML validator, updates LSP tracking & indent, keeps untitled mode. |
+| `STATE-12` | Pending edits | Non-Monaco view | `holdsPendingEdit` commits open CSV/form cells before save, closeTab, or window close. |
+| `ERR-01` | LSP spawn/crash | `failed` state | Reports stderr tail, keeps `send()` safe no-op, offers StatusBar & notice `Restart`. |
+| `ERR-02` | Bad LSP frames | Drop & resync | Rejects conflicting/negative/oversized `Content-Length` & resyncs to next valid header. |
+| `ERR-03` | SSL format error | Named notice | Stores server failure (`sslFormatFailure`) or warns about syntax error markers. |
+| `ERR-04` | Rename refused | No edits + notice | `renameRefusal`/`renameFailure` explains why nothing changed on empty/null/error reply. |
+| `ERR-05` | SQL format fail | Dialect guidance | Refuses broken SQL or `sqlTokenLost` break-up with dialect hint & file-offset lines. |
+| `ERR-06` | XML/JSON broken | Reject cleanly | Rejects unbalanced XML/CDATA/comments, bad JSON/JSONC, & `>256`-deep JSON safely. |
+| `ERR-07` | MD fence partial | Format prose only | Leaves formatted Markdown intact and notifies count + first error or offline-SSL skip. |
+| `ERR-08` | Comment in str | Abort all edits | Refuses SSL comment toggle if any opener lands inside a string; notifies user. |
+| `ERR-09` | Binary / UTF-16 | Safe non-text view | Routes binary/UTF-32/NUL to `FileView`; rejects truncated odd-byte UTF-16 by filename. |
+| `ERR-10` | Win-1252 loss | Refuse write | Rejects unencodable char by name (`→`) and leaves existing disk file untouched. |
+| `ERR-11` | Unsaved IO fail | Confirm fallback | Real IO error emits `unsavedNotKept` once & gates `mayClose`; out-of-WS path does not. |
+| `ERR-12` | Corrupt draft | Skip & preserve | Skips malformed or outside-root kept JSON without deleting unread user files. |
+| `ERR-13` | Crash-card save | `saveAllUnasked` | Saves clean-to-write files, skips prompting conflicts/untitled, & lists reasons clearly. |
+| `ERR-14` | Disposed model | Guarded no-op | Async LSP/format/save callbacks check `isDisposed()` and exit without throwing. |
+
+---
+
+## 5. Design Deltas
+
+Append-only log of changes from the initial design.
+
+| Date | Change | Replaced | Why |
+| --- | --- | --- | --- |
+| `2026-12-02` | Initial brownfield | — | Drafted from ADRs `0002`–`0054`, `ARCHITECTURE.md`, `LSP-REQUESTS.md`, code & tests. |
+| `2026-12-02` | Confirmed Q1-Q7 | Draft & B1-B13 | Locked Prettier-only rc, hot-exit encoding/Primary, Save-As ext/fmt, mux init, minimal edits. |
+| `2026-12-02` | QA Pass 1 ratchet | 5 QA defects | Active Primary untitled precedence, YAML rc clamp, SSL target Save-As guard & multi-scope SQL. |
+| `2026-12-02` | QA Pass 2 ratchet | 2 QA defects | Layer-aware multi-root SQL dialect scoping (no WS clobber) & narrow `.folio-actions` wrap fix. |
+
+---
+
+## 6. Verification & Traceability
+
+Default-FAIL traceability matrix. All 76 IDs verified `PASS` on `2026-12-02` via independent fresh-context `qa-evaluator` (Pass 3) across Track A deterministic suites and Track B live 4-point visual verification.
+
+| ID | Status | Layer | Proof / note |
+| --- | --- | --- | --- |
+| `REQ-01` | `PASS` | `unit, contract` | `test/editorLspAssurance.test.ts`, `test/editorLspViewAssurance.test.ts`, `test/lexicalTokens.test.ts` |
+| `REQ-02` | `PASS` | `unit, state-machine` | `test/editorLspAssurance.test.ts`, `test/pass3LowsBackendProcesses.test.ts` |
+| `REQ-03` | `PASS` | `unit, state-machine` | `test/editorLspViewAssurance.test.ts`, `test/r2aLspAndMonaco.test.ts`, `test/lspNotAnswering.test.ts` |
+| `REQ-04` | `PASS` | `unit, contract` | `test/editorLspViewAssurance.test.ts`, `test/r2aLspAndMonaco.test.ts`, `test/lspDefectsAnswered.test.ts` |
+| `REQ-05` | `PASS` | `unit, contract` | `test/editorLspViewAssurance.test.ts`, `test/r2aLspAndMonaco.test.ts`, `test/lspDefectsAnswered.test.ts` |
+| `REQ-06` | `PASS` | `unit, state-machine` | `test/editorLspViewAssurance.test.ts`, `test/r2aLspAndMonaco.test.ts`, `test/pass4LowsViewCore.test.ts` |
+| `REQ-07` | `PASS` | `unit` | `test/editorLspViewAssurance.test.ts`, `test/semantic.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+| `REQ-08` | `PASS` | `unit, contract` | `test/editorLspViewAssurance.test.ts`, `test/lexicalTokens.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+| `REQ-09` | `PASS` | `unit, property` | `test/editorLspViewAssurance.test.ts`, `test/commentToggle.test.ts` |
+| `REQ-10` | `PASS` | `unit, contract` | `test/editorLspViewAssurance.test.ts`, `test/formatterIndent.test.ts`, `test/formatOnSaveWait.test.ts` |
+| `REQ-11` | `PASS` | `unit, state-machine` | `test/editorLspViewAssurance.test.ts`, `test/formatOnSave.test.ts`, `test/formatOnSaveWait.test.ts` |
+| `REQ-12` | `PASS` | `unit` | `test/editorLspViewAssurance.test.ts`, `test/r2aLspAndMonaco.test.ts`, `test/edits.test.ts` |
+| `REQ-13` | `PASS` | `unit, pairwise` | `test/editorLspAssurance.test.ts`, `test/editorLspViewAssurance.test.ts`, `test/format.test.ts` |
+| `REQ-14` | `PASS` | `unit, contract` | `test/editorLspAssurance.test.ts`, `test/formatKeepsCode.test.ts`, `test/r2bFormatAndParsers.test.ts` |
+| `REQ-15` | `PASS` | `unit` | `test/editorLspAssurance.test.ts`, `test/jsonOneLine.test.ts`, `test/r2bFormatAndParsers.test.ts` |
+| `REQ-16` | `PASS` | `unit, state-machine` | `test/editorLspViewAssurance.test.ts`, `test/sqlDataSource.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+| `REQ-17` | `PASS` | `unit, pairwise` | `test/editorLspAssurance.test.ts`, `test/editorKeymap.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+| `REQ-18` | `PASS` | `unit, contract` | `test/editorLspAssurance.test.ts`, `test/editorLspViewAssurance.test.ts`, `test/encoding.test.ts` |
+| `REQ-19` | `PASS` | `unit, live-ui` | `test/editorLspViewAssurance.test.ts`, `test/statusBar.test.ts`, `test/r2cEditorTabsState.test.ts` |
+| `REQ-20` | `PASS` | `unit, state-machine` | `test/editorLspAssurance.test.ts`, `test/editorLspViewAssurance.test.ts`, `test/unsaved.test.ts` |
+| `REQ-21` | `PASS` | `unit, state-machine` | `test/editorLspAssurance.test.ts`, `test/editorLspViewAssurance.test.ts`, `test/savesAtOnce.test.ts` |
+| `REQ-22` | `PASS` | `unit, state-machine` | `test/editorLspViewAssurance.test.ts`, `test/sessionTabs.test.ts`, `test/r2cEditorTabsState.test.ts` |
+| `REQ-23` | `PASS` | `unit, live-ui` | `test/editorLspViewAssurance.test.ts`, `test/pass4MainLowsEditors.test.ts` |
+| `REQ-24` | `PASS` | `unit` | `test/editorLspViewAssurance.test.ts`, `test/lexicalTokens.test.ts` |
+| `KNOB-01` | `PASS` | `pairwise` | `test/editorLspViewAssurance.test.ts`, `test/formatOnSaveWait.test.ts` |
+| `KNOB-02` | `PASS` | `pairwise` | `test/editorLspViewAssurance.test.ts`, `test/formatterIndent.test.ts` |
+| `KNOB-03` | `PASS` | `pairwise` | `test/editorLspAssurance.test.ts`, `test/editorLspViewAssurance.test.ts`, `test/format.test.ts` |
+| `KNOB-04` | `PASS` | `pairwise` | `test/editorLspViewAssurance.test.ts`, `test/r2bFormatAndParsers.test.ts` |
+| `KNOB-05` | `PASS` | `unit` | `test/editorLspAssurance.test.ts`, `test/pass4LowsProcesses.test.ts` |
+| `KNOB-06` | `PASS` | `pairwise, live-ui` | `test/editorLspViewAssurance.test.ts`, `test/r2cEditorTabsState.test.ts` |
+| `KNOB-07` | `PASS` | `pairwise` | `test/editorLspAssurance.test.ts`, `test/editorKeymap.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+| `KNOB-08` | `PASS` | `pairwise, live-ui` | `test/editorLspAssurance.test.ts`, `test/editorLspViewAssurance.test.ts`, `test/statusBar.test.ts` |
+| `KNOB-09` | `PASS` | `pairwise, live-ui` | `test/editorLspAssurance.test.ts`, `test/editorLspViewAssurance.test.ts`, `test/statusBar.test.ts` |
+| `KNOB-10` | `PASS` | `unit` | `test/editorLspViewAssurance.test.ts` (`regions.ts` hash, cycling & RO guard) |
+| `KNOB-11` | `PASS` | `pairwise` | `test/editorLspAssurance.test.ts`, `test/format.test.ts`, `test/r2bFormatAndParsers.test.ts` |
+| `KNOB-12` | `PASS` | `unit` | `test/editorLspViewAssurance.test.ts`, `test/lspNotAnswering.test.ts`, `test/formatOnSaveWait.test.ts` |
+| `CTR-01` | `PASS` | `contract, property` | `test/editorLspAssurance.test.ts`, `test/pass4LowsProcesses.test.ts` |
+| `CTR-02` | `PASS` | `contract` | `test/editorLspAssurance.test.ts`, `test/pass4LowsProcesses.test.ts` |
+| `CTR-03` | `PASS` | `contract` | `test/editorLspAssurance.test.ts`, `test/pass4LowsProcesses.test.ts` |
+| `CTR-04` | `PASS` | `contract` | `test/editorLspAssurance.test.ts`, `test/pass3LowsBackendProcesses.test.ts` |
+| `CTR-05` | `PASS` | `contract` | `test/editorLspViewAssurance.test.ts`, `test/lexicalTokens.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+| `CTR-06` | `PASS` | `contract` | `test/editorLspAssurance.test.ts`, `test/format.test.ts`, `test/sqlDataSource.test.ts` |
+| `CTR-07` | `PASS` | `contract, property` | `test/editorLspViewAssurance.test.ts`, `test/edits.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+| `CTR-08` | `PASS` | `contract` | `test/editorLspAssurance.test.ts`, `test/formatKeepsCode.test.ts`, `test/r2bFormatAndParsers.test.ts` |
+| `CTR-09` | `PASS` | `contract` | `test/editorLspAssurance.test.ts`, `test/encoding.test.ts`, `test/r1aBackendSecurity.test.ts` |
+| `CTR-10` | `PASS` | `contract` | `test/editorLspAssurance.test.ts`, `test/unsaved.test.ts` |
+| `CTR-11` | `PASS` | `contract` | `test/editorLspAssurance.test.ts`, `test/close.test.ts`, `test/pass4LowsViewCore.test.ts` |
+| `CTR-12` | `PASS` | `contract` | `test/editorLspAssurance.test.ts`, `test/editorLspViewAssurance.test.ts` |
+| `CTR-13` | `PASS` | `contract` | `test/editorLspAssurance.test.ts`, `test/pass4MainLowsEditors.test.ts` |
+| `CTR-14` | `PASS` | `contract` | `test/editorLspAssurance.test.ts` (public repo boundary audit) |
+| `STATE-01` | `PASS` | `state-machine` | `test/editorLspAssurance.test.ts`, `test/editorLspViewAssurance.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+| `STATE-02` | `PASS` | `state-machine` | `test/editorLspViewAssurance.test.ts`, `test/lspNotAnswering.test.ts`, `test/formatOnSaveWait.test.ts` |
+| `STATE-03` | `PASS` | `state-machine` | `test/editorLspViewAssurance.test.ts`, `test/formatOnSaveWait.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+| `STATE-04` | `PASS` | `state-machine` | `test/editorLspViewAssurance.test.ts`, `test/sqlDataSource.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+| `STATE-05` | `PASS` | `state-machine` | `test/editorLspViewAssurance.test.ts` (`sslIndent.ts` drift & opt-out races) |
+| `STATE-06` | `PASS` | `state-machine` | `test/editorLspAssurance.test.ts`, `test/pass4LowsViewCore.test.ts` |
+| `STATE-07` | `PASS` | `state-machine` | `test/editorLspAssurance.test.ts`, `test/pass4LowsViewCore.test.ts` |
+| `STATE-08` | `PASS` | `state-machine` | `test/editorLspViewAssurance.test.ts`, `test/pass4MainLowsEditors.test.ts` |
+| `STATE-09` | `PASS` | `state-machine` | `test/editorLspViewAssurance.test.ts`, `test/r2cEditorTabsState.test.ts`, `test/sessionTabs.test.ts` |
+| `STATE-10` | `PASS` | `state-machine` | `test/editorLspViewAssurance.test.ts`, `test/r2cEditorTabsState.test.ts` |
+| `STATE-11` | `PASS` | `state-machine` | `test/editorLspViewAssurance.test.ts`, `test/r2cEditorTabsState.test.ts`, `test/pass4LowsViewCore.test.ts` |
+| `STATE-12` | `PASS` | `state-machine` | `test/editorLspAssurance.test.ts`, `test/pass4LowsViewCore.test.ts` |
+| `ERR-01` | `PASS` | `unit` | `test/editorLspAssurance.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+| `ERR-02` | `PASS` | `unit, property` | `test/editorLspAssurance.test.ts`, `test/pass4LowsProcesses.test.ts` |
+| `ERR-03` | `PASS` | `unit` | `test/editorLspViewAssurance.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+| `ERR-04` | `PASS` | `unit` | `test/editorLspViewAssurance.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+| `ERR-05` | `PASS` | `unit` | `test/editorLspAssurance.test.ts`, `test/format.test.ts`, `test/formatKeepsCode.test.ts` |
+| `ERR-06` | `PASS` | `unit` | `test/editorLspAssurance.test.ts`, `test/r2bFormatAndParsers.test.ts`, `test/jsonc.test.ts` |
+| `ERR-07` | `PASS` | `unit` | `test/editorLspViewAssurance.test.ts`, `test/format.test.ts` |
+| `ERR-08` | `PASS` | `unit` | `test/editorLspViewAssurance.test.ts`, `test/commentToggle.test.ts` |
+| `ERR-09` | `PASS` | `unit` | `test/editorLspAssurance.test.ts`, `test/encoding.test.ts`, `test/r1aBackendSecurity.test.ts` |
+| `ERR-10` | `PASS` | `unit` | `test/editorLspAssurance.test.ts`, `test/encoding.test.ts`, `test/savesAtOnce.test.ts` |
+| `ERR-11` | `PASS` | `unit, state-machine` | `test/editorLspAssurance.test.ts`, `test/close.test.ts`, `test/pass4LowsViewCore.test.ts` |
+| `ERR-12` | `PASS` | `unit` | `test/editorLspAssurance.test.ts`, `test/unsaved.test.ts` |
+| `ERR-13` | `PASS` | `unit` | `test/editorLspViewAssurance.test.ts`, `test/pass4LowsViewCore.test.ts` |
+| `ERR-14` | `PASS` | `unit` | `test/editorLspViewAssurance.test.ts`, `test/r2aLspAndMonaco.test.ts` |
+
+---
+
+## 7. Open Questions & Ambiguities
+
+- None. All Phase 1 product-intent questions (`Q1`–`Q7`), inferred behaviors (`I1`–`I5`), and unambiguous defects (`B1`–`B13`) were confirmed by the user on `2026-12-02` and incorporated into Sections 1–4 above (including confirming `keepIndentedCodeSpaces` as intended truth alongside ADR 0045).

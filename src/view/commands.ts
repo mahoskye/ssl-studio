@@ -26,7 +26,8 @@ import { symbols } from "./panels/Objects";
 import { symbolPath } from "./editor/regions";
 import { openStyleProfile } from "./StyleProfile";
 import { crowdedOut, movePanel, narrowHosted, narrowPanels, panelOn, resetOutlineActive, resetPlanPaletteActive, setNarrowHosted, showPanel, sideOf, toggleSide } from "./panels/registry";
-import { explorerDelete, explorerNewFile, explorerRename, showInExplorer } from "./panels/Explorer";
+import { explorerDelete, explorerNewFile, explorerNewFolder, explorerRename, explorerRevealInFileManager, showInExplorer } from "./panels/Explorer";
+import { shouldLetSearchHandleAltKey } from "./panels/searchLines";
 import { insertTemplate } from "./panels/Palette";
 import { TEMPLATES } from "../shared/houseStyle";
 import { askAbout, attachFileToAgent } from "./agent/Agent";
@@ -380,9 +381,11 @@ export const commands: Command[] = [
 	{ id: "command-palette", label: "Show all commands", detail: "The app's, and the open text editor's", run: () => setState((s) => { s.quickPick = "commands"; }) },
 	{ id: "go-to-line", label: "Go to line…", detail: "In the open file", run: () => openLinePicker() },
 	{ id: "new-untitled", label: "New untitled file", detail: "A floating buffer that stays in memory until saved", run: () => void newUntitled() },
-	{ id: "new-file", label: "New file or folder…", detail: "In the Explorer's folder, or beside the open file", run: () => void explorerNewFile() },
+	{ id: "new-file", label: "New file…", detail: "In the Explorer's folder, or beside the open file", run: () => void explorerNewFile() },
+	{ id: "new-folder", label: "New folder…", detail: "In the Explorer's folder, or beside the open file", run: () => void explorerNewFolder() },
 	{ id: "rename-file", label: "Rename…", detail: "The Explorer's file, or the open one", run: () => void explorerRename() },
 	{ id: "trash-file", label: "Move to trash…", detail: "The Explorer's file, or the open one", run: () => void explorerDelete() },
+	{ id: "reveal-in-file-manager", label: "Reveal in File Manager", detail: "Highlight the Explorer's entry or active file in the system file manager", run: () => void explorerRevealInFileManager() },
 	{ id: "save", label: "Save", run: () => void save() },
 	{ id: "save-all", label: "Save all", run: () => void saveAll() },
 	{ id: "revert", label: "Revert file", detail: "Back to what is on disk", run: () => { const p = activePathNow(); if (p) void revert(p); } },
@@ -2078,19 +2081,32 @@ async function gitBlameLineCommand() {
 	const p = activePath();
 	if (!root || !p || !isInsideWorkspace(p)) return notify("Open a workspace file first.");
 	const line = activeLiveEditor()?.getPosition().lineNumber ?? activeEditor()?.getPosition()?.lineNumber ?? state.cursor.line ?? 1;
+	const isDirty = Boolean(state.dirty[canonical(p)]);
 	const blame = await backend.gitBlameLine(p, line).catch(() => null);
 	if (!blame) {
+		const [{ gitStatus, repoForPath }, { countDiskLines }] = await Promise.all([import("./git"), import("../shared/gitStatus")]);
+		const owner = repoForPath(p);
+		const inRepo = Boolean(owner ? owner.status : gitStatus());
+		if (inRepo) {
+			const disk = await backend.read(p).catch(() => null);
+			const diskLines = disk && !disk.binary ? countDiskLines(disk.text) : 0;
+			const tracked = (await backend.gitBase(p, "head").catch(() => null)) !== null || (await backend.gitBase(p, "index").catch(() => null)) !== null;
+			if (tracked && diskLines > 0 && line > diskLines) {
+				return notify(`Line ${line} of ${baseName(p)} is past the end of the saved file on disk (${diskLines} ${diskLines === 1 ? "line" : "lines"}). Save your changes first.`);
+			}
+		}
 		return notify(`No Git blame info for ${baseName(p)}:${line} (outside Git or untracked file).`);
 	}
 	if (/^0+$/.test(blame.sha)) {
-		return notify(`Line ${line} of ${baseName(p)} has uncommitted local changes.`);
+		return notify(`Line ${line} of ${baseName(p)} has uncommitted local changes.${isDirty ? " (File also has unsaved editor edits.)" : ""}`);
 	}
 	const ticketMatch = blame.ticket || /\b([A-Za-z][A-Za-z0-9]{1,15}-\d+)\b/.exec(blame.summary)?.[1];
 	const ticketDoc = ticketMatch
 		? docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === ticketMatch.toLowerCase())
 		: undefined;
+	const dirtySuffix = isDirty ? " · unsaved edits (showing saved disk line)" : "";
 	const action = await quickPick<"diff" | "ticket" | "copy">({
-		title: `${baseName(p)}:${line} · ${blame.shortSha} (${blame.author}, ${blame.date})`,
+		title: `${baseName(p)}:${line} · ${blame.shortSha} (${blame.author}, ${blame.date})${dirtySuffix}`,
 		placeholder: blame.summary || "Choose an action for this commit…",
 		items: [
 			{
@@ -2223,6 +2239,33 @@ async function resolveGitCommandRepo(
 	return { readOnly: rootReadOnly };
 }
 
+/**
+ * Confirms what to do with open dirty files in the target repository before switching branches or mutating stash (Q1, ADR 0009).
+ * Returns false if the user cancels or if saving a dirty file fails.
+ */
+async function confirmDirtyFilesForGitAction(actionDescription: string, repoRoot?: string): Promise<boolean> {
+	const { repoRootsFor } = await import("./git");
+	const roots = repoRootsFor(repoRoot);
+	if (!roots.length) return true;
+	const dirtyPaths = [...documents.keys()].filter((p) => state.dirty[p] && roots.some((r) => isInside(r, p)));
+	if (!dirtyPaths.length) return true;
+	const shown = dirtyPaths.slice(0, 4).map((p) => baseName(p)).join(", ");
+	const extra = dirtyPaths.length > 4 ? ` and ${dirtyPaths.length - 4} more` : "";
+	const SAVE_AND_GO = "Save all & continue";
+	const CONTINUE = "Continue without saving";
+	const answer = await choose(
+		`${dirtyPaths.length === 1 ? `${shown} has` : `${shown}${extra} have`} unsaved changes before ${actionDescription}. Save first?`,
+		[SAVE_AND_GO, CONTINUE],
+	);
+	if (answer === SAVE_AND_GO) {
+		for (const dp of dirtyPaths) {
+			if (!(await save(dp))) return false;
+		}
+		return true;
+	}
+	return answer === CONTINUE;
+}
+
 export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
 	const target = await resolveGitCommandRepo("Switch Branch", explicitRepoRoot, false);
 	if (!target) return;
@@ -2244,10 +2287,12 @@ export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
 	});
 	if (!picked) return;
 	if (picked === info.current) return notify(`Already on branch ${picked}.`);
+	if (!(await confirmDirtyFilesForGitAction(`switching to branch "${picked}"`, target.root))) return;
 	const res = await backend.gitCheckout(picked, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
-	const { refreshGit } = await import("./git");
+	const { bumpTreeWithoutDoubleGitPoll, reconcileOpenTabsForRepo, refreshGit } = await import("./git");
+	if (res.ok) await reconcileOpenTabsForRepo(target.root);
+	bumpTreeWithoutDoubleGitPoll();
 	await refreshGit();
-	setState((s) => { s.treeVersion += 1; });
 	notify(res.message || (res.ok ? `Switched to branch ${picked}.` : `Could not switch to branch ${picked}.`), res.ok ? "info" : "error");
 }
 
@@ -2288,27 +2333,31 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 			{
 				label: `List stashes (${entries.length})`,
 				value: "list" as const,
-				detail: entries.length ? "Inspect saved local stash entries" : "No stashes saved",
+				detail: entries.length ? "Inspect or apply saved local stash entries" : "No stashes saved",
 				icon: "list-flat" as const,
 			},
 		],
 	});
 	if (!action) return;
-	const { refreshGit } = await import("./git");
+	const { bumpTreeWithoutDoubleGitPoll, reconcileOpenTabsForRepo, refreshGit } = await import("./git");
 	if (action === "push") {
 		const defaultMsg = ticketAtHand() ? `${ticketAtHand()}: WIP` : "";
 		const msg = await ask("Stash message (optional)", defaultMsg);
 		if (msg === null) return;
+		if (!(await confirmDirtyFilesForGitAction("stashing changes", target.root))) return;
 		const res = await backend.gitStash("push", msg.trim() || undefined, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+		if (res.ok) await reconcileOpenTabsForRepo(target.root);
+		bumpTreeWithoutDoubleGitPoll();
 		await refreshGit();
-		setState((s) => { s.treeVersion += 1; });
 		notify(res.message || (res.ok ? "Stashed working changes." : "Could not stash changes."), res.ok ? "info" : "error");
 		return;
 	}
 	if (action === "pop") {
+		if (!(await confirmDirtyFilesForGitAction("popping the latest stash", target.root))) return;
 		const res = await backend.gitStash("pop", undefined, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+		await reconcileOpenTabsForRepo(target.root);
+		bumpTreeWithoutDoubleGitPoll();
 		await refreshGit();
-		setState((s) => { s.treeVersion += 1; });
 		notify(res.message || (res.ok ? "Popped latest stash." : "Could not pop stash."), res.ok ? "info" : "error");
 		return;
 	}
@@ -2316,9 +2365,9 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 		notify("No local Git stashes exist.");
 		return;
 	}
-	await quickPick<string>({
+	const pickedRef = await quickPick<string>({
 		title: `${prefix}Local Git stashes (${entries.length})`,
-		placeholder: "Filter stashes…",
+		placeholder: "Select a stash entry to apply, pop, or copy…",
 		items: entries.map((e) => ({
 			label: e.ref,
 			value: e.ref,
@@ -2326,6 +2375,48 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 			icon: "layers",
 		})),
 	});
+	if (!pickedRef) return;
+	const entry = entries.find((e) => e.ref === pickedRef);
+	const summary = entry ? `${entry.ref}: ${entry.message}` : pickedRef;
+	const subAction = await quickPick<"apply" | "pop" | "copy">({
+		title: `${prefix}${pickedRef}`,
+		placeholder: entry?.message || "Choose an action for this stash entry…",
+		items: [
+			...(!targetReadOnly
+				? [
+						{
+							label: `Apply ${pickedRef}`,
+							value: "apply" as const,
+							detail: "Restore this stash into the working tree and keep it in the stash list",
+							icon: "layers" as const,
+						},
+						{
+							label: `Pop ${pickedRef}`,
+							value: "pop" as const,
+							detail: "Restore this stash into the working tree and drop it if clean",
+							icon: "discard" as const,
+						},
+					]
+				: []),
+			{
+				label: "Copy stash summary",
+				value: "copy" as const,
+				detail: targetReadOnly ? `${summary} (read-only folder — apply/pop disabled)` : summary,
+				icon: "copy" as const,
+			},
+		],
+	});
+	if (!subAction) return;
+	if (subAction === "copy") {
+		await copyText(summary, `Copied ${pickedRef}.`);
+		return;
+	}
+	if (!(await confirmDirtyFilesForGitAction(`${subAction === "apply" ? "applying" : "popping"} ${pickedRef}`, target.root))) return;
+	const res = await backend.gitStash(subAction, pickedRef, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+	await reconcileOpenTabsForRepo(target.root);
+	bumpTreeWithoutDoubleGitPoll();
+	await refreshGit();
+	notify(res.message || (res.ok ? `${subAction === "apply" ? "Applied" : "Popped"} ${pickedRef}.` : `Could not ${subAction} ${pickedRef}.`), res.ok ? "info" : "error");
 }
 
 async function gitStashCommand() {
@@ -2578,6 +2669,8 @@ export function installKeys() {
 			if (id === "toggle-markdown-mode" && !isMarkdown(activePath())) return;
 			// Ctrl+Alt+Enter inside Search triggers Replace All rather than Follow Link.
 			if (id === "open-link" && targetEl?.closest('[data-panel="search"]')) return;
+			// Alt+C/W/R/P inside Search toggle match switches (preventing Alt+R from opening the Run menu).
+			if (!id && shouldLetSearchHandleAltKey(e, Boolean(targetEl?.closest('[data-panel="search"]')))) return;
 			// Alt and a menu's first letter opens that menu, where no shortcut has the key. Not with Ctrl or Shift, and not
 			// where Alt and a letter types a character: the key is then that character, not the letter.
 			const menu = !id && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.length === 1 ? menuForLetter(e.key) : -1;

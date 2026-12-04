@@ -89,7 +89,7 @@ async function start() {
 		});
 		await Promise.all([loadSettings(true), loadProject()]);
 		session.setRoot(workspace.root);
-		if (state.lsp.state === "running") void session.start(workspace.root).catch(() => {});
+		if (state.lsp.state === "running") void session.ensureStarted(workspace.root).catch(() => {});
 	}
 	render(
 		() => (

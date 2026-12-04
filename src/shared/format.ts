@@ -25,9 +25,17 @@ export const linesInFile = (said: string, linesAbove: number) => (linesAbove ? s
 /** Files that are Oracle's whatever dialect is chosen: package specs and bodies, and PL/SQL scripts. */
 export const ORACLE_ONLY_FILE = /\.(pks|pkb|pls)$/i;
 
-/** The dialect a SQL file is formatted in: the one chosen, except that an Oracle package is always Oracle's. */
-export function sqlDialectFor(path: string, chosen: SqlDialect): SqlDialect {
-	return ORACLE_ONLY_FILE.test(path) ? "plsql" : chosen;
+/** Files whose SQL dialect is fixed by extension or explicit SQL language mode. */
+export function fixedSqlDialectFor(path?: string, languageId?: string): SqlDialect | null {
+	if (path && ORACLE_ONLY_FILE.test(path)) return "plsql";
+	if (languageId === "pgsql" || (path && /\.pgsql$/i.test(path))) return "postgresql";
+	if (languageId === "mysql" || (path && /\.mysql$/i.test(path))) return "mysql";
+	return null;
+}
+
+/** The dialect a SQL file is formatted in: fixed-dialect files win over the global chosen dialect. */
+export function sqlDialectFor(path: string, chosen: SqlDialect, languageId?: string): SqlDialect {
+	return fixedSqlDialectFor(path, languageId) ?? chosen;
 }
 
 /**

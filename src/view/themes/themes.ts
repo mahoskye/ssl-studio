@@ -169,7 +169,7 @@ export const currentThemeVersion = () => themeRevision;
  * would otherwise match `.mtk*` specificity.
  */
 export function syncCodeTokenStyles() {
-	if (typeof document === "undefined") return;
+	if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
 	const declared = [...document.querySelectorAll("style.monaco-colors")].map((style) => style.textContent ?? "").join("\n");
 	const rules: string[] = [];
 	for (const match of declared.matchAll(/(\.mtk(?:\d+|[bius])(?:\.mtk[bius])*)\s*(\{[^{}]*\})/g)) {
@@ -192,7 +192,7 @@ function carryMenuColours() {
 		cancelAnimationFrame(menuColoursRaf);
 		menuColoursRaf = 0;
 	}
-	if (typeof document === "undefined") return;
+	if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
 	const declared = [...document.querySelectorAll("style.monaco-colors")].map((style) => style.textContent ?? "").join("\n");
 	const block = /\{([^{}]*--vscode-menu-background[^{}]*)\}/.exec(declared)?.[1];
 	let style = document.getElementById("studio-menu-colours");

@@ -118,6 +118,7 @@ export class LspProcess {
 	) {}
 
 	start() {
+		if (this.proc) this.terminateCurrent();
 		this.stopping = false;
 		this.lastError = "";
 		this.onState({ state: "starting" });
@@ -174,7 +175,9 @@ export class LspProcess {
 					const { value: chunk, done } = await stderr.read();
 					if (done || proc !== this.proc || this.stopping) break;
 					const text = decoder.decode(chunk, { stream: true });
-					this.lastError = text.slice(-500);
+					if (text.trim()) {
+						this.lastError = (this.lastError + text).slice(-500);
+					}
 					if (this.onStderr) {
 						const combined = carry + text;
 						const lastNl = Math.max(combined.lastIndexOf("\n"), combined.lastIndexOf("\r"));
@@ -208,13 +211,38 @@ export class LspProcess {
 		const now = Date.now();
 		this.crashes = [...this.crashes.filter((t) => now - t < RESTART_WINDOW_MS), now];
 		if (this.crashes.length > MAX_RESTARTS) {
-			const errorTail = this.lastError;
+			const errorTail = this.lastError.trim();
 			this.proc = undefined;
+			this.release?.();
+			this.release = undefined;
 			this.onState({ state: "failed", message: `starlims-lsp exited ${code} ${MAX_RESTARTS + 1} times in a minute. ${errorTail}`.trim() });
 			return;
 		}
+		this.proc = undefined;
+		this.release?.();
+		this.release = undefined;
 		this.onState({ state: "restarting", message: `starlims-lsp exited ${code}; restarting.` });
 		this.start();
+	}
+
+	private terminateCurrent() {
+		const proc = this.proc;
+		this.proc = undefined;
+		try {
+			const ended = proc?.stdin.end();
+			if (ended && typeof (ended as any).catch === "function") (ended as Promise<unknown>).catch(() => {});
+		} catch {
+			// Stdin already closed.
+		}
+		try {
+			// Behind a shim on Windows the process held here is cmd.exe: the tree is ended, not cmd.exe alone.
+			if (!proc || !endTree(proc)) proc?.kill();
+		} catch {
+			// Process already exited.
+		}
+		this.release?.();
+		this.release = undefined;
+		if (proc) killAfter(proc, this.stopGraceMs);
 	}
 
 	send(message: string) {
@@ -235,23 +263,7 @@ export class LspProcess {
 
 	stop() {
 		this.stopping = true;
-		const proc = this.proc;
-		this.proc = undefined;
-		try {
-			const ended = proc?.stdin.end();
-			if (ended && typeof (ended as any).catch === "function") (ended as Promise<unknown>).catch(() => {});
-		} catch {
-			// Stdin already closed.
-		}
-		try {
-			// Behind a shim on Windows the process held here is cmd.exe: the tree is ended, not cmd.exe alone.
-			if (!proc || !endTree(proc)) proc?.kill();
-		} catch {
-			// Process already exited.
-		}
-		this.release?.();
-		this.release = undefined;
-		if (proc) killAfter(proc, this.stopGraceMs);
+		this.terminateCurrent();
 		this.onState({ state: "stopped" });
 	}
 }

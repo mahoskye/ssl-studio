@@ -1,0 +1,218 @@
+# Feature: Source Control & Review
+
+- **Status:** `Active`
+- **Area:** `src/bun/{git,backend}.ts`, `src/shared/{gitStatus,lineDiff}.ts`, `src/view/{git,StatusBar,commands,state,style.css}.*`, `src/view/panels/{Git,gitTree}.*`, `src/view/editor/{Review,reviewFlow,gitMarks}.*`
+- **Last Verified:** `2026-12-03`
+- **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0020](../adr/0020-the-shell-does-what-vs-code-does-and-stays-its-own.md), [ADR 0022](../adr/0022-source-control-is-the-users-own-git-and-stays-on-this-machine.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0031](../adr/0031-manual-catalog-reconciliation.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0049](../adr/0049-the-status-bar-starts-with-the-services.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Explorer & Workspace Files](explorer-and-workspace-files.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+
+---
+
+## 1. Purpose & Scope
+
+**Problem solved:** STARLIMS developers track scripts, SQL data sources, registries, and working documents in local Git repositories and review diffs before staging, committing, restoring local history, resolving disk save conflicts, or accepting AI agent edits. Source Control & Review integrates the user's own local `git` executable (ADR 0022) for repository discovery, status, staging, committing, safe history-backed discarding, local branch switching, local stashing, single-line blame, and commit history inspection; draws live line-change marks in Monaco editor margins; and provides a unified, multi-format `ReviewView` (Side-by-Side, Inline, Rendered Markdown, and CSV/TSV Table) for read-only comparisons and guarded actionable reviews.
+
+**Non-goals (explicitly out of scope):**
+- Remote/network Git operations (`fetch`, `pull`, `push`, `clone`, remote management); all Git actions remain strictly on the local machine (ADR 0022).
+- Rewriting committed history (`commit --amend`, `reset`, `rebase`, `cherry-pick`, force checkout, `clean -f`) (ADR 0022).
+- Built-in 3-way merge conflict resolution editor or hunk/line-level partial staging or reverting; files are edited in their own tabs (`docs/VSCODE-AUDIT.md`, ADR 0022).
+- Branch creation, deletion, or merging; branch UI switches among existing local `refs/heads/*` branches only.
+- Git gutter marks in CodeMirror 6 Markdown Live Preview (gutter marks attach to Monaco code editors only).
+- Owning multi-root folder membership, `.ssl-workspace` persistence, fail-closed read-only lock policy, or `git.reposOpen` (cross-linked to [Multi-Root Workspaces](multi-root-workspaces.md)).
+- Owning SQLite local history storage (`src/bun/history.ts`), Markdown diff segmentation (`src/shared/markdownDiff.ts`), or shell StatusBar/menu/tab strip primitives (cross-linked to sibling specs and ADRs).
+
+---
+
+## 2. Current Behavior
+
+Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`, `0034`, `0056`, `docs/VSCODE-AUDIT.md`, existing tests, and confirmed product decisions (`Q1`–`Q8`).
+
+| ID | Behavior | Trigger | Expected outcome |
+| --- | --- | --- | --- |
+| `REQ-01` | Local Git status | Open / poll / focus | Runs local `git` w/ English msgs, parses porcelain v2, detects `.git` appearing or gone. |
+| `REQ-02` | Subdir repo scope | Folder inside repo | Lists workspace folder only, counts `stagedOutside`, resolves cross-subdir staged renames. |
+| `REQ-03` | Nested repo guard | Repo / submodule | Tags untracked nested repos & tracked submodules (`S...`) `repository: true`; skips discard. |
+| `REQ-04` | Stage & unstage | Row/folder/section | Batches by `100`, warns on unsaved edits, unstages rename pairs & unborn HEAD (`rm --cached`). |
+| `REQ-05` | Local commit | Button / Ctrl+Enter | Validates repo/conflicts/staged/msg, runs hooks (`120s`), shows git words, counts `50`/`72`. |
+| `REQ-06` | Safe discard | Row/folder/bulk | Confirms w/ danger btn (naming unsaved edits), keeps history, hides web trash, reloads tabs. |
+| `REQ-07` | Init local repo | Empty repo CTA/menu | Runs `git init` when outside any repo and writable; refuses nested init; refreshes status. |
+| `REQ-08` | Local branch switch | Pill / cmd / menu | Lists local `refs/heads/*`; confirms dirty edits, switches via `switch --no-guess`, syncs tabs. |
+| `REQ-09` | Local stash ops | Btn / cmd / menu | Pushes/pops/applies specific `stash@{n}` w/ dirty confirm & tab sync; lists read-only safely. |
+| `REQ-10` | Line blame & ticket | Cmd / menu / btn | Blames line (warns if dirty, notes past-EOF), offers commit diff, ticket open/search, SHA copy. |
+| `REQ-11` | Changes list & tree | Panel render / menu | Shows Merge/Staged/Changes (`<=500`), List/Tree, Collapse All, hover & keyboard folder menus. |
+| `REQ-12` | Commit Graph & diff | Graph accordion | Lists 25 commits (`-m --first-parent`), rail, refs, relative age & files; opens commit diff. |
+| `REQ-13` | Ticket & doc aids | Stage / active tkt | Ticket chips, draft msg, branch mismatch, doc readiness (incl. multi-root Primary) & changelog. |
+| `REQ-14` | Git diff comparison | Click row / menu | Opens read-only `ReviewView` (switches `centerView`), keeps sidebar focus w/ shell Esc close. |
+| `REQ-15` | Multi-format Review | Open diff / review | Monaco Split/Inline, WCAG AA Rendered Markdown w/ scroll sync, & LCS-backed CSV/TSV Table diff. |
+| `REQ-16` | Actionable Review | Accept / Reject/Esc | Keeps preview tab, locks target close, enforces RO/blocked, confirms edit loss, keeps CRLF. |
+| `REQ-17` | Editor gutter marks | Open / edit / stage | Diffs live Monaco buffer vs index (`300ms`), guards model/repo match, draws shape-distinct bars. |
+| `REQ-18` | Shell & tree sync | Status / save/focus | Status bar branch + total count (repo breakdown tooltip), Activity badge, Explorer marks. |
+| `REQ-19` | Multi-repo Git UI | 2+ folders open | Stacks repos w/ unified drafts, overflow commit/draft, shared-repo paths, Primary drift/branch. |
+| `REQ-20` | Read-only Git APIs | History/Docs/Agent | Exposes `gitLog`, `gitShow`, `gitDiff`, `gitTags`, `gitHeadSha` & `gitRangeLog`. |
+
+**Behavioral details:**
+- For `REQ-01` and `REQ-02`, `Git.repository(true)` checks `nearestDotGit(root)` on each `status()` or `init()` call so a folder initialized in a terminal (`git init`), cloned later, or stripped of `.git` is discovered without restarting the app, while avoiding redundant `rev-parse` spawns when `.git` has not moved. Paths inside a subdirectory workspace preserve leading spaces in both `--show-prefix` and `-z` filenames, and `git.diff()` defaults to `-- .` so parent-repository changes outside the workspace folder are never leaked.
+- For `REQ-03` (`Q6`), `parseStatus()` tags tracked submodule entries (`1 XY S...`) with `repository: true`, and `Git.status()` tags untracked directory entries ending in `/` with `repository: true`. `Git.follows()` calls `holdsOwnRepository()` (`lstatSync().isDirectory() && existsSync(join(path, ".git"))`) so nested repos and tracked submodules are refused by both UI and backend discard/trash paths and skipped with an explanatory notice in `Stage All` / `stageFolderFiles()`.
+- For `REQ-04` and `REQ-05`, `unstagePaths()` and `Git.unstage()` include both sides of staged renames (including cross-subdir renames whose source lived outside the workspace folder inside `realTop`). `Git.commit()` respects the user's Git identity, signing, and hooks, returning git's first output line on success and surfacing git's full refusal text without clearing the commit message draft on failure.
+- For `REQ-06` (`Q2`, `B8`), both single-file `discard()` and bulk `discardMany()` warn explicitly in the danger confirmation dialog when any target tracked file has open unsaved editor edits (`state.dirty[canon]`), wrap `backend.gitDiscard()` in `changingOnDisk()`, check `backend.sizes()` afterward to call `fileRemoved()` or `revert()`, fire `historyChanged`, and suppress duplicate `treeVersion` polling via `suppressedTreeVersion`. In the browser host (`!inApp`), `"Move to trash…"` is omitted from context menus and row buttons for untracked files, and bulk discard excludes untracked files upfront with a desktop-only notice before opening the confirmation modal.
+- For `REQ-08` and `REQ-09` (`Q1`, `Q3`, `B12`), before switching local branches (`gitSwitchBranchForRepo`) or running mutating stash actions (`push`, `pop`, `apply` in `gitStashForRepo`), open dirty documents belonging to the target repository trigger a `choose()` confirmation listing them (`Save all & continue`, `Continue without saving`, or `Cancel`). After git mutates disk, open clean documents in that repo are reconciled immediately (reloaded if changed, removed if deleted) while dirty documents surface external-change conflicts if altered on disk, without triggering a duplicate `treeVersion` poll. Selecting a stash entry in `List stashes (N)` opens a follow-up QuickPick offering `Apply <ref>` / `Pop <ref>` (on writable repos, validated against `/^stash@\{\d+\}$/`) or copying its summary (on read-only repos).
+- For `REQ-10` (`Q7`), `git-blame-line` warns when the active file has unsaved edits (noting blame reflects saved disk lines) and distinguishes cursor lines past disk EOF from `"outside Git or untracked file"`.
+- For `REQ-11` (`B9`), Tree View folder rows support `onMenu` keyboard context menus (`ContextMenu` / `Shift+F10` / right-click) for folder-level Stage, Unstage, and Discard (ADR 0010), and Graph commit file rows support `ContextMenu` / `Shift+F10` matching Ticket commit rows.
+- For `REQ-12` (`Q6`), `Git.recentLog(25)` passes `-m --first-parent` so merge commits list their changed files, and Graph commit rows omit `aria-expanded` when a commit has zero changed files.
+- For `REQ-13` and `REQ-19` (`Q4`, `B2`, `B3`, `B10`), commit message drafts are unified in `repoMessages` keyed by canonical repo root (pruning only removed folders on live multi-root edits so drafts survive adding/removing secondary folders), header overflow `Commit` and `Draft Commit Message` operate on `currentRepo()`, Primary's `branchMismatch` and `docDrift` render inside the Primary repo section in multi-root mode too, and shared-repo multi-root paths compute relative trails against each file's owning folder / `repoTop`.
+- For `REQ-14`, `REQ-15`, and `REQ-16` (`Q5`, `Q7`, `B1`, `B4`), `openReview()` / `openComparison()` switch `state.centerView` back to `"editors"` so reviews are never hidden behind Settings, Call Graph, or other center views. Opening a read-only comparison from Source Control preserves sidebar focus for rapid arrow-key browsing while a bubble-phase shell `Escape` handler closes read-only comparisons unless focus is in a text input, editor, terminal, modal, or menu (ADR 0034). Rendered Markdown diff styles live exclusively in `src/view/style.css` (removing the overriding inline `<style>` in `Review.tsx`) for 27-theme WCAG AA contrast, and CSV/TSV Table diff upgrades duplicate/blank col-0 fallback to LCS row alignment via `alignLines()` from `src/shared/lineDiff.ts`.
+- For `REQ-17` and `REQ-18` (`Q8`, `B5`, `B6`, `B7`), `useGitMarks` checks the file's own `repoForPath(p)` without falling back to Primary for non-Git secondary folders, verifies `editor.getModel() === documents.get(path)?.model`, and subscribes to `editor.onDidChangeModel`. `StatusBar.tsx` resolves `activeRepo` only from repos with non-null `status` and displays the workspace-wide `changedCount` pill with a multi-repo tooltip breakdown (`N in <Repo>, M total`). `refreshGit()` avoids redundant double polling of Primary and isolates per-repo status errors.
+
+---
+
+## 3. Contracts, Settings & Knobs
+
+Feature-owned settings, UI toggles, constants (`KNOB-*`), and technical/safety boundaries (`CTR-*`). Cross-cutting contracts are linked below rather than duplicated.
+
+| ID | Knob / Contract | Values / Default | Rules & bounds |
+| --- | --- | --- | --- |
+| `KNOB-01` | `git.viewMode` | `list` def, `tree` | Persisted in `localStorage`; toggles flat list vs compacted folder tree. |
+| `KNOB-02` | `git.graphOpen` | `true` def, `false` | Persisted in `localStorage`; controls bottom Graph accordion open state. |
+| `KNOB-03` | `review.layout` | `split` def, `inline` | Persisted per code format via `reviewLayoutKey("code")`; invalid falls back. |
+| `KNOB-04` | `review.layout.md` | `rendered` def | `review.layout.markdown`: `"rendered"`, `"split"`, `"inline"`; invalid falls back. |
+| `KNOB-05` | `review.layout.csv` | `table` def | `review.layout.csv`: `"table"`, `"split"`, `"inline"`; invalid falls back. |
+| `KNOB-06` | Review diff filter | `false` def, `true` | Ephemeral `mdOnlyChanged` / `csvOnlyChanged` checkboxes hide unchanged rows. |
+| `KNOB-07` | Ticket log scope | `active` def, `file` | Switches Ticket commits between `activeTicket` and active file's linked ticket. |
+| `KNOB-08` | Caps & timeouts | Module constants | `100` batch; `30s`/`120s` timeout; `20 MiB` out; `500` rows; `4M` cells; `300/400ms`. |
+| `CTR-01` | Local-only Git | ADR 0022 env/argv | No shell, no remote/rewrite cmds; `GIT_TERMINAL_PROMPT=0`, `LC_MESSAGES=C`. |
+| `CTR-02` | Arg & ref safety | Strict validators | `--literal-pathspecs`, `--`, `--end-of-options`, branch/range/SHA/stash/path checks. |
+| `CTR-03` | Repo confinement | Workspace & `realTop` | `resolveGitForPath`, `resolveRepoTarget`, `resolveRealPath` (depth<=40), `rejectRoot`. |
+| `CTR-04` | Lossless parsing | Porcelain v2 & `-z` | Preserves spaces, leading spaces, UTF-8, quotes & C/octal escapes (`unquoteGitPath`). |
+| `CTR-05` | Serial & dispose | Per-folder FIFO | `this.last` serializes git commands; `dispose()` kills `active` procs & blocks new. |
+| `CTR-06` | Discard backup | `alone` + `keep` | Serializes w/ saves; `History.keep` before `restore --worktree`; aborts on fail. |
+| `CTR-07` | Review XSS guard | `DOMPurify` config | Forbids active/media/SVG/form tags & `style`/`src`/`data-*`; blocks link nav; escapes FM. |
+| `CTR-08` | ReviewFlow FSM | `reviewFlow()` | Serial open queue, silent compare replace, prompt over actionable, re-entry locks. |
+| `CTR-09` | Git backend RPC | `BackendApi` (21) | All `git*` methods in `src/shared/protocol.ts` routed by workspace/repo target. |
+| `CTR-10` | A11y & 27-theme AA | ARIA + `>=4.5:1` | Shape-distinct gutter marks, `tree`/`status`/`alert` ARIA, keyboard menus, 27-theme AA. |
+| `CTR-11` | Public hygiene | `AGENTS.md` | No work STARLIMS code, deployment hosts, staff names, transcripts, or credentials. |
+
+**Cross-cutting links:**
+- Multi-root repository discovery, shared-repo read-only locks, `git.reposOpen`, and repo filter (`REQ-12`, `KNOB-06`, `KNOB-07`, `CTR-07`): [Multi-Root Workspaces](multi-root-workspaces.md)
+- Character encoding decoding/binary sniffing (`decode`, `looksBinary`), CRLF/LF preservation, and Monaco editor lifecycle: [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md)
+- File watcher coalescing, `changingOnDisk`, atomic writes, `holdsRoot`, and OS trash: [Explorer & Workspace Files](explorer-and-workspace-files.md)
+- Status bar service-first order, Activity Bar badges, MenuBar, QuickPick, `CenterTabStrip`, and `choose()` modals: [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+- Local history SQLite storage, `History.keep` unlimited backup retention, and pruning: [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md)
+- Shared `BackendApi` / `WorkspaceGitRepo` / `GitGraphCommit` types: `src/shared/protocol.ts`
+- Design precedents, Solid 2.0.3 idioms, Codicons, and 27-theme WCAG AA contrast rules: [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), `.agents/skills/ssl-studio-ui-standards/SKILL.md`
+
+---
+
+## 4. States & Failure Modes
+
+Lifecycle states (`STATE-*`) and invalid-input / error-recovery paths (`ERR-*`).
+
+| ID | State / Trigger | Expected | Recovery |
+| --- | --- | --- | --- |
+| `STATE-01` | No ws / loading | Clears & polls | Resets status/repos/failure; shows `"Asking git…"` until first reply. |
+| `STATE-02` | Not a Git repo | Init CTA shown | `status === null`; hides branch/Graph; auto-detects later `git init` or `.git` loss. |
+| `STATE-03` | Unborn HEAD | `initial` badge | 0 commits: unstages via `rm --cached`, Graph empty msg, `headSha()` is `null`. |
+| `STATE-04` | Detached HEAD | Short SHA label | `detached: true`; shows 7-char OID; switching local branch re-attaches HEAD. |
+| `STATE-05` | Clean repo | No changes hint | Shows `"No changes detected."`, expands Graph (`tall`), commit blocked. |
+| `STATE-06` | Merge conflicts | `Merge Changes` | Listed w/ `!`, blocks commit, skipped in bulk stage/discard, blocks `showChange`. |
+| `STATE-07` | Staged + unstaged | Dual-section file | Staged diff compares HEAD..index; unstaged & marks compare index..live; discard->index. |
+| `STATE-08` | Async poll races | Drop stale reply | Guards `asking`, `showingChange`, `commitDiffReq`, `stale` & `suppressedTreeVersion`. |
+| `STATE-09` | Review lifecycle | Single-slot FSM | Tracks `edited` version id, guards target tab close, cleans up on workspace switch. |
+| `STATE-10` | Scale & diff caps | Bounded render | Caps change lists (`500`), CSV diff (`500`), diff chars (`60k`), & DP->Myers (`4M`). |
+| `ERR-01` | No git / status err | Alert banner | Shows `role="alert"` `gitFailure` & Output `git` error; isolates multi-repo errors. |
+| `ERR-02` | Timeout / cap hit | Kill & unjam | Kills child at `30s`/`120s` or stdout cap (`status` included); FIFO queue continues. |
+| `ERR-03` | Commit hook fail | Show git stderr | Surfaces `"Not committed. git said: …"`, preserves message draft, refreshes status. |
+| `ERR-04` | Backup write fail | Abort discard | `History.keep` error leaves tracked file untouched (`copyNotKept`); untracked trashes. |
+| `ERR-05` | Binary / bad SHA | Notify / `null` | Refuses binary/UTF-32/oversized diffs & bad SHAs cleanly without broken views. |
+| `ERR-06` | Read-only repo | Fail closed | Hides/disables mutations, filters menu, blocks Review Accept; backend denies RPCs. |
+| `ERR-07` | Flag / path inject | Reject upfront | Rejects `-*` refs, `..`, `@{`, `.lock`, bad stash refs, NULs, `\`, drive/escape paths. |
+| `ERR-08` | Web-host trash | Hidden / notice | Browser host omits untracked trash actions & notifies upfront; tracked discard works. |
+| `ERR-09` | Review accept fail | Stay open + alert | Keeps ReviewView open w/ user's edits and error banner; retry or reject safely. |
+| `ERR-10` | Disposed Git/model | Clean stop | Kills running git procs, rejects new spawns; stops gutter mark timers/draws safely. |
+
+---
+
+## 5. Design Deltas
+
+Append-only log of changes from the initial design.
+
+| Date | Change | Replaced | Why |
+| --- | --- | --- | --- |
+| `2026-12-03` | Initial brownfield | — | Drafted from ADRs 0022/0032/0009/0056, code, and tests for Wave 2 assurance. |
+| `2026-12-03` | Confirmed Q1–Q8 | Draft & Q1–Q8 | Promoted post-ADR 0022 local Git features; locked Q1–Q8 intent & B1–B12 fixes. |
+| `2026-12-03` | Pass 1 QA ratchets | D1–D6, T1–T3 | Fixed narrow MD stack, web bulk discard note, blame EOF, shared stagedOutside & submodules. |
+| `2026-12-03` | Pass 2 QA ratchets | D7–D8 | Wrapped `.diff-sides`/`.diff-size` on narrow viewports; isolated multi-repo overflow init CTA. |
+
+---
+
+## 6. Verification & Traceability
+
+Verified `2026-12-03` via deterministic suites (Bun 1.3.3 & CI-parity Bun 1.4.4) and independent Pass 3 `qa-evaluator` (`PASS`, 4-point Chromium visual check).
+
+| ID | Status | Layer | Proof / note |
+| --- | --- | --- | --- |
+| `REQ-01` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/git.test.ts`, `test/gitStatus.test.ts`, QA live-ui |
+| `REQ-02` | `PASS` | `unit` | `test/gitReviewAssurance.test.ts`, `test/git.test.ts`, `test/r6aAgentAndGitBackend.test.ts` |
+| `REQ-03` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts`, QA live-ui |
+| `REQ-04` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/git.test.ts`, `test/r6cGitReviewHistoryDiff.test.ts` |
+| `REQ-05` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/git.test.ts`, `test/sourceControlVsCode.test.ts` |
+| `REQ-06` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts`, QA live-ui |
+| `REQ-07` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `REQ-08` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `REQ-09` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `REQ-10` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `REQ-11` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts`, QA live-ui |
+| `REQ-12` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts`, QA live-ui |
+| `REQ-13` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts`, `test/agentGitReview.test.ts` |
+| `REQ-14` | `PASS` | `unit, live-ui` | `test/gitReviewViewAssurance.test.ts`, `test/r6cGitReviewHistoryDiff.test.ts`, QA live-ui |
+| `REQ-15` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts`, QA 4-pt live-ui |
+| `REQ-16` | `PASS` | `state-machine, ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `REQ-17` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts`, `test/gitStatus.test.ts` |
+| `REQ-18` | `PASS` | `unit, live-ui` | `test/gitReviewViewAssurance.test.ts`, `test/sourceControlVsCode.test.ts`, QA live-ui |
+| `REQ-19` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `REQ-20` | `PASS` | `unit, contract` | `test/gitReviewAssurance.test.ts`, `test/r6aAgentAndGitBackend.test.ts` |
+| `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
+| `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
+| `KNOB-03` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), `test/r6AgentGitSearch.test.ts`, QA live-ui |
+| `KNOB-04` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), `test/r6AgentGitSearch.test.ts`, QA live-ui |
+| `KNOB-05` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), `test/r6AgentGitSearch.test.ts`, QA live-ui |
+| `KNOB-06` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA live-ui |
+| `KNOB-07` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise, `resolveTicketCommitKey`) |
+| `KNOB-08` | `PASS` | `unit, contract` | `test/gitReviewAssurance.test.ts`, `test/r6aAgentAndGitBackend.test.ts` |
+| `CTR-01` | `PASS` | `contract` | `test/gitReviewAssurance.test.ts`, `test/pass4LowsProcesses.test.ts`, `test/git.test.ts` |
+| `CTR-02` | `PASS` | `contract, unit` | `test/gitReviewAssurance.test.ts`, `test/git.test.ts`, `test/r6aAgentAndGitBackend.test.ts` |
+| `CTR-03` | `PASS` | `contract, unit` | `test/gitReviewAssurance.test.ts`, `test/r6aAgentAndGitBackend.test.ts` |
+| `CTR-04` | `PASS` | `unit, contract` | `test/gitReviewAssurance.test.ts`, `test/gitStatus.test.ts`, `test/pass3LowsBackendProcesses.test.ts` |
+| `CTR-05` | `PASS` | `state-machine` | `test/gitReviewAssurance.test.ts` (35-step FSM + dispose), `test/r6aAgentAndGitBackend.test.ts` |
+| `CTR-06` | `PASS` | `unit, contract` | `test/gitReviewAssurance.test.ts`, `test/pass4MainLowsSearchGit.test.ts` |
+| `CTR-07` | `PASS` | `contract, unit` | `test/gitReviewViewAssurance.test.ts`, `test/r6cGitReviewHistoryDiff.test.ts` |
+| `CTR-08` | `PASS` | `state-machine` | `test/gitReviewAssurance.test.ts` (45-step FSM), `test/r6cGitReviewHistoryDiff.test.ts` |
+| `CTR-09` | `PASS` | `contract` | `test/gitReviewAssurance.test.ts`, `test/r6aAgentAndGitBackend.test.ts` |
+| `CTR-10` | `PASS` | `unit, live-ui` | `test/gitReviewViewAssurance.test.ts` (27-theme AA + CSS), `test/r9cCssLayoutA11y.test.ts`, QA 4-pt |
+| `CTR-11` | `PASS` | `contract` | `test/gitReviewAssurance.test.ts` (public repo hygiene scan), QA audit |
+| `STATE-01` | `PASS` | `state-machine, ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `STATE-02` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/sourceControlVsCode.test.ts` |
+| `STATE-03` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/git.test.ts`, `test/gitStatus.test.ts` |
+| `STATE-04` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitStatus.test.ts` |
+| `STATE-05` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitStatus.test.ts` |
+| `STATE-06` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitStatus.test.ts`, `test/r6cGitReviewHistoryDiff.test.ts` |
+| `STATE-07` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/git.test.ts`, `test/gitStatus.test.ts` |
+| `STATE-08` | `PASS` | `state-machine` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `STATE-09` | `PASS` | `state-machine, ui` | `test/gitReviewAssurance.test.ts` (45-step FSM), `test/r6cGitReviewHistoryDiff.test.ts` |
+| `STATE-10` | `PASS` | `unit` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `ERR-01` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `ERR-02` | `PASS` | `unit, state-machine` | `test/gitReviewAssurance.test.ts`, `test/r6aAgentAndGitBackend.test.ts` |
+| `ERR-03` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts` (pre-commit hook refusal), `test/git.test.ts` |
+| `ERR-04` | `PASS` | `unit` | `test/gitReviewAssurance.test.ts`, `test/pass4MainLowsSearchGit.test.ts` |
+| `ERR-05` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/r6aAgentAndGitBackend.test.ts` |
+| `ERR-06` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts` |
+| `ERR-07` | `PASS` | `unit, contract` | `test/gitReviewAssurance.test.ts`, `test/r6aAgentAndGitBackend.test.ts` |
+| `ERR-08` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/gitReviewViewAssurance.test.ts`, QA web-host live-ui |
+| `ERR-09` | `PASS` | `state-machine, ui` | `test/gitReviewAssurance.test.ts` (45-step FSM), `test/r6cGitReviewHistoryDiff.test.ts` |
+| `ERR-10` | `PASS` | `state-machine` | `test/gitReviewAssurance.test.ts` (Git dispose), `test/gitReviewViewAssurance.test.ts` (model dispose) |
+
+---
+
+## 7. Open Questions & Ambiguities
+
+*(Remove resolved items as decisions are confirmed and reflected above.)*
+
+- None.

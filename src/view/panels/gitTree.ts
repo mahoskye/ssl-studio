@@ -1,7 +1,9 @@
 // Pure helpers for the VS Code-aligned Source Control panel:
 // compacted folder trees for staged/unstaged changes, commit subject-line
 // length validation, ref decoration parsing, and relative timestamps.
-import type { GitFile } from "../../shared/gitStatus";
+import type { RowMenuEntry } from "../../shared/contextMenu";
+import { GIT_ACTIONS, type GitFile } from "../../shared/gitStatus";
+import { baseName, dirName, isInside, relativeTo } from "../../shared/paths";
 
 export type GitTreeFile = {
 	file: GitFile;
@@ -210,4 +212,107 @@ export function formatRelativeCommitTime(ms: number, now = Date.now()): string {
 	return sameYear
 		? d.toLocaleDateString(undefined, { month: "short", day: "numeric" })
 		: d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+/**
+ * Computes a clean display relative path for `filePath` inside a single-root or shared-repo multi-root workspace (B10).
+ * When `filePath` belongs to a sibling folder sharing the same `.git` (`folderRoots` / `repoTop`), resolves relative
+ * to the matching folder (prefixed with its folder basename) or `repoTop` instead of collapsing to a bare filename.
+ */
+export function relPathInRepo(
+	filePath: string,
+	repoRoot?: string | null,
+	repoTop?: string | null,
+	folderRoots?: readonly string[],
+): string {
+	const cleanRoot = repoRoot || "";
+	if (cleanRoot && isInside(cleanRoot, filePath)) {
+		const rel = relativeTo(cleanRoot, filePath);
+		if (rel !== filePath) return rel;
+	}
+	if (folderRoots?.length) {
+		let bestRoot = "";
+		for (const fr of folderRoots) {
+			if (isInside(fr, filePath) && fr.length > bestRoot.length) bestRoot = fr;
+		}
+		if (bestRoot) {
+			const rel = relativeTo(bestRoot, filePath);
+			if (rel !== filePath) return `${baseName(bestRoot)}/${rel}`;
+		}
+	}
+	if (repoTop && isInside(repoTop, filePath)) {
+		const rel = relativeTo(repoTop, filePath);
+		if (rel !== filePath) return rel;
+	}
+	if (cleanRoot) {
+		const rel = relativeTo(cleanRoot, filePath);
+		if (rel !== filePath) return rel;
+	}
+	return baseName(filePath);
+}
+
+/** Computes the parent directory trail for a flat-list Git row (empty for root-level files, sibling-aware for shared repos). */
+export function folderTrailInRepo(
+	filePath: string,
+	repoRoot?: string | null,
+	repoTop?: string | null,
+	folderRoots?: readonly string[],
+): string {
+	const rel = relPathInRepo(filePath, repoRoot, repoTop, folderRoots);
+	const dir = dirName(rel.replace(/\\/g, "/"));
+	if (!dir || dir === "." || dir === rel) return "";
+	return dir;
+}
+
+/**
+ * Prunes per-repository commit drafts on workspace updates (B3):
+ * keeps drafts for folders that remain open across live multi-root add/remove edits, and clears all when no folder
+ * overlaps (closing or switching to a different workspace).
+ */
+export function pruneRepoDrafts(
+	drafts: Record<string, string>,
+	activeCanonicalRoots: readonly string[],
+): Record<string, string> {
+	if (!activeCanonicalRoots.length) return {};
+	const keep = new Set(activeCanonicalRoots);
+	const next: Record<string, string> = {};
+	for (const [k, v] of Object.entries(drafts)) {
+		if (keep.has(k) && v) next[k] = v;
+	}
+	return next;
+}
+
+/** Context menu entries for a Tree View folder row (ADR 0010 keyboard accessibility for folder-level stage/unstage/discard). */
+export function folderRowMenuEntries(opts: {
+	staged: boolean;
+	isMerge: boolean;
+	discardableCount: number;
+	readOnly: boolean;
+}): RowMenuEntry[] {
+	if (opts.readOnly || opts.isMerge) return [];
+	const out: RowMenuEntry[] = [opts.staged ? GIT_ACTIONS.unstage : GIT_ACTIONS.stage];
+	if (!opts.staged && opts.discardableCount > 0) {
+		out.push("separator", { label: GIT_ACTIONS.discard, value: GIT_ACTIONS.discard, danger: true });
+	}
+	return out;
+}
+
+/** Parses persisted `git.viewMode` storage value (`list` default, `tree` opt-in; KNOB-01). */
+export function parseStoredViewMode(raw: string | null | undefined): "list" | "tree" {
+	return raw === "tree" ? "tree" : "list";
+}
+
+/** Parses persisted `git.graphOpen` storage value (`true` default, `false` collapsed; KNOB-02). */
+export function parseStoredGraphOpen(raw: string | null | undefined): boolean {
+	return raw !== "false";
+}
+
+/** Resolves the ticket key queried by Ticket commits for `active` vs `file` scope (KNOB-07). */
+export function resolveTicketCommitKey(scope: "active" | "file", activeTicket: string, fileTicket: string): string {
+	return scope === "file" ? fileTicket || activeTicket : activeTicket || fileTicket;
+}
+
+/** Whether the Source Control overflow menu may offer "Initialize Repository" for the focused folder (ERR-01, REQ-07, REQ-19). */
+export function canOfferGitInit(opts: { multiRepo: boolean; gitFailure: string; repoError?: string }): boolean {
+	return opts.multiRepo ? !opts.repoError : !opts.gitFailure;
 }

@@ -109,7 +109,7 @@ Lifecycle states (`STATE-*`) and error/recovery paths (`ERR-*`).
 | `STATE-07` | Nested roots open | Deduplicated | Skips redundant child watcher & duplicate walk/search hits; RO ancestor locks all. |
 | `STATE-08` | Multi-window quit | Coordinated quit | `before-quit` waits for all dirty windows then completes app quit cleanly. |
 | `STATE-09` | `workspaceChanged` | Clean tab sync | Live edits sync in place; remote switch/close disposes stale docs & resets state. |
-| `STATE-10` | Cross-root move | Serialized move | Cross-root rename/copy serialize via `held()`, handle `EXDEV`, seed target history. |
+| `STATE-10` | Cross-root move | Serialized move | Cross-root rename/copy serialize via `held()`, handle `EXDEV`, migrate full history (or seed). |
 | `ERR-01` | Invalid ws JSONC | Throw parse error | Rejects non-object/missing/empty `folders` or non-file; prior workspace kept. |
 | `ERR-02` | Missing ws folders | Skip with notice | Loads remaining valid folders; throws if zero folders exist on disk. |
 | `ERR-03` | Duplicate folder | Reject add | Deduplicates by path & `realRoot`; throws `"already in this workspace"`. |
@@ -132,6 +132,7 @@ Append-only log of changes from the initial design.
 | `2026-12-01` | Confirmed decisions | Draft & Q1–Q8 | Locked fail-closed RO, RO ws-file refusal, Folder settings/LSP, and fixes. |
 | `2026-12-01` | QA ratchets & PASS | D1–D10, N1–N4 | Ratcheted 14 QA defects (RO guards, nested unlock, Settings, Explorer, rollback); Pass 3 PASS. |
 | `2026-12-01` | JSON-RPC null guard | `options = {}` | Trim trailing `undefined` RPC args and guard `null` options in `WorkspaceCollection`. |
+| `2026-12-03` | Cross-root history | Seed-only `STATE-10` | Migrate full SQLite history (files & folders, pins/labels) across roots on rename (`Q3`). |
 
 ---
 

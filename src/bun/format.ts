@@ -130,12 +130,61 @@ const PRETTIER_OPTION_KEYS = new Set([
 	"xmlSortAttributesByKey",
 ]);
 
+const PRETTIER_BOOL_KEYS = new Set([
+	"useTabs",
+	"semi",
+	"singleQuote",
+	"jsxSingleQuote",
+	"bracketSpacing",
+	"bracketSameLine",
+	"singleAttributePerLine",
+	"xmlSelfClosingSpace",
+	"xmlSortAttributesByKey",
+]);
+
+const PRETTIER_ENUM_KEYS: Record<string, ReadonlySet<string>> = {
+	quoteProps: new Set(["as-needed", "consistent", "preserve"]),
+	trailingComma: new Set(["all", "es5", "none"]),
+	arrowParens: new Set(["always", "avoid"]),
+	proseWrap: new Set(["always", "never", "preserve"]),
+	htmlWhitespaceSensitivity: new Set(["css", "strict", "ignore"]),
+	endOfLine: new Set(["lf", "crlf", "cr", "auto"]),
+	xmlWhitespaceSensitivity: new Set(["strict", "preserve", "ignore"]),
+	xmlQuoteAttributes: new Set(["preserve", "single", "double"]),
+};
+
 function pickPrettierOptions(raw: unknown): Record<string, unknown> {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
 	const out: Record<string, unknown> = {};
 	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
 		if (!PRETTIER_OPTION_KEYS.has(k) || v === undefined) continue;
-		if ((k === "tabWidth" || k === "printWidth") && (typeof v !== "number" || !Number.isFinite(v))) continue;
+		if (k === "tabWidth") {
+			if (typeof v !== "number" || !Number.isFinite(v)) continue;
+			out[k] = Math.max(1, Math.min(16, Math.round(v)));
+			continue;
+		}
+		if (k === "printWidth") {
+			if (typeof v !== "number" || !Number.isFinite(v)) continue;
+			out[k] = Math.max(40, Math.min(240, Math.round(v)));
+			continue;
+		}
+		if (PRETTIER_BOOL_KEYS.has(k)) {
+			if (typeof v !== "boolean") continue;
+			out[k] = v;
+			continue;
+		}
+		if (typeof v !== "string") continue;
+		out[k] = v;
+	}
+	return out;
+}
+
+/** Filters enum string values strictly before spreading project Prettier options into Prettier itself. */
+function validPrettierOptions(rc: Record<string, unknown>): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(rc)) {
+		const allowed = PRETTIER_ENUM_KEYS[k];
+		if (allowed && (typeof v !== "string" || !allowed.has(v))) continue;
 		out[k] = v;
 	}
 	return out;
@@ -201,7 +250,7 @@ function parseRcText(text: string): Record<string, unknown> | null {
 			out[key] = val;
 		}
 	}
-	return out;
+	return pickPrettierOptions(out);
 }
 
 const isWin = process.platform === "win32";
@@ -469,21 +518,15 @@ export async function formatDocument(
 		}
 		const defaultDialect: SqlDialect =
 			languageId === "pgsql" ? "postgresql" : languageId === "mysql" ? "mysql" : DEFAULT_SQL_DIALECT;
-		const dialect = sqlDialectFor(path, isSqlDialect(req.sqlDialect) ? req.sqlDialect : defaultDialect);
+		const dialect = sqlDialectFor(path, isSqlDialect(req.sqlDialect) ? req.sqlDialect : defaultDialect, languageId);
 		const language: SqlLanguage = dialect;
 		const keywordCase = normalizeKeywordCase(req.sqlKeywordCase);
-		const rc = loadProjectPrettierConfig(path, workspaceRoot);
-		const rcTabWidth =
-			typeof rc.tabWidth === "number" && Number.isFinite(rc.tabWidth)
-				? Math.max(1, Math.min(16, Math.round(rc.tabWidth)))
-				: tabWidth;
-		const rcUseTabs = typeof rc.useTabs === "boolean" ? rc.useTabs : useTabs;
 		try {
 			const formattedBody = formatSql(text, {
 				language,
 				keywordCase,
-				tabWidth: rcTabWidth,
-				useTabs: rcUseTabs,
+				tabWidth,
+				useTabs,
 				linesBetweenQueries: 1,
 				expressionWidth: Math.max(40, Math.min(printWidth, 60)),
 			});
@@ -515,7 +558,7 @@ export async function formatDocument(
 		if (xmlErr) return { ok: false, error: xmlErr };
 	}
 
-	const rc = loadProjectPrettierConfig(path, workspaceRoot);
+	const rc = validPrettierOptions(loadProjectPrettierConfig(path, workspaceRoot));
 	const options: PrettierOptions & Record<string, unknown> = {
 		parser,
 		plugins: PRETTIER_PLUGINS,

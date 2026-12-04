@@ -1,6 +1,8 @@
 // How a review opens, is accepted and is rejected. Kept free of the DOM and
 // Monaco so it can be tested (test/agentPanel.test.ts); Review.tsx supplies
 // the signal that holds the review, the dialog and the toast.
+import { parseCsv } from "../../shared/csv";
+import { alignLines, LINE_CAME, LINE_GONE, LINE_SAME } from "../../shared/lineDiff";
 
 export type Reviewable = {
 	title: string;
@@ -134,4 +136,165 @@ export function changeSize(changes: readonly LineChange[] | null | undefined): s
 	if (!added && !removed) return "No lines differ";
 	const lines = (n: number) => `${n} ${n === 1 ? "line" : "lines"}`;
 	return [added ? `${lines(added)} added or changed` : "", removed ? `${lines(removed)} removed or changed` : ""].filter(Boolean).join(", ");
+}
+
+/** Whether a bubble-phase window Escape event should close a read-only comparison without interfering with inputs, editors, modals, or menus (ADR 0034). */
+export function shouldCloseComparisonOnEscape(ctx: {
+	isCompare: boolean;
+	key: string;
+	defaultPrevented: boolean;
+	isComposing: boolean;
+	modalOpen: boolean;
+	inInteractiveTarget: boolean;
+}): boolean {
+	if (!ctx.isCompare || ctx.key !== "Escape" || ctx.defaultPrevented || ctx.isComposing || ctx.modalOpen || ctx.inInteractiveTarget) {
+		return false;
+	}
+	return true;
+}
+
+/** Filters Rendered Markdown or CSV/TSV diff rows when the "Changed sections/rows only" toggle (KNOB-06) is enabled. */
+export function filterDiffRows<T extends { kind: string }>(rows: readonly T[], onlyChanged: boolean): T[] {
+	return onlyChanged ? rows.filter((row) => row.kind !== "same") : [...rows];
+}
+
+export type CsvDiffRow = {
+	kind: "same" | "added" | "removed" | "modified";
+	oldCells?: string[];
+	newCells?: string[];
+};
+
+export type CsvTableDiff = {
+	headers: { old: string; cur: string; changed: boolean }[];
+	rows: CsvDiffRow[];
+	stats: { added: number; removed: number; modified: number; same: number };
+};
+
+/**
+ * Computes a structured row/cell diff between two CSV/TSV texts.
+ * Uses column-0 key alignment when keys are unique across both tables; otherwise uses Myers LCS row alignment
+ * (`alignLines`) so top/middle insertions never mark all trailing rows modified, with positional fallback if oversized.
+ */
+export function diffCsvTables(originalText: string, proposedText: string): CsvTableDiff {
+	const left = parseCsv(originalText);
+	const right = parseCsv(proposedText);
+	const leftHeaders = left.header.map((c) => c.text);
+	const rightHeaders = right.header.map((c) => c.text);
+	const colCount = Math.max(leftHeaders.length, rightHeaders.length);
+	const headers = Array.from({ length: colCount }, (_, i) => {
+		const o = leftHeaders[i] ?? "";
+		const n = rightHeaders[i] ?? "";
+		return { old: o, cur: n, changed: o !== n };
+	});
+
+	const pad = (cells: { text: string }[]) => Array.from({ length: colCount }, (_, i) => cells[i]?.text ?? "");
+	const oldRows = left.rows.map(pad);
+	const newRows = right.rows.map(pad);
+
+	const uniqueKeys = (rows: string[][]) => {
+		if (!rows.length) return true;
+		const seen = new Set<string>();
+		for (const r of rows) {
+			const k = (r[0] ?? "").trim().toLowerCase();
+			if (!k || seen.has(k)) return false;
+			seen.add(k);
+		}
+		return true;
+	};
+
+	const diffRows: CsvDiffRow[] = [];
+	const stats = { added: 0, removed: 0, modified: 0, same: 0 };
+
+	if ((oldRows.length > 0 || newRows.length > 0) && uniqueKeys(oldRows) && uniqueKeys(newRows)) {
+		const oldByKey = new Map(oldRows.map((r) => [r[0]!.trim().toLowerCase(), r]));
+		const matchedOld = new Set<string>();
+		for (const nr of newRows) {
+			const k = nr[0]!.trim().toLowerCase();
+			const or = oldByKey.get(k);
+			if (!or) {
+				diffRows.push({ kind: "added", newCells: nr });
+				stats.added++;
+			} else {
+				matchedOld.add(k);
+				const same = or.every((v, i) => v === nr[i]);
+				if (same) {
+					diffRows.push({ kind: "same", oldCells: or, newCells: nr });
+					stats.same++;
+				} else {
+					diffRows.push({ kind: "modified", oldCells: or, newCells: nr });
+					stats.modified++;
+				}
+			}
+		}
+		for (const or of oldRows) {
+			const k = or[0]!.trim().toLowerCase();
+			if (!matchedOld.has(k)) {
+				diffRows.push({ kind: "removed", oldCells: or });
+				stats.removed++;
+			}
+		}
+	} else {
+		const ops = alignLines(
+			oldRows.map((r) => JSON.stringify(r)),
+			newRows.map((r) => JSON.stringify(r)),
+		);
+		if (ops) {
+			let oi = 0;
+			let ni = 0;
+			let goneBuf: string[][] = [];
+			let cameBuf: string[][] = [];
+			const flushBuffers = () => {
+				const paired = Math.min(goneBuf.length, cameBuf.length);
+				for (let p = 0; p < paired; p++) {
+					diffRows.push({ kind: "modified", oldCells: goneBuf[p], newCells: cameBuf[p] });
+					stats.modified++;
+				}
+				for (let p = paired; p < goneBuf.length; p++) {
+					diffRows.push({ kind: "removed", oldCells: goneBuf[p] });
+					stats.removed++;
+				}
+				for (let p = paired; p < cameBuf.length; p++) {
+					diffRows.push({ kind: "added", newCells: cameBuf[p] });
+					stats.added++;
+				}
+				goneBuf = [];
+				cameBuf = [];
+			};
+			for (const op of ops) {
+				if (op === LINE_GONE) {
+					goneBuf.push(oldRows[oi++]!);
+				} else if (op === LINE_CAME) {
+					cameBuf.push(newRows[ni++]!);
+				} else if (op === LINE_SAME) {
+					flushBuffers();
+					diffRows.push({ kind: "same", oldCells: oldRows[oi++], newCells: newRows[ni++] });
+					stats.same++;
+				}
+			}
+			flushBuffers();
+		} else {
+			const maxLen = Math.max(oldRows.length, newRows.length);
+			for (let i = 0; i < maxLen; i++) {
+				const or = oldRows[i];
+				const nr = newRows[i];
+				if (or && nr) {
+					const same = or.every((v, idx) => v === nr[idx]);
+					if (same) {
+						diffRows.push({ kind: "same", oldCells: or, newCells: nr });
+						stats.same++;
+					} else {
+						diffRows.push({ kind: "modified", oldCells: or, newCells: nr });
+						stats.modified++;
+					}
+				} else if (nr) {
+					diffRows.push({ kind: "added", newCells: nr });
+					stats.added++;
+				} else if (or) {
+					diffRows.push({ kind: "removed", oldCells: or });
+					stats.removed++;
+				}
+			}
+		}
+	}
+	return { headers, rows: diffRows, stats };
 }

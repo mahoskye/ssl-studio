@@ -155,8 +155,13 @@ export function stripTokenSpans(raw: string, spans: readonly TokenSpan[]): strin
 		if (!out && !before.trim()) {
 			before = "";
 			while (nextCursor < raw.length && (raw[nextCursor] === " " || raw[nextCursor] === "\t")) nextCursor++;
-		} else if (nextCursor === raw.length) {
-			before = before.replace(/[ \t]+$/, "");
+		} else if (nextCursor === raw.length || !raw.slice(nextCursor).trim()) {
+			if (before.trim()) before = before.replace(/[ \t]+$/, "");
+			else {
+				before = "";
+				out = out.replace(/[ \t]+$/, "");
+			}
+			nextCursor = raw.length;
 		} else if (raw[nextCursor] === " " || raw[nextCursor] === "\t") {
 			nextCursor++;
 		} else if (before.endsWith(" ") || before.endsWith("\t")) {
@@ -612,4 +617,68 @@ export function stepResultKey(keys: readonly string[], current: string | null, s
 	const idx = keys.indexOf(current);
 	if (idx < 0) return step === 1 ? keys[0]! : keys[keys.length - 1]!;
 	return keys[(idx + step + keys.length) % keys.length]!;
+}
+
+/**
+ * True when an `Alt+<letter>` keypress inside the Search panel belongs to Search's
+ * inline match switches (`Alt+C` case, `Alt+W` whole word, `Alt+R` regex, `Alt+P`
+ * preserve case) and must NOT be hijacked by the Menu Bar's Alt-letter accelerators
+ * (notably `Alt+R` -> `Run` menu).
+ */
+export function shouldLetSearchHandleAltKey(
+	e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; key: string },
+	inSearchPanel: boolean,
+): boolean {
+	if (!inSearchPanel || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+	const k = e.key.toLowerCase();
+	return k === "c" || k === "w" || k === "r" || k === "p";
+}
+
+export type SearchScopeSnapshot = {
+	choosing: boolean;
+	include: string;
+	exclude: string;
+};
+
+/**
+ * Refusal text when the active `files to include` / `files to exclude` scope
+ * has changed since the current results were fetched (e.g. during live typing
+ * debounce or after `Find in folder…`), or `""` when scope matches.
+ */
+export function searchScopeMoved(searchedScope: SearchScopeSnapshot, currentScope: SearchScopeSnapshot): string {
+	const effIncA = searchedScope.choosing ? searchedScope.include.trim() : "";
+	const effExcA = searchedScope.choosing ? searchedScope.exclude.trim() : "";
+	const effIncB = currentScope.choosing ? currentScope.include.trim() : "";
+	const effExcB = currentScope.choosing ? currentScope.exclude.trim() : "";
+	if (effIncA === effIncB && effExcA === effExcB) return "";
+	return "The files to include or exclude have changed since the search: press Enter to search again first";
+}
+
+/**
+ * Formats an upfront read-only skip disclosure sentence for Replace confirmation
+ * prompts and Replace Preview summaries (Q5). Returns `""` when `skippedReadOnly <= 0`.
+ */
+export function formatReadOnlySkipNote(skippedReadOnly: number, style: "sentence" | "detail" = "sentence"): string {
+	if (skippedReadOnly <= 0) return "";
+	const noun = skippedReadOnly === 1 ? "read-only file" : "read-only files";
+	return style === "detail" ? `${skippedReadOnly} ${noun} skipped` : `${skippedReadOnly} ${noun} will be skipped.`;
+}
+
+/**
+ * Prunes Search hits and marks to paths still belonging to the open workspace
+ * (used when a secondary folder is removed in place in a multi-root workspace, B9).
+ */
+export function pruneSearchHitsToWorkspace(
+	hits: readonly SearchHit[],
+	marks: Readonly<Record<string, string>>,
+	keepPath: (path: string) => boolean,
+): { hits: SearchHit[]; marks: Record<string, string>; pruned: boolean } {
+	const nextHits = hits.filter((h) => keepPath(h.path));
+	const nextMarks: Record<string, string> = {};
+	let markPruned = false;
+	for (const [p, m] of Object.entries(marks)) {
+		if (keepPath(p)) nextMarks[p] = m;
+		else markPruned = true;
+	}
+	return { hits: nextHits, marks: nextMarks, pruned: nextHits.length !== hits.length || markPruned };
 }

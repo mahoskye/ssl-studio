@@ -147,11 +147,16 @@ function resolveRealPath(target: string, origPath: string, depth = 0): string {
 	return resolve(parentReal, basename(target));
 }
 
-/** A path as a commit names it: from the repository's top, with no step up or sideways. A tab or a line break may be in a name, and is not refused. */
-function isSafeRepoPath(p: string): boolean {
-	if (!p || p.startsWith("/") || p.includes("\0")) return false;
-	const parts = p.split("/");
-	return !parts.some((seg) => seg === ".." || seg === ".");
+/** A path as a commit names it: from the repository's top, no drive prefix, no leading slash, no `..`/`.` traversal (preserving POSIX literal backslash filenames). */
+export function isSafeRepoPath(p: string): boolean {
+	if (!p || p.startsWith("/") || p.startsWith("\\") || p.includes("\0") || /^[A-Za-z]:/.test(p)) return false;
+	if (/(?:^|[\\/])\.\.?(?:$|[\\/])/.test(p)) return false;
+	return true;
+}
+
+/** Strict validator for a specific Git stash reference (`stash@{0}`, `stash@{1}`, ...). */
+export function isSafeStashRef(ref: string): boolean {
+	return /^stash@\{\d+\}$/.test(ref);
 }
 
 const C_ESCAPES: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
@@ -555,6 +560,7 @@ export class Git {
 		const top = await this.repository(true);
 		if (!top) return null;
 		const ran = await this.run(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--", "."]);
+		if (ran.truncated) throw new Error("git status output exceeded size limit.");
 		if (ran.code !== 0) throw new Error(ran.err.trim() || "git status failed");
 		const status = parseStatus(text(ran.out));
 		// Each file by its path under the workspace's folder, as the workspace spells it.
@@ -578,9 +584,9 @@ export class Git {
 			files: status.files.map((file): GitEntry => {
 				const crossFrom = !file.from && file.staged === "added" ? crossSubdirRenames.get(file.path) : undefined;
 				const from = file.from ?? crossFrom;
-				// Every new file is listed by its own name (`--untracked-files=all`), so the one name git ends with a
-				// slash is a folder it does not look into: a repository of its own. `whole` drops the slash.
-				const repository = file.unstaged === "untracked" && file.path.endsWith("/");
+				// Untracked folders holding their own `.git` end in `/` under `--untracked-files=all`; tracked submodules
+				// already arrive tagged `repository: true` from `parseStatus` (`1 XY S...`).
+				const repository = file.repository === true || (file.unstaged === "untracked" && file.path.endsWith("/"));
 				return {
 					...file,
 					...(crossFrom ? { staged: "renamed" as const } : {}),
@@ -655,7 +661,7 @@ export class Git {
 	/** Local Git commits mentioning `ticketKey`, with changed files and statuses (ADR 0022: local only). */
 	async ticketLog(ticketKey: string, limit = 30): Promise<TicketGitCommit[]> {
 		const cleanKey = ticketKey.trim();
-		if (!cleanKey || !(await this.repository())) return [];
+		if (!cleanKey || /[\x00-\x1f\x7f]/.test(cleanKey) || !(await this.repository())) return [];
 		const cap = Math.max(1, Math.min(100, Math.round(limit)));
 		const ran = await this.run([
 			"-c",
@@ -684,6 +690,8 @@ export class Git {
 			"-c",
 			"core.quotePath=false",
 			"log",
+			"-m",
+			"--first-parent",
 			"-n",
 			String(cap),
 			"--format=%x1e%H%x1f%h%x1f%ct%x1f%an%x1f%D%x1f%p%x1f%s",
@@ -1057,8 +1065,8 @@ export class Git {
 		return { ok: true, message: msg || `Switched to branch '${clean}'.` };
 	}
 
-	/** Pushes, pops, or lists local Git stash entries. */
-	async stash(action: "push" | "pop" | "list", message?: string): Promise<GitStashResult> {
+	/** Pushes, pops, applies (optionally targeting a validated `stash@{n}` ref), or lists local Git stash entries. */
+	async stash(action: "push" | "pop" | "apply" | "list", message?: string): Promise<GitStashResult> {
 		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
 		if (action === "list") {
 			const ran = await this.run(["stash", "list", "--format=%gd\x1f%gs"]);
@@ -1096,11 +1104,24 @@ export class Git {
 			if (/no local changes to save/i.test(out)) return { ok: false, message: "No local changes to save." };
 			return { ok: true, message: out.split("\n")[0] || "Saved working tree changes to stash." };
 		}
-		if (action === "pop") {
-			const ran = await this.run(["stash", "pop"]);
+		if (action === "pop" || action === "apply") {
+			const rawRef = message?.trim();
+			if (rawRef !== undefined && rawRef !== "" && !isSafeStashRef(rawRef)) {
+				return { ok: false, message: `Invalid stash reference: ${message}` };
+			}
+			const args = rawRef ? ["stash", action, rawRef] : ["stash", action];
+			const ran = await this.run(args);
 			const out = (text(ran.out) || ran.err).trim();
-			if (ran.code !== 0) return { ok: false, message: (ran.err || text(ran.out)).trim() || "git stash pop failed." };
-			return { ok: true, message: out.split("\n")[0] || "Applied and dropped top stash entry." };
+			if (ran.code !== 0) return { ok: false, message: (ran.err || text(ran.out)).trim() || `git stash ${action} failed.` };
+			const fallback =
+				action === "apply"
+					? rawRef
+						? `Applied ${rawRef}.`
+						: "Applied top stash entry."
+					: rawRef
+						? `Applied and dropped ${rawRef}.`
+						: "Applied and dropped top stash entry.";
+			return { ok: true, message: out.split("\n")[0] || fallback };
 		}
 		return { ok: false, message: `Unsupported stash action: ${String(action)}` };
 	}

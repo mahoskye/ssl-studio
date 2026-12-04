@@ -47,12 +47,18 @@ if (typeof (globalThis as any).window === "undefined") {
 	if (!(globalThis as any).window.Error) (globalThis as any).window.Error = Error;
 	if (!(globalThis as any).window.Map) (globalThis as any).window.Map = Map;
 	if (!(globalThis as any).window.Set) (globalThis as any).window.Set = Set;
+	if (!(globalThis as any).window.location) {
+		(globalThis as any).window.location = { protocol: "http:", host: "127.0.0.1:0", href: "http://127.0.0.1:0/" };
+	}
 }
 if (typeof (globalThis as any).document === "undefined") {
 	(globalThis as any).document = {
-		documentElement: { dataset: {}, style: {} },
-		createElement: () => ({ style: {} }),
+		documentElement: { dataset: {}, style: { setProperty() {}, getPropertyValue: () => "" } },
+		createElement: () => ({ id: "", style: {}, dataset: {}, textContent: "" }),
+		getElementById: () => null,
+		head: { append() {} },
 		querySelector: () => null,
+		querySelectorAll: () => [],
 	};
 }
 if (typeof (globalThis as any).self === "undefined") {

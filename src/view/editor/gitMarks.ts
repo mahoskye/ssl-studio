@@ -22,7 +22,9 @@ export function useGitMarks(editor: monaco.editor.IStandaloneCodeEditor, active:
 
 	const draw = () => {
 		const model = editor.getModel();
-		if (!model || !base) return marks.clear();
+		const curPath = active();
+		const expected = curPath ? documents.get(curPath)?.model : null;
+		if (!model || model.isDisposed() || !base || (expected && model !== expected)) return marks.clear();
 		const last = model.getLineCount();
 		const out: monaco.editor.IModelDeltaDecoration[] = [];
 		for (const change of lineChanges(base, model.getLinesContent())) {
@@ -53,7 +55,8 @@ export function useGitMarks(editor: monaco.editor.IStandaloneCodeEditor, active:
 	const source = createMemo(
 		() => {
 			const p = active();
-			const hasRepo = Boolean(p ? repoForPath(p)?.status ?? gitStatus() : gitStatus());
+			const ownerRepo = p ? repoForPath(p) : null;
+			const hasRepo = Boolean(ownerRepo ? ownerRepo.status : gitStatus());
 			return [p, gitVersion(), hasRepo] as const;
 		},
 		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] },
@@ -91,9 +94,14 @@ export function useGitMarks(editor: monaco.editor.IStandaloneCodeEditor, active:
 		clearTimeout(timer);
 		timer = setTimeout(draw, SETTLE_MS);
 	});
+	const switched = editor.onDidChangeModel(() => {
+		clearTimeout(timer);
+		draw();
+	});
 	onCleanup(() => {
 		clearTimeout(timer);
 		typed.dispose();
+		switched.dispose();
 		marks.clear();
 	});
 }

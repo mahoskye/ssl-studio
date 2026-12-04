@@ -55,11 +55,11 @@ panels.
 | `W1` | [Debugger & SQL](debugger-and-datasource-runner.md) | `PASS (77/77)` | Pluggable DAP, breakpoints, local SQL runner (0038, 0055) |
 | `W1` | [Settings & Themes](settings-themes-and-customizations.md) | `PASS (66/66)` | Layered settings, Style Profile, themes, agent config (0053) |
 | `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | `PASS (61/61)` | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
-| `W2` | Editor & LSP | `Pending` | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
-| `W2` | Explorer & Files | `Pending` | File tree, watcher, atomic file ops, lossless moves (0009, 0021) |
-| `W2` | Git & Review | `Pending` | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
-| `W2` | Search & Replace | `Pending` | Workspace regex/glob search, safe replace & RO skips (0050) |
-| `W2` | Local History | `Pending` | SQLite snapshots, size limits, timeline diff & restore (0052) |
+| `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | `PASS (76/76)` | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
+| `W2` | [Explorer & Files](explorer-and-workspace-files.md) | `PASS (68/68)` | File tree, watcher, atomic file ops, lossless moves (0009, 0021) |
+| `W2` | [Git & Review](source-control-and-review.md) | `PASS (59/59)` | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
+| `W2` | [Search & Replace](search-and-replace.md) | `PASS (62/62)` | Workspace regex/glob search, safe replace & RO skips (0050) |
+| `W2` | [Local History](local-history-and-snapshots.md) | `PASS (55/55)` | SQLite snapshots, size limits, timeline diff & restore (0052) |
 | `W3` | Markdown Live | `Pending` | CM6 live preview, inspector, wiki links, templater (0028, 0041) |
 | `W3` | Working Docs | `Pending` | `project.toml`, tickets/specs/catalogs, imports, DOCX (0012–0031) |
 | `W3` | CSV & Tables | `Pending` | Lossless text-backed CSV/TSV grid, registry checks (0019) |
@@ -99,25 +99,25 @@ below:
    `src/view/panels/{registry,outlineState}.ts`. ADRs: `0007`, `0010`, `0020`, `0023`, `0027`, `0032`, `0034`, `0039`, `0044`, `0049`, `0050`.
 
 ### Wave 2 — Core Editing, Files & Version Control
-5. **`code-editor-lsp-and-formatting`** (`docs/features/code-editor-lsp-and-formatting.md`):
+5. **`code-editor-lsp-and-formatting`** (`docs/features/code-editor-lsp-and-formatting.md` — **PASS 76/76**):
    `src/bun/{lsp,format,encoding,unsaved}.ts`,
    `src/shared/{format,formatterIndent,fencedFormat,jsonFormat,commentToggle,editorKeymap,editorDocHelpers,languages,jsonc}.ts`,
    `src/view/lsp/*`, `src/view/draft.ts`,
    `src/view/editor/{EditorGroup,CenterTabStrip,FileView,monaco,textmate,languages,languagePicker,semantic,editorKeys,sslComments,sslIndent,regions,hoverPreview,hoverSeverity,schemaHover,tabs,sessionTabs,opener}.*`.
    ADRs: `0002`, `0003`, `0015`, `0029`, `0034–0038`, `0040–0043`, `0045–0048`, `0054`.
-6. **`explorer-and-workspace-files`** (`docs/features/explorer-and-workspace-files.md`):
+6. **`explorer-and-workspace-files`** (`docs/features/explorer-and-workspace-files.md` — **PASS 68/68**):
    `src/bun/{workspace,atomic,paths,serial}.ts`,
    `src/shared/{paths,fileGlob,fileKind}.ts`,
    `src/view/panels/{Explorer,explorerMenu,explorerMoves}.*`,
    `src/view/{FileMark,fileIcon,FilterBox}.*`. ADRs: `0009`, `0021`, `0050`.
-7. **`source-control-and-review`** (`docs/features/source-control-and-review.md`):
+7. **`source-control-and-review`** (`docs/features/source-control-and-review.md` — **PASS 59/59**):
    `src/bun/git.ts`, `src/shared/{gitStatus,lineDiff}.ts`,
    `src/view/git.ts`, `src/view/panels/{Git,gitTree}.*`,
    `src/view/editor/{Review,reviewFlow,gitMarks}.*`. ADRs: `0022`, `0032`.
-8. **`search-and-replace`** (`docs/features/search-and-replace.md`):
+8. **`search-and-replace`** (`docs/features/search-and-replace.md` — **PASS 62/62**):
    `src/shared/searchPattern.ts`, `src/view/panels/{Search,searchLines}.*`,
    `src/view/asyncQuery.ts`. ADRs: `0009`, `0021`, `0032`, `0050`.
-9. **`local-history-and-snapshots`** (`docs/features/local-history-and-snapshots.md`):
+9. **`local-history-and-snapshots`** (`docs/features/local-history-and-snapshots.md` — **PASS 55/55**):
    `src/bun/history.ts`, `src/view/panels/{History,historyTimeline}.*`.
    ADRs: `0009`, `0052`.
 

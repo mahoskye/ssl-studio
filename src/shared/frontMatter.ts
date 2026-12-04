@@ -130,7 +130,7 @@ export function quoteYamlText(value: string): string {
 	return YAML_TEXT_MARKED.test(v) || YAML_TYPED.test(v) ? jsonQuoted(v) : v;
 }
 
-function leadingTemplateLines(lines: readonly string[]): number {
+export function leadingTemplateLines(lines: readonly string[]): number {
 	let idx = 0;
 	while (idx < lines.length && TEMPLATE_HEADER_RE.test(lines[idx]!.replace(/^\uFEFF/, ""))) idx++;
 	return idx;

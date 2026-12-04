@@ -1,7 +1,7 @@
 // One editor group: a tab strip over one Monaco editor that shows the
 // group's active document. Two groups side by side make a split.
 import { DEFAULT_CODE_FONT, resolveFontStack } from "../../shared/fonts";
-import { canFormatNonSsl, SQL_DIALECTS, sqlDialectInfo } from "../../shared/format";
+import { canFormatNonSsl, fixedSqlDialectFor, SQL_DIALECTS, sqlDialectInfo } from "../../shared/format";
 import { createMiddleCloseTracker } from "../../shared/middleClickGuard";
 import { continueLists } from "./markdownKeys";
 import { emitSplitScrollSync, liveEditorAt, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor } from "./liveBridge";
@@ -12,7 +12,7 @@ import { tabShown } from "../recentTabs";
 import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "./monaco";
-import { activePath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isUntitled, keepTab, markdownMode, moveTab, newUntitled, notify, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, revealSignal, revert, save, saveAll, saveSetting, setFolderReadOnly, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook } from "../state";
+import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, notify, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, revealSignal, revert, save, saveAll, setFolderReadOnly, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook } from "../state";
 import { choose } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { requestHealthScope } from "../panels/healthModel";
@@ -137,7 +137,8 @@ export function EditorGroup(props: { index: number }) {
 		return lang === "ssl" || canFormatNonSsl(lang, path);
 	};
 	const formatDisabled = () => activeLang() === "ssl" && state.lsp.state !== "running";
-	const sqlDialect = () => sqlDialectInfo(state.settings.sqlDialect);
+	const fixedDialect = () => fixedSqlDialectFor(group().active ?? undefined, activeLang());
+	const sqlDialect = () => sqlDialectInfo(fixedDialect() ?? liveSettingsForPath(group().active).sqlDialect);
 	const pickSqlDialect = async (e: MouseEvent) => {
 		const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
 		const activeId = sqlDialect().id;
@@ -146,8 +147,9 @@ export function EditorGroup(props: { index: number }) {
 		if (!picked) return;
 		const found = SQL_DIALECTS.find((d) => d.label === picked);
 		if (!found || found.id === activeId) return;
-		await saveSetting({ sqlDialect: found.id });
-		notify(`SQL formatting dialect set to ${found.label}.`);
+		if (await applySqlDialectForPath(found.id, group().active)) {
+			notify(`SQL formatting dialect set to ${found.label}.`);
+		}
 	};
 	const runFormat = () => {
 		setState((s) => {
@@ -1369,18 +1371,32 @@ export function EditorGroup(props: { index: number }) {
 									</Menu>
 								</Show>
 								<Show when={isSql()}>
-									<button
-										type="button"
-										class="folio-btn folio-dialect-btn"
-										title={`SQL formatting dialect: ${sqlDialect().label}. Click to switch.`}
-										aria-label={`SQL formatting dialect: ${sqlDialect().label}`}
-										aria-haspopup="menu"
-										onClick={(e) => void pickSqlDialect(e)}
+									<Show
+										when={fixedDialect()}
+										fallback={
+											<button
+												type="button"
+												class="folio-btn folio-dialect-btn"
+												title={`SQL formatting dialect: ${sqlDialect().label}. Click to switch.`}
+												aria-label={`SQL formatting dialect: ${sqlDialect().label}`}
+												aria-haspopup="menu"
+												onClick={(e) => void pickSqlDialect(e)}
+											>
+												<Icon name="database" />
+												<span>{sqlDialect().short}</span>
+												<Icon name="chevron-down" />
+											</button>
+										}
 									>
-										<Icon name="database" />
-										<span>{sqlDialect().short}</span>
-										<Icon name="chevron-down" />
-									</button>
+										<span
+											class="folio-btn folio-dialect-btn is-fixed"
+											title={`SQL formatting dialect: ${sqlDialect().label} (fixed by file type).`}
+											aria-label={`SQL formatting dialect: ${sqlDialect().label} (fixed by file type)`}
+										>
+											<Icon name="database" />
+											<span>{sqlDialect().short}</span>
+										</span>
+									</Show>
 								</Show>
 								<Show when={canFormat()}>
 									<button

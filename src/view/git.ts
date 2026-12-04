@@ -6,11 +6,14 @@ import { createEffect, createMemo, createSignal, onSettled, snapshot } from "sol
 import { branchLabel, changeWord, type GitFile, type GitStatus } from "../shared/gitStatus";
 import { baseName, isInside, relativeTo } from "../shared/paths";
 import type { WorkspaceGitRepo } from "../shared/protocol";
-import { backend } from "./backend";
+import { backend, inApp } from "./backend";
 import { choose } from "./dialogs";
 import { openReview } from "./editor/Review";
 import { languageFor } from "./editor/languages";
-import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isPathReadOnly, log, notify, relativeInWorkspace, revert, setState, state } from "./state";
+import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isPathReadOnly, log, notify, relativeInWorkspace, revert, setState, state, workspaceKey } from "./state";
+
+/** True when OS trash is available (desktop app host; browser host cannot move files to trash). */
+export const canTrashInHost = (): boolean => inApp || snapshot(state).info?.host === "app";
 
 /** What git says for the Primary folder: null outside a repository (or with no git), undefined before it was first asked. */
 const [status, setStatus] = createSignal<GitStatus | null | undefined>(undefined);
@@ -101,22 +104,40 @@ export async function refreshGit(): Promise<void> {
 		setFailure("");
 	}
 	try {
-		const next = await backend.gitStatus();
-		if (mine !== asking || snapshot(state).workspace?.root !== root) return;
-		const rawRepos = await backend.gitRepos().catch(() => null);
-		if (mine !== asking || snapshot(state).workspace?.root !== root) return;
+		const multiFolder = (ws.folders?.length ?? 0) > 1;
+		let primaryStatus: GitStatus | null;
+		let nextRepos: WorkspaceGitRepo[];
+		let repoErrors: string[] = [];
+		if (multiFolder) {
+			const rawRepos = await backend.gitRepos();
+			if (mine !== asking || snapshot(state).workspace?.root !== root) return;
+			const primaryCanon = canonical(root);
+			const primaryEntry = rawRepos.find(
+				(r) => canonical(r.root) === primaryCanon || Boolean(r.folderRoots?.some((fr) => canonical(fr) === primaryCanon)),
+			);
+			primaryStatus = primaryEntry ? primaryEntry.status : null;
+			nextRepos = rawRepos;
+			repoErrors = rawRepos.filter((r) => Boolean(r.error)).map((r) => `${r.name}: ${r.error}`);
+		} else {
+			const next = await backend.gitStatus();
+			primaryStatus = next;
+			if (mine !== asking || snapshot(state).workspace?.root !== root) return;
+			const primary = ws.folders?.find((f) => f.primary) ?? ws.folders?.[0];
+			nextRepos = [{ root, name: ws.name, folderRoots: [root], readOnly: Boolean(primary && isPathReadOnly(primary.path, ws)), status: next }];
+		}
 		const firstForRoot = statusRoot !== root;
 		statusRoot = root;
-		setFailure("");
-		setStatus(next);
-		if (Array.isArray(rawRepos)) {
-			setRepos(rawRepos);
+		if (repoErrors.length) {
+			const joined = repoErrors.join("; ");
+			setFailure(joined);
+			log(`git status failed: ${joined}`, "git", "error");
 		} else {
-			const primary = ws.folders?.find((f) => f.primary) ?? ws.folders?.[0];
-			setRepos([{ root, name: ws.name, readOnly: Boolean(primary && isPathReadOnly(primary.path, ws)), status: next }]);
+			setFailure("");
 		}
-		if (firstForRoot && next) {
-			log(`Repository ready on ${branchLabel(next)} (${next.files.length} changed ${next.files.length === 1 ? "file" : "files"}).`, "git", "info");
+		setStatus(primaryStatus);
+		setRepos(nextRepos);
+		if (firstForRoot && primaryStatus) {
+			log(`Repository ready on ${branchLabel(primaryStatus)} (${primaryStatus.files.length} changed ${primaryStatus.files.length === 1 ? "file" : "files"}).`, "git", "info");
 		}
 	} catch (e: any) {
 		if (mine !== asking || snapshot(state).workspace?.root !== root) return;
@@ -255,7 +276,10 @@ export async function unstage(files: GitFile[], repoRoot?: string): Promise<void
 export async function commit(message: string, repoRoot?: string): Promise<boolean> {
 	const primaryRoot = state.workspace?.root ?? "";
 	const targetRoot = repoRoot ?? primaryRoot;
-	const targetRepo = targetRoot ? repos()?.find((r) => canonical(r.root) === canonical(targetRoot)) : undefined;
+	const targetCanon = targetRoot ? canonical(targetRoot) : "";
+	const targetRepo = targetCanon
+		? repos()?.find((r) => canonical(r.root) === targetCanon || Boolean(r.folderRoots?.some((fr) => canonical(fr) === targetCanon)))
+		: undefined;
 	if (targetRepo?.readOnly || (targetRoot && isPathReadOnly(targetRoot))) {
 		notify("Cannot commit in a read-only workspace folder.", "error");
 		return false;
@@ -288,6 +312,10 @@ export async function discard(file: GitFile): Promise<void> {
 	const canon = canonical(file.path);
 	const name = baseName(file.path);
 	const untracked = file.unstaged === "untracked";
+	if (untracked && !canTrashInHost()) {
+		notify("Moving untracked files to the trash is only available in the desktop app.", "error");
+		return;
+	}
 	const open = documents.get(canon);
 	const unsaved = Boolean(open && state.dirty[canon]);
 	const DISCARD = untracked ? "Move to trash" : "Discard changes";
@@ -329,16 +357,29 @@ export async function discard(file: GitFile): Promise<void> {
  * Leaves conflicted files and folders holding their own git repositories untouched.
  */
 export async function discardMany(files: readonly GitFile[], scopeLabel?: string): Promise<void> {
-	const eligible = files.filter((f) => f.unstaged && f.unstaged !== "conflict" && !isOwnRepository(f));
-	if (!eligible.length) return;
+	const baseEligible = files.filter((f) => f.unstaged && f.unstaged !== "conflict" && !isOwnRepository(f));
+	if (!baseEligible.length) return;
+	const canTrash = canTrashInHost();
+	const skippedUntracked = canTrash ? [] : baseEligible.filter((f) => f.unstaged === "untracked");
+	const eligible = canTrash ? baseEligible : baseEligible.filter((f) => f.unstaged !== "untracked");
+	if (!eligible.length) {
+		if (skippedUntracked.length) {
+			notify("Moving untracked files to the trash is only available in the desktop app.", "error");
+		}
+		return;
+	}
 	if (eligible.some((f) => isPathReadOnly(f.path) || repoForPath(f.path)?.readOnly)) {
 		notify("Cannot discard changes in a read-only workspace folder.", "error");
 		return;
 	}
-	if (eligible.length === 1) return discard(eligible[0]!);
+	if (eligible.length === 1 && !skippedUntracked.length) return discard(eligible[0]!);
 	const root = state.workspace?.root;
 	const untracked = eligible.filter((f) => f.unstaged === "untracked");
 	const tracked = eligible.filter((f) => f.unstaged !== "untracked");
+	const unsavedTracked = tracked.filter((f) => {
+		const c = canonical(f.path);
+		return Boolean(documents.get(c) && state.dirty[c]);
+	});
 	const parts: string[] = [];
 	if (tracked.length) {
 		parts.push(`restore ${tracked.length} modified ${tracked.length === 1 ? "file" : "files"} (each text file is kept in local history first)`);
@@ -347,8 +388,14 @@ export async function discardMany(files: readonly GitFile[], scopeLabel?: string
 		parts.push(`move ${untracked.length} untracked ${untracked.length === 1 ? "file" : "files"} to the trash`);
 	}
 	const where = scopeLabel ? ` in ${scopeLabel}` : "";
-	const DISCARD_ALL = `Discard ${eligible.length} files`;
-	const what = `Discard unstaged changes${where}? This will ${parts.join(" and ")}.`;
+	const unsavedNote = unsavedTracked.length
+		? ` Unsaved editor changes in ${unsavedTracked.slice(0, 3).map((f) => baseName(f.path)).join(", ")}${unsavedTracked.length > 3 ? ` and ${unsavedTracked.length - 3} more` : ""} will also be lost.`
+		: "";
+	const browserNote = skippedUntracked.length
+		? ` ${skippedUntracked.length} untracked ${skippedUntracked.length === 1 ? "file is" : "files are"} skipped because moving to trash is only available in the desktop app.`
+		: "";
+	const DISCARD_ALL = `Discard ${eligible.length} ${eligible.length === 1 ? "file" : "files"}`;
+	const what = `Discard unstaged changes${where}? This will ${parts.join(" and ")}.${unsavedNote}${browserNote}`;
 	if ((await choose(what, [DISCARD_ALL], { danger: DISCARD_ALL })) !== DISCARD_ALL) return;
 	if (state.workspace?.root !== root) return;
 	const failedNames: string[] = [];
@@ -385,17 +432,60 @@ export async function discardMany(files: readonly GitFile[], scopeLabel?: string
 	if (failedNames.length) notify(`Some files were not discarded: ${failedNames.slice(0, 3).join("; ")}`, "error");
 }
 
+/** Folder roots belonging to the repository targeted by `repoRoot` (handles shared-repo multi-root workspaces). */
+export function repoRootsFor(repoRoot?: string): string[] {
+	const list = repos() ?? [];
+	const target = repoRoot || snapshot(state).workspace?.root;
+	if (!target) return [];
+	const targetCanon = canonical(target);
+	const hit = list.find(
+		(r) => canonical(r.root) === targetCanon || Boolean(r.folderRoots?.some((fr) => canonical(fr) === targetCanon)),
+	);
+	if (hit?.folderRoots?.length) return hit.folderRoots;
+	return [hit?.root ?? target];
+}
+
+/**
+ * Reconciles open editor buffers belonging to `repoRoot` immediately after a disk-mutating Git command
+ * (`checkout`, `stash push/pop/apply`) so clean tabs reload/close without relying solely on OS `fs.watch`,
+ * while dirty tabs are flagged if changed on disk (ADR 0009).
+ */
+export async function reconcileOpenTabsForRepo(repoRoot?: string): Promise<void> {
+	const roots = repoRootsFor(repoRoot);
+	if (!roots.length) return;
+	const openPaths = [...documents.keys()].filter((p) => roots.some((r) => isInside(r, p)));
+	if (!openPaths.length) return;
+	const existing = await backend.sizes(openPaths).catch(() => null);
+	for (const p of openPaths) {
+		if (existing && !(p in existing)) {
+			fileRemoved(p);
+		} else {
+			await fileChangedOnDisk(p);
+		}
+	}
+}
+
+/** Bumps `state.treeVersion` while suppressing the duplicate 400 ms `refreshGitSoon()` effect when the caller calls `refreshGit()` directly. */
+export function bumpTreeWithoutDoubleGitPoll(): void {
+	setState((s) => {
+		s.treeVersion += 1;
+		suppressedTreeVersion = s.treeVersion;
+	});
+}
+
 let showingChange = 0;
 
 /** Shows a change: the file as git has it beside the file as it is. `staged` is the change that is staged for the next commit. */
 export async function showChange(file: GitFile, staged: boolean): Promise<void> {
 	const root = state.workspace?.root;
+	const wsKey = workspaceKey(state.workspace);
 	const req = ++showingChange;
-	const stale = () => req !== showingChange || state.workspace?.root !== root;
+	const stale = () => req !== showingChange || state.workspace?.root !== root || workspaceKey(state.workspace) !== wsKey;
 	const name = relativeInWorkspace(file.path) || relativeTo(root, file.path);
 	const kind = staged ? file.staged : file.unstaged;
-	// A folder has no text to show: it was read as a file, and said it "could not be compared".
+	// A folder or tracked submodule has no file text to compare: explain rather than failing with "not text in git".
 	if (!staged && isOwnRepository(file)) return notify(ownRepositoryNote(file, "There is no change of it to show here."));
+	if (staged && isOwnRepository(file)) return notify(ownRepositoryNote(file, "There is no change of it to show here."));
 	try {
 		// A file in conflict has three texts in git, not one: which to show beside it is settled with git's own tools.
 		if (kind === "conflict") return notify(`${baseName(file.path)} is in conflict: there is no one earlier text to show beside it. Open the file to see git's marks in it.`);

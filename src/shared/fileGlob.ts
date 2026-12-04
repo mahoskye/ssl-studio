@@ -195,6 +195,26 @@ export function createFileFilter(include = "", exclude = ""): (path: string) => 
 	};
 }
 
+/**
+ * Multi-root-aware include/exclude filter: evaluates `include` and `exclude`
+ * independently against both a folder-relative path (`relInFolder`) and an
+ * optional workspace-prefixed path (`<folder>/<relInFolder>`). A file passes
+ * only when it satisfies `include` (on either form) AND matches `exclude` on
+ * NEITHER form — preventing slash-anchored excludes like `docs/**` or `Lib/**`
+ * from leaking through when the other path form does not match the exclude.
+ */
+export function createMultiRootFileFilter(include = "", exclude = ""): (relInFolder: string, prefixedRel?: string) => boolean {
+	const includeMatch = patternsOf(include).length ? globMatcher(include) : null;
+	const excludeMatch = patternsOf(exclude).length ? globMatcher(exclude) : null;
+	if (!includeMatch && !excludeMatch) return () => true;
+	return (relInFolder: string, prefixedRel?: string) => {
+		const hasPrefixed = Boolean(prefixedRel && prefixedRel !== relInFolder);
+		if (includeMatch && !includeMatch(relInFolder) && (!hasPrefixed || !includeMatch(prefixedRel!))) return false;
+		if (excludeMatch && (excludeMatch(relInFolder) || (hasPrefixed && excludeMatch(prefixedRel!)))) return false;
+		return true;
+	};
+}
+
 /** Whether a search looks in a file: among the included when any are named, and not among the excluded. */
 export function fileChosen(path: string, include = "", exclude = ""): boolean {
 	return createFileFilter(include, exclude)(path);

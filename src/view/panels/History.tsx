@@ -8,12 +8,13 @@ import type { GitCommit, HistoryStats, Snapshot } from "../../shared/protocol";
 import { createAsyncQuery } from "../asyncQuery";
 import { backend } from "../backend";
 import { ask, choose } from "../dialogs";
-import { closeReview, openComparison, openReview, review } from "../editor/Review";
+import { closeReview, currentReviewSync, openComparison, openReview, review, type ComparisonInput, type Review } from "../editor/Review";
 import { gitStatus, gitVersion, refreshGit, repoForPath } from "../git";
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
-import { activeDoc, activePath, applyText, documents, historyChanged, isInsideWorkspace, isPathReadOnly, notify, state, workspaceFolders } from "../state";
+import { activeDoc, activePath, applyText, documents, historyChanged, isInsideWorkspace, isPathReadOnly, notify, state, workspaceFolders, workspaceKey } from "../state";
 import {
+	createHistoryReviewTracker,
 	filterHistoryTimeline,
 	filterLabel,
 	formatByteSize,
@@ -23,7 +24,13 @@ import {
 	formatWorkspaceStorageSummary,
 	groupTimelineByDay,
 	mergeHistoryTimeline,
+	orderRevisionsChronologically,
+	resolveHistoryChangedEffect,
+	resolveRowActivation,
+	resolveScrubberIndex,
 	scrubberChronological,
+	scrubberHeaderText,
+	snapshotSeq,
 	sourceSubtitle,
 	sourceTitle,
 	type ScrubMode,
@@ -37,8 +44,8 @@ import { Row, Rows, type Point } from "./Rows";
 type Loaded<T> = T & { forPath: string };
 
 type HistoryRev =
-	| { kind: "snapshot"; id: string; time: number; label: string; key: string; forPath: string }
-	| { kind: "commit"; sha: string; shortSha: string; time: number; subject: string; repoPath: string; label: string; key: string; forPath: string };
+	| { kind: "snapshot"; id: string; time: number; seq: number; label: string; key: string; forPath: string }
+	| { kind: "commit"; sha: string; shortSha: string; time: number; seq: number; subject: string; repoPath: string; label: string; key: string; forPath: string };
 
 /** Whether what was loaded for one file may be shown, or acted on, while `activePath` is the file on screen. */
 export function stillFor(loadedPath: string | null | undefined, activePath: string | null | undefined): boolean {
@@ -56,6 +63,7 @@ export function rowsFor<T>(loaded: { path: string; rows: T[] } | undefined, acti
 
 export function History() {
 	const [version, setVersion] = createSignal(0);
+	const [statsVersion, setStatsVersion] = createSignal(0);
 	const [baseRev, setBaseRev] = createSignal<HistoryRev | null>(null);
 	const [filter, setFilter] = createSignal<TimelineFilter>("all");
 	const [scrubMode, setScrubMode] = createSignal<ScrubMode>("step");
@@ -64,9 +72,10 @@ export function History() {
 	const [scrubBusy, setScrubBusy] = createSignal(false);
 
 	let listEl: HTMLDivElement | undefined;
+	let sliderEl: HTMLInputElement | undefined;
 	let scrubTimer: ReturnType<typeof setTimeout> | null = null;
 	let scrubSeq = 0;
-	let ownReviewOpen = false;
+	const reviewTracker = createHistoryReviewTracker<Review>();
 	const revCache = new Map<string, string>();
 
 	const clearScrubTimer = () => {
@@ -76,19 +85,49 @@ export function History() {
 		}
 	};
 
+	const closeOwnHistoryReview = () => {
+		reviewTracker.closeOwnIfActive(currentReviewSync, closeReview);
+	};
+
 	onCleanup(() => {
 		clearScrubTimer();
 		revCache.clear();
 	});
 
 	onSettled(() => {
-		const off = historyChanged.listen((path) => path === activePath() && setVersion((v) => v + 1));
+		const off = historyChanged.listen((path) => {
+			const effect = resolveHistoryChangedEffect(path, activePath());
+			if (effect === "workspace-reset") {
+				clearScrubTimer();
+				scrubSeq++;
+				revCache.clear();
+				setBaseRev(null);
+				setScrubKey(null);
+				setScrubBusy(false);
+				closeOwnHistoryReview();
+				setVersion((v) => v + 1);
+				setStatsVersion((v) => v + 1);
+				return;
+			}
+			if (effect === "active-refresh") {
+				for (const k of [...revCache.keys()]) {
+					if (k.startsWith(`${path}\0`)) revCache.delete(k);
+				}
+				setVersion((v) => v + 1);
+				setStatsVersion((v) => v + 1);
+				return;
+			}
+			setStatsVersion((v) => v + 1);
+		});
 		return () => {
 			off();
 		};
 	});
 
 	const currentPath = createMemo(() => activePath());
+	const workspaceScopeKey = createMemo(
+		() => `${workspaceKey() ?? ""}\0${workspaceFolders().map((f) => f.path).join("\0")}`,
+	);
 	const inWorkspace = (path: string | null | undefined, root: string) =>
 		Boolean(
 			path &&
@@ -107,7 +146,7 @@ export function History() {
 		() => {
 			clearScrubTimer();
 			scrubSeq++;
-			ownReviewOpen = false;
+			closeOwnHistoryReview();
 			setBaseRev(null);
 			setScrubKey(null);
 			setScrubBusy(false);
@@ -115,19 +154,18 @@ export function History() {
 		},
 	);
 
-	// Clear active scrubber highlight if the user closes ReviewView directly.
+	// Clear active scrubber highlight whenever History's own review is closed or replaced by another panel (B1).
 	createEffect(
 		() => review(),
 		(open) => {
-			if (!open && ownReviewOpen) {
-				ownReviewOpen = false;
+			if (reviewTracker.syncExternalReview(open)) {
 				setScrubKey(null);
 			}
 		},
 	);
 
 	const [history] = createAsyncQuery(
-		() => [activePath(), version(), state.workspace?.root ?? ""] as const,
+		() => [activePath(), version(), state.workspace?.root ?? "", workspaceScopeKey()] as const,
 		([path, , root]): Promise<{ path: string; rows: Loaded<Snapshot>[]; error: string }> | { path: string; rows: Loaded<Snapshot>[]; error: string } =>
 			inWorkspace(path, root)
 				? backend.history(path!).then(
@@ -141,7 +179,7 @@ export function History() {
 		() => {
 			const p = activePath();
 			const inRepo = Boolean(p ? repoForPath(p)?.status ?? gitStatus() : gitStatus());
-			return [p, gitVersion(), inRepo, state.workspace?.root ?? ""] as const;
+			return [p, gitVersion(), inRepo, state.workspace?.root ?? "", workspaceScopeKey()] as const;
 		},
 		([path, , inRepo, root]): Promise<{ path: string; rows: Loaded<GitCommit>[] }> | { path: string; rows: Loaded<GitCommit>[] } =>
 			inRepo && inWorkspace(path, root)
@@ -153,8 +191,8 @@ export function History() {
 	);
 
 	const [stats] = createAsyncQuery(
-		() => [activePath(), version(), state.workspace?.root ?? ""] as const,
-		([path, , root]): Promise<{ path: string; data: HistoryStats | null }> | { path: string; data: HistoryStats | null } =>
+		() => [activePath(), version(), statsVersion(), state.workspace?.root ?? "", workspaceScopeKey()] as const,
+		([path, , , root]): Promise<{ path: string; data: HistoryStats | null }> | { path: string; data: HistoryStats | null } =>
 			root
 				? backend
 						.historyStats(inWorkspace(path, root) ? path! : undefined)
@@ -178,19 +216,31 @@ export function History() {
 	/** Oldest -> newest list used by the Time-Travel Scrubber. */
 	const chronological = createMemo(() => scrubberChronological(visibleTimeline()));
 
-	/** Current numeric slider value: 0..N-1 = revision index, N = Current. */
-	const scrubberIndex = createMemo(() => {
-		const list = chronological();
-		const key = scrubKey();
-		if (!key || key === "current") return list.length;
-		const idx = list.findIndex((item) => item.key === key);
-		return idx >= 0 ? idx : list.length;
-	});
+	/** Current numeric slider value (`0..N-1` = revision index, `N` = Current) + whether scrubKey is visible (B3). */
+	const scrubberState = createMemo(() => resolveScrubberIndex(chronological(), scrubKey()));
+	const scrubberIndex = () => scrubberState().index;
+	const hasActiveScrub = () => scrubKey() === "current" || (scrubKey() !== null && scrubberState().found);
+
+	const syncSliderDom = () => {
+		if (sliderEl) sliderEl.value = String(scrubberIndex());
+	};
+
+	// Reset stale scrub state if a filter change or deletion hides the currently scrubbed revision (B3),
+	// and keep the native range input DOM thumb aligned with scrubberIndex() (D4).
+	createEffect(
+		() => [scrubKey(), scrubberState().found, chronological().length, scrubberIndex()] as const,
+		([key, found]) => {
+			if (key !== null && key !== "current" && !found) {
+				setScrubKey(null);
+			}
+			syncSliderDom();
+		},
+	);
 
 	const activeScrubItem = createMemo(() => {
 		const list = chronological();
-		const idx = scrubberIndex();
-		return idx >= 0 && idx < list.length ? list[idx]! : null;
+		const { index, found } = scrubberState();
+		return found && index >= 0 && index < list.length ? list[index]! : null;
 	});
 
 	/** The file a row acts on: the one it was loaded for. A row of another file's history does nothing but say so. */
@@ -216,22 +266,27 @@ export function History() {
 		kind: "snapshot",
 		id: snap.id,
 		time: snap.time,
+		seq: snapshotSeq(snap.id),
 		label: snap.label?.trim() ? `${snap.label.trim()} (${shortTime(snap.time)})` : `${sourceTitle(snap)} ${shortTime(snap.time)}`,
 		key: `snap:${snap.id}`,
 		forPath: snap.forPath,
 	});
 
-	const commitToRev = (commit: Loaded<GitCommit>): HistoryRev => ({
-		kind: "commit",
-		sha: commit.sha,
-		shortSha: commit.shortSha,
-		time: commit.time,
-		subject: commit.subject,
-		repoPath: commit.path,
-		label: commit.shortSha,
-		key: `git:${commit.sha}`,
-		forPath: commit.forPath,
-	});
+	const commitToRev = (commit: Loaded<GitCommit>): HistoryRev => {
+		const idx = gitCommits().findIndex((c) => c.sha === commit.sha);
+		return {
+			kind: "commit",
+			sha: commit.sha,
+			shortSha: commit.shortSha,
+			time: commit.time,
+			seq: idx >= 0 ? -(idx + 1) : -1,
+			subject: commit.subject,
+			repoPath: commit.path,
+			label: commit.shortSha,
+			key: `git:${commit.sha}`,
+			forPath: commit.forPath,
+		};
+	};
 
 	const itemToRev = (item: TimelineItem<Loaded<Snapshot>, Loaded<GitCommit>>): HistoryRev =>
 		item.kind === "snapshot" ? snapToRev(item.snap) : commitToRev(item.commit);
@@ -256,6 +311,9 @@ export function History() {
 		target?.scrollIntoView({ block: "nearest" });
 	};
 
+	const openHistoryComparison = (input: ComparisonInput): Promise<boolean> =>
+		reviewTracker.open(() => openComparison(input), currentReviewSync);
+
 	const openRestoreReview = (opts: {
 		title: string;
 		path: string;
@@ -268,10 +326,9 @@ export function History() {
 		doc: NonNullable<ReturnType<typeof activeDoc>>;
 		docVersion: number;
 		restoredMessage: string;
-	}) => {
+	}): Promise<boolean> => {
 		const { path, doc, docVersion } = opts;
-		ownReviewOpen = true;
-		return openReview({
+		const nextReview: Review = {
 			title: opts.title,
 			path,
 			effect: opts.effect,
@@ -283,19 +340,32 @@ export function History() {
 			language: opts.language,
 			acceptLabel: opts.acceptLabel,
 			rejectLabel: "Close",
-			onAccept: (restored) => {
+			onAccept: async (restored) => {
 				if (doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) {
 					throw new Error(`${baseName(path)} is no longer open as text.`);
 				}
 				if (doc.model.getVersionId() !== docVersion) {
 					throw new Error(`${baseName(path)} changed while the review was open. Reopen the revision to review against the latest text.`);
 				}
+				const beforeRestore = doc.model.getValue();
 				if (!applyText(path, restored)) {
 					throw new Error(`Could not restore ${baseName(path)} because the editor buffer is no longer available.`);
 				}
+				if (beforeRestore !== restored && !isPathReadOnly(path)) {
+					await backend.historyKeep(path, beforeRestore, "restore").catch(() => {});
+					historyChanged.fire(path);
+				}
+				reviewTracker.clearIfOwned(nextReview);
+				setScrubKey(null);
 				notify(opts.restoredMessage);
 			},
-		});
+			onReject: () => {
+				if (reviewTracker.clearIfOwned(nextReview)) {
+					setScrubKey(null);
+				}
+			},
+		};
+		return reviewTracker.open(() => openReview(nextReview), currentReviewSync);
 	};
 
 	/** Compares an older local snapshot (left) against the current editor buffer (right), with one-click Restore. */
@@ -316,9 +386,7 @@ export function History() {
 				notify(`${baseName(path)} changed while loading the snapshot. Try again.`);
 				return;
 			}
-			setScrubMode("current");
-			setScrubKey(rev.key);
-			void openRestoreReview({
+			const opened = await openRestoreReview({
 				title: `${rev.label} vs Current`,
 				path,
 				effect: "Left is the older snapshot; right is your current buffer. Restoring puts the snapshot into the editor as one undoable edit; nothing is saved until you save.",
@@ -331,6 +399,9 @@ export function History() {
 				docVersion,
 				restoredMessage: "Snapshot restored into the editor. Save to keep it; undo to go back.",
 			});
+			if (!opened || activePath() !== path || doc.model.isDisposed()) return;
+			setScrubMode("current");
+			setScrubKey(rev.key);
 		} catch (e: any) {
 			if (activePath() !== path || doc.model.isDisposed()) return;
 			notify(`The snapshot of ${when(snap.time)} could not be opened: ${String(e?.message ?? e)}`, "error");
@@ -358,9 +429,7 @@ export function History() {
 				notify(`Could not read ${baseName(path)} at commit ${commit.shortSha}.`, "error");
 				return;
 			}
-			setScrubMode("current");
-			setScrubKey(rev.key);
-			void openRestoreReview({
+			const opened = await openRestoreReview({
 				title: `${commit.shortSha}: ${commit.subject} (${shortDay(commit.time)})`,
 				path,
 				effect: `Left is commit ${commit.shortSha}; right is your current buffer. Restoring puts ${commit.shortSha} into the editor as one undoable edit; nothing is saved until you save.`,
@@ -373,6 +442,9 @@ export function History() {
 				docVersion,
 				restoredMessage: `Restored ${baseName(path)} from ${commit.shortSha} into the editor. Save to keep it; undo to go back.`,
 			});
+			if (!opened || activePath() !== path || doc.model.isDisposed()) return;
+			setScrubMode("current");
+			setScrubKey(rev.key);
 		} catch (e: any) {
 			if (activePath() !== path || doc.model.isDisposed()) return;
 			notify(`Could not load commit ${commit.shortSha}: ${String(e?.message ?? e)}`, "error");
@@ -393,10 +465,7 @@ export function History() {
 				notify(`Could not read text diff for ${baseName(path)} at commit ${commit.shortSha}.`, "error");
 				return;
 			}
-			ownReviewOpen = true;
-			setScrubMode("step");
-			setScrubKey(`git:${commit.sha}`);
-			void openComparison({
+			const opened = await openHistoryComparison({
 				title: `${commit.shortSha}: ${commit.subject}`,
 				path,
 				before: before ?? "",
@@ -406,6 +475,9 @@ export function History() {
 				language: doc.model.getLanguageId(),
 				effect: `Changes introduced by commit ${commit.shortSha} (${shortDay(commit.time)}). Nothing here changes the file.`,
 			});
+			if (!opened || activePath() !== path || doc.model.isDisposed()) return;
+			setScrubMode("step");
+			setScrubKey(`git:${commit.sha}`);
 		} catch (e: any) {
 			if (activePath() !== path || doc.model.isDisposed()) return;
 			notify(`Could not load diff for commit ${commit.shortSha}: ${String(e?.message ?? e)}`, "error");
@@ -421,7 +493,7 @@ export function History() {
 		if (!doc || doc.model.isDisposed()) return notify("Open the file again to compare revisions.", "error");
 		if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to compare.`);
 		if (a.key === b.key) return notify("Choose a different revision to compare with.");
-		const [older, newer] = a.time <= b.time ? [a, b] : [b, a];
+		const [older, newer] = orderRevisionsChronologically(a, b);
 		try {
 			const [before, after] = await Promise.all([loadRevText(path, older), loadRevText(path, newer)]);
 			if (activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) return;
@@ -429,9 +501,7 @@ export function History() {
 				notify(`Could not read both revisions (${older.label} and ${newer.label}) as text.`, "error");
 				return;
 			}
-			setBaseRev(null);
-			ownReviewOpen = true;
-			void openComparison({
+			const opened = await openHistoryComparison({
 				title: `${older.label} vs ${newer.label}`,
 				path,
 				before,
@@ -441,6 +511,8 @@ export function History() {
 				language: doc.model.getLanguageId(),
 				effect: `Comparing ${older.label} (older) with ${newer.label} (newer). Nothing here changes the file.`,
 			});
+			if (!opened || activePath() !== path || doc.model.isDisposed()) return;
+			setBaseRev(null);
 		} catch (e: any) {
 			if (activePath() !== path || doc.model.isDisposed()) return;
 			notify(`Could not compare ${older.label} and ${newer.label}: ${String(e?.message ?? e)}`, "error");
@@ -448,14 +520,20 @@ export function History() {
 	};
 
 	/** Renders the requested scrubber index (0..N-1 = revision, N = Current) inside ReviewView. */
-	const renderScrubAt = async (index: number, mode = scrubMode()) => {
+	const renderScrubAt = async (index: number, mode = scrubMode()): Promise<boolean> => {
 		const path = currentPath();
 		const list = chronological();
-		if (!path || !list.length) return;
+		if (!path || !list.length) return false;
 		const clamped = Math.max(0, Math.min(list.length, index));
 		const doc = activeDoc();
-		if (!doc || doc.model.isDisposed()) return notify("Open the file again to scrub its history.", "error");
-		if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to scrub.`);
+		if (!doc || doc.model.isDisposed()) {
+			notify("Open the file again to scrub its history.", "error");
+			return false;
+		}
+		if (doc.binary) {
+			notify(`${baseName(path)} is not text: there is nothing of it to scrub.`);
+			return false;
+		}
 
 		const seq = ++scrubSeq;
 
@@ -463,23 +541,18 @@ export function History() {
 		if (clamped >= list.length) {
 			if (mode === "current") {
 				setScrubKey(null);
-				if (ownReviewOpen) {
-					ownReviewOpen = false;
-					void closeReview();
-				}
-				return;
+				closeOwnHistoryReview();
+				return true;
 			}
 			// Step mode at `Current`: diff latest revision -> Current buffer.
 			const latestItem = list[list.length - 1]!;
 			const latestRev = itemToRev(latestItem);
-			setScrubKey("current");
 			setScrubBusy(true);
 			try {
 				const before = await loadRevText(path, latestRev);
-				if (seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return;
-				if (before === null) return;
-				ownReviewOpen = true;
-				void openComparison({
+				if (seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
+				if (before === null) return false;
+				const opened = await openHistoryComparison({
 					title: `Time travel: ${latestRev.label} → Current`,
 					path,
 					before,
@@ -489,18 +562,19 @@ export function History() {
 					language: doc.model.getLanguageId(),
 					effect: `Step ${list.length + 1} of ${list.length + 1}: changes since ${latestRev.label}. Nothing here changes the file.`,
 				});
+				if (!opened || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed()) return false;
+				setScrubKey("current");
+				return true;
 			} catch (e: any) {
 				if (seq === scrubSeq && activePath() === path) notify(`Could not load revision: ${String(e?.message ?? e)}`, "error");
+				return false;
 			} finally {
 				if (seq === scrubSeq) setScrubBusy(false);
 			}
-			return;
 		}
 
 		const targetItem = list[clamped]!;
 		const targetRev = itemToRev(targetItem);
-		setScrubKey(targetRev.key);
-		scrollRowIntoView(targetRev.key);
 		setScrubBusy(true);
 
 		const docVersion = doc.model.getVersionId();
@@ -509,17 +583,17 @@ export function History() {
 		try {
 			if (mode === "current") {
 				const historical = await loadRevText(path, targetRev);
-				if (seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return;
+				if (seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
 				if (historical === null) {
 					notify(`Could not read ${baseName(path)} at ${targetRev.label}.`, "error");
-					return;
+					return false;
 				}
 				if (doc.model.getVersionId() !== docVersion) {
 					notify(`${baseName(path)} changed while loading ${targetRev.label}. Try again.`);
-					return;
+					return false;
 				}
 				const isCommit = targetItem.kind === "commit";
-				void openRestoreReview({
+				const opened = await openRestoreReview({
 					title: `Time travel (${clamped + 1}/${list.length}): ${targetRev.label} vs Current`,
 					path,
 					effect: `Left is ${targetRev.label} (${when(targetRev.time)}); right is your current buffer. Restoring puts this revision into the editor as one undoable edit.`,
@@ -534,7 +608,10 @@ export function History() {
 						? `Restored ${baseName(path)} from ${targetItem.commit.shortSha} into the editor. Save to keep it; undo to go back.`
 						: "Snapshot restored into the editor. Save to keep it; undo to go back.",
 				});
-				return;
+				if (!opened || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed()) return false;
+				setScrubKey(targetRev.key);
+				scrollRowIntoView(targetRev.key);
+				return true;
 			}
 
 			// Step mode: diff immediate predecessor -> targetRev (or initial -> targetRev at index 0).
@@ -544,13 +621,12 @@ export function History() {
 				prevRev ? loadRevText(path, prevRev) : Promise.resolve(""),
 				loadRevText(path, targetRev),
 			]);
-			if (seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return;
+			if (seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
 			if (before === null || after === null) {
 				notify(`Could not read ${targetRev.label} as text.`, "error");
-				return;
+				return false;
 			}
-			ownReviewOpen = true;
-			void openComparison({
+			const opened = await openHistoryComparison({
 				title: prevRev ? `Time travel (${clamped + 1}/${list.length}): ${prevRev.label} → ${targetRev.label}` : `Time travel (1/${list.length}): ${targetRev.label}`,
 				path,
 				before,
@@ -562,8 +638,13 @@ export function History() {
 					? `Step ${clamped + 1} of ${list.length}: changes from ${prevRev.label} to ${targetRev.label} (${when(targetRev.time)}).`
 					: `Step 1 of ${list.length}: earliest revision in this timeline (${when(targetRev.time)}).`,
 			});
+			if (!opened || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed()) return false;
+			setScrubKey(targetRev.key);
+			scrollRowIntoView(targetRev.key);
+			return true;
 		} catch (e: any) {
 			if (seq === scrubSeq && activePath() === path) notify(`Could not load revision: ${String(e?.message ?? e)}`, "error");
+			return false;
 		} finally {
 			if (seq === scrubSeq) setScrubBusy(false);
 		}
@@ -571,25 +652,47 @@ export function History() {
 
 	const scheduleScrub = (index: number, immediate = false) => {
 		clearScrubTimer();
+		const path = currentPath();
 		const list = chronological();
+		if (!path || !list.length) {
+			syncSliderDom();
+			return;
+		}
+		const doc = activeDoc();
+		if (!doc || doc.model.isDisposed()) {
+			syncSliderDom();
+			return notify("Open the file again to scrub its history.", "error");
+		}
+		if (doc.binary) {
+			syncSliderDom();
+			return notify(`${baseName(path)} is not text: there is nothing of it to scrub.`);
+		}
 		const clamped = Math.max(0, Math.min(list.length, index));
-		setScrubKey(clamped >= list.length ? (scrubMode() === "step" ? "current" : null) : list[clamped]!.key);
+		const applyScrub = () => {
+			const seqBefore = scrubSeq;
+			void renderScrubAt(clamped).then((ok) => {
+				if (!ok && scrubTimer === null && scrubSeq <= seqBefore + 1) syncSliderDom();
+			});
+		};
 		if (immediate) {
-			void renderScrubAt(clamped);
+			applyScrub();
 			return;
 		}
 		scrubTimer = setTimeout(() => {
 			scrubTimer = null;
-			void renderScrubAt(clamped);
+			applyScrub();
 		}, 45);
 	};
 
 	const switchScrubMode = (nextMode: ScrubMode) => {
 		if (scrubMode() === nextMode) return;
-		setScrubMode(nextMode);
-		if (scrubKey() !== null) {
-			void renderScrubAt(scrubberIndex(), nextMode);
+		if (!hasActiveScrub()) {
+			setScrubMode(nextMode);
+			return;
 		}
+		void renderScrubAt(scrubberIndex(), nextMode).then((ok) => {
+			if (ok) setScrubMode(nextMode);
+		});
 	};
 
 	const exitScrub = () => {
@@ -597,10 +700,7 @@ export function History() {
 		scrubSeq++;
 		setScrubKey(null);
 		setScrubBusy(false);
-		if (ownReviewOpen) {
-			ownReviewOpen = false;
-			void closeReview();
-		}
+		closeOwnHistoryReview();
 	};
 
 	const compareBaseWithCurrent = () => {
@@ -727,12 +827,7 @@ export function History() {
 		if (picked !== "Clear workspace history") return;
 		try {
 			const count = await backend.historyClear(undefined, true);
-			revCache.clear();
-			setBaseRev(null);
-			exitScrub();
-			const path = currentPath();
-			if (path) historyChanged.fire(path);
-			setVersion((v) => v + 1);
+			historyChanged.fire("");
 			notify(count ? `Removed ${count} unpinned local ${count === 1 ? "snapshot" : "snapshots"} from workspace history.` : "No unpinned snapshots to remove.");
 		} catch (e: any) {
 			notify(`Could not clear workspace history: ${String(e?.message ?? e)}`, "error");
@@ -834,6 +929,7 @@ export function History() {
 			{ label: `Before Discard (${countSource("discard")})`, checked: filter() === "discard", run: () => setFilter("discard") },
 			{ label: `Before Replace (${countSource("replace")})`, checked: filter() === "replace", run: () => setFilter("replace") },
 			{ label: `Before Import (${countSource("import")})`, checked: filter() === "import", run: () => setFilter("import") },
+			{ label: `Before Restore (${countSource("restore")})`, checked: filter() === "restore", run: () => setFilter("restore") },
 			{ label: `Manual Checkpoints (${countSource("manual")})`, checked: filter() === "manual", run: () => setFilter("manual") },
 		];
 		if (filter() !== "all") {
@@ -963,13 +1059,7 @@ export function History() {
 						<div class="history-scrubber-head">
 							<span class="history-scrubber-title">
 								<Icon name="history" />
-								<span>
-									{scrubKey() === null
-										? "Time travel"
-										: scrubKey() === "current"
-											? `Current (${chronological().length}/${chronological().length})`
-											: `${scrubberIndex() + 1} / ${chronological().length}`}
-								</span>
+								<span>{scrubberHeaderText(scrubKey(), scrubberIndex(), chronological().length)}</span>
 							</span>
 							<div class="history-mode-toggle" role="group" aria-label="Time-travel diff mode">
 								<button
@@ -1004,6 +1094,7 @@ export function History() {
 								<Icon name="chevron-left" />
 							</button>
 							<input
+								ref={sliderEl}
 								type="range"
 								class="history-slider"
 								min={0}
@@ -1029,7 +1120,7 @@ export function History() {
 							<span class="history-scrubber-caption" title={activeCaption()}>
 								{scrubBusy() ? "Loading revision…" : activeCaption()}
 							</span>
-							<Show when={scrubKey() !== null}>
+							<Show when={hasActiveScrub()}>
 								<button type="button" class="link history-scrub-exit" onClick={exitScrub}>
 									Exit
 								</button>
@@ -1078,8 +1169,19 @@ export function History() {
 															class={`tree-row history-row${isScrubbing() ? " scrubbing" : ""}${snap.pinned ? " pinned" : ""}`}
 															key={rev().key}
 															selected={isBase() || isScrubbing()}
-															title={`${sourceTitle(snap)}${sub() ? ` (${sub()})` : ""}\n${when(snap.time)} · ${size(snap.size)}\nClick to compare against Current; right-click for label, pin, compare, or delete.`}
-															onActivate={() => void showSnapshot(snap)}
+															title={`${sourceTitle(snap)}${sub() ? ` (${sub()})` : ""}\n${when(snap.time)} · ${size(snap.size)}\n${
+																baseRev()
+																	? isBase()
+																		? "Click or press Enter to clear compare base."
+																		: `Click or press Enter to compare with ${baseRev()!.label}.`
+																	: "Click to compare against Current; right-click for label, pin, compare, or delete."
+															}`}
+															onActivate={() => {
+																const action = resolveRowActivation(baseRev(), rev().key);
+																if (action === "clear-base") setBaseRev(null);
+																else if (action === "compare-base") void compareTwoRevs(baseRev()!, rev());
+																else void showSnapshot(snap);
+															}}
 															onMenu={(at) => void openSnapshotMenu(snap, at)}
 														>
 															<span class="history-rail" aria-hidden="true">
@@ -1185,8 +1287,19 @@ export function History() {
 														class={`tree-row history-row history-commit${isScrubbing() ? " scrubbing" : ""}`}
 														key={rev().key}
 														selected={isBase() || isScrubbing()}
-														title={`${commit.shortSha} · ${commit.subject}\n${commit.author ? `${commit.author} · ` : ""}${when(commit.time)}\nClick to compare with Current; right-click for commit diff (${commit.shortSha}~1..${commit.shortSha}) or Compare with…`}
-														onActivate={() => void showCommitVsCurrent(commit)}
+														title={`${commit.shortSha} · ${commit.subject}\n${commit.author ? `${commit.author} · ` : ""}${when(commit.time)}\n${
+															baseRev()
+																? isBase()
+																	? "Click or press Enter to clear compare base."
+																	: `Click or press Enter to compare with ${baseRev()!.label}.`
+																: `Click to compare with Current; right-click for commit diff (${commit.shortSha}~1..${commit.shortSha}) or Compare with…`
+														}`}
+														onActivate={() => {
+															const action = resolveRowActivation(baseRev(), rev().key);
+															if (action === "clear-base") setBaseRev(null);
+															else if (action === "compare-base") void compareTwoRevs(baseRev()!, rev());
+															else void showCommitVsCurrent(commit);
+														}}
 														onMenu={(at) => void openCommitMenu(commit, at)}
 													>
 														<span class="history-rail" aria-hidden="true">

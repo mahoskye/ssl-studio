@@ -15,7 +15,7 @@ import { catalogFilesOf, docAudit, docsTruncated, EXPORT_TYPES, fileManifest, li
 import { clearRecent, recent, removeRecent, SettingsStore } from "./settings";
 import { CustomizationsStore } from "./customizations";
 import { findLsp, findOpencode } from "./tools";
-import { Unsaved, unsavedNotKept } from "./unsaved";
+import { Unsaved, UnsavedPathError, unsavedNotKept } from "./unsaved";
 import { fileKey, isPathInsideRoot } from "./workspace";
 import { WorkspaceCollection, type ManagedWorkspaceFolder } from "./workspaceCollection";
 import { Git } from "./git";
@@ -221,12 +221,25 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			if (!disposed) host.emit("terminalExit", { id, exitCode, signal });
 		},
 	});
+	const quarantinedHistoryDbs = new Set<string>();
+	const onHistoryQuarantine = (quarantinePath: string, reason: string) => {
+		if (quarantinedHistoryDbs.has(quarantinePath)) return;
+		quarantinedHistoryDbs.add(quarantinePath);
+		console.error(`Local history database was corrupt and moved to ${quarantinePath}: ${reason}`);
+		if (!disposed) {
+			host.emit("notice", {
+				kind: "error",
+				text: `Local history database was corrupted and reset. A copy was preserved at ${quarantinePath}.`,
+			});
+		}
+	};
+	const createHistoryStore = (folderPath: string) => new History(folderPath, undefined, { onQuarantine: onHistoryQuarantine });
 	const historyFor = (ws: WorkspaceCollection, pathOrRoot: string): History => {
 		const owner = ws.findOwner(pathOrRoot) ?? ws.findFolderByRoot(pathOrRoot) ?? ws.primary;
 		const key = fileKey(owner.path);
 		let hist = histories.get(key);
 		if (!hist) {
-			hist = new History(owner.path);
+			hist = createHistoryStore(owner.path);
 			histories.set(key, hist);
 		}
 		return hist;
@@ -264,7 +277,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		}
 		for (const folder of ws.folders) {
 			const key = fileKey(folder.path);
-			if (!histories.has(key)) histories.set(key, new History(folder.path));
+			if (!histories.has(key)) histories.set(key, createHistoryStore(folder.path));
 		}
 	};
 	const resolveRepoTarget = async (repoRoot?: string): Promise<{ ws: WorkspaceCollection; folder: ManagedWorkspaceFolder; git: Git }> => {
@@ -552,7 +565,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 
 	async function syncLiveMutation(
 		ws: WorkspaceCollection,
-		opts: { primaryChanged?: boolean; idChanged?: boolean; restartLsp?: boolean; migrateDebugState?: boolean; prunedFolder?: boolean },
+		opts: { primaryChanged?: boolean; prevPrimary?: string; idChanged?: boolean; restartLsp?: boolean; migrateDebugState?: boolean; prunedFolder?: boolean },
 	): Promise<Workspace> {
 		const snap = ws.toWorkspace();
 		if (disposed || workspace !== ws) return snap;
@@ -563,6 +576,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			agentThreads = new AgentThreadsStore(ws.root, undefined, { workspaceId: ws.id });
 		}
 		if (opts.primaryChanged) {
+			if (opts.prevPrimary && fileKey(opts.prevPrimary) !== fileKey(ws.root)) {
+				await kept.migrateUntitled(opts.prevPrimary, ws.root).catch((e) => console.error(`Untitled unsaved drafts were not migrated on Primary change: ${e?.message ?? e}`));
+				if (disposed || workspace !== ws) return snap;
+			}
 			projectSchemaFolder = "schema";
 			const proj = await readProject(ws.root).catch(() => null);
 			if (disposed || workspace !== ws) return snap;
@@ -635,21 +652,24 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			}
 			const ws = workspace;
 			const prevId = ws.id;
+			const prevPrimary = ws.root;
 			const { primaryChanged } = await ws.addFolder(target, options);
-			return syncLiveMutation(ws, { primaryChanged, idChanged: prevId !== ws.id, restartLsp: true, migrateDebugState: true });
+			return syncLiveMutation(ws, { primaryChanged, prevPrimary, idChanged: prevId !== ws.id, restartLsp: true, migrateDebugState: true });
 		},
 		removeWorkspaceFolder: async (path) => {
 			const ws = need();
 			const prevId = ws.id;
+			const prevPrimary = ws.root;
 			const { primaryChanged } = await ws.removeFolder(path);
 			if (!disposed && workspace === ws) await debug.pruneBreakpointsOutsideWorkspace();
-			return syncLiveMutation(ws, { primaryChanged, idChanged: prevId !== ws.id, restartLsp: true, migrateDebugState: true, prunedFolder: true });
+			return syncLiveMutation(ws, { primaryChanged, prevPrimary, idChanged: prevId !== ws.id, restartLsp: true, migrateDebugState: true, prunedFolder: true });
 		},
 		setWorkspaceFolderOptions: async (path, options) => {
 			const ws = need();
 			const prevId = ws.id;
+			const prevPrimary = ws.root;
 			const { primaryChanged } = await ws.setFolderOptions(path, options);
-			return syncLiveMutation(ws, { primaryChanged, idChanged: prevId !== ws.id, restartLsp: primaryChanged, migrateDebugState: true });
+			return syncLiveMutation(ws, { primaryChanged, prevPrimary, idChanged: prevId !== ws.id, restartLsp: primaryChanged, migrateDebugState: true });
 		},
 		reorderWorkspaceFolders: async (paths) => {
 			const ws = need();
@@ -762,24 +782,37 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					.rename(fromFull, toFull)
 					.catch((e) => console.error(`Local history did not follow rename: ${e?.message ?? e}`));
 			} else {
-				try {
-					const moved = await ws.read(toFull);
-					if (!moved.binary) await keepWritten(historyFor(ws, toFull), toFull, moved.text, "save");
-				} catch {
-					// Directory move or unreadable target; ignore history seed.
+				const migrated = await historyFor(ws, fromFull)
+					.migrateTo(historyFor(ws, toFull), fromFull, toFull)
+					.catch((e) => {
+						console.error(`Local history did not migrate across roots: ${e?.message ?? e}`);
+						return 0;
+					});
+				if (migrated === 0) {
+					try {
+						const moved = await ws.read(toFull);
+						if (!moved.binary) await keepWritten(historyFor(ws, toFull), toFull, moved.text, "save");
+					} catch {
+						// Directory move or unreadable target; ignore history seed.
+					}
 				}
 			}
 		},
 		copy: async (from, to) => need().copy(from, to),
 		image: async (path) => need().image(path),
 		writeImage: async (path, base64) => need().writeImage(path, base64),
-		historyKeep: async (path) => {
+		historyKeep: async (path, text, source) => {
 			const ws = need();
 			const full = ws.assertWritable(path);
 			const hist = historyFor(ws, full);
+			const keepSource: SnapshotSource = source ?? "replace";
+			if (typeof text === "string") {
+				await hist.keep(full, text, undefined, keepSource);
+				return;
+			}
 			const now = await ws.read(full);
 			// Kept whatever its size: this is asked for before something writes over the file, and is then its way back.
-			if (!now.binary) await hist.keep(full, now.text, undefined, "replace");
+			if (!now.binary) await hist.keep(full, now.text, undefined, keepSource);
 		},
 		gitStatus: async (repoRoot) => {
 			if (!workspace) return null;
@@ -791,11 +824,19 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const ws = workspace;
 			const out: WorkspaceGitRepo[] = [];
 			const byTop = new Map<string, WorkspaceGitRepo>();
+			const totalStagedByTop = new Map<string, number>();
 			for (const folder of ws.folders) {
 				const g = gitForFolder(folder);
-				const top = await g.repository(true);
-				const status = top ? await g.status() : null;
 				const folderReadOnly = ws.isReadOnly(folder.path);
+				let top: string | null = null;
+				let status: Awaited<ReturnType<Git["status"]>> = null;
+				let repoError: string | undefined;
+				try {
+					top = await g.repository(true);
+					status = top ? await g.status() : null;
+				} catch (e: any) {
+					repoError = String(e?.message ?? e);
+				}
 				if (top) {
 					const isRo = folderReadOnly || ws.isReadOnly(top);
 					const topKey = fileKey(top);
@@ -803,7 +844,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					if (existing) {
 						(existing.folderRoots ??= [existing.root]).push(folder.path);
 						if (isRo) existing.readOnly = true;
+						if (repoError && !existing.error) existing.error = repoError;
 						if (status) {
+							if (!totalStagedByTop.has(topKey)) {
+								totalStagedByTop.set(topKey, status.files.filter((f) => Boolean(f.staged)).length + (status.stagedOutside ?? 0));
+							}
 							if (!existing.status) {
 								existing.status = status;
 							} else {
@@ -814,9 +859,18 @@ export function createBackend(host: Host, initial?: string | string[]) {
 										existing.status.files.push(file);
 									}
 								}
+								// Recompute stagedOutside against all merged workspace folders so sibling folders are never double-counted.
+								const totalStaged = totalStagedByTop.get(topKey) ?? 0;
+								const mergedStaged = existing.status.files.filter((f) => Boolean(f.staged)).length;
+								const remainingOutside = Math.max(0, totalStaged - mergedStaged);
+								if (remainingOutside > 0) existing.status.stagedOutside = remainingOutside;
+								else delete existing.status.stagedOutside;
 							}
 						}
 						continue;
+					}
+					if (status) {
+						totalStagedByTop.set(topKey, status.files.filter((f) => Boolean(f.staged)).length + (status.stagedOutside ?? 0));
 					}
 					const entry: WorkspaceGitRepo = {
 						root: folder.path,
@@ -825,6 +879,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 						folderRoots: [folder.path],
 						readOnly: isRo,
 						status,
+						...(repoError ? { error: repoError } : {}),
 					};
 					byTop.set(topKey, entry);
 					out.push(entry);
@@ -836,6 +891,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 						folderRoots: [folder.path],
 						readOnly: folderReadOnly,
 						status: null,
+						...(repoError ? { error: repoError } : {}),
 					});
 				}
 			}
@@ -1114,18 +1170,23 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const ws = need();
 			const full = ws.assertWritable(path);
 			const hist = historyFor(ws, full);
-			let content = text;
+			let content = typeof text === "string" ? text : undefined;
 			if (content === undefined) {
 				const current = await ws.read(full);
 				if (current.binary) return null;
 				content = current.text;
 			}
-			return hist.checkpoint(full, content, label);
+			return hist.checkpoint(full, content, typeof label === "string" ? label : undefined);
 		},
 		historyLabel: async (path, id, label, pinned) => {
 			const ws = need();
 			const full = ws.assertWritable(path);
-			return historyFor(ws, full).setLabel(full, id, label, pinned);
+			return historyFor(ws, full).setLabel(
+				full,
+				id,
+				typeof label === "string" ? label : null,
+				typeof pinned === "boolean" ? pinned : undefined,
+			);
 		},
 		historyDelete: async (path, id) => {
 			const ws = need();
@@ -1134,14 +1195,15 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		},
 		historyClear: async (path, keepPinned = true) => {
 			const ws = need();
+			const preservePinned = typeof keepPinned === "boolean" ? keepPinned : true;
 			if (path) {
 				const full = ws.assertWritable(path);
-				return historyFor(ws, full).clearFile(full, keepPinned);
+				return historyFor(ws, full).clearFile(full, preservePinned);
 			}
 			let removed = 0;
 			for (const folder of ws.folders) {
 				if (ws.isReadOnly(folder.path)) continue;
-				removed += await historyFor(ws, folder.path).clearWorkspace(keepPinned);
+				removed += await historyFor(ws, folder.path).clearWorkspace(preservePinned);
 			}
 			return removed;
 		},
@@ -1217,12 +1279,16 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					try {
 						await kept.keep(bucketRoot, batch.keep, batch.drop);
 					} catch (err) {
-						firstErr ??= err;
+						if (!firstErr || (firstErr instanceof UnsavedPathError && !(err instanceof UnsavedPathError))) {
+							firstErr = err;
+						}
 					}
 				}
 				if (firstErr) throw firstErr;
 				keepFailed = null;
 			} catch (e: any) {
+				// Out-of-workspace / path validation errors do not indicate a broken disk store (B13).
+				if (e instanceof UnsavedPathError) throw e;
 				const why = String(e?.code ?? e?.message ?? e);
 				if (why !== keepFailed) {
 					console.error(`Unsaved text is not being kept: ${e?.message ?? e}`);
@@ -1368,7 +1434,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				} else if (mode === "overwrite") {
 					try {
 						const before = await ws.read(baseDestPath);
-						if (!before.binary) await hist.record(baseDestPath, before.text, undefined, "import");
+						if (!before.binary) await hist.keep(baseDestPath, before.text, undefined, "import");
 					} catch {
 						// Ignore if unreadable before snapshot.
 					}
@@ -1480,7 +1546,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				} else if (mode === "overwrite") {
 					try {
 						const before = await ws.read(baseDestPath);
-						if (!before.binary) await hist.record(baseDestPath, before.text, undefined, "import");
+						if (!before.binary) await hist.keep(baseDestPath, before.text, undefined, "import");
 					} catch {
 						// Ignore if unreadable before snapshot.
 					}

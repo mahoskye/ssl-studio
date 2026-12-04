@@ -6,10 +6,19 @@ import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { KeptText } from "../shared/protocol";
 import { renameReplacing } from "./atomic";
+import { isEncoding } from "./encoding";
 import { historyKey } from "./history";
 import { dirs } from "./paths";
 import { Serial } from "./serial";
 import { isPathInsideRoot } from "./workspace";
+
+/** Path/argument validation error distinct from storage I/O failures (B13). */
+export class UnsavedPathError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "UnsavedPathError";
+	}
+}
 
 /** What a document with no file yet is called: `untitled:Untitled-1`. */
 const UNTITLED = /^untitled:[^/\\\0]{1,200}$/;
@@ -21,7 +30,7 @@ const hash = (text: string) => createHash("sha1").update(text).digest("hex").sli
 const stores = new Serial();
 
 /** What one kept file holds. `path` is the file's place in its folder, as it is written there. */
-type Stored = { v: 1; path?: string; untitled?: string; text: string; saved?: { text: string; mtime: number }; language?: string };
+type Stored = { v: 1; path?: string; untitled?: string; text: string; saved?: { text: string; mtime: number }; language?: string; encoding?: string };
 
 async function atomicWrite(path: string, content: string): Promise<void> {
 	mkdirSync(dirname(path), { recursive: true });
@@ -58,6 +67,8 @@ async function readStored(file: string): Promise<Stored | undefined> {
 const savedOf = (from: { saved?: { text: string; mtime: number } } | undefined) =>
 	from?.saved && typeof from.saved.text === "string" ? { text: from.saved.text, mtime: Number(from.saved.mtime) || 0 } : undefined;
 
+const encodingOfStored = (from: { encoding?: string } | undefined) => (isEncoding(from?.encoding) ? from.encoding : undefined);
+
 export class Unsaved {
 	/**
 	 * The file each kept text was made over, as it was last given, by where the text is kept. The view sends it
@@ -65,6 +76,7 @@ export class Unsaved {
 	 * a kept file is whole by itself.
 	 */
 	private bases = new Map<string, { text: string; mtime: number }>();
+	private encodings = new Map<string, string>();
 
 	constructor(
 		/** The folder the kept texts of every workspace are in. */
@@ -78,9 +90,9 @@ export class Unsaved {
 
 	/** Where a document's text is kept, and the name it is known by there. A path that is neither in the folder nor a document without a file has no place. */
 	private place(root: string, path: string): { file: string; name: { path: string } | { untitled: string } } {
-		if (typeof path !== "string" || !path) throw new Error("unsaved text was given no document to be kept for");
+		if (typeof path !== "string" || !path) throw new UnsavedPathError("unsaved text was given no document to be kept for");
 		if (UNTITLED.test(path)) return { file: join(this.dir(root), `u-${hash(path)}.json`), name: { untitled: path } };
-		if (!isPathInsideRoot(root, path, true)) throw new Error(`outside the workspace: ${path}`);
+		if (!isPathInsideRoot(root, path, true)) throw new UnsavedPathError(`outside the workspace: ${path}`);
 		const { relKey, rel } = historyKey(resolve(root), path);
 		return { file: join(this.dir(root), `f-${relKey}.json`), name: { path: rel } };
 	}
@@ -96,29 +108,39 @@ export class Unsaved {
 			for (const doc of keep) {
 				try {
 					const { file, name } = this.place(root, doc.path);
-					if (typeof doc.text !== "string") throw new Error(`unsaved text of ${doc.path} is not text`);
+					if (typeof doc.text !== "string") throw new UnsavedPathError(`unsaved text of ${doc.path} is not text`);
 					// Not given this time: the one given before, from here or, after a restart, from the kept file.
-					const saved = "path" in name ? (savedOf(doc) ?? this.bases.get(file) ?? savedOf(await readStored(file))) : undefined;
+					let existing: Stored | undefined;
+					const readPrev = async () => (existing ??= await readStored(file));
+					const saved = "path" in name ? (savedOf(doc) ?? this.bases.get(file) ?? savedOf(await readPrev())) : undefined;
 					if (saved) this.bases.set(file, saved);
+					const encoding =
+						"path" in name
+							? (encodingOfStored(doc) ?? this.encodings.get(file) ?? encodingOfStored(await readPrev()))
+							: undefined;
+					if (encoding) this.encodings.set(file, encoding);
 					const stored: Stored = {
 						v: 1,
 						...name,
 						text: doc.text,
 						...(saved ? { saved } : {}),
 						...(typeof doc.language === "string" ? { language: doc.language } : {}),
+						...(encoding ? { encoding } : {}),
 					};
 					await atomicWrite(file, JSON.stringify(stored));
 				} catch (e) {
-					failed ??= e;
+					// Prioritize real I/O errors over path-validation errors if both occur in one batch.
+					if (!failed || (failed instanceof UnsavedPathError && !(e instanceof UnsavedPathError))) failed = e;
 				}
 			}
 			for (const path of drop) {
 				try {
 					const { file } = this.place(root, path);
 					this.bases.delete(file);
+					this.encodings.delete(file);
 					rmSync(file, { force: true });
 				} catch (e) {
-					failed ??= e;
+					if (!failed || (failed instanceof UnsavedPathError && !(e instanceof UnsavedPathError))) failed = e;
 				}
 			}
 			if (failed) throw failed;
@@ -146,9 +168,27 @@ export class Unsaved {
 				const path = untitled ? stored.untitled : typeof stored.path === "string" && stored.path ? join(resolve(root), stored.path) : undefined;
 				if (!path || (untitled ? !UNTITLED.test(path) : !isPathInsideRoot(root, path, true))) continue;
 				const saved = untitled ? undefined : savedOf(stored);
-				kept.push({ path, text: stored.text, ...(saved ? { saved } : {}), ...(typeof stored.language === "string" ? { language: stored.language } : {}) });
+				const encoding = untitled ? undefined : encodingOfStored(stored);
+				kept.push({
+					path,
+					text: stored.text,
+					...(saved ? { saved } : {}),
+					...(typeof stored.language === "string" ? { language: stored.language } : {}),
+					...(encoding ? { encoding } : {}),
+				});
 			}
 			return kept;
 		});
+	}
+
+	/** Moves kept `untitled:` drafts from `fromRoot` to `toRoot` when a multi-root workspace promotes a new Primary folder (Q2). */
+	async migrateUntitled(fromRoot: string, toRoot: string): Promise<void> {
+		if (!fromRoot || !toRoot || this.dir(fromRoot) === this.dir(toRoot)) return;
+		const existingFrom = (await this.list(fromRoot)).filter((item) => item.path.startsWith("untitled:"));
+		if (!existingFrom.length) return;
+		// Active untitled drafts from the outgoing Primary supersede any stale same-name drafts in `toRoot`;
+		// drop from `fromRoot` only after persisting to `toRoot` succeeds so active work is never lost.
+		await this.keep(toRoot, existingFrom, []);
+		await this.keep(fromRoot, [], existingFrom.map((item) => item.path));
 	}
 }
