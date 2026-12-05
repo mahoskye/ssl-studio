@@ -319,7 +319,7 @@ describe("2. Project Config, Setup Preview, Non-Destructive Undo & Symlink Secur
 
 		const preview = await setupProject(root, true);
 		expect(preview).not.toContain("README.md");
-		expect(preview).toContain(".ssl-studio/project.toml");
+		expect(preview).toContain(join(".ssl-studio", "project.toml"));
 		expect(preview).toContain("AGENTS.md");
 		// Dry run must NOT touch disk
 		expect(existsSync(join(root, ".ssl-studio", "project.toml"))).toBe(false);
@@ -340,7 +340,7 @@ describe("2. Project Config, Setup Preview, Non-Destructive Undo & Symlink Secur
 		writeFileSync(join(root, "AGENTS.md"), "# Customized Agent Rules\n");
 		const undone = await undoSetup(root);
 		expect(undone.kept).toContain("AGENTS.md");
-		expect(undone.removed).toContain(".ssl-studio/project.toml");
+		expect(undone.removed).toContain(join(".ssl-studio", "project.toml"));
 		expect(existsSync(join(root, "AGENTS.md"))).toBe(true);
 		expect(existsSync(join(root, ".ssl-studio", "project.toml"))).toBe(false);
 		expect(readFileSync(join(root, "README.md"), "utf8")).toBe("# Handcrafted Project\n");
