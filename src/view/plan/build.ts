@@ -332,7 +332,7 @@ export function judgeUnit(j: Judged): string[] {
 	const planned = new Set(j.planned.map((p) => lastPart(p)));
 	const mine = j.edges.filter((e) => e.from.toLowerCase() === name);
 	for (const e of mine) if (!e.resolved && !planned.has(lastPart(e.target))) problems.push(`It calls ${e.target}, which does not exist in the workspace.`);
-	for (const required of j.mustCall) if (!mine.some((e) => lastPart(e.target) === lastPart(required))) problems.push(`The spec says it calls ${required}, and it does not.`);
+	for (const required of j.mustCall) if (!mine.some((e) => lastPart(e.target) === lastPart(required))) problems.push(`The plan doc says it calls ${required}, and it does not.`);
 	if (j.limits.bytes > 0 && j.size.bytes > j.limits.bytes) problems.push(`The script is now ${Math.round(j.size.bytes / 1024)} KB, over the ${Math.round(j.limits.bytes / 1024)} KB limit.`);
 	if (j.limits.codeLines > 0 && j.size.codeLines > j.limits.codeLines) problems.push(`The script is now ${j.size.codeLines} code lines, over the ${j.limits.codeLines} limit.`);
 	return problems;

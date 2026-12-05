@@ -5,13 +5,13 @@ import { Icon } from "../Icon";
 import { DocMark } from "../FileMark";
 import { createContext, createEffect, createMemo, createSignal, For, onSettled, Show, useContext } from "solid-js";
 import type { DocFile } from "../../shared/protocol";
-import { backend } from "../backend";
+import { backend, inApp } from "../backend";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { localDay } from "../../shared/dates";
 import { docChecks } from "../../shared/docChecks";
 import { aggregateDocIssues, applyMultiSelectClick, hasAnyDocIssue, type DocIssueSummary } from "../../shared/docSelection";
 import { addToFrontMatterList, frontMatter, frontMatterRefusal, one, withFrontMatter } from "../../shared/frontMatter";
-import { CATALOG_AREAS, DOC_FOLDERS, docMatches, isCatalog, KNOWLEDGE, progress, progressShort, projectDocLabel, registryTitle, SCHEMAS, statusChoices, toneOf } from "../../shared/projectDocs";
+import { CATALOG_AREAS, DOC_FOLDERS, docMatches, docsExportCapabilities, isActiveWorkDoc, isCatalog, KNOWLEDGE, progress, progressShort, projectDocLabel, registryTitle, SCHEMAS, statusChoices, toneOf } from "../../shared/projectDocs";
 import { normalizeTag, tagSearchPattern, workspaceTags } from "../../shared/tags";
 import { descendantTickets, ticketWork } from "../../shared/workContext";
 import { docs, docsError, docsLoading, newDoc, newDocIn, newFolderIn, setUpProject } from "../project";
@@ -61,7 +61,7 @@ import { folderParts, folderSaid, IMPORT_TICKETS, kindOf, NEW_DOCUMENT, NEW_FOLD
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { schemaList, schemaRowTitle } from "../../shared/schemaList";
 import { isArchivedTicket as isArchivedTicketPath, shownRows, workList, type WorkSort } from "../../shared/workList";
-import { activePath, applyText, canonical, documents, fileRenamed, isPrimaryReadOnly, notify, openFile, openToSide, save, saveSetting, setState, state } from "../state";
+import { activePath, applyText, canonical, documents, fileRenamed, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, openFile, openToSide, save, saveSetting, setState, state } from "../state";
 import { gitStatus } from "../git";
 import { docAuditData, refreshDocAudit } from "../docAudit";
 import { changeLetter } from "../../shared/gitStatus";
@@ -122,6 +122,7 @@ const NOT_IN_BULK = "The project's own files (README.md, AGENTS.md, STATE.md) ar
  * refusal once was, and counted among those that "already had" the value.
  */
 export async function editDocFrontMatter(path: string, field: string, transform: (text: string) => string | null): Promise<boolean> {
+	if (isPathReadOnly(path)) throw new Error("Cannot modify a document inside a read-only workspace folder.");
 	const key = canonical(path);
 	const open = documents.get(key);
 	const liveOpen = open && !open.binary && !open.model.isDisposed() ? open : undefined;
@@ -148,7 +149,7 @@ type DocsMode = "all" | "active" | "ticket" | "problems";
 const MODE_CHIP: Record<DocsMode, string> = { all: "All", active: "Active work", ticket: "This ticket", problems: "With issues" };
 const MODE_SAID: Record<DocsMode, string> = {
 	all: "every document",
-	active: "active and waiting work (archived tickets are left out)",
+	active: "active and waiting work (tickets, specs, plans, open questions, and docs with an active or waiting status)",
 	ticket: "the active ticket with its linked specs, plans, decisions, questions, schemas and registries",
 	problems: "documents with broken links, missing files, stale catalogs, audit issues, citation drift or governance warnings",
 };
@@ -298,6 +299,10 @@ const TRASH = "Move to trash…";
 
 /** Moves a spec or decision into a local `archive/` subfolder after ADR 0009 confirmation, following links. */
 async function archiveSpecOrDecision(file: DocFile): Promise<void> {
+	if (isPrimaryReadOnly() || isPathReadOnly(file.path)) {
+		notify("Cannot archive a document inside a read-only workspace folder.", "error");
+		return;
+	}
 	const root = state.workspace?.root;
 	if (!root) return;
 	const archiveDir = joinPath(dirName(file.path), "archive");
@@ -357,6 +362,10 @@ async function archiveSpecOrDecision(file: DocFile): Promise<void> {
 
 /** Batch-archives all non-archived tickets whose status is done into `<tickets>/archive/` after ADR 0009 confirmation. */
 async function archiveAllDoneTickets(): Promise<void> {
+	if (isPrimaryReadOnly()) {
+		notify("Cannot archive tickets inside a read-only workspace folder.", "error");
+		return;
+	}
 	const root = state.workspace?.root;
 	const project = state.project;
 	if (!root || !project) return;
@@ -433,7 +442,7 @@ async function archiveAllDoneTickets(): Promise<void> {
 			continue;
 		}
 		archived++;
-		if (file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
+		if (state.workspace?.root === root && file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
 			await saveSetting({ activeTicket: null }, "workspace").catch(() => {});
 		}
 		try {
@@ -443,6 +452,7 @@ async function archiveAllDoneTickets(): Promise<void> {
 			notify(`Archived ${file.ticket || baseName(fromPrimary)}, but could not update links: ${e?.message ?? e}`, "error");
 		}
 	}
+	if (state.workspace?.root !== root) return;
 	if (archived) {
 		setState((s) => {
 			s.treeVersion += 1;
@@ -462,6 +472,7 @@ async function archiveAllDoneTickets(): Promise<void> {
  * menu key or Shift+F10 (ADR 0010).
  */
 async function rowMenu(file: DocFile, at: Point) {
+	const startRoot = state.workspace?.root;
 	const catalog = isCatalog(file);
 	const manifest = file.group === "registries" && /(^|[\\/])files\.csv$/i.test(file.name);
 	// A state is a Markdown document's front matter: a query or a table kept in the knowledge base has none.
@@ -534,6 +545,11 @@ async function rowMenu(file: DocFile, at: Point) {
 		: [];
 
 	const ro = isPrimaryReadOnly();
+	const caps = docsExportCapabilities({
+		inApp,
+		primaryReadOnly: ro,
+		workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+	});
 	const workflowSection: RowMenuEntry[] = ro
 		? [
 				...(isTicket && file.ticketFolder ? [{ label: "Ticket folder", children: [SHOW_TICKET_FOLDER] }] : []),
@@ -555,27 +571,32 @@ async function rowMenu(file: DocFile, at: Point) {
 				...(isSchemaItem ? [FIND_IN_CODE] : []),
 			];
 
+	const ticketPacketEntries: RowMenuEntry[] = [
+		...(caps.canExportTextOrHtml ? [EXPORT_PACKET_HTML] : []),
+		...(caps.canExportDocx ? [EXPORT_PACKET_DOCX] : []),
+		...(caps.canExportTextOrHtml ? [EXPORT_PACKET_MD] : []),
+	];
+	const ticketManifestEntries: RowMenuEntry[] = [
+		...(caps.canExportTextOrHtml ? [EXPORT_MANIFEST_MD, EXPORT_MANIFEST_CSV] : []),
+		...(caps.canExportDocx ? [EXPORT_MANIFEST_DOCX] : []),
+	];
+	const ticketAuditEntries: RowMenuEntry[] = [
+		...(caps.canExportTextOrHtml ? [EXPORT_TICKET_RTM] : []),
+		...(!ro ? [GEN_TEST_PROTOCOL] : []),
+	];
 	const exportChildren: RowMenuEntry[] = markdown
 		? [
 				EXPORT_HTML_COPY,
 				EXPORT_JIRA_COPY,
 				"separator",
 				EXPORT_PRINT,
-				EXPORT_HTML_FILE,
-				EXPORT_DOCX_FILE,
+				...(caps.canExportTextOrHtml ? [EXPORT_HTML_FILE] : []),
+				...(caps.canExportDocx ? [EXPORT_DOCX_FILE] : []),
 				...(isTicket && file.ticket
 					? ([
-							"separator",
-							EXPORT_PACKET_HTML,
-							EXPORT_PACKET_DOCX,
-							EXPORT_PACKET_MD,
-							"separator",
-							EXPORT_MANIFEST_MD,
-							EXPORT_MANIFEST_CSV,
-							EXPORT_MANIFEST_DOCX,
-							"separator",
-							EXPORT_TICKET_RTM,
-							...(!ro ? [GEN_TEST_PROTOCOL] : []),
+							...(ticketPacketEntries.length ? (["separator", ...ticketPacketEntries] as RowMenuEntry[]) : []),
+							...(ticketManifestEntries.length ? (["separator", ...ticketManifestEntries] as RowMenuEntry[]) : []),
+							...(ticketAuditEntries.length ? (["separator", ...ticketAuditEntries] as RowMenuEntry[]) : []),
 						] as RowMenuEntry[])
 					: []),
 			]
@@ -603,7 +624,7 @@ async function rowMenu(file: DocFile, at: Point) {
 		? [
 				OPEN,
 				SIDE,
-				...(isTicket && file.ticket ? [SET_ACTIVE_TICKET] : []),
+				...(isTicket && file.ticket && caps.canSetActiveTicket ? [SET_ACTIVE_TICKET] : []),
 				...(workflowSection.length ? (["separator", ...workflowSection] as RowMenuEntry[]) : []),
 				...(exportSection.length ? (["separator", ...exportSection] as RowMenuEntry[]) : []),
 				"separator",
@@ -614,7 +635,7 @@ async function rowMenu(file: DocFile, at: Point) {
 			]
 		: [CREATE];
 	const picked = await chooseFromMenu(`Actions for ${file.ticket ?? file.title ?? file.name}`, items, at);
-	if (!picked) return;
+	if (!picked || state.workspace?.root !== startRoot) return;
 	if (picked === OPEN) await openFile(file.path, { keep: true });
 	else if (picked === SIDE) await openToSide(file.path);
 	else if (picked === CREATE) await setUpProject();
@@ -914,7 +935,7 @@ async function headMenu(section: DocSection, title: string, at: Point) {
 		? [SHOW_FOLDER]
 		: sectionMenuEntries(section, { archiveAllDone: hasDoneTickets ? ARCHIVE_ALL_DONE : undefined });
 	const picked = await chooseFromMenu(`Actions for ${title}, in ${folderSaid(folder)}`, entries, at);
-	if (!picked) return;
+	if (!picked || state.workspace?.root !== root) return;
 	if (picked === ARCHIVE_ALL_DONE) return void archiveAllDoneTickets();
 	const kind = kindOf(section) ?? KNOWLEDGE.find((known) => picked === newOfKind(known));
 	// From the schema's own heading, the kind is the one whose entry was picked; from a kind's heading, that kind.
@@ -1236,9 +1257,13 @@ export function Docs() {
 	const catalogIssues = createMemo(() => allDocChecks().filter((c) => c.fix?.kind === "catalogs"));
 	const issuesByPath = createMemo(() => aggregateDocIssues(docs(), allDocChecks(), docAuditData(), canonical));
 	const askAgentToReconcile = () => {
+		const startRoot = state.workspace?.root;
 		void staleCatalogSummaryAsync().then(({ prompt }) => {
-			if (!prompt) return;
-			void import("../agent/Agent").then((m) => m.openAgentWithDraft(prompt, { cleanContext: true }));
+			if (!prompt || state.workspace?.root !== startRoot) return;
+			void import("../agent/Agent").then((m) => {
+				if (state.workspace?.root !== startRoot) return;
+				m.openAgentWithDraft(prompt, { cleanContext: true });
+			});
 		});
 	};
 	/** Narrows every list in the panel to the documents the words typed are in. */
@@ -1359,6 +1384,7 @@ export function Docs() {
 			.join(", ") + (list.length > 4 ? ` and ${list.length - 4} more` : "");
 
 	const bulkSetStatus = async () => {
+		if (isPrimaryReadOnly()) return notify("Cannot modify documents inside a read-only workspace folder.", "error");
 		const targets = selectedDocs();
 		if (!targets.length) return;
 		const startRoot = state.workspace?.root;
@@ -1384,6 +1410,7 @@ export function Docs() {
 		let changed = 0;
 		let failed = 0;
 		for (const doc of targets) {
+			if (state.workspace?.root !== startRoot) break;
 			try {
 				// The status is set whether or not the day it was answered can be: an `answered:` the document writes
 				// over several lines is left as it is, and said.
@@ -1414,6 +1441,7 @@ export function Docs() {
 				notify(`Could not update ${baseName(doc.path)}: ${e?.message ?? e}`, "error");
 			}
 		}
+		if (state.workspace?.root !== startRoot) return;
 		if (targets.length > 1) {
 			if (changed) {
 				setState((s) => {
@@ -1432,6 +1460,7 @@ export function Docs() {
 	};
 
 	const bulkAddTag = async () => {
+		if (isPrimaryReadOnly()) return notify("Cannot modify documents inside a read-only workspace folder.", "error");
 		const targets = selectedDocs();
 		if (!targets.length) return;
 		const startRoot = state.workspace?.root;
@@ -1476,6 +1505,7 @@ export function Docs() {
 		let changed = 0;
 		let failed = 0;
 		for (const doc of targets) {
+			if (state.workspace?.root !== startRoot) break;
 			try {
 				if (await editDocFrontMatter(doc.path, "tags", (text) => addToFrontMatterList(text, "tags", tag))) changed++;
 			} catch (e: any) {
@@ -1483,6 +1513,7 @@ export function Docs() {
 				notify(`Could not update ${baseName(doc.path)}: ${e?.message ?? e}`, "error");
 			}
 		}
+		if (state.workspace?.root !== startRoot) return;
 		if (changed) {
 			setState((s) => {
 				s.treeVersion += 1;
@@ -1497,6 +1528,7 @@ export function Docs() {
 	};
 
 	const bulkSetRelease = async () => {
+		if (isPrimaryReadOnly()) return notify("Cannot modify documents inside a read-only workspace folder.", "error");
 		const targets = selectedDocs();
 		if (!targets.length) return;
 		const startRoot = state.workspace?.root;
@@ -1538,6 +1570,7 @@ export function Docs() {
 		let changed = 0;
 		let failed = 0;
 		for (const doc of targets) {
+			if (state.workspace?.root !== startRoot) break;
 			try {
 				if (await editDocFrontMatter(doc.path, "release", (text) => withFrontMatter(text, "release", val))) changed++;
 			} catch (e: any) {
@@ -1545,6 +1578,7 @@ export function Docs() {
 				notify(`Could not update ${baseName(doc.path)}: ${e?.message ?? e}`, "error");
 			}
 		}
+		if (state.workspace?.root !== startRoot) return;
 		if (changed) {
 			setState((s) => {
 				s.treeVersion += 1;
@@ -1559,6 +1593,7 @@ export function Docs() {
 	};
 
 	const bulkGovernance = async () => {
+		if (isPrimaryReadOnly()) return notify("Cannot modify documents inside a read-only workspace folder.", "error");
 		const targets = selectedDocs();
 		if (!targets.length) return;
 		const startRoot = state.workspace?.root;
@@ -1609,6 +1644,7 @@ export function Docs() {
 		let changed = 0;
 		let failed = 0;
 		for (const doc of targets) {
+			if (state.workspace?.root !== startRoot) break;
 			try {
 				if (await editDocFrontMatter(doc.path, field, (text) => withFrontMatter(text, field, value))) changed++;
 			} catch (e: any) {
@@ -1616,6 +1652,7 @@ export function Docs() {
 				notify(`Could not update ${baseName(doc.path)}: ${e?.message ?? e}`, "error");
 			}
 		}
+		if (state.workspace?.root !== startRoot) return;
 		if (changed) {
 			setState((s) => {
 				s.treeVersion += 1;
@@ -1630,6 +1667,7 @@ export function Docs() {
 	};
 
 	const bulkBundleOrRtm = async () => {
+		const startRoot = state.workspace?.root;
 		const tickets = selectedDocs().filter((d) => d.group === "tickets" && !isCatalog(d) && d.ticket);
 		if (!tickets.length) {
 			notify("Select at least one ticket to export a Release Bundle or RTM.");
@@ -1654,11 +1692,13 @@ export function Docs() {
 				},
 			],
 		});
+		if (!picked || state.workspace?.root !== startRoot) return;
 		if (picked === "bundle") await exportReleaseBundle(undefined, { tickets });
 		else if (picked === "rtm") await exportRtm(undefined, { tickets });
 	};
 
 	const bulkArchive = async () => {
+		if (isPrimaryReadOnly()) return notify("Cannot archive documents inside a read-only workspace folder.", "error");
 		const root = state.workspace?.root;
 		const project = state.project;
 		if (!root || !project) return;
@@ -1742,7 +1782,7 @@ export function Docs() {
 			}
 			archived++;
 			archivedOriginals.add(file.path);
-			if (file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
+			if (state.workspace?.root === root && file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
 				await saveSetting({ activeTicket: null }, "workspace").catch(() => {});
 			}
 			try {
@@ -1784,6 +1824,7 @@ export function Docs() {
 			}
 		}
 
+		if (state.workspace?.root !== root) return;
 		if (archivedOriginals.size) {
 			setSelectedPaths((prev) => {
 				const next = new Set(prev);
@@ -1837,9 +1878,7 @@ export function Docs() {
 			} else if (mode() === "ticket") {
 				if (isCatalog(d) || !tPaths?.has(canonical(d.path))) return false;
 			} else if (mode() === "active") {
-				if (isCatalog(d) || isArchivedTicket(d) || isArchivedTicketPath(d)) return false;
-				const t = toneOf(d.status);
-				if (t !== "active" && t !== "waiting") return false;
+				if (!isActiveWorkDoc(d)) return false;
 			} else if (isCatalog(d)) {
 				return false;
 			}
@@ -1920,6 +1959,7 @@ export function Docs() {
 			).length,
 	);
 	const openBulkMenu = async (at: Point) => {
+		const startRoot = state.workspace?.root;
 		const n = selectedDocs().length;
 		if (!n) return;
 		const STATUS = `Set status (${n} selected)…`;
@@ -1930,9 +1970,14 @@ export function Docs() {
 		const ARCHIVE = `Archive (${selectedArchivableCount()} selected)…`;
 		const CLEAR = "Clear selection";
 		const ro = isPrimaryReadOnly();
+		const caps = docsExportCapabilities({
+			inApp,
+			primaryReadOnly: ro,
+			workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+		});
 		const entries: RowMenuEntry[] = ro
 			? [
-					...(selectedTicketCount() > 0 ? [BUNDLE, "separator" as const] : []),
+					...(selectedTicketCount() > 0 && caps.canExportTextOrHtml ? [BUNDLE, "separator" as const] : []),
 					CLEAR,
 				]
 			: [
@@ -1946,6 +1991,7 @@ export function Docs() {
 					CLEAR,
 				];
 		const picked = await chooseFromMenu(`${n} selected documents`, entries, at);
+		if (!picked || state.workspace?.root !== startRoot) return;
 		if (picked === STATUS) await bulkSetStatus();
 		else if (picked === TAG) await bulkAddTag();
 		else if (picked === RELEASE) await bulkSetRelease();
@@ -2010,6 +2056,32 @@ export function Docs() {
 						{ label: "Onboard existing workspace…", run: () => void onboardBrownfieldWorkspace() },
 					]}>
 						<Icon name="add" />
+					</Menu>
+				</Show>
+				<Show when={isPrimaryReadOnly()}>
+					<Menu
+						floating
+						label="Release readiness and read-only exports"
+						title="Release Readiness and read-only exports"
+						items={() => {
+							const caps = docsExportCapabilities({
+								inApp,
+								primaryReadOnly: true,
+								workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+							});
+							return [
+								{ label: "Release Readiness…", run: () => void openReleaseReadiness() },
+								...(caps.canExportTextOrHtml
+									? [
+											"separator" as const,
+											{ label: "Export Release Bundle…", run: () => void exportReleaseBundle() },
+											{ label: "Export Traceability Matrix (RTM)…", run: () => void exportRtm() },
+										]
+									: []),
+							];
+						}}
+					>
+						<Icon name="ellipsis" />
 					</Menu>
 				</Show>
 				<Menu
@@ -2108,7 +2180,7 @@ export function Docs() {
 				</div>
 			</Show>
 			<Show when={truncated().length > 0}>
-				<div class="docs-stale-bar docs-truncated-bar" role="status">
+				<div class="docs-stale-bar docs-truncation-bar" role="status">
 					<span
 						class="docs-stale-text"
 						title={truncated()
@@ -2233,9 +2305,11 @@ export function Docs() {
 								Governance…
 							</button>
 						</Show>
-						<button type="button" class="docs-stale-btn" disabled={!selectedTicketCount()} onClick={() => void bulkBundleOrRtm()}>
-							Bundle / RTM…
-						</button>
+						<Show when={!isPrimaryReadOnly() || !inApp}>
+							<button type="button" class="docs-stale-btn" disabled={!selectedTicketCount()} onClick={() => void bulkBundleOrRtm()}>
+								Bundle / RTM…
+							</button>
+						</Show>
 						<Show when={!isPrimaryReadOnly()}>
 							<button type="button" class="docs-stale-btn" disabled={!selectedArchivableCount()} onClick={() => void bulkArchive()}>
 								Archive…
@@ -2298,13 +2372,14 @@ export function Docs() {
 									}}
 									onMenu={(at) => {
 										const tag = bucket().tag;
+										const startRoot = state.workspace?.root;
 										void (async () => {
 											const FILTER = activeTag()?.toLowerCase() === tag.toLowerCase() ? "Clear tag filter" : `Filter Docs by #${tag}`;
 											const SEARCH = `Search workspace for #${tag} (YAML + prose)`;
 											const RENAME_TAG = `Rename #${tag} across workspace…`;
 											const tagItems: RowMenuEntry[] = isPrimaryReadOnly() ? [FILTER, SEARCH] : [FILTER, SEARCH, "separator", RENAME_TAG];
 											const picked = await chooseFromMenu(`Tag #${tag}`, tagItems, at);
-											if (!picked) return;
+											if (!picked || state.workspace?.root !== startRoot) return;
 											if (picked === FILTER) setActiveTag((cur) => (cur?.toLowerCase() === tag.toLowerCase() ? null : tag));
 											else if (picked === SEARCH) {
 												searchFor(tagSearchPattern(tag), { regex: true, include: "", exclude: "" });

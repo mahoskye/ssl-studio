@@ -25,6 +25,7 @@ import {
 } from "../../shared/contextMenu";
 import { Icon } from "../Icon";
 import { isModifierKey } from "../keys";
+import { state } from "../state";
 import { isMoveKey, moveIndex, typeAhead } from "./rowMoves";
 import type { Point } from "./Rows";
 
@@ -213,6 +214,16 @@ const hasCheckedEntry = (entries: readonly ResolvedMenuEntry[]) =>
 
 export function RowMenu() {
 	onCleanup(() => finish(null));
+	let lastWsRoot: string | undefined;
+	let seenWsRoot = false;
+	createEffect(
+		() => state.workspace?.root,
+		(wsRoot) => {
+			if (seenWsRoot && wsRoot !== lastWsRoot && currentOpen) finish(null, false);
+			lastWsRoot = wsRoot;
+			seenWsRoot = true;
+		},
+	);
 	return (
 		<Show when={open()} keyed>
 			{(menu) => {

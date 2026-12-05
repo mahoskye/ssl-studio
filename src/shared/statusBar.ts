@@ -1,7 +1,7 @@
 // Pure status-bar logic: compact service indicators (LSP, Agent), view-aware
 // editor surface resolution (hiding text/JSON metadata in visual modes),
 // non-default encoding/EOL checks, and warning-only SSL size alerts.
-import { parseCsv } from "./csv";
+import { csvDelimiterForPath, parseCsv } from "./csv";
 import { encodingName } from "./fileKind";
 import { level, type SizeReport } from "./houseStyle";
 import type { AgentStatus, LspState, Settings, ToolStatus } from "./protocol";
@@ -336,9 +336,9 @@ export function planStepSummary(text: string): string | null {
 	}
 }
 
-/** Summarizes CSV/TSV grid dimensions (`12 rows × 5 cols`) for Table mode. */
-export function tableGridSummary(text: string): string | null {
-	const table = parseCsv(text);
+/** Summarizes CSV/TSV/TAB grid dimensions (`12 rows × 5 cols`) for Table mode. */
+export function tableGridSummary(text: string, path?: string): string | null {
+	const table = parseCsv(text, path ? { prefer: csvDelimiterForPath(path) } : undefined);
 	const cols = table.header.length;
 	if (!cols) return null;
 	const rows = table.rows.length;

@@ -23,7 +23,8 @@ import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onC
 import { level } from "../../shared/houseStyle";
 import { backend } from "../backend";
 import { regionColor } from "../editor/regions";
-import { canonical, documents, isInsideWorkspace, notify, openFile, openToSide, restartLsp, setState, state } from "../state";
+import { canonical, documents, isInsideWorkspace, isPrimaryReadOnly, notify, openFile, openToSide, primaryFolder, readOnlyFolderForPath, relativeInWorkspace, restartLsp, setState, state, workspaceFolders, workspaceKey } from "../state";
+import { relativeInWorkspace as relativeInWs } from "../../shared/workspaceFile";
 import { canvasMeasure, clearLabels, clearOf, fitShare, fitView, legibleScale, mapArea, nodeClicks, outOfSight, nearest, recall, remember, reveal, smoothEdgePath, smoothEdgePoint, wheelZoom, zoomAt, type Click, type Point } from "./canvas";
 import { loadGraph } from "./load";
 import { Minimap, type MapBox } from "./Minimap";
@@ -32,9 +33,9 @@ import { Menu, type MenuItem } from "../Menu";
 import { savePicture } from "./picture";
 import { registerGraphBridge } from "./graphBridge";
 import { lspAnswering, session } from "../lsp/session";
-import { aroundFocus, callList, choices, computeImpactAnalysis, formatImpactMarkdown, sameStep, dirId, graphIdle, keptFolds, withoutUnresolved, fold, gather, isFolderEnd, FOLD_ABOVE, foldId, isDir, isFold, RELATION_WORDS, scriptOf, ticketSubgraphFilter, topLabel, UNRESOLVED, visible, type Direction, type DrawnEdge, type Filter, type FocusLink, type Graph, type ImpactDocSummary, type ImpactNode, type ImpactReport, type ListedProc, relationOf, type Relation } from "./model";
+import { aroundFocus, buildImpactPickTargets, callList, choices, computeImpactAnalysis, formatImpactMarkdown, isTestScriptInWorkspace, resolveImpactSeedMode, sameStep, dirId, graphIdle, keptFolds, resolveWorkspaceDisplayPath, withoutUnresolved, fold, gather, isFolderEnd, FOLD_ABOVE, foldId, isDir, isFold, RELATION_WORDS, scriptOf, ticketSubgraphFilter, topLabel, UNRESOLVED, visible, type Direction, type DrawnEdge, type Filter, type FocusLink, type Graph, type ImpactDocSummary, type ImpactNode, type ImpactPickTarget, type ImpactReport, type ListedProc, relationOf, type Relation } from "./model";
 import { asksFirst, chosenKey, layoutGate, openedFoldedNote, openingFolds, openingSize, pictureSize, shownWords, sizeOf, unfoldQuestion, type Chosen, type PictureSize } from "./unfold";
-import { baseName, dirName, joinPath, relativeTo } from "../../shared/paths";
+import { baseName, dirName } from "../../shared/paths";
 import { submenuOrInline, type RowMenuEntry } from "../../shared/contextMenu";
 
 type Box = {
@@ -191,7 +192,7 @@ export function GraphView() {
 	const [mode, setMode] = createSignal<Mode>(recall(MODE_KEY) === "list" ? "list" : "graph");
 	/** The node the keyboard is on: the one Tab lands on, and the arrow keys move from. */
 	const [current, setCurrent] = createSignal<string | null>(null);
-	const rel = (path: string) => relativeTo(state.workspace?.root, path);
+	const rel = (path: string) => (path === UNRESOLVED ? UNRESOLVED : relativeInWorkspace(path));
 	const nodeEls = new Map<string, SVGGElement>();
 	let svg: SVGSVGElement | undefined;
 	let fittedFor = "";
@@ -403,8 +404,7 @@ export function GraphView() {
 			setGraphFocusRequest(null);
 			untrack(() => {
 				const targetCanon = canonical(req.scriptPath);
-				const root = state.workspace?.root;
-				const reqRel = root ? relativeTo(root, req.scriptPath).replace(/\\/g, "/").toLowerCase() : req.scriptPath.replace(/\\/g, "/").toLowerCase();
+				const reqRel = relativeInWorkspace(req.scriptPath).replace(/\\/g, "/").toLowerCase();
 				const matchedScript = g.scripts.find((s) => {
 					if (s.path === UNRESOLVED) return false;
 					if (canonical(s.path) === targetCanon) return true;
@@ -428,7 +428,7 @@ export function GraphView() {
 		},
 	);
 
-	const workspaceRoot = createMemo(() => state.workspace?.root);
+	const workspaceRoot = createMemo(() => workspaceKey() || state.workspace?.root);
 	createEffect(
 		() => workspaceRoot(),
 		() => {
@@ -575,10 +575,10 @@ export function GraphView() {
 
 		// Also include any workspace test scripts in the call graph that directly call a seed script.
 		const testFolder = (state.project?.tests || "tests").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
+		const openFolders = workspaceFolders();
 		for (const caller of base.upstream) {
-			const relPath = rel(caller.path).replace(/\\/g, "/");
-			if (testFolder && relPath.toLowerCase().startsWith(`${testFolder}/`)) {
-				testScriptSet.add(relPath);
+			if (testFolder && isTestScriptInWorkspace(caller.path, openFolders, testFolder)) {
+				testScriptSet.add(rel(caller.path).replace(/\\/g, "/"));
 			}
 		}
 
@@ -631,22 +631,44 @@ export function GraphView() {
 			notify("Build the call graph first.");
 			return;
 		}
-		let key = explicitKey?.trim() || ticketHighlightKey()?.trim() || state.settings.activeTicket?.trim() || "";
+		const seed = resolveImpactSeedMode(explicitKey?.trim() || ticketHighlightKey()?.trim() || state.settings.activeTicket?.trim() || "", filter());
+		if (seed.kind === "focus") {
+			runImpactAnalysis([seed.id], focusName() || seed.id);
+			return;
+		}
+		let key = seed.kind === "ticket" ? seed.key : "";
 		if (!key) {
-			const hasTickets = docs().some((d) => d.exists && d.group === "tickets" && d.ticket);
-			if (hasTickets) {
-				const picked = await pickTicketQuickPick("Run Impact / Blast-Radius Analysis for ticket");
-				if (!picked?.ticket) return;
-				key = picked.ticket;
-			} else if (filter().focus) {
-				const focusId = filter().focus!;
-				runImpactAnalysis([focusId], focusName() || focusId);
+			const ticketDocs = docs().filter((d) => d.exists && d.group === "tickets" && d.ticket);
+			const targets = buildImpactPickTargets(g, ticketDocs, rel);
+			if (!targets.length) {
+				notify("No scripts, procedures, or tickets are available in the call graph to analyze yet.");
 				return;
 			}
-		}
-		if (!key) {
-			notify("No active ticket or focused procedure to analyze.");
-			return;
+			const startWs = workspaceKey() || state.workspace?.root || "";
+			const options: QuickPickOption<ImpactPickTarget>[] = targets.map((t) => ({
+				value: t,
+				label: t.label,
+				description: t.description,
+				detail: t.detail,
+				icon: t.kind === "ticket" ? "tag" : t.kind === "script" ? "file-code" : "symbol-method",
+				badge: t.kind === "ticket" && t.badge ? { text: t.badge, tone: toneOf(t.badge) } : undefined,
+			}));
+			const picked = await quickPick<ImpactPickTarget>({
+				title: "Run Impact / Blast-Radius Analysis",
+				placeholder: "Pick a ticket, script, or procedure to analyze…",
+				items: options,
+				empty: "No matching tickets, scripts, or procedures.",
+			});
+			if (!picked || (workspaceKey() || state.workspace?.root || "") !== startWs) return;
+			if (picked.kind === "script") {
+				runImpactAnalysis([`${picked.path}#`], rel(picked.path));
+				return;
+			}
+			if (picked.kind === "proc") {
+				runImpactAnalysis([picked.id], `${picked.name} (${baseName(picked.path)})`);
+				return;
+			}
+			key = picked.key;
 		}
 		const refs = scriptsForTicket(docs(), key, { includeDescendants: true });
 		const root = state.workspace?.root;
@@ -686,6 +708,12 @@ export function GraphView() {
 	const appendImpactToTicket = async () => {
 		const report = impactReport();
 		if (!report) return;
+		if (isPrimaryReadOnly()) {
+			const folder = readOnlyFolderForPath(state.workspace?.root) ?? primaryFolder();
+			notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to update tickets.`);
+			return;
+		}
+		const startWs = currentFoldKey();
 		let key = impactSeeds()?.ticketKey?.trim() || state.settings.activeTicket?.trim() || ticketHighlightKey()?.trim() || "";
 		if (!key) {
 			const hasTickets = docs().some((d) => d.exists && d.group === "tickets" && d.ticket);
@@ -694,11 +722,12 @@ export function GraphView() {
 				return;
 			}
 			const picked = await pickTicketQuickPick("Append Impact Analysis to ticket");
-			if (!picked?.ticket) return;
+			if (!picked?.ticket || currentFoldKey() !== startWs) return;
 			key = picked.ticket;
 		}
-		if (!key) return;
+		if (!key || currentFoldKey() !== startWs) return;
 		const { appendNoteToTicket } = await import("../projectDocs");
+		if (currentFoldKey() !== startWs) return;
 		await appendNoteToTicket(key, formatImpactMarkdown(report));
 	};
 
@@ -731,7 +760,12 @@ export function GraphView() {
 		setTicketHighlightCount(0);
 	});
 
-	const refresh = async (startRoot = state.workspace?.root ?? "") => {
+	const currentFoldKey = () => workspaceKey() || state.workspace?.root || "";
+	const currentFoldersSig = () => workspaceFolders().map((f) => `${f.name}:${canonical(f.path)}`).join("\u0000");
+
+	const refresh = async (startPrimaryRoot = state.workspace?.root ?? "") => {
+		const startRoot = workspaceKey() || startPrimaryRoot;
+		const startFolders = currentFoldersSig();
 		const run = ++refreshSeq;
 		refreshAbort?.abort();
 		const controller = new AbortController();
@@ -747,7 +781,7 @@ export function GraphView() {
 				},
 				controller.signal,
 			);
-			if (run !== refreshSeq || controller.signal.aborted || (state.workspace?.root ?? "") !== startRoot) return;
+			if (run !== refreshSeq || controller.signal.aborted || currentFoldKey() !== startRoot || currentFoldersSig() !== startFolders) return;
 			// The first picture of a large workspace is of its scripts: every one folded.
 			if (foldedFor !== startRoot) {
 				// What was folded here last time, if anything was kept; otherwise the opening picture: of a large
@@ -765,7 +799,7 @@ export function GraphView() {
 			foldedFor = startRoot;
 			setGraph(read);
 		} catch (e: any) {
-			if (run !== refreshSeq || controller.signal.aborted || (state.workspace?.root ?? "") !== startRoot) return;
+			if (run !== refreshSeq || controller.signal.aborted || currentFoldKey() !== startRoot || currentFoldersSig() !== startFolders) return;
 			setFailed(`Could not read the calls from the language server: ${e?.message ?? e}`);
 		} finally {
 			if (refreshAbort === controller) refreshAbort = null;
@@ -787,6 +821,20 @@ export function GraphView() {
 				setProgress("");
 			}
 		},
+	);
+	// In multi-root workspaces (ADR 0056), adding, removing, or renaming a folder or swapping .ssl-workspace
+	// collections must re-read the call graph and re-run openingFolds so large added libraries stay safely folded.
+	const workspaceFoldersMemo = createMemo(() => `${currentFoldKey()}\u0000${currentFoldersSig()}`);
+	createEffect(
+		() => workspaceFoldersMemo(),
+		() => {
+			const primary = untrack(() => state.workspace?.root ?? "");
+			const lsp = untrack(() => state.lsp.state);
+			foldedFor = "";
+			fittedFor = "";
+			if (primary && lsp === "running") void refresh(primary);
+		},
+		{ defer: true },
 	);
 
 	/** Whether the targets the server could not resolve are drawn: a choice the view remembers. */
@@ -898,6 +946,8 @@ export function GraphView() {
 			// What is laid out is not asked about again, and nothing smaller is: calls read anew can make the picture
 			// of one choice larger than any that was said yes to, and folding a script of it would then be asked about.
 			agreedNodes = Math.max(agreedNodes, large.nodes);
+			root = untrack(() => workspaceKey() || root);
+			const wsFolders = untrack(() => workspaceFolders());
 			const from = [g, gathering, govMap, layoutKey, canFold, root, byteLimit, choice, large.nodes, keep.edges.length] as const;
 			// After a no, what was chosen before is chosen again. Its picture is still on screen when nothing else has
 			// changed, and is left there, where it was moved to: laid out again, it would stop the window for as long
@@ -912,7 +962,7 @@ export function GraphView() {
 			const run = ++layoutRun;
 			// The folds this picture is drawn with, to keep with the workspace once it has been laid out.
 			const drewFolds = untrack(() => JSON.stringify({ scripts: [...folded()], folders: [...foldedDirs()] }));
-			const relFrom = (path: string) => relativeTo(root, path);
+			const relFrom = (path: string) => (path === UNRESOLVED ? UNRESOLVED : relativeInWs(wsFolders, path));
 			const folderFrom = (path: string) => (path === UNRESOLVED ? "" : dirName(relFrom(path)));
 			const sized = (label: string, bold = false, extra = 56) => ({
 				"elk.nodeSize.constraints": "MINIMUM_SIZE",
@@ -1548,8 +1598,9 @@ export function GraphView() {
 					void (async () => {
 						const hasTickets = docs().some((d) => d.exists && d.group === "tickets" && d.ticket);
 						if (!hasTickets) return notify("No tickets found in docs/tickets/ yet.");
+						const startWs = currentFoldKey();
 						const ticket = await pickTicketQuickPick("Focus Call Graph on scripts governed by ticket");
-						if (!ticket?.ticket) return;
+						if (!ticket?.ticket || currentFoldKey() !== startWs) return;
 						const refs = scriptsForTicket(docs(), ticket.ticket, { includeDescendants: true });
 						const root = state.workspace?.root;
 						const g = graph();
@@ -1575,7 +1626,7 @@ export function GraphView() {
 								placeholder: "Filter scripts…",
 								items: scriptItems,
 							});
-							if (!pickedScript) return;
+							if (!pickedScript || currentFoldKey() !== startWs) return;
 							chosen = pickedScript;
 						}
 						focus(`${chosen.path}#`);
@@ -2002,10 +2053,7 @@ export function GraphView() {
 								setImpactOpen(false);
 								return;
 							}
-							const key = ticketHighlightKey()?.trim() || state.settings.activeTicket?.trim() || "";
-							if (key) void runTicketImpactAnalysis(key);
-							else if (filter().focus) runImpactAnalysis([filter().focus!], focusName() || filter().focus!);
-							else void runTicketImpactAnalysis();
+							void runTicketImpactAnalysis();
 						}}
 					>
 						<Icon name="flame" />
@@ -2038,6 +2086,7 @@ export function GraphView() {
 					<Icon name="ellipsis" />
 				</Menu>
 			</div>
+			<div class="graph-body" style={{ position: "relative", flex: "1", "min-height": "0", display: "flex", "flex-direction": "column" }}>
 			<Show when={idle()}>
 				{(why) => (
 					<div class="graph-idle" role="status">
@@ -2239,7 +2288,7 @@ export function GraphView() {
 																<text
 																	x={px() + 5.5}
 																	y={py() + 11.5}
-																	style={{ font: "normal 10px/1 codicon", fill: "var(--accent)", "pointer-events": "none" }}
+																	style={{ font: "normal 10px/1 codicon", fill: "var(--strong-fg)", "pointer-events": "none" }}
 																>
 																	{ICON.file}
 																</text>
@@ -2247,7 +2296,7 @@ export function GraphView() {
 																	x={px() + pillW() - 5.5}
 																	y={py() + 11.5}
 																	text-anchor="end"
-																	style={{ font: "600 10px var(--ui-font)", fill: "var(--accent)", "pointer-events": "none" }}
+																	style={{ font: "600 10px var(--ui-font)", fill: "var(--strong-fg)", "pointer-events": "none" }}
 																>
 																	{count()}
 																</text>
@@ -2370,7 +2419,7 @@ export function GraphView() {
 																	<text
 																		x={px() + 5.5}
 																		y={py() + 11.5}
-																		style={{ font: "normal 10px/1 codicon", fill: "var(--accent)", "pointer-events": "none" }}
+																		style={{ font: "normal 10px/1 codicon", fill: "var(--strong-fg)", "pointer-events": "none" }}
 																	>
 																		{ICON.file}
 																	</text>
@@ -2378,7 +2427,7 @@ export function GraphView() {
 																		x={px() + pillW() - 5.5}
 																		y={py() + 11.5}
 																		text-anchor="end"
-																		style={{ font: "600 10px var(--ui-font)", fill: "var(--accent)", "pointer-events": "none" }}
+																		style={{ font: "600 10px var(--ui-font)", fill: "var(--strong-fg)", "pointer-events": "none" }}
 																	>
 																		{count()}
 																	</text>
@@ -2738,7 +2787,7 @@ export function GraphView() {
 							}}
 							style={{
 								position: "absolute",
-								top: "46px",
+								top: "8px",
 								right: "12px",
 								bottom: "12px",
 								width: "min(400px, calc(100% - 24px))",
@@ -2756,62 +2805,68 @@ export function GraphView() {
 							<div
 								style={{
 									display: "flex",
+									"flex-wrap": "wrap",
 									"align-items": "center",
 									gap: "8px",
+									"row-gap": "6px",
 									padding: "10px 12px",
 									"border-bottom": "1px solid var(--border)",
 									background: "var(--panel-bg)",
 								}}
 							>
-								<Icon name="flame" />
-								<div style={{ "min-width": "0", flex: "1" }}>
-									<div style={{ "font-weight": "600", "font-size": "var(--text-md)", color: "var(--strong-fg)" }}>
-										Impact Analysis
-									</div>
-									<div
-										class="hint"
-										style={{
-											"font-size": "var(--text-xs)",
-											overflow: "hidden",
-											"text-overflow": "ellipsis",
-											"white-space": "nowrap",
-										}}
-										title={report().targetLabel}
-									>
-										{report().targetLabel || plural(report().seedScripts.length, "script")}
+								<div style={{ display: "flex", "align-items": "center", gap: "8px", flex: "1 1 130px", "min-width": "130px", overflow: "hidden" }}>
+									<Icon name="flame" />
+									<div style={{ "min-width": "0", flex: "1" }}>
+										<div style={{ "font-weight": "600", "font-size": "var(--text-md)", color: "var(--strong-fg)", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>
+											Impact Analysis
+										</div>
+										<div
+											class="hint"
+											style={{
+												"font-size": "var(--text-xs)",
+												overflow: "hidden",
+												"text-overflow": "ellipsis",
+												"white-space": "nowrap",
+											}}
+											title={report().targetLabel}
+										>
+											{report().targetLabel || plural(report().seedScripts.length, "script")}
+										</div>
 									</div>
 								</div>
-								<label
-									style={{
-										display: "inline-flex",
-										"align-items": "center",
-										gap: "4px",
-										"font-size": "var(--text-xs)",
-										color: "var(--muted)",
-									}}
-									title="Maximum transitive BFS hop depth"
-								>
-									Hops
-									<input
-										type="number"
-										min="1"
-										max="6"
-										value={hopsDraft()}
-										style={{ width: "42px", padding: "2px 4px", "font-size": "var(--text-xs)" }}
-										onInput={(e) => setHopsDraft(e.currentTarget.value)}
-										onChange={(e) => commitHops(e.currentTarget)}
-										onBlur={(e) => commitHops(e.currentTarget)}
-									/>
-								</label>
-								<button
-									type="button"
-									class="graph-legend-close"
-									aria-label="Close impact analysis"
-									title="Close (Esc)"
-									onClick={() => setImpactOpen(false)}
-								>
-									<Icon name="close" />
-								</button>
+								<div style={{ display: "flex", "align-items": "center", gap: "8px", "margin-left": "auto", "flex-shrink": "0" }}>
+									<label
+										style={{
+											display: "inline-flex",
+											"align-items": "center",
+											gap: "4px",
+											"font-size": "var(--text-xs)",
+											color: "var(--muted)",
+										}}
+										title="Maximum transitive BFS hop depth"
+									>
+										Hops
+										<input
+											type="number"
+											min="1"
+											max="6"
+											value={hopsDraft()}
+											style={{ width: "42px", padding: "2px 4px", "font-size": "var(--text-xs)" }}
+											onInput={(e) => setHopsDraft(e.currentTarget.value)}
+											onChange={(e) => commitHops(e.currentTarget)}
+											onBlur={(e) => commitHops(e.currentTarget)}
+										/>
+									</label>
+									<button
+										type="button"
+										class="graph-legend-close"
+										aria-label="Close impact analysis"
+										title="Close (Esc)"
+										onClick={() => setImpactOpen(false)}
+									>
+										<Icon name="close" />
+									</button>
+								</div>
 							</div>
 
 							<div
@@ -3004,8 +3059,8 @@ export function GraphView() {
 															title={`Open test script ${ts}`}
 															onClick={() => {
 																if (!state.workspace?.root) return;
-																const full = isInsideWorkspace(ts) ? ts : joinPath(state.workspace.root, ts);
-																void openFile(full);
+																const full = resolveWorkspaceDisplayPath(ts, workspaceFolders(), state.workspace.root);
+																if (full) void openFile(full);
 															}}
 														>
 															{ts}
@@ -3021,6 +3076,7 @@ export function GraphView() {
 					);
 				}}
 			</Show>
+			</div>
 			</div>
 		</CenterTabStrip>
 	);

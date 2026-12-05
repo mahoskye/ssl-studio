@@ -36,6 +36,7 @@ const ENDINGS: [ending: string, kind: FileKind][] = [
 	[".mysql", "data"],
 	[".csv", "data"],
 	[".tsv", "data"],
+	[".tab", "data"],
 	[".markdown", "doc"],
 	[".md", "doc"],
 	[".toml", "config"],

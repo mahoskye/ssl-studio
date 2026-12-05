@@ -36,10 +36,12 @@ import {
 import { baseName, isInside, relativeTo, resolvePath } from "../../shared/paths";
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { backend, fileExists, inApp } from "../backend";
-import { notify, setState, state as appState } from "../state";
+import { canonical, folderForPath, isPathReadOnly, notify, setState, state as appState } from "../state";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
 import {
+	followRenderedAnchor,
 	historyFallbackFacet,
+	hoverTargetForAnchor,
 	liveCallbacksFacet,
 	renderInlineHtml,
 	setRawEditBlockEffect,
@@ -141,6 +143,7 @@ type TableController = {
 	startLine: number;
 	filePath: string;
 	readMode: boolean;
+	docsSig: string;
 	table: MarkdownTable | null;
 	activeCell: { row: number; col: number } | null;
 	activeTextarea: HTMLTextAreaElement | null;
@@ -209,6 +212,7 @@ export class TableWidget extends WidgetType {
 		private readonly startLine: number,
 		private readonly filePath: string,
 		private readonly readMode: boolean,
+		private readonly docsSig: string = "",
 	) {
 		super();
 	}
@@ -220,7 +224,8 @@ export class TableWidget extends WidgetType {
 			other.to === this.to &&
 			other.startLine === this.startLine &&
 			other.filePath === this.filePath &&
-			other.readMode === this.readMode
+			other.readMode === this.readMode &&
+			other.docsSig === this.docsSig
 		);
 	}
 
@@ -231,6 +236,7 @@ export class TableWidget extends WidgetType {
 
 		const prevRead = ctrl.readMode;
 		const prevRaw = ctrl.raw;
+		const prevDocsSig = ctrl.docsSig;
 		ctrl.view = view;
 		ctrl.raw = this.raw;
 		ctrl.from = this.from;
@@ -238,13 +244,14 @@ export class TableWidget extends WidgetType {
 		ctrl.startLine = this.startLine;
 		ctrl.filePath = this.filePath;
 		ctrl.readMode = this.readMode;
+		ctrl.docsSig = this.docsSig;
 		ctrl.table = parseTableRaw(this.raw);
 
 		if (this.readMode && ctrl.activeCell) {
 			ctrl.closeActiveCell(false);
 		}
 
-		if (prevRead !== this.readMode || prevRaw !== this.raw || ctrl.pendingFocus) {
+		if (prevRead !== this.readMode || prevRaw !== this.raw || prevDocsSig !== this.docsSig || ctrl.pendingFocus) {
 			ctrl.syncAll();
 		}
 		return true;
@@ -303,6 +310,7 @@ export class TableWidget extends WidgetType {
 			startLine: this.startLine,
 			filePath: this.filePath,
 			readMode: this.readMode,
+			docsSig: this.docsSig,
 			table: parseTableRaw(this.raw),
 			activeCell: null,
 			activeTextarea: null,
@@ -357,16 +365,22 @@ export class TableWidget extends WidgetType {
 			const csvText = `${serializeTableToCsv(t, range)}\n`;
 			const stem = (ctrl.filePath ? baseName(ctrl.filePath).replace(/\.(md|markdown)$/i, "") : "table") || "table";
 			const filename = `${stem}-table.csv`;
-			if (inApp && appState.workspace?.root) {
+			const exportRoot = (ctrl.filePath ? folderForPath(ctrl.filePath)?.path : undefined) ?? appState.workspace?.root;
+			if (inApp && exportRoot) {
+				const isPrimary = !appState.workspace?.root || canonical(exportRoot) === canonical(appState.workspace.root);
 				const docsRel = (appState.project?.docs ?? "docs").replace(/^[./\\]+|[\\/]+$/g, "");
-				const defaultRel = `${docsRel}/exports/${filename}`;
+				const defaultRel = isPrimary ? `${docsRel}/exports/${filename}` : `exports/${filename}`;
 				const { ask, choose } = await import("../dialogs");
 				const picked = (await ask("Export table CSV to (path in workspace)", defaultRel))?.trim();
 				if (!picked) return;
 				const cleanRel = picked.replace(/\\/g, "/").replace(/^\/+/, "");
-				const dest = resolvePath(appState.workspace.root, cleanRel);
-				if (!isInside(appState.workspace.root, dest)) {
+				const dest = resolvePath(exportRoot, cleanRel);
+				if (!isInside(exportRoot, dest)) {
 					notify("Export path must stay inside the workspace.", "error");
+					return;
+				}
+				if (isPathReadOnly(dest)) {
+					notify("Cannot export CSV inside a read-only workspace folder.", "error");
 					return;
 				}
 				try {
@@ -374,7 +388,7 @@ export class TableWidget extends WidgetType {
 					if (exists) {
 						const OVERWRITE = "Overwrite file";
 						if (
-							(await choose(`${relativeTo(appState.workspace.root, dest)} already exists. Overwrite it?`, [OVERWRITE], {
+							(await choose(`${relativeTo(exportRoot, dest)} already exists. Overwrite it?`, [OVERWRITE], {
 								danger: OVERWRITE,
 							})) !== OVERWRITE
 						) {
@@ -387,7 +401,7 @@ export class TableWidget extends WidgetType {
 					setState((s) => {
 						s.treeVersion += 1;
 					});
-					notify(`Exported table to ${relativeTo(appState.workspace.root, dest)}.`);
+					notify(`Exported table to ${relativeTo(exportRoot, dest)}.`);
 				} catch (err: any) {
 					notify(`Could not export CSV: ${err?.message ?? err}`, "error");
 				}
@@ -1318,7 +1332,7 @@ export class TableWidget extends WidgetType {
 			e.preventDefault();
 			e.stopPropagation();
 			if (!e.altKey) {
-				ctrl.view.state.facet(liveCallbacksFacet)?.onFollowLink(anchor.getAttribute("href") ?? "");
+				followRenderedAnchor(anchor, ctrl.view.state.facet(liveCallbacksFacet));
 			}
 		});
 
@@ -1432,7 +1446,7 @@ export class TableWidget extends WidgetType {
 
 		tableEl.addEventListener("mouseover", (e) => {
 			const anchor = (e.target as HTMLElement | null)?.closest<HTMLAnchorElement>("a[href]");
-			if (anchor) ctrl.view.state.facet(liveCallbacksFacet)?.onHoverLink({ kind: "href", href: anchor.getAttribute("href") ?? "", anchor });
+			if (anchor) ctrl.view.state.facet(liveCallbacksFacet)?.onHoverLink(hoverTargetForAnchor(anchor));
 		});
 		tableEl.addEventListener("mouseout", (e) => {
 			const anchor = (e.target as HTMLElement | null)?.closest<HTMLAnchorElement>("a[href]");

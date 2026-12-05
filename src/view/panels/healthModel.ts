@@ -108,7 +108,7 @@ export function classifyHealthFile(
 	if (opts.hasSslSize || /\.ssl$/i.test(name)) return "ssl";
 	if (/\.(md|markdown)$/i.test(name)) return "markdown";
 	if (/\.(sql|ds)$/i.test(name)) return "sql";
-	if (opts.isRegistry || /\.(csv|tsv)$/i.test(name)) return "registry";
+	if (opts.isRegistry || /\.(csv|tsv|tab)$/i.test(name)) return "registry";
 	return "other";
 }
 

@@ -4,7 +4,7 @@
 import { joinPath } from "../../shared/paths";
 import { backend } from "../backend";
 import { ask, choose } from "../dialogs";
-import { notify, openFile, setState, state } from "../state";
+import { folderForPath, isPathReadOnly, isPrimaryReadOnly, notify, openFile, primaryFolder, readOnlyFolderForPath, setState, state, workspaceKey } from "../state";
 import type { Size } from "./canvas";
 
 /** What an element is drawn with, and must take with it when it leaves the page. */
@@ -52,7 +52,9 @@ export function pictureOf(svg: SVGSVGElement, content: Size): string {
 	for (const el of doomed) el?.remove();
 	copy.setAttribute("transform", `translate(${MARGIN},${MARGIN})`);
 	const [width, height] = [Math.ceil(content.width) + 2 * MARGIN, Math.ceil(content.height) + 2 * MARGIN];
-	const background = escapeXmlAttr(getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() || "#ffffff");
+	const background = escapeXmlAttr(
+		getComputedStyle(svg).getPropertyValue("--bg").trim() || getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() || "#ffffff",
+	);
 	const serialise = (node: Node) => new XMLSerializer().serializeToString(node);
 	return [
 		`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
@@ -72,10 +74,20 @@ export { pictureName } from "./canvas";
 export async function savePicture(svg: SVGSVGElement | undefined, content: Size | null | undefined, suggested: string) {
 	const root = state.workspace?.root;
 	if (!svg || !content || !root) return;
+	if (isPrimaryReadOnly()) {
+		const folder = readOnlyFolderForPath(root) ?? primaryFolder();
+		return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to save pictures.`);
+	}
+	const startWs = workspaceKey();
 	const answer = await ask("Save the picture as (a path inside this folder)", suggested);
 	if (!answer?.trim()) return;
+	if (!state.workspace || state.workspace.root !== root || workspaceKey() !== startWs) return;
 	const relative = /\.svg$/i.test(answer.trim()) ? answer.trim() : `${answer.trim()}.svg`;
 	const path = joinPath(root, relative);
+	if (isPathReadOnly(path)) {
+		const folder = readOnlyFolderForPath(path) ?? folderForPath(path) ?? primaryFolder();
+		return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to save pictures.`);
+	}
 	const text = pictureOf(svg, content);
 	if (!text) return notify("There is no picture to save yet.");
 	try {
@@ -83,6 +95,11 @@ export async function savePicture(svg: SVGSVGElement | undefined, content: Size 
 	} catch (e: any) {
 		if (!/already exists/.test(String(e?.message ?? e))) return notify(`The picture was not saved: ${e?.message ?? e}`, "error");
 		if ((await choose(`${relative} is already there. Replace it?`, ["Replace"], { danger: "Replace" })) !== "Replace") return;
+		if (!state.workspace || state.workspace.root !== root || workspaceKey() !== startWs) return;
+		if (isPathReadOnly(path)) {
+			const folder = readOnlyFolderForPath(path) ?? folderForPath(path) ?? primaryFolder();
+			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to save pictures.`);
+		}
 	}
 	try {
 		await backend.write(path, text);

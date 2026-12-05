@@ -1168,7 +1168,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .quickpick .doc-status { flex: none; padding: 0 var(--space-3); border-radius: 999px; border: 1px solid var(--border); font-size: var(--text-sm); line-height: 1.5; white-space: nowrap; color: var(--muted); }
 .quickpick .doc-status.tone-done { color: var(--ok, var(--fg)); border-color: color-mix(in srgb, var(--ok, var(--fg)) 45%, transparent); }
 .quickpick .doc-status.tone-active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
-.quickpick .doc-status.tone-off { text-decoration: line-through; opacity: .75; }
+.quickpick .doc-status.tone-off { text-decoration: line-through; color: var(--muted); }
 .file-browser-crumbs { display: flex; align-items: center; flex-wrap: nowrap; gap: 2px; padding: var(--space-2) var(--space-5); border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; font-size: var(--text-sm); }
 .file-browser-crumbs::-webkit-scrollbar { display: none; }
 .file-browser-crumb { flex: none; padding: 1px var(--space-2); border-radius: var(--radius-sm); color: var(--muted); font-size: var(--text-sm); background: transparent; }
@@ -2232,7 +2232,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .setup-bar button:not(.primary) { padding: var(--space-3) var(--space-5); color: var(--muted); }
 .docs-setup { padding: 0 var(--space-5) var(--space-4); }
 .docs-setup .hint { margin: 0 0 var(--space-4); }
-.group-head .folder { text-transform: none; letter-spacing: 0; opacity: .8; }
+.group-head .folder { text-transform: none; letter-spacing: 0; }
 /* A heading that folds its group: a bar across the list with its own ground and a twisty, so that it is not taken for one of the files under it. */
 .group-head.foldable, .doc-kind.foldable { display: flex; align-items: center; gap: var(--space-2); cursor: pointer; user-select: none; white-space: nowrap; }
 .group-head.foldable { margin-top: var(--space-3); padding: var(--space-2) var(--space-4) var(--space-2) var(--space-2); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--fg) 5%, transparent); color: var(--fg); font-weight: 600; }
@@ -2248,12 +2248,12 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .doc-row .doc-status { padding: 0 var(--space-3); border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
 .doc-row .doc-status.tone-done { color: var(--ok, var(--fg)); border-color: color-mix(in srgb, var(--ok, var(--fg)) 45%, transparent); }
 .doc-row .doc-status.tone-active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
-.doc-row .doc-status.tone-off { text-decoration: line-through; opacity: .75; }
+.doc-row .doc-status.tone-off { text-decoration: line-through; color: var(--muted); }
 .doc-row.catalog .label { color: var(--muted); font-style: italic; }
-.doc-row .project-file-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-family: var(--code-font); font-size: var(--text-sm); opacity: .78; }
+.doc-row .project-file-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-family: var(--code-font); font-size: var(--text-sm); }
 .health-project-label { display: inline-flex; align-items: baseline; gap: var(--space-2); min-width: 0; flex: 1; overflow: hidden; }
 .health-project-label > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.health-project-label .project-file-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--code-font); font-size: var(--text-sm); color: var(--muted); opacity: .82; }
+.health-project-label .project-file-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--code-font); font-size: var(--text-sm); color: var(--muted); }
 .doc-row .doc-tasks { font-variant-numeric: tabular-nums; }
 /* A task list in a rendered document: boxes that can be ticked, no bullets beside them. */
 .md li:has(> input[type="checkbox"]), .md li:has(> p > input[type="checkbox"]) { list-style: none; margin-left: -1.4em; padding-left: 1.7em; text-indent: -1.7em; }
@@ -2278,8 +2278,10 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	.doc-row .doc-status.tone-done { background: var(--ok, var(--fg)); border-color: transparent; }
 	/* Under way has a ring round it: done and under way are not told apart by colour alone (ADR 0010). */
 	.doc-row .doc-status.tone-active { background: var(--accent); border-color: transparent; box-shadow: 0 0 0 2px var(--side-bg), 0 0 0 3px var(--accent); }
-	.doc-row .doc-status.tone-off { opacity: .45; background: var(--muted); border-color: transparent; }
+	.doc-row .doc-status.tone-off { opacity: .75; background: var(--muted); border-color: transparent; }
 	.doc-row .meta.aside { display: none; }
+	.doc-row .doc-archived-badge,
+	.doc-row .doc-release-pill { display: none; }
 	.doc-row .meta.shortens .long { display: none; }
 	.doc-row .meta.shortens .short { display: inline; }
 	/* A warning is its mark here; its words are in the row's tooltip and are still read out. */
@@ -2343,7 +2345,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .doc-status.tone-active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
 .doc-status.tone-warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, transparent); }
 .doc-status.tone-error { color: var(--error); border-color: color-mix(in srgb, var(--error) 45%, transparent); }
-.doc-status.tone-off { text-decoration: line-through; opacity: .75; }
+.doc-status.tone-off { text-decoration: line-through; color: var(--muted); }
 
 /* A table of values, as a table: sticky header + sticky key column, single-row toolbar (ADR 0027), literal CSV cells. */
 .table-view { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
@@ -2361,7 +2363,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .table-bar .table-check-progress button.link { padding: 0; font-size: var(--text-sm); }
 .table-bar .table-check-status { display: inline-flex; align-items: center; gap: 2px; }
 .table-bar .doc-status.table-missing { min-height: 0; line-height: 1.6; text-decoration: none; opacity: 1; color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, transparent); }
-.table-bar .doc-status.table-missing[aria-pressed="true"] { background: color-mix(in srgb, var(--warning) 16%, transparent); }
+.table-bar .doc-status.table-missing[aria-pressed="true"] { background: color-mix(in srgb, var(--warning) 16%, transparent); border-color: var(--warning); color: var(--strong-fg); }
 .table-bar .doc-status.table-check-ok { min-height: 0; line-height: 1.6; }
 .table-bar .table-check-clear { min-height: 0; padding: 2px; color: var(--muted); }
 .table-bar .table-check-clear:hover { color: var(--strong-fg); }
@@ -2370,7 +2372,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .table-bar .table-reorder-bar { display: inline-flex; align-items: center; gap: var(--space-2); padding: 1px var(--space-3); border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border)); border-radius: 999px; background: color-mix(in srgb, var(--accent) 10%, transparent); font-size: var(--text-sm); white-space: nowrap; }
 .table-bar .table-reorder-label { color: var(--fg); }
 .table-bar .table-reorder-bar button.link { padding: 0; font-size: var(--text-sm); }
-.table-bar .table-reorder-apply { font-weight: 600; color: var(--accent); }
+.table-bar .table-reorder-apply { font-weight: 600; color: var(--strong-fg); }
 .table-bar .table-reorder-reset { color: var(--muted); }
 .table-bar .table-reorder-reset:hover { color: var(--strong-fg); }
 .table-view td .table-use { margin-left: var(--space-3); font: var(--text-sm) var(--ui-font); }
@@ -2378,7 +2380,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .table-view td button.table-use { min-height: 0; padding: 0; color: var(--muted); }
 /* Active ticket & column filter chips in the toolbar: click to clear. */
 .table-bar .doc-status.table-for,
-.table-bar .doc-status.table-col-chip { min-height: 0; line-height: 1.6; background: color-mix(in srgb, var(--accent) 14%, transparent); max-width: 24ch; }
+.table-bar .doc-status.table-col-chip { min-height: 0; line-height: 1.6; color: var(--strong-fg); background: color-mix(in srgb, var(--accent) 14%, transparent); max-width: 24ch; }
 .table-bar .doc-status.table-col-chip > span { overflow: hidden; text-overflow: ellipsis; }
 .table-bar .table-clear-all { font-size: var(--text-sm); padding: 0 var(--space-2); white-space: nowrap; }
 /* A ticket's key in a registry's row: a way to the ticket, in the cell's own type. */
@@ -2428,8 +2430,9 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .table-bulk-bar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-1) var(--space-4); border-top: 1px solid var(--border); background: color-mix(in srgb, var(--accent) 10%, var(--tab-bg)); font-size: var(--text-sm); }
 .table-bulk-count { font-weight: 600; color: var(--strong-fg); margin-right: var(--space-1); }
 .table-bulk-btn { display: inline-flex; align-items: center; gap: 4px; padding: 2px var(--space-2); min-height: 0; font-size: var(--text-sm); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--side-bg); color: var(--fg); }
-.table-bulk-btn:hover { border-color: var(--accent); color: var(--strong-fg); }
-.table-bulk-btn.danger:hover { border-color: var(--error); color: var(--error); }
+.table-bulk-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--strong-fg); }
+.table-bulk-btn.danger:hover:not(:disabled) { border-color: var(--error); color: var(--error); }
+.table-bulk-btn:disabled { opacity: .45; cursor: default; }
 .table-bulk-clear { margin-left: auto; font-size: var(--text-sm); padding: 0 var(--space-2); }
 .table-more-rows { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-5); border-top: 1px solid var(--border); background: var(--tab-bg); font-size: var(--text-sm); }
 .table-more-rows .hint { margin: 0; }
@@ -2625,7 +2628,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 
 .doc-active-pin { display: inline-flex; align-items: center; color: var(--accent); margin-right: 4px; vertical-align: -1px; font-size: 11px; }
 .doc-row.active-ticket:not(.selected) { background: color-mix(in srgb, var(--accent) 8%, transparent); }
-.doc-archived-badge { flex: none; padding: 0 5px; border-radius: 999px; font-size: var(--text-xs); background: color-mix(in srgb, var(--muted) 14%, transparent); color: var(--muted); border: 1px solid color-mix(in srgb, var(--border) 85%, transparent); }
+.doc-archived-badge { flex: none; padding: 0 5px; border-radius: 999px; font-size: var(--text-xs); background: color-mix(in srgb, var(--muted) 14%, transparent); color: var(--fg); border: 1px solid color-mix(in srgb, var(--border) 85%, transparent); }
 .doc-row.archived-row .label { color: var(--muted); }
 .docs-work-sort { display: flex; align-items: center; gap: 4px; padding: 2px var(--space-4) var(--space-1) var(--space-5); font-size: var(--text-xs); color: var(--muted); }
 .docs-sort-label { margin-right: 2px; text-transform: uppercase; letter-spacing: .04em; font-size: 10px; }
@@ -3049,9 +3052,10 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .docs-truncation-bar {
 	display: flex;
 	align-items: center;
+	justify-content: space-between;
 	gap: var(--space-2);
-	margin: 0 var(--space-4) var(--space-3);
-	padding: var(--space-2) var(--space-3);
+	margin: 0 var(--space-3) var(--space-2);
+	padding: var(--space-1) var(--space-2);
 	border: 1px solid color-mix(in srgb, var(--warning) 42%, var(--border));
 	border-left: 3px solid var(--warning);
 	border-radius: var(--radius-sm);
@@ -3059,6 +3063,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	color: var(--fg);
 	font-size: var(--text-xs);
 	line-height: 1.35;
+	flex: none;
 }
 .docs-truncation-bar .codicon-glyph {
 	flex: none;

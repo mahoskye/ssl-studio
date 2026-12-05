@@ -8,7 +8,7 @@ import { decode, decodePart, textOf } from "./encoding";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CATALOG_FILE, catalogStale, fenced, hasCatalogPlace } from "../shared/catalog";
 import { checkCodeCitations } from "../shared/codeCitations";
-import { parseCsv, tally, type Table } from "../shared/csv";
+import { csvDelimiterForPath, parseCsv, tally, type Table } from "../shared/csv";
 import { findDuplicateHeadings, orphanDocChecks, staleDocChecks } from "../shared/docChecks";
 import { fileLinks, frontPaths, type DocLink } from "../shared/docLinks";
 import { checkTables } from "../shared/docTables";
@@ -637,7 +637,7 @@ const CSV_KEPT = 256;
 async function cachedParseCsv(path: string, stamp: string): Promise<ReturnType<typeof parseCsv>> {
 	const kept = csvRead.get(path);
 	if (kept && kept.stamp === stamp) return kept.table;
-	const table = parseCsv(await textOf(path));
+	const table = parseCsv(await textOf(path), { prefer: csvDelimiterForPath(path) });
 	if (csvRead.size >= CSV_KEPT) csvRead.delete(csvRead.keys().next().value!);
 	csvRead.set(path, { stamp, table });
 	return table;
@@ -698,7 +698,7 @@ function computeLineStarts(text: string): number[] {
 const LINKED_BYTES = 1024 * 1024;
 /** No more documents per category than this are read when asked what links to a file. */
 const LINKING_DOCS = 2000;
-const REGISTRY_FILE_RE = /(?:^|\/)registries\/.+\.(?:csv|tsv)$/i;
+const REGISTRY_FILE_RE = /(?:^|\/)registries\/.+\.(?:csv|tsv|tab)$/i;
 const CODE_COMMENT_FILE_RE = /\.(ssl|srvscr|ds|sql)$/i;
 const COMMENT_PATH_RE = /(?:(?:\.\.?\/|\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+(?:#[A-Za-z0-9_.-]+)?)/g;
 
@@ -844,7 +844,7 @@ export async function linksTo(files: WorkspaceFiles, target: string): Promise<Li
 		}
 
 		if (isReg) {
-			const table = parseCsv(text);
+			const table = parseCsv(text, { prefer: csvDelimiterForPath(path) });
 			const lineStarts = computeLineStarts(text);
 			for (const row of table.rows) {
 				for (const cell of row) {
@@ -1055,9 +1055,9 @@ function snippet(text: string): Pick<DocFile, "title" | "summary" | "untouched">
 	return { title: words(lines[0]), summary: said(second), ...(isPrompt(second) ? { untouched: true } : {}) };
 }
 
-const SCHEMA_FILE_RE = /\.(md|markdown|sql|ddl|pks|pkb|ds|json|xml|xsd|wsdl|yaml|yml|hl7|astm|edi|avsc|proto|csv|tsv|txt)$/i;
-const KNOWLEDGE_FILE_RE = /\.(md|markdown|sql|ssl|srvscr|ds|txt|json|toml|csv)$/i;
-const REGISTRY_DOC_RE = /\.(md|markdown|csv|tsv)$/i;
+const SCHEMA_FILE_RE = /\.(md|markdown|sql|ddl|pks|pkb|ds|json|xml|xsd|wsdl|yaml|yml|hl7|astm|edi|avsc|proto|csv|tsv|tab|txt)$/i;
+const KNOWLEDGE_FILE_RE = /\.(md|markdown|sql|ssl|srvscr|ds|txt|json|toml|csv|tsv|tab)$/i;
+const REGISTRY_DOC_RE = /\.(md|markdown|csv|tsv|tab)$/i;
 const PLAN_DOC_RE = /\.(plan\.json|md)$/i;
 
 /** Bounded Levenshtein edit distance (returns `maxDist + 1` as soon as distance exceeds `maxDist`). */
@@ -1125,7 +1125,6 @@ export function docsTruncated(
 	};
 
 	check(area("specs"), MARKDOWN, DOC_LIMIT);
-	check(join(root, project.plans), /\.spec\.md$/i, DOC_LIMIT);
 	check(area("knowledge"), KNOWLEDGE_FILE_RE, DOC_LIMIT);
 	check(area("registries"), REGISTRY_DOC_RE, DOC_LIMIT);
 	check(docs, MARKDOWN, DOC_LIMIT, inArea);
@@ -1778,7 +1777,7 @@ const KINDS: [RegExp, string][] = [
 	[/\.(hl7|astm|edi)$/i, "interface"],
 	[/\.plan\.json$/i, "plan"],
 	[/\.(md|markdown|txt)$/i, "document"],
-	[/\.(json|toml|ya?ml|xml|ini|csv|tsv|config)$/i, "data"],
+	[/\.(json|toml|ya?ml|xml|ini|csv|tsv|tab|config)$/i, "data"],
 ];
 
 /**
@@ -2657,7 +2656,7 @@ export async function docAudit(
 		if (!doc.exists || isCatalog(doc)) continue;
 		if (doc.group === "schema") {
 			for (const k of schemaDocKeys(doc)) knownTables.add(k);
-		} else if (doc.group === "registries" && /(^|[\\/])database\.(csv|tsv)$/i.test(doc.name)) {
+		} else if (doc.group === "registries" && /(^|[\\/])database\.(csv|tsv|tab)$/i.test(doc.name)) {
 			for (const ref of doc.codeRefs ?? []) {
 				const clean = ref.trim().toLowerCase();
 				if (!clean) continue;

@@ -5,6 +5,8 @@ import { fenced } from "./catalog";
 import { scanQuotePrefix } from "./codeTokens";
 import { headingAnchor } from "./docTables";
 import { bodyOffset, frontMatter, plainMarkdown } from "./frontMatter";
+import { isFenceClose, matchFenceOpen, stripFencedBlocks, type FenceOpener } from "./markdownFences";
+import { tasks } from "./tasks";
 
 export type TextEditResult = {
 	/** Replacement text for [changeFrom, changeTo]. */
@@ -658,46 +660,48 @@ export function upsertTocBlock(markdown: string): { text: string; updated: boole
 	return { text: next, updated: true };
 }
 
-/** Counts words (excluding YAML frontmatter & code fence syntax) and Markdown task checklist progress. */
+/** Counts prose words (excluding YAML frontmatter & fenced code blocks, Unicode-aware) and Markdown task checklist progress (aligned with `tasks()`). */
 export function markdownStats(markdown: string): { words: number; tasksDone: number; tasksTotal: number } {
 	const body = frontMatter(markdown).body;
 	const lines = body.split(/\r?\n/);
-	let inFence: { ch: string; len: number } | null = null;
+	let inFence: FenceOpener | null = null;
 	let words = 0;
-	let tasksDone = 0;
-	let tasksTotal = 0;
 	for (const line of lines) {
-		const fm = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-		if (fm) {
-			const ch = fm[1]![0]!;
-			const len = fm[1]!.length;
-			const info = fm[2]!;
-			if (!inFence) {
-				// Per CommonMark §4.5, a backtick fence info string cannot contain backticks (` ```inline``` ` is inline code).
-				if (!(ch === "`" && info.includes("`"))) {
-					inFence = { ch, len };
-					continue;
-				}
-			} else if (ch === inFence.ch && len >= inFence.len && info.trim() === "") {
-				inFence = null;
+		if (!inFence) {
+			const opened = matchFenceOpen(line);
+			if (opened) {
+				inFence = opened;
 				continue;
 			}
-		}
-		if (!inFence) {
-			const task = /^[ \t]*[-*+]\s+\[([ xX])\]\s/.exec(line);
-			if (task) {
-				tasksTotal++;
-				if (task[1]!.toLowerCase() === "x") tasksDone++;
-			}
+		} else {
+			if (isFenceClose(line, inFence)) inFence = null;
+			continue;
 		}
 		const clean = line
 			.replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
 			.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
 			.replace(/[#*_`~>|]/g, " ");
-		const tokens = clean.trim().split(/\s+/).filter((w) => /[A-Za-z0-9]/.test(w));
+		const tokens = clean.trim().split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w));
 		words += tokens.length;
 	}
+	const list = tasks(markdown);
+	const tasksTotal = list.length;
+	let tasksDone = 0;
+	for (const item of list) {
+		if (item.done) tasksDone++;
+	}
 	return { words, tasksDone, tasksTotal };
+}
+
+/** Returns the next unused positive numeric footnote index (`[^N]`), skipping YAML frontmatter and fenced code blocks. */
+export function nextFootnoteNumber(markdown: string): number {
+	const prose = stripFencedBlocks(frontMatter(markdown).body);
+	let max = 0;
+	for (const m of prose.matchAll(/\[\^(\d+)\]/g)) {
+		const n = Number(m[1]);
+		if (Number.isFinite(n) && n > max) max = n;
+	}
+	return max + 1;
 }
 
 /**

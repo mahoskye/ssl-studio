@@ -1,6 +1,7 @@
 import { marked, type Token } from "marked";
 import { fenced } from "./catalog";
 import { bodyOffset, frontMatter, plainMarkdown } from "./frontMatter";
+import { isFenceClose, matchFenceOpen, type FenceOpener } from "./markdownFences";
 import { baseName, dirName, isInside, relativePath, relativeTo, resolvePath } from "./paths";
 import { linkedLines } from "./projectDocs";
 import type { DocFile } from "./protocol";
@@ -123,8 +124,7 @@ function compactForLinkScan(plain: string): string {
 	const lines = plain.split("\n");
 	const kept: string[] = [];
 	let block: string[] = [];
-	let fenceChar = "";
-	let fenceLen = 0;
+	let activeFence: FenceOpener | null = null;
 	let inHtmlComment = false;
 	const INTERESTING = /[\[\]`~<>]/;
 	const LIST_START = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]/;
@@ -139,30 +139,23 @@ function compactForLinkScan(plain: string): string {
 	};
 
 	for (const line of lines) {
-		if (!fenceChar && !inHtmlComment && !line.trim()) {
+		if (!activeFence && !inHtmlComment && !line.trim()) {
 			flushBlock(false);
 			continue;
 		}
-		if (!fenceChar) {
-			const fm = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
-			if (fm) {
-				fenceChar = fm[1]![0]!;
-				fenceLen = fm[1]!.length;
-			}
-		} else {
-			const fm = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
-			if (fm && fm[1]![0] === fenceChar && fm[1]!.length >= fenceLen) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
+		if (!activeFence) {
+			const opened = matchFenceOpen(line);
+			if (opened) activeFence = opened;
+		} else if (isFenceClose(line, activeFence)) {
+			activeFence = null;
 		}
-		if (!fenceChar) {
+		if (!activeFence) {
 			if (!inHtmlComment && line.includes("<!--") && !line.includes("-->")) inHtmlComment = true;
 			else if (inHtmlComment && line.includes("-->")) inHtmlComment = false;
 		}
 		block.push(line);
 	}
-	flushBlock(Boolean(fenceChar || inHtmlComment));
+	flushBlock(Boolean(activeFence || inHtmlComment));
 	return kept.join("\n");
 }
 

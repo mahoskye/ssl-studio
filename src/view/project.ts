@@ -3,6 +3,7 @@
 // and Health panels show them.
 import { createEffect, createMemo, createSignal, onCleanup, snapshot } from "solid-js";
 import type { DocFile } from "../shared/protocol";
+import { isTablePath } from "../shared/csv";
 import { folderParts, folderSaid, typedDocument, typedParts } from "../shared/docSections";
 import { joinPath } from "../shared/paths";
 import { backend } from "./backend";
@@ -16,8 +17,8 @@ const [docsError, setDocsError] = createSignal("");
 export { docs, docsLoading, docsError };
 
 export const isMarkdown = (path: string | null | undefined) => Boolean(path && /\.(md|markdown)$/i.test(path));
-/** A table of values: a registry, or any other CSV or TSV file. */
-export const isTable = (path: string | null | undefined) => Boolean(path && /\.(csv|tsv)$/i.test(path));
+/** A table of values: a registry, or any other CSV, TSV, or TAB file. */
+export const isTable = isTablePath;
 
 /** What the project should have and does not, in words for the user. */
 export function projectGaps(): { file: DocFile; problem: string }[] {

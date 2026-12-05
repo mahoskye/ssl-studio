@@ -3,7 +3,7 @@
 // keys, a JSON document's keys, a SQL file's statements, a YAML file's top
 // keys, a CSV/TSV file's columns, and a Plan's stages & steps. SSL's own
 // outline comes from the language server and is not read here (ADR 0003).
-import { parseCsv } from "./csv";
+import { csvDelimiterForPath, parseCsv } from "./csv";
 import { headingAnchor } from "./docTables";
 import { frontMatter, HEADING, plainMarkdown } from "./frontMatter";
 
@@ -385,10 +385,10 @@ const CSV_BOOL = /^(?:true|false|yes|no)$/i;
 const CSV_NUM = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
 const CSV_DATE = /^(?:\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?|\d{1,2}\/\d{1,2}\/\d{2,4})$/;
 
-/** Summarizes every column of a CSV or TSV table: name, index, non-empty count, distinct count, and inferred sample type. */
-export function csvColumnOutline(text: string): CsvColumnSummary[] {
+/** Summarizes every column of a CSV, TSV, or TAB table: name, index, non-empty count, distinct count, and inferred sample type. */
+export function csvColumnOutline(text: string, path?: string): CsvColumnSummary[] {
 	if (!text.trim()) return [];
-	const table = parseCsv(text);
+	const table = parseCsv(text, path ? { prefer: csvDelimiterForPath(path) } : undefined);
 	if (!table.header.length) return [];
 	const cols = Math.min(table.header.length, MOST);
 	const totalRows = table.rows.length;

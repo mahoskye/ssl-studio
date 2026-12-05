@@ -1,0 +1,220 @@
+# Feature: Blocks View & Call Graph
+
+- **Status:** `Active`
+- **Area:** `src/view/blocks/{BlocksView,model,blocksBridge}.*`, `src/view/graph/{GraphView,model,canvas,unfold,load,picture,Finder,Minimap,graphBridge,graphExtra}.*`, `src/view/panels/{Palette,registry}.*`, `src/view/editor/EditorGroup.tsx`, `src/view/lsp/session.ts`, `src/view/{App,commands,style}.*`
+- **Last Verified:** `2026-12-04`
+- **Related Docs:** [ARCHITECTURE.md](../ARCHITECTURE.md), [LSP-REQUESTS.md](../LSP-REQUESTS.md), [UI-DESIGN.md](../UI-DESIGN.md), [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0003](../adr/0003-the-language-server-owns-ssl.md), [ADR 0007](../adr/0007-design-is-a-requirement.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-the-blocks-view-builds-from-the-tree-the-language-server-sends.md), [ADR 0010](../adr/0010-blocks-and-text-share-one-edit-history.md), [ADR 0011](../adr/0011-large-call-graphs-fold-by-script-and-folder-before-layout.md), [ADR 0027](../adr/0027-ui-polish-standards.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0050](../adr/0050-hide-filter-and-search-bars-behind-ctrl-f.md), [ADR 0054](../adr/0054-formatting-and-indentation-are-opt-in.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Settings, Themes & Customizations](settings-themes-and-customizations.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+
+---
+
+## 1. Purpose & Scope
+
+**Problem solved:** STARLIMS developers need visual, high-signal projections of SSL scripts and whole-workspace call relationships that stay strictly faithful to source text (ADR 0002) and delegate every SSL language fact to `starlims-lsp` (ADR 0003). **Blocks View** turns an open SSL script into a procedure-and-region card workbench where developers scan structure, inspect params/calls/docs, drag-reorder cards, edit statements or conditions inline, and insert templates/snippets via range edits and range formatting sharing Monaco's single undo stack (ADRs 0009, 0010). **Call Graph** projects workspace-wide procedures, `:INCLUDE`s, data sources, class relations, and unresolved targets onto an interactive Excalidraw/Miro-style ELK canvas (plus an accessible List view) that pre-folds large workspaces before layout (ADR 0011), supports ticket overlays and blast-radius Impact Analysis, and exports clean SVG pictures. **Palette** adapts contextually to insert SSL templates/snippets into Blocks (or Text) and drive Call Graph filters, folds, and ticket focus.
+
+**Non-goals (explicitly out of scope):**
+- Parsing, tokenizing, linting, or formatting SSL locally inside SSL Studio; every syntax tree, symbol, call edge, and format comes from `starlims-lsp` (ADR 0003).
+- Owning Planning Mode flowchart shapes in `Palette.tsx` or `src/view/plan/*` (Wave 3 #5).
+- Owning Markdown templates in `Palette.tsx` or CodeMirror Live Preview internals (cross-linked to `markdown-live-preview-and-inspector`).
+- Owning Monaco editor text editing, LSP process lifecycle, save/encoding, or whole-document formatting internals (cross-linked to [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md)).
+- Owning multi-root workspace collection management, `.ssl-workspace` persistence, or Folder settings UI (cross-linked to [Multi-Root Workspaces](multi-root-workspaces.md)).
+- Owning global shell chrome, `CenterTabStrip`, `StatusBar`, or global shortcut routing (cross-linked to [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)).
+
+---
+
+## 2. Current Behavior
+
+Observable, testable requirements backed by ADRs `0002`, `0003`, `0007`–`0011`, `0027`, `0032`, `0034`, `0050`, `0054`, `0056`, [LSP-REQUESTS.md](../LSP-REQUESTS.md), [UI-DESIGN.md](../UI-DESIGN.md), existing tests, and confirmed user decisions (`Q1`–`Q6`, `I1`–`I6`).
+
+| ID | Behavior | Trigger | Expected outcome |
+| --- | --- | --- | --- |
+| `REQ-01` | Blocks projection | Open SSL in Blocks | Projects `ssl/syntaxTree` (+ symbols) w/ zero SSL parsing; falls back to symbols+folds. |
+| `REQ-02` | Line cover & raw | Build Blocks tree | Covers every line `1..N` (`coveredLines`); unparsed gaps stay editable `raw` verbatim. |
+| `REQ-03` | Workbench cards | Render SSL tree | Groups banner, class head, entry (`main`), color regions & procedure cards w/ metadata. |
+| `REQ-04` | Code frames & fold | Open / toggle card | Expands dedented code frames; auto-folds `>300` lines; `Collapse all` keeps regions open. |
+| `REQ-05` | Inline & cond edit | Activate block/hdr | Edits text/`raw` (`keepDepth`, auto-grow) & `:IF`/`:WHILE`/`:FOR`/`:CLASS` cond; 1 undo. |
+| `REQ-06` | Move, wrap, delete | Key/tool actions | Swaps adjacent cards (`Alt+Up/Down`), adds/wraps regions, deletes w/ danger modal + format. |
+| `REQ-07` | Card & drop insert | Drag card/snippet | Relocates cards w/ unified seam (per-folder `formatOnSave`); drops snippets w/ indent. |
+| `REQ-08` | Blocks keys/filter | Keyboard / `Ctrl+F` | Shared `Ctrl+Z/Y`, ADR 0050 filter, visible-card selection, proc toggle vs nested edit. |
+| `REQ-09` | Nav & cursor sync | Cursor / jump clk | Syncs w/ active cursor (incl. split view); saves/restores scroll & Back/Forward trail. |
+| `REQ-10` | Blocks RO guard | Edit in RO folder | Blocks all Blocks edits, cond edits, moves, wraps, deletes, format & drops w/ RO notice. |
+| `REQ-11` | Graph view & load | Open Call Graph | Persistent hidden mount; loads `ssl/callGraph` + sizes (L2/L4) or fallback (`<=3000`). |
+| `REQ-12` | Scope & focus | Mode/depth/focus | Filters `all`/`cross`/`around` (`depth` `1..6`, dir), `unresolved` & `openGraphFocusedOn`. |
+| `REQ-13` | Fold, gather, ELK | Pre-layout build | Folds scripts/dirs pre-layout (`<folder>/<rel>`), gathers `>=3`, blocks `>=6`, dual ELK. |
+| `REQ-14` | Unfold safety gate | Open / unfold big | `openingFolds` refuses huge kept folds; `unfoldAsk`/`layoutGate` gate `>250` nodes safely. |
+| `REQ-15` | Pan/zoom/minimap | Wheel/drag/click | Wheel/pinch zoom (no sideways), drag-pan, Fit/100%, `Minimap`, `FAR_UNDER` & `secondClick`. |
+| `REQ-16` | Light/Finder/menu | Hover/`Ctrl+F`/ctx | Lights callers/callees + live bar; ADR 0050 `Finder`; Legend/Keys popovers & context menu. |
+| `REQ-17` | Accessible List | Toggle `List` mode | Renders keyboard-navigable `callList`/`aroundFocus` hierarchy w/ badges & jump actions. |
+| `REQ-18` | Ticket & Impact | Overlay / Impact | Ticket overlay/+1-hop, Impact BFS/QuickPick (no active target), schema scan & MD export. |
+| `REQ-19` | SVG picture export | `Save picture…` | Refuses RO Primary before prompt; strips `.g-far`/hit, embeds escaped bg & writes SVG. |
+| `REQ-20` | Palette context | Switch view/tab | Available in Graph, SSL, Markdown & Plan; swaps dynamically between SSL & Graph controls. |
+| `REQ-21` | SSL Palette insert | Click/Enter/drag | Lists `TEMPLATES` & kept snippets w/ resizable preview; inserts via `blocksBridge`/Monaco. |
+| `REQ-22` | Graph Palette ctrl | Click Graph item | Drives scope, Fold/Unfold all, Gather, Unresolved, Fit, Ticket overlay & Focus via bridge. |
+
+**Behavioral details:**
+- For `REQ-01` and `REQ-02`, `BlocksView.tsx` requests `ssl/syntaxTree` (v1, `L1` in [LSP-REQUESTS.md](../LSP-REQUESTS.md)) plus `documentSymbols` for parameter labels, falling back to `documentSymbols` + `textDocument/foldingRange` (`buildTree`) when the server lacks `ssl/syntaxTree`. `coveredLines()` verifies exact, non-overlapping 1-based line coverage; unparsed statements become `raw` blocks that are never rewritten or range-formatted (`cutOut` + `formatStaysWithin`, ADR 0002).
+- For `REQ-03` and `REQ-04`, top-level nodes organize into `FileBannerCard` (contiguous leading comments starting at line 1 with Designer/DS/freeform fields and ticket pills), `ClassCard` (`groupClassHead` over `CLASS`/`INHERIT`/`DECLARE`), `EntryCard` (top-level `main`, `includes`-only, `comments`-only, plus interleaved `main (continued)`), color-coded `region` lanes (`regionColor`), and `ProcedureCard` (`procedureGroups` binding `docBlock` + 1-line visibility annotation + blank lines, param chips with `:PARAMETERS`/`:DEFAULT` defaults, outgoing/incoming call QuickPick via `ssl/callGraph`, and plan/doc/diagnostic badges). Procedure/entry cards embed collapsible dedented line-numbered `CodeNode` frames; `openingFolds` folds banners and folds procedures/comments once on files exceeding `300` lines (`OUTLINE_OVER_LINES`). `Collapse all` closes expanded code frames and comment banners while keeping `region` lanes expanded for scanning procedure signatures and keeping nested control-flow rows expanded inside open code frames; regions fold individually, and `Expand code` unfolds regions and opens all code frames.
+- For `REQ-05`, `REQ-06`, and `REQ-07`, inline statement/raw edits, condition edits, sibling moves (`Alt+Up/Down`), `wrap`, `remove`, and snippet drops mutate minimal Monaco ranges and range-format non-raw lines in a single undo step (ADRs 0002, 0010). Inline text boxes auto-grow up to `EDIT_BOX_SHARE = 0.6` of viewport height (`editBoxHeight`) and preserve base indentation (`keepDepth`). Card drag-and-drop relocation (`CARD_DRAG_MIME`) uses `chooseCardPlacement` / `resolveRelocateTarget` / `canRelocateSpan` / `relocateCard` across regions and top-level cards, gating post-move range formatting on per-folder `effectiveSettingsForPath(props.path).formatOnSave` (ADR 0054). Palette and snippet drops call `indentForDrop` and `dropLine` (never splitting a procedure from its `docBlock`).
+- For `REQ-08`, `REQ-09`, and `REQ-10`, `BlocksView` delegates `Ctrl+Z`/`Ctrl+Shift+Z`/`Ctrl+Y` to Monaco's undo stack (blocked on read-only paths), opens the hidden workbench filter on `Ctrl+F` (ADR 0050), resolves `selectedKey()` to the nearest visible enclosing card when the cursor lies inside a closed procedure frame, collapsed region, or procedure `docBlock`, navigates `visible()` nodes with `ArrowUp`/`ArrowDown`/`Home`/`End`, toggles procedure code frames on `Enter`/`Space`/`F2`, opens inline editing on nested statements/`raw`/header conditions via `beginEdit`, deletes with `Delete`, and drops kept stale edits with `Escape` from anywhere in the view. Every write path (`beginEdit`, `commitEdit`, `commitCondition`, `formatLines`, `move`, `wrap`, `remove`, `addNewRegion`, card/snippet drop, Palette insert) enforces `isPathReadOnly(props.path)` fail-closed (ADR 0056). `leaveBlocksForNav` saves `scrollTopByPath` and pushes Back/Forward anchors when jumping to Source, local procedures, or cross-file call targets (displaying cross-folder paths with `relativeInWorkspace`).
+- For `REQ-11` through `REQ-14`, `App.tsx` keeps `GraphView` persistently mounted once opened (`display: none` when editors are active, tab strip visible per ADR 0027; bottom panel defaults hidden in Graph mode), resetting `graphMounted` on `workspaceKey()` change. `loadGraph` uses `ssl/callGraph` (L2/L4: `DoProc`, `ExecFunction`, `RunDS`, `Include`, `CreateUdObject`, `Method`, `Inherit`, plus unresolved targets merged into one `(unresolved)` box) and `backend.sizes()`, filtering `.ssl-studio/` scratch files (`notAScript`), with a capped (`MAX_PROCEDURES = 3000`) `workspace/symbol` + `references` fallback. In multi-root workspaces (ADR 0056), Call Graph labels and groups scripts via `relativeInWorkspace(path)` (`<folder>/<rel>`), keys saved folds on `workspaceKey()`, and automatically refreshes and re-runs `openingFolds` when workspace folders are added or removed. Pre-layout transforms (ADR 0011) apply scope filtering, ticket subgraph narrowing, `withoutUnresolved`, script/folder folding, folder-edge gathering (`GATHER_FROM = 3`), block-layout edges (`BLOCK_FROM = 6`), and dual-direction ELK (`RIGHT` vs `DOWN` up to `BOTH_WAYS_UP_TO = 250`, picking `fitShare > 1.1x`). Every ELK layout passes through `layoutGate` (`ASK_ABOVE = 250`, deferring prompts via `heldUnseen` when hidden and reverting via `goBack` on Cancel).
+- For `REQ-15` through `REQ-19`, the Excalidraw/Miro-style canvas (ADR 0032) supports cursor-anchored `wheelZoom` (ignoring sideways scroll), drag-pan, `Minimap` (`outOfSight`, `clearOf`), `FAR_UNDER = 0.6` semantic labels (`clearLabels`, click zooms in via `comeIn`), `nodeClicks` (`PAN_PX = 3`, `secondClick` survives single-click relayout), hover/keyboard call-lighting (`lit`, `beside`, live `said` bar), ADR 0050 `Finder` (`Ctrl+F`, combobox/listbox, top 8 matches), `Legend`/`Keys` (`?`) popovers, `Shift+F10`/right-click node context menu, accessible `Graph | List` toggle (`callList`/`aroundFocus`), ticket highlight/+1-hop subgraph, Impact / Blast-Radius drawer (`computeImpactAnalysis`, `hops` `1..6`, async schema scan up to `24` files when `hasSchemaTables`, folder-aware test script discovery & open, ADR 0008 `formatImpactMarkdown` Copy & RO-safe Append to ticket, plus a top-center searchable `quickPick()` over tickets, scripts, and procedures whenever Impact is invoked with no active ticket or focused node), and `Save picture…` SVG export (`pictureOf`, `savePicture`, which refuses immediately with the read-only folder notice before prompting when Primary is read-only and guards workspace switches across async prompts).
+- For `REQ-20` through `REQ-22`, `Palette.tsx` dynamically renders SSL `TEMPLATES` + `knowledge/snippets` (routing clicks/Enter via `blocksBridge` to the active `BlocksView` or visible Monaco editor, with resizable preview `palette.preview.h`) or Call Graph controls + ticket overlay + `Focus a script` list (via `graphBridge`) whenever `centerView === "graph"`.
+
+---
+
+## 3. Contracts, Settings & Knobs
+
+Feature-owned knobs (`KNOB-*`) and contracts (`CTR-*`). Global Settings UI, theme generation, shell chrome, and multi-root workspace management live in sibling specs linked below.
+
+| ID | Knob / Contract | Values / Default | Rules & bounds |
+| --- | --- | --- | --- |
+| `KNOB-01` | Center & tab mode | `editors`/`text` | `centerView` (`editors`/`graph`); per-tab SSL view `text`/`blocks` (tabs stay visible). |
+| `KNOB-02` | `graph.view` | `"graph"` (def) | `"graph"` or `"list"` (localStorage); toggles canvas vs accessible List hierarchy. |
+| `KNOB-03` | Graph filter | `all`, `depth:1` | `mode` (`all`/`cross`/`around`), `depth` UI `1..6` (clamped `0..20`), `dir` `both`/in/out. |
+| `KNOB-04` | `graph.folds:<ws>` | Opening auto-fold | Per-`workspaceKey()` `{scripts, folders}` JSON saved only after ELK succeeds. |
+| `KNOB-05` | `graph.unresolved` | `true` (def) | Boolean (localStorage); shows or hides `(unresolved)` targets and edges pre-layout. |
+| `KNOB-06` | `graph.gather` | `true` (def) | Boolean (localStorage); merges `>=GATHER_FROM` (`3`) calls to open folder into 1 edge. |
+| `KNOB-07` | Ticket overlay | `null`, `false` | Active `ticketHighlightKey` & `ticketSubgraphOnly` (+1-hop filter). |
+| `KNOB-08` | Impact hops | `4` (def), `1..6` | Blast-radius BFS depth (`1..6`); async schema scan capped at `24` files. |
+| `KNOB-09` | Blocks filter/fold | `""`, auto-fold | ADR 0050 hidden filter; `Collapse all` keeps regions open; `Expand code` opens all. |
+| `KNOB-10` | `palette.preview.h` | `190px` (def) | Resizable Palette preview dock height clamped `80..440px` in localStorage. |
+| `KNOB-11` | Blocks thresholds | Module constants | `OUTLINE_OVER_LINES=300`, `EDIT_BOX_SHARE=0.6`, `READ_WITHIN_MS=2000`. |
+| `KNOB-12` | Graph thresholds | Module constants | `FOLD_ABOVE=40`, `FOLD_DIRS=24`, `ASK_ABOVE=250`, `BLOCK=6`, `FAR=0.6`, `MAX_PROCS=3000`. |
+| `CTR-01` | Zero SSL parsing | ADR 0003 | `src/view/blocks/*` & `src/view/graph/*` never parse, tokenize, or format SSL locally. |
+| `CTR-02` | Cover & 1 undo | ADR 0002, 0010 | `coveredLines` covers `1..N` w/o gaps/overlap; edit + range format = 1 Monaco undo step. |
+| `CTR-03` | Raw & format guard | ADR 0002 | `cutOut` skips `raw` spans; `formatStaysWithin` drops out-of-run edits; `raw` stays exact. |
+| `CTR-04` | DocBlock binding | Card integrity | `cardOf`, `cardMove`, `dropLine`, `wrap`, `remove` never split `docBlock` from procedure. |
+| `CTR-05` | Drag & bridge safe | Source contracts | Cross-file `CARD_DRAG_MIME` ignored; bridges unregister; Blocks never imports `commands`. |
+| `CTR-06` | Read-only guard | ADR 0056 | Every Blocks/Palette/Impact write & `savePicture` checks RO fail-closed before mutation. |
+| `CTR-07` | Multi-root paths | ADR 0056 | Graph paths use `relativeInWorkspace`; folds/mount/Blocks caches key by `workspaceKey`. |
+| `CTR-08` | Scratch & L4 edges | `loadGraph` | Filters `.ssl-studio/` scratch scripts; preserves L4 class edges distinct from calls. |
+| `CTR-09` | SVG export hygiene | `pictureOf` | Strips `.g-far`/`.g-edge-hit` interactive layers & XML-escapes embedded CSS/bg values. |
+| `CTR-10` | Impact MD tables | ADR 0008 | `formatImpactMarkdown` emits valid Markdown w/ `<=4`-col ADR 0008 tables. |
+| `CTR-11` | 27-theme AA & UI | ADR 0007, 0032 | `>=4.5:1` text / `>=3:1` edge contrast across 27 themes (incl. Split Warm), Codicons. |
+| `CTR-12` | Public repo guard | `AGENTS.md` | Zero work STARLIMS code, deployment hosts, staff names, transcripts, or secrets in repo. |
+
+**Cross-cutting contracts (linked, not duplicated):**
+- LSP process lifecycle, `ssl/syntaxTree` / `ssl/callGraph` capability flags, and Monaco model ownership: [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md)
+- Multi-root workspace roots, `workspaceKey()`, `relativeInWorkspace()`, per-folder `effectiveSettingsForPath()`, and fail-closed read-only folders: [Multi-Root Workspaces](multi-root-workspaces.md)
+- 27-theme OKLCH generation, Split Warm editor re-scoping, and panel/layout settings: [Settings, Themes & Customizations](settings-themes-and-customizations.md)
+- `CenterTabStrip`, panel docking (`panels/registry.ts`), dialog/QuickPick FIFO queue, and shell shortcut routing: [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+- Custom LSP request schemas (`L1`–`L5`, `L10`): [docs/LSP-REQUESTS.md](../LSP-REQUESTS.md)
+
+---
+
+## 4. States & Failure Modes
+
+Lifecycle states (`STATE-*`) and error/recovery modes (`ERR-*`).
+
+| ID | State / Trigger | Expected | Recovery |
+| --- | --- | --- | --- |
+| `STATE-01` | LSP offline/silent | Blocks notice | Shows non-editable status while LSP stopped/starting/silent; reloads on `running`/reply. |
+| `STATE-02` | Stale tree drift | Edit guarded | Version mismatch (`!isTreeFresh`) blocks edits & keeps open inline box until fresh/`Esc`. |
+| `STATE-03` | Blocks session mem | Per-`workspaceKey` | Clears folds/code-open/scroll caches on workspace switch; restores scroll on tab return. |
+| `STATE-04` | Graph hidden mount | `display:none` | Preserves pan/zoom/folds/focus/impact across tab jumps; defers gate prompt (`heldUnseen`). |
+| `STATE-05` | WS/folder change | Abort & refresh | Aborts `loadGraph`, resets on `workspaceKey` change, refreshes & re-gates on folder edit. |
+| `STATE-06` | `layoutGate` flow | Gate `>250` nodes | Confirm raises `agreedNodes` & runs ELK; Cancel `goBack` keeps prior picture w/o re-ELK. |
+| `STATE-07` | Indexing/truncated | Notice banner | Shows indexing/cap notice when `indexing: true` or `>3000` fallback procs; offers Refresh. |
+| `STATE-08` | Empty & cycles | Safe render/BFS | Renders empty state on 0 scripts/calls/matches; visited sets prevent cycle infinite loops. |
+| `STATE-09` | Async & edit races | Seq / single-edit | Blocks second inline editor while one stays open; async format/read/ELK/save drop stale. |
+| `ERR-01` | `syntaxTree` error | Banner + Retry | Shows Blocks error banner w/ Retry; `RegionBoundary` isolates render errors to one pane. |
+| `ERR-02` | `callGraph` error | Banner + Retry | Shows Graph load error w/ Retry; ignores aborted fetches from workspace switch or LSP stop. |
+| `ERR-03` | ELK layout error | Status notice | Displays `Layout failed: ...` progress message and clears it on the next successful layout. |
+| `ERR-04` | Bad region name | Re-prompt safely | `regionNameRefusal` rejects blank/whitespace-only, `;` & `\r`/`\n` names before mutating. |
+| `ERR-05` | Empty condition | Refuse & notify | `commitCondition` refuses empty trimmed condition with text-edit hint; file stays untouched. |
+| `ERR-06` | Drift during modal | Abort wrap/delete | Re-checks `beforeVer`, `within(card)` & RO after `ask`/`choose`; notifies if drifted. |
+| `ERR-07` | Bad/binary snippet | Safe skip/notify | `dropSnippetFile` catches read errors w/ notice and skips binary files without mutating. |
+| `ERR-08` | SVG write/exists | Clear error | `savePicture` guards WS switch & surfaces collision/IO error without overwriting blindly. |
+| `ERR-09` | Read-only write | Refuse & notify | Blocks edits/inserts/ticket-append & RO Primary `savePicture` w/ named unlock notice. |
+
+---
+
+## 5. Design Deltas
+
+Append-only log of changes from the initial design.
+
+| Date | Change | Replaced | Why |
+| --- | --- | --- | --- |
+| `2026-12-05` | Initial brownfield | — | Drafted from ADRs `0002`–`0056`, `LSP-REQUESTS.md`, `UI-DESIGN.md`, code & tests. |
+| `2026-12-05` | Confirmed Q1-Q6 | Draft & B1-B7 | Locked per-folder drag fmt, MR Graph, region fold, proc keys, Impact QuickPick, RO SVG. |
+| `2026-12-05` | QA Pass 1 ratchet | 6 QA defects | Split Warm SVG bg, Class/Entry key trap, stale focus Impact, RO/WS async guards, defaults. |
+| `2026-12-05` | QA Pass 2 ratchet | 2 QA + P3 | Omit region/proc closers & filtered entries, keep CodeNode :IF expanded, wrap Impact hdr. |
+| `2026-12-04` | QA Pass 3 ratchet | R1 & R2 | Impact header 130px wrap floor at 720px narrow drawer & synced Collapse all spec prose. |
+
+---
+
+## 6. Verification & Traceability
+
+Default-FAIL traceability matrix. All 64 IDs verified `PASS` on `2026-12-04` by deterministic suites and fresh read-only `qa-evaluator` (Pass 4) including live Chromium wide/narrow light/dark checks.
+
+| ID | Status | Layer | Proof / note |
+| --- | --- | --- | --- |
+| `REQ-01` | `PASS` | `unit, contract` | `test/blocksGraphAssurance.test.ts`, `test/blocks.test.ts` |
+| `REQ-02` | `PASS` | `unit, property` | `test/blocksGraphAssurance.test.ts`, `test/blocks.test.ts`, `test/r3aBlocksAndGraph.test.ts` |
+| `REQ-03` | `PASS` | `unit, live-ui` | `test/blocksGraphAssurance.test.ts`, `test/blocksBuilder.test.ts` |
+| `REQ-04` | `PASS` | `unit, state-machine` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `REQ-05` | `PASS` | `unit, live-ui` | `test/blocksGraphAssurance.test.ts`, `test/pass3LowsBlocksGraphCore.test.ts` |
+| `REQ-06` | `PASS` | `unit, state-machine` | `test/blocksGraphAssurance.test.ts`, `test/pass3MediumsBlocksGraphSearch.test.ts` |
+| `REQ-07` | `PASS` | `unit, property` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `REQ-08` | `PASS` | `unit, live-ui` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `REQ-09` | `PASS` | `unit, state-machine` | `test/blocksGraphAssurance.test.ts`, `test/blocksBuilder.test.ts` |
+| `REQ-10` | `PASS` | `unit, contract` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `REQ-11` | `PASS` | `unit, contract` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `REQ-12` | `PASS` | `unit, pairwise` | `test/blocksGraphAssurance.test.ts`, `test/graph.test.ts`, `test/r3aBlocksAndGraph.test.ts` |
+| `REQ-13` | `PASS` | `unit, pairwise` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `REQ-14` | `PASS` | `state-machine` | `test/blocksGraphAssurance.test.ts`, `test/pass4LowsGraphBlocks.test.ts` |
+| `REQ-15` | `PASS` | `unit, live-ui` | `test/blocksGraphAssurance.test.ts`, `test/canvas.test.ts`, `test/pass3LowsBlocksGraphCore.test.ts` |
+| `REQ-16` | `PASS` | `unit, live-ui` | `test/blocksGraphAssurance.test.ts`, `test/pass4LowsGraphBlocks.test.ts` |
+| `REQ-17` | `PASS` | `unit, live-ui` | `test/blocksGraphAssurance.test.ts`, `test/callList.test.ts` |
+| `REQ-18` | `PASS` | `unit, contract` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `REQ-19` | `PASS` | `unit, contract` | `test/blocksGraphViewAssurance.test.ts`, `test/r3aBlocksAndGraph.test.ts` |
+| `REQ-20` | `PASS` | `unit` | `test/blocksGraphViewAssurance.test.ts`, `test/r8bPanelsAndMenus.test.ts` |
+| `REQ-21` | `PASS` | `unit, live-ui` | `test/blocksGraphViewAssurance.test.ts`, `test/r8bPanelsAndMenus.test.ts` |
+| `REQ-22` | `PASS` | `unit, live-ui` | `test/blocksGraphViewAssurance.test.ts` |
+| `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/blocksGraphViewAssurance.test.ts`, `test/r8bPanelsAndMenus.test.ts` |
+| `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/blocksGraphAssurance.test.ts`, `test/callList.test.ts` |
+| `KNOB-03` | `PASS` | `pairwise` | `test/blocksGraphAssurance.test.ts`, `test/graph.test.ts` |
+| `KNOB-04` | `PASS` | `state-machine` | `test/blocksGraphViewAssurance.test.ts`, `test/pass3MediumsBlocksGraphSearch.test.ts` |
+| `KNOB-05` | `PASS` | `pairwise` | `test/blocksGraphAssurance.test.ts`, `test/graph.test.ts` |
+| `KNOB-06` | `PASS` | `pairwise` | `test/blocksGraphAssurance.test.ts`, `test/graph.test.ts` |
+| `KNOB-07` | `PASS` | `pairwise` | `test/blocksGraphAssurance.test.ts`, `test/planAndGraphBridges.test.ts` |
+| `KNOB-08` | `PASS` | `pairwise` | `test/blocksGraphAssurance.test.ts`, `test/planAndGraphBridges.test.ts` |
+| `KNOB-09` | `PASS` | `pairwise, live-ui` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `KNOB-10` | `PASS` | `unit` | `test/blocksGraphViewAssurance.test.ts`, `test/r8bPanelsAndMenus.test.ts` |
+| `KNOB-11` | `PASS` | `unit` | `test/blocksGraphAssurance.test.ts`, `test/pass4MainLowsBlocks.test.ts` |
+| `KNOB-12` | `PASS` | `unit` | `test/blocksGraphAssurance.test.ts`, `test/pass3MediumsBlocksGraphSearch.test.ts` |
+| `CTR-01` | `PASS` | `contract` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `CTR-02` | `PASS` | `contract, property` | `test/blocksGraphAssurance.test.ts`, `test/blocks.test.ts` |
+| `CTR-03` | `PASS` | `contract, property` | `test/blocksGraphAssurance.test.ts`, `test/pass4Regressions.test.ts` |
+| `CTR-04` | `PASS` | `contract` | `test/blocksGraphAssurance.test.ts`, `test/pass3MediumsBlocksGraphSearch.test.ts` |
+| `CTR-05` | `PASS` | `contract` | `test/blocksGraphViewAssurance.test.ts`, `test/editorBlocksReference.test.ts` |
+| `CTR-06` | `PASS` | `contract` | `test/blocksGraphViewAssurance.test.ts`, `test/multiRootUi.test.ts` |
+| `CTR-07` | `PASS` | `contract` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `CTR-08` | `PASS` | `contract` | `test/blocksGraphAssurance.test.ts`, `test/graph.test.ts` |
+| `CTR-09` | `PASS` | `contract` | `test/blocksGraphViewAssurance.test.ts`, `test/r3aBlocksAndGraph.test.ts` |
+| `CTR-10` | `PASS` | `contract` | `test/blocksGraphAssurance.test.ts`, `test/planAndGraphBridges.test.ts` |
+| `CTR-11` | `PASS` | `contract, live-ui` | `test/blocksGraphViewAssurance.test.ts`, `test/r9cCssLayoutA11y.test.ts` |
+| `CTR-12` | `PASS` | `contract` | `test/blocksGraphViewAssurance.test.ts` |
+| `STATE-01` | `PASS` | `state-machine` | `test/blocksGraphAssurance.test.ts`, `test/pass3MediumsBlocksGraphSearch.test.ts` |
+| `STATE-02` | `PASS` | `state-machine` | `test/blocksGraphAssurance.test.ts`, `test/pass3MediumsBlocksGraphSearch.test.ts` |
+| `STATE-03` | `PASS` | `state-machine` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `STATE-04` | `PASS` | `state-machine` | `test/blocksGraphViewAssurance.test.ts`, `test/pass4LowsGraphBlocks.test.ts` |
+| `STATE-05` | `PASS` | `state-machine` | `test/blocksGraphViewAssurance.test.ts`, `test/r3aBlocksAndGraph.test.ts` |
+| `STATE-06` | `PASS` | `state-machine` | `test/blocksGraphAssurance.test.ts`, `test/pass4LowsGraphBlocks.test.ts` |
+| `STATE-07` | `PASS` | `state-machine` | `test/blocksGraphAssurance.test.ts`, `test/graph.test.ts` |
+| `STATE-08` | `PASS` | `unit, property` | `test/blocksGraphAssurance.test.ts`, `test/planAndGraphBridges.test.ts` |
+| `STATE-09` | `PASS` | `state-machine` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `ERR-01` | `PASS` | `unit` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `ERR-02` | `PASS` | `unit` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `ERR-03` | `PASS` | `unit` | `test/blocksGraphViewAssurance.test.ts`, `test/pass3LowsBlocksGraphCore.test.ts` |
+| `ERR-04` | `PASS` | `unit` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `ERR-05` | `PASS` | `unit` | `test/blocksGraphAssurance.test.ts`, `test/blocksGraphViewAssurance.test.ts` |
+| `ERR-06` | `PASS` | `unit, state-machine` | `test/blocksGraphViewAssurance.test.ts` |
+| `ERR-07` | `PASS` | `unit` | `test/blocksGraphViewAssurance.test.ts` |
+| `ERR-08` | `PASS` | `unit` | `test/blocksGraphViewAssurance.test.ts` |
+| `ERR-09` | `PASS` | `unit` | `test/blocksGraphViewAssurance.test.ts` |
+
+---
+
+## 7. Open Questions & Ambiguities
+
+- None. All Phase 1 product-intent questions (`Q1`–`Q6`), inferred behavior groups (`I1`–`I6`), and unambiguous defects (`B1`–`B7`) were confirmed by the user on `2026-12-05` and incorporated into Sections 1–4 above.

@@ -280,7 +280,7 @@ export function StatusBar() {
 				const text = doc.model.getValue();
 				if (md) setMdStats(markdownStats(text));
 				if (plan) setPlanSteps(planStepSummary(text));
-				if (table) setTableStats(tableGridSummary(text));
+				if (table) setTableStats(tableGridSummary(text, p));
 			};
 			refresh();
 			const sub = doc.model.onDidChangeContent(() => {

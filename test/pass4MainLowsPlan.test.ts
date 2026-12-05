@@ -503,7 +503,7 @@ let runFileText: string | undefined;
 /** By path: how many more reads of the file are answered before they are refused. */
 let readsLeft = new Map<string, number>();
 
-type SetUp = { plan?: Plan; units?: Unit[]; models?: unknown[]; model?: string; reply?: (prompt: string) => unknown; files?: Record<string, string>; unreadable?: string[]; runFileText?: string; budget?: string };
+type SetUp = { plan?: Plan; units?: Unit[]; models?: unknown[]; model?: string; reply?: (prompt: string) => unknown; files?: Record<string, string>; unreadable?: string[]; runFileText?: string; budget?: string; choose?: (prompt: string, options?: string[]) => string | null };
 
 /**
  * The plan with its approved doc on disk, a language server that answers, and an opencode that writes each
@@ -552,9 +552,9 @@ async function setUp(opts: SetUp = {}) {
 		questions.push(prompt);
 		return opts.budget ?? null;
 	};
-	chooseHandler = (prompt) => {
+	chooseHandler = (prompt, options) => {
 		questions.push(prompt);
-		return null;
+		return opts.choose ? opts.choose(prompt, options) : null;
 	};
 	(session as any).analyze = async (text: string) => ({ diagnostics: [], symbols: proceduresIn(text), timedOut: false });
 	(session as any).scratchTree = async (text: string) => treeOf(text);
@@ -1315,10 +1315,16 @@ describe("pass 4, lows on main: a build, its review and its test script, with op
 
 		test("B7-12: tests from a model opencode does not list are not called a local model's draft", async () => {
 			const LABEL = "A draft from a local model";
-			const unlisted = await testsReview({ models: [local, paid], model: "openrouter/not-listed" });
+			const unlisted = await testsReview({
+				models: [local, paid],
+				model: "openrouter/not-listed",
+				choose: (_prompt, options) => options?.[0] ?? null,
+			});
+			expect(questions.some((q) => q.includes("openrouter/not-listed") && /not a local model/i.test(q))).toBe(true);
 			expect(unlisted.checks!.some((check) => check.label === LABEL)).toBe(false);
 			putAside(unlisted);
 			const listed = await testsReview({ models: [local, paid] });
+			expect(questions).toHaveLength(0);
 			expect(listed.checks!.some((check) => check.label === LABEL)).toBe(true);
 			putAside(listed);
 		});

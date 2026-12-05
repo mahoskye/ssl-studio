@@ -4,9 +4,10 @@
 // - Registries (.csv, .tsv): ticket-filtered rows (when hovered from a ticket's "The work for" section) or table preview
 // - Code / text files (.ssl, .sql, .json, .toml, ...): clean syntax-ready code snippet
 import { marked } from "marked";
-import { parseCsv } from "../../shared/csv";
+import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { frontMatter, one } from "../../shared/frontMatter";
 import { findHeadingLine } from "../../shared/markdownEdit";
+import { isFenceClose, matchFenceOpen, unclosedFenceIn, type FenceOpener } from "../../shared/markdownFences";
 import { docByName, namedLink } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, relativePath, relativeTo, resolvePath } from "../../shared/paths";
 import { registryTitle, toneOf } from "../../shared/projectDocs";
@@ -14,7 +15,7 @@ import { keysIn } from "../../shared/registryTickets";
 import { backend } from "../backend";
 import { isPlanPath, parsePlan } from "../plan/model";
 import { docs } from "../project";
-import { canonical, documents, state } from "../state";
+import { canonical, documents, folderForPath, state } from "../state";
 import { sanitizeRendered } from "./cmLiveShared";
 import { languageFor } from "./languages";
 import { resolveCodeLanguage } from "./markdownCode";
@@ -105,7 +106,7 @@ function renderPlanPreview(raw: string, path: string): Omit<HoverPreviewData, "p
 }
 
 function renderCsvPreview(raw: string, path: string, filterTicket?: string): Omit<HoverPreviewData, "path" | "relPath"> | null {
-	const table = parseCsv(raw);
+	const table = parseCsv(raw, { prefer: csvDelimiterForPath(path) });
 	if (!table.header.length) return null;
 	const ticketCol = table.header.findIndex((h) => h.text.trim().toLowerCase() === "ticket" || h.text.trim().toLowerCase() === "tickets");
 	let rows = table.rows;
@@ -141,19 +142,10 @@ function renderCsvPreview(raw: string, path: string, filterTicket?: string): Omi
 	};
 }
 
-/** Closes any unclosed fenced code block left open by slicing a preview to N lines. */
+/** Closes any unclosed fenced code block left open by slicing a preview to N lines (CommonMark §4.5). */
 function closeDanglingFence(slice: string): string {
-	let openFence: string | null = null;
-	for (const line of slice.split(/\r?\n/)) {
-		const trimmed = line.trimStart();
-		if (!openFence) {
-			const m = /^(`{3,}|~{3,})/.exec(trimmed);
-			if (m) openFence = m[1]![0]!.repeat(m[1]!.length);
-		} else if (trimmed.startsWith(openFence) && new RegExp(`^${openFence[0]}{${openFence.length},}\\s*$`).test(trimmed)) {
-			openFence = null;
-		}
-	}
-	return openFence ? `${slice}\n${openFence}` : slice;
+	const open = unclosedFenceIn(slice);
+	return open ? `${slice}\n${open.ch.repeat(open.len)}` : slice;
 }
 
 /** Extracts just the requested heading section (stopping at the next heading of equal or higher level outside fenced code). */
@@ -162,22 +154,22 @@ function sliceHeadingSection(raw: string, startLine: number): string {
 	const headingLine = lines[startLine - 1] ?? "";
 	const m = /^\s*(#{1,6})\s+/.exec(headingLine);
 	const level = m ? m[1]!.length : 6;
-	let openFence: string | null = null;
+	let openFence: FenceOpener | null = null;
 	let endIdx = lines.length;
 	for (let i = startLine; i < lines.length; i++) {
-		const trimmed = lines[i]!.trimStart();
+		const line = lines[i]!;
 		if (!openFence) {
-			const fm = /^(`{3,}|~{3,})/.exec(trimmed);
-			if (fm) {
-				openFence = fm[1]![0]!.repeat(fm[1]!.length);
+			const opened = matchFenceOpen(line);
+			if (opened) {
+				openFence = opened;
 				continue;
 			}
-			const hm = /^#{1,6}(?=\s)/.exec(trimmed);
+			const hm = /^#{1,6}(?=\s)/.exec(line.trimStart());
 			if (hm && hm[0].length <= level) {
 				endIdx = i;
 				break;
 			}
-		} else if (trimmed.startsWith(openFence) && new RegExp(`^${openFence[0]}{${openFence.length},}\\s*$`).test(trimmed)) {
+		} else if (isFenceClose(line, openFence)) {
 			openFence = null;
 		}
 	}
@@ -206,7 +198,8 @@ function buildFinishMarkdownOptions(path: string): { tickets: TicketRef[]; named
 }
 
 async function resolveWorkspaceEmbed(inner: string, fromPath: string): Promise<TransclusionLoaderResult | null> {
-	const root = state.workspace?.root;
+	const primaryRoot = state.workspace?.root;
+	const ownerRoot = folderForPath(fromPath)?.path ?? primaryRoot;
 	const bar = inner.indexOf("|");
 	const rawTarget = (bar < 0 ? inner : inner.slice(0, bar)).trim();
 	const alias = bar < 0 ? undefined : inner.slice(bar + 1).trim() || undefined;
@@ -218,17 +211,17 @@ async function resolveWorkspaceEmbed(inner: string, fromPath: string): Promise<T
 	const heading = selfHeading ?? parsed?.heading;
 	if (selfHeading) {
 		targetPath = fromPath;
-	} else if (parsed && root) {
-		const found = docByName(parsed.name, docs(), root);
+	} else if (parsed && (ownerRoot || primaryRoot)) {
+		const found = primaryRoot ? docByName(parsed.name, docs(), primaryRoot) : null;
 		if (found) {
 			targetPath = found.path;
-		} else if (parsed.name.includes("/") || /\.[a-z0-9]{1,8}$/i.test(parsed.name)) {
+		} else if (ownerRoot && (parsed.name.includes("/") || /\.[a-z0-9]{1,8}$/i.test(parsed.name))) {
 			const relCand = resolvePath(dirName(fromPath), parsed.name);
-			const rootCand = resolvePath(root, parsed.name.replace(/^\/+/, ""));
-			if (isInside(root, relCand)) {
+			const rootCand = resolvePath(ownerRoot, parsed.name.replace(/^\/+/, ""));
+			if (isInside(ownerRoot, relCand)) {
 				targetPath = relCand;
-				if (isInside(root, rootCand) && canonical(rootCand) !== canonical(relCand)) fallbackPath = rootCand;
-			} else if (isInside(root, rootCand)) {
+				if (isInside(ownerRoot, rootCand) && canonical(rootCand) !== canonical(relCand)) fallbackPath = rootCand;
+			} else if (isInside(ownerRoot, rootCand)) {
 				targetPath = rootCand;
 			}
 		}
@@ -348,7 +341,7 @@ export function buildFootnoteHoverPreview(rawDoc: string, docPath: string, footn
 	const html = def.text ? finishMarkdown(cleanHtml, { tickets, named }) : cleanHtml;
 	return {
 		path: docPath,
-		relPath: relativeTo(state.workspace?.root, docPath),
+		relPath: relativeTo(folderForPath(docPath)?.path ?? state.workspace?.root, docPath),
 		title: `Footnote [${footnoteId}]`,
 		kind: "markdown",
 		badge: `Line ${def.line}`,
@@ -389,7 +382,7 @@ export async function buildHoverPreview(
 ): Promise<HoverPreviewData | null> {
 	const raw = await readText(path);
 	if (!raw.trim()) return null;
-	const relPath = relativeTo(state.workspace?.root, path);
+	const relPath = relativeTo(folderForPath(path)?.path ?? state.workspace?.root, path);
 
 	if (/\.(md|markdown)$/i.test(path)) {
 		return { path, relPath, ...(await renderMarkdownPreview(raw, path, options)) };
@@ -398,7 +391,7 @@ export async function buildHoverPreview(
 		const planPreview = renderPlanPreview(raw, path);
 		return planPreview ? { path, relPath, ...planPreview } : null;
 	}
-	if (/\.(csv|tsv)$/i.test(path)) {
+	if (/\.(csv|tsv|tab)$/i.test(path)) {
 		const csvPreview = renderCsvPreview(raw, path, options.ticket);
 		return csvPreview ? { path, relPath, ...csvPreview } : null;
 	}

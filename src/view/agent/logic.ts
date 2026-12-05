@@ -130,7 +130,7 @@ function fenceLangFor(file: string): string {
 	if (/\.(md|markdown)$/.test(lower)) return "markdown";
 	if (/\.(json|jsonc)$/.test(lower)) return "json";
 	if (/\.(xml|xfd|xsd|xsl|wsdl|config|svg)$/.test(lower)) return "xml";
-	if (/\.(csv|tsv)$/.test(lower)) return "csv";
+	if (/\.(csv|tsv|tab)$/.test(lower)) return "csv";
 	if (/\.ya?ml$/.test(lower)) return "yaml";
 	if (/\.toml$/.test(lower)) return "toml";
 	if (/\.tsx?$/.test(lower)) return "typescript";

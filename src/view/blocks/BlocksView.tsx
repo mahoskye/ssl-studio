@@ -23,7 +23,7 @@ import { lspAnswering, session } from "../lsp/session";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { noteCursor } from "../navigation";
 import { docs, isMarkdown } from "../project";
-import { canonical, documents, folderForPath, isPathReadOnly, notify, openFile, readOnlyFolderForPath, setState, state } from "../state";
+import { canonical, documents, effectiveSettingsForPath, folderForPath, isPathReadOnly, notify, openFile, readOnlyFolderForPath, relativeInWorkspace, setState, state, workspaceKey } from "../state";
 import { registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
 import {
 	baseIndentOf,
@@ -32,6 +32,7 @@ import {
 	cardMove,
 	cardOf,
 	chooseCardPlacement,
+	collectVisibleBlocks,
 	cutOut,
 	dedentForDisplay,
 	dropLine,
@@ -50,12 +51,13 @@ import {
 	parseDocBlockSummary,
 	parseParamDefaults,
 	parseVisibilityAnnotation,
-	pathTo,
 	procedureGroups,
 	rawSpans,
 	regionNameRefusal,
 	relocateCard,
+	resolveBlockKeyAction,
 	resolveRelocateTarget,
+	resolveVisibleSelectionKey,
 	spanAfterSwap,
 	splitHeader,
 	staleNotice,
@@ -65,6 +67,7 @@ import {
 	treeFromSyntax,
 	type CardCallRef,
 	type CardCallerRef,
+	type EntryCardDescriptor,
 	type FoldMemory,
 	type Node,
 	type ProcCallInfo,
@@ -194,7 +197,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		timer = undefined;
 	});
 	// Clear per-file fold & expanded-code memory when switching workspaces.
-	const workspaceRoot = createMemo(() => state.workspace?.root);
+	const workspaceRoot = createMemo(() => workspaceKey() || state.workspace?.root);
 	createEffect(
 		() => workspaceRoot(),
 		(root) => {
@@ -337,10 +340,12 @@ export function BlocksView(props: { path: string; group: number }) {
 		// Follows the text cursor of whichever group shows this file: side by side, the blocks track the text.
 		const active = state.groups[state.activeGroup]?.active;
 		if (!tree.root || active !== props.path) return null;
-		const path = pathTo(tree.root, state.cursor.line);
-		// A comment is drawn as one block: a cursor on any of its lines selects the comment.
-		const comment = path.findIndex((n) => n.kind === "comment");
-		return (comment >= 0 ? path[comment] : path.at(-1))?.key ?? null;
+		return resolveVisibleSelectionKey(
+			tree.root,
+			state.cursor.line,
+			visible(),
+			(node) => ownerProcedureOf(node)?.key ?? entryByNodeKey().get(node.key)?.anchorKey ?? bannerOwnerByKey().get(node.key) ?? null,
+		);
 	};
 	const clampLine = (line: number) => {
 		const model = doc()?.model;
@@ -561,7 +566,9 @@ export function BlocksView(props: { path: string; group: number }) {
 	// Live call relationships from starlims-lsp (`ssl/callGraph`) for procedure & entry cards.
 	const [callsRetry, setCallsRetry] = createSignal(0);
 	let callsRetryTimer: ReturnType<typeof setTimeout> | undefined;
+	let callsDisposed = false;
 	onCleanup(() => {
+		callsDisposed = true;
 		clearTimeout(callsRetryTimer);
 		callsRetryTimer = undefined;
 	});
@@ -580,9 +587,11 @@ export function BlocksView(props: { path: string; group: number }) {
 			const { path, model, attempt } = untrack(() => ({ path: props.path, model: doc()?.model, attempt: callsRetry() }));
 			if (!model || model.isDisposed()) return new Map();
 			const res = await session.request("ssl/callGraph", { textDocument: { uri: model.uri.toString() } }).catch(() => null);
-			if (res?.indexing && attempt < 5) {
+			if (!callsDisposed && res?.indexing && attempt < 5) {
 				clearTimeout(callsRetryTimer);
-				callsRetryTimer = setTimeout(() => setCallsRetry((v) => v + 1), 600);
+				callsRetryTimer = setTimeout(() => {
+					if (!callsDisposed) setCallsRetry((v) => v + 1);
+				}, 600);
 			}
 			return extractScriptCalls(res, path, (uri) => monaco.Uri.parse(uri).fsPath, canonical);
 		},
@@ -684,7 +693,7 @@ export function BlocksView(props: { path: string; group: number }) {
 	 */
 	const formatLines = async (start: number, end: number, raw: Span[] = []) => {
 		const model = doc()?.model;
-		if (!model || model.isDisposed()) return;
+		if (!model || model.isDisposed() || isPathReadOnly(props.path)) return;
 		try {
 			// Asked only of a server that is running. One that is starting would be waited for, with the undo step
 			// open all the while, and one that is stopped has no answer: the edit then stands as it was written.
@@ -693,11 +702,11 @@ export function BlocksView(props: { path: string; group: number }) {
 			const kept: monaco.editor.IIdentifiedSingleEditOperation[] = [];
 			for (const run of cutOut({ start: Math.max(1, start), end: Math.min(end, model.getLineCount()) }, raw)) {
 				const edits = await session.formatRanges(model, [[run.start - 1, run.end - 1]], model.getOptions());
-				if (model.isDisposed() || model.getVersionId() !== version) return;
+				if (model.isDisposed() || isPathReadOnly(props.path) || model.getVersionId() !== version) return;
 				const before = model.getLinesContent();
 				if (edits.length && formatStaysWithin(before, linesWithEdits(before, edits), run)) kept.push(...edits);
 			}
-			if (kept.length) model.pushEditOperations([], kept, () => null);
+			if (kept.length && !isPathReadOnly(props.path)) model.pushEditOperations([], kept, () => null);
 		} catch {
 			// The edit stands unformatted; format on save will tidy it.
 		} finally {
@@ -762,7 +771,13 @@ export function BlocksView(props: { path: string; group: number }) {
 			name = await ask("Name of the new region", name);
 		}
 		if (!name) return;
+		name = name.trim();
+		if (!name) return;
 		if (model.isDisposed() || doc()?.model !== model) return;
+		if (isPathReadOnly(props.path)) {
+			const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
+			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit blocks.`);
+		}
 		if (model.getVersionId() !== beforeVer || !within(card)) return notify("The text changed while the name was asked for. Nothing was wrapped: try again.");
 		const body = lines(card);
 		// What the server could not read in the card is a line further down under the region's first line.
@@ -782,6 +797,10 @@ export function BlocksView(props: { path: string; group: number }) {
 		const what = n.name ? `${n.name}${card.start < n.start ? " and its doc block" : ""}` : `lines ${n.start}-${n.end}`;
 		if ((await choose(`Delete ${what}? Undo brings it back.`, ["Delete"], { danger: "Delete" })) !== "Delete") return;
 		if (model.isDisposed() || doc()?.model !== model) return;
+		if (isPathReadOnly(props.path)) {
+			const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
+			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit blocks.`);
+		}
 		if (model.getVersionId() !== beforeVer || !within(card)) return notify("The text changed while this was asked. Nothing was deleted: try again.");
 		// The two lines that meet once the card is gone are formatted, but not one the server could not read: the
 		// line above stays where it was, the line below moves up to where the card began.
@@ -845,6 +864,11 @@ export function BlocksView(props: { path: string; group: number }) {
 	/** Replaces only the condition, then formats the statement's own line: one undo takes back both. */
 	const commitCondition = (n: Node, value: string) => {
 		if (editing() !== conditionKey(n)) return;
+		if (isPathReadOnly(props.path)) {
+			setEditing(null);
+			const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
+			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`);
+		}
 		const model = doc()?.model;
 		// The field stays open with what was typed when the edit cannot be made now, and says why. Closed first,
 		// as it was, what was typed was gone without a word whenever the language server was stopped or restarting.
@@ -864,6 +888,11 @@ export function BlocksView(props: { path: string; group: number }) {
 	};
 	const commitEdit = (n: Node, text: string) => {
 		if (editing() !== n.key) return;
+		if (isPathReadOnly(props.path)) {
+			setEditing(null);
+			const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
+			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`);
+		}
 		const model = doc()?.model;
 		// As for a condition: the editor stays open with what was typed, and says why the edit is not made yet.
 		const gone = !model || model.isDisposed();
@@ -977,7 +1006,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (targetLine === null) return;
 		const moved = relocateCard(content, card, targetLine);
 		if (!moved) return;
-		const autoFormat = Boolean(state.settings.formatOnSave);
+		const autoFormat = Boolean(effectiveSettingsForPath(props.path).formatOnSave);
 		const raw = autoFormat ? rawSpans(tree.root, { start: moved.start, end: moved.end }).map(moved.mapSpan) : [];
 		replaceLines(moved.start, moved.end, moved.lines.join("\n"), !autoFormat);
 		noteOwnEdit();
@@ -1119,12 +1148,18 @@ export function BlocksView(props: { path: string; group: number }) {
 		const model = doc()?.model;
 		if (!canChange(model)) return;
 		let name = await ask("Name of the new region");
-		while (name && regionNameRefusal(name)) {
-			notify(regionNameRefusal(name)!);
+		while (name && regionNameRefusal(name, "added")) {
+			notify(regionNameRefusal(name, "added")!);
 			name = await ask("Name of the new region", name);
 		}
 		if (!name) return;
+		name = name.trim();
+		if (!name) return;
 		if (model.isDisposed() || doc()?.model !== model) return;
+		if (isPathReadOnly(props.path)) {
+			const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
+			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit blocks.`);
+		}
 		insertRawAt(endLine(), `\n/* region ${name};\n\n/* endregion;\n`);
 	};
 	const scrollToLocalProcedure = (procName: string, fromLine?: number) => {
@@ -1174,7 +1209,7 @@ export function BlocksView(props: { path: string; group: number }) {
 				label: c.name,
 				icon: c.local ? "symbol-method" : "go-to-file",
 				description: `Line ${c.line}`,
-				detail: c.local ? "This script" : relativeTo(state.workspace?.root, c.path).replace(/\\/g, "/"),
+				detail: c.local ? "This script" : relativeInWorkspace(c.path).replace(/\\/g, "/"),
 			}));
 			const picked = await quickPick<CardCallerRef>({
 				title: `Callers of ${procName}`,
@@ -1212,13 +1247,15 @@ export function BlocksView(props: { path: string; group: number }) {
 		const annNode = group.find((n) => n.kind === "comment" && !n.doc);
 		return { group, docNode, annNode, card: { start: group[0]!.start, end: group.at(-1)!.end } };
 	};
-	const belongsToProcedureCard = (node: Node): boolean => {
-		if (node.kind === "procedure") return false;
+	const ownerProcedureOf = (node: Node): Node | null => {
+		if (node.kind === "procedure") return null;
 		const parent = parentOf(node);
-		if (!parent) return false;
+		if (!parent) return null;
 		const group = procedureGroups(parent.children).find((g) => g.includes(node));
-		return Boolean(group && group.length > 1 && group.at(-1)?.kind === "procedure");
+		const last = group && group.length > 1 ? group.at(-1) : undefined;
+		return last?.kind === "procedure" ? last : null;
 	};
+	const belongsToProcedureCard = (node: Node): boolean => Boolean(ownerProcedureOf(node));
 	const openWorkbenchFilter = () => {
 		setFilterOpen(true);
 		queueMicrotask(() => {
@@ -1340,30 +1377,138 @@ export function BlocksView(props: { path: string; group: number }) {
 		return { regions, procedures, matchedProcedures, isClass, totalLines };
 	});
 
-	/** Every block that is showing, top to bottom: folded regions and closed code frames stay skipped. */
-	const visible = () => {
-		const out: Node[] = [];
-		const walk = (n: Node) => {
-			for (const child of n.children) {
-				if (child.kind === "blank" || belongsToProcedureCard(child)) continue;
-				if (child.kind === "procedure") {
-					if (!procMatchesFilter(child)) continue;
-					out.push(child);
-					if (isCodeOpen(procCodeKey(child)) || hasRawInside(child)) walk(child);
-					continue;
-				}
-				if (child.kind === "region") {
-					if (!regionMatchesFilter(child)) continue;
-					out.push(child);
-					if (!isCollapsed(child)) walk(child);
-					continue;
-				}
-				out.push(child);
-				if (!isCollapsed(child) && child.kind !== "comment") walk(child);
+	/** Partitions top-level file nodes in exact source order, grouping loose executable statements into EntryCard(s). */
+	type WorkbenchSlot =
+		| { kind: "banner"; key: string; node: Node; span: Span; extraKeys: string[] }
+		| { kind: "entry"; key: string; nodes: Node[]; index: number; afterStructure: boolean; hasPriorMain: boolean }
+		| { kind: "node"; key: string; node: Node }
+		| { kind: "group"; key: string; group: Node[] };
+
+	const topLevelSlots = createMemo<WorkbenchSlot[]>(() => {
+		read();
+		const root = tree.root;
+		if (!root) return [];
+		const model = doc()?.model;
+		const fileLines = model && !model.isDisposed() ? model.getLinesContent() : [];
+		const slots: WorkbenchSlot[] = [];
+		const groups = procedureGroups(root.children);
+		let startIdx = 0;
+
+		// Merge contiguous leading comment nodes starting at line 1 (e.g. multi-line SSL Data Source headers)
+		// into a single FileBannerCard so the whole header renders cleanly as File header.
+		if (groups.length > 0 && groups[0]!.length === 1 && groups[0]![0]!.kind === "comment" && groups[0]![0]!.start === 1) {
+			const first = groups[0]![0]!;
+			let endLine = first.end;
+			const extraKeys: string[] = [];
+			startIdx = 1;
+			while (
+				startIdx < groups.length &&
+				groups[startIdx]!.length === 1 &&
+				groups[startIdx]![0]!.kind === "comment" &&
+				!groups[startIdx]![0]!.doc &&
+				groups[startIdx]![0]!.start === endLine + 1
+			) {
+				extraKeys.push(groups[startIdx]![0]!.key);
+				endLine = groups[startIdx]![0]!.end;
+				startIdx++;
 			}
+			slots.push({ kind: "banner", key: first.key, node: first, span: { start: first.start, end: endLine }, extraKeys });
+		}
+
+		let entryBuf: Node[] = [];
+		let entryIdx = 0;
+		let seenStructure = false;
+		let seenExecutableMain = false;
+		const flushEntry = () => {
+			if (entryBuf.some((n) => n.kind !== "blank")) {
+				const first = entryBuf.find((n) => n.kind !== "blank")!;
+				const isMain = summarizeEntryNodes(fileLines, entryBuf)?.kind === "main";
+				slots.push({
+					kind: "entry",
+					key: `entry:${first.start}`,
+					nodes: entryBuf,
+					index: entryIdx++,
+					afterStructure: seenStructure,
+					hasPriorMain: seenExecutableMain,
+				});
+				if (isMain) seenExecutableMain = true;
+			}
+			entryBuf = [];
 		};
-		if (tree.root) walk(tree.root);
-		return out;
+		for (let i = startIdx; i < groups.length; i++) {
+			const group = groups[i]!;
+			if (group.length > 1 || group[0]!.kind === "procedure") {
+				flushEntry();
+				seenStructure = true;
+				const proc = group.find((c) => c.kind === "procedure") ?? group[0]!;
+				slots.push(group.length > 1 ? { kind: "group", key: proc.key, group } : { kind: "node", key: proc.key, node: proc });
+				continue;
+			}
+			const node = group[0]!;
+			if (node.kind === "region" || node.kind === "raw" || (node.kind === "block" && node.classHead) || (node.kind === "comment" && node.start === 1)) {
+				flushEntry();
+				if (node.kind === "region") seenStructure = true;
+				slots.push({ kind: "node", key: node.key, node });
+				continue;
+			}
+			entryBuf.push(node);
+		}
+		flushEntry();
+		return slots;
+	});
+
+	const bannerOwnerByKey = createMemo(() => {
+		const map = new Map<string, string>();
+		for (const slot of topLevelSlots()) {
+			if (slot.kind !== "banner") continue;
+			for (const extra of slot.extraKeys) map.set(extra, slot.node.key);
+		}
+		return map;
+	});
+
+	const entryByNodeKey = createMemo(() => {
+		read();
+		const map = new Map<string, EntryCardDescriptor>();
+		const model = doc()?.model;
+		const fileLines = model && !model.isDisposed() ? model.getLinesContent() : [];
+		const noProcsOrRegs = !hasProceduresOrRegions();
+		for (const slot of topLevelSlots()) {
+			if (slot.kind !== "entry") continue;
+			const summary = summarizeEntryNodes(fileLines, slot.nodes);
+			if (!summary) continue;
+			const anchor = slot.nodes.find((n) => n.kind !== "blank") ?? slot.nodes[0]!;
+			const entryKey = `entry:${slot.index}`;
+			const defaultOpen = slot.afterStructure || noProcsOrRegs;
+			const hasRaw = slot.nodes.some((n) => hasRawInside(n));
+			const desc: EntryCardDescriptor = {
+				key: entryKey,
+				kind: summary.kind,
+				anchorKey: anchor.key,
+				open: isEntryCodeOpen(entryKey, defaultOpen) || hasRaw,
+				defaultOpen,
+				span: { start: summary.start, end: summary.end },
+			};
+			for (const n of slot.nodes) map.set(n.key, desc);
+		}
+		return map;
+	});
+
+	/** Every block that is showing, top to bottom: folded regions and closed code/class/entry frames stay skipped. */
+	const visible = () => {
+		if (!tree.root) return [];
+		const entries = entryByNodeKey();
+		const bannerExtras = bannerOwnerByKey();
+		return collectVisibleBlocks(tree.root, {
+			isCollapsed,
+			isProcedureOpen: (child) => isCodeOpen(procCodeKey(child)) || hasRawInside(child),
+			isClassOpen: (child) => isCodeOpen(`class:${child.start}`),
+			matchesProcedure: procMatchesFilter,
+			matchesRegion: regionMatchesFilter,
+			belongsToProcedureCard,
+			entryForNode: (child) => entries.get(child.key),
+			isMergedBannerExtra: (child) => bannerExtras.has(child.key),
+			hideEntries: Boolean(normFilter()),
+		});
 	};
 	const selectedNode = () => {
 		const key = selectedKey();
@@ -1386,7 +1531,12 @@ export function BlocksView(props: { path: string; group: number }) {
 			return () => unregisterBlocksView(group, handle);
 		},
 	);
-	const editable = (n: Node) => n.kind === "text" || n.kind === "raw";
+	const isNonEditableCloser = (n: Node) => {
+		if (!n.closer) return false;
+		const p = parentOf(n);
+		return !p || p.kind === "region" || p.kind === "procedure" || p.kind === "file";
+	};
+	const editable = (n: Node) => (n.kind === "text" && !isNonEditableCloser(n)) || n.kind === "raw";
 	const onKey = (e: KeyboardEvent) => {
 		// An edit kept open because it could not be made yet is dropped with Escape from anywhere in the view, as
 		// its notice says: the editor's own Escape only hears the key while the keyboard is in it.
@@ -1397,9 +1547,21 @@ export function BlocksView(props: { path: string; group: number }) {
 		const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
 		const editor = editors[props.group];
 		const done = () => (e.preventDefault(), e.stopPropagation());
-		// Undo and redo are the text's own: one history for both views.
-		if (mod && key === "z") return done(), void editor?.trigger("blocks", e.shiftKey ? "redo" : "undo", null);
-		if (mod && key === "y") return done(), void editor?.trigger("blocks", "redo", null);
+		// Undo and redo are the text's own: one history for both views (blocked on read-only paths).
+		if (mod && key === "z")
+			return (
+				done(),
+				void (isPathReadOnly(props.path)
+					? notify(`“${(readOnlyFolderForPath(props.path) ?? folderForPath(props.path))?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`)
+					: editor?.trigger("blocks", e.shiftKey ? "redo" : "undo", null))
+			);
+		if (mod && key === "y")
+			return (
+				done(),
+				void (isPathReadOnly(props.path)
+					? notify(`“${(readOnlyFolderForPath(props.path) ?? folderForPath(props.path))?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`)
+					: editor?.trigger("blocks", "redo", null))
+			);
 		if (mod && key === "f") return done(), openWorkbenchFilter();
 		if (mod) return;
 		const list = visible();
@@ -1413,19 +1575,25 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (key === "Home") return done(), go(list[0]);
 		if (key === "End") return done(), go(list.at(-1));
 		if (!node) return;
-		if (node.kind === "procedure") {
-			const cKey = procCodeKey(node);
-			if (key === "ArrowLeft" && isCodeOpen(cKey)) return done(), toggleCodeOpen(cKey);
-			if (key === "ArrowRight" && !isCodeOpen(cKey)) return done(), toggleCodeOpen(cKey);
-			if (key === "Enter" || key === " " || key === "F2") return done(), toggleCodeOpen(cKey);
-			if (key === "Delete") return done(), void remove(node);
-			return;
-		}
-		if (key === "ArrowLeft" && node.children.length && !isCollapsed(node)) return done(), toggle(node);
-		if (key === "ArrowRight" && node.children.length && isCollapsed(node)) return done(), toggle(node);
-		if (key === "Enter" || key === "F2") return done(), editable(node) ? setEditing(node.key) : headerParts(node) ? setEditing(conditionKey(node)) : toggle(node);
-		if (key === " ") return done(), toggle(node);
-		if (key === "Delete") return done(), void remove(node);
+		const entry = entryByNodeKey().get(node.key);
+		const action = resolveBlockKeyAction(node, key, {
+			isProcOpen: node.kind === "procedure" ? isCodeOpen(procCodeKey(node)) : false,
+			isClassOpen: node.kind === "block" && Boolean(node.classHead) ? isCodeOpen(`class:${node.start}`) : false,
+			entry,
+			isCollapsed: isCollapsed(node),
+			editable: editable(node),
+			hasHeaderCond: Boolean(headerParts(node)),
+		});
+		if (action.type === "none") return;
+		done();
+		if (action.type === "toggle-proc") return toggleCodeOpen(procCodeKey(node));
+		if (action.type === "toggle-class") return toggleCodeOpen(`class:${node.start}`);
+		if (action.type === "toggle-entry" && entry) return toggleEntryCodeOpen(entry.key, entry.defaultOpen);
+		if (action.type === "open-text" && entry) return select(entry.span, true, entry.span.start);
+		if (action.type === "toggle-fold") return toggle(node);
+		if (action.type === "edit-node") return beginEdit(node.key);
+		if (action.type === "edit-cond") return beginEdit(conditionKey(node));
+		if (action.type === "delete") return void remove(node);
 	};
 	let scroller: HTMLDivElement | undefined;
 	let restoredScrollForPath: string | null = null;
@@ -2903,84 +3071,6 @@ export function BlocksView(props: { path: string; group: number }) {
 		);
 	}
 
-	/** Partitions top-level file nodes in exact source order, grouping loose executable statements into EntryCard(s). */
-	type WorkbenchSlot =
-		| { kind: "banner"; key: string; node: Node; span: Span }
-		| { kind: "entry"; key: string; nodes: Node[]; index: number; afterStructure: boolean; hasPriorMain: boolean }
-		| { kind: "node"; key: string; node: Node }
-		| { kind: "group"; key: string; group: Node[] };
-
-	const topLevelSlots = createMemo<WorkbenchSlot[]>(() => {
-		read();
-		const root = tree.root;
-		if (!root) return [];
-		const model = doc()?.model;
-		const fileLines = model && !model.isDisposed() ? model.getLinesContent() : [];
-		const slots: WorkbenchSlot[] = [];
-		const groups = procedureGroups(root.children);
-		let startIdx = 0;
-
-		// Merge contiguous leading comment nodes starting at line 1 (e.g. multi-line SSL Data Source headers)
-		// into a single FileBannerCard so the whole header renders cleanly as File header.
-		if (groups.length > 0 && groups[0]!.length === 1 && groups[0]![0]!.kind === "comment" && groups[0]![0]!.start === 1) {
-			const first = groups[0]![0]!;
-			let endLine = first.end;
-			startIdx = 1;
-			while (
-				startIdx < groups.length &&
-				groups[startIdx]!.length === 1 &&
-				groups[startIdx]![0]!.kind === "comment" &&
-				!groups[startIdx]![0]!.doc &&
-				groups[startIdx]![0]!.start === endLine + 1
-			) {
-				endLine = groups[startIdx]![0]!.end;
-				startIdx++;
-			}
-			slots.push({ kind: "banner", key: first.key, node: first, span: { start: first.start, end: endLine } });
-		}
-
-		let entryBuf: Node[] = [];
-		let entryIdx = 0;
-		let seenStructure = false;
-		let seenExecutableMain = false;
-		const flushEntry = () => {
-			if (entryBuf.some((n) => n.kind !== "blank")) {
-				const first = entryBuf.find((n) => n.kind !== "blank")!;
-				const isMain = summarizeEntryNodes(fileLines, entryBuf)?.kind === "main";
-				slots.push({
-					kind: "entry",
-					key: `entry:${first.start}`,
-					nodes: entryBuf,
-					index: entryIdx++,
-					afterStructure: seenStructure,
-					hasPriorMain: seenExecutableMain,
-				});
-				if (isMain) seenExecutableMain = true;
-			}
-			entryBuf = [];
-		};
-		for (let i = startIdx; i < groups.length; i++) {
-			const group = groups[i]!;
-			if (group.length > 1 || group[0]!.kind === "procedure") {
-				flushEntry();
-				seenStructure = true;
-				const proc = group.find((c) => c.kind === "procedure") ?? group[0]!;
-				slots.push(group.length > 1 ? { kind: "group", key: proc.key, group } : { kind: "node", key: proc.key, node: proc });
-				continue;
-			}
-			const node = group[0]!;
-			if (node.kind === "region" || node.kind === "raw" || (node.kind === "block" && node.classHead) || (node.kind === "comment" && node.start === 1)) {
-				flushEntry();
-				if (node.kind === "region") seenStructure = true;
-				slots.push({ kind: "node", key: node.key, node });
-				continue;
-			}
-			entryBuf.push(node);
-		}
-		flushEntry();
-		return slots;
-	});
-
 	const mainSlotCount = createMemo(() => {
 		read();
 		const model = doc()?.model;
@@ -3016,7 +3106,7 @@ export function BlocksView(props: { path: string; group: number }) {
 					else codeSet.add(k);
 				}
 				if (c.fold) {
-					if (c.kind === "comment" || c.kind === "block") all ? collapsed().add(c.fold) : collapsed().delete(c.fold);
+					if (c.kind === "comment") all ? collapsed().add(c.fold) : collapsed().delete(c.fold);
 					if (c.kind === "region" && !all) collapsed().delete(c.fold);
 				}
 				walk(c);

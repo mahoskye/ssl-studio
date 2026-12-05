@@ -90,7 +90,7 @@ function sanitizer(): typeof DOMPurify {
 	return replySanitizer;
 }
 
-const WORKSPACE_FILE_EXT = "(?:ssl|srvscr|ds|sql|ddl|pks|pkb|xfd|hl7|astm|ini|config|svg|md|markdown|csv|tsv|json|toml|ya?ml|xml|xsd|txt|ts|tsx|js|css)";
+const WORKSPACE_FILE_EXT = "(?:ssl|srvscr|ds|sql|ddl|pks|pkb|xfd|hl7|astm|ini|config|svg|md|markdown|csv|tsv|tab|json|toml|ya?ml|xml|xsd|txt|ts|tsx|js|css)";
 const SINGLE_FILE_COLON_LINK_RE = new RegExp(`\\[([^\\]]+)\\]\\(([^\\s()/:]+\\.${WORKSPACE_FILE_EXT}:\\d+(?:-\\d+)?)\\)`, "gi");
 // Require non-whitespace path tokens so prose commands like `` `open foo.ssl` `` are never falsely linkified.
 const BACKTICK_PATH_RE = new RegExp("`([A-Za-z0-9_./\\\\-]+\\." + WORKSPACE_FILE_EXT + "(?::\\d+(?:-\\d+)?|#L\\d+(?:-L?\\d+)?)?)`", "gi");

@@ -129,7 +129,7 @@ export function NodeImplementation(props: {
 						when={details().units.length > 0}
 						fallback={
 							<Show when={!details().primaryRef}>
-								<p class="plan-impl-empty">No code is linked to this step yet. Use the Assistant tab to generate a spec and build.</p>
+								<p class="plan-impl-empty">No code is linked to this step yet. Use the Assistant tab to generate a plan doc and build.</p>
 							</Show>
 						}
 					>
@@ -312,6 +312,7 @@ export function PlanImplementation(props: {
 	plan: Plan;
 	builtUnits: BuiltUnit[];
 	open: boolean;
+	readOnly?: boolean;
 	onToggle: () => void;
 	onOpenUnit: (unit: BuiltUnit) => void;
 	onOpenScript: (script: string, line?: number) => void;
@@ -424,6 +425,8 @@ export function PlanImplementation(props: {
 							class="plan-scripts-input"
 							rows={2}
 							value={scripts.draft()}
+							readonly={Boolean(props.readOnly)}
+							disabled={Boolean(props.readOnly)}
 							placeholder="Sample/Release.ssl"
 							onKeyDown={(e) => props.onCommitOnEnter(e)}
 							onInput={(e) => {

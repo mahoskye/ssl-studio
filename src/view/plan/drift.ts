@@ -42,8 +42,17 @@ export const clearDrift = (uri: string) => {
 	setDrift(uri, EMPTY);
 };
 
+const isAbsoluteScript = (p: string) => /^(\/|[a-zA-Z]:[\\/]|\\\\|\/\/[^/])/.test(p);
+
+/** Resolves a plan/ref script path against Primary `root`, preserving absolute paths from secondary multi-root folders (ADR 0056). */
+export const resolvePlanScriptPath = (root: string, script: string): string => {
+	const trimmed = script.trim();
+	if (!trimmed) return root;
+	return isAbsoluteScript(trimmed) ? trimmed : joinPath(root, trimmed);
+};
+
 export const scriptUri = (script: string, root = state.workspace?.root) =>
-	root ? monaco.Uri.file(joinPath(root, script)).toString() : "";
+	root ? monaco.Uri.file(resolvePlanScriptPath(root, script)).toString() : "";
 
 /** Null when the server cannot say yet: nothing is reported rather than everything. */
 export async function readingOf(script: string, root = state.workspace?.root): Promise<Reading | null> {
@@ -54,7 +63,7 @@ export async function readingOf(script: string, root = state.workspace?.root): P
 /** Reads `/* region <Stage>;` names for an SSL script via starlims-lsp DocumentSymbols (ADR 0003). */
 async function readScriptRegions(script: string, root: string): Promise<string[] | null> {
 	if (state.workspace?.root !== root || !/\.(ssl|srvscr)$/i.test(script)) return null;
-	const full = joinPath(root, script);
+	const full = resolvePlanScriptPath(root, script);
 	const openModel = (documents.get(canonical(full)) ?? documents.get(full))?.model;
 	if (openModel) {
 		const syms = await withTimeout(session.documentSymbols(openModel).catch(() => null), 4000, null);
@@ -196,7 +205,7 @@ export async function openProcedure(uri: string | undefined, unit: BuiltUnit) {
 	const line = (await readingOf(script, root))?.procedures.find((p) => p.name.toLowerCase() === unit.name.toLowerCase())?.line;
 	if (state.workspace?.root !== root) return;
 	if (!line) return notify(`${unit.name} is not in ${script} now.`);
-	await openFile(joinPath(root, script), { reveal: { line } });
+	await openFile(resolvePlanScriptPath(root, script), { reveal: { line } });
 }
 
 export type ResolvedRef = { name: string; script: string; line: number; endLine: number };
@@ -206,7 +215,7 @@ export type ProcedurePreview = { name: string; script: string; line: number; end
 export async function openScript(script: string, line?: number) {
 	const root = state.workspace?.root;
 	if (!root || !script.trim()) return;
-	await openFile(joinPath(root, script.trim()), line ? { reveal: { line } } : undefined);
+	await openFile(resolvePlanScriptPath(root, script), line ? { reveal: { line } } : undefined);
 }
 
 const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
@@ -317,7 +326,7 @@ export async function openReference(ref: string) {
 
 async function readWorkspaceText(script: string, root = state.workspace?.root): Promise<string | null> {
 	if (!root) return null;
-	const full = joinPath(root, script);
+	const full = resolvePlanScriptPath(root, script);
 	const open = (documents.get(canonical(full)) ?? documents.get(full))?.model.getValue();
 	if (open !== undefined) return open;
 	return backend.read(full).then(

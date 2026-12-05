@@ -73,7 +73,7 @@ export const SETTINGS_SCHEMA: readonly SettingMeta[] = [
 	{ key: "ctrlClickAddsCursor", category: "editor", label: "Ctrl+click adds a cursor", description: "As in Sublime Text, and Alt+click goes to a definition. Off: the other way round, as in VS Code", scope: "any", keywords: ["multicursor", "sublime", "definition", "click"] },
 	{ key: "rulers", category: "editor", label: "Ruler at the line length", description: "A line down the editor at the style profile's line length", scope: "any", keywords: ["column", "line length", "guide"] },
 	{ key: "rulerMargin", category: "editor", label: "Rulers beside it", description: "Fainter rulers this many columns before and after; 0 for none", scope: "any", keywords: ["column", "margin", "guide"] },
-	{ key: "csvTable", category: "editor", label: "CSV column badges", description: "Format configured CSV columns (such as status) as colored badges; customize rules from any CSV table's Format button", scope: "any", keywords: ["csv", "tsv", "table", "badges", "registry"] },
+	{ key: "csvTable", category: "editor", label: "CSV column badges", description: "Format configured CSV columns (such as status) as colored badges; customize rules from any CSV table's Format button", scope: "any", keywords: ["csv", "tsv", "tab", "table", "badges", "registry"] },
 
 	// Markdown & Docs
 	{ key: "livePreview", category: "markdown", label: "Markdown live preview", description: "A document drawn as it is written: headings larger, the markup hidden except on the line being written", scope: "any", keywords: ["markdown", "obsidian", "codemirror", "live"] },

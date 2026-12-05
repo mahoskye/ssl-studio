@@ -16,17 +16,18 @@ import { fenced } from "../../shared/catalog";
 import { normalizeFenceLang, parseFenceOpen } from "../../shared/codeTokens";
 import { localDay } from "../../shared/dates";
 import { linkBeingWritten, linkChoices, linkWritten } from "../../shared/docLinks";
-import { CALLOUT_PRESETS, CALLOUT_SPECS, documentHeadings, generateToc } from "../../shared/markdownEdit";
+import { CALLOUT_PRESETS, CALLOUT_SPECS, documentHeadings, generateToc, nextFootnoteNumber } from "../../shared/markdownEdit";
+import { unclosedFenceIn } from "../../shared/markdownFences";
 import { createEmptyTable } from "../../shared/markdownTables";
 import { docByName, nameBeingWritten, nameChoices } from "../../shared/namedLinks";
-import { baseName, dirName, relativePath, relativeTo } from "../../shared/paths";
+import { baseName, dirName, isInside, relativePath, relativeTo } from "../../shared/paths";
 import { isCatalog, statusChoices } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
 import { extractSchemaColumns, findSchemaDocForIdentifier } from "../../shared/schemaIndex";
 import { extractTags, isLikelyHexColorTag, workspaceTags } from "../../shared/tags";
 import { backend } from "../backend";
 import { docs } from "../project";
-import { canonical, documents, state } from "../state";
+import { canonical, documents, folderForPath, state } from "../state";
 import { focusLiveWidgetAt } from "./cmLiveShared";
 import { listWorkspaceImages } from "./imageResolve";
 
@@ -110,12 +111,7 @@ export function buildSlashCommandSnippet(
 		}
 		case "footnote": {
 			const docText = opts.docText ?? "";
-			let maxNum = 0;
-			for (const m of docText.matchAll(/\[\^(\d+)\]/g)) {
-				const n = Number(m[1]);
-				if (Number.isFinite(n) && n > maxNum) maxNum = n;
-			}
-			const nextNum = maxNum + 1;
+			const nextNum = nextFootnoteNumber(docText);
 			const ref = `[^${nextNum}]`;
 			const sep = docText.endsWith("\n\n") ? "" : docText.endsWith("\n") ? "\n" : "\n\n";
 			return {
@@ -143,23 +139,69 @@ export function buildSlashCommandSnippet(
 
 const HEADING_CACHE_MAX = 60;
 const headingCache = new Map<string, { at: number; text: string }>();
-const CODE_LINK_EXT_RE = /\.(ssl|ds|sql|xfd)$/i;
-let codeFilesCache: { at: number; treeVer: number; root: string; files: string[] } | null = null;
+const LINKABLE_FILE_RE = /\.(md|markdown|ssl|ds|sql|xfd)$/i;
+let linkFilesCache: { at: number; treeVer: number; root: string; files: string[] } | null = null;
 
-async function listWorkspaceCodeFiles(root: string): Promise<string[]> {
+async function listWorkspaceLinkFiles(root: string): Promise<string[]> {
 	const now = Date.now();
 	const ver = state.treeVersion;
-	if (codeFilesCache && codeFilesCache.root === root && codeFilesCache.treeVer === ver && now - codeFilesCache.at < 5000) {
-		return codeFilesCache.files;
+	if (linkFilesCache && linkFilesCache.root === root && linkFilesCache.treeVer === ver && now - linkFilesCache.at < 5000) {
+		return linkFilesCache.files;
 	}
 	try {
 		const all = await backend.files();
-		const filtered = all.filter((p) => CODE_LINK_EXT_RE.test(p));
-		codeFilesCache = { at: now, treeVer: ver, root, files: filtered };
+		const filtered = all.filter((p) => LINKABLE_FILE_RE.test(p));
+		linkFilesCache = { at: now, treeVer: ver, root, files: filtered };
 		return filtered;
 	} catch {
-		return codeFilesCache?.root === root ? codeFilesCache.files : [];
+		return linkFilesCache?.root === root ? linkFilesCache.files : [];
 	}
+}
+
+export type RelativeLinkCompletionItem = {
+	label: string;
+	detail: string;
+	insert: string;
+	boost: number;
+};
+
+/**
+ * Pure multi-root-aware candidate builder for relative Markdown `](` completions (CTR-13).
+ * Strictly scopes proposed targets to `ownerRoot` so Secondary folders never emit cross-root
+ * `../primary/...` paths that `linkLeads()` would reject.
+ */
+export function buildRelativeLinkCompletions(opts: {
+	here: string;
+	ownerRoot: string;
+	docs: readonly DocFile[];
+	workspaceFiles: readonly string[];
+}): RelativeLinkCompletionItem[] {
+	const hereCanon = canonical(opts.here);
+	const scopedDocs = opts.docs.filter((f) => canonical(f.path) !== hereCanon && isInside(opts.ownerRoot, f.path));
+	const docChoices = linkChoices(scopedDocs, opts.here, opts.ownerRoot);
+	const docPathSet = new Set(scopedDocs.map((f) => canonical(f.path)));
+	const items: RelativeLinkCompletionItem[] = docChoices.map((choice, idx) => ({
+		label: choice.label,
+		detail: choice.detail,
+		insert: choice.insert,
+		boost: 1000 - Math.min(idx, 500),
+	}));
+	const hereDir = dirName(opts.here);
+	let extraIdx = 0;
+	for (const file of opts.workspaceFiles) {
+		if (!LINKABLE_FILE_RE.test(file) || !isInside(opts.ownerRoot, file)) continue;
+		const canonFile = canonical(file);
+		if (canonFile === hereCanon || docPathSet.has(canonFile)) continue;
+		const rel = relativeTo(opts.ownerRoot, file).replace(/\\/g, "/");
+		const insert = linkWritten(relativePath(hereDir, file).replace(/\\/g, "/"));
+		items.push({
+			label: baseName(file),
+			detail: rel,
+			insert,
+			boost: (/\.(md|markdown)$/i.test(file) ? 500 : 200) - Math.min(extraIdx++, 200),
+		});
+	}
+	return items;
 }
 
 async function readTargetText(path: string): Promise<string> {
@@ -308,23 +350,8 @@ function markdownCompletionSource(filePath: () => string) {
 		// 0. Fenced code block language completion on an opening fence line: ```<lang>
 		const fenceOpenMatch = /^[ \t]{0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)$/.exec(before);
 		if (fenceOpenMatch && after.trim() === "") {
-			const priorLines = context.state.doc.sliceString(0, line.from).split(/\r?\n/);
-			let openChar: string | null = null;
-			let openLen = 0;
-			for (const l of priorLines) {
-				const m = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(l);
-				if (!m) continue;
-				const ch = m[1]![0]!;
-				const len = m[1]!.length;
-				if (!openChar) {
-					openChar = ch;
-					openLen = len;
-				} else if (ch === openChar && len >= openLen && m[2]!.trim() === "") {
-					openChar = null;
-					openLen = 0;
-				}
-			}
-			if (!openChar) {
+			const prior = context.state.doc.sliceString(0, line.from);
+			if (!unclosedFenceIn(prior)) {
 				const typed = fenceOpenMatch[2]!;
 				const from = context.pos - typed.length;
 				const langs: [string, string][] = [
@@ -457,20 +484,21 @@ function markdownCompletionSource(filePath: () => string) {
 
 		const root = state.workspace?.root;
 		const here = canonical(filePath());
+		const ownerRoot = folderForPath(here)?.path ?? root;
 
 		// 1b. Obsidian embed completion: `![[name` -> workspace images AND project documents (transclusion).
 		const imgEmbedMatch = /!\[\[([^[\]|#\n]*)$/.exec(before);
-		if (imgEmbedMatch && root && !insideBackticks(before.slice(0, imgEmbedMatch.index))) {
+		if (imgEmbedMatch && (ownerRoot || root) && !insideBackticks(before.slice(0, imgEmbedMatch.index))) {
 			const typed = imgEmbedMatch[1]!;
 			const images = await listWorkspaceImages();
-			const docOpts = nameChoices(allDocs.filter((f) => canonical(f.path) !== here), here, root, allDocs);
+			const docOpts = root ? nameChoices(allDocs.filter((f) => canonical(f.path) !== here), here, root, allDocs) : [];
 			const from = context.pos - typed.length;
 			const rest = /^[^[\]|#]*/.exec(after)![0].length;
 			const closed = /^(?:\|[^[\]]*)?\]\]/.test(after.slice(rest));
 			const options: Completion[] = [
 				...images.map((imgPath, idx) => {
 					const name = baseName(imgPath);
-					const rel = relativeTo(root, imgPath);
+					const rel = relativeTo(folderForPath(imgPath)?.path ?? ownerRoot, imgPath);
 					return {
 						label: name,
 						detail: rel,
@@ -535,37 +563,20 @@ function markdownCompletionSource(filePath: () => string) {
 			return { from, to: context.pos + (closed ? rest : 0), options, validFor: /^[^[\]|#\n]*$/ };
 		}
 
-		// 4. Relative Markdown link completion: `](path` (docs first, then workspace `.ssl`/`.ds`/`.sql`/`.xfd` code files).
+		// 4. Relative Markdown link completion: `](path` (owning-folder docs first, then owning-folder `.md`/`.ssl`/`.ds`/`.sql`/`.xfd` files).
 		const linkTyped = linkBeingWritten(before);
-		if (linkTyped !== null && root) {
+		if (linkTyped !== null && ownerRoot) {
 			const from = context.pos - linkTyped.length;
 			const rest = /^[^()<>\s]*/.exec(after)![0].length;
-			const files = allDocs.filter((f) => canonical(f.path) !== here);
-			const choices = linkChoices(files, here, root);
-			const docPathSet = new Set(files.map((f) => canonical(f.path)));
-			const options: Completion[] = choices.map((choice, idx) => ({
-				label: choice.label,
-				detail: choice.detail,
+			const workspaceFiles = await listWorkspaceLinkFiles(ownerRoot);
+			const items = buildRelativeLinkCompletions({ here, ownerRoot, docs: allDocs, workspaceFiles });
+			const options: Completion[] = items.map((item) => ({
+				label: item.label,
+				detail: item.detail,
 				type: "file",
-				boost: 1000 - Math.min(idx, 500),
-				apply: choice.insert,
+				boost: item.boost,
+				apply: item.insert,
 			}));
-			const codeFiles = await listWorkspaceCodeFiles(root);
-			const hereDir = dirName(here);
-			let codeIdx = 0;
-			for (const cf of codeFiles) {
-				const canonCf = canonical(cf);
-				if (canonCf === here || docPathSet.has(canonCf)) continue;
-				const rel = relativeTo(root, cf).replace(/\\/g, "/");
-				const insert = linkWritten(relativePath(hereDir, cf).replace(/\\/g, "/"));
-				options.push({
-					label: baseName(cf),
-					detail: rel,
-					type: "file",
-					boost: 200 - Math.min(codeIdx++, 200),
-					apply: insert,
-				});
-			}
 			return { from, to: context.pos + rest, options, validFor: /^[^()<>\s]*$/ };
 		}
 

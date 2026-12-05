@@ -10,8 +10,8 @@ import { agent, currentModel, resume } from "../agent/store";
 import { choose } from "../dialogs";
 import { showPanel } from "../panels/registry";
 import { promoteToKnowledge } from "../projectDocs";
-import { canonical, documents, openFile, state } from "../state";
-import { baseName, joinPath } from "../../shared/paths";
+import { canonical, documents, isPathReadOnly, isPrimaryReadOnly, openFile, state } from "../state";
+import { baseName } from "../../shared/paths";
 import { buildDriftAgentDraft, buildPlanAgentDraft, buildTestsAgentDraft, decisionsOf, describeSuggestion, planHashMatches, planTargetsOf, testsHashMatches, type Decision } from "./assist";
 import { planTestsOf, type Plan, type PlanNode, type PlanTestInput, type PlanTestPatch } from "./model";
 import { modelCostNote, unbuiltNodes, unitsToReview } from "./build";
@@ -78,14 +78,17 @@ export function resolveDriftOpenAction(
 }
 
 /** Local draft input for decided answers so unrelated plan edits never overwrite in-progress typing, while unchanged commits snap back after flush. */
-function DraftAnswerInput(props: { value: string; ariaLabel: string; onCommit: (value: string) => void }) {
+function DraftAnswerInput(props: { value: string; ariaLabel: string; disabled?: boolean; onCommit: (value: string) => void }) {
 	const [draft, setDraft] = createDraft(() => props.value);
 	return (
 		<input
 			value={draft()}
 			aria-label={props.ariaLabel}
+			disabled={Boolean(props.disabled)}
+			readonly={Boolean(props.disabled)}
 			onInput={(e) => setDraft(e.currentTarget.value)}
 			onChange={(e) => {
+				if (props.disabled) return;
 				const el = e.currentTarget;
 				props.onCommit(el.value);
 				onSettled(() => {
@@ -100,9 +103,10 @@ function DraftAnswerInput(props: { value: string; ariaLabel: string; onCommit: (
 }
 
 /** Explicit input + Submit button for a stuck build unit's question so users never have to guess to press Enter. */
-function StuckUnitAnswerInput(props: { ariaLabel: string; onSubmit: (value: string) => void }) {
+function StuckUnitAnswerInput(props: { ariaLabel: string; disabled?: boolean; onSubmit: (value: string) => void }) {
 	const [val, setVal] = createSignal("");
 	const submit = () => {
+		if (props.disabled) return;
 		const trimmed = val().trim();
 		if (!trimmed) return;
 		setVal("");
@@ -114,6 +118,8 @@ function StuckUnitAnswerInput(props: { ariaLabel: string; onSubmit: (value: stri
 				value={val()}
 				placeholder="Your answer"
 				aria-label={props.ariaLabel}
+				disabled={Boolean(props.disabled)}
+				readonly={Boolean(props.disabled)}
 				onInput={(e) => setVal(e.currentTarget.value)}
 				onKeyDown={(e) => {
 					if (e.key === "Enter") {
@@ -122,7 +128,7 @@ function StuckUnitAnswerInput(props: { ariaLabel: string; onSubmit: (value: stri
 					}
 				}}
 			/>
-			<button type="button" disabled={!val().trim()} onClick={submit}>
+			<button type="button" disabled={Boolean(props.disabled) || !val().trim()} onClick={submit}>
 				Submit
 			</button>
 		</div>
@@ -153,6 +159,7 @@ export function PlanAssistant(props: {
 	inPalette?: boolean;
 }) {
 	const a = () => assistOf(props.path);
+	const isReadOnly = () => isPathReadOnly(props.path) || isPrimaryReadOnly();
 	const [localPath, setLocalPath] = createSignal<number | null>(null);
 	const [buildOpen, setBuildOpen] = createSignal(true);
 	const [inputOpen, setInputOpen] = createSignal(false);
@@ -416,7 +423,7 @@ export function PlanAssistant(props: {
 					<button
 						type="button"
 						class={["pa-build-trigger", { primary: isRunning() || !heroSettled(), settled: heroSettled(), stuck: hasStuckOnly() }]}
-						disabled={isRunning() || heroSettled()}
+						disabled={isRunning() || heroSettled() || (isReadOnly() && canRealBuild())}
 						title={
 							isRunning()
 								? a().progress || "Assistant is working…"
@@ -474,16 +481,16 @@ export function PlanAssistant(props: {
 					<div class="pa-hero-secondary">
 						<button
 							type="button"
-							disabled={Boolean(a().running)}
-							title="Ask the assistant to review this flowchart for missing steps, unclear rules, or edge cases and suggest questions to settle"
+							disabled={Boolean(a().running) || isReadOnly()}
+							title={isReadOnly() ? "Unlock this read-only folder to refine the plan" : "Ask the assistant to review this flowchart for missing steps, unclear rules, or edge cases and suggest questions to settle"}
 							onClick={() => void refine(props.path)}
 						>
 							Refine
 						</button>
 						<button
 							type="button"
-							disabled={Boolean(a().running) || open().length > 0}
-							title="Turn this flowchart and your settled answers into a companion .plan.md breakdown to review before any code is built"
+							disabled={Boolean(a().running) || open().length > 0 || isReadOnly()}
+							title={isReadOnly() ? "Unlock this read-only folder to write a plan doc" : "Turn this flowchart and your settled answers into a companion .plan.md breakdown to review before any code is built"}
 							aria-describedby={open().length ? specHint : undefined}
 							onClick={() => void writeSpec(props.path)}
 						>
@@ -587,7 +594,7 @@ export function PlanAssistant(props: {
 											<div class="plan-answers">
 												<For each={q().suggested}>
 													{(s) => (
-														<button type="button" onClick={() => answer(props.path, q().question, s)}>
+														<button type="button" disabled={isReadOnly()} onClick={() => answer(props.path, q().question, s)}>
 															{s}
 														</button>
 													)}
@@ -597,6 +604,8 @@ export function PlanAssistant(props: {
 										<input
 											placeholder="Your answer"
 											aria-label={q().question}
+											disabled={isReadOnly()}
+											readonly={isReadOnly()}
 											onKeyDown={(e) => {
 												if (e.key === "Enter") {
 													const val = e.currentTarget.value.trim();
@@ -617,7 +626,8 @@ export function PlanAssistant(props: {
 											<button
 												type="button"
 												class="link pa-promote-btn"
-												title="Save this open question to docs/knowledge/questions/"
+												disabled={isPrimaryReadOnly()}
+												title={isPrimaryReadOnly() ? "Unlock the Primary folder to save knowledge docs" : "Save this open question to docs/knowledge/questions/"}
 												onClick={() =>
 													void promoteToKnowledge("questions", {
 														title: q().question,
@@ -637,7 +647,7 @@ export function PlanAssistant(props: {
 						<Show when={a().suggestions.length}>
 							<div class="pa-subhead-row">
 								<h4 class="pa-subhead">Suggestions</h4>
-								<button type="button" onClick={() => acceptAll(props.path)}>
+								<button type="button" disabled={isReadOnly()} onClick={() => acceptAll(props.path)}>
 									Accept all
 								</button>
 							</div>
@@ -649,10 +659,10 @@ export function PlanAssistant(props: {
 											<p class="hint">{s.why}</p>
 										</Show>
 										<div class="plan-answers">
-											<button type="button" onClick={() => acceptSuggestion(props.path, s.key)}>
+											<button type="button" disabled={isReadOnly()} onClick={() => acceptSuggestion(props.path, s.key)}>
 												Accept
 											</button>
-											<button type="button" onClick={() => declineSuggestion(props.path, s.key)}>
+											<button type="button" disabled={isReadOnly()} onClick={() => declineSuggestion(props.path, s.key)}>
 												Decline
 											</button>
 										</div>
@@ -676,13 +686,15 @@ export function PlanAssistant(props: {
 											<DraftAnswerInput
 												value={q().answer ?? ""}
 												ariaLabel={q().question}
+												disabled={isReadOnly()}
 												onCommit={(val) => answer(props.path, q().question, val)}
 											/>
 											<div class="pa-promote-row">
 												<button
 													type="button"
 													class="link pa-promote-btn"
-													title="Promote this settled answer to a numbered Decision ADR in docs/knowledge/decisions/"
+													disabled={isPrimaryReadOnly()}
+													title={isPrimaryReadOnly() ? "Unlock the Primary folder to save knowledge docs" : "Promote this settled answer to a numbered Decision ADR in docs/knowledge/decisions/"}
 													onClick={() =>
 														void promoteToKnowledge("decisions", {
 															title: q().question.replace(/\?+$/, ""),
@@ -788,16 +800,16 @@ export function PlanAssistant(props: {
 								</Show>
 							</div>
 							<Show when={spec() === "current" && (!run() || stale()) && (!built()?.units.length || anyChanges(changes()))}>
-								<p class="hint">The agent builds from the spec without stopping. Nothing is written until you have reviewed it.</p>
+								<p class="hint">The agent builds from the plan doc without stopping. Nothing is written until you have reviewed it.</p>
 							</Show>
 							<Show when={spec() !== "current" && (!run() || stale())}>
-								<p class="hint">Needs an approved spec, up to date with the plan.</p>
+								<p class="hint">Needs an approved plan doc, up to date with the plan.</p>
 							</Show>
 							<Show when={spec() === "current" && (!run() || stale()) && built()?.units.length && !anyChanges(changes())}>
 								<p class="hint">Built, and the chart has not changed since.</p>
 							</Show>
 							<Show when={canRealBuild()}>
-								<button type="button" class="primary" onClick={() => void startBuild(props.path)}>
+								<button type="button" class="primary" disabled={isReadOnly()} onClick={() => void startBuild(props.path)}>
 									{run() && !stale() ? "Carry on building" : built()?.units.length ? "Rebuild what changed" : "Build"}
 								</button>
 							</Show>
@@ -836,11 +848,12 @@ export function PlanAssistant(props: {
 													<Show when={unit().status === "stuck" && unit().question && !unit().answer}>
 														<StuckUnitAnswerInput
 															ariaLabel={unit().question!}
+															disabled={isReadOnly()}
 															onSubmit={(val) => answerUnit(props.path, unit().name, val)}
 														/>
 													</Show>
 													<Show when={unit().status === "stuck" && !a().running && !(unit().question && !unit().answer)}>
-														<button type="button" onClick={() => retryUnit(props.path, unit().name)}>
+														<button type="button" disabled={isReadOnly()} onClick={() => retryUnit(props.path, unit().name)}>
 															Try again
 														</button>
 													</Show>
@@ -863,7 +876,7 @@ export function PlanAssistant(props: {
 											</p>
 										</Show>
 										<Show when={!a().running}>
-											<button type="button" class="link" onClick={() => void discard()}>
+											<button type="button" class="link" disabled={isReadOnly()} onClick={() => void discard()}>
 												Discard this build
 											</button>
 										</Show>
@@ -966,6 +979,7 @@ export function PlanAssistant(props: {
 									activePathIndex={shownPath()}
 									heading={`Business test cases (${customTests().length})`}
 									emptyText="Add business test cases here or on any selected step, then click any case to inspect or edit all details."
+									readOnly={isReadOnly()}
 									externalDraft={draftReq()}
 									onConsumeDraft={() => setDraftReq(null)}
 									onHighlightPath={(idx) => setShownPath(idx)}
@@ -1005,7 +1019,7 @@ export function PlanAssistant(props: {
 										<div class="pa-path-preview">
 											<div class="pa-subhead-row">
 												<p class="pa-path-caption">{pathSummary(path(), paths().paths, props.plan)}</p>
-												<Show when={props.onAddTestCase}>
+												<Show when={props.onAddTestCase && !isReadOnly()}>
 													<button
 														type="button"
 														class="plan-test-add-btn"
@@ -1064,8 +1078,8 @@ export function PlanAssistant(props: {
 								<button
 									type="button"
 									class="pa-action-btn"
-									disabled={Boolean(a().running)}
-									title="Ask the assistant to generate a runnable STARLIMS SSL test script covering every flowchart journey and business test case, for review before saving"
+									disabled={Boolean(a().running) || isReadOnly()}
+									title={isReadOnly() ? "Unlock this read-only folder to generate a test script" : "Ask the assistant to generate a runnable STARLIMS SSL test script covering every flowchart journey and business test case, for review before saving"}
 									onClick={() => void writeTests(props.path)}
 								>
 									Write the test script
@@ -1075,7 +1089,7 @@ export function PlanAssistant(props: {
 							<Show when={built()?.tests && typeof built()!.tests!.script === "string" && built()!.tests!.script.trim().length > 0 ? built()!.tests! : null}>
 								{(tests) => (
 									<p class="hint">
-										<button type="button" class="link" onClick={() => state.workspace && void openFile(joinPath(state.workspace.root, tests().script))}>
+										<button type="button" class="link" onClick={() => void openScript(tests().script)}>
 											{tests().script}
 										</button>
 										{testsHashMatches(tests().hash, props.plan) ? "" : " was written before the chart or its test cases last changed."}

@@ -6,10 +6,11 @@
 // Also hosts pure outgoing-link, backlink-snippet, and unlinked-mention helpers
 // for the Markdown Links Inspector (Wave 4.6) and Source-mode completion parity (Wave 2.2).
 import { fenced } from "../../shared/catalog";
-import { fileLinks, hrefWritten, linkBeingWritten, linkChoices, linkLeads } from "../../shared/docLinks";
+import { fileLinks, hrefWritten, linkBeingWritten, linkLeads } from "../../shared/docLinks";
 import { headingAnchor } from "../../shared/docTables";
 import { frontMatter } from "../../shared/frontMatter";
 import { CALLOUT_PRESETS, CALLOUT_SPECS, documentHeadings } from "../../shared/markdownEdit";
+import { unclosedFenceIn } from "../../shared/markdownFences";
 import { buildDocNameIndex, docByName, lookupInIndex, nameBeingWritten, nameChoices, namedLink, namePlaces } from "../../shared/namedLinks";
 import { baseName, relativeTo } from "../../shared/paths";
 import { isCatalog } from "../../shared/projectDocs";
@@ -18,7 +19,8 @@ import { extractTags, isLikelyHexColorTag, workspaceTags } from "../../shared/ta
 import { ticketMatcher } from "../../shared/ticketRefs";
 import { backend } from "../backend";
 import { docs } from "../project";
-import { canonical, documents, openFile, state } from "../state";
+import { canonical, documents, folderForPath, openFile, state } from "../state";
+import { buildRelativeLinkCompletions } from "./cmCompletion";
 import { listWorkspaceImages } from "./imageResolve";
 import { marksFor } from "./markdownLive";
 import { monaco } from "./monaco";
@@ -54,25 +56,10 @@ function insideBackticks(lineBefore: string): boolean {
 	return (lineBefore.match(/`/g)?.length ?? 0) % 2 === 1;
 }
 
-/** True when prior lines before the current line leave an unclosed code fence open. */
+/** True when prior lines before the current line leave an unclosed code fence open (CommonMark §4.5). */
 export function hasUnclosedPriorFence(textBeforeLine: string): boolean {
 	if (!textBeforeLine) return false;
-	let openChar: string | null = null;
-	let openLen = 0;
-	for (const l of textBeforeLine.split(/\r?\n/)) {
-		const m = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(l);
-		if (!m) continue;
-		const ch = m[1]![0]!;
-		const len = m[1]!.length;
-		if (!openChar) {
-			openChar = ch;
-			openLen = len;
-		} else if (ch === openChar && len >= openLen && m[2]!.trim() === "") {
-			openChar = null;
-			openLen = 0;
-		}
-	}
-	return openChar !== null;
+	return unclosedFenceIn(textBeforeLine) !== null;
 }
 
 /**
@@ -641,8 +628,9 @@ export function registerMarkdownLinks() {
 			}
 
 			const root = state.workspace?.root;
-			if (!root) return { suggestions: [] };
 			const here = canonical(model.uri.fsPath);
+			const ownerRoot = folderForPath(here)?.path ?? root;
+			if (!ownerRoot) return { suggestions: [] };
 			const all = docs();
 			const files = all.filter((file) => canonical(file.path) !== here);
 
@@ -655,12 +643,12 @@ export function registerMarkdownLinks() {
 					position.column + (ctx.closed ? ctx.restLen : 0),
 				);
 				const images = await listWorkspaceImages();
-				const docChoices = nameChoices(files, here, root, all);
+				const docChoices = root ? nameChoices(files, here, root, all) : [];
 				return {
 					suggestions: [
 						...images.map((imgPath, idx) => {
 							const name = baseName(imgPath);
-							const rel = relativeTo(root, imgPath);
+							const rel = relativeTo(folderForPath(imgPath)?.path ?? ownerRoot, imgPath);
 							return {
 								label: { label: name, description: rel },
 								kind: monaco.languages.CompletionItemKind.File,
@@ -684,6 +672,7 @@ export function registerMarkdownLinks() {
 
 			// Wikilink document name completion: `[[name`
 			if (ctx.kind === "wiki") {
+				if (!root) return { suggestions: [] };
 				const range = new monaco.Range(
 					position.lineNumber,
 					position.column - ctx.typed.length,
@@ -702,10 +691,11 @@ export function registerMarkdownLinks() {
 				};
 			}
 
-			// Relative Markdown link completion: `](path`
+			// Relative Markdown link completion: `](path` (scoped to owning workspace folder, CTR-13)
 			const range = new monaco.Range(position.lineNumber, position.column - ctx.typed.length, position.lineNumber, position.column + ctx.restLen);
+			const workspaceFiles = await backend.files().catch(() => [] as string[]);
 			return {
-				suggestions: linkChoices(files, here, root).map((choice, index) => ({
+				suggestions: buildRelativeLinkCompletions({ here, ownerRoot, docs: all, workspaceFiles }).map((choice, index) => ({
 					label: { label: choice.label, description: choice.detail },
 					kind: monaco.languages.CompletionItemKind.File,
 					insertText: choice.insert,
@@ -726,7 +716,8 @@ export function registerMarkdownLinks() {
 			const marks = await marksFor(model);
 			if (model.isDisposed()) return { links: [] };
 			const here = canonical(model.uri.fsPath);
-			const root = state.workspace?.root;
+			const primaryRoot = state.workspace?.root;
+			const linkRoot = folderForPath(here)?.path ?? primaryRoot;
 			const links: monaco.languages.ILink[] = [];
 			/**
 			 * The line of the heading a link to "#its-name" means, named as the page names it: by its words, and a
@@ -766,17 +757,17 @@ export function registerMarkdownLinks() {
 					// A link by name leads to the document the name means; one that names none is drawn and leads nowhere.
 					// In a table's row the bar is written after a backslash, which is no part of the name.
 					const named = namedLink(mark.href.replace(/\\$/, ""));
-					const found = named && docByName(named.name, docs(), root);
-					if (found) links.push({ range, url: address({ file: canonical(found.path) }), tooltip: `Open ${relativeTo(root, found.path)}` });
+					const found = named && docByName(named.name, docs(), primaryRoot);
+					if (found) links.push({ range, url: address({ file: canonical(found.path) }), tooltip: `Open ${relativeTo(primaryRoot, found.path)}` });
 					continue;
 				}
-				const leads = linkLeads(hrefWritten(mark.href), here, root);
+				const leads = linkLeads(hrefWritten(mark.href), here, linkRoot);
 				if (!leads) continue;
 				if ("web" in leads) links.push({ range, url: leads.web });
 				else if ("heading" in leads) {
 					const line = headingLine(leads.heading);
 					if (line) links.push({ range, url: address({ file: here, line }), tooltip: "Go to the heading" });
-				} else links.push({ range, url: address({ file: leads.file, ...leads.lines }), tooltip: `Open ${relativeTo(root, leads.file)}` });
+				} else links.push({ range, url: address({ file: leads.file, ...leads.lines }), tooltip: `Open ${relativeTo(linkRoot, leads.file)}` });
 			}
 			return { links };
 		},

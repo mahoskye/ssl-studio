@@ -137,6 +137,10 @@ export type TableViewStateSnapshot = {
 	hiddenCols: number[];
 	order: SortSpec[];
 	groupByCol: number | null;
+	/** Persisted only when false (first row treated as data rather than header; Q5). */
+	hasHeader?: boolean;
+	/** Persisted only when explicitly overridden away from Auto (Q5). */
+	delimiter?: "," | "\t" | ";" | "|";
 };
 
 export type PersistedTableViewEntry = Partial<TableViewStateSnapshot> & {
@@ -175,7 +179,9 @@ export function isDefaultTableViewState(state: Partial<TableViewStateSnapshot>):
 	const hasHidden = Boolean(state.hiddenCols && state.hiddenCols.length > 0);
 	const hasSort = Boolean(state.order && state.order.length > 0);
 	const hasGroup = state.groupByCol !== undefined && state.groupByCol !== null;
-	return !hasWidths && !hasFrozen && !hasOrder && !hasHidden && !hasSort && !hasGroup;
+	const hasHeaderOverride = state.hasHeader === false;
+	const hasDelimOverride = state.delimiter === "," || state.delimiter === "\t" || state.delimiter === ";" || state.delimiter === "|";
+	return !hasWidths && !hasFrozen && !hasOrder && !hasHidden && !hasSort && !hasGroup && !hasHeaderOverride && !hasDelimOverride;
 }
 
 /** Validates and normalizes an untrusted persisted view-state object, optionally pruning against `colCount`. */
@@ -233,7 +239,12 @@ export function sanitizeTableViewState(raw: unknown, colCount?: number): TableVi
 		groupByCol = obj.groupByCol;
 	}
 
-	return { colWidths, frozenCols, colOrder, hiddenCols, order, groupByCol };
+	const snap: TableViewStateSnapshot = { colWidths, frozenCols, colOrder, hiddenCols, order, groupByCol };
+	if (obj.hasHeader === false) snap.hasHeader = false;
+	if (obj.delimiter === "," || obj.delimiter === "\t" || obj.delimiter === ";" || obj.delimiter === "|") {
+		snap.delimiter = obj.delimiter;
+	}
+	return snap;
 }
 
 /** Parses a JSON string from `localStorage` into a safe `TableViewStateStore`. */

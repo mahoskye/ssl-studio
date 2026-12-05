@@ -5,7 +5,8 @@
 // - Ticket Release Packet assembler (ticket + readiness + specs + plans + sub-tickets + decisions + questions + registries + folder manifest)
 import { csvRow } from "./csv";
 import { localDay } from "./dates";
-import { frontMatter, one } from "./frontMatter";
+import { cellText, shownLength } from "./docTables";
+import { frontMatter, one, quoteYamlText } from "./frontMatter";
 import { isCatalog, registryTitle, toneOf } from "./projectDocs";
 import type { DocFile } from "./protocol";
 import { codeMatchesRef, descendantTickets, scriptsForTicket, ticketWork, workFor } from "./workContext";
@@ -647,17 +648,43 @@ ${bodyHtml}
 </html>`;
 }
 
-/** Escapes pipes/newlines and clips plain visible cell text cleanly so generated Markdown tables respect ADR 0008. */
-function clipTableCell(text: string, maxLen: number): string {
+const graphemeSegmenter = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+const splitGraphemes = (text: string): string[] =>
+	graphemeSegmenter ? [...graphemeSegmenter.segment(text)].map((s) => s.segment) : Array.from(text);
+
+/** Escapes Markdown table pipes safely even when preceded by backslashes (so `\|` never turns into `\\|` splitting columns). */
+const escTablePipes = (text: string): string => text.replace(/(\\*)\|/g, (_m, bs: string) => `${bs}${bs}\\|`);
+/** Re-escapes HTML meta-characters after `cellText` decodes entities so clipping never injects raw HTML tags into Markdown. */
+const escRawHtml = (text: string): string => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/**
+ * Escapes pipes/newlines and clips table cell text using `docTables.ts` rendered
+ * width (`cellText` + `shownLength`) so generated Markdown tables (RTM, IQ/OQ/PQ
+ * protocols, Revision History) always satisfy ADR 0008 even with underscore code
+ * identifiers, backslash-pipes, entities, links, or multi-code-unit emoji.
+ */
+export function clipTableCell(text: string, maxLen: number): string {
 	const cleaned = text.replace(/\r?\n/g, " ").replace(/\s+/g, " ").trim();
-	const visibleLen = cleaned.replace(/[`*_~]/g, "").length;
-	if (visibleLen <= maxLen) return cleaned.replace(/\|/g, "\\|");
-	let cut = cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd();
-	if ((cut.match(/`/g)?.length ?? 0) % 2 === 1) {
-		const lastTick = cut.lastIndexOf("`");
-		if (lastTick > 0) cut = cut.slice(0, lastTick).trimEnd();
+	const direct = escTablePipes(cleaned);
+	if (shownLength(cellText(direct)) <= maxLen) return direct;
+	const budget = Math.max(0, maxLen - 1);
+	// Preserve balanced inline code span formatting for single-span code identifiers like `` `SAMPLE_DUE_DATE_CHECKS` ``.
+	const singleCode = /^`([^`]+)`$/.exec(cleaned);
+	if (singleCode) {
+		const innerUnits = splitGraphemes(singleCode[1]!);
+		for (let take = Math.min(innerUnits.length, budget); take >= 0; take--) {
+			const cand = escTablePipes(`\`${innerUnits.slice(0, take).join("").trimEnd()}…\``);
+			if (shownLength(cellText(cand)) <= maxLen) return cand;
+		}
 	}
-	return `${cut}…`.replace(/\|/g, "\\|");
+	// Fall back to clipping the rendered plain cell text and re-escaping HTML/pipes so no half-open Markdown or raw HTML tag escapes.
+	const rendered = cellText(cleaned).replace(/\s+/g, " ").trim();
+	const units = splitGraphemes(rendered);
+	for (let take = Math.min(units.length, budget); take >= 0; take--) {
+		const cand = escTablePipes(escRawHtml(`${units.slice(0, take).join("").trimEnd()}…`));
+		if (shownLength(cellText(cand)) <= maxLen) return cand;
+	}
+	return "…";
 }
 
 // --- IQ/OQ/PQ Validation Test Execution Evidence -----------------------------
@@ -834,12 +861,11 @@ export function parseTestRunDocument(path: string, text: string): TestRunSummary
 	};
 }
 
-/** Safely formats a single-line YAML scalar (collapsing newlines/control chars and quoting special characters). */
+/** Safely formats a single-line YAML text scalar reusing `frontMatter.ts:quoteYamlText` (YAML 1.1/1.2 typed scalars & U+2028/U+2029). */
 function quoteYamlScalar(raw: string): string {
 	const clean = raw.replace(/[\r\n]+/g, " ").replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
 	if (!clean) return "";
-	if (/[:#\[\]{}"',&*!|>%@`\\]|^[-?]\s|^[-?]$/.test(clean)) return JSON.stringify(clean);
-	return clean;
+	return quoteYamlText(clean);
 }
 
 /**

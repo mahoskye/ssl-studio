@@ -30,6 +30,7 @@ export function resolveMarkdownMode(
 	livePreviewSetting: boolean | undefined,
 ): MarkdownViewMode {
 	if (groupMode) return groupMode;
+	if (savedDefault === "live" && livePreviewSetting === false) return "source";
 	if (savedDefault) return savedDefault;
 	return livePreviewSetting === false ? "source" : "live";
 }

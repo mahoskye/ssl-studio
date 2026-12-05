@@ -3,6 +3,9 @@
 // document symbols and references: the server resolves DoProc and
 // ExecFunction targets, so a reference from another procedure is a call.
 // Data sources and :INCLUDE edges wait for the server's call graph (L2).
+import { baseName, joinPath, relativeTo } from "../../shared/paths";
+import type { WorkspaceFolder } from "../../shared/protocol";
+import { folderForPath as findFolderForPath, isInsideAnyRoot } from "../../shared/workspaceFile";
 
 export type ProcIn = { name: string; region?: string; startLine: number; endLine: number };
 export type ScriptIn = { path: string; bytes: number; procedures: ProcIn[]; /** A class file, as the server says. */ isClass?: boolean; /** The script's name, as the server gives it. */ name?: string };
@@ -837,4 +840,117 @@ export function graphIdle(o: { workspace: boolean; lsp: string; lspMessage?: str
 	if (o.failed) return { text: o.failed, hint: "Refresh tries again." };
 	if (o.nodes === 0) return { text: "The language server found no procedures in this folder." };
 	return null;
+}
+
+/**
+ * Checks whether `scriptPath` lies under `testFolder` relative to its owning workspace folder
+ * (supporting both single-root and multi-root workspaces, ADR 0056).
+ */
+export function isTestScriptInWorkspace(scriptPath: string, folders: readonly WorkspaceFolder[], testFolder: string): boolean {
+	const normFolder = testFolder.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
+	if (!normFolder || !scriptPath || scriptPath === UNRESOLVED) return false;
+	const owner = findFolderForPath(folders, scriptPath);
+	const rel = (owner ? relativeTo(owner.path, scriptPath) : scriptPath).replace(/\\/g, "/").toLowerCase();
+	return rel.startsWith(`${normFolder}/`);
+}
+
+/**
+ * Resolves a workspace display path (`<folderName>/<rel>` in multi-root, `<rel>` in single-root,
+ * or an already-absolute path inside any open workspace folder) back to an absolute file path.
+ */
+export function resolveWorkspaceDisplayPath(displayPath: string, folders: readonly WorkspaceFolder[], fallbackRoot?: string): string {
+	const trimmed = displayPath.trim();
+	if (!trimmed) return "";
+	if (isInsideAnyRoot(folders, trimmed)) return trimmed;
+	const normalized = trimmed.replace(/\\/g, "/");
+	if (folders.length > 1) {
+		const slash = normalized.indexOf("/");
+		if (slash > 0) {
+			const prefix = normalized.slice(0, slash).toLowerCase();
+			const rest = normalized.slice(slash + 1);
+			const matched = folders.find((f) => f.name.toLowerCase() === prefix);
+			if (matched && rest) return joinPath(matched.path, rest);
+		}
+	}
+	const root = fallbackRoot || folders.find((f) => f.primary)?.path || folders[0]?.path || "";
+	return root ? joinPath(root, trimmed) : trimmed;
+}
+
+export type ImpactPickTarget =
+	| { kind: "ticket"; key: string; label: string; description?: string; detail?: string; badge?: string }
+	| { kind: "script"; path: string; label: string; description: string; detail: string }
+	| { kind: "proc"; id: string; name: string; path: string; label: string; description: string; detail: string };
+
+/**
+ * Builds the searchable QuickPick items (tickets, scripts, procedures) used when Impact Analysis
+ * is triggered with no active ticket or focused node (Q5, ADR 0032).
+ */
+export function buildImpactPickTargets(
+	graph: Graph,
+	tickets: readonly { ticket?: string; title?: string; heading?: string; status?: string; name: string }[],
+	displayPath: (path: string) => string,
+): ImpactPickTarget[] {
+	const items: ImpactPickTarget[] = [];
+	const seenTickets = new Set<string>();
+	for (const t of tickets) {
+		const key = t.ticket?.trim();
+		if (!key) continue;
+		const lower = key.toLowerCase();
+		if (seenTickets.has(lower)) continue;
+		seenTickets.add(lower);
+		items.push({
+			kind: "ticket",
+			key,
+			label: key,
+			description: t.title || t.heading || t.name,
+			detail: "Ticket blast-radius analysis",
+			badge: t.status,
+		});
+	}
+	const scripts = [...graph.scripts]
+		.filter((s) => s.path && s.path !== UNRESOLVED)
+		.sort((a, b) => displayPath(a.path).localeCompare(displayPath(b.path)));
+	for (const s of scripts) {
+		const rel = displayPath(s.path).replace(/\\/g, "/");
+		items.push({
+			kind: "script",
+			path: s.path,
+			label: s.name || baseName(s.path),
+			description: rel,
+			detail: `Script (${s.procedures.length} ${s.procedures.length === 1 ? "procedure" : "procedures"})`,
+		});
+	}
+	const procs = [...graph.nodes]
+		.filter((n) => n.path && n.path !== UNRESOLVED && n.kind !== "unresolved")
+		.sort((a, b) => a.name.localeCompare(b.name) || displayPath(a.path).localeCompare(displayPath(b.path)));
+	for (const n of procs) {
+		const rel = displayPath(n.path).replace(/\\/g, "/");
+		items.push({
+			kind: "proc",
+			id: n.id,
+			name: n.name,
+			path: n.path,
+			label: n.name,
+			description: rel,
+			detail: n.kind === "datasource" ? "Data source" : n.region ? `Procedure · ${n.region}` : "Procedure",
+		});
+	}
+	return items;
+}
+
+export type ImpactSeedMode =
+	| { kind: "ticket"; key: string }
+	| { kind: "focus"; id: string }
+	| { kind: "pick" };
+
+/**
+ * Resolves how Impact / Blast-Radius Analysis should pick its target (N3, Q5).
+ * Only treats `filter.focus` as active when `filter.mode === "around"` so returning to
+ * `"all"` or `"cross"` never lets a stale focus hijack the searchable QuickPick.
+ */
+export function resolveImpactSeedMode(ticketKey: string, filter: Pick<Filter, "mode" | "focus">): ImpactSeedMode {
+	const key = ticketKey.trim();
+	if (key) return { kind: "ticket", key };
+	if (filter.mode === "around" && filter.focus) return { kind: "focus", id: filter.focus };
+	return { kind: "pick" };
 }

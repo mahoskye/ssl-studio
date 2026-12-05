@@ -25,7 +25,9 @@ import { listEnter } from "../../shared/markdownText";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
 import { extractImageFiles } from "./cmKeymap";
 import {
+	followRenderedAnchor,
 	historyFallbackFacet,
+	hoverTargetForAnchor,
 	liveCallbacksFacet,
 	renderInlineHtml,
 	setRawEditBlockEffect,
@@ -186,6 +188,7 @@ export class CalloutWidget extends WidgetType {
 		private readonly readMode: boolean,
 		private readonly themeVer: number = 0,
 		private readonly linePrefix: string = "",
+		private readonly docsSig: string = "",
 	) {
 		super();
 	}
@@ -203,7 +206,8 @@ export class CalloutWidget extends WidgetType {
 			other.filePath === this.filePath &&
 			other.readMode === this.readMode &&
 			other.themeVer === this.themeVer &&
-			other.linePrefix === this.linePrefix
+			other.linePrefix === this.linePrefix &&
+			other.docsSig === this.docsSig
 		);
 	}
 
@@ -452,11 +456,11 @@ export class CalloutWidget extends WidgetType {
 						box.addEventListener("mousedown", (e) => {
 							e.preventDefault();
 							e.stopPropagation();
-							cb?.onToggleCheckbox(taskBrackets[idx]!);
 						});
 						box.addEventListener("click", (e) => {
 							e.preventDefault();
 							e.stopPropagation();
+							cb?.onToggleCheckbox(taskBrackets[idx]!);
 						});
 					});
 				}
@@ -950,6 +954,10 @@ export class CalloutWidget extends WidgetType {
 		foldBtn.addEventListener("mousedown", (e) => {
 			e.preventDefault();
 			e.stopPropagation();
+		});
+		foldBtn.addEventListener("click", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
 			ctrl.folded = !ctrl.folded;
 			setCalloutFold(foldKey(), ctrl.folded);
 			ctrl.syncAll();
@@ -1024,13 +1032,13 @@ export class CalloutWidget extends WidgetType {
 			e.preventDefault();
 			e.stopPropagation();
 			if (!e.altKey) {
-				ctrl.view.state.facet(liveCallbacksFacet)?.onFollowLink(anchor.getAttribute("href") ?? "");
+				followRenderedAnchor(anchor, ctrl.view.state.facet(liveCallbacksFacet));
 			}
 		});
 
 		bodyEl.addEventListener("mouseover", (e) => {
 			const anchor = (e.target as HTMLElement | null)?.closest<HTMLAnchorElement>("a[href]");
-			if (anchor) ctrl.view.state.facet(liveCallbacksFacet)?.onHoverLink({ kind: "href", href: anchor.getAttribute("href") ?? "", anchor });
+			if (anchor) ctrl.view.state.facet(liveCallbacksFacet)?.onHoverLink(hoverTargetForAnchor(anchor));
 		});
 		bodyEl.addEventListener("mouseout", (e) => {
 			const anchor = (e.target as HTMLElement | null)?.closest<HTMLAnchorElement>("a[href]");

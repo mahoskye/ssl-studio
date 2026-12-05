@@ -852,22 +852,41 @@
 }
 
 .cm-editor .cm-md-tag,
-.md .md-tag {
+.cm-editor .md .md-tag {
 	display: inline;
 	font-family: var(--ui-font);
 	font-size: 0.84em;
 	font-weight: 500;
-	color: var(--editor-accent, var(--accent));
+	color: var(--editor-strong, var(--strong-fg));
 	background: color-mix(in srgb, var(--editor-accent, var(--accent)) 13%, transparent);
+	border: 1px solid color-mix(in srgb, var(--editor-accent, var(--accent)) 36%, transparent);
 	border-radius: 999px;
-	padding: 1px 7px;
+	padding: 0 7px;
 	cursor: pointer;
 	text-decoration: none;
 }
 
 .cm-editor .cm-md-tag:hover,
+.cm-editor .md .md-tag:hover {
+	background: color-mix(in srgb, var(--editor-accent, var(--accent)) 20%, transparent);
+}
+
+.md .md-tag {
+	display: inline;
+	font-family: var(--ui-font);
+	font-size: 0.84em;
+	font-weight: 500;
+	color: var(--strong-fg);
+	background: color-mix(in srgb, var(--accent) 13%, transparent);
+	border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+	border-radius: 999px;
+	padding: 0 7px;
+	cursor: pointer;
+	text-decoration: none;
+}
+
 .md .md-tag:hover {
-	background: color-mix(in srgb, var(--editor-accent, var(--accent)) 22%, transparent);
+	background: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .cm-editor .cm-md-link {

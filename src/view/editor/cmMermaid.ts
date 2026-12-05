@@ -278,6 +278,10 @@ export class MermaidWidget extends WidgetType {
 		zoomBtn.addEventListener("mousedown", (e) => {
 			e.preventDefault();
 			e.stopPropagation();
+		});
+		zoomBtn.addEventListener("click", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
 			openLightbox();
 		});
 		actions.append(zoomBtn);
@@ -288,6 +292,10 @@ export class MermaidWidget extends WidgetType {
 		svgBtn.textContent = "SVG";
 		svgBtn.title = "Copy rendered SVG markup";
 		svgBtn.addEventListener("mousedown", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+		});
+		svgBtn.addEventListener("click", (e) => {
 			e.preventDefault();
 			e.stopPropagation();
 			const mode = isDarkEditorTheme() ? "dark" : "light";
@@ -312,6 +320,10 @@ export class MermaidWidget extends WidgetType {
 		pngBtn.addEventListener("mousedown", (e) => {
 			e.preventDefault();
 			e.stopPropagation();
+		});
+		pngBtn.addEventListener("click", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
 			if (!currentSvg && !this.code.trim()) return;
 			void copyMermaidAsPng(currentSvg, this.code).then((res) => {
 				if (!pngBtn.isConnected) return;
@@ -332,6 +344,10 @@ export class MermaidWidget extends WidgetType {
 			editBtn.addEventListener("mousedown", (e) => {
 				e.preventDefault();
 				e.stopPropagation();
+			});
+			editBtn.addEventListener("click", (e) => {
+				e.preventDefault();
+				e.stopPropagation();
 				const pos = Math.min(view.posAtDOM(card), view.state.doc.length);
 				const line = view.state.doc.lineAt(pos);
 				view.focus();
@@ -349,6 +365,10 @@ export class MermaidWidget extends WidgetType {
 		copyBtn.textContent = "Source";
 		copyBtn.title = "Copy Mermaid source text";
 		copyBtn.addEventListener("mousedown", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+		});
+		copyBtn.addEventListener("click", (e) => {
 			e.preventDefault();
 			e.stopPropagation();
 			view.state.facet(liveCallbacksFacet)?.onCopyCode(this.code);
@@ -574,6 +594,10 @@ export class MermaidLivePreviewWidget extends WidgetType {
 				lineBtn.addEventListener("mousedown", (e) => {
 					e.preventDefault();
 					e.stopPropagation();
+				});
+				lineBtn.addEventListener("click", (e) => {
+					e.preventDefault();
+					e.stopPropagation();
 					jumpToDiagramLine(parsed.line!);
 				});
 				ctrl.errEl.append(lineBtn);
@@ -663,6 +687,10 @@ export class MermaidLivePreviewWidget extends WidgetType {
 		zoomBtn.addEventListener("mousedown", (e) => {
 			e.preventDefault();
 			e.stopPropagation();
+		});
+		zoomBtn.addEventListener("click", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
 			if (!ctrl.lastSvg) return;
 			ctrl.view.state.facet(liveCallbacksFacet)?.onOpenMermaidLightbox?.({ svg: ctrl.lastSvg, code: ctrl.code });
 		});
@@ -675,6 +703,10 @@ export class MermaidLivePreviewWidget extends WidgetType {
 		});
 
 		doneBtn.addEventListener("mousedown", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+		});
+		doneBtn.addEventListener("click", (e) => {
 			e.preventDefault();
 			e.stopPropagation();
 			const doc = ctrl.view.state.doc;

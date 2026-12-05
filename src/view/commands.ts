@@ -12,7 +12,7 @@ import { activeLiveEditor, isInMarkdownTextEditor, saveMarkdownSyncAnchor } from
 import { linkWritten } from "../shared/docLinks";
 import { folderParts } from "../shared/docSections";
 import { canFormatNonSsl } from "../shared/format";
-import { isCatalog, registryTitle, statusChoices, toneOf } from "../shared/projectDocs";
+import { docsExportCapabilities, isCatalog, registryTitle, statusChoices, toneOf } from "../shared/projectDocs";
 import { generateMermaidErDiagram, parseCreateTables, type SqlTableDef } from "../shared/sqlSchema";
 import { textOrWhy, unreadFilesSaid, type UnreadFile } from "../shared/tablePower";
 import { workspaceTags } from "../shared/tags";
@@ -104,6 +104,7 @@ import {
 	isPathReadOnly,
 	isPrimaryReadOnly,
 	isUntitled,
+	isWorkspaceSettingsReadOnly,
 	keepTab,
 	nextTab,
 	notify,
@@ -507,6 +508,11 @@ export const commands: Command[] = [
 	{ id: "export-docx", label: "Export as Word (.docx)…", detail: "Save the open Markdown document as a Word (.docx) file", run: () => { const p = activePath(); if (!p || !isMarkdown(p)) return notify("Open a Markdown document first."); void exportDocAs(p, "docx"); } },
 	{ id: "print-doc", label: "Print / Save document as PDF…", detail: "Open a clean printable version of the active Markdown document", run: () => { const p = activePath(); if (!p || !isMarkdown(p)) return notify("Open a Markdown document first."); void exportDocAs(p, "print"); } },
 	{ id: "export-ticket-packet", label: "Export ticket release packet…", detail: "Bundle the active ticket, specs, plans, decisions, questions, and registry rows", run: async () => {
+		const caps = docsExportCapabilities({ inApp, primaryReadOnly: isPrimaryReadOnly(), workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly() });
+		if (!caps.canExportTextOrHtml && !caps.canExportDocx) {
+			return notify("Cannot save Release Packet exports inside a read-only Primary folder.", "error");
+		}
+		const startRoot = state.workspace?.root;
 		const key = ticketAtHand();
 		if (!key) return notify("Open or activate a ticket first.");
 		const ticketDoc = docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase());
@@ -515,15 +521,20 @@ export const commands: Command[] = [
 			title: `Export release packet for ${key}`,
 			placeholder: "Choose export format…",
 			items: [
-				{ label: "HTML (.html)", value: "html", detail: "Standalone printable webpage", icon: "file" },
-				{ label: "Word (.docx)", value: "docx", detail: "Microsoft Word document", icon: "file" },
-				{ label: "Markdown (.md)", value: "markdown", detail: "Combined Markdown packet", icon: "file" },
+				...(caps.canExportTextOrHtml ? [{ label: "HTML (.html)", value: "html" as const, detail: "Standalone printable webpage", icon: "file" as const }] : []),
+				...(caps.canExportDocx ? [{ label: "Word (.docx)", value: "docx" as const, detail: "Microsoft Word document", icon: "file" as const }] : []),
+				...(caps.canExportTextOrHtml ? [{ label: "Markdown (.md)", value: "markdown" as const, detail: "Combined Markdown packet", icon: "file" as const }] : []),
 			],
 		});
-		if (!fmt) return;
+		if (!fmt || state.workspace?.root !== startRoot) return;
 		await exportTicketPacket(ticketDoc.path, key, fmt);
 	} },
 	{ id: "export-deployment-manifest", label: "Export deployment / transport manifest…", detail: "Aggregate scripts, SQL/DDL, local Git commits, registry rows, rollback checklist & DEV->PROD sign-off", run: async () => {
+		const caps = docsExportCapabilities({ inApp, primaryReadOnly: isPrimaryReadOnly(), workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly() });
+		if (!caps.canExportTextOrHtml && !caps.canExportDocx) {
+			return notify("Cannot save Deployment Manifest exports inside a read-only Primary folder.", "error");
+		}
+		const startRoot = state.workspace?.root;
 		const key = ticketAtHand();
 		if (!key) return notify("Open or activate a ticket first.");
 		const ticketDoc = docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase());
@@ -532,13 +543,13 @@ export const commands: Command[] = [
 			title: `Export deployment manifest for ${key}`,
 			placeholder: "Choose export format…",
 			items: [
-				{ label: "Markdown (.md)", value: "markdown", detail: "Transport runbook & checklist", icon: "file" },
-				{ label: "Word (.docx)", value: "docx", detail: "Microsoft Word sign-off packet", icon: "file" },
-				{ label: "CSV (.csv)", value: "csv", detail: "Tabular object transport sheet", icon: "table" },
-				{ label: "HTML (.html)", value: "html", detail: "Standalone printable manifest", icon: "file" },
+				...(caps.canExportTextOrHtml ? [{ label: "Markdown (.md)", value: "markdown" as const, detail: "Transport runbook & checklist", icon: "file" as const }] : []),
+				...(caps.canExportDocx ? [{ label: "Word (.docx)", value: "docx" as const, detail: "Microsoft Word sign-off packet", icon: "file" as const }] : []),
+				...(caps.canExportTextOrHtml ? [{ label: "CSV (.csv)", value: "csv" as const, detail: "Tabular object transport sheet", icon: "table" as const }] : []),
+				...(caps.canExportTextOrHtml ? [{ label: "HTML (.html)", value: "html" as const, detail: "Standalone printable manifest", icon: "file" as const }] : []),
 			],
 		});
-		if (!fmt) return;
+		if (!fmt || state.workspace?.root !== startRoot) return;
 		await exportDeploymentManifest(ticketDoc.path, key, fmt);
 	} },
 	{ id: "closeout-ticket", label: "Ticket: Close out active ticket…", detail: "Review readiness, mark done, record milestone in STATE.md / README.md & check catalogs", run: () => {
@@ -1560,10 +1571,11 @@ async function generateErDiagramCommand() {
 
 async function renameTagCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
+	const startRoot = state.workspace.root;
 	const buckets = workspaceTags(docs());
 	if (!buckets.length) {
 		const typed = (await ask("Tag to rename across workspace (without #)"))?.trim();
-		if (typed) await renameTagAcrossWorkspace(typed);
+		if (typed && state.workspace?.root === startRoot) await renameTagAcrossWorkspace(typed);
 		return;
 	}
 	const picked = await quickPick<string>({
@@ -1576,11 +1588,13 @@ async function renameTagCommand() {
 			icon: "tag",
 		})),
 	});
-	if (picked) await renameTagAcrossWorkspace(picked);
+	if (!picked || state.workspace?.root !== startRoot) return;
+	await renameTagAcrossWorkspace(picked);
 }
 
 async function promoteQuestionCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
+	const startRoot = state.workspace.root;
 	const p = activePath();
 	const allDocs = docs();
 	const activeListed = p ? allDocs.find((d) => d.exists && canonical(d.path) === canonical(p)) : undefined;
@@ -1598,12 +1612,13 @@ async function promoteQuestionCommand() {
 		items: questions.map((q) => ({
 			label: q.title || q.name,
 			value: q,
-			detail: relativeTo(state.workspace?.root, q.path),
+			detail: relativeTo(startRoot, q.path),
 			badge: q.status ? { text: q.status, tone: toneOf(q.status) } : undefined,
 			icon: "question",
 		})),
 	});
-	if (chosen) await promoteQuestionToDecision(chosen.path);
+	if (!chosen || state.workspace?.root !== startRoot) return;
+	await promoteQuestionToDecision(chosen.path);
 }
 
 async function linkDocToTicketCommand() {
@@ -1623,6 +1638,7 @@ async function linkDocToTicketCommand() {
 
 async function archiveActiveTicketCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
+	const startRoot = state.workspace.root;
 	const allDocs = docs();
 	const p = activePath();
 	const openTicket = p
@@ -1653,11 +1669,13 @@ async function archiveActiveTicketCommand() {
 			icon: "checklist",
 		})),
 	});
-	if (chosen) await archiveTicket(chosen);
+	if (!chosen || state.workspace?.root !== startRoot) return;
+	await archiveTicket(chosen);
 }
 
 async function unarchiveTicketCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
+	const startRoot = state.workspace.root;
 	const allDocs = docs();
 	const p = activePath();
 	const openArchived = p
@@ -1675,17 +1693,19 @@ async function unarchiveTicketCommand() {
 		items: archived.map((t) => ({
 			label: `${t.ticket || t.name}${t.title ? `: ${t.title}` : ""}`,
 			value: t,
-			detail: relativeTo(state.workspace?.root, t.path),
+			detail: relativeTo(startRoot, t.path),
 			badge: t.status ? { text: t.status, tone: toneOf(t.status) } : undefined,
 			icon: "checklist",
 		})),
 	});
-	if (chosen) await unarchiveTicket(chosen);
+	if (!chosen || state.workspace?.root !== startRoot) return;
+	await unarchiveTicket(chosen);
 }
 
 async function setDocStatusCommand() {
 	const p = activePath();
 	if (!p || !isMarkdown(p)) return notify("Open a Markdown document first.");
+	const startRoot = state.workspace?.root;
 	const listed = docs().find((d) => d.exists && canonical(d.path) === canonical(p));
 	const choices = statusChoices(listed);
 	const CUSTOM = "__custom__";
@@ -1702,14 +1722,15 @@ async function setDocStatusCommand() {
 			{ label: "Custom status…", value: CUSTOM, icon: "edit", divide: true },
 		],
 	});
-	if (!picked) return;
+	if (!picked || state.workspace?.root !== startRoot) return;
 	const nextStatus = picked === CUSTOM ? (await ask("New status"))?.trim() : picked;
-	if (!nextStatus) return;
+	if (!nextStatus || state.workspace?.root !== startRoot) return;
 	await setStatus(p, nextStatus);
 }
 
 async function createOrAddTicketFolderCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
+	const startRoot = state.workspace.root;
 	const allDocs = docs();
 	const p = activePath();
 	let target = p
@@ -1737,24 +1758,26 @@ async function createOrAddTicketFolderCommand() {
 				})),
 			})) ?? undefined;
 	}
-	if (!target) return;
+	if (!target || state.workspace?.root !== startRoot) return;
 	if (target.ticketFolder) {
 		await newTicketFile(target.ticketFolder, target.ticket || baseName(target.path));
 		return;
 	}
 	const made = await createTicketFolder(target.path);
-	if (made) {
+	if (made && state.workspace?.root === startRoot) {
 		const ADD_FILE = "Add companion file now…";
 		const answer = await choose(`Created ticket folder for ${target.ticket || baseName(target.path)}.`, [ADD_FILE]);
-		if (answer === ADD_FILE) await newTicketFile(made, target.ticket || baseName(target.path));
+		if (answer === ADD_FILE && state.workspace?.root === startRoot) await newTicketFile(made, target.ticket || baseName(target.path));
 	}
 }
 
 async function openGoverningDocCommand() {
 	const p = activePath();
 	if (!p) return notify("Open a file first.");
+	const startRoot = state.workspace?.root;
 	const incoming = await backend.linksTo(p).catch(() => []);
-	const gov = docsGoverningFile(docs(), p, state.workspace?.root, incoming);
+	if (state.workspace?.root !== startRoot) return;
+	const gov = docsGoverningFile(docs(), p, startRoot, incoming);
 	if (!gov.length) return notify("No governing documents are linked to this file yet.");
 	if (gov.length === 1) {
 		const only = gov[0]!;
@@ -1782,7 +1805,8 @@ async function openGoverningDocCommand() {
 			};
 		}),
 	});
-	if (chosen) await openFile(chosen.file.path, chosen.line ? { reveal: { line: chosen.line } } : {});
+	if (!chosen || state.workspace?.root !== startRoot) return;
+	await openFile(chosen.file.path, chosen.line ? { reveal: { line: chosen.line } } : {});
 }
 
 type R6ProjectDocsApi = {
@@ -1991,17 +2015,17 @@ async function importMermaidPlanCommand() {
 		if (!holds(text)) return notify("The clipboard holds no Mermaid flowchart.");
 		mermaidSource = text;
 	} else {
-		const mermaidFiles = (await backend.files().catch(() => [] as string[])).filter((f) => /\.(mmd|mermaid)$/i.test(f) && isInside(wsRoot, f));
+		const mermaidFiles = (await backend.files().catch(() => [] as string[])).filter((f) => /\.(mmd|mermaid)$/i.test(f) && isInsideWorkspace(f));
 		if (elsewhere()) return;
 		const chosen = await browseWorkspaceFile({
 			title: "Import Mermaid flowchart from a .mmd or .md file",
 			root: wsRoot,
 			...(p && !isUntitled(p) && isInside(wsRoot, p) ? { initialDir: dirName(p) } : {}),
-			pinned: mermaidFiles.slice(0, 8).map((f) => ({ path: f, rel: relativeTo(wsRoot, f).replace(/\\/g, "/") })),
+			pinned: mermaidFiles.slice(0, 8).map((f) => ({ path: f, rel: relativeInWorkspace(f).replace(/\\/g, "/") })),
 			pinnedLabel: "Mermaid",
 		});
 		if (!chosen || elsewhere()) return;
-		const rel = relativeTo(wsRoot, chosen.path).replace(/\\/g, "/");
+		const rel = relativeInWorkspace(chosen.path).replace(/\\/g, "/");
 		const open = documents.get(canonical(chosen.path));
 		const got = open && !open.binary ? { text: open.model.getValue() } : await textOrWhy(() => backend.read(chosen.path), rel, wsRoot);
 		if (elsewhere()) return;

@@ -1,0 +1,224 @@
+# Feature Specification: Markdown Live Preview & Inspector
+
+**Status:** Active | **Area:** Markdown Authoring, Live Preview, Inspector & Templater | **Last Verified:** 2026-12-04
+
+**Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-a-requirement.md), [ADR 0008](../adr/0008-readable-tables.md), [ADR 0009](../adr/0009-theme-is-part-of-the-design.md), [ADR 0010](../adr/0010-keyboard-first-accessibility.md), [ADR 0017](../adr/0017-markdown-rendered-not-raw.md), [ADR 0025](../adr/0025-links-by-name.md), [ADR 0027](../adr/0027-ui-modernization-and-design-language.md), [ADR 0028](../adr/0028-codemirror-markdown-live-preview.md), [ADR 0030](../adr/0030-solid-2-reactivity-and-ui-architecture.md), [ADR 0032](../adr/0032-product-design-precedents.md), [ADR 0034](../adr/0034-editor-keybindings-precedence.md), [ADR 0041](../adr/0041-live-preview-shares-editor-keys.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [WORKING-DOCUMENTS.md](../WORKING-DOCUMENTS.md), [UI-DESIGN.md](../UI-DESIGN.md), [multi-root-workspaces.md](multi-root-workspaces.md), [settings-themes-and-customizations.md](settings-themes-and-customizations.md), [shell-chrome-menus-and-navigation.md](shell-chrome-menus-and-navigation.md), [code-editor-lsp-and-formatting.md](code-editor-lsp-and-formatting.md), [explorer-and-workspace-files.md](explorer-and-workspace-files.md), [source-control-and-review.md](source-control-and-review.md), [search-and-replace.md](search-and-replace.md), [local-history-and-snapshots.md](local-history-and-snapshots.md).
+
+---
+
+## 1. Purpose & Scope
+
+Markdown Live Preview & Inspector turns `.md` and `.markdown` files into an Obsidian-grade, content-first authoring and reading workspace inside SSL Studio (ADR 0017, ADR 0028, ADR 0032). Authors write directly on a single CodeMirror 6 live surface (or drop into Monaco `Source` mode or distraction-free `Read` mode) backed 1:1 by Monaco's `ITextModel` (ADR 0002), while document metadata, frontmatter YAML, ticket work, readiness checks, schema usages, links, and section outlines live in the shared right-hand Document panel (`Info` | `Outline`).
+
+**In scope:**
+- Unified CM6 `Live` and `Read` views (`MarkdownLiveEditor.tsx`, `cmLivePlugin.ts`, `cmLiveShared.ts`, `cmLiveTable.ts`, `cmLiveCallout.ts`, `cmMermaid.ts`, `cmCodeHighlight.ts`, `cmCompletion.ts`, `cmKeymap.ts`, `cmTheme.ts`, `liveBridge.ts`, `mdOutline.ts`) and view-mode switching (`Source` | `Live` | `Read`) in `EditorGroup.tsx` / `src/shared/viewModes.ts`.
+- Shared Markdown editing, table, fence, list, HTML-comment, HTML/TSV import, link, wikilink, tag, task, section-tree, citation, diff, and Templater logic (`src/shared/{markdownEdit,markdownTables,markdownFences,markdownText,markdownDiff,markdownLive,htmlComments,htmlToMarkdown,listIndent,docLinks,namedLinks,tags,tasks,docSections,docSelection,codeCitations,templater}.ts`).
+- Source-mode Markdown link/completion/formatting parity (`markdownLinks.ts`, `markdownKeys.ts`, `markdownHtml.ts`, `markdownCode.ts`, `hoverPreview.ts`, `imageResolve.ts`).
+- Right-hand Document panel (`MarkdownInspector.tsx`, `markdownBridge.ts`, Markdown `Info` | `Outline` tabs and section refactoring in `Objects.tsx`), Markdown `Palette.tsx` sections (Templater templates, callouts, blocks, kept snippets), and `src/view/templater.ts`.
+
+**Non-goals (covered by sibling or later specs):**
+- Working Documents sidebar tree, project indexing, audit/Health panel, and `.docx`/PDF/Jira export internals (Wave 3 #2).
+- CSV/TSV spreadsheet grid (`TableView.tsx`, Wave 3 #3), Flowchart Plans (`PlanView.tsx`, Wave 3 #4), and Call Graph (`GraphView.tsx`, Wave 3 #5).
+- Code editor LSP/Monaco lifecycle and SSL/SQL/Prettier formatter engine ([code-editor-lsp-and-formatting.md](code-editor-lsp-and-formatting.md)), shell chrome ([shell-chrome-menus-and-navigation.md](shell-chrome-menus-and-navigation.md)), Settings UI/persistence ([settings-themes-and-customizations.md](settings-themes-and-customizations.md)), and multi-root workspace management ([multi-root-workspaces.md](multi-root-workspaces.md)).
+
+---
+
+## 2. Current Behavior
+
+| ID | Area | Requirement |
+| --- | --- | --- |
+| `REQ-01` | View modes | Markdown tabs switch cleanly across `Source`, `Live`, and `Read` on one model (ADR 0002, 0028). |
+| `REQ-02` | Live reveal | Live view styles headings, marks, quotes, lists, tasks, HRs, escapes, and hides syntax off-cursor. |
+| `REQ-03` | Live tables | GFM tables render as interactive grids with cell edit, nav, row/col ops, sort, TSV/CSV, and Raw. |
+| `REQ-04` | Callouts | Obsidian callouts render as editable cards with type picker, title/body edit, fold, tasks, and Raw. |
+| `REQ-05` | Code & Mermaid | Fences highlight via Monaco `.mtk*`, offer header actions, and render lazy Mermaid SVG + lightbox. |
+| `REQ-06` | Media & Math | Images resolve, resize, paste/drop-save, and lightbox; `<details>` and lazy KaTeX math render live. |
+| `REQ-07` | Links & Embeds | Links, `[[wikilinks]]`, `![[embeds]]`, `#tags`, tickets, and footnotes follow, hover, and jump. |
+| `REQ-08` | Smart editing | Live view provides Sublime line ops, smart lists/paste, Explorer drop, bubble, and completion. |
+| `REQ-09` | Commands | 7 rebindable `markdownKeys`, ToC upsert, fold/unfold all, heading link copy, and fence format work. |
+| `REQ-10` | Content-first | Editor canvas shows prose first with a quiet strip; metadata lives in Document `Info` / `Outline`. |
+| `REQ-11` | Properties | Inspector edits Document/Governance YAML via chips, pickers, dates, validation pills, and raw box. |
+| `REQ-12` | Context cards | Inspector shows Ticket Work, Release Readiness, Linked Tickets, SQL Source, and Schema Usages. |
+| `REQ-13` | Links panel | Links tab lists Backlinks, Outgoing (with broken Fix), and Unlinked Mentions (with one-click Link). |
+| `REQ-14` | Outline panel | Markdown Outline shows heading tree, task progress, cursor/scroll sync, and section refactoring. |
+| `REQ-15` | Templater | Templater runs workspace + built-in `<% tp.* %>` templates and populates Markdown Palette sections. |
+| `REQ-16` | Focus & Stats | Heading/list folding, Status Bar word/task stats, and Reading Highlight (`markdownReadingHighlight`). |
+| `REQ-17` | Export menu | Inspector toolbar exposes HTML/Jira copy, print/PDF, `.docx`, approval, and ticket packet exports. |
+| `REQ-18` | Scroll sync | Cursor/top-line anchors persist across mode switches; split Live + Read groups stay scroll-synced. |
+
+### Behavioral details
+
+- **Unified CM6 Live & Read surface (`REQ-01`, `REQ-02`, `REQ-18`):** `EditorGroup.tsx` mounts one `MarkdownLiveEditor` for both `live` and `read` modes and reconfigures CM6 via `modeCompartment` without tearing down the editor. Every edit in CM6 writes line/column range edits to Monaco's `ITextModel` preserving CRLF/LF; external edits (Undo/Redo, Inspector, Search & Replace, Revert) flow back into CM6 via `externalSyncAnnotation` using surrogate-safe minimal diffs. `Ctrl+E` toggles `Live` (or `Source` when `livePreview === false`) and `Read` in the active group. When `settings.livePreview === false` and no explicit per-group override is set in this session, a persisted `"live"` default downgrades to `"source"` on open (manual `Live` pill clicks remain supported). Splitting a Markdown file to the side in Read mode (`split-markdown-read`) keeps scroll positions synchronized via `liveBridge.ts`. Source-mode Ctrl+Click links are tokenized by `marksFor()` (`src/shared/markdownLive.ts` + `markdownLive.worker.ts`), while unused legacy ADR 0024 overlay exports (`attachMarkdownLive`) remain unmounted.
+- **Token-level reveal & hidden blocks (`REQ-02`):** In `Live` mode, ATX headings (`#`..`######`), `**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, `==highlight==`, `[label](url)`, `[[target|alias]]`, blockquote `>`, backslash escapes (`1\.`, `\*`), standalone HTML comments (`<!-- ... -->`), horizontal rules, and code fence markers hide syntax when untouched and reveal dimmed syntax (`.cm-md-syntax`) when any cursor touches the span. YAML frontmatter is collapsed out of the body canvas unless `Ctrl+F` matches inside it. In `Read` mode, raw syntax never reveals on click/selection, checkboxes remain interactive on writable files, and footnotes render as superscript `[1]` / `1.` jump badges.
+- **Interactive Table & Callout widgets (`REQ-03`, `REQ-04`):** Tables (`TableWidget` in `cmLiveTable.ts`) edit cells in place using minimal single-cell text edits (`tableCellTextEdit`), preserving extra cells beyond header columns with a `.cm-tbl-extra` (`+N`) badge. Structural actions (add/move/delete row/col, align, sort, Format, TSV multi-cell paste) rewrite the table cleanly via `formatTable`; `Tab` on the final cell appends a new row, `Shift+Tab` on `(0, 0)` stays on `(0, 0)` (`Esc` / `ArrowUp` exit cleanly), and `Shift+Click` selects rectangular ranges for `Ctrl+C` TSV copy or CSV export. Callouts (`CalloutWidget` in `cmLiveCallout.ts`) edit type, title, fold (`+`/`-`/none), and unprefixed body prose in place with smart list continuation, inline task checkboxes, and image paste/drop; `calloutCommitText` avoids dirtying untouched callouts. Both widgets drop cleanly into raw Markdown via `Raw` or when `Ctrl+F` matches inside them.
+- **Code fences, Mermaid, Images, `<details>`, and KaTeX (`REQ-05`, `REQ-06`):** Fenced blocks mirror Monaco's active theme `.mtk*` classes (`cmCodeHighlight.ts`, `markdownCode.ts`) and show a header bar (`Format`, `Designer` for SSL, `Save snippet` for SSL/SQL into Primary, `Scratch`, `Copy`). Mermaid fences lazy-load `mermaid`, render theme-aware SVG with click-to-zoom pan/zoom lightbox (`+`/`-`/`0`/arrows/wheel/drag) and SVG/PNG export, and show a live preview card below the source while editing. Block/inline images resolve remote URLs, relative/root paths, and Obsidian bare attachment names within the active document's owning workspace folder via `pictureFolders`, sanitize local SVGs with DOMPurify, support preset (`320`/`520`/`Full`) and drag-edge resizing (`|width`), open in an image lightbox, and save pasted/dropped images into the owning folder's attachments directory (preserving sanitized dropped filenames up to 60 chars, timestamping generic `image.png` clipboard names, deduplicating `-2`/`-3`, and sanitizing `.svg`). `<details>` blocks persist open/closed state via `settleFolds`, and `$...$`/`$$...$$` math lazy-loads KaTeX while skipping currency literals like `$100 and $200`.
+- **Links, Transclusions, Hover Previews, and Smart Editing (`REQ-07`, `REQ-08`, `REQ-09`):** Clicking links, `[[wikilinks]]`, ticket keys, `#tags`, or footnotes navigates or searches within the file's owning folder root (`Alt+Click` edits syntax in place; clicking an unresolved wikilink prompts to create a note when writable). Hovering links or footnotes shows a viewport-clamped `md-hover-card` for Markdown, `.plan.json`, CSV/TSV registries, or code files. Standalone `![[note]]` / `![[note#Heading]]` / `![[#Heading]]` / code-file embeds render inline `TransclusionWidget` cards with recursive expansion capped at `MAX_TRANSCLUSION_DEPTH = 2`, cycle protection, and self-document recursion blocked (while allowing self-heading `![[#Heading]]`). Smart paste wraps URLs over selection, converts multi-row TSV to GFM tables, converts rich HTML via `htmlToMarkdown`, and saves pasted images (`Ctrl+Shift+V` forces plain paste); dropping Explorer rows/tabs inserts properly escaped wikilinks/links/images. A debounced (`140ms`) floating selection bubble (`cm-md-sel-bubble`) offers quick inline formatting and heading cycling in Live mode and suppresses during pointer drag. Both CM6 Live and Monaco Source offer autocompletion for ```` ```lang ````, `> [!callout`, `![[embed`, `[[doc#heading`, `[[doc`, `](path`, and `#tag` (plus Live `/` slash-commands and `[^` footnotes). Auto-numbered footnotes (`Insert footnote`) ignore YAML frontmatter and fenced code blocks when computing `max + 1`.
+- **Document Inspector, Outline, Stats & Templater (`REQ-10`..`REQ-17`):** Following ADR 0032, the editor top canvas shows only `.cm-md-compact-bar` (`ticket`, `status`, `Info`, `Links (N)` + broken count), while `Objects.tsx` hosts `Info` (`MarkdownInspector.tsx`) and `Outline` (`MarkdownOutline`). `Info` provides Document/Governance property chips, inline/QuickPick/date editing, validation pills (`unknown-ticket`, `missing-file`, `invalid-date`), raw YAML editing, Ticket Work rollups, Release Readiness, Linked Tickets, SQL DDL source drift/sync, Schema Usages (with filter), and Links (`Backlinks` | `Outgoing` | `Unlinked` mentions). Direct frontmatter `Property`/`YAML` edits are disabled in Read mode and read-only folders; workflow mutations (`Status`, `Promote`, `Link…`/`Folder`/`Unlink`, `SQL Source` actions) are gated on read-only folders (`!isPathReadOnly(path)` and `!isPrimaryReadOnly()` for new Primary workspace docs). `Outline` tracks cursor/scroll position, shows per-section task counts, and supports `Alt+Up/Down`, `Alt+Shift+Left/Right`, drag-and-drop reordering, and workspace-wide heading rename. `markdownStats` excludes fenced code blocks from word counts, counts Unicode words (`/\p{L}|\p{N}/u`), and delegates task counts to `src/shared/tasks.ts` (including ordered and quoted/callout tasks). `templater.ts` discovers Primary workspace templates recursively (depth 4) from `templatesFolder` (default `<docs>/templates`), merges them with `DEFAULT_TEMPLATES`, executes `<% tp.* %>` tags, inserts bodies before merging missing YAML keys, and backs the Markdown `Palette.tsx` panel. Reading Highlight dims lines below the cursor (Live) or hovered line (Read) unless selecting or searching.
+
+---
+
+## 3. Contracts, Settings & Knobs
+
+### Settings & User-Facing Knobs
+
+| ID | Knob | Default | Behavior |
+| --- | --- | --- | --- |
+| `KNOB-01` | `livePreview` | `true` | Enables Live Preview; `false` downgrades persisted `"live"` default to `"source"` unless chosen. |
+| `KNOB-02` | Reading highlight | `true` | `markdownReadingHighlight` dims lines below cursor (Live) or pointer (Read); paused on select/find. |
+| `KNOB-03` | `attachmentsFolder` | `""` | Relative folder in owning root for pasted/dropped images; empty uses ticket or folder attachments. |
+| `KNOB-04` | `templatesFolder` | `""` | Primary workspace-relative folder for custom Templater `.md` files; empty uses `<docs>/templates`. |
+| `KNOB-05` | `markdownKeys` | 7 defaults | Rebindable `md-bold/italic/strike/code/highlight/link/checkbox` run across Live and Source. |
+| `KNOB-06` | `editorKeys` (Live) | Monaco base | Single-press `LIVE_EDITOR_COMMANDS` mirror Monaco bindings in Live text (ADR 0041). |
+| `KNOB-07` | `view.markdown.mode` | `"live"` | Persisted default (`source`\|`live`\|`read`) plus per-group `mdMode` for split Live+Read. |
+| `KNOB-08` | `md.panel.tab` | Auto | `info`\|`outline`; defaults to `info` for frontmatter/tickets else `outline` until user picks one. |
+| `KNOB-09` | `outline.sort/follow` | `position`/`on` | Persisted Outline sort (`position`\|`name`\|`kind`) and follow-cursor/scroll toggle. |
+| `KNOB-10` | `palette.preview.h` | `190` | Clamped (`80..440`px) Markdown Palette preview dock height plus 4 section fold keys. |
+
+### Contracts & Source-Invariant Guards
+
+Cross-cutting workspace, settings, shell, and code-editor contracts live in [multi-root-workspaces.md](multi-root-workspaces.md), [settings-themes-and-customizations.md](settings-themes-and-customizations.md), [shell-chrome-menus-and-navigation.md](shell-chrome-menus-and-navigation.md), and [code-editor-lsp-and-formatting.md](code-editor-lsp-and-formatting.md). Feature-specific contracts:
+
+| ID | Surface | Invariant |
+| --- | --- | --- |
+| `CTR-01` | Text truth | Minimal undoable Monaco edits; zero `getFullModelRange()`, surrogate-safe diff, CRLF kept. |
+| `CTR-02` | Sanitization | Dedicated `DOMPurify(window)` + `RENDERED_PURIFY_CONFIG`; checkbox-only `<input>`, no CSS `url()`. |
+| `CTR-03` | Link & Modal | `guardRenderedLinks` on rendered surfaces; `pressBecomes` pan; `<Modal>` lightboxes; DOM callouts. |
+| `CTR-04` | YAML guard | Hidden frontmatter filter; `yamlBoxStep` + `holdsPendingEdit` + `role="alert"`; template header guard. |
+| `CTR-05` | Block edits | `tableCellTextEdit` preserves `.cm-tbl-extra` overflow cells; `calloutCommitText` skips no-op blur. |
+| `CTR-06` | Widgets | `ImageWidget` WeakMap resize cleanup + `rehydrateImages`; `settleFolds`; O(N) folds; KaTeX retry. |
+| `CTR-07` | Keybindings | `LIVE_COMMANDS` 1:1 with `LIVE_EDITOR_COMMANDS`; zero duplicate keys; `FROM_THE_LIST`/`Ctrl+M` cut. |
+| `CTR-08` | Inspector | `freshResourceValue` on 4 queries; `unlinked` waits for `linked`; `InlinePropInput` + `untrack()`. |
+| `CTR-09` | Templater | `createWithText` orphan cleanup; body before YAML merge; `activeDocIfCurrent`; `alt === null` cancel. |
+| `CTR-10` | Media & LRU | `pictureFolders` canonical order; traversal blocked; bounded caches (40 imgs, 200 tokens/folds). |
+| `CTR-11` | UI & Themes | Z-index tiers (`56 < 57 < 58 < 80`); Split Warm `var(--bg)`/`var(--fg)` callout isolation; WCAG AA. |
+| `CTR-12` | Read-only | Read-only folders block all mutations across editor, inspector, table export, image, and templater. |
+| `CTR-13` | Multi-root | Links, embeds, images, and attachments resolve against the file's owning folder root (ADR 0056). |
+| `CTR-14` | Code fences | CommonMark §4.5: backtick info strings containing `` ` `` never open fences in any view/shared scan. |
+| `CTR-15` | A11y (0010) | Every widget button/checkbox activates via keyboard `click`; `Tab` never traps focus in Read mode. |
+| `CTR-16` | Public data | Zero private STARLIMS code/hosts/names or legacy demo tokens; safe HTML/diff/citation parsing. |
+
+---
+
+## 4. States & Failure Modes
+
+### States & Transitions
+
+| ID | Subsystem | Transitions |
+| --- | --- | --- |
+| `STATE-01` | View mode | `source` <-> `live` <-> `read` per group; `Ctrl+E` toggles Read vs edit; `livePreview` swaps edit. |
+| `STATE-02` | Model sync | Idle <-> `syncingFromCm` (450ms undo coalesce) <-> `syncingFromModel` (`externalSyncAnnotation`). |
+| `STATE-03` | Block edit | Rendered widget <-> In-place cell/callout editor <-> Raw Markdown (`rawEditBlockField` / search). |
+| `STATE-04` | YAML box | Closed -> Open synced -> Pending draft (`holdsPendingEdit`) -> Held refusal (`role="alert"`) -> Flush. |
+| `STATE-05` | Async info | Loading (`freshResourceValue` returns `undefined`) -> Fresh keyed -> Stale discarded on path switch. |
+| `STATE-06` | Hover card | Hidden -> 320ms pending (`hoverSeq`) -> Visible clamped -> Pinned (`cardHovered`) -> 180ms hide. |
+| `STATE-07` | Media load | Pending -> Loaded cached / Missing (`missingAt: treeVersion`) -> Auto-retry via `pictureDrawnAgain`. |
+| `STATE-08` | Panel tab | Auto-default (`info` if FM/ticket else `outline`) -> User pinned (`md.panel.tab`) / Request focus. |
+
+### Error & Failure Modes
+
+| ID | Condition | Recovery |
+| --- | --- | --- |
+| `ERR-01` | Unclosed YAML | `hasUnclosedFrontMatter` refuses property/YAML auto-insert and directs user to fix in Source mode. |
+| `ERR-02` | Fence in YAML | `yamlBoxStep` holds write on `---`/`...` line, marks `aria-invalid`, and shows inline `role="alert"`. |
+| `ERR-03` | Multiline prop | `sayNotEditedHere` refuses single-line overwrite of block/multiline YAML and directs to raw YAML. |
+| `ERR-04` | Template hdr | `hidesTemplateHeader` refuses inserting frontmatter above `<!-- template: ... -->` header comment. |
+| `ERR-05` | Broken links | Marks `.cm-md-link-broken`/`.cm-md-link-missing`; Inspector offers one-click Fix or Create note. |
+| `ERR-06` | Bad image/SVG | Rejects traversal; shows "Image not found" and auto-retries on file change; rejects empty SVG. |
+| `ERR-07` | Embed cycle | Caps recursive `![[embed]]` at depth 2; replaces cycles/self-doc embeds with a quiet callout note. |
+| `ERR-08` | Render error | Invalid Mermaid shows error card + `Line N` jump; failed KaTeX import resets loader for retry. |
+| `ERR-09` | Scan timeout | Timed-out `searchScan` shows `unfinishedSearchNote` warning + `+` badge instead of false "none". |
+| `ERR-10` | Bad URI `%` | `safeDecodeUriComponent` falls back to raw hash text without throwing on malformed escapes. |
+| `ERR-11` | Async switch | Switching tab/root during async picker/prompt aborts mutation (`origPath` / `activeDocIfCurrent`). |
+| `ERR-12` | Write failure | Read-only folder blocks write with banner/toast; `createWithText` trashes 0-byte orphan on error. |
+
+---
+
+## 5. Design Deltas
+
+| Date | Change | Scope | Reason |
+| --- | --- | --- | --- |
+| `2026-12-04` | Initial brownfield | Draft | Baseline Wave 3 #1 drafted from ADRs, docs, tests, and code before confirmation. |
+| `2026-12-04` | Confirmed Q1-Q6 | Q1-Q6 & I1-I7 | Locked stats/tasks, `livePreview: false`, RO vs Read gating, multi-root scope, `marksFor`, fn scan. |
+| `2026-12-04` | Hardened B1-B11 | Phase 2 | Ratcheted drop escaping, multi-root, RO guards, YAML helper, a11y, fences, surrogates, B11 contrast. |
+| `2026-12-04` | QA Pass 1 fixes | QA-1..QA-7 | Multi-root `](`/widget links, 3 CM6 RO guards, Export RO, Objects diff, 2 fences, pairwise & proofs. |
+| `2026-12-04` | QA Pass 2 fix | QA-8 | Thread `docsLinkSignature(docs())` into Table, Callout, Details & Transclusion widget `eq()`. |
+| `2026-12-04` | QA Pass 3 PASS | All 64 IDs | Independent QA PASS across 3 passes (B1-B11, QA-1..8) + live Chromium; promoted Active. |
+
+---
+
+## 6. Verification & Traceability
+
+Verified by independent `qa-evaluator` Pass 3 (`PASS`, `64/64`) across deterministic unit, contract, pairwise, seeded FSM, and live Chromium checks.
+
+| ID | Status | Backing | Proof |
+| --- | --- | --- | --- |
+| `REQ-01` | `PASS` | Unit + Pairwise | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `REQ-02` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/r4aMarkdownCm6.test.ts` |
+| `REQ-03` | `PASS` | Unit + FSM | `test/markdownLiveAssurance.test.ts`, `test/r4cMarkdownShared.test.ts` |
+| `REQ-04` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/r4aMarkdownCm6.test.ts` |
+| `REQ-05` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `REQ-06` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `REQ-07` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `REQ-08` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `REQ-09` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `REQ-10` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts`, `test/r6MarkdownInspector.test.ts` |
+| `REQ-11` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts`, `test/r6MarkdownInspector.test.ts` |
+| `REQ-12` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts`, `test/r6MarkdownInspector.test.ts` |
+| `REQ-13` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts`, `test/r4bMarkdownHtmlAndInspector.test.ts` |
+| `REQ-14` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `REQ-15` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `REQ-16` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `REQ-17` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts`, `test/r6MarkdownInspector.test.ts` |
+| `REQ-18` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `KNOB-01` | `PASS` | Pairwise + Unit | `test/markdownLiveAssurance.test.ts` (Matrix 1, Q2) |
+| `KNOB-02` | `PASS` | Pairwise + Unit | `test/markdownLiveViewAssurance.test.ts` (Matrix 2) |
+| `KNOB-03` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (B2/Q4 secondary folder scope) |
+| `KNOB-04` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (templatesFolder Primary scope) |
+| `KNOB-05` | `PASS` | Contract | `test/markdownLiveViewAssurance.test.ts`, `test/pass4MainLowsEditors.test.ts` |
+| `KNOB-06` | `PASS` | Contract | `test/markdownLiveViewAssurance.test.ts`, `test/pass4MainLowsEditors.test.ts` |
+| `KNOB-07` | `PASS` | Pairwise + Unit | `test/markdownLiveAssurance.test.ts` (Matrix 1) |
+| `KNOB-08` | `PASS` | Pairwise + Unit | `test/markdownLiveViewAssurance.test.ts` (Matrix 2) |
+| `KNOB-09` | `PASS` | Pairwise + Unit | `test/markdownLiveViewAssurance.test.ts` (Matrix 2) |
+| `KNOB-10` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (Palette clamp & snippet format) |
+| `CTR-01` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (B8 surrogate-safe sync) |
+| `CTR-02` | `PASS` | Security | `test/markdownLiveViewAssurance.test.ts`, `test/pass3MediumsMarkdown.test.ts` |
+| `CTR-03` | `PASS` | Security | `test/markdownLiveViewAssurance.test.ts` (B9 Inspector hover guard) |
+| `CTR-04` | `PASS` | Unit + FSM | `test/markdownLiveViewAssurance.test.ts` (B4, YAML box FSM) |
+| `CTR-05` | `PASS` | Unit + FSM | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `CTR-06` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts`, `test/pass3LowsEditorsPanels.test.ts` |
+| `CTR-07` | `PASS` | Contract | `test/markdownLiveViewAssurance.test.ts` (LIVE_COMMANDS parity) |
+| `CTR-08` | `PASS` | Contract | `test/markdownLiveViewAssurance.test.ts`, `test/r6MarkdownInspector.test.ts` |
+| `CTR-09` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `CTR-10` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `CTR-11` | `PASS` | Contrast + CSS | `test/markdownLiveViewAssurance.test.ts` (B11 27-theme + Split Warm), `test/r9cCssLayoutA11y.test.ts` |
+| `CTR-12` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (B3, Q3, B10 RO guards) |
+| `CTR-13` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` (B2/Q4) |
+| `CTR-14` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` (B7) |
+| `CTR-15` | `PASS` | A11y + Unit | `test/markdownLiveViewAssurance.test.ts` (B5 click a11y, B6 readOnly guards) |
+| `CTR-16` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` (Q5) |
+| `STATE-01` | `PASS` | Pairwise + Unit | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` |
+| `STATE-02` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (B8 surrogate diff) |
+| `STATE-03` | `PASS` | Seeded FSM | `test/markdownLiveAssurance.test.ts` (60-step GFM table FSM) |
+| `STATE-04` | `PASS` | Seeded FSM | `test/markdownLiveViewAssurance.test.ts` (YAML box FSM) |
+| `STATE-05` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (freshResourceValue, links tabs) |
+| `STATE-06` | `PASS` | Security | `test/markdownLiveViewAssurance.test.ts` (B9 portaled hover guard) |
+| `STATE-07` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (settleFolds, widgetRangeNow) |
+| `STATE-08` | `PASS` | Pairwise + Unit | `test/markdownLiveViewAssurance.test.ts` (Matrix 2 panel tab state) |
+| `ERR-01` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (B4, hasUnclosedFrontMatter) |
+| `ERR-02` | `PASS` | Seeded FSM | `test/markdownLiveViewAssurance.test.ts` (YAML box fence hold & lost-draft) |
+| `ERR-03` | `PASS` | Unit + Contract | `test/markdownLiveAssurance.test.ts`, `test/markdownLiveViewAssurance.test.ts` (multiline YAML) |
+| `ERR-04` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (B4 template header guard) |
+| `ERR-05` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (broken links, property & SQL validation) |
+| `ERR-06` | `PASS` | Security + Unit | `test/markdownLiveViewAssurance.test.ts` (image traversal, SVG & pictureDrawnAgain) |
+| `ERR-07` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (transclusion cycle cap) |
+| `ERR-08` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (Mermaid error line & KaTeX fallback) |
+| `ERR-09` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (unfinishedSearchNote timeout warning) |
+| `ERR-10` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (safeDecodeUriComponent fallback) |
+| `ERR-11` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (activeDocIfCurrent switch abort) |
+| `ERR-12` | `PASS` | Unit + Contract | `test/markdownLiveViewAssurance.test.ts` (B3/B10 RO errors, orphan cleanup) |
+
+---
+
+## 7. Open Questions & Ambiguities
+
+- None. All Phase 1 product-intent questions (`Q1`–`Q6`), inferred behaviors (`I1`–`I7`), and queued defects (`B1`–`B10`) were confirmed by the user on `2026-12-04` and incorporated into Sections 1–4 above.

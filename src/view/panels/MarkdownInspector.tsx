@@ -24,14 +24,15 @@ import {
 import { findHeadingLine } from "../../shared/markdownEdit";
 import { docByName, linkedFrom, namedLink, nameFor } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, joinPath, relativeTo, resolvePath } from "../../shared/paths";
-import { DOC_FOLDERS, isCatalog, registryTitle, statusChoices, toneOf } from "../../shared/projectDocs";
+import { DOC_FOLDERS, docsExportCapabilities, isCatalog, registryTitle, statusChoices, toneOf } from "../../shared/projectDocs";
 import { rowsLine } from "../../shared/registryTickets";
 import { filterSchemaUsageGroups, groupSchemaUsages, type SchemaUsageCategory } from "../../shared/schemaIndex";
 import { tagSearchPattern, workspaceTags } from "../../shared/tags";
 import { descendantTickets, docLinkedTickets, ticketWork } from "../../shared/workContext";
-import { backend } from "../backend";
+import { backend, inApp } from "../backend";
 import { ask, browseWorkspaceFile, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { createTextareaCompleter, type TextareaCompleter } from "../editor/cmCompletion";
+import { guardRenderedLinks } from "../editor/cmLiveShared";
 import { buildHoverPreview, type HoverPreviewData } from "../editor/hoverPreview";
 import { hydrateImagesInElement } from "../editor/imageResolve";
 import { activeLiveEditor } from "../editor/liveBridge";
@@ -89,7 +90,7 @@ import {
 	unlinkSchemaDocSql,
 	withTitleFrontMatter,
 } from "../projectDocs";
-import { activePath, canonical, documents, holdsPendingEdit, isPathReadOnly, markdownMode, notify, openFile, save, setState, state } from "../state";
+import { activePath, canonical, documents, folderForPath, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, markdownMode, notify, openFile, save, setState, state } from "../state";
 import {
 	chooseDefaultLinksTab,
 	computeMinimalTextChange,
@@ -210,10 +211,15 @@ export function MarkdownInspector() {
 		const d = documents.get(p);
 		return d && !d.binary ? d : undefined;
 	});
+	const isFileReadOnly = createMemo(() => {
+		const p = path();
+		return Boolean(p && isPathReadOnly(p));
+	});
 	const isRead = createMemo(() => {
 		const p = path();
-		return Boolean(p && (markdownMode(p) === "read" || isPathReadOnly(p)));
+		return Boolean(p && (markdownMode(p) === "read" || isFileReadOnly()));
 	});
+	const owningRoot = (targetPath?: string) => (targetPath ? folderForPath(targetPath)?.path : undefined) ?? state.workspace?.root;
 
 	const [text, setText] = createSignal("");
 	const [propsOpen, setPropsOpen] = createSignal(true);
@@ -623,7 +629,7 @@ export function MarkdownInspector() {
 		const rawSource = one(front().values.source)?.trim() ?? "";
 		const isSql = Boolean(rawSource && !/^https?:\/\//i.test(rawSource) && /\.(sql|ddl|pks|pkb)$/i.test(rawSource));
 		if (doc.kind !== "database" && !isSql) return null;
-		const root = state.workspace?.root ?? "";
+		const root = owningRoot(p) ?? "";
 		const resolvedPath = isSql ? resolveSqlSourcePath(rawSource, p, root) : "";
 		const exists = Boolean(resolvedPath && workspaceFilesSet().has(resolvedPath.replace(/\\/g, "/").toLowerCase()));
 		const drifts = (docAuditData().schemaDrift ?? []).filter((d) => canonical(d.schemaPath) === p);
@@ -761,7 +767,7 @@ export function MarkdownInspector() {
 		const p = path();
 		if (!p) return [];
 		return extractOutgoingLinks(text(), p, docs(), {
-			root: state.workspace?.root,
+			root: owningRoot(p),
 			broken: listed()?.broken,
 		});
 	});
@@ -957,7 +963,7 @@ export function MarkdownInspector() {
 	const followLink = async (href: string) => {
 		const p = path();
 		if (!p) return;
-		const leads = linkLeads(href, p, state.workspace?.root);
+		const leads = linkLeads(href, p, owningRoot(p));
 		if (!leads) return;
 		if ("web" in leads) return void window.open(leads.web, "_blank", "noopener");
 		if ("heading" in leads) {
@@ -985,20 +991,25 @@ export function MarkdownInspector() {
 		}
 		const parsed = namedLink(innerRaw.replace(/\\\|/g, "|"));
 		if (!parsed) return;
-		const root = state.workspace?.root;
-		const found = docByName(parsed.name, docs(), root);
+		const primaryRoot = state.workspace?.root;
+		const ownerRoot = owningRoot(p);
+		const found = docByName(parsed.name, docs(), primaryRoot);
 		if (found) {
 			if (parsed.heading) return void followHeadingInFile(found.path, parsed.heading);
 			await openFile(found.path);
 			return;
 		}
-		if (!root) return;
+		if (!ownerRoot) return;
 		const safeName = parsed.name.replace(/[\\/:*?"<>|]+/g, "-").trim();
 		if (!safeName) return;
 		const fileName = /\.md$/i.test(safeName) ? safeName : `${safeName}.md`;
 		const dest = joinPath(dirName(p), fileName);
-		if (!isInside(root, dest)) return;
-		const picked = await choose(`No note named "${parsed.name}" exists yet. Create ${relativeTo(root, dest)}?`, ["Create note"]);
+		if (!isInside(ownerRoot, dest)) return;
+		if (isPathReadOnly(dest)) {
+			notify("Cannot create a note inside a read-only workspace folder.", "error");
+			return;
+		}
+		const picked = await choose(`No note named "${parsed.name}" exists yet. Create ${relativeTo(ownerRoot, dest)}?`, ["Create note"]);
 		if (picked !== "Create note") return;
 		try {
 			await backend.create(dest, "file");
@@ -1033,14 +1044,16 @@ export function MarkdownInspector() {
 			const found = docByName(value.trim(), docs(), state.workspace.root);
 			if (found) return { file: found.path, display: found.title || value };
 		}
-		if (["specs", "spec", "plan", "plans", "source"].includes(key) && state.workspace && path()) {
+		if (["specs", "spec", "plan", "plans", "source"].includes(key) && path()) {
+			const root = owningRoot(path());
+			if (!root) return {};
 			const clean = value.trim().replace(/\\/g, "/");
 			if (!clean) return {};
 			const resolved =
 				clean.startsWith("./") || clean.startsWith("../")
 					? resolvePath(dirName(path()), clean)
-					: resolvePath(state.workspace.root, clean.replace(/^\/+/, ""));
-			return isInside(state.workspace.root, resolved) ? { file: resolved } : {};
+					: resolvePath(root, clean.replace(/^\/+/, ""));
+			return isInside(root, resolved) ? { file: resolved } : {};
 		}
 		return {};
 	};
@@ -1475,13 +1488,41 @@ export function MarkdownInspector() {
 		if (!p) return [];
 		const t = ticket();
 		const me = listed();
+		const caps = docsExportCapabilities({
+			inApp,
+			primaryReadOnly: isPrimaryReadOnly(),
+			workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+		});
+		const ticketPacketItems: MenuItem[] = [
+			...(caps.canExportTextOrHtml ? [{ label: `Export ${t} packet (HTML)…`, run: () => void exportTicketPacket(p, t!, "html") }] : []),
+			...(caps.canExportDocx ? [{ label: `Export ${t} packet (Word .docx)…`, run: () => void exportTicketPacket(p, t!, "docx") }] : []),
+			...(caps.canExportTextOrHtml ? [{ label: `Export ${t} packet (Markdown)…`, run: () => void exportTicketPacket(p, t!, "markdown") }] : []),
+		];
+		const ticketManifestItems: MenuItem[] = [
+			...(caps.canExportTextOrHtml
+				? [
+						{ label: "Deployment manifest (Markdown)…", run: () => void exportDeploymentManifest(p, t!, "markdown") },
+						{ label: "Deployment manifest (CSV)…", run: () => void exportDeploymentManifest(p, t!, "csv") },
+						{ label: "Deployment manifest (HTML)…", run: () => void exportDeploymentManifest(p, t!, "html") },
+					]
+				: []),
+			...(caps.canExportDocx ? [{ label: "Deployment manifest (Word .docx)…", run: () => void exportDeploymentManifest(p, t!, "docx") }] : []),
+		];
+		const ticketAuditItems: MenuItem[] = [
+			...(caps.canExportTextOrHtml
+				? [{ label: `Requirements Traceability Matrix (RTM)…`, run: () => void exportRtm(undefined, me ? { tickets: [me] } : undefined) }]
+				: []),
+			...(!isPrimaryReadOnly()
+				? [{ label: "Generate Test Execution Protocol…", run: () => void generateTestExecutionProtocol(p) }]
+				: []),
+		];
 		return [
 			{ label: "Copy as rich HTML", run: () => void exportDocAs(p, "html-copy") },
 			{ label: "Copy as Jira / Confluence markup", run: () => void exportDocAs(p, "jira-copy") },
 			"separator",
 			{ label: "Print / Save as PDF…", run: () => void exportDocAs(p, "print") },
-			{ label: "Export standalone HTML…", run: () => void exportDocAs(p, "html-download") },
-			{ label: "Export as Word (.docx)…", run: () => void exportDocAs(p, "docx") },
+			...(caps.canExportTextOrHtml ? [{ label: "Export standalone HTML…", run: () => void exportDocAs(p, "html-download") }] : []),
+			...(caps.canExportDocx ? [{ label: "Export as Word (.docx)…", run: () => void exportDocAs(p, "docx") }] : []),
 			...(!isRead()
 				? [
 						"separator" as const,
@@ -1490,18 +1531,9 @@ export function MarkdownInspector() {
 				: []),
 			...(t
 				? [
-						"separator" as const,
-						{ label: `Export ${t} packet (HTML)…`, run: () => void exportTicketPacket(p, t, "html") },
-						{ label: `Export ${t} packet (Word .docx)…`, run: () => void exportTicketPacket(p, t, "docx") },
-						{ label: `Export ${t} packet (Markdown)…`, run: () => void exportTicketPacket(p, t, "markdown") },
-						"separator" as const,
-						{ label: "Deployment manifest (Markdown)…", run: () => void exportDeploymentManifest(p, t, "markdown") },
-						{ label: "Deployment manifest (CSV)…", run: () => void exportDeploymentManifest(p, t, "csv") },
-						{ label: "Deployment manifest (HTML)…", run: () => void exportDeploymentManifest(p, t, "html") },
-						{ label: "Deployment manifest (Word .docx)…", run: () => void exportDeploymentManifest(p, t, "docx") },
-						"separator" as const,
-						{ label: `Requirements Traceability Matrix (RTM)…`, run: () => void exportRtm(undefined, me ? { tickets: [me] } : undefined) },
-						{ label: "Generate Test Execution Protocol…", run: () => void generateTestExecutionProtocol(p) },
+						...(ticketPacketItems.length ? (["separator" as const, ...ticketPacketItems] as MenuItem[]) : []),
+						...(ticketManifestItems.length ? (["separator" as const, ...ticketManifestItems] as MenuItem[]) : []),
+						...(ticketAuditItems.length ? (["separator" as const, ...ticketAuditItems] as MenuItem[]) : []),
 					]
 				: []),
 		];
@@ -1622,7 +1654,7 @@ export function MarkdownInspector() {
 							validateFrontmatterProperty(rowProps.fact.key, value, {
 								knownTickets: knownTicketsSet(),
 								existingFiles: workspaceFilesSet(),
-								workspaceRoot: state.workspace?.root,
+								workspaceRoot: owningRoot(path()),
 								docPath: path(),
 							}),
 						);
@@ -1635,7 +1667,7 @@ export function MarkdownInspector() {
 											when={rowProps.fact.key === "tags" || rowProps.fact.key === "tag"}
 											fallback={
 												<Show
-													when={rowProps.fact.key === "status" && listed()}
+													when={rowProps.fact.key === "status" && listed() && !isFileReadOnly()}
 													fallback={
 														<Show
 															when={!isRead() && !isListProperty(rowProps.fact.key)}
@@ -1813,7 +1845,7 @@ export function MarkdownInspector() {
 						<span>YAML</span>
 					</button>
 				</Show>
-				<Show when={isPromotableQuestion()}>
+				<Show when={isPromotableQuestion() && !isFileReadOnly() && !isPrimaryReadOnly()}>
 					<button
 						type="button"
 						class="md-insp-btn md-insp-btn-accent"
@@ -2049,92 +2081,128 @@ export function MarkdownInspector() {
 							)}
 						</Show>
 						<div class="md-work-actions">
-							<button
-								type="button"
-								class="md-work-btn"
-								title={`Create a new spec for ${ticket()}`}
-								onClick={() => void newSpec()}
-							>
-								<Icon name="add" />
-								<span>Spec</span>
-							</button>
-							<button
-								type="button"
-								class="md-work-btn"
-								title={`Create a new plan for ${ticket()}`}
-								onClick={() => void import("../commands").then((m) => m.runCommand("new-plan"))}
-							>
-								<Icon name="add" />
-								<span>Plan</span>
-							</button>
-							<button
-								type="button"
-								class="md-work-btn"
-								title={`Link an existing spec, plan, ticket, decision, or question to ${ticket()}`}
-								onClick={() => void linkDocumentToTicket(path(), ticket())}
-							>
-								<Icon name="references" />
-								<span>Link…</span>
-							</button>
-							<Show
-								when={listed()?.ticketFolder}
-								fallback={
-									<button
-										type="button"
-										class="md-work-btn"
-										title={`Move ${ticket()} into its own folder (docs/tickets/${ticket()}/) for reference docs, code samples, and fixtures`}
-										onClick={() => void createTicketFolder(path())}
-									>
-										<Icon name="new-folder" />
-										<span>Folder</span>
-									</button>
-								}
-							>
-								{(folder) => (
-									<button
-										type="button"
-										class="md-work-btn"
-										title={`Create a new reference note, sample, or fixture inside ${relativeTo(state.workspace?.root, folder())}/`}
-										onClick={() => void newTicketFile(folder(), ticket())}
-									>
-										<Icon name="new-file" />
-										<span>File</span>
-									</button>
-								)}
+							<Show when={!isPrimaryReadOnly()}>
+								<button
+									type="button"
+									class="md-work-btn"
+									title={`Create a new spec for ${ticket()}`}
+									onClick={() => void newSpec()}
+								>
+									<Icon name="add" />
+									<span>Spec</span>
+								</button>
+								<button
+									type="button"
+									class="md-work-btn"
+									title={`Create a new plan for ${ticket()}`}
+									onClick={() => void import("../commands").then((m) => m.runCommand("new-plan"))}
+								>
+									<Icon name="add" />
+									<span>Plan</span>
+								</button>
 							</Show>
-							<Menu
-								floating
-								class="md-insp-work-menu"
-								label={`More work items for ${ticket()}`}
-								title={`Create a sub-ticket, decision, question, registry row, or export for ${ticket()}`}
-								items={() => {
-									const p = path();
-									const t = ticket();
-									const me = listed();
-									return [
-										{ label: "New sub-ticket…", run: () => void newTicket(undefined, undefined, { parent: t }) },
-										{ label: "New decision…", run: () => void newKnowledge("decisions", { ticket: t }) },
-										{ label: "New question…", run: () => void newKnowledge("questions", { ticket: t }) },
-										{ label: "Add registry row…", run: () => void addRegistryRowForTicket(t) },
-										"separator",
-										{ label: "Deployment manifest (Markdown)…", run: () => void exportDeploymentManifest(p, t, "markdown") },
-										{ label: "Deployment manifest (CSV)…", run: () => void exportDeploymentManifest(p, t, "csv") },
-										{ label: "Deployment manifest (Word .docx)…", run: () => void exportDeploymentManifest(p, t, "docx") },
-										{ label: "Release packet (HTML)…", run: () => void exportTicketPacket(p, t, "html") },
-										{ label: "Release packet (Word .docx)…", run: () => void exportTicketPacket(p, t, "docx") },
-										{ label: "Requirements Traceability Matrix (RTM)…", run: () => void exportRtm(undefined, me ? { tickets: [me] } : undefined) },
-										{ label: "Generate Test Execution Protocol…", run: () => void generateTestExecutionProtocol(p) },
-										"separator",
-										{ label: "Close out ticket…", run: () => void closeoutTicket(p, t) },
-										...(me && isArchivedTicket(me)
-											? [{ label: "Unarchive ticket…", run: () => void unarchiveTicket(me) }]
-											: []),
-									];
-								}}
-							>
-								<span>More</span>
-								<Icon name="chevron-down" />
-							</Menu>
+							<Show when={!isFileReadOnly()}>
+								<button
+									type="button"
+									class="md-work-btn"
+									title={`Link an existing spec, plan, ticket, decision, or question to ${ticket()}`}
+									onClick={() => void linkDocumentToTicket(path(), ticket())}
+								>
+									<Icon name="references" />
+									<span>Link…</span>
+								</button>
+								<Show
+									when={listed()?.ticketFolder}
+									fallback={
+										<Show when={!isPrimaryReadOnly()}>
+											<button
+												type="button"
+												class="md-work-btn"
+												title={`Move ${ticket()} into its own folder (docs/tickets/${ticket()}/) for reference docs, code samples, and fixtures`}
+												onClick={() => void createTicketFolder(path())}
+											>
+												<Icon name="new-folder" />
+												<span>Folder</span>
+											</button>
+										</Show>
+									}
+								>
+									{(folder) => (
+										<Show when={!isPathReadOnly(folder())}>
+											<button
+												type="button"
+												class="md-work-btn"
+												title={`Create a new reference note, sample, or fixture inside ${relativeTo(state.workspace?.root, folder())}/`}
+												onClick={() => void newTicketFile(folder(), ticket())}
+											>
+												<Icon name="new-file" />
+												<span>File</span>
+											</button>
+										</Show>
+									)}
+								</Show>
+							</Show>
+							<Show when={!isPrimaryReadOnly() || !inApp}>
+								<Menu
+									floating
+									class="md-insp-work-menu"
+									label={`More work items for ${ticket()}`}
+									title={`Create a sub-ticket, decision, question, registry row, or export for ${ticket()}`}
+									items={() => {
+										const p = path();
+										const t = ticket();
+										const me = listed();
+										const canCreateInPrimary = !isPrimaryReadOnly();
+										const canEditTicket = !isFileReadOnly();
+										const caps = docsExportCapabilities({
+											inApp,
+											primaryReadOnly: isPrimaryReadOnly(),
+											workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+										});
+										const exportItems: MenuItem[] = [
+											...(caps.canExportTextOrHtml
+												? [
+														{ label: "Deployment manifest (Markdown)…", run: () => void exportDeploymentManifest(p, t, "markdown") },
+														{ label: "Deployment manifest (CSV)…", run: () => void exportDeploymentManifest(p, t, "csv") },
+													]
+												: []),
+											...(caps.canExportDocx ? [{ label: "Deployment manifest (Word .docx)…", run: () => void exportDeploymentManifest(p, t, "docx") }] : []),
+											...(caps.canExportTextOrHtml ? [{ label: "Release packet (HTML)…", run: () => void exportTicketPacket(p, t, "html") }] : []),
+											...(caps.canExportDocx ? [{ label: "Release packet (Word .docx)…", run: () => void exportTicketPacket(p, t, "docx") }] : []),
+											...(caps.canExportTextOrHtml
+												? [{ label: "Requirements Traceability Matrix (RTM)…", run: () => void exportRtm(undefined, me ? { tickets: [me] } : undefined) }]
+												: []),
+										];
+										return [
+											...(canCreateInPrimary
+												? ([
+														{ label: "New sub-ticket…", run: () => void newTicket(undefined, undefined, { parent: t }) },
+														{ label: "New decision…", run: () => void newKnowledge("decisions", { ticket: t }) },
+														{ label: "New question…", run: () => void newKnowledge("questions", { ticket: t }) },
+														{ label: "Add registry row…", run: () => void addRegistryRowForTicket(t) },
+														...(exportItems.length ? (["separator"] as MenuItem[]) : []),
+													] as MenuItem[])
+												: []),
+											...exportItems,
+											...(canCreateInPrimary
+												? [{ label: "Generate Test Execution Protocol…", run: () => void generateTestExecutionProtocol(p) }]
+												: []),
+											...(canEditTicket && canCreateInPrimary
+												? ([
+														"separator",
+														{ label: "Close out ticket…", run: () => void closeoutTicket(p, t) },
+														...(me && isArchivedTicket(me)
+															? [{ label: "Unarchive ticket…", run: () => void unarchiveTicket(me) }]
+															: []),
+													] as MenuItem[])
+												: []),
+										];
+									}}
+								>
+									<span>More</span>
+									<Icon name="chevron-down" />
+								</Menu>
+							</Show>
 							<button
 								type="button"
 								class={["md-work-btn md-insp-icon-only", { active: workGuideOpen() }]}
@@ -2234,7 +2302,7 @@ export function MarkdownInspector() {
 																	{file.ticket && !file.title?.startsWith(file.ticket) ? `${file.ticket}: ` : ""}
 																	{group.kind === "registry" ? registryTitle(file.name) : file.title || file.name.replace(/\.plan\.(json|md)$/i, "")}
 																</button>
-																<Show when={group.kind !== "registry"}>
+																<Show when={group.kind !== "registry" && !isFileReadOnly() && !isPathReadOnly(file.path)}>
 																	<button
 																		type="button"
 																		class="md-work-unlink"
@@ -2323,15 +2391,17 @@ export function MarkdownInspector() {
 								<span class="md-insp-count">{linkedTickets().length}</span>
 							</Show>
 						</button>
-						<button
-							type="button"
-							class="md-work-btn"
-							title="Link this document to a ticket"
-							onClick={() => void linkNonTicketToTicket(path())}
-						>
-							<Icon name="references" />
-							<span>Link…</span>
-						</button>
+						<Show when={!isFileReadOnly()}>
+							<button
+								type="button"
+								class="md-work-btn"
+								title="Link this document to a ticket"
+								onClick={() => void linkNonTicketToTicket(path())}
+							>
+								<Icon name="references" />
+								<span>Link…</span>
+							</button>
+						</Show>
 					</div>
 					<Show when={linkedTicketsOpen()}>
 						<Show
@@ -2356,7 +2426,7 @@ export function MarkdownInspector() {
 														{`: ${entry.ticket.title}`}
 													</Show>
 												</button>
-												<Show when={entry.reason !== "in ticket folder" && listed()}>
+												<Show when={entry.reason !== "in ticket folder" && listed() && !isFileReadOnly() && !isPathReadOnly(entry.ticket.path)}>
 													<button
 														type="button"
 														class="md-work-unlink"
@@ -2463,44 +2533,48 @@ export function MarkdownInspector() {
 											</ul>
 										</Show>
 									</Show>
-									<div class="md-sql-actions">
-										<Show when={info().drifts.length > 0 && info().exists}>
+									<Show when={!isFileReadOnly()}>
+										<div class="md-sql-actions">
+											<Show when={info().drifts.length > 0 && info().exists}>
+												<button
+													type="button"
+													class="md-insp-mini-btn"
+													title="Update this Markdown table from the linked SQL DDL"
+													onClick={() => void generateSchemaDocFromSql(info().resolvedPath, path())}
+												>
+													Sync from SQL
+												</button>
+											</Show>
+											<Show when={!info().resolvedPath || !isPathReadOnly(info().resolvedPath)}>
+												<button
+													type="button"
+													class="md-insp-mini-btn"
+													title={info().rawSource ? "Generate or update SQL DDL from this Markdown table" : `Create ${info().stem}.sql from this Markdown table`}
+													onClick={() => void generateSqlFromSchemaDoc(path())}
+												>
+													{info().rawSource ? "Update SQL" : `Generate ${info().stem}.sql`}
+												</button>
+											</Show>
 											<button
 												type="button"
 												class="md-insp-mini-btn"
-												title="Update this Markdown table from the linked SQL DDL"
-												onClick={() => void generateSchemaDocFromSql(info().resolvedPath, path())}
+												title="Choose or change the linked SQL file"
+												onClick={() => void linkSchemaDocToSql(path())}
 											>
-												Sync from SQL
+												{info().rawSource ? "Change…" : "Link SQL…"}
 											</button>
-										</Show>
-										<button
-											type="button"
-											class="md-insp-mini-btn"
-											title={info().rawSource ? "Generate or update SQL DDL from this Markdown table" : `Create ${info().stem}.sql from this Markdown table`}
-											onClick={() => void generateSqlFromSchemaDoc(path())}
-										>
-											{info().rawSource ? "Update SQL" : `Generate ${info().stem}.sql`}
-										</button>
-										<button
-											type="button"
-											class="md-insp-mini-btn"
-											title="Choose or change the linked SQL file"
-											onClick={() => void linkSchemaDocToSql(path())}
-										>
-											{info().rawSource ? "Change…" : "Link SQL…"}
-										</button>
-										<Show when={info().rawSource}>
-											<button
-												type="button"
-												class="md-insp-mini-btn"
-												title="Remove source: link and make this a standalone table doc"
-												onClick={() => void unlinkSchemaDocSql(path())}
-											>
-												Unlink
-											</button>
-										</Show>
-									</div>
+											<Show when={info().rawSource}>
+												<button
+													type="button"
+													class="md-insp-mini-btn"
+													title="Remove source: link and make this a standalone table doc"
+													onClick={() => void unlinkSchemaDocSql(path())}
+												>
+													Unlink
+												</button>
+											</Show>
+										</div>
+									</Show>
 								</div>
 							</Show>
 						</section>
@@ -2834,7 +2908,7 @@ export function MarkdownInspector() {
 												<button
 													type="button"
 													class="link"
-													title={relativeTo(state.workspace?.root, from.path)}
+													title={relativeTo(owningRoot(from.path), from.path)}
 													onClick={() => void openFile(from.path, { reveal: { line: from.line } })}
 													onMouseEnter={(e) => hoverFileButton(from.path, e.currentTarget, { line: from.line })}
 													onMouseLeave={scheduleHideHover}
@@ -2873,7 +2947,7 @@ export function MarkdownInspector() {
 														item.broken
 															? `Broken link on line ${item.line}: ${item.target}`
 															: item.resolvedPath
-																? relativeTo(state.workspace?.root, item.resolvedPath)
+																? relativeTo(owningRoot(item.resolvedPath), item.resolvedPath)
 																: item.target
 													}
 													onClick={() => {
@@ -2966,7 +3040,7 @@ export function MarkdownInspector() {
 													<button
 														type="button"
 														class="link"
-														title={`Open ${relativeTo(state.workspace?.root, m.path)} at line ${m.line}`}
+														title={`Open ${relativeTo(owningRoot(m.path), m.path)} at line ${m.line}`}
 														onClick={() => void openFile(m.path, { reveal: { line: m.line, column: m.column + 1 } })}
 														onMouseEnter={(e) => hoverFileButton(m.path, e.currentTarget, { line: m.line })}
 														onMouseLeave={scheduleHideHover}
@@ -3046,7 +3120,11 @@ export function MarkdownInspector() {
 								<span class="md-hover-path">{card().relPath}</span>
 							</div>
 							<div
-								ref={hoverBodyEl}
+								ref={(el: HTMLDivElement) => {
+									hoverBodyEl = el;
+									// The card stands outside the editor's host, so it carries the rendered-link guard itself (CTR-03).
+									guardRenderedLinks(el);
+								}}
 								class="md-hover-body md"
 								innerHTML={card().html}
 								onClick={(e) => {
@@ -3057,8 +3135,14 @@ export function MarkdownInspector() {
 									const basePath = card().path;
 									cancelHover();
 									setHoverCard(null);
+									if (a.dataset.mdTicket) {
+										const dest = ticketFile(a.dataset.mdTicket);
+										if (dest) void openFile(dest);
+										return;
+									}
+									if (a.dataset.mdWiki) return void followWiki(a.dataset.mdWiki);
 									if (!href) return;
-									const leads = linkLeads(href, basePath, state.workspace?.root);
+									const leads = linkLeads(href, basePath, owningRoot(basePath));
 									if (!leads) return;
 									if ("web" in leads) return void window.open(leads.web, "_blank", "noopener");
 									if ("heading" in leads) return void followHeadingInFile(basePath, leads.heading);

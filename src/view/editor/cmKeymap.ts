@@ -46,6 +46,7 @@ import { baseName, dirName, relativePath } from "../../shared/paths";
 import {
 	blockquoteEnter,
 	insertLinkEdit,
+	nextFootnoteNumber,
 	parseCalloutHeader,
 	pasteUrlOverSelection,
 	smartListBackspace,
@@ -165,6 +166,7 @@ export const cmToggleHighlight: Command = toggleWrapCommand("==");
 
 /** Obsidian `Ctrl+K` insert Markdown link (`[text]()`, `[](url)`, or `[]()`). */
 export const cmInsertLink: Command = (view) => {
+	if (view.state.readOnly) return false;
 	const doc = view.state.doc.toString();
 	const range = view.state.selection.main;
 	const res = insertLinkEdit(doc, range.from, range.to);
@@ -179,6 +181,7 @@ export const cmInsertLink: Command = (view) => {
 
 /** Cycles/toggles task checkboxes across every selected line (`Alt+C` / `Ctrl+Alt+Enter`). */
 export const cmToggleCheckbox: Command = (view) => {
+	if (view.state.readOnly) return false;
 	const lineNums = new Set<number>();
 	for (const range of view.state.selection.ranges) {
 		const startLine = view.state.doc.lineAt(range.from).number;
@@ -240,13 +243,9 @@ function dispatchTableEdit(view: EditorView, edit: TableEdit | null, prefix: str
 
 /** Inserts the next sequential `[^N]` footnote reference at cursor and appends its `[^N]: ` definition at the bottom. */
 export const cmInsertFootnote: Command = (view) => {
+	if (view.state.readOnly) return false;
 	const docText = view.state.doc.toString();
-	let maxNum = 0;
-	for (const m of docText.matchAll(/\[\^(\d+)\]/g)) {
-		const n = Number(m[1]);
-		if (Number.isFinite(n) && n > maxNum) maxNum = n;
-	}
-	const nextNum = maxNum + 1;
+	const nextNum = nextFootnoteNumber(docText);
 	const ref = `[^${nextNum}]`;
 	const main = view.state.selection.main;
 	const docLen = view.state.doc.length;
@@ -267,6 +266,7 @@ export const cmInsertFootnote: Command = (view) => {
 
 /** Inserts a new 3×2 formatted GFM table at the cursor and focuses the first header cell in place. */
 export const cmInsertTable: Command = (view) => {
+	if (view.state.readOnly) return false;
 	const main = view.state.selection.main;
 	const line = view.state.doc.lineAt(main.head);
 	const lead = line.text.trim() ? "\n\n" : "";
@@ -289,6 +289,7 @@ export const cmInsertTable: Command = (view) => {
 
 /** Runs an Advanced Tables operation by action id on the table at the cursor. */
 export function runTableAction(view: EditorView, action: string): boolean {
+	if (view.state.readOnly) return false;
 	if (action === "md-table-insert") return cmInsertTable(view);
 	const ctx = activeTableAtCursor(view);
 	if (!ctx) return false;
@@ -332,7 +333,8 @@ export function runTableAction(view: EditorView, action: string): boolean {
 }
 
 /** `Shift+Enter` inside a Markdown table inserts a clean `<br>` line break inside the cell. */
-const cmTableShiftEnter: Command = (view) => {
+export const cmTableShiftEnter: Command = (view) => {
+	if (view.state.readOnly) return false;
 	if (view.state.selection.ranges.length !== 1) return false;
 	const ctx = activeTableAtCursor(view);
 	if (!ctx || ctx.row < 0) return false;
@@ -348,6 +350,7 @@ const cmTableShiftEnter: Command = (view) => {
 
 /** Smart Enter on tables, lists, and callouts/blockquotes. */
 export const cmSmartEnter: Command = (view) => {
+	if (view.state.readOnly) return false;
 	if (view.state.selection.ranges.length !== 1) return false;
 	const range = view.state.selection.main;
 	// 1. Inside a Markdown pipe table -> format and move to same column in next row (auto-adding row at end).
@@ -425,6 +428,7 @@ export const cmSmartEnter: Command = (view) => {
 /** Smart Tab / Shift-Tab: navigates & auto-formats Markdown tables first, then list lines, then standard indent. */
 function smartTab(direction: "indent" | "outdent"): Command {
 	return (view) => {
+		if (view.state.readOnly) return false;
 		if (view.state.selection.ranges.length === 1) {
 			const tbl = activeTableAtCursor(view);
 			if (tbl) return dispatchTableEdit(view, stepTableCell(tbl.table, tbl.row, tbl.col, direction === "indent" ? 1 : -1), tbl.table.prefix);
@@ -466,8 +470,12 @@ function smartTab(direction: "indent" | "outdent"): Command {
 	};
 }
 
+export const cmSmartTabIndent: Command = smartTab("indent");
+export const cmSmartTabOutdent: Command = smartTab("outdent");
+
 /** Smart Backspace right after a Markdown block marker (`- `, `- [ ] `, `## `, `> `). */
 export const cmSmartBackspace: Command = (view) => {
+	if (view.state.readOnly) return false;
 	if (view.state.selection.ranges.length !== 1) return false;
 	const range = view.state.selection.main;
 	if (!range.empty) return false;
@@ -487,6 +495,7 @@ export const cmSmartBackspace: Command = (view) => {
 
 /** Toggle Markdown HTML comment (`<!-- ... -->`) matching VS Code `Ctrl+/` and `Shift+Alt+A`. */
 export const cmToggleComment: Command = (view) => {
+	if (view.state.readOnly) return false;
 	const range = view.state.selection.main;
 	const doc = view.state.doc;
 	if (!range.empty) {
@@ -587,6 +596,7 @@ export const cmShrinkSelection: Command = (view) => {
 
 /** Sublime Text `Mod-Shift-d`: duplicate selection inline, or duplicate current line(s) below keeping cursor offset. */
 export const cmDuplicateLineOrSelection: Command = (view) => {
+	if (view.state.readOnly) return false;
 	const doc = view.state.doc.toString();
 	const spec = view.state.changeByRange((range) => {
 		const edit = computeDuplicateLineOrSelection(doc, range.from, range.to);
@@ -663,6 +673,7 @@ export const cmJoinLines: Command = (view) => {
 
 /** Sublime Text `Mod-Enter`: insert blank line below current line without splitting text, preserving indent. */
 export const cmInsertLineBelow: Command = (view) => {
+	if (view.state.readOnly) return false;
 	const doc = view.state.doc.toString();
 	const spec = view.state.changeByRange((range) => {
 		const edit = computeInsertLineBelow(doc, range.head);
@@ -677,6 +688,7 @@ export const cmInsertLineBelow: Command = (view) => {
 
 /** Sublime Text `Mod-Shift-Enter`: insert blank line above current line without splitting text, preserving indent. */
 export const cmInsertLineAbove: Command = (view) => {
+	if (view.state.readOnly) return false;
 	const doc = view.state.doc.toString();
 	const spec = view.state.changeByRange((range) => {
 		const edit = computeInsertLineAbove(doc, range.head);
@@ -838,12 +850,14 @@ async function cmPaste(view: EditorView, plainOnly = false) {
 
 /** Pastes plain text verbatim (`Ctrl+Shift+V`), bypassing URL / TSV / HTML smart conversion. */
 export const cmPastePlain: Command = (view) => {
+	if (view.state.readOnly) return false;
 	void cmPaste(view, true);
 	return true;
 };
 
 /** Auto-wrap non-empty selection when typing a Markdown delimiter (`*`, `_`, `` ` ``, `~`, `=`, `[`, `(`). */
 export const cmAutoWrapExtension: Extension = EditorView.inputHandler.of((view, from, to, text) => {
+	if (view.state.readOnly) return false;
 	if (from >= to || text.length !== 1) return false;
 	const pair = WRAP_PAIRS[text];
 	if (!pair) return false;
@@ -1001,7 +1015,7 @@ export function cmSmartPasteExtension(filePath: () => string): Extension {
 				event.preventDefault();
 				const curPath = filePath();
 				const relRaw = curPath ? relativePath(dirName(curPath), droppedPath) : baseName(droppedPath);
-				const rel = linkWritten(relRaw.replace(/\\/g, "/"), relRaw.replace(/\\/g, "/"));
+				const rel = linkWritten(relRaw.replace(/\\/g, "/"));
 				const name = baseName(droppedPath);
 				const stem = name.replace(/\.[^.]+$/, "");
 				let snippet: string;
@@ -1082,8 +1096,8 @@ const markdownBindings: KeyBinding[] = [
 	// Smart Markdown tables, lists, callouts & block markers.
 	{ key: "Shift-Enter", run: cmTableShiftEnter },
 	{ key: "Enter", run: cmSmartEnter },
-	{ key: "Tab", run: smartTab("indent") },
-	{ key: "Shift-Tab", run: smartTab("outdent") },
+	{ key: "Tab", run: cmSmartTabIndent },
+	{ key: "Shift-Tab", run: cmSmartTabOutdent },
 	{ key: "Backspace", run: cmSmartBackspace },
 	{ key: "Mod-z", run: cmUndo, preventDefault: true },
 	{ key: "Mod-y", run: cmRedo, preventDefault: true },

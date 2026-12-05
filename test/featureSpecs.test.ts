@@ -81,7 +81,7 @@ describe("Living feature specs CI traceability gate (docs/features/)", () => {
 		.sort();
 
 	test("every living feature spec keeps 1:1 traceability, ADR 0008 tables, and Active PASS test tags", () => {
-		expect(specFiles.length).toBeGreaterThanOrEqual(9);
+		expect(specFiles.length).toBeGreaterThanOrEqual(14);
 		const tagsByFile = collectTestTagsByFile();
 
 		for (const file of specFiles) {
@@ -147,7 +147,7 @@ describe("Living feature specs CI traceability gate (docs/features/)", () => {
 				totalShown: spec.verifiedRows.size,
 			});
 		}
-		expect(matched).toBeGreaterThanOrEqual(9);
+		expect(matched).toBeGreaterThanOrEqual(14);
 	});
 });
 
@@ -155,7 +155,7 @@ describe("Writing site integrity & public hygiene (site/)", () => {
 	test("site/index.html post links resolve locally, use zero external scripts, and contain no legacy demo identifiers", () => {
 		const indexHtml = readFileSync(join(SITE_DIR, "index.html"), "utf8");
 		const postHrefs = [...indexHtml.matchAll(/<a\s+class="post"\s+href="([^"]+)"/g)].map((m) => m[1]!);
-		expect(postHrefs.length).toBeGreaterThanOrEqual(2);
+		expect(postHrefs.length).toBeGreaterThanOrEqual(4);
 
 		const htmlFiles = [join(SITE_DIR, "index.html")];
 		for (const href of postHrefs) {

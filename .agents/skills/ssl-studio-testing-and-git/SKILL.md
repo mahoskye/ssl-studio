@@ -7,15 +7,15 @@ description: Verification commands, source-invariant test contracts, ADR and doc
 
 ## Required Verification Pipeline
 
+SSL Studio targets a **single Bun runtime**: the pinned **Bun 1.4.4** toolchain used by CI and shipped by Electrobun (`~/.hutch/toolchains/bun/1.4.4/linux-x64/bun` on Linux when PATH `bun` is older). Do not run dual-runtime test loops against older Bun versions (e.g. 1.3.3).
+
 Run all three checks before declaring any code change complete:
 
 ```bash
 node node_modules/typescript/bin/tsc --noEmit -p .
-bun test
+~/.hutch/toolchains/bun/1.4.4/linux-x64/bun test   # or `bun test` if PATH bun is 1.4.4+
 node node_modules/vite/bin/vite.js build
 ```
-
-CI and the shipped Electrobun app run **Bun 1.4.4** (installed locally by Hutch under `~/.hutch/toolchains/bun/1.4.4/`). When available, also run the test suite with that Bun 1.4.4 binary before pushing so runtime differences (such as `bun:sqlite` column-name preservation or TOML parsing) never fail in CI.
 
 When adding UI surfaces or tinted tokens, also write unit tests covering pure logic and WCAG AA contrast across all 27 built-in themes in `src/shared/themes.ts`.
 

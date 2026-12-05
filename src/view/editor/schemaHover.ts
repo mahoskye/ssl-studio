@@ -5,7 +5,7 @@
 // keyword or a name being declared, and where the comments are, is the language server's to say).
 import { createEffect, createMemo, createRoot, runWithOwner } from "solid-js";
 import { findCodeCitations, type CodeCitation } from "../../shared/codeCitations";
-import { parseCsv } from "../../shared/csv";
+import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { linkBeingWritten } from "../../shared/docLinks";
 import { findHeadingLine } from "../../shared/markdownEdit";
 import { nameBeingWritten, nameFor } from "../../shared/namedLinks";
@@ -320,7 +320,7 @@ function citationTargetsFile(docPath: string, cit: CodeCitation, targetFile: str
 
 async function loadRegistryRowsForTable(tableKeys: readonly string[], allDocs: readonly DocFile[]): Promise<string[]> {
 	if (!tableKeys.length) return [];
-	const regs = allDocs.filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv)$/i.test(d.name));
+	const regs = allDocs.filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv|tab)$/i.test(d.name));
 	if (!regs.length) return [];
 	const keySet = new Set(tableKeys.map((k) => k.toLowerCase()));
 	const lines: string[] = [];
@@ -328,7 +328,7 @@ async function loadRegistryRowsForTable(tableKeys: readonly string[], allDocs: r
 		if (lines.length >= 4) break;
 		const csvText = await readDocText(reg.path);
 		if (!csvText) continue;
-		const parsed = parseCsv(csvText);
+		const parsed = parseCsv(csvText, { prefer: csvDelimiterForPath(reg.path) });
 		const headers = parsed.header.map((c) => c.text.trim().toLowerCase());
 		const statusIdx = headers.findIndex((h) => h === "status" || h === "state");
 		const ticketIdx = headers.findIndex((h) => h === "ticket" || h === "tickets");
@@ -357,7 +357,7 @@ async function loadRegistryRowsForTable(tableKeys: readonly string[], allDocs: r
 async function loadSchemaMarkdown(docPath: string, doc: DocFile): Promise<string> {
 	const allDocs = docs();
 	const openRegs = allDocs
-		.filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv)$/i.test(d.name))
+		.filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv|tab)$/i.test(d.name))
 		.map((d) => {
 			const open = documents.get(canonical(d.path));
 			return open ? `${d.path}@${open.model.getAlternativeVersionId()}` : "";

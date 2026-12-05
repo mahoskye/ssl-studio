@@ -148,13 +148,14 @@ import {
 	type KeyOs,
 	type SortSpec,
 	type TableIssue,
+	type TableViewStateSnapshot,
 	type UnreadFile,
 } from "../../shared/tablePower";
 import { chooseFromMenu, rowMenuOpen, type RowMenuEntry } from "../panels/RowMenu";
 import { FilterBox, filterToggle } from "../FilterBox";
 import { searchFor } from "../panels/Search";
 import { docs } from "../project";
-import { canonical, documents, folderForPath, holdsPendingEdit, isPathReadOnly, notify, openFile, readOnlyFolderForPath, revealSignal, saveSetting, state, takeReveal, type Reveal } from "../state";
+import { canonical, documents, folderForPath, holdsPendingEdit, isPathReadOnly, isWorkspaceSettingsReadOnly, notify, openFile, readOnlyFolderForPath, revealSignal, saveSetting, state, takeReveal, type Reveal } from "../state";
 import { CsvCodeCheckDialog } from "./CsvCodeCheckDialog";
 import { CsvFormatDialog } from "./CsvFormatDialog";
 import { registerTableColumnJump, registerTableFind } from "./liveBridge";
@@ -602,10 +603,19 @@ export function TableView(props: { path: string; group?: number }) {
 	 * holding a bare comma first.
 	 */
 	const isReadOnly = () => isPathReadOnly(props.path);
+	const owningRoot = () => folderForPath(props.path)?.path ?? state.workspace?.root;
+	const isInPrimaryRoot = () => Boolean(state.workspace?.root && isInside(state.workspace.root, props.path));
+	const isModelGone = () => disposed || !model || model.isDisposed();
 	const notifyReadOnly = () => {
 		const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
 		notify(`“${folder?.name ?? baseName(props.path)}” is marked read-only. Unlock the folder to edit this table.`);
 	};
+	const guardWritable = (): boolean => {
+		if (!isReadOnly()) return true;
+		notifyReadOnly();
+		return false;
+	};
+	const readOnlyTip = (tip?: string) => (isReadOnly() ? "This folder is read-only. Unlock it to edit this table." : tip);
 	const keptEdits = (edits: readonly OffsetTextEdit[]): readonly OffsetTextEdit[] | null => {
 		if (!model) return null;
 		if (isReadOnly()) {
@@ -885,8 +895,23 @@ export function TableView(props: { path: string; group?: number }) {
 			rowHeights.clear();
 			setRowHeightVer((v) => v + 1);
 
+			const store = loadViewStore(storageKey);
+			const rawSaved = getTableViewState(store, fileKey);
+			const nextHasHeader = rawSaved?.hasHeader ?? true;
+			const nextDelimiter: CsvDelimiter | "auto" = rawSaved?.delimiter ?? "auto";
+			setHasHeader(nextHasHeader);
+			setDelimiterOverride(nextDelimiter);
+
 			const colCount = untrack(table).header.length;
-			const saved = getTableViewState(loadViewStore(storageKey), fileKey, colCount > 0 ? colCount : undefined);
+			const effectiveCols =
+				rawSaved && (rawSaved.hasHeader === false || rawSaved.delimiter !== undefined) && model
+					? parseCsv(model.getValue(), {
+							hasHeader: nextHasHeader,
+							delimiter: nextDelimiter === "auto" ? undefined : nextDelimiter,
+							prefer: csvDelimiterForPath(props.path),
+						}).header.length
+					: colCount;
+			const saved = getTableViewState(store, fileKey, effectiveCols > 0 ? effectiveCols : undefined);
 			if (saved) {
 				setColWidths(saved.colWidths);
 				setFrozenCols(saved.frozenCols);
@@ -930,6 +955,25 @@ export function TableView(props: { path: string; group?: number }) {
 		{ defer: true },
 	);
 
+	let persistTimer: ReturnType<typeof setTimeout> | undefined;
+	let pendingPersist: { storageKey: string; fileKey: string; snap: TableViewStateSnapshot } | null = null;
+	const flushPendingPersist = () => {
+		if (persistTimer !== undefined) {
+			clearTimeout(persistTimer);
+			persistTimer = undefined;
+		}
+		if (!pendingPersist) return;
+		const { storageKey, fileKey, snap } = pendingPersist;
+		pendingPersist = null;
+		const nextStore = upsertTableViewState(loadViewStore(storageKey), fileKey, snap);
+		writeViewStore(storageKey, nextStore);
+	};
+	window.addEventListener("beforeunload", flushPendingPersist);
+	onCleanup(() => {
+		window.removeEventListener("beforeunload", flushPendingPersist);
+		flushPendingPersist();
+	});
+
 	createEffect(
 		() => ({
 			hydrated: hydratedViewKey(),
@@ -942,12 +986,18 @@ export function TableView(props: { path: string; group?: number }) {
 				hiddenCols: [...hiddenCols()].sort((a, b) => a - b),
 				order: order(),
 				groupByCol: groupByCol(),
+				...(hasHeader() ? {} : { hasHeader: false }),
+				...(delimiterOverride() === "auto" ? {} : { delimiter: delimiterOverride() as CsvDelimiter }),
 			},
 		}),
 		({ hydrated, storageKey, fileKey, snap }) => {
 			if (hydrated !== `${storageKey}::${fileKey}`) return;
-			const nextStore = upsertTableViewState(loadViewStore(storageKey), fileKey, snap);
-			writeViewStore(storageKey, nextStore);
+			if (pendingPersist && (pendingPersist.storageKey !== storageKey || pendingPersist.fileKey !== fileKey)) {
+				flushPendingPersist();
+			}
+			pendingPersist = { storageKey, fileKey, snap };
+			if (persistTimer !== undefined) clearTimeout(persistTimer);
+			persistTimer = setTimeout(flushPendingPersist, 250);
 		},
 	);
 	/** Complete left-to-right column order (including hidden columns) used when applying order to the file. */
@@ -977,7 +1027,9 @@ export function TableView(props: { path: string; group?: number }) {
 			hasCustomOrder() ||
 			hiddenCols().size > 0 ||
 			order().length > 0 ||
-			groupByCol() !== null,
+			groupByCol() !== null ||
+			!hasHeader() ||
+			delimiterOverride() !== "auto",
 	);
 	const isFrozenCol = (col: number) => frozenCols().includes(col);
 	const toggleFreeze = (col: number) => setFrozenCols((prev) => toggleFrozenColumn(prev, col));
@@ -992,6 +1044,8 @@ export function TableView(props: { path: string; group?: number }) {
 		setOrder([]);
 		setGroupByCol(null);
 		setCollapsedGroups(new Set<string>());
+		setHasHeader(true);
+		setDelimiterOverride("auto");
 		rowHeights.clear();
 		setRowHeightVer((v) => v + 1);
 		notify("Reset table view to defaults.");
@@ -1432,8 +1486,9 @@ export function TableView(props: { path: string; group?: number }) {
 		searchFor(trimmed, opts);
 	};
 
-	const isDatabaseRegistry = createMemo(() => /^database\.(csv|tsv)$/i.test(baseName(props.path)));
-	const isFilesRegistry = createMemo(() => /^files\.(csv|tsv)$/i.test(baseName(props.path)));
+	const isDatabaseRegistry = createMemo(() => /^database\.(csv|tsv|tab)$/i.test(baseName(props.path)));
+	const isPrimaryDatabaseRegistry = createMemo(() => isDatabaseRegistry() && isInPrimaryRoot());
+	const isFilesRegistry = createMemo(() => /^files\.(csv|tsv|tab)$/i.test(baseName(props.path)));
 	const isObjectColumn = (col: number) => isSchemaTableColumn(headerName(col), isDatabaseRegistry());
 	const isPathColumn = (col: number) => {
 		const h = headerName(col).toLowerCase();
@@ -1479,10 +1534,10 @@ export function TableView(props: { path: string; group?: number }) {
 		return findSchemaDocForIdentifier(trimmed, docs());
 	};
 
-	/** Resolves a workspace-relative file path in `files.csv`/`files.tsv` or a `path`/`file` column. */
+	/** Resolves a workspace-relative file path in `files.*` or a `path`/`file` column against the file's owning folder root (ADR 0056). */
 	const fileLinkForCell = (col: number, rawVal: string): { path: string; missing: boolean } | null => {
 		if (!isPathColumn(col)) return null;
-		const root = state.workspace?.root;
+		const root = owningRoot();
 		if (!root) return null;
 		const resolved = resolveWorkspaceFileLink(root, rawVal);
 		if (!resolved || canonical(resolved) === canonical(root)) return null;
@@ -1491,9 +1546,9 @@ export function TableView(props: { path: string; group?: number }) {
 		return { path: resolved, missing };
 	};
 
-	/** Flags malformed paths (e.g. traversal outside workspace or illegal characters) in `files.csv`/`files.tsv` `path` columns. */
+	/** Flags malformed paths (e.g. traversal outside owning folder or illegal characters) in `files.*` `path` columns. */
 	const isMalformedFilePath = (col: number, rawVal: string): boolean => {
-		if (!isFilesRegistry() || !isPathColumn(col) || !state.workspace?.root) return false;
+		if (!isFilesRegistry() || !isPathColumn(col) || !owningRoot()) return false;
 		const trimmed = rawVal.trim();
 		if (!trimmed) return false;
 		if (/^(?:https?:|mailto:|ftp:)/i.test(trimmed)) return false;
@@ -1970,8 +2025,10 @@ export function TableView(props: { path: string; group?: number }) {
 		const next = removeColumnFromRules(csvConfig(), colName);
 		try {
 			const layers = state.workspace ? await backend.settings() : null;
-			const scope = layers && "csvTable" in layers.workspace ? "workspace" : "user";
-			await saveSetting({ csvTable: next }, scope);
+			if (disposed) return;
+			const scope = layers && "csvTable" in layers.workspace && !isWorkspaceSettingsReadOnly() ? "workspace" : "user";
+			const saved = await saveSetting({ csvTable: next }, scope);
+			if (!saved) return;
 			notify(`Turned off badge formatting for “${colName}”.`);
 		} catch (e: any) {
 			notify(`Could not update column formatting: ${e?.message ?? e}`, "error");
@@ -1984,7 +2041,7 @@ export function TableView(props: { path: string; group?: number }) {
 			.filter((name) => Boolean(ruleForColumn(csvConfig(), name))),
 	);
 
-	const canReorderRows = createMemo(() => order().length === 0 && !hasActiveFilters() && groupByCol() === null);
+	const canReorderRows = createMemo(() => !isReadOnly() && order().length === 0 && !hasActiveFilters() && groupByCol() === null);
 
 	/** Grouped row buckets in exact visual display order (including collapsed groups). */
 	const orderedGroups = createMemo<{ key: string; label: string; items: { index: number; cells: Cell[] }[] }[] | null>(() => {
@@ -2124,7 +2181,7 @@ export function TableView(props: { path: string; group?: number }) {
 
 	/** Cell coordinates where the Excel bottom-right drag-fill handle sits (bottom-right of range or single active cell). */
 	const fillHandleCell = createMemo<{ row: number; col: number } | null>(() => {
-		if (editing()) return null;
+		if (editing() || isReadOnly()) return null;
 		const range = cellRange();
 		if (range && range.isMulti) {
 			const rItem = displayRows()[range.r2];
@@ -2596,6 +2653,7 @@ export function TableView(props: { path: string; group?: number }) {
 	};
 
 	const clearCellRange = (range: CellRangeRect) => {
+		if (!guardWritable()) return;
 		const list = displayRows();
 		const cols = visibleColumns();
 		const updates: { row: number; col: number; value: string }[] = [];
@@ -2613,7 +2671,7 @@ export function TableView(props: { path: string; group?: number }) {
 	};
 
 	const fillDownSelection = () => {
-		if (!model) return;
+		if (!model || !guardWritable()) return;
 		const list = displayRows();
 		const cols = visibleColumns();
 		const range = cellRange();
@@ -2658,7 +2716,7 @@ export function TableView(props: { path: string; group?: number }) {
 
 	/** Excel-style Ctrl+R fill-right across rectangular selection (or from cell directly to the left). */
 	const fillRightSelection = () => {
-		if (!model) return;
+		if (!model || !guardWritable()) return;
 		const list = displayRows();
 		const cols = visibleColumns();
 		const range = cellRange();
@@ -2704,6 +2762,10 @@ export function TableView(props: { path: string; group?: number }) {
 	/** Excel-style bottom-right fill handle pointer drag with smart series progression (Alt = literal copy). */
 	const onFillHandlePointerDown = (e: PointerEvent) => {
 		if (e.button !== 0 || !model) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		e.preventDefault();
 		e.stopPropagation();
 		closeFilterMenu(false);
@@ -3247,6 +3309,7 @@ export function TableView(props: { path: string; group?: number }) {
 
 	const moveRowTo = (fromRow: number, toRow: number, focusCol?: number) => {
 		if (!model) return;
+		if (!guardWritable()) return;
 		if (order().length > 0) {
 			notify("Clear or apply the active sort before reordering rows.");
 			return;
@@ -3295,7 +3358,7 @@ export function TableView(props: { path: string; group?: number }) {
 	};
 
 	const onRowGripPointerDown = (e: PointerEvent, rowIdx: number) => {
-		if (e.button !== 0 || !canReorderRows() || table().rows.length < 2) return;
+		if (e.button !== 0 || isReadOnly() || !canReorderRows() || table().rows.length < 2) return;
 		const target = e.target as HTMLElement | null;
 		if (target?.closest("input, .table-sel-hit")) return;
 		e.stopPropagation();
@@ -3522,7 +3585,7 @@ export function TableView(props: { path: string; group?: number }) {
 
 	const duplicateKeyWarning = createMemo(() => {
 		const lower = baseName(props.path).toLowerCase();
-		if (!["database.csv", "database.tsv", "settings.csv", "settings.tsv", "files.csv", "files.tsv"].includes(lower)) return "";
+		if (!/^(?:database|settings|files)\.(csv|tsv|tab)$/i.test(lower)) return "";
 		const dups = duplicateEntries();
 		if (!dups.length) return "";
 		const preview = dups.slice(0, 3).map((d) => d.key).join(", ");
@@ -3557,9 +3620,14 @@ export function TableView(props: { path: string; group?: number }) {
 
 	const bulkDeleteSelected = async () => {
 		if (!model) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const targetBefore = visibleSelectedRows();
 		if (!targetBefore.length) return;
 		if ((await choose(`Delete ${targetBefore.length} selected ${targetBefore.length === 1 ? "row" : "rows"}?`, ["Delete rows"], { danger: "Delete rows" })) !== "Delete rows") return;
+		if (isModelGone() || !guardWritable()) return;
 		const raw = model.getValue();
 		const fresh = parseCurrentCsv(raw);
 		const targetRows = visibleSelectedRows().filter((r) => r >= 0 && r < fresh.rows.length);
@@ -3589,6 +3657,10 @@ export function TableView(props: { path: string; group?: number }) {
 	const bulkSetStatus = async () => {
 		const col = statusCol();
 		if (col < 0) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const rule = columnRule(col);
 		const existing = table().rows.map((r) => r[col]?.text ?? "");
 		const counts = new Map<string, number>();
@@ -3619,11 +3691,11 @@ export function TableView(props: { path: string; group?: number }) {
 			placeholder: `Pick a value for ${headerName(col) || "status"}…`,
 			items,
 		});
-		if (!picked) return;
+		if (!picked || isModelGone() || !guardWritable()) return;
 		if (picked.kind === "clear") return bulkSetColumn(col, "");
 		if (picked.kind === "custom") {
 			const custom = await ask(`Value for “${headerName(col)}”`);
-			if (custom !== null) bulkSetColumn(col, custom);
+			if (custom !== null && !isModelGone() && guardWritable()) bulkSetColumn(col, custom);
 			return;
 		}
 		bulkSetColumn(col, picked.value);
@@ -3632,6 +3704,10 @@ export function TableView(props: { path: string; group?: number }) {
 	const bulkAssignTicket = async () => {
 		const col = ticketAt();
 		if (col < 0) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const ticketDocs = docs().filter((d) => d.group === "tickets" && d.exists && d.ticket);
 		const seen = new Set<string>();
 		const visCount = visibleSelectedRows().length;
@@ -3659,17 +3735,21 @@ export function TableView(props: { path: string; group?: number }) {
 			placeholder: "Type a ticket key or title…",
 			items,
 		});
-		if (!picked) return;
+		if (!picked || isModelGone() || !guardWritable()) return;
 		if (picked.kind === "clear") return bulkSetColumn(col, "");
 		if (picked.kind === "custom") {
 			const custom = await ask("Ticket key (e.g. LIMS-101)");
-			if (custom !== null) bulkSetColumn(col, custom.trim());
+			if (custom !== null && !isModelGone() && guardWritable()) bulkSetColumn(col, custom.trim());
 			return;
 		}
 		bulkSetColumn(col, picked.key);
 	};
 
 	const bulkFillAnyColumn = async () => {
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const t = table();
 		const visCount = visibleSelectedRows().length;
 		const items: QuickPickOption<number>[] = t.header.map((h, i) => {
@@ -3688,10 +3768,10 @@ export function TableView(props: { path: string; group?: number }) {
 			placeholder: "Choose a column to fill…",
 			items,
 		});
-		if (col === null) return;
+		if (col === null || isModelGone() || !guardWritable()) return;
 		const colName = headerName(col) || `Column ${col + 1}`;
 		const val = await ask(`Value for “${colName}” across ${visCount} selected ${visCount === 1 ? "row" : "rows"}`, "");
-		if (val === null) return;
+		if (val === null || isModelGone() || !guardWritable()) return;
 		bulkSetColumn(col, val);
 	};
 
@@ -3737,10 +3817,15 @@ export function TableView(props: { path: string; group?: number }) {
 
 	const addColumnInteractive = async () => {
 		if (!model) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const name = (await ask("New column name"))?.trim();
-		if (!name) return;
+		if (!name || isModelGone() || !guardWritable()) return;
 		const defVal = await ask(`Default value for existing rows in “${name}” (leave blank for empty)`, "");
 		if (defVal === null) return;
+		if (isModelGone() || !guardWritable()) return;
 		// One cell put into each record, and nothing that is there written anew.
 		const raw = model.getValue();
 		const added = addCsvColumnEdits(raw, parseCurrentCsv(raw), name, defVal);
@@ -3750,9 +3835,13 @@ export function TableView(props: { path: string; group?: number }) {
 
 	const renameColumnInteractive = async (col: number) => {
 		if (!model || !hasHeader()) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const oldName = headerName(col);
 		const nextName = (await ask(`Rename column “${oldName || `Column ${col + 1}`}” to`, oldName))?.trim();
-		if (!nextName || nextName === oldName) return;
+		if (!nextName || nextName === oldName || isModelGone() || !guardWritable()) return;
 		// The one cell of the header.
 		const renamed = renameCsvColumnEdits(parseCurrentCsv(model.getValue()), col, nextName);
 		const edits = renamed ? keptEdits(renamed) : null;
@@ -3761,8 +3850,13 @@ export function TableView(props: { path: string; group?: number }) {
 
 	const deleteColumnInteractive = async (col: number) => {
 		if (!model || table().header.length < 2) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const name = headerName(col) || `Column ${col + 1}`;
 		if ((await choose(`Delete column “${name}” and all of its values?`, ["Delete column"], { danger: "Delete column" })) !== "Delete column") return;
+		if (isModelGone() || !guardWritable()) return;
 		const raw = model.getValue();
 		const fresh = parseCurrentCsv(raw);
 		// That cell and one delimiter out of each record that has it, and no other part of the text.
@@ -3847,6 +3941,10 @@ export function TableView(props: { path: string; group?: number }) {
 
 	const applySortToFile = async () => {
 		if (!model) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const sorts = order();
 		if (!sorts.length) return;
 		if (hasActiveFilters()) {
@@ -3854,7 +3952,7 @@ export function TableView(props: { path: string; group?: number }) {
 				"Filters are active. Applying sort writes the sorted order for all rows in the file (including hidden rows).",
 				["Apply sort to file"],
 			);
-			if (ok !== "Apply sort to file") return;
+			if (ok !== "Apply sort to file" || isModelGone() || !guardWritable()) return;
 		}
 		const raw = model.getValue();
 		const t = parseCurrentCsv(raw);
@@ -3906,10 +4004,11 @@ export function TableView(props: { path: string; group?: number }) {
 	};
 
 	const exportVisibleToFile = async (fmt: "csv" | "tsv") => {
-		const stem = baseName(props.path).replace(/\.(csv|tsv|txt|psv)$/i, "") || "table";
+		const startRoot = state.workspace?.root;
+		const root = owningRoot();
+		const stem = baseName(props.path).replace(/\.(csv|tsv|tab|txt|psv)$/i, "") || "table";
 		const suffix = hasActiveFilters() ? "filtered" : "export";
 		const suggestedFile = `${stem}-${suffix}.${fmt}`;
-		const root = state.workspace?.root;
 		const inWorkspace = Boolean(root && isInside(root, props.path));
 		const curDir = dirName(props.path);
 		const relDir = inWorkspace && root ? relativeTo(root, curDir) : "";
@@ -3923,16 +4022,27 @@ export function TableView(props: { path: string; group?: number }) {
 				defaultDest,
 			)
 		)?.trim();
-		if (!entered) return;
+		if (!entered || disposed || state.workspace?.root !== startRoot) return;
 		const isAbs = entered.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(entered);
 		const baseDir = inWorkspace && root ? root : curDir;
 		const dest = isAbs ? entered : resolvePath(baseDir, entered);
+		if (isPathReadOnly(dest)) {
+			const folder = readOnlyFolderForPath(dest) ?? folderForPath(dest);
+			notify(`“${folder?.name ?? baseName(dest)}” is marked read-only. Unlock the folder to export there.`, "error");
+			return;
+		}
 		// Asked whether the file is there, not read: a text too large to open is refused by the read (the backend reads
 		// none over 20 MB), was taken for no file, and was written over with the export without the question.
 		const exists = await fileExists(dest);
+		if (disposed || state.workspace?.root !== startRoot) return;
 		if (exists) {
 			const ok = await choose(`Overwrite existing file “${relativeTo(root, dest)}”?`, ["Overwrite"], { danger: "Overwrite" });
-			if (ok !== "Overwrite") return;
+			if (ok !== "Overwrite" || disposed || state.workspace?.root !== startRoot) return;
+			if (isPathReadOnly(dest)) {
+				const folder = readOnlyFolderForPath(dest) ?? folderForPath(dest);
+				notify(`“${folder?.name ?? baseName(dest)}” is marked read-only. Unlock the folder to export there.`, "error");
+				return;
+			}
 		}
 		const cols = visibleColumns();
 		const headers = cols.map((c) => headerName(c));
@@ -3944,14 +4054,18 @@ export function TableView(props: { path: string; group?: number }) {
 		const content = `${lines.join("\n")}\n`;
 		try {
 			await backend.write(dest, content);
-			notify(`Exported ${bodyRows.length} ${bodyRows.length === 1 ? "row" : "rows"} to ${relativeTo(root, dest)}.`);
+			if (!disposed) notify(`Exported ${bodyRows.length} ${bodyRows.length === 1 ? "row" : "rows"} to ${relativeTo(root, dest)}.`);
 		} catch (e: any) {
-			notify(`Could not export file: ${e?.message ?? e}`, "error");
+			if (!disposed) notify(`Could not export file: ${e?.message ?? e}`, "error");
 		}
 	};
 
 	const convertDelimiterInteractive = async () => {
 		if (!model) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const choices: { label: string; value: CsvDelimiter; detail: string }[] = [
 			{ label: "Comma (,)", value: ",", detail: "Standard CSV" },
 			{ label: "Tab (TSV)", value: "\t", detail: "Tab-separated (Excel / Sheets)" },
@@ -3972,7 +4086,7 @@ export function TableView(props: { path: string; group?: number }) {
 			placeholder: "Choose target delimiter…",
 			items,
 		});
-		if (!target) return;
+		if (!target || isModelGone() || !guardWritable()) return;
 		const raw = model.getValue();
 		const fresh = parseCurrentCsv(raw);
 		const next = convertCsvDelimiter(raw, fresh, target);
@@ -3982,15 +4096,17 @@ export function TableView(props: { path: string; group?: number }) {
 		const before = delimiterOverride();
 		const after = readingAfterConvert(next, props.path, target);
 		const beforeAlt = model.getAlternativeVersionId();
-		setDelimiterOverride(after);
 		// The one writer that does not ask `keptEdits`: it is the one that means to change what the file is read with.
 		// And the one that writes the whole text: the delimiter is in every record. What is not a delimiter is
 		// written as it was (`convertCsvDelimiter`).
 		applyFullText(next, `Converted file delimiter to ${delimiterLabel(target)} (Ctrl+Z to undo).`);
 		const afterAlt = model.getAlternativeVersionId();
-		if (afterAlt !== beforeAlt && after !== before) {
-			delimiterAcross.set(colSnapshotTransitionKey(afterAlt, beforeAlt), before);
-			delimiterAcross.set(colSnapshotTransitionKey(beforeAlt, afterAlt), after);
+		if (afterAlt !== beforeAlt) {
+			setDelimiterOverride(after);
+			if (after !== before) {
+				delimiterAcross.set(colSnapshotTransitionKey(afterAlt, beforeAlt), before);
+				delimiterAcross.set(colSnapshotTransitionKey(beforeAlt, afterAlt), after);
+			}
 		}
 	};
 
@@ -4029,15 +4145,20 @@ export function TableView(props: { path: string; group?: number }) {
 		);
 	};
 
-	/** Scans `schema/**\/*.sql` (including ALTER DDL) and reconciles `database.csv`/`database.tsv` with newly discovered and dropped SQL objects (ADR 0009). */
+	/** Scans Primary `schema/**\/*.sql` (including ALTER DDL) and reconciles Primary `database.*` with newly discovered and dropped SQL objects (ADR 0009, ADR 0056). */
 	const syncDatabaseRegistryFromSchema = async () => {
 		const root = state.workspace?.root;
-		if (!model || !root) return;
+		if (!model || !root || !isPrimaryDatabaseRegistry()) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const fileLabel = baseName(props.path);
 		const schemaRel = state.project?.schema ?? "schema";
 		const schemaDir = joinPath(root, ...schemaRel.split(/[\\/]/).filter((p) => p && p !== "."));
 		try {
 			const allFiles = await backend.files();
+			if (isModelGone() || state.workspace?.root !== root) return;
 			const sqlFiles = allFiles.filter((f) => isInside(schemaDir, f) && /\.(sql|ddl|pks|pkb)$/i.test(f));
 			if (!sqlFiles.length) {
 				notify(`No SQL files found under ${schemaRel}/ to sync from.`);
@@ -4051,7 +4172,6 @@ export function TableView(props: { path: string; group?: number }) {
 				}
 				return 0;
 			})();
-			const kindCol = columnOf(t, "kind") >= 0 ? columnOf(t, "kind") : columnOf(t, "type");
 			const statusIdx = columnOf(t, "status");
 			const noteCol = columnOf(t, "note") >= 0 ? columnOf(t, "note") : columnOf(t, "notes");
 			// Match both schema-qualified (`dbo.SAMPLES`) and bare (`SAMPLES`) names to prevent duplicate rows.
@@ -4072,6 +4192,7 @@ export function TableView(props: { path: string; group?: number }) {
 			for (const file of sqlFiles) {
 				const relFile = relativeTo(root, file).split("\\").join("/");
 				const res = await textOrWhy(() => backend.read(file), relFile, root);
+				if (isModelGone() || state.workspace?.root !== root) return;
 				if ("why" in res) {
 					unread.push({ file: relFile, why: res.why });
 					continue;
@@ -4146,23 +4267,25 @@ export function TableView(props: { path: string; group?: number }) {
 				if (picked !== "Append rows") return;
 				doAppend = true;
 			}
+			if (isModelGone() || state.workspace?.root !== root || !guardWritable()) return;
 
 			const nl = model.getEOL();
 			const textNow = model.getValue();
 			const freshTable = parseCurrentCsv(textNow);
+			const freshNameCol = (() => {
+				for (const candidate of ["object", "name", "table"]) {
+					const idx = columnOf(freshTable, candidate);
+					if (idx >= 0) return idx;
+				}
+				return 0;
+			})();
+			const freshKindCol = columnOf(freshTable, "kind") >= 0 ? columnOf(freshTable, "kind") : columnOf(freshTable, "type");
 			const freshStatusIdx = columnOf(freshTable, "status");
+			const freshNoteCol = columnOf(freshTable, "note") >= 0 ? columnOf(freshTable, "note") : columnOf(freshTable, "notes");
 			const rawEdits: { start: number; end: number; text: string }[] = [];
 			let markedCount = 0;
 
 			if (doMarkGone && freshStatusIdx >= 0) {
-				const freshNameCol = (() => {
-					for (const candidate of ["object", "name", "table"]) {
-						const idx = columnOf(freshTable, candidate);
-						if (idx >= 0) return idx;
-					}
-					return 0;
-				})();
-				const freshNoteCol = columnOf(freshTable, "note") >= 0 ? columnOf(freshTable, "note") : columnOf(freshTable, "notes");
 				const droppedNameSet = new Set(dropped.map((d) => d.name.toLowerCase()));
 				for (const r of freshTable.rows) {
 					const name = (r[freshNameCol]?.text ?? "").trim().toLowerCase();
@@ -4190,15 +4313,15 @@ export function TableView(props: { path: string; group?: number }) {
 				const lines: string[] = [];
 				for (const obj of discovered) {
 					const vals = freshTable.header.map((_, i) => {
-						if (i === nameCol) return obj.name;
-						if (i === kindCol) return obj.kind;
+						if (i === freshNameCol) return obj.name;
+						if (i === freshKindCol) return obj.kind;
 						if (i === freshStatusIdx) return "found";
-						if (i === noteCol) return obj.source;
+						if (i === freshNoteCol) return obj.source;
 						return "";
 					});
 					lines.push(csvRow(vals, freshTable.delimiter));
 				}
-				const prefix = textNow && !/\r?\n$/.test(textNow) ? nl : "";
+				const prefix = textNow && !/(?:\r\n|\n|\r)$/.test(textNow) ? nl : "";
 				appendedText = `${prefix}${lines.join(nl)}${nl}`;
 			}
 
@@ -4235,6 +4358,10 @@ export function TableView(props: { path: string; group?: number }) {
 	const pasteGridAt = async (raw: string) => {
 		const ac = activeCell();
 		if (!model || !ac) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const grid = parseClipboardGrid(raw);
 		if (!grid.length) return;
 		const cols = visibleColumns();
@@ -4266,7 +4393,7 @@ export function TableView(props: { path: string; group?: number }) {
 				.filter(Boolean)
 				.join(" and ");
 			const ok = await choose(`Filters are active. Pasting ${grid.length} rows will ${summary}.`, ["Paste here"]);
-			if (ok !== "Paste here") return;
+			if (ok !== "Paste here" || isModelGone() || !guardWritable()) return;
 		}
 
 		const curText = model.getValue();
@@ -4331,7 +4458,7 @@ export function TableView(props: { path: string; group?: number }) {
 
 		if (appended.length) {
 			const nl = model.getEOL();
-			const prefix = curText && !/\r?\n$/.test(curText) ? nl : "";
+			const prefix = curText && !/(?:\r\n|\n|\r)$/.test(curText) ? nl : "";
 			const block =
 				prefix +
 				appended
@@ -4590,6 +4717,7 @@ export function TableView(props: { path: string; group?: number }) {
 	};
 
 	const replaceCurrent = () => {
+		if (!guardWritable()) return;
 		const match = activeFindMatch();
 		const query = findQuery();
 		const compiled = compiledFindMatcher();
@@ -4617,6 +4745,7 @@ export function TableView(props: { path: string; group?: number }) {
 	};
 
 	const replaceAll = () => {
+		if (!guardWritable()) return;
 		const query = findQuery();
 		const compiled = compiledFindMatcher();
 		if (!model || !query || !compiled || !compiled.ok) return;
@@ -4856,19 +4985,21 @@ export function TableView(props: { path: string; group?: number }) {
 		};
 	});
 
-	// --- Inline status tally strip (`tally(table(), "status")`) --------------
+	// --- Inline status tally strip (`statusCol()`: literal "status" or first csvTable badge column; Q4) ---
 
-	const exactStatusCol = createMemo(() => columnOf(table(), "status"));
-	const statusTally = createMemo(() => tally(table(), "status"));
+	const statusTally = createMemo(() => {
+		const col = statusCol();
+		return col >= 0 ? tally(table(), col) : null;
+	});
 	const activeSingleStatusFilter = createMemo<string | null>(() => {
-		const stCol = exactStatusCol();
+		const stCol = statusCol();
 		if (stCol < 0) return null;
 		const f = colFilters().get(stCol);
 		if (!f || f.text.trim() || !f.values || f.values.size !== 1) return null;
 		return [...f.values][0] ?? null;
 	});
 	const toggleStatusTallyFilter = (statusKey: string) => {
-		const stCol = exactStatusCol();
+		const stCol = statusCol();
 		if (stCol < 0) return;
 		if (activeSingleStatusFilter() === statusKey) {
 			setColumnFilter(stCol, undefined);
@@ -4974,7 +5105,7 @@ export function TableView(props: { path: string; group?: number }) {
 	});
 
 	const startNewRowAtEnd = () => {
-		if (!table().header.length) return;
+		if (!table().header.length || !guardWritable()) return;
 		setEditing({ ghost: true, column: visibleColumns()[0] ?? 0 });
 		queueMicrotask(() => {
 			foot?.scrollIntoView({ block: "nearest" });
@@ -5451,6 +5582,7 @@ export function TableView(props: { path: string; group?: number }) {
 		}
 		if ((e.key === "Delete" || e.key === "Backspace") && !e.ctrlKey && !e.metaKey && !e.altKey) {
 			e.preventDefault();
+			if (!guardWritable()) return;
 			const range = cellRange();
 			if (range && range.isMulti) clearCellRange(range);
 			else changeCell(row, column, "");
@@ -5485,7 +5617,7 @@ export function TableView(props: { path: string; group?: number }) {
 			if (visRow >= 0 && visRow + 1 < list.length) {
 				if (e.shiftKey) extendRange();
 				navigateToVisRow(visRow + 1, column, { keepAnchor: e.shiftKey });
-			} else if (!e.shiftKey) {
+			} else if (!e.shiftKey && !isReadOnly()) {
 				focusGhostCell(column);
 			}
 			return;
@@ -5501,7 +5633,7 @@ export function TableView(props: { path: string; group?: number }) {
 		if (e.key === "PageDown" && !e.ctrlKey && !e.metaKey && !e.altKey) {
 			e.preventDefault();
 			if (visRow >= 0 && list.length > 0) {
-				if (visRow >= list.length - 1 && !e.shiftKey) focusGhostCell(column);
+				if (visRow >= list.length - 1 && !e.shiftKey && !isReadOnly()) focusGhostCell(column);
 				else {
 					if (e.shiftKey) extendRange();
 					navigateToVisRow(Math.min(list.length - 1, visRow + pageStepRows()), column, { keepAnchor: e.shiftKey });
@@ -5650,26 +5782,27 @@ export function TableView(props: { path: string; group?: number }) {
 			{ label: `Check “${shortLabel(col)}” in code…`, value: "check-col" },
 		];
 
+		const ro = isReadOnly();
 		const items: RowMenuEntry[] = [
 			...(schemaDoc ? [{ label: `Open schema doc “${shortLabel(schemaDoc.name)}”`, value: "open-schema", keys: "Ctrl+Enter" }] : []),
 			...(fileLink ? [{ label: `Open file “${shortLabel(rawVal)}”`, value: "open-file", keys: "Ctrl+Enter" }] : []),
 			...(cellUrl ? [{ label: `Open URL “${shortLabel(cellUrl, 30)}”`, value: "open-url", keys: "Ctrl+Enter" }] : []),
 			...(cellTicket ? [{ label: `Open ticket “${cellTicket.ticket}”`, value: "open-ticket", keys: "Ctrl+Enter" }] : []),
 			"separator",
-			{ label: "Edit cell", value: "edit", keys: "Enter" },
+			{ label: "Edit cell", value: "edit", keys: "Enter", disabled: ro },
 			...(inMultiRange && curRange
 				? [
 						{ label: `Copy ${curRange.rowCount} × ${curRange.colCount} cells (TSV)`, value: "copy-range", keys: "Ctrl+C" },
 						{ label: "Copy as Markdown table", value: "copy-range-md" },
-						{ label: "Fill down selection", value: "fill-down", keys: "Ctrl+D" },
-						{ label: "Fill right selection", value: "fill-right", keys: "Ctrl+R" },
-						{ label: "Clear selected cells", value: "clear-range", keys: "Delete" },
+						{ label: "Fill down selection", value: "fill-down", keys: "Ctrl+D", disabled: ro },
+						{ label: "Fill right selection", value: "fill-right", keys: "Ctrl+R", disabled: ro },
+						{ label: "Clear selected cells", value: "clear-range", keys: "Delete", disabled: ro },
 					]
 				: [
 						...(rawVal ? [{ label: "Copy cell", value: "copy-cell", keys: "Ctrl+C" }] : []),
 						{ label: "Copy as Markdown table", value: "copy-row-md" },
-						...(visRow > 0 ? [{ label: "Fill from cell above", value: "fill-down", keys: "Ctrl+D" }] : []),
-						...(visCol > 0 ? [{ label: "Fill from cell to left", value: "fill-right", keys: "Ctrl+R" }] : []),
+						...(visRow > 0 ? [{ label: "Fill from cell above", value: "fill-down", keys: "Ctrl+D", disabled: ro }] : []),
+						...(visCol > 0 ? [{ label: "Fill from cell to left", value: "fill-right", keys: "Ctrl+R", disabled: ro }] : []),
 					]),
 			{ label: "Copy row", value: "copy-row" },
 			"separator",
@@ -5682,12 +5815,12 @@ export function TableView(props: { path: string; group?: number }) {
 			{
 				label: "Row",
 				children: [
-					{ label: "Insert row above", value: "insert-above" },
-					{ label: "Insert row below", value: "insert-below" },
-					{ label: "Duplicate row", value: "duplicate" },
+					{ label: "Insert row above", value: "insert-above", disabled: ro },
+					{ label: "Insert row below", value: "insert-below", disabled: ro },
+					{ label: "Duplicate row", value: "duplicate", disabled: ro },
 					"separator",
-					{ label: "Move row up", value: "move-row-up", keys: "Alt+Up", disabled: row <= 0 },
-					{ label: "Move row down", value: "move-row-down", keys: "Alt+Down", disabled: row >= totalRows - 1 },
+					{ label: "Move row up", value: "move-row-up", keys: "Alt+Up", disabled: ro || row <= 0 },
+					{ label: "Move row down", value: "move-row-down", keys: "Alt+Down", disabled: ro || row >= totalRows - 1 },
 				],
 			},
 			{
@@ -5701,7 +5834,7 @@ export function TableView(props: { path: string; group?: number }) {
 				],
 			},
 			"separator",
-			{ label: "Delete row", value: "delete", danger: true },
+			{ label: "Delete row", value: "delete", danger: true, disabled: ro },
 		];
 
 		const picked = await chooseFromMenu(`Actions for ${col}, row ${row + 1}`, items, at);
@@ -5798,6 +5931,7 @@ export function TableView(props: { path: string; group?: number }) {
 		const frozenHere = isFrozenCol(column);
 		const groupedHere = groupByCol() === column;
 
+		const ro = isReadOnly();
 		const colLayoutEntries: RowMenuEntry[] = [
 			{ label: frozenHere ? `Unfreeze “${shortLabel(col)}”` : `Freeze “${shortLabel(col)}” to left`, value: "freeze" },
 			...(frozenCols().length > 1 || (frozenCols().length === 1 && !frozenHere)
@@ -5809,7 +5943,7 @@ export function TableView(props: { path: string; group?: number }) {
 			"separator",
 			...(canMoveColumn(column, -1) ? [{ label: `Move “${shortLabel(col)}” left`, value: "move-left", keys: "Alt+Left" }] : []),
 			...(canMoveColumn(column, 1) ? [{ label: `Move “${shortLabel(col)}” right`, value: "move-right", keys: "Alt+Right" }] : []),
-			...(differsFromFile() ? [{ label: "Save column order to file", value: "save-order" }] : []),
+			...(differsFromFile() ? [{ label: "Save column order to file", value: "save-order", disabled: ro }] : []),
 			...(hasCustomOrder() ? [{ label: "Reset column order", value: "reset-order" }] : []),
 			"separator",
 			{ label: `Auto-fit “${shortLabel(col)}” width`, value: "autofit" },
@@ -5828,15 +5962,15 @@ export function TableView(props: { path: string; group?: number }) {
 				: []),
 			...(curSorts.length > 1 && sortIdx >= 0 ? [{ label: "Remove from sort", value: "sort-remove" }] : []),
 			...(curSorts.length > 0
-				? [{ label: "Apply sort order to file", value: "sort-apply" }, { label: "Clear sort", value: "sort-clear" }]
+				? [{ label: "Apply sort order to file", value: "sort-apply", disabled: ro }, { label: "Clear sort", value: "sort-clear" }]
 				: []),
 			"separator",
 			{ label: `Filter “${shortLabel(col)}”…`, value: "filter" },
 			...(filteredHere ? [{ label: `Clear filter on “${shortLabel(col)}”`, value: "filter-clear" }] : []),
 			{ label: groupedHere ? "Clear grouping" : `Group by “${shortLabel(col)}”`, value: "group-by", checked: groupedHere },
 			"separator",
-			...(hasHeader() ? [{ label: `Rename “${shortLabel(col)}”…`, value: "rename-col" }] : []),
-			{ label: "Add column…", value: "add-col" },
+			...(hasHeader() ? [{ label: `Rename “${shortLabel(col)}”…`, value: "rename-col", disabled: ro }] : []),
+			{ label: "Add column…", value: "add-col", disabled: ro },
 			{ label: "Column layout", children: colLayoutEntries },
 			"separator",
 			...submenuOrInline("Badges", [
@@ -5848,7 +5982,7 @@ export function TableView(props: { path: string; group?: number }) {
 				...(codeCheck() ? [{ label: "Clear code check results", value: "check-clear" }] : []),
 			]),
 			...(table().header.length > 1
-				? (["separator", { label: `Delete “${shortLabel(col)}”…`, value: "delete-col", danger: true }] as RowMenuEntry[])
+				? (["separator", { label: `Delete “${shortLabel(col)}”…`, value: "delete-col", danger: true, disabled: ro }] as RowMenuEntry[])
 				: []),
 		];
 
@@ -5946,11 +6080,12 @@ export function TableView(props: { path: string; group?: number }) {
 		const selName = currentName();
 		const totalRows = table().rows.length;
 
+		const ro = isReadOnly();
 		const layoutResetEntries: RowMenuEntry[] = [
 			...(frozenCols().length ? [{ label: "Unfreeze all columns", value: "unfreeze-all" }] : []),
 			...(hiddenCols().size ? [{ label: `Show all hidden columns (${hiddenCols().size})`, value: "show-all-cols" }] : []),
 			...(hasCustomWidths() ? [{ label: "Reset column widths", value: "reset-widths" }] : []),
-			...(differsFromFile() ? [{ label: "Save column order to file", value: "save-order" }] : []),
+			...(differsFromFile() ? [{ label: "Save column order to file", value: "save-order", disabled: ro }] : []),
 			...(hasCustomOrder() ? [{ label: "Reset column order", value: "reset-order" }] : []),
 			...(hasCustomViewState() ? ["separator" as const, { label: "Reset table view", value: "reset-view" }] : []),
 		];
@@ -5964,7 +6099,7 @@ export function TableView(props: { path: string; group?: number }) {
 			{ label: "Delimiter: Semicolon (;)", value: "fmt-delim-semi", checked: delimiterOverride() === ";" },
 			{ label: "Delimiter: Pipe (|)", value: "fmt-delim-pipe", checked: delimiterOverride() === "|" },
 			"separator",
-			{ label: "Convert file delimiter to…", value: "fmt-convert-delim" },
+			{ label: "Convert file delimiter to…", value: "fmt-convert-delim", disabled: ro },
 		];
 
 		const items: RowMenuEntry[] = [
@@ -5975,27 +6110,27 @@ export function TableView(props: { path: string; group?: number }) {
 				? [{ label: onlyDupes() ? "Show all rows (clear dupes filter)" : `Filter to duplicate keys (${duplicateEntries().length})`, value: "toggle-dupes", checked: onlyDupes() }]
 				: []),
 			"separator",
-			{ label: "Start new row at end", value: "add-end" },
+			{ label: "Start new row at end", value: "add-end", disabled: ro },
 			...(hasSelectedRow
 				? [
 						{
 							label: `Selected row${selName ? ` (“${shortLabel(selName)}”)` : ""}`,
 							children: [
-								{ label: "Insert row above", value: "insert-above" },
-								{ label: "Insert row below", value: "insert-below" },
-								{ label: "Duplicate row", value: "duplicate" },
+								{ label: "Insert row above", value: "insert-above", disabled: ro },
+								{ label: "Insert row below", value: "insert-below", disabled: ro },
+								{ label: "Duplicate row", value: "duplicate", disabled: ro },
 								"separator",
-								{ label: "Move row up", value: "move-row-up", keys: "Alt+Up", disabled: selIdx! <= 0 },
-								{ label: "Move row down", value: "move-row-down", keys: "Alt+Down", disabled: selIdx! >= totalRows - 1 },
+								{ label: "Move row up", value: "move-row-up", keys: "Alt+Up", disabled: ro || selIdx! <= 0 },
+								{ label: "Move row down", value: "move-row-down", keys: "Alt+Down", disabled: ro || selIdx! >= totalRows - 1 },
 								"separator",
-								{ label: "Delete row", value: "delete-selected", danger: true },
+								{ label: "Delete row", value: "delete-selected", danger: true, disabled: ro },
 							],
 						} satisfies RowMenuEntry,
 					]
 				: []),
-			{ label: "Add column…", value: "add-col" },
-			...(isDatabaseRegistry() ? [{ label: "Sync from schema SQL…", value: "sync-schema" }] : []),
-			...(order().length > 0 ? [{ label: "Apply sort order to file", value: "sort-apply" }] : []),
+			{ label: "Add column…", value: "add-col", disabled: ro },
+			...(isPrimaryDatabaseRegistry() ? [{ label: "Sync from schema SQL…", value: "sync-schema", disabled: ro }] : []),
+			...(order().length > 0 ? [{ label: "Apply sort order to file", value: "sort-apply", disabled: ro }] : []),
 			"separator",
 			{
 				label: "Copy / Export visible rows",
@@ -6155,9 +6290,15 @@ export function TableView(props: { path: string; group?: number }) {
 					targetEl.tagName === "TEXTAREA" ||
 					(targetEl.tagName === "INPUT" && !["checkbox", "radio", "button"].includes((targetEl as HTMLInputElement).type));
 				if (isTextInput) return;
-				if (key === "z" && !e.shiftKey) (e.preventDefault(), void model.undo());
-				else if (key === "y" || (key === "z" && e.shiftKey)) (e.preventDefault(), void model.redo());
-				else if (key === "d" && !e.shiftKey) {
+				if (key === "z" && !e.shiftKey) {
+					e.preventDefault();
+					if (!guardWritable()) return;
+					void model.undo();
+				} else if (key === "y" || (key === "z" && e.shiftKey)) {
+					e.preventDefault();
+					if (!guardWritable()) return;
+					void model.redo();
+				} else if (key === "d" && !e.shiftKey) {
 					if (editing() || modalOpen()) return;
 					if (!activeCell() || activeCell()?.ghost) return;
 					e.preventDefault();
@@ -6402,7 +6543,8 @@ export function TableView(props: { path: string; group?: number }) {
 						<button
 							type="button"
 							class="link table-reorder-apply"
-							title="Write the current row sort order into the CSV file (Ctrl+Z undoes)"
+							disabled={isReadOnly()}
+							title={readOnlyTip("Write the current row sort order into the CSV file (Ctrl+Z undoes)")}
 							onClick={() => void applySortToFile()}
 						>
 							Apply sort to file
@@ -6419,7 +6561,8 @@ export function TableView(props: { path: string; group?: number }) {
 						<button
 							type="button"
 							class="link table-reorder-apply"
-							title="Write the current column order into the CSV file (Ctrl+Z undoes)"
+							disabled={isReadOnly()}
+							title={readOnlyTip("Write the current column order into the CSV file (Ctrl+Z undoes)")}
 							onClick={applyColumnOrderToFile}
 						>
 							Apply to file
@@ -6649,7 +6792,9 @@ export function TableView(props: { path: string; group?: number }) {
 								ref={replaceInputEl}
 								type="text"
 								class="table-find-input"
-								placeholder="Replace with…"
+								disabled={isReadOnly()}
+								placeholder={isReadOnly() ? "Read-only folder" : "Replace with…"}
+								title={readOnlyTip()}
 								aria-label="Replace with"
 								value={replaceText()}
 								onInput={(e) => setReplaceText(e.currentTarget.value)}
@@ -6668,8 +6813,8 @@ export function TableView(props: { path: string; group?: number }) {
 							<button
 								type="button"
 								class="table-find-btn"
-								disabled={!activeFindMatch()}
-								title="Replace current match (Enter)"
+								disabled={isReadOnly() || !activeFindMatch()}
+								title={readOnlyTip("Replace current match (Enter)")}
 								onClick={replaceCurrent}
 							>
 								Replace
@@ -6677,8 +6822,8 @@ export function TableView(props: { path: string; group?: number }) {
 							<button
 								type="button"
 								class="table-find-btn"
-								disabled={findMatches().length === 0}
-								title="Replace all matches in one undoable edit (Ctrl+Enter)"
+								disabled={isReadOnly() || findMatches().length === 0}
+								title={readOnlyTip("Replace all matches in one undoable edit (Ctrl+Enter)")}
 								onClick={replaceAll}
 							>
 								Replace all
@@ -7064,6 +7209,7 @@ export function TableView(props: { path: string; group?: number }) {
 												const cellTitle = () => {
 													if (emptyPrimaryKey()) return `Missing primary key in “${headerName(0) || "Column 1"}”`;
 													if (unrecognizedBadge()) return `Unrecognized value “${value().trim()}” for ${headerName(col()) || `Column ${col() + 1}`}`;
+													if (isReadOnly()) return "Read-only folder; right-click or Shift+F10 for actions";
 													return "Double-click, Enter or F2 to edit; right-click or Shift+F10 for actions";
 												};
 												const hasFillHandle = () => {
@@ -7386,8 +7532,8 @@ export function TableView(props: { path: string; group?: number }) {
 						</Show>
 					</tbody>
 
-					{/* Blank final row: lives outside tbody and writes nothing to the file until content is entered. */}
-					<Show when={table().header.length > 0}>
+					{/* Blank final row: lives outside tbody and writes nothing to the file until content is entered; hidden when read-only (Q1). */}
+					<Show when={table().header.length > 0 && !isReadOnly()}>
 						<tfoot ref={foot}>
 							<tr class="table-ghost-row">
 								<td class="table-sel-col" aria-hidden="true" />
@@ -7535,16 +7681,16 @@ export function TableView(props: { path: string; group?: number }) {
 						<Show when={hiddenSelectedCount() > 0}> ({hiddenSelectedCount()} hidden ignored)</Show>
 					</span>
 					<Show when={statusCol() >= 0}>
-						<button type="button" class="table-bulk-btn" onClick={() => void bulkSetStatus()}>
+						<button type="button" class="table-bulk-btn" disabled={isReadOnly()} title={readOnlyTip()} onClick={() => void bulkSetStatus()}>
 							Set {headerName(statusCol()) || "status"}…
 						</button>
 					</Show>
 					<Show when={ticketAt() >= 0}>
-						<button type="button" class="table-bulk-btn" onClick={() => void bulkAssignTicket()}>
+						<button type="button" class="table-bulk-btn" disabled={isReadOnly()} title={readOnlyTip()} onClick={() => void bulkAssignTicket()}>
 							Assign ticket…
 						</button>
 					</Show>
-					<button type="button" class="table-bulk-btn" onClick={() => void bulkFillAnyColumn()}>
+					<button type="button" class="table-bulk-btn" disabled={isReadOnly()} title={readOnlyTip()} onClick={() => void bulkFillAnyColumn()}>
 						Set column…
 					</button>
 					<button type="button" class="table-bulk-btn" title="Copy selected rows as TSV for Excel/Sheets (Ctrl+C)" onClick={() => void copySelectedAsTsv()}>
@@ -7564,7 +7710,7 @@ export function TableView(props: { path: string; group?: number }) {
 					>
 						Check in code…
 					</button>
-					<button type="button" class="table-bulk-btn danger" onClick={() => void bulkDeleteSelected()}>
+					<button type="button" class="table-bulk-btn danger" disabled={isReadOnly()} title={readOnlyTip()} onClick={() => void bulkDeleteSelected()}>
 						<Icon name="trash" /> Delete
 					</button>
 					<button type="button" class="link table-bulk-clear" onClick={() => setSelectedRows(new Set<number>())}>
@@ -7587,14 +7733,15 @@ export function TableView(props: { path: string; group?: number }) {
 						</span>
 						<Show when={statusTally() && statusTally()!.by.length > 0}>
 							{(() => {
-								const stCol = () => exactStatusCol();
+								const stCol = () => statusCol();
 								const stRule = () => (stCol() >= 0 ? columnRule(stCol()) : null);
+								const stName = () => (stCol() >= 0 ? headerName(stCol()) || "status" : "status");
 								const entries = () => statusTally()!.by.slice(0, 8);
 								const extraCount = () => Math.max(0, statusTally()!.by.length - 8);
 								return (
 									<>
 										<span class="table-footer-sep" aria-hidden="true" />
-										<span class="table-status-strip" role="group" aria-label="Filter by status">
+										<span class="table-status-strip" role="group" aria-label={`Filter by ${stName()}`}>
 											<For each={entries()}>
 												{([statusKey, count]) => {
 													const tone = () => badgeToneForValue(stRule(), statusKey) ?? "waiting";
@@ -7607,8 +7754,8 @@ export function TableView(props: { path: string; group?: number }) {
 															aria-pressed={isActive() ? "true" : "false"}
 															title={
 																isActive()
-																	? `Showing status “${label()}” (${count}). Click to clear status filter.`
-																	: `Filter by status “${label()}” (${count})`
+																	? `Showing ${stName()} “${label()}” (${count}). Click to clear filter.`
+																	: `Filter by ${stName()} “${label()}” (${count})`
 															}
 															onClick={() => toggleStatusTallyFilter(statusKey)}
 														>
