@@ -14,7 +14,8 @@ import {
 	workspaceFoldersOf,
 	workspaceKeyOf,
 } from "../shared/workspaceFile";
-import { inferOutputChannel, inferOutputLevel, type OutputChannelId, type OutputChannelSelection, type OutputEntry, type OutputLevel } from "../shared/outputChannels";
+import { isJsoncPath } from "../shared/jsonCheck";
+import { sanitizeOutputChannel, sanitizeOutputLevel, splitLogLines, stripAnsi, type OutputChannelId, type OutputChannelSelection, type OutputEntry, type OutputLevel } from "../shared/outputChannels";
 import { backend, inApp, on } from "./backend";
 import { removeRecentGroup, resetRecentTabs } from "./recentTabs";
 import { monaco } from "./editor/monaco";
@@ -28,9 +29,9 @@ import { session } from "./lsp/session";
 import { changedRanges, FORMAT_WHOLE_UP_TO, minimalReplace } from "./lsp/edits";
 import { ask, choose } from "./dialogs";
 import { closeComparison, closeReview, openReview } from "./editor/Review";
-import { flushCurrentThread, resetChatSession, syncWorkspaceThreads } from "./agent/store";
+import { flushCurrentThread, migrateWorkspaceThreadsKey, resetChatSession, syncWorkspaceThreads } from "./agent/store";
 import { flushDebugPersistedState, migrateDebugWorkspaceKey, pruneDebugStateForWorkspace, syncDebugWorkspace } from "./debug/store";
-import { resetTidy } from "./agent/tidy";
+import { reconcileTidyWorkspace, resetTidy } from "./agent/tidy";
 import { resetBuildRuns } from "./plan/buildRun";
 import { resetAssists } from "./plan/run";
 import { clearEditorViewStates } from "./editor/EditorGroup";
@@ -172,16 +173,18 @@ export const dismiss = (id: number) =>
 
 let nextOutputId = 1;
 export function log(line: string, channel?: OutputChannelId, level?: OutputLevel) {
+	const clean = stripAnsi(line).replace(/\r\n/g, "\n").replace(/\r/g, "\n").trimEnd();
+	if (!clean.trim()) return;
 	const time = new Date().toLocaleTimeString();
 	const entry: OutputEntry = {
 		id: nextOutputId++,
 		time,
-		channel: channel ?? inferOutputChannel(line),
-		level: level ?? inferOutputLevel(line),
-		text: line,
+		channel: sanitizeOutputChannel(channel, clean),
+		level: sanitizeOutputLevel(level, clean),
+		text: clean,
 	};
 	setState((s) => {
-		s.output = [...s.output.slice(-499), `${time}  ${line}`];
+		s.output = [...s.output.slice(-499), `${time}  ${clean}`];
 		s.outputEntries = [...s.outputEntries.slice(-1499), entry];
 	});
 }
@@ -240,6 +243,24 @@ export const folderForPath = (path: string, ws: Workspace | null = state.workspa
 export const isInsideWorkspace = (path: string, ws: Workspace | null = state.workspace): boolean => isInsideAnyRoot(workspaceFoldersOf(ws), path);
 
 /** True when `path` resides in a workspace folder marked read-only. */
+const workspaceFullResetListeners = new Set<() => void>();
+
+/** Registers a synchronous cleanup callback run on full workspace switch/close (never on live multi-root edits). */
+export function onWorkspaceFullReset(listener: () => void): () => void {
+	workspaceFullResetListeners.add(listener);
+	return () => workspaceFullResetListeners.delete(listener);
+}
+
+function runWorkspaceFullResets() {
+	for (const listener of workspaceFullResetListeners) {
+		try {
+			listener();
+		} catch {
+			// Never let a panel reset listener abort workspace teardown.
+		}
+	}
+}
+
 export const isPathReadOnly = (path: string | null | undefined, ws: Workspace | null = state.workspace): boolean =>
 	Boolean(path && !isUntitled(path) && isPathInReadOnlyFolder(workspaceFoldersOf(ws), path));
 
@@ -746,6 +767,7 @@ async function switchFolder(
 			if (back) {
 				session.setRoot(prevRoot, prevFolders);
 				resetChatSession(false);
+				runWorkspaceFullResets();
 				syncDebugWorkspace(canonical(prevKey ?? prevRoot), prevRoot, true, prevKey ?? prevRoot);
 				void restartLsp();
 				const names = editedMeanwhile.length === 1 ? displayName(editedMeanwhile[0]!) : `${editedMeanwhile.length} files`;
@@ -761,6 +783,7 @@ async function switchFolder(
 	closeReview();
 	resetTidy();
 	syncWorkspaceThreads(canonical(nextKey), nextKey);
+	runWorkspaceFullResets();
 	if (nextKey !== workspace.root) syncDebugWorkspace(canonical(nextKey), workspace.root, false, nextKey);
 	else syncDebugWorkspace(canonical(workspace.root), workspace.root);
 	if (prevKey && canonical(nextKey) === canonical(prevKey)) {
@@ -843,6 +866,7 @@ async function applyLiveWorkspaceChange(
 		s.treeVersion += 1;
 		s.kindVersion += 1;
 	});
+	reconcileTidyWorkspace(nextWs, primaryChanged);
 	session.setRoot(nextWs.root, workspaceFolders(nextWs));
 
 	if (opts.closedFolder) {
@@ -866,7 +890,8 @@ async function applyLiveWorkspaceChange(
 		rememberTabs();
 		rememberViews();
 		persistRecentFiles(nextKey, recentFilesSig());
-		syncWorkspaceThreads(canonical(nextKey), nextKey);
+		if (primaryChanged) syncWorkspaceThreads(canonical(nextKey), nextKey);
+		else migrateWorkspaceThreadsKey(canonical(nextKey), nextKey);
 		if (opts.closedFolder) pruneDebugStateForWorkspace(nextWs, false);
 		await migrateDebugWorkspaceKey(canonical(nextKey), nextWs.root, nextKey);
 	} else if (primaryChanged) {
@@ -962,7 +987,7 @@ export async function removeWorkspaceFolder(folderPath: string): Promise<boolean
 	}
 	const prevPrimary = ws.root;
 	const prevKey = workspaceKey(ws);
-	await flushDebugPersistedState();
+	await Promise.all([flushDebugPersistedState(), flushCurrentThread()]);
 	const updated = await guarded(() => backend.removeWorkspaceFolder(target.path));
 	if (!updated) return false;
 	await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey, closedFolder: target.path });
@@ -978,7 +1003,7 @@ export async function setPrimaryFolder(folderPath: string): Promise<boolean> {
 	if (!target || target.primary) return false;
 	const prevPrimary = ws.root;
 	const prevKey = workspaceKey(ws);
-	await flushDebugPersistedState();
+	await Promise.all([flushDebugPersistedState(), flushCurrentThread()]);
 	const updated = await guarded(() => backend.setWorkspaceFolderOptions(target.path, { primary: true }));
 	if (!updated) return false;
 	await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
@@ -1082,7 +1107,7 @@ export async function saveWorkspaceAs(dir?: string, fileName?: string): Promise<
 	}
 	const prevPrimary = ws.root;
 	const prevKey = workspaceKey(ws);
-	await flushDebugPersistedState();
+	await Promise.all([flushDebugPersistedState(), flushCurrentThread()]);
 	const updated = await guarded(() => backend.saveWorkspaceAs(targetDir, targetName));
 	if (!updated) return null;
 	await applyLiveWorkspaceChange(updated, { prevPrimary, prevKey });
@@ -1110,6 +1135,7 @@ export async function closeWorkspace(): Promise<boolean> {
 		resetBuildRuns();
 		closeReview();
 		resetTidy();
+		runWorkspaceFullResets();
 		syncWorkspaceThreads(null);
 		syncDebugWorkspace(null, null);
 		folderEffectiveSettings.clear();
@@ -1973,7 +1999,8 @@ function attachValidator(model: monaco.editor.ITextModel, path: string, language
 	const wantsPlan = isPlanPath(path) && languageId === "json";
 	const wantsDoc = languageId === "markdown";
 	// A plan's own check says where it cannot be read (plan/check.ts): one source of findings to a document.
-	const wantsJson = languageId === "json" && !wantsPlan && !/\.jsonc$/i.test(path);
+	// JSONC files (.jsonc, .ssl-workspace, .code-workspace) allow comments and trailing commas (ADR 0018, ADR 0056).
+	const wantsJson = languageId === "json" && !wantsPlan && !isJsoncPath(path);
 	const wantsToml = languageId === "toml";
 	const wantsXml = languageId === "xml";
 	if (!wantsPlan && !wantsDoc && !wantsJson && !wantsToml && !wantsXml) return undefined;
@@ -3599,6 +3626,7 @@ export async function handleRemoteWorkspaceChange(workspace: Workspace | null): 
 		resetBuildRuns();
 		closeReview();
 		resetTidy();
+		runWorkspaceFullResets();
 		syncWorkspaceThreads(null);
 		syncDebugWorkspace(null, null);
 		folderEffectiveSettings.clear();
@@ -3653,6 +3681,7 @@ export async function handleRemoteWorkspaceChange(workspace: Workspace | null): 
 		resetBuildRuns();
 		closeReview();
 		resetTidy();
+		runWorkspaceFullResets();
 		syncWorkspaceThreads(canonical(nextKey), nextKey);
 		syncDebugWorkspace(canonical(nextKey), workspace.root, false, nextKey);
 		folderEffectiveSettings.clear();
@@ -3733,9 +3762,11 @@ export async function handleRemoteWorkspaceChange(workspace: Workspace | null): 
 		notify(`A folder was removed in another tab; unsaved tabs (${namesOf(strandedDirty)}) were kept open.`, "error");
 	}
 	const folderRemoved = nextFolderPaths.length < prevFolderPaths.size || [...prevFolderPaths].some((p) => !nextFolderPaths.includes(p));
+	reconcileTidyWorkspace(workspace, primaryChanged);
 	if (keyChanged) {
 		if (folderRemoved) pruneDebugStateForWorkspace(workspace, false);
-		syncWorkspaceThreads(canonical(nextKey), nextKey);
+		if (primaryChanged) syncWorkspaceThreads(canonical(nextKey), nextKey);
+		else migrateWorkspaceThreadsKey(canonical(nextKey), nextKey);
 		await migrateDebugWorkspaceKey(canonical(nextKey), workspace.root, nextKey);
 	} else if (primaryChanged) {
 		if (folderRemoved) pruneDebugStateForWorkspace(workspace, false);
@@ -3782,8 +3813,10 @@ on("closeRequested", async () => {
 
 // Structured backend log lines routed directly to their Output panel channel.
 on("output", (entry) => {
-	if (typeof entry?.text === "string" && entry.text) {
-		log(entry.text, entry.channel, entry.level);
+	if (typeof entry?.text !== "string" || !entry.text) return;
+	const lines = /[\r\n]/.test(entry.text) ? splitLogLines(entry.text) : [entry.text];
+	for (const line of lines) {
+		log(line, entry.channel, entry.level);
 	}
 });
 

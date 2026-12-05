@@ -52,6 +52,35 @@ export const OUTPUT_CHANNEL_MAP: Readonly<Record<OutputChannelId, OutputChannelM
 	OUTPUT_CHANNELS.map((c) => [c.id, c]),
 ) as Record<OutputChannelId, OutputChannelMeta>;
 
+export const OUTPUT_WORD_WRAP_KEY = "output.wordWrap";
+export const OUTPUT_TIMESTAMPS_KEY = "output.timestamps";
+
+export function parseOutputBoolPref(stored: string | null, fallback = true): boolean {
+	if (stored === "off" || stored === "false") return false;
+	if (stored === "on" || stored === "true") return true;
+	return fallback;
+}
+
+export function formatOutputBoolPref(value: boolean): "on" | "off" {
+	return value ? "on" : "off";
+}
+
+export function isOutputChannelId(value: unknown): value is OutputChannelId {
+	return typeof value === "string" && Object.hasOwn(OUTPUT_CHANNEL_MAP, value);
+}
+
+export function isOutputLevel(value: unknown): value is OutputLevel {
+	return value === "info" || value === "warn" || value === "error";
+}
+
+export function sanitizeOutputChannel(channel: unknown, fallbackText = ""): OutputChannelId {
+	return isOutputChannelId(channel) ? channel : inferOutputChannel(fallbackText);
+}
+
+export function sanitizeOutputLevel(level: unknown, fallbackText = ""): OutputLevel {
+	return isOutputLevel(level) ? level : inferOutputLevel(fallbackText);
+}
+
 export type OutputEntry = {
 	id: number;
 	time: string;
@@ -154,7 +183,10 @@ export function countOutputByChannel(entries: readonly OutputEntry[]): Record<Ou
 		git: 0,
 		docs: 0,
 	};
-	for (const e of entries) counts[e.channel]++;
+	for (const e of entries) {
+		const ch = isOutputChannelId(e.channel) ? e.channel : "studio";
+		counts[ch]++;
+	}
 	return counts;
 }
 
@@ -170,10 +202,13 @@ export function filterOutputEntries(
 	const q = opts.query.trim().toLowerCase();
 	const words = q ? q.split(/\s+/) : [];
 	return entries.filter((e) => {
-		if (opts.channel !== "all" && e.channel !== opts.channel) return false;
-		if (!opts.levels[e.level]) return false;
+		const ch = isOutputChannelId(e.channel) ? e.channel : "studio";
+		const lvl = isOutputLevel(e.level) ? e.level : "info";
+		if (opts.channel !== "all" && ch !== opts.channel) return false;
+		if (!opts.levels[lvl]) return false;
 		if (words.length) {
-			const hay = `${e.time} ${OUTPUT_CHANNEL_MAP[e.channel].label} ${OUTPUT_CHANNEL_MAP[e.channel].shortLabel} ${e.level} ${e.text}`.toLowerCase();
+			const meta = OUTPUT_CHANNEL_MAP[ch];
+			const hay = `${e.time} ${meta.label} ${meta.shortLabel} ${lvl} ${e.text}`.toLowerCase();
 			if (!words.every((w) => hay.includes(w))) return false;
 		}
 		return true;
@@ -188,8 +223,9 @@ export function formatOutputForCopy(
 	return entries
 		.map((e) => {
 			const parts: string[] = [];
+			const ch = isOutputChannelId(e.channel) ? e.channel : "studio";
 			if (opts.showTimestamps && e.time) parts.push(e.time);
-			if (opts.showChannelTag) parts.push(`[${OUTPUT_CHANNEL_MAP[e.channel].shortLabel}]`);
+			if (opts.showChannelTag) parts.push(`[${OUTPUT_CHANNEL_MAP[ch].shortLabel}]`);
 			parts.push(e.text);
 			return parts.join("  ");
 		})

@@ -8,6 +8,7 @@ import { LspClient } from "./client";
 import { applyTextEdits, FORMAT_WHOLE_UP_TO, formattedParts, selectedLines, smallEdits, trimEdit, typedLead } from "./edits";
 import { decodeNameTokens, isDataSourceName, type LexToken, type NameToken } from "../../shared/lexicalTokens";
 import { isSqlLanguage } from "../../shared/format";
+import { splitLogLines } from "../../shared/outputChannels";
 import { baseName } from "../../shared/paths";
 
 export type Diagnostic = {
@@ -141,11 +142,12 @@ export class LspSession {
 	constructor() {
 		this.client.on("textDocument/publishDiagnostics", (params) => this.publish(params));
 		const onServerMsg = (params: any) => {
-			const message = typeof params?.message === "string" ? params.message.trim() : "";
-			if (!message) return;
+			if (typeof params?.message !== "string") return;
+			const lines = splitLogLines(params.message);
+			if (!lines.length) return;
 			const type = Number(params?.type ?? 3);
 			const level = type === 1 ? "error" : type === 2 ? "warn" : "info";
-			this.onLog(message, level);
+			for (const line of lines) this.onLog(line, level);
 		};
 		this.client.on("window/logMessage", onServerMsg);
 		this.client.on("window/showMessage", onServerMsg);

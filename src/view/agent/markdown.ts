@@ -4,6 +4,7 @@
 // and file#L12 / file#heading anchors.
 import DOMPurify from "dompurify";
 import { Marked } from "marked";
+import { snapshot } from "solid-js";
 import { findHeadingLine } from "../../shared/markdownEdit";
 import { isFenceClose, matchFenceOpen } from "../../shared/markdownFences";
 import { docByName, namedLink } from "../../shared/namedLinks";
@@ -13,7 +14,7 @@ import { backend } from "../backend";
 import { finishMarkdown, type NameResolver, type TicketRef } from "../editor/markdownHtml";
 import { searchFor } from "../panels/Search";
 import { docs } from "../project";
-import { canonical, documents, openFile, state } from "../state";
+import { canonical, documents, isInsideWorkspace, openFile, state, workspaceFolders, workspaceKey } from "../state";
 
 /**
  * A reply is a model's words, and may repeat text it was shown. Nothing in it
@@ -222,7 +223,10 @@ export async function followReplyLink(e: MouseEvent) {
 	if (!link) return;
 	e.preventDefault();
 	let href = link.getAttribute("href") ?? "";
-	const root = state.workspace?.root;
+	const ws = snapshot(state).workspace;
+	const root = ws?.root;
+	const curWsKey = workspaceKey(ws);
+	const sameWs = () => workspaceKey(snapshot(state).workspace) === curWsKey;
 	if (/^https?:/i.test(href)) return void window.open(href, "_blank", "noopener");
 
 	// Ticket key link injected by finishMarkdown (`data-ticket` or `ticket:` href)
@@ -244,7 +248,7 @@ export async function followReplyLink(e: MouseEvent) {
 		if (parsed.heading) {
 			const open = documents.get(canonical(found.path));
 			const text = open ? open.model.getValue() : await backend.read(found.path).then((r) => r.text, () => "");
-			if (state.workspace?.root !== root) return;
+			if (!sameWs()) return;
 			const line = findHeadingLine(text, parsed.heading);
 			void openFile(found.path, line ? { reveal: { line } } : {});
 		} else {
@@ -263,7 +267,7 @@ export async function followReplyLink(e: MouseEvent) {
 	if (!href || href.startsWith("#")) return;
 	// Ignore external URI schemes (mailto:, ftp:, etc.) while allowing bare filename:line (`SetSampleDueDates.ssl:42`).
 	if (/^[a-z][a-z0-9+.-]*:/i.test(href) && !/^[^/:\\]+\.[a-z0-9]{1,8}:\d+/i.test(href)) return;
-	if (!root) return;
+	if (!root || !ws) return;
 
 	const hashAt = href.indexOf("#");
 	const rawPath = hashAt >= 0 ? href.slice(0, hashAt) : href;
@@ -280,23 +284,60 @@ export async function followReplyLink(e: MouseEvent) {
 		relative = relative.slice(0, colonRange.index);
 	}
 
-	let target = resolvePath(root, relative);
-	if (!isInside(root, target)) return;
+	const folders = workspaceFolders(ws);
+	const cleanRel = relative.replace(/^\/+/, "");
+	let target = "";
 
-	// If bare filename (no slash) didn't match a root file directly, look up matching workspace file by basename.
-	if (!relative.includes("/")) {
-		const allFiles = await backend.files().catch(() => []);
-		if (state.workspace?.root !== root) return;
-		const targetLow = canonical(target);
-		const rootMatch = allFiles.find((f) => canonical(f) === targetLow);
-		if (rootMatch && isInside(root, rootMatch)) {
-			target = rootMatch;
-		} else {
-			const lower = relative.toLowerCase();
-			const exact = allFiles.find((f) => f.replace(/\\/g, "/").toLowerCase().endsWith(`/${lower}`));
-			if (exact && isInside(root, exact)) target = exact;
+	// 1. Multi-root `<folderName>/<subpath>` prefix match (e.g. `Lib/src/Helper.ssl`).
+	const slashIdx = cleanRel.indexOf("/");
+	if (slashIdx > 0 && folders.length > 1) {
+		const prefix = cleanRel.slice(0, slashIdx).toLowerCase();
+		const rest = cleanRel.slice(slashIdx + 1);
+		const folder = folders.find((f) => f.name.toLowerCase() === prefix);
+		if (folder && rest) {
+			const candidate = resolvePath(folder.path, rest);
+			if (isInside(folder.path, candidate)) target = candidate;
 		}
 	}
+
+	// 2. Direct Primary-root resolution (rejecting `..` traversals outside the workspace).
+	const primaryCandidate = resolvePath(root, relative);
+	const primaryValid = isInside(root, primaryCandidate);
+	if (!target && primaryValid) target = primaryCandidate;
+
+	// 3. Verify or fall back via workspace file listing across ALL open folders (supports bare basenames and secondary-root relative paths; B1).
+	const needsLookup = !target || !relative.includes("/") || folders.length > 1;
+	if (needsLookup) {
+		const allFiles = await backend.files().catch(() => []);
+		if (!sameWs()) return;
+		const inWs = allFiles.filter((f) => isInsideWorkspace(f, ws));
+		if (target && inWs.some((f) => canonical(f) === canonical(target))) {
+			target = inWs.find((f) => canonical(f) === canonical(target))!;
+		} else if (!relative.includes("/")) {
+			const lower = relative.toLowerCase();
+			const rootMatch = target ? inWs.find((f) => canonical(f) === canonical(target)) : undefined;
+			const exact = rootMatch ?? inWs.find((f) => f.replace(/\\/g, "/").toLowerCase().endsWith(`/${lower}`));
+			if (exact) target = exact;
+		} else if (cleanRel && !cleanRel.split("/").some((s) => s === "..")) {
+			const lowerRel = cleanRel.toLowerCase();
+			// Check each open workspace folder directly, then fall back to suffix match across workspace files.
+			let folderHit: string | undefined;
+			for (const f of folders) {
+				const cand = resolvePath(f.path, cleanRel);
+				if (isInside(f.path, cand)) {
+					const found = inWs.find((file) => canonical(file) === canonical(cand));
+					if (found) {
+						folderHit = found;
+						break;
+					}
+				}
+			}
+			const suffixHit = folderHit ?? inWs.find((f) => f.replace(/\\/g, "/").toLowerCase().endsWith(`/${lowerRel}`));
+			if (suffixHit) target = suffixHit;
+		}
+	}
+
+	if (!target || !isInsideWorkspace(target, ws)) return;
 
 	if (!lineNum && rawHash) {
 		const lineHash = /^L(\d+)(?:-L?(\d+))?$/i.exec(rawHash.trim());
@@ -306,11 +347,11 @@ export async function followReplyLink(e: MouseEvent) {
 		} else {
 			const open = documents.get(canonical(target));
 			const text = open ? open.model.getValue() : await backend.read(target).then((r) => r.text, () => "");
-			if (state.workspace?.root !== root) return;
+			if (!sameWs()) return;
 			const foundLine = findHeadingLine(text, safeDecode(rawHash));
 			if (foundLine) lineNum = foundLine;
 		}
 	}
-	if (state.workspace?.root !== root) return;
+	if (!sameWs()) return;
 	void openFile(target, lineNum ? { reveal: { line: lineNum, ...(endLineNum ? { endLine: endLineNum } : {}) } } : {});
 }

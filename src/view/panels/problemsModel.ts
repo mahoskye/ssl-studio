@@ -19,6 +19,8 @@ export type ProblemTableRow = {
 	path: string;
 	fileName: string;
 	relPath: string;
+	/** Muted directory / multi-root folder prefix for Table view File column (`""` for root or untitled files). */
+	dirPath: string;
 	isCurrent: boolean;
 	diagnostic: Diagnostic;
 };
@@ -244,8 +246,11 @@ export function buildProblemTableRows(
 	const pushGroup = (g: ProblemFileGroup, isCurrent: boolean) => {
 		const relPath = opts.displayPath(g);
 		const fileName = opts.fileName(g);
+		const normRel = relPath.replace(/\\/g, "/");
+		const slash = normRel.lastIndexOf("/");
+		const dirPath = slash > 0 ? normRel.slice(0, slash) : "";
 		for (const diagnostic of g.list) {
-			rows.push({ uri: g.uri, path: g.path, fileName, relPath, isCurrent, diagnostic });
+			rows.push({ uri: g.uri, path: g.path, fileName, relPath, dirPath, isCurrent, diagnostic });
 		}
 	};
 	if (partition.activeFile) pushGroup(partition.activeFile, true);
@@ -292,4 +297,73 @@ export function formatScopedProblemsTooltip(
 	};
 	if (!activeLabel) return `Project: ${fmt(projectTally)}`;
 	return `Current file (${activeLabel}): ${fmt(activeTally)} · Other project files: ${fmt(projectTally)}`;
+}
+
+/** Formats a diagnostic for the Problems RowMenu Copy actions (`Q2`). */
+export function formatProblemCopyText(
+	diag: Pick<Diagnostic, "line" | "column" | "message" | "code">,
+	relPath: string,
+	kind: "message" | "full" | "code",
+): string {
+	if (kind === "code") return diag.code ?? "";
+	if (kind === "message") return diag.message;
+	const code = diag.code ? ` [${diag.code}]` : "";
+	return `${relPath}:${diag.line}:${diag.column}: ${diag.message}${code}`;
+}
+
+/** Toggles one project file URI in the Problems collapsed set. */
+export function toggleProjectFileCollapse(collapsed: ReadonlySet<string>, uri: string): Set<string> {
+	const next = new Set(collapsed);
+	if (next.has(uri)) next.delete(uri);
+	else next.add(uri);
+	return next;
+}
+
+/** Returns a collapsed set covering every provided problem file URI. */
+export function collapseAllProjectFiles(uris: readonly string[]): Set<string> {
+	return new Set(uris);
+}
+
+export type ProblemsFoldState = {
+	currentCollapsed: boolean;
+	collapsedProjectUris: Set<string>;
+	projectOpenOverride: boolean | null;
+};
+
+export type ProblemsFoldAction =
+	| { type: "toggleCurrent" }
+	| { type: "toggleProjectFile"; uri: string }
+	| { type: "collapseAll"; uris: readonly string[] }
+	| { type: "expandAll" }
+	| { type: "queryChanged" }
+	| { type: "activeFileChanged" }
+	| { type: "toggleProjectSection"; currentlyOpen: boolean }
+	| { type: "resetWorkspace" };
+
+export const INITIAL_PROBLEMS_FOLD_STATE: ProblemsFoldState = {
+	currentCollapsed: false,
+	collapsedProjectUris: new Set<string>(),
+	projectOpenOverride: null,
+};
+
+/** Pure state transition model for Problems Tree folding, honoring manual clicks even while filtering (`B2`). */
+export function reduceProblemsFoldState(state: ProblemsFoldState, action: ProblemsFoldAction): ProblemsFoldState {
+	switch (action.type) {
+		case "toggleCurrent":
+			return { ...state, currentCollapsed: !state.currentCollapsed };
+		case "toggleProjectFile":
+			return { ...state, collapsedProjectUris: toggleProjectFileCollapse(state.collapsedProjectUris, action.uri) };
+		case "collapseAll":
+			return { ...state, currentCollapsed: true, collapsedProjectUris: collapseAllProjectFiles(action.uris) };
+		case "expandAll":
+			return { currentCollapsed: false, collapsedProjectUris: new Set<string>(), projectOpenOverride: true };
+		case "queryChanged":
+			return { ...state, currentCollapsed: false, collapsedProjectUris: new Set<string>() };
+		case "activeFileChanged":
+			return { ...state, currentCollapsed: false };
+		case "toggleProjectSection":
+			return { ...state, projectOpenOverride: !action.currentlyOpen };
+		case "resetWorkspace":
+			return { currentCollapsed: false, collapsedProjectUris: new Set<string>(), projectOpenOverride: null };
+	}
 }

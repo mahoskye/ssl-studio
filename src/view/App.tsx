@@ -31,6 +31,7 @@ import { Search } from "./panels/Search";
 import { Palette } from "./panels/Palette";
 import { Reference } from "./panels/Reference";
 import { Health } from "./panels/Health";
+import { countActivityHealthWarnings } from "./panels/healthModel";
 import { Docs } from "./panels/Docs";
 import { docs, isMarkdown, isTable, setUpProject, useProject } from "./project";
 import { StyleProfile } from "./StyleProfile";
@@ -988,8 +989,8 @@ export function App() {
 	);
 	const docAreas = createMemo(() => CATALOG_AREAS.filter((area) => area !== "schema" || folderParts(state.project?.schema ?? "schema").length > 0));
 	const docCheckList = createMemo(() => docChecks(docs(), docAreas()));
-	const healthWarnings = createMemo(
-		() => docCheckList().filter((c) => c.level === "warn").length + docAuditData().issues.filter((i) => i.level === "warn").length,
+	const healthWarnings = createMemo(() =>
+		countActivityHealthWarnings(docCheckList(), docAuditData().issues, docAuditData().truncatedFolders?.length ?? 0),
 	);
 	const healthNotes = createMemo(
 		() =>

@@ -10,7 +10,7 @@
 import { syntaxTree } from "@codemirror/language";
 import { StateEffect, type EditorState, type Range } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
-import { isFenceClose, parseFenceOpen, stripQuotePrefix } from "../../shared/codeTokens";
+import { fenceContainerIndent, isFenceClose, parseFenceOpen, scanQuotePrefix, stripQuotePrefix } from "../../shared/codeTokens";
 import { frontMatter } from "../../shared/frontMatter";
 import { currentThemeVersion, syncCodeTokenStyles } from "../themes/themes";
 import { liveBlockField } from "./cmLivePlugin";
@@ -80,8 +80,11 @@ function collectVisibleFences(view: EditorView): VisibleFence[] {
 				const langId = resolveCodeLanguage(open.lang);
 				if (!langId) return false;
 
-				const quoted = open.quotePrefix.length > 0;
-				const hasClose = endLine.number > startLine.number && isFenceClose(endLine.text, open.fenceChar, open.fenceLen, quoted);
+				const quoteDepth = scanQuotePrefix(open.quotePrefix).depth;
+				const containerIndent = fenceContainerIndent(startLine.text, open.quotePrefix);
+				const hasClose =
+					endLine.number > startLine.number &&
+					isFenceClose(endLine.text, open.fenceChar, open.fenceLen, quoteDepth, containerIndent);
 				const bodyStart = startLine.number + 1;
 				const bodyEnd = hasClose ? endLine.number - 1 : endLine.number;
 				if (bodyStart > bodyEnd) return false;
@@ -91,7 +94,7 @@ function collectVisibleFences(view: EditorView): VisibleFence[] {
 				const offsets: number[] = [];
 				let totalChars = 0;
 				for (let n = bodyStart; n <= bodyEnd; n++) {
-					const stripped = stripQuotePrefix(state.doc.line(n).text, quoted);
+					const stripped = stripQuotePrefix(state.doc.line(n).text, quoteDepth);
 					totalChars += stripped.text.length + 1;
 					if (totalChars > MAX_BLOCK_CHARS) return false;
 					lines.push(stripped.text);

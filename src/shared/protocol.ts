@@ -836,6 +836,8 @@ export type AgentReply = {
 	tokens?: { input: number; output: number };
 	cost?: number;
 	error?: string;
+	/** Tool name that triggered the unguarded-tools guard and aborted the session (Q5). */
+	blocked?: string;
 	parts?: AgentReplyPart[];
 };
 

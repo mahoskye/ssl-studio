@@ -1,19 +1,40 @@
 // VS Code-aligned Integrated Terminal panel: real PTY shells powered by xterm.js,
 // 27-theme WCAG AA live palette sync, split New Terminal / Shell Profile header button,
 // multi-terminal tabs rail, inline SearchAddon find bar, copy/paste, and context menus.
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show, untrack } from "solid-js";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
-import { buildXtermTheme, type TerminalInfo, type TerminalProfile } from "../../shared/terminal";
+import {
+	buildXtermTheme,
+	classifyTerminalKeyAction,
+	formatReadOnlyTerminalAdvisory,
+	isSafeTerminalLink,
+	nextTerminalListboxIndex,
+	resolveTerminalFindKeySpec,
+	type TerminalInfo,
+	type TerminalProfile,
+} from "../../shared/terminal";
 import { backend, on } from "../backend";
 import { ask } from "../dialogs";
 import { Icon } from "../Icon";
+import { displayKey, effectiveKeys, keysOf } from "../keys";
 import { Menu, type MenuItem } from "../Menu";
 import { chooseFromMenu } from "./RowMenu";
-import { isMultiRootWorkspace, notify, state, workspaceFolders, workspaceKey } from "../state";
+import {
+	canonical,
+	isMultiRootWorkspace,
+	isPathReadOnly,
+	notify,
+	onWorkspaceFullReset,
+	readOnlyFolderForPath,
+	state,
+	workspaceFolders,
+	workspaceKey,
+} from "../state";
+import { themeVersion } from "../themes/themes";
 
 type TerminalRuntime = {
 	id: string;
@@ -27,7 +48,13 @@ type TerminalRuntime = {
 	lastRows: number;
 };
 
+const MAX_PREOPEN_CHUNKS = 512;
+const MAX_EARLY_IDS = 32;
+
 const runtimes = new Map<string, TerminalRuntime>();
+const earlyOutput = new Map<string, string[]>();
+const earlyExits = new Map<string, number | null>();
+const restartingIds = new Set<string>();
 const [terminals, setTerminals] = createSignal<TerminalInfo[]>([]);
 const [activeTerminalId, setActiveTerminalId] = createSignal<string | null>(null);
 const [profiles, setProfiles] = createSignal<TerminalProfile[]>([]);
@@ -41,10 +68,59 @@ const [findNotFound, setFindNotFound] = createSignal(false);
 let listenersInstalled = false;
 let profilesLoaded = false;
 let autoCreating = false;
-let trackedWorkspaceRoot: string | null = null;
+let pendingCreateCount = 0;
+let terminalWorkspaceEpoch = 0;
+let trackedWorkspaceKey: string | null = null;
+let trackedWorkspaceRoots = new Set<string>();
 let findInputEl: HTMLInputElement | undefined;
+let preserveTabsFocus = false;
 
 const onMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
+
+function formatExitBanner(exitCode: number | null): string {
+	const codeLabel = exitCode === null ? "" : ` with code ${exitCode}`;
+	return `\r\n\x1b[2m[Process exited${codeLabel} — press Enter to restart]\x1b[0m\r\n`;
+}
+
+function pushCappedChunk(list: string[], chunk: string) {
+	list.push(chunk);
+	if (list.length > MAX_PREOPEN_CHUNKS) list.splice(0, list.length - MAX_PREOPEN_CHUNKS);
+}
+
+function bufferEarlyOutput(id: string, chunk: string) {
+	let buf = earlyOutput.get(id);
+	if (!buf) {
+		if (earlyOutput.size >= MAX_EARLY_IDS) {
+			const oldest = earlyOutput.keys().next().value;
+			if (oldest !== undefined) earlyOutput.delete(oldest);
+		}
+		buf = [];
+		earlyOutput.set(id, buf);
+	}
+	pushCappedChunk(buf, chunk);
+}
+
+function bufferEarlyExit(id: string, exitCode: number | null) {
+	if (!earlyExits.has(id) && earlyExits.size >= MAX_EARLY_IDS) {
+		const oldest = earlyExits.keys().next().value;
+		if (oldest !== undefined) earlyExits.delete(oldest);
+	}
+	earlyExits.set(id, exitCode);
+}
+
+function newTerminalShortcutLabel(): string {
+	const map = effectiveKeys(
+		{ "ctrl+shift+`": "terminal-new", "ctrl+shift+~": "terminal-new" },
+		state.settings.keys ?? {},
+	);
+	const first = keysOf("terminal-new", map)[0];
+	return first ? displayKey(first) : "";
+}
+
+function findShortcutLabel(): string {
+	const spec = resolveTerminalFindKeySpec(onMac, state.settings.keys);
+	return spec ? displayKey(spec) : "";
+}
 
 function readCssToken(styles: CSSStyleDeclaration, name: string, fallback: string): string {
 	const raw = styles.getPropertyValue(name).trim();
@@ -67,8 +143,10 @@ function readLiveTerminalAppearance() {
 		ok: readCssToken(styles, "--ok", "#68b87a"),
 	});
 	const fontFamily = readCssToken(styles, "--code-font", "monospace");
-	const baseFont = Number(state.settings.fontSize) || 13;
-	const scale = Number(state.settings.uiScale) || 1;
+	const { baseFont, scale } = untrack(() => ({
+		baseFont: Number(state.settings.fontSize) || 13,
+		scale: Number(state.settings.uiScale) || 1,
+	}));
 	const fontSize = Math.max(10, Math.min(28, Math.round((baseFont - 1) * scale)));
 	return { theme, fontFamily, fontSize };
 }
@@ -107,25 +185,30 @@ function ensureBackendListeners() {
 	listenersInstalled = true;
 	on("terminalData", ({ id, data }) => {
 		const rt = runtimes.get(id);
-		if (!rt) return;
+		if (!rt) {
+			// Buffer early output arriving before backend.terminalCreate resolves (B1).
+			bufferEarlyOutput(id, data);
+			return;
+		}
 		if (rt.opened) {
 			rt.term.write(data);
 		} else {
-			rt.pendingOutput.push(data);
-			// Cap unmounted pre-open buffer to avoid unbounded growth.
-			if (rt.pendingOutput.length > 512) rt.pendingOutput.splice(0, rt.pendingOutput.length - 512);
+			pushCappedChunk(rt.pendingOutput, data);
 		}
 	});
 	on("terminalExit", ({ id, exitCode }) => {
+		const rt = runtimes.get(id);
+		if (!rt) {
+			// Buffer immediate exit arriving before backend.terminalCreate resolves (B1).
+			bufferEarlyExit(id, exitCode);
+			return;
+		}
 		setTerminals((prev) =>
 			prev.map((t) => (t.id === id ? { ...t, alive: false, exitCode } : t)),
 		);
-		const rt = runtimes.get(id);
-		if (!rt) return;
-		const codeLabel = exitCode === null ? "" : ` with code ${exitCode}`;
-		const msg = `\r\n\x1b[2m[Process exited${codeLabel} — press Enter to restart]\x1b[0m\r\n`;
+		const msg = formatExitBanner(exitCode);
 		if (rt.opened) rt.term.write(msg);
-		else rt.pendingOutput.push(msg);
+		else pushCappedChunk(rt.pendingOutput, msg);
 	});
 }
 
@@ -152,10 +235,22 @@ async function pasteIntoTerminal(rt: TerminalRuntime) {
 	if (!info?.alive) return;
 	try {
 		const text = await navigator.clipboard?.readText();
-		if (text) void backend.terminalWrite(rt.id, text);
+		if (text) rt.term.paste(text);
 	} catch {
-		notify("Could not read from clipboard. Use browser paste (Ctrl+Shift+V / Cmd+V).", "error");
+		notify(
+			onMac
+				? "Could not read from clipboard. Press Cmd+V in the terminal to paste."
+				: "Could not read from clipboard. Press Ctrl+V or Ctrl+Shift+V in the terminal to paste.",
+			"error",
+		);
 	}
+}
+
+export async function pasteActiveTerminal(): Promise<void> {
+	const id = activeTerminalId();
+	const rt = id ? runtimes.get(id) : undefined;
+	if (!rt) return;
+	await pasteIntoTerminal(rt);
 }
 
 function createRuntimeFor(info: TerminalInfo): TerminalRuntime {
@@ -175,7 +270,7 @@ function createRuntimeFor(info: TerminalInfo): TerminalRuntime {
 	const fit = new FitAddon();
 	const search = new SearchAddon();
 	const webLinks = new WebLinksAddon((event, uri) => {
-		if (!(event.ctrlKey || event.metaKey)) return;
+		if (!(event.ctrlKey || event.metaKey) || !isSafeTerminalLink(uri)) return;
 		window.open(uri, "_blank", "noopener,noreferrer");
 	});
 	term.loadAddon(fit);
@@ -199,32 +294,29 @@ function createRuntimeFor(info: TerminalInfo): TerminalRuntime {
 
 	term.attachCustomKeyEventHandler((ev) => {
 		if (ev.type !== "keydown") return true;
-		const mod = onMac ? ev.metaKey : ev.ctrlKey;
-		const key = ev.key.toLowerCase();
-
-		// Ctrl+F / Cmd+F opens inline terminal search.
-		if (mod && !ev.altKey && !ev.shiftKey && key === "f") {
+		const action = classifyTerminalKeyAction(ev, {
+			mac: onMac,
+			hasSelection: term.hasSelection(),
+			overrides: state.settings.keys,
+		});
+		if (action === "find") {
 			ev.preventDefault();
 			openTerminalFind();
 			return false;
 		}
-		// Copy selection: Ctrl+Shift+C (Linux/Win), Cmd+C (Mac), or Ctrl+C when text is selected.
-		if (
-			((ev.ctrlKey && ev.shiftKey && !ev.altKey && key === "c") ||
-				(onMac && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && key === "c") ||
-				(!onMac && ev.ctrlKey && !ev.shiftKey && !ev.altKey && key === "c" && term.hasSelection()))
-		) {
+		if (action === "copy-and-clear") {
+			ev.preventDefault();
+			void copySelection(rt);
+			term.clearSelection();
+			return false;
+		}
+		if (action === "copy") {
 			ev.preventDefault();
 			void copySelection(rt);
 			return false;
 		}
-		// Paste: Ctrl+Shift+V (Linux/Win) or Cmd+V (Mac).
-		if (
-			(ev.ctrlKey && ev.shiftKey && !ev.altKey && key === "v") ||
-			(onMac && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && key === "v")
-		) {
-			ev.preventDefault();
-			void pasteIntoTerminal(rt);
+		if (action === "native-paste") {
+			// Q2 Option C: return false WITHOUT ev.preventDefault() so native browser paste feeds xterm's bracketed-paste handler.
 			return false;
 		}
 		return true;
@@ -259,17 +351,34 @@ function disposeRuntime(id: string) {
 }
 
 export function resetAllTerminalViews() {
+	terminalWorkspaceEpoch++;
+	autoCreating = false;
+	preserveTabsFocus = false;
+	trackedWorkspaceKey = null;
+	trackedWorkspaceRoots = new Set<string>();
+	earlyOutput.clear();
+	earlyExits.clear();
+	restartingIds.clear();
 	for (const id of [...runtimes.keys()]) disposeRuntime(id);
 	setTerminals([]);
 	setActiveTerminalId(null);
 	setFindOpen(false);
+	setFindQuery("");
+	setFindCaseSensitive(false);
+	setFindRegex(false);
+	setFindNotFound(false);
 }
+
+// Synchronously clear client runtimes on full workspace switch/close even when `<Terminal />` is unmounted (B2).
+onWorkspaceFullReset(resetAllTerminalViews);
 
 export const terminalCount = () => terminals().length;
 
 export async function createTerminal(profileId?: string, title?: string, cwd?: string): Promise<TerminalInfo | null> {
 	ensureBackendListeners();
 	void ensureProfilesLoaded();
+	const epoch = terminalWorkspaceEpoch;
+	pendingCreateCount++;
 	try {
 		const created = await backend.terminalCreate({
 			profileId,
@@ -278,14 +387,40 @@ export async function createTerminal(profileId?: string, title?: string, cwd?: s
 			cols: 80,
 			rows: 24,
 		});
-		createRuntimeFor(created);
-		setTerminals((prev) => [...prev, created]);
-		setActiveTerminalId(created.id);
+		if (epoch !== terminalWorkspaceEpoch) {
+			earlyOutput.delete(created.id);
+			earlyExits.delete(created.id);
+			void backend.terminalKill(created.id).catch(() => {});
+			return null;
+		}
+		const hadEarlyExit = earlyExits.has(created.id);
+		const earlyExitCode = hadEarlyExit ? (earlyExits.get(created.id) ?? null) : null;
+		earlyExits.delete(created.id);
+		const finalInfo: TerminalInfo = hadEarlyExit ? { ...created, alive: false, exitCode: earlyExitCode } : created;
+
+		const rt = createRuntimeFor(finalInfo);
+		const roFolder = readOnlyFolderForPath(finalInfo.cwd, state.workspace);
+		if (roFolder) {
+			pushCappedChunk(rt.pendingOutput, formatReadOnlyTerminalAdvisory(roFolder.name));
+		}
+		const earlyChunks = earlyOutput.get(created.id);
+		if (earlyChunks) {
+			for (const chunk of earlyChunks) pushCappedChunk(rt.pendingOutput, chunk);
+			earlyOutput.delete(created.id);
+		}
+		if (hadEarlyExit) {
+			pushCappedChunk(rt.pendingOutput, formatExitBanner(earlyExitCode));
+		}
+
+		setTerminals((prev) => [...prev, finalInfo]);
+		setActiveTerminalId(finalInfo.id);
 		queueMicrotask(() => focusActiveTerminal());
-		return created;
+		return finalInfo;
 	} catch (err: any) {
 		notify(`Could not start terminal: ${err?.message ?? String(err)}`, "error");
 		return null;
+	} finally {
+		pendingCreateCount = Math.max(0, pendingCreateCount - 1);
 	}
 }
 
@@ -293,9 +428,15 @@ export async function killTerminal(id: string) {
 	const list = terminals();
 	const idx = list.findIndex((t) => t.id === id);
 	if (idx < 0) return;
+	earlyOutput.delete(id);
+	earlyExits.delete(id);
 	disposeRuntime(id);
 	const remaining = list.filter((t) => t.id !== id);
 	setTerminals(remaining);
+	if (remaining.length === 0) {
+		setFindOpen(false);
+		setFindNotFound(false);
+	}
 	if (activeTerminalId() === id) {
 		const next = remaining[Math.max(0, idx - 1)] ?? remaining[0] ?? null;
 		setActiveTerminalId(next?.id ?? null);
@@ -318,11 +459,17 @@ export function clearActiveTerminal() {
 }
 
 export async function restartTerminal(id: string) {
+	if (restartingIds.has(id)) return;
 	const existing = terminals().find((t) => t.id === id);
 	if (!existing) return;
-	const { profileId, title } = existing;
-	await killTerminal(id);
-	await createTerminal(profileId, title);
+	restartingIds.add(id);
+	try {
+		const { profileId, title, cwd } = existing;
+		await killTerminal(id);
+		await createTerminal(profileId, title, cwd);
+	} finally {
+		restartingIds.delete(id);
+	}
 }
 
 export async function renameTerminal(id: string) {
@@ -341,6 +488,24 @@ export function focusActiveTerminal() {
 	if (rt?.opened) rt.term.focus();
 }
 
+export function clearTerminalFindDecorations() {
+	// Clear across all runtimes so switching tabs before closing Find leaves zero stale highlights (P3a).
+	for (const rt of runtimes.values()) {
+		try {
+			rt.search.clearDecorations();
+		} catch {
+			// Search addon may have no active decorations.
+		}
+	}
+}
+
+export function closeTerminalFind() {
+	clearTerminalFindDecorations();
+	setFindOpen(false);
+	setFindNotFound(false);
+	focusActiveTerminal();
+}
+
 export function openTerminalFind() {
 	setFindOpen(true);
 	setFindNotFound(false);
@@ -350,21 +515,64 @@ export function openTerminalFind() {
 	});
 }
 
-function runTerminalFind(direction: "next" | "prev") {
-	const q = findQuery();
+export function runTerminalFind(
+	direction: "next" | "prev",
+	overrides?: { query?: string; caseSensitive?: boolean; regex?: boolean },
+): boolean {
+	const q = overrides?.query !== undefined ? overrides.query : findQuery();
 	const id = activeTerminalId();
 	const rt = id ? runtimes.get(id) : undefined;
 	if (!rt || !q) {
+		clearTerminalFindDecorations();
 		setFindNotFound(false);
-		return;
+		return false;
 	}
 	const opts = {
-		caseSensitive: findCaseSensitive(),
-		regex: findRegex(),
+		caseSensitive: overrides?.caseSensitive !== undefined ? overrides.caseSensitive : findCaseSensitive(),
+		regex: overrides?.regex !== undefined ? overrides.regex : findRegex(),
 		incremental: false,
 	};
-	const found = direction === "next" ? rt.search.findNext(q, opts) : rt.search.findPrevious(q, opts);
+	let found = false;
+	try {
+		found = direction === "next" ? rt.search.findNext(q, opts) : rt.search.findPrevious(q, opts);
+	} catch {
+		found = false;
+	}
 	setFindNotFound(!found);
+	return found;
+}
+
+/** Updates Find query and immediately searches with the fresh value (avoids Solid 2.0.3 batched stale reads, D1). */
+export function updateTerminalFindQuery(value: string): boolean {
+	setFindQuery(value);
+	setFindNotFound(false);
+	if (value) return runTerminalFind("next", { query: value });
+	clearTerminalFindDecorations();
+	return false;
+}
+
+/** Toggles Match Case and immediately re-searches with the fresh toggle value (D1). */
+export function toggleTerminalFindCaseSensitive(): boolean {
+	const next = !findCaseSensitive();
+	setFindCaseSensitive(next);
+	return runTerminalFind("next", { caseSensitive: next });
+}
+
+/** Toggles Regex search and immediately re-searches with the fresh toggle value (D1). */
+export function toggleTerminalFindRegex(): boolean {
+	const next = !findRegex();
+	setFindRegex(next);
+	return runTerminalFind("next", { regex: next });
+}
+
+export function terminalFindState() {
+	return {
+		open: findOpen(),
+		query: findQuery(),
+		caseSensitive: findCaseSensitive(),
+		regex: findRegex(),
+		notFound: findNotFound(),
+	};
 }
 
 const showTabsRail = createMemo(() => {
@@ -372,6 +580,73 @@ const showTabsRail = createMemo(() => {
 	if (override !== null) return override;
 	return terminals().length >= 2;
 });
+
+export const showTerminalTabsRail = () => showTabsRail() && terminals().length > 0;
+
+export function setTerminalTabsRailOverride(next: boolean | null) {
+	setTabsRailOverride(next);
+}
+
+export function toggleTerminalTabsRail() {
+	setTabsRailOverride(!showTabsRail());
+}
+
+/** Moves listbox selection during Arrow/Home/End navigation while preserving keyboard focus in `.term-tabs` (D2). */
+export function selectTerminalFromListbox(id: string, focusTarget?: { focus(): void } | null) {
+	if (id !== activeTerminalId()) {
+		preserveTabsFocus = true;
+		setActiveTerminalId(id);
+	}
+	focusTarget?.focus();
+}
+
+/** Commits a terminal tab selection (click / Enter / Space) and moves keyboard focus into xterm (D2). */
+export function activateTerminalFromListbox(id: string) {
+	preserveTabsFocus = false;
+	setActiveTerminalId(id);
+	queueMicrotask(() => focusActiveTerminal());
+}
+
+/**
+ * Handles keyboard events on `.term-tab-row` `[role="option"]` (D2, N1, ADR 0010).
+ * Ignores events bubbled from child controls (such as inline Kill / Restart `<button>`s)
+ * so keyboard `Enter`/`Space` activates the focused child button natively instead of being swallowed.
+ */
+export function handleTerminalTabRowKeyDown(
+	item: TerminalInfo,
+	e: {
+		key: string;
+		target: unknown;
+		currentTarget: { parentElement: { querySelectorAll: <T extends Element = Element>(sel: string) => ArrayLike<T> } | null } | null;
+		preventDefault: () => void;
+	},
+): boolean {
+	if (!e.currentTarget || e.target !== e.currentTarget) return false;
+	const list = terminals();
+	const curIdx = list.findIndex((t) => t.id === item.id);
+	const nextIdx = nextTerminalListboxIndex(curIdx, e.key, list.length);
+	if (nextIdx !== null) {
+		e.preventDefault();
+		const nextTerm = list[nextIdx];
+		if (nextTerm) {
+			const parent = e.currentTarget?.parentElement;
+			const targetEl = parent?.querySelectorAll<HTMLElement>('[role="option"]')[nextIdx];
+			selectTerminalFromListbox(nextTerm.id, targetEl);
+		}
+		return true;
+	}
+	if (e.key === "Enter" || e.key === " ") {
+		e.preventDefault();
+		activateTerminalFromListbox(item.id);
+		return true;
+	}
+	if (e.key === "Delete") {
+		e.preventDefault();
+		void killTerminal(item.id);
+		return true;
+	}
+	return false;
+}
 
 /**
  * VS Code-style Terminal controls mounted directly in `.bottom-tabs` when Terminal is active:
@@ -422,7 +697,7 @@ export function TerminalHeaderActions() {
 			items.push("separator");
 			for (const folder of workspaceFolders()) {
 				items.push({
-					label: `New Terminal in ${folder.name}`,
+					label: folder.readOnly ? `New Terminal in ${folder.name} (Read-Only)` : `New Terminal in ${folder.name}`,
 					run: () => void createTerminal(undefined, folder.name, folder.path),
 				});
 			}
@@ -432,13 +707,16 @@ export function TerminalHeaderActions() {
 
 	const moreMenuItems = (): MenuItem[] => {
 		const id = activeTerminalId();
+		const info = activeInfo();
 		const rt = id ? runtimes.get(id) : undefined;
 		const hasSel = Boolean(rt?.term.hasSelection());
 		const hasTerm = Boolean(rt);
+		const isAlive = Boolean(info?.alive && rt);
+		const findKey = findShortcutLabel();
 		return [
 			{
 				label: "Find in Terminal…",
-				keys: onMac ? "Cmd+F" : "Ctrl+F",
+				...(findKey ? { keys: findKey } : {}),
 				disabled: !hasTerm,
 				why: "Open a terminal first",
 				run: openTerminalFind,
@@ -455,12 +733,10 @@ export function TerminalHeaderActions() {
 			},
 			{
 				label: "Paste",
-				keys: onMac ? "Cmd+V" : "Ctrl+Shift+V",
-				disabled: !hasTerm,
-				why: "Open a terminal first",
-				run: () => {
-					if (rt) void pasteIntoTerminal(rt);
-				},
+				keys: onMac ? "Cmd+V" : "Ctrl+V",
+				disabled: !isAlive,
+				why: hasTerm ? "Terminal has exited" : "Open a terminal first",
+				run: () => void pasteActiveTerminal(),
 			},
 			{
 				label: "Select All",
@@ -488,7 +764,7 @@ export function TerminalHeaderActions() {
 			{
 				label: "Show Terminal Tabs",
 				checked: showTabsRail(),
-				run: () => setTabsRailOverride(!showTabsRail()),
+				run: toggleTerminalTabsRail,
 			},
 		];
 	};
@@ -500,7 +776,7 @@ export function TerminalHeaderActions() {
 					type="button"
 					class="bottom-action term-new-btn"
 					data-terminal-new="true"
-					title="New Terminal (Ctrl+Shift+`)"
+					title={newTerminalShortcutLabel() ? `New Terminal (${newTerminalShortcutLabel()})` : "New Terminal"}
 					aria-label="New Terminal"
 					onClick={() => void createTerminal()}
 				>
@@ -552,8 +828,27 @@ export function TerminalHeaderActions() {
 	);
 }
 
-export function Terminal() {
-	const [stageEl, setStageEl] = createSignal<HTMLDivElement | null>(null);
+/** Mounts the terminal runtime for `id` into `el`, opening xterm once and draining any pre-open buffered output. */
+export function mountTerminalIntoStage(el: HTMLDivElement, id: string | null): boolean {
+	el.replaceChildren();
+	if (!id) return false;
+	const rt = runtimes.get(id);
+	if (!rt) return false;
+	el.appendChild(rt.hostEl);
+	if (!rt.opened) {
+		rt.term.open(rt.hostEl);
+		rt.opened = true;
+		if (rt.pendingOutput.length) {
+			for (const chunk of rt.pendingOutput) rt.term.write(chunk);
+			rt.pendingOutput.length = 0;
+		}
+	}
+	syncAllTerminalThemes();
+	return true;
+}
+
+export function Terminal(props?: { initialStageEl?: HTMLDivElement | null }) {
+	const [stageEl, setStageEl] = createSignal<HTMLDivElement | null>(props?.initialStageEl ?? null);
 	let fitRaf = 0;
 
 	const scheduleFit = () => {
@@ -566,22 +861,41 @@ export function Terminal() {
 		});
 	};
 
-	// Reset client runtimes cleanly whenever the open workspace identity changes (keeps live shells across Primary switches in a saved workspace).
+	// Fallback workspace-key guard when state.workspace is replaced directly:
+	// keeps live shells across saved AND unsaved multi-root Primary switches (overlapping roots),
+	// while resetting cleanly on unrelated workspace switches or close (B2, ADR 0056).
 	createEffect(
-		() => workspaceKey(state.workspace) || null,
-		(key) => {
-			if (trackedWorkspaceRoot !== null && key !== trackedWorkspaceRoot) {
+		() => {
+			const key = workspaceKey(state.workspace) || null;
+			const roots = workspaceFolders(state.workspace).map((f) => canonical(f.path));
+			return [key, roots] as const;
+		},
+		([key, roots]) => {
+			const overlaps =
+				trackedWorkspaceRoots.size > 0 &&
+				roots.some((r) => trackedWorkspaceRoots.has(r));
+			if (trackedWorkspaceKey !== null && key !== trackedWorkspaceKey && !overlaps) {
 				resetAllTerminalViews();
 			}
-			trackedWorkspaceRoot = key;
+			trackedWorkspaceKey = key;
+			trackedWorkspaceRoots = new Set(roots);
 		},
 	);
 
-	// Synchronize live 27-theme palette, font size, and uiScale into all active xterm instances.
+	// Synchronize live 27-theme palette, material, custom themes, codeFont, fontSize, and uiScale into all active xterm instances (B7).
 	createEffect(
-		() => [state.settings.theme, state.settings.fontSize, state.settings.uiScale] as const,
+		() =>
+			[
+				themeVersion(),
+				state.settings.theme,
+				state.settings.themeMaterial,
+				state.settings.codeFont,
+				state.settings.fontSize,
+				state.settings.uiScale,
+			] as const,
 		() => {
-			requestAnimationFrame(syncAllTerminalThemes);
+			const raf = requestAnimationFrame(syncAllTerminalThemes);
+			return () => cancelAnimationFrame(raf);
 		},
 	);
 
@@ -592,7 +906,7 @@ export function Terminal() {
 			if (!el || typeof ResizeObserver === "undefined") return;
 			const observer = new ResizeObserver(scheduleFit);
 			observer.observe(el);
-			onCleanup(() => observer.disconnect());
+			return () => observer.disconnect();
 		},
 	);
 
@@ -600,23 +914,20 @@ export function Terminal() {
 	createEffect(
 		() => [stageEl(), activeTerminalId()] as const,
 		([el, id]) => {
+			const keepTabsFocus = preserveTabsFocus;
+			preserveTabsFocus = false;
 			if (!el) return;
-			el.replaceChildren();
-			if (!id) return;
-			const rt = runtimes.get(id);
-			if (!rt) return;
-			el.appendChild(rt.hostEl);
-			if (!rt.opened) {
-				rt.term.open(rt.hostEl);
-				rt.opened = true;
-				if (rt.pendingOutput.length) {
-					for (const chunk of rt.pendingOutput) rt.term.write(chunk);
-					rt.pendingOutput.length = 0;
-				}
-			}
-			syncAllTerminalThemes();
+			if (!mountTerminalIntoStage(el, id)) return;
+			const rt = id ? runtimes.get(id) : undefined;
 			scheduleFit();
-			queueMicrotask(() => rt.term.focus());
+			// Do not steal keyboard focus when navigating `.term-tabs` with Arrow/Home/End (D2, ADR 0010).
+			if (rt && !keepTabsFocus) {
+				queueMicrotask(() => {
+					const activeEl = typeof document !== "undefined" ? (document.activeElement as Element | null) : null;
+					if (activeEl?.closest?.(".term-tabs")) return;
+					rt.term.focus();
+				});
+			}
 		},
 	);
 
@@ -630,8 +941,9 @@ export function Terminal() {
 			const onScheme = () => requestAnimationFrame(syncAllTerminalThemes);
 			mq?.addEventListener?.("change", onScheme);
 
-			// Auto-spawn the first terminal on open, matching VS Code.
-			if (terminals().length === 0 && !autoCreating && state.workspace) {
+			// Auto-spawn the first terminal on open unless a spawn is already in flight (`terminal-new`, B6).
+			const initial = untrack(() => ({ empty: terminals().length === 0, hasWorkspace: Boolean(state.workspace) }));
+			if (initial.empty && !autoCreating && pendingCreateCount === 0 && initial.hasWorkspace) {
 				autoCreating = true;
 				void createTerminal().finally(() => {
 					autoCreating = false;
@@ -640,27 +952,30 @@ export function Terminal() {
 				scheduleFit();
 			}
 
-			onCleanup(() => {
+			return () => {
 				if (fitRaf) cancelAnimationFrame(fitRaf);
 				mq?.removeEventListener?.("change", onScheme);
 				setStageEl(null);
-			});
+			};
 		},
 	);
 
 	const openStageContextMenu = async (e: MouseEvent) => {
 		e.preventDefault();
 		const id = activeTerminalId();
+		const info = terminals().find((t) => t.id === id) ?? null;
 		const rt = id ? runtimes.get(id) : undefined;
 		const hasSel = Boolean(rt?.term.hasSelection());
+		const isAlive = Boolean(info?.alive && rt);
+		const findKey = findShortcutLabel();
 		const choice = await chooseFromMenu(
 			"Terminal actions",
 			[
 				{ label: "Copy", value: "copy", keys: onMac ? "Cmd+C" : "Ctrl+Shift+C", disabled: !hasSel },
-				{ label: "Paste", value: "paste", keys: onMac ? "Cmd+V" : "Ctrl+Shift+V", disabled: !rt },
+				{ label: "Paste", value: "paste", keys: onMac ? "Cmd+V" : "Ctrl+V", disabled: !isAlive },
 				{ label: "Select All", value: "select-all", disabled: !rt },
 				"separator",
-				{ label: "Find…", value: "find", keys: onMac ? "Cmd+F" : "Ctrl+F", disabled: !rt },
+				{ label: "Find…", value: "find", ...(findKey ? { keys: findKey } : {}), disabled: !rt },
 				{ label: "Clear", value: "clear", disabled: !rt },
 				"separator",
 				{ label: "New Terminal", value: "new" },
@@ -671,7 +986,7 @@ export function Terminal() {
 		);
 		if (!choice) return;
 		if (choice === "copy" && rt) void copySelection(rt);
-		else if (choice === "paste" && rt) void pasteIntoTerminal(rt);
+		else if (choice === "paste") void pasteActiveTerminal();
 		else if (choice === "select-all" && rt) rt.term.selectAll();
 		else if (choice === "find") openTerminalFind();
 		else if (choice === "clear") clearActiveTerminal();
@@ -701,7 +1016,18 @@ export function Terminal() {
 	return (
 		<div class="term-panel" data-panel="terminal">
 			<Show when={findOpen()}>
-				<div class="term-find-bar" role="search" aria-label="Find in terminal">
+				<div
+					class="term-find-bar"
+					role="search"
+					aria-label="Find in terminal"
+					onKeyDown={(e) => {
+						if (e.key === "Escape") {
+							e.preventDefault();
+							e.stopPropagation();
+							closeTerminalFind();
+						}
+					}}
+				>
 					<input
 						ref={findInputEl}
 						type="search"
@@ -711,18 +1037,13 @@ export function Terminal() {
 						spellcheck="false"
 						value={findQuery()}
 						onInput={(e) => {
-							setFindQuery(e.currentTarget.value);
-							setFindNotFound(false);
-							if (e.currentTarget.value) runTerminalFind("next");
+							updateTerminalFindQuery(e.currentTarget.value);
 						}}
 						onKeyDown={(e) => {
 							if (e.key === "Enter") {
 								e.preventDefault();
+								e.stopPropagation();
 								runTerminalFind(e.shiftKey ? "prev" : "next");
-							} else if (e.key === "Escape") {
-								e.preventDefault();
-								setFindOpen(false);
-								focusActiveTerminal();
 							}
 						}}
 					/>
@@ -732,10 +1053,7 @@ export function Terminal() {
 						title="Match Case"
 						aria-label="Match Case"
 						aria-pressed={findCaseSensitive() ? "true" : "false"}
-						onClick={() => {
-							setFindCaseSensitive((v) => !v);
-							runTerminalFind("next");
-						}}
+						onClick={toggleTerminalFindCaseSensitive}
 					>
 						<Icon name="case-sensitive" />
 					</button>
@@ -745,10 +1063,7 @@ export function Terminal() {
 						title="Use Regular Expression"
 						aria-label="Use Regular Expression"
 						aria-pressed={findRegex() ? "true" : "false"}
-						onClick={() => {
-							setFindRegex((v) => !v);
-							runTerminalFind("next");
-						}}
+						onClick={toggleTerminalFindRegex}
 					>
 						<Icon name="regex" />
 					</button>
@@ -775,10 +1090,7 @@ export function Terminal() {
 						class="term-find-btn"
 						title="Close Find (Escape)"
 						aria-label="Close Find"
-						onClick={() => {
-							setFindOpen(false);
-							focusActiveTerminal();
-						}}
+						onClick={closeTerminalFind}
 					>
 						<Icon name="close" />
 					</button>
@@ -789,7 +1101,9 @@ export function Terminal() {
 				<div
 					class="term-stage-wrap"
 					onContextMenu={(e) => void openStageContextMenu(e)}
-					onMouseDown={() => focusActiveTerminal()}
+					onMouseDown={(e) => {
+						if (e.button === 0) focusActiveTerminal();
+					}}
 				>
 					<Show
 						when={terminals().length > 0}
@@ -806,34 +1120,26 @@ export function Terminal() {
 					</Show>
 				</div>
 
-				<Show when={showTabsRail() && terminals().length > 0}>
+				<Show when={showTerminalTabsRail()}>
 					<aside class="term-tabs" role="listbox" aria-label="Open terminals">
 						<For each={terminals()} keyed={(t) => t.id}>
 							{(item) => {
 								const isSelected = () => item().id === activeTerminalId();
+								const isReadOnly = () => isPathReadOnly(item().cwd);
 								return (
 									<div
 										role="option"
-										tabindex={0}
+										tabindex={isSelected() ? 0 : -1}
 										aria-selected={isSelected() ? "true" : "false"}
 										class={`term-tab-row${isSelected() ? " selected" : ""}${item().alive ? "" : " exited"}`}
-										title={`${item().title} — ${item().cwd}`}
-										onClick={() => {
-											setActiveTerminalId(item().id);
-											queueMicrotask(() => focusActiveTerminal());
+										title={`${item().title} — ${item().cwd}${isReadOnly() ? " (Read-Only)" : ""}`}
+										onClick={() => activateTerminalFromListbox(item().id)}
+										onDblClick={(e) => {
+											if ((e.target as Element | null)?.closest?.("button")) return;
+											void renameTerminal(item().id);
 										}}
-										onDblClick={() => void renameTerminal(item().id)}
 										onContextMenu={(e) => void openTabContextMenu(item(), e)}
-										onKeyDown={(e) => {
-											if (e.key === "Enter" || e.key === " ") {
-												e.preventDefault();
-												setActiveTerminalId(item().id);
-												queueMicrotask(() => focusActiveTerminal());
-											} else if (e.key === "Delete") {
-												e.preventDefault();
-												void killTerminal(item().id);
-											}
-										}}
+										onKeyDown={(e) => handleTerminalTabRowKeyDown(item(), e)}
 									>
 										<Icon name="terminal" class="term-tab-icon" />
 										<span class="term-tab-name">{item().title}</span>

@@ -45,18 +45,76 @@ async function run(cmd: string[], timeoutMs: number): Promise<string | null> {
 	}
 }
 
+/** Short TTL for Linux freedesktop portal dark-theme queries (Q6). */
+export const SYSTEM_DARK_CACHE_TTL_MS = 10_000;
+
+let cachedSystemDark: { value: boolean | undefined; expiresAt: number } | null = null;
+let systemDarkInFlight: Promise<boolean | undefined> | null = null;
+
+/** Clears cached `systemPrefersDark()` state (used by deterministic tests). */
+export function resetSystemDarkCache(): void {
+	cachedSystemDark = null;
+	systemDarkInFlight = null;
+}
+
+export type SystemPrefersDarkOptions = {
+	platform?: NodeJS.Platform;
+	ttlMs?: number;
+	now?: () => number;
+	bypassCache?: boolean;
+	query?: () => Promise<boolean | undefined>;
+};
+
 /**
  * Whether the system prefers a dark appearance: true or false when it says,
  * undefined when it has no preference, cannot be asked, or is not Linux (where
- * the web view's own answer is the system's).
+ * the web view's own answer is the system's). Deduplicates in-flight queries
+ * and caches results for a short TTL (`SYSTEM_DARK_CACHE_TTL_MS`) so rapid
+ * `loadInfo()` calls do not pile up `gdbus` spawns.
  */
-export async function systemPrefersDark(): Promise<boolean | undefined> {
-	if (process.platform !== "linux") return undefined;
-	const out = await run(
-		["gdbus", "call", "--session", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme"],
-		1500,
-	);
-	return out === null ? undefined : portalScheme(out);
+export async function systemPrefersDark(options: SystemPrefersDarkOptions = {}): Promise<boolean | undefined> {
+	const platform = options.platform ?? process.platform;
+	if (platform !== "linux") return undefined;
+	const now = options.now ?? Date.now;
+	const ttlMs = options.ttlMs ?? SYSTEM_DARK_CACHE_TTL_MS;
+	if (!options.bypassCache) {
+		if (cachedSystemDark && now() < cachedSystemDark.expiresAt) return cachedSystemDark.value;
+		if (systemDarkInFlight) return systemDarkInFlight;
+	}
+	const runQuery =
+		options.query ??
+		(async () => {
+			const out = await run(
+				[
+					"gdbus",
+					"call",
+					"--session",
+					"--dest",
+					"org.freedesktop.portal.Desktop",
+					"--object-path",
+					"/org/freedesktop/portal/desktop",
+					"--method",
+					"org.freedesktop.portal.Settings.Read",
+					"org.freedesktop.appearance",
+					"color-scheme",
+				],
+				1500,
+			);
+			return out === null ? undefined : portalScheme(out);
+		});
+	const pending = runQuery()
+		.then((value) => {
+			if (!options.bypassCache && ttlMs > 0) {
+				cachedSystemDark = { value, expiresAt: now() + ttlMs };
+			}
+			return value;
+		})
+		.catch(() => undefined)
+		.finally(() => {
+			if (systemDarkInFlight === pending) systemDarkInFlight = null;
+		});
+	if (!options.bypassCache) systemDarkInFlight = pending;
+	return pending;
 }
 
 /** The portal's answer read: 1 is "prefer dark", 2 is "prefer light", 0 is no preference. */
@@ -91,10 +149,10 @@ export async function openInSystemApp(filePath: string): Promise<void> {
  * (`windowsVerbatimArguments`): quoted for it a second time, the quotes would arrive with backslashes before them.
  */
 export function explorerSelectArgument(filePath: string): string {
-	// A quote cannot be in a Windows name, and Explorer does not take a forward slash for a backslash here.
-	const path = filePath.replace(/"/g, "").replace(/\//g, "\\");
-	// A drive's root keeps its backslash (`C:` alone is another place) and has nothing in it that needs quotes.
-	if (/^[A-Za-z]:\\?$/.test(path)) return `/select,${path}`;
+	// Strip quotes and control chars (illegal in Windows filenames) and normalize slashes for Explorer.
+	const path = filePath.replace(/["\r\n\0]/g, "").replace(/\//g, "\\");
+	// A drive's root always keeps its trailing backslash (`C:` alone means CWD on C:) and needs no quotes.
+	if (/^[A-Za-z]:\\?$/.test(path)) return `/select,${path.slice(0, 2)}\\`;
 	// A backslash before the closing quote can be read as part of the quote; a folder is the same without it.
 	return `/select,"${path.replace(/\\+$/, "")}"`;
 }

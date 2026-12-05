@@ -53,9 +53,15 @@ async function editorKeysCheck(editor: monaco.editor.IStandaloneCodeEditor): Pro
 	};
 	const before = key();
 	const saved = { ...(state.settings.editorKeys ?? {}) };
-	const moved = await after(rebind(base, {}, join, "ctrl+alt+j"), () => key() !== before);
-	const cleared = await after(unbind(base, {}, join), () => key() === "");
-	const back = await after(saved, () => key() === before);
+	let moved = "";
+	let cleared = "";
+	let back = "";
+	try {
+		moved = await after(rebind(base, {}, join, "ctrl+alt+j"), () => key() !== before);
+		cleared = await after(unbind(base, {}, join), () => key() === "");
+	} finally {
+		back = await after(saved, () => key() === before);
+	}
 	return { read: true, keys: Object.keys(base).length, joinLines: keysOf(join, base), blockComment: keysOf("editor.action.blockComment", base), before, moved, cleared, back };
 }
 
@@ -161,7 +167,8 @@ export async function selftest() {
 			await timed("open", () => openFile(file));
 			const doc = await until(() => activeDoc());
 			const editor = await until(() => activeEditor()?.getModel() && activeEditor());
-			editor!.revealLineInCenter(doc!.model.getLineCount());
+			if (!doc || !editor) throw new Error("editor did not open for SSL selftest file");
+			editor.revealLineInCenter(doc.model.getLineCount());
 			await wait(800);
 			report.tokenClasses = new Set([...document.querySelectorAll(".view-lines span span[class*='mtk']")].map((e) => e.className)).size;
 			report.symbols = (await timed("documentSymbols", () => session.documentSymbols(doc!.model))).length;
@@ -265,20 +272,25 @@ export async function selftest() {
 	} catch (e: any) {
 		errors.push(String(e?.stack ?? e));
 	}
-	const docs = await import("./selftestDocs");
+	let docs: typeof import("./selftestDocs") | null = null;
 	try {
+		docs = await import("./selftestDocs");
 		report.docs = await docs.selftestDocs();
 	} catch (e: any) {
 		errors.push(String(e?.stack ?? e));
 	}
-	const plan = state.info?.selftestCycle ? (await backend.files()).find(isPlanPath) : undefined;
-	if (plan) report.cycle = await import("./selftestCycle").then((m) => m.selftestCycle(plan));
-	// Setting a project up writes files, so only on the cycle run’s copy of the workspace.
-	if (state.info?.selftestCycle) report.docsSetup = await docs.selftestDocsSetup();
-	// The working documents are written too, so on the same copy, once it is a project.
-	if (state.info?.selftestCycle && !(report.docsSetup as any)?.failed) report.work = await docs.selftestWork();
-	// Writing a document, once the working documents are there: the ticket it links to is one of them.
-	if (state.info?.selftestCycle && report.work && !(report.work as any).failed) report.writing = await docs.selftestWriting();
+	try {
+		const plan = state.info?.selftestCycle ? (await backend.files()).find(isPlanPath) : undefined;
+		if (plan) report.cycle = await import("./selftestCycle").then((m) => m.selftestCycle(plan));
+		// Setting a project up writes files, so only on the cycle run’s copy of the workspace.
+		if (state.info?.selftestCycle && docs) report.docsSetup = await docs.selftestDocsSetup();
+		// The working documents are written too, so on the same copy, once it is a project.
+		if (state.info?.selftestCycle && docs && !(report.docsSetup as any)?.failed) report.work = await docs.selftestWork();
+		// Writing a document, once the working documents are there: the ticket it links to is one of them.
+		if (state.info?.selftestCycle && docs && report.work && !(report.work as any).failed) report.writing = await docs.selftestWriting();
+	} catch (e: any) {
+		errors.push(String(e?.stack ?? e));
+	}
 	report.timingsMs = timings;
 	// Monaco cancels work when a diff or an editor closes before it finishes, as an accepted review does.
 	report.errors = errors.filter((e) => !/^(Canceled|no diff result available)/.test(e));

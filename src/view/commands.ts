@@ -208,6 +208,7 @@ const toggleTerminal = () => {
 	if (!cur.workspace) return notify("Open a folder first.");
 	if (cur.settings.layout.bottom && cur.bottomView === "terminal") {
 		setState((s) => { s.settings.layout.bottom = false; });
+		queueMicrotask(() => focusEditor());
 		return;
 	}
 	showBottom("terminal");
@@ -658,8 +659,12 @@ export const commands: Command[] = [
 	{ id: "terminal", label: "View: Toggle Terminal", detail: "Open or hide the integrated shell terminal in the bottom panel", run: toggleTerminal },
 	{ id: "terminal-new", label: "Terminal: Create New Terminal", detail: "Spawn a new interactive shell session in the workspace folder", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
-		showBottom("terminal");
-		void import("./panels/Terminal").then((t) => void t.createTerminal());
+		void import("./panels/Terminal").then((t) => {
+			// Start spawn before mounting `<Terminal />` so mount auto-spawn sees the pending creation and never double-spawns (B6).
+			const pending = t.createTerminal();
+			showBottom("terminal");
+			void pending;
+		});
 	} },
 	{ id: "terminal-clear", label: "Terminal: Clear", detail: "Clear the active terminal screen and scrollback", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");

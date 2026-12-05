@@ -10,15 +10,16 @@ import { createStore, snapshot } from "solid-js";
 import { localDay } from "../../shared/dates";
 import { scanFencedBlocks, stripFencedBlocks } from "../../shared/markdownFences";
 import { backend } from "../backend";
-import { openReview, type Check, type Review } from "../editor/Review";
+import { closeReview, currentReviewSync, openReview, type Check, type Review } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { codeOnly } from "../editor/textmate";
 import { session } from "../lsp/session";
-import { applyText, canonical, documents, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, keepTab, log, notify, save, state } from "../state";
+import { applyText, canonical, documents, folderForPath, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, keepTab, log, notify, relativeInWorkspace, save, state } from "../state";
 import { isAllowedContextPath } from "../plan/assist";
 import { agent, ask, interrupt, safely } from "./store";
 import type { StepState } from "./logic";
 import { baseName, isInside, joinPath, relativeTo } from "../../shared/paths";
+import type { Workspace } from "../../shared/protocol";
 import { ticketForFile } from "../../shared/workContext";
 import { docs } from "../project";
 import { workPrompt } from "../projectDocs";
@@ -46,12 +47,24 @@ const proposals = new Map<number, Review>();
 /** Counts the tidy runs: a step that finishes after "Restart" must not mark the new run's steps. */
 let generation = 0;
 
-const rel = (path: string, root: string | undefined = state.workspace?.root) => relativeTo(root, path);
+const rel = (path: string, root: string | undefined = state.workspace?.root, ws?: Workspace | null) => {
+	const activeWs = ws !== undefined ? ws : root === state.workspace?.root ? state.workspace : null;
+	if (activeWs && ((activeWs.folders?.length ?? 0) > 1 || (root && !isInside(root, path))) && isInsideWorkspace(path, activeWs)) {
+		return relativeInWorkspace(path, activeWs).replace(/\\/g, "/");
+	}
+	return relativeTo(root, path);
+};
 const base = (path: string) => baseName(path).replace(/\.[^.]+$/, "");
 
-/** Disambiguates tidy note paths by the script's relative path under `design/` so `src/A/Util.ssl` and `src/B/Util.ssl` never collide. */
-export const notePath = (path: string, root: string | undefined = state.workspace?.root): string => {
-	const relPath = root && isInside(root, path) ? relativeTo(root, path).replace(/\\/g, "/") : baseName(path);
+/** Disambiguates tidy note paths by the script's relative path under Primary `design/` (folder-prefixed in multi-root; B4). */
+export const notePath = (path: string, root: string | undefined = state.workspace?.root, ws?: Workspace | null): string => {
+	const activeWs = ws !== undefined ? ws : root === state.workspace?.root ? state.workspace : null;
+	const useWsRel = Boolean(activeWs && ((activeWs.folders?.length ?? 0) > 1 || (root && !isInside(root, path))) && isInsideWorkspace(path, activeWs));
+	const relPath = useWsRel
+		? relativeInWorkspace(path, activeWs).replace(/\\/g, "/")
+		: root && isInside(root, path)
+			? relativeTo(root, path).replace(/\\/g, "/")
+			: baseName(path);
 	const parts = relPath.split("/").filter((p) => p && p !== "." && p !== "..");
 	if (!parts.length) parts.push(baseName(path));
 	parts[parts.length - 1] = `${parts[parts.length - 1]!.replace(/\.[^.]+$/, "")}.tidy.md`;
@@ -79,9 +92,11 @@ export function startTidy() {
 	});
 }
 
-/** Clears tidy state and pending step proposals (e.g. when switching workspaces or dismissing the checklist). */
+/** Clears tidy state, closes any Tidy-owned open review, and clears pending step proposals (e.g. workspace switch or dismiss). */
 export function resetTidy() {
 	const wasRunning = snapshot(tidy).steps.includes("running");
+	const activeRev = currentReviewSync();
+	const ownedByTidy = Boolean(activeRev && [...proposals.values()].some((p) => p === activeRev));
 	generation++;
 	proposals.clear();
 	setTidy((s) => {
@@ -89,7 +104,17 @@ export function resetTidy() {
 		s.steps = STEPS.map(() => "pending");
 		s.problems = STEPS.map(() => "");
 	});
+	if (ownedByTidy) closeReview();
 	if (wasRunning) void interrupt();
+}
+
+/** Resets Tidy cleanly whenever a live Primary switch or folder removal invalidates the active tidy target. */
+export function reconcileTidyWorkspace(nextWs: Workspace | null, primaryChanged: boolean) {
+	const curPath = snapshot(tidy).path;
+	if (!curPath) return;
+	if (!nextWs || primaryChanged || !isInsideWorkspace(curPath, nextWs)) {
+		resetTidy();
+	}
 }
 
 /** The proposal a step has under review, if any: the panel compares it with the review that is open. */
@@ -104,15 +129,18 @@ export async function showReview(index: number) {
 /** Shows a proposal. If the user keeps another review open instead, it waits behind the step's "Show review". */
 async function present(index: number, proposal: Review) {
 	const shown = await openReview(proposal);
-	if (proposals.get(index) !== proposal) return;
+	if (proposals.get(index) !== proposal) {
+		if (shown && currentReviewSync() === proposal) closeReview();
+		return;
+	}
 	setTidy((s) => {
 		s.problems[index] = shown ? "" : "Its proposal is waiting: press Show review when the other review is closed.";
 	});
 	if (!shown) notify(`${STEPS[index]!.title}: the proposal is kept. Press Show review in the Agent panel to see it.`);
 }
 
-async function readNote(path: string, root: string | undefined = state.workspace?.root): Promise<string | null> {
-	const target = notePath(path, root);
+async function readNote(path: string, root: string | undefined = state.workspace?.root, ws?: Workspace | null): Promise<string | null> {
+	const target = notePath(path, root, ws);
 	const open = documents.get(canonical(target));
 	if (open) return open.model.getValue();
 	try {
@@ -202,13 +230,16 @@ export function callersSaid(lines: readonly string[], name: string, timedOut: bo
 	return timedOut ? `${lines.join("\n")}\n${cutShort}` : lines.join("\n");
 }
 
-/** Call sites in other files, from the language server's references, plus a text search for the script's name. */
-async function callers(path: string, model: monaco.editor.ITextModel, root: string): Promise<string> {
+/** Call sites in other files across all open workspace roots, from the language server's references, plus a text search for the script's name. */
+async function callers(path: string, model: monaco.editor.ITextModel, root: string, ws?: Workspace | null): Promise<string> {
 	const selfKey = canonical(path);
 	const isAllowedCaller = (filePath: string) => {
-		if (!root || !isInside(root, filePath)) return false;
+		if (!root) return false;
 		if (canonical(filePath) === selfKey) return false;
-		return isAllowedContextPath(relativeTo(root, filePath));
+		if (isInside(root, filePath)) return isAllowedContextPath(relativeTo(root, filePath));
+		const owner = ws ? folderForPath(filePath, ws) : null;
+		if (!owner) return false;
+		return isAllowedContextPath(relativeTo(owner.path, filePath));
 	};
 	const lines: string[] = [];
 	const procedures: monaco.languages.DocumentSymbol[] = [];
@@ -241,31 +272,31 @@ async function callers(path: string, model: monaco.editor.ITextModel, root: stri
 			const file = monaco.Uri.parse(r.uri).fsPath;
 			if (!isAllowedCaller(file)) continue;
 			const snippet = await readCallerLine(file, r.range.start.line);
-			lines.push(`${p.name} ← ${rel(file, root)}:${r.range.start.line + 1}: ${snippet}`);
+			lines.push(`${p.name} ← ${rel(file, root, ws)}:${r.range.start.line + 1}: ${snippet}`);
 		}
 	}
 	// Asked for with whether the scan read every file (`callersSaid`). A search that fails or gives no answer is, as
 	// before, one that found nothing.
 	const scan = await backend.searchScan(base(path), { caseSensitive: false }).catch(() => null);
 	for (const hit of (scan?.hits ?? []).filter((h) => isAllowedCaller(h.path)).slice(0, 60))
-		lines.push(`text "${base(path)}" ← ${rel(hit.path, root)}:${hit.line}: ${hit.text.trim()}`);
+		lines.push(`text "${base(path)}" ← ${rel(hit.path, root, ws)}:${hit.line}: ${hit.text.trim()}`);
 	return callersSaid(lines, base(path), Boolean(scan?.timedOut));
 }
 
-function prompt(step: (typeof STEPS)[number], index: number, path: string, root: string, text: string, note: string | null, found?: string, workContext?: string) {
+function prompt(step: (typeof STEPS)[number], index: number, path: string, root: string, text: string, note: string | null, found?: string, workContext?: string, ws?: Workspace | null) {
 	const reply =
 		step.kind === "note"
 			? "Reply with the complete context note in one ```markdown block, and nothing else."
 			: step.kind === "code"
 				? "Reply with the whole file after this step's changes in one ```ssl block (or the single word UNCHANGED when nothing should change), then this step's change-log entry for the context note in one ```markdown block."
 				: "Reply with the verification report in one ```markdown block.";
-	const noteRel = rel(notePath(path, root), root).replace(/\\/g, "/");
+	const noteRel = relativeTo(root, notePath(path, root, ws)).replace(/\\/g, "/");
 	return [
 		`Run step ${index + 1} of 6 of the SSL cleanup sequence (skill ${step.skill}) on the file below.`,
 		"You are inside SSL Studio. In this session you cannot read, search or write files: everything the step needs is below, and SSL Studio will save what you return after the user reviews it. Work only from this message.",
 		reply,
 		"",
-		`FILE ${rel(path, root)} (${text.split("\n").length} lines, complete):`,
+		`FILE ${rel(path, root, ws)} (${text.split("\n").length} lines, complete):`,
 		"```ssl",
 		text,
 		"```",
@@ -352,9 +383,10 @@ async function appendToNote(
 	entry: string,
 	root: string | undefined = state.workspace?.root,
 	stillActive?: () => boolean,
+	ws?: Workspace | null,
 ): Promise<boolean> {
-	const target = notePath(path, root);
-	const note = (await readNote(path, root)) ?? `# Tidy notes: ${rel(path, root)}\n`;
+	const target = notePath(path, root, ws);
+	const note = (await readNote(path, root, ws)) ?? `# Tidy notes: ${rel(path, root, ws)}\n`;
 	if (stillActive && !stillActive()) return false;
 	await writeNoteFile(target, noteWithEntry(note, heading, entry), false, undefined, stillActive);
 	return !stillActive || stillActive();
@@ -375,10 +407,11 @@ export async function runStep(index: number) {
 	}
 	const pinnedRootCanon = canonical(pinnedRoot);
 	const startVersion = doc.model.getAlternativeVersionId();
-	const targetNote = notePath(path, pinnedRoot);
+	const targetNote = notePath(path, pinnedRoot, pinnedWs);
 	const stillSameWorkspace = () => {
-		const root = snapshot(state).workspace?.root;
-		return Boolean(root && canonical(root) === pinnedRootCanon);
+		const wsNow = snapshot(state).workspace;
+		const root = wsNow?.root;
+		return Boolean(root && canonical(root) === pinnedRootCanon && isInsideWorkspace(path, wsNow));
 	};
 	const step = STEPS[index]!;
 	const mine = generation;
@@ -418,13 +451,16 @@ export async function runStep(index: number) {
 				if (mine !== generation || !stillSameWorkspace()) {
 					throw new Error("The workspace or tidy session changed while this tidy step was running.");
 				}
-				const now = (await readNote(path, pinnedRoot)) ?? "";
+				if (isPrimaryReadOnly(snapshot(state).workspace)) {
+					throw new Error("Cannot save tidy context note while the Primary workspace folder is read-only.");
+				}
+				const now = (await readNote(path, pinnedRoot, pinnedWs)) ?? "";
 				if (mine !== generation || !stillSameWorkspace()) {
 					throw new Error("The workspace or tidy session changed while this tidy step was running.");
 				}
 				if (appliedText === null && sameNote(now, final)) return mark("unchanged");
 				if (!sameNote(now, from) && !(appliedText !== null && sameNote(now, appliedText))) {
-					throw new Error(`${rel(targetNote, pinnedRoot)} was changed after this tidy step read it. Reject and run the step again so that change is not written over.`);
+					throw new Error(`${relativeTo(pinnedRoot, targetNote)} was changed after this tidy step read it. Reject and run the step again so that change is not written over.`);
 				}
 				const shouldSave = appliedText === null ? !state.dirty[canonical(targetNote)] : retryNeedsSave;
 				await writeNoteFile(
@@ -440,7 +476,14 @@ export async function runStep(index: number) {
 				if (mine !== generation || !stillSameWorkspace()) return;
 				mark(states.accepted);
 			},
-			onReject: () => mark(states.rejected),
+			onReject: () => {
+				if (mine !== generation) return;
+				if (!stillSameWorkspace()) {
+					resetTidy();
+					return;
+				}
+				mark(states.rejected);
+			},
 		});
 	};
 	await safely(
@@ -448,23 +491,24 @@ export async function runStep(index: number) {
 		async () => {
 			const prevState = snapshot(tidy).steps[index] ?? "pending";
 			mark("running");
-			const note = await readNote(path, pinnedRoot);
+			const note = await readNote(path, pinnedRoot, pinnedWs);
 			if (mine !== generation || !stillSameWorkspace()) return;
 			if (index > 0 && !note && step.kind !== "note") {
 				mark(prevState);
 				return notify("Run the context step first: the later steps rely on its note.");
 			}
 			const text = doc.model.getValue();
-			const found = step.kind === "note" ? await callers(path, doc.model, pinnedRoot) : undefined;
+			const found = step.kind === "note" ? await callers(path, doc.model, pinnedRoot, pinnedWs) : undefined;
 			if (mine !== generation || !stillSameWorkspace()) return;
 			// Only attach governing ticket context on Step 0 (Context) using this script's actual linked ticket — never an unrelated active ticket!
-			const scriptTicket = index === 0 ? ticketForFile(docs(), path, pinnedRoot) : "";
+			const ownerRoot = folderForPath(path, pinnedWs)?.path ?? pinnedRoot;
+			const scriptTicket = index === 0 ? ticketForFile(docs(), path, ownerRoot) : "";
 			const work = scriptTicket ? await workPrompt(scriptTicket, { specs: false }).catch(() => null) : null;
 			if (mine !== generation || !stillSameWorkspace()) return;
-			const reply = await ask(prompt(step, index, path, pinnedRoot, text, note, found, work?.text), {
-				title: `Tidy ${step.title}: ${rel(path, pinnedRoot)}`,
+			const reply = await ask(prompt(step, index, path, pinnedRoot, text, note, found, work?.text, pinnedWs), {
+				title: `Tidy ${step.title}: ${rel(path, pinnedRoot, pinnedWs)}`,
 				skills: [step.skill],
-				show: `Tidy step ${index + 1}, ${step.title.toLowerCase()}: ${rel(path, pinnedRoot)}`,
+				show: `Tidy step ${index + 1}, ${step.title.toLowerCase()}: ${rel(path, pinnedRoot, pinnedWs)}`,
 				toolLimit: 4,
 				channel: "automation",
 			});
@@ -484,7 +528,7 @@ export async function runStep(index: number) {
 					log(`${step.title}: the note is as it was. There is nothing to review, and nothing was written.`, "agent", "info");
 					return;
 				}
-				return proposeNote(`Tidy ${index + 1}/6 ${step.title}`, current, proposed, `Accepting saves the right side as the context note, ${rel(targetNote, pinnedRoot)}.`, { accepted: "accepted", rejected: "rejected" });
+				return proposeNote(`Tidy ${index + 1}/6 ${step.title}`, current, proposed, `Accepting saves the right side as the context note, ${relativeTo(pinnedRoot, targetNote)}.`, { accepted: "accepted", rejected: "rejected" });
 			}
 
 			const code = pickPrimarySslBlock(fenced(reply.text, "ssl"), text);
@@ -495,12 +539,12 @@ export async function runStep(index: number) {
 					// The step's entry for the note is the agent's words as much as its code is. It was added to the note's
 					// file as it came, unseen, while the agent is told that what it returns is saved after a review: it is
 					// shown first, like everything else a step writes. The code is unchanged whatever becomes of the entry.
-					const current = note ?? `# Tidy notes: ${rel(path, pinnedRoot)}\n`;
+					const current = note ?? `# Tidy notes: ${rel(path, pinnedRoot, pinnedWs)}\n`;
 					return proposeNote(
 						`Tidy ${index + 1}/6 ${step.title}: note`,
 						note ?? "",
 						noteWithEntry(current, `Step ${index + 1}: ${step.title}`, markdown),
-						`${rel(path, pinnedRoot)} stays as it is. Accepting saves the right side as the context note, ${rel(targetNote, pinnedRoot)}.`,
+						`${rel(path, pinnedRoot, pinnedWs)} stays as it is. Accepting saves the right side as the context note, ${relativeTo(pinnedRoot, targetNote)}.`,
 						{ accepted: "unchanged", rejected: "unchanged" },
 					);
 				}
@@ -521,32 +565,49 @@ export async function runStep(index: number) {
 				note: markdown || undefined,
 				effect: "Accepting puts the right side into the editor as one edit you can undo. The file is not saved.",
 				onAccept: async (final) => {
-					if (!stillSameWorkspace()) throw new Error("The workspace changed while this tidy step was running.");
+					if (mine !== generation || !stillSameWorkspace()) {
+						throw new Error("The workspace or tidy session changed while this tidy step was running.");
+					}
+					const curWs = snapshot(state).workspace;
+					if (isPathReadOnly(path, curWs)) {
+						throw new Error(`Cannot apply tidy step because ${rel(path, pinnedRoot, pinnedWs)} is in a read-only workspace folder.`);
+					}
 					const currentDoc = documents.get(path);
-					if (!currentDoc) throw new Error(`${rel(path, pinnedRoot)} is no longer open. Open it again, then accept`);
+					if (!currentDoc) throw new Error(`${rel(path, pinnedRoot, pinnedWs)} is no longer open. Open it again, then accept`);
 					if (currentDoc.model.getAlternativeVersionId() !== startVersion) {
-						throw new Error(`${rel(path, pinnedRoot)} was edited after this tidy step started. Reject and run the step again so your edits are not overwritten.`);
+						throw new Error(`${rel(path, pinnedRoot, pinnedWs)} was edited after this tidy step started. Reject and run the step again so your edits are not overwritten.`);
 					}
 					// Apply the undoable code edit synchronously first so no await gap sits between the version check and applyText.
 					if (!applyText(path, final)) {
-						throw new Error(`${rel(path, pinnedRoot)} could not be updated because its editor was closed.`);
+						throw new Error(`${rel(path, pinnedRoot, pinnedWs)} could not be updated because its editor was closed.`);
 					}
 					let noteWarning = "";
 					const isActive = () => mine === generation && stillSameWorkspace();
 					if (markdown && !noteAppended && isActive()) {
-						try {
-							const wrote = await appendToNote(path, `Step ${index + 1}: ${step.title}`, markdown, pinnedRoot, isActive);
-							if (wrote) noteAppended = true;
-						} catch (e: any) {
-							if (!isActive()) return;
-							noteWarning = ` (Context note could not be updated: ${e?.message ?? e})`;
+						if (isPrimaryReadOnly(snapshot(state).workspace)) {
+							noteWarning = " (Context note skipped because Primary workspace folder is read-only.)";
+						} else {
+							try {
+								const wrote = await appendToNote(path, `Step ${index + 1}: ${step.title}`, markdown, pinnedRoot, isActive, pinnedWs);
+								if (wrote) noteAppended = true;
+							} catch (e: any) {
+								if (!isActive()) return;
+								noteWarning = ` (Context note could not be updated: ${e?.message ?? e})`;
+							}
 						}
 					}
 					if (!isActive()) return;
 					mark("accepted");
 					notify(`${step.title} applied. Review and save the file; undo reverts it.${noteWarning}`, noteWarning ? "error" : "info");
 				},
-				onReject: () => mark("rejected"),
+				onReject: () => {
+					if (mine !== generation) return;
+					if (!stillSameWorkspace()) {
+						resetTidy();
+						return;
+					}
+					mark("rejected");
+				},
 			});
 		},
 		(message) => mark("failed", message),

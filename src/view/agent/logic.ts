@@ -335,7 +335,12 @@ function diffHeaderMatchesTarget(header: { path: string; isAbsolute: boolean }, 
  * counts, applies `@@ -0,0` to a non-empty file, or fails to match context.
  * Preserves the original file's CRLF/LF line endings.
  */
-export function applySimpleUnifiedDiff(original: string, diffText: string, targetPath?: string): string | null {
+export function applySimpleUnifiedDiff(
+	original: string,
+	diffText: string,
+	targetPath?: string,
+	extraTargetPaths: readonly string[] = [],
+): string | null {
 	const eol = original.includes("\r\n") ? "\r\n" : "\n";
 	const hasTrailingNewline = original.endsWith("\n");
 	const normalizedOrig = original.replace(/\r\n/g, "\n");
@@ -475,14 +480,15 @@ export function applySimpleUnifiedDiff(original: string, diffText: string, targe
 
 	if (cur !== null || !hunks.length) return null;
 
+	const targets = [targetPath, ...extraTargetPaths].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
 	for (const hdr of [oldHeader, newHeader]) {
 		if (!hdr?.path) continue;
-		if (hdr.isAbsolute && !targetPath) return null;
-		if (targetPath && !diffHeaderMatchesTarget({ path: hdr.path, isAbsolute: hdr.isAbsolute }, targetPath)) {
+		if (hdr.isAbsolute && !targets.length) return null;
+		if (targets.length && !targets.some((t) => diffHeaderMatchesTarget({ path: hdr.path!, isAbsolute: hdr.isAbsolute }, t))) {
 			return null;
 		}
 	}
-	if (oldHeader?.path && newHeader?.path && !targetPath) {
+	if (oldHeader?.path && newHeader?.path && !targets.length) {
 		const samePair =
 			diffHeaderMatchesTarget({ path: oldHeader.path, isAbsolute: oldHeader.isAbsolute }, newHeader.path) ||
 			diffHeaderMatchesTarget({ path: newHeader.path, isAbsolute: newHeader.isAbsolute }, oldHeader.path);

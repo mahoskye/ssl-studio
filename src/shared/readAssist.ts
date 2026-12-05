@@ -14,12 +14,14 @@ export function resolveReadAssistActiveIndex(options: {
 	cursorIndex: number | null;
 	pointerIndex: number | null;
 }): number | null {
-	if (!options.enabled || options.unitCount <= 0) return null;
-	const clamp = (idx: number) => Math.max(0, Math.min(options.unitCount - 1, idx));
-	if (options.cursorIndex !== null && options.pointerIndex !== null) {
-		return clamp(Math.max(options.cursorIndex, options.pointerIndex));
-	}
-	if (options.cursorIndex !== null) return clamp(options.cursorIndex);
-	if (options.pointerIndex !== null) return clamp(options.pointerIndex);
+	if (!options.enabled || !Number.isFinite(options.unitCount)) return null;
+	const count = Math.floor(options.unitCount);
+	if (count <= 0) return null;
+	const clamp = (idx: number) => Math.max(0, Math.min(count - 1, Math.trunc(idx)));
+	const cur = options.cursorIndex !== null && Number.isFinite(options.cursorIndex) ? clamp(options.cursorIndex) : null;
+	const ptr = options.pointerIndex !== null && Number.isFinite(options.pointerIndex) ? clamp(options.pointerIndex) : null;
+	if (cur !== null && ptr !== null) return Math.max(cur, ptr);
+	if (cur !== null) return cur;
+	if (ptr !== null) return ptr;
 	return null;
 }

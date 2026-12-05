@@ -12,7 +12,7 @@ import { activeLiveEditor, jumpToTableColumn, liveSelectionVersion, onSplitScrol
 import { mdOutline } from "../editor/mdOutline";
 import { monaco } from "../editor/monaco";
 import { lspReadyEpoch, session } from "../lsp/session";
-import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMode, notify, openFile, setState, state } from "../state";
+import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMode, notify, openFile, relativeInWorkspace, setState, state } from "../state";
 import { cycleRegionColor, isRegion, regionColor, symbolPath } from "../editor/regions";
 import { isPlanPath, PROCEDURE_DRAG } from "../plan/model";
 import { docs, docsLoading, isMarkdown, isTable } from "../project";
@@ -36,7 +36,7 @@ import {
 	type PlanOutlineNode,
 	type PlanOutlineStage,
 } from "../../shared/outline";
-import { baseName, dirName, relativeTo } from "../../shared/paths";
+import { baseName, dirName } from "../../shared/paths";
 import { recall, remember } from "../graph/canvas";
 import { Menu, type MenuItem } from "../Menu";
 import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
@@ -273,7 +273,7 @@ function Procedures(props: { filter: string }) {
 	);
 	const procedures = () => (all()?.list ?? []).filter((s) => PROCEDURE_KINDS.has(s.kind));
 	const list = () => procedures().filter((s) => s.name.toLowerCase().includes(props.filter.toLowerCase())).slice(0, 300);
-	const fileOf = (uri: string) => relativeTo(state.workspace?.root, monaco.Uri.parse(uri).fsPath);
+	const fileOf = (uri: string) => relativeInWorkspace(monaco.Uri.parse(uri).fsPath);
 	const empty = () => {
 		if (serverDown()) return `${serverDown()} The workspace's procedures come from it.`;
 		if (serverSilent() && !all()) return `${serverSilent()} The workspace's procedures come from it.`;
@@ -310,7 +310,7 @@ function Procedures(props: { filter: string }) {
 							<For each={script().items} keyed={(s) => `${s.location.uri}#${s.name}:${s.location.range.start.line}`}>
 								{(s) => (
 									<Row
-										key={`${s().location.uri}#${s().name}`}
+										key={`${s().location.uri}#${s().name}:${s().location.range.start.line}`}
 										draggable={true}
 										title={`${s().name} in ${script().file}`}
 										onDragStart={(e) => {
@@ -353,6 +353,7 @@ export const setOutlineFollow = (next: boolean) => {
 	setOutlineFollowSignal(next);
 	remember("outline.follow", next ? "on" : "off");
 };
+export { outlineSort, outlineFollow };
 
 /** Scopes a symbol collapse key by canonical file path, parent hierarchy, name, start line, and sibling occurrence index. */
 export function symbolCollapseKey(
@@ -473,7 +474,7 @@ export const outlineMenuItems = (): MenuItem[] => [
 	},
 ];
 
-const sortSymbols = (list: Sym[], mode: OutlineSort): Sym[] => {
+export const sortSymbols = (list: Sym[], mode: OutlineSort): Sym[] => {
 	if (mode === "position") return list;
 	return [...list].sort((a, b) =>
 		mode === "name"
@@ -482,7 +483,7 @@ const sortSymbols = (list: Sym[], mode: OutlineSort): Sym[] => {
 	);
 };
 
-const sortSections = (list: MarkdownSection[], mode: OutlineSort): MarkdownSection[] => {
+export const sortSections = (list: MarkdownSection[], mode: OutlineSort): MarkdownSection[] => {
 	if (mode === "position") return list;
 	return [...list].sort((a, b) =>
 		mode === "name"

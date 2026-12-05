@@ -439,7 +439,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 
 	const applyReadAssist = () => {
 		assistFrame = 0;
-		if (!readingHighlightEnabled() || !cmMountEl || lightbox()) return clearReadAssist();
+		if (!readingHighlightEnabled() || !cmMountEl || lightbox() || mermaidBox()) return clearReadAssist();
 		const content = cmMountEl.querySelector<HTMLElement>(".cm-content");
 		if (!content) return clearReadAssist();
 
@@ -502,9 +502,9 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		if (!assistFrame) assistFrame = requestAnimationFrame(applyReadAssist);
 	};
 	createEffect(
-		() => ({ read: isRead(), enabled: readingHighlightEnabled() }),
-		({ enabled }) => {
-			if (!enabled) clearReadAssist();
+		() => ({ read: isRead(), enabled: readingHighlightEnabled(), overlay: Boolean(lightbox() || mermaidBox()) }),
+		({ enabled, overlay }) => {
+			if (!enabled || overlay) clearReadAssist();
 			else if (!assistFrame) assistFrame = requestAnimationFrame(applyReadAssist);
 		},
 	);

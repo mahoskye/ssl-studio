@@ -105,11 +105,61 @@ export function classifyHealthFile(
 ): ActiveFileKind {
 	if (!path) return "none";
 	const name = baseName(path).toLowerCase();
-	if (opts.hasSslSize || /\.ssl$/i.test(name)) return "ssl";
-	if (/\.(md|markdown)$/i.test(name)) return "markdown";
-	if (/\.(sql|ds)$/i.test(name)) return "sql";
-	if (opts.isRegistry || /\.(csv|tsv|tab)$/i.test(name)) return "registry";
+	if (opts.hasSslSize || /\.(?:ssl|srvscr)(?:\.txt)?$/i.test(name)) return "ssl";
+	if (/\.(?:md|markdown)$/i.test(name)) return "markdown";
+	if (/\.(?:sql|ds|ddl|pks|pkb|pls|pgsql|mysql)$/i.test(name) || /\.ds\.txt$/i.test(name)) return "sql";
+	if (opts.isRegistry || /\.(?:csv|tsv|tab)$/i.test(name)) return "registry";
 	return "other";
+}
+
+/**
+ * Counts Activity Bar Health badge warnings (`Q1`): includes Work warnings,
+ * docAudit warnings, and truncated doc folders, while excluding unconfigured
+ * project setup files (`projectFilesAttention`) so new folders aren't nagged.
+ */
+export function countActivityHealthWarnings(
+	checks: readonly Pick<DocCheck, "level">[],
+	auditIssues: readonly Pick<WorkspaceDocIssue, "level">[],
+	truncatedFoldersCount: number,
+): number {
+	return (
+		checks.filter((c) => c.level === "warn").length +
+		auditIssues.filter((i) => i.level === "warn").length +
+		Math.max(0, truncatedFoldersCount)
+	);
+}
+
+/**
+ * Filters active-file Monaco diagnostics before summing into `sliceActiveFileHealth`:
+ * for Markdown files, `doc-tables` (`code: "table-rule", source: "docs"`) notes are
+ * already emitted by `docAudit` (`kind: "table"`), so exclude them to prevent double-counting.
+ */
+export function deduplicateActiveFileFindings<T extends { code?: string; source?: string }>(
+	kind: ActiveFileKind,
+	findings: readonly T[],
+	hasAuditTableIssues: boolean,
+): T[] {
+	if (kind !== "markdown" || !hasAuditTableIssues) return [...findings];
+	return findings.filter((d) => !(d.code === "table-rule" && d.source === "docs"));
+}
+
+/**
+ * Formats a house-style size meter reading and percentage width safely, handling
+ * disabled limits (`<= 0` or non-finite) without dividing by zero (`NaN%` / `"/ 0"`).
+ */
+export function formatMeterReading(
+	value: number,
+	limit: number,
+	unit?: string,
+): { text: string; pct: number; disabled: boolean } {
+	const fmtVal = unit === "KB" ? (value / 1024).toFixed(1) : String(value);
+	const suffix = unit ? ` ${unit}` : "";
+	if (!Number.isFinite(limit) || limit <= 0) {
+		return { text: `${fmtVal}${suffix} (no limit)`, pct: 0, disabled: true };
+	}
+	const fmtLimit = unit === "KB" ? String(limit / 1024) : String(limit);
+	const pct = Math.max(0, Math.min(100, (value / limit) * 100));
+	return { text: `${fmtVal} / ${fmtLimit}${suffix}`, pct, disabled: false };
 }
 
 /** Counts workspace-wide warnings, open tasks, and notes for the Project overview strip and tab badge. */
@@ -291,4 +341,150 @@ export function worstSizeAlert(
 	if (levels.includes("over")) return "over";
 	if (levels.includes("near")) return "near";
 	return "ok";
+}
+
+/** Human-readable status for a project setup file (`project.toml`, `README`, `AGENTS`, `STATE`). */
+export function formatProjectFileState(file: Pick<DocFile, "exists" | "untouched">): string {
+	return !file.exists ? "missing" : file.untouched ? "still the template text" : "written";
+}
+
+/** Whether activating a Project setup file row is allowed (missing files cannot be created when Primary is RO). */
+export function canActivateProjectFile(file: Pick<DocFile, "exists">, primaryReadOnly: boolean): boolean {
+	return file.exists || !primaryReadOnly;
+}
+
+/** Filters a Project setup file row against the Health filter mode (`all`/`warnings`/`ticket`) and query. */
+export function projectFileMatchesFilter(
+	file: Pick<DocFile, "exists" | "untouched" | "name" | "path">,
+	opts: {
+		mode: "all" | "ticket" | "warnings";
+		query: string;
+		inActiveTicket: boolean;
+		label?: string;
+		fileMeta?: string;
+	},
+): boolean {
+	const needsAttention = !file.exists || Boolean(file.untouched);
+	if (opts.mode === "warnings" && !needsAttention) return false;
+	if (opts.mode === "ticket" && !opts.inActiveTicket) return false;
+	const q = opts.query.trim().toLowerCase();
+	if (!q) return true;
+	const hay = [opts.label, opts.fileMeta, file.name, file.path, formatProjectFileState(file)]
+		.filter(Boolean)
+		.join(" ")
+		.toLowerCase();
+	return q.split(/\s+/).every((w) => hay.includes(w));
+}
+
+export type HealthReportInput = {
+	workspaceName: string;
+	mode: "all" | "ticket" | "warnings";
+	activeTicketKey?: string;
+	query: string;
+	rel: (path: string) => string;
+	activeScript?: {
+		path: string;
+		bytes: number;
+		codeLines: number;
+		historyEntries: number;
+		limits: { bytes: number; codeLines: number; historyEntries: number };
+		findingsCount: number;
+	} | null;
+	projectFiles: readonly Pick<DocFile, "name" | "exists" | "untouched">[];
+	checks: readonly Pick<DocCheck, "level" | "text">[];
+	docIssues: readonly Pick<WorkspaceDocIssue, "level" | "path" | "line" | "message">[];
+	schemaDrift: readonly SchemaDriftItem[];
+	undocRefs: readonly UndocumentedSchemaRef[];
+	truncated: readonly { folder: string; limit: number }[];
+	openTasks: readonly Pick<OpenTaskItem, "ticket" | "text" | "path" | "line">[];
+	citations: readonly Pick<AuditCitationIssue, "kind" | "docPath" | "docLine" | "text">[];
+	orphans: readonly string[];
+	registries: readonly { title: string; counted: boolean; done: number; total: number }[];
+};
+
+/** Formats a Markdown Health report honoring disabled size limits (`<= 0`) and active Health filters (`D3`). */
+export function formatHealthReport(input: HealthReportInput): string {
+	const lines: string[] = [`# Health Report — ${input.workspaceName}`, ""];
+	const trimmedQuery = input.query.trim();
+	if (input.mode !== "all" || trimmedQuery) {
+		const modeLabel =
+			input.mode === "ticket"
+				? `Active ticket (${input.activeTicketKey ?? ""})`
+				: input.mode === "warnings"
+					? "Warnings only"
+					: "All";
+		lines.push(`> Filter: ${modeLabel}${trimmedQuery ? ` · "${trimmedQuery}"` : ""}`, "");
+	}
+	if (input.activeScript) {
+		const s = input.activeScript;
+		lines.push(`## Active script (${input.rel(s.path)})`, "");
+		lines.push(`- Size: ${formatMeterReading(s.bytes, s.limits.bytes, "KB").text}`);
+		lines.push(`- Code lines: ${formatMeterReading(s.codeLines, s.limits.codeLines).text}`);
+		lines.push(`- Banner changes: ${formatMeterReading(s.historyEntries, s.limits.historyEntries).text}`);
+		lines.push(`- Findings: ${s.findingsCount}`);
+		lines.push("");
+	}
+	if (input.projectFiles.length) {
+		lines.push("## Project files", "");
+		for (const f of input.projectFiles) lines.push(`- ${f.name}: ${formatProjectFileState(f)}`);
+		lines.push("");
+	}
+	if (input.checks.length) {
+		lines.push(`## Work checks (${input.checks.length})`, "");
+		for (const c of input.checks) lines.push(`- [${c.level}] ${c.text}`);
+		lines.push("");
+	}
+	if (input.docIssues.length) {
+		lines.push(`## Document checks (${input.docIssues.length})`, "");
+		for (const i of input.docIssues) lines.push(`- [${i.level}] \`${input.rel(i.path)}:${i.line}\` — ${i.message}`);
+		lines.push("");
+	}
+	if (input.schemaDrift.length) {
+		lines.push(`## Schema drift (${input.schemaDrift.length})`, "");
+		for (const d of input.schemaDrift) {
+			const parts = [
+				d.added.length ? `+${d.added.length} added` : "",
+				d.modified.length ? `~${d.modified.length} changed` : "",
+				d.dropped.length ? `-${d.dropped.length} dropped` : "",
+			].filter(Boolean);
+			lines.push(`- **${d.table}** (\`${input.rel(d.schemaPath)}\` vs \`${input.rel(d.sqlPath)}\`): ${parts.join(", ")}`);
+		}
+		lines.push("");
+	}
+	if (input.undocRefs.length) {
+		lines.push(`## Undocumented SQL / .ds tables (${input.undocRefs.length})`, "");
+		for (const r of input.undocRefs) lines.push(`- \`${r.object}\` in \`${input.rel(r.path)}:${r.line}\``);
+		lines.push("");
+	}
+	if (input.truncated.length) {
+		lines.push(`## Truncated doc folders (${input.truncated.length})`, "");
+		for (const t of input.truncated) lines.push(`- \`${t.folder}/\` reached the ${t.limit}-file scan limit`);
+		lines.push("");
+	}
+	if (input.openTasks.length) {
+		lines.push(`## Open tasks (${input.openTasks.length})`, "");
+		for (const t of input.openTasks) {
+			lines.push(`- [ ] ${t.ticket ? `**${t.ticket}** ` : ""}${t.text} (\`${input.rel(t.path)}:${t.line}\`)`);
+		}
+		lines.push("");
+	}
+	if (input.citations.length) {
+		lines.push(`## Code citations (${input.citations.length})`, "");
+		for (const c of input.citations) lines.push(`- [${c.kind}] \`${input.rel(c.docPath)}:${c.docLine}\` — ${c.text}`);
+		lines.push("");
+	}
+	if (input.orphans.length) {
+		lines.push(`## Unused attachments (${input.orphans.length})`, "");
+		for (const p of input.orphans) lines.push(`- \`${input.rel(p)}\``);
+		lines.push("");
+	}
+	if (input.registries.length) {
+		lines.push("## Registries", "");
+		for (const r of input.registries) {
+			const rowWord = r.total === 1 ? "row" : "rows";
+			lines.push(`- ${r.title}: ${r.counted ? `${r.done} of ${r.total} done` : `${r.total} ${rowWord}`}`);
+		}
+		lines.push("");
+	}
+	return `${lines.join("\n").trimEnd()}\n`;
 }

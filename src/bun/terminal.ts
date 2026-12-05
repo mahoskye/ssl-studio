@@ -2,12 +2,15 @@
 // POSIX PTYs (via python3 pty/termios/TIOCSWINSZ) with a clean piped fallback for
 // Windows or environments without python3, coalesces burst output, and guarantees
 // leak-free teardown on kill, workspace switch, or backend disposal.
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import type { Subprocess } from "bun";
 import {
 	clampTerminalSize,
+	normalizePipedTerminalInput,
+	sanitizeTerminalEnv,
 	shortShellName,
+	windowsKillTreeCommand,
 	type TerminalCreateRequest,
 	type TerminalInfo,
 	type TerminalProfile,
@@ -19,10 +22,10 @@ import {
  *     {"t":"i","b":"<base64>"}  -> raw bytes written to master PTY
  *     {"t":"r","c":cols,"r":rows} -> TIOCSWINSZ + SIGWINCH to child process group
  * - stdout: raw bytes read from master PTY (unmodified, full VT100/ANSI/truecolor)
- * - exit code: matches the child shell's exit code.
+ * - exit code: matches the child shell's exit code; escalates stubborn PGIDs to SIGKILL.
  */
 const PY_PTY_BRIDGE = String.raw`
-import base64, errno, fcntl, json, os, pty, select, signal, struct, sys, termios
+import base64, errno, fcntl, json, os, pty, select, signal, struct, sys, termios, time
 
 def set_winsize(fd, rows, cols):
     try:
@@ -80,15 +83,20 @@ def main():
     stdin_fd = sys.stdin.fileno()
     os.set_blocking(stdin_fd, False)
 
+    term_sent_at = [None]
+    reaped_status = [None]
+
+    def kill_group(sig):
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            pass
+
     def forward_term(_signum, _frame):
-        try:
-            os.killpg(pid, signal.SIGHUP)
-        except OSError:
-            pass
-        try:
-            os.killpg(pid, signal.SIGTERM)
-        except OSError:
-            pass
+        if term_sent_at[0] is None:
+            term_sent_at[0] = time.monotonic()
+        kill_group(signal.SIGHUP)
+        kill_group(signal.SIGTERM)
 
     signal.signal(signal.SIGTERM, forward_term)
     signal.signal(signal.SIGHUP, forward_term)
@@ -102,7 +110,7 @@ def main():
         if stdin_open:
             watch.append(stdin_fd)
         try:
-            rlist, _, _ = select.select(watch, [], [], 0.25)
+            rlist, _, _ = select.select(watch, [], [], 0.1)
         except InterruptedError:
             continue
         except OSError:
@@ -141,25 +149,37 @@ def main():
                             continue
                         try:
                             msg = json.loads(line.decode("utf-8"))
+                            if not isinstance(msg, dict):
+                                continue
+                            kind = msg.get("t")
+                            if kind == "i":
+                                raw = base64.b64decode(msg.get("b", ""))
+                                if raw:
+                                    write_all(master, raw)
+                            elif kind == "r":
+                                c = max(20, min(400, int(msg.get("c", cols))))
+                                r = max(4, min(150, int(msg.get("r", rows))))
+                                set_winsize(master, r, c)
+                                kill_group(signal.SIGWINCH)
                         except Exception:
                             continue
-                        kind = msg.get("t")
-                        if kind == "i":
-                            raw = base64.b64decode(msg.get("b", ""))
-                            if raw:
-                                write_all(master, raw)
-                        elif kind == "r":
-                            c = max(20, min(400, int(msg.get("c", cols))))
-                            r = max(4, min(150, int(msg.get("r", rows))))
-                            set_winsize(master, r, c)
-                            try:
-                                os.killpg(pid, signal.SIGWINCH)
-                            except OSError:
-                                pass
             except BlockingIOError:
                 pass
             except OSError:
                 stdin_open = False
+                forward_term(None, None)
+
+        if term_sent_at[0] is not None:
+            try:
+                wp, st = os.waitpid(pid, os.WNOHANG)
+                if wp == pid:
+                    reaped_status[0] = st
+                    master_open = False
+            except ChildProcessError:
+                master_open = False
+            if master_open and time.monotonic() - term_sent_at[0] >= 0.6:
+                kill_group(signal.SIGKILL)
+                master_open = False
 
         if not master_open:
             break
@@ -171,7 +191,19 @@ def main():
 
     code = 0
     try:
-        _, status = os.waitpid(pid, 0)
+        status = reaped_status[0]
+        if status is None:
+            deadline = time.monotonic() + 0.6
+            while True:
+                wp, st = os.waitpid(pid, os.WNOHANG)
+                if wp == pid:
+                    status = st
+                    break
+                if time.monotonic() >= deadline:
+                    kill_group(signal.SIGKILL)
+                    _, status = os.waitpid(pid, 0)
+                    break
+                time.sleep(0.02)
         if os.WIFEXITED(status):
             code = os.WEXITSTATUS(status)
         elif os.WIFSIGNALED(status):
@@ -183,6 +215,22 @@ def main():
 if __name__ == "__main__":
     main()
 `;
+
+function isExistingFile(path: string): boolean {
+	try {
+		return statSync(path).isFile();
+	} catch {
+		return false;
+	}
+}
+
+function isExistingDir(path: string): boolean {
+	try {
+		return statSync(path).isDirectory();
+	} catch {
+		return false;
+	}
+}
 
 let cachedPythonPath: string | null | undefined;
 function findPython3(): string | null {
@@ -212,7 +260,7 @@ export function detectShellProfiles(): TerminalProfile[] {
 			"C:\\Program Files\\Git\\bin\\bash.exe",
 			"C:\\Program Files (x86)\\Git\\bin\\bash.exe",
 		];
-		const gitBash = gitBashPaths.find((p) => existsSync(p));
+		const gitBash = gitBashPaths.find((p) => isExistingFile(p));
 		if (pwsh) add("pwsh", "PowerShell", pwsh, ["-NoLogo"], true);
 		if (powershell) add("powershell", "Windows PowerShell", powershell, ["-NoLogo"], profiles.length === 0);
 		if (gitBash) add("git-bash", "Git Bash", gitBash, ["--login", "-i"], profiles.length === 0);
@@ -221,7 +269,7 @@ export function detectShellProfiles(): TerminalProfile[] {
 	}
 
 	const envShell = process.env.SHELL?.trim();
-	if (envShell && existsSync(envShell)) {
+	if (envShell && isExistingFile(envShell)) {
 		const name = shortShellName(envShell);
 		add(name, name, envShell, name === "bash" || name === "zsh" ? ["-i"] : [], true);
 	}
@@ -234,7 +282,7 @@ export function detectShellProfiles(): TerminalProfile[] {
 	];
 
 	for (const cand of candidates) {
-		const found = cand.paths.find((p) => existsSync(p)) ?? Bun.which(cand.id);
+		const found = cand.paths.find((p) => isExistingFile(p)) ?? Bun.which(cand.id);
 		if (found) add(cand.id, cand.label, found, cand.args, profiles.length === 0);
 	}
 
@@ -253,20 +301,31 @@ type ManagedSession = {
 	disposed: boolean;
 };
 
-const MAX_TERMINALS = 12;
-const FLUSH_INTERVAL_MS = 6;
-const FLUSH_MAX_CHARS = 16 * 1024;
+export const MAX_TERMINALS = 12;
+export const FLUSH_INTERVAL_MS = 6;
+export const FLUSH_MAX_CHARS = 16 * 1024;
+const DEFAULT_KILL_GRACE_MS = 1200;
 
 export type TerminalCallbacks = {
 	onData: (id: string, data: string) => void;
 	onExit: (id: string, exitCode: number | null, signal?: string | null) => void;
 };
 
+export type TerminalManagerOptions = {
+	/** Forces the non-PTY piped fallback even when `python3` is installed (used for cross-platform tests). */
+	forcePipe?: boolean;
+	/** Escalation delay in milliseconds between graceful termination and forced kill. */
+	killGraceMs?: number;
+};
+
 export class TerminalManager {
 	private sessions = new Map<string, ManagedSession>();
 	private seq = 0;
 
-	constructor(private readonly callbacks: TerminalCallbacks) {}
+	constructor(
+		private readonly callbacks: TerminalCallbacks,
+		private readonly options: TerminalManagerOptions = {},
+	) {}
 
 	profiles(): TerminalProfile[] {
 		return detectShellProfiles();
@@ -285,20 +344,23 @@ export class TerminalManager {
 		const profiles = this.profiles();
 		const profile = (req.profileId ? profiles.find((p) => p.id === req.profileId) : undefined) ?? profiles[0]!;
 		const { cols, rows } = clampTerminalSize(req.cols ?? 80, req.rows ?? 24);
-		const cwd = req.cwd && existsSync(req.cwd) ? req.cwd : defaultCwd && existsSync(defaultCwd) ? defaultCwd : homedir();
+		let cwd: string;
+		if (req.cwd) {
+			if (!isExistingDir(req.cwd)) {
+				throw new Error(`Terminal working directory does not exist or is not a directory: ${req.cwd}`);
+			}
+			cwd = req.cwd;
+		} else if (defaultCwd && isExistingDir(defaultCwd)) {
+			cwd = defaultCwd;
+		} else {
+			cwd = homedir();
+		}
 		const id = `term-${++this.seq}`;
 		const title = req.title?.trim() || profile.label;
 
-		const env: Record<string, string> = {};
-		for (const [k, v] of Object.entries(process.env)) {
-			if (typeof v === "string") env[k] = v;
-		}
-		env.TERM = "xterm-256color";
-		env.COLORTERM = "truecolor";
-		env.TERM_PROGRAM = "SSL Studio";
-		if (!env.LANG && process.platform !== "win32") env.LANG = "en_US.UTF-8";
+		const env = sanitizeTerminalEnv(process.env, process.platform);
 
-		const python = findPython3();
+		const python = this.options.forcePipe ? null : findPython3();
 		const usePty = Boolean(python);
 		const cmd = usePty
 			? [python!, "-u", "-c", PY_PTY_BRIDGE, String(cols), String(rows), profile.shell, ...(profile.args ?? [])]
@@ -339,10 +401,17 @@ export class TerminalManager {
 				clearTimeout(session.flushTimer);
 				session.flushTimer = undefined;
 			}
-			if (!session.pendingText) return;
+			if (!session.pendingText || session.disposed) {
+				session.pendingText = "";
+				return;
+			}
 			const payload = session.pendingText;
 			session.pendingText = "";
-			this.callbacks.onData(id, payload);
+			try {
+				this.callbacks.onData(id, payload);
+			} catch {
+				// Never let a listener failure crash the stdout/stderr pump.
+			}
 		};
 
 		const enqueue = (text: string) => {
@@ -361,17 +430,23 @@ export class TerminalManager {
 			try {
 				while (true) {
 					const { value, done } = await reader.read();
-					if (done) break;
+					if (done || session.disposed) break;
 					let text = decoder.decode(value, { stream: true });
 					if (normalizeLf) text = text.replace(/\r?\n/g, "\r\n");
 					enqueue(text);
 				}
-				const tail = decoder.decode();
-				if (tail) enqueue(normalizeLf ? tail.replace(/\r?\n/g, "\r\n") : tail);
+				if (!session.disposed) {
+					const tail = decoder.decode();
+					if (tail) enqueue(normalizeLf ? tail.replace(/\r?\n/g, "\r\n") : tail);
+				}
 			} catch {
 				// Stream closed during teardown.
 			} finally {
-				reader.releaseLock();
+				try {
+					reader.releaseLock();
+				} catch {
+					// Already released.
+				}
 			}
 		};
 
@@ -380,11 +455,19 @@ export class TerminalManager {
 
 		void Promise.allSettled([stdoutDone, stderrDone, proc.exited]).then(() => {
 			flush();
+			// Release dead Subprocess handle immediately after exit (Q5).
+			if (this.sessions.get(id) === session) {
+				this.sessions.delete(id);
+			}
 			if (!session.info.alive) return;
 			session.info.alive = false;
 			session.info.exitCode = proc.exitCode ?? null;
 			if (!session.disposed) {
-				this.callbacks.onExit(id, session.info.exitCode, proc.signalCode == null ? null : String(proc.signalCode));
+				try {
+					this.callbacks.onExit(id, session.info.exitCode, proc.signalCode == null ? null : String(proc.signalCode));
+				} catch {
+					// Listener error ignored during teardown.
+				}
 			}
 		});
 
@@ -395,12 +478,10 @@ export class TerminalManager {
 		const session = this.sessions.get(id);
 		if (!session || !session.info.alive || session.disposed) return;
 		try {
-			if (session.pty) {
-				const encoded = Buffer.from(data, "utf8").toString("base64");
-				session.proc.stdin.write(`${JSON.stringify({ t: "i", b: encoded })}\n`);
-			} else {
-				session.proc.stdin.write(data.replace(/\r/g, "\n"));
-			}
+			const written = session.pty
+				? session.proc.stdin.write(`${JSON.stringify({ t: "i", b: Buffer.from(data, "utf8").toString("base64") })}\n`)
+				: session.proc.stdin.write(normalizePipedTerminalInput(data));
+			if (written && typeof (written as any).catch === "function") (written as Promise<unknown>).catch(() => {});
 		} catch {
 			// Process stdin already closed.
 		}
@@ -411,7 +492,8 @@ export class TerminalManager {
 		if (!session || !session.info.alive || session.disposed || !session.pty) return;
 		const clamped = clampTerminalSize(cols, rows);
 		try {
-			session.proc.stdin.write(`${JSON.stringify({ t: "r", c: clamped.cols, r: clamped.rows })}\n`);
+			const written = session.proc.stdin.write(`${JSON.stringify({ t: "r", c: clamped.cols, r: clamped.rows })}\n`);
+			if (written && typeof (written as any).catch === "function") (written as Promise<unknown>).catch(() => {});
 		} catch {
 			// Process stdin already closed.
 		}
@@ -439,16 +521,26 @@ export class TerminalManager {
 		}
 		session.pendingText = "";
 		try {
-			session.proc.stdin.end();
+			const ended = session.proc.stdin.end();
+			if (ended && typeof (ended as any).catch === "function") (ended as Promise<unknown>).catch(() => {});
 		} catch {
 			// Already closed.
 		}
+		const proc = session.proc;
+		if (process.platform === "win32" && typeof proc.pid === "number" && proc.pid > 0) {
+			try {
+				const killer = Bun.spawn(windowsKillTreeCommand(proc.pid), { stdout: "ignore", stderr: "ignore" });
+				killer.unref();
+			} catch {
+				// Fallback to direct proc.kill below.
+			}
+		}
 		try {
-			session.proc.kill("SIGTERM");
+			proc.kill("SIGTERM");
 		} catch {
 			// Already exited.
 		}
-		const proc = session.proc;
+		const grace = this.options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
 		const timer = setTimeout(() => {
 			if (proc.exitCode === null) {
 				try {
@@ -457,7 +549,7 @@ export class TerminalManager {
 					// Already exited.
 				}
 			}
-		}, 1200);
+		}, grace);
 		if (typeof timer === "object" && "unref" in timer) timer.unref();
 	}
 }
