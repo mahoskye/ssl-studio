@@ -14,7 +14,7 @@ import { session } from "../lsp/session";
 import { cut, MAX_WORK_PROMPT_CHARS, ticketForFile } from "../../shared/workContext";
 import { docs } from "../project";
 import { catalogsKeptFor, workPrompt } from "../projectDocs";
-import { applyText, canonical, documents, notify, openFile, setState, state } from "../state";
+import { applyText, canonical, documents, isPathReadOnly, isPrimaryReadOnly, notify, openFile, setState, state } from "../state";
 import { joinPath, relativeTo } from "../../shared/paths";
 import { TEMPLATES } from "../../shared/houseStyle";
 import { hashText, planHash, planHashMatches, specHash } from "./assist";
@@ -22,7 +22,7 @@ import { assembleScript, bannerFor, cutShort, DEFAULT_TOKEN_BUDGET, givenFromAcc
 import { builtFrom, builtOf, changeText, classifyUnits, nodePrints, recordBuilt, settleBuilt } from "./built";
 import { driftFor } from "./drift";
 import type { Plan } from "./model";
-import { askAgent, begin, currentAssistEpoch, latestAssistOf, planOf, readPlanDoc, savePlan, specPath, survey, updateAssist } from "./run";
+import { askAgent, begin, currentAssistEpoch, latestAssistOf, planOf, readOnlyPlanMessage, readPlanDoc, savePlan, specPath, survey, updateAssist } from "./run";
 
 export { bannerFor };
 
@@ -71,8 +71,10 @@ const saving = new Map<string, Promise<unknown>>();
 
 function publish(path: string, run: BuildRun | null, expectedRoot?: string, expectedEpoch?: number): boolean {
 	if (expectedEpoch !== undefined && expectedEpoch !== currentAssistEpoch()) return false;
-	const root = snapshot(state).workspace?.root;
+	const ws = snapshot(state).workspace;
+	const root = ws?.root;
 	if (!root || (expectedRoot && root !== expectedRoot)) return false;
+	if (isPathReadOnly(path, ws) || isPrimaryReadOnly(ws)) return false;
 	updateAssist(path, { run: run && plain(run) });
 	// One save of a file at a time, in the order they were asked for. A build says where it stands several times in
 	// a moment, and two writes of one file at once got in each other's way: one of them failed, and the file could
@@ -374,8 +376,10 @@ async function secondOpinion(path: string, root: string, runEpoch: number, plan:
 	else delete run.review;
 }
 
-/** Stage 4. Runs unattended from an approved spec, or carries on from where a run stopped. */
+/** Stage 4. Runs unattended from an approved plan doc, or carries on from where a run stopped. */
 export function startBuild(path: string) {
+	const ro = readOnlyPlanMessage(path, "build from this plan");
+	if (ro) return Promise.resolve(notify(ro, "error"));
 	/** What to do when this build is over, however it ends. Nothing, for a call that never became a build. */
 	let ended = () => {};
 	return begin(path, "build", async () => {
@@ -391,7 +395,7 @@ export function startBuild(path: string) {
 		const hash = planHash(plan);
 		if (!planHashMatches(specHash(specText), plan)) return notify("The plan has changed since its plan doc was approved. Write the plan doc again first.");
 		const { units, map } = readSpecFile(specText);
-		if (!units.length && !builtOf(plan)) return notify("The spec lists nothing to build.");
+		if (!units.length && !builtOf(plan)) return notify("The plan doc lists nothing to build.");
 		// Before opencode is started or anything is asked: a script this build may not write (`scriptProblem`). A run
 		// already begun holds the scripts it was begun with, so correcting the plan doc does not reach it.
 		const cannotWrite = (units: Parameters<typeof unwritableUnit>[0], begun = false) => {
@@ -561,6 +565,8 @@ const mutate = (path: string, change: (run: BuildRun) => void): BuildRun | null 
 
 /** Puts a stuck unit, and those waiting on it, back in the queue. */
 export function retryUnit(path: string, name: string) {
+	const ro = readOnlyPlanMessage(path, "update build units");
+	if (ro) return void notify(ro, "error");
 	mutate(path, (run) => {
 		for (const unit of run.units) {
 			if (unit.name === name || unit.status === "skipped") {
@@ -572,6 +578,8 @@ export function retryUnit(path: string, name: string) {
 }
 
 export function answerUnit(path: string, name: string, answer: string) {
+	const ro = readOnlyPlanMessage(path, "answer build unit questions");
+	if (ro) return void notify(ro, "error");
 	mutate(path, (run) => {
 		const unit = run.units.find((u) => u.name === name);
 		if (!unit || !answer.trim()) return;
@@ -587,7 +595,14 @@ export function answerUnit(path: string, name: string, answer: string) {
 	});
 }
 
-export const discardRun = (path: string) => publish(path, null);
+export function discardRun(path: string) {
+	const ro = readOnlyPlanMessage(path, "discard this build");
+	if (ro) {
+		notify(ro, "error");
+		return false;
+	}
+	return publish(path, null);
+}
 
 /**
  * The scripts with something to review: each that has a passed unit whose code it has not been given, accepted
@@ -658,8 +673,10 @@ export async function reviewBuild(path: string) {
 		...(local ? [{ label: "A draft from a local model", ok: null, detail: `${run.model ? `${run.model}: ` : ""}read it as you would a first attempt` }] : []),
 	];
 	const left = scriptsToReview(run, plan).length;
+	const reviewTarget = joinPath(root, script);
 	openReview({
 		title: `Build: ${script}${left > 1 ? ` (1 of ${left})` : ""}`,
+		path: reviewTarget,
 		original: existing ?? "",
 		proposed,
 		language: "ssl",
@@ -668,6 +685,10 @@ export async function reviewBuild(path: string) {
 		acceptLabel: existing === null ? "Accept and create the file" : "Accept into the editor",
 		onAccept: async (final) => {
 			if (!active()) return;
+			const full = joinPath(root, script);
+			if (isPathReadOnly(full, snapshot(state).workspace) || isPathReadOnly(path, snapshot(state).workspace)) {
+				throw new Error(readOnlyPlanMessage(path, `write ${script}`, full) ?? `${script} is in a read-only workspace folder.`);
+			}
 			// The plan records this, so it must be open; the script is what you see afterwards.
 			if (!planOf(path)) await openFile(path);
 			if (!active()) return;
@@ -678,7 +699,6 @@ export async function reviewBuild(path: string) {
 			if (!planNow) throw new Error("the plan could not be opened, so nothing was written");
 			const stale = reviewStale(shown, latestAssistOf(path).run, planNow);
 			if (stale) throw new Error(stale);
-			const full = joinPath(root, script);
 			// The proposed text was put together from the script as it read when the review opened, and replaces all of
 			// it: accepted over a script changed since, it took out whatever had been typed there meanwhile.
 			const changed = () => new Error(`${script} has changed since this review was opened, so nothing was written. Reject this review and open it again: it then shows the build against the script as it is now`);
@@ -692,6 +712,9 @@ export async function reviewBuild(path: string) {
 				const exists = await fileExists(full);
 				if (!active()) return;
 				if (exists) throw new Error(`${script} is there, and could not be read, so nothing was written`);
+				if (isPathReadOnly(full, snapshot(state).workspace)) {
+					throw new Error(readOnlyPlanMessage(path, `create ${script}`, full) ?? `${script} is in a read-only workspace folder.`);
+				}
 				await backend.write(full, final);
 				if (!active()) return;
 				setState((s) => {

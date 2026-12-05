@@ -1,7 +1,7 @@
 // How a review opens, is accepted and is rejected. Kept free of the DOM and
 // Monaco so it can be tested (test/agentPanel.test.ts); Review.tsx supplies
 // the signal that holds the review, the dialog and the toast.
-import { parseCsv } from "../../shared/csv";
+import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { alignLines, LINE_CAME, LINE_GONE, LINE_SAME } from "../../shared/lineDiff";
 
 export type Reviewable = {
@@ -175,9 +175,10 @@ export type CsvTableDiff = {
  * Uses column-0 key alignment when keys are unique across both tables; otherwise uses Myers LCS row alignment
  * (`alignLines`) so top/middle insertions never mark all trailing rows modified, with positional fallback if oversized.
  */
-export function diffCsvTables(originalText: string, proposedText: string): CsvTableDiff {
-	const left = parseCsv(originalText);
-	const right = parseCsv(proposedText);
+export function diffCsvTables(originalText: string, proposedText: string, path?: string): CsvTableDiff {
+	const opts = path ? { prefer: csvDelimiterForPath(path) } : undefined;
+	const left = parseCsv(originalText, opts);
+	const right = parseCsv(proposedText, opts);
 	const leftHeaders = left.header.map((c) => c.text);
 	const rightHeaders = right.header.map((c) => c.text);
 	const colCount = Math.max(leftHeaders.length, rightHeaders.length);

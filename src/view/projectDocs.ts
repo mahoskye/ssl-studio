@@ -22,6 +22,7 @@ import {
 	buildPrintableHtml,
 	buildRtmRows,
 	classifyDeploymentArtifact,
+	clipTableCell,
 	demoteMarkdownHeadings,
 	detectChecksumDrift,
 	escapeHtml,
@@ -44,7 +45,7 @@ import {
 	type TestRunPhase,
 	type TestRunSummary,
 } from "../shared/docExport";
-import { headingAnchor } from "../shared/docTables";
+import { headingAnchor, MAX_SHORT, MAX_TEXT } from "../shared/docTables";
 import {
 	addToFrontMatterList,
 	bodyOffset,
@@ -82,6 +83,7 @@ import {
 	codeSection,
 	decisionTemplate,
 	DOC_FOLDERS,
+	docsExportCapabilities,
 	KNOWLEDGE,
 	PROMPTS,
 	promptTemplate,
@@ -112,7 +114,7 @@ import {
 } from "../shared/projectDocs";
 import { folderParts, typedParts } from "../shared/docSections";
 import type { DocFile, LinkTo, NameIn } from "../shared/protocol";
-import { backend, fileExists } from "./backend";
+import { backend, fileExists, inApp } from "./backend";
 import { ask, browseWorkspaceFile, choose, quickPick, quickPickMany, type QuickPickOption } from "./dialogs";
 import { recall, remember } from "./graph/canvas";
 import { tasks, toggleTask } from "../shared/tasks";
@@ -134,7 +136,7 @@ import {
 	type WorkTextOptions,
 } from "../shared/workContext";
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, openFile, revert, save, saveSetting, setState, state } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, openFile, revert, save, saveSetting, setState, state } from "./state";
 
 const today = () => localDay();
 const root = () => state.workspace?.root ?? "";
@@ -335,15 +337,16 @@ export async function workPrompt(key: string, options: WorkTextOptions = {}): Pr
 /** A ticket: the work as it was asked for. Can live as a flat file or inside its own bundle folder (ADR 0030). */
 export async function newTicket(known?: string, related?: string, options?: { parent?: string; type?: string }) {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	const key = ticketKey(known ?? (await ask(options?.parent ? `Sub-ticket key under ${options.parent} (e.g. LIMS-124)` : "The ticket's key, as in LIMS-123")) ?? "");
-	if (!key) return;
+	if (!key || !state.workspace || root() !== startRoot) return;
 	const existing = docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase());
 	if (existing) {
 		notify(`${key} already exists (${relativeTo(root(), existing.path)}): opened.`);
 		return openFile(existing.path);
 	}
 	const title = (await ask(`${key}: its title, as the ticket has it`))?.trim();
-	if (!title) return;
+	if (!title || !state.workspace || root() !== startRoot) return;
 	let parent = options?.parent;
 	let type = options?.type;
 	if (!parent && !known) {
@@ -358,7 +361,7 @@ export async function newTicket(known?: string, related?: string, options?: { pa
 				{ label: "Sub-task", value: "Sub-task", icon: "list-tree", description: "Child item rolled up under a parent ticket" },
 			],
 		});
-		if (!kindPick) return;
+		if (!kindPick || !state.workspace || root() !== startRoot) return;
 		type = kindPick;
 		if (kindPick !== "Epic") {
 			const parentCandidates = docs()
@@ -382,15 +385,17 @@ export async function newTicket(known?: string, related?: string, options?: { pa
 						{ label: "Enter another ticket key…", value: "__other__", icon: "edit", divide: true },
 					],
 				});
-				if (!parentPick) return;
+				if (!parentPick || !state.workspace || root() !== startRoot) return;
 				if (parentPick === "__other__") {
 					const parentInput = ticketKey((await ask(`${key}: parent epic/ticket key (leave empty for none)`)) ?? "");
+					if (!state.workspace || root() !== startRoot) return;
 					if (parentInput) parent = parentInput;
 				} else if (parentPick !== "__none__") {
 					parent = parentPick;
 				}
 			} else {
 				const parentInput = ticketKey((await ask(`${key}: parent epic/ticket key (leave empty for none)`)) ?? "");
+				if (!state.workspace || root() !== startRoot) return;
 				if (parentInput) parent = parentInput;
 			}
 		}
@@ -398,13 +403,14 @@ export async function newTicket(known?: string, related?: string, options?: { pa
 		type = "Sub-task";
 	}
 	const source = (await ask(`${key}: a link to the ticket (leave empty for none)`))?.trim();
+	if (!state.workspace || root() !== startRoot) return;
 	const FOLDER = "Ticket folder";
 	const SINGLE = "Single file";
 	const layout = await choose(
 		`Create ${key} in its own ticket folder (${relativeTo(root(), joinPath(areaFolder("tickets"), key))}/) for reference docs, code samples, and fixtures, or as a single Markdown file?`,
 		[FOLDER, SINGLE],
 	);
-	if (!layout) return;
+	if (!layout || !state.workspace || root() !== startRoot) return;
 	const target = layout === FOLDER ? joinPath(areaFolder("tickets"), key, `${key}.md`) : joinPath(areaFolder("tickets"), `${key}.md`);
 	await start(target, ticketTemplate({ key, title, type, parent, source: source || undefined, related: related ? [related] : undefined }), "tickets");
 }
@@ -456,9 +462,10 @@ export async function createTicketFolder(ticketPath: string): Promise<string | n
 /** Creates a new reference note or companion file (e.g. `vendor-notes.md`, `samples/query.sql`) inside a ticket's folder. */
 export async function newTicketFile(ticketFolder: string, key: string) {
 	if (!writablePrimary()) return;
-	const relFolder = relativeTo(root(), ticketFolder).split("\\").join("/");
+	const startRoot = root();
+	const relFolder = relativeTo(startRoot, ticketFolder).split("\\").join("/");
 	const raw = (await ask(`New file in ${relFolder}/ (e.g. notes, samples/legacy.sql, fixtures/input.json)`))?.trim();
-	if (!raw) return;
+	if (!raw || !state.workspace || root() !== startRoot) return;
 	const parsed = typedParts(raw, "file");
 	if ("problem" in parsed) return notify(parsed.problem, "error");
 	const parts = parsed.parts;
@@ -529,7 +536,7 @@ export async function importTickets() {
 		}
 	} else {
 		try {
-			read = ticketsFromTable(parseCsv(text));
+			read = ticketsFromTable(parseCsv(text, { prefer: csvDelimiterForPath(from) }));
 		} catch (e: any) {
 			return notify(`${typed} could not be read as a table of tickets: ${e?.message ?? e}`, "error");
 		}
@@ -671,10 +678,12 @@ export async function importTickets() {
 /** A spec: what is to be built, written from a ticket. */
 export async function newSpec() {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	const title = (await ask("What the spec is for, in a few words"))?.trim();
-	if (!title) return;
+	if (!title || !state.workspace || root() !== startRoot) return;
 	if (!slug(title)) return notify("Give the spec a name with at least one letter or digit.", "error");
 	const ticket = ticketKey((await ask("The ticket it is for (leave empty for none)", ticketAtHand())) ?? "");
+	if (!state.workspace || root() !== startRoot) return;
 	await start(joinPath(areaFolder("specs"), `${slug(title)}.md`), specTemplate({ title, ticket: ticket || undefined }), "specs");
 }
 
@@ -722,6 +731,7 @@ export async function newKnowledge(
 	options?: { ticket?: string; codePath?: string; codeLine?: number; allowEmptySelection?: boolean },
 ) {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	const what = KNOWLEDGE.find((k) => k.id === kind)!;
 	const folder = joinPath(areaFolder("knowledge"), kind);
 	// Read before anything is asked: a dialog takes the keyboard, and the selection with it.
@@ -732,23 +742,23 @@ export async function newKnowledge(
 			: null;
 	const aboutCode = code ? ` (about ${code.from === code.to ? `line ${code.from}` : `lines ${code.from} to ${code.to}`} of ${baseName(code.path)})` : "";
 	const title = (await ask(kind === "questions" ? `The question, as you would ask it${aboutCode}` : kind === "snippets" ? `What the snippet is for, in a few words${aboutCode}` : kind === "prompts" ? "What the prompt is for, in a few words" : `The ${what.one}, in a few words${aboutCode}`))?.trim();
-	if (!title) return;
+	if (!title || !state.workspace || root() !== startRoot) return;
 	if (!slug(title)) return notify("Give the document a name with at least one letter or digit.", "error");
 	if (kind === "snippets") {
 		const guessed = code?.language === "sql" ? "SQL" : code?.language === "ssl" ? "SSL" : null;
 		const language = guessed ?? (await choose("A snippet of what?", ["SQL", "SSL"]));
-		if (!language) return;
+		if (!language || !state.workspace || root() !== startRoot) return;
 		const lang = language === "SQL" ? "sql" : "ssl";
 		return start(joinPath(folder, `${slug(title)}.${lang}`), newSnippetText(title, lang, code?.hasExcerpt ? code.text : null), "knowledge");
 	}
 	if (kind === "reference") return start(joinPath(folder, `${slug(title)}.md`), referenceTemplate({ title }), "knowledge");
 	if (kind === "prompts") return start(joinPath(folder, `${slug(title)}.md`), promptTemplate({ title }), "knowledge");
-	const ticket = options?.ticket || (code ? ticketForFile(docs(), code.path, root()) : "") || ticketAtHand() || undefined;
+	const ticket = options?.ticket || (code ? ticketForFile(docs(), code.path, startRoot) : "") || ticketAtHand() || undefined;
 	// Started with code selected (or from a code file), it is about that code: cites the file & line(s), and keeps selected lines verbatim.
 	const about = code
 		? code.hasExcerpt
 			? codeSection({
-					file: relativeTo(root(), code.path).split("\\").join("/"),
+					file: relativeTo(startRoot, code.path).split("\\").join("/"),
 					link: relativePath(folder, code.path),
 					from: code.from,
 					to: code.to,
@@ -756,11 +766,12 @@ export async function newKnowledge(
 					language: code.language,
 					date: today(),
 				})
-			: `\n## In the code\n\n[${relativeTo(root(), code.path).split("\\").join("/")}, line ${code.from}](${relativePath(folder, code.path).split("/").map(encodeURIComponent).join("/")}#L${code.from})\n`
+			: `\n## In the code\n\n[${relativeTo(startRoot, code.path).split("\\").join("/")}, line ${code.from}](${relativePath(folder, code.path).split("/").map(encodeURIComponent).join("/")}#L${code.from})\n`
 		: "";
 	if (kind === "questions") return start(joinPath(folder, `${slug(title)}.md`), questionTemplate({ title, date: today(), ticket }) + about, "knowledge");
 	// Decisions are numbered, so that one can be named by its number and they list in the order they were made.
 	const taken = (await backend.docs()).filter((d) => d.group === "knowledge" && d.kind === "decisions").map((d) => Number(/^(\d+)/.exec(baseName(d.name))?.[1] ?? 0));
+	if (!state.workspace || root() !== startRoot) return;
 	const number = String(Math.max(0, ...taken) + 1).padStart(4, "0");
 	await start(joinPath(folder, `${number}-${slug(title)}.md`), decisionTemplate({ title, date: today(), ticket }) + about, "knowledge");
 }
@@ -774,10 +785,12 @@ const catalogSaid = (area: CatalogArea) => [areaSaid(area), CATALOG_FILE].filter
  */
 export async function startFolderCatalogs() {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	try {
 		const started: string[] = [];
 		const theirs: string[] = [];
 		for (const area of OPTIONAL_CATALOGS) {
+			if (!state.workspace || root() !== startRoot) return;
 			if (!catalogued(area)) continue;
 			// A file of the catalog's name that is there already, in whatever capitals: the app's own catalog, which
 			// needs no starting, or a person's own document, which is left alone and has no second one made beside it.
@@ -785,12 +798,16 @@ export async function startFolderCatalogs() {
 				(entries) => entries.find((entry) => entry.kind === "file" && isCatalog(entry)),
 				() => undefined,
 			);
+			if (!state.workspace || root() !== startRoot) return;
 			if (there) {
 				if (!hasCatalogPlace((await current(there.path)) ?? "")) theirs.push([areaSaid(area), there.name].filter(Boolean).join("/"));
 				continue;
 			}
-			if (await writeCatalog(area, await backend.docs(), { start: true })) started.push(catalogSaid(area));
+			const allNow = await backend.docs();
+			if (!state.workspace || root() !== startRoot) return;
+			if (await writeCatalog(area, allNow, { start: true })) started.push(catalogSaid(area));
 		}
+		if (!state.workspace || root() !== startRoot) return;
 		setState((s) => { s.treeVersion += 1; });
 		const own = theirs.length ? ` ${theirs.join(", ")} ${theirs.length === 1 ? "is a document of your own and is" : "are documents of your own and are"} left as ${theirs.length === 1 ? "it is" : "they are"}.` : "";
 		notify(started.length ? `Started ${started.join(", ")}.${own}` : `Nothing to start: the docs, code and tests folders have their catalogs, or hold nothing to list.${own}`);
@@ -814,6 +831,7 @@ export async function schemaCatalogKept() {
  */
 export async function newSchema(id: SchemaKind["id"], inFolder?: string, initialTitle?: string): Promise<boolean> {
 	if (!writablePrimary()) return false;
+	const startRoot = root();
 	const kind = SCHEMAS.find((known) => known.id === id)!;
 	// Asked for with no folder named (the Schema heading, the New menu, the palette), it goes where the project
 	// already keeps that kind, whatever capitals the folder is written in; only a project with none gets a new one.
@@ -822,15 +840,17 @@ export async function newSchema(id: SchemaKind["id"], inFolder?: string, initial
 	// A folder inside the interfaces' is a system the project exchanges messages with: the message is with it.
 	const system = id === "interfaces" ? into[1] : undefined;
 	const title = (await ask(id === "database" ? "The table's name, as the database has it" : `The ${kind.one}${system ? ` with ${system}` : ""}, in a few words`, initialTitle ?? ""))?.trim();
-	if (!title) return false;
+	if (!title || !state.workspace || root() !== startRoot || !state.project) return false;
 	// A file, so a table called BUILD is described: only a folder of that name is left out of the app's lists.
 	const named = typedParts(id === "database" ? title : slug(title), "file");
 	if ("problem" in named || named.parts.length !== 1) return notify("problem" in named ? named.problem : `“${title}” is not one name: a table is described in the ${kind.name.toLowerCase()} folder itself.`, "error"), false;
-	const path = joinPath(root(), ...folderParts(state.project!.schema), ...into, `${named.parts[0]}.md`);
+	const path = joinPath(startRoot, ...folderParts(state.project.schema), ...into, `${named.parts[0]}.md`);
 	// "Index" is what a folder's catalog is called: a description by that name would be taken for one.
 	if (isCatalog({ name: `${named.parts[0]}.md` })) return notify(`“${title}” would be the file ${CATALOG_FILE}, which is a folder's catalog. Call the ${kind.one} something else.`, "error"), false;
 	// One already there is opened, before anything more is asked about a new one.
-	if ((await current(path)) !== null) return await start(path, "", "schema"), false;
+	const existing = await current(path);
+	if (!state.workspace || root() !== startRoot) return false;
+	if (existing !== null) return await start(path, "", "schema"), false;
 	// Which way a message goes is part of what was agreed: asked, since a wrong guess would stand as if it were known.
 	const way =
 		id === "interfaces"
@@ -844,8 +864,10 @@ export async function newSchema(id: SchemaKind["id"], inFolder?: string, initial
 					})),
 				})
 			: undefined;
+	if (!state.workspace || root() !== startRoot) return false;
 	if (id === "interfaces" && !way) return false;
 	await start(path, schemaTemplate(kind, title, { with: system, direction: way ?? undefined }), "schema");
+	if (!state.workspace || root() !== startRoot) return false;
 	return (await current(path)) !== null;
 }
 
@@ -877,6 +899,7 @@ async function schemaRows(): Promise<string> {
 /** A registry: a table of what a migration must carry across, each row with how far it has come. */
 export async function newRegistry() {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	const OTHER = "__other__";
 	const picked = await quickPick<string>({
 		title: "A registry of what?",
@@ -899,16 +922,20 @@ export async function newRegistry() {
 			},
 		],
 	});
-	if (!picked) return;
+	if (!picked || !state.workspace || root() !== startRoot) return;
 	const kind = REGISTRIES.find((r) => r.id === picked);
 	if (kind?.id === "files") return updateManifest();
 	// The database objects start from what the project's schema already says, where it is kept as SQL.
-	if (kind?.id === "database") return start(joinPath(areaFolder("registries"), kind.file), `${csvRow(kind.columns)}\n${await schemaRows()}`, "registries");
+	if (kind?.id === "database") {
+		const rows = await schemaRows();
+		if (!state.workspace || root() !== startRoot) return;
+		return start(joinPath(areaFolder("registries"), kind.file), `${csvRow(kind.columns)}\n${rows}`, "registries");
+	}
 	if (kind) return start(joinPath(areaFolder("registries"), kind.file), `${csvRow(kind.columns)}\n`, "registries");
 	const name = (await ask("What the registry lists, in a word or two"))?.trim();
-	if (!name || !slug(name)) return;
+	if (!name || !slug(name) || !state.workspace || root() !== startRoot) return;
 	const columns = (await ask("Its columns, separated by commas. A status column says how far each row has come.", "name, status, note"))?.split(",").map((c) => c.trim()).filter(Boolean);
-	if (!columns?.length) return;
+	if (!columns?.length || !state.workspace || root() !== startRoot) return;
 	await start(joinPath(areaFolder("registries"), `${slug(name).toLowerCase()}.csv`), `${csvRow(columns)}\n`, "registries");
 }
 
@@ -917,17 +944,29 @@ export async function newRegistry() {
  * editor, so it can be undone. Folder catalogs are marked out of sync rather
  * than rewritten automatically (ADR 0031).
  */
-export async function setStatus(path: string, status: string) {
-	if (isPathReadOnly(path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+export async function setStatus(path: string, status: string): Promise<boolean> {
+	if (isPathReadOnly(path)) {
+		notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		return false;
+	}
 	// Front matter is a Markdown document's: a query or a table kept in the same folder has none to set.
-	if (!isMarkdown(path)) return notify("Only a Markdown document has a status to set.", "error");
+	if (!isMarkdown(path)) {
+		notify("Only a Markdown document has a status to set.", "error");
+		return false;
+	}
 	const before = await current(path);
 	// Said, like a refused edit below: the one document of a selection goes through here, and nothing was said of it.
-	if (before === null) return notify(`Could not set the status of ${baseName(path)}: ${await whyNotRead(path)}`, "error");
+	if (before === null) {
+		notify(`Could not set the status of ${baseName(path)}: ${await whyNotRead(path)}`, "error");
+		return false;
+	}
 	let after = withFrontMatter(before, "status", status);
 	// The writer gives null for two things, and the notice says which (`frontMatterRefusal`): this one and its like
 	// below said "written over several lines" of a document whose front matter opens and is never closed.
-	if (after === null) return notify(`Could not set the status of ${baseName(path)}: ${frontMatterRefusal(before, "status")}`, "error");
+	if (after === null) {
+		notify(`Could not set the status of ${baseName(path)}: ${frontMatterRefusal(before, "status")}`, "error");
+		return false;
+	}
 	// A question that is answered says when, once: the day is part of the answer.
 	const question = docs().some((d) => d.group === "knowledge" && d.kind === "questions" && canonical(d.path) === canonical(path));
 	if (question && toneOf(status) === "done" && !one(frontMatter(after).values.answered)) {
@@ -936,18 +975,19 @@ export async function setStatus(path: string, status: string) {
 		if (dated === null) notify("The day it was answered could not be set: answered: is written over several lines. Change it in the text.", "error");
 		else after = dated;
 	}
-	if (after === before) return;
+	if (after === before) return true;
 	try {
 		await put(path, after, true);
 		setState((s) => { s.treeVersion += 1; });
 	} catch (e: any) {
 		notify(String(e?.message ?? e), "error");
-		return;
+		return false;
 	}
 
 	// Decision Supersede flow: offer to link an existing ADR OR create a new superseding ADR and cross-link both frontmatters.
 	const decisionDoc = docs().find((d) => d.group === "knowledge" && d.kind === "decisions" && canonical(d.path) === canonical(path));
 	if (decisionDoc && status.toLowerCase() === "superseded" && ready()) {
+		const startRoot = root();
 		const LINK_EXISTING = "link";
 		const CREATE = "create";
 		const picked = await quickPick<"link" | "create" | "skip">({
@@ -977,14 +1017,16 @@ export async function setStatus(path: string, status: string) {
 				},
 			],
 		});
+		if (!state.workspace || root() !== startRoot) return true;
 		if (picked === LINK_EXISTING) {
 			const allDocs = await backend.docs().catch(() => docs());
+			if (!state.workspace || root() !== startRoot) return true;
 			const others = allDocs.filter(
 				(d) => d.exists && d.group === "knowledge" && d.kind === "decisions" && !isCatalog(d) && canonical(d.path) !== canonical(path),
 			);
 			if (!others.length) {
 				notify("No other decision documents exist yet.");
-				return;
+				return true;
 			}
 			const targetDecision = await quickPick<DocFile>({
 				title: "Which existing decision supersedes this one?",
@@ -994,16 +1036,17 @@ export async function setStatus(path: string, status: string) {
 					value: d,
 					icon: "note",
 					badge: d.status ? { text: d.status, tone: toneOf(d.status) } : undefined,
-					detail: relativeTo(root(), d.path).split("\\").join("/"),
+					detail: relativeTo(startRoot, d.path).split("\\").join("/"),
 					keywords: [d.name, d.title, d.status, ...(d.tickets ?? [])].filter(Boolean).join(" "),
 				})),
 			});
-			if (!targetDecision) return;
+			if (!targetDecision || !state.workspace || root() !== startRoot) return true;
 			const oldStem = baseName(path).replace(/\.(md|markdown)$/i, "");
 			const newStem = baseName(targetDecision.path).replace(/\.(md|markdown)$/i, "");
 			let linked = false;
 			try {
 				const oldText = await current(path);
+				if (!state.workspace || root() !== startRoot) return true;
 				// A side whose field is written over several lines, or whose front matter is never closed, is not edited
 				// from here: the notice names the side that was left and why, and does not say linked for it.
 				const left: string[] = [];
@@ -1019,6 +1062,7 @@ export async function setStatus(path: string, status: string) {
 					}
 				}
 				const targetText = await current(targetDecision.path);
+				if (!state.workspace || root() !== startRoot) return true;
 				if (targetText !== null) {
 					const curSup = many(frontMatter(targetText).values.supersedes);
 					const updatedTarget = curSup.length
@@ -1039,9 +1083,11 @@ export async function setStatus(path: string, status: string) {
 			}
 		} else if (picked === CREATE) {
 			const nextTitle = (await ask(`Title for the decision that supersedes “${decisionDoc.title || baseName(path)}”`))?.trim();
+			if (!state.workspace || root() !== startRoot) return true;
 			if (nextTitle && slug(nextTitle)) {
 				const folder = joinPath(areaFolder("knowledge"), "decisions");
 				const allDocs = await backend.docs();
+				if (!state.workspace || root() !== startRoot) return true;
 				const taken = allDocs
 					.filter((d) => d.group === "knowledge" && d.kind === "decisions")
 					.map((d) => Number(/^(\d+)/.exec(baseName(d.name))?.[1] ?? 0));
@@ -1053,6 +1099,7 @@ export async function setStatus(path: string, status: string) {
 				newBody = withFrontMatter(newBody, "supersedes", oldStem) ?? newBody;
 				try {
 					const oldText = await current(path);
+					if (!state.workspace || root() !== startRoot) return true;
 					if (oldText !== null) {
 						const updatedOld = withFrontMatter(oldText, "superseded-by", newStem);
 						if (updatedOld === null) notify(`Could not write superseded-by: ${newStem} in ${baseName(path)}: ${frontMatterRefusal(oldText, "superseded-by")}`, "error");
@@ -1061,10 +1108,12 @@ export async function setStatus(path: string, status: string) {
 				} catch (e: any) {
 					notify(`Could not update superseded-by on ${baseName(path)}: ${e?.message ?? e}`, "error");
 				}
+				if (!state.workspace || root() !== startRoot) return true;
 				await start(joinPath(folder, `${newStem}.md`), newBody, "knowledge");
 			}
 		}
 	}
+	return true;
 }
 
 /**
@@ -1241,10 +1290,10 @@ function rewriteRegistryPathsInCsv(
 	pairs: readonly NormalizedMovePair[],
 	wsRoot: string,
 ): { text: string; hits: number } {
-	const parsed = parseCsv(csvText);
+	const parsed = parseCsv(csvText, { prefer: csvDelimiterForPath(regPath) });
 	if (!parsed.header.length || !parsed.rows.length) return { text: csvText, hits: 0 };
 	const fileLower = baseName(regPath).toLowerCase();
-	const isFilesManifest = fileLower === "files.csv";
+	const isFilesManifest = /^files\.(csv|tsv|tab)$/i.test(fileLower);
 	const eligibleCols = new Set<number>();
 	parsed.header.forEach((h, idx) => {
 		const col = h.text.trim().toLowerCase();
@@ -1390,6 +1439,7 @@ async function followPaths(
 	preloadedByPair?: Map<string, LinkTo[]>,
 ) {
 	if (!state.workspace) return;
+	const wsRoot = root();
 	const rawPairs = typeof fromOrPairs === "string" ? [{ from: fromOrPairs, to: toSingle! }] : [...fromOrPairs];
 	const pairs = normalizeMovePairs(rawPairs);
 	if (!pairs.length) return;
@@ -1496,9 +1546,12 @@ async function followPaths(
 		.join(" ");
 	const go = total === 1 ? "Update it" : "Update them";
 	if ((await choose(said, [go])) !== go) return;
+	if (!state.workspace || root() !== wsRoot) return;
 	let done = 0;
 	for (const [path, changes] of edits) {
+		if (!state.workspace || root() !== wsRoot) return;
 		const before = await current(path);
+		if (!state.workspace || root() !== wsRoot) return;
 		if (before === null) continue;
 		const changed = withLinkFiles(before, changes);
 		if (!changed.done) continue;
@@ -2075,13 +2128,19 @@ export async function newState() {
 /** Writes every catalog afresh from the documents in its folder. */
 export async function updateCatalogs() {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	try {
 		const files = await backend.docs();
+		if (!state.workspace || root() !== startRoot) return;
 		const changed: string[] = [];
 		for (const area of CATALOG_AREAS) {
+			if (!state.workspace || root() !== startRoot) return;
 			// The docs folder's names the catalogs under it, which this pass may have just started: listed afresh for it.
-			if (await writeCatalog(area, area === "docs" ? await backend.docs() : files, { alone: true })) changed.push(catalogSaid(area));
+			const areaFiles = area === "docs" ? await backend.docs() : files;
+			if (!state.workspace || root() !== startRoot) return;
+			if (await writeCatalog(area, areaFiles, { alone: true })) changed.push(catalogSaid(area));
 		}
+		if (!state.workspace || root() !== startRoot) return;
 		setState((s) => { s.treeVersion += 1; });
 		notify(changed.length ? `Updated ${changed.join(", ")}.` : "Every catalog already says what its folder holds.");
 	} catch (e: any) {
@@ -2177,11 +2236,14 @@ export async function staleCatalogSummaryAsync(): Promise<{ stale: DocFile[]; mi
 /** Writes the file manifest afresh from the folder: what is new, what has changed, what has gone. A person's status and notes are kept. */
 export async function updateManifest() {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	const path = joinPath(areaFolder("registries"), REGISTRIES.find((r) => r.id === "files")!.file);
 	try {
-		const own = relativeTo(root(), path).split("\\").join("/");
+		const own = relativeTo(startRoot, path).split("\\").join("/");
 		const files = (await backend.manifest()).filter((file) => file.path !== own);
+		if (!state.workspace || root() !== startRoot) return;
 		const before = await current(path);
+		if (!state.workspace || root() !== startRoot) return;
 		let change = mergeManifest(before, files);
 		if (change.changedAfterDone.length > 0) {
 			const n = change.changedAfterDone.length;
@@ -2192,15 +2254,17 @@ export async function updateManifest() {
 				`${n === 1 ? "One verified or migrated file" : `${n} verified or migrated files`} changed since its checksum was recorded (${preview}). Mark ${n === 1 ? "it" : "them"} as "changed" for re-verification?`,
 				[MARK, KEEP],
 			);
-			if (!picked) return;
+			if (!picked || !state.workspace || root() !== startRoot) return;
 			// The question was asked of the manifest as it was read before it, and its answer is for that text. What
 			// is written is made from that text too, so it is written only where the manifest still is that text: a
 			// manifest changed while the question stood open (in the editor, or on disk) was written over with the
 			// rows it had before, and what had been changed in it was gone.
 			if ((await current(path)) !== before) return notify(`${own} was changed while the question was open, so nothing was written to it. Update the file manifest again.`, "error");
+			if (!state.workspace || root() !== startRoot) return;
 			if (picked === MARK) change = mergeManifest(before, files, { markChangedAfterDone: true });
 		}
 		if (before !== change.text) await put(path, change.text, before !== null);
+		if (!state.workspace || root() !== startRoot) return;
 		setState((s) => { s.treeVersion += 1; });
 		notify(manifestSummary(change));
 		await openFile(path);
@@ -2215,13 +2279,14 @@ export async function updateManifest() {
  */
 export async function linkDocumentToTicket(ticketPath: string, key: string): Promise<void> {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	const all = docs();
 	const linkedPaths = new Set(
 		ticketWork(all, key).flatMap((group) => group.files.map((f) => canonical(f.path))),
 	);
 	linkedPaths.add(canonical(ticketPath));
 
-	const rel = (p: string) => relativeTo(root(), p).split("\\").join("/");
+	const rel = (p: string) => relativeTo(startRoot, p).split("\\").join("/");
 	const candidates = all.filter((f) => {
 		if (!f.exists || isCatalog(f)) return false;
 		if (linkedPaths.has(canonical(f.path))) return false;
@@ -2295,7 +2360,7 @@ export async function linkDocumentToTicket(ticketPath: string, key: string): Pro
 			};
 		}),
 	});
-	if (!target) return;
+	if (!target || !state.workspace || root() !== startRoot) return;
 
 	try {
 		if (target.group === "tickets") {
@@ -2311,10 +2376,10 @@ export async function linkDocumentToTicket(ticketPath: string, key: string): Pro
 					{ label: `${key} is blocked by ${otherKey}`, value: "blocked-by", icon: "warning", description: `Adds ${otherKey} to blocked-by: in ${baseName(ticketPath)}` },
 				],
 			});
-			if (!relation) return;
+			if (!relation || !state.workspace || root() !== startRoot) return;
 			if (relation === "sub") {
 				const before = await current(target.path);
-				if (before === null) return;
+				if (before === null || !state.workspace || root() !== startRoot) return;
 				const next = withFrontMatter(before, "parent", key);
 				// Null says the field is laid out over several lines, or the front matter is never closed, and the file was
 				// left alone: the link is not said to be made, and the notice says which of the two it is.
@@ -2329,7 +2394,7 @@ export async function linkDocumentToTicket(ticketPath: string, key: string): Pro
 			}
 			const field = relation === "blocks" ? "blocks" : relation === "blocked-by" ? "blocked-by" : "related";
 			const before = await current(ticketPath);
-			if (before === null) return;
+			if (before === null || !state.workspace || root() !== startRoot) return;
 			const next = addToFrontMatterList(before, field, otherKey);
 			if (next === null) {
 				notify(`Could not add ${otherKey} to ${field}: in ${baseName(ticketPath)}: ${frontMatterRefusal(before, field)}`, "error");
@@ -2342,7 +2407,7 @@ export async function linkDocumentToTicket(ticketPath: string, key: string): Pro
 		}
 		if (target.group === "specs" || target.group === "plans") {
 			const before = await current(ticketPath);
-			if (before === null) return;
+			if (before === null || !state.workspace || root() !== startRoot) return;
 			const field = target.group === "specs" ? "specs" : "plans";
 			const entry = rel(target.path);
 			const next = addToFrontMatterList(before, field, entry);
@@ -2358,7 +2423,7 @@ export async function linkDocumentToTicket(ticketPath: string, key: string): Pro
 
 		// Knowledge / schema doc: write ticket: or promote single ticket: into tickets: cleanly without duplicating keys.
 		const before = await current(target.path);
-		if (before === null) return;
+		if (before === null || !state.workspace || root() !== startRoot) return;
 		const fm = frontMatter(before);
 		const existingSingle = many(fm.values.ticket);
 		const existingMulti = many(fm.values.tickets);
@@ -2409,6 +2474,7 @@ export function refsNaming(values: readonly string[], targetPath: string, ticket
 /** Removes the YAML/JSON association between `ticketPath` (`key`) and `target`. */
 export async function unlinkDocumentFromTicket(ticketPath: string, key: string, target: DocFile): Promise<void> {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	try {
 		let changed = false;
 		// A field laid out over several lines is not edited from here. It is named afterwards: the link is written,
@@ -2421,11 +2487,12 @@ export async function unlinkDocumentFromTicket(ticketPath: string, key: string, 
 		};
 		// 1. Remove from ticket's own specs/plans/related/blocks/blocked-by/parent frontmatter.
 		const tBefore = await current(ticketPath);
+		if (!state.workspace || root() !== startRoot) return;
 		if (tBefore !== null) {
 			let tNext = tBefore;
 			const removePathField = (src: string, field: string) => {
 				let cur = src;
-				for (const v of refsNaming(many(frontMatter(src).values[field]), target.path, ticketPath, root())) cur = take(cur, field, v, ticketPath);
+				for (const v of refsNaming(many(frontMatter(src).values[field]), target.path, ticketPath, startRoot)) cur = take(cur, field, v, ticketPath);
 				return cur;
 			};
 			if (target.group === "specs") {
@@ -2444,6 +2511,7 @@ export async function unlinkDocumentFromTicket(ticketPath: string, key: string, 
 		}
 		// 2. Remove from target document's frontmatter (or plan JSON "ticket" field).
 		const dBefore = await current(target.path);
+		if (!state.workspace || root() !== startRoot) return;
 		if (dBefore !== null) {
 			if (target.group === "plans" && isPlanPath(target.path)) {
 				const parsed = parsePlan(dBefore);
@@ -2590,7 +2658,7 @@ export function registryTextWithRow(text: string, path: string, name: string, ke
 export async function addRegistryRowForTicket(key: string, initialItem?: string): Promise<void> {
 	if (!writablePrimary()) return;
 	const startRoot = root();
-	const regs = docs().filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv)$/i.test(d.name));
+	const regs = docs().filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv|tab)$/i.test(d.name));
 	if (!regs.length) return notify("No CSV registries exist yet. Create one from Docs -> New -> New registry….");
 	const reg =
 		regs.length === 1
@@ -2660,9 +2728,9 @@ async function saveDirtyUnder(targets: readonly string[]): Promise<boolean> {
 	return true;
 }
 
-/** Replaces `oldKey` with `newKey` ONLY inside the Ticket column of a CSV/TSV registry (preserving URLs, paths, and notes). */
-function replaceTicketKeyInCsv(text: string, oldKey: string, newKey: string): string {
-	const parsed = parseCsv(text);
+/** Replaces `oldKey` with `newKey` ONLY inside the Ticket column of a CSV/TSV/TAB registry (preserving URLs, paths, and notes). */
+function replaceTicketKeyInCsv(text: string, oldKey: string, newKey: string, path?: string): string {
+	const parsed = parseCsv(text, path ? { prefer: csvDelimiterForPath(path) } : undefined);
 	const col = ticketColumn(parsed);
 	if (col < 0) return text;
 	const re = new RegExp(`(?<![A-Za-z0-9_-])${oldKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_-])`, "gi");
@@ -2687,6 +2755,7 @@ export async function trashTicket(file: DocFile): Promise<void> {
 	if (!writablePrimary()) return;
 	const startRoot = root();
 	const clearActiveIfMatching = async () => {
+		if (!state.workspace || root() !== startRoot) return;
 		if (file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
 			await saveSetting({ activeTicket: null }, "workspace");
 		}
@@ -2695,9 +2764,12 @@ export async function trashTicket(file: DocFile): Promise<void> {
 	const isLayout2 = Boolean(file.ticketFolder && !isLayout1);
 	if (!file.ticketFolder) {
 		await (await import("./panels/Explorer")).trashFile(file.path);
+		if (!state.workspace || root() !== startRoot) return;
 		const stillExists = await fileExists(file.path);
+		if (!state.workspace || root() !== startRoot) return;
 		if (!stillExists) {
 			await clearActiveIfMatching().catch(() => {});
+			if (!state.workspace || root() !== startRoot) return;
 			setState((s) => { s.treeVersion += 1; });
 		}
 		return;
@@ -2916,8 +2988,8 @@ export async function renameTicket(file: DocFile): Promise<void> {
 			if (parsed.plan && typeof parsed.plan.ticket === "string" && parsed.plan.ticket.toLowerCase() === oldKey.toLowerCase()) {
 				candidates.push({ docPath, kind: "plan" });
 			}
-		} else if (doc.group === "registries" && /\.(csv|tsv)$/i.test(doc.name)) {
-			const next = replaceTicketKeyInCsv(text, oldKey, newKey);
+		} else if (doc.group === "registries" && /\.(csv|tsv|tab)$/i.test(doc.name)) {
+			const next = replaceTicketKeyInCsv(text, oldKey, newKey, docPath);
 			if (next !== text) candidates.push({ docPath, kind: "registry" });
 		} else if (isMarkdown(docPath)) {
 			let next = text;
@@ -2951,7 +3023,7 @@ export async function renameTicket(file: DocFile): Promise<void> {
 						next = printPlan({ ...parsed.plan, ticket: newKey });
 					}
 				} else if (cand.kind === "registry") {
-					const updatedCsv = replaceTicketKeyInCsv(text, oldKey, newKey);
+					const updatedCsv = replaceTicketKeyInCsv(text, oldKey, newKey, cand.docPath);
 					if (updatedCsv !== text) next = updatedCsv;
 				} else {
 					let updatedMd = text;
@@ -3173,6 +3245,7 @@ export async function promoteToKnowledge(
 	input: { title?: string; body: string; decision?: string; ticket?: string; heading?: string; sourcePlan?: string; codePath?: string },
 ): Promise<string | null> {
 	if (!writablePrimary()) return null;
+	const startRoot = root();
 	const folder = joinPath(areaFolder("knowledge"), kind);
 	const defaultTitle = input.title?.trim() || "";
 	const promptLabel =
@@ -3182,7 +3255,7 @@ export async function promoteToKnowledge(
 				? "Question title"
 				: "Reference note title";
 	const title = (await ask(promptLabel, defaultTitle))?.trim();
-	if (!title || !slug(title)) return null;
+	if (!title || !slug(title) || !state.workspace || root() !== startRoot) return null;
 	const ticket = input.ticket || ticketAtHand() || undefined;
 	const bodyText = input.body.trim();
 	const decisionText = input.decision?.trim() ?? "";
@@ -3209,6 +3282,7 @@ export async function promoteToKnowledge(
 
 	// Duplicate ADR guard: check if a decision with the same slug/title already exists before minting a new number.
 	const allDecisions = (await backend.docs()).filter((d) => d.exists && d.group === "knowledge" && d.kind === "decisions");
+	if (!state.workspace || root() !== startRoot) return null;
 	const wantedSlug = slug(title).toLowerCase();
 	const existingMatch = allDecisions.find((d) => {
 		const stem = baseName(d.name).replace(/\.(md|markdown)$/i, "").replace(/^\d+-/, "").toLowerCase();
@@ -3221,7 +3295,7 @@ export async function promoteToKnowledge(
 			`A decision with this title already exists (${baseName(existingMatch.name)}).`,
 			[OPEN_EXISTING, CREATE_NEW],
 		);
-		if (!picked) return null;
+		if (!picked || !state.workspace || root() !== startRoot) return null;
 		if (picked === OPEN_EXISTING) {
 			await openFile(existingMatch.path);
 			return existingMatch.path;
@@ -3317,17 +3391,18 @@ export function newSnippetText(title: string, language: "sql" | "ssl", selected:
 /** Saves a raw code snippet (e.g. from an Agent reply or Markdown code block) into `docs/knowledge/snippets/`. */
 export async function saveAsSnippet(code: string, langHint?: string): Promise<string | null> {
 	if (!writablePrimary()) return null;
+	const startRoot = root();
 	const cleanCode = code.replace(/\r\n/g, "\n").trim();
 	if (!cleanCode) return null;
 	const title = (await ask("What is this snippet for? (short title)"))?.trim();
-	if (!title || !slug(title)) return null;
+	if (!title || !slug(title) || !state.workspace || root() !== startRoot) return null;
 	const normLang = (langHint ?? "").trim().toLowerCase();
 	let lang: "sql" | "ssl";
 	if (normLang === "sql" || normLang === "tsql" || normLang === "plsql") lang = "sql";
 	else if (normLang === "ssl") lang = "ssl";
 	else {
 		const picked = await choose("Save snippet as which language?", ["SSL", "SQL"]);
-		if (!picked) return null;
+		if (!picked || !state.workspace || root() !== startRoot) return null;
 		lang = picked === "SQL" ? "sql" : "ssl";
 	}
 	const folder = joinPath(areaFolder("knowledge"), "snippets");
@@ -3340,8 +3415,9 @@ export async function saveAsSnippet(code: string, langHint?: string): Promise<st
 /** Promotes an answered Question document into a numbered Decision ADR pre-filled with the question & answer. */
 export async function promoteQuestionToDecision(questionPath: string): Promise<void> {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	const text = await current(questionPath);
-	if (text === null) return;
+	if (text === null || !state.workspace || root() !== startRoot) return;
 	const fm = frontMatter(text);
 	const doc = docs().find((d) => canonical(d.path) === canonical(questionPath));
 	const qTitle = doc?.title || baseName(questionPath).replace(/\.(md|markdown)$/i, "");
@@ -3352,11 +3428,12 @@ export async function promoteQuestionToDecision(questionPath: string): Promise<v
 	const context = answerMatch ? cleanBody.slice(0, answerMatch.index).trim() : cleanBody;
 	const qStem = baseName(questionPath).replace(/\.(md|markdown)$/i, "");
 	const title = (await ask("Decision title for this settled question", qTitle.replace(/\?+$/, "")))?.trim();
-	if (!title || !slug(title)) return;
+	if (!title || !slug(title) || !state.workspace || root() !== startRoot) return;
 	const folder = joinPath(areaFolder("knowledge"), "decisions");
 	const taken = (await backend.docs())
 		.filter((d) => d.group === "knowledge" && d.kind === "decisions")
 		.map((d) => Number(/^(\d+)/.exec(baseName(d.name))?.[1] ?? 0));
+	if (!state.workspace || root() !== startRoot) return;
 	const number = String(Math.max(0, ...taken) + 1).padStart(4, "0");
 	const dest = joinPath(folder, `${number}-${slug(title)}.md`);
 	const header = decisionTemplate({ title, date: today(), ticket }).replace(/## Context[\s\S]*$/, "");
@@ -3382,10 +3459,11 @@ export async function promoteQuestionToDecision(questionPath: string): Promise<v
 /** Appends a dated note (e.g. an Agent reply) to a ticket's Markdown document. */
 export async function appendNoteToTicket(key: string, noteMarkdown: string): Promise<void> {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	const target = docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase());
 	if (!target) return notify(`Ticket ${key} was not found.`, "error");
 	const before = await current(target.path);
-	if (before === null) return;
+	if (before === null || !state.workspace || root() !== startRoot) return;
 	const sep = before.endsWith("\n") ? "\n" : "\n\n";
 	const next = `${before}${sep}## Agent note (${today()})\n\n${noteMarkdown.trim()}\n`;
 	try {
@@ -3441,6 +3519,7 @@ function sqlNonTableObjectsToMarkdown(
  */
 export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?: string): Promise<void> {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	let sourcePath = sqlPath;
 	if (!sourcePath) {
 		const sqlFiles = docs().filter((d) => d.exists && d.group === "schema" && /\.(sql|ddl|pks|pkb)$/i.test(d.name));
@@ -3448,10 +3527,10 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 		if (!sqlFiles.length) {
 			const browsed = await browseWorkspaceFile({
 				title: "Choose a SQL/DDL file to document",
-				root: root(),
+				root: startRoot,
 				initialDir: schemaFolder(),
 			});
-			if (!browsed) return;
+			if (!browsed || !state.workspace || root() !== startRoot) return;
 			sourcePath = browsed.path;
 		} else {
 			const picked = await quickPick<string>({
@@ -3462,7 +3541,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 						label: baseName(f.name),
 						value: f.path,
 						file: baseName(f.name),
-						detail: relativeTo(root(), f.path).split("\\").join("/"),
+						detail: relativeTo(startRoot, f.path).split("\\").join("/"),
 						keywords: `${f.name} ${f.title ?? ""}`,
 					})),
 					{
@@ -3473,14 +3552,14 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 					},
 				],
 			});
-			if (!picked) return;
+			if (!picked || !state.workspace || root() !== startRoot) return;
 			if (picked === BROWSE) {
 				const browsed = await browseWorkspaceFile({
 					title: "Choose a SQL/DDL file to document",
-					root: root(),
+					root: startRoot,
 					initialDir: schemaFolder(),
 				});
-				if (!browsed) return;
+				if (!browsed || !state.workspace || root() !== startRoot) return;
 				sourcePath = browsed.path;
 			} else {
 				sourcePath = picked;
@@ -3489,14 +3568,17 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 	}
 	if (!sourcePath) return;
 	const sqlText = await current(sourcePath);
+	if (!state.workspace || root() !== startRoot) return;
 	if (sqlText === null) return notify("Could not read the SQL file.", "error");
 	const tables = parseCreateTables(sqlText, { includeStandaloneAlter: true });
-	const relSql = relativeTo(root(), sourcePath).split("\\").join("/");
+	const relSql = relativeTo(startRoot, sourcePath).split("\\").join("/");
 	const schemaEntries = await backend.list(schemaFolder()).catch(() => []);
+	if (!state.workspace || root() !== startRoot) return;
 	const dbFolderEntry = schemaEntries.find((e) => e.kind === "dir" && e.name.toLowerCase() === "database");
 	const existingDbDoc = docs().find((d) => d.exists && d.group === "schema" && d.kind === "database" && d.name.includes("/"));
 	const dbSubfolder = dbFolderEntry?.name || existingDbDoc?.name.split(/[\\/]/)[0] || "database";
 	const directTargetMd = targetDocPath ? await current(targetDocPath) : null;
+	if (!state.workspace || root() !== startRoot) return;
 
 	// Handle Views, Stored Procedures, Functions, Triggers, Packages, Sequences, Synonyms, and Types when no CREATE TABLE exists.
 	if (!tables.length) {
@@ -3512,13 +3594,14 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 		} else {
 			const defaultName = objects.length === 1 ? objects[0]!.bareName : baseName(sourcePath).replace(/\.[^.]+$/, "");
 			const name = (await ask(`Schema document name (saved under ${state.project!.schema}/${dbSubfolder}/)`, defaultName))?.trim();
-			if (!name) return;
+			if (!name || !state.workspace || root() !== startRoot) return;
 			const named = typedParts(name, "file");
 			if ("problem" in named || named.parts.length !== 1) return notify("Give a single valid filename.", "error");
 			dest = joinPath(schemaFolder(), dbSubfolder, `${named.parts[0]}.md`);
 			docTitle = objects.length === 1 ? objects[0]!.bareName : name;
 		}
 		const existingMd = dest === targetDocPath ? directTargetMd : await current(dest);
+		if (!state.workspace || root() !== startRoot) return;
 		if (existingMd !== null) {
 			const missingObjs = objects.filter(
 				(o) => !existingMd.toLowerCase().includes(o.bareName.toLowerCase()) && !existingMd.toLowerCase().includes(o.name.toLowerCase()),
@@ -3561,7 +3644,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 	} else {
 		const defaultName = tables.length === 1 ? tables[0]!.tableName : baseName(sourcePath).replace(/\.[^.]+$/, "");
 		const name = (await ask(`Table document name (saved under ${state.project!.schema}/${dbSubfolder}/)`, defaultName))?.trim();
-		if (!name) return;
+		if (!name || !state.workspace || root() !== startRoot) return;
 		const named = typedParts(name, "file");
 		if ("problem" in named || named.parts.length !== 1) return notify("Give a single valid filename.", "error");
 		dest = joinPath(schemaFolder(), dbSubfolder, `${named.parts[0]}.md`);
@@ -3569,6 +3652,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 	}
 
 	const existingMd = dest === targetDocPath ? directTargetMd : await current(dest);
+	if (!state.workspace || root() !== startRoot) return;
 	if (existingMd !== null) {
 		// Unify dropped/modified detection via `diffSqlAgainstSchemaMarkdown` so already-tagged
 		// `[deprecated / dropped in SQL]` rows are never re-prompted.
@@ -3589,9 +3673,10 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 				`${dropped.length} documented ${dropped.length === 1 ? "column is" : "columns are"} no longer in ${baseName(sourcePath)}: ${droppedPreview}.${modNote} Existing rows are preserved — how should dropped columns be handled?`,
 				[MARK_DROPPED, KEEP],
 			);
-			if (!action) return;
+			if (!action || !state.workspace || root() !== startRoot) return;
 			markDropped = action === MARK_DROPPED;
 			latestMd = (await current(dest)) ?? existingMd;
+			if (!state.workspace || root() !== startRoot) return;
 		}
 
 		const targetTables = filterSqlTablesForMarkdown(tables, latestMd);
@@ -3943,7 +4028,7 @@ function fenceEmbeddedCode(text: string, filePath: string): string {
 											? "yaml"
 											: ext === "toml"
 												? "toml"
-												: ext === "csv" || ext === "tsv"
+												: ext === "csv" || ext === "tsv" || ext === "tab"
 													? "csv"
 													: "";
 	const clean = text.replace(/\r\n/g, "\n").replace(/\n+$/, "");
@@ -4335,6 +4420,15 @@ function downloadBlobFile(filename: string, content: string, mime: string) {
 	setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+/** Computes current export & settings write capabilities for Docs / Markdown Inspector / Command Palette gating (ADR 0056). */
+function exportCaps() {
+	return docsExportCapabilities({
+		inApp,
+		primaryReadOnly: isPrimaryReadOnly(),
+		workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+	});
+}
+
 /** Saves an exported file into the workspace in desktop Electrobun builds, or downloads via Blob in browser builds. */
 async function saveExportFile(
 	defaultRelPath: string,
@@ -4342,9 +4436,12 @@ async function saveExportFile(
 	content: string | ((destPath: string) => string | Promise<string>),
 	mime: string,
 ): Promise<boolean> {
-	const { inApp } = await import("./backend");
-	if (inApp && state.workspace?.root) {
-		const startRoot = state.workspace.root;
+	const startRoot = state.workspace?.root;
+	if (inApp && startRoot) {
+		if (isPrimaryReadOnly()) {
+			notify("Cannot save export inside a read-only Primary folder.", "error");
+			return false;
+		}
 		const picked = (await ask("Save export to (path in workspace)", defaultRelPath))?.trim();
 		if (!picked) return false;
 		if (!state.workspace || state.workspace.root !== startRoot) return false;
@@ -4354,8 +4451,13 @@ async function saveExportFile(
 			notify("Export path must stay inside the workspace.", "error");
 			return false;
 		}
+		if (isPathReadOnly(dest)) {
+			notify("Cannot save export inside a read-only workspace folder.", "error");
+			return false;
+		}
 		try {
 			const exists = await fileExists(dest);
+			if (!state.workspace || state.workspace.root !== startRoot) return false;
 			if (exists) {
 				const OVERWRITE = "Overwrite file";
 				if ((await choose(`${relativeTo(startRoot, dest)} already exists. Overwrite it?`, [OVERWRITE], { danger: OVERWRITE })) !== OVERWRITE) {
@@ -4365,6 +4467,7 @@ async function saveExportFile(
 			}
 			// Compute payload BEFORE creating or touching any file on disk.
 			const payload = typeof content === "function" ? await content(dest) : content;
+			if (!state.workspace || state.workspace.root !== startRoot) return false;
 			const openKey = canonical(dest);
 			await changingOnDisk(dest, async () => {
 				if (!exists) await backend.create(dest, "file");
@@ -4372,6 +4475,7 @@ async function saveExportFile(
 				await backend.write(dest, payload);
 				if (documents.get(openKey)) await revert(openKey);
 			});
+			if (!state.workspace || state.workspace.root !== startRoot) return false;
 			setState((s) => { s.treeVersion += 1; });
 			notify(`Saved export to ${relativeTo(startRoot, dest)}.`);
 			return true;
@@ -4380,8 +4484,9 @@ async function saveExportFile(
 			return false;
 		}
 	}
-	const fallbackDest = state.workspace?.root ? resolvePath(state.workspace.root, defaultRelPath) : defaultRelPath;
+	const fallbackDest = startRoot ? resolvePath(startRoot, defaultRelPath) : defaultRelPath;
 	const payload = typeof content === "function" ? await content(fallbackDest) : content;
+	if (state.workspace?.root !== startRoot) return false;
 	downloadBlobFile(filename, payload, mime);
 	notify(`Exported ${filename}.`);
 	return true;
@@ -4569,7 +4674,7 @@ async function buildDeploymentRunbookData(options: {
 	if (filesCsv) {
 		const csvText = await current(filesCsv.path);
 		if (csvText) {
-			const parsed = parseCsv(csvText);
+			const parsed = parseCsv(csvText, { prefer: csvDelimiterForPath(filesCsv.path) });
 			const lower = parsed.header.map((h) => h.text.trim().toLowerCase());
 			const pathIdx = Math.max(0, lower.findIndex((h) => h === "path" || h === "file"));
 			const shaIdx = lower.findIndex((h) => h === "sha256" || h === "sha-256" || h === "checksum" || h === "hash");
@@ -4597,7 +4702,7 @@ async function buildDeploymentRunbookData(options: {
 	if (jobsCsv && scripts.length) {
 		const csvText = await current(jobsCsv.path);
 		if (csvText) {
-			const parsed = parseCsv(csvText);
+			const parsed = parseCsv(csvText, { prefer: csvDelimiterForPath(jobsCsv.path) });
 			const lower = parsed.header.map((h) => h.text.trim().toLowerCase());
 			const nameIdx = Math.max(0, lower.findIndex((h) => h === "job" || h === "name"));
 			const runsIdx = lower.findIndex((h) => h === "runs" || h === "schedule" || h === "cron");
@@ -4641,22 +4746,34 @@ async function saveDocxExport(
 		notify("Open a workspace folder before exporting to Word (.docx).", "error");
 		return false;
 	}
+	if (isPrimaryReadOnly()) {
+		notify("Cannot save Word export inside a read-only Primary folder.", "error");
+		return false;
+	}
+	const startRoot = state.workspace.root;
 	const picked = (await ask("Save Word document to (path in workspace)", defaultRelPath))?.trim();
 	if (!picked) return false;
+	if (!state.workspace || state.workspace.root !== startRoot) return false;
 	const cleanRel = picked.replace(/\\/g, "/").replace(/^\/+/, "");
 	const withExt = /\.docx$/i.test(cleanRel) ? cleanRel : `${cleanRel}.docx`;
-	const dest = resolvePath(state.workspace.root, withExt);
-	if (!isInside(state.workspace.root, dest)) {
+	const dest = resolvePath(startRoot, withExt);
+	if (!isInside(startRoot, dest)) {
 		notify("Export path must stay inside the workspace.", "error");
 		return false;
 	}
+	if (isPathReadOnly(dest)) {
+		notify("Cannot save Word export inside a read-only workspace folder.", "error");
+		return false;
+	}
 	try {
-		const sizes = await backend.sizes([dest]).catch(() => ({} as Record<string, number>));
-		if (dest in sizes) {
+		const exists = await fileExists(dest);
+		if (!state.workspace || state.workspace.root !== startRoot) return false;
+		if (exists) {
 			const OVERWRITE = "Overwrite file";
-			if ((await choose(`${relativeTo(state.workspace.root, dest)} already exists. Overwrite it?`, [OVERWRITE], { danger: OVERWRITE })) !== OVERWRITE) {
+			if ((await choose(`${relativeTo(startRoot, dest)} already exists. Overwrite it?`, [OVERWRITE], { danger: OVERWRITE })) !== OVERWRITE) {
 				return false;
 			}
+			if (!state.workspace || state.workspace.root !== startRoot) return false;
 		}
 		const meta = options?.meta ?? extractExportMeta(markdown);
 		const baseDocPath = options?.baseDocPath ?? (options?.baseDir ? joinPath(options.baseDir, "doc.md") : joinPath(docsFolder(), "INDEX.md"));
@@ -4664,6 +4781,7 @@ async function saveDocxExport(
 			rasterizeMermaidPngsForDocx(markdown),
 			rasterizeVectorAndWebpImagesForDocx(markdown, baseDocPath),
 		]);
+		if (!state.workspace || state.workspace.root !== startRoot) return false;
 		const res = await backend.exportDocx({
 			path: dest,
 			title,
@@ -4678,8 +4796,9 @@ async function saveDocxExport(
 			...(options?.toc !== undefined ? { toc: options.toc } : {}),
 			headerFooter: options?.headerFooter ?? true,
 		});
+		if (!state.workspace || state.workspace.root !== startRoot) return false;
 		setState((s) => { s.treeVersion += 1; });
-		notify(`Saved Word document to ${relativeTo(state.workspace.root, res.path)}.`, "info", {
+		notify(`Saved Word document to ${relativeTo(startRoot, res.path)}.`, "info", {
 			label: "Open externally",
 			run: () => void backend.openExternal(res.path),
 		});
@@ -4731,7 +4850,18 @@ export async function exportDocAs(
 	path: string,
 	format: "html-copy" | "jira-copy" | "html-download" | "print" | "docx",
 ): Promise<void> {
+	const caps = exportCaps();
+	if (format === "docx" && !caps.canExportDocx) {
+		notify("Cannot save Word export inside a read-only Primary folder.", "error");
+		return;
+	}
+	if (format === "html-download" && !caps.canExportTextOrHtml) {
+		notify("Cannot save HTML export inside a read-only Primary folder.", "error");
+		return;
+	}
+	const startRoot = state.workspace?.root;
 	const text = await current(path);
+	if (state.workspace?.root !== startRoot) return;
 	if (text === null) return notify("Could not read the document.", "error");
 	const fm = frontMatter(text);
 	const title = one(fm.values.title) || baseName(path).replace(/\.(md|markdown)$/i, "");
@@ -4742,6 +4872,7 @@ export async function exportDocAs(
 
 	if (format === "jira-copy") {
 		const expanded = await expandTransclusionsForExport(text, path);
+		if (state.workspace?.root !== startRoot) return;
 		const withFootnotes = transformMarkdownFootnotes(frontMatter(expanded).body, "jira");
 		const jira = markdownToJira(withFootnotes);
 		const { copyText } = await import("./commands");
@@ -4751,6 +4882,7 @@ export async function exportDocAs(
 
 	if (format === "docx") {
 		const expanded = await expandTransclusionsForExport(text, path);
+		if (state.workspace?.root !== startRoot) return;
 		const docsRel = (state.project?.docs ?? "docs").replace(/^[./\\]+|[\\/]+$/g, "");
 		await saveDocxExport(`${docsRel}/exports/${stem}.docx`, title, subtitle, expanded, {
 			baseDir: dirName(path),
@@ -4775,6 +4907,7 @@ export async function exportDocAs(
 	}
 
 	const bodyHtml = await renderCleanHtmlForExport(text, path);
+	if (state.workspace?.root !== startRoot) return;
 
 	if (format === "html-copy") {
 		const styledHtml = inlineExportStyles(bodyHtml);
@@ -4805,7 +4938,14 @@ export async function exportDocAs(
 /** Assembles and exports a complete Ticket Release Packet (HTML, Markdown, or Word .docx) rolling up recursive descendants, tests, governance metadata, & Readiness Gate. */
 export async function exportTicketPacket(ticketPath: string, key: string, format: "html" | "markdown" | "docx"): Promise<void> {
 	if (!ready()) return;
+	const caps = exportCaps();
+	if (format === "docx" ? !caps.canExportDocx : !caps.canExportTextOrHtml) {
+		notify("Cannot save Release Packet export inside a read-only Primary folder.", "error");
+		return;
+	}
+	const startRoot = root();
 	const ticketText = await current(ticketPath);
+	if (!state.workspace || root() !== startRoot) return;
 	if (ticketText === null) return notify("Could not read the ticket.", "error");
 	const allDocs = docs();
 	const ticketDoc = allDocs.find((d) => canonical(d.path) === canonical(ticketPath));
@@ -4888,7 +5028,7 @@ export async function exportTicketPacket(ticketPath: string, key: string, format
 	for (const reg of regDocs) {
 		const csvText = await current(reg.path);
 		if (!csvText) continue;
-		const parsed = parseCsv(csvText);
+		const parsed = parseCsv(csvText, { prefer: csvDelimiterForPath(reg.path) });
 		const tCol = ticketColumn(parsed);
 		if (tCol < 0) continue;
 		const matched = parsed.rows
@@ -4959,6 +5099,7 @@ export async function exportTicketPacket(ticketPath: string, key: string, format
 		...(headSha ? { currentGitSha: headSha } : {}),
 	});
 
+	if (!state.workspace || root() !== startRoot) return;
 	const docsRel = (state.project?.docs ?? "docs").replace(/^[./\\]+|[\\/]+$/g, "");
 	const exportDir = ticketDoc?.ticketFolder
 		? `${relativeTo(root(), ticketDoc.ticketFolder).split("\\").join("/")}/exports`
@@ -5016,7 +5157,14 @@ export async function exportDeploymentManifest(
 	format: "markdown" | "csv" | "html" | "docx",
 ): Promise<void> {
 	if (!ready()) return;
+	const caps = exportCaps();
+	if (format === "docx" ? !caps.canExportDocx : !caps.canExportTextOrHtml) {
+		notify("Cannot save Deployment Manifest export inside a read-only Primary folder.", "error");
+		return;
+	}
+	const startRoot = root();
 	const ticketText = await current(ticketPath);
+	if (!state.workspace || root() !== startRoot) return;
 	if (ticketText === null) return notify("Could not read the ticket.", "error");
 	const allDocs = docs();
 	const ticketDoc = allDocs.find((d) => canonical(d.path) === canonical(ticketPath));
@@ -5089,10 +5237,10 @@ export async function exportDeploymentManifest(
 
 	// 3. Affected CSV registry rows across every ticket in scope.
 	const registries: { title: string; headers: string[]; rows: string[][] }[] = [];
-	for (const reg of allDocs.filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv)$/i.test(d.name))) {
+	for (const reg of allDocs.filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv|tab)$/i.test(d.name))) {
 		const csvText = await current(reg.path);
 		if (!csvText) continue;
-		const parsed = parseCsv(csvText);
+		const parsed = parseCsv(csvText, { prefer: csvDelimiterForPath(reg.path) });
 		const tCol = ticketColumn(parsed);
 		if (tCol < 0) continue;
 		const matched = parsed.rows
@@ -5168,6 +5316,7 @@ export async function exportDeploymentManifest(
 		checksums,
 		wsRoot,
 	});
+	if (!state.workspace || root() !== startRoot) return;
 
 	const manifestInput = {
 		projectName: state.project?.name || state.workspace?.name || "Project",
@@ -5218,6 +5367,7 @@ export async function exportDeploymentManifest(
 		}
 	}
 
+	if (!state.workspace || root() !== startRoot) return;
 	const docsRel = (state.project?.docs ?? "docs").replace(/^[./\\]+|[\\/]+$/g, "");
 	const exportDir = ticketDoc?.ticketFolder
 		? `${relativeTo(root(), ticketDoc.ticketFolder).split("\\").join("/")}/exports`
@@ -5255,6 +5405,7 @@ export async function exportDeploymentManifest(
 
 	if (format === "docx") {
 		const expanded = await expandTransclusionsForExport(manifestMd, ticketPath);
+		if (!state.workspace || root() !== startRoot) return;
 		const subtitle = state.project?.name ? `${state.project.name} · Generated ${today()}` : `Generated ${today()}`;
 		await saveDocxExport(`${exportDir}/${key}-deployment-manifest.docx`, `${key}: ${ticketDoc?.title || key} — Deployment Manifest`, subtitle, expanded, {
 			baseDir: dirName(ticketPath),
@@ -5320,7 +5471,7 @@ export async function closeoutTicket(ticketPath: string, key: string): Promise<v
 
 	// 1. Mark ticket status `done` if not already.
 	if (toneOf(ticketDoc?.status) !== "done") {
-		await setStatus(ticketPath, "done");
+		if (!(await setStatus(ticketPath, "done"))) return;
 	}
 
 	// 2. Append dated bullet to `docs/STATE.md` (creating it from template if absent, honoring existing casing on Linux).
@@ -5604,6 +5755,7 @@ export async function renameTagAcrossWorkspace(oldTag: string): Promise<void> {
 			}
 		}
 	}
+	if (!state.workspace || root() !== startRoot) return;
 	if (changedCount) {
 		setState((s) => { s.treeVersion += 1; });
 		notify(`Renamed #${cleanOld} to #${typed} in ${changedCount} ${changedCount === 1 ? "document" : "documents"}${failedCount ? ` (${failedCount} failed)` : ""}.`);
@@ -5613,8 +5765,14 @@ export async function renameTagAcrossWorkspace(oldTag: string): Promise<void> {
 /** Sets (or clears) the persisted workspace-level active ticket coordinating Agent, Git, Search, Docs, Graph & Explorer. */
 export async function setActiveTicket(key: string | null): Promise<void> {
 	if (!state.workspace) return;
+	if (isWorkspaceSettingsReadOnly()) {
+		notify("Cannot change the active ticket because workspace settings are read-only.", "error");
+		return;
+	}
+	const startRoot = state.workspace.root;
 	const clean = key?.trim() || null;
-	await saveSetting({ activeTicket: clean }, "workspace");
+	const saved = await saveSetting({ activeTicket: clean }, "workspace");
+	if (!saved || state.workspace?.root !== startRoot) return;
 	notify(clean ? `Active ticket set to ${clean} (Agent, Git, Search & Graph follow it).` : "Cleared active ticket focus.");
 }
 
@@ -5688,7 +5846,7 @@ export async function pickActiveTicket(): Promise<void> {
 		items,
 		empty: "No matching tickets.",
 	});
-	if (!picked) return;
+	if (!picked || !state.workspace || state.workspace.root !== root) return;
 	if (picked.kind === "open" && curDoc) return void openFile(curDoc.path);
 	if (picked.kind === "browse" && curDoc?.ticketFolder) {
 		const { browseFolderInExplorer } = await import("./panels/Explorer");
@@ -5910,6 +6068,12 @@ export async function exportReleaseBundle(
 	options?: { release?: string; tickets?: DocFile[] },
 ): Promise<void> {
 	if (!ready()) return;
+	const caps = exportCaps();
+	if (format === "docx" ? !caps.canExportDocx : format ? !caps.canExportTextOrHtml : !caps.canExportTextOrHtml && !caps.canExportDocx) {
+		notify("Cannot save Release Bundle exports inside a read-only Primary folder.", "error");
+		return;
+	}
+	const startRoot = root();
 	const allDocs = docs();
 	const allTickets = allDocs.filter((d) => d.exists && d.group === "tickets" && !isCatalog(d) && d.ticket);
 	if (!allTickets.length) return notify("No tickets exist in this project yet.");
@@ -5996,6 +6160,7 @@ export async function exportReleaseBundle(
 			})),
 		});
 		if (!chosenScope) return;
+		if (!state.workspace || root() !== startRoot) return;
 		defaultReleaseName = chosenScope.defaultName;
 
 		if (chosenScope.custom) {
@@ -6024,6 +6189,7 @@ export async function exportReleaseBundle(
 				})),
 			});
 			if (!pickedTickets || !pickedTickets.length) return;
+			if (!state.workspace || root() !== startRoot) return;
 			baseTickets = pickedTickets;
 			const sharedRels = [...new Set(baseTickets.map((t) => t.release?.trim()).filter((r): r is string => Boolean(r)))];
 			if (sharedRels.length === 1) defaultReleaseName = sharedRels[0]!;
@@ -6035,6 +6201,7 @@ export async function exportReleaseBundle(
 
 	const releaseName = (await ask("Release name or version label", defaultReleaseName))?.trim();
 	if (!releaseName) return;
+	if (!state.workspace || root() !== startRoot) return;
 
 	// Roll up descendants of every selected ticket (excluding dropped/cancelled) and deduplicate.
 	const scopedMap = new Map<string, DocFile>();
@@ -6057,6 +6224,7 @@ export async function exportReleaseBundle(
 	let commits: ReleaseBundleCommit[] | undefined;
 	let gitRange: { from: string; to: string } | undefined;
 	const tags = await backend.gitTags().catch(() => []);
+	if (!state.workspace || root() !== startRoot) return;
 	if (tags.length) {
 		const pickedTag = await quickPick<string>({
 			title: "Include local Git commits since a previous tag?",
@@ -6074,9 +6242,11 @@ export async function exportReleaseBundle(
 			],
 		});
 		if (!pickedTag) return;
+		if (!state.workspace || root() !== startRoot) return;
 		if (pickedTag !== "__none__") {
 			gitRange = { from: pickedTag, to: "HEAD" };
 			const log = await backend.gitRangeLog(pickedTag, "HEAD", 150).catch(() => []);
+			if (!state.workspace || root() !== startRoot) return;
 			if (log.length) commits = log;
 		}
 	}
@@ -6088,13 +6258,16 @@ export async function exportReleaseBundle(
 			placeholder: "Choose export format…",
 			searchable: false,
 			items: [
-				{ label: "Word (.docx)", value: "docx", icon: "file", description: "Formatted Word dossier with TOC, tables, and embedded diagrams" },
+				...(caps.canExportDocx
+					? [{ label: "Word (.docx)", value: "docx" as const, icon: "file" as const, description: "Formatted Word dossier with TOC, tables, and embedded diagrams" }]
+					: []),
 				{ label: "HTML (Print / PDF)", value: "html", icon: "eye", description: "Standalone print-ready HTML with embedded images and Mermaid SVGs" },
 				{ label: "Markdown (.md)", value: "markdown", icon: "note", description: "Portable Git-friendly Markdown bundle" },
 				{ label: "CSV (.csv)", value: "csv", icon: "table", description: "Flat CAB / ServiceNow / Excel artifact manifest with SHA-256 checksums" },
 			],
 		});
 		if (!pickedFmt) return;
+		if (!state.workspace || root() !== startRoot) return;
 		chosenFormat = pickedFmt;
 	}
 
@@ -6111,6 +6284,7 @@ export async function exportReleaseBundle(
 			],
 		});
 		if (!pickedOut) return;
+		if (!state.workspace || root() !== startRoot) return;
 		outputChoice = pickedOut;
 	}
 
@@ -6130,6 +6304,7 @@ export async function exportReleaseBundle(
 		backend.manifest().catch(() => []),
 		loadWorkspaceTestRuns(allDocs),
 	]);
+	if (!state.workspace || root() !== startRoot) return;
 	const gitFiles = gitStatus()?.files;
 
 	const bundleTickets: ReleaseBundleTicket[] = [];
@@ -6204,10 +6379,10 @@ export async function exportReleaseBundle(
 	}
 
 	const registries: { title: string; headers: string[]; rows: string[][] }[] = [];
-	for (const reg of allDocs.filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv)$/i.test(d.name))) {
+	for (const reg of allDocs.filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv|tab)$/i.test(d.name))) {
 		const csvText = await current(reg.path);
 		if (!csvText) continue;
-		const parsed = parseCsv(csvText);
+		const parsed = parseCsv(csvText, { prefer: csvDelimiterForPath(reg.path) });
 		const tCol = ticketColumn(parsed);
 		if (tCol < 0) continue;
 		const matched = parsed.rows
@@ -6244,6 +6419,7 @@ export async function exportReleaseBundle(
 		checksums,
 		wsRoot,
 	});
+	if (!state.workspace || root() !== startRoot) return;
 
 	const changeControls = [...new Set(scopeDocs.map((d) => d.changeControl?.trim()).filter((c): c is string => Boolean(c)))];
 	const bundleInput: ReleaseBundleInput = {
@@ -6281,6 +6457,7 @@ export async function exportReleaseBundle(
 	}
 
 	const writeArtifact = async (kind: "bundle" | "notes", title: string, md: string) => {
+		if (!state.workspace || root() !== startRoot) return;
 		const suffix = kind === "bundle" ? "release-bundle" : "release-notes";
 		if (chosenFormat === "markdown") {
 			await saveExportFile(`${docsRel}/exports/${fileSlug}-${suffix}.md`, `${fileSlug}-${suffix}.md`, md, "text/markdown;charset=utf-8");
@@ -6306,6 +6483,7 @@ export async function exportReleaseBundle(
 	if (outputChoice === "both" || outputChoice === "bundle") {
 		await writeArtifact("bundle", `${releaseName} — Release Bundle`, assembleReleaseBundleMarkdown(bundleInput));
 	}
+	if (!state.workspace || root() !== startRoot) return;
 	if (outputChoice === "both" || outputChoice === "notes") {
 		await writeArtifact("notes", `${releaseName} — Release Notes`, assembleReleaseNotesMarkdown(bundleInput));
 	}
@@ -6321,6 +6499,12 @@ export async function exportRtm(
 	options?: { release?: string; tickets?: DocFile[] },
 ): Promise<void> {
 	if (!ready()) return;
+	const caps = exportCaps();
+	if (format === "docx" ? !caps.canExportDocx : format ? !caps.canExportTextOrHtml : !caps.canExportTextOrHtml && !caps.canExportDocx) {
+		notify("Cannot save Traceability Matrix exports inside a read-only Primary folder.", "error");
+		return;
+	}
+	const startRoot = root();
 	const allDocs = docs();
 	const allTickets = allDocs.filter((d) => d.exists && d.group === "tickets" && !isCatalog(d) && d.ticket);
 	if (!allTickets.length) return notify("No tickets exist in this project yet.");
@@ -6397,6 +6581,7 @@ export async function exportRtm(
 			})),
 		});
 		if (!hit) return;
+		if (!state.workspace || root() !== startRoot) return;
 		selectedTickets = hit.tickets;
 		scopeSlug = hit.slug;
 		scopeTitle = hit.title;
@@ -6410,12 +6595,15 @@ export async function exportRtm(
 			searchable: false,
 			items: [
 				{ label: "CSV (.csv)", value: "csv", icon: "table", description: "Spreadsheet / QMS audit import with validation evidence columns" },
-				{ label: "Word (.docx)", value: "docx", icon: "file", description: "Formatted Word RTM dossier with table of contents" },
+				...(caps.canExportDocx
+					? [{ label: "Word (.docx)", value: "docx" as const, icon: "file" as const, description: "Formatted Word RTM dossier with table of contents" }]
+					: []),
 				{ label: "HTML (Print / PDF)", value: "html", icon: "eye", description: "Standalone print-ready HTML matrix" },
 				{ label: "Markdown (.md)", value: "markdown", icon: "note", description: "ADR-0008-compliant Markdown traceability matrix" },
 			],
 		});
 		if (!pickedFmt) return;
+		if (!state.workspace || root() !== startRoot) return;
 		chosenFormat = pickedFmt;
 	}
 
@@ -6423,6 +6611,7 @@ export async function exportRtm(
 		backend.gitHeadSha().catch(() => null),
 		loadWorkspaceTestRuns(allDocs),
 	]);
+	if (!state.workspace || root() !== startRoot) return;
 	const rows = buildRtmRows({
 		docs: allDocs,
 		tickets: selectedTickets,
@@ -6504,6 +6693,7 @@ export async function importLegacyDoc(
 	explicitSourcePath?: string,
 ): Promise<void> {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	let group = targetGroup;
 	if (!group) {
 		const picked = await quickPick<"docs" | "specs" | "knowledge" | "schema">({
@@ -6517,7 +6707,7 @@ export async function importLegacyDoc(
 				{ label: "Schema (Database)", value: "schema", icon: "database", detail: `${areaSaid("schema")}/database/`, description: "Database & data contract docs" },
 			],
 		});
-		if (!picked) return;
+		if (!picked || !state.workspace || root() !== startRoot) return;
 		group = picked;
 	}
 
@@ -6532,29 +6722,30 @@ export async function importLegacyDoc(
 
 	const configuredAttach = state.settings.attachmentsFolder?.trim();
 	const attachmentsDir = configuredAttach
-		? resolvePath(root(), configuredAttach.replace(/\\/g, "/").replace(/^\/+/, ""))
+		? resolvePath(startRoot, configuredAttach.replace(/\\/g, "/").replace(/^\/+/, ""))
 		: joinPath(docsFolder(), "attachments");
 
 	let sourcePath = explicitSourcePath?.trim() || undefined;
 	if (!sourcePath && state.info?.host !== "app") {
 		const typed = (await ask("Full path to the .docx, .html, or .md file to import"))?.trim();
-		if (!typed) return;
+		if (!typed || !state.workspace || root() !== startRoot) return;
 		sourcePath = typed.replace(/^(["'])(.*)\1$/, "$2");
 	}
 
 	try {
 		let res = await backend.importDocFile({ sourcePath, destDir, attachmentsDir, onConflict: "prompt" });
-		if (!res) return;
+		if (!res || !state.workspace || root() !== startRoot) return;
 		if (res.conflict) {
 			const resolution = await promptImportConflict(res.existingPath || res.path);
-			if (!resolution) return;
+			if (!resolution || !state.workspace || root() !== startRoot) return;
 			res = await backend.importDocFile({ sourcePath: res.sourcePath ?? sourcePath, destDir, attachmentsDir, onConflict: resolution });
-			if (!res) return;
+			if (!res || !state.workspace || root() !== startRoot) return;
 		}
 		await syncImportedBuffer(res.path);
+		if (!state.workspace || root() !== startRoot) return;
 		setState((s) => { s.treeVersion += 1; });
 		const imgNote = res.images.length ? ` (${res.images.length} ${res.images.length === 1 ? "image" : "images"} extracted)` : "";
-		notify(`Imported ${relativeTo(root(), res.path)} from ${res.kind.toUpperCase()}${imgNote}.`);
+		notify(`Imported ${relativeTo(startRoot, res.path)} from ${res.kind.toUpperCase()}${imgNote}.`);
 		if (res.warnings?.length) {
 			notify(`${baseName(res.path)}: ${res.warnings.join(" ")}`);
 		}
@@ -6579,16 +6770,21 @@ export async function importDocxDrop(options: {
 		notify("Open a folder first.", "error");
 		return null;
 	}
+	const startRoot = root();
 	if (isPathReadOnly(options.destDir)) {
 		notify("Cannot import into a read-only workspace folder.", "error");
 		return null;
 	}
 	const configuredAttach = state.settings.attachmentsFolder?.trim();
+	const defaultAttach = configuredAttach
+		? resolvePath(startRoot, configuredAttach.replace(/\\/g, "/").replace(/^\/+/, ""))
+		: joinPath(docsFolder(), "attachments");
 	const attachmentsDir =
-		options.attachmentsDir ??
-		(configuredAttach
-			? resolvePath(root(), configuredAttach.replace(/\\/g, "/").replace(/^\/+/, ""))
-			: joinPath(docsFolder(), "attachments"));
+		options.attachmentsDir ?? (isPathReadOnly(defaultAttach) ? joinPath(options.destDir, "attachments") : defaultAttach);
+	if (isPathReadOnly(attachmentsDir)) {
+		notify("Cannot extract Word images into a read-only workspace folder.", "error");
+		return null;
+	}
 
 	try {
 		let res = await backend.importDocxBytes({
@@ -6598,9 +6794,10 @@ export async function importDocxDrop(options: {
 			attachmentsDir,
 			onConflict: "prompt",
 		});
+		if (!state.workspace || root() !== startRoot) return null;
 		if (res.conflict) {
 			const resolution = await promptImportConflict(res.existingPath || res.path);
-			if (!resolution) return null;
+			if (!resolution || !state.workspace || root() !== startRoot) return null;
 			res = await backend.importDocxBytes({
 				fileName: options.fileName,
 				base64: options.base64,
@@ -6608,11 +6805,13 @@ export async function importDocxDrop(options: {
 				attachmentsDir,
 				onConflict: resolution,
 			});
+			if (!state.workspace || root() !== startRoot) return null;
 		}
 		await syncImportedBuffer(res.path);
+		if (!state.workspace || root() !== startRoot) return null;
 		setState((s) => { s.treeVersion += 1; });
 		const imgNote = res.images.length ? ` (${res.images.length} ${res.images.length === 1 ? "image" : "images"} extracted)` : "";
-		notify(`Imported ${relativeTo(root(), res.path)}${imgNote}.`);
+		notify(`Imported ${relativeTo(startRoot, res.path)}${imgNote}.`);
 		if (res.warnings?.length) {
 			notify(`${baseName(res.path)}: ${res.warnings.join(" ")}`);
 		}
@@ -6811,16 +7010,13 @@ function addMonthsIso(isoDate: string, months: number): string {
 	return `${String(targetYear).padStart(4, "0")}-${String(targetMonth + 1).padStart(2, "0")}-${String(clamped).padStart(2, "0")}`;
 }
 
-/** Clips plain table cells to ADR 0008 column width limits and escapes Markdown pipes. */
+/** Clips table cells to ADR 0008 rendered column width limits and escapes Markdown pipes. */
 function clipRevisionCell(value: string, maxLen: number): string {
-	const clean = value.replace(/\r?\n/g, " ").replace(/\s+/g, " ").trim();
-	const esc = (s: string) => s.replace(/\|/g, "\\|");
-	if (clean.length <= maxLen) return esc(clean);
-	return esc(`${clean.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`);
+	return clipTableCell(value, maxLen);
 }
 
 /** Stamps controlled-doc approval metadata in YAML frontmatter and appends an ADR-0008 Revision History row. */
-function applyApprovalToMarkdown(
+export function applyApprovalToMarkdown(
 	text: string,
 	input: {
 		approver: string;
@@ -6841,10 +7037,10 @@ function applyApprovalToMarkdown(
 	if (input.reviewDue?.trim()) next = withFrontMatter(next, "review-due", input.reviewDue.trim()) ?? next;
 
 	const eol = next.includes("\r\n") ? "\r\n" : "\n";
-	const verCell = clipRevisionCell(input.version?.trim() || one(frontMatter(next).values.version) || "1.0", 20);
-	const dateCell = clipRevisionCell(input.date, 20);
-	const authorCell = clipRevisionCell(input.approver, 20);
-	const summaryCell = clipRevisionCell(input.summary, 120);
+	const verCell = clipRevisionCell(input.version?.trim() || one(frontMatter(next).values.version) || "1.0", MAX_SHORT);
+	const dateCell = clipRevisionCell(input.date, MAX_SHORT);
+	const authorCell = clipRevisionCell(input.approver, MAX_SHORT);
+	const summaryCell = clipRevisionCell(input.summary, MAX_TEXT);
 	const newRow = `| ${verCell} | ${dateCell} | ${authorCell} | ${summaryCell} |`;
 
 	const lines = next.split(/\r?\n/);
@@ -7061,8 +7257,9 @@ async function resolveTargetTicket(ticketPath: string | undefined, pickTitle: st
  */
 export async function generateTestExecutionProtocol(ticketPath?: string): Promise<void> {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	const ticketDoc = await resolveTargetTicket(ticketPath, "Generate IQ/OQ/PQ Test Execution Protocol for which ticket?");
-	if (!ticketDoc?.ticket) return;
+	if (!ticketDoc?.ticket || !state.workspace || root() !== startRoot) return;
 	const key = ticketDoc.ticket;
 
 	const phase = await quickPick<TestRunPhase>({
@@ -7075,7 +7272,7 @@ export async function generateTestExecutionProtocol(ticketPath?: string): Promis
 			{ label: "PQ — Performance / User Acceptance", value: "PQ", icon: "pass", description: "Verify end-to-end laboratory workflow with realistic data" },
 		],
 	});
-	if (!phase) return;
+	if (!phase || !state.workspace || root() !== startRoot) return;
 
 	const environment = await quickPick<string>({
 		title: `${key} (${phase}): Target STARLIMS environment`,
@@ -7088,10 +7285,11 @@ export async function generateTestExecutionProtocol(ticketPath?: string): Promis
 			{ label: "DEV", value: "DEV", icon: "tools", description: "Development integration environment" },
 		],
 	});
-	if (!environment) return;
+	if (!environment || !state.workspace || root() !== startRoot) return;
 
 	const allDocs = docs();
 	const ticketText = (await current(ticketDoc.path)) ?? "";
+	if (!state.workspace || root() !== startRoot) return;
 	const checklistItems = tasks(ticketText).map((t) => t.text).filter(Boolean);
 	const activeDescendants = descendantTickets(allDocs, key).filter((d) => toneOf(d.status) !== "off");
 	const scopeKeys = [key, ...activeDescendants.map((d) => d.ticket).filter((k): k is string => Boolean(k))];
@@ -7126,6 +7324,7 @@ export async function generateTestExecutionProtocol(ticketPath?: string): Promis
 		backend.gitHeadSha().catch(() => null),
 		backend.gitLog(ticketDoc.path, 1).catch(() => []),
 	]);
+	if (!state.workspace || root() !== startRoot) return;
 	const executedBy = recall("docs.lastApprover")?.trim() || gitLog[0]?.author?.trim() || "";
 	const runDate = today();
 
@@ -7154,11 +7353,14 @@ export async function generateTestExecutionProtocol(ticketPath?: string): Promis
 	let dest = joinPath(baseDir, `${baseStem}.md`);
 	let n = 2;
 	while ((await current(dest)) !== null && n < 50) {
+		if (!state.workspace || root() !== startRoot) return;
 		dest = joinPath(baseDir, `${baseStem}-${n++}.md`);
 	}
+	if (!state.workspace || root() !== startRoot) return;
 
-	await start(dest, protocolMd);
-	notify(`Created ${phase} validation protocol at ${relativeTo(root(), dest).split("\\").join("/")}.`);
+	if (await start(dest, protocolMd)) {
+		notify(`Created ${phase} validation protocol at ${relativeTo(startRoot, dest).split("\\").join("/")}.`);
+	}
 }
 
 /**
@@ -7168,6 +7370,7 @@ export async function generateTestExecutionProtocol(ticketPath?: string): Promis
  */
 export async function openReleaseReadiness(): Promise<void> {
 	if (!ready()) return;
+	const startRoot = root();
 	const allDocs = docs();
 	const activeTickets = allDocs.filter(
 		(d) => d.exists && d.group === "tickets" && !isCatalog(d) && d.ticket && !isArchivedTicket(d) && toneOf(d.status) !== "off",
@@ -7179,6 +7382,7 @@ export async function openReleaseReadiness(): Promise<void> {
 		backend.gitHeadSha().catch(() => null),
 		loadWorkspaceTestRuns(allDocs),
 	]);
+	if (!state.workspace || root() !== startRoot) return;
 	const gitFiles = gitStatus()?.files;
 
 	type TicketEval = { doc: DocFile; report: ReturnType<typeof evaluateTicketReadiness>; staleRuns: number };
@@ -7231,6 +7435,7 @@ export async function openReleaseReadiness(): Promise<void> {
 		}),
 	});
 	if (!chosenRelease) return;
+	if (!state.workspace || root() !== startRoot) return;
 
 	const evals = (byRelease.get(chosenRelease) ?? []).slice().sort((a, b) => {
 		const aReady = a.report?.ready ? 1 : 0;
@@ -7240,23 +7445,33 @@ export async function openReleaseReadiness(): Promise<void> {
 	const releaseTicketDocs = evals.map((e) => e.doc);
 
 	type DrillAction = { kind: "bundle" } | { kind: "rtm" } | { kind: "open"; path: string };
+	const readinessCaps = docsExportCapabilities({
+		inApp,
+		primaryReadOnly: isPrimaryReadOnly(),
+		workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+	});
+	const exportDrillItems: QuickPickOption<DrillAction>[] = readinessCaps.canExportTextOrHtml
+		? [
+				{
+					label: `Export Release Bundle for ${chosenRelease}…`,
+					value: { kind: "bundle" },
+					icon: "layers",
+					detail: `${releaseTicketDocs.length} tickets`,
+					description: "Assemble Release Bundle, Runbook, Checksums & Release Notes",
+					keywords: "export release bundle cab",
+				},
+				{
+					label: `Export Traceability Matrix (RTM) for ${chosenRelease}…`,
+					value: { kind: "rtm" },
+					icon: "table",
+					detail: `${releaseTicketDocs.length} tickets`,
+					description: "Export audit-ready RTM (CSV, Word, HTML, or Markdown)",
+					keywords: "export rtm traceability matrix",
+				},
+			]
+		: [];
 	const drillItems: QuickPickOption<DrillAction>[] = [
-		{
-			label: `Export Release Bundle for ${chosenRelease}…`,
-			value: { kind: "bundle" },
-			icon: "layers",
-			detail: `${releaseTicketDocs.length} tickets`,
-			description: "Assemble Release Bundle, Runbook, Checksums & Release Notes",
-			keywords: "export release bundle cab",
-		},
-		{
-			label: `Export Traceability Matrix (RTM) for ${chosenRelease}…`,
-			value: { kind: "rtm" },
-			icon: "table",
-			detail: `${releaseTicketDocs.length} tickets`,
-			description: "Export audit-ready RTM (CSV, Word, HTML, or Markdown)",
-			keywords: "export rtm traceability matrix",
-		},
+		...exportDrillItems,
 		...evals.map((ev, i) => {
 			const r = ev.report;
 			const warns = r ? r.checks.filter((c) => c.level === "warn") : [];
@@ -7271,7 +7486,7 @@ export async function openReleaseReadiness(): Promise<void> {
 				badge: { text: r?.ready ? "READY" : "BLOCKED", tone: r?.ready ? ("done" as const) : ("off" as const) },
 				detail: r ? `${r.pass}/${r.total} checks` : undefined,
 				description: warnSummary,
-				divide: i === 0,
+				divide: i === 0 && exportDrillItems.length > 0,
 				keywords: `${ev.doc.ticket} ${ev.doc.title ?? ""} ${ev.doc.status ?? ""} ${warnSummary}`,
 			};
 		}),
@@ -7283,6 +7498,7 @@ export async function openReleaseReadiness(): Promise<void> {
 		items: drillItems,
 	});
 	if (!action) return;
+	if (!state.workspace || root() !== startRoot) return;
 	if (action.kind === "bundle") {
 		await exportReleaseBundle(undefined, { release: chosenRelease, tickets: releaseTicketDocs });
 	} else if (action.kind === "rtm") {
@@ -7298,33 +7514,36 @@ export async function openReleaseReadiness(): Promise<void> {
  */
 export async function cloneTicket(targetPath?: string): Promise<void> {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	const srcDoc = await resolveTargetTicket(targetPath, "Clone which ticket?");
-	if (!srcDoc?.ticket) return;
+	if (!srcDoc?.ticket || !state.workspace || root() !== startRoot) return;
 	const srcKey = srcDoc.ticket;
 	const srcText = (await current(srcDoc.path)) ?? "";
+	if (!state.workspace || root() !== startRoot) return;
 	const fm = frontMatter(srcText).values;
 
 	const rawKey = await ask(`New ticket key (cloning ${srcKey})`);
+	if (!state.workspace || root() !== startRoot) return;
 	const newKey = ticketKey(rawKey ?? "");
 	if (!newKey) return;
 	const duplicate = docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === newKey.toLowerCase());
 	if (duplicate) {
-		notify(`${newKey} already exists (${relativeTo(root(), duplicate.path)}): opened.`);
+		notify(`${newKey} already exists (${relativeTo(startRoot, duplicate.path)}): opened.`);
 		await openFile(duplicate.path);
 		return;
 	}
 
 	const srcTitle = srcDoc.title || one(fm.title) || srcKey;
 	const newTitle = (await ask(`${newKey}: title`, `${srcTitle} (copy)`))?.trim();
-	if (!newTitle) return;
+	if (!newTitle || !state.workspace || root() !== startRoot) return;
 
 	const FOLDER = "Ticket folder";
 	const SINGLE = "Single file";
 	const layout = await choose(
-		`Create ${newKey} in its own ticket folder (${relativeTo(root(), joinPath(areaFolder("tickets"), newKey))}/) or as a single Markdown file?`,
+		`Create ${newKey} in its own ticket folder (${relativeTo(startRoot, joinPath(areaFolder("tickets"), newKey))}/) or as a single Markdown file?`,
 		srcDoc.ticketFolder ? [FOLDER, SINGLE] : [SINGLE, FOLDER],
 	);
-	if (!layout) return;
+	if (!layout || !state.workspace || root() !== startRoot) return;
 
 	const srcType = one(fm.type) || undefined;
 	const srcParent = srcDoc.parent || one(fm.parent) || undefined;
@@ -7622,15 +7841,17 @@ export async function splitTicketSubticket(targetPath?: string): Promise<void> {
  */
 export async function addDatabaseRegistryRow(objectName: string, sourcePath: string, line?: number): Promise<void> {
 	if (!writablePrimary()) return;
+	const startRoot = root();
 	const cleanObj = objectName.trim();
 	if (!cleanObj) return;
 	const dbKind = REGISTRIES.find((r) => r.id === "database")!;
 	const existingDoc = docs().find((d) => d.exists && d.group === "registries" && /(^|[\\/])database\.csv$/i.test(d.name));
 	const dbPath = existingDoc?.path ?? joinPath(areaFolder("registries"), dbKind.file);
-	const relSrc = relativeTo(root(), sourcePath).split("\\").join("/");
+	const relSrc = relativeTo(startRoot, sourcePath).split("\\").join("/");
 	const citeNote = line ? `Referenced in ${relSrc}:${line}` : `Referenced in ${relSrc}`;
 
 	const existingText = await current(dbPath);
+	if (!state.workspace || root() !== startRoot) return;
 	if (existingText === null) {
 		const fresh = `${csvRow(dbKind.columns)}\n${csvRow([cleanObj, "table", relSrc, "", "found", citeNote])}\n`;
 		try {
@@ -7643,7 +7864,7 @@ export async function addDatabaseRegistryRow(objectName: string, sourcePath: str
 		return;
 	}
 
-	const table = parseCsv(existingText);
+	const table = parseCsv(existingText, { prefer: csvDelimiterForPath(dbPath) });
 	if (!table.header.length) return notify("database.csv has no header row.", "error");
 	const objLower = cleanObj.toLowerCase();
 	const already = table.rows.some((r) => {

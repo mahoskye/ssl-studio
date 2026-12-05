@@ -11,7 +11,7 @@ import { session } from "../lsp/session";
 import { ticketForFile } from "../../shared/workContext";
 import { docs } from "../project";
 import { catalogsKeptFor, workPrompt } from "../projectDocs";
-import { applyText, canonical, documents, notify, openFile, setState, state } from "../state";
+import { applyText, canonical, documents, isPathReadOnly, notify, openFile, setState, state } from "../state";
 import { baseName, joinPath } from "../../shared/paths";
 import { TEMPLATES } from "../../shared/houseStyle";
 import { MAX_ATTEMPTS, modelIsLocal, patternsFrom, placeholderIn, procedureText, retryPrompt, sameText, scriptProblem } from "./build";
@@ -19,7 +19,7 @@ import { builtOf, MAX_PATHS, pathsMissing, planPaths, recordTests, testsPrompt }
 import { readingOf } from "./drift";
 import { read, readScript, spansIn } from "./buildRun";
 import type { Plan } from "./model";
-import { askAgent, begin, currentAssistEpoch, planOf, readPlanDoc, savePlan, specPath, updateAssist } from "./run";
+import { askAgent, begin, confirmPaidAutomation, currentAssistEpoch, planOf, readOnlyPlanMessage, readPlanDoc, savePlan, specPath, updateAssist } from "./run";
 
 const TOOL_LIMIT = 2;
 
@@ -59,6 +59,8 @@ function problemsIn(code: string | null, reading: Awaited<ReturnType<typeof read
 }
 
 export function writeTests(path: string) {
+	const ro = readOnlyPlanMessage(path, "write tests for this plan");
+	if (ro) return Promise.resolve(notify(ro, "error"));
 	return begin(path, "tests", async () => {
 		const epoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
@@ -67,6 +69,12 @@ export function writeTests(path: string) {
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
 		if (!builtOf(plan)?.units.length) return notify("Accept a build first: the tests are written from its code.");
+		const file = testFile(path, plan);
+		// It goes beside the code it tests, wherever the plan's record says that is: held to what a build may write.
+		const why = scriptProblem(file);
+		if (why) return notify(`The tests cannot be written to ${file}: ${why}.`, "error");
+		const roTarget = readOnlyPlanMessage(path, `write tests to ${file}`, joinPath(root, file));
+		if (roTarget) return notify(roTarget, "error");
 		const { paths, truncated } = planPaths(plan);
 		if (!paths.length) return notify("Nothing leads from a start through this chart.");
 		if (snapshot(agent).status.state !== "ready") await start();
@@ -76,6 +84,7 @@ export function writeTests(path: string) {
 		const skills = ((await backend.agent("skills", []).catch(() => [])) as { id: string }[]).map((s) => s.id);
 		if (!active()) return;
 		if (!skills.includes("ssl-unit-test")) return notify("The style guide's ssl-unit-test skill is not installed, and writing the tests needs it.", "error");
+		if (!(await confirmPaidAutomation("Write tests", MAX_ATTEMPTS, active))) return;
 		updateAssist(path, { progress: "Reading the code under test…" });
 		const code = await codeUnderTest(plan, root);
 		if (!active()) return;
@@ -83,10 +92,6 @@ export function writeTests(path: string) {
 		const specText = await readPlanDoc(specPath(path));
 		const spec = specText ? specText.split("\n## Units")[0]!.trim() : "";
 		if (!active()) return;
-		const file = testFile(path, plan);
-		// It goes beside the code it tests, wherever the plan's record says that is: held to what a build may write.
-		const why = scriptProblem(file);
-		if (why) return notify(`The tests cannot be written to ${file}: ${why}.`, "error");
 		const ticketKey = (typeof plan.ticket === "string" && plan.ticket.trim()) || ticketForFile(docs(), path, root);
 		const work = ticketKey ? await workPrompt(ticketKey, { specs: false, plans: false }).catch(() => null) : null;
 		if (!active()) return;
@@ -144,8 +149,10 @@ export function writeTests(path: string) {
 				notify(`${file} has changed since this review was opened, so nothing was written. The review now shows the tests against the script as it is.`);
 				await offer(final, true);
 			};
+			const fullTarget = joinPath(root, file);
 			const opened = openReview({
 				title: `Tests: ${file}`,
+				path: fullTarget,
 				original: existing ?? "",
 				proposed: text,
 				language: "ssl",
@@ -154,9 +161,12 @@ export function writeTests(path: string) {
 				acceptLabel: existing === null ? "Accept and create the file" : "Accept into the editor",
 				onAccept: async (final) => {
 					if (!active()) return;
+					const full = joinPath(root, file);
+					if (isPathReadOnly(full, snapshot(state).workspace) || isPathReadOnly(path, snapshot(state).workspace)) {
+						throw new Error(readOnlyPlanMessage(path, `write ${file}`, full) ?? `${file} is in a read-only workspace folder.`);
+					}
 					if (!planOf(path)) await openFile(path);
 					if (!active()) return;
-					const full = joinPath(root, file);
 					const now = await readScript(file, root);
 					if (!active()) return;
 					if (!sameText(now, existing)) return again(final);
@@ -165,6 +175,9 @@ export function writeTests(path: string) {
 						const exists = await fileExists(full);
 						if (!active()) return;
 						if (exists) throw new Error(`${file} is there, and could not be read, so nothing was written`);
+						if (isPathReadOnly(full, snapshot(state).workspace)) {
+							throw new Error(readOnlyPlanMessage(path, `create ${file}`, full) ?? `${file} is in a read-only workspace folder.`);
+						}
 						await backend.write(full, final);
 						if (!active()) return;
 						setState((s) => {

@@ -493,8 +493,8 @@ export function GitPanel() {
 		const openQuestions = [...openQuestionsMap.values()];
 
 		// 6. Newly added (.ssl / .sql / .ds) files not yet listed in files.csv or database.csv
-		const filesReg = allDocs.find((d) => d.exists && d.group === "registries" && /^files\.(csv|tsv)$/i.test(d.name));
-		const dbReg = allDocs.find((d) => d.exists && d.group === "registries" && /^database\.(csv|tsv)$/i.test(d.name));
+		const filesReg = allDocs.find((d) => d.exists && d.group === "registries" && /^files\.(csv|tsv|tab)$/i.test(d.name));
+		const dbReg = allDocs.find((d) => d.exists && d.group === "registries" && /^database\.(csv|tsv|tab)$/i.test(d.name));
 		const unregisteredAdded: EmptyDrift["unregisteredAdded"] = [];
 		if (filesReg || dbReg) {
 			for (const sf of stFiles) {

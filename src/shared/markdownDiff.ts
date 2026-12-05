@@ -948,7 +948,7 @@ function classifyStagedFile(rel: string): FileGroupKind {
 	if (/(^|\/)tickets\//.test(norm)) return "ticket";
 	if (/(^|\/)decisions\//.test(norm)) return "decision";
 	if (/(^|\/)questions\//.test(norm)) return "question";
-	if (/(^|\/)registries\/.+\.(csv|tsv)$/.test(norm)) return "registry";
+	if (/(^|\/)registries\/.+\.(csv|tsv|tab)$/.test(norm)) return "registry";
 	if (/\.(ssl|srvscr|ds)$/.test(norm)) return "ssl";
 	if (/\.(sql|ddl|pks|pkb)$/.test(norm)) return "sql";
 	if (/(^|\/)schema\//.test(norm)) return "schema";

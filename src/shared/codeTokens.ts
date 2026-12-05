@@ -32,6 +32,7 @@ export const CODE_LANGUAGE_ALIASES: Readonly<Record<string, string>> = {
 	toml: "toml",
 	csv: "csv",
 	tsv: "csv",
+	tab: "csv",
 	yml: "yaml",
 	yaml: "yaml",
 	xml: "xml",

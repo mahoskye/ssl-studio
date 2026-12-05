@@ -8,7 +8,7 @@ import { imageType } from "../../shared/fileKind";
 import { baseName, dirName, isInside, joinPath, relativePath, relativeTo, resolvePath } from "../../shared/paths";
 import { backend } from "../backend";
 import { docs } from "../project";
-import { canonical, notify, setState, state } from "../state";
+import { canonical, folderForPath, isPathReadOnly, notify, setState, state } from "../state";
 
 const IMAGE_CACHE_MAX_ENTRIES = 40;
 const IMAGE_CACHE_MAX_CHARS = 40 * 1024 * 1024;
@@ -165,7 +165,8 @@ export async function resolveImageTarget(src: string, docPath: string): Promise<
 	if (!clean) return null;
 	if (/^https?:\/\//i.test(clean) || /^data:image\//i.test(clean)) return { url: clean };
 
-	const root = state.workspace?.root;
+	const ownerFolder = docPath && !docPath.startsWith("untitled:") ? folderForPath(docPath) : undefined;
+	const root = ownerFolder?.path ?? state.workspace?.root;
 	if (!root) return null;
 
 	const decoded = (() => {
@@ -187,7 +188,7 @@ export async function resolveImageTarget(src: string, docPath: string): Promise<
 				? resolvePath(dirName(docPath), decoded)
 				: resolvePath(root, decoded);
 
-	// Reject explicit path traversal or rooted paths that escape the workspace root.
+	// Reject explicit path traversal or rooted paths that escape the owning workspace folder root.
 	if ((decoded.startsWith("/") || isWinAbs || hasTraversal) && !isInside(root, direct)) {
 		return null;
 	}
@@ -214,16 +215,17 @@ export async function resolveImageTarget(src: string, docPath: string): Promise<
 		}
 	}
 
-	// Fallback: first image in workspace matching basename (preferring closer path), never for traversal/rooted paths.
+	// Fallback: first image in owning folder (then workspace) matching basename (preferring closer path), never for traversal/rooted paths.
 	if (!decoded.startsWith("/") && !isWinAbs && !hasTraversal) {
-		const matches = files.filter((f) => baseName(f).toLowerCase() === wantedName);
+		const inOwner = files.filter((f) => isInside(root, f) && baseName(f).toLowerCase() === wantedName);
+		const matches = inOwner.length ? inOwner : files.filter((f) => baseName(f).toLowerCase() === wantedName);
 		if (matches.length) {
 			matches.sort((a, b) => relativePath(docDir, a).length - relativePath(docDir, b).length);
 			return { filePath: matches[0]! };
 		}
 	}
 
-	// If direct path is inside workspace even if workspace cache was slightly stale, let backend try it.
+	// If direct path is inside owning workspace folder even if workspace cache was slightly stale, let backend try it.
 	if (isInside(root, direct)) return { filePath: direct };
 	return null;
 }
@@ -350,9 +352,14 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
  * and returns a clean relative Markdown link `![alt](relative/path.png)`.
  */
 export async function saveImageAttachment(file: File | Blob, docPath: string): Promise<{ markdown: string; path: string; rel: string } | null> {
-	const root = state.workspace?.root;
+	const ownerFolder = docPath && !docPath.startsWith("untitled:") ? folderForPath(docPath) : undefined;
+	const root = ownerFolder?.path ?? state.workspace?.root;
 	if (!root) {
 		notify("Open a folder before pasting images.", "error");
+		return null;
+	}
+	if (ownerFolder?.readOnly || (docPath && !docPath.startsWith("untitled:") && isPathReadOnly(docPath))) {
+		notify("Cannot save image attachments inside a read-only workspace folder.", "error");
 		return null;
 	}
 
@@ -363,21 +370,23 @@ export async function saveImageAttachment(file: File | Blob, docPath: string): P
 	const meaningfulName = sanitized && sanitized !== "." && sanitized !== ".." ? sanitized : "";
 	const stem = meaningfulName || `pasted-image-${timestampSlug()}`;
 
+	const isPrimaryFolder = !state.workspace?.root || canonical(root) === canonical(state.workspace.root);
 	const rawDocsRoot = resolvePath(root, state.project?.docs ?? "docs");
 	const docsRoot = isInside(root, rawDocsRoot) ? rawDocsRoot : joinPath(root, "docs");
-	const fallbackDestDir = joinPath(docsRoot, "attachments");
+	const fallbackDestDir = isPrimaryFolder ? joinPath(docsRoot, "attachments") : joinPath(root, "attachments");
 	const configured = state.settings.attachmentsFolder?.trim();
 	const docInWorkspace = Boolean(docPath && !docPath.startsWith("untitled:") && isInside(root, docPath));
 	const docCanon = docInWorkspace ? canonical(docPath) : "";
-	const ownerTicket = docInWorkspace
-		? docs().find(
-				(d) =>
-					d.exists &&
-					d.group === "tickets" &&
-					d.ticketFolder &&
-					(canonical(d.path) === docCanon || isInside(d.ticketFolder, docPath)),
-			)
-		: undefined;
+	const ownerTicket =
+		docInWorkspace && isPrimaryFolder
+			? docs().find(
+					(d) =>
+						d.exists &&
+						d.group === "tickets" &&
+						d.ticketFolder &&
+						(canonical(d.path) === docCanon || isInside(d.ticketFolder, docPath)),
+				)
+			: undefined;
 	let destDir: string;
 	if (configured) {
 		destDir = resolvePath(root, configured);
@@ -387,13 +396,17 @@ export async function saveImageAttachment(file: File | Blob, docPath: string): P
 		}
 	} else if (ownerTicket?.ticketFolder && isInside(root, ownerTicket.ticketFolder)) {
 		destDir = joinPath(ownerTicket.ticketFolder, "attachments");
-	} else if (!docInWorkspace || isInside(docsRoot, docPath)) {
+	} else if (!docInWorkspace || (isPrimaryFolder && isInside(docsRoot, docPath))) {
 		destDir = fallbackDestDir;
 	} else {
 		destDir = joinPath(dirName(docPath), "attachments");
 	}
 	if (!isInside(root, destDir)) {
 		notify("Attachments folder must stay inside the workspace.", "error");
+		return null;
+	}
+	if (isPathReadOnly(destDir)) {
+		notify("Cannot save image attachments inside a read-only workspace folder.", "error");
 		return null;
 	}
 
@@ -405,6 +418,10 @@ export async function saveImageAttachment(file: File | Blob, docPath: string): P
 	}
 	if (!isInside(root, candidate)) {
 		notify("Attachment path must stay inside the workspace.", "error");
+		return null;
+	}
+	if (isPathReadOnly(candidate)) {
+		notify("Cannot save image attachments inside a read-only workspace folder.", "error");
 		return null;
 	}
 

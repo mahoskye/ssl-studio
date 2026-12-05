@@ -60,11 +60,11 @@ panels.
 | `W2` | [Git & Review](source-control-and-review.md) | `PASS (59/59)` | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
 | `W2` | [Search & Replace](search-and-replace.md) | `PASS (62/62)` | Workspace regex/glob search, safe replace & RO skips (0050) |
 | `W2` | [Local History](local-history-and-snapshots.md) | `PASS (55/55)` | SQLite snapshots, size limits, timeline diff & restore (0052) |
-| `W3` | Markdown Live | `Pending` | CM6 live preview, inspector, wiki links, templater (0028, 0041) |
-| `W3` | Working Docs | `Pending` | `project.toml`, tickets/specs/catalogs, imports, DOCX (0012–0031) |
-| `W3` | CSV & Tables | `Pending` | Lossless text-backed CSV/TSV grid, registry checks (0019) |
-| `W3` | Blocks & Graph | `Pending` | SSL Blocks projection & ELK workspace call graph (0002, 0011) |
-| `W3` | Planning Mode | `Pending` | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
+| `W3` | [Markdown Live](markdown-live-preview-and-inspector.md) | `PASS (64/64)` | CM6 live preview, inspector, wiki links, templater (0028, 0041) |
+| `W3` | [Working Docs](working-documents-tickets-and-exports.md) | `PASS (68/68)` | `project.toml`, tickets/specs/catalogs, imports, DOCX (0012–0031) |
+| `W3` | [CSV & Tables](csv-registries-and-table-editor.md) | `PASS (61/61)` | Lossless text-backed CSV/TSV/TAB grid, registry checks (0019) |
+| `W3` | [Blocks & Graph](blocks-view-and-call-graph.md) | `PASS (64/64)` | SSL Blocks projection & ELK workspace call graph (0002, 0011) |
+| `W3` | [Planning Mode](planning-mode-and-flowcharts.md) | `PASS (69/69)` | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
 | `W4` | Agent & Tidy | `Pending` | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |
 | `W4` | Health & Diag | `Pending` | Health, Problems, Output channels, Document Outline (0018, 0047) |
 | `W4` | Reference | `Pending` | Built-in SSL reference catalog & Read Assist (0003, 0032) |
@@ -122,25 +122,25 @@ below:
    ADRs: `0009`, `0052`.
 
 ### Wave 3 — Working Documents, Markdown, Tables & Visual Projections
-10. **`markdown-live-preview-and-inspector`** (`docs/features/markdown-live-preview-and-inspector.md`):
+10. **`markdown-live-preview-and-inspector`** (`docs/features/markdown-live-preview-and-inspector.md` — **PASS 64/64**):
     `src/shared/{markdownLive,markdownEdit,markdownTables,markdownFences,markdownText,markdownDiff,htmlComments,htmlToMarkdown,listIndent,docLinks,namedLinks,tags,tasks,docSections,docSelection,codeCitations,templater}.ts`,
     `src/view/editor/{MarkdownLiveEditor,markdownLive,markdownLive.worker,liveBridge,cm*,markdownCode,markdownHtml,markdownKeys,markdownLinks,mdOutline,imageResolve}.*`,
     `src/view/panels/{MarkdownInspector,markdownBridge,Palette}.*`,
     `src/view/templater.ts`. ADRs: `0017`, `0024`, `0025`, `0028`, `0032`, `0041`.
-11. **`working-documents-tickets-and-exports`** (`docs/features/working-documents-tickets-and-exports.md`):
+11. **`working-documents-tickets-and-exports`** (`docs/features/working-documents-tickets-and-exports.md` — **PASS 68/68**):
     `src/bun/{project,docx}.ts`,
     `src/shared/{projectDocs,frontMatter,catalog,manifest,workList,workContext,docChecks,docExport,docTables,adf,ticketImport,ticketBundle,ticketRefs,wikiMarkup,dates}.ts`,
     `src/view/{project,projectDocs,docAudit,docCheck}.ts`,
     `src/view/panels/{Docs,Rows,RowMenu,rowMoves}.*`.
     ADRs: `0006`, `0008`, `0012–0019`, `0026`, `0030`, `0031`, `0033`, `0051`.
-12. **`csv-registries-and-table-editor`** (`docs/features/csv-registries-and-table-editor.md`):
+12. **`csv-registries-and-table-editor`** (`docs/features/csv-registries-and-table-editor.md` — **PASS 61/61**):
     `src/shared/{csv,csvFormat,tablePower,registryCheck,registryTickets,schemaIndex,schemaList,sqlSchema}.ts`,
     `src/view/editor/{TableView,tableRows,CsvFormatDialog,CsvCodeCheckDialog}.*`.
     ADRs: `0002`, `0019`, `0032`.
-13. **`blocks-view-and-call-graph`** (`docs/features/blocks-view-and-call-graph.md`):
+13. **`blocks-view-and-call-graph`** (`docs/features/blocks-view-and-call-graph.md` — **PASS 64/64**):
     `src/view/blocks/*`, `src/view/graph/*`, `Palette.tsx` (graph controls).
     ADRs: `0002`, `0003`, `0011`, `0032`.
-14. **`planning-mode-and-flowcharts`** (`docs/features/planning-mode-and-flowcharts.md`):
+14. **`planning-mode-and-flowcharts`** (`docs/features/planning-mode-and-flowcharts.md` — **PASS 69/69**):
     `src/shared/planSummary.ts`, `src/view/plan/*`, `Palette.tsx` (plan shapes).
     ADRs: `0005`, `0011`, `0032`, `0033`.
 

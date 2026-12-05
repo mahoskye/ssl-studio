@@ -1058,6 +1058,20 @@ export function describeEdge(plan: Pick<Plan, "nodes" | "edges">, edge: EdgeRef)
 // --- the keys --------------------------------------------------------------------------------
 
 /** The chart's keys, as its Keys help lists them. Tab is not one: it moves on to the next control. */
+/** Safe half-width estimate for each floating action bar kind so clamping never clips left or right edges. */
+export function floatBarHalfWidth(kind: "node" | "edge" | "multi", compact: boolean): number {
+	if (kind === "edge") return compact ? 96 : 160;
+	if (kind === "multi") return compact ? 116 : 184;
+	return compact ? 136 : 196;
+}
+
+/** Clamps a centered floating bar's horizontal center inside `[pad + halfWidth, canvasWidth - pad - halfWidth]`. */
+export function clampFloatBarLeft(targetX: number, canvasWidth: number, halfWidth: number, pad = 8): number {
+	const minLeft = Math.min(canvasWidth / 2, halfWidth + pad);
+	const maxLeft = Math.max(canvasWidth / 2, canvasWidth - halfWidth - pad);
+	return Math.max(minLeft, Math.min(maxLeft, targetX));
+}
+
 export const KEYS: readonly (readonly [keys: string, what: string])[] = [
 	["Arrow keys", "Move between nodes"],
 	["Enter", "Add the next step; while connecting, connect to the selected node"],

@@ -5,17 +5,18 @@
 import { createStore, snapshot, untrack } from "solid-js";
 import { backend, fileExists } from "../backend";
 import { ask, agent, currentModelNow, interrupt, start } from "../agent/store";
+import { choose } from "../dialogs";
 import { openReview, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { session } from "../lsp/session";
 import { describeElement } from "../panels/Reference";
-import { applyText, canonical, documents, keepTab, notify, save, setState, state } from "../state";
+import { applyText, canonical, documents, folderForPath, isPathReadOnly, isPrimaryReadOnly, keepTab, notify, readOnlyFolderForPath, save, setState, state } from "../state";
 import { workPrompt } from "../projectDocs";
 import { docs } from "../project";
 import { isInside, joinPath, relativeTo } from "../../shared/paths";
 import { workFor } from "../../shared/workContext";
 import { addQuestions, answerQuestion, applySuggestion, formatSurvey, isAllowedContextPath, looksCut, nounsOf, openQuestions, overLimit, parseContext, parseQuestions, parseSpec, parseSuggestions, planHash, planHashMatches, planTargetsOf, printSpec, readBlocks, refinePrompt, specHash, specPrompt, unaccounted, type ContextRequest, type Suggestion, type Survey } from "./assist";
-import type { BuildRun } from "./build";
+import { modelIsLocal, sameText, type BuildRun } from "./build";
 import { builtOf, revisionText, settledNodes } from "./built";
 import { parsePlan, printPlan, type Plan } from "./model";
 
@@ -156,6 +157,42 @@ export async function planAgentHandoffOptions(
 export const planDocPath = (planPath: string) => planPath.replace(/\.plan\.json$/i, ".plan.md");
 export const specPath = planDocPath;
 
+/** Returns a read-only refusal message if `path`, `targetPath`, or Primary root is locked (ADR 0056); null when writable. */
+export function readOnlyPlanMessage(path: string, action: string, targetPath?: string): string | null {
+	const ws = snapshot(state).workspace;
+	const locked = isPathReadOnly(path, ws)
+		? path
+		: targetPath && isPathReadOnly(targetPath, ws)
+			? targetPath
+			: isPrimaryReadOnly(ws)
+				? (ws?.root ?? null)
+				: null;
+	if (!locked) return null;
+	const folder = readOnlyFolderForPath(locked, ws) ?? folderForPath(locked, ws);
+	return `“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to ${action}.`;
+}
+
+/** Confirms multi-turn automation on a non-local paid model via `choose()` before spending tokens (AGENTS.md, Q3). */
+export async function confirmPaidAutomation(action: string, maxTurns: number, active: () => boolean): Promise<boolean> {
+	const model = currentModelNow();
+	if (!model) return true;
+	if (snapshot(agent).status.state !== "ready" || !snapshot(agent).models.length) {
+		await start();
+		if (!active()) return false;
+	}
+	if (snapshot(agent).status.state !== "ready") {
+		notify("The agent is not running yet. Start opencode to run this action.", "error");
+		return false;
+	}
+	if (modelIsLocal(snapshot(agent).models, model, snapshot(state).settings.agentOwnModels)) return true;
+	const RUN = `Run ${action}`;
+	const ans = await choose(
+		`${model} is not a local model and may cost money. Run ${action} (up to ${maxTurns} turns)?`,
+		[RUN],
+	);
+	return active() && ans === RUN;
+}
+
 export const planOf = (path: string): Plan | undefined => {
 	const doc = documents.get(canonical(path)) ?? documents.get(path);
 	return doc ? parsePlan(doc.model.getValue()).plan : undefined;
@@ -207,7 +244,7 @@ export async function survey(plan: Plan): Promise<string> {
 		// A search that fails or gives no answer is, as before, one that found nothing.
 		const scan = await backend.searchScan(word, { caseSensitive: false }).catch(() => null);
 		if (snapshot(state).workspace?.root !== root) return "";
-		const shown = (scan?.hits ?? []).filter((x) => !/\.(plan\.json|spec\.md|tidy\.md)$/i.test(x.path) && isAllowedContextPath(rel(x.path, root))).slice(0, 3);
+		const shown = (scan?.hits ?? []).filter((x) => !/\.(plan\.json|plan\.md|tidy\.md)$/i.test(x.path) && isAllowedContextPath(rel(x.path, root))).slice(0, 3);
 		for (const h of shown) {
 			found.hits.push({ word, file: rel(h.path, root), line: h.line, text: h.text.trim().slice(0, 120) });
 		}
@@ -406,6 +443,8 @@ const together = (...parts: (string | undefined | null)[]) => parts.filter(Boole
 
 /** Stage 2: the agent finds what the chart leaves undecided. */
 export function refine(path: string) {
+	const ro = readOnlyPlanMessage(path, "refine this plan");
+	if (ro) return Promise.resolve(notify(ro, "error"));
 	return begin(path, "refine", async () => {
 		const epoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
@@ -413,6 +452,7 @@ export function refine(path: string) {
 		const active = () => epoch === currentAssistEpoch() && snapshot(state).workspace?.root === root;
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
+		if (!(await confirmPaidAutomation("Refine", 4, active))) return;
 		update(path, { progress: "Surveying the workspace…" });
 		const found = await survey(plan);
 		if (!active()) return;
@@ -452,6 +492,8 @@ export function refine(path: string) {
 
 /** Stage 3: the written spec. Open questions come first: in the spike, models guessed where they had asked. */
 export function writeSpec(path: string) {
+	const ro = readOnlyPlanMessage(path, "write the plan doc", specPath(path));
+	if (ro) return Promise.resolve(notify(ro, "error"));
 	return begin(path, "spec", async () => {
 		const epoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
@@ -461,6 +503,7 @@ export function writeSpec(path: string) {
 		if (!plan) return notify("Fix the plan's text first.");
 		const open = openQuestions(plan);
 		if (open.length) return notify(`Answer ${open.length === 1 ? "the open question" : `the ${open.length} open questions`} first.`);
+		if (!(await confirmPaidAutomation("Write plan doc", 2, active))) return;
 		update(path, { progress: "Surveying the workspace…" });
 		const found = await survey(plan);
 		if (!active()) return;
@@ -526,9 +569,11 @@ export function writeSpec(path: string) {
 					throw new Error(`${rel(file, root)} exists on disk and could not be read as text, so it will not be overwritten.`);
 				}
 				const currentDocText = currentRaw ?? "";
-				if (currentDocText !== original && !(appliedText !== null && currentDocText === appliedText)) {
+				if (!sameText(currentDocText, original) && !(appliedText !== null && sameText(currentDocText, appliedText))) {
 					throw new Error(`${rel(file, root)} changed while this review was open. Reject and write the plan doc again so those edits are not overwritten.`);
 				}
+				const roNow = readOnlyPlanMessage(path, "approve the plan doc", file);
+				if (roNow) throw new Error(roNow);
 				const key = canonical(file);
 				const open = documents.get(key);
 				if (open && !open.model.isDisposed()) {
@@ -572,6 +617,8 @@ export function writeSpec(path: string) {
 }
 
 export function answer(path: string, question: string, text: string) {
+	const ro = readOnlyPlanMessage(path, "answer plan questions");
+	if (ro) return void notify(ro, "error");
 	const plan = planOf(path);
 	if (plan) savePlan(path, answerQuestion(plan, question, text));
 }
@@ -585,12 +632,14 @@ export async function specState(path: string): Promise<"none" | "current" | "sta
 }
 
 export function acceptSuggestion(path: string, key: string) {
+	const ro = readOnlyPlanMessage(path, "accept plan suggestions");
+	if (ro) return void notify(ro, "error");
 	const plan = planOf(path);
 	const s = latestAssistOf(path).suggestions.find((x) => x.key === key);
 	if (!plan || !s) return;
 	const next = applySuggestion(plan, s, idsFor(path));
 	if (!next) return notify("Accept the new step it connects to first.");
-	savePlan(path, next);
+	if (!savePlan(path, next)) return;
 	setAssists((st) => {
 		const cur = (st[path] ??= blank());
 		for (let i = cur.suggestions.length - 1; i >= 0; i--) {
@@ -623,13 +672,15 @@ export function declineSuggestion(path: string, key: string) {
 
 /** Accepts everything as one undo step, new steps before what connects to them. */
 export function acceptAll(path: string) {
+	const ro = readOnlyPlanMessage(path, "accept plan suggestions");
+	if (ro) return void notify(ro, "error");
 	let plan = planOf(path);
 	if (!plan) return;
 	const order: Suggestion["type"][] = ["node", "change", "remove-edge", "edge"];
 	const list = [...latestAssistOf(path).suggestions].sort((a, b) => order.indexOf(a.type) - order.indexOf(b.type));
 	const ids = idsFor(path);
 	for (const s of list) plan = applySuggestion(plan, s, ids) ?? plan;
-	savePlan(path, plan);
+	if (!savePlan(path, plan)) return;
 	update(path, { suggestions: [] });
 }
 

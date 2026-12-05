@@ -3,6 +3,7 @@
 // and any immediately following quoted code fence against the live file on disk.
 import { fenced } from "./catalog";
 import { frontMatter } from "./frontMatter";
+import { isFenceClose, matchFenceOpen } from "./markdownFences";
 import { dirName, isInside, joinPath, resolvePath } from "./paths";
 
 export type CodeCitation = {
@@ -34,7 +35,7 @@ export type CitationIssue = {
 import { CODE_LINES_KEPT } from "./projectDocs";
 
 const LINK_LINE_RE = /\[[^\]]+\]\(([^)\s#]+)(#L(\d+)(?:-L?(\d+))?)\)/gi;
-const NON_CODE_FENCE_LANGS = new Set(["mermaid", "mmd", "markdown", "md", "text", "txt", "csv", "tsv"]);
+const NON_CODE_FENCE_LANGS = new Set(["mermaid", "mmd", "markdown", "md", "text", "txt", "csv", "tsv", "tab"]);
 
 function inlineCodeSpans(line: string): [number, number][] {
 	const ranges: [number, number][] = [];
@@ -103,18 +104,15 @@ export function findCodeCitations(markdown: string): CodeCitation[] {
 		let followingSnippet: string | undefined;
 		if (matches.length === 1) {
 			for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
-				const nextLine = lines[j]!.trim();
-				if (!nextLine) continue;
-				const open = /^(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(nextLine);
+				const rawNext = lines[j]!;
+				if (!rawNext.trim()) continue;
+				const open = matchFenceOpen(rawNext);
 				if (open) {
-					const lang = (open[2] ?? "").toLowerCase();
+					const lang = (open.info.trim().split(/\s+/)[0] ?? "").toLowerCase();
 					if (NON_CODE_FENCE_LANGS.has(lang)) break;
-					const ch = open[1]![0]!;
-					const len = open[1]!.length;
-					const closeRe = new RegExp(`^[ \\t]{0,3}${ch}{${len},}[ \\t]*$`);
 					const block: string[] = [];
 					for (let k = j + 1; k < lines.length; k++) {
-						if (closeRe.test(lines[k]!)) {
+						if (isFenceClose(lines[k]!, open)) {
 							followingSnippet = block.join("\n");
 							break;
 						}

@@ -1,0 +1,236 @@
+# Feature Specification: Working Documents, Tickets & Exports
+
+**Status:** Active | **Area:** Working Documents, Tickets, Catalogs, Registries & Exports | **Last Verified:** 2026-12-04
+
+**Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0006](../adr/0006-a-project-has-settings-a-readme-and-an-agents-file.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0012](../adr/0012-a-projects-work-is-written-down.md), [ADR 0013](../adr/0013-the-agent-is-told-the-work-a-question-is-for.md), [ADR 0014](../adr/0014-tickets-come-in-from-an-export.md), [ADR 0015](../adr/0015-what-is-not-ssl-is-read-here.md), [ADR 0016](../adr/0016-an-export-is-read-where-it-lies-and-comes-across-as-markdown.md), [ADR 0017](../adr/0017-documents-link-to-each-other-and-the-links-are-kept-true.md), [ADR 0018](../adr/0018-a-check-is-not-built-on-a-reader-that-is-wrong.md), [ADR 0019](../adr/0019-a-file-is-written-back-in-what-it-was-written-in.md), [ADR 0025](../adr/0025-documents-link-by-name-as-well-as-by-path.md), [ADR 0026](../adr/0026-schema-is-kept-by-kind-and-prompts-are-kept.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0030](../adr/0030-ticket-bundle-folders-and-selective-docs-visibility.md), [ADR 0031](../adr/0031-manual-catalog-reconciliation.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0033](../adr/0033-single-spec-definition-and-plan-docs.md), [ADR 0050](../adr/0050-a-filter-is-out-of-sight-until-it-is-asked-for.md), [ADR 0051](../adr/0051-the-docs-panel-marks-a-document-by-its-kind.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [WORKING-DOCUMENTS.md](../WORKING-DOCUMENTS.md), [multi-root-workspaces.md](multi-root-workspaces.md), [settings-themes-and-customizations.md](settings-themes-and-customizations.md), [shell-chrome-menus-and-navigation.md](shell-chrome-menus-and-navigation.md), [code-editor-lsp-and-formatting.md](code-editor-lsp-and-formatting.md), [explorer-and-workspace-files.md](explorer-and-workspace-files.md), [source-control-and-review.md](source-control-and-review.md), [search-and-replace.md](search-and-replace.md), [local-history-and-snapshots.md](local-history-and-snapshots.md), [markdown-live-preview-and-inspector.md](markdown-live-preview-and-inspector.md).
+
+---
+
+## 1. Purpose & Scope
+
+Working Documents, Tickets & Exports turns a STARLIMS project folder into a structured, plain-text documentation, ticket-tracking, governance, and stakeholder delivery hub (ADR 0006, ADR 0012, ADR 0026, ADR 0030, ADR 0031, ADR 0033). Every artifact is plain Markdown, CSV/TSV, TOML, SQL, or JSON stored in the Primary workspace folder so Git, grep, humans, and agents share one source of truth (ADR 0002).
+
+**In scope:**
+- Backend project discovery, setup/undo, indexing, truncation checks, workspace document audit, file manifest hashing, TOML error localization, ticket export reading, and zero-dependency OpenXML `.docx` reading/writing (`src/bun/{project,docx}.ts` and corresponding `project*`/`docs*`/`docAudit`/`manifest`/`catalogFiles`/`tomlProblem`/`linksTo`/`namesIn`/`pickExport`/`readExport`/`exportDocx`/`importDoc*` handlers in `src/bun/backend.ts` and `src/shared/protocol.ts`).
+- Shared working-document models and pure logic (`src/shared/{projectDocs,frontMatter,catalog,manifest,workList,workContext,docChecks,docExport,docTables,adf,ticketImport,ticketBundle,ticketRefs,wikiMarkup,dates,docSections,docSelection,schemaList,contextMenu,registryTickets}.ts` plus SQL DDL extraction/sync helpers used by schema docs & manifests).
+- View stores, workflows, sidebar UI, context menus, and keyboard navigation (`src/view/{project,projectDocs,docAudit,docCheck,FileMark,fileIcon}.*`, `src/view/panels/{Docs,Rows,RowMenu,rowMoves}.*`, Docs/Tickets/Exports commands in `src/view/commands.ts`, and Docs/RowMenu styling in `src/view/style.css`).
+
+**Non-goals (covered by sibling or later specs):**
+- Markdown Live/Read/Source editor, `MarkdownInspector.tsx`, Markdown `Outline`, and Templater execution ([markdown-live-preview-and-inspector.md](markdown-live-preview-and-inspector.md)).
+- CSV/TSV spreadsheet grid editing (`TableView.tsx`, Wave 3 #3), Flowchart Plans (`PlanView.tsx`, Wave 3 #4), and Call Graph (`GraphView.tsx`, Wave 3 #5).
+- Multi-root folder orchestration ([multi-root-workspaces.md](multi-root-workspaces.md)), Explorer tree ([explorer-and-workspace-files.md](explorer-and-workspace-files.md)), Local History SQLite storage ([local-history-and-snapshots.md](local-history-and-snapshots.md)), Git integration ([source-control-and-review.md](source-control-and-review.md)), Search panel ([search-and-replace.md](search-and-replace.md)), and Settings/Shell chrome ([settings-themes-and-customizations.md](settings-themes-and-customizations.md), [shell-chrome-menus-and-navigation.md](shell-chrome-menus-and-navigation.md)).
+
+---
+
+## 2. Current Behavior
+
+| ID | Area | Requirement |
+| --- | --- | --- |
+| `REQ-01` | Project setup | Manage `project.toml`, `README.md`, `AGENTS.md`, `STATE.md`, preview, setup, and undo (ADR 0006). |
+| `REQ-02` | Curated Docs UI | `Docs` lists Project, Work, Knowledge, Registries, Docs, Schema, Plans, and Tags (ADR 0012). |
+| `REQ-03` | Project labels | Curated `Docs -> Project` rows use friendly labels with quiet filename metadata (ADR 0032). |
+| `REQ-04` | Doc marks | `docKindOf` and `docIcon` give 16 doc kinds unique marks in file-type color (ADR 0051). |
+| `REQ-05` | Ticket bundles | Flat, bundle folder, sibling folder, and grouped tickets hide companion files (ADR 0030). |
+| `REQ-06` | Ticket work | Work nests specs, plans, plan docs, and sub-tickets; folds done and archived tickets (ADR 0033). |
+| `REQ-07` | Ticket actions | Create, sub-ticket, clone, split, link, rename, archive, unarchive, trash, and closeout flows. |
+| `REQ-08` | Active ticket | Persisted `activeTicket` and `ticketAtHand()` coordinate Docs, Agent, Git, Search, and Graph. |
+| `REQ-09` | Ticket import | Import Jira CSV/JSON (ADF+wiki) and GitHub/GitLab/Azure/Linear/Trello preserving notes (ADR 0014). |
+| `REQ-10` | Manual catalogs | `INDEX.md` never auto-rewrites; stale flags offer manual Update or Agent diff prompt (ADR 0031). |
+| `REQ-11` | Folder catalogs | Optional `docs`/`code`/`tests` catalogs start explicitly, skip `.`/aliases, cap 1000 (ADR 0026). |
+| `REQ-12` | Knowledge base | Manage numbered decisions (supersede flow), questions, snippets, prompts, and reference notes. |
+| `REQ-13` | Schema & SQL | `schema/` splits by kind (`database`, `interfaces`, `files`, custom) with SQL/MD sync (ADR 0026). |
+| `REQ-14` | Registries | Starter and custom CSV/TSV registries, ticket progress tallies, and `files.csv` SHA-256 manifest. |
+| `REQ-15` | Quiet filters | Text filter hides until `Ctrl+F`/funnel; Active work scopes to active/work items; sort (ADR 0050). |
+| `REQ-16` | Multi-select | `Ctrl`/`Shift` click and Select all visible run bulk status, tag, release, governance, archive. |
+| `REQ-17` | Rename follow | Renames prompt to update MD links, wikilinks, plans, CSV paths, code comments, ADRs (ADR 0017). |
+| `REQ-18` | Doc checks/audit | Live `docChecks`, cached `docAudit` (dirty buffers), ADR 0008 tables, and TOML/JSON/XML checks. |
+| `REQ-19` | Governance & IQ | Formal approval wizard (`Revision History`), IQ/OQ/PQ test runs, and Readiness Gate dashboard. |
+| `REQ-20` | Doc exports | Export MD to rich HTML, Jira markup, standalone HTML, iframe Print/PDF, and `.docx`. |
+| `REQ-21` | Release exports | Assemble Ticket Packets, Deployment Manifests/Runbooks, Release Bundles/Notes, and RTMs. |
+| `REQ-22` | Legacy import | Import `.docx`/`.html`/`.md` with conflict prompt, image extraction, Track Changes & comments. |
+
+### Behavioral details
+
+- **Project configuration, setup preview, and non-destructive undo (`REQ-01`):** `readProject()` loads `.ssl-studio/project.toml` from the Primary folder, defaulting to `docs = "docs"`, `schema = "schema"`, `tests = "tests"`, `code = "src"`, `plans = "design"` (always `design`, ADR 0005). `setupProject(root, dryRun)` plans missing `project.toml`, `README.md`, `AGENTS.md`, and folder catalogs (`docs/INDEX.md`, `schema/INDEX.md` with kind list, `src/INDEX.md` when no scripts exist yet, `tests/INDEX.md` unless aliased to `code`), validates every target inside `root` before writing, never overwrites existing files, and records exact written content per root so `undoSetup()` deletes only files still byte-identical to what setup created (cleaning newly emptied directories while keeping user-edited files and symlinks). `onboardBrownfieldWorkspace()` previews setup, scans `.ssl`/`.sql`/`.ds`/`.md`, non-destructively seeds `database.csv` and `files.csv`, and lists legacy Markdown files outside `docs/`.
+- **Curated Docs sidebar, labels, marks, and keyboard tree (`REQ-02`, `REQ-03`, `REQ-04`):** `Docs.tsx` renders `Project`, `Work` (when configured or any ticket/spec/knowledge/registry exists), `Knowledge base`, `Registries`, `Docs`, `Schema`, `Plans`, and `Tags` inside `Rows` (`Rows.tsx` / `rowMoves.ts`) with roving `tabindex`, type-ahead (`700ms`), persisted group/ticket folds (`ssl-studio.folded`), and `RowMenu` context menus (`F2`, `Delete`, `ContextMenu`, `Shift+F10`). `projectDocLabel()` formats `Docs -> Project` consistently: `Project Overview` (`README.md`), `Agent Instructions` (`AGENTS.md`), `Project Settings` (`project.toml`), `Project State` (`STATE.md`), `Deployment` (`src/INDEX.md`), and `Tests` (`tests/INDEX.md`). `docKindOf()` + `docIcon()` assign 16 distinct Codicons in file-type color without colliding with activity-bar icons (ADR 0051). Narrow sidebars (`@container docs (max-width: 380px)`) collapse status pills to 8px dots (ringed for `tone-active`, ADR 0010), hide `.meta.aside`, shorten registry progress, and swap warning words for a Codicon. All Docs sidebar text badges, status labels, archived badges, and filename metadata maintain >= 4.5:1 WCAG AA contrast across all 27 built-in themes.
+- **Ticket bundles, work tree, lifecycle, and active ticket focus (`REQ-05`..`REQ-08`):** `classifyTicketEntries()` (ADR 0030) recognizes flat files (`tickets/KEY.md`), Layout 1 bundle folders (`tickets/KEY/KEY.md`, `README.md`, `ticket.md`, or lone `.md` with `ticket:`), Layout 2 flat + sibling folders (`tickets/KEY.md` + `tickets/KEY/`), and depth-2 grouping folders (`archive/`, `2026/`, `sprint-12/`). Companion files are capped at `TICKET_FILES_MAX = 25` inline while keeping exact `ticketFileCount` and are excluded from `Docs -> Work`, `tickets/INDEX.md`, and `files.csv`. `workList()` nests specs (exclusively under `docs/specs/`, ADR 0033), plans (`design/*.plan.json`), paired plan docs (`design/*.plan.md`), and sub-tickets (`parent:`) under each ticket, folds done/off tickets past `FINISHED_SHOWN = 3` when sorted by `status`, and collapses `tickets/archive/` into an `Archive (N)` subgroup. Ticket lifecycle actions include `newTicket` (QuickPick type & parent + folder-vs-flat `choose()` with Ticket folder as Enter default), `createTicketFolder`, `newTicketFile`, `cloneTicket` (mirroring source ticket layout), `splitTicketSubticket` (`quickPickMany` preserving sub-indented checklist blocks), `linkDocumentToTicket` / `unlinkDocumentFromTicket` / `linkNonTicketToTicket`, `renameTicket` (atomic Layout 1/2 rename + activeTicket sync + `followRename` + cross-file YAML/plan/CSV ticket-key refactor), `archiveTicket` / `unarchiveTicket` / `archiveAllDoneTickets` (rename before status update, atomic Layout 2 rollback), `trashTicket` (incoming link warning + bundle choice), and `closeoutTicket` (readiness summary, mark `done` — aborting cleanly if `setStatus` fails — append `STATE.md` / `README.md`, clear `activeTicket`, offer manual catalog update). `ticketAtHand()` resolves `activeTicket` -> governing ticket for open file -> open file frontmatter/plan ticket -> sole active ticket; `setActiveTicket()` checks `isWorkspaceSettingsReadOnly()` and verifies `saveSetting()` succeeded before notifying.
+- **Ticket export import (`REQ-09`):** `importTickets()` reads an open export, desktop `pickExport()`, or `readExport(path)` (20 MiB cap, encoding-detected via `decode()`, restricted to workspace in browser host). `ticketsFromTable()` and `ticketsFromJson()` parse Jira CSV/JSON (including ADF v1 via `adfToMarkdown()` and Jira wiki markup via `wikiToMarkdown()`), GitHub (skipping PRs), GitLab, Azure DevOps, Linear, and Trello exports, deduplicating keys (last row wins), prompting folder-vs-flat per import (Ticket folder default) to create missing tickets with acceptance criteria, and updating only system-owned frontmatter (`status`, `title`, `type`, `release`, `priority`, `parent`, `source`, `tags`, `related`, `blocks`, `blocked-by`), synced `# KEY: Old Title` H1, and untouched template stub descriptions while preserving all human-written notes (ADR 0009, 0014, 0016).
+- **Manual catalog reconciliation & optional folder catalogs (`REQ-10`, `REQ-11`):** Under ADR 0031, creating, editing, renaming, moving, trashing, or importing documents NEVER silently rewrites `INDEX.md`; `listDocs()` sets `catalog.stale = true` and `Docs.tsx` surfaces a compact `out of sync` / `Missing folder index` banner with manual `Update` (`updateCatalogs()`) and `Agent` (`staleCatalogSummaryAsync()` with exact `+`/`-` bullet diffs). Required catalogs (`tickets`, `specs`, `knowledge`, `registries`, `schema` unless `schema = "."`) are created/updated by `updateCatalogs()`. Optional folder catalogs (`docs`, `code`, `tests`) are created only by `setupProject()` or explicit `startFolderCatalogs()`, skip `.` and aliased folders (`code` takes precedence over `tests`), ignore user-authored `INDEX.md` files without `<!-- catalog -->`, and skip folders exceeding `CATALOG_FILES_MAX = 1000`.
+- **Knowledge base, Schema/SQL sync, and Registries (`REQ-12`..`REQ-14`):** `newKnowledge()` creates numbered decisions (`0001-slug.md`), dated questions, SSL/SQL snippets (replacing template placeholder when code is selected via `newSnippetText`/`snippetHolding`), prompts, and reference notes, citing selected/cursor code lines when invoked from code. Setting a decision to `superseded` offers linking an existing ADR or creating a new numbered superseding ADR and cross-linking `supersedes:` / `superseded-by:`; answered questions stamp `answered: YYYY-MM-DD` and offer `promoteQuestionToDecision()`. `schema/` organizes `database/`, `interfaces/<System>/`, `files/`, and user folders (`schemaList()`), with `generateSchemaDocFromSql()` (tables + views/procs/packages, non-destructive column merge with dropped-column prompt), `generateSqlFromSchemaDoc()` (1:1 DDL generation with danger confirm), `linkSchemaDocToSql()` / `unlinkSchemaDocSql()`, and `addDatabaseRegistryRow()`. `newRegistry()` offers 6 starter registries (`settings.csv`, `database.csv` pre-seeded from schema SQL, `roles.csv`, `jobs.csv`, `reports.csv`, `interfaces.csv`), `files.csv` (`updateManifest()` via `fileManifest()` + `mergeManifest()` keeping user `status`/`note` and prompting on checksum drift for `verified`/`migrated` rows), or custom CSVs; `addRegistryRowForTicket()` appends rows surgically without reprinting the CSV (ADR 0002).
+- **Quiet filters, multi-select bulk actions, and workspace rename refactoring (`REQ-15`..`REQ-17`):** `Docs.tsx` hides `<FilterBox>` until `Ctrl+F` or the funnel menu opens it (ADR 0050), combining text (`docMatches`), state mode (`all`/`active`/`ticket`/`problems`), release filter, `#tag` filter, and persisted Work ticket sort (`docs.workSort`). **Active work** (`isActiveWorkDoc`) restricts strictly to non-catalog, non-archived documents carrying an explicit active/waiting `status:` OR statusless work items (`tickets`, `specs`, `plans`, and `knowledge/questions`), excluding statusless `project` files (`README.md`, `AGENTS.md`, `project.toml`, `STATE.md`), `registries`, `schema`, `docs`, and non-question `knowledge` (`decisions`, `snippets`, `prompts`, `reference`). `Ctrl/Cmd+Click`, `Shift+Click`, and `Select all visible` (backed by `drawnSelectable` + DOM `MutationObserver`, excluding `project` group and catalogs) open a bulk action bar and menu for status, tag, release, governance (`change-control`, `gxp-impact`), Release Bundle/RTM, and archive. `followRename()` confirms and rewrites (1) Markdown path links & co-moved own links, (2) `[[wikilinks]]` & bare image/file names (skipping catalog blocks via `withoutCatalogLists`), (3) `.plan.json` refs via `parsePlan`/`printPlan`, (4) CSV registry path cells preserving status/notes, (5) comment-only SSL/SQL/DS links, and (6) decision `supersedes:`/`superseded-by:`. `renameHeadingAcrossWorkspace()` and `renameTagAcrossWorkspace()` rewrite `#anchor`/`[[Doc#Heading]]` and `#tag` references safely across workspace Markdown.
+- **Document checks, cached audit, and non-SSL validation (`REQ-18`):** `docChecks()` inspects missing project files, stale/missing catalogs, broken links/wikilinks, missing ticket specs/plans/sources, unlinked tickets, open questions on done tickets, reciprocal ADR links, and governance/approval gaps. `docAudit()` caches per-file parses (incorporating live unsaved `dirtyBuffers` from `useDocAudit`) and checks unused images across `attachmentsFolder` + ticket bundle `attachments/`, open tasks on active docs, broken `#heading`/`[[Doc#Heading]]` anchors, ADR 0008 tables (skipping `schema/`), YAML frontmatter syntax, duplicate headings, `#L` code citation drift, SQL-vs-schema-doc drift, undocumented SQL/DS table references, orphan docs (kept out of Docs `With issues` filter), and stale/review-due docs (`staleDocChecks`). `docs/exports/` and `docs/templates/` (plus configured `templatesFolder`) remain excluded from Docs sidebar/catalogs and `docAudit` YAML/table/duplicate-heading hygiene while still scanned for image references so exports and templates do not trigger false unused-attachment warnings. `docCheck.ts` publishes live Problems markers for ADR 0008 tables (`trackDoc`), JSON (`trackJson`), TOML via backend `tomlProblem()` (`trackToml`), and well-formed XML (`trackXml`) (ADR 0015, 0018).
+- **Governance approvals, IQ/OQ/PQ test runs, exports, and legacy imports (`REQ-19`..`REQ-22`):** `recordDocApproval()` stamps `status: approved`, `approved-by`, `approved-date`, `effective-date`, optional bumped `version`, `change-control`, and `review-due`, and appends an ADR 0008-compliant `## Revision History` row (cols 1-3 <= 20, Summary <= 100 rendered chars). `generateTestExecutionProtocol()` builds ADR 0008-compliant IQ/OQ/PQ run docs pre-populated from `plan.tests`, ticket checklists, `testScripts`, and HEAD Git SHA, using `frontMatter.ts:quoteYamlText` for YAML 1.1/1.2 safety, checking `start()` success, and guarding `startRoot` across prompts/async calls; `parseTestRunDocument()` + `isTestRunStale()` feed `evaluateTicketReadiness()`, `openReleaseReadiness()`, packets, and RTMs. `exportDocAs()` expands transclusions (`depth <= 2`, cycle-guarded), transforms GFM footnotes, and exports rich inline-styled HTML clipboard, Jira wiki markup, standalone HTML (with base64 images & Mermaid SVGs), hidden-iframe Print/PDF, and zero-dependency OpenXML `.docx` (`markdownToDocx()` with Mermaid PNG & SVG/WebP rasterization, TOC, headers/footers, core properties). Release exports assemble unclipped multi-column Stakeholder Ticket Release Packets (`HTML`/`MD`/`DOCX`), Deployment Manifests (`MD`/`CSV`/`HTML`/`DOCX` with FK-topological `assembleDeploymentRunbook()` and `detectChecksumDrift()`), Multi-Ticket Release Bundles & Release Notes (with optional Git tag range), and ADR 0008-compliant Requirements Traceability Matrices (`CSV`/`MD`/`HTML`/`DOCX`, clipping via `cellText`/`shownLength`). Under Read-Only Primary (ADR 0056), read-only **Release Readiness…**, **Copy HTML/Jira**, **Print/PDF**, and browser Blob downloads remain accessible, while desktop (`inApp`) workspace-writing exports and `.docx` exports to read-only destinations are disabled and guarded early before overwrite prompts or rasterization. `importLegacyDoc()` and `importDocxDrop()` convert `.docx` (via pure-TS `parseDocxToMarkdown()` extracting images, `<mc:AlternateContent>`, ordered lists, Track Changes `==ins==`/`~~del~~`, and QA comments `[^comment-id]`), `.html`, and `.md` into workspace Markdown with ADR 0009 conflict prompts, `startRoot` guards, and pre-overwrite `"import"` history snapshots.
+
+---
+
+## 3. Contracts, Settings & Knobs
+
+### Settings & User-Facing Knobs
+
+| ID | Knob | Default | Behavior |
+| --- | --- | --- | --- |
+| `KNOB-01` | `project.toml` | defaults | `[project]` name/desc, `[folders]` `docs`/`schema`/`tests`/`code`, `[agent]`, `[style]` (ADR 0006). |
+| `KNOB-02` | `activeTicket` | `""` | Workspace active ticket coordinating Docs `This ticket` mode, Agent, Git, Search, and Graph. |
+| `KNOB-03` | `templatesFolder` | `""` | Relative folder excluded from `Docs` plain listing & `docAudit` hygiene (still scanned for images). |
+| `KNOB-04` | `attachmentsFolder` | `""` | Relative folder scanned by `docAudit` for unused images and used by `.docx` export/import. |
+| `KNOB-05` | `docs.workSort` | `"status"` | Persisted Work ticket sort (`status`\|`key`\|`title`); `key`/`title` disable done folding. |
+| `KNOB-06` | Docs mode filter | `"all"` | Funnel menu toggles `all`\|`active`\|`ticket`\|`problems`, release, `#tag`, and text (ADR 0050). |
+| `KNOB-07` | `ssl-studio.folded` | `[]` | `localStorage` persisted fold state for Docs sections, kinds, tickets; ignored in selftest. |
+| `KNOB-08` | `docs.lastApprover` | `""` | Persisted default approver / executor in `recordDocApproval` and IQ/OQ/PQ protocols. |
+| `KNOB-09` | `exportDocx` opts | `hf:true` | Optional `toc`, `headerFooter` (default `true`), `meta`, `mermaidPngs`, `rasterizedImages`. |
+| `KNOB-10` | `onConflict` | `"copy"` | `importDocFile`/`importDocxBytes` mode (`prompt`\|`overwrite`\|`copy`); UI passes `"prompt"`. |
+| `KNOB-11` | `DOC_LIMIT` caps | `500`/`2000` | Sorted caps (`DOC_LIMIT=500`, `SCHEMA=2000`, `TICKET_FILES=25`, `CATALOG=1000`). |
+| `KNOB-12` | `markChanged` | Prompt | `mergeManifest` `markChangedAfterDone` prompted when verified/migrated SHA-256 drifts. |
+
+### Contracts & Source-Invariant Guards
+
+Cross-cutting workspace, settings, shell, local-history, search, and Markdown editor contracts live in [multi-root-workspaces.md](multi-root-workspaces.md), [settings-themes-and-customizations.md](settings-themes-and-customizations.md), [shell-chrome-menus-and-navigation.md](shell-chrome-menus-and-navigation.md), [local-history-and-snapshots.md](local-history-and-snapshots.md), [search-and-replace.md](search-and-replace.md), and [markdown-live-preview-and-inspector.md](markdown-live-preview-and-inspector.md). Feature-specific contracts and existing source-invariant guards:
+
+| ID | Surface | Invariant |
+| --- | --- | --- |
+| `CTR-01` | ADR 0008 tables | `checkTables` enforces <=4 cols/width on docs, RTM, IQ runs, approvals; Packets/Manifests unclipped. |
+| `CTR-02` | ADR 0031 catalogs | Zero silent `INDEX.md` writes; `followNames`/`followPaths` skip `<!-- catalog -->` blocks. |
+| `CTR-03` | ADR 0033 specs | Specs live only in `docs/specs/`; `design/*.plan.md` pairs with `.plan.json`; no `.spec.md`. |
+| `CTR-04` | Text-first edits | `put()`/`editDocFrontMatter` edit live open models via `applyText` + `save(k, {format:false})`. |
+| `CTR-05` | YAML fidelity | `withFrontMatter`/`addToFrontMatterList` refuse multi-line/unclosed YAML via `frontMatterRefusal`. |
+| `CTR-06` | Path/RO security | Primary owns Docs; backend enforces `assertWritable`, `isInsideWorkspace`, browser restrictions. |
+| `CTR-07` | Async root guard | `useProject`, `useDocAudit`, `Docs.tsx`, `projectDocs.ts` check `startRoot`/`seq` and reset. |
+| `CTR-08` | Safe refactors | Rename/archive move files before status update, clear `activeTicket` first, re-read buffers. |
+| `CTR-09` | Bulk invariants | `isBulkSelectable` excludes `project`/catalogs; `drawnSelectable` uses observer; tracks `failed++`. |
+| `CTR-10` | Quiet UI & marks | `Docs.tsx` uses `<FilterBox>`, funnel, `.docs-filter-chips`, `<DocMark>`, `RowMenu` guards. |
+| `CTR-11` | DOCX hardening | Pure-TS ZIP caps (`32M`/`64M`/`2048`), O(n) `indexTags`, `MAX_INLINE_DEPTH=100`, safe links/media. |
+| `CTR-12` | Import/Export | `20 MiB` cap on imports/exports; pre-overwrite `"import"` snapshot; `changingOnDisk`/`revert`. |
+| `CTR-13` | Public hygiene | Zero private STARLIMS code, hosts, staff names, credentials, or legacy demo IDs (`AGENTS.md`). |
+
+---
+
+## 4. State Model, Key Flows & Failure Modes
+
+### Key Flows & State Transitions
+
+| ID | Flow | Transitions |
+| --- | --- | --- |
+| `STATE-01` | Project setup | Unconfigured -> `setupPreview` -> `setupProject` -> Configured -> `undoSetup` (untouched only). |
+| `STATE-02` | Doc list & audit | `root`/`treeVersion`/edits -> debounced `docs()` (`150ms`) & `docAudit()` (`700ms`, dirty buffers). |
+| `STATE-03` | Ticket lifecycle | Active (`open`/`in progress`/`waiting`) -> `done`/Closeout -> `archive/` -> Unarchive or Trash. |
+| `STATE-04` | Catalog sync | File/status change -> `catalog.stale = true` -> manual `Update` or Agent diff -> synced. |
+| `STATE-05` | Multi-select | `Ctrl`/`Shift` click -> `selectedPaths` pruned by `shown()`, reset on root switch -> `Esc` clears. |
+| `STATE-06` | Rename follow | Save dirty -> `rename` -> `fileRenamed` -> update `activeTicket` -> confirm & rewrite 5 ref kinds. |
+| `STATE-07` | Doc import flow | Validate/parse -> if exists & `prompt`, choose `copy`/`overwrite` -> snapshot -> write & `revert()`. |
+| `STATE-08` | Ticket import | Read CSV/JSON -> dedupe keys -> choose folder/flat -> create new or patch YAML/stub -> summary. |
+| `STATE-09` | RowMenu & Rows | Roving `tabindex`, type-ahead (`700ms`), `RowMenu` clamp/flip, `menu.keep` focus & `resize` close. |
+
+### Failure Modes & Error Handling
+
+| ID | Failure | Behavior |
+| --- | --- | --- |
+| `ERR-01` | Broken TOML | Malformed `project.toml` falls back to defaults, shows warning banner, locates via `tomlProblem`. |
+| `ERR-02` | Read-only Primary | Shows lock banner, keeps Readiness & read-only exports live, blocks desktop/workspace mutations. |
+| `ERR-03` | YAML refusal | Unclosed `---` or multi-line YAML scalars refuse silent mutation and report `frontMatterRefusal`. |
+| `ERR-04` | Broken catalog | Missing `<!-- /catalog -->` keeps trailing lines and warns; open code fence warns with line. |
+| `ERR-05` | Symlink escape | Symlinks escaping workspace are never read/written in `listDocs`, `setupProject`, `undoSetup`, `docx`. |
+| `ERR-06` | Damaged DOCX | Missing `word/document.xml` or >100 nesting throws before touching disk; truncated ZIP warns. |
+| `ERR-07` | Oversize/bad ext | `readExport`/`importDocFile`/`importDocxBytes` reject >20 MiB or unsupported extensions cleanly. |
+| `ERR-08` | Browser host lock | Browser host (`restricted()`) refuses out-of-workspace `readExport` and `importDocFile` paths. |
+| `ERR-09` | Archive collision | Archive/unarchive/rename check collisions & dirty saves first; Layout 2 move rolls back on fail. |
+| `ERR-10` | Manifest race | `updateManifest` aborts if `files.csv` changed while the checksum-drift dialog stood open. |
+| `ERR-11` | Folder cap hit | Exceeding `DOC_LIMIT`/`SCHEMA_DOC_LIMIT` truncates deterministically and shows truncation banner. |
+| `ERR-12` | Export/HTML XSS | `renderCleanHtmlForExport` sanitizes via DOMPurify; `parseDocxToMarkdown` escapes MD & bad URLs. |
+
+---
+
+## 5. Design Deltas
+
+| Date | Area | Change | Reason |
+| --- | --- | --- | --- |
+| 2026-12-04 | Living spec | Initial draft | Brownfield Phase 1 draft for Wave 3 #2; awaiting Q1-Q5 confirmation before Phase 2. |
+| 2026-12-04 | Q1-Q5 & B1-B10 | Spec promoted | User confirmed Q1-Q5 & 25 inferred rules; queued B1-B10 & WCAG AA Docs contrast ratchets. |
+| 2026-12-04 | Pass 1 QA D1-D6 | Ratchet 6 defects | Fixed narrow badge crush, folder contrast, RO export gates, pipe/HTML clip, root guards & D6. |
+| 2026-12-04 | Pass 2 QA D7-D8 | Ratchet 2 defects | Hide empty desktop RO Inspector More menu and guard exportDocAs/command pickers on root switch. |
+| 2026-12-04 | Pass 3 QA D9-D10 | Ratchet 2 defects | Guard exportReleaseBundle both-artifact write and bulkBundleOrRtm picker against root switch. |
+| 2026-12-04 | Pass 4 CTR-07 | Holistic guards | Ratchet D11-D12 and all remaining projectDocs/Docs async writers & bulk loops for root switch. |
+| 2026-12-04 | Pass 5 QA D13-15 | Menu/active guard | Guard pickActiveTicket, trashTicket, Docs menus, RowMenu auto-close, and 7 doc command pickers. |
+| 2026-12-04 | Pass 6 QA PASS | Promoted Active | Fresh Pass 6 qa-evaluator PASS (68/68); 4,953 Bun 1.4.4 tests, 30/30 mutations, 4-pt visual. |
+
+---
+
+## 6. Verification & Traceability
+
+All 68 requirements, knobs, contracts, state flows, and failure modes passed independent `qa-evaluator` verification (Pass 6, 2026-12-04) under the Default-FAIL contract.
+
+| ID | Status | Proof Kind | Proof |
+| --- | --- | --- | --- |
+| `REQ-01` | `PASS` | Unit + FSM | `test/workingDocsAssurance.test.ts`, `test/project.test.ts` |
+| `REQ-02` | `PASS` | View + Contrast | `test/workingDocsViewAssurance.test.ts`, `test/filtersAndMarks.test.ts` |
+| `REQ-03` | `PASS` | Unit + Contrast | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `REQ-04` | `PASS` | Unit + Contrast | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `REQ-05` | `PASS` | Unit + Pairwise | `test/workingDocsAssurance.test.ts`, `test/ticketBundle.test.ts` |
+| `REQ-06` | `PASS` | Unit + Pairwise | `test/workingDocsAssurance.test.ts`, `test/ticketShapes.test.ts` |
+| `REQ-07` | `PASS` | View + Ratchet | `test/workingDocsViewAssurance.test.ts`, `test/r7cDocsHealthWorkflows.test.ts` |
+| `REQ-08` | `PASS` | Unit + View | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `REQ-09` | `PASS` | Unit + Contract | `test/workingDocsAssurance.test.ts`, `test/adf.test.ts` |
+| `REQ-10` | `PASS` | Unit + FSM | `test/workingDocsAssurance.test.ts`, `test/folderCatalogs.test.ts` |
+| `REQ-11` | `PASS` | Unit + Contract | `test/workingDocsAssurance.test.ts`, `test/folderCatalogs.test.ts` |
+| `REQ-12` | `PASS` | Unit + View | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `REQ-13` | `PASS` | Unit + Contract | `test/workingDocsAssurance.test.ts`, `test/projectDocs.test.ts` |
+| `REQ-14` | `PASS` | Unit + View | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `REQ-15` | `PASS` | Pairwise + FSM | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `REQ-16` | `PASS` | View + FSM | `test/workingDocsViewAssurance.test.ts`, `test/pass4MainLowsDocs.test.ts` |
+| `REQ-17` | `PASS` | View + Contract | `test/workingDocsViewAssurance.test.ts`, `test/r7cDocsHealthWorkflows.test.ts` |
+| `REQ-18` | `PASS` | Unit + View | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `REQ-19` | `PASS` | Unit + View | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `REQ-20` | `PASS` | Unit + Pairwise | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `REQ-21` | `PASS` | Unit + Pairwise | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `REQ-22` | `PASS` | Unit + Pairwise | `test/workingDocsAssurance.test.ts`, `test/docxAndExport.test.ts` |
+| `KNOB-01` | `PASS` | Unit + Contract | `test/workingDocsAssurance.test.ts`, `test/project.test.ts` |
+| `KNOB-02` | `PASS` | Unit + View | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `KNOB-03` | `PASS` | Unit + Audit | `test/workingDocsAssurance.test.ts`, `test/r6DocsLifecycle.test.ts` |
+| `KNOB-04` | `PASS` | Unit + Audit | `test/workingDocsAssurance.test.ts`, `test/pass3LowsDocs.test.ts` |
+| `KNOB-05` | `PASS` | Pairwise | `test/workingDocsAssurance.test.ts`, `test/ticketShapes.test.ts` |
+| `KNOB-06` | `PASS` | Pairwise + FSM | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `KNOB-07` | `PASS` | View + FSM | `test/workingDocsViewAssurance.test.ts` |
+| `KNOB-08` | `PASS` | View + Unit | `test/workingDocsViewAssurance.test.ts` |
+| `KNOB-09` | `PASS` | Pairwise | `test/workingDocsAssurance.test.ts`, `test/r7aDocxExportsEngine.test.ts` |
+| `KNOB-10` | `PASS` | Pairwise | `test/workingDocsAssurance.test.ts`, `test/r6ExportsAndDocx.test.ts` |
+| `KNOB-11` | `PASS` | Unit + Ratchet | `test/workingDocsAssurance.test.ts` |
+| `KNOB-12` | `PASS` | Unit + View | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `CTR-01` | `PASS` | Unit + Ratchet | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `CTR-02` | `PASS` | Unit + FSM | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `CTR-03` | `PASS` | Unit + Ratchet | `test/workingDocsAssurance.test.ts`, `test/projectDocs.test.ts` |
+| `CTR-04` | `PASS` | View + Contract | `test/workingDocsViewAssurance.test.ts`, `test/r7cDocsHealthWorkflows.test.ts` |
+| `CTR-05` | `PASS` | Unit + Ratchet | `test/workingDocsAssurance.test.ts`, `test/pass3LowsDocs.test.ts` |
+| `CTR-06` | `PASS` | Unit + Pairwise | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `CTR-07` | `PASS` | View + Ratchet | `test/workingDocsViewAssurance.test.ts`, `test/r7cDocsHealthWorkflows.test.ts` |
+| `CTR-08` | `PASS` | View + Contract | `test/workingDocsViewAssurance.test.ts`, `test/r7cDocsHealthWorkflows.test.ts` |
+| `CTR-09` | `PASS` | View + FSM | `test/workingDocsViewAssurance.test.ts`, `test/pass4MainLowsDocs.test.ts` |
+| `CTR-10` | `PASS` | View + Ratchet | `test/workingDocsViewAssurance.test.ts`, `test/filtersAndMarks.test.ts` |
+| `CTR-11` | `PASS` | Unit + Security | `test/workingDocsAssurance.test.ts`, `test/r7aDocxExportsEngine.test.ts` |
+| `CTR-12` | `PASS` | Pairwise + View | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `CTR-13` | `PASS` | Hygiene | `test/workingDocsAssurance.test.ts`, `test/featureSpecs.test.ts` |
+| `STATE-01` | `PASS` | Unit + FSM | `test/workingDocsAssurance.test.ts` |
+| `STATE-02` | `PASS` | View + Async | `test/workingDocsViewAssurance.test.ts` |
+| `STATE-03` | `PASS` | View + FSM | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `STATE-04` | `PASS` | Unit + FSM | `test/workingDocsAssurance.test.ts` |
+| `STATE-05` | `PASS` | View + FSM | `test/workingDocsViewAssurance.test.ts` |
+| `STATE-06` | `PASS` | View + Contract | `test/workingDocsViewAssurance.test.ts`, `test/r7cDocsHealthWorkflows.test.ts` |
+| `STATE-07` | `PASS` | Pairwise | `test/workingDocsAssurance.test.ts` |
+| `STATE-08` | `PASS` | Unit + Contract | `test/workingDocsAssurance.test.ts` |
+| `STATE-09` | `PASS` | View + FSM | `test/workingDocsViewAssurance.test.ts`, `test/r8bPanelsAndMenus.test.ts` |
+| `ERR-01` | `PASS` | Unit + Contract | `test/workingDocsAssurance.test.ts`, `test/project.test.ts` |
+| `ERR-02` | `PASS` | Pairwise + View | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `ERR-03` | `PASS` | Unit + View | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `ERR-04` | `PASS` | Unit + Contract | `test/workingDocsAssurance.test.ts`, `test/pass4MainLowsDocs.test.ts` |
+| `ERR-05` | `PASS` | Unit + Security | `test/workingDocsAssurance.test.ts` |
+| `ERR-06` | `PASS` | Unit + Security | `test/workingDocsAssurance.test.ts`, `test/docxAndExport.test.ts` |
+| `ERR-07` | `PASS` | Unit + Security | `test/workingDocsAssurance.test.ts`, `test/r1aBackendSecurity.test.ts` |
+| `ERR-08` | `PASS` | Unit + Security | `test/workingDocsAssurance.test.ts`, `test/r1aBackendSecurity.test.ts` |
+| `ERR-09` | `PASS` | View + Contract | `test/workingDocsViewAssurance.test.ts`, `test/r7cDocsHealthWorkflows.test.ts` |
+| `ERR-10` | `PASS` | View + Async | `test/workingDocsViewAssurance.test.ts`, `test/pass4MainLowsDocs.test.ts` |
+| `ERR-11` | `PASS` | Unit + View | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+| `ERR-12` | `PASS` | Unit + View | `test/workingDocsAssurance.test.ts`, `test/workingDocsViewAssurance.test.ts` |
+
+---
+
+## 7. Open Questions & Ambiguities
+
+None. Product-intent questions `Q1`–`Q5` and all 9 previously inferred behavior groups were confirmed by the user on 2026-12-04 and folded into Sections 2–4 above. Defects `B1`–`B10`, QA defects `D1`–`D15`, holistic `CTR-07` workspace-switch guards, and 27-theme Docs WCAG AA contrast gaps are ratcheted in `test/workingDocsAssurance.test.ts` and `test/workingDocsViewAssurance.test.ts`.

@@ -18,7 +18,7 @@ import { fileTier, filterCommands, isScript, matchWords, orderCommands, rankSymb
 import { csvColumns, mdSections, planStages, symbols as fileSymbols } from "./panels/Objects";
 import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMode, openFile, relativeInWorkspace, setState, state, workspaceKey } from "./state";
 import { docs, isMarkdown, isTable } from "./project";
-import { parseCsv } from "../shared/csv";
+import { csvDelimiterForPath, parseCsv } from "../shared/csv";
 import { findHeadingLine } from "../shared/markdownEdit";
 import { csvColumnOutline, hasOutline, markdownSectionTree, planStageOutline, type MarkdownSection } from "../shared/outline";
 import { isCatalog, registryTitle, toneOf } from "../shared/projectDocs";
@@ -410,7 +410,7 @@ function Picker(props: { mode: PickerOpenMode }) {
 			}
 
 			if (isTable(path) || doc.model.getLanguageId() === "csv") {
-				const cols = csvColumns().length ? csvColumns() : csvColumnOutline(doc.model.getValue());
+				const cols = csvColumns().length ? csvColumns() : csvColumnOutline(doc.model.getValue(), path);
 				return cols
 					.filter((c) => !q || matchWords(q, c.name, c.sampleType) > 0)
 					.map((c) => ({
@@ -418,9 +418,10 @@ function Picker(props: { mode: PickerOpenMode }) {
 						detail: `${c.nonEmpty}/${c.totalRows} non-empty · ${c.distinct} distinct · ${c.sampleType}`,
 						run: () => {
 							if (jumpToTableColumn(c.index)) return;
-							const table = parseCsv(doc.model.getValue());
+							const table = parseCsv(doc.model.getValue(), { prefer: csvDelimiterForPath(path) });
 							const cell = table.header[c.index];
-							void openFile(path, { reveal: { line: 1, column: cell ? cell.start + 1 : 1 } });
+							const pos = cell ? doc.model.getPositionAt(cell.start) : { lineNumber: 1, column: 1 };
+							void openFile(path, { reveal: { line: pos.lineNumber, column: pos.column } });
 						},
 					}));
 			}

@@ -30,7 +30,7 @@ import {
 import { buildReplyLinkIndex, followReplyKeyDown, followReplyLink, renderReply, type ReplyLinkIndex } from "./markdown";
 import { notePath, proposalOf, resetTidy, runStep, showReview, startTidy, STEPS, tidy } from "./tidy";
 import { isAllowedContextPath } from "../plan/assist";
-import { parseCsv } from "../../shared/csv";
+import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { checkTables } from "../../shared/docTables";
 import { frontMatter, many, withFrontMatter } from "../../shared/frontMatter";
 import { wrapInCodeFence } from "../../shared/markdownFences";
@@ -297,7 +297,7 @@ async function readForPrompt(path: string, rootOverride?: string): Promise<strin
 
 /** Builds ticket-filtered registry rows when a ticket is active, or a compact registry index when standalone. */
 async function buildRegistrySlice(all: DocFile[], ticketKey: string, rootOverride?: string): Promise<string> {
-	const regs = all.filter((d) => d.group === "registries" && /\.(csv|tsv)$/i.test(d.name));
+	const regs = all.filter((d) => d.group === "registries" && /\.(csv|tsv|tab)$/i.test(d.name));
 	if (!regs.length) return "";
 	if (ticketKey) {
 		const ticketLower = ticketKey.toLowerCase();
@@ -306,7 +306,7 @@ async function buildRegistrySlice(all: DocFile[], ticketKey: string, rootOverrid
 		for (const reg of regs) {
 			const csvText = await readForPrompt(reg.path, rootOverride);
 			if (!csvText) continue;
-			const parsed = parseCsv(csvText);
+			const parsed = parseCsv(csvText, { prefer: csvDelimiterForPath(reg.path) });
 			const tCol = ticketColumn(parsed);
 			if (tCol < 0) continue;
 			const matched = parsed.rows.filter((cells) =>
@@ -850,8 +850,8 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 				detail: "Within 4-column and cell-width limits",
 			});
 		}
-	} else if (!blocked && /\.(csv|tsv)$/i.test(targetPath)) {
-		const parsed = parseCsv(proposed);
+	} else if (!blocked && /\.(csv|tsv|tab)$/i.test(targetPath)) {
+		const parsed = parseCsv(proposed, { prefer: csvDelimiterForPath(targetPath) });
 		if (parsed.problems.length) {
 			checks.push({
 				label: "CSV/TSV column consistency",

@@ -262,6 +262,7 @@ export function TestCaseList(props: {
 	defaultNodeId?: string;
 	hideStepBadge?: boolean;
 	hideAddButton?: boolean;
+	readOnly?: boolean;
 	/** Whether clicking a linked step badge switches selection ("jump") or spotlights on chart without moving away ("peek"). */
 	stepAction?: "jump" | "peek";
 	/** Optional external draft request (e.g. from clicking "Add test details" on a flowchart journey). */
@@ -299,9 +300,23 @@ export function TestCaseList(props: {
 		() => props.externalDraft,
 		(req) => {
 			if (!req) return;
+			if (props.readOnly) {
+				props.onConsumeDraft?.();
+				return;
+			}
 			setEditingId(null);
 			setAdding(req.draft);
 			props.onConsumeDraft?.();
+		},
+	);
+
+	// Close any open add/edit test form immediately if the workspace folder turns read-only (Q2).
+	createEffect(
+		() => props.readOnly,
+		(ro) => {
+			if (!ro) return;
+			setAdding(null);
+			setEditingId(null);
 		},
 	);
 
@@ -309,7 +324,7 @@ export function TestCaseList(props: {
 		<div class="plan-impl-group">
 			<div class="plan-test-head-row">
 				<span class="plan-impl-subhead">{props.heading}</span>
-				<Show when={!props.hideAddButton && !adding()}>
+				<Show when={!props.hideAddButton && !props.readOnly && !adding()}>
 					<div class="plan-test-head-btns">
 						<Show when={props.onOpenTextBuilder}>
 							<button
@@ -346,7 +361,7 @@ export function TestCaseList(props: {
 				</Show>
 			</div>
 
-			<Show when={adding()} keyed>
+			<Show when={!props.readOnly && adding() ? adding() : null} keyed>
 				{(draft) => (
 					<TestCaseForm
 						mode="create"
@@ -389,7 +404,7 @@ export function TestCaseList(props: {
 							const journeyActive = () => journeyIdx() !== null && props.activePathIndex === journeyIdx();
 							return (
 								<Show
-									when={isEditing()}
+									when={!props.readOnly && isEditing()}
 									fallback={
 										<div class={["plan-test-case", { open: isOpen() }]}>
 											<div class="plan-test-case-head">
@@ -406,25 +421,27 @@ export function TestCaseList(props: {
 													<Icon name={isOpen() ? "chevron-down" : "chevron-right"} class="plan-test-case-chev" />
 													<span class="plan-test-case-title">{item().title}</span>
 												</button>
-												<div class="plan-test-case-btns">
-													<IconButton
-														label={`Edit test case ${item().title}`}
-														title="Edit test details"
-														icon="note"
-														onClick={() => {
-															const id = item().id;
-															setAdding(null);
-															setExpandedId(id);
-															setEditingId(id);
-														}}
-													/>
-													<IconButton
-														label={`Remove test case ${item().title}`}
-														title="Delete test case"
-														icon="trash"
-														onClick={() => props.onRemoveTestCase(item().id)}
-													/>
-												</div>
+												<Show when={!props.readOnly}>
+													<div class="plan-test-case-btns">
+														<IconButton
+															label={`Edit test case ${item().title}`}
+															title="Edit test details"
+															icon="note"
+															onClick={() => {
+																const id = item().id;
+																setAdding(null);
+																setExpandedId(id);
+																setEditingId(id);
+															}}
+														/>
+														<IconButton
+															label={`Remove test case ${item().title}`}
+															title="Delete test case"
+															icon="trash"
+															onClick={() => props.onRemoveTestCase(item().id)}
+														/>
+													</div>
+												</Show>
 											</div>
 
 											<Show when={!isOpen() && (item().expect || item().journey || (!props.hideStepBadge && stepName()))}>
@@ -510,26 +527,28 @@ export function TestCaseList(props: {
 														</div>
 													</Show>
 
-													<div class="plan-test-case-footer">
-														<button
-															type="button"
-															class="plan-test-edit-btn"
-															onClick={() => {
-																setAdding(null);
-																setEditingId(item().id);
-															}}
-														>
-															<Icon name="note" />
-															<span>Edit details</span>
-														</button>
-														<button
-															type="button"
-															class="plan-test-delete-btn"
-															onClick={() => props.onRemoveTestCase(item().id)}
-														>
-															Delete
-														</button>
-													</div>
+													<Show when={!props.readOnly}>
+														<div class="plan-test-case-footer">
+															<button
+																type="button"
+																class="plan-test-edit-btn"
+																onClick={() => {
+																	setAdding(null);
+																	setEditingId(item().id);
+																}}
+															>
+																<Icon name="note" />
+																<span>Edit details</span>
+															</button>
+															<button
+																type="button"
+																class="plan-test-delete-btn"
+																onClick={() => props.onRemoveTestCase(item().id)}
+															>
+																Delete
+															</button>
+														</div>
+													</Show>
 												</div>
 											</Show>
 										</div>
@@ -578,6 +597,7 @@ function JourneyDetailBox(props: {
 	paths: PlanPath[];
 	pathIndex: number;
 	defaultNodeId?: string;
+	readOnly?: boolean;
 	onPeekNode?: (id: string | null, opts?: { pan?: boolean }) => void;
 	onCustomize: (draft: TestCaseDraft) => void;
 }) {
@@ -620,15 +640,17 @@ function JourneyDetailBox(props: {
 							<strong>Journey #{props.pathIndex + 1}</strong>
 							<span class="plan-test-journey-of">of {props.paths.length}</span>
 						</div>
-						<button
-							type="button"
-							class="plan-test-add-btn"
-							title="Create an editable business test case from this flowchart journey"
-							onClick={() => props.onCustomize(makeDraft())}
-						>
-							<Icon name="add" />
-							<span>Save as test</span>
-						</button>
+						<Show when={!props.readOnly}>
+							<button
+								type="button"
+								class="plan-test-add-btn"
+								title="Create an editable business test case from this flowchart journey"
+								onClick={() => props.onCustomize(makeDraft())}
+							>
+								<Icon name="add" />
+								<span>Save as test</span>
+							</button>
+						</Show>
 					</div>
 
 					<Show when={sections().length > 0}>
@@ -727,6 +749,7 @@ export function NodeTests(props: {
 	allPaths: { paths: PlanPath[]; truncated: boolean };
 	activePathIndex: number | null;
 	open: boolean;
+	readOnly?: boolean;
 	onToggle: () => void;
 	onHighlightPath: (index: number | null) => void;
 	onJumpToNode: (id: string) => void;
@@ -844,9 +867,10 @@ export function NodeTests(props: {
 						paths={props.allPaths.paths}
 						activePathIndex={props.activePathIndex}
 						heading="Test cases for this step"
-						emptyText="No custom test cases on this step yet. Click Add test or pick any journey below to add details."
+						emptyText={props.readOnly ? "No custom test cases on this step yet. Pick any journey below to inspect it." : "No custom test cases on this step yet. Click Add test or pick any journey below to add details."}
 						defaultNodeId={props.node.id}
 						hideStepBadge
+						readOnly={props.readOnly}
 						externalDraft={draftReq()}
 						onConsumeDraft={() => setDraftReq(null)}
 						onHighlightPath={props.onHighlightPath}
@@ -868,6 +892,7 @@ export function NodeTests(props: {
 							emptyText=""
 							defaultNodeId={props.node.id}
 							hideAddButton
+							readOnly={props.readOnly}
 							stepAction="peek"
 							onHighlightPath={props.onHighlightPath}
 							onJumpToNode={props.onJumpToNode}
@@ -1049,6 +1074,7 @@ export function NodeTests(props: {
 									paths={props.allPaths.paths}
 									pathIndex={m().pathIndex}
 									defaultNodeId={props.node.id}
+									readOnly={props.readOnly}
 									onPeekNode={props.onPeekNode}
 									onCustomize={(draft) => setDraftReq({ draft, seq: ++draftSeq })}
 								/>
@@ -1104,6 +1130,7 @@ export function PlanTests(props: {
 	allPaths?: { paths: PlanPath[]; truncated: boolean };
 	activePathIndex: number | null;
 	open: boolean;
+	readOnly?: boolean;
 	onToggle: () => void;
 	onHighlightPath: (index: number | null) => void;
 	onStepPath: (by: 1 | -1) => void;
@@ -1170,7 +1197,8 @@ export function PlanTests(props: {
 						paths={pathsResult().paths}
 						activePathIndex={props.activePathIndex}
 						heading="Business test cases"
-						emptyText="No custom test cases yet. Click Add test or pick any journey below to add scenario details."
+						emptyText={props.readOnly ? "No custom test cases yet. Pick any journey below to inspect it." : "No custom test cases yet. Click Add test or pick any journey below to add scenario details."}
+						readOnly={props.readOnly}
 						externalDraft={draftReq()}
 						onConsumeDraft={() => setDraftReq(null)}
 						onHighlightPath={props.onHighlightPath}
@@ -1248,6 +1276,7 @@ export function PlanTests(props: {
 								plan={props.plan}
 								paths={pathsResult().paths}
 								pathIndex={props.activePathIndex!}
+								readOnly={props.readOnly}
 								onPeekNode={props.onPeekNode}
 								onCustomize={(draft) => setDraftReq({ draft, seq: ++draftSeq })}
 							/>

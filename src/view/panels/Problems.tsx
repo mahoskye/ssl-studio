@@ -153,7 +153,7 @@ let lastProblemsRoot: string | undefined;
 const isDocDiag = (uri: string, d: Diagnostic): boolean => {
 	if (d.source === "docs") return true;
 	const p = problemPath(uri);
-	return /\.(md|markdown|json|toml|xml|csv|tsv)$/i.test(p);
+	return /\.(md|markdown|json|toml|xml|csv|tsv|tab)$/i.test(p);
 };
 
 const isProblemsFiltering = () =>

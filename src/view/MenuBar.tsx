@@ -19,6 +19,7 @@
 import { createMemo, createSignal, createUniqueId, For, onFlush, onSettled, Show, snapshot } from "solid-js";
 import { clampMenuBarLeftOffset, placeSubmenu, type RectBox } from "../shared/contextMenu";
 import { FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, missing, stepMenu, type BarEntry, type Has } from "../shared/menuBar";
+import { baseName } from "../shared/paths";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { isEditorCommand } from "../shared/editorKeymap";
 import { keymap, keysFor, onOpenMenu, runCommand } from "./commands";
@@ -34,7 +35,7 @@ import { canGo } from "./navigation";
 import { isPlanPath } from "./plan/model";
 import { docs, isMarkdown, isTable } from "./project";
 import { pickActiveTicket } from "./projectDocs";
-import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, isInsideWorkspace, markdownMode, notify, openFile, openFolder, openWorkspaceFile, planMode, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode } from "./state";
+import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, isInsideWorkspace, isPathReadOnly, markdownMode, notify, openFile, openFolder, openWorkspaceFile, planMode, readOnlyFolderForPath, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode } from "./state";
 
 /** A file is in front, not the call graph or a review of changes. */
 const inFront = () => state.centerView === "editors" && !review();
@@ -109,7 +110,16 @@ function runEditor(id: string, shown: boolean) {
 			});
 			return;
 		}
-		return void (id === "undo" ? activeDoc()?.model.undo() : id === "redo" ? activeDoc()?.model.redo() : undefined);
+		if (id === "undo" || id === "redo") {
+			const path = activePath();
+			if (isPathReadOnly(path)) {
+				const folder = readOnlyFolderForPath(path);
+				notify(`“${folder?.name ?? baseName(path ?? "")}” is marked read-only. Unlock the folder to edit this file.`);
+				return;
+			}
+			return void (id === "undo" ? activeDoc()?.model.undo() : activeDoc()?.model.redo());
+		}
+		return;
 	}
 	const live = activeLiveEditor();
 	if (live) {
@@ -400,7 +410,11 @@ function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null): BarMenu
 					? { ...now, text: true }
 					: now;
 			const behind = graphFind ? "" : bytes || (!effective.text && now.file && !inFront() ? "The file is not in front" : "");
-			return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => runEditor(entry.editor, now.text), why: missing(entry, effective) || behind || noPaste };
+			const readOnlyEdit =
+				(entry.editor === "undo" || entry.editor === "redo") && now.file && inFront() && isPathReadOnly(activePath())
+					? "This folder is read-only. Unlock it to edit this file."
+					: "";
+			return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => runEditor(entry.editor, now.text), why: missing(entry, effective) || behind || readOnlyEdit || noPaste };
 		});
 	return build(entries);
 }

@@ -203,9 +203,12 @@ class StandInElement {
 	addEventListener(type: string, listener: (event: any) => void) {
 		this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
 	}
-	/** The mouse goes down on it. */
+	/** The mouse goes down on it (and clicks buttons, matching browser activation & ADR 0010 keyboard click handlers). */
 	press() {
 		for (const listener of this.listeners.get("mousedown") ?? []) listener({ button: 0, target: this, preventDefault() {}, stopPropagation() {} });
+		if (this.tag === "button") {
+			for (const listener of this.listeners.get("click") ?? []) listener({ button: 0, target: this, preventDefault() {}, stopPropagation() {} });
+		}
 	}
 	within(): StandInElement[] {
 		return [this, ...this.children.flatMap((child) => child.within())];

@@ -104,6 +104,7 @@ export function PlanTextView(props: {
 	plan: Plan;
 	selectedId: string | null;
 	peekedId: string | null;
+	readOnly?: boolean;
 	allPaths: { paths: PlanPath[]; truncated: boolean };
 	activePathIndex: number | null;
 	onPathNodes: ReadonlySet<string> | null;
@@ -162,6 +163,13 @@ export function PlanTextView(props: {
 		},
 	);
 
+	createEffect(
+		() => props.readOnly,
+		(ro) => {
+			if (ro && builderOpen()) closeBuilder();
+		},
+	);
+
 	// Scroll smoothly to a row when selected or peeked from Find / Palette / Tests.
 	const scrollToNode = (id: string) => {
 		if (!container) return;
@@ -199,6 +207,7 @@ export function PlanTextView(props: {
 	};
 
 	const openFreshBuilder = (opts?: { nodeId?: string; journeyIndex?: number }) => {
+		if (props.readOnly) return notify("This folder is read-only. Unlock the folder to edit test cases.", "error");
 		setFocus(null);
 		setEditingTestId(null);
 		setNotes("");
@@ -243,6 +252,7 @@ export function PlanTextView(props: {
 	};
 
 	const openEditTest = (tc: PlanTestCase) => {
+		if (props.readOnly) return notify("This folder is read-only. Unlock the folder to edit test cases.", "error");
 		setFocus(null);
 		setEditingTestId(tc.id);
 		setAnchorNodeId(tc.node ?? null);
@@ -355,6 +365,7 @@ export function PlanTextView(props: {
 
 	const saveBuilder = (e?: Event) => {
 		e?.preventDefault();
+		if (props.readOnly) return notify("This folder is read-only. Unlock the folder to edit test cases.", "error");
 		const finalTitle = title().trim();
 		if (!finalTitle) return;
 		const resolvedJourney =
@@ -642,7 +653,7 @@ export function PlanTextView(props: {
 							</span>
 						</Show>
 						<span class="spacer" />
-						<Show when={actionable() && !builderOpen()}>
+						<Show when={actionable() && !builderOpen() && !props.readOnly}>
 							<button
 								type="button"
 								class="graph-list-focus plan-text-row-focus"
@@ -811,15 +822,17 @@ export function PlanTextView(props: {
 								<span class="plan-text-journey-summary">{activeJourneySummary()}</span>
 							</Show>
 						</span>
-						<button
-							type="button"
-							class="plan-test-add-btn"
-							title="Open the interactive test builder pre-filled from this journey"
-							onClick={() => openFreshBuilder({ journeyIndex: props.activePathIndex! })}
-						>
-							<Icon name="add" />
-							<span>Build test</span>
-						</button>
+						<Show when={!props.readOnly}>
+							<button
+								type="button"
+								class="plan-test-add-btn"
+								title="Open the interactive test builder pre-filled from this journey"
+								onClick={() => openFreshBuilder({ journeyIndex: props.activePathIndex! })}
+							>
+								<Icon name="add" />
+								<span>Build test</span>
+							</button>
+						</Show>
 						<div class="plan-text-journey-nav">
 							<button type="button" title="Previous journey" aria-label="Previous journey" onClick={() => props.onStepPath(-1)}>
 								<Icon name="chevron-left" />
@@ -868,7 +881,8 @@ export function PlanTextView(props: {
 							<button
 								type="button"
 								class="plan-text-build-btn"
-								title="Walk through the process and click decision branches to build a plain-English business test case"
+								disabled={Boolean(props.readOnly)}
+								title={props.readOnly ? "Unlock this read-only folder to build test cases" : "Walk through the process and click decision branches to build a plain-English business test case"}
 								onClick={() => openFreshBuilder(props.selectedId ? { nodeId: props.selectedId } : undefined)}
 							>
 								<Icon name="beaker" />
@@ -1191,7 +1205,7 @@ export function PlanTextView(props: {
 														)}
 													</Show>
 													<span class="spacer" />
-													<Show when={nf().node.kind !== "start" && nf().node.kind !== "end"}>
+													<Show when={nf().node.kind !== "start" && nf().node.kind !== "end" && !props.readOnly}>
 														<button
 															type="button"
 															class="plan-text-around-btn"
@@ -1310,7 +1324,7 @@ export function PlanTextView(props: {
 						<h3>Business test cases</h3>
 						<span class="plan-text-section-count">{planTestsOf(props.plan).length}</span>
 						<span class="spacer" />
-						<Show when={!builderOpen()}>
+						<Show when={!builderOpen() && !props.readOnly}>
 							<button type="button" class="plan-test-add-btn" onClick={() => openFreshBuilder()}>
 								<Icon name="add" />
 								<span>Build a test</span>
@@ -1363,21 +1377,23 @@ export function PlanTextView(props: {
 															<span>Journey #{tc().journey}</span>
 														</button>
 													</Show>
-													<button
-														type="button"
-														class="plan-test-edit-btn"
-														onClick={() => openEditTest(tc())}
-													>
-														<Icon name="note" />
-														<span>Edit</span>
-													</button>
-													<button
-														type="button"
-														class="plan-test-delete-btn"
-														onClick={() => props.onRemoveTestCase(tc().id)}
-													>
-														Delete
-													</button>
+													<Show when={!props.readOnly}>
+														<button
+															type="button"
+															class="plan-test-edit-btn"
+															onClick={() => openEditTest(tc())}
+														>
+															<Icon name="note" />
+															<span>Edit</span>
+														</button>
+														<button
+															type="button"
+															class="plan-test-delete-btn"
+															onClick={() => props.onRemoveTestCase(tc().id)}
+														>
+															Delete
+														</button>
+													</Show>
 												</div>
 											</div>
 											<Show when={tc().given}>

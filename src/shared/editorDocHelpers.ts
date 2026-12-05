@@ -250,7 +250,7 @@ export function dropEffectFor(onto: DropTarget, types: Iterable<string> | ArrayL
 }
 
 const DOC_PATH_RE =
-	/(?:^|[\s([{"'`<,])((?:\.?\/)?(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.(?:md|markdown|plan\.json|sql|ddl|csv|tsv))(?:#([A-Za-z0-9_.-]+))?(?=$|[\s)\]}"'`>,;:!?])/gi;
+	/(?:^|[\s([{"'`<,])((?:\.?\/)?(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.(?:md|markdown|plan\.json|sql|ddl|csv|tsv|tab))(?:#([A-Za-z0-9_.-]+))?(?=$|[\s)\]}"'`>,;:!?])/gi;
 
 function buildDocPathLookup(files: readonly DocFile[], root?: string | null): Map<string, DocFile> {
 	const map = new Map<string, DocFile>();

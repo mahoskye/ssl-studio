@@ -13,7 +13,7 @@ import { fenced } from "../../shared/catalog";
 import { placeAnchoredMenu, submenuOrInline, type RectBox } from "../../shared/contextMenu";
 import { linkLeads, withLinkFile } from "../../shared/docLinks";
 import { fenceAtLine, fenceFormatTarget } from "../../shared/fencedFormat";
-import { frontMatter, frontMatterInnerSpan, one, quoteYamlScalar } from "../../shared/frontMatter";
+import { frontMatter, frontMatterInnerSpan, one } from "../../shared/frontMatter";
 import { tagSearchPattern } from "../../shared/tags";
 import { buildCalloutBlock, documentHeadings, findHeadingLine, withImageWidth } from "../../shared/markdownEdit";
 import type { TableAlign } from "../../shared/markdownTables";
@@ -30,6 +30,7 @@ import { Modal, modalOpen } from "../modal";
 import { noteCursor } from "../navigation";
 import {
 	activeMarkdownTab,
+	computeMinimalTextChange,
 	formatCompactHeaderMeta,
 	markdownLinksSummary,
 	markdownYamlEditorOpen,
@@ -43,7 +44,10 @@ import { exportDocAs, recordDocApproval } from "../projectDocs";
 import {
 	canonical,
 	documents,
+	folderForPath,
+	isInsideWorkspace,
 	isPathReadOnly,
+	isPrimaryReadOnly,
 	notify,
 	openFile,
 	openedForALook,
@@ -250,9 +254,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		return file?.ticket ?? "";
 	});
 	const docStatus = createMemo(() => one(front().values.status) || listed()?.status || "");
+	const owningRoot = (targetPath?: string) => (targetPath ? folderForPath(targetPath)?.path : undefined) ?? state.workspace?.root;
 	const outgoingLinks = createMemo(() =>
 		extractOutgoingLinks(text(), props.path, docs(), {
-			root: state.workspace?.root,
+			root: owningRoot(props.path),
 			broken: listed()?.broken,
 		}),
 	);
@@ -557,7 +562,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	};
 
 	const followLink = async (href: string) => {
-		const leads = linkLeads(href, props.path, state.workspace?.root);
+		const leads = linkLeads(href, props.path, owningRoot(props.path));
 		if (!leads) return;
 		if ("web" in leads) return void window.open(leads.web, "_blank", "noopener");
 		if ("heading" in leads) {
@@ -583,21 +588,26 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		}
 		const parsed = namedLink(innerRaw.replace(/\\\|/g, "|"));
 		if (!parsed) return;
-		const root = state.workspace?.root;
-		const found = docByName(parsed.name, docs(), root);
+		const primaryRoot = state.workspace?.root;
+		const ownerRoot = owningRoot(props.path);
+		const found = docByName(parsed.name, docs(), primaryRoot);
 		if (found) {
 			if (parsed.heading) return void followHeadingInFile(found.path, parsed.heading);
 			await openFile(found.path);
 			return;
 		}
 		// Unresolved wikilink: offer to create the note right away (Obsidian workflow).
-		if (!root) return;
+		if (!ownerRoot) return;
 		const safeName = parsed.name.replace(/[\\/:*?"<>|]+/g, "-").trim();
 		if (!safeName) return;
 		const fileName = /\.md$/i.test(safeName) ? safeName : `${safeName}.md`;
 		const dest = joinPath(dirName(props.path), fileName);
-		if (!isInside(root, dest)) return;
-		const picked = await choose(`No note named “${parsed.name}” exists yet. Create ${relativeTo(root, dest)}?`, ["Create note"]);
+		if (!isInside(ownerRoot, dest)) return;
+		if (isPathReadOnly(dest)) {
+			notify("Cannot create a note inside a read-only workspace folder.", "error");
+			return;
+		}
+		const picked = await choose(`No note named “${parsed.name}” exists yet. Create ${relativeTo(ownerRoot, dest)}?`, ["Create note"]);
 		if (picked !== "Create note") return;
 		try {
 			await backend.create(dest, "file");
@@ -692,7 +702,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	};
 
 	const resolveHoverPath = (target: HoverTarget): { path: string; heading?: string; line?: number; ticket?: string } | null => {
-		const root = state.workspace?.root;
+		const primaryRoot = state.workspace?.root;
+		const ownerRoot = owningRoot(props.path);
 		if (target.kind === "file") {
 			return { path: target.path, line: target.line, ticket: target.ticket };
 		}
@@ -706,10 +717,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			if (part.startsWith("#")) return { path: props.path, heading: part.slice(1).trim() };
 			const parsed = namedLink(target.inner.replace(/\\\|/g, "|"));
 			if (!parsed) return null;
-			const found = docByName(parsed.name, docs(), root);
+			const found = docByName(parsed.name, docs(), primaryRoot);
 			return found ? { path: found.path, heading: parsed.heading } : null;
 		}
-		const leads = linkLeads(target.href, props.path, root);
+		const leads = linkLeads(target.href, props.path, ownerRoot);
 		if (!leads || "web" in leads) return null;
 		if ("heading" in leads) return { path: props.path, heading: leads.heading };
 		const hashIdx = target.href.indexOf("#");
@@ -792,7 +803,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			const preview =
 				buildFootnoteHoverPreview(docText, props.path, fnId) ?? {
 					path: props.path,
-					relPath: relativeTo(state.workspace?.root, props.path),
+					relPath: relativeTo(owningRoot(props.path), props.path),
 					title: `Footnote [${fnId}]`,
 					kind: "markdown" as const,
 					html: `<p class="md-hover-empty">No definition found for <code>[^${fnId.replace(/[<>&]/g, "")}]</code>.</p>`,
@@ -974,7 +985,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		if (!cmView) return;
 
 		const linkEl = target?.closest<HTMLElement>("[data-md-href], [data-md-wiki], [data-md-ticket], .cm-md-table-wrap a[href], .cm-md-callout a[href]") ?? null;
-		const inFolder = Boolean(state.workspace && isInside(state.workspace.root, props.path));
+		const inFolder = Boolean(state.workspace && isInsideWorkspace(props.path));
 		const box = hostEl.getBoundingClientRect();
 		const at = e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : { x: box.left + 24, y: box.top + 24 };
 
@@ -1009,7 +1020,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				{ label: FIND_DOC, value: FIND_DOC, keys: "Ctrl+F" },
 				PRINT_PDF,
 				"separator",
-				{ label: EDIT, value: EDIT, keys: "Ctrl+E" },
+				...(!isReadOnlyFile() ? [{ label: EDIT, value: EDIT, keys: "Ctrl+E" }] : []),
 				TO_SOURCE,
 				"separator",
 				...submenuOrInline("Copy path", [PATH, ...(inFolder ? [RELATIVE] : []), NAME]),
@@ -1062,15 +1073,16 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			? listed()?.broken?.find((b) => b.href === clickedHref && b.line === clickLine) ??
 				listed()?.broken?.find((b) => b.href === clickedHref)
 			: undefined;
-		const brokenLeads = brokenHit ? linkLeads(brokenHit.href, props.path, state.workspace?.root) : null;
+		const ownerRoot = owningRoot(props.path);
+		const brokenLeads = brokenHit ? linkLeads(brokenHit.href, props.path, ownerRoot) : null;
 		const missingTargetPath =
-			brokenLeads && "file" in brokenLeads && state.workspace?.root && isInside(state.workspace.root, brokenLeads.file)
+			brokenLeads && "file" in brokenLeads && ownerRoot && isInside(ownerRoot, brokenLeads.file) && !isPathReadOnly(brokenLeads.file)
 				? brokenLeads.file
 				: null;
 
 		const OPEN_LINK = "Open link";
 		const FIX_BROKEN = brokenHit?.instead ? `Fix broken link to ${brokenHit.instead}` : "";
-		const CREATE_MISSING = missingTargetPath ? `Create missing file ${relativeTo(state.workspace?.root, missingTargetPath).replace(/\\/g, "/")}` : "";
+		const CREATE_MISSING = missingTargetPath ? `Create missing file ${relativeTo(ownerRoot, missingTargetPath).replace(/\\/g, "/")}` : "";
 		const EDIT_YAML = yamlSpan() ? "Edit YAML properties…" : "YAML properties…";
 		const FORMAT_BLOCK = clickedFence?.rawLang ? `Format ${clickedFence.rawLang} code block` : "Format code block";
 		const FORMAT_DOC = "Format document";
@@ -1170,6 +1182,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				notify(`Fixed broken link to ${brokenHit.instead}.`);
 			}
 		} else if (picked === CREATE_MISSING && missingTargetPath) {
+			if (isPathReadOnly(missingTargetPath)) {
+				notify("Cannot create a file inside a read-only workspace folder.", "error");
+				return;
+			}
 			try {
 				await backend.create(missingTargetPath, "file");
 				if (/\.(md|markdown)$/i.test(missingTargetPath)) {
@@ -1192,14 +1208,6 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			else if (cursorLink?.kind === "href") void followLink(cursorLink.href);
 			else if (cursorLink?.kind === "ticket") followTicket(cursorLink.key);
 		} else if (picked === EDIT_YAML) {
-			if (!yamlSpan() && model && !isReadOnlyFile()) {
-				const eol = model.getEOL();
-				const stem = baseName(props.path).replace(/\.(md|markdown)$/i, "");
-				const starter = `---${eol}title: ${quoteYamlScalar(stem)}${eol}---${eol}${eol}`;
-				model.pushStackElement();
-				model.pushEditOperations([], [{ range: new monaco.Range(1, 1, 1, 1), text: starter, forceMoveMarkers: true }], () => null);
-				model.pushStackElement();
-			}
 			requestMarkdownInspector("yaml");
 		} else if (picked === FORMAT_BLOCK && clickedFence) {
 			void formatCodeBlockAt(clickedFence.openLine).then((out) => {
@@ -1566,6 +1574,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 						documents.get(scratchPath)?.model.setValue(code);
 					},
 					onSaveCodeSnippet: async (code, lang) => {
+						if (isPrimaryReadOnly()) {
+							notify("Cannot save a snippet because the primary workspace folder is read-only.", "error");
+							return;
+						}
 						const { ask } = await import("../dialogs");
 						const { slug, snippetTemplate } = await import("../../shared/projectDocs");
 						const title = (await ask(`Save ${lang.toUpperCase()} snippet to docs/knowledge/snippets/ as`))?.trim();
@@ -1573,6 +1585,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 						const ext = lang === "sql" ? "sql" : "ssl";
 						const docsParts = state.project.docs.split(/[\\/]/).filter((p) => p && p !== ".");
 						const dest = joinPath(state.workspace.root, ...docsParts, DOC_FOLDERS.knowledge, "snippets", `${slug(title)}.${ext}`);
+						if (isPathReadOnly(dest)) {
+							notify("Cannot save a snippet inside a read-only workspace folder.", "error");
+							return;
+						}
 						const header = snippetTemplate({ title, language: ext });
 						try {
 							await backend.create(dest, "file");
@@ -1721,21 +1737,14 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			const next = model.getValue().replace(/\r\n/g, "\n");
 			setText(model.getValue());
 			const cur = cmView.state.doc.toString();
-			if (next === cur) return;
-			let start = 0;
-			const minLen = Math.min(cur.length, next.length);
-			while (start < minLen && cur.charCodeAt(start) === next.charCodeAt(start)) start++;
-			let curEnd = cur.length;
-			let nextEnd = next.length;
-			while (curEnd > start && nextEnd > start && cur.charCodeAt(curEnd - 1) === next.charCodeAt(nextEnd - 1)) {
-				curEnd--;
-				nextEnd--;
-			}
+			const diff = computeMinimalTextChange(cur, next);
+			if (!diff) return;
+			const nextEnd = diff.start + diff.insert.length;
 			syncingFromModel = true;
 			try {
 				const main = cmView.state.selection.main;
 				cmView.dispatch({
-					changes: { from: start, to: curEnd, insert: next.slice(start, nextEnd) },
+					changes: { from: diff.start, to: diff.endPrev, insert: diff.insert },
 					selection: applyingHistory
 						? EditorSelection.cursor(nextEnd)
 						: EditorSelection.range(Math.min(main.anchor, next.length), Math.min(main.head, next.length)),
@@ -2324,8 +2333,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 									const href = a.getAttribute("href");
 									const basePath = card().path;
 									setHoverCard(null);
+									if (a.dataset.mdTicket) return void followTicket(a.dataset.mdTicket);
+									if (a.dataset.mdWiki) return void followWiki(a.dataset.mdWiki);
 									if (!href) return;
-									const leads = linkLeads(href, basePath, state.workspace?.root);
+									const leads = linkLeads(href, basePath, owningRoot(basePath));
 									if (!leads) return;
 									if ("web" in leads) return void window.open(leads.web, "_blank", "noopener");
 									if ("heading" in leads) return void followHeadingInFile(basePath, leads.heading);
@@ -2352,7 +2363,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 						<div class="md-lightbox-bar">
 							<span class="md-lightbox-caption">{box().alt || (box().filePath ? baseName(box().filePath!) : "Image preview")}</span>
 							<Show when={box().filePath}>
-								<span class="md-lightbox-path">{relativeTo(state.workspace?.root, box().filePath!)}</span>
+								<span class="md-lightbox-path">{relativeTo(owningRoot(box().filePath!), box().filePath!)}</span>
 							</Show>
 							<span class="spacer" />
 							<button

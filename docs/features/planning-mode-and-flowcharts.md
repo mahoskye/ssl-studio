@@ -1,0 +1,236 @@
+# Feature: Planning Mode & Flowcharts
+
+- **Status:** `Active`
+- **Area:** `src/shared/{planSummary,viewModes}.ts`, `src/view/plan/*`, `src/view/panels/Palette.tsx`, `src/view/editor/EditorGroup.tsx`, `src/view/{state,commands,style}.*`
+- **Last Verified:** `2026-12-05`
+- **Related Docs:** [PLANNING-MODE.md](../PLANNING-MODE.md), [AGENT-INTEGRATION.md](../AGENT-INTEGRATION.md), [WORKING-DOCUMENTS.md](../WORKING-DOCUMENTS.md), [UI-DESIGN.md](../UI-DESIGN.md), [LSP-REQUESTS.md](../LSP-REQUESTS.md), [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0003](../adr/0003-the-language-server-owns-ssl.md), [ADR 0004](../adr/0004-opencode-through-its-service-api.md), [ADR 0005](../adr/0005-a-plan-is-a-document-of-its-own.md), [ADR 0006](../adr/0006-a-project-has-settings-a-readme-and-an-agents-file.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0011](../adr/0011-a-picture-is-of-what-can-be-followed.md), [ADR 0013](../adr/0013-the-agent-is-told-the-work-a-question-is-for.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0033](../adr/0033-single-spec-definition-and-plan-docs.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0050](../adr/0050-a-filter-is-out-of-sight-until-it-is-asked-for.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Blocks View & Call Graph](blocks-view-and-call-graph.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Markdown Live Preview & Inspector](markdown-live-preview-and-inspector.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Settings, Themes & Customizations](settings-themes-and-customizations.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md), [Source Control & Review](source-control-and-review.md), [Working Documents, Tickets & Exports](working-documents-tickets-and-exports.md)
+
+---
+
+## 1. Purpose & Scope
+
+**Problem solved:** Analysts and STARLIMS developers need a visual, plain-language planning surface where a workflow is drawn as a flowchart (`.plan.json`), read as a structured outline, validated against workspace code and docs, tested via plain-English journeys, refined with an AI agent into a companion plan doc (`<Name>.plan.md`, ADR 0033), and built unit-by-unit into reviewed SSL scripts and STARLIMS unit test scripts — while keeping JSON text as the single source of truth (ADRs 0002, 0005), delegating all SSL knowledge to `starlims-lsp` (ADR 0003), and keeping generated code as the source of truth once built (reporting drift rather than auto-repairing). **Planning Mode & Flowcharts** follows the Excalidraw/Miro visual-diagram precedent (ADR 0032) and adapts the right-hand **Palette** (`Design | Assistant`) to process shapes, contextual Plan/Step inspectors, business test journeys, inline code drilldown, and the five-card Assistant workflow.
+
+**In scope:**
+- `.plan.json` schema (`version: 1`), `parsePlan`/`printPlan`, structural JSON line scanner, `summarizePlanForPrompt`, and `New plan…` / `Import Mermaid Flowchart as Plan…` commands.
+- `PlanView.tsx` interactive ELK flowchart canvas (`DOWN`/`RIGHT`), direct manipulation (ports, rubber-band wiring, node/stage/wire-route dragging, marquee multi-select, align/distribute, copy/paste, inline editing, Finder, Minimap, SVG picture export, Mermaid copy/sync).
+- `PlanTextView.tsx` structured outline, Focus view, and click-branch interactive Test Builder (`textModel.ts`).
+- Plain-English business test cases (`plan.tests`), bounded path enumeration (`planPaths`), journey walkthroughs (`PlanTests.tsx`), and STARLIMS test script generation (`testScript.ts`).
+- Live static + workspace-ref + doc-link validation (`check.ts`), live code-vs-chart drift & stage-region drift (`drift.ts`), five-state code indicator, and inline code preview (`PlanCodeDrilldown.tsx`).
+- Five-card `PlanAssistant.tsx` and Stages 2–5 automation (`run.ts`, `buildRun.ts`, `build.ts`, `built.ts`, `assist.ts`): Refine, Plan doc (`.plan.md`), unattended Build loop with budgets and persisted runs, incremental rebuilds, second opinion, file-by-file Review, and grounded Plan→Agent composer handoffs.
+- `Palette.tsx` Planning Mode `Design | Assistant` tabs, `planBridge.ts` (`pendingField`/`holdsPendingEdit`, `builderRequests`), and `EditorGroup.tsx` `Source | Text | Chart` switching (`viewModes.ts`).
+
+**Non-goals (explicitly out of scope):**
+- Parsing, tokenizing, linting, formatting, or executing SSL inside SSL Studio; `starlims-lsp` owns every SSL syntax/symbol/call/diagnostic fact (ADR 0003), and SSL tests execute in STARLIMS.
+- Owning Blocks View, Call Graph, or SSL/Graph/Markdown Palette controls (cross-linked to [Blocks View & Call Graph](blocks-view-and-call-graph.md) and [Markdown Live Preview & Inspector](markdown-live-preview-and-inspector.md)).
+- Owning interactive Agent chat threads, MCP tool servers, or opencode process startup internals (ADR 0004, ADR 0052).
+- Owning Review diff viewer internals (`Review.tsx`), Git staging/commits, or local-history storage (cross-linked to [Source Control & Review](source-control-and-review.md)).
+- Owning ticket/spec/knowledge catalog indexing, RTM/packet exports, or workspace multi-root folder management (cross-linked to [Working Documents, Tickets & Exports](working-documents-tickets-and-exports.md) and [Multi-Root Workspaces](multi-root-workspaces.md)).
+
+---
+
+## 2. Current Behavior
+
+Observable, testable requirements backed by ADRs `0002`–`0011`, `0013`, `0027`, `0032`–`0034`, `0050`, `0056`, [PLANNING-MODE.md](../PLANNING-MODE.md), [AGENT-INTEGRATION.md](../AGENT-INTEGRATION.md), [WORKING-DOCUMENTS.md](../WORKING-DOCUMENTS.md), [UI-DESIGN.md](../UI-DESIGN.md), existing test suites, and confirmed product decisions (`Q1`–`Q6`, `I1`–`I6`).
+
+| ID | Behavior | Trigger | Expected outcome |
+| --- | --- | --- | --- |
+| `REQ-01` | Plan schema & I/O | Open / `New plan…` | Parses `version: 1` `.plan.json`, keeps unknown keys, creates under `design/`, summarizes. |
+| `REQ-02` | 3-mode view switch | `Source`/`Text`/`Chart` | Switches per-group view (`PLAN_MODE_KEY`, def `chart`); `toggleVisual` flips Chart/Text. |
+| `REQ-03` | ELK chart layout | Open / edit chart | Runs multi-pass ELK (`DOWN`/`RIGHT`), diamond tip ports, `compactRoutes`, `fitRegionBounds`. |
+| `REQ-04` | Direct editing | Ports / drag / drop | Adds step/decision/branch/call, inserts on wire, drags wires, drops shapes & procedures. |
+| `REQ-05` | Manual layout | Drag / nudge / align | Moves nodes/stages (`12px`+guides) & wire segments (`4px`); aligns/distributes & resets. |
+| `REQ-06` | Select & clipboard | Shift-drag / `Ctrl+C` | Supports marquee & multi-select, `Ctrl+C`/`Ctrl+V` steps, `Shift+2` zoom & float bar. |
+| `REQ-07` | Canvas nav & keys | Wheel / keys / `?` | Zooms/pans, Fit/Whole (`0`), Minimap, `FAR_UNDER` labels, `Finder`, `Keys`, no `Tab` bind. |
+| `REQ-08` | Stages & doc links | Stage / doc badge | Adds/renames stages (`regionColor`), links/creates step docs, jumps to code & Call Graph. |
+| `REQ-09` | Text & Focus view | Switch to `Text` | Shows structured outline, Focus view, click-branch Test Builder, doc chips & `Ctrl+Z/Y`. |
+| `REQ-10` | Business tests | Add / walk journeys | Edits `plan.tests` in JSON, enumerates `planPaths` (`<=24`), highlights journeys on chart. |
+| `REQ-11` | Mermaid & SVG | Export / import cmd | Copies/syncs Mermaid (`TD`/`LR`, markers), imports via QuickPick & saves clean SVG picture. |
+| `REQ-12` | Static & LSP check | Edit / index settle | Checks flow/labels/refs/docs via LSP into Problems (`OWNER="plan"`, retry `<=6x`). |
+| `REQ-13` | Drift & code view | Check / expand Impl | Computes built/manual/region drift via LSP; previews procedure code & target scripts. |
+| `REQ-14` | 5-state code dot | Render node / step | Shows Grey/Blue/Green/Yellow/Red dot + badge + aria/tooltip + legend (never color alone). |
+| `REQ-15` | Palette plan mode | Active plan tab | Swaps Palette to `Design`/`Assistant` via `planBridge`, auto-rail, `pendingField` commit. |
+| `REQ-16` | 5-card Assistant | Open `Assistant` | Renders Workflow, Refine, Build, Code & Tests cards, Q&A drafts, stuck answers & promote. |
+| `REQ-17` | 8 build triggers | Any Build trigger | Runs `startBuild` when `.plan.md` matches hash; else opens non-sending Agent draft. |
+| `REQ-18` | Stage 2 Refine | Click `Refine` | Surveys workspace (`surveySaid`), runs `<=4` context rounds, adds questions & ghost edits. |
+| `REQ-19` | Stage 3 Plan doc | `Write plan doc` | Blocks on open Qs; drafts `.plan.md` (`SPEC`/`UNITS`/`MAP`, limits, hash) via Review. |
+| `REQ-20` | Stage 4 Build loop | `startBuild` | Builds units (`<=3` tries, `judgeUnit`, budgets, `.ssl-studio/plans/`), resumes cleanly. |
+| `REQ-21` | Incremental build | Rebuild changes | Keeps untouched procs (`kept`), rebuilds changed nodes, preserves unlisted built procs. |
+| `REQ-22` | Stage 5 Review | `reviewBuild` | Runs second opinion, opens per-script Review w/ stale/`takenBack` guards & reject reason. |
+| `REQ-23` | Test script gen | `writeTests` | Generates `<Name>Tests.ssl` (`ssl-unit-test`, `RunTests`, `pathsMissing`) via Review. |
+| `REQ-24` | RO & multi-root | RO / secondary root | Blocks RO mutations & LLM runs fail-closed; resolves secondary-root refs w/o corruption. |
+
+**Behavioral details:**
+- For `REQ-01` and `REQ-02`, `.plan.json` files (`isPlanPath`) store `{ version: 1, title, goal?, ticket?, targets?, direction?, nodes, edges, groups, built?, decisions?, tests? }` formatted via `printPlan` while preserving unknown fields on root, nodes, groups, edges, and tests. `New plan…` creates `<stem>.plan.json` in Primary's configured `plans` folder (`design/` default), auto-linking `ticketAtHand()` when started from a ticket or linked doc. `summarizePlanForPrompt` (`src/shared/planSummary.ts`) produces canonical prompt summaries (title, goal, ticket, targets, stages, flow steps, decisions, open questions, business tests, built units) for `workContext`. `EditorGroup.tsx` provides a `Source | Text | Chart` segmented toggle (`resolvePlanMode`, persisted in `view.plan.mode`, defaulting to `"chart"`), mounts `PlanView` inside a keyed `<Show>` + `<RegionBoundary>`, and `toggleVisual` flips between `"chart"` and `"text"`.
+- For `REQ-03` through `REQ-07`, `PlanView.tsx` lays out the flowchart asynchronously with ELK (`chartGraph`), choosing the cleanest loop-side / return-side routing (`crossings`, `routeLength`), pinning decision edges to diamond tip ports (`NORTH`/`SOUTH`/`EAST`/`WEST`), compacting wire bends (`compactRoutes`), enclosing stage members/wires/labels with `REGION_PADDING` (`fitRegionBounds`), and overlaying saved/live offsets at 60fps without remounting SVG nodes. Direct editing supports hover `+` quick-add/branch ports, rubber-band wire dragging, insert-on-wire `+` ports, `Palette` `SHAPE_DRAG` drops, `Objects` `PROCEDURE_DRAG` drops, `12px`-snapped node/stage dragging with magnetic center alignment guides (`Alt` for 1px free move), `4px`-snapped orthogonal wire-segment handles (`edgeHandles`), `Shift+Arrows` nudging, `Shift+Drag` marquee selection (`marqueeMoved`), `alignPlanNodes` (Left/Center/Top/Distribute H/V), `Ctrl+C`/`Ctrl+V` step copy/paste (`copySteps`/`pasteSteps`), `Shift+2` zoom to selection, floating contextual toolbar, `wheelZoom`, `Minimap`, `FAR_UNDER = 0.6` stage/terminal overview labels (`clearLabels`, click zooms in via `comeIn`), ADR 0050 `Finder` (`Ctrl+F`), `Keys`/`Legend` (`?`), and full keyboard authoring (`Enter` next step, `B` branch, `F2` inline edit, `D` toggle decision, `C` connect, `E`/`Shift+E` cycle outgoing edges, `R` reset offset/route, `G` inspect code, `Delete`/`Backspace` remove, `Ctrl+Z`/`Ctrl+Y` Monaco undo/redo; `Tab` is never bound inside the chart per ADR 0010).
+- For `REQ-08` through `REQ-11`, stages (`groups[]`) render colored frames (`regionColor`, swatch click cycles color, double-click renames/ungroups) and step-linked docs (`node.docs[]`) render clickable canvas badges, Palette chips/picker, and right-click doc-creation shortcuts (`New question/decision/spec for this step…`). Clearing a node label to empty/whitespace in inline edit or Palette silently reverts to the previous label (`Q5`); unused `setNodeRef` is omitted from `ActivePlanBridge`. `PlanTextView.tsx` renders the structured outline (`planTextOutline`) and single-step Focus view (`planFocusAround`), lets users click decision branches to filter journeys and populate the interactive Test Builder (`matchPathsForChoices`, `choicesFromPath`, `syncChoiceInGiven`, `resolveBuilderSaveMode`), and forwards `Ctrl+Z`/`Ctrl+Y` to Monaco (`planTextUndoAction`). `PlanTests.tsx` manages `plan.tests` (`addPlanTest`/`updatePlanTest`/`removePlanTest`), enumerates up to `MAX_PATHS = 24` (`MAX_PATH_STEPS = 5000`) start-to-end journeys (`planPaths`), and drives the canvas journey highlight bar. Mermaid export (`planToMermaid`) copies fenced `flowchart TD/LR` blocks or syncs idempotently into Primary-indexed Markdown docs via `<!-- plan-mermaid:start/end -->` (`syncPlanMermaidInMarkdown`, `Q6`); `Plan: Import Mermaid Flowchart as Plan…` (`commands.ts`) discovers selection, Markdown fenced blocks (cursor-first), `.mmd` files across all workspace folders (`isInsideWorkspace`, `Q6`), clipboard (`answeredSoon`), or multi-root workspace file browser (`flowchartSourceRows`), parses via `mermaidToPlan`, writes under Primary's `plans` folder, and asks with `danger` before overwriting an existing plan; `Save picture…` exports clean SVG via `savePicture`.
+- For `REQ-12` through `REQ-16`, `check.ts` tracks open `.plan.json` models, debounces `200ms` (`300ms` docs, `400ms` `.plan.md`, `1500ms` SSL), runs `checkPlan`, `checkPlanRefs` (via LSP workspace symbols & `backend.files()`), `checkPlanDocs`, and `readDrift`, maps diagnostics to JSON lines (`nodeLines`/`findingLine`), and retries up to `MAX_INDEX_RETRIES = 6` while LSP indexes. `drift.ts` checks built procedures (`driftOf`: `gone`, `moved`, `call`, `changed`), manually authored target scripts (`manualPlanDrift`), and `/* region <Stage>;` stage alignment (`stageRegionDrift`), resolving secondary multi-root paths cleanly without double-joining Primary `root` (`B6`), while `PlanCodeDrilldown.tsx` fetches live LSP-bounded procedure previews (`readProcedurePreview`) and edits `plan.targets` via `targetsField`. Every actionable node shows a five-state code dot (`codeIndicator`: `grey`/`blue`/`green`/`yellow`/`red`) paired with status marks (`statusMark`), tooltips, legend, ARIA description (`describeNode`), and Palette badge. `Palette.tsx` renders `Design | Assistant` tabs when a plan is active in Chart/Text mode (`activePlanBridge` gated on `props.group`), auto-collapses the shape grid to an icon rail when a step is selected, commits inspector drafts via `pendingField` + `holdsPendingEdit` (preventing text loss on blur/tab switch/save/close), and mounts `PlanAssistant.tsx` hidden across tab flips so builds and journey walks persist.
+- For `REQ-17` through `REQ-24`, eight build triggers (Assistant primary button, Node/Stage/Canvas context menus, Health pill, `•••` menu, Selected Step, Plan inspector) run `startBuild` only when `specState === "current"` (exact `planHashMatches` on `.plan.md`, `Q4`), or open a grounded non-sending Agent composer draft (`planAgentHandoffOptions`, deduplicating plans already embedded in ticket context up to 6 plans and capping script attachments at 2 with ticket / 3 without). Node right-click `"Write tests"` scopes the Agent draft to the clicked step (`runWriteTests(n.id)`, `Q1`), matching `"Build this step with Agent"` and Palette `NodeTests`. Stage 2 (`refine`, ≤4 turns) surveys workspace symbols/text/calls/targets (excluding `.plan.md` self-hits per ADR 0033, `B1`; `surveySaid` flags timed-out scans), runs up to 4 `CONTEXT` rounds (`isAllowedContextPath`), writes `<<<QUESTIONS` into `plan.decisions`, and shows `<<<CHART` proposals as dashed ghost previews (`SUGGESTED_ONLY` blocks wiring/dropping onto unaccepted ghosts; failed `savePlan` preserves suggestions, `B4`). Stage 3 (`writeSpec`, ≤2 turns) refuses while open questions exist, drafts `design/<Name>.plan.md` (`SPEC`, `UNITS`, `MAP`, `planHash`), blocks approval in `Review` if any non-settled node is unaccounted (`unaccounted`) or any target script exceeds `limits.codeLines` (`overLimit`), and checks concurrent edits to `.plan.md` on accept via EOL-normalized `sameText` (`Q6`). Multi-turn `refine`, `writeSpec`, and `writeTests` prompt for explicit `choose()` confirmation before running on a non-local paid model (`Q3`), while Stage 4 (`startBuild`) prompts for an explicit `$` cost cap (`modelIsLocal` / `askUser`). Stage 4 verifies `unwritableUnit`, persists runs in `.ssl-studio/plans/<hash>.json` via serialized `publish`, classifies kept vs changed units (`classifyUnits`), builds each pending unit up to `MAX_ATTEMPTS = 3` through `judgeUnit` (LSP findings, `placeholderIn`, signature match, size limits, `requiredCalls`, unresolved calls), halts on `overBudget` or mid-run paid-model switch (`unbudgeted`), and resumes cleanly (`mendRun`, `requeueRunning`, `raiseBudget`). Stage 5 (`reviewBuild`) optionally asks `secondOpinion` (deduplicated via `passedPrint`), assembles scripts via LSP `procedureSpans` (preserving unlisted built procedures), opens per-script `Review` with `path` supplied (`B3`) and stale/file-changed guards (`reviewStale`/`sameText`), detects undone/closed-without-save scripts (`recheckAccepted`/`takenBack`), re-queues rejected units with user feedback, and records links via `recordBuilt`/`settleBuilt`. `writeTests` requires built units + `ssl-unit-test` skill, generates `<Name>Tests.ssl` (`RunTests` + `pathsMissing` checks), reviews via `openReview` with `path` supplied (`B3`), and records via `recordTests`. On read-only workspace folders (`REQ-24`, `Q2`, `B2`–`B5`, `B7`), editing entry controls fail-closed immediately before opening inline editors, prompts, drags, Palette/Test Builder edits, Mermaid sync, or Stage 2–5 automation, showing disabled edit affordances and an unlock notice.
+
+---
+
+## 3. Contracts, Settings & Knobs
+
+Feature-owned knobs (`KNOB-*`) and contracts (`CTR-*`). Cross-cutting contracts are linked below rather than duplicated.
+
+| ID | Knob / Contract | Values / Default | Rules & bounds |
+| --- | --- | --- | --- |
+| `KNOB-01` | `view.plan.mode` | `"chart"` (def) | `"source"`, `"text"`, or `"chart"`; per-group override + localStorage default. |
+| `KNOB-02` | `plan.direction` | `"DOWN"` (def) | `"DOWN"` or `"RIGHT"` stored on `.plan.json`; node/stage offsets scoped per dir. |
+| `KNOB-03` | Canvas thresholds | Module constants | `FIT_FLOOR=0.5`, zoom `0.12..2.5`, `FAR=0.6`, `NODE_MAX_W=240`, `12px`/`4px` snap. |
+| `KNOB-04` | Plan metadata | `targets`, `ticket` | `targets[]` scripts, normalized `ticket` key (`ticketKey`), per-node `docs[]`. |
+| `KNOB-05` | `project.plans` | `"design"` (def) | `.ssl-studio/project.toml` folder for `New plan…` & Mermaid import output. |
+| `KNOB-06` | Build token limit | `400_000` tokens | `DEFAULT_TOKEN_BUDGET=400_000`, `MAX_ATTEMPTS=3`, `TOOL_LIMIT=2`, `raiseBudget`. |
+| `KNOB-07` | Build cost budget | Prompted `$` cap | Paid models prompt for `>0` budget; `readCostBudget`/`nextCostBudget`/`unbudgeted`. |
+| `KNOB-08` | Path walk caps | `24` / `5000` | `MAX_PATHS=24`, `MAX_PATH_STEPS=5000` in `planPaths`; `truncated` surfaces warning. |
+| `KNOB-09` | Survey & handoff | Bounded caps | `30` syms, `20` hits (`3`/noun), `4` refine rounds, `scriptCap` 2 (ticket) / 3. |
+| `KNOB-10` | Palette plan UI | `"design"` (def) | `design`/`assistant` tabs; shapes auto-collapse to rail when a step is selected. |
+| `KNOB-11` | Text & Builder | `"outline"` (def) | `PlanTextView` outline vs Focus mode; `resolveBuilderSaveMode` (`add`/`edit`). |
+| `KNOB-12` | Check cadence | `200ms`, `6` tries | `trackPlan` debounces `200ms` (`1500ms` SSL, `OWNER="plan"`); retries `<=6` on index. |
+| `CTR-01` | Text truth & undo | ADR 0002, 0005 | `.plan.json` is truth; every visual/Palette/test edit is 1 undoable `minimalReplace`. |
+| `CTR-02` | Zero SSL parsing | ADR 0003 | `src/view/plan/*` never parses/formats SSL; LSP owns symbols, spans, calls & lint. |
+| `CTR-03` | Clean `.plan.md` | ADR 0033 | Companion doc is `<Name>.plan.md` only; no `.spec.md` fallback or self-hit (`B1`,`B8`). |
+| `CTR-04` | Models cost money | `AGENTS.md`, 0004 | Automated turns use `automation`; tests fake opencode; paid multi-turn confirms (`Q3`). |
+| `CTR-05` | Keyboard & safety | ADR 0009, 0010 | `Tab` unbound in chart (`B` branches); danger modals on discard/overwrite; no drop. |
+| `CTR-06` | RO & Review guard | ADR 0056 | Fail-closed RO on edits/sync/automation; `openReview` passes `path`; keep fails (`B2`-`B7`). |
+| `CTR-07` | Safe & MR paths | ADR 0056 | `isAllowedContextPath`/`scriptProblem` block bad paths; MR refs never double-join (`B6`). |
+| `CTR-08` | JSON & line map | `model.ts` | `printPlan` keeps unknown keys; structural scanner maps `nodeLines`/`nodeAtLine`. |
+| `CTR-09` | Hash stability | `assist.ts` | `planHash`/`testsHash` ignore layout/built/questions; legacy hash compat preserved. |
+| `CTR-10` | Solid 2 & ELK | Source contracts | `++layoutRun`, non-keyed Palette `<Show>`, keyed edit `<Show>`, `nodeFor`, `props.group`. |
+| `CTR-11` | Drag/copy/bridge | Source contracts | `applyText` count, `lineToKeep`, `marqueeMoved`, `SUGGESTED_ONLY`, `holdsPendingEdit`. |
+| `CTR-12` | 27-theme AA & UI | ADR 0007, 0027 | `var(--accent-fg)`, `.plan-impl-code` AA, z-index order, reduced motion, 5-state cues. |
+| `CTR-13` | Serialized runs | `buildRun.ts` | `publish` queues writes per run file; `save`/`write` abort on epoch/workspace switch. |
+| `CTR-14` | Public repo/table | `AGENTS.md`, 0008 | Zero work STARLIMS code, hosts, staff names, transcripts or secrets; tables `<=4` cols. |
+
+**Cross-cutting contracts (linked, not duplicated):**
+- Monaco text models, LSP lifecycle & custom `ssl/callGraph` / `ssl/syntaxTree` / `ssl/scratch*` capabilities: [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [LSP-REQUESTS.md](../LSP-REQUESTS.md)
+- Multi-root roots, Primary ownership of plans/docs, `isPathReadOnly`, `isPrimaryReadOnly`, and `workspaceKey`: [Multi-Root Workspaces](multi-root-workspaces.md)
+- Review diff viewer (`Review.tsx` `targetIsReadOnly`, `keepTab`, `openReview` queue) & local history snapshots: [Source Control & Review](source-control-and-review.md)
+- Tickets, behavior specs, `workPrompt` / `workFor`, `docs()`, `promoteToKnowledge`, RTM & test protocols: [Working Documents, Tickets & Exports](working-documents-tickets-and-exports.md)
+- Shared `Palette.tsx` Blocks/Graph controls, `Finder`, `Minimap`, `savePicture`, `regionColor`, and `openGraphFocusedOn`: [Blocks View & Call Graph](blocks-view-and-call-graph.md)
+- 27-theme OKLCH tokens, Split Warm re-scoping, and panel/layout chrome: [Settings, Themes & Customizations](settings-themes-and-customizations.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
+
+---
+
+## 4. States & Failure Modes
+
+Lifecycle states (`STATE-*`) and error/recovery modes (`ERR-*`).
+
+| ID | State / Trigger | Expected | Recovery |
+| --- | --- | --- | --- |
+| `STATE-01` | Plan JSON state | Chart/Text or err | Valid `version: 1` renders views; bad JSON shows error + `Fix it in the source` button. |
+| `STATE-02` | 5-stage lifecycle | `none`/`cur`/`stale` | Tracks Draw→Refine→Plan doc→Build→Review; `specState` gates `startBuild` vs Agent draft. |
+| `STATE-03` | 5-state code dot | Grey..Red states | Reflects unbuilt, running/pending, clean built, changed/drift/warn, or stuck/gone/error. |
+| `STATE-04` | Build unit flow | `pending`..`kept` | Transitions `pending`→`running`→`passed`/`stuck`/`skipped`; answer/retry un-skips deps. |
+| `STATE-05` | Review & undo | Accepted/`takenBack` | `recheckAccepted` detects Undo/unsaved close & re-offers; reject-with-reason re-queues. |
+| `STATE-06` | Ghost proposals | Previewed edits | Refine renders dashed ghosts (`SUGGESTED_ONLY` blocks wiring/drop) until accepted/declined. |
+| `STATE-07` | Active drag/draft | Single drag/edit | `cancelActiveDrag` cleans up on blur/`Esc`/unmount; `pendingField` commits on leave/save. |
+| `STATE-08` | Multi-sel & walk | Synced selection | `selectedIds` prunes/syncs on undo; `activePathIndex` lights journey; `peeked` keeps sel. |
+| `STATE-09` | Split & tab flips | Per-group bridge | Only active group registers `planBridge`; Text→Chart runs `fit()`; Assistant stays mounted. |
+| `STATE-10` | WS switch & stop | Epoch & abort | `resetAssists`/`resetBuildRuns` bump `assistEpoch` & abort; Stop interrupts without edits. |
+| `ERR-01` | Corrupt plan JSON | Fallback card | Displays `parsePlan` reason + Source switch without losing text; `RegionBoundary` isolates. |
+| `ERR-02` | ELK layout error | Toast & keep text | Drops stale `layoutRun`, notifies error, keeps Source and Text views usable. |
+| `ERR-03` | Corrupt saved run | Notify once | `notARun` warns once on bad `.ssl-studio/plans/` file & starts fresh; `null` is silent. |
+| `ERR-04` | Gate violations | Refuse pre-LLM | Blocks `writeSpec` on open Qs; blocks `startBuild` on missing/stale doc or `unwritableUnit`. |
+| `ERR-05` | Budget / model | Pause & prompt | `overBudget` stops w/ `cutShort`; `unbudgeted` halts mid-run paid-model switch safely. |
+| `ERR-06` | Review drift | Keep review open | `onAccept` aborts if `.plan.md`, script, or run changed (`reviewStale`/`sameText`); re-offers. |
+| `ERR-07` | Agent/skill/scan | Warn, zero writes | Handles offline opencode, missing `ssl-unit-test`, `looksCut`, bad blocks & `surveySaid`. |
+| `ERR-08` | Mermaid/clip/ref | Notify & prompt | Handles bad Mermaid, refused/waiting clipboard, missing doc/ref; overwrite asks w/ `danger`. |
+| `ERR-09` | RO & MR paths | Fail closed | Blocks RO mutations/LLM/sync/SVG w/o data loss; resolves secondary-root refs (`B2`-`B7`). |
+
+---
+
+## 5. Design Deltas
+
+Append-only chronological log of changes from the initial brownfield spec.
+
+| Date | Change | Replaced | Why |
+| --- | --- | --- | --- |
+| `2026-12-05` | Initial brownfield | — | Drafted from ADRs `0002`-`0056`, `PLANNING-MODE.md`, `AGENT-INTEGRATION.md`, code & tests. |
+| `2026-12-05` | Confirmed Q1-Q6 | Draft & B1-B8 | Locked step tests, upfront RO lock, paid confirm, strict gate, clean bridge & MR import. |
+| `2026-12-05` | Pass 1 QA fixes | P1-1..2, P2-1..2 | Gated JourneyDetailBox/menus RO, compact RO topbar & float-bar clamp, AA hover & P3s. |
+| `2026-12-05` | Pass 2 QA fixes | P2-A..B, P3-A..C | Added reactive canvasSize clamp, compact multi-select bar, tight<390, wrap & RO copy. |
+
+---
+
+## 6. Verification & Traceability
+
+Default-FAIL traceability matrix verified across 3 independent fresh-context `qa-evaluator` passes (`PASS 69/69`, live headless Chromium 4-point matrix + `Split Warm` spot-check, `8/8` diff-mutation kills).
+
+| ID | Status | Layer | Proof / note |
+| --- | --- | --- | --- |
+| `REQ-01` | `PASS` | `unit, contract` | `test/planningModeAssurance.test.ts` |
+| `REQ-02` | `PASS` | `unit, live-ui` | `test/planningModeAssurance.test.ts`; live Chromium QA |
+| `REQ-03` | `PASS` | `unit, property` | `test/planningModeAssurance.test.ts` |
+| `REQ-04` | `PASS` | `unit, live-ui` | `test/planningModeAssurance.test.ts`; live Chromium QA |
+| `REQ-05` | `PASS` | `unit, pairwise` | `test/planningModeAssurance.test.ts` |
+| `REQ-06` | `PASS` | `unit, live-ui` | `test/planningModeAssurance.test.ts`; live Chromium QA |
+| `REQ-07` | `PASS` | `unit, live-ui` | `test/planningModeAssurance.test.ts`; live Chromium QA |
+| `REQ-08` | `PASS` | `unit, live-ui` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts`; live Chromium QA |
+| `REQ-09` | `PASS` | `unit, live-ui` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts`; live Chromium QA |
+| `REQ-10` | `PASS` | `unit, property` | `test/planningModeAssurance.test.ts` |
+| `REQ-11` | `PASS` | `unit, contract` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `REQ-12` | `PASS` | `unit, contract` | `test/planningModeAssurance.test.ts` |
+| `REQ-13` | `PASS` | `unit, contract` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `REQ-14` | `PASS` | `unit, live-ui` | `test/planningModeAssurance.test.ts`; live Chromium QA |
+| `REQ-15` | `PASS` | `unit, live-ui` | `test/planningModeViewAssurance.test.ts`; live Chromium QA |
+| `REQ-16` | `PASS` | `unit, live-ui` | `test/planningModeViewAssurance.test.ts`; live Chromium QA |
+| `REQ-17` | `PASS` | `unit, contract` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `REQ-18` | `PASS` | `unit, state-machine` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `REQ-19` | `PASS` | `unit, state-machine` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `REQ-20` | `PASS` | `state-machine` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `REQ-21` | `PASS` | `unit, state-machine` | `test/planningModeAssurance.test.ts` |
+| `REQ-22` | `PASS` | `state-machine` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `REQ-23` | `PASS` | `unit, state-machine` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `REQ-24` | `PASS` | `contract` | `test/planningModeViewAssurance.test.ts` |
+| `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/planningModeAssurance.test.ts`; live Chromium QA |
+| `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/planningModeAssurance.test.ts`; live Chromium QA |
+| `KNOB-03` | `PASS` | `unit, pairwise` | `test/planningModeAssurance.test.ts` |
+| `KNOB-04` | `PASS` | `unit, pairwise` | `test/planningModeAssurance.test.ts` |
+| `KNOB-05` | `PASS` | `unit` | `test/planningModeViewAssurance.test.ts` |
+| `KNOB-06` | `PASS` | `unit, pairwise` | `test/planningModeAssurance.test.ts` |
+| `KNOB-07` | `PASS` | `unit, pairwise` | `test/planningModeAssurance.test.ts` |
+| `KNOB-08` | `PASS` | `unit, property` | `test/planningModeAssurance.test.ts` |
+| `KNOB-09` | `PASS` | `unit` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `KNOB-10` | `PASS` | `pairwise, live-ui` | `test/planningModeViewAssurance.test.ts`; live Chromium QA |
+| `KNOB-11` | `PASS` | `pairwise, live-ui` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts`; live Chromium QA |
+| `KNOB-12` | `PASS` | `unit` | `test/planningModeViewAssurance.test.ts` |
+| `CTR-01` | `PASS` | `contract, property` | `test/planningModeAssurance.test.ts` |
+| `CTR-02` | `PASS` | `contract` | `test/planningModeViewAssurance.test.ts` |
+| `CTR-03` | `PASS` | `contract` | `test/planningModeViewAssurance.test.ts` |
+| `CTR-04` | `PASS` | `contract` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `CTR-05` | `PASS` | `contract, live-ui` | `test/planningModeAssurance.test.ts`; live Chromium QA |
+| `CTR-06` | `PASS` | `contract` | `test/planningModeViewAssurance.test.ts` |
+| `CTR-07` | `PASS` | `contract` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `CTR-08` | `PASS` | `contract, property` | `test/planningModeAssurance.test.ts` |
+| `CTR-09` | `PASS` | `contract, property` | `test/planningModeAssurance.test.ts` |
+| `CTR-10` | `PASS` | `contract` | `test/planningModeViewAssurance.test.ts` |
+| `CTR-11` | `PASS` | `contract` | `test/planningModeViewAssurance.test.ts` |
+| `CTR-12` | `PASS` | `contract, live-ui` | `test/planningModeViewAssurance.test.ts`; live Chromium QA |
+| `CTR-13` | `PASS` | `contract` | `test/planningModeViewAssurance.test.ts` |
+| `CTR-14` | `PASS` | `contract` | `test/planningModeViewAssurance.test.ts` |
+| `STATE-01` | `PASS` | `state-machine` | `test/planningModeAssurance.test.ts` |
+| `STATE-02` | `PASS` | `state-machine` | `test/planningModeAssurance.test.ts` |
+| `STATE-03` | `PASS` | `state-machine` | `test/planningModeAssurance.test.ts` |
+| `STATE-04` | `PASS` | `state-machine` | `test/planningModeAssurance.test.ts` |
+| `STATE-05` | `PASS` | `state-machine` | `test/planningModeAssurance.test.ts` |
+| `STATE-06` | `PASS` | `state-machine` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `STATE-07` | `PASS` | `state-machine` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `STATE-08` | `PASS` | `state-machine` | `test/planningModeAssurance.test.ts` |
+| `STATE-09` | `PASS` | `state-machine` | `test/planningModeViewAssurance.test.ts` |
+| `STATE-10` | `PASS` | `state-machine` | `test/planningModeViewAssurance.test.ts` |
+| `ERR-01` | `PASS` | `unit` | `test/planningModeAssurance.test.ts` |
+| `ERR-02` | `PASS` | `unit` | `test/planningModeViewAssurance.test.ts` |
+| `ERR-03` | `PASS` | `unit` | `test/planningModeAssurance.test.ts` |
+| `ERR-04` | `PASS` | `unit` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `ERR-05` | `PASS` | `unit, state-machine` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `ERR-06` | `PASS` | `unit, state-machine` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `ERR-07` | `PASS` | `unit` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `ERR-08` | `PASS` | `unit` | `test/planningModeAssurance.test.ts`, `test/planningModeViewAssurance.test.ts` |
+| `ERR-09` | `PASS` | `unit, contract` | `test/planningModeViewAssurance.test.ts` |
+
+---
+
+## 7. Open Questions & Ambiguities
+
+- None. All Phase 1 product-intent questions (`Q1`–`Q6`), inferred behavior groups (`I1`–`I6`), and unambiguous defects (`B1`–`B8`) were confirmed by the user on `2026-12-05` and incorporated into Sections 1–4 above.

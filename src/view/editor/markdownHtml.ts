@@ -191,6 +191,7 @@ function linkTickets(holder: HTMLTemplateElement, tickets: readonly TicketRef[])
 			const link = document.createElement("a");
 			link.className = "ticket-ref";
 			link.setAttribute("href", ticket.href);
+			link.setAttribute("data-md-ticket", ticket.key);
 			link.title = ticket.about;
 			link.textContent = text.slice(mention.from, mention.to);
 			parts.append(link);
@@ -228,6 +229,7 @@ function linkNames(holder: HTMLTemplateElement, resolve: NameResolver) {
 				const anchor = document.createElement("a");
 				anchor.className = "named-ref";
 				anchor.setAttribute("href", link.heading ? `${leads.href}#${headingAnchor(link.heading)}` : leads.href);
+				anchor.setAttribute("data-md-wiki", link.heading ? `${link.name}#${link.heading}` : link.name);
 				anchor.title = leads.about;
 				anchor.textContent = link.words ?? (link.heading ? `${link.name} › ${link.heading}` : link.name);
 				parts.append(anchor);

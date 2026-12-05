@@ -10,6 +10,7 @@ import { linkWritten } from "../../shared/docLinks";
 import { insertLinkEdit, toggleCheckboxLine, toggleInlineWrap } from "../../shared/markdownEdit";
 import { docByName } from "../../shared/namedLinks";
 import { dirName, relativePath } from "../../shared/paths";
+import type { DocFile } from "../../shared/protocol";
 import { docs } from "../project";
 import { canonical, state as appState } from "../state";
 import { finishMarkdown, type NameResolver, type TicketRef } from "./markdownHtml";
@@ -375,6 +376,46 @@ const PRESS_TREMBLE = 4;
 export function pressBecomes(dx: number, dy: number, buttons: number): "press" | "pan" | "released" {
 	if (!(buttons & 1)) return "released";
 	return Math.abs(dx) + Math.abs(dy) > PRESS_TREMBLE ? "pan" : "press";
+}
+
+const docsSigCache = new WeakMap<readonly DocFile[], string>();
+
+/**
+ * O(1)-cached fingerprint of the project `docs()` index for CM6 block widget `eq()` checks (QA-8 / CTR-06).
+ * Changes whenever `docs()` finishes async loading or any doc/ticket is created, deleted, renamed, retitled,
+ * or changes status, while returning the exact same string on every keystroke when `docs()` hasn't changed.
+ */
+export function docsLinkSignature(list: readonly DocFile[]): string {
+	const cached = docsSigCache.get(list);
+	if (cached !== undefined) return cached;
+	let out = `${list.length}`;
+	for (const d of list) {
+		if (!d.exists) continue;
+		out += `\0${d.path}|${d.ticket ?? ""}|${d.title ?? ""}|${d.status ?? ""}`;
+	}
+	docsSigCache.set(list, out);
+	return out;
+}
+
+/** Routes a rendered widget anchor click through ticket/wikilink/relative-link callbacks (multi-root safe, CTR-13). */
+export function followRenderedAnchor(anchor: HTMLAnchorElement, cb: LiveCallbacks | null | undefined): void {
+	if (!cb) return;
+	if (anchor.dataset.mdTicket) {
+		cb.onFollowTicket(anchor.dataset.mdTicket);
+		return;
+	}
+	if (anchor.dataset.mdWiki) {
+		cb.onFollowWiki(anchor.dataset.mdWiki);
+		return;
+	}
+	cb.onFollowLink(anchor.getAttribute("href") ?? "");
+}
+
+/** Builds the appropriate HoverTarget for a rendered widget anchor (multi-root safe, CTR-13). */
+export function hoverTargetForAnchor(anchor: HTMLAnchorElement): HoverTarget {
+	if (anchor.dataset.mdTicket) return { kind: "ticket", key: anchor.dataset.mdTicket, anchor };
+	if (anchor.dataset.mdWiki) return { kind: "wiki", inner: anchor.dataset.mdWiki, anchor };
+	return { kind: "href", href: anchor.getAttribute("href") ?? "", anchor };
 }
 
 /** Builds `finishMarkdown` options and sanitizes nested HTML for Table cells and Callout bodies. */

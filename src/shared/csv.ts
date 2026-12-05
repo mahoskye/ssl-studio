@@ -109,6 +109,7 @@ export function parseCsv(text: string, options?: ParseCsvOptions): Table {
 	let row: Cell[] = [];
 	let i = bomOffset;
 	const n = text.length;
+	let unclosedQuotes = 0;
 	const endRow = () => {
 		if (row.length > 1 || row[0]?.text.trim() || (row[0] && row[0].end > row[0].start)) all.push(row);
 		row = [];
@@ -117,6 +118,7 @@ export function parseCsv(text: string, options?: ParseCsvOptions): Table {
 		const start = i;
 		let value = "";
 		if (text[i] === '"') {
+			let closed = false;
 			i++;
 			while (i < n) {
 				if (text[i] === '"') {
@@ -126,10 +128,12 @@ export function parseCsv(text: string, options?: ParseCsvOptions): Table {
 						continue;
 					}
 					i++;
+					closed = true;
 					break;
 				}
 				value += text[i++];
 			}
+			if (!closed) unclosedQuotes++;
 			// Anything after the closing quote and before the delimiter belongs to the cell as written.
 			while (i < n && text[i] !== delimiter && text[i] !== "\n" && text[i] !== "\r") value += text[i++];
 		} else {
@@ -177,6 +181,7 @@ export function parseCsv(text: string, options?: ParseCsvOptions): Table {
 	}
 	const ragged = rows.filter((cells) => cells.length !== header.length).length;
 	if (ragged) problems.push(`${ragged} ${ragged === 1 ? "row has" : "rows have"} more or fewer cells than there are columns.`);
+	if (unclosedQuotes) problems.push("A quoted value was not closed before the end of the file.");
 	return hasHeader ? { delimiter, header, rows, problems } : { delimiter, header, rows, problems, hasHeader: false };
 }
 
@@ -347,8 +352,8 @@ export const compareCellText = (a: string, b: string): number => cellOrder.compa
  * `status` column, most first. Null when it has no such column. A row with
  * nothing there counts under "".
  */
-export function tally(table: Table, column = "status"): { total: number; by: [status: string, count: number][] } | null {
-	const at = columnOf(table, column);
+export function tally(table: Table, column: string | number = "status"): { total: number; by: [status: string, count: number][] } | null {
+	const at = typeof column === "number" ? (column >= 0 && column < table.header.length ? column : -1) : columnOf(table, column);
 	if (at < 0) return null;
 	const by = new Map<string, number>();
 	for (const row of table.rows) {
@@ -372,7 +377,21 @@ export function rowSpan(text: string, table: Table, row: number): { start: numbe
 	if (text[end] === "\r" && text[end + 1] === "\n") end += 2;
 	else if (text[end] === "\n" || text[end] === "\r") end += 1;
 	else if (text[start - 1] === "\n") start -= text[start - 2] === "\r" ? 2 : 1;
+	else if (text[start - 1] === "\r") start -= 1;
 	return { start, end };
+}
+
+/** Detects the file's line-ending sequence, preserving CRLF, LF, and bare CR-only files. */
+function detectEol(text: string): string {
+	if (text.includes("\r\n")) return "\r\n";
+	if (text.includes("\n")) return "\n";
+	if (text.includes("\r")) return "\r";
+	return "\n";
+}
+
+/** Returns true for file paths handled by SSL Studio's Table Editor (`.csv`, `.tsv`, `.tab`). */
+export function isTablePath(path: string | null | undefined): boolean {
+	return Boolean(path && /\.(csv|tsv|tab)$/i.test(path));
 }
 
 /**
@@ -421,7 +440,7 @@ export function insertRowEdit(
 ): { offset: number; text: string } | null {
 	const cells = table.rows[row];
 	if (!cells?.length) return null;
-	const nl = eol ?? (text.includes("\r\n") ? "\r\n" : "\n");
+	const nl = eol ?? detectEol(text);
 	if (position === "above") {
 		return { offset: cells[0]!.start, text: `${line}${nl}` };
 	}
@@ -432,7 +451,7 @@ export function insertRowEdit(
 }
 
 /**
- * Text insertion to append a row at the end of a CSV/TSV file, ensuring a
+ * Text insertion to append a row at the end of a CSV/TSV/TAB file, ensuring a
  * leading line break when the file does not end with one.
  */
 export function appendRowEdit(
@@ -441,9 +460,9 @@ export function appendRowEdit(
 	delimiter: Table["delimiter"] = ",",
 	eol?: string,
 ): { offset: number; text: string } {
-	const nl = eol ?? (text.includes("\r\n") ? "\r\n" : "\n");
+	const nl = eol ?? detectEol(text);
 	const line = values.length > 1 ? csvRow(values, delimiter) : values[0] ? csvCell(values[0], delimiter) : '""';
-	const prefix = text && !/\r?\n$/.test(text) ? nl : "";
+	const prefix = text && !/(?:\r\n|\n|\r)$/.test(text) ? nl : "";
 	return { offset: text.length, text: `${prefix}${line}${nl}` };
 }
 
@@ -967,7 +986,7 @@ export function csvCellBreaksToLf(text: string, delimiter: CsvDelimiter = csvDel
  * throughout, and its text here cannot be told from one the user changed to LF.)
  */
 export function tableTextToWrite(path: string, text: string, onDisk: string): string {
-	if (!/\.(csv|tsv)$/i.test(path) || !text.includes("\r\n")) return text;
+	if (!isTablePath(path) || !text.includes("\r\n")) return text;
 	const prefer = csvDelimiterForPath(path);
 	if (!csvHasBareCellBreaks(onDisk, csvDelimiterOf(onDisk, prefer))) return text;
 	return csvCellBreaksToLf(text, csvDelimiterOf(text, prefer));

@@ -249,7 +249,7 @@ export function ReviewView() {
 	let untouched = 0;
 	const r = untrack(review)!;
 	const isMdReview = /\.(md|markdown)$/i.test(r.path ?? "") || r.language === "markdown";
-	const isCsvReview = /\.(csv|tsv)$/i.test(r.path ?? "");
+	const isCsvReview = /\.(csv|tsv|tab)$/i.test(r.path ?? "");
 	const reviewFormat: ReviewFormat = isMdReview ? "markdown" : isCsvReview ? "csv" : "code";
 	const layoutKey = reviewLayoutKey(reviewFormat);
 	const [busy, setBusy] = createSignal(false);
@@ -269,7 +269,7 @@ export function ReviewView() {
 	};
 	const isCodeDiff = () => diffLayout() === "split" || diffLayout() === "inline";
 	const renderedDiff = createMemo(() => (isMdReview && diffLayout() === "rendered" ? buildRenderedMarkdownDiff(r.original, liveProposed()) : null));
-	const csvDiff = createMemo(() => (isCsvReview && diffLayout() === "table" ? diffCsvTables(r.original, liveProposed()) : null));
+	const csvDiff = createMemo(() => (isCsvReview && diffLayout() === "table" ? diffCsvTables(r.original, liveProposed(), r.path) : null));
 	const targetFullPath = createMemo(() =>
 		r.path && state.workspace
 			? canonical(isInsideWorkspace(r.path) ? r.path : joinPath(state.workspace.root, ...r.path.split(/[\\/]/)))

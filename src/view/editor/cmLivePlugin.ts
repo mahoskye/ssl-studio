@@ -17,6 +17,7 @@ import { headingAnchor } from "../../shared/docTables";
 import { frontMatter } from "../../shared/frontMatter";
 import { closedHtmlCommentSpans, commentBlockHideLines, isStandaloneHtmlComment } from "../../shared/htmlComments";
 import { lineSegments, parseCalloutHeader, parseImageExpression, type ParsedImageSpec } from "../../shared/markdownEdit";
+import { isFenceClose as isMdFenceClose, matchFenceOpen, type FenceOpener } from "../../shared/markdownFences";
 import { parseMarkdownTable, parseTableRaw } from "../../shared/markdownTables";
 import { docByName, namedLink, nameFor } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, relativeTo, resolvePath } from "../../shared/paths";
@@ -24,7 +25,7 @@ import { isLikelyHexColorTag } from "../../shared/tags";
 import { ticketMatcher } from "../../shared/ticketRefs";
 import { docs } from "../project";
 import { noteCursor } from "../navigation";
-import { canonical, documents, notify, openFile, state as appState } from "../state";
+import { canonical, documents, folderForPath, notify, openFile, state as appState } from "../state";
 import { currentThemeVersion } from "../themes/themes";
 import { CalloutWidget } from "./cmLiveCallout";
 import { MermaidLivePreviewWidget, MermaidWidget } from "./cmMermaid";
@@ -40,6 +41,8 @@ import {
 } from "./markdownHtml";
 import { hydrateImagesInElement } from "./imageResolve";
 import {
+	docsLinkSignature,
+	followRenderedAnchor,
 	liveCallbacksFacet,
 	rawEditBlockField,
 	readOnlyModeFacet,
@@ -358,6 +361,10 @@ class ImageWidget extends WidgetType {
 				btn.addEventListener("mousedown", (e) => {
 					e.preventDefault();
 					e.stopPropagation();
+				});
+				btn.addEventListener("click", (e) => {
+					e.preventDefault();
+					e.stopPropagation();
 					onClick();
 				});
 				return btn;
@@ -549,6 +556,10 @@ class CheckboxWidget extends WidgetType {
 		input.addEventListener("mousedown", (e) => {
 			e.preventDefault();
 			e.stopPropagation();
+		});
+		input.addEventListener("click", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
 			const cb = view.state.facet(liveCallbacksFacet);
 			if (cb) {
 				cb.onToggleCheckbox(this.bracketPos);
@@ -562,10 +573,6 @@ class CheckboxWidget extends WidgetType {
 				changes: { from: pos + 1, to: pos + 2, insert: next },
 				userEvent: "input.checkbox",
 			});
-		});
-		input.addEventListener("click", (e) => {
-			e.preventDefault();
-			e.stopPropagation();
 		});
 		slot.appendChild(input);
 		return slot;
@@ -617,6 +624,10 @@ class CodeHeaderWidget extends WidgetType {
 			fmtBtn.addEventListener("mousedown", (e) => {
 				e.preventDefault();
 				e.stopPropagation();
+			});
+			fmtBtn.addEventListener("click", (e) => {
+				e.preventDefault();
+				e.stopPropagation();
 				const cb = view.state.facet(liveCallbacksFacet);
 				if (!cb?.onFormatCode || fmtBtn.disabled) return;
 				fmtBtn.disabled = true;
@@ -649,6 +660,10 @@ class CodeHeaderWidget extends WidgetType {
 			desBtn.addEventListener("mousedown", (e) => {
 				e.preventDefault();
 				e.stopPropagation();
+			});
+			desBtn.addEventListener("click", (e) => {
+				e.preventDefault();
+				e.stopPropagation();
 				const cb = view.state.facet(liveCallbacksFacet);
 				const current = fenceAtLine(view.state.doc.toString(), this.openLine)?.code ?? "";
 				void cb?.onCopyCodeForDesigner?.(current).then(() => {
@@ -670,6 +685,10 @@ class CodeHeaderWidget extends WidgetType {
 			snipBtn.addEventListener("mousedown", (e) => {
 				e.preventDefault();
 				e.stopPropagation();
+			});
+			snipBtn.addEventListener("click", (e) => {
+				e.preventDefault();
+				e.stopPropagation();
 				const cb = view.state.facet(liveCallbacksFacet);
 				const current = fenceAtLine(view.state.doc.toString(), this.openLine)?.code ?? "";
 				void cb?.onSaveCodeSnippet?.(current, normLang);
@@ -685,6 +704,10 @@ class CodeHeaderWidget extends WidgetType {
 			scratchBtn.addEventListener("mousedown", (e) => {
 				e.preventDefault();
 				e.stopPropagation();
+			});
+			scratchBtn.addEventListener("click", (e) => {
+				e.preventDefault();
+				e.stopPropagation();
 				const cb = view.state.facet(liveCallbacksFacet);
 				const current = fenceAtLine(view.state.doc.toString(), this.openLine)?.code ?? "";
 				void cb?.onOpenCodeScratch?.(current, normLang);
@@ -697,6 +720,10 @@ class CodeHeaderWidget extends WidgetType {
 		btn.className = "cm-md-code-btn cm-md-code-copy";
 		btn.textContent = "Copy";
 		btn.addEventListener("mousedown", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+		});
+		btn.addEventListener("click", (e) => {
 			e.preventDefault();
 			e.stopPropagation();
 			const cb = view.state.facet(liveCallbacksFacet);
@@ -751,6 +778,10 @@ class HeadingCopyLinkWidget extends WidgetType {
 		btn.title = `Copy link ${wikiLink}`;
 		btn.textContent = "#";
 		btn.addEventListener("mousedown", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+		});
+		btn.addEventListener("click", (e) => {
 			e.preventDefault();
 			e.stopPropagation();
 			void import("../commands").then((m) => m.copyText(wikiLink, `Copied ${wikiLink}.`));
@@ -822,6 +853,7 @@ class TransclusionWidget extends WidgetType {
 		private readonly readOnly: boolean,
 		private readonly themeVer: number,
 		private readonly targetVer: number,
+		private readonly docsSig: string = "",
 	) {
 		super();
 	}
@@ -831,14 +863,16 @@ class TransclusionWidget extends WidgetType {
 			other.sourcePath === this.sourcePath &&
 			other.readOnly === this.readOnly &&
 			other.themeVer === this.themeVer &&
-			other.targetVer === this.targetVer
+			other.targetVer === this.targetVer &&
+			other.docsSig === this.docsSig
 		);
 	}
 	toDOM(view: EditorView): HTMLElement {
 		const card = document.createElement("div");
 		card.className = "cm-md-embed-card";
 		card.setAttribute("contenteditable", "false");
-		const root = appState.workspace?.root;
+		const primaryRoot = appState.workspace?.root;
+		const ownerRoot = folderForPath(this.sourcePath)?.path ?? primaryRoot;
 		const bar = this.inner.indexOf("|");
 		const rawTarget = (bar < 0 ? this.inner : this.inner.slice(0, bar)).trim();
 		const alias = bar < 0 ? undefined : this.inner.slice(bar + 1).trim() || undefined;
@@ -851,20 +885,20 @@ class TransclusionWidget extends WidgetType {
 		let isSelfDoc = false;
 		if (selfHeading) {
 			targetPath = this.sourcePath;
-		} else if (parsed && root) {
-			const docFound = docByName(parsed.name, docs(), root);
+		} else if (parsed && (ownerRoot || primaryRoot)) {
+			const docFound = primaryRoot ? docByName(parsed.name, docs(), primaryRoot) : null;
 			if (docFound) {
 				targetPath = docFound.path;
-			} else if (parsed.name.includes("/") || /\.[a-z0-9]{1,8}$/i.test(parsed.name)) {
-				// Allow transcluding relative OR workspace-root code/SQL/CSV/fixture files (`![[samples/query.sql]]`, `![[schema/database/demo.sql]]`).
+			} else if (ownerRoot && (parsed.name.includes("/") || /\.[a-z0-9]{1,8}$/i.test(parsed.name))) {
+				// Allow transcluding relative OR owning-folder-root code/SQL/CSV/fixture files (`![[samples/query.sql]]`, `![[schema/database/demo.sql]]`).
 				const relCandidate = resolvePath(dirName(this.sourcePath), parsed.name);
-				const rootCandidate = resolvePath(root, parsed.name.replace(/^\/+/, ""));
-				if (isInside(root, relCandidate)) {
+				const rootCandidate = resolvePath(ownerRoot, parsed.name.replace(/^\/+/, ""));
+				if (isInside(ownerRoot, relCandidate)) {
 					targetPath = relCandidate;
-					if (isInside(root, rootCandidate) && canonical(rootCandidate) !== canonical(relCandidate)) {
+					if (isInside(ownerRoot, rootCandidate) && canonical(rootCandidate) !== canonical(relCandidate)) {
 						fallbackTargetPath = rootCandidate;
 					}
-				} else if (isInside(root, rootCandidate)) {
+				} else if (isInside(ownerRoot, rootCandidate)) {
 					targetPath = rootCandidate;
 				}
 			}
@@ -880,8 +914,12 @@ class TransclusionWidget extends WidgetType {
 		titleBtn.type = "button";
 		titleBtn.className = "cm-md-embed-title";
 		titleBtn.textContent = alias ?? (selfHeading ? `#${selfHeading}` : parsed ? (parsed.words ?? (parsed.heading ? `${parsed.name} › ${parsed.heading}` : parsed.name)) : this.inner);
-		titleBtn.title = targetPath ? `Open ${relativeTo(root, targetPath)}` : `No note named “${this.inner}”`;
+		titleBtn.title = targetPath ? `Open ${relativeTo(folderForPath(targetPath)?.path ?? ownerRoot, targetPath)}` : `No note named “${this.inner}”`;
 		titleBtn.addEventListener("mousedown", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+		});
+		titleBtn.addEventListener("click", (e) => {
 			e.preventDefault();
 			e.stopPropagation();
 			if (targetPath) void openFile(targetPath, resolvedLine ? { reveal: { line: resolvedLine } } : {});
@@ -933,7 +971,7 @@ class TransclusionWidget extends WidgetType {
 				targetPath = usedPath;
 				resolvedLine = preview.line;
 				titleBtn.textContent = alias ?? (heading ? `${preview.title} › ${heading}` : preview.title);
-				titleBtn.title = `Open ${relativeTo(root, usedPath)}`;
+				titleBtn.title = `Open ${relativeTo(folderForPath(usedPath)?.path ?? ownerRoot, usedPath)}`;
 				body.innerHTML = preview.html;
 				hydrateImagesInElement(body, usedPath);
 				hydrateMathInElement(body);
@@ -955,6 +993,10 @@ class TransclusionWidget extends WidgetType {
 			refreshBtn.addEventListener("mousedown", (e) => {
 				e.preventDefault();
 				e.stopPropagation();
+			});
+			refreshBtn.addEventListener("click", (e) => {
+				e.preventDefault();
+				e.stopPropagation();
 				loadEmbed();
 			});
 			actions.append(refreshBtn);
@@ -966,6 +1008,10 @@ class TransclusionWidget extends WidgetType {
 			editBtn.className = "cm-md-code-btn";
 			editBtn.textContent = "Edit";
 			editBtn.addEventListener("mousedown", (e) => {
+				e.preventDefault();
+				e.stopPropagation();
+			});
+			editBtn.addEventListener("click", (e) => {
 				e.preventDefault();
 				e.stopPropagation();
 				const pos = Math.min(view.posAtDOM(card), view.state.doc.length);
@@ -992,12 +1038,21 @@ class TransclusionWidget extends WidgetType {
 			if (!link) return;
 			e.preventDefault();
 			e.stopPropagation();
+			if (link.dataset.mdTicket) {
+				view.state.facet(liveCallbacksFacet)?.onFollowTicket(link.dataset.mdTicket);
+				return;
+			}
+			if (link.dataset.mdWiki) {
+				view.state.facet(liveCallbacksFacet)?.onFollowWiki(link.dataset.mdWiki);
+				return;
+			}
 			const href = link.getAttribute("href") ?? "";
 			if (/^https?:\/\//i.test(href)) {
 				void window.open(href, "_blank", "noopener");
 				return;
 			}
-			if (targetPath && root && href) {
+			const targetRoot = (targetPath ? folderForPath(targetPath)?.path : undefined) ?? ownerRoot;
+			if (targetPath && targetRoot && href) {
 				if (href.startsWith("#")) {
 					const anc = href.slice(1).trim();
 					if (anc) {
@@ -1017,9 +1072,9 @@ class TransclusionWidget extends WidgetType {
 					// Keep raw path on malformed percent escapes.
 				}
 				const dest = clean.startsWith("/")
-					? resolvePath(root, clean.replace(/^\/+/, ""))
+					? resolvePath(targetRoot, clean.replace(/^\/+/, ""))
 					: resolvePath(dirName(targetPath), clean);
-				if (isInside(root, dest)) {
+				if (isInside(targetRoot, dest)) {
 					const lineHash = /^L(\d+)(?:-L?(\d+))?$/i.exec(rawHash.trim());
 					if (lineHash) {
 						void openFile(dest, { reveal: { line: Number(lineHash[1]), ...(lineHash[2] ? { endLine: Number(lineHash[2]) } : {}) } });
@@ -1135,7 +1190,7 @@ function settleDetailsOpen(filePath: string, summaryMd: string, bodies: readonly
 }
 
 /** Collapsible `<details><summary>...</summary>...</details>` block widget for Live & Read modes. */
-class DetailsWidget extends WidgetType {
+export class DetailsWidget extends WidgetType {
 	/**
 	 * `sourceLength` is how long the block's Markdown is, and `nth` which of the document's blocks with this summary
 	 * it is (0 the first). Where it stands is not kept (see `eq`).
@@ -1149,6 +1204,7 @@ class DetailsWidget extends WidgetType {
 		private readonly filePath: string,
 		private readonly readOnly: boolean,
 		private readonly themeVer: number,
+		private readonly docsSig: string = "",
 	) {
 		super();
 	}
@@ -1167,7 +1223,8 @@ class DetailsWidget extends WidgetType {
 			other.nth === this.nth &&
 			other.filePath === this.filePath &&
 			other.readOnly === this.readOnly &&
-			other.themeVer === this.themeVer
+			other.themeVer === this.themeVer &&
+			other.docsSig === this.docsSig
 		);
 	}
 
@@ -1229,7 +1286,7 @@ class DetailsWidget extends WidgetType {
 			if (anchor) {
 				e.preventDefault();
 				e.stopPropagation();
-				if (!e.altKey) cb?.onFollowLink(anchor.getAttribute("href") ?? "");
+				if (!e.altKey) followRenderedAnchor(anchor, cb);
 				return;
 			}
 			const tagEl = target.closest<HTMLElement>(".md-tag, [data-tag]");
@@ -1250,11 +1307,11 @@ class DetailsWidget extends WidgetType {
 			editBtn.addEventListener("mousedown", (e) => {
 				e.preventDefault();
 				e.stopPropagation();
-				enterRaw();
 			});
 			editBtn.addEventListener("click", (e) => {
 				e.preventDefault();
 				e.stopPropagation();
+				enterRaw();
 			});
 			summary.appendChild(editBtn);
 		}
@@ -1277,7 +1334,7 @@ class DetailsWidget extends WidgetType {
 				e.preventDefault();
 				e.stopPropagation();
 				if (!e.altKey) {
-					cb?.onFollowLink(anchor.getAttribute("href") ?? "");
+					followRenderedAnchor(anchor, cb);
 					return;
 				}
 				if (!this.readOnly) enterRaw();
@@ -1421,6 +1478,7 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 
 	// 2. Walk syntax tree for multi-line Table, Callout (Blockquote), HorizontalRule, and CommentBlock nodes.
 	const tree = syntaxTree(state);
+	const docsSig = docsLinkSignature(docs());
 	const handledTables = new Set<number>();
 	const handledCallouts = new Set<number>();
 	const handledComments = new Set<number>();
@@ -1505,7 +1563,7 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 				if (uniformPrefix && !tableShouldStayRaw(state, blockFrom, blockTo, startLine, endLine) && guard.canAdd(blockFrom, blockTo)) {
 					decos.push(
 						Decoration.replace({
-							widget: new TableWidget(raw, blockFrom, blockTo, startLine, filePath, isRead),
+							widget: new TableWidget(raw, blockFrom, blockTo, startLine, filePath, isRead, docsSig),
 							block: true,
 						}).range(blockFrom, blockTo),
 					);
@@ -1570,6 +1628,7 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 								isRead,
 								currentThemeVersion(),
 								leadPrefix,
+								docsSig,
 							),
 							block: true,
 						}).range(blockFrom, blockTo),
@@ -1642,7 +1701,7 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 					}
 					decos.push(
 						Decoration.replace({
-							widget: new CalloutWidget(parsed, bodyLines.join("\n"), from, to, n, endLineNum, filePath, isRead, currentThemeVersion(), leadPrefix),
+							widget: new CalloutWidget(parsed, bodyLines.join("\n"), from, to, n, endLineNum, filePath, isRead, currentThemeVersion(), leadPrefix, docsSig),
 							block: true,
 						}).range(from, to),
 					);
@@ -1692,7 +1751,7 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 					const raw = state.sliceDoc(from, to);
 					decos.push(
 						Decoration.replace({
-							widget: new TableWidget(raw, from, to, n, filePath, isRead),
+							widget: new TableWidget(raw, from, to, n, filePath, isRead, docsSig),
 							block: true,
 						}).range(from, to),
 					);
@@ -1723,16 +1782,19 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 		if (/^[ \t]*<details(?:\s[^>]*)?>/i.test(line.text)) {
 			let depth = 0;
 			let endLineNum = -1;
-			let innerFence: { ch: string; len: number } | null = null;
+			let innerFence: FenceOpener | null = null;
 			for (let k = n; k <= state.doc.lines; k++) {
 				const lnText = state.doc.line(k).text;
-				const fmMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(lnText);
-				if (fmMatch) {
-					if (!innerFence) innerFence = { ch: fmMatch[1]![0]!, len: fmMatch[1]!.length };
-					else if (fmMatch[1]![0] === innerFence.ch && fmMatch[1]!.length >= innerFence.len && fmMatch[2]!.trim() === "") innerFence = null;
+				if (!innerFence) {
+					const opened = matchFenceOpen(lnText);
+					if (opened) {
+						innerFence = opened;
+						continue;
+					}
+				} else {
+					if (isMdFenceClose(lnText, innerFence)) innerFence = null;
 					continue;
 				}
-				if (innerFence) continue;
 				const opens = lnText.match(/<details(?:\s[^>]*)?>/gi)?.length ?? 0;
 				const closes = lnText.match(/<\/details>/gi)?.length ?? 0;
 				depth += opens - closes;
@@ -1770,6 +1832,7 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 								filePath,
 								isRead,
 								currentThemeVersion(),
+								docsSig,
 							),
 							block: true,
 						}).range(from, to),
@@ -1826,18 +1889,19 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 
 	// 3. Standalone image lines (`![alt|400](src)` or `![[image.png|Caption|300]]`) & note transclusions (`![[note]]`, `![[note#Heading]]`).
 	const transclusionVer = (rawEmbed: string): number => {
-		const root = appState.workspace?.root;
+		const primaryRoot = appState.workspace?.root;
+		const ownerRoot = folderForPath(filePath)?.path ?? primaryRoot;
 		if (rawEmbed.startsWith("#")) {
 			// Self-heading transclusion `![[#Heading]]`: bump whenever this document's own length/version changes.
 			const selfOpen = documents.get(canonical(filePath))?.model.getAlternativeVersionId() ?? state.doc.length;
 			return appState.treeVersion * 100000 + selfOpen;
 		}
 		const parsed = namedLink(rawEmbed);
-		const found = parsed && root ? docByName(parsed.name, docs(), root) : null;
+		const found = parsed && primaryRoot ? docByName(parsed.name, docs(), primaryRoot) : null;
 		let openVer = found ? (documents.get(canonical(found.path))?.model.getAlternativeVersionId() ?? 0) : 0;
-		if (!found && parsed && root) {
+		if (!found && parsed && ownerRoot) {
 			const relCand = resolvePath(dirName(filePath), parsed.name);
-			const rootCand = resolvePath(root, parsed.name.replace(/^\/+/, ""));
+			const rootCand = resolvePath(ownerRoot, parsed.name.replace(/^\/+/, ""));
 			openVer =
 				documents.get(canonical(relCand))?.model.getAlternativeVersionId() ??
 				documents.get(canonical(rootCand))?.model.getAlternativeVersionId() ??
@@ -1856,7 +1920,7 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 				if (rawEmbed && !searchMatchesBlock(state, line.from, line.to) && guard.canAdd(line.from, line.to)) {
 					decos.push(
 						Decoration.replace({
-							widget: new TransclusionWidget(rawEmbed, filePath, isRead, currentThemeVersion(), transclusionVer(rawEmbed)),
+							widget: new TransclusionWidget(rawEmbed, filePath, isRead, currentThemeVersion(), transclusionVer(rawEmbed), docsSig),
 							block: true,
 						}).range(line.from, line.to),
 					);
@@ -1877,7 +1941,7 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 			if (rawEmbed && !IMAGE_FILE_RE.test(rawEmbed.split(/[|#]/)[0] ?? "") && !searchMatchesBlock(state, line.from, line.to) && guard.canAdd(line.from, line.to)) {
 				decos.push(
 					Decoration.replace({
-						widget: new TransclusionWidget(rawEmbed, filePath, isRead, currentThemeVersion(), transclusionVer(rawEmbed)),
+						widget: new TransclusionWidget(rawEmbed, filePath, isRead, currentThemeVersion(), transclusionVer(rawEmbed), docsSig),
 						block: true,
 					}).range(line.from, line.to),
 				);
@@ -1914,6 +1978,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 	const filePath = cb?.filePath() ?? "";
 	const here = canonical(filePath);
 	const root = appState.workspace?.root;
+	const ownerRoot = folderForPath(filePath)?.path ?? root;
 	const allDocs = docs();
 	const fm = frontmatterRange(state);
 	const fmEnd = fm?.to ?? -1;
@@ -2198,7 +2263,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 					const href = hrefWritten(state.sliceDoc(urlNode.from, urlNode.to));
 					const file = linkFile(href);
 					const isBroken = Boolean(file) && brokenFiles.has(file);
-					const leads = linkLeads(href, here, root);
+					const leads = linkLeads(href, here, ownerRoot);
 					const tooltip = isBroken
 						? `File not found: ${file}`
 						: leads && "web" in leads
@@ -2206,7 +2271,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 							: leads && "heading" in leads
 								? `Jump to #${leads.heading} (Click to follow, Alt+Click to edit)`
 								: leads && "file" in leads
-									? `Open ${relativeTo(root, leads.file)} (Click to open, Alt+Click to edit)`
+									? `Open ${relativeTo(ownerRoot, leads.file)} (Click to open, Alt+Click to edit)`
 									: raw;
 					const revealed = selectionTouches(state, node.from, node.to);
 					const labelFrom = openBracket.to;
@@ -2741,16 +2806,19 @@ export const liveInteractionExtension: Extension = [
 				const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 				const defRe = new RegExp(`^[ \\t]{0,3}\\[\\^${escaped}\\]:`);
 				const fmEndLine = frontmatterRange(view.state)?.lines ?? 0;
-				let openFence: { ch: string; len: number } | null = null;
+				let openFence: FenceOpener | null = null;
 				for (let n = fmEndLine + 1; n <= view.state.doc.lines; n++) {
 					const ln = view.state.doc.line(n);
-					const fm = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(ln.text);
-					if (fm) {
-						if (!openFence) openFence = { ch: fm[1]![0]!, len: fm[1]!.length };
-						else if (fm[1]![0] === openFence.ch && fm[1]!.length >= openFence.len && fm[2]!.trim() === "") openFence = null;
+					if (!openFence) {
+						const opened = matchFenceOpen(ln.text);
+						if (opened) {
+							openFence = opened;
+							continue;
+						}
+					} else {
+						if (isMdFenceClose(ln.text, openFence)) openFence = null;
 						continue;
 					}
-					if (openFence) continue;
 					if (defRe.test(ln.text)) {
 						event.preventDefault();
 						const fp = cb?.filePath();
@@ -2771,16 +2839,19 @@ export const liveInteractionExtension: Extension = [
 				const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 				const refRe = new RegExp(`\\[\\^${escaped}\\](?!:)`);
 				const fmEndLine = frontmatterRange(view.state)?.lines ?? 0;
-				let openFence: { ch: string; len: number } | null = null;
+				let openFence: FenceOpener | null = null;
 				for (let n = fmEndLine + 1; n <= view.state.doc.lines; n++) {
 					const ln = view.state.doc.line(n);
-					const fm = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(ln.text);
-					if (fm) {
-						if (!openFence) openFence = { ch: fm[1]![0]!, len: fm[1]!.length };
-						else if (fm[1]![0] === openFence.ch && fm[1]!.length >= openFence.len && fm[2]!.trim() === "") openFence = null;
+					if (!openFence) {
+						const opened = matchFenceOpen(ln.text);
+						if (opened) {
+							openFence = opened;
+							continue;
+						}
+					} else {
+						if (isMdFenceClose(ln.text, openFence)) openFence = null;
 						continue;
 					}
-					if (openFence) continue;
 					const hit = refRe.exec(ln.text);
 					if (hit) {
 						event.preventDefault();

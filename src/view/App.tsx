@@ -620,7 +620,7 @@ export function App() {
 	);
 	// Keep Call Graph mounted once opened in the current workspace so pan/zoom, folds, focus, and impact state survive jumps to code/docs.
 	const [graphMounted, setGraphMounted] = createSignal(false);
-	const workspaceRoot = createMemo(() => state.workspace?.root);
+	const workspaceRoot = createMemo(() => workspaceKey() || state.workspace?.root);
 	createEffect(
 		() => workspaceRoot(),
 		() => {

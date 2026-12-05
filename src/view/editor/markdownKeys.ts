@@ -6,6 +6,7 @@
 import { fenced } from "../../shared/catalog";
 import {
 	insertLinkEdit,
+	nextFootnoteNumber,
 	smartListBackspace,
 	smartListIndent,
 	toggleCheckboxLine,
@@ -97,12 +98,7 @@ export function runMonacoMarkdownAction(editor: monaco.editor.IStandaloneCodeEdi
 			const sel = editor.getSelection();
 			if (!sel) return false;
 			const full = model.getValue();
-			let maxNum = 0;
-			for (const m of full.matchAll(/\[\^(\d+)\]/g)) {
-				const n = Number(m[1]);
-				if (Number.isFinite(n) && n > maxNum) maxNum = n;
-			}
-			const ref = `[^${maxNum + 1}]`;
+			const ref = `[^${nextFootnoteNumber(full)}]`;
 			const eol = model.getEOL();
 			const lastLine = model.getLineCount();
 			const lastCol = model.getLineMaxColumn(lastLine);

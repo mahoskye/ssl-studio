@@ -20,7 +20,7 @@ import type { SettingsScope } from "../../shared/protocol";
 import { backend } from "../backend";
 import { Icon } from "../Icon";
 import { Modal } from "../modal";
-import { notify, saveSetting, state } from "../state";
+import { isWorkspaceSettingsReadOnly, notify, saveSetting, state } from "../state";
 
 export type DraftEntry = { id: number; value: string; tone: BadgeTone };
 export type DraftRule = {
@@ -89,15 +89,17 @@ export function CsvFormatDialog(props: {
 	const [enabled, setEnabled] = createSignal(untrack(() => init().cfg.badgeFormatting));
 	const [rules, setRules] = createSignal<DraftRule[]>(untrack(() => toDraftRules(init().cfg.rules)));
 	const initialFocusIdx = untrack(() => init().focusIdx);
+	const workspaceReadOnly = () => isWorkspaceSettingsReadOnly();
 	const [scope, setScope] = createSignal<SettingsScope>("user");
+	let scopeTouched = false;
 	const [saving, setSaving] = createSignal(false);
 
 	onSettled(() => {
-		if (!state.workspace) return;
+		if (!state.workspace || isWorkspaceSettingsReadOnly()) return;
 		let alive = true;
 		void backend.settings().then(
 			(layers) => {
-				if (alive && "csvTable" in layers.workspace) setScope("workspace");
+				if (alive && !scopeTouched && !isWorkspaceSettingsReadOnly() && "csvTable" in layers.workspace) setScope("workspace");
 			},
 			() => {},
 		);
@@ -194,10 +196,16 @@ export function CsvFormatDialog(props: {
 
 	const save = async () => {
 		if (saving()) return;
+		const targetScope: SettingsScope = scope() === "workspace" && workspaceReadOnly() ? "user" : scope();
+		if (targetScope === "workspace" && isWorkspaceSettingsReadOnly()) {
+			notify("The Primary workspace folder is read-only. Unlock it or choose “Save for you” to save CSV formatting.", "error");
+			return;
+		}
 		setSaving(true);
 		try {
 			const next = fromDraft(enabled(), rules());
-			await saveSetting({ csvTable: next }, scope());
+			const saved = await saveSetting({ csvTable: next }, targetScope);
+			if (!saved) return;
 			notify(next.badgeFormatting ? `Saved CSV column formatting (${next.rules.length} ${next.rules.length === 1 ? "rule" : "rules"}).` : "Turned off CSV column badge formatting.");
 			props.onClose();
 		} catch (e: any) {
@@ -363,12 +371,29 @@ export function CsvFormatDialog(props: {
 			<div class="csv-fmt-foot">
 				<Show when={state.workspace} fallback={<span class="settings-scope">Saved for you</span>}>
 					<div class="csv-fmt-scope" role="radiogroup" aria-label="Where to save CSV formatting">
-						<label>
-							<input type="radio" name="csv-fmt-scope" checked={scope() === "workspace"} onChange={() => setScope("workspace")} />
+						<label title={workspaceReadOnly() ? "The Primary workspace folder is read-only. Unlock it to save project settings." : undefined}>
+							<input
+								type="radio"
+								name="csv-fmt-scope"
+								disabled={workspaceReadOnly()}
+								checked={!workspaceReadOnly() && scope() === "workspace"}
+								onChange={() => {
+									scopeTouched = true;
+									setScope("workspace");
+								}}
+							/>
 							<span>Save for this project</span>
 						</label>
 						<label>
-							<input type="radio" name="csv-fmt-scope" checked={scope() === "user"} onChange={() => setScope("user")} />
+							<input
+								type="radio"
+								name="csv-fmt-scope"
+								checked={workspaceReadOnly() || scope() === "user"}
+								onChange={() => {
+									scopeTouched = true;
+									setScope("user");
+								}}
+							/>
 							<span>Save for you</span>
 						</label>
 					</div>

@@ -425,7 +425,7 @@ export function catalogItems(area: Exclude<CatalogArea, FileArea>, files: readon
 		.sort((a, b) => order(a.file) - order(b.file) || (area === "schema" ? schemaBefore(a.file, b.file) : area === "docs" ? byName(docsSection(a.file), docsSection(b.file)) : 0) || a.at - b.at)
 		.map(({ file }): CatalogItem => {
 			const path = relativePath(folder, file.path);
-			const named = file.title || baseName(file.name).replace(/\.(md|markdown|csv|tsv)$/i, "");
+			const named = file.title || baseName(file.name).replace(/\.(md|markdown|csv|tsv|tab)$/i, "");
 			if (area === "tickets") return { path, title: file.ticket && !named.startsWith(file.ticket) ? `${file.ticket}: ${named}` : named, status: file.status, summary: file.summary };
 			// A note kept beside the registries is a document, not a table of none.
 			if (area === "registries" && file.rows === undefined && !file.problems) return { path, title: named, status: file.status, summary: file.summary };
@@ -526,7 +526,7 @@ const KNOWLEDGE_DOC_KIND: Record<string, DocKind> = { decisions: "decision", que
 const SCHEMA_DOC_KIND: Record<string, DocKind> = { database: "schema-database", interfaces: "schema-interface", files: "schema-file" };
 export function docKindOf(file: Pick<DocFile, "name" | "group"> & Partial<Pick<DocFile, "kind" | "catalog">>): DocKind | null {
 	const base = baseName(file.name.replace(/\\/g, "/")).toLowerCase();
-	if (file.group === "registries" && /\.(csv|tsv)$/.test(base)) return "registry";
+	if (file.group === "registries" && /\.(csv|tsv|tab)$/.test(base)) return "registry";
 	if (!/\.(md|markdown)$/.test(base) || /\.plan\.md$/.test(base)) return null;
 	if (file.catalog || isCatalog(file)) return "catalog";
 	switch (file.group) {
@@ -594,4 +594,60 @@ export function docMatches(
 		.join("\n")
 		.toLowerCase();
 	return words.every((word) => said.includes(word));
+}
+
+/**
+ * Whether a document belongs in Docs -> Filter -> Active work:
+ * excludes catalogs and archived tickets/specs/decisions; includes any document
+ * carrying an explicit active or waiting `status:`, plus statusless work items
+ * (tickets, specs, plans, and open questions), while excluding statusless
+ * project boilerplate (README/AGENTS/project.toml/STATE), registries, schema
+ * files, general docs, and non-question knowledge items.
+ */
+export function isActiveWorkDoc(
+	doc: Pick<DocFile, "name" | "path" | "group"> & Partial<Pick<DocFile, "kind" | "status" | "catalog">>,
+): boolean {
+	if (isCatalog(doc)) return false;
+	const normName = doc.name.replace(/\\/g, "/");
+	const normPath = doc.path.replace(/\\/g, "/");
+	if (/(?:^|\/)archive\//i.test(normName) || /\/(?:tickets|specs|decisions)\/archive\//i.test(normPath)) {
+		return false;
+	}
+	const explicitStatus = doc.status?.trim();
+	if (explicitStatus) {
+		const tone = toneOf(explicitStatus);
+		return tone === "active" || tone === "waiting";
+	}
+	if (doc.group === "tickets" || doc.group === "specs" || doc.group === "plans") return true;
+	if (doc.group === "knowledge" && doc.kind === "questions") return true;
+	return false;
+}
+
+export type DocsExportCapabilities = {
+	canWriteWorkspace: boolean;
+	canReadiness: boolean;
+	canCopyOrPrint: boolean;
+	canExportTextOrHtml: boolean;
+	canExportDocx: boolean;
+	canSetActiveTicket: boolean;
+};
+
+/**
+ * Computes which Docs panel read-only, export, and active-ticket actions are
+ * enabled given host mode (`inApp` desktop vs browser), Primary folder read-only
+ * state, and workspace settings writability (ADR 0056).
+ */
+export function docsExportCapabilities(options: {
+	inApp: boolean;
+	primaryReadOnly: boolean;
+	workspaceSettingsReadOnly: boolean;
+}): DocsExportCapabilities {
+	return {
+		canWriteWorkspace: !options.primaryReadOnly,
+		canReadiness: true,
+		canCopyOrPrint: true,
+		canExportTextOrHtml: !options.inApp || !options.primaryReadOnly,
+		canExportDocx: !options.primaryReadOnly,
+		canSetActiveTicket: !options.workspaceSettingsReadOnly,
+	};
 }

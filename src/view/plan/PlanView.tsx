@@ -6,11 +6,11 @@
 // cleanly in the Palette panel's Assistant tab so the chart stays unobstructed.
 import ELK from "elkjs/lib/elk.bundled.js";
 import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
-import { baseName, dirName, joinPath, relativeTo } from "../../shared/paths";
+import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { isCatalog, registryTitle, ticketKey, toneOf } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
 import { backend, fileExists } from "../backend";
-import { ask, quickPick, type QuickPickOption } from "../dialogs";
+import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { editors } from "../editor/EditorGroup";
 import { monaco } from "../editor/monaco";
 import { cycleRegionColor, regionColor } from "../editor/regions";
@@ -25,7 +25,7 @@ import { Menu, type MenuItem } from "../Menu";
 import { showPanel } from "../panels/registry";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { docs, isMarkdown } from "../project";
-import { activePath, applyText, canonical, documents, isPathReadOnly, notify, openedForALook, openFile, planMode, setPlanMode, setState, state } from "../state";
+import { activePath, applyText, canonical, documents, folderForPath, isPathReadOnly, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, setFolderReadOnly, setPlanMode, setState, state, workspaceKey } from "../state";
 import { PlanTextView } from "./PlanTextView";
 import {
 	alignPlanNodes,
@@ -55,6 +55,7 @@ import { builtOf, chartChanges, pathsForNode, pathSummary, planPaths, unitsOfNod
 import {
 	applyRouteOffsets,
 	chartGraph,
+	clampFloatBarLeft,
 	CODE_INDICATOR_WORDS,
 	codeIndicator,
 	compactRoutes,
@@ -63,6 +64,7 @@ import {
 	describeEdge,
 	describeNode,
 	edgeHandles,
+	floatBarHalfWidth,
 	edgeMidpoint,
 	fitRegionBounds,
 	KEYS,
@@ -87,7 +89,7 @@ import {
 	type Sized,
 } from "./chart";
 import { recheckPlan } from "./check";
-import { driftFor, openProcedure, openReference, openScript, resolveReference } from "./drift";
+import { driftFor, openProcedure, openReference, openScript, resolvePlanScriptPath, resolveReference } from "./drift";
 import {
 	addAfter,
 	addBranch,
@@ -495,6 +497,14 @@ function typingElsewhere() {
 	return el instanceof HTMLElement && !el.closest(".monaco-editor") && el.matches("input, textarea, select, [contenteditable]:not([contenteditable='false'])");
 }
 
+const MULTI_ALIGN_BUTTONS: readonly { action: AlignAction; full: string; short: string; title: string; label: string; min: number }[] = [
+	{ action: "left", full: "Align L", short: "L", title: "Align selected nodes to left edge", label: "Align left", min: 2 },
+	{ action: "center", full: "Center", short: "C", title: "Align selected nodes to horizontal center", label: "Align center", min: 2 },
+	{ action: "top", full: "Top", short: "T", title: "Align selected nodes to top edge", label: "Align top", min: 2 },
+	{ action: "distribute-h", full: "Dist H", short: "H", title: "Distribute selected nodes horizontally", label: "Distribute horizontally", min: 3 },
+	{ action: "distribute-v", full: "Dist V", short: "V", title: "Distribute selected nodes vertically", label: "Distribute vertically", min: 3 },
+];
+
 export function PlanView(props: { path: string; group: number; mode?: "text" | "chart" }) {
 	const isTextMode = () => props.mode === "text";
 	const doc = () => documents.get(props.path);
@@ -529,6 +539,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	const [keysOpen, setKeysOpen] = createSignal(false);
 	const [compact, setCompact] = createSignal(false);
 	const [tight, setTight] = createSignal(false);
+	const [canvasSize, setCanvasSize] = createSignal<{ width: number; height: number }>({ width: 0, height: 0 });
 	const [panning, setPanning] = createSignal(false);
 	const [editing, setEditing] = createSignal<{ node: string } | { from: string; to: string } | null>(null);
 	// Direct authoring drag states: live node/stage dragging, rubber-band wire dragging, segment route dragging, and Palette drop targets.
@@ -660,8 +671,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			const height = rect?.height ?? 0;
 			cancelAnimationFrame(frame);
 			frame = requestAnimationFrame(() => {
+				const rw = Math.round(width);
+				const rh = Math.round(height);
+				setCanvasSize((prev) => (prev.width === rw && prev.height === rh ? prev : { width: rw, height: rh }));
 				setCompact(width > 0 && width < 540);
-				setTight(width > 0 && width < 360);
+				setTight(width > 0 && width < 390);
 				if (!untrack(isTextMode) && width >= 10 && height >= 10) {
 					if (!fitted && untrack(layout)) {
 						if (fit()) fitted = true;
@@ -1248,12 +1262,24 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			if (hit) openLinkedDoc(hit);
 		}
 	};
-	const savePlanPicture = () =>
-		void savePicture(
-			canvas?.querySelector<SVGSVGElement>("svg.graph-canvas") ?? undefined,
-			layout(),
-			joinPath(relativeTo(state.workspace?.root, dirName(props.path)), pictureName(plan()?.title || "plan")),
-		);
+	const isReadOnly = () => isPathReadOnly(props.path);
+	const notifyReadOnly = () => {
+		const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
+		notify(`“${folder?.name ?? baseName(props.path)}” is marked read-only. Unlock the folder to edit this plan.`, "error");
+	};
+	const beginInlineEdit = (target: { node: string } | { from: string; to: string }) => {
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
+		setEditing(target);
+	};
+	const savePlanPicture = () => {
+		const root = state.workspace?.root;
+		const inPrimary = Boolean(root && isInside(root, props.path));
+		const suggested = inPrimary ? joinPath(relativeTo(root, dirName(props.path)), pictureName(plan()?.title || "plan")) : pictureName(plan()?.title || "plan");
+		void savePicture(canvas?.querySelector<SVGSVGElement>("svg.graph-canvas") ?? undefined, layout(), suggested);
+	};
 	const copyMermaid = async () => {
 		const p = plan();
 		if (!p) return;
@@ -1316,13 +1342,19 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			notify("No specs or tickets were found in this workspace to sync Mermaid into.");
 			return;
 		}
+		const startWs = workspaceKey();
 		const pickedPath = await quickPick<string>({
 			title: "Sync Mermaid flowchart into spec or ticket",
 			placeholder: "Filter specs and tickets…",
 			items,
 		});
-		if (!pickedPath) return;
+		if (!pickedPath || workspaceKey() !== startWs) return;
 		const target = { path: pickedPath };
+		if (isPathReadOnly(target.path)) {
+			const folder = readOnlyFolderForPath(target.path) ?? folderForPath(target.path);
+			notify(`“${folder?.name ?? baseName(target.path)}” is marked read-only. Unlock the folder to sync Mermaid into it.`, "error");
+			return;
+		}
 		const canon = canonical(target.path);
 		const openDoc = documents.get(canon);
 		let before: string;
@@ -1332,6 +1364,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			notify(`Could not read ${baseName(target.path)}: ${e?.message ?? e}`, "error");
 			return;
 		}
+		if (workspaceKey() !== startWs) return;
 		const planLabel = baseName(props.path);
 		const next = syncPlanMermaidInMarkdown(before, mermaid, planLabel);
 		if (next === before) {
@@ -1340,10 +1373,16 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			return;
 		}
 		if (openDoc) {
-			applyText(canon, next);
+			if (!applyText(canon, next)) return;
 		} else {
+			if (isPathReadOnly(target.path)) {
+				const folder = readOnlyFolderForPath(target.path) ?? folderForPath(target.path);
+				notify(`“${folder?.name ?? baseName(target.path)}” is marked read-only. Unlock the folder to sync Mermaid into it.`, "error");
+				return;
+			}
 			try {
 				await backend.historyKeep(target.path).catch(() => {});
+				if (workspaceKey() !== startWs || isPathReadOnly(target.path)) return;
 				await backend.write(target.path, next, true);
 				setState((s) => {
 					s.treeVersion += 1;
@@ -1485,14 +1524,20 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			notify(`No code reference or built unit was found for "${node.text.trim() || node.id}".`);
 			return;
 		}
-		const fullPath = state.workspace?.root && !scriptRel.startsWith(state.workspace.root) ? joinPath(state.workspace.root, scriptRel) : scriptRel;
+		const fullPath = state.workspace?.root ? resolvePlanScriptPath(state.workspace.root, scriptRel) : scriptRel;
 		const { openGraphFocusedOn } = await import("../graph/GraphView");
 		openGraphFocusedOn(fullPath, procName);
 	};
 	const createDocForStep = async (kind: "questions" | "decisions" | "specs", node: PlanNode) => {
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		const p = plan();
 		if (!p) return;
+		const startWs = workspaceKey();
 		const { newSpec, promoteToKnowledge } = await import("../projectDocs");
+		if (workspaceKey() !== startWs) return;
 		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
 		const stepLabel = node.text.trim() || node.id;
 		const nodeNotes = textOf(node.notes).trim();
@@ -1511,10 +1556,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				sourcePlan: planRel,
 			});
 		}
-		if (!createdPath) return;
+		if (!createdPath || workspaceKey() !== startWs || isReadOnly()) return;
 		const rel = relativeTo(state.workspace?.root, createdPath).replace(/\\/g, "/");
 		const latest = plan();
-		if (latest) apply(addNodeDoc(latest, node.id, rel));
+		if (!latest || !apply(addNodeDoc(latest, node.id, rel))) return;
 		notify(`Linked ${baseName(createdPath)} to "${stepLabel}".`);
 	};
 	const runAlign = (action: AlignAction) => {
@@ -1576,28 +1621,36 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	// --- Plan Mutations (each is one undoable text edit on doc.model) ---------
 
 	const apply = (next: Plan, selectId?: string | null) => {
-		if (isPathReadOnly(props.path)) {
-			notify("This folder is read-only. Unlock the folder to edit this plan.");
-			return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return false;
 		}
 		const lead = selected();
 		const multi = selectedIds();
 		const printed = printPlan(next);
-		applyText(props.path, printed);
-		if (selectId !== undefined) return select(selectId, false, { text: printed, plan: next });
+		if (!applyText(props.path, printed)) return false;
+		if (selectId !== undefined) {
+			select(selectId, false, { text: printed, plan: next });
+			return true;
+		}
 		// The selection is the node on the text cursor's line, and the cursor does not hold its line through an edit
 		// of several lines: after an auto-layout or a nudge of several nodes it sat on another node's line, so
 		// another node was selected and a selection of several fell back to that one. The cursor goes back to the
 		// node it was on, by id, and a selection of several stands.
 		const line = lineToKeep(printed, next, lead);
-		if (line === null) return;
+		if (line === null) return true;
 		moveCursor(line);
 		if (multi.size > 1) setSelectedIds(multi);
+		return true;
 	};
 	const applyEdit = (result: Edit | null, edit = false) => {
 		if (!result) return;
+		if (isReadOnly()) {
+			notifyReadOnly();
+			return;
+		}
 		apply(result.plan, result.select ?? null);
-		if (edit && result.select) setEditing({ node: result.select });
+		if (edit && result.select) beginInlineEdit({ node: result.select });
 	};
 
 	const addNextFrom = (id?: string | null, kind: NodeKind = "step", label?: string, ref?: string) => {
@@ -1650,20 +1703,26 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		else notify("Start and End nodes cannot be duplicated.");
 	};
 	const addStageGroupAsk = async (id?: string | null) => {
+		if (isReadOnly()) return notifyReadOnly();
 		const p = plan();
 		const at = id ?? selected();
 		if (!p || !at) return notify("Select a step to place into a stage group.");
+		const startWs = workspaceKey();
 		const name = (await ask("Stage group name (e.g. Validation, Approval)"))?.trim();
+		if (workspaceKey() !== startWs || isReadOnly()) return;
 		const latest = plan();
 		if (!latest) return;
 		if (name && latest.nodes.some((n) => n.id === at)) apply(setGroup(latest, at, name), at);
 		refocus();
 	};
 	const renameStageAsk = async (groupId: string) => {
+		if (isReadOnly()) return notifyReadOnly();
 		const p = plan();
 		const g = p?.groups.find((x) => x.id === groupId);
 		if (!p || !g) return;
+		const startWs = workspaceKey();
 		const next = await ask("Rename stage (leave empty to ungroup)", g.name);
+		if (workspaceKey() !== startWs || isReadOnly()) return;
 		const latest = plan();
 		if (!latest) return;
 		const curGroup = latest.groups.find((x) => x.id === groupId);
@@ -1675,7 +1734,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const e = edge();
 		if (!p) return;
 		if (e) {
-			apply(removeEdge(p, e.from, e.to));
+			if (!apply(removeEdge(p, e.from, e.to))) return;
 			return setEdge(null);
 		}
 		const multi = selectedIds();
@@ -1699,7 +1758,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const p = plan();
 		const e = target ?? edge();
 		if (!p || !e) return;
-		apply(reverseEdge(p, e.from, e.to));
+		if (!apply(reverseEdge(p, e.from, e.to))) return;
 		setEdge({ from: e.to, to: e.from });
 	};
 	const resetEdgeRoute = (target?: { from: string; to: string }, onlyKey?: string) => {
@@ -1711,9 +1770,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			if (!cur || cur[onlyKey] === undefined) return;
 			const next = { ...cur };
 			delete next[onlyKey];
-			apply(setEdgeRoute(p, e.from, e.to, next));
+			if (!apply(setEdgeRoute(p, e.from, e.to, next))) return;
 		} else {
-			apply(setEdgeRoute(p, e.from, e.to, null));
+			if (!apply(setEdgeRoute(p, e.from, e.to, null))) return;
 		}
 		setEdge({ from: e.from, to: e.to });
 	};
@@ -1728,7 +1787,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const target = handles.find((h) => h.axis === axis);
 		if (!target) return;
 		const next = { ...(line.route ?? {}), [target.key]: (line.route?.[target.key] ?? 0) + delta };
-		apply(setEdgeRoute(p, e.from, e.to, next));
+		if (!apply(setEdgeRoute(p, e.from, e.to, next))) return;
 		setEdge({ from: e.from, to: e.to });
 	};
 	const resetNodePos = (id?: string | null) => {
@@ -1760,10 +1819,13 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		apply(setNodeOffset(p, target.id, nextOffset), target.id);
 	};
 	const addCallAsk = async (afterId?: string | null, e?: MouseEvent) => {
+		if (isReadOnly()) return notifyReadOnly();
 		const p = plan();
 		if (!p) return;
+		const startWs = workspaceKey();
 		const button = !e || e.detail > 0 ? null : (e.currentTarget as HTMLElement);
 		const ref = (await ask("Procedure, script or data source this calls"))?.trim();
+		if (workspaceKey() !== startWs || isReadOnly()) return;
 		const latest = plan();
 		if (!latest) return;
 		if (ref) applyEdit(addCall(latest, ref, afterId ?? selected() ?? undefined));
@@ -1771,11 +1833,16 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		else refocus();
 	};
 	const beginLink = (fromId?: string | null) => {
+		if (isReadOnly()) return notifyReadOnly();
 		const at = fromId ?? selected();
 		if (at) setLinking(at);
 		else notify("Select the node the connection starts from.");
 	};
 	const linkTo = (id: string | null | undefined) => {
+		if (isReadOnly()) {
+			setLinking(null);
+			return notifyReadOnly();
+		}
 		const from = linking();
 		const p = plan();
 		if (!from || !p || !id) return;
@@ -1794,10 +1861,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	};
 	const editSelection = () => {
 		const chosen = edge();
-		if (chosen) setEditing(chosen);
-		else if (selected()) setEditing({ node: selected()! });
+		if (chosen) beginInlineEdit(chosen);
+		else if (selected()) beginInlineEdit({ node: selected()! });
 	};
 	const undo = (action: "undo" | "redo") => {
+		if (isReadOnly()) return notifyReadOnly();
 		const model = doc()?.model;
 		if (!model) return;
 		if (action === "undo") model.undo();
@@ -1938,6 +2006,12 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 
 	const startPortDrag = (e: MouseEvent, fromId: string, startCanvas: Point, kind: "primary" | "branch") => {
 		if (e.button !== 0) return;
+		if (isReadOnly()) {
+			e.preventDefault();
+			e.stopPropagation();
+			notifyReadOnly();
+			return;
+		}
 		e.preventDefault();
 		e.stopPropagation();
 		cancelActiveDrag?.();
@@ -2000,6 +2074,12 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 
 	const startRouteDrag = (e: MouseEvent, line: Line, handle: EdgeHandle) => {
 		if (e.button !== 0) return;
+		if (isReadOnly()) {
+			e.preventDefault();
+			e.stopPropagation();
+			notifyReadOnly();
+			return;
+		}
 		e.preventDefault();
 		e.stopPropagation();
 		cancelActiveDrag?.();
@@ -2063,7 +2143,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	let justDraggedNodeAt = 0;
 
 	const startNodeDrag = (e: MouseEvent, n: PlanNode) => {
-		if (e.button !== 0 || e.shiftKey || n.pending || linking()) return;
+		if (e.button !== 0 || e.shiftKey || n.pending || linking() || isReadOnly()) return;
 		e.stopPropagation();
 		cancelActiveDrag?.();
 		const dir = direction();
@@ -2166,7 +2246,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	};
 
 	const startGroupDrag = (e: MouseEvent, groupId: string) => {
-		if (e.button !== 0 || linking()) return;
+		if (e.button !== 0 || linking() || isReadOnly()) return;
 		e.stopPropagation();
 		cancelActiveDrag?.();
 		const p = plan();
@@ -2225,24 +2305,26 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 
 	// --- Right-Click Context Menus -------------------------------------------
 
-	const alignSubmenu = (count = selectedIds().size): RowMenuEntry[] =>
-		count >= 2
+	const alignSubmenu = (count = selectedIds().size): RowMenuEntry[] => {
+		const ro = isReadOnly();
+		return count >= 2
 			? [
 					{
 						label: `Align & Distribute (${count} selected)`,
 						children: [
-							{ label: "Align Left", value: "align:left" },
-							{ label: "Align Center", value: "align:center" },
-							{ label: "Align Top", value: "align:top" },
+							{ label: "Align Left", value: "align:left", disabled: ro },
+							{ label: "Align Center", value: "align:center", disabled: ro },
+							{ label: "Align Top", value: "align:top", disabled: ro },
 							"separator",
-							{ label: "Distribute Horizontally", value: "align:distribute-h" },
-							{ label: "Distribute Vertically", value: "align:distribute-v" },
+							{ label: "Distribute Horizontally", value: "align:distribute-h", disabled: ro },
+							{ label: "Distribute Vertically", value: "align:distribute-v", disabled: ro },
 							"separator",
 							{ label: "Zoom to Selection", value: "align:zoom", keys: "Shift+2" },
 						],
 					},
 				]
 			: [];
+	};
 
 	const handleAlignChoice = (picked: string): boolean => {
 		if (picked === "align:left") return (runAlign("left"), true);
@@ -2286,19 +2368,20 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const hasDrift = driftNodes().has(n.id) || driftFor(planUri() ?? "").items.length > 0;
 		const off = safeOffset(n.offset, direction());
 		const hasOffset = off.x !== 0 || off.y !== 0;
+		const ro = isReadOnly();
 		const alignGroup = alignSubmenu(effectiveCount);
 		const flowGroup: RowMenuEntry[] = [
-			...(n.kind !== "end" ? [{ label: ADD_STEP, value: ADD_STEP, keys: "Enter" }] : []),
-			...(canBranch ? [{ label: ADD_BRANCH, value: ADD_BRANCH, keys: "B" }] : []),
-			...(n.kind !== "end" ? [{ label: CONNECT, value: CONNECT, keys: "C" }] : []),
+			...(n.kind !== "end" ? [{ label: ADD_STEP, value: ADD_STEP, keys: "Enter", disabled: ro }] : []),
+			...(canBranch ? [{ label: ADD_BRANCH, value: ADD_BRANCH, keys: "B", disabled: ro }] : []),
+			...(n.kind !== "end" ? [{ label: CONNECT, value: CONNECT, keys: "C", disabled: ro }] : []),
 		];
 		const transformGroup: RowMenuEntry[] = [
-			...(n.kind === "decision" ? [TO_STEP] : []),
-			...(n.kind !== "decision" && canDup ? [TO_DECISION] : []),
-			STAGE,
-			...(canDup ? [DUP, { label: COPY, value: COPY, keys: "Ctrl+C" }] : []),
+			...(n.kind === "decision" ? [{ label: TO_STEP, value: TO_STEP, disabled: ro }] : []),
+			...(n.kind !== "decision" && canDup ? [{ label: TO_DECISION, value: TO_DECISION, disabled: ro }] : []),
+			{ label: STAGE, value: STAGE, disabled: ro },
+			...(canDup ? [{ label: DUP, value: DUP, disabled: ro }, { label: COPY, value: COPY, keys: "Ctrl+C" }] : []),
 			...alignGroup,
-			...(hasOffset ? [{ label: RESET_POS, value: RESET_POS, keys: "R" }] : []),
+			...(hasOffset ? [{ label: RESET_POS, value: RESET_POS, keys: "R", disabled: ro }] : []),
 		];
 		const codeGroup: RowMenuEntry[] = [
 			...(hasCode ? [{ label: CODE, value: CODE, keys: "G" }, CALL_GRAPH] : []),
@@ -2322,12 +2405,12 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 							},
 						]
 					: []),
-			NEW_QUESTION,
-			NEW_DECISION,
-			NEW_SPEC,
+			{ label: NEW_QUESTION, value: NEW_QUESTION, disabled: ro },
+			{ label: NEW_DECISION, value: NEW_DECISION, disabled: ro },
+			{ label: NEW_SPEC, value: NEW_SPEC, disabled: ro },
 		];
 		const items: RowMenuEntry[] = [
-			{ label: EDIT, value: EDIT, keys: "F2" },
+			{ label: EDIT, value: EDIT, keys: "F2", disabled: ro },
 			"separator",
 			...flowGroup,
 			"separator",
@@ -2337,12 +2420,12 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			"separator",
 			...docGroup,
 			"separator",
-			{ label: DEL, value: DEL, keys: "Del", danger: true },
+			{ label: DEL, value: DEL, keys: "Del", danger: true, disabled: ro },
 		];
 		const picked = await chooseFromMenu(`Actions for ${n.text || n.kind}`, items, { x: e.clientX, y: e.clientY });
 		if (!picked) return refocus();
 		if (handleAlignChoice(picked)) return;
-		if (picked === EDIT) setEditing({ node: n.id });
+		if (picked === EDIT) beginInlineEdit({ node: n.id });
 		else if (picked === ADD_STEP) addNextFrom(n.id, "step");
 		else if (picked === ADD_BRANCH) addBranchFrom(n.id);
 		else if (picked === CONNECT) beginLink(n.id);
@@ -2357,7 +2440,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		else if (picked === TESTS) highlightNodeTestPath(n.id);
 		else if (picked === BUILD) void runBuildStep(n.id);
 		else if (picked === FIX_DRIFT) void runFixDrift();
-		else if (picked === WRITE_TESTS) void runWriteTests();
+		else if (picked === WRITE_TESTS) void runWriteTests(n.id);
 		else if (picked === NEW_QUESTION) void createDocForStep("questions", n);
 		else if (picked === NEW_DECISION) void createDocForStep("decisions", n);
 		else if (picked === NEW_SPEC) void createDocForStep("specs", n);
@@ -2377,19 +2460,20 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const REVERSE = "Reverse direction";
 		const RESET = "Reset wire route";
 		const DEL = "Delete connection";
+		const ro = isReadOnly();
 		const hasCustomRoute = Boolean(line.route && Object.keys(line.route).length > 0);
 		const items: RowMenuEntry[] = [
-			{ label: LABEL, value: LABEL, keys: "F2" },
+			{ label: LABEL, value: LABEL, keys: "F2", disabled: ro },
 			"separator",
-			INSERT,
-			REVERSE,
-			...(hasCustomRoute ? [{ label: RESET, value: RESET, keys: "R" }] : []),
+			{ label: INSERT, value: INSERT, disabled: ro },
+			{ label: REVERSE, value: REVERSE, disabled: ro },
+			...(hasCustomRoute ? [{ label: RESET, value: RESET, keys: "R", disabled: ro }] : []),
 			"separator",
-			{ label: DEL, value: DEL, keys: "Del", danger: true },
+			{ label: DEL, value: DEL, keys: "Del", danger: true, disabled: ro },
 		];
 		const picked = await chooseFromMenu("Actions for connection", items, { x: e.clientX, y: e.clientY });
 		if (!picked) return refocus();
-		if (picked === LABEL) setEditing({ from: line.from, to: line.to });
+		if (picked === LABEL) beginInlineEdit({ from: line.from, to: line.to });
 		else if (picked === INSERT) insertBetween(line.from, line.to);
 		else if (picked === REVERSE) reverseSelectedEdge({ from: line.from, to: line.to });
 		else if (picked === RESET) resetEdgeRoute({ from: line.from, to: line.to });
@@ -2406,11 +2490,12 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const p = plan();
 		const dir = direction();
 		const gOff = safeOffset(p?.groups.find((g) => g.id === groupId)?.offset, dir);
+		const ro = isReadOnly();
 		const movedStage = gOff.x !== 0 || gOff.y !== 0 || Boolean(p?.nodes.some((n) => n.group === groupId && (safeOffset(n.offset, dir).x !== 0 || safeOffset(n.offset, dir).y !== 0)));
 		const items: RowMenuEntry[] = [
-			RENAME,
+			{ label: RENAME, value: RENAME, disabled: ro },
 			COLOR,
-			...(movedStage ? [RESET_STAGE] : []),
+			...(movedStage ? [{ label: RESET_STAGE, value: RESET_STAGE, disabled: ro }] : []),
 			"separator",
 			BUILD_STAGE,
 		];
@@ -2446,20 +2531,23 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const ticketDoc = ticketVal
 			? docs().find((d) => d.group === "tickets" && d.exists && d.ticket?.toLowerCase() === ticketVal.toLowerCase()) ?? null
 			: null;
+		const startWs = workspaceKey();
 		const specFile = specPath(props.path);
 		const hasSpec =
 			specFile !== props.path &&
 			(documents.has(canonical(specFile)) ||
 				docs().some((d) => d.exists && canonical(d.path) === canonical(specFile)) ||
 				(await fileExists(specFile)));
+		if (workspaceKey() !== startWs) return;
 		const docItems: RowMenuEntry[] = [
 			...(ticketDoc ? [OPEN_TICKET] : []),
 			...(hasSpec ? [OPEN_SPEC] : []),
 		];
+		const ro = isReadOnly();
 		const items: RowMenuEntry[] = [
-			ADD_STEP,
-			ADD_DECISION,
-			...(hasCopiedSteps() ? [{ label: PASTE, value: PASTE, keys: "Ctrl+V" }] : []),
+			{ label: ADD_STEP, value: ADD_STEP, disabled: ro },
+			{ label: ADD_DECISION, value: ADD_DECISION, disabled: ro },
+			...(hasCopiedSteps() ? [{ label: PASTE, value: PASTE, keys: "Ctrl+V", disabled: ro }] : []),
 			...alignGroup,
 			"separator",
 			BUILD_PLAN,
@@ -2469,7 +2557,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			...(docItems.length ? (["separator", ...docItems] as RowMenuEntry[]) : []),
 			"separator",
 			FLIP,
-			...(manual ? [AUTO] : []),
+			...(manual ? [{ label: AUTO, value: AUTO, disabled: ro }] : []),
 			{ label: FIT, value: FIT, keys: "0" },
 			"separator",
 			{
@@ -2542,21 +2630,25 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (editing() || far() || panning() || marquee() || wireDrag() || routeDrag() || nodeDrag()?.moved) return null;
 		const l = layout();
 		if (!l || !canvas) return null;
+		const sz = canvasSize();
 		const rect = canvas.getBoundingClientRect();
-		if (rect.width < 160) return null;
+		const width = sz.width > 0 ? sz.width : rect.width;
+		const height = sz.height > 0 ? sz.height : rect.height;
+		if (width < 160) return null;
 		const v = view();
-		const half = Math.min(rect.width / 2 - 8, tight() ? 76 : 150);
+		const isCompact = compact() || tight();
 		const multi = selectedIds();
 		if (multi.size >= 2) {
 			const boxes = l.boxes.filter((x) => x.node && multi.has(x.id));
 			if (boxes.length >= 2) {
+				const half = floatBarHalfWidth("multi", isCompact);
 				const minX = Math.min(...boxes.map((x) => x.x));
 				const maxX = Math.max(...boxes.map((x) => x.x + x.width));
 				const minY = Math.min(...boxes.map((x) => x.y));
 				const maxY = Math.max(...boxes.map((x) => x.y + x.height));
-				const left = Math.max(half, Math.min(rect.width - half, ((minX + maxX) / 2) * v.scale + v.x));
+				const left = clampFloatBarLeft(((minX + maxX) / 2) * v.scale + v.x, width, half);
 				const rawTop = minY * v.scale + v.y - 42;
-				const top = rawTop < 10 ? maxY * v.scale + v.y + 14 : Math.min(rect.height - 46, rawTop);
+				const top = rawTop < 10 ? maxY * v.scale + v.y + 14 : Math.min(height - 46, rawTop);
 				return { kind: "multi" as const, count: boxes.length, left, top };
 			}
 		}
@@ -2564,7 +2656,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (chosenEdge) {
 			const line = l.lines.find((x) => x.from === chosenEdge.from && x.to === chosenEdge.to);
 			if (!line) return null;
-			const left = Math.max(half, Math.min(rect.width - half, line.at.x * v.scale + v.x));
+			const half = floatBarHalfWidth("edge", isCompact);
+			const left = clampFloatBarLeft(line.at.x * v.scale + v.x, width, half);
 			const aboveTop = line.at.y * v.scale + v.y - 46;
 			const belowTop = line.at.y * v.scale + v.y + 20;
 			// Prefer above the wire unless it would sit off-screen or cover the source/target node card.
@@ -2577,17 +2670,18 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 					const by2 = (b.y + b.height) * v.scale + v.y;
 					return left + half > bx1 && left - half < bx2 && topY + 34 > by1 && topY < by2;
 				});
-			const preferBelow = (aboveTop < 10 || coversNode(aboveTop)) && belowTop <= rect.height - 46 && !coversNode(belowTop);
-			const top = Math.max(10, Math.min(rect.height - 46, preferBelow ? belowTop : aboveTop < 10 ? belowTop : aboveTop));
+			const preferBelow = (aboveTop < 10 || coversNode(aboveTop)) && belowTop <= height - 46 && !coversNode(belowTop);
+			const top = Math.max(10, Math.min(height - 46, preferBelow ? belowTop : aboveTop < 10 ? belowTop : aboveTop));
 			return { kind: "edge" as const, edge: line, left, top };
 		}
 		const selId = selected();
 		if (!selId) return null;
 		const b = l.boxes.find((x) => x.id === selId && x.node);
 		if (!b?.node) return null;
-		const left = Math.max(half, Math.min(rect.width - half, (b.x + b.width / 2) * v.scale + v.x));
+		const half = floatBarHalfWidth("node", isCompact);
+		const left = clampFloatBarLeft((b.x + b.width / 2) * v.scale + v.x, width, half);
 		const rawTop = b.y * v.scale + v.y - 42;
-		const top = rawTop < 10 ? (b.y + b.height) * v.scale + v.y + 14 : Math.min(rect.height - 46, rawTop);
+		const top = rawTop < 10 ? (b.y + b.height) * v.scale + v.y + 14 : Math.min(height - 46, rawTop);
 		return { kind: "node" as const, node: b.node, left, top };
 	});
 
@@ -2638,18 +2732,6 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		});
 		apply({ ...p, nodes });
 	};
-	const setNodeRef = (value: string) => {
-		const p = plan();
-		const node = selectedNode();
-		if (!p || !node) return;
-		const trimmed = value.trim();
-		if (node.kind === "step" || node.kind === "call") {
-			if (trimmed) apply(setKind(p, node.id, "call", trimmed), node.id);
-			else apply(setKind(p, node.id, "step"), node.id);
-			return;
-		}
-		setNodeField("ref", trimmed);
-	};
 	const groupName = () => plan()?.groups.find((g) => g.id === selectedNode()?.group)?.name ?? "";
 
 	// Expose reactive plan state, editing actions, and Assistant callbacks to the Palette panel.
@@ -2678,6 +2760,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				},
 				groupName,
 				linking: () => Boolean(linking()),
+				readOnly: isReadOnly,
 				layoutDir: direction,
 				stages: () => {
 					const cur = plan();
@@ -2723,7 +2806,6 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 					changeKind(node.id, kind);
 				},
 				setNodeField,
-				setNodeRef,
 				setNodeGroup: (name, id) => {
 					if (unmounted) return;
 					const p = plan();
@@ -2831,6 +2913,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const hasSpec =
 			specFile !== props.path &&
 			(documents.has(canonical(specFile)) || docs().some((d) => d.exists && canonical(d.path) === canonical(specFile)));
+		const ro = isReadOnly();
 		const hasDrift = driftFor(planUri() ?? "").items.length > 0;
 		return [
 			{
@@ -2850,7 +2933,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			},
 			"separator",
 			{ label: direction() === "DOWN" ? "Switch to Horizontal layout" : "Switch to Vertical layout", run: toggleDirection },
-			...(manual ? [{ label: "Auto-layout (reset manual positions)", run: resetAllLayout }] : []),
+			...(manual ? [{ label: "Auto-layout (reset manual positions)", disabled: ro, why: "Unlock this read-only folder to reset layout positions", run: resetAllLayout }] : []),
 			{ label: keysOpen() ? "Hide keyboard shortcuts" : "Keyboard shortcuts & legend", keys: "?", run: () => setKeysOpen((open) => !open) },
 			"separator",
 			{
@@ -2978,7 +3061,25 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 						onEscape={() => refocus()}
 					/>
 					<span class="spacer" />
-					<Show when={!isTextMode() && hasManualLayout(plan()!, direction())}>
+					<Show when={isReadOnly()}>
+						<button
+							type="button"
+							class="plan-readonly-pill"
+							title={`“${(readOnlyFolderForPath(props.path) ?? folderForPath(props.path))?.name ?? "This folder"}” is marked read-only. Click to unlock.`}
+							aria-label="Read-only folder. Click to unlock."
+							onClick={() => {
+								const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
+								if (!folder) return;
+								void choose(`Unlock “${folder.name}” so files inside it can be edited?`, ["Make Writable"]).then((ans) => {
+									if (ans === "Make Writable") void setFolderReadOnly(folder.path, false);
+								});
+							}}
+						>
+							<Icon name="lock" />
+							<span class="plan-readonly-text">Read-only</span>
+						</button>
+					</Show>
+					<Show when={!isTextMode() && !isReadOnly() && hasManualLayout(plan()!, direction())}>
 						<button
 							type="button"
 							class="plan-reset-pill"
@@ -3044,6 +3145,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 								plan={plan()!}
 								selectedId={selected()}
 								peekedId={peeked()?.id ?? null}
+								readOnly={isReadOnly()}
 								allPaths={allPaths()}
 								activePathIndex={activePathIndex()}
 								onPathNodes={onPath()?.nodes ?? null}
@@ -3138,6 +3240,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 							setPanning(false);
 						}}
 						onDragOver={(e) => {
+							if (isReadOnly()) return;
 							const types = e.dataTransfer?.types;
 							if (!types?.includes(PROCEDURE_DRAG) && !types?.includes(SHAPE_DRAG)) return;
 							e.preventDefault();
@@ -3169,6 +3272,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 							setDropEdgeKey(null);
 							if (!p || (!procName && !shapeKind)) return;
 							e.preventDefault();
+							if (isReadOnly()) {
+								notifyReadOnly();
+								return refocus();
+							}
 							// The plan has no node to add after when the drop is on a suggested one: a step changed nothing and
 							// took the selection away, a branch said that only a step can branch, a call was added on its own.
 							if (hitNodeAt(clientToCanvas(e.clientX, e.clientY))?.suggested) {
@@ -3342,7 +3449,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 															marker-end={`url(#plan-arrow-${on() || onPath()?.ways.has(ek) ? "on" : near() ? "near" : line()!.back ? "back" : "plain"})`}
 														/>
 														{/* Hover '+' button on edge midpoint to insert a step directly between two nodes. */}
-														<Show when={!far() && !line()!.pending && !line()!.removing && !activeDrag()}>
+														<Show when={!far() && !isReadOnly() && !line()!.pending && !line()!.removing && !activeDrag()}>
 															<g
 																class="plan-port"
 																transform={`translate(${line()!.mid.x},${line()!.mid.y})`}
@@ -3401,7 +3508,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 															onDblClick={(e) => {
 																e.stopPropagation();
 																const l = line();
-																if (l) setEditing({ from: l.from, to: l.to });
+																if (l) beginInlineEdit({ from: l.from, to: l.to });
 															}}
 															onContextMenu={(e) => line() && void edgeContextMenu(e, line()!)}
 														>
@@ -3600,7 +3707,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 															if (e.ctrlKey || e.metaKey) openCode(nid);
 															else clickNode(nid, e.shiftKey);
 														}}
-														onDblClick={(e) => (e.stopPropagation(), !n()?.pending && setEditing({ node: nid }))}
+														onDblClick={(e) => (e.stopPropagation(), !n()?.pending && beginInlineEdit({ node: nid }))}
 														onContextMenu={(e) => n() && !n()!.pending && void nodeContextMenu(e, n()!)}
 													>
 														<title>
@@ -3726,7 +3833,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 														</Show>
 
 														{/* Hover '+' Quick-Add & Wire-Drag Ports */}
-														<Show when={!far() && !n()!.pending && n()!.kind !== "end"}>
+														<Show when={!far() && !isReadOnly() && !n()!.pending && n()!.kind !== "end"}>
 															<g
 																class="plan-port"
 																transform={`translate(${primaryPort().x},${primaryPort().y})`}
@@ -3739,7 +3846,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 																<path class="plan-port-plus" d="M-4,0 L4,0 M0,-4 L0,4" />
 															</g>
 														</Show>
-														<Show when={!far() && !n()!.pending && canBranch()}>
+														<Show when={!far() && !isReadOnly() && !n()!.pending && canBranch()}>
 															<g
 																class="plan-port"
 																transform={`translate(${branchPort().x},${branchPort().y})`}
@@ -3801,7 +3908,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 									</Show>
 
 									{/* Draggable orthogonal segment handles for the selected edge, layered above all wires and nodes so shared rails never occlude handles. */}
-									<Show when={!far() && edge()}>
+									<Show when={!far() && !isReadOnly() && edge()}>
 										{(() => {
 											const activeLine = () => {
 												const e = edge();
@@ -3900,23 +4007,13 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 										<Show when={multiBar()}>
 											{(mb) => (
 												<>
-													<button type="button" title="Align selected nodes to left edge" onClick={() => (runAlign("left"), refocus())}>
-														<span>Align L</span>
-													</button>
-													<button type="button" title="Align selected nodes to horizontal center" onClick={() => (runAlign("center"), refocus())}>
-														<span>Center</span>
-													</button>
-													<button type="button" title="Align selected nodes to top edge" onClick={() => (runAlign("top"), refocus())}>
-														<span>Top</span>
-													</button>
-													<Show when={mb().count >= 3}>
-														<button type="button" title="Distribute selected nodes horizontally" onClick={() => (runAlign("distribute-h"), refocus())}>
-															<span>Dist H</span>
-														</button>
-														<button type="button" title="Distribute selected nodes vertically" onClick={() => (runAlign("distribute-v"), refocus())}>
-															<span>Dist V</span>
-														</button>
-													</Show>
+													<For each={MULTI_ALIGN_BUTTONS.filter((btn) => mb().count >= btn.min)} keyed={(btn) => btn.action}>
+														{(btn) => (
+															<button type="button" disabled={isReadOnly()} title={btn().title} aria-label={btn().label} onClick={() => (runAlign(btn().action), refocus())}>
+																<span>{compact() || tight() ? btn().short : btn().full}</span>
+															</button>
+														)}
+													</For>
 													<span class="plan-float-sep" />
 													<button type="button" title="Zoom to Selection (Shift+2)" onClick={() => (zoomToSelection(), refocus())}>
 														<Icon name="zoom-in" />
@@ -3924,7 +4021,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 													<button type="button" title="Copy selected steps (Ctrl+C)" onClick={() => (copySelection(), refocus())}>
 														<Icon name="copy" />
 													</button>
-													<button type="button" class="danger" title={`Delete ${mb().count} selected steps (Del)`} onClick={() => (remove(), refocus())}>
+													<button type="button" class="danger" disabled={isReadOnly()} title={`Delete ${mb().count} selected steps (Del)`} onClick={() => (remove(), refocus())}>
 														<Icon name="trash" />
 													</button>
 												</>
@@ -3939,32 +4036,32 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 												return (
 													<>
 														<Show when={node().kind !== "end"}>
-															<button type="button" title="Add next step (Enter)" onClick={() => { const n = node(); addNextFrom(n.id, "step"), refocus(); }}>
+															<button type="button" disabled={isReadOnly()} title="Add next step (Enter)" onClick={() => { const n = node(); addNextFrom(n.id, "step"), refocus(); }}>
 																<Icon name="add" />
 																<span>Step</span>
 															</button>
 														</Show>
 														<Show when={canBranch()}>
-															<button type="button" title="Add branch (B)" onClick={() => { const n = node(); addBranchFrom(n.id), refocus(); }}>
+															<button type="button" disabled={isReadOnly()} title="Add branch (B)" onClick={() => { const n = node(); addBranchFrom(n.id), refocus(); }}>
 																<Icon name="git-branch" />
 																<span>Branch</span>
 															</button>
-															<button type="button" class={{ on: node().kind === "decision" }} title="Toggle Step / Decision (D)" onClick={() => { const n = node(); toggleDecision(n.id), refocus(); }}>
+															<button type="button" disabled={isReadOnly()} class={{ on: node().kind === "decision" }} title="Toggle Step / Decision (D)" onClick={() => { const n = node(); toggleDecision(n.id), refocus(); }}>
 																<span>{node().kind === "decision" ? "To Step" : "Decision"}</span>
 															</button>
 														</Show>
 														<Show when={node().kind !== "end"}>
-															<button type="button" class={{ on: linking() === node().id }} title="Connect to another node (C)" onClick={() => { const n = node(); linking() ? setLinking(null) : beginLink(n.id), refocus(); }}>
+															<button type="button" disabled={isReadOnly()} class={{ on: linking() === node().id }} title="Connect to another node (C)" onClick={() => { const n = node(); linking() ? setLinking(null) : beginLink(n.id), refocus(); }}>
 																<Icon name="symbol-event" />
 															</button>
 														</Show>
 														<Show when={canDup()}>
-															<button type="button" title="Duplicate step" onClick={() => { const n = node(); duplicateById(n.id), refocus(); }}>
+															<button type="button" disabled={isReadOnly()} title="Duplicate step" onClick={() => { const n = node(); duplicateById(n.id), refocus(); }}>
 																<Icon name="layers" />
 															</button>
 														</Show>
 														<Show when={safeOffset(node().offset, direction()).x !== 0 || safeOffset(node().offset, direction()).y !== 0}>
-															<button type="button" title="Reset node position (R)" onClick={() => { const n = node(); resetNodePos(n.id), refocus(); }}>
+															<button type="button" disabled={isReadOnly()} title="Reset node position (R)" onClick={() => { const n = node(); resetNodePos(n.id), refocus(); }}>
 																<Icon name="discard" />
 																<span>Reset</span>
 															</button>
@@ -3975,7 +4072,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 															</button>
 														</Show>
 														<span class="plan-float-sep" />
-														<button type="button" class="danger" title="Delete step (Del)" onClick={() => (remove(), refocus())}>
+														<button type="button" class="danger" disabled={isReadOnly()} title="Delete step (Del)" onClick={() => (remove(), refocus())}>
 															<Icon name="trash" />
 														</button>
 													</>
@@ -3985,25 +4082,25 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 										<Show when={edgeBar()}>
 											{(ebAcc) => (
 												<>
-													<button type="button" title="Edit connection label (F2)" onClick={() => { const eb = ebAcc(); setEditing({ from: eb.edge.from, to: eb.edge.to }); }}>
+													<button type="button" disabled={isReadOnly()} title="Edit connection label (F2)" onClick={() => { const eb = ebAcc(); beginInlineEdit({ from: eb.edge.from, to: eb.edge.to }); }}>
 														<Icon name="note" />
 														<span>Label</span>
 													</button>
-													<button type="button" title="Insert a step on this wire" onClick={() => { const eb = ebAcc(); insertBetween(eb.edge.from, eb.edge.to); }}>
+													<button type="button" disabled={isReadOnly()} title="Insert a step on this wire" onClick={() => { const eb = ebAcc(); insertBetween(eb.edge.from, eb.edge.to); }}>
 														<Icon name="add" />
 														<span>Insert step</span>
 													</button>
-													<button type="button" title="Reverse connection direction" onClick={() => { const eb = ebAcc(); reverseSelectedEdge({ from: eb.edge.from, to: eb.edge.to }), refocus(); }}>
+													<button type="button" disabled={isReadOnly()} title="Reverse connection direction" onClick={() => { const eb = ebAcc(); reverseSelectedEdge({ from: eb.edge.from, to: eb.edge.to }), refocus(); }}>
 														<Icon name="refresh" />
 													</button>
 													<Show when={ebAcc().edge.route && Object.keys(ebAcc().edge.route!).length > 0}>
-														<button type="button" title="Reset manual wire route (R)" onClick={() => { const eb = ebAcc(); resetEdgeRoute({ from: eb.edge.from, to: eb.edge.to }), refocus(); }}>
+														<button type="button" disabled={isReadOnly()} title="Reset manual wire route (R)" onClick={() => { const eb = ebAcc(); resetEdgeRoute({ from: eb.edge.from, to: eb.edge.to }), refocus(); }}>
 															<Icon name="discard" />
 															<span>Reset</span>
 														</button>
 													</Show>
 													<span class="plan-float-sep" />
-													<button type="button" class="danger" title="Delete connection (Del)" onClick={() => (remove(), refocus())}>
+													<button type="button" class="danger" disabled={isReadOnly()} title="Delete connection (Del)" onClick={() => (remove(), refocus())}>
 														<Icon name="trash" />
 													</button>
 												</>

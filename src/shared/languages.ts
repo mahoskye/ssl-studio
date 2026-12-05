@@ -40,7 +40,7 @@ export const LANGUAGES: readonly LanguageDef[] = [
 	{ id: "bat", name: "Batch", extensions: /\.(bat|cmd)$/i, hint: ".bat, .cmd", aliases: ["dos", "windows", "cmd"] },
 	{ id: "shell", name: "Shell Script", extensions: /\.(sh|bash|zsh)$/i, hint: ".sh, .bash, .zsh", aliases: ["bash", "sh", "posix"] },
 	{ id: "markdown", name: "Markdown", extensions: /\.(md|markdown)$/i, hint: ".md, .markdown", aliases: ["md", "docs"] },
-	{ id: "csv", name: "CSV", extensions: /\.(csv|tsv)$/i, hint: ".csv, .tsv", aliases: ["tsv", "table"] },
+	{ id: "csv", name: "CSV", extensions: /\.(csv|tsv|tab)$/i, hint: ".csv, .tsv, .tab", aliases: ["tsv", "tab", "table"] },
 	{ id: "yaml", name: "YAML", extensions: /\.(ya?ml)$/i, hint: ".yml, .yaml", aliases: ["yml"] },
 	{ id: "toml", name: "TOML", extensions: /\.toml$/i, hint: ".toml" },
 	{ id: "ini", name: "INI", extensions: /\.(ini|cfg|conf|properties|env)$/i, hint: ".ini, .cfg, .conf, .env", aliases: ["properties", "dotenv"] },

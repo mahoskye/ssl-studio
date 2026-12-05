@@ -401,9 +401,10 @@ export function insertionLineFor(root: Node | null, selected: Node | null, lineC
  * break in it broke the region's line in two. That one fact about a comment is all that is read here, the same
  * one a file dropped on code is refused by (`droppedFileNote`); what else a name may hold is not this view's to say.
  */
-export function regionNameRefusal(name: string): string | null {
-	if (name.includes(";")) return "Nothing was wrapped: the name has “;” in it, which ends a comment in SSL.";
-	if (/[\r\n]/.test(name)) return "Nothing was wrapped: the name has a line break in it, and a region's name is one line.";
+export function regionNameRefusal(name: string, action = "wrapped"): string | null {
+	if (!name.trim()) return `Nothing was ${action}: a region's name cannot be blank.`;
+	if (name.includes(";")) return `Nothing was ${action}: the name has “;” in it, which ends a comment in SSL.`;
+	if (/[\r\n]/.test(name)) return `Nothing was ${action}: the name has a line break in it, and a region's name is one line.`;
 	return null;
 }
 
@@ -1428,4 +1429,182 @@ export function summarizeEntryNodes(lines: string[], nodes: Node[]): EntrySummar
 		kind,
 		directivesOnly: kind === "includes",
 	};
+}
+
+/**
+ * Resolves the active cursor line to the deepest block currently shown in `visibleList` (B3).
+ * When the cursor sits inside a closed procedure frame, a collapsed region, or a procedure's
+ * attached docBlock/annotation, selection resolves to the visible enclosing card rather than
+ * returning a hidden child key.
+ */
+export function resolveVisibleSelectionKey(
+	root: Node,
+	line: number,
+	visibleList: readonly Node[],
+	ownerProcedureKey?: (node: Node) => string | null,
+): string | null {
+	const path = pathTo(root, line);
+	if (!path.length) return null;
+	const visibleKeys = new Set(visibleList.map((n) => n.key));
+	// A visible comment card owns every line within it.
+	const commentIdx = path.findIndex((n) => n.kind === "comment");
+	if (commentIdx >= 0) {
+		const comment = path[commentIdx]!;
+		if (visibleKeys.has(comment.key)) return comment.key;
+		const ownerKey = ownerProcedureKey?.(comment);
+		if (ownerKey && visibleKeys.has(ownerKey)) return ownerKey;
+	}
+	for (let i = path.length - 1; i >= 0; i--) {
+		const node = path[i]!;
+		if (visibleKeys.has(node.key)) return node.key;
+		const ownerKey = ownerProcedureKey?.(node);
+		if (ownerKey && visibleKeys.has(ownerKey)) return ownerKey;
+	}
+	return null;
+}
+
+/** Describes a top-level EntryCard slot for visibility and keyboard action resolution (N2). */
+export type EntryCardDescriptor = {
+	key: string;
+	kind: "main" | "includes" | "comments";
+	anchorKey: string;
+	open: boolean;
+	defaultOpen: boolean;
+	span: Span;
+};
+
+/**
+ * Collects every block currently rendered in the Blocks Workbench, top to bottom (N2).
+ * Skips children of folded regions, closed procedure frames, closed ClassCard declarations,
+ * closed EntryCard main bodies, Includes bars, and extra merged FileBannerCard comments so
+ * keyboard navigation never steps onto unmounted nodes.
+ */
+export function collectVisibleBlocks(
+	root: Node,
+	opts: {
+		isCollapsed: (n: Node) => boolean;
+		isProcedureOpen: (n: Node) => boolean;
+		isClassOpen: (n: Node) => boolean;
+		matchesProcedure: (n: Node) => boolean;
+		matchesRegion: (n: Node) => boolean;
+		belongsToProcedureCard: (n: Node) => boolean;
+		entryForNode?: (n: Node) => EntryCardDescriptor | undefined;
+		isMergedBannerExtra?: (n: Node) => boolean;
+		hideEntries?: boolean;
+	},
+): Node[] {
+	const out: Node[] = [];
+	const walk = (n: Node, atRoot: boolean) => {
+		for (const child of n.children) {
+			if (child.kind === "blank" || opts.belongsToProcedureCard(child)) continue;
+			if (atRoot && opts.isMergedBannerExtra?.(child)) continue;
+			// Region closing lines (`/* endregion;`) render `{null}` and procedure closing lines (`:ENDPROC;`)
+			// render a drop-only spacer without a textarea; never emit them as keyboard stops (M1).
+			if (child.kind === "text" && child.closer && (n.kind === "region" || n.kind === "procedure" || n.kind === "file")) continue;
+			if (child.kind === "procedure") {
+				if (!opts.matchesProcedure(child)) continue;
+				out.push(child);
+				if (opts.isProcedureOpen(child)) walk(child, false);
+				continue;
+			}
+			if (child.kind === "region") {
+				if (!opts.matchesRegion(child)) continue;
+				out.push(child);
+				if (!opts.isCollapsed(child)) walk(child, false);
+				continue;
+			}
+			if (child.kind === "block" && child.classHead) {
+				out.push(child);
+				if (opts.isClassOpen(child)) walk(child, false);
+				continue;
+			}
+			if (atRoot) {
+				const entry = opts.entryForNode?.(child);
+				if (entry) {
+					if (opts.hideEntries) continue;
+					if (entry.kind === "includes" || (entry.kind === "main" && !entry.open)) {
+						if (child.key === entry.anchorKey) out.push(child);
+						continue;
+					}
+				}
+			}
+			out.push(child);
+			// CodeNode renders nested control-flow blocks (:IF/:WHILE/:FOR/:TRY) expanded unconditionally (M2).
+			if (child.kind !== "comment") walk(child, false);
+		}
+	};
+	walk(root, true);
+	return out;
+}
+
+export type BlockKeyAction =
+	| { type: "toggle-proc" }
+	| { type: "toggle-class" }
+	| { type: "toggle-entry" }
+	| { type: "open-text" }
+	| { type: "toggle-fold" }
+	| { type: "edit-node" }
+	| { type: "edit-cond" }
+	| { type: "delete" }
+	| { type: "none" };
+
+/**
+ * Resolves the keyboard action for a selected visible node in Blocks View (N2, Q4).
+ * Never returns `edit-node` or `edit-cond` when the node's inline editor is unmounted
+ * (closed ProcedureCard, closed ClassCard declaration, closed EntryCard body, or Includes bar).
+ */
+export function resolveBlockKeyAction(
+	node: Node,
+	key: string,
+	ctx: {
+		isProcOpen: boolean;
+		isClassOpen: boolean;
+		entry?: EntryCardDescriptor;
+		isCollapsed: boolean;
+		editable: boolean;
+		hasHeaderCond: boolean;
+	},
+): BlockKeyAction {
+	if (node.kind === "procedure") {
+		if (key === "ArrowLeft") return ctx.isProcOpen ? { type: "toggle-proc" } : { type: "none" };
+		if (key === "ArrowRight") return !ctx.isProcOpen ? { type: "toggle-proc" } : { type: "none" };
+		if (key === "Enter" || key === " " || key === "F2") return { type: "toggle-proc" };
+		if (key === "Delete") return { type: "delete" };
+		return { type: "none" };
+	}
+	if (node.kind === "block" && node.classHead) {
+		if (key === "ArrowLeft") return ctx.isClassOpen ? { type: "toggle-class" } : { type: "none" };
+		if (key === "ArrowRight") return !ctx.isClassOpen ? { type: "toggle-class" } : { type: "none" };
+		if (key === " ") return { type: "toggle-class" };
+		if (key === "Enter" || key === "F2") {
+			if (!ctx.isClassOpen) return { type: "toggle-class" };
+			return ctx.hasHeaderCond ? { type: "edit-cond" } : { type: "toggle-class" };
+		}
+		if (key === "Delete") return { type: "delete" };
+		return { type: "none" };
+	}
+	if (ctx.entry) {
+		if (ctx.entry.kind === "includes") {
+			if (key === "Enter" || key === "F2") return { type: "open-text" };
+			if (key === "Delete") return { type: "delete" };
+			return { type: "none" };
+		}
+		if (ctx.entry.kind === "main" && !ctx.entry.open) {
+			if (key === "ArrowRight" || key === "Enter" || key === " " || key === "F2") return { type: "toggle-entry" };
+			if (key === "Delete") return { type: "delete" };
+			return { type: "none" };
+		}
+	}
+	// Regions and FileBannerCard (line-1 comment) are the only fold-controlled cards using `collapsed()` (M2).
+	if (node.kind === "region" || (node.kind === "comment" && node.start === 1)) {
+		if (key === "ArrowLeft") return !ctx.isCollapsed ? { type: "toggle-fold" } : { type: "none" };
+		if (key === "ArrowRight") return ctx.isCollapsed ? { type: "toggle-fold" } : { type: "none" };
+		if (key === "Enter" || key === "F2" || key === " ") return { type: "toggle-fold" };
+		if (key === "Delete") return { type: "delete" };
+		return { type: "none" };
+	}
+	// Mounted CodeNode rows (:IF/:WHILE/:FOR/:TRY, statements, raw, standalone comments): never toggle an invisible fold.
+	if (key === "Enter" || key === "F2") return ctx.editable ? { type: "edit-node" } : ctx.hasHeaderCond ? { type: "edit-cond" } : { type: "none" };
+	if (key === "Delete") return { type: "delete" };
+	return { type: "none" };
 }

@@ -16,7 +16,7 @@ import { backend } from "../backend";
 import { choose, quickPick } from "../dialogs";
 import { activePath, canonical, displayName, documents, fileChangedOnDisk, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, notify, openFile, openToSide, relativeInWorkspace, save, saveAll, setState, state, workspaceKey } from "../state";
 import { baseName, isInside, relativeTo } from "../../shared/paths";
-import { parseCsv } from "../../shared/csv";
+import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { createMultiRootFileFilter, folderPattern } from "../../shared/fileGlob";
 import { frontMatter, HEADING, many, one, plainMarkdown } from "../../shared/frontMatter";
 import { overlapsProtectedSpan, planLineBreadcrumb, protectedMarkdownSpans, type TextSpan } from "../../shared/menuBar";
@@ -528,9 +528,9 @@ async function currentTextFor(path: string): Promise<string> {
 	return backend.read(path).then((r) => (r.binary ? "" : r.text), () => "");
 }
 
-/** Computes a `Row Key · Column` breadcrumb for a matched line/column inside a CSV/TSV file. */
-function csvBreadcrumbForLine(text: string, lineNumber: number, matchCol: number): string {
-	const table = parseCsv(text);
+/** Computes a `Row Key · Column` breadcrumb for a matched line/column inside a CSV/TSV/TAB file. */
+function csvBreadcrumbForLine(text: string, lineNumber: number, matchCol: number, path?: string): string {
+	const table = parseCsv(text, path ? { prefer: csvDelimiterForPath(path) } : undefined);
 	if (!table.header.length) return "";
 	// Compute 0-based char offset of each 1-based line start.
 	const lineStarts: number[] = [0];
@@ -1298,11 +1298,11 @@ export function Search() {
 					}
 					continue;
 				}
-				if (/\.(csv|tsv)$/i.test(path)) {
+				if (/\.(csv|tsv|tab)$/i.test(path)) {
 					const text = await currentTextFor(path);
 					if (!text || mine !== placesSeq || (state.workspace?.root ?? "") !== startRoot) continue;
 					for (const line of lines) {
-						const crumb = csvBreadcrumbForLine(text, line.line, line.matches[0]?.column ?? 1);
+						const crumb = csvBreadcrumbForLine(text, line.line, line.matches[0]?.column ?? 1, path);
 						if (crumb) out.set(`${path}:${line.line}`, crumb);
 					}
 					continue;

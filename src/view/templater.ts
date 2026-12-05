@@ -132,7 +132,7 @@ function activeSelectionText(): string {
 }
 
 /** Returns the open document only if the workspace, active tab, and Monaco model still match the captured snapshot. */
-function activeDocIfCurrent(startRoot: string | undefined, canonPath: string) {
+export function activeDocIfCurrent(startRoot: string | undefined, canonPath: string) {
 	if (state.workspace?.root !== startRoot || activePath() !== canonPath) return null;
 	const docObj = documents.get(canonPath);
 	return docObj && !docObj.model.isDisposed() ? docObj : null;

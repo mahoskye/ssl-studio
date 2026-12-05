@@ -41,7 +41,7 @@ import "../plan/planExtra.css";
 import { NodeTests, PlanTests } from "../plan/PlanTests";
 import { assistOf, planAgentHandoffOptions } from "../plan/run";
 import { docs, isMarkdown } from "../project";
-import { activeDoc, activePath, applyText, holdsPendingEdit, isPathReadOnly, markdownMode, notify, openFile, planMode, setMarkdownMode, state } from "../state";
+import { activeDoc, activePath, applyText, holdsPendingEdit, isPathReadOnly, markdownMode, notify, openFile, planMode, setMarkdownMode, state, workspaceKey } from "../state";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, loadMarkdownTemplates, manageTemplates, newNoteFromTemplate } from "../templater";
 import { IconButton, Row, RowGroup, Rows, setFolds } from "./Rows";
 import { SectionSplitter } from "./SectionSplitter";
@@ -194,11 +194,12 @@ async function ensureEditableMd() {
 		return null;
 	}
 	const startRoot = state.workspace?.root;
+	const startWs = workspaceKey();
 	if (!activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent) {
 		if (markdownMode(path) === "read") {
 			setMarkdownMode(path, state.settings.livePreview === false ? "source" : "live");
 			await new Promise((r) => setTimeout(r, 40));
-			if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || activePath() !== path) return null;
+			if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || workspaceKey() !== startWs || activePath() !== path) return null;
 		}
 	}
 	const live = activeLiveEditor();
@@ -249,13 +250,14 @@ export async function insertSnippet(file: DocFile, readSnippet: (f: DocFile) => 
 	if (!startDoc || startDoc.binary) return notify("Open an editable text file to insert a snippet into. Its row's title says where it is kept.");
 	if (isPathReadOnly(startDoc.path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
 	const startRoot = state.workspace?.root;
+	const startWs = workspaceKey();
 	const path = activePath();
 	let live = activeLiveEditor();
 	if (!live && path && isMarkdown(path) && !activeEditor()?.getDomNode()?.offsetParent) {
 		if (markdownMode(path) === "read") {
 			setMarkdownMode(path, state.settings.livePreview === false ? "source" : "live");
 			await new Promise((r) => setTimeout(r, 40));
-			if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || activePath() !== path) return;
+			if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || workspaceKey() !== startWs || activePath() !== path) return;
 			live = activeLiveEditor();
 		}
 	}
@@ -266,7 +268,7 @@ export async function insertSnippet(file: DocFile, readSnippet: (f: DocFile) => 
 	} catch (e: any) {
 		return notify(`The snippet could not be read: ${e?.message ?? e}`, "error");
 	}
-	if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || activePath() !== path) return;
+	if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || workspaceKey() !== startWs || activePath() !== path) return;
 	const curDoc = activeDoc();
 	if (!curDoc || curDoc.binary) return;
 	if (isPathReadOnly(curDoc.path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
@@ -501,12 +503,13 @@ export function Palette() {
 				keywords: [key, t.title ?? "", t.status ?? ""].filter(Boolean).join(" "),
 			});
 		}
+		const startWs = workspaceKey();
 		const picked = await quickPick<string>({
 			title: "Highlight Call Graph scripts for ticket",
 			placeholder: "Filter tickets by key, title, or status…",
 			items,
 		});
-		if (!picked) return;
+		if (!picked || workspaceKey() !== startWs) return;
 		setGraphTicketHighlight(picked === CLEAR ? null : picked);
 	};
 	const fixPlanDriftWithAgent = async (planPath: string, curPlan: Plan, planUri?: string, focusItems?: readonly ReturnType<typeof driftFor>["items"][number][], focusScripts?: readonly string[]) => {
@@ -606,6 +609,7 @@ export function Palette() {
 		resetKey?: string;
 		placeholder?: string;
 		list?: string;
+		readOnly?: boolean;
 		onKeyDown?: (e: KeyboardEvent) => void;
 		/** `key` is the `resetKey` the text was typed under, which may no longer be the one shown. */
 		onCommit: (value: string, key: string) => void;
@@ -621,6 +625,8 @@ export function Palette() {
 				value={field.draft()}
 				placeholder={props.placeholder}
 				list={props.list}
+				readonly={Boolean(props.readOnly)}
+				disabled={Boolean(props.readOnly)}
 				onFocus={() => {
 					reverted = false;
 				}}
@@ -662,6 +668,7 @@ export function Palette() {
 		resetKey?: string;
 		rows?: number;
 		placeholder?: string;
+		readOnly?: boolean;
 		onCommit: (value: string, key: string) => void;
 	}) => {
 		const field = pendingField(props, { hold: holdsPendingEdit });
@@ -676,6 +683,8 @@ export function Palette() {
 				rows={props.rows}
 				value={field.draft()}
 				placeholder={props.placeholder}
+				readonly={Boolean(props.readOnly)}
+				disabled={Boolean(props.readOnly)}
 				onFocus={() => {
 					reverted = false;
 				}}
@@ -1274,10 +1283,11 @@ export function Palette() {
 																type="button"
 																class={["plan-dock-btn", { active: Boolean(shape.active?.(plan)) }]}
 																tabindex={visible() ? 0 : -1}
-																draggable={shape.dragKind ? "true" : "false"}
+																disabled={plan.readOnly()}
+																draggable={!plan.readOnly() && shape.dragKind ? "true" : "false"}
 																onDragStart={(e) => startShapeDrag(e, shape)}
 																onClick={() => shape.run(plan)}
-																title={`${shape.label}: ${shape.about}`}
+																title={plan.readOnly() ? "Unlock this read-only folder to edit the flowchart" : `${shape.label}: ${shape.about}`}
 																aria-label={shape.label}
 															>
 																<Icon name={shape.icon} />
@@ -1333,14 +1343,15 @@ export function Palette() {
 																						wide: shape.id === "plan-connect",
 																					},
 																				]}
-																				draggable={shape.dragKind ? "true" : "false"}
+																				disabled={plan.readOnly()}
+																				draggable={!plan.readOnly() && shape.dragKind ? "true" : "false"}
 																				onDragStart={(e) => startShapeDrag(e, shape)}
 																				onClick={() => shape.run(plan)}
 																				onMouseEnter={() => setPlanNote(shape.about)}
 																				onMouseLeave={() => setPlanNote("")}
 																				onFocus={() => setPlanNote(shape.about)}
 																				onBlur={() => setPlanNote("")}
-																				title={shape.about}
+																				title={plan.readOnly() ? "Unlock this read-only folder to edit the flowchart" : shape.about}
 																			>
 																				<Icon name={shape.icon} class="plan-shape-icon" />
 																				<span class="plan-shape-name">{shape.label}</span>
@@ -1372,6 +1383,7 @@ export function Palette() {
 																						<DraftInput
 																							resetKey={plan.path}
 																							value={curPlan().title ?? ""}
+																							readOnly={plan.readOnly()}
 																							onKeyDown={commitOnEnter}
 																							onCommit={(val) => plan.setPlanField("title", val)}
 																						/>
@@ -1382,6 +1394,7 @@ export function Palette() {
 																							resetKey={plan.path}
 																							rows={2}
 																							value={goalText()}
+																							readOnly={plan.readOnly()}
 																							placeholder="What this process should achieve"
 																							onCommit={(val) => plan.setPlanField("goal", val)}
 																						/>
@@ -1395,6 +1408,7 @@ export function Palette() {
 																							<DraftInput
 																								resetKey={plan.path}
 																								value={typeof curPlan().ticket === "string" ? (curPlan().ticket as string) : ""}
+																								readOnly={plan.readOnly()}
 																								placeholder="LIMS-123"
 																								onKeyDown={commitOnEnter}
 																								onCommit={(val) => plan.setPlanField("ticket", val)}
@@ -1440,7 +1454,7 @@ export function Palette() {
 																				<button
 																					type="button"
 																					class="plan-sched-btn"
-																					title="Implement this plan with Agent or run the spec build"
+																					title="Implement this plan with Agent or run the plan doc build"
 																					onClick={() => plan.triggerScheduledBuild({ kind: "plan", label: curPlan().title || "this plan" })}
 																				>
 																					<Icon name="tools" />
@@ -1473,6 +1487,7 @@ export function Palette() {
 																				allPaths={plan.allPaths()}
 																				activePathIndex={plan.activePathIndex()}
 																				open={planTestsOpen()}
+																				readOnly={plan.readOnly()}
 																				onToggle={() => setPlanTestsOpen((o) => !o)}
 																				onHighlightPath={(idx) => plan.setActivePathIndex(idx)}
 																				onStepPath={(by) => plan.stepActivePath(by)}
@@ -1490,6 +1505,7 @@ export function Palette() {
 																				plan={curPlan()}
 																				builtUnits={plan.builtUnits()}
 																				open={planImplOpen()}
+																				readOnly={plan.readOnly()}
 																				onToggle={() => setPlanImplOpen((o) => !o)}
 																				onOpenUnit={(unit) => plan.openCodeUnit(unit)}
 																				onOpenScript={(script, line) => plan.openScript(script, line)}
@@ -1547,15 +1563,23 @@ export function Palette() {
 																};
 																const visibleLinkableDocs = createMemo(() => filteredLinkableDocs().slice(0, 40));
 																const linkDoc = (d: DocFile) => {
+																	if (isPathReadOnly(plan.path)) {
+																		notify("This folder is read-only. Unlock the folder to link documents to this plan.", "error");
+																		return;
+																	}
 																	const cur = p();
 																	if (!cur) return;
-																	applyText(plan.path, printPlan(addNodeDoc(cur, node().id, docRelPath(d))));
+																	if (!applyText(plan.path, printPlan(addNodeDoc(cur, node().id, docRelPath(d))))) return;
 																	setDocPickerOpen(false);
 																	setDocPickerQuery("");
 																	setDocPickerIdx(0);
 																};
 																let addDocBtn: HTMLButtonElement | undefined;
 																const unlinkDoc = (ref: string) => {
+																	if (isPathReadOnly(plan.path)) {
+																		notify("This folder is read-only. Unlock the folder to unlink documents from this plan.", "error");
+																		return;
+																	}
 																	const cur = p();
 																	if (!cur) return;
 																	applyText(plan.path, printPlan(removeNodeDoc(cur, node().id, ref)));
@@ -1645,6 +1669,7 @@ export function Palette() {
 																								type="button"
 																								class={{ on: displayKind() === k }}
 																								aria-pressed={displayKind() === k ? "true" : "false"}
+																								disabled={plan.readOnly()}
 																								onClick={() => plan.setNodeKind(k)}
 																							>
 																								{k === "step" ? "Step" : "Decision"}
@@ -1659,6 +1684,7 @@ export function Palette() {
 																					<DraftInput
 																						resetKey={node().id}
 																						value={node().text}
+																						readOnly={plan.readOnly()}
 																						placeholder="Describe this step"
 																						onKeyDown={commitOnEnter}
 																						onCommit={(val, id) => plan.setNodeText(val, id)}
@@ -1669,6 +1695,7 @@ export function Palette() {
 																					<DraftInput
 																						resetKey={node().id}
 																						value={plan.groupName()}
+																						readOnly={plan.readOnly()}
 																						list="plan-palette-groups"
 																						placeholder="None (unassigned)"
 																						onKeyDown={commitOnEnter}
@@ -1684,6 +1711,7 @@ export function Palette() {
 																						resetKey={node().id}
 																						rows={2}
 																						value={node().notes ?? ""}
+																						readOnly={plan.readOnly()}
 																						placeholder="Business rules, exceptions, or context"
 																						onCommit={(val, id) => plan.setNodeField("notes", val, id)}
 																					/>
@@ -1695,9 +1723,11 @@ export function Palette() {
 																							ref={addDocBtn}
 																							type="button"
 																							class="plan-node-doc-add"
+																							disabled={plan.readOnly()}
 																							aria-expanded={docPickerOpen() ? "true" : "false"}
-																							title="Link a decision, question, reference, snippet, spec, schema, registry, or ticket to this step"
+																							title={plan.readOnly() ? "Unlock this read-only folder to link documents" : "Link a decision, question, reference, snippet, spec, schema, registry, or ticket to this step"}
 																							onClick={() => {
+																								if (plan.readOnly()) return;
 																								setDocPickerOpen((o) => !o);
 																								setDocPickerQuery("");
 																								setDocPickerIdx(0);
@@ -1722,15 +1752,17 @@ export function Palette() {
 																											</Show>
 																											<span class="plan-node-doc-label">{item.label}</span>
 																										</button>
-																										<button
-																											type="button"
-																											class="plan-node-doc-remove"
-																											title={`Remove link to ${item.label}`}
-																											aria-label={`Remove ${item.label}`}
-																											onClick={() => unlinkDoc(item.ref)}
-																										>
-																											<Icon name="close" />
-																										</button>
+																										<Show when={!plan.readOnly()}>
+																											<button
+																												type="button"
+																												class="plan-node-doc-remove"
+																												title={`Remove link to ${item.label}`}
+																												aria-label={`Remove ${item.label}`}
+																												onClick={() => unlinkDoc(item.ref)}
+																											>
+																												<Icon name="close" />
+																											</button>
+																										</Show>
 																									</span>
 																								)}
 																							</For>
@@ -1812,6 +1844,7 @@ export function Palette() {
 																							allPaths={plan.allPaths()}
 																							activePathIndex={plan.activePathIndex()}
 																							open={nodeTestsOpen()}
+																							readOnly={plan.readOnly()}
 																							onToggle={() => setNodeTestsOpen((o) => !o)}
 																							onHighlightPath={(idx) => plan.setActivePathIndex(idx)}
 																							onJumpToNode={(id) => plan.jumpToNode(id)}

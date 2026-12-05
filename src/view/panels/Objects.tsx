@@ -16,7 +16,7 @@ import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMo
 import { cycleRegionColor, isRegion, regionColor, symbolPath } from "../editor/regions";
 import { isPlanPath, PROCEDURE_DRAG } from "../plan/model";
 import { docs, docsLoading, isMarkdown, isTable } from "../project";
-import { parseCsv } from "../../shared/csv";
+import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { frontMatter } from "../../shared/frontMatter";
 import {
 	canDropSection as canDropMdSection,
@@ -43,6 +43,7 @@ import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox
 import {
 	activeMarkdownTab,
 	chooseMarkdownPanelTab,
+	computeMinimalTextChange,
 	defaultMarkdownPanelTab,
 	hasSavedMarkdownTab,
 	markdownLinksSummary,
@@ -185,7 +186,7 @@ export function useSymbols() {
 			if (isTable(path) || doc.model.getLanguageId() === "csv") {
 				const readCsv = () => {
 					const val = doc.model.getValue();
-					setCsvColumns(csvColumnOutline(val));
+					setCsvColumns(csvColumnOutline(val, path ?? undefined));
 					setSymbols(outline("csv", val).map((item) => asSymbol(item, doc.model)));
 					setSymbolsReadyPath(canonPath);
 					setReading("read");
@@ -490,28 +491,20 @@ const sortSections = (list: MarkdownSection[], mode: OutlineSort): MarkdownSecti
 	);
 };
 
-/** Applies a minimal-range single undoable edit to the active Monaco model (ADR 0002). */
+/** Applies a minimal-range single undoable edit to the active Monaco model (ADR 0002, surrogate-safe CTR-01). */
 export function applyMinimalModelEdit(model: monaco.editor.ITextModel, nextText: string): boolean {
 	if (model.uri.scheme === "file" && isPathReadOnly(canonical(model.uri.fsPath))) {
 		notify("Cannot edit a file inside a read-only workspace folder.", "error");
 		return false;
 	}
 	const prev = model.getValue();
-	if (prev === nextText) return false;
-	let start = 0;
-	const minLen = Math.min(prev.length, nextText.length);
-	while (start < minLen && prev.charCodeAt(start) === nextText.charCodeAt(start)) start++;
-	let oldEnd = prev.length;
-	let newEnd = nextText.length;
-	while (oldEnd > start && newEnd > start && prev.charCodeAt(oldEnd - 1) === nextText.charCodeAt(newEnd - 1)) {
-		oldEnd--;
-		newEnd--;
-	}
-	const fromPos = model.getPositionAt(start);
-	const toPos = model.getPositionAt(oldEnd);
+	const diff = computeMinimalTextChange(prev, nextText);
+	if (!diff) return false;
+	const fromPos = model.getPositionAt(diff.start);
+	const toPos = model.getPositionAt(diff.endPrev);
 	const range = new monaco.Range(fromPos.lineNumber, fromPos.column, toPos.lineNumber, toPos.column);
 	model.pushStackElement();
-	model.pushEditOperations([], [{ range, text: nextText.slice(start, newEnd) }], () => null);
+	model.pushEditOperations([], [{ range, text: diff.insert }], () => null);
 	model.pushStackElement();
 	return true;
 }
@@ -968,11 +961,11 @@ function CsvOutline(props: { filter?: string; compact?: boolean; label?: string 
 		const path = activePath();
 		const doc = activeDoc();
 		if (!path || !doc) return;
-		// Fallback for raw CSV text view: reveal the column's header cell on line 1.
-		const table = parseCsv(doc.model.getValue());
+		// Fallback for raw CSV text view: reveal the column's exact header cell position.
+		const table = parseCsv(doc.model.getValue(), { prefer: csvDelimiterForPath(path) });
 		const cell = table.header[col.index];
-		const column = cell ? cell.start + 1 : 1;
-		void openFile(path, { reveal: { line: 1, column } });
+		const pos = cell ? doc.model.getPositionAt(cell.start) : { lineNumber: 1, column: 1 };
+		void openFile(path, { reveal: { line: pos.lineNumber, column: pos.column } });
 	};
 
 	const empty = () =>
