@@ -803,11 +803,13 @@ export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[
 	const byKey = new Map<string, ReferenceEntry>();
 	const lspOpBySymbol = new Map<string, LspReferenceCompletion>();
 	const lspLitByLabel = new Map<string, LspReferenceCompletion>();
+	let listedCount = 0;
 	let hasLiveGlobals = false;
 
 	// Index live LSP completion entries into their categorized sections.
 	for (const item of lspItems) {
 		if (!LISTED_LSP_COMPLETION_KINDS.has(item.kind)) continue;
+		listedCount++;
 		const lower = item.label.toLowerCase();
 
 		if (item.kind === 3 || item.kind === 2) {
@@ -903,13 +905,17 @@ export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[
 				doc: hasCustomLspDoc ? item.doc : (spec?.doc ?? item.doc),
 				insertText: label,
 				hoverProbe: spec?.endpointContext
-					? { text: `/* Endpoint: reference */\n${label}`, line: 1, character: 1, endpoint: true }
+					? { text: `/* Endpoint: reference;\n${label}`, line: 1, character: 1, endpoint: true }
 					: { text: label, line: 0, character: 1 },
 				docUrl: referenceUrl(spec?.path ?? "guides/predefined-globals/"),
 				order: spec?.order ?? 10_000,
 			});
 		}
 	}
+
+	// Strict ADR 0003 gating (Q1): if starlims-lsp sent zero recognized built-in completions,
+	// return an empty catalog so the panel's empty-server warning and retry control surface.
+	if (listedCount === 0) return [];
 
 	// starlims-lsp omits Request and Response from non-endpoint global completions even though
 	// the platform provides all four objects (Request, Response, Session, PublicConsts) in every
@@ -929,7 +935,7 @@ export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[
 				detail: spec.detail,
 				doc: spec.doc,
 				insertText: spec.name,
-				hoverProbe: { text: `/* Endpoint: reference */\n${spec.name}`, line: 1, character: 1, endpoint: true },
+				hoverProbe: { text: `/* Endpoint: reference;\n${spec.name}`, line: 1, character: 1, endpoint: true },
 				docUrl: referenceUrl(spec.path),
 				order: PREDEFINED_GLOBAL_LOOKUP.get(spec.name.toLowerCase())!.order,
 			});
@@ -1023,7 +1029,7 @@ export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[
 			insertText: sf.insertText,
 			hoverProbe: sf.hoverText
 				? sf.endpointContext
-					? { text: `/* Endpoint: reference */\n${sf.hoverText}`, line: 1, character: 1, endpoint: true }
+					? { text: `/* Endpoint: reference;\n${sf.hoverText}`, line: 1, character: 1, endpoint: true }
 					: { text: sf.hoverText, line: 0, character: 1 }
 				: undefined,
 			docUrl: referenceUrl(`reference/special-forms/${sf.slug}/`),
@@ -1229,3 +1235,233 @@ export const CATALOG_ELEMENT_COUNTS = {
 	predefinedGlobals: PREDEFINED_GLOBAL_SPECS.length,
 	guides: REFERENCE_GUIDES.length,
 } as const;
+
+// --- Pure Reference tree fold state & WAI-ARIA keyboard navigation helpers ---
+
+export type ReferenceFoldState = {
+	openSections: ReadonlySet<string>;
+	openCategories: ReadonlySet<string>;
+	/** Explicit user collapses while filtering; cleared whenever query or section filter changes. */
+	collapsedSections: ReadonlySet<string>;
+	collapsedCategories: ReadonlySet<string>;
+};
+
+export function createReferenceFoldState(): ReferenceFoldState {
+	return {
+		openSections: new Set(["functions"]),
+		openCategories: new Set(),
+		collapsedSections: new Set(),
+		collapsedCategories: new Set(),
+	};
+}
+
+export function isReferenceSectionExpanded(folds: ReferenceFoldState, id: string, filtering: boolean): boolean {
+	return filtering ? !folds.collapsedSections.has(id) : folds.openSections.has(id);
+}
+
+export function isReferenceCategoryExpanded(folds: ReferenceFoldState, key: string, hasQuery: boolean): boolean {
+	return hasQuery ? !folds.collapsedCategories.has(key) : folds.openCategories.has(key);
+}
+
+export function toggleReferenceSection(folds: ReferenceFoldState, id: string, filtering: boolean): ReferenceFoldState {
+	if (filtering) {
+		const next = new Set(folds.collapsedSections);
+		if (next.has(id)) next.delete(id);
+		else next.add(id);
+		return { ...folds, collapsedSections: next };
+	}
+	const next = new Set(folds.openSections);
+	if (next.has(id)) next.delete(id);
+	else next.add(id);
+	return { ...folds, openSections: next };
+}
+
+export function toggleReferenceCategory(folds: ReferenceFoldState, key: string, hasQuery: boolean): ReferenceFoldState {
+	if (hasQuery) {
+		const next = new Set(folds.collapsedCategories);
+		if (next.has(key)) next.delete(key);
+		else next.add(key);
+		return { ...folds, collapsedCategories: next };
+	}
+	const next = new Set(folds.openCategories);
+	if (next.has(key)) next.delete(key);
+	else next.add(key);
+	return { ...folds, openCategories: next };
+}
+
+export function collapseAllReferenceFolds(
+	sectionIds: readonly string[],
+	categoryKeys: readonly string[],
+	filtering: boolean,
+	hasQuery: boolean,
+): ReferenceFoldState {
+	return {
+		openSections: new Set(),
+		openCategories: new Set(),
+		collapsedSections: filtering ? new Set(sectionIds) : new Set(),
+		collapsedCategories: hasQuery ? new Set(categoryKeys) : new Set(),
+	};
+}
+
+export function clearReferenceFilterOverrides(folds: ReferenceFoldState): ReferenceFoldState {
+	if (folds.collapsedSections.size === 0 && folds.collapsedCategories.size === 0) return folds;
+	return {
+		...folds,
+		collapsedSections: new Set(),
+		collapsedCategories: new Set(),
+	};
+}
+
+export type ReferenceTreeItem = {
+	key: string;
+	kind: "section" | "category" | "entry" | "guide";
+	level: 1 | 2 | 3;
+	parentKey?: string;
+	expanded?: boolean;
+	sectionId?: string;
+	categoryKey?: string;
+	entry?: ReferenceEntry;
+	guide?: ReferenceGuide;
+};
+
+export function isFlatReferenceSection(sec: ReferenceSectionNode): boolean {
+	return (
+		sec.categories.length === 1 &&
+		sec.categories[0]!.subcategories.length === 0 &&
+		(sec.meta.id === "types" || sec.meta.id === "literals")
+	);
+}
+
+/** Flattens currently visible Reference tree rows in DOM order for roving-tabindex WAI-ARIA tree navigation. */
+export function flattenVisibleReferenceTree(
+	tree: readonly ReferenceSectionNode[],
+	guides: readonly ReferenceGuide[],
+	isSectionExpanded: (id: string) => boolean,
+	isCategoryExpanded: (key: string) => boolean,
+): ReferenceTreeItem[] {
+	const items: ReferenceTreeItem[] = [];
+	for (const sec of tree) {
+		const secKey = `sec:${sec.meta.id}`;
+		const expanded = isSectionExpanded(sec.meta.id);
+		items.push({
+			key: secKey,
+			kind: "section",
+			level: 1,
+			expanded,
+			sectionId: sec.meta.id,
+		});
+		if (!expanded) continue;
+		if (isFlatReferenceSection(sec)) {
+			for (const entry of sec.categories[0]!.entries) {
+				items.push({
+					key: `entry:${entry.key}`,
+					kind: "entry",
+					level: 2,
+					parentKey: secKey,
+					entry,
+				});
+			}
+			continue;
+		}
+		for (const cat of sec.categories) {
+			const catRowKey = `cat:${cat.key}`;
+			const catOpen = isCategoryExpanded(cat.key);
+			items.push({
+				key: catRowKey,
+				kind: "category",
+				level: 2,
+				parentKey: secKey,
+				expanded: catOpen,
+				categoryKey: cat.key,
+			});
+			if (!catOpen) continue;
+			if (cat.subcategories.length > 0) {
+				for (const sub of cat.subcategories) {
+					for (const entry of sub.entries) {
+						items.push({
+							key: `entry:${entry.key}`,
+							kind: "entry",
+							level: 3,
+							parentKey: catRowKey,
+							entry,
+						});
+					}
+				}
+			} else {
+				for (const entry of cat.entries) {
+					items.push({
+						key: `entry:${entry.key}`,
+						kind: "entry",
+						level: 3,
+						parentKey: catRowKey,
+						entry,
+					});
+				}
+			}
+		}
+	}
+	if (guides.length > 0) {
+		const guidesKey = "sec:guides";
+		const expanded = isSectionExpanded("guides");
+		items.push({
+			key: guidesKey,
+			kind: "section",
+			level: 1,
+			expanded,
+			sectionId: "guides",
+		});
+		if (expanded) {
+			for (const guide of guides) {
+				items.push({
+					key: `guide:${guide.id}`,
+					kind: "guide",
+					level: 2,
+					parentKey: guidesKey,
+					guide,
+				});
+			}
+		}
+	}
+	return items;
+}
+
+export type ReferenceTreeStep = { action: "none" | "focus" | "toggle"; index: number };
+
+/** Pure WAI-ARIA tree key stepper for ArrowUp/Down/Left/Right/Home/End. */
+export function stepReferenceTree(items: readonly ReferenceTreeItem[], currentIndex: number, key: string): ReferenceTreeStep {
+	if (!items.length || currentIndex < 0 || currentIndex >= items.length) {
+		return { action: "none", index: currentIndex };
+	}
+	const cur = items[currentIndex]!;
+	if (key === "ArrowDown") {
+		const next = Math.min(items.length - 1, currentIndex + 1);
+		return next === currentIndex ? { action: "none", index: currentIndex } : { action: "focus", index: next };
+	}
+	if (key === "ArrowUp") {
+		const prev = Math.max(0, currentIndex - 1);
+		return prev === currentIndex ? { action: "none", index: currentIndex } : { action: "focus", index: prev };
+	}
+	if (key === "Home") {
+		return currentIndex === 0 ? { action: "none", index: 0 } : { action: "focus", index: 0 };
+	}
+	if (key === "End") {
+		const last = items.length - 1;
+		return currentIndex === last ? { action: "none", index: last } : { action: "focus", index: last };
+	}
+	if (key === "ArrowRight") {
+		if (cur.expanded === false) return { action: "toggle", index: currentIndex };
+		if (cur.expanded === true && currentIndex + 1 < items.length && items[currentIndex + 1]!.level > cur.level) {
+			return { action: "focus", index: currentIndex + 1 };
+		}
+		return { action: "none", index: currentIndex };
+	}
+	if (key === "ArrowLeft") {
+		if (cur.expanded === true) return { action: "toggle", index: currentIndex };
+		if (cur.parentKey) {
+			const parentIdx = items.findIndex((it) => it.key === cur.parentKey);
+			if (parentIdx >= 0) return { action: "focus", index: parentIdx };
+		}
+		return { action: "none", index: currentIndex };
+	}
+	return { action: "none", index: currentIndex };
+}

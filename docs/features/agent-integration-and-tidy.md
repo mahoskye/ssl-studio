@@ -1,0 +1,236 @@
+# Feature: Agent Integration & Tidy
+
+- **Status:** `Active`
+- **Area:** `src/bun/{agent,agentRuntime,agentThreads,tools,frames}.ts`, `src/bun/backend.ts` (`agent*`, `syncAgentConfig`), `src/shared/{agentModels,menuBar,statusBar,workContext}.ts`, `src/view/agent/{Agent.tsx,logic.ts,markdown.ts,store.ts,tidy.ts}`, `src/view/{commands,state,StatusBar,style.css}.*`
+- **Last Verified:** `2026-12-05`
+- **Related Docs:** [AGENT-INTEGRATION.md](../AGENT-INTEGRATION.md), [ARCHITECTURE.md](../ARCHITECTURE.md), [UI-DESIGN.md](../UI-DESIGN.md), [opencode-api.md](../spikes/opencode-api.md), [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0003](../adr/0003-the-language-server-owns-ssl.md), [ADR 0004](../adr/0004-opencode-through-its-service-api.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0013](../adr/0013-the-agent-is-told-the-work-a-question-is-for.md), [ADR 0026](../adr/0026-schema-is-kept-by-kind-and-prompts-are-kept.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0031](../adr/0031-manual-catalog-reconciliation.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0053](../adr/0053-settings-editor-and-agent-customizations.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Settings, Themes & Customizations](settings-themes-and-customizations.md), [Planning Mode & Flowcharts](planning-mode-and-flowcharts.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Local History & Snapshots](local-history-and-snapshots.md), [Source Control & Review](source-control-and-review.md)
+
+---
+
+## 1. Purpose & Scope
+
+**Problem solved:** STARLIMS developers need AI assistance directly inside SSL Studio to explain legacy scripts, audit changes against tickets/specs/decisions, generate test cases, reconcile catalogs, and run the six-step `ssl-tidy-*` cleanup workflow — without letting an autonomous agent execute shell commands, access the web, read secrets/outside-workspace files, silently overwrite code, or incur surprise charges on paid model providers (ADRs 0002, 0004, 0009, 0013, 0052, 0053, 0056). **Agent Integration & Tidy** drives `opencode` through its HTTP/SSE service API behind a pluggable `AgentRuntime` seam, persists per-workspace threads in SQLite, injects curated context deterministically into prompts, and routes every code or note mutation through `ReviewView`.
+
+**In scope:**
+- Backend opencode adapter (`src/bun/agent.ts`), pluggable runtime seam (`src/bun/agentRuntime.ts`), tool discovery & version range (`src/bun/tools.ts`), shared `Content-Length` base protocol framing (`src/bun/frames.ts`), and `backend.ts` `agent*` / `syncAgentConfig` wiring.
+- Per-workspace SQLite conversation persistence (`src/bun/agentThreads.ts`) with corrupt-DB quarantine, `Save Workspace As…` migration, and legacy `localStorage` migration (`src/view/agent/store.ts`).
+- Shared local-vs-paid model classification (`src/shared/agentModels.ts`) and pure Agent panel logic, unified diff applier, and context budgeting (`src/view/agent/logic.ts`).
+- Interactive Agent panel (`src/view/agent/Agent.tsx`), strict reply Markdown rendering & link following (`src/view/agent/markdown.ts`), and the six-step `ssl-tidy-*` checklist and LSP/TextMate verification flow (`src/view/agent/tidy.ts`).
+- Agent commands (`Ctrl+Shift+H`, `Tidy file with the agent`, `Agent: Attach active file to Agent`) and StatusBar Agent indicator (`agentIndicator`).
+
+**Non-goals (explicitly out of scope):**
+- Running live paid model providers in automated tests or unconfirmed interactive sessions (`AGENTS.md`); automated tests use recorded fake HTTP/SSE servers (`test/fake-opencode.ts`).
+- Owning Settings editor UI (`AgentSettingsSection`), Agent Customizations Hub CRUD (`CustomizationsView`), or workspace MCP trust fingerprinting (cross-linked to [Settings, Themes & Customizations](settings-themes-and-customizations.md)).
+- Owning Planning Mode Stage 2–5 automation (`Refine`, `Write plan doc`, `Build`, `Write tests`) or flowchart triggers (cross-linked to [Planning Mode & Flowcharts](planning-mode-and-flowcharts.md)).
+- Owning `ReviewView` diff rendering, `reviewFlow`, or local history SQLite snapshots (cross-linked to [Source Control & Review](source-control-and-review.md) and [Local History & Snapshots](local-history-and-snapshots.md)).
+- Parsing, tokenizing, or formatting SSL in SSL Studio; `starlims-lsp` owns all SSL diagnostics, symbols, references, and formatting (ADR 0003).
+
+---
+
+## 2. Current Behavior
+
+Observable, testable requirements backed by ADRs `0002`, `0004`, `0009`, `0013`, `0026`, `0052`, `0053`, `0056`, [AGENT-INTEGRATION.md](../AGENT-INTEGRATION.md), [ARCHITECTURE.md](../ARCHITECTURE.md), [UI-DESIGN.md](../UI-DESIGN.md), existing tests, and confirmed product decisions (`Q1`–`Q5`, `I1`–`I6`).
+
+| ID | Behavior | Trigger | Expected outcome |
+| --- | --- | --- | --- |
+| `REQ-01` | Opencode lifecycle | Start / Stop / ask | Spawns private `serve --stdio` or attaches URL; validates `>=2.2.5 <2.4.0`; syncs StatusBar. |
+| `REQ-02` | Session sandbox | Create session/turn | Sets explicit model & deny rules; blocks unguarded helpers & tool loops; cancels forms. |
+| `REQ-03` | Model & billing | Pick model / ask | Lists local models first; confirms paid models (`$`); warns pre-start; backend re-verifies. |
+| `REQ-04` | Streaming chat | Send / `Ctrl+Shift+H` | Streams text deltas, splits tool notes, reports tokens/cost/cut-off, supports early Stop. |
+| `REQ-05` | Sessions & breaks | New / switch / stop | Keeps `chatSession`; drops on New/model/stop/guard/timeout (`Q5`); draws `SESSION_BREAK`. |
+| `REQ-06` | Ticket & context | Select ticket/send | Attaches ADR 0013 ticket work + selection w/ incremental 18K budget, hashes & token meter. |
+| `REQ-07` | Context chips | Toggle / attach | Injects Tables, Schema, Registries, STATE, active-repo Git diff (`Q3`), Gov docs & Files/Skills. |
+| `REQ-08` | Prompts & starters | Click starter/menu | Fills composer w/ starters, multi-repo release notes (`Q3`), kept prompts, or `/slash` prompts. |
+| `REQ-09` | Panel handoffs | Plan / Explorer cmd | `openAgentWithDraft` confirms overwrite & `attachFileToAgent` attaches any root w/o auto-send. |
+| `REQ-10` | Safe reply HTML | Render reply/click | Renders Markdown w/ strict DOMPurify allowlist, `.task-box`, wikilinks, tickets & multi-root refs. |
+| `REQ-11` | Review diff/patch | `Review diff…` | Extracts block, patches unified diff (incl. MR aliases), keeps CRLF (`B7`), checks MD/CSV, guards. |
+| `REQ-12` | Capture & export | Reply / `Export…` | Captures replies & exports Q&A; disables Primary-write actions on RO Primary (`Q4`, `B6`). |
+| `REQ-13` | SQLite threads | Open / History btn | Persists per-workspace SQLite threads w/ lazy load, Pin, Delete, Clear, migration (`Q1`) & recovery. |
+| `REQ-14` | Tidy 6-step flow | `This file` / cmd | Runs 6 `ssl-tidy-*` steps on open workspace SSL via automation; writes `design/<rel>.tidy.md`. |
+| `REQ-15` | Tidy callers/ctx | Run step 1 / 2..6 | Step 1 collects multi-root LSP/search callers (`callersSaid`) & script ticket; 2..6 need note. |
+| `REQ-16` | Tidy checks/apply | Step 2..5 reply | Picks full SSL block or `UNCHANGED`; runs LSP/TextMate checks (`null` if silent); undoable Review. |
+| `REQ-17` | Tidy note review | Note / report reply | Reviews note diffs w/ `sameNote` concurrency guard; skips identical notes & respects dirty tabs. |
+| `REQ-18` | Automation lane | Tidy / Plan turns | `channel: "automation"` isolates background turns from chat transcript & logs to Output → Agent. |
+| `REQ-19` | Multi-root & RO | 2+ roots / RO lock | Spans all roots for attach, links, callers & notes; fail-closed RO on Tidy & Primary doc writes. |
+| `REQ-20` | Tool/frame helper | Tool probe / IPC | Resolves `opencode` (Windows `.cmd` shim, env override) & shared `Content-Length` framing. |
+
+**Behavioral details:**
+- For `REQ-01`, by default `Agent` spawns a private `opencode serve --stdio --port 0` child with a fresh random `OPENCODE_PASSWORD`, reads the first JSON stdout line `{"url": ...}` (loopback only), authenticates via HTTP Basic (`opencode:<password>`), checks `GET /api/info` against `OPENCODE_RANGE` (`>=2.2.5 <2.4.0`), and opens `GET /api/event` SSE before reporting `ready`. When User `agentServerUrl` is configured, it connects directly (requiring `https:` and `OPENCODE_SERVER_PASSWORD` for non-loopback hosts). `resume()` syncs running state on page reload or second window, and `configure()` / explicit `stop()` clears a stale `"failed"` state back to `"off"` (`B12`).
+- For `REQ-02`, every new session sets `permissions` denying 16 actions (`shell`, `webfetch`, `websearch`, `external_directory`, `question`, `edit`, `browser`, `experimental_image_generate`, `read`, `glob`, `grep`, `subagent`, `skill`, plus `opencode_{list,read}_mcp_resource` and `opencode_watch_mcp_event` unless at least one trusted, enabled MCP server opts into `allowTools: true`). `guard()` interrupts any turn whose code or tool progress names `UNGUARDED_TOOLS` (`worktree_create`, `session_move`) or exceeds `toolLimit`; `form.created` events are immediately cancelled via `DELETE /api/session/{id}/form/{formID}`.
+- For `REQ-03`, `groupModels()` sorts local models (`LOCAL_PROVIDERS` or User `agentOwnModels`) under `"On this machine"` ahead of per-provider paid groups (`"<provider>: may cost money"`). Choosing a non-local or unlisted model calls `decideModel()` (`Use it` with `danger`, `It runs on my own machine`, or Cancel); declining leaves the active model untouched. On the backend, `verifyModelAllowed()` re-checks both new and kept sessions so unconfirmed paid models can never execute. Before opencode starts, `AgentPanel` checks `isLocalModelRef(state.settings.agentModel, state.settings.agentOwnModels)` to show the paid-model warning immediately (`B8`), and single-step Tidy relies on this prior confirmation + visible warning without prompting on every step click (`Q2`).
+- For `REQ-04` and `REQ-05`, `composerSend()` trims drafts and keeps the draft intact with `NOT_SENT` when busy; `ask()` supports `Turns.stop()` from the instant a prompt is sent (interrupting immediately once a session ID arrives and re-sending on `.started`). `session.tool.called` safely formats missing/undefined `input` without throwing (`B3`). `ask()` appends token/cost notes and `cutNote(looksCut(...))` context-truncation warnings. `dropChatSession()` closes the backend session (`closeSession`) and appends `SESSION_BREAK` whenever prior agent replies exist since the last break. Composer `Clear` confirms via `choose()` and clears the view back to starters while keeping the saved thread intact in SQLite History (`Q4`). Following `Q5`, ordinary transient/provider failures and user-interrupted turns keep `chatSession` (without committing `prepared.slices` hashes so unsent context retries), whereas turns stopped by `UNGUARDED_TOOLS` guard (`reply.blocked`) or `outcome === "timeout"` immediately drop and close `chatSession` so a compromised or hung session is never reused.
+- For `REQ-06` and `REQ-07` (`I3`, `Q3`, `B1`), `prepareContextDelta()` enforces `MAX_WORK_PROMPT_CHARS` (`18,000`) incrementally via `createContextAccumulator()` in priority order: Persona (`3200`) → Skills (`3500`) → Ticket work (`workPrompt`) → Git diff (`9500`, scoped to the active file's Git repository with Primary fallback and repository label in multi-root, `Q3`) → Governing docs (`<=6`, `1800`/`1400`, spanning active and modified code files across all open workspace roots/repos, `Q3`) → `STATE.md` (`1800`) → Schema (`<=25`) → Referenced tables (`<=6`, `4500`, skipping comments via `searchableText`) → Registries (`<=15` ticket rows or `<=10` summaries) → Attached files (`3500` each, allowed from any open workspace folder via `isInsideWorkspace`, `B1`). Each slice is FNV-1a hashed so unchanged slices are skipped in subsequent turns, edited slices resend as `(updated)`, dropped slices are never marked sent, and hashes commit only on `outcome === "succeeded"`. A debounced (`250ms` edit/cursor settle + `350ms` query) token meter estimates `~chars/4` and warns at `>3500` tokens on local models or when any slice is omitted.
+- For `REQ-08` and `REQ-09`, starters and prompts (4 built-in SSL starters, contextual multi-root doc-drift / aggregated multi-repo release-notes (`Q3`) / SSL-review / ADR / test-case / catalog-reconcile items, `docs/knowledge/prompts/*.md` with Templater rendering, and Customizations `/slash` prompt files) always populate the composer draft and focus the textarea — never sending automatically (ADR 0026). `openAgentWithDraft()` prompts `"Replace your current Agent draft?"` before overwriting a different non-empty draft and attaches valid files from any open workspace root (`B1`).
+- For `REQ-10` (`I4`, `B1`), `markdown.ts` rewrites single-file `:line` links and standalone backticked workspace paths (outside fences and existing links) into `file-ref://` URIs, renders GFM with `<span class="task-box">` checkboxes (never `<input>`), sanitizes with `REPLY_PURIFY_CONFIG` + `replyKeepsAttribute()`, and runs `finishMarkdown()` for `[[wikilinks]]`, ticket keys, and `#tags`. Clicking or activating links opens workspace files/lines/headings across all open multi-root folders (resolving `<folderName>/<rel>` prefixes and basename matches via `isInsideWorkspace`), tickets, or tag searches without ever navigating the webview.
+- For `REQ-11` and `REQ-12` (`I4`, `I5`, `Q4`, `B6`, `B7`), `reviewProposedEdit()` lets the user pick the turn/active file or browse workspace files, extracts blocks via `planMarkdownReviewExtraction()` (preserving full Markdown prose over inner snippets), preserves CRLF line endings when applying full-file blocks to closed CRLF files (`B7`), patches unified diffs via `applySimpleUnifiedDiff()` (accepting workspace-relative `<alias>/<rel>` multi-root headers while still rejecting mismatches/traversals and blocking Accept on failed patches), attaches ADR 0008 table checks on Markdown and CSV column checks on CSV/TSV, and verifies `reviewTargetRefusal()` on Accept before applying via `applyText()` (open) or `historyKeep` + `backend.write` (closed). When Primary is locked Read-Only (`Q4`, `B6`), Primary-mutating reply capture buttons (`Add to Plan tests…`, `Update catalogs`, `Save as Snippet`, `Save as Spec…`, `Save as Decision/Question/Note`, `Answer open question…`, `Append to <ticket>`) and `Export…` doc-write choices are disabled upfront with a read-only tooltip while `Copy`, `Review diff…`, and `Export → Copy formatted thread` remain available.
+- For `REQ-13` (`I2`, `Q1`, `B2`, `B9`), `AgentThreadsStore` stores workspace threads in `<dirs.data>/agent/<rootKey>.sqlite` keyed by workspace identity (`workspaceKey(ws)` = `ws.workspaceFile ?? ws.id ?? ws.root`, consistent across `state.ts`, `Agent.tsx`, and `store.ts` `deleteThread()`, `B2`), with lazy creation, content-addressed gzipped blobs, UTF-8 byte-safe entry clamping, corrupt-SQLite quarantine (`*.corrupt-<stamp>`) with one-time notice (`B9`), pin/unpin protection, delete, clear (default `keepPinned = true`), and idempotent `importLegacy()` one-time migration from `localStorage`. On `Save Workspace As…` (`Q1`), `backend.ts` migrates existing threads (including pins and entries) from the prior workspace DB into the newly saved `.ssl-workspace` DB via `AgentThreadsStore.migrateTo()` and the UI preserves the active conversation intact.
+- For `REQ-14` through `REQ-18` (`I6`, `Q2`, `B4`, `B5`), `startTidy()` pins the open workspace SSL tab (`keepTab`) and initializes the 6 `STEPS`, writing notes to non-colliding `design/<rel>.tidy.md` paths (`relativeInWorkspace`, `B4`). Step 1 (`Context`) gathers LSP references and workspace `searchScan` callers across all open roots (`B4`; `callersSaid` discloses timed-out scans), plus the script's own linked ticket (`ticketForFile`, never an unrelated active ticket). Steps 2–6 require an existing context note. Code steps extract the full rewritten SSL block (`pickPrimarySslBlock`) or recognize standalone `UNCHANGED` outside fences (`isExplicitUnchanged`), compute `evaluateTidyChecks()` (LSP findings delta, procedure/parameter shape equality, TextMate `codeOnly` comment-only verification on Step 5, and KB size — marking `ok: null` whenever LSP timed out or SSL grammar is unloaded), and apply accepted changes as one undoable `applyText()` edit guarded by both `mine === generation` and `startVersion` (`B5`). Note/report updates go through `ReviewView` guarded by `sameNote()`. All Tidy steps run on `channel: "automation"`, keeping interactive chat clean.
+- For `REQ-19` and `REQ-20`, multi-root support (ADR 0056) spans all open folders for context attachment, reply links, Tidy callers, and disambiguated note paths (`B1`, `B2`, `B4`), while `tidyBlocked()`, Tidy step buttons, and Primary-mutating reply/export controls fail closed upfront on Read-Only folders (`B5`, `B6`, `Q4`). `src/bun/tools.ts` locates `opencode` (handling Windows `.cmd` shims via `shimCommand`/`verbatim` and `SSL_STUDIO_OPENCODE` JSON/space overrides), and `src/bun/frames.ts` provides bounded `Content-Length` framing (`createFrameReader` / `frame`) shared by `lsp.ts` and `debug.ts`.
+
+---
+
+## 3. Contracts, Settings & Knobs
+
+Feature-owned knobs (`KNOB-*`) and contracts (`CTR-*`). User settings UI (`agentModel`, `agentOwnModels`, `agentServerUrl`, `agentServerConfig`) and Agent Customizations / MCP trust live in [Settings, Themes & Customizations](settings-themes-and-customizations.md); Plan automation budgets live in [Planning Mode & Flowcharts](planning-mode-and-flowcharts.md).
+
+| ID | Knob / Contract | Values / Default | Rules & bounds |
+| --- | --- | --- | --- |
+| `KNOB-01` | `agent.withWork` | `"yes"` (def), `"no"` | Persisted in `localStorage`; toggles auto-detected ticket inclusion. |
+| `KNOB-02` | `pickedTicket` | `null` (Auto def) | `null` (Auto), `""` (None), or ticket key; resets on workspace switch. |
+| `KNOB-03` | `withSelection` | `true` (def), bool | Includes active Monaco or CM6 selection in next prompt; resets on switch. |
+| `KNOB-04` | Context chips | 6 bools (`false`) | `withRefTables`, `withSchema`, `withRegistries`, `withState`, `withGitDiff`, `withGoverningDocs`. |
+| `KNOB-05` | Attached context | Empty lists / `null` | `attachedFiles[]`, `attachedSkills[]`, `activeCustomAgent`; cleared by `cleanContext`. |
+| `KNOB-06` | Model selection | First local (def) | User-only `agentModel` & `agentOwnModels`; empty resets to first local model. |
+| `KNOB-07` | Thread pin/clear | `false` / `true` def | Per-thread `pinned` exempts from prune & default clear (`keepPinned = true`). |
+| `KNOB-08` | Runtime timeouts | Module constants | `TURN=15m`, `API=60s`, `PROMPT=5m`, `START=30s`, `SSE=5s`, `SKILLS=5s/2s` (`I1`). |
+| `KNOB-09` | Context budgets | `18000` chars cap | Per-slice caps `1800–9500`; `250ms` settle, `350ms` meter, `3500` local warn (`I3`). |
+| `KNOB-10` | SQLite retention | `100` / `500` / `64M` | `100` unpinned threads, `500` entries, `180d` real-epoch TTL, `64 MiB` budget (`I2`). |
+| `KNOB-11` | Fallback caps | `5x40` / `256k` | `localStorage` `5` threads × `40` entries (`16k`/entry, `256k` total); UI `200` (`I2`). |
+| `KNOB-12` | Tidy bounds | `6` steps / `4` tools | Fixed 6 `STEPS`, `toolLimit: 4`, `60` search hits, `±15`-line diff fuzz (`I6`). |
+| `CTR-01` | `AgentRuntime` | Pluggable interface | `src/bun/agentRuntime.ts` (`configure`, `ask`, `models`, `skills`, `extractReplyParts`). |
+| `CTR-02` | Opencode HTTP/SSE | v2.2.5..`<2.4.0` | Basic auth `opencode:<pw>`, `redirect: "error"`, loopback/HTTPS URL, remote password. |
+| `CTR-03` | Secret hygiene | Memory-only pw | Generated password never stored/logged; env stripped; `failureText` scalar `<=400` chars. |
+| `CTR-04` | Billing gate | Local or confirmed | `LOCAL_PROVIDERS`/`isLocalModelRef`; never defaults to paid; `verifyModelAllowed` enforces. |
+| `CTR-05` | Sandbox & guards | 16 deny + runtime | Denies shell/web/ext-dir/question/2.3 tools; conditional MCP tools; interrupts unguarded. |
+| `CTR-06` | Backend RPC API | `agent` + 7 thread | `agent(method, args)`, `agentThreads*` w/ `expectedRoot`, `agent` & `output:agent` events. |
+| `CTR-07` | SQLite storage | Schema `v1` WAL | `<dirs.data>/agent/<key>.sqlite`; lazy open, 5 PRAGMAs, gzip `>=128 B`, `Serial`, quarantine. |
+| `CTR-08` | Path confinement | Workspace safe only | `isAllowedContextPath`/`isAllowedWorkAttachment` block dotfiles, `..`, NULs, outside-root. |
+| `CTR-09` | Reply XSS guard | Strict DOMPurify | Forbids media/forms/SVG/style/id/name/data-* & arbitrary classes; `contain: layout`. |
+| `CTR-10` | Text truth/patch | ADR 0002 / 0003 | Edits via `ReviewView` + undoable `applyText`; single-file diff validation; zero SSL parsing. |
+| `CTR-11` | Source invariants | Regression map | Preserves `r6a`/`r6b`/`agentPhase4Prep`/`r6AgentGitSearch` invariants (no static `../commands`). |
+| `CTR-12` | Framing contract | `frames.ts` bounds | `Content-Length` UTF-8 framing; `MAX_HEADER=64 KiB`, `MAX_MSG=64 MiB`; bad-header resync (`I6`). |
+| `CTR-13` | 27-theme AA & UI | `>=4.5:1` / narrow | Codicons only, keyboard a11y, WCAG AA across 27 themes (incl. Split Warm), wraps at `720px`. |
+| `CTR-14` | Public repo/mocks | `AGENTS.md` | Tests use `fake-opencode.ts`/local mocks only; zero paid live calls, work code, or secrets. |
+
+**Cross-cutting links:**
+- Agent settings UI (`agentModel`, `agentOwnModels`, `agentServerUrl`, `agentServerConfig`), `USER_ONLY_SETTINGS`, and Agent Customizations / MCP trust (`mergeMcpIntoOpencodeConfig`, `validateAgentServerUrl`): [Settings, Themes & Customizations](settings-themes-and-customizations.md)
+- Planning Mode Stage 2–5 automation, `planAgentHandoffOptions`, `looksCut`, and flowchart build triggers: [Planning Mode & Flowcharts](planning-mode-and-flowcharts.md)
+- Multi-root workspace identity (`workspaceKey`), Primary ownership, `isInsideWorkspace`, `relativeInWorkspace`, and fail-closed Read-Only locks: [Multi-Root Workspaces](multi-root-workspaces.md)
+- `ReviewView`, `reviewFlow`, `openReview`, `targetIsReadOnly`, and Git `gitDiff`/`gitTicketLog`: [Source Control & Review](source-control-and-review.md)
+- Local history SQLite snapshots (`historyKeep`, `Before Replace`) and storage conventions: [Local History & Snapshots](local-history-and-snapshots.md), `.agents/skills/ssl-studio-storage/SKILL.md`
+- Shared IPC types (`BackendApi`, `AgentModel`, `AgentStatus`, `AgentReply`, `AgentThread*`): `src/shared/protocol.ts`
+- UI precedents, Solid 2.0.3 patterns, Codicons, and 27-theme WCAG AA contrast: [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), `.agents/skills/ssl-studio-ui-standards/SKILL.md`
+
+---
+
+## 4. States & Failure Modes
+
+Lifecycle states (`STATE-*`) and validation/error recovery modes (`ERR-*`).
+
+| ID | State / Trigger | Expected | Recovery |
+| --- | --- | --- | --- |
+| `STATE-01` | Server lifecycle | `off`..`ready`/`fail` | Deduplicates concurrent `start()`; `resume()` syncs live server; `configure()` resets stale fail. |
+| `STATE-02` | Turn & Stop FSM | `idle`..`stopping` | Tracks `preparing` lock & `Turns`; early Stop interrupts on first session event & rebinds. |
+| `STATE-03` | Stream/tool split | Ordered bubbles | Streams `session.text.delta`; `session.tool.called` closes bubble; falls back to `reply.text`. |
+| `STATE-04` | Context delta | Hash-tracked slices | Skips unchanged slices, resends `(updated)` on edits, commits hashes only on `succeeded`. |
+| `STATE-05` | Thread hydration | Lazy SQLite load | Imports legacy `localStorage` once; guards `hydrateSeq`/`threadLoadSeq`/`deletedThreadIds`. |
+| `STATE-06` | Workspace switch | Clean epoch reset | Flushes thread before `openFolder`; aborts turns/waiters; resets Tidy/context; drops late events. |
+| `STATE-07` | Tidy step FSM | 7 step states | Transitions `pending`..`accepted`/`failed`; displaced review waits behind `Show review`. |
+| `STATE-08` | Long thread/scale | Bounded & fast | Widens `50->200` msgs, caps `seenIds` (`10k`), live UI (`200`), & debounces meter `250/350ms`. |
+| `STATE-09` | Draft handoff | Preserve unsent | Busy Send preserves draft w/ `NOT_SENT`; `openAgentWithDraft` confirms overwrite of diff draft. |
+| `STATE-10` | Multi-root edits | In-place sync | Live root/Primary/RO/`Save Workspace As…` migrates threads (`Q1`), keeps key & locks RO. |
+| `ERR-01` | Missing/bad tool | Clear refusal | Rejects missing binary, out-of-range/pre-release version, bad URL, or missing remote password. |
+| `ERR-02` | Start/turn timeout | Kill & interrupt | Kills hung child (`30s`), rejects bad/non-loopback stdout JSON, aborts & interrupts timed turn. |
+| `ERR-03` | SSE drop / crash | Fail & reconnect | Fails waiters w/ real error (unmasked by dead server); retries `<=3x` (no 401/403/302); catches up. |
+| `ERR-04` | Guard / loop / form | Interrupt & cancel | Interrupts `UNGUARDED_TOOLS` (empty text + drop session `Q5`) & `>toolLimit`; cancels forms. |
+| `ERR-05` | Unconfirmed model | Refuse / revert | `verifyModelAllowed` rejects unconfirmed paid models; declining `decideModel` reverts select. |
+| `ERR-06` | Missing skill/body | Fail cleanly | Rejects missing `skills[]` before prompt; Tidy marks failed on empty note or missing ```ssl. |
+| `ERR-07` | Stale target edit | Refuse Accept | Blocks Tidy code on `startVersion`/`generation` drift, note on `sameNote`, & diff on file change. |
+| `ERR-08` | Bad patch / LSP | Block / `ok: null` | Blocks Accept on failed unified diff; silent LSP or unloaded grammar marks Tidy checks `null`. |
+| `ERR-09` | Corrupt DB/quota | Quarantine / trim | Corrupted blob degrades cleanly; corrupt SQLite quarantines (`B9`); quota trims fallback store. |
+| `ERR-10` | RO / dotfile deny | Fail closed | Blocks RO Tidy & Primary doc writes upfront (`B5`/`B6`); blocks dotfiles, `..`, & outside paths. |
+
+---
+
+## 5. Design Deltas
+
+Append-only chronological log of changes from the initial brownfield spec.
+
+| Date | Change | Replaced | Why |
+| --- | --- | --- | --- |
+| `2026-12-05` | Initial brownfield | — | Drafted from ADRs `0002`–`0056`, `AGENT-INTEGRATION.md`, `ARCHITECTURE.md`, code & tests. |
+| `2026-12-05` | Confirmed Q1-Q5 | Draft & B1-B12 | Locked Save-As migration, Tidy billing, MR Git scope, Clear/RO UX, guard session drop & I1-I6. |
+| `2026-12-05` | Pass 1 QA ratchet | Tidy/ownModels | Reconcile Tidy on live Primary/folder edits; reactive ownModels billing; mid-turn/chip cleanups. |
+| `2026-12-05` | Pass 2 QA ratchet | TDZ & Tidy race | Hoist effectiveModels/modelOf above preSendEstimate; use currentReviewSync in resetTidy/present. |
+| `2026-12-05` | Promoted Active | Draft | Pass 3 independent qa-evaluator PASS (66/66 IDs, live 6-point visual & behavioral verification). |
+
+---
+
+## 6. Verification & Traceability
+
+Verified `66/66` by deterministic test suites and Pass 3 independent `qa-evaluator` live verification (`2026-12-05`).
+
+| ID | Status | Layer | Proof / note |
+| --- | --- | --- | --- |
+| `REQ-01` | `PASS` | `unit, contract` | `test/agentTidyAssurance.test.ts`, `test/agent.test.ts` (B12, StatusBar) |
+| `REQ-02` | `PASS` | `unit, contract` | `test/agentTidyAssurance.test.ts`, `test/agent.test.ts` (16 deny, MCP, Q5) |
+| `REQ-03` | `PASS` | `unit, live-ui` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` (B8) |
+| `REQ-04` | `PASS` | `unit, live-ui` | `test/agentTidyViewAssurance.test.ts`, `test/agentTidyAssurance.test.ts` (B3) |
+| `REQ-05` | `PASS` | `state-machine` | `test/agentTidyViewAssurance.test.ts`, `test/agentTidyAssurance.test.ts` (Q5) |
+| `REQ-06` | `PASS` | `unit, pairwise` | `test/agentTidyAssurance.test.ts` (Pairwise #2, 18K budget, hashes) |
+| `REQ-07` | `PASS` | `pairwise, live-ui` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` (Q3) |
+| `REQ-08` | `PASS` | `unit, live-ui` | `test/agentTidyViewAssurance.test.ts`, `test/r6bAgentViewAndTidy.test.ts` |
+| `REQ-09` | `PASS` | `unit, live-ui` | `test/agentTidyViewAssurance.test.ts` (B1 attachFileToAgent, handoff) |
+| `REQ-10` | `PASS` | `unit, contract` | `test/agentTidyViewAssurance.test.ts` (B1 multi-root links, XSS, task-box) |
+| `REQ-11` | `PASS` | `unit, contract` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` (B7) |
+| `REQ-12` | `PASS` | `unit, live-ui` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` (B6) |
+| `REQ-13` | `PASS` | `unit, state-machine` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` (Q1) |
+| `REQ-14` | `PASS` | `unit, live-ui` | `test/agentTidyViewAssurance.test.ts`, `test/pass4MainLowsAgent.test.ts` |
+| `REQ-15` | `PASS` | `unit, contract` | `test/agentTidyViewAssurance.test.ts` (B4 multi-root notePath & callers) |
+| `REQ-16` | `PASS` | `unit, state-machine` | `test/agentTidyViewAssurance.test.ts` (Pairwise #3, B5 checks & guards) |
+| `REQ-17` | `PASS` | `unit, state-machine` | `test/agentTidyViewAssurance.test.ts`, `test/pass4MainLowsAgent.test.ts` |
+| `REQ-18` | `PASS` | `contract` | `test/agentTidyViewAssurance.test.ts` (isolated automation channel & logs) |
+| `REQ-19` | `PASS` | `unit, live-ui` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` |
+| `REQ-20` | `PASS` | `unit, contract` | `test/agentTidyAssurance.test.ts` (tools.ts, shimCommand, frames.ts) |
+| `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/agentTidyAssurance.test.ts` (Pairwise #2 auto ticket work toggle) |
+| `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/agentTidyAssurance.test.ts` (Pairwise #2 pickedTicket Auto/None/Key) |
+| `KNOB-03` | `PASS` | `pairwise, live-ui` | `test/agentTidyAssurance.test.ts` (Pairwise #2 selection toggle) |
+| `KNOB-04` | `PASS` | `pairwise, live-ui` | `test/agentTidyAssurance.test.ts` (Pairwise #2 6 context chips) |
+| `KNOB-05` | `PASS` | `pairwise, live-ui` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` |
+| `KNOB-06` | `PASS` | `pairwise, live-ui` | `test/agentTidyAssurance.test.ts` (Pairwise #1 model & ownModels gate) |
+| `KNOB-07` | `PASS` | `unit, live-ui` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` |
+| `KNOB-08` | `PASS` | `unit` | `test/agentTidyAssurance.test.ts` (turn timeout abort & reconnect timing) |
+| `KNOB-09` | `PASS` | `unit, pairwise` | `test/agentTidyAssurance.test.ts` (18K char budget & overflow drop) |
+| `KNOB-10` | `PASS` | `unit` | `test/agentTidyAssurance.test.ts` (SQLite retention, pins & orphan GC) |
+| `KNOB-11` | `PASS` | `unit` | `test/agentTidyViewAssurance.test.ts` (localStorage 5x40 & 256k trim) |
+| `KNOB-12` | `PASS` | `unit` | `test/agentTidyViewAssurance.test.ts` (Pairwise #3 6 STEPS & diff fuzz) |
+| `CTR-01` | `PASS` | `contract` | `test/agentTidyAssurance.test.ts` (AgentRuntime & extractReplyParts) |
+| `CTR-02` | `PASS` | `contract` | `test/agentTidyAssurance.test.ts` (Pairwise #1 Basic auth, redirect, URL) |
+| `CTR-03` | `PASS` | `contract` | `test/agentTidyAssurance.test.ts` (failureText <=400 scalar, no secrets) |
+| `CTR-04` | `PASS` | `contract` | `test/agentTidyAssurance.test.ts` (Pairwise #1 verifyModelAllowed) |
+| `CTR-05` | `PASS` | `contract` | `test/agentTidyAssurance.test.ts` (16 denies, conditional MCP, guards) |
+| `CTR-06` | `PASS` | `contract` | `test/agentTidyAssurance.test.ts` (backend RPC + Q1 Save Workspace As) |
+| `CTR-07` | `PASS` | `contract` | `test/agentTidyAssurance.test.ts` (SQLite v1, 5 PRAGMAs, B9 quarantine) |
+| `CTR-08` | `PASS` | `contract` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` |
+| `CTR-09` | `PASS` | `contract` | `test/agentTidyViewAssurance.test.ts` (REPLY_PURIFY_CONFIG, task-box) |
+| `CTR-10` | `PASS` | `contract` | `test/agentTidyAssurance.test.ts` (B7 unified diff & ReviewView edits) |
+| `CTR-11` | `PASS` | `contract` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` |
+| `CTR-12` | `PASS` | `contract` | `test/agentTidyAssurance.test.ts` (frames.ts bounds & header resync) |
+| `CTR-13` | `PASS` | `contract, live-ui` | `test/agentTidyViewAssurance.test.ts` (27-theme AA sweep, B10/B11) |
+| `CTR-14` | `PASS` | `contract` | `test/agentTidyAssurance.test.ts` (public-repo & mock-only scan) |
+| `STATE-01` | `PASS` | `state-machine` | `test/agentTidyAssurance.test.ts` (B12 off/ready/failed reset) |
+| `STATE-02` | `PASS` | `state-machine` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` |
+| `STATE-03` | `PASS` | `state-machine` | `test/agentTidyViewAssurance.test.ts` (B3 delta & tool bubble split) |
+| `STATE-04` | `PASS` | `state-machine` | `test/agentTidyAssurance.test.ts` (Pairwise #2 delta hash tracking) |
+| `STATE-05` | `PASS` | `state-machine` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` |
+| `STATE-06` | `PASS` | `state-machine` | `test/agentTidyViewAssurance.test.ts` (workspace switch epoch isolation) |
+| `STATE-07` | `PASS` | `state-machine` | `test/agentTidyViewAssurance.test.ts` (Pairwise #3 7 Tidy step states) |
+| `STATE-08` | `PASS` | `unit, state-machine` | `test/agentTidyAssurance.test.ts` (50->200 widening, extractNewMessages) |
+| `STATE-09` | `PASS` | `state-machine` | `test/agentTidyAssurance.test.ts` (composerSend busy draft preservation) |
+| `STATE-10` | `PASS` | `state-machine` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` |
+| `ERR-01` | `PASS` | `unit` | `test/agentTidyAssurance.test.ts` (range, remote HTTP/pw, missing tool) |
+| `ERR-02` | `PASS` | `unit` | `test/agentTidyAssurance.test.ts` (turn timeout abort & error report) |
+| `ERR-03` | `PASS` | `state-machine` | `test/agentTidyAssurance.test.ts` (401 no-retry, 302 error, SSE drop) |
+| `ERR-04` | `PASS` | `unit` | `test/agentTidyAssurance.test.ts` (UNGUARDED_TOOLS blocked + form cancel) |
+| `ERR-05` | `PASS` | `unit` | `test/agentTidyAssurance.test.ts` (Pairwise #1 unconfirmed paid reject) |
+| `ERR-06` | `PASS` | `unit` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` |
+| `ERR-07` | `PASS` | `unit` | `test/agentTidyViewAssurance.test.ts` (B5 startVersion/gen, stale diff) |
+| `ERR-08` | `PASS` | `unit` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` |
+| `ERR-09` | `PASS` | `unit` | `test/agentTidyAssurance.test.ts`, `test/agentTidyViewAssurance.test.ts` |
+| `ERR-10` | `PASS` | `unit, contract` | `test/agentTidyViewAssurance.test.ts` (B5/B6 RO & dotfile/traversal) |
+
+---
+
+## 7. Open Questions & Ambiguities
+
+- None. All Phase 1 product-intent questions (`Q1`–`Q5`), inferred behavior groups (`I1`–`I6`), and defects (`B1`–`B12`) were confirmed by the user on `2026-12-05` and incorporated into Sections 1–4 above.

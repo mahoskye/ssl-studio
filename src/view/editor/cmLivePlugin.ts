@@ -10,7 +10,7 @@ import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
 import { EditorSelection, EditorState, StateField, Transaction, type ChangeSpec, type Extension, type Range, type SelectionRange, type Text } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { fenced } from "../../shared/catalog";
-import { isFenceClose, normalizeFenceLang, parseFenceOpen, stripQuotePrefix } from "../../shared/codeTokens";
+import { fenceContainerIndent, isFenceClose, normalizeFenceLang, parseFenceOpen, scanQuotePrefix, stripQuotePrefix } from "../../shared/codeTokens";
 import { fenceAtLine, fenceFormatTarget } from "../../shared/fencedFormat";
 import { hrefWritten, linkFile, linkLeads } from "../../shared/docLinks";
 import { headingAnchor } from "../../shared/docTables";
@@ -1510,12 +1510,14 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 				const endLine = state.doc.lineAt(node.to);
 				const open = parseFenceOpen(startLine.text);
 				if (open && normalizeFenceLang(open.lang) === "mermaid" && endLine.number > startLine.number) {
-					const hasClose = isFenceClose(endLine.text, open.fenceChar, open.fenceLen, Boolean(open.quotePrefix.length));
+					const quoteDepth = scanQuotePrefix(open.quotePrefix).depth;
+					const containerIndent = fenceContainerIndent(startLine.text, open.quotePrefix);
+					const hasClose = isFenceClose(endLine.text, open.fenceChar, open.fenceLen, quoteDepth, containerIndent);
 					if (hasClose) {
 						const bodyLines: string[] = [];
 						for (let k = startLine.number + 1; k < endLine.number; k++) {
 							const rawLine = state.doc.line(k).text;
-							bodyLines.push(open.quotePrefix.length ? stripQuotePrefix(rawLine, true).text : rawLine);
+							bodyLines.push(quoteDepth > 0 ? stripQuotePrefix(rawLine, quoteDepth).text : rawLine);
 						}
 						const code = bodyLines.join("\n").trim();
 						const editingMermaid = !isRead && (selectionTouches(state, node.from, node.to) || isRawEditing(state, node.from, node.to));
@@ -2079,10 +2081,11 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 					const endLine = state.doc.lineAt(node.to);
 					const open = parseFenceOpen(startLine.text);
 					const lang = open?.lang ?? "";
-					const quoted = Boolean(open?.quotePrefix.length);
+					const quoteDepth = open ? scanQuotePrefix(open.quotePrefix).depth : 0;
+					const containerIndent = open ? fenceContainerIndent(startLine.text, open.quotePrefix) : "";
 					const hasClose =
 						endLine.number > startLine.number &&
-						(open ? isFenceClose(endLine.text, open.fenceChar, open.fenceLen, quoted) : /^[ \t]*[`~]{3,}[ \t]*$/.test(endLine.text));
+						(open ? isFenceClose(endLine.text, open.fenceChar, open.fenceLen, quoteDepth, containerIndent) : /^[ \t]*[`~]{3,}[ \t]*$/.test(endLine.text));
 					// When rendered as a MermaidWidget block decoration, skip line/header decorations.
 					if (normalizeFenceLang(lang) === "mermaid" && hasClose && !selectionTouches(state, node.from, node.to) && !isRawEditing(state, node.from, node.to) && !searchMatchesBlock(state, node.from, node.to)) {
 						return false;

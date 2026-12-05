@@ -16,8 +16,13 @@ import { consoleNotes, passOn } from "./selftestConsole";
 export const SELFTEST_XDG_DIRS = ["config", "data", "state", "cache"] as const;
 
 export function selftestEnv(opts: { root: string; scratch: string; report: string; folder: string; close: boolean; cycle: boolean; baseEnv?: NodeJS.ProcessEnv }) {
+	const cleaned: Record<string, string | undefined> = { ...(opts.baseEnv ?? process.env) };
+	delete cleaned.SSL_STUDIO_SELFTEST_CLOSE;
+	delete cleaned.SSL_STUDIO_SELFTEST_CYCLE;
+	delete cleaned.SSL_STUDIO_OPENCODE;
+	delete cleaned.FAKE_MODE;
 	return {
-		...(opts.baseEnv ?? process.env),
+		...cleaned,
 		XDG_CONFIG_HOME: join(opts.scratch, "config"),
 		XDG_DATA_HOME: join(opts.scratch, "data"),
 		XDG_STATE_HOME: join(opts.scratch, "state"),

@@ -3,7 +3,7 @@
 // project governance (collapsible accordions with calm, high-signal defaults).
 import { Icon } from "../Icon";
 import { FileMark } from "../FileMark";
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { reanchorCitation, refreshCitationExcerpt } from "../../shared/codeCitations";
 import { withLinkFiles } from "../../shared/docLinks";
@@ -20,7 +20,7 @@ import { monaco } from "../editor/monaco";
 import { diagnostics } from "../lsp/session";
 import { size } from "../StatusBar";
 import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, isInsideWorkspace, isPrimaryReadOnly, notify, openFile, relativeInWorkspace, save, setState, state } from "../state";
-import { baseName, dirName, isInside, relativeTo } from "../../shared/paths";
+import { baseName, dirName, isInside } from "../../shared/paths";
 import { symbols } from "./Objects";
 import { SeverityMark, SEVERITY } from "./Problems";
 import { focusRowsBelow, IconButton, Row, Rows, type Point } from "./Rows";
@@ -35,9 +35,16 @@ import { folderParts } from "../../shared/docSections";
 import { CATALOG_AREAS, isCatalog, projectDocLabel, registryTitle, toneOf } from "../../shared/projectDocs";
 import { addDatabaseRegistryRow, generateSchemaDocFromSql, mendLinks, newSchema, newTicket, recordDocApproval, updateCatalogs } from "../projectDocs";
 import {
+	canActivateProjectFile,
+	classifyHealthFile,
 	countProjectFileAttention,
+	deduplicateActiveFileFindings,
+	formatHealthReport,
+	formatMeterReading,
+	formatProjectFileState,
 	healthScopeReq,
 	isProjectSectionOpen,
+	projectFileMatchesFilter,
 	sliceActiveFileHealth,
 	summarizeProjectHealth,
 	worstSizeAlert,
@@ -45,6 +52,8 @@ import {
 	type ProjectSectionCounts,
 	type ProjectSectionId,
 } from "./healthModel";
+
+let lastHandledHealthScopeSeq = 0;
 
 const PROCEDURE = new Set([monaco.languages.SymbolKind.Function, monaco.languages.SymbolKind.Method]);
 
@@ -167,9 +176,8 @@ export function movedLinkMends(
 	return { byPath, links, checks: withMends, guessed };
 }
 
-export function Health() {
-	const limits = () => state.settings.limits;
-
+/** Reactive Health scope, filter, and workspace-switch controller used by `Health()`. */
+export function createHealthScopeState() {
 	// Scope switcher: active document vs workspace-wide project health.
 	const [healthScope, setHealthScope] = createSignal<HealthScope>(activePath() ? "file" : "project");
 	let userPinnedScope = false;
@@ -178,9 +186,10 @@ export function Health() {
 		setHealthScope(next);
 	};
 
-	// Honor explicit scope jumps from StatusBar, EditorGroup banners, and selftests.
+	// Honor explicit scope jumps from StatusBar, EditorGroup banners, and selftests once per monotonic seq.
 	createEffect(healthScopeReq, (req) => {
-		if (!req) return;
+		if (!req || req.seq <= lastHandledHealthScopeSeq) return;
+		lastHandledHealthScopeSeq = req.seq;
 		userPinnedScope = true;
 		setHealthScope(req.scope);
 	});
@@ -193,8 +202,13 @@ export function Health() {
 
 	// Per-section accordion overrides for the Project tab (reset on workspace switch).
 	const [sectionOverrides, setSectionOverrides] = createSignal<Partial<Record<ProjectSectionId, boolean>>>({});
-	const [procsOpen, setProcsOpen] = createSignal(true);
-	let lastWorkspaceRoot: string | undefined;
+	// Compact Health filter bar (All / Active ticket / Warnings + text search).
+	const [healthMode, setHealthMode] = createSignal<"all" | "ticket" | "warnings">("all");
+	const [healthQuery, setHealthQuery] = createSignal("");
+	// The text filter is out of sight until the filter menu or Ctrl+F asks for it (ADR 0050).
+	const filterBox = filterToggle(healthQuery, setHealthQuery);
+	// Initialize from the current workspace root and defer so mounting never clobbers a pending requestHealthScope jump (D2).
+	let lastWorkspaceRoot: string | undefined = state.workspace?.root;
 	createEffect(
 		() => state.workspace?.root,
 		(root) => {
@@ -202,18 +216,49 @@ export function Health() {
 				lastWorkspaceRoot = root;
 				userPinnedScope = false;
 				setSectionOverrides({});
-				setHealthScope(activePath() ? "file" : "project");
+				setHealthMode("all");
+				filterBox.clear();
+				setHealthScope(untrack(activePath) ? "file" : "project");
 			}
 		},
+		{ defer: true },
 	);
+
+	return {
+		healthScope,
+		chooseScope,
+		sectionOverrides,
+		setSectionOverrides,
+		healthMode,
+		setHealthMode,
+		healthQuery,
+		setHealthQuery,
+		filterBox,
+	};
+}
+
+export function Health() {
+	const limits = () => state.settings.limits;
+	const {
+		healthScope,
+		chooseScope,
+		sectionOverrides,
+		setSectionOverrides,
+		healthMode,
+		setHealthMode,
+		healthQuery,
+		setHealthQuery,
+		filterBox,
+	} = createHealthScopeState();
+	const [procsOpen, setProcsOpen] = createSignal(true);
 
 	const findings = () => {
 		const doc = activeDoc();
 		return doc ? (diagnostics[doc.model.uri.toString()] ?? []) : [];
 	};
-	const byRule = () => {
+	const groupFindingsByRule = (list: readonly { code?: string; severity: number }[]) => {
 		const map = new Map<string, { count: number; severity: number }>();
-		for (const d of findings()) {
+		for (const d of list) {
 			const key = d.code ?? "(no code)";
 			const entry = map.get(key) ?? { count: 0, severity: d.severity };
 			entry.count++;
@@ -229,17 +274,19 @@ export function Health() {
 	/** Each procedure's length against the longest: the bars show where the script's weight is. */
 	const share = (lines: number) => `${Math.max(3, Math.round((lines / Math.max(1, procs()[0]?.lines ?? 1)) * 100))}%`;
 
-	const Meter = (props: { label: string; title?: string; value: number; limit: number; unit?: string; near?: number }) => (
-		<div class="meter-row" title={props.title}>
-			<span>{props.label}</span>
-			<span class={level(props.value, props.limit, props.near)}>
-				{props.unit === "KB" ? (props.value / 1024).toFixed(1) : props.value} / {props.unit === "KB" ? props.limit / 1024 : props.limit} {props.unit ?? ""}
-			</span>
-			<div class="bar">
-				<div class={`fill ${level(props.value, props.limit, props.near)}`} style={{ width: `${Math.min(100, (props.value / props.limit) * 100)}%` }} />
+	const Meter = (props: { label: string; title?: string; value: number; limit: number; unit?: string; near?: number }) => {
+		const reading = () => formatMeterReading(props.value, props.limit, props.unit);
+		const tone = () => level(props.value, props.limit, props.near);
+		return (
+			<div class="meter-row" title={props.title}>
+				<span>{props.label}</span>
+				<span class={tone()}>{reading().text}</span>
+				<div class="bar">
+					<div class={`fill ${tone()}`} style={{ width: `${reading().pct}%` }} />
+				</div>
 			</div>
-		</div>
-	);
+		);
+	};
 
 	/** What the tickets, specs, knowledge base and registries need from someone. */
 	// A schema folder that is the project's own folder is no folder of descriptions: it has no catalog to ask for.
@@ -255,11 +302,6 @@ export function Health() {
 	// Citation & schema-drift issues have dedicated actionable sections below.
 	const docAuditIssues = () => auditResult().issues.filter((i) => i.kind !== "citation" && i.kind !== "schema-drift");
 
-	// Compact Health filter bar (All / Active ticket / Warnings + text search).
-	const [healthMode, setHealthMode] = createSignal<"all" | "ticket" | "warnings">("all");
-	const [healthQuery, setHealthQuery] = createSignal("");
-	// The text filter is out of sight until the filter menu or Ctrl+F asks for it (ADR 0050).
-	const filterBox = filterToggle(healthQuery, setHealthQuery);
 	const activeTicketKey = () => state.settings.activeTicket?.trim() || "";
 	createEffect(
 		() => !activeTicketKey() && healthMode() === "ticket",
@@ -308,6 +350,11 @@ export function Health() {
 		return q.split(/\s+/).every((w) => hay.includes(w));
 	};
 	const isFiltering = () => healthMode() !== "all" || Boolean(healthQuery().trim());
+	const clearHealthFilters = () => {
+		setHealthMode("all");
+		setHealthQuery("");
+		filterBox?.clear();
+	};
 
 	const filteredChecks = createMemo(() =>
 		checks().filter((c) => {
@@ -386,6 +433,25 @@ export function Health() {
 	);
 	const projectFiles = createMemo(() => docs().filter((d) => d.group === "project"));
 	const projectFilesAttention = createMemo(() => countProjectFileAttention(projectFiles()));
+	const filteredRegistries = createMemo(() =>
+		registries().filter((r) => {
+			if (healthMode() === "warnings") return false;
+			if (healthMode() === "ticket" && !inActiveTicket(r.file.path)) return false;
+			return matchesQuery(r.title, r.file.name, r.file.path, ...r.left);
+		}),
+	);
+	const filteredProjectFiles = createMemo(() =>
+		projectFiles().filter((f) => {
+			const info = projectDocLabel(f);
+			return projectFileMatchesFilter(f, {
+				mode: healthMode(),
+				query: healthQuery(),
+				inActiveTicket: inActiveTicket(f.path),
+				label: info?.label,
+				fileMeta: info?.fileMeta,
+			});
+		}),
+	);
 
 	const activeRegistry = createMemo(() => {
 		const path = activePath();
@@ -404,9 +470,22 @@ export function Health() {
 		]);
 	});
 
+	const activeFileKind = createMemo(() =>
+		classifyHealthFile(activePath(), {
+			hasSslSize: Boolean(activePath() && size()),
+			isRegistry: Boolean(activeRegistry()),
+		}),
+	);
+	const activeHasAuditTableIssues = createMemo(() => {
+		const p = activePath();
+		if (!p) return false;
+		const key = canonical(p);
+		return docAuditIssues().some((i) => i.kind === "table" && canonical(i.path) === key);
+	});
+
 	// Active-file scoped health slice (uses unfiltered counts for accurate badge/status, filtered lists for display).
 	const activeFileRaw = createMemo(() => {
-		const list = findings();
+		const list = deduplicateActiveFileFindings(activeFileKind(), findings(), activeHasAuditTableIssues());
 		return sliceActiveFileHealth({
 			path: activePath(),
 			canonicalize: canonical,
@@ -425,11 +504,16 @@ export function Health() {
 		});
 	});
 
-	const activeFileView = createMemo(() => {
-		const list = findings().filter((d) => {
+	const filteredActiveFindings = createMemo(() => {
+		const deduped = deduplicateActiveFileFindings(activeFileKind(), findings(), activeHasAuditTableIssues());
+		return deduped.filter((d) => {
 			if (healthMode() === "warnings" && d.severity > 2) return false;
 			return matchesQuery(d.code, d.message);
 		});
+	});
+
+	const activeFileView = createMemo(() => {
+		const list = filteredActiveFindings();
 		return sliceActiveFileHealth({
 			path: activePath(),
 			canonicalize: canonical,
@@ -448,14 +532,7 @@ export function Health() {
 		});
 	});
 
-	const activeFileByRule = createMemo(() => {
-		const rules = byRule();
-		if (!isFiltering()) return rules;
-		return rules.filter(([rule, entry]) => {
-			if (healthMode() === "warnings" && entry.severity > 2) return false;
-			return matchesQuery(rule);
-		});
-	});
+	const activeFileByRule = createMemo(() => groupFindingsByRule(filteredActiveFindings()));
 
 	const activeFileProcs = createMemo(() => {
 		const list = procs();
@@ -494,9 +571,9 @@ export function Health() {
 		tasks: filteredOpenTasks().length,
 		undoc: filteredUndocRefs().length,
 		orphans: filteredOrphans().length,
-		registries: registries().length,
-		projectFilesTotal: projectFiles().length,
-		projectFilesAttention: projectFilesAttention(),
+		registries: filteredRegistries().length,
+		projectFilesTotal: filteredProjectFiles().length,
+		projectFilesAttention: countProjectFileAttention(filteredProjectFiles()),
 	}));
 
 	const secOpen = (id: ProjectSectionId) =>
@@ -657,7 +734,7 @@ export function Health() {
 
 	const trashOrphanAttachment = async (path: string) => {
 		const root = state.workspace?.root ?? "";
-		const rel = root ? relativeTo(root, path).split("\\").join("/") : baseName(path);
+		const rel = root ? relativeInWorkspace(path).split("\\").join("/") : baseName(path);
 		const TRASH = "Move to trash";
 		if ((await choose(`Move unused attachment ${rel} to the trash?`, [TRASH], { danger: TRASH })) !== TRASH) return;
 		if ((state.workspace?.root ?? "") !== root) return;
@@ -853,8 +930,7 @@ export function Health() {
 			.join(" / ");
 
 	const driftTooltip = (item: SchemaDriftItem) => {
-		const root = state.workspace?.root ?? "";
-		const rel = (p: string) => (root ? relativeTo(root, p).split("\\").join("/") : baseName(p));
+		const rel = (p: string) => (state.workspace ? relativeInWorkspace(p).split("\\").join("/") : baseName(p));
 		return [
 			`${item.table}: ${rel(item.schemaPath)} vs ${rel(item.sqlPath)}`,
 			item.added.length ? `Added in SQL: ${item.added.join(", ")}` : "",
@@ -896,77 +972,39 @@ export function Health() {
 	};
 
 	const copyHealthReport = async () => {
-		const root = state.workspace?.root ?? "";
-		const rel = (p: string) => (root ? relativeTo(root, p).split("\\").join("/") : baseName(p));
+		const rel = (p: string) => (state.workspace ? relativeInWorkspace(p).split("\\").join("/") : baseName(p));
 		const name = state.project?.name || state.workspace?.name || "Workspace";
-		const lines: string[] = [`# Health Report — ${name}`, ""];
-		if (healthMode() !== "all" || healthQuery().trim()) {
-			lines.push(
-				`> Filter: ${healthMode() === "ticket" ? `Active ticket (${activeTicketKey()})` : healthMode() === "warnings" ? "Warnings only" : "All"}${healthQuery().trim() ? ` · "${healthQuery().trim()}"` : ""}`,
-				"",
-			);
-		}
-		if (activePath() && size()) {
-			const s = size()!;
-			lines.push(`## Active script (${rel(activePath()!)})`, "");
-			lines.push(`- Size: ${(s.bytes / 1024).toFixed(1)} / ${limits().bytes / 1024} KB`);
-			lines.push(`- Code lines: ${s.codeLines} / ${limits().codeLines}`);
-			lines.push(`- Banner changes: ${s.historyEntries} / ${limits().historyEntries}`);
-			lines.push(`- Findings: ${findings().length}`);
-			lines.push("");
-		}
-		if (projectFiles().length) {
-			lines.push("## Project files", "");
-			for (const f of projectFiles()) lines.push(`- ${f.name}: ${fileState(f)}`);
-			lines.push("");
-		}
-		if (filteredChecks().length) {
-			lines.push(`## Work checks (${filteredChecks().length})`, "");
-			for (const c of filteredChecks()) lines.push(`- [${c.level}] ${c.text}`);
-			lines.push("");
-		}
-		if (filteredDocIssues().length) {
-			lines.push(`## Document checks (${filteredDocIssues().length})`, "");
-			for (const i of filteredDocIssues()) lines.push(`- [${i.level}] \`${rel(i.path)}:${i.line}\` — ${i.message}`);
-			lines.push("");
-		}
-		if (filteredSchemaDrift().length) {
-			lines.push(`## Schema drift (${filteredSchemaDrift().length})`, "");
-			for (const d of filteredSchemaDrift()) lines.push(`- **${d.table}** (\`${rel(d.schemaPath)}\` vs \`${rel(d.sqlPath)}\`): ${driftCountsLabel(d)}`);
-			lines.push("");
-		}
-		if (filteredUndocRefs().length) {
-			lines.push(`## Undocumented SQL / .ds tables (${filteredUndocRefs().length})`, "");
-			for (const r of filteredUndocRefs()) lines.push(`- \`${r.object}\` in \`${rel(r.path)}:${r.line}\``);
-			lines.push("");
-		}
-		if (filteredTruncated().length) {
-			lines.push(`## Truncated doc folders (${filteredTruncated().length})`, "");
-			for (const t of filteredTruncated()) lines.push(`- \`${t.folder}/\` reached the ${t.limit}-file scan limit`);
-			lines.push("");
-		}
-		if (filteredOpenTasks().length) {
-			lines.push(`## Open tasks (${filteredOpenTasks().length})`, "");
-			for (const t of filteredOpenTasks()) lines.push(`- [ ] ${t.ticket ? `**${t.ticket}** ` : ""}${t.text} (\`${rel(t.path)}:${t.line}\`)`);
-			lines.push("");
-		}
-		if (filteredCitations().length) {
-			lines.push(`## Code citations (${filteredCitations().length})`, "");
-			for (const c of filteredCitations()) lines.push(`- [${c.kind}] \`${rel(c.docPath)}:${c.docLine}\` — ${c.text}`);
-			lines.push("");
-		}
-		if (filteredOrphans().length) {
-			lines.push(`## Unused attachments (${filteredOrphans().length})`, "");
-			for (const p of filteredOrphans()) lines.push(`- \`${rel(p)}\``);
-			lines.push("");
-		}
-		if (registries().length) {
-			lines.push("## Registries", "");
-			for (const r of registries()) lines.push(`- ${r.title}: ${r.counted ? `${r.done} of ${r.total} done` : count(r.total, "row")}`);
-			lines.push("");
-		}
+		const s = activePath() ? size() : null;
+		const report = formatHealthReport({
+			workspaceName: name,
+			mode: healthMode(),
+			activeTicketKey: activeTicketKey(),
+			query: healthQuery(),
+			rel,
+			activeScript:
+				activePath() && s
+					? {
+							path: activePath()!,
+							bytes: s.bytes,
+							codeLines: s.codeLines,
+							historyEntries: s.historyEntries,
+							limits: limits(),
+							findingsCount: filteredActiveFindings().length,
+						}
+					: null,
+			projectFiles: filteredProjectFiles(),
+			checks: filteredChecks(),
+			docIssues: filteredDocIssues(),
+			schemaDrift: filteredSchemaDrift(),
+			undocRefs: filteredUndocRefs(),
+			truncated: filteredTruncated(),
+			openTasks: filteredOpenTasks(),
+			citations: filteredCitations(),
+			orphans: filteredOrphans(),
+			registries: filteredRegistries(),
+		});
 		const { copyText } = await import("../commands");
-		await copyText(lines.join("\n").trimEnd() + "\n", "Copied Health report as Markdown.");
+		await copyText(report, "Copied Health report as Markdown.");
 	};
 
 	const docIssueFixLabel = (issue: WorkspaceDocIssue) =>
@@ -1133,7 +1171,6 @@ export function Health() {
 			el.addEventListener("keydown", onTaskSpace, true);
 		};
 	};
-	const fileState = (file: { exists: boolean; untouched?: boolean }) => (!file.exists ? "missing" : file.untouched ? "still the template text" : "written");
 
 	/** Reusable VS Code-style collapsible section chrome for both tabs. */
 	const Section = (props: {
@@ -1213,7 +1250,7 @@ export function Health() {
 							class="check-row health-row clickable"
 							key={`${issue.path}:${issue.line}:${issue.kind}:${issue.message}`}
 							label={issue.message}
-							title={`${relativeTo(state.workspace?.root, issue.path)}:${issue.line} — ${issue.message}\nClick or press Enter to open.${issue.fix ? ` Menu key offers: ${docIssueFixTitle(issue).toLowerCase()}.` : ""}`}
+							title={`${relativeInWorkspace(issue.path)}:${issue.line} — ${issue.message}\nClick or press Enter to open.${issue.fix ? ` Menu key offers: ${docIssueFixTitle(issue).toLowerCase()}.` : ""}`}
 							onActivate={() => void openFile(issue.path, { reveal: { line: issue.line, column: issue.column } })}
 							onMenu={(at) => void docIssueMenu(issue, at)}
 						>
@@ -1300,7 +1337,7 @@ export function Health() {
 							class="check-row health-row clickable"
 							key={`undoc:${ref.path}:${ref.line}:${ref.object}`}
 							label={`${ref.object} (${baseName(ref.path)}:${ref.line})`}
-							title={`Undocumented table ${ref.object} queried at ${relativeTo(state.workspace?.root, ref.path)}:${ref.line}.\nClick or press Enter to open. Menu key offers Create schema doc or Add to database.csv.`}
+							title={`Undocumented table ${ref.object} queried at ${relativeInWorkspace(ref.path)}:${ref.line}.\nClick or press Enter to open. Menu key offers Create schema doc or Add to database.csv.`}
 							onActivate={() => void openFile(ref.path, { reveal: { line: ref.line } })}
 							onMenu={(at) => void undocRefMenu(ref, at)}
 						>
@@ -1326,7 +1363,7 @@ export function Health() {
 										type="button"
 										class="link"
 										tabindex={-1}
-										title={`Add ${ref.object} to registries/database.csv citing ${relativeTo(state.workspace?.root, ref.path)}`}
+										title={`Add ${ref.object} to registries/database.csv citing ${relativeInWorkspace(ref.path)}`}
 										onClick={(e) => (e.stopPropagation(), void addUndocRefToDatabaseCsv(ref))}
 									>
 										+ CSV
@@ -1400,7 +1437,7 @@ export function Health() {
 							class="check-row health-row task-check-row clickable"
 							key={`${task.path}:${task.line}:${task.offset}`}
 							label={task.text}
-							title={`${task.ticket ? `${task.ticket} — ` : ""}${relativeTo(state.workspace?.root, task.path)}:${task.line}\nEnter opens at line ${task.line}; Space ticks the box; menu key has both.`}
+							title={`${task.ticket ? `${task.ticket} — ` : ""}${relativeInWorkspace(task.path)}:${task.line}\nEnter opens at line ${task.line}; Space ticks the box; menu key has both.`}
 							onActivate={() => void openFile(task.path, { reveal: { line: task.line } })}
 							onKeep={() => void openFile(task.path, { keep: true, reveal: { line: task.line } })}
 							onMenu={(at) => void openTaskMenu(task, at)}
@@ -1727,7 +1764,7 @@ export function Health() {
 													{(p) => (
 														<Row
 															class="meter-row sized clickable"
-															key={p.name}
+															key={`${p.name}:${p.line}`}
 															label={`${p.name}, ${count(p.lines, "line")}`}
 															title={`${p.name}: ${count(p.lines, "line")}. Click it, or press Enter on it, to go to it.`}
 															onActivate={() => activePath() && void openFile(activePath()!, { reveal: { line: p.line } })}
@@ -1823,13 +1860,16 @@ export function Health() {
 										</section>
 									</Show>
 
+									<Show when={activeFileByRule().length > 0}>{renderFindingsSection()}</Show>
+
 									<Show
 										when={
 											activeFileView().schemaDrift.length === 0 &&
 											activeFileView().checks.length === 0 &&
 											activeFileView().citations.length === 0 &&
 											activeFileView().docIssues.length === 0 &&
-											activeFileView().openTasks.length === 0
+											activeFileView().openTasks.length === 0 &&
+											activeFileByRule().length === 0
 										}
 									>
 										<div class="health-clean ok">
@@ -1841,9 +1881,18 @@ export function Health() {
 														? "Try clearing the active filter to see all health checks."
 														: "Links, anchors, tables, citations, and tasks in this document look good."}
 												</p>
-												<Show when={projectSummary().attention > 0}>
-													<button type="button" class="link" onClick={() => chooseScope("project")}>
-														View Project Health ({projectSummary().warnings > 0 ? `${projectSummary().warnings} warnings` : `${projectSummary().attention} items`})
+												<Show
+													when={isFiltering()}
+													fallback={
+														<Show when={projectSummary().attention > 0}>
+															<button type="button" class="link" onClick={() => chooseScope("project")}>
+																View Project Health ({projectSummary().warnings > 0 ? count(projectSummary().warnings, "warning") : count(projectSummary().attention, "item")})
+															</button>
+														</Show>
+													}
+												>
+													<button type="button" class="link" onClick={clearHealthFilters}>
+														Clear filter
 													</button>
 												</Show>
 											</div>
@@ -1900,7 +1949,16 @@ export function Health() {
 											<Icon name="pass" />
 											<div class="health-clean-copy">
 												<strong>{isFiltering() ? "No matching issues in this file" : "No schema drift or undocumented tables"}</strong>
-												<p>All tables queried in this file match your documented schema.</p>
+												<p>
+													{isFiltering()
+														? "Try clearing the active filter to see all health checks."
+														: "All tables queried in this file match your documented schema."}
+												</p>
+												<Show when={isFiltering()}>
+													<button type="button" class="link" onClick={clearHealthFilters}>
+														Clear filter
+													</button>
+												</Show>
 											</div>
 										</div>
 									</Show>
@@ -1947,8 +2005,17 @@ export function Health() {
 										<div class="health-clean ok">
 											<Icon name="pass" />
 											<div class="health-clean-copy">
-												<strong>Table reads cleanly</strong>
-												<p>No formatting or parsing issues detected in this file.</p>
+												<strong>{isFiltering() ? "No matching issues in this table" : "Table reads cleanly"}</strong>
+												<p>
+													{isFiltering()
+														? "Try clearing the active filter to see all table checks."
+														: "No formatting or parsing issues detected in this file."}
+												</p>
+												<Show when={isFiltering()}>
+													<button type="button" class="link" onClick={clearHealthFilters}>
+														Clear filter
+													</button>
+												</Show>
 											</div>
 										</div>
 									</Show>
@@ -1971,11 +2038,24 @@ export function Health() {
 										<div class="health-clean ok">
 											<Icon name="pass" />
 											<div class="health-clean-copy">
-												<strong>No findings in this file</strong>
-												<p>Switch to Project to review workspace-wide docs, schema drift, and open tasks.</p>
-												<button type="button" class="link" onClick={() => chooseScope("project")}>
-													View Project Health
-												</button>
+												<strong>{isFiltering() ? "No matching findings in this file" : "No findings in this file"}</strong>
+												<p>
+													{isFiltering()
+														? "Try clearing the active filter to see all findings."
+														: "Switch to Project to review workspace-wide docs, schema drift, and open tasks."}
+												</p>
+												<Show
+													when={isFiltering()}
+													fallback={
+														<button type="button" class="link" onClick={() => chooseScope("project")}>
+															View Project Health
+														</button>
+													}
+												>
+													<button type="button" class="link" onClick={clearHealthFilters}>
+														Clear filter
+													</button>
+												</Show>
 											</div>
 										</div>
 									</Show>
@@ -2088,7 +2168,7 @@ export function Health() {
 					</Show>
 
 					{/* 3. Work & links */}
-					<Show when={hasWork()}>
+					<Show when={hasWork() && (!isFiltering() || filteredChecks().length > 0)}>
 						<Section
 							id="work"
 							title="Work"
@@ -2225,7 +2305,7 @@ export function Health() {
 											class="check-row health-row clickable"
 											key={imgPath}
 											label={baseName(imgPath)}
-											title={`Unused attachment ${relativeTo(state.workspace?.root, imgPath)}. Click to preview${isPrimaryReadOnly() ? "." : "; Delete moves to trash."}`}
+											title={`Unused attachment ${relativeInWorkspace(imgPath)}. Click to preview${isPrimaryReadOnly() ? "." : "; Delete moves to trash."}`}
 											onActivate={() => void openFile(imgPath)}
 											onMenu={(at) => void orphanMenu(imgPath, at)}
 											onKey={(e) => {
@@ -2259,17 +2339,17 @@ export function Health() {
 					</Show>
 
 					{/* 9. Registries */}
-					<Show when={registries().length > 0 && healthMode() !== "warnings"}>
+					<Show when={filteredRegistries().length > 0}>
 						<Section
 							id="registries"
 							title="Registries"
 							tooltip="Each registry under the docs folder, with how many of its rows are done"
-							badge={registries().length}
+							badge={filteredRegistries().length}
 							open={secOpen("registries")}
 							onToggle={() => toggleSec("registries")}
 						>
 							<Rows class="health-rows" role="listbox" label="How far each registry has come">
-								<For each={registries()}>
+								<For each={filteredRegistries()}>
 									{(r) => (
 										<Row
 											class="meter-row sized clickable"
@@ -2293,27 +2373,41 @@ export function Health() {
 					</Show>
 
 					{/* 10. Project setup files (auto-open when any missing/template, collapsed when all written) */}
-					<Show when={projectFiles().length > 0}>
+					<Show when={filteredProjectFiles().length > 0}>
 						<Section
 							id="project"
 							title="Project"
 							tooltip="Project setup files (project.toml, README, AGENTS, STATE)"
-							badge={projectFilesAttention() > 0 ? `${projectFilesAttention()} to set up` : `${projectFiles().length}/${projectFiles().length}`}
-							badgeTone={projectFilesAttention() > 0 ? "warn" : "ok"}
+							badge={
+								countProjectFileAttention(filteredProjectFiles()) > 0
+									? `${countProjectFileAttention(filteredProjectFiles())} to set up`
+									: `${filteredProjectFiles().length}/${filteredProjectFiles().length}`
+							}
+							badgeTone={countProjectFileAttention(filteredProjectFiles()) > 0 ? "warn" : "ok"}
 							open={secOpen("projectFiles")}
 							onToggle={() => toggleSec("projectFiles")}
 						>
 							<Rows class="health-rows" role="listbox" label="The project's files">
-								<For each={projectFiles()}>
+								<For each={filteredProjectFiles()}>
 									{(file) => {
 										const info = projectDocLabel(file);
 										const label = info?.label ?? file.name;
+										const lockedMissing = () => !canActivateProjectFile(file, isPrimaryReadOnly());
 										return (
 											<Row
-												class="meter-row compact clickable"
+												class={lockedMissing() ? "meter-row compact" : "meter-row compact clickable"}
 												key={file.name}
-												title={file.exists ? `${label} (${file.name}): ${fileState(file)}. ${file.path}` : `${label} (${file.name}) is missing. Click it, or press Enter on it, to create it.`}
-												onActivate={() => (file.exists ? void openFile(file.path) : void setUpProject())}
+												title={
+													file.exists
+														? `${label} (${file.name}): ${formatProjectFileState(file)}. ${file.path}`
+														: lockedMissing()
+															? `${label} (${file.name}) is missing. Primary folder is read-only.`
+															: `${label} (${file.name}) is missing. Click it, or press Enter on it, to create it.`
+												}
+												onActivate={() => {
+													if (file.exists) void openFile(file.path);
+													else if (!isPrimaryReadOnly()) void setUpProject();
+												}}
 											>
 												<span class="health-project-label">
 													<span>{label}</span>
@@ -2340,6 +2434,33 @@ export function Health() {
 								</For>
 							</Rows>
 						</Section>
+					</Show>
+
+					<Show
+						when={
+							isFiltering() &&
+							filteredTruncated().length === 0 &&
+							filteredSchemaDrift().length === 0 &&
+							filteredChecks().length === 0 &&
+							filteredCitations().length === 0 &&
+							filteredDocIssues().length === 0 &&
+							filteredOpenTasks().length === 0 &&
+							filteredUndocRefs().length === 0 &&
+							filteredOrphans().length === 0 &&
+							filteredRegistries().length === 0 &&
+							filteredProjectFiles().length === 0
+						}
+					>
+						<div class="health-clean">
+							<Icon name="filter" />
+							<div class="health-clean-copy">
+								<strong>No matching project items</strong>
+								<p>No warnings, tasks, registries, or project files match the active filter.</p>
+								<button type="button" class="link" onClick={clearHealthFilters}>
+									Clear filter
+								</button>
+							</div>
+						</div>
 					</Show>
 				</Show>
 			</div>

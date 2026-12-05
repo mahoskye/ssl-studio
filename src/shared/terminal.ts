@@ -99,21 +99,24 @@ export function shouldTerminalAllowShellCommand(commandId: string | undefined): 
 	return Boolean(commandId && TERMINAL_ESCAPE_COMMANDS.has(commandId));
 }
 
-function parseHexRgb(hex: string): [number, number, number] | null {
-	const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(hex.trim());
+function parseHexRgba(hex: string): [number, number, number, number] | null {
+	if (typeof hex !== "string") return null;
+	const m = /^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(hex.trim());
 	if (!m) return null;
 	const raw = m[1]!;
-	if (raw.length === 3) {
+	if (raw.length === 3 || raw.length === 4) {
 		return [
 			parseInt(raw[0]! + raw[0]!, 16),
 			parseInt(raw[1]! + raw[1]!, 16),
 			parseInt(raw[2]! + raw[2]!, 16),
+			raw.length === 4 ? parseInt(raw[3]! + raw[3]!, 16) : 255,
 		];
 	}
 	return [
 		parseInt(raw.slice(0, 2), 16),
 		parseInt(raw.slice(2, 4), 16),
 		parseInt(raw.slice(4, 6), 16),
+		raw.length === 8 ? parseInt(raw.slice(6, 8), 16) : 255,
 	];
 }
 
@@ -122,9 +125,24 @@ function toHex(r: number, g: number, b: number): string {
 	return `#${byte(r)}${byte(g)}${byte(b)}`;
 }
 
+/** Converts 3/4/6/8-digit hex into an opaque #rrggbb color, compositing alpha over `underBg` when present. */
+function resolveOpaqueHex(hex: string, underBg: string, fallback: string): string {
+	const fg = parseHexRgba(hex);
+	if (!fg) return fallback;
+	if (fg[3] >= 255) return toHex(fg[0], fg[1], fg[2]);
+	const bg = parseHexRgba(underBg);
+	if (!bg) return toHex(fg[0], fg[1], fg[2]);
+	const a = fg[3] / 255;
+	return toHex(
+		fg[0] * a + bg[0] * (1 - a),
+		fg[1] * a + bg[1] * (1 - a),
+		fg[2] * a + bg[2] * (1 - a),
+	);
+}
+
 function blendHex(a: string, b: string, weightA: number): string {
-	const ca = parseHexRgb(a);
-	const cb = parseHexRgb(b);
+	const ca = parseHexRgba(a);
+	const cb = parseHexRgba(b);
 	if (!ca || !cb) return a;
 	const w = Math.max(0, Math.min(1, weightA));
 	return toHex(
@@ -136,10 +154,11 @@ function blendHex(a: string, b: string, weightA: number): string {
 
 /** Gently pushes `color` toward `target` until it clears `minContrast` against `bg`. */
 function ensureContrast(color: string, bg: string, target: string, minContrast = TEXT): string {
-	const cur = contrast(color, bg);
-	if (Number.isNaN(cur) || cur >= minContrast) return color;
+	const opaque = resolveOpaqueHex(color, bg, target);
+	const cur = contrast(opaque, bg);
+	if (Number.isNaN(cur) || cur >= minContrast) return opaque;
 	for (let step = 1; step <= 20; step++) {
-		const candidate = blendHex(target, color, step / 20);
+		const candidate = blendHex(target, opaque, step / 20);
 		if (contrast(candidate, bg) >= minContrast) return candidate;
 	}
 	return target;
@@ -148,10 +167,11 @@ function ensureContrast(color: string, bg: string, target: string, minContrast =
 /**
  * Builds a complete 16-color xterm.js theme harmonized with SSL Studio's active theme tokens.
  * Ensures primary text and ANSI semantic colors maintain WCAG AA contrast (>= 4.5:1) against
- * `--panel-bg` in both dark and light themes across all 27 built-in themes.
+ * `--panel-bg` in both dark and light themes across all 27 built-in themes and imported VS Code themes
+ * (including 4/8-digit alpha hex tokens).
  */
 export function buildXtermTheme(tokens: TerminalThemeInput): XtermPalette {
-	const bg = tokens.panelBg || "#1e1b18";
+	const bg = resolveOpaqueHex(tokens.panelBg || "#1e1b18", "#1e1b18", "#1e1b18");
 	const bgLum = luminance(bg);
 	const isDark = Number.isNaN(bgLum) ? true : bgLum < 0.32;
 	const liftTarget = isDark ? "#f6f4f0" : "#151311";
@@ -183,9 +203,11 @@ export function buildXtermTheme(tokens: TerminalThemeInput): XtermPalette {
 	const white = isDark ? fg : blendHex(bg, "#ffffff", 0.65);
 	const brightWhite = isDark ? strong : blendHex(bg, "#ffffff", 0.35);
 
-	const cursor = ensureContrast(tokens.accent, bg, liftTarget, 3.0);
-	const selectionBg = blendHex(tokens.selected, tokens.accent, 0.72);
-	const selectionInactiveBg = blendHex(tokens.selected, bg, 0.65);
+	const accentOpaque = resolveOpaqueHex(tokens.accent, bg, liftTarget);
+	const selectedOpaque = resolveOpaqueHex(tokens.selected, bg, isDark ? "#35302a" : "#d8d3cb");
+	const cursor = ensureContrast(accentOpaque, bg, liftTarget, 3.0);
+	const selectionBg = blendHex(selectedOpaque, accentOpaque, 0.72);
+	const selectionInactiveBg = blendHex(selectedOpaque, bg, 0.65);
 
 	return {
 		background: bg,
@@ -213,9 +235,125 @@ export function buildXtermTheme(tokens: TerminalThemeInput): XtermPalette {
 	};
 }
 
-/** Strips common ANSI escape sequences so plain-text checks or accessibility announcements stay readable. */
+/** Extracts a concise shell display name from a POSIX or Windows executable path. */
 export function shortShellName(shellPath: string): string {
 	const cleaned = shellPath.replace(/\\/g, "/").replace(/\/+$/, "");
 	const base = cleaned.slice(cleaned.lastIndexOf("/") + 1);
 	return base.replace(/\.(exe|cmd|bat)$/i, "") || "shell";
+}
+
+/** Normalizes line endings for piped (non-PTY) shell input so CRLF never becomes double LF (`\n\n`). */
+export function normalizePipedTerminalInput(data: string): string {
+	return data.replace(/\r\n|\r/g, "\n");
+}
+
+const STRIPPED_TERMINAL_ENV_KEYS = new Set([
+	"OPENCODE_SERVER_PASSWORD",
+	"OPENCODE_PASSWORD",
+	"OPENCODE_CONFIG_CONTENT",
+]);
+
+/** Builds a clean shell environment: preserves user env, strips sensitive IDE secrets/selftest flags, and sets terminal metadata. */
+export function sanitizeTerminalEnv(
+	rawEnv: Record<string, string | undefined>,
+	platform: NodeJS.Platform = typeof process !== "undefined" ? process.platform : "linux",
+): Record<string, string> {
+	const env: Record<string, string> = {};
+	for (const [k, v] of Object.entries(rawEnv)) {
+		if (typeof v !== "string") continue;
+		if (STRIPPED_TERMINAL_ENV_KEYS.has(k) || k.startsWith("SSL_STUDIO_SELFTEST")) continue;
+		env[k] = v;
+	}
+	env.TERM = "xterm-256color";
+	env.COLORTERM = "truecolor";
+	env.TERM_PROGRAM = "SSL Studio";
+	if (!env.LANG && platform !== "win32") env.LANG = "en_US.UTF-8";
+	return env;
+}
+
+/** Builds the Windows process-tree termination command for a shell PID (shell-free argv). */
+export function windowsKillTreeCommand(pid: number): string[] {
+	return ["taskkill", "/PID", String(Math.trunc(pid)), "/T", "/F"];
+}
+
+/** Defense-in-depth URL scheme allowlist for xterm WebLinksAddon clicks. */
+export function isSafeTerminalLink(uri: string): boolean {
+	return typeof uri === "string" && /^https?:\/\//i.test(uri.trim());
+}
+
+/** Formats a quiet one-line ANSI startup advisory when opening a shell inside a Read-Only workspace folder (ADR 0056). */
+export function formatReadOnlyTerminalAdvisory(folderName: string): string {
+	const safeName = folderName.replace(/[\x00-\x1f\x7f]/g, "").trim() || "this folder";
+	return `\x1b[2m[Note: "${safeName}" is marked Read-Only in SSL Studio; OS shell commands are not restricted.]\x1b[0m\r\n`;
+}
+
+export type TerminalKeyEventLike = {
+	key: string;
+	ctrlKey: boolean;
+	metaKey: boolean;
+	altKey: boolean;
+	shiftKey: boolean;
+};
+
+/**
+ * Resolves the effective shortcut string shown for `Terminal: Find` under Q4:
+ * default is `Ctrl+F` (Win/Linux) or `Cmd+F` (Mac) unless overridden or unbound in `state.settings.keys`.
+ */
+export function resolveTerminalFindKeySpec(mac: boolean, overrides?: Record<string, string>): string | null {
+	const entries = overrides ? Object.entries(overrides) : [];
+	const customBind = entries.find(([, cmd]) => cmd === "terminal-find")?.[0]?.trim().toLowerCase();
+	if (customBind) return customBind;
+	const defaultKeys = mac ? ["cmd+f", "ctrl+f"] : ["ctrl+f"];
+	const defaultTouched = entries.some(([k, v]) => defaultKeys.includes(k.trim().toLowerCase()) && v !== "terminal-find");
+	if (defaultTouched) return null;
+	return mac ? "cmd+f" : "ctrl+f";
+}
+
+/** Returns true when `ev` matches the default `Ctrl+F` / `Cmd+F` Terminal Find binding and the user has not remapped or unbound it. */
+export function shouldHandleTerminalFindKey(
+	ev: TerminalKeyEventLike,
+	mac: boolean,
+	overrides?: Record<string, string>,
+): boolean {
+	const mod = mac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
+	if (!mod || ev.altKey || ev.shiftKey || ev.key.toLowerCase() !== "f") return false;
+	const expected = mac ? "cmd+f" : "ctrl+f";
+	return resolveTerminalFindKeySpec(mac, overrides) === expected;
+}
+
+export type TerminalKeyAction = "find" | "copy-and-clear" | "copy" | "native-paste" | "pass";
+
+/**
+ * Classifies terminal-local keyboard shortcuts (Q2 Option C & Q4 Option A):
+ * - Find: `Ctrl+F` / `Cmd+F` unless remapped or unbound in user `keys`
+ * - Copy: `Cmd+C` (Mac), `Ctrl+Shift+C` (Linux/Win), or `Ctrl+C` when text is selected (clears selection so next `Ctrl+C` sends SIGINT)
+ * - Paste: `Cmd+V` (Mac), `Ctrl+Shift+V` (Linux/Win), and `Ctrl+V` (Linux/Win) yield to browser native `paste` without `preventDefault()`
+ */
+export function classifyTerminalKeyAction(
+	ev: TerminalKeyEventLike,
+	opts: { mac: boolean; hasSelection: boolean; overrides?: Record<string, string> },
+): TerminalKeyAction {
+	const key = ev.key.toLowerCase();
+	if (shouldHandleTerminalFindKey(ev, opts.mac, opts.overrides)) return "find";
+
+	if (opts.mac) {
+		if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && key === "c") return "copy";
+		if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && key === "v") return "native-paste";
+		return "pass";
+	}
+
+	if (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey && key === "c") return "copy";
+	if (ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey && key === "c" && opts.hasSelection) return "copy-and-clear";
+	if (ev.ctrlKey && !ev.altKey && !ev.metaKey && key === "v") return "native-paste";
+	return "pass";
+}
+
+/** WAI-ARIA listbox navigation index helper for the terminal tabs rail (ADR 0010). */
+export function nextTerminalListboxIndex(current: number, key: string, count: number): number | null {
+	if (count <= 0) return null;
+	if (key === "Home") return 0;
+	if (key === "End") return count - 1;
+	if (key === "ArrowDown") return (current + 1) % count;
+	if (key === "ArrowUp") return (current - 1 + count) % count;
+	return null;
 }

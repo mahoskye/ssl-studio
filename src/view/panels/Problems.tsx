@@ -11,20 +11,26 @@ import { docIssueCode } from "../../shared/contextMenu";
 import { baseName, dirName } from "../../shared/paths";
 import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
 import { Menu } from "../Menu";
-import { focusRowsBelow, Row, Rows } from "./Rows";
+import { focusRowsBelow, Row, Rows, type Point } from "./Rows";
+import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
 import { serverDown, serverSilent } from "./server";
 import { FileMark } from "../FileMark";
 import {
 	buildProblemTableRows,
 	DEFAULT_SEVERITY_FILTER,
 	diagnosticMatchesQuery,
+	formatProblemCopyText,
+	INITIAL_PROBLEMS_FOLD_STATE,
 	isProjectProblemsOpen,
 	isSeverityFiltered,
 	nextTableSort,
 	partitionProblems,
+	reduceProblemsFoldState,
 	severityAllowed,
 	tallyDiagnostics,
 	type ProblemFileGroup,
+	type ProblemsFoldAction,
+	type ProblemsFoldState,
 	type ProblemsSeverityFilter,
 	type ProblemsSourceScope,
 	type ProblemsTableSort,
@@ -62,10 +68,12 @@ function collectMergedProblems(): { uri: string; path: string; canonPath: string
 		const fsPath = canonical(path);
 		const entry = byPath.get(fsPath) ?? { uri, path, canonPath: fsPath, list: [] };
 		for (const d of list) {
+			const dedupKey = problemDedupKey(fsPath, d.line, d.column ?? 1, d.code ?? "", d.message);
+			if (seenKeys.has(dedupKey)) continue;
+			seenKeys.add(dedupKey);
 			entry.list.push(d);
-			seenKeys.add(problemDedupKey(fsPath, d.line, d.column ?? 1, d.code ?? "", d.message));
 		}
-		byPath.set(fsPath, entry);
+		if (entry.list.length) byPath.set(fsPath, entry);
 	}
 	// Fold workspace-wide doc audit issues (broken #heading anchors, malformed YAML, ADR 0008 tables,
 	// code citations, duplicate headings, schema drift, orphan & stale docs) into Problems under
@@ -144,9 +152,17 @@ const [severityFilter, setSeverityFilter] = createSignal<ProblemsSeverityFilter>
 const [problemsQuery, setProblemsQuery] = createSignal("");
 const [viewMode, setViewMode] = createSignal<ProblemsViewMode>("tree");
 const [tableSort, setTableSort] = createSignal<ProblemsTableSort>({ key: "priority", dir: "asc" });
-const [currentCollapsed, setCurrentCollapsed] = createSignal(false);
-const [collapsedProjectUris, setCollapsedProjectUris] = createSignal<ReadonlySet<string>>(new Set());
-const [projectOpenOverride, setProjectOpenOverride] = createSignal<boolean | null>(null);
+const [foldState, setFoldState] = createSignal<ProblemsFoldState>(INITIAL_PROBLEMS_FOLD_STATE);
+const dispatchFold = (action: ProblemsFoldAction) => setFoldState((prev) => reduceProblemsFoldState(prev, action));
+const currentCollapsed = () => foldState().currentCollapsed;
+const collapsedProjectUris = () => foldState().collapsedProjectUris;
+const projectOpenOverride = () => foldState().projectOpenOverride;
+const setCurrentCollapsed = (next: boolean | ((v: boolean) => boolean)) => {
+	setFoldState((prev) => {
+		const want = typeof next === "function" ? next(prev.currentCollapsed) : next;
+		return want !== prev.currentCollapsed ? reduceProblemsFoldState(prev, { type: "toggleCurrent" }) : prev;
+	});
+};
 const problemsFilterBox = filterToggle(problemsQuery, setProblemsQuery);
 let lastProblemsRoot: string | undefined;
 
@@ -175,16 +191,11 @@ const clearAllProblemsFilters = () => {
 
 const collapseAllProblems = () => {
 	const merged = collectMergedProblems();
-	const next = new Set<string>();
-	for (const e of merged) next.add(e.uri);
-	setCurrentCollapsed(true);
-	setCollapsedProjectUris(next);
+	dispatchFold({ type: "collapseAll", uris: merged.map((e) => e.uri) });
 };
 
 const expandAllProblems = () => {
-	setCurrentCollapsed(false);
-	setCollapsedProjectUris(new Set<string>());
-	setProjectOpenOverride(true);
+	dispatchFold({ type: "expandAll" });
 };
 
 /**
@@ -292,10 +303,8 @@ export function Problems() {
 				setProblemsScope("all");
 				setActiveFileOnly(false);
 				setSeverityFilter({ ...DEFAULT_SEVERITY_FILTER });
-				setProblemsQuery("");
-				setCurrentCollapsed(false);
-				setCollapsedProjectUris(new Set<string>());
-				setProjectOpenOverride(null);
+				problemsFilterBox.clear();
+				dispatchFold({ type: "resetWorkspace" });
 			}
 		},
 	);
@@ -313,12 +322,52 @@ export function Problems() {
 	);
 	// When switching to a different active file, expand its group so its diagnostics are immediately visible.
 	createEffect(activePath, () => {
-		setCurrentCollapsed(false);
+		dispatchFold({ type: "activeFileChanged" });
 	});
+	// When typing a new filter query, auto-expand file groups once so matches surface immediately;
+	// subsequent chevron clicks and Collapse All remain fully responsive while filtering (B2).
+	createEffect(
+		problemsQuery,
+		() => {
+			dispatchFold({ type: "queryChanged" });
+		},
+		{ defer: true },
+	);
 
 	const rel = (uri: string) => {
 		if (isUntitled(uri)) return displayName(uri);
 		return relativeInWorkspace(problemPath(uri));
+	};
+
+	const openProblemMenu = async (uri: string, diag: Diagnostic, at: Point) => {
+		const OPEN = "Open";
+		const COPY_MSG = "Copy message";
+		const COPY_FULL = "Copy message with location";
+		const COPY_CODE = diag.code ? `Copy rule code (${diag.code})` : "";
+		const items: RowMenuEntry[] = [
+			OPEN,
+			"separator",
+			COPY_MSG,
+			COPY_FULL,
+			...(COPY_CODE ? [COPY_CODE] : []),
+		];
+		const picked = await chooseFromMenu(`${SEVERITY[diag.severity]} at line ${diag.line}`, items, at);
+		if (!picked) return;
+		if (picked === OPEN) {
+			await openFile(problemPath(uri), {
+				reveal: { line: diag.line, column: diag.column, endLine: diag.endLine, endColumn: diag.endColumn },
+			});
+			return;
+		}
+		const { copyText } = await import("../commands");
+		const display = rel(uri);
+		if (picked === COPY_MSG) {
+			await copyText(formatProblemCopyText(diag, display, "message"), "Copied problem message.");
+		} else if (picked === COPY_FULL) {
+			await copyText(formatProblemCopyText(diag, display, "full"), "Copied problem with location.");
+		} else if (COPY_CODE && picked === COPY_CODE) {
+			await copyText(formatProblemCopyText(diag, display, "code"), `Copied rule code ${diag.code}.`);
+		}
 	};
 
 	const openCanonPaths = createMemo(() => {
@@ -358,7 +407,7 @@ export function Problems() {
 	});
 
 	const hasActiveTextOrSevFilter = () => Boolean(problemsQuery().trim()) || isSeverityFiltered(severityFilter());
-	const currentOpen = () => !currentCollapsed() || Boolean(problemsQuery().trim());
+	const currentOpen = () => !currentCollapsed();
 	const projectSectionOpen = () =>
 		isProjectProblemsOpen(filteredPartition(), projectOpenOverride(), hasActiveTextOrSevFilter(), currentOpen());
 
@@ -388,14 +437,9 @@ export function Problems() {
 		return { path, name, dir };
 	});
 
-	const isProjectFileCollapsed = (uri: string) => !problemsQuery().trim() && collapsedProjectUris().has(uri);
+	const isProjectFileCollapsed = (uri: string) => collapsedProjectUris().has(uri);
 	const toggleProjectFile = (uri: string) => {
-		setCollapsedProjectUris((prev) => {
-			const next = new Set(prev);
-			if (next.has(uri)) next.delete(uri);
-			else next.add(uri);
-			return next;
-		});
+		dispatchFold({ type: "toggleProjectFile", uri });
 	};
 
 	const renderTally = (tally: ProblemTally) => (
@@ -536,6 +580,7 @@ export function Problems() {
 																		reveal: { line: diag.line, column: diag.column, endLine: diag.endLine, endColumn: diag.endColumn },
 																	});
 																}}
+																onMenu={(at) => void openProblemMenu(group().uri, d(), at)}
 															>
 																<SeverityMark severity={d().severity} />
 																<span class="label">{d().message}</span>
@@ -582,7 +627,7 @@ export function Problems() {
 										class="problems-divider"
 										aria-expanded={projectSectionOpen() ? "true" : "false"}
 										title={projectSectionOpen() ? "Collapse other project files" : "Expand other project files"}
-										onClick={() => setProjectOpenOverride(!projectSectionOpen())}
+										onClick={() => dispatchFold({ type: "toggleProjectSection", currentlyOpen: projectSectionOpen() })}
 									>
 										<Icon name={projectSectionOpen() ? "chevron-down" : "chevron-right"} class="twisty" />
 										<span class="problems-divider-label">Other project files</span>
@@ -645,6 +690,7 @@ export function Problems() {
 																				reveal: { line: diag.line, column: diag.column, endLine: diag.endLine, endColumn: diag.endColumn },
 																			});
 																		}}
+																		onMenu={(at) => void openProblemMenu(uri(), d(), at)}
 																	>
 																		<SeverityMark severity={d().severity} />
 																		<span class="label">{d().message}</span>
@@ -732,6 +778,7 @@ export function Problems() {
 															},
 														})
 													}
+													onMenu={(at) => void openProblemMenu(item.uri, item.diagnostic, at)}
 												>
 													<span class="pt-cell pt-sev">
 														<SeverityMark severity={item.diagnostic.severity} />
@@ -741,6 +788,9 @@ export function Problems() {
 													<span class="pt-cell pt-file">
 														<FileMark name={item.fileName} />
 														<span class="pt-file-name">{item.fileName}</span>
+														<Show when={item.dirPath}>
+															<span class="pt-file-dir">{item.dirPath}</span>
+														</Show>
 														<span class="pt-file-loc">
 															[{item.diagnostic.line}, {item.diagnostic.column}]
 														</span>

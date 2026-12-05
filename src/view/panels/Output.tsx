@@ -6,14 +6,20 @@ import {
 	countOutputByChannel,
 	DEFAULT_OUTPUT_LEVEL_FILTER,
 	filterOutputEntries,
+	formatOutputBoolPref,
 	formatOutputForCopy,
+	isOutputChannelId,
 	isOutputLevelFiltered,
 	OUTPUT_CHANNEL_MAP,
 	OUTPUT_CHANNELS,
+	OUTPUT_TIMESTAMPS_KEY,
+	OUTPUT_WORD_WRAP_KEY,
+	parseOutputBoolPref,
 	type OutputChannelSelection,
 	type OutputLevel,
 	type OutputLevelFilter,
 } from "../../shared/outputChannels";
+import { recall, remember } from "../graph/canvas";
 import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
 import { Icon } from "../Icon";
 import { Menu } from "../Menu";
@@ -37,6 +43,10 @@ export function endFollower() {
 		scrolled(box: { scrollHeight: number; scrollTop: number; clientHeight: number }) {
 			following = box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END;
 		},
+		/** Re-enables tail-following (e.g., when unlocking Scroll Lock or switching channels). */
+		follow() {
+			following = true;
+		},
 		/** Whether a line that has just arrived is to be shown. */
 		following: () => following,
 	};
@@ -47,12 +57,24 @@ const [selectedChannel, setSelectedChannel] = createSignal<OutputChannelSelectio
 const [levelFilter, setLevelFilter] = createSignal<OutputLevelFilter>({ ...DEFAULT_OUTPUT_LEVEL_FILTER });
 const [outputQuery, setOutputQuery] = createSignal("");
 const [scrollLocked, setScrollLocked] = createSignal(false);
-const [wordWrap, setWordWrap] = createSignal(true);
-const [showTimestamps, setShowTimestamps] = createSignal(true);
+const [wordWrap, setWordWrapSignal] = createSignal(parseOutputBoolPref(recall(OUTPUT_WORD_WRAP_KEY), true));
+const [showTimestamps, setShowTimestampsSignal] = createSignal(parseOutputBoolPref(recall(OUTPUT_TIMESTAMPS_KEY), true));
 const outputFilterBox = filterToggle(outputQuery, setOutputQuery);
 
+export function setOutputWordWrap(next: boolean) {
+	setWordWrapSignal(next);
+	remember(OUTPUT_WORD_WRAP_KEY, formatOutputBoolPref(next));
+}
+
+export function setOutputShowTimestamps(next: boolean) {
+	setShowTimestampsSignal(next);
+	remember(OUTPUT_TIMESTAMPS_KEY, formatOutputBoolPref(next));
+}
+
+export { selectedChannel as outputSelectedChannel, scrollLocked as outputScrollLocked, setScrollLocked as setOutputScrollLocked, wordWrap as outputWordWrap, showTimestamps as outputShowTimestamps };
+
 export function selectOutputChannel(channel: OutputChannelSelection) {
-	setSelectedChannel(channel);
+	setSelectedChannel(channel === "all" || isOutputChannelId(channel) ? channel : "all");
 }
 
 const isOutputFiltering = () => isOutputLevelFiltered(levelFilter()) || Boolean(outputQuery().trim());
@@ -162,8 +184,8 @@ export function OutputHeaderActions() {
 					{ label: "Show Warnings", checked: levelFilter().warn, run: () => toggleLevel("warn") },
 					{ label: "Show Info", checked: levelFilter().info, run: () => toggleLevel("info") },
 					"separator",
-					{ label: "Word Wrap", checked: wordWrap(), run: () => setWordWrap((v) => !v) },
-					{ label: "Show Timestamps", checked: showTimestamps(), run: () => setShowTimestamps((v) => !v) },
+					{ label: "Word Wrap", checked: wordWrap(), run: () => setOutputWordWrap(!wordWrap()) },
+					{ label: "Show Timestamps", checked: showTimestamps(), run: () => setOutputShowTimestamps(!showTimestamps()) },
 					{ label: "Copy Output", run: () => void copyVisibleOutput() },
 					...(isOutputFiltering()
 						? [
@@ -188,12 +210,24 @@ export function Output() {
 	const entries = createMemo(visibleOutputEntries);
 	const channelTotal = createMemo(() => {
 		const ch = selectedChannel();
-		return ch === "all" ? state.outputEntries.length : state.outputEntries.filter((e) => e.channel === ch).length;
+		return countOutputByChannel(state.outputEntries)[ch];
 	});
 
+	let prevChannel: OutputChannelSelection = selectedChannel();
+	let prevLocked = scrollLocked();
 	createEffect(
-		() => [entries().length, selectedChannel(), scrollLocked()] as const,
-		([_len, _ch, locked]) => {
+		() => {
+			const list = entries();
+			return [list.length, list[list.length - 1]?.id ?? 0, selectedChannel(), scrollLocked()] as const;
+		},
+		([_len, _lastId, ch, locked]) => {
+			const channelChanged = ch !== prevChannel;
+			const unlocked = prevLocked && !locked;
+			prevChannel = ch;
+			prevLocked = locked;
+			if (channelChanged || unlocked) {
+				end.follow();
+			}
 			if (!locked && box && end.following()) {
 				queueMicrotask(() => {
 					if (box && !scrollLocked()) box.scrollTop = box.scrollHeight;
@@ -286,19 +320,22 @@ export function Output() {
 					}
 				>
 					<For each={entries()} keyed={(e) => e.id}>
-						{(entry) => (
-							<div class={`output-line level-${entry().level}`} data-output-entry-channel={entry().channel}>
-								<Show when={showTimestamps()}>
-									<span class="output-time">{entry().time}</span>
-								</Show>
-								<Show when={selectedChannel() === "all"}>
-									<span class={`output-ch ch-${entry().channel}`} title={OUTPUT_CHANNEL_MAP[entry().channel].label}>
-										{OUTPUT_CHANNEL_MAP[entry().channel].shortLabel}
-									</span>
-								</Show>
-								<span class="output-text">{entry().text}</span>
-							</div>
-						)}
+						{(entry) => {
+							const ch = () => (isOutputChannelId(entry().channel) ? entry().channel : "studio");
+							return (
+								<div class={`output-line level-${entry().level}`} data-output-entry-channel={ch()}>
+									<Show when={showTimestamps()}>
+										<span class="output-time">{entry().time}</span>
+									</Show>
+									<Show when={selectedChannel() === "all"}>
+										<span class={`output-ch ch-${ch()}`} title={OUTPUT_CHANNEL_MAP[ch()].label}>
+											{OUTPUT_CHANNEL_MAP[ch()].shortLabel}
+										</span>
+									</Show>
+									<span class="output-text">{entry().text}</span>
+								</div>
+							);
+						}}
 					</For>
 				</Show>
 			</div>

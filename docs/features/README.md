@@ -65,10 +65,10 @@ panels.
 | `W3` | [CSV & Tables](csv-registries-and-table-editor.md) | `PASS (61/61)` | Lossless text-backed CSV/TSV/TAB grid, registry checks (0019) |
 | `W3` | [Blocks & Graph](blocks-view-and-call-graph.md) | `PASS (64/64)` | SSL Blocks projection & ELK workspace call graph (0002, 0011) |
 | `W3` | [Planning Mode](planning-mode-and-flowcharts.md) | `PASS (69/69)` | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
-| `W4` | Agent & Tidy | `Pending` | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |
-| `W4` | Health & Diag | `Pending` | Health, Problems, Output channels, Document Outline (0018, 0047) |
-| `W4` | Reference | `Pending` | Built-in SSL reference catalog & Read Assist (0003, 0032) |
-| `W4` | Terminal & Self | `Pending` | Integrated PTY terminal, system info & IDE self-test (0001) |
+| `W4` | [Agent & Tidy](agent-integration-and-tidy.md) | `PASS (66/66)` | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |
+| `W4` | [Health & Diag](health-problems-and-output.md) | `PASS (65/65)` | Health, Problems, Output channels, Document Outline (0018, 0047) |
+| `W4` | [Reference](reference-panel-and-read-assist.md) | `PASS (58/58)` | Built-in SSL reference catalog & Read Assist (0003, 0032) |
+| `W4` | [Terminal & Self](integrated-terminal-and-selftest.md) | `PASS (59/59)` | Integrated PTY terminal, system info & IDE self-test (0001) |
 
 ---
 
@@ -145,18 +145,18 @@ below:
     ADRs: `0005`, `0011`, `0032`, `0033`.
 
 ### Wave 4 — Agent, Diagnostics, Reference & Terminal
-15. **`agent-integration-and-tidy`** (`docs/features/agent-integration-and-tidy.md`):
+15. **`agent-integration-and-tidy`** (`docs/features/agent-integration-and-tidy.md` — **PASS 66/66**):
     `src/bun/{agent,agentRuntime,agentThreads,tools,frames}.ts`,
     `src/shared/agentModels.ts`, `src/view/agent/*`.
-    ADRs: `0004`, `0013`, `0052`, `0053`.
-16. **`health-problems-and-output`** (`docs/features/health-problems-and-output.md`):
+    ADRs: `0004`, `0013`, `0052`, `0053`, `0056`.
+16. **`health-problems-and-output`** (`docs/features/health-problems-and-output.md` — **PASS 65/65**):
     `src/shared/{outline,outputChannels,jsonCheck,xmlCheck}.ts`,
     `src/view/panels/{Health,healthModel,Problems,problemsModel,Output,Objects}.*`.
     ADRs: `0003`, `0015`, `0018`, `0032`, `0047`.
-17. **`reference-panel-and-read-assist`** (`docs/features/reference-panel-and-read-assist.md`):
+17. **`reference-panel-and-read-assist`** (`docs/features/reference-panel-and-read-assist.md` — **PASS 58/58**):
     `src/shared/{referenceCatalog,readAssist,codeTokens,lexicalTokens}.ts`,
     `src/view/panels/{Reference,server}.*`. ADRs: `0003`, `0032`.
-18. **`integrated-terminal-and-selftest`** (`docs/features/integrated-terminal-and-selftest.md`):
+18. **`integrated-terminal-and-selftest`** (`docs/features/integrated-terminal-and-selftest.md` — **PASS 59/59**):
     `src/bun/{terminal,system}.ts`, `src/shared/terminal.ts`,
     `src/view/panels/Terminal.tsx`, `src/view/selftest*.ts`.
     ADRs: `0001`, `0032`, `0056`.

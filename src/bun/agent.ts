@@ -529,7 +529,7 @@ export class Agent implements AgentRuntime {
 		}
 	}
 
-	private teardown(emitOff: boolean) {
+	private teardown(emitOff: boolean, clearFailed = false) {
 		this.startEpoch++;
 		this.workspaceEpoch++;
 		this.starting = undefined;
@@ -570,11 +570,11 @@ export class Agent implements AgentRuntime {
 				this.dyingProcs.delete(proc);
 			});
 		}
-		if (emitOff && this.status.state !== "failed") this.setStatus({ state: "off" });
+		if (emitOff && (clearFailed || this.status.state !== "failed")) this.setStatus({ state: "off" });
 	}
 
 	stop() {
-		this.teardown(true);
+		this.teardown(true, true);
 	}
 
 	dispose() {
@@ -1139,6 +1139,7 @@ export class Agent implements AgentRuntime {
 					tokens,
 					cost,
 					error: error ? String(error.message ?? JSON.stringify(error)) : undefined,
+					...(waiter.blocked ? { blocked: waiter.blocked } : {}),
 					...(!waiter.blocked && parts.length ? { parts } : {}),
 				};
 			} finally {

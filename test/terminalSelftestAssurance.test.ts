@@ -1,0 +1,1179 @@
+// Comprehensive deterministic backend, shared-policy, browser-host, system-integration,
+// and selftest-runner assurance tests for Integrated Terminal & Self-Test
+// (docs/features/integrated-terminal-and-selftest.md).
+// Cross-platform CI safe (Linux, macOS, Windows): cleans up all processes before rmSync.
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { BOUNDARY, contrast, TEXT } from "../src/shared/contrast";
+import { allOklchThemes } from "../src/shared/oklchTheme";
+import {
+	buildXtermTheme,
+	clampTerminalSize,
+	classifyTerminalKeyAction,
+	formatReadOnlyTerminalAdvisory,
+	isSafeTerminalLink,
+	nextTerminalListboxIndex,
+	normalizePipedTerminalInput,
+	resolveTerminalFindKeySpec,
+	sanitizeTerminalEnv,
+	shortShellName,
+	shouldHandleTerminalFindKey,
+	shouldTerminalAllowShellCommand,
+	windowsKillTreeCommand,
+} from "../src/shared/terminal";
+import { createBackend, type Host } from "../src/bun/backend";
+import {
+	explorerSelectArgument,
+	fileUriForDbus,
+	openFileCommand,
+	portalScheme,
+	resetSystemDarkCache,
+	revealFileCommand,
+	SYSTEM_DARK_CACHE_TTL_MS,
+	systemPrefersDark,
+} from "../src/bun/system";
+import {
+	detectShellProfiles,
+	FLUSH_INTERVAL_MS,
+	FLUSH_MAX_CHARS,
+	MAX_TERMINALS,
+	TerminalManager,
+} from "../src/bun/terminal";
+import { startWebHost } from "../src/bun/web";
+import { SELFTEST_XDG_DIRS, selftestEnv, wipeSelftestScratch } from "../scripts/selftest";
+import { CLIPBOARD_NOTE, consoleNotes, passOn, readErrBlock, UNEXPLAINED_NOTE } from "../scripts/selftestConsole";
+import { closeUnsupported, escapeWindowTitleRegex, requestClose } from "../scripts/window-close";
+import darkClassic from "../src/view/themes/studio-dark.json";
+import lightClassic from "../src/view/themes/studio-light.json";
+
+const REPO_ROOT = resolve(import.meta.dir, "..");
+const readSrc = (rel: string) => readFileSync(join(REPO_ROOT, rel), "utf8").replace(/\r\n/g, "\n");
+
+function makeTempDir(prefix: string): string {
+	return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function safeRmDir(dir: string): void {
+	try {
+		rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+	} catch {
+		// Windows shell child processes may briefly hold cwd handles after async SIGTERM/taskkill.
+	}
+}
+
+function makeFakeHost(opts: { onQuit?: () => void; restrictPaths?: boolean } = {}) {
+	const events: { event: string; payload: unknown }[] = [];
+	let quits = 0;
+	const host: Host = {
+		app: "0.1.0-test",
+		kind: opts.restrictPaths ? "browser" : "app",
+		restrictPaths: opts.restrictPaths,
+		quit: () => {
+			quits++;
+			opts.onQuit?.();
+		},
+		emit: (event, payload) => {
+			events.push({ event, payload });
+		},
+		pick: async () => null,
+		trash: async () => {},
+		clipboard: () => {},
+	};
+	return { host, events, quits: () => quits };
+}
+
+async function waitFor(pred: () => boolean, timeoutMs = 15_000, stepMs = 40): Promise<boolean> {
+	const end = Date.now() + timeoutMs;
+	while (Date.now() < end) {
+		if (pred()) return true;
+		await Bun.sleep(stepMs);
+	}
+	return pred();
+}
+
+// ============================================================================
+// 1. Pure Shared Terminal Contracts, Keyboard Policies & 27-Theme WCAG AA
+// ============================================================================
+describe("Integrated Terminal — Pure Shared Contracts (src/shared/terminal.ts)", () => {
+	// Generated via pairwise.py (36 rows covering 60/60 pairs across cols x rows x mode)
+	const CLAMP_PAIRWISE: { cols: number; rows: number; mode: "pty" | "pipe" }[] = [
+		{ cols: 400, rows: 24, mode: "pty" },
+		{ cols: 10, rows: 150, mode: "pipe" },
+		{ cols: 80, rows: 999, mode: "pipe" },
+		{ cols: Number.NaN, rows: 4, mode: "pty" },
+		{ cols: 20, rows: Number.POSITIVE_INFINITY, mode: "pty" },
+		{ cols: 999, rows: 1, mode: "pipe" },
+		{ cols: Number.NaN, rows: Number.POSITIVE_INFINITY, mode: "pipe" },
+		{ cols: 400, rows: 1, mode: "pty" },
+		{ cols: 80, rows: 24, mode: "pty" },
+		{ cols: 20, rows: 4, mode: "pipe" },
+		{ cols: 999, rows: 999, mode: "pty" },
+		{ cols: 10, rows: 24, mode: "pipe" },
+		{ cols: 400, rows: 150, mode: "pty" },
+		{ cols: 10, rows: Number.POSITIVE_INFINITY, mode: "pty" },
+		{ cols: Number.NaN, rows: 999, mode: "pipe" },
+		{ cols: 400, rows: 4, mode: "pipe" },
+		{ cols: 80, rows: 150, mode: "pipe" },
+		{ cols: 20, rows: 1, mode: "pipe" },
+		{ cols: 999, rows: 24, mode: "pty" },
+		{ cols: Number.NaN, rows: 150, mode: "pty" },
+		{ cols: 999, rows: Number.POSITIVE_INFINITY, mode: "pipe" },
+		{ cols: 20, rows: 999, mode: "pty" },
+		{ cols: 10, rows: 1, mode: "pipe" },
+		{ cols: 80, rows: 4, mode: "pipe" },
+		{ cols: Number.NaN, rows: 24, mode: "pipe" },
+		{ cols: 999, rows: 150, mode: "pty" },
+		{ cols: 80, rows: Number.POSITIVE_INFINITY, mode: "pipe" },
+		{ cols: 10, rows: 4, mode: "pty" },
+		{ cols: 400, rows: 999, mode: "pipe" },
+		{ cols: 80, rows: 1, mode: "pipe" },
+		{ cols: 20, rows: 150, mode: "pty" },
+		{ cols: 20, rows: 24, mode: "pipe" },
+		{ cols: 10, rows: 999, mode: "pipe" },
+		{ cols: 400, rows: Number.POSITIVE_INFINITY, mode: "pty" },
+		{ cols: 999, rows: 4, mode: "pipe" },
+		{ cols: Number.NaN, rows: 1, mode: "pty" },
+	];
+
+	test("[KNOB-03][CTR-04] pairwise 36-row clampTerminalSize matrix enforces [20..400] x [4..150] integer bounds", () => {
+		for (const row of CLAMP_PAIRWISE) {
+			const res = clampTerminalSize(row.cols, row.rows);
+			expect(Number.isInteger(res.cols)).toBe(true);
+			expect(Number.isInteger(res.rows)).toBe(true);
+			expect(res.cols).toBeGreaterThanOrEqual(20);
+			expect(res.cols).toBeLessThanOrEqual(400);
+			expect(res.rows).toBeGreaterThanOrEqual(4);
+			expect(res.rows).toBeLessThanOrEqual(150);
+			if (!Number.isFinite(row.cols)) expect(res.cols).toBe(80);
+			if (!Number.isFinite(row.rows)) expect(res.rows).toBe(24);
+		}
+		expect(shortShellName("")).toBe("shell");
+		expect(shortShellName("///")).toBe("shell");
+		expect(shortShellName("C:\\Program Files\\PowerShell\\7\\pwsh.exe")).toBe("pwsh");
+		expect(shortShellName("C:\\Windows\\System32\\script.BAT")).toBe("script");
+		expect(shortShellName("/opt/homebrew/bin/fish/")).toBe("fish");
+	});
+
+	test("[REQ-06][CTR-04] shouldTerminalAllowShellCommand enforces exact 9-command escape allowlist", () => {
+		const allowed = [
+			"terminal",
+			"terminal-new",
+			"terminal-find",
+			"toggle-panel",
+			"toggle-panel-maximize",
+			"command-palette",
+			"zoom-in",
+			"zoom-out",
+			"zoom-reset",
+		];
+		for (const cmd of allowed) expect(shouldTerminalAllowShellCommand(cmd), cmd).toBe(true);
+		for (const denied of [
+			undefined,
+			"",
+			"save",
+			"close",
+			"search",
+			"explorer",
+			"debug-continue",
+			"debug-step-over",
+			"copy-designer",
+			"toggle-sidebar",
+			"menu-bar",
+		]) {
+			expect(shouldTerminalAllowShellCommand(denied), String(denied)).toBe(false);
+		}
+	});
+
+	test("[REQ-07][REQ-08][KNOB-07][CTR-06] Q2 Option C & Q4 Option A: key classification for Ctrl+C/V/Shift+V/Cmd+C/V and overrideable Ctrl+F", () => {
+		const mk = (key: string, mods: Partial<{ ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean }> = {}) => ({
+			key,
+			ctrlKey: Boolean(mods.ctrlKey),
+			metaKey: Boolean(mods.metaKey),
+			altKey: Boolean(mods.altKey),
+			shiftKey: Boolean(mods.shiftKey),
+		});
+
+		// Linux/Win copy: Ctrl+C with selection copies AND clears selection so next Ctrl+C sends SIGINT
+		expect(classifyTerminalKeyAction(mk("c", { ctrlKey: true }), { mac: false, hasSelection: true })).toBe("copy-and-clear");
+		expect(classifyTerminalKeyAction(mk("c", { ctrlKey: true }), { mac: false, hasSelection: false })).toBe("pass");
+		expect(classifyTerminalKeyAction(mk("C", { ctrlKey: true, shiftKey: true }), { mac: false, hasSelection: false })).toBe("copy");
+		expect(classifyTerminalKeyAction(mk("C", { ctrlKey: true, shiftKey: true }), { mac: false, hasSelection: true })).toBe("copy");
+
+		// Linux/Win paste (Q2 Option C): BOTH Ctrl+V and Ctrl+Shift+V yield to native paste
+		expect(classifyTerminalKeyAction(mk("v", { ctrlKey: true }), { mac: false, hasSelection: false })).toBe("native-paste");
+		expect(classifyTerminalKeyAction(mk("V", { ctrlKey: true, shiftKey: true }), { mac: false, hasSelection: false })).toBe("native-paste");
+		// Alt+Ctrl+V is NOT paste (passes through)
+		expect(classifyTerminalKeyAction(mk("v", { ctrlKey: true, altKey: true }), { mac: false, hasSelection: false })).toBe("pass");
+
+		// macOS: Cmd+C copies, Cmd+V native-pastes, physical Ctrl+C ALWAYS passes through as SIGINT even with selection
+		expect(classifyTerminalKeyAction(mk("c", { metaKey: true }), { mac: true, hasSelection: true })).toBe("copy");
+		expect(classifyTerminalKeyAction(mk("v", { metaKey: true }), { mac: true, hasSelection: false })).toBe("native-paste");
+		expect(classifyTerminalKeyAction(mk("c", { ctrlKey: true }), { mac: true, hasSelection: true })).toBe("pass");
+		expect(classifyTerminalKeyAction(mk("v", { ctrlKey: true }), { mac: true, hasSelection: false })).toBe("pass");
+
+		// Q4 Option A: Ctrl+F (Linux/Win) / Cmd+F (Mac) opens Terminal Find unless remapped or unbound
+		expect(shouldHandleTerminalFindKey(mk("f", { ctrlKey: true }), false, {})).toBe(true);
+		expect(classifyTerminalKeyAction(mk("f", { ctrlKey: true }), { mac: false, hasSelection: false, overrides: {} })).toBe("find");
+		expect(resolveTerminalFindKeySpec(false, {})).toBe("ctrl+f");
+		expect(shouldHandleTerminalFindKey(mk("f", { metaKey: true }), true, {})).toBe(true);
+		expect(resolveTerminalFindKeySpec(true, {})).toBe("cmd+f");
+
+		// Unbinding ctrl+f reclaims readline Ctrl+F
+		expect(shouldHandleTerminalFindKey(mk("f", { ctrlKey: true }), false, { "ctrl+f": "" })).toBe(false);
+		expect(classifyTerminalKeyAction(mk("f", { ctrlKey: true }), { mac: false, hasSelection: false, overrides: { "ctrl+f": "" } })).toBe("pass");
+		expect(resolveTerminalFindKeySpec(false, { "ctrl+f": "" })).toBeNull();
+
+		// Remapping terminal-find to another chord releases bare Ctrl+F and reports custom key label
+		const remapped = { "ctrl+shift+k": "terminal-find" };
+		expect(shouldHandleTerminalFindKey(mk("f", { ctrlKey: true }), false, remapped)).toBe(false);
+		expect(resolveTerminalFindKeySpec(false, remapped)).toBe("ctrl+shift+k");
+		expect(shouldHandleTerminalFindKey(mk("f", { metaKey: true }), true, { "cmd+f": "" })).toBe(false);
+		expect(resolveTerminalFindKeySpec(true, { "cmd+f": "" })).toBeNull();
+	});
+
+	test("[ERR-05][CTR-02][CTR-03][CTR-06][REQ-03][REQ-18] pure helpers: CRLF input, env stripping, taskkill argv, link safety, RO advisory, listbox nav", () => {
+		// B4b: CRLF never doubles into \n\n in piped fallback
+		expect(normalizePipedTerminalInput("echo a\r\necho b\r\n")).toBe("echo a\necho b\n");
+		expect(normalizePipedTerminalInput("ls\rpwd\n")).toBe("ls\npwd\n");
+		expect(normalizePipedTerminalInput("a\r\n\r\nb")).toBe("a\n\nb");
+
+		// B4c: sensitive IDE env vars stripped, terminal env vars set
+		const cleanLinux = sanitizeTerminalEnv(
+			{
+				PATH: "/usr/bin",
+				OPENCODE_SERVER_PASSWORD: "secret-password",
+				OPENCODE_PASSWORD: "secret-password-2",
+				OPENCODE_CONFIG_CONTENT: '{"apiKey":"x"}',
+				SSL_STUDIO_SELFTEST: "/tmp/report.json",
+				SSL_STUDIO_SELFTEST_CYCLE: "1",
+				SSL_STUDIO_SELFTEST_CLOSE: "1",
+				USER: "dev",
+			},
+			"linux",
+		);
+		expect(cleanLinux.PATH).toBe("/usr/bin");
+		expect(cleanLinux.USER).toBe("dev");
+		expect(cleanLinux.OPENCODE_SERVER_PASSWORD).toBeUndefined();
+		expect(cleanLinux.OPENCODE_PASSWORD).toBeUndefined();
+		expect(cleanLinux.OPENCODE_CONFIG_CONTENT).toBeUndefined();
+		expect(cleanLinux.SSL_STUDIO_SELFTEST).toBeUndefined();
+		expect(cleanLinux.SSL_STUDIO_SELFTEST_CYCLE).toBeUndefined();
+		expect(cleanLinux.SSL_STUDIO_SELFTEST_CLOSE).toBeUndefined();
+		expect(cleanLinux.TERM).toBe("xterm-256color");
+		expect(cleanLinux.COLORTERM).toBe("truecolor");
+		expect(cleanLinux.TERM_PROGRAM).toBe("SSL Studio");
+		expect(cleanLinux.LANG).toBe("en_US.UTF-8");
+
+		const cleanWin = sanitizeTerminalEnv({ PATH: "C:\\Windows" }, "win32");
+		expect(cleanWin.LANG).toBeUndefined();
+
+		// Windows tree kill argv
+		expect(windowsKillTreeCommand(4321)).toEqual(["taskkill", "/PID", "4321", "/T", "/F"]);
+
+		// WebLinks scheme allowlist
+		expect(isSafeTerminalLink("https://example.com/docs")).toBe(true);
+		expect(isSafeTerminalLink("http://127.0.0.1:5190")).toBe(true);
+		expect(isSafeTerminalLink("HTTPS://EXAMPLE.COM")).toBe(true);
+		expect(isSafeTerminalLink("javascript:alert(1)")).toBe(false);
+		expect(isSafeTerminalLink("file:///etc/passwd")).toBe(false);
+		expect(isSafeTerminalLink("data:text/html,<h1>x</h1>")).toBe(false);
+		expect(isSafeTerminalLink("")).toBe(false);
+
+		// Q1: Read-Only startup advisory
+		const adv = formatReadOnlyTerminalAdvisory("RefLib\x1b[31m\n");
+		expect(adv).toContain('Note: "RefLib[31m" is marked Read-Only in SSL Studio; OS shell commands are not restricted.');
+		expect(adv.endsWith("\r\n")).toBe(true);
+		expect(formatReadOnlyTerminalAdvisory("   ")).toContain('"this folder"');
+
+		// B8: WAI-ARIA listbox nav
+		expect(nextTerminalListboxIndex(0, "ArrowDown", 3)).toBe(1);
+		expect(nextTerminalListboxIndex(2, "ArrowDown", 3)).toBe(0);
+		expect(nextTerminalListboxIndex(0, "ArrowUp", 3)).toBe(2);
+		expect(nextTerminalListboxIndex(2, "Home", 3)).toBe(0);
+		expect(nextTerminalListboxIndex(0, "End", 3)).toBe(2);
+		expect(nextTerminalListboxIndex(0, "Tab", 3)).toBeNull();
+		expect(nextTerminalListboxIndex(0, "ArrowDown", 0)).toBeNull();
+	});
+
+	test("[REQ-10][CTR-05] buildXtermTheme meets WCAG AA across all 27 built-in themes (incl. Split Warm) AND 4/8-digit alpha hex imported themes", () => {
+		const allThemes = [
+			...allOklchThemes().map((t) => ({
+				name: t.name,
+				tokens: {
+					panelBg: t.studio.panelBg,
+					fg: t.studio.fg,
+					strongFg: t.studio.strongFg,
+					muted: t.studio.muted,
+					accent: t.studio.accent,
+					selected: t.studio.selected,
+					error: t.studio.error,
+					warning: t.studio.warning,
+					info: t.studio.info,
+					ok: t.studio.ok,
+				},
+			})),
+			{
+				name: "classic-dark",
+				tokens: {
+					panelBg: darkClassic.colors["panel.background"] ?? darkClassic.colors["sideBar.background"]!,
+					fg: darkClassic.colors["sideBar.foreground"]!,
+					strongFg: darkClassic.colors["tab.activeForeground"]!,
+					muted: darkClassic.colors["descriptionForeground"]!,
+					accent: darkClassic.colors["focusBorder"]!,
+					selected: darkClassic.colors["list.activeSelectionBackground"]!,
+					error: darkClassic.colors["editorError.foreground"]!,
+					warning: darkClassic.colors["editorWarning.foreground"]!,
+					info: darkClassic.colors["editorInfo.foreground"] ?? darkClassic.colors["focusBorder"]!,
+					ok: darkClassic.colors["testing.iconPassed"]!,
+				},
+			},
+			{
+				name: "classic-light",
+				tokens: {
+					panelBg: lightClassic.colors["panel.background"] ?? lightClassic.colors["sideBar.background"]!,
+					fg: lightClassic.colors["sideBar.foreground"]!,
+					strongFg: lightClassic.colors["tab.activeForeground"]!,
+					muted: lightClassic.colors["descriptionForeground"]!,
+					accent: lightClassic.colors["focusBorder"]!,
+					selected: lightClassic.colors["list.activeSelectionBackground"]!,
+					error: lightClassic.colors["editorError.foreground"]!,
+					warning: lightClassic.colors["editorWarning.foreground"]!,
+					info: lightClassic.colors["editorInfo.foreground"] ?? lightClassic.colors["focusBorder"]!,
+					ok: lightClassic.colors["testing.iconPassed"]!,
+				},
+			},
+		];
+		expect(allThemes.length).toBe(27);
+		expect(allThemes.some((t) => /split warm/i.test(t.name))).toBe(true);
+
+		const readableKeys = [
+			"foreground",
+			"red",
+			"green",
+			"yellow",
+			"blue",
+			"magenta",
+			"cyan",
+			"brightBlack",
+			"brightRed",
+			"brightGreen",
+			"brightYellow",
+			"brightBlue",
+			"brightMagenta",
+			"brightCyan",
+		] as const;
+
+		for (const { name, tokens } of allThemes) {
+			const pal = buildXtermTheme(tokens);
+			for (const k of readableKeys) {
+				expect(contrast(pal[k], pal.background), `${name}.${k}`).toBeGreaterThanOrEqual(TEXT);
+			}
+			expect(contrast(pal.cursor, pal.background), `${name}.cursor`).toBeGreaterThanOrEqual(BOUNDARY);
+			expect(contrast(pal.foreground, pal.selectionBackground), `${name}.selection`).toBeGreaterThanOrEqual(TEXT);
+		}
+
+		// B7 ratchet: 4-digit (#rgba) and 8-digit (#rrggbbaa) alpha hex tokens from imported VS Code themes
+		// must composite cleanly to opaque #rrggbb and clear WCAG AA (no NaN bypass!)
+		for (const imported of [
+			{
+				label: "dark-8hex",
+				tokens: {
+					panelBg: "#1b1d23ff",
+					fg: "#99999988",
+					strongFg: "#ffffffcc",
+					muted: "#77777799",
+					accent: "#5566ffaa",
+					selected: "#264f7888",
+					error: "#cc333399",
+					warning: "#bb992299",
+					info: "#3377cc99",
+					ok: "#33aa5599",
+				},
+			},
+			{
+				label: "light-4hex",
+				tokens: {
+					panelBg: "#f8f6f2",
+					fg: "#5558",
+					strongFg: "#111e",
+					muted: "#888a",
+					accent: "#44fb",
+					selected: "#cde8",
+					error: "#c44a",
+					warning: "#970a",
+					info: "#26ca",
+					ok: "#284a",
+				},
+			},
+		]) {
+			const pal = buildXtermTheme(imported.tokens);
+			expect(pal.background).toMatch(/^#[0-9a-f]{6}$/);
+			expect(pal.selectionBackground).toMatch(/^#[0-9a-f]{6}$/);
+			for (const k of readableKeys) {
+				expect(pal[k], `${imported.label}.${k}`).toMatch(/^#[0-9a-f]{6}$/);
+				expect(contrast(pal[k], pal.background), `${imported.label}.${k}`).toBeGreaterThanOrEqual(TEXT);
+			}
+			expect(contrast(pal.cursor, pal.background), `${imported.label}.cursor`).toBeGreaterThanOrEqual(BOUNDARY);
+		}
+	});
+});
+
+// ============================================================================
+// 2. Real Backend TerminalManager (PTY, Pipe, Teardown, Flood, State Machine)
+// ============================================================================
+describe("Integrated Terminal — Backend TerminalManager (src/bun/terminal.ts)", () => {
+	test("[REQ-01] detectShellProfiles finds valid host shells and ignores directory $SHELL on POSIX", () => {
+		const profiles = detectShellProfiles();
+		expect(profiles.length).toBeGreaterThanOrEqual(1);
+		expect(profiles.filter((p) => p.isDefault).length).toBe(1);
+		for (const p of profiles) {
+			expect(p.id.length).toBeGreaterThan(0);
+			expect(p.shell.length).toBeGreaterThan(0);
+		}
+		if (process.platform !== "win32") {
+			const prevShell = process.env.SHELL;
+			const dir = makeTempDir("ssl-term-shell-dir-");
+			try {
+				process.env.SHELL = dir;
+				const detected = detectShellProfiles();
+				expect(detected.some((p) => p.shell === dir)).toBe(false);
+				expect(detected.length).toBeGreaterThanOrEqual(1);
+			} finally {
+				if (prevShell === undefined) delete process.env.SHELL;
+				else process.env.SHELL = prevShell;
+				safeRmDir(dir);
+			}
+		}
+	});
+
+	test("[REQ-02][CTR-02][STATE-03] PTY/shell strips sensitive env vars, executes commands, and removes exited session from list() (Q5)", async () => {
+		const prevPass = process.env.OPENCODE_SERVER_PASSWORD;
+		const prevSelf = process.env.SSL_STUDIO_SELFTEST;
+		process.env.OPENCODE_SERVER_PASSWORD = "SUPER_SECRET_DO_NOT_LEAK";
+		process.env.SSL_STUDIO_SELFTEST = "/tmp/fake-selftest.json";
+
+		const dir = makeTempDir("ssl-term-env-");
+		let out = "";
+		let exited: { id: string; code: number | null } | null = null;
+		const manager = new TerminalManager({
+			onData: (_id, d) => {
+				out += d;
+			},
+			onExit: (id, code) => {
+				exited = { id, code };
+			},
+		});
+		try {
+			const info = manager.create({ cols: 90, rows: 26, title: "EnvCheck" }, dir);
+			expect(info.title).toBe("EnvCheck");
+			expect(info.cwd).toBe(dir);
+			expect(manager.list().map((t) => t.id)).toEqual([info.id]);
+
+			if (info.profileId === "pwsh" || info.profileId === "powershell") {
+				manager.write(info.id, 'Write-Output "PASS=[$env:OPENCODE_SERVER_PASSWORD] SELF=[$env:SSL_STUDIO_SELFTEST] PROG=[$env:TERM_PROGRAM]"; exit 0\r\n');
+			} else if (info.profileId === "cmd") {
+				manager.write(info.id, "echo PASS=[%OPENCODE_SERVER_PASSWORD%] SELF=[%SSL_STUDIO_SELFTEST%] PROG=[%TERM_PROGRAM%]\r\nexit 0\r\n");
+			} else {
+				manager.write(info.id, 'printf "PASS=[%s] SELF=[%s] PROG=[%s]\\n" "$OPENCODE_SERVER_PASSWORD" "$SSL_STUDIO_SELFTEST" "$TERM_PROGRAM"; exit 0\r');
+			}
+
+			expect(await waitFor(() => exited !== null, 20_000)).toBe(true);
+			expect(exited!.code).toBe(0);
+			expect(out).not.toContain("SUPER_SECRET_DO_NOT_LEAK");
+			expect(out).toContain("SSL Studio");
+			if (process.platform !== "win32") {
+				expect(out).toContain("PASS=[] SELF=[] PROG=[SSL Studio]");
+			}
+			// Q5: dead session removed from TerminalManager.sessions immediately after exit
+			expect(manager.list()).toEqual([]);
+		} finally {
+			manager.disposeAll();
+			if (prevPass === undefined) delete process.env.OPENCODE_SERVER_PASSWORD;
+			else process.env.OPENCODE_SERVER_PASSWORD = prevPass;
+			if (prevSelf === undefined) delete process.env.SSL_STUDIO_SELFTEST;
+			else process.env.SSL_STUDIO_SELFTEST = prevSelf;
+			safeRmDir(dir);
+		}
+	}, 25_000);
+
+	test("[ERR-05][REQ-02] piped fallback (forcePipe) normalizes CRLF input without double newlines and emits CRLF output", async () => {
+		const dir = makeTempDir("ssl-term-pipe-");
+		let out = "";
+		let exitCode: number | null | undefined;
+		const manager = new TerminalManager(
+			{
+				onData: (_id, d) => {
+					out += d;
+				},
+				onExit: (_id, code) => {
+					exitCode = code;
+				},
+			},
+			{ forcePipe: true },
+		);
+		try {
+			const info = manager.create({ cols: 80, rows: 24 }, dir);
+			expect(info.pty).toBe(false);
+			// Send CRLF commands; must not turn \r\n into \n\n
+			manager.write(info.id, "echo PIPE_LINE_1\r\necho PIPE_LINE_2\r\nexit 0\r\n");
+			expect(await waitFor(() => exitCode !== undefined, 15_000)).toBe(true);
+			expect(exitCode).toBe(0);
+			expect(out).toContain("PIPE_LINE_1");
+			expect(out).toContain("PIPE_LINE_2");
+			expect(out).toContain("\r\n");
+		} finally {
+			manager.disposeAll();
+			safeRmDir(dir);
+		}
+	}, 20_000);
+
+	test("[ERR-02][KNOB-01][ERR-01] TerminalManager rejects file/missing cwd and enforces MAX_TERMINALS = 12 with recovery", () => {
+		expect(MAX_TERMINALS).toBe(12);
+		expect(FLUSH_INTERVAL_MS).toBe(6);
+		expect(FLUSH_MAX_CHARS).toBe(16 * 1024);
+
+		const dir = makeTempDir("ssl-term-cap-");
+		const filePath = join(dir, "sample.ssl");
+		writeFileSync(filePath, ":RETURN 1;\n");
+		const manager = new TerminalManager({ onData: () => {}, onExit: () => {} }, { forcePipe: true });
+		try {
+			// B5: file path and non-existent path rejected cleanly before Bun.spawn
+			expect(() => manager.create({ cwd: filePath })).toThrow(/not a directory/i);
+			expect(() => manager.create({ cwd: join(dir, "does-not-exist") })).toThrow(/not a directory/i);
+
+			const ids: string[] = [];
+			for (let i = 0; i < MAX_TERMINALS; i++) {
+				ids.push(manager.create({ title: `T${i}` }, dir).id);
+			}
+			expect(manager.list().length).toBe(MAX_TERMINALS);
+			expect(() => manager.create({}, dir)).toThrow(/Maximum of 12 active terminals reached/);
+
+			// Killing one releases a slot immediately
+			manager.kill(ids[0]!);
+			expect(manager.list().length).toBe(MAX_TERMINALS - 1);
+			const replacement = manager.create({ title: "Recovered" }, dir);
+			expect(replacement.alive).toBe(true);
+			expect(manager.list().length).toBe(MAX_TERMINALS);
+		} finally {
+			manager.disposeAll();
+			safeRmDir(dir);
+		}
+	}, 25_000);
+
+	test("[ERR-06][KNOB-02] output burst coalescing and throwing onData callback do not crash pump or block exit", async () => {
+		const dir = makeTempDir("ssl-term-burst-");
+		let calls = 0;
+		let totalChars = 0;
+		let exited = false;
+		const manager = new TerminalManager(
+			{
+				onData: (_id, d) => {
+					calls++;
+					totalChars += d.length;
+					if (calls === 1) throw new Error("transient listener boom");
+				},
+				onExit: () => {
+					exited = true;
+				},
+			},
+			{ forcePipe: true },
+		);
+		try {
+			const info = manager.create({}, dir);
+			if (info.profileId === "pwsh" || info.profileId === "powershell") {
+				manager.write(info.id, '1..500 | ForEach-Object { "BURST_LINE_${_}_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" }; exit 0\r\n');
+			} else if (info.profileId === "cmd") {
+				manager.write(info.id, 'for /L %i in (1,1,400) do @echo LINE_%i_0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\r\nexit 0\r\n');
+			} else {
+				manager.write(info.id, 'i=0; while [ $i -lt 500 ]; do echo "BURST_LINE_${i}_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"; i=$((i+1)); done; exit 0\n');
+			}
+			expect(await waitFor(() => exited, 20_000)).toBe(true);
+			expect(totalChars).toBeGreaterThan(20_000);
+			expect(calls).toBeGreaterThanOrEqual(2);
+			expect(manager.list()).toEqual([]);
+		} finally {
+			manager.disposeAll();
+			safeRmDir(dir);
+		}
+	}, 25_000);
+
+	test("[ERR-04][CTR-03] POSIX PTY bridge reaps SIGHUP/SIGTERM-ignoring child process group with zero orphans", async () => {
+		if (process.platform === "win32") return;
+		const dir = makeTempDir("ssl-term-pgid-");
+		let out = "";
+		const manager = new TerminalManager({
+			onData: (_id, d) => {
+				out += d;
+			},
+			onExit: () => {},
+		});
+		try {
+			const info = manager.create({ cols: 80, rows: 24 }, dir);
+			if (!info.pty) return; // Host without python3
+			// Ignore SIGHUP and SIGTERM, print child PID, then sleep
+			manager.write(info.id, "trap '' HUP TERM; echo STUBBORN_PID=$$; sleep 30\r");
+			expect(await waitFor(() => /STUBBORN_PID=\d+/.test(out), 10_000)).toBe(true);
+			const childPid = Number(/STUBBORN_PID=(\d+)/.exec(out)![1]);
+			expect(childPid).toBeGreaterThan(1);
+
+			manager.kill(info.id);
+			expect(manager.list()).toEqual([]);
+
+			// Bridge escalates child PGID to SIGKILL within ~0.6s
+			const dead = await waitFor(() => {
+				try {
+					process.kill(childPid, 0);
+					return false;
+				} catch (err: any) {
+					return err?.code === "ESRCH";
+				}
+			}, 5_000, 80);
+			expect(dead).toBe(true);
+		} finally {
+			manager.disposeAll();
+			safeRmDir(dir);
+		}
+	}, 20_000);
+
+	test("[CTR-03][STATE-02] seeded deterministic state machine over TerminalManager create/write/resize/kill/disposeAll invariants", () => {
+		const dir = makeTempDir("ssl-term-fsm-");
+		const manager = new TerminalManager({ onData: () => {}, onExit: () => {} }, { forcePipe: true });
+		// Mulberry32 deterministic PRNG (seed = 0x5517e4)
+		let seed = 0x5517e4;
+		const nextRand = () => {
+			seed = (seed + 0x6d2b79f5) | 0;
+			let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+		const expectedIds = new Set<string>();
+		try {
+			for (let step = 0; step < 24; step++) {
+				const r = nextRand();
+				if (r < 0.4 && expectedIds.size < 4) {
+					const created = manager.create({ title: `S${step}`, cols: Math.round(nextRand() * 500), rows: Math.round(nextRand() * 200) }, dir);
+					expectedIds.add(created.id);
+				} else if (r < 0.65 && expectedIds.size > 0) {
+					const id = [...expectedIds][Math.floor(nextRand() * expectedIds.size)]!;
+					manager.write(id, `echo fsm_${step}\r\n`);
+					manager.resize(id, Math.round(nextRand() * 450), Math.round(nextRand() * 180));
+				} else if (r < 0.9 && expectedIds.size > 0) {
+					const id = [...expectedIds][Math.floor(nextRand() * expectedIds.size)]!;
+					manager.kill(id);
+					expectedIds.delete(id);
+				} else {
+					manager.disposeAll();
+					expectedIds.clear();
+				}
+				const liveIds = new Set(manager.list().map((t) => t.id));
+				for (const id of liveIds) expect(expectedIds.has(id)).toBe(true);
+				expect(liveIds.size).toBeLessThanOrEqual(MAX_TERMINALS);
+			}
+		} finally {
+			manager.disposeAll();
+			expect(manager.list()).toEqual([]);
+			safeRmDir(dir);
+		}
+	}, 25_000);
+});
+
+// ============================================================================
+// 3. Backend RPC, Multi-Root CWD/RO, Browser Host Tab Scoping & Atomic Selftest
+// ============================================================================
+describe("Integrated Terminal & Selftest — Backend RPC & Browser Web Host", () => {
+	// Generated via pairwise.py (10 rows covering 44/44 pairs across profile x cwd x title x workspace)
+	const SPAWN_PAIRWISE: {
+		profile: "default" | "explicit" | "unknown";
+		cwd: "primary" | "secondary" | "readonly";
+		title: "default" | "custom" | "blank";
+		workspace: "single" | "multi";
+	}[] = [
+		{ profile: "explicit", cwd: "primary", title: "blank", workspace: "multi" },
+		{ profile: "default", cwd: "readonly", title: "default", workspace: "single" },
+		{ profile: "unknown", cwd: "secondary", title: "custom", workspace: "multi" },
+		{ profile: "unknown", cwd: "primary", title: "default", workspace: "single" },
+		{ profile: "explicit", cwd: "readonly", title: "custom", workspace: "multi" },
+		{ profile: "default", cwd: "secondary", title: "blank", workspace: "multi" },
+		{ profile: "explicit", cwd: "secondary", title: "default", workspace: "multi" },
+		{ profile: "unknown", cwd: "readonly", title: "blank", workspace: "single" },
+		{ profile: "default", cwd: "primary", title: "custom", workspace: "single" },
+		{ profile: "explicit", cwd: "readonly", title: "custom", workspace: "single" },
+	];
+
+	test("[REQ-03][KNOB-04][CTR-01][CTR-02][ERR-02][STATE-04] backend terminalCreate enforces open workspace, directory cwd, multi-root pairwise matrix, and live vs full-switch teardown", async () => {
+		const sandbox = makeTempDir("ssl-term-rpc-");
+		const primary = join(sandbox, "primary");
+		const secondary = join(sandbox, "secondary");
+		const roDir = join(sandbox, "readonly-lib");
+		const otherWs = join(sandbox, "other-ws");
+		mkdirSync(primary, { recursive: true });
+		mkdirSync(secondary, { recursive: true });
+		mkdirSync(roDir, { recursive: true });
+		mkdirSync(otherWs, { recursive: true });
+		const sampleFile = join(primary, "Unit01.ssl");
+		writeFileSync(sampleFile, ":RETURN 1;\n");
+
+		const { host, events } = makeFakeHost();
+		const be = createBackend(host);
+		try {
+			// Q3: no workspace open -> terminalCreate MUST reject
+			await expect(be.api.terminalCreate()).rejects.toThrow(/no workspace open/i);
+			await expect(be.api.terminalCreate({ cwd: primary })).rejects.toThrow(/no workspace open/i);
+
+			// Open primary workspace
+			await be.api.openFolder(primary);
+			const profs = await be.api.terminalProfiles();
+			expect(profs.length).toBeGreaterThanOrEqual(1);
+			const defaultProf = profs[0]!;
+
+			// B5: file path, missing path, and outside-workspace path rejected cleanly
+			await expect(be.api.terminalCreate({ cwd: sampleFile })).rejects.toThrow(/not a directory/i);
+			await expect(be.api.terminalCreate({ cwd: join(primary, "missing-dir") })).rejects.toThrow(/not a directory/i);
+			await expect(be.api.terminalCreate({ cwd: otherWs })).rejects.toThrow(/outside the workspace/i);
+
+			// Pairwise 10-row matrix across single & multi-root (including RO folder)
+			for (const row of SPAWN_PAIRWISE) {
+				if (row.workspace === "single") {
+					const targetRoot = row.cwd === "readonly" ? roDir : primary;
+					await be.api.openFolder(targetRoot);
+					if (row.cwd === "readonly") {
+						await be.api.setWorkspaceFolderOptions(roDir, { readOnly: true });
+					}
+				} else {
+					await be.api.openFolder(primary);
+					await be.api.addWorkspaceFolder(secondary);
+					await be.api.addWorkspaceFolder(roDir, { readOnly: true });
+				}
+				const reqCwd =
+					row.cwd === "primary"
+						? undefined
+						: row.cwd === "secondary"
+							? secondary
+							: roDir;
+				const reqProfile =
+					row.profile === "default"
+						? undefined
+						: row.profile === "explicit"
+							? defaultProf.id
+							: "nonexistent-shell-id";
+				const reqTitle =
+					row.title === "default"
+						? undefined
+						: row.title === "custom"
+							? "Bench Shell"
+							: "   ";
+				const created = await be.api.terminalCreate({
+					...(reqProfile ? { profileId: reqProfile } : {}),
+					...(reqCwd ? { cwd: reqCwd } : {}),
+					...(reqTitle !== undefined ? { title: reqTitle } : {}),
+				});
+				expect(created.alive).toBe(true);
+				expect(created.profileId).toBe(defaultProf.id);
+				expect(created.title).toBe(row.title === "custom" ? "Bench Shell" : defaultProf.label);
+				if (reqCwd) expect(created.cwd).toBe(reqCwd);
+				await be.api.terminalKill(created.id);
+			}
+
+			// Live multi-root mutation (Primary switch) preserves active terminals; closeWorkspace disposes them
+			await be.api.openFolder(primary);
+			await be.api.addWorkspaceFolder(secondary);
+			const live = await be.api.terminalCreate({ title: "SurvivesPrimarySwitch" });
+			await be.api.setWorkspaceFolderOptions(secondary, { primary: true });
+			expect((await be.api.terminalList()).some((t) => t.id === live.id)).toBe(true);
+
+			// Full workspace switch disposes all terminals
+			await be.api.openFolder(otherWs);
+			expect(await be.api.terminalList()).toEqual([]);
+
+			// Output channel logs terminal start line
+			expect(events.some((e) => e.event === "output" && String((e.payload as any)?.text).includes("Terminal started: SurvivesPrimarySwitch"))).toBe(true);
+
+			// closeWorkspace disposes active terminals
+			const beforeClose = await be.api.terminalCreate({ title: "BeforeClose" });
+			expect((await be.api.terminalList()).some((t) => t.id === beforeClose.id)).toBe(true);
+			await be.api.closeWorkspace();
+			expect(await be.api.terminalList()).toEqual([]);
+		} finally {
+			be.dispose();
+			safeRmDir(sandbox);
+		}
+	}, 30_000);
+
+	test("[REQ-12][ERR-08] openExternal and revealInFileManager reject missing and outside-workspace paths", async () => {
+		const sandbox = makeTempDir("ssl-sys-rpc-");
+		const wsDir = join(sandbox, "ws");
+		const outsideFile = join(sandbox, "outside.txt");
+		mkdirSync(wsDir, { recursive: true });
+		writeFileSync(outsideFile, "outside");
+
+		const { host } = makeFakeHost();
+		const be = createBackend(host);
+		try {
+			await be.api.openFolder(wsDir);
+			await expect(be.api.openExternal(join(wsDir, "does-not-exist.ssl"))).rejects.toThrow(/does not exist/i);
+			await expect(be.api.revealInFileManager(join(wsDir, "does-not-exist.ssl"))).rejects.toThrow(/does not exist/i);
+			await expect(be.api.openExternal(outsideFile)).rejects.toThrow(/outside the workspace/i);
+			await expect(be.api.revealInFileManager(outsideFile)).rejects.toThrow(/outside the workspace/i);
+		} finally {
+			be.dispose();
+			safeRmDir(sandbox);
+		}
+	});
+
+	test("[CTR-09][REQ-15][STATE-07][ERR-09] selftestNote and selftestDone write atomically without leftover temp files and cancel quit timer on dispose()", async () => {
+		const sandbox = makeTempDir("ssl-selftest-atomic-");
+		const reportPath = join(sandbox, "selftest.json");
+		const prevEnv = process.env.SSL_STUDIO_SELFTEST;
+		process.env.SSL_STUDIO_SELFTEST = reportPath;
+		const { host, quits } = makeFakeHost();
+		const be = createBackend(host);
+		try {
+			await be.api.selftestNote({ stage: "unsaved", count: 2 });
+			expect(JSON.parse(readFileSync(reportPath, "utf8"))).toEqual({ stage: "unsaved", count: 2 });
+			expect(readdirSync(sandbox)).toEqual(["selftest.json"]);
+
+			// selftestDone followed immediately by dispose() must NOT fire a ghost quit after 300ms
+			await be.api.selftestDone({ ok: true, stage: "done" });
+			expect(JSON.parse(readFileSync(reportPath, "utf8"))).toEqual({ ok: true, stage: "done" });
+			expect(readdirSync(sandbox)).toEqual(["selftest.json"]);
+			expect(be.mayClose()).toBe(true);
+			be.dispose();
+			await Bun.sleep(400);
+			expect(quits()).toBe(0);
+		} finally {
+			be.dispose();
+			if (prevEnv === undefined) delete process.env.SSL_STUDIO_SELFTEST;
+			else process.env.SSL_STUDIO_SELFTEST = prevEnv;
+			safeRmDir(sandbox);
+		}
+	});
+
+	test("[STATE-05][CTR-03] Q3/B3: browser web host scopes terminalData/terminalExit to creator tab and reaps owned shells on tab close/reload", async () => {
+		const sandbox = makeTempDir("ssl-web-term-");
+		const distDir = join(sandbox, "dist");
+		const wsDir = join(sandbox, "ws");
+		mkdirSync(distDir, { recursive: true });
+		mkdirSync(wsDir, { recursive: true });
+		writeFileSync(join(distDir, "index.html"), "<!doctype html><head></head><body>ok</body>");
+
+		const host = startWebHost({ port: 0, dist: distDir, folder: wsDir, token: "test-tok-123" });
+		const port = host.server.port;
+		await host.backend.ready;
+
+		const connectTab = () =>
+			new Promise<{
+				ws: WebSocket;
+				call: (method: string, args?: unknown[]) => Promise<any>;
+				events: { event: string; payload: any }[];
+				close: () => Promise<void>;
+			}>((resolveTab, rejectTab) => {
+				const ws = new WebSocket(`ws://127.0.0.1:${port}/backend?token=test-tok-123`, {
+					headers: { Origin: `http://127.0.0.1:${port}` },
+				} as any);
+				let nextId = 1;
+				const pending = new Map<number, { res: (v: any) => void; rej: (e: Error) => void }>();
+				const events: { event: string; payload: any }[] = [];
+				ws.onopen = () => {
+					resolveTab({
+						ws,
+						events,
+						call: (method, args = []) =>
+							new Promise((res, rej) => {
+								const id = nextId++;
+								pending.set(id, { res, rej });
+								ws.send(JSON.stringify({ id, method, args }));
+							}),
+						close: () =>
+							new Promise<void>((res) => {
+								if (ws.readyState === WebSocket.CLOSED) return res();
+								ws.onclose = () => res();
+								ws.close();
+							}),
+					});
+				};
+				ws.onerror = () => rejectTab(new Error("ws connect failed"));
+				ws.onmessage = (ev) => {
+					const msg = JSON.parse(String(ev.data));
+					if (typeof msg.id === "number") {
+						const p = pending.get(msg.id);
+						if (!p) return;
+						pending.delete(msg.id);
+						if (msg.error) p.rej(new Error(msg.error));
+						else p.res(msg.result);
+					} else if (typeof msg.event === "string") {
+						events.push(msg);
+					}
+				};
+			});
+
+		let tabA: Awaited<ReturnType<typeof connectTab>> | null = null;
+		let tabB: Awaited<ReturnType<typeof connectTab>> | null = null;
+		try {
+			tabA = await connectTab();
+			tabB = await connectTab();
+
+			const termA = await tabA.call("terminalCreate", [{ title: "TabA" }]);
+			const termB = await tabB.call("terminalCreate", [{ title: "TabB" }]);
+			expect(termA.id).not.toBe(termB.id);
+
+			const markerA = "TAB_A_ISOLATED_MARKER_99";
+			await tabA.call("terminalWrite", [termA.id, process.platform === "win32" ? `echo ${markerA}\r\n` : `echo ${markerA}\r`]);
+
+			const sawA = await waitFor(
+				() => tabA!.events.some((e) => e.event === "terminalData" && e.payload.id === termA.id && String(e.payload.data).includes(markerA)),
+				10_000,
+			);
+			expect(sawA).toBe(true);
+			// Tab B MUST NOT receive Tab A's terminal output!
+			expect(tabB.events.some((e) => e.event === "terminalData" && e.payload.id === termA.id)).toBe(false);
+
+			// Closing Tab A kills ONLY termA while keeping termB alive
+			await tabA.close();
+			tabA = null;
+			let remainingAfterA = await host.backend.api.terminalList();
+			for (let i = 0; i < 40 && remainingAfterA.some((t) => t.id === termA.id); i++) {
+				await Bun.sleep(50);
+				remainingAfterA = await host.backend.api.terminalList();
+			}
+			expect(remainingAfterA.some((t) => t.id === termA.id)).toBe(false);
+			expect(remainingAfterA.some((t) => t.id === termB.id)).toBe(true);
+
+			// Closing Tab B (last tab) leaves ZERO zombie shells
+			await tabB.close();
+			tabB = null;
+			let finalList = await host.backend.api.terminalList();
+			for (let i = 0; i < 30 && finalList.length > 0; i++) {
+				await Bun.sleep(50);
+				finalList = await host.backend.api.terminalList();
+			}
+			expect(finalList).toEqual([]);
+		} finally {
+			if (tabA) await tabA.close().catch(() => {});
+			if (tabB) await tabB.close().catch(() => {});
+			host.stop();
+			safeRmDir(sandbox);
+		}
+	}, 25_000);
+});
+
+// ============================================================================
+// 4. OS System Integration (src/bun/system.ts)
+// ============================================================================
+describe("System Integration — Portal Dark Cache & Shell-Free Commands (src/bun/system.ts)", () => {
+	afterEach(() => resetSystemDarkCache());
+
+	test("[REQ-11][KNOB-08][CTR-08][ERR-08] systemPrefersDark caches for TTL, deduplicates in-flight calls, handles errors, and returns undefined off-Linux", async () => {
+		resetSystemDarkCache();
+		expect(SYSTEM_DARK_CACHE_TTL_MS).toBe(10_000);
+		expect(portalScheme("(<<uint32 1>>,)\n")).toBe(true);
+		expect(portalScheme("(<<uint32 2>>,)\n")).toBe(false);
+		expect(portalScheme("(<<uint32 0>>,)\n")).toBeUndefined();
+		expect(portalScheme("Error")).toBeUndefined();
+		expect(portalScheme("")).toBeUndefined();
+
+		// Non-Linux always returns undefined without invoking query
+		let calls = 0;
+		expect(await systemPrefersDark({ platform: "win32", query: async () => (calls++, true) })).toBeUndefined();
+		expect(await systemPrefersDark({ platform: "darwin", query: async () => (calls++, true) })).toBeUndefined();
+		expect(calls).toBe(0);
+
+		// Concurrent in-flight calls share a single query invocation
+		let clock = 1000;
+		let resolveQuery!: (v: boolean | undefined) => void;
+		const slowQuery = () =>
+			new Promise<boolean | undefined>((res) => {
+				calls++;
+				resolveQuery = res;
+			});
+		const p1 = systemPrefersDark({ platform: "linux", now: () => clock, query: slowQuery });
+		const p2 = systemPrefersDark({ platform: "linux", now: () => clock, query: slowQuery });
+		const p3 = systemPrefersDark({ platform: "linux", now: () => clock, query: slowQuery });
+		expect(calls).toBe(1);
+		resolveQuery(true);
+		expect(await Promise.all([p1, p2, p3])).toEqual([true, true, true]);
+
+		// Within TTL -> returns cached true with 0 extra queries
+		clock += 5_000;
+		expect(await systemPrefersDark({ platform: "linux", now: () => clock, query: async () => (calls++, false) })).toBe(true);
+		expect(calls).toBe(1);
+
+		// Past TTL -> re-queries and updates cache
+		clock += 6_000;
+		expect(await systemPrefersDark({ platform: "linux", now: () => clock, query: async () => (calls++, false) })).toBe(false);
+		expect(calls).toBe(2);
+
+		// Query error degrades safely to undefined without throwing
+		resetSystemDarkCache();
+		expect(
+			await systemPrefersDark({
+				platform: "linux",
+				now: () => clock,
+				query: async () => {
+					throw new Error("gdbus failed");
+				},
+			}),
+		).toBeUndefined();
+	});
+
+	test("[REQ-12][CTR-07] B10: explorerSelectArgument keeps drive-root backslash, strips control chars/quotes, and shell-free argv commands stay intact", () => {
+		// B10 ratchet: bare drive root "C:" MUST include trailing backslash
+		expect(explorerSelectArgument("C:")).toBe("/select,C:\\");
+		expect(explorerSelectArgument("C:\\")).toBe("/select,C:\\");
+		expect(explorerSelectArgument("d:/")).toBe("/select,d:\\");
+		expect(explorerSelectArgument("C:\\ws\\a, b.ssl")).toBe('/select,"C:\\ws\\a, b.ssl"');
+		expect(explorerSelectArgument("C:\\ws\\line1\r\nline2\0.ssl")).toBe('/select,"C:\\ws\\line1line2.ssl"');
+		expect(explorerSelectArgument('C:/ws/"q"/dir///')).toBe('/select,"C:\\ws\\q\\dir"');
+
+		expect(openFileCommand("darwin", "/tmp/a b.ssl")).toEqual(["open", "/tmp/a b.ssl"]);
+		expect(openFileCommand("win32", "C:\\ws\\a & b.ssl")).toEqual(["rundll32.exe", "url.dll,FileProtocolHandler", "C:\\ws\\a & b.ssl"]);
+		expect(openFileCommand("linux", "/tmp/a.ssl")).toEqual(["xdg-open", "/tmp/a.ssl"]);
+
+		expect(revealFileCommand("darwin", "/tmp/a.ssl")).toEqual(["open", "-R", "/tmp/a.ssl"]);
+		expect(revealFileCommand("win32", "C:\\ws\\a,b.ssl")).toEqual(["explorer.exe", '/select,"C:\\ws\\a,b.ssl"']);
+
+		const uri = fileUriForDbus("/tmp/EQ-01's #1?v=2 100%.txt");
+		expect(uri.startsWith("file://")).toBe(true);
+		expect(uri).not.toContain("'");
+		expect(uri).toContain("%27");
+		expect(uri).toContain("%23");
+		expect(uri).toContain("%3F");
+	});
+});
+
+// ============================================================================
+// 5. Self-Test Runners, Console Filter, Window Close FFI & Public Hygiene
+// ============================================================================
+describe("IDE Self-Test Runners & Hygiene (scripts/selftest*.ts, window-close.ts)", () => {
+	// Generated via pairwise.py (8 rows covering 40/40 pairs across close/cycle + stale env flags)
+	const ENV_PAIRWISE = [
+		{ close: true, cycle: false, staleClose: true, staleCycle: false, staleOpencode: true },
+		{ close: false, cycle: true, staleClose: false, staleCycle: true, staleOpencode: false },
+		{ close: true, cycle: true, staleClose: false, staleCycle: false, staleOpencode: false },
+		{ close: false, cycle: false, staleClose: true, staleCycle: true, staleOpencode: true },
+		{ close: true, cycle: false, staleClose: false, staleCycle: true, staleOpencode: false },
+		{ close: false, cycle: true, staleClose: true, staleCycle: false, staleOpencode: true },
+		{ close: false, cycle: false, staleClose: true, staleCycle: true, staleOpencode: false },
+		{ close: false, cycle: true, staleClose: false, staleCycle: false, staleOpencode: true },
+	];
+
+	test("[REQ-16][KNOB-09][STATE-07][STATE-08] B11: pairwise 8-row selftestEnv isolation strips stale parent flags and redirects XDG dirs", () => {
+		expect([...SELFTEST_XDG_DIRS]).toEqual(["config", "data", "state", "cache"]);
+		const scratch = makeTempDir("ssl-self-env-");
+		try {
+			for (const row of ENV_PAIRWISE) {
+				const baseEnv: Record<string, string | undefined> = {
+					KEEP_ME: "1",
+					...(row.staleClose ? { SSL_STUDIO_SELFTEST_CLOSE: "1" } : {}),
+					...(row.staleCycle ? { SSL_STUDIO_SELFTEST_CYCLE: "1", FAKE_MODE: "stale" } : {}),
+					...(row.staleOpencode ? { SSL_STUDIO_OPENCODE: "stale-cmd" } : {}),
+				};
+				const env = selftestEnv({
+					root: join(scratch, "repo root"),
+					scratch,
+					report: join(scratch, "selftest.json"),
+					folder: join(scratch, "workspace"),
+					close: row.close,
+					cycle: row.cycle,
+					baseEnv,
+				});
+				expect((env as Record<string, string | undefined>).KEEP_ME).toBe("1");
+				expect(env.XDG_CONFIG_HOME).toBe(join(scratch, "config"));
+				expect(env.XDG_DATA_HOME).toBe(join(scratch, "data"));
+				expect(env.XDG_STATE_HOME).toBe(join(scratch, "state"));
+				expect(env.XDG_CACHE_HOME).toBe(join(scratch, "cache"));
+				expect(env.SSL_STUDIO_SELFTEST).toBe(join(scratch, "selftest.json"));
+				expect(env.SSL_STUDIO_SELFTEST_CLOSE).toBe(row.close ? "1" : undefined);
+				if (row.cycle) {
+					expect(env.SSL_STUDIO_SELFTEST_CYCLE).toBe("1");
+					expect(env.FAKE_MODE).toBe("plan");
+					expect(JSON.parse(env.SSL_STUDIO_OPENCODE!)).toEqual(["bun", join(scratch, "repo root", "test", "fake-opencode.ts")]);
+				} else {
+					expect(env.SSL_STUDIO_SELFTEST_CYCLE).toBeUndefined();
+					expect(env.FAKE_MODE).toBeUndefined();
+					expect(env.SSL_STUDIO_OPENCODE).toBeUndefined();
+				}
+			}
+
+			for (const sub of SELFTEST_XDG_DIRS) {
+				mkdirSync(join(scratch, sub), { recursive: true });
+				writeFileSync(join(scratch, sub, "x.txt"), "stale");
+			}
+			wipeSelftestScratch(scratch);
+			for (const sub of SELFTEST_XDG_DIRS) {
+				expect(existsSync(join(scratch, sub))).toBe(false);
+			}
+		} finally {
+			rmSync(scratch, { recursive: true, force: true });
+		}
+	});
+
+	test("[REQ-17][CTR-10] selftestConsole classifies scripted clipboard ERRs vs unexplained ERRs across split chunks and CRLF", async () => {
+		const errHead = "[webview:1] [console.error] %c  ERR color: #f33 write@[native code]";
+		const monacoFrame = "e@views://main/assets/editor.api-ABC123.js:10:20";
+		const scriptedBlock = [errHead, monacoFrame, "dispatchEvent@[native code]", "b@views://main/assets/selftestDocs-XYZ99.js:1:42"];
+		const realBlock = [errHead, monacoFrame];
+
+		expect(readErrBlock(scriptedBlock)).toEqual({ clipboard: true, scriptedBy: "selftestDocs" });
+		expect(readErrBlock(realBlock)).toEqual({ clipboard: true, scriptedBy: null });
+
+		const notes = consoleNotes();
+		const bytes = new TextEncoder().encode([...scriptedBlock, ...scriptedBlock, ...realBlock, "ok"].join("\r\n") + "\r\n");
+		const stream = new ReadableStream<Uint8Array>({
+			start(c) {
+				for (let i = 0; i < bytes.length; i += 19) c.enqueue(bytes.slice(i, i + 19));
+				c.close();
+			},
+		});
+		let out = "";
+		await passOn(stream, notes.reader(), (s) => (out += s));
+		expect(out).toContain(CLIPBOARD_NOTE);
+		expect(out).toContain(UNEXPLAINED_NOTE);
+		expect(notes.summary()).toEqual([
+			"selftest: 2 clipboard ERR blocks from clicks and key presses the self-test sent by script (selftestDocs 2): expected, not a failure.",
+			"selftest: 1 editor ERR block not explained: read it above.",
+		]);
+	});
+
+	test("[CTR-11][KNOB-10][ERR-10] B11: window-close validates windowId, escapes regex metacharacters, and gates unsupported platforms", () => {
+		expect(escapeWindowTitleRegex("SSL Studio (1) [a.b+c*?^${}|\\]")).toBe("SSL Studio \\(1\\) \\[a\\.b\\+c\\*\\?\\^\\$\\{\\}\\|\\\\\\]");
+		for (const invalid of [0, -5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+			expect(requestClose(invalid), String(invalid)).toBe(false);
+		}
+		const unsupported = closeUnsupported();
+		expect(typeof unsupported).toBe("string");
+		if (process.platform === "darwin") {
+			expect(unsupported).toContain("Linux with X11 and for Windows only");
+		}
+		const runnerSrc = readSrc("scripts/selftest.ts");
+		expect(runnerSrc).toContain("process.exit(2)");
+		expect(runnerSrc).toContain("180_000");
+		expect(runnerSrc).toContain("300_000");
+		expect(runnerSrc).toContain("120_000");
+		expect(runnerSrc).toContain("20_000");
+		expect(runnerSrc).toContain("3_000");
+	});
+
+	test("[CTR-13] public repository hygiene across Integrated Terminal & Self-Test files and spec", () => {
+		const files = [
+			"docs/features/integrated-terminal-and-selftest.md",
+			"src/shared/terminal.ts",
+			"src/bun/terminal.ts",
+			"src/bun/system.ts",
+			"src/view/panels/Terminal.tsx",
+			"src/view/selftest.ts",
+			"src/view/selftestClose.ts",
+			"src/view/selftestCycle.ts",
+			"src/view/selftestDocs.ts",
+			"scripts/selftest.ts",
+			"scripts/selftestConsole.ts",
+			"scripts/window-close.ts",
+		];
+		for (const rel of files) {
+			const txt = readSrc(rel);
+			expect(txt, rel).not.toMatch(/\bBAL-\d+\b|analytical\s+balance/i);
+			expect(txt, rel).not.toMatch(/OPENCODE_SERVER_PASSWORD\s*=\s*["'][A-Za-z0-9]{12,}["']/);
+		}
+	});
+});

@@ -43,11 +43,32 @@ export function offsetAt(text: string, starts: readonly number[], position: LexP
  * as long as it was and its lines end where they did, so a place in it is the same place in the text.
  */
 export function withoutTokens(text: string, tokens: readonly LexToken[], kinds: readonly string[] = ["comment"]): string {
+	const matched: LexToken[] = [];
+	let sorted = true;
+	let prevLine = -1;
+	let prevChar = -1;
+	for (const token of tokens) {
+		if (!kinds.includes(token.kind)) continue;
+		const { line, character } = token.range.start;
+		if (line < prevLine || (line === prevLine && character < prevChar)) sorted = false;
+		prevLine = line;
+		prevChar = character;
+		matched.push(token);
+	}
+	if (!matched.length) return text;
+	if (!sorted) {
+		matched.sort(
+			(a, b) =>
+				a.range.start.line - b.range.start.line ||
+				a.range.start.character - b.range.start.character ||
+				a.range.end.line - b.range.end.line ||
+				a.range.end.character - b.range.end.character,
+		);
+	}
 	const starts = lineStarts(text);
 	let out = "";
 	let at = 0;
-	for (const token of tokens) {
-		if (!kinds.includes(token.kind)) continue;
+	for (const token of matched) {
 		const from = Math.max(at, offsetAt(text, starts, token.range.start));
 		const to = Math.max(from, offsetAt(text, starts, token.range.end));
 		out += text.slice(at, from) + text.slice(from, to).replace(/[^\r\n]/g, " ");

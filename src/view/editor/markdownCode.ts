@@ -36,6 +36,7 @@ function cacheKey(themeVer: number, langId: string, code: string) {
 
 /** Synchronous lookup of cached Monaco token spans for a fenced code block under the given theme revision. */
 export function getCachedCodeTokens(code: string, lang: string, themeVer = currentThemeVersion()): CodeTokenSpan[][] | undefined {
+	if (themeVer !== currentThemeVersion()) return undefined;
 	const langId = resolveCodeLanguage(lang);
 	if (!langId) return undefined;
 	resetCacheIfThemeChanged(themeVer);
@@ -54,6 +55,7 @@ export function getCachedCodeTokens(code: string, lang: string, themeVer = curre
  * character maps 1:1 to UTF-16 document columns), caching results per theme revision.
  */
 export async function tokenizeCodeBlock(code: string, lang: string, themeVer = currentThemeVersion()): Promise<CodeTokenSpan[][] | null> {
+	if (themeVer !== currentThemeVersion()) return null;
 	const langId = resolveCodeLanguage(lang);
 	if (!langId) return null;
 	resetCacheIfThemeChanged(themeVer);

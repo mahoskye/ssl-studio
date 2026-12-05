@@ -2,11 +2,12 @@
 import { openInSystemApp, revealPathInFileManager, systemPrefersDark } from "./system";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { lstatSync, statSync } from "node:fs";
+import { existsSync, lstatSync, rmSync, statSync } from "node:fs";
 import type { BackendApi, BackendEvents, HistoryStats, Info, KeptText, LspState, SnapshotSource, Workspace, WorkspaceGitRepo } from "../shared/protocol";
 import { linkWritten } from "../shared/docLinks";
 import { htmlToMarkdown, openTags } from "../shared/htmlToMarkdown";
 import { isWorkspaceFilePath, sameWorkspaceId } from "../shared/workspaceFile";
+import { renameReplacing } from "./atomic";
 import { markdownToDocx, parseDocxToMarkdown } from "./docx";
 import { decode } from "./encoding";
 import { copyNotKept, History, historyNotKept } from "./history";
@@ -213,6 +214,22 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			throw new Error(`cannot ${action} a workspace root folder`);
 		}
 	};
+	let selftestWriteSeq = 0;
+	let selftestQuitTimer: ReturnType<typeof setTimeout> | undefined;
+	const writeSelftestReport = async (path: string, report: object) => {
+		const tmp = `${path}.tmp-${process.pid}-${++selftestWriteSeq}`;
+		try {
+			await Bun.write(tmp, JSON.stringify(report, null, 2) + "\n");
+			await renameReplacing(tmp, path);
+		} catch (err) {
+			try {
+				rmSync(tmp, { force: true });
+			} catch {
+				// Best-effort cleanup of staging file.
+			}
+			throw err;
+		}
+	};
 	const terminals = new TerminalManager({
 		onData: (id, data) => {
 			if (!disposed) host.emit("terminalData", { id, data });
@@ -234,6 +251,20 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		}
 	};
 	const createHistoryStore = (folderPath: string) => new History(folderPath, undefined, { onQuarantine: onHistoryQuarantine });
+	const quarantinedAgentDbs = new Set<string>();
+	const onAgentThreadsQuarantine = (quarantinePath: string, reason: string) => {
+		if (quarantinedAgentDbs.has(quarantinePath)) return;
+		quarantinedAgentDbs.add(quarantinePath);
+		console.error(`Agent thread history database was corrupt and moved to ${quarantinePath}: ${reason}`);
+		if (!disposed) {
+			host.emit("notice", {
+				kind: "error",
+				text: `Agent conversation history database was corrupted and reset. A copy was preserved at ${quarantinePath}.`,
+			});
+		}
+	};
+	const createAgentThreadsStore = (folderRoot: string, workspaceId: string) =>
+		new AgentThreadsStore(folderRoot, undefined, { workspaceId, onQuarantine: onAgentThreadsQuarantine });
 	const historyFor = (ws: WorkspaceCollection, pathOrRoot: string): History => {
 		const owner = ws.findOwner(pathOrRoot) ?? ws.findFolderByRoot(pathOrRoot) ?? ws.primary;
 		const key = fileKey(owner.path);
@@ -417,7 +448,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			nextWs.close();
 			throw new Error("backend is disposed");
 		}
-		const nextAgentThreads = new AgentThreadsStore(nextWs.root, undefined, { workspaceId: nextWs.id });
+		const nextAgentThreads = createAgentThreadsStore(nextWs.root, nextWs.id);
 		const nextDebugStore = new DebugStateStore(nextWs.root, {
 			workspaceId: nextWs.id,
 			getRoots: () => workspace?.roots ?? [],
@@ -447,7 +478,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		prevDebugStore?.close();
 		prevLsp?.stop();
 		if (prevLsp || lspState.state !== "stopped") emitLspState({ state: "stopped" });
-		if (workspaceChanged || primaryChanged) {
+		if (prevWs) {
 			terminals.disposeAll();
 		}
 
@@ -565,15 +596,25 @@ export function createBackend(host: Host, initial?: string | string[]) {
 
 	async function syncLiveMutation(
 		ws: WorkspaceCollection,
-		opts: { primaryChanged?: boolean; prevPrimary?: string; idChanged?: boolean; restartLsp?: boolean; migrateDebugState?: boolean; prunedFolder?: boolean },
+		opts: { primaryChanged?: boolean; prevPrimary?: string; idChanged?: boolean; restartLsp?: boolean; migrateDebugState?: boolean; migrateAgentThreads?: boolean; prunedFolder?: boolean },
 	): Promise<Workspace> {
 		const snap = ws.toWorkspace();
 		if (disposed || workspace !== ws) return snap;
 		reconcileFolderMaps(ws);
 		recordWasOpen(ws);
 		if (opts.idChanged) {
-			agentThreads?.close();
-			agentThreads = new AgentThreadsStore(ws.root, undefined, { workspaceId: ws.id });
+			const prevThreads = agentThreads;
+			const nextThreads = createAgentThreadsStore(ws.root, ws.id);
+			if (opts.migrateAgentThreads && prevThreads) {
+				await prevThreads.migrateTo(nextThreads).catch((e) => console.error(`Agent threads were not migrated on workspace save: ${e?.message ?? e}`));
+				if (disposed || workspace !== ws) {
+					nextThreads.close();
+					return snap;
+				}
+			}
+			if (agentThreads && agentThreads !== prevThreads) agentThreads.close();
+			prevThreads?.close();
+			agentThreads = nextThreads;
 		}
 		if (opts.primaryChanged) {
 			if (opts.prevPrimary && fileKey(opts.prevPrimary) !== fileKey(ws.root)) {
@@ -703,7 +744,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const prevId = ws.id;
 			const savedFile = await ws.saveWorkspaceAs(targetPath);
 			await recent(savedFile).catch((e) => console.error(`The list of recent workspaces was not written: ${e?.message ?? e}`));
-			return syncLiveMutation(ws, { idChanged: prevId !== ws.id, migrateDebugState: true });
+			return syncLiveMutation(ws, { idChanged: prevId !== ws.id, migrateDebugState: true, migrateAgentThreads: true });
 		},
 		closeWorkspace: async () => {
 			if (disposed) return;
@@ -1339,10 +1380,12 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		},
 		openExternal: async (path) => {
 			const full = need().inside(path);
+			if (!existsSync(full)) throw new Error(`Path does not exist: ${path}`);
 			await openInSystemApp(full);
 		},
 		revealInFileManager: async (path) => {
 			const full = need().inside(path);
+			if (!existsSync(full)) throw new Error(`Path does not exist: ${path}`);
 			await revealPathInFileManager(full);
 		},
 		exportDocx: async (request) => {
@@ -1738,11 +1781,18 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		terminalList: async () => terminals.list(),
 		terminalCreate: async (req) => {
 			if (disposed) throw new Error("backend is disposed");
-			let cwd = workspace?.root;
-			if (req?.cwd) {
-				cwd = workspace ? workspace.inside(req.cwd) : undefined;
+			const ws = need();
+			const cwd = req?.cwd ? ws.inside(req.cwd) : ws.root;
+			let isDir = false;
+			try {
+				isDir = statSync(cwd).isDirectory();
+			} catch {
+				isDir = false;
 			}
-			const created = terminals.create({ ...req, cwd }, workspace?.root);
+			if (!isDir) {
+				throw new Error(`Terminal working directory does not exist or is not a directory: ${req?.cwd ?? cwd}`);
+			}
+			const created = terminals.create({ ...req, cwd }, ws.root);
 			host.emit("output", { channel: "studio", text: `Terminal started: ${created.title} (${created.pty ? "PTY" : "pipe"}) in ${created.cwd}` });
 			return created;
 		},
@@ -1835,19 +1885,23 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		},
 		selftestNote: async (report) => {
 			const path = process.env.SSL_STUDIO_SELFTEST;
-			if (path) await Bun.write(path, JSON.stringify(report, null, 2) + "\n");
+			if (path) await writeSelftestReport(path, report);
 		},
 		selftestDone: async (report) => {
 			const path = process.env.SSL_STUDIO_SELFTEST;
 			if (!path) return;
-			await Bun.write(path, JSON.stringify(report, null, 2) + "\n");
+			await writeSelftestReport(path, report);
 			// The run is over and nobody is there to answer, so what it left unsaved is not asked about, as it is not after
 			// "Discard changes". The long run leaves two files unsaved (the plan it rebuilt, and the script built from
 			// it): its quit was refused, and the app stood with the question until the runner's time limit stopped it,
 			// whether its steps had passed or not.
 			closing = true;
 			unsaved = 0;
-			setTimeout(() => host.quit(), 300);
+			if (selftestQuitTimer !== undefined) clearTimeout(selftestQuitTimer);
+			selftestQuitTimer = setTimeout(() => {
+				selftestQuitTimer = undefined;
+				if (!disposed) host.quit();
+			}, 300);
 		},
 	};
 
@@ -1896,6 +1950,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			lsp?.stop();
 			lsp = null;
 			lspPath = "";
+			if (selftestQuitTimer !== undefined) {
+				clearTimeout(selftestQuitTimer);
+				selftestQuitTimer = undefined;
+			}
 			terminals.disposeAll();
 			agent.dispose();
 		},

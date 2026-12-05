@@ -378,6 +378,16 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 			if (owner === ws) orphan(sid);
 		}
 	};
+	/** Per-tab terminal ownership (Q3): routes terminalData/terminalExit to the creator tab and reaps on tab close. */
+	const terminalOwner = new Map<string, ServerWebSocket<unknown>>();
+	const reapTabTerminals = (ws: ServerWebSocket<unknown>) => {
+		for (const [tid, owner] of terminalOwner) {
+			if (owner === ws) {
+				terminalOwner.delete(tid);
+				void backend.api.terminalKill(tid).catch(() => {});
+			}
+		}
+	};
 	/** An event as the tabs are sent it: to the one tab it belongs to, or, shared by all (the workspace, the servers' states), to every tab. */
 	const push = (event: keyof BackendEvents, payload: unknown, only?: ServerWebSocket<unknown>) => {
 		const text = JSON.stringify({ event, payload } satisfies Push);
@@ -430,6 +440,21 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					if (sessionID && orphanedSessions.has(sessionID)) return;
 					// A session nobody is known to have asked for is told to every tab, as all events were before.
 					return push(event, payload, sessionID ? sessionOwner.get(sessionID) : undefined);
+				}
+				if (event === "terminalData" || event === "terminalExit") {
+					const tid = typeof (payload as { id?: unknown } | null)?.id === "string" ? (payload as { id: string }).id : "";
+					if (!tid) return;
+					let owner = terminalOwner.get(tid);
+					if (!owner) {
+						const ctx = calling.getStore();
+						if (ctx && sockets.has(ctx.ws)) {
+							terminalOwner.set(tid, ctx.ws);
+							owner = ctx.ws;
+						}
+					}
+					if (event === "terminalExit") terminalOwner.delete(tid);
+					if (owner && sockets.has(owner)) push(event, payload, owner);
+					return;
 				}
 				push(event, payload);
 			},
@@ -498,8 +523,16 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 				sockets.delete(ws);
 				lspRoutes.forget(ws);
 				forgetOwner(ws);
-				// Give a reloading browser tab a fresh LSP process and stop any orphaned debug adapter subprocess.
+				reapTabTerminals(ws);
+				// Give a reloading browser tab a fresh LSP process and stop any orphaned debug/terminal subprocesses.
 				if (sockets.size === 0) {
+					terminalOwner.clear();
+					void backend.api
+						.terminalList()
+						.then((list) => {
+							for (const t of list) void backend.api.terminalKill(t.id).catch(() => {});
+						})
+						.catch(() => {});
 					void backend.api.debugStop().catch(() => {});
 					void backend.api.lspRestart().catch(() => {});
 				}
@@ -558,13 +591,34 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					call.method === "openFolder" || call.method === "openWorkspace" || call.method === "closeWorkspace"
 						? new Set([...sessionOwner.keys(), ...activeAgentSessions.keys(), ...orphanedSessions])
 						: null;
+				const preOpenTerminals =
+					call.method === "openFolder" || call.method === "openWorkspace" || call.method === "closeWorkspace"
+						? new Set(terminalOwner.keys())
+						: null;
 				try {
 					reply ??= { id: call.id, result: await calling.run(callCtx, () => dispatch(backend.api, call.method, args)) };
+					if (call.method === "terminalCreate" && reply.result && typeof (reply.result as { id?: unknown }).id === "string") {
+						const tid = (reply.result as { id: string }).id;
+						if (sockets.has(ws)) {
+							terminalOwner.set(tid, ws);
+						} else {
+							terminalOwner.delete(tid);
+							void backend.api.terminalKill(tid).catch(() => {});
+						}
+					}
+					if (call.method === "terminalKill" && typeof args[0] === "string") {
+						terminalOwner.delete(args[0]);
+					}
 					if (preOpenSessions && (reply.result || call.method === "closeWorkspace")) {
 						for (const sid of preOpenSessions) {
 							sessionOwner.delete(sid);
 							activeAgentSessions.delete(sid);
 							orphanedSessions.delete(sid);
+						}
+					}
+					if (preOpenTerminals && (reply.result || call.method === "closeWorkspace")) {
+						for (const tid of preOpenTerminals) {
+							terminalOwner.delete(tid);
 						}
 					}
 				} catch (e: any) {

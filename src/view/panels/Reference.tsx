@@ -3,12 +3,19 @@
 // (ADR 0003), organized by the published STARLIMS SSL Reference taxonomy
 // (https://mahoskye.github.io/starlims-ssl-reference/) with direct links to
 // full documentation, examples, and conceptual guides.
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show, untrack } from "solid-js";
 import type { DocFile } from "../../shared/protocol";
 import {
 	buildReferenceEntries,
+	clearReferenceFilterOverrides,
+	collapseAllReferenceFolds,
+	createReferenceFoldState,
 	filterReferenceEntries,
+	flattenVisibleReferenceTree,
 	groupReferenceTree,
+	isFlatReferenceSection,
+	isReferenceCategoryExpanded,
+	isReferenceSectionExpanded,
 	LISTED_LSP_COMPLETION_KINDS,
 	matchingGuides,
 	REFERENCE_GUIDES,
@@ -17,8 +24,12 @@ import {
 	REFERENCE_SITE_URL,
 	referenceUrl,
 	relatedGuidesForEntry,
+	stepReferenceTree,
+	toggleReferenceCategory,
+	toggleReferenceSection,
 	type LspReferenceCompletion,
 	type ReferenceEntry,
+	type ReferenceFoldState,
 	type ReferenceSectionId,
 } from "../../shared/referenceCatalog";
 import { createAsyncQuery } from "../asyncQuery";
@@ -30,7 +41,7 @@ import { activeLiveEditor } from "../editor/liveBridge";
 import { review } from "../editor/Review";
 import { lspReadyEpoch, session } from "../lsp/session";
 import { docs } from "../project";
-import { activeDoc, notify, openFile, state } from "../state";
+import { activeDoc, isPathReadOnly, notify, openFile, state } from "../state";
 import { focusRowsBelow, IconButton } from "./Rows";
 import { docsFolderGlob, searchFor } from "./Search";
 import { SectionSplitter } from "./SectionSplitter";
@@ -53,9 +64,10 @@ const SECTION_ICON: Record<ReferenceSectionId, IconName> = {
 	globals: "symbol-variable",
 };
 
-function openReferenceUrl(url: string) {
-	if (!/^https?:\/\//i.test(url)) return;
+export function openReferenceUrl(url: string): boolean {
+	if (!/^https?:\/\//i.test(url)) return false;
 	window.open(url, "_blank", "noopener,noreferrer");
+	return true;
 }
 
 let refScratchSeq = 0;
@@ -72,7 +84,80 @@ export function clampReferenceHeight(raw: string | null, min = 100, max = 520, f
 	return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
 }
 
-/** Inserts a reference identifier into the active visible text editor (CM6 Live or visible Monaco), never into hidden/binary views. */
+/** Formats the completion-provided summary used when LSP hover is absent, skipped, or silent. */
+export function formatReferenceFallback(entry: Pick<ReferenceEntry, "detail" | "doc">): string {
+	return [entry.detail ? `\`${entry.detail}\`` : "", entry.doc ?? ""].filter(Boolean).join("\n\n");
+}
+
+/** Resolves what the Reference detail body displays across loading, LSP silence fallback, and resolved hover states. */
+export function resolveReferenceDetailContent(opts: {
+	entry: Pick<ReferenceEntry, "detail" | "doc"> | null;
+	loading: boolean;
+	detailText: string | undefined;
+	silent: boolean;
+}): { silentFallback: boolean; markdown: string | undefined } {
+	if (!opts.entry) return { silentFallback: false, markdown: undefined };
+	if (opts.loading && opts.silent) {
+		return { silentFallback: true, markdown: formatReferenceFallback(opts.entry) };
+	}
+	if (opts.loading) return { silentFallback: false, markdown: undefined };
+	return { silentFallback: false, markdown: opts.detailText ?? "" };
+}
+
+/** Formats the no-match message for Reference when entries exist but none match the active query/section. */
+export function formatReferenceNoMatchText(filter: string, section: ReferenceSectionId | "all"): string {
+	const label = filter.trim() || (section !== "all" ? REFERENCE_SECTION_MAP[section]?.label : "") || "";
+	return `No entry matches “${label}”.`;
+}
+
+/** Returns true when a Reference scratch document should be closed on the same live LSP epoch. */
+export function shouldCloseReferenceScratch(
+	uri: string | null,
+	startEpoch: number,
+	currentEpoch: number,
+	lspState: string,
+): boolean {
+	return Boolean(uri && startEpoch > 0 && currentEpoch === startEpoch && lspState === "running");
+}
+
+/** Focuses a `[data-row]` inside a connected Reference tree container; returns false when detached or absent. */
+export function focusConnectedTreeRow(
+	container: { isConnected?: boolean; querySelectorAll: <E extends Element = Element>(selector: string) => Iterable<E> } | undefined,
+	rowKey: string,
+): boolean {
+	if (!container || !container.isConnected) return false;
+	for (const el of container.querySelectorAll<HTMLElement>("[data-row]")) {
+		if (el.dataset.row === rowKey && el.isConnected) {
+			el.focus();
+			el.scrollIntoView?.({ block: "nearest" });
+			return true;
+		}
+	}
+	return false;
+}
+
+/** Returns true when a panel-level key event should dismiss an open Reference detail pane. */
+export function shouldCloseReferenceDetailOnPanelKey(
+	e: Pick<KeyboardEvent, "key" | "defaultPrevented">,
+	hasOpenDetail: boolean,
+): boolean {
+	return e.key === "Escape" && !e.defaultPrevented && hasOpenDetail;
+}
+
+/** Restores keyboard focus cleanly after closing the Reference detail pane, never dropping focus onto `document.body`. */
+export function restoreFocusAfterDetailClose(
+	entryRowKey: string,
+	tryFocusKey: (key: string) => boolean,
+	fallbackKey: string | null,
+	focusFilter: () => void,
+): "entry" | "fallback" | "filter" {
+	if (tryFocusKey(entryRowKey)) return "entry";
+	if (fallbackKey && fallbackKey !== entryRowKey && tryFocusKey(fallbackKey)) return "fallback";
+	focusFilter();
+	return "filter";
+}
+
+/** Inserts a reference identifier into the active visible editable text editor, refusing Read-Only folders and non-text views. */
 export function insertReferenceText(label: string): boolean {
 	if (state.centerView !== "editors" || review()) {
 		notify(`Switch to an editable text view to insert ${label}.`);
@@ -81,6 +166,10 @@ export function insertReferenceText(label: string): boolean {
 	const doc = activeDoc();
 	if (!doc || doc.binary) {
 		notify(`Open an editable text file to insert ${label}.`);
+		return false;
+	}
+	if (isPathReadOnly(doc.path)) {
+		notify("Cannot edit a file inside a read-only workspace folder.", "error");
 		return false;
 	}
 	const live = activeLiveEditor();
@@ -101,6 +190,7 @@ export function insertReferenceText(label: string): boolean {
 
 async function loadReference(root: string): Promise<ReferenceEntry[]> {
 	await session.waitReady();
+	const epoch = lspReadyEpoch();
 	const uri = nextReferenceScratchUri(root);
 	session.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text: "\n" } });
 	try {
@@ -116,21 +206,31 @@ async function loadReference(root: string): Promise<ReferenceEntry[]> {
 			}));
 		return buildReferenceEntries(lspItems);
 	} finally {
-		session.client.notify("textDocument/didClose", { textDocument: { uri } });
+		if (shouldCloseReferenceScratch(uri, epoch, lspReadyEpoch(), state.lsp.state)) {
+			session.client.notify("textDocument/didClose", { textDocument: { uri } });
+		}
 	}
 }
 
 /**
  * The server's full words on an entry: its hover, which has the signature, each
- * parameter, what it returns, the errors it raises and its caveats. The line
- * the list came with stands in when the hover has nothing.
+ * parameter, what it returns, the errors it raises and its caveats. Entries
+ * without a `hoverProbe` resolve immediately from their summary without hitting
+ * `starlims-lsp`, and the summary stands in when hover is empty or fails.
  */
-async function describe(entry: Pick<ReferenceEntry, "label" | "detail" | "doc" | "hoverProbe">, root: string): Promise<string> {
-	const short = () => [entry.detail ? `\`${entry.detail}\`` : "", entry.doc ?? ""].filter(Boolean).join("\n\n");
-	const probe = entry.hoverProbe ?? { text: entry.label, line: 0, character: 1 };
+async function describe(
+	entry: Pick<ReferenceEntry, "label" | "detail" | "doc" | "hoverProbe">,
+	root: string,
+	getEpoch: () => number = lspReadyEpoch,
+): Promise<string> {
+	const short = () => formatReferenceFallback(entry);
+	if (!entry.hoverProbe) return short();
+	const probe = entry.hoverProbe;
 	let uri: string | null = null;
+	let epoch = 0;
 	try {
 		await session.waitReady();
+		epoch = getEpoch();
 		uri = nextReferenceScratchUri(root);
 		session.client.notify("textDocument/didOpen", {
 			textDocument: { uri, languageId: "ssl", version: 1, text: probe.text },
@@ -147,27 +247,44 @@ async function describe(entry: Pick<ReferenceEntry, "label" | "detail" | "doc" |
 	} catch {
 		return short();
 	} finally {
-		if (uri) session.client.notify("textDocument/didClose", { textDocument: { uri } });
+		if (shouldCloseReferenceScratch(uri, epoch, getEpoch(), state.lsp.state)) {
+			session.client.notify("textDocument/didClose", { textDocument: { uri } });
+		}
 	}
 }
 
+/** The server's words on a Reference entry (exported for deterministic view-assurance tests). */
+export const describeReferenceEntry = describe;
+
 /** The server's words on a built-in, for an agent that asked. */
 export const describeElement = (name: string, root: string) =>
-	describe({ label: name, hoverProbe: { text: name, line: 0, character: 1 } }, root);
+	describe({ label: name, hoverProbe: { text: name, line: 0, character: Math.min(1, Math.max(0, name.length - 1)) } }, root);
 
 export function Reference() {
+	let treeEl: HTMLDivElement | undefined;
+	let filterEl: HTMLInputElement | undefined;
 	const [filter, setFilter] = createSignal("");
 	const [sectionFilter, setSectionFilter] = createSignal<ReferenceSectionId | "all">("all");
 	const [open, setOpen] = createSignal<ReferenceEntry | null>(null);
 	// At rest, keep Functions expanded so its 17 domain categories are immediately scannable while other sections stay compact.
-	const [openSections, setOpenSections] = createSignal<ReadonlySet<string>>(new Set(["functions"]));
-	const [openCategories, setOpenCategories] = createSignal<ReadonlySet<string>>(new Set());
+	const [folds, setFolds] = createSignal<ReferenceFoldState>(createReferenceFoldState());
+	const [activeTreeKey, setActiveTreeKey] = createSignal<string | null>(null);
 
+	const clearOpen = () => setOpen(null);
 	const wsRoot = createMemo(() => state.workspace?.root);
 	createEffect(
 		() => wsRoot(),
 		() => {
-			setOpen(null);
+			clearOpen();
+		},
+		{ defer: true },
+	);
+
+	// Clear manual collapse overrides whenever the query or section filter changes so new matches auto-expand cleanly.
+	createEffect(
+		() => `${filter().trim()}\0${sectionFilter()}`,
+		() => {
+			setFolds((prev) => clearReferenceFilterOverrides(prev));
 		},
 		{ defer: true },
 	);
@@ -183,30 +300,55 @@ export function Reference() {
 		remember("reference.detail.h", "220");
 	};
 
+	const activeReadOnly = createMemo(() => {
+		const doc = activeDoc();
+		return Boolean(doc && !doc.binary && isPathReadOnly(doc.path));
+	});
+
 	const [reference, { refetch }] = createAsyncQuery(
 		() => {
 			const epoch = lspReadyEpoch();
 			const root = state.workspace?.root;
-			return state.lsp.state === "running" && epoch > 0 && root ? ([root, epoch] as const) : false;
+			return state.lsp.state === "running" && epoch > 0 && root ? `${root}\0${epoch}` : false;
 		},
-		([root]) =>
-			loadReference(root).then(
+		(key) => {
+			const root = key.slice(0, key.lastIndexOf("\0"));
+			return loadReference(root).then(
 				(entries) => ({ entries, error: "" }),
 				(e) => ({ entries: [] as ReferenceEntry[], error: String(e?.message ?? e) }),
-			),
+			);
+		},
 	);
 
 	const entries = () => reference()?.entries ?? [];
-	const isFiltering = () => Boolean(filter().trim()) || sectionFilter() !== "all";
+	const hasQuery = () => Boolean(filter().trim());
+	const isFiltering = () => hasQuery() || sectionFilter() !== "all";
 
-	const [details] = createAsyncQuery(
-		() => {
-			const cur = open();
-			const root = state.workspace?.root;
-			return cur && root ? ([cur, root, lspReadyEpoch()] as const) : false;
-		},
-		([entry, root]) => describe(entry, root).catch(() => entry.detail ?? ""),
+	const detailKey = createMemo(() => {
+		const cur = open();
+		const root = state.workspace?.root;
+		if (!cur || !root) return false as const;
+		if (!cur.hoverProbe) return `local\0${cur.key}`;
+		return `${root}\0${lspReadyEpoch()}\0${cur.key}`;
+	});
+
+	const [details] = createAsyncQuery(detailKey, () => {
+		const cur = untrack(open);
+		const root = untrack(() => state.workspace?.root);
+		if (!cur || !root) return "";
+		return describe(cur, root).catch(() => formatReferenceFallback(cur));
+	});
+
+	const detailView = createMemo(() =>
+		resolveReferenceDetailContent({
+			entry: open(),
+			loading: details.loading,
+			detailText: details(),
+			silent: Boolean(serverSilent()),
+		}),
 	);
+	const silentDetailFallback = () => detailView().silentFallback;
+	const shownDetailMarkdown = () => detailView().markdown;
 
 	const sectionCounts = createMemo(() => {
 		const counts: Record<ReferenceSectionId, number> = {
@@ -248,31 +390,84 @@ export function Reference() {
 		return cur ? relatedGuidesForEntry(cur) : [];
 	});
 
+	const isSectionExpanded = (id: string) => isReferenceSectionExpanded(folds(), id, isFiltering());
+	const isCategoryExpanded = (key: string) => isReferenceCategoryExpanded(folds(), key, hasQuery());
+
 	const toggleSection = (id: string) => {
-		setOpenSections((prev) => {
-			const next = new Set(prev);
-			if (next.has(id)) next.delete(id);
-			else next.add(id);
-			return next;
-		});
+		setFolds((prev) => toggleReferenceSection(prev, id, isFiltering()));
 	};
 
 	const toggleCategory = (key: string) => {
-		setOpenCategories((prev) => {
-			const next = new Set(prev);
-			if (next.has(key)) next.delete(key);
-			else next.add(key);
-			return next;
-		});
+		setFolds((prev) => toggleReferenceCategory(prev, key, hasQuery()));
 	};
 
 	const collapseAll = () => {
-		setOpenSections(new Set<string>());
-		setOpenCategories(new Set<string>());
+		const secIds = [...tree().map((s) => s.meta.id), ...(visibleGuides().length > 0 ? ["guides"] : [])];
+		const catKeys = tree().flatMap((s) => s.categories.map((c) => c.key));
+		setFolds(collapseAllReferenceFolds(secIds, catKeys, isFiltering(), hasQuery()));
 	};
 
-	const isSectionExpanded = (id: string) => isFiltering() || openSections().has(id);
-	const isCategoryExpanded = (key: string) => Boolean(filter().trim()) || openCategories().has(key);
+	const visibleTreeItems = createMemo(() =>
+		flattenVisibleReferenceTree(tree(), visibleGuides(), isSectionExpanded, isCategoryExpanded),
+	);
+
+	const effectiveActiveTreeKey = createMemo(() => {
+		const items = visibleTreeItems();
+		if (!items.length) return null;
+		const cur = activeTreeKey();
+		if (cur && items.some((it) => it.key === cur)) return cur;
+		return items[0]!.key;
+	});
+
+	const focusTreeKey = (rowKey: string): boolean => {
+		if (!focusConnectedTreeRow(treeEl, rowKey)) return false;
+		setActiveTreeKey(rowKey);
+		return true;
+	};
+
+	const closeDetail = (restoreFocus = false) => {
+		const prev = open();
+		setOpen(null);
+		if (restoreFocus && prev) {
+			queueMicrotask(() => {
+				restoreFocusAfterDetailClose(
+					`entry:${prev.key}`,
+					focusTreeKey,
+					effectiveActiveTreeKey(),
+					() => filterEl?.focus(),
+				);
+			});
+		}
+	};
+
+	const onTreeKeyDown = (e: KeyboardEvent) => {
+		if (e.key === "Escape" && open()) {
+			e.preventDefault();
+			closeDetail(true);
+			return;
+		}
+		if (e.ctrlKey || e.metaKey || e.altKey) return;
+		const target = e.target as HTMLElement | null;
+		const rowEl = target?.closest<HTMLElement>("[data-row]");
+		if (!rowEl) return;
+		const inNestedControl = target !== rowEl;
+		if (inNestedControl && e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
+		const rowKey = rowEl.dataset.row ?? "";
+		const items = visibleTreeItems();
+		const idx = items.findIndex((it) => it.key === rowKey);
+		if (idx < 0) return;
+		const step = stepReferenceTree(items, idx, e.key);
+		if (step.action === "none") return;
+		e.preventDefault();
+		if (step.action === "toggle") {
+			const item = items[step.index]!;
+			if (item.kind === "section" && item.sectionId) toggleSection(item.sectionId);
+			else if (item.kind === "category" && item.categoryKey) toggleCategory(item.categoryKey);
+			return;
+		}
+		const nextItem = items[step.index];
+		if (nextItem) focusTreeKey(nextItem.key);
+	};
 
 	const findInDocs = (label: string) => {
 		searchFor(label, { include: docsFolderGlob(), exclude: "" });
@@ -338,20 +533,27 @@ export function Reference() {
 		}
 		if (reference()?.error) return { text: `The reference could not be loaded: ${reference()!.error}`, retry: true };
 		if (!entries().length) return { text: "The language server sent no reference entries.", retry: true };
-		return { text: `No entry matches “${filter() || REFERENCE_SECTION_MAP[sectionFilter() as ReferenceSectionId]?.label}”.` };
+		return { text: formatReferenceNoMatchText(filter(), sectionFilter()) };
 	};
 
-	const renderEntryRow = (e: ReferenceEntry) => {
+	const renderEntryRow = (e: ReferenceEntry, level: 2 | 3) => {
+		const rowKey = `entry:${e.key}`;
 		const selected = () => open()?.key === e.key;
 		return (
 			<div
 				class={`ref-row${selected() ? " selected" : ""}`}
 				role="treeitem"
+				aria-level={level}
 				aria-selected={selected() ? "true" : "false"}
-				tabindex={0}
+				data-row={rowKey}
+				tabindex={effectiveActiveTreeKey() === rowKey ? 0 : -1}
 				title={e.secondary ? `${e.label} — ${e.secondary}` : e.detail ? `${e.label}: ${e.detail}` : e.label}
-				onClick={() => setOpen(e)}
+				onClick={() => {
+					setActiveTreeKey(rowKey);
+					setOpen(e);
+				}}
 				onKeyDown={(ev) => {
+					if (ev.target !== ev.currentTarget) return;
 					if (ev.key === "Enter" || ev.key === " ") {
 						ev.preventDefault();
 						setOpen(e);
@@ -382,7 +584,16 @@ export function Reference() {
 	};
 
 	return (
-		<div class="panel-body" data-panel="reference">
+		<div
+			class="panel-body"
+			data-panel="reference"
+			onKeyDown={(e) => {
+				if (shouldCloseReferenceDetailOnPanelKey(e, Boolean(open()))) {
+					e.preventDefault();
+					closeDetail(true);
+				}
+			}}
+		>
 			<div class="panel-title">
 				<span>Reference</span>
 				<span class="spacer" />
@@ -420,6 +631,7 @@ export function Reference() {
 
 			<input
 				class="filter"
+				ref={filterEl}
 				data-autofocus=""
 				aria-label="Filter the reference"
 				placeholder={entries().length ? `Filter ${entries().length} entries, categories, or guides…` : "Filter reference…"}
@@ -427,31 +639,49 @@ export function Reference() {
 				onInput={(e) => setFilter(e.currentTarget.value)}
 				onKeyDown={(e) => {
 					if (e.key === "ArrowDown" && focusRowsBelow(e.currentTarget)) e.preventDefault();
-					if (e.key === "Escape" && filter()) {
-						e.preventDefault();
-						setFilter("");
+					if (e.key === "Escape") {
+						if (filter()) {
+							e.preventDefault();
+							setFilter("");
+						} else if (open()) {
+							e.preventDefault();
+							closeDetail(false);
+						}
 					}
 				}}
 			/>
 
-			<Show when={sectionFilter() !== "all"}>
-				<div class="docs-filter-chips ref-filter-chips" role="group" aria-label="Active Reference section filter">
-					<button
-						type="button"
-						class="docs-tag-active"
-						title="Clear section filter"
-						onClick={() => setSectionFilter("all")}
-					>
-						<span>{REFERENCE_SECTION_MAP[sectionFilter() as ReferenceSectionId].label}</span>
-						<Icon name="close" />
-					</button>
-				</div>
+			<Show when={sectionFilter() !== "all" ? REFERENCE_SECTION_MAP[sectionFilter() as ReferenceSectionId] : undefined}>
+				{(sec) => (
+					<div class="docs-filter-chips ref-filter-chips" role="group" aria-label="Active Reference section filter">
+						<button
+							type="button"
+							class="docs-tag-active"
+							title="Clear section filter"
+							onClick={() => setSectionFilter("all")}
+						>
+							<span>{sec().label}</span>
+							<Icon name="close" />
+						</button>
+					</div>
+				)}
 			</Show>
 
 			<Show when={open()}>
 				{(entry) => (
 					<>
-						<div class="reference-detail" role="region" aria-label={`About ${entry().label}`} style={{ height: `${detailH()}px` }}>
+						<div
+							class="reference-detail"
+							role="region"
+							aria-label={`About ${entry().label}`}
+							style={{ height: `${detailH()}px` }}
+							onKeyDown={(ev) => {
+								if (ev.key === "Escape") {
+									ev.preventDefault();
+									closeDetail(true);
+								}
+							}}
+						>
 							<div class="reference-head">
 								<Icon name={SECTION_ICON[entry().section]} class="ref-detail-icon" />
 								<strong class="ref-detail-title">{entry().label}</strong>
@@ -460,13 +690,14 @@ export function Reference() {
 									<button
 										type="button"
 										class="ref-insert-btn"
-										title="Insert at the cursor"
+										disabled={activeReadOnly()}
+										title={activeReadOnly() ? "Unlock this read-only folder to insert into the active file" : "Insert at the cursor"}
 										onClick={() => insert(entry().insertText!)}
 									>
 										Insert
 									</button>
 								</Show>
-								<IconButton label="Close the description" icon="close" onClick={() => setOpen(null)} />
+								<IconButton label="Close the description" icon="close" onClick={() => closeDetail(true)} />
 							</div>
 
 							<div class="ref-breadcrumb">
@@ -507,9 +738,15 @@ export function Reference() {
 								</button>
 							</div>
 
-							<Show when={!details.loading} fallback={<p class="hint">Loading the description…</p>}>
+							<Show when={silentDetailFallback()}>
+								<p class="hint ref-silent-note" data-ref-silent-note="true">
+									Showing summary — language server is not answering.
+								</p>
+							</Show>
+
+							<Show when={shownDetailMarkdown() !== undefined} fallback={<p class="hint">Loading the description…</p>}>
 								<Show
-									when={details()?.trim()}
+									when={shownDetailMarkdown()?.trim()}
 									fallback={
 										<p class="hint">
 											See full details, type behavior, and examples for <strong>{entry().label}</strong> on the{" "}
@@ -520,13 +757,15 @@ export function Reference() {
 										</p>
 									}
 								>
-									{/* The server's own Markdown, cleaned like any other: lists of parameters and errors read as lists. */}
-									<div
-										class="md reference-doc"
-										innerHTML={renderReply(details()!)}
-										onClick={(e) => void followReplyLink(e)}
-										onKeyDown={followReplyKeyDown}
-									/>
+									{(md) => (
+										/* The server's own Markdown, cleaned like any other: lists of parameters and errors read as lists. */
+										<div
+											class="md reference-doc"
+											innerHTML={renderReply(md())}
+											onClick={(e) => void followReplyLink(e)}
+											onKeyDown={followReplyKeyDown}
+										/>
+									)}
 								</Show>
 							</Show>
 
@@ -639,20 +878,39 @@ export function Reference() {
 			</Show>
 
 			<Show when={tree().length > 0 || visibleGuides().length > 0}>
-				<div class="ref-tree" role="tree" aria-label="SSL Reference catalog">
+				<div
+					ref={treeEl}
+					class="ref-tree"
+					role="tree"
+					data-rows=""
+					aria-label="SSL Reference catalog"
+					onFocusIn={(ev) => {
+						const row = (ev.target as HTMLElement | null)?.closest<HTMLElement>("[data-row]");
+						if (row?.dataset.row) setActiveTreeKey(row.dataset.row);
+					}}
+					onKeyDown={onTreeKeyDown}
+				>
 					<For each={tree()}>
 						{(sec) => {
+							const secRowKey = `sec:${sec.meta.id}`;
 							const expanded = () => isSectionExpanded(sec.meta.id);
-							const singleFlatCategory = () => sec.categories.length === 1 && sec.categories[0]!.subcategories.length === 0 && (sec.meta.id === "types" || sec.meta.id === "literals");
+							const singleFlatCategory = () => isFlatReferenceSection(sec);
 							return (
 								<div class="ref-sec" data-ref-section={sec.meta.id}>
 									<div class="ref-sec-head-wrap">
 										<button
 											type="button"
 											class="ref-sec-head"
+											role="treeitem"
+											aria-level={1}
 											aria-expanded={expanded() ? "true" : "false"}
+											data-row={secRowKey}
+											tabindex={effectiveActiveTreeKey() === secRowKey ? 0 : -1}
 											title={sec.meta.description}
-											onClick={() => toggleSection(sec.meta.id)}
+											onClick={() => {
+												setActiveTreeKey(secRowKey);
+												toggleSection(sec.meta.id);
+											}}
 										>
 											<Icon name={expanded() ? "chevron-down" : "chevron-right"} class="ref-chev" />
 											<Icon name={SECTION_ICON[sec.meta.id]} class="ref-sec-icon" />
@@ -679,20 +937,28 @@ export function Reference() {
 												when={!singleFlatCategory()}
 												fallback={
 													<For each={sec.categories[0]!.entries}>
-														{(e) => renderEntryRow(e)}
+														{(e) => renderEntryRow(e, 2)}
 													</For>
 												}
 											>
 												<For each={sec.categories}>
 													{(cat) => {
+														const catRowKey = `cat:${cat.key}`;
 														const catOpen = () => isCategoryExpanded(cat.key);
 														return (
 															<div class="ref-cat" data-ref-category={cat.key}>
 																<button
 																	type="button"
 																	class="ref-cat-head"
+																	role="treeitem"
+																	aria-level={2}
 																	aria-expanded={catOpen() ? "true" : "false"}
-																	onClick={() => toggleCategory(cat.key)}
+																	data-row={catRowKey}
+																	tabindex={effectiveActiveTreeKey() === catRowKey ? 0 : -1}
+																	onClick={() => {
+																		setActiveTreeKey(catRowKey);
+																		toggleCategory(cat.key);
+																	}}
 																>
 																	<Icon name={catOpen() ? "chevron-down" : "chevron-right"} class="ref-chev" />
 																	<span class="ref-cat-label">{cat.label}</span>
@@ -704,7 +970,7 @@ export function Reference() {
 																			when={cat.subcategories.length > 0}
 																			fallback={
 																				<For each={cat.entries}>
-																					{(e) => renderEntryRow(e)}
+																					{(e) => renderEntryRow(e, 3)}
 																				</For>
 																			}
 																		>
@@ -716,7 +982,7 @@ export function Reference() {
 																							<span class="ref-count subtle">{sub.entries.length}</span>
 																						</div>
 																						<For each={sub.entries}>
-																							{(e) => renderEntryRow(e)}
+																							{(e) => renderEntryRow(e, 3)}
 																						</For>
 																					</div>
 																				)}
@@ -774,9 +1040,16 @@ export function Reference() {
 								<button
 									type="button"
 									class="ref-sec-head"
+									role="treeitem"
+									aria-level={1}
 									aria-expanded={isSectionExpanded("guides") ? "true" : "false"}
+									data-row="sec:guides"
+									tabindex={effectiveActiveTreeKey() === "sec:guides" ? 0 : -1}
 									title="Conceptual guides on the STARLIMS SSL Reference site"
-									onClick={() => toggleSection("guides")}
+									onClick={() => {
+										setActiveTreeKey("sec:guides");
+										toggleSection("guides");
+									}}
 								>
 									<Icon name={isSectionExpanded("guides") ? "chevron-down" : "chevron-right"} class="ref-chev" />
 									<Icon name="book" class="ref-sec-icon" />
@@ -799,18 +1072,28 @@ export function Reference() {
 							<Show when={isSectionExpanded("guides")}>
 								<div class="ref-sec-body" role="group">
 									<For each={visibleGuides()}>
-										{(g) => (
-											<button
-												type="button"
-												class="ref-row ref-guide-row"
-												title={`${g.title} — ${g.summary}`}
-												onClick={() => openReferenceUrl(g.url)}
-											>
-												<Icon name="book" class="ref-row-icon" />
-												<span class="ref-row-label">{g.title}</span>
-												<Icon name="globe" class="ref-guide-ext" />
-											</button>
-										)}
+										{(g) => {
+											const guideKey = `guide:${g.id}`;
+											return (
+												<button
+													type="button"
+													class="ref-row ref-guide-row"
+													role="treeitem"
+													aria-level={2}
+													data-row={guideKey}
+													tabindex={effectiveActiveTreeKey() === guideKey ? 0 : -1}
+													title={`${g.title} — ${g.summary}`}
+													onClick={() => {
+														setActiveTreeKey(guideKey);
+														openReferenceUrl(g.url);
+													}}
+												>
+													<Icon name="book" class="ref-row-icon" />
+													<span class="ref-row-label">{g.title}</span>
+													<Icon name="globe" class="ref-guide-ext" />
+												</button>
+											);
+										}}
 									</For>
 								</div>
 							</Show>

@@ -4,10 +4,10 @@
 // exempting pinned threads, Serial write serialization, and explicit close().
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { AgentThreadEntryRecord, AgentThreadRecord, AgentThreadSummary } from "../shared/protocol";
-import { historyKey } from "./history";
+import { historyKey, isCorruptSqliteError } from "./history";
 import { dirs } from "./paths";
 import { Serial } from "./serial";
 import { fileKey } from "./workspace";
@@ -47,10 +47,23 @@ function decodeBlob(encoding: string, data: Uint8Array): string {
 	return Buffer.from(data).toString("utf8");
 }
 
-function clampEntryText(text: string): string {
-	if (Buffer.byteLength(text, "utf8") <= MAX_ENTRY_BYTES) return text;
+export function clampEntryText(text: string, maxBytes = MAX_ENTRY_BYTES): string {
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
 	const suffix = "\n… (truncated)";
-	return text.slice(0, Math.floor(MAX_ENTRY_BYTES / 2)) + suffix;
+	const suffixBytes = Buffer.byteLength(suffix, "utf8");
+	const budget = Math.max(0, maxBytes - suffixBytes);
+	let lo = 0;
+	let hi = text.length;
+	while (lo < hi) {
+		const mid = (lo + hi + 1) >> 1;
+		if (Buffer.byteLength(text.slice(0, mid), "utf8") <= budget) lo = mid;
+		else hi = mid - 1;
+	}
+	if (lo > 0) {
+		const code = text.charCodeAt(lo - 1);
+		if (code >= 0xd800 && code <= 0xdbff) lo--;
+	}
+	return text.slice(0, lo) + suffix;
 }
 
 export type AgentThreadsOptions = {
@@ -60,6 +73,8 @@ export type AgentThreadsOptions = {
 	workspaceBudgetBytes?: number;
 	/** Optional workspace identity path (e.g. `.ssl-workspace` file) so saved workspaces keep threads across Primary switches. */
 	workspaceId?: string;
+	/** Called once when a corrupt SQLite threads database is quarantined and reset (B9). */
+	onQuarantine?: (quarantinePath: string, reason: string) => void;
 };
 
 type ThreadRow = {
@@ -99,6 +114,7 @@ export class AgentThreadsStore {
 	private maxEntriesPerThread: number;
 	private maxAgeMs: number;
 	private workspaceBudgetBytes: number;
+	private onQuarantine?: (quarantinePath: string, reason: string) => void;
 
 	constructor(
 		root: string,
@@ -116,6 +132,7 @@ export class AgentThreadsStore {
 		this.maxEntriesPerThread = Math.max(1, options?.maxEntriesPerThread ?? DEFAULT_MAX_AGENT_ENTRIES_PER_THREAD);
 		this.maxAgeMs = options?.maxAgeMs ?? DEFAULT_AGENT_THREAD_MAX_AGE_MS;
 		this.workspaceBudgetBytes = options?.workspaceBudgetBytes ?? DEFAULT_AGENT_THREAD_BUDGET_BYTES;
+		this.onQuarantine = options?.onQuarantine;
 	}
 
 	private closeHandle(): void {
@@ -129,20 +146,42 @@ export class AgentThreadsStore {
 		this.dbIdentity = null;
 	}
 
-	private ensureDb(create: boolean): Database | null {
-		if (this.closed) return null;
-		if (this.db) {
-			try {
-				const st = statSync(this.dbPath);
-				if (st.isFile() && (!this.dbIdentity || (st.dev === this.dbIdentity.dev && st.ino === this.dbIdentity.ino))) {
-					return this.db;
-				}
-			} catch {
-				// DB file deleted/replaced externally; close stale handle and reopen below.
-			}
-			this.closeHandle();
+	/** Moves a corrupted SQLite DB aside to `.corrupt-<ts>`, clears WAL/SHM sidecars, and notifies once (B9). */
+	private quarantineCorruptDb(reason: string): string {
+		this.closeHandle();
+		const stamp = Date.now();
+		let quarantinePath = `${this.dbPath}.corrupt-${stamp}`;
+		let n = 1;
+		while (existsSync(quarantinePath)) {
+			quarantinePath = `${this.dbPath}.corrupt-${stamp}-${n++}`;
 		}
-		if (!create && !existsSync(this.dbPath)) return null;
+		if (existsSync(this.dbPath)) {
+			try {
+				renameSync(this.dbPath, quarantinePath);
+			} catch {
+				try {
+					rmSync(this.dbPath, { force: true });
+				} catch {
+					// Best-effort recovery.
+				}
+			}
+		}
+		for (const suffix of ["-wal", "-shm"]) {
+			try {
+				rmSync(`${this.dbPath}${suffix}`, { force: true });
+			} catch {
+				// Best-effort sidecar cleanup.
+			}
+		}
+		try {
+			this.onQuarantine?.(quarantinePath, reason);
+		} catch {
+			// Never let a notice callback abort DB recovery.
+		}
+		return quarantinePath;
+	}
+
+	private openAndInitDb(): Database {
 		mkdirSync(this.base, { recursive: true });
 		const db = new Database(this.dbPath, { create: true });
 		try {
@@ -209,6 +248,32 @@ export class AgentThreadsStore {
 		}
 	}
 
+	private ensureDb(create: boolean): Database | null {
+		if (this.closed) return null;
+		if (this.db) {
+			try {
+				const st = statSync(this.dbPath);
+				if (st.isFile() && (!this.dbIdentity || (st.dev === this.dbIdentity.dev && st.ino === this.dbIdentity.ino))) {
+					return this.db;
+				}
+			} catch {
+				// DB file deleted/replaced externally; close stale handle and reopen below.
+			}
+			this.closeHandle();
+		}
+		if (!create && !existsSync(this.dbPath)) return null;
+		try {
+			return this.openAndInitDb();
+		} catch (err) {
+			if (isCorruptSqliteError(err)) {
+				this.quarantineCorruptDb(String((err as any)?.message ?? err));
+				if (create && !this.closed) return this.openAndInitDb();
+				return null;
+			}
+			throw err;
+		}
+	}
+
 	/** Permanently closes the underlying SQLite connection so queued writes cannot reopen leaked handles (Windows EBUSY safety). */
 	close(): void {
 		this.closed = true;
@@ -231,25 +296,33 @@ export class AgentThreadsStore {
 	list(): AgentThreadSummary[] {
 		const db = this.ensureDb(false);
 		if (!db) return [];
-		const rows = db
-			.query<ThreadRow, []>(
-				`SELECT t.id, t.title, t.ticket, t.model, t.persona_id, t.pinned, t.created_at, t.updated_at,
-				        (SELECT COUNT(*) FROM entries e WHERE e.thread_id = t.id) AS entry_count
-				 FROM threads t
-				 ORDER BY t.pinned DESC, t.updated_at DESC`,
-			)
-			.all();
-		return rows.map((r) => ({
-			id: r.id,
-			title: r.title,
-			updatedAt: r.updated_at,
-			createdAt: r.created_at,
-			entryCount: r.entry_count,
-			...(r.ticket ? { ticket: r.ticket } : {}),
-			...(r.model ? { model: r.model } : {}),
-			...(r.persona_id ? { personaId: r.persona_id } : {}),
-			...(r.pinned ? { pinned: true } : {}),
-		}));
+		try {
+			const rows = db
+				.query<ThreadRow, []>(
+					`SELECT t.id, t.title, t.ticket, t.model, t.persona_id, t.pinned, t.created_at, t.updated_at,
+					        (SELECT COUNT(*) FROM entries e WHERE e.thread_id = t.id) AS entry_count
+					 FROM threads t
+					 ORDER BY t.pinned DESC, t.updated_at DESC`,
+				)
+				.all();
+			return rows.map((r) => ({
+				id: r.id,
+				title: r.title,
+				updatedAt: r.updated_at,
+				createdAt: r.created_at,
+				entryCount: r.entry_count,
+				...(r.ticket ? { ticket: r.ticket } : {}),
+				...(r.model ? { model: r.model } : {}),
+				...(r.persona_id ? { personaId: r.persona_id } : {}),
+				...(r.pinned ? { pinned: true } : {}),
+			}));
+		} catch (err) {
+			if (isCorruptSqliteError(err)) {
+				this.quarantineCorruptDb(String((err as any)?.message ?? err));
+				return [];
+			}
+			throw err;
+		}
 	}
 
 	/** Loads a full thread record including all entries (returns null if not found or DB does not exist). */
@@ -257,55 +330,63 @@ export class AgentThreadsStore {
 		if (!id || !id.trim()) return null;
 		const db = this.ensureDb(false);
 		if (!db) return null;
-		const row = db
-			.query<Omit<ThreadRow, "entry_count">, [string]>(
-				"SELECT id, title, ticket, model, persona_id, pinned, created_at, updated_at FROM threads WHERE id = ?",
-			)
-			.get(id.trim());
-		if (!row) return null;
-		const entryRows = db
-			.query<EntryJoinRow, [string]>(
-				`SELECT e.seq, e.role, b.encoding, b.data, e.meta, e.turn_json, e.tokens_in, e.tokens_out, e.cost, e.created_at
-				 FROM entries e
-				 JOIN blobs b ON b.sha256 = e.blob_sha256
-				 WHERE e.thread_id = ?
-				 ORDER BY e.seq ASC`,
-			)
-			.all(row.id);
-		const entries: AgentThreadEntryRecord[] = [];
-		for (const er of entryRows) {
-			if (er.role !== "user" && er.role !== "agent" && er.role !== "note") continue;
-			let turn: AgentThreadEntryRecord["turn"];
-			if (er.turn_json) {
-				try {
-					const parsed = JSON.parse(er.turn_json);
-					if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) turn = parsed;
-				} catch {
-					// Ignore malformed turn metadata.
+		try {
+			const row = db
+				.query<Omit<ThreadRow, "entry_count">, [string]>(
+					"SELECT id, title, ticket, model, persona_id, pinned, created_at, updated_at FROM threads WHERE id = ?",
+				)
+				.get(id.trim());
+			if (!row) return null;
+			const entryRows = db
+				.query<EntryJoinRow, [string]>(
+					`SELECT e.seq, e.role, b.encoding, b.data, e.meta, e.turn_json, e.tokens_in, e.tokens_out, e.cost, e.created_at
+					 FROM entries e
+					 JOIN blobs b ON b.sha256 = e.blob_sha256
+					 WHERE e.thread_id = ?
+					 ORDER BY e.seq ASC`,
+				)
+				.all(row.id);
+			const entries: AgentThreadEntryRecord[] = [];
+			for (const er of entryRows) {
+				if (er.role !== "user" && er.role !== "agent" && er.role !== "note") continue;
+				let turn: AgentThreadEntryRecord["turn"];
+				if (er.turn_json) {
+					try {
+						const parsed = JSON.parse(er.turn_json);
+						if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) turn = parsed;
+					} catch {
+						// Ignore malformed turn metadata.
+					}
 				}
+				entries.push({
+					role: er.role,
+					text: decodeBlob(er.encoding, er.data),
+					...(er.meta ? { meta: er.meta } : {}),
+					...(turn ? { turn } : {}),
+					...(typeof er.tokens_in === "number" ? { tokensIn: er.tokens_in } : {}),
+					...(typeof er.tokens_out === "number" ? { tokensOut: er.tokens_out } : {}),
+					...(typeof er.cost === "number" ? { cost: er.cost } : {}),
+					...(typeof er.created_at === "number" ? { createdAt: er.created_at } : {}),
+				});
 			}
-			entries.push({
-				role: er.role,
-				text: decodeBlob(er.encoding, er.data),
-				...(er.meta ? { meta: er.meta } : {}),
-				...(turn ? { turn } : {}),
-				...(typeof er.tokens_in === "number" ? { tokensIn: er.tokens_in } : {}),
-				...(typeof er.tokens_out === "number" ? { tokensOut: er.tokens_out } : {}),
-				...(typeof er.cost === "number" ? { cost: er.cost } : {}),
-				...(typeof er.created_at === "number" ? { createdAt: er.created_at } : {}),
-			});
+			return {
+				id: row.id,
+				title: row.title,
+				updatedAt: row.updated_at,
+				createdAt: row.created_at,
+				...(row.ticket ? { ticket: row.ticket } : {}),
+				...(row.model ? { model: row.model } : {}),
+				...(row.persona_id ? { personaId: row.persona_id } : {}),
+				...(row.pinned ? { pinned: true } : {}),
+				entries,
+			};
+		} catch (err) {
+			if (isCorruptSqliteError(err)) {
+				this.quarantineCorruptDb(String((err as any)?.message ?? err));
+				return null;
+			}
+			throw err;
 		}
-		return {
-			id: row.id,
-			title: row.title,
-			updatedAt: row.updated_at,
-			createdAt: row.created_at,
-			...(row.ticket ? { ticket: row.ticket } : {}),
-			...(row.model ? { model: row.model } : {}),
-			...(row.persona_id ? { personaId: row.persona_id } : {}),
-			...(row.pinned ? { pinned: true } : {}),
-			entries,
-		};
 	}
 
 	private prune(db: Database, keepThreadId: string, now: number, keepIsPinned = false): boolean {
@@ -444,14 +525,26 @@ export class AgentThreadsStore {
 
 		await threadSerial.run(this.dbPath, async () => {
 			if (this.closed) return;
-			const db = this.ensureDb(true);
-			if (!db) return;
-			let pruned = false;
-			const tx = db.transaction(() => {
-				pruned = this.upsertThreadInTx(db, thread, cleanEntries, effectiveNow);
-			});
-			tx();
-			if (pruned) this.vacuumIncremental(db);
+			const runSave = () => {
+				const db = this.ensureDb(true);
+				if (!db) return;
+				let pruned = false;
+				const tx = db.transaction(() => {
+					pruned = this.upsertThreadInTx(db, thread, cleanEntries, effectiveNow);
+				});
+				tx();
+				if (pruned) this.vacuumIncremental(db);
+			};
+			try {
+				runSave();
+			} catch (err) {
+				if (isCorruptSqliteError(err)) {
+					this.quarantineCorruptDb(String((err as any)?.message ?? err));
+					if (!this.closed) runSave();
+					return;
+				}
+				throw err;
+			}
 		});
 	}
 
@@ -475,40 +568,199 @@ export class AgentThreadsStore {
 
 		return threadSerial.run(this.dbPath, async () => {
 			if (this.closed) return 0;
-			const db = this.ensureDb(true);
-			if (!db) return 0;
-			let imported = 0;
-			let pruned = false;
-			const tx = db.transaction(() => {
-				const insertedIds: string[] = [];
-				const nowMs = Date.now();
-				for (const item of valid) {
-					const id = item.thread.id.trim();
-					const exists = db.query<{ id: string }, [string]>("SELECT id FROM threads WHERE id = ?").get(id);
-					if (exists) continue;
-					const effUpdated =
-						typeof item.thread.updatedAt === "number" && Number.isFinite(item.thread.updatedAt)
-							? item.thread.updatedAt
-							: nowMs;
-					this.upsertThreadInTx(db, item.thread, item.entries, effUpdated, false);
-					insertedIds.push(id);
-				}
-				if (insertedIds.length > 0) {
-					// Run one global prune pass at current time so newest threads win, TTL applies uniformly,
-					// and older legacy threads never evict newer existing SQLite threads.
-					this.gcBlobs(db);
-					pruned = this.prune(db, "", nowMs, true);
-					for (const id of insertedIds) {
-						if (db.query<{ id: string }, [string]>("SELECT id FROM threads WHERE id = ?").get(id)) {
-							imported++;
+			const runImport = (): number => {
+				const db = this.ensureDb(true);
+				if (!db) return 0;
+				let imported = 0;
+				let pruned = false;
+				const tx = db.transaction(() => {
+					const insertedIds: string[] = [];
+					const nowMs = Date.now();
+					for (const item of valid) {
+						const id = item.thread.id.trim();
+						const exists = db.query<{ id: string }, [string]>("SELECT id FROM threads WHERE id = ?").get(id);
+						if (exists) continue;
+						const effUpdated =
+							typeof item.thread.updatedAt === "number" && Number.isFinite(item.thread.updatedAt)
+								? item.thread.updatedAt
+								: nowMs;
+						this.upsertThreadInTx(db, item.thread, item.entries, effUpdated, false);
+						insertedIds.push(id);
+					}
+					if (insertedIds.length > 0) {
+						// Run one global prune pass at current time so newest threads win, TTL applies uniformly,
+						// and older legacy threads never evict newer existing SQLite threads.
+						this.gcBlobs(db);
+						pruned = this.prune(db, "", nowMs, true);
+						for (const id of insertedIds) {
+							if (db.query<{ id: string }, [string]>("SELECT id FROM threads WHERE id = ?").get(id)) {
+								imported++;
+							}
 						}
 					}
+				});
+				tx();
+				if (pruned) this.vacuumIncremental(db);
+				return imported;
+			};
+			try {
+				return runImport();
+			} catch (err) {
+				if (isCorruptSqliteError(err)) {
+					this.quarantineCorruptDb(String((err as any)?.message ?? err));
+					return this.closed ? 0 : runImport();
 				}
-			});
-			tx();
-			if (pruned) this.vacuumIncremental(db);
-			return imported;
+				throw err;
+			}
 		});
+	}
+
+	/**
+	 * Copies all threads, entries, and referenced blobs from this store into `target` (preserving pins & metadata,
+	 * skipping thread IDs already present in `target`, and leaving this source DB untouched; Q1).
+	 */
+	async migrateTo(target: AgentThreadsStore): Promise<number> {
+		if (this.closed || target.closed || this.dbPath === target.dbPath) return 0;
+		const [firstKey, secondKey] = this.dbPath < target.dbPath ? [this.dbPath, target.dbPath] : [target.dbPath, this.dbPath];
+		return threadSerial.run(firstKey, () =>
+			threadSerial.run(secondKey, async () => {
+				if (this.closed || target.closed) return 0;
+				let srcThreads: Omit<ThreadRow, "entry_count">[];
+				let srcEntriesByThread: Map<
+					string,
+					{
+						seq: number;
+						role: string;
+						blob_sha256: string;
+						raw_bytes: number;
+						stored_bytes: number;
+						encoding: string;
+						data: Uint8Array;
+						meta: string | null;
+						turn_json: string | null;
+						tokens_in: number | null;
+						tokens_out: number | null;
+						cost: number | null;
+						created_at: number | null;
+					}[]
+				>;
+				try {
+					const srcDb = this.ensureDb(false);
+					if (!srcDb) return 0;
+					srcThreads = srcDb
+						.query<Omit<ThreadRow, "entry_count">, []>(
+							"SELECT id, title, ticket, model, persona_id, pinned, created_at, updated_at FROM threads ORDER BY pinned DESC, updated_at DESC",
+						)
+						.all();
+					if (!srcThreads.length) return 0;
+					srcEntriesByThread = new Map();
+					const entryStmt = srcDb.query<
+						{
+							seq: number;
+							role: string;
+							blob_sha256: string;
+							raw_bytes: number;
+							stored_bytes: number;
+							encoding: string;
+							data: Uint8Array;
+							meta: string | null;
+							turn_json: string | null;
+							tokens_in: number | null;
+							tokens_out: number | null;
+							cost: number | null;
+							created_at: number | null;
+						},
+						[string]
+					>(
+						`SELECT e.seq, e.role, e.blob_sha256, b.raw_bytes, b.stored_bytes, b.encoding, b.data,
+						        e.meta, e.turn_json, e.tokens_in, e.tokens_out, e.cost, e.created_at
+						 FROM entries e
+						 JOIN blobs b ON b.sha256 = e.blob_sha256
+						 WHERE e.thread_id = ?
+						 ORDER BY e.seq ASC`,
+					);
+					for (const t of srcThreads) {
+						srcEntriesByThread.set(t.id, entryStmt.all(t.id));
+					}
+				} catch (err) {
+					if (isCorruptSqliteError(err)) {
+						this.quarantineCorruptDb(String((err as any)?.message ?? err));
+						return 0;
+					}
+					throw err;
+				}
+
+				const runCopy = (): number => {
+					const dstDb = target.ensureDb(true);
+					if (!dstDb) return 0;
+					let copied = 0;
+					let pruned = false;
+					const tx = dstDb.transaction(() => {
+						const insertedIds: string[] = [];
+						for (const t of srcThreads) {
+							const exists = dstDb.query<{ id: string }, [string]>("SELECT id FROM threads WHERE id = ?").get(t.id);
+							if (exists) continue;
+							const rows = (srcEntriesByThread.get(t.id) ?? []).slice(-target.maxEntriesPerThread);
+							if (!rows.length) continue;
+							dstDb
+								.query(
+									`INSERT INTO threads (id, title, ticket, model, persona_id, pinned, created_at, updated_at)
+									 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+								)
+								.run(t.id, t.title, t.ticket, t.model, t.persona_id, t.pinned, t.created_at, t.updated_at);
+							for (let seq = 0; seq < rows.length; seq++) {
+								const er = rows[seq]!;
+								dstDb
+									.query(
+										"INSERT OR IGNORE INTO blobs (sha256, raw_bytes, stored_bytes, encoding, data) VALUES (?, ?, ?, ?, ?)",
+									)
+									.run(er.blob_sha256, er.raw_bytes, er.stored_bytes, er.encoding, er.data);
+								dstDb
+									.query(
+										`INSERT INTO entries (thread_id, seq, role, blob_sha256, meta, turn_json, tokens_in, tokens_out, cost, created_at)
+										 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+									)
+									.run(
+										t.id,
+										seq,
+										er.role,
+										er.blob_sha256,
+										er.meta,
+										er.turn_json,
+										er.tokens_in,
+										er.tokens_out,
+										er.cost,
+										er.created_at,
+									);
+							}
+							insertedIds.push(t.id);
+						}
+						if (insertedIds.length > 0) {
+							target.gcBlobs(dstDb);
+							pruned = target.prune(dstDb, "", Date.now(), true);
+							for (const id of insertedIds) {
+								if (dstDb.query<{ id: string }, [string]>("SELECT id FROM threads WHERE id = ?").get(id)) {
+									copied++;
+								}
+							}
+						}
+					});
+					tx();
+					if (pruned) target.vacuumIncremental(dstDb);
+					return copied;
+				};
+
+				try {
+					return runCopy();
+				} catch (err) {
+					if (isCorruptSqliteError(err)) {
+						target.quarantineCorruptDb(String((err as any)?.message ?? err));
+						return target.closed ? 0 : runCopy();
+					}
+					throw err;
+				}
+			}),
+		);
 	}
 
 	/** Pins or unpins a saved thread (pinned threads are exempt from automatic pruning and default clear). */
@@ -518,8 +770,16 @@ export class AgentThreadsStore {
 			if (this.closed) return false;
 			const db = this.ensureDb(false);
 			if (!db) return false;
-			const res = db.query("UPDATE threads SET pinned = ? WHERE id = ?").run(pinned ? 1 : 0, id.trim());
-			return res.changes > 0;
+			try {
+				const res = db.query("UPDATE threads SET pinned = ? WHERE id = ?").run(pinned ? 1 : 0, id.trim());
+				return res.changes > 0;
+			} catch (err) {
+				if (isCorruptSqliteError(err)) {
+					this.quarantineCorruptDb(String((err as any)?.message ?? err));
+					return false;
+				}
+				throw err;
+			}
 		});
 	}
 
@@ -530,15 +790,23 @@ export class AgentThreadsStore {
 			if (this.closed) return false;
 			const db = this.ensureDb(false);
 			if (!db) return false;
-			let changed = 0;
-			const tx = db.transaction(() => {
-				const res = db.query("DELETE FROM threads WHERE id = ?").run(id.trim());
-				changed = res.changes;
-				if (changed > 0) this.gcBlobs(db);
-			});
-			tx();
-			if (changed > 0) this.vacuumIncremental(db);
-			return changed > 0;
+			try {
+				let changed = 0;
+				const tx = db.transaction(() => {
+					const res = db.query("DELETE FROM threads WHERE id = ?").run(id.trim());
+					changed = res.changes;
+					if (changed > 0) this.gcBlobs(db);
+				});
+				tx();
+				if (changed > 0) this.vacuumIncremental(db);
+				return changed > 0;
+			} catch (err) {
+				if (isCorruptSqliteError(err)) {
+					this.quarantineCorruptDb(String((err as any)?.message ?? err));
+					return false;
+				}
+				throw err;
+			}
 		});
 	}
 
@@ -549,21 +817,29 @@ export class AgentThreadsStore {
 			if (this.closed) return 0;
 			const db = this.ensureDb(false);
 			if (!db) return 0;
-			let removedThreads = 0;
-			const tx = db.transaction(() => {
-				removedThreads =
-					(keepPinned
-						? db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM threads WHERE pinned = 0").get()?.c
-						: db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM threads").get()?.c) ?? 0;
-				if (removedThreads > 0) {
-					if (keepPinned) db.query("DELETE FROM threads WHERE pinned = 0").run();
-					else db.query("DELETE FROM threads").run();
-					this.gcBlobs(db);
+			try {
+				let removedThreads = 0;
+				const tx = db.transaction(() => {
+					removedThreads =
+						(keepPinned
+							? db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM threads WHERE pinned = 0").get()?.c
+							: db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM threads").get()?.c) ?? 0;
+					if (removedThreads > 0) {
+						if (keepPinned) db.query("DELETE FROM threads WHERE pinned = 0").run();
+						else db.query("DELETE FROM threads").run();
+						this.gcBlobs(db);
+					}
+				});
+				tx();
+				if (removedThreads > 0) this.vacuumIncremental(db);
+				return removedThreads;
+			} catch (err) {
+				if (isCorruptSqliteError(err)) {
+					this.quarantineCorruptDb(String((err as any)?.message ?? err));
+					return 0;
 				}
-			});
-			tx();
-			if (removedThreads > 0) this.vacuumIncremental(db);
-			return removedThreads;
+				throw err;
+			}
 		});
 	}
 }

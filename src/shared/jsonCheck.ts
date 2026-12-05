@@ -5,6 +5,11 @@
 
 export type JsonProblem = { /** Where in the text, from 0. */ offset: number; /** How many characters are wrong; at least 1. */ length: number; message: string };
 
+/** True when a file opened in JSON mode allows JSONC comments/trailing commas and should skip strict RFC 8259 checks (ADR 0018, ADR 0056). */
+export function isJsoncPath(path: string): boolean {
+	return /\.(?:jsonc|ssl-workspace|code-workspace)$/i.test(path);
+}
+
 /** The first thing that keeps the text from being JSON; null when it is JSON. An empty document is not a problem: it is not written yet. */
 export function jsonProblem(text: string): JsonProblem | null {
 	let i = 0;
@@ -19,7 +24,9 @@ export function jsonProblem(text: string): JsonProblem | null {
 		}
 	}
 	const fail = (message: string, at = i, length = 1): never => {
-		throw new Wrong(Math.min(at, Math.max(0, n - 1)), Math.max(1, length), message);
+		const offset = Math.min(at, Math.max(0, n - 1));
+		const maxLen = Math.max(1, n - offset);
+		throw new Wrong(offset, Math.min(Math.max(1, length), maxLen), message);
 	};
 	const space = () => {
 		while (i < n && " \t\r\n".includes(text[i]!)) i++;
@@ -37,13 +44,14 @@ export function jsonProblem(text: string): JsonProblem | null {
 			if (c === '"') return void i++;
 			if (c === "\n" || c === "\r") fail("This string is not closed before the line ends.", start, i - start);
 			if (c === "\\") {
-				const next = text[i + 1] ?? "";
+				if (i + 1 >= n) fail("This string is never closed.", start, n - start);
+				const next = text[i + 1]!;
 				if (next === "u") {
 					if (!/^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) fail("\\u is followed by four hexadecimal digits.", i, 2);
 					i += 6;
 					continue;
 				}
-				if (!'"\\/bfnrt'.includes(next) || !next) fail(`\\${next} is not an escape JSON knows.`, i, 2);
+				if (!'"\\/bfnrt'.includes(next)) fail(`\\${next} is not an escape JSON knows.`, i, 2);
 				i += 2;
 				continue;
 			}
@@ -148,6 +156,9 @@ export function jsonProblem(text: string): JsonProblem | null {
 		}
 	};
 	try {
+		if (n > 0 && text.charCodeAt(0) === 0xfeff) {
+			fail("Remove the invisible UTF-8 BOM at the start of the JSON file.", 0, 1);
+		}
 		space();
 		if (i >= n) return null;
 		parseValue();

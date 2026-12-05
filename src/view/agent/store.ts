@@ -1,5 +1,6 @@
 // The Agent panel's state: opencode's status, models, the conversation.
 import { createStore, snapshot } from "solid-js";
+import { isLocalModelRef } from "../../shared/agentModels";
 import type { AgentModel, AgentReply, AgentStatus, AgentThreadRecord, AgentThreadSummary } from "../../shared/protocol";
 import { backend, on } from "../backend";
 import { canonical, log, notify, saveSetting, state, workspaceKey } from "../state";
@@ -478,6 +479,23 @@ export function flushCurrentThread(): Promise<void> {
 	return persistCurrentThread();
 }
 
+/** Canonical key of the workspace whose Agent threads are currently loaded in the store. */
+export const activeThreadWorkspaceKey = () => activeWorkspaceKey;
+
+/**
+ * Updates the active Agent thread store identity in-place after a live `Save Workspace As…`
+ * (keeping the active conversation, entries, session, and in-flight turn intact while pointing
+ * subsequent SQLite calls at the newly migrated `.ssl-workspace` DB; Q1).
+ */
+export function migrateWorkspaceThreadsKey(canonRoot: string, rawRoot: string) {
+	if (!canonRoot || canonRoot === activeWorkspaceKey) return;
+	activeWorkspaceKey = canonRoot;
+	activeRawRoot = rawRoot;
+	if (activeTurn) activeTurn.workspaceKey = canonRoot;
+	const seq = ++hydrateSeq;
+	void hydrateWorkspaceThreads(canonRoot, rawRoot, seq, threadLoadSeq, []);
+}
+
 /** Loads saved conversation threads for `canonRoot` on workspace open/switch (without writing outgoing entries into the new workspace). */
 export function syncWorkspaceThreads(canonRoot: string | null, rawRoot?: string | null) {
 	if (canonRoot === activeWorkspaceKey) return;
@@ -624,7 +642,9 @@ export async function deleteThread(threadId: string): Promise<boolean> {
 	if (!ok) {
 		// Distinguish "already absent from SQLite (e.g. localStorage fallback / pruned)" from a multi-tab workspace mismatch.
 		const ws = await backend.workspace().catch(() => null);
-		if (!ws || canonical(ws.root) !== rootKey || activeWorkspaceKey !== rootKey || snapshot(agent).busy) return false;
+		const wsKey = workspaceKey(ws);
+		const matchesWs = Boolean(ws && ((wsKey && canonical(wsKey) === rootKey) || canonical(ws.root) === rootKey));
+		if (!matchesWs || activeWorkspaceKey !== rootKey || snapshot(agent).busy) return false;
 	}
 	deletedThreadIds.add(threadId);
 	locallyMutatedThreads.delete(threadId);
@@ -779,7 +799,7 @@ on("agent", ({ type, data }) => {
 	} else if (type === "session.tool.called") {
 		// Close any pre-tool streaming bubble so post-tool text renders chronologically below the tool note.
 		finishStreaming(eventSid);
-		addEntry({ role: "note", text: `tool: ${d?.input?.code ? "execute (code)" : JSON.stringify(d?.input).slice(0, 120)}`, sessionID: d?.sessionID });
+		addEntry({ role: "note", text: `tool: ${d?.input?.code ? "execute (code)" : (JSON.stringify(d?.input) ?? "").slice(0, 120)}`, sessionID: d?.sessionID });
 	} else if (/^session\.execution\.(succeeded|failed|interrupted)$/.test(type)) {
 		finishStreaming(eventSid);
 	}
@@ -864,27 +884,36 @@ export async function stop() {
 	});
 }
 
-/** Reactive current model ref for Solid 2.0 JSX/memos (subscribes to `state.settings.agentModel` and `agent.models`). */
+/** Recomputes each listed model's `local` flag reactively from `LOCAL_PROVIDERS` + current `agentOwnModels` so Settings edits take effect immediately. */
+export function effectiveAgentModels(models: readonly AgentModel[], ownModels?: readonly string[]): AgentModel[] {
+	return models
+		.map((m) => ({ ...m, local: isLocalModelRef(`${m.providerID}/${m.id}`, ownModels) }))
+		.sort((a, b) => Number(b.local) - Number(a.local) || a.providerID.localeCompare(b.providerID) || a.name.localeCompare(b.name));
+}
+
+/** Reactive current model ref for Solid 2.0 JSX/memos (subscribes to `state.settings.agentModel`, `agentOwnModels`, and `agent.models`). */
 export const currentModel = () => {
 	const configured = state.settings.agentModel;
 	if (configured) return configured;
-	const list = agent.models;
+	const list = effectiveAgentModels(agent.models, state.settings.agentOwnModels);
 	const local = list.find((m) => m.local && m.tools) ?? list.find((m) => m.local);
 	return local ? `${local.providerID}/${local.id}` : "";
 };
 
 /** Imperative snapshot of the current model ref for event handlers and async flows. */
 export const currentModelNow = () => {
-	const configured = snapshot(state).settings.agentModel;
+	const curSettings = snapshot(state).settings;
+	const configured = curSettings.agentModel;
 	if (configured) return configured;
-	const list = snapshot(agent).models;
+	const list = effectiveAgentModels(snapshot(agent).models, curSettings.agentOwnModels);
 	const local = list.find((m) => m.local && m.tools) ?? list.find((m) => m.local);
 	return local ? `${local.providerID}/${local.id}` : "";
 };
 
 /** Says whether the model was saved. False: the user backed out or saving failed, and the model in use has not changed. */
 export async function chooseModel(ref: string): Promise<boolean> {
-	const decision = await decideModel(ref, snapshot(agent).models, choose);
+	const effective = effectiveAgentModels(snapshot(agent).models, snapshot(state).settings.agentOwnModels);
+	const decision = await decideModel(ref, effective, choose);
 	if (!decision) return false;
 	const chosen = decision.model;
 	if (decision.own && chosen) {
@@ -956,7 +985,7 @@ export async function ask(
 		meta: options.turn,
 		streamedEntryId: null,
 	};
-	const stillCurrent = () => turnEpoch === myEpoch && activeWorkspaceKey === myWorkspace;
+	const stillCurrent = () => turnEpoch === myEpoch && activeWorkspaceKey === turnState.workspaceKey;
 	setAgent((s) => {
 		s.busy = true;
 	});

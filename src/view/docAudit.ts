@@ -113,7 +113,7 @@ export function useDocAudit() {
 				if (mine === seq) {
 					const merged = { ...EMPTY, ...res, citationIssues: res.citationIssues ?? [] };
 					setDocAuditData(merged);
-					const warnCount = merged.issues.filter((i) => i.level === "warn").length + (merged.schemaDrift?.length ?? 0);
+					const warnCount = merged.issues.filter((i) => i.level === "warn").length;
 					const noteCount = merged.issues.filter((i) => i.level !== "warn").length;
 					const summary = `${root}|${warnCount}|${noteCount}|${merged.openTasks.length}|${merged.unusedAttachments.length}`;
 					if (summary !== lastAuditSummary) {

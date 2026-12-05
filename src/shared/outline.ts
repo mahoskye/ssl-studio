@@ -20,11 +20,21 @@ export type OutlineItem = {
 };
 
 /** The languages an outline is read for, by the editor's name for each. */
-export const OUTLINED = ["markdown", "toml", "ini", "json", "sql", "yaml", "csv"] as const;
+export const OUTLINED = ["markdown", "toml", "ini", "json", "sql", "pgsql", "mysql", "yaml", "csv"] as const;
 export const hasOutline = (language: string | undefined): boolean => (OUTLINED as readonly string[]).includes(language ?? "");
 
 /** What the file's outline is made of, in a few words: for the panel to say when there is none. */
-export const outlineOf: Record<string, string> = { markdown: "headings", toml: "tables or keys", ini: "sections or keys", json: "keys", sql: "statements", yaml: "keys", csv: "columns" };
+export const outlineOf: Record<string, string> = {
+	markdown: "headings",
+	toml: "tables or keys",
+	ini: "sections or keys",
+	json: "keys",
+	sql: "statements",
+	pgsql: "statements",
+	mysql: "statements",
+	yaml: "keys",
+	csv: "columns",
+};
 
 /** As many items as an outline holds at one level: a file of ten thousand rows is not an outline. */
 const MOST = 500;
@@ -41,6 +51,8 @@ export function outline(language: string | undefined, text: string): OutlineItem
 		case "json":
 			return json(text);
 		case "sql":
+		case "pgsql":
+		case "mysql":
 			return sql(text);
 		case "yaml":
 			return yaml(lines);
@@ -164,7 +176,7 @@ function brackets(line: string): number {
 	return depth;
 }
 
-/** JSON: the keys of the document's object, and under each the keys of an object it holds. Read as far as the text can be. */
+/** JSON (and JSONC): the keys of the document's object, and under each the keys of an object it holds. Read as far as the text can be. */
 function json(text: string): OutlineItem[] {
 	const top: OutlineItem[] = [];
 	/** The objects and arrays open at this point, each with the key it is the value of, if it is an object's. */
@@ -175,10 +187,43 @@ function json(text: string): OutlineItem[] {
 		const closed = open.pop();
 		if (closed?.item) closed.item.endLine = line;
 	};
+	/** Returns true when the next non-whitespace, non-comment token after `from` is `:`. */
+	const followedByColon = (from: number): boolean => {
+		let k = from;
+		while (k < text.length) {
+			const ch = text[k]!;
+			if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+				k++;
+				continue;
+			}
+			if (ch === "/" && text[k + 1] === "/") {
+				const nl = text.indexOf("\n", k + 2);
+				k = nl < 0 ? text.length : nl + 1;
+				continue;
+			}
+			if (ch === "/" && text[k + 1] === "*") {
+				const end = text.indexOf("*/", k + 2);
+				k = end < 0 ? text.length : end + 2;
+				continue;
+			}
+			return ch === ":";
+		}
+		return false;
+	};
 	for (let i = 0; i < text.length; i++) {
 		const c = text[i]!;
 		if (c === "\n") line++;
-		else if (c === '"') {
+		else if (c === "/" && text[i + 1] === "/") {
+			const nl = text.indexOf("\n", i + 2);
+			if (nl < 0) break;
+			line++;
+			i = nl;
+		} else if (c === "/" && text[i + 1] === "*") {
+			const end = text.indexOf("*/", i + 2);
+			const stop = end < 0 ? text.length : end + 2;
+			for (let k = i + 2; k < stop; k++) if (text[k] === "\n") line++;
+			i = stop - 1;
+		} else if (c === '"') {
 			const startLine = line;
 			let j = i + 1;
 			while (j < text.length && text[j] !== '"' && text[j] !== "\n") {
@@ -197,7 +242,7 @@ function json(text: string): OutlineItem[] {
 			if (text[j] === "\n") line++;
 			// A string followed by a colon, in an object one or two levels down, is a key worth a row.
 			const here = open[open.length - 1];
-			if (here?.object && open.length <= 2 && /^\s*:/.test(text.slice(j + 1, j + 40))) {
+			if (here?.object && open.length <= 2 && text[j] === '"' && followedByColon(j + 1)) {
 				const item: OutlineItem = { name: word, kind: "key", line: startLine, endLine: startLine, children: [] };
 				const into = open.length === 1 ? top : (open[0] && here.item ? here.item.children : null);
 				if (into && into.length < MOST) into.push(item);

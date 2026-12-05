@@ -12,8 +12,9 @@ import { searchableText, searchableTextNow } from "../lsp/facts";
 import { review, openReview, type Check } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import { parseCustomAgentDocument, parsePromptFileDocument, parseSkillDocument, type AgentCustomizationsSnapshot } from "../../shared/agentCustomizations";
-import { activeDoc, activePath, applyText, canonical, documents, isInsideWorkspace, notify, openFile, relativeInWorkspace, save, scriptsCameTo, setState, state } from "../state";
-import { agent, ask, chatSessionEpoch, chooseModel, clearEntries, clearSavedThreads, currentModel, currentModelNow, deleteThread, interrupt, isSessionBreak, pinThread, resume, safely, setAgent, start, startNewThread, stop, switchThread, syncWorkspaceThreads, type Entry } from "./store";
+import { isLocalModelRef, parseModelRef } from "../../shared/agentModels";
+import { activeDoc, activePath, applyText, canonical, documents, folderForPath, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, openFile, relativeInWorkspace, save, scriptsCameTo, setState, state, workspaceKey } from "../state";
+import { activeThreadWorkspaceKey, agent, ask, chatSessionEpoch, chooseModel, clearEntries, clearSavedThreads, currentModel, currentModelNow, deleteThread, effectiveAgentModels, interrupt, isSessionBreak, pinThread, resetChatSession, resume, safely, setAgent, start, startNewThread, stop, switchThread, syncWorkspaceThreads, type Entry } from "./store";
 import {
 	applySimpleUnifiedDiff,
 	composeQuestion,
@@ -38,7 +39,7 @@ import { extractPlanTestCasesFromMarkdown, formatAgentThreadMarkdown, planMarkdo
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { summarizePlanForPrompt } from "../../shared/planSummary";
 import { DOC_FOLDERS, frontValue, isCatalog, promptText, registryTitle, slug } from "../../shared/projectDocs";
-import type { DocFile } from "../../shared/protocol";
+import type { AgentModel, DocFile, TicketGitCommit, Workspace, WorkspaceGitRepo } from "../../shared/protocol";
 import { keysIn, ticketColumn } from "../../shared/registryTickets";
 import { extractSchemaPreview, hasSchemaTables, referencedSchemaTables } from "../../shared/schemaIndex";
 import { renderTemplate } from "../../shared/templater";
@@ -46,7 +47,7 @@ import { cut, docsGoverningFile, MAX_WORK_PROMPT_CHARS, ticketAtHand as listedTi
 import { backend, fileExists } from "../backend";
 import { ask as askDialog, browseWorkspaceFile, choose, quickPick, quickPickMany } from "../dialogs";
 import { refreshDocAudit } from "../docAudit";
-import { gitStatus, gitVersion } from "../git";
+import { gitRepos, gitStatus, gitVersion, repoForPath } from "../git";
 import { addPlanTest, parsePlan, planTestsOf, printPlan } from "../plan/model";
 import { docs } from "../project";
 import { appendNoteToTicket, promoteToKnowledge, saveAsSnippet, staleCatalogSummary, staleCatalogSummaryAsync, ticketAtHand, updateCatalogs, workPrompt } from "../projectDocs";
@@ -69,7 +70,7 @@ export function openAgentWithDraft(text: string, opts?: AgentDraftOptions) {
 	ensureAgentWorkspace();
 	setPendingDraft({
 		text,
-		originRoot: snapshot(state).workspace?.root ?? "",
+		originRoot: workspaceKey(snapshot(state).workspace) ?? "",
 		cleanContext: opts?.cleanContext,
 		ticket: opts?.ticket,
 		attachFiles: opts?.attachFiles,
@@ -84,8 +85,10 @@ export function attachFileToAgent(path: string) {
 	ensureAgentWorkspace();
 	const ws = snapshot(state).workspace;
 	if (!ws || !isInsideWorkspace(path, ws)) return notify("That file is not in this workspace.", "error");
+	const owner = folderForPath(path, ws);
+	const ownerRel = owner ? relativeTo(owner.path, path).replace(/\\/g, "/") : relativeInWorkspace(path, ws).replace(/\\/g, "/");
+	if (!isAllowedContextPath(ownerRel)) return notify("Hidden files and dotfiles cannot be attached to Agent context.", "error");
 	const rel = relativeInWorkspace(path, ws).replace(/\\/g, "/");
-	if (!isAllowedContextPath(rel)) return notify("Hidden files and dotfiles cannot be attached to Agent context.", "error");
 	const key = canonical(path);
 	setAgentCtx((s) => {
 		if (!s.attachedFiles.some((f) => canonical(f.path) === key)) {
@@ -141,23 +144,133 @@ let sentContext: { session: string | null; root: string | null; hashes: Map<stri
 	root: null,
 	hashes: new Map(),
 };
+let lastWorkspaceKey: string | null = null;
 let lastWorkspaceRoot: string | null = null;
 
-/** Resets all workspace-scoped Agent context & session state whenever the user opens a different folder. */
+/** Prunes any attached file chips whose workspace folder was removed in a live multi-root edit (Defect 4.2). */
+export function pruneAttachedFilesForWorkspace(ws: Workspace | null = snapshot(state).workspace) {
+	const cur = snapshot(agentCtx).attachedFiles;
+	if (!cur.length) return;
+	const kept = !ws ? [] : cur.filter((f) => isInsideWorkspace(f.path, ws));
+	if (kept.length !== cur.length) {
+		setAgentCtx((s) => {
+			s.attachedFiles = kept;
+		});
+	}
+}
+
+/** True when `path` is inside an open workspace folder and its folder-relative path contains no hidden dotfile or traversal segment. */
+function isAllowedWorkspaceFile(path: string, ws: Workspace | null = snapshot(state).workspace): boolean {
+	if (!ws || !isInsideWorkspace(path, ws)) return false;
+	const owner = folderForPath(path, ws);
+	const ownerRel = owner ? relativeTo(owner.path, path).replace(/\\/g, "/") : relativeInWorkspace(path, ws).replace(/\\/g, "/");
+	return isAllowedContextPath(ownerRel);
+}
+
+/** Evaluates whether `modelRefStr` is non-local using reactive `effectiveAgentModels` and `isLocalModelRef` (B8, Defect 2). */
+export function configuredPaidModelFor(
+	modelRefStr: string,
+	models: readonly AgentModel[],
+	ownModels?: readonly string[],
+): boolean {
+	const parsed = parseModelRef(modelRefStr);
+	if (!parsed) return false;
+	const effective = effectiveAgentModels(models, ownModels);
+	const listed = effective.find((m) => parseModelRef(modelRef(m))?.normalized === parsed.normalized);
+	if (listed) return !listed.local;
+	return !isLocalModelRef(modelRefStr, ownModels);
+}
+
+/** Builds the Export QuickPick menu items, omitting Primary-mutating doc targets when Primary is read-only (B6, Q4). */
+export function buildExportThreadItems(ticketKey: string, primaryRo: boolean) {
+	return [
+		...(!primaryRo
+			? [
+					{
+						label: "Save as Question (docs/knowledge/questions/)",
+						value: "question" as const,
+						detail: "Create a new knowledge-base Question note",
+						icon: "question" as const,
+					},
+					{
+						label: "Save as Decision ADR (docs/knowledge/decisions/)",
+						value: "decision" as const,
+						detail: "Create a numbered architecture/design Decision",
+						icon: "lightbulb" as const,
+					},
+					...(ticketKey
+						? [
+								{
+									label: `Append to ${ticketKey} ticket notes`,
+									value: "ticket" as const,
+									detail: `Append dated Q&A summary to ${ticketKey}`,
+									icon: "checklist" as const,
+								},
+							]
+						: []),
+				]
+			: []),
+		{
+			label: "Copy formatted thread as Markdown",
+			value: "copy" as const,
+			detail: primaryRo ? "Copy clean Q&A Markdown to clipboard (Primary folder is read-only)" : "Copy clean Q&A Markdown to clipboard",
+			icon: "copy" as const,
+			divide: !primaryRo,
+		},
+	];
+}
+
+/** Aggregates ticket Git commits across all open workspace Git repos, deduped by SHA and sorted newest-first (Q3). */
+export async function aggregateReleaseNotesCommits(
+	ticketKey: string,
+	openRepos: readonly WorkspaceGitRepo[],
+	fetchLog: (key: string, limit: number, repoRoot?: string) => Promise<TicketGitCommit[]> = (k, lim, r) => backend.gitTicketLog(k, lim, r),
+): Promise<TicketGitCommit[]> {
+	const activeRepos = openRepos.filter((r) => Boolean(r.status));
+	const rawLists =
+		activeRepos.length > 0
+			? await Promise.all(activeRepos.map((repo) => fetchLog(ticketKey, 25, repo.root).catch(() => [])))
+			: [await fetchLog(ticketKey, 25).catch(() => [])];
+	const bySha = new Map<string, TicketGitCommit>();
+	for (const list of rawLists) {
+		for (const c of list) {
+			if (!bySha.has(c.sha)) bySha.set(c.sha, c);
+		}
+	}
+	return [...bySha.values()].sort((a, b) => b.time - a.time).slice(0, 25);
+}
+
+/** Resets all workspace-scoped Agent context & session state whenever the workspace identity changes (preserving in-place migration on Save Workspace As…; B2, Q1). */
 function ensureAgentWorkspace(): boolean {
-	const rawRoot = snapshot(state).workspace?.root;
-	const curRoot = rawRoot ? canonical(rawRoot) : null;
-	if (curRoot === lastWorkspaceRoot) return false;
+	const ws = snapshot(state).workspace;
+	const rawKey = workspaceKey(ws);
+	const curKey = rawKey ? canonical(rawKey) : null;
+	const curRoot = ws?.root ? canonical(ws.root) : null;
+	if (curKey === lastWorkspaceKey) {
+		lastWorkspaceRoot = curRoot;
+		pruneAttachedFilesForWorkspace(ws);
+		return false;
+	}
+	if (curKey && curRoot && curRoot === lastWorkspaceRoot && activeThreadWorkspaceKey() === curKey) {
+		lastWorkspaceKey = curKey;
+		setAgentCtx((s) => {
+			s.root = curKey;
+		});
+		if (sentContext.root !== null) sentContext.root = curKey;
+		setSentTick((n) => n + 1);
+		return false;
+	}
+	lastWorkspaceKey = curKey;
 	lastWorkspaceRoot = curRoot;
 	preparingEpoch++;
 	preparingLock = false;
 	setPreparing(false);
-	setPendingDraft((cur) => (cur && cur.originRoot !== (rawRoot ?? "") ? null : cur));
+	setPendingDraft((cur) => (cur && cur.originRoot !== (rawKey ?? "") ? null : cur));
 	setActiveReplyIndex(undefined);
 	setDraft("");
 	setWithSelection(true);
 	setAgentCtx((s) => {
-		s.root = curRoot;
+		s.root = curKey;
 		s.pickedTicket = null;
 		s.withSchema = false;
 		s.withRefTables = false;
@@ -169,8 +282,8 @@ function ensureAgentWorkspace(): boolean {
 		s.attachedSkills = [];
 		s.activeCustomAgent = null;
 	});
-	sentContext = { session: null, root: curRoot, hashes: new Map() };
-	syncWorkspaceThreads(curRoot);
+	sentContext = { session: null, root: curKey, hashes: new Map() };
+	syncWorkspaceThreads(curKey, rawKey);
 	setSentTick((n) => n + 1);
 	return true;
 }
@@ -221,7 +334,12 @@ export function currentAgentContext(): { includeWork: boolean; ticket: string; w
 	const ws = snapshot(state).workspace;
 	const safeFiles = !ws
 		? []
-		: ctx.attachedFiles.filter((f) => isInsideWorkspace(f.path, ws) && isAllowedContextPath(relativeInWorkspace(f.path, ws)));
+		: ctx.attachedFiles.filter((f) => {
+				if (!isInsideWorkspace(f.path, ws)) return false;
+				const owner = folderForPath(f.path, ws);
+				const ownerRel = owner ? relativeTo(owner.path, f.path) : relativeInWorkspace(f.path, ws);
+				return isAllowedContextPath(ownerRel);
+			});
 	return {
 		includeWork,
 		ticket,
@@ -295,6 +413,18 @@ async function readForPrompt(path: string, rootOverride?: string): Promise<strin
 	return backend.read(path).then((f) => (f.binary ? null : f.text), () => null);
 }
 
+/** Reads an attached file from ANY open workspace folder (Primary or secondary) after enforcing dotfile guards (B1). */
+async function readWorkspaceFileForPrompt(path: string, ws: Workspace | null = snapshot(state).workspace): Promise<string | null> {
+	if (!ws || !isInsideWorkspace(path, ws)) return null;
+	const owner = folderForPath(path, ws);
+	if (!owner) return null;
+	const rel = relativeTo(owner.path, path).replace(/\\/g, "/");
+	if (!isAllowedContextPath(rel)) return null;
+	const open = documents.get(canonical(path));
+	if (open) return open.model.getValue();
+	return backend.read(path).then((f) => (f.binary ? null : f.text), () => null);
+}
+
 /** Builds ticket-filtered registry rows when a ticket is active, or a compact registry index when standalone. */
 async function buildRegistrySlice(all: DocFile[], ticketKey: string, rootOverride?: string): Promise<string> {
 	const regs = all.filter((d) => d.group === "registries" && /\.(csv|tsv|tab)$/i.test(d.name));
@@ -342,37 +472,52 @@ type GoverningContextItem = {
 
 /**
  * Collects unique governing docs (`docsGoverningFile()`) for the active code/SQL file and
- * modified Git code/SQL files — even when they belong to another ticket or when no ticket is active.
+ * modified Git code/SQL files across ALL open workspace roots — even when they belong to
+ * another ticket or when no ticket is active (Q3).
  */
-function collectGoverningDocsForContext(
+export function collectGoverningDocsForContext(
 	allDocs: readonly DocFile[],
 	root: string,
 	activeFile: string | null | undefined,
 	gitStatusOverride?: ReturnType<typeof gitStatus>,
+	wsOverride?: Workspace | null,
+	gitReposOverride?: readonly WorkspaceGitRepo[],
 ): GoverningContextItem[] {
 	if (!root) return [];
+	const ws = wsOverride !== undefined ? wsOverride : snapshot(state).workspace;
 	const candidates: string[] = [];
 	const seenCode = new Set<string>();
 	const addCode = (p?: string | null) => {
-		if (!p || !isInside(root, p)) return;
+		if (!p) return;
+		if (ws ? !isInsideWorkspace(p, ws) : !isInside(root, p)) return;
 		const k = canonical(p);
 		if (seenCode.has(k)) return;
 		seenCode.add(k);
 		candidates.push(p);
 	};
 	if (activeFile && CODE_FILE_RE.test(activeFile)) addCode(activeFile);
-	const st = gitStatusOverride !== undefined ? gitStatusOverride : gitStatus();
-	if (st) {
-		for (const f of st.files) {
-			if (CODE_FILE_RE.test(f.path)) addCode(f.path);
+	const repos = gitReposOverride !== undefined ? gitReposOverride : gitRepos();
+	if (repos && repos.length > 0) {
+		for (const repo of repos) {
+			for (const f of repo.status?.files ?? []) {
+				if (CODE_FILE_RE.test(f.path)) addCode(f.path);
+			}
+		}
+	} else {
+		const st = gitStatusOverride !== undefined ? gitStatusOverride : gitStatus();
+		if (st) {
+			for (const f of st.files) {
+				if (CODE_FILE_RE.test(f.path)) addCode(f.path);
+			}
 		}
 	}
 	if (!candidates.length && activeFile) addCode(activeFile);
 
 	const byDoc = new Map<string, GoverningContextItem>();
 	for (const codePath of candidates) {
-		const relCode = relativeTo(root, codePath).replace(/\\/g, "/");
-		for (const g of docsGoverningFile(allDocs, codePath, root)) {
+		const ownerRoot = (ws && folderForPath(codePath, ws)?.path) ?? root;
+		const relCode = (ws && (ws.folders?.length ?? 0) > 1 ? relativeInWorkspace(codePath, ws) : relativeTo(root, codePath)).replace(/\\/g, "/");
+		for (const g of docsGoverningFile(allDocs, codePath, ownerRoot)) {
 			const dk = canonical(g.file.path);
 			const prev = byDoc.get(dk);
 			if (!prev) {
@@ -394,15 +539,56 @@ function formatGoverningDocExcerpt(doc: DocFile, raw: string): string {
 	return cut(body || clean, 1800);
 }
 
-/** Fetches compact staged + unstaged unified diff via `backend.gitDiff` (falling back cleanly outside git). */
-async function buildGitDiffSlice(): Promise<string> {
+/** Resolves the Git repository owning `activeFile`, falling back to Primary (Q3). */
+export function resolveGitDiffRepo(
+	activeFile: string | null | undefined,
+	ws: Workspace | null | undefined,
+	reposOverride?: readonly WorkspaceGitRepo[],
+): WorkspaceGitRepo | null {
+	const list = reposOverride ?? gitRepos();
+	if (list && list.length > 0) {
+		if (activeFile) {
+			let best: WorkspaceGitRepo | null = null;
+			let bestLen = -1;
+			for (const repo of list) {
+				const roots = repo.folderRoots?.length ? repo.folderRoots : [repo.root];
+				for (const r of roots) {
+					if (isInside(r, activeFile) && r.length > bestLen) {
+						best = repo;
+						bestLen = r.length;
+					}
+				}
+			}
+			if (best?.status) return best;
+		}
+		if (ws?.root) {
+			const primaryCanon = canonical(ws.root);
+			const primaryRepo = list.find(
+				(r) => canonical(r.root) === primaryCanon || Boolean(r.folderRoots?.some((fr) => canonical(fr) === primaryCanon)),
+			);
+			if (primaryRepo?.status) return primaryRepo;
+		}
+		return list.find((r) => Boolean(r.status)) ?? null;
+	}
+	return repoForPath(activeFile);
+}
+
+/** Fetches compact staged + unstaged unified diff scoped to the active file's Git repo (fallback Primary, labelling repo in multi-root; Q3). */
+export async function buildGitDiffSlice(
+	activeFile?: string | null,
+	ws?: Workspace | null,
+	reposOverride?: readonly WorkspaceGitRepo[],
+): Promise<string> {
+	const targetRepo = resolveGitDiffRepo(activeFile, ws, reposOverride);
+	const repoRoot = targetRepo?.root;
 	const [stagedDiff, unstagedDiff] = await Promise.all([
-		backend.gitDiff({ staged: true, maxBytes: 24000 }).catch(() => ""),
-		backend.gitDiff({ maxBytes: 24000 }).catch(() => ""),
+		backend.gitDiff({ staged: true, maxBytes: 24000, ...(repoRoot ? { repoRoot } : {}) }).catch(() => ""),
+		backend.gitDiff({ maxBytes: 24000, ...(repoRoot ? { repoRoot } : {}) }).catch(() => ""),
 	]);
+	const label = ws && (ws.folders?.length ?? 0) > 1 && targetRepo?.name ? ` (${targetRepo.name})` : "";
 	const chunks: string[] = [];
-	if (stagedDiff.trim()) chunks.push(`STAGED GIT DIFF:\n${wrapInCodeFence(cut(stagedDiff.trim(), 5500), "diff")}`);
-	if (unstagedDiff.trim()) chunks.push(`UNSTAGED GIT DIFF:\n${wrapInCodeFence(cut(unstagedDiff.trim(), 5500), "diff")}`);
+	if (stagedDiff.trim()) chunks.push(`STAGED GIT DIFF${label}:\n${wrapInCodeFence(cut(stagedDiff.trim(), 5500), "diff")}`);
+	if (unstagedDiff.trim()) chunks.push(`UNSTAGED GIT DIFF${label}:\n${wrapInCodeFence(cut(unstagedDiff.trim(), 5500), "diff")}`);
 	if (!chunks.length) return "";
 	return cut(chunks.join("\n\n"), 9500);
 }
@@ -416,10 +602,12 @@ type ExtraContextFlags = {
 
 type PreparedContextSnapshot = {
 	root?: string;
+	workspace?: Workspace | null;
 	allDocs?: readonly DocFile[];
 	activePath?: string | null;
 	activeDoc?: ReturnType<typeof activeDoc>;
 	gitStatus?: ReturnType<typeof gitStatus>;
+	gitRepos?: readonly WorkspaceGitRepo[];
 	activeCustomAgent?: AgentContextState["activeCustomAgent"];
 	attachedSkills?: AgentContextState["attachedSkills"];
 };
@@ -446,11 +634,13 @@ async function prepareContextDelta(
 ): Promise<PreparedContext> {
 	const curState = snapshot(state);
 	const ctxNow = snapshot(agentCtx);
-	const root = contextSnapshot?.root ?? (curState.workspace?.root ?? "");
+	const wsNow = contextSnapshot?.workspace !== undefined ? contextSnapshot.workspace : curState.workspace;
+	const root = contextSnapshot?.root ?? (wsNow?.root ?? "");
 	const all = (contextSnapshot?.allDocs ?? untrack(docs)).filter((d) => d.exists && !isCatalog(d));
 	const activePathNow = contextSnapshot !== undefined ? (contextSnapshot.activePath ?? null) : (curState.groups[curState.activeGroup]?.active ?? null);
 	const activeDocNow = contextSnapshot !== undefined ? contextSnapshot.activeDoc : (activePathNow ? documents.get(activePathNow) : undefined);
 	const gitStatusNow = contextSnapshot !== undefined ? contextSnapshot.gitStatus : untrack(gitStatus);
+	const gitReposNow = contextSnapshot !== undefined ? contextSnapshot.gitRepos : untrack(gitRepos);
 	const customAgent = contextSnapshot?.activeCustomAgent !== undefined ? contextSnapshot.activeCustomAgent : ctxNow.activeCustomAgent;
 	const attachedSkills = contextSnapshot?.attachedSkills !== undefined ? contextSnapshot.attachedSkills : ctxNow.attachedSkills;
 	const { addSlice, finish } = createContextAccumulator(alreadySent, MAX_WORK_PROMPT_CHARS, cut);
@@ -502,15 +692,15 @@ async function prepareContextDelta(
 		}
 	}
 
-	// 1b. Compact staged + unstaged Git diff (Wave 1.4).
+	// 1b. Compact staged + unstaged Git diff scoped to active file's repo (fallback Primary; Q3).
 	if (flags.withGitDiff) {
-		const diffText = await buildGitDiffSlice();
+		const diffText = await buildGitDiffSlice(activePathNow, wsNow, gitReposNow);
 		if (diffText) addSlice("git-diff", "git diff", diffText);
 	}
 
-	// 1c. Governing docs for active / changed code & SQL files (even across tickets or with Ticket=None).
+	// 1c. Governing docs for active / changed code & SQL files across all open workspace roots (Q3).
 	if (flags.withGoverningDocs && root) {
-		const govItems = collectGoverningDocsForContext(all, root, activePathNow, gitStatusNow);
+		const govItems = collectGoverningDocsForContext(all, root, activePathNow, gitStatusNow, wsNow, gitReposNow);
 		for (const item of govItems) {
 			const dk = canonical(item.file.path);
 			if (sentByTicket.has(dk)) continue;
@@ -583,10 +773,9 @@ async function prepareContextDelta(
 		if (regText) addSlice(regKey, "registries", regText);
 	}
 
-	// 5. Attached files (strictly guarded inside the active workspace root and excluding hidden dotfiles).
+	// 5. Attached files (strictly guarded inside any open workspace folder and excluding hidden dotfiles; B1).
 	for (const tf of workOpts.ticketFiles ?? []) {
-		if (!root || !isInside(root, tf.path) || !isAllowedContextPath(relativeTo(root, tf.path))) continue;
-		const content = await readForPrompt(tf.path, root);
+		const content = wsNow ? await readWorkspaceFileForPrompt(tf.path, wsNow) : await readForPrompt(tf.path, root);
 		if (content !== null) {
 			addSlice(
 				`file:${canonical(tf.path)}`,
@@ -608,24 +797,36 @@ async function runAskAbout(
 ) {
 	ensureAgentWorkspace();
 	const curState = snapshot(state);
+	const wsNow = curState.workspace;
 	const path = curState.groups[curState.activeGroup]?.active ?? null;
-	const root = curState.workspace?.root ?? "";
+	const root = wsNow?.root ?? "";
+	const rawKey = workspaceKey(wsNow);
 	const ctx = snapshot(agentCtx);
 	const context = includeSelection ? selectionContext() : null;
-	const file = path ? relativeTo(root, path) : "";
+	const file = path ? (wsNow ? relativeInWorkspace(path, wsNow).replace(/\\/g, "/") : relativeTo(root, path)) : "";
 	const ticket = includeWork ? (extra?.ticket ?? resolvedAutoTicketNow()) : "";
 	const workOpts = extra?.workOptions ?? {};
 
 	// Reset delta tracker whenever starting a brand-new conversation session or switching workspaces.
-	const curRoot = root ? canonical(root) : null;
+	const curKey = rawKey ? canonical(rawKey) : null;
+	const curRootCanon = root ? canonical(root) : null;
 	const sameWorkspace = () => {
-		const r = snapshot(state).workspace?.root;
-		return (r ? canonical(r) : null) === curRoot;
+		const wsLatest = snapshot(state).workspace;
+		const k = workspaceKey(wsLatest);
+		const kCanon = k ? canonical(k) : null;
+		if (kCanon === curKey) return true;
+		// Allow live in-place `Save Workspace As…` migration while a turn is in flight (Primary unchanged, thread key migrated).
+		const rCanon = wsLatest?.root ? canonical(wsLatest.root) : null;
+		return Boolean(curRootCanon && rCanon === curRootCanon && kCanon !== null && activeThreadWorkspaceKey() === kCanon);
+	};
+	const effectiveKey = () => {
+		const k = workspaceKey(snapshot(state).workspace);
+		return k ? canonical(k) : curKey;
 	};
 	const chatSession = snapshot(agent).chatSession;
 	const chatEpoch = chatSessionEpoch();
-	if (!chatSession || sentContext.session !== chatSession || sentContext.root !== curRoot) {
-		sentContext = { session: chatSession, root: curRoot, hashes: new Map() };
+	if (!chatSession || sentContext.session !== chatSession || sentContext.root !== curKey) {
+		sentContext = { session: chatSession, root: curKey, hashes: new Map() };
 	}
 
 	const prepared = await prepareContextDelta(
@@ -639,10 +840,12 @@ async function runAskAbout(
 		},
 		{
 			root,
+			workspace: wsNow,
 			allDocs: untrack(docs),
 			activePath: path,
 			activeDoc: path ? documents.get(path) : undefined,
 			gitStatus: untrack(gitStatus),
+			gitRepos: untrack(gitRepos),
 			activeCustomAgent: ctx.activeCustomAgent,
 			attachedSkills: ctx.attachedSkills,
 		},
@@ -669,28 +872,46 @@ async function runAskAbout(
 		show: withWhat ? `${question}  (with ${withWhat})` : question,
 		turn: {
 			ticket: ticket || undefined,
-			codePath: path && root && isInside(root, path) ? path : undefined,
+			codePath: path && wsNow && isInsideWorkspace(path, wsNow) ? path : undefined,
 			isCatalogPrompt,
 		},
 	});
 	// Discard post-await session & context hash updates if the workspace changed mid-turn.
-	if (!sameWorkspace()) return true;
+	if (!sameWorkspace()) {
+		if (reply?.sessionID && reply.sessionID !== chatSession) {
+			void backend.agent("closeSession", [reply.sessionID]).catch(() => {});
+		}
+		return true;
+	}
+	const latestKey = effectiveKey();
 	// Ended during the turn (see chatSessionEpoch): the reply's session is not the conversation's any more, so the
 	// next question starts a new one, with the model the picker now shows and the whole context.
 	if (reply && chatSessionEpoch() === chatEpoch) {
-		setAgent((s) => {
-			s.chatSession = reply.sessionID;
-		});
-		// Commit context slice hashes ONLY when the turn actually succeeded (never on failed/interrupted turns!).
-		if (reply.outcome === "succeeded") {
-			if (sentContext.session !== reply.sessionID) {
-				// Brand-new session: populate ONLY from slices actually sent in this turn (never copy dead session hashes).
-				sentContext = { session: reply.sessionID, root: curRoot, hashes: new Map(prepared.slices) };
-			} else {
-				for (const [k, v] of prepared.slices) sentContext.hashes.set(k, v);
-			}
+		if (reply.blocked || reply.outcome === "timeout") {
+			// Q5: Never reuse a session stopped by the UNGUARDED_TOOLS guard or a timed-out turn.
+			if (reply.sessionID) void backend.agent("closeSession", [reply.sessionID]).catch(() => {});
+			resetChatSession(false);
+			sentContext = { session: null, root: latestKey, hashes: new Map() };
 			setSentTick((n) => n + 1);
+		} else {
+			setAgent((s) => {
+				s.chatSession = reply.sessionID;
+			});
+			// Commit context slice hashes ONLY when the turn actually succeeded (never on failed/interrupted turns!).
+			if (reply.outcome === "succeeded") {
+				if (sentContext.session !== reply.sessionID) {
+					// Brand-new session: populate ONLY from slices actually sent in this turn (never copy dead session hashes).
+					sentContext = { session: reply.sessionID, root: latestKey, hashes: new Map(prepared.slices) };
+				} else {
+					sentContext.root = latestKey;
+					for (const [k, v] of prepared.slices) sentContext.hashes.set(k, v);
+				}
+				setSentTick((n) => n + 1);
+			}
 		}
+	} else if (reply?.sessionID && reply.sessionID !== chatSession) {
+		// Brand-new kept session created during Turn 1 after a mid-turn model switch or reset: close so it never leaks.
+		void backend.agent("closeSession", [reply.sessionID]).catch(() => {});
 	}
 	return true;
 }
@@ -762,9 +983,10 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 	const curActive = activePath() || "";
 	const openCur = preferredPath || curActive;
 	const candidates: { label: string; path: string }[] = [];
-	if (openCur && isInsideWorkspace(openCur) && isAllowedContextPath(relativeInWorkspace(openCur))) {
+	const curWs = snapshot(state).workspace;
+	if (openCur && isAllowedWorkspaceFile(openCur, curWs)) {
 		const tag = preferredPath && canonical(preferredPath) !== canonical(curActive) ? "(from turn)" : "(active file)";
-		candidates.push({ label: `${relativeInWorkspace(openCur)} ${tag}`, path: openCur });
+		candidates.push({ label: `${relativeInWorkspace(openCur, curWs)} ${tag}`, path: openCur });
 	}
 	const PICK_OTHER = "Choose another workspace file…";
 	let targetPath = candidates[0]?.path ?? "";
@@ -778,8 +1000,9 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 			title: "Select workspace file to diff against",
 			root,
 		});
-		if (!chosen || !isInsideWorkspace(chosen.path)) return;
-		if (!isAllowedContextPath(relativeInWorkspace(chosen.path))) {
+		const wsAfterPick = snapshot(state).workspace;
+		if (!chosen || !isInsideWorkspace(chosen.path, wsAfterPick)) return;
+		if (!isAllowedWorkspaceFile(chosen.path, wsAfterPick)) {
 			return notify("Hidden files and dotfiles cannot be modified from an Agent diff proposal.", "error");
 		}
 		targetPath = chosen.path;
@@ -814,13 +1037,13 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 	}
 
 	const eol = original.includes("\r\n") ? "\r\n" : "\n";
-	const rawProposed = chosenBlock ? chosenBlock.code : replyText.trim();
+	const rawProposed = (chosenBlock ? chosenBlock.code : replyText.trim()).replace(/\r?\n/g, eol);
 	let proposed = rawProposed.endsWith("\n") ? rawProposed : `${rawProposed}${eol}`;
 	let blocked: string | undefined;
 	const checks: Check[] = [];
 	const isDiffBlock = Boolean(chosenBlock && (/^(diff|patch)$/i.test(chosenBlock.lang) || /^@@\s+-\d+/m.test(chosenBlock.code)));
 	if (isDiffBlock && chosenBlock) {
-		const patched = applySimpleUnifiedDiff(original, chosenBlock.code, targetPath);
+		const patched = applySimpleUnifiedDiff(original, chosenBlock.code, targetPath, [rel]);
 		if (patched !== null) {
 			proposed = patched;
 		} else {
@@ -833,6 +1056,9 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 			});
 			notify("The reply contains a unified diff patch that could not be cleanly applied; Accept is blocked.", "error");
 		}
+	}
+	if (!blocked && isPathReadOnly(targetPath, snapshot(state).workspace)) {
+		blocked = `${rel} is inside a read-only workspace folder. You can inspect this diff, but accepting edits is disabled.`;
 	}
 
 	if (!blocked && (targetLang === "markdown" || /\.(md|markdown)$/i.test(targetPath))) {
@@ -883,8 +1109,14 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 			const key = canonical(targetPath);
 			// Read again, and held against what the proposal was compared with, before anything is written: the review
 			// may have stood open a while, and the file may have been edited, saved over or opened since.
-			const rootNow = snapshot(state).workspace?.root;
-			if (!rootNow || canonical(rootNow) !== canonical(root)) throw new Error("The workspace changed while this proposal was open. Nothing was written.");
+			const wsNow = snapshot(state).workspace;
+			const rootNow = wsNow?.root;
+			if (!wsNow || !rootNow || canonical(rootNow) !== canonical(root) || !isInsideWorkspace(targetPath, wsNow)) {
+				throw new Error("The workspace changed while this proposal was open. Nothing was written.");
+			}
+			if (isPathReadOnly(targetPath, wsNow)) {
+				throw new Error(`${rel} is inside a read-only workspace folder. Nothing was written.`);
+			}
 			const stale = reviewTargetRefusal(rel, await readReviewTarget(targetPath), original);
 			if (stale) throw new Error(stale);
 			if (documents.get(key)) {
@@ -938,9 +1170,14 @@ export function answeredQuestion(docText: string, answerMd: string, mark: boolea
 
 /** Creates a new spec document in `docs/specs/` from an Agent reply, pre-linked to the active ticket. */
 async function saveReplyAsSpec(replyText: string, ticketKey?: string): Promise<string | null> {
-	const root = state.workspace?.root;
+	const ws = snapshot(state).workspace;
+	const root = ws?.root;
 	if (!root || !state.project) {
 		notify("Open a folder first.");
+		return null;
+	}
+	if (isPrimaryReadOnly(ws)) {
+		notify("Cannot save a spec because the Primary workspace folder is read-only.", "error");
 		return null;
 	}
 	const headingMatch = /^#\s+([^\r\n]+)/m.exec(replyText.trim());
@@ -1033,8 +1270,10 @@ function EntryView(props: { entry: Entry }) {
 		props.entry.role === "agent" && !props.entry.streaming ? extractPlanTestCasesFromMarkdown(props.entry.text) : [],
 	);
 	const addReplyToPlanTests = async () => {
-		const root = state.workspace?.root;
+		const ws = snapshot(state).workspace;
+		const root = ws?.root;
 		if (!root) return notify("Open a folder first.");
+		if (isPrimaryReadOnly(ws)) return notify("Cannot add tests to a plan because the Primary workspace folder is read-only.", "error");
 		const candidates = extractedTests();
 		if (!candidates.length) return;
 
@@ -1133,6 +1372,9 @@ function EntryView(props: { entry: Entry }) {
 		notify(`Added ${added} test ${added === 1 ? "case" : "cases"} to ${baseName(pickedPlan.path)}.`);
 	};
 	const saveReplySnippet = async () => {
+		if (isPrimaryReadOnly(snapshot(state).workspace)) {
+			return notify("Cannot save a snippet because the Primary workspace folder is read-only.", "error");
+		}
 		const blocks = replyCodeBlocks();
 		if (!blocks.length) return;
 		const chosen =
@@ -1157,8 +1399,10 @@ function EntryView(props: { entry: Entry }) {
 		if (chosen) await saveAsSnippet(chosen.code, chosen.lang);
 	};
 	const answerOpenQuestion = async () => {
-		const root = snapshot(state).workspace?.root;
+		const ws = snapshot(state).workspace;
+		const root = ws?.root;
 		if (!root) return notify("Open a folder first.");
+		if (isPrimaryReadOnly(ws)) return notify("Cannot record an answer because the Primary workspace folder is read-only.", "error");
 		const questions = openQuestionsForTicket();
 		if (!questions.length) return;
 		let target: DocFile | null = questions[0]!;
@@ -1204,6 +1448,8 @@ function EntryView(props: { entry: Entry }) {
 		if (unmarked) notify(`Recorded answer in ${target.title || baseName(target.path)}, but it was not marked answered: its status is written over several lines, or its front matter is not closed. Change the status in the text.`, "error");
 		else notify(`Recorded answer in ${target.title || baseName(target.path)}.`);
 	};
+	const primaryReadOnly = () => isPrimaryReadOnly(state.workspace);
+	const roTip = (fallback: string) => (primaryReadOnly() ? "Primary workspace folder is read-only." : fallback);
 	return (
 		<div class={["entry", props.entry.role, { streaming: Boolean(props.entry.streaming) }]} aria-busy={props.entry.streaming ? "true" : undefined}>
 			<Show when={props.entry.role === "agent"} fallback={<pre>{props.entry.text}</pre>}>
@@ -1220,39 +1466,41 @@ function EntryView(props: { entry: Entry }) {
 							<button
 								type="button"
 								class="link"
-								title={`Add ${extractedTests().length} extracted test ${extractedTests().length === 1 ? "case" : "cases"} to a .plan.json`}
+								disabled={primaryReadOnly()}
+								title={roTip(`Add ${extractedTests().length} extracted test ${extractedTests().length === 1 ? "case" : "cases"} to a .plan.json`)}
 								onClick={() => void safely("Could not add tests to plan", () => addReplyToPlanTests())}
 							>
 								Add to Plan tests…
 							</button>
 						</Show>
 						<Show when={hasCatalogDrift()}>
-							<button type="button" class="link" title="Apply Update catalogs now (manual ADR 0031 reconciliation)" onClick={() => void safely("Could not update catalogs", () => updateCatalogs())}>
+							<button type="button" class="link" disabled={primaryReadOnly()} title={roTip("Apply Update catalogs now (manual ADR 0031 reconciliation)")} onClick={() => void safely("Could not update catalogs", () => updateCatalogs())}>
 								Update catalogs
 							</button>
 						</Show>
 						<Show when={replyCodeBlocks().length > 0}>
-							<button type="button" class="link" title="Save code block as a kept snippet in docs/knowledge/snippets/" onClick={() => void safely("Could not save snippet", () => saveReplySnippet())}>
+							<button type="button" class="link" disabled={primaryReadOnly()} title={roTip("Save code block as a kept snippet in docs/knowledge/snippets/")} onClick={() => void safely("Could not save snippet", () => saveReplySnippet())}>
 								Save as Snippet
 							</button>
 						</Show>
-						<button type="button" class="link" title="Save this reply as a Spec in docs/specs/ linked to the active ticket" onClick={() => void safely("Could not save spec", () => saveReplyAsSpec(props.entry.text, activeTicketForReply() || undefined))}>
+						<button type="button" class="link" disabled={primaryReadOnly()} title={roTip("Save this reply as a Spec in docs/specs/ linked to the active ticket")} onClick={() => void safely("Could not save spec", () => saveReplyAsSpec(props.entry.text, activeTicketForReply() || undefined))}>
 							Save as Spec…
 						</button>
-						<button type="button" class="link" title="Save this reply as a Decision ADR" onClick={() => void safely("Could not save decision", () => promoteToKnowledge("decisions", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
+						<button type="button" class="link" disabled={primaryReadOnly()} title={roTip("Save this reply as a Decision ADR")} onClick={() => void safely("Could not save decision", () => promoteToKnowledge("decisions", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
 							Save as Decision
 						</button>
-						<button type="button" class="link" title="Save this reply as a Question" onClick={() => void safely("Could not save question", () => promoteToKnowledge("questions", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
+						<button type="button" class="link" disabled={primaryReadOnly()} title={roTip("Save this reply as a Question")} onClick={() => void safely("Could not save question", () => promoteToKnowledge("questions", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
 							Save as Question
 						</button>
-						<button type="button" class="link" title="Save this reply as a Reference note" onClick={() => void safely("Could not save note", () => promoteToKnowledge("reference", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
+						<button type="button" class="link" disabled={primaryReadOnly()} title={roTip("Save this reply as a Reference note")} onClick={() => void safely("Could not save note", () => promoteToKnowledge("reference", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
 							Save as Note
 						</button>
 						<Show when={openQuestionsForTicket().length > 0}>
 							<button
 								type="button"
 								class="link"
-								title={`Write this reply into ## Answer for an open question on ${activeTicketForReply()}`}
+								disabled={primaryReadOnly()}
+								title={roTip(`Write this reply into ## Answer for an open question on ${activeTicketForReply()}`)}
 								onClick={() => void safely("Could not record answer", () => answerOpenQuestion())}
 							>
 								Answer open question…
@@ -1260,7 +1508,7 @@ function EntryView(props: { entry: Entry }) {
 						</Show>
 						<Show when={activeTicketForReply()}>
 							{(key) => (
-								<button type="button" class="link" title={`Append this reply as a dated note on ${key()}`} onClick={() => void safely("Could not append note to ticket", () => appendNoteToTicket(key(), props.entry.text))}>
+								<button type="button" class="link" disabled={primaryReadOnly()} title={roTip(`Append this reply as a dated note on ${key()}`)} onClick={() => void safely("Could not append note to ticket", () => appendNoteToTicket(key(), props.entry.text))}>
 									Append to {key()}
 								</button>
 							)}
@@ -1296,7 +1544,7 @@ export function AgentPanel() {
 		void resume();
 	});
 	createEffect(
-		() => state.workspace?.root,
+		() => [workspaceKey(state.workspace), state.workspace?.root, state.workspace?.folders?.map((f) => f.path).join("\0") ?? ""] as const,
 		() => {
 			ensureAgentWorkspace();
 		},
@@ -1304,7 +1552,6 @@ export function AgentPanel() {
 	const replyLinkIndex = createMemo(() => buildReplyLinkIndex(docs(), state.workspace?.root), {
 		equals: (a, b) => a.fingerprint === b.fingerprint,
 	});
-	setActiveReplyIndex(untrack(replyLinkIndex));
 	createEffect(
 		() => replyLinkIndex(),
 		(idx) => {
@@ -1313,6 +1560,7 @@ export function AgentPanel() {
 	);
 	/** The box the question is typed in, for a starter to hand the keyboard to. */
 	let box: HTMLTextAreaElement | undefined;
+	const [notSent, setNotSent] = createSignal("");
 	createEffect(
 		() => pendingDraft(),
 		(handed) => {
@@ -1320,7 +1568,7 @@ export function AgentPanel() {
 			let cancelled = false;
 			let awaitingConfirm = false;
 			void (async () => {
-				if ((snapshot(state).workspace?.root ?? "") !== handed.originRoot) {
+				if ((workspaceKey(snapshot(state).workspace) ?? "") !== handed.originRoot) {
 					setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
 					return;
 				}
@@ -1331,26 +1579,28 @@ export function AgentPanel() {
 					const picked = await choose("Replace your current Agent draft?", [REPLACE]);
 					awaitingConfirm = false;
 					if (cancelled) return;
-					if (picked !== REPLACE || (snapshot(state).workspace?.root ?? "") !== handed.originRoot) {
+					if (picked !== REPLACE || (workspaceKey(snapshot(state).workspace) ?? "") !== handed.originRoot) {
 						setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
 						return;
 					}
 				}
-				if (cancelled || (snapshot(state).workspace?.root ?? "") !== handed.originRoot) {
+				if (cancelled || (workspaceKey(snapshot(state).workspace) ?? "") !== handed.originRoot) {
 					setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
 					return;
 				}
 				setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
 				ensureAgentWorkspace();
-				const root = snapshot(state).workspace?.root ?? "";
-				if (root !== handed.originRoot) return;
+				const curWs = snapshot(state).workspace;
+				if ((workspaceKey(curWs) ?? "") !== handed.originRoot) return;
 				const nextFiles: { path: string; rel: string }[] = [];
-				if (root && handed.attachFiles?.length) {
+				if (curWs && handed.attachFiles?.length) {
 					const seen = new Set<string>();
 					for (const rawPath of handed.attachFiles) {
-						if (!rawPath || !isInside(root, rawPath)) continue;
-						const rel = relativeTo(root, rawPath).replace(/\\/g, "/");
-						if (!isAllowedContextPath(rel)) continue;
+						if (!rawPath || !isInsideWorkspace(rawPath, curWs)) continue;
+						const owner = folderForPath(rawPath, curWs);
+						const ownerRel = owner ? relativeTo(owner.path, rawPath).replace(/\\/g, "/") : relativeInWorkspace(rawPath, curWs).replace(/\\/g, "/");
+						if (!isAllowedContextPath(ownerRel)) continue;
+						const rel = relativeInWorkspace(rawPath, curWs).replace(/\\/g, "/");
 						const key = canonical(rawPath);
 						if (seen.has(key)) continue;
 						seen.add(key);
@@ -1408,7 +1658,6 @@ export function AgentPanel() {
 			};
 		},
 	);
-	const [notSent, setNotSent] = createSignal("");
 	const isBusy = () => agent.busy || preparing();
 	// Separate content edits from cursor-selection moves so moving the cursor never triggers gitDiff/disk reads.
 	const [contentEdited, setContentEdited] = createSignal(0);
@@ -1464,23 +1713,43 @@ export function AgentPanel() {
 		return referencedSchemaTables(txt, all, 6);
 	});
 	const detectedGoverningDocs = createMemo(() => {
-		const root = state.workspace?.root ?? "";
+		const ws = state.workspace;
+		const root = ws?.root ?? "";
 		if (!root) return [] as GoverningContextItem[];
 		gitVersion();
 		return collectGoverningDocsForContext(
 			docs().filter((d) => d.exists && !isCatalog(d)),
 			root,
 			activePath(),
+			undefined,
+			ws,
+			gitRepos(),
 		);
 	});
+	// Declared above `preSendEstimate` so Solid 2.0.3's eager createMemo init never hits a TDZ ReferenceError on `modelOf`.
+	const effectiveModels = createMemo(() => effectiveAgentModels(agent.models, state.settings.agentOwnModels));
+	const modelOf = (ref: string) => {
+		const parsed = parseModelRef(ref);
+		if (!parsed) return undefined;
+		return effectiveModels().find((m) => parseModelRef(modelRef(m))?.normalized === parsed.normalized);
+	};
+	const usable = () => effectiveModels().filter((m) => m.tools || m.local);
+	const currentModelInUsable = () => {
+		const parsed = parseModelRef(currentModel());
+		return Boolean(parsed && usable().some((m) => parseModelRef(modelRef(m))?.normalized === parsed.normalized));
+	};
+	/** True whenever the configured/active model is non-local — works both pre-start and after live `agentOwnModels` Settings edits (B8, Q2, Defect 2). */
+	const configuredPaidModel = () => configuredPaidModelFor(currentModel(), agent.models, state.settings.agentOwnModels);
 	// Real measured next-turn delta size & token budget (approx 1 token ≈ 4 chars), debounced (350ms) and decoupled from cursor-selection moves.
 	const rawDeltaSrc = createMemo(
 		() => {
-			const rawRoot = state.workspace?.root;
-			if (!rawRoot) return null;
-			const curRoot = canonical(rawRoot);
+			const ws = state.workspace;
+			const rawRoot = ws?.root;
+			const rawKey = workspaceKey(ws);
+			if (!rawRoot || !rawKey) return null;
+			const curKey = canonical(rawKey);
 			// Wait for ensureAgentWorkspace() to reset agentCtx before kicking off an initial or cross-workspace query.
-			if (agentCtx.root !== curRoot) return null;
+			if (agentCtx.root !== curKey) return null;
 			const targetTicket = ticket();
 			const sendWork = Boolean(targetTicket) && (agentCtx.pickedTicket !== null || withWork());
 			const files = agentCtx.attachedFiles.map((f) => ({ path: f.path, rel: f.rel }));
@@ -1490,8 +1759,11 @@ export function AgentPanel() {
 			const curPath = activePath() ?? "";
 			const curDoc = activeDoc();
 			const gitSt = gitStatus();
+			const reposSnap = gitRepos();
 			return {
 				root: rawRoot,
+				wsKey: rawKey,
+				workspaceSnapshot: ws,
 				ticket: sendWork ? targetTicket : "",
 				schema: agentCtx.withSchema,
 				refTables: agentCtx.withRefTables,
@@ -1502,6 +1774,7 @@ export function AgentPanel() {
 				govDocs: agentCtx.withGoverningDocs,
 				gitVer: gitVersion(),
 				gitStatusSnapshot: gitSt,
+				gitReposSnapshot: reposSnap,
 				docsSnapshot: allDocs,
 				docsSig: `${allDocs.length}:${allDocs.map((d) => `${d.path}|${d.exists ? 1 : 0}|${d.title ?? ""}|${d.summary ?? ""}|${d.status ?? ""}|${d.ticket ?? ""}|${(d.tickets ?? []).join(",")}|${d.specs?.length ?? 0}|${d.plans?.length ?? 0}|${d.ticketFileCount ?? 0}|${d.rows ?? ""}`).join("\n")}`,
 				curPath,
@@ -1526,6 +1799,7 @@ export function AgentPanel() {
 					a &&
 						b &&
 						a.root === b.root &&
+						a.wsKey === b.wsKey &&
 						a.ticket === b.ticket &&
 						a.schema === b.schema &&
 						a.refTables === b.refTables &&
@@ -1570,9 +1844,9 @@ export function AgentPanel() {
 	);
 	const [measuredDelta] = createAsyncQuery(debouncedDeltaSrc, (src) =>
 		untrack(async () => {
-			if (!src.root) return { chars: 0, breakdown: [] as PreparedContext["breakdown"], dropped: [] as string[] };
-			const curRoot = canonical(src.root);
-			const already = sentContext.session === (src.session || null) && sentContext.root === curRoot ? sentContext.hashes : new Map<string, string>();
+			if (!src.root || !src.wsKey) return { chars: 0, breakdown: [] as PreparedContext["breakdown"], dropped: [] as string[] };
+			const curKey = canonical(src.wsKey);
+			const already = sentContext.session === (src.session || null) && sentContext.root === curKey ? sentContext.hashes : new Map<string, string>();
 			const prepared = await prepareContextDelta(
 				src.ticket,
 				{
@@ -1589,10 +1863,12 @@ export function AgentPanel() {
 				},
 				{
 					root: src.root,
+					workspace: src.workspaceSnapshot,
 					allDocs: src.docsSnapshot,
 					activePath: src.curPath || null,
 					activeDoc: src.activeDocSnapshot,
 					gitStatus: src.gitStatusSnapshot,
+					gitRepos: src.gitReposSnapshot,
 					activeCustomAgent: src.activeCustomAgent,
 					attachedSkills: src.attachedSkills,
 				},
@@ -1627,7 +1903,7 @@ export function AgentPanel() {
 			}
 		}
 		const tokens = Math.ceil(chars / 4);
-		const activeModel = agent.models.find((m) => modelRef(m) === currentModel());
+		const activeModel = modelOf(currentModel());
 		const warn = Boolean(((!activeModel || activeModel.local) && tokens > 3500) || droppedCount > 0);
 		return { tokens, chars, warn, droppedCount, summary: parts.length ? parts.join(" + ") : "No context attached yet" };
 	});
@@ -1647,22 +1923,19 @@ export function AgentPanel() {
 			exclude: curAttached.map((f) => f.path),
 		});
 		if (!picked || snapshot(state).workspace?.root !== root || !isInsideWorkspace(picked.path, snapshot(state).workspace)) return;
-		const rel = relativeInWorkspace(picked.path, snapshot(state).workspace).replace(/\\/g, "/");
-		if (!isAllowedContextPath(rel)) {
+		const wsNow = snapshot(state).workspace;
+		const owner = folderForPath(picked.path, wsNow);
+		const ownerRel = owner ? relativeTo(owner.path, picked.path).replace(/\\/g, "/") : relativeInWorkspace(picked.path, wsNow).replace(/\\/g, "/");
+		if (!isAllowedContextPath(ownerRel)) {
 			notify("Hidden files and dotfiles cannot be attached to Agent context.", "error");
 			return;
 		}
+		const rel = relativeInWorkspace(picked.path, wsNow).replace(/\\/g, "/");
 		setAgentCtx((s) => {
 			if (!s.attachedFiles.some((f) => canonical(f.path) === canonical(picked.path))) {
 				s.attachedFiles.push({ path: picked.path, rel });
 			}
 		});
-	};
-	const modelOf = (ref: string) => agent.models.find((m) => modelRef(m) === ref);
-	const usable = () => agent.models.filter((m) => m.tools || m.local);
-	const currentModelInUsable = () => {
-		const cur = currentModel();
-		return Boolean(cur && usable().some((m) => modelRef(m) === cur));
 	};
 	const pickedTicketMissing = createMemo(() => {
 		const picked = agentCtx.pickedTicket;
@@ -1712,7 +1985,7 @@ export function AgentPanel() {
 		if (result.send === null) return;
 		toEnd();
 		ensureAgentWorkspace();
-		const sendRoot = snapshot(state).workspace?.root ?? "";
+		const sendKey = workspaceKey(snapshot(state).workspace) ?? "";
 		const ctx = snapshot(agentCtx);
 		const targetTicket = ctx.pickedTicket === null ? resolvedAutoTicketNow() : ctx.pickedTicket;
 		const sendWork = Boolean(targetTicket) && (ctx.pickedTicket !== null || untrack(withWork));
@@ -1728,7 +2001,7 @@ export function AgentPanel() {
 					},
 				}),
 			);
-			if (!sent && !untrack(draft).trim() && (snapshot(state).workspace?.root ?? "") === sendRoot) {
+			if (!sent && !untrack(draft).trim() && (workspaceKey(snapshot(state).workspace) ?? "") === sendKey) {
 				setDraft(result.send!);
 			}
 		})();
@@ -1740,7 +2013,7 @@ export function AgentPanel() {
 	};
 	const newConversation = () => {
 		const hadEntries = agent.entries.length > 0;
-		sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
+		sentContext = { session: null, root: lastWorkspaceKey, hashes: new Map() };
 		setSentTick((n) => n + 1);
 		startNewThread();
 		if (hadEntries) notify(NEW_CONVERSATION);
@@ -1748,13 +2021,13 @@ export function AgentPanel() {
 	};
 	const clearConversation = async () => {
 		if (isBusy()) return;
-		const expectedRoot = snapshot(state).workspace?.root ?? "";
+		const expectedKey = workspaceKey(snapshot(state).workspace) ?? "";
 		if (agent.entries.length > 0) {
 			const CLEAR = "Clear conversation";
-			if ((await choose("Clear the current conversation view?", [CLEAR], { danger: CLEAR })) !== CLEAR) return;
+			if ((await choose("Clear the current conversation view? Saved conversations stay in History.", [CLEAR], { danger: CLEAR })) !== CLEAR) return;
 		}
-		if ((snapshot(state).workspace?.root ?? "") !== expectedRoot || isBusy()) return;
-		sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
+		if ((workspaceKey(snapshot(state).workspace) ?? "") !== expectedKey || isBusy()) return;
+		sentContext = { session: null, root: lastWorkspaceKey, hashes: new Map() };
 		setSentTick((n) => n + 1);
 		clearEntries();
 	};
@@ -1768,8 +2041,8 @@ export function AgentPanel() {
 	};
 	const openThreadHistory = async () => {
 		if (isBusy()) return notify("Wait for the current reply to finish before switching conversations.");
-		const expectedRoot = snapshot(state).workspace?.root ?? "";
-		const stillValid = () => (snapshot(state).workspace?.root ?? "") === expectedRoot && !isBusy();
+		const expectedKey = workspaceKey(snapshot(state).workspace) ?? "";
+		const stillValid = () => (workspaceKey(snapshot(state).workspace) ?? "") === expectedKey && !isBusy();
 		const threads = agent.threads;
 		if (!threads.length) return notify("No saved conversations for this workspace yet.");
 		const activeThread = agent.activeThreadId ? threads.find((t) => t.id === agent.activeThreadId) : undefined;
@@ -1830,7 +2103,7 @@ export function AgentPanel() {
 		if (picked === TOGGLE_PIN && activeThread) {
 			const nextPinned = !activeThread.pinned;
 			const ok = await pinThread(activeThread.id, nextPinned);
-			if (ok && (snapshot(state).workspace?.root ?? "") === expectedRoot) {
+			if (ok && (workspaceKey(snapshot(state).workspace) ?? "") === expectedKey) {
 				notify(nextPinned ? "Pinned current conversation." : "Unpinned current conversation.");
 			}
 			return;
@@ -1840,8 +2113,8 @@ export function AgentPanel() {
 			if ((await choose(`Delete "${activeThread.title}" from workspace history?`, [DELETE], { danger: DELETE })) !== DELETE) return;
 			if (!stillValid()) return;
 			const ok = await deleteThread(activeThread.id);
-			if (ok && (snapshot(state).workspace?.root ?? "") === expectedRoot) {
-				sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
+			if (ok && (workspaceKey(snapshot(state).workspace) ?? "") === expectedKey) {
+				sentContext = { session: null, root: lastWorkspaceKey, hashes: new Map() };
 				setSentTick((n) => n + 1);
 				notify("Deleted conversation from workspace history.");
 			}
@@ -1861,7 +2134,7 @@ export function AgentPanel() {
 					curAgent.activeThreadId && curAgent.threads.find((t) => t.id === curAgent.activeThreadId)?.pinned,
 				);
 				if (!keepPinned || !activeIsPinned) {
-					sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
+					sentContext = { session: null, root: lastWorkspaceKey, hashes: new Map() };
 					setSentTick((n) => n + 1);
 				}
 				clearSavedThreads(keepPinned);
@@ -1870,14 +2143,14 @@ export function AgentPanel() {
 				const CONFIRM = "Clear history";
 				if ((await choose("Clear all saved Agent conversation threads for this workspace?", [CONFIRM], { danger: CONFIRM })) !== CONFIRM) return;
 				if (!stillValid()) return;
-				sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
+				sentContext = { session: null, root: lastWorkspaceKey, hashes: new Map() };
 				setSentTick((n) => n + 1);
 				clearSavedThreads(false);
 				notify("Cleared saved Agent history for this workspace.");
 			}
 			return;
 		}
-		sentContext = { session: null, root: lastWorkspaceRoot, hashes: new Map() };
+		sentContext = { session: null, root: lastWorkspaceKey, hashes: new Map() };
 		setSentTick((n) => n + 1);
 		switchThread(picked);
 		toEnd();
@@ -1886,68 +2159,46 @@ export function AgentPanel() {
 		const key = ticket() || state.settings.activeTicket?.trim() || ticketAtHand() || "";
 		const md = formatAgentThreadMarkdown(agent.entries, { ticket: key || undefined });
 		if (!md) return notify("There is no conversation to export yet.");
+		const primaryRo = isPrimaryReadOnly(snapshot(state).workspace);
 		const picked = await quickPick<"question" | "decision" | "ticket" | "copy">({
 			title: "Export Agent conversation",
-			placeholder: "Choose where to save this conversation…",
-			items: [
-				{
-					label: "Save as Question (docs/knowledge/questions/)",
-					value: "question",
-					detail: "Create a new knowledge-base Question note",
-					icon: "question",
-				},
-				{
-					label: "Save as Decision ADR (docs/knowledge/decisions/)",
-					value: "decision",
-					detail: "Create a numbered architecture/design Decision",
-					icon: "lightbulb",
-				},
-				...(key
-					? [
-							{
-								label: `Append to ${key} ticket notes`,
-								value: "ticket" as const,
-								detail: `Append dated Q&A summary to ${key}`,
-								icon: "checklist" as const,
-							},
-						]
-					: []),
-				{
-					label: "Copy formatted thread as Markdown",
-					value: "copy",
-					detail: "Copy clean Q&A Markdown to clipboard",
-					icon: "copy",
-					divide: true,
-				},
-			],
+			placeholder: primaryRo ? "Primary folder is read-only — copy formatted Markdown…" : "Choose where to save this conversation…",
+			items: buildExportThreadItems(key, primaryRo),
 		});
 		if (!picked) return;
+		if (picked === "copy") {
+			await (await import("../commands")).copyText(md, "Copied formatted Agent thread.");
+			return;
+		}
+		if (isPrimaryReadOnly(snapshot(state).workspace)) {
+			return notify("Cannot write to the Primary workspace folder because it is read-only.", "error");
+		}
 		if (picked === "question") {
 			await promoteToKnowledge("questions", { body: md, ticket: key || undefined });
 		} else if (picked === "decision") {
 			await promoteToKnowledge("decisions", { body: md, ticket: key || undefined });
 		} else if (picked === "ticket" && key) {
 			await appendNoteToTicket(key, md);
-		} else if (picked === "copy") {
-			await (await import("../commands")).copyText(md, "Copied formatted Agent thread.");
 		}
 	};
 	const loadKeptPrompt = (file: DocFile) => {
-		const expectedRoot = snapshot(state).workspace?.root ?? "";
+		const expectedKey = workspaceKey(snapshot(state).workspace) ?? "";
 		void (async () => {
 			try {
 				const words = await wordsOf(file);
-				if (unmounted || (snapshot(state).workspace?.root ?? "") !== expectedRoot) return;
+				if (unmounted || (workspaceKey(snapshot(state).workspace) ?? "") !== expectedKey) return;
 				if (!words) return notify(`${file.title || file.name} has no words in it yet.`);
 				let finalText = words;
 				if (words.includes("<%") || words.includes("{{")) {
-					const root = state.workspace?.root ?? "";
+					const curWs = snapshot(state).workspace;
+					const root = curWs?.root ?? "";
 					const curPath = activePath() ?? "";
-					const relPath = curPath && root ? relativeTo(root, curPath).replace(/\\/g, "/") : "";
+					const relPath = curPath && curWs ? relativeInWorkspace(curPath, curWs).replace(/\\/g, "/") : curPath && root ? relativeTo(root, curPath).replace(/\\/g, "/") : "";
 					const fileName = curPath ? baseName(curPath) : "";
 					const curDocMeta = curPath ? docs().find((d) => d.exists && canonical(d.path) === canonical(curPath)) : undefined;
 					const title = curDocMeta?.title || (fileName ? fileName.replace(/\.[^.]+$/, "") : state.project?.name || state.workspace?.name || "Project");
-					const folder = curPath && root ? relativeTo(root, dirName(curPath)).replace(/\\/g, "/") : "";
+					const dirRel = curPath && curWs ? relativeInWorkspace(dirName(curPath), curWs).replace(/\\/g, "/") : curPath && root ? relativeTo(root, dirName(curPath)).replace(/\\/g, "/") : "";
+					const folder = dirRel;
 					const rendered = await renderTemplate(words, {
 						title,
 						fileName,
@@ -1974,7 +2225,7 @@ export function AgentPanel() {
 						},
 						clipboard: () => navigator.clipboard?.readText().catch(() => "") ?? "",
 					});
-					if (rendered.cancelled || unmounted || (snapshot(state).workspace?.root ?? "") !== expectedRoot) return;
+					if (rendered.cancelled || unmounted || (workspaceKey(snapshot(state).workspace) ?? "") !== expectedKey) return;
 					finalText = rendered.text;
 				}
 				setDraft(finalText);
@@ -1985,19 +2236,38 @@ export function AgentPanel() {
 			}
 		})();
 	};
-	/** Modified code/SQL files in Git that have governing specs, plans, schema docs, or tickets. */
+	/** Modified code/SQL files across ALL open Git repos that have governing specs, plans, schema docs, or tickets (Q3). */
 	const changedCodeWithDocs = createMemo(() => {
-		const st = gitStatus();
-		const root = state.workspace?.root;
-		if (!st || !root) return [] as { rel: string; docs: string[] }[];
+		const ws = state.workspace;
+		const root = ws?.root;
+		if (!ws || !root) return [] as { rel: string; docs: string[] }[];
+		const repos = gitRepos();
+		const files: { path: string }[] = [];
+		const seen = new Set<string>();
+		const pushFile = (p: string) => {
+			const k = canonical(p);
+			if (seen.has(k)) return;
+			seen.add(k);
+			files.push({ path: p });
+		};
+		if (repos && repos.length > 0) {
+			for (const repo of repos) {
+				for (const f of repo.status?.files ?? []) pushFile(f.path);
+			}
+		} else {
+			const st = gitStatus();
+			for (const f of st?.files ?? []) pushFile(f.path);
+		}
+		if (!files.length) return [] as { rel: string; docs: string[] }[];
 		const allDocs = docs();
 		const out: { rel: string; docs: string[] }[] = [];
-		for (const f of st.files) {
+		for (const f of files) {
 			if (!/\.(ssl|srvscr|ds|sql|ddl|pks|pkb|xfd|xml|js|ts|css|html)$/i.test(f.path)) continue;
-			const gov = docsGoverningFile(allDocs, f.path, root);
+			const ownerRoot = folderForPath(f.path, ws)?.path ?? root;
+			const gov = docsGoverningFile(allDocs, f.path, ownerRoot);
 			if (!gov.length) continue;
 			out.push({
-				rel: relativeTo(root, f.path).replace(/\\/g, "/"),
+				rel: ((ws.folders?.length ?? 0) > 1 ? relativeInWorkspace(f.path, ws) : relativeTo(root, f.path)).replace(/\\/g, "/"),
 				docs: gov.slice(0, 6).map((g) => relativeTo(root, g.file.path).replace(/\\/g, "/")),
 			});
 		}
@@ -2032,17 +2302,17 @@ export function AgentPanel() {
 		);
 		box?.focus();
 	};
-	/** Grounds release-notes drafting in local Git commits for the active ticket + current Git diff + STATE.md. */
+	/** Grounds release-notes drafting in local Git commits across ALL open Git repos for the active ticket + current Git diff + STATE.md (Q3). */
 	const runReleaseNotesStarter = async () => {
-		const expectedRoot = snapshot(state).workspace?.root ?? "";
+		const expectedKey = workspaceKey(snapshot(state).workspace) ?? "";
 		const key = ticket();
 		if (!key) return;
 		setAgentCtx((s) => {
 			s.withGitDiff = true;
 			s.withState = true;
 		});
-		const commits = await backend.gitTicketLog(key, 25).catch(() => []);
-		if (unmounted || (snapshot(state).workspace?.root ?? "") !== expectedRoot) return;
+		const commits = await aggregateReleaseNotesCommits(key, untrack(gitRepos) ?? []);
+		if (unmounted || (workspaceKey(snapshot(state).workspace) ?? "") !== expectedKey) return;
 		const basePrompt = releaseNotesStarterPrompt();
 		let fullPrompt = basePrompt;
 		if (commits.length) {
@@ -2195,11 +2465,12 @@ export function AgentPanel() {
 			});
 		}
 		const curPath = activePath() ?? "";
-		const root = state.workspace?.root ?? "";
+		const ws = state.workspace;
+		const root = ws?.root ?? "";
 		const activeIsSsl = Boolean(curPath && (activeDoc()?.model.getLanguageId() === "ssl" || /\.(ssl|srvscr|ds)$/i.test(curPath)));
 		const govDocs = detectedGoverningDocs();
 		if (activeIsSsl && (ticket() || govDocs.length > 0)) {
-			const relSsl = root ? relativeTo(root, curPath).replace(/\\/g, "/") : baseName(curPath);
+			const relSsl = ws ? relativeInWorkspace(curPath, ws).replace(/\\/g, "/") : root ? relativeTo(root, curPath).replace(/\\/g, "/") : baseName(curPath);
 			contextual.push({
 				label: "Review active SSL against spec & decisions",
 				run: () => {
@@ -2268,10 +2539,23 @@ export function AgentPanel() {
 	};
 	const tidyBlocked = () => {
 		const doc = activeDoc();
+		const ws = state.workspace;
 		if (!doc) return "Open an SSL file to tidy it.";
 		if (doc.model.getLanguageId() !== "ssl") return "Tidy works on SSL files. This is not one.";
+		if (!ws || !isInsideWorkspace(doc.path, ws)) return "Open an SSL file inside the workspace to tidy it.";
+		if (isPathReadOnly(doc.path, ws)) return "Cannot tidy a file inside a read-only workspace folder.";
+		if (isPrimaryReadOnly(ws)) return "Cannot tidy while the Primary workspace folder is read-only (tidy notes are written to Primary design/).";
 		if (isBusy()) return "The agent is still working on the last request.";
 		if (tidy.steps.includes("review")) return "A step is under review. Accept or reject it first.";
+		return "";
+	};
+	const tidyStepReadOnlyReason = () => {
+		const ws = state.workspace;
+		const target = tidy.path;
+		if (!target || !ws) return "";
+		if (!isInsideWorkspace(target, ws)) return "The file being tidied is outside the open workspace.";
+		if (isPathReadOnly(target, ws)) return "Cannot run tidy steps while this file's workspace folder is read-only.";
+		if (isPrimaryReadOnly(ws)) return "Cannot run tidy steps while the Primary workspace folder is read-only.";
 		return "";
 	};
 	const canDismissTidy = () => Boolean(tidy.path) && !tidy.steps.includes("running") && !tidy.steps.includes("review");
@@ -2329,12 +2613,12 @@ export function AgentPanel() {
 			<div class="agent-status">
 				<span class={`dot ${agent.status.state}`} aria-hidden="true" />
 				<span>
-					{agent.status.state === "ready" ? `opencode ${agent.status.version}` : agent.status.state === "starting" ? "Starting opencode…" : agent.status.state === "failed" ? "opencode failed" : state.info?.opencode.ok ? "opencode is not running" : state.info?.opencode.version ? `opencode ${state.info.opencode.version} cannot be used` : "opencode not found"}
+					{agent.status.state === "ready" ? `opencode ${agent.status.version}` : agent.status.state === "starting" ? "Starting opencode…" : agent.status.state === "failed" ? "opencode failed" : state.info?.opencode?.ok ? "opencode is not running" : state.info?.opencode?.version ? `opencode ${state.info.opencode.version} cannot be used` : "opencode not found"}
 				</span>
 			</div>
 			{/* Why it is off, when it is there and cannot be used: a version outside the range the adapter was written for. */}
-			<Show when={agent.status.message || (state.info && !state.info.opencode.ok && state.info.opencode.message)}>
-				<p class="agent-note warn">{agent.status.message || state.info?.opencode.message}</p>
+			<Show when={agent.status.message || (state.info?.opencode && !state.info.opencode.ok && state.info.opencode.message)}>
+				<p class="agent-note warn">{agent.status.message || state.info?.opencode?.message}</p>
 			</Show>
 			<Show
 				when={usable().length}
@@ -2377,9 +2661,9 @@ export function AgentPanel() {
 				<Show when={usable().some((m) => !m.local)}>
 					<p class="agent-note">$ marks a model that is not local. Its prompts may cost money, and choosing one asks first.</p>
 				</Show>
-				<Show when={modelOf(currentModel()) && !modelOf(currentModel())!.local}>
-					<p class="agent-note warn">The chosen model is not local: prompts may cost money.</p>
-				</Show>
+			</Show>
+			<Show when={configuredPaidModel()}>
+				<p class="agent-note warn">The chosen model is not local: prompts may cost money.</p>
 			</Show>
 
 			<section class="tidy" aria-label="Tidy">
@@ -2395,11 +2679,15 @@ export function AgentPanel() {
 						{tidy.path && tidy.path === activePath() ? "Restart" : "This file"}
 					</button>
 				</div>
-				<p class="tidy-about">{tidy.path ? relativeTo(state.workspace?.root, tidy.path) : "The six ssl-tidy steps, each reviewed before anything changes."}</p>
+				<p class="tidy-about">{tidy.path ? relativeInWorkspace(tidy.path, state.workspace) : "The six ssl-tidy steps, each reviewed before anything changes."}</p>
 				<Show when={tidy.path}>
 					<For each={STEPS}>
 						{(step, i) => {
-							const action = () => stepAction(tidy.steps[i()]!, { busy: isBusy(), reviewOpen: review() !== null && review() === proposalOf(i()) });
+							const action = () => {
+								const baseAct = stepAction(tidy.steps[i()]!, { busy: isBusy(), reviewOpen: review() !== null && review() === proposalOf(i()) });
+								const roReason = tidy.steps[i()] !== "review" ? tidyStepReadOnlyReason() : "";
+								return roReason ? { ...baseAct, disabled: true, title: roReason } : baseAct;
+							};
 							return (
 								<>
 									<div class={`tidy-step ${tidy.steps[i()]}`}>
@@ -2419,7 +2707,7 @@ export function AgentPanel() {
 							);
 						}}
 					</For>
-					<p class="tidy-about">Notes go to {relativeTo(state.workspace?.root, notePath(tidy.path!))}. Accepted steps are edits in the editor: save to keep them.</p>
+					<p class="tidy-about">Notes go to {tidy.path ? relativeTo(state.workspace?.root, notePath(tidy.path, state.workspace?.root, state.workspace)) : ""}. Accepted steps are edits in the editor: save to keep them.</p>
 				</Show>
 			</section>
 
@@ -2613,11 +2901,13 @@ export function AgentPanel() {
 							type="button"
 							class={["agent-ctx-chip", { active: agentCtx.withGitDiff }]}
 							aria-pressed={agentCtx.withGitDiff ? "true" : "false"}
-							title={
-								gitStatus()
-									? `Include compact staged + unstaged Git diff (${gitStatus()!.files.length} changed ${gitStatus()!.files.length === 1 ? "file" : "files"})`
-									: "Include compact staged + unstaged Git diff (no git repository detected)"
-							}
+							title={(() => {
+								const repo = resolveGitDiffRepo(activePath(), state.workspace, gitRepos());
+								const st = repo?.status ?? gitStatus();
+								if (!st) return "Include compact staged + unstaged Git diff (no git repository detected)";
+								const repoTag = repo?.name && (state.workspace?.folders?.length ?? 0) > 1 ? ` for ${repo.name}` : "";
+								return `Include compact staged + unstaged Git diff${repoTag} (${st.files.length} changed ${st.files.length === 1 ? "file" : "files"})`;
+							})()}
 							onClick={() => setAgentCtx((s) => { s.withGitDiff = !s.withGitDiff; })}
 						>
 							+ Git diff
@@ -2699,7 +2989,7 @@ export function AgentPanel() {
 						New
 					</button>
 					<Show when={agent.entries.length > 0}>
-						<button type="button" aria-label="Clear conversation" disabled={isBusy()} title="Clear conversation view and return to starter prompts" onClick={() => void clearConversation()}>
+						<button type="button" aria-label="Clear conversation" disabled={isBusy()} title="Clear conversation view and return to starter prompts (saved threads stay in History)" onClick={() => void clearConversation()}>
 							Clear
 						</button>
 					</Show>

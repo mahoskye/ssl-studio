@@ -80,10 +80,24 @@ export const CODE_LANGUAGE_ALIASES: Readonly<Record<string, string>> = {
 	mmd: "mermaid",
 };
 
-/** Normalizes a raw fence info-string token to a lowercase language hint. */
+/** Normalizes a raw fence info-string token to a lowercase language hint (prototype-safe). */
 export function normalizeFenceLang(raw: string | null | undefined): string {
 	const token = (raw ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
-	return token ? (CODE_LANGUAGE_ALIASES[token] ?? token) : "";
+	if (!token) return "";
+	return Object.hasOwn(CODE_LANGUAGE_ALIASES, token) ? CODE_LANGUAGE_ALIASES[token]! : token;
+}
+
+/**
+ * Extracts container indentation (`>= 4` spaces or containing a tab) immediately after a
+ * fence line's blockquote prefix. CommonMark top-level `0..3`-space fence indentation is
+ * handled directly by `isFenceClose` and must NOT be treated as container indentation.
+ */
+export function fenceContainerIndent(line: string, quotePrefix = ""): string {
+	const rest = quotePrefix ? line.slice(quotePrefix.length) : line;
+	const m = /^[ \t]*/.exec(rest);
+	if (!m) return "";
+	const ws = m[0];
+	return ws.length >= 4 || ws.includes("\t") ? ws : "";
 }
 
 export type FenceOpen = {
