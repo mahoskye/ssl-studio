@@ -261,6 +261,8 @@ function makeFakeMonaco(model: any, visible = true) {
 }
 
 function setWorkspace(ws: Workspace | null) {
+	closeReview();
+	registerLiveEditor(0, undefined);
 	setState((s) => {
 		s.workspace = ws;
 		s.centerView = "editors";

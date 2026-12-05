@@ -478,12 +478,10 @@ export class TerminalManager {
 		const session = this.sessions.get(id);
 		if (!session || !session.info.alive || session.disposed) return;
 		try {
-			if (session.pty) {
-				const encoded = Buffer.from(data, "utf8").toString("base64");
-				session.proc.stdin.write(`${JSON.stringify({ t: "i", b: encoded })}\n`);
-			} else {
-				session.proc.stdin.write(normalizePipedTerminalInput(data));
-			}
+			const written = session.pty
+				? session.proc.stdin.write(`${JSON.stringify({ t: "i", b: Buffer.from(data, "utf8").toString("base64") })}\n`)
+				: session.proc.stdin.write(normalizePipedTerminalInput(data));
+			if (written && typeof (written as any).catch === "function") (written as Promise<unknown>).catch(() => {});
 		} catch {
 			// Process stdin already closed.
 		}
@@ -494,7 +492,8 @@ export class TerminalManager {
 		if (!session || !session.info.alive || session.disposed || !session.pty) return;
 		const clamped = clampTerminalSize(cols, rows);
 		try {
-			session.proc.stdin.write(`${JSON.stringify({ t: "r", c: clamped.cols, r: clamped.rows })}\n`);
+			const written = session.proc.stdin.write(`${JSON.stringify({ t: "r", c: clamped.cols, r: clamped.rows })}\n`);
+			if (written && typeof (written as any).catch === "function") (written as Promise<unknown>).catch(() => {});
 		} catch {
 			// Process stdin already closed.
 		}
@@ -522,7 +521,8 @@ export class TerminalManager {
 		}
 		session.pendingText = "";
 		try {
-			session.proc.stdin.end();
+			const ended = session.proc.stdin.end();
+			if (ended && typeof (ended as any).catch === "function") (ended as Promise<unknown>).catch(() => {});
 		} catch {
 			// Already closed.
 		}
