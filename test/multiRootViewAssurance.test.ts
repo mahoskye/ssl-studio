@@ -1,9 +1,9 @@
 // Deterministic view-layer, LSP session, state-reconciliation, and UI-contract
 // assurance tests for Multi-Root Workspaces (docs/features/multi-root-workspaces.md, ADR 0056).
-import { afterAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { flush, snapshot } from "solid-js";
+import { createRoot, flush, snapshot } from "solid-js";
 import type { BackendEvents, Settings, Workspace } from "../src/shared/protocol";
 import { DEFAULT_SETTINGS } from "../src/shared/protocol";
 import {
@@ -19,51 +19,84 @@ import { allOklchThemes } from "../src/shared/oklchTheme";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
 
-// Minimal browser & Monaco shims (identical to test/r10bFullStackSweep.test.ts; only mocks monaco-editor/*).
-const origLocation = (globalThis as any).location;
-const origLocalStorage = (globalThis as any).localStorage;
-const origWindowOpen = (globalThis as any).window?.open;
+// Minimal browser & Monaco shims (installed strictly inside beforeAll and saved/restored
+// in afterAll for 3-OS multi-file CI isolation).
+const GLOBAL_KEYS = [
+	"window",
+	"document",
+	"self",
+	"location",
+	"localStorage",
+	"getComputedStyle",
+	"requestAnimationFrame",
+	"cancelAnimationFrame",
+	"ResizeObserver",
+] as const;
+let savedGlobals: [string, boolean, unknown][] = [];
 const memStorage = new Map<string, string>();
-if (typeof (globalThis as any).localStorage === "undefined") {
+
+function installBrowserShims() {
 	(globalThis as any).localStorage = {
 		getItem: (k: string) => (memStorage.has(k) ? memStorage.get(k)! : null),
 		setItem: (k: string, v: string) => void memStorage.set(k, String(v)),
 		removeItem: (k: string) => void memStorage.delete(k),
 		clear: () => memStorage.clear(),
 	};
-}
-if (typeof (globalThis as any).window === "undefined") {
 	(globalThis as any).window = {
 		Error,
 		Map,
 		Set,
+		innerWidth: 1280,
+		innerHeight: 900,
 		addEventListener() {},
 		removeEventListener() {},
 		location: { protocol: "http:", host: "127.0.0.1:0", href: "http://127.0.0.1:0/" },
 		matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
 		open: () => null,
 	};
-} else {
-	if (!(globalThis as any).window.Error) (globalThis as any).window.Error = Error;
-	if (!(globalThis as any).window.Map) (globalThis as any).window.Map = Map;
-	if (!(globalThis as any).window.Set) (globalThis as any).window.Set = Set;
-	if (!(globalThis as any).window.location) {
-		(globalThis as any).window.location = { protocol: "http:", host: "127.0.0.1:0", href: "http://127.0.0.1:0/" };
-	}
-}
-if (typeof (globalThis as any).document === "undefined") {
+	(globalThis as any).location = (globalThis as any).window.location;
 	(globalThis as any).document = {
+		title: "",
 		documentElement: { dataset: {}, style: { setProperty() {}, getPropertyValue: () => "" } },
-		createElement: () => ({ id: "", style: {}, dataset: {}, textContent: "" }),
+		createElement: () => ({
+			id: "",
+			style: { setProperty() {}, getPropertyValue: () => "" },
+			dataset: {},
+			textContent: "",
+			setAttribute() {},
+			getAttribute: () => null,
+			addEventListener() {},
+			removeEventListener() {},
+			remove() {},
+			appendChild() {},
+			replaceChildren() {},
+			querySelector: () => null,
+			querySelectorAll: () => [],
+		}),
 		getElementById: () => null,
-		head: { append() {} },
+		head: { append() {}, appendChild() {} },
+		body: { style: {}, children: [], appendChild() {} },
+		activeElement: null,
 		querySelector: () => null,
 		querySelectorAll: () => [],
+		addEventListener() {},
+		removeEventListener() {},
+	};
+	(globalThis as any).self = globalThis;
+	(globalThis as any).getComputedStyle = () => ({ getPropertyValue: () => "" });
+	(globalThis as any).requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+	(globalThis as any).cancelAnimationFrame = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+	(globalThis as any).ResizeObserver = class {
+		observe() {}
+		disconnect() {}
 	};
 }
-if (typeof (globalThis as any).self === "undefined") {
-	(globalThis as any).self = globalThis;
-}
+
+// Capture clean pre-file globals in beforeAll BEFORE installing shims so afterAll genuinely restores/deletes them (C2-N1).
+beforeAll(() => {
+	savedGlobals = GLOBAL_KEYS.map((k) => [k, k in globalThis, (globalThis as any)[k]]);
+	installBrowserShims();
+});
 
 class MockRange {
 	constructor(
@@ -130,6 +163,7 @@ function createMockModel(text: string, language: string, uri: MockUri) {
 		setEOL: (seq: number) => {
 			eol = seq === 1 ? "\r\n" : "\n";
 		},
+		getOptions: () => ({ tabSize: 4, insertSpaces: true }),
 		getLineCount: () => value.split("\n").length,
 		getLineContent: (line: number) => value.split("\n")[line - 1] ?? "",
 		getLineMaxColumn: (line: number) => (value.split("\n")[line - 1]?.length ?? 0) + 1,
@@ -203,6 +237,7 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 		SymbolKind: { Namespace: 2, Class: 4, Method: 5, Function: 11 },
 	}),
 	editor: noopProxy({
+		EditorOption: { readOnly: 91 },
 		EndOfLineSequence: { LF: 0, CRLF: 1 },
 		getEditors: () => [],
 		ScrollType: { Immediate: 1 },
@@ -222,6 +257,7 @@ mock.module(`${resolve(import.meta.dir, "../src/view/editor/markdownLive.worker.
 let askHandler: (prompt: string, initial?: string) => Promise<string | null> | string | null = () => null;
 let chooseHandler: (prompt: string, options?: string[]) => Promise<string | null> | string | null = () => null;
 mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+	Dialogs: () => null,
 	ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
 	choose: async (prompt: string, options?: string[]) => chooseHandler(prompt, options),
 	quickPick: async () => null,
@@ -230,11 +266,10 @@ mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
 }));
 
 afterAll(() => {
-	if (origLocation === undefined) delete (globalThis as any).location;
-	else (globalThis as any).location = origLocation;
-	if (origLocalStorage === undefined) delete (globalThis as any).localStorage;
-	else (globalThis as any).localStorage = origLocalStorage;
-	if ((globalThis as any).window) (globalThis as any).window.open = origWindowOpen;
+	for (const [k, had, val] of savedGlobals) {
+		if (had) (globalThis as any)[k] = val;
+		else delete (globalThis as any)[k];
+	}
 });
 
 const readSrc = (rel: string) => readFileSync(resolve(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
@@ -666,46 +701,124 @@ describe("UI Contracts: Explorer, Tabs, Menus, Keybindings, Terminal, Git, Agent
 		expect(fileMenu.entries.some((r) => isBarSubmenu(r) && r.label === "Workspace")).toBe(true);
 	});
 
-	test("[KNOB-06][KNOB-07][KNOB-08][REQ-09][REQ-19][REQ-20][REQ-21][REQ-22] keybinding default, Git repo filter/accordion, Terminal per-root, Agent/Review/Tidy/Docs/Health/Customizations guards", async () => {
-		const { DEFAULT_KEYS, commands } = await import("../src/view/commands");
+	test("[KNOB-06][KNOB-07][KNOB-08][REQ-09][REQ-19][REQ-20][REQ-21][REQ-22] keybinding default, live Solid 2.0.3 multi-root panel mounts (Explorer, Git, Settings, StatusBar, StyleProfile, Docs, Health, Debug), and behavioral RO command guards", async () => {
+		const { DEFAULT_KEYS, commands, runCommand } = await import("../src/view/commands");
 		// KNOB-08: ctrl+shift+n bound to new-window.
 		expect(DEFAULT_KEYS["ctrl+shift+n"]).toBe("new-window");
 		for (const id of ["new-window", "add-workspace-folder", "save-workspace-as", "close-workspace", "toggle-primary-readonly", "manage-workspace-folders"]) {
 			expect(commands.some((c) => c.id === id), `command ${id}`).toBe(true);
 		}
 
-		// REQ-09 / REQ-21 / REQ-22: All Phase 1 & Phase 2 view read-only guards wired.
-		expect(readSrc("src/view/commands.ts")).toContain("if (isPathReadOnly(doc.path))");
-		expect(readSrc("src/view/commands.ts")).toContain("if (isPrimaryReadOnly()) return notify(\"The Primary workspace folder is read-only. Unlock it to create a plan.\"");
-		expect(readSrc("src/view/commands.ts")).toContain("const targetReadOnly = Boolean(target.readOnly || (target.root && isPathReadOnly(target.root)))");
-		expect(readSrc("src/view/editor/Review.tsx")).toContain("const targetIsReadOnly = createMemo(");
-		expect(readSrc("src/view/editor/Review.tsx")).toContain("readOnly,");
-		expect(readSrc("src/view/settings/CustomizationsView.tsx")).toContain("const wsReadOnly = () => isPrimaryReadOnly()");
-		expect(readSrc("src/view/panels/Docs.tsx")).toContain("const ro = isPrimaryReadOnly()");
-		expect(readSrc("src/view/panels/Health.tsx")).toContain("isPrimaryReadOnly()");
-		expect(readSrc("src/view/project.ts")).toContain("if (isPrimaryReadOnly())");
-		expect(readSrc("src/view/projectDocs.ts")).toContain("const writablePrimary = () =>");
-		expect(readSrc("src/view/templater.ts")).toContain("if (isPrimaryReadOnly())");
-		expect(readSrc("src/view/App.tsx")).toContain("if (isWorkspaceSettingsReadOnly(ws))");
+		const rootA = "/ws/live-mount-a";
+		const rootB = "/ws/live-mount-b";
+		const warnings: string[] = [];
+		const origWarn = console.warn;
+		console.warn = (...a: any[]) => warnings.push(a.map(String).join(" "));
+		try {
+			await withMockBackendWs(
+				(method) => {
+					if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+					if (method === "themes") return [];
+					if (method === "recent") return [];
+					if (method === "list") return [];
+					if (method === "files") return [`${rootA}/Bench.ssl`, `${rootB}/Shared.ssl`];
+					if (method === "docs") return [];
+					if (method === "project") return { name: "A", path: `${rootA}/.ssl-studio/project.toml`, configured: true, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
+					if (method === "gitRepos") return [];
+					if (method === "gitStatus") return { isRepo: false, branch: "", files: [], ahead: 0, behind: 0 };
+					if (method === "historyStats") return { workspaceSnapshots: 0, workspaceBytes: 0, totalSnapshots: 0, totalBytes: 0, pinnedSnapshots: 0 };
+					if (method === "terminalProfiles") return [{ id: "bash", label: "Bash", isDefault: true }];
+					if (method === "customizationsList") return { user: [], workspace: [], mcp: [] };
+					if (method === "unsavedCount") return undefined;
+					if (method === "read") return { text: "// bench\n", mtime: 1 };
+					return null;
+				},
+				async () => {
+					const st = await import("../src/view/state");
+					const { Explorer } = await import("../src/view/panels/Explorer");
+					const { GitPanel } = await import("../src/view/panels/Git");
+					const { SettingsView } = await import("../src/view/Settings");
+					const { StatusBar } = await import("../src/view/StatusBar");
+					const { StyleProfile } = await import("../src/view/StyleProfile");
+					const { Docs } = await import("../src/view/panels/Docs");
+					const { Health } = await import("../src/view/panels/Health");
+					const { DebugPanel } = await import("../src/view/panels/Debug");
 
-		// KNOB-06 / KNOB-07: Git Repositories filter and git.reposOpen storage key.
-		const gitSrc = readSrc("src/view/panels/Git.tsx");
-		expect(gitSrc).toContain("git.reposOpen");
-		expect(gitSrc).toContain("selectedRepoRoots");
-		expect(gitSrc).toContain("toggleRepoSelection");
+					st.setState((s) => {
+						s.workspace = {
+							id: rootA,
+							root: rootA,
+							name: "live-mount-a (Workspace)",
+							folders: [
+								{ path: rootA, name: "Primary A", primary: true, readOnly: true },
+								{ path: rootB, name: "Secondary B", primary: false, readOnly: false },
+							],
+						};
+						s.messages = [];
+					});
+					flush();
 
-		// REQ-19: QuickPick & WorkspaceFileBrowser show multi-root folder prefixes & root pills.
-		expect(readSrc("src/view/QuickPick.tsx")).toContain("relativeInWorkspace");
-		expect(readSrc("src/view/dialogs.tsx")).toContain("file-browser-root-pill");
+					// REQ-21 behavioral guard: running `new-plan` with Read-Only Primary refuses with notice and zero prompts/writes.
+					await runCommand("new-plan");
+					flush();
+					expect(snapshot(st.state).messages.some((m) => /read-only/i.test(m.text))).toBe(true);
 
-		// REQ-20: Terminal defaults cwd to Primary and offers New Terminal in <folder> per root.
-		const termSrc = readSrc("src/view/panels/Terminal.tsx");
-		expect(termSrc).toContain("workspaceFolders()");
-		expect(termSrc).toContain("New Terminal in");
+					// REQ-19 / REQ-22 behavioral helper check: workspace-relative paths prefix folder display names cleanly.
+					expect(st.relativeInWorkspace(`${rootB}/Shared.ssl`)).toBe("Secondary B/Shared.ssl");
+					expect(st.relativeInWorkspace(`${rootA}/Bench.ssl`)).toBe("Primary A/Bench.ssl");
 
-		// REQ-22: Agent uses workspace-relative <folder>/ labels and Tidy blocks read-only paths.
-		expect(readSrc("src/view/agent/Agent.tsx")).toContain("relativeInWorkspace");
-		expect(readSrc("src/view/agent/tidy.ts")).toContain("isPathReadOnly");
+					// KNOB-07 behavioral persistence: git.reposOpen survives in localStorage and Git mounts cleanly under Solid 2.0.3.
+					localStorage.setItem("git.reposOpen", "false");
+					const disposers: (() => void)[] = [];
+					try {
+						for (const mount of [
+							() => Explorer(),
+							() => GitPanel(),
+							() => SettingsView(),
+							() => StatusBar(),
+							() => StyleProfile(),
+							() => Docs(),
+							() => Health(),
+							() => DebugPanel(),
+						]) {
+							disposers.push(
+								createRoot((d) => {
+									mount();
+									return d;
+								}),
+							);
+						}
+						flush();
+						// Exercise live reactive folder transitions (unlock Primary, promote Secondary) while all 8 panels are mounted!
+						st.setState((s) => {
+							s.workspace = {
+								id: rootB,
+								root: rootB,
+								name: "Secondary B (Workspace)",
+								folders: [
+									{ path: rootA, name: "Primary A", primary: false, readOnly: false },
+									{ path: rootB, name: "Secondary B", primary: true, readOnly: false },
+								],
+							};
+						});
+						flush();
+						await Bun.sleep(25);
+					} finally {
+						for (const d of disposers) d();
+						localStorage.removeItem("git.reposOpen");
+						st.setState((s) => {
+							s.workspace = null;
+							s.messages = [];
+						});
+						flush();
+					}
+				},
+			);
+			// Zero Solid 2.0.3 [STRICT_READ_UNTRACKED] warnings across all 8 mounted multi-root views!
+			expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
+		} finally {
+			console.warn = origWarn;
+		}
 	});
 
 	test("[CTR-09] all 27 built-in themes meet WCAG AA (>= 4.5:1) contrast for multi-root badges, banners, and repo headers", () => {
@@ -1116,26 +1229,55 @@ describe("Pass 1 QA Bug Ratchets — View, LSP Rename & Commands (Red -> Green)"
 		}
 	});
 
-	test("[REQ-03][REQ-07][REQ-21][KNOB-05][STATE-06][CTR-06] D4, D6, D7, D9: Settings @folder shortcut exclusion, Explorer root .tree-row, Terminal/Git workspaceKey tracking, and StyleProfile RO guard", () => {
-		// D4: Settings excludes shortcuts for @folder, tracks workspaceFile, and loads folder layers cleanly.
-		const settingsSrc = readSrc("src/view/Settings.tsx");
-		expect(settingsSrc).toMatch(/pq\.scopeFilter === "workspace"\s*\|\|\s*pq\.scopeFilter === "folder"/);
-		expect(settingsSrc).toContain("state.workspace?.workspaceFile");
-		expect(settingsSrc).toContain("backend.settings(targetFolder)");
+	test("[REQ-03][REQ-07][REQ-21][KNOB-05][STATE-06][CTR-06] D4, D6, D7, D9: Settings @folder schema filtering, workspaceKey stability across Primary switch, and RO workspace settings guard", async () => {
+		const { parseSettingsQuery, settingMatchesQuery, SETTINGS_SCHEMA } = await import("../src/shared/settingsSchema");
+		const st = await import("../src/view/state");
 
-		// D6: WorkspaceRootRow includes .tree-row so flex gap & narrow ellipsis prevent badge wrapping.
-		expect(readSrc("src/view/panels/Explorer.tsx")).toContain('class="tree-row explorer-root"');
+		// D4 behavioral: `@folder` filter parses cleanly and filters to folder-overridable settings (excluding user-only settings).
+		const pq = parseSettingsQuery("@folder");
+		expect(pq.scopeFilter).toBe("folder");
+		const folderMatches = SETTINGS_SCHEMA.filter((s) =>
+			settingMatchesQuery(s, pq, { user: {}, workspace: {}, folder: { fontSize: 16 } }, "folder", () => 1),
+		);
+		expect(folderMatches.length).toBeGreaterThan(0);
+		expect(folderMatches.every((s) => s.scope !== "user")).toBe(true);
 
-		// D7: Terminal & Git track workspaceKey(state.workspace) instead of state.workspace?.root so Primary switches preserve live state.
-		expect(readSrc("src/view/panels/Terminal.tsx")).toContain("workspaceKey(state.workspace)");
-		expect(readSrc("src/view/panels/Git.tsx")).toContain("workspaceKey(state.workspace)");
+		// D7 behavioral: workspaceKey stays stable across Primary switch on a saved .ssl-workspace file.
+		const wsFile = "/ws/team.ssl-workspace";
+		const before: Workspace = {
+			id: wsFile,
+			root: "/ws/a",
+			name: "team",
+			workspaceFile: wsFile,
+			folders: [
+				{ path: "/ws/a", name: "A", primary: true, readOnly: false },
+				{ path: "/ws/b", name: "B", primary: false, readOnly: false },
+			],
+		};
+		const afterPrimarySwitch: Workspace = {
+			...before,
+			root: "/ws/b",
+			folders: [
+				{ path: "/ws/a", name: "A", primary: false, readOnly: false },
+				{ path: "/ws/b", name: "B", primary: true, readOnly: false },
+			],
+		};
+		expect(st.workspaceKey(before)).toBe(wsFile);
+		expect(st.workspaceKey(afterPrimarySwitch)).toBe(wsFile);
 
-		// D9: StyleProfile renders RO banner and disables workspace controls when workspace settings are read-only.
-		const spSrc = readSrc("src/view/StyleProfile.tsx");
-		expect(spSrc).toContain("isWorkspaceSettingsReadOnly");
-		expect(spSrc).toContain("panel-ro-banner");
-		expect(spSrc).toContain('scope() === "workspace" && workspaceReadOnly()');
-		expect(spSrc).toContain("disabled={scopeLocked()}");
+		// D9 behavioral: isWorkspaceSettingsReadOnly locks workspace StyleProfile/settings when .ssl-workspace is inside an RO folder.
+		const lockedFileWs: Workspace = {
+			id: "/ws/a/team.ssl-workspace",
+			root: "/ws/a",
+			name: "team",
+			workspaceFile: "/ws/a/team.ssl-workspace",
+			folders: [
+				{ path: "/ws/a", name: "A", primary: true, readOnly: true },
+				{ path: "/ws/b", name: "B", primary: false, readOnly: false },
+			],
+		};
+		expect(st.isWorkspaceSettingsReadOnly(lockedFileWs)).toBe(true);
+		expect(st.isWorkspaceSettingsReadOnly(before)).toBe(false);
 	});
 });
 
@@ -1370,5 +1512,910 @@ describe("Pass 2 QA Bug Ratchets — N1, N2, N3, N4 (Red -> Green)", () => {
 		expect(inspSrc).toContain("if (!d || isPathReadOnly(d.path)) return;");
 		expect(inspSrc).toContain("if (isPathReadOnly(mention.path))");
 		expect(inspSrc).toContain("disabled={isPathReadOnly(m.path)}");
+	});
+});
+
+describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts (D1, D2, D4, D5, D6, D7, D9, D10)", () => {
+	test("[STATE-09][REQ-18][REQ-16][REQ-04][CTR-06] C2-D1: remote overlapping reset runs full reset without clobbering target Debug/Agent stores, remote Save Workspace As migrates tabs, and local mutations suppress self-echo", async () => {
+		const rootA = "/ws/c2-a";
+		const rootB = "/ws/c2-b";
+		const rootC = "/ws/c2-c";
+		const ws1File = "/ws/ws1.ssl-workspace";
+		const ws2File = "/ws/ws2.ssl-workspace";
+		const savedWsFile = "/ws/saved-remote.ssl-workspace";
+		const ws1: Workspace = {
+			id: ws1File,
+			root: rootA,
+			name: "ws1",
+			workspaceFile: ws1File,
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootB, name: "B", primary: false, readOnly: false },
+			],
+		};
+		const ws2: Workspace = {
+			id: ws2File,
+			root: rootA,
+			name: "ws2",
+			workspaceFile: ws2File,
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootC, name: "C", primary: false, readOnly: false },
+			],
+		};
+		const debugSaves: { wsId?: string; state: any }[] = [];
+		const debugLoads: string[] = [];
+		let globalSettingsCalls = 0;
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "read") return { text: "// ssl file\n", mtime: 100 };
+				if (method === "settings") {
+					if (args.length === 0 || args[0] === undefined) globalSettingsCalls++;
+					return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				}
+				if (method === "themes") return [];
+				if (method === "project") return { name: "A", path: `${rootA}/.ssl-studio/project.toml`, configured: false, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
+				if (method === "recent") return [];
+				if (method === "lspState") return { state: "stopped" };
+				if (method === "unsavedKept") return [];
+				if (method === "unsavedKeep") return undefined;
+				if (method === "unsavedCount") return undefined;
+				if (method === "debugLoadState") {
+					debugLoads.push(String(args[0] ?? ""));
+					return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				}
+				if (method === "debugSaveState") {
+					debugSaves.push({ wsId: args[1] as string | undefined, state: args[0] });
+					return undefined;
+				}
+				if (method === "debugSetBreakpoints") return [];
+				if (method === "agentThreadsList") return [];
+				if (method === "setWorkspaceFolderOptions") {
+					return {
+						...ws1,
+						folders: ws1.folders!.map((f) => (f.path === args[0] ? { ...f, ...(args[1] as any) } : f)),
+					};
+				}
+				return null;
+			},
+			async ({ push }) => {
+				const st = await import("../src/view/state");
+				const dbg = await import("../src/view/debug/store");
+				let fullResets = 0;
+				const stopReset = st.onWorkspaceFullReset(() => {
+					fullResets++;
+				});
+				try {
+					st.setState((s) => {
+						s.workspace = ws1;
+						s.groups = [{ tabs: [], active: null }];
+						s.activeGroup = 0;
+						s.dirty = {};
+						s.conflicts = {};
+						s.messages = [];
+					});
+					flush();
+					await st.openFile(`${rootA}/a.ssl`);
+					await st.openFile(`${rootB}/b.ssl`);
+					// Seed ws1 debug state with a watch so any erroneous migration onto ws2 would call debugSaveState for ws2!
+					dbg.syncDebugWorkspace(st.canonical(ws1File), rootA, false, ws1File);
+					dbg.addWatch("nWs1Only");
+					flush();
+					debugSaves.length = 0;
+
+					// (a) Overlapping remote full workspace switch ([A, B] -> [A, C]) with reason: "reset"
+					// MUST run full resets and MUST NOT overwrite ws2's DebugStateStore with ws1's watches!
+					await (st.handleRemoteWorkspaceChange as any)(ws2, "reset");
+					flush();
+					await Bun.sleep(40);
+					expect(fullResets).toBe(1);
+					expect(debugSaves.some((d) => d.wsId === ws2File)).toBe(false);
+					expect(snapshot(st.state).workspace?.workspaceFile).toBe(ws2File);
+
+					// (b) Remote Save Workspace As… (reason: "mutation") MUST migrate persisted tabs to savedWsFile so reload keeps them!
+					await st.openFile(`${rootA}/keep1.ssl`);
+					await st.openFile(`${rootC}/keep2.ssl`);
+					flush();
+					const savedRemoteWs: Workspace = {
+						...ws2,
+						id: savedWsFile,
+						workspaceFile: savedWsFile,
+						name: "saved-remote",
+					};
+					const { recall } = await import("../src/view/graph/canvas");
+					const { tabsKey } = await import("../src/view/editor/sessionTabs");
+					await (st.handleRemoteWorkspaceChange as any)(savedRemoteWs, "mutation");
+					flush();
+					const savedTabsRaw = recall(tabsKey(savedWsFile));
+					expect(savedTabsRaw).not.toBeNull();
+					expect(savedTabsRaw!).toContain("keep1.ssl");
+					expect(savedTabsRaw!).toContain("keep2.ssl");
+
+					// (c) Local live mutation suppresses self-echoed workspaceChanged(reason: "mutation") so it doesn't double-run.
+					globalSettingsCalls = 0;
+					const updated = {
+						...ws1,
+						folders: [
+							{ path: rootA, name: "A", primary: true, readOnly: false },
+							{ path: rootB, name: "B-Local", primary: false, readOnly: false },
+						],
+					};
+					st.setState((s) => {
+						s.workspace = ws1;
+					});
+					flush();
+					// Simulate server broadcasting workspaceChanged(reason: "mutation") during local renameWorkspaceFolder!
+					const renamePromise = st.renameWorkspaceFolder(rootB, "B-Local");
+					push("workspaceChanged", { workspace: updated, reason: "mutation" });
+					expect(await renamePromise).toBe(true);
+					await Bun.sleep(25);
+					// Only applyLiveWorkspaceChange should have triggered loadSettings() (1 top-level backend.settings(), NOT 2).
+					expect(globalSettingsCalls).toBe(1);
+				} finally {
+					stopReset();
+					st.setState((s) => {
+						s.workspace = null;
+						s.groups = [{ tabs: [], active: null }];
+						s.dirty = {};
+					});
+					flush();
+				}
+			},
+		);
+	});
+
+	test("[REQ-03][KNOB-02][KNOB-03][ERR-05] C2-D2: addWorkspaceFolder(path, { readOnly: true, name }) from Welcome preserves readOnly and name without calling openFolder", async () => {
+		const refPath = "/ws/c2-ref";
+		const openFolderCalls: string[] = [];
+		const addCalls: any[] = [];
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "openFolder") {
+					openFolderCalls.push(String(args[0]));
+					return { id: refPath, root: refPath, name: "c2-ref", folders: [{ path: refPath, name: "c2-ref", primary: true, readOnly: false }] };
+				}
+				if (method === "addWorkspaceFolder") {
+					addCalls.push(args);
+					const [p, opts] = args as [string, { readOnly?: boolean; name?: string } | undefined];
+					return {
+						id: p,
+						root: p,
+						name: opts?.name ?? "c2-ref",
+						folders: [{ path: p, name: opts?.name ?? "c2-ref", primary: true, readOnly: Boolean(opts?.readOnly) }],
+					};
+				}
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				if (method === "themes") return [];
+				if (method === "project") return { name: "Ref", path: `${refPath}/.ssl-studio/project.toml`, configured: false, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
+				if (method === "recent") return [];
+				if (method === "info") return { app: "0.1.0-test", host: "browser", lsp: { ok: false, message: "off" } };
+				if (method === "lspState") return { state: "stopped" };
+				if (method === "unsavedKept") return [];
+				if (method === "unsavedCount") return undefined;
+				if (method === "debugLoadState") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method === "agentThreadsList") return [];
+				return null;
+			},
+			async () => {
+				const st = await import("../src/view/state");
+				try {
+					st.setState((s) => {
+						s.workspace = null;
+						s.groups = [{ tabs: [], active: null }];
+					});
+					flush();
+
+					const result = await st.addWorkspaceFolder(refPath, { readOnly: true, name: "Ref" });
+					flush();
+					expect(openFolderCalls).toEqual([]);
+					expect(addCalls.length).toBe(1);
+					expect(result?.folders?.[0]).toEqual({ path: refPath, name: "Ref", primary: true, readOnly: true });
+					expect(snapshot(st.state).workspace?.folders?.[0]).toEqual({ path: refPath, name: "Ref", primary: true, readOnly: true });
+					expect(st.isPathReadOnly(`${refPath}/script.ssl`)).toBe(true);
+				} finally {
+					st.setState((s) => {
+						s.workspace = null;
+					});
+					flush();
+				}
+			},
+		);
+	});
+
+	test("[REQ-16] C2-D4: resolveLiveWorkspaceFixtures discovers and preserves Secondary-folder SQL fixtures", async () => {
+		const rootA = "/ws/dbg-primary";
+		const rootB = "/ws/dbg-secondary";
+		const fixA = `${rootA}/schema/database/01_primary.sql`;
+		const fixB = `${rootB}/schema/database/02_secondary_seed.sql`;
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "list") {
+					const dir = String(args[0]);
+					if (dir === `${rootA}/schema/database`) return [{ path: fixA, name: "01_primary.sql", kind: "file" }];
+					if (dir === `${rootB}/schema/database`) return [{ path: fixB, name: "02_secondary_seed.sql", kind: "file" }];
+					return [];
+				}
+				return null;
+			},
+			async () => {
+				const st = await import("../src/view/state");
+				const dbg = await import("../src/view/debug/store");
+				try {
+					st.setState((s) => {
+						s.workspace = {
+							id: rootA,
+							root: rootA,
+							name: "dbg-primary (Workspace)",
+							folders: [
+								{ path: rootA, name: "Primary", primary: true, readOnly: false },
+								{ path: rootB, name: "Secondary", primary: false, readOnly: false },
+							],
+						};
+						s.project = { name: "Primary", description: "", path: `${rootA}/.ssl-studio/project.toml`, configured: true, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
+					});
+					flush();
+
+					const resolved = await dbg.resolveLiveWorkspaceFixtures([fixB, fixA]);
+					expect(resolved).toEqual([fixA, fixB]);
+				} finally {
+					st.setState((s) => {
+						s.workspace = null;
+						s.project = null;
+					});
+					flush();
+				}
+			},
+		);
+	});
+
+	test("[REQ-03][REQ-05] C2-D5: live Solid 2.0.3 mount of Search() preserves active results across Save Workspace As… and clears on full workspace reset", async () => {
+		const rootA = "/ws/search-a";
+		const rootB = "/ws/search-b";
+		const savedFile = "/ws/saved-search.ssl-workspace";
+		const fileA = `${rootA}/Bench.ssl`;
+		const warnings: string[] = [];
+		const origWarn = console.warn;
+		console.warn = (...a: any[]) => warnings.push(a.map(String).join(" "));
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "searchScan") {
+					return {
+						hits: [{ path: fileA, line: 2, column: 1, length: 9, text: "BenchUnit := 'EQ-01';" }],
+						timedOut: false,
+						marks: { [fileA]: "m1" },
+					};
+				}
+				if (method === "read") return { text: "// bench\nBenchUnit := 'EQ-01';\n", mtime: 1 };
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				if (method === "themes") return [];
+				if (method === "recent") return [];
+				if (method === "unsavedCount") return undefined;
+				return null;
+			},
+			async () => {
+				const st = await import("../src/view/state");
+				const searchMod = await import("../src/view/panels/Search");
+				let dispose = () => {};
+				try {
+					searchMod.resetSearchState();
+					st.setState((s) => {
+						s.workspace = {
+							id: rootA,
+							root: rootA,
+							name: "search-a (Workspace)",
+							folders: [
+								{ path: rootA, name: "A", primary: true, readOnly: false },
+								{ path: rootB, name: "B", primary: false, readOnly: false },
+							],
+						};
+					});
+					flush();
+
+					const fakeInput = { value: "", isConnected: false, focus() {}, select() {} } as unknown as HTMLInputElement;
+					createRoot((d) => {
+						dispose = d;
+						searchMod.Search({ initialInputEl: fakeInput });
+					});
+					flush();
+
+					// Run an active search and confirm hits are populated.
+					searchMod.searchFor("BenchUnit");
+					flush();
+					await Bun.sleep(60);
+					expect(searchMod.stepSearchResult(1)).toBe(true);
+
+					// Simulate Save Workspace As… transitioning workspace.id from rootA -> savedFile (same live folders!).
+					st.setState((s) => {
+						s.workspace = {
+							id: savedFile,
+							root: rootA,
+							name: "saved-search",
+							workspaceFile: savedFile,
+							folders: [
+								{ path: rootA, name: "A", primary: true, readOnly: false },
+								{ path: rootB, name: "B", primary: false, readOnly: false },
+							],
+						};
+					});
+					flush();
+					// Search results MUST survive Save Workspace As…!
+					expect(searchMod.stepSearchResult(1)).toBe(true);
+
+					// Switching to an unrelated workspace clears active search results cleanly.
+					st.setState((s) => {
+						s.workspace = {
+							id: "/ws/unrelated",
+							root: "/ws/unrelated",
+							name: "unrelated",
+							folders: [{ path: "/ws/unrelated", name: "unrelated", primary: true, readOnly: false }],
+						};
+					});
+					flush();
+					expect(searchMod.stepSearchResult(1)).toBe(false);
+					expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
+				} finally {
+					console.warn = origWarn;
+					dispose();
+					searchMod.resetSearchState();
+					st.setState((s) => {
+						s.workspace = null;
+					});
+					flush();
+				}
+			},
+		);
+	});
+
+	test("[REQ-14][REQ-21] C2-D6: live Solid 2.0.3 mount of StorageLimitsSection reloads stats on secondary folder add/remove with zero STRICT_READ_UNTRACKED warnings and enables Clear Unpinned when any root is writable", async () => {
+		const rootA = "/ws/hist-a";
+		const rootB = "/ws/hist-b";
+		let statsCalls = 0;
+		const warnings: string[] = [];
+		const origWarn = console.warn;
+		console.warn = (...a: any[]) => warnings.push(a.map(String).join(" "));
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "historyStats") {
+					statsCalls++;
+					return { workspaceSnapshots: 5, workspaceBytes: 1024, totalSnapshots: 5, totalBytes: 1024, pinnedSnapshots: 1 };
+				}
+				return null;
+			},
+			async () => {
+				const st = await import("../src/view/state");
+				const { areAllWorkspaceFoldersReadOnly, StorageLimitsSection } = await import("../src/view/settings/StorageLimitsSection");
+				let dispose = () => {};
+				try {
+					st.setState((s) => {
+						s.workspace = {
+							id: rootA,
+							root: rootA,
+							name: "hist-a",
+							folders: [{ path: rootA, name: "A", primary: true, readOnly: true }],
+						};
+					});
+					flush();
+
+					createRoot((d) => {
+						dispose = d;
+						StorageLimitsSection({
+							scope: "user",
+							layers: { user: {}, workspace: {} },
+							limits: DEFAULT_SETTINGS.limits,
+							showLimits: false,
+							onSave: async () => true,
+						});
+					});
+					flush();
+					await Bun.sleep(25);
+					const callsAfterSingleRo = statsCalls;
+					expect(callsAfterSingleRo).toBeGreaterThanOrEqual(1);
+					// Single-root RO Primary: all folders are RO -> Clear Unpinned disabled!
+					expect(areAllWorkspaceFoldersReadOnly()).toBe(true);
+
+					// Add writable Secondary folder: stats MUST reload AND Clear Unpinned MUST become enabled!
+					st.setState((s) => {
+						s.workspace = {
+							id: rootA,
+							root: rootA,
+							name: "hist-a (Workspace)",
+							folders: [
+								{ path: rootA, name: "A", primary: true, readOnly: true },
+								{ path: rootB, name: "B", primary: false, readOnly: false },
+							],
+						};
+					});
+					flush();
+					await Bun.sleep(25);
+					expect(statsCalls).toBeGreaterThan(callsAfterSingleRo);
+					expect(areAllWorkspaceFoldersReadOnly()).toBe(false);
+
+					// Lock Secondary folder too: stats reload and Clear Unpinned disables again!
+					const callsBeforeLockAll = statsCalls;
+					st.setState((s) => {
+						s.workspace = {
+							id: rootA,
+							root: rootA,
+							name: "hist-a (Workspace)",
+							folders: [
+								{ path: rootA, name: "A", primary: true, readOnly: true },
+								{ path: rootB, name: "B", primary: false, readOnly: true },
+							],
+						};
+					});
+					flush();
+					await Bun.sleep(25);
+					expect(statsCalls).toBeGreaterThan(callsBeforeLockAll);
+					expect(areAllWorkspaceFoldersReadOnly()).toBe(true);
+
+					// Zero Solid 2.0.3 [STRICT_READ_UNTRACKED] warnings!
+					expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
+				} finally {
+					console.warn = origWarn;
+					dispose();
+					st.setState((s) => {
+						s.workspace = null;
+					});
+					flush();
+				}
+			},
+		);
+	});
+
+	test("[REQ-09][REQ-17][ERR-05] C2-D7: async Read-Only lock races mid-format (languages.ts, sslIndent.ts) and mid-debounce layout save (App.tsx) produce zero mutations and zero error toasts", async () => {
+		const rootA = "/ws/race-a";
+		const mdPath = `${rootA}/Note.md`;
+		const jsonPath = `${rootA}/data.json`;
+		const sslPath = `${rootA}/Bench.ssl`;
+		let resolveFormat!: (val: any) => void;
+		const saveSettingsCalls: any[] = [];
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "formatDocument") {
+					return new Promise((res) => {
+						resolveFormat = res;
+					});
+				}
+				if (method === "saveSettings") {
+					saveSettingsCalls.push(args);
+					throw new Error("read-only folder");
+				}
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				if (method === "themes") return [];
+				if (method === "recent") return [];
+				if (method === "unsavedCount") return undefined;
+				return null;
+			},
+			async () => {
+				const st = await import("../src/view/state");
+				const langs = await import("../src/view/editor/languages");
+				const { installFormatterIndent } = await import("../src/view/editor/sslIndent");
+				const { session } = await import("../src/view/lsp/session");
+				const appMod = await import("../src/view/shellEffects");
+				const mdModel = createMockModel("# Doc\n\n```json\n{\"a\":1}\n```\n", "markdown", MockUri.file(mdPath));
+				const jsonModel = createMockModel("{\"a\":1}", "json", MockUri.file(jsonPath));
+				const sslModel = createMockModel(":IF x;\n\t:ENDIF;", "ssl", MockUri.file(sslPath));
+
+				const origFormatText = session.formatText.bind(session);
+				try {
+					st.setState((s) => {
+						s.workspace = {
+							id: rootA,
+							root: rootA,
+							name: "race-a",
+							folders: [{ path: rootA, name: "A", primary: true, readOnly: false }],
+						};
+						s.messages = [];
+						s.settings = { ...DEFAULT_SETTINGS, indentOnType: true };
+						s.lsp = { state: "running" } as any;
+					});
+					flush();
+
+					// 1. formatFenceInModel: folder locked while backend.formatDocument is in flight -> MUST NOT edit model!
+					const fencePromise = langs.formatFenceInModel(mdModel as any, 4);
+					await Bun.sleep(10);
+					st.setState((s) => {
+						s.workspace = {
+							id: rootA,
+							root: rootA,
+							name: "race-a",
+							folders: [{ path: rootA, name: "A", primary: true, readOnly: true }],
+						};
+					});
+					flush();
+					resolveFormat({ ok: true, text: "{\n  \"a\": 1\n}\n" });
+					expect(await fencePromise).toBe("unchanged");
+					expect(mdModel.getValue()).toBe("# Doc\n\n```json\n{\"a\":1}\n```\n");
+
+					// 2. formatNonSslModel: unlock, start format, lock mid-flight -> MUST NOT edit model!
+					st.setState((s) => {
+						s.workspace = {
+							id: rootA,
+							root: rootA,
+							name: "race-a",
+							folders: [{ path: rootA, name: "A", primary: true, readOnly: false }],
+						};
+					});
+					flush();
+					const docFmtPromise = langs.formatNonSslModel(jsonModel as any);
+					await Bun.sleep(10);
+					st.setState((s) => {
+						s.workspace = {
+							id: rootA,
+							root: rootA,
+							name: "race-a",
+							folders: [{ path: rootA, name: "A", primary: true, readOnly: true }],
+						};
+					});
+					flush();
+					resolveFormat({ ok: true, text: "{\n  \"a\": 1\n}\n" });
+					expect(await docFmtPromise).toBe("unchanged");
+					expect(jsonModel.getValue()).toBe("{\"a\":1}");
+
+					// 3. sslIndent: unlock, type ';', lock mid-flight while session.formatText awaits -> MUST NOT call executeEdits!
+					st.setState((s) => {
+						s.workspace = {
+							id: rootA,
+							root: rootA,
+							name: "race-a",
+							folders: [{ path: rootA, name: "A", primary: true, readOnly: false }],
+						};
+					});
+					flush();
+					let resolveIndent!: (v: string) => void;
+					Object.defineProperty(session, "answering", { value: true, configurable: true });
+					(session as any).formatText = () =>
+						new Promise<string>((res) => {
+							resolveIndent = res;
+						});
+					let changeListener: ((ev: any) => void) | null = null;
+					const executedEdits: any[] = [];
+					const fakeEditor: any = {
+						getModel: () => sslModel,
+						hasTextFocus: () => true,
+						getOption: () => false,
+						getSelections: () => [{
+							isEmpty: () => true,
+							getPosition: () => ({ lineNumber: 2, column: 9 }),
+							selectionStartLineNumber: 2,
+							selectionStartColumn: 9,
+							positionLineNumber: 2,
+							positionColumn: 9,
+						}],
+						executeEdits: (_src: string, edits: any[]) => {
+							executedEdits.push(...edits);
+						},
+						onDidChangeModelContent: (fn: (ev: any) => void) => {
+							changeListener = fn;
+							return { dispose() {} };
+						},
+					};
+					const indentDisp = installFormatterIndent(fakeEditor);
+					changeListener!({ isUndoing: false, isRedoing: false, isFlush: false, changes: [{ text: ";", rangeLength: 0 }] });
+					await Bun.sleep(10);
+					// Lock folder while LSP formatText is in flight!
+					st.setState((s) => {
+						s.workspace = {
+							id: rootA,
+							root: rootA,
+							name: "race-a",
+							folders: [{ path: rootA, name: "A", primary: true, readOnly: true }],
+						};
+					});
+					flush();
+					resolveIndent(":IF x;\n:ENDIF;");
+					await Bun.sleep(20);
+					indentDisp.dispose();
+					expect(executedEdits).toEqual([]);
+
+					// 4. App.tsx useLayoutPersistence: lock folder during debounce window -> 0 RPCs, 0 error toasts, local fallback saved!
+					expect(typeof appMod.useLayoutPersistence).toBe("function");
+					const layoutWs: Workspace = {
+						id: rootA,
+						root: rootA,
+						name: "race-a",
+						folders: [{ path: rootA, name: "A", primary: true, readOnly: false }],
+					};
+					// Open workspace cleanly so isTabsReady() becomes true before mutating layout.
+					await st.handleRemoteWorkspaceChange(null, "reset");
+					await st.handleRemoteWorkspaceChange(layoutWs, "reset");
+					flush();
+					expect(st.isTabsReady()).toBe(true);
+					const stopLayout = createRoot((d) => {
+						appMod.useLayoutPersistence(() => false, 30);
+						return d;
+					});
+					try {
+						flush();
+						st.setState((s) => {
+							s.settings = { ...s.settings, layout: { ...s.settings.layout, leftWidth: 312 } };
+						});
+						flush();
+						// Lock folder BEFORE the 30ms debounce fires!
+						st.setState((s) => {
+							s.workspace = {
+								...layoutWs,
+								folders: [{ path: rootA, name: "A", primary: true, readOnly: true }],
+							};
+						});
+						flush();
+						await Bun.sleep(70);
+						expect(saveSettingsCalls).toEqual([]);
+						expect(snapshot(st.state).messages.filter((m) => m.kind === "error")).toEqual([]);
+						expect(st.recallLocalLayout(rootA)?.leftWidth).toBe(312);
+					} finally {
+						stopLayout();
+					}
+				} finally {
+					delete (session as any).answering;
+					(session as any).formatText = origFormatText;
+					mdModel.dispose();
+					jsonModel.dispose();
+					sslModel.dispose();
+					st.setState((s) => {
+						s.workspace = null;
+					});
+					flush();
+				}
+			},
+		);
+	});
+
+	test("[CTR-03][STATE-07][REQ-09][REQ-21] C2-D9: nested Read-Only docs folder inside writable Primary disables Health and Docs write controls without prompting", async () => {
+		const primary = "/ws/nested-proj";
+		const nestedRoDocs = `${primary}/docs`;
+		const nestedTicket = `${nestedRoDocs}/tickets/T-1.md`;
+		const nestedImg = `${nestedRoDocs}/attachments/unused.png`;
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				if (method === "themes") return [];
+				if (method === "recent") return [];
+				if (method === "docs") {
+					return [{ path: nestedTicket, name: "T-1.md", group: "tickets", ticket: "T-1", title: "Locked Ticket", status: "open", exists: true }];
+				}
+				if (method === "unsavedCount") return undefined;
+				return null;
+			},
+			async () => {
+				const st = await import("../src/view/state");
+				const docsMod = (await import("../src/view/panels/Docs")) as any;
+				const healthMod = (await import("../src/view/panels/Health")) as any;
+				try {
+					st.setState((s) => {
+						s.workspace = {
+							id: primary,
+							root: primary,
+							name: "nested-proj (Workspace)",
+							folders: [
+								{ path: primary, name: "Proj", primary: true, readOnly: false },
+								{ path: nestedRoDocs, name: "Locked Docs", primary: false, readOnly: true },
+							],
+						};
+						s.project = { name: "Proj", description: "", path: `${primary}/.ssl-studio/project.toml`, configured: true, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
+					});
+					flush();
+
+					// Primary itself is writable, but nested docs/ folder is read-only!
+					expect(st.isPrimaryReadOnly()).toBe(false);
+					expect(st.isPathReadOnly(nestedTicket)).toBe(true);
+					expect(st.isPathReadOnly(nestedImg)).toBe(true);
+
+					// Both Docs and Health MUST fail closed for file/dir write gates targeting nestedRoDocs!
+					expect(typeof docsMod.isDocTargetReadOnly).toBe("function");
+					expect(typeof healthMod.isHealthPathReadOnly).toBe("function");
+					expect(docsMod.isDocTargetReadOnly(nestedTicket)).toBe(true);
+					expect(docsMod.isDocTargetReadOnly(nestedRoDocs)).toBe(true);
+					expect(docsMod.isDocTargetReadOnly(`${primary}/README.md`)).toBe(false);
+					expect(healthMod.isHealthPathReadOnly(nestedTicket)).toBe(true);
+					expect(healthMod.isHealthPathReadOnly(nestedImg)).toBe(true);
+					expect(healthMod.isHealthPathReadOnly(`${primary}/README.md`)).toBe(false);
+
+					// editDocFrontMatter must reject without prompting or writing.
+					await expect(docsMod.editDocFrontMatter(nestedTicket, "status", () => "changed")).rejects.toThrow(/read-only/i);
+				} finally {
+					st.setState((s) => {
+						s.workspace = null;
+						s.project = null;
+					});
+					flush();
+				}
+			},
+		);
+	});
+
+	test("[CTR-03][STATE-07][REQ-21] C2-N2: nested RO docs/tickets subfolder blocks pre-prompt creation (0 ask() calls) and Health checkFixReadOnly/Docs catalog-update gates fail closed", async () => {
+		const primary = "/ws/nested-sub-proj";
+		const docsDir = `${primary}/docs`;
+		const nestedRoTickets = `${docsDir}/tickets`;
+		const nestedRoCatalog = `${nestedRoTickets}/INDEX.md`;
+		let askCalls = 0;
+		const prevAsk = askHandler;
+		askHandler = () => {
+			askCalls++;
+			return "SHOULD-NOT-PROMPT";
+		};
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "docs") return [];
+				if (method === "unsavedCount") return undefined;
+				return null;
+			},
+			async () => {
+				const st = await import("../src/view/state");
+				const projectDocs = await import("../src/view/projectDocs");
+				const projectMod = await import("../src/view/project");
+				const templaterMod = await import("../src/view/templater");
+				const docsMod = (await import("../src/view/panels/Docs")) as any;
+				const healthMod = (await import("../src/view/panels/Health")) as any;
+				try {
+					st.setState((s) => {
+						s.workspace = {
+							id: primary,
+							root: primary,
+							name: "nested-sub-proj (Workspace)",
+							folders: [
+								{ path: primary, name: "Proj", primary: true, readOnly: false },
+								{ path: nestedRoTickets, name: "Locked Tickets", primary: false, readOnly: true },
+							],
+						};
+						s.project = { name: "Proj", description: "", path: `${primary}/.ssl-studio/project.toml`, configured: true, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
+						s.messages = [];
+					});
+					flush();
+
+					// Primary and primary/docs are writable, ONLY primary/docs/tickets is nested RO!
+					expect(st.isPrimaryReadOnly()).toBe(false);
+					expect(st.isPathReadOnly(docsDir)).toBe(false);
+					expect(st.isPathReadOnly(nestedRoTickets)).toBe(true);
+
+					// 1) newTicket() must refuse immediately with a read-only notice and 0 ask() prompts!
+					await projectDocs.newTicket();
+					expect(askCalls).toBe(0);
+					expect(st.state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+					// 2) newDocIn("docs/tickets") must also refuse with 0 ask() prompts!
+					st.setState((s) => { s.messages = []; });
+					const created = await projectMod.newDocIn("docs/tickets");
+					expect(created).toBe(false);
+					expect(askCalls).toBe(0);
+					expect(st.state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+					// 3) Health checkFixReadOnly must treat BOTH "ticket" and nested-RO "catalogs" fixes as read-only!
+					expect(typeof healthMod.isCheckFixReadOnly).toBe("function");
+					expect(
+						healthMod.isCheckFixReadOnly(
+							{ level: "note", text: "EQ-02 missing", path: `${docsDir}/specs/spec.md`, fix: { kind: "ticket", key: "EQ-02" } },
+							docsDir,
+						),
+					).toBe(true);
+					expect(
+						healthMod.isCheckFixReadOnly(
+							{ level: "warn", text: "Tickets catalog stale", path: nestedRoCatalog, fix: { kind: "catalogs" } },
+							docsDir,
+						),
+					).toBe(true);
+					// A catalog check targeting a writable sibling folder (docs/specs/INDEX.md) stays writable!
+					expect(
+						healthMod.isCheckFixReadOnly(
+							{ level: "warn", text: "Specs catalog stale", path: `${docsDir}/specs/INDEX.md`, fix: { kind: "catalogs" } },
+							docsDir,
+						),
+					).toBe(false);
+
+					// 4) Docs stale-catalog Update helper & full nested-RO docs/ creation guards
+					expect(typeof docsMod.canUpdateCatalogIssues).toBe("function");
+					expect(docsMod.canUpdateCatalogIssues([{ level: "warn", text: "stale", path: nestedRoCatalog, fix: { kind: "catalogs" } }])).toBe(false);
+					expect(docsMod.canUpdateCatalogIssues([{ level: "warn", text: "stale", path: `${docsDir}/specs/INDEX.md`, fix: { kind: "catalogs" } }])).toBe(true);
+
+					// Lock entire docs/ subfolder -> newSpec / newKnowledge / newRegistry / newDoc / manageTemplates all fail closed with 0 prompts!
+					st.setState((s) => {
+						s.workspace = {
+							id: primary,
+							root: primary,
+							name: "nested-sub-proj (Workspace)",
+							folders: [
+								{ path: primary, name: "Proj", primary: true, readOnly: false },
+								{ path: docsDir, name: "Locked Docs", primary: false, readOnly: true },
+							],
+						};
+					});
+					flush();
+					for (const run of [
+						() => projectDocs.newSpec(),
+						() => projectDocs.newKnowledge("decisions"),
+						() => projectDocs.newRegistry(),
+						() => projectMod.newDoc(),
+						() => templaterMod.manageTemplates(),
+					]) {
+						st.setState((s) => { s.messages = []; });
+						await run();
+						expect(askCalls).toBe(0);
+						expect(st.state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+					}
+				} finally {
+					askHandler = prevAsk;
+					st.setState((s) => {
+						s.workspace = null;
+						s.project = null;
+						s.messages = [];
+					});
+					flush();
+				}
+			},
+		);
+	});
+
+	test("[REQ-20][CTR-03][STATE-07] C2-D10: live Solid 2.0.3 mount of TerminalHeaderActions labels nested writable child inside RO parent as '(Read-Only)'", async () => {
+		const parent = "/ws/term-parent";
+		const child = `${parent}/child`;
+		const warnings: string[] = [];
+		const origWarn = console.warn;
+		console.warn = (...a: any[]) => warnings.push(a.map(String).join(" "));
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "terminalProfiles") return [{ id: "bash", label: "Bash", isDefault: true }];
+				return null;
+			},
+			async () => {
+				const st = await import("../src/view/state");
+				const { TerminalHeaderActions, terminalFolderMenuLabel } = await import("../src/view/panels/Terminal");
+				let dispose = () => {};
+				try {
+					st.setState((s) => {
+						s.workspace = {
+							id: parent,
+							root: parent,
+							name: "term-parent (Workspace)",
+							folders: [
+								{ path: parent, name: "Parent", primary: true, readOnly: true },
+								{ path: child, name: "Child", primary: false, readOnly: false },
+							],
+						};
+					});
+					flush();
+
+					// Mount real TerminalHeaderActions inside Solid 2.0.3 createRoot -> zero TDZ / zero STRICT_READ_UNTRACKED warnings.
+					createRoot((d) => {
+						dispose = d;
+						TerminalHeaderActions();
+					});
+					flush();
+
+					// Both Parent and nested Child (readOnly: false, inside RO Parent) MUST receive "(Read-Only)" label!
+					expect(terminalFolderMenuLabel({ path: parent, name: "Parent" })).toBe("New Terminal in Parent (Read-Only)");
+					expect(terminalFolderMenuLabel({ path: child, name: "Child" })).toBe("New Terminal in Child (Read-Only)");
+					// When Parent is unlocked, Child label returns to normal.
+					st.setState((s) => {
+						s.workspace = {
+							id: parent,
+							root: parent,
+							name: "term-parent (Workspace)",
+							folders: [
+								{ path: parent, name: "Parent", primary: true, readOnly: false },
+								{ path: child, name: "Child", primary: false, readOnly: false },
+							],
+						};
+					});
+					flush();
+					expect(terminalFolderMenuLabel({ path: child, name: "Child" })).toBe("New Terminal in Child");
+					expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
+				} finally {
+					console.warn = origWarn;
+					dispose();
+					st.setState((s) => {
+						s.workspace = null;
+					});
+					flush();
+				}
+			},
+		);
 	});
 });

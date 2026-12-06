@@ -6,6 +6,7 @@
 // press does, so a key of two presses, a command that needs a writable file and the keys shown in the command
 // list (F1) all follow without being worked out here. Sublime Text's keys are not the editor's own, and a rule
 // does not take them off: they are put in again without the ones that changed (`applyEditorKeys`).
+import { snapshot } from "solid-js";
 import {
 	editorHasKey,
 	editorKeyCode,
@@ -110,7 +111,7 @@ let appliedChanges = "{}";
  */
 export function applyEditorKeys() {
 	if (!base) return;
-	const changes = editorKeyChanges();
+	const changes = editorOverrides(snapshot(state).settings.editorKeys);
 	const written = JSON.stringify(changes);
 	if (written === appliedChanges) return;
 	/** What the user has on each key they changed, by the editor's number for the key: "" for a key let go. */

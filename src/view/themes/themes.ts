@@ -70,6 +70,21 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> => type
 const isChromeDark = (theme: VsTheme) => (typeof theme.chromeDark === "boolean" ? theme.chromeDark : theme.type !== "light" && theme.type !== "hcLight");
 const isEditorDark = (theme: VsTheme) => (typeof theme.editorDark === "boolean" ? theme.editorDark : theme.type !== "light" && theme.type !== "hcLight");
 const validColor = (value: unknown): value is string => typeof value === "string" && /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(value);
+const VALID_FONT_STYLES = new Set(["bold", "italic", "underline", "strikethrough"]);
+
+/** Restricts untrusted TextMate/semantic fontStyle strings to known style keywords, blocking CSS injection (CTR-09). */
+export function sanitizeFontStyle(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const trimmed = raw.trim();
+	if (!trimmed) return "";
+	const valid: string[] = [];
+	for (const tok of trimmed.split(/\s+/)) {
+		const low = tok.toLowerCase();
+		if (!VALID_FONT_STYLES.has(low)) return undefined;
+		if (!valid.includes(low)) valid.push(low);
+	}
+	return valid.join(" ");
+}
 
 type TokenColorEntry = { name?: string; scope?: string | string[]; settings: { foreground?: string; background?: string; fontStyle?: string } };
 
@@ -82,7 +97,8 @@ export function sanitizeTokenColors(raw: unknown): TokenColorEntry[] {
 		const settings: TokenColorEntry["settings"] = {};
 		if (validColor(item.settings.foreground)) settings.foreground = item.settings.foreground;
 		if (validColor(item.settings.background)) settings.background = item.settings.background;
-		if (typeof item.settings.fontStyle === "string") settings.fontStyle = item.settings.fontStyle;
+		const fontStyle = sanitizeFontStyle(item.settings.fontStyle);
+		if (fontStyle !== undefined) settings.fontStyle = fontStyle;
 		const entry: TokenColorEntry = { settings };
 		if (typeof item.name === "string") entry.name = item.name;
 		if (typeof item.scope === "string") entry.scope = item.scope;
@@ -101,7 +117,8 @@ function sanitizeSemanticTokenColors(raw: unknown): VsTheme["semanticTokenColors
 		} else if (isPlainObject(value)) {
 			const rule: { foreground?: string; fontStyle?: string; bold?: boolean; italic?: boolean; underline?: boolean; strikethrough?: boolean } = {};
 			if (validColor(value.foreground)) rule.foreground = value.foreground;
-			if (typeof value.fontStyle === "string") rule.fontStyle = value.fontStyle;
+			const fontStyle = sanitizeFontStyle(value.fontStyle);
+			if (fontStyle !== undefined) rule.fontStyle = fontStyle;
 			if (typeof value.bold === "boolean") rule.bold = value.bold;
 			if (typeof value.italic === "boolean") rule.italic = value.italic;
 			if (typeof value.underline === "boolean") rule.underline = value.underline;

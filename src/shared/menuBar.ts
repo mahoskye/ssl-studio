@@ -462,6 +462,29 @@ export const FIELD_COMMANDS: Readonly<Record<string, "undo" | "redo" | "cut" | "
 };
 
 /**
+ * Editor actions in the Edit and Selection menus that modify document text and
+ * therefore render disabled with a read-only reason whenever the active file is
+ * inside a read-only workspace folder (confirmed I-01). Read-only-safe actions
+ * (Copy, Find, Select all, Expand/Shrink selection, multi-cursor & bracket
+ * navigation) remain enabled.
+ */
+export const MUTATING_EDITOR_ACTIONS: ReadonlySet<string> = new Set([
+	"undo",
+	"redo",
+	"editor.action.clipboardCutAction",
+	"editor.action.clipboardPasteAction",
+	"editor.action.startFindReplaceAction",
+	"editor.action.commentLine",
+	"editor.action.blockComment",
+	"editor.action.copyLinesUpAction",
+	"editor.action.copyLinesDownAction",
+	"editor.action.moveLinesUpAction",
+	"editor.action.moveLinesDownAction",
+	"editor.action.duplicateSelection",
+	"editor.action.joinLines",
+]);
+
+/**
  * What a right-click on a text box offers, of the box's own commands: only
  * what would do something now. Nothing to cut from a box that cannot be typed
  * in, nothing to copy with nothing selected, no paste where the window may not

@@ -6,14 +6,23 @@
 // answer comes a moment after the key, and what was typed in that moment is not undone by it.
 import { columnAfterIndent, newLineIndent, newLineQuestion, ownLineIndent, ownLineQuestion, typedForIndent } from "../../shared/formatterIndent";
 import { session } from "../lsp/session";
-import { state } from "../state";
+import { isPathReadOnly, state } from "../state";
 import { monaco } from "./monaco";
+
+function isEditorOrModelReadOnly(editor: monaco.editor.IStandaloneCodeEditor, model: monaco.editor.ITextModel): boolean {
+	const readOnlyOpt = monaco.editor?.EditorOption?.readOnly;
+	if (readOnlyOpt !== undefined && typeof editor.getOption === "function" && editor.getOption(readOnlyOpt)) return true;
+	const p = model.uri?.fsPath || model.uri?.path;
+	return Boolean(p && isPathReadOnly(p));
+}
 
 export function installFormatterIndent(editor: monaco.editor.IStandaloneCodeEditor): monaco.IDisposable {
 	let asked = 0;
 	let applying = false;
 
 	async function indent(model: monaco.editor.ITextModel, typed: "line" | "end", mine: number) {
+		const roOpt = monaco.editor?.EditorOption?.readOnly;
+		if (roOpt !== undefined && typeof editor.getOption === "function" && editor.getOption(roOpt)) return;
 		const selections = editor.getSelections();
 		// One cursor, in the editor the key was pressed in: several cursors are several lines, each asked for apart.
 		if (!selections || selections.length !== 1 || !selections[0]!.isEmpty() || editor.getModel() !== model) return;
@@ -33,6 +42,7 @@ export function installFormatterIndent(editor: monaco.editor.IStandaloneCodeEdit
 			return;
 		}
 		if (mine !== asked || model.isDisposed() || editor.getModel() !== model || line > model.getLineCount()) return;
+		if (isEditorOrModelReadOnly(editor, model)) return;
 		if (model.getValueInRange(typed === "line" ? lineStart : lineEnd()) !== about) return;
 		const text = model.getLineContent(line);
 		const now = typed === "line" ? newLineIndent(formatted) : ownLineIndent(formatted, text);

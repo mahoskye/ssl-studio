@@ -285,28 +285,18 @@ describe("Multi-root workspaces — shared helpers, tabs, Explorer menus, File m
 		}
 	});
 
-	test("all editor views, LSP session, panels, and 3-scope settings wire read-only & multi-root guards cleanly", () => {
-		expect(repoRead("src/view/lsp/session.ts")).toContain("workspaceFoldersFor");
-		expect(repoRead("src/view/lsp/session.ts")).toContain("isPathReadOnly");
-		expect(repoRead("src/view/editor/EditorGroup.tsx")).toContain("folio-readonly-pill");
-		expect(repoRead("src/view/editor/CenterTabStrip.tsx")).toContain("tab-lock");
-		expect(repoRead("src/view/StatusBar.tsx")).toContain("status-readonly-pill");
-		expect(repoRead("src/view/editor/MarkdownLiveEditor.tsx")).toContain("isPathReadOnly(props.path)");
-		expect(repoRead("src/view/editor/TableView.tsx")).toContain("isPathReadOnly(props.path)");
-		expect(repoRead("src/view/blocks/BlocksView.tsx")).toContain("isPathReadOnly(props.path)");
-		expect(repoRead("src/view/plan/PlanView.tsx")).toContain("isPathReadOnly(props.path)");
-		expect(repoRead("src/view/editor/Review.tsx")).toContain("isPathReadOnly(targetFullPath())");
-		expect(repoRead("src/view/panels/Explorer.tsx")).toContain("WorkspaceRootRow");
-		expect(repoRead("src/view/panels/Git.tsx")).toContain("git-repos-list");
-		expect(repoRead("src/view/panels/Git.tsx")).toContain("RepoChangesSection");
-		expect(repoRead("src/view/panels/Git.tsx")).toContain("Source Control Repositories");
-		expect(repoRead("src/view/panels/Git.tsx")).toContain("git-repo-section-head");
-		expect(repoRead("src/view/commands.ts")).toContain("export async function gitSwitchBranchForRepo(");
-		expect(repoRead("src/view/commands.ts")).toContain("export async function gitStashForRepo(");
-		expect(repoRead("src/view/panels/Search.tsx")).toContain("skippedReadOnly");
-		expect(repoRead("src/view/panels/History.tsx")).toContain("isReadOnlyFile");
-		expect(repoRead("src/view/Settings.tsx")).toContain("settings-folder-select");
-		expect(repoRead("src/view/settings/SettingsJsonEditor.tsx")).toContain("props.folderRoot");
+	test("multi-root CSS tokens avoid hardcoded hex colors and shared workspace path/menu contracts behave consistently", () => {
+		// CSS token contract: multi-root badges use semantic color-mix tokens (no hardcoded hex).
 		expect(repoRead("src/view/style.css")).not.toMatch(/\.ws-badge[\s\S]{0,400}#[0-9a-fA-F]{3,8}/);
+
+		// Behavioral nested read-only and root-ownership contracts across shared helpers.
+		const nestedFolders = [
+			{ path: "/ws/parent", name: "Parent", primary: true, readOnly: true },
+			{ path: "/ws/parent/child", name: "Child", primary: false, readOnly: false },
+		];
+		expect(isPathInReadOnlyFolder(nestedFolders, "/ws/parent/child/Bench.ssl")).toBe(true);
+		expect(folderForPath(nestedFolders, "/ws/parent/child/Bench.ssl")?.name).toBe("Child");
+		expect(relativeInWorkspace(nestedFolders, "/ws/parent/child/Bench.ssl")).toBe("Child/Bench.ssl");
+		expect(workspaceDisplayName(nestedFolders)).toBe("Parent (Workspace)");
 	});
 });

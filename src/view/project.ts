@@ -9,7 +9,7 @@ import { joinPath } from "../shared/paths";
 import { backend } from "./backend";
 import { ask, choose } from "./dialogs";
 import { showPanel } from "./panels/registry";
-import { fileRemoved, heldFromBefore, isPrimaryReadOnly, loadProject, loadSettings, notify, openFile, setState, state } from "./state";
+import { fileRemoved, heldFromBefore, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, openFile, setState, state } from "./state";
 
 const [docs, setDocs] = createSignal<DocFile[]>([]);
 const [docsLoading, setDocsLoading] = createSignal(false);
@@ -163,6 +163,9 @@ export async function newDocIn(folder?: string): Promise<boolean> {
 	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to create a document.", "error"), false;
 	const startRoot = state.workspace.root;
 	const into = folderParts(folder ?? state.project.docs);
+	if (isPathReadOnly(joinPath(startRoot, ...into))) {
+		return notify("This document folder is read-only. Unlock it to create a document.", "error"), false;
+	}
 	// A slash in the name is a folder, not part of the name: said, since it is not what a title's slash means.
 	const typed = (await ask(`Name of the new document in ${folderSaid(into.join("/"))} (a folder may come first: guides/Intro)`))?.trim();
 	if (!typed) return false;
@@ -200,6 +203,9 @@ export async function newFolderIn(folder: string, first: boolean | ((made: strin
 	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to create a folder.", "error"), false;
 	const startRoot = state.workspace.root;
 	const into = folderParts(folder);
+	if (isPathReadOnly(joinPath(startRoot, ...into))) {
+		return notify("This document folder is read-only. Unlock it to create a folder.", "error"), false;
+	}
 	const typed = (await ask(`Name of the new folder in ${folderSaid(into.join("/"))}`))?.trim();
 	if (!typed) return false;
 	if (!state.workspace || state.workspace.root !== startRoot) return false;

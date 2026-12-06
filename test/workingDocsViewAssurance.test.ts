@@ -1225,7 +1225,8 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			rowMenuSrc.indexOf("export function RowMenu() {"),
 			rowMenuSrc.indexOf("<Show when={open()} keyed>"),
 		);
-		expect(rmHead).toContain("state.workspace?.root");
+		expect(rmHead).toContain("onWorkspaceFullReset");
+		expect(rmHead).toContain("workspaceKey(ws)");
 		expect(rmHead).toContain("finish(null, false)");
 
 		const docsSrc = readSrc("src/view/panels/Docs.tsx");

@@ -363,9 +363,6 @@ export async function newNoteFromTemplate(explicit?: MarkdownTemplate): Promise<
 	const tpl = explicit ?? (await pickTemplate("New note from template"));
 	if (!tpl || state.workspace?.root !== root) return;
 
-	const title = (await ask(`Title for new ${tpl.name}`))?.trim();
-	if (!title || state.workspace?.root !== root) return;
-
 	const docsRel = (state.project?.docs ?? "docs").replace(/^[./\\]+|[\\/]+$/g, "");
 	const schemaRel = (state.project?.schema ?? "schema").replace(/^[./\\]+|[\\/]+$/g, "");
 	const plansRel = (state.project?.plans ?? "design").replace(/^[./\\]+|[\\/]+$/g, "");
@@ -376,6 +373,13 @@ export async function newNoteFromTemplate(explicit?: MarkdownTemplate): Promise<
 				.replace(/^design(?=\/|$)/, plansRel)
 				.replace(/^\/+|\/+$/g, "")
 		: docsRel;
+	if (isPathReadOnly(joinPath(root, ...defaultFolder.split(/[\\/]+/).filter(Boolean)))) {
+		notify("This document folder is read-only. Unlock it to create a note from a template.", "error");
+		return;
+	}
+
+	const title = (await ask(`Title for new ${tpl.name}`))?.trim();
+	if (!title || state.workspace?.root !== root) return;
 	// Share variable map between `fileName` and `content` so prompts aren't repeated.
 	const sharedVars = new Map<string, string>();
 	let stemName = slug(title) || "untitled";
@@ -438,8 +442,8 @@ export async function manageTemplates(copyBuiltin?: MarkdownTemplate): Promise<v
 		notify("Open a folder first.");
 		return;
 	}
-	if (isPrimaryReadOnly()) {
-		notify("The Primary workspace folder is read-only. Unlock it to customize templates.", "error");
+	if (isPrimaryReadOnly() || isPathReadOnly(dir)) {
+		notify("This templates folder is read-only. Unlock it to customize templates.", "error");
 		return;
 	}
 	const startRoot = root;

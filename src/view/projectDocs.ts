@@ -161,10 +161,15 @@ function catalogued(area: CatalogArea): boolean {
 	return !CATALOG_AREAS.slice(0, CATALOG_AREAS.indexOf(area)).some((before) => canonical(areaFolder(before)) === folder && catalogued(before));
 }
 const ready = () => (state.workspace && state.project ? true : (notify("Open a folder first."), false));
-const writablePrimary = () => {
+const writablePrimary = (target?: string | (() => string | null | undefined)) => {
 	if (!ready()) return false;
 	if (isPrimaryReadOnly()) {
 		notify("The Primary workspace folder is read-only. Unlock it to modify project documents.", "error");
+		return false;
+	}
+	const resolved = typeof target === "function" ? target() : target;
+	if (resolved && isPathReadOnly(resolved)) {
+		notify("This document folder is read-only. Unlock it to modify project documents.", "error");
 		return false;
 	}
 	return true;
@@ -336,7 +341,7 @@ export async function workPrompt(key: string, options: WorkTextOptions = {}): Pr
 
 /** A ticket: the work as it was asked for. Can live as a flat file or inside its own bundle folder (ADR 0030). */
 export async function newTicket(known?: string, related?: string, options?: { parent?: string; type?: string }) {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => areaFolder("tickets"))) return;
 	const startRoot = root();
 	const key = ticketKey(known ?? (await ask(options?.parent ? `Sub-ticket key under ${options.parent} (e.g. LIMS-124)` : "The ticket's key, as in LIMS-123")) ?? "");
 	if (!key || !state.workspace || root() !== startRoot) return;
@@ -417,7 +422,7 @@ export async function newTicket(known?: string, related?: string, options?: { pa
 
 /** Promotes a flat ticket (`docs/tickets/LIMS-123.md`) into a self-contained ticket bundle folder (`docs/tickets/LIMS-123/LIMS-123.md`). */
 export async function createTicketFolder(ticketPath: string): Promise<string | null> {
-	if (!writablePrimary()) return null;
+	if (!writablePrimary(ticketPath)) return null;
 	const startRoot = root();
 	const clean = canonical(ticketPath);
 	const listed = docs().find((d) => d.exists && d.group === "tickets" && canonical(d.path) === clean);
@@ -461,7 +466,7 @@ export async function createTicketFolder(ticketPath: string): Promise<string | n
 
 /** Creates a new reference note or companion file (e.g. `vendor-notes.md`, `samples/query.sql`) inside a ticket's folder. */
 export async function newTicketFile(ticketFolder: string, key: string) {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(ticketFolder)) return;
 	const startRoot = root();
 	const relFolder = relativeTo(startRoot, ticketFolder).split("\\").join("/");
 	const raw = (await ask(`New file in ${relFolder}/ (e.g. notes, samples/legacy.sql, fixtures/input.json)`))?.trim();
@@ -487,7 +492,7 @@ export async function newTicketFile(ticketFolder: string, key: string) {
  * such a file, or from a path.
  */
 export async function importTickets() {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => areaFolder("tickets"))) return;
 	const startRoot = root();
 	const exported = /\.(csv|tsv|json)$/i;
 	const open = activePath();
@@ -677,7 +682,7 @@ export async function importTickets() {
 
 /** A spec: what is to be built, written from a ticket. */
 export async function newSpec() {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => areaFolder("specs"))) return;
 	const startRoot = root();
 	const title = (await ask("What the spec is for, in a few words"))?.trim();
 	if (!title || !state.workspace || root() !== startRoot) return;
@@ -730,7 +735,7 @@ export async function newKnowledge(
 	kind: KnowledgeKind["id"],
 	options?: { ticket?: string; codePath?: string; codeLine?: number; allowEmptySelection?: boolean },
 ) {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => joinPath(areaFolder("knowledge"), kind))) return;
 	const startRoot = root();
 	const what = KNOWLEDGE.find((k) => k.id === kind)!;
 	const folder = joinPath(areaFolder("knowledge"), kind);
@@ -837,6 +842,7 @@ export async function newSchema(id: SchemaKind["id"], inFolder?: string, initial
 	// already keeps that kind, whatever capitals the folder is written in; only a project with none gets a new one.
 	const kept = docs().find((file) => file.group === "schema" && file.kind === id)?.name.split(/[\\/]/)[0];
 	const into = folderParts(inFolder ?? kept ?? id);
+	if (!writablePrimary(joinPath(startRoot, ...folderParts(state.project!.schema), ...into))) return false;
 	// A folder inside the interfaces' is a system the project exchanges messages with: the message is with it.
 	const system = id === "interfaces" ? into[1] : undefined;
 	const title = (await ask(id === "database" ? "The table's name, as the database has it" : `The ${kind.one}${system ? ` with ${system}` : ""}, in a few words`, initialTitle ?? ""))?.trim();
@@ -898,7 +904,7 @@ async function schemaRows(): Promise<string> {
 
 /** A registry: a table of what a migration must carry across, each row with how far it has come. */
 export async function newRegistry() {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => areaFolder("registries"))) return;
 	const startRoot = root();
 	const OTHER = "__other__";
 	const picked = await quickPick<string>({
@@ -2121,7 +2127,7 @@ async function followNames(rawPairs: readonly { from: string; to: string }[], li
 
 /** Where the project stands, in plain words. */
 export async function newState() {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => joinPath(docsFolder(), STATE_FILE))) return;
 	await start(joinPath(docsFolder(), STATE_FILE), stateTemplate(state.project!.name, today()));
 }
 
@@ -2133,8 +2139,13 @@ export async function updateCatalogs() {
 		const files = await backend.docs();
 		if (!state.workspace || root() !== startRoot) return;
 		const changed: string[] = [];
+		const skippedReadOnly: string[] = [];
 		for (const area of CATALOG_AREAS) {
 			if (!state.workspace || root() !== startRoot) return;
+			if (catalogued(area) && isPathReadOnly(areaFolder(area))) {
+				skippedReadOnly.push(catalogSaid(area));
+				continue;
+			}
 			// The docs folder's names the catalogs under it, which this pass may have just started: listed afresh for it.
 			const areaFiles = area === "docs" ? await backend.docs() : files;
 			if (!state.workspace || root() !== startRoot) return;
@@ -2142,7 +2153,13 @@ export async function updateCatalogs() {
 		}
 		if (!state.workspace || root() !== startRoot) return;
 		setState((s) => { s.treeVersion += 1; });
-		notify(changed.length ? `Updated ${changed.join(", ")}.` : "Every catalog already says what its folder holds.");
+		if (changed.length) {
+			notify(skippedReadOnly.length ? `Updated ${changed.join(", ")} (skipped read-only: ${skippedReadOnly.join(", ")}).` : `Updated ${changed.join(", ")}.`);
+		} else if (skippedReadOnly.length) {
+			notify(`Skipped read-only catalog folders (${skippedReadOnly.join(", ")}). Unlock them to update catalogs.`, "error");
+		} else {
+			notify("Every catalog already says what its folder holds.");
+		}
 	} catch (e: any) {
 		notify(String(e?.message ?? e), "error");
 	}
@@ -2235,7 +2252,7 @@ export async function staleCatalogSummaryAsync(): Promise<{ stale: DocFile[]; mi
 
 /** Writes the file manifest afresh from the folder: what is new, what has changed, what has gone. A person's status and notes are kept. */
 export async function updateManifest() {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => joinPath(areaFolder("registries"), REGISTRIES.find((r) => r.id === "files")!.file))) return;
 	const startRoot = root();
 	const path = joinPath(areaFolder("registries"), REGISTRIES.find((r) => r.id === "files")!.file);
 	try {
@@ -2278,7 +2295,7 @@ export async function updateManifest() {
  * writing the exact standard YAML frontmatter field so the association shows up in both the ticket and Work list.
  */
 export async function linkDocumentToTicket(ticketPath: string, key: string): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(ticketPath)) return;
 	const startRoot = root();
 	const all = docs();
 	const linkedPaths = new Set(
@@ -2473,7 +2490,7 @@ export function refsNaming(values: readonly string[], targetPath: string, ticket
 
 /** Removes the YAML/JSON association between `ticketPath` (`key`) and `target`. */
 export async function unlinkDocumentFromTicket(ticketPath: string, key: string, target: DocFile): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(ticketPath)) return;
 	const startRoot = root();
 	try {
 		let changed = false;
@@ -2547,7 +2564,7 @@ export async function unlinkDocumentFromTicket(ticketPath: string, key: string, 
 
 /** Links an unlinked spec, decision, question, reference note, or schema doc to a chosen ticket. */
 export async function linkNonTicketToTicket(docPath: string): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(docPath)) return;
 	const startRoot = root();
 	const before = await current(docPath);
 	if (before === null) return;
@@ -2656,7 +2673,7 @@ export function registryTextWithRow(text: string, path: string, name: string, ke
 
 /** Appends a new row to a chosen CSV registry pre-filled with `key` in its Ticket column (adding a `ticket` column if missing). */
 export async function addRegistryRowForTicket(key: string, initialItem?: string): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => areaFolder("registries"))) return;
 	const startRoot = root();
 	const regs = docs().filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv|tab)$/i.test(d.name));
 	if (!regs.length) return notify("No CSV registries exist yet. Create one from Docs -> New -> New registry….");
@@ -2752,7 +2769,7 @@ function replaceTicketKeyInCsv(text: string, oldKey: string, newKey: string, pat
 
 /** Bundle-aware ticket trash: handles Layout 1 (`KEY/KEY.md`), Layout 2 (`KEY.md` + sibling `KEY/`), and incoming link checks. */
 export async function trashTicket(file: DocFile): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(file.path)) return;
 	const startRoot = root();
 	const clearActiveIfMatching = async () => {
 		if (!state.workspace || root() !== startRoot) return;
@@ -2847,7 +2864,7 @@ export async function trashTicket(file: DocFile): Promise<void> {
 
 /** Bundle-aware ticket key rename (`TEMP-1` -> `LIMS-456`): handles Layout 1, Layout 2, and flat tickets; updates wikilinks, paths, plans, and CSV ticket cells. */
 export async function renameTicket(file: DocFile): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(file.path)) return;
 	const startRoot = root();
 	const oldKey = file.ticket;
 	if (!oldKey) {
@@ -3048,7 +3065,7 @@ export async function renameTicket(file: DocFile): Promise<void> {
 
 /** Moves a flat ticket, Layout 1 bundle, or Layout 2 ticket + sibling folder cleanly into `<tickets>/archive/`. */
 export async function archiveTicket(file: DocFile): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(file.path)) return;
 	const startRoot = root();
 	const ticketsRoot = areaFolder("tickets");
 	const archiveDir = joinPath(ticketsRoot, "archive");
@@ -3137,7 +3154,7 @@ export function isArchivedTicket(file: Pick<DocFile, "path"> | null | undefined)
 
 /** Moves an archived ticket (flat, Layout 1, or Layout 2 + sibling folder) cleanly back to `<tickets>/`. */
 export async function unarchiveTicket(file: DocFile): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(file.path)) return;
 	const startRoot = root();
 	const ticketsRoot = areaFolder("tickets");
 	const archiveDir = joinPath(ticketsRoot, "archive");
@@ -3244,7 +3261,7 @@ export async function promoteToKnowledge(
 	kind: "decisions" | "questions" | "reference",
 	input: { title?: string; body: string; decision?: string; ticket?: string; heading?: string; sourcePlan?: string; codePath?: string },
 ): Promise<string | null> {
-	if (!writablePrimary()) return null;
+	if (!writablePrimary(() => joinPath(areaFolder("knowledge"), kind))) return null;
 	const startRoot = root();
 	const folder = joinPath(areaFolder("knowledge"), kind);
 	const defaultTitle = input.title?.trim() || "";
@@ -3390,7 +3407,7 @@ export function newSnippetText(title: string, language: "sql" | "ssl", selected:
 
 /** Saves a raw code snippet (e.g. from an Agent reply or Markdown code block) into `docs/knowledge/snippets/`. */
 export async function saveAsSnippet(code: string, langHint?: string): Promise<string | null> {
-	if (!writablePrimary()) return null;
+	if (!writablePrimary(() => joinPath(areaFolder("knowledge"), "snippets"))) return null;
 	const startRoot = root();
 	const cleanCode = code.replace(/\r\n/g, "\n").trim();
 	if (!cleanCode) return null;
@@ -3414,7 +3431,7 @@ export async function saveAsSnippet(code: string, langHint?: string): Promise<st
 
 /** Promotes an answered Question document into a numbered Decision ADR pre-filled with the question & answer. */
 export async function promoteQuestionToDecision(questionPath: string): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => joinPath(areaFolder("knowledge"), "decisions"))) return;
 	const startRoot = root();
 	const text = await current(questionPath);
 	if (text === null || !state.workspace || root() !== startRoot) return;
@@ -3458,7 +3475,7 @@ export async function promoteQuestionToDecision(questionPath: string): Promise<v
 
 /** Appends a dated note (e.g. an Agent reply) to a ticket's Markdown document. */
 export async function appendNoteToTicket(key: string, noteMarkdown: string): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => areaFolder("tickets"))) return;
 	const startRoot = root();
 	const target = docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase());
 	if (!target) return notify(`Ticket ${key} was not found.`, "error");
@@ -3518,7 +3535,7 @@ function sqlNonTableObjectsToMarkdown(
  * When `targetDocPath` is provided and exists, updates that exact file in place.
  */
 export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?: string): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => targetDocPath ?? areaFolder("schema"))) return;
 	const startRoot = root();
 	let sourcePath = sqlPath;
 	if (!sourcePath) {
@@ -3736,7 +3753,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
  * Markdown document's column table(s) and links `source:` to it.
  */
 export async function generateSqlFromSchemaDoc(mdPath: string): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(mdPath)) return;
 	const startRoot = root();
 	const mdText = await current(mdPath);
 	if (mdText === null) return;
@@ -3827,7 +3844,7 @@ export async function generateSqlFromSchemaDoc(mdPath: string): Promise<void> {
 
 /** Removes the `source:` SQL link from a schema Markdown doc so it acts as a standalone doc. */
 export async function unlinkSchemaDocSql(mdPath: string): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(mdPath)) return;
 	const cur = await current(mdPath);
 	if (cur === null) return;
 	const next = removeFrontMatterKey(cur, "source");
@@ -3844,7 +3861,7 @@ export async function unlinkSchemaDocSql(mdPath: string): Promise<void> {
 
 /** Opens a searchable QuickPick to link, switch, generate, or unlink a schema doc's SQL source. */
 export async function linkSchemaDocToSql(mdPath: string): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(mdPath)) return;
 	const startRoot = root();
 	const cur = await current(mdPath);
 	if (cur === null) return;
@@ -5432,7 +5449,7 @@ export async function exportDeploymentManifest(
  * to `README.md`, clears active ticket focus if matching, and offers manual catalog reconciliation (ADR 0031).
  */
 export async function closeoutTicket(ticketPath: string, key: string): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(ticketPath)) return;
 	const startRoot = root();
 	const allDocs = docs();
 	const ticketDoc = allDocs.find((d) => canonical(d.path) === canonical(ticketPath));
@@ -5872,7 +5889,7 @@ export function renamedHeadingLine(rawLine: string, typed: string): string {
  * refreshes any existing `<!-- toc -->` block in the source document.
  */
 export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLine?: number): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => targetPath ?? activePath())) return;
 	const startRoot = root();
 	const docPath = targetPath ?? activePath();
 	if (!docPath || !isMarkdown(docPath)) {
@@ -6692,7 +6709,7 @@ export async function importLegacyDoc(
 	targetGroup?: "docs" | "specs" | "knowledge" | "schema",
 	explicitSourcePath?: string,
 ): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => (targetGroup ? (targetGroup === "docs" ? docsFolder() : areaFolder(targetGroup)) : undefined))) return;
 	const startRoot = root();
 	let group = targetGroup;
 	if (!group) {
@@ -7113,7 +7130,7 @@ export function applyApprovalToMarkdown(
  * stamps frontmatter governance metadata, and appends an ADR-0008 row to `## Revision History`.
  */
 export async function recordDocApproval(targetPath?: string): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => targetPath ?? activePath())) return;
 	const startRoot = root();
 	const docPath = targetPath ?? activePath();
 	if (!docPath || !isMarkdown(docPath)) {
@@ -7513,7 +7530,7 @@ export async function openReleaseReadiness(): Promise<void> {
  * `change-control`, `gxp-impact`, `priority`, `tags`, `specs`) into a brand-new ticket with fresh unchecked sections.
  */
 export async function cloneTicket(targetPath?: string): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => areaFolder("tickets"))) return;
 	const startRoot = root();
 	const srcDoc = await resolveTargetTicket(targetPath, "Clone which ticket?");
 	if (!srcDoc?.ticket || !state.workspace || root() !== startRoot) return;
@@ -7733,7 +7750,7 @@ function suggestSubticketKey(parentKey: string, allDocs: readonly DocFile[]): st
  * using `quickPickMany()`, moving selected items into the child and linking back from the parent.
  */
 export async function splitTicketSubticket(targetPath?: string): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => targetPath ?? areaFolder("tickets"))) return;
 	const startRoot = root();
 	const srcDoc = await resolveTargetTicket(targetPath, "Split checklist items from which ticket?");
 	if (!srcDoc?.ticket) return;
@@ -7840,7 +7857,7 @@ export async function splitTicketSubticket(targetPath?: string): Promise<void> {
  * citing `relativeTo(root, sourcePath)`, creating `database.csv` with standard columns if missing.
  */
 export async function addDatabaseRegistryRow(objectName: string, sourcePath: string, line?: number): Promise<void> {
-	if (!writablePrimary()) return;
+	if (!writablePrimary(() => joinPath(areaFolder("registries"), "database.csv"))) return;
 	const startRoot = root();
 	const cleanObj = objectName.trim();
 	if (!cleanObj) return;

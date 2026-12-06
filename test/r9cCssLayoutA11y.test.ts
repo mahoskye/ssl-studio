@@ -498,7 +498,7 @@ describe("R9C responsive 900x800, uiScale=1.6, print/PDF & wrapping invariants",
 		expect(menuBarSrc).toContain('runCommand("go-back")');
 		expect(menuBarSrc).toContain('runCommand("go-forward")');
 		// Pin / active ticket control lives inside the unified .cmd-center box rather than as a separate pill beside it.
-		const cmdCenterMarkup = /class=\{\["cmd-center"[\s\S]*?<\/div>\s*<\/div>\s*<\/Show>/.exec(menuBarSrc)?.[0] ?? "";
+		const cmdCenterMarkup = /class=\{\["cmd-center"[\s\S]*?<\/div>\s*<\/div>(?:\s*\)\s*\})?\s*<\/Show>/.exec(menuBarSrc)?.[0] ?? "";
 		expect(cmdCenterMarkup).toContain('class="cmd-center-search"');
 		expect(cmdCenterMarkup).toContain('class={["title-ticket"');
 		expect(cmdCenterMarkup).toContain('focusedTicket() ? "pinned" : "pin"');

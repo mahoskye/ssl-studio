@@ -346,7 +346,7 @@ export function ReviewView() {
 		if (r.original.includes("\n")) proposed.setEOL(original.getEndOfLineSequence());
 		// The Code font is given here as well as in the effect below: that effect's first run comes before this
 		// editor exists, so until a setting changed both sides showed Monaco's own font.
-		const codeFont = state.settings.codeFont?.trim() ? resolveFontStack(state.settings.codeFont, DEFAULT_CODE_FONT) : undefined;
+		const codeFont = resolveFontStack(state.settings.codeFont, DEFAULT_CODE_FONT);
 		const diff = (editor = monaco.editor.createDiffEditor(host, {
 			automaticLayout: true,
 			renderSideBySide: diffLayout() !== "inline",
@@ -354,7 +354,7 @@ export function ReviewView() {
 			originalEditable: false,
 			readOnly: isReadOnly(),
 			fontSize: state.settings.fontSize,
-			...(codeFont ? { fontFamily: codeFont } : {}),
+			fontFamily: codeFont,
 			fixedOverflowWidgets: true,
 			selectionClipboard: false,
 			// As in the editor (ADR 0034): the same click adds a cursor on both sides of a comparison.
@@ -413,11 +413,11 @@ export function ReviewView() {
 			proposed.dispose();
 		};
 	});
-	// Both sides follow the Font size, Code font, read-only state, and explicit Side-by-Side / Inline layout choice.
+	// Both sides follow the Font size, Code font (including resets to default), read-only state, and explicit Side-by-Side / Inline layout choice.
 	createEffect(
 		() => ({
 			fontSize: state.settings.fontSize,
-			fontFamily: state.settings.codeFont?.trim() ? resolveFontStack(state.settings.codeFont, DEFAULT_CODE_FONT) : undefined,
+			fontFamily: resolveFontStack(state.settings.codeFont, DEFAULT_CODE_FONT),
 			sideBySide: diffLayout() !== "inline",
 			codeDiff: isCodeDiff(),
 			readOnly: isReadOnly(),
@@ -425,10 +425,10 @@ export function ReviewView() {
 		({ fontSize, fontFamily, sideBySide, codeDiff, readOnly }) => {
 			editor?.updateOptions({
 				fontSize,
+				fontFamily,
 				readOnly,
 				renderSideBySide: sideBySide,
 				useInlineViewWhenSpaceIsLimited: false,
-				...(fontFamily ? { fontFamily } : {}),
 			});
 			if (codeDiff) queueMicrotask(() => editor?.layout());
 		},

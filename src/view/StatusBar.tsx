@@ -455,7 +455,7 @@ export function StatusBar() {
 				<button
 					type="button"
 					class="item status-readonly-pill"
-					title={`“${(readOnlyFolderForPath(activePath()!) ?? folderForPath(activePath()!))?.name ?? "This folder"}” is marked read-only. Click to unlock.`}
+					title={`“${(() => { const p = activePath(); return p ? (readOnlyFolderForPath(p) ?? folderForPath(p))?.name : undefined; })() ?? "This folder"}” is marked read-only. Click to unlock.`}
 					aria-label="Read-only folder. Click to unlock."
 					onClick={() => {
 						const p = activePath();

@@ -196,7 +196,14 @@ export function EditorGroup(props: { index: number }) {
 				return;
 			}
 			const el = tabsHost;
-			const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => updateTabOverflow()) : null;
+			const ro =
+				typeof ResizeObserver !== "undefined"
+					? new ResizeObserver(() => {
+							const active = group().active;
+							if (active) tabs.get(active)?.scrollIntoView({ inline: "nearest", block: "nearest" });
+							updateTabOverflow();
+						})
+					: null;
 			ro?.observe(el);
 			queueMicrotask(updateTabOverflow);
 			return () => {

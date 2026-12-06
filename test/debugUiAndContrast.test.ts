@@ -179,7 +179,7 @@ describe("Debugger & Data Source Runner UI — 27-theme WCAG AA contrast & wirin
 		expect(storeSrc).toContain("reconcileSessionSnapshot(null);");
 		expect(storeSrc).toContain("const wasAwaiting = awaitingNewSession;");
 		expect(storeSrc).toContain("debugMarksFlusher?.();\n\t\tawait lastBpSyncPromise;");
-		expect(storeSrc).toContain('return targetPath ? "starlims-http" : "local-sql";');
+		expect(storeSrc).toContain("resolveAutoDebugBackend(");
 		expect(storeSrc).toContain("knownDataSourceLang");
 		expect(storeSrc).toContain("cachedDebugSymbolsByPath");
 		expect(storeSrc).toContain("s.selectedProcedurePath = nextSelectedProcPath;");
@@ -224,6 +224,13 @@ describe("Debugger & Data Source Runner UI — 27-theme WCAG AA contrast & wirin
 		expect(styleSrc).toContain(".debug-repl-input:focus-visible");
 		expect(styleSrc).toContain(".debug-run-btn:focus-visible");
 		expect(styleSrc).toContain(".debug-grid-table td[data-grid-cell]:hover");
+		// C2-D12: dir hints use zero flex-basis (`flex: 1 1 0`) so filenames never suffer subpixel ellipsis clipping.
+		expect(styleSrc).toMatch(/\.debug-target-dir\s*\{[^}]*flex:\s*1\s+1\s+0;/);
+		expect(styleSrc).toMatch(/\.debug-bp-dir\s*\{[^}]*flex:\s*1\s+1\s+0;/);
+		expect(styleSrc).not.toMatch(/\.debug-(?:target|bp)-dir\s*\{[^}]*999\s+auto/);
+		// P2-D3: CSS must use valid CSS unicode escapes (`\ea9c`), never JS `\uXXXX` escapes!
+		expect(styleSrc).toMatch(/\.monaco-editor \.debug-exec-glyph::after\s*\{[^}]*content:\s*"\\ea9c";/);
+		expect(styleSrc).not.toMatch(/content:\s*"[^"]*\\u[0-9a-fA-F]{4}/);
 
 		const workerSrc = repoRead("src/bun/localSqlWorker.ts");
 		expect(workerSrc).toContain("await Bun.write(Bun.stdout, payload);");

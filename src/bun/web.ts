@@ -10,6 +10,7 @@ import { join, resolve, sep } from "node:path";
 import type { ServerWebSocket } from "bun";
 import type { BackendEvents, Call, LspState, Push, Reply } from "../shared/protocol";
 import { createBackend, dispatch } from "./backend";
+import { fileKey } from "./workspace";
 
 const MAX_WS_PAYLOAD = 32 * 1024 * 1024;
 export const HTML_CSP =
@@ -488,6 +489,9 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 				}
 				return srv.upgrade(req, { data: undefined }) ? undefined : new Response("upgrade failed", { status: 400 });
 			}
+			if (url.pathname === "/favicon.ico") {
+				return new Response(null, { status: 204 });
+			}
 			const resolved = resolveStaticPath(dist, url.pathname);
 			if (!resolved.ok) {
 				const body = resolved.status === 400 ? "bad request" : resolved.status === 403 ? "forbidden" : "not found";
@@ -587,14 +591,20 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 						orphanedSessions.delete(closedSid);
 					}
 				}
+				const isFullWsSwitch =
+					call.method === "openFolder" || call.method === "openWorkspace" || call.method === "closeWorkspace";
+				const isPrimaryMutatingCall =
+					call.method === "addWorkspaceFolder" ||
+					call.method === "removeWorkspaceFolder" ||
+					call.method === "setWorkspaceFolderOptions";
+				const prevPrimaryRoot = isPrimaryMutatingCall
+					? ((await backend.api.workspace().catch(() => null))?.root ?? null)
+					: null;
 				const preOpenSessions =
-					call.method === "openFolder" || call.method === "openWorkspace" || call.method === "closeWorkspace"
+					isFullWsSwitch || isPrimaryMutatingCall
 						? new Set([...sessionOwner.keys(), ...activeAgentSessions.keys(), ...orphanedSessions])
 						: null;
-				const preOpenTerminals =
-					call.method === "openFolder" || call.method === "openWorkspace" || call.method === "closeWorkspace"
-						? new Set(terminalOwner.keys())
-						: null;
+				const preOpenTerminals = isFullWsSwitch ? new Set(terminalOwner.keys()) : null;
 				try {
 					reply ??= { id: call.id, result: await calling.run(callCtx, () => dispatch(backend.api, call.method, args)) };
 					if (call.method === "terminalCreate" && reply.result && typeof (reply.result as { id?: unknown }).id === "string") {
@@ -609,7 +619,15 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					if (call.method === "terminalKill" && typeof args[0] === "string") {
 						terminalOwner.delete(args[0]);
 					}
-					if (preOpenSessions && (reply.result || call.method === "closeWorkspace")) {
+					const nextPrimaryRoot =
+						isPrimaryMutatingCall && reply.result && typeof (reply.result as { root?: unknown }).root === "string"
+							? (reply.result as { root: string }).root
+							: null;
+					const primarySwitched =
+						isPrimaryMutatingCall &&
+						Boolean(nextPrimaryRoot) &&
+						(!prevPrimaryRoot || fileKey(prevPrimaryRoot) !== fileKey(nextPrimaryRoot!));
+					if (preOpenSessions && ((isFullWsSwitch && (reply.result || call.method === "closeWorkspace")) || primarySwitched)) {
 						for (const sid of preOpenSessions) {
 							sessionOwner.delete(sid);
 							activeAgentSessions.delete(sid);
@@ -659,7 +677,13 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 	};
 	stopFn = stop;
 
-	return { server, backend, token, stop };
+	return {
+		server,
+		backend,
+		token,
+		stop,
+		trackedSessionCount: () => sessionOwner.size + activeAgentSessions.size + orphanedSessions.size,
+	};
 }
 
 if (import.meta.main) {

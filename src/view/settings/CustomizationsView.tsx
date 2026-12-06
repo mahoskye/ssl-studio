@@ -2,7 +2,7 @@
 // Manage Instructions (AGENTS.md & rules), Agent Skills (SKILL.md), Custom Agents
 // (*.agent.md), Prompt Files (*.prompt.md & docs/knowledge/prompts), and MCP Servers
 // (User + Workspace mcp.json with explicit SHA-256 fingerprint trust gate).
-import { createEffect, createMemo, createSignal, createUniqueId, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show, snapshot } from "solid-js";
 import {
 	formatShellArgs,
 	parseShellArgs,
@@ -13,6 +13,7 @@ import {
 	type McpServerEntry,
 	type McpTransport,
 } from "../../shared/agentCustomizations";
+import type { Workspace } from "../../shared/protocol";
 import { backend } from "../backend";
 import { onOpenCustomizations, openSettings, type CustomizationsTab } from "../commands";
 import { ask, choose } from "../dialogs";
@@ -20,7 +21,42 @@ import { closeComparison } from "../editor/Review";
 import { Icon, type IconName } from "../Icon";
 import { Modal } from "../modal";
 import { matchWords } from "../quickRank";
-import { isPrimaryReadOnly, notify, openFile, setState, state } from "../state";
+import { isPathReadOnly, isPrimaryReadOnly, notify, openFile, setState, state, workspaceKey } from "../state";
+
+function joinUnder(root: string, ...parts: string[]): string {
+	const sep = root.includes("\\") && !root.includes("/") ? "\\" : "/";
+	const base = root.endsWith("/") || root.endsWith("\\") ? root.slice(0, -1) : root;
+	return [base, ...parts].join(sep);
+}
+
+/** True when creating a workspace customization of `kind` is blocked by Primary RO or a nested RO `.agents`/`.ssl-studio` folder (DEF-5). */
+export function isCustomizationTargetReadOnly(kind: CustomizationKind | "mcp", ws: Workspace | null): boolean {
+	if (!ws) return false;
+	if (isPrimaryReadOnly(ws)) return true;
+	const subPath =
+		kind === "mcp"
+			? joinUnder(ws.root, ".ssl-studio", "mcp.json")
+			: kind === "skill"
+				? joinUnder(ws.root, ".agents", "skills")
+				: kind === "agent"
+					? joinUnder(ws.root, ".agents", "agents")
+					: kind === "prompt"
+						? joinUnder(ws.root, ".agents", "prompts")
+						: joinUnder(ws.root, ".agents", "rules");
+	return isPathReadOnly(subPath, ws);
+}
+
+/** True when the MCP form's target file (existing `sourceFile` such as `.mcp.json` or new `.ssl-studio/mcp.json`) is read-only (N-2). */
+export function isMcpFormTargetReadOnly(
+	form: { editingExisting: boolean; scope: CustomizationScope; sourceFile?: string },
+	ws: Workspace | null,
+): boolean {
+	if (form.scope !== "workspace" || !ws) return false;
+	if (form.editingExisting && form.sourceFile) {
+		return isPrimaryReadOnly(ws) || isPathReadOnly(form.sourceFile, ws);
+	}
+	return isCustomizationTargetReadOnly("mcp", ws);
+}
 
 type ScopeFilter = "all" | CustomizationScope;
 
@@ -53,6 +89,7 @@ type EditorDrawerState = {
 type McpFormState = {
 	editingExisting: boolean;
 	scope: CustomizationScope;
+	sourceFile?: string;
 	id: string;
 	transport: McpTransport;
 	command: string;
@@ -64,7 +101,7 @@ type McpFormState = {
 	allowTools: boolean;
 };
 
-function CustomizationsWorkspace(props: { embedded: boolean }) {
+export function CustomizationsWorkspace(props: { embedded: boolean }) {
 	const [data, setData] = createSignal<AgentCustomizationsSnapshot | null>(null);
 	const [loading, setLoading] = createSignal(false);
 	const [error, setError] = createSignal("");
@@ -73,33 +110,59 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 	const [drawer, setDrawer] = createSignal<EditorDrawerState | null>(null);
 	const [mcpForm, setMcpForm] = createSignal<McpFormState | null>(null);
 	let loadSeq = 0;
+	let drawerSeq = 0;
+	let disposed = false;
+	onCleanup(() => {
+		disposed = true;
+	});
 
 	const load = async () => {
 		const seq = ++loadSeq;
+		const startWsKey = workspaceKey(snapshot(state).workspace);
 		setLoading(true);
 		setError("");
 		try {
 			const snap = await backend.customizations();
-			if (seq !== loadSeq) return;
+			if (disposed || seq !== loadSeq || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			setData(snap);
 		} catch (e: any) {
-			if (seq !== loadSeq) return;
+			if (disposed || seq !== loadSeq || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			setError(String(e?.message ?? e));
 		} finally {
-			if (seq === loadSeq) setLoading(false);
+			if (!disposed && seq === loadSeq) setLoading(false);
 		}
 	};
 
-	let prevWorkspaceRoot = state.workspace?.root ?? "";
+	let prevWorkspaceKey = workspaceKey(snapshot(state).workspace) ?? "";
 	createEffect(
-		() => [state.workspace?.root ?? "", reloadNonce(), state.centerView === "customizations" || modalOpen()] as const,
-		([wsRoot, , visible]) => {
-			if (wsRoot !== prevWorkspaceRoot) {
-				prevWorkspaceRoot = wsRoot;
+		() => [workspaceKey(state.workspace) ?? "", reloadNonce(), state.centerView === "customizations" || modalOpen()] as const,
+		([wsKey, , visible]) => {
+			if (wsKey !== prevWorkspaceKey) {
+				prevWorkspaceKey = wsKey;
+				drawerSeq++;
 				setDrawer((cur) => (cur?.scope === "workspace" ? null : cur));
 				setMcpForm((cur) => (cur?.scope === "workspace" ? null : cur));
 			}
 			if (visible) void load();
+		},
+	);
+	createEffect(
+		() => !state.workspace && scopeFilter() === "workspace",
+		(reset) => {
+			if (reset) setScopeFilter("all");
+		},
+	);
+	createEffect(
+		() => {
+			const cur = mcpForm();
+			return cur ? isMcpFormTargetReadOnly(cur, state.workspace) : false;
+		},
+		(locked) => {
+			if (!locked) return;
+			setMcpForm((cur) => {
+				if (!cur || cur.scope !== "workspace") return cur;
+				return cur.editingExisting ? null : { ...cur, scope: "user" };
+			});
 		},
 	);
 
@@ -144,42 +207,64 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 	};
 
 	const openInlineEditor = async (path: string) => {
+		const seq = ++drawerSeq;
+		const startWsKey = workspaceKey(snapshot(state).workspace);
 		try {
 			const res = await backend.customizationRead(path);
+			if (disposed || seq !== drawerSeq) return;
+			if (res.scope === "workspace" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			setDrawer({ path: res.path, scope: res.scope, original: res.text, draft: res.text, saving: false });
 		} catch (e: any) {
-			notify(`Could not open customization file: ${String(e?.message ?? e)}`, "error");
+			if (!disposed && seq === drawerSeq) notify(`Could not open customization file: ${String(e?.message ?? e)}`, "error");
 		}
 	};
 
 	const wsReadOnly = () => isPrimaryReadOnly();
-	const createBlocked = () => scopeFilter() === "workspace" && wsReadOnly();
+	const isItemLocked = (path: string, scope: CustomizationScope, ws: Workspace | null = state.workspace) =>
+		scope === "workspace" && (isPrimaryReadOnly(ws) || isPathReadOnly(path, ws));
+	const createBlockedFor = (kind: CustomizationKind | "mcp") =>
+		scopeFilter() === "workspace" && isCustomizationTargetReadOnly(kind, state.workspace);
+	const wsMcpLocked = () => isCustomizationTargetReadOnly("mcp", state.workspace);
 
 	const saveDrawer = async () => {
 		const cur = drawer();
 		if (!cur || cur.saving) return;
-		if (cur.scope === "workspace" && wsReadOnly()) {
-			notify("Primary workspace folder is read-only — unlock it to save workspace customizations.", "error");
+		const startWs = snapshot(state).workspace;
+		const startWsKey = workspaceKey(startWs);
+		if (isItemLocked(cur.path, cur.scope, startWs)) {
+			notify("This workspace customization is read-only — unlock its folder to save changes.", "error");
 			return;
 		}
-		setDrawer({ ...cur, saving: true });
+		const savedPath = cur.path;
+		const savedDraft = cur.draft;
+		const savedScope = cur.scope;
+		setDrawer((prev) => (prev && prev.path === savedPath ? { ...prev, saving: true } : prev));
 		try {
-			await backend.customizationSave(cur.path, cur.draft);
-			setDrawer({ ...cur, original: cur.draft, saving: false });
+			await backend.customizationSave(savedPath, savedDraft);
+			if (disposed) return;
+			if (savedScope === "workspace" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			setDrawer((prev) => {
+				if (!prev || prev.path !== savedPath) return prev;
+				return { ...prev, original: savedDraft, saving: false };
+			});
 			bumpCustomizationsVersion();
 			notify("Saved customization file.");
 		} catch (e: any) {
-			setDrawer({ ...cur, saving: false });
-			notify(`Could not save file: ${String(e?.message ?? e)}`, "error");
+			if (!disposed) {
+				setDrawer((prev) => (prev && prev.path === savedPath ? { ...prev, saving: false } : prev));
+				notify(`Could not save file: ${String(e?.message ?? e)}`, "error");
+			}
 		}
 	};
 
 	const createItem = async (kind: CustomizationKind) => {
-		if (scopeFilter() === "workspace" && wsReadOnly()) {
-			notify("Primary workspace folder is read-only — unlock it or switch to User scope to create customizations.", "error");
+		const startWs = snapshot(state).workspace;
+		const startWsKey = workspaceKey(startWs);
+		if (scopeFilter() === "workspace" && isCustomizationTargetReadOnly(kind, startWs)) {
+			notify("Workspace customizations folder is read-only — unlock it or switch to User scope to create customizations.", "error");
 			return;
 		}
-		const canWriteWorkspace = Boolean(state.workspace) && !wsReadOnly();
+		const canWriteWorkspace = Boolean(startWs) && !isCustomizationTargetReadOnly(kind, startWs);
 		const defaultScope: CustomizationScope =
 			scopeFilter() === "user" ? "user" : canWriteWorkspace ? "workspace" : "user";
 		let scope: CustomizationScope = defaultScope;
@@ -188,7 +273,7 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 				`Where should the new ${kind} be saved?`,
 				["Workspace (.agents/)", "User (~/.config/ssl-studio/)"],
 			);
-			if (!pickedScope) return;
+			if (!pickedScope || disposed) return;
 			scope = pickedScope.startsWith("Workspace") ? "workspace" : "user";
 		}
 		const labelMap: Record<CustomizationKind, string> = {
@@ -198,15 +283,28 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 			prompt: "Prompt command name (e.g. review-script)",
 		};
 		const name = await ask(labelMap[kind], "");
-		if (!name || !name.trim()) return;
+		if (!name || !name.trim() || disposed) return;
 		let applyTo: string | undefined;
 		if (kind === "instruction") {
 			const glob = await ask("Optional applyTo file glob (leave empty to apply to all files, e.g. **/*.ssl)", "");
-			if (glob === null) return;
+			if (glob === null || disposed) return;
 			applyTo = glob.trim() || undefined;
+		}
+		if (scope === "workspace") {
+			const liveWs = snapshot(state).workspace;
+			if (workspaceKey(liveWs) !== startWsKey) {
+				notify("Workspace changed — creation cancelled.");
+				return;
+			}
+			if (isCustomizationTargetReadOnly(kind, liveWs)) {
+				notify("Workspace customizations folder is read-only — unlock it or switch to User scope to create customizations.", "error");
+				return;
+			}
 		}
 		try {
 			const created = await backend.customizationCreate({ kind, scope, name: name.trim(), applyTo });
+			if (disposed) return;
+			if (scope === "workspace" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			bumpCustomizationsVersion();
 			notify(`Created ${kind} “${name.trim()}”.`);
 			if (scope === "workspace") {
@@ -215,37 +313,53 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 				void openInlineEditor(created.path);
 			}
 		} catch (e: any) {
-			notify(`Could not create ${kind}: ${String(e?.message ?? e)}`, "error");
+			if (!disposed) notify(`Could not create ${kind}: ${String(e?.message ?? e)}`, "error");
 		}
 	};
 
 	const deleteItem = async (path: string, title: string, scope: CustomizationScope) => {
-		if (scope === "workspace" && wsReadOnly()) {
-			notify("Primary workspace folder is read-only — unlock it to delete workspace customizations.", "error");
+		const startWs = snapshot(state).workspace;
+		const startWsKey = workspaceKey(startWs);
+		if (isItemLocked(path, scope, startWs)) {
+			notify("This workspace customization is read-only — unlock its folder to delete it.", "error");
 			return;
 		}
 		const picked = await choose(`Delete “${title}”? This removes the file from disk and cannot be undone.`, ["Delete"]);
-		if (picked !== "Delete") return;
+		if (picked !== "Delete" || disposed) return;
+		if (scope === "workspace") {
+			const liveWs = snapshot(state).workspace;
+			if (workspaceKey(liveWs) !== startWsKey) {
+				notify("Workspace changed — deletion cancelled.");
+				return;
+			}
+			if (isItemLocked(path, scope, liveWs)) {
+				notify("This workspace customization is read-only — unlock its folder to delete it.", "error");
+				return;
+			}
+		}
 		try {
 			await backend.customizationDelete(path);
+			if (disposed) return;
 			if (drawer()?.path === path) setDrawer(null);
 			bumpCustomizationsVersion();
 			notify(`Deleted “${title}”.`);
 		} catch (e: any) {
-			notify(`Could not delete “${title}”: ${String(e?.message ?? e)}`, "error");
+			if (!disposed) notify(`Could not delete “${title}”: ${String(e?.message ?? e)}`, "error");
 		}
 	};
 
 	// --- MCP management --------------------------------------------------------
 
 	const openNewMcpForm = () => {
-		if (scopeFilter() === "workspace" && wsReadOnly()) {
-			notify("Primary workspace folder is read-only — unlock it or switch to User scope to add an MCP server.", "error");
+		const curWs = snapshot(state).workspace;
+		const mcpRo = isCustomizationTargetReadOnly("mcp", curWs);
+		if (scopeFilter() === "workspace" && mcpRo) {
+			notify("Workspace MCP settings folder is read-only — unlock it or switch to User scope to add an MCP server.", "error");
 			return;
 		}
 		setMcpForm({
 			editingExisting: false,
-			scope: scopeFilter() === "workspace" && state.workspace && !wsReadOnly() ? "workspace" : "user",
+			scope: scopeFilter() === "workspace" && curWs && !mcpRo ? "workspace" : "user",
 			id: "",
 			transport: "stdio",
 			command: "",
@@ -257,13 +371,14 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 	};
 
 	const openEditMcpForm = (entry: McpServerEntry) => {
-		if (entry.scope === "workspace" && wsReadOnly()) {
-			notify("Primary workspace folder is read-only — unlock it to edit workspace MCP servers.", "error");
+		if (isItemLocked(entry.sourceFile, entry.scope, snapshot(state).workspace)) {
+			notify("This workspace MCP configuration is read-only — unlock its folder to edit workspace MCP servers.", "error");
 			return;
 		}
 		setMcpForm({
 			editingExisting: true,
 			scope: entry.scope,
+			sourceFile: entry.sourceFile,
 			id: entry.id,
 			transport: entry.transport,
 			command: entry.command ?? "",
@@ -280,8 +395,10 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 		e.preventDefault();
 		const form = mcpForm();
 		if (!form) return;
-		if (form.scope === "workspace" && wsReadOnly()) {
-			notify("Primary workspace folder is read-only — unlock it or save this MCP server in User scope.", "error");
+		const startWs = snapshot(state).workspace;
+		const startWsKey = workspaceKey(startWs);
+		if (isMcpFormTargetReadOnly(form, startWs)) {
+			notify("This workspace MCP configuration is read-only — unlock its folder or save this MCP server in User scope.", "error");
 			return;
 		}
 		const args = parseShellArgs(form.argsText);
@@ -298,6 +415,8 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 		};
 		try {
 			await backend.mcpSave(form.scope, cfg);
+			if (disposed) return;
+			if (form.scope === "workspace" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			setMcpForm(null);
 			bumpCustomizationsVersion();
 			notify(
@@ -306,13 +425,15 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 					: `Saved user MCP server “${cfg.id}”.`,
 			);
 		} catch (err: any) {
-			notify(`Could not save MCP server: ${String(err?.message ?? err)}`, "error");
+			if (!disposed) notify(`Could not save MCP server: ${String(err?.message ?? err)}`, "error");
 		}
 	};
 
 	const toggleMcpField = async (entry: McpServerEntry, patch: Partial<Pick<McpServerConfig, "disabled" | "allowTools">>) => {
-		if (entry.scope === "workspace" && wsReadOnly()) {
-			notify("Primary workspace folder is read-only — unlock it to change workspace MCP server settings.", "error");
+		const startWs = snapshot(state).workspace;
+		const startWsKey = workspaceKey(startWs);
+		if (isItemLocked(entry.sourceFile, entry.scope, startWs)) {
+			notify("This workspace MCP configuration is read-only — unlock its folder to change workspace MCP server settings.", "error");
 			return;
 		}
 		const next: McpServerConfig = {
@@ -328,14 +449,17 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 		};
 		try {
 			await backend.mcpSave(entry.scope, next);
+			if (disposed) return;
+			if (entry.scope === "workspace" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			bumpCustomizationsVersion();
 		} catch (err: any) {
-			notify(`Could not update MCP server: ${String(err?.message ?? err)}`, "error");
+			if (!disposed) notify(`Could not update MCP server: ${String(err?.message ?? err)}`, "error");
 		}
 	};
 
 	const toggleMcpTrust = async (entry: McpServerEntry) => {
 		if (entry.scope !== "workspace") return;
+		const startWsKey = workspaceKey(snapshot(state).workspace);
 		if (!entry.trusted) {
 			const targetDesc =
 				entry.transport === "stdio"
@@ -345,30 +469,49 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 				`Trust workspace MCP server “${entry.id}”?\n\n${targetDesc}\n\nTrust is bound to this exact configuration fingerprint; any change in the repository revokes trust automatically.`,
 				["Trust server"],
 			);
-			if (picked !== "Trust server") return;
+			if (picked !== "Trust server" || disposed) return;
+			if (workspaceKey(snapshot(state).workspace) !== startWsKey) {
+				notify("Workspace changed — MCP trust update cancelled.");
+				return;
+			}
 		}
 		try {
 			await backend.mcpSetTrust(entry.id, entry.fingerprint, !entry.trusted);
+			if (disposed || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			bumpCustomizationsVersion();
 			notify(!entry.trusted ? `Trusted workspace MCP server “${entry.id}”.` : `Revoked trust for “${entry.id}”.`);
 		} catch (err: any) {
-			notify(`Could not update MCP trust: ${String(err?.message ?? err)}`, "error");
+			if (!disposed) notify(`Could not update MCP trust: ${String(err?.message ?? err)}`, "error");
 		}
 	};
 
 	const deleteMcp = async (entry: McpServerEntry) => {
-		if (entry.scope === "workspace" && wsReadOnly()) {
-			notify("Primary workspace folder is read-only — unlock it to remove workspace MCP servers.", "error");
+		const startWs = snapshot(state).workspace;
+		const startWsKey = workspaceKey(startWs);
+		if (isItemLocked(entry.sourceFile, entry.scope, startWs)) {
+			notify("This workspace MCP configuration is read-only — unlock its folder to remove workspace MCP servers.", "error");
 			return;
 		}
 		const picked = await choose(`Remove MCP server “${entry.id}” from ${entry.scope} mcp.json?`, ["Remove server"]);
-		if (picked !== "Remove server") return;
+		if (picked !== "Remove server" || disposed) return;
+		if (entry.scope === "workspace") {
+			const liveWs = snapshot(state).workspace;
+			if (workspaceKey(liveWs) !== startWsKey) {
+				notify("Workspace changed — MCP server removal cancelled.");
+				return;
+			}
+			if (isItemLocked(entry.sourceFile, entry.scope, liveWs)) {
+				notify("This workspace MCP configuration is read-only — unlock its folder to remove workspace MCP servers.", "error");
+				return;
+			}
+		}
 		try {
 			await backend.mcpDelete(entry.scope, entry.id);
+			if (disposed) return;
 			bumpCustomizationsVersion();
 			notify(`Removed MCP server “${entry.id}”.`);
 		} catch (err: any) {
-			notify(`Could not remove MCP server: ${String(err?.message ?? err)}`, "error");
+			if (!disposed) notify(`Could not remove MCP server: ${String(err?.message ?? err)}`, "error");
 		}
 	};
 
@@ -470,31 +613,31 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 							<p>{currentTabMeta().subtitle}</p>
 						</div>
 						<Show when={activeTab() === "instructions"}>
-							<button type="button" class="primary" disabled={createBlocked()} title={createBlocked() ? "Primary folder is read-only — unlock it or switch to User scope" : undefined} onClick={() => void createItem("instruction")}>
+							<button type="button" class="primary" disabled={createBlockedFor("instruction")} title={createBlockedFor("instruction") ? "Workspace rules folder is read-only — unlock it or switch to User scope" : undefined} onClick={() => void createItem("instruction")}>
 								<Icon name="add" />
 								<span>New Rule…</span>
 							</button>
 						</Show>
 						<Show when={activeTab() === "skills"}>
-							<button type="button" class="primary" disabled={createBlocked()} title={createBlocked() ? "Primary folder is read-only — unlock it or switch to User scope" : undefined} onClick={() => void createItem("skill")}>
+							<button type="button" class="primary" disabled={createBlockedFor("skill")} title={createBlockedFor("skill") ? "Workspace skills folder is read-only — unlock it or switch to User scope" : undefined} onClick={() => void createItem("skill")}>
 								<Icon name="add" />
 								<span>New Skill…</span>
 							</button>
 						</Show>
 						<Show when={activeTab() === "agents"}>
-							<button type="button" class="primary" disabled={createBlocked()} title={createBlocked() ? "Primary folder is read-only — unlock it or switch to User scope" : undefined} onClick={() => void createItem("agent")}>
+							<button type="button" class="primary" disabled={createBlockedFor("agent")} title={createBlockedFor("agent") ? "Workspace agents folder is read-only — unlock it or switch to User scope" : undefined} onClick={() => void createItem("agent")}>
 								<Icon name="add" />
 								<span>New Agent…</span>
 							</button>
 						</Show>
 						<Show when={activeTab() === "prompts"}>
-							<button type="button" class="primary" disabled={createBlocked()} title={createBlocked() ? "Primary folder is read-only — unlock it or switch to User scope" : undefined} onClick={() => void createItem("prompt")}>
+							<button type="button" class="primary" disabled={createBlockedFor("prompt")} title={createBlockedFor("prompt") ? "Workspace prompts folder is read-only — unlock it or switch to User scope" : undefined} onClick={() => void createItem("prompt")}>
 								<Icon name="add" />
 								<span>New Prompt…</span>
 							</button>
 						</Show>
 						<Show when={activeTab() === "mcp"}>
-							<button type="button" class="primary" disabled={createBlocked()} title={createBlocked() ? "Primary folder is read-only — unlock it or switch to User scope" : undefined} onClick={openNewMcpForm}>
+							<button type="button" class="primary" disabled={createBlockedFor("mcp")} title={createBlockedFor("mcp") ? "Workspace MCP folder is read-only — unlock it or switch to User scope" : undefined} onClick={openNewMcpForm}>
 								<Icon name="add" />
 								<span>Add MCP Server…</span>
 							</button>
@@ -504,7 +647,7 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 					{/* Inline Editor Drawer (for User files or quick inspection) */}
 					<Show when={drawer()}>
 						{(d) => {
-							const drawerLocked = () => d().scope === "workspace" && wsReadOnly();
+							const drawerLocked = () => isItemLocked(d().path, d().scope);
 							return (
 								<div class="cust-drawer" role="region" aria-label={drawerLocked() ? "View customization file (read-only)" : "Edit customization file"}>
 									<div class="cust-drawer-head">
@@ -548,9 +691,9 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 										value={d().draft}
 										onInput={(e) => !drawerLocked() && setDrawer({ ...d(), draft: e.currentTarget.value })}
 										onKeyDown={(e) => {
-											if (!drawerLocked() && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+											if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
 												e.preventDefault();
-												void saveDrawer();
+												if (!drawerLocked()) void saveDrawer();
 											}
 										}}
 									/>
@@ -594,10 +737,10 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 													</button>
 												</Show>
 												<button type="button" onClick={() => void openInlineEditor(item.path)}>
-													<Icon name={item.scope === "workspace" && wsReadOnly() ? "eye" : "edit"} />
-													<span>{item.scope === "workspace" && wsReadOnly() ? "View" : "Edit"}</span>
+													<Icon name={isItemLocked(item.path, item.scope) ? "eye" : "edit"} />
+													<span>{isItemLocked(item.path, item.scope) ? "View" : "Edit"}</span>
 												</button>
-												<Show when={item.kind === "rule" && !(item.scope === "workspace" && wsReadOnly())}>
+												<Show when={item.kind === "rule" && !isItemLocked(item.path, item.scope)}>
 													<button type="button" title="Delete rule" aria-label={`Delete ${item.name}`} onClick={() => void deleteItem(item.path, item.name, item.scope)}>
 														<Icon name="trash" />
 													</button>
@@ -647,10 +790,10 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 													</button>
 												</Show>
 												<button type="button" onClick={() => void openInlineEditor(skill.path)}>
-													<Icon name={skill.scope === "workspace" && wsReadOnly() ? "eye" : "edit"} />
-													<span>{skill.scope === "workspace" && wsReadOnly() ? "View" : "Edit"}</span>
+													<Icon name={isItemLocked(skill.path, skill.scope) ? "eye" : "edit"} />
+													<span>{isItemLocked(skill.path, skill.scope) ? "View" : "Edit"}</span>
 												</button>
-												<Show when={!(skill.scope === "workspace" && wsReadOnly())}>
+												<Show when={!isItemLocked(skill.path, skill.scope)}>
 													<button type="button" title="Delete skill" aria-label={`Delete skill ${skill.name}`} onClick={() => void deleteItem(skill.path, skill.name, skill.scope)}>
 														<Icon name="trash" />
 													</button>
@@ -701,10 +844,10 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 													</button>
 												</Show>
 												<button type="button" onClick={() => void openInlineEditor(agent.path)}>
-													<Icon name={agent.scope === "workspace" && wsReadOnly() ? "eye" : "edit"} />
-													<span>{agent.scope === "workspace" && wsReadOnly() ? "View" : "Edit"}</span>
+													<Icon name={isItemLocked(agent.path, agent.scope) ? "eye" : "edit"} />
+													<span>{isItemLocked(agent.path, agent.scope) ? "View" : "Edit"}</span>
 												</button>
-												<Show when={!(agent.scope === "workspace" && wsReadOnly())}>
+												<Show when={!isItemLocked(agent.path, agent.scope)}>
 													<button type="button" title="Delete custom agent" aria-label={`Delete agent ${agent.name}`} onClick={() => void deleteItem(agent.path, agent.name, agent.scope)}>
 														<Icon name="trash" />
 													</button>
@@ -751,10 +894,10 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 													</button>
 												</Show>
 												<button type="button" onClick={() => void openInlineEditor(prompt.path)}>
-													<Icon name={prompt.scope === "workspace" && wsReadOnly() ? "eye" : "edit"} />
-													<span>{prompt.scope === "workspace" && wsReadOnly() ? "View" : "Edit"}</span>
+													<Icon name={isItemLocked(prompt.path, prompt.scope) ? "eye" : "edit"} />
+													<span>{isItemLocked(prompt.path, prompt.scope) ? "View" : "Edit"}</span>
 												</button>
-												<Show when={prompt.source !== "knowledge" && !(prompt.scope === "workspace" && wsReadOnly())}>
+												<Show when={prompt.source !== "knowledge" && !isItemLocked(prompt.path, prompt.scope)}>
 													<button type="button" title="Delete prompt" aria-label={`Delete prompt ${prompt.title}`} onClick={() => void deleteItem(prompt.path, prompt.title, prompt.scope)}>
 														<Icon name="trash" />
 													</button>
@@ -800,8 +943,12 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 												onChange={(e) => setMcpForm({ ...form(), scope: e.currentTarget.value as CustomizationScope })}
 											>
 												<option value="user">User (~/.config/ssl-studio/mcp.json)</option>
-												<Show when={Boolean(state.workspace) && !wsReadOnly()}>
-													<option value="workspace">Workspace (.ssl-studio/mcp.json)</option>
+												<Show when={Boolean(state.workspace) && (form().editingExisting || !wsMcpLocked())}>
+													<option value="workspace">
+														{form().editingExisting && /(?:^|[/\\])\.mcp\.json$/i.test(form().sourceFile ?? "")
+															? "Workspace (.mcp.json)"
+															: "Workspace (.ssl-studio/mcp.json)"}
+													</option>
 												</Show>
 											</select>
 										</label>
@@ -930,7 +1077,7 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 													<input
 														type="checkbox"
 														checked={!entry.disabled}
-														disabled={entry.scope === "workspace" && wsReadOnly()}
+														disabled={isItemLocked(entry.sourceFile, entry.scope)}
 														onChange={(e) => void toggleMcpField(entry, { disabled: !e.currentTarget.checked })}
 													/>
 													<span>Enabled</span>
@@ -939,7 +1086,7 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 													<input
 														type="checkbox"
 														checked={Boolean(entry.allowTools)}
-														disabled={!entry.trusted || Boolean(entry.disabled) || (entry.scope === "workspace" && wsReadOnly())}
+														disabled={!entry.trusted || Boolean(entry.disabled) || isItemLocked(entry.sourceFile, entry.scope)}
 														onChange={(e) => void toggleMcpField(entry, { allowTools: e.currentTarget.checked })}
 													/>
 													<span>Allow MCP tools</span>
@@ -956,7 +1103,7 @@ function CustomizationsWorkspace(props: { embedded: boolean }) {
 														<span>{entry.trusted ? "Revoke Trust" : "Trust Server…"}</span>
 													</button>
 												</Show>
-												<Show when={!(entry.scope === "workspace" && wsReadOnly())}>
+												<Show when={!isItemLocked(entry.sourceFile, entry.scope)}>
 													<button type="button" onClick={() => openEditMcpForm(entry)}>
 														<Icon name="edit" />
 														<span>Edit</span>
@@ -986,7 +1133,7 @@ export function CustomizationsView() {
 /** Opens the Agent Customizations hub directly (safe for panels/agent without importing commands.ts). */
 export function openCustomizationsHub(tab?: CustomizationsTab) {
 	if (tab) setActiveTab(tab);
-	if (state.workspace) {
+	if (snapshot(state).workspace) {
 		closeComparison();
 		setModalOpen(false);
 		setState((s) => {

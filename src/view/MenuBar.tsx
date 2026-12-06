@@ -18,7 +18,7 @@
 // menu for the rest of the layout.
 import { createMemo, createSignal, createUniqueId, For, onFlush, onSettled, Show, snapshot } from "solid-js";
 import { clampMenuBarLeftOffset, placeSubmenu, type RectBox } from "../shared/contextMenu";
-import { FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, missing, stepMenu, type BarEntry, type Has } from "../shared/menuBar";
+import { FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, missing, MUTATING_EDITOR_ACTIONS, stepMenu, type BarEntry, type Has } from "../shared/menuBar";
 import { baseName } from "../shared/paths";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { isEditorCommand } from "../shared/editorKeymap";
@@ -95,6 +95,13 @@ function runEditor(id: string, shown: boolean) {
 		void import("./plan/PlanView").then((m) => (m as { focusActivePlanFinder?: () => boolean }).focusActivePlanFinder?.());
 		return;
 	}
+	// Guard all mutating editor actions on read-only files even if invoked directly (I-01).
+	if (MUTATING_EDITOR_ACTIONS.has(id) && inFront() && isPathReadOnly(activePath())) {
+		const path = activePath();
+		const folder = readOnlyFolderForPath(path);
+		notify(`“${folder?.name ?? baseName(path ?? "")}” is marked read-only. Unlock the folder to edit this file.`);
+		return;
+	}
 	// TableView Find & Replace when a CSV/TSV grid is showing.
 	if ((id === "actions.find" || id === "editor.action.startFindReplaceAction") && hasTableFind()) {
 		openTableFind(id === "editor.action.startFindReplaceAction");
@@ -111,12 +118,6 @@ function runEditor(id: string, shown: boolean) {
 			return;
 		}
 		if (id === "undo" || id === "redo") {
-			const path = activePath();
-			if (isPathReadOnly(path)) {
-				const folder = readOnlyFolderForPath(path);
-				notify(`“${folder?.name ?? baseName(path ?? "")}” is marked read-only. Unlock the folder to edit this file.`);
-				return;
-			}
 			return void (id === "undo" ? activeDoc()?.model.undo() : activeDoc()?.model.redo());
 		}
 		return;
@@ -363,7 +364,7 @@ function nextBarItem(entries: readonly BarMenuEntry[], from: number, by: 1 | -1)
 }
 
 /** A menu's entries as they are now, with the keys they have. One that cannot run says why. `box` is the text box the keyboard was in. */
-function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null): BarMenuEntry[] {
+export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null): BarMenuEntry[] {
 	const now = has();
 	const bytes = now.file && documents.get(activePath()!)?.binary ? "The open file is not text" : "";
 	const build = (list: readonly BarEntry[]): BarMenuEntry[] =>
@@ -411,7 +412,7 @@ function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null): BarMenu
 					: now;
 			const behind = graphFind ? "" : bytes || (!effective.text && now.file && !inFront() ? "The file is not in front" : "");
 			const readOnlyEdit =
-				(entry.editor === "undo" || entry.editor === "redo") && now.file && inFront() && isPathReadOnly(activePath())
+				MUTATING_EDITOR_ACTIONS.has(entry.editor) && now.file && inFront() && isPathReadOnly(activePath())
 					? "This folder is read-only. Unlock it to edit this file."
 					: "";
 			return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => runEditor(entry.editor, now.text), why: missing(entry, effective) || behind || readOnlyEdit || noPaste };
@@ -562,6 +563,8 @@ export function MenuBar() {
 	/** The menu that is open, by its place in the bar. */
 	const [open, setOpen] = createSignal<number | null>(null);
 	const [items, setItems] = createSignal<BarMenuEntry[]>([]);
+	/** Live entries for the dynamic `Open Recent` submenu so async refresh updates depth-1 without tearing down depth-0 triggers (D-04). */
+	const [recentSubEntries, setRecentSubEntries] = createSignal<BarMenuEntry[]>([]);
 	/** Open cascading submenu stack: index 0 is a child of root (depth 0), index 1 of depth 1, etc. */
 	const [trail, setTrail] = createSignal<OpenBarSub[]>([]);
 	/** The entry the keyboard is on, by panel depth and index, for the line that says why it cannot run. */
@@ -596,10 +599,15 @@ export function MenuBar() {
 		clearCloseTimer();
 	};
 
-	const names = () => [...bar.querySelectorAll<HTMLElement>(".menubar-name")];
+	const names = () => (bar ? [...bar.querySelectorAll<HTMLElement>(".menubar-name")] : []);
 	const panelEl = (depth: number): HTMLDivElement | undefined =>
-		depth === 0 ? list : (bar.querySelector<HTMLDivElement>(`[data-menubar-depth="${depth}"]`) ?? undefined);
-	const entriesAt = (depth: number): BarMenuEntry[] => (depth === 0 ? items() : (trail()[depth - 1]?.entry.children ?? []));
+		depth === 0 ? list : (bar?.querySelector<HTMLDivElement>(`[data-menubar-depth="${depth}"]`) ?? undefined);
+	const childrenOf = (sub: BarMenuSub): BarMenuEntry[] => (sub.dynamic === "open-recent" ? recentSubEntries() : sub.children);
+	const entriesAt = (depth: number): BarMenuEntry[] => {
+		if (depth === 0) return items();
+		const sub = trail()[depth - 1];
+		return sub ? childrenOf(sub.entry) : [];
+	};
 	const rowsAt = (depth: number): HTMLElement[] => {
 		const el = panelEl(depth);
 		return el ? [...el.querySelectorAll<HTMLElement>(":scope > [data-item]")] : [];
@@ -645,7 +653,7 @@ export function MenuBar() {
 		el.style.maxHeight = `${placed.maxHeight}px`;
 		el.style.zIndex = `${Math.min(64, 61 + subDepth)}`;
 		if (applyFocus && sub.focusFirst) {
-			const first = nextBarItem(sub.entry.children, -1, 1);
+			const first = nextBarItem(childrenOf(sub.entry), -1, 1);
 			if (first >= 0) focusItemAt(subDepth, first);
 		}
 	};
@@ -674,7 +682,7 @@ export function MenuBar() {
 		const existing = trail()[depth];
 		if (existing && existing.parentIdx === parentIdx) {
 			if (focusFirst) {
-				const first = nextBarItem(entry.children, -1, 1);
+				const first = nextBarItem(childrenOf(entry), -1, 1);
 				if (first >= 0) focusItemAt(depth + 1, first);
 			}
 			return;
@@ -727,13 +735,15 @@ export function MenuBar() {
 		clearTimers();
 		const mySeq = ++menuOpenSeq;
 		// What has the keyboard now, when it is not the bar already: a text box there has the Edit menu to itself.
-		const from = bar.contains(document.activeElement) ? before : (document.activeElement as HTMLElement | null);
+		const from = bar?.contains(document.activeElement) ? before : (document.activeElement as HTMLElement | null);
 		const menuDef = MENU_BAR[index]!;
 		const loaded = itemsOf(menuDef.entries, textBox(from));
+		const recentSub = loaded.find((it): it is BarMenuSub => it !== "separator" && it.kind === "submenu" && it.dynamic === "open-recent");
 		const prevFoldersKey = recentFolders().join("\0");
 		moving = true;
 		setTrail([]);
 		setItems(loaded);
+		if (recentSub) setRecentSubEntries(recentSub.children);
 		setFocusedItem({ depth: -1, index: -1 });
 		setOpen(index);
 		setStop(index);
@@ -742,32 +752,30 @@ export function MenuBar() {
 		names()[index]?.focus();
 		moving = false;
 		if (keyboard) onFlush(() => focusItemAt(0, nextBarItem(loaded, -1, 1)));
-		if (menuDef.entries.some((e) => isBarSubmenu(e) && e.dynamic === "open-recent")) {
-			void refreshRecentFolders().then((fresh) => {
-				if (mySeq !== menuOpenSeq || open() !== index) return;
-				if (fresh.join("\0") === prevFoldersKey) return;
-				const refreshedChildren = buildOpenRecentEntries(has());
-				const wasFocusedInRecent = Boolean(
-					(document.activeElement as HTMLElement | null)?.closest('[data-menubar-depth="1"]') &&
-						trail()[0]?.entry.dynamic === "open-recent",
-				);
-				moving = true;
-				setItems((cur) =>
-					cur.map((it) =>
-						it !== "separator" && it.kind === "submenu" && it.dynamic === "open-recent"
-							? { ...it, children: refreshedChildren }
-							: it,
-					),
-				);
-				setTrail((cur) =>
-					cur.map((sub) =>
-						sub.entry.dynamic === "open-recent"
-							? { ...sub, entry: { ...sub.entry, children: refreshedChildren }, focusFirst: wasFocusedInRecent }
-							: sub,
-					),
-				);
-				moving = false;
-			});
+		if (recentSub) {
+			void refreshRecentFolders()
+				.then((fresh) => {
+					if (mySeq !== menuOpenSeq || open() !== index) return;
+					if (fresh.join("\0") === prevFoldersKey) return;
+					const refreshedChildren = buildOpenRecentEntries(has());
+					const wasFocusedInRecent = Boolean(
+						(document.activeElement as HTMLElement | null)?.closest('[data-menubar-depth="1"]') &&
+							trail()[0]?.entry.dynamic === "open-recent",
+					);
+					// Only update the reactive depth-1 submenu signal so depth-0 items & trail[0].triggerEl stay mounted (D-04).
+					moving = true;
+					setRecentSubEntries(refreshedChildren);
+					onFlush(() => {
+						if (mySeq === menuOpenSeq && open() === index) {
+							if (wasFocusedInRecent) focusItemAt(1, nextBarItem(refreshedChildren, -1, 1));
+							const subEl = panelEl(1);
+							const sub = trail()[0];
+							if (subEl && subEl.isConnected && sub?.entry.dynamic === "open-recent") placeSub(subEl, sub, 1, false);
+						}
+						moving = false;
+					});
+				})
+				.catch(() => {});
 		}
 	};
 	/** The keyboard goes back to what had it; to the editor when that is gone. */
@@ -896,13 +904,13 @@ export function MenuBar() {
 		e.stopPropagation();
 	};
 
-	const renderPanelEntries = (panelEntries: BarMenuEntry[], depth: number) => (
+	const MenuPanelEntries = (props: { entries: BarMenuEntry[]; depth: number }) => (
 		<>
-			<For each={panelEntries}>
+			<For each={props.entries}>
 				{(item, at) => {
 					if (item === "separator") return <div class="menu-sep" role="separator" data-item />;
 					if (item.kind === "submenu") {
-						const isSubOpen = () => trail()[depth]?.parentIdx === at();
+						const isSubOpen = () => trail()[props.depth]?.parentIdx === at();
 						return (
 							<button
 								type="button"
@@ -912,15 +920,15 @@ export function MenuBar() {
 								aria-expanded={isSubOpen() ? "true" : "false"}
 								data-item
 								tabindex={-1}
-								onFocus={() => setFocusedItem({ depth, index: at() })}
+								onFocus={() => setFocusedItem({ depth: props.depth, index: at() })}
 								onMouseMove={(e) => {
 									if (!pointed) return;
 									if (document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true });
-									scheduleOpenSub(depth, at(), item, e.currentTarget);
+									scheduleOpenSub(props.depth, at(), item, e.currentTarget);
 								}}
 								onClick={(e) => {
 									e.stopPropagation();
-									openSubAt(depth, at(), item, e.currentTarget, e.detail === 0);
+									openSubAt(props.depth, at(), item, e.currentTarget, e.detail === 0);
 								}}
 							>
 								<span class="menu-label">{item.label}</span>
@@ -939,12 +947,12 @@ export function MenuBar() {
 							aria-disabled={item.why ? "true" : undefined}
 							aria-describedby={item.why ? whyId : undefined}
 							title={item.why || item.title || undefined}
-							onFocus={() => setFocusedItem({ depth, index: at() })}
+							onFocus={() => setFocusedItem({ depth: props.depth, index: at() })}
 							// The pointer and the arrow keys move the same mark: there is one entry at hand, not two.
 							onMouseMove={(e) => {
 								if (!pointed) return;
 								if (document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true });
-								scheduleCloseSub(depth);
+								scheduleCloseSub(props.depth);
 							}}
 							onClick={() => pick(item)}
 						>
@@ -968,19 +976,21 @@ export function MenuBar() {
 	return (
 		<div class="menubar">
 			<Show when={state.workspace}>
-				<button
-					class={["menubar-home", { active: state.centerView === "welcome" }]}
-					aria-label="Projects: switch workspace or view recent folders"
-					aria-pressed={state.centerView === "welcome" ? "true" : "false"}
-					title={state.centerView === "welcome" ? `Return to ${state.workspace!.name}` : "Projects: switch folder or open a recent workspace"}
-					onClick={() =>
-						setState((s) => {
-							s.centerView = s.centerView === "welcome" ? "editors" : "welcome";
-						})
-					}
-				>
-					<Icon name="home" />
-				</button>
+				{(ws) => (
+					<button
+						class={["menubar-home", { active: state.centerView === "welcome" }]}
+						aria-label="Projects: switch workspace or view recent folders"
+						aria-pressed={state.centerView === "welcome" ? "true" : "false"}
+						title={state.centerView === "welcome" ? `Return to ${ws().name}` : "Projects: switch folder or open a recent workspace"}
+						onClick={() =>
+							setState((s) => {
+								s.centerView = s.centerView === "welcome" ? "editors" : "welcome";
+							})
+						}
+					>
+						<Icon name="home" />
+					</button>
+				)}
 			</Show>
 			<div
 				class="menubar-menus"
@@ -1034,7 +1044,7 @@ export function MenuBar() {
 										if (trail().length > 0) closeSubFrom(0, false);
 									}}
 								>
-									{renderPanelEntries(items(), 0)}
+									<MenuPanelEntries entries={items()} depth={0} />
 								</div>
 							</Show>
 						</span>
@@ -1060,7 +1070,7 @@ export function MenuBar() {
 									if (trail().length > subDepth()) closeSubFrom(subDepth(), false);
 								}}
 							>
-								{renderPanelEntries(sub.entry.children, subDepth())}
+								<MenuPanelEntries entries={childrenOf(sub.entry)} depth={subDepth()} />
 							</div>
 						);
 					}}
@@ -1072,60 +1082,62 @@ export function MenuBar() {
 			</div>
 			<span class="spacer" />
 			<Show when={state.workspace}>
-				<div class="title-center">
-					<div class="title-nav" role="group" aria-label="Navigation">
-						<button
-							type="button"
-							class="title-nav-btn"
-							disabled={!canGo(-1)}
-							title={`Go Back${keysFor("go-back") ? ` (${keysFor("go-back")})` : ""}`}
-							aria-label={`Go Back${keysFor("go-back") ? ` (${keysFor("go-back")})` : ""}`}
-							onClick={() => runCommand("go-back")}
-						>
-							<Icon name="arrow-left" />
-						</button>
-						<button
-							type="button"
-							class="title-nav-btn"
-							disabled={!canGo(1)}
-							title={`Go Forward${keysFor("go-forward") ? ` (${keysFor("go-forward")})` : ""}`}
-							aria-label={`Go Forward${keysFor("go-forward") ? ` (${keysFor("go-forward")})` : ""}`}
-							onClick={() => runCommand("go-forward")}
-						>
-							<Icon name="arrow-right" />
-						</button>
-					</div>
-					<div class={["cmd-center", { "has-ticket": Boolean(focusedTicket()) }]} role="group" aria-label="Command Center">
-						<button
-							type="button"
-							class="cmd-center-search"
-							title={`Search files by name…${keysFor("quick-open") ? ` (${keysFor("quick-open")})` : ""}`}
-							aria-label={`Go to file in ${state.workspace!.name}${keysFor("quick-open") ? ` (${keysFor("quick-open")})` : ""}`}
-							onClick={() => runCommand("quick-open")}
-						>
-							<Icon name="search" class="cmd-center-icon" />
-							<span class="cmd-center-name">{state.workspace!.name}</span>
-						</button>
-						<Show when={hasAnyTickets()}>
+				{(ws) => (
+					<div class="title-center">
+						<div class="title-nav" role="group" aria-label="Navigation">
 							<button
 								type="button"
-								class={["title-ticket", { active: Boolean(focusedTicket()) }]}
-								title={
-									focusedTicket()
-										? `Active working ticket: ${focusedTicket()} (coordinates Docs, Agent, Git, Search & Graph). Click to switch or clear.`
-										: "Pin active working ticket (coordinates Docs, Agent, Git, Search & Graph)"
-								}
-								aria-label={focusedTicket() ? `Active working ticket: ${focusedTicket()}. Switch or clear.` : "Pin active working ticket."}
-								onClick={() => void pickActiveTicket()}
+								class="title-nav-btn"
+								disabled={!canGo(-1)}
+								title={`Go Back${keysFor("go-back") ? ` (${keysFor("go-back")})` : ""}`}
+								aria-label={`Go Back${keysFor("go-back") ? ` (${keysFor("go-back")})` : ""}`}
+								onClick={() => runCommand("go-back")}
 							>
-								<Icon name={focusedTicket() ? "pinned" : "pin"} />
-								<Show when={focusedTicket()}>
-									<span class="title-ticket-label">{focusedTicket()}</span>
-								</Show>
+								<Icon name="arrow-left" />
 							</button>
-						</Show>
+							<button
+								type="button"
+								class="title-nav-btn"
+								disabled={!canGo(1)}
+								title={`Go Forward${keysFor("go-forward") ? ` (${keysFor("go-forward")})` : ""}`}
+								aria-label={`Go Forward${keysFor("go-forward") ? ` (${keysFor("go-forward")})` : ""}`}
+								onClick={() => runCommand("go-forward")}
+							>
+								<Icon name="arrow-right" />
+							</button>
+						</div>
+						<div class={["cmd-center", { "has-ticket": Boolean(focusedTicket()) }]} role="group" aria-label="Command Center">
+							<button
+								type="button"
+								class="cmd-center-search"
+								title={`Search files by name…${keysFor("quick-open") ? ` (${keysFor("quick-open")})` : ""}`}
+								aria-label={`Go to file in ${ws().name}${keysFor("quick-open") ? ` (${keysFor("quick-open")})` : ""}`}
+								onClick={() => runCommand("quick-open")}
+							>
+								<Icon name="search" class="cmd-center-icon" />
+								<span class="cmd-center-name">{ws().name}</span>
+							</button>
+							<Show when={hasAnyTickets()}>
+								<button
+									type="button"
+									class={["title-ticket", { active: Boolean(focusedTicket()) }]}
+									title={
+										focusedTicket()
+											? `Active working ticket: ${focusedTicket()} (coordinates Docs, Agent, Git, Search & Graph). Click to switch or clear.`
+											: "Pin active working ticket (coordinates Docs, Agent, Git, Search & Graph)"
+									}
+									aria-label={focusedTicket() ? `Active working ticket: ${focusedTicket()}. Switch or clear.` : "Pin active working ticket."}
+									onClick={() => void pickActiveTicket()}
+								>
+									<Icon name={focusedTicket() ? "pinned" : "pin"} />
+									<Show when={focusedTicket()}>
+										<span class="title-ticket-label">{focusedTicket()}</span>
+									</Show>
+								</button>
+							</Show>
+						</div>
 					</div>
-				</div>
+				)}
 			</Show>
 			<span class="spacer" />
 			<LayoutControls />

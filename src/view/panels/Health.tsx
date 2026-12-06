@@ -19,8 +19,8 @@ import { docAuditData, refreshDocAudit } from "../docAudit";
 import { monaco } from "../editor/monaco";
 import { diagnostics } from "../lsp/session";
 import { size } from "../StatusBar";
-import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, isInsideWorkspace, isPrimaryReadOnly, notify, openFile, relativeInWorkspace, save, setState, state } from "../state";
-import { baseName, dirName, isInside } from "../../shared/paths";
+import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, openFile, relativeInWorkspace, save, setState, state } from "../state";
+import { baseName, dirName, isInside, joinPath } from "../../shared/paths";
 import { symbols } from "./Objects";
 import { SeverityMark, SEVERITY } from "./Problems";
 import { focusRowsBelow, IconButton, Row, Rows, type Point } from "./Rows";
@@ -32,7 +32,7 @@ import { openStyleProfile } from "../StyleProfile";
 import { docs, setUpProject } from "../project";
 import { checksSummary, docChecks, mendKeepsName, type DocCheck, type LinkMend, type WikiLinkMend } from "../../shared/docChecks";
 import { folderParts } from "../../shared/docSections";
-import { CATALOG_AREAS, isCatalog, projectDocLabel, registryTitle, toneOf } from "../../shared/projectDocs";
+import { CATALOG_AREAS, DOC_FOLDERS, isCatalog, projectDocLabel, registryTitle, toneOf } from "../../shared/projectDocs";
 import { addDatabaseRegistryRow, generateSchemaDocFromSql, mendLinks, newSchema, newTicket, recordDocApproval, updateCatalogs } from "../projectDocs";
 import {
 	canActivateProjectFile,
@@ -237,6 +237,23 @@ export function createHealthScopeState() {
 	};
 }
 
+/** True when a Health write target cannot be mutated (Primary RO or nested RO folder; C2-D9). */
+export function isHealthPathReadOnly(targetPath?: string): boolean {
+	return isPrimaryReadOnly() || Boolean(targetPath && isPathReadOnly(targetPath));
+}
+
+/** True when a DocCheck auto-fix cannot run because its target folder/file is read-only (C2-N2). */
+export function isCheckFixReadOnly(check: DocCheck, docsDir: string): boolean {
+	if (!check.fix) return true;
+	if (check.fix.kind === "ticket") {
+		const ticketsDir = docsDir ? joinPath(docsDir, DOC_FOLDERS.tickets) : "";
+		return isHealthPathReadOnly(ticketsDir);
+	}
+	if (check.fix.kind === "catalogs") return isHealthPathReadOnly(check.path || docsDir);
+	if (check.fix.kind === "links" || check.fix.kind === "mend-wikilinks") return isHealthPathReadOnly(check.path);
+	return isHealthPathReadOnly(check.fix.path);
+}
+
 export function Health() {
 	const limits = () => state.settings.limits;
 	const {
@@ -407,16 +424,33 @@ export function Health() {
 	const filteredTruncated = createMemo(() =>
 		truncatedFolders().filter((t) => matchesQuery(t.folder, String(t.limit))),
 	);
+	const docsDirPath = () => {
+		const r = state.workspace?.root;
+		return r ? joinPath(r, ...folderParts(state.project?.docs ?? "docs")) : "";
+	};
+	const schemaDirPath = () => {
+		const r = state.workspace?.root;
+		return r ? joinPath(r, ...folderParts(state.project?.schema ?? "schema")) : "";
+	};
+	const registriesDirPath = () => {
+		const d = docsDirPath();
+		return d ? joinPath(d, DOC_FOLDERS.registries) : "";
+	};
+	const checkFixReadOnly = (check: DocCheck): boolean => isCheckFixReadOnly(check, docsDirPath());
+	const docIssueFixReadOnly = (issue: WorkspaceDocIssue): boolean => !issue.fix || isHealthPathReadOnly(issue.fix.path);
+
 	const mendableChecks = createMemo(() =>
 		filteredChecks().filter(
 			(c): c is DocCheck & { fix: { kind: "links"; mends: LinkMend[] } | { kind: "mend-wikilinks"; mends: WikiLinkMend[] } } =>
-				(c.fix?.kind === "links" || c.fix?.kind === "mend-wikilinks") && c.fix.mends.length > 0,
+				(c.fix?.kind === "links" || c.fix?.kind === "mend-wikilinks") && c.fix.mends.length > 0 && !isHealthPathReadOnly(c.path),
 		),
 	);
 	/** What "Mend all broken links" would make: only the links whose files moved, never a guess at another note's name. */
 	const bulkMends = createMemo(() => movedLinkMends(mendableChecks()));
 	const mendableDocCount = createMemo(() => bulkMends().byPath.size);
-	const reanchorableCitations = createMemo(() => filteredCitations().filter((c) => Boolean(c.reanchor)));
+	const reanchorableCitations = createMemo(() =>
+		filteredCitations().filter((c) => Boolean(c.reanchor) && !isHealthPathReadOnly(c.docPath)),
+	);
 
 	// The working documents, or a catalog the app keeps: a project with scripts and a code catalog has that to check.
 	const hasWork = () => docs().some((d) => d.exists && (d.group === "tickets" || d.group === "specs" || d.group === "knowledge" || d.group === "registries" || Boolean(d.catalog)));
@@ -598,6 +632,7 @@ export function Health() {
 
 	/** Applies an edit to an open or closed document: clean open buffers save to disk; dirty buffers stay unsaved (ADR 0009). */
 	const writeDocEdit = async (path: string, next: string) => {
+		if (isHealthPathReadOnly(path)) throw new Error("Cannot modify a document inside a read-only workspace folder.");
 		const key = canonical(path);
 		const open = documents.get(key);
 		if (open?.binary) throw new Error(`${baseName(path)} is a binary file and cannot be edited as text.`);
@@ -614,6 +649,7 @@ export function Health() {
 	};
 
 	const tickOpenTask = async (task: OpenTaskItem) => {
+		if (isHealthPathReadOnly(task.path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
 		const cur = await readDocText(task.path);
 		if (cur === null) return notify("Could not read the document.", "error");
 		const offset = findOpenTaskOffset(cur, task);
@@ -631,6 +667,7 @@ export function Health() {
 
 	const reanchorIssue = async (issue: AuditCitationIssue) => {
 		if (!issue.reanchor) return;
+		if (isHealthPathReadOnly(issue.docPath)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
 		const cur = await readDocText(issue.docPath);
 		if (cur === null) return notify("Could not read the document.", "error");
 		const next = reanchorCitation(cur, issue.citation, issue.reanchor.from, issue.reanchor.to);
@@ -647,6 +684,7 @@ export function Health() {
 
 	const refreshExcerptIssue = async (issue: AuditCitationIssue) => {
 		if (issue.kind !== "drifted") return;
+		if (isHealthPathReadOnly(issue.docPath)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
 		const startRoot = state.workspace?.root;
 		const [docText, targetText] = await Promise.all([readDocText(issue.docPath), readDocText(issue.targetPath)]);
 		if (docText === null || targetText === null) return notify("Could not read the document or cited file.", "error");
@@ -679,7 +717,7 @@ export function Health() {
 	};
 
 	const reanchorAll = async (subset?: readonly AuditCitationIssue[]) => {
-		const list = (subset ?? reanchorableCitations()).filter((c) => Boolean(c.reanchor));
+		const list = (subset ?? reanchorableCitations()).filter((c) => Boolean(c.reanchor) && !isHealthPathReadOnly(c.docPath));
 		if (!list.length) return;
 		const startRoot = state.workspace?.root;
 		const byDoc = new Map<string, AuditCitationIssue[]>();
@@ -733,6 +771,7 @@ export function Health() {
 	};
 
 	const trashOrphanAttachment = async (path: string) => {
+		if (isHealthPathReadOnly(path)) return notify("Cannot move a file inside a read-only workspace folder to trash.", "error");
 		const root = state.workspace?.root ?? "";
 		const rel = root ? relativeInWorkspace(path).split("\\").join("/") : baseName(path);
 		const TRASH = "Move to trash";
@@ -750,7 +789,7 @@ export function Health() {
 	};
 
 	const trashAllOrphans = async () => {
-		const list = filteredOrphans();
+		const list = filteredOrphans().filter((p) => !isHealthPathReadOnly(p));
 		if (!list.length) return;
 		const startRoot = state.workspace?.root;
 		const TRASH_ALL = `Trash ${list.length} unused`;
@@ -782,6 +821,7 @@ export function Health() {
 	};
 
 	const mendWikiLinks = async (path: string, all: WikiLinkMend[]) => {
+		if (isHealthPathReadOnly(path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
 		// A mend that gives a link another note's name is a guess: `[[Release 2.1 notes]]` may be a note not written
 		// yet, and not a slip for `Release-2.0-notes`. It is shown, old name and new, and made only on the person's word.
 		const { moved, guessed } = splitWikiMends(all);
@@ -809,6 +849,7 @@ export function Health() {
 	};
 
 	const fixReciprocalAdr = async (fixSpec: { path: string; field: "supersedes" | "superseded-by"; value: string }) => {
+		if (isHealthPathReadOnly(fixSpec.path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
 		const before = await readDocText(fixSpec.path);
 		if (before === null) return notify("Could not read the decision document.", "error");
 		const fm = frontMatter(before);
@@ -884,6 +925,7 @@ export function Health() {
 	};
 
 	const syncSchemaFromSql = async (sqlPath: string, schemaPath?: string) => {
+		if (isHealthPathReadOnly(schemaPath ?? schemaDirPath())) return notify("Cannot modify a schema document inside a read-only workspace folder.", "error");
 		try {
 			await generateSchemaDocFromSql(sqlPath, schemaPath);
 			refreshDocAudit();
@@ -893,6 +935,7 @@ export function Health() {
 	};
 
 	const createSchemaForUndocRef = async (ref: UndocumentedSchemaRef) => {
+		if (isHealthPathReadOnly(schemaDirPath())) return notify("Cannot create a schema document inside a read-only workspace folder.", "error");
 		try {
 			await newSchema("database", undefined, ref.object);
 			refreshDocAudit();
@@ -902,6 +945,7 @@ export function Health() {
 	};
 
 	const addUndocRefToDatabaseCsv = async (ref: UndocumentedSchemaRef) => {
+		if (isHealthPathReadOnly(registriesDirPath())) return notify("Cannot update registries inside a read-only workspace folder.", "error");
 		try {
 			await addDatabaseRegistryRow(ref.object, ref.path, ref.line);
 			refreshDocAudit();
@@ -946,7 +990,7 @@ export function Health() {
 		const OPEN_DOC = "Open schema document";
 		const OPEN_SQL = `Open ${baseName(item.sqlPath)}`;
 		const SYNC = "Sync from SQL…";
-		const items: RowMenuEntry[] = isPrimaryReadOnly() ? [OPEN_DOC, OPEN_SQL] : [OPEN_DOC, OPEN_SQL, "separator", SYNC];
+		const items: RowMenuEntry[] = isHealthPathReadOnly(item.schemaPath) ? [OPEN_DOC, OPEN_SQL] : [OPEN_DOC, OPEN_SQL, "separator", SYNC];
 		const picked = await chooseFromMenu(item.table, items, at);
 		if (picked === OPEN_DOC) await openFile(item.schemaPath);
 		else if (picked === OPEN_SQL) await openFile(item.sqlPath);
@@ -959,9 +1003,13 @@ export function Health() {
 		const ADD_CSV = "Add to database.csv";
 		const SHOW = "Show in the Explorer";
 		const inWs = isInsideWorkspace(ref.path);
+		const writes: RowMenuEntry[] = [
+			...(!isHealthPathReadOnly(schemaDirPath()) ? [CREATE_DOC] : []),
+			...(!isHealthPathReadOnly(registriesDirPath()) ? [ADD_CSV] : []),
+		];
 		const items: RowMenuEntry[] = [
 			OPEN,
-			...(!isPrimaryReadOnly() ? (["separator", CREATE_DOC, ADD_CSV] as RowMenuEntry[]) : []),
+			...(writes.length ? (["separator", ...writes] as RowMenuEntry[]) : []),
 			...(inWs ? (["separator", SHOW] as RowMenuEntry[]) : []),
 		];
 		const picked = await chooseFromMenu(ref.object, items, at);
@@ -1037,7 +1085,7 @@ export function Health() {
 		const inWs = isInsideWorkspace(issue.path);
 		const items: RowMenuEntry[] = [
 			OPEN,
-			...(FIX && !isPrimaryReadOnly() ? (["separator", FIX] as RowMenuEntry[]) : []),
+			...(FIX && !docIssueFixReadOnly(issue) ? (["separator", FIX] as RowMenuEntry[]) : []),
 			...(inWs ? (["separator", SHOW] as RowMenuEntry[]) : []),
 		];
 		const picked = await chooseFromMenu(baseName(issue.path), items, at);
@@ -1048,7 +1096,7 @@ export function Health() {
 	const openTaskMenu = async (task: OpenTaskItem, at: Point) => {
 		const OPEN = "Open at line";
 		const TICK = "Mark task done";
-		const items: RowMenuEntry[] = isPrimaryReadOnly() ? [OPEN] : [OPEN, "separator", TICK];
+		const items: RowMenuEntry[] = isHealthPathReadOnly(task.path) ? [OPEN] : [OPEN, "separator", TICK];
 		const picked = await chooseFromMenu(task.ticket ? `${task.ticket} task` : baseName(task.path), items, at);
 		if (picked === OPEN) await openFile(task.path, { reveal: { line: task.line } });
 		else if (picked === TICK) await tickOpenTask(task);
@@ -1058,7 +1106,7 @@ export function Health() {
 		const OPEN_TARGET = `Open ${baseName(issue.targetPath)} at L${issue.citation.from}`;
 		const REANCHOR = issue.reanchor ? `Re-anchor to L${issue.reanchor.from}-L${issue.reanchor.to}` : "";
 		const REFRESH = issue.kind === "drifted" ? "Refresh excerpt from live file…" : "";
-		const fixes = isPrimaryReadOnly() ? [] : [...(REANCHOR ? [REANCHOR] : []), ...(REFRESH ? [REFRESH] : [])];
+		const fixes = isHealthPathReadOnly(issue.docPath) ? [] : [...(REANCHOR ? [REANCHOR] : []), ...(REFRESH ? [REFRESH] : [])];
 		const items: RowMenuEntry[] = [OPEN_DOC, OPEN_TARGET, ...(fixes.length ? (["separator", ...fixes] as RowMenuEntry[]) : [])];
 		const picked = await chooseFromMenu("Code citation", items, at);
 		if (picked === OPEN_DOC) await openFile(issue.docPath, { reveal: { line: issue.docLine } });
@@ -1074,7 +1122,7 @@ export function Health() {
 		const items: RowMenuEntry[] = [
 			PREVIEW,
 			...(inWs ? [SHOW] : []),
-			...(!isPrimaryReadOnly() ? (["separator", { label: TRASH, value: TRASH, danger: true }] as RowMenuEntry[]) : []),
+			...(!isHealthPathReadOnly(imgPath) ? (["separator", { label: TRASH, value: TRASH, danger: true }] as RowMenuEntry[]) : []),
 		];
 		const picked = await chooseFromMenu(baseName(imgPath), items, at);
 		if (picked === PREVIEW) await openFile(imgPath);
@@ -1146,7 +1194,7 @@ export function Health() {
 								: check.fix?.kind === "record-approval"
 									? "Record approval…"
 									: "";
-		const picked = await chooseFromMenu("What to do about it", [open, ...(put && !isPrimaryReadOnly() ? (["separator", put] as RowMenuEntry[]) : [])], at);
+		const picked = await chooseFromMenu("What to do about it", [open, ...(put && !checkFixReadOnly(check) ? (["separator", put] as RowMenuEntry[]) : [])], at);
 		if (picked === open) await openCheck(check);
 		else if (picked && picked === put) fix(check);
 	};
@@ -1159,7 +1207,7 @@ export function Health() {
 			const rowKey = row?.dataset.row;
 			if (!rowKey) return;
 			const task = taskSource().find((t) => `${t.path}:${t.line}:${t.offset}` === rowKey);
-			if (!task) return;
+			if (!task || isHealthPathReadOnly(task.path)) return;
 			e.preventDefault();
 			e.stopPropagation();
 			void tickOpenTask(task);
@@ -1227,7 +1275,7 @@ export function Health() {
 							<Icon name={check.level === "warn" ? "warning" : "circle-small-filled"} />
 						</span>
 						<span class="label">{check.text}</span>
-						<Show when={check.fix && !isPrimaryReadOnly()}>
+						<Show when={check.fix && !checkFixReadOnly(check)}>
 							{/* For the pointer. From the keyboard the row's menu has it: a control inside a row is not a stop of its own (ADR 0010). */}
 							<span class="health-row-acts">
 								<button type="button" class="link" tabindex={-1} title={fixTitle(check)} onClick={(e) => (e.stopPropagation(), fix(check))}>
@@ -1268,7 +1316,7 @@ export function Health() {
 									<span class="meta">L{issue.line}</span>
 								</Show>
 							</span>
-							<Show when={issue.fix && !isPrimaryReadOnly()}>
+							<Show when={issue.fix && !docIssueFixReadOnly(issue)}>
 								<span class="health-row-acts">
 									<button
 										type="button"
@@ -1309,7 +1357,7 @@ export function Health() {
 						<span class="label">
 							<strong>{item.table}</strong> <span class="meta">{driftCountsLabel(item)}</span>
 						</span>
-						<Show when={!isPrimaryReadOnly()}>
+						<Show when={!isHealthPathReadOnly(item.schemaPath)}>
 							<span class="health-row-acts">
 								<button
 									type="button"
@@ -1348,26 +1396,30 @@ export function Health() {
 								<strong>{ref.object}</strong>{" "}
 								<span class="meta">{showFileMeta ? `${baseName(ref.path)}:${ref.line}` : `L${ref.line}`}</span>
 							</span>
-							<Show when={!isPrimaryReadOnly()}>
+							<Show when={!isHealthPathReadOnly(schemaDirPath()) || !isHealthPathReadOnly(registriesDirPath())}>
 								<span class="health-row-acts">
-									<button
-										type="button"
-										class="link"
-										tabindex={-1}
-										title={`Create a database schema doc for ${ref.object}`}
-										onClick={(e) => (e.stopPropagation(), void createSchemaForUndocRef(ref))}
-									>
-										Schema doc
-									</button>
-									<button
-										type="button"
-										class="link"
-										tabindex={-1}
-										title={`Add ${ref.object} to registries/database.csv citing ${relativeInWorkspace(ref.path)}`}
-										onClick={(e) => (e.stopPropagation(), void addUndocRefToDatabaseCsv(ref))}
-									>
-										+ CSV
-									</button>
+									<Show when={!isHealthPathReadOnly(schemaDirPath())}>
+										<button
+											type="button"
+											class="link"
+											tabindex={-1}
+											title={`Create a database schema doc for ${ref.object}`}
+											onClick={(e) => (e.stopPropagation(), void createSchemaForUndocRef(ref))}
+										>
+											Schema doc
+										</button>
+									</Show>
+									<Show when={!isHealthPathReadOnly(registriesDirPath())}>
+										<button
+											type="button"
+											class="link"
+											tabindex={-1}
+											title={`Add ${ref.object} to registries/database.csv citing ${relativeInWorkspace(ref.path)}`}
+											onClick={(e) => (e.stopPropagation(), void addUndocRefToDatabaseCsv(ref))}
+										>
+											+ CSV
+										</button>
+									</Show>
 								</span>
 							</Show>
 						</Row>
@@ -1396,7 +1448,7 @@ export function Health() {
 							<Icon name={issue.level === "warn" ? "warning" : "circle-small-filled"} />
 						</span>
 						<span class="label">{issue.text}</span>
-						<Show when={!isPrimaryReadOnly() && (issue.reanchor || issue.kind === "drifted")}>
+						<Show when={!isHealthPathReadOnly(issue.docPath) && (issue.reanchor || issue.kind === "drifted")}>
 							<span class="health-row-acts">
 								<Show when={issue.reanchor}>
 									<button
@@ -1446,10 +1498,10 @@ export function Health() {
 								type="button"
 								class="task-tick-btn"
 								tabindex={-1}
-								disabled={isPrimaryReadOnly()}
-								title={isPrimaryReadOnly() ? "Primary folder is read-only" : "Mark task done (Space)"}
+								disabled={isHealthPathReadOnly(task.path)}
+								title={isHealthPathReadOnly(task.path) ? "Document folder is read-only" : "Mark task done (Space)"}
 								aria-label={`Mark done: ${task.text}`}
-								onClick={(e) => (e.stopPropagation(), !isPrimaryReadOnly() && void tickOpenTask(task))}
+								onClick={(e) => (e.stopPropagation(), !isHealthPathReadOnly(task.path) && void tickOpenTask(task))}
 							>
 								<Icon name="circle-outline" />
 							</button>
@@ -1787,7 +1839,7 @@ export function Health() {
 												<h3 title="Markdown #L citations pointing at this script that drifted or went out of range">
 													Citations to this script <span class="meta">{activeFileView().citations.length}</span>
 												</h3>
-												<Show when={!isPrimaryReadOnly() && activeFileView().citations.some((c) => Boolean(c.reanchor))}>
+												<Show when={activeFileView().citations.some((c) => Boolean(c.reanchor) && !isHealthPathReadOnly(c.docPath))}>
 													<button type="button" class="link health-sec-action" onClick={() => void reanchorAll(activeFileView().citations)}>
 														Re-anchor all
 													</button>
@@ -1828,7 +1880,7 @@ export function Health() {
 												<h3>
 													Code citations <span class="meta">{activeFileView().citations.length}</span>
 												</h3>
-												<Show when={!isPrimaryReadOnly() && activeFileView().citations.some((c) => Boolean(c.reanchor))}>
+												<Show when={activeFileView().citations.some((c) => Boolean(c.reanchor) && !isHealthPathReadOnly(c.docPath))}>
 													<button type="button" class="link health-sec-action" onClick={() => void reanchorAll(activeFileView().citations)}>
 														Re-anchor all
 													</button>
@@ -2286,11 +2338,11 @@ export function Health() {
 							open={secOpen("orphans")}
 							onToggle={() => toggleSec("orphans")}
 							action={
-								<Show when={!isPrimaryReadOnly()}>
+								<Show when={filteredOrphans().some((p) => !isHealthPathReadOnly(p))}>
 									<button
 										type="button"
 										class="link health-sec-action"
-										title={`Move all ${filteredOrphans().length} unused attachments to the trash`}
+										title={`Move all ${filteredOrphans().filter((p) => !isHealthPathReadOnly(p)).length} writable unused attachments to the trash`}
 										onClick={() => void trashAllOrphans()}
 									>
 										Trash all…
@@ -2305,11 +2357,11 @@ export function Health() {
 											class="check-row health-row clickable"
 											key={imgPath}
 											label={baseName(imgPath)}
-											title={`Unused attachment ${relativeInWorkspace(imgPath)}. Click to preview${isPrimaryReadOnly() ? "." : "; Delete moves to trash."}`}
+											title={`Unused attachment ${relativeInWorkspace(imgPath)}. Click to preview${isHealthPathReadOnly(imgPath) ? "." : "; Delete moves to trash."}`}
 											onActivate={() => void openFile(imgPath)}
 											onMenu={(at) => void orphanMenu(imgPath, at)}
 											onKey={(e) => {
-												if (isPrimaryReadOnly() || e.key !== "Delete") return false;
+												if (isHealthPathReadOnly(imgPath) || e.key !== "Delete") return false;
 												void trashOrphanAttachment(imgPath);
 												return true;
 											}}
@@ -2318,7 +2370,7 @@ export function Health() {
 												<Icon name="file-media" />
 											</span>
 											<span class="label">{baseName(imgPath)}</span>
-											<Show when={!isPrimaryReadOnly()}>
+											<Show when={!isHealthPathReadOnly(imgPath)}>
 												<span class="health-row-acts">
 													<button
 														type="button"

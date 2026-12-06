@@ -1,13 +1,20 @@
 // History & House-Style Limits settings section (ADR 0052 & ADR 0053):
 // surfaces SQLite local history storage metrics + clear action and house-style script thresholds.
-import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
-import { DEFAULT_SETTINGS, type HistoryStats, type Settings, type SettingsScope } from "../../shared/protocol";
+import { createEffect, createMemo, createSignal, onCleanup, Show, snapshot, untrack } from "solid-js";
+import { DEFAULT_SETTINGS, type HistoryStats, type Settings, type SettingsScope, type Workspace } from "../../shared/protocol";
 import { isSettingDefinedInScope, settingScopeNote, type SettingsLayers } from "../../shared/settingsSchema";
 import { backend } from "../backend";
 import { choose } from "../dialogs";
 import { Icon } from "../Icon";
 import { formatWorkspaceStorageSummary } from "../panels/historyTimeline";
-import { historyChanged, isPrimaryReadOnly, notify, state } from "../state";
+import { historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, state, workspaceFolders, workspaceKey } from "../state";
+
+/** True when every open workspace folder is read-only (blocking workspace-wide Clear Unpinned; C2-D6). */
+export function areAllWorkspaceFoldersReadOnly(ws: Workspace | null = snapshot(state).workspace): boolean {
+	if (!ws) return false;
+	const folders = workspaceFolders(ws);
+	return folders.length > 0 ? folders.every((f) => isPathReadOnly(f.path, ws)) : isPrimaryReadOnly(ws);
+}
 
 /** Parses a house-style limit input: empty or non-finite returns `null` (revert), while explicit `0` disables the limit. */
 export function parseLimitInput(raw: string): number | null {
@@ -95,57 +102,85 @@ export function StorageLimitsSection(props: {
 		disposed = true;
 	});
 
-	const loadStats = () => {
+	const currentFolderSig = (ws: Workspace | null = snapshot(state).workspace) =>
+		workspaceFolders(ws)
+			.map((f) => `${f.path}:${Boolean(f.readOnly)}`)
+			.join("|");
+
+	const loadStats = (expectedRoot = currentFolderSig()) => {
 		const seq = ++statsSeq;
-		const expectedRoot = state.workspace?.root ?? "";
 		if (!expectedRoot) {
 			setStats(null);
 			return;
 		}
 		void backend.historyStats().then(
 			(s) => {
-				if (disposed || seq !== statsSeq || (state.workspace?.root ?? "") !== expectedRoot) return;
+				if (disposed || seq !== statsSeq || currentFolderSig() !== expectedRoot) return;
 				setStats(s);
 			},
 			() => {
-				if (disposed || seq !== statsSeq || (state.workspace?.root ?? "") !== expectedRoot) return;
+				if (disposed || seq !== statsSeq || currentFolderSig() !== expectedRoot) return;
 				setStats(null);
 			},
 		);
 	};
 
+	const folderSig = createMemo(() =>
+		workspaceFolders()
+			.map((f) => `${f.path}:${Boolean(f.readOnly)}`)
+			.join("|"),
+	);
 	createEffect(
-		() => state.workspace?.root ?? "",
-		() => loadStats(),
+		() => folderSig(),
+		(sig) => loadStats(sig),
 	);
 	onCleanup(historyChanged.listen(() => loadStats()));
 
 	const limits = () => props.limits ?? DEFAULT_SETTINGS.limits;
 	const modified = () => isSettingDefinedInScope("limits", props.layers, props.scope);
 	const note = () => settingScopeNote("limits", props.layers, props.scope, Boolean(state.workspace));
-	const primaryReadOnly = () => isPrimaryReadOnly();
+	const allReadOnly = () => {
+		const folders = workspaceFolders();
+		return folders.length > 0 ? folders.every((f) => isPathReadOnly(f.path)) : isPrimaryReadOnly();
+	};
+	const someReadOnly = () => workspaceFolders().some((f) => isPathReadOnly(f.path));
 
 	const saveLimitField = (field: keyof Settings["limits"], next: number) =>
 		props.onSave("limits", { ...limits(), [field]: next });
 
 	const clearUnpinned = async () => {
-		if (primaryReadOnly()) {
-			notify("Primary workspace folder is read-only — unlock it to clear local history snapshots.", "error");
+		const startWs = snapshot(state).workspace;
+		const startWsKey = workspaceKey(startWs);
+		if (areAllWorkspaceFoldersReadOnly(startWs)) {
+			notify("All open workspace folders are read-only — unlock a folder to clear local history snapshots.", "error");
 			return;
 		}
+		const hasRo = workspaceFolders(startWs).some((f) => isPathReadOnly(f.path, startWs));
 		const picked = await choose(
-			"Clear all unpinned local history snapshots for this workspace? Pinned checkpoints will be preserved.",
+			hasRo
+				? "Clear unpinned local history snapshots in writable workspace folders? Pinned checkpoints and read-only folders will be preserved."
+				: "Clear all unpinned local history snapshots for this workspace? Pinned checkpoints will be preserved.",
 			["Clear unpinned"],
 		);
-		if (picked !== "Clear unpinned") return;
+		if (picked !== "Clear unpinned" || disposed) return;
+		const liveWs = snapshot(state).workspace;
+		if (workspaceKey(liveWs) !== startWsKey) {
+			notify("Workspace changed — local history clear cancelled.");
+			return;
+		}
+		if (areAllWorkspaceFoldersReadOnly(liveWs)) {
+			notify("All open workspace folders are read-only — unlock a folder to clear local history snapshots.", "error");
+			return;
+		}
 		setClearing(true);
 		try {
 			const removed = await backend.historyClear(undefined, true);
+			if (disposed || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			historyChanged.fire("");
 			loadStats();
 			notify(removed ? `Removed ${removed} unpinned local snapshots.` : "No unpinned snapshots to clear.");
 		} catch (e: any) {
-			notify(`Could not clear local history: ${String(e?.message ?? e)}`, "error");
+			if (!disposed) notify(`Could not clear local history: ${String(e?.message ?? e)}`, "error");
 		} finally {
 			if (!disposed) setClearing(false);
 		}
@@ -168,8 +203,14 @@ export function StorageLimitsSection(props: {
 				<Show when={state.workspace}>
 					<button
 						type="button"
-						disabled={clearing() || primaryReadOnly() || !(stats()?.workspaceSnapshots)}
-						title={primaryReadOnly() ? "Primary workspace folder is read-only — unlock it to clear local history snapshots." : undefined}
+						disabled={clearing() || allReadOnly() || !(stats()?.workspaceSnapshots)}
+						title={
+							allReadOnly()
+								? "All open workspace folders are read-only — unlock a folder to clear local history snapshots."
+								: someReadOnly()
+									? "Clears unpinned snapshots in writable folders; read-only folders and pinned checkpoints are skipped."
+									: undefined
+						}
 						onClick={() => void clearUnpinned()}
 					>
 						{clearing() ? "Clearing…" : "Clear Unpinned…"}

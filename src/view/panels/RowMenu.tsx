@@ -25,7 +25,7 @@ import {
 } from "../../shared/contextMenu";
 import { Icon } from "../Icon";
 import { isModifierKey } from "../keys";
-import { state } from "../state";
+import { canonical, onWorkspaceFullReset, state, workspaceFolders, workspaceKey } from "../state";
 import { isMoveKey, moveIndex, typeAhead } from "./rowMoves";
 import type { Point } from "./Rows";
 
@@ -213,15 +213,30 @@ const hasCheckedEntry = (entries: readonly ResolvedMenuEntry[]) =>
 	entries.some((e) => e !== "separator" && e.kind === "item" && e.checked !== undefined);
 
 export function RowMenu() {
-	onCleanup(() => finish(null));
-	let lastWsRoot: string | undefined;
-	let seenWsRoot = false;
+	const stopWsReset = onWorkspaceFullReset(() => {
+		if (currentOpen) finish(null, false);
+	});
+	onCleanup(() => {
+		stopWsReset();
+		finish(null);
+	});
+	let lastWsSig: string | undefined;
+	let seenWsSig = false;
 	createEffect(
-		() => state.workspace?.root,
-		(wsRoot) => {
-			if (seenWsRoot && wsRoot !== lastWsRoot && currentOpen) finish(null, false);
-			lastWsRoot = wsRoot;
-			seenWsRoot = true;
+		() => {
+			const ws = state.workspace;
+			if (!ws) return "";
+			const key = workspaceKey(ws) || ws.root;
+			const folders = workspaceFolders(ws)
+				.map((f) => canonical(f.path))
+				.sort()
+				.join("\0");
+			return `${key}\0${folders}`;
+		},
+		(wsSig) => {
+			if (seenWsSig && wsSig !== lastWsSig && currentOpen) finish(null, false);
+			lastWsSig = wsSig;
+			seenWsSig = true;
 		},
 	);
 	return (

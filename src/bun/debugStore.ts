@@ -4,7 +4,7 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import type { DebugBreakpoint, DebugParamInput, DebugPersistedState } from "../shared/debugProtocol";
 import { sameWorkspaceId } from "../shared/workspaceFile";
 import { historyKey } from "./history";
@@ -101,13 +101,19 @@ function sanitizeWatches(raw: unknown): string[] {
 
 const VALID_PARAM_TYPES = new Set(["string", "number", "boolean", "date", "null", "json"]);
 
-function sanitizeRecentParams(raw: unknown): Record<string, DebugParamInput[]> {
+function sanitizeRecentParams(raw: unknown, roots?: string | readonly string[]): Record<string, DebugParamInput[]> {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+	const rootList = normalizeRoots(roots);
 	const entries: [string, DebugParamInput[]][] = [];
 	for (const [target, list] of Object.entries(raw as Record<string, unknown>)) {
 		const safeTarget = capString(target, 1024);
 		if (!safeTarget || safeTarget === "__proto__" || safeTarget === "constructor" || safeTarget === "prototype") continue;
 		if (!Array.isArray(list)) continue;
+		if (rootList.length) {
+			const sep = safeTarget.indexOf("::");
+			const rawPath = sep >= 0 ? safeTarget.slice(0, sep) : safeTarget;
+			if (isAbsolute(rawPath) && !isInsideAnyDebugRoot(rootList, resolve(rawPath))) continue;
+		}
 		const params: DebugParamInput[] = [];
 		for (const item of list) {
 			if (!item || typeof item !== "object") continue;
@@ -159,9 +165,25 @@ export function sanitizePersistedDebugState(raw: unknown, roots?: string | reado
 	return {
 		breakpoints: sanitizeBreakpoints(obj.breakpoints, roots),
 		watches: sanitizeWatches(obj.watches),
-		recentParams: sanitizeRecentParams(obj.recentParams),
+		recentParams: sanitizeRecentParams(obj.recentParams, roots),
 		selectedFixtures: sanitizeFixtures(obj.selectedFixtures, roots),
 	};
+}
+
+function matchRelativeTail(candidate: string, base: string): string | null {
+	const candNorm = fileKey(candidate).replace(/\\/g, "/").replace(/\/+$/, "");
+	const baseNorm = fileKey(base).replace(/\\/g, "/").replace(/\/+$/, "");
+	if (candNorm === baseNorm) return "";
+	if (!candNorm.startsWith(`${baseNorm}/`)) return null;
+	const directRel = relative(resolve(base), resolve(candidate));
+	if (directRel && !directRel.startsWith("..") && !isAbsolute(directRel)) return directRel;
+	return candNorm.slice(baseNorm.length + 1);
+}
+
+function remapTargetPath(candidate: string, fromPath: string, toPath: string): string | null {
+	const tail = matchRelativeTail(candidate, fromPath);
+	if (tail === null) return null;
+	return tail === "" ? resolve(toPath) : join(resolve(toPath), tail);
 }
 
 function isCorruptSqliteError(err: unknown): boolean {
@@ -230,7 +252,7 @@ export class DebugStateStore {
 		if (!expectedRoot) return true;
 		if (sameWorkspaceId(expectedRoot, this.workspaceId)) return true;
 		const expectedKey = normalizeWorkspaceIdForStore(expectedRoot).key;
-		return expectedKey === this.workspaceIdFileKey || expectedKey === this.rootFileKey;
+		return expectedKey === this.workspaceIdFileKey;
 	}
 
 	private closeHandle() {
@@ -367,8 +389,95 @@ export class DebugStateStore {
 		});
 	}
 
-	/** Lazily prunes persisted breakpoints/fixtures outside current workspace roots on disk without creating a DB if none exists. */
+	/** Lazily prunes persisted breakpoints/fixtures/params outside current workspace roots on disk without creating a DB if none exists. */
 	async pruneToCurrentRoots(): Promise<void> {
+		if (this.closed) return;
+		await this.transformPersistedOnDisk((cur) => sanitizePersistedDebugState(cur, this.getRoots()));
+	}
+
+	/** Lazily remaps persisted breakpoints, recent params, and selected fixtures after a file or folder rename. */
+	async remapPath(fromPath: string, toPath: string): Promise<void> {
+		if (this.closed) return;
+		await this.transformPersistedOnDisk((cur) => {
+			let changed = false;
+			const nextBps = cur.breakpoints.map((bp) => {
+				const moved = remapTargetPath(bp.path, fromPath, toPath);
+				if (!moved) return bp;
+				changed = true;
+				return { ...bp, path: moved };
+			});
+			const nextRecent: Record<string, DebugParamInput[]> = {};
+			for (const [k, v] of Object.entries(cur.recentParams)) {
+				const sep = k.indexOf("::");
+				const rawPath = sep >= 0 ? k.slice(0, sep) : k;
+				const suffix = sep >= 0 ? k.slice(sep) : "";
+				const moved = isAbsolute(rawPath) ? remapTargetPath(rawPath, fromPath, toPath) : null;
+				if (moved) {
+					changed = true;
+					nextRecent[`${moved}${suffix}`] = v;
+				} else {
+					nextRecent[k] = v;
+				}
+			}
+			let nextFixtures = cur.selectedFixtures;
+			if (cur.selectedFixtures !== null) {
+				nextFixtures = cur.selectedFixtures.map((f) => {
+					const moved = remapTargetPath(f, fromPath, toPath);
+					if (!moved) return f;
+					changed = true;
+					return moved;
+				});
+			}
+			if (!changed) return cur;
+			return sanitizePersistedDebugState(
+				{ ...cur, breakpoints: nextBps, recentParams: nextRecent, selectedFixtures: nextFixtures },
+				this.getRoots(),
+			);
+		});
+	}
+
+	/** Lazily removes persisted breakpoints, recent params, and selected fixtures under a trashed/deleted file or folder. */
+	async removePath(targetPath: string): Promise<void> {
+		if (this.closed) return;
+		await this.transformPersistedOnDisk((cur) => {
+			let changed = false;
+			const nextBps = cur.breakpoints.filter((bp) => {
+				if (matchRelativeTail(bp.path, targetPath) !== null) {
+					changed = true;
+					return false;
+				}
+				return true;
+			});
+			const nextRecent: Record<string, DebugParamInput[]> = {};
+			for (const [k, v] of Object.entries(cur.recentParams)) {
+				const sep = k.indexOf("::");
+				const rawPath = sep >= 0 ? k.slice(0, sep) : k;
+				if (isAbsolute(rawPath) && matchRelativeTail(rawPath, targetPath) !== null) {
+					changed = true;
+					continue;
+				}
+				nextRecent[k] = v;
+			}
+			let nextFixtures = cur.selectedFixtures;
+			if (cur.selectedFixtures !== null) {
+				const kept = cur.selectedFixtures.filter((f) => {
+					if (matchRelativeTail(f, targetPath) !== null) {
+						changed = true;
+						return false;
+					}
+					return true;
+				});
+				nextFixtures = kept;
+			}
+			if (!changed) return cur;
+			return sanitizePersistedDebugState(
+				{ ...cur, breakpoints: nextBps, recentParams: nextRecent, selectedFixtures: nextFixtures },
+				this.getRoots(),
+			);
+		});
+	}
+
+	private async transformPersistedOnDisk(fn: (cur: DebugPersistedState) => DebugPersistedState): Promise<void> {
 		if (this.closed) return;
 		await debugStoreSerial.run(this.dbPath, async () => {
 			if (this.closed) return;
@@ -377,8 +486,9 @@ export class DebugStateStore {
 				if (!db) return;
 				const row = db.query("SELECT json FROM debug_state WHERE key = ?").get(STATE_KEY) as { json?: string } | null;
 				if (!row?.json) return;
-				const clean = sanitizePersistedDebugState(JSON.parse(row.json), this.getRoots());
-				const nextJson = JSON.stringify(clean);
+				const parsed = sanitizePersistedDebugState(JSON.parse(row.json), this.getRoots());
+				const next = fn(parsed);
+				const nextJson = JSON.stringify(next);
 				if (nextJson === row.json) return;
 				const now = Date.now();
 				db.transaction(() => {

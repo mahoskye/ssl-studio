@@ -406,7 +406,7 @@ export async function formatFenceInModel(
 	if (fence.bodyStartLine > fence.bodyEndLine || !fence.code.trim()) return "unchanged";
 	const eol = model.getEOL();
 	const res = await formatCodeFence(fence, path, eol);
-	if (model.isDisposed() || model.getVersionId() !== version) return "unchanged";
+	if (model.isDisposed() || model.getVersionId() !== version || isModelReadOnly(model)) return "unchanged";
 	if (!res.ok) {
 		lastFormatError = { uri: model.uri.toString(), at: Date.now() };
 		formattingHost.onError(res.error, path);
@@ -494,7 +494,7 @@ export async function formatNonSslModel(model: monaco.editor.ITextModel): Promis
 	const version = model.getVersionId();
 	const opts = model.getOptions();
 	const res = await computeNonSslFormat(model, { tabSize: opts.tabSize, insertSpaces: opts.insertSpaces });
-	if (model.isDisposed() || model.getVersionId() !== version) return "unchanged";
+	if (model.isDisposed() || model.getVersionId() !== version || isModelReadOnly(model)) return "unchanged";
 	if (!res.ok) return "error";
 	if (!res.changed) return "unchanged";
 	const edits = minimalWholeEdits(model, res.text);
@@ -512,7 +512,7 @@ export async function provideNonSslDocumentFormattingEdits(
 	if (model.isDisposed() || isModelReadOnly(model)) return [];
 	const version = model.getVersionId();
 	const res = await computeNonSslFormat(model, options);
-	if (model.isDisposed() || model.getVersionId() !== version) return [];
+	if (model.isDisposed() || model.getVersionId() !== version || isModelReadOnly(model)) return [];
 	if (!res.ok || !res.changed) return [];
 	return minimalWholeEdits(model, res.text);
 }
@@ -525,7 +525,7 @@ export async function provideNonSslRangeFormattingEdits(
 	if (model.isDisposed() || isModelReadOnly(model)) return [];
 	const version = model.getVersionId();
 	const res = await computeNonSslFormat(model, options);
-	if (model.isDisposed() || model.getVersionId() !== version) return [];
+	if (model.isDisposed() || model.getVersionId() !== version || isModelReadOnly(model)) return [];
 	if (!res.ok || !res.changed) return [];
 	return (linesFromFormatted(model, res.text, selectedLines(range)) ?? []).map((e) => ({ range: e.range, text: e.text ?? "" }));
 }

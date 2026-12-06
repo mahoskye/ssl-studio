@@ -105,7 +105,7 @@ export function FilterBox(props: {
 				aria-label={props.label}
 				placeholder={props.placeholder}
 				autocomplete="off"
-				spellcheck={false}
+				spellcheck="false"
 				value={props.value}
 				style={props.style}
 				onInput={(e) => props.onInput(e.currentTarget.value)}

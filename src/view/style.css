@@ -165,7 +165,7 @@
 
 /* Split Warm (dark chrome framing a warm light paper editor): re-scope editor-interior surfaces
    and the tucked active tab to editor-calibrated tokens so every view keeps full WCAG AA contrast. */
-:root:is([data-theme="dark"][data-editor-theme="light"], [data-split="true"]) :is(.tab.active, .folio-hdr, .editor-row, .breadcrumbs, .blocks, .plan, .graph, .md-view, .cm-md-host, .table-view, .file-view, .diff, .welcome) {
+:root:is([data-theme="dark"][data-editor-theme="light"], [data-split="true"]) :is(.group:not(.chrome-surface) .tab.active, .folio-hdr, .editor-row, .breadcrumbs, .blocks, .plan, .graph, .md-view, .cm-md-host, .table-view, .file-view, .diff, .welcome) {
 	--bg: var(--editor-bg);
 	--fg: var(--editor-fg);
 	--strong-fg: var(--editor-strong);
@@ -388,6 +388,16 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	.bottom-bar:has(.bottom-terminal-acts) { flex-wrap: wrap; row-gap: 2px; }
 	.bottom-bar:has(.bottom-terminal-acts) .bottom-tabs { flex: 1 0 100%; min-width: 0; }
 	.bottom-bar:has(.bottom-terminal-acts) .bottom-tab-acts { flex: 1 0 100%; min-width: 0; justify-content: flex-end; border-left: none; padding-left: 0; padding-top: 2px; border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent); }
+}
+@container bottom (max-width: 300px) {
+	.bottom-tab-ext { display: none; }
+	.bottom-bar { flex-wrap: wrap; row-gap: 2px; }
+	.bottom-tabs { flex: 1 0 100%; min-width: 0; }
+	.bottom-tab-acts { flex: 1 0 100%; min-width: 0; justify-content: flex-end; border-left: none; padding-left: 0; padding-top: 2px; border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent); }
+}
+@container bottom (max-width: 260px) {
+	.bottom-tabs { flex-wrap: wrap; gap: 1px 2px; }
+	.bottom-tabs > button[role="tab"] { padding: var(--space-1) 2px; letter-spacing: 0; }
 }
 @container bottom (max-width: 240px) {
 	.bottom-bar { flex-wrap: wrap; row-gap: 2px; }
@@ -859,6 +869,10 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .tab:hover { color: var(--strong-fg); }
 .tab.active { height: calc(var(--tab-height) - 1px); background: var(--editor-bg); color: var(--editor-strong); border-color: var(--editor-border); border-bottom-color: var(--editor-bg); font-weight: 500; }
 .tab.active:hover { color: var(--editor-strong); }
+/* Dark-chrome virtual views (Settings, Agent Customizations) keep chrome tokens on their tucked tab & sheet frame even under Split Warm (REQ-02). */
+.group.chrome-surface > .editor-sheet { background: var(--bg); border-color: var(--border); }
+.group.chrome-surface .tab.active.virtual-tab { background: var(--bg); color: var(--strong-fg); border-color: var(--border); border-bottom-color: var(--bg); }
+.group.chrome-surface .tab.active.virtual-tab:hover { color: var(--strong-fg); }
 /* Where a dragged tab would land: a bar before the tab it would stand before, or after the last. */
 .tab.drop-before { box-shadow: inset 2px 0 0 var(--accent); }
 .tabs.drop-end::after { content: ""; flex: none; width: 2px; background: var(--accent); }
@@ -907,7 +921,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .menu-item:disabled { opacity: .48; cursor: default; }
 .menu-item.danger { color: var(--error); }
 .row-menu:not(.kept) .menu-item.danger:hover:not(:disabled),
-.menu-item.danger:focus-visible { background: color-mix(in srgb, var(--error) 14%, transparent); }
+.menu-item.danger:focus-visible { background: color-mix(in srgb, var(--error) 14%, transparent); color: color-mix(in srgb, var(--error) 75%, var(--strong-fg)); }
 .menu-item.danger .menu-keys { color: color-mix(in srgb, var(--error) 72%, var(--muted)); }
 .menu-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .menu-detail { flex: 0 1 auto; max-width: 170px; margin-left: var(--space-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--text-sm); }
@@ -1163,7 +1177,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .quickpick-dialog .item .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .quickpick-dialog .item .detail { margin-left: auto; flex-shrink: 1; font-size: var(--text-sm); }
 .quickpick-dialog .item.quick-danger { color: var(--error); }
-.quickpick-dialog .item.quick-danger.selected { background: color-mix(in srgb, var(--error) 14%, transparent); box-shadow: inset 2px 0 0 var(--error); }
+.quickpick-dialog .item.quick-danger.selected { background: color-mix(in srgb, var(--error) 14%, transparent); color: color-mix(in srgb, var(--error) 75%, var(--strong-fg)); box-shadow: inset 2px 0 0 var(--error); }
 .quick-item-icon { flex: none; width: calc(16px * var(--ui-scale)); text-align: center; color: var(--muted); }
 .quick-item-check { color: var(--accent); }
 .quickpick .doc-status { flex: none; padding: 0 var(--space-3); border-radius: 999px; border: 1px solid var(--border); font-size: var(--text-sm); line-height: 1.5; white-space: nowrap; color: var(--muted); }
@@ -4532,7 +4546,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	border-bottom: 1px solid color-mix(in srgb, var(--editor-warning) 44%, transparent);
 }
 .monaco-editor .debug-exec-glyph::after {
-	content: "\uea9c";
+	content: "\ea9c";
 	font-family: codicon;
 	position: absolute;
 	inset: 0;
@@ -4658,9 +4672,10 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .debug-target-name {
 	flex: 1;
 	min-width: 0;
+	display: flex;
+	align-items: baseline;
+	gap: 5px;
 	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
 	font-family: var(--code-font);
 	font-size: var(--text-sm);
 	padding: 4px 6px;
@@ -4668,6 +4683,22 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	background: var(--input-bg);
 	border: 1px solid var(--border);
 	color: var(--fg);
+}
+.debug-target-file {
+	flex: 0 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.debug-target-dir {
+	flex: 1 1 0;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--muted);
+	font-size: var(--text-xs);
 }
 .debug-mini-btn {
 	flex: 0 0 auto;
@@ -5058,9 +5089,20 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	padding: 1px 0;
 }
 .debug-bp-file {
+	flex: 0 1 auto;
+	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+}
+.debug-bp-dir {
+	flex: 1 1 0;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--muted);
+	font-size: var(--text-xs);
 }
 .debug-bp-line {
 	color: var(--muted);

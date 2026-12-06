@@ -7,7 +7,7 @@
 import type { Subprocess } from "bun";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from "node:fs";
-import { basename, isAbsolute, join, relative } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import {
 	coerceDebugParamValue,
 	deriveStarlimsTargetName,
@@ -37,7 +37,7 @@ import {
 	LocalSqlExecutionError,
 	runLocalSqlDataSourceAsync,
 } from "./localSqlRunner";
-import { fileKey } from "./workspace";
+import { fileKey, isPathInsideRoot } from "./workspace";
 
 const DAP_REQUEST_TIMEOUT_MS = 30_000;
 const HTTP_HEALTH_TIMEOUT_MS = 10_000;
@@ -122,6 +122,7 @@ type WorkspaceContext = {
 	roots?: string[];
 	inside: (path: string) => string;
 	relativeToOwner?: (path: string) => string;
+	ownerRootOf?: (path: string) => string | undefined;
 	schemaFolder?: string;
 };
 
@@ -132,7 +133,10 @@ function isProcAlive(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined): bool
 function killProcessTree(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined, command: string, force = false) {
 	if (!proc) return;
 	try {
-		proc.stdin.end();
+		const res = proc.stdin.end();
+		if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+			void Promise.resolve(res).catch(() => {});
+		}
 	} catch {
 		// Already closed.
 	}
@@ -272,7 +276,30 @@ async function readResponseTextWithCap(res: Response, maxBytes: number): Promise
 	return new TextDecoder("utf-8").decode(combined);
 }
 
-function resolveWorkspacePath(ws: WorkspaceContext, rawPath: unknown): string | undefined {
+function owningRootFor(ws: WorkspaceContext, targetPath?: string | null): string | undefined {
+	if (!targetPath) return undefined;
+	const direct = ws.ownerRootOf?.(targetPath);
+	if (direct) return direct;
+	const roots = ws.roots?.length ? ws.roots : [ws.root];
+	let best: string | undefined;
+	for (const r of roots) {
+		if (!isPathInsideRoot(r, targetPath, true)) continue;
+		if (!best || r.length > best.length) best = r;
+	}
+	return best;
+}
+
+function matchPathTail(candidate: string, base: string): string | null {
+	const candNorm = fileKey(candidate).replace(/\\/g, "/").replace(/\/+$/, "");
+	const baseNorm = fileKey(base).replace(/\\/g, "/").replace(/\/+$/, "");
+	if (candNorm === baseNorm) return "";
+	if (!candNorm.startsWith(`${baseNorm}/`)) return null;
+	const directRel = relative(resolve(base), resolve(candidate));
+	if (directRel && !directRel.startsWith("..") && !isAbsolute(directRel)) return directRel;
+	return candNorm.slice(baseNorm.length + 1);
+}
+
+function resolveWorkspacePath(ws: WorkspaceContext, rawPath: unknown, preferredRoot?: string): string | undefined {
 	if (typeof rawPath !== "string") return undefined;
 	const trimmed = rawPath.trim();
 	if (!trimmed) return undefined;
@@ -283,8 +310,16 @@ function resolveWorkspacePath(ws: WorkspaceContext, rawPath: unknown): string | 
 			return undefined;
 		}
 	}
-	const roots = ws.roots?.length ? ws.roots : [ws.root];
-	for (const r of roots) {
+	const rawRoots = ws.roots?.length ? ws.roots : [ws.root];
+	const orderedRoots: string[] = [];
+	const seenRoots = new Set<string>();
+	for (const r of preferredRoot ? [preferredRoot, ...rawRoots] : rawRoots) {
+		const k = fileKey(r);
+		if (seenRoots.has(k)) continue;
+		seenRoots.add(k);
+		orderedRoots.push(r);
+	}
+	for (const r of orderedRoots) {
 		try {
 			const candidate = ws.inside(join(r, trimmed));
 			if (existsSync(candidate)) return candidate;
@@ -293,7 +328,7 @@ function resolveWorkspacePath(ws: WorkspaceContext, rawPath: unknown): string | 
 		}
 	}
 	try {
-		return ws.inside(join(ws.root, trimmed));
+		return ws.inside(join(preferredRoot ?? ws.root, trimmed));
 	} catch {
 		return undefined;
 	}
@@ -624,7 +659,7 @@ export class DebugManager {
 		}
 		if (backend === "local-sql") {
 			const ws = this.getWorkspace();
-			const fixtures = ws ? discoverWorkspaceSqlFixtures(ws.root, ws.schemaFolder) : [];
+			const fixtures = ws ? discoverWorkspaceSqlFixtures(ws.roots?.length ? ws.roots : ws.root, ws.schemaFolder, ws.root) : [];
 			return {
 				ok: true,
 				backend,
@@ -824,7 +859,10 @@ export class DebugManager {
 			if (st.size > MAX_LOCAL_SQL_TARGET_BYTES) throw new Error("Target SQL file exceeds the 4 MB local runner limit.");
 			sqlText = readFileSync(safeTarget, "utf8");
 		}
-		const fixtures = explicitFixtures !== undefined ? explicitFixtures : discoverWorkspaceSqlFixtures(ws.root, ws.schemaFolder);
+		const fixtures =
+			explicitFixtures !== undefined
+				? explicitFixtures
+				: discoverWorkspaceSqlFixtures(ws.roots?.length ? ws.roots : ws.root, ws.schemaFolder, ws.root);
 		this.setState({ ...this.state, phase: "running" });
 		this.emitOutput(
 			"console",
@@ -1160,11 +1198,12 @@ export class DebugManager {
 			if (!isPlainObject(v)) return undefined;
 			return (redactor ? redactSecretValueWith(v, redactor) : v) as Record<string, unknown>;
 		};
+		const preferredRoot = owningRootFor(ws, safeTarget);
 		this.traceFrames = rawFrames
 			.filter((f) => isPlainObject(f) && typeof f.line === "number" && Number.isInteger(f.line) && f.line >= 1)
 			.map((f, idx) => {
 				// Resolve verified workspace file paths BEFORE any redaction so short passwords (e.g. `user:pass`) never corrupt paths/script names.
-				const resolvedPath = f.path ? resolveWorkspacePath(ws, f.path) : safeTarget;
+				const resolvedPath = f.path ? resolveWorkspacePath(ws, f.path, preferredRoot) : safeTarget;
 				return {
 					step: typeof f.step === "number" && Number.isFinite(f.step) ? f.step : idx + 1,
 					script: typeof f.script === "string" ? f.script : basename(safeTarget),
@@ -1264,7 +1303,10 @@ export class DebugManager {
 			type: p.type,
 			value: coerceDebugParamValue(p),
 		}));
-		const fixtures = explicitFixtures !== undefined ? explicitFixtures : discoverWorkspaceSqlFixtures(ws.root, ws.schemaFolder);
+		const fixtures =
+			explicitFixtures !== undefined
+				? explicitFixtures
+				: discoverWorkspaceSqlFixtures(ws.roots?.length ? ws.roots : ws.root, ws.schemaFolder, ws.root);
 
 		const argv = [cmd, ...(this.config.adapterArgs ?? [])];
 		this.dapCommand = cmd;
@@ -1538,7 +1580,7 @@ export class DebugManager {
 				const text = typeof body.output === "string" ? body.output : "";
 				if (!text) break;
 				const cat = ALLOWED_OUTPUT_CATEGORIES.has(body.category) ? body.category : "console";
-				const path = resolveWorkspacePath(ws, body.source?.path);
+				const path = resolveWorkspacePath(ws, body.source?.path, owningRootFor(ws, this.state.targetPath));
 				this.emitOutput(cat, text, path, isPositiveInt(body.line) ? body.line : undefined);
 				break;
 			}
@@ -1649,10 +1691,11 @@ export class DebugManager {
 		try {
 			const res = await this.sendDapRequestOn(proc, "stackTrace", { threadId, startFrame: 0, levels: 50 });
 			if (this.disposed || epoch !== this.sessionEpoch || myStopSeq !== this.stopSeq) return;
+			const preferredRoot = owningRootFor(ws, this.state.targetPath);
 			const frames: DebugStackFrame[] = (Array.isArray(res.stackFrames) ? res.stackFrames : []).map((sf: any) => ({
 				id: Number(sf.id ?? 0),
 				name: String(sf.name ?? "frame"),
-				path: resolveWorkspacePath(ws, sf?.source?.path),
+				path: resolveWorkspacePath(ws, sf?.source?.path, preferredRoot),
 				line: isPositiveInt(sf.line) ? sf.line : 1,
 				column: isPositiveInt(sf.column) ? sf.column : undefined,
 				presentationHint: sf.presentationHint,
@@ -1748,12 +1791,19 @@ export class DebugManager {
 				rejectReq(new Error(`DAP request "${command}" timed out after ${Math.round(timeoutMs / 1000)}s.`));
 			}, timeoutMs);
 			this.dapPending.set(seq, { proc, command, resolve: resolveReq, reject: rejectReq, timer });
-			try {
-				proc.stdin.write(frame(payload));
-			} catch (e: any) {
+			const failWrite = (e: unknown) => {
+				if (!this.dapPending.has(seq)) return;
 				clearTimeout(timer);
 				this.dapPending.delete(seq);
-				rejectReq(new Error(`Failed writing DAP "${command}": ${String(e?.message ?? e)}`));
+				rejectReq(new Error(`Failed writing DAP "${command}": ${String((e as any)?.message ?? e)}`));
+			};
+			try {
+				const writeRes = proc.stdin.write(frame(payload));
+				if (writeRes && typeof (writeRes as PromiseLike<unknown>).then === "function") {
+					void Promise.resolve(writeRes).catch(failWrite);
+				}
+			} catch (e: any) {
+				failWrite(e);
 			}
 		});
 	}
@@ -2049,6 +2099,90 @@ export class DebugManager {
 			for (const removedPath of removedPaths) {
 				await this.sendDapRequestOn(activeProc, "setBreakpoints", {
 					source: { path: removedPath, name: basename(removedPath) },
+					breakpoints: [],
+				}).catch(() => {});
+			}
+		}
+	}
+
+	/** Remaps cached and live DAP breakpoints when a workspace file or directory is renamed (including via Agent or another tab). */
+	async remapBreakpointsForPath(fromPath: string, toPath: string): Promise<void> {
+		if (this.disposed) return;
+		const ws = this.getWorkspace();
+		const touchedOld: string[] = [];
+		const movedEntries: { newPath: string; list: DebugBreakpoint[] }[] = [];
+		for (const [k, entry] of [...this.breakpointsByPath.entries()]) {
+			const tail = matchPathTail(entry.path, fromPath);
+			if (tail === null) continue;
+			const rawNext = tail === "" ? resolve(toPath) : join(resolve(toPath), tail);
+			let safeNext = rawNext;
+			if (ws) {
+				try {
+					safeNext = ws.inside(rawNext);
+				} catch {
+					continue;
+				}
+			}
+			touchedOld.push(entry.path);
+			this.breakpointsByPath.delete(k);
+			this.bpSyncSeq.delete(k);
+			const nextKey = fileKey(safeNext);
+			const existing = this.breakpointsByPath.get(nextKey)?.list ?? [];
+			const merged: DebugBreakpoint[] = [];
+			const seenLines = new Set<number>();
+			for (const bp of [...existing, ...entry.list.map((b) => ({ ...b, path: safeNext }))]) {
+				if (seenLines.has(bp.line)) continue;
+				seenLines.add(bp.line);
+				merged.push(bp);
+			}
+			merged.sort((a, b) => a.line - b.line);
+			this.breakpointsByPath.set(nextKey, { path: safeNext, list: merged });
+			movedEntries.push({ newPath: safeNext, list: merged });
+		}
+		if (touchedOld.length === 0) return;
+		const activeProc = this.dapProc;
+		const syncDap = Boolean(activeProc && this.dapInitialized && isProcAlive(activeProc) && this.state.backend === "dap-stdio");
+		for (const oldPath of touchedOld) {
+			this.emit({ type: "breakpoints", path: oldPath, breakpoints: [] });
+			if (syncDap && activeProc) {
+				await this.sendDapRequestOn(activeProc, "setBreakpoints", {
+					source: { path: oldPath, name: basename(oldPath) },
+					breakpoints: [],
+				}).catch(() => {});
+			}
+		}
+		for (const { newPath, list } of movedEntries) {
+			if (syncDap && activeProc) {
+				const k = fileKey(newPath);
+				const seq = (this.bpSyncSeq.get(k) ?? 0) + 1;
+				this.bpSyncSeq.set(k, seq);
+				await this.syncDapBreakpointsForFile(activeProc, this.sessionEpoch, newPath, list, seq).catch(() => {
+					this.emit({ type: "breakpoints", path: newPath, breakpoints: list });
+				});
+			} else {
+				this.emit({ type: "breakpoints", path: newPath, breakpoints: list });
+			}
+		}
+	}
+
+	/** Removes cached and live DAP breakpoints under a trashed/deleted file or directory and notifies connected tabs. */
+	async removeBreakpointsForPath(targetPath: string): Promise<void> {
+		if (this.disposed) return;
+		const removedPaths: string[] = [];
+		for (const [k, entry] of [...this.breakpointsByPath.entries()]) {
+			if (matchPathTail(entry.path, targetPath) === null) continue;
+			removedPaths.push(entry.path);
+			this.breakpointsByPath.delete(k);
+			this.bpSyncSeq.delete(k);
+		}
+		if (removedPaths.length === 0) return;
+		const activeProc = this.dapProc;
+		const syncDap = Boolean(activeProc && this.dapInitialized && isProcAlive(activeProc) && this.state.backend === "dap-stdio");
+		for (const oldPath of removedPaths) {
+			this.emit({ type: "breakpoints", path: oldPath, breakpoints: [] });
+			if (syncDap && activeProc) {
+				await this.sendDapRequestOn(activeProc, "setBreakpoints", {
+					source: { path: oldPath, name: basename(oldPath) },
 					breakpoints: [],
 				}).catch(() => {});
 			}

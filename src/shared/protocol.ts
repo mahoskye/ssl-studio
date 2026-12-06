@@ -820,7 +820,7 @@ export type BackendEvents = {
 	/** Debugger session state transitions, output, SQL trace, Data Source results, and DB diffs (ADR 0055). */
 	debug: DebugEvent;
 	/** Emitted when workspace folders, primary designation, read-only flags, or workspace file change (ADR 0056). */
-	workspaceChanged: { workspace: Workspace | null };
+	workspaceChanged: { workspace: Workspace | null; reason?: "reset" | "mutation" };
 };
 
 export type AgentModel = { providerID: string; id: string; name: string; local: boolean; tools: boolean; variants: string[] };

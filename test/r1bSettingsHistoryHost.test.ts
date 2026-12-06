@@ -239,7 +239,9 @@ describe("settings security, shape safety, atomic saves, and themes", () => {
 
 			const unreadable = join(themesDir, "locked.json");
 			writeFileSync(unreadable, '{"name":"Locked"}\n');
-			if (process.platform !== "win32") chmodSync(unreadable, 0o000);
+			const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+			const canLock = process.platform !== "win32" && !isRoot;
+			if (canLock) chmodSync(unreadable, 0o000);
 
 			const store = new SettingsStore(() => null);
 			try {
@@ -247,8 +249,9 @@ describe("settings security, shape safety, atomic saves, and themes", () => {
 				const ids = loaded.map((t) => t.id);
 				expect(ids).toContain("custom:good");
 				expect(ids).not.toContain("custom:subdir");
+				if (canLock) expect(ids).not.toContain("custom:locked");
 			} finally {
-				if (process.platform !== "win32") chmodSync(unreadable, 0o644);
+				if (canLock) chmodSync(unreadable, 0o644);
 			}
 
 			const srcDir = join(rootTmp, "theme-src");
@@ -508,7 +511,7 @@ describe("system commands and file URI encoding", () => {
 });
 
 describe("version comparison and Agent startup / synchronous dispose", () => {
-	const fakeOpencode = ["bun", join(import.meta.dir, "fake-opencode.ts")];
+	const fakeOpencode = [process.execPath, join(import.meta.dir, "fake-opencode.ts")];
 	let activeAgent: Agent | undefined;
 	const origFakeVersion = process.env.FAKE_VERSION;
 

@@ -475,3 +475,30 @@ export function formatDebugCell(value: unknown, maxLen = 500): string {
 		return String(value);
 	}
 }
+
+/** True when `backendKind` can execute the given target shape without a type-mismatch rejection. */
+export function isDebugBackendCompatible(
+	backendKind: DebugBackendKind,
+	target: { isSqlTarget: boolean; isStandaloneSql: boolean } | null,
+): boolean {
+	if (!target) return true;
+	if (backendKind === "local-sql") return target.isSqlTarget;
+	if (backendKind === "starlims-http") return !target.isStandaloneSql;
+	return true;
+}
+
+/** Pure Auto backend resolver shared by Debug view and backend assurance tests (KNOB-01). */
+export function resolveAutoDebugBackend(opts: {
+	target: { isSqlTarget: boolean; isStandaloneSql: boolean } | null;
+	defaultBackend?: DebugBackendKind;
+	serverUrl?: string;
+	adapterCommand?: string;
+}): DebugBackendKind {
+	if (opts.defaultBackend && isDebugBackendCompatible(opts.defaultBackend, opts.target)) {
+		return opts.defaultBackend;
+	}
+	if (opts.target?.isSqlTarget) return "local-sql";
+	if (opts.serverUrl?.trim()) return "starlims-http";
+	if (opts.adapterCommand?.trim()) return "dap-stdio";
+	return opts.target ? "starlims-http" : "local-sql";
+}

@@ -11,7 +11,7 @@ import {
 	type DebugVariable,
 } from "../../shared/debugProtocol";
 import { isDataSourceName } from "../../shared/lexicalTokens";
-import { baseName, resolvePath } from "../../shared/paths";
+import { baseName } from "../../shared/paths";
 import { splitAtLine } from "../../shared/sqlDataSource";
 import { backend } from "../backend";
 import { openSettings } from "../commands";
@@ -23,6 +23,7 @@ import {
 	clearSessionAuthSecret,
 	continueDebug,
 	debug,
+	discoverLiveWorkspaceFixtures,
 	dismissDebugError,
 	effectiveDebugBackend,
 	getCachedDebugSymbols,
@@ -56,7 +57,7 @@ import { flushActiveDebugMarks } from "../editor/debugMarks";
 import { monaco } from "../editor/monaco";
 import { Icon } from "../Icon";
 import { lspReadyEpoch, session } from "../lsp/session";
-import { activePath, canonical, documents, isInsideWorkspace, notify, openFile, relativeInWorkspace, state } from "../state";
+import { activePath, canonical, documents, folderForPath, isInsideWorkspace, isMultiRootWorkspace, notify, openFile, relativeInWorkspace, state, workspaceFolders } from "../state";
 import { symbols, symbolsReadyPath } from "./Objects";
 
 const PARAM_TYPES: readonly DebugParamType[] = ["string", "number", "boolean", "date", "null", "json"];
@@ -66,6 +67,13 @@ type ParamRow = DebugParamInput & { id: string };
 let nextParamRowId = 1;
 const makeParamRow = (p: DebugParamInput): ParamRow => ({ ...p, id: `pr_${nextParamRowId++}` });
 const stripParamRow = ({ id: _id, ...rest }: ParamRow): DebugParamInput => rest;
+
+/** Computes the compact folder/directory hint (excluding basename) shown alongside filenames in Debug rows (C2-D12). */
+export function debugDirHint(path: string, rel: string): string {
+	const name = baseName(path);
+	if (rel === name) return "";
+	return rel.endsWith(`/${name}`) ? rel.slice(0, -(name.length + 1)) : rel;
+}
 
 function targetKindFor(path: string): DebugTargetKind {
 	if (isDataSourceName(path)) return "datasource";
@@ -267,6 +275,7 @@ export function DebugPanel() {
 	});
 
 	const root = () => state.workspace?.root ?? "";
+	const wsKey = () => state.workspace?.id ?? state.workspace?.root ?? "";
 
 	// Active runnable target: pinned target (if still runnable and in workspace), else active editor file if runnable.
 	const isRunnableNonBinary = (p: string | null): p is string => {
@@ -539,10 +548,11 @@ export function DebugPanel() {
 		},
 	);
 
-	// Discover workspace SQL fixture files from `<schema>/database/*.sql` when workspace or project schema updates.
+	// Discover workspace SQL fixture files from `<schema>/database/*.sql` across all open workspace roots (C2-D4).
+	const fixtureFolderSig = createMemo(() => workspaceFolders().map((f) => canonical(f.path)).join("\n"));
 	createEffect(
-		() => [root(), state.treeVersion, state.project?.schema] as const,
-		([r, _tv, projSchema]) => {
+		() => [root(), fixtureFolderSig(), state.treeVersion, state.project?.schema] as const,
+		([r, _fs, _tv, projSchema]) => {
 			if (!r) {
 				setAvailableFixtures([]);
 				setFixturesLoaded(true);
@@ -550,33 +560,21 @@ export function DebugPanel() {
 			}
 			setFixturesLoaded(false);
 			const schemaDir = projSchema || "schema";
-			const dbDir = resolvePath(r, `${schemaDir}/database`);
+			const ws = snapshot(state).workspace;
 			let stale = false;
-			void backend
-				.list(dbDir)
-				.then(
-					(entries) => {
-						if (stale) return;
-						const sqls = entries
-							.filter((e) => e.kind === "file" && /\.sql$/i.test(e.name))
-							.map((e) => e.path)
-							.sort((a, b) => {
-								const baseA = baseName(a);
-								const baseB = baseName(b);
-								const aSeed = /seed|fixture|data/i.test(baseA) ? 1 : 0;
-								const bSeed = /seed|fixture|data/i.test(baseB) ? 1 : 0;
-								return aSeed - bSeed || baseA.localeCompare(baseB) || a.localeCompare(b);
-							});
-						setAvailableFixtures(sqls);
+			void discoverLiveWorkspaceFixtures(ws, schemaDir).then(
+				(sqls) => {
+					if (stale) return;
+					setAvailableFixtures(sqls);
+					setFixturesLoaded(true);
+				},
+				() => {
+					if (!stale) {
+						setAvailableFixtures([]);
 						setFixturesLoaded(true);
-					},
-					() => {
-						if (!stale) {
-							setAvailableFixtures([]);
-							setFixturesLoaded(true);
-						}
-					},
-				);
+					}
+				},
+			);
 			return () => {
 				stale = true;
 			};
@@ -588,7 +586,7 @@ export function DebugPanel() {
 		return p ? `${canonical(p)}::${debug.selectedProcedure}` : "";
 	});
 
-	let lastRoot = "";
+	let lastWsKey = "";
 	let lastParamKey = "";
 	let lastHydration = -1;
 	const locallyEditedKeys = new Set<string>();
@@ -598,7 +596,7 @@ export function DebugPanel() {
 		() => {
 			const p = targetPath();
 			return [
-				root(),
+				wsKey(),
 				p,
 				isTargetOpenInTabs(),
 				p ? isSqlDataSourcePath(p) : false,
@@ -612,9 +610,9 @@ export function DebugPanel() {
 				docEditTick(),
 			] as const;
 		},
-		([curRoot, p, isOpen, isSql, ready, proc, key, hv, procs, topParams, closedSql]) => {
-			if (curRoot !== lastRoot) {
-				lastRoot = curRoot;
+		([curWsKey, p, isOpen, isSql, ready, proc, key, hv, procs, topParams, closedSql]) => {
+			if (curWsKey !== lastWsKey) {
+				lastWsKey = curWsKey;
 				lastParamKey = "";
 				lastHydration = -1;
 				locallyEditedKeys.clear();
@@ -794,19 +792,21 @@ export function DebugPanel() {
 	let pickSeq = 0;
 	const pickTargetFile = async () => {
 		const r = root();
-		if (!r) return;
+		const key = wsKey();
+		if (!r || !key) return;
 		const myPickSeq = ++pickSeq;
 		const picked = await browseWorkspaceFile({
 			title: "Select Script, Data Source, or SQL File to Debug",
 			root: r,
 		});
-		if (!picked || myPickSeq !== pickSeq) return;
+		if (!picked || myPickSeq !== pickSeq || wsKey() !== key) return;
 		if (!isRunnablePath(picked.path)) {
 			notify("Choose an .ssl, .srvscr, .ds, or .sql file.", "error");
 			return;
 		}
+		if (!isInsideWorkspace(picked.path, snapshot(state).workspace)) return;
 		await openFile(picked.path);
-		if (myPickSeq !== pickSeq || root() !== r) return;
+		if (myPickSeq !== pickSeq || wsKey() !== key || !isInsideWorkspace(picked.path, snapshot(state).workspace)) return;
 		const opened = documents.get(canonical(picked.path));
 		if (!opened || opened.binary || opened.model.isDisposed()) {
 			notify("Could not open the selected file as a text document.", "error");
@@ -899,6 +899,7 @@ export function DebugPanel() {
 		isReplaying() || (phase() === "paused" && debug.session.backend === "dap-stdio" && Boolean(debug.session.capabilities?.supportsStepBack));
 
 	const relLabel = (p: string) => (state.workspace ? relativeInWorkspace(p) : baseName(p));
+	const dirHint = (p: string) => debugDirHint(p, relLabel(p));
 
 	const backendLabel = (b: DebugBackendKind) =>
 		b === "starlims-http" ? "STARLIMS Dev Bridge" : b === "local-sql" ? "Local SQL Fixture" : "Offline DAP Adapter";
@@ -1010,8 +1011,17 @@ export function DebugPanel() {
 					<div class="debug-field-row">
 						<span class="debug-field-label">Target</span>
 						<div class="debug-target-picker">
-							<span class="debug-target-name" title={targetPath() ?? "No runnable file selected"}>
-								{targetPath() ? relLabel(targetPath()!) : "No script or .ds open"}
+							<span class="debug-target-name" title={targetPath() ? relLabel(targetPath()!) : "No runnable file selected"}>
+								<Show when={targetPath()} fallback="No script or .ds open">
+									{(p) => (
+										<>
+											<span class="debug-target-file">{baseName(p())}</span>
+											<Show when={dirHint(p())}>
+												{(d) => <span class="debug-target-dir">{d()}</span>}
+											</Show>
+										</>
+									)}
+								</Show>
 							</span>
 							<Show when={debug.pinnedTarget}>
 								<button
@@ -1250,12 +1260,17 @@ export function DebugPanel() {
 									fallback={<p class="debug-empty">Place DDL &amp; seed .sql files in schema/database/ to seed ephemeral local runs.</p>}
 								>
 									<For each={availableFixtures()}>
-										{(f) => (
-											<label class="debug-fixture-row">
-												<input type="checkbox" checked={isFixtureChecked(f)} onChange={() => toggleFixture(f)} />
-												<span title={relLabel(f)}>{baseName(f)}</span>
-											</label>
-										)}
+										{(f) => {
+											const owner = () => folderForPath(f);
+											const label = () =>
+												isMultiRootWorkspace() && owner() ? `${owner()!.name}/${baseName(f)}` : baseName(f);
+											return (
+												<label class="debug-fixture-row">
+													<input type="checkbox" checked={isFixtureChecked(f)} onChange={() => toggleFixture(f)} />
+													<span title={relLabel(f)}>{label()}</span>
+												</label>
+											);
+										}}
 									</For>
 								</Show>
 							</div>
@@ -1509,7 +1524,10 @@ export function DebugPanel() {
 												}
 												onClick={() => void openFile(bp().path, { reveal: { line: bp().line, column: 1 } })}
 											>
-												<span class="debug-bp-file">{relLabel(bp().path)}</span>
+												<span class="debug-bp-file">{baseName(bp().path)}</span>
+												<Show when={dirHint(bp().path)}>
+													{(d) => <span class="debug-bp-dir">{d()}</span>}
+												</Show>
 												<span class="debug-bp-line">:{bp().line}</span>
 												<Show when={bp().condition}>
 													<span class="debug-bp-tag" title={bp().condition}>if</span>

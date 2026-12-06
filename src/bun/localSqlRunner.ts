@@ -13,7 +13,7 @@ import {
 	type DebugTableDiff,
 } from "../shared/debugProtocol";
 import { splitAtLine } from "../shared/sqlDataSource";
-import { isPathInsideRoot } from "./workspace";
+import { fileKey, isPathInsideRoot } from "./workspace";
 
 const DEFAULT_MAX_ROWS = 1000;
 const HARD_MAX_ROWS = 10_000;
@@ -238,7 +238,7 @@ export function stripSqlDataSourceDirectives(
 	const directives: string[] = [];
 	let nullAsBlank = false;
 
-	const scanDirectives = (text: string, sslHeader = false): number => {
+	const scanDirectives = (text: string, sslHeader = false, fullHeader = false): number => {
 		let i = 0;
 		const len = text.length;
 		while (i < len) {
@@ -286,11 +286,27 @@ export function stripSqlDataSourceDirectives(
 					i = nextPos;
 					continue;
 				}
-				if (/^:PARAMETERS\b/i.test(snippet)) {
-					directives.push("PARAMETERS");
+				const kwMatch = /^:(PARAMETERS|DEFAULT)\b/i.exec(snippet);
+				if (kwMatch) {
+					directives.push(kwMatch[1]!.toUpperCase());
 					i = nextPos;
 					continue;
 				}
+				// When LSP already isolated the SSL header above `sqlStartLine`, skip past any other `:DIRECTIVE ...;`
+				// statement (e.g. `:DECLARE`, `:INCLUDE`) rather than breaking early and dropping `:NULLASBLANK := true;`.
+				if (fullHeader) {
+					i = nextPos > i ? nextPos : i + 1;
+					continue;
+				}
+			}
+			if (fullHeader) {
+				// Advance past any non-colon statement inside the LSP-identified header so later directives still parse.
+				const semi = findDirectiveSemicolon(text, i);
+				const nl = text.indexOf("\n", i);
+				if (semi >= 0 && (nl < 0 || semi < nl)) i = semi + 1;
+				else if (nl >= 0) i = nl + 1;
+				else break;
+				continue;
 			}
 			break;
 		}
@@ -300,12 +316,12 @@ export function stripSqlDataSourceDirectives(
 	// When LSP / sqlDataSource.ts already identified the SQL start line (ADR 0038), honor it directly.
 	if (typeof sqlStartLine === "number" && Number.isInteger(sqlStartLine) && sqlStartLine > 0) {
 		const { above, body } = splitAtLine(raw, sqlStartLine);
-		scanDirectives(above, true);
+		scanDirectives(above, true, true);
 		return { sql: body.trim(), nullAsBlank, directives };
 	}
 
 	// Even without LSP `sqlStartLine`, allow STARLIMS SSL `;`-terminated header banners (`/* ...;` with no `*/`).
-	const bodyOffset = scanDirectives(raw, true);
+	const bodyOffset = scanDirectives(raw, true, false);
 	return {
 		sql: raw.slice(bodyOffset).trim(),
 		nullAsBlank,
@@ -757,36 +773,59 @@ function diffDatabaseSnapshots(before: Map<string, TableSnapshot>, after: Map<st
 }
 
 /**
- * Discovers default SQL fixture files in `<workspace>/<schemaFolder>/database/*.sql`, DDL before seeds.
- * Strictly verifies both the directory and every file resolve inside `workspaceRoot` (no symlink escapes).
+ * Discovers default SQL fixture files in `<root>/<schemaFolder>/database/*.sql` across one or all workspace roots,
+ * ordered DDL before seeds and deduplicated by canonical fileKey.
+ * Strictly verifies every directory and file resolves inside its owning workspace root (no symlink escapes).
  */
-export function discoverWorkspaceSqlFixtures(workspaceRoot: string, schemaFolder = "schema"): string[] {
-	const dir = join(workspaceRoot, schemaFolder, "database");
-	if (!existsSync(dir)) return [];
-	if (!isPathInsideRoot(workspaceRoot, dir, true)) return [];
-	let names: string[];
-	try {
-		if (!statSync(dir).isDirectory()) return [];
-		names = readdirSync(dir)
-			.filter((name) => /\.sql$/i.test(name))
-			.sort((a, b) => a.localeCompare(b));
-	} catch {
-		return [];
-	}
-	const ddls: string[] = [];
-	const seeds: string[] = [];
-	for (const name of names) {
-		const full = join(dir, name);
-		try {
-			if (!isPathInsideRoot(workspaceRoot, full, true)) continue;
-			if (!statSync(full).isFile()) continue;
-		} catch {
-			continue;
+export function discoverWorkspaceSqlFixtures(
+	workspaceRoot: string | readonly string[],
+	schemaFolder = "schema",
+	primaryRoot?: string,
+): string[] {
+	const roots = Array.isArray(workspaceRoot) ? workspaceRoot : [workspaceRoot];
+	if (roots.length === 0) return [];
+	const primaryKey = fileKey(primaryRoot ?? roots[0]!);
+	const seen = new Set<string>();
+	const found: string[] = [];
+	for (let i = 0; i < roots.length; i++) {
+		const root = roots[i]!;
+		const isPrimary = fileKey(root) === primaryKey;
+		const schemaDirs = isPrimary || schemaFolder === "schema" ? [schemaFolder] : [schemaFolder, "schema"];
+		for (const sd of schemaDirs) {
+			const dir = join(root, sd, "database");
+			if (!existsSync(dir)) continue;
+			if (!isPathInsideRoot(root, dir, true)) continue;
+			let names: string[];
+			try {
+				if (!statSync(dir).isDirectory()) continue;
+				names = readdirSync(dir)
+					.filter((name) => /\.sql$/i.test(name))
+					.sort((a, b) => a.localeCompare(b));
+			} catch {
+				continue;
+			}
+			for (const name of names) {
+				const full = join(dir, name);
+				try {
+					if (!isPathInsideRoot(root, full, true)) continue;
+					if (!statSync(full).isFile()) continue;
+				} catch {
+					continue;
+				}
+				const key = fileKey(full);
+				if (seen.has(key)) continue;
+				seen.add(key);
+				found.push(full);
+			}
 		}
-		if (/seed|fixture|data/i.test(name)) seeds.push(full);
-		else ddls.push(full);
 	}
-	return [...ddls, ...seeds];
+	return found.sort((a, b) => {
+		const baseA = basename(a);
+		const baseB = basename(b);
+		const aSeed = /seed|fixture|data/i.test(baseA) ? 1 : 0;
+		const bSeed = /seed|fixture|data/i.test(baseB) ? 1 : 0;
+		return aSeed - bSeed || baseA.localeCompare(baseB) || a.localeCompare(b);
+	});
 }
 
 function dbChangeSignature(db: Database): { totalChanges: number; schemaVersion: number } {
@@ -828,8 +867,14 @@ const SSL_DS_ERROR =
 const SSL_BODY_START_RE =
 	/^:(?:DECLARE|RETURN|IF|ELSE|ELSEIF|ENDIF|FOR|NEXT|WHILE|ENDWHILE|TRY|CATCH|ENDTRY|PROCEDURE|ENDPROC|BEGINCASE|CASE|OTHERWISE|ENDCASE|DEFAULT|CLASS|INHERIT|INCLUDE|REGION|ENDREGION|EXITFOR|EXITWHILE|LOOP|PARAMETERS)\b/i;
 
+const SQL_CALL_KEYWORD_RE = /^(?:SELECT|VALUES|WITH|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|REPLACE|PRAGMA|EXPLAIN)\b/i;
+
 function looksLikeSslDataSource(raw: string, bodySql: string): boolean {
-	if (SSL_BODY_START_RE.test(bodySql) || /^[A-Za-z_][A-Za-z0-9_]*\s*:=/.test(bodySql)) {
+	if (
+		SSL_BODY_START_RE.test(bodySql) ||
+		/^[A-Za-z_][A-Za-z0-9_]*\s*:=/.test(bodySql) ||
+		(!SQL_CALL_KEYWORD_RE.test(bodySql) && /^[A-Za-z_][A-Za-z0-9_.]*\s*\(/.test(bodySql))
+	) {
 		return true;
 	}
 	if (!bodySql) {
@@ -1234,7 +1279,7 @@ export async function runLocalSqlDataSourceAsync(
 		try {
 			const writePromise = (async () => {
 				try {
-					proc.stdin.write(JSON.stringify(options));
+					await proc.stdin.write(JSON.stringify(options));
 					await proc.stdin.end();
 				} catch {
 					// Ignore EPIPE when worker exits or is killed early.

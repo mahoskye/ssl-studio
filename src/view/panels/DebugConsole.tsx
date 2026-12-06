@@ -6,7 +6,13 @@ import { baseName } from "../../shared/paths";
 import { copyText } from "../commands";
 import { clearDebugConsole, debug, evaluateRepl, setDebug, type DebugConsoleTab } from "../debug/store";
 import { Icon } from "../Icon";
-import { notify, openFile } from "../state";
+import { folderForPath, isMultiRootWorkspace, notify, openFile, relativeInWorkspace, state } from "../state";
+
+/** Formats a Debug Console source jump label with `<folder>/<basename>` disambiguation in multi-root workspaces (C2-D11). */
+export function debugConsoleSourceLabel(path: string): string {
+	const owner = isMultiRootWorkspace() ? folderForPath(path) : null;
+	return owner ? `${owner.name}/${baseName(path)}` : baseName(path);
+}
 
 const GRID_PAGE_SIZE = 200;
 const SUBTABS: readonly DebugConsoleTab[] = ["console", "result", "sql", "diff"];
@@ -160,6 +166,10 @@ export function DebugConsole() {
 		return res.rows.slice(start, start + GRID_PAGE_SIZE).map((row, idx) => ({ row, absIndex: start + idx }));
 	});
 
+	const sourceLinkLabel = (p: string) => debugConsoleSourceLabel(p);
+	const sourceLinkTitle = (p: string, line: number) =>
+		`${state.workspace ? relativeInWorkspace(p) : p}:${line}`;
+
 	return (
 		<div class="debug-console-root">
 			<div class="debug-subtabs-bar">
@@ -258,9 +268,10 @@ export function DebugConsole() {
 												<button
 													type="button"
 													class="debug-log-link"
+													title={sourceLinkTitle(entry.path!, entry.line!)}
 													onClick={() => void openFile(entry.path!, { reveal: { line: entry.line!, column: 1 } })}
 												>
-													{baseName(entry.path!)}:{entry.line}
+													{sourceLinkLabel(entry.path!)}:{entry.line}
 												</button>
 											</Show>
 										</div>

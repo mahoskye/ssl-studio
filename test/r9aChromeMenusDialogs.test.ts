@@ -95,6 +95,19 @@ class FakeTextAreaElement extends FakeElement {
 	}
 }
 
+// Capture ALL original globals BEFORE installing shims so afterAll restores/deletes cleanly (3-OS CI isolation; T-04).
+const R9A_GLOBAL_KEYS = [
+	"HTMLElement",
+	"Element",
+	"HTMLInputElement",
+	"HTMLTextAreaElement",
+	"localStorage",
+	"window",
+	"document",
+	"self",
+] as const;
+const savedR9aGlobals: [string, boolean, unknown][] = R9A_GLOBAL_KEYS.map((k) => [k, k in globalThis, (globalThis as any)[k]]);
+
 if (typeof (globalThis as any).HTMLElement === "undefined") {
 	(globalThis as any).HTMLElement = FakeElement;
 	(globalThis as any).Element = FakeElement;
@@ -133,6 +146,7 @@ if (typeof (globalThis as any).document === "undefined") {
 		getElementById: () => null,
 		createElement: () => new FakeElement("div"),
 		querySelector: () => null,
+		querySelectorAll: () => [],
 		addEventListener() {},
 		removeEventListener() {},
 	};
@@ -140,6 +154,14 @@ if (typeof (globalThis as any).document === "undefined") {
 if (typeof (globalThis as any).self === "undefined") {
 	(globalThis as any).self = globalThis;
 }
+
+afterAll(() => {
+	storage.clear();
+	for (const [k, existed, val] of savedR9aGlobals) {
+		if (existed) (globalThis as any)[k] = val;
+		else delete (globalThis as any)[k];
+	}
+});
 
 const makeUri = (scheme: string, fsPath: string) => {
 	const normalized = fsPath.replace(/\\/g, "/");
@@ -423,10 +445,10 @@ describe("R9A P1 — modal.tsx portaling, stacked isolation, IME safety, and foc
 	test("questions and picks are asked; a sheet the person works in is not", () => {
 		const modal = readSrc("../src/view/modal.tsx");
 		expect(modal).toContain('<div class="overlay-asked" ref={overlay}>');
-		expect(modal).toContain('<div class="overlay-shade" onMouseDown={() => props.onClose()} />');
+		expect(modal).toMatch(/<div\s+class="overlay-shade"[\s\S]*?e\.preventDefault\(\);[\s\S]*?props\.onClose\(\);/);
 		expect(modal).toContain('<div class={["overlay", "asked", { top: props.top }]}>{renderDialog()}</div>');
-		// The sheet's own shape is as it was: one overlay that is its own shade.
-		expect(modal).toContain('<div class={["overlay", { top: props.top }]} ref={overlay} onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}>');
+		// The sheet's own shape is as it was: one overlay that is its own shade (preventing default mousedown blur).
+		expect(modal).toMatch(/class=\{\["overlay", \{ top: props\.top \}]\}[\s\S]*?ref=\{overlay\}[\s\S]*?e\.target === e\.currentTarget[\s\S]*?e\.preventDefault\(\);[\s\S]*?props\.onClose\(\);/);
 
 		const opens = (src: string) => src.match(/<Modal\b[^>]*>/g) ?? [];
 		const dialogs = opens(readSrc("../src/view/dialogs.tsx"));
@@ -709,8 +731,8 @@ describe("R9A P1 — languages, monaco, StatusBar, EditorGroup cursor sync, file
 		expect(wSrc).toContain("() => state.workspace?.root ?? \"\"");
 		expect(wSrc).toContain("backend.recent().catch(() => [] as string[])");
 		expect(wSrc).toContain("const mod = loaded() ?? (await commandsPromise);");
-		// <kbd>{keys("open-folder")}</kbd> must appear BEFORE "Return to {state.workspace!.name}"
-		expect(wSrc.indexOf('<kbd>{keys("open-folder")}</kbd>')).toBeLessThan(wSrc.indexOf("Return to {state.workspace!.name}"));
+		// <kbd>{keys("open-folder")}</kbd> must appear BEFORE "Return to {ws().name}"
+		expect(wSrc.indexOf('<kbd>{keys("open-folder")}</kbd>')).toBeLessThan(wSrc.indexOf("Return to {ws().name}"));
 	});
 });
 

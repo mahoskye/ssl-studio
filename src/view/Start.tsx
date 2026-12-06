@@ -51,7 +51,7 @@ export function Start() {
 	};
 	const name = () =>
 		isMultiRootWorkspace()
-			? state.workspace!.name
+			? state.workspace?.name || "SSL Studio"
 			: state.project?.name?.trim() || (state.workspace ? state.workspace.name || baseName(state.workspace.root) : "SSL Studio");
 	const subtitle = () => {
 		if (isMultiRootWorkspace()) {

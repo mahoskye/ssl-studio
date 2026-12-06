@@ -6,7 +6,7 @@
 import { Icon } from "../Icon";
 import { FileMark } from "../FileMark";
 import { Menu, type MenuItem } from "../Menu";
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "../editor/monaco";
 import { symbolPath } from "../editor/regions";
@@ -14,7 +14,7 @@ import { session } from "../lsp/session";
 import type { DocFile, SearchHit } from "../../shared/protocol";
 import { backend } from "../backend";
 import { choose, quickPick } from "../dialogs";
-import { activePath, canonical, displayName, documents, fileChangedOnDisk, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, notify, openFile, openToSide, relativeInWorkspace, save, saveAll, setState, state, workspaceKey } from "../state";
+import { activePath, canonical, displayName, documents, fileChangedOnDisk, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isUntitled, notify, onWorkspaceFullReset, openFile, openToSide, relativeInWorkspace, save, saveAll, setState, state, workspaceFolders, workspaceKey } from "../state";
 import { baseName, isInside, relativeTo } from "../../shared/paths";
 import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { createMultiRootFileFilter, folderPattern } from "../../shared/fileGlob";
@@ -264,6 +264,16 @@ const openMdSpanCache = new Map<string, { version: number; spans: Map<number, Te
 let latest = 0;
 let lastWorkspaceKey: string | undefined;
 let lastFolderSig: string | undefined;
+let lastWorkspaceRoots = new Set<string>();
+
+// Synchronously clear workspace-scoped search state on full workspace switch/close (C2-D5),
+// while preserving active query & hits across live mutations like Save Workspace As… and Primary switches.
+onWorkspaceFullReset(() => {
+	lastWorkspaceKey = undefined;
+	lastFolderSig = undefined;
+	lastWorkspaceRoots = new Set<string>();
+	resetSearchState();
+});
 
 /** Steps forward (F4) or backward (Shift+F4) through visible search results from anywhere in the IDE. */
 export function stepSearchResult(dir: 1 | -1): boolean {
@@ -605,23 +615,36 @@ const docsIncludeGlob = () =>
 /** What a search looks in to look in the project's documents only, or every Markdown file where the documents are the workspace's own folder. */
 export const docsFolderGlob = () => docsGlob() || "**/*.md";
 
-export function Search() {
-	let input!: HTMLInputElement;
+export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
+	let input = (props?.initialInputEl ?? undefined) as HTMLInputElement;
 	let historyIdx = -1;
 	let historyDraft = "";
 
 	const currentWsKey = createMemo(() => workspaceKey() ?? "");
+	const currentWsRoots = createMemo(() => workspaceFolders().map((f) => canonical(f.path)));
 	createEffect(
-		() => currentWsKey(),
-		(nextKey) => {
+		() => [currentWsKey(), currentWsRoots()] as const,
+		([nextKey, nextRoots]) => {
 			if (lastWorkspaceKey === undefined) {
 				lastWorkspaceKey = nextKey;
+				lastWorkspaceRoots = new Set(nextRoots);
 				return;
 			}
 			if (nextKey !== lastWorkspaceKey) {
+				const overlaps =
+					Boolean(nextKey) &&
+					lastWorkspaceRoots.size > 0 &&
+					nextRoots.some((r) => lastWorkspaceRoots.has(r));
 				lastWorkspaceKey = nextKey;
-				lastFolderSig = undefined;
-				resetSearchState();
+				lastWorkspaceRoots = new Set(nextRoots);
+				// Preserve active results across live key transitions sharing open roots (Save Workspace As…, untitled Primary switch);
+				// reset cleanly when closing or switching to an unrelated workspace (C2-D5).
+				if (!overlaps) {
+					lastFolderSig = undefined;
+					resetSearchState();
+				}
+			} else {
+				lastWorkspaceRoots = new Set(nextRoots);
 			}
 		},
 	);
@@ -640,8 +663,9 @@ export function Search() {
 			if (sig === lastFolderSig) return;
 			lastFolderSig = sig;
 			// When a secondary folder is removed in place in a multi-root workspace, drop stale out-of-workspace hits.
-			const keepPath = (p: string) => isUntitled(p) || isInsideWorkspace(p);
-			const next = pruneSearchHitsToWorkspace(hits(), marks(), keepPath);
+			const ws = snapshot(state).workspace;
+			const keepPath = (p: string) => isUntitled(p) || isInsideWorkspace(p, ws);
+			const next = untrack(() => pruneSearchHitsToWorkspace(hits(), marks(), keepPath));
 			if (next.pruned) {
 				setHits(next.hits);
 				setMarks(next.marks);
@@ -1101,16 +1125,18 @@ export function Search() {
 		(tick) => {
 			if (!tick) return;
 			if (!consumeScopeRunTick()) return;
-			const q = typed();
-			if (!q) return;
-			void run({
-				query: q,
-				include: include(),
-				exclude: exclude(),
-				choosing: choosing(),
-				ticketScopeKey: ticketScopeKey(),
-				openEditorsOnly: openEditorsOnly(),
-				record: false,
+			untrack(() => {
+				const q = typed();
+				if (!q) return;
+				void run({
+					query: q,
+					include: include(),
+					exclude: exclude(),
+					choosing: choosing(),
+					ticketScopeKey: ticketScopeKey(),
+					openEditorsOnly: openEditorsOnly(),
+					record: false,
+				});
 			});
 		},
 	);
@@ -1129,7 +1155,7 @@ export function Search() {
 				input.select();
 			});
 			if (wanted.preserveScope) {
-				void run({ query: wanted.query });
+				void untrack(() => run({ query: wanted.query }));
 				return;
 			}
 			const nextRegex = Boolean(wanted.regex);
@@ -1146,17 +1172,19 @@ export function Search() {
 			setInclude(nextInc);
 			setExclude(nextExc);
 			setChoosing(nextChoosing);
-			void run({
-				query: wanted.query,
-				regex: nextRegex,
-				wholeWord: nextWhole,
-				caseSensitive: nextCase,
-				include: nextInc,
-				exclude: nextExc,
-				choosing: nextChoosing,
-				ticketScopeKey: null,
-				openEditorsOnly: false,
-			});
+			void untrack(() =>
+				run({
+					query: wanted.query,
+					regex: nextRegex,
+					wholeWord: nextWhole,
+					caseSensitive: nextCase,
+					include: nextInc,
+					exclude: nextExc,
+					choosing: nextChoosing,
+					ticketScopeKey: null,
+					openEditorsOnly: false,
+				}),
+			);
 		},
 	);
 	// A switch changes what the results on screen mean, so they are fetched again.
@@ -1275,11 +1303,12 @@ export function Search() {
 				else list.set(line.path, [line]);
 			}
 			let sslChecked = 0;
+			const curRoot = () => snapshot(state).workspace?.root ?? "";
 			for (const [path, lines] of list) {
-				if (mine !== placesSeq || (state.workspace?.root ?? "") !== startRoot) return out;
+				if (mine !== placesSeq || curRoot() !== startRoot) return out;
 				if (/\.(md|markdown)$/i.test(path)) {
 					const text = await currentTextFor(path);
-					if (!text || mine !== placesSeq || (state.workspace?.root ?? "") !== startRoot) continue;
+					if (!text || mine !== placesSeq || curRoot() !== startRoot) continue;
 					const mdSymbols = outline("markdown", text);
 					for (const line of lines) {
 						const trail: string[] = [];
@@ -1300,7 +1329,7 @@ export function Search() {
 				}
 				if (/\.(csv|tsv|tab)$/i.test(path)) {
 					const text = await currentTextFor(path);
-					if (!text || mine !== placesSeq || (state.workspace?.root ?? "") !== startRoot) continue;
+					if (!text || mine !== placesSeq || curRoot() !== startRoot) continue;
 					for (const line of lines) {
 						const crumb = csvBreadcrumbForLine(text, line.line, line.matches[0]?.column ?? 1, path);
 						if (crumb) out.set(`${path}:${line.line}`, crumb);
@@ -1309,7 +1338,7 @@ export function Search() {
 				}
 				if (/\.plan\.json$/i.test(path)) {
 					const text = await currentTextFor(path);
-					if (!text || mine !== placesSeq || (state.workspace?.root ?? "") !== startRoot) continue;
+					if (!text || mine !== placesSeq || curRoot() !== startRoot) continue;
 					const parsed = parsePlan(text);
 					if (!parsed.plan) continue;
 					const nLines = nodeLines(text, parsed.plan);
@@ -1339,9 +1368,9 @@ export function Search() {
 				if (!/\.(ssl|srvscr|ds)$/i.test(path) || sslChecked >= 60) continue;
 				sslChecked++;
 				const text = await currentTextFor(path);
-				if (!text || mine !== placesSeq || (state.workspace?.root ?? "") !== startRoot) continue;
+				if (!text || mine !== placesSeq || curRoot() !== startRoot) continue;
 				const symbols = await session.scratchSymbols(text).catch(() => []);
-				if (mine !== placesSeq || (state.workspace?.root ?? "") !== startRoot) return out;
+				if (mine !== placesSeq || curRoot() !== startRoot) return out;
 				for (const line of lines) {
 					out.set(
 						`${path}:${line.line}`,

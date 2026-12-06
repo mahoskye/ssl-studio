@@ -28,6 +28,7 @@ import {
 	extractSqlPlaceholders,
 	formatDebugCell,
 	formatDebugValue,
+	resolveAutoDebugBackend,
 	validateDebugServerUrl,
 	type DebugBackendKind,
 	type DebugEvent,
@@ -57,7 +58,7 @@ afterEach(() => {
 });
 
 afterAll(() => {
-	rmSync(rootTmp, { recursive: true, force: true });
+	rmSync(rootTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 async function withTempDirs<T>(fn: (d: { config: string; data: string; state: string }) => Promise<T>): Promise<T> {
@@ -614,8 +615,8 @@ describe("2-way pairwise knob matrix across backends, targets, auth, rollback, t
 		writeFileSync(sqlDs, ":NULLASBLANK := true;\nINSERT INTO ITEMS VALUES ('P-2', 20);\nSELECT ID, QTY FROM ITEMS ORDER BY ID;\n");
 		writeFileSync(sqlFile, "SELECT COUNT(*) AS N FROM sqlite_master WHERE type = 'table' AND name IN ('ITEMS', 'EXTRA');");
 
-		// Auto-discovery must stay Primary-only (Q7)
-		expect(discoverWorkspaceSqlFixtures(wsPrimary, "schema")).toEqual([primaryDdl, primarySeed]);
+		// Auto-discovery scans open workspace roots (`<schema>/database/*.sql`), DDL before seeds (C2-D4 / REQ-05)
+		expect(discoverWorkspaceSqlFixtures([wsPrimary, wsSecondary], "schema", wsPrimary)).toEqual([primaryDdl, primarySeed]);
 
 		let lastReq: { path: string; auth: string | null; tokenHdr: string | null; body: any } | null = null;
 		const bridge = trackServer(
@@ -669,17 +670,15 @@ describe("2-way pairwise knob matrix across backends, targets, auth, rollback, t
 				),
 			);
 
-			const resolveEffectiveBackend = (row: PairwiseRow): DebugBackendKind => {
-				const isSqlTarget = row.targetKind === "sql-ds" || row.targetKind === "sql-file";
-				if (row.defaultBackend === "local-sql" && isSqlTarget) return "local-sql";
-				if (row.defaultBackend === "starlims-http" && row.targetKind !== "sql-file") return "starlims-http";
-				if (row.defaultBackend === "dap-stdio") return "dap-stdio";
-				return isSqlTarget ? "local-sql" : "starlims-http";
-			};
-
 			for (let idx = 0; idx < PAIRWISE_CASES.length; idx++) {
 				const row = PAIRWISE_CASES[idx]!;
-				const backend = resolveEffectiveBackend(row);
+				const isSqlTarget = row.targetKind === "sql-ds" || row.targetKind === "sql-file";
+				const backend = resolveAutoDebugBackend({
+					target: { isSqlTarget, isStandaloneSql: row.targetKind === "sql-file" },
+					defaultBackend: row.defaultBackend === "auto" ? undefined : row.defaultBackend,
+					serverUrl: `http://127.0.0.1:${bridge.port}`,
+					adapterCommand: process.execPath,
+				});
 				const targetPath =
 					row.targetKind === "ssl-script"
 						? sslScript
@@ -1618,6 +1617,429 @@ process.stdin.on("data", (c: Buffer) => reader(c));
 				expect(afterClose.breakpoints).toEqual([]);
 			} finally {
 				be2.dispose();
+			}
+		});
+	});
+});
+
+describe("Cycle 2 QA Ratchets (C2-D1, C2-D2, C2-D3, C2-D4, C2-D7, C2-D10)", () => {
+	test("[REQ-05] [REQ-24] [KNOB-12] [C2-D1] multi-root SQL fixture discovery uses true Primary folder even at non-zero index", async () => {
+		await withTempDirs(async () => {
+			const wsBase = mkdtempSync(join(rootTmp, "c2-d1-"));
+			const secDir = join(wsBase, "shared-sec");
+			const primDir = join(wsBase, "app-prim");
+			mkdirSync(join(secDir, "schema", "database"), { recursive: true });
+			mkdirSync(join(primDir, "custom", "database"), { recursive: true });
+			mkdirSync(join(primDir, "schema", "database"), { recursive: true });
+			mkdirSync(join(primDir, ".ssl-studio"), { recursive: true });
+			writeFileSync(join(primDir, ".ssl-studio", "project.toml"), '[folders]\nschema = "custom"\n');
+
+			const secDdl = join(secDir, "schema", "database", "01_sec.sql");
+			const primCustomDdl = join(primDir, "custom", "database", "02_prim_custom.sql");
+			const primStaleSchemaDdl = join(primDir, "schema", "database", "99_stale_ignored.sql");
+			writeFileSync(secDdl, "CREATE TABLE SEC_T (ID INT);\n");
+			writeFileSync(primCustomDdl, "CREATE TABLE PRIM_T (ID INT);\n");
+			writeFileSync(primStaleSchemaDdl, "CREATE TABLE STALE_T (ID INT);\n");
+
+			// Explorer order: [secDir (index 0), primDir (index 1, Primary with schema="custom")]
+			const found = (discoverWorkspaceSqlFixtures as any)([secDir, primDir], "custom", primDir) as string[];
+			expect(found).toContain(secDdl);
+			expect(found).toContain(primCustomDdl);
+			// Primary must honor its configured `custom` schema folder without pulling stale `schema/database`
+			expect(found).not.toContain(primStaleSchemaDdl);
+
+			// End-to-end backend workspace with Primary at index 1
+			const wsFile = join(wsBase, "reordered.ssl-workspace");
+			writeFileSync(
+				wsFile,
+				JSON.stringify({
+					folders: [
+						{ path: secDir, name: "Shared" },
+						{ path: primDir, name: "Bench App", primary: true },
+					],
+				}),
+			);
+			const events: { event: string; payload: any }[] = [];
+			const host: Host = {
+				app: "test",
+				kind: "browser",
+				emit: (event, payload) => void events.push({ event, payload }),
+				pick: async () => null,
+				trash: async () => {},
+				quit: () => {},
+			};
+			const be = createBackend(host, wsFile);
+			await be.ready;
+			try {
+				const health = await be.api.debugHealth("local-sql");
+				expect(health.ok).toBe(true);
+				expect(health.message).toContain("2 workspace SQL fixtures");
+
+				const queryPath = join(primDir, "check.sql");
+				writeFileSync(
+					queryPath,
+					"SELECT name FROM sqlite_master WHERE type='table' AND name IN ('SEC_T','PRIM_T','STALE_T') ORDER BY name;",
+				);
+				const st = await be.api.debugLaunch({
+					backend: "local-sql",
+					targetKind: "sql",
+					path: queryPath,
+					parameters: [],
+					rollback: true,
+				});
+				expect(st.phase).toBe("stopped");
+				const resEvt = events.find((e) => e.event === "debug" && e.payload?.type === "result");
+				expect(resEvt?.payload?.result?.rows).toEqual([["PRIM_T"], ["SEC_T"]]);
+			} finally {
+				be.dispose();
+			}
+		});
+	});
+
+	test("[REQ-04] [REQ-07] [ERR-04] [C2-D2] [P2-D1] .ds directive scanner preserves :NULLASBLANK after :DEFAULT while keeping SSL-mode .ds fail-closed", () => {
+		const dsWithDeclare = [
+			"/* Bench Data Source - synthetic QA sample;",
+			":PARAMETERS sStatus;",
+			':DEFAULT sStatus, "ACTIVE";',
+			":DECLARE sUnused;",
+			":NULLASBLANK := true;",
+			"SELECT UNIT_CODE, LAST_NOTE FROM LAB_UNITS WHERE STATUS = ?sStatus? ORDER BY UNIT_CODE;",
+		].join("\n");
+
+		// With LSP-provided sqlStartLine (0-based line 5), full header skips :DEFAULT and :DECLARE and preserves :NULLASBLANK
+		const withLsp = stripSqlDataSourceDirectives(dsWithDeclare, 5);
+		expect(withLsp.nullAsBlank).toBe(true);
+		expect(withLsp.sql).toStartWith("SELECT UNIT_CODE");
+
+		// Without LSP sqlStartLine (offline fallback), :PARAMETERS + :DEFAULT (incl. quoted semicolons) + :NULLASBLANK := .T. parse cleanly
+		const dsFallback = [
+			"/* Bench Data Source - synthetic QA sample;",
+			":PARAMETERS sStatus, sSep;",
+			':DEFAULT sStatus, "ACTIVE";',
+			':DEFAULT sSep, "a;b";',
+			":NULLASBLANK := .T.;",
+			"SELECT UNIT_CODE, LAST_NOTE FROM LAB_UNITS WHERE STATUS = ?sStatus? ORDER BY UNIT_CODE;",
+		].join("\n");
+		const withoutLsp = stripSqlDataSourceDirectives(dsFallback);
+		expect(withoutLsp.nullAsBlank).toBe(true);
+		expect(withoutLsp.sql).toStartWith("SELECT UNIT_CODE");
+
+		// End-to-end local SQL run verifies nullAsBlank rendering & nullCells preservation
+		const wsDir = mkdtempSync(join(rootTmp, "c2-d2-"));
+		const fixPath = join(wsDir, "01_units.sql");
+		writeFileSync(
+			fixPath,
+			"CREATE TABLE LAB_UNITS (UNIT_CODE TEXT, STATUS TEXT, LAST_NOTE TEXT);\nINSERT INTO LAB_UNITS VALUES ('EQ-01', 'ACTIVE', NULL);\n",
+		);
+		const out = runLocalSqlDataSource({
+			sqlText: dsWithDeclare,
+			isDataSource: true,
+			sqlStartLine: 5,
+			parameters: [{ name: "sStatus", type: "string", value: "ACTIVE" }],
+			fixturePaths: [fixPath],
+			workspaceRoot: wsDir,
+			rollback: true,
+		});
+		expect(out.result.nullAsBlank).toBe(true);
+		expect(out.result.rows).toEqual([["EQ-01", ""]]);
+		expect(out.result.nullCells).toEqual([[false, true]]);
+
+		// Valid SQL starting with SELECT(...) or VALUES(...) after :DEFAULT MUST still run (not mislabeled as SSL!)
+		for (const validSql of [
+			':PARAMETERS sX;\n:DEFAULT sX, "A";\n:NULLASBLANK := .T.;\nSELECT(1) AS N;',
+			':PARAMETERS sX;\n:DEFAULT sX, "A";\nVALUES(1, 2);',
+		]) {
+			const res = runLocalSqlDataSource({
+				sqlText: validSql,
+				isDataSource: true,
+				parameters: [{ name: "sX", type: "string", value: "A" }],
+				fixturePaths: [],
+				workspaceRoot: wsDir,
+				rollback: true,
+			});
+			expect(res.result.rowCount).toBe(1);
+		}
+
+		// P2-D1: SSL-mode .ds files without LSP sqlStartLine MUST still throw SSL_DS_ERROR (never fall through to SQLite syntax errors!)
+		for (const sslDs of [
+			':PARAMETERS sStatus;\n:DEFAULT sStatus, "ACTIVE";\nSQLExecute("SELECT 1");',
+			':PARAMETERS sStatus;\n:DECLARE aRows;\nDoProc("MyProc", {sStatus});',
+			":DECLARE aRows;",
+			":INCLUDE Common;",
+		]) {
+			expect(() =>
+				runLocalSqlDataSource({
+					sqlText: sslDs,
+					isDataSource: true,
+					parameters: [],
+					fixturePaths: [],
+					workspaceRoot: wsDir,
+					rollback: true,
+				}),
+			).toThrow(/written in SSL, not SQL/i);
+		}
+	});
+
+	test("[ERR-09] [ERR-10] [CTR-07] [C2-D3] DAP and Local SQL runner swallow async stdin EPIPE rejections without unhandledRejection", async () => {
+		const wsDir = mkdtempSync(join(rootTmp, "c2-d3-"));
+		const scriptPath = join(wsDir, "Quick.ssl");
+		writeFileSync(scriptPath, ":RETURN 1;\n");
+		const fastExitScript = join(wsDir, "fast-exit.ts");
+		// Immediately exits without reading stdin so writing frames/closing stdin can trigger EPIPE.
+		writeFileSync(fastExitScript, "process.exit(0);\n");
+
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const wsFiles = new WorkspaceFiles(wsDir);
+			const mgr = trackManager(
+				new DebugManager(
+					() => {},
+					() => ({ root: wsFiles.root, roots: [wsFiles.root], inside: (p) => wsFiles.inside(p), schemaFolder: "schema" }),
+				),
+			);
+			mgr.configure({ adapterCommand: process.execPath, adapterArgs: [fastExitScript] });
+			await expect(
+				mgr.launch({
+					backend: "dap-stdio",
+					targetKind: "script",
+					path: scriptPath,
+					parameters: [],
+				}),
+			).rejects.toThrow(/exited|stopped|failed/i);
+			expect(mgr.currentState().phase).toBe("failed");
+
+			// Also verify sendDapRequestOn & disconnectDapProc handle async-rejecting FileSink write/end promises without unhandledRejection.
+			let resolveExited!: () => void;
+			const fakeProc: any = {
+				exitCode: null,
+				signalCode: null,
+				killed: false,
+				stdin: {
+					write: () => Promise.reject(Object.assign(new Error("EPIPE: broken pipe"), { code: "EPIPE" })),
+					end: () => Promise.reject(Object.assign(new Error("EPIPE: broken pipe"), { code: "EPIPE" })),
+				},
+				kill: () => {
+					fakeProc.killed = true;
+					resolveExited();
+				},
+				exited: new Promise<number>((r) => {
+					resolveExited = () => r(0);
+				}),
+			};
+			await expect((mgr as any).sendDapRequestOn(fakeProc, "threads", {}, 500)).rejects.toThrow(/Failed writing DAP|EPIPE/);
+			await (mgr as any).disconnectDapProc(fakeProc, "fake-dap");
+			await Bun.sleep(30);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	});
+
+	test("[REQ-24] [STATE-11] [CTR-09] [C2-D4] DebugStateStore rejects late saves keyed by Primary root after switching to saved .ssl-workspace sharing Primary, and prunes removed-root recentParams", async () => {
+		await withTempDirs(async () => {
+			const wsBase = mkdtempSync(join(rootTmp, "c2-d4-"));
+			const dirA = join(wsBase, "app-a");
+			const dirB = join(wsBase, "lib-b");
+			mkdirSync(dirA, { recursive: true });
+			mkdirSync(dirB, { recursive: true });
+			const fileA = join(dirA, "Main.ssl");
+			const fileB = join(dirB, "Lib.ssl");
+			writeFileSync(fileA, ":RETURN 1;\n");
+			writeFileSync(fileB, ":RETURN 2;\n");
+			const wsFile = join(wsBase, "team.ssl-workspace");
+			writeFileSync(wsFile, JSON.stringify({ folders: [{ path: dirA, primary: true }, { path: dirB }] }));
+
+			const host: Host = {
+				app: "test",
+				kind: "browser",
+				emit: () => {},
+				pick: async () => null,
+				trash: async () => {},
+				quit: () => {},
+			};
+			const be = createBackend(host, wsFile);
+			await be.ready;
+			try {
+				await be.api.debugPersistedSave(
+					{
+						breakpoints: [{ id: "ws-bp", path: fileA, line: 1, enabled: true }],
+						watches: ["teamWatch"],
+						recentParams: {
+							[`${fileA}::`]: [{ name: "sA", type: "string", value: "keep" }],
+							[`${fileB}::`]: [{ name: "sB", type: "string", value: "drop" }],
+						},
+						selectedFixtures: null,
+					},
+					wsFile,
+				);
+
+				// Late/stale save from single-folder dirA (same Primary root as team.ssl-workspace!) MUST be rejected!
+				await be.api.debugPersistedSave(
+					{
+						breakpoints: [],
+						watches: ["staleFromDirA"],
+						recentParams: {},
+						selectedFixtures: [],
+					},
+					dirA,
+				);
+				const afterStale = await be.api.debugPersistedLoad(wsFile);
+				expect(afterStale.watches).toEqual(["teamWatch"]);
+				expect(afterStale.breakpoints).toHaveLength(1);
+				expect(afterStale.selectedFixtures).toBeNull();
+
+				// Removing dirB must also prune dirB's recentParams entries on disk
+				await be.api.removeWorkspaceFolder(dirB);
+				const afterPrune = await be.api.debugPersistedLoad(wsFile);
+				expect(Object.keys(afterPrune.recentParams)).toEqual([`${fileA}::`]);
+			} finally {
+				be.dispose();
+			}
+		});
+	});
+
+	test("[REQ-11] [REQ-24] [CTR-08] [C2-D7] resolveWorkspacePath prioritizes active target owning root when duplicate relative paths exist across roots", async () => {
+		const wsBase = mkdtempSync(join(rootTmp, "c2-d7-"));
+		const rootA = join(wsBase, "root-a");
+		const rootB = join(wsBase, "root-b");
+		mkdirSync(join(rootA, "src", "Common"), { recursive: true });
+		mkdirSync(join(rootB, "src", "Common"), { recursive: true });
+		const helperA = join(rootA, "src", "Common", "Helper.ssl");
+		const helperB = join(rootB, "src", "Common", "Helper.ssl");
+		writeFileSync(helperA, ":PROCEDURE Run;\n:RETURN 'A';\n:ENDPROC;\n");
+		writeFileSync(helperB, ":PROCEDURE Run;\n:RETURN 'B';\n:ENDPROC;\n");
+
+		const bridge = trackServer(
+			Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch(req) {
+					const url = new URL(req.url);
+					if (url.pathname === "/health") return Response.json({ ok: true, production: false, environment: "DEV" });
+					return Response.json({
+						ok: true,
+						elapsedMs: 2,
+						traceFrames: [
+							{ step: 1, script: "Common.Helper", path: "src/Common/Helper.ssl", procedure: "Run", line: 2, locals: { origin: "B" } },
+						],
+					});
+				},
+			}),
+		);
+
+		const wsA = new WorkspaceFiles(rootA);
+		const wsB = new WorkspaceFiles(rootB);
+		const mgr = trackManager(
+			new DebugManager(
+				() => {},
+				() => ({
+					root: wsA.root,
+					roots: [wsA.root, wsB.root],
+					inside: (p) => {
+						try {
+							return wsA.inside(p);
+						} catch {
+							return wsB.inside(p);
+						}
+					},
+					relativeToOwner: (p) => (p.startsWith(wsB.root) ? "src/Common/Helper.ssl" : "src/Common/Helper.ssl"),
+				}),
+			),
+		);
+		mgr.configure({ serverUrl: `http://127.0.0.1:${bridge.port}`, serverAuthMode: "none" });
+		const st = await mgr.launch({
+			backend: "starlims-http",
+			targetKind: "script",
+			path: helperB,
+			procedure: "Run",
+			parameters: [],
+			traceMode: true,
+		});
+		expect(st.phase).toBe("replaying");
+		expect(st.frames[0]?.path).toBe(helperB);
+	});
+
+	test("[REQ-21] [STATE-10] [STATE-12] [C2-D10] backend rename and trash remap/remove DebugManager & DebugStateStore breakpoints and broadcast events", async () => {
+		await withTempDirs(async () => {
+			const wsDir = mkdtempSync(join(rootTmp, "c2-d10-"));
+			const srcDir = join(wsDir, "src");
+			mkdirSync(srcDir, { recursive: true });
+			const origFile = join(srcDir, "Orig.ssl");
+			const renamedFile = join(srcDir, "Renamed.ssl");
+			const dirOld = join(wsDir, "mod");
+			const dirNew = join(wsDir, "mod-moved");
+			mkdirSync(dirOld, { recursive: true });
+			const childOld = join(dirOld, "Child.ssl");
+			const childNew = join(dirNew, "Child.ssl");
+			writeFileSync(origFile, ":RETURN 1;\n");
+			writeFileSync(childOld, ":RETURN 2;\n");
+
+			const events: { event: string; payload: any }[] = [];
+			const trashed: string[] = [];
+			const host: Host = {
+				app: "test",
+				kind: "browser",
+				emit: (event, payload) => void events.push({ event, payload }),
+				pick: async () => null,
+				trash: async (p) => {
+					trashed.push(p);
+					rmSync(p, { recursive: true, force: true });
+				},
+				quit: () => {},
+			};
+			const be = createBackend(host, wsDir);
+			await be.ready;
+			try {
+				await be.api.debugSetBreakpoints(origFile, [{ id: "bp1", path: origFile, line: 1, enabled: true }]);
+				await be.api.debugSetBreakpoints(childOld, [{ id: "bp2", path: childOld, line: 1, enabled: true }]);
+				await be.api.debugPersistedSave(
+					{
+						breakpoints: [
+							{ id: "bp1", path: origFile, line: 1, enabled: true },
+							{ id: "bp2", path: childOld, line: 1, enabled: true },
+						],
+						watches: ["x"],
+						recentParams: {
+							[`${origFile}::`]: [{ name: "p", type: "string", value: "v" }],
+							[`${childOld}::`]: [{ name: "c", type: "string", value: "w" }],
+						},
+						selectedFixtures: null,
+					},
+					wsDir,
+				);
+
+				events.length = 0;
+				await be.api.rename(origFile, renamedFile);
+				await be.api.rename(dirOld, dirNew);
+
+				// Backend emitted breakpoint clears for old paths and remapped breakpoints for new paths
+				const bpEvents = events.filter((e) => e.event === "debug" && e.payload?.type === "breakpoints").map((e) => e.payload);
+				expect(bpEvents.some((e) => e.path === origFile && e.breakpoints.length === 0)).toBe(true);
+				expect(bpEvents.some((e) => e.path === renamedFile && e.breakpoints.length === 1)).toBe(true);
+				expect(bpEvents.some((e) => e.path === childOld && e.breakpoints.length === 0)).toBe(true);
+				expect(bpEvents.some((e) => e.path === childNew && e.breakpoints.length === 1)).toBe(true);
+
+				const afterRename = await be.api.debugPersistedLoad(wsDir);
+				expect(afterRename.breakpoints.map((b) => b.path).sort()).toEqual([childNew, renamedFile].sort());
+				expect(Object.keys(afterRename.recentParams).sort()).toEqual([`${childNew}::`, `${renamedFile}::`].sort());
+
+				// Trash renamedFile and directory dirNew
+				events.length = 0;
+				await be.api.trash(renamedFile);
+				await be.api.trash(dirNew);
+				expect(trashed).toEqual([renamedFile, dirNew]);
+
+				const trashBpEvents = events.filter((e) => e.event === "debug" && e.payload?.type === "breakpoints").map((e) => e.payload);
+				expect(trashBpEvents.some((e) => e.path === renamedFile && e.breakpoints.length === 0)).toBe(true);
+				expect(trashBpEvents.some((e) => e.path === childNew && e.breakpoints.length === 0)).toBe(true);
+
+				const afterTrash = await be.api.debugPersistedLoad(wsDir);
+				expect(afterTrash.breakpoints).toEqual([]);
+				expect(afterTrash.recentParams).toEqual({});
+			} finally {
+				be.dispose();
 			}
 		});
 	});

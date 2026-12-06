@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -6,8 +6,35 @@ import type { BackendEvents } from "../src/shared/protocol";
 import { parseWorkspaceFile, serializeWorkspaceFile } from "../src/shared/workspaceFile";
 import { createBackend, type Host } from "../src/bun/backend";
 import { markdownToDocx } from "../src/bun/docx";
+import { dirs } from "../src/bun/paths";
 
 const tempDirs: string[] = [];
+const origDirs = { config: dirs.config, data: dirs.data, state: dirs.state };
+
+function rmDirWithRetry(dir: string) {
+	for (let attempt = 0; attempt < 5; attempt++) {
+		try {
+			rmSync(dir, { recursive: true, force: true });
+			return;
+		} catch {
+			if (attempt === 4) return;
+			Bun.sleepSync(20);
+		}
+	}
+}
+
+beforeEach(() => {
+	const xdg = makeTempDir("ssl-studio-multiroot-xdg-");
+	const config = join(xdg, "config");
+	const data = join(xdg, "data");
+	const state = join(xdg, "state");
+	mkdirSync(config, { recursive: true });
+	mkdirSync(data, { recursive: true });
+	mkdirSync(state, { recursive: true });
+	dirs.config = config;
+	dirs.data = data;
+	dirs.state = state;
+});
 
 function makeTempDir(prefix = "ssl-studio-multiroot-"): string {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -67,13 +94,12 @@ function initTestRepo(cwd: string) {
 }
 
 afterEach(() => {
+	dirs.config = origDirs.config;
+	dirs.data = origDirs.data;
+	dirs.state = origDirs.state;
 	while (tempDirs.length) {
 		const dir = tempDirs.pop()!;
-		try {
-			rmSync(dir, { recursive: true, force: true });
-		} catch {
-			// Best-effort cleanup.
-		}
+		rmDirWithRetry(dir);
 	}
 });
 

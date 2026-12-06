@@ -125,6 +125,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		primaryRoot: () => workspace?.root ?? null,
 		workspaceFile: () => workspace?.workspaceFile ?? null,
 		isReadOnly: (p) => (workspace ? workspace.isReadOnly(p) : false),
+		isInsideWorkspace: (p) => Boolean(workspace?.isInside(p)),
 		hasFolder: (r) => Boolean(workspace?.findFolderByRoot(r)),
 		readWorkspaceFileSettings: async () => (workspace ? workspace.readWorkspaceFileSettings() : { held: {} }),
 		saveWorkspaceFileSettings: async (next) => {
@@ -136,6 +137,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		() => workspace?.root ?? null,
 		undefined,
 		(p) => (workspace ? workspace.isReadOnly(p) : false),
+		(dir) => (workspace ? workspace.holdsRoot(dir) : false),
 	);
 	// SSL_STUDIO_OPENCODE replaces the opencode command (tests use test/fake-opencode.ts).
 	const command = parseOpencodeCommandEnv(process.env.SSL_STUDIO_OPENCODE);
@@ -162,6 +164,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					const owner = ws.findOwner(p);
 					return owner ? relative(owner.path, p) : relative(ws.root, p);
 				},
+				ownerRootOf: (p) => ws.findOwner(p)?.path,
 				schemaFolder: projectSchemaFolder,
 			};
 		},
@@ -489,7 +492,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 
 		const snapshot = nextWs.toWorkspace();
 		if (opts.emitChanged !== false && !isStale()) {
-			host.emit("workspaceChanged", { workspace: snapshot });
+			host.emit("workspaceChanged", { workspace: snapshot, reason: "reset" });
 		}
 		if (opts.missingFolders?.length && !isStale()) {
 			host.emit("notice", {
@@ -667,7 +670,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			}
 		}
 		if (disposed || workspace !== ws) return snap;
-		host.emit("workspaceChanged", { workspace: snap });
+		host.emit("workspaceChanged", { workspace: snap, reason: "mutation" });
 		if (opts.restartLsp && !disposed && workspace === ws) {
 			await api.lspRestart();
 		}
@@ -771,7 +774,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			terminals.disposeAll();
 			await debug.workspaceChanged().catch(() => {});
 			await agent.workspaceChanged(true).catch(() => {});
-			if (!disposed) host.emit("workspaceChanged", { workspace: null });
+			if (!disposed) host.emit("workspaceChanged", { workspace: null, reason: "reset" });
 		},
 		newWindow: async (target) => {
 			if (!host.newWindow) return false;
@@ -836,6 +839,12 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					} catch {
 						// Directory move or unreadable target; ignore history seed.
 					}
+				}
+			}
+			if (!disposed && workspace === ws) {
+				await debug.remapBreakpointsForPath(fromFull, toFull).catch(() => {});
+				if (debugStore && workspace === ws) {
+					await debugStore.remapPath(fromFull, toFull).catch(() => {});
 				}
 			}
 		},
@@ -1129,6 +1138,12 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const full = ws.assertWritable(path);
 			rejectRoot(ws, full, "trash");
 			await ws.alone(full, () => host.trash(full));
+			if (!disposed && workspace === ws) {
+				await debug.removeBreakpointsForPath(full).catch(() => {});
+				if (debugStore && workspace === ws) {
+					await debugStore.removePath(full).catch(() => {});
+				}
+			}
 		},
 		search: async (query, options) => need().search(query, options),
 		searchScan: async (query, options, open) => need().searchScan(query, options, open),

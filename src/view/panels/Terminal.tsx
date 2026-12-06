@@ -648,6 +648,11 @@ export function handleTerminalTabRowKeyDown(
 	return false;
 }
 
+/** Label for a workspace folder entry in the Terminal profile launcher (inherits ancestor RO via isPathReadOnly; C2-D10). */
+export function terminalFolderMenuLabel(folder: { path: string; name: string }): string {
+	return isPathReadOnly(folder.path) ? `New Terminal in ${folder.name} (Read-Only)` : `New Terminal in ${folder.name}`;
+}
+
 /**
  * VS Code-style Terminal controls mounted directly in `.bottom-tabs` when Terminal is active:
  * Joined `+ ⌄` New Terminal / Launch Profile split button, Kill, Clear, and More Actions menu.
@@ -697,7 +702,7 @@ export function TerminalHeaderActions() {
 			items.push("separator");
 			for (const folder of workspaceFolders()) {
 				items.push({
-					label: folder.readOnly ? `New Terminal in ${folder.name} (Read-Only)` : `New Terminal in ${folder.name}`,
+					label: terminalFolderMenuLabel(folder),
 					run: () => void createTerminal(undefined, folder.name, folder.path),
 				});
 			}

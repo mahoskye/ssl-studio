@@ -283,6 +283,7 @@ let quickPickHandler: (options: PickOptions) => unknown = (opts) => opts.items[0
 let browseHandler: (options: { title?: string; root: string }) => { path: string; rel: string } | null = () => null;
 
 mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+	Dialogs: () => null,
 	ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
 	choose: async (prompt: string, buttons: string[]) => chooseHandler(prompt, buttons),
 	quickPick: async (options: PickOptions) => quickPickHandler(options),

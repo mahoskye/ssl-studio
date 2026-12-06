@@ -197,12 +197,15 @@ export function GitPanel() {
 	};
 	const clearRepoFilter = () => setSelectedRepoRoots(new Set<string>());
 	createEffect(
-		() => workspaceKey(state.workspace) || undefined,
-		(root) => {
+		() => {
+			const root = workspaceKey(state.workspace) || undefined;
+			const activeRoots = (state.workspace?.folders ?? []).map((f) => canonical(f.path));
+			if (!activeRoots.length && state.workspace?.root) activeRoots.push(canonical(state.workspace.root));
+			return [root, activeRoots] as const;
+		},
+		([root, activeRoots]) => {
 			if (root !== messageRoot) {
 				messageRoot = root;
-				const activeRoots = (state.workspace?.folders ?? []).map((f) => canonical(f.path));
-				if (!activeRoots.length && state.workspace?.root) activeRoots.push(canonical(state.workspace.root));
 				setRepoMessages((prev) => pruneRepoDrafts(prev, activeRoots));
 				setSelectedRepoRoots((prev) => {
 					const keep = new Set(activeRoots);
@@ -1871,15 +1874,15 @@ export function GitPanel() {
 						title={
 							repoReadOnly()
 								? `Branch ${currentBranchText()} (read-only folder — branch switching disabled)`
-								: currentStatus()!.upstream
-									? `Branch ${currentBranchText()} (follows ${currentStatus()!.upstream}). Click to switch local branch. Remote fetch/pull/push stays in git itself (ADR 0022).`
+								: currentStatus()?.upstream
+									? `Branch ${currentBranchText()} (follows ${currentStatus()?.upstream}). Click to switch local branch. Remote fetch/pull/push stays in git itself (ADR 0022).`
 									: `Branch ${currentBranchText()}. Click to switch local branch.`
 						}
 						onClick={() => !repoReadOnly() && void runGitSwitchBranch(currentRepoRoot() || undefined)}
 					>
 						<Icon name="git-branch" />
 						<span class="git-branch-name">{currentBranchText()}</span>
-						<Show when={currentStatus()!.initial}>
+						<Show when={currentStatus()?.initial}>
 							<span class="git-branch-note">initial</span>
 						</Show>
 					</button>
@@ -1914,7 +1917,7 @@ export function GitPanel() {
 							<div class="git-message-row">
 								<textarea
 									aria-label="Commit message"
-									placeholder={`Message (Ctrl+Enter to commit on "${currentStatus()!.branch || "HEAD"}")`}
+									placeholder={`Message (Ctrl+Enter to commit on "${currentStatus()?.branch || "HEAD"}")`}
 									rows={2}
 									spellcheck="true"
 									value={message()}
@@ -1959,10 +1962,10 @@ export function GitPanel() {
 					</p>
 				</Show>
 				<div class="git-changes-body">
-					<Show when={!currentStatus()!.files.length}>
+					<Show when={!(currentStatus()?.files.length ?? 0)}>
 						<p class="hint git-clean-hint">No changes detected.</p>
 					</Show>
-					<Show when={currentStatus()!.files.length}>
+					<Show when={currentStatus()?.files.length ?? 0}>
 						<Rows label="Changed files" role={treeView() ? "tree" : "group"} class="tree git-changes-tree">
 							<Show when={conflicts().length > 0}>
 								<SectionHeader foldKey="sec:merge" title="Merge Changes" count={conflicts().length} tone="merge" />
@@ -2039,7 +2042,7 @@ export function GitPanel() {
 				</div>
 			</Show>
 			<Show when={currentStatus()}>
-				<section class={["git-accordion git-graph", { open: graphOpen(), tall: !multiRepo() && !currentStatus()!.files.length }]} aria-label="Commit graph">
+				<section class={["git-accordion git-graph", { open: graphOpen(), tall: !multiRepo() && !(currentStatus()?.files.length ?? 0) }]} aria-label="Commit graph">
 					<div class="git-accordion-head">
 						<button
 							type="button"
@@ -2050,20 +2053,20 @@ export function GitPanel() {
 							<Icon name={graphOpen() ? "chevron-down" : "chevron-right"} class="twisty" />
 							<span class="git-accordion-title">Graph</span>
 							<Show when={multiRepo() && currentRepo()}>
-								<span class="git-graph-repo-tag">{currentRepo()!.name}</span>
+								<span class="git-graph-repo-tag">{currentRepo()?.name}</span>
 							</Show>
-							<Show when={!currentStatus()!.initial && !recentCommits.loading && (recentCommits()?.length ?? 0) > 0}>
-								<span class="git-count-pill">{recentCommits()!.length}</span>
+							<Show when={!currentStatus()?.initial && !recentCommits.loading && (recentCommits()?.length ?? 0) > 0}>
+								<span class="git-count-pill">{recentCommits()?.length ?? 0}</span>
 							</Show>
 						</button>
 					</div>
 					<Show when={graphOpen()}>
 						<div class="git-accordion-body">
 							<Show
-								when={!currentStatus()!.initial && !recentCommits.loading && (recentCommits()?.length ?? 0) > 0}
+								when={!currentStatus()?.initial && !recentCommits.loading && (recentCommits()?.length ?? 0) > 0}
 								fallback={
 									<p class="hint git-graph-empty">
-										{currentStatus()!.initial
+										{currentStatus()?.initial
 											? "No commits yet on this branch."
 											: recentCommits.loading
 												? "Loading commit history…"
