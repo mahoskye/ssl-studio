@@ -14,7 +14,7 @@ import { modalOpen } from "./modal";
 import { narrowHosted, narrowPanels, showPanel } from "./panels/registry";
 import { isPlanPath } from "./plan/model";
 import { activePlanTab, requestPlanPaletteTab } from "./plan/planBridge";
-import { activePath, documents, notify, openFile, pathChanges, setState, state, type PanelId } from "./state";
+import { activePath, canonical, documents, isInsideWorkspace, isUntitled, notify, onWorkspaceFullReset, openFile, pathChanges, setState, state, workspaceFolders, workspaceKey, type PanelId } from "./state";
 
 let trail: Trail = NO_TRAIL;
 const [trailTick, setTrailTick] = createSignal(0);
@@ -163,29 +163,54 @@ function restoreView(view?: string, fallbackGraphFocus?: string) {
 	if (parsed.planTab) requestPlanPaletteTab(parsed.planTab);
 }
 
+/** Stable workspace identity key covering both single-root and multi-root `.ssl-workspace` sessions (D-02). */
+const currentWorkspaceKey = () => {
+	const ws = snapshot(state).workspace;
+	return ws ? workspaceKey(ws) || ws.root : undefined;
+};
+
 /** Tracks active files, panel/screen transitions, and application-wide Mouse 4 / Mouse 5 buttons. Called once from App. */
 export function useNavigation() {
-	// Another folder is another trail.
-	const root = createMemo(() => state.workspace?.root);
-	createEffect(root, () => {
+	// Another workspace (including same-Primary `.ssl-workspace` switches) is another trail.
+	const wsKey = createMemo(() => {
+		const ws = state.workspace;
+		return ws ? workspaceKey(ws) || ws.root : undefined;
+	});
+	createEffect(wsKey, () => {
 		resetNavigationTrail();
+	});
+
+	// Removing a folder in multi-root (`[A, B] -> [A, C]`) prunes stops belonging to removed roots immediately (D-02).
+	const folderSig = createMemo(() =>
+		workspaceFolders()
+			.map((f) => canonical(f.path))
+			.sort()
+			.join("\0"),
+	);
+	createEffect(folderSig, (_sig, prev) => {
+		if (prev === undefined) return;
+		const ws = snapshot(state).workspace;
+		if (!ws) return;
+		setTrail(trailWithout(trail, (path) => Boolean(path) && !isUntitled(path) && !isInsideWorkspace(path, ws)));
 	});
 
 	// Record file switches, centerView switches (editors/graph/welcome), and right-panel / plan-tab switches.
 	const locationKey = createMemo(
-		() => [activePath(), currentViewKey(), state.workspace?.root] as const,
+		() => [activePath(), currentViewKey(), wsKey()] as const,
 		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] },
 	);
-	createEffect(locationKey, ([, , wsRoot]) => {
-		if (!wsRoot) return;
+	createEffect(locationKey, ([, , key]) => {
+		if (!key) return;
 		queueMicrotask(() => {
-			if (snapshot(state).workspace?.root !== wsRoot) return;
+			if (currentWorkspaceKey() !== key) return;
 			const place = here();
 			if (place) noteCursor(place);
 		});
 	});
 
 	onSettled(() => {
+		// Full workspace switch / close (including untitled `[A, B] -> [A, C]` sharing Primary A) resets the trail cleanly.
+		const stopWsReset = onWorkspaceFullReset(() => resetNavigationTrail());
 		// A file or folder renamed: the places in it go with it. Files gone: so are the places in them.
 		const renamed = (rename: (path: string) => string) => void setTrail(trailRenamed(trail, rename));
 		const gone = (isGone: (path: string) => boolean) => void setTrail(trailWithout(trail, isGone));
@@ -253,6 +278,7 @@ export function useNavigation() {
 		window.addEventListener("paste", onPasteCapture, true);
 		window.addEventListener("beforeinput", onBeforeInputCapture, true);
 		return () => {
+			stopWsReset();
 			pathChanges.renamed.delete(renamed);
 			pathChanges.gone.delete(gone);
 			window.removeEventListener("mousedown", onMouseDownCapture, true);
@@ -272,13 +298,13 @@ export const canGo = (by: 1 | -1) => {
 
 /** One place back, or forward again. A place in a file that can no longer be opened is passed over, for the one beyond it. */
 export async function goAlong(by: 1 | -1): Promise<void> {
-	const startRoot = snapshot(state).workspace?.root;
-	if (!startRoot) return;
+	const startKey = currentWorkspaceKey();
+	if (!startKey) return;
 	// Where the cursor/panel is now is the place to come back to, even if it has not moved far enough to be one by itself.
 	const now = here();
 	if (now) noteCursor(now);
 	for (let tries = 0; tries <= TRAIL_LENGTH; tries++) {
-		if (snapshot(state).workspace?.root !== startRoot) return;
+		if (currentWorkspaceKey() !== startKey) return;
 		const from = trail;
 		const next = stepTrail(trail, by);
 		if (!next) return notify(by < 0 ? "There is nowhere to go back to." : "There is nowhere to go forward to.");
@@ -328,7 +354,7 @@ export async function goAlong(by: 1 | -1): Promise<void> {
 							...(targetBlocks ? {} : { reveal: { line: next.place.line, column: next.place.column } }),
 							...(groupIndex >= 0 ? { group: groupIndex } : {}),
 						});
-						if (snapshot(state).workspace?.root !== startRoot) return;
+						if (currentWorkspaceKey() !== startKey) return;
 					}
 				}
 				restoreView(next.place.view);
@@ -349,7 +375,7 @@ export async function goAlong(by: 1 | -1): Promise<void> {
 			}, 60);
 		}
 		const afterState = snapshot(state);
-		if (afterState.workspace?.root !== startRoot) return;
+		if (currentWorkspaceKey() !== startKey) return;
 		const afterActive = afterState.groups[afterState.activeGroup]?.active ?? null;
 		if (isGraphPlace || !next.place.path || afterActive === next.place.path) return;
 		// It could not be opened (and the app has said why): its places are no use, and the cursor is where it was.

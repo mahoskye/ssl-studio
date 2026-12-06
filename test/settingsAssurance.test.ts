@@ -6,9 +6,11 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, syml
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "../src/bun/agent";
+import { createBackend, type Host } from "../src/bun/backend";
 import { CustomizationsStore } from "../src/bun/customizations";
 import { dirs } from "../src/bun/paths";
 import { atomicWrite, checked, SettingsStore, stripUserOnly, USER_ONLY_SETTINGS } from "../src/bun/settings";
+import { WorkspaceCollection } from "../src/bun/workspaceCollection";
 import * as agentCustomizations from "../src/shared/agentCustomizations";
 import {
 	isValidMcpHttpUrl,
@@ -287,13 +289,15 @@ describe("Layered Settings, Security Boundaries & Atomicity [REQ-01][REQ-06][CTR
 				}
 			}
 			// Symlink confinement: SettingsStore refuses to follow or overwrite a symlink escaping outside workspace.
-			const outsideFile = join(box, "outside-secret.json");
-			writeFileSync(outsideFile, '{"untouched":true}\n');
-			rmSync(join(wsA, ".ssl-studio", "settings.json"), { force: true });
-			symlinkSync(outsideFile, join(wsA, ".ssl-studio", "settings.json"));
-			await expect(store.save("workspace", { fontSize: 22 })).rejects.toThrow(/symlink|workspace|outside/i);
-			await expect(store.writeFile("workspace", '{"fontSize": 22}\n')).rejects.toThrow(/symlink|workspace|outside/i);
-			expect(readFileSync(outsideFile, "utf8")).toBe('{"untouched":true}\n');
+			if (process.platform !== "win32") {
+				const outsideFile = join(box, "outside-secret.json");
+				writeFileSync(outsideFile, '{"untouched":true}\n');
+				rmSync(join(wsA, ".ssl-studio", "settings.json"), { force: true });
+				symlinkSync(outsideFile, join(wsA, ".ssl-studio", "settings.json"));
+				await expect(store.save("workspace", { fontSize: 22 })).rejects.toThrow(/symlink|workspace|outside/i);
+				await expect(store.writeFile("workspace", '{"fontSize": 22}\n')).rejects.toThrow(/symlink|workspace|outside/i);
+				expect(readFileSync(outsideFile, "utf8")).toBe('{"untouched":true}\n');
+			}
 		});
 	});
 });
@@ -618,12 +622,12 @@ describe("Themes, Contrast, Fonts, StyleProfile, HouseStyle & Keymaps [REQ-07..R
 			// Remote non-loopback https agentServerUrl rejects empty OPENCODE_SERVER_PASSWORD.
 			const prevPwd = process.env.OPENCODE_SERVER_PASSWORD;
 			delete process.env.OPENCODE_SERVER_PASSWORD;
+			const agent = new Agent(() => {}, () => wsA);
 			try {
-				const agent = new Agent(() => {}, () => wsA);
 				agent.configure({ serverUrl: "https://remote.example.internal" });
 				await expect(agent.call("start", [])).rejects.toThrow(/OPENCODE_SERVER_PASSWORD/);
-				agent.dispose();
 			} finally {
+				agent.dispose();
 				if (prevPwd !== undefined) process.env.OPENCODE_SERVER_PASSWORD = prevPwd;
 			}
 		});
@@ -795,6 +799,177 @@ describe("Deterministic Seeded State-Machine Test — Settings & Customizations 
 				}
 			} catch (err) {
 				throw new Error(`State machine failed with seed=${SEED}: ${err instanceof Error ? err.message : String(err)}`);
+			}
+		});
+	});
+});
+
+describe("Cycle 2 Pass 1 QA Bug Ratchets — Backend, Nested RO, .ssl-workspace & Races (Red -> Green)", () => {
+	function makeTestHost(): Host {
+		return {
+			emit: () => {},
+			pick: async () => null,
+			trash: async () => {},
+			app: "ssl-studio-test",
+			kind: "app",
+			quit: () => {},
+		};
+	}
+
+	test("[REQ-17][CTR-06][ERR-04] DEF-1: CustomizationsStore & createBackend refuse to recursively delete a skill directory containing a nested read-only workspace folder or workspace root", async () => {
+		await withSandbox(async ({ wsA }) => {
+			const skillDir = join(wsA, ".agents", "skills", "bench-skill");
+			const nestedRoDir = join(skillDir, "scripts");
+			mkdirSync(nestedRoDir, { recursive: true });
+			const skillMd = join(skillDir, "SKILL.md");
+			const protectedFile = join(nestedRoDir, "protected.txt");
+			writeFileSync(skillMd, "---\nname: bench-skill\ndescription: Bench Unit 01 skill\n---\n# EQ-01\n");
+			writeFileSync(protectedFile, "do not destroy\n");
+
+			// Direct backend wiring via WorkspaceCollection with nested RO folder
+			const wsFile = join(wsA, "..", "nested-ro.ssl-workspace");
+			writeFileSync(
+				wsFile,
+				JSON.stringify(
+					{
+						folders: [
+							{ path: wsA, name: "Primary", primary: true },
+							{ path: nestedRoDir, name: "Locked Scripts", readOnly: true },
+						],
+					},
+					null,
+					2,
+				),
+			);
+			const backend = createBackend(makeTestHost());
+			try {
+				await backend.api.openFolder(wsFile);
+				await expect(backend.api.customizationDelete(skillMd)).rejects.toThrow(/read-only|workspace folder|root/i);
+				expect(readFileSync(protectedFile, "utf8")).toBe("do not destroy\n");
+				expect(readFileSync(skillMd, "utf8")).toContain("EQ-01");
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
+
+	test("[REQ-17][REQ-18][CTR-03][ERR-03] DEF-2: CustomizationsStore refuses to overwrite OS read-only (0o444) AGENTS.md and mcp.json files", async () => {
+		const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+		if (process.platform === "win32" || isRoot) return;
+		await withSandbox(async ({ home, wsA }) => {
+			const agentsMd = join(wsA, "AGENTS.md");
+			writeFileSync(agentsMd, "# Immutable EQ-01 rules\n");
+			mkdirSync(join(wsA, ".ssl-studio"), { recursive: true });
+			const mcpPath = join(wsA, ".ssl-studio", "mcp.json");
+			const origMcp = JSON.stringify({ servers: { bench: { transport: "stdio", command: "bun" } } }, null, 2) + "\n";
+			writeFileSync(mcpPath, origMcp);
+
+			chmodSync(agentsMd, 0o444);
+			chmodSync(mcpPath, 0o444);
+			const store = new CustomizationsStore(() => wsA, () => home);
+			try {
+				await expect(store.save(agentsMd, "# Clobbered\n")).rejects.toThrow(/read-only/i);
+				expect(readFileSync(agentsMd, "utf8")).toBe("# Immutable EQ-01 rules\n");
+
+				await expect(
+					store.saveMcpServer("workspace", { id: "bench", transport: "stdio", command: "node" }),
+				).rejects.toThrow(/read-only/i);
+				expect(readFileSync(mcpPath, "utf8")).toBe(origMcp);
+			} finally {
+				chmodSync(agentsMd, 0o644);
+				chmodSync(mcpPath, 0o644);
+			}
+		});
+	});
+
+	test("[REQ-06][CTR-04] DEF-3: SettingsStore.readFile('workspace') sets inWorkspace=false when .ssl-workspace lives outside open folders and true when inside", async () => {
+		await withSandbox(async ({ box, wsA, wsB }) => {
+			const outsideWs = join(box, "outside.ssl-workspace");
+			writeFileSync(
+				outsideWs,
+				JSON.stringify({ folders: [{ path: wsB, readOnly: true }, { path: wsA, primary: true }], settings: { fontSize: 15 } }, null, 2),
+			);
+			const insideWs = join(wsA, "inside.ssl-workspace");
+			writeFileSync(
+				insideWs,
+				JSON.stringify({ folders: [{ path: wsA, primary: true }, { path: wsB }], settings: { fontSize: 16 } }, null, 2),
+			);
+
+			const backend = createBackend(makeTestHost());
+			try {
+				await backend.api.openFolder(outsideWs);
+				const rfOut = await backend.api.settingsFile("workspace");
+				expect(rfOut.inWorkspace).toBe(false);
+				expect(rfOut.exists).toBe(true);
+
+				await backend.api.openFolder(insideWs);
+				const rfIn = await backend.api.settingsFile("workspace");
+				expect(rfIn.inWorkspace).toBe(true);
+				expect(rfIn.exists).toBe(true);
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
+
+	test("[REQ-01][STATE-03][STATE-06] DEF-5: SettingsStore rejects queued workspace save/writeFile if workspace context switches mid-queue and CustomizationsStore re-checks RO inside queue", async () => {
+		await withSandbox(async ({ wsA, wsB, wsFile }) => {
+			let curPrimary = wsA;
+			let curWsFile: string | null = null;
+			let slowFirst!: () => void;
+			let wsFileWrites = 0;
+
+			const store = new SettingsStore({
+				primaryRoot: () => curPrimary,
+				workspaceFile: () => curWsFile,
+				hasFolder: (r) => r === wsA || r === wsB,
+				readWorkspaceFileSettings: async () => ({ held: {} }),
+				saveWorkspaceFileSettings: async () => {
+					wsFileWrites++;
+					await new Promise<void>((r) => {
+						slowFirst = r;
+					});
+				},
+			});
+
+			// Switch into workspaceFile mode, enqueue a slow save, then switch workspace root before second queued save executes.
+			curWsFile = wsFile;
+			const first = store.save("workspace", { fontSize: 14 });
+			const second = store.save("workspace", { fontSize: 20 }).catch((e) => e as Error);
+			const third = store.writeFile("workspace", '{"fontSize": 22}\n').catch((e) => e as Error);
+			// Wait a microtask so `first` is inside saveWorkspaceFileSettings
+			await new Promise((r) => setTimeout(r, 15));
+			curPrimary = wsB;
+			curWsFile = null;
+			slowFirst();
+
+			await first;
+			const err2 = await second;
+			const err3 = await third;
+			expect(err2).toBeInstanceOf(Error);
+			expect((err2 as Error).message).toMatch(/workspace changed/i);
+			expect(err3).toBeInstanceOf(Error);
+			expect((err3 as Error).message).toMatch(/workspace changed/i);
+			expect(wsFileWrites).toBe(1);
+
+			// CustomizationsStore re-checks isReadOnly inside serialized queue (preventing TOCTOU lock bypass).
+			const col = WorkspaceCollection.fromFolders([
+				{ path: wsA, primary: true },
+				{ path: wsB, readOnly: true },
+			]);
+			try {
+				let ro = false;
+				const cust = new CustomizationsStore(
+					() => col.root,
+					undefined,
+					() => ro,
+					(dir) => col.holdsRoot(dir),
+				);
+				const created = await cust.create({ kind: "instruction", scope: "workspace", name: "eq-01-rule" });
+				ro = true;
+				await expect(cust.save(created.path, "# Blocked")).rejects.toThrow(/read-only/i);
+			} finally {
+				col.close();
 			}
 		});
 	});

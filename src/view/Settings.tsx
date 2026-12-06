@@ -72,7 +72,7 @@ import { DebugSettingsSection } from "./settings/DebugSettingsSection";
 import { clearSessionAuthSecret } from "./debug/store";
 import { SettingsJsonEditor } from "./settings/SettingsJsonEditor";
 import { StorageLimitsSection } from "./settings/StorageLimitsSection";
-import { canonical, isMultiRootWorkspace, isPathReadOnly, isWorkspaceSettingsReadOnly, loadSettings, notify, refreshInfo, restartLsp, saveSetting, setState, state, syncLivePreviewMode, workspaceFolders } from "./state";
+import { canonical, folderSettingsNonce, isFolderSettingsReadOnly, isMultiRootWorkspace, isWorkspaceSettingsReadOnly, loadSettings, notify, refreshInfo, restartLsp, saveSetting, setState, state, syncLivePreviewMode, workspaceFolders, workspaceKey } from "./state";
 import { openStyleProfile } from "./StyleProfile";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 
@@ -97,6 +97,30 @@ const [effectiveView, setEffectiveView] = createSignal<Settings | null>(null);
 const [layersNonce, setLayersNonce] = createSignal(0);
 let layersSeq = 0;
 
+/** Computes scope-specific displayed settings so the User tab always shows User values (never Workspace/Folder overrides that cause checkbox snapback; DEF-6). */
+export function scopeDisplayedSettings(
+	scope: SettingsScope,
+	layersVal: SettingsLayers,
+	effective: Settings,
+): Settings {
+	if (scope === "user") {
+		const base = structuredClone(DEFAULT_SETTINGS);
+		const u = layersVal.user;
+		return {
+			...base,
+			...u,
+			limits: { ...base.limits, ...(u.limits ?? {}) },
+			layout: { ...base.layout, ...(u.layout ?? {}) },
+			regionColors: { ...(base.regionColors ?? {}), ...(u.regionColors ?? {}) },
+			keys: { ...(base.keys ?? {}), ...(u.keys ?? {}) },
+			editorKeys: { ...(base.editorKeys ?? {}), ...(u.editorKeys ?? {}) },
+			markdownKeys: { ...(base.markdownKeys ?? {}), ...(u.markdownKeys ?? {}) },
+			ssl: u.ssl ?? base.ssl,
+		};
+	}
+	return effective;
+}
+
 function effectiveFolderRoot(): string | undefined {
 	const folders = workspaceFolders();
 	if (!folders.length) return undefined;
@@ -105,14 +129,17 @@ function effectiveFolderRoot(): string | undefined {
 	return folders.find((f) => f.primary)?.path ?? folders[0]?.path;
 }
 
-function refreshLayers(folderRoot?: string) {
+function refreshLayers(folderRoot?: string, opts?: { multi?: boolean; scope?: SettingsScope }) {
 	const seq = ++layersSeq;
-	const multi = isMultiRootWorkspace();
-	const targetFolder = folderRoot ?? (multi ? effectiveFolderRoot() : undefined);
-	if (activeScope() === "folder" && targetFolder) {
+	const startWsKey = workspaceKey(snapshot(state).workspace);
+	const multi = opts?.multi ?? untrack(isMultiRootWorkspace);
+	const targetFolder = folderRoot ?? (multi ? untrack(effectiveFolderRoot) : undefined);
+	const scope = opts?.scope ?? untrack(activeScope);
+	const isCurrent = () => seq === layersSeq && workspaceKey(snapshot(state).workspace) === startWsKey;
+	if (scope === "folder" && targetFolder) {
 		return backend.settings(targetFolder).then(
 			(s) => {
-				if (seq !== layersSeq) return;
+				if (!isCurrent()) return;
 				setLayers({ user: s.user, workspace: s.workspace, folder: s.folder ?? {} });
 				setEffectiveView(s.effective);
 				setLayersNonce((n) => n + 1);
@@ -123,7 +150,7 @@ function refreshLayers(folderRoot?: string) {
 	if (multi && targetFolder) {
 		return Promise.all([backend.settings(), backend.settings(targetFolder).catch(() => null)]).then(
 			([base, dir]) => {
-				if (seq !== layersSeq) return;
+				if (!isCurrent()) return;
 				setLayers({ user: base.user, workspace: base.workspace, folder: dir?.folder ?? {} });
 				setEffectiveView(base.effective);
 				setLayersNonce((n) => n + 1);
@@ -133,7 +160,7 @@ function refreshLayers(folderRoot?: string) {
 	}
 	return backend.settings().then(
 		(s) => {
-			if (seq !== layersSeq) return;
+			if (!isCurrent()) return;
 			setLayers({ user: s.user, workspace: s.workspace, folder: s.folder ?? {} });
 			setEffectiveView(s.effective);
 			setLayersNonce((n) => n + 1);
@@ -299,7 +326,7 @@ type ShortcutRow = {
 };
 
 /** Full VS Code-style Settings Editor body (hosted inside CenterTabStrip when a workspace is open, or inside Modal on Welcome). */
-function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
+export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 	const [capturing, setCapturing] = createSignal<string | null>(null);
 	const [refused, setRefused] = createSignal("");
 	const [chord, setChord] = createSignal<{ id: string; first: string } | null>(null);
@@ -318,11 +345,20 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 
 	const externalSettingsKey = createMemo(() => JSON.stringify({ ...state.settings, layout: undefined }));
 
-	// Reload layers whenever workspace, workspaceFile, selected folder, scope, external settings, or Settings tab visibility changes.
+	// Reload layers whenever workspace, workspaceFile, selected folder, scope, external settings, folder cache, or Settings tab visibility changes.
 	createEffect(
-		() => [state.workspace?.root ?? "", state.workspace?.workspaceFile ?? "", activeScope(), effectiveFolderRoot() ?? "", externalSettingsKey(), state.centerView === "settings" || modalOpen()] as const,
-		([, , , folderRoot, , visible]) => {
-			if (visible) void refreshLayers(folderRoot || undefined);
+		() => [
+			state.workspace?.root ?? "",
+			state.workspace?.workspaceFile ?? "",
+			isMultiRootWorkspace(),
+			activeScope(),
+			effectiveFolderRoot() ?? "",
+			externalSettingsKey(),
+			folderSettingsNonce(),
+			state.centerView === "settings" || modalOpen(),
+		] as const,
+		([, , multi, scope, folderRoot, , , visible]) => {
+			if (visible) void refreshLayers(folderRoot || undefined, { multi, scope });
 		},
 	);
 
@@ -333,14 +369,19 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 	});
 
 	const workspaceScopeReadOnly = createMemo(() => isWorkspaceSettingsReadOnly(state.workspace));
-	const shownSettings = (): Settings => effectiveView() ?? state.settings;
+	const shownSettings = (): Settings => {
+		const eff = effectiveView();
+		return eff ? scopeDisplayedSettings(activeScope(), layers(), eff) : state.settings;
+	};
 
 	const scopeReadOnly = createMemo(() => {
 		const sc = activeScope();
 		if (sc === "user") return false;
-		if (sc === "folder") return Boolean(selectedFolder() && isPathReadOnly(selectedFolder()!.path));
+		if (sc === "folder") return Boolean(selectedFolder() && isFolderSettingsReadOnly(selectedFolder()!.path));
 		return workspaceScopeReadOnly();
 	});
+
+	const jsonFolderRoot = createMemo(() => (activeScope() === "folder" ? effectiveFolderRoot() : undefined));
 
 	const scopeOf = (key: keyof Settings): SettingsScope => {
 		if (USER_ONLY_SETTING_KEYS.has(key)) return "user";
@@ -1055,7 +1096,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 							class={["settings-scope-tab", { active: activeScope() === "folder" }]}
 							onClick={() => setActiveScope("folder")}
 						>
-							<Show when={selectedFolder() && isPathReadOnly(selectedFolder()!.path)}>
+							<Show when={selectedFolder() && isFolderSettingsReadOnly(selectedFolder()!.path)}>
 								<Icon name="lock" />
 							</Show>
 							<span>Folder</span>
@@ -1075,7 +1116,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 										<option value={f.path}>
 											{f.name}
 											{f.primary ? " (Primary)" : ""}
-											{isPathReadOnly(f.path) ? " — Read-only" : ""}
+											{isFolderSettingsReadOnly(f.path) ? " — Read-only" : ""}
 										</option>
 									)}
 								</For>
@@ -1108,7 +1149,7 @@ function SettingsWorkspace(props: { embedded: boolean; onClose?: () => void }) {
 				fallback={
 					<SettingsJsonEditor
 						scope={activeScope()}
-						folderRoot={activeScope() === "folder" ? effectiveFolderRoot() : undefined}
+						folderRoot={jsonFolderRoot()}
 						readOnly={scopeReadOnly()}
 						onBeforeSave={() => {
 							const loaded = layersNonce() > 0;
@@ -1831,7 +1872,7 @@ export function SettingsDialog() {
 			setActiveCategory("all");
 		}
 		void refreshLayers();
-		if (state.workspace) {
+		if (snapshot(state).workspace) {
 			closeComparison();
 			setModalOpen(false);
 			setState((s) => {

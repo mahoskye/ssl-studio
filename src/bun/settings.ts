@@ -17,7 +17,7 @@ import { renameReplacing } from "./atomic";
 import { dirs, workspaceDir } from "./paths";
 import { projectSettings, readProject } from "./project";
 import { Serial } from "./serial";
-import { assertPathInsideRoot, resolveRealPath } from "./workspace";
+import { assertPathInsideRoot, isPathInsideRoot, resolveRealPath } from "./workspace";
 
 /**
  * Settings that control executable paths, remote servers, billing trust, or personal keybindings: never honored from
@@ -388,6 +388,7 @@ export type SettingsContext = {
 	primaryRoot: () => string | null;
 	workspaceFile?: () => string | null;
 	isReadOnly?: (path: string) => boolean;
+	isInsideWorkspace?: (path: string) => boolean;
 	hasFolder?: (root: string) => boolean;
 	readWorkspaceFileSettings?: () => Promise<{ held: Record<string, unknown>; wrong?: string }>;
 	saveWorkspaceFileSettings?: (settings: Record<string, unknown>) => Promise<void>;
@@ -514,11 +515,21 @@ export class SettingsStore {
 	}
 
 	async save(scope: SettingsScope, patch: SettingsPatch, folderRoot?: string) {
+		const expectedPrimary = this.root();
+		const expectedWsFile = this.ctx.workspaceFile?.() ?? null;
 		const isWsFile = this.usingWorkspaceFile(scope);
 		const targetRoot = scope === "user" || isWsFile ? null : this.resolveFolderRoot(scope, folderRoot);
 		const path = this.path(scope, folderRoot);
 		this.assertScopeWritable(scope, path);
 		return this.saves.run("settings", async () => {
+			if (scope !== "user") {
+				if (this.root() !== expectedPrimary || (this.ctx.workspaceFile?.() ?? null) !== expectedWsFile) {
+					throw new Error("Workspace changed before settings could be saved.");
+				}
+				if (scope === "folder" && targetRoot && this.ctx.hasFolder && !this.ctx.hasFolder(targetRoot)) {
+					throw new Error(`Folder is not part of the open workspace: ${targetRoot}`);
+				}
+			}
 			this.assertScopeWritable(scope, path);
 			if (targetRoot) assertPathInsideRoot(targetRoot, path, true);
 			let current: Partial<Settings>;
@@ -560,18 +571,26 @@ export class SettingsStore {
 		const path = this.path(scope, folderRoot);
 		if (targetRoot) assertPathInsideRoot(targetRoot, path, true);
 		const readOnly = scope !== "user" && Boolean(this.ctx.isReadOnly?.(path));
+		const inWorkspace =
+			scope === "user"
+				? false
+				: this.ctx.isInsideWorkspace
+					? this.ctx.isInsideWorkspace(path)
+					: isWsFile
+						? Boolean(this.root() && isPathInsideRoot(this.root()!, path, false))
+						: true;
 		if (isWsFile && this.ctx.readWorkspaceFileSettings) {
 			const res = await this.ctx.readWorkspaceFileSettings();
 			if (res.wrong) throw new Error(`${path} ${res.wrong}`);
 			const text = JSON.stringify(res.held, null, 2) + "\n";
-			return { path, text, exists: existsSync(path), inWorkspace: true, ...(readOnly ? { readOnly } : {}) };
+			return { path, text, exists: existsSync(path), inWorkspace, ...(readOnly ? { readOnly } : {}) };
 		}
 		try {
 			const text = await Bun.file(path).text();
-			return { path, text, exists: true, inWorkspace: scope !== "user", ...(readOnly ? { readOnly } : {}) };
+			return { path, text, exists: true, inWorkspace, ...(readOnly ? { readOnly } : {}) };
 		} catch (e: any) {
 			if (e?.code === "ENOENT" || e?.code === "ENOTDIR") {
-				return { path, text: "{\n}\n", exists: false, inWorkspace: scope !== "user", ...(readOnly ? { readOnly } : {}) };
+				return { path, text: "{\n}\n", exists: false, inWorkspace, ...(readOnly ? { readOnly } : {}) };
 			}
 			throw e;
 		}
@@ -579,11 +598,21 @@ export class SettingsStore {
 
 	/** Validates and atomically writes raw JSON text for User, Workspace, or Folder settings. */
 	async writeFile(scope: SettingsScope, rawText: string, folderRoot?: string): Promise<{ effective: Settings; strippedUserOnly: string[] }> {
+		const expectedPrimary = this.root();
+		const expectedWsFile = this.ctx.workspaceFile?.() ?? null;
 		const isWsFile = this.usingWorkspaceFile(scope);
 		const targetRoot = scope === "user" || isWsFile ? null : this.resolveFolderRoot(scope, folderRoot);
 		const path = this.path(scope, folderRoot);
 		this.assertScopeWritable(scope, path);
 		return this.saves.run("settings", async () => {
+			if (scope !== "user") {
+				if (this.root() !== expectedPrimary || (this.ctx.workspaceFile?.() ?? null) !== expectedWsFile) {
+					throw new Error("Workspace changed before settings could be saved.");
+				}
+				if (scope === "folder" && targetRoot && this.ctx.hasFolder && !this.ctx.hasFolder(targetRoot)) {
+					throw new Error(`Folder is not part of the open workspace: ${targetRoot}`);
+				}
+			}
 			this.assertScopeWritable(scope, path);
 			if (targetRoot) assertPathInsideRoot(targetRoot, path, true);
 			let parsed: unknown;

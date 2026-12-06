@@ -1185,11 +1185,13 @@ describe("R8C P1 — quickRank memoization, quickPrefix 1-char prefix, layout sa
 		expect(qp).toContain("120");
 
 		const app = readSrc("../src/view/App.tsx");
-		expect(app).toContain("return keepForFolder(targetRoot, () =>");
-		expect(app).toContain("if (state.workspace?.root !== targetRoot) return");
+		expect(app).toContain("useLayoutPersistence(");
 		expect(app).toContain("focusPanel((narrowPanels() && narrowHosted()) || state.leftView)");
 		expect(app).toContain("narrowOpenedLeft");
 		expect(app).toContain("Number.isFinite(v) && v > 0");
+		const effects = readSrc("../src/view/shellEffects.ts");
+		expect(effects).toContain("return keepForFolder(targetRoot, () =>");
+		expect(effects).toContain("if (state.workspace?.root !== targetRoot) return");
 
 		const main = readSrc("../src/view/main.tsx");
 		expect(main).toContain('window.addEventListener("dragover"');
@@ -1204,7 +1206,7 @@ describe("R8C P1 — quickRank memoization, quickPrefix 1-char prefix, layout sa
 
 		const nav = readSrc("../src/view/navigation.ts");
 		expect(nav).toContain("if (modalOpen()) return");
-		expect(nav).toContain("if (snapshot(state).workspace?.root !== startRoot) return");
+		expect(nav).toContain("if (currentWorkspaceKey() !== startKey) return");
 	});
 });
 

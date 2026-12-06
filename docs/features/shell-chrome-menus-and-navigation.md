@@ -1,8 +1,8 @@
 # Shell Chrome, Menus & Navigation
 
 **Status:** `Active`
-**Area:** `src/shared/{menuBar,contextMenu,statusBar,quickPrefix,navHistory,tabOrder,middleClickGuard,viewModes}.ts`, `src/view/{App,MenuBar,Menu,QuickPick,StatusBar,Start,Welcome,modal,dialogs,dialogQueue,contextMenu,keys,layout,navigation,quickRank,recentTabs,commands,state,main,icons,Icon,RegionBoundary,FilterBox,style.css}.*`, `src/view/panels/{registry,outlineState,SectionSplitter,RowMenu}.*`, `src/view/editor/CenterTabStrip.tsx`, `src/bun/{window,index,web,backend,settings}.ts`
-**Last Verified:** `2026-12-02`
+**Area:** `src/shared/{menuBar,contextMenu,statusBar,quickPrefix,navHistory,tabOrder,middleClickGuard,viewModes}.ts`, `src/view/{App,shellEffects,MenuBar,Menu,QuickPick,StatusBar,Start,Welcome,modal,dialogs,dialogQueue,contextMenu,keys,layout,navigation,quickRank,recentTabs,commands,state,main,icons,Icon,RegionBoundary,FilterBox,style.css}.*`, `src/view/panels/{registry,outlineState,SectionSplitter,RowMenu}.*`, `src/view/editor/CenterTabStrip.tsx`, `src/bun/{window,index,web,backend,settings}.ts`
+**Last Verified:** `2026-12-06`
 **Related Docs:**
 [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md),
 [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md),
@@ -103,23 +103,36 @@ and crash recovery.
   narrow-hosted and `crowdedOut` guards. Inside `.bottom`, `.bottom-bar` pairs a
   scrollable `.bottom-tabs` (`flex: 1 1 0; min-width: 72px; overflow-x: auto`)
   with a non-sticky `.bottom-tab-acts`, wrapping onto two compact rows at
-  `<=520px` for `Output`, `<=360px` for `Terminal`, and `<=240px` for all tabs
-  so neither tabs nor maximize/close buttons ever collapse or clip.
-  Per-mode `bottomByMode` defaults bottom hidden on `welcome`, `graph`,
-  `settings`, `customizations`, `doc`, `plan`, `table`, and `review`.
+  `<=520px` for `Output`, `<=360px` for `Terminal`, and `<=300px` for all tabs,
+  shortening `Debug Console` to `Debug` at `<=300px` (keeping
+  `aria-label="Debug Console"`), and wrapping `.bottom-tabs` at `<=260px` so
+  neither tabs nor maximize/close buttons ever collapse or clip. Per-mode
+  `bottomByMode` (`useBottomByMode`) tracks
+  `workspaceKey() || state.workspace?.root` uniformly across single-root and
+  multi-root `.ssl-workspace` sessions, defaulting bottom hidden on `welcome`,
+  `graph`, `settings`, `customizations`, `doc`, `plan`, `table`, and `review`.
 - **Top Bar, MenuBar & Floating Menus (`REQ-05`..`REQ-07`):** `MenuBar.tsx`
   renders the Home/Projects toggle, 7 canonical menus (`File`, `Edit`,
   `Selection`, `View`, `Go`, `Run`, `Help`), Back/Forward arrows, Command
   Center search pill + active ticket pin, and right-side LayoutControls +
   right-panel switcher. Top-anchored root MenuBar dropdowns scroll vertically
   via CSS `max-height: calc(100vh - var(--menubar-height) - var(--status-height))`
-  and clamp horizontally via `clampMenuBarLeftOffset`. When `menuBar` is
-  `false` (`scope: "any"`), `<MenuBar />` unmounts completely, `F10` /
-  `Focus the menu bar` notifies `MENU_HIDDEN`, `Alt+<letter>` is inactive, and
-  `Toggle menu bar` restores the bar. Hover intent timers (`95ms` open / `55ms`
-  or `45ms` switch / `160ms` close) and `createPointerTracker` prevent synthetic
-  hover jumps. `App.tsx` suppresses native webview context menus globally,
-  routing editable text boxes to a kept-focus `RowMenu`.
+  and clamp horizontally via `clampMenuBarLeftOffset`. Async `Open Recent`
+  refreshes update only the reactive depth-1 submenu signal (`recentSubEntries`)
+  without tearing down depth-0 trigger elements. On read-only files (`I-01`),
+  all mutating `Edit` / `Selection` editor actions (`MUTATING_EDITOR_ACTIONS`:
+  Undo, Redo, Cut, Paste, Replace, line/block comment, copy/move line,
+  duplicate, join lines) render `aria-disabled="true"` with a read-only `why`
+  reason while read-only-safe actions (Copy, Find, Select all, Expand/Shrink,
+  multi-cursor, bracket navigation) stay enabled. When `menuBar` is `false`
+  (`scope: "any"`), `<MenuBar />` unmounts completely, `toggleMenuBar()`
+  flushes unmount before restoring focus off `.menubar`/`document.body`, `F10`
+  / `Focus the menu bar` notifies `MENU_HIDDEN`, `Alt+<letter>` is inactive,
+  and `Toggle menu bar` restores the bar. Hover intent timers (`95ms` open /
+  `55ms` or `45ms` switch / `160ms` close) and `createPointerTracker` prevent
+  synthetic hover jumps. `App.tsx` suppresses native webview context menus
+  globally, routing editable text boxes to a kept-focus `RowMenu` that closes
+  cleanly across workspace switches (including same-Primary multi-root).
 - **Unified QuickPick (`REQ-08`):** `QuickPick.tsx` and `quickPrefix.ts` route
   bare file queries (capped at `200` displayed / `20_000` walked) with facets
   (`tag:`, `status:`, `type:`), `file#heading`, and `file:line:col`; `>`
@@ -132,35 +145,44 @@ and crash recovery.
   the query is empty while `Shift+Home`/`Shift+End` select input text (including
   the leading prefix), and all file-backed items (`files`, `file#heading`,
   `#tag`, workspace headings, docs, code symbols, ticket files) show the
-  `readOnly` lock badge when applicable.
+  `readOnly` lock badge when applicable. Workspace open, close, and remote
+  switches clear `state.quickPick` and invalidate cached `#` symbol promises.
   `pendingEnter` picks on async settle and `setTimeout(..., 0)` prevents CM6
   stray newlines.
 - **Modals, Dialogs & StatusBar (`REQ-09`, `REQ-10`):** `DialogQueue`
   serializes `ask`, `choose`, `quickPick`, `quickPickMany`, and
-  `browseWorkspaceFile` FIFO. `shouldUseQuickPick` routes `>3` buttons, `>=2`
-  with details, or any button `>34` chars to top-center `ChooseQuickPick`,
-  keeping `<=3`-button `danger` prompts as compact centered modals.
+  `browseWorkspaceFile` FIFO (cancelling active `FileBrowserModal` overlays on
+  workspace close/switch or root removal). `shouldUseQuickPick` routes `>3`
+  buttons, `>=2` with details, or any button `>34` chars to top-center
+  `ChooseQuickPick`, keeping `<=3`-button `danger` prompts as compact centered
+  modals. When a modal or menu closes with no connected prior target on a
+  non-editor virtual view or empty `Start` screen (`I-02`), `focusCenterSurface`
+  focuses the active view's primary control or falls back to the active center
+  tab (`[role="tab"][tabindex="0"]`), never dropping focus to `document.body`.
   `StatusBar.tsx` renders services left-to-right (LSP, Agent, Git, Problems,
-  Search progress, Debug pill) and suppresses file cursor, encoding, indent,
-  EOL, language picker, size alerts, and `Read-only` pill on quiet non-editor
-  surfaces (`welcome`, `graph`, `settings`, `customizations`, `none`).
+  Debug pill) and suppresses file cursor, encoding, indent, EOL, language
+  picker, size alerts, and `Read-only` pill on quiet non-editor surfaces
+  (`welcome`, `graph`, `settings`, `customizations`, `none`).
 - **Navigation, Tabs, Start/Welcome & Chrome Services (`REQ-11`..`REQ-18`):**
   `navHistory.ts` retains `50` stops (`TRAIL_LENGTH = 50`) with a `10`-line
   same-file distance threshold (`FAR = 10`, coalescing deltas `<= 9`);
   `navigation.ts` restores `editors`, `graph`, `welcome`, `settings`, and
   `customizations` without stamping hidden files, keeps an open right panel
-  open when stepping to a stop with empty `rightId`, and calls
-  `resetNavigationTrail()` on workspace change to invalidate stale settle timers.
-  `CenterTabStrip` provides roving tabindex (`0` on focused tab, `-1` on others)
-  with `ArrowLeft`/`ArrowRight`/`Home`/`End`/`Enter`/`Space`. `Start.tsx` hides
-  Primary-write creation buttons (`setup-project`, `new-ticket`, `new-plan`,
-  `new-doc`) and `App.tsx` hides `.setup-bar` when Primary is read-only.
-  `Welcome.tsx` checks `(folders?.length ?? 1) <= 1` so untitled multi-root
-  workspaces never mislabel Primary as `"Open now"`. `recallLocalLayout`
-  sanitizes field types when reading local layout fallback from `localStorage`.
-  `state.ts` deduplicates toasts, caps at 5, auto-dismisses info after `4000ms`
-  (`20000ms` with action), and persists errors to Output. Desktop `index.ts`
-  cascades windows `(windowCount % 6) * 26px` from `fitWindow()` (`1400x900`).
+  open when stepping to a stop with empty `rightId`, tracks `workspaceKey()`
+  plus `onWorkspaceFullReset()` (pruning stops on removed multi-root folders),
+  and calls `resetNavigationTrail()` on workspace change to invalidate stale
+  settle timers. `CenterTabStrip` and `EditorGroup` provide roving tabindex
+  (`0` on focused tab, `-1` on others) with `ArrowLeft`/`ArrowRight`/`Home`/
+  `End`/`Enter`/`Space` and scroll `.tab.active` into view on strip resize.
+  `Start.tsx` hides Primary-write creation buttons (`setup-project`,
+  `new-ticket`, `new-plan`, `new-doc`) and `App.tsx` hides `.setup-bar` when
+  Primary is read-only. `Welcome.tsx` checks `(folders?.length ?? 1) <= 1` so
+  untitled multi-root workspaces never mislabel Primary as `"Open now"`.
+  `recallLocalLayout` sanitizes field types when reading local layout fallback
+  from `localStorage`. `state.ts` deduplicates toasts, caps at 5, auto-dismisses
+  info after `4000ms` (`20000ms` with action), and persists errors to Output.
+  Desktop `index.ts` cascades windows `(windowCount % 6) * 26px` from
+  `fitWindow()` (`1400x900`).
 
 ---
 
@@ -254,14 +276,16 @@ and crash recovery.
 | `2026-12-02` | Pass 1 ratchets | `REQ-01`..`ERR-06` | Fixed Pass 1 defects #1–#10 (narrow reset, crowding, Shift+Home, RO bar, bottom clip). |
 | `2026-12-02` | Pass 2 ratchet | `REQ-01`, `STATE-04` | Wrapped narrow `.bottom-bar` (`<=360px` Output/Terminal, `<=240px` all) to stop 0px tabs. |
 | `2026-12-02` | Pass 3 ratchet | `REQ-01`, `STATE-05` | Raised Output `.bottom-bar` wrap to `<=520px` (`P3-1`), eliminating mid-width tab clip. |
+| `2026-12-06` | Cycle 2 ratchets | `REQ-01`..`ERR-07` | Ratcheted D-01..D-08, I-01/I-02, P2-1..P2-4 & P3-1 (shellEffects, BODY modal, <=260px tabs). |
 
 ---
 
 ## 6. Verification & Traceability
 
 All 61 IDs independently verified `PASS` by fresh-context `qa-evaluator`
-across Passes 1–4 (deterministic suites + live multi-width & 2-theme visual
-verification).
+across Cycle 1 and Cycle 2 (deterministic suites, Solid 2.0.3 live mounts,
+27-theme WCAG AA sweep, 3-OS alphabetical CI, and live 4-point + Split Warm
+Chromium verification).
 
 | ID | Status | Layer | Proof / note |
 | --- | --- | --- | --- |
@@ -331,5 +355,5 @@ verification).
 
 ## 7. Open Questions & Ambiguities
 
-None — all Q1–Q7 product-intent decisions were confirmed by the user and all
-B1–B9 defects were ratcheted with regression tests in Phase 2.
+None — Cycle 1 Q1–Q7 and Cycle 2 I-01/I-02 product-intent decisions were
+confirmed by the user and ratcheted into code and regression tests.

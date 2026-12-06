@@ -1,7 +1,7 @@
 // The style profile editor: the language server's `ssl` settings, per user,
 // per workspace, or per multi-root folder, with the house preset (decisions 0002, 0005, 0006, 0056).
 import { Icon } from "./Icon";
-import { createEffect, createMemo, createSignal, createUniqueId, For, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "./asyncQuery";
 import type { SettingsScope } from "../shared/protocol";
 import { getPath, HOUSE_STYLE, SERVER_DEFAULTS, RULE_LEVELS, SECTIONS, setPath, type Field, type PathKey } from "../shared/styleProfile";
@@ -10,7 +10,7 @@ import { choose } from "./dialogs";
 import { diagnostics, session } from "./lsp/session";
 import { monaco } from "./editor/monaco";
 import { Modal } from "./modal";
-import { canonical, isMultiRootWorkspace, isPathReadOnly, isWorkspaceSettingsReadOnly, loadSettings, notify, state, workspaceFolders } from "./state";
+import { canonical, isFolderSettingsReadOnly, isMultiRootWorkspace, isWorkspaceSettingsReadOnly, liveSettingsForPath, loadSettings, notify, state, workspaceFolders, workspaceKey } from "./state";
 
 /**
  * A few untidy lines, written for this dialog, that touch what the profile
@@ -108,6 +108,10 @@ export function StyleProfile() {
 	let writeChain: Promise<void> = Promise.resolve();
 	let pendingWrites = 0;
 	let reloadSeq = 0;
+	let disposed = false;
+	onCleanup(() => {
+		disposed = true;
+	});
 
 	const effectiveFolderRoot = (): string | undefined => {
 		const folders = workspaceFolders();
@@ -123,12 +127,13 @@ export function StyleProfile() {
 		return workspaceFolders().find((f) => canonical(f.path) === canonical(root)) ?? null;
 	});
 
-	const reload = async (folderRoot?: string) => {
+	const reload = async (folderRoot?: string, multi = untrack(isMultiRootWorkspace)) => {
 		const seq = ++reloadSeq;
-		const targetFolder = folderRoot ?? (isMultiRootWorkspace() ? effectiveFolderRoot() : undefined);
+		const startWsKey = workspaceKey(snapshot(state).workspace);
+		const targetFolder = folderRoot ?? (multi ? untrack(effectiveFolderRoot) : undefined);
 		try {
 			const s = targetFolder ? await backend.settings(targetFolder) : await backend.settings();
-			if (seq !== reloadSeq) return;
+			if (disposed || seq !== reloadSeq || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			setLayers({
 				user: s.user.ssl ?? {},
 				workspace: s.workspace.ssl ?? {},
@@ -139,14 +144,14 @@ export function StyleProfile() {
 			});
 			setLoadError("");
 		} catch (e: any) {
-			if (seq !== reloadSeq) return;
+			if (disposed || seq !== reloadSeq || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			setLoadError(String(e?.message ?? e));
 		}
 	};
 	createEffect(
-		() => [open(), state.workspace?.root ?? "", state.workspace?.workspaceFile ?? "", effectiveFolderRoot() ?? ""] as const,
-		([isOpen, , , folderRoot]) => {
-			if (isOpen) void reload(folderRoot || undefined);
+		() => [open(), state.workspace?.root ?? "", state.workspace?.workspaceFile ?? "", isMultiRootWorkspace(), effectiveFolderRoot() ?? ""] as const,
+		([isOpen, , , multi, folderRoot]) => {
+			if (isOpen) void reload(folderRoot || undefined, multi);
 		},
 	);
 	createEffect(
@@ -156,30 +161,44 @@ export function StyleProfile() {
 		},
 	);
 	createEffect(
-		() => (!state.workspace || !isMultiRootWorkspace()) && scope() === "folder",
-		(reset) => {
-			if (reset) setScope(state.workspace ? "workspace" : "user");
+		() => ({ reset: (!state.workspace || !isMultiRootWorkspace()) && scope() === "folder", hasWs: Boolean(state.workspace) }),
+		({ reset, hasWs }) => {
+			if (reset) setScope(hasWs ? "workspace" : "user");
 		},
 	);
 	const current = () => layers()[scope()];
 
+	const previewFolderRoot = () => (scope() === "folder" ? effectiveFolderRoot() : undefined);
+	const previewSsl = () => {
+		const f = previewFolderRoot();
+		return f ? liveSettingsForPath(f, state.workspace).ssl : state.settings.ssl;
+	};
 	const previewTabSize = () => {
-		const raw = Number(getPath(state.settings.ssl, "format.indentSize") ?? SERVER_DEFAULTS.format.indentSize);
+		const raw = Number(getPath(previewSsl(), "format.indentSize") ?? SERVER_DEFAULTS.format.indentSize);
 		return Number.isFinite(raw) ? Math.max(1, Math.min(8, Math.round(raw))) : SERVER_DEFAULTS.format.indentSize;
 	};
-	const previewInsertSpaces = () => (getPath(state.settings.ssl, "format.indentStyle") ?? SERVER_DEFAULTS.format.indentStyle) === "space";
+	const previewInsertSpaces = () => (getPath(previewSsl(), "format.indentStyle") ?? SERVER_DEFAULTS.format.indentStyle) === "space";
 
 	// What the profile does, shown: the sample is formatted again whenever a setting changes. The wait lets the
-	// change reach the server first (App sends it when the settings change).
+	// change reach the server first (App sends it when the settings change). Scopes scratch URI to the selected
+	// secondary folder when editing `For a folder` so multi-root folder overrides preview accurately (DEF-12).
 	const [preview] = createAsyncQuery(
 		() => {
 			if (!open() || state.lsp.state !== "running" || !state.workspace) return false as const;
-			return [state.workspace.root, JSON.stringify(state.settings.ssl ?? {}), state.settings.theme, state.settings.themeMaterial ?? "", previewTabSize(), previewInsertSpaces()] as const;
+			return [
+				state.workspace.root,
+				previewFolderRoot() ?? "",
+				JSON.stringify(previewSsl() ?? {}),
+				state.settings.theme,
+				state.settings.themeMaterial ?? "",
+				previewTabSize(),
+				previewInsertSpaces(),
+			] as const;
 		},
-		async ([, , , , tabSize, insertSpaces]) => {
+		async ([, folderRoot, , , , tabSize, insertSpaces]) => {
 			await new Promise((done) => setTimeout(done, 150));
 			try {
-				const formatted = await session.formatText(SAMPLE, { tabSize, insertSpaces });
+				const formatted = await session.formatText(SAMPLE, { tabSize, insertSpaces }, "text.ssl", folderRoot || undefined);
 				return { html: await monaco.editor.colorize(formatted, "ssl", { tabSize }), error: "" };
 			} catch (e: any) {
 				return { html: "", error: String(e?.message ?? e) };
@@ -189,17 +208,19 @@ export function StyleProfile() {
 
 	// Serialize writes and apply optimistic updates to `layers()` so rapid clicks chain cleanly instead of overwriting each other.
 	const enqueueSave = (targetScope: SettingsScope, patch: Record<string, unknown>, folderRoot?: string) => {
+		const startWsKey = workspaceKey(snapshot(state).workspace);
 		pendingWrites++;
 		const task = writeChain.then(async () => {
 			try {
+				if (targetScope !== "user" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 				await backend.saveSettings(targetScope, patch, targetScope === "folder" ? folderRoot : undefined);
 			} catch (e: any) {
-				notify(String(e?.message ?? e), "error");
+				if (!disposed) notify(String(e?.message ?? e), "error");
 			} finally {
 				pendingWrites--;
-				if (pendingWrites === 0) {
+				if (pendingWrites === 0 && !disposed) {
 					await Promise.all([reload(), loadSettings()]);
-					if (targetScope === "folder" && state.lsp.state === "running") session.configure();
+					if (targetScope === "folder" && snapshot(state).lsp.state === "running") session.configure();
 				}
 			}
 		});
@@ -208,7 +229,7 @@ export function StyleProfile() {
 	};
 
 	const workspaceReadOnly = () => isWorkspaceSettingsReadOnly(state.workspace);
-	const folderReadOnly = () => Boolean(selectedFolder() && isPathReadOnly(selectedFolder()!.path));
+	const folderReadOnly = () => Boolean(selectedFolder() && isFolderSettingsReadOnly(selectedFolder()!.path));
 	const scopeLocked = () => (scope() === "workspace" && workspaceReadOnly()) || (scope() === "folder" && folderReadOnly());
 	const set = (path: PathKey, value: unknown) => {
 		const targetScope = scope();
@@ -254,13 +275,26 @@ export function StyleProfile() {
 	const clearAll = async () => {
 		const targetScope = scope();
 		const targetFolder = targetScope === "folder" ? effectiveFolderRoot() : undefined;
+		const startWsKey = workspaceKey(snapshot(state).workspace);
 		if ((targetScope === "workspace" && workspaceReadOnly()) || (targetScope === "folder" && folderReadOnly())) {
 			notify("Cannot clear style settings in a read-only workspace or folder scope.", "error");
 			return;
 		}
 		const label = whose();
 		const answer = await choose(`Clear all of ${label} overrides? Every value goes back to what it inherits, and this cannot be undone.`, ["Clear overrides"], { danger: "Clear overrides" });
-		if (!answer) return;
+		if (!answer || disposed) return;
+		const liveWs = snapshot(state).workspace;
+		if (targetScope !== "user" && workspaceKey(liveWs) !== startWsKey) {
+			notify("Workspace changed — style override clear cancelled.");
+			return;
+		}
+		if (
+			(targetScope === "workspace" && isWorkspaceSettingsReadOnly(liveWs)) ||
+			(targetScope === "folder" && Boolean(targetFolder && isFolderSettingsReadOnly(targetFolder, liveWs)))
+		) {
+			notify("Cannot clear style settings in a read-only workspace or folder scope.", "error");
+			return;
+		}
 		setLayers((prev) => ({ ...prev, [targetScope]: {} }));
 		await enqueueSave(targetScope, { ssl: {} }, targetFolder);
 	};
@@ -468,7 +502,7 @@ export function StyleProfile() {
 									<option value={f.path}>
 										{f.name}
 										{f.primary ? " (Primary)" : ""}
-										{isPathReadOnly(f.path) ? " — Read-only" : ""}
+										{isFolderSettingsReadOnly(f.path) ? " — Read-only" : ""}
 									</option>
 								)}
 							</For>

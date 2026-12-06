@@ -976,10 +976,7 @@ export class WorkspaceFiles {
 		for (const path of walkFiles()) {
 			if (performance.now() > deadline) return answer(all(), true);
 			const key = fileKey(path);
-			if (budget?.seenKeys) {
-				if (budget.seenKeys.has(key)) continue;
-				budget.seenKeys.add(key);
-			}
+			if (budget?.seenKeys?.has(key)) continue;
 			if (imageType(path)) continue;
 			const relPath = normRel(relative(this.root, path));
 			const prefixedRel = folderPrefix ? `${folderPrefix}${relPath}` : relPath;
@@ -992,6 +989,7 @@ export class WorkspaceFiles {
 			}
 			if (gitignored && gitignored(relPath)) continue;
 			if (!filter(relPath, folderPrefix ? prefixedRel : undefined)) continue;
+			budget?.seenKeys?.add(key);
 			if (openKeys.size && openKeys.has(key)) continue;
 			try {
 				const st = statSync(path);

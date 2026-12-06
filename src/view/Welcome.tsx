@@ -78,9 +78,11 @@ export function Welcome() {
 					Open workspace…
 				</button>
 				<Show when={state.workspace}>
-					<button onClick={() => setState((s) => { s.centerView = "editors"; })}>
-						Return to {state.workspace!.name}
-					</button>
+					{(ws) => (
+						<button onClick={() => setState((s) => { s.centerView = "editors"; })}>
+							Return to {ws().name}
+						</button>
+					)}
 				</Show>
 			</div>
 			<Show when={recent()?.length}>
@@ -132,7 +134,7 @@ export function Welcome() {
 				</For>
 			</dl>
 			<Show when={state.info && !state.info.lsp.ok}>
-				<p class="warn">{state.info!.lsp.message}</p>
+				<p class="warn">{state.info?.lsp.message}</p>
 			</Show>
 			<p class="welcome-also">
 				<For each={ALSO}>

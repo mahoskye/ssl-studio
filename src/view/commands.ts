@@ -1,7 +1,7 @@
 // App commands: the command list shows them, the keyboard runs them.
 // A command's keys are in DEFAULT_KEYS and nowhere else; the user's own are
 // in the `keys` setting.
-import { snapshot } from "solid-js";
+import { flush, snapshot } from "solid-js";
 import { ask, browseWorkspaceFile, choose, quickPick, type QuickPickOption } from "./dialogs";
 import { activeEditor, lastActiveMarkdownPath } from "./editor/EditorGroup";
 import { formatFenceInModel, formatNonSslModel, hadRecentFormatError, languageName } from "./editor/languages";
@@ -880,8 +880,19 @@ async function toggleMenuBar() {
 	const done = await switchSetting("menuBar", !hide, (settings) => settings.menuBar !== false);
 	// What was hidden says how it is brought back: the menu that hid it is gone with it.
 	if (hide && done) notify(MENU_HIDDEN);
-	// And so is whatever in the bar had the keyboard: it goes to the editor.
-	if (hide && done && (!document.activeElement || document.activeElement === document.body)) focusEditor();
+	// And so is whatever in the bar had the keyboard: flush the MenuBar unmount first so focus
+	// moves cleanly to the editor/center surface instead of dropping to document.body (D-03).
+	if (hide && done) {
+		const restore = () => {
+			const active = document.activeElement;
+			if (!active || active === document.body || !active.isConnected || active.closest?.(".menubar")) {
+				focusEditor();
+			}
+		};
+		flush();
+		restore();
+		queueMicrotask(restore);
+	}
 }
 
 /** Puts the selected lines inside a new comment region (a frame in blocks mode). */
@@ -2584,6 +2595,11 @@ export function resolveCommandKey(
 	return { id, pressed };
 }
 
+/** True when a local editor textarea owns Ctrl+S (`Settings (JSON)` or `CustomizationsView` inline drawer; REQ-06, REQ-17, N-4). */
+export function shouldLetLocalTextareaHandleSave(id: string | undefined, targetEl: { closest?: (sel: string) => unknown } | null | undefined): boolean {
+	return id === "save" && Boolean(targetEl?.closest?.(".settings-json-editor, .cust-drawer-editor"));
+}
+
 /** A text area within the code editor that is not the one its text is typed into. */
 const NOT_THE_EDITORS_TEXT = "textarea:not(.inputarea):not(.ime-text-area)";
 
@@ -2638,7 +2654,8 @@ export function installKeys() {
 			if (isDebugSessionActive() && !targetEl?.closest(".term-xterm")) {
 				const inProtectedSurface =
 					snapshot(state).centerView === "settings" ||
-					Boolean(targetEl?.closest('[data-view="settings"], .settings-view, .row-menu, .menu-pop'));
+					Boolean(targetEl?.closest('[data-view="settings"], .settings-view, .row-menu, .menu-pop, .menubar-menus')) ||
+					Boolean(document.querySelector(".menu-pop, .row-menu"));
 				if (!inProtectedSurface) {
 					const ACTIVE_DEBUG_KEYS: Record<string, string> = isDebugSteppingActive()
 						? {
@@ -2696,6 +2713,8 @@ export function installKeys() {
 			// it, and it is not a document's "insert link", which was run above): the next key is the editor's too.
 			if (!id && inCodeEditor && startsEditorChord(pressed, onMac)) editorChordAt = Date.now();
 			if (id === "toggle-markdown-mode" && !isMarkdown(activePath())) return;
+			// Ctrl+S inside Settings (JSON) or the Agent Customizations inline drawer saves that draft instead of the background code tab (REQ-06, REQ-17; N-4).
+			if (shouldLetLocalTextareaHandleSave(id, targetEl)) return;
 			// Ctrl+Alt+Enter inside Search triggers Replace All rather than Follow Link.
 			if (id === "open-link" && targetEl?.closest('[data-panel="search"]')) return;
 			// Alt+C/W/R/P inside Search toggle match switches (preventing Alt+R from opening the Run menu).

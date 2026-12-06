@@ -1,7 +1,7 @@
 // Backend discovery, safe read/write/create/delete, and MCP trust management
 // for VS Code-aligned Agent Customizations (ADR 0053).
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import {
@@ -124,8 +124,25 @@ function modeFor(path: string, access: FileAccess): number | undefined {
 	}
 }
 
+function isOsReadOnly(path: string): boolean {
+	try {
+		if (!lstatSync(path).isFile()) return false;
+	} catch {
+		return false;
+	}
+	try {
+		accessSync(path, constants.W_OK);
+		return false;
+	} catch (e: any) {
+		return e?.code === "EACCES" || e?.code === "EPERM" || e?.code === "EROFS";
+	}
+}
+
 async function atomicWriteText(target: string, text: string, access: FileAccess = "shared"): Promise<void> {
 	mkdirSync(dirname(target), { recursive: true });
+	if (isOsReadOnly(target)) {
+		throw new Error(`${target} is read-only, so it is not written over. Make the file writable and try again.`);
+	}
 	const temp = join(dirname(target), `.ssl-studio.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
 	const mode = modeFor(target, access);
 	const flags =
@@ -134,7 +151,13 @@ async function atomicWriteText(target: string, text: string, access: FileAccess 
 			: constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
 	let created = false;
 	try {
-		const fd = openSync(temp, flags, 0o600);
+		let fd: number;
+		try {
+			fd = openSync(temp, flags, 0o600);
+		} catch (e: any) {
+			if (e?.code !== "EACCES" && e?.code !== "EPERM" && e?.code !== "EROFS") throw e;
+			throw new Error(`${target} cannot be saved: its folder is read-only or does not take new files.`);
+		}
 		created = true;
 		try {
 			const buf = Buffer.from(text, "utf8");
@@ -189,6 +212,7 @@ export class CustomizationsStore {
 		private readonly getRoot: () => string | null,
 		private readonly getHome: () => string = homedir,
 		private readonly isReadOnly?: (path: string) => boolean,
+		private readonly holdsProtectedSubtree?: (dir: string) => boolean,
 	) {}
 
 	private assertWritable(path: string, scope: CustomizationScope): void {
@@ -570,12 +594,17 @@ export class CustomizationsStore {
 
 	/** Atomically saves edits to a customization file inside an allowed customization root. */
 	async save(rawPath: string, text: string): Promise<void> {
+		const expectedRoot = this.getRoot();
 		const { path, scope } = this.resolveAllowedPath(rawPath);
 		this.assertWritable(path, scope);
 		if (Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES) {
 			throw new Error("Customization file exceeds maximum size (512 KB).");
 		}
 		await fileSerial.run(foldFor(path)(path), async () => {
+			if (scope === "workspace" && this.getRoot() !== expectedRoot) {
+				throw new Error("Workspace changed before customization save could complete.");
+			}
+			this.assertWritable(path, scope);
 			await atomicWriteText(path, text, scope === "user" ? "private" : "shared");
 		});
 	}
@@ -608,6 +637,10 @@ export class CustomizationsStore {
 		const { path, scope } = this.resolveAllowedPath(target);
 		this.assertWritable(path, scope);
 		await fileSerial.run(foldFor(path)(path), async () => {
+			if (scope === "workspace" && this.getRoot() !== root) {
+				throw new Error("Workspace changed before customization creation could complete.");
+			}
+			this.assertWritable(path, scope);
 			if (existsSync(path)) {
 				throw new Error(`A ${req.kind} named "${slug}" already exists at ${path}.`);
 			}
@@ -618,14 +651,23 @@ export class CustomizationsStore {
 
 	/** Deletes a customization file (or dedicated skill folder when deleting `<skillsRoot>/<slug>/SKILL.md`) inside an allowed root. */
 	async remove(rawPath: string): Promise<boolean> {
+		const expectedRoot = this.getRoot();
 		const { path, scope, skillRoot } = this.resolveAllowedPath(rawPath);
 		this.assertWritable(path, scope);
 		return fileSerial.run(foldFor(path)(path), async () => {
+			if (scope === "workspace" && this.getRoot() !== expectedRoot) {
+				throw new Error("Workspace changed before customization removal could complete.");
+			}
+			this.assertWritable(path, scope);
 			if (!existsSync(path)) return false;
 			if (skillRoot && basename(path).toLowerCase() === "skill.md") {
 				const skillDir = dirname(path);
 				const fold = foldFor(skillRoot);
 				if (fold(dirname(skillDir)) === fold(resolve(skillRoot))) {
+					this.assertWritable(skillDir, scope);
+					if (scope === "workspace" && this.holdsProtectedSubtree?.(skillDir)) {
+						throw new Error("Refusing to remove a skill directory containing a workspace folder root or read-only folder.");
+					}
 					try {
 						if (lstatSync(skillDir).isSymbolicLink()) {
 							throw new Error("Refusing to recursively remove a symlinked skill directory.");
@@ -727,6 +769,10 @@ export class CustomizationsStore {
 		this.assertWritable(targetInfo.path, scope);
 		const access: FileAccess = scope === "user" ? "private" : "shared";
 		await mcpSerial.run(targetInfo.path, async () => {
+			if (scope === "workspace" && this.getRoot() !== root) {
+				throw new Error("Workspace changed before MCP server save could complete.");
+			}
+			this.assertWritable(targetInfo.path, scope);
 			const loaded = this.readExistingMcpFile(targetInfo.path, targetInfo.boundary);
 			const map = loaded?.map ?? {};
 			const rootKey = loaded?.rootKey ?? (basename(targetInfo.path) === ".mcp.json" ? "mcpServers" : "servers");
@@ -770,6 +816,10 @@ export class CustomizationsStore {
 		this.assertWritable(targetInfo.path, scope);
 		const access: FileAccess = scope === "user" ? "private" : "shared";
 		return mcpSerial.run(targetInfo.path, async () => {
+			if (scope === "workspace" && this.getRoot() !== root) {
+				throw new Error("Workspace changed before MCP server removal could complete.");
+			}
+			this.assertWritable(targetInfo.path, scope);
 			const loaded = this.readExistingMcpFile(targetInfo.path, targetInfo.boundary);
 			if (!loaded) return false;
 			const { map, rootKey, rawObj } = loaded;

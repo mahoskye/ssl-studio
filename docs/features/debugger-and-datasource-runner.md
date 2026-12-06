@@ -2,7 +2,7 @@
 
 - **Status:** `Active`
 - **Area:** `src/bun/debug.ts`, `src/bun/debugStore.ts`, `src/bun/localSqlRunner.ts`, `src/bun/localSqlWorker.ts`, `src/shared/debugProtocol.ts`, `src/shared/sqlDataSource.ts`, `src/view/debug/store.ts`, `src/view/panels/Debug.tsx`, `src/view/panels/DebugConsole.tsx`, `src/view/editor/debugMarks.ts`, `src/view/settings/DebugSettingsSection.tsx`
-- **Last Verified:** `2026-12-01`
+- **Last Verified:** `2026-12-05`
 - **Related Docs:** [ADR 0055](../adr/0055-pluggable-debugger-and-data-source-runner.md), [ADR 0038](../adr/0038-an-sql-data-source-is-shown-and-formatted-as-sql.md), [DEBUGGER-PROTOCOL.md](../DEBUGGER-PROTOCOL.md), [STARLIMS-DEBUG-BRIDGE.md](../STARLIMS-DEBUG-BRIDGE.md), [Multi-Root Workspaces](multi-root-workspaces.md), [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0003](../adr/0003-the-language-server-owns-ssl.md), [ADR 0015](../adr/0015-what-is-not-ssl-is-read-here.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0053](../adr/0053-settings-editor-and-agent-customizations.md)
 
 ---
@@ -30,7 +30,7 @@ Observable, testable behaviors backed by ADR 0055, ADR 0038, [DEBUGGER-PROTOCOL.
 | `REQ-02` | SQL `.ds` detection | Open / edit `.ds` | `sqlBodyStart` uses LSP lexical tokens (or line-1 SQL) to switch `.ds` to SQL mode (ADR 0038). |
 | `REQ-03` | SQL `.ds` format | Format document | Formats SQL below directives while leaving leading SSL directives untouched (ADR 0038). |
 | `REQ-04` | Local SQL runner | Run SQL / SQL `.ds` | Executes in ephemeral `:memory:` `bun:sqlite` honoring `sqlStartLine` and workspace fixtures. |
-| `REQ-05` | Fixture discovery | Auto or explicit | Auto-discovers Primary `<schema>/database/*.sql` DDL before seeds; explicit `[]` runs none. |
+| `REQ-05` | Fixture discovery | Auto or explicit | Auto-discovers `<schema>/database/*.sql` across open roots (DDL first); explicit `[]` runs none. |
 | `REQ-06` | SQL param binding | `?p?` / `@p` SQL | Binds `?param?` and `@param` (excl. `@@sys`) outside strings/comments/idents as positional `?`. |
 | `REQ-07` | `:NULLASBLANK` | Leading `.ds` hdr | Strips `.ds` directives; renders `NULL` as `""` while preserving `nullCells` badges. |
 | `REQ-08` | Local DB diff | DML / DDL run | Snapshots `main` tables pre/post run (before rollback) and reports row/schema diffs. |
@@ -53,14 +53,14 @@ Observable, testable behaviors backed by ADR 0055, ADR 0038, [DEBUGGER-PROTOCOL.
 
 **Behavioral details:**
 - For `REQ-02` and `REQ-03`, a language mode chosen manually in the picker stays until `Auto Detect` is chosen; format-on-save does not format SQL data sources or `.sql` files (ADR 0038).
-- For `REQ-04` and `REQ-08`, `local-sql` supports `CREATE TEMP TABLE` without shadowing `main` tables in DB Diff, tracks `GENERATED ALWAYS` virtual/stored columns via `PRAGMA main.table_xinfo`, hashes `BLOB` values >64 bytes via SHA-256 for diff accuracy, and wraps duplicate-column `SELECT`/`WITH`/`VALUES` queries in a bounded subquery (`LIMIT maxRows + 1`) to preserve streaming caps. `DebugLaunchRequest.sqlStartLine` passes `doc.sqlBodyLine` from `sqlDataSource.ts` so SQL `.ds` files with SSL comment banners (`/* ...;`) parse directives and execute cleanly.
-- For `REQ-05`, fixture auto-discovery reads `<primaryRoot>/<project.schema || "schema">/database/*.sql` dynamically on each `debugHealth`/`debugLaunch`, while explicit `fixtures` may point into any open workspace root.
+- For `REQ-04`, `REQ-07`, and `REQ-08`, `local-sql` supports `CREATE TEMP TABLE` without shadowing `main` tables in DB Diff, tracks `GENERATED ALWAYS` virtual/stored columns via `PRAGMA main.table_xinfo`, hashes `BLOB` values >64 bytes via SHA-256 for diff accuracy, and wraps duplicate-column `SELECT`/`WITH`/`VALUES` queries in a bounded subquery (`LIMIT maxRows + 1`) to preserve streaming caps. `DebugLaunchRequest.sqlStartLine` passes `doc.sqlBodyLine` from `sqlDataSource.ts` so SQL `.ds` files with SSL comment banners (`/* ...;`) and header directives (`:PARAMETERS`, `:DEFAULT`, `:NULLASBLANK := true;`, plus `:DECLARE`/`:INCLUDE` when LSP supplies `sqlStartLine`) parse cleanly while offline SSL-mode `.ds` files fail closed.
+- For `REQ-05`, fixture auto-discovery scans `<primaryRoot>/<project.schema || "schema">/database/*.sql` on the true Primary folder (resolved by `primary` / `ws.root`, independent of Explorer display order) plus `<project.schema>` and `"schema"` fallback across secondary roots on each `debugHealth`/`debugLaunch`, deduplicated by `fileKey` and ordered DDL-before-seed (matching `multi-root-workspaces.md` `REQ-16`). Explicit `fixtures` may point into any open workspace root.
 - For `REQ-06` and `REQ-17`, `extractSqlPlaceholders` and `bindStarlimsSqlParams` discover and bind both `?param?` and `@param` (case-insensitively deduplicated, excluding `@@system` variables, string literals, quoted/bracketed/backtick identifiers, and comments), slicing at `doc.sqlBodyLine` when present.
 - For `REQ-11`, Trace Replay expression evaluation (`TraceVariableStore.evaluateInFrame`) performs safe case-insensitive variable/field/index lookup (`Locals → Me → Publics → Session`, `.` or `:`, 1-based SSL array indexing including `aGrid[1, 2]`) with no SSL expression evaluator. `Step Over`, `Step Into`, and `Step Out` advance flatly by `+1` trace step for v1; logpoints emit `[Logpoint] <message>` to Debug Console without pausing, while normal and conditional breakpoints pause.
 - For `REQ-12`, `DebugManager` persists DAP `initialize` capabilities (`supportsStepBack`, etc.) onto `DebugSessionState.capabilities`; the Debug toolbar and `Run → Step Back` enable Step Back during paused `dap-stdio` sessions whenever `supportsStepBack === true`. Same-line snapped DAP breakpoints are deduplicated cleanly in `syncDapBreakpointsForFile`.
 - For `REQ-14` and `REQ-16`, `DebugPanel` caches last-ready LSP symbols and SQL `.ds` language modes across tab closes and panel unmount/remount, reads closed pinned targets from disk (`session.scratchSymbols` / `backend.read`), and never puts `data-autofocus` on the Run button. Cold `Ctrl+Shift+F5` launches top-level (`procedure: undefined`) until a procedure is chosen in the panel.
 - For `REQ-18`, Result Grid paginates at 200 rows/page, keeps 50-entry REPL command history (`ArrowUp`/`ArrowDown`), caps Console and SQL Trace at 500 entries each, and renders `NULL` cells distinctly (`NULL` or `"" (NULL)` under `:NULLASBLANK`).
-- For `REQ-19`, active debug shortcuts never fire inside `.term-xterm`, Settings (`centerView === "settings"`), open menus, or when overridden by non-empty user `keys`/`editorKeys`/`markdownKeys`.
+- For `REQ-19`, active debug shortcuts never fire inside `.term-xterm`, Settings (`centerView === "settings"`), open menus (`.menu-pop`, `.row-menu`, `.menubar-menus`), or when overridden by non-empty user `keys`/`editorKeys`/`markdownKeys`.
 
 ---
 
@@ -81,7 +81,7 @@ Feature-owned knobs (`KNOB-*`) and contracts (`CTR-*`). Cross-cutting contracts 
 | `KNOB-09` | `rollback` | `true` (def), `false` | Wraps writes in transaction & rolls back (skipped if SQL manages own `BEGIN`/`COMMIT`). |
 | `KNOB-10` | `traceMode` | `true` (def), `false` | Routes `starlims-http` scripts to `/trace-script` vs `/run-script` (scripts only). |
 | `KNOB-11` | `stopOnEntry` | `false` (def), `true` | Passes `stopOnEntry` to `dap-stdio` `launch` to pause on first statement. |
-| `KNOB-12` | `selectedFixtures` | `null` (all def) | `null` = auto-discover Primary, `[]` = none, `string[]` = explicit; persisted in SQLite. |
+| `KNOB-12` | `selectedFixtures` | `null` (all def) | `null` = auto-discover open roots, `[]` = none, `string[]` = explicit; persisted in SQLite. |
 | `KNOB-13` | Breakpoint fields | `enabled: true` def | Supports `enabled`, `condition`, `logMessage`; `hitCondition` remains protocol/storage-only. |
 | `KNOB-14` | Timeout & row caps | 15s/60s, 1k/500 | `timeoutMs` 1–300s bridge / 0.5–60s SQL; `maxRows` 1–10000 (def 1000 SQL, 500 bridge). |
 | `KNOB-15` | Debug shortcuts | `Ctrl+Shift+F5` etc | `Ctrl+Shift+F5` Run, `Ctrl+F9` BP; active `F5`/`F10`/`F11`/`Shift+F11`/`Shift+F5` (rebindable). |
@@ -125,7 +125,7 @@ Lifecycle states (`STATE-*`) and error/recovery paths (`ERR-*`).
 | `STATE-09` | Relaunch / Stop | Epoch supersession | Bumps `sessionEpoch`/`launchSeq`; aborts HTTP/SQL worker and kills prior DAP with no orphans. |
 | `STATE-10` | DAP BP sync race | Converge BPs | Loops `setBreakpoints` before `configurationDone` so concurrent adds/deletes converge cleanly. |
 | `STATE-11` | Workspace / close | Flush & sync | Flushes persisted state before switch/close/saveAs/primary-change; prunes removed roots cleanly. |
-| `STATE-12` | Browser host tabs | Multi-tab sync | Broadcasts `debug` events across tabs; adopts live session on reload; stops DAP when 0 tabs left. |
+| `STATE-12` | Browser host tabs | Multi-tab sync | Broadcasts `debug` events; adopts live session while >=1 tab lives; stops DAP when 0 tabs left. |
 | `ERR-01` | Invalid bridge URL | Reject pre-request | Rejects empty, non-HTTPS remote, creds, query, fragment, or control chars; prior setting kept. |
 | `ERR-02` | Prod / bad health | Fail closed | Refuses `production !== false`, `ok !== true`, `PROD`/`PRD` env, empty/bad JSON, or HTTP error. |
 | `ERR-03` | Auth / 401 / 403 | Redact & clear | Rejects missing/unsafe token; redacts token/password everywhere; clears cached secret on 401/403. |
@@ -153,6 +153,7 @@ Append-only log of changes from the initial design.
 | `2026-12-02` | Pass 1 QA ratchets | Pass 1 findings | Ratcheted D1–D7: `.ds` pins, key migrate, stop, BP/stack labels, narrow CSS, Solid updaters. |
 | `2026-12-02` | Pass 2 QA ratchets | Pass 2 findings | Ratcheted P2-D1..D4: hydrate key migrate, `bpPendingCount`, DB root prune, `.ds` cache hooks. |
 | `2026-12-02` | Pass 3 QA ratchet | `P3-D1` race | Guarded `syncLiveMutation` & folder removal against concurrent switch/close/dispose. |
+| `2026-12-05` | Cycle 2 QA ratchets | `C2-D1..12, P2-D1..3` | All-root Primary, .ds SSL/NULLASBLANK, EPIPE, store/rename/params, F-keys, gutter & flex CSS. |
 
 ---
 

@@ -29,6 +29,7 @@ export function CenterTabStrip(props: {
 	title: string;
 	tooltip?: string;
 	icon: IconName;
+	chromeSurface?: boolean;
 	onClose: () => void;
 	children: JSX.Element;
 }) {
@@ -68,7 +69,13 @@ export function CenterTabStrip(props: {
 	};
 	onSettled(() => {
 		const el = tabsHost;
-		const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => updateTabOverflow()) : null;
+		const ro =
+			el && typeof ResizeObserver !== "undefined"
+				? new ResizeObserver(() => {
+						el.querySelector<HTMLElement>(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+						updateTabOverflow();
+					})
+				: null;
 		if (el) {
 			ro?.observe(el);
 			el.scrollLeft = el.scrollWidth;
@@ -179,7 +186,7 @@ export function CenterTabStrip(props: {
 
 	return (
 		<section
-			class={["group active virtual-group", { "first-tab-active": group().tabs.length === 0 }]}
+			class={["group active virtual-group", { "first-tab-active": group().tabs.length === 0, "chrome-surface": Boolean(props.chromeSurface) }]}
 		>
 			<div class="tabs-row">
 				<Show when={canScrollLeft() || canScrollRight()}>

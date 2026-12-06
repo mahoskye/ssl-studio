@@ -1,47 +1,64 @@
 // Raw JSON editor view for User (`~/.config/ssl-studio/settings.json`) and
 // Workspace (`.ssl-studio/settings.json`) settings, toggled via `{}` in the
 // Settings Editor header (ADR 0053).
-import { createEffect, createMemo, createSignal, onCleanup, Show, snapshot } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, Show, snapshot, untrack } from "solid-js";
 import { jsonProblem } from "../../shared/jsonCheck";
 import type { SettingsScope } from "../../shared/protocol";
 import { backend } from "../backend";
 import { Icon } from "../Icon";
-import { loadSettings, notify, openFile, state, syncLivePreviewMode } from "../state";
+import { folderSettingsNonce, loadSettings, notify, openFile, state, syncLivePreviewMode, workspaceKey } from "../state";
 
-export function SettingsJsonEditor(props: {
+export function useSettingsJsonState(props: {
 	scope: SettingsScope;
 	folderRoot?: string;
 	readOnly?: boolean;
 	onBeforeSave?: (scope: SettingsScope) => void;
 	onSaved: (scope: SettingsScope, prevEffectiveModel?: string) => Promise<void> | void;
-	onSwitchToUi: () => void;
 }) {
 	const [filePath, setFilePath] = createSignal("");
 	const [exists, setExists] = createSignal(false);
 	const [inWorkspace, setInWorkspace] = createSignal(false);
+	const [fileReadOnly, setFileReadOnly] = createSignal(false);
+	const [externalChanged, setExternalChanged] = createSignal(false);
 	const [originalText, setOriginalText] = createSignal("{\n}\n");
 	const [draft, setDraft] = createSignal("{\n}\n");
 	const [loading, setLoading] = createSignal(false);
 	const [saving, setSaving] = createSignal(false);
 	const [error, setError] = createSignal("");
 	let reqSeq = 0;
+	let syncSeq = 0;
 	let editSeq = 0;
+	let inOwnSave = false;
+	let pendingExternalSync = false;
 	let disposed = false;
 	onCleanup(() => {
 		disposed = true;
 	});
 
+	const currentScope = createMemo(() => props.scope);
+	const currentFolderRoot = createMemo(() => props.folderRoot || undefined);
+	let activeScopeVal: SettingsScope = untrack(currentScope);
+	let activeFolderRootVal: string | undefined = untrack(currentFolderRoot);
+
+	const effectiveReadOnly = () => Boolean(props.readOnly || fileReadOnly());
+
 	const reload = async (scope: SettingsScope, folderRoot?: string, preserveDraftAfterEditSeq?: number) => {
 		const seq = ++reqSeq;
+		syncSeq++;
+		pendingExternalSync = false;
+		const startWsKey = workspaceKey(snapshot(state).workspace);
 		if (preserveDraftAfterEditSeq === undefined) setLoading(true);
 		setError("");
 		try {
 			const res = await backend.settingsFile(scope, folderRoot);
 			if (disposed || seq !== reqSeq) return;
+			if (scope !== "user" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			setFilePath(res.path);
 			setExists(res.exists);
 			setInWorkspace(res.inWorkspace);
+			setFileReadOnly(Boolean(res.readOnly));
 			setOriginalText(res.text);
+			setExternalChanged(false);
 			if (preserveDraftAfterEditSeq === undefined || editSeq === preserveDraftAfterEditSeq) {
 				editSeq++;
 				setDraft(res.text);
@@ -50,15 +67,69 @@ export function SettingsJsonEditor(props: {
 			if (disposed || seq !== reqSeq) return;
 			setError(String(e?.message ?? e));
 		} finally {
-			if (!disposed && seq === reqSeq && preserveDraftAfterEditSeq === undefined) setLoading(false);
+			if (!disposed && seq === reqSeq && preserveDraftAfterEditSeq === undefined) {
+				setLoading(false);
+				if (pendingExternalSync) {
+					pendingExternalSync = false;
+					void syncFromExternal();
+				}
+			}
+		}
+	};
+
+	const syncFromExternal = async () => {
+		if (inOwnSave || disposed) return;
+		if (untrack(loading)) {
+			pendingExternalSync = true;
+			return;
+		}
+		const scope = activeScopeVal;
+		const folderRoot = activeFolderRootVal;
+		const myReloadSeq = reqSeq;
+		const mySyncSeq = ++syncSeq;
+		const startWsKey = workspaceKey(snapshot(state).workspace);
+		const snapEditSeq = editSeq;
+		try {
+			const res = await backend.settingsFile(scope, folderRoot);
+			if (disposed || inOwnSave || myReloadSeq !== reqSeq || mySyncSeq !== syncSeq) return;
+			if (scope !== "user" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (activeScopeVal !== scope || activeFolderRootVal !== folderRoot) return;
+			setFilePath(res.path);
+			setExists(res.exists);
+			setInWorkspace(res.inWorkspace);
+			setFileReadOnly(Boolean(res.readOnly));
+			if (res.text === untrack(originalText)) return;
+			const isClean = untrack(draft) === untrack(originalText) && editSeq === snapEditSeq;
+			if (isClean) {
+				setOriginalText(res.text);
+				editSeq++;
+				setDraft(res.text);
+				setExternalChanged(false);
+			} else {
+				setExternalChanged(true);
+			}
+		} catch {
+			// Ignore transient external sync errors; explicit reload/save surfaces errors.
 		}
 	};
 
 	createEffect(
-		() => [props.scope, props.folderRoot ?? "", state.workspace?.root ?? ""] as const,
+		() => [currentScope(), currentFolderRoot() ?? "", state.workspace?.root ?? "", state.workspace?.workspaceFile ?? ""] as const,
 		([scope, folderRoot]) => {
+			activeScopeVal = scope;
+			activeFolderRootVal = folderRoot || undefined;
 			void reload(scope, folderRoot || undefined);
 		},
+	);
+
+	// Live-sync clean JSON drafts (or flag dirty ones) ONLY when external settings change — never on scope/folder switches (N-1).
+	const externalSyncKey = createMemo(() => `${JSON.stringify({ ...state.settings, layout: undefined })}|${folderSettingsNonce()}`);
+	createEffect(
+		() => externalSyncKey(),
+		() => {
+			void syncFromExternal();
+		},
+		{ defer: true },
 	);
 
 	const dirty = createMemo(() => draft() !== originalText());
@@ -83,7 +154,7 @@ export function SettingsJsonEditor(props: {
 	});
 
 	const formatJson = () => {
-		if (props.readOnly || liveProblem()) return;
+		if (effectiveReadOnly() || liveProblem()) return;
 		try {
 			const parsed = JSON.parse(draft().trim() ? draft() : "{}");
 			editSeq++;
@@ -93,20 +164,37 @@ export function SettingsJsonEditor(props: {
 		}
 	};
 
+	const updateDraft = (text: string) => {
+		if (effectiveReadOnly()) return;
+		editSeq++;
+		setDraft(text);
+	};
+
+	const revertDraft = () => {
+		if (untrack(externalChanged)) {
+			void reload(activeScopeVal, activeFolderRootVal);
+			return;
+		}
+		editSeq++;
+		setDraft(originalText());
+		setExternalChanged(false);
+	};
+
 	const saveJson = async () => {
-		if (props.readOnly || saving() || liveProblem()) return;
+		if (effectiveReadOnly() || saving() || liveProblem()) return;
 		const savedScope = props.scope;
-		const savedFolderRoot = props.folderRoot;
-		const savedRoot = snapshot(state).workspace?.root ?? "";
+		const savedFolderRoot = activeFolderRootVal;
+		const savedWsKey = workspaceKey(snapshot(state).workspace);
 		const myEditSeq = editSeq;
 		const prevEffectiveModel = snapshot(state).settings.agentModel;
 		const prevLivePreview = snapshot(state).settings.livePreview !== false;
 		const textToSave = draft();
 		const isStillShowing = () =>
 			!disposed &&
-			props.scope === savedScope &&
-			(savedScope !== "folder" || props.folderRoot === savedFolderRoot) &&
-			(savedScope === "user" || (snapshot(state).workspace?.root ?? "") === savedRoot);
+			activeScopeVal === savedScope &&
+			(savedScope !== "folder" || activeFolderRootVal === savedFolderRoot) &&
+			(savedScope === "user" || workspaceKey(snapshot(state).workspace) === savedWsKey);
+		inOwnSave = true;
 		setSaving(true);
 		setError("");
 		const scopeLabel = savedScope === "folder" ? "Folder" : savedScope === "workspace" ? "Workspace" : "User";
@@ -131,9 +219,58 @@ export function SettingsJsonEditor(props: {
 			if (isStillShowing()) setError(String(e?.message ?? e));
 			else notify(`Failed to save ${scopeLabel} settings.json: ${e?.message ?? e}`, "error");
 		} finally {
+			inOwnSave = false;
 			if (!disposed) setSaving(false);
 		}
 	};
+
+	return {
+		filePath,
+		exists,
+		inWorkspace,
+		effectiveReadOnly,
+		externalChanged,
+		originalText,
+		draft,
+		loading,
+		saving,
+		error,
+		dirty,
+		liveProblem,
+		reload,
+		formatJson,
+		updateDraft,
+		revertDraft,
+		saveJson,
+	};
+}
+
+export function SettingsJsonEditor(props: {
+	scope: SettingsScope;
+	folderRoot?: string;
+	readOnly?: boolean;
+	onBeforeSave?: (scope: SettingsScope) => void;
+	onSaved: (scope: SettingsScope, prevEffectiveModel?: string) => Promise<void> | void;
+	onSwitchToUi: () => void;
+}) {
+	const {
+		filePath,
+		exists,
+		inWorkspace,
+		effectiveReadOnly,
+		externalChanged,
+		draft,
+		loading,
+		saving,
+		error,
+		dirty,
+		liveProblem,
+		reload,
+		formatJson,
+		updateDraft,
+		revertDraft,
+		saveJson,
+	} = useSettingsJsonState(props);
 
 	const openInMonaco = () => {
 		const path = filePath();
@@ -149,13 +286,13 @@ export function SettingsJsonEditor(props: {
 					<span class="settings-json-path" title={filePath()}>
 						{filePath() || (props.scope !== "user" ? ".ssl-studio/settings.json" : "settings.json")}
 					</span>
-					<Show when={props.readOnly}>
+					<Show when={effectiveReadOnly()}>
 						<span class="settings-pill lock">
 							<Icon name="lock" />
 							<span>Read-only</span>
 						</span>
 					</Show>
-					<Show when={!exists() && !props.readOnly}>
+					<Show when={!exists() && !effectiveReadOnly()}>
 						<span class="settings-pill muted">New file on save</span>
 					</Show>
 					<Show when={dirty()}>
@@ -163,10 +300,10 @@ export function SettingsJsonEditor(props: {
 					</Show>
 				</div>
 				<div class="settings-json-acts">
-					<button type="button" disabled={Boolean(props.readOnly) || Boolean(liveProblem()) || loading()} onClick={formatJson}>
+					<button type="button" disabled={effectiveReadOnly() || Boolean(liveProblem()) || loading()} onClick={formatJson}>
 						Format
 					</button>
-					<button type="button" disabled={Boolean(props.readOnly) || !dirty() || loading()} onClick={() => { editSeq++; setDraft(originalText()); }}>
+					<button type="button" disabled={effectiveReadOnly() || !dirty() || loading()} onClick={revertDraft}>
 						Revert
 					</button>
 					<Show when={inWorkspace() && exists()}>
@@ -178,13 +315,23 @@ export function SettingsJsonEditor(props: {
 					<button
 						type="button"
 						class="primary"
-						disabled={Boolean(props.readOnly) || saving() || loading() || Boolean(liveProblem()) || !dirty()}
+						disabled={effectiveReadOnly() || saving() || loading() || Boolean(liveProblem()) || !dirty()}
 						onClick={() => void saveJson()}
 					>
 						{saving() ? "Saving…" : "Save JSON"}
 					</button>
 				</div>
 			</div>
+
+			<Show when={externalChanged()}>
+				<div class="panel-ro-banner settings-ro-banner" role="status">
+					<Icon name="info" />
+					<span>This settings file changed outside the JSON editor. Reload to pick up the latest values before saving.</span>
+					<button type="button" class="link" onClick={() => void reload(props.scope, props.folderRoot)}>
+						Reload from disk
+					</button>
+				</div>
+			</Show>
 
 			<Show when={props.scope !== "user"}>
 				<p class="settings-json-note">
@@ -209,13 +356,11 @@ export function SettingsJsonEditor(props: {
 				class="settings-json-editor"
 				aria-label={`${props.scope === "folder" ? "Folder" : props.scope === "workspace" ? "Workspace" : "User"} settings.json`}
 				spellcheck="false"
-				readonly={Boolean(props.readOnly)}
+				readonly={effectiveReadOnly()}
 				disabled={loading()}
 				value={draft()}
 				onInput={(e) => {
-					if (props.readOnly) return;
-					editSeq++;
-					setDraft(e.currentTarget.value);
+					updateDraft(e.currentTarget.value);
 				}}
 				onKeyDown={(e) => {
 					if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {

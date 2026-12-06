@@ -1066,10 +1066,15 @@ describe("View core — a layout save still waiting when another folder is opene
 		expect(side.saves).toEqual([{ into: "/ws", patch: { layout } }]);
 	});
 
-	test("App.tsx keeps the layout through it, with no timer of its own (source only: the window needs a DOM)", () => {
-		const src = readSrc("src/view/App.tsx");
-		const persistence = between(src, "function useLayoutPersistence(", "/** One panel by id, whichever side it is docked on. */");
-		expect(persistence).toContain('return keepForFolder(targetRoot, () =>\n\t\t\t\tbackend.saveSettings("workspace", { layout: JSON.parse(layout) }).then(');
+	test("App.tsx / shellEffects.ts keeps the layout through it, with no timer of its own (source only: the window needs a DOM)", () => {
+		const appSrc = readSrc("src/view/App.tsx");
+		expect(appSrc).toContain("useLayoutPersistence(");
+		const effectsSrc = readSrc("src/view/shellEffects.ts");
+		const start = effectsSrc.indexOf("export function useLayoutPersistence(");
+		expect(start).toBeGreaterThan(-1);
+		const persistence = effectsSrc.slice(start);
+		expect(persistence).toContain("return keepForFolder(targetRoot, () =>");
+		expect(persistence).toContain('backend.saveSettings("workspace", { layout: JSON.parse(layout) }).then(');
 		expect(persistence).not.toContain("setTimeout(");
 	});
 });

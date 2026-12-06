@@ -16,7 +16,7 @@ import { Modal } from "./modal";
 import { isPlanPath } from "./plan/model";
 import { fileTier, filterCommands, isScript, matchWords, orderCommands, rankSymbols } from "./quickRank";
 import { csvColumns, mdSections, planStages, symbols as fileSymbols } from "./panels/Objects";
-import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMode, openFile, relativeInWorkspace, setState, state, workspaceKey } from "./state";
+import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMode, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceFolders, workspaceKey } from "./state";
 import { docs, isMarkdown, isTable } from "./project";
 import { csvDelimiterForPath, parseCsv } from "../shared/csv";
 import { findHeadingLine } from "../shared/markdownEdit";
@@ -134,7 +134,7 @@ export function quickModeForCommand(commandId: string | undefined): PickerOpenMo
 	return commandId ? (QUICK_PICK_COMMAND_MODE[commandId] ?? null) : null;
 }
 
-function Picker(props: { mode: PickerOpenMode }) {
+export function Picker(props: { mode: PickerOpenMode }) {
 	const listId = createUniqueId();
 	let inputEl: HTMLInputElement | undefined;
 	/** What is in the box, the first character included. */
@@ -218,13 +218,50 @@ function Picker(props: { mode: PickerOpenMode }) {
 	// matched loosely here and added; all are ranked here. In a workspace past the server's cap those are the open
 	// documents' only, and the list says so when it finds nothing.
 	let allSymbols: ReturnType<typeof session.looseSymbols> | null = null;
-	const [symbols] = createAsyncQuery(debouncedSymbolQuery, async (q) => {
+	let allSymbolsWsSig = "";
+	const currentWsSig = createMemo(() => {
+		const ws = state.workspace;
+		if (!ws) return "";
+		const key = workspaceKey(ws) || ws.root;
+		const folders = workspaceFolders(ws)
+			.map((f) => canonical(f.path))
+			.sort()
+			.join("\0");
+		return `${key}\0${folders}`;
+	});
+	createEffect(
+		() => currentWsSig(),
+		(sig, prev) => {
+			if (prev !== undefined && sig !== prev) {
+				allSymbols = null;
+				allSymbolsWsSig = "";
+				symbolSeq++;
+			}
+		},
+	);
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			allSymbols = null;
+			allSymbolsWsSig = "";
+			symbolSeq++;
+			close();
+		}),
+	);
+	const symbolFetchKey = createMemo(() => {
+		const q = debouncedSymbolQuery();
+		return q === false ? (false as const) : { q, sig: currentWsSig() };
+	});
+	const [symbols] = createAsyncQuery(symbolFetchKey, async ({ q, sig }) => {
 		const seq = ++symbolSeq;
 		try {
-			allSymbols ??= session.looseSymbols();
+			if (!allSymbols || allSymbolsWsSig !== sig) {
+				allSymbolsWsSig = sig;
+				allSymbols = session.looseSymbols();
+			}
 			const [all, named] = await Promise.all([
 				allSymbols.catch((e) => {
 					allSymbols = null;
+					allSymbolsWsSig = "";
 					throw e;
 				}),
 				q.trim() ? session.workspaceSymbols(q) : Promise.resolve([]),

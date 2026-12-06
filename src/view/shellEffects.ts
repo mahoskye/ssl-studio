@@ -1,0 +1,240 @@
+// Shell-level reactive effects & center-surface focus fallback extracted from App.tsx
+// so both App.tsx and isolated Solid 2.0.3 tests execute the exact same production logic
+// without pulling in all 30 workspace panel modules.
+import { createEffect, createMemo, snapshot, untrack } from "solid-js";
+import { backend } from "./backend";
+import { review } from "./editor/Review";
+import { isPlanPath } from "./plan/model";
+import { isMarkdown, isTable } from "./project";
+import { activePath, isTabsReady, isWorkspaceSettingsReadOnly, keepForFolder, markdownMode, notify, planMode, rememberLocalLayout, setState, state, tableTextMode, workspaceKey } from "./state";
+
+type ModeKey = "code" | "plan" | "graph" | "doc" | "table" | "review" | "welcome" | "settings" | "customizations";
+
+const DEFAULT_BOTTOM_BY_MODE: Record<ModeKey, boolean> = {
+	code: true,
+	plan: false,
+	graph: false,
+	doc: false,
+	table: false,
+	review: false,
+	welcome: false,
+	settings: false,
+	customizations: false,
+};
+
+/**
+ * Per-mode bottom panel memory (ADR 0027): default open in Code, hidden in
+ * Graph/Plan/Docs/Table/Review/Welcome/Settings/Customizations. Tracks the
+ * workspace identity key (`workspaceKey() || state.workspace?.root`) uniformly
+ * so both single-root and multi-root `.ssl-workspace` sessions auto-hide and
+ * restore bottom visibility cleanly (D-01).
+ */
+export function useBottomByMode(workspaceRoot: () => string | undefined) {
+	const activeMode = createMemo<ModeKey>(() => {
+		if (state.centerView === "graph") return "graph";
+		if (state.centerView === "welcome") return "welcome";
+		if (state.centerView === "settings") return "settings";
+		if (state.centerView === "customizations") return "customizations";
+		if (review()) return "review";
+		const path = activePath();
+		if (path) {
+			if (isPlanPath(path) && planMode(path) !== "source") return "plan";
+			if (isMarkdown(path) && markdownMode(path) !== "source") return "doc";
+			if (isTable(path) && !tableTextMode(path)) return "table";
+		}
+		return "code";
+	});
+	const bottomByMode: Record<ModeKey, boolean> = { ...DEFAULT_BOTTOM_BY_MODE };
+	let syncingBottomMode = 0;
+	let bottomModeRoot: string | undefined;
+	createEffect(
+		() => workspaceRoot(),
+		(root) => {
+			bottomModeRoot = root;
+			Object.assign(bottomByMode, DEFAULT_BOTTOM_BY_MODE);
+			if (root) untrack(() => { bottomByMode[activeMode()] = state.settings.layout.bottom; });
+		},
+	);
+	const rootReadyKey = createMemo(
+		() => [workspaceRoot(), isTabsReady()] as const,
+		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] },
+	);
+	createEffect(
+		() => rootReadyKey(),
+		([root, ready]) => {
+			if (root && ready) untrack(() => { bottomByMode[activeMode()] = state.settings.layout.bottom; });
+		},
+	);
+	createEffect(
+		() => activeMode(),
+		(mode, prev) => {
+			const want = untrack(() => {
+				const curRoot = workspaceRoot();
+				if (!curRoot) return null;
+				if (!isTabsReady() && !state.info?.selftest) return null;
+				if (prev === undefined || curRoot !== bottomModeRoot) {
+					bottomByMode[mode] = state.settings.layout.bottom;
+					return null;
+				}
+				const target = bottomByMode[mode];
+				return state.settings.layout.bottom !== target ? target : null;
+			});
+			if (want !== null) {
+				syncingBottomMode++;
+				setState((s) => {
+					s.settings.layout.bottom = want;
+				});
+				queueMicrotask(() => {
+					syncingBottomMode = Math.max(0, syncingBottomMode - 1);
+				});
+			}
+		},
+	);
+	const bottomOpen = createMemo(() => state.settings.layout.bottom);
+	createEffect(
+		() => bottomOpen(),
+		(open) => {
+			if (syncingBottomMode > 0) return;
+			untrack(() => {
+				if (state.workspace) bottomByMode[activeMode()] = open;
+			});
+		},
+	);
+}
+
+const FOCUSABLE_VISIBLE_SEL = 'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+
+function pickVisibleFocusable(root: ParentNode, selector: string): HTMLElement | null {
+	for (const el of root.querySelectorAll<HTMLElement>(selector)) {
+		if ((el as HTMLButtonElement).disabled) continue;
+		if (el.closest?.("[inert]")) continue;
+		if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) continue;
+		return el;
+	}
+	return null;
+}
+
+/**
+ * Moves keyboard focus into the active non-editor center surface (Settings,
+ * Customizations, Call Graph, Welcome, Review, or empty Start view), falling
+ * back to the active center tab `[role="tab"][tabindex="0"]` when no inner
+ * focusable exists so modals/menus never drop focus to `document.body` (I-02).
+ */
+export function focusCenterSurface(
+	center: ParentNode | null | undefined,
+	centerView: string,
+	hasWorkspace: boolean,
+	hasReview = false,
+): boolean {
+	if (!center) return false;
+	const selectors: string[] = [];
+	if (!hasWorkspace || centerView === "welcome") {
+		selectors.push(".welcome button.primary:not([disabled])", ".welcome button:not([disabled])", ".welcome a[href]", '.welcome [tabindex]:not([tabindex="-1"])');
+	} else if (centerView === "settings") {
+		selectors.push(".settings-search:not([disabled])", `.virtual-group .editor-sheet ${FOCUSABLE_VISIBLE_SEL}`);
+	} else if (centerView === "customizations") {
+		selectors.push(".cust-search:not([disabled])", `.virtual-group .editor-sheet ${FOCUSABLE_VISIBLE_SEL}`);
+	} else if (centerView === "graph") {
+		selectors.push(`.graph-persist-host input:not([disabled])`, `.graph-persist-host button:not([disabled])`, `.graph-persist-host [tabindex]:not([tabindex="-1"])`);
+	} else if (hasReview) {
+		selectors.push(`.review-view ${FOCUSABLE_VISIBLE_SEL}`, `.editors ${FOCUSABLE_VISIBLE_SEL}`);
+	} else {
+		selectors.push(".start button:not([disabled])", ".start a[href]", '.start [tabindex]:not([tabindex="-1"])');
+	}
+	selectors.push('.editors [role="tab"][tabindex="0"]', `.editors ${FOCUSABLE_VISIBLE_SEL}`);
+	for (const sel of selectors) {
+		const target = pickVisibleFocusable(center, sel);
+		if (target) {
+			target.focus();
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Debounced workspace layout persistence with read-only localStorage fallback
+ * and mid-debounce RO re-check (`C2-D7`). Lives in `shellEffects.ts` so both
+ * `App.tsx` and isolated view assurance tests execute the exact same hook
+ * without pulling in every panel module (`P3-1`).
+ */
+export function useLayoutPersistence(isTemporaryNarrowLeft: () => boolean, delayMs = 600) {
+	/** The folder whose layout was last refused a save, which has been said: said again for another folder. */
+	let layoutRefused: string | null = null;
+	let lastKey: string | null = null;
+	let wasReady = false;
+	const persistedKey = createMemo(
+		() => {
+			const current = state.settings.layout;
+			const persisted = isTemporaryNarrowLeft() ? { ...current, left: false } : current;
+			return [workspaceKey(state.workspace), isTabsReady(), JSON.stringify(persisted)] as const;
+		},
+		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] },
+	);
+	createEffect(
+		() => persistedKey(),
+		([wsKey, ready, layout], previous) => {
+			if (previous === undefined) {
+				lastKey = wsKey;
+				wasReady = ready;
+				return;
+			}
+			if (wsKey !== lastKey) {
+				lastKey = wsKey;
+				wasReady = ready;
+				return;
+			}
+			if (!ready) {
+				wasReady = false;
+				return;
+			}
+			if (!wasReady) {
+				wasReady = true;
+				return;
+			}
+			const snap = snapshot(state);
+			const ws = snap.workspace;
+			// The self-test opens the fixture itself, not a copy: it leaves no trace in it.
+			if (!wsKey || !ws || snap.info?.selftest) return;
+			// When workspace settings are read-only, silently fall back to local layout persistence
+			// so panel toggles and resizes never pop an error toast.
+			if (isWorkspaceSettingsReadOnly(ws)) {
+				rememberLocalLayout(wsKey, JSON.parse(layout));
+				layoutRefused = null;
+				return;
+			}
+			const targetRoot = ws.root;
+			// A moment after the layout stops changing, and only into the folder it is the layout of: when another
+			// folder is opened first, it is written before the backend leaves this one, or not at all (keepForFolder).
+			return keepForFolder(targetRoot, () => {
+				// Re-check workspace read-only state when the debounced timer fires (C2-D7):
+				// locking the folder within the debounce window falls back locally without firing a doomed RPC.
+				const liveWs = snapshot(state).workspace;
+				if (!liveWs || liveWs.root !== targetRoot) return;
+				const liveKey = workspaceKey(liveWs);
+				if (isWorkspaceSettingsReadOnly(liveWs)) {
+					if (liveKey) rememberLocalLayout(liveKey, JSON.parse(layout));
+					layoutRefused = null;
+					return;
+				}
+				return backend.saveSettings("workspace", { layout: JSON.parse(layout) }).then(
+					() => (layoutRefused = null),
+					(e) => {
+						// The folder's settings file cannot be written (it does not read as settings, say). Said once
+						// for a folder, not at every move of a panel; said again after a save has gone through.
+						if (state.workspace?.root !== targetRoot) return;
+						const afterWs = snapshot(state).workspace;
+						if (afterWs && isWorkspaceSettingsReadOnly(afterWs)) {
+							const afterKey = workspaceKey(afterWs);
+							if (afterKey) rememberLocalLayout(afterKey, JSON.parse(layout));
+							layoutRefused = null;
+							return;
+						}
+						if (layoutRefused !== targetRoot) notify(`The window's layout is not being kept for this folder: ${String(e?.message ?? e)}`, "error");
+						layoutRefused = targetRoot;
+					},
+				);
+			}, delayMs);
+		},
+	);
+}

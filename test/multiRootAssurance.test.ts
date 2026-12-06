@@ -21,10 +21,14 @@ import {
 } from "../src/shared/settingsSchema";
 import { createBackend, type Host } from "../src/bun/backend";
 import { DebugStateStore } from "../src/bun/debugStore";
+import { discoverWorkspaceSqlFixtures } from "../src/bun/localSqlRunner";
 import { MultiWindowCoordinator, type ManagedWindowHandle } from "../src/bun/multiWindow";
 import { dirs } from "../src/bun/paths";
 import { SettingsStore } from "../src/bun/settings";
+import { startWebHost } from "../src/bun/web";
+import { SEARCH_LIMIT } from "../src/shared/searchPattern";
 import { heldAcrossPaths } from "../src/bun/workspace";
+import { WorkspaceCollection } from "../src/bun/workspaceCollection";
 
 const tempDirs: string[] = [];
 
@@ -1042,9 +1046,9 @@ describe("Spec-Derived Backend Contracts, CLI, Primary Ownership, Git, Search, H
 			await Promise.all([p1, p2]);
 			expect(order).toEqual(["start-1", "end-1", "start-2", "end-2"]);
 
-			// Symlink alias to dirA for ERR-03 duplicate realRoot detection.
+			// Symlink alias to dirA for ERR-03 duplicate realRoot detection (junction-safe on Windows CI).
 			const symA = join(root, "alias-to-src");
-			symlinkSync(dirA, symA);
+			symlinkSync(dirA, symA, process.platform === "win32" ? "junction" : "dir");
 
 			const { host } = makeTestHost();
 			const backend = createBackend(host);
@@ -1248,6 +1252,248 @@ describe("Pass 1 QA Bug Ratchets (Red -> Green)", () => {
 				expect(updated.folders?.map((f) => f.path)).toEqual([dirA, dirB]);
 			} finally {
 				backend.dispose();
+			}
+		});
+	});
+});
+
+describe("Cycle 2 Adversarial QA Bug Ratchets — Backend (D1, D3, D4, D8, D10)", () => {
+	test("[STATE-09][REQ-18][CTR-05][CTR-06] C2-D1: workspaceChanged emits explicit reason ('reset' vs 'mutation') across overlapping switches and live edits", async () => {
+		await withTempDirs(async ({ root }) => {
+			const dirA = join(root, "alpha");
+			const dirB = join(root, "beta");
+			const dirC = join(root, "gamma");
+			mkdirSync(dirA, { recursive: true });
+			mkdirSync(dirB, { recursive: true });
+			mkdirSync(dirC, { recursive: true });
+			const ws1 = join(root, "ws1.ssl-workspace");
+			const ws2 = join(root, "ws2.ssl-workspace");
+			writeFileSync(ws1, serializeWorkspaceFile(ws1, [{ path: dirA, name: "Alpha", primary: true }, { path: dirB, name: "Beta" }], {}));
+			writeFileSync(ws2, serializeWorkspaceFile(ws2, [{ path: dirA, name: "Alpha", primary: true }, { path: dirC, name: "Gamma" }], {}));
+
+			const { host, events } = makeTestHost();
+			const backend = createBackend(host);
+			const wsEvents = () =>
+				events
+					.filter((e) => e.event === "workspaceChanged")
+					.map((e) => e.payload as BackendEvents["workspaceChanged"]);
+			try {
+				await backend.api.openWorkspace(ws1);
+				expect(wsEvents().at(-1)?.reason).toBe("reset");
+
+				// Live mutations must emit reason: "mutation".
+				await backend.api.setWorkspaceFolderOptions(dirB, { name: "Beta Renamed" });
+				expect(wsEvents().at(-1)?.reason).toBe("mutation");
+				await backend.api.reorderWorkspaceFolders([dirB, dirA]);
+				expect(wsEvents().at(-1)?.reason).toBe("mutation");
+				await backend.api.addWorkspaceFolder(dirC);
+				expect(wsEvents().at(-1)?.reason).toBe("mutation");
+				await backend.api.removeWorkspaceFolder(dirC);
+				expect(wsEvents().at(-1)?.reason).toBe("mutation");
+				await backend.api.saveWorkspaceAs(root, "ws1-copy.ssl-workspace");
+				expect(wsEvents().at(-1)?.reason).toBe("mutation");
+
+				// Overlapping full workspace switch ([A, B] -> [A, C]) MUST emit reason: "reset"!
+				await backend.api.openWorkspace(ws2);
+				expect(wsEvents().at(-1)?.reason).toBe("reset");
+				expect(wsEvents().at(-1)?.workspace?.workspaceFile).toBe(ws2);
+
+				// Switching from multi-root [A, C] back to single-root A MUST emit reason: "reset"!
+				await backend.api.openFolder(dirA);
+				expect(wsEvents().at(-1)?.reason).toBe("reset");
+
+				// Close workspace MUST emit reason: "reset" with workspace: null!
+				await backend.api.closeWorkspace();
+				expect(wsEvents().at(-1)).toEqual({ workspace: null, reason: "reset" });
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
+
+	test("[REQ-13][STATE-07][CTR-02] C2-D3: nested-root searchScan preserves hits under child include glob, parent .gitignore, and heavy open dirty buffers", async () => {
+		await withTempDirs(async ({ root }) => {
+			const parent = join(root, "parent");
+			const child = join(parent, "sub");
+			mkdirSync(child, { recursive: true });
+			writeFileSync(join(parent, ".gitignore"), "sub/\n");
+			writeFileSync(join(parent, "root.ssl"), ":DECLARE sRoot;\nsRoot := 'FIND_ME_TOKEN';\n");
+			const childFile = join(child, "nested.ssl");
+			writeFileSync(childFile, ":DECLARE sChild;\nsChild := 'FIND_ME_TOKEN';\n");
+
+			const { host } = makeTestHost();
+			const backend = createBackend(host);
+			try {
+				await backend.api.openFolder(parent);
+				await backend.api.addWorkspaceFolder(child);
+
+				// (a) Find in folder… targeting child ("sub/**") must find childFile (not dropped by parent's premature seenKeys.add).
+				const scoped = await backend.api.searchScan("FIND_ME_TOKEN", { include: "sub/**" });
+				expect(scoped.hits.map((h) => h.path)).toEqual([childFile]);
+
+				// (b) Workspace-wide search when parent/.gitignore ignores sub/ must still find childFile via explicit child root, with zero duplicates!
+				const wide = await backend.api.searchScan("FIND_ME_TOKEN", { useExcludes: true });
+				const widePaths = wide.hits.map((h) => h.path);
+				expect(widePaths).toContain(join(parent, "root.ssl"));
+				expect(widePaths).toContain(childFile);
+				expect(widePaths.filter((p) => p === childFile).length).toBe(1);
+
+				// (c) Open dirty buffer with SEARCH_LIMIT matches must NOT starve secondary root disk hits.
+				const noisyOpenPath = join(parent, "dirty.ssl");
+				const noisyLines = Array.from({ length: SEARCH_LIMIT + 10 }, (_, i) => `s := 'STARVE_CHECK_${i}';`).join("\n");
+				writeFileSync(join(child, "target.ssl"), "s := 'STARVE_CHECK_SECONDARY';\n");
+				const res = await backend.api.searchScan("STARVE_CHECK_", {}, [{ path: noisyOpenPath, text: noisyLines }]);
+				expect(res.hits.some((h) => h.path === join(child, "target.ssl"))).toBe(true);
+				expect(res.hits.some((h) => h.path === noisyOpenPath)).toBe(true);
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
+
+	test("[REQ-16] C2-D4: multi-root Debug SQL fixtures discover and execute Secondary-folder schema/database/*.sql files", async () => {
+		await withTempDirs(async ({ root }) => {
+			const primary = join(root, "proj-primary");
+			const secondary = join(root, "shared-db");
+			mkdirSync(join(primary, "schema", "database"), { recursive: true });
+			mkdirSync(join(secondary, "schema", "database"), { recursive: true });
+			const primaryDdl = join(primary, "schema", "database", "01_units.sql");
+			const secondaryDdl = join(secondary, "schema", "database", "02_calib.sql");
+			const secondarySeed = join(secondary, "schema", "database", "03_calib_seed.sql");
+			writeFileSync(primaryDdl, "CREATE TABLE BENCH_UNITS (UNIT_ID TEXT PRIMARY KEY, LABEL TEXT);\n");
+			writeFileSync(secondaryDdl, "CREATE TABLE CALIB_LOGS (LOG_ID INTEGER PRIMARY KEY, UNIT_ID TEXT, RESULT TEXT);\n");
+			writeFileSync(secondarySeed, "INSERT INTO CALIB_LOGS (LOG_ID, UNIT_ID, RESULT) VALUES (1, 'EQ-01', 'PASS');\n");
+			const queryDs = join(primary, "check_calib.sql");
+			writeFileSync(queryDs, "SELECT UNIT_ID, RESULT FROM CALIB_LOGS WHERE UNIT_ID = 'EQ-01';\n");
+
+			// Direct multi-root discovery returns DDL before seed across all roots with deduplication.
+			const discovered = discoverWorkspaceSqlFixtures([primary, secondary, secondary], "schema");
+			expect(discovered).toEqual([primaryDdl, secondaryDdl, secondarySeed]);
+
+			const { host, events } = makeTestHost();
+			const backend = createBackend(host);
+			try {
+				await backend.api.openFolder(primary);
+				await backend.api.addWorkspaceFolder(secondary);
+
+				const health = await backend.api.debugHealth("local-sql");
+				expect(health.ok).toBe(true);
+				expect(health.message).toContain("3 workspace SQL fixtures");
+
+				// Launching without explicit fixtures auto-discovers and loads Secondary DDL + seed!
+				await backend.api.debugLaunch({
+					backend: "local-sql",
+					path: queryDs,
+					targetKind: "sql",
+					parameters: [],
+					rollback: true,
+				});
+				const resultEvt = events.find((e) => e.event === "debug" && (e.payload as any)?.type === "result");
+				expect(resultEvt).toBeDefined();
+				const rows = (resultEvt!.payload as any).result?.rows ?? [];
+				expect(rows).toEqual([["EQ-01", "PASS"]]);
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
+
+	test("[REQ-03][ERR-09] C2-D8: concurrent overlapping WorkspaceCollection mutations serialize cleanly without rollback clobbering committed calls", async () => {
+		await withTempDirs(async ({ root }) => {
+			const dirA = join(root, "alpha");
+			const dirB = join(root, "beta");
+			const dirC = join(root, "gamma");
+			const dirD = join(root, "delta");
+			mkdirSync(dirA, { recursive: true });
+			mkdirSync(dirB, { recursive: true });
+			mkdirSync(dirC, { recursive: true });
+			mkdirSync(dirD, { recursive: true });
+
+			const wsFile = join(root, "team.ssl-workspace");
+			writeFileSync(wsFile, serializeWorkspaceFile(wsFile, [{ path: dirA, name: "Alpha", primary: true }], {}));
+			const { collection } = await WorkspaceCollection.fromWorkspaceFile(wsFile);
+			try {
+				// Inject a controlled failure on the first persistIfFileBacked call while a second mutation is queued concurrently.
+				const origPersist = (collection as any).persistIfFileBacked.bind(collection);
+				let persistCount = 0;
+				(collection as any).persistIfFileBacked = async (force?: boolean) => {
+					const n = ++persistCount;
+					if (n === 1) {
+						await Bun.sleep(25);
+						throw new Error("simulated transient write failure");
+					}
+					return origPersist(force);
+				};
+
+				const [resB, resC, resD] = await Promise.allSettled([
+					collection.addFolder(dirB),
+					collection.addFolder(dirC),
+					collection.addFolder(dirD),
+				]);
+				expect(resB.status).toBe("rejected");
+				expect(resC.status).toBe("fulfilled");
+				expect(resD.status).toBe("fulfilled");
+
+				// In-memory folders MUST retain dirC and dirD (never clobbered by dirB's rollback) and match on-disk file!
+				const memPaths = collection.folders.map((f) => f.path);
+				expect(memPaths).toEqual([dirA, dirC, dirD]);
+				const onDisk = parseWorkspaceFile(readFileSync(wsFile, "utf8"), wsFile);
+				expect(onDisk.folders.map((f) => f.resolvedPath)).toEqual([dirA, dirC, dirD]);
+			} finally {
+				collection.close();
+			}
+		});
+	});
+
+	test("[REQ-18][STATE-06] C2-D10: web host clears stale agent session ownership entries when a live folder mutation changes Primary", async () => {
+		await withTempDirs(async ({ root }) => {
+			const dirA = join(root, "alpha");
+			const dirB = join(root, "beta");
+			const dist = join(root, "dist");
+			mkdirSync(dirA, { recursive: true });
+			mkdirSync(dirB, { recursive: true });
+			mkdirSync(dist, { recursive: true });
+			writeFileSync(join(dist, "index.html"), "<!doctype html><html><head></head><body></body></html>");
+
+			const token = "cycle2-d10-tok";
+			const webHost = startWebHost({ port: 0, dist, folder: [dirA, dirB], token, quit: () => {} });
+			const ws = new WebSocket(`ws://127.0.0.1:${webHost.server.port}/backend?token=${token}`, {
+				headers: { Origin: `http://127.0.0.1:${webHost.server.port}` },
+			} as any);
+			try {
+				await new Promise<void>((res, rej) => {
+					ws.addEventListener("open", () => res(), { once: true });
+					ws.addEventListener("error", () => rej(new Error("ws failed")), { once: true });
+				});
+				let nextId = 1;
+				const rpc = (method: string, args: unknown[]) =>
+					new Promise<any>((res, rej) => {
+						const id = nextId++;
+						const onMsg = (ev: MessageEvent) => {
+							const msg = JSON.parse(String(ev.data));
+							if (msg.id !== id) return;
+							ws.removeEventListener("message", onMsg);
+							if (msg.error) rej(new Error(msg.error));
+							else res(msg.result);
+						};
+						ws.addEventListener("message", onMsg);
+						ws.send(JSON.stringify({ id, method, args }));
+					});
+
+				// Register a session owner via agent.ask on sessionID "sess-primary-a" (fails cleanly if opencode off, but records sessionOwner).
+				await rpc("agent", ["ask", [{ sessionID: "sess-primary-a", prompt: "hi" }]]).catch(() => {});
+				expect((webHost as any).trackedSessionCount?.()).toBe(1);
+
+				// Non-Primary rename keeps session ownership intact.
+				await rpc("setWorkspaceFolderOptions", [dirB, { name: "Beta Alias" }]);
+				expect((webHost as any).trackedSessionCount?.()).toBe(1);
+
+				// Switching Primary to dirB triggers agent.workspaceChanged(true) and MUST clear stale sessionOwner entries!
+				await rpc("setWorkspaceFolderOptions", [dirB, { primary: true }]);
+				expect((webHost as any).trackedSessionCount?.()).toBe(0);
+			} finally {
+				ws.close();
+				webHost.stop();
 			}
 		});
 	});

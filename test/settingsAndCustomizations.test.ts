@@ -417,12 +417,12 @@ describe("Agent Customizations parsers, templates, discovery, and MCP trust secu
 			// 11. Remote non-loopback https agentServerUrl rejects empty OPENCODE_SERVER_PASSWORD.
 			const prevPwd = process.env.OPENCODE_SERVER_PASSWORD;
 			delete process.env.OPENCODE_SERVER_PASSWORD;
+			const remoteAgent = new Agent(() => {}, () => ws);
 			try {
-				const remoteAgent = new Agent(() => {}, () => ws);
 				remoteAgent.configure({ serverUrl: "https://remote-agent.example.com" });
 				await expect(remoteAgent.call("start", [])).rejects.toThrow(/OPENCODE_SERVER_PASSWORD/);
-				remoteAgent.dispose();
 			} finally {
+				remoteAgent.dispose();
 				if (prevPwd !== undefined) process.env.OPENCODE_SERVER_PASSWORD = prevPwd;
 			}
 

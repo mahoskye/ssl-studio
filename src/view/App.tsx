@@ -33,7 +33,7 @@ import { Reference } from "./panels/Reference";
 import { Health } from "./panels/Health";
 import { countActivityHealthWarnings } from "./panels/healthModel";
 import { Docs } from "./panels/Docs";
-import { docs, isMarkdown, isTable, setUpProject, useProject } from "./project";
+import { docs, setUpProject, useProject } from "./project";
 import { StyleProfile } from "./StyleProfile";
 import { AgentPanel } from "./agent/Agent";
 import { GraphView, resetGraphState } from "./graph/GraphView";
@@ -45,14 +45,14 @@ import { MenuBar } from "./MenuBar";
 import { useNavigation } from "./navigation";
 import { StatusBar } from "./StatusBar";
 import { applyFonts, applyTheme, resolveTheme } from "./themes/themes";
-import { activePath, dismiss, displayName, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isPrimaryReadOnly, isTabsReady, isUntitled, isWorkspaceSettingsReadOnly, keepForFolder, keepUnsavedSoon, markdownMode, notify, openFolder, planMode, rememberLocalLayout, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, tableTextMode, unsavedPaths, workspaceKey, type PanelId } from "./state";
+import { activePath, dismiss, displayName, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isPrimaryReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, openFolder, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
 import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, loadOutlineMemory, loadPlanPaletteMemory, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, sideOf, togglePanel } from "./panels/registry";
 import { transitionOutlineAvailability, transitionPanelAvailability } from "./panels/outlineState";
-import { isPlanPath } from "./plan/model";
 import { Welcome } from "./Welcome";
 import { ACTIVITY, BOTTOM_MIN, canFitBothPanels, CENTER_MIN, crowdedSides, dragBottomPanel, dragHorizontalPanel, EDITOR_MIN_HEIGHT, fitPanels, formatWindowTitle, horizontalChrome, LEFT_MIN, RIGHT_MIN } from "./layout";
+import { focusCenterSurface, useBottomByMode, useLayoutPersistence } from "./shellEffects";
 
-
+export { focusCenterSurface, useBottomByMode, useLayoutPersistence };
 
 /**
  * The bar between two parts of the window. Dragged with the mouse, or moved
@@ -173,70 +173,6 @@ function useTheme() {
 	);
 }
 
-function useLayoutPersistence(isTemporaryNarrowLeft: () => boolean) {
-	/** The folder whose layout was last refused a save, which has been said: said again for another folder. */
-	let layoutRefused: string | null = null;
-	let lastKey: string | null = null;
-	let wasReady = false;
-	const persistedKey = createMemo(
-		() => {
-			const current = state.settings.layout;
-			const persisted = isTemporaryNarrowLeft() ? { ...current, left: false } : current;
-			return [workspaceKey(state.workspace), isTabsReady(), JSON.stringify(persisted)] as const;
-		},
-		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] },
-	);
-	createEffect(
-		() => persistedKey(),
-		([wsKey, ready, layout], previous) => {
-			if (previous === undefined) {
-				lastKey = wsKey;
-				wasReady = ready;
-				return;
-			}
-			if (wsKey !== lastKey) {
-				lastKey = wsKey;
-				wasReady = ready;
-				return;
-			}
-			if (!ready) {
-				wasReady = false;
-				return;
-			}
-			if (!wasReady) {
-				wasReady = true;
-				return;
-			}
-			const snap = snapshot(state);
-			const ws = snap.workspace;
-			// The self-test opens the fixture itself, not a copy: it leaves no trace in it.
-			if (!wsKey || !ws || snap.info?.selftest) return;
-			// When workspace settings are read-only, silently fall back to local layout persistence
-			// so panel toggles and resizes never pop an error toast.
-			if (isWorkspaceSettingsReadOnly(ws)) {
-				rememberLocalLayout(wsKey, JSON.parse(layout));
-				layoutRefused = null;
-				return;
-			}
-			const targetRoot = ws.root;
-			// A moment after the layout stops changing, and only into the folder it is the layout of: when another
-			// folder is opened first, it is written before the backend leaves this one, or not at all (keepForFolder).
-			return keepForFolder(targetRoot, () =>
-				backend.saveSettings("workspace", { layout: JSON.parse(layout) }).then(
-					() => (layoutRefused = null),
-					(e) => {
-						// The folder's settings file cannot be written (it does not read as settings, say). Said once
-						// for a folder, not at every move of a panel; said again after a save has gone through.
-						if (state.workspace?.root !== targetRoot) return;
-						if (layoutRefused !== targetRoot) notify(`The window's layout is not being kept for this folder: ${String(e?.message ?? e)}`, "error");
-						layoutRefused = targetRoot;
-					},
-				),
-			);
-		},
-	);
-}
-
 /** One panel by id, whichever side it is docked on. */
 function Panel(props: { id: PanelId }) {
 	return (
@@ -321,7 +257,7 @@ export function App() {
 	useTheme();
 	// Dynamically apply per-folder effective settings whenever the active editor file or folder settings change.
 	createEffect(
-		() => [activePath(), state.workspace?.root ?? "", folderSettingsNonce()] as const,
+		() => [activePath(), state.workspace?.root ?? "", state.workspace?.workspaceFile ?? "", folderSettingsNonce()] as const,
 		() => {
 			syncActiveFolderSettings();
 		},
@@ -627,6 +563,8 @@ export function App() {
 		() => {
 			setGraphMounted(false);
 			resetGraphState();
+			setNarrowHosted(null);
+			setNarrowOpenedLeft(false);
 		},
 	);
 	createEffect(
@@ -729,89 +667,7 @@ export function App() {
 	);
 
 	// Per-mode bottom panel memory (ADR 0027): default open in Code, hidden in Graph/Plan/Docs/Table/Review/Welcome/Settings/Customizations.
-	type ModeKey = "code" | "plan" | "graph" | "doc" | "table" | "review" | "welcome" | "settings" | "customizations";
-	const activeMode = createMemo<ModeKey>(() => {
-		if (state.centerView === "graph") return "graph";
-		if (state.centerView === "welcome") return "welcome";
-		if (state.centerView === "settings") return "settings";
-		if (state.centerView === "customizations") return "customizations";
-		if (review()) return "review";
-		const path = activePath();
-		if (path) {
-			if (isPlanPath(path) && planMode(path) !== "source") return "plan";
-			if (isMarkdown(path) && markdownMode(path) !== "source") return "doc";
-			if (isTable(path) && !tableTextMode(path)) return "table";
-		}
-		return "code";
-	});
-	const DEFAULT_BOTTOM_BY_MODE: Record<ModeKey, boolean> = {
-		code: true,
-		plan: false,
-		graph: false,
-		doc: false,
-		table: false,
-		review: false,
-		welcome: false,
-		settings: false,
-		customizations: false,
-	};
-	const bottomByMode: Record<ModeKey, boolean> = { ...DEFAULT_BOTTOM_BY_MODE };
-	let syncingBottomMode = 0;
-	let bottomModeRoot: string | undefined;
-	createEffect(
-		() => workspaceRoot(),
-		(root) => {
-			bottomModeRoot = root;
-			setNarrowHosted(null);
-			setNarrowOpenedLeft(false);
-			Object.assign(bottomByMode, DEFAULT_BOTTOM_BY_MODE);
-			if (root) untrack(() => { bottomByMode[activeMode()] = state.settings.layout.bottom; });
-		},
-	);
-	const rootReadyKey = createMemo(
-		() => [state.workspace?.root, isTabsReady()] as const,
-		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] },
-	);
-	createEffect(
-		() => rootReadyKey(),
-		([root, ready]) => {
-			if (root && ready) untrack(() => { bottomByMode[activeMode()] = state.settings.layout.bottom; });
-		},
-	);
-	createEffect(
-		() => activeMode(),
-		(mode, prev) => {
-			const want = untrack(() => {
-				if (!state.workspace) return null;
-				if (!isTabsReady() && !state.info?.selftest) return null;
-				if (prev === undefined || state.workspace.root !== bottomModeRoot) {
-					bottomByMode[mode] = state.settings.layout.bottom;
-					return null;
-				}
-				const target = bottomByMode[mode];
-				return state.settings.layout.bottom !== target ? target : null;
-			});
-			if (want !== null) {
-				syncingBottomMode++;
-				setState((s) => {
-					s.settings.layout.bottom = want;
-				});
-				queueMicrotask(() => {
-					syncingBottomMode = Math.max(0, syncingBottomMode - 1);
-				});
-			}
-		},
-	);
-	const bottomOpen = createMemo(() => state.settings.layout.bottom);
-	createEffect(
-		() => bottomOpen(),
-		(open) => {
-			if (syncingBottomMode > 0) return;
-			untrack(() => {
-				if (state.workspace) bottomByMode[activeMode()] = open;
-			});
-		},
-	);
+	useBottomByMode(workspaceRoot);
 	let centerEl: HTMLElement | undefined;
 	const [centerH, setCenterH] = createSignal(0);
 	const measureCenter = () => {
@@ -985,6 +841,30 @@ export function App() {
 		focusRequest.listen((target) => {
 			// The panel's search box or its list, never a button: a stray key must not press something.
 			if (target === "side") queueMicrotask(() => focusPanel((narrowPanels() && narrowHosted()) || state.leftView));
+			// Non-editor virtual views and empty Start screens have no mounted Monaco/CM6 editor: route
+			// focus to the active center surface (or active center tab) so focus never drops to body (I-02).
+			if (target === "editor") {
+				const snap = snapshot(state);
+				const hasWs = Boolean(snap.workspace);
+				const activeTab = snap.groups[snap.activeGroup]?.active ?? null;
+				const rev = Boolean(review());
+				if (!hasWs || snap.centerView !== "editors" || rev || !activeTab) {
+					if (!focusCenterSurface(centerEl, snap.centerView, hasWs, rev)) {
+						queueMicrotask(() => {
+							const latest = snapshot(state);
+							focusCenterSurface(centerEl, latest.centerView, Boolean(latest.workspace), Boolean(review()));
+						});
+					}
+				} else {
+					queueMicrotask(() => {
+						const active = document.activeElement;
+						if (!active || active === document.body || !active.isConnected) {
+							const latest = snapshot(state);
+							focusCenterSurface(centerEl, latest.centerView, Boolean(latest.workspace), Boolean(review()));
+						}
+					});
+				}
+			}
 		}),
 	);
 	const docAreas = createMemo(() => CATALOG_AREAS.filter((area) => area !== "schema" || folderParts(state.project?.schema ?? "schema").length > 0));
@@ -1142,14 +1022,14 @@ export function App() {
 							</CenterTabStrip>
 						</Show>
 						<Show when={state.centerView === "settings"}>
-							<CenterTabStrip title="Settings" tooltip="User and Workspace Settings (Ctrl+,)" icon="gear" onClose={() => setState((s) => { s.centerView = "editors"; })}>
+							<CenterTabStrip chromeSurface title="Settings" tooltip="User and Workspace Settings (Ctrl+,)" icon="gear" onClose={() => setState((s) => { s.centerView = "editors"; })}>
 								<RegionBoundary what="Settings">
 									<SettingsView />
 								</RegionBoundary>
 							</CenterTabStrip>
 						</Show>
 						<Show when={state.centerView === "customizations"}>
-							<CenterTabStrip title="Agent Customizations" tooltip="Instructions, Skills, Custom Agents, Prompts, and MCP Servers" icon="sparkle" onClose={() => setState((s) => { s.centerView = "editors"; })}>
+							<CenterTabStrip chromeSurface title="Agent Customizations" tooltip="Instructions, Skills, Custom Agents, Prompts, and MCP Servers" icon="sparkle" onClose={() => setState((s) => { s.centerView = "editors"; })}>
 								<RegionBoundary what="Agent Customizations">
 									<CustomizationsView />
 								</RegionBoundary>
@@ -1250,11 +1130,12 @@ export function App() {
 									aria-selected={state.bottomView === "debug" ? "true" : "false"}
 									class={{ active: state.bottomView === "debug" }}
 									title="Debug Console, Data Source Result Grid, SQL Trace and DB Diff"
+									aria-label="Debug Console"
 									onClick={() => setState((s) => { s.bottomView = "debug"; })}
 								>
-									Debug Console
+									Debug<span class="bottom-tab-ext"> Console</span>
 									<Show when={debug.result && debug.result.rowCount > 0}>
-										<span class="count">{debug.result!.rowCount}</span>
+										<span class="count">{debug.result?.rowCount}</span>
 									</Show>
 								</button>
 							</div>

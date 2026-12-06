@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dirs } from "../src/bun/paths";
+import { createBackend, VIEW_ANSWERS_WITHIN } from "../src/bun/backend";
 import { clearRecent, merge, recent, removeRecent, sameRecentPath, SettingsStore, USER_ONLY_SETTINGS } from "../src/bun/settings";
 import {
 	createLspRoutes,
@@ -51,6 +52,7 @@ import {
 	menuForLetter,
 	mergeRecentPath,
 	missing,
+	MUTATING_EDITOR_ACTIONS,
 	shouldLetEditorHandleKey,
 	startsEditorChord,
 	stepMenu,
@@ -622,19 +624,63 @@ describe("MenuBar, ContextMenu, QuickPick, DialogQueue & StatusBar Contracts", (
 });
 
 describe("Desktop Window, Browser Host Security, Z-Index & 27-Theme Contrast Contracts", () => {
-	test("[REQ-17][CTR-11][ERR-08][ERR-09] fitWindow clamping/non-finite fallback and desktop mayClose hot-exit handshake contract", () => {
+	test("[REQ-17][CTR-11][ERR-08][ERR-09] fitWindow clamping/non-finite fallback and behavioral desktop mayClose hot-exit handshake", async () => {
 		expect(fitWindow({ x: 0, y: 0, width: 1200, height: 700 })).toEqual({ x: 0, y: 0, width: 1200, height: 700 });
 		expect(fitWindow({ x: Number.NaN, y: 0, width: 1920, height: 1080 })).toEqual({ x: 80, y: 60, width: 1400, height: 900 });
 		expect(fitWindow({ x: 100, y: 50, width: 2560, height: 1440 })).toEqual({ x: 180, y: 110, width: 1400, height: 900 });
 
-		// Verify desktop index.ts & backend.ts implement ADR 0042 will-close handshake, 2s hung-view fallback, and fail-open ADR 0009 prompt
-		const idxSrc = readSrc("src/bun/index.ts");
-		expect(idxSrc).toContain("will-close");
-		expect(idxSrc).toContain("mayClose");
-		expect(idxSrc).toContain("fitWindow");
-		const beSrc = readSrc("src/bun/backend.ts");
-		expect(beSrc).toContain("unsavedChanged");
-		expect(beSrc).toContain("2000");
+		// Behavioral ADR 0042 / ERR-09 mayClose handshake on real createBackend instance
+		const events: { event: string; payload: unknown }[] = [];
+		let quitCalls = 0;
+		const backend = createBackend(
+			{
+				app: "test",
+				kind: "app",
+				pick: async () => null,
+				trash: async () => {},
+				quit: () => {
+					quitCalls++;
+				},
+				emit: (event, payload) => {
+					events.push({ event: String(event), payload });
+				},
+			},
+			undefined,
+		);
+		const origDateNow = Date.now;
+		try {
+			// Clean state closes immediately without emitting closeRequested
+			expect(backend.mayClose()).toBe(true);
+			expect(events.filter((e) => e.event === "closeRequested").length).toBe(0);
+
+			// Unsaved edits hold close once and emit closeRequested to flush unsaved text
+			await backend.api.unsavedChanged(2);
+			expect(backend.mayClose()).toBe(false);
+			expect(events.filter((e) => e.event === "closeRequested").length).toBe(1);
+
+			// Hung view past VIEW_ANSWERS_WITHIN (2000ms) releases window on subsequent close request
+			const startNow = origDateNow();
+			Date.now = () => startNow + VIEW_ANSWERS_WITHIN + 50;
+			expect(backend.mayClose()).toBe(true);
+			Date.now = origDateNow;
+
+			// Typing in flight also holds close once until cleared
+			await backend.api.unsavedChanged(0);
+			await backend.api.typingChanged(true);
+			expect(backend.mayClose()).toBe(false);
+			await backend.api.typingChanged(false);
+			expect(backend.mayClose()).toBe(true);
+
+			// closeWindow marks closing=true so subsequent will-close succeeds immediately
+			await backend.api.unsavedChanged(1);
+			await backend.api.closeWindow();
+			expect(backend.mayClose()).toBe(true);
+			await new Promise((r) => setTimeout(r, 70));
+			expect(quitCalls).toBe(1);
+		} finally {
+			Date.now = origDateNow;
+			backend.dispose();
+		}
 	});
 
 	test("[REQ-18][CTR-12][ERR-10] Browser web host Host/Origin/token/CSP/symlink-safe static/outbox cap/LSP mux", () => {
@@ -648,19 +694,27 @@ describe("Desktop Window, Browser Host Security, Z-Index & 27-Theme Contrast Con
 		expect(tokensMatch("abc124", "abc123")).toBe(false);
 		expect(injectTokenMeta("<html><head><title>x</title></head></html>", "tok42")).toContain('name="ssl-studio-token" content="tok42"');
 
-		// Symlink escape & path traversal blocked by resolveStaticPath
+		// Symlink escape & path traversal blocked by resolveStaticPath (3-OS CI safe: handle unprivileged Windows EPERM/EACCES)
 		const dist = mkdtempSync(join(rootTmp, "dist-"));
 		const outside = join(rootTmp, "secret.txt");
 		writeFileSync(outside, "top-secret");
 		writeFileSync(join(dist, "index.html"), "<html></html>");
-		symlinkSync(outside, join(dist, "escape.txt"));
 		const okStatic = resolveStaticPath(dist, "/index.html");
 		expect(okStatic.ok).toBe(true);
 		const traversal = resolveStaticPath(dist, "/../secret.txt");
 		expect(traversal.ok).toBe(false);
-		const escaped = resolveStaticPath(dist, "/escape.txt");
-		expect(escaped.ok).toBe(false);
-		if (!escaped.ok) expect(escaped.status).toBe(403);
+		let symlinkCreated = false;
+		try {
+			symlinkSync(outside, join(dist, "escape.txt"));
+			symlinkCreated = true;
+		} catch (e: any) {
+			if (process.platform !== "win32" || (e?.code !== "EPERM" && e?.code !== "EACCES")) throw e;
+		}
+		if (symlinkCreated) {
+			const escaped = resolveStaticPath(dist, "/escape.txt");
+			expect(escaped.ok).toBe(false);
+			if (!escaped.ok) expect(escaped.status).toBe(403);
+		}
 
 		// Outbox backpressure cap closes slow consumer cleanly (ERR-10)
 		let closedCode: number | undefined;
@@ -740,6 +794,46 @@ describe("Desktop Window, Browser Host Security, Z-Index & 27-Theme Contrast Con
 		expect(allWrapBlock).toMatch(/\.bottom-bar\s*\{[^}]*flex-wrap:\s*wrap/);
 		expect(allWrapBlock).toMatch(/\.bottom-tabs\s*\{[^}]*flex:\s*1 0 100%/);
 		expect(allWrapBlock).toMatch(/\.bottom-tab-acts\s*\{[^}]*flex:\s*1 0 100%/);
+		// D-08 & P2-3 narrow bottom-tab polish: wraps bar + hides " Console" at <=300px and wraps .bottom-tabs at <=260px so zero tabs clip mid-word
+		const tabExtBlock = extractBalancedBlock(css, "@container bottom (max-width: 300px)");
+		expect(tabExtBlock).toMatch(/\.bottom-tab-ext\s*\{[^}]*display:\s*none/);
+		expect(tabExtBlock).toMatch(/\.bottom-bar\s*\{[^}]*flex-wrap:\s*wrap/);
+		expect(tabExtBlock).toMatch(/\.bottom-tabs\s*\{[^}]*flex:\s*1 0 100%/);
+		const tabWrapBlock = extractBalancedBlock(css, "@container bottom (max-width: 260px)");
+		expect(tabWrapBlock).toMatch(/\.bottom-tabs\s*\{[^}]*flex-wrap:\s*wrap/);
+		// I-01 contract: MUTATING_EDITOR_ACTIONS classifies every mutating Edit/Selection action while excluding read-only-safe actions
+		for (const id of [
+			"undo",
+			"redo",
+			"editor.action.clipboardCutAction",
+			"editor.action.clipboardPasteAction",
+			"editor.action.startFindReplaceAction",
+			"editor.action.commentLine",
+			"editor.action.blockComment",
+			"editor.action.copyLinesUpAction",
+			"editor.action.copyLinesDownAction",
+			"editor.action.moveLinesUpAction",
+			"editor.action.moveLinesDownAction",
+			"editor.action.duplicateSelection",
+			"editor.action.joinLines",
+		]) {
+			expect(MUTATING_EDITOR_ACTIONS.has(id), `mutating ${id}`).toBe(true);
+		}
+		for (const safeId of [
+			"editor.action.clipboardCopyAction",
+			"actions.find",
+			"editor.action.selectAll",
+			"editor.action.smartSelect.expand",
+			"editor.action.smartSelect.shrink",
+			"editor.action.insertCursorAbove",
+			"editor.action.insertCursorBelow",
+			"editor.action.insertCursorAtEndOfEachLineSelected",
+			"editor.action.addSelectionToNextFindMatch",
+			"editor.action.selectHighlights",
+			"editor.action.selectToBracket",
+		]) {
+			expect(MUTATING_EDITOR_ACTIONS.has(safeId), `safe ${safeId}`).toBe(false);
+		}
 		// Top bar responsive tiers confirmed in Q4 (1040, 900, 780, 580)
 		for (const px of ["1040px", "900px", "780px", "580px"]) {
 			expect(css).toContain(`max-width: ${px}`);
@@ -770,14 +864,60 @@ describe("Desktop Window, Browser Host Security, Z-Index & 27-Theme Contrast Con
 		expect(zRowShade).toBeGreaterThan(zAsked);
 		expect(zRowHost).toBeGreaterThan(zRowShade);
 
-		// All 27 built-in themes (25 OKLCH + studio-dark + studio-light) meet WCAG AA on shell chrome & Split Warm isolation
+		// All 27 built-in themes (25 OKLCH + studio-dark + studio-light) meet WCAG AA on shell chrome, composited danger hover/selected surfaces (D-05), & Split Warm isolation
+		const mixSrgb = (fgHex: string, pct: number, bgHex: string): string => {
+			const p = (h: string) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)] as const;
+			const [r1, g1, b1] = p(fgHex);
+			const [r2, g2, b2] = p(bgHex);
+			const t = pct / 100;
+			const ch = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+			return `#${ch(r1 * t + r2 * (1 - t))}${ch(g1 * t + g2 * (1 - t))}${ch(b1 * t + b2 * (1 - t))}`;
+		};
+		const evalCssColor = (expr: string, tokens: Record<string, string>): string => {
+			const trimmed = expr.trim();
+			const varOnly = /^var\((--[a-z0-9-]+)\)$/i.exec(trimmed);
+			if (varOnly) return tokens[varOnly[1]!]!;
+			const mix = /^color-mix\(in srgb,\s*var\((--[a-z0-9-]+)\)\s+(\d+)%,\s*(transparent|var\((--[a-z0-9-]+)\))\)$/i.exec(trimmed);
+			if (mix) {
+				const a = tokens[mix[1]!]!;
+				const pct = Number(mix[2]);
+				const b = mix[3] === "transparent" ? tokens["--side-bg"]! : tokens[mix[4]!]!;
+				return mixSrgb(a, pct, b);
+			}
+			throw new Error(`Unsupported CSS color expression in danger contrast check: ${expr}`);
+		};
+		const extractDecl = (selectorRe: RegExp, prop: string): string | null => {
+			const m = css.match(selectorRe);
+			if (!m?.[1]) return null;
+			const p = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([^;]+)`, "i").exec(m[1]);
+			return p?.[1]?.trim() ?? null;
+		};
+		const menuDangerHoverRe = /\.row-menu:not\(\.kept\)\s+\.menu-item\.danger:hover:not\(:disabled\),\s*\.menu-item\.danger:focus-visible\s*\{([^}]*)\}/;
+		const quickDangerSelRe = /\.quickpick-dialog\s+\.item\.quick-danger\.selected\s*\{([^}]*)\}/;
+		const menuDangerHoverBg = extractDecl(menuDangerHoverRe, "background") ?? "";
+		const menuDangerHoverFg = extractDecl(menuDangerHoverRe, "color") ?? "var(--error)";
+		const quickDangerSelBg = extractDecl(quickDangerSelRe, "background") ?? "";
+		const quickDangerSelFg = extractDecl(quickDangerSelRe, "color") ?? "var(--error)";
+		expect(menuDangerHoverBg).toContain("color-mix");
+		expect(quickDangerSelBg).toContain("color-mix");
+
 		const themes = allOklchThemes();
 		expect(themes.length + 2).toBe(27);
+		const allPalettes: { id: string; tokens: Record<string, string> }[] = [];
 		for (const classic of [studioDark, studioLight]) {
 			const c = classic.colors as Record<string, string>;
 			expect(contrast(c["editor.foreground"]!, c["editor.background"]!), `${classic.name} editor`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(c["sideBar.foreground"]!, c["sideBar.background"]!), `${classic.name} sidebar`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(c["statusBar.foreground"]!, c["statusBar.background"]!), `${classic.name} status`).toBeGreaterThanOrEqual(TEXT);
+			allPalettes.push({
+				id: classic.name,
+				tokens: {
+					"--side-bg": c["sideBar.background"]!,
+					"--error": c["editorError.foreground"]!,
+					"--strong-fg": c["tab.activeForeground"]!,
+					"--muted": c["descriptionForeground"]!,
+				},
+			});
 		}
 		for (const t of themes) {
 			const s = t.studio;
@@ -791,7 +931,26 @@ describe("Desktop Window, Browser Host Security, Z-Index & 27-Theme Contrast Con
 				expect(s.editorBg).not.toBe(s.sideBg);
 				expect(contrast(s.editorFg, s.editorBg), `${t.id} split-warm editor`).toBeGreaterThanOrEqual(TEXT);
 			}
+			allPalettes.push({
+				id: t.id,
+				tokens: {
+					"--side-bg": s.sideBg,
+					"--error": s.error,
+					"--strong-fg": s.strongFg,
+					"--muted": s.muted,
+				},
+			});
 		}
+		for (const p of allPalettes) {
+			const menuBg = evalCssColor(menuDangerHoverBg, p.tokens);
+			const menuFg = evalCssColor(menuDangerHoverFg, p.tokens);
+			expect(contrast(menuFg, menuBg), `${p.id} .menu-item.danger:hover`).toBeGreaterThanOrEqual(TEXT);
+			const qpBg = evalCssColor(quickDangerSelBg, p.tokens);
+			const qpFg = evalCssColor(quickDangerSelFg, p.tokens);
+			expect(contrast(qpFg, qpBg), `${p.id} .quick-danger.selected`).toBeGreaterThanOrEqual(TEXT);
+		}
+		// Zero \uXXXX JS escapes in src/view/style.css
+		expect(css).not.toMatch(/\\u[0-9a-fA-F]{4}/);
 	});
 });
 

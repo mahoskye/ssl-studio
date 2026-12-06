@@ -3,58 +3,196 @@
 // Covers Q1-Q7 view logic, BUG-1..6 view regressions, dirty-buffer launches,
 // async hydration races, memory-only secret binding, breakpoint edit sync,
 // multi-tab web host cleanup, ARIA/keyboard contracts, and 27-theme WCAG AA contrast.
-import { afterAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { flush, snapshot } from "solid-js";
+import { createRoot, createSignal, flush, snapshot } from "solid-js";
 import { dirs } from "../src/bun/paths";
 import { startWebHost } from "../src/bun/web";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
-import type { BackendEvents, Workspace } from "../src/shared/protocol";
+import type { BackendEvents, Settings, Workspace } from "../src/shared/protocol";
 import { DEFAULT_SETTINGS } from "../src/shared/protocol";
 import { ICON } from "../src/view/icons";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
 
-const origLocation = (globalThis as any).location;
-const origLocalStorage = (globalThis as any).localStorage;
+const tmpBase = mkdtempSync(join(tmpdir(), "ssl-debug-view-assurance-"));
+
+// Save ALL original globals BEFORE installing shims so afterAll restores/deletes cleanly (3-OS CI isolation).
+const GLOBAL_KEYS = [
+	"window",
+	"document",
+	"self",
+	"location",
+	"localStorage",
+	"navigator",
+	"Element",
+	"getComputedStyle",
+	"requestAnimationFrame",
+	"cancelAnimationFrame",
+	"ResizeObserver",
+] as const;
+const savedGlobals: [string, boolean, unknown][] = GLOBAL_KEYS.map((k) => [k, k in globalThis, (globalThis as any)[k]]);
+
+class FakeElement {
+	tagName: string;
+	className = "";
+	dataset: Record<string, string> = {};
+	style: Record<string, any> = { setProperty() {}, getPropertyValue: () => "" };
+	children: FakeElement[] = [];
+	parentElement: FakeElement | null = null;
+	attrs = new Map<string, string>();
+	textContent = "";
+	value = "";
+	disabled = false;
+	constructor(tag = "div") {
+		this.tagName = tag.toUpperCase();
+	}
+	setAttribute(k: string, v: string) {
+		this.attrs.set(k, v);
+		if (k === "class") this.className = v;
+	}
+	getAttribute(k: string) {
+		if (k === "class") return this.className;
+		return this.attrs.get(k) ?? null;
+	}
+	appendChild(child: FakeElement) {
+		child.parentElement = this;
+		this.children.push(child);
+		return child;
+	}
+	removeChild(child: FakeElement) {
+		const idx = this.children.indexOf(child);
+		if (idx >= 0) this.children.splice(idx, 1);
+		child.parentElement = null;
+		return child;
+	}
+	matches(selector: string): boolean {
+		return selector
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean)
+			.some((part) => {
+				if (part.startsWith(".")) return this.className.split(/\s+/).includes(part.slice(1));
+				const attrM = /^\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(part);
+				if (attrM) {
+					const val = this.getAttribute(attrM[1]!);
+					return attrM[2] !== undefined ? val === attrM[2] : val !== null;
+				}
+				return this.tagName.toLowerCase() === part.toLowerCase();
+			});
+	}
+	closest(selector: string): FakeElement | null {
+		let cur: FakeElement | null = this;
+		while (cur) {
+			if (cur.matches(selector)) return cur;
+			cur = cur.parentElement;
+		}
+		return null;
+	}
+	querySelector(selector: string): FakeElement | null {
+		return this.querySelectorAll(selector)[0] ?? null;
+	}
+	querySelectorAll(selector: string): FakeElement[] {
+		const out: FakeElement[] = [];
+		const walk = (el: FakeElement) => {
+			for (const c of el.children) {
+				if (c.matches(selector)) out.push(c);
+				walk(c);
+			}
+		};
+		walk(this);
+		return out;
+	}
+	addEventListener() {}
+	removeEventListener() {}
+	focus() {
+		docActiveEl = this;
+	}
+	blur() {}
+	scrollIntoView() {}
+	contains(other: FakeElement | null): boolean {
+		let cur = other;
+		while (cur) {
+			if (cur === this) return true;
+			cur = cur.parentElement;
+		}
+		return false;
+	}
+}
+
 const memStorage = new Map<string, string>();
-if (typeof (globalThis as any).localStorage === "undefined") {
-	(globalThis as any).localStorage = {
-		getItem: (k: string) => (memStorage.has(k) ? memStorage.get(k)! : null),
-		setItem: (k: string, v: string) => void memStorage.set(k, String(v)),
-		removeItem: (k: string) => void memStorage.delete(k),
-		clear: () => memStorage.clear(),
-	};
-}
-if (typeof (globalThis as any).window === "undefined") {
-	(globalThis as any).window = {
-		Error,
-		Map,
-		Set,
-		addEventListener() {},
-		removeEventListener() {},
-		location: { protocol: "http:", host: "127.0.0.1:0", href: "http://127.0.0.1:0/" },
-		matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-		open: () => null,
-	};
-} else {
-	if (!(globalThis as any).window.Error) (globalThis as any).window.Error = Error;
-	if (!(globalThis as any).window.Map) (globalThis as any).window.Map = Map;
-	if (!(globalThis as any).window.Set) (globalThis as any).window.Set = Set;
-}
-if (typeof (globalThis as any).document === "undefined") {
-	(globalThis as any).document = {
-		documentElement: { dataset: {}, style: {} },
-		createElement: () => ({ style: {} }),
-		querySelector: () => null,
-	};
-}
-if (typeof (globalThis as any).self === "undefined") {
-	(globalThis as any).self = globalThis;
-}
+const windowListeners = new Map<string, Set<(...args: any[]) => void>>();
+const docBody = new FakeElement("body");
+let docActiveEl: FakeElement | null = null;
+let clipboardWrites: string[] = [];
+
+(globalThis as any).Element = FakeElement;
+(globalThis as any).localStorage = {
+	getItem: (k: string) => (memStorage.has(k) ? memStorage.get(k)! : null),
+	setItem: (k: string, v: string) => void memStorage.set(k, String(v)),
+	removeItem: (k: string) => void memStorage.delete(k),
+	clear: () => memStorage.clear(),
+};
+(globalThis as any).window = {
+	Error,
+	Map,
+	Set,
+	innerWidth: 1440,
+	innerHeight: 900,
+	addEventListener(type: string, fn: (...args: any[]) => void) {
+		let set = windowListeners.get(type);
+		if (!set) {
+			set = new Set();
+			windowListeners.set(type, set);
+		}
+		set.add(fn);
+	},
+	removeEventListener(type: string, fn: (...args: any[]) => void) {
+		windowListeners.get(type)?.delete(fn);
+	},
+	location: { protocol: "http:", host: "127.0.0.1:0", href: "http://127.0.0.1:0/" },
+	matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+	open: () => null,
+};
+(globalThis as any).location = (globalThis as any).window.location;
+(globalThis as any).navigator = {
+	platform: "Linux",
+	clipboard: {
+		writeText: async (text: string) => {
+			clipboardWrites.push(text);
+		},
+		readText: async () => "",
+	},
+};
+(globalThis as any).document = {
+	title: "",
+	documentElement: new FakeElement("html"),
+	head: new FakeElement("head"),
+	body: docBody,
+	get activeElement() {
+		return docActiveEl;
+	},
+	set activeElement(el: FakeElement | null) {
+		docActiveEl = el;
+	},
+	createElement: (tag = "div") => new FakeElement(tag),
+	getElementById: () => null,
+	querySelector: (sel: string) => docBody.querySelector(sel),
+	querySelectorAll: (sel: string) => docBody.querySelectorAll(sel),
+	addEventListener() {},
+	removeEventListener() {},
+};
+(globalThis as any).self = globalThis;
+(globalThis as any).getComputedStyle = () => ({ getPropertyValue: () => "" });
+(globalThis as any).requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+(globalThis as any).cancelAnimationFrame = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+(globalThis as any).ResizeObserver = class {
+	observe() {}
+	disconnect() {}
+};
 
 class MockRange {
 	constructor(
@@ -84,7 +222,9 @@ class MockUri {
 		return this.scheme === "file" ? `file://${encodeURI(this.path)}` : `${this.scheme}:${this.path}`;
 	}
 	static file(p: string) {
-		return new MockUri("file", p.replace(/\\/g, "/"));
+		// Mirror Monaco URI.file: normalize backslashes and lowercase Windows drive letters.
+		const norm = p.replace(/\\/g, "/").replace(/^([A-Z]):/, (_, d: string) => `${d.toLowerCase()}:`);
+		return new MockUri("file", norm);
 	}
 	static parse(raw: string) {
 		if (raw.startsWith("file://")) return new MockUri("file", decodeURI(raw.slice("file://".length)));
@@ -175,23 +315,61 @@ mock.module(`${resolve(import.meta.dir, "../src/view/editor/markdownLive.worker.
 
 let askHandler: (prompt: string, initial?: string, opts?: any) => Promise<string | null> | string | null = () => null;
 let chooseHandler: (prompt: string, options?: string[]) => Promise<string | null> | string | null = () => null;
+let browseHandler: (opts?: any) => Promise<{ path: string } | null> | { path: string } | null = () => null;
 mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+	Dialogs: () => null,
 	ask: async (prompt: string, initial?: string, opts?: any) => askHandler(prompt, initial, opts),
 	choose: async (prompt: string, options?: string[]) => chooseHandler(prompt, options),
 	quickPick: async () => null,
 	quickPickMany: async () => null,
-	browseWorkspaceFile: async () => null,
+	browseWorkspaceFile: async (opts?: any) => browseHandler(opts),
 }));
 
 const backendMod = await import("../src/view/backend");
 const stateMod = await import("../src/view/state");
 const debugStoreMod = await import("../src/view/debug/store");
+const debugPanelMod = await import("../src/view/panels/Debug");
+const debugConsoleMod = await import("../src/view/panels/DebugConsole");
+const debugSettingsMod = await import("../src/view/settings/DebugSettingsSection");
+const debugMarksMod = await import("../src/view/editor/debugMarks");
+const commandsMod = await import("../src/view/commands");
+
+afterEach(() => {
+	askHandler = () => null;
+	chooseHandler = () => null;
+	browseHandler = () => null;
+	clipboardWrites = [];
+	docBody.children.length = 0;
+	docActiveEl = null;
+	debugStoreMod.syncDebugWorkspace(null, null);
+	debugStoreMod.clearSessionAuthSecret();
+	for (const doc of [...stateMod.documents.values()]) {
+		try {
+			doc.model?.dispose?.();
+		} catch {
+			// ignore
+		}
+	}
+	stateMod.documents.clear();
+	mockModels.clear();
+	stateMod.setState((s) => {
+		s.workspace = null;
+		s.groups = [{ tabs: [], active: null }];
+		s.activeGroup = 0;
+		s.dirty = {};
+		s.centerView = "editors";
+		s.bottomView = "problems";
+		s.settings = structuredClone(DEFAULT_SETTINGS);
+	});
+	flush();
+});
 
 afterAll(() => {
-	if (origLocation === undefined) delete (globalThis as any).location;
-	else (globalThis as any).location = origLocation;
-	if (origLocalStorage === undefined) delete (globalThis as any).localStorage;
-	else (globalThis as any).localStorage = origLocalStorage;
+	for (const [k, had, val] of savedGlobals) {
+		if (had) (globalThis as any)[k] = val;
+		else delete (globalThis as any)[k];
+	}
+	rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 const repoRead = (rel: string) => readFileSync(resolve(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
@@ -251,11 +429,11 @@ async function withMockBackendWs<T>(
 
 describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-buffer launches", () => {
 	test("[KNOB-01] [KNOB-06] [Q1] autoDebugBackend falls back cleanly when debugDefaultBackend is incompatible and honors backendChoice override", () => {
-		const wsRoot = "/tmp/dbg-q1";
-		const sqlFile = `${wsRoot}/query.sql`;
-		const sslFile = `${wsRoot}/Main.ssl`;
-		const sqlDs = `${wsRoot}/Outages.ds`;
-		const sslDs = `${wsRoot}/Holidays.ds`;
+		const wsRoot = join(tmpBase, "dbg-q1");
+		const sqlFile = join(wsRoot, "query.sql");
+		const sslFile = join(wsRoot, "Main.ssl");
+		const sqlDs = join(wsRoot, "Outages.ds");
+		const sslDs = join(wsRoot, "Holidays.ds");
 
 		const sqlDsModel = createMockModel("SELECT 1;", "sql", MockUri.file(sqlDs));
 		const sslDsModel = createMockModel(":DECLARE a;\n:RETURN a;", "ssl", MockUri.file(sslDs));
@@ -330,10 +508,10 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 				return null;
 			},
 			async () => {
-				const root = "/tmp/dbg-dirty";
-				const sqlDs = `${root}/Banner.ds`;
-				const sslDs = `${root}/SslOnly.ds`;
-				const sslScript = `${root}/Calc.ssl`;
+				const root = join(tmpBase, "dbg-dirty");
+				const sqlDs = join(root, "Banner.ds");
+				const sslDs = join(root, "SslOnly.ds");
+				const sslScript = join(root, "Calc.ssl");
 				const ws: Workspace = { root, name: "dbg-dirty", id: root, folders: [{ path: root, name: "dbg-dirty", primary: true }] };
 				stateMod.setState((s) => {
 					s.workspace = ws;
@@ -399,7 +577,7 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 
 				// 4. Out-of-workspace pinnedTarget falls back to activePath() on cold Ctrl+Shift+F5 with procedure: undefined (Q6b + BUG-3)
 				debugStoreMod.setDebug((s) => {
-					s.pinnedTarget = "/tmp/removed-root/Gone.ssl";
+					s.pinnedTarget = join(tmpBase, "removed-root", "Gone.ssl");
 					s.selectedProcedure = "";
 					s.selectedProcedurePath = null;
 				});
@@ -456,11 +634,11 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 				return null;
 			},
 			async ({ push }) => {
-				const wsFile = "/tmp/mr-view.ssl-workspace";
-				const dirA = "/tmp/mr-view-a";
-				const dirB = "/tmp/mr-view-b";
-				const fileA = `${dirA}/A.ssl`;
-				const fileB = `${dirB}/B.ssl`;
+				const wsFile = join(tmpBase, "mr-view.ssl-workspace");
+				const dirA = join(tmpBase, "mr-view-a");
+				const dirB = join(tmpBase, "mr-view-b");
+				const fileA = join(dirA, "A.ssl");
+				const fileB = join(dirB, "B.ssl");
 
 				const wsInitial: Workspace = {
 					root: dirA,
@@ -490,8 +668,11 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 				releaseHydrate({
 					breakpoints: [{ id: "old_a", path: fileA, line: 2, enabled: true }],
 					watches: ["persistedWatch"],
-					recentParams: { [`${fileA}::Main`]: [{ name: "sId", type: "string", value: "S-1" }] },
-					selectedFixtures: [`${dirA}/schema/database/01.sql`, `${dirB}/schema/database/02.sql`],
+					recentParams: {
+						[`${fileA}::Main`]: [{ name: "sId", type: "string", value: "S-1" }],
+						[`${fileB}::Helper`]: [{ name: "sOther", type: "string", value: "S-2" }],
+					},
+					selectedFixtures: [join(dirA, "schema", "database", "01.sql"), join(dirB, "schema", "database", "02.sql")],
 				});
 				hydratePromise = null;
 				await Bun.sleep(30);
@@ -597,7 +778,8 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 				expect(afterPrune.breakpoints.some((b) => b.path === fileB)).toBe(false);
 				expect(afterPrune.breakpoints.some((b) => b.path === fileA)).toBe(true);
 				expect(afterPrune.pinnedTarget).toBeNull();
-				expect(afterPrune.selectedFixtures).toEqual([`${dirA}/schema/database/01.sql`]);
+				expect(afterPrune.selectedFixtures).toEqual([join(dirA, "schema", "database", "01.sql")]);
+				expect(Object.keys(afterPrune.recentParams)).toEqual([`${stateMod.canonical(fileA)}::Main`]);
 
 				// Cleanup
 				stateMod.setState((s) => {
@@ -609,7 +791,7 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 		);
 	});
 
-	test("[STATE-12] browser host stops active DAP session when the last WebSocket tab disconnects", async () => {
+	test("[STATE-12] [C2-D9] browser host keeps live DAP session alive for multi-tab reload adoption and stops immediately when the last tab disconnects", async () => {
 		const wsDir = mkdtempSync(join(tmpdir(), "ssl-web-dbg-"));
 		const xdgBase = mkdtempSync(join(tmpdir(), "ssl-web-xdg-"));
 		const prevDirs = { config: dirs.config, data: dirs.data, state: dirs.state };
@@ -620,22 +802,30 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 		writeFileSync(scriptFile, ":PROCEDURE Main;\n:RETURN 1;\n:ENDPROC;\n");
 		const fakeAdapter = resolve(import.meta.dir, "fake-dap-adapter.ts");
 		const host = startWebHost({ port: 0, folder: wsDir, token: "test-tok-123" });
+		const openWs = async () => {
+			const wsUrl = `ws://127.0.0.1:${host.server.port}/backend?token=test-tok-123`;
+			const sock = new WebSocket(wsUrl, {
+				headers: { Origin: `http://127.0.0.1:${host.server.port}` },
+			} as any);
+			await new Promise<void>((res, rej) => {
+				sock.addEventListener("open", () => res(), { once: true });
+				sock.addEventListener("error", (e) => rej(e), { once: true });
+			});
+			return sock;
+		};
+		let tab1: WebSocket | undefined;
+		let tab2: WebSocket | undefined;
+		let tab2Reloaded: WebSocket | undefined;
 		try {
 			await host.backend.ready;
 			await host.backend.api.saveSettings("user", {
 				debugAdapterCommand: process.execPath,
 				debugAdapterArgs: [fakeAdapter],
 			});
-			const wsUrl = `ws://127.0.0.1:${host.server.port}/backend?token=test-tok-123`;
-			const client = new WebSocket(wsUrl, {
-				headers: { Origin: `http://127.0.0.1:${host.server.port}` },
-			} as any);
-			await new Promise<void>((res, rej) => {
-				client.addEventListener("open", () => res(), { once: true });
-				client.addEventListener("error", (e) => rej(e), { once: true });
-			});
+			tab1 = await openWs();
+			tab2 = await openWs();
 
-			// Launch paused DAP session while tab is connected
+			// Launch paused DAP session while two browser tabs are connected
 			await host.backend.api.debugLaunch({
 				backend: "dap-stdio",
 				targetKind: "script",
@@ -647,18 +837,31 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 			while (Date.now() < dl1 && (await host.backend.api.debugState()).phase !== "paused") await Bun.sleep(15);
 			expect((await host.backend.api.debugState()).phase).toBe("paused");
 
-			// Disconnect the last tab -> web host automatically calls debugStop() -> phase returns to "idle"!
-			client.close();
+			// Reload Tab 2 while Tab 1 stays connected -> session remains paused and reloading tab adopts it!
+			tab2.close();
+			await Bun.sleep(40);
+			expect((await host.backend.api.debugState()).phase).toBe("paused");
+			tab2Reloaded = await openWs();
+			const adoptedState = await host.backend.api.debugState();
+			expect(adoptedState.phase).toBe("paused");
+			expect(adoptedState.targetPath).toBe(scriptFile);
+
+			// Disconnect BOTH remaining tabs -> web host sees 0 tabs and immediately stops DAP -> phase returns to "idle"!
+			tab1.close();
+			tab2Reloaded.close();
 			const dl2 = Date.now() + 2000;
 			while (Date.now() < dl2 && (await host.backend.api.debugState()).phase !== "idle") await Bun.sleep(20);
 			expect((await host.backend.api.debugState()).phase).toBe("idle");
 		} finally {
+			tab1?.close();
+			tab2?.close();
+			tab2Reloaded?.close();
 			host.stop();
 			dirs.config = prevDirs.config;
 			dirs.data = prevDirs.data;
 			dirs.state = prevDirs.state;
-			rmSync(wsDir, { recursive: true, force: true });
-			rmSync(xdgBase, { recursive: true, force: true });
+			rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+			rmSync(xdgBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		}
 	});
 
@@ -760,8 +963,8 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 				return null;
 			},
 			async () => {
-				const root = "/tmp/dbg-state02";
-				const sqlFile = `${root}/q.sql`;
+				const root = join(tmpBase, "dbg-state02");
+				const sqlFile = join(root, "q.sql");
 				const ws: Workspace = { root, name: "dbg-state02", id: root, folders: [{ path: root, name: "dbg-state02", primary: true }] };
 				stateMod.setState((s) => {
 					s.workspace = ws;
@@ -819,9 +1022,9 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 				return null;
 			},
 			async () => {
-				const root = "/tmp/dbg-d1-view";
-				const offlineDs = `${root}/Outages.ds`;
-				const pinnedDs = `${root}/FindItems.ds`;
+				const root = join(tmpBase, "dbg-d1-view");
+				const offlineDs = join(root, "Outages.ds");
+				const pinnedDs = join(root, "FindItems.ds");
 				const ws: Workspace = { root, name: "d1", id: root, folders: [{ path: root, name: "d1", primary: true }] };
 				stateMod.setState((s) => {
 					s.workspace = ws;
@@ -895,11 +1098,11 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 				return null;
 			},
 			async () => {
-				const dirA = "/tmp/dbg-d23-a";
-				const dirB = "/tmp/dbg-d23-b";
-				const wsFile = "/tmp/dbg-d23-saved.ssl-workspace";
-				const fileA = `${dirA}/A.ssl`;
-				const fileB = `${dirB}/B.ssl`;
+				const dirA = join(tmpBase, "dbg-d23-a");
+				const dirB = join(tmpBase, "dbg-d23-b");
+				const wsFile = join(tmpBase, "dbg-d23-saved.ssl-workspace");
+				const fileA = join(dirA, "A.ssl");
+				const fileB = join(dirB, "B.ssl");
 				const wsUntitled: Workspace = {
 					root: dirA,
 					name: "a (Workspace)",
@@ -921,7 +1124,7 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 				debugStoreMod.addWatch("keepWatch");
 				debugStoreMod.setDebug((s) => {
 					s.pinnedTarget = fileB;
-					s.selectedFixtures = [`${dirA}/schema/database/a.sql`, `${dirB}/schema/database/b.sql`];
+					s.selectedFixtures = [join(dirA, "schema", "database", "a.sql"), join(dirB, "schema", "database", "b.sql")];
 					s.session = {
 						sessionId: "dbg_active",
 						phase: "paused",
@@ -955,7 +1158,7 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 				await debugStoreMod.flushDebugPersistedState();
 				const afterRemove = snapshot(debugStoreMod.debug);
 				expect(afterRemove.breakpoints.map((b) => b.path)).toEqual([fileB]);
-				expect(afterRemove.selectedFixtures).toEqual([`${dirB}/schema/database/b.sql`]);
+				expect(afterRemove.selectedFixtures).toEqual([join(dirB, "schema", "database", "b.sql")]);
 				expect(afterRemove.session.phase).toBe("idle");
 				expect(afterRemove.session.frames).toEqual([]);
 				expect(persistedSaves.at(-1)?.expectedRoot).toBe(dirB);
@@ -968,9 +1171,10 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 		const debugPanelSrc = repoRead("src/view/panels/Debug.tsx");
 		const styleCss = repoRead("src/view/style.css");
 
-		// D4: Breakpoints row & Call Stack show relLabel(path), and Breakpoints title always includes relLabel(bp().path)
-		expect(debugPanelSrc).toContain('<span class="debug-bp-file">{relLabel(bp().path)}</span>');
-		expect(debugPanelSrc).not.toContain('<span class="debug-bp-file">{baseName(bp().path)}</span>');
+		// D4 + C2-D12: Breakpoints row shows filename + dirHint (preventing narrow-sidebar filename clipping),
+		// Call Stack shows relLabel(path), and Breakpoints title always includes relLabel(bp().path)
+		expect(debugPanelSrc).toContain('<span class="debug-bp-file">{baseName(bp().path)}</span>');
+		expect(debugPanelSrc).toContain('<span class="debug-bp-dir">{d()}</span>');
 		expect(debugPanelSrc).toContain("{fr.path ? relLabel(fr.path) : \"external\"}:{fr.line}");
 		expect(debugPanelSrc).toMatch(/bp\(\)\.condition[\s\S]{0,120}\$\{relLabel\(bp\(\)\.path\)\}:\$\{bp\(\)\.line\}/);
 
@@ -993,16 +1197,22 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 		let releaseSurvivingSetBp!: (val: any) => void;
 		let holdSetBpOnce = false;
 
+		const dirA = join(tmpBase, "p2-d12-a");
+		const dirB = join(tmpBase, "p2-d12-b");
+		const wsFile = join(tmpBase, "p2-d12-saved.ssl-workspace");
+		const fileA = join(dirA, "Surviving.ssl");
+		const fileB = join(dirB, "Removed.ssl");
+
 		await withMockBackendWs(
 			(method, args) => {
 				if (method === "debugPersistedLoad") {
 					const expected = args[0] as string | undefined;
-					if (expected === "/tmp/p2-d12-a") {
+					if (expected === dirA) {
 						return new Promise((res) => {
 							releaseDirALoad = res;
 						});
 					}
-					if (expected === "/tmp/p2-d12-saved.ssl-workspace") {
+					if (expected === wsFile) {
 						return new Promise((res) => {
 							releaseWsFileLoad = res;
 						});
@@ -1014,7 +1224,7 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 					return;
 				}
 				if (method === "debugSetBreakpoints") {
-					if (holdSetBpOnce && args[0] === "/tmp/p2-d12-a/Surviving.ssl") {
+					if (holdSetBpOnce && args[0] === fileA) {
 						holdSetBpOnce = false;
 						return new Promise((res) => {
 							releaseSurvivingSetBp = res;
@@ -1025,11 +1235,6 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 				return null;
 			},
 			async ({ push }) => {
-				const dirA = "/tmp/p2-d12-a";
-				const dirB = "/tmp/p2-d12-b";
-				const wsFile = "/tmp/p2-d12-saved.ssl-workspace";
-				const fileA = `${dirA}/Surviving.ssl`;
-				const fileB = `${dirB}/Removed.ssl`;
 				const wsInitial: Workspace = {
 					root: dirA,
 					name: "a",
@@ -1095,6 +1300,619 @@ describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
 				expect(fileABps).toHaveLength(1);
 				expect(fileABps[0]?.line).toBe(12);
 				expect(fileABps[0]?.verified).toBe(true);
+			},
+		);
+	});
+});
+
+describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C2-D6, C2-D8, C2-D11, C2-D12)", () => {
+	function captureSolidWarnings<T>(fn: () => T): { result: T; warnings: string[] } {
+		const warnings: string[] = [];
+		const origWarn = console.warn;
+		const origErr = console.error;
+		console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+		console.error = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+		try {
+			const result = fn();
+			return { result, warnings };
+		} finally {
+			console.warn = origWarn;
+			console.error = origErr;
+		}
+	}
+
+	test("[REQ-05] [REQ-24] [KNOB-12] [C2-D1] workspaceFixtureDirs identifies Primary by f.primary/ws.root even when Primary is not at index 0", () => {
+		const secDir = join(tmpBase, "c2d1-sec");
+		const primDir = join(tmpBase, "c2d1-prim");
+		const wsReordered: Workspace = {
+			root: primDir,
+			name: "reordered",
+			id: join(tmpBase, "reordered.ssl-workspace"),
+			folders: [
+				{ path: secDir, name: "Shared" },
+				{ path: primDir, name: "Bench App", primary: true },
+			],
+		};
+		const dirsOut = debugStoreMod.workspaceFixtureDirs(wsReordered, "custom");
+		const canonDirs = dirsOut.map((d) => stateMod.canonical(d));
+		// Secondary at index 0 MUST include both `custom/database` and fallback `schema/database`
+		expect(canonDirs).toContain(stateMod.canonical(join(secDir, "custom", "database")));
+		expect(canonDirs).toContain(stateMod.canonical(join(secDir, "schema", "database")));
+		// Primary at index 1 MUST include `custom/database` and MUST NOT scan stale `schema/database`
+		expect(canonDirs).toContain(stateMod.canonical(join(primDir, "custom", "database")));
+		expect(canonDirs).not.toContain(stateMod.canonical(join(primDir, "schema", "database")));
+	});
+
+	test("[REQ-16] [REQ-17] [REQ-18] [REQ-22] [REQ-24] [CTR-01] [CTR-13] [C2-D5] [C2-D6] [C2-D11] [C2-D12] real Solid 2.0.3 createRoot mounts of DebugPanel, DebugConsole, and DebugSettingsSection emit zero TDZ/STRICT_READ_UNTRACKED warnings and disambiguate multi-root labels", async () => {
+		const dirA = join(tmpBase, "c2-mount-a");
+		const dirB = join(tmpBase, "c2-mount-b");
+		const dirC = join(tmpBase, "c2-mount-c");
+		const ws1File = join(tmpBase, "ws1.ssl-workspace");
+		const ws2File = join(tmpBase, "ws2.ssl-workspace");
+		const scriptA = join(dirA, "src", "Bench", "Calc.ssl");
+		const scriptB = join(dirB, "src", "Ref", "Calc.ssl");
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "debugPersistedLoad") {
+					if (args[0] === ws2File) {
+						return {
+							breakpoints: [],
+							watches: ["ws2Watch"],
+							recentParams: { [`${stateMod.canonical(scriptA)}::`]: [{ name: "sUnit", type: "string", value: "EQ-02" }] },
+							selectedFixtures: null,
+						};
+					}
+					return {
+						breakpoints: [
+							{ id: "bp1", path: scriptA, line: 2, enabled: true, condition: "nVal > 0" },
+							{ id: "bp2", path: scriptB, line: 5, enabled: true, logMessage: "Unit={sUnit}" },
+						],
+						watches: ["nVal"],
+						recentParams: { [`${stateMod.canonical(scriptA)}::`]: [{ name: "sUnit", type: "string", value: "EQ-01" }] },
+						selectedFixtures: null,
+					};
+				}
+				if (method === "debugPersistedSave") return;
+				if (method === "debugSetBreakpoints") return args[1];
+				if (method === "list") return [];
+				if (method === "read") return { text: ":PARAMETERS sUnit;\n:RETURN sUnit;\n", mtime: 1 };
+				return null;
+			},
+			async () => {
+				const ws1: Workspace = {
+					root: dirA,
+					name: "ws1",
+					id: ws1File,
+					workspaceFile: ws1File,
+					folders: [
+						{ path: dirA, name: "Bench App", primary: true },
+						{ path: dirB, name: "Reference RO", readOnly: true },
+					],
+				};
+				const modelA = createMockModel(":PARAMETERS sUnit;\n:RETURN sUnit;\n", "ssl", MockUri.file(scriptA));
+				stateMod.documents.set(stateMod.canonical(scriptA), {
+					path: stateMod.canonical(scriptA),
+					model: modelA,
+					savedVersion: 1,
+					savedText: ":PARAMETERS sUnit;\n:RETURN sUnit;\n",
+					mtime: 1,
+				} as any);
+				stateMod.setState((s) => {
+					s.workspace = ws1;
+					s.groups = [{ tabs: [stateMod.canonical(scriptA)], active: stateMod.canonical(scriptA) }];
+					s.activeGroup = 0;
+					s.settings.debugServerUrl = "http://127.0.0.1:8787";
+					s.settings.debugAdapterCommand = "my-dap";
+					s.settings.debugAdapterArgs = ["--stdio"];
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(ws1File), dirA, false, ws1File);
+				await Bun.sleep(25);
+
+				// Populate rich paused state, scopes, variables, console output, >200-row Result Grid, SQL trace, and DB diff
+				debugStoreMod.setDebug((s) => {
+					s.session = {
+						sessionId: "dbg_live_mount",
+						phase: "paused",
+						backend: "dap-stdio",
+						targetPath: scriptA,
+						targetKind: "script",
+						frames: [
+							{ id: 1, name: "Main", path: scriptA, line: 2 },
+							{ id: 2, name: "Helper", path: scriptB, line: 5 },
+						],
+						capabilities: { supportsStepBack: true },
+					};
+					s.activeFrameId = 1;
+					s.scopes = [{ name: "Locals", variablesReference: 100, expensive: false }];
+					s.expandedRefs = { 100: true };
+					s.variables = {
+						100: [
+							{ name: "sUnit", value: '"EQ-01"', type: "string", variablesReference: 0 },
+							{ name: "oMeta", value: "{...}", type: "object", variablesReference: 101 },
+						],
+						101: [{ name: "status", value: '"ACTIVE"', type: "string", variablesReference: 0 }],
+					};
+					s.consoleEntries = [
+						{ id: 1, category: "console", text: "[Logpoint] Unit=EQ-01", path: scriptA, line: 2, timestamp: 1 },
+						{ id: 2, category: "console", text: "[Logpoint] Ref", path: scriptB, line: 5, timestamp: 2 },
+					];
+					s.result = {
+						columns: ["UNIT_CODE", "LAST_NOTE"],
+						rows: Array.from({ length: 205 }, (_, i) => [`EQ-${String(i + 1).padStart(3, "0")}`, i === 0 ? "" : "OK"]),
+						nullCells: Array.from({ length: 205 }, (_, i) => [false, i === 0]),
+						rowCount: 205,
+						nullAsBlank: true,
+						elapsedMs: 1.5,
+					};
+					s.sqlEvents = [{ id: 1, sql: "SELECT UNIT_CODE, LAST_NOTE FROM LAB_UNITS", elapsedMs: 1.2, rowCount: 205 }];
+					s.dbDiff = {
+						changed: true,
+						tables: [
+							{
+								table: "LAB_UNITS",
+								columns: ["UNIT_CODE", "STATUS"],
+								inserted: [["EQ-01", "CALIBRATED"]],
+								deleted: [["EQ-01", "ACTIVE"]],
+								beforeCount: 3,
+								afterCount: 3,
+							},
+						],
+					};
+				});
+				flush();
+
+				// C2-D11: Multi-root console jump labels disambiguate identical filenames across roots
+				expect(debugConsoleMod.debugConsoleSourceLabel(scriptA)).toBe("Bench App/Calc.ssl");
+				expect(debugConsoleMod.debugConsoleSourceLabel(scriptB)).toBe("Reference RO/Calc.ssl");
+
+				// C2-D12: Debug panel filename + dirHint keeps filename unclipped while providing folder context
+				expect(debugPanelMod.debugDirHint(scriptA, stateMod.relativeInWorkspace(scriptA))).toBe("Bench App/src/Bench");
+				expect(debugPanelMod.debugDirHint(scriptB, stateMod.relativeInWorkspace(scriptB))).toBe("Reference RO/src/Ref");
+				expect(debugPanelMod.debugDirHint(join(dirA, "Root.ssl"), "Root.ssl")).toBe("");
+
+				const allDebugKeys = new Set<keyof Settings>([
+					"debugDefaultBackend",
+					"debugServerUrl",
+					"debugServerAuthMode",
+					"debugAdapterCommand",
+					"debugAdapterArgs",
+				]);
+				const layers = {
+					effective: snapshot(stateMod.state).settings,
+					user: { debugServerUrl: "http://127.0.0.1:8787" } as Partial<Settings>,
+					workspace: {},
+					folder: {},
+				};
+
+				const { warnings } = captureSolidWarnings(() => {
+					const disposes: (() => void)[] = [];
+					try {
+						// Mount DebugPanel, DebugConsole, DebugConsoleHeaderActions, and DebugSettingsSection across all 3 scopes!
+						disposes.push(
+							createRoot((d) => {
+								debugPanelMod.DebugPanel();
+								return d;
+							}),
+						);
+						disposes.push(
+							createRoot((d) => {
+								debugConsoleMod.DebugConsoleHeaderActions();
+								debugConsoleMod.DebugConsole();
+								return d;
+							}),
+						);
+						for (const scope of ["user", "workspace", "folder"] as const) {
+							disposes.push(
+								createRoot((d) => {
+									debugSettingsMod.DebugSettingsSection({
+										scope,
+										layers,
+										visibleKeys: allDebugKeys,
+										onSaveUser: async () => true,
+										onSwitchToUser: () => {},
+									});
+									return d;
+								}),
+							);
+						}
+						flush();
+
+						// Exercise reactive subtab transitions inside mounted DebugConsole
+						for (const tab of ["result", "sql", "diff", "console"] as const) {
+							debugStoreMod.setDebug((s) => {
+								s.consoleTab = tab;
+							});
+							flush();
+						}
+
+						// C2-D6: Switch from ws1 ([dirA, dirB]) to ws2 ([dirA, dirC]) sharing the SAME Primary dirA!
+						const ws2: Workspace = {
+							root: dirA,
+							name: "ws2",
+							id: ws2File,
+							workspaceFile: ws2File,
+							folders: [
+								{ path: dirA, name: "Bench App", primary: true },
+								{ path: dirC, name: "Extra" },
+							],
+						};
+						stateMod.setState((s) => {
+							s.workspace = ws2;
+						});
+						debugStoreMod.syncDebugWorkspace(stateMod.canonical(ws2File), dirA, false, ws2File);
+						flush();
+					} finally {
+						for (const d of disposes) d();
+					}
+				});
+
+				await Bun.sleep(25);
+				// Confirm ws2 hydration completed cleanly after shared-Primary switch
+				expect(snapshot(debugStoreMod.debug).watches).toEqual(["ws2Watch"]);
+				expect(snapshot(debugStoreMod.debug).recentParams[`${stateMod.canonical(scriptA)}::`]?.[0]?.value).toBe("EQ-02");
+				// Zero Solid 2.0.3 STRICT_READ_UNTRACKED or TDZ warnings across all mounted components & transitions!
+				expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED") || w.includes("ReferenceError"))).toEqual([]);
+			},
+		);
+	});
+
+	test("[REQ-14] [REQ-15] [C2-D5] useDebugMarks renders breakpoint & execution decorations, tracks line shifts, and survives full-buffer format replace without collapsing", async () => {
+		const root = join(tmpBase, "c2-marks");
+		const file = join(root, "Script.ssl");
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method === "debugPersistedSave") return;
+				if (method === "debugSetBreakpoints") return args[1];
+				return null;
+			},
+			async () => {
+				const ws: Workspace = { root, name: "marks", id: root, folders: [{ path: root, name: "marks", primary: true }] };
+				stateMod.setState((s) => {
+					s.workspace = ws;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(root), root);
+				await Bun.sleep(15);
+
+				const contentListeners: ((e: any) => void)[] = [];
+				let text = "line1\nline2\nline3\nline4\nline5\n";
+				const model: any = {
+					uri: MockUri.file(file),
+					getValue: () => text,
+					getLanguageId: () => "ssl",
+					getLineCount: () => text.split("\n").length,
+					getLineLength: (ln: number) => (text.split("\n")[ln - 1] ?? "").length,
+					getLineContent: (ln: number) => text.split("\n")[ln - 1] ?? "",
+					onDidChangeContent: (fn: (e: any) => void) => {
+						contentListeners.push(fn);
+						return { dispose: () => {} };
+					},
+					isDisposed: () => false,
+					dispose: () => {},
+				};
+				stateMod.documents.set(stateMod.canonical(file), {
+					path: stateMod.canonical(file),
+					model,
+					savedVersion: 1,
+					savedText: text,
+					mtime: 1,
+				} as any);
+
+				const makeDecoCollection = () => {
+					let current: any[] = [];
+					let ranges: { startLineNumber: number }[] = [];
+					return {
+						get items() {
+							return current;
+						},
+						setRanges(next: number[]) {
+							ranges = next.map((n) => ({ startLineNumber: n }));
+						},
+						set(next: any[]) {
+							current = next;
+							ranges = next.map((d) => ({ startLineNumber: d.range.startLineNumber }));
+						},
+						clear() {
+							current = [];
+							ranges = [];
+						},
+						getRange(idx: number) {
+							return ranges[idx];
+						},
+					};
+				};
+				const collections: ReturnType<typeof makeDecoCollection>[] = [];
+				const mockEditor: any = {
+					createDecorationsCollection: () => {
+						const c = makeDecoCollection();
+						collections.push(c);
+						return c;
+					},
+					getModel: () => model,
+					onDidChangeModel: () => ({ dispose: () => {} }),
+					onDidChangeModelLanguage: () => ({ dispose: () => {} }),
+					onDidChangeModelContent: (fn: (e: any) => void) => {
+						contentListeners.push(fn);
+						return { dispose: () => {} };
+					},
+					onMouseDown: () => ({ dispose: () => {} }),
+					onContextMenu: () => ({ dispose: () => {} }),
+				};
+
+				const { warnings } = captureSolidWarnings(() => {
+					const [activeSig] = createSignal<string | null>(file);
+					const dispose = createRoot((d) => {
+						debugMarksMod.useDebugMarks(mockEditor, activeSig);
+						return d;
+					});
+					try {
+						debugStoreMod.setDebug((s) => {
+							s.breakpoints = [
+								{ id: "bp_norm", path: file, line: 2, enabled: true },
+								{ id: "bp_cond", path: file, line: 3, enabled: true, condition: "a > 1" },
+								{ id: "bp_log", path: file, line: 4, enabled: true, logMessage: "hit" },
+								{ id: "bp_dis", path: file, line: 5, enabled: false },
+							];
+							s.session = {
+								sessionId: "dbg_m1",
+								phase: "paused",
+								backend: "dap-stdio",
+								targetPath: file,
+								targetKind: "script",
+								frames: [{ id: 1, name: "Main", path: file, line: 3 }],
+							};
+						});
+						flush();
+
+						const bpMarks = collections[0]!;
+						const execMarks = collections[1]!;
+						expect(bpMarks.items).toHaveLength(4);
+						expect(bpMarks.items.map((d: any) => d.options.glyphMarginClassName)).toEqual([
+							"debug-bp-glyph",
+							"debug-bp-glyph conditional",
+							"debug-bp-glyph logpoint",
+							"debug-bp-glyph disabled",
+						]);
+						expect(execMarks.items).toHaveLength(1);
+						expect(execMarks.items[0].range.startLineNumber).toBe(3);
+
+						// Simulate inserting 2 lines above line 2 -> Monaco shifts decorations by +2 lines
+						text = "insA\ninsB\nline1\nline2\nline3\nline4\nline5\n";
+						bpMarks.setRanges([4, 5, 6, 7]);
+						for (const fn of contentListeners) {
+							fn({
+								isUndoing: false,
+								isRedoing: false,
+								changes: [{ range: new MockRange(1, 1, 1, 1), text: "insA\ninsB\n" }],
+							});
+						}
+						debugMarksMod.flushActiveDebugMarks();
+						flush();
+						expect(snapshot(debugStoreMod.debug).breakpoints.map((b) => b.line)).toEqual([4, 5, 6, 7]);
+
+						// Simulate full-buffer Format replacement that collapses Monaco ranges to line 1 -> lines MUST be preserved!
+						bpMarks.setRanges([1, 1, 1, 1]);
+						for (const fn of contentListeners) {
+							fn({
+								isUndoing: false,
+								isRedoing: false,
+								changes: [{ range: new MockRange(1, 1, 8, 1), text }],
+							});
+						}
+						debugMarksMod.flushActiveDebugMarks();
+						flush();
+						expect(snapshot(debugStoreMod.debug).breakpoints.map((b) => b.line)).toEqual([4, 5, 6, 7]);
+					} finally {
+						dispose();
+					}
+				});
+
+				expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
+			},
+		);
+	});
+
+	test("[REQ-19] [KNOB-15] [C2-D8] commands.ts context-aware active-debug F-keys route while paused and stand down for idle, mouse-opened menus, Terminal, Settings, and user overrides", async () => {
+		const root = join(tmpBase, "c2-keys");
+		const file = join(root, "Step.ssl");
+		const rpcCalls: string[] = [];
+
+		await withMockBackendWs(
+			(method) => {
+				rpcCalls.push(method);
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method === "debugPersistedSave") return;
+				return null;
+			},
+			async () => {
+				const ws: Workspace = { root, name: "keys", id: root, folders: [{ path: root, name: "keys", primary: true }] };
+				stateMod.setState((s) => {
+					s.workspace = ws;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(root), root);
+				await Bun.sleep(15);
+
+				// Install window keydown handler once and grab the main keydown listener (registered after installRecentTabs)
+				const beforeListeners = new Set(windowListeners.get("keydown") ?? []);
+				commandsMod.installKeys();
+				const addedListeners = [...(windowListeners.get("keydown") ?? [])].filter((fn) => !beforeListeners.has(fn));
+				const keyListener = addedListeners.at(-1)!;
+				expect(typeof keyListener).toBe("function");
+
+				const editorEl = new FakeElement("textarea");
+				editorEl.className = "monaco-editor inputarea";
+				const termEl = new FakeElement("div");
+				termEl.className = "term-xterm";
+
+				const fireKey = (key: string, opts: { shiftKey?: boolean; target?: FakeElement } = {}) => {
+					let prevented = false;
+					const ev = {
+						key,
+						code: key,
+						ctrlKey: false,
+						metaKey: false,
+						altKey: false,
+						shiftKey: Boolean(opts.shiftKey),
+						isComposing: false,
+						keyCode: 0,
+						target: opts.target ?? editorEl,
+						getModifierState: () => false,
+						preventDefault: () => {
+							prevented = true;
+						},
+						stopPropagation: () => {},
+					};
+					keyListener(ev);
+					return prevented;
+				};
+
+				// 1. Idle session: F5/F10/F11 MUST NOT fire any debug stepping RPCs (Sublime / Menu Bar keys stay intact)
+				rpcCalls.length = 0;
+				expect(fireKey("F5")).toBe(false);
+				fireKey("F10");
+				fireKey("F11");
+				fireKey("F5", { shiftKey: true });
+				await Bun.sleep(15);
+				expect(rpcCalls).toEqual([]);
+
+				// 2. Running session (not paused): stepping keys do NOT fire, while Shift+F5 calls debugStop
+				debugStoreMod.setDebug((s) => {
+					s.session = {
+						sessionId: "dbg_run",
+						phase: "running",
+						backend: "dap-stdio",
+						targetPath: file,
+						targetKind: "script",
+						frames: [],
+					};
+				});
+				flush();
+				rpcCalls.length = 0;
+				fireKey("F10");
+				fireKey("F11");
+				await Bun.sleep(15);
+				expect(rpcCalls).toEqual([]);
+				expect(fireKey("F5", { shiftKey: true })).toBe(true);
+				await Bun.sleep(15);
+				expect(rpcCalls).toContain("debugStop");
+
+				// 3. Paused session on Monaco editor: F5/F10/F11/Shift+F11/Shift+F5 route to debug RPCs!
+				debugStoreMod.setDebug((s) => {
+					s.session = {
+						sessionId: "dbg_k1",
+						phase: "paused",
+						backend: "dap-stdio",
+						targetPath: file,
+						targetKind: "script",
+						frames: [{ id: 1, name: "Main", path: file, line: 1 }],
+					};
+				});
+				flush();
+				rpcCalls.length = 0;
+
+				expect(fireKey("F10")).toBe(true);
+				expect(fireKey("F11")).toBe(true);
+				expect(fireKey("F11", { shiftKey: true })).toBe(true);
+				expect(fireKey("F5")).toBe(true);
+				expect(fireKey("F5", { shiftKey: true })).toBe(true);
+				await Bun.sleep(25);
+				expect(rpcCalls).toContain("debugStepOver");
+				expect(rpcCalls).toContain("debugStepInto");
+				expect(rpcCalls).toContain("debugStepOut");
+				expect(rpcCalls).toContain("debugContinue");
+				expect(rpcCalls).toContain("debugStop");
+
+				// 4. C2-D8: Mouse-opened top-bar MenuBar dropdown (.menu-pop in DOM while focus stays in editor) MUST block debug F-keys!
+				rpcCalls.length = 0;
+				const menuPop = new FakeElement("div");
+				menuPop.className = "menu-pop";
+				docBody.appendChild(menuPop);
+				fireKey("F10");
+				expect(fireKey("F5")).toBe(false);
+				expect(fireKey("F5", { shiftKey: true })).toBe(false);
+				await Bun.sleep(15);
+				expect(rpcCalls).toEqual([]);
+				docBody.removeChild(menuPop);
+
+				// 5. Inside Terminal (.term-xterm): MUST block debug F-keys
+				rpcCalls.length = 0;
+				fireKey("F10", { target: termEl });
+				expect(fireKey("F5", { target: termEl })).toBe(false);
+				expect(fireKey("F5", { shiftKey: true, target: termEl })).toBe(false);
+				await Bun.sleep(15);
+				expect(rpcCalls).toEqual([]);
+
+				// 6. Inside Settings view: MUST block debug F-keys
+				rpcCalls.length = 0;
+				stateMod.setState((s) => {
+					s.centerView = "settings";
+				});
+				flush();
+				fireKey("F10");
+				expect(fireKey("F5")).toBe(false);
+				await Bun.sleep(15);
+				expect(rpcCalls).toEqual([]);
+				stateMod.setState((s) => {
+					s.centerView = "editors";
+				});
+				flush();
+
+				// 7. Explicit non-empty user key override on F10: MUST NOT steal F10 for debug-step-over
+				rpcCalls.length = 0;
+				stateMod.setState((s) => {
+					s.settings.keys = { f10: "find" };
+				});
+				flush();
+				fireKey("F10");
+				await Bun.sleep(15);
+				expect(rpcCalls).not.toContain("debugStepOver");
+
+				// Remove registered listeners so subsequent tests never accumulate handlers
+				for (const fn of addedListeners) windowListeners.get("keydown")?.delete(fn);
+			},
+		);
+	});
+
+	test("[REQ-21] [STATE-11] [P2-D2] startWorkspaceHydration canonicalizes Windows-cased recentParams keys and filters out-of-workspace keys", async () => {
+		const winRoot = "C:\\Work\\App";
+		const winFileUpper = "C:\\Work\\App\\src\\New.ssl";
+		const winOutside = "C:\\Other\\Outside.ssl";
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "debugPersistedLoad") {
+					return {
+						breakpoints: [],
+						watches: [],
+						recentParams: {
+							[`${winFileUpper}::Main`]: [{ name: "sUnit", type: "string", value: "EQ-01" }],
+							[`${winOutside}::Run`]: [{ name: "sLeak", type: "string", value: "BAD" }],
+						},
+						selectedFixtures: null,
+					};
+				}
+				if (method === "debugPersistedSave") return;
+				return null;
+			},
+			async () => {
+				const ws: Workspace = {
+					root: winRoot,
+					name: "App",
+					id: winRoot,
+					folders: [{ path: winRoot, name: "App", primary: true }],
+				};
+				stateMod.setState((s) => {
+					s.workspace = ws;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(winRoot), winRoot, false, winRoot);
+				await Bun.sleep(25);
+
+				const hydrated = snapshot(debugStoreMod.debug).recentParams;
+				const expectedKey = `${stateMod.canonical(winFileUpper)}::Main`;
+				expect(expectedKey).not.toBe(`${winFileUpper}::Main`);
+				expect(hydrated[expectedKey]).toEqual([{ name: "sUnit", type: "string", value: "EQ-01" }]);
+				expect(Object.keys(hydrated)).toEqual([expectedKey]);
 			},
 		);
 	});

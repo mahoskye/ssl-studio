@@ -663,8 +663,9 @@ describe("P2-2: Startup color-scheme, live OS theme sync & web host CSP", () => 
 	test("App.tsx useTheme reacts live to OS prefers-color-scheme changes instead of staying pinned to static systemDark", () => {
 		const appSrc = readFileSync(resolve(import.meta.dir, "../src/view/App.tsx"), "utf8");
 		const start = appSrc.indexOf("function useTheme()");
-		const end = appSrc.indexOf("function useLayoutPersistence");
+		const end = appSrc.indexOf("/** One panel by id");
 		expect(start).toBeGreaterThan(-1);
+		expect(end).toBeGreaterThan(start);
 		const useThemeSrc = appSrc.slice(start, end);
 		expect(useThemeSrc).toContain('matchMedia("(prefers-color-scheme: dark)")');
 		expect(useThemeSrc).toContain("liveDark");

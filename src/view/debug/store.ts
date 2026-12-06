@@ -3,7 +3,9 @@
 // `(normalizedUrl, authMode)`, and are NEVER written to settings, workspace files, or SQLite.
 import { createSignal, createStore, snapshot } from "solid-js";
 import {
+	isDebugBackendCompatible,
 	isLoopbackDebugHost,
+	resolveAutoDebugBackend,
 	validateDebugServerUrl,
 	type DebugBackendKind,
 	type DebugBreakpoint,
@@ -27,7 +29,7 @@ import { baseName, isInside, resolvePath } from "../../shared/paths";
 import type { Workspace } from "../../shared/protocol";
 import { backend, on } from "../backend";
 import { ask, choose } from "../dialogs";
-import { activePath, canonical, documents, isInsideWorkspace, isUntitled, notify, openFile, pathChanges, save, setState, state } from "../state";
+import { activePath, canonical, documents, isInsideWorkspace, isUntitled, notify, openFile, pathChanges, save, setState, state, workspaceFolders } from "../state";
 
 export type DebugConsoleTab = "console" | "result" | "sql" | "diff";
 
@@ -320,27 +322,27 @@ export function cachedDataSourceSqlStartLine(path: string | null): number | unde
 /** True when `backendKind` can execute `targetPath` without immediate type mismatch rejection. */
 export function isBackendCompatibleWithTarget(backendKind: DebugBackendKind, targetPath?: string | null): boolean {
 	if (!targetPath) return true;
-	if (backendKind === "local-sql") {
-		return isSqlDataSourcePath(targetPath);
-	}
-	if (backendKind === "starlims-http") {
-		return !(isSqlPath(targetPath) && !isDataSourceName(targetPath));
-	}
-	return true;
+	return isDebugBackendCompatible(backendKind, {
+		isSqlTarget: isSqlDataSourcePath(targetPath),
+		isStandaloneSql: isSqlPath(targetPath) && !isDataSourceName(targetPath),
+	});
 }
 
 /** Auto-detected backend for `targetPath` (ignoring any manual `debug.backendChoice` override). */
 export function autoDebugBackend(targetPath?: string | null): DebugBackendKind {
 	// Track kindVersion reactively so async SQL-vs-SSL `.ds` detection updates the chosen backend!
 	void state.kindVersion;
-	const pref = state.settings.debugDefaultBackend;
-	if (pref && isBackendCompatibleWithTarget(pref, targetPath)) return pref;
-	if (targetPath && isSqlDataSourcePath(targetPath)) {
-		return "local-sql";
-	}
-	if (state.settings.debugServerUrl?.trim()) return "starlims-http";
-	if (state.settings.debugAdapterCommand?.trim()) return "dap-stdio";
-	return targetPath ? "starlims-http" : "local-sql";
+	return resolveAutoDebugBackend({
+		target: targetPath
+			? {
+					isSqlTarget: isSqlDataSourcePath(targetPath),
+					isStandaloneSql: isSqlPath(targetPath) && !isDataSourceName(targetPath),
+				}
+			: null,
+		defaultBackend: state.settings.debugDefaultBackend,
+		serverUrl: state.settings.debugServerUrl,
+		adapterCommand: state.settings.debugAdapterCommand,
+	});
 }
 
 /** Chooses the active backend based on user selection, settings, and target file type. */
@@ -417,17 +419,70 @@ export function flushDebugPersistedState(sync = false): Promise<void> {
 	return inFlightPersist;
 }
 
-/** Filters an explicit fixture selection against live `.sql` files in `<schema>/database/`, ordered DDL-before-seed. */
+/** Returns deduplicated `<schema>/database` directories across all open workspace folders (C2-D4 / C2-D1). */
+export function workspaceFixtureDirs(ws: Workspace | null | undefined, schemaDir = "schema"): string[] {
+	if (!ws) return [];
+	const folders = workspaceFolders(ws);
+	const primaryKey = canonical(ws.root);
+	const dirs: string[] = [];
+	const seen = new Set<string>();
+	for (const f of folders) {
+		const isPrimary = Boolean(f.primary) || canonical(f.path) === primaryKey;
+		const schemaDirs = isPrimary || schemaDir === "schema" ? [schemaDir] : [schemaDir, "schema"];
+		for (const sd of schemaDirs) {
+			const full = resolvePath(f.path, `${sd}/database`);
+			const key = canonical(full);
+			if (!seen.has(key)) {
+				seen.add(key);
+				dirs.push(full);
+			}
+		}
+	}
+	return dirs;
+}
+
+/** Discovers live `.sql` fixture files across all open workspace roots, deduplicated and ordered DDL-before-seed. */
+export async function discoverLiveWorkspaceFixtures(ws: Workspace | null | undefined, schemaDir = "schema"): Promise<string[]> {
+	const dirs = workspaceFixtureDirs(ws, schemaDir);
+	if (dirs.length === 0) return [];
+	const listings = await Promise.all(dirs.map((d) => backend.list(d).catch(() => [])));
+	const seen = new Set<string>();
+	const found: string[] = [];
+	for (const entries of listings) {
+		for (const e of entries) {
+			if (e.kind !== "file" || !/\.sql$/i.test(e.name)) continue;
+			const key = canonical(e.path);
+			if (seen.has(key)) continue;
+			seen.add(key);
+			found.push(e.path);
+		}
+	}
+	return found.sort((a, b) => {
+		const baseA = baseName(a);
+		const baseB = baseName(b);
+		const aSeed = /seed|fixture|data/i.test(baseA) ? 1 : 0;
+		const bSeed = /seed|fixture|data/i.test(baseB) ? 1 : 0;
+		return aSeed - bSeed || baseA.localeCompare(baseB) || a.localeCompare(b);
+	});
+}
+
+/** Filters an explicit fixture selection against live `.sql` files across all open roots, ordered DDL-before-seed. */
 export async function resolveLiveWorkspaceFixtures(selectedFixtures: readonly string[]): Promise<string[]> {
 	if (selectedFixtures.length === 0) return [];
-	const root = snapshot(state).workspace?.root;
+	const ws = snapshot(state).workspace;
 	const schemaDir = snapshot(state).project?.schema || "schema";
-	if (!root) return [];
+	if (!ws) return [];
 	try {
-		const entries = await backend.list(resolvePath(root, `${schemaDir}/database`));
-		const liveCanon = new Set(entries.filter((e) => e.kind === "file" && /\.sql$/i.test(e.name)).map((e) => canonical(e.path)));
+		const live = await discoverLiveWorkspaceFixtures(ws, schemaDir);
+		const liveCanon = new Set(live.map((p) => canonical(p)));
+		const seen = new Set<string>();
 		return selectedFixtures
-			.filter((f) => liveCanon.has(canonical(f)))
+			.filter((f) => {
+				const k = canonical(f);
+				if (!liveCanon.has(k) || seen.has(k)) return false;
+				seen.add(k);
+				return true;
+			})
 			.sort((a, b) => {
 				const baseA = baseName(a);
 				const baseB = baseName(b);
@@ -519,6 +574,16 @@ function startWorkspaceHydration(seq: number, canonRoot: string, rawRoot: string
 			const rawWatches = Array.isArray(persisted.watches) ? persisted.watches : [];
 			const rawParams = persisted.recentParams && typeof persisted.recentParams === "object" ? persisted.recentParams : {};
 			const insideWs = (p: string) => isInside(rawRoot, p) || isInsideWorkspace(p, snapshot(state).workspace);
+			const safeParams: Record<string, DebugParamInput[]> = {};
+			for (const [k, v] of Object.entries(rawParams)) {
+				if (!Array.isArray(v)) continue;
+				const sep = k.indexOf("::");
+				const rawPath = sep >= 0 ? k.slice(0, sep) : k;
+				const suffix = sep >= 0 ? k.slice(sep) : "";
+				if (rawPath && !insideWs(rawPath)) continue;
+				const normKey = rawPath ? `${canonical(rawPath)}${suffix}` : k;
+				safeParams[normKey] = v;
+			}
 			const rawFixtures =
 				persisted.selectedFixtures === null || persisted.selectedFixtures === undefined
 					? null
@@ -561,7 +626,7 @@ function startWorkspaceHydration(seq: number, canonRoot: string, rawRoot: string
 				} else {
 					s.watches = rawWatches;
 				}
-				s.recentParams = paramsMutatedDuringHydrate ? { ...rawParams, ...s.recentParams } : rawParams;
+				s.recentParams = paramsMutatedDuringHydrate ? { ...safeParams, ...s.recentParams } : safeParams;
 				if (!fixturesMutatedDuringHydrate) {
 					s.selectedFixtures = rawFixtures;
 				}
@@ -771,6 +836,23 @@ export function pruneDebugStateForWorkspace(ws: Workspace | null, persist = true
 			nextFixtures = filtered;
 		}
 	}
+	let nextRecentParams = cur.recentParams;
+	const recentEntries = Object.entries(cur.recentParams);
+	if (recentEntries.length > 0) {
+		const keptRecent: Record<string, DebugParamInput[]> = {};
+		let recentChanged = false;
+		for (const [k, v] of recentEntries) {
+			const sep = k.indexOf("::");
+			const rawPath = sep >= 0 ? k.slice(0, sep) : k;
+			if (rawPath && !inWs(rawPath)) {
+				recentChanged = true;
+				changed = true;
+				continue;
+			}
+			keptRecent[k] = v;
+		}
+		if (recentChanged) nextRecentParams = keptRecent;
+	}
 	let nextPinned = cur.pinnedTarget;
 	if (cur.pinnedTarget && !inWs(cur.pinnedTarget)) {
 		changed = true;
@@ -799,6 +881,7 @@ export function pruneDebugStateForWorkspace(ws: Workspace | null, persist = true
 			s.watchResults = {};
 		}
 		s.breakpoints = nextBps;
+		s.recentParams = nextRecentParams;
 		s.selectedFixtures = nextFixtures;
 		s.pinnedTarget = nextPinned;
 		s.selectedProcedure = nextProc;

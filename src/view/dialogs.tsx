@@ -2,7 +2,7 @@
 // (single- and multi-select), and a searchable Workspace File Browser
 // (ADR 0032). Every overlay serializes through one unified FIFO queue so two
 // overlays can never mount on top of each other simultaneously.
-import { createEffect, createMemo, createSignal, createUniqueId, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js";
 import { createAsyncQuery } from "./asyncQuery";
 import {
 	initialMultiSelectIndices,
@@ -30,10 +30,12 @@ import { FileMark } from "./FileMark";
 import { Icon, type IconName } from "./Icon";
 import { Modal } from "./modal";
 import { fileTier, matchWords } from "./quickRank";
-import { canonical, isPathReadOnly, relativeInWorkspace, workspaceFolders } from "./state";
+import { canonical, isPathReadOnly, onWorkspaceFullReset, relativeInWorkspace, state, workspaceFolders, workspaceKey } from "./state";
 
 const [activeOverlay, setActiveOverlay] = createSignal<DialogOverlay | null>(null);
 const queue = DialogQueue.unified(setActiveOverlay);
+/** Active queued overlay (read-only accessor for live component tests). */
+export const currentDialogOverlay = () => activeOverlay();
 
 // --- VS Code-style QuickPick & File Browser overlay API ----------------------
 
@@ -538,7 +540,7 @@ type BrowserRow =
 	| { kind: "dir"; label: string; path: string; rel: string; divide?: boolean }
 	| { kind: "file"; label: string; path: string; rel: string; detail?: string; badge?: string; divide?: boolean };
 
-function FileBrowserModal(props: { req: FileBrowserRequest }) {
+export function FileBrowserModal(props: { req: FileBrowserRequest }) {
 	const req = props.req;
 	const listId = createUniqueId();
 	const wsFolders = () => workspaceFolders();
@@ -650,6 +652,21 @@ function FileBrowserModal(props: { req: FileBrowserRequest }) {
 	);
 
 	const finish = (picked: { path: string; rel: string } | null) => queue.finishOverlay(req, picked);
+	// Cancel a stale FileBrowserModal immediately if the workspace closes, switches (including same-Primary multi-root),
+	// or removes the root folder being browsed (D-02).
+	onCleanup(onWorkspaceFullReset(() => finish(null)));
+	createEffect(
+		() => {
+			const ws = state.workspace;
+			if (!ws) return "";
+			const key = workspaceKey(ws) || ws.root;
+			const hasTargetRoot = workspaceFolders(ws).some((f) => canonical(f.path) === canonical(req.root));
+			return `${key}\0${hasTargetRoot ? "1" : "0"}`;
+		},
+		(sig, prev) => {
+			if (prev !== undefined && sig !== prev) finish(null);
+		},
+	);
 	const move = (by: number) => setSelected((i) => Math.max(0, Math.min(i + by, rows().length - 1)));
 	const activate = (row: BrowserRow | undefined) => {
 		if (!row) return;
@@ -1026,7 +1043,7 @@ function Dialog(props: { request: Request }) {
 						>
 							{button}
 							<Show when={request.details?.[button]}>
-								<span class="detail">{request.details![button]}</span>
+								<span class="detail">{request.details?.[button]}</span>
 							</Show>
 						</button>
 					)}
@@ -1040,6 +1057,12 @@ function Dialog(props: { request: Request }) {
 }
 
 export function Dialogs() {
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			const cur = activeOverlay();
+			if (cur?.kind === "file") queue.finishOverlay(cur, null);
+		}),
+	);
 	return (
 		<Show when={activeOverlay()} keyed>
 			{(active) =>

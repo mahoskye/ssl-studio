@@ -181,9 +181,9 @@ export function Modal(props: {
 			setDepth(stack.length);
 			syncIsolation();
 			if (!wasTop && !containedFocus) return;
-			// Back to what had the keyboard; when that is gone or cannot take it, the underlying modal or the editor.
+			// Back to what had the keyboard; when that was document.body, is gone, or cannot take it, the underlying modal or center fallback (I-02 / P2-2).
 			if (previous && previous !== document.body && previous.isConnected && !previous.closest("[inert]")) previous.focus();
-			if (!previous || (typeof document !== "undefined" && document.activeElement !== previous)) {
+			if (!previous || previous === document.body || (typeof document !== "undefined" && document.activeElement !== previous)) {
 				const nextTop = stack[stack.length - 1]?.dialog();
 				if (nextTop && nextTop.isConnected) nextTop.focus();
 				else focusFallback();
@@ -217,11 +217,26 @@ export function Modal(props: {
 	const renderOverlay = () =>
 		props.asked ? (
 			<div class="overlay-asked" ref={overlay}>
-				<div class="overlay-shade" onMouseDown={() => props.onClose()} />
+				<div
+					class="overlay-shade"
+					onMouseDown={(e) => {
+						e.preventDefault();
+						props.onClose();
+					}}
+				/>
 				<div class={["overlay", "asked", { top: props.top }]}>{renderDialog()}</div>
 			</div>
 		) : (
-			<div class={["overlay", { top: props.top }]} ref={overlay} onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}>
+			<div
+				class={["overlay", { top: props.top }]}
+				ref={overlay}
+				onMouseDown={(e) => {
+					if (e.target === e.currentTarget) {
+						e.preventDefault();
+						props.onClose();
+					}
+				}}
+			>
 				{renderDialog()}
 			</div>
 		);
