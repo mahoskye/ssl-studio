@@ -779,7 +779,7 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 				expect(afterPrune.breakpoints.some((b) => b.path === fileA)).toBe(true);
 				expect(afterPrune.pinnedTarget).toBeNull();
 				expect(afterPrune.selectedFixtures).toEqual([join(dirA, "schema", "database", "01.sql")]);
-				expect(Object.keys(afterPrune.recentParams)).toEqual([`${fileA}::Main`]);
+				expect(Object.keys(afterPrune.recentParams)).toEqual([`${stateMod.canonical(fileA)}::Main`]);
 
 				// Cleanup
 				stateMod.setState((s) => {

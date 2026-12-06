@@ -75,7 +75,7 @@ let trackedWorkspaceRoots = new Set<string>();
 let findInputEl: HTMLInputElement | undefined;
 let preserveTabsFocus = false;
 
-const onMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
+const isMacPlatform = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
 
 function formatExitBanner(exitCode: number | null): string {
 	const codeLabel = exitCode === null ? "" : ` with code ${exitCode}`;
@@ -118,7 +118,7 @@ function newTerminalShortcutLabel(): string {
 }
 
 function findShortcutLabel(): string {
-	const spec = resolveTerminalFindKeySpec(onMac, state.settings.keys);
+	const spec = resolveTerminalFindKeySpec(isMacPlatform(), state.settings.keys);
 	return spec ? displayKey(spec) : "";
 }
 
@@ -238,7 +238,7 @@ async function pasteIntoTerminal(rt: TerminalRuntime) {
 		if (text) rt.term.paste(text);
 	} catch {
 		notify(
-			onMac
+			isMacPlatform()
 				? "Could not read from clipboard. Press Cmd+V in the terminal to paste."
 				: "Could not read from clipboard. Press Ctrl+V or Ctrl+Shift+V in the terminal to paste.",
 			"error",
@@ -265,7 +265,7 @@ function createRuntimeFor(info: TerminalInfo): TerminalRuntime {
 		scrollback: 5000,
 		allowProposedApi: true,
 		convertEol: !info.pty,
-		macOptionIsMeta: onMac,
+		macOptionIsMeta: isMacPlatform(),
 	});
 	const fit = new FitAddon();
 	const search = new SearchAddon();
@@ -295,7 +295,7 @@ function createRuntimeFor(info: TerminalInfo): TerminalRuntime {
 	term.attachCustomKeyEventHandler((ev) => {
 		if (ev.type !== "keydown") return true;
 		const action = classifyTerminalKeyAction(ev, {
-			mac: onMac,
+			mac: isMacPlatform(),
 			hasSelection: term.hasSelection(),
 			overrides: state.settings.keys,
 		});
@@ -729,7 +729,7 @@ export function TerminalHeaderActions() {
 			"separator",
 			{
 				label: "Copy Selection",
-				keys: onMac ? "Cmd+C" : "Ctrl+Shift+C",
+				keys: isMacPlatform() ? "Cmd+C" : "Ctrl+Shift+C",
 				disabled: !hasSel,
 				why: "Select text in the terminal first",
 				run: () => {
@@ -738,7 +738,7 @@ export function TerminalHeaderActions() {
 			},
 			{
 				label: "Paste",
-				keys: onMac ? "Cmd+V" : "Ctrl+V",
+				keys: isMacPlatform() ? "Cmd+V" : "Ctrl+V",
 				disabled: !isAlive,
 				why: hasTerm ? "Terminal has exited" : "Open a terminal first",
 				run: () => void pasteActiveTerminal(),
@@ -976,8 +976,8 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null }) {
 		const choice = await chooseFromMenu(
 			"Terminal actions",
 			[
-				{ label: "Copy", value: "copy", keys: onMac ? "Cmd+C" : "Ctrl+Shift+C", disabled: !hasSel },
-				{ label: "Paste", value: "paste", keys: onMac ? "Cmd+V" : "Ctrl+V", disabled: !isAlive },
+				{ label: "Copy", value: "copy", keys: isMacPlatform() ? "Cmd+C" : "Ctrl+Shift+C", disabled: !hasSel },
+				{ label: "Paste", value: "paste", keys: isMacPlatform() ? "Cmd+V" : "Ctrl+V", disabled: !isAlive },
 				{ label: "Select All", value: "select-all", disabled: !rt },
 				"separator",
 				{ label: "Find…", value: "find", ...(findKey ? { keys: findKey } : {}), disabled: !rt },
