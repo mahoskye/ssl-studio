@@ -92,7 +92,7 @@ describe("Phase 2 Red->Green View Ratchets (B1-B4, B8, Q2, Q4)", () => {
 
 import { contrast, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
-import type { GitCommit, HistoryStats, Snapshot, Workspace } from "../src/shared/protocol";
+import { DEFAULT_SETTINGS, type GitCommit, type HistoryStats, type Settings, type Snapshot, type Workspace } from "../src/shared/protocol";
 import { KEEP, REPLACE, reviewFlow, shouldCloseComparisonOnEscape, type Reviewable } from "../src/view/editor/reviewFlow";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
@@ -752,6 +752,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 	let History!: typeof import("../src/view/panels/History").History;
 	let areAllWorkspaceFoldersReadOnly!: typeof import("../src/view/settings/StorageLimitsSection").areAllWorkspaceFoldersReadOnly;
 	let prevWorkspace: Workspace | null = null;
+	let prevSettings: Settings = structuredClone(DEFAULT_SETTINGS);
 
 	/** Captures Solid 2.0.3 dev diagnostics during live createRoot mounts. */
 	async function captureSolidDiagnostics(fn: () => Promise<void> | void): Promise<string[]> {
@@ -915,6 +916,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 		historyChanged = stateMod.historyChanged;
 		forgetKeptRecord = stateMod.forgetKeptRecord;
 		prevWorkspace = snapshot(state).workspace;
+		prevSettings = structuredClone(snapshot(state).settings);
 
 		const backendMod = await import("../src/view/backend");
 		connectBackend = backendMod.connect;
@@ -940,6 +942,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 		forgetKeptRecord();
 		setState((s) => {
 			s.workspace = null;
+			s.settings = structuredClone(DEFAULT_SETTINGS);
 			s.groups = [{ tabs: [], active: null }];
 			s.activeGroup = 0;
 			s.dirty = {};
@@ -955,6 +958,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 		forgetKeptRecord();
 		setState((s) => {
 			s.workspace = prevWorkspace;
+			s.settings = structuredClone(prevSettings);
 			s.groups = [{ tabs: [], active: null }];
 			s.activeGroup = 0;
 			s.dirty = {};
@@ -1309,7 +1313,8 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 				if (method === "snapshot") return ":RETURN 'old';\n";
 				if (method === "historyStats") return null;
 				if (method === "gitLog") return [];
-				if (method === "settings") return { effective: {}, user: {}, workspace: null, themes: [] };
+				if (method === "settings") return { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, problems: [] };
+				if (method === "themes") return [];
 				if (method === "unsavedKept" || method === "agentThreadsList" || method === "gitRepos") return [];
 				return null;
 			},
@@ -1359,6 +1364,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 					pushEvent("workspaceChanged", { workspace: null, reason: "reset" });
 					await Bun.sleep(15);
 					flush();
+					expect(snapshot(state).settings.layout).toBeDefined();
 				} finally {
 					dispose();
 				}
