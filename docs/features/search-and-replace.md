@@ -2,7 +2,7 @@
 
 - **Status:** `Active`
 - **Area:** `src/shared/searchPattern.ts`, `src/shared/menuBar.ts` (Safe Docs & plan breadcrumbs), `src/view/panels/{Search,searchLines}.*`, `src/view/asyncQuery.ts`, `src/bun/{workspace,workspaceCollection,backend}.ts` (search/replace RPCs), `src/view/{commands,style.css}.*`
-- **Last Verified:** `2026-12-03`
+- **Last Verified:** `2026-12-06`
 - **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0019](../adr/0019-a-file-is-written-back-in-what-it-was-written-in.md), [ADR 0020](../adr/0020-the-shell-does-what-vs-code-does-and-stays-its-own.md), [ADR 0021](../adr/0021-what-the-shell-does-to-files-it-does-without-loss.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0046](../adr/0046-a-save-writes-the-encoding-the-text-was-read-in.md), [ADR 0050](../adr/0050-a-filter-is-out-of-sight-until-it-is-asked-for.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [VSCODE-AUDIT.md](../VSCODE-AUDIT.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Explorer & Workspace Files](explorer-and-workspace-files.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md), [Source Control & Review](source-control-and-review.md)
 
 ---
@@ -89,7 +89,9 @@ confirmed product decisions (`Q1`–`Q6`).
   `findInFolder(dir)` from Explorer immediately re-runs the search when a query
   is already typed (`Q6`). In multi-root workspaces, `include` and `exclude`
   matchers evaluate independently against both folder-relative (`relPath`) and
-  workspace-prefixed (`<folder>/<relPath>`) paths (`B1`). While `include` or
+  workspace-prefixed (`<folder>/<relPath>`) paths (`B1`), with nested roots
+  owning their own files, `.gitignore`, and `<folder>/` prefixes rather than
+  being scanned by an enclosing parent root (`C2-D1`). While `include` or
   `exclude` edits differ from the active `searched()` scope (or a debounced
   scope search is pending), Replace is refused until the search refreshes (`B4`).
   When `useExcludes` is `true`, `searchScan` skips `UNLISTED` directories and
@@ -127,8 +129,8 @@ confirmed product decisions (`Q1`–`Q6`).
 - For `REQ-12` through `REQ-18` (`B7`, `B8`, `B9`, `B10`, `Q1`, `Q2`, `Q5`),
   opening the Replace chevron reveals inline `<del>` (struck through) and
   `<ins>` (underlined) previews computed by `becomesFound()` without re-running
-  the user regex in the window (omitted on `>=400`-char truncated lines and
-  zero-length matches). Regex replacements support `$1`–`$99`, `$<name>`, `$&`,
+  the user regex in the window (omitted on `>=400`-char truncated lines,
+  zero-length matches, and read-only folder files, `C2-D7`). Regex replacements support `$1`–`$99`, `$<name>`, `$&`,
   and `$$`; `Preserve Case` (`AB`, `Alt+P`) mirrors lowercase, UPPERCASE, Title,
   PascalCase, camelCase, and `-`/`_` segments using the snapshotted `keepCase`
   value across both open and closed files (`B10`). `protectedMarkdownSpans()`
@@ -148,7 +150,9 @@ confirmed product decisions (`Q1`–`Q6`).
   unsaved with a `"Save all"` toast action; closed files route through locked
   `backend.replace()` which keeps history before atomic write and notifies
   `historyChanged.fire()` (`B10`). Workspace resets track `workspaceKey()` and
-  prune hits from removed secondary roots (`B9`).
+  prune hits from removed secondary roots (including unmounted `F4` stepping,
+  `B9`/`C2-D3`), while live Primary promotions preserve active hits and clear
+  stale `ticketScopeKey` chips (`C2-D8`).
 
 ---
 
@@ -276,6 +280,10 @@ Append-only log of changes from the initial living spec.
 | `2026-12-03` | Phase 2 B11–B13 | — | Ratcheted whole-word regex check (B11), chip AA tint 14->10% (B12) & `aria-invalid` (B13). |
 | `2026-12-03` | QA Pass 1 D1–D3 | — | Consumed focus/scopeRun ticks once (D1), guarded post-replace refresh (D2) & `sameWorkspace` (D3). |
 | `2026-12-03` | QA Pass 2 PASS | `UNVERIFIED` | Fresh `qa-evaluator` PASS (62/62) across Bun 1.3.3/1.4.4, 10/10 mutants & 4-point live Chrome. |
+| `2026-12-06` | C2 Pass 1 D1–D9 | — | Nested-root scan, Solid 2 untrack, F4 prune, RO diffs, Alt keys, empty focus & CI isolation. |
+| `2026-12-06` | C2 Pass 2 P2-D1 | — | Recover focus to #search-input via onFlush when transient status/chip controls unmount or disable. |
+| `2026-12-06` | C2 Pass 3–4 D1 | — | Prevent mousedown focus steal on hover row buttons & recover focus on inline Dismiss/Replace. |
+| `2026-12-06` | Cycle 2 QA PASS | — | Fresh qa-evaluator PASS (62/62) on Bun 1.4.4, Solid 2 live mounts & 6-pt Chrome (0 defects). |
 
 ---
 

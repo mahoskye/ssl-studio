@@ -1,10 +1,13 @@
 // What the editor area shows while no file is open: the project by name, and
 // the ways into it, each with the keys that do the same. commands.ts imports
 // the editors, so it is loaded here when it is needed, not at the top.
-import { For, Show } from "solid-js";
-import { createAsyncQuery } from "./asyncQuery";
+import { createSignal, For, onSettled, Show } from "solid-js";
 import { baseName } from "../shared/paths";
 import { isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, state, workspaceFolders } from "./state";
+
+type CommandsMod = typeof import("./commands");
+/** Cached once loaded so Start remounts (e.g. closing ReviewView with 0 tabs) render buttons synchronously. */
+let cachedCommands: CommandsMod | null = null;
 
 /** The commands offered, in the order someone arriving would want them, each with what it is for. "setup-project" is offered only until it is done. */
 const WAYS_IN: readonly (readonly [id: string, label: string, what: string])[] = [
@@ -38,7 +41,28 @@ export function visibleStartWays(opts: {
 }
 
 export function Start() {
-	const [loaded] = createAsyncQuery(() => import("./commands"));
+	const [loaded, setLoaded] = createSignal<CommandsMod | null>(cachedCommands);
+	let startEl: HTMLDivElement | undefined;
+	onSettled(() => {
+		if (cachedCommands) return;
+		let alive = true;
+		void import("./commands").then((mod) => {
+			cachedCommands = mod;
+			if (!alive) return;
+			setLoaded(mod);
+			// If focus landed on body or the Start container while commands were still loading, upgrade to the first button.
+			queueMicrotask(() => {
+				if (!alive) return;
+				const active = document.activeElement;
+				if (!active || active === document.body || active === startEl) {
+					startEl?.querySelector<HTMLElement>("button:not([disabled])")?.focus();
+				}
+			});
+		});
+		return () => {
+			alive = false;
+		};
+	});
 	const ways = () => {
 		const all = loaded();
 		if (!all) return [];
@@ -65,7 +89,7 @@ export function Start() {
 		return state.project?.description?.trim() || state.workspace?.root;
 	};
 	return (
-		<div class="start">
+		<div class="start" ref={startEl} tabindex={-1}>
 			<h2>{name()}</h2>
 			<p class="hint">{subtitle()}</p>
 			<ul class="start-ways" aria-label="Ways in">

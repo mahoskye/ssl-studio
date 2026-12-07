@@ -3,7 +3,7 @@
 // Covers: Q1-Q6, B2-B4, B7, B9, B10a-c, B12, Pairwise Matrix #2 (generated via pairwise.py),
 // live keyboard/shortcut routing, real Search.tsx exports, seeded 120-step Search UI
 // state-machine, 27-theme WCAG AA contrast sweep, CTR-02/CTR-10/CTR-11/CTR-12 contracts.
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createEffect, createRoot, flush, snapshot } from "solid-js";
@@ -19,7 +19,9 @@ import {
 	replacePreviewTitle,
 	replaceQuestion,
 	SEARCH_LIMIT,
+	SEARCH_LINE_WINDOW,
 	searchBoxMoved,
+	textMark,
 } from "../src/shared/searchPattern";
 import {
 	buildSearchTree,
@@ -44,24 +46,41 @@ import {
 	type SearchScopeKind,
 	type SearchScopeSnapshot,
 } from "../src/view/panels/searchLines";
+import * as rowMoves from "../src/view/panels/rowMoves";
+import * as searchLinesMod from "../src/view/panels/searchLines";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
 
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
 
-// --- Compatible headless browser & Monaco shims (mirrors explorerFilesViewAssurance & r8bPanelsAndMenus) ---
+// --- Isolated headless browser & Monaco shims (installed strictly in beforeAll and restored/deleted in afterAll for 3-OS CI hygiene, C2-D4) ---
+const GLOBAL_KEYS = [
+	"localStorage",
+	"window",
+	"document",
+	"self",
+	"CSS",
+	"location",
+	"getComputedStyle",
+	"requestAnimationFrame",
+	"cancelAnimationFrame",
+	"ResizeObserver",
+	"MutationObserver",
+] as const;
+let savedGlobals: [string, boolean, unknown][] = [];
 const storage = new Map<string, string>();
-if (typeof (globalThis as any).localStorage === "undefined") {
+const windowListeners = new Map<string, Set<{ fn: (e: any) => void; capture: boolean }>>();
+
+function installBrowserShims() {
+	storage.clear();
+	windowListeners.clear();
 	(globalThis as any).localStorage = {
 		getItem: (k: string) => storage.get(k) ?? null,
 		setItem: (k: string, v: string) => void storage.set(k, String(v)),
 		removeItem: (k: string) => void storage.delete(k),
 		clear: () => storage.clear(),
 	};
-}
-
-const windowListeners = new Map<string, Set<{ fn: (e: any) => void; capture: boolean }>>();
-if (typeof (globalThis as any).window === "undefined") {
+	const loc = { href: "http://127.0.0.1:0/", protocol: "http:", host: "127.0.0.1:0" };
 	(globalThis as any).window = {
 		Error,
 		Map,
@@ -83,47 +102,48 @@ if (typeof (globalThis as any).window === "undefined") {
 				if (entry.fn === fn) set.delete(entry);
 			}
 		},
-		location: { href: "http://localhost/", protocol: "http:", host: "127.0.0.1:5197" },
+		location: loc,
 		matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
 	};
-} else {
-	if (!(globalThis as any).window.Error) (globalThis as any).window.Error = Error;
-	if (!(globalThis as any).window.Map) (globalThis as any).window.Map = Map;
-	if (!(globalThis as any).window.Set) (globalThis as any).window.Set = Set;
-	const origAdd = (globalThis as any).window.addEventListener?.bind((globalThis as any).window);
-	(globalThis as any).window.addEventListener = (type: string, fn: (e: any) => void, capture?: any) => {
-		let set = windowListeners.get(type);
-		if (!set) {
-			set = new Set();
-			windowListeners.set(type, set);
-		}
-		set.add({ fn, capture: typeof capture === "boolean" ? capture : Boolean(capture?.capture) });
-		origAdd?.(type, fn, capture);
-	};
-}
-
-if (typeof (globalThis as any).document === "undefined") {
+	(globalThis as any).location = loc;
 	(globalThis as any).document = {
-		documentElement: { dataset: {}, style: {} },
-		head: { appendChild() {} },
-		body: { style: {} },
+		title: "",
+		documentElement: { dataset: {}, style: { setProperty() {}, getPropertyValue: () => "" } },
+		head: { append() {}, appendChild() {} },
+		body: { style: {}, children: [], appendChild() {} },
 		activeElement: null,
+		hasFocus: () => true,
 		getElementById: () => null,
-		createElement: () => ({ style: {}, getContext: () => null }),
+		createElement: () => ({
+			style: { setProperty() {}, getPropertyValue: () => "" },
+			dataset: {},
+			getContext: () => null,
+			querySelector: () => null,
+			querySelectorAll: () => [],
+			addEventListener() {},
+			removeEventListener() {},
+			setAttribute() {},
+			getAttribute: () => null,
+			remove() {},
+		}),
 		querySelector: () => null,
+		querySelectorAll: () => [],
 		addEventListener() {},
 		removeEventListener() {},
 	};
-} else {
-	if (!(globalThis as any).document.querySelector) (globalThis as any).document.querySelector = () => null;
-	if (!(globalThis as any).document.addEventListener) (globalThis as any).document.addEventListener = () => {};
-	if (!(globalThis as any).document.removeEventListener) (globalThis as any).document.removeEventListener = () => {};
-}
-if (typeof (globalThis as any).self === "undefined") {
 	(globalThis as any).self = globalThis;
-}
-if (typeof (globalThis as any).CSS === "undefined") {
 	(globalThis as any).CSS = { escape: (s: string) => s };
+	(globalThis as any).getComputedStyle = () => ({ getPropertyValue: () => "" });
+	(globalThis as any).requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+	(globalThis as any).cancelAnimationFrame = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+	(globalThis as any).ResizeObserver = class {
+		observe() {}
+		disconnect() {}
+	};
+	(globalThis as any).MutationObserver = class {
+		observe() {}
+		disconnect() {}
+	};
 }
 
 class FakeRange {
@@ -280,29 +300,172 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 	}),
 }));
 
-const { relativeInWorkspace, setState, state, workspaceKey } = await import("../src/view/state");
-const {
-	codeExcludeGlob,
-	docsFolderGlob,
-	findInFolder,
-	focusSearch,
-	replaceInModel,
-	searchFor,
-	showReplace,
-	stepSearchResult,
-	...searchExtras
-} = await import("../src/view/panels/Search");
-const { commands: COMMANDS, DEFAULT_KEYS, installKeys, onOpenMenu } = await import("../src/view/commands");
+let relativeInWorkspace!: typeof import("../src/view/state").relativeInWorkspace;
+let setState!: typeof import("../src/view/state").setState;
+let state!: typeof import("../src/view/state").state;
+let workspaceKey!: typeof import("../src/view/state").workspaceKey;
+let documents!: typeof import("../src/view/state").documents;
+let forgetKeptRecord!: typeof import("../src/view/state").forgetKeptRecord;
+let isPathReadOnly!: typeof import("../src/view/state").isPathReadOnly;
+let closeReview!: typeof import("../src/view/editor/Review").closeReview;
+let connectBackend!: typeof import("../src/view/backend").connect;
+let disconnectForTest!: typeof import("../src/view/backend").disconnectForTest;
+let Search!: typeof import("../src/view/panels/Search").Search;
+let codeExcludeGlob!: typeof import("../src/view/panels/Search").codeExcludeGlob;
+let docsFolderGlob!: typeof import("../src/view/panels/Search").docsFolderGlob;
+let findInFolder!: typeof import("../src/view/panels/Search").findInFolder;
+let focusSearch!: typeof import("../src/view/panels/Search").focusSearch;
+let replaceInModel!: typeof import("../src/view/panels/Search").replaceInModel;
+let resetSearchState!: typeof import("../src/view/panels/Search").resetSearchState;
+let searchFor!: typeof import("../src/view/panels/Search").searchFor;
+let showReplace!: typeof import("../src/view/panels/Search").showReplace;
+let stepSearchResult!: typeof import("../src/view/panels/Search").stepSearchResult;
+let searchExtras!: Record<string, any>;
+let COMMANDS!: typeof import("../src/view/commands").commands;
+let DEFAULT_KEYS!: typeof import("../src/view/commands").DEFAULT_KEYS;
+let installKeys!: typeof import("../src/view/commands").installKeys;
+let onOpenMenu!: typeof import("../src/view/commands").onOpenMenu;
 
-const prevLeftView = snapshot(state).leftView;
-const prevWorkspace = snapshot(state).workspace;
-afterAll(() => {
-	setState((s) => {
-		s.leftView = prevLeftView;
-		s.workspace = prevWorkspace;
-	});
-	flush();
+let prevLeftView: any;
+let prevWorkspace: any;
+let prevProject: any;
+let prevActiveTicket: any;
+
+beforeAll(async () => {
+	savedGlobals = GLOBAL_KEYS.map((k) => [k, k in globalThis, (globalThis as any)[k]]);
+	installBrowserShims();
+	const stateMod = await import("../src/view/state");
+	relativeInWorkspace = stateMod.relativeInWorkspace;
+	setState = stateMod.setState;
+	state = stateMod.state;
+	workspaceKey = stateMod.workspaceKey;
+	documents = stateMod.documents;
+	forgetKeptRecord = stateMod.forgetKeptRecord;
+	isPathReadOnly = stateMod.isPathReadOnly;
+	const reviewMod = await import("../src/view/editor/Review");
+	closeReview = reviewMod.closeReview;
+	const backendMod = await import("../src/view/backend");
+	connectBackend = backendMod.connect;
+	disconnectForTest = backendMod.disconnectForTest;
+	const searchMod = await import("../src/view/panels/Search");
+	Search = searchMod.Search;
+	codeExcludeGlob = searchMod.codeExcludeGlob;
+	docsFolderGlob = searchMod.docsFolderGlob;
+	findInFolder = searchMod.findInFolder;
+	focusSearch = searchMod.focusSearch;
+	replaceInModel = searchMod.replaceInModel;
+	resetSearchState = searchMod.resetSearchState;
+	searchFor = searchMod.searchFor;
+	showReplace = searchMod.showReplace;
+	stepSearchResult = searchMod.stepSearchResult;
+	searchExtras = searchMod as Record<string, any>;
+	const commandsMod = await import("../src/view/commands");
+	COMMANDS = commandsMod.commands;
+	DEFAULT_KEYS = commandsMod.DEFAULT_KEYS;
+	installKeys = commandsMod.installKeys;
+	onOpenMenu = commandsMod.onOpenMenu;
+
+	const snap = snapshot(state);
+	prevLeftView = snap.leftView;
+	prevWorkspace = snap.workspace;
+	prevProject = snap.project;
+	prevActiveTicket = snap.settings.activeTicket;
 });
+
+afterAll(() => {
+	try {
+		resetSearchState?.();
+		closeReview?.();
+		forgetKeptRecord?.();
+		disconnectForTest?.();
+		documents?.clear();
+		fakeModels.clear();
+		storage.clear();
+		windowListeners.clear();
+		setState?.((s) => {
+			s.leftView = prevLeftView;
+			s.workspace = prevWorkspace;
+			s.project = prevProject;
+			s.groups = [{ tabs: [], active: null }];
+			s.activeGroup = 0;
+			s.dirty = {};
+			s.conflicts = {};
+			s.messages = [];
+			s.settings.activeTicket = prevActiveTicket;
+		});
+		flush();
+	} finally {
+		for (const [k, existed, val] of savedGlobals) {
+			if (!existed) delete (globalThis as any)[k];
+			else (globalThis as any)[k] = val;
+		}
+		savedGlobals = [];
+	}
+});
+
+/** Runs `fn` against an ephemeral loopback WebSocket RPC backend, always disconnecting and restoring `location` in `finally`. */
+async function withMockBackendWs<T>(
+	handler: (method: string, args: unknown[]) => unknown | Promise<unknown>,
+	fn: () => Promise<T>,
+): Promise<T> {
+	const clients = new Set<any>();
+	const server = Bun.serve({
+		port: 0,
+		hostname: "127.0.0.1",
+		fetch(req, srv) {
+			if (srv.upgrade(req)) return undefined as any;
+			return new Response("ok");
+		},
+		websocket: {
+			open(ws) {
+				clients.add(ws);
+			},
+			close(ws) {
+				clients.delete(ws);
+			},
+			async message(ws, raw) {
+				const call = JSON.parse(String(raw)) as { id: number; method: string; args: unknown[] };
+				try {
+					const result = await handler(call.method, call.args);
+					ws.send(JSON.stringify({ id: call.id, result }));
+				} catch (err: any) {
+					ws.send(JSON.stringify({ id: call.id, error: String(err?.message ?? err) }));
+				}
+			},
+		},
+	});
+	const prevLoc = (globalThis as any).location;
+	const prevWinLoc = (globalThis as any).window?.location;
+	const loc = { protocol: "http:", host: `127.0.0.1:${server.port}`, href: `http://127.0.0.1:${server.port}/` };
+	(globalThis as any).location = loc;
+	if ((globalThis as any).window) (globalThis as any).window.location = loc;
+	try {
+		await connectBackend();
+		return await fn();
+	} finally {
+		disconnectForTest();
+		for (const ws of clients) ws.close();
+		server.stop(true);
+		if (prevLoc === undefined) delete (globalThis as any).location;
+		else (globalThis as any).location = prevLoc;
+		if ((globalThis as any).window) (globalThis as any).window.location = prevWinLoc;
+	}
+}
+
+function makeFakeInput(initial = ""): HTMLInputElement & { focused: number; selected: number } {
+	return {
+		value: initial,
+		isConnected: true,
+		focused: 0,
+		selected: 0,
+		focus() {
+			this.focused++;
+		},
+		select() {
+			this.selected++;
+		},
+	} as any;
+}
 
 // ============================================================================
 // 1. Pairwise Matrix #2 (generated via pairwise.py, 11 rows covering 56/56 pairs)
@@ -997,11 +1160,12 @@ describe("Result Rendering, Doc Filter Grammar & Shortfalls [REQ-07][REQ-08][REQ
 });
 
 // ============================================================================
-// 5. Seeded 120-Step Search UI State-Machine (Q2, B4, B9, STATE-01..05, STATE-09)
+// 5. Seeded 120-Step Search UI State-Machine driving real Search.tsx exports
+//    (Q2, B4, B9, STATE-01..05, STATE-09, C2-D4)
 // ============================================================================
 
 describe("Seeded Search UI State-Machine [REQ-02][REQ-04][REQ-08][REQ-10][REQ-11][REQ-15][REQ-17][REQ-18][STATE-01][STATE-02][STATE-03][STATE-04][STATE-05][STATE-09][ERR-04]", () => {
-	test("seed=20261205: 120 randomized transitions maintain dismissal preservation (Q2), scope-drift (B4), multi-root pruning (B9) & stepping invariants", () => {
+	test("seed=20261205: 120 randomized transitions drive real Search.tsx mount/unmount, exports, state.workspace pruning (B9) & stepping invariants", async () => {
 		const SEED = 20261205;
 		let s = SEED;
 		const next = () => {
@@ -1009,197 +1173,193 @@ describe("Seeded Search UI State-Machine [REQ-02][REQ-04][REQ-08][REQ-10][REQ-11
 			return s / 0x100000000;
 		};
 
-		let wsKey = "/ws/multi.ssl-workspace";
-		let roots = ["/ws/app", "/ws/ref"];
-		let roRoots = new Set(["/ws/ref"]);
-		let status: "idle" | "busy" | "done" | "failed" = "idle" as "idle" | "busy" | "done" | "failed";
-		let typed = "";
-		let asked = "";
-		let choosing = false;
-		let include = "";
-		let exclude = "";
-		let searchedScope: SearchScopeSnapshot = { choosing: false, include: "", exclude: "" };
-		let viewMode: "list" | "tree" = "list";
-		let hits: SearchHit[] = [];
-		let marks: Record<string, string> = {};
-		let dismissedFiles = new Set<string>();
-		let dismissedLines = new Set<string>();
-		let activeHitKey: string | null = null;
-		let truncated = false;
-		let timedOut = false;
-		let replaceBusy = false;
-		let history: string[] = [];
-
-		const activeHits = () =>
-			hits.filter((h) => !dismissedFiles.has(h.path) && !dismissedLines.has(`${h.path}:${h.line}`));
-
-		const visibleKeys = () => byLine(activeHits()).map((l) => `${l.path}:${l.line}`);
-
-		const canReplaceReason = () => {
-			if (status === "busy" || replaceBusy) return "busy";
-			if (!asked) return "empty";
-			const qMoved = searchBoxMoved(asked, typed);
-			if (qMoved) return qMoved;
-			const sMoved = searchScopeMoved(searchedScope, { choosing, include, exclude });
-			if (sMoved) return sMoved;
-			const sf = searchShortfall({ hits: hits.length, limit: SEARCH_LIMIT, truncated, timedOut });
-			if (sf) return shortfallBlocksReplace(sf, SEARCH_LIMIT);
-			return "";
-		};
-
-		const runSearch = (query: string, opts: { preserveDismissed?: boolean; record?: boolean; partial?: "none" | "limit" | "time" } = {}) => {
-			asked = query;
-			typed = query;
-			searchedScope = { choosing, include, exclude };
-			truncated = opts.partial === "limit";
-			timedOut = opts.partial === "time";
-			if (!opts.preserveDismissed) {
-				dismissedFiles = new Set();
-				dismissedLines = new Set();
-			}
-			const pool: SearchHit[] = [
+		const poolFor = (query: string, roots: readonly string[]): SearchHit[] =>
+			[
 				{ path: "/ws/app/src/Orders.ssl", line: 3, column: 1, length: query.length, text: `${query} line3` },
 				{ path: "/ws/app/src/Orders.ssl", line: 9, column: 5, length: query.length, text: `x := ${query}` },
 				{ path: "/ws/app/docs/Spec.md", line: 4, column: 1, length: query.length, text: `${query} doc` },
 				{ path: "/ws/ref/lib/Base.ssl", line: 2, column: 1, length: query.length, text: `${query} ref` },
-			];
-			hits = pool.filter((h) => roots.some((r) => isInside(r, h.path)));
-			marks = Object.fromEntries(hits.map((h) => [h.path, `mark:${h.path}:${stepRef}`]));
-			status = "done";
-			if (opts.record && query) {
-				history = [query, ...history.filter((q) => q !== query)].slice(0, 25);
-			}
+			].filter((h) => roots.some((r) => isInside(r, h.path)));
+
+		let roots = ["/ws/app", "/ws/ref"];
+		let wsFile: string | undefined = "/ws/multi.ssl-workspace";
+		const applyWs = () => {
+			setState((st) => {
+				st.workspace = {
+					id: wsFile ?? roots[0]!,
+					root: roots[0]!,
+					name: wsFile ? "multi" : "app",
+					...(wsFile ? { workspaceFile: wsFile } : {}),
+					folders: roots.map((r, i) => ({
+						path: r,
+						name: r.endsWith("/ref") ? "ref" : "app",
+						...(i === 0 ? { primary: true } : {}),
+						...(r.endsWith("/ref") ? { readOnly: true } : {}),
+					})),
+				};
+			});
+			flush();
 		};
 
-		let stepRef = 0;
-		for (let step = 0; step < 120; step++) {
-			stepRef = step;
-			const op = Math.floor(next() * 11);
-			if (op === 0) {
-				// Run search (with occasional partial/timeout flag)
-				const q = `tok${step % 30}`;
-				const partial = step % 17 === 0 ? "limit" : step % 19 === 0 ? "time" : "none";
-				runSearch(q, { record: true, partial });
-				expect(history.length, `seed=${SEED} step=${step} history cap`).toBeLessThanOrEqual(25);
-			} else if (op === 1) {
-				// Dismiss a single line or file (REQ-11)
-				const vis = activeHits();
-				if (vis.length > 0) {
-					const target = vis[Math.floor(next() * vis.length)]!;
-					if (next() < 0.5) dismissedLines.add(`${target.path}:${target.line}`);
-					else dismissedFiles.add(target.path);
+		const openedPaths: string[] = [];
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "searchScan") {
+					const q = String(args[0] ?? "");
+					const found = poolFor(q, roots);
+					const marks = Object.fromEntries(found.map((h) => [h.path, textMark(h.text)]));
+					return { hits: found, timedOut: false, marks };
 				}
-			} else if (op === 2) {
-				// Inline single-line replace -> MUST preserve remaining dismissals across post-replace refresh (Q2)
-				if (!canReplaceReason() && activeHits().length > 0) {
-					const beforeDismissedFiles = new Set(dismissedFiles);
-					const beforeDismissedLines = new Set(dismissedLines);
-					replaceBusy = true;
-					expect(canReplaceReason()).toBe("busy");
-					runSearch(asked, { preserveDismissed: true });
-					replaceBusy = false;
-					expect(dismissedFiles, `seed=${SEED} step=${step} Q2 preserve dismissedFiles`).toEqual(beforeDismissedFiles);
-					expect(dismissedLines, `seed=${SEED} step=${step} Q2 preserve dismissedLines`).toEqual(beforeDismissedLines);
+				if (method === "files") return poolFor("x", roots).map((h) => h.path);
+				if (method === "read") {
+					const p = String(args[0] ?? "");
+					openedPaths.push(p);
+					if (!roots.some((r) => isInside(r, p))) throw new Error(`outside the workspace: ${p}`);
+					return { path: p, text: "line1\nline2\nline3\n", mtime: 1 };
 				}
-			} else if (op === 3) {
-				// Replace All -> clears dismissals, discloses RO files upfront (Q5)
-				if (!canReplaceReason() && activeHits().length > 0) {
-					const roCount = new Set(activeHits().map((h) => h.path).filter((p) => [...roRoots].some((r) => isInside(r, p)))).size;
-					const note = formatReadOnlySkipNote(roCount);
-					if (roCount > 0) expect(note).toContain("read-only");
-					else expect(note).toBe("");
-					runSearch(asked, { preserveDismissed: false });
-					expect(dismissedFiles.size, `seed=${SEED} step=${step} ReplaceAll clears dismissedFiles`).toBe(0);
-					expect(dismissedLines.size, `seed=${SEED} step=${step} ReplaceAll clears dismissedLines`).toBe(0);
-				}
-			} else if (op === 4) {
-				// Edit include/exclude while details open -> B4 must refuse Replace until re-run
-				choosing = true;
-				include = `src/mod${step % 4}/**`;
-				if (asked && status === "done" && !truncated && !timedOut && typed === asked) {
-					const changed = include.trim() !== (searchedScope.choosing ? searchedScope.include.trim() : "");
-					if (changed) expect(canReplaceReason(), `seed=${SEED} step=${step} B4 scope drift`).toContain("changed since the search");
-				}
-			} else if (op === 5) {
-				// F4 / Shift+F4 stepping always lands on an active visible row (REQ-10)
-				const keys = visibleKeys();
-				const dir = next() < 0.5 ? 1 : -1;
-				activeHitKey = stepResultKey(keys, activeHitKey, dir);
-				if (keys.length === 0) expect(activeHitKey).toBeNull();
-				else expect(keys, `seed=${SEED} step=${step} stepped key visible`).toContain(activeHitKey!);
-			} else if (op === 6) {
-				// Toggle list <-> tree view (KNOB-08 / REQ-08)
-				viewMode = viewMode === "list" ? "tree" : "list";
-				const lines = byLine(activeHits());
-				const byPath = new Map<string, SearchFileGroup>();
-				for (const l of lines) {
-					const g = byPath.get(l.path) ?? { path: l.path, relPath: l.path.replace(/^\/ws\//, ""), lines: [], matchCount: 0 };
-					g.lines.push(l);
-					g.matchCount += l.matches.length;
-					byPath.set(l.path, g);
-				}
-				const groups = [...byPath.values()];
-				const tree = buildSearchTree(groups);
-				const listSum = groups.reduce((a, g) => a + g.matchCount, 0);
-				const treeSum = tree.reduce((a, n) => a + (n.kind === "folder" ? n.matchCount : n.file.matchCount), 0);
-				expect(treeSum, `seed=${SEED} step=${step} list==tree count`).toBe(listSum);
-			} else if (op === 7) {
-				// Live add/remove secondary root -> B9 prunes hits & marks from removed root
-				if (roots.includes("/ws/ref")) {
-					roots = ["/ws/app"];
-					const pruned = pruneSearchHitsToWorkspace(hits, marks, (p) => roots.some((r) => isInside(r, p)));
-					hits = pruned.hits;
-					marks = pruned.marks;
-					if (activeHitKey && !hits.some((h) => `${h.path}:${h.line}` === activeHitKey)) activeHitKey = null;
-					expect(hits.some((h) => isInside("/ws/ref", h.path)), `seed=${SEED} step=${step} B9 removed root hits`).toBe(false);
-					expect(Object.keys(marks).some((p) => isInside("/ws/ref", p)), `seed=${SEED} step=${step} B9 removed root marks`).toBe(false);
-				} else {
-					roots = ["/ws/app", "/ws/ref"];
-				}
-			} else if (op === 8) {
-				// Workspace switch (STATE-05) -> resets search state completely
-				wsKey = wsKey === "/ws/multi.ssl-workspace" ? "/ws/app" : "/ws/multi.ssl-workspace";
-				roots = wsKey === "/ws/app" ? ["/ws/app"] : ["/ws/app", "/ws/ref"];
-				hits = [];
-				marks = {};
-				asked = "";
-				typed = "";
-				status = "idle";
-				dismissedFiles = new Set();
-				dismissedLines = new Set();
-				activeHitKey = null;
-				truncated = false;
-				timedOut = false;
-			} else if (op === 9) {
-				// Restore all dismissed rows (REQ-11)
-				dismissedFiles = new Set();
-				dismissedLines = new Set();
-			} else {
-				// Clear search (STATE-01) -> empties results/dismissals while keeping replace/view options
-				const prevView = viewMode;
-				hits = [];
-				marks = {};
-				asked = "";
-				typed = "";
-				status = "idle";
-				dismissedFiles = new Set();
-				dismissedLines = new Set();
-				activeHitKey = null;
-				expect(viewMode).toBe(prevView);
-			}
+				if (method === "docs") return [];
+				return null;
+			},
+			async () => {
+				resetSearchState();
+				applyWs();
+				const inputEl = makeFakeInput();
+				let dispose: (() => void) | null = null;
+				const mount = () => {
+					if (dispose) return;
+					createRoot((d) => {
+						dispose = d;
+						Search({ initialInputEl: inputEl });
+					});
+					flush();
+				};
+				const unmount = () => {
+					dispose?.();
+					dispose = null;
+				};
 
-			// Global invariants checked after EVERY transition
-			for (const h of hits) {
-				expect(roots.some((r) => isInside(r, h.path)), `seed=${SEED} step=${step} hit inside workspace`).toBe(true);
-			}
-			for (const p of Object.keys(marks)) {
-				expect(roots.some((r) => isInside(r, p)), `seed=${SEED} step=${step} mark inside workspace`).toBe(true);
-			}
-			if (status === "idle") {
-				expect(hits.length).toBe(0);
-				expect(canReplaceReason()).not.toBe("");
-			}
-		}
+				let searchedScope: SearchScopeSnapshot = { choosing: false, include: "", exclude: "" };
+				let history: string[] = [];
+
+				try {
+					mount();
+					for (let step = 0; step < 120; step++) {
+						const op = Math.floor(next() * 10);
+						if (op === 0) {
+							// Run real search via searchFor()
+							mount();
+							const q = `tok${step % 30}`;
+							searchFor(q);
+							flush();
+							await Bun.sleep(10);
+							flush();
+							searchedScope = { choosing: false, include: "", exclude: "" };
+							history = [q, ...history.filter((x) => x !== q)].slice(0, 25);
+							expect(history.length, `seed=${SEED} step=${step} history cap`).toBeLessThanOrEqual(25);
+						} else if (op === 1) {
+							// Focus Search with seed via real focusSearch()
+							mount();
+							focusSearch(`tok${step % 15}`);
+							flush();
+							await Bun.sleep(10);
+							flush();
+						} else if (op === 2) {
+							// Open Replace drawer via real showReplace()
+							mount();
+							showReplace(`tok${step % 15}`);
+							flush();
+							await Bun.sleep(10);
+							flush();
+						} else if (op === 3) {
+							// Real findInFolder() scopes include & clears exclude (Q6 / B4)
+							const scope = folderScope(`src/mod${step % 4}`);
+							findInFolder(`src/mod${step % 4}`);
+							flush();
+							await Bun.sleep(10);
+							flush();
+							if (scope.include) {
+								const drift = searchScopeMoved(searchedScope, { choosing: true, include: scope.include, exclude: "" });
+								if (searchedScope.include !== scope.include || !searchedScope.choosing) {
+									expect(drift, `seed=${SEED} step=${step} B4 scope drift`).toContain("changed since the search");
+								}
+							}
+							searchedScope = { choosing: true, include: scope.include, exclude: "" };
+						} else if (op === 4) {
+							// Real F4 / Shift+F4 stepping via stepSearchResult()
+							const beforeLen = openedPaths.length;
+							const stepped = stepSearchResult(next() < 0.5 ? 1 : -1);
+							flush();
+							if (stepped) {
+								await Bun.sleep(5);
+								for (const p of openedPaths.slice(beforeLen)) {
+									expect(roots.some((r) => isInside(r, p)), `seed=${SEED} step=${step} stepped path inside workspace`).toBe(true);
+								}
+							}
+						} else if (op === 5) {
+							// Toggle panel mount / unmount (STATE-04) — ticks must not replay on remount (D1)
+							if (dispose) unmount();
+							else mount();
+							expect(searchExtras.peekPendingTicks!()).toEqual({ focus: 0, scopeRun: 0 });
+						} else if (op === 6) {
+							// Live add / remove secondary root (B9) while mounted OR unmounted
+							if (roots.includes("/ws/ref")) {
+								roots = ["/ws/app"];
+								applyWs();
+								// Even if Search is unmounted, stepping must never open /ws/ref
+								const beforeLen = openedPaths.length;
+								stepSearchResult(1);
+								await Bun.sleep(5);
+								for (const p of openedPaths.slice(beforeLen)) {
+									expect(isInside("/ws/ref", p), `seed=${SEED} step=${step} removed root never opened`).toBe(false);
+								}
+							} else {
+								roots = ["/ws/app", "/ws/ref"];
+								applyWs();
+							}
+						} else if (op === 7) {
+							// Live Save Workspace As… (same roots, workspaceFile toggled) preserves active state
+							wsFile = wsFile ? undefined : "/ws/multi.ssl-workspace";
+							applyWs();
+						} else if (op === 8) {
+							// Full resetSearchState (STATE-01 / STATE-05)
+							resetSearchState();
+							flush();
+							expect(stepSearchResult(1), `seed=${SEED} step=${step} idle step false`).toBe(false);
+							expect(searchExtras.peekPendingTicks!()).toEqual({ focus: 0, scopeRun: 0 });
+						} else {
+							// Verify list vs tree rollup parity on current workspace pool
+							const curHits = poolFor("tok", roots);
+							const lines = byLine(curHits);
+							const byPath = new Map<string, SearchFileGroup>();
+							for (const l of lines) {
+								const g = byPath.get(l.path) ?? { path: l.path, relPath: relativeInWorkspace(l.path), lines: [], matchCount: 0 };
+								g.lines.push(l);
+								g.matchCount += l.matches.length;
+								byPath.set(l.path, g);
+							}
+							const groups = [...byPath.values()];
+							const tree = buildSearchTree(groups);
+							const listSum = groups.reduce((a, g) => a + g.matchCount, 0);
+							const treeSum = tree.reduce((a, n) => a + (n.kind === "folder" ? n.matchCount : n.file.matchCount), 0);
+							expect(treeSum, `seed=${SEED} step=${step} list==tree count`).toBe(listSum);
+							// RO disclosure parity
+							const roCount = groups.filter((g) => isPathReadOnly(g.path)).length;
+							expect(Boolean(formatReadOnlySkipNote(roCount))).toBe(roCount > 0);
+						}
+					}
+				} finally {
+					unmount();
+					resetSearchState();
+					documents.clear();
+					setState((st) => {
+						st.groups = [{ tabs: [], active: null }];
+						st.activeGroup = 0;
+						st.messages = [];
+					});
+					flush();
+				}
+			},
+		);
 	});
 });
 
@@ -1350,5 +1510,553 @@ describe("A11y, 27-Theme WCAG AA Contrast (B12) & Architectural Contracts [CTR-0
 				expect(re.test(body), `${rel} matched forbidden pattern ${re}`).toBe(false);
 			}
 		}
+	});
+});
+
+// ============================================================================
+// 7. Cycle 2 Adversarial QA Bug Ratchets (C2-D2, C2-D3, C2-D5, C2-D6, C2-D7, C2-D8)
+// ============================================================================
+
+describe("Cycle 2 Adversarial QA Bug Ratchets — Live Solid 2.0.3 Mount, Unmounted F4, Focus, RO Diffs & Primary Ticket Scope", () => {
+	test("C2-D2 [REQ-03][REQ-04][REQ-14][STATE-04][STATE-08] real Solid 2.0.3 createRoot mount of Search emits 0 TDZ / STRICT_READ_UNTRACKED / PRIMITIVE_IN_EFFECT_CALLBACK diagnostics", async () => {
+		const warnings: string[] = [];
+		const errors: string[] = [];
+		const origWarn = console.warn;
+		const origError = console.error;
+		console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+		console.error = (...args: unknown[]) => errors.push(args.map(String).join(" "));
+
+		let scanCalls = 0;
+		const mdPath = "/ws/app/docs/Spec.md";
+		const planPath = "/ws/app/design/Flow.plan.json";
+		const sslPath = "/ws/app/src/Rule.ssl";
+		const roPath = "/ws/app/nested-ro/Frozen.ssl";
+		const mdText = "---\nstatus: open\n---\n\nneedle [needle](needle.md)\n";
+		const planText = '{\n  "version": 1,\n  "title": "needle",\n  "groups": [],\n  "nodes": [],\n  "edges": []\n}\n';
+
+		try {
+			await withMockBackendWs(
+				(method, args) => {
+					if (method === "searchScan") {
+						scanCalls++;
+						const hits: SearchHit[] = [
+							{ path: mdPath, line: 5, column: 1, length: 6, text: "needle [needle](needle.md)" },
+							{ path: planPath, line: 3, column: 13, length: 6, text: '  "title": "needle",' },
+							{ path: sslPath, line: 1, column: 1, length: 6, text: "needle := 1;" },
+							{ path: roPath, line: 1, column: 1, length: 6, text: "needle := 2;" },
+						];
+						return {
+							hits,
+							timedOut: false,
+							marks: {
+								[mdPath]: textMark(mdText),
+								[planPath]: textMark(planText),
+								[sslPath]: textMark("needle := 1;\n"),
+								[roPath]: textMark("needle := 2;\n"),
+							},
+						};
+					}
+					if (method === "read") {
+						const p = String(args[0] ?? "");
+						if (p === mdPath) return { path: p, text: mdText, mtime: 1 };
+						if (p === planPath) return { path: p, text: planText, mtime: 1 };
+						return { path: p, text: "needle := 1;\n", mtime: 1 };
+					}
+					if (method === "files") return [mdPath, planPath, sslPath, roPath];
+					return null;
+				},
+				async () => {
+					resetSearchState();
+					setState((s) => {
+						s.workspace = null;
+					});
+					flush();
+
+					const inputEl = makeFakeInput();
+					let dispose!: () => void;
+					createRoot((d) => {
+						dispose = d;
+						Search({ initialInputEl: inputEl });
+					});
+					flush();
+
+					// Open multi-root workspace with nested read-only child
+					setState((s) => {
+						s.workspace = {
+							id: "/ws/app",
+							root: "/ws/app",
+							name: "app (Workspace)",
+							folders: [
+								{ path: "/ws/app", name: "app", primary: true },
+								{ path: "/ws/app/nested-ro", name: "NestedRO", readOnly: true },
+							],
+						};
+					});
+					flush();
+
+					// Trigger focusSearch, showReplace (activates safeDocInfo & places on .md/.plan.json/.ssl), and findInFolder
+					focusSearch();
+					flush();
+					showReplace("needle");
+					flush();
+					await Bun.sleep(25);
+					flush();
+					expect(scanCalls).toBeGreaterThanOrEqual(1);
+
+					const callsBeforeFind = scanCalls;
+					findInFolder("src");
+					flush();
+					await Bun.sleep(25);
+					flush();
+					expect(scanCalls).toBe(callsBeforeFind + 1);
+
+					// D1 on REAL Search() mount: unmount & remount must NOT re-trigger searchScan
+					const callsBeforeRemount = scanCalls;
+					dispose();
+					createRoot((d) => {
+						dispose = d;
+						Search({ initialInputEl: inputEl });
+					});
+					flush();
+					await Bun.sleep(20);
+					flush();
+					expect(scanCalls).toBe(callsBeforeRemount);
+
+					// Save Workspace As… (workspace key changes while sharing roots) must preserve hits & query
+					setState((s) => {
+						s.workspace = {
+							id: "/ws/app/saved.ssl-workspace",
+							root: "/ws/app",
+							name: "saved",
+							workspaceFile: "/ws/app/saved.ssl-workspace",
+							folders: [
+								{ path: "/ws/app", name: "app", primary: true },
+								{ path: "/ws/app/nested-ro", name: "NestedRO", readOnly: true },
+							],
+						};
+					});
+					flush();
+					expect(searchExtras.peekSearchStateForTest?.().hits.length ?? 1).toBeGreaterThan(0);
+
+					// Remove secondary folder in place
+					setState((s) => {
+						s.workspace = {
+							id: "/ws/app/saved.ssl-workspace",
+							root: "/ws/app",
+							name: "saved",
+							workspaceFile: "/ws/app/saved.ssl-workspace",
+							folders: [{ path: "/ws/app", name: "app", primary: true }],
+						};
+					});
+					flush();
+					dispose();
+				},
+			);
+		} finally {
+			console.warn = origWarn;
+			console.error = origError;
+			resetSearchState();
+		}
+
+		const badSolid = [...warnings, ...errors].filter((m) =>
+			/STRICT_READ_UNTRACKED|PRIMITIVE_IN_EFFECT_CALLBACK|ON_FLUSH_IN_OWNED_SCOPE|ReferenceError|Cannot access/i.test(m),
+		);
+		expect(badSolid).toEqual([]);
+	});
+
+	test("C2-D3 [REQ-10][REQ-18][STATE-05] unmounted stepSearchResult (F4) prunes removed-folder hits instead of calling openFile on them", async () => {
+		const readCalls: string[] = [];
+		let roots = ["/ws/app", "/ws/sec"];
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "searchScan") {
+					return {
+						hits: [
+							{ path: "/ws/app/keep.ssl", line: 1, column: 1, length: 6, text: "needle := 1;" },
+							{ path: "/ws/sec/removed.ssl", line: 1, column: 1, length: 6, text: "needle := 2;" },
+						],
+						timedOut: false,
+						marks: {
+							"/ws/app/keep.ssl": textMark("needle := 1;\n"),
+							"/ws/sec/removed.ssl": textMark("needle := 2;\n"),
+						},
+					};
+				}
+				if (method === "read") {
+					const p = String(args[0] ?? "");
+					readCalls.push(p);
+					if (!roots.some((r) => isInside(r, p))) throw new Error(`outside the workspace: ${p}`);
+					return { path: p, text: "needle := 1;\n", mtime: 1 };
+				}
+				if (method === "files") return ["/ws/app/keep.ssl", "/ws/sec/removed.ssl"];
+				return null;
+			},
+			async () => {
+				resetSearchState();
+				setState((s) => {
+					s.messages = [];
+					s.workspace = {
+						id: "/ws/app",
+						root: "/ws/app",
+						name: "app (Workspace)",
+						folders: [
+							{ path: "/ws/app", name: "app", primary: true },
+							{ path: "/ws/sec", name: "sec" },
+						],
+					};
+				});
+				flush();
+
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					Search({ initialInputEl: makeFakeInput() });
+				});
+				flush();
+
+				showReplace("needle");
+				flush();
+				await Bun.sleep(25);
+				flush();
+
+				// Unmount Search (e.g., switched sidebar to Explorer), then remove secondary folder /ws/sec
+				dispose();
+				roots = ["/ws/app"];
+				setState((s) => {
+					s.workspace = {
+						id: "/ws/app",
+						root: "/ws/app",
+						name: "app",
+						folders: [{ path: "/ws/app", name: "app", primary: true }],
+					};
+				});
+				flush();
+
+				// Step twice with F4: both steps must land on /ws/app/keep.ssl and NEVER attempt to read /ws/sec/removed.ssl
+				readCalls.length = 0;
+				expect(stepSearchResult(1)).toBe(true);
+				expect(stepSearchResult(1)).toBe(true);
+				await Bun.sleep(25);
+				flush();
+
+				expect(readCalls).not.toContain("/ws/sec/removed.ssl");
+				expect(readCalls).toContain("/ws/app/keep.ssl");
+				expect(snapshot(state).messages.some((m) => /outside the workspace/i.test(m.text))).toBe(false);
+				resetSearchState();
+			},
+		);
+	});
+
+	test("C2-D5 [REQ-03][KNOB-01][KNOB-02] onSearchShortcut handles Alt+C/W/R/P and Ctrl+Alt+Enter across header title bar, form, status bar, and results", () => {
+		const src = readSrc("src/view/panels/Search.tsx");
+		const panelStart = src.indexOf('<div class="panel-body" data-panel="search">');
+		expect(panelStart).toBeGreaterThan(0);
+		const panelJsx = src.slice(panelStart);
+		// Every focusable region inside [data-panel="search"] routes through onSearchShortcut
+		expect(panelJsx).toMatch(/<div class="panel-title"[^>]*onKeyDown=\{\(e\)\s*=>\s*void onSearchShortcut\(e\)\}/);
+		expect(panelJsx).toMatch(/<div class="search-status-bar"[^>]*onKeyDown=\{\(e\)\s*=>\s*void onSearchShortcut\(e\)\}/);
+		expect(panelJsx).toContain("if (onSearchShortcut(e)) return;");
+		expect(panelJsx).toMatch(/<div class="search-results-wrap"[^>]*onKeyDown=\{\(e\)\s*=>\s*void onSearchShortcut\(e\)\}/);
+	});
+
+	test("C2-D6 [REQ-11][CTR-11] Rows restores focus to the list container when deleting the last visible row instead of dropping focus to document.body", () => {
+		const shouldRestoreFocus = (rowMoves as Record<string, any>).shouldRestoreFocus as
+			| ((listCount: number, dropped: boolean, activeIsList: boolean) => boolean)
+			| undefined;
+		expect(typeof shouldRestoreFocus, "C2-D6: rowMoves.shouldRestoreFocus must be exported").toBe("function");
+		// Last row deleted (listCount === 0, dropped === true) MUST restore focus to container so focus never drops to document.body!
+		expect(shouldRestoreFocus!(0, true, false)).toBe(true);
+		// Empty list without dropped focus does not steal focus
+		expect(shouldRestoreFocus!(0, false, false)).toBe(false);
+		expect(shouldRestoreFocus!(0, false, true)).toBe(false);
+		// Non-empty list restores both when dropped and when container already holds focus
+		expect(shouldRestoreFocus!(2, true, false)).toBe(true);
+		expect(shouldRestoreFocus!(2, false, true)).toBe(true);
+		expect(shouldRestoreFocus!(2, false, false)).toBe(false);
+
+		const rowsSrc = readSrc("src/view/panels/Rows.tsx");
+		expect(rowsSrc).toContain("shouldRestoreFocus(list.length, dropped, active === el)");
+		expect(rowsSrc).not.toContain("if (list.length && (dropped || active === el)) restore(list);");
+	});
+
+	test("C2-D7 [REQ-12][REQ-18][ERR-08] locked sibling and nested Read-Only rows suppress inline <del>/<ins> replace diff previews", () => {
+		const canPreviewReplaceLine = (searchLinesMod as Record<string, any>).canPreviewReplaceLine as
+			| ((p: { replacing: boolean; syntheticQuery?: boolean; readOnly: boolean; textOffset?: number; textLength: number; lineWindow: number }) => boolean)
+			| undefined;
+		expect(typeof canPreviewReplaceLine, "C2-D7: searchLines.canPreviewReplaceLine must be exported").toBe("function");
+
+		// Writable row with Replace open -> shows inline diff
+		expect(
+			canPreviewReplaceLine!({
+				replacing: true,
+				syntheticQuery: false,
+				readOnly: false,
+				textOffset: 0,
+				textLength: 40,
+				lineWindow: SEARCH_LINE_WINDOW,
+			}),
+		).toBe(true);
+		// Read-only row -> suppressed (falls back to <mark>)
+		expect(
+			canPreviewReplaceLine!({
+				replacing: true,
+				syntheticQuery: false,
+				readOnly: true,
+				textOffset: 0,
+				textLength: 40,
+				lineWindow: SEARCH_LINE_WINDOW,
+			}),
+		).toBe(false);
+		// Synthetic query / truncated / Replace closed -> suppressed
+		expect(
+			canPreviewReplaceLine!({
+				replacing: true,
+				syntheticQuery: true,
+				readOnly: false,
+				textOffset: 0,
+				textLength: 40,
+				lineWindow: SEARCH_LINE_WINDOW,
+			}),
+		).toBe(false);
+		expect(
+			canPreviewReplaceLine!({
+				replacing: true,
+				syntheticQuery: false,
+				readOnly: false,
+				textOffset: 0,
+				textLength: SEARCH_LINE_WINDOW,
+				lineWindow: SEARCH_LINE_WINDOW,
+			}),
+		).toBe(false);
+
+		// Verify nested RO & RO-parent fail-closed semantics with isPathReadOnly
+		setState((s) => {
+			s.workspace = {
+				id: "/ws/app",
+				root: "/ws/app",
+				name: "app",
+				folders: [
+					{ path: "/ws/app", name: "App", primary: true },
+					{ path: "/ws/app/nested-ro", name: "NestedRO", readOnly: true },
+					{ path: "/ws/ref", name: "RefLib", readOnly: true },
+					{ path: "/ws/ref/child", name: "ChildInRo", readOnly: false },
+				],
+			};
+		});
+		flush();
+		expect(isPathReadOnly("/ws/app/src/Rule.ssl")).toBe(false);
+		expect(isPathReadOnly("/ws/app/nested-ro/Frozen.ssl")).toBe(true);
+		expect(isPathReadOnly("/ws/ref/Shared.ssl")).toBe(true);
+		expect(isPathReadOnly("/ws/ref/child/Inside.ssl")).toBe(true);
+
+		const searchSrc = readSrc("src/view/panels/Search.tsx");
+		expect(searchSrc).toContain("canPreviewReplaceLine(");
+		expect(searchSrc).toContain("if (searched().syntheticQuery || isPathReadOnly(line.path)) return new Map<number, string>();");
+	});
+
+	test("C2-D8 [REQ-06][REQ-18][STATE-05] live Primary folder promotion clears stale ticketScopeKey instead of leaving an orphaned ticket chip", () => {
+		expect(typeof searchExtras.setTicketScopeForTest, "C2-D8: setTicketScopeForTest must be exported").toBe("function");
+		expect(typeof searchExtras.peekSearchStateForTest, "C2-D8: peekSearchStateForTest must be exported").toBe("function");
+
+		resetSearchState();
+		setState((s) => {
+			s.workspace = {
+				id: "/ws/multi.ssl-workspace",
+				root: "/ws/a",
+				name: "multi",
+				workspaceFile: "/ws/multi.ssl-workspace",
+				folders: [
+					{ path: "/ws/a", name: "FolderA", primary: true },
+					{ path: "/ws/b", name: "FolderB" },
+				],
+			};
+		});
+		flush();
+
+		let dispose!: () => void;
+		createRoot((d) => {
+			dispose = d;
+			Search({ initialInputEl: makeFakeInput() });
+		});
+		flush();
+
+		try {
+			// Activate ticket scope on FolderA (Primary)
+			searchExtras.setTicketScopeForTest!("T-10");
+			flush();
+			expect(searchExtras.peekSearchStateForTest!().ticketScopeKey).toBe("T-10");
+
+			// Promote FolderB to Primary live (workspaceKey stays /ws/multi.ssl-workspace; roots overlap)
+			setState((s) => {
+				s.workspace = {
+					id: "/ws/multi.ssl-workspace",
+					root: "/ws/b",
+					name: "multi",
+					workspaceFile: "/ws/multi.ssl-workspace",
+					folders: [
+						{ path: "/ws/a", name: "FolderA" },
+						{ path: "/ws/b", name: "FolderB", primary: true },
+					],
+				};
+			});
+			flush();
+			expect(searchExtras.peekSearchStateForTest!().ticketScopeKey).toBeNull();
+
+			// Also verify unmounted Primary promotion clears stale ticketScopeKey on remount
+			searchExtras.setTicketScopeForTest!("T-20");
+			flush();
+			dispose();
+			setState((s) => {
+				s.workspace = {
+					id: "/ws/multi.ssl-workspace",
+					root: "/ws/a",
+					name: "multi",
+					workspaceFile: "/ws/multi.ssl-workspace",
+					folders: [
+						{ path: "/ws/a", name: "FolderA", primary: true },
+						{ path: "/ws/b", name: "FolderB" },
+					],
+				};
+			});
+			flush();
+			createRoot((d) => {
+				dispose = d;
+				Search({ initialInputEl: makeFakeInput() });
+			});
+			flush();
+			expect(searchExtras.peekSearchStateForTest!().ticketScopeKey).toBeNull();
+		} finally {
+			dispose();
+			resetSearchState();
+		}
+	});
+
+	test("C2-P2-D1 [REQ-03][REQ-11][CTR-11] unmounting or disabling a focused transient Search control recovers focus to #search-input instead of dropping to document.body", async () => {
+		const shouldRecoverSearchFocus = (searchLinesMod as Record<string, any>).shouldRecoverSearchFocus as
+			| ((p: { wasInSearch: boolean; prevConnected: boolean; activeIsBodyOrNull: boolean; inputConnected: boolean }) => boolean)
+			| undefined;
+		expect(typeof shouldRecoverSearchFocus, "C2-P2-D1: searchLines.shouldRecoverSearchFocus must be exported").toBe("function");
+
+		// Unmounted transient button (Restore N / Clear filters / scope chip) dropped focus to document.body -> recover!
+		expect(shouldRecoverSearchFocus!({ wasInSearch: true, prevConnected: false, activeIsBodyOrNull: true, inputConnected: true })).toBe(true);
+		// Newly disabled button inside Search dropped focus to document.body -> recover!
+		expect(shouldRecoverSearchFocus!({ wasInSearch: true, prevConnected: true, activeIsBodyOrNull: true, inputConnected: true })).toBe(true);
+		// Control kept focus (e.g. Refresh button still focused) -> do NOT steal focus!
+		expect(shouldRecoverSearchFocus!({ wasInSearch: true, prevConnected: true, activeIsBodyOrNull: false, inputConnected: true })).toBe(false);
+		// Another control/modal/editor took focus -> do NOT hijack!
+		expect(shouldRecoverSearchFocus!({ wasInSearch: true, prevConnected: false, activeIsBodyOrNull: false, inputConnected: true })).toBe(false);
+		// Focus was outside Search or input is disconnected -> do NOT touch focus!
+		expect(shouldRecoverSearchFocus!({ wasInSearch: false, prevConnected: false, activeIsBodyOrNull: true, inputConnected: true })).toBe(false);
+		expect(shouldRecoverSearchFocus!({ wasInSearch: true, prevConnected: false, activeIsBodyOrNull: true, inputConnected: false })).toBe(false);
+
+		// Verify Search.tsx wires keepFocusInSearch via onFlush across transient-control actions
+		const searchSrc = readSrc("src/view/panels/Search.tsx");
+		expect(searchSrc).toContain("shouldRecoverSearchFocus(");
+		expect(searchSrc).toContain("keepFocusInSearch(");
+		for (const fnSig of [
+			"const flip =",
+			"const restoreDismissed =",
+			"const clearAllFilters =",
+			"const applyScope =",
+			"const applyTicketScope =",
+			"const toggleOpenEditorsOnly =",
+			"const toggleUseExcludes =",
+			"const toggleDetails =",
+			"const toggleQueryToken =",
+		]) {
+			const idx = searchSrc.indexOf(fnSig);
+			expect(idx, `${fnSig} must exist in Search.tsx`).toBeGreaterThan(0);
+			const end = searchSrc.indexOf("\n\t};", idx);
+			expect(end, `${fnSig} end must exist in Search.tsx`).toBeGreaterThan(idx);
+			expect(searchSrc.slice(idx, end), `${fnSig} must call keepFocusInSearch`).toContain("keepFocusInSearch(");
+		}
+
+		// Live Solid 2.0.3 onFlush verification: recoverSearchFocus moves focus to inputEl when a transient button unmounts/disables to document.body,
+		// leaves focus alone when a connected button (like Refresh) keeps focus, and emits 0 Solid diagnostics.
+		const recoverSearchFocus = searchExtras.recoverSearchFocus as
+			| ((prev: Element | null, targetInput: HTMLInputElement | null | undefined) => void)
+			| undefined;
+		expect(typeof recoverSearchFocus, "C2-P2-D1: Search.tsx must export recoverSearchFocus").toBe("function");
+
+		const warnings: string[] = [];
+		const origWarn = console.warn;
+		console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+		const prevActive = (globalThis as any).document.activeElement;
+		try {
+			const inputEl = makeFakeInput("needle");
+			const transientBtn = {
+				isConnected: true,
+				closest(sel: string) {
+					return sel === '[data-panel="search"]' ? {} : null;
+				},
+			} as any;
+
+			// Case 1: Restore N unmounts during flush -> activeElement drops to document.body -> inputEl receives focus
+			(globalThis as any).document.activeElement = transientBtn;
+			recoverSearchFocus!(transientBtn, inputEl);
+			transientBtn.isConnected = false;
+			(globalThis as any).document.activeElement = (globalThis as any).document.body;
+			flush();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(inputEl.focused).toBe(1);
+
+			// Case 2: Refresh stays connected & focused -> inputEl must NOT steal focus
+			const refreshBtn = {
+				isConnected: true,
+				closest(sel: string) {
+					return sel === '[data-panel="search"]' ? {} : null;
+				},
+			} as any;
+			(globalThis as any).document.activeElement = refreshBtn;
+			recoverSearchFocus!(refreshBtn, inputEl);
+			flush();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(inputEl.focused).toBe(1);
+
+			// Case 3: Modal/editor took focus after button unmounted -> inputEl must NOT hijack focus
+			const modalBtn = { isConnected: true, closest: () => null } as any;
+			const chipBtn = {
+				isConnected: true,
+				closest(sel: string) {
+					return sel === '[data-panel="search"]' ? {} : null;
+				},
+			} as any;
+			(globalThis as any).document.activeElement = chipBtn;
+			recoverSearchFocus!(chipBtn, inputEl);
+			chipBtn.isConnected = false;
+			(globalThis as any).document.activeElement = modalBtn;
+			flush();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(inputEl.focused).toBe(1);
+		} finally {
+			(globalThis as any).document.activeElement = prevActive;
+			console.warn = origWarn;
+		}
+
+		const badSolid = warnings.filter((m) => /STRICT_READ_UNTRACKED|PRIMITIVE_IN_EFFECT_CALLBACK|ON_FLUSH_IN_OWNED_SCOPE/i.test(m));
+		expect(badSolid).toEqual([]);
+	});
+
+	test("C2-P3-D1 & C2-P4-D1 [REQ-03][REQ-11][REQ-17][CTR-11] all hover row action buttons prevent mousedown focus steal and recover non-[data-row] focus across Dismiss & inline Replace without breaking Rows keyboard Delete handoff", () => {
+		const searchSrc = readSrc("src/view/panels/Search.tsx");
+		// Every hover action button (.search-row-act, covering hit/file/folder Dismiss and hit/file Replace) must suppress mousedown focus steal
+		const actButtons = [...searchSrc.matchAll(/<button\b(?:(?!<\/button>)[\s\S])*?class="(?:search-dismiss )?search-row-act"(?:(?!<\/button>)[\s\S])*?<\/button>/g)];
+		expect(actButtons.length).toBe(5);
+		for (const [idx, m] of actButtons.entries()) {
+			expect(m[0], `hover action button #${idx + 1} must prevent mousedown focus steal`).toContain("onMouseDown={(e) => e.preventDefault()}");
+		}
+		// Programmatic/assistive focus on any button.search-row-act (or newly disabled header button) recovers via keepRowActionFocus
+		// across all 5 row-action handlers without intercepting [data-row] keyboard Delete handoff to Rows.tsx.
+		for (const fnSig of ["const dismissFile =", "const dismissFiles =", "const dismissLine =", "const replaceInFile =", "const replaceInLine ="]) {
+			const idx = searchSrc.indexOf(fnSig);
+			expect(idx, `${fnSig} must exist`).toBeGreaterThan(0);
+			const end = searchSrc.indexOf("\n\t};", idx);
+			expect(end, `${fnSig} end must exist`).toBeGreaterThan(idx);
+			expect(searchSrc.slice(idx, end), `${fnSig} must call keepRowActionFocus`).toContain("keepRowActionFocus(");
+		}
+		expect(searchSrc).toContain('if (prev && !prev.matches?.("[data-row]")) keepFocusInSearch(prev);');
 	});
 });

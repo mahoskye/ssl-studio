@@ -2,7 +2,7 @@
 
 - **Status:** `Active`
 - **Area:** `src/bun/history.ts`, `src/bun/backend.ts` (`history*`, `snapshot`, write/rename/discard/replace/import hooks), `src/shared/protocol.ts` (`Snapshot`, `SnapshotSource`, `HistoryStats`, `BackendApi`), `src/view/panels/{History,historyTimeline}.*`, `src/view/projectDocs.ts` (`syncImportedBuffer`), `src/view/settings/StorageLimitsSection.tsx`, `src/view/style.css` (`.history-*`)
-- **Last Verified:** `2026-12-03`
+- **Last Verified:** `2026-12-06`
 - **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0021](../adr/0021-what-the-shell-does-to-files-it-does-without-loss.md), [ADR 0022](../adr/0022-source-control-is-the-users-own-git-and-stays-on-this-machine.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0042](../adr/0042-closing-keeps-unsaved-work-and-asks-nothing.md), [ADR 0050](../adr/0050-a-filter-is-out-of-sight-until-it-is-asked-for.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Storage Skill](../../.agents/skills/ssl-studio-storage/SKILL.md), [Testing Skill](../../.agents/skills/ssl-studio-testing-and-git/SKILL.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Explorer & Workspace Files](explorer-and-workspace-files.md), [Source Control & Review](source-control-and-review.md), [Search & Replace](search-and-replace.md), [Settings, Themes & Customizations](settings-themes-and-customizations.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
 
 ---
@@ -146,22 +146,33 @@ and confirmed product decisions (`Q1`–`Q5`).
   the base row clears `baseRev()`. History tracks its exact opened `Review`
   identity, awaits `openReview`/`openComparison` before updating
   `scrubKey`/`scrubMode`/`baseRev`, never force-closes another panel's review,
-  and closes its own replaceable review on file switch (`B1`). Loaded revision
-  texts cache up to `61` entries (`revCache`, FIFO eviction); slider input
-  debounces `45ms` while Prev/Next buttons scrub immediately.
-- For `REQ-15`, `REQ-16`, `REQ-17`, and `REQ-18` (`B2`), every destructive
-  action confirms via `choose()` with the safe Cancel default (ADR 0009). In
-  multi-root workspaces, `historyStats` aggregates across all open folders and
-  `historyClear()` without a path clears writable folders while skipping
-  read-only folders (including nested children beneath a read-only parent, ADR
-  0056). `History.tsx` enables `Clear Unpinned Workspace History…` whenever any
-  folder is writable (`canClearWorkspaceHistory`), whereas Settings'
-  `StorageLimitsSection.tsx` gates `Clear Unpinned…` on `!isPrimaryReadOnly()`
-  (cross-linked to `settings-themes-and-customizations.md` `REQ-13`).
-  `History.tsx` handles workspace-wide `historyChanged.fire("")` by clearing
-  `revCache`, `baseRev`, and active scrub state and reloading, and keys its
-  queries on workspace identity + open folder list so multi-root add/remove
-  refreshes immediately (`B2`).
+  closes its own replaceable review on file switch (`B1`) or full workspace
+  reset (`C2-D4`), and allows window `Escape` from Timeline rows to dismiss
+  both comparison diffs and replaceable read-only Restore reviews without
+  dropping focus or interfering with Agent/Tidy reviews (`C2-D5`). Loaded
+  revision texts cache up to `61` entries (`revCache`, FIFO eviction); slider
+  input debounces `45ms` while Prev/Next buttons scrub immediately.
+- For `REQ-15`, `REQ-16`, `REQ-17`, and `REQ-18` (`B2`, `C2-D3`, `C2-D4`,
+  `C2-D7`, `C2-D9`), every destructive action confirms via `choose()` with the
+  safe Cancel default (ADR 0009) and re-validates workspace identity, read-only
+  state, and mount lifetime after prompts/RPCs so mid-prompt workspace switches
+  or unmounts never mutate another workspace or clobber another tab's scrubber
+  state. In multi-root workspaces, `historyStats` aggregates across all open
+  folders and `historyClear()` without a path clears writable folders while
+  skipping read-only folders (including nested children beneath a read-only
+  parent, ADR 0056). Both `History.tsx` (`canClearWorkspaceHistory`) and
+  Settings' `StorageLimitsSection.tsx` (`!areAllWorkspaceFoldersReadOnly()`)
+  enable workspace-wide `Clear Unpinned…` whenever any open folder is writable,
+  skipping read-only folders and pinned checkpoints (cross-linked to
+  `settings-themes-and-customizations.md` `REQ-13`). `History.tsx` handles
+  workspace-wide `historyChanged.fire("")` by clearing `revCache`, `baseRev`,
+  and active scrub state and reloading, resets `filter` to `"all"` on
+  `onWorkspaceFullReset`, and keys its queries on workspace identity + open
+  folder list so multi-root add/remove refreshes immediately (`B2`, `C2-D4`).
+  Closed-file utility writers (`Agent`, `Docs`, `Health`, `MarkdownInspector`,
+  `PlanView`, `plan/run`, `commands`, `projectDocs`) broadcast
+  `historyChanged.fire(...)` after `backend.write` so Timeline and Settings
+  storage counters stay live (`C2-D9`).
 
 ---
 
@@ -288,6 +299,8 @@ and interactive controls live in the History panel UI.
 | `2026-12-03` | Ratchet QA D1–D4 | Pass 1 findings | Null-safe RPC args, collision blob GC/vacuum, atomic stats rollback, and slider DOM snap-back. |
 | `2026-12-03` | Ratchet QA D5–D7 | Pass 2 findings | Guarded migrateTo/snapshot against mid-await close data loss and fixed 45-59s 0m ago label. |
 | `2026-12-03` | Ratchet QA D8 | Pass 3 finding | Guarded ensureDb and legacy ops against synchronous onQuarantine -> close() re-entrancy. |
+| `2026-12-06` | Cycle 2 C2-D1..D9 | Pass 1 findings | Guarded historyFor/prompts/full-reset, fixed Solid 2 reads, Restore Esc, 10% AA scrub & stats sync. |
+| `2026-12-06` | Cycle 2 P2-D1..D4 | Pass 2 findings | Removed historyFor primary fallback, guarded import/unmount races & tuned base banner to 10% AA. |
 
 ---
 

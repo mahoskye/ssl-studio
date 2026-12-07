@@ -855,7 +855,7 @@ describe("R8B-6 — Explorer hardening, explorerMoves, and Rows focus", () => {
 		const expSrc = readSrc("../src/view/panels/Explorer.tsx");
 		expect(expSrc).toContain("await quickPick<DocFile>");
 		expect(expSrc).not.toContain("choose(`Open governing doc");
-		expect(expSrc).toContain("if (root !== lastWorkspaceRoot)");
+		expect(expSrc).toContain("if (key !== lastWorkspaceKey)");
 		expect(expSrc).toContain("setClip(null);");
 		expect(expSrc).toContain("if (await heldFromBefore(destPath))");
 		expect(expSrc).toContain("backend.sizes([path])");

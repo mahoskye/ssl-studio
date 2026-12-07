@@ -533,6 +533,14 @@ export class WorkspaceCollection {
 				timedOut = true;
 				break;
 			}
+			// Defer files inside nested child roots to their longest-prefix owning root so each nested root
+			// applies its own `.gitignore`, relative path, and `<folderName>/` include/exclude prefix (C2-D1, ADR 0056).
+			const skipDirKeys = new Set<string>();
+			for (const other of this._folders) {
+				if (other !== folder && isPathInsideRoot(folder.realRoot, other.realRoot, true)) {
+					skipDirKeys.add(fileKey(other.realRoot));
+				}
+			}
 			// Scan disk files per root with skipOpenScan: true so open dirty buffers never starve secondary roots' disk budget.
 			const res = await folder.files.searchScan(query, options, open, {
 				deadline,
@@ -540,6 +548,7 @@ export class WorkspaceCollection {
 				seenKeys,
 				folderName: folder.name,
 				skipOpenScan: true,
+				...(skipDirKeys.size ? { skipDirKeys } : {}),
 			});
 			allHits.push(...res.hits);
 			if (allMarks && res.marks) Object.assign(allMarks, res.marks);

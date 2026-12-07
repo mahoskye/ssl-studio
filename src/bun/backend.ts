@@ -2,7 +2,7 @@
 import { openInSystemApp, revealPathInFileManager, systemPrefersDark } from "./system";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { existsSync, lstatSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
 import type { BackendApi, BackendEvents, HistoryStats, Info, KeptText, LspState, SnapshotSource, Workspace, WorkspaceGitRepo } from "../shared/protocol";
 import { linkWritten } from "../shared/docLinks";
 import { htmlToMarkdown, openTags } from "../shared/htmlToMarkdown";
@@ -268,8 +268,14 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	};
 	const createAgentThreadsStore = (folderRoot: string, workspaceId: string) =>
 		new AgentThreadsStore(folderRoot, undefined, { workspaceId, onQuarantine: onAgentThreadsQuarantine });
+	const closedHistory = (folderPath: string): History => {
+		const h = createHistoryStore(folderPath);
+		h.close();
+		return h;
+	};
 	const historyFor = (ws: WorkspaceCollection, pathOrRoot: string): History => {
-		const owner = ws.findOwner(pathOrRoot) ?? ws.findFolderByRoot(pathOrRoot) ?? ws.primary;
+		const owner = ws.findOwner(pathOrRoot) ?? ws.findFolderByRoot(pathOrRoot);
+		if (!owner || disposed || workspace !== ws) return closedHistory(owner?.path ?? pathOrRoot);
 		const key = fileKey(owner.path);
 		let hist = histories.get(key);
 		if (!hist) {
@@ -330,6 +336,13 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		}
 		throw new Error(`outside the workspace: ${repoRoot}`);
 	};
+	const realPathBestEffort = (p: string): string => {
+		try {
+			return realpathSync.native(p);
+		} catch {
+			return resolve(p);
+		}
+	};
 	const findReadOnlyBlockerForRepo = async (
 		ws: WorkspaceCollection,
 		targetGit: Git,
@@ -338,17 +351,27 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		const enclosing = ws.readOnlyOwner(targetFolder.path);
 		if (enclosing) return enclosing;
 		const top = await targetGit.repository();
+		const realTop = top ? realPathBestEffort(top) : null;
 		if (top) {
 			const topBlocker = ws.readOnlyOwner(top);
 			if (topBlocker) return topBlocker;
 		}
+		const topKey = top ? fileKey(top) : null;
+		const sharedRoots: string[] = [targetFolder.realRoot];
+		if (realTop) sharedRoots.push(realTop);
+		if (topKey) {
+			for (const sibling of ws.folders) {
+				if (sibling === targetFolder) continue;
+				const siblingTop = await gitForFolder(sibling).repository();
+				if (siblingTop && fileKey(siblingTop) === topKey) {
+					if (sibling.readOnly) return sibling;
+					sharedRoots.push(sibling.realRoot);
+				}
+			}
+		}
 		for (const other of ws.folders) {
 			if (!other.readOnly) continue;
-			if (isPathInsideRoot(targetFolder.realRoot, other.realRoot, false)) return other;
-			if (top) {
-				const otherTop = await gitForFolder(other).repository();
-				if (otherTop && fileKey(otherTop) === fileKey(top)) return other;
-			}
+			if (sharedRoots.some((r) => isPathInsideRoot(r, other.realRoot, false))) return other;
 		}
 		return null;
 	};
@@ -388,11 +411,13 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	 * kept in between.
 	 */
 	const keepWritten = async (hist: History, full: string, text: string, source: SnapshotSource = "save") => {
+		if (disposed) return;
 		try {
 			// A snapshot that was written shows the folder takes them again. One that was passed over (the same text as
 			// the last, a text too large to keep) wrote nothing, and shows nothing.
 			if (await hist.record(full, text, undefined, source)) historyFailed = null;
 		} catch (e: any) {
+			if (disposed) return;
 			const why = String(e?.code ?? e?.message ?? e);
 			if (why !== historyFailed) {
 				console.error(`Local history is not being kept (${full} was saved, its snapshot was not): ${e?.message ?? e}`);
@@ -809,7 +834,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const hist = historyFor(ws, full);
 			return ws.alone(full, async (writeNow) => {
 				const result = await writeNow(text, asText, encoding);
-				await keepWritten(hist, full, text);
+				if (!disposed && workspace === ws) await keepWritten(hist, full, text);
 				return result;
 			});
 		},
@@ -821,23 +846,29 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const fromOwner = ws.ownerOf(fromFull);
 			const toOwner = ws.ownerOf(toFull);
 			await ws.rename(fromFull, toFull);
-			if (fromOwner === toOwner) {
-				await historyFor(ws, fromFull)
-					.rename(fromFull, toFull)
-					.catch((e) => console.error(`Local history did not follow rename: ${e?.message ?? e}`));
-			} else {
-				const migrated = await historyFor(ws, fromFull)
-					.migrateTo(historyFor(ws, toFull), fromFull, toFull)
-					.catch((e) => {
-						console.error(`Local history did not migrate across roots: ${e?.message ?? e}`);
-						return 0;
-					});
-				if (migrated === 0) {
-					try {
-						const moved = await ws.read(toFull);
-						if (!moved.binary) await keepWritten(historyFor(ws, toFull), toFull, moved.text, "save");
-					} catch {
-						// Directory move or unreadable target; ignore history seed.
+			if (!disposed && workspace === ws) {
+				if (fromOwner === toOwner) {
+					if (ws.findFolderByRoot(fromOwner.path)) {
+						await historyFor(ws, fromOwner.path)
+							.rename(fromFull, toFull)
+							.catch((e) => console.error(`Local history did not follow rename: ${e?.message ?? e}`));
+					}
+				} else if (ws.findFolderByRoot(fromOwner.path) && ws.findFolderByRoot(toOwner.path)) {
+					const migrated = await historyFor(ws, fromOwner.path)
+						.migrateTo(historyFor(ws, toOwner.path), fromFull, toFull)
+						.catch((e) => {
+							console.error(`Local history did not migrate across roots: ${e?.message ?? e}`);
+							return 0;
+						});
+					if (migrated === 0 && !disposed && workspace === ws && ws.findFolderByRoot(toOwner.path)) {
+						try {
+							const moved = await ws.read(toFull);
+							if (!moved.binary && !disposed && workspace === ws && ws.findFolderByRoot(toOwner.path)) {
+								await keepWritten(historyFor(ws, toOwner.path), toFull, moved.text, "save");
+							}
+						} catch {
+							// Directory move or unreadable target; ignore history seed.
+						}
 					}
 				}
 			}
@@ -945,11 +976,17 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					});
 				}
 			}
-			// Mark any repo whose folder encloses a nested read-only root as read-only too.
+			// Mark any repo whose folder(s) or repository top-level enclose a nested read-only root as read-only too.
 			for (const repo of out) {
 				if (repo.readOnly) continue;
-				const owner = ws.findFolderByRoot(repo.root);
-				if (owner && ws.folders.some((f) => f.readOnly && isPathInsideRoot(owner.realRoot, f.realRoot, false))) {
+				const rootsToCheck: string[] = [];
+				const folderRoots = repo.folderRoots?.length ? repo.folderRoots : [repo.root];
+				for (const fr of folderRoots) {
+					const owner = ws.findFolderByRoot(fr);
+					if (owner) rootsToCheck.push(owner.realRoot);
+				}
+				if (repo.repoTop) rootsToCheck.push(realPathBestEffort(repo.repoTop));
+				if (ws.folders.some((f) => f.readOnly && rootsToCheck.some((r) => isPathInsideRoot(r, f.realRoot, false)))) {
 					repo.readOnly = true;
 				}
 			}
@@ -1151,20 +1188,23 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const ws = need();
 			const done: { path: string; count: number; error?: string; skippedProtected?: number; invalidJson?: boolean; changed?: boolean }[] = [];
 			for (const path of paths) {
+				if (disposed || workspace !== ws) break;
 				try {
 					const full = ws.assertWritable(path);
 					const hist = historyFor(ws, full);
 					const outcome = await ws.alone(full, async (write) => {
+						if (disposed || workspace !== ws) return null;
 						const change = await ws.replaced(full, query, replacement, options);
-						if (!change) return null;
+						if (disposed || workspace !== ws || !change) return null;
 						if (change.changed) return { count: 0, changed: true };
 						if (change.invalidJson || !change.count) {
 							return { count: 0, skippedProtected: change.skippedProtected, invalidJson: change.invalidJson };
 						}
 						// The file as it was goes into local history first, so that there is a way back.
 						await hist.keep(full, change.before, undefined, "replace");
+						if (disposed || workspace !== ws) return null;
 						await write(change.after, false);
-						await keepWritten(hist, full, change.after, "save");
+						if (!disposed && workspace === ws) await keepWritten(hist, full, change.after, "save");
 						return { count: change.count, skippedProtected: change.skippedProtected, invalidJson: false };
 					});
 					if (outcome && "changed" in outcome) done.push({ path: full, count: 0, changed: true });
@@ -1207,8 +1247,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				dbBytes: 0,
 			};
 			for (const folder of ws.folders) {
+				if (disposed || workspace !== ws) break;
+				if (!ws.findFolderByRoot(folder.path)) continue;
 				const hist = historyFor(ws, folder.path);
 				const st = await hist.stats(targetOwner === folder ? full : undefined);
+				if (disposed || workspace !== ws) break;
 				if (targetOwner === folder) {
 					totals.fileSnapshots = st.fileSnapshots;
 					totals.fileRawBytes = st.fileRawBytes;
@@ -1258,6 +1301,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			}
 			let removed = 0;
 			for (const folder of ws.folders) {
+				if (disposed || workspace !== ws) break;
+				if (!ws.findFolderByRoot(folder.path)) continue;
 				if (ws.isReadOnly(folder.path)) continue;
 				removed += await historyFor(ws, folder.path).clearWorkspace(preservePinned);
 			}
@@ -1438,7 +1483,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		importDocFile: async (request) => {
 			const ws = need();
 			const rawSrc = request.sourcePath?.trim() || (await host.pick("file", "docx,html,htm,md,markdown"));
-			if (!rawSrc) return null;
+			if (!rawSrc || disposed || workspace !== ws) return null;
 			const src = restricted() ? ws.inside(rawSrc) : rawSrc;
 			const ext = extname(src).toLowerCase();
 			if (!ALLOWED_IMPORT_EXTS.has(ext)) {
@@ -1481,6 +1526,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			// the name, one behind a password, half a download) used to import as an empty document, and with
 			// Overwrite it took the place of the Markdown that was there, after a history snapshot nobody asked for.
 			const docx = kind === "docx" ? (parseDocxToMarkdown(new Uint8Array(await Bun.file(src).arrayBuffer()), basename(src)) as ReturnType<typeof parseDocxToMarkdown> & { warnings?: string[] }) : null;
+			if (disposed || workspace !== ws) return null;
 
 			let destPath = baseDestPath;
 			if (pathTaken(baseDestPath)) {
@@ -1492,12 +1538,14 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				} else if (mode === "overwrite") {
 					try {
 						const before = await ws.read(baseDestPath);
+						if (disposed || workspace !== ws) return null;
 						if (!before.binary) await hist.keep(baseDestPath, before.text, undefined, "import");
 					} catch {
 						// Ignore if unreadable before snapshot.
 					}
 				}
 			}
+			if (disposed || workspace !== ws) return null;
 
 			const savedImages: string[] = [];
 			const reservedImgs = new Set<string>();
@@ -1506,21 +1554,25 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				let md = parsed.markdown;
 				if (parsed.images.length) {
 					for (const img of parsed.images) {
+						if (disposed || workspace !== ws) return null;
 						const safeImg = `${rawStem}-${img.name.replace(/[^A-Za-z0-9._-]+/g, "-")}`;
 						const imgExt = extname(safeImg);
 						const imgStem = imgExt ? safeImg.slice(0, -imgExt.length) : safeImg;
 						const imgPath = reserveUniquePath(attachDir, imgStem, imgExt, reservedImgs);
 						const finalName = basename(imgPath);
 						await ws.writeBytes(imgPath, img.bytes);
+						if (disposed || workspace !== ws) return null;
 						savedImages.push(imgPath);
 						md = md.split(`{{DOCX_IMG:${img.name}}}`).join(`![[${finalName}]]`);
 					}
 				}
+				if (disposed || workspace !== ws) return null;
 				await ws.write(destPath, md.endsWith("\n") ? md : `${md}\n`);
 				return { path: destPath, images: savedImages, kind: "docx", ...(parsed.warnings?.length ? { warnings: parsed.warnings } : {}) };
 			}
 
 			const rawBytes = new Uint8Array(await Bun.file(src).arrayBuffer());
+			if (disposed || workspace !== ws) return null;
 			const rawText = decode(rawBytes).text;
 			if (kind === "html") {
 				const DATA_SRC_RE =
@@ -1540,6 +1592,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				// no ">" left was read to the end of the page: 100 KB of them took seven seconds, 400 KB over a minute,
 				// and a save asked for in that time waited (the backend has one thread).
 				for (const m of openTags(rawText, "img")) {
+					if (disposed || workspace !== ws) return null;
 					const idx = m.index;
 					const tag = m.tag;
 					rewritten += rawText.slice(lastIdx, idx);
@@ -1551,6 +1604,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 						const imgPath = reserveUniquePath(attachDir, `${rawStem}-image-${++imgIdx}`, imgExt, reservedImgs);
 						const imgBytes = decodeBase64Capped(b64, IMPORT_MAX_BYTES, basename(imgPath));
 						await ws.writeBytes(imgPath, imgBytes);
+						if (disposed || workspace !== ws) return null;
 						savedImages.push(imgPath);
 						const relImg = linkWritten(relative(dirname(destPath), imgPath).split(sep).join("/"));
 						const updatedTag = `${tag.slice(0, srcMatch.index)}${srcMatch[1]}"${relImg}"${tag.slice(srcMatch.index + srcMatch[0].length)}`;
@@ -1562,9 +1616,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				}
 				rewritten += rawText.slice(lastIdx);
 				const md = htmlToMarkdown(rewritten);
+				if (disposed || workspace !== ws) return null;
 				await ws.write(destPath, md.endsWith("\n") ? md : `${md}\n`);
 				return { path: destPath, images: savedImages, kind: "html" };
 			}
+			if (disposed || workspace !== ws) return null;
 			await ws.write(destPath, rawText.endsWith("\n") ? rawText : `${rawText}\n`);
 			return { path: destPath, images: [], kind: "md" };
 		},
@@ -1604,28 +1660,34 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				} else if (mode === "overwrite") {
 					try {
 						const before = await ws.read(baseDestPath);
+						if (disposed || workspace !== ws) throw new Error("workspace closed");
 						if (!before.binary) await hist.keep(baseDestPath, before.text, undefined, "import");
-					} catch {
+					} catch (e: any) {
+						if (disposed || workspace !== ws) throw e;
 						// Ignore if unreadable before snapshot.
 					}
 				}
 			}
+			if (disposed || workspace !== ws) throw new Error("workspace closed");
 
 			let md = parsed.markdown;
 			const savedImages: string[] = [];
 			const reservedImgs = new Set<string>();
 			if (parsed.images.length) {
 				for (const img of parsed.images) {
+					if (disposed || workspace !== ws) throw new Error("workspace closed");
 					const safeImg = `${rawStem}-${img.name.replace(/[^A-Za-z0-9._-]+/g, "-")}`;
 					const imgExt = extname(safeImg);
 					const imgStem = imgExt ? safeImg.slice(0, -imgExt.length) : safeImg;
 					const imgPath = reserveUniquePath(attachDir, imgStem, imgExt, reservedImgs);
 					const finalName = basename(imgPath);
 					await ws.writeBytes(imgPath, img.bytes);
+					if (disposed || workspace !== ws) throw new Error("workspace closed");
 					savedImages.push(imgPath);
 					md = md.split(`{{DOCX_IMG:${img.name}}}`).join(`![[${finalName}]]`);
 				}
 			}
+			if (disposed || workspace !== ws) throw new Error("workspace closed");
 			await ws.write(destPath, md.endsWith("\n") ? md : `${md}\n`);
 			return { path: destPath, images: savedImages, ...(parsed.warnings?.length ? { warnings: parsed.warnings } : {}) };
 		},

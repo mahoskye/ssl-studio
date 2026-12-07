@@ -8,10 +8,10 @@ import { Menu, type MenuItem } from "../Menu";
 import { createContext, createEffect, createMemo, createSignal, For, onSettled, Show, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { branchLabel, changeLetter, changeWord, commitProblem, GIT_ACTIONS, rowMenuEntries, stagedOf, unstagedOf, type GitFile } from "../../shared/gitStatus";
-import { draftCommitMessage, formatTicketChangelog } from "../../shared/markdownDiff";
+import { formatTicketChangelog } from "../../shared/markdownDiff";
 import { detectBranchTicketMismatch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
-import { baseName, isInside, relativeTo, resolvePath } from "../../shared/paths";
+import { baseName, relativeTo } from "../../shared/paths";
 import type { DocFile, GitGraphCommit, TicketGitCommit, WorkspaceGitRepo } from "../../shared/protocol";
 import { codeMatchesRef, docsGoverningFile, ticketsForFile, ticketWork } from "../../shared/workContext";
 import { backend } from "../backend";
@@ -19,13 +19,14 @@ import { docAuditData } from "../docAudit";
 import { languageFor } from "../editor/languages";
 import { openComparison } from "../editor/Review";
 import { FileMark } from "../FileMark";
-import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, isOwnRepository, refreshGit, repoForPath, showChange, stage, unstage } from "../git";
+import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, refreshGit, repoForPath, showChange, stage, unstage } from "../git";
 import { recall, remember } from "../graph/canvas";
 import { docs } from "../project";
 import { appendNoteToTicket, staleCatalogSummary, ticketAtHand, updateCatalogs, updateManifest } from "../projectDocs";
-import { activePath, canonical, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, openFile, state, workspaceKey } from "../state";
+import { activePath, canonical, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, state, workspaceFolders, workspaceKey } from "../state";
 import {
 	buildGitFileTree,
+	buildRepoCommitDraft,
 	canOfferGitInit,
 	collectGitTreeFolderKeys,
 	commitSubjectMetrics,
@@ -37,6 +38,7 @@ import {
 	parseStoredViewMode,
 	pruneRepoDrafts,
 	relPathInRepo,
+	resolveCommitFileTarget,
 	resolveTicketCommitKey,
 	type GitTreeNode,
 } from "./gitTree";
@@ -112,6 +114,37 @@ function formatCommitDate(ms: number): string {
 const [selectedRepoRoots, setSelectedRepoRoots] = createSignal<Set<string>>(new Set());
 /** Focused repository root driving Graph, Ticket commits, and header overflow actions in multi-root workspaces. */
 const [focusedRepoRoot, setFocusedRepoRoot] = createSignal<string | null>(null);
+
+/** Clears module-scoped Source Control UI state on full workspace switch/close even when GitPanel is unmounted (Cycle 2 D5). */
+function resetGitPanelWorkspaceState() {
+	messageRoot = undefined;
+	commitDiffReq += 1;
+	setRepoMessages({});
+	setSelectedRepoRoots(new Set<string>());
+	setFocusedRepoRoot(null);
+	setBusy(false);
+	setBusyRepos(new Set<string>());
+	setInitializing(false);
+	setInitializingRepos(new Set<string>());
+}
+onWorkspaceFullReset(resetGitPanelWorkspaceState);
+
+/** Test seam exposing module-scoped Source Control state for unmounted workspace-reset verification. */
+export function gitPanelStateForTest() {
+	return {
+		drafts: repoMessages,
+		selectedRepos: selectedRepoRoots,
+		focusedRepo: focusedRepoRoot,
+		seedForTest: (drafts: Record<string, string>, selected: string[], focused: string | null) => {
+			setRepoMessages({ ...drafts });
+			setSelectedRepoRoots(new Set(selected.map((r) => canonical(r))));
+			setFocusedRepoRoot(focused);
+		},
+	};
+}
+
+const isRepoReadOnly = (repo: WorkspaceGitRepo | null | undefined): boolean =>
+	Boolean(repo && (repo.readOnly || isPathReadOnly(repo.root) || repo.folderRoots?.some((fr) => isPathReadOnly(fr))));
 /** Filters blocked action values from a Git context menu and collapses redundant separators. */
 function filterGitMenuByValues(entries: RowMenuEntry[], blocked: Set<string>): RowMenuEntry[] {
 	const out: RowMenuEntry[] = [];
@@ -176,8 +209,11 @@ export function GitPanel() {
 		const repo = currentRepo();
 		return repo ? repo.status : gitStatus();
 	};
-	const repoReadOnly = () => Boolean(currentRepo()?.readOnly || (currentRepoRoot() && isPathReadOnly(currentRepoRoot())));
-	const currentBranchText = () => (currentStatus() ? branchLabel(currentStatus()!) : branchText());
+	const repoReadOnly = () => Boolean(isRepoReadOnly(currentRepo()) || (currentRepoRoot() && isPathReadOnly(currentRepoRoot())));
+	const currentBranchText = () => {
+		const cur = currentStatus();
+		return cur ? branchLabel(cur) : branchText();
+	};
 	const toggleRepoSelection = (root: string, additive: boolean) => {
 		const key = canonical(root);
 		setFocusedRepoRoot(root);
@@ -198,9 +234,10 @@ export function GitPanel() {
 	const clearRepoFilter = () => setSelectedRepoRoots(new Set<string>());
 	createEffect(
 		() => {
-			const root = workspaceKey(state.workspace) || undefined;
+			const wsKey = workspaceKey(state.workspace) || undefined;
 			const activeRoots = (state.workspace?.folders ?? []).map((f) => canonical(f.path));
 			if (!activeRoots.length && state.workspace?.root) activeRoots.push(canonical(state.workspace.root));
+			const root = wsKey ? `${wsKey}\x1f${activeRoots.join("\0")}` : undefined;
 			return [root, activeRoots] as const;
 		},
 		([root, activeRoots]) => {
@@ -216,8 +253,14 @@ export function GitPanel() {
 			}
 		},
 	);
-	const staged = () => (currentStatus() ? stagedOf(currentStatus()!) : []);
-	const changes = () => (currentStatus() ? unstagedOf(currentStatus()!) : []);
+	const staged = () => {
+		const cur = currentStatus();
+		return cur ? stagedOf(cur) : [];
+	};
+	const changes = () => {
+		const cur = currentStatus();
+		return cur ? unstagedOf(cur) : [];
+	};
 	const conflicts = createMemo(() => changes().filter((f) => f.unstaged === "conflict"));
 	const ordinaryChanges = createMemo(() => changes().filter((f) => f.unstaged !== "conflict"));
 	const isDiscardableFile = (f: GitFile) =>
@@ -225,7 +268,7 @@ export function GitPanel() {
 	const discardableChanges = createMemo(() => ordinaryChanges().filter(isDiscardableFile));
 	const primaryRepo = createMemo(() => repoList().find((r) => isPrimaryRepo(r)) ?? null);
 	const primaryStatus = () => primaryRepo()?.status ?? gitStatus();
-	const primaryReadOnly = () => Boolean(primaryRepo()?.readOnly || isPrimaryReadOnly());
+	const primaryReadOnly = () => Boolean(isRepoReadOnly(primaryRepo()) || isPrimaryReadOnly());
 	/** Files staged above the workspace's folder: not listed, and in the commit all the same. */
 	const above = () => currentStatus()?.stagedOutside ?? 0;
 	const stagedTotal = () => staged().length + above();
@@ -678,7 +721,7 @@ export function GitPanel() {
 		const inWorkspace = Boolean(state.workspace && isInsideWorkspace(file.path));
 		const entries = !isStaged && isOwnRepository(file) ? ownRepositoryMenu(inWorkspace) : rowMenuEntries(file, isStaged, inWorkspace);
 		const fileRepo = repoForPath(file.path);
-		const isRo = Boolean(fileRepo?.readOnly || isPathReadOnly(file.path) || (!multiRepo() && repoReadOnly()));
+		const isRo = Boolean(isRepoReadOnly(fileRepo) || isPathReadOnly(file.path) || (!multiRepo() && repoReadOnly()));
 		const hostFiltered = canTrashInHost() ? entries : filterBrowserTrashMenu(entries);
 		const finalEntries = isRo ? filterReadOnlyGitMenu(hostFiltered) : hostFiltered;
 		const action = await chooseFromMenu(`Actions for ${baseName(file.path)}`, finalEntries, at);
@@ -688,7 +731,7 @@ export function GitPanel() {
 	const make = async () => {
 		if (problem()) return notify(`${problem()}.`);
 		const submitted = message();
-		const root = state.workspace?.root;
+		const wsId = gitWorkspaceIdentity();
 		const repoRoot = currentRepoRoot() || undefined;
 		setBusy(true);
 		let made = false;
@@ -697,7 +740,7 @@ export function GitPanel() {
 		} finally {
 			setBusy(false);
 		}
-		if (made && state.workspace?.root === root && message() === submitted) setMessage("");
+		if (made && gitWorkspaceIdentity() === wsId && message() === submitted) setMessage("");
 	};
 	const stageAll = async () => {
 		const all = changes();
@@ -730,9 +773,10 @@ export function GitPanel() {
 		const ticketDoc = primaryKey
 			? docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === primaryKey.toLowerCase())
 			: undefined;
-		const drafted = draftCommitMessage({
+		const drafted = buildRepoCommitDraft({
 			staged: st,
-			root: state.workspace?.root,
+			repo: currentRepo(),
+			fallbackRoot: state.workspace?.root,
 			ticketKey: primaryKey || undefined,
 			ticketTitle: ticketDoc?.title,
 		});
@@ -759,7 +803,7 @@ export function GitPanel() {
 		}
 	};
 	const makeForRepo = async (repo: WorkspaceGitRepo) => {
-		const ro = Boolean(repo.readOnly || isPathReadOnly(repo.root));
+		const ro = isRepoReadOnly(repo);
 		const rk = canonical(repo.root);
 		const submitted = messageForRepo(repo.root);
 		const prob = ro
@@ -768,7 +812,7 @@ export function GitPanel() {
 				? "The commit is being made"
 				: commitProblem(repo.status, submitted);
 		if (prob) return notify(`${prob}.`);
-		const wsRoot = state.workspace?.root;
+		const wsId = gitWorkspaceIdentity();
 		setBusyRepos((prev) => new Set(prev).add(rk));
 		let made = false;
 		try {
@@ -780,7 +824,7 @@ export function GitPanel() {
 				return next;
 			});
 		}
-		if (made && state.workspace?.root === wsRoot && messageForRepo(repo.root) === submitted) {
+		if (made && gitWorkspaceIdentity() === wsId && messageForRepo(repo.root) === submitted) {
 			setMessageForRepo(repo.root, "");
 		}
 	};
@@ -793,9 +837,9 @@ export function GitPanel() {
 		const ticketDoc = primaryKey
 			? docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === primaryKey.toLowerCase())
 			: undefined;
-		const drafted = draftCommitMessage({
+		const drafted = buildRepoCommitDraft({
 			staged: st,
-			root: repo.root,
+			repo,
 			ticketKey: primaryKey || undefined,
 			ticketTitle: ticketDoc?.title,
 		});
@@ -826,22 +870,24 @@ export function GitPanel() {
 		else if (action === DISCARD) await discardMany(folder.files, folder.relDir);
 	};
 	type CommitFileEntry = TicketGitCommit["files"][number];
+	const resolveCommitFile = (f: CommitFileEntry) =>
+		resolveCommitFileTarget(
+			f,
+			currentRepo(),
+			state.workspace?.root,
+			workspaceFolders().map((folder) => folder.path),
+		);
 	const openCommitFileDiff = async (commitItem: TicketGitCommit, f: CommitFileEntry) => {
+		const resolved = resolveCommitFile(f);
+		if (!resolved) return;
 		const root = currentRepoRoot() || state.workspace?.root;
-		if (!root) return;
+		const wsId = gitWorkspaceIdentity();
 		const req = ++commitDiffReq;
-		const stale = () => req !== commitDiffReq || (currentRepoRoot() || state.workspace?.root) !== root;
-		const outside = f.inWorkspace === false;
-		const repoPath = f.repoPath || (outside ? f.path : undefined);
-		let targetPath: string;
-		if (outside) {
-			targetPath = root;
-		} else {
-			const full = resolvePath(root, f.path);
-			if (!isInside(root, full)) return;
-			targetPath = full;
-		}
-		const displayPath = outside ? (repoPath ?? f.path) : targetPath;
+		const stale = () => req !== commitDiffReq || (currentRepoRoot() || state.workspace?.root) !== root || gitWorkspaceIdentity() !== wsId;
+		const outside = f.inWorkspace === false && !resolved.inWorkspace;
+		const repoPath = resolved.repoPath;
+		const targetPath = outside ? (root || resolved.gitTarget) : resolved.gitTarget;
+		const displayPath = resolved.displayPath;
 		try {
 			const { before, after } = await backend.gitCommitFile(targetPath, commitItem.sha, repoPath);
 			if (stale()) return;
@@ -865,19 +911,19 @@ export function GitPanel() {
 		}
 	};
 	const openCommitCurrentFile = (f: CommitFileEntry) => {
-		const root = currentRepoRoot() || state.workspace?.root;
-		if (!root) return;
-		if (f.inWorkspace === false) {
+		const resolved = resolveCommitFile(f);
+		if (!resolved) return;
+		if (!resolved.fullPath) {
 			notify(`${f.path} is outside the open workspace folder.`);
 			return;
 		}
-		const full = resolvePath(root, f.path);
-		if (isInside(root, full)) void openFile(full, { keep: true });
+		void openFile(resolved.fullPath, { keep: true });
 	};
 	const commitFileMenu = async (commitItem: TicketGitCommit, f: CommitFileEntry, at: Point) => {
 		const VIEW_DIFF = "View commit diff";
 		const OPEN_CUR = "Open current file";
-		const entries = f.inWorkspace === false ? [VIEW_DIFF] : [VIEW_DIFF, OPEN_CUR];
+		const resolved = resolveCommitFile(f);
+		const entries = resolved?.inWorkspace ? [VIEW_DIFF, OPEN_CUR] : [VIEW_DIFF];
 		const action = await chooseFromMenu(baseName(f.path), entries, at);
 		if (action === VIEW_DIFF) await openCommitFileDiff(commitItem, f);
 		else if (action === OPEN_CUR) openCommitCurrentFile(f);
@@ -1401,11 +1447,21 @@ export function GitPanel() {
 		const repoKey = () => canonical(props.repo.root);
 		const foldKey = () => `repo:${repoKey()}`;
 		const open = () => !isCollapsed(foldKey());
-		const isRo = () => Boolean(props.repo.readOnly || isPathReadOnly(props.repo.root));
+		const isRo = () => isRepoReadOnly(props.repo);
 		const isPrim = () => isPrimaryRepo(props.repo);
 		const st = () => props.repo.status;
-		const rStaged = () => (st() ? stagedOf(st()!) : []);
-		const rChanges = () => (st() ? unstagedOf(st()!) : []);
+		const rBranchText = () => {
+			const cur = st();
+			return cur ? branchLabel(cur) : "";
+		};
+		const rStaged = () => {
+			const cur = st();
+			return cur ? stagedOf(cur) : [];
+		};
+		const rChanges = () => {
+			const cur = st();
+			return cur ? unstagedOf(cur) : [];
+		};
 		const rConflicts = createMemo(() => rChanges().filter((f) => f.unstaged === "conflict"));
 		const rOrdinary = createMemo(() => rChanges().filter((f) => f.unstaged !== "conflict"));
 		const rDiscardable = createMemo(() => rOrdinary().filter(isDiscardableFile));
@@ -1505,13 +1561,13 @@ export function GitPanel() {
 								disabled={isRo()}
 								title={
 									isRo()
-										? `Branch ${branchLabel(st()!)} (read-only folder — branch switching disabled)`
-										: `Branch ${branchLabel(st()!)}. Click to switch local branch in ${props.repo.name}.`
+										? `Branch ${rBranchText()} (read-only folder — branch switching disabled)`
+										: `Branch ${rBranchText()}. Click to switch local branch in ${props.repo.name}.`
 								}
 								onClick={() => !isRo() && void runGitSwitchBranch(props.repo.root)}
 							>
 								<Icon name="git-branch" />
-								<span>{branchLabel(st()!)}</span>
+								<span>{rBranchText()}</span>
 							</button>
 						</Show>
 						<Show when={totalCount() > 0}>
@@ -1583,7 +1639,7 @@ export function GitPanel() {
 											<div class="git-message-row">
 												<textarea
 													aria-label={`Commit message for ${props.repo.name}`}
-													placeholder={`Message (Ctrl+Enter to commit on "${st()!.branch || "HEAD"}")`}
+													placeholder={`Message (Ctrl+Enter to commit on "${st()?.branch || "HEAD"}")`}
 													rows={2}
 													spellcheck="true"
 													value={msg()}
@@ -1626,10 +1682,10 @@ export function GitPanel() {
 										{rAbove()} more staged {rAbove() === 1 ? "file is" : "files are"} above this folder in the repository, and not listed here. A commit takes {rAbove() === 1 ? "it" : "them"} too.
 									</p>
 								</Show>
-								<Show when={!st()!.files.length}>
+								<Show when={!(st()?.files.length ?? 0)}>
 									<p class="hint git-clean-hint">No changes detected.</p>
 								</Show>
-								<Show when={st()!.files.length}>
+								<Show when={st()?.files.length ?? 0}>
 									<Rows label={`Changed files in ${props.repo.name}`} role={treeView() ? "tree" : "group"} class="tree git-changes-tree">
 										<Show when={rConflicts().length > 0}>
 											<SectionHeader foldKey={`${foldKey()}:merge`} title="Merge Changes" count={rConflicts().length} tone="merge" />
@@ -1789,11 +1845,11 @@ export function GitPanel() {
 													active: selected(),
 													focused: !filtered() && focused(),
 													dimmed: filtered() && !selected(),
-													readonly: Boolean(repo.readOnly),
+													readonly: isRepoReadOnly(repo),
 												},
 											]}
 											aria-pressed={filtered() ? (selected() ? "true" : "false") : focused() ? "true" : "false"}
-											title={`${repo.name} — ${repo.root}${repo.readOnly ? " (Read-only)" : ""}. Click to filter & focus; Ctrl/Cmd+Click to multi-select.`}
+											title={`${repo.name} — ${repo.root}${isRepoReadOnly(repo) ? " (Read-only)" : ""}. Click to filter & focus; Ctrl/Cmd+Click to multi-select.`}
 											onClick={(e) => toggleRepoSelection(repo.root, e.ctrlKey || e.metaKey || e.shiftKey)}
 										>
 											<Icon name="repo" />
@@ -1801,7 +1857,7 @@ export function GitPanel() {
 											<Show when={isPrimaryRepo(repo)}>
 												<span class="ws-badge ws-badge-primary">Primary</span>
 											</Show>
-											<Show when={repo.readOnly}>
+											<Show when={isRepoReadOnly(repo)}>
 												<span class="ws-badge ws-badge-ro" title="Read-only repository">
 													<Icon name="lock" />
 												</span>

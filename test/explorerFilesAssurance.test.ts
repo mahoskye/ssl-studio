@@ -43,7 +43,7 @@ import { encodingName, eolName, imageType, lineEnds, looksBinary as sharedLooksB
 import { baseName, dirName, isAllowedContextPath, isInside, joinPath, plainFileError, relativePath, relativeTo, resolvePath, UNLISTED } from "../src/shared/paths";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "ssl-studio-exp-assure-"));
-afterAll(() => rmSync(rootTmp, { recursive: true, force: true }));
+afterAll(() => rmSync(rootTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
 const fresh = (name: string) => {
 	const dir = join(rootTmp, name);
@@ -772,6 +772,155 @@ describe("[REQ-19][REQ-20][CTR-08][CTR-09][CTR-10][CTR-12] — system open/revea
 			await expect(backend.api.openExternal(join(outside, "Secret.ssl"))).rejects.toThrow(/outside/);
 			await expect(backend.api.revealInFileManager(join(outside, "Secret.ssl"))).rejects.toThrow(/outside/);
 		} finally {
+			backend.dispose();
+		}
+	});
+});
+
+describe("C2-D6 & C2-D7 [ERR-05][REQ-05][REQ-06][CTR-05][STATE-10] — IDE Read-Only (root & nested), breakpoint remap/removal, cross-root history & rename/dispose race", () => {
+	test("[ERR-05] root Read-Only and nested Read-Only folders block all mutations while allowing read and copy-out", async () => {
+		const rootWritable = fresh("c2-ro-primary");
+		const nestedRo = join(rootWritable, "sub", "nested-ro");
+		const rootRo = fresh("c2-ro-ref");
+		mkdirSync(nestedRo, { recursive: true });
+		writeFileSync(join(rootWritable, "Editable.ssl"), ":RETURN 1;\n");
+		writeFileSync(join(nestedRo, "Frozen.ssl"), ":RETURN 2;\n");
+		writeFileSync(join(rootRo, "Reference.ssl"), ":RETURN 3;\n");
+
+		const host = makeHost();
+		const backend = createBackend(host, rootWritable);
+		await backend.ready;
+		try {
+			await backend.api.addWorkspaceFolder(rootRo, { readOnly: true, name: "Ref Library" });
+			await backend.api.addWorkspaceFolder(nestedRo, { readOnly: true, name: "Nested Frozen" });
+
+			// Root RO blocks write/create/rename/copy-into/trash
+			await expect(backend.api.write(join(rootRo, "Reference.ssl"), ":RETURN 9;\n")).rejects.toThrow(/read-only/i);
+			await expect(backend.api.create(join(rootRo, "New.ssl"), "file")).rejects.toThrow(/read-only/i);
+			await expect(backend.api.rename(join(rootRo, "Reference.ssl"), join(rootWritable, "Stolen.ssl"))).rejects.toThrow(/read-only/i);
+			await expect(backend.api.copy(join(rootWritable, "Editable.ssl"), join(rootRo, "Injected.ssl"))).rejects.toThrow(/read-only/i);
+			await expect(backend.api.trash(join(rootRo, "Reference.ssl"))).rejects.toThrow(/read-only/i);
+
+			// Nested RO inside writable Primary blocks write/create/rename/copy-into/trash (fail-closed!)
+			await expect(backend.api.write(join(nestedRo, "Frozen.ssl"), ":RETURN 9;\n")).rejects.toThrow(/read-only/i);
+			await expect(backend.api.create(join(nestedRo, "Nope.ssl"), "file")).rejects.toThrow(/read-only/i);
+			await expect(backend.api.rename(join(nestedRo, "Frozen.ssl"), join(rootWritable, "Escaped.ssl"))).rejects.toThrow(/read-only/i);
+			await expect(backend.api.rename(join(rootWritable, "Editable.ssl"), join(nestedRo, "Injected.ssl"))).rejects.toThrow(/read-only/i);
+			await expect(backend.api.copy(join(rootWritable, "Editable.ssl"), join(nestedRo, "Copied.ssl"))).rejects.toThrow(/read-only/i);
+			await expect(backend.api.trash(join(nestedRo, "Frozen.ssl"))).rejects.toThrow(/read-only/i);
+
+			// Intermediate ancestor holding nested RO cannot be renamed or trashed (CTR-05)
+			await expect(backend.api.rename(join(rootWritable, "sub"), join(rootWritable, "sub-moved"))).rejects.toThrow(/root/i);
+			await expect(backend.api.trash(join(rootWritable, "sub"))).rejects.toThrow(/root/i);
+
+			// Symlink from writable folder into nested-RO is also blocked (fail-closed realpath)
+			if (trySymlink(join(nestedRo, "Frozen.ssl"), join(rootWritable, "SymToFrozen.ssl"))) {
+				await expect(backend.api.write(join(rootWritable, "SymToFrozen.ssl"), ":RETURN 99;\n")).rejects.toThrow(/read-only/i);
+			}
+
+			// Reading and copying OUT of root-RO & nested-RO into writable folder stay allowed
+			expect((await backend.api.read(join(nestedRo, "Frozen.ssl"))).text).toBe(":RETURN 2;\n");
+			await backend.api.copy(join(rootRo, "Reference.ssl"), join(rootWritable, "RefCopy.ssl"));
+			await backend.api.copy(join(nestedRo, "Frozen.ssl"), join(rootWritable, "FrozenCopy.ssl"));
+			expect(readFileSync(join(rootWritable, "RefCopy.ssl"), "utf8")).toBe(":RETURN 3;\n");
+			expect(readFileSync(join(rootWritable, "FrozenCopy.ssl"), "utf8")).toBe(":RETURN 2;\n");
+		} finally {
+			backend.dispose();
+		}
+	});
+
+	test("[REQ-05][REQ-06] backend rename remaps persisted debug breakpoints & migrates cross-root history; trash removes breakpoints", async () => {
+		const rootA = fresh("c2-bp-a");
+		const rootB = fresh("c2-bp-b");
+		const srcFile = join(rootA, "Orders.ssl");
+		const renamedFile = join(rootB, "MovedOrders.ssl");
+		const folderSrc = join(rootA, "pkg");
+		const folderFile = join(folderSrc, "Helper.ssl");
+		const folderDst = join(rootA, "pkg-renamed");
+		const folderFileRenamed = join(folderDst, "Helper.ssl");
+		mkdirSync(folderSrc, { recursive: true });
+		writeFileSync(srcFile, ":DECLARE x;\nx := 1;\n:RETURN x;\n");
+		writeFileSync(folderFile, ":RETURN 2;\n");
+
+		const host = makeHost();
+		const backend = createBackend(host, rootA);
+		await backend.ready;
+		try {
+			await backend.api.addWorkspaceFolder(rootB, { name: "Root B" });
+			// Seed local history in rootA via write()
+			await backend.api.write(srcFile, ":DECLARE x;\nx := 42;\n:RETURN x;\n");
+			// Persist breakpoints for both files (DebugPersistedState uses breakpoints: DebugBreakpoint[])
+			await backend.api.debugPersistedSave({
+				breakpoints: [
+					{ id: "bp-orders", path: srcFile, line: 2, enabled: true },
+					{ id: "bp-helper", path: folderFile, line: 1, enabled: true },
+				],
+				watches: [],
+				recentParams: {},
+				selectedFixtures: null,
+			});
+
+			// Cross-root file rename: remaps debug breakpoints AND migrates local history
+			await backend.api.rename(srcFile, renamedFile);
+			const afterFileRename = await backend.api.debugPersistedLoad();
+			expect(afterFileRename.breakpoints.some((b) => b.path === srcFile)).toBe(false);
+			expect(afterFileRename.breakpoints.filter((b) => b.path === renamedFile).map((b) => b.line)).toEqual([2]);
+			const migratedHist = await backend.api.history(renamedFile);
+			expect(migratedHist.length).toBeGreaterThanOrEqual(1);
+
+			// Folder rename: remaps breakpoints for files inside folder
+			await backend.api.rename(folderSrc, folderDst);
+			const afterDirRename = await backend.api.debugPersistedLoad();
+			expect(afterDirRename.breakpoints.some((b) => b.path === folderFile)).toBe(false);
+			expect(afterDirRename.breakpoints.filter((b) => b.path === folderFileRenamed).map((b) => b.line)).toEqual([1]);
+
+			// Trash removes persisted breakpoints cleanly
+			await backend.api.trash(renamedFile);
+			const afterTrash = await backend.api.debugPersistedLoad();
+			expect(afterTrash.breakpoints.some((b) => b.path === renamedFile)).toBe(false);
+		} finally {
+			backend.dispose();
+		}
+	});
+
+	test("C2-D6 [REQ-05] backend rename does not reopen SQLite history after concurrent dispose()", async () => {
+		const rootA = fresh("c2-d6-dispose-a");
+		const rootB = fresh("c2-d6-dispose-b");
+		const dirSrc = join(rootA, "alpha");
+		const dirDst = join(rootB, "beta");
+		mkdirSync(dirSrc, { recursive: true });
+		writeFileSync(join(dirSrc, "A.ssl"), ":RETURN 1;\n");
+
+		const host = makeHost();
+		const backend = createBackend(host, rootA);
+		await backend.ready;
+		const origMove = WorkspaceFiles.moveFolder;
+		const origErr = console.error;
+		const errs: string[] = [];
+		console.error = (...args: unknown[]) => errs.push(args.map(String).join(" "));
+		try {
+			await backend.api.addWorkspaceFolder(rootB, { name: "B" });
+			// Seed a file history DB in rootA so rootA has an existing DB; rootB has NO DB yet.
+			await backend.api.write(join(dirSrc, "A.ssl"), ":RETURN 2;\n");
+			const histDir = join(resolveDirs().data, "history");
+			const beforeDbs = new Set(existsSync(histDir) ? readdirSync(histDir).filter((f) => f.endsWith(".sqlite")) : []);
+			// Dispose backend synchronously right as the underlying cross-root folder rename executes.
+			// Before C2-D6 fix, rename() calls historyFor(ws, fromFull).migrateTo(historyFor(ws, toFull), ...)
+			// AFTER await ws.rename() without checking `!disposed`, opening a brand-new undisposed rootB SQLite DB!
+			WorkspaceFiles.moveFolder = (from: string, to: string) => {
+				origMove(from, to);
+				backend.dispose();
+			};
+			await backend.api.rename(dirSrc, dirDst);
+			expect(existsSync(dirDst)).toBe(true);
+			const openedAfterDispose = existsSync(histDir)
+				? readdirSync(histDir).filter((f) => f.endsWith(".sqlite") && !beforeDbs.has(f))
+				: [];
+			expect(errs).toEqual([]);
+			expect(openedAfterDispose).toEqual([]);
+		} finally {
+			console.error = origErr;
+			WorkspaceFiles.moveFolder = origMove;
 			backend.dispose();
 		}
 	});

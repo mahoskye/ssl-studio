@@ -346,11 +346,11 @@ export function StatusBar() {
 						err: agentInfo().tone === "error",
 					},
 				]}
-				disabled={!state.workspace && (!state.info || state.info.opencode.ok)}
-				title={state.workspace || (state.info && !state.info.opencode.ok) ? agentInfo().detail : "Agent: open a folder first"}
-				aria-label={state.workspace || (state.info && !state.info.opencode.ok) ? agentInfo().ariaLabel : "Agent: open a folder first."}
+				disabled={!state.workspace && (!state.info?.opencode || state.info.opencode.ok)}
+				title={state.workspace || (state.info?.opencode && !state.info.opencode.ok) ? agentInfo().detail : "Agent: open a folder first"}
+				aria-label={state.workspace || (state.info?.opencode && !state.info.opencode.ok) ? agentInfo().ariaLabel : "Agent: open a folder first."}
 				onClick={() => {
-					if (state.info && !state.info.opencode.ok) {
+					if (state.info?.opencode && !state.info.opencode.ok) {
 						notify(state.info.opencode.message ?? "opencode was not found. The Agent panel needs opencode 2.2.5 or 2.3.x on PATH.", "error");
 					}
 					if (!state.workspace) return;

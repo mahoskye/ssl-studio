@@ -19,7 +19,7 @@ import { docAuditData, refreshDocAudit } from "../docAudit";
 import { monaco } from "../editor/monaco";
 import { diagnostics } from "../lsp/session";
 import { size } from "../StatusBar";
-import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, openFile, relativeInWorkspace, save, setState, state } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, openFile, relativeInWorkspace, save, setState, state } from "../state";
 import { baseName, dirName, isInside, joinPath } from "../../shared/paths";
 import { symbols } from "./Objects";
 import { SeverityMark, SEVERITY } from "./Problems";
@@ -645,6 +645,7 @@ export function Health() {
 		} else {
 			await backend.historyKeep(path).catch(() => {});
 			await backend.write(path, next);
+			historyChanged.fire(key);
 		}
 	};
 

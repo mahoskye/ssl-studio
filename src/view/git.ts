@@ -10,7 +10,7 @@ import { backend, inApp } from "./backend";
 import { choose } from "./dialogs";
 import { openReview } from "./editor/Review";
 import { languageFor } from "./editor/languages";
-import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isPathReadOnly, log, notify, relativeInWorkspace, revert, setState, state, workspaceKey } from "./state";
+import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isPathReadOnly, log, notify, onWorkspaceFullReset, relativeInWorkspace, revert, setState, state, workspaceKey } from "./state";
 
 /** True when OS trash is available (desktop app host; browser host cannot move files to trash). */
 export const canTrashInHost = (): boolean => inApp || snapshot(state).info?.host === "app";
@@ -30,6 +30,33 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 let statusRoot: string | undefined;
 /** `state.treeVersion` value bumped by `discard()` right before its direct `refreshGit()` call, so the deferred effect does not trigger a duplicate status poll. */
 let suppressedTreeVersion = -1;
+/** Bumped on every full workspace reset so same-key resets re-poll git and abort in-flight async continuations. */
+const [resetNonce, setResetNonce] = createSignal(0);
+let resetEpoch = 0;
+
+/** Workspace identity including key, Primary root, folder paths, and full-reset epoch (stable across live readOnly toggles). */
+export function gitWorkspaceIdentity(): string {
+	const ws = snapshot(state).workspace;
+	if (!ws) return "";
+	const key = workspaceKey(ws) ?? "";
+	const roots = (ws.folders ?? []).map((f) => canonical(f.path)).join("\0");
+	return `${resetEpoch}\x1f${key}\x1f${canonical(ws.root)}\x1f${roots}`;
+}
+
+function resetGitWorkspaceState() {
+	resetEpoch += 1;
+	asking += 1;
+	showingChange += 1;
+	clearTimeout(timer);
+	timer = undefined;
+	statusRoot = undefined;
+	suppressedTreeVersion = -1;
+	setFailure("");
+	setStatus(undefined);
+	setRepos(undefined);
+	setResetNonce((n) => n + 1);
+}
+onWorkspaceFullReset(resetGitWorkspaceState);
 
 type GitChangeKind = NonNullable<GitFile["unstaged"] | GitFile["staged"]>;
 const reposKindCache = new WeakMap<WorkspaceGitRepo[], Map<string, GitChangeKind>>();
@@ -90,8 +117,10 @@ export async function refreshGit(): Promise<void> {
 	clearTimeout(timer);
 	const mine = ++asking;
 	const ws = snapshot(state).workspace;
-	const root = ws?.root;
-	if (!root) {
+	const wsRoot = ws?.root;
+	const root = ws ? workspaceKey(ws) || ws.root : undefined;
+	const startId = gitWorkspaceIdentity();
+	if (!wsRoot || !root) {
 		statusRoot = undefined;
 		setFailure("");
 		setStatus(undefined);
@@ -110,8 +139,8 @@ export async function refreshGit(): Promise<void> {
 		let repoErrors: string[] = [];
 		if (multiFolder) {
 			const rawRepos = await backend.gitRepos();
-			if (mine !== asking || snapshot(state).workspace?.root !== root) return;
-			const primaryCanon = canonical(root);
+			if (mine !== asking || gitWorkspaceIdentity() !== startId) return;
+			const primaryCanon = canonical(wsRoot);
 			const primaryEntry = rawRepos.find(
 				(r) => canonical(r.root) === primaryCanon || Boolean(r.folderRoots?.some((fr) => canonical(fr) === primaryCanon)),
 			);
@@ -121,9 +150,9 @@ export async function refreshGit(): Promise<void> {
 		} else {
 			const next = await backend.gitStatus();
 			primaryStatus = next;
-			if (mine !== asking || snapshot(state).workspace?.root !== root) return;
+			if (mine !== asking || gitWorkspaceIdentity() !== startId) return;
 			const primary = ws.folders?.find((f) => f.primary) ?? ws.folders?.[0];
-			nextRepos = [{ root, name: ws.name, folderRoots: [root], readOnly: Boolean(primary && isPathReadOnly(primary.path, ws)), status: next }];
+			nextRepos = [{ root: wsRoot, name: ws.name, folderRoots: [wsRoot], readOnly: Boolean(primary && isPathReadOnly(primary.path, ws)), status: next }];
 		}
 		const firstForRoot = statusRoot !== root;
 		statusRoot = root;
@@ -140,7 +169,7 @@ export async function refreshGit(): Promise<void> {
 			log(`Repository ready on ${branchLabel(primaryStatus)} (${primaryStatus.files.length} changed ${primaryStatus.files.length === 1 ? "file" : "files"}).`, "git", "info");
 		}
 	} catch (e: any) {
-		if (mine !== asking || snapshot(state).workspace?.root !== root) return;
+		if (mine !== asking || gitWorkspaceIdentity() !== startId) return;
 		if (statusRoot !== root) setStatus(undefined);
 		if (statusRoot !== root) setRepos(undefined);
 		const msg = String(e?.message ?? e);
@@ -158,7 +187,7 @@ export function refreshGitSoon() {
 
 /** Keeps the status in step with the workspace: when a folder opens, when files change, and when the window is come back to. Called once, from the window. */
 export function useGit() {
-	const root = createMemo(() => state.workspace?.root);
+	const root = createMemo(() => [workspaceKey(state.workspace) || undefined, resetNonce()] as const);
 	createEffect(root, () => {
 		statusRoot = undefined;
 		setStatus(undefined);
@@ -229,9 +258,14 @@ export const changedCount = () => {
 
 const failed = (what: string) => (e: any) => notify(`${what}: ${String(e?.message ?? e)}`, "error");
 
+const isFileOrRepoReadOnly = (path: string): boolean => {
+	const repo = repoForPath(path);
+	return Boolean(isPathReadOnly(path) || repo?.readOnly || repo?.folderRoots?.some((fr) => isPathReadOnly(fr)));
+};
+
 export async function stage(files: GitFile[]): Promise<void> {
 	if (!files.length) return;
-	if (files.some((f) => isPathReadOnly(f.path) || repoForPath(f.path)?.readOnly)) {
+	if (files.some((f) => isFileOrRepoReadOnly(f.path))) {
 		notify("Cannot stage files in a read-only workspace folder.", "error");
 		return;
 	}
@@ -263,7 +297,7 @@ export function unstagePaths(files: readonly GitFile[], root?: string | null): s
 }
 
 export async function unstage(files: GitFile[], repoRoot?: string): Promise<void> {
-	if (files.some((f) => isPathReadOnly(f.path) || repoForPath(f.path)?.readOnly)) {
+	if (files.some((f) => isFileOrRepoReadOnly(f.path))) {
 		notify("Cannot unstage files in a read-only workspace folder.", "error");
 		return;
 	}
@@ -280,7 +314,7 @@ export async function commit(message: string, repoRoot?: string): Promise<boolea
 	const targetRepo = targetCanon
 		? repos()?.find((r) => canonical(r.root) === targetCanon || Boolean(r.folderRoots?.some((fr) => canonical(fr) === targetCanon)))
 		: undefined;
-	if (targetRepo?.readOnly || (targetRoot && isPathReadOnly(targetRoot))) {
+	if (targetRepo?.readOnly || (targetRoot && isPathReadOnly(targetRoot)) || targetRepo?.folderRoots?.some((fr) => isPathReadOnly(fr))) {
 		notify("Cannot commit in a read-only workspace folder.", "error");
 		return false;
 	}
@@ -304,11 +338,13 @@ export async function commit(message: string, repoRoot?: string): Promise<boolea
 export async function discard(file: GitFile): Promise<void> {
 	// Not asked, and not done: the backend refuses it too (`Git.follows`).
 	if (isOwnRepository(file)) return notify(ownRepositoryNote(file, "It is not discarded or moved to the trash from here."));
-	if (isPathReadOnly(file.path) || repoForPath(file.path)?.readOnly) {
+	if (isFileOrRepoReadOnly(file.path)) {
 		notify("Cannot discard changes in a read-only workspace folder.", "error");
 		return;
 	}
 	const root = state.workspace?.root;
+	const startId = gitWorkspaceIdentity();
+	const isStale = () => !startId || state.workspace?.root !== root || gitWorkspaceIdentity() !== startId;
 	const canon = canonical(file.path);
 	const name = baseName(file.path);
 	const untracked = file.unstaged === "untracked";
@@ -323,19 +359,23 @@ export async function discard(file: GitFile): Promise<void> {
 		? `${name} is new, and git has nothing of it to go back to. Move it to the trash?`
 		: `Discard the changes to ${name} that are not staged? The file goes back to what git has of it${unsaved ? ", and the unsaved changes in the editor go with them" : ""}. Where it is text, the file as it is now on disk is kept in its local history.`;
 	if ((await choose(what, [DISCARD], { danger: DISCARD })) !== DISCARD) return;
-	if (state.workspace?.root !== root) return;
+	if (isStale()) return;
+	if (isFileOrRepoReadOnly(file.path)) {
+		notify("Cannot discard changes in a read-only workspace folder.", "error");
+		return;
+	}
 	try {
 		// The file changes under the editor's copy on purpose: no "changed on disk" is raised while it does.
 		await changingOnDisk(file.path, () => backend.gitDiscard(file.path));
 	} catch (e) {
 		return failed("Not discarded")(e);
 	}
-	if (state.workspace?.root !== root) return;
+	if (isStale()) return;
 	const onDisk = await backend.sizes([file.path]).then(
 		(sizes) => (sizes ? file.path in sizes : !untracked),
 		() => !untracked,
 	);
-	if (state.workspace?.root !== root) return;
+	if (isStale()) return;
 	if (!onDisk) {
 		fileRemoved(file.path);
 	} else if (documents.get(canon)) {
@@ -344,6 +384,7 @@ export async function discard(file: GitFile): Promise<void> {
 	} else {
 		await fileChangedOnDisk(file.path);
 	}
+	if (isStale()) return;
 	historyChanged.fire(canon);
 	setState((s) => {
 		s.treeVersion += 1;
@@ -368,12 +409,13 @@ export async function discardMany(files: readonly GitFile[], scopeLabel?: string
 		}
 		return;
 	}
-	if (eligible.some((f) => isPathReadOnly(f.path) || repoForPath(f.path)?.readOnly)) {
+	if (eligible.some((f) => isFileOrRepoReadOnly(f.path))) {
 		notify("Cannot discard changes in a read-only workspace folder.", "error");
 		return;
 	}
 	if (eligible.length === 1 && !skippedUntracked.length) return discard(eligible[0]!);
-	const root = state.workspace?.root;
+	const startId = gitWorkspaceIdentity();
+	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
 	const untracked = eligible.filter((f) => f.unstaged === "untracked");
 	const tracked = eligible.filter((f) => f.unstaged !== "untracked");
 	const unsavedTracked = tracked.filter((f) => {
@@ -397,11 +439,19 @@ export async function discardMany(files: readonly GitFile[], scopeLabel?: string
 	const DISCARD_ALL = `Discard ${eligible.length} ${eligible.length === 1 ? "file" : "files"}`;
 	const what = `Discard unstaged changes${where}? This will ${parts.join(" and ")}.${unsavedNote}${browserNote}`;
 	if ((await choose(what, [DISCARD_ALL], { danger: DISCARD_ALL })) !== DISCARD_ALL) return;
-	if (state.workspace?.root !== root) return;
+	if (isStale()) return;
+	if (eligible.some((f) => isFileOrRepoReadOnly(f.path))) {
+		notify("Cannot discard changes in a read-only workspace folder.", "error");
+		return;
+	}
 	const failedNames: string[] = [];
 	let done = 0;
 	for (const file of eligible) {
-		if (state.workspace?.root !== root) return;
+		if (isStale()) return;
+		if (isFileOrRepoReadOnly(file.path)) {
+			failedNames.push(`${baseName(file.path)}: read-only workspace folder`);
+			continue;
+		}
 		const canon = canonical(file.path);
 		const isUntracked = file.unstaged === "untracked";
 		try {
@@ -410,18 +460,20 @@ export async function discardMany(files: readonly GitFile[], scopeLabel?: string
 			failedNames.push(`${baseName(file.path)}: ${String(e?.message ?? e)}`);
 			continue;
 		}
-		if (state.workspace?.root !== root) return;
+		if (isStale()) return;
 		const onDisk = await backend.sizes([file.path]).then(
 			(sizes) => (sizes ? file.path in sizes : !isUntracked),
 			() => !isUntracked,
 		);
-		if (state.workspace?.root !== root) return;
+		if (isStale()) return;
 		if (!onDisk) fileRemoved(file.path);
 		else if (documents.get(canon)) await revert(canon);
 		else await fileChangedOnDisk(file.path);
+		if (isStale()) return;
 		historyChanged.fire(canon);
 		done++;
 	}
+	if (isStale()) return;
 	if (done > 0) {
 		setState((s) => {
 			s.treeVersion += 1;
@@ -451,12 +503,16 @@ export function repoRootsFor(repoRoot?: string): string[] {
  * while dirty tabs are flagged if changed on disk (ADR 0009).
  */
 export async function reconcileOpenTabsForRepo(repoRoot?: string): Promise<void> {
+	const startId = gitWorkspaceIdentity();
+	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
 	const roots = repoRootsFor(repoRoot);
 	if (!roots.length) return;
 	const openPaths = [...documents.keys()].filter((p) => roots.some((r) => isInside(r, p)));
 	if (!openPaths.length) return;
 	const existing = await backend.sizes(openPaths).catch(() => null);
+	if (isStale()) return;
 	for (const p of openPaths) {
+		if (isStale()) return;
 		if (existing && !(p in existing)) {
 			fileRemoved(p);
 		} else {

@@ -6,7 +6,7 @@
 import { Icon } from "../Icon";
 import { FileMark } from "../FileMark";
 import { Menu, type MenuItem } from "../Menu";
-import { createEffect, createMemo, createSignal, For, onCleanup, Show, snapshot, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onFlush, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "../editor/monaco";
 import { symbolPath } from "../editor/regions";
@@ -50,6 +50,7 @@ import { showPanel } from "./registry";
 import {
 	buildSearchTree,
 	byLine,
+	canPreviewReplaceLine,
 	collectTreeFolderKeys,
 	formatPlaceTrail,
 	formatReadOnlySkipNote,
@@ -62,6 +63,7 @@ import {
 	segments,
 	shortfallBlocksReplace,
 	shortfallCount,
+	shouldRecoverSearchFocus,
 	splitResultPath,
 	stepResultKey,
 	timedOutEmpty,
@@ -184,22 +186,54 @@ function hitsByPath(hits: readonly SearchHit[]): Map<string, SearchHit[]> {
 const [request, setRequest] = createSignal<({ query: string; preserveScope?: boolean } & SearchOptions) | null>(null);
 const [focusTick, setFocusTick] = createSignal(0);
 const [scopeRunTick, setScopeRunTick] = createSignal(0);
-/** Consumes a pending `focusTick` once so sidebar remounts never replay stale focus triggers (D1). */
+/** Consumes a pending `focusTick` once so sidebar remounts never replay stale focus triggers (D1 / C2-D2). */
 export function consumeFocusTick(): boolean {
-	if (!focusTick()) return false;
+	if (!untrack(focusTick)) return false;
 	setFocusTick(0);
 	return true;
 }
-/** Consumes a pending `scopeRunTick` once so sidebar remounts never re-run Search and wipe dismissed rows (D1). */
+/** Consumes a pending `scopeRunTick` once so sidebar remounts never re-run Search and wipe dismissed rows (D1 / C2-D2). */
 export function consumeScopeRunTick(): boolean {
-	if (!scopeRunTick()) return false;
+	if (!untrack(scopeRunTick)) return false;
 	setScopeRunTick(0);
 	return true;
 }
 /** Read-only snapshot of pending Search trigger ticks (used by lifecycle regression tests). */
 export const peekPendingTicks = () => ({ focus: focusTick(), scopeRun: scopeRunTick() });
+/** Moves focus back to `#search-input` after reactive flush when a focused transient Search control unmounts or disables (C2-P2-D1). */
+export function recoverSearchFocus(prev: Element | null, targetInput: HTMLInputElement | null | undefined) {
+	const wasInSearch = Boolean(prev && prev.closest?.('[data-panel="search"]'));
+	if (!wasInSearch) return;
+	onFlush(() => {
+		const active = document.activeElement;
+		if (
+			shouldRecoverSearchFocus({
+				wasInSearch,
+				prevConnected: Boolean(prev!.isConnected),
+				activeIsBodyOrNull: !active || active === document.body,
+				inputConnected: Boolean(targetInput?.isConnected),
+			})
+		) {
+			targetInput!.focus();
+		}
+	});
+}
 /** Sets the typed Search box signal (used by lifecycle regression tests). */
 export const setTypedForTest = (query: string) => void setTyped(query);
+/** Sets the active ticket scope key signal (used by Primary-promotion regression tests, C2-D8). */
+export const setTicketScopeForTest = (key: string | null) => void setTicketScopeKey(key);
+/** Read-only snapshot of key Search state signals (used by Cycle 2 lifecycle regression tests). */
+export const peekSearchStateForTest = () => ({
+	typed: untrack(typed),
+	asked: untrack(asked),
+	hits: untrack(hits),
+	ticketScopeKey: untrack(ticketScopeKey),
+	choosing: untrack(choosing),
+	include: untrack(include),
+	exclude: untrack(exclude),
+	replacing: untrack(replacing),
+	status: untrack(status),
+});
 /** Shows the Search panel with this searched for: a table cell or code check asks where a value appears in code. */
 export function searchFor(query: string, options: SearchOptions = {}) {
 	setRequest({ query, ...options });
@@ -263,6 +297,7 @@ function clearDebounce() {
 const openMdSpanCache = new Map<string, { version: number; spans: Map<number, TextSpan[]> }>();
 let latest = 0;
 let lastWorkspaceKey: string | undefined;
+let lastPrimaryRoot: string | undefined;
 let lastFolderSig: string | undefined;
 let lastWorkspaceRoots = new Set<string>();
 
@@ -270,6 +305,7 @@ let lastWorkspaceRoots = new Set<string>();
 // while preserving active query & hits across live mutations like Save Workspace As… and Primary switches.
 onWorkspaceFullReset(() => {
 	lastWorkspaceKey = undefined;
+	lastPrimaryRoot = undefined;
 	lastFolderSig = undefined;
 	lastWorkspaceRoots = new Set<string>();
 	resetSearchState();
@@ -277,16 +313,32 @@ onWorkspaceFullReset(() => {
 
 /** Steps forward (F4) or backward (Shift+F4) through visible search results from anywhere in the IDE. */
 export function stepSearchResult(dir: 1 | -1): boolean {
-	const skipFiles = dismissedFiles();
-	const skipLines = dismissedLines();
-	const active = hits().filter((h) => {
+	const ws = snapshot(state).workspace;
+	const keepPath = (p: string) => isUntitled(p) || isInsideWorkspace(p, ws);
+	const pruned = pruneSearchHitsToWorkspace(untrack(hits), untrack(marks), keepPath);
+	let currentActiveKey = untrack(activeHitKey);
+	if (pruned.pruned) {
+		setHits(pruned.hits);
+		setMarks(pruned.marks);
+		if (currentActiveKey) {
+			const colon = currentActiveKey.lastIndexOf(":");
+			const p = colon > 0 ? currentActiveKey.slice(0, colon) : currentActiveKey;
+			if (!keepPath(p)) {
+				currentActiveKey = null;
+				setActiveHitKey(null);
+			}
+		}
+	}
+	const skipFiles = untrack(dismissedFiles);
+	const skipLines = untrack(dismissedLines);
+	const active = pruned.hits.filter((h) => {
 		const canon = canonical(h.path);
 		return !skipFiles.has(canon) && !skipLines.has(`${canon}:${h.line}`);
 	});
 	const lines = byLine(active);
 	if (!lines.length) return false;
 	let ordered: LineHit[];
-	if (treeView()) {
+	if (untrack(treeView)) {
 		const byPath = new Map<string, LineHit[]>();
 		for (const line of lines) {
 			const arr = byPath.get(line.path);
@@ -295,7 +347,7 @@ export function stepSearchResult(dir: 1 | -1): boolean {
 		}
 		const fileGroups: SearchFileGroup[] = [...byPath].map(([path, fileLines]) => ({
 			path,
-			relPath: isUntitled(path) ? displayName(path) : relativeInWorkspace(path),
+			relPath: isUntitled(path) ? displayName(path) : relativeInWorkspace(path, ws),
 			lines: fileLines,
 			matchCount: fileLines.reduce((n, l) => n + l.matches.length, 0),
 		}));
@@ -311,7 +363,7 @@ export function stepSearchResult(dir: 1 | -1): boolean {
 		ordered = lines;
 	}
 	const keys = ordered.map((l) => `${l.path}:${l.line}`);
-	const nextKey = stepResultKey(keys, activeHitKey(), dir);
+	const nextKey = stepResultKey(keys, currentActiveKey, dir);
 	if (!nextKey) return false;
 	const target = ordered.find((l) => `${l.path}:${l.line}` === nextKey);
 	if (!target) return false;
@@ -321,7 +373,7 @@ export function stepSearchResult(dir: 1 | -1): boolean {
 		if (!prev.size) return prev;
 		const next = new Set(prev);
 		next.delete(`file:${target.path}`);
-		const relPath = isUntitled(target.path) ? "" : relativeInWorkspace(target.path).replace(/\\/g, "/");
+		const relPath = isUntitled(target.path) ? "" : relativeInWorkspace(target.path, ws).replace(/\\/g, "/");
 		const parts = relPath.split("/").slice(0, -1);
 		let acc = "";
 		for (const part of parts) {
@@ -619,15 +671,20 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 	let input = (props?.initialInputEl ?? undefined) as HTMLInputElement;
 	let historyIdx = -1;
 	let historyDraft = "";
+	const keepFocusInSearch = (prev: Element | null = document.activeElement) => recoverSearchFocus(prev, input);
 
 	const currentWsKey = createMemo(() => workspaceKey() ?? "");
 	const currentWsRoots = createMemo(() => workspaceFolders().map((f) => canonical(f.path)));
+	const currentPrimaryRoot = createMemo(() => canonical(state.workspace?.root ?? ""));
 	createEffect(
-		() => [currentWsKey(), currentWsRoots()] as const,
-		([nextKey, nextRoots]) => {
+		() => [currentWsKey(), currentWsRoots(), currentPrimaryRoot()] as const,
+		([nextKey, nextRoots, nextPrimary]) => {
+			const primaryChanged = lastPrimaryRoot !== undefined && nextPrimary !== lastPrimaryRoot;
 			if (lastWorkspaceKey === undefined) {
 				lastWorkspaceKey = nextKey;
 				lastWorkspaceRoots = new Set(nextRoots);
+				lastPrimaryRoot = nextPrimary;
+				if (primaryChanged) setTicketScopeKey(null);
 				return;
 			}
 			if (nextKey !== lastWorkspaceKey) {
@@ -637,14 +694,19 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 					nextRoots.some((r) => lastWorkspaceRoots.has(r));
 				lastWorkspaceKey = nextKey;
 				lastWorkspaceRoots = new Set(nextRoots);
+				lastPrimaryRoot = nextPrimary;
 				// Preserve active results across live key transitions sharing open roots (Save Workspace As…, untitled Primary switch);
 				// reset cleanly when closing or switching to an unrelated workspace (C2-D5).
 				if (!overlaps) {
 					lastFolderSig = undefined;
 					resetSearchState();
+				} else if (primaryChanged) {
+					setTicketScopeKey(null);
 				}
 			} else {
 				lastWorkspaceRoots = new Set(nextRoots);
+				lastPrimaryRoot = nextPrimary;
+				if (primaryChanged) setTicketScopeKey(null);
 			}
 		},
 	);
@@ -690,11 +752,6 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 		() => (state.workspace?.root ? `${workspaceKey()}#${state.treeVersion}` : false),
 		() => backend.files().catch(() => [] as string[]),
 	);
-
-	const scopeActive = (inc: string, exc = "") =>
-		!ticketScopeKey() && !openEditorsOnly() && (choosing() ? include().trim() === inc && exclude().trim() === exc : !inc && !exc);
-	const inCodeScope = () => scopeActive("", codeExcludeGlob());
-	const inDocsScope = () => scopeActive(docsIncludeGlob(), "");
 
 	const activeTicketScope = createMemo(() => {
 		const root = state.workspace?.root;
@@ -752,6 +809,15 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 		};
 	});
 
+	const activeTicketKey = () => {
+		const ticket = ticketScopeKey();
+		return ticket && activeTicketScope()?.key === ticket ? ticket : null;
+	};
+	const scopeActive = (inc: string, exc = "") =>
+		!activeTicketKey() && !openEditorsOnly() && (choosing() ? include().trim() === inc && exclude().trim() === exc : !inc && !exc);
+	const inCodeScope = () => scopeActive("", codeExcludeGlob());
+	const inDocsScope = () => scopeActive(docsIncludeGlob(), "");
+
 	onCleanup(clearDebounce);
 
 	type RunOverrides = {
@@ -792,8 +858,10 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 			keepDismissedOnNextRun = false;
 			setCollapsed(new Set<string>());
 			setActiveHitKey(null);
+			keepFocusInSearch();
 			return;
 		}
+		const prevActive = document.activeElement;
 		const startWsKey = workspaceKey();
 		const sameWorkspace = () => state.workspace?.root === startRoot && workspaceKey() === startWsKey;
 		const keepDismissed = keepDismissedOnNextRun;
@@ -810,6 +878,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 		historyIdx = -1;
 		setStatus("busy");
 		setAsked(rawQuery);
+		keepFocusInSearch(prevActive);
 
 		const curChoosing = overrides.choosing ?? choosing();
 		const curInclude = overrides.include ?? include();
@@ -1069,18 +1138,22 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 			}
 
 			if (merged.length > SEARCH_LIMIT) merged = merged.slice(0, SEARCH_LIMIT);
+			const prevDone = document.activeElement;
 			setTruncated(wasTruncated);
 			setTimedOut(ranOutOfTime);
 			setMarks(found);
 			setHits(merged);
 			setStatus("done");
+			keepFocusInSearch(prevDone);
 		} catch (e: any) {
 			if (mine !== latest || !sameWorkspace()) return;
+			const prevFail = document.activeElement;
 			setHits([]);
 			setTruncated(false);
 			setTimedOut(false);
 			setFailure(String(e?.message ?? e));
 			setStatus("failed");
+			keepFocusInSearch(prevFail);
 		}
 	};
 
@@ -1189,9 +1262,11 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 	);
 	// A switch changes what the results on screen mean, so they are fetched again.
 	const flip = (kind: "caseSensitive" | "wholeWord" | "regex", set: (v: boolean) => void, now: boolean) => {
+		const prev = document.activeElement;
 		const next = !now;
 		set(next);
 		if (typed()) void run({ [kind]: next });
+		keepFocusInSearch(prev);
 	};
 
 	const visibleHits = createMemo(() => {
@@ -1206,30 +1281,45 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 
 	const dismissedHitCount = createMemo(() => Math.max(0, hits().length - visibleHits().length));
 
-	const dismissFile = (path: string) =>
-		setDismissedFiles((prev) => {
-			const next = new Set(prev);
+	const keepRowActionFocus = (prev: Element | null) => {
+		if (prev && !prev.matches?.("[data-row]")) keepFocusInSearch(prev);
+	};
+
+	const dismissFile = (path: string) => {
+		const prev = document.activeElement;
+		setDismissedFiles((prevSet) => {
+			const next = new Set(prevSet);
 			next.add(canonical(path));
 			return next;
 		});
+		keepRowActionFocus(prev);
+	};
 
-	const dismissFiles = (paths: readonly string[]) =>
-		setDismissedFiles((prev) => {
-			const next = new Set(prev);
+	const dismissFiles = (paths: readonly string[]) => {
+		const prev = document.activeElement;
+		setDismissedFiles((prevSet) => {
+			const next = new Set(prevSet);
 			for (const path of paths) next.add(canonical(path));
 			return next;
 		});
+		keepRowActionFocus(prev);
+	};
 
-	const dismissLine = (path: string, line: number) =>
-		setDismissedLines((prev) => {
-			const next = new Set(prev);
+	const dismissLine = (path: string, line: number) => {
+		const prev = document.activeElement;
+		setDismissedLines((prevSet) => {
+			const next = new Set(prevSet);
 			next.add(`${canonical(path)}:${line}`);
 			return next;
 		});
+		keepRowActionFocus(prev);
+	};
 
 	const restoreDismissed = () => {
+		const prev = document.activeElement;
 		setDismissedFiles(new Set<string>());
 		setDismissedLines(new Set<string>());
+		keepFocusInSearch(prev);
 	};
 
 	const rel = (path: string) => (isUntitled(path) ? displayName(path) : relativeInWorkspace(path));
@@ -1291,8 +1381,8 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 	let placesSeq = 0;
 	onCleanup(() => placesSeq++);
 	const [places] = createAsyncQuery(
-		() => ({ root: state.workspace?.root ?? "", hits: hits() }),
-		async ({ root: startRoot, hits: rawHits }) => {
+		() => ({ wsKey: workspaceKey() ?? "", root: state.workspace?.root ?? "", hits: hits() }),
+		async ({ wsKey: startWsKey, root: startRoot, hits: rawHits }) => {
 			const mine = ++placesSeq;
 			const out = new Map<string, string>();
 			if (!rawHits.length) return out;
@@ -1303,12 +1393,15 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 				else list.set(line.path, [line]);
 			}
 			let sslChecked = 0;
-			const curRoot = () => snapshot(state).workspace?.root ?? "";
+			const sameWs = () => {
+				const ws = snapshot(state).workspace;
+				return (ws?.root ?? "") === startRoot && (workspaceKey(ws) ?? "") === startWsKey;
+			};
 			for (const [path, lines] of list) {
-				if (mine !== placesSeq || curRoot() !== startRoot) return out;
+				if (mine !== placesSeq || !sameWs()) return out;
 				if (/\.(md|markdown)$/i.test(path)) {
 					const text = await currentTextFor(path);
-					if (!text || mine !== placesSeq || curRoot() !== startRoot) continue;
+					if (!text || mine !== placesSeq || !sameWs()) continue;
 					const mdSymbols = outline("markdown", text);
 					for (const line of lines) {
 						const trail: string[] = [];
@@ -1329,7 +1422,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 				}
 				if (/\.(csv|tsv|tab)$/i.test(path)) {
 					const text = await currentTextFor(path);
-					if (!text || mine !== placesSeq || curRoot() !== startRoot) continue;
+					if (!text || mine !== placesSeq || !sameWs()) continue;
 					for (const line of lines) {
 						const crumb = csvBreadcrumbForLine(text, line.line, line.matches[0]?.column ?? 1, path);
 						if (crumb) out.set(`${path}:${line.line}`, crumb);
@@ -1338,7 +1431,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 				}
 				if (/\.plan\.json$/i.test(path)) {
 					const text = await currentTextFor(path);
-					if (!text || mine !== placesSeq || curRoot() !== startRoot) continue;
+					if (!text || mine !== placesSeq || !sameWs()) continue;
 					const parsed = parsePlan(text);
 					if (!parsed.plan) continue;
 					const nLines = nodeLines(text, parsed.plan);
@@ -1368,9 +1461,9 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 				if (!/\.(ssl|srvscr|ds)$/i.test(path) || sslChecked >= 60) continue;
 				sslChecked++;
 				const text = await currentTextFor(path);
-				if (!text || mine !== placesSeq || curRoot() !== startRoot) continue;
+				if (!text || mine !== placesSeq || !sameWs()) continue;
 				const symbols = await session.scratchSymbols(text).catch(() => []);
-				if (mine !== placesSeq || curRoot() !== startRoot) return out;
+				if (mine !== placesSeq || !sameWs()) return out;
 				for (const line of lines) {
 					out.set(
 						`${path}:${line.line}`,
@@ -1415,6 +1508,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 
 	const formatToken = (key: string, val: string) => (/\s/.test(val) ? `${key}:"${val}"` : `${key}:${val}`);
 	const toggleQueryToken = (token: string) => {
+		const prev = document.activeElement;
 		const cur = input ? input.value : typed();
 		const esc = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 		const re = new RegExp(`(?:^|\\s)${esc}(?=\\s|$)`, "i");
@@ -1422,6 +1516,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 		if (input) input.value = next;
 		setTyped(next);
 		void run({ query: next });
+		keepFocusInSearch(prev);
 	};
 	const hasQueryToken = (token: string) => {
 		const esc = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1434,6 +1529,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 			/\b(?:tag|status|ticket|parent|group|kind|heading|task):/i.test(typed()));
 
 	const applyScope = (inc: string, exc = "") => {
+		const prev = document.activeElement;
 		const nextChoosing = Boolean(inc || exc);
 		setTicketScopeKey(null);
 		setOpenEditorsOnly(false);
@@ -1441,39 +1537,48 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 		setExclude(exc);
 		setChoosing(nextChoosing);
 		if (typed()) void run({ ticketScopeKey: null, openEditorsOnly: false, include: inc, exclude: exc, choosing: nextChoosing });
+		keepFocusInSearch(prev);
 	};
 
 	const applyTicketScope = (key: string) => {
+		const prev = document.activeElement;
 		setTicketScopeKey(key);
 		setOpenEditorsOnly(false);
 		setInclude("");
 		setExclude("");
 		setChoosing(false);
 		if (typed()) void run({ ticketScopeKey: key, openEditorsOnly: false, include: "", exclude: "", choosing: false });
+		keepFocusInSearch(prev);
 	};
 
 	const toggleOpenEditorsOnly = () => {
+		const prev = document.activeElement;
 		const next = !openEditorsOnly();
 		setOpenEditorsOnly(next);
 		if (next) setTicketScopeKey(null);
 		if (typed()) void run({ openEditorsOnly: next, ...(next ? { ticketScopeKey: null } : {}) });
+		keepFocusInSearch(prev);
 	};
 
 	const toggleUseExcludes = () => {
+		const prev = document.activeElement;
 		const next = !useExcludes();
 		setUseExcludes(next);
 		if (typed()) void run({ useExcludes: next });
+		keepFocusInSearch(prev);
 	};
 
 	const toggleDetails = () => {
+		const prev = document.activeElement;
 		const nextChoosing = !choosing();
 		setChoosing(nextChoosing);
 		// Patterns that were narrowing the results stop when their boxes go, and start when they come back.
 		if (typed() && (include().trim() || exclude().trim())) void run({ choosing: nextChoosing });
+		keepFocusInSearch(prev);
 	};
 
 	const activeScopeChip = createMemo<{ label: string; title: string; clear: () => void } | null>(() => {
-		const ticket = ticketScopeKey();
+		const ticket = activeTicketKey();
 		if (ticket) {
 			return {
 				label: ticket,
@@ -1501,6 +1606,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 	const hasCustomFilter = () => Boolean(activeScopeChip()) || openEditorsOnly() || !useExcludes() || !safeDocs();
 
 	const clearAllFilters = () => {
+		const prev = document.activeElement;
 		setTicketScopeKey(null);
 		setOpenEditorsOnly(false);
 		setInclude("");
@@ -1521,6 +1627,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 				regex: false,
 			});
 		}
+		keepFocusInSearch(prev);
 	};
 
 	// --- replacing -------------------------------------------------------------
@@ -1552,17 +1659,21 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 				uniquePaths.push(h.path);
 			}
 			if (!uniquePaths.length) return null;
-			return { root: state.workspace?.root ?? "", paths: uniquePaths };
+			return { wsKey: workspaceKey() ?? "", root: state.workspace?.root ?? "", paths: uniquePaths };
 		},
 		async (req) => {
 			const mine = ++safeCacheSeq;
 			const mdSpans = new Map<string, Map<number, TextSpan[]>>();
 			const planTexts = new Map<string, string>();
+			const sameWs = () => {
+				const ws = snapshot(state).workspace;
+				return (ws?.root ?? "") === req.root && (workspaceKey(ws) ?? "") === req.wsKey;
+			};
 			for (const path of req.paths) {
-				if (mine !== safeCacheSeq || (state.workspace?.root ?? "") !== req.root) return { mdSpans, planTexts };
+				if (mine !== safeCacheSeq || !sameWs()) return { mdSpans, planTexts };
 				const canon = canonical(path);
 				const text = await currentTextFor(path);
-				if (mine !== safeCacheSeq || (state.workspace?.root ?? "") !== req.root) return { mdSpans, planTexts };
+				if (mine !== safeCacheSeq || !sameWs()) return { mdSpans, planTexts };
 				if (!text) continue;
 				if (/\.(md|markdown)$/i.test(path)) mdSpans.set(canon, protectedMarkdownSpans(text));
 				else if (/\.plan\.json$/i.test(path)) planTexts.set(canon, text);
@@ -1610,7 +1721,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 
 	/** What each marked match of a line would become, by the column it starts at (using document-level Safe Docs spans). */
 	const becomes = (line: LineHit) => {
-		if (searched().syntheticQuery) return new Map<number, string>();
+		if (searched().syntheticQuery || isPathReadOnly(line.path)) return new Map<number, string>();
 		const canon = canonical(line.path);
 		if (safeDocs() && /\.plan\.json$/i.test(line.path) && invalidPlanPaths().has(canon)) {
 			return new Map<number, string>();
@@ -2048,15 +2159,19 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 	const replaceInFile = (path: string) => {
 		if (isPathReadOnly(path)) return notify("Cannot replace inside a read-only workspace folder.", "error");
 		if (noReplace()) return notify(`${noReplace()}.`);
+		const prev = document.activeElement;
 		pendingReplaceTarget = { path };
 		void executeReplace(true);
+		keepRowActionFocus(prev);
 	};
 
 	const replaceInLine = (path: string, line: number) => {
 		if (isPathReadOnly(path)) return notify("Cannot replace inside a read-only workspace folder.", "error");
 		if (noReplace()) return notify(`${noReplace()}.`);
+		const prev = document.activeElement;
 		pendingReplaceTarget = { path, line };
 		void executeReplace(true);
+		keepRowActionFocus(prev);
 	};
 
 	const openMatch = (line: LineHit, keep: boolean) => {
@@ -2211,9 +2326,16 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 			let mark = 0;
 			return segments(props.line, LEAD).map((part) => ({ ...part, column: part.match ? columns[mark++] : undefined }));
 		};
-		// A line cut short for the list (or a synthetic filter-only query) cannot say what a match near its cut would become: it is only marked.
+		// A line cut short for the list (or a synthetic filter-only query, or a read-only folder file) cannot show inline diffs: it is only marked (C2-D7).
 		const after = createMemo(() =>
-			replacing() && !searched().syntheticQuery && !props.line.textOffset && props.line.text.length < SEARCH_LINE_WINDOW
+			canPreviewReplaceLine({
+				replacing: replacing(),
+				syntheticQuery: searched().syntheticQuery,
+				readOnly: isPathReadOnly(props.line.path),
+				textOffset: props.line.textOffset,
+				textLength: props.line.text.length,
+				lineWindow: SEARCH_LINE_WINDOW,
+			})
 				? becomes(props.line)
 				: null,
 		);
@@ -2268,6 +2390,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 							tabindex={-1}
 							title={`Replace match on line ${props.line.line}`}
 							aria-label={`Replace match on line ${props.line.line}`}
+							onMouseDown={(e) => e.preventDefault()}
 							onClick={(e) => {
 								e.stopPropagation();
 								replaceInLine(props.line.path, props.line.line);
@@ -2282,6 +2405,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 						tabindex={-1}
 						title="Dismiss (Delete)"
 						aria-label={`Dismiss match on line ${props.line.line}`}
+						onMouseDown={(e) => e.preventDefault()}
 						onClick={(e) => {
 							e.stopPropagation();
 							dismissLine(props.line.path, props.line.line);
@@ -2380,6 +2504,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 								tabindex={-1}
 								title={`Replace all in ${split().name}`}
 								aria-label={`Replace all matches in ${split().name}`}
+								onMouseDown={(e) => e.preventDefault()}
 								onClick={(e) => {
 									e.stopPropagation();
 									replaceInFile(props.path);
@@ -2394,6 +2519,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 							tabindex={-1}
 							title={`Dismiss ${props.relPath} (Delete)`}
 							aria-label={`Dismiss ${props.relPath} from results`}
+							onMouseDown={(e) => e.preventDefault()}
 							onClick={(e) => {
 								e.stopPropagation();
 								dismissFile(props.path);
@@ -2455,6 +2581,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 									tabindex={-1}
 									title={`Dismiss ${folder().relDir} (Delete)`}
 									aria-label={`Dismiss folder ${folder().relDir} from results`}
+									onMouseDown={(e) => e.preventDefault()}
 									onClick={(e) => {
 										e.stopPropagation();
 										dismissFiles(folder().filePaths);
@@ -2510,6 +2637,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 			items.push("separator", {
 				label: "Clear Scope & Options",
 				run: () => {
+					const prev = document.activeElement;
 					setTicketScopeKey(null);
 					setOpenEditorsOnly(false);
 					setInclude("");
@@ -2527,6 +2655,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 							useExcludes: true,
 						});
 					}
+					keepFocusInSearch(prev);
 				},
 			});
 		}
@@ -2535,7 +2664,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 
 	return (
 		<div class="panel-body" data-panel="search">
-			<div class="panel-title">
+			<div class="panel-title" onKeyDown={(e) => void onSearchShortcut(e)}>
 				<span>Search</span>
 				<div class="search-title-actions">
 					<IconButton
@@ -2600,7 +2729,11 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 						title={replacing() ? "Toggle Replace (Hide)" : "Toggle Replace"}
 						aria-label="Replace across files"
 						aria-expanded={replacing() ? "true" : "false"}
-						onClick={() => setReplacing(!replacing())}
+						onClick={() => {
+							const prev = document.activeElement;
+							setReplacing(!replacing());
+							keepFocusInSearch(prev);
+						}}
 					>
 						<Icon name={replacing() ? "chevron-down" : "chevron-right"} />
 					</button>
@@ -2904,7 +3037,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 				</div>
 			</Show>
 			<Show when={status() !== "failed" && status() !== "idle"}>
-				<div class="search-status-bar" role="status">
+				<div class="search-status-bar" role="status" onKeyDown={(e) => void onSearchShortcut(e)}>
 					<span class="search-status-text">{summary()}</span>
 					<Show when={dismissedHitCount() > 0}>
 						<button type="button" class="link search-status-action" onClick={restoreDismissed}>

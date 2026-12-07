@@ -61,7 +61,7 @@ import { folderParts, folderSaid, IMPORT_TICKETS, kindOf, NEW_DOCUMENT, NEW_FOLD
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { schemaList, schemaRowTitle } from "../../shared/schemaList";
 import { isArchivedTicket as isArchivedTicketPath, shownRows, workList, type WorkSort } from "../../shared/workList";
-import { activePath, applyText, canonical, documents, fileRenamed, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, openFile, openToSide, save, saveSetting, setState, state } from "../state";
+import { activePath, applyText, canonical, documents, fileRenamed, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, openFile, openToSide, save, saveSetting, setState, state } from "../state";
 import { gitStatus } from "../git";
 import { docAuditData, refreshDocAudit } from "../docAudit";
 import { changeLetter } from "../../shared/gitStatus";
@@ -150,6 +150,7 @@ export async function editDocFrontMatter(path: string, field: string, transform:
 	} else {
 		await backend.historyKeep(path).catch(() => {});
 		await backend.write(path, next);
+		historyChanged.fire(key);
 	}
 	return true;
 }

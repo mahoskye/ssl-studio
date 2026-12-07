@@ -5,49 +5,107 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { flush, snapshot } from "solid-js";
-import { DEFAULT_SETTINGS, type BackendEvents, type Settings } from "../src/shared/protocol";
+import { createRoot, flush, snapshot } from "solid-js";
+import { contrast } from "../src/shared/contrast";
 import { fixedSqlDialectFor } from "../src/shared/format";
+import { MENU_BAR } from "../src/shared/menuBar";
+import { generateOklchTheme } from "../src/shared/oklchTheme";
+import { DEFAULT_SETTINGS, type BackendEvents, type Settings } from "../src/shared/protocol";
 
-// --- Compatible headless browser & Monaco shims ---
+// --- 3-OS Alphabetical CI isolated headless browser & Monaco shims (D5) ---
+const GLOBAL_KEYS = [
+	"localStorage",
+	"window",
+	"document",
+	"self",
+	"location",
+	"WebSocket",
+	"HTMLElement",
+	"Element",
+	"ResizeObserver",
+	"requestAnimationFrame",
+	"cancelAnimationFrame",
+	"navigator",
+] as const;
+const savedGlobals: [string, boolean, unknown][] = GLOBAL_KEYS.map((k) => [k, k in globalThis, (globalThis as any)[k]]);
+
 const storage = new Map<string, string>();
-if (typeof (globalThis as any).localStorage === "undefined") {
-	(globalThis as any).localStorage = {
-		getItem: (k: string) => storage.get(k) ?? null,
-		setItem: (k: string, v: string) => void storage.set(k, String(v)),
-		removeItem: (k: string) => void storage.delete(k),
-		clear: () => storage.clear(),
+const makeDummyEl = (tag = "div") => ({
+	tagName: tag.toUpperCase(),
+	style: { setProperty() {}, removeProperty() {} } as Record<string, any>,
+	dataset: {} as Record<string, string>,
+	classList: { contains: () => false, add() {}, remove() {}, toggle() {} },
+	offsetParent: {},
+	clientWidth: 900,
+	clientHeight: 600,
+	scrollWidth: 900,
+	scrollLeft: 0,
+	children: [] as any[],
+	getBoundingClientRect: () => ({ left: 100, top: 80, right: 200, bottom: 104, width: 100, height: 24 }),
+	querySelector: () => null,
+	querySelectorAll: () => [],
+	append() {},
+	appendChild(c: any) { return c; },
+	contains: () => false,
+	focus() {},
+	scrollIntoView() {},
+	scrollBy() {},
+	addEventListener() {},
+	removeEventListener() {},
+});
+
+(globalThis as any).localStorage = {
+	getItem: (k: string) => storage.get(k) ?? null,
+	setItem: (k: string, v: string) => void storage.set(k, String(v)),
+	removeItem: (k: string) => void storage.delete(k),
+	clear: () => storage.clear(),
+};
+(globalThis as any).window = {
+	Error,
+	Map,
+	Set,
+	innerWidth: 1280,
+	innerHeight: 900,
+	addEventListener() {},
+	removeEventListener() {},
+	location: { href: "http://localhost/", protocol: "http:", host: "127.0.0.1:5196" },
+	matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+};
+const dummyHead = makeDummyEl("head");
+const dummyBody = makeDummyEl("body");
+const dummyRoot = makeDummyEl("html");
+(globalThis as any).document = {
+	documentElement: dummyRoot,
+	head: dummyHead,
+	body: dummyBody,
+	activeElement: null,
+	createElement: (tag: string) => makeDummyEl(tag),
+	getElementById: () => null,
+	querySelector: () => null,
+	querySelectorAll: () => [],
+	addEventListener() {},
+	removeEventListener() {},
+};
+(globalThis as any).self = globalThis;
+if (typeof (globalThis as any).HTMLElement === "undefined") {
+	(globalThis as any).HTMLElement = class {};
+}
+if (typeof (globalThis as any).Element === "undefined") {
+	(globalThis as any).Element = class {};
+}
+if (typeof (globalThis as any).ResizeObserver === "undefined") {
+	(globalThis as any).ResizeObserver = class {
+		observe() {}
+		unobserve() {}
+		disconnect() {}
 	};
 }
-if (typeof (globalThis as any).window === "undefined") {
-	(globalThis as any).window = {
-		Error,
-		Map,
-		Set,
-		innerWidth: 1280,
-		innerHeight: 900,
-		addEventListener() {},
-		removeEventListener() {},
-		location: { href: "http://localhost/", protocol: "http:", host: "127.0.0.1:5196" },
-		matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-	};
-} else {
-	if (!(globalThis as any).window.Error) (globalThis as any).window.Error = Error;
-	if (!(globalThis as any).window.Map) (globalThis as any).window.Map = Map;
-	if (!(globalThis as any).window.Set) (globalThis as any).window.Set = Set;
+if (typeof (globalThis as any).requestAnimationFrame === "undefined") {
+	(globalThis as any).requestAnimationFrame = () => 1;
+	(globalThis as any).cancelAnimationFrame = () => {};
 }
-if (typeof (globalThis as any).document === "undefined") {
-	(globalThis as any).document = {
-		documentElement: { dataset: {}, style: {} },
-		activeElement: null,
-		createElement: () => ({ style: {} }),
-		querySelector: () => null,
-	};
-} else if (typeof (globalThis as any).document.querySelector !== "function") {
-	(globalThis as any).document.querySelector = () => null;
-}
-if (typeof (globalThis as any).self === "undefined") {
-	(globalThis as any).self = globalThis;
+if (typeof (globalThis as any).navigator === "undefined") {
+	(globalThis as any).navigator = { platform: "Linux x86_64", clipboard: { writeText: async () => {} } };
 }
 
 class FakeRange {
@@ -104,6 +162,112 @@ const parseUri = (raw: string) => {
 const fakeModels = new Map<string, any>();
 const formattingProviders = new Map<string, any>();
 const rangeFormattingProviders = new Map<string, any>();
+const hoverProviders = new Map<string, any[]>();
+const definitionProviders = new Map<string, any[]>();
+const completionProviders = new Map<string, any[]>();
+const codeLensProviders = new Map<string, any[]>();
+const definedThemes = new Map<string, any>();
+const createdEditors: any[] = [];
+
+function createFakeEditor(initialOptions: Record<string, any> = {}) {
+	let model: any = initialOptions.model ?? null;
+	let width = 900;
+	let pos = { lineNumber: 1, column: 1 };
+	let selection: any = new FakeSelection(1, 1, 1, 1);
+	const opts: Record<string, any> = { ...initialOptions };
+	const optionUpdates: Record<string, any>[] = [];
+	const actions: any[] = [];
+	const layoutListeners = new Set<(l: { width: number; height: number }) => void>();
+	const contentListeners = new Set<(e: any) => void>();
+	const ed: any = {
+		_opts: opts,
+		_optionUpdates: optionUpdates,
+		_actions: actions,
+		_setLayoutWidth(nextWidth: number) {
+			width = nextWidth;
+			for (const fn of [...layoutListeners]) fn({ width: nextWidth, height: 600 });
+		},
+		_setPosition(lineNumber: number, column: number) {
+			pos = { lineNumber, column };
+		},
+		_setSelection(sel: FakeSelection) {
+			selection = sel;
+			pos = { lineNumber: sel.positionLineNumber, column: sel.positionColumn };
+		},
+		getModel: () => model,
+		setModel: (m: any) => {
+			model = m;
+		},
+		updateOptions: (next: Record<string, any>) => {
+			Object.assign(opts, next);
+			optionUpdates.push({ ...next });
+		},
+		getOption: (optId: number) => {
+			if (optId === 91) return Boolean(opts.readOnly);
+			if (optId === 52) return opts.fontFamily ?? "monospace";
+			return undefined;
+		},
+		getLayoutInfo: () => ({ width, height: 600 }),
+		onDidLayoutChange: (cb: (l: { width: number; height: number }) => void) => {
+			layoutListeners.add(cb);
+			return { dispose: () => void layoutListeners.delete(cb) };
+		},
+		onDidFocusEditorText: () => ({ dispose() {} }),
+		onDidScrollChange: () => ({ dispose() {} }),
+		onDidChangeModelContent: (cb: (e: any) => void) => {
+			contentListeners.add(cb);
+			return { dispose: () => void contentListeners.delete(cb) };
+		},
+		onDidChangeModel: () => ({ dispose() {} }),
+		onDidChangeModelLanguage: () => ({ dispose() {} }),
+		onDidChangeModelDecorations: () => ({ dispose() {} }),
+		onDidChangeCursorPosition: () => ({ dispose() {} }),
+		onMouseDown: () => ({ dispose() {} }),
+		onMouseMove: () => ({ dispose() {} }),
+		onMouseLeave: () => ({ dispose() {} }),
+		onKeyDown: () => ({ dispose() {} }),
+		onContextMenu: () => ({ dispose() {} }),
+		addAction: (act: any) => {
+			actions.push(act);
+			return { dispose() {} };
+		},
+		getAction: (id: string) => actions.find((a) => a.id === id) ?? null,
+		addCommand: () => "",
+		createContextKey: () => ({ set() {}, reset() {}, get: () => true }),
+		getPosition: () => pos,
+		setPosition: (p: { lineNumber: number; column: number }) => {
+			pos = p;
+		},
+		getSelection: () => selection,
+		getSelections: () => [selection],
+		setSelection: (s: any) => {
+			selection = s;
+		},
+		getVisibleRanges: () => [new FakeRange(1, 1, 20, 1)],
+		getScrollTop: () => 0,
+		getScrollHeight: () => 600,
+		getDomNode: () => makeDummyEl("div"),
+		getContainerDomNode: () => makeDummyEl("div"),
+		hasTextFocus: () => true,
+		focus: () => {},
+		layout: () => {},
+		saveViewState: () => null,
+		restoreViewState: () => {},
+		revealLineNearTop: () => {},
+		revealLineInCenterIfOutsideViewport: () => {},
+		revealRangeInCenterIfOutsideViewport: () => {},
+		executeEdits: () => true,
+		trigger: () => {},
+		deltaDecorations: () => [],
+		createDecorationsCollection: () => ({ set() {}, clear() {} }),
+		dispose: () => {
+			const idx = createdEditors.indexOf(ed);
+			if (idx >= 0) createdEditors.splice(idx, 1);
+		},
+	};
+	createdEditors.push(ed);
+	return ed;
+}
 
 function createFakeModel(text: string, lang: string, uri: ReturnType<typeof makeUri>) {
 	const key = uri.toString();
@@ -184,6 +348,16 @@ function createFakeModel(text: string, lang: string, uri: ReturnType<typeof make
 			const ls = before.split(/\r?\n/);
 			return { lineNumber: ls.length, column: (ls[ls.length - 1]?.length ?? 0) + 1 };
 		},
+		getWordAtPosition(pos: { lineNumber: number; column: number }) {
+			const line = this.getLineContent(pos.lineNumber);
+			const idx = Math.max(0, Math.min(pos.column - 1, line.length));
+			let start = idx;
+			let end = idx;
+			while (start > 0 && /[A-Za-z0-9_$]/.test(line[start - 1]!)) start--;
+			while (end < line.length && /[A-Za-z0-9_$]/.test(line[end]!)) end++;
+			if (start === end) return null;
+			return { word: line.slice(start, end), startColumn: start + 1, endColumn: end + 1 };
+		},
 		getValueInRange(r: FakeRange) {
 			const ls = this.getLinesContent();
 			if (r.startLineNumber === r.endLineNumber) {
@@ -237,6 +411,8 @@ function createFakeModel(text: string, lang: string, uri: ReturnType<typeof make
 			this._changeListeners.add(cb);
 			return { dispose: () => void this._changeListeners.delete(cb) };
 		},
+		onDidChangeOptions: () => ({ dispose() {} }),
+		onDidChangeLanguage: () => ({ dispose() {} }),
 		onWillDispose(cb: () => void) {
 			this._disposeListeners.add(cb);
 			return { dispose: () => void this._disposeListeners.delete(cb) };
@@ -275,10 +451,10 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 		parse: (s: string) => parseUri(s),
 	},
 	MarkerSeverity: { Hint: 1, Info: 2, Warning: 4, Error: 8 },
-	KeyMod: { CtrlCmd: 2048, Shift: 1024, Alt: 512, WinCtrl: 256 },
+	KeyMod: { CtrlCmd: 2048, Shift: 1024, Alt: 512, WinCtrl: 256, chord: (a: number, b: number) => (a << 16) | b },
 	KeyCode: {},
 	languages: noopProxy({
-		CompletionItemKind: { File: 1, Keyword: 2, Text: 3, Snippet: 4, Field: 5, Struct: 6 },
+		CompletionItemKind: { File: 1, Keyword: 2, Text: 3, Snippet: 4, Field: 5, Struct: 6, Reference: 7 },
 		SymbolKind: { Function: 11, Method: 5, Constructor: 8, Namespace: 2 },
 		FoldingRangeKind: { Comment: "comment", Imports: "imports", Region: "region" },
 		CompletionItemInsertTextRule: { InsertAsSnippet: 4 },
@@ -290,11 +466,41 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 			rangeFormattingProviders.set(lang, provider);
 			return { dispose() {} };
 		},
+		registerHoverProvider: (lang: string, provider: any) => {
+			const list = hoverProviders.get(lang) ?? [];
+			list.push(provider);
+			hoverProviders.set(lang, list);
+			return { dispose() {} };
+		},
+		registerDefinitionProvider: (lang: string, provider: any) => {
+			const list = definitionProviders.get(lang) ?? [];
+			list.push(provider);
+			definitionProviders.set(lang, list);
+			return { dispose() {} };
+		},
+		registerCompletionItemProvider: (lang: string, provider: any) => {
+			const list = completionProviders.get(lang) ?? [];
+			list.push(provider);
+			completionProviders.set(lang, list);
+			return { dispose() {} };
+		},
+		registerCodeLensProvider: (lang: string, provider: any) => {
+			const list = codeLensProviders.get(lang) ?? [];
+			list.push(provider);
+			codeLensProviders.set(lang, list);
+			return { dispose() {} };
+		},
 	}),
 	editor: noopProxy({
+		EditorOption: { readOnly: 91, fontFamily: 52 },
 		EndOfLineSequence: { LF: 0, CRLF: 1 },
 		ScrollType: { Immediate: 1 },
-		getEditors: () => [],
+		create: (_host: any, opts?: Record<string, any>) => createFakeEditor(opts),
+		defineTheme: (name: string, data: any) => {
+			definedThemes.set(name, data);
+		},
+		setTheme: () => {},
+		getEditors: () => [...createdEditors],
 		getModel: (uri: { toString(): string }) => fakeModels.get(uri.toString()) ?? null,
 		getModels: () => [...fakeModels.values()],
 		createModel: (text: string, lang: string, uri: ReturnType<typeof makeUri>) => createFakeModel(text, lang, uri),
@@ -334,6 +540,11 @@ mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
 }));
 
 const { connect } = await import("../src/view/backend");
+const { runCommand } = await import("../src/view/commands");
+const { CenterTabStrip } = await import("../src/view/editor/CenterTabStrip");
+const { clearEditorViewStates, EditorGroup, editors, pickSqlDialectFor } = await import("../src/view/editor/EditorGroup");
+const { liveKeysNow } = await import("../src/view/editor/editorKeys");
+const { FileView, markdownEmbedFor } = await import("../src/view/editor/FileView");
 const {
 	formatFenceInModel,
 	formatNonSslModel,
@@ -341,11 +552,15 @@ const {
 	provideNonSslRangeFormattingEdits,
 } = await import("../src/view/editor/languages");
 const { cycleRegionColor, REGION_PALETTE, regionColor } = await import("../src/view/editor/regions");
+const { closeReview } = await import("../src/view/editor/Review");
+const schemaHoverUrl = "../src/view/editor/schemaHover.ts";
+const { getSchemaHoverProviders } = (await import(`${schemaHoverUrl}?editorLspReal`)) as typeof import("../src/view/editor/schemaHover");
 const { LEGEND, semanticRules, translateTokens } = await import("../src/view/editor/semantic");
 const { packTabs, unpackTabs } = await import("../src/view/editor/sessionTabs");
 const { toggleSslComment } = await import("../src/view/editor/sslComments");
 const { installFormatterIndent } = await import("../src/view/editor/sslIndent");
 const { tabLabels } = await import("../src/view/editor/tabs");
+const { resetGrammarForTest } = await import("../src/view/editor/textmate");
 const { FORMAT_WHOLE_UP_TO, minimalReplace, typedLead } = await import("../src/view/lsp/edits");
 const {
 	completionContext,
@@ -358,6 +573,7 @@ const {
 	sslFormatFailure,
 	WORKSPACE_SYMBOL_CAP,
 } = await import("../src/view/lsp/session");
+const { itemsOf, MenuBar } = await import("../src/view/MenuBar");
 const {
 	applySqlDialectForPath,
 	closeTab,
@@ -381,7 +597,8 @@ const {
 	state,
 	togglePin,
 } = await import("../src/view/state");
-const { chooseIndentation, chooseLineEnds, indentName } = await import("../src/view/StatusBar");
+const { chooseIndentation, chooseLineEnds, indentName, StatusBar } = await import("../src/view/StatusBar");
+const { applyTheme } = await import("../src/view/themes/themes");
 
 type RpcHandler = (method: string, args: unknown[]) => unknown | Promise<unknown>;
 let rpcHandler: RpcHandler = () => null;
@@ -432,33 +649,84 @@ const pushed = <K extends keyof BackendEvents>(event: K, payload: BackendEvents[
 	liveSocket!.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ event, payload }) }));
 };
 
+let hadWS = false;
+let hadLoc = false;
 let savedWS: typeof globalThis.WebSocket;
 let savedLoc: unknown;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, rel), "utf8").replace(/\r\n/g, "\n");
 
+/** Captures Solid 2.0.3 dev runtime diagnostics during live createRoot mounts. */
+async function captureSolidDiagnostics(fn: () => Promise<void> | void): Promise<string[]> {
+	const found: string[] = [];
+	const origWarn = console.warn;
+	const origErr = console.error;
+	const check = (args: unknown[]) => {
+		const msg = args.map(String).join(" ");
+		if (
+			msg.includes("STRICT_READ_UNTRACKED") ||
+			msg.includes("PRIMITIVE_IN_EFFECT_CALLBACK") ||
+			msg.includes("REACTIVE_WRITE_IN_OWNED_SCOPE") ||
+			msg.includes("ReferenceError") ||
+			msg.includes("TypeError")
+		) {
+			found.push(msg);
+		}
+	};
+	console.warn = (...args: unknown[]) => check(args);
+	console.error = (...args: unknown[]) => check(args);
+	try {
+		await fn();
+	} finally {
+		console.warn = origWarn;
+		console.error = origErr;
+	}
+	return found;
+}
+
 async function connectRpc() {
+	hadWS = "WebSocket" in globalThis;
+	hadLoc = "location" in globalThis;
 	savedWS = globalThis.WebSocket;
 	savedLoc = (globalThis as any).location;
 	(globalThis as any).WebSocket = TestRpcSocket;
 	(globalThis as any).location = { protocol: "http:", host: "127.0.0.1:5196" };
 	failNextConnect = false;
-	await connect();
+	try {
+		await connect();
+	} catch (err) {
+		if (hadWS) (globalThis as any).WebSocket = savedWS;
+		else delete (globalThis as any).WebSocket;
+		if (hadLoc) (globalThis as any).location = savedLoc;
+		else delete (globalThis as any).location;
+		throw err;
+	}
 }
 
 async function disconnectRpc() {
-	resetView();
-	failNextConnect = true;
-	await connect().catch(() => {});
-	failNextConnect = false;
-	(globalThis as any).WebSocket = savedWS;
-	(globalThis as any).location = savedLoc;
+	try {
+		resetView();
+		failNextConnect = true;
+		await connect().catch(() => {});
+		failNextConnect = false;
+	} finally {
+		if (hadWS) (globalThis as any).WebSocket = savedWS;
+		else delete (globalThis as any).WebSocket;
+		if (hadLoc) (globalThis as any).location = savedLoc;
+		else delete (globalThis as any).location;
+	}
 }
 
 function resetView() {
+	closeReview();
+	resetGrammarForTest();
+	clearEditorViewStates();
 	for (const doc of [...documents.values()]) doc.model?.dispose?.();
 	documents.clear();
 	fakeModels.clear();
+	createdEditors.length = 0;
+	editors.length = 0;
+	definedThemes.clear();
 	storage.clear();
 	forgetKeptRecord();
 	session.reset();
@@ -470,6 +738,7 @@ function resetView() {
 		s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: false }] };
 		s.groups = [{ tabs: [], active: null }];
 		s.activeGroup = 0;
+		s.centerView = "editors";
 		s.dirty = {};
 		s.conflicts = {};
 		s.messages = [];
@@ -479,6 +748,14 @@ function resetView() {
 	});
 	flush();
 }
+
+afterAll(() => {
+	resetView();
+	for (const [k, existed, val] of savedGlobals) {
+		if (existed) (globalThis as any)[k] = val;
+		else delete (globalThis as any)[k];
+	}
+});
 
 describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", () => {
 	beforeAll(connectRpc);
@@ -1477,17 +1754,23 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 		expect(await formatNonSslModel(mdModel)).toBe("unchanged");
 		expect(await formatFenceInModel(mdModel, 4)).toBe("none");
 
-		// KNOB-06 & REQ-24: EditorGroup display knobs & schemaHover/copyForDesigner contracts present and gated.
-		const editorSrc = readSrc("../src/view/editor/EditorGroup.tsx");
-		expect(editorSrc).toContain("MINIMAP_FROM");
-		expect(editorSrc).toContain("wordWrap");
-		expect(editorSrc).toContain("inlayHints");
-		expect(editorSrc).toContain("ctrlClickAddsCursor");
-		expect(editorSrc).toContain("rulerColumns");
-		const schemaSrc = readSrc("../src/view/editor/schemaHover.ts");
-		expect(schemaSrc).toContain("hasSchemaTables");
-		const cmdSrc = readSrc("../src/view/commands.ts");
-		expect(cmdSrc).toContain("copyForDesigner");
+		// REQ-24: schemaHover gates LSP lexical queries when no schema tables exist in the workspace (zero extra LSP calls).
+		const sslHover = getSchemaHoverProviders().hover.ssl;
+		expect(sslHover).toBeDefined();
+		let lspReqCalls = 0;
+		const origReq = session.request;
+		(session as any).request = async () => {
+			lspReqCalls++;
+			return null;
+		};
+		const plainSsl = createFakeModel("ORDERS := 1;\n", "ssl", makeUri("file", "/ws/plain.ssl"));
+		try {
+			expect(await sslHover!.provideHover(plainSsl, { lineNumber: 1, column: 2 } as any, { isCancellationRequested: false } as any)).toBeNull();
+			expect(lspReqCalls).toBe(0);
+		} finally {
+			(session as any).request = origReq;
+			plainSsl.dispose();
+		}
 	});
 
 	test("[REQ-22] [STATE-09] [STATE-10] [STATE-11] Seeded editor tabs/splits/pin/untitled/language state machine maintains all invariants", async () => {
@@ -1921,7 +2204,8 @@ describe("QA Pass 1 Ratchets & View Pairwise Matrix (formatOnSave x indentOnType
 				try {
 					cb!({ changes: [{ text: "\n", rangeLength: 0 }], isUndoing: false, isRedoing: false, isFlush: false });
 					await sleep(15);
-					expect(indentFormatCalls).toBe(row.indentOnType && row.lspAnswering ? 1 : 0);
+					// D4 ratchet: read-only files MUST NOT dispatch wasted LSP formatting calls on type!
+					expect(indentFormatCalls).toBe(!row.readOnly && row.indentOnType && row.lspAnswering ? 1 : 0);
 				} finally {
 					disp.dispose();
 					indentModel.dispose();
@@ -1933,4 +2217,579 @@ describe("QA Pass 1 Ratchets & View Pairwise Matrix (formatOnSave x indentOnType
 			}
 		},
 	);
+});
+
+describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)", () => {
+	beforeAll(connectRpc);
+	afterAll(disconnectRpc);
+	beforeEach(resetView);
+
+	test("[REQ-04] [REQ-07] D1: applyTheme() on Split Warm defines WCAG AA (>= 4.5:1) Monaco suggest widget highlight colors", () => {
+		for (const material of ["walnut", "moss", "clay", "steel", "veridian"] as const) {
+			applyTheme(generateOklchTheme("split", material));
+			const theme = definedThemes.get("studio");
+			expect(theme).toBeDefined();
+			const c = theme.colors as Record<string, string>;
+			const bg = c["editorSuggestWidget.background"]!;
+			const selBg = c["editorSuggestWidget.selectedBackground"]!;
+			const hl = c["editorSuggestWidget.highlightForeground"]!;
+			const focusHl = c["editorSuggestWidget.focusHighlightForeground"]!;
+			expect(contrast(hl, bg), `split:${material} hl vs bg`).toBeGreaterThanOrEqual(4.5);
+			expect(contrast(hl, selBg), `split:${material} hl vs selBg`).toBeGreaterThanOrEqual(4.5);
+			expect(contrast(focusHl, bg), `split:${material} focusHl vs bg`).toBeGreaterThanOrEqual(4.5);
+			expect(contrast(focusHl, selBg), `split:${material} focusHl vs selBg`).toBeGreaterThanOrEqual(4.5);
+		}
+	});
+
+	test("[REQ-10] [REQ-13] [REQ-24] [KNOB-02] [KNOB-04] [CTR-12] D2 & D4: multi-root indentOnType, Markdown SSL fence format, and Copy for Designer forward Secondary folderRoot and respect per-folder indentOnType + RO guard", async () => {
+		const folderA = "/ws/primary";
+		const folderB = "/ws/secondary";
+		const folderRo = "/ws/locked";
+		rpcHandler = (method, args) => {
+			if (method === "settings") {
+				const scope = args[0] as string | undefined;
+				if (scope === folderB) {
+					return {
+						effective: { ...structuredClone(DEFAULT_SETTINGS), indentOnType: true, ssl: { format: { maxLineLength: 120 } } },
+						user: {},
+						workspace: {},
+						folder: { indentOnType: true, ssl: { format: { maxLineLength: 120 } } },
+					};
+				}
+				return {
+					effective: { ...structuredClone(DEFAULT_SETTINGS), indentOnType: false },
+					user: {},
+					workspace: {},
+				};
+			}
+			if (method === "themes") return [];
+			if (method === "formatDocument") return { ok: true, text: (args[0] as any).text, changed: false, formatter: "prettier" };
+			if (method === "clipboard") return true;
+			return null;
+		};
+		setState((s) => {
+			s.workspace = {
+				root: folderA,
+				name: "Multi",
+				workspaceFile: "/ws/Multi.ssl-workspace",
+				folders: [
+					{ path: folderA, name: "Primary", primary: true, readOnly: false },
+					{ path: folderB, name: "Secondary", primary: false, readOnly: false },
+					{ path: folderRo, name: "Locked", primary: false, readOnly: true },
+				],
+			};
+			s.lsp = { state: "running" };
+		});
+		flush();
+		await loadSettings();
+
+		const calls: { name?: string; folderRoot?: string }[] = [];
+		const origFormatText = session.formatText;
+		const origAnsweringDesc = Object.getOwnPropertyDescriptor(session, "answering");
+		Object.defineProperty(session, "answering", { configurable: true, get: () => true });
+		(session as any).formatText = async (text: string, _opts: any, name?: string, folderRoot?: string) => {
+			calls.push({ name, folderRoot });
+			return text;
+		};
+
+		try {
+			// 1. Per-folder indentOnType: Primary (false) -> 0 calls; Secondary (true) -> forwards folderB; Locked (RO) -> 0 calls.
+			for (const [filePath, expectCalls, expectRoot] of [
+				[`${folderA}/a.ssl`, 0, undefined],
+				[`${folderB}/b.ssl`, 1, folderB],
+				[`${folderRo}/ro.ssl`, 0, undefined],
+			] as const) {
+				calls.length = 0;
+				const model = createFakeModel(":IF a;\n\n:ENDIF;\n", "ssl", makeUri("file", filePath));
+				let onChange: ((e: any) => void) | null = null;
+				const ed: any = {
+					getModel: () => model,
+					hasTextFocus: () => true,
+					getOption: () => false,
+					getSelections: () => [new FakeSelection(2, 1, 2, 1)],
+					onDidChangeModelContent: (fn: (e: any) => void) => {
+						onChange = fn;
+						return { dispose() {} };
+					},
+					executeEdits: () => true,
+				};
+				const disp = installFormatterIndent(ed);
+				try {
+					onChange!({ changes: [{ text: "\n", rangeLength: 0 }], isUndoing: false, isRedoing: false, isFlush: false });
+					await sleep(15);
+					expect(calls.length, filePath).toBe(expectCalls);
+					if (expectRoot) expect(calls[0]?.folderRoot).toBe(expectRoot);
+				} finally {
+					disp.dispose();
+					model.dispose();
+				}
+			}
+
+			// 2. Markdown SSL code fence formatting in Secondary folder forwards folderB.
+			calls.length = 0;
+			const mdModel = createFakeModel("# Guide\n\n```ssl\nx:=1;\n```\n", "markdown", makeUri("file", `${folderB}/guide.md`));
+			try {
+				await provideNonSslDocumentFormattingEdits(mdModel, { tabSize: 2, insertSpaces: true });
+				expect(calls.length).toBe(1);
+				expect(calls[0]?.folderRoot).toBe(folderB);
+			} finally {
+				mdModel.dispose();
+			}
+
+			// 3. Copy for Designer in Secondary folder forwards both file name and folderB.
+			calls.length = 0;
+			const secPath = `${folderB}/rule.ssl`;
+			const secModel = createFakeModel(":PROCEDURE Run;\n\tx := 1;\n:ENDPROC;\n", "ssl", makeUri("file", secPath));
+			documents.set(secPath, { path: secPath, model: secModel, savedVersion: 1, savedText: secModel.getValue(), mtime: 1, encoding: "utf-8" });
+			const fakeEd = createFakeEditor({ model: secModel });
+			editors[0] = fakeEd;
+			setState((s) => {
+				s.groups = [{ tabs: [secPath], active: secPath, mode: "text" }];
+				s.activeGroup = 0;
+			});
+			flush();
+			try {
+				runCommand("copy-designer");
+				await sleep(20);
+				expect(calls.length).toBe(1);
+				expect(calls[0]?.name).toBe(secPath);
+				expect(calls[0]?.folderRoot).toBe(folderB);
+			} finally {
+				secModel.dispose();
+			}
+		} finally {
+			(session as any).formatText = origFormatText;
+			if (origAnsweringDesc) Object.defineProperty(session, "answering", origAnsweringDesc);
+			else delete (session as any).answering;
+		}
+	});
+
+	test("[REQ-07] [REQ-13] [CTR-12] D3: MenuBar disables mutating command-backed File/Edit items on Secondary RO & Nested RO files, wrapInRegion guards mid-prompt RO lock, and app.wrap-region requires !editorReadonly", async () => {
+		const primary = "/ws/primary";
+		const secRo = "/ws/sec-ro";
+		const nestedRo = "/ws/primary/locked";
+		const rwFile = `${primary}/ok.ssl`;
+		const secFile = `${secRo}/lib.ssl`;
+		const nestedFile = `${nestedRo}/policy.ssl`;
+
+		for (const p of [rwFile, secFile, nestedFile]) {
+			const m = createFakeModel(":DECLARE x;\nx := 1;\n", "ssl", makeUri("file", p));
+			documents.set(p, { path: p, model: m, savedVersion: 1, savedText: m.getValue(), mtime: 1, encoding: "utf-8" });
+		}
+		setState((s) => {
+			s.workspace = {
+				root: primary,
+				name: "Multi",
+				workspaceFile: "/ws/Multi.ssl-workspace",
+				folders: [
+					{ path: primary, name: "Primary", primary: true, readOnly: false },
+					{ path: secRo, name: "SharedLib", primary: false, readOnly: true },
+					{ path: nestedRo, name: "LockedPolicies", primary: false, readOnly: true },
+				],
+			};
+			s.groups = [{ tabs: [rwFile, secFile, nestedFile], active: secFile, mode: "text" }];
+			s.activeGroup = 0;
+			s.centerView = "editors";
+		});
+		flush();
+
+		const flattenItems = (list: ReturnType<typeof itemsOf>) => {
+			const out = new Map<string, { why?: string }>();
+			const walk = (entries: ReturnType<typeof itemsOf>) => {
+				for (const item of entries) {
+					if (item === "separator") continue;
+					if (item.kind === "submenu") walk(item.children);
+					else out.set(item.label, item);
+				}
+			};
+			walk(list);
+			return out;
+		};
+		const fileMenu = MENU_BAR.find((m) => m.name === "File")!;
+		const editMenu = MENU_BAR.find((m) => m.name === "Edit")!;
+		const mutatingLabels = [
+			"Save",
+			"Format document",
+			"Wrap in region…",
+			"Insert template…",
+			"Insert / update table of contents",
+			"Format code block",
+		];
+
+		// Both Secondary RO and Nested RO must disable every mutating command-backed item while keeping safe copy commands enabled.
+		for (const roPath of [secFile, nestedFile]) {
+			setState((s) => { s.groups[0]!.active = roPath; });
+			flush();
+			const byLabel = new Map([...flattenItems(itemsOf(fileMenu.entries, null)), ...flattenItems(itemsOf(editMenu.entries, null))]);
+			for (const label of mutatingLabels) {
+				expect(byLabel.get(label)?.why, `${roPath}: ${label} should be disabled`).toContain("read-only");
+			}
+			expect(byLabel.get("Copy for Designer")?.why ?? "").toBe("");
+			expect(byLabel.get("Copy Markdown code citation")?.why ?? "").toBe("");
+		}
+
+		// Writable file re-enables all mutating items.
+		setState((s) => { s.groups[0]!.active = rwFile; });
+		flush();
+		const rwByLabel = new Map([...flattenItems(itemsOf(fileMenu.entries, null)), ...flattenItems(itemsOf(editMenu.entries, null))]);
+		for (const label of mutatingLabels) {
+			expect(rwByLabel.get(label)?.why ?? "", `writable ${label}`).toBe("");
+		}
+
+		// Mid-prompt read-only lock race in wrapInRegion(): locking folder while ask() is open aborts edit safely.
+		const rwDoc = documents.get(rwFile)!;
+		const beforeText = rwDoc.model.getValue();
+		const fakeEd = createFakeEditor({ model: rwDoc.model });
+		fakeEd._setSelection(new FakeSelection(1, 1, 2, 7));
+		editors[0] = fakeEd;
+		let resolveAsk!: (v: string | null) => void;
+		askHandler = () =>
+			new Promise<string | null>((r) => {
+				resolveAsk = r;
+			}) as any;
+		runCommand("wrap-region");
+		await sleep(10);
+		// Flip Primary to read-only while dialog is still awaiting user input!
+		setState((s) => {
+			s.workspace = {
+				...s.workspace!,
+				folders: s.workspace!.folders!.map((f) => (f.path === primary ? { ...f, readOnly: true } : f)),
+			};
+		});
+		flush();
+		resolveAsk("CriticalRegion");
+		await sleep(20);
+		flush();
+		expect(rwDoc.model.getValue()).toBe(beforeText);
+		expect(snapshot(state).messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// Mounted EditorGroup registers app.wrap-region with precondition "!editorReadonly".
+		const dispose = createRoot((d) => {
+			EditorGroup({ index: 0 });
+			return d;
+		});
+		try {
+			flush();
+			const mounted = createdEditors.at(-1)!;
+			const wrapAction = mounted._actions.find((a: any) => a.id === "app.wrap-region");
+			expect(wrapAction).toBeDefined();
+			expect(wrapAction.precondition).toBe("!editorReadonly");
+		} finally {
+			dispose();
+		}
+	});
+
+	test("[REQ-10] [REQ-14] [REQ-22] [REQ-23] [KNOB-03] [KNOB-06] D5 & D6: real Solid 2.0.3 createRoot mounts of EditorGroup/CenterTabStrip/FileView/StatusBar/MenuBar emit 0 dev warnings, survive split-shrink, apply per-folder split settings, and capture pickSqlDialect path before await", async () => {
+		const primary = "/ws/primary";
+		const secondary = "/ws/secondary";
+		const pFile = `${primary}/main.ssl`;
+		const sFile = `${secondary}/util.ssl`;
+		const sSql = `${secondary}/query.sql`;
+		const pSql = `${primary}/local.sql`;
+		const imgFile = `${secondary}/assets/logo.png`;
+
+		const savedDialectCalls: { scope: string; patch: Record<string, unknown>; folderRoot?: string }[] = [];
+		let secDialect = "postgresql";
+		rpcHandler = (method, args) => {
+			if (method === "settings") {
+				const scope = args[0] as string | undefined;
+				if (scope === secondary) {
+					return {
+						effective: {
+							...structuredClone(DEFAULT_SETTINGS),
+							fontSize: 16,
+							minimap: false,
+							wordWrap: true,
+							inlayHints: false,
+							indentOnType: true,
+							ctrlClickAddsCursor: false,
+							rulers: true,
+							rulerMargin: 10,
+							sqlDialect: secDialect as any,
+							ssl: { format: { maxLineLength: 120 } },
+						},
+						user: {},
+						workspace: {},
+						folder: { wordWrap: true, indentOnType: true, sqlDialect: secDialect, ssl: { format: { maxLineLength: 120 } } },
+					};
+				}
+				return {
+					effective: {
+						...structuredClone(DEFAULT_SETTINGS),
+						fontSize: 13,
+						minimap: true,
+						wordWrap: false,
+						inlayHints: true,
+						indentOnType: false,
+						ctrlClickAddsCursor: true,
+						rulers: true,
+						rulerMargin: 10,
+						sqlDialect: "tsql",
+						ssl: { format: { maxLineLength: 90 } },
+					},
+					user: {},
+					workspace: {},
+				};
+			}
+			if (method === "themes") return [];
+			if (method === "saveSettings") {
+				const [scope, patch, folderRoot] = args as [string, Record<string, unknown>, string | undefined];
+				savedDialectCalls.push({ scope, patch, folderRoot });
+				if (scope === "folder" && folderRoot === secondary && typeof patch.sqlDialect === "string") secDialect = patch.sqlDialect;
+				return { ...structuredClone(DEFAULT_SETTINGS), sqlDialect: secDialect as any };
+			}
+			if (method === "linksTo") return [];
+			if (method === "image") return { type: "image/png", base64: "AA==" };
+			return null;
+		};
+
+		for (const [p, lang, txt] of [
+			[pFile, "ssl", ":RETURN 1;\n"],
+			[sFile, "ssl", ":RETURN 2;\n"],
+			[sSql, "sql", "SELECT 1;\n"],
+			[pSql, "sql", "SELECT 2;\n"],
+		] as const) {
+			const m = createFakeModel(txt, lang, makeUri("file", p));
+			documents.set(p, { path: p, model: m, savedVersion: 1, savedText: txt, mtime: 1, encoding: "utf-8" });
+		}
+		documents.set(imgFile, {
+			path: imgFile,
+			model: createFakeModel("", "plaintext", makeUri("file", imgFile)),
+			savedVersion: 1,
+			savedText: "",
+			mtime: 1,
+			encoding: "utf-8",
+			binary: { image: "image/png", size: 128 },
+		});
+
+		setState((s) => {
+			s.workspace = {
+				root: primary,
+				name: "Multi",
+				workspaceFile: "/ws/Multi.ssl-workspace",
+				folders: [
+					{ path: primary, name: "Primary", primary: true, readOnly: false },
+					{ path: secondary, name: "Secondary", primary: false, readOnly: false },
+				],
+			};
+			s.groups = [
+				{ tabs: [pFile, pSql], active: pFile, mode: "text" },
+				{ tabs: [sFile, sSql], active: sFile, mode: "text" },
+			];
+			s.activeGroup = 0;
+		});
+		flush();
+		await loadSettings();
+
+		const diagnosticsOut = await captureSolidDiagnostics(async () => {
+			const dispose0 = createRoot((d) => {
+				EditorGroup({ index: 0 });
+				CenterTabStrip({ title: "Docs", icon: "book", onClose: () => {}, children: null });
+				FileView({ path: imgFile });
+				StatusBar();
+				MenuBar();
+				return d;
+			});
+			const dispose1 = createRoot((d) => {
+				EditorGroup({ index: 1 });
+				return d;
+			});
+			try {
+				flush();
+				await sleep(10);
+				// Verify per-folder Monaco options on Group 0 (Primary) vs Group 1 (Secondary)!
+				const ed0 = editors[0] as any;
+				const ed1 = editors[1] as any;
+				expect(ed0).toBeDefined();
+				expect(ed1).toBeDefined();
+				expect(ed0._opts.wordWrap).toBe("off");
+				expect(ed0._opts.inlayHints).toEqual({ enabled: "on" });
+				expect(ed0._opts.autoIndent).toBe("keep");
+				expect(ed0._opts.multiCursorModifier).toBe("ctrlCmd");
+				expect(ed0._opts.minimap).toEqual({ enabled: true });
+				expect(ed0._opts.rulers.some((r: any) => r.column === 90)).toBe(true);
+
+				expect(ed1._opts.wordWrap).toBe("on");
+				expect(ed1._opts.inlayHints).toEqual({ enabled: "off" });
+				expect(ed1._opts.autoIndent).toBe("full");
+				expect(ed1._opts.multiCursorModifier).toBe("alt");
+				expect(ed1._opts.minimap).toEqual({ enabled: false });
+				expect(ed1._opts.rulers.some((r: any) => r.column === 120)).toBe(true);
+
+				// KNOB-06 behavioral check: narrowing Group 0 below MINIMAP_FROM (640px) hides minimap dynamically.
+				ed0._setLayoutWidth(580);
+				flush();
+				expect(ed0._opts.minimap).toEqual({ enabled: false });
+				ed0._setLayoutWidth(720);
+				flush();
+				expect(ed0._opts.minimap).toEqual({ enabled: true });
+
+				// D6 split-shrink safety: shrink state.groups from 2 -> 1 and flush BEFORE disposing Group 1 root!
+				setState((s) => {
+					s.groups = [s.groups[0]!];
+					s.activeGroup = 0;
+				});
+				flush();
+				await sleep(10);
+
+				// D6 pickSqlDialectFor: switching active tab mid-await still updates the captured targetPath's folder!
+				let resolvePick!: (v: string | null) => void;
+				const pickPromise = pickSqlDialectFor(
+					sSql,
+					"postgresql",
+					{ x: 100, y: 100 },
+					async () =>
+						new Promise<string | null>((r) => {
+							resolvePick = r;
+						}),
+				);
+				setState((s) => {
+					s.groups[0]!.active = pSql;
+				});
+				flush();
+				resolvePick("MySQL");
+				expect(await pickPromise).toBe(true);
+				expect(savedDialectCalls.length).toBe(1);
+				expect(savedDialectCalls[0]).toEqual({ scope: "folder", patch: { sqlDialect: "mysql" }, folderRoot: secondary });
+			} finally {
+				dispose1();
+				dispose0();
+			}
+		});
+		expect(diagnosticsOut).toEqual([]);
+	});
+
+	test("[REQ-13] [REQ-15] [ERR-06] D7: offline JSON fallback skips .ssl-workspace and .code-workspace JSONC files", async () => {
+		rpcHandler = (method) => {
+			if (method === "formatDocument") throw new Error("RPC offline");
+			return null;
+		};
+		// Even on valid single-line JSON inside `.ssl-workspace` / `.code-workspace`, offline strict formatJson() must NOT run.
+		const wsModel = createFakeModel('{"folders":[{"path":"."}]}', "json", makeUri("file", "/ws/team.ssl-workspace"));
+		const codeWsModel = createFakeModel('// comment\n{"folders":[{"path":"."}]}\n', "json", makeUri("file", "/ws/team.code-workspace"));
+		const plainJsonModel = createFakeModel('{"a":1}', "json", makeUri("file", "/ws/plain.json"));
+		try {
+			expect(await provideNonSslDocumentFormattingEdits(wsModel, { tabSize: 2, insertSpaces: true })).toEqual([]);
+			expect(await provideNonSslDocumentFormattingEdits(codeWsModel, { tabSize: 2, insertSpaces: true })).toEqual([]);
+			flush();
+			expect(snapshot(state).messages.some((m) => m.kind === "error" && /Could not format team\.ssl-workspace/i.test(m.text))).toBe(true);
+			expect(snapshot(state).messages.some((m) => m.kind === "error" && /Could not format team\.code-workspace/i.test(m.text))).toBe(true);
+			// Plain .json still retains its offline zero-dependency fallback.
+			const plainEdits = await provideNonSslDocumentFormattingEdits(plainJsonModel, { tabSize: 2, insertSpaces: true });
+			expect(plainEdits.length).toBeGreaterThan(0);
+		} finally {
+			wsModel.dispose();
+			codeWsModel.dispose();
+			plainJsonModel.dispose();
+		}
+	});
+
+	test("[REQ-23] D8: FileView Markdown image embed resolves owning Secondary folder root in multi-root workspaces", async () => {
+		const primary = "/ws/primary";
+		const secondary = "/ws/secondary";
+		setState((s) => {
+			s.workspace = {
+				root: primary,
+				name: "Multi",
+				workspaceFile: "/ws/Multi.ssl-workspace",
+				folders: [
+					{ path: primary, name: "Primary", primary: true, readOnly: false },
+					{ path: secondary, name: "Secondary", primary: false, readOnly: false },
+				],
+			};
+		});
+		flush();
+		const mod = (await import("../src/view/editor/FileView")) as typeof import("../src/view/editor/FileView") & {
+			markdownEmbedForPath?: (path: string) => string;
+		};
+		expect(typeof mod.markdownEmbedForPath).toBe("function");
+		expect(mod.markdownEmbedForPath!(`${secondary}/assets/logo.png`)).toBe("![logo](/assets/logo.png)");
+		expect(mod.markdownEmbedForPath!(`${primary}/img/hero.png`)).toBe("![hero](/img/hero.png)");
+		// Pure helper still safe outside workspace
+		expect(markdownEmbedFor(primary, "/outside/pic.png")).toBe("![pic](/pic.png)");
+	});
+
+	test("[REQ-24] [ERR-14] D9: schemaHover refreshes modelSymbolCache across close/reopen at versionId=1 and guards model.isDisposed() before & after awaits", async () => {
+		const schemaProviders = getSchemaHoverProviders();
+		setState((s) => {
+			s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: false }] };
+			s.lsp = { state: "running" };
+		});
+		flush();
+
+		let symCalls = 0;
+		const origDocSyms = session.documentSymbols;
+		let currentProcName = "ProcOld";
+		(session as any).documentSymbols = async () => {
+			symCalls++;
+			return [
+				{
+					name: currentProcName,
+					detail: "",
+					kind: 11,
+					tags: [],
+					range: new FakeRange(1, 1, 3, 10),
+					selectionRange: new FakeRange(1, 12, 1, 19),
+					children: [],
+				},
+			];
+		};
+
+		try {
+			const lensProvider = schemaProviders.codeLens;
+			expect(lensProvider).toBeDefined();
+			const token = { isCancellationRequested: false } as any;
+			const uri = makeUri("file", "/ws/reopen.ssl");
+
+			// 1. Open model v1 -> populates cache with ProcOld
+			const model1 = createFakeModel(":PROCEDURE ProcOld;\n:ENDPROC;\n", "ssl", uri);
+			await lensProvider!.provideCodeLenses(model1, token);
+			expect(symCalls).toBe(1);
+			// Same model + same versionId hits cache (no second LSP request)
+			await lensProvider!.provideCodeLenses(model1, token);
+			expect(symCalls).toBe(1);
+
+			// 2. Dispose model1 and reopen new model2 at the SAME path (also versionId === 1!) -> MUST re-fetch, not serve stale cache!
+			model1.dispose();
+			currentProcName = "ProcNew";
+			const model2 = createFakeModel(":PROCEDURE ProcNew;\n:ENDPROC;\n", "ssl", uri);
+			await lensProvider!.provideCodeLenses(model2, token);
+			expect(symCalls).toBe(2);
+
+			// 3. Disposed model on entry to hover/definition/completion providers returns cleanly without throwing
+			model2.dispose();
+			const pos = { lineNumber: 1, column: 5 } as any;
+			const sslHover = schemaProviders.hover.ssl;
+			const sslDef = schemaProviders.definition.ssl;
+			const sslComp = schemaProviders.completion.ssl;
+			expect(sslHover).toBeDefined();
+			expect(sslDef).toBeDefined();
+			expect(sslComp).toBeDefined();
+			// Make disposed model throw if getLineContent is erroneously called without isDisposed() check
+			model2.getLineContent = () => {
+				throw new Error("Model is disposed!");
+			};
+			expect(await sslHover!.provideHover(model2, pos, token)).toBeNull();
+			expect(await sslDef!.provideDefinition(model2, pos, token)).toBeNull();
+			expect(await sslComp!.provideCompletionItems(model2, pos, {} as any, token)).toEqual({ suggestions: [] });
+		} finally {
+			(session as any).documentSymbols = origDocSyms;
+		}
+	});
+
+	test("[REQ-17] D10: editorKeys.ts detects macOS dynamically instead of freezing platform at module import", () => {
+		const origNav = (globalThis as any).navigator;
+		try {
+			(globalThis as any).navigator = { platform: "Linux x86_64" };
+			const linuxKeys = liveKeysNow();
+			expect(Object.keys(linuxKeys).some((k) => k.startsWith("ctrl+"))).toBe(true);
+			expect(Object.keys(linuxKeys).some((k) => k.startsWith("cmd+"))).toBe(false);
+
+			(globalThis as any).navigator = { platform: "MacIntel" };
+			const macKeys = liveKeysNow();
+			expect(Object.keys(macKeys).some((k) => k.startsWith("cmd+"))).toBe(true);
+		} finally {
+			(globalThis as any).navigator = origNav;
+		}
+	});
 });

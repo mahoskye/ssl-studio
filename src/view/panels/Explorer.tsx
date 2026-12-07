@@ -27,8 +27,10 @@ import {
 	isPrimaryReadOnly,
 	isUntitled,
 	notify,
+	onWorkspaceFullReset,
 	openFile,
 	openToSide,
+	primaryFolder,
 	readOnlyFolderForPath,
 	relativeInWorkspace,
 	removeWorkspaceFolder,
@@ -99,6 +101,17 @@ import { Menu } from "../Menu";
 import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
 import { recall, remember } from "../graph/canvas";
 
+/** Canonical UI identity key for Explorer paths so Windows drive casing (`C:\...` vs `c:\...`) and slashes match across Monaco, Node, and DOM `[data-row]`. */
+export function explorerPathKey(path: string): string {
+	const canon = canonical(path);
+	if (/^[a-zA-Z]:[\\/]/.test(canon)) {
+		return canon[0]!.toLowerCase() + canon.slice(1).replace(/\//g, "\\");
+	}
+	return canon;
+}
+
+const sameExplorerPath = (a: string, b: string) => explorerPathKey(a) === explorerPathKey(b);
+
 /** Optional subfolder scope for Explorer (e.g. browsing a ticket bundle folder without workspace clutter). */
 const [scopedFolder, setScopedFolder] = createSignal<{ path: string; label?: string } | null>(null);
 
@@ -106,9 +119,7 @@ const [scopedFolder, setScopedFolder] = createSignal<{ path: string; label?: str
 export function retargetScopedFolder(from: string, to: string | null, label?: string) {
 	const cur = scopedFolder();
 	if (!cur) return;
-	const curCanon = canonical(cur.path);
-	const fromCanon = canonical(from);
-	if (curCanon === fromCanon || isInside(fromCanon, curCanon)) {
+	if (sameExplorerPath(cur.path, from) || isInside(from, cur.path)) {
 		if (!to) {
 			setScopedFolder(null);
 		} else {
@@ -121,14 +132,25 @@ export function retargetScopedFolder(from: string, to: string | null, label?: st
 const [expanded, setExpanded] = createSignal<Set<string>>(new Set());
 const toggle = (path: string) =>
 	setExpanded((set) => {
+		const key = explorerPathKey(path);
 		const next = new Set(set);
-		next.has(path) ? next.delete(path) : next.add(path);
+		next.has(key) ? next.delete(key) : next.add(key);
 		return next;
 	});
 /** The workspace whose open folders were last brought back from what was kept. */
 let recalledFor: string | undefined;
-/** The last workspace root observed by Explorer, used to clear stale cut/copy state on workspace switch. */
-let lastWorkspaceRoot: string | undefined;
+/** The last workspace key observed by Explorer, used to clear stale cut/copy state on workspace switch without clobbering live Primary promotions. */
+let lastWorkspaceKey: string | null | undefined;
+/** Monotonic epoch bumped on full workspace resets so in-flight async file ops abort cleanly if the workspace switches mid-prompt or mid-RPC. */
+let workspaceEpoch = 0;
+
+type ExplorerOpContext = { epoch: number; wsKey: string | null };
+function captureExplorerOpContext(): ExplorerOpContext {
+	return { epoch: workspaceEpoch, wsKey: workspaceKey() };
+}
+function isExplorerOpCurrent(ctx: ExplorerOpContext): boolean {
+	return workspaceEpoch === ctx.epoch && workspaceKey() === ctx.wsKey && Boolean(state.workspace);
+}
 /** Explorer accordion section names backed by `localStorage`. */
 export type ExplorerSectionKey = "openEditors" | "workspace" | "outline";
 
@@ -154,8 +176,8 @@ export function persistExplorerTreeIfAllowed(
 	return true;
 }
 
-/** Prompt hook used by `create()` (defaults to `ask`; overridable in headless tests without touching DialogQueue). */
-export const explorerPrompts = { ask };
+/** Prompt hooks used by Explorer file actions (defaulting to `ask`/`choose`; overridable in headless tests without touching DialogQueue). */
+export const explorerPrompts = { ask, choose };
 
 /** Maps Ctrl/Cmd chord keys on an Explorer row to Cut/Copy/Paste (by key letter or physical key code). */
 export function explorerChordAction(key: string, code: string): Action | null {
@@ -185,9 +207,9 @@ export function hasOpenExplorerFolders(
 		return false;
 	}
 	const base = scopedPath ?? roots[0]!;
-	const baseCanon = canonical(base);
+	const baseKey = explorerPathKey(base);
 	for (const p of expandedPaths) {
-		if (canonical(p) !== baseCanon && isInside(base, p)) return true;
+		if (explorerPathKey(p) !== baseKey && isInside(base, p)) return true;
 	}
 	return false;
 }
@@ -224,12 +246,14 @@ export function reconcileExplorerWorkspace(input: ExplorerReconcileInput): Explo
 		return { recalledFor: undefined, expanded: new Set<string>(), seenMultiRoots: new Set<string>(), clip: null, scoped: null };
 	}
 	const isMulti = roots.length > 1;
+	const rootKeys = roots.map(explorerPathKey);
+	const rootKeySet = new Set(rootKeys);
 	const keyChanged = input.recalledFor !== undefined && input.recalledFor !== key;
 	const normalizeExpanded = (paths: Iterable<string>): string[] => {
-		const pruned = prunePathsToRoots(paths, roots);
+		const pruned = prunePathsToRoots(paths, roots).map(explorerPathKey);
 		if (isMulti) return pruned;
-		const rootCanon = canonical(roots[0]!);
-		return pruned.filter((p) => canonical(p) !== rootCanon);
+		const rootKey = rootKeys[0]!;
+		return pruned.filter((p) => p !== rootKey);
 	};
 	const nextClip =
 		keyChanged
@@ -241,21 +265,23 @@ export function reconcileExplorerWorkspace(input: ExplorerReconcileInput): Explo
 	if (keeps && input.recalledFor !== key) {
 		const savedForKey = recallTree(`tree:${key}`);
 		const kept = normalizeExpanded(openFolders(savedForKey ?? (key !== root ? recallTree(`tree:${root}`) : null), roots));
-		const autoOpen = isMulti && (!kept.length || savedForKey === null) ? [...roots] : [];
+		const autoOpen = isMulti && (!kept.length || savedForKey === null) ? rootKeys : [];
 		const carried = normalizeExpanded(input.expanded);
 		return {
 			recalledFor: key,
 			expanded: new Set([...kept, ...autoOpen, ...carried]),
-			seenMultiRoots: isMulti ? new Set(roots) : new Set<string>(),
+			seenMultiRoots: isMulti ? new Set(rootKeys) : new Set<string>(),
 			clip: nextClip,
 			scoped,
 		};
 	}
 
-	const nextSeen = isMulti ? new Set([...input.seenMultiRoots].filter((r) => roots.includes(r))) : new Set<string>();
+	const nextSeen = isMulti
+		? new Set([...input.seenMultiRoots].map(explorerPathKey).filter((r) => rootKeySet.has(r)))
+		: new Set<string>();
 	let nextExpanded = new Set(normalizeExpanded(input.expanded));
 	if (isMulti) {
-		const added = roots.filter((r) => !nextSeen.has(r));
+		const added = rootKeys.filter((r) => !nextSeen.has(r));
 		if (added.length) {
 			for (const r of added) nextSeen.add(r);
 			nextExpanded = new Set([...nextExpanded, ...added]);
@@ -450,13 +476,24 @@ const seenMultiRoots = new Set<string>();
 
 function EntryRow(props: { entry: Entry; depth: number }) {
 	const isDir = () => props.entry.kind === "dir";
-	const open = () => isDir() && expanded().has(props.entry.path);
+	const rowKey = () => explorerPathKey(props.entry.path);
+	const open = () => isDir() && expanded().has(rowKey());
 	const listing = useListing(() => open() && ([props.entry.path, state.treeVersion] as const));
 	const read = () => open() && listing.path === props.entry.path;
-	const selected = () => activePath() === canonical(props.entry.path);
+	const selected = () => {
+		const active = activePath();
+		return active !== null && sameExplorerPath(active, props.entry.path);
+	};
 	const size = () => level(props.entry.size, state.settings.limits.bytes);
 	const entry = (): Entry => ({ ...props.entry });
-	const isCut = () => clip()?.cut === true && clip()?.path === props.entry.path;
+	const isCut = () => {
+		const held = clip();
+		return Boolean(held?.cut && sameExplorerPath(held.path, props.entry.path));
+	};
+	const isDrop = () => {
+		const target = dropInto();
+		return isDir() && !readOnly() && target !== null && sameExplorerPath(target, props.entry.path);
+	};
 	const isDirty = () => !isDir() && Boolean(state.dirty[canonical(props.entry.path)]);
 	const readOnly = () => isPathReadOnly(props.entry.path);
 	const gitKind = () => (isDir() ? null : (gitKindMapForAll().get(canonical(props.entry.path)) ?? null));
@@ -464,11 +501,11 @@ function EntryRow(props: { entry: Entry; depth: number }) {
 		<>
 			<Row
 				role="treeitem"
-				key={props.entry.path}
+				key={rowKey()}
 				level={props.depth + 1}
 				expanded={isDir() ? open() : undefined}
 				selected={selected()}
-				classList={{ selected: selected(), cut: isCut(), "drop-into": isDir() && !readOnly() && dropInto() === props.entry.path }}
+				classList={{ selected: selected(), cut: isCut(), "drop-into": isDrop() }}
 				style={indent(props.depth)}
 				title={props.entry.path}
 				draggable={true}
@@ -556,27 +593,32 @@ function EntryRow(props: { entry: Entry; depth: number }) {
 }
 
 function WorkspaceRootRow(props: { folder: WorkspaceFolder }) {
-	const open = () => expanded().has(props.folder.path);
+	const rowKey = () => explorerPathKey(props.folder.path);
+	const open = () => expanded().has(rowKey());
 	const listing = useListing(() => open() && ([props.folder.path, state.treeVersion] as const));
 	const read = () => open() && listing.path === props.folder.path;
 	const entry = (): Entry => ({ name: props.folder.name, path: props.folder.path, kind: "dir", size: 0 });
 	const effectiveRo = () => isPathReadOnly(props.folder.path);
 	const blockerName = () => {
 		const b = readOnlyFolderForPath(props.folder.path);
-		return b && canonical(b.path) !== canonical(props.folder.path) ? b.name : null;
+		return b && !sameExplorerPath(b.path, props.folder.path) ? b.name : null;
+	};
+	const isDrop = () => {
+		const target = dropInto();
+		return !effectiveRo() && target !== null && sameExplorerPath(target, props.folder.path);
 	};
 	return (
 		<>
 			<Row
 				role="treeitem"
-				key={props.folder.path}
+				key={rowKey()}
 				level={1}
 				expanded={open()}
 				class="tree-row explorer-root"
 				classList={{
 					"is-primary": Boolean(props.folder.primary),
 					"is-readonly": effectiveRo(),
-					"drop-into": !effectiveRo() && dropInto() === props.folder.path,
+					"drop-into": isDrop(),
 				}}
 				style={indent(0)}
 				title={`${props.folder.name} — ${props.folder.path}${props.folder.primary ? " (Primary)" : ""}${effectiveRo() ? (blockerName() ? ` (Read-only via ${blockerName()})` : " (Read-only)") : ""}`}
@@ -643,11 +685,11 @@ function expandAncestorsOf(path: string, fallbackParent?: string) {
 	const owner = folderForPath(path);
 	const viewRoot = scope?.path ?? owner?.path ?? state.workspace?.root ?? "";
 	const includeRoot = !scope && isMultiRootWorkspace();
-	const above = viewRoot ? ancestorDirs(path, viewRoot, includeRoot) : [];
+	const above = viewRoot ? ancestorDirs(path, viewRoot, includeRoot).map(explorerPathKey) : [];
 	if (above.length) {
 		setExpanded((set) => new Set([...set, ...above]));
 	} else if (fallbackParent && includeRoot) {
-		setExpanded((set) => new Set(set).add(fallbackParent));
+		setExpanded((set) => new Set(set).add(explorerPathKey(fallbackParent)));
 	}
 }
 
@@ -657,13 +699,20 @@ async function create(parent: string, kind: "file" | "dir"): Promise<string | nu
 		notify(`Cannot create a ${kind === "file" ? "file" : "folder"} inside a read-only workspace folder.`, "error");
 		return null;
 	}
+	const opCtx = captureExplorerOpContext();
 	const name = (await explorerPrompts.ask(`${kind === "file" ? NEW_FILE : NEW_FOLDER} in ${baseName(parent)}`))?.trim();
-	if (!name) return null;
+	if (!name || !isExplorerOpCurrent(opCtx) || !isInsideWorkspace(parent)) return null;
 	const problem = nameProblem(name);
 	if (problem) return notify(problem, "error"), null;
 	const path = joinPath(parent, name);
+	if (isPathReadOnly(path)) {
+		notify(`Cannot create a ${kind === "file" ? "file" : "folder"} inside a read-only workspace folder.`, "error");
+		return null;
+	}
 	if (await heldFromBefore(path)) return null;
+	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(path) || isPathReadOnly(path)) return null;
 	await backend.create(path, kind);
+	if (!isExplorerOpCurrent(opCtx)) return null;
 	setWorkspaceSectionOpen(true);
 	expandAncestorsOf(path, parent);
 	void changed(path);
@@ -673,13 +722,12 @@ async function create(parent: string, kind: "file" | "dir"): Promise<string | nu
 
 /** Finds a ticket DocFile whose primary file or dedicated bundle folder matches `entry.path`. */
 function ticketDocForEntry(entry: Entry) {
-	const entryCanon = canonical(entry.path);
 	return docs().find(
 		(d) =>
 			d.exists &&
 			d.group === "tickets" &&
 			!isCatalog(d) &&
-			(canonical(d.path) === entryCanon || Boolean(d.ticketFolder && canonical(d.ticketFolder) === entryCanon)),
+			(sameExplorerPath(d.path, entry.path) || Boolean(d.ticketFolder && sameExplorerPath(d.ticketFolder, entry.path))),
 	);
 }
 
@@ -692,21 +740,27 @@ async function rename(entry: Entry): Promise<string | null> {
 		await renameTicket(ticketDoc);
 		return null;
 	}
-	const name = (await ask(`Rename ${entry.name}`, entry.name))?.trim();
-	if (!name || name === entry.name) return null;
+	const opCtx = captureExplorerOpContext();
+	const name = (await explorerPrompts.ask(`Rename ${entry.name}`, entry.name))?.trim();
+	if (!name || name === entry.name || !isExplorerOpCurrent(opCtx)) return null;
+	if (!isInsideWorkspace(entry.path) || holdsRoot(allWorkspaceRoots(), entry.path)) return null;
 	const problem = nameProblem(name);
 	if (problem) return notify(problem, "error"), null;
 	const to = joinPath(dirName(entry.path), name);
+	if (holdsRoot(allWorkspaceRoots(), to)) return notify("The workspace folder itself cannot be renamed from here.", "error"), null;
+	if (isPathReadOnly(entry.path) || isPathReadOnly(to)) return notify("Cannot rename files into or inside a read-only workspace folder.", "error"), null;
 	if (await heldFromBefore(to)) return null;
+	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(entry.path) || !isInsideWorkspace(to) || isPathReadOnly(entry.path) || isPathReadOnly(to)) return null;
 	// Snapshot docs before renaming so followNames has the exact pre-rename metadata without racing docs() refresh.
 	const beforeDocs = docs().slice();
 	await backend.rename(entry.path, to);
+	if (!isExplorerOpCurrent(opCtx)) return null;
 	// Open tabs follow the file, so saving one does not bring the old name back.
 	fileRenamed(entry.path, to);
-	setExpanded((set) => new Set(retarget(set, entry.path, to)));
+	setExpanded((set) => new Set(retarget(set, entry.path, to).map(explorerPathKey)));
 	expandAncestorsOf(to);
 	setClip((held) => held && { ...held, path: retarget([held.path], entry.path, to)[0]! });
-	retargetScopedFolder(entry.path, to, scopedFolder() && canonical(scopedFolder()!.path) === canonical(entry.path) ? baseName(to) : undefined);
+	retargetScopedFolder(entry.path, to, scopedFolder() && sameExplorerPath(scopedFolder()!.path, entry.path) ? baseName(to) : undefined);
 	void scriptsCameTo(to, entry.path, entry.kind);
 	void changed(entry.path, to);
 	void followRename(entry.path, to, beforeDocs);
@@ -723,16 +777,17 @@ async function trash(entry: Entry): Promise<string | null> {
 		await trashTicket(ticketDoc);
 		return "";
 	}
+	const opCtx = captureExplorerOpContext();
 	const what = entry.kind === "dir" ? `the folder ${entry.name} and everything in it` : entry.name;
 	// Pre-delete impact check: Markdown path links, [[wikilinks]], and unified governing docs (plans/specs/tickets/registries).
-	const entryCanon = canonical(entry.path);
-	const isSelf = (p: string) => canonical(p) === entryCanon || isInside(entry.path, p);
+	const isSelf = (p: string) => sameExplorerPath(p, entry.path) || isInside(entry.path, p);
 	const allDocs = docs();
 	const root = state.workspace.root;
 	const [incoming, allNames] = await Promise.all([
 		backend.linksTo(entry.path).catch(() => []),
 		backend.namesIn().catch(() => []),
 	]);
+	if (!isExplorerOpCurrent(opCtx)) return null;
 	const referencingDocs = new Set<string>();
 	for (const l of incoming) {
 		if (!isSelf(l.path)) referencingDocs.add(canonical(l.path));
@@ -792,12 +847,14 @@ async function trash(entry: Entry): Promise<string | null> {
 		(impactParts.length
 			? ` Warning: referenced by ${impactParts.join(" and ")}${referencingOtherDocs.length ? " (links, wikilinks, specs, or registries)" : ""}.`
 			: "") + siblingNote;
-	if ((await choose(`Move ${what} to the trash?${impact}`, [TRASH], { danger: TRASH })) !== TRASH) return null;
+	if ((await explorerPrompts.choose(`Move ${what} to the trash?${impact}`, [TRASH], { danger: TRASH })) !== TRASH) return null;
+	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(entry.path) || holdsRoot(allWorkspaceRoots(), entry.path) || isPathReadOnly(entry.path)) return null;
 	await backend.trash(entry.path);
+	if (!isExplorerOpCurrent(opCtx)) return null;
 	fileRemoved(entry.path);
 	// What was cut or copied and is now in the trash is no longer there to paste.
 	setClip((held) => (held && without([held.path], entry.path).length ? held : null));
-	setExpanded((set) => new Set(without(set, entry.path)));
+	setExpanded((set) => new Set(without(set, entry.path).map(explorerPathKey)));
 	setScopedFolder((cur) => (cur && without([cur.path], entry.path).length ? cur : null));
 	void changed(entry.path);
 	// Its row is going: the keyboard lands on the row that takes its place.
@@ -810,17 +867,21 @@ async function moveInto(from: { path: string; kind: "file" | "dir" }, into: stri
 	if (!roots.length) return null;
 	const problem = moveProblem(from.path, into, roots);
 	if (problem) return notify(problem), null;
-	if (isPathReadOnly(from.path)) return notify("Cannot move files out of a read-only workspace folder.", "error"), null;
-	if (isPathReadOnly(into)) return notify("Cannot move files into a read-only workspace folder.", "error"), null;
 	const name = baseName(from.path);
-	// A drop is easily made by a slip of the hand: it asks. A paste was asked for twice already.
-	if (options.ask && (await choose(`Move ${from.kind === "dir" ? `the folder ${name} and everything in it` : name} into ${baseName(into)}?`, ["Move"])) !== "Move") return null;
 	const to = joinPath(into, name);
+	if (isPathReadOnly(from.path)) return notify("Cannot move files out of a read-only workspace folder.", "error"), null;
+	if (isPathReadOnly(into) || isPathReadOnly(to)) return notify("Cannot move files into a read-only workspace folder.", "error"), null;
+	const opCtx = captureExplorerOpContext();
+	// A drop is easily made by a slip of the hand: it asks. A paste was asked for twice already.
+	if (options.ask && (await explorerPrompts.choose(`Move ${from.kind === "dir" ? `the folder ${name} and everything in it` : name} into ${baseName(into)}?`, ["Move"])) !== "Move") return null;
+	if (!isExplorerOpCurrent(opCtx) || moveProblem(from.path, into, allWorkspaceRoots()) || isPathReadOnly(from.path) || isPathReadOnly(into) || isPathReadOnly(to)) return null;
 	if (await heldFromBefore(to)) return null;
+	if (!isExplorerOpCurrent(opCtx) || moveProblem(from.path, into, allWorkspaceRoots()) || isPathReadOnly(from.path) || isPathReadOnly(into) || isPathReadOnly(to)) return null;
 	const beforeDocs = docs().slice();
 	await backend.rename(from.path, to);
+	if (!isExplorerOpCurrent(opCtx)) return null;
 	fileRenamed(from.path, to);
-	setExpanded((set) => new Set(retarget(set, from.path, to)));
+	setExpanded((set) => new Set(retarget(set, from.path, to).map(explorerPathKey)));
 	expandAncestorsOf(to, into);
 	setClip((held) => held && { ...held, path: retarget([held.path], from.path, to)[0]! });
 	retargetScopedFolder(from.path, to);
@@ -837,18 +898,23 @@ async function copyInto(from: { path: string; kind: "file" | "dir" }, into: stri
 	const problem = copyProblem(from.path, into, roots);
 	if (problem) return notify(problem), null;
 	if (isPathReadOnly(into)) return notify("Cannot copy files into a read-only workspace folder.", "error"), null;
+	const opCtx = captureExplorerOpContext();
 	// Names are compared without case: on Windows and on a Mac, two that differ only by case are one file.
 	const there = new Set((await backend.list(into)).map((entry) => entry.name.toLowerCase()));
+	if (!isExplorerOpCurrent(opCtx)) return null;
 	const taken = (name: string) => there.has(name.toLowerCase());
 	const name = baseName(from.path);
 	const to = joinPath(into, taken(name) ? copyName(name, taken, from.kind) : name);
+	if (isPathReadOnly(to)) return notify("Cannot copy files into a read-only workspace folder.", "error"), null;
 	if (await heldFromBefore(to)) return null;
+	if (!isExplorerOpCurrent(opCtx) || copyProblem(from.path, into, allWorkspaceRoots()) || isPathReadOnly(into) || isPathReadOnly(to)) return null;
 	await backend.copy(from.path, to);
+	if (!isExplorerOpCurrent(opCtx)) return null;
 	expandAncestorsOf(to, into);
 	void scriptsCameTo(to, undefined, from.kind);
 	void changed(to);
 	// The copy is of the file on disk: edits nobody saved are not in it, and that is said.
-	const unsaved = Object.keys(state.dirty).filter((path) => state.dirty[path] && (path === canonical(from.path) || isInside(from.path, path)));
+	const unsaved = Object.keys(state.dirty).filter((path) => state.dirty[path] && (sameExplorerPath(path, from.path) || isInside(from.path, path)));
 	if (unsaved.length) notify(`The copy is of what is saved: the unsaved changes in ${unsaved.length === 1 ? baseName(unsaved[0]!) : `${unsaved.length} files`} are not in it.`);
 	return to;
 }
@@ -859,18 +925,27 @@ async function paste(onto: Entry): Promise<string | null> {
 	if (!held) return notify("Nothing was cut or copied in the Explorer."), null;
 	const into = folderOf(onto);
 	if (!held.cut) return copyInto(held, into);
+	const opCtx = captureExplorerOpContext();
 	try {
 		const to = await moveInto(held, into, { ask: false });
-		if (to) setClip(null);
+		if (to && isExplorerOpCurrent(opCtx)) {
+			// Clear clip ONLY if it still represents the pasted item (never clobber a newer cut/copy made while moveInto was in flight).
+			setClip((cur) =>
+				cur === held || (cur?.cut && (sameExplorerPath(cur.path, held.path) || sameExplorerPath(cur.path, to))) ? null : cur,
+			);
+		}
 		return to;
 	} catch (e) {
+		if (!isExplorerOpCurrent(opCtx)) throw e;
 		// What was cut is let go only when it is no longer where it was; a move refused for another reason (the
 		// name is taken there) leaves it cut, to be pasted somewhere else.
 		const still = await backend.list(dirName(held.path)).then(
-			(entries) => entries.some((entry) => entry.path === held.path),
+			(entries) => entries.some((entry) => sameExplorerPath(entry.path, held.path)),
 			() => false,
 		);
-		if (!still) setClip(null);
+		if (!still && isExplorerOpCurrent(opCtx)) {
+			setClip((cur) => (cur === held ? null : cur));
+		}
 		throw e;
 	}
 }
@@ -882,6 +957,7 @@ async function paste(onto: Entry): Promise<string | null> {
  */
 async function act(action: string | null, entry: Entry, where: { home?: string; follow: boolean }) {
 	const parent = entry.kind === "dir" ? entry.path : dirName(entry.path);
+	const opCtx = captureExplorerOpContext();
 	let back: string | null = null;
 	try {
 		if (action === OPEN) {
@@ -992,8 +1068,9 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 		notify(errorText(e), "error");
 	}
 	// A new file opens in the editor, which takes the keyboard itself.
+	if (!isExplorerOpCurrent(opCtx)) return;
 	const to = back === null ? where.home : where.follow && action !== NEW_FILE ? back : undefined;
-	if (to !== undefined) tree?.focus(to);
+	if (to !== undefined) tree?.focus(to ? explorerPathKey(to) : to);
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -1091,9 +1168,11 @@ async function importExternalFiles(files: File[], into: string): Promise<void> {
 		notify("Cannot import files into a read-only workspace folder.", "error");
 		return;
 	}
+	const opCtx = captureExplorerOpContext();
 	const attachmentsDir = resolveDropAttachmentsDir(root, state.settings.attachmentsFolder, state.project?.docs);
 
 	const existing = new Set((await backend.list(into).catch(() => [])).map((entry) => entry.name.toLowerCase()));
+	if (!isExplorerOpCurrent(opCtx)) return;
 	const taken = (name: string) => existing.has(name.toLowerCase());
 	const reserveName = (wanted: string) => {
 		const finalName = taken(wanted) ? copyName(wanted, taken, "file") : wanted;
@@ -1128,6 +1207,7 @@ async function importExternalFiles(files: File[], into: string): Promise<void> {
 	let extractedImages = 0;
 
 	for (const file of files) {
+		if (!isExplorerOpCurrent(opCtx) || isPathReadOnly(into)) return;
 		if (file.size > MAX_DROP_FILE_BYTES) {
 			errors.push(`${file.name}: exceeds the ${Math.round(MAX_DROP_FILE_BYTES / (1024 * 1024))} MB drop size limit`);
 			continue;
@@ -1183,6 +1263,7 @@ async function importExternalFiles(files: File[], into: string): Promise<void> {
 		}
 	}
 
+	if (!isExplorerOpCurrent(opCtx)) return;
 	if (imported.length) {
 		expandAncestorsOf(imported[0]!, into);
 		void changed(...imported);
@@ -1191,10 +1272,10 @@ async function importExternalFiles(files: File[], into: string): Promise<void> {
 			const rel = relativeTo(root, imported[0]!).replace(/\\/g, "/");
 			notify(`Imported ${rel}${imgNote}.`);
 			if (!imageType(imported[0]!)) void openFile(imported[0]!, { keep: true });
-			else tree?.focus(imported[0]!);
+			else tree?.focus(explorerPathKey(imported[0]!));
 		} else {
 			notify(`Imported ${imported.length} files into ${baseName(into)}${imgNote}.`);
-			tree?.focus(imported[0]!);
+			tree?.focus(explorerPathKey(imported[0]!));
 		}
 	}
 	if (errors.length) notify(`Could not import: ${errors.join("; ")}`, "error");
@@ -1231,9 +1312,10 @@ async function dropOn(e: DragEvent, into: string) {
 		return;
 	}
 	e.preventDefault();
+	const opCtx = captureExplorerOpContext();
 	try {
 		const to = await moveInto(from, into, { ask: true });
-		tree?.focus(to ?? from.path);
+		if (isExplorerOpCurrent(opCtx)) tree?.focus(explorerPathKey(to ?? from.path));
 	} catch (error) {
 		notify(errorText(error), "error");
 	}
@@ -1256,7 +1338,7 @@ async function rootFolderMenu(folder: WorkspaceFolder, at: Point) {
 		workspaceFolder: {
 			primary: Boolean(folder.primary),
 			readOnly: Boolean(folder.readOnly),
-			readOnlyBlockerName: blocker && canonical(blocker.path) !== canonical(folder.path) ? blocker.name : undefined,
+			readOnlyBlockerName: blocker && !sameExplorerPath(blocker.path, folder.path) ? blocker.name : undefined,
 			canRemove: folders.length > 1,
 		},
 	});
@@ -1264,21 +1346,41 @@ async function rootFolderMenu(folder: WorkspaceFolder, at: Point) {
 	await act(action, entry, { home: folder.path, follow: true });
 }
 
+export type PlannedExplorerMenu =
+	| { kind: "rootFolder"; folder: WorkspaceFolder }
+	| { kind: "entry"; title: string; entries: ReturnType<typeof menuEntriesFor>; home: string | undefined };
+
+/**
+ * Resolves whether right-clicking `entry` dispatches to a workspace-root folder menu or an entry menu.
+ * Only an exact workspace root opens `rootFolderMenu`; intermediate folders enclosing nested roots fall through
+ * to `menuEntriesFor` targeting the clicked folder itself (with `holdsRoot` omitting Cut/Copy/Rename/Trash).
+ */
+export function planExplorerMenu(
+	entry: Entry,
+	scope: { path: string; label?: string } | null,
+	folders: readonly WorkspaceFolder[],
+	hasClip: boolean,
+	extra: Parameters<typeof menuEntriesFor>[4],
+): PlannedExplorerMenu {
+	const folderRoots = folders.map((f) => f.path);
+	const roots = scope ? [scope.path, ...folderRoots] : folderRoots;
+	const exactRoot = !scope ? folders.find((f) => sameExplorerPath(f.path, entry.path)) : undefined;
+	if (exactRoot) return { kind: "rootFolder", folder: exactRoot };
+	const isScopeRoot = Boolean(scope && sameExplorerPath(scope.path, entry.path));
+	const title = isScopeRoot ? `New in ${baseName(scope!.path)}` : `Actions for ${entry.name}`;
+	const entries = menuEntriesFor(entry.kind, entry.path, roots, hasClip, extra);
+	return { kind: "entry", title, entries, home: isScopeRoot ? undefined : entry.path };
+}
+
 async function entryMenu(entry: Entry, at: Point) {
 	const root = state.workspace?.root;
 	if (!root) return;
 	const scope = scopedFolder();
-	const roots = scope ? [scope.path] : allWorkspaceRoots();
+	const folders = workspaceFolders();
+	const folderRoots = folders.map((f) => f.path);
+	const roots = scope ? [scope.path, ...folderRoots] : folderRoots;
 	const isRoot = holdsRoot(roots, entry.path);
 	const readOnly = isPathReadOnly(entry.path);
-	if (isRoot && !scope) {
-		const folder = folderForPath(entry.path) ?? workspaceFolders()[0];
-		if (folder) {
-			await rootFolderMenu(folder, at);
-			return;
-		}
-	}
-	const title = isRoot ? (scope ? `New in ${baseName(scope.path)}` : "New in the workspace folder") : `Actions for ${entry.name}`;
 	const owner = folderForPath(entry.path);
 	const relForContext = relativeTo(owner?.path ?? root, entry.path);
 	const extra =
@@ -1291,8 +1393,13 @@ async function entryMenu(entry: Entry, at: Point) {
 					canTrash: inApp,
 				}
 			: { readOnly, canTrash: inApp };
-	const action = await chooseFromMenu(title, menuEntriesFor(entry.kind, entry.path, roots, clip() !== null, extra), at);
-	await act(action, entry, { home: isRoot ? undefined : entry.path, follow: true });
+	const planned = planExplorerMenu(entry, scope, folders, clip() !== null, extra);
+	if (planned.kind === "rootFolder") {
+		await rootFolderMenu(planned.folder, at);
+		return;
+	}
+	const action = await chooseFromMenu(planned.title, planned.entries, at);
+	await act(action, entry, { home: planned.home, follow: true });
 }
 
 /** What Rename and Move to trash in the command palette act on: the row the keyboard is on, else the active file. */
@@ -1311,6 +1418,12 @@ function target(verb: string): { entry: Entry; where: { home?: string; follow: b
 export const renameFile = (path: string) => act(RENAME, { path, name: baseName(path), kind: "file", size: 0 }, { follow: false });
 /** Moves a file named from elsewhere to the trash, after asking. */
 export const trashFile = (path: string) => act(TRASH, { path, name: baseName(path), kind: "file", size: 0 }, { follow: false });
+/** Cuts an Explorer entry onto the app-internal clipboard. */
+export const explorerCut = (entry: Entry) => act(CUT, entry, { follow: false });
+/** Copies an Explorer entry onto the app-internal clipboard. */
+export const explorerCopy = (entry: Entry) => act(COPY, entry, { follow: false });
+/** Pastes the app-internal Explorer clipboard into `entry`'s folder. */
+export const explorerPaste = (entry: Entry) => act(PASTE, entry, { follow: false });
 
 /** Shows a file's or a folder's row in the Explorer, the folders above it opened, and puts the keyboard on it. */
 export function showInExplorer(path: string) {
@@ -1318,7 +1431,7 @@ export function showInExplorer(path: string) {
 	if (!state.workspace || !owner) return notify("That file is not in this workspace.");
 	// If Explorer is scoped to a subfolder that doesn't contain `path` (or IS `path`), step back to the full workspace first.
 	let scope = scopedFolder();
-	if (scope && (canonical(path) === canonical(scope.path) || !isInside(scope.path, path))) {
+	if (scope && (sameExplorerPath(path, scope.path) || !isInside(scope.path, path))) {
 		setScopedFolder(null);
 		scope = null;
 	}
@@ -1326,10 +1439,13 @@ export function showInExplorer(path: string) {
 	const viewRoot = scope?.path ?? owner.path;
 	// In single-root, the folder itself has no row of its own; in multi-root, each root folder has its own expandable row.
 	const top = !multi && isInside(path, viewRoot);
+	const targetKey = explorerPathKey(path);
 	const above: string[] = [];
-	if (multi) above.push(owner.path);
-	const viewRootCanon = canonical(viewRoot);
-	for (let dir = dirName(path); !top && canonical(dir) !== viewRootCanon && isInside(viewRoot, dir); dir = dirName(dir)) above.push(dir);
+	if (multi) above.push(explorerPathKey(owner.path));
+	const viewRootKey = explorerPathKey(viewRoot);
+	for (let dir = dirName(path); !top && explorerPathKey(dir) !== viewRootKey && isInside(viewRoot, dir); dir = dirName(dir)) {
+		above.push(explorerPathKey(dir));
+	}
 	setExpanded((set) => new Set([...set, ...above]));
 	setWorkspaceSectionOpen(true);
 	cancelExplorerFocusSearch();
@@ -1340,7 +1456,7 @@ export function showInExplorer(path: string) {
 	const look = () => {
 		if (seq !== focusSearchSeq) return;
 		focusSearchTimer = null;
-		if (document.querySelector(`[data-panel="explorer"] [data-row${top ? "" : `="${CSS.escape(path)}"`}]`) || tries++ > 20) return void tree?.focus(top ? undefined : path);
+		if (document.querySelector(`[data-panel="explorer"] [data-row${top ? "" : `="${CSS.escape(targetKey)}"`}]`) || tries++ > 20) return void tree?.focus(top ? undefined : targetKey);
 		focusSearchTimer = setTimeout(look, 100);
 	};
 	look();
@@ -1367,22 +1483,41 @@ export function browseFolderInExplorer(folderPath: string, label?: string) {
 	look();
 }
 
-async function explorerCreate(kind: "file" | "dir"): Promise<void> {
+function preferredWritableFolder(): WorkspaceFolder | null {
+	const pf = primaryFolder();
+	if (pf && !isPathReadOnly(pf.path)) return pf;
+	return workspaceFolders().find((f) => !isPathReadOnly(f.path)) ?? null;
+}
+
+function resolveCreateTarget(): { folder: string; home?: string } | null {
 	const roots = allWorkspaceRoots();
-	if (!roots.length) return notify("Open a folder first.");
-	const scope = scopedFolder();
+	if (!roots.length) return null;
+	const rawScope = scopedFolder();
+	const scope = rawScope && roots.some((r) => isInside(r, rawScope.path)) ? rawScope : null;
+	if (rawScope && !scope) setScopedFolder(null);
 	const targetRoots = scope ? [scope.path] : roots;
 	const row = focused();
 	const targetRow = row && targetRoots.some((r) => isInside(r, row.path)) ? row : null;
 	const active = activePath();
 	const scopedActive = active && targetRoots.some((r) => isInside(r, active)) ? active : null;
-	let folder = folderFor(targetRow, scopedActive, targetRoots);
+	const defaultRoot = scope ? scope.path : primaryFolder()?.path;
+	let folder = folderFor(targetRow, scopedActive, targetRoots, defaultRoot);
 	if (isPathReadOnly(folder) && !scope) {
-		const writable = workspaceFolders().find((f) => !isPathReadOnly(f.path));
+		const writable = preferredWritableFolder();
 		if (writable) folder = writable.path;
 	}
+	return { folder, home: targetRow?.path };
+}
+
+async function explorerCreate(kind: "file" | "dir"): Promise<void> {
+	const resolved = resolveCreateTarget();
+	if (!resolved) return notify("Open a folder first.");
 	setWorkspaceSectionOpen(true);
-	await act(kind === "file" ? NEW_FILE : NEW_FOLDER, { name: baseName(folder), path: folder, kind: "dir", size: 0 }, { home: targetRow?.path, follow: false });
+	await act(
+		kind === "file" ? NEW_FILE : NEW_FOLDER,
+		{ name: baseName(resolved.folder), path: resolved.folder, kind: "dir", size: 0 },
+		{ home: resolved.home, follow: false },
+	);
 }
 
 /** Command palette: a new file beside the focused row (inside it, for a folder), else beside the active file. */
@@ -1443,8 +1578,8 @@ export function Explorer() {
 	createEffect(
 		() => ({ root: workspaceRoot(), key: wsKey(), sig: folderPathsSig(), keep: keeps(), roots: allWorkspaceRoots() }),
 		({ root, key, keep, roots }) => {
-			if (root !== lastWorkspaceRoot) {
-				lastWorkspaceRoot = root;
+			if (key !== lastWorkspaceKey) {
+				lastWorkspaceKey = key;
 				setClip(null);
 				seenMultiRoots.clear();
 			}
@@ -1557,14 +1692,15 @@ export function Explorer() {
 		const base = activeRootPath();
 		if (!base) return;
 		if (multiRoot()) {
-			const rootSet = new Set(allWorkspaceRoots());
-			const hasSub = [...expanded()].some((p) => !rootSet.has(p));
+			const rootKeys = allWorkspaceRoots().map(explorerPathKey);
+			const rootSet = new Set(rootKeys);
+			const hasSub = [...expanded()].some((p) => !rootSet.has(explorerPathKey(p)));
 			if (hasSub) {
-				setExpanded(new Set(allWorkspaceRoots()));
+				setExpanded(new Set(rootKeys));
 			} else if (anyOpen()) {
 				setExpanded(new Set<string>());
 			} else {
-				setExpanded(new Set(allWorkspaceRoots()));
+				setExpanded(new Set(rootKeys));
 			}
 			return;
 		}
@@ -1572,7 +1708,7 @@ export function Explorer() {
 			if (!scopedFolder()) setExpanded(new Set<string>());
 			else setExpanded((set) => new Set([...set].filter((p) => !isInside(base, p))));
 		} else {
-			const dirs = root.entries.filter((e) => e.kind === "dir").map((e) => e.path);
+			const dirs = root.entries.filter((e) => e.kind === "dir").map((e) => explorerPathKey(e.path));
 			setExpanded((set) => new Set([...set, ...dirs]));
 		}
 	};
@@ -1581,21 +1717,18 @@ export function Explorer() {
 		return workspaceFolders().some((f) => !isPathReadOnly(f.path));
 	};
 	const newInTarget = (kind: "file" | "dir") => {
-		const roots = scopedFolder() ? [scopedFolder()!.path] : allWorkspaceRoots();
-		if (!roots.length) return;
-		const row = focused();
-		const targetRow = row && roots.some((r) => isInside(r, row.path)) ? row : null;
-		let folder = folderFor(targetRow, scopedFolder() ? null : activePath(), roots);
-		if (isPathReadOnly(folder) && !scopedFolder()) {
-			const writable = workspaceFolders().find((f) => !isPathReadOnly(f.path));
-			if (writable) folder = writable.path;
-		}
+		const resolved = resolveCreateTarget();
+		if (!resolved) return;
 		setWorkspaceSectionOpen(true);
-		void act(kind === "file" ? NEW_FILE : NEW_FOLDER, { name: baseName(folder), path: folder, kind: "dir", size: 0 }, { home: targetRow?.path, follow: false });
+		void act(
+			kind === "file" ? NEW_FILE : NEW_FOLDER,
+			{ name: baseName(resolved.folder), path: resolved.folder, kind: "dir", size: 0 },
+			{ home: resolved.home, follow: false },
+		);
 	};
 	return (
 		<div
-			class={["panel-body explorer", { "drop-root": !multiRoot() && dropInto() !== null && dropInto() === activeRootPath() }]}
+			class={["panel-body explorer", { "drop-root": !multiRoot() && dropInto() !== null && Boolean(activeRootPath()) && sameExplorerPath(dropInto()!, activeRootPath()) }]}
 			data-panel="explorer"
 			// Below the rows, or between them: the active root folder (workspace or scoped ticket folder).
 			onDragOver={(e) => !multiRoot() && activeRootPath() && dragOver(e, activeRootPath())}
@@ -1736,7 +1869,7 @@ export function Explorer() {
 				<Show when={scopedFolder()}>
 					{(scope) => {
 						const scopedTicket = () =>
-							docs().find((d) => d.exists && d.group === "tickets" && d.ticketFolder && canonical(d.ticketFolder) === canonical(scope().path));
+							docs().find((d) => d.exists && d.group === "tickets" && d.ticketFolder && sameExplorerPath(d.ticketFolder, scope().path));
 						const relScope = () => relativeInWorkspace(scope().path).split("\\").join("/");
 						return (
 							<div class="explorer-scope-bar" role="region" aria-label={`Focused on ${activeRootName()}`}>
@@ -1863,3 +1996,20 @@ export function Explorer() {
 		</div>
 	);
 }
+
+/** Synchronously clears workspace-bound Explorer module state on full workspace switch/close (even while Explorer is unmounted). */
+export function resetExplorerWorkspaceState() {
+	workspaceEpoch++;
+	cancelExplorerFocusSearch();
+	recalledFor = undefined;
+	lastWorkspaceKey = undefined;
+	seenMultiRoots.clear();
+	dragging = null;
+	setScopedFolder(null);
+	setClip(null);
+	setExpanded(new Set<string>());
+	setDropInto(null);
+	setFocused(null);
+}
+
+onWorkspaceFullReset(resetExplorerWorkspaceState);

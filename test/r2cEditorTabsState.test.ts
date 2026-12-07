@@ -846,7 +846,7 @@ describe("UI interaction guards (EditorGroup, CenterTabStrip, FileView)", () => 
 	test("EditorGroup guards tab activation on left click, gates revealSignal on activeGroup & visible Monaco, and guards unmount", () => {
 		const src = readSrc("../src/view/editor/EditorGroup.tsx");
 		expect(src).toContain("else if (e.button === 0)");
-		expect(src).toContain("state.activeGroup === props.index && path === group().active && shown === path && isMonacoVisible()");
+		expect(src).toContain("snapshot(state).activeGroup === props.index && path === snapshot(state).groups[props.index]?.active && shown === path && untrack(isMonacoVisible)");
 		expect(src).toContain("!showBlocks() && !showChart() && !showRendered() && !showLive() && !showTable() && !showFile()");
 		expect(src).toContain("if (disposed || !state.groups[props.index]");
 		expect(src).toContain("cancelAnimationFrame(anchorRaf)");

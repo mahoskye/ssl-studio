@@ -89,7 +89,7 @@ describe("Debugger & Data Source Runner UI — 27-theme WCAG AA contrast & wirin
 
 		const edSrc = repoRead("src/view/editor/EditorGroup.tsx");
 		expect(edSrc).toContain("glyphMargin: true");
-		expect(edSrc).toContain("useDebugMarks(editor, () => group().active)");
+		expect(edSrc).toContain("useDebugMarks(editor, () => active())");
 		expect(edSrc).toContain("!r.preserveFocus");
 
 		const mainSrc = repoRead("src/view/main.tsx");

@@ -23,6 +23,7 @@ import * as pluginTypescript from "prettier/plugins/typescript";
 import * as pluginYaml from "prettier/plugins/yaml";
 import * as pluginXmlModule from "@prettier/plugin-xml";
 import { format as formatSql, type KeywordCase, type SqlLanguage } from "sql-formatter";
+import { isJsoncPath } from "../shared/jsonCheck";
 import {
 	DEFAULT_SQL_DIALECT,
 	isSqlDialect,
@@ -325,7 +326,7 @@ function prettierParserFor(languageId: string, path: string): string | null {
 		case "xml":
 			return "xml";
 		case "json":
-			return /\.jsonc$/i.test(path) ? "jsonc" : "json";
+			return isJsoncPath(path) ? "jsonc" : "json";
 		case "yaml":
 			return "yaml";
 		case "markdown":

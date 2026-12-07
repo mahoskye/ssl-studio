@@ -485,6 +485,20 @@ export const MUTATING_EDITOR_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * App-command entries in the File and Edit menus that mutate the active open
+ * document and therefore render disabled with a read-only reason whenever the
+ * active file is inside a read-only workspace folder.
+ */
+export const MUTATING_MENU_COMMANDS: ReadonlySet<string> = new Set([
+	"save",
+	"format",
+	"wrap-region",
+	"md-insert-template",
+	"md-toc",
+	"md-format-code-block",
+]);
+
+/**
  * What a right-click on a text box offers, of the box's own commands: only
  * what would do something now. Nothing to cut from a box that cannot be typed
  * in, nothing to copy with nothing selected, no paste where the window may not

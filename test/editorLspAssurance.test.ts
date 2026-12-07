@@ -31,7 +31,11 @@ import { keepCodeBlockSpaces } from "../src/shared/fencedFormat";
 import { canFormatNonSsl, fixedSqlDialectFor, linesInFile, sqlDialectFor, sqlTokenLost } from "../src/shared/format";
 import { parseJsonc } from "../src/shared/jsonc";
 import { formatJson, jsonOpenedOut } from "../src/shared/jsonFormat";
-import { defaultExtensionForLanguage } from "../src/shared/languages";
+import { defaultExtensionForLanguage, languageFor } from "../src/shared/languages";
+import { contrast } from "../src/shared/contrast";
+import { allOklchThemes } from "../src/shared/oklchTheme";
+import classicDark from "../src/view/themes/studio-dark.json";
+import classicLight from "../src/view/themes/studio-light.json";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-editor-lsp-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -176,20 +180,24 @@ describe("Phase 2 Regressions (Backend & Shared): B1, B4, B10, B11, B13, Q1, Q2,
 	test("[REQ-18] [CTR-09] B4: WorkspaceFiles.write returns the actual written encoding when preserving an existing disk encoding", async () => {
 		const ws = fresh("b4-write-enc");
 		const files = new WorkspaceFiles(ws);
-		const target = join(ws, "legacy.sql");
-		// Existing Windows-1252 file ("café\n").
-		writeFileSync(target, Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]));
-		const saved = await files.write(target, "SELECT 'café';\n", true, undefined);
-		expect(saved.encoding).toBe("windows-1252");
+		try {
+			const target = join(ws, "legacy.sql");
+			// Existing Windows-1252 file ("café\n").
+			writeFileSync(target, Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]));
+			const saved = await files.write(target, "SELECT 'café';\n", true, undefined);
+			expect(saved.encoding).toBe("windows-1252");
 
-		const utf16 = join(ws, "wide.sql");
-		writeFileSync(utf16, encode("SELECT 1;\n", "utf-16le"));
-		const savedWide = await files.write(utf16, "SELECT 2;\n", true, undefined);
-		expect(savedWide.encoding).toBe("utf-16le");
+			const utf16 = join(ws, "wide.sql");
+			writeFileSync(utf16, encode("SELECT 1;\n", "utf-16le"));
+			const savedWide = await files.write(utf16, "SELECT 2;\n", true, undefined);
+			expect(savedWide.encoding).toBe("utf-16le");
 
-		const brandNew = join(ws, "fresh.sql");
-		const savedNew = await files.write(brandNew, "SELECT 3;\n", true, undefined);
-		expect(savedNew.encoding).toBe("utf-8");
+			const brandNew = join(ws, "fresh.sql");
+			const savedNew = await files.write(brandNew, "SELECT 3;\n", true, undefined);
+			expect(savedNew.encoding).toBe("utf-8");
+		} finally {
+			files.close();
+		}
 	});
 
 	test("[REQ-18] [REQ-20] [CTR-10] Q2a: Unsaved persists optional encoding in Stored v1 and carries it across subsequent text-only keeps", async () => {
@@ -949,6 +957,55 @@ describe("Seeded State-Machine Assurance (Backend: createLspRoutes & Unsaved)", 
 			expect(combined).toEqual(oracle);
 		} catch (err) {
 			throw new Error(`Seeded Unsaved state machine failed (seed=${SEED}): ${String((err as any)?.message ?? err)}`);
+		}
+	});
+});
+
+describe("Cycle 2 Adversarial Regressions (Backend, Themes & Shared): D1, D7", () => {
+	test("[REQ-04] [REQ-07] D1: Monaco autocomplete suggest widget tokens achieve WCAG AA (>= 4.5:1) across all 27 built-in themes (incl. Split Warm)", () => {
+		const themes: { id: string; colors: Record<string, string> }[] = [
+			...allOklchThemes().map((t) => ({ id: t.id, colors: t.colors })),
+			{ id: "dark", colors: classicDark.colors as Record<string, string> },
+			{ id: "light", colors: classicLight.colors as Record<string, string> },
+		];
+		expect(themes.length).toBe(27);
+		for (const t of themes) {
+			const c = t.colors;
+			const bg = c["editorSuggestWidget.background"] ?? c["editorWidget.background"] ?? c["sideBar.background"]!;
+			const selBg = c["editorSuggestWidget.selectedBackground"] ?? c["list.activeSelectionBackground"]!;
+			const fg = c["editorSuggestWidget.foreground"] ?? c["sideBar.foreground"] ?? c["editor.foreground"]!;
+			const selFg = c["editorSuggestWidget.selectedForeground"] ?? c["tab.activeForeground"] ?? c["editor.foreground"]!;
+			const hl = c["editorSuggestWidget.highlightForeground"] ?? c["focusBorder"]!;
+			const focusHl = c["editorSuggestWidget.focusHighlightForeground"] ?? c["focusBorder"]!;
+
+			expect(contrast(fg, bg), `${t.id} suggest foreground on background`).toBeGreaterThanOrEqual(4.5);
+			expect(contrast(selFg, selBg), `${t.id} suggest selectedForeground on selectedBackground`).toBeGreaterThanOrEqual(4.5);
+			expect(contrast(hl, bg), `${t.id} suggest highlightForeground on background`).toBeGreaterThanOrEqual(4.5);
+			expect(contrast(hl, selBg), `${t.id} suggest highlightForeground on selectedBackground`).toBeGreaterThanOrEqual(4.5);
+			expect(contrast(focusHl, bg), `${t.id} suggest focusHighlightForeground on background`).toBeGreaterThanOrEqual(4.5);
+			expect(contrast(focusHl, selBg), `${t.id} suggest focusHighlightForeground on selectedBackground`).toBeGreaterThanOrEqual(4.5);
+		}
+	});
+
+	test("[REQ-13] [REQ-15] [REQ-19] [ERR-06] D7: .ssl-workspace and .code-workspace files detect as JSON and format as JSONC preserving comments", async () => {
+		expect(languageFor("team.ssl-workspace")).toBe("json");
+		expect(languageFor("team.code-workspace")).toBe("json");
+
+		const input = '// Workspace roots\n{"folders":[{"path":"./app"},{"path":"./lib",}],\n"settings":{"formatOnSave":false,}}\n';
+		for (const file of ["team.ssl-workspace", "team.code-workspace"]) {
+			const res = await formatDocument({
+				path: file,
+				text: input,
+				languageId: "json",
+				tabSize: 2,
+				insertSpaces: true,
+			});
+			expect(res.ok, `${file} should format cleanly as JSONC`).toBe(true);
+			if (res.ok) {
+				expect(res.text).toContain("// Workspace roots");
+				expect(res.text).toContain('"folders": [');
+				expect(res.text).toContain('"formatOnSave": false');
+			}
 		}
 	});
 });

@@ -10,7 +10,7 @@ import { openReview, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { session } from "../lsp/session";
 import { describeElement } from "../panels/Reference";
-import { applyText, canonical, documents, folderForPath, isPathReadOnly, isPrimaryReadOnly, keepTab, notify, readOnlyFolderForPath, save, setState, state } from "../state";
+import { applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, keepTab, notify, readOnlyFolderForPath, save, setState, state } from "../state";
 import { workPrompt } from "../projectDocs";
 import { docs } from "../project";
 import { isInside, joinPath, relativeTo } from "../../shared/paths";
@@ -601,6 +601,7 @@ export function writeSpec(path: string) {
 						if (!active()) return;
 						throw err;
 					}
+					if (active()) historyChanged.fire(canonical(file));
 				}
 				if (!active()) return;
 				setState((s) => {

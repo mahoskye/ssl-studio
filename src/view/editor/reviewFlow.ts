@@ -138,16 +138,17 @@ export function changeSize(changes: readonly LineChange[] | null | undefined): s
 	return [added ? `${lines(added)} added or changed` : "", removed ? `${lines(removed)} removed or changed` : ""].filter(Boolean).join(", ");
 }
 
-/** Whether a bubble-phase window Escape event should close a read-only comparison without interfering with inputs, editors, modals, or menus (ADR 0034). */
+/** Whether a bubble-phase window Escape event should close a read-only comparison or replaceable read-only restore review without interfering with inputs, editors, modals, or menus (ADR 0034; C2-D5). */
 export function shouldCloseComparisonOnEscape(ctx: {
 	isCompare: boolean;
+	isReplaceableReadOnly?: boolean;
 	key: string;
 	defaultPrevented: boolean;
 	isComposing: boolean;
 	modalOpen: boolean;
 	inInteractiveTarget: boolean;
 }): boolean {
-	if (!ctx.isCompare || ctx.key !== "Escape" || ctx.defaultPrevented || ctx.isComposing || ctx.modalOpen || ctx.inInteractiveTarget) {
+	if ((!ctx.isCompare && !ctx.isReplaceableReadOnly) || ctx.key !== "Escape" || ctx.defaultPrevented || ctx.isComposing || ctx.modalOpen || ctx.inInteractiveTarget) {
 		return false;
 	}
 	return true;

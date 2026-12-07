@@ -682,3 +682,39 @@ export function pruneSearchHitsToWorkspace(
 	}
 	return { hits: nextHits, marks: nextMarks, pruned: nextHits.length !== hits.length || markPruned };
 }
+
+/**
+ * True when a Search result line should render inline `<del>`/`<ins>` replacement diffs (C2-D7):
+ * requires the Replace drawer to be open, a non-synthetic query, a writable (non-read-only) path,
+ * and an untruncated line shorter than `lineWindow`.
+ */
+export function canPreviewReplaceLine(params: {
+	replacing: boolean;
+	syntheticQuery?: boolean;
+	readOnly: boolean;
+	textOffset?: number;
+	textLength: number;
+	lineWindow: number;
+}): boolean {
+	return (
+		params.replacing &&
+		!params.syntheticQuery &&
+		!params.readOnly &&
+		!params.textOffset &&
+		params.textLength < params.lineWindow
+	);
+}
+
+/**
+ * True when keyboard focus was held by a transient control inside the Search panel
+ * that unmounted or became disabled and dropped focus to `document.body`, so Search
+ * should restore focus to `#search-input` instead of leaking keys to the Menu Bar (C2-P2-D1).
+ */
+export function shouldRecoverSearchFocus(params: {
+	wasInSearch: boolean;
+	prevConnected: boolean;
+	activeIsBodyOrNull: boolean;
+	inputConnected: boolean;
+}): boolean {
+	return params.wasInSearch && params.inputConnected && params.activeIsBodyOrNull;
+}

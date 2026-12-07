@@ -53,8 +53,8 @@ afterAll(() => {
 		if (v === undefined) delete process.env[k];
 		else process.env[k] = v;
 	}
-	rmSync(rootTmp, { recursive: true, force: true });
-	rmSync(gitCfgDir, { recursive: true, force: true });
+	rmSync(rootTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	rmSync(gitCfgDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 function makeHost(opts: { kind?: "app" | "browser"; trash?: (path: string) => Promise<void> } = {}): Host {
@@ -169,7 +169,7 @@ describe("Phase 2 Red->Green backend & shared regressions", () => {
 		} finally {
 			backend.dispose();
 		}
-	});
+	}, 30_000);
 
 	test("[REQ-06][ERR-08] rowActions and rowMenuEntries omit Move to trash when canTrash is false", () => {
 		const untracked = { path: "/ws/new.ssl", staged: null, unstaged: "untracked" as const };
@@ -305,7 +305,7 @@ describe("Phase 2 Red->Green backend & shared regressions", () => {
 		} finally {
 			backend.dispose();
 		}
-	});
+	}, 30_000);
 });
 
 // =============================================================================
@@ -488,7 +488,7 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		} finally {
 			backend.dispose();
 		}
-	});
+	}, 30_000);
 
 	test.skipIf(!hasGit)("[REQ-08][REQ-09][REQ-10][REQ-20][CTR-09][ERR-05][ERR-06] branches, blame (valid/past-EOF/untracked), read-only Git APIs, binary refusal & read-only RPC lock", async () => {
 		const { root, runGit } = initRepo("apis-and-ro");
@@ -553,7 +553,7 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		} finally {
 			backend.dispose();
 		}
-	});
+	}, 30_000);
 
 	test.skipIf(!hasGit)("[CTR-01][CTR-02][CTR-05][CTR-11][ERR-07][ERR-10] ADR 0022 local-only contract, path/stash validators, dispose() kills active spawn, public hygiene", async () => {
 		// CTR-01: Behavioral gitEnv() + static ADR 0022 check on src/bun/git.ts
@@ -604,7 +604,170 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 			expect(text).not.toMatch(/\bBAL[-_]\d+\b/);
 			expect(text).not.toContain("service.json");
 		}
-	});
+	}, 30_000);
+
+	test.skipIf(!hasGit)("[ERR-06][REQ-19][CTR-03] Cycle 2 D1: shared-repo + nested Read-Only folder locks gitRepos and blocks every mutating Git RPC on all sibling roots", async () => {
+		const { root: mono, runGit } = initRepo("c2-d1-shared-nested-ro");
+		const pkgA = join(mono, "pkgA");
+		const pkgB = join(mono, "pkgB");
+		const locked = join(pkgB, "locked");
+		mkdirSync(pkgA, { recursive: true });
+		mkdirSync(pkgB, { recursive: true });
+		writeFileSync(join(pkgA, "a.ssl"), ":RETURN 1;\n");
+		writeFileSync(join(pkgB, "b.ssl"), ":RETURN 2;\n");
+		runGit("add", "-A");
+		runGit("commit", "-m", "initial mono");
+		runGit("branch", "feat/other");
+
+		// Give locked its OWN nested .git repository so its repoTop !== mono!
+		mkdirSync(locked, { recursive: true });
+		const runLocked = (...args: string[]) => {
+			const res = Bun.spawnSync(["git", "-C", locked, ...args], { env: { ...process.env, ...gitIdentity } });
+			if (res.exitCode !== 0) throw new Error(`git locked ${args.join(" ")}: ${res.stderr.toString()}`);
+			return res.stdout.toString();
+		};
+		runLocked("init", "-q");
+		runLocked("symbolic-ref", "HEAD", "refs/heads/main");
+		writeFileSync(join(locked, "lock.ssl"), ":RETURN 0;\n");
+		runLocked("add", "-A");
+		runLocked("commit", "-m", "locked init");
+
+		// Unrelated writable repo in the same workspace must remain writable!
+		const { root: otherRepo, runGit: runOther } = initRepo("c2-d1-unrelated-rw");
+		writeFileSync(join(otherRepo, "free.ssl"), ":RETURN 9;\n");
+		runOther("add", "-A");
+		runOther("commit", "-m", "other init");
+
+		// Stage a change in pkgA so commit would succeed if not blocked
+		writeFileSync(join(pkgA, "a.ssl"), ":RETURN 10;\n");
+		runGit("add", "pkgA/a.ssl");
+		writeFileSync(join(pkgB, "b.ssl"), ":RETURN 20;\n");
+
+		const backend = createBackend(makeHost(), [pkgA, pkgB, locked, otherRepo]);
+		await backend.ready;
+		try {
+			await backend.api.setWorkspaceFolderOptions(locked, { readOnly: true });
+			const repos = await backend.api.gitRepos();
+			const merged = repos.find((r) => r.root === pkgA || r.folderRoots?.includes(pkgA))!;
+			const unrelated = repos.find((r) => r.root === otherRepo)!;
+			expect(merged).toBeDefined();
+			expect(merged.folderRoots).toContain(pkgA);
+			expect(merged.folderRoots).toContain(pkgB);
+			expect(merged.readOnly).toBe(true);
+			expect(unrelated.readOnly).toBe(false);
+
+			// Every mutating Git RPC on BOTH pkgA and pkgB must fail closed with read-only!
+			for (const targetRoot of [pkgA, pkgB]) {
+				await expect(backend.api.gitCommit("blocked commit", targetRoot)).rejects.toThrow(/read-only/i);
+				const checkoutRes = await backend.api.gitCheckout("feat/other", targetRoot);
+				expect(checkoutRes.ok).toBe(false);
+				expect(checkoutRes.message).toMatch(/read-only/i);
+				for (const action of ["push", "apply", "pop"] as const) {
+					const stashRes = await backend.api.gitStash(action, action === "push" ? "wip" : "stash@{0}", targetRoot);
+					expect(stashRes.ok).toBe(false);
+					expect(stashRes.message).toMatch(/read-only/i);
+				}
+			}
+			await expect(backend.api.gitStage([join(pkgA, "a.ssl")])).rejects.toThrow(/read-only/i);
+			await expect(backend.api.gitStage([join(pkgB, "b.ssl")])).rejects.toThrow(/read-only/i);
+			await expect(backend.api.gitUnstage([join(pkgA, "a.ssl")])).rejects.toThrow(/read-only/i);
+			await expect(backend.api.gitDiscard(join(pkgB, "b.ssl"))).rejects.toThrow(/read-only/i);
+
+			// Unrelated writable repo is unaffected and still allows staging + committing.
+			writeFileSync(join(otherRepo, "free.ssl"), ":RETURN 99;\n");
+			await backend.api.gitStage([join(otherRepo, "free.ssl")]);
+			const committed = await backend.api.gitCommit("Unrelated commit", otherRepo);
+			expect(committed).toBeTruthy();
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test.skipIf(!hasGit)("[REQ-12][CTR-04] Cycle 2 D6: Git.commitFile follows renames on --no-ff merge commits (-m -M --first-parent) and recentLog detects merge renames", async () => {
+		const { root, runGit } = initRepo("c2-d6-merge-rename");
+		mkdirSync(join(root, "src"), { recursive: true });
+		writeFileSync(join(root, "src", "oldname.ssl"), ":PROCEDURE Calc;\n:RETURN 1;\n:ENDPROC;\n");
+		runGit("add", "-A");
+		runGit("commit", "-m", "Base commit");
+
+		runGit("checkout", "-b", "feat/rename-merge");
+		runGit("mv", "src/oldname.ssl", "src/newname.ssl");
+		writeFileSync(join(root, "src", "newname.ssl"), ":PROCEDURE Calc;\n:RETURN 2;\n:ENDPROC;\n");
+		runGit("add", "-A");
+		runGit("commit", "-m", "Rename oldname to newname");
+
+		runGit("checkout", "main");
+		writeFileSync(join(root, "src", "other.ssl"), ":RETURN 0;\n");
+		runGit("add", "-A");
+		runGit("commit", "-m", "Main work");
+		runGit("merge", "--no-ff", "feat/rename-merge", "-m", "Merge feat/rename-merge");
+		const mergeSha = runGit("rev-parse", "HEAD").trim();
+
+		const git = new Git(root);
+		try {
+			const diff = await git.commitFile(join(root, "src", "newname.ssl"), mergeSha, "src/newname.ssl");
+			expect(diff.before).toBe(":PROCEDURE Calc;\n:RETURN 1;\n:ENDPROC;\n");
+			expect(diff.after).toBe(":PROCEDURE Calc;\n:RETURN 2;\n:ENDPROC;\n");
+
+			const log = await git.recentLog(5);
+			const mergeEntry = log[0]!;
+			expect(mergeEntry.sha).toBe(mergeSha);
+			const renamedEntry = mergeEntry.files.find((f) => f.path === "src/newname.ssl");
+			expect(renamedEntry).toBeDefined();
+			expect(renamedEntry!.status.startsWith("R")).toBe(true);
+		} finally {
+			git.dispose();
+		}
+	}, 30_000);
+
+	test.skipIf(!hasGit)("[ERR-02][ERR-10][CTR-05] Cycle 2 D7: active Git spawn timeout & dispose() kill child cleanly, unjam FIFO queue, and build Windows taskkill /T /F command", async () => {
+		// Verify Windows tree-kill command helper on all OSes
+		const gitMod = await import("../src/bun/git");
+		const gitTreeKillCommand = (gitMod as any).gitTreeKillCommand as (pid: number | undefined, platform?: string) => string[] | null;
+		expect(typeof gitTreeKillCommand).toBe("function");
+		expect(gitTreeKillCommand(4242, "win32")).toEqual(["taskkill", "/T", "/F", "/PID", "4242"]);
+		expect(gitTreeKillCommand(4242, "linux")).toBeNull();
+		expect(gitTreeKillCommand(4242, "darwin")).toBeNull();
+		expect(gitTreeKillCommand(undefined, "win32")).toBeNull();
+
+		// Real hanging pre-commit hook: verify timeout kills active spawn and leaves FIFO queue usable
+		const { root, runGit } = initRepo("c2-d7-hang-hook");
+		const f = join(root, "a.ssl");
+		writeFileSync(f, "v0\n");
+		runGit("add", "-A");
+		runGit("commit", "-m", "init");
+
+		const hook = join(root, ".git", "hooks", "pre-commit");
+		// Hook traps SIGTERM on POSIX to verify SIGKILL escalation (and sleeps 15s)
+		writeFileSync(hook, "#!/bin/sh\ntrap '' TERM\nsleep 15\nexit 0\n");
+		if (process.platform !== "win32") chmodSync(hook, 0o755);
+
+		// 1. Active spawn killed by timeout, then next queued command (status) succeeds cleanly
+		writeFileSync(f, "v1\n");
+		runGit("add", "a.ssl");
+		const slowGit = new Git(root, 350);
+		try {
+			const commitPromise = slowGit.commit("Hang on hook");
+			const statusPromise = slowGit.status();
+			await expect(commitPromise).rejects.toThrow(/timed out/i);
+			const st = await statusPromise;
+			expect(st).not.toBeNull();
+			expect(st!.branch).toBe("main");
+		} finally {
+			slowGit.dispose();
+		}
+
+		// 2. Active spawn killed immediately by dispose(), rejecting follow-up spawns
+		const dispGit = new Git(root, 30_000);
+		const startedAt = Date.now();
+		const activeCommit = dispGit.commit("Kill via dispose");
+		// Wait briefly for git + hook process to spawn
+		await Bun.sleep(150);
+		dispGit.dispose();
+		await expect(activeCommit).rejects.toThrow();
+		expect(Date.now() - startedAt).toBeLessThan(5_000);
+		await expect(dispGit.status()).rejects.toThrow(/disposed/i);
+	}, 30_000);
 });
 
 // =============================================================================

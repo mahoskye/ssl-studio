@@ -1,7 +1,8 @@
 // Spec-derived deterministic view-layer, ReviewView, StatusBar, gitMarks,
 // Git panel, command-flow, and 27-theme WCAG AA contrast assurance tests for
 // Source Control & Review (docs/features/source-control-and-review.md).
-import { afterAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
+import DOMPurify from "dompurify";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
@@ -14,48 +15,216 @@ import { folderRowMenuEntries, folderTrailInRepo, pruneRepoDrafts, relPathInRepo
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
 
-// --- Headless browser & Monaco shims (compatible superset of solid2AuditCore / multiRootViewAssurance) ---
-const origLocation = (globalThis as any).location;
-const origLocalStorage = (globalThis as any).localStorage;
+// --- 3-OS CI isolated browser, DOM & Monaco shims (capture ALL originals BEFORE mutating) ---
+const GLOBAL_KEYS = [
+	"localStorage",
+	"window",
+	"document",
+	"self",
+	"location",
+	"Element",
+	"HTMLElement",
+	"getComputedStyle",
+	"requestAnimationFrame",
+	"cancelAnimationFrame",
+	"ResizeObserver",
+] as const;
+const savedGlobals: [string, boolean, unknown][] = GLOBAL_KEYS.map((k) => [k, k in globalThis, (globalThis as any)[k]]);
+
 const memStorage = new Map<string, string>();
-if (typeof (globalThis as any).localStorage === "undefined") {
-	(globalThis as any).localStorage = {
-		getItem: (k: string) => (memStorage.has(k) ? memStorage.get(k)! : null),
-		setItem: (k: string, v: string) => void memStorage.set(k, String(v)),
-		removeItem: (k: string) => void memStorage.delete(k),
-		clear: () => memStorage.clear(),
-	};
+const winListeners = new Map<string, Set<(...args: any[]) => void>>();
+
+class MockElement {
+	tagName: string;
+	className: string;
+	attrs: Record<string, string>;
+	children: MockElement[] = [];
+	parentElement: MockElement | null = null;
+	style: Record<string, any> = { setProperty() {}, getPropertyValue: () => "" };
+	dataset: Record<string, string> = {};
+	isConnected = true;
+	disabled = false;
+	tabIndex = 0;
+	focused = false;
+	visible = true;
+	scrollLeft = 0;
+	scrollTop = 0;
+	scrollWidth = 600;
+	scrollHeight = 400;
+	clientWidth = 600;
+	clientHeight = 400;
+	offsetTop = 0;
+	offsetHeight = 24;
+
+	constructor(tag = "div", cls = "", attrs: Record<string, string> = {}) {
+		this.tagName = tag.toUpperCase();
+		this.className = cls;
+		this.attrs = { ...attrs };
+	}
+	get classList() {
+		const parts = () => this.className.split(/\s+/).filter(Boolean);
+		return { contains: (c: string) => parts().includes(c) };
+	}
+	appendChild(child: MockElement) {
+		child.parentElement = this;
+		this.children.push(child);
+		return child;
+	}
+	getAttribute(name: string) {
+		return this.attrs[name] ?? null;
+	}
+	hasAttribute(name: string) {
+		return name in this.attrs;
+	}
+	setAttribute(name: string, val: string) {
+		this.attrs[name] = val;
+	}
+	matches(selector: string): boolean {
+		return selector.split(",").some((raw) => {
+			let s = raw.trim();
+			if (!s) return false;
+			if (s.includes(":not([disabled])")) {
+				if (this.disabled || this.hasAttribute("disabled")) return false;
+				s = s.replace(/:not\(\[disabled\]\)/g, "");
+			}
+			if (s.includes(':not([tabindex="-1"])')) {
+				if (this.getAttribute("tabindex") === "-1") return false;
+				s = s.replace(/:not\(\[tabindex="-1"\]\)/g, "");
+			}
+			if (s.includes("[href]")) {
+				if (!this.hasAttribute("href")) return false;
+				s = s.replace(/\[href\]/g, "");
+			}
+			if (s.includes("[inert]")) {
+				if (!(this as any).inert && !this.hasAttribute("inert")) return false;
+				s = s.replace(/\[inert\]/g, "");
+			}
+			for (const attr of [...s.matchAll(/\[([a-z0-9-]+)(?:="([^"]*)")?\]/gi)]) {
+				const k = attr[1]!;
+				const v = attr[2];
+				if (v !== undefined) {
+					if (this.getAttribute(k) !== v) return false;
+				} else if (!this.hasAttribute(k)) return false;
+			}
+			s = s.replace(/\[[^\]]+\]/g, "");
+			const classes = [...s.matchAll(/\.([a-z0-9_-]+)/gi)].map((m) => m[1]!);
+			for (const c of classes) {
+				if (!this.classList.contains(c)) return false;
+			}
+			const tag = s.replace(/\.[a-z0-9_-]+/gi, "").trim();
+			if (tag && this.tagName !== tag.toUpperCase()) return false;
+			return true;
+		});
+	}
+	closest(selector: string): MockElement | null {
+		let cur: MockElement | null = this;
+		while (cur) {
+			if (cur.matches(selector)) return cur;
+			cur = cur.parentElement;
+		}
+		return null;
+	}
+	contains(node: any): boolean {
+		let cur = node as MockElement | null;
+		while (cur) {
+			if (cur === this) return true;
+			cur = cur.parentElement ?? null;
+		}
+		return false;
+	}
+	querySelectorAll(selector: string): MockElement[] {
+		const branches = selector
+			.split(",")
+			.map((b) => b.trim().split(/\s+/).filter(Boolean))
+			.filter((p) => p.length > 0);
+		const results: MockElement[] = [];
+		const matchChain = (el: MockElement, parts: string[], idx: number): boolean => {
+			if (!el.matches(parts[idx]!)) return false;
+			if (idx === 0) return true;
+			let anc = el.parentElement;
+			while (anc) {
+				if (matchChain(anc, parts, idx - 1)) return true;
+				anc = anc.parentElement;
+			}
+			return false;
+		};
+		const walk = (node: MockElement) => {
+			for (const child of node.children) {
+				if (branches.some((parts) => matchChain(child, parts, parts.length - 1))) results.push(child);
+				walk(child);
+			}
+		};
+		walk(this);
+		return results;
+	}
+	querySelector(selector: string): MockElement | null {
+		return this.querySelectorAll(selector)[0] ?? null;
+	}
+	getBoundingClientRect() {
+		return this.visible
+			? { left: 0, top: 0, right: 120, bottom: 28, width: 120, height: 28 }
+			: { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+	}
+	focus() {
+		this.focused = true;
+		(globalThis as any).document.activeElement = this;
+	}
+	scrollIntoView() {}
+	addEventListener() {}
+	removeEventListener() {}
 }
-if (typeof (globalThis as any).window === "undefined") {
-	(globalThis as any).window = {
-		Error,
-		Map,
-		Set,
-		innerWidth: 1280,
-		innerHeight: 900,
-		addEventListener() {},
-		removeEventListener() {},
-		location: { protocol: "http:", host: "127.0.0.1:0", href: "http://127.0.0.1:0/" },
-		matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-		open: () => null,
-	};
-} else {
-	if (!(globalThis as any).window.Error) (globalThis as any).window.Error = Error;
-	if (!(globalThis as any).window.Map) (globalThis as any).window.Map = Map;
-	if (!(globalThis as any).window.Set) (globalThis as any).window.Set = Set;
-}
-if (typeof (globalThis as any).document === "undefined") {
-	(globalThis as any).document = {
-		documentElement: { dataset: {}, style: {} },
-		activeElement: null,
-		createElement: () => ({ style: {} }),
-		querySelector: () => null,
-	};
-} else if (typeof (globalThis as any).document.querySelector !== "function") {
-	(globalThis as any).document.querySelector = () => null;
-}
-if (typeof (globalThis as any).self === "undefined") {
-	(globalThis as any).self = globalThis;
+
+const mockBody = new MockElement("body");
+(globalThis as any).Element = MockElement;
+(globalThis as any).HTMLElement = MockElement;
+(globalThis as any).localStorage = {
+	getItem: (k: string) => (memStorage.has(k) ? memStorage.get(k)! : null),
+	setItem: (k: string, v: string) => void memStorage.set(k, String(v)),
+	removeItem: (k: string) => void memStorage.delete(k),
+	clear: () => memStorage.clear(),
+};
+(globalThis as any).window = {
+	Error,
+	Map,
+	Set,
+	innerWidth: 1280,
+	innerHeight: 900,
+	addEventListener(type: string, fn: (...args: any[]) => void) {
+		let set = winListeners.get(type);
+		if (!set) {
+			set = new Set();
+			winListeners.set(type, set);
+		}
+		set.add(fn);
+	},
+	removeEventListener(type: string, fn: (...args: any[]) => void) {
+		winListeners.get(type)?.delete(fn);
+	},
+	location: { protocol: "http:", host: "127.0.0.1:0", href: "http://127.0.0.1:0/" },
+	matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+	open: () => null,
+};
+(globalThis as any).document = {
+	body: mockBody,
+	documentElement: new MockElement("html"),
+	activeElement: mockBody,
+	createElement: (tag = "div") => new MockElement(tag),
+	querySelector: () => null,
+	querySelectorAll: () => [],
+	addEventListener() {},
+	removeEventListener() {},
+};
+(globalThis as any).self = globalThis;
+(globalThis as any).getComputedStyle = () => ({ display: "block", visibility: "visible", getPropertyValue: () => "" });
+(globalThis as any).requestAnimationFrame = (cb: () => void) => setTimeout(cb, 0) as unknown as number;
+(globalThis as any).cancelAnimationFrame = (id: number) => clearTimeout(id);
+(globalThis as any).ResizeObserver = class {
+	observe() {}
+	disconnect() {}
+};
+
+function dispatchWindowEvent(type: string, event: Record<string, any>) {
+	for (const fn of [...(winListeners.get(type) ?? [])]) fn(event);
 }
 
 class MockRange {
@@ -102,14 +271,17 @@ class MockUri {
 }
 
 const mockModels = new Map<string, any>();
-function createMockModel(text: string, language: string, uri: MockUri) {
+let syntheticModelId = 0;
+const diffEditorOptionsLog: Record<string, any>[] = [];
+function createMockModel(text: string, language: string, uri?: MockUri) {
+	const modelUri = uri ?? new MockUri("inmemory", `/model-${++syntheticModelId}`);
 	let value = text;
 	let version = 1;
 	let disposed = false;
 	let eol = text.includes("\r\n") ? "\r\n" : "\n";
 	const listeners: (() => void)[] = [];
 	const model = {
-		uri,
+		uri: modelUri,
 		getValue: () => value,
 		setValue: (next: string) => {
 			value = next;
@@ -120,6 +292,7 @@ function createMockModel(text: string, language: string, uri: MockUri) {
 		getVersionId: () => version,
 		getAlternativeVersionId: () => version,
 		getEOL: () => eol,
+		getEndOfLineSequence: () => (eol === "\r\n" ? 1 : 0),
 		setEOL: (seq: number) => {
 			eol = seq === 1 ? "\r\n" : "\n";
 		},
@@ -145,16 +318,86 @@ function createMockModel(text: string, language: string, uri: MockUri) {
 			listeners.push(fn);
 			return { dispose: () => {} };
 		},
+		getOptions: () => ({ insertSpaces: false, tabSize: 4 }),
+		onDidChangeOptions: () => ({ dispose: () => {} }),
 		onWillDispose: () => ({ dispose: () => {} }),
 		detectIndentation: () => {},
 		isDisposed: () => disposed,
 		dispose: () => {
 			disposed = true;
-			mockModels.delete(uri.toString());
+			mockModels.delete(modelUri.toString());
 		},
 	};
-	mockModels.set(uri.toString(), model);
+	mockModels.set(modelUri.toString(), model);
 	return model;
+}
+
+const codeEditorFocusCalls: number[] = [];
+function createMockCodeEditor() {
+	let model: any = null;
+	return noopProxy({
+		getModel: () => model,
+		setModel: (m: any) => {
+			model = m;
+		},
+		focus: () => {
+			codeEditorFocusCalls.push(1);
+		},
+		hasTextFocus: () => false,
+		updateOptions: () => {},
+		layout: () => {},
+		dispose: () => {},
+		saveViewState: () => null,
+		restoreViewState: () => {},
+		getPosition: () => ({ lineNumber: 1, column: 1 }),
+		setPosition: () => {},
+		revealPositionInCenter: () => {},
+		revealRangeInCenter: () => {},
+		createContextKey: () => ({ set() {}, reset() {}, get: () => true }),
+		addCommand: () => "",
+		getDomNode: () => null,
+		getOption: () => 0,
+		createDecorationsCollection: () => ({ set() {}, clear() {} }),
+	});
+}
+
+function createMockSideEditor() {
+	let model: any = null;
+	return {
+		getModel: () => model,
+		setModel: (m: any) => {
+			model = m;
+		},
+		focus: () => {},
+		createContextKey: () => ({ set() {}, reset() {}, get: () => true }),
+		onDidChangeModel: () => ({ dispose() {} }),
+		onDidChangeModelContent: () => ({ dispose() {} }),
+		onMouseMove: () => ({ dispose() {} }),
+		onMouseLeave: () => ({ dispose() {} }),
+		getDomNode: () => null,
+		createDecorationsCollection: () => ({ set() {}, clear() {} }),
+	};
+}
+
+function createMockDiffEditor(_host: any, initialOpts: Record<string, any> = {}) {
+	diffEditorOptionsLog.push({ ...initialOpts });
+	const origSide = createMockSideEditor();
+	const modSide = createMockSideEditor();
+	return {
+		setModel: (pair: { original: any; modified: any } | null) => {
+			origSide.setModel(pair?.original ?? null);
+			modSide.setModel(pair?.modified ?? null);
+		},
+		getOriginalEditor: () => origSide,
+		getModifiedEditor: () => modSide,
+		onDidUpdateDiff: () => ({ dispose() {} }),
+		getLineChanges: () => [],
+		updateOptions: (opts: Record<string, any>) => {
+			diffEditorOptionsLog.push({ ...opts });
+		},
+		layout: () => {},
+		dispose: () => {},
+	};
 }
 
 const noopProxy = (extra: Record<string, any> = {}) =>
@@ -178,7 +421,9 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 		OverviewRulerLane: { Left: 1, Center: 2, Right: 4, Full: 7 },
 		getEditors: () => [],
 		ScrollType: { Immediate: 1 },
-		createModel: (text: string, language: string, uri: MockUri) => createMockModel(text, language, uri),
+		createModel: (text: string, language: string, uri?: MockUri) => createMockModel(text, language, uri),
+		createDiffEditor: (host: any, opts?: Record<string, any>) => createMockDiffEditor(host, opts),
+		create: (_host: any, _opts?: Record<string, any>) => createMockCodeEditor(),
 		getModels: () => [...mockModels.values()],
 		getModel: (uri: MockUri) => mockModels.get(uri.toString()) ?? null,
 		setModelLanguage: () => {},
@@ -202,14 +447,39 @@ mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
 	browseWorkspaceFile: async () => null,
 }));
 
-afterAll(() => {
-	if (origLocation === undefined) delete (globalThis as any).location;
-	else (globalThis as any).location = origLocation;
-	if (origLocalStorage === undefined) delete (globalThis as any).localStorage;
-	else (globalThis as any).localStorage = origLocalStorage;
-});
-
 const readSrc = (rel: string) => readFileSync(resolve(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
+
+/** Captures Solid 2.0.3 dev runtime diagnostics during live createRoot mounts. */
+async function captureSolidDiagnostics(fn: () => Promise<void> | void): Promise<string[]> {
+	const found: string[] = [];
+	const origWarn = console.warn;
+	const origErr = console.error;
+	const check = (args: unknown[]) => {
+		const msg = args.map(String).join(" ");
+		if (
+			msg.includes("STRICT_READ_UNTRACKED") ||
+			msg.includes("PRIMITIVE_IN_EFFECT_CALLBACK") ||
+			msg.includes("REACTIVE_WRITE_IN_OWNED_SCOPE") ||
+			msg.includes("ReferenceError") ||
+			msg.includes("TypeError")
+		) {
+			found.push(msg);
+		}
+	};
+	console.warn = (...args: unknown[]) => {
+		check(args);
+	};
+	console.error = (...args: unknown[]) => {
+		check(args);
+	};
+	try {
+		await fn();
+	} finally {
+		console.warn = origWarn;
+		console.error = origErr;
+	}
+	return found;
+}
 
 async function withMockBackendWs<T>(
 	handler: (method: string, args: unknown[]) => unknown | Promise<unknown>,
@@ -270,7 +540,16 @@ async function withMockBackendWs<T>(
 	}
 }
 
-const { setState, state, documents, openFile, closeTab, activePath } = await import("../src/view/state");
+const {
+	setState,
+	state,
+	documents,
+	openFile,
+	closeTab,
+	activePath,
+	focusRequest,
+	handleRemoteWorkspaceChange,
+} = await import("../src/view/state");
 const {
 	canTrashInHost,
 	discard,
@@ -278,12 +557,70 @@ const {
 	gitFailure,
 	gitRepos,
 	gitStatus,
+	reconcileOpenTabsForRepo,
 	refreshGit,
 	showChange,
+	useGit,
 } = await import("../src/view/git");
-const { closeReview, openComparison, openReview, review } = await import("../src/view/editor/Review");
+const { closeReview, openComparison, openReview, review, ReviewView } = await import("../src/view/editor/Review");
 const { gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { useGitMarks } = await import("../src/view/editor/gitMarks");
+const gitPanelMod = await import("../src/view/panels/Git");
+const { GitPanel } = gitPanelMod;
+const { StatusBar } = await import("../src/view/StatusBar");
+const { focusCenterSurface } = await import("../src/view/shellEffects");
+
+const origStateSettings = structuredClone(snapshot(state).settings);
+const hadDomPurifySanitize = typeof (DOMPurify as any).sanitize === "function";
+const origDomPurifySanitize = (DOMPurify as any).sanitize;
+if (!hadDomPurifySanitize) {
+	(DOMPurify as any).sanitize = (html: string) => html;
+}
+
+function resetViewTestState() {
+	askHandler = () => null;
+	chooseHandler = () => null;
+	quickPickHandler = () => null;
+	closeReview();
+	for (const p of [...documents.keys()]) {
+		try {
+			documents.get(p)?.model?.dispose?.();
+		} catch {}
+	}
+	documents.clear();
+	setState((s) => {
+		s.workspace = null;
+		s.info = null;
+		s.settings = structuredClone(origStateSettings);
+		s.cursor = { line: 1, column: 1 };
+		s.dirty = {};
+		s.messages = [];
+		s.centerView = "editors";
+		s.groups = [{ tabs: [], active: null, pinned: [], preview: null }];
+		s.activeGroup = 0;
+	});
+	flush();
+	void refreshGit();
+	memStorage.clear();
+	winListeners.clear();
+	diffEditorOptionsLog.length = 0;
+	codeEditorFocusCalls.length = 0;
+	(globalThis as any).document.activeElement = mockBody;
+}
+
+afterEach(() => {
+	resetViewTestState();
+});
+
+afterAll(() => {
+	resetViewTestState();
+	if (hadDomPurifySanitize) (DOMPurify as any).sanitize = origDomPurifySanitize;
+	else delete (DOMPurify as any).sanitize;
+	for (const [k, existed, val] of savedGlobals) {
+		if (existed) (globalThis as any)[k] = val;
+		else delete (globalThis as any)[k];
+	}
+});
 
 // =============================================================================
 // 1. Pure View Helpers (B3, B9, B10, Q5, Q7b)
@@ -1092,5 +1429,860 @@ describe("27-theme WCAG AA contrast sweep, XSS guard & panel/StatusBar contracts
 		expect(canOfferGitInit({ multiRepo: true, gitFailure: "RepoB: corrupt index", repoError: "corrupt index" })).toBe(false);
 		expect(canOfferGitInit({ multiRepo: true, gitFailure: "RepoB: corrupt index", repoError: undefined })).toBe(true);
 		expect(readSrc("src/view/panels/Git.tsx")).toContain("canOfferGitInit(");
+	});
+});
+
+// =============================================================================
+// 4. Cycle 2 Adversarial Hardening: RO/Multi-Root, ReviewView Focus, Async Staleness,
+//    Solid 2.0.3 Live Mounts, Shared-Repo Seams & Untitled Review Paths
+// =============================================================================
+describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async staleness & Solid 2.0.3 live mounts", () => {
+	test("[ERR-06][REQ-08][REQ-09][REQ-19] Cycle 2 D2: resolveGitCommandRepo matches folderRoots for merged shared RO repos before prompts/saves", async () => {
+		const calls: string[] = [];
+		let promptCalls = 0;
+		const ws: Workspace = {
+			id: "ws-c2-d2",
+			root: "/mono/pkgB",
+			name: "Mono",
+			folders: [
+				{ path: "/mono/pkgA", name: "PkgA", primary: false, readOnly: true },
+				{ path: "/mono/pkgB", name: "PkgB", primary: true, readOnly: false },
+			],
+		};
+		const mergedRepo: WorkspaceGitRepo = {
+			root: "/mono/pkgA",
+			repoTop: "/mono",
+			name: "PkgA",
+			folderRoots: ["/mono/pkgA", "/mono/pkgB"],
+			readOnly: true,
+			status: { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] },
+		};
+		await withMockBackendWs(
+			async (method, args) => {
+				calls.push(`${method}:${String(args[0] ?? "")}`);
+				if (method === "gitRepos") return [mergedRepo];
+				if (method === "gitBranches") {
+					return { current: "main", branches: [{ name: "main", current: true }, { name: "feat", current: false }] };
+				}
+				if (method === "gitStash" && args[0] === "list") {
+					return { ok: true, message: "1 stash", entries: [{ ref: "stash@{0}", message: "WIP" }] };
+				}
+				if (method === "read") return { text: "old\n", encoding: "utf8", binary: false, size: 4, mtime: 100 };
+				return { ok: true, message: "ok" };
+			},
+			async () => {
+				setState((s) => {
+					s.workspace = ws;
+					s.messages = [];
+				});
+				flush();
+				await refreshGit();
+				await openFile("/mono/pkgB/dirty.ssl");
+				setState((s) => {
+					s.dirty["/mono/pkgB/dirty.ssl"] = true;
+				});
+				flush();
+
+				quickPickHandler = async () => {
+					promptCalls++;
+					return "feat";
+				};
+				chooseHandler = async () => {
+					promptCalls++;
+					return "Save all & continue";
+				};
+				calls.length = 0;
+				await gitSwitchBranchForRepo("/mono/pkgB");
+				flush();
+				expect(promptCalls).toBe(0);
+				expect(calls.some((c) => c.startsWith("gitBranches:") || c.startsWith("write:") || c.startsWith("gitCheckout:"))).toBe(false);
+				expect(snapshot(state).messages.some((m) => /read-only/i.test(m.text))).toBe(true);
+
+				// Stash on /mono/pkgB must omit push/pop in top QuickPick and apply/pop in follow-up
+				const topItems: string[] = [];
+				const followupItems: string[] = [];
+				let step = 0;
+				quickPickHandler = async (opts) => {
+					step++;
+					if (step === 1) {
+						topItems.push(...(opts?.items ?? []).map((i: any) => i.value));
+						return "list";
+					}
+					if (step === 2) return "stash@{0}";
+					followupItems.push(...(opts?.items ?? []).map((i: any) => i.value));
+					return null;
+				};
+				await gitStashForRepo("/mono/pkgB");
+				expect(topItems).toEqual(["list"]);
+				expect(followupItems).toEqual(["copy"]);
+			},
+		);
+	});
+
+	test("[REQ-14][REQ-16][CTR-10] Cycle 2 D3: ReviewView restores focus on inner close, keeps sidebar focus on sidebar Esc, guards IME Esc, and focusCenterSurface targets .diff", async () => {
+		const focusEvents: string[] = [];
+		const stopFocus = focusRequest.listen((target) => focusEvents.push(target));
+		try {
+			// 1. focusCenterSurface must find focusable controls inside `.diff` (not nonexistent `.review-view` or an earlier tab-strip button)
+			const center = new MockElement("main", "center");
+			const editors = center.appendChild(new MockElement("div", "editors"));
+			const tabsRow = editors.appendChild(new MockElement("div", "tabs-row"));
+			const tabCloseBtn = tabsRow.appendChild(new MockElement("button", "close"));
+			const diff = editors.appendChild(new MockElement("div", "diff"));
+			const closeBtn = diff.appendChild(new MockElement("button", "primary"));
+			const focused = focusCenterSurface(center as any, "editors", true, true);
+			expect(focused).toBe(true);
+			expect(closeBtn.focused).toBe(true);
+			expect(tabCloseBtn.focused).toBe(false);
+
+			// 2. Closing ReviewView when focus dropped to document.body fires focusEditor()
+			await openComparison({
+				title: "Diff Focus",
+				path: "/ws/a.ssl",
+				before: "a\n",
+				after: "b\n",
+				beforeLabel: "HEAD",
+				afterLabel: "Working",
+				language: "ssl",
+			});
+			flush();
+			(globalThis as any).document.activeElement = mockBody;
+			const dispose1 = createRoot((d) => {
+				ReviewView();
+				return d;
+			});
+			flush();
+			closeReview();
+			flush();
+			dispose1();
+			await Promise.resolve();
+			expect(focusEvents).toContain("editor");
+
+			// 3. Closing comparison via sidebar Escape keeps connected sidebar focus intact (zero focusEditor steal)
+			focusEvents.length = 0;
+			await openComparison({
+				title: "Diff Sidebar Esc",
+				path: "/ws/a.ssl",
+				before: "a\n",
+				after: "b\n",
+				beforeLabel: "HEAD",
+				afterLabel: "Working",
+				language: "ssl",
+			});
+			flush();
+			const sidebarRow = new MockElement("button", "tree-row git-row");
+			(globalThis as any).document.activeElement = sidebarRow;
+			const dispose2 = createRoot((d) => {
+				ReviewView();
+				return d;
+			});
+			flush();
+			dispatchWindowEvent("keydown", {
+				key: "Escape",
+				defaultPrevented: false,
+				isComposing: false,
+				keyCode: 27,
+				target: sidebarRow,
+				preventDefault() {},
+			});
+			await Promise.resolve();
+			flush();
+			expect(review()).toBeNull();
+			dispose2();
+			await Promise.resolve();
+			expect(focusEvents).toEqual([]);
+			expect((globalThis as any).document.activeElement).toBe(sidebarRow);
+
+			// 4. Review.tsx onKey guards IME composition (e.isComposing || e.keyCode === 229)
+			const revSrc = readSrc("src/view/editor/Review.tsx");
+			const onKeyBlock = revSrc.slice(revSrc.indexOf("const onKey ="), revSrc.indexOf("return (\n\t\t<CenterTabStrip"));
+			expect(onKeyBlock).toContain("e.isComposing");
+			expect(onKeyBlock).toContain("e.keyCode === 229");
+		} finally {
+			stopFocus();
+		}
+	});
+
+	test("[STATE-08][REQ-06][REQ-08][REQ-09][REQ-10][ERR-06] Cycle 2 D4: async continuation staleness & mid-dialog RO guards across branch, stash, blame, discard & reconcile", async () => {
+		const calls: string[] = [];
+		const wsAB: Workspace = {
+			id: "ws-ab",
+			root: "/wsA",
+			name: "AB",
+			folders: [
+				{ path: "/wsA", name: "A", primary: true },
+				{ path: "/wsB", name: "B", primary: false },
+			],
+		};
+		const wsAC: Workspace = {
+			id: "ws-ac",
+			root: "/wsA",
+			name: "AC",
+			folders: [
+				{ path: "/wsA", name: "A", primary: true },
+				{ path: "/wsC", name: "C", primary: false },
+			],
+		};
+		const wsOther: Workspace = {
+			id: "ws-other",
+			root: "/wsOther",
+			name: "Other",
+			folders: [{ path: "/wsOther", name: "Other", primary: true }],
+		};
+		let releaseSizes: (() => void) | null = null;
+
+		await withMockBackendWs(
+			async (method, args) => {
+				calls.push(`${method}:${String(args[0] ?? "")}`);
+				if (method === "gitRepos") {
+					return (snapshot(state).workspace?.folders ?? []).map((f) => ({
+						root: f.path,
+						name: f.name,
+						folderRoots: [f.path],
+						readOnly: Boolean(f.readOnly),
+						status: { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] },
+					}));
+				}
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+				if (method === "gitBranches") {
+					return { current: "main", branches: [{ name: "main", current: true }, { name: "feat", current: false }] };
+				}
+				if (method === "gitStash" && args[0] === "list") {
+					return { ok: true, message: "1 stash", entries: [{ ref: "stash@{0}", message: "WIP" }] };
+				}
+				if (method === "gitBlameLine") {
+					return { sha: "abcdef1234567890abcdef1234567890abcdef12", shortSha: "abcdef1", author: "Dev", date: "2026-12-06", summary: "fix" };
+				}
+				if (method === "gitCommitFile") return { before: "a\n", after: "b\n" };
+				if (method === "read") return { text: "v1\n", encoding: "utf8", binary: false, size: 3, mtime: 100 };
+				if (method === "sizes") {
+					if (releaseSizes) {
+						await new Promise<void>((r) => {
+							const prev = releaseSizes;
+							releaseSizes = () => {
+								r();
+								prev?.();
+							};
+						});
+					}
+					return {};
+				}
+				return { ok: true, message: "ok" };
+			},
+			async () => {
+				// 1. gitSwitchBranchForRepo: workspace switches during branch QuickPick -> zero gitCheckout!
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+				});
+				flush();
+				await refreshGit();
+				calls.length = 0;
+				quickPickHandler = async () => {
+					setState((s) => {
+						s.workspace = structuredClone(wsOther);
+					});
+					flush();
+					return "feat";
+				};
+				await gitSwitchBranchForRepo("/wsA");
+				expect(calls.some((c) => c.startsWith("gitCheckout:"))).toBe(false);
+
+				// 2. gitSwitchBranchForRepo: mid-dialog RO lock toggled during branch QuickPick -> zero gitCheckout!
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+					s.messages = [];
+				});
+				flush();
+				await refreshGit();
+				calls.length = 0;
+				quickPickHandler = async () => {
+					setState((s) => {
+						s.workspace = {
+							...structuredClone(wsAB),
+							folders: [
+								{ path: "/wsA", name: "A", primary: true, readOnly: true },
+								{ path: "/wsB", name: "B", primary: false },
+							],
+						};
+					});
+					flush();
+					return "feat";
+				};
+				await gitSwitchBranchForRepo("/wsA");
+				expect(calls.some((c) => c.startsWith("gitCheckout:"))).toBe(false);
+
+				// 3. gitStashForRepo: workspace switches during ask() -> zero gitStash("push")!
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+				});
+				flush();
+				await refreshGit();
+				calls.length = 0;
+				quickPickHandler = async () => "push";
+				askHandler = async () => {
+					setState((s) => {
+						s.workspace = structuredClone(wsAC);
+					});
+					flush();
+					return "my wip";
+				};
+				await gitStashForRepo("/wsA");
+				expect(calls.some((c) => c === "gitStash:push")).toBe(false);
+
+				// 4. gitStashForRepo: mid-dialog RO lock toggled during ask() -> zero gitStash("push")!
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+				});
+				flush();
+				await refreshGit();
+				calls.length = 0;
+				quickPickHandler = async () => "push";
+				askHandler = async () => {
+					setState((s) => {
+						s.workspace = {
+							...structuredClone(wsAB),
+							folders: [
+								{ path: "/wsA", name: "A", primary: true, readOnly: true },
+								{ path: "/wsB", name: "B", primary: false },
+							],
+						};
+					});
+					flush();
+					return "my wip";
+				};
+				await gitStashForRepo("/wsA");
+				expect(calls.some((c) => c === "gitStash:push")).toBe(false);
+
+				// 5. gitBlameLineCommand: workspace switches during QuickPick -> zero gitCommitFile / openComparison!
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+					s.cursor = { line: 1, column: 1 };
+				});
+				flush();
+				await openFile("/wsA/calc.ssl");
+				calls.length = 0;
+				quickPickHandler = async () => {
+					setState((s) => {
+						s.workspace = structuredClone(wsOther);
+					});
+					flush();
+					return "diff";
+				};
+				runCommand("git-blame-line");
+				await Bun.sleep(40);
+				flush();
+				expect(calls.some((c) => c.startsWith("gitCommitFile:"))).toBe(false);
+				expect(review()).toBeNull();
+
+				// 6. discard & discardMany: same-Primary switch ([A, B] -> [A, C]) AND mid-dialog RO lock during choose() -> zero gitDiscard!
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+				});
+				flush();
+				await refreshGit();
+				calls.length = 0;
+				chooseHandler = async (_p, opts) => {
+					setState((s) => {
+						s.workspace = structuredClone(wsAC);
+					});
+					flush();
+					return opts?.[0] ?? null;
+				};
+				await discard({ path: "/wsB/item.ssl", staged: null, unstaged: "modified" });
+				expect(calls.some((c) => c.startsWith("gitDiscard:"))).toBe(false);
+
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+				});
+				flush();
+				await refreshGit();
+				calls.length = 0;
+				chooseHandler = async (_p, opts) => {
+					setState((s) => {
+						s.workspace = {
+							...structuredClone(wsAB),
+							folders: [
+								{ path: "/wsA", name: "A", primary: true, readOnly: true },
+								{ path: "/wsB", name: "B", primary: false },
+							],
+						};
+					});
+					flush();
+					return opts?.[0] ?? null;
+				};
+				await discardMany([
+					{ path: "/wsA/one.ssl", staged: null, unstaged: "modified" },
+					{ path: "/wsA/two.ssl", staged: null, unstaged: "modified" },
+				]);
+				expect(calls.some((c) => c.startsWith("gitDiscard:"))).toBe(false);
+
+				// 7. reconcileOpenTabsForRepo: workspace switches during backend.sizes() -> does NOT remove open tabs!
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+				});
+				flush();
+				await refreshGit();
+				await openFile("/wsA/keep.ssl");
+				expect(documents.has("/wsA/keep.ssl")).toBe(true);
+				releaseSizes = () => {};
+				const recPromise = reconcileOpenTabsForRepo("/wsA");
+				await Bun.sleep(15);
+				setState((s) => {
+					s.workspace = structuredClone(wsOther);
+				});
+				flush();
+				const finish = releaseSizes;
+				releaseSizes = null;
+				finish?.();
+				await recPromise;
+				expect(documents.has("/wsA/keep.ssl")).toBe(true);
+			},
+		);
+	});
+
+	test("[STATE-01][STATE-02][STATE-08][REQ-15][REQ-18][REQ-19][ERR-01] Cycle 2 D5 & D10: live Solid 2.0.3 createRoot mounts of useGit, GitPanel, ReviewView (all 4 modes), StatusBar & unmounted full-reset cleanup emit 0 diagnostics", async () => {
+		const wsA: Workspace = {
+			id: "ws-live-a",
+			root: "/liveA",
+			name: "LiveA",
+			folders: [
+				{ path: "/liveA", name: "LiveA", primary: true },
+				{ path: "/liveB", name: "LiveB", primary: false },
+			],
+		};
+		let repoCallCount = 0;
+		const warnings = await captureSolidDiagnostics(async () => {
+			await withMockBackendWs(
+				async (method) => {
+					if (method === "gitRepos") {
+						repoCallCount++;
+						return [
+							{
+								root: "/liveA",
+								repoTop: "/liveA",
+								name: "LiveA",
+								folderRoots: ["/liveA"],
+								readOnly: false,
+								status: {
+									branch: "main",
+									detached: false,
+									initial: false,
+									ahead: 0,
+									behind: 0,
+									files: [{ path: "/liveA/a.ssl", staged: "modified", unstaged: "modified" }],
+								},
+							},
+							{
+								root: "/liveB",
+								repoTop: "/liveB",
+								name: "LiveB",
+								folderRoots: ["/liveB"],
+								readOnly: true,
+								status: null,
+							},
+						];
+					}
+					if (method === "gitRecentLog" || method === "gitTicketLog" || method === "listDocs" || method === "files") return [];
+					if (method === "settings") return { settings: structuredClone(origStateSettings), effective: structuredClone(origStateSettings) };
+					if (method === "project") return null;
+					if (method === "docAudit") return { issues: [], unusedAttachments: [] };
+					return null;
+				},
+				async () => {
+					// 1. Mount useGit, GitPanel, StatusBar from workspace=null -> multi-root -> full reset
+					let disposeShell: (() => void) | undefined;
+					let disposeGit1: (() => void) | undefined;
+					try {
+						createRoot((d) => {
+							disposeShell = d;
+							useGit();
+							StatusBar();
+						});
+						createRoot((d) => {
+							disposeGit1 = d;
+							GitPanel();
+						});
+						flush();
+						setState((s) => {
+							s.workspace = structuredClone(wsA);
+						});
+						flush();
+						await Bun.sleep(25);
+						await refreshGit();
+						flush();
+
+						// Set draft/filter/focus via GitPanel test seam, unmount GitPanel, fire full reset to SAME workspace A, remount -> must be wiped!
+						const panelTest = (gitPanelMod as any).gitPanelStateForTest as
+							| (() => {
+									drafts: () => Record<string, string>;
+									selectedRepos: () => Set<string>;
+									focusedRepo: () => string | null;
+									seedForTest: (drafts: Record<string, string>, selected: string[], focused: string | null) => void;
+							  })
+							| undefined;
+						expect(typeof panelTest).toBe("function");
+						const ps = panelTest!();
+						ps.seedForTest({ "/liveA": "Stale draft" }, ["/liveA"], "/liveA");
+						flush();
+						expect(ps.drafts()["/liveA"]).toBe("Stale draft");
+						expect(ps.selectedRepos().size).toBe(1);
+						expect(ps.focusedRepo()).toBe("/liveA");
+
+						// Unmount GitPanel BEFORE full workspace reset!
+						disposeGit1?.();
+						disposeGit1 = undefined;
+						const callsBeforeReset = repoCallCount;
+						await handleRemoteWorkspaceChange(structuredClone(wsA), "reset");
+						flush();
+						await Bun.sleep(25);
+
+						// Even while GitPanel was unmounted, full reset wiped module-level drafts/filter/focus AND re-polled useGit!
+						expect(ps.drafts()).toEqual({});
+						expect(ps.selectedRepos().size).toBe(0);
+						expect(ps.focusedRepo()).toBeNull();
+						expect(repoCallCount).toBeGreaterThan(callsBeforeReset);
+
+						// Remount GitPanel cleanly after reset
+						let disposeGit2: (() => void) | undefined;
+						try {
+							createRoot((d) => {
+								disposeGit2 = d;
+								GitPanel();
+							});
+							flush();
+						} finally {
+							disposeGit2?.();
+						}
+
+						// 2. Mount ReviewView across all 4 formats: Code Split, Rendered Markdown, CSV Table, and Actionable
+						const reviewCases = [
+							{ title: "Code Split", path: "/liveA/a.ssl", original: "a\n", proposed: "b\n", language: "ssl", compare: { left: "HEAD", right: "Now" }, onAccept: () => {} },
+							{ title: "MD Rendered", path: "/liveA/README.md", original: "# Old\n\nHi\n", proposed: "# New\n\nHi\n", language: "markdown", compare: { left: "HEAD", right: "Now" }, onAccept: () => {} },
+							{ title: "CSV Table", path: "/liveA/data.csv", original: "id,v\n1,a\n", proposed: "id,v\n1,b\n2,c\n", language: "plaintext", compare: { left: "HEAD", right: "Now" }, onAccept: () => {} },
+							{ title: "Actionable", path: "/liveA/a.ssl", original: "x\n", proposed: "y\n", language: "ssl", onAccept: async () => {} },
+						];
+						for (const rc of reviewCases) {
+							await openReview(rc);
+							flush();
+							let disposeRev: (() => void) | undefined;
+							try {
+								createRoot((d) => {
+									disposeRev = d;
+									ReviewView();
+								});
+								flush();
+								// Verify Review codeFont reset reacts cleanly when setting returns to default
+								setState((s) => {
+									s.settings.codeFont = "JetBrains Mono";
+								});
+								flush();
+								setState((s) => {
+									s.settings.codeFont = "";
+								});
+								flush();
+								closeReview();
+								flush();
+							} finally {
+								disposeRev?.();
+							}
+						}
+					} finally {
+						disposeGit1?.();
+						disposeShell?.();
+					}
+				},
+			);
+		});
+		expect(warnings).toEqual([]);
+
+		// Zero unguarded `st()!` or `currentStatus()!` non-null assertions in Git.tsx
+		const gitSrc = readSrc("src/view/panels/Git.tsx");
+		expect(gitSrc).not.toMatch(/\bst\(\)!/);
+		expect(gitSrc).not.toMatch(/\bcurrentStatus\(\)!/);
+	});
+
+	test("[REQ-12][REQ-13][REQ-19] Cycle 2 D8: shared-repo multi-root commit draft paths and Graph/Ticket commit file open resolve sibling folders cleanly", async () => {
+		const gitTreeMod = await import("../src/view/panels/gitTree");
+		const resolveCommitFileTarget = (gitTreeMod as any).resolveCommitFileTarget as
+			| ((
+					file: { path: string; repoPath?: string; inWorkspace?: boolean },
+					repo: { root: string; repoTop?: string | null; folderRoots?: readonly string[] } | null | undefined,
+					workspaceRoot?: string | null,
+					workspaceFolderRoots?: readonly string[],
+			  ) => { fullPath: string | null; repoPath: string | undefined; inWorkspace: boolean; gitTarget: string; displayPath: string } | null)
+			| undefined;
+		const buildRepoCommitDraft = (gitTreeMod as any).buildRepoCommitDraft as
+			| ((opts: {
+					staged: readonly { path: string; staged: string | null }[];
+					repo?: { root: string; repoTop?: string | null; folderRoots?: readonly string[] } | null;
+					fallbackRoot?: string;
+					ticketKey?: string;
+					ticketTitle?: string;
+			  }) => string)
+			| undefined;
+
+		expect(typeof resolveCommitFileTarget).toBe("function");
+		expect(typeof buildRepoCommitDraft).toBe("function");
+
+		const sharedRepo = {
+			root: "/home/specs/mono/pkgA",
+			repoTop: "/home/specs/mono",
+			folderRoots: ["/home/specs/mono/pkgA", "/home/specs/mono/pkgB"],
+		};
+
+		// 1. Draft commit message for sibling pkgB file must NOT leak parent `/home/specs/` path into classification!
+		const draft = buildRepoCommitDraft!({
+			staged: [{ path: "/home/specs/mono/pkgB/notes.txt", staged: "modified" }],
+			repo: sharedRepo,
+		});
+		expect(draft).toBe("Update notes.txt");
+		expect(draft).not.toContain("/home/specs");
+		expect(draft).not.toContain("spec");
+
+		// 2. Graph/Ticket commit file inside sibling pkgB (marked inWorkspace: false by pkgA's git log) resolves to openable workspace path!
+		const siblingTarget = resolveCommitFileTarget!(
+			{ path: "pkgB/src/Calc.ssl", repoPath: "pkgB/src/Calc.ssl", inWorkspace: false },
+			sharedRepo,
+			"/home/specs/mono/pkgB", // even when pkgB is Primary at index 1!
+			["/home/specs/mono/pkgA", "/home/specs/mono/pkgB"],
+		);
+		expect(siblingTarget).not.toBeNull();
+		expect(siblingTarget!.inWorkspace).toBe(true);
+		expect(siblingTarget!.fullPath).toBe("/home/specs/mono/pkgB/src/Calc.ssl");
+
+		// 3. File truly outside ALL open folders in the monorepo remains inWorkspace: false
+		const outsideTarget = resolveCommitFileTarget!(
+			{ path: "pkgC/secret.ssl", repoPath: "pkgC/secret.ssl", inWorkspace: false },
+			sharedRepo,
+			"/home/specs/mono/pkgA",
+			["/home/specs/mono/pkgA", "/home/specs/mono/pkgB"],
+		);
+		expect(outsideTarget).not.toBeNull();
+		expect(outsideTarget!.inWorkspace).toBe(false);
+		expect(outsideTarget!.fullPath).toBeNull();
+	});
+
+	test("[REQ-16][STATE-09][CTR-08] Cycle 2 D9: openReview preserves untitled:* paths intact and only calls keepTab after replacement confirmation", async () => {
+		const ws: Workspace = {
+			id: "ws-d9",
+			root: "/ws",
+			name: "ws",
+			folders: [{ path: "/ws", name: "ws", primary: true }],
+		};
+		setState((s) => {
+			s.workspace = ws;
+			s.groups = [{ tabs: ["untitled:1", "/ws/preview.ssl"], active: "untitled:1", pinned: [], preview: "untitled:1" }];
+			s.activeGroup = 0;
+		});
+		flush();
+
+		// 1. Opening actionable review for untitled:1 keeps "untitled:1" intact (clearing preview = null)
+		const opened1 = await openReview({
+			title: "Tidy untitled",
+			path: "untitled:1",
+			original: "a\n",
+			proposed: "b\n",
+			language: "ssl",
+			onAccept: async () => {},
+		});
+		flush();
+		expect(opened1).toBe(true);
+		expect(snapshot(state).groups[0]!.preview).toBeNull();
+
+		// 2. While actionable review #1 is open, opening review #2 for preview tab "/ws/preview.ssl" and cancelling replacement MUST NOT promote preview tab!
+		setState((s) => {
+			s.groups[0]!.preview = "/ws/preview.ssl";
+		});
+		flush();
+		chooseHandler = async (_prompt, opts) => opts?.[0] ?? null; // "Keep reviewing" (cancel replacement)
+		const opened2 = await openReview({
+			title: "Second review",
+			path: "/ws/preview.ssl",
+			original: "x\n",
+			proposed: "y\n",
+			language: "ssl",
+			onAccept: async () => {},
+		});
+		flush();
+		expect(opened2).toBe(false);
+		expect(snapshot(state).groups[0]!.preview).toBe("/ws/preview.ssl");
+
+		// 3. Accepting replacement DOES promote "/ws/preview.ssl" out of preview
+		chooseHandler = async (_prompt, opts) => opts?.[1] ?? null; // "Replace"
+		const opened3 = await openReview({
+			title: "Second review confirmed",
+			path: "/ws/preview.ssl",
+			original: "x\n",
+			proposed: "y\n",
+			language: "ssl",
+			onAccept: async () => {},
+		});
+		flush();
+		expect(opened3).toBe(true);
+		expect(snapshot(state).groups[0]!.preview).toBeNull();
+	});
+
+	test("[REQ-14][REQ-16][CTR-10][ERR-06][REQ-19] Cycle 2 Pass 2 D3-A, D3-B & P3: Start screen focus restoration, EditorGroup remount sidebar-focus preservation & consistent Git isRepoReadOnly", async () => {
+		const shellEffectsMod = await import("../src/view/shellEffects");
+		const shouldPreserve = (shellEffectsMod as any).shouldPreserveExternalFocusOnMount as
+			| ((section: any, active: any, body: any) => boolean)
+			| undefined;
+		expect(typeof shouldPreserve).toBe("function");
+
+		// 1. D3-A: focusCenterSurface focuses `.start[tabindex]` fallback even when Start buttons haven't rendered yet,
+		//    and prefers `.start button:not([disabled])` once buttons are present.
+		const centerCold = new MockElement("main", "center");
+		const editorsCold = centerCold.appendChild(new MockElement("div", "editors"));
+		const startCold = editorsCold.appendChild(new MockElement("div", "start", { tabindex: "-1" }));
+		expect(focusCenterSurface(centerCold as any, "editors", true, false)).toBe(true);
+		expect(startCold.focused).toBe(true);
+
+		const centerWarm = new MockElement("main", "center");
+		const editorsWarm = centerWarm.appendChild(new MockElement("div", "editors"));
+		const startWarm = editorsWarm.appendChild(new MockElement("div", "start", { tabindex: "-1" }));
+		const startBtn = startWarm.appendChild(new MockElement("button"));
+		expect(focusCenterSurface(centerWarm as any, "editors", true, false)).toBe(true);
+		expect(startBtn.focused).toBe(true);
+
+		// D3-A live Start mount: caches ./commands across remounts & renders synchronously on remount (0 Solid warnings)
+		const { Start } = await import("../src/view/Start");
+		const startWarnings = await captureSolidDiagnostics(async () => {
+			let d1: (() => void) | undefined;
+			let d2: (() => void) | undefined;
+			try {
+				createRoot((d) => {
+					d1 = d;
+					Start();
+				});
+				flush();
+				await Bun.sleep(25);
+				d1?.();
+				d1 = undefined;
+				createRoot((d) => {
+					d2 = d;
+					Start();
+				});
+				flush();
+			} finally {
+				d1?.();
+				d2?.();
+			}
+		});
+		expect(startWarnings).toEqual([]);
+		const startSrc = readSrc("src/view/Start.tsx");
+		expect(startSrc).toContain("cachedCommands");
+		expect(startSrc).toContain("tabindex={-1}");
+
+		// 2. D3-B: shouldPreserveExternalFocusOnMount protects connected sidebar focus while allowing body/disconnected/inner focus
+		const editorSection = new MockElement("section", "group active");
+		const innerInput = editorSection.appendChild(new MockElement("textarea"));
+		const sidebarRow = new MockElement("button", "tree-row git-row");
+		const detachedRow = new MockElement("button", "tree-row git-row");
+		detachedRow.isConnected = false;
+
+		expect(shouldPreserve!(editorSection, sidebarRow, mockBody)).toBe(true);
+		expect(shouldPreserve!(editorSection, mockBody, mockBody)).toBe(false);
+		expect(shouldPreserve!(editorSection, null, mockBody)).toBe(false);
+		expect(shouldPreserve!(editorSection, detachedRow, mockBody)).toBe(false);
+		expect(shouldPreserve!(editorSection, innerInput, mockBody)).toBe(false);
+
+		// D3-B live EditorGroup mount: mounting EditorGroup with a kept .ssl tab while focus is on `.tree-row.git-row`
+		// MUST NOT steal focus into Monaco, whereas mounting when focus dropped to `document.body` DOES focus Monaco!
+		const { EditorGroup } = await import("../src/view/editor/EditorGroup");
+		const ws: Workspace = {
+			id: "ws-d3b",
+			root: "/ws",
+			name: "ws",
+			folders: [{ path: "/ws", name: "ws", primary: true }],
+		};
+		await withMockBackendWs(
+			async (method) => {
+				if (method === "read") return { text: ":RETURN 1;\n", encoding: "utf8", binary: false, size: 11, mtime: 100 };
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+				if (method === "gitBase") return ":RETURN 0;\n";
+				return null;
+			},
+			async () => {
+				setState((s) => {
+					s.workspace = ws;
+				});
+				flush();
+				await openFile("/ws/sample.ssl", { keep: true });
+				flush();
+
+				// Case A: sidebar `.tree-row.git-row` is focused -> remounting EditorGroup does NOT call ed.focus()!
+				codeEditorFocusCalls.length = 0;
+				(globalThis as any).document.activeElement = sidebarRow;
+				let disposeEg1: (() => void) | undefined;
+				try {
+					createRoot((d) => {
+						disposeEg1 = d;
+						EditorGroup({ index: 0 });
+					});
+					flush();
+				} finally {
+					disposeEg1?.();
+				}
+				expect(codeEditorFocusCalls.length).toBe(0);
+
+				// Case B: inner ReviewView closed and focus dropped to document.body -> remounting EditorGroup DOES call ed.focus()!
+				codeEditorFocusCalls.length = 0;
+				(globalThis as any).document.activeElement = mockBody;
+				let disposeEg2: (() => void) | undefined;
+				try {
+					createRoot((d) => {
+						disposeEg2 = d;
+						EditorGroup({ index: 0 });
+					});
+					flush();
+				} finally {
+					disposeEg2?.();
+				}
+				expect(codeEditorFocusCalls.length).toBeGreaterThan(0);
+			},
+		);
+
+		// 3. P3: Git.tsx uses isRepoReadOnly consistently for primaryReadOnly, file row menu, and .git-repo-hdr lock badge
+		const gitSrc = readSrc("src/view/panels/Git.tsx");
+		expect(gitSrc).toContain("const primaryReadOnly = () => Boolean(isRepoReadOnly(primaryRepo()) || isPrimaryReadOnly());");
+		expect(gitSrc).toContain("const isRo = Boolean(isRepoReadOnly(fileRepo) || isPathReadOnly(file.path) || (!multiRepo() && repoReadOnly()));");
+		expect(gitSrc).toContain("<Show when={isRepoReadOnly(repo)}>");
+	});
+
+	test("[REQ-14][REQ-16][CTR-10] Cycle 2 Pass 4 D3-B-MD & D3-B-Plan: MarkdownLiveEditor & PlanView preserve connected sidebar focus on remount while explicit open still focuses", async () => {
+		const { shouldPreserveExternalFocusOnMount } = await import("../src/view/shellEffects");
+
+		// 1. Behavioral ancestor check: `.group` container containing `.cm-md-host` or `.plan-canvas`
+		const group = new MockElement("section", "group active");
+		const mdHost = group.appendChild(new MockElement("div", "cm-md-host"));
+		const cmContent = mdHost.appendChild(new MockElement("div", "cm-content"));
+		const planCanvas = group.appendChild(new MockElement("div", "plan-canvas", { tabindex: "0" }));
+		const sidebarRow = new MockElement("div", "tree-row git-row");
+
+		// External connected sidebar focus must be preserved; body or inner focus must allow editor focus
+		expect(shouldPreserveExternalFocusOnMount(mdHost.closest(".group") ?? mdHost, sidebarRow, mockBody)).toBe(true);
+		expect(shouldPreserveExternalFocusOnMount(planCanvas.closest(".group") ?? planCanvas, sidebarRow, mockBody)).toBe(true);
+		expect(shouldPreserveExternalFocusOnMount(mdHost.closest(".group") ?? mdHost, mockBody, mockBody)).toBe(false);
+		expect(shouldPreserveExternalFocusOnMount(mdHost.closest(".group") ?? mdHost, cmContent, mockBody)).toBe(false);
+		expect(shouldPreserveExternalFocusOnMount(planCanvas.closest(".group") ?? planCanvas, mockBody, mockBody)).toBe(false);
+		expect(shouldPreserveExternalFocusOnMount(planCanvas.closest(".group") ?? planCanvas, planCanvas, mockBody)).toBe(false);
+
+		// 2. D3-B-MD wiring: MarkdownLiveEditor guards mount cmView.focus() before & inside microtask with shouldPreserveExternalFocusOnMount
+		const mdSrc = readSrc("src/view/editor/MarkdownLiveEditor.tsx");
+		const mdMountBlock = mdSrc.slice(mdSrc.indexOf("syncCursorState(cmView, false);"), mdSrc.indexOf("cancelHover();"));
+		expect(mdMountBlock).toContain("shouldPreserveExternalFocusOnMount(");
+		expect(mdMountBlock.match(/shouldPreserveExternalFocusOnMount\(/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
+
+		// 3. D3-B-Plan wiring: PlanView guards mount canvas.focus() before & inside microtask with shouldPreserveExternalFocusOnMount
+		const planSrc = readSrc("src/view/plan/PlanView.tsx");
+		const planMountBlock = planSrc.slice(planSrc.indexOf("recheckPlan(model.uri.toString());"), planSrc.indexOf("const layoutInput = createMemo("));
+		expect(planMountBlock).toContain("shouldPreserveExternalFocusOnMount(");
+		expect(planMountBlock.match(/shouldPreserveExternalFocusOnMount\(/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
+
+		// 4. EditorGroup focusRequest listener retries liveEditorAt on microtask when explicit openFile({ keep: true }) races fresh CM6 registration
+		const egSrc = readSrc("src/view/editor/EditorGroup.tsx");
+		const stopFocusBlock = egSrc.slice(egSrc.indexOf("const stopFocus = focusRequest.listen("), egSrc.indexOf("setMountedEditor(editor);"));
+		expect(stopFocusBlock).toContain("queueMicrotask(");
+		expect(stopFocusBlock).toContain("liveEditorAt(props.index)");
 	});
 });

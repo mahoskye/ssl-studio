@@ -482,8 +482,9 @@ describe("History Timeline — 27-theme WCAG AA contrast, icons, wiring & applic
 
 		for (const { name, s } of allThemes) {
 			expect(contrast(s.buttonFg, s.buttonBg), `${name} scrubber mode toggle / base pill`).toBeGreaterThanOrEqual(TEXT);
-			expect(contrast(s.strongFg, mixSrgb(s.accent, 12, s.sideBg)), `${name} compare-base banner`).toBeGreaterThanOrEqual(TEXT);
-			expect(contrast(s.strongFg, mixSrgb(s.accent, 16, s.sideBg)), `${name} active scrubbing row`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mixSrgb(s.accent, 10, s.sideBg)), `${name} compare-base banner`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.accent, mixSrgb(s.accent, 10, s.sideBg)), `${name} compare-base banner .link`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mixSrgb(s.accent, 10, s.sideBg)), `${name} active scrubbing row`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.fg, mixSrgb(s.fg, 4, s.sideBg)), `${name} scrubber card surface`).toBeGreaterThanOrEqual(TEXT);
 		}
 	});

@@ -199,13 +199,20 @@ export function nameProblem(name: string): string {
 	return "";
 }
 
-/** The folder a new file goes in: the focused row's (itself, when it is a folder), else the active file's, else the workspace's. */
-export function folderFor(focused: { path: string; kind: "file" | "dir" } | null, active: string | null, root: string | readonly string[]): string {
+const sameFolder = (a: string, b: string) => isInside(a, b) && isInside(b, a);
+
+/** The folder a new file goes in: the focused row's (itself, when it is a folder), else the active file's, else the default/primary workspace root. */
+export function folderFor(
+	focused: { path: string; kind: "file" | "dir" } | null,
+	active: string | null,
+	root: string | readonly string[],
+	defaultRoot?: string,
+): string {
 	const roots = typeof root === "string" ? [root] : root;
-	const primary = roots[0] ?? "";
+	const primary = defaultRoot && roots.some((r) => sameFolder(r, defaultRoot)) ? defaultRoot : (roots[0] ?? "");
 	if (focused) return focused.kind === "dir" ? focused.path : dirName(focused.path);
 	if (active) {
-		const owner = roots.find((r) => isInside(r, active) && active !== r);
+		const owner = roots.find((r) => isInside(r, active) && !sameFolder(r, active));
 		if (owner) return dirName(active);
 	}
 	return primary;

@@ -1597,7 +1597,7 @@ export function effectiveSettingsForPath(path: string | null | undefined, ws: Wo
 }
 
 /** Non-reactive live settings lookup for `path` (safe inside imperative callbacks, `save()`, and `createEffect` `effectFn`; N-6). */
-function resolveLiveSettingsForPath(path: string | null | undefined, ws: Workspace | null = snapshot(state).workspace): Settings {
+export function resolveLiveSettingsForPath(path: string | null | undefined, ws: Workspace | null = snapshot(state).workspace): Settings {
 	if (path && !isUntitled(path) && ws && (ws.workspaceFile || workspaceFoldersOf(ws).length > 1)) {
 		const folder = folderForPath(path, ws);
 		if (folder) {
@@ -2382,12 +2382,14 @@ setFormattingHost({
 			return { ok: false, error: "Start or restart the language server to format SSL code.", lspOffline: true };
 		}
 		try {
-			const s = resolveLiveSettingsForPath(path, snapshot(state).workspace);
+			const ws = snapshot(state).workspace;
+			const s = resolveLiveSettingsForPath(path, ws);
 			const indentStyle = getPath(s.ssl, "format.indentStyle") ?? SERVER_DEFAULTS.format.indentStyle;
 			const tabSize = Number(getPath(s.ssl, "format.indentSize") ?? SERVER_DEFAULTS.format.indentSize);
 			const input = code.replace(/\r\n/g, "\n");
 			const normalized = input.endsWith("\n") ? input : `${input}\n`;
-			const formatted = await session.formatText(normalized, { tabSize, insertSpaces: indentStyle === "space" }, path);
+			const folderRoot = path ? folderForPath(path, ws)?.path : undefined;
+			const formatted = await session.formatText(normalized, { tabSize, insertSpaces: indentStyle === "space" }, path, folderRoot);
 			return { ok: true, text: formatted };
 		} catch (err: any) {
 			return { ok: false, error: String(err?.message ?? err) };
