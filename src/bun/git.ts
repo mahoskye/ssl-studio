@@ -50,6 +50,49 @@ export function gitEnv(env: Record<string, string | undefined> = process.env): R
  */
 export type GitEntry = GitFile & { repository?: true };
 
+/** On Windows, git hooks and child helpers outlive bare `proc.kill()`; `taskkill /T /F` ends the tree. */
+export function gitTreeKillCommand(pid: number | undefined, platform: string = process.platform): string[] | null {
+	if (platform !== "win32" || !pid || pid <= 0) return null;
+	return ["taskkill", "/T", "/F", "/PID", String(pid)];
+}
+
+function isGitProcEnded(proc: Subprocess<"ignore", "pipe", "pipe">): boolean {
+	return proc.exitCode !== null || proc.signalCode !== null;
+}
+
+/** Terminates a git child process with Windows tree-kill (`taskkill /T /F`) and POSIX `SIGKILL` escalation. */
+function terminateGitProc(proc: Subprocess<"ignore", "pipe", "pipe">, force = false, graceMs = 450): void {
+	if (isGitProcEnded(proc)) return;
+	const winCmd = gitTreeKillCommand(proc.pid);
+	if (winCmd) {
+		try {
+			const res = Bun.spawnSync(winCmd, { stdout: "ignore", stderr: "ignore" });
+			if (res.exitCode === 0) return;
+		} catch {
+			// Fall through to direct kill.
+		}
+	}
+	try {
+		proc.kill(force && process.platform !== "win32" ? "SIGKILL" : undefined);
+	} catch {
+		return;
+	}
+	if (!force && process.platform !== "win32" && !isGitProcEnded(proc)) {
+		const timer = setTimeout(() => {
+			if (!isGitProcEnded(proc)) {
+				try {
+					proc.kill("SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}
+		}, graceMs);
+		timer.unref?.();
+		proc.unref?.();
+		void proc.exited.finally(() => clearTimeout(timer));
+	}
+}
+
 /**
  * The nearest folder at or above `from` that holds a `.git` (a folder, or the file a worktree has in its place),
  * as the file system shows it now; null when none does. git is not asked: this is what is looked at, each time
@@ -311,8 +354,10 @@ export class Git {
 	private sawDotGit: string | null = null;
 	/** The question git is answering now, or answered last: the next one waits for it. */
 	private last: Promise<unknown> = Promise.resolve();
-	/** Active git child processes killed on `dispose()`. */
+	/** Active git child processes killed on `dispose()` (removed only once `proc.exited` settles). */
 	private active = new Set<Subprocess<"ignore", "pipe", "pipe">>();
+	/** Immediate cancel/kill hooks for active spawns so `dispose()` releases hanging stream reads too. */
+	private activeCancels = new Set<() => void>();
 	private disposed = false;
 
 	constructor(
@@ -323,17 +368,20 @@ export class Git {
 		private readonly defaultMaxStdoutBytes = MAX_STDOUT_BYTES,
 	) {}
 
-	/** Terminates any active git child processes and prevents new ones from starting. */
+	/** Terminates any active git child processes (including Windows trees / POSIX SIGKILL) and prevents new ones from starting. */
 	dispose(): void {
 		this.disposed = true;
-		for (const proc of this.active) {
+		for (const cancel of [...this.activeCancels]) {
 			try {
-				proc.kill();
+				cancel();
 			} catch {
-				// Already exited.
+				// Already settled.
 			}
 		}
-		this.active.clear();
+		this.activeCancels.clear();
+		for (const proc of [...this.active]) {
+			terminateGitProc(proc, true);
+		}
 	}
 
 	/**
@@ -362,24 +410,47 @@ export class Git {
 			env: gitEnv(),
 		});
 		this.active.add(proc);
+		void proc.exited.finally(() => {
+			this.active.delete(proc);
+		});
 
 		const stdoutReader = proc.stdout.getReader();
 		const stderrReader = proc.stderr.getReader();
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		const killProc = () => {
-			try {
-				proc.kill();
-			} catch {
-				// Already exited.
-			}
+		let timedOut = false;
+		let abortedByDispose = false;
+		let rejectAbort: ((err: Error) => void) | undefined;
+		const timeoutLabel = timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`;
+		const cancelReaders = () => {
+			void stdoutReader.cancel().catch(() => {});
+			void stderrReader.cancel().catch(() => {});
 		};
+		const killProc = () => terminateGitProc(proc, false);
+		const disposeAbort = () => {
+			abortedByDispose = true;
+			cancelReaders();
+			terminateGitProc(proc, true);
+			rejectAbort?.(new Error("git helper has been disposed."));
+		};
+		this.activeCancels.add(disposeAbort);
 
-		const timeoutPromise = new Promise<never>((_, reject) => {
+		const abortPromise = new Promise<never>((_, reject) => {
+			rejectAbort = reject;
 			timer = setTimeout(() => {
-				void stdoutReader.cancel().catch(() => {});
-				void stderrReader.cancel().catch(() => {});
-				killProc();
-				reject(new Error(`git ${args[0] ?? ""} timed out after ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}.`));
+				timedOut = true;
+				cancelReaders();
+				terminateGitProc(proc, false, 400);
+				// Wait briefly for the killed child to exit so `.git/index.lock` releases before the FIFO queue runs next.
+				void Promise.race([
+					proc.exited.catch(() => {}),
+					new Promise<void>((r) => {
+						const wait = setTimeout(r, 900);
+						wait.unref?.();
+					}),
+				]).finally(() => {
+					if (!isGitProcEnded(proc)) terminateGitProc(proc, true);
+					reject(new Error(`git ${args[0] ?? ""} timed out after ${timeoutLabel}.`));
+				});
 			}, timeoutMs);
 		});
 
@@ -395,10 +466,13 @@ export class Git {
 		}));
 
 		try {
-			return await Promise.race([work, timeoutPromise]);
+			const result = await Promise.race([work, abortPromise]);
+			if (abortedByDispose) throw new Error("git helper has been disposed.");
+			if (timedOut) throw new Error(`git ${args[0] ?? ""} timed out after ${timeoutLabel}.`);
+			return result;
 		} finally {
 			clearTimeout(timer);
-			this.active.delete(proc);
+			this.activeCancels.delete(disposeAbort);
 			work.catch(() => {});
 		}
 	}
@@ -557,6 +631,7 @@ export class Git {
 	 * it is asked, whether this is (still) a repository is looked at again (`repository`).
 	 */
 	async status(): Promise<(Omit<GitStatus, "files"> & { files: GitEntry[] }) | null> {
+		if (this.disposed) throw new Error("git helper has been disposed.");
 		const top = await this.repository(true);
 		if (!top) return null;
 		const ran = await this.run(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--", "."]);
@@ -691,6 +766,7 @@ export class Git {
 			"core.quotePath=false",
 			"log",
 			"-m",
+			"-M",
 			"--first-parent",
 			"-n",
 			String(cap),
@@ -822,6 +898,7 @@ export class Git {
 			"diff-tree",
 			"--no-commit-id",
 			"-r",
+			"-m",
 			"-M",
 			"--first-parent",
 			"--name-status",
@@ -948,7 +1025,8 @@ export class Git {
 	/** Makes a commit of what is staged, with the user's own name and any checks their repository runs. Says what git said. */
 	async commit(message: string): Promise<string> {
 		if (!message.trim()) throw new Error("A commit needs a message.");
-		return (await this.done(["commit", "-m", message], { timeoutMs: COMMIT_TIMEOUT_MS })).split("\n")[0] ?? "";
+		const timeoutMs = this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs;
+		return (await this.done(["commit", "-m", message], { timeoutMs })).split("\n")[0] ?? "";
 	}
 
 	/**

@@ -27,7 +27,7 @@ import { bindable, displayKey, effectiveKeys, keysOf } from "../keys";
 import { state } from "../state";
 import { monaco, setEditorKeys } from "./monaco";
 
-const onMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
+const isMac = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
 
 /** One entry of the editor's list of keys, as far as it is read here. */
 type KeyItem = { command: string | null; when?: { serialize(): string } | null; resolvedKeybinding?: { getChords(): EditorChord[] } | null };
@@ -60,7 +60,7 @@ export function readEditorKeys(): boolean {
 		for (const item of items) {
 			const command = item.command;
 			if (!command || !isEditorCommand(command)) continue;
-			const name = editorKeyName(item.resolvedKeybinding?.getChords() ?? [], onMac);
+			const name = editorKeyName(item.resolvedKeybinding?.getChords() ?? [], isMac());
 			// A key that could not be a shortcut (Enter in the find box, for "find next") is not one to list or change.
 			if (!name || !bindable(pressesOf(name)[0]!).ok) continue;
 			keys[name] = command;
@@ -92,7 +92,8 @@ function keybindingOf(name: string): number | null {
 		const code = key ? (K as unknown as Record<string, number | undefined>)[key.code] : undefined;
 		if (!key || code === undefined) return null;
 		// Off a Mac "ctrl" is the one such key. On a Mac "cmd" is Cmd and "ctrl" the Ctrl key itself.
-		const first = onMac ? (key.cmd ? M.CtrlCmd : 0) | (key.ctrl ? M.WinCtrl : 0) : key.ctrl || key.cmd ? M.CtrlCmd : 0;
+		const mac = isMac();
+		const first = mac ? (key.cmd ? M.CtrlCmd : 0) | (key.ctrl ? M.WinCtrl : 0) : key.ctrl || key.cmd ? M.CtrlCmd : 0;
 		return first | (key.alt ? M.Alt : 0) | (key.shift ? M.Shift : 0) | code;
 	});
 	if (numbers.some((n) => n === null) || numbers.length < 1 || numbers.length > 2) return null;
@@ -145,7 +146,8 @@ export function editorTakesKey(pressed: readonly string[], shell: ShellKeys): bo
 	if (!now) return undefined;
 	const chosen = editorKeyChanges();
 	// On a Mac a press with Cmd goes by a second name too, with "ctrl" for the shell's shared keys: not the editor's.
-	return (onMac ? pressed.slice(0, 1) : pressed).some((name) => editorHasKey(name, { now, chosen, ...shellOn(name, shell), mac: onMac }));
+	const mac = isMac();
+	return (mac ? pressed.slice(0, 1) : pressed).some((name) => editorHasKey(name, { now, chosen, ...shellOn(name, shell), mac }));
 }
 
 /**
@@ -156,7 +158,8 @@ export function editorKeysOf(id: string, shell: ShellKeys): string[] {
 	const now = editorKeysNow();
 	if (!now) return [];
 	const chosen = editorKeyChanges();
-	return keysOf(id, now).filter((name) => editorHasKey(name, { now, chosen, ...shellOn(name, shell), mac: onMac }));
+	const mac = isMac();
+	return keysOf(id, now).filter((name) => editorHasKey(name, { now, chosen, ...shellOn(name, shell), mac }));
 }
 
 /** One of the editor's keys as it is shown: "Ctrl+J", and "Ctrl+K Ctrl+U" for a key of two presses. */
@@ -173,7 +176,7 @@ export function liveKeysNow(): Record<string, string> {
 	const now = editorKeysNow();
 	if (now) return liveEditorKeys(now);
 	const came = Object.entries(LIVE_KEYS_AS_THEY_CAME);
-	return Object.fromEntries(onMac ? came.map(([key, command]) => [/^ctrl\+(shift\+)?m$/.test(key) ? key : key.replace(/^ctrl\+/, "cmd+"), command]) : came);
+	return Object.fromEntries(isMac() ? came.map(([key, command]) => [/^ctrl\+(shift\+)?m$/.test(key) ? key : key.replace(/^ctrl\+/, "cmd+"), command]) : came);
 }
 
 /**
@@ -183,7 +186,8 @@ export function liveKeysNow(): Record<string, string> {
 export function liveTakesKey(pressed: readonly string[], shell: ShellKeys): boolean {
 	const now = liveKeysNow();
 	const chosen = editorKeysNow() ? editorKeyChanges() : {};
-	return (onMac ? pressed.slice(0, 1) : pressed).some((name) => editorHasKey(name, { now, chosen, ...shellOn(name, shell), mac: onMac }));
+	const mac = isMac();
+	return (mac ? pressed.slice(0, 1) : pressed).some((name) => editorHasKey(name, { now, chosen, ...shellOn(name, shell), mac }));
 }
 
 /** The user's changes to Markdown's keys, as far as they mean something. */

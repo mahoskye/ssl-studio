@@ -15,6 +15,7 @@ import {
 	virtualFencePath,
 	type MarkdownCodeFence,
 } from "../../shared/fencedFormat";
+import { isJsoncPath } from "../../shared/jsonCheck";
 import { formatJson, jsonOpenedOut } from "../../shared/jsonFormat";
 import { LANGUAGES, languageFor, languageName, type LanguageDef } from "../../shared/languages";
 import { isDataSourceName } from "../../shared/lexicalTokens";
@@ -443,7 +444,7 @@ async function computeNonSslFormat(
 	const extra = formattingHost.options(path);
 	// A JSON document on one line has no layout of its own to keep, and Prettier would leave it on its line where
 	// it fits: it is sent with each of its objects opened, and laid out from there (ADR 0040).
-	const sent = languageId === "json" ? (jsonOpenedOut(text) ?? text) : text;
+	const sent = languageId === "json" && !isJsoncPath(path) ? (jsonOpenedOut(text) ?? text) : text;
 	try {
 		const result = await backend.formatDocument({
 			path,
@@ -478,7 +479,7 @@ async function computeNonSslFormat(
 		return { ok: true, text: finalText, changed: finalText !== whole };
 	} catch (err: any) {
 		// If the backend is unreachable for plain JSON, keep the local zero-dependency JSON formatter working.
-		if (languageId === "json" && !/\.jsonc$/i.test(path) && !/\.plan\.json$/i.test(path)) {
+		if (languageId === "json" && !isJsoncPath(path) && !/\.plan\.json$/i.test(path)) {
 			const fallback = formatJson(text, indent.insertSpaces ? " ".repeat(indent.tabSize) : "\t");
 			if (fallback !== null) return { ok: true, text: fallback, changed: fallback !== text };
 		}

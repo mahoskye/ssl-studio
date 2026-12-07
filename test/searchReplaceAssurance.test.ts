@@ -63,7 +63,7 @@ import {
 } from "../src/view/panels/searchLines";
 
 const baseDir = mkdtempSync(join(tmpdir(), "ssl-search-assurance-"));
-afterAll(() => rmSync(baseDir, { recursive: true, force: true }));
+afterAll(() => rmSync(baseDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
 const fresh = (name: string) => {
 	const dir = join(baseDir, name);
@@ -301,6 +301,70 @@ describe("Phase 2 Bug Ratchets — B1, B5, B6, B8, B10d", () => {
 			ws.close();
 		}
 	});
+
+	test("[REQ-04][REQ-05][REQ-18][CTR-05] C2-D1: nested multi-root exclude globs and nested root .gitignore are owned by the nested root (including Primary at index 1)", async () => {
+		// Case A: Writable parent enclosing nested RO child root ("Frozen") with its own .gitignore
+		const parentDir = fresh("c2-d1-parent");
+		const nestedRoDir = join(parentDir, "sub", "nested-ro");
+		mkdirSync(nestedRoDir, { recursive: true });
+		const topFile = join(parentDir, "top.ssl");
+		const insideFile = join(nestedRoDir, "inside.ssl");
+		const secretFile = join(nestedRoDir, "secret.ssl");
+		writeFileSync(topFile, "NEEDLE_C2D1 := 1;\n");
+		writeFileSync(insideFile, "NEEDLE_C2D1 := 2;\n");
+		writeFileSync(secretFile, "NEEDLE_C2D1 := 3;\n");
+		writeFileSync(join(nestedRoDir, ".gitignore"), "secret.ssl\n");
+
+		const wsA = WorkspaceCollection.fromFolders([
+			{ path: parentDir, name: "Parent", primary: true },
+			{ path: nestedRoDir, name: "Frozen", readOnly: true },
+		]);
+		try {
+			// Excluding nested root alias must exclude ALL files owned by Frozen (parent must not scan them first).
+			const exclFrozen = await wsA.searchScan("NEEDLE_C2D1", { exclude: "Frozen/**" });
+			expect(exclFrozen.hits.map((h) => h.path)).toEqual([topFile]);
+
+			// Default useExcludes: true must honor Frozen/.gitignore (secret.ssl excluded, inside.ssl & top.ssl found once).
+			const defaultScan = await wsA.searchScan("NEEDLE_C2D1", { useExcludes: true });
+			expect(defaultScan.hits.map((h) => h.path).sort()).toEqual([insideFile, topFile].sort());
+
+			// useExcludes: false includes secret.ssl, still deduplicated (each file appears once).
+			const allScan = await wsA.searchScan("NEEDLE_C2D1", { useExcludes: false });
+			expect(allScan.hits.map((h) => h.path).sort()).toEqual([insideFile, secretFile, topFile].sort());
+
+			// Including Frozen/** with useExcludes: true returns only non-ignored files in Frozen.
+			const onlyFrozen = await wsA.searchScan("NEEDLE_C2D1", { include: "Frozen/**", useExcludes: true });
+			expect(onlyFrozen.hits.map((h) => h.path)).toEqual([insideFile]);
+		} finally {
+			wsA.close();
+		}
+
+		// Case B: Read-Only parent enclosing Primary-at-index-1 nested child ("ChildPrimary") with its own .gitignore
+		const roParentDir = fresh("c2-d1-roparent");
+		const childPrimaryDir = join(roParentDir, "child-wr");
+		mkdirSync(childPrimaryDir, { recursive: true });
+		const rootFile = join(roParentDir, "root.ssl");
+		const childFile = join(childPrimaryDir, "child.ssl");
+		const ignoredChildFile = join(childPrimaryDir, "ignored.ssl");
+		writeFileSync(rootFile, "NEEDLE_C2D1B := 1;\n");
+		writeFileSync(childFile, "NEEDLE_C2D1B := 2;\n");
+		writeFileSync(ignoredChildFile, "NEEDLE_C2D1B := 3;\n");
+		writeFileSync(join(childPrimaryDir, ".gitignore"), "ignored.ssl\n");
+
+		const wsB = WorkspaceCollection.fromFolders([
+			{ path: roParentDir, name: "RoParent", readOnly: true },
+			{ path: childPrimaryDir, name: "ChildPrimary", primary: true },
+		]);
+		try {
+			const exclChild = await wsB.searchScan("NEEDLE_C2D1B", { exclude: "ChildPrimary/**" });
+			expect(exclChild.hits.map((h) => h.path)).toEqual([rootFile]);
+
+			const withGitignore = await wsB.searchScan("NEEDLE_C2D1B", { useExcludes: true });
+			expect(withGitignore.hits.map((h) => h.path).sort()).toEqual([childFile, rootFile].sort());
+		} finally {
+			wsB.close();
+		}
+	});
 });
 
 // =============================================================================
@@ -367,12 +431,16 @@ describe("Pairwise Matrix #1 — Search & Replace 6-knob interaction (8 rows / 6
 					const foundDist = scan.hits.some((h) => h.path === distPath);
 					expect(foundDist).toBe(!row.useExcludes);
 
-					// Verify caseSensitive & wholeWord match counts on note.md line 5 ("Due due DUE DueDate [Due](docs/Due.md)")
+					// Verify caseSensitive & wholeWord match columns against an independent black-box truth table
+					// for line 5: "Due due DUE DueDate [Due](docs/Due.md)" (1-based columns: 1, 5, 9, 13, 22, 32).
 					const mdHits = scan.hits.filter((h) => h.path === mdPath);
-					const expectedLine5Cols = (() => {
-						const pat = searchPattern(query, scanOpts);
-						return matchesOn("Due due DUE DueDate [Due](docs/Due.md)", pat, "", row.regex).map((m) => m.column);
-					})();
+					const expectedLine5Cols = row.caseSensitive
+						? row.wholeWord
+							? [1, 22, 32]
+							: [1, 13, 22, 32]
+						: row.wholeWord
+							? [1, 5, 9, 22, 32]
+							: [1, 5, 9, 13, 22, 32];
 					expect(mdHits.map((h) => h.column)).toEqual(expectedLine5Cols);
 
 					// Execute backend.replace with marks, safeDocs, and preserveCase

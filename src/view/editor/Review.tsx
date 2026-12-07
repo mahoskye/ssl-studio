@@ -13,7 +13,7 @@ import { createEffect, createMemo, createSignal, For, onSettled, Show, snapshot,
 import { choose } from "../dialogs";
 import { modalOpen } from "../modal";
 import { rowMenuOpen } from "../panels/RowMenu";
-import { canonical, isInsideWorkspace, isPathReadOnly, keepTab, relativeInWorkspace, setState, state, notify } from "../state";
+import { canonical, focusEditor, isInsideWorkspace, isPathReadOnly, keepTab, relativeInWorkspace, setState, state, notify } from "../state";
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
 import { recall, remember } from "../graph/canvas";
 import { CenterTabStrip } from "./CenterTabStrip";
@@ -97,16 +97,35 @@ const flow = reviewFlow<Review>({
 	replaceable: (r) => Boolean(r.replaceable || r.compare),
 });
 
+/** Resolves a review target path to its canonical workspace/tab path while preserving `untitled:*` identifiers verbatim. */
+export function resolveReviewTargetPath(
+	raw: string | undefined,
+	wsRoot: string | undefined,
+	insideWs: (p: string) => boolean,
+	canon: (p: string) => string,
+): string | undefined {
+	if (!raw) return undefined;
+	if (raw.startsWith("untitled:")) return raw;
+	if (wsRoot && !insideWs(raw) && !raw.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(raw)) {
+		return canon(joinPath(wsRoot, ...raw.split(/[\\/]/)));
+	}
+	return canon(raw);
+}
+
 /**
  * Opens a review. When another one is open the user is asked first: replacing
  * rejects the open one (its `onReject` runs). Resolves false when the user kept
  * the open one, so this one was not shown.
  */
-export const openReview = (r: Review): Promise<boolean> => {
-	// What is accepted here is written into the file's document: a tab it has for a look is kept, so that the next
-	// file clicked does not take the document away under the review. A comparison writes nothing, and keeps nothing.
-	if (!r.compare && r.path && state.workspace) keepTab(canonical(isInsideWorkspace(r.path) ? r.path : joinPath(state.workspace.root, ...r.path.split(/[\\/]/))));
-	return flow.open(r);
+export const openReview = async (r: Review): Promise<boolean> => {
+	const opened = await flow.open(r);
+	// What is accepted here is written into the file's document: a tab it has for a look is kept only once the
+	// review is actually shown (never if replacement was cancelled), so the next click cannot drop it under the review.
+	if (opened && !r.compare && r.path) {
+		const target = resolveReviewTargetPath(r.path, snapshot(state).workspace?.root, isInsideWorkspace, canonical);
+		if (target) keepTab(target);
+	}
+	return opened;
 };
 /** Force-closes any open review without prompting, notifying its owner via `onReject`. */
 export const closeReview = () => flow.close();
@@ -271,9 +290,7 @@ export function ReviewView() {
 	const renderedDiff = createMemo(() => (isMdReview && diffLayout() === "rendered" ? buildRenderedMarkdownDiff(r.original, liveProposed()) : null));
 	const csvDiff = createMemo(() => (isCsvReview && diffLayout() === "table" ? diffCsvTables(r.original, liveProposed(), r.path) : null));
 	const targetFullPath = createMemo(() =>
-		r.path && state.workspace
-			? canonical(isInsideWorkspace(r.path) ? r.path : joinPath(state.workspace.root, ...r.path.split(/[\\/]/)))
-			: r.path,
+		resolveReviewTargetPath(r.path, state.workspace?.root, isInsideWorkspace, canonical),
 	);
 	const targetIsReadOnly = createMemo(() => Boolean(!r.compare && targetFullPath() && isPathReadOnly(targetFullPath())));
 	const isReadOnly = createMemo(() => Boolean(r.compare || r.readOnly || r.acceptSide === "original" || targetIsReadOnly()));
@@ -284,7 +301,7 @@ export function ReviewView() {
 	const rightLabel = r.compare?.right ?? r.sides?.right ?? "Proposed";
 	const label = r.acceptLabel ?? "Accept";
 	const rejectLabel = r.rejectLabel ?? "Reject";
-	const file = () => (r.path ? (isInsideWorkspace(r.path) ? relativeInWorkspace(r.path) : relativeTo(state.workspace?.root, r.path)) : "");
+	const file = () => (r.path ? (r.path.startsWith("untitled:") ? r.path : isInsideWorkspace(r.path) ? relativeInWorkspace(r.path) : relativeTo(state.workspace?.root, r.path)) : "");
 	const tabTitle = r.path ? (r.compare ? `${baseName(r.path)} (diff)` : `Review: ${baseName(r.path)}`) : r.title;
 	const effect = r.effect ?? `"${label}" applies the ${r.acceptSide === "original" ? "left" : "right"} side.`;
 
@@ -371,12 +388,14 @@ export function ReviewView() {
 		untouched = proposed.getAlternativeVersionId();
 		// Escape needs the keyboard in here. Typing somewhere else (the agent's composer) is left alone.
 		const focused = document.activeElement;
-		if (!focused || focused === document.body || root.contains(focused)) {
+		if (!focused || focused === document.body || root?.contains(focused)) {
 			if (isCodeDiff()) diff.getModifiedEditor().focus();
-			else root.focus();
+			else root?.focus();
 		}
-		// Q5: When opened from the Source Control sidebar, keep sidebar focus for arrow browsing while letting
-		// unhandled Escape close read-only comparisons (respecting inputs, editors, terminal, modals & menus per ADR 0034).
+		// Q5 & C2-D5: When opened from Source Control or Timeline, keep sidebar focus for arrow browsing while letting
+		// unhandled Escape close read-only comparisons & replaceable read-only restore reviews (respecting ADR 0034).
+		const isReplaceableReadOnly = Boolean(r.replaceable && (r.readOnly || r.acceptSide === "original"));
+		const canCloseOnWindowEscape = Boolean(r.compare || isReplaceableReadOnly);
 		const onWindowEscape = (e: KeyboardEvent) => {
 			const target = e.target instanceof Element ? e.target : document.activeElement;
 			const inInteractiveTarget = Boolean(
@@ -387,6 +406,7 @@ export function ReviewView() {
 			if (
 				!shouldCloseComparisonOnEscape({
 					isCompare: Boolean(r.compare),
+					isReplaceableReadOnly,
 					key: e.key,
 					defaultPrevented: e.defaultPrevented,
 					isComposing: Boolean(e.isComposing || e.keyCode === 229),
@@ -399,9 +419,12 @@ export function ReviewView() {
 			e.preventDefault();
 			void reject();
 		};
-		if (r.compare) window.addEventListener("keydown", onWindowEscape);
+		if (canCloseOnWindowEscape) window.addEventListener("keydown", onWindowEscape);
 		return () => {
-			if (r.compare) window.removeEventListener("keydown", onWindowEscape);
+			const activeBeforeUnmount = document.activeElement;
+			const reviewIsland = root?.closest?.(".virtual-group") ?? root;
+			const hadFocus = Boolean(activeBeforeUnmount && reviewIsland?.contains(activeBeforeUnmount));
+			if (canCloseOnWindowEscape) window.removeEventListener("keydown", onWindowEscape);
 			if (syncFrame) cancelAnimationFrame(syncFrame);
 			sized.dispose();
 			synced.dispose();
@@ -411,6 +434,15 @@ export function ReviewView() {
 			diff.dispose();
 			original.dispose();
 			proposed.dispose();
+			// Restore focus off document.body when ReviewView closes while focus was inside it, while leaving
+			// intact sidebar/external focus untouched (e.g. closing a comparison with Escape from Source Control).
+			queueMicrotask(() => {
+				if (currentReview) return;
+				const activeNow = document.activeElement;
+				if (!activeNow || activeNow === document.body || !activeNow.isConnected || (hadFocus && reviewIsland?.contains(activeNow))) {
+					focusEditor();
+				}
+			});
 		};
 	});
 	// Both sides follow the Font size, Code font (including resets to default), read-only state, and explicit Side-by-Side / Inline layout choice.
@@ -466,7 +498,7 @@ export function ReviewView() {
 	};
 	// Monaco takes Escape first when it has a use for it (a find box, a selection) and stops it there.
 	const onKey = (e: KeyboardEvent) => {
-		if (e.key !== "Escape" || e.defaultPrevented) return;
+		if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		e.preventDefault();
 		void reject();
 	};

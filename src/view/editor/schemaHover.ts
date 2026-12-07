@@ -3,7 +3,7 @@
 // governing plans/ADRs/questions, and comment doc references (ADR 0003: matches identifiers
 // strictly against workspace docs, DDL, and starlims-lsp symbols, never parsing SSL: which word is a
 // keyword or a name being declared, and where the comments are, is the language server's to say).
-import { createEffect, createMemo, createRoot, runWithOwner } from "solid-js";
+import { createEffect, createMemo, createRoot, runWithOwner, snapshot } from "solid-js";
 import { findCodeCitations, type CodeCitation } from "../../shared/codeCitations";
 import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { linkBeingWritten } from "../../shared/docLinks";
@@ -186,20 +186,19 @@ function findCommentDocRefAt(
 const previewCache = new Map<string, { ver: string; value: string }>();
 const columnCache = new Map<string, { ver: string; value: SchemaColumnInfo[] }>();
 const citationCache = new Map<string, { version: string; citations: CodeCitation[] }>();
-const modelSymbolCache = new Map<string, { version: number; symbols: monaco.languages.DocumentSymbol[] }>();
+let modelSymbolCache = new WeakMap<monaco.editor.ITextModel, { version: number; symbols: monaco.languages.DocumentSymbol[] }>();
 
 /**
  * Fetches starlims-lsp DocumentSymbols for any open SSL model (including non-active Split Editor panes),
- * strictly matched to the model's current `versionId` (never falling back to the Outline's debounced
- * `symbols()` signal, which lags edits and causes CodeLenses to jump onto stale lines on every Enter).
+ * strictly matched to the model instance and its current `versionId` (never colliding across close/reopen
+ * at `versionId === 1`, and never falling back to the Outline's debounced `symbols()` signal).
  */
 async function documentSymbolsForModel(model: monaco.editor.ITextModel): Promise<monaco.languages.DocumentSymbol[]> {
 	if (model.isDisposed() || model.uri.scheme !== "file" || model.getLanguageId() !== "ssl") return [];
-	const filePath = canonical(model.uri.fsPath);
 	const version = model.getVersionId();
-	const hit = modelSymbolCache.get(filePath);
+	const hit = modelSymbolCache.get(model);
 	if (hit && hit.version === version) return hit.symbols;
-	if (state.lsp.state !== "running") return [];
+	if (snapshot(state).lsp.state !== "running") return [];
 	let list: monaco.languages.DocumentSymbol[];
 	try {
 		list = await session.documentSymbols(model);
@@ -207,9 +206,7 @@ async function documentSymbolsForModel(model: monaco.editor.ITextModel): Promise
 		return [];
 	}
 	if (!model.isDisposed() && model.getVersionId() === version) {
-		if (modelSymbolCache.has(filePath)) modelSymbolCache.delete(filePath);
-		else if (modelSymbolCache.size >= 64) modelSymbolCache.delete(modelSymbolCache.keys().next().value!);
-		modelSymbolCache.set(filePath, { version, symbols: list });
+		modelSymbolCache.set(model, { version, symbols: list });
 	}
 	return list;
 }
@@ -683,10 +680,26 @@ async function definitionLocation(path: string, line = 1): Promise<monaco.langua
 
 let registered = false;
 
+type RegisteredSchemaProviders = {
+	hover: Partial<Record<"ssl" | "sql" | "markdown", monaco.languages.HoverProvider>>;
+	definition: Partial<Record<"ssl" | "sql" | "markdown", monaco.languages.DefinitionProvider>>;
+	completion: Partial<Record<"ssl" | "sql" | "markdown", monaco.languages.CompletionItemProvider>>;
+	codeLens?: monaco.languages.CodeLensProvider;
+};
+let registeredProviders: RegisteredSchemaProviders | null = null;
+
+/** Returns the active schema hover/definition/completion/CodeLens providers, registering once if needed. */
+export function getSchemaHoverProviders(): RegisteredSchemaProviders {
+	if (!registeredProviders) registerSchemaHoverProviders();
+	return registeredProviders!;
+}
+
 /** Registers secondary schema/ticket/doc Hover, Definition, Link, Completion & CodeLens providers (runs beside starlims-lsp). */
 export function registerSchemaHoverProviders(): void {
 	if (registered) return;
 	registered = true;
+	const providers: RegisteredSchemaProviders = { hover: {}, definition: {}, completion: {} };
+	registeredProviders = providers;
 
 	monaco.editor.registerLinkOpener({
 		open(resource) {
@@ -722,11 +735,12 @@ export function registerSchemaHoverProviders(): void {
 
 	// Hover, Definition, and Completion across SSL, SQL, and Markdown (specs documenting TABLE.COLUMN).
 	for (const lang of ["ssl", "sql", "markdown"] as const) {
-		monaco.languages.registerHoverProvider(lang, {
+		const hoverProvider: monaco.languages.HoverProvider = {
 			async provideHover(model, position) {
+				if (model.isDisposed()) return null;
 				const lineText = model.getLineContent(position.lineNumber);
 				const allDocs = docs();
-				const wsRoot = state.workspace?.root;
+				const wsRoot = snapshot(state).workspace?.root;
 
 				// 0. Comment doc-path / [[wikilink]] hover in SSL & SQL
 				if (lang === "ssl" || lang === "sql") {
@@ -756,6 +770,7 @@ export function registerSchemaHoverProviders(): void {
 					const tableDoc = findSchemaDocForIdentifier(qualifier, allDocs);
 					if (tableDoc) {
 						const cols = await loadColumnsForDoc(tableDoc);
+						if (model.isDisposed()) return null;
 						const qLower = qualifier.toLowerCase();
 						const colLower = word.word.toLowerCase();
 						const exact = cols.filter(
@@ -770,6 +785,7 @@ export function registerSchemaHoverProviders(): void {
 				// symbols are not shadowed by common column/table names (ID, STATUS, NAME, etc.).
 				if (lang === "ssl" && model.uri.scheme === "file") {
 					const procMd = await buildProcedureHoverMarkdown(model, canonical(model.uri.fsPath), word.word, position.lineNumber, allDocs, wsRoot);
+					if (model.isDisposed()) return null;
 					if (procMd) return { range, contents: [{ value: procMd }] };
 				}
 
@@ -780,11 +796,13 @@ export function registerSchemaHoverProviders(): void {
 				if (SQL_RESERVED_KEYWORDS.has(wordLower) || !hasSchemaTables(allDocs) || (lang === "ssl" && isSslOwnWord(await sslFacts(model), position.lineNumber - 1, word.startColumn - 1))) {
 					return null;
 				}
+				if (model.isDisposed()) return null;
 
 				// 3. Documented schema table hover (enriched with governing decisions, open questions & registry rows)
 				const tableDoc = findSchemaDocForIdentifier(word.word, allDocs);
 				if (tableDoc) {
 					const value = await loadSchemaMarkdown(tableDoc.path, tableDoc);
+					if (model.isDisposed()) return null;
 					return { range, contents: [{ value }] };
 				}
 
@@ -792,10 +810,12 @@ export function registerSchemaHoverProviders(): void {
 				if (model.isDisposed()) return null;
 				if (model.getValueLength() <= 200_000) {
 					const refTables = referencedSchemaTables(await searchableText(model), allDocs, 8);
+					if (model.isDisposed()) return null;
 					if (refTables.length) {
 						const matches: SchemaColumnInfo[] = [];
 						for (const refDoc of refTables) {
 							const cols = await loadColumnsForDoc(refDoc);
+							if (model.isDisposed()) return null;
 							for (const col of cols) {
 								if (col.name.toLowerCase() === wordLower) matches.push(col);
 							}
@@ -806,13 +826,16 @@ export function registerSchemaHoverProviders(): void {
 
 				return null;
 			},
-		});
+		};
+		providers.hover[lang] = hoverProvider;
+		monaco.languages.registerHoverProvider(lang, hoverProvider);
 
-		monaco.languages.registerDefinitionProvider(lang, {
+		const definitionProvider: monaco.languages.DefinitionProvider = {
 			async provideDefinition(model, position) {
+				if (model.isDisposed()) return null;
 				const lineText = model.getLineContent(position.lineNumber);
 				const allDocs = docs();
-				const wsRoot = state.workspace?.root;
+				const wsRoot = snapshot(state).workspace?.root;
 
 				// 0. Comment doc-path / [[wikilink]] jump in SSL & SQL
 				if (lang === "ssl" || lang === "sql") {
@@ -821,6 +844,7 @@ export function registerSchemaHoverProviders(): void {
 						let targetLine = commentRef.targetLine ?? 1;
 						if (!commentRef.targetLine && commentRef.heading) {
 							const text = await readDocText(commentRef.doc.path);
+							if (model.isDisposed()) return null;
 							const found = text ? findHeadingLine(text, commentRef.heading) : null;
 							if (found) targetLine = found;
 						}
@@ -842,17 +866,21 @@ export function registerSchemaHoverProviders(): void {
 				if (SQL_RESERVED_KEYWORDS.has(word.word.toLowerCase()) || !hasSchemaTables(allDocs) || (lang === "ssl" && isSslOwnWord(await sslFacts(model), position.lineNumber - 1, word.startColumn - 1))) {
 					return null;
 				}
+				if (model.isDisposed()) return null;
 				const tableDoc = findSchemaDocForIdentifier(word.word, allDocs);
 				if (tableDoc) {
 					return definitionLocation(tableDoc.path, 1);
 				}
 				return null;
 			},
-		});
+		};
+		providers.definition[lang] = definitionProvider;
+		monaco.languages.registerDefinitionProvider(lang, definitionProvider);
 
-		monaco.languages.registerCompletionItemProvider(lang, {
+		const completionProvider: monaco.languages.CompletionItemProvider = {
 			triggerCharacters: ["."],
 			async provideCompletionItems(model, position) {
+				if (model.isDisposed()) return { suggestions: [] };
 				const lineBefore = model.getLineContent(position.lineNumber).slice(0, position.column - 1);
 				// In Markdown, yield to markdownLinks.ts when completing inside `](` or `[[`.
 				if (lang === "markdown" && (linkBeingWritten(lineBefore) !== null || nameBeingWritten(lineBefore) !== null)) {
@@ -868,6 +896,7 @@ export function registerSchemaHoverProviders(): void {
 					const tableDoc = findSchemaDocForIdentifier(tbl, allDocs);
 					if (!tableDoc) return { suggestions: [] };
 					const cols = await loadColumnsForDoc(tableDoc);
+					if (model.isDisposed()) return { suggestions: [] };
 					const tblLower = tbl.toLowerCase();
 					const scoped = cols.filter((c) => c.table.toLowerCase() === tblLower || c.table.toLowerCase().endsWith(`.${tblLower}`));
 					const list = scoped.length ? scoped : cols;
@@ -921,9 +950,11 @@ export function registerSchemaHoverProviders(): void {
 				if (model.isDisposed()) return { suggestions: [] };
 				if (model.getValueLength() <= 200_000 && hasSchemaTables(allDocs)) {
 					const refTables = referencedSchemaTables(await searchableText(model), allDocs, 6);
+					if (model.isDisposed()) return { suggestions: [] };
 					const seenCols = new Set<string>();
 					for (const refDoc of refTables) {
 						const cols = await loadColumnsForDoc(refDoc);
+						if (model.isDisposed()) return { suggestions: [] };
 						for (const col of cols) {
 							const colKey = `${col.table.toLowerCase()}.${col.name.toLowerCase()}`;
 							if (seenCols.has(colKey) || !col.name.toLowerCase().includes(prefixLower)) continue;
@@ -943,14 +974,16 @@ export function registerSchemaHoverProviders(): void {
 
 				return { suggestions };
 			},
-		});
+		};
+		providers.completion[lang] = completionProvider;
+		monaco.languages.registerCompletionItemProvider(lang, completionProvider);
 	}
 
 	// LinkProvider for SSL & SQL: comment doc paths + [[wikilinks]], ticket keys, and schema table names.
 	for (const lang of ["ssl", "sql"] as const) {
 		monaco.languages.registerLinkProvider(lang, {
 			async provideLinks(model) {
-				if (model.getLineCount() > 5000) return { links: [] };
+				if (model.isDisposed() || model.getLineCount() > 5000) return { links: [] };
 				const allDocs = docs();
 				const wsRoot = state.workspace?.root;
 				const { map: ticketMap, match: matchTickets } = ticketIndex();
@@ -1052,6 +1085,7 @@ export function registerSchemaHoverProviders(): void {
 	for (const lang of ["xml", "json"] as const) {
 		monaco.languages.registerHoverProvider(lang, {
 			provideHover(model, position) {
+				if (model.isDisposed()) return null;
 				const ticketHit = findTicketAtPosition(model.getLineContent(position.lineNumber), position.column);
 				if (!ticketHit) return null;
 				return {
@@ -1063,6 +1097,7 @@ export function registerSchemaHoverProviders(): void {
 
 		monaco.languages.registerDefinitionProvider(lang, {
 			async provideDefinition(model, position) {
+				if (model.isDisposed()) return null;
 				const ticketHit = findTicketAtPosition(model.getLineContent(position.lineNumber), position.column);
 				if (!ticketHit) return null;
 				return definitionLocation(ticketHit.doc.path, 1);
@@ -1071,6 +1106,7 @@ export function registerSchemaHoverProviders(): void {
 
 		monaco.languages.registerLinkProvider(lang, {
 			provideLinks(model) {
+				if (model.isDisposed()) return { links: [] };
 				const lineCount = model.getLineCount();
 				if (lineCount > 5000) return { links: [] };
 				const { map: ticketMap, match: matchTickets } = ticketIndex();
@@ -1100,6 +1136,7 @@ export function registerSchemaHoverProviders(): void {
 		monaco.languages.registerCompletionItemProvider(commentLang, {
 			triggerCharacters: ["[", "/"],
 			provideCompletionItems(model, position) {
+				if (model.isDisposed()) return { suggestions: [] };
 				const lineNum = position.lineNumber;
 				if (lineNum > 5000) return { suggestions: [] };
 				const lines: string[] = [];
@@ -1260,7 +1297,7 @@ export function registerSchemaHoverProviders(): void {
 	const codeLensProvider: monaco.languages.CodeLensProvider = {
 		onDidChange: lensEmitter.event,
 		async provideCodeLenses(model, token) {
-			if (model.uri.scheme !== "file" || token.isCancellationRequested) return null;
+			if (model.isDisposed() || model.uri.scheme !== "file" || token.isCancellationRequested) return null;
 			const startVersion = model.getVersionId();
 			const filePath = canonical(model.uri.fsPath);
 			const fileSyms = await documentSymbolsForModel(model);
@@ -1396,6 +1433,7 @@ export function registerSchemaHoverProviders(): void {
 			return { lenses, dispose: () => {} };
 		},
 	};
+	providers.codeLens = codeLensProvider;
 	monaco.languages.registerCodeLensProvider("ssl", codeLensProvider);
 
 	// Refresh CodeLenses reactively when workspace/LSP state, workspace docs, or doc audit results update.
@@ -1407,7 +1445,7 @@ export function registerSchemaHoverProviders(): void {
 				{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] },
 			);
 			createEffect(env, () => {
-				modelSymbolCache.clear();
+				modelSymbolCache = new WeakMap();
 				lastLensProcCount.clear();
 				lensEmitter.fire(codeLensProvider);
 			});

@@ -13,7 +13,7 @@ import { review, openReview, type Check } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import { parseCustomAgentDocument, parsePromptFileDocument, parseSkillDocument, type AgentCustomizationsSnapshot } from "../../shared/agentCustomizations";
 import { isLocalModelRef, parseModelRef } from "../../shared/agentModels";
-import { activeDoc, activePath, applyText, canonical, documents, folderForPath, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, openFile, relativeInWorkspace, save, scriptsCameTo, setState, state, workspaceKey } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, openFile, relativeInWorkspace, save, scriptsCameTo, setState, state, workspaceKey } from "../state";
 import { activeThreadWorkspaceKey, agent, ask, chatSessionEpoch, chooseModel, clearEntries, clearSavedThreads, currentModel, currentModelNow, deleteThread, effectiveAgentModels, interrupt, isSessionBreak, pinThread, resetChatSession, resume, safely, setAgent, start, startNewThread, stop, switchThread, syncWorkspaceThreads, type Entry } from "./store";
 import {
 	applySimpleUnifiedDiff,
@@ -1126,6 +1126,7 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 			} else {
 				await backend.historyKeep(targetPath).catch(() => {});
 				await backend.write(targetPath, final);
+				historyChanged.fire(key);
 				void scriptsCameTo(targetPath, targetPath, "file");
 				setState((s) => { s.treeVersion += 1; });
 			}
@@ -1365,6 +1366,7 @@ function EntryView(props: { entry: Entry }) {
 		} else {
 			await backend.historyKeep(pickedPlan.path).catch(() => {});
 			await backend.write(pickedPlan.path, printed);
+			historyChanged.fire(key);
 		}
 		if (snapshot(state).workspace?.root !== root) return;
 		setState((s) => { s.treeVersion += 1; });
@@ -1440,6 +1442,7 @@ function EntryView(props: { entry: Entry }) {
 		} else {
 			await backend.historyKeep(target.path).catch(() => {});
 			await backend.write(target.path, next);
+			historyChanged.fire(key);
 		}
 		if (snapshot(state).workspace?.root !== root) return;
 		setState((s) => { s.treeVersion += 1; });

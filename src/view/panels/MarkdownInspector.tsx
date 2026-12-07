@@ -90,7 +90,7 @@ import {
 	unlinkSchemaDocSql,
 	withTitleFrontMatter,
 } from "../projectDocs";
-import { activePath, canonical, documents, folderForPath, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, markdownMode, notify, openFile, save, setState, state } from "../state";
+import { activePath, canonical, documents, folderForPath, historyChanged, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, markdownMode, notify, openFile, save, setState, state } from "../state";
 import {
 	chooseDefaultLinksTab,
 	computeMinimalTextChange,
@@ -1472,6 +1472,7 @@ export function MarkdownInspector() {
 			} else {
 				await backend.historyKeep(mention.path).catch(() => {});
 				await backend.write(mention.path, next);
+				historyChanged.fire(key);
 			}
 			setState((s) => {
 				s.treeVersion += 1;

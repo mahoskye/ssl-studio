@@ -84,6 +84,15 @@ export function restoreIndex(keys: string[], key: string, index: number): number
 	return same >= 0 ? same : Math.max(0, Math.min(index, keys.length - 1));
 }
 
+/**
+ * Whether `<Rows>` should restore keyboard focus after its children change:
+ * - Always when the focused row was removed and focus dropped to `document.body` (`dropped`),
+ *   even when `listCount === 0` (so focus lands on the list container instead of `document.body`, C2-D6).
+ * - When the list container itself holds focus and rows have reappeared (`listCount > 0 && activeIsList`).
+ */
+export const shouldRestoreFocus = (listCount: number, dropped: boolean, activeIsList: boolean): boolean =>
+	dropped || (listCount > 0 && activeIsList);
+
 /** One step round a ring of `count` things, either way. From outside the ring (-1), forward lands on the first and backward on the last. */
 export function ringStep(index: number, step: 1 | -1, count: number): number {
 	if (count <= 0) return -1;

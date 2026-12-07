@@ -95,6 +95,7 @@ import {
 	closeWorkspace,
 	displayName,
 	documents,
+	folderForPath,
 	newUntitled,
 	focusEditor,
 	focusSidePanel,
@@ -143,6 +144,7 @@ import {
 	state,
 	syncLivePreviewMode,
 	togglePin,
+	historyChanged,
 	type PanelId,
 } from "./state";
 
@@ -909,6 +911,10 @@ async function wrapInRegion() {
 	const name = await ask("Name of the new region");
 	if (!name) return;
 	if (model.isDisposed() || editor.getModel() !== model) return;
+	if (isPathReadOnly(doc.path)) {
+		notify("Cannot edit a file inside a read-only workspace folder.", "error");
+		return;
+	}
 	const start = selection.startLineNumber;
 	const end = selection.endColumn === 1 && selection.endLineNumber > start ? selection.endLineNumber - 1 : selection.endLineNumber;
 	const eol = model.getEOL();
@@ -1002,9 +1008,10 @@ async function copyForDesigner() {
 		text = proc ? model.getValueInRange(new monaco.Range(proc.range.startLineNumber, 1, proc.range.endLineNumber, model.getLineMaxColumn(proc.range.endLineNumber))) : model.getValue();
 		what = proc ? `procedure ${proc.name}` : "file";
 	}
-	if (model.getLanguageId() === "ssl" && state.lsp.state === "running") {
+	if (model.getLanguageId() === "ssl" && snapshot(state).lsp.state === "running") {
 		const options = model.getOptions();
-		text = await session.formatText(text, { tabSize: options.tabSize, insertSpaces: options.insertSpaces }).catch(() => text);
+		const folderRoot = !isUntitled(doc.path) ? folderForPath(doc.path, snapshot(state).workspace)?.path : undefined;
+		text = await session.formatText(text, { tabSize: options.tabSize, insertSpaces: options.insertSpaces }, doc.path, folderRoot).catch(() => text);
 	}
 	const copied = (await backend.clipboard(text).catch(() => false)) || (await navigator.clipboard?.writeText(text).then(() => true, () => false));
 	notify(copied ? `Copied the ${what}, formatted, for Designer.` : "Could not reach the clipboard.", copied ? "info" : "error");
@@ -1575,6 +1582,7 @@ async function generateErDiagramCommand() {
 		} else {
 			if (existing !== null) await backend.historyKeep(dest).catch(() => {});
 			await backend.write(dest, nextText);
+			historyChanged.fire(destKey);
 		}
 	} catch (e: any) {
 		return notify(String(e?.message ?? e), "error");
@@ -2106,6 +2114,7 @@ async function importMermaidPlanCommand() {
 		} else {
 			if (exists) await backend.historyKeep(dest).catch(() => {});
 			await backend.write(dest, text);
+			historyChanged.fire(destKey);
 		}
 	} catch (e: any) {
 		return notify(`The plan was not imported: ${String(e?.message ?? e)}`, "error");
@@ -2120,17 +2129,24 @@ async function gitBlameLineCommand() {
 	const root = state.workspace?.root;
 	const p = activePath();
 	if (!root || !p || !isInsideWorkspace(p)) return notify("Open a workspace file first.");
+	const { gitStatus, gitWorkspaceIdentity, repoForPath } = await import("./git");
+	const startId = gitWorkspaceIdentity();
+	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
 	const line = activeLiveEditor()?.getPosition().lineNumber ?? activeEditor()?.getPosition()?.lineNumber ?? state.cursor.line ?? 1;
 	const isDirty = Boolean(state.dirty[canonical(p)]);
 	const blame = await backend.gitBlameLine(p, line).catch(() => null);
+	if (isStale()) return;
 	if (!blame) {
-		const [{ gitStatus, repoForPath }, { countDiskLines }] = await Promise.all([import("./git"), import("../shared/gitStatus")]);
+		const { countDiskLines } = await import("../shared/gitStatus");
+		if (isStale()) return;
 		const owner = repoForPath(p);
 		const inRepo = Boolean(owner ? owner.status : gitStatus());
 		if (inRepo) {
 			const disk = await backend.read(p).catch(() => null);
+			if (isStale()) return;
 			const diskLines = disk && !disk.binary ? countDiskLines(disk.text) : 0;
 			const tracked = (await backend.gitBase(p, "head").catch(() => null)) !== null || (await backend.gitBase(p, "index").catch(() => null)) !== null;
+			if (isStale()) return;
 			if (tracked && diskLines > 0 && line > diskLines) {
 				return notify(`Line ${line} of ${baseName(p)} is past the end of the saved file on disk (${diskLines} ${diskLines === 1 ? "line" : "lines"}). Save your changes first.`);
 			}
@@ -2173,7 +2189,7 @@ async function gitBlameLineCommand() {
 			},
 		],
 	});
-	if (!action) return;
+	if (!action || isStale()) return;
 	if (action === "copy") {
 		await copyText(blame.sha, `Copied commit ${blame.shortSha}.`);
 		return;
@@ -2183,6 +2199,7 @@ async function gitBlameLineCommand() {
 			await openFile(ticketDoc.path, { keep: true });
 		} else {
 			const { searchFor } = await import("./panels/Search");
+			if (isStale()) return;
 			searchFor(ticketMatch);
 		}
 		return;
@@ -2190,10 +2207,12 @@ async function gitBlameLineCommand() {
 	if (action === "diff") {
 		try {
 			const { before, after } = await backend.gitCommitFile(p, blame.sha, blame.filename);
+			if (isStale()) return;
 			if (before === null && after === null) {
 				return notify(`Could not read text diff for ${baseName(p)} at ${blame.shortSha}.`, "error");
 			}
 			const [{ openComparison }, { languageFor }] = await Promise.all([import("./editor/Review"), import("./editor/languages")]);
+			if (isStale()) return;
 			await openComparison({
 				title: `${blame.shortSha}: ${baseName(p)}`,
 				path: p,
@@ -2205,9 +2224,25 @@ async function gitBlameLineCommand() {
 				effect: `${blame.shortSha} (${blame.author}, ${blame.date}) — ${blame.summary}. Nothing here changes the file.`,
 			});
 		} catch (e: any) {
+			if (isStale()) return;
 			notify(`Could not open commit diff: ${String(e?.message ?? e)}`, "error");
 		}
 	}
+}
+
+async function isGitRepoReadOnlyNow(repoRoot?: string): Promise<boolean> {
+	const { gitRepos } = await import("./git");
+	const targetRoot = repoRoot ?? snapshot(state).workspace?.root;
+	if (!targetRoot) return true;
+	const targetCanon = canonical(targetRoot);
+	const hit = (gitRepos() ?? []).find(
+		(r) => canonical(r.root) === targetCanon || Boolean(r.folderRoots?.some((fr) => canonical(fr) === targetCanon)),
+	);
+	return Boolean(
+		hit?.readOnly ||
+		isPathReadOnly(targetRoot) ||
+		hit?.folderRoots?.some((fr) => isPathReadOnly(fr)),
+	);
 }
 
 async function resolveGitCommandRepo(
@@ -2219,19 +2254,27 @@ async function resolveGitCommandRepo(
 		notify("Open a folder first.");
 		return null;
 	}
-	const { gitRepos, repoForPath } = await import("./git");
+	const { gitRepos, gitWorkspaceIdentity, repoForPath } = await import("./git");
 	const { branchLabel } = await import("../shared/gitStatus");
+	const startId = gitWorkspaceIdentity();
 	const allRepos = gitRepos() ?? [];
 	const withGit = allRepos.filter((r) => r.status !== null);
 
 	if (explicitRepoRoot) {
-		const hit = allRepos.find((r) => canonical(r.root) === canonical(explicitRepoRoot));
-		const readOnly = Boolean(hit?.readOnly || isPathReadOnly(explicitRepoRoot));
+		const explicitCanon = canonical(explicitRepoRoot);
+		const hit = allRepos.find(
+			(r) => canonical(r.root) === explicitCanon || Boolean(r.folderRoots?.some((fr) => canonical(fr) === explicitCanon)),
+		);
+		const readOnly = Boolean(
+			hit?.readOnly ||
+			isPathReadOnly(explicitRepoRoot) ||
+			hit?.folderRoots?.some((fr) => isPathReadOnly(fr)),
+		);
 		if (!allowReadOnly && readOnly) {
 			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
 			return null;
 		}
-		return { root: explicitRepoRoot, name: hit?.name, readOnly };
+		return { root: hit?.root ?? explicitRepoRoot, name: hit?.name, readOnly };
 	}
 
 	if (withGit.length > 1) {
@@ -2252,9 +2295,13 @@ async function resolveGitCommandRepo(
 				detail: r.readOnly ? "Read-only folder" : r.root,
 			})),
 		});
-		if (!chosen) return null;
+		if (!chosen || gitWorkspaceIdentity() !== startId) return null;
 		const hit = ordered.find((r) => canonical(r.root) === canonical(chosen));
-		const readOnly = Boolean(hit?.readOnly || isPathReadOnly(chosen));
+		const readOnly = Boolean(
+			hit?.readOnly ||
+			isPathReadOnly(chosen) ||
+			hit?.folderRoots?.some((fr) => isPathReadOnly(fr)),
+		);
 		if (!allowReadOnly && readOnly) {
 			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
 			return null;
@@ -2264,7 +2311,11 @@ async function resolveGitCommandRepo(
 
 	const sole = withGit[0];
 	if (sole) {
-		const readOnly = Boolean(sole.readOnly || isPathReadOnly(sole.root));
+		const readOnly = Boolean(
+			sole.readOnly ||
+			isPathReadOnly(sole.root) ||
+			sole.folderRoots?.some((fr) => isPathReadOnly(fr)),
+		);
 		if (!allowReadOnly && readOnly) {
 			notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
 			return null;
@@ -2281,10 +2332,13 @@ async function resolveGitCommandRepo(
 
 /**
  * Confirms what to do with open dirty files in the target repository before switching branches or mutating stash (Q1, ADR 0009).
- * Returns false if the user cancels or if saving a dirty file fails.
+ * Returns false if the user cancels, if the workspace switches mid-dialog, or if saving a dirty file fails.
  */
-async function confirmDirtyFilesForGitAction(actionDescription: string, repoRoot?: string): Promise<boolean> {
-	const { repoRootsFor } = await import("./git");
+async function confirmDirtyFilesForGitAction(actionDescription: string, repoRoot?: string, expectedWsId?: string): Promise<boolean> {
+	const { gitWorkspaceIdentity, repoRootsFor } = await import("./git");
+	const startId = expectedWsId ?? gitWorkspaceIdentity();
+	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	if (isStale()) return false;
 	const roots = repoRootsFor(repoRoot);
 	if (!roots.length) return true;
 	const dirtyPaths = [...documents.keys()].filter((p) => state.dirty[p] && roots.some((r) => isInside(r, p)));
@@ -2297,9 +2351,12 @@ async function confirmDirtyFilesForGitAction(actionDescription: string, repoRoot
 		`${dirtyPaths.length === 1 ? `${shown} has` : `${shown}${extra} have`} unsaved changes before ${actionDescription}. Save first?`,
 		[SAVE_AND_GO, CONTINUE],
 	);
+	if (isStale()) return false;
 	if (answer === SAVE_AND_GO) {
 		for (const dp of dirtyPaths) {
+			if (isStale()) return false;
 			if (!(await save(dp))) return false;
+			if (isStale()) return false;
 		}
 		return true;
 	}
@@ -2307,9 +2364,13 @@ async function confirmDirtyFilesForGitAction(actionDescription: string, repoRoot
 }
 
 export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
+	const { bumpTreeWithoutDoubleGitPoll, gitWorkspaceIdentity, reconcileOpenTabsForRepo, refreshGit } = await import("./git");
+	const startId = gitWorkspaceIdentity();
+	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
 	const target = await resolveGitCommandRepo("Switch Branch", explicitRepoRoot, false);
-	if (!target) return;
+	if (!target || isStale()) return;
 	const info = await backend.gitBranches(target.root).catch(() => null);
+	if (isStale()) return;
 	if (!info) return notify("This folder is not in a Git repository.");
 	if (!info.branches.length) return notify("No local Git branches were found.");
 	const prefix = target.name ? `${target.name} — ` : "";
@@ -2325,12 +2386,17 @@ export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
 			description: b.lastSubject,
 		})),
 	});
-	if (!picked) return;
+	if (!picked || isStale()) return;
 	if (picked === info.current) return notify(`Already on branch ${picked}.`);
-	if (!(await confirmDirtyFilesForGitAction(`switching to branch "${picked}"`, target.root))) return;
+	if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot switch branch in a read-only workspace folder.", "error");
+	if (isStale()) return;
+	if (!(await confirmDirtyFilesForGitAction(`switching to branch "${picked}"`, target.root, startId))) return;
+	if (isStale()) return;
+	if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot switch branch in a read-only workspace folder.", "error");
 	const res = await backend.gitCheckout(picked, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
-	const { bumpTreeWithoutDoubleGitPoll, reconcileOpenTabsForRepo, refreshGit } = await import("./git");
+	if (isStale()) return;
 	if (res.ok) await reconcileOpenTabsForRepo(target.root);
+	if (isStale()) return;
 	bumpTreeWithoutDoubleGitPoll();
 	await refreshGit();
 	notify(res.message || (res.ok ? `Switched to branch ${picked}.` : `Could not switch to branch ${picked}.`), res.ok ? "info" : "error");
@@ -2341,10 +2407,15 @@ async function gitSwitchBranchCommand() {
 }
 
 export async function gitStashForRepo(explicitRepoRoot?: string) {
+	const { bumpTreeWithoutDoubleGitPoll, gitWorkspaceIdentity, reconcileOpenTabsForRepo, refreshGit } = await import("./git");
+	const startId = gitWorkspaceIdentity();
+	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
 	const target = await resolveGitCommandRepo("Git Stash", explicitRepoRoot, true);
-	if (!target) return;
-	const targetReadOnly = Boolean(target.readOnly || (target.root && isPathReadOnly(target.root)));
+	if (!target || isStale()) return;
+	const targetReadOnly = Boolean(target.readOnly || (await isGitRepoReadOnlyNow(target.root)));
+	if (isStale()) return;
 	const listed = await backend.gitStash("list", undefined, target.root).catch(() => null);
+	if (isStale()) return;
 	if (!listed || !listed.ok) {
 		return notify(listed?.message || "This folder is not in a Git repository.", "error");
 	}
@@ -2378,24 +2449,35 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 			},
 		],
 	});
-	if (!action) return;
-	const { bumpTreeWithoutDoubleGitPoll, reconcileOpenTabsForRepo, refreshGit } = await import("./git");
+	if (!action || isStale()) return;
 	if (action === "push") {
 		const defaultMsg = ticketAtHand() ? `${ticketAtHand()}: WIP` : "";
 		const msg = await ask("Stash message (optional)", defaultMsg);
-		if (msg === null) return;
-		if (!(await confirmDirtyFilesForGitAction("stashing changes", target.root))) return;
+		if (msg === null || isStale()) return;
+		if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot stash changes in a read-only workspace folder.", "error");
+		if (isStale()) return;
+		if (!(await confirmDirtyFilesForGitAction("stashing changes", target.root, startId))) return;
+		if (isStale()) return;
+		if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot stash changes in a read-only workspace folder.", "error");
 		const res = await backend.gitStash("push", msg.trim() || undefined, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+		if (isStale()) return;
 		if (res.ok) await reconcileOpenTabsForRepo(target.root);
+		if (isStale()) return;
 		bumpTreeWithoutDoubleGitPoll();
 		await refreshGit();
 		notify(res.message || (res.ok ? "Stashed working changes." : "Could not stash changes."), res.ok ? "info" : "error");
 		return;
 	}
 	if (action === "pop") {
-		if (!(await confirmDirtyFilesForGitAction("popping the latest stash", target.root))) return;
+		if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot modify the Git stash in a read-only workspace folder.", "error");
+		if (isStale()) return;
+		if (!(await confirmDirtyFilesForGitAction("popping the latest stash", target.root, startId))) return;
+		if (isStale()) return;
+		if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot modify the Git stash in a read-only workspace folder.", "error");
 		const res = await backend.gitStash("pop", undefined, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+		if (isStale()) return;
 		await reconcileOpenTabsForRepo(target.root);
+		if (isStale()) return;
 		bumpTreeWithoutDoubleGitPoll();
 		await refreshGit();
 		notify(res.message || (res.ok ? "Popped latest stash." : "Could not pop stash."), res.ok ? "info" : "error");
@@ -2415,14 +2497,16 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 			icon: "layers",
 		})),
 	});
-	if (!pickedRef) return;
+	if (!pickedRef || isStale()) return;
+	const roForFollowup = targetReadOnly || (await isGitRepoReadOnlyNow(target.root));
+	if (isStale()) return;
 	const entry = entries.find((e) => e.ref === pickedRef);
 	const summary = entry ? `${entry.ref}: ${entry.message}` : pickedRef;
 	const subAction = await quickPick<"apply" | "pop" | "copy">({
 		title: `${prefix}${pickedRef}`,
 		placeholder: entry?.message || "Choose an action for this stash entry…",
 		items: [
-			...(!targetReadOnly
+			...(!roForFollowup
 				? [
 						{
 							label: `Apply ${pickedRef}`,
@@ -2441,19 +2525,25 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 			{
 				label: "Copy stash summary",
 				value: "copy" as const,
-				detail: targetReadOnly ? `${summary} (read-only folder — apply/pop disabled)` : summary,
+				detail: roForFollowup ? `${summary} (read-only folder — apply/pop disabled)` : summary,
 				icon: "copy" as const,
 			},
 		],
 	});
-	if (!subAction) return;
+	if (!subAction || isStale()) return;
 	if (subAction === "copy") {
 		await copyText(summary, `Copied ${pickedRef}.`);
 		return;
 	}
-	if (!(await confirmDirtyFilesForGitAction(`${subAction === "apply" ? "applying" : "popping"} ${pickedRef}`, target.root))) return;
+	if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot modify the Git stash in a read-only workspace folder.", "error");
+	if (isStale()) return;
+	if (!(await confirmDirtyFilesForGitAction(`${subAction === "apply" ? "applying" : "popping"} ${pickedRef}`, target.root, startId))) return;
+	if (isStale()) return;
+	if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot modify the Git stash in a read-only workspace folder.", "error");
 	const res = await backend.gitStash(subAction, pickedRef, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
+	if (isStale()) return;
 	await reconcileOpenTabsForRepo(target.root);
+	if (isStale()) return;
 	bumpTreeWithoutDoubleGitPoll();
 	await refreshGit();
 	notify(res.message || (res.ok ? `${subAction === "apply" ? "Applied" : "Popped"} ${pickedRef}.` : `Could not ${subAction} ${pickedRef}.`), res.ok ? "info" : "error");

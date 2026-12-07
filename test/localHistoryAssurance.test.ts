@@ -31,8 +31,10 @@ const fresh = (tag: string) => {
 	return dir;
 };
 
+const rmRetry = (p: string) => rmSync(p, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+
 afterAll(() => {
-	rmSync(rootTmp, { recursive: true, force: true });
+	rmRetry(rootTmp);
 });
 
 function withTempDirs<T>(fn: (d: { config: string; data: string; state: string; root: string }) => Promise<T> | T): Promise<T> {
@@ -392,14 +394,17 @@ describe("Spec-Derived Backend Contracts [REQ-01..09][REQ-15..18][CTR-01..06][CT
 			// Lazy init: read-only calls create neither base folder nor .sqlite file.
 			const lazyBase = join(rootTmp, `never-created-${++seq}`);
 			const lazyHist = new History(ws, lazyBase);
-			expect(lazyHist.list(fileA)).toEqual([]);
-			expect(lazyHist.stats(fileA).dbBytes).toBe(0);
-			expect(await lazyHist.remove(fileA, "1000-0")).toBe(false);
-			expect(await lazyHist.clearFile(fileA)).toBe(0);
-			expect(await lazyHist.clearWorkspace()).toBe(0);
-			expect(await lazyHist.rename(fileA, fileB)).toBe(0);
-			expect(existsSync(lazyBase)).toBe(false);
-			lazyHist.close();
+			try {
+				expect(lazyHist.list(fileA)).toEqual([]);
+				expect(lazyHist.stats(fileA).dbBytes).toBe(0);
+				expect(await lazyHist.remove(fileA, "1000-0")).toBe(false);
+				expect(await lazyHist.clearFile(fileA)).toBe(0);
+				expect(await lazyHist.clearWorkspace()).toBe(0);
+				expect(await lazyHist.rename(fileA, fileB)).toBe(0);
+				expect(existsSync(lazyBase)).toBe(false);
+			} finally {
+				lazyHist.close();
+			}
 
 			// Write tiny (<128 B -> raw) and compressible (>=128 B -> gzip) snapshots.
 			const tiny = ":RETURN 1;\n";
@@ -531,7 +536,7 @@ describe("Spec-Derived Backend Contracts [REQ-01..09][REQ-15..18][CTR-01..06][CT
 			// ERR-04: Unwritable history base -> write() still succeeds and emits historyNotKept ONCE per failure cause, resetting on recovery.
 			// (Disposed previous backend first so Windows releases the SQLite handle before replacing data/history with a blocking file.)
 			writeFileSync(file, ":RETURN 'pre';\n");
-			rmSync(join(data, "history"), { recursive: true, force: true });
+			rmRetry(join(data, "history"));
 			writeFileSync(join(data, "history"), "blocking file");
 			const backend2 = createBackend(host, ws);
 			try {
@@ -1290,5 +1295,269 @@ describe("Pass 3 QA Bug Ratchet (D8) — Red -> Green", () => {
 		await runCase("clearFile", (h, f) => h.clearFile(f, false));
 		await runCase("clearWorkspace", (h) => h.clearWorkspace(false));
 		await runCase("rename", (h, f, m) => h.rename(f, m));
+	});
+});
+
+describe("Cycle 2 Adversarial QA Bug Ratchets (C2-D1, C2-D6) — Red -> Green", () => {
+	test("[C2-D1][CTR-03][STATE-10][REQ-15][REQ-17][STATE-09] historyFor() never recreates SQLite handles or mutates disk after backend.dispose() or workspace switch", async () => {
+		await withTempDirs(async ({ data, root }) => {
+			const dirA = join(root, "c2d1-a");
+			const dirB = join(root, "c2d1-b");
+			mkdirSync(dirA, { recursive: true });
+			mkdirSync(dirB, { recursive: true });
+			const fileA = join(dirA, "RuleA.ssl");
+			const fileB = join(dirB, "RuleB.ssl");
+			writeFileSync(fileA, ":RETURN 'a1';\n");
+			writeFileSync(fileB, ":RETURN 'b1';\n");
+
+			// Case 1: backend.dispose() mid-historyClear(undefined, true) must NOT recreate History(dirB) or wipe Folder B.
+			{
+				const { host } = makeHost();
+				const backend = createBackend(host);
+				try {
+					await backend.api.openFolder(dirA);
+					await backend.api.addWorkspaceFolder(dirB);
+					await backend.api.write(fileA, ":RETURN 'a2';\n");
+					await backend.api.write(fileB, ":RETURN 'b2';\n");
+					const clearP = backend.api.historyClear(undefined, true);
+					backend.dispose();
+					const removed = await clearP;
+					expect(removed).toBe(0);
+				} finally {
+					backend.dispose();
+				}
+				const verifyB = new History(dirB, join(data, "history"));
+				try {
+					expect(verifyB.list(fileB).length).toBe(1);
+					expect(await verifyB.read(fileB, verifyB.list(fileB)[0]!.id)).toBe(":RETURN 'b2';\n");
+				} finally {
+					verifyB.close();
+				}
+			}
+
+			// Case 2: Switching to a new workspace that shares dirB mid-historyClear must NOT wipe Workspace 2's dirB snapshots!
+			{
+				const { host } = makeHost();
+				const backend = createBackend(host);
+				try {
+					await backend.api.openFolder(dirA);
+					await backend.api.addWorkspaceFolder(dirB);
+					await backend.api.write(fileA, ":RETURN 'a3';\n");
+					await backend.api.write(fileB, ":RETURN 'b3';\n");
+					const clearP = backend.api.historyClear(undefined, true);
+					await backend.api.openFolder(dirB);
+					const removed = await clearP;
+					expect(removed).toBe(0);
+					const snapsB = await backend.api.history(fileB);
+					expect(snapsB.length).toBeGreaterThanOrEqual(2);
+				} finally {
+					backend.dispose();
+				}
+			}
+
+			// Case 3: backend.dispose() mid-historyStats, mid-replace([fileA, fileB]), and mid-importDocFile(deferred pick) never leaks or mutates Folder B.
+			{
+				const extSrc = join(root, "incoming.md");
+				writeFileSync(extSrc, "# Imported After Dispose\n");
+				const existingMd = join(dirB, "incoming.md");
+				writeFileSync(existingMd, "# Existing Original\n");
+				let resolvePick!: (v: string | null) => void;
+				const pickDeferred = new Promise<string | null>((r) => {
+					resolvePick = r;
+				});
+				const { host, notices } = makeHost();
+				host.pick = () => pickDeferred;
+
+				const backend = createBackend(host);
+				try {
+					await backend.api.openFolder(dirA);
+					await backend.api.addWorkspaceFolder(dirB);
+					const statsP = backend.api.historyStats();
+					const replaceP = backend.api.replace("RETURN", "RET", { caseSensitive: true }, [fileA, fileB]);
+					const importP = backend.api.importDocFile({ destDir: dirB, onConflict: "overwrite" });
+					backend.dispose();
+					resolvePick(extSrc);
+					await Promise.allSettled([statsP, replaceP, importP]);
+					// Post-dispose import must not overwrite existingMd.
+					expect(readFileSync(existingMd, "utf8")).toBe("# Existing Original\n");
+					// Post-dispose must never emit spurious error notices.
+					expect(notices.filter((n) => n.kind === "error").length).toBe(0);
+				} finally {
+					backend.dispose();
+				}
+			}
+		});
+	});
+
+	test("[C2-D6][REQ-15][REQ-17][CTR-05][ERR-03] Nested Read-Only folders (RW>RO and RO>RW) fail closed on all mutating history RPCs and workspace clear", async () => {
+		await withTempDirs(async ({ root }) => {
+			// Topology 1: Writable parent + Nested Read-Only child (`parentRw/locked`)
+			const parentRw = join(root, "nested-rw-parent");
+			const childRo = join(parentRw, "locked");
+			mkdirSync(childRo, { recursive: true });
+			const fParent = join(parentRw, "Parent.ssl");
+			const fChildRo = join(childRo, "LockedNested.ssl");
+			writeFileSync(fParent, ":RETURN 'p1';\n");
+			writeFileSync(fChildRo, ":RETURN 'c1';\n");
+
+			const { host } = makeHost();
+			const backend1 = createBackend(host);
+			try {
+				await backend1.api.openFolder(parentRw);
+				await backend1.api.addWorkspaceFolder(childRo);
+				await backend1.api.write(fParent, ":RETURN 'p2';\n");
+				await backend1.api.write(fChildRo, ":RETURN 'c2';\n");
+				const nestedSnap = (await backend1.api.history(fChildRo))[0]!;
+
+				await backend1.api.setWorkspaceFolderOptions(childRo, { readOnly: true });
+
+				// Read & stats remain allowed for nested RO child.
+				expect((await backend1.api.history(fChildRo)).length).toBe(1);
+				expect(await backend1.api.snapshot(fChildRo, nestedSnap.id)).toBe(":RETURN 'c2';\n");
+				const st1 = await backend1.api.historyStats(fChildRo);
+				expect(st1.fileSnapshots).toBe(1);
+				expect(st1.workspaceSnapshots).toBe(2);
+
+				// Every mutating history RPC on nested RO child fails closed.
+				await expect(backend1.api.historyKeep(fChildRo, "x", "restore")).rejects.toThrow(/read-only/i);
+				await expect(backend1.api.historyCheckpoint(fChildRo, "x", "cp")).rejects.toThrow(/read-only/i);
+				await expect(backend1.api.historyLabel(fChildRo, nestedSnap.id, "lbl", true)).rejects.toThrow(/read-only/i);
+				await expect(backend1.api.historyDelete(fChildRo, nestedSnap.id)).rejects.toThrow(/read-only/i);
+				await expect(backend1.api.historyClear(fChildRo, true)).rejects.toThrow(/read-only/i);
+
+				// Workspace-wide clear clears writable parent and preserves nested RO child.
+				expect(await backend1.api.historyClear(undefined, true)).toBe(1);
+				expect(await backend1.api.history(fParent)).toEqual([]);
+				expect((await backend1.api.history(fChildRo)).length).toBe(1);
+			} finally {
+				backend1.dispose();
+			}
+
+			// Topology 2: Read-Only parent + Nested writable child (`parentRo/sub`) -> child inherits RO fail-closed!
+			const parentRo = join(root, "nested-ro-parent");
+			const childSub = join(parentRo, "sub");
+			mkdirSync(childSub, { recursive: true });
+			const fParentRo = join(parentRo, "Outer.ssl");
+			const fChildSub = join(childSub, "Inner.ssl");
+			writeFileSync(fParentRo, ":RETURN 'o1';\n");
+			writeFileSync(fChildSub, ":RETURN 'i1';\n");
+
+			const backend2 = createBackend(host);
+			try {
+				await backend2.api.openFolder(parentRo);
+				await backend2.api.addWorkspaceFolder(childSub);
+				await backend2.api.write(fParentRo, ":RETURN 'o2';\n");
+				await backend2.api.write(fChildSub, ":RETURN 'i2';\n");
+				const innerSnap = (await backend2.api.history(fChildSub))[0]!;
+
+				await backend2.api.setWorkspaceFolderOptions(parentRo, { readOnly: true });
+
+				// Even though childSub itself is not marked readOnly, parentRo locks it fail-closed!
+				await expect(backend2.api.historyKeep(fChildSub, "x", "restore")).rejects.toThrow(/read-only/i);
+				await expect(backend2.api.historyCheckpoint(fChildSub, "x", "cp")).rejects.toThrow(/read-only/i);
+				await expect(backend2.api.historyLabel(fChildSub, innerSnap.id, "lbl", true)).rejects.toThrow(/read-only/i);
+				await expect(backend2.api.historyDelete(fChildSub, innerSnap.id)).rejects.toThrow(/read-only/i);
+				await expect(backend2.api.historyClear(fChildSub, true)).rejects.toThrow(/read-only/i);
+
+				// Workspace-wide clear skips BOTH parentRo and inherited-RO childSub!
+				expect(await backend2.api.historyClear(undefined, true)).toBe(0);
+				expect((await backend2.api.history(fParentRo)).length).toBe(1);
+				expect((await backend2.api.history(fChildSub)).length).toBe(1);
+			} finally {
+				backend2.dispose();
+			}
+		});
+	});
+
+	test("[C2-P2-D1][REQ-15][REQ-16][REQ-17][CTR-03][CTR-05][STATE-09][ERR-03] Concurrent removeWorkspaceFolder during historyClear or historyStats never falls back to ws.primary to wipe RO Primary or double-count stats", async () => {
+		await withTempDirs(async ({ root }) => {
+			const dirPrimary = join(root, "p2d1-primary-ro");
+			const dirSecA = join(root, "p2d1-sec-a");
+			const dirSecB = join(root, "p2d1-sec-b");
+			mkdirSync(dirPrimary, { recursive: true });
+			mkdirSync(dirSecA, { recursive: true });
+			mkdirSync(dirSecB, { recursive: true });
+			const fPrimary = join(dirPrimary, "Primary.ssl");
+			const fSecA = join(dirSecA, "SecA.ssl");
+			const fSecB = join(dirSecB, "SecB.ssl");
+			writeFileSync(fPrimary, ":RETURN 'p0';\n");
+			writeFileSync(fSecA, ":RETURN 'a0';\n");
+			writeFileSync(fSecB, ":RETURN 'b0';\n");
+
+			// Case 1: Concurrent historyClear(undefined, true) + removeWorkspaceFolder(dirSecB) MUST NEVER wipe Read-Only Primary!
+			{
+				const { host } = makeHost();
+				const backend = createBackend(host);
+				try {
+					await backend.api.openFolder(dirPrimary);
+					await backend.api.addWorkspaceFolder(dirSecA);
+					await backend.api.addWorkspaceFolder(dirSecB);
+					await backend.api.write(fPrimary, ":RETURN 'p1';\n");
+					await backend.api.write(fSecA, ":RETURN 'a1';\n");
+					await backend.api.write(fSecB, ":RETURN 'b1';\n");
+					await backend.api.setWorkspaceFolderOptions(dirPrimary, { readOnly: true });
+
+					expect((await backend.api.history(fPrimary)).length).toBe(1);
+					const [removed] = await Promise.all([
+						backend.api.historyClear(undefined, true),
+						backend.api.removeWorkspaceFolder(dirSecB),
+					]);
+					// SecA (1) was cleared; RO Primary MUST survive intact!
+					expect(removed).toBe(1);
+					const primaryAfter = await backend.api.history(fPrimary);
+					expect(primaryAfter.length).toBe(1);
+					expect(await backend.api.snapshot(fPrimary, primaryAfter[0]!.id)).toBe(":RETURN 'p1';\n");
+				} finally {
+					backend.dispose();
+				}
+			}
+
+			// Case 2: Concurrent historyStats() + removeWorkspaceFolder(dirSecB) MUST NEVER double-count Primary snapshots!
+			{
+				const { host } = makeHost();
+				const backend = createBackend(host);
+				try {
+					await backend.api.openFolder(dirPrimary);
+					await backend.api.addWorkspaceFolder(dirSecA);
+					await backend.api.addWorkspaceFolder(dirSecB);
+					await backend.api.write(fPrimary, ":RETURN 'p2';\n");
+					await backend.api.write(fSecA, ":RETURN 'a2';\n");
+					// Total snapshots across all 3 roots is 3 (p1+p2 in Primary=2, a2 in SecA=1, b1 in SecB=1 => 4).
+					const totalBefore = (await backend.api.historyStats()).workspaceSnapshots;
+					const [st] = await Promise.all([
+						backend.api.historyStats(),
+						backend.api.removeWorkspaceFolder(dirSecB),
+					]);
+					// Must never exceed totalBefore (double-counting Primary would push count above totalBefore!).
+					expect(st.workspaceSnapshots).toBeLessThanOrEqual(totalBefore);
+				} finally {
+					backend.dispose();
+				}
+			}
+		});
+	});
+
+	test("[C2-P2-D2][REQ-02][STATE-10][CTR-03] importDocFile never writes destination file after backend.dispose() during async source read", async () => {
+		await withTempDirs(async ({ root }) => {
+			const wsDir = join(root, "p2d2-ws");
+			const extDir = join(root, "p2d2-ext");
+			mkdirSync(wsDir, { recursive: true });
+			mkdirSync(extDir, { recursive: true });
+			const srcMd = join(extDir, "BigDoc.md");
+			writeFileSync(srcMd, `# Big Doc\n${"line of prose\n".repeat(4000)}`);
+
+			const { host } = makeHost();
+			const backend = createBackend(host, wsDir);
+			try {
+				await backend.ready;
+				const importP = backend.api.importDocFile({ sourcePath: srcMd, destDir: wsDir, onConflict: "copy" });
+				backend.dispose();
+				const res = await importP;
+				expect(res).toBeNull();
+				expect(existsSync(join(wsDir, "BigDoc.md"))).toBe(false);
+			} finally {
+				backend.dispose();
+			}
+		});
 	});
 });

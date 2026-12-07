@@ -26,7 +26,7 @@ export const LANGUAGES: readonly LanguageDef[] = [
 		hint: ".xml, .xfd, .config, .xsd, .xslt",
 		aliases: ["xfd", "designer", "web.config", "app.config", "svg"],
 	},
-	{ id: "json", name: "JSON", extensions: /\.(json|jsonc)$/i, hint: ".json, .jsonc", aliases: ["jsonc"] },
+	{ id: "json", name: "JSON", extensions: /\.(json|jsonc|ssl-workspace|code-workspace)$/i, hint: ".json, .jsonc, .ssl-workspace", aliases: ["jsonc", "workspace"] },
 	{ id: "javascript", name: "JavaScript", extensions: /\.(m?js|cjs|jsx)$/i, hint: ".js, .mjs, .jsx", aliases: ["js", "es", "node"] },
 	{ id: "typescript", name: "TypeScript", extensions: /\.(m?ts|cts|tsx)$/i, hint: ".ts, .mts, .tsx", aliases: ["ts"] },
 	{ id: "html", name: "HTML", extensions: /\.html?$/i, hint: ".html, .htm", aliases: ["web"] },

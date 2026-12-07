@@ -3,7 +3,8 @@
 // length validation, ref decoration parsing, and relative timestamps.
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { GIT_ACTIONS, type GitFile } from "../../shared/gitStatus";
-import { baseName, dirName, isInside, relativeTo } from "../../shared/paths";
+import { draftCommitMessage, type StagedChangeLike } from "../../shared/markdownDiff";
+import { baseName, dirName, isInside, relativeTo, resolvePath } from "../../shared/paths";
 
 export type GitTreeFile = {
 	file: GitFile;
@@ -315,4 +316,69 @@ export function resolveTicketCommitKey(scope: "active" | "file", activeTicket: s
 /** Whether the Source Control overflow menu may offer "Initialize Repository" for the focused folder (ERR-01, REQ-07, REQ-19). */
 export function canOfferGitInit(opts: { multiRepo: boolean; gitFailure: string; repoError?: string }): boolean {
 	return opts.multiRepo ? !opts.repoError : !opts.gitFailure;
+}
+
+/**
+ * Drafts a commit message for a single-root or shared-repo multi-root repository without leaking parent
+ * absolute filesystem segments for sibling folders sharing the same `.git` (Cycle 2 D8).
+ */
+export function buildRepoCommitDraft(opts: {
+	staged: readonly StagedChangeLike[];
+	repo?: { root: string; repoTop?: string | null; folderRoots?: readonly string[] } | null;
+	fallbackRoot?: string;
+	ticketKey?: string;
+	ticketTitle?: string;
+}): string {
+	const repo = opts.repo;
+	return draftCommitMessage({
+		staged: repo
+			? opts.staged.map((f) => ({
+					path: relPathInRepo(f.path, repo.root, repo.repoTop, repo.folderRoots),
+					staged: f.staged,
+				}))
+			: opts.staged,
+		root: repo ? undefined : opts.fallbackRoot,
+		ticketKey: opts.ticketKey,
+		ticketTitle: opts.ticketTitle,
+	});
+}
+
+/**
+ * Resolves a Graph or Ticket commit file entry against the repository top-level and all open workspace folders
+ * so sibling folders sharing the same `.git` remain openable and display clean paths (Cycle 2 D8).
+ */
+export function resolveCommitFileTarget(
+	file: { path: string; repoPath?: string; inWorkspace?: boolean },
+	repo: { root: string; repoTop?: string | null; folderRoots?: readonly string[] } | null | undefined,
+	workspaceRoot?: string | null,
+	workspaceFolderRoots?: readonly string[],
+): { fullPath: string | null; repoPath: string | undefined; inWorkspace: boolean; gitTarget: string; displayPath: string } | null {
+	const root = repo?.root || workspaceRoot || "";
+	if (!root) return null;
+	const outsideFlag = file.inWorkspace === false;
+	const repoPath = file.repoPath || (outsideFlag ? file.path : undefined);
+	const allowedRoots = workspaceFolderRoots?.length
+		? workspaceFolderRoots
+		: repo?.folderRoots?.length
+			? repo.folderRoots
+			: [root];
+
+	let fullPath: string | null = null;
+	if (!outsideFlag) {
+		const candidate = resolvePath(root, file.path);
+		if (isInside(root, candidate)) fullPath = candidate;
+	} else if (repo?.repoTop && repoPath) {
+		const candidate = resolvePath(repo.repoTop, repoPath);
+		if (isInside(repo.repoTop, candidate) && allowedRoots.some((r) => isInside(r, candidate))) {
+			fullPath = candidate;
+		}
+	}
+	const inWorkspace = fullPath !== null;
+	return {
+		fullPath,
+		repoPath,
+		inWorkspace,
+		gitTarget: fullPath ?? root,
+		displayPath: fullPath ?? repoPath ?? file.path,
+	};
 }

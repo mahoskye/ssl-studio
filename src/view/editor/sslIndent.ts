@@ -4,16 +4,21 @@
 //
 // Only the line's leading spaces and tabs are changed, and only if the text asked about is still the text: an
 // answer comes a moment after the key, and what was typed in that moment is not undone by it.
+import { snapshot } from "solid-js";
 import { columnAfterIndent, newLineIndent, newLineQuestion, ownLineIndent, ownLineQuestion, typedForIndent } from "../../shared/formatterIndent";
 import { session } from "../lsp/session";
-import { isPathReadOnly, state } from "../state";
+import { folderForPath, isPathReadOnly, resolveLiveSettingsForPath, state } from "../state";
 import { monaco } from "./monaco";
+
+function modelPathOf(model: monaco.editor.ITextModel): string | undefined {
+	return model.uri?.scheme === "file" ? model.uri.fsPath || model.uri.path : model.uri?.path;
+}
 
 function isEditorOrModelReadOnly(editor: monaco.editor.IStandaloneCodeEditor, model: monaco.editor.ITextModel): boolean {
 	const readOnlyOpt = monaco.editor?.EditorOption?.readOnly;
 	if (readOnlyOpt !== undefined && typeof editor.getOption === "function" && editor.getOption(readOnlyOpt)) return true;
-	const p = model.uri?.fsPath || model.uri?.path;
-	return Boolean(p && isPathReadOnly(p));
+	const p = modelPathOf(model);
+	return Boolean(p && isPathReadOnly(p, snapshot(state).workspace));
 }
 
 export function installFormatterIndent(editor: monaco.editor.IStandaloneCodeEditor): monaco.IDisposable {
@@ -21,8 +26,7 @@ export function installFormatterIndent(editor: monaco.editor.IStandaloneCodeEdit
 	let applying = false;
 
 	async function indent(model: monaco.editor.ITextModel, typed: "line" | "end", mine: number) {
-		const roOpt = monaco.editor?.EditorOption?.readOnly;
-		if (roOpt !== undefined && typeof editor.getOption === "function" && editor.getOption(roOpt)) return;
+		if (isEditorOrModelReadOnly(editor, model)) return;
 		const selections = editor.getSelections();
 		// One cursor, in the editor the key was pressed in: several cursors are several lines, each asked for apart.
 		if (!selections || selections.length !== 1 || !selections[0]!.isEmpty() || editor.getModel() !== model) return;
@@ -34,9 +38,16 @@ export function installFormatterIndent(editor: monaco.editor.IStandaloneCodeEdit
 		if (typed === "end" && model.getLineContent(line).slice(at.column - 1).trim()) return;
 		const about = model.getValueInRange(typed === "line" ? lineStart : lineEnd());
 		const options = model.getOptions();
+		const modelPath = modelPathOf(model);
+		const folderRoot = model.uri?.scheme === "file" && modelPath ? folderForPath(modelPath, snapshot(state).workspace)?.path : undefined;
 		let formatted: string;
 		try {
-			formatted = await session.formatText(typed === "line" ? newLineQuestion(about) : ownLineQuestion(about), { tabSize: options.tabSize, insertSpaces: options.insertSpaces }, model.uri.path);
+			formatted = await session.formatText(
+				typed === "line" ? newLineQuestion(about) : ownLineQuestion(about),
+				{ tabSize: options.tabSize, insertSpaces: options.insertSpaces },
+				model.uri.path,
+				folderRoot,
+			);
 		} catch {
 			// No server to ask, or it would not format this: the line stays as the editor left it.
 			return;
@@ -66,7 +77,10 @@ export function installFormatterIndent(editor: monaco.editor.IStandaloneCodeEdit
 		if (applying || event.isUndoing || event.isRedoing || event.isFlush) return;
 		const model = editor.getModel();
 		if (!model || model.getLanguageId() !== "ssl" || !editor.hasTextFocus()) return;
-		if (!state.settings.indentOnType || state.lsp.state !== "running" || !session.answering) return;
+		const cur = snapshot(state);
+		const effective = resolveLiveSettingsForPath(modelPathOf(model), cur.workspace);
+		if (!effective.indentOnType || cur.lsp.state !== "running" || !session.answering) return;
+		if (isEditorOrModelReadOnly(editor, model)) return;
 		const typed = typedForIndent(event.changes);
 		if (!typed) return;
 		const mine = ++asked;

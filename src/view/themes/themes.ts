@@ -252,6 +252,10 @@ export function applyTheme(theme: VsTheme) {
 		}
 	}
 	const themed: Record<string, string> = { ...base.colors, ...validThemeColors };
+	const splitSuggestAccent =
+		chromeDark !== editorDark && isPlainObject(safeTheme.studio) && validColor((safeTheme.studio as StudioTokens).editorAccent)
+			? (safeTheme.studio as StudioTokens).editorAccent
+			: undefined;
 	// The editor's right-click menu takes the colours the app's own menus are drawn in, whatever the theme says of
 	// "menu.*": those keys are for a window's menu bar, which this app does not have.
 	const colors: Record<string, string> = {
@@ -286,8 +290,8 @@ export function applyTheme(theme: VsTheme) {
 		"editorSuggestWidget.border": themed["editorSuggestWidget.border"] ?? themed["input.border"] ?? themed["sideBar.border"],
 		"editorSuggestWidget.selectedBackground": themed["editorSuggestWidget.selectedBackground"] ?? themed["list.activeSelectionBackground"],
 		"editorSuggestWidget.selectedForeground": themed["editorSuggestWidget.selectedForeground"] ?? themed["tab.activeForeground"] ?? themed["editor.foreground"],
-		"editorSuggestWidget.highlightForeground": themed["editorSuggestWidget.highlightForeground"] ?? themed["focusBorder"],
-		"editorSuggestWidget.focusHighlightForeground": themed["editorSuggestWidget.focusHighlightForeground"] ?? themed["focusBorder"],
+		"editorSuggestWidget.highlightForeground": themed["editorSuggestWidget.highlightForeground"] ?? splitSuggestAccent ?? themed["focusBorder"],
+		"editorSuggestWidget.focusHighlightForeground": themed["editorSuggestWidget.focusHighlightForeground"] ?? splitSuggestAccent ?? themed["focusBorder"],
 		"editorHoverWidget.background": themed["editorHoverWidget.background"] ?? themed["editorWidget.background"] ?? themed["sideBar.background"],
 		"editorHoverWidget.foreground": themed["editorHoverWidget.foreground"] ?? themed["sideBar.foreground"] ?? themed["editor.foreground"],
 		"editorHoverWidget.border": themed["editorHoverWidget.border"] ?? themed["input.border"] ?? themed["sideBar.border"],

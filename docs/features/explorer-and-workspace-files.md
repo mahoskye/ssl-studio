@@ -2,7 +2,7 @@
 
 - **Status:** `Active`
 - **Area:** `src/bun/{workspace,atomic,paths,serial,backend,system,index,web}.ts`, `src/shared/{paths,fileGlob,fileKind}.ts`, `src/view/panels/{Explorer,explorerMenu,explorerMoves}.*`, `src/view/{FileMark,fileIcon,FilterBox,state,commands,style.css}.*`
-- **Last Verified:** `2026-12-03`
+- **Last Verified:** `2026-12-06`
 - **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0019](../adr/0019-a-file-is-written-back-in-what-it-was-written-in.md), [ADR 0021](../adr/0021-what-the-shell-does-to-files-it-does-without-loss.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0050](../adr/0050-a-filter-is-out-of-sight-until-it-is-asked-for.md), [ADR 0051](../adr/0051-each-kind-of-document-has-its-own-mark.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
 
 ---
@@ -169,14 +169,15 @@ Append-only log of changes from the initial living spec.
 | `2026-12-03` | Pass 1 QA ratchets | D1–D5 bugs | Persist auto-open ws on create, same-root clip/root prune, .avif guard, EXDEV cleanup. |
 | `2026-12-03` | Pass 2 QA ratchets | D6–D8 bugs | Isolate EXDEV copy cleanup from rmSync, clear seenMultiRoots in single-root, copy EEXIST. |
 | `2026-12-04` | `.tab` data icon | `.csv`/`.tsv` | Add `.tab` to `fileIcon.ts` `"data"` endings per CSV & Tables Q2 confirmation. |
+| `2026-12-06` | Cycle 2 QA ratchets | `C2-D1..7`, `P2-1` | Nested/scoped root menu, Primary idx>=1, Win path key, reset, Primary clip, async races & CI. |
 
 ---
 
 ## 6. Verification & Traceability
 
-Default-FAIL traceability matrix. All 68/68 IDs verified `PASS` by Phase 2
-deterministic suites and Phase 3 independent `qa-evaluator` Pass 3 (including
-live browser 4-point visual matrix).
+Default-FAIL traceability matrix. All 68/68 IDs verified `PASS` by deterministic
+suites and Cycle 2 independent `qa-evaluator` Pass 3 (including live Chromium
+5-point visual matrix and scoped nested-root verification).
 
 | ID | Status | Layer | Proof / note |
 | --- | --- | --- | --- |
@@ -184,8 +185,8 @@ live browser 4-point visual matrix).
 | `REQ-02` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/r8bPanelsAndMenus.test.ts` (tree keys & reveal) |
 | `REQ-03` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (sizes, git marks, limits.bytes & 27-theme contrast) |
 | `REQ-04` | `PASS` | `unit, live-ui` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (create/Q1/B7/B9) |
-| `REQ-05` | `PASS` | `unit, live-ui` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (rename/B6/B9) |
-| `REQ-06` | `PASS` | `unit, live-ui` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (trash & Q2) |
+| `REQ-05` | `PASS` | `unit, live-ui` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (rename/bp/C2-D6) |
+| `REQ-06` | `PASS` | `unit, live-ui` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (trash/bp & Q2) |
 | `REQ-07` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/explorerMoves.test.ts` (cut/copy/paste/clip) |
 | `REQ-08` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/explorerMoves.test.ts` (drag/drop & B2) |
 | `REQ-09` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts` (OS file drop, Q4 HTML->MD, .docx, UTF-16/Win-1252) |
@@ -201,7 +202,7 @@ live browser 4-point visual matrix).
 | `REQ-19` | `PASS` | `unit, contract` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (Q3 system/reveal) |
 | `REQ-20` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts`, `test/paths.test.ts`, `test/fileGlob.test.ts` |
 | `REQ-21` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/filtersAndMarks.test.ts` (ADR 0050 FilterBox) |
-| `REQ-22` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/fileIcon.test.ts` (Q6 SQL dialects & FileMark) |
+| `REQ-22` | `PASS` | `unit, live-ui` | `test/explorerFilesViewAssurance.test.ts`, `test/fileIcon.test.ts` (SQL/.tab & Solid FileMark) |
 | `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/explorerFilesViewAssurance.test.ts` (8-row pairwise matrix & section persistence keys) |
 | `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/explorerFilesViewAssurance.test.ts` (8-row matrix, D1 create auto-open & Outline filter) |
 | `KNOB-03` | `PASS` | `pairwise, live-ui` | `test/explorerFilesViewAssurance.test.ts` (clampExplorerHeight & resizeOpenEditorsHeight) |
@@ -240,7 +241,7 @@ live browser 4-point visual matrix).
 | `ERR-02` | `PASS` | `unit` | `test/explorerFilesViewAssurance.test.ts` (B8 nameProblem invalid/NUL/control/tmp rejection) |
 | `ERR-03` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts` (target exists refusal & same-inode case-only rename) |
 | `ERR-04` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (self/descendant) |
-| `ERR-05` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts` (OS read-only file/dir & IDE RO write refusal) |
+| `ERR-05` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (OS/root/nested RO) |
 | `ERR-06` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts` (heldAcrossPaths quietMs timeout on busy folder) |
 | `ERR-07` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts` (moveFolder fails in 1 turn without sleep-retry) |
 | `ERR-08` | `PASS` | `unit` | `test/explorerFilesAssurance.test.ts`, `test/explorerFilesViewAssurance.test.ts` (>20 MiB caps) |

@@ -25,7 +25,7 @@ import { Menu, type MenuItem } from "../Menu";
 import { showPanel } from "../panels/registry";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { docs, isMarkdown } from "../project";
-import { activePath, applyText, canonical, documents, folderForPath, isPathReadOnly, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, setFolderReadOnly, setPlanMode, setState, state, workspaceKey } from "../state";
+import { activePath, applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, setFolderReadOnly, setPlanMode, setState, state, workspaceKey } from "../state";
 import { PlanTextView } from "./PlanTextView";
 import {
 	alignPlanNodes,
@@ -49,6 +49,7 @@ import {
 	type AlignAction,
 	type NodeRect,
 } from "./assist";
+import { shouldPreserveExternalFocusOnMount } from "../shellEffects";
 import { nodeStatuses } from "./build";
 import { startBuild } from "./buildRun";
 import { builtOf, chartChanges, pathsForNode, pathSummary, planPaths, unitsOfNode } from "./built";
@@ -720,7 +721,13 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const sub = model.onDidChangeContent(() => setTextSignal(model.getValue()));
 		recheckPlan(model.uri.toString());
 		const look = openedForALook(props.path);
-		queueMicrotask(() => !look && !typingElsewhere() && !document.querySelector(".overlay") && canvas?.focus());
+		const keepExternalFocus = shouldPreserveExternalFocusOnMount(canvas?.closest(".group") ?? canvas, document.activeElement, document.body);
+		if (!look && !keepExternalFocus) {
+			queueMicrotask(() => {
+				if (shouldPreserveExternalFocusOnMount(canvas?.closest(".group") ?? canvas, document.activeElement, document.body)) return;
+				if (!typingElsewhere() && !document.querySelector(".overlay")) canvas?.focus();
+			});
+		}
 		return () => sub.dispose();
 	});
 
@@ -1384,6 +1391,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				await backend.historyKeep(target.path).catch(() => {});
 				if (workspaceKey() !== startWs || isPathReadOnly(target.path)) return;
 				await backend.write(target.path, next, true);
+				historyChanged.fire(canon);
 				setState((s) => {
 					s.treeVersion += 1;
 				});

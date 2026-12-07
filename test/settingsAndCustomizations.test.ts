@@ -136,7 +136,7 @@ describe("Declarative settings schema & raw JSON settings file APIs (ADR 0053)",
 		expect(defaultValueForSetting("formatOnSave")).toBe(false);
 		expect(defaultValueForSetting("indentOnType")).toBe(false);
 		const sslIndentSrc = repoRead("src/view/editor/sslIndent.ts");
-		expect(sslIndentSrc).toContain("if (!state.settings.indentOnType ||");
+		expect(sslIndentSrc).toContain("if (!effective.indentOnType ||");
 		const schemaHoverSrc = repoRead("src/view/editor/schemaHover.ts");
 		expect(schemaHoverSrc).not.toContain('from "../panels/Objects"');
 		expect(schemaHoverSrc).toContain("token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== startVersion");

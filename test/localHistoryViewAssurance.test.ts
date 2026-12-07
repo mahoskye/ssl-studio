@@ -3,9 +3,10 @@
 // Covers: B1-B4, B8 (syncImportedBuffer), Q2, Q4, Q5a, pairwise UI matrix (20 rows, 104/104 pairs),
 // seeded History panel review/scrub/filter/base FSM, 27-theme WCAG AA contrast sweep, and
 // REQ-10..18, KNOB-01..03, KNOB-07, CTR-07..11, STATE-01..04, STATE-08..09, ERR-03, ERR-05..08.
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { createRoot, flush, snapshot } from "solid-js";
 import * as timeline from "../src/view/panels/historyTimeline";
 
 const readSrc = (rel: string) => readFileSync(resolve(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
@@ -91,8 +92,8 @@ describe("Phase 2 Red->Green View Ratchets (B1-B4, B8, Q2, Q4)", () => {
 
 import { contrast, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
-import type { GitCommit, Snapshot } from "../src/shared/protocol";
-import { KEEP, REPLACE, reviewFlow, type Reviewable } from "../src/view/editor/reviewFlow";
+import { DEFAULT_SETTINGS, type GitCommit, type HistoryStats, type Settings, type Snapshot, type Workspace } from "../src/shared/protocol";
+import { KEEP, REPLACE, reviewFlow, shouldCloseComparisonOnEscape, type Reviewable } from "../src/view/editor/reviewFlow";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
 
@@ -471,14 +472,30 @@ describe("27-Theme WCAG AA Contrast, Keyboard/ARIA & Source Contracts [CTR-07][C
 		];
 		expect(allThemes.length).toBe(27);
 
+		// Parse exact .history-base-banner and .tree-row.history-row.scrubbing mix percentages from src/view/style.css so test and CSS never drift (C2-D8, C2-P2-D4).
+		const cssSrc = readSrc("src/view/style.css");
+		const bannerMatch = /\.history-base-banner\s*\{[^}]*color-mix\(in srgb,\s*var\(--accent\)\s+(\d+)%,\s*var\(--side-bg\)\)/.exec(cssSrc);
+		expect(bannerMatch, "style.css must define .history-base-banner color-mix").toBeTruthy();
+		const bannerMixPct = Number(bannerMatch![1]);
+		const scrubMatch = /\.tree-row\.history-row\.scrubbing\s*\{[^}]*color-mix\(in srgb,\s*var\(--accent\)\s+(\d+)%,\s*var\(--side-bg\)\)/.exec(cssSrc);
+		expect(scrubMatch, "style.css must define .tree-row.history-row.scrubbing color-mix").toBeTruthy();
+		const scrubMixPct = Number(scrubMatch![1]);
+
 		for (const { name, s } of allThemes) {
+			const bannerBg = mixSrgb(s.accent, bannerMixPct, s.sideBg);
+			const scrubBg = mixSrgb(s.accent, scrubMixPct, s.sideBg);
 			expect(contrast(s.fg, s.sideBg), `${name} timeline row label on sideBg`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.buttonFg, s.buttonBg), `${name} scrubber mode toggle / base pill`).toBeGreaterThanOrEqual(TEXT);
-			expect(contrast(s.strongFg, mixSrgb(s.accent, 12, s.sideBg)), `${name} compare-base banner`).toBeGreaterThanOrEqual(TEXT);
-			expect(contrast(s.strongFg, mixSrgb(s.accent, 16, s.sideBg)), `${name} active scrubbing row`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, bannerBg), `${name} compare-base banner strongFg (${bannerMixPct}%)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.accent, bannerBg), `${name} compare-base banner .link accent (${bannerMixPct}%)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, scrubBg), `${name} active scrubbing row strongFg (${scrubMixPct}%)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.fg, scrubBg), `${name} active scrubbing row fg (${scrubMixPct}%)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.accent, scrubBg), `${name} active scrubbing row .history-compare-btn accent (${scrubMixPct}%)`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.fg, mixSrgb(s.fg, 4, s.sideBg)), `${name} scrubber card surface`).toBeGreaterThanOrEqual(TEXT);
-			expect(contrast(s.ok, s.sideBg), `${name} +N added line delta`).toBeGreaterThanOrEqual(TEXT);
-			expect(contrast(s.error, s.sideBg), `${name} -M removed line delta`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.ok, s.sideBg), `${name} +N added line delta on sideBg`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.error, s.sideBg), `${name} -M removed line delta on sideBg`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.ok, scrubBg), `${name} +N added line delta on .scrubbing (${scrubMixPct}%)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.error, scrubBg), `${name} -M removed line delta on .scrubbing (${scrubMixPct}%)`).toBeGreaterThanOrEqual(TEXT);
 		}
 	});
 
@@ -524,7 +541,7 @@ describe("Pass 1 QA Bug Ratchet (D4) — Red -> Green", () => {
 		const src = readSrc("src/view/panels/History.tsx");
 		expect(src).toContain("let sliderEl: HTMLInputElement | undefined;");
 		expect(src).toContain("ref={sliderEl}");
-		expect(src).toContain("sliderEl.value = String(scrubberIndex())");
+		expect(src).toContain("sliderEl.value = String(index)");
 		// Both early rejection in scheduleScrub AND async false return from renderScrubAt must call syncSliderDom().
 		const schedStart = src.indexOf("const scheduleScrub =");
 		const schedEnd = src.indexOf("const switchScrubMode =", schedStart);
@@ -548,5 +565,1001 @@ describe("Pass 2 QA Bug Ratchet (D7) — Red -> Green", () => {
 		expect(timeline.formatRelativeTime(NOW + 5000, NOW)).toBe("just now");
 		expect(timeline.formatRelativeTime(NOW - 59_999, NOW)).toBe("just now");
 		expect(timeline.formatRelativeTime(NOW - 60_000, NOW)).toBe("1m ago");
+	});
+});
+
+// =============================================================================
+// Cycle 2 Live Solid 2.0.3 Mounts & Adversarial Bug Ratchets (C2-D2..C2-D9)
+// =============================================================================
+describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2][C2-D3][C2-D4][C2-D5][C2-D6][C2-D7][C2-D8][C2-D9]", () => {
+	const GLOBAL_KEYS = [
+		"window",
+		"document",
+		"self",
+		"location",
+		"localStorage",
+		"getComputedStyle",
+		"requestAnimationFrame",
+		"cancelAnimationFrame",
+		"ResizeObserver",
+		"MutationObserver",
+		"CSS",
+	] as const;
+	let savedGlobals: [string, boolean, unknown][] = [];
+	const memStorage = new Map<string, string>();
+	let askHandler: (prompt: string, initial?: string) => Promise<string | null> | string | null = () => null;
+	let chooseHandler: (prompt: string, buttons?: string[]) => Promise<string | null> | string | null = () => null;
+	const windowListeners = new Map<string, Set<(e: any) => void>>();
+
+	function installBrowserShims() {
+		memStorage.clear();
+		windowListeners.clear();
+		(globalThis as any).localStorage = {
+			getItem: (k: string) => (memStorage.has(k) ? memStorage.get(k)! : null),
+			setItem: (k: string, v: string) => void memStorage.set(k, String(v)),
+			removeItem: (k: string) => void memStorage.delete(k),
+			clear: () => memStorage.clear(),
+		};
+		const win = {
+			Error,
+			Map,
+			Set,
+			innerWidth: 1280,
+			innerHeight: 900,
+			addEventListener: (type: string, cb: (e: any) => void) => {
+				let set = windowListeners.get(type);
+				if (!set) {
+					set = new Set();
+					windowListeners.set(type, set);
+				}
+				set.add(cb);
+			},
+			removeEventListener: (type: string, cb: (e: any) => void) => {
+				windowListeners.get(type)?.delete(cb);
+			},
+			location: { protocol: "http:", host: "127.0.0.1:0", href: "http://127.0.0.1:0/" },
+			matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+			open: () => null,
+		};
+		(globalThis as any).window = win;
+		(globalThis as any).location = win.location;
+		(globalThis as any).document = {
+			title: "",
+			activeElement: null,
+			hasFocus: () => true,
+			documentElement: {
+				dataset: {} as Record<string, string>,
+				style: { colorScheme: "", setProperty() {}, getPropertyValue: () => "" },
+			},
+			createElement: () => ({
+				id: "",
+				style: { setProperty() {}, getPropertyValue: () => "" },
+				dataset: {},
+				textContent: "",
+				setAttribute() {},
+				getAttribute: () => null,
+				addEventListener() {},
+				removeEventListener() {},
+				remove() {},
+				appendChild() {},
+				replaceChildren() {},
+				querySelector: () => null,
+				querySelectorAll: () => [],
+				focus() {},
+				scrollIntoView() {},
+			}),
+			getElementById: () => null,
+			head: { append() {}, appendChild() {} },
+			body: { style: {}, children: [], appendChild() {}, querySelectorAll: () => [] },
+			querySelector: () => null,
+			querySelectorAll: () => [],
+			addEventListener() {},
+			removeEventListener() {},
+		};
+		(globalThis as any).self = globalThis;
+		(globalThis as any).getComputedStyle = () => ({ getPropertyValue: () => "" });
+		(globalThis as any).requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+		(globalThis as any).cancelAnimationFrame = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+		(globalThis as any).ResizeObserver = class {
+			observe() {}
+			disconnect() {}
+		};
+		(globalThis as any).MutationObserver = class {
+			observe() {}
+			disconnect() {}
+		};
+		(globalThis as any).CSS = { escape: (s: string) => s };
+	}
+
+	const makeFakeModel = (initial: string, lang = "ssl") => {
+		let value = initial;
+		let versionId = 1;
+		let altVersionId = 1;
+		let disposed = false;
+		const changeListeners = new Set<() => void>();
+		const offsetToPos = (offset: number) => {
+			const clamped = Math.max(0, Math.min(value.length, offset));
+			let line = 1;
+			let col = 1;
+			for (let i = 0; i < clamped; i++) {
+				if (value[i] === "\n") {
+					line++;
+					col = 1;
+				} else {
+					col++;
+				}
+			}
+			return { lineNumber: line, column: col };
+		};
+		const posToOffset = (pos: { lineNumber: number; column: number }) => {
+			const lines = value.split("\n");
+			let off = 0;
+			const targetLine = Math.max(1, Math.min(lines.length, pos.lineNumber));
+			for (let i = 0; i < targetLine - 1; i++) off += lines[i]!.length + 1;
+			return Math.min(value.length, off + Math.max(0, pos.column - 1));
+		};
+		return {
+			getValue: () => value,
+			setValue: (next: string) => {
+				value = next;
+				versionId++;
+				altVersionId++;
+				for (const cb of changeListeners) cb();
+			},
+			getEOL: () => "\n",
+			getVersionId: () => versionId,
+			getAlternativeVersionId: () => altVersionId,
+			getLanguageId: () => lang,
+			isDisposed: () => disposed,
+			dispose: () => {
+				disposed = true;
+			},
+			getFullModelRange: () => ({ startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: value.length + 1 }),
+			getPositionAt: offsetToPos,
+			getOffsetAt: posToOffset,
+			getEndOfLineSequence: () => 0,
+			setEOL() {},
+			pushStackElement() {},
+			pushEditOperations: (_sel: unknown, edits: Array<{ range: any; text: string }>) => {
+				if (edits.length) {
+					const e = edits[0]!;
+					const start = posToOffset({ lineNumber: e.range.startLineNumber, column: e.range.startColumn });
+					const end = posToOffset({ lineNumber: e.range.endLineNumber, column: e.range.endColumn });
+					value = value.slice(0, start) + e.text + value.slice(end);
+					versionId++;
+					altVersionId++;
+					for (const cb of changeListeners) cb();
+				}
+				return null;
+			},
+			onDidChangeContent: (cb: () => void) => {
+				changeListeners.add(cb);
+				return { dispose: () => changeListeners.delete(cb) };
+			},
+		};
+	};
+
+	let state!: typeof import("../src/view/state").state;
+	let setState!: typeof import("../src/view/state").setState;
+	let documents!: typeof import("../src/view/state").documents;
+	let historyChanged!: typeof import("../src/view/state").historyChanged;
+	let forgetKeptRecord!: typeof import("../src/view/state").forgetKeptRecord;
+	let connectBackend!: typeof import("../src/view/backend").connect;
+	let disconnectForTest!: typeof import("../src/view/backend").disconnectForTest;
+	let openReview!: typeof import("../src/view/editor/Review").openReview;
+	let closeReview!: typeof import("../src/view/editor/Review").closeReview;
+	let currentReviewSync!: typeof import("../src/view/editor/Review").currentReviewSync;
+	let History!: typeof import("../src/view/panels/History").History;
+	let areAllWorkspaceFoldersReadOnly!: typeof import("../src/view/settings/StorageLimitsSection").areAllWorkspaceFoldersReadOnly;
+	let prevWorkspace: Workspace | null = null;
+	let prevSettings: Settings = structuredClone(DEFAULT_SETTINGS);
+
+	/** Captures Solid 2.0.3 dev diagnostics during live createRoot mounts. */
+	async function captureSolidDiagnostics(fn: () => Promise<void> | void): Promise<string[]> {
+		const found: string[] = [];
+		const origWarn = console.warn;
+		const origErr = console.error;
+		const inspect = (args: unknown[]) => {
+			const msg = args.map(String).join(" ");
+			if (
+				msg.includes("STRICT_READ_UNTRACKED") ||
+				msg.includes("PRIMITIVE_IN_EFFECT_CALLBACK") ||
+				msg.includes("REACTIVE_WRITE_IN_OWNED_SCOPE") ||
+				msg.includes("ReferenceError") ||
+				msg.includes("TypeError")
+			) {
+				found.push(msg);
+			}
+		};
+		console.warn = (...args: unknown[]) => inspect(args);
+		console.error = (...args: unknown[]) => inspect(args);
+		try {
+			await fn();
+		} finally {
+			console.warn = origWarn;
+			console.error = origErr;
+		}
+		return found;
+	}
+
+	/** Runs `fn` connected to a loopback mock WS backend inside try/finally (3-OS alphabetical CI safe). */
+	async function withMockBackendWs<T>(
+		handler: (method: string, args: unknown[]) => unknown | Promise<unknown>,
+		fn: (pushEvent: (event: string, payload: unknown) => void) => Promise<T>,
+	): Promise<T> {
+		const clients = new Set<any>();
+		const server = Bun.serve({
+			port: 0,
+			fetch(req, srv) {
+				if (srv.upgrade(req)) return undefined;
+				return new Response("ok");
+			},
+			websocket: {
+				open(ws) {
+					clients.add(ws);
+				},
+				close(ws) {
+					clients.delete(ws);
+				},
+				async message(ws, raw) {
+					const call = JSON.parse(String(raw)) as { id: number; method: string; args: unknown[] };
+					try {
+						const result = await handler(call.method, call.args);
+						ws.send(JSON.stringify({ id: call.id, result }));
+					} catch (e: any) {
+						ws.send(JSON.stringify({ id: call.id, error: String(e?.message ?? e) }));
+					}
+				},
+			},
+		});
+		const prevHost = (globalThis as any).location.host;
+		(globalThis as any).location.host = `127.0.0.1:${server.port}`;
+		const pushEvent = (event: string, payload: unknown) => {
+			const msg = JSON.stringify({ event, payload });
+			for (const c of clients) c.send(msg);
+		};
+		try {
+			await connectBackend();
+			return await fn(pushEvent);
+		} finally {
+			disconnectForTest();
+			(globalThis as any).location.host = prevHost;
+			server.stop(true);
+		}
+	}
+
+	beforeAll(async () => {
+		savedGlobals = GLOBAL_KEYS.map((k) => [k, k in globalThis, (globalThis as any)[k]]);
+		installBrowserShims();
+
+		const noopProxy = (extra: Record<string, any> = {}) =>
+			new Proxy(extra, { get: (target, prop) => (prop in target ? target[prop as any] : () => ({ dispose() {} })) });
+		mock.module(`${resolve(import.meta.dir, "../src/view/editor/markdownLive.worker.ts")}?worker`, () => ({ default: class {} }));
+		mock.module("monaco-editor/editor/editor.worker?worker", () => ({ default: class {} }));
+		mock.module("monaco-editor/features/register.all", () => ({}));
+		mock.module("monaco-editor/editor/contrib/semanticTokens/browser/documentSemanticTokens", () => ({}));
+		for (const lang of [
+			"markdown", "sql", "yaml", "xml", "ini", "shell", "powershell", "bat",
+			"javascript", "typescript", "html", "css", "scss", "less", "csharp", "vb",
+			"razor", "pgsql", "mysql", "python", "java", "cpp", "php", "dockerfile",
+			"graphql", "r", "perl", "ruby", "go", "rust", "fsharp",
+		]) {
+			mock.module(`monaco-editor/languages/definitions/${lang}/register`, () => ({}));
+		}
+		class FakeRange {
+			constructor(
+				public startLineNumber: number,
+				public startColumn: number,
+				public endLineNumber: number,
+				public endColumn: number,
+			) {}
+			static fromPositions(a: { lineNumber: number; column: number }, b: { lineNumber: number; column: number }) {
+				return new FakeRange(a.lineNumber, a.column, b.lineNumber, b.column);
+			}
+		}
+		mock.module("monaco-editor/editor/editor.api", () => ({
+			Range: FakeRange,
+			Emitter: class {
+				event = () => ({ dispose() {} });
+				fire() {}
+				dispose() {}
+			},
+			Uri: {
+				from: () => ({}),
+				file: (p: string) => ({ scheme: "file", path: p, toString: () => `file://${p}` }),
+				parse: (raw: string) => ({ scheme: "file", path: raw, toString: () => raw }),
+			},
+			MarkerSeverity: { Hint: 1, Info: 2, Warning: 4, Error: 8 },
+			KeyMod: { CtrlCmd: 2048, Shift: 1024, Alt: 512 },
+			KeyCode: { KeyF: 36, KeyZ: 56, KeyY: 55 },
+			languages: noopProxy({
+				CompletionItemKind: { File: 1, Keyword: 2, Text: 3, Snippet: 4, Field: 5, Struct: 6 },
+				SymbolKind: { Module: 1, Namespace: 2, Package: 3, Class: 4, Method: 5, Function: 11, Variable: 12, Constant: 13, String: 14, Object: 18, Key: 19, Struct: 22 },
+				FoldingRangeKind: { Comment: "comment", Imports: "imports", Region: "region" },
+				CompletionItemInsertTextRule: { InsertAsSnippet: 4 },
+			}),
+			editor: noopProxy({
+				EndOfLineSequence: { LF: 0, CRLF: 1 },
+				ScrollType: { Immediate: 1 },
+				getEditors: () => [],
+				getModels: () => [],
+				getModel: () => null,
+				createModel: (val: string, lang?: string) => makeFakeModel(val, lang ?? "ssl"),
+				createDiffEditor: () => ({
+					setModel() {},
+					getOriginalEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null }),
+					getModifiedEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null }),
+					onDidUpdateDiff: () => ({ dispose() {} }),
+					getLineChanges: () => [],
+					updateOptions() {},
+					layout() {},
+					dispose() {},
+				}),
+				onDidCreateModel: () => ({ dispose() {} }),
+				setModelMarkers() {},
+				getModelMarkers: () => [],
+				registerEditorOpener: () => ({ dispose() {} }),
+			}),
+		}));
+		mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+			ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
+			choose: async (prompt: string, buttons?: string[]) => chooseHandler(prompt, buttons),
+			quickPick: async () => null,
+			quickPickMany: async () => null,
+			browseWorkspaceFile: async () => null,
+		}));
+
+		const stateMod = await import("../src/view/state");
+		state = stateMod.state;
+		setState = stateMod.setState;
+		documents = stateMod.documents;
+		historyChanged = stateMod.historyChanged;
+		forgetKeptRecord = stateMod.forgetKeptRecord;
+		prevWorkspace = snapshot(state).workspace;
+		prevSettings = structuredClone(snapshot(state).settings);
+
+		const backendMod = await import("../src/view/backend");
+		connectBackend = backendMod.connect;
+		disconnectForTest = backendMod.disconnectForTest;
+
+		const reviewMod = await import("../src/view/editor/Review");
+		openReview = reviewMod.openReview;
+		closeReview = reviewMod.closeReview;
+		currentReviewSync = reviewMod.currentReviewSync;
+
+		const histMod = await import("../src/view/panels/History");
+		History = histMod.History;
+
+		const storageMod = await import("../src/view/settings/StorageLimitsSection");
+		areAllWorkspaceFoldersReadOnly = storageMod.areAllWorkspaceFoldersReadOnly;
+	});
+
+	beforeEach(() => {
+		askHandler = () => null;
+		chooseHandler = () => null;
+		closeReview();
+		documents.clear();
+		forgetKeptRecord();
+		setState((s) => {
+			s.workspace = null;
+			s.settings = structuredClone(DEFAULT_SETTINGS);
+			s.groups = [{ tabs: [], active: null }];
+			s.activeGroup = 0;
+			s.dirty = {};
+			s.messages = [];
+		});
+		flush();
+	});
+
+	afterAll(() => {
+		disconnectForTest();
+		closeReview();
+		documents.clear();
+		forgetKeptRecord();
+		setState((s) => {
+			s.workspace = prevWorkspace;
+			s.settings = structuredClone(prevSettings);
+			s.groups = [{ tabs: [], active: null }];
+			s.activeGroup = 0;
+			s.dirty = {};
+			s.messages = [];
+		});
+		flush();
+		for (const [k, existed, val] of savedGlobals) {
+			if (existed) (globalThis as any)[k] = val;
+			else delete (globalThis as any)[k];
+		}
+	});
+
+	const MULTI_WS: Workspace = {
+		id: "/ws/primary",
+		root: "/ws/primary",
+		name: "Primary (Workspace)",
+		folders: [
+			{ path: "/ws/primary", name: "Primary", primary: true },
+			{ path: "/ws/secondary", name: "Secondary" },
+			{ path: "/ws/primary/locked-nested", name: "NestedRO", readOnly: true },
+		],
+	};
+
+	const setOpenDoc = (path: string, text: string, opts: { binary?: boolean } = {}) => {
+		const model = makeFakeModel(text) as any;
+		documents.set(path, {
+			path,
+			model,
+			savedVersion: 1,
+			savedText: text,
+			mtime: 1,
+			...(opts.binary ? { binary: { size: 128 } } : {}),
+		});
+		setState((s) => {
+			s.groups = [{ tabs: [path], active: path }];
+			s.activeGroup = 0;
+		});
+		flush();
+		return model;
+	};
+
+	test("[C2-D2][C2-D6][REQ-10][REQ-12][REQ-14][REQ-17][STATE-01..04][STATE-08][ERR-03][ERR-06] Live Solid 2.0.3 createRoot mount of History across primary, secondary, nested-RO, binary, untitled, and slider DOM emits 0 diagnostics", async () => {
+		const primaryFile = "/ws/primary/Rule.ssl";
+		const secFile = "/ws/secondary/SecRule.ssl";
+		const nestedRoFile = "/ws/primary/locked-nested/Locked.ssl";
+		const binFile = "/ws/primary/sample.png";
+		const keptCalls: Array<{ path: string; text?: string; source?: string }> = [];
+
+		const snapsByPath: Record<string, Snapshot[]> = {
+			[primaryFile]: [
+				{ id: "3000-0", time: 3000, size: 42, source: "save", added: 2, removed: 0 },
+				{ id: "2000-0", time: 2000, size: 36, source: "manual", label: "Baseline", pinned: true },
+			],
+			[secFile]: [{ id: "4000-0", time: 4000, size: 50, source: "save" }],
+			[nestedRoFile]: [{ id: "5000-0", time: 5000, size: 40, source: "save" }],
+			[binFile]: [{ id: "6000-0", time: 6000, size: 128, source: "save" }],
+		};
+		const texts: Record<string, string> = {
+			[`${primaryFile}::3000-0`]: ":RETURN 'v3';\n",
+			[`${primaryFile}::2000-0`]: ":RETURN 'v2';\n",
+			[`${secFile}::4000-0`]: ":RETURN 'sec';\n",
+			[`${nestedRoFile}::5000-0`]: ":RETURN 'ro';\n",
+		};
+		const wsStats: HistoryStats = {
+			fileSnapshots: 2,
+			fileRawBytes: 78,
+			fileStoredBytes: 50,
+			workspaceFiles: 3,
+			workspaceSnapshots: 4,
+			workspaceRawBytes: 168,
+			workspaceStoredBytes: 110,
+			dbBytes: 4096,
+		};
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "history") return snapsByPath[String(args[0])] ?? [];
+				if (method === "snapshot") return texts[`${args[0]}::${args[1]}`] ?? "";
+				if (method === "historyStats") return wsStats;
+				if (method === "historyKeep") {
+					keptCalls.push({ path: String(args[0]), text: args[1] as string | undefined, source: args[2] as string | undefined });
+					return undefined;
+				}
+				if (method === "gitLog") return [];
+				return null;
+			},
+			async () => {
+				const diags = await captureSolidDiagnostics(async () => {
+					let ctrl!: import("../src/view/panels/History").HistoryController;
+					const fakeSlider = { value: "0" } as unknown as HTMLInputElement;
+					const dispose = createRoot((d) => {
+						History({ onControllerForTest: (c) => (ctrl = c) });
+						return d;
+					});
+					try {
+						ctrl.attachSlider(fakeSlider);
+						flush();
+						// STATE-01: no workspace / no file
+						expect(ctrl.isWorkspaceFile()).toBe(false);
+						expect(ctrl.chronological()).toEqual([]);
+
+						// Open multi-root workspace with Secondary-root active file (C2-D2 repro: previously emitted 36 STRICT_READ_UNTRACKED!)
+						setState((s) => {
+							s.workspace = structuredClone(MULTI_WS);
+						});
+						setOpenDoc(secFile, ":RETURN 'sec-cur';\n");
+						await Bun.sleep(25);
+						flush();
+						expect(ctrl.isWorkspaceFile()).toBe(true);
+						expect(ctrl.isReadOnlyFile()).toBe(false);
+						expect(ctrl.snapshots().length).toBe(1);
+						expect(fakeSlider.value).toBe("1");
+
+						// Switch to Primary file -> load snapshots, test Restore review creating Before Restore snapshot (Q2)
+						const primaryModel = setOpenDoc(primaryFile, ":RETURN 'edited-now';\n");
+						await Bun.sleep(25);
+						flush();
+						expect(ctrl.snapshots().length).toBe(2);
+						expect(fakeSlider.value).toBe("2");
+
+						await ctrl.showSnapshot(ctrl.snapshots()[1]!);
+						flush();
+						expect(ctrl.scrubKey()).toBe("snap:2000-0");
+						expect(fakeSlider.value).toBe("0");
+						const openRev = currentReviewSync();
+						expect(openRev?.acceptSide).toBe("original");
+						expect(openRev?.replaceable).toBe(true);
+						// Accept Restore -> updates editor buffer AND records "restore" safety copy
+						await openRev!.onAccept(":RETURN 'v2';\n");
+						flush();
+						expect(primaryModel.getValue()).toBe(":RETURN 'v2';\n");
+						expect(keptCalls.some((k) => k.path === primaryFile && k.source === "restore" && k.text === ":RETURN 'edited-now';\n")).toBe(true);
+
+						// B2: live workspace-wide historyChanged("") resets baseRev & scrubKey cleanly
+						ctrl.setBaseRev(ctrl.snapToRev(ctrl.snapshots()[0]!));
+						flush();
+						expect(ctrl.baseRev()).not.toBeNull();
+						historyChanged.fire("");
+						flush();
+						expect(ctrl.baseRev()).toBeNull();
+						expect(ctrl.scrubKey()).toBeNull();
+						await Bun.sleep(25);
+						flush();
+
+						// B1 / STATE-08: Agent review open -> Exit MUST NOT close Agent review, and rejected scrub snaps slider back (D4)
+						chooseHandler = () => KEEP;
+						await openReview({ title: "Agent Step", original: "a", proposed: "b", language: "ssl", onAccept: () => {} });
+						const agentRev = currentReviewSync();
+						fakeSlider.value = "0";
+						ctrl.scheduleScrub(0, true);
+						await Bun.sleep(25);
+						flush();
+						expect(currentReviewSync()).toBe(agentRev);
+						expect(fakeSlider.value).toBe("2"); // snapped back to idle index!
+						ctrl.exitScrub();
+						expect(currentReviewSync()).toBe(agentRev); // Exit never closes Agent review!
+						closeReview();
+
+						// Switch to Nested Read-Only folder file -> RO banner & write buttons disabled
+						setOpenDoc(nestedRoFile, ":RETURN 'ro-cur';\n");
+						await Bun.sleep(25);
+						flush();
+						expect(ctrl.isReadOnlyFile()).toBe(true);
+						expect(ctrl.canClearWorkspaceHistory()).toBe(true); // writable Primary still exists!
+
+						// Binary file -> slider drag blocked & snapped back (D4 + ERR-06)
+						setOpenDoc(binFile, "", { binary: true });
+						await Bun.sleep(25);
+						flush();
+						fakeSlider.value = "0";
+						ctrl.scheduleScrub(0, true);
+						flush();
+						expect(fakeSlider.value).toBe("1");
+
+						// Untitled file -> outside workspace, zero RPC
+						setOpenDoc("untitled:Untitled-1", ":RETURN 0;\n");
+						await Bun.sleep(15);
+						flush();
+						expect(ctrl.isWorkspaceFile()).toBe(false);
+					} finally {
+						dispose();
+					}
+				});
+
+				expect(diags, `Solid 2.0.3 dev diagnostics must be empty: ${diags.join("\n")}`).toEqual([]);
+			},
+		);
+	});
+
+	test("[C2-D3][REQ-05][REQ-06][REQ-15][REQ-17][STATE-03][STATE-09][ERR-03] Mid-prompt workspace switch, RO lock, active-file switch, and unmount cancel mutating actions cleanly", async () => {
+		const fileA = "/ws/primary/A.ssl";
+		const fileB = "/ws/primary/B.ssl";
+		const mutatingCalls: Array<{ method: string; args: unknown[] }> = [];
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "history") {
+					return [{ id: "1000-0", time: 1000, size: 20, source: "save" }];
+				}
+				if (method === "snapshot") return ":RETURN 'snap';\n";
+				if (method === "historyStats") {
+					return { fileSnapshots: 1, fileRawBytes: 20, fileStoredBytes: 20, workspaceFiles: 2, workspaceSnapshots: 2, workspaceRawBytes: 40, workspaceStoredBytes: 40, dbBytes: 1024 };
+				}
+				if (method === "gitLog") return [];
+				if (method === "historyClear" || method === "historyDelete" || method === "historyLabel" || method === "historyCheckpoint") {
+					mutatingCalls.push({ method, args });
+					return method === "historyClear" ? 1 : method === "historyCheckpoint" ? { id: "2000-0", time: 2000, size: 10, source: "manual", pinned: true } : true;
+				}
+				return null;
+			},
+			async () => {
+				let ctrl!: import("../src/view/panels/History").HistoryController;
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					History({ onControllerForTest: (c) => (ctrl = c) });
+				});
+				try {
+					setState((s) => {
+						s.workspace = structuredClone(MULTI_WS);
+					});
+					setOpenDoc(fileA, ":RETURN 'a';\n");
+					await Bun.sleep(25);
+					flush();
+
+					// 1. clearWorkspaceHistory: switch workspace mid-choose -> MUST NOT call backend.historyClear on new workspace!
+					let resolveChoice!: (v: string | null) => void;
+					chooseHandler = () => new Promise<string | null>((r) => (resolveChoice = r));
+					const wsClearP = ctrl.clearWorkspaceHistory();
+					await Promise.resolve();
+					setState((s) => {
+						s.workspace = {
+							id: "/ws/other",
+							root: "/ws/other",
+							name: "Other",
+							folders: [{ path: "/ws/other", name: "Other", primary: true }],
+						};
+					});
+					flush();
+					resolveChoice("Clear workspace history");
+					await wsClearP;
+					expect(mutatingCalls.length).toBe(0);
+
+					// Restore MULTI_WS & fileA for subsequent races
+					setState((s) => {
+						s.workspace = structuredClone(MULTI_WS);
+					});
+					setOpenDoc(fileA, ":RETURN 'a';\n");
+					await Bun.sleep(25);
+					flush();
+
+					// 2. saveCheckpoint: lock folder RO mid-ask -> MUST NOT call backend.historyCheckpoint!
+					let resolveAsk!: (v: string | null) => void;
+					askHandler = () => new Promise<string | null>((r) => (resolveAsk = r));
+					const cpP = ctrl.saveCheckpoint();
+					await Promise.resolve();
+					setState((s) => {
+						s.workspace!.folders![0]!.readOnly = true;
+					});
+					flush();
+					resolveAsk("Should abort");
+					await cpP;
+					expect(mutatingCalls.length).toBe(0);
+
+					// Unlock Primary again
+					setState((s) => {
+						s.workspace!.folders![0]!.readOnly = false;
+					});
+					flush();
+
+					// 3. deleteSnapshot & editSnapshotLabel: switch workspace mid-prompt -> 0 RPCs
+					const snapA = ctrl.snapshots()[0]!;
+					chooseHandler = () => new Promise<string | null>((r) => (resolveChoice = r));
+					const delP = ctrl.deleteSnapshot(snapA);
+					await Promise.resolve();
+					setState((s) => {
+						s.workspace = { id: "/ws/switched", root: "/ws/switched", name: "Switched", folders: [{ path: "/ws/switched", name: "Switched", primary: true }] };
+					});
+					flush();
+					resolveChoice("Delete snapshot");
+					await delP;
+					expect(mutatingCalls.length).toBe(0);
+
+					setState((s) => {
+						s.workspace = structuredClone(MULTI_WS);
+					});
+					setOpenDoc(fileA, ":RETURN 'a';\n");
+					await Bun.sleep(25);
+					flush();
+
+					const snapA2 = ctrl.snapshots()[0]!;
+					askHandler = () => new Promise<string | null>((r) => (resolveAsk = r));
+					const lblP = ctrl.editSnapshotLabel(snapA2);
+					await Promise.resolve();
+					setState((s) => {
+						s.workspace = { id: "/ws/switched2", root: "/ws/switched2", name: "Switched2", folders: [{ path: "/ws/switched2", name: "Switched2", primary: true }] };
+					});
+					flush();
+					resolveAsk("Wrong WS");
+					await lblP;
+					expect(mutatingCalls.length).toBe(0);
+
+					// 4. clearFileHistory: switch active tab A -> B while clear prompt is open -> File B's baseRev & scrubKey MUST survive!
+					setState((s) => {
+						s.workspace = structuredClone(MULTI_WS);
+					});
+					setOpenDoc(fileA, ":RETURN 'a';\n");
+					await Bun.sleep(25);
+					flush();
+
+					chooseHandler = () => new Promise<string | null>((r) => (resolveChoice = r));
+					const fileClearP = ctrl.clearFileHistory(true);
+					await Promise.resolve();
+					setOpenDoc(fileB, ":RETURN 'b';\n");
+					await Bun.sleep(25);
+					flush();
+					const snapB = ctrl.snapshots()[0]!;
+					ctrl.setBaseRev(ctrl.snapToRev(snapB));
+					await ctrl.showSnapshot(snapB);
+					flush();
+					expect(ctrl.baseRev()?.forPath).toBe(fileB);
+					expect(ctrl.scrubKey()).toBe(`snap:${snapB.id}`);
+
+					resolveChoice("Clear unpinned");
+					await fileClearP;
+					flush();
+					// File B's active baseRev and scrubKey must NOT be clobbered by File A's completion!
+					expect(ctrl.baseRev()?.forPath).toBe(fileB);
+					expect(ctrl.scrubKey()).toBe(`snap:${snapB.id}`);
+
+					// 5. Unmount mid-prompt -> 0 backend calls!
+					const beforeUnmountCalls = mutatingCalls.length;
+					chooseHandler = () => new Promise<string | null>((r) => (resolveChoice = r));
+					const unmountClearP = ctrl.clearWorkspaceHistory();
+					await Promise.resolve();
+					dispose();
+					resolveChoice("Clear workspace history");
+					await unmountClearP;
+					expect(mutatingCalls.length).toBe(beforeUnmountCalls);
+				} finally {
+					dispose();
+				}
+			},
+		);
+	});
+
+	test("[C2-D4][REQ-11][REQ-18][KNOB-01][STATE-03][STATE-09] History subscribes to onWorkspaceFullReset (resetting filter/base/scrub/own review) and cleans up on unmount", async () => {
+		const file = "/ws/primary/Rule.ssl";
+		await withMockBackendWs(
+			(method) => {
+				if (method === "history") return [{ id: "1000-0", time: 1000, size: 20, source: "restore" }];
+				if (method === "snapshot") return ":RETURN 'old';\n";
+				if (method === "historyStats") return null;
+				if (method === "gitLog") return [];
+				if (method === "settings") return { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, problems: [] };
+				if (method === "themes") return [];
+				if (method === "unsavedKept" || method === "agentThreadsList" || method === "gitRepos") return [];
+				return null;
+			},
+			async (pushEvent) => {
+				let ctrl!: import("../src/view/panels/History").HistoryController;
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					History({ onControllerForTest: (c) => (ctrl = c) });
+				});
+				try {
+					setState((s) => {
+						s.workspace = structuredClone(MULTI_WS);
+					});
+					setOpenDoc(file, ":RETURN 'cur';\n");
+					await Bun.sleep(25);
+					flush();
+
+					ctrl.setFilter("restore");
+					ctrl.setBaseRev(ctrl.snapToRev(ctrl.snapshots()[0]!));
+					await ctrl.showSnapshot(ctrl.snapshots()[0]!);
+					flush();
+					expect(ctrl.filter()).toBe("restore");
+					expect(ctrl.baseRev()).not.toBeNull();
+					expect(ctrl.scrubKey()).toBe("snap:1000-0");
+					expect(currentReviewSync()).not.toBeNull();
+
+					// Full workspace reset via workspaceChanged(reason: "reset") -> resets filter("all"), baseRev, scrubKey, own review!
+					pushEvent("workspaceChanged", {
+						workspace: {
+							id: "/ws/fresh",
+							root: "/ws/fresh",
+							name: "Fresh",
+							folders: [{ path: "/ws/fresh", name: "Fresh", primary: true }],
+						},
+						reason: "reset",
+					});
+					await Bun.sleep(30);
+					flush();
+					expect(ctrl.filter()).toBe("all");
+					expect(ctrl.baseRev()).toBeNull();
+					expect(ctrl.scrubKey()).toBeNull();
+					expect(currentReviewSync()).toBeNull();
+
+					// Unmount cleanly removes onWorkspaceFullReset listener (no crash or leak on subsequent reset)
+					dispose();
+					pushEvent("workspaceChanged", { workspace: null, reason: "reset" });
+					await Bun.sleep(15);
+					flush();
+					expect(snapshot(state).settings.layout).toBeDefined();
+				} finally {
+					dispose();
+				}
+			},
+		);
+	});
+
+	test("[C2-D5][REQ-12][REQ-14][CTR-10] Window Escape closes replaceable read-only Restore reviews while never closing Agent/Tidy reviews", () => {
+		const base = {
+			isCompare: false,
+			key: "Escape",
+			defaultPrevented: false,
+			isComposing: false,
+			modalOpen: false,
+			inInteractiveTarget: false,
+		};
+		// Non-replaceable Agent/Tidy review -> Escape from sidebar MUST NOT close it
+		expect(shouldCloseComparisonOnEscape(base)).toBe(false);
+		expect(shouldCloseComparisonOnEscape({ ...base, isReplaceableReadOnly: false })).toBe(false);
+		// History replaceable read-only Restore review -> Escape from timeline row closes cleanly!
+		expect(shouldCloseComparisonOnEscape({ ...base, isReplaceableReadOnly: true })).toBe(true);
+		// Still respects ADR 0034 interactive/modal/composing guards
+		expect(shouldCloseComparisonOnEscape({ ...base, isReplaceableReadOnly: true, inInteractiveTarget: true })).toBe(false);
+		expect(shouldCloseComparisonOnEscape({ ...base, isReplaceableReadOnly: true, modalOpen: true })).toBe(false);
+		expect(shouldCloseComparisonOnEscape({ ...base, isReplaceableReadOnly: true, isComposing: true })).toBe(false);
+
+		const revSrc = readSrc("src/view/editor/Review.tsx");
+		expect(revSrc).toContain("isReplaceableReadOnly");
+	});
+
+	test("[C2-D7][REQ-16][REQ-17][STATE-09] History canClearWorkspaceHistory and Settings areAllWorkspaceFoldersReadOnly agree across all mixed RO/writable topologies", () => {
+		const allWritable: Workspace = {
+			id: "/ws/a",
+			root: "/ws/a",
+			name: "A",
+			folders: [
+				{ path: "/ws/a", name: "A", primary: true },
+				{ path: "/ws/b", name: "B" },
+			],
+		};
+		const primaryRoSecondaryRw: Workspace = {
+			id: "/ws/a",
+			root: "/ws/a",
+			name: "A",
+			folders: [
+				{ path: "/ws/a", name: "A", primary: true, readOnly: true },
+				{ path: "/ws/b", name: "B" },
+			],
+		};
+		const primaryRwNestedRo: Workspace = {
+			id: "/ws/a",
+			root: "/ws/a",
+			name: "A",
+			folders: [
+				{ path: "/ws/a", name: "A", primary: true },
+				{ path: "/ws/a/locked", name: "Locked", readOnly: true },
+			],
+		};
+		const parentRoNestedChild: Workspace = {
+			id: "/ws/a",
+			root: "/ws/a",
+			name: "A",
+			folders: [
+				{ path: "/ws/a", name: "A", primary: true, readOnly: true },
+				{ path: "/ws/a/sub", name: "Sub" },
+			],
+		};
+
+		let ctrl!: import("../src/view/panels/History").HistoryController;
+		const dispose = createRoot((d) => {
+			History({ onControllerForTest: (c) => (ctrl = c) });
+			return d;
+		});
+		try {
+			for (const [label, ws, expectedCanClear] of [
+				["allWritable", allWritable, true],
+				["primaryRoSecondaryRw", primaryRoSecondaryRw, true],
+				["primaryRwNestedRo", primaryRwNestedRo, true],
+				["parentRoNestedChild", parentRoNestedChild, false],
+			] as const) {
+				setState((s) => {
+					s.workspace = structuredClone(ws);
+				});
+				flush();
+				expect(ctrl.canClearWorkspaceHistory(), `${label} History`).toBe(expectedCanClear);
+				expect(!areAllWorkspaceFoldersReadOnly(ws), `${label} Settings`).toBe(expectedCanClear);
+			}
+		} finally {
+			dispose();
+		}
+	});
+
+	test("[C2-D8][REQ-13][KNOB-07] History.tsx uses defensive Show accessor for baseRev (no baseRev()! in JSX) and matches .scrubbing/.aria-selected row action styling", () => {
+		const histSrc = readSrc("src/view/panels/History.tsx");
+		expect(histSrc).not.toContain("baseRev()!.label");
+		const cssSrc = readSrc("src/view/style.css");
+		expect(cssSrc).toContain(".history-row.scrubbing .history-row-acts");
+	});
+
+	test("[C2-D9][REQ-16][REQ-18] All closed-file historyKeep + backend.write utility writers broadcast historyChanged so Timeline & Settings stats stay live", () => {
+		const checkWriteSites = (rel: string, expectedMinFires: number) => {
+			const src = readSrc(rel);
+			const lines = src.split("\n");
+			let matched = 0;
+			for (let i = 0; i < lines.length; i++) {
+				if (!lines[i]!.includes("backend.historyKeep(")) continue;
+				const window = lines.slice(i, i + 10).join("\n");
+				if (!window.includes("backend.write(")) continue;
+				expect(window, `${rel}:${i + 1} closed-file historyKeep + write must fire historyChanged`).toContain("historyChanged.fire(");
+				matched++;
+			}
+			expect(matched, `${rel} closed-file historyKeep+write count`).toBeGreaterThanOrEqual(expectedMinFires);
+		};
+
+		checkWriteSites("src/view/agent/Agent.tsx", 3);
+		checkWriteSites("src/view/panels/Docs.tsx", 1);
+		checkWriteSites("src/view/panels/Health.tsx", 1);
+		checkWriteSites("src/view/panels/MarkdownInspector.tsx", 1);
+		checkWriteSites("src/view/plan/PlanView.tsx", 1);
+		checkWriteSites("src/view/plan/run.ts", 1);
+		checkWriteSites("src/view/commands.ts", 2);
+		checkWriteSites("src/view/projectDocs.ts", 1);
+	});
+
+	test("[C2-P2-D3][REQ-12][REQ-13][REQ-14][STATE-03][STATE-10] Unmounting History while snapshot/commit/scrub/compare RPCs are in-flight never opens a surprise ReviewView", async () => {
+		const file = "/ws/primary/Rule.ssl";
+		let pendingResolvers: Array<(v: any) => void> = [];
+		const deferReply = <T,>(val: T) =>
+			new Promise<T>((resolve) => {
+				pendingResolvers.push(() => resolve(val));
+			});
+		let holdReads = false;
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "history") {
+					return [
+						{ id: "2000-0", time: 2000, size: 20, source: "save" },
+						{ id: "1000-0", time: 1000, size: 18, source: "save" },
+					];
+				}
+				if (method === "gitLog") {
+					return [{ sha: "aaaa1111", shortSha: "aaaa111", time: 1500, author: "Dev", subject: "init", path: "Rule.ssl" }];
+				}
+				if (method === "historyStats") return null;
+				if (method === "snapshot") return holdReads ? deferReply(":RETURN 'old';\n") : ":RETURN 'old';\n";
+				if (method === "gitShow") return holdReads ? deferReply(":RETURN 'git';\n") : ":RETURN 'git';\n";
+				if (method === "gitCommitFile") return holdReads ? deferReply({ before: ":RETURN 'b';\n", after: ":RETURN 'a';\n" }) : { before: ":RETURN 'b';\n", after: ":RETURN 'a';\n" };
+				return null;
+			},
+			async () => {
+				const runUnmountedCase = async (label: string, trigger: (ctrl: import("../src/view/panels/History").HistoryController) => Promise<void> | void) => {
+					closeReview();
+					pendingResolvers = [];
+					holdReads = false;
+					let ctrl!: import("../src/view/panels/History").HistoryController;
+					let dispose!: () => void;
+					createRoot((d) => {
+						dispose = d;
+						History({ onControllerForTest: (c) => (ctrl = c) });
+					});
+					try {
+						setState((s) => {
+							s.workspace = structuredClone(MULTI_WS);
+						});
+						setOpenDoc(file, ":RETURN 'cur';\n");
+						await Bun.sleep(25);
+						flush();
+
+						holdReads = true;
+						const p = trigger(ctrl);
+						await Bun.sleep(15);
+						dispose();
+						for (const r of pendingResolvers) r(undefined);
+						await p;
+						await Bun.sleep(15);
+						flush();
+						expect(currentReviewSync(), `${label} must NOT open ReviewView after unmount`).toBeNull();
+					} finally {
+						dispose();
+						closeReview();
+					}
+				};
+
+				await runUnmountedCase("showSnapshot", (ctrl) => ctrl.showSnapshot(ctrl.snapshots()[0]!));
+				await runUnmountedCase("scheduleScrub", (ctrl) => {
+					ctrl.scheduleScrub(0, true);
+				});
+				await runUnmountedCase("showCommitDiff", (ctrl) =>
+					ctrl.showCommitDiff({ sha: "aaaa1111", shortSha: "aaaa111", time: 1500, author: "Dev", subject: "init", path: "Rule.ssl", forPath: file }),
+				);
+				await runUnmountedCase("compareTwoRevs", (ctrl) =>
+					ctrl.compareTwoRevs(ctrl.snapToRev(ctrl.snapshots()[0]!), ctrl.snapToRev(ctrl.snapshots()[1]!)),
+				);
+			},
+		);
 	});
 });

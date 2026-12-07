@@ -102,7 +102,16 @@ export function useBottomByMode(workspaceRoot: () => string | undefined) {
 	);
 }
 
-const FOCUSABLE_VISIBLE_SEL = 'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE_VISIBLE_PARTS = [
+	"input:not([disabled])",
+	"textarea:not([disabled])",
+	"select:not([disabled])",
+	"button:not([disabled])",
+	"a[href]",
+	'[tabindex]:not([tabindex="-1"])',
+] as const;
+
+const scopedFocusables = (scope: string) => FOCUSABLE_VISIBLE_PARTS.map((part) => `${scope} ${part}`).join(", ");
 
 function pickVisibleFocusable(root: ParentNode, selector: string): HTMLElement | null {
 	for (const el of root.querySelectorAll<HTMLElement>(selector)) {
@@ -112,6 +121,21 @@ function pickVisibleFocusable(root: ParentNode, selector: string): HTMLElement |
 		return el;
 	}
 	return null;
+}
+
+/**
+ * True when an editor group is freshly mounting (e.g. after ReviewView closes) while keyboard focus
+ * is already anchored on a connected external surface (such as `.tree-row.git-row` in Source Control)
+ * so remounting the underlying editor never steals focus away from the sidebar (Q5, D3-B).
+ */
+export function shouldPreserveExternalFocusOnMount(
+	section: { contains?: (node: any) => boolean } | null | undefined,
+	active: { isConnected?: boolean } | null | undefined,
+	body: unknown,
+): boolean {
+	if (!active || active === body || active.isConnected === false) return false;
+	if (section?.contains?.(active)) return false;
+	return true;
 }
 
 /**
@@ -131,17 +155,17 @@ export function focusCenterSurface(
 	if (!hasWorkspace || centerView === "welcome") {
 		selectors.push(".welcome button.primary:not([disabled])", ".welcome button:not([disabled])", ".welcome a[href]", '.welcome [tabindex]:not([tabindex="-1"])');
 	} else if (centerView === "settings") {
-		selectors.push(".settings-search:not([disabled])", `.virtual-group .editor-sheet ${FOCUSABLE_VISIBLE_SEL}`);
+		selectors.push(".settings-search:not([disabled])", scopedFocusables(".virtual-group .editor-sheet"));
 	} else if (centerView === "customizations") {
-		selectors.push(".cust-search:not([disabled])", `.virtual-group .editor-sheet ${FOCUSABLE_VISIBLE_SEL}`);
+		selectors.push(".cust-search:not([disabled])", scopedFocusables(".virtual-group .editor-sheet"));
 	} else if (centerView === "graph") {
 		selectors.push(`.graph-persist-host input:not([disabled])`, `.graph-persist-host button:not([disabled])`, `.graph-persist-host [tabindex]:not([tabindex="-1"])`);
 	} else if (hasReview) {
-		selectors.push(`.review-view ${FOCUSABLE_VISIBLE_SEL}`, `.editors ${FOCUSABLE_VISIBLE_SEL}`);
+		selectors.push(scopedFocusables(".diff"), scopedFocusables(".editors"));
 	} else {
-		selectors.push(".start button:not([disabled])", ".start a[href]", '.start [tabindex]:not([tabindex="-1"])');
+		selectors.push(".start button:not([disabled])", ".start a[href]", '.start [tabindex]:not([tabindex="-1"])', ".start[tabindex]");
 	}
-	selectors.push('.editors [role="tab"][tabindex="0"]', `.editors ${FOCUSABLE_VISIBLE_SEL}`);
+	selectors.push('.editors [role="tab"][tabindex="0"]', scopedFocusables(".editors"));
 	for (const sel of selectors) {
 		const target = pickVisibleFocusable(center, sel);
 		if (target) {

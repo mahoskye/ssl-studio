@@ -4490,6 +4490,7 @@ async function saveExportFile(
 				if (!exists) await backend.create(dest, "file");
 				else await backend.historyKeep(dest).catch(() => {});
 				await backend.write(dest, payload);
+				historyChanged.fire(openKey);
 				if (documents.get(openKey)) await revert(openKey);
 			});
 			if (!state.workspace || state.workspace.root !== startRoot) return false;

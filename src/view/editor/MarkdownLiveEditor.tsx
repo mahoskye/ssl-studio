@@ -7,7 +7,7 @@ import { closeSearchPanel, openSearchPanel, searchPanelOpen } from "@codemirror/
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { Annotation, Compartment, EditorSelection, EditorState, RangeSetBuilder, StateEffect, StateField, Transaction, type Extension } from "@codemirror/state";
 import { Decoration, type DecorationSet, drawSelection, dropCursor, EditorView, highlightSpecialChars } from "@codemirror/view";
-import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { fenced } from "../../shared/catalog";
 import { placeAnchoredMenu, submenuOrInline, type RectBox } from "../../shared/contextMenu";
@@ -58,6 +58,7 @@ import {
 	state,
 	takeReveal,
 } from "../state";
+import { shouldPreserveExternalFocusOnMount } from "../shellEffects";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate } from "../templater";
 import { themeVersion } from "../themes/themes";
 import { liveCodeHighlightPlugin } from "./cmCodeHighlight";
@@ -1562,8 +1563,9 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 					onCopyCodeForDesigner: async (code) => {
 						const { session } = await import("../lsp/session");
 						let out = code;
-						if (state.lsp.state === "running") {
-							out = await session.formatText(code, { tabSize: 4, insertSpaces: true }).catch(() => code);
+						if (snapshot(state).lsp.state === "running") {
+							const folderRoot = folderForPath(props.path, snapshot(state).workspace)?.path;
+							out = await session.formatText(code, { tabSize: 4, insertSpaces: true }, "text.ssl", folderRoot).catch(() => code);
 						}
 						const { copyText } = await import("../commands");
 						await copyText(out, "Copied SSL code block, formatted, for Designer.");
@@ -1803,8 +1805,12 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 
 		syncCursorState(cmView, false);
 		applyReveal();
-		if (!isRead() && state.activeGroup === props.group && !openedForALook(props.path)) {
-			queueMicrotask(() => cmView?.focus());
+		const keepExternalFocus = shouldPreserveExternalFocusOnMount(hostEl?.closest(".group") ?? hostEl, document.activeElement, document.body);
+		if (!isRead() && state.activeGroup === props.group && !openedForALook(props.path) && !keepExternalFocus) {
+			queueMicrotask(() => {
+				if (shouldPreserveExternalFocusOnMount(hostEl?.closest(".group") ?? hostEl, document.activeElement, document.body)) return;
+				cmView?.focus();
+			});
 		}
 
 		return () => {

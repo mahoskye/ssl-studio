@@ -9,10 +9,10 @@ import { MarkdownLiveEditor } from "./MarkdownLiveEditor";
 import { Icon } from "../Icon";
 import { RegionBoundary } from "../RegionBoundary";
 import { tabShown } from "../recentTabs";
-import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "./monaco";
-import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, notify, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, revealSignal, revert, save, saveAll, setFolderReadOnly, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook } from "../state";
+import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, notify, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook } from "../state";
 import { choose } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { requestHealthScope } from "../panels/healthModel";
@@ -45,6 +45,7 @@ import { installCommentCommands } from "./sslComments";
 import { installFormatterIndent } from "./sslIndent";
 import { observeMarkerHoverSeverity } from "./hoverSeverity";
 import { Start } from "../Start";
+import { shouldPreserveExternalFocusOnMount } from "../shellEffects";
 import { FileMark } from "../FileMark";
 import { size as scriptSize } from "../StatusBar";
 import { getPath, SERVER_DEFAULTS } from "../../shared/styleProfile";
@@ -113,43 +114,74 @@ const [dropAt, setDropAt] = createSignal<{ group: number; before: string | null 
 
 const base = (path: string) => displayName(path);
 
+/**
+ * Opens the SQL formatting dialect menu for an already-captured `targetPath` so
+ * switching tabs while the menu is open cannot apply the dialect to another file (D6).
+ */
+export async function pickSqlDialectFor(
+	targetPath: string | null | undefined,
+	activeId: string,
+	anchor: Point,
+	pick: typeof chooseFromMenu = chooseFromMenu,
+): Promise<boolean> {
+	if (!targetPath) return false;
+	const items: RowMenuEntry[] = SQL_DIALECTS.map((d) => ({ label: d.label, value: d.label, checked: d.id === activeId }));
+	const picked = await pick("SQL formatting dialect", items, anchor);
+	if (!picked) return false;
+	const found = SQL_DIALECTS.find((d) => d.label === picked);
+	if (!found || found.id === activeId) return false;
+	if (await applySqlDialectForPath(found.id, targetPath)) {
+		notify(`SQL formatting dialect set to ${found.label}.`);
+		return true;
+	}
+	return false;
+}
+
 export function EditorGroup(props: { index: number }) {
 	let host!: HTMLDivElement;
 	let editor: monaco.editor.IStandaloneCodeEditor;
 	const owner = getOwner();
 	const [mountedEditor, setMountedEditor] = createSignal<monaco.editor.IStandaloneCodeEditor | undefined>(undefined);
-	const group = () => state.groups[props.index]!;
+	const group = () => state.groups[props.index];
+	const active = () => group()?.active ?? null;
+	const groupTabs = () => group()?.tabs ?? [];
+	const groupPinned = () => group()?.pinned ?? [];
+	const groupMode = () => group()?.mode ?? "text";
+	const groupPreview = () => group()?.preview ?? null;
+	const activeSettings = () => liveSettingsForPath(active(), state.workspace);
 	let shown: string | null = null;
 	const [lineCount, setLineCount] = createSignal(0);
 	// A picture, or other bytes: shown for what it is, never as text, and never as what its name would make it.
-	const showFile = () => Boolean(state.kindVersion >= 0 && group().active && documents.get(group().active!)?.binary);
-	const isPlan = () => isPlanPath(group().active) && !showFile();
-	const planViewMode = () => (group().active && isPlan() ? planMode(group().active!, props.index) : "chart");
+	const showFile = () => {
+		const p = active();
+		return Boolean(state.kindVersion >= 0 && p && documents.get(p)?.binary);
+	};
+	const isPlan = () => isPlanPath(active()) && !showFile();
+	const planViewMode = () => {
+		const p = active();
+		return p && isPlan() ? planMode(p, props.index) : "chart";
+	};
 	const showChart = () => isPlan() && planViewMode() !== "source";
-	const activeLang = () => (state.kindVersion >= 0 && group().active ? documents.get(group().active!)?.model.getLanguageId() : undefined);
+	const activeLang = () => {
+		const p = active();
+		return state.kindVersion >= 0 && p ? documents.get(p)?.model.getLanguageId() : undefined;
+	};
 	const isSsl = () => activeLang() === "ssl" && !showFile();
 	const isSql = () => (activeLang() === "sql" || activeLang() === "pgsql" || activeLang() === "mysql") && !showFile();
-	const activeReadOnly = () => isPathReadOnly(group().active);
+	const activeReadOnly = () => isPathReadOnly(active());
 	const canFormat = () => {
-		const path = group().active;
+		const path = active();
 		const lang = activeLang();
 		if (!path || !lang || showFile() || isPlan() || activeReadOnly()) return false;
 		return lang === "ssl" || canFormatNonSsl(lang, path);
 	};
 	const formatDisabled = () => activeLang() === "ssl" && state.lsp.state !== "running";
-	const fixedDialect = () => fixedSqlDialectFor(group().active ?? undefined, activeLang());
-	const sqlDialect = () => sqlDialectInfo(fixedDialect() ?? liveSettingsForPath(group().active).sqlDialect);
-	const pickSqlDialect = async (e: MouseEvent) => {
+	const fixedDialect = () => fixedSqlDialectFor(active() ?? undefined, activeLang());
+	const sqlDialect = () => sqlDialectInfo(fixedDialect() ?? activeSettings().sqlDialect);
+	const pickSqlDialect = (e: MouseEvent) => {
+		const targetPath = active();
 		const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
-		const activeId = sqlDialect().id;
-		const items: RowMenuEntry[] = SQL_DIALECTS.map((d) => ({ label: d.label, value: d.label, checked: d.id === activeId }));
-		const picked = await chooseFromMenu("SQL formatting dialect", items, { x: box.left, y: box.bottom + 4 });
-		if (!picked) return;
-		const found = SQL_DIALECTS.find((d) => d.label === picked);
-		if (!found || found.id === activeId) return;
-		if (await applySqlDialectForPath(found.id, group().active)) {
-			notify(`SQL formatting dialect set to ${found.label}.`);
-		}
+		return pickSqlDialectFor(targetPath, sqlDialect().id, { x: box.left, y: box.bottom + 4 });
 	};
 	const runFormat = () => {
 		setState((s) => {
@@ -159,15 +191,21 @@ export function EditorGroup(props: { index: number }) {
 	};
 	// Blocks are a view of SSL only. The group remembers the choice, so the next
 	// script opens as blocks again, but a Markdown or SQL file never does.
-	const showBlocks = () => group().mode === "blocks" && isSsl() && !isPlan() && !showFile();
-	const isDoc = () => isMarkdown(group().active) && !showFile();
-	const mdViewMode = () => (group().active && isDoc() ? markdownMode(group().active!, props.index) : "read");
+	const showBlocks = () => groupMode() === "blocks" && isSsl() && !isPlan() && !showFile();
+	const isDoc = () => isMarkdown(active()) && !showFile();
+	const mdViewMode = () => {
+		const p = active();
+		return p && isDoc() ? markdownMode(p, props.index) : "read";
+	};
 	const showRendered = () => isDoc() && mdViewMode() === "read";
 	/** Obsidian-grade CodeMirror 6 Live Preview when the Markdown file is in Live mode. */
 	const showLive = () => isDoc() && mdViewMode() === "live";
 	// A table of values opens as a table, with the same switch to its text as a document has.
-	const isTabular = () => isTable(group().active) && !showFile();
-	const showTable = () => isTabular() && !tableTextMode(group().active!, props.index);
+	const isTabular = () => isTable(active()) && !showFile();
+	const showTable = () => {
+		const p = active();
+		return Boolean(p && isTabular() && !tableTextMode(p, props.index));
+	};
 	const isMonacoVisible = () => !showBlocks() && !showChart() && !showRendered() && !showLive() && !showTable() && !showFile();
 
 	// Horizontal tab-strip overflow detection + wheel scrolling (C9).
@@ -185,7 +223,7 @@ export function EditorGroup(props: { index: number }) {
 		tabsHost.scrollBy({ left: delta, behavior: "smooth" });
 		setTimeout(updateTabOverflow, 180);
 	};
-	const hasTabs = createMemo(() => group().tabs.length > 0);
+	const hasTabs = createMemo(() => groupTabs().length > 0);
 	createEffect(
 		() => hasTabs(),
 		(shownTabs) => {
@@ -199,8 +237,8 @@ export function EditorGroup(props: { index: number }) {
 			const ro =
 				typeof ResizeObserver !== "undefined"
 					? new ResizeObserver(() => {
-							const active = group().active;
-							if (active) tabs.get(active)?.scrollIntoView({ inline: "nearest", block: "nearest" });
+							const curActive = snapshot(state).groups[props.index]?.active;
+							if (curActive) tabs.get(curActive)?.scrollIntoView({ inline: "nearest", block: "nearest" });
 							updateTabOverflow();
 						})
 					: null;
@@ -213,27 +251,28 @@ export function EditorGroup(props: { index: number }) {
 		},
 	);
 	createEffect(
-		() => ({ active: group().active, len: group().tabs.length }),
-		({ active }) => {
+		() => ({ active: active(), len: groupTabs().length }),
+		({ active: activeFile }) => {
 			// Re-check overflow & keep the active tab scrolled into view whenever tabs or selection change.
 			queueMicrotask(() => {
-				if (active) tabs.get(active)?.scrollIntoView({ inline: "nearest", block: "nearest" });
+				if (activeFile) tabs.get(activeFile)?.scrollIntoView({ inline: "nearest", block: "nearest" });
 				updateTabOverflow();
 			});
 		},
 	);
 
 	/** The ruler at the style's line length, and the fainter ones the chosen number of columns to each side of it. */
-	const rulers = () =>
-		rulerColumns(state.settings.rulers !== false, Number(getPath(state.settings.ssl, "format.maxLineLength") ?? SERVER_DEFAULTS.format.maxLineLength), state.settings.rulerMargin ?? RULER_MARGIN).map((ruler) => ({
+	const rulersFor = (s: ReturnType<typeof activeSettings>) =>
+		rulerColumns(s.rulers !== false, Number(getPath(s.ssl, "format.maxLineLength") ?? SERVER_DEFAULTS.format.maxLineLength), s.rulerMargin ?? RULER_MARGIN).map((ruler) => ({
 			column: ruler.column,
 			// Barely there: a ruler is for the eye to find when it looks, not to see all the time.
 			color: ruler.main ? "color-mix(in srgb, var(--fg) 13%, transparent)" : "color-mix(in srgb, var(--fg) 6%, transparent)",
 		}));
+	const rulers = () => rulersFor(activeSettings());
 
 	// A narrow editor has no room to give: the map would lie over the code it is a map of.
 	const [roomy, setRoomy] = createSignal(true);
-	const minimap = () => state.settings.minimap && roomy();
+	const minimap = () => activeSettings().minimap && roomy();
 	// Scroll-collapsing Folio header state with hysteresis (ADR 0027): >22px compacts, <6px expands.
 	const [scrolled, setScrolled] = createSignal(false);
 	const [shortWindow, setShortWindow] = createSignal(window.innerHeight <= 760);
@@ -242,7 +281,7 @@ export function EditorGroup(props: { index: number }) {
 	onCleanup(() => window.removeEventListener("resize", onWinResize));
 	const folioCompact = () => scrolled() || shortWindow() || state.groups.length > 1 || showBlocks();
 	const folioFolder = () => {
-		const path = group().active;
+		const path = active();
 		if (!path || isUntitled(path)) return "";
 		if (isMultiRootWorkspace()) {
 			const owner = folderForPath(path);
@@ -254,7 +293,7 @@ export function EditorGroup(props: { index: number }) {
 		const rel = relativeTo(state.workspace?.root, dirName(path));
 		return rel === "." ? "" : rel;
 	};
-	const folioCrumbs = () => (group().active && group().active === activePath() && symbols().length ? symbolPath(symbols(), state.cursor.line) : []);
+	const folioCrumbs = () => (active() && active() === activePath() && symbols().length ? symbolPath(symbols(), state.cursor.line) : []);
 	/** Last known visible top line while Monaco was shown (used for Source -> Live/Read scroll handoff). */
 	let lastSourceTopLine = 1;
 	let lastSavedSourceAnchorAt = 0;
@@ -323,7 +362,7 @@ export function EditorGroup(props: { index: number }) {
 			index: props.index,
 			isActive: state.activeGroup === props.index,
 			path: activePath(),
-			groupActive: group().active,
+			groupActive: active(),
 			liveShown: showLive(),
 			monacoShown: isMonacoVisible(),
 		}),
@@ -346,24 +385,26 @@ export function EditorGroup(props: { index: number }) {
 	);
 
 	onSettled(() => {
+		const cur = snapshot(state);
+		const initSettings = resolveLiveSettingsForPath(cur.groups[props.index]?.active, cur.workspace);
 		editor = monaco.editor.create(host, {
 			model: null,
 			theme: "studio",
 			automaticLayout: true,
-			fontSize: state.settings.fontSize,
+			fontSize: initSettings.fontSize,
 			glyphMargin: true,
-			minimap: { enabled: minimap() },
-			wordWrap: state.settings.wordWrap ? "on" : "off",
+			minimap: { enabled: initSettings.minimap && untrack(roomy) },
+			wordWrap: initSettings.wordWrap ? "on" : "off",
 			renderWhitespace: "selection",
 			"semanticHighlighting.enabled": true,
-			inlayHints: { enabled: state.settings.inlayHints === false ? "off" : "on" },
-			autoIndent: state.settings.indentOnType ? "full" : "keep",
+			inlayHints: { enabled: initSettings.inlayHints === false ? "off" : "on" },
+			autoIndent: initSettings.indentOnType ? "full" : "keep",
 			// Ctrl+click adds a cursor, as in Sublime Text (ADR 0034); the editor's own default is Alt+click.
-			multiCursorModifier: state.settings.ctrlClickAddsCursor === false ? "alt" : "ctrlCmd",
+			multiCursorModifier: initSettings.ctrlClickAddsCursor === false ? "alt" : "ctrlCmd",
 			fixedOverflowWidgets: true,
 			// The last lines can be brought up to the top of the view, to be read there and not at the window's foot.
 			scrollBeyondLastLine: true,
-			rulers: rulers(),
+			rulers: rulersFor(initSettings),
 			// A document drawn as it is written has headings larger than its text and code in another face: the editor
 			// is told that a line may be taller than its neighbours, and a stretch of it in another size or face.
 			allowVariableLineHeights: true,
@@ -373,21 +414,22 @@ export function EditorGroup(props: { index: number }) {
 			selectionClipboard: false,
 		});
 		// The app's own commands for the code at hand, sectioned cleanly on the editor's right-click menu.
-		for (const [groupId, order, id, label] of [
-			["9_app_1_nav", 1, "open-schema-at-cursor", "Open Schema Doc for Table at Cursor"],
-			["9_app_1_nav", 2, "find-in-docs", "Find References in Docs"],
-			["9_app_2_docs", 1, "copy-code-citation", "Copy Markdown Code Citation"],
-			["9_app_2_docs", 2, "copy-code-citation-excerpt", "Copy Markdown Code Citation + Excerpt"],
-			["9_app_2_docs", 3, "add-selection-to-registry", "Add Selection to Registry…"],
-			["9_app_2_docs", 4, "new-decision", "New Decision About This Code…"],
-			["9_app_2_docs", 5, "new-question", "New Question About This Code…"],
-			["9_app_3_tools", 1, "agent-ask", "Ask the Agent About This…"],
-			["9_app_3_tools", 2, "wrap-region", "Wrap in Region…"],
-			["9_app_3_tools", 3, "copy-designer", "Copy for Designer"],
+		for (const [groupId, order, id, label, precondition] of [
+			["9_app_1_nav", 1, "open-schema-at-cursor", "Open Schema Doc for Table at Cursor", undefined],
+			["9_app_1_nav", 2, "find-in-docs", "Find References in Docs", undefined],
+			["9_app_2_docs", 1, "copy-code-citation", "Copy Markdown Code Citation", undefined],
+			["9_app_2_docs", 2, "copy-code-citation-excerpt", "Copy Markdown Code Citation + Excerpt", undefined],
+			["9_app_2_docs", 3, "add-selection-to-registry", "Add Selection to Registry…", undefined],
+			["9_app_2_docs", 4, "new-decision", "New Decision About This Code…", undefined],
+			["9_app_2_docs", 5, "new-question", "New Question About This Code…", undefined],
+			["9_app_3_tools", 1, "agent-ask", "Ask the Agent About This…", undefined],
+			["9_app_3_tools", 2, "wrap-region", "Wrap in Region…", "!editorReadonly"],
+			["9_app_3_tools", 3, "copy-designer", "Copy for Designer", undefined],
 		] as const) {
 			editor.addAction({
 				id: `app.${id}`,
 				label,
+				...(precondition ? { precondition } : {}),
 				contextMenuGroupId: groupId,
 				contextMenuOrder: order,
 				run: () => void import("../commands").then((all) => all.runCommand(id)),
@@ -400,7 +442,7 @@ export function EditorGroup(props: { index: number }) {
 			contextMenuGroupId: "9_app_1_nav",
 			contextMenuOrder: 3,
 			run: (ed) => {
-				const p = group().active;
+				const p = snapshot(state).groups[props.index]?.active;
 				if (!p) return;
 				const line = ed.getPosition()?.lineNumber ?? 1;
 				void (async () => {
@@ -421,8 +463,8 @@ export function EditorGroup(props: { index: number }) {
 		runWithOwner(owner, () => {
 			createRoot((dispose) => {
 				disposeGitMarks = dispose;
-				useGitMarks(editor, () => group().active);
-				useDebugMarks(editor, () => group().active);
+				useGitMarks(editor, () => active());
+				useDebugMarks(editor, () => active());
 			});
 		});
 		// The editor keeps Ctrl+F12 for "Go to definition" to where it is told it is in a web view, where F12 alone
@@ -489,12 +531,22 @@ export function EditorGroup(props: { index: number }) {
 				noteCursor({ path: shown, line: e.position.lineNumber, column: e.position.column });
 		});
 		const stop = revealSignal.listen((path) => {
-			if (state.activeGroup === props.index && path === group().active && shown === path && isMonacoVisible()) reveal(path);
+			if (snapshot(state).activeGroup === props.index && path === snapshot(state).groups[props.index]?.active && shown === path && untrack(isMonacoVisible)) reveal(path);
 		});
 		// "Focus editor": the text editor, or whichever view of the file is showing in its place.
 		const stopFocus = focusRequest.listen((target) => {
 			if (target !== "editor" || state.activeGroup !== props.index) return;
-			if (showLive()) return void liveEditorAt(props.index)?.focus();
+			if (showLive()) {
+				const live = liveEditorAt(props.index);
+				if (live) return void live.focus();
+				queueMicrotask(() => {
+					if (disposed || state.activeGroup !== props.index || !showLive()) return;
+					const deferred = liveEditorAt(props.index);
+					if (deferred) deferred.focus();
+					else section?.querySelector<HTMLElement>(".cm-content")?.focus();
+				});
+				return;
+			}
 			if (isMonacoVisible()) return editor.focus();
 			section.querySelector<HTMLElement>(".blocks-scroll, .plan [tabindex], .cm-md-host, .md-view, .table-view td.cell-selected, .table-view, .file-view")?.focus();
 		});
@@ -553,21 +605,24 @@ export function EditorGroup(props: { index: number }) {
 	 * plus Markdown in raw Source mode; Markdown Live Preview renders in CodeMirror 6).
 	 */
 	createEffect(
-		() => ({
-			ed: mountedEditor(),
-			index: props.index,
-			path: group().active,
-			monacoShown: isMonacoVisible(),
-			fontSize: state.settings.fontSize,
-			codeFontSetting: state.settings.codeFont,
-			minimapEnabled: minimap(),
-			wordWrap: state.settings.wordWrap,
-			inlayHints: state.settings.inlayHints,
-			indentOnType: Boolean(state.settings.indentOnType),
-			ctrlClickAddsCursor: state.settings.ctrlClickAddsCursor,
-			rulerList: rulers(),
-			readOnly: activeReadOnly(),
-		}),
+		() => {
+			const s = activeSettings();
+			return {
+				ed: mountedEditor(),
+				index: props.index,
+				path: active(),
+				monacoShown: isMonacoVisible(),
+				fontSize: s.fontSize,
+				codeFontSetting: s.codeFont,
+				minimapEnabled: minimap(),
+				wordWrap: s.wordWrap,
+				inlayHints: s.inlayHints,
+				indentOnType: Boolean(s.indentOnType),
+				ctrlClickAddsCursor: s.ctrlClickAddsCursor,
+				rulerList: rulers(),
+				readOnly: activeReadOnly(),
+			};
+		},
 		({ ed, index, path, monacoShown, fontSize, codeFontSetting, minimapEnabled, wordWrap, inlayHints, indentOnType, ctrlClickAddsCursor, rulerList, readOnly }) => {
 			if (!ed) return;
 			const activeCodeFont = codeFontSetting?.trim() ? resolveFontStack(codeFontSetting, DEFAULT_CODE_FONT) : codeFont || undefined;
@@ -596,6 +651,7 @@ export function EditorGroup(props: { index: number }) {
 				ed.updateOptions(options);
 				return;
 			}
+			const wasUnmounted = shown === null;
 			untrack(() => {
 				if (shown) keepView(shown);
 				const doc = path ? documents.get(path) : undefined;
@@ -608,7 +664,8 @@ export function EditorGroup(props: { index: number }) {
 					if (view) ed.restoreViewState(view);
 					const isActiveGroup = state.activeGroup === index;
 					const revealed = isActiveGroup && monacoShown ? reveal(path!) : undefined;
-					if (isActiveGroup && !openedForALook(path!) && monacoShown && !revealed?.preserveFocus) ed.focus();
+					const keepExternalFocus = wasUnmounted && shouldPreserveExternalFocusOnMount(section, document.activeElement, document.body);
+					if (isActiveGroup && !openedForALook(path!) && monacoShown && !revealed?.preserveFocus && !keepExternalFocus) ed.focus();
 				}
 			});
 		},
@@ -618,7 +675,7 @@ export function EditorGroup(props: { index: number }) {
 	let prevMdPath: string | null = null;
 	let prevMdInCm = false;
 	createEffect(
-		() => ({ path: group().active, inCm: showLive() || showRendered() }),
+		() => ({ path: active(), inCm: showLive() || showRendered() }),
 		({ path, inCm }) => {
 			const wasInCm = prevMdInCm;
 			const wasPath = prevMdPath;
@@ -648,7 +705,7 @@ export function EditorGroup(props: { index: number }) {
 
 	// The order tabs were used in: what Ctrl+Tab goes back through. Also track the most recent Markdown tab.
 	createEffect(
-		() => ({ index: props.index, path: group().active }),
+		() => ({ index: props.index, path: active() }),
 		({ index, path }) => {
 			if (path) {
 				tabShown(index, path);
@@ -664,16 +721,16 @@ export function EditorGroup(props: { index: number }) {
 	onCleanup(() => middleClose.dispose());
 	createEffect(
 		() => {
-			const path = group().active;
+			const path = active();
 			// Where it stands in the row matters too: a tab that is pinned moves to the front.
-			const at = path ? group().tabs.indexOf(path) : -1;
+			const at = path ? groupTabs().indexOf(path) : -1;
 			return { path, at };
 		},
 		({ path, at }) => {
 			if (path && at >= 0) queueMicrotask(() => tabs.get(path)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
 		},
 	);
-	const labels = () => tabLabels(group().tabs, state.workspace);
+	const labels = () => tabLabels(groupTabs(), state.workspace);
 	const activate = (path: string, focus = false) => {
 		setState((s) => {
 			s.activeGroup = props.index;
@@ -684,7 +741,8 @@ export function EditorGroup(props: { index: number }) {
 	};
 	/** Left and Right walk the tabs, as in any tab strip; Delete closes one. */
 	const onTabKey = (e: KeyboardEvent, path: string) => {
-		const list = group().tabs;
+		const list = groupTabs();
+		if (!list.length) return;
 		const at = list.indexOf(path);
 		const to = ({ ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: list.length - 1 } as Record<string, number>)[e.key];
 		if (to !== undefined) {
@@ -708,8 +766,9 @@ export function EditorGroup(props: { index: number }) {
 	};
 	/** A tab's own menu: what a right-click on it offers. */
 	const tabMenu = async (path: string, at: Point) => {
-		const pinned = () => Boolean(group().pinned?.includes(path));
-		const g = group();
+		const g = snapshot(state).groups[props.index];
+		if (!g) return;
+		const pinned = () => Boolean(g.pinned?.includes(path));
 		const CLOSE = "Close";
 		const OTHERS = "Close others";
 		const RIGHT = "Close to the right";
@@ -780,7 +839,8 @@ export function EditorGroup(props: { index: number }) {
 	/** Where the dragged tab would land in this group if it were let go over `before`. */
 	const markDrop = (index: number, before: string | null) => {
 		if (!dragged) return;
-		const g = state.groups[index]!;
+		const g = state.groups[index];
+		if (!g) return;
 		const lands = landsBefore(g.tabs, g.pinned ?? [], dragged.path, before);
 		// Let go where it already stands, it would not move: no mark.
 		const stays = dragged.group === index && lands === (g.tabs[g.tabs.indexOf(dragged.path) + 1] ?? null);
@@ -863,18 +923,19 @@ export function EditorGroup(props: { index: number }) {
 		return `${state.treeVersion}:${list}`;
 	});
 	const isGovernableFile = () => {
-		const p = group().active;
+		const p = active();
 		return Boolean(p && !isUntitled(p) && !isMarkdown(p) && !isTable(p) && !isPlanPath(p) && state.workspace?.root);
 	};
 	const [governingLinks] = createAsyncQuery(
 		() => {
-			if (!isGovernableFile()) return null;
-			return { path: group().active!, fp: docsFingerprint() };
+			const p = active();
+			if (!isGovernableFile() || !p) return null;
+			return { path: p, fp: docsFingerprint() };
 		},
 		({ path }) => backend.linksTo(path).catch(() => []),
 	);
 	const governingRaw = createMemo(() => {
-		const p = group().active;
+		const p = active();
 		if (!isGovernableFile() || !p) return [];
 		return docsGoverningFile(docs(), p, state.workspace?.root, governingLinks() ?? []);
 	});
@@ -891,13 +952,13 @@ export function EditorGroup(props: { index: number }) {
 		}),
 	);
 	const folioAlert = (): { kind: "near" | "over"; text: string; icon?: "warning" | "question"; title?: string; onClick?: () => void } | null => {
-		const path = group().active;
+		const path = active();
 		if (!path) return null;
 		if (state.conflicts[path]) return { kind: "over", text: "Changed on disk" };
 		if (path === activePath() && isSsl()) {
 			const s = scriptSize();
 			if (s) {
-				const limits = state.settings.limits;
+				const limits = activeSettings().limits;
 				const levels = [level(s.bytes, limits.bytes), level(s.codeLines, limits.codeLines), level(s.historyEntries, limits.historyEntries, 1)];
 				if (levels.includes("over")) return { kind: "over", icon: "warning", text: "Over size limit", title: "Open Health panel to inspect script size limits", onClick: () => (requestHealthScope("file"), showPanel("health")) };
 				if (levels.includes("near")) return { kind: "near", icon: "warning", text: "Near size limit", title: "Open Health panel to inspect script size limits", onClick: () => (requestHealthScope("file"), showPanel("health")) };
@@ -969,7 +1030,7 @@ export function EditorGroup(props: { index: number }) {
 			run: () => void openFile(g.path, g.line ? { reveal: { line: g.line } } : {}),
 		}));
 		if (items.length) items.push("separator");
-		const codePath = group().active ?? undefined;
+		const codePath = active() ?? undefined;
 		const codeLine = editor?.getPosition()?.lineNumber;
 		const govTicket =
 			(codePath ? ticketForFile(docs(), codePath, state.workspace?.root, governingLinks() ?? []) : undefined) ??
@@ -990,8 +1051,8 @@ export function EditorGroup(props: { index: number }) {
 				"group",
 				{
 					active: state.activeGroup === props.index,
-					empty: !group().active,
-					"first-tab-active": Boolean(group().tabs.length && group().tabs[0] === group().active),
+					empty: !active(),
+					"first-tab-active": Boolean(groupTabs().length && groupTabs()[0] === active()),
 				},
 			]}
 			onMouseDown={() =>
@@ -1000,7 +1061,7 @@ export function EditorGroup(props: { index: number }) {
 				})
 			}
 		>
-			<Show when={group().tabs.length > 0}>
+			<Show when={groupTabs().length > 0}>
 				<div class="tabs-row">
 					<Show when={canScrollLeft() || canScrollRight()}>
 						<button
@@ -1037,7 +1098,7 @@ export function EditorGroup(props: { index: number }) {
 							onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && setDropAt(null)}
 							onDrop={drop}
 						>
-					<For each={group().tabs}>
+					<For each={groupTabs()}>
 						{(path) => {
 							let tabEl: HTMLDivElement | undefined;
 							onCleanup(() => {
@@ -1048,12 +1109,12 @@ export function EditorGroup(props: { index: number }) {
 								class={[
 									"tab",
 									{
-										active: group().active === path,
+										active: active() === path,
 										dirty: Boolean(state.dirty[path]),
 										conflict: Boolean(state.conflicts[path]),
-										pinned: Boolean(group().pinned?.includes(path)),
+										pinned: groupPinned().includes(path),
 										// Opened for a look by one click in a list: its name is in italics until it is kept.
-										preview: group().preview === path,
+										preview: groupPreview() === path,
 										"read-only": isPathReadOnly(path),
 										"drop-before": dropAt()?.group === props.index && dropAt()?.before === path,
 									},
@@ -1079,17 +1140,17 @@ export function EditorGroup(props: { index: number }) {
 									overTabs(e);
 									// Over a tab's first half it would stand before that tab, over its second half after it.
 									const box = e.currentTarget.getBoundingClientRect();
-									const row = group().tabs;
+									const row = groupTabs();
 									markDrop(props.index, e.clientX > box.left + box.width / 2 ? (row[row.indexOf(path) + 1] ?? null) : path);
 								}}
 								ref={(el) => {
 									tabEl = el;
 									tabs.set(path, el);
 								}}
-								title={`${isUntitled(path) ? `${base(path)} (unsaved buffer)` : path}${isPathReadOnly(path) ? "\nRead-only workspace folder" : ""}${state.conflicts[path] ? "\nChanged on disk since you opened it" : state.dirty[path] ? "\nUnsaved changes" : ""}${group().preview === path ? "\nOpened for a look: the next file clicked takes this tab. Double-click the tab, or press Enter on it, to keep it." : ""}`}
-								tabindex={group().active === path ? 0 : -1}
-								aria-label={`${labels().get(path) ?? base(path)}${isPathReadOnly(path) ? ", read-only" : ""}${group().preview === path ? ", opened for a look" : ""}${group().pinned?.includes(path) ? ", pinned" : ""}${state.conflicts[path] ? ", changed on disk" : state.dirty[path] ? ", unsaved changes" : ""}`}
-								aria-selected={group().active === path ? "true" : "false"}
+								title={`${isUntitled(path) ? `${base(path)} (unsaved buffer)` : path}${isPathReadOnly(path) ? "\nRead-only workspace folder" : ""}${state.conflicts[path] ? "\nChanged on disk since you opened it" : state.dirty[path] ? "\nUnsaved changes" : ""}${groupPreview() === path ? "\nOpened for a look: the next file clicked takes this tab. Double-click the tab, or press Enter on it, to keep it." : ""}`}
+								tabindex={active() === path ? 0 : -1}
+								aria-label={`${labels().get(path) ?? base(path)}${isPathReadOnly(path) ? ", read-only" : ""}${groupPreview() === path ? ", opened for a look" : ""}${groupPinned().includes(path) ? ", pinned" : ""}${state.conflicts[path] ? ", changed on disk" : state.dirty[path] ? ", unsaved changes" : ""}`}
+								aria-selected={active() === path ? "true" : "false"}
 								aria-haspopup="menu"
 								onKeyDown={(e) => e.target === e.currentTarget && onTabKey(e, path)}
 								onDblClick={() => keepTab(path, props.index)}
@@ -1133,13 +1194,13 @@ export function EditorGroup(props: { index: number }) {
 										!
 									</span>
 								</Show>
-								<Show when={group().pinned?.includes(path) && state.dirty[path]}>
+								<Show when={groupPinned().includes(path) && state.dirty[path]}>
 									{/* The cross that turns into a dot is not on a pinned tab: its unsaved changes have a dot of their own. */}
 									<span class="pinned-dot" aria-hidden="true">
 										<span class="dot" />
 									</span>
 								</Show>
-								<Show when={group().pinned?.includes(path)}>
+								<Show when={groupPinned().includes(path)}>
 									{/* A pinned tab has a pin where the others have a cross: pressing it lets the tab go. */}
 									<button class="pin" tabindex={-1} title="Pinned. Unpin" aria-label={`Unpin ${base(path)}${state.dirty[path] ? " (unsaved changes)" : ""}`} onMouseDown={(e) => e.button !== 1 && e.stopPropagation()} onClick={() => togglePin(path, props.index)}>
 										<span class="pin-mark" aria-hidden="true" />
@@ -1166,7 +1227,7 @@ export function EditorGroup(props: { index: number }) {
 							<Icon name="chevron-right" />
 						</button>
 					</Show>
-				<Show when={group().active}>
+				<Show when={active()}>
 					<Menu label="File actions" title="File actions: save, format, split, close…" class="tab-menu" items={fileActions}>
 						<Icon name="ellipsis" />
 					</Menu>
@@ -1174,8 +1235,8 @@ export function EditorGroup(props: { index: number }) {
 				<Show when={isSsl() && !isPlan() && !showFile()}>
 					<div class="mode-switch" role="group" aria-label="View of this script">
 						<button
-							class={{ on: group().mode !== "blocks" }}
-							aria-pressed={group().mode !== "blocks" ? "true" : "false"}
+							class={{ on: groupMode() !== "blocks" }}
+							aria-pressed={groupMode() !== "blocks" ? "true" : "false"}
 							onClick={() =>
 								setState((s) => {
 									const g = s.groups[props.index];
@@ -1186,8 +1247,8 @@ export function EditorGroup(props: { index: number }) {
 							Text
 						</button>
 						<button
-							class={{ on: group().mode === "blocks" }}
-							aria-pressed={group().mode === "blocks" ? "true" : "false"}
+							class={{ on: groupMode() === "blocks" }}
+							aria-pressed={groupMode() === "blocks" ? "true" : "false"}
 							onClick={() =>
 								setState((s) => {
 									const g = s.groups[props.index];
@@ -1206,7 +1267,9 @@ export function EditorGroup(props: { index: number }) {
 							aria-pressed={planViewMode() === "source" ? "true" : "false"}
 							title="Raw JSON source of this plan"
 							onClick={() => {
-								setPlanMode(group().active!, "source", props.index);
+								const p = active();
+								if (!p) return;
+								setPlanMode(p, "source", props.index);
 								queueMicrotask(() => focusRequest.fire("editor"));
 							}}
 						>
@@ -1216,7 +1279,10 @@ export function EditorGroup(props: { index: number }) {
 							class={{ on: planViewMode() === "text" }}
 							aria-pressed={planViewMode() === "text" ? "true" : "false"}
 							title="Readable structured list and Focus view of the process"
-							onClick={() => setPlanMode(group().active!, "text", props.index)}
+							onClick={() => {
+								const p = active();
+								if (p) setPlanMode(p, "text", props.index);
+							}}
 						>
 							Text
 						</button>
@@ -1224,7 +1290,10 @@ export function EditorGroup(props: { index: number }) {
 							class={{ on: planViewMode() === "chart" }}
 							aria-pressed={planViewMode() === "chart" ? "true" : "false"}
 							title="Visual interactive flowchart"
-							onClick={() => setPlanMode(group().active!, "chart", props.index)}
+							onClick={() => {
+								const p = active();
+								if (p) setPlanMode(p, "chart", props.index);
+							}}
 						>
 							Chart
 						</button>
@@ -1232,10 +1301,10 @@ export function EditorGroup(props: { index: number }) {
 				</Show>
 				<Show when={isTabular()}>
 					<div class="mode-switch" role="group" aria-label="View of this table">
-						<button class={{ on: !showTable() }} aria-pressed={!showTable() ? "true" : "false"} onClick={() => setTableTextMode(group().active!, true, props.index)}>
+						<button class={{ on: !showTable() }} aria-pressed={!showTable() ? "true" : "false"} onClick={() => { const p = active(); if (p) setTableTextMode(p, true, props.index); }}>
 							Text
 						</button>
-						<button class={{ on: showTable() }} aria-pressed={showTable() ? "true" : "false"} onClick={() => setTableTextMode(group().active!, false, props.index)}>
+						<button class={{ on: showTable() }} aria-pressed={showTable() ? "true" : "false"} onClick={() => { const p = active(); if (p) setTableTextMode(p, false, props.index); }}>
 							Table
 						</button>
 					</div>
@@ -1247,7 +1316,9 @@ export function EditorGroup(props: { index: number }) {
 							aria-pressed={mdViewMode() === "source" ? "true" : "false"}
 							title="Raw unformatted Markdown text"
 							onClick={() => {
-								setMarkdownMode(group().active!, "source", props.index);
+								const p = active();
+								if (!p) return;
+								setMarkdownMode(p, "source", props.index);
 								queueMicrotask(() => focusRequest.fire("editor"));
 							}}
 						>
@@ -1258,7 +1329,8 @@ export function EditorGroup(props: { index: number }) {
 							aria-pressed={mdViewMode() === "live" ? "true" : "false"}
 							title="Live Preview while editing (Ctrl+E toggles Live and Read)"
 							onClick={() => {
-								const p = group().active!;
+								const p = active();
+								if (!p) return;
 								if (mdViewMode() === "source") saveSourceAnchor(p);
 								setMarkdownMode(p, "live", props.index);
 								queueMicrotask(() => focusRequest.fire("editor"));
@@ -1271,7 +1343,8 @@ export function EditorGroup(props: { index: number }) {
 							aria-pressed={mdViewMode() === "read" ? "true" : "false"}
 							title="Finished reading view (Ctrl+E toggles Live and Read)"
 							onClick={() => {
-								const p = group().active!;
+								const p = active();
+								if (!p) return;
 								if (mdViewMode() === "source") saveSourceAnchor(p);
 								setMarkdownMode(p, "read", props.index);
 							}}
@@ -1284,7 +1357,8 @@ export function EditorGroup(props: { index: number }) {
 			</Show>
 			<div class="editor-sheet">
 				{/* Smooth scroll-collapsing Folio header (ADR 0027): one persistent DOM node, pure sans-serif, clickable breadcrumbs. */}
-				<Show when={group().active && !showRendered() && !showLive() && !showTable() && !showChart() && !showFile()}>
+				<Show when={!showRendered() && !showLive() && !showTable() && !showChart() && !showFile() ? active() : null}>
+					{(activeFile) => (
 					<nav class={["folio-hdr", { "is-compact": folioCompact() }]} aria-label="File header and breadcrumbs">
 						<div class="folio-title-row">
 							<div class="folio-title-left">
@@ -1294,14 +1368,14 @@ export function EditorGroup(props: { index: number }) {
 										<span class="sep">›</span>
 									</span>
 								</Show>
-								<span class="folio-filename">{base(group().active!)}</span>
+								<span class="folio-filename">{base(activeFile())}</span>
 								<Show when={folioCrumbs().length}>
 									<span class="folio-crumb-suffix">
 										<For each={folioCrumbs()}>
 											{(s) => (
 												<>
 													<span class="sep">›</span>
-													<button class={`crumb kind-${s.kind}`} onClick={() => void openFile(group().active!, { reveal: { line: s.selectionRange.startLineNumber, column: s.selectionRange.startColumn } })}>
+													<button class={`crumb kind-${s.kind}`} onClick={() => void openFile(activeFile(), { reveal: { line: s.selectionRange.startLineNumber, column: s.selectionRange.startColumn } })}>
 														{s.name}
 													</button>
 												</>
@@ -1311,14 +1385,15 @@ export function EditorGroup(props: { index: number }) {
 								</Show>
 							</div>
 							<div class="folio-actions">
-								<Show when={activeReadOnly()}>
+								<Show when={activeReadOnly() ? activeFile() : null}>
+									{(roPath) => (
 									<button
 										type="button"
 										class="folio-readonly-pill"
-										title={`“${(readOnlyFolderForPath(group().active!) ?? folderForPath(group().active!))?.name ?? "This folder"}” is marked read-only. Click to unlock.`}
+										title={`“${(readOnlyFolderForPath(roPath()) ?? folderForPath(roPath()))?.name ?? "This folder"}” is marked read-only. Click to unlock.`}
 										aria-label="Read-only folder. Click to unlock."
 										onClick={() => {
-											const folder = group().active ? (readOnlyFolderForPath(group().active!) ?? folderForPath(group().active!)) : null;
+											const folder = readOnlyFolderForPath(roPath()) ?? folderForPath(roPath());
 											if (!folder) return;
 											void choose(`Unlock “${folder.name}” so files inside it can be edited?`, ["Make Writable"]).then((ans) => {
 												if (ans === "Make Writable") void setFolderReadOnly(folder.path, false);
@@ -1328,6 +1403,7 @@ export function EditorGroup(props: { index: number }) {
 										<Icon name="lock" />
 										<span>Read-only</span>
 									</button>
+									)}
 								</Show>
 								<Show when={folioAlert()}>
 									{(alert) => (
@@ -1431,7 +1507,7 @@ export function EditorGroup(props: { index: number }) {
 											<Show when={folioFolder() || i() > 0}>
 												<span class="sep">›</span>
 											</Show>
-											<button class={`crumb kind-${s.kind}`} onClick={() => void openFile(group().active!, { reveal: { line: s.selectionRange.startLineNumber, column: s.selectionRange.startColumn } })}>
+											<button class={`crumb kind-${s.kind}`} onClick={() => void openFile(activeFile(), { reveal: { line: s.selectionRange.startLineNumber, column: s.selectionRange.startColumn } })}>
 												{s.name}
 											</button>
 										</>
@@ -1440,40 +1516,41 @@ export function EditorGroup(props: { index: number }) {
 							</div>
 						</div>
 					</nav>
+					)}
 				</Show>
 				{/* Keyed by the file: a view built for one script is never reused for the next. */}
 				{/* Each view in a boundary of its own, inside the keyed Show: a view that throws as it is built costs this
 				    pane only, and the boundary goes with the view when the tab or the mode changes, so the tab strip
 				    above can still close the tab or switch it to Source. */}
-				<Show when={showBlocks() && group().active} keyed>
+				<Show when={showBlocks() && active()} keyed>
 					{(path) => (
 						<RegionBoundary what="This view" hint={VIEW_FAILED_HINT}>
 							<BlocksView path={path} group={props.index} />
 						</RegionBoundary>
 					)}
 				</Show>
-				<Show when={showChart() && group().active} keyed>
+				<Show when={showChart() && active()} keyed>
 					{(path) => (
 						<RegionBoundary what="This view" hint={VIEW_FAILED_HINT}>
 							<PlanView path={path} group={props.index} mode={planViewMode() === "text" ? "text" : "chart"} />
 						</RegionBoundary>
 					)}
 				</Show>
-				<Show when={(showRendered() || showLive()) && group().active} keyed>
+				<Show when={(showRendered() || showLive()) && active()} keyed>
 					{(path) => (
 						<RegionBoundary what="This view" hint={VIEW_FAILED_HINT}>
 							<MarkdownLiveEditor path={path} group={props.index} mode={showRendered() ? "read" : "live"} />
 						</RegionBoundary>
 					)}
 				</Show>
-				<Show when={showFile() && group().active} keyed>
+				<Show when={showFile() && active()} keyed>
 					{(path) => (
 						<RegionBoundary what="This view" hint={VIEW_FAILED_HINT}>
 							<FileView path={path} />
 						</RegionBoundary>
 					)}
 				</Show>
-				<Show when={showTable() && group().active} keyed>
+				<Show when={showTable() && active()} keyed>
 					{(path) => (
 						<RegionBoundary what="This view" hint={VIEW_FAILED_HINT}>
 							<TableView path={path} group={props.index} />
@@ -1482,7 +1559,8 @@ export function EditorGroup(props: { index: number }) {
 				</Show>
 				<div class={["editor-row", { hidden: showBlocks() || showChart() || showRendered() || showLive() || showTable() || showFile() }]}>
 					{/* An overview of the whole file, top to bottom, to the left of the line numbers: not marks on the lines in view. */}
-					<Show when={group().active && group().active === activePath() && lineCount() > 0 && flatRegions(symbols()).length}>
+					<Show when={active() && active() === activePath() && lineCount() > 0 && flatRegions(symbols()).length ? active() : null}>
+						{(activeFile) => (
 						<nav class="region-strip" aria-label="Regions in this file, top to bottom" onKeyDown={onStripKey}>
 							<For each={flatRegions(symbols())}>
 								{({ symbol, depth }, i) => (
@@ -1498,11 +1576,12 @@ export function EditorGroup(props: { index: number }) {
 											left: `${Math.min(depth, 3) * 3}px`,
 											background: regionColor(symbol.name),
 										}}
-										onClick={() => void openFile(group().active!, { reveal: { line: symbol.selectionRange.startLineNumber, column: 1 } })}
+										onClick={() => void openFile(activeFile(), { reveal: { line: symbol.selectionRange.startLineNumber, column: 1 } })}
 									/>
 								)}
 							</For>
 						</nav>
+						)}
 					</Show>
 					<div
 						class="editor-host"
@@ -1519,7 +1598,7 @@ export function EditorGroup(props: { index: number }) {
 							const droppedPath = e.dataTransfer?.getData(DRAG_TYPE["explorer-row"]);
 							if (!droppedPath || !editor) return;
 							const model = editor.getModel();
-							const curPath = group().active;
+							const curPath = active();
 							if (!model || !curPath) return;
 							if (isPathReadOnly(curPath)) {
 								e.preventDefault();
@@ -1572,7 +1651,7 @@ export function EditorGroup(props: { index: number }) {
 						}}
 					/>
 				</div>
-				<Show when={!group().active}>
+				<Show when={!active()}>
 					<div
 						class="empty-group"
 						onDblClick={(e) => {

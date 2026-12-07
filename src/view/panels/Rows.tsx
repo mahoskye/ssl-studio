@@ -7,7 +7,7 @@ import { Icon, type IconName } from "../Icon";
 import { state } from "../state";
 import { createSignal, createUniqueId, onSettled, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
-import { foldedFrom, isMoveKey, moveIndex, restoreIndex, stopIndex, treeStep, typeAhead, withFold, type TreeRow } from "./rowMoves";
+import { foldedFrom, isMoveKey, moveIndex, restoreIndex, shouldRestoreFocus, stopIndex, treeStep, typeAhead, withFold, type TreeRow } from "./rowMoves";
 
 export type Point = { x: number; y: number };
 type Handlers = { activate(e: KeyboardEvent): void; toggle(): void; key(e: KeyboardEvent): boolean | void; chord(e: KeyboardEvent): boolean | void; menu?: (at: Point) => void };
@@ -106,7 +106,10 @@ export function Rows(props: {
 	};
 	const restore = (list: HTMLElement[]) => {
 		if (list.length) focusRow(list[last ? restoreIndex(list.map(keyOf), last.key, last.index) : Math.max(0, list.findIndex((r) => r.tabIndex === 0))], list);
-		else el.focus();
+		else if (el.isConnected) {
+			held = false;
+			el.focus();
+		}
 	};
 	/** A row that was asked for takes focus once it is on screen. */
 	const settle = (list: HTMLElement[]) => {
@@ -134,8 +137,8 @@ export function Rows(props: {
 		}
 		settle(list);
 		const active = document.activeElement;
-		const dropped = held && last && !last.row.isConnected && (!active || active === document.body);
-		if (list.length && (dropped || active === el)) restore(list);
+		const dropped = Boolean(held && last && !last.row.isConnected && (!active || active === document.body));
+		if (shouldRestoreFocus(list.length, dropped, active === el)) restore(list);
 	};
 
 	const onFocusIn = (e: FocusEvent) => {

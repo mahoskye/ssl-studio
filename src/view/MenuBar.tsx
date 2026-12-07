@@ -18,7 +18,7 @@
 // menu for the rest of the layout.
 import { createMemo, createSignal, createUniqueId, For, onFlush, onSettled, Show, snapshot } from "solid-js";
 import { clampMenuBarLeftOffset, placeSubmenu, type RectBox } from "../shared/contextMenu";
-import { FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, missing, MUTATING_EDITOR_ACTIONS, stepMenu, type BarEntry, type Has } from "../shared/menuBar";
+import { FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, missing, MUTATING_EDITOR_ACTIONS, MUTATING_MENU_COMMANDS, stepMenu, type BarEntry, type Has } from "../shared/menuBar";
 import { baseName } from "../shared/paths";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { isEditorCommand } from "../shared/editorKeymap";
@@ -381,7 +381,11 @@ export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null): 
 				const effective = lifted ? { ...now, text: true } : now;
 				const way = ({ "go-back": -1, "go-forward": 1 } as Record<string, 1 | -1>)[entry.command];
 				const nowhere = way && !canGo(way) ? (way < 0 ? "Nowhere to go back to yet" : "Nowhere to go forward to") : "";
-				const why = missing(entry, effective) || nowhere || debugCommandWhy(entry.command, effective);
+				const readOnlyCmd =
+					MUTATING_MENU_COMMANDS.has(entry.command) && now.file && (entry.command === "save" || inFront()) && isPathReadOnly(activePath())
+						? "This folder is read-only. Unlock it to edit this file."
+						: "";
+				const why = missing(entry, effective) || nowhere || readOnlyCmd || debugCommandWhy(entry.command, effective);
 				return { kind: "item", label: entry.label, keys: commandKeysLabel(entry.command), run: () => runCommand(entry.command), why };
 			}
 			// A web view that may not read the clipboard cannot paste from a menu; the key still does.

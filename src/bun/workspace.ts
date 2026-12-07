@@ -849,7 +849,7 @@ export class WorkspaceFiles {
 		yield* this.walk(dir);
 	}
 
-	private *walk(dir: string, includeExcluded = false): Generator<string> {
+	private *walk(dir: string, includeExcluded = false, skipDirKeys?: ReadonlySet<string>): Generator<string> {
 		let entries;
 		try {
 			entries = readdirSync(dir, { withFileTypes: true });
@@ -860,8 +860,10 @@ export class WorkspaceFiles {
 			if (d.name === ".git" || d.name.endsWith(TMP_SUFFIX)) continue;
 			if (!includeExcluded && SKIP.has(d.name)) continue;
 			const path = join(dir, d.name);
-			if (d.isDirectory()) yield* this.walk(path, includeExcluded);
-			else if (d.isFile()) yield path;
+			if (d.isDirectory()) {
+				if (skipDirKeys?.size && skipDirKeys.has(fileKey(path))) continue;
+				yield* this.walk(path, includeExcluded, skipDirKeys);
+			} else if (d.isFile()) yield path;
 		}
 	}
 
@@ -890,7 +892,7 @@ export class WorkspaceFiles {
 		query: string,
 		options: SearchOptions,
 		open?: readonly OpenText[],
-		budget?: { deadline?: number; limit?: number; seenKeys?: Set<string>; folderName?: string; skipOpenScan?: boolean },
+		budget?: { deadline?: number; limit?: number; seenKeys?: Set<string>; folderName?: string; skipOpenScan?: boolean; skipDirKeys?: ReadonlySet<string> },
 	): Promise<{ hits: SearchHit[]; timedOut: boolean; marks?: Record<string, string> }> {
 		const marks: Record<string, string> | undefined = open ? {} : undefined;
 		const answer = (hits: SearchHit[], timedOut: boolean) => (marks ? { hits, timedOut, marks } : { hits, timedOut });
@@ -964,13 +966,12 @@ export class WorkspaceFiles {
 		const useExcludes = options.useExcludes !== false;
 		const gitignored = useExcludes && pathSet === null ? loadGitignoreMatcher(this.root) : null;
 		const walkFiles = () => {
-			if (useExcludes) return this.files();
 			try {
 				this.inside(this.root);
 			} catch {
 				return (function* () {})();
 			}
-			return this.walk(this.root, true);
+			return this.walk(this.root, !useExcludes, budget?.skipDirKeys);
 		};
 		const folderPrefix = budget?.folderName ? `${budget.folderName}/` : "";
 		for (const path of walkFiles()) {

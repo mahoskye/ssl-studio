@@ -2,7 +2,7 @@
 // local snapshots and per-file Git commits, with checkpoints/pinning, ADR 0050
 // header funnel filtering, storage stats, and an interactive Time-Travel Scrubber
 // for live Step-diff and vs-Current playback inside ReviewView (ADR 0052).
-import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, snapshot, untrack } from "solid-js";
 import { baseName, isInside } from "../../shared/paths";
 import type { GitCommit, HistoryStats, Snapshot } from "../../shared/protocol";
 import { createAsyncQuery } from "../asyncQuery";
@@ -12,7 +12,7 @@ import { closeReview, currentReviewSync, openComparison, openReview, review, typ
 import { gitStatus, gitVersion, refreshGit, repoForPath } from "../git";
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
-import { activeDoc, activePath, applyText, documents, historyChanged, isInsideWorkspace, isPathReadOnly, notify, state, workspaceFolders, workspaceKey } from "../state";
+import { activeDoc, activePath, applyText, documents, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, state, workspaceFolders, workspaceKey } from "../state";
 import {
 	createHistoryReviewTracker,
 	filterHistoryTimeline,
@@ -61,7 +61,48 @@ export function rowsFor<T>(loaded: { path: string; rows: T[] } | undefined, acti
 	return loaded && stillFor(loaded.path, activePath) ? loaded.rows : [];
 }
 
-export function History() {
+export type HistoryController = {
+	snapshots: () => Loaded<Snapshot>[];
+	gitCommits: () => Loaded<GitCommit>[];
+	allTimeline: () => TimelineItem<Loaded<Snapshot>, Loaded<GitCommit>>[];
+	visibleTimeline: () => TimelineItem<Loaded<Snapshot>, Loaded<GitCommit>>[];
+	chronological: () => TimelineItem<Loaded<Snapshot>, Loaded<GitCommit>>[];
+	filter: () => TimelineFilter;
+	setFilter: (next: TimelineFilter) => void;
+	scrubMode: () => ScrubMode;
+	scrubKey: () => string | null;
+	scrubberIndex: () => number;
+	hasActiveScrub: () => boolean;
+	baseRev: () => HistoryRev | null;
+	setBaseRev: (rev: HistoryRev | null) => void;
+	isWorkspaceFile: () => boolean;
+	isReadOnlyFile: () => boolean;
+	canClearWorkspaceHistory: () => boolean;
+	activeCaption: () => string;
+	historyError: () => string;
+	activeStats: () => HistoryStats | null;
+	filterMenuItems: () => MenuItem[];
+	moreMenuItems: () => MenuItem[];
+	attachSlider: (el: HTMLInputElement | undefined) => void;
+	snapToRev: (snap: Loaded<Snapshot>) => HistoryRev;
+	commitToRev: (commit: Loaded<GitCommit>) => HistoryRev;
+	showSnapshot: (snap: Loaded<Snapshot>) => Promise<void>;
+	showCommitVsCurrent: (commit: Loaded<GitCommit>) => Promise<void>;
+	showCommitDiff: (commit: Loaded<GitCommit>) => Promise<void>;
+	compareTwoRevs: (a: HistoryRev, b: HistoryRev) => Promise<void>;
+	scheduleScrub: (index: number, immediate?: boolean) => void;
+	switchScrubMode: (nextMode: ScrubMode) => void;
+	exitScrub: () => void;
+	saveCheckpoint: () => Promise<void>;
+	editSnapshotLabel: (snap: Loaded<Snapshot>) => Promise<void>;
+	togglePinSnapshot: (snap: Loaded<Snapshot>) => Promise<void>;
+	deleteSnapshot: (snap: Loaded<Snapshot>) => Promise<void>;
+	clearFileHistory: (keepPinned: boolean) => Promise<void>;
+	clearWorkspaceHistory: () => Promise<void>;
+	refreshAll: () => void;
+};
+
+export function History(props?: { onControllerForTest?: (ctrl: HistoryController) => void }) {
 	const [version, setVersion] = createSignal(0);
 	const [statsVersion, setStatsVersion] = createSignal(0);
 	const [baseRev, setBaseRev] = createSignal<HistoryRev | null>(null);
@@ -75,6 +116,7 @@ export function History() {
 	let sliderEl: HTMLInputElement | undefined;
 	let scrubTimer: ReturnType<typeof setTimeout> | null = null;
 	let scrubSeq = 0;
+	let disposed = false;
 	const reviewTracker = createHistoryReviewTracker<Review>();
 	const revCache = new Map<string, string>();
 
@@ -89,14 +131,35 @@ export function History() {
 		reviewTracker.closeOwnIfActive(currentReviewSync, closeReview);
 	};
 
+	const currentWsKey = () => workspaceKey(snapshot(state).workspace);
+	const isReadOnlyNow = (p: string) => isPathReadOnly(p, snapshot(state).workspace);
+	const canClearWsNow = () => workspaceFolders(snapshot(state).workspace).some((f) => !isPathReadOnly(f.path, snapshot(state).workspace));
+
 	onCleanup(() => {
+		disposed = true;
+		scrubSeq++;
 		clearScrubTimer();
 		revCache.clear();
 	});
 
-	onSettled(() => {
-		const off = historyChanged.listen((path) => {
-			const effect = resolveHistoryChangedEffect(path, activePath());
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			if (disposed) return;
+			clearScrubTimer();
+			scrubSeq++;
+			revCache.clear();
+			setFilter("all");
+			setBaseRev(null);
+			setScrubKey(null);
+			setScrubBusy(false);
+			closeOwnHistoryReview();
+		}),
+	);
+
+	onCleanup(
+		historyChanged.listen((path) => {
+			if (disposed) return;
+			const effect = resolveHistoryChangedEffect(path, untrack(activePath));
 			if (effect === "workspace-reset") {
 				clearScrubTimer();
 				scrubSeq++;
@@ -118,23 +181,20 @@ export function History() {
 				return;
 			}
 			setStatsVersion((v) => v + 1);
-		});
-		return () => {
-			off();
-		};
-	});
+		}),
+	);
 
 	const currentPath = createMemo(() => activePath());
 	const workspaceScopeKey = createMemo(
 		() => `${workspaceKey() ?? ""}\0${workspaceFolders().map((f) => f.path).join("\0")}`,
 	);
-	const inWorkspace = (path: string | null | undefined, root: string) =>
+	const inWorkspace = (path: string | null | undefined, root: string, ws = snapshot(state).workspace) =>
 		Boolean(
 			path &&
 				((!path.startsWith("untitled:") && Boolean(root && isInside(root, path))) ||
-					(!path.startsWith("untitled:") && isInsideWorkspace(path))),
+					(!path.startsWith("untitled:") && isInsideWorkspace(path, ws))),
 		);
-	const isWorkspaceFile = createMemo(() => inWorkspace(currentPath(), state.workspace?.root ?? ""));
+	const isWorkspaceFile = createMemo(() => inWorkspace(currentPath(), state.workspace?.root ?? "", state.workspace));
 	const isReadOnlyFile = createMemo(() => {
 		const p = currentPath();
 		return Boolean(p && !p.startsWith("untitled:") && isPathReadOnly(p));
@@ -165,12 +225,12 @@ export function History() {
 	);
 
 	const [history] = createAsyncQuery(
-		() => [activePath(), version(), state.workspace?.root ?? "", workspaceScopeKey()] as const,
-		([path, , root]): Promise<{ path: string; rows: Loaded<Snapshot>[]; error: string }> | { path: string; rows: Loaded<Snapshot>[]; error: string } =>
-			inWorkspace(path, root)
-				? backend.history(path!).then(
-						(list) => ({ path: path!, rows: list.map((snap): Loaded<Snapshot> => ({ ...snap, forPath: path! })), error: "" }),
-						(e) => ({ path: path!, rows: [] as Loaded<Snapshot>[], error: String(e?.message ?? e) }),
+		() => [activePath(), version(), isWorkspaceFile(), workspaceScopeKey()] as const,
+		([path, , inWs]): Promise<{ path: string; rows: Loaded<Snapshot>[]; error: string }> | { path: string; rows: Loaded<Snapshot>[]; error: string } =>
+			inWs && path
+				? backend.history(path).then(
+						(list) => ({ path, rows: list.map((snap): Loaded<Snapshot> => ({ ...snap, forPath: path })), error: "" }),
+						(e) => ({ path, rows: [] as Loaded<Snapshot>[], error: String(e?.message ?? e) }),
 					)
 				: { path: path ?? "", rows: [] as Loaded<Snapshot>[], error: "" },
 	);
@@ -179,23 +239,23 @@ export function History() {
 		() => {
 			const p = activePath();
 			const inRepo = Boolean(p ? repoForPath(p)?.status ?? gitStatus() : gitStatus());
-			return [p, gitVersion(), inRepo, state.workspace?.root ?? "", workspaceScopeKey()] as const;
+			return [p, gitVersion(), inRepo, isWorkspaceFile(), workspaceScopeKey()] as const;
 		},
-		([path, , inRepo, root]): Promise<{ path: string; rows: Loaded<GitCommit>[] }> | { path: string; rows: Loaded<GitCommit>[] } =>
-			inRepo && inWorkspace(path, root)
-				? backend.gitLog(path!, 50).then(
-						(list) => ({ path: path!, rows: list.map((commit): Loaded<GitCommit> => ({ ...commit, forPath: path! })) }),
-						() => ({ path: path!, rows: [] as Loaded<GitCommit>[] }),
+		([path, , inRepo, inWs]): Promise<{ path: string; rows: Loaded<GitCommit>[] }> | { path: string; rows: Loaded<GitCommit>[] } =>
+			inRepo && inWs && path
+				? backend.gitLog(path, 50).then(
+						(list) => ({ path, rows: list.map((commit): Loaded<GitCommit> => ({ ...commit, forPath: path })) }),
+						() => ({ path, rows: [] as Loaded<GitCommit>[] }),
 					)
 				: { path: path ?? "", rows: [] as Loaded<GitCommit>[] },
 	);
 
 	const [stats] = createAsyncQuery(
-		() => [activePath(), version(), statsVersion(), state.workspace?.root ?? "", workspaceScopeKey()] as const,
-		([path, , , root]): Promise<{ path: string; data: HistoryStats | null }> | { path: string; data: HistoryStats | null } =>
+		() => [activePath(), version(), statsVersion(), state.workspace?.root ?? "", isWorkspaceFile(), workspaceScopeKey()] as const,
+		([path, , , root, inWs]): Promise<{ path: string; data: HistoryStats | null }> | { path: string; data: HistoryStats | null } =>
 			root
 				? backend
-						.historyStats(inWorkspace(path, root) ? path! : undefined)
+						.historyStats(inWs && path ? path : undefined)
 						.then(
 							(data) => ({ path: path ?? "", data }),
 							() => ({ path: path ?? "", data: null }),
@@ -221,19 +281,19 @@ export function History() {
 	const scrubberIndex = () => scrubberState().index;
 	const hasActiveScrub = () => scrubKey() === "current" || (scrubKey() !== null && scrubberState().found);
 
-	const syncSliderDom = () => {
-		if (sliderEl) sliderEl.value = String(scrubberIndex());
+	const syncSliderDom = (index = untrack(scrubberIndex)) => {
+		if (sliderEl) sliderEl.value = String(index);
 	};
 
 	// Reset stale scrub state if a filter change or deletion hides the currently scrubbed revision (B3),
-	// and keep the native range input DOM thumb aligned with scrubberIndex() (D4).
+	// and keep the native range input DOM thumb aligned with scrubberIndex() (D4, C2-D2).
 	createEffect(
 		() => [scrubKey(), scrubberState().found, chronological().length, scrubberIndex()] as const,
-		([key, found]) => {
+		([key, found, , idx]) => {
 			if (key !== null && key !== "current" && !found) {
 				setScrubKey(null);
 			}
-			syncSliderDom();
+			syncSliderDom(idx);
 		},
 	);
 
@@ -295,7 +355,7 @@ export function History() {
 		const cacheKey = `${path}\0${rev.key}`;
 		if (revCache.has(cacheKey)) return revCache.get(cacheKey)!;
 		const text = rev.kind === "snapshot" ? await backend.snapshot(path, rev.id) : await backend.gitShow(path, rev.sha, rev.repoPath);
-		if (text !== null) {
+		if (text !== null && !disposed) {
 			if (revCache.size > 60) {
 				const oldestKey = revCache.keys().next().value;
 				if (oldestKey !== undefined) revCache.delete(oldestKey);
@@ -356,11 +416,11 @@ export function History() {
 					historyChanged.fire(path);
 				}
 				reviewTracker.clearIfOwned(nextReview);
-				setScrubKey(null);
+				if (!disposed) setScrubKey(null);
 				notify(opts.restoredMessage);
 			},
 			onReject: () => {
-				if (reviewTracker.clearIfOwned(nextReview)) {
+				if (reviewTracker.clearIfOwned(nextReview) && !disposed) {
 					setScrubKey(null);
 				}
 			},
@@ -371,7 +431,7 @@ export function History() {
 	/** Compares an older local snapshot (left) against the current editor buffer (right), with one-click Restore. */
 	const showSnapshot = async (snap: Loaded<Snapshot>) => {
 		const path = fileOf(snap);
-		if (!path) return;
+		if (!path || disposed) return;
 		const doc = activeDoc();
 		if (!doc || doc.model.isDisposed()) return notify("Open the file again to see its snapshots.", "error");
 		if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to compare.`);
@@ -381,7 +441,7 @@ export function History() {
 		try {
 			const text = await loadRevText(path, rev);
 			if (text === null) return;
-			if (activePath() !== path || doc.model.isDisposed() || doc.binary) return;
+			if (disposed || activePath() !== path || doc.model.isDisposed() || doc.binary) return;
 			if (doc.model.getVersionId() !== docVersion) {
 				notify(`${baseName(path)} changed while loading the snapshot. Try again.`);
 				return;
@@ -399,11 +459,11 @@ export function History() {
 				docVersion,
 				restoredMessage: "Snapshot restored into the editor. Save to keep it; undo to go back.",
 			});
-			if (!opened || activePath() !== path || doc.model.isDisposed()) return;
+			if (!opened || disposed || activePath() !== path || doc.model.isDisposed()) return;
 			setScrubMode("current");
 			setScrubKey(rev.key);
 		} catch (e: any) {
-			if (activePath() !== path || doc.model.isDisposed()) return;
+			if (disposed || activePath() !== path || doc.model.isDisposed()) return;
 			notify(`The snapshot of ${when(snap.time)} could not be opened: ${String(e?.message ?? e)}`, "error");
 		}
 	};
@@ -411,7 +471,7 @@ export function History() {
 	/** Compares an older Git commit (left) against the current editor buffer (right), with one-click Restore. */
 	const showCommitVsCurrent = async (commit: Loaded<GitCommit>) => {
 		const path = fileOf(commit);
-		if (!path) return;
+		if (!path || disposed) return;
 		const doc = activeDoc();
 		if (!doc || doc.model.isDisposed()) return notify("Open the file again to inspect its Git history.", "error");
 		if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to compare.`);
@@ -420,7 +480,7 @@ export function History() {
 		const rev = commitToRev(commit);
 		try {
 			const historical = await loadRevText(path, rev);
-			if (activePath() !== path || doc.model.isDisposed() || doc.binary) return;
+			if (disposed || activePath() !== path || doc.model.isDisposed() || doc.binary) return;
 			if (doc.model.getVersionId() !== docVersion) {
 				notify(`${baseName(path)} changed while loading commit ${commit.shortSha}. Try again.`);
 				return;
@@ -442,11 +502,11 @@ export function History() {
 				docVersion,
 				restoredMessage: `Restored ${baseName(path)} from ${commit.shortSha} into the editor. Save to keep it; undo to go back.`,
 			});
-			if (!opened || activePath() !== path || doc.model.isDisposed()) return;
+			if (!opened || disposed || activePath() !== path || doc.model.isDisposed()) return;
 			setScrubMode("current");
 			setScrubKey(rev.key);
 		} catch (e: any) {
-			if (activePath() !== path || doc.model.isDisposed()) return;
+			if (disposed || activePath() !== path || doc.model.isDisposed()) return;
 			notify(`Could not load commit ${commit.shortSha}: ${String(e?.message ?? e)}`, "error");
 		}
 	};
@@ -454,13 +514,13 @@ export function History() {
 	/** Opens what a single Git commit changed (`sha~1` on left vs `sha` on right). */
 	const showCommitDiff = async (commit: Loaded<GitCommit>) => {
 		const path = fileOf(commit);
-		if (!path) return;
+		if (!path || disposed) return;
 		const doc = activeDoc();
 		if (!doc || doc.model.isDisposed()) return notify("Open the file again to inspect its Git history.", "error");
 		if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to compare.`);
 		try {
 			const { before, after } = await backend.gitCommitFile(path, commit.sha, commit.path);
-			if (activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) return;
+			if (disposed || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) return;
 			if (before === null && after === null) {
 				notify(`Could not read text diff for ${baseName(path)} at commit ${commit.shortSha}.`, "error");
 				return;
@@ -475,11 +535,11 @@ export function History() {
 				language: doc.model.getLanguageId(),
 				effect: `Changes introduced by commit ${commit.shortSha} (${shortDay(commit.time)}). Nothing here changes the file.`,
 			});
-			if (!opened || activePath() !== path || doc.model.isDisposed()) return;
+			if (!opened || disposed || activePath() !== path || doc.model.isDisposed()) return;
 			setScrubMode("step");
 			setScrubKey(`git:${commit.sha}`);
 		} catch (e: any) {
-			if (activePath() !== path || doc.model.isDisposed()) return;
+			if (disposed || activePath() !== path || doc.model.isDisposed()) return;
 			notify(`Could not load diff for commit ${commit.shortSha}: ${String(e?.message ?? e)}`, "error");
 		}
 	};
@@ -489,6 +549,7 @@ export function History() {
 		const path = fileOf(a);
 		if (!path) return;
 		if (b.forPath !== path) return notify("Choose a revision of the same file to compare with.");
+		if (disposed) return;
 		const doc = activeDoc();
 		if (!doc || doc.model.isDisposed()) return notify("Open the file again to compare revisions.", "error");
 		if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to compare.`);
@@ -496,7 +557,7 @@ export function History() {
 		const [older, newer] = orderRevisionsChronologically(a, b);
 		try {
 			const [before, after] = await Promise.all([loadRevText(path, older), loadRevText(path, newer)]);
-			if (activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) return;
+			if (disposed || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) return;
 			if (before === null || after === null) {
 				notify(`Could not read both revisions (${older.label} and ${newer.label}) as text.`, "error");
 				return;
@@ -511,16 +572,17 @@ export function History() {
 				language: doc.model.getLanguageId(),
 				effect: `Comparing ${older.label} (older) with ${newer.label} (newer). Nothing here changes the file.`,
 			});
-			if (!opened || activePath() !== path || doc.model.isDisposed()) return;
+			if (!opened || disposed || activePath() !== path || doc.model.isDisposed()) return;
 			setBaseRev(null);
 		} catch (e: any) {
-			if (activePath() !== path || doc.model.isDisposed()) return;
+			if (disposed || activePath() !== path || doc.model.isDisposed()) return;
 			notify(`Could not compare ${older.label} and ${newer.label}: ${String(e?.message ?? e)}`, "error");
 		}
 	};
 
 	/** Renders the requested scrubber index (0..N-1 = revision, N = Current) inside ReviewView. */
 	const renderScrubAt = async (index: number, mode = scrubMode()): Promise<boolean> => {
+		if (disposed) return false;
 		const path = currentPath();
 		const list = chronological();
 		if (!path || !list.length) return false;
@@ -550,7 +612,7 @@ export function History() {
 			setScrubBusy(true);
 			try {
 				const before = await loadRevText(path, latestRev);
-				if (seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
+				if (disposed || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
 				if (before === null) return false;
 				const opened = await openHistoryComparison({
 					title: `Time travel: ${latestRev.label} → Current`,
@@ -562,14 +624,14 @@ export function History() {
 					language: doc.model.getLanguageId(),
 					effect: `Step ${list.length + 1} of ${list.length + 1}: changes since ${latestRev.label}. Nothing here changes the file.`,
 				});
-				if (!opened || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed()) return false;
+				if (!opened || disposed || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed()) return false;
 				setScrubKey("current");
 				return true;
 			} catch (e: any) {
-				if (seq === scrubSeq && activePath() === path) notify(`Could not load revision: ${String(e?.message ?? e)}`, "error");
+				if (!disposed && seq === scrubSeq && activePath() === path) notify(`Could not load revision: ${String(e?.message ?? e)}`, "error");
 				return false;
 			} finally {
-				if (seq === scrubSeq) setScrubBusy(false);
+				if (!disposed && seq === scrubSeq) setScrubBusy(false);
 			}
 		}
 
@@ -583,7 +645,7 @@ export function History() {
 		try {
 			if (mode === "current") {
 				const historical = await loadRevText(path, targetRev);
-				if (seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
+				if (disposed || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
 				if (historical === null) {
 					notify(`Could not read ${baseName(path)} at ${targetRev.label}.`, "error");
 					return false;
@@ -608,7 +670,7 @@ export function History() {
 						? `Restored ${baseName(path)} from ${targetItem.commit.shortSha} into the editor. Save to keep it; undo to go back.`
 						: "Snapshot restored into the editor. Save to keep it; undo to go back.",
 				});
-				if (!opened || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed()) return false;
+				if (!opened || disposed || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed()) return false;
 				setScrubKey(targetRev.key);
 				scrollRowIntoView(targetRev.key);
 				return true;
@@ -621,7 +683,7 @@ export function History() {
 				prevRev ? loadRevText(path, prevRev) : Promise.resolve(""),
 				loadRevText(path, targetRev),
 			]);
-			if (seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
+			if (disposed || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
 			if (before === null || after === null) {
 				notify(`Could not read ${targetRev.label} as text.`, "error");
 				return false;
@@ -638,20 +700,21 @@ export function History() {
 					? `Step ${clamped + 1} of ${list.length}: changes from ${prevRev.label} to ${targetRev.label} (${when(targetRev.time)}).`
 					: `Step 1 of ${list.length}: earliest revision in this timeline (${when(targetRev.time)}).`,
 			});
-			if (!opened || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed()) return false;
+			if (!opened || disposed || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed()) return false;
 			setScrubKey(targetRev.key);
 			scrollRowIntoView(targetRev.key);
 			return true;
 		} catch (e: any) {
-			if (seq === scrubSeq && activePath() === path) notify(`Could not load revision: ${String(e?.message ?? e)}`, "error");
+			if (!disposed && seq === scrubSeq && activePath() === path) notify(`Could not load revision: ${String(e?.message ?? e)}`, "error");
 			return false;
 		} finally {
-			if (seq === scrubSeq) setScrubBusy(false);
+			if (!disposed && seq === scrubSeq) setScrubBusy(false);
 		}
 	};
 
 	const scheduleScrub = (index: number, immediate = false) => {
 		clearScrubTimer();
+		if (disposed) return;
 		const path = currentPath();
 		const list = chronological();
 		if (!path || !list.length) {
@@ -669,9 +732,10 @@ export function History() {
 		}
 		const clamped = Math.max(0, Math.min(list.length, index));
 		const applyScrub = () => {
+			if (disposed) return;
 			const seqBefore = scrubSeq;
 			void renderScrubAt(clamped).then((ok) => {
-				if (!ok && scrubTimer === null && scrubSeq <= seqBefore + 1) syncSliderDom();
+				if (!ok && !disposed && scrubTimer === null && scrubSeq <= seqBefore + 1) syncSliderDom();
 			});
 		};
 		if (immediate) {
@@ -685,13 +749,13 @@ export function History() {
 	};
 
 	const switchScrubMode = (nextMode: ScrubMode) => {
-		if (scrubMode() === nextMode) return;
+		if (disposed || scrubMode() === nextMode) return;
 		if (!hasActiveScrub()) {
 			setScrubMode(nextMode);
 			return;
 		}
 		void renderScrubAt(scrubberIndex(), nextMode).then((ok) => {
-			if (ok) setScrubMode(nextMode);
+			if (ok && !disposed) setScrubMode(nextMode);
 		});
 	};
 
@@ -718,119 +782,149 @@ export function History() {
 
 	const saveCheckpoint = async () => {
 		const path = currentPath();
-		const root = state.workspace?.root ?? "";
+		const root = snapshot(state).workspace?.root ?? "";
+		const startWsKey = currentWsKey();
 		if (!inWorkspace(path, root) || !path) return;
-		if (isPathReadOnly(path)) return notify("Cannot save checkpoints for files in a read-only workspace folder.", "error");
+		if (isReadOnlyNow(path)) return notify("Cannot save checkpoints for files in a read-only workspace folder.", "error");
 		const doc = activeDoc();
 		if (!doc || doc.model.isDisposed()) return notify("Open the file again to save a checkpoint.", "error");
 		if (doc.binary) return notify(`${baseName(path)} is not text: checkpoints only apply to text files.`);
 		const label = await ask(`Save pinned checkpoint for ${baseName(path)} (optional label)`, "");
-		if (label === null) return;
+		if (label === null || disposed) return;
+		if (currentWsKey() !== startWsKey) return void notify("Workspace changed — checkpoint cancelled.");
+		if (isReadOnlyNow(path)) return void notify("Cannot save checkpoints for files in a read-only workspace folder.", "error");
 		if (activePath() !== path || doc.model.isDisposed() || doc.binary) return;
 		try {
 			const saved = await backend.historyCheckpoint(path, doc.model.getValue(), label.trim() || undefined);
+			if (disposed || currentWsKey() !== startWsKey) return;
 			if (!saved) return notify(`Could not save a checkpoint for ${baseName(path)}.`, "error");
-			revCache.clear();
+			for (const k of [...revCache.keys()]) {
+				if (k.startsWith(`${path}\0`)) revCache.delete(k);
+			}
 			historyChanged.fire(path);
-			setVersion((v) => v + 1);
+			if (activePath() === path) setVersion((v) => v + 1);
 			notify(saved.label ? `Saved checkpoint "${saved.label}".` : `Saved pinned checkpoint for ${baseName(path)}.`);
 		} catch (e: any) {
-			notify(`Could not save checkpoint: ${String(e?.message ?? e)}`, "error");
+			if (!disposed) notify(`Could not save checkpoint: ${String(e?.message ?? e)}`, "error");
 		}
 	};
 
 	const editSnapshotLabel = async (snap: Loaded<Snapshot>) => {
 		const path = fileOf(snap);
 		if (!path) return;
-		if (isPathReadOnly(path)) return notify("Cannot modify snapshot labels in a read-only workspace folder.", "error");
+		const startWsKey = currentWsKey();
+		if (isReadOnlyNow(path)) return notify("Cannot modify snapshot labels in a read-only workspace folder.", "error");
 		const next = await ask(`Label for snapshot (${shortTime(snap.time)})`, snap.label ?? "");
-		if (next === null) return;
+		if (next === null || disposed) return;
+		if (currentWsKey() !== startWsKey) return void notify("Workspace changed — label update cancelled.");
+		if (isReadOnlyNow(path)) return void notify("Cannot modify snapshot labels in a read-only workspace folder.", "error");
 		try {
 			const ok = await backend.historyLabel(path, snap.id, next.trim() || null, snap.pinned ?? (next.trim() ? true : undefined));
+			if (disposed || currentWsKey() !== startWsKey) return;
 			if (ok) {
 				historyChanged.fire(path);
-				setVersion((v) => v + 1);
+				if (activePath() === path) setVersion((v) => v + 1);
 			}
 		} catch (e: any) {
-			notify(`Could not update snapshot label: ${String(e?.message ?? e)}`, "error");
+			if (!disposed) notify(`Could not update snapshot label: ${String(e?.message ?? e)}`, "error");
 		}
 	};
 
 	const togglePinSnapshot = async (snap: Loaded<Snapshot>) => {
 		const path = fileOf(snap);
 		if (!path) return;
-		if (isPathReadOnly(path)) return notify("Cannot pin or unpin snapshots in a read-only workspace folder.", "error");
+		const startWsKey = currentWsKey();
+		if (isReadOnlyNow(path)) return notify("Cannot pin or unpin snapshots in a read-only workspace folder.", "error");
 		const nextPinned = !snap.pinned;
 		try {
 			const ok = await backend.historyLabel(path, snap.id, snap.label ?? null, nextPinned);
+			if (disposed || currentWsKey() !== startWsKey) return;
 			if (ok) {
 				historyChanged.fire(path);
-				setVersion((v) => v + 1);
+				if (activePath() === path) setVersion((v) => v + 1);
 				notify(nextPinned ? "Snapshot pinned (protected from automatic cleanup)." : "Snapshot unpinned.");
 			}
 		} catch (e: any) {
-			notify(`Could not update pin state: ${String(e?.message ?? e)}`, "error");
+			if (!disposed) notify(`Could not update pin state: ${String(e?.message ?? e)}`, "error");
 		}
 	};
 
 	const deleteSnapshot = async (snap: Loaded<Snapshot>) => {
 		const path = fileOf(snap);
 		if (!path) return;
-		if (isPathReadOnly(path)) return notify("Cannot delete snapshots in a read-only workspace folder.", "error");
+		const startWsKey = currentWsKey();
+		if (isReadOnlyNow(path)) return notify("Cannot delete snapshots in a read-only workspace folder.", "error");
 		const picked = await choose(`Delete snapshot "${sourceTitle(snap)}" (${when(snap.time)})? This cannot be undone.`, ["Delete snapshot"]);
-		if (picked !== "Delete snapshot") return;
+		if (picked !== "Delete snapshot" || disposed) return;
+		if (currentWsKey() !== startWsKey) return void notify("Workspace changed — snapshot deletion cancelled.");
+		if (isReadOnlyNow(path)) return void notify("Cannot delete snapshots in a read-only workspace folder.", "error");
 		try {
 			const ok = await backend.historyDelete(path, snap.id);
+			if (disposed || currentWsKey() !== startWsKey) return;
 			if (ok) {
 				revCache.delete(`${path}\0snap:${snap.id}`);
-				if (baseRev()?.key === `snap:${snap.id}`) setBaseRev(null);
-				if (scrubKey() === `snap:${snap.id}`) exitScrub();
+				if (activePath() === path) {
+					if (baseRev()?.key === `snap:${snap.id}`) setBaseRev(null);
+					if (scrubKey() === `snap:${snap.id}`) exitScrub();
+					setVersion((v) => v + 1);
+				}
 				historyChanged.fire(path);
-				setVersion((v) => v + 1);
 				notify("Snapshot deleted.");
 			}
 		} catch (e: any) {
-			notify(`Could not delete snapshot: ${String(e?.message ?? e)}`, "error");
+			if (!disposed) notify(`Could not delete snapshot: ${String(e?.message ?? e)}`, "error");
 		}
 	};
 
 	const clearFileHistory = async (keepPinned: boolean) => {
 		const path = currentPath();
-		const root = state.workspace?.root ?? "";
+		const root = snapshot(state).workspace?.root ?? "";
+		const startWsKey = currentWsKey();
 		if (!inWorkspace(path, root) || !path) return;
-		if (isPathReadOnly(path)) return notify("Cannot clear history for files in a read-only workspace folder.", "error");
+		if (isReadOnlyNow(path)) return notify("Cannot clear history for files in a read-only workspace folder.", "error");
 		const prompt = keepPinned
 			? `Clear unpinned local snapshots for ${baseName(path)}? Pinned checkpoints will be kept.`
 			: `Clear ALL local snapshots (including pinned checkpoints) for ${baseName(path)}? This cannot be undone.`;
 		const button = keepPinned ? "Clear unpinned" : "Clear all";
 		const picked = await choose(prompt, [button]);
-		if (picked !== button) return;
+		if (picked !== button || disposed) return;
+		if (currentWsKey() !== startWsKey) return void notify("Workspace changed — file history clear cancelled.");
+		if (isReadOnlyNow(path)) return void notify("Cannot clear history for files in a read-only workspace folder.", "error");
 		try {
 			const count = await backend.historyClear(path, keepPinned);
-			revCache.clear();
-			setBaseRev(null);
-			exitScrub();
+			if (disposed || currentWsKey() !== startWsKey) return;
+			for (const k of [...revCache.keys()]) {
+				if (k.startsWith(`${path}\0`)) revCache.delete(k);
+			}
+			if (activePath() === path) {
+				setBaseRev(null);
+				exitScrub();
+				setVersion((v) => v + 1);
+			}
 			historyChanged.fire(path);
-			setVersion((v) => v + 1);
 			notify(count ? `Removed ${count} local ${count === 1 ? "snapshot" : "snapshots"} for ${baseName(path)}.` : "No snapshots to remove.");
 		} catch (e: any) {
-			notify(`Could not clear history: ${String(e?.message ?? e)}`, "error");
+			if (!disposed) notify(`Could not clear history: ${String(e?.message ?? e)}`, "error");
 		}
 	};
 
 	const clearWorkspaceHistory = async () => {
-		if (!canClearWorkspaceHistory()) return notify("All workspace folders are read-only.", "error");
+		const startWsKey = currentWsKey();
+		if (!canClearWsNow()) return notify("All workspace folders are read-only.", "error");
 		const picked = await choose(
 			"Clear unpinned local snapshots across writable workspace folders? Pinned checkpoints will be kept.",
 			["Clear workspace history"],
 		);
-		if (picked !== "Clear workspace history") return;
+		if (picked !== "Clear workspace history" || disposed) return;
+		if (currentWsKey() !== startWsKey) return void notify("Workspace changed — local history clear cancelled.");
+		if (!canClearWsNow()) return void notify("All workspace folders are read-only.", "error");
 		try {
 			const count = await backend.historyClear(undefined, true);
+			if (disposed || currentWsKey() !== startWsKey) return;
 			historyChanged.fire("");
 			notify(count ? `Removed ${count} unpinned local ${count === 1 ? "snapshot" : "snapshots"} from workspace history.` : "No unpinned snapshots to remove.");
 		} catch (e: any) {
-			notify(`Could not clear workspace history: ${String(e?.message ?? e)}`, "error");
+			if (!disposed) notify(`Could not clear workspace history: ${String(e?.message ?? e)}`, "error");
 		}
 	};
 
@@ -878,7 +972,7 @@ export function History() {
 					DELETE,
 				];
 		const picked = await chooseFromMenu(rev.label, entries, at);
-		if (!picked || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc) return;
+		if (!picked || disposed || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc) return;
 		if (picked === CMP_CURRENT) void showSnapshot(snap);
 		else if (CMP_PREV && picked === CMP_PREV && olderItem) void compareTwoRevs(itemToRev(olderItem), rev);
 		else if (CMP_BASE && picked === CMP_BASE && base) void compareTwoRevs(base, rev);
@@ -906,7 +1000,7 @@ export function History() {
 			SET_BASE,
 		];
 		const picked = await chooseFromMenu(`${commit.shortSha}: ${commit.subject}`, entries, at);
-		if (!picked || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc) return;
+		if (!picked || disposed || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc) return;
 		if (picked === COMMIT_DIFF) void showCommitDiff(commit);
 		else if (picked === CMP_CURRENT) void showCommitVsCurrent(commit);
 		else if (CMP_BASE && picked === CMP_BASE && base) void compareTwoRevs(base, rev);
@@ -972,6 +1066,49 @@ export function History() {
 		return `${title} · ${formatRelativeTime(item.time)}`;
 	});
 
+	props?.onControllerForTest?.({
+		snapshots,
+		gitCommits,
+		allTimeline,
+		visibleTimeline,
+		chronological,
+		filter,
+		setFilter,
+		scrubMode,
+		scrubKey,
+		scrubberIndex,
+		hasActiveScrub,
+		baseRev,
+		setBaseRev,
+		isWorkspaceFile,
+		isReadOnlyFile,
+		canClearWorkspaceHistory,
+		activeCaption,
+		historyError,
+		activeStats,
+		filterMenuItems,
+		moreMenuItems,
+		attachSlider: (el) => {
+			sliderEl = el;
+		},
+		snapToRev,
+		commitToRev,
+		showSnapshot,
+		showCommitVsCurrent,
+		showCommitDiff,
+		compareTwoRevs,
+		scheduleScrub,
+		switchScrubMode,
+		exitScrub,
+		saveCheckpoint,
+		editSnapshotLabel,
+		togglePinSnapshot,
+		deleteSnapshot,
+		clearFileHistory,
+		clearWorkspaceHistory,
+		refreshAll,
+	});
+
 	return (
 		<div class="panel-body history-panel" data-panel="history">
 			<div class="panel-title">
@@ -1031,341 +1168,363 @@ export function History() {
 			</Show>
 
 			<Show when={activePath()} fallback={<p class="hint">No file open. Open a file to inspect its local snapshots, Git commits, and time-travel scrubber.</p>}>
-				<Show when={baseRev()}>
-					{(base) => (
-						<div class="history-base-banner" role="status">
-							<Icon name="diff" />
-							<span class="history-base-text">
-								Base: <strong>{base().label}</strong> — pick another revision
-							</span>
-							<button type="button" class="link" onClick={compareBaseWithCurrent}>
-								vs Current
-							</button>
-							<button type="button" class="link" onClick={() => setBaseRev(null)}>
-								Cancel
-							</button>
-						</div>
-					)}
-				</Show>
+				{(openPath) => (
+					<>
+						<Show when={baseRev()}>
+							{(base) => (
+								<div class="history-base-banner" role="status">
+									<Icon name="diff" />
+									<span class="history-base-text">
+										Base: <strong>{base().label}</strong> — pick another revision
+									</span>
+									<button type="button" class="link" onClick={compareBaseWithCurrent}>
+										vs Current
+									</button>
+									<button type="button" class="link" onClick={() => setBaseRev(null)}>
+										Cancel
+									</button>
+								</div>
+							)}
+						</Show>
 
-				<Show when={historyError()}>
-					<p class="hint warn" role="alert">
-						The snapshots of {baseName(activePath()!)} could not be read: {historyError()}
-					</p>
-				</Show>
+						<Show when={historyError()}>
+							<p class="hint warn" role="alert">
+								The snapshots of {baseName(openPath())} could not be read: {historyError()}
+							</p>
+						</Show>
 
-				<Show when={chronological().length > 0}>
-					<div class="history-scrubber" role="region" aria-label={`Time-travel scrubber for ${baseName(activePath()!)}`}>
-						<div class="history-scrubber-head">
-							<span class="history-scrubber-title">
-								<Icon name="history" />
-								<span>{scrubberHeaderText(scrubKey(), scrubberIndex(), chronological().length)}</span>
-							</span>
-							<div class="history-mode-toggle" role="group" aria-label="Time-travel diff mode">
-								<button
-									type="button"
-									class={scrubMode() === "step" ? "on" : undefined}
-									aria-pressed={scrubMode() === "step" ? "true" : "false"}
-									title="Show incremental changes at each revision (previous → revision)"
-									onClick={() => switchScrubMode("step")}
-								>
-									Step
-								</button>
-								<button
-									type="button"
-									class={scrubMode() === "current" ? "on" : undefined}
-									aria-pressed={scrubMode() === "current" ? "true" : "false"}
-									title="Compare scrubbed revision against your current buffer with one-click Restore"
-									onClick={() => switchScrubMode("current")}
-								>
-									vs Current
-								</button>
+						<Show when={chronological().length > 0}>
+							<div class="history-scrubber" role="region" aria-label={`Time-travel scrubber for ${baseName(openPath())}`}>
+								<div class="history-scrubber-head">
+									<span class="history-scrubber-title">
+										<Icon name="history" />
+										<span>{scrubberHeaderText(scrubKey(), scrubberIndex(), chronological().length)}</span>
+									</span>
+									<div class="history-mode-toggle" role="group" aria-label="Time-travel diff mode">
+										<button
+											type="button"
+											class={scrubMode() === "step" ? "on" : undefined}
+											aria-pressed={scrubMode() === "step" ? "true" : "false"}
+											title="Show incremental changes at each revision (previous → revision)"
+											onClick={() => switchScrubMode("step")}
+										>
+											Step
+										</button>
+										<button
+											type="button"
+											class={scrubMode() === "current" ? "on" : undefined}
+											aria-pressed={scrubMode() === "current" ? "true" : "false"}
+											title="Compare scrubbed revision against your current buffer with one-click Restore"
+											onClick={() => switchScrubMode("current")}
+										>
+											vs Current
+										</button>
+									</div>
+								</div>
+								<div class="history-scrubber-track">
+									<button
+										type="button"
+										class="history-step-btn"
+										title="Step backward to older revision"
+										aria-label="Older revision"
+										disabled={scrubberIndex() <= 0}
+										onClick={() => scheduleScrub(scrubberIndex() - 1, true)}
+									>
+										<Icon name="chevron-left" />
+									</button>
+									<input
+										ref={sliderEl}
+										type="range"
+										class="history-slider"
+										min={0}
+										max={chronological().length}
+										step={1}
+										value={scrubberIndex()}
+										aria-label="Scrub through file revisions from oldest to current"
+										aria-valuetext={activeCaption()}
+										onInput={(e) => scheduleScrub(Number(e.currentTarget.value), false)}
+									/>
+									<button
+										type="button"
+										class="history-step-btn"
+										title="Step forward to newer revision"
+										aria-label="Newer revision"
+										disabled={scrubberIndex() >= chronological().length}
+										onClick={() => scheduleScrub(scrubberIndex() + 1, true)}
+									>
+										<Icon name="chevron-right" />
+									</button>
+								</div>
+								<div class="history-scrubber-foot">
+									<span class="history-scrubber-caption" title={activeCaption()}>
+										{scrubBusy() ? "Loading revision…" : activeCaption()}
+									</span>
+									<Show when={hasActiveScrub()}>
+										<button type="button" class="link history-scrub-exit" onClick={exitScrub}>
+											Exit
+										</button>
+									</Show>
+								</div>
 							</div>
-						</div>
-						<div class="history-scrubber-track">
-							<button
-								type="button"
-								class="history-step-btn"
-								title="Step backward to older revision"
-								aria-label="Older revision"
-								disabled={scrubberIndex() <= 0}
-								onClick={() => scheduleScrub(scrubberIndex() - 1, true)}
-							>
-								<Icon name="chevron-left" />
-							</button>
-							<input
-								ref={sliderEl}
-								type="range"
-								class="history-slider"
-								min={0}
-								max={chronological().length}
-								step={1}
-								value={scrubberIndex()}
-								aria-label="Scrub through file revisions from oldest to current"
-								aria-valuetext={activeCaption()}
-								onInput={(e) => scheduleScrub(Number(e.currentTarget.value), false)}
-							/>
-							<button
-								type="button"
-								class="history-step-btn"
-								title="Step forward to newer revision"
-								aria-label="Newer revision"
-								disabled={scrubberIndex() >= chronological().length}
-								onClick={() => scheduleScrub(scrubberIndex() + 1, true)}
-							>
-								<Icon name="chevron-right" />
-							</button>
-						</div>
-						<div class="history-scrubber-foot">
-							<span class="history-scrubber-caption" title={activeCaption()}>
-								{scrubBusy() ? "Loading revision…" : activeCaption()}
-							</span>
-							<Show when={hasActiveScrub()}>
-								<button type="button" class="link history-scrub-exit" onClick={exitScrub}>
-									Exit
-								</button>
-							</Show>
-						</div>
-					</div>
-				</Show>
+						</Show>
 
-				<Show
-					when={visibleTimeline().length > 0}
-					fallback={
-						<p class="hint">
-							{reading()
-								? "Reading timeline…"
-								: allTimeline().length > 0
-									? `No entries match "${filterLabel(filter())}".`
-									: `No local snapshots or Git commits for ${baseName(activePath()!)} yet.`}
-						</p>
-					}
-				>
-					<div class="history-list-wrap" ref={listEl}>
-						<Rows role="listbox" label={`History of ${baseName(activePath()!)}`}>
-							<For each={dayGroups()}>
-								{(group) => (
-									<div class="history-day-group" role="group" aria-label={group.label}>
-										<div class="history-day-head" aria-hidden="true">
-											<span class="history-day-label">{group.label}</span>
-											<span class="history-day-count">{group.items.length}</span>
-										</div>
-										<For each={group.items}>
-											{(item) => {
-												if (item.kind === "snapshot") {
-													const snap = item.snap;
-													const rev = () => snapToRev(snap);
-													const isBase = () => baseRev()?.key === rev().key;
-													const isScrubbing = () => scrubKey() === rev().key;
-													const delta = () => formatLineDelta(snap.added, snap.removed);
-													const sub = () => sourceSubtitle(snap);
-													const isSafety = () =>
-														snap.source === "discard" ||
-														snap.source === "replace" ||
-														snap.source === "import" ||
-														snap.source === "restore";
-													return (
-														<Row
-															class={`tree-row history-row${isScrubbing() ? " scrubbing" : ""}${snap.pinned ? " pinned" : ""}`}
-															key={rev().key}
-															selected={isBase() || isScrubbing()}
-															title={`${sourceTitle(snap)}${sub() ? ` (${sub()})` : ""}\n${when(snap.time)} · ${size(snap.size)}\n${
-																baseRev()
-																	? isBase()
-																		? "Click or press Enter to clear compare base."
-																		: `Click or press Enter to compare with ${baseRev()!.label}.`
-																	: "Click to compare against Current; right-click for label, pin, compare, or delete."
-															}`}
-															onActivate={() => {
-																const action = resolveRowActivation(baseRev(), rev().key);
-																if (action === "clear-base") setBaseRev(null);
-																else if (action === "compare-base") void compareTwoRevs(baseRev()!, rev());
-																else void showSnapshot(snap);
-															}}
-															onMenu={(at) => void openSnapshotMenu(snap, at)}
-														>
-															<span class="history-rail" aria-hidden="true">
-																<Show
-																	when={snap.pinned}
-																	fallback={
-																		<span
-																			class={`snap-dot${isSafety() ? " safety" : ""}${snap.source === "manual" ? " manual" : ""}`}
-																		/>
-																	}
+						<Show
+							when={visibleTimeline().length > 0}
+							fallback={
+								<p class="hint">
+									{reading()
+										? "Reading timeline…"
+										: allTimeline().length > 0
+											? `No entries match "${filterLabel(filter())}".`
+											: `No local snapshots or Git commits for ${baseName(openPath())} yet.`}
+								</p>
+							}
+						>
+							<div class="history-list-wrap" ref={listEl}>
+								<Rows role="listbox" label={`History of ${baseName(openPath())}`}>
+									<For each={dayGroups()}>
+										{(group) => (
+											<div class="history-day-group" role="group" aria-label={group.label}>
+												<div class="history-day-head" aria-hidden="true">
+													<span class="history-day-label">{group.label}</span>
+													<span class="history-day-count">{group.items.length}</span>
+												</div>
+												<For each={group.items}>
+													{(item) => {
+														if (item.kind === "snapshot") {
+															const snap = item.snap;
+															const rev = () => snapToRev(snap);
+															const isBase = () => baseRev()?.key === rev().key;
+															const otherBase = () => {
+																const b = baseRev();
+																return b && !isBase() ? b : null;
+															};
+															const isScrubbing = () => scrubKey() === rev().key;
+															const delta = () => formatLineDelta(snap.added, snap.removed);
+															const sub = () => sourceSubtitle(snap);
+															const isSafety = () =>
+																snap.source === "discard" ||
+																snap.source === "replace" ||
+																snap.source === "import" ||
+																snap.source === "restore";
+															return (
+																<Row
+																	class={`tree-row history-row${isScrubbing() ? " scrubbing" : ""}${snap.pinned ? " pinned" : ""}`}
+																	key={rev().key}
+																	selected={isBase() || isScrubbing()}
+																	title={`${sourceTitle(snap)}${sub() ? ` (${sub()})` : ""}\n${when(snap.time)} · ${size(snap.size)}\n${
+																		(() => {
+																			const b = baseRev();
+																			if (!b) return "Click to compare against Current; right-click for label, pin, compare, or delete.";
+																			return isBase()
+																				? "Click or press Enter to clear compare base."
+																				: `Click or press Enter to compare with ${b.label}.`;
+																		})()
+																	}`}
+																	onActivate={() => {
+																		const b = baseRev();
+																		const action = resolveRowActivation(b, rev().key);
+																		if (action === "clear-base") setBaseRev(null);
+																		else if (action === "compare-base" && b) void compareTwoRevs(b, rev());
+																		else void showSnapshot(snap);
+																	}}
+																	onMenu={(at) => void openSnapshotMenu(snap, at)}
 																>
-																	<Icon name="pinned" class="history-pin-icon" />
-																</Show>
-															</span>
-															<span class="history-main">
-																<span class="label">{sourceTitle(snap)}</span>
-																<Show when={sub()}>
-																	<span class="history-sub">{sub()}</span>
-																</Show>
-																<Show when={isBase()}>
-																	<span class="history-base-pill">Base</span>
-																</Show>
-															</span>
-															<span class="history-meta">
-																<Show when={delta()}>
-																	{(d) => (
-																		<span class="history-delta">
-																			<Show when={d().addedText}>
-																				<span class="add">{d().addedText}</span>
-																			</Show>
-																			<Show when={d().removedText}>
-																				<span class="del">{d().removedText}</span>
-																			</Show>
-																		</span>
-																	)}
-																</Show>
-																<span class="history-time">{formatRelativeTime(snap.time)}</span>
-															</span>
-															<span
-																class="history-row-acts"
-																style={baseRev() && !isBase() ? { display: "inline-flex" } : undefined}
-																onClick={(e) => e.stopPropagation()}
+																	<span class="history-rail" aria-hidden="true">
+																		<Show
+																			when={snap.pinned}
+																			fallback={
+																				<span
+																					class={`snap-dot${isSafety() ? " safety" : ""}${snap.source === "manual" ? " manual" : ""}`}
+																				/>
+																			}
+																		>
+																			<Icon name="pinned" class="history-pin-icon" />
+																		</Show>
+																	</span>
+																	<span class="history-main">
+																		<span class="label">{sourceTitle(snap)}</span>
+																		<Show when={sub()}>
+																			<span class="history-sub">{sub()}</span>
+																		</Show>
+																		<Show when={isBase()}>
+																			<span class="history-base-pill">Base</span>
+																		</Show>
+																	</span>
+																	<span class="history-meta">
+																		<Show when={delta()}>
+																			{(d) => (
+																				<span class="history-delta">
+																					<Show when={d().addedText}>
+																						<span class="add">{d().addedText}</span>
+																					</Show>
+																					<Show when={d().removedText}>
+																						<span class="del">{d().removedText}</span>
+																					</Show>
+																				</span>
+																			)}
+																		</Show>
+																		<span class="history-time">{formatRelativeTime(snap.time)}</span>
+																	</span>
+																	<span
+																		class="history-row-acts"
+																		style={otherBase() ? { display: "inline-flex" } : undefined}
+																		onClick={(e) => e.stopPropagation()}
+																	>
+																		<Show
+																			when={otherBase()}
+																			fallback={
+																				<>
+																					<Show when={!isReadOnlyFile()}>
+																						<button
+																							type="button"
+																							tabindex={-1}
+																							title={snap.pinned ? "Unpin checkpoint" : "Pin checkpoint"}
+																							aria-label={snap.pinned ? `Unpin ${rev().label}` : `Pin ${rev().label}`}
+																							onClick={() => void togglePinSnapshot(snap)}
+																						>
+																							<Icon name={snap.pinned ? "pinned" : "pin"} />
+																						</button>
+																					</Show>
+																					<button
+																						type="button"
+																						tabindex={-1}
+																						title={isBase() ? "Clear compare base" : "Compare with… (select as base)"}
+																						aria-label={isBase() ? "Clear compare base" : `Select ${rev().label} as compare base`}
+																						onClick={() => setBaseRev(isBase() ? null : rev())}
+																					>
+																						<Icon name={isBase() ? "close" : "diff"} />
+																					</button>
+																					<Show when={!isReadOnlyFile()}>
+																						<button
+																							type="button"
+																							tabindex={-1}
+																							title="Delete snapshot…"
+																							aria-label={`Delete ${rev().label}`}
+																							onClick={() => void deleteSnapshot(snap)}
+																						>
+																							<Icon name="trash" />
+																						</button>
+																					</Show>
+																				</>
+																			}
+																		>
+																			{(activeBase) => (
+																				<button
+																					type="button"
+																					class="link history-compare-btn"
+																					tabindex={-1}
+																					title={`Compare ${activeBase().label} with ${rev().label}`}
+																					onClick={() => void compareTwoRevs(activeBase(), rev())}
+																				>
+																					Compare
+																				</button>
+																			)}
+																		</Show>
+																	</span>
+																</Row>
+															);
+														}
+
+														const commit = item.commit;
+														const rev = () => commitToRev(commit);
+														const isBase = () => baseRev()?.key === rev().key;
+														const otherBase = () => {
+															const b = baseRev();
+															return b && !isBase() ? b : null;
+														};
+														const isScrubbing = () => scrubKey() === rev().key;
+														return (
+															<Row
+																class={`tree-row history-row history-commit${isScrubbing() ? " scrubbing" : ""}`}
+																key={rev().key}
+																selected={isBase() || isScrubbing()}
+																title={`${commit.shortSha} · ${commit.subject}\n${commit.author ? `${commit.author} · ` : ""}${when(commit.time)}\n${
+																	(() => {
+																		const b = baseRev();
+																		if (!b) return `Click to compare with Current; right-click for commit diff (${commit.shortSha}~1..${commit.shortSha}) or Compare with…`;
+																		return isBase()
+																			? "Click or press Enter to clear compare base."
+																			: `Click or press Enter to compare with ${b.label}.`;
+																	})()
+																}`}
+																onActivate={() => {
+																	const b = baseRev();
+																	const action = resolveRowActivation(b, rev().key);
+																	if (action === "clear-base") setBaseRev(null);
+																	else if (action === "compare-base" && b) void compareTwoRevs(b, rev());
+																	else void showCommitVsCurrent(commit);
+																}}
+																onMenu={(at) => void openCommitMenu(commit, at)}
 															>
-																<Show
-																	when={baseRev() && !isBase()}
-																	fallback={
-																		<>
-																			<Show when={!isReadOnlyFile()}>
+																<span class="history-rail" aria-hidden="true">
+																	<Icon name="git-commit" class="history-commit-icon" />
+																</span>
+																<span class="history-main">
+																	<span class="label">{commit.subject || commit.shortSha}</span>
+																	<span class="history-sha">{commit.shortSha}</span>
+																	<Show when={isBase()}>
+																		<span class="history-base-pill">Base</span>
+																	</Show>
+																</span>
+																<span class="history-meta">
+																	<span class="history-time">{formatRelativeTime(commit.time)}</span>
+																</span>
+																<span
+																	class="history-row-acts"
+																	style={otherBase() ? { display: "inline-flex" } : undefined}
+																	onClick={(e) => e.stopPropagation()}
+																>
+																	<Show
+																		when={otherBase()}
+																		fallback={
+																			<>
 																				<button
 																					type="button"
 																					tabindex={-1}
-																					title={snap.pinned ? "Unpin checkpoint" : "Pin checkpoint"}
-																					aria-label={snap.pinned ? `Unpin ${rev().label}` : `Pin ${rev().label}`}
-																					onClick={() => void togglePinSnapshot(snap)}
+																					title={`View commit diff (${commit.shortSha}~1..${commit.shortSha})`}
+																					aria-label={`View commit diff for ${commit.shortSha}`}
+																					onClick={() => void showCommitDiff(commit)}
 																				>
-																					<Icon name={snap.pinned ? "pinned" : "pin"} />
+																					<Icon name="split-horizontal" />
 																				</button>
-																			</Show>
+																				<button
+																					type="button"
+																					tabindex={-1}
+																					title={isBase() ? "Clear compare base" : "Compare with… (select as base)"}
+																					aria-label={isBase() ? "Clear compare base" : `Select ${commit.shortSha} as compare base`}
+																					onClick={() => setBaseRev(isBase() ? null : rev())}
+																				>
+																					<Icon name={isBase() ? "close" : "diff"} />
+																				</button>
+																			</>
+																		}
+																	>
+																		{(activeBase) => (
 																			<button
 																				type="button"
+																				class="link history-compare-btn"
 																				tabindex={-1}
-																				title={isBase() ? "Clear compare base" : "Compare with… (select as base)"}
-																				aria-label={isBase() ? "Clear compare base" : `Select ${rev().label} as compare base`}
-																				onClick={() => setBaseRev(isBase() ? null : rev())}
+																				title={`Compare ${activeBase().label} with ${commit.shortSha}`}
+																				onClick={() => void compareTwoRevs(activeBase(), rev())}
 																			>
-																				<Icon name={isBase() ? "close" : "diff"} />
+																				Compare
 																			</button>
-																			<Show when={!isReadOnlyFile()}>
-																				<button
-																					type="button"
-																					tabindex={-1}
-																					title="Delete snapshot…"
-																					aria-label={`Delete ${rev().label}`}
-																					onClick={() => void deleteSnapshot(snap)}
-																				>
-																					<Icon name="trash" />
-																				</button>
-																			</Show>
-																		</>
-																	}
-																>
-																	<button
-																		type="button"
-																		class="link history-compare-btn"
-																		tabindex={-1}
-																		title={`Compare ${baseRev()!.label} with ${rev().label}`}
-																		onClick={() => void compareTwoRevs(baseRev()!, rev())}
-																	>
-																		Compare
-																	</button>
-																</Show>
-															</span>
-														</Row>
-													);
-												}
-
-												const commit = item.commit;
-												const rev = () => commitToRev(commit);
-												const isBase = () => baseRev()?.key === rev().key;
-												const isScrubbing = () => scrubKey() === rev().key;
-												return (
-													<Row
-														class={`tree-row history-row history-commit${isScrubbing() ? " scrubbing" : ""}`}
-														key={rev().key}
-														selected={isBase() || isScrubbing()}
-														title={`${commit.shortSha} · ${commit.subject}\n${commit.author ? `${commit.author} · ` : ""}${when(commit.time)}\n${
-															baseRev()
-																? isBase()
-																	? "Click or press Enter to clear compare base."
-																	: `Click or press Enter to compare with ${baseRev()!.label}.`
-																: `Click to compare with Current; right-click for commit diff (${commit.shortSha}~1..${commit.shortSha}) or Compare with…`
-														}`}
-														onActivate={() => {
-															const action = resolveRowActivation(baseRev(), rev().key);
-															if (action === "clear-base") setBaseRev(null);
-															else if (action === "compare-base") void compareTwoRevs(baseRev()!, rev());
-															else void showCommitVsCurrent(commit);
-														}}
-														onMenu={(at) => void openCommitMenu(commit, at)}
-													>
-														<span class="history-rail" aria-hidden="true">
-															<Icon name="git-commit" class="history-commit-icon" />
-														</span>
-														<span class="history-main">
-															<span class="label">{commit.subject || commit.shortSha}</span>
-															<span class="history-sha">{commit.shortSha}</span>
-															<Show when={isBase()}>
-																<span class="history-base-pill">Base</span>
-															</Show>
-														</span>
-														<span class="history-meta">
-															<span class="history-time">{formatRelativeTime(commit.time)}</span>
-														</span>
-														<span
-															class="history-row-acts"
-															style={baseRev() && !isBase() ? { display: "inline-flex" } : undefined}
-															onClick={(e) => e.stopPropagation()}
-														>
-															<Show
-																when={baseRev() && !isBase()}
-																fallback={
-																	<>
-																		<button
-																			type="button"
-																			tabindex={-1}
-																			title={`View commit diff (${commit.shortSha}~1..${commit.shortSha})`}
-																			aria-label={`View commit diff for ${commit.shortSha}`}
-																			onClick={() => void showCommitDiff(commit)}
-																		>
-																			<Icon name="split-horizontal" />
-																		</button>
-																		<button
-																			type="button"
-																			tabindex={-1}
-																			title={isBase() ? "Clear compare base" : "Compare with… (select as base)"}
-																			aria-label={isBase() ? "Clear compare base" : `Select ${commit.shortSha} as compare base`}
-																			onClick={() => setBaseRev(isBase() ? null : rev())}
-																		>
-																			<Icon name={isBase() ? "close" : "diff"} />
-																		</button>
-																	</>
-																}
-															>
-																<button
-																	type="button"
-																	class="link history-compare-btn"
-																	tabindex={-1}
-																	title={`Compare ${baseRev()!.label} with ${commit.shortSha}`}
-																	onClick={() => void compareTwoRevs(baseRev()!, rev())}
-																>
-																	Compare
-																</button>
-															</Show>
-														</span>
-													</Row>
-												);
-											}}
-										</For>
-									</div>
-								)}
-							</For>
-						</Rows>
-					</div>
-				</Show>
+																		)}
+																	</Show>
+																</span>
+															</Row>
+														);
+													}}
+												</For>
+											</div>
+										)}
+									</For>
+								</Rows>
+							</div>
+						</Show>
+					</>
+				)}
 			</Show>
 		</div>
 	);

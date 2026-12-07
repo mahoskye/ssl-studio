@@ -2,13 +2,13 @@
 // is shown with zoom and copy/open actions; other bytes say what they are,
 // how large, and offer OS open/reveal/copy controls. There is nothing here to
 // type into, so nothing here can damage the file.
-import { createEffect, createSignal, Show } from "solid-js";
+import { createEffect, createSignal, Show, snapshot } from "solid-js";
 import { sizeText } from "../../shared/fileKind";
 import { baseName, isInside, relativeTo } from "../../shared/paths";
 import { createAsyncQuery } from "../asyncQuery";
 import { backend } from "../backend";
 import { Icon } from "../Icon";
-import { documents, notify, state } from "../state";
+import { documents, folderForPath, notify, state } from "../state";
 
 const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4] as const;
 
@@ -22,6 +22,13 @@ export function markdownEmbedFor(root: string | null | undefined, path: string):
 		.join("/");
 	const alt = (fileName.replace(/\.[^.]+$/, "") || fileName).replace(/\]/g, "\\]");
 	return `![${alt}](/${encoded})`;
+}
+
+/** Resolves the owning workspace folder root for `path` (multi-root safe) and builds a Markdown image embed. */
+export function markdownEmbedForPath(path: string): string {
+	const ws = snapshot(state).workspace;
+	const root = folderForPath(path, ws)?.path ?? ws?.root;
+	return markdownEmbedFor(root, path);
 }
 
 export function FileView(props: { path: string }) {
@@ -70,7 +77,7 @@ export function FileView(props: { path: string }) {
 		void import("../commands").then((m) => m.copyText(props.path, "Copied file path."));
 	};
 	const copyMarkdownEmbed = () => {
-		const embed = markdownEmbedFor(state.workspace?.root, props.path);
+		const embed = markdownEmbedForPath(props.path);
 		void import("../commands").then((m) => m.copyText(embed, `Copied Markdown embed: ${embed}`));
 	};
 
