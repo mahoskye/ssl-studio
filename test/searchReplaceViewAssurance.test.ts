@@ -1305,6 +1305,8 @@ describe("Seeded Search UI State-Machine [REQ-02][REQ-04][REQ-08][REQ-10][REQ-11
 							if (roots.includes("/ws/ref")) {
 								roots = ["/ws/app"];
 								applyWs();
+								// Drain any loopback WS read frames already queued before /ws/ref was removed.
+								await Bun.sleep(10);
 								// Even if Search is unmounted, stepping must never open /ws/ref
 								const beforeLen = openedPaths.length;
 								stepSearchResult(1);

@@ -587,6 +587,7 @@ async function currentTextFor(path: string): Promise<string> {
 	const at = canonical(path);
 	const open = documents.get(at);
 	if (open && !open.binary) return open.model.getValue();
+	if (!isUntitled(at) && !isInsideWorkspace(at, snapshot(state).workspace)) return "";
 	return backend.read(path).then((r) => (r.binary ? "" : r.text), () => "");
 }
 
@@ -1399,6 +1400,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 			};
 			for (const [path, lines] of list) {
 				if (mine !== placesSeq || !sameWs()) return out;
+				if (!isUntitled(path) && !isInsideWorkspace(path, snapshot(state).workspace)) continue;
 				if (/\.(md|markdown)$/i.test(path)) {
 					const text = await currentTextFor(path);
 					if (!text || mine !== placesSeq || !sameWs()) continue;
@@ -1671,6 +1673,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null }) {
 			};
 			for (const path of req.paths) {
 				if (mine !== safeCacheSeq || !sameWs()) return { mdSpans, planTexts };
+				if (!isUntitled(path) && !isInsideWorkspace(path, snapshot(state).workspace)) continue;
 				const canon = canonical(path);
 				const text = await currentTextFor(path);
 				if (mine !== safeCacheSeq || !sameWs()) return { mdSpans, planTexts };
