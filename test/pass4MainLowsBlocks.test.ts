@@ -257,7 +257,7 @@ describe("Blocks — a region is not given a name that ends its comment early (B
 	test("BlocksView asks the name again, with what was typed, before anything is changed (source only: the view is not mounted in a test)", () => {
 		const src = readSrc("src/view/blocks/BlocksView.tsx");
 		const wrap = between(src, "const wrap = async (n: Node) => {", "const remove = async (n: Node) => {");
-		const refuse = wrap.indexOf("while (name && regionNameRefusal(name)) {\n\t\t\tnotify(regionNameRefusal(name)!);\n\t\t\tname = await ask(\"Name of the new region\", name);\n\t\t}\n\t\tif (!name) return;");
+		const refuse = wrap.indexOf("while (name !== null && regionNameRefusal(name)) {\n\t\t\tnotify(regionNameRefusal(name)!);\n\t\t\tname = await ask(\"Name of the new region\", name);\n\t\t}\n\t\tif (name === null) return;");
 		expect(refuse).toBeGreaterThan(0);
 		expect(refuse).toBeLessThan(wrap.indexOf("replaceLines("));
 		expect(wrap.split("replaceLines(").length).toBe(2);

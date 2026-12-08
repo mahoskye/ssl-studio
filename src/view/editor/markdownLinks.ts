@@ -9,7 +9,7 @@ import { fenced } from "../../shared/catalog";
 import { fileLinks, hrefWritten, linkBeingWritten, linkLeads } from "../../shared/docLinks";
 import { headingAnchor } from "../../shared/docTables";
 import { frontMatter } from "../../shared/frontMatter";
-import { CALLOUT_PRESETS, CALLOUT_SPECS, documentHeadings } from "../../shared/markdownEdit";
+import { CALLOUT_PRESETS, CALLOUT_SPECS, documentHeadings, findHeadingLine } from "../../shared/markdownEdit";
 import { unclosedFenceIn } from "../../shared/markdownFences";
 import { buildDocNameIndex, docByName, lookupInIndex, nameBeingWritten, nameChoices, namedLink, namePlaces } from "../../shared/namedLinks";
 import { baseName, relativeTo } from "../../shared/paths";
@@ -19,7 +19,7 @@ import { extractTags, isLikelyHexColorTag, workspaceTags } from "../../shared/ta
 import { ticketMatcher } from "../../shared/ticketRefs";
 import { backend } from "../backend";
 import { docs } from "../project";
-import { canonical, documents, folderForPath, openFile, state } from "../state";
+import { canonical, documents, folderForPath, openFile, state, workspaceKey } from "../state";
 import { buildRelativeLinkCompletions } from "./cmCompletion";
 import { listWorkspaceImages } from "./imageResolve";
 import { marksFor } from "./markdownLive";
@@ -513,8 +513,46 @@ export function linkifyMentionInText(
 
 /** How a link to a place in the project is told to the editor, which only follows addresses: one of the app's own. */
 const OWN = "ssl-studio-link";
-type Place = { file: string; line?: number; endLine?: number };
+export type Place = { file: string; line?: number; endLine?: number; heading?: string };
 const address = (place: Place) => monaco.Uri.from({ scheme: OWN, path: "/", query: JSON.stringify(place) });
+
+/**
+ * Pure Source-mode wikilink target resolver (`[[Doc]]`, `[[Doc#Heading]]`, `[[#Heading]]`, with optional `|alias`).
+ * Preserves `#Heading` anchors across documents and resolves self-document `[[#Heading]]` links directly to line numbers.
+ */
+export function resolveSourceWikiPlace(
+	rawHref: string,
+	opts: {
+		here: string;
+		primaryRoot?: string | null;
+		docs: readonly DocFile[];
+		headingLine: (name: string) => number | undefined;
+	},
+): { place: Place; tooltip: string } | null {
+	const clean = rawHref.replace(/\\$/, "").trim();
+	if (!clean) return null;
+	const pipe = clean.indexOf("|");
+	const rawTarget = (pipe < 0 ? clean : clean.slice(0, pipe)).replace(/\\$/, "").trim();
+	if (rawTarget.startsWith("#")) {
+		const head = rawTarget.slice(1).trim();
+		if (!head) return null;
+		const line = opts.headingLine(head);
+		return line ? { place: { file: opts.here, line }, tooltip: `Go to #${head}` } : null;
+	}
+	const named = namedLink(clean);
+	const found = named && docByName(named.name, opts.docs, opts.primaryRoot);
+	if (!found) return null;
+	const file = canonical(found.path);
+	const rel = relativeTo(opts.primaryRoot, found.path);
+	if (named.heading) {
+		if (file === opts.here) {
+			const line = opts.headingLine(named.heading);
+			if (line) return { place: { file, line }, tooltip: `Go to #${named.heading}` };
+		}
+		return { place: { file, heading: named.heading }, tooltip: `Open ${rel}#${named.heading}` };
+	}
+	return { place: { file }, tooltip: `Open ${rel}` };
+}
 
 async function readDocTextForCompletion(path: string): Promise<string> {
 	const open = documents.get(canonical(path));
@@ -642,7 +680,7 @@ export function registerMarkdownLinks() {
 					position.lineNumber,
 					position.column + (ctx.closed ? ctx.restLen : 0),
 				);
-				const images = await listWorkspaceImages();
+				const images = await listWorkspaceImages(ownerRoot);
 				const docChoices = root ? nameChoices(files, here, root, all) : [];
 				return {
 					suggestions: [
@@ -754,11 +792,14 @@ export function registerMarkdownLinks() {
 				const after = marks.find((other) => other.kind === "syntax" && other.line === mark.line && other.start === mark.end);
 				const range = new monaco.Range(mark.line, before?.start ?? mark.start, mark.line, after?.end ?? mark.end);
 				if (closes === "]]") {
-					// A link by name leads to the document the name means; one that names none is drawn and leads nowhere.
-					// In a table's row the bar is written after a backslash, which is no part of the name.
-					const named = namedLink(mark.href.replace(/\\$/, ""));
-					const found = named && docByName(named.name, docs(), primaryRoot);
-					if (found) links.push({ range, url: address({ file: canonical(found.path) }), tooltip: `Open ${relativeTo(primaryRoot, found.path)}` });
+					// A link by name leads to the document (and optional `#Heading`) it names; `[[#Heading]]` jumps in-doc.
+					const resolved = resolveSourceWikiPlace(mark.href, {
+						here,
+						primaryRoot,
+						docs: docs(),
+						headingLine,
+					});
+					if (resolved) links.push({ range, url: address(resolved.place), tooltip: resolved.tooltip });
 					continue;
 				}
 				const leads = linkLeads(hrefWritten(mark.href), here, linkRoot);
@@ -785,6 +826,13 @@ export function registerMarkdownLinks() {
 					from.setPosition({ lineNumber: place.line, column: 1 });
 					from.revealLineNearTop(place.line, monaco.editor.ScrollType.Immediate);
 					from.focus();
+				} else if (place.heading) {
+					const startWs = workspaceKey();
+					void readDocTextForCompletion(place.file).then((text) => {
+						if (workspaceKey() !== startWs) return;
+						const line = text ? findHeadingLine(text, place.heading!) : null;
+						void openFile(place.file, line ? { reveal: { line } } : {});
+					});
 				} else void openFile(place.file, place.line ? { reveal: { line: place.line, ...(place.endLine ? { endLine: place.endLine } : {}) } } : {});
 			} catch {
 				// Not one of the addresses made above: nothing to open.

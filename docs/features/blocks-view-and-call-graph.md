@@ -2,7 +2,7 @@
 
 - **Status:** `Active`
 - **Area:** `src/view/blocks/{BlocksView,model,blocksBridge}.*`, `src/view/graph/{GraphView,model,canvas,unfold,load,picture,Finder,Minimap,graphBridge,graphExtra}.*`, `src/view/panels/{Palette,registry}.*`, `src/view/editor/EditorGroup.tsx`, `src/view/lsp/session.ts`, `src/view/{App,commands,style}.*`
-- **Last Verified:** `2026-12-04`
+- **Last Verified:** `2026-12-06`
 - **Related Docs:** [ARCHITECTURE.md](../ARCHITECTURE.md), [LSP-REQUESTS.md](../LSP-REQUESTS.md), [UI-DESIGN.md](../UI-DESIGN.md), [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0003](../adr/0003-the-language-server-owns-ssl.md), [ADR 0007](../adr/0007-design-is-a-requirement.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-the-blocks-view-builds-from-the-tree-the-language-server-sends.md), [ADR 0010](../adr/0010-blocks-and-text-share-one-edit-history.md), [ADR 0011](../adr/0011-large-call-graphs-fold-by-script-and-folder-before-layout.md), [ADR 0027](../adr/0027-ui-polish-standards.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0050](../adr/0050-hide-filter-and-search-bars-behind-ctrl-f.md), [ADR 0054](../adr/0054-formatting-and-indentation-are-opt-in.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Settings, Themes & Customizations](settings-themes-and-customizations.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md)
 
 ---
@@ -139,12 +139,13 @@ Append-only log of changes from the initial design.
 | `2026-12-05` | QA Pass 1 ratchet | 6 QA defects | Split Warm SVG bg, Class/Entry key trap, stale focus Impact, RO/WS async guards, defaults. |
 | `2026-12-05` | QA Pass 2 ratchet | 2 QA + P3 | Omit region/proc closers & filtered entries, keep CodeNode :IF expanded, wrap Impact hdr. |
 | `2026-12-04` | QA Pass 3 ratchet | R1 & R2 | Impact header 130px wrap floor at 720px narrow drawer & synced Collapse all spec prose. |
+| `2026-12-06` | Cycle 2 ratchet | D1-D13,P2,P3 | Reset, portaled Finder+scroll/RO, pill AA, Edit->Find, reactive caps, SVG/RO/races, Solid2. |
 
 ---
 
 ## 6. Verification & Traceability
 
-Default-FAIL traceability matrix. All 64 IDs verified `PASS` on `2026-12-04` by deterministic suites and fresh read-only `qa-evaluator` (Pass 4) including live Chromium wide/narrow light/dark checks.
+Default-FAIL traceability matrix. All 64 IDs verified `PASS` on `2026-12-06` by deterministic suites (including real Solid 2.0.3 mounted view diagnostics) and fresh read-only `qa-evaluator` including 5-point live Chromium checks.
 
 | ID | Status | Layer | Proof / note |
 | --- | --- | --- | --- |

@@ -5,12 +5,13 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { flush } from "solid-js";
+import { createRoot, flush, snapshot } from "solid-js";
 import { BOUNDARY, contrast, TEXT } from "../src/shared/contrast";
 import { normalizeMenuEntries, placeMenu, placeSubmenu } from "../src/shared/contextMenu";
 import { applyMultiSelectClick } from "../src/shared/docSelection";
 import { checkTables } from "../src/shared/docTables";
 import { withFrontMatter } from "../src/shared/frontMatter";
+import { MENU_BAR } from "../src/shared/menuBar";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import { docsExportCapabilities, isActiveWorkDoc } from "../src/shared/projectDocs";
 import { DEFAULT_SETTINGS, type DocFile, type Project } from "../src/shared/protocol";
@@ -21,12 +22,31 @@ import lightTheme from "../src/view/themes/studio-light.json";
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const readSrc = (rel: string) => readFileSync(resolve(REPO_ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 
-// Save/restore globals so tests never pollute other files.
-const origWindow = (globalThis as any).window;
-const origDocument = (globalThis as any).document;
-const origLocation = (globalThis as any).location;
-const origLocalStorage = (globalThis as any).localStorage;
-const origSelf = (globalThis as any).self;
+// Capture ALL global descriptors BEFORE mutating so tests never pollute other files in alphabetical 3-OS CI runs (C2-D12).
+const SAVED_GLOBAL_KEYS = [
+	"window",
+	"document",
+	"location",
+	"localStorage",
+	"self",
+	"navigator",
+	"HTMLElement",
+	"Element",
+	"MutationObserver",
+	"ResizeObserver",
+	"getComputedStyle",
+	"requestAnimationFrame",
+	"cancelAnimationFrame",
+] as const;
+const savedGlobalDescriptors = SAVED_GLOBAL_KEYS.map(
+	(k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const,
+);
+const restoreGlobals = () => {
+	for (const [k, desc] of savedGlobalDescriptors) {
+		if (desc) Object.defineProperty(globalThis, k, desc);
+		else delete (globalThis as any)[k];
+	}
+};
 
 const memStorage = new Map<string, string>();
 if (typeof (globalThis as any).localStorage === "undefined") {
@@ -67,15 +87,42 @@ if (typeof (globalThis as any).document === "undefined") {
 		body: { style: {}, appendChild() {}, removeChild() {} },
 		activeElement: null,
 		getElementById: () => null,
-		createElement: () => ({ style: {}, setAttribute() {}, addEventListener() {}, click() {}, remove() {}, getContext: () => null }),
+		createElement: () => ({ style: {}, setAttribute() {}, addEventListener() {}, removeEventListener() {}, click() {}, remove() {}, getContext: () => null }),
 		querySelector: () => null,
 		querySelectorAll: () => [],
+		addEventListener() {},
+		removeEventListener() {},
 	};
-} else if (typeof (globalThis as any).document.querySelector !== "function") {
-	(globalThis as any).document.querySelector = () => null;
+} else {
+	if (typeof (globalThis as any).document.querySelector !== "function") (globalThis as any).document.querySelector = () => null;
+	if (typeof (globalThis as any).document.addEventListener !== "function") (globalThis as any).document.addEventListener = () => {};
+	if (typeof (globalThis as any).document.removeEventListener !== "function") (globalThis as any).document.removeEventListener = () => {};
 }
 if (typeof (globalThis as any).self === "undefined") {
 	(globalThis as any).self = globalThis;
+}
+if (typeof (globalThis as any).navigator === "undefined") {
+	(globalThis as any).navigator = { platform: "Linux x86_64", userAgent: "bun-test", clipboard: {} };
+}
+if (typeof (globalThis as any).MutationObserver === "undefined") {
+	(globalThis as any).MutationObserver = class {
+		observe() {}
+		disconnect() {}
+	};
+}
+if (typeof (globalThis as any).ResizeObserver === "undefined") {
+	(globalThis as any).ResizeObserver = class {
+		observe() {}
+		unobserve() {}
+		disconnect() {}
+	};
+}
+if (typeof (globalThis as any).requestAnimationFrame === "undefined") {
+	(globalThis as any).requestAnimationFrame = (cb: () => void) => setTimeout(cb, 0) as any;
+	(globalThis as any).cancelAnimationFrame = (id: any) => clearTimeout(id);
+}
+if (typeof (globalThis as any).getComputedStyle === "undefined") {
+	(globalThis as any).getComputedStyle = () => ({ getPropertyValue: () => "" });
 }
 
 const fakeModels = new Map<string, any>();
@@ -227,25 +274,54 @@ mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), () => ({
 	browseWorkspaceFile: async () => null,
 }));
 
-const { connect } = await import("../src/view/backend");
-const { canonical, dismiss, documents, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, openFile, setState, state } = await import("../src/view/state");
+const { connect, disconnectForTest } = await import("../src/view/backend");
+const { closeReview } = await import("../src/view/editor/Review");
+const {
+	canonical,
+	dismiss,
+	documents,
+	forgetKeptRecord,
+	handleRemoteWorkspaceChange,
+	historyChanged,
+	isPrimaryReadOnly,
+	isWorkspaceSettingsReadOnly,
+	openFile,
+	setState,
+	state,
+} = await import("../src/view/state");
 const { useDocAudit, docAuditData } = await import("../src/view/docAudit");
-const { docs, useProject } = await import("../src/view/project");
+const { createFileWithText, docs, newDocIn, useProject } = await import("../src/view/project");
 const { recall, remember } = await import("../src/view/graph/canvas");
+const { DocMark, FileMark } = await import("../src/view/FileMark");
+const { itemsOf } = await import("../src/view/MenuBar");
+const { chooseFromMenu, RowMenu, rowMenuOpen } = await import("../src/view/panels/RowMenu");
 const viewDocs = await import("../src/view/projectDocs");
 const docsPanel = await import("../src/view/panels/Docs");
 
+const origWorkspace = snapshot(state).workspace;
+const origProject = snapshot(state).project;
+const origSettings = structuredClone(snapshot(state).settings);
+
 afterAll(() => {
-	if (origWindow === undefined) delete (globalThis as any).window;
-	else (globalThis as any).window = origWindow;
-	if (origDocument === undefined) delete (globalThis as any).document;
-	else (globalThis as any).document = origDocument;
-	if (origLocation === undefined) delete (globalThis as any).location;
-	else (globalThis as any).location = origLocation;
-	if (origLocalStorage === undefined) delete (globalThis as any).localStorage;
-	else (globalThis as any).localStorage = origLocalStorage;
-	if (origSelf === undefined) delete (globalThis as any).self;
-	else (globalThis as any).self = origSelf;
+	closeReview();
+	for (const n of [...state.messages]) dismiss(n.id);
+	for (const doc of [...documents.values()]) {
+		if (!doc.binary) doc.model.dispose();
+	}
+	documents.clear();
+	forgetKeptRecord();
+	disconnectForTest();
+	setState((s) => {
+		s.workspace = origWorkspace;
+		s.project = origProject;
+		s.settings = structuredClone(origSettings);
+		s.groups = [{ tabs: [], active: null }];
+		s.activeGroup = 0;
+		s.centerView = "editors";
+		s.dirty = {};
+	});
+	flush();
+	restoreGlobals();
 });
 
 async function withMockBackend<T>(
@@ -276,6 +352,7 @@ async function withMockBackend<T>(
 		await connect();
 		return await fn();
 	} finally {
+		disconnectForTest();
 		server.stop(true);
 		(globalThis as any).location = savedLoc;
 	}
@@ -295,11 +372,13 @@ const BASE_PROJECT: Project = {
 };
 
 function resetViewState(opts?: { readOnly?: boolean; workspaceFile?: string; workspaceFileReadOnly?: boolean }) {
+	closeReview();
 	for (const n of [...state.messages]) dismiss(n.id);
 	for (const doc of [...documents.values()]) {
 		if (!doc.binary) doc.model.dispose();
 	}
 	documents.clear();
+	forgetKeptRecord();
 	askHandler = () => null;
 	chooseHandler = () => null;
 	quickPickHandler = () => null;
@@ -311,7 +390,10 @@ function resetViewState(opts?: { readOnly?: boolean; workspaceFile?: string; wor
 			...(opts?.workspaceFile ? { workspaceFile: opts.workspaceFile } : {}),
 		};
 		s.project = { ...BASE_PROJECT };
-		s.settings = { ...DEFAULT_SETTINGS };
+		s.settings = structuredClone(DEFAULT_SETTINGS);
+		s.groups = [{ tabs: [], active: null }];
+		s.activeGroup = 0;
+		s.centerView = "editors";
 		s.dirty = {};
 		s.info = { host: "browser", platform: "linux", version: "0.0.0", user: "qa" } as any;
 		s.treeVersion = 1;
@@ -538,7 +620,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		expect(saveDocx).toContain("const startRoot = state.workspace.root");
 		expect(saveDocx).toContain("isPathReadOnly(dest)");
 		expect(saveDocx.indexOf("isPathReadOnly(dest)")).toBeLessThan(saveDocx.indexOf("Overwrite file"));
-		expect(saveDocx).toContain("state.workspace.root !== startRoot");
+		expect(saveDocx).toMatch(/sameWorkspace\(startRoot,|state\.workspace\.root !== startRoot/);
 
 		const impLegacy = src.slice(src.indexOf("export async function importLegacyDoc("), src.indexOf("export async function importDocxDrop("));
 		expect(impLegacy).toContain("const startRoot = root()");
@@ -546,7 +628,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 
 		const impDrop = src.slice(src.indexOf("export async function importDocxDrop("), src.indexOf("export async function onboardBrownfieldWorkspace("));
 		expect(impDrop).toContain("const startRoot = root()");
-		expect(impDrop).toContain("root() !== startRoot");
+		expect(impDrop).toMatch(/sameWorkspace\(startRoot,|root\(\) !== startRoot/);
 	});
 
 	test("B10 [ERR-11][CTR-10]: Docs.tsx uses .docs-truncation-bar matching style.css", () => {
@@ -566,17 +648,21 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		const headerEnd = docsSrc.indexOf('<Show when={state.project?.description}>');
 		const header = docsSrc.slice(headerStart, headerEnd);
 		expect(header).toContain("openReleaseReadiness()");
-		// Must not wrap Release Readiness solely inside !isPrimaryReadOnly() without a fallback RO menu
-		const roMenuCount = (header.match(/openReleaseReadiness\(\)/g) ?? []).length;
-		expect(roMenuCount).toBeGreaterThanOrEqual(2);
+		expect(header).toContain("buildDocsHeaderMenuItems()");
+		// Both writable menu (buildDocsHeaderMenuItems) and RO Primary fallback menu expose openReleaseReadiness()
+		expect(docsSrc.slice(docsSrc.indexOf("export function buildDocsHeaderMenuItems("), headerEnd).match(/openReleaseReadiness\(\)/g)?.length).toBeGreaterThanOrEqual(2);
 	});
 
 	test("WCAG AA 27-theme contrast [REQ-02][REQ-03][REQ-04]: Docs badges, archived pill, tone-off labels, and project-file-meta pass >= 4.5:1 across all 27 themes", () => {
 		const css = readSrc("src/view/style.css");
 
-		// Verify fixed CSS rules remove sub-AA opacity reductions & muted-on-muted archived badge
-		const archRule = css.slice(css.indexOf(".doc-archived-badge {"), css.indexOf("}", css.indexOf(".doc-archived-badge {")) + 1);
+		// Verify fixed CSS rules remove sub-AA opacity reductions, muted-on-muted archived badge, and .tree-row .meta specificity override (C2-P2-1)
+		const archIdx = css.indexOf(".tree-row .meta.doc-archived-badge,");
+		expect(archIdx, ".tree-row .meta.doc-archived-badge beats .tree-row .meta (0,2,0)").toBeGreaterThan(-1);
+		const archRule = css.slice(archIdx, css.indexOf("}", archIdx) + 1);
+		expect(archRule).toContain(".doc-archived-badge {");
 		expect(archRule).toContain("color: var(--fg)");
+		expect(archRule).toContain("background: color-mix(in srgb, var(--muted) 14%, var(--side-bg))");
 
 		const rowMetaRule = css.slice(css.indexOf(".doc-row .project-file-meta {"), css.indexOf("}", css.indexOf(".doc-row .project-file-meta {")) + 1);
 		expect(rowMetaRule).not.toContain("opacity:");
@@ -593,6 +679,19 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		// D2: .group-head .folder must not drop below WCAG AA 4.5:1 via sub-AA opacity
 		const folderRule = css.slice(css.indexOf(".group-head .folder {"), css.indexOf("}", css.indexOf(".group-head .folder {")) + 1);
 		expect(folderRule).not.toContain("opacity:");
+
+		// C2-D11 & C2-P2-1: .tree-row .meta.doc-release-pill outranks .tree-row .meta (0,2,0), uses opaque tinted --side-bg + --accent, and Docs.tsx sets no conflicting inline style
+		const pillIdx = css.indexOf(".tree-row .meta.doc-release-pill,");
+		expect(pillIdx, ".tree-row .meta.doc-release-pill beats .tree-row .meta (0,2,0)").toBeGreaterThan(-1);
+		const pillRule = css.slice(pillIdx, css.indexOf("}", pillIdx) + 1);
+		expect(pillRule).toContain("\n.doc-release-pill {");
+		expect(pillRule).toContain("color: var(--accent)");
+		expect(pillRule).toContain("var(--side-bg)");
+		expect(pillRule).not.toContain("transparent");
+		const docsTsx = readSrc("src/view/panels/Docs.tsx");
+		const pillTagIdx = docsTsx.indexOf('class="meta doc-release-pill"');
+		expect(pillTagIdx).toBeGreaterThan(-1);
+		expect(docsTsx.slice(pillTagIdx, docsTsx.indexOf(">", pillTagIdx) + 1)).not.toContain("style=");
 
 		const parseHex = (h: string): [number, number, number] => {
 			const s = h.replace("#", "");
@@ -637,7 +736,12 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 
 		for (const { name, s } of themes) {
 			expect(contrast(s.accent, mix(s.accent, 10, s.sideBg)), `${name} .docs-tag-active`).toBeGreaterThanOrEqual(TEXT);
-			expect(contrast(s.accent, mix(s.accent, 8, s.sideBg)), `${name} .doc-release-pill`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.accent, mix(s.accent, 8, s.sideBg)), `${name} .doc-release-pill (opaque across normal/selected/active)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.accent, s.selected), `${name} .doc-status.tone-active on --selected`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.accent, mix(s.accent, 8, s.sideBg)), `${name} .doc-status.tone-active on .active-ticket`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.ok, s.selected), `${name} .doc-status.tone-done on --selected`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.muted, s.selected), `${name} .doc-status.tone-off on --selected`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.fg, mix(s.muted, 14, s.selected)), `${name} .doc-archived-badge on --selected`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.fg, mix(s.muted, 14, s.sideBg)), `${name} .doc-archived-badge`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.ok, s.sideBg), `${name} .doc-status.tone-done`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.accent, s.sideBg), `${name} .doc-status.tone-active`).toBeGreaterThanOrEqual(TEXT);
@@ -805,7 +909,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			expect(e, `${endNeedle} exists`).toBeGreaterThan(s);
 			const fn = pdSrc.slice(s, e);
 			expect(fn, `${startNeedle} captures startRoot`).toContain("startRoot");
-			expect(fn, `${startNeedle} checks root !== startRoot`).toMatch(/root(?:\(\))? !== startRoot/);
+			expect(fn, `${startNeedle} guards workspace switch`).toMatch(/sameWorkspace\(startRoot,|root(?:\(\))? !== startRoot/);
 		}
 	});
 
@@ -960,10 +1064,11 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		expect(e).toBeGreaterThan(s);
 		const block = docsSrc.slice(s, e);
 		expect(block).toContain("startRoot");
-		expect(block).toContain("!== startRoot");
+		const guardIdx = Math.max(block.indexOf("sameWorkspace(startRoot,"), block.indexOf("!== startRoot"));
+		expect(guardIdx).toBeGreaterThan(-1);
 		expect(block.indexOf("startRoot")).toBeLessThan(block.indexOf("await quickPick"));
-		expect(block.indexOf("!== startRoot")).toBeGreaterThan(block.indexOf("await quickPick"));
-		expect(block.indexOf("!== startRoot")).toBeLessThan(block.indexOf("exportReleaseBundle("));
+		expect(guardIdx).toBeGreaterThan(block.indexOf("await quickPick"));
+		expect(guardIdx).toBeLessThan(block.indexOf("exportReleaseBundle("));
 	});
 
 	test("D11 [CTR-07][STATE-02][REQ-21]: exportDeploymentManifest ('docx') aborts if workspace switches while expanding rollback transclusion", async () => {
@@ -1140,7 +1245,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			expect(e, `${endNeedle} exists`).toBeGreaterThan(s);
 			const fn = pdSrc.slice(s, e);
 			expect(fn, `${startNeedle} captures startRoot/wsRoot`).toMatch(/startRoot|wsRoot/);
-			expect(fn, `${startNeedle} guards !== startRoot/wsRoot`).toMatch(/!== (?:startRoot|wsRoot)/);
+			expect(fn, `${startNeedle} guards workspace switch`).toMatch(/sameWorkspace\((?:startRoot|wsRoot),|!== (?:startRoot|wsRoot)/);
 		}
 
 		// P3: saveExportFile uses static inApp and guards browser fallback after async content()
@@ -1149,9 +1254,9 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			pdSrc.indexOf("async function rasterizeVectorAndWebpImagesForDocx("),
 		);
 		expect(saveExp).not.toContain('await import("./backend")');
-		expect(saveExp.lastIndexOf("!== startRoot")).toBeGreaterThan(saveExp.indexOf("fallbackDest"));
+		expect(Math.max(saveExp.lastIndexOf("!== startRoot"), saveExp.lastIndexOf("sameWorkspace(startRoot"))).toBeGreaterThan(saveExp.indexOf("fallbackDest"));
 
-		// P3: Docs.tsx bulk loops break cleanly if workspace switches mid-batch
+		// P3 & C2-P2-5: Docs.tsx bulk loops break cleanly if workspace switches mid-batch (including workspaceKey changes)
 		const docsSrc = readSrc("src/view/panels/Docs.tsx");
 		for (const [startNeedle, endNeedle] of [
 			["const bulkSetStatus = async () => {", "const bulkAddTag = async () => {"],
@@ -1162,7 +1267,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			const s = docsSrc.indexOf(startNeedle);
 			const e = docsSrc.indexOf(endNeedle, s);
 			const fn = docsSrc.slice(s, e);
-			expect(fn, `${startNeedle} breaks mid-loop on root switch`).toContain("if (state.workspace?.root !== startRoot) break;");
+			expect(fn, `${startNeedle} breaks mid-loop on workspace/key switch`).toContain("if (!sameWorkspace(startRoot, startWsKey)) break;");
 		}
 	});
 
@@ -1234,34 +1339,34 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			["async function rowMenu(", "function ItemRow("],
 			["async function headMenu(", "const folderOf ="],
 			["const openBulkMenu = async (", "const panelCtx:"],
-			["const askAgentToReconcile = () => {", "const [filter, setFilter]"],
+			["const askAgentToReconcile = () => {", "const filterCtrl = createDocsFilterController();"],
 		] as const) {
 			const s = docsSrc.indexOf(startNeedle);
 			const e = docsSrc.indexOf(endNeedle, s);
 			expect(s, `${startNeedle} exists`).toBeGreaterThan(-1);
 			expect(e, `${endNeedle} exists`).toBeGreaterThan(s);
 			const fn = docsSrc.slice(s, e);
-			expect(fn, `${startNeedle} guards root switch`).toMatch(/!== (?:startRoot|root)/);
+			expect(fn, `${startNeedle} guards root switch`).toMatch(/sameWorkspace\((?:startRoot|root),|!== (?:startRoot|root)/);
 		}
-		// Tag onMenu guards startRoot after chooseFromMenu
+		// Tag onMenu guards sameWorkspace(startRoot, startWsKey) after chooseFromMenu
 		const tagMenuStart = docsSrc.indexOf("const RENAME_TAG =");
 		const tagMenuEnd = docsSrc.indexOf("</Row>", tagMenuStart);
-		expect(docsSrc.slice(tagMenuStart - 160, tagMenuEnd)).toContain("!== startRoot");
+		expect(docsSrc.slice(tagMenuStart - 160, tagMenuEnd)).toContain("sameWorkspace(startRoot, startWsKey)");
 
 		// archiveAllDoneTickets & bulkArchive guard activeTicket clear and post-loop state/notify on root switch
 		const archAll = docsSrc.slice(
 			docsSrc.indexOf("async function archiveAllDoneTickets("),
 			docsSrc.indexOf("async function rowMenu("),
 		);
-		expect(archAll).toMatch(/state\.workspace\?\.root === root[\s\S]*?saveSetting\(\{ activeTicket: null \}/);
-		expect(archAll.slice(archAll.lastIndexOf("if (archived) {") - 80, archAll.lastIndexOf("if (archived) {"))).toContain("!== root");
+		expect(archAll).toMatch(/(?:state\.workspace\?\.root === root|sameWorkspace\(root,)[\s\S]*?!isWorkspaceSettingsReadOnly\(\)[\s\S]*?saveSetting\(\{ activeTicket: null \}/);
+		expect(archAll.slice(archAll.lastIndexOf("if (archived) {") - 80, archAll.lastIndexOf("if (archived) {"))).toMatch(/sameWorkspace\(root,|!== root/);
 
 		const bulkArch = docsSrc.slice(
 			docsSrc.indexOf("const bulkArchive = async () => {"),
 			docsSrc.indexOf("const focusedTicketPaths ="),
 		);
-		expect(bulkArch).toMatch(/state\.workspace\?\.root === root[\s\S]*?saveSetting\(\{ activeTicket: null \}/);
-		expect(bulkArch.slice(bulkArch.lastIndexOf("if (archivedOriginals.size)") - 80, bulkArch.lastIndexOf("if (archivedOriginals.size)"))).toContain("!== root");
+		expect(bulkArch).toMatch(/(?:state\.workspace\?\.root === root|sameWorkspace\(root,)[\s\S]*?!isWorkspaceSettingsReadOnly\(\)[\s\S]*?saveSetting\(\{ activeTicket: null \}/);
+		expect(bulkArch.slice(bulkArch.lastIndexOf("if (archivedOriginals.size)") - 80, bulkArch.lastIndexOf("if (archivedOriginals.size)"))).toMatch(/sameWorkspace\(root,|!== root/);
 
 		// All 7 working-doc command pickers in commands.ts guard startRoot across quickPick/ask/choose
 		const cmdSrc = readSrc("src/view/commands.ts");
@@ -1352,13 +1457,13 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			pdSrc.indexOf("export async function pickActiveTicket("),
 		);
 		expect(setActive).toContain("startRoot");
-		expect(setActive).toContain("!== startRoot");
+		expect(setActive).toMatch(/sameWorkspace\(startRoot,|!== startRoot/);
 
 		const fp = pdSrc.slice(
 			pdSrc.indexOf("async function followPaths("),
 			pdSrc.indexOf("async function followPlanPaths("),
 		);
-		expect(fp).toContain("if (!state.workspace || root() !== wsRoot) return;");
+		expect(fp).toMatch(/if \(!sameWorkspace\(wsRoot, startWsKey\)\) return;|if \(!state\.workspace \|\| root\(\) !== wsRoot\) return;/);
 		expect(fp).not.toContain("if (before === null || !state.workspace || root() !== wsRoot) continue;");
 	});
 });
@@ -1887,5 +1992,1174 @@ describe("5. View Source-Invariant Contracts [REQ-17][REQ-18][CTR-08][CTR-10][CT
 		expect(rowMenuSrc).toContain("placeMenu(");
 		expect(rowMenuSrc).toContain("placeSubmenu(");
 		expect(rowMenuSrc).toContain('"resize"');
+	});
+});
+
+// =============================================================================
+// 6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & Async Ratchets
+// =============================================================================
+
+describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & Async Ratchets", () => {
+	test("C2-D12 [REQ-02][REQ-04][STATE-02][STATE-09]: real Solid 2.0.3 createRoot mounts of Docs, RowMenu, FileMark, DocMark, useProject, and useDocAudit emit zero Solid dev diagnostics", async () => {
+		const warnings: string[] = [];
+		const errors: string[] = [];
+		const origWarn = console.warn;
+		const origErr = console.error;
+		console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+		console.error = (...args: unknown[]) => errors.push(args.map(String).join(" "));
+		try {
+			await withMockBackend(
+				(method) => {
+					if (method === "docs") {
+						return [
+							{ path: `${ROOT}/README.md`, name: "README.md", group: "project", exists: true, title: "Lab Project" },
+							{ path: `${ROOT}/docs/tickets/LIMS-10.md`, name: "LIMS-10.md", group: "tickets", exists: true, ticket: "LIMS-10", title: "Sample Routing", status: "in progress", tags: ["lims"] },
+						];
+					}
+					if (method === "docsTruncated") return [];
+					if (method === "docAudit") return { issues: [], unusedAttachments: [], openTasks: [], staleDocs: [] };
+					if (method === "settings") return { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, problems: [] };
+					return null;
+				},
+				async () => {
+					let disposeAll: (() => void) | undefined;
+					createRoot((dispose) => {
+						disposeAll = dispose;
+						useProject();
+						useDocAudit();
+						docsPanel.Docs();
+						RowMenu();
+						FileMark({ name: "main.ssl" });
+						DocMark({ file: { path: `${ROOT}/docs/tickets/LIMS-10.md`, name: "LIMS-10.md", group: "tickets", exists: true } as DocFile });
+					});
+					try {
+						flush();
+						await new Promise((r) => setTimeout(r, 220));
+						setState((s) => {
+							s.treeVersion += 1;
+							s.settings.templatesFolder = "custom-tpl";
+						});
+						flush();
+						await new Promise((r) => setTimeout(r, 220));
+					} finally {
+						disposeAll?.();
+					}
+				},
+			);
+		} finally {
+			console.warn = origWarn;
+			console.error = origErr;
+		}
+		expect(warnings).toEqual([]);
+		expect(errors).toEqual([]);
+	});
+
+	test("C2-D2 [KNOB-03][STATE-02][REQ-02][ERR-02]: useProject() and Docs docsTruncated react immediately to state.settings.templatesFolder changes, and custom templatesFolder drives RO gating", async () => {
+		let docsCalls = 0;
+		let truncCalls = 0;
+		await withMockBackend(
+			(method) => {
+				if (method === "docs") {
+					docsCalls++;
+					return [];
+				}
+				if (method === "docsTruncated") {
+					truncCalls++;
+					return [];
+				}
+				return null;
+			},
+			async () => {
+				let stop: (() => void) | undefined;
+				createRoot((dispose) => {
+					stop = dispose;
+					useProject();
+					docsPanel.Docs();
+				});
+				try {
+					flush();
+					await new Promise((r) => setTimeout(r, 220));
+					const baseDocs = docsCalls;
+					const baseTrunc = truncCalls;
+					expect(baseDocs).toBeGreaterThanOrEqual(1);
+					expect(baseTrunc).toBeGreaterThanOrEqual(1);
+
+					setState((s) => {
+						s.settings.templatesFolder = "custom-tpl";
+					});
+					flush();
+					await new Promise((r) => setTimeout(r, 220));
+					expect(docsCalls).toBeGreaterThan(baseDocs);
+					expect(truncCalls).toBeGreaterThan(baseTrunc);
+				} finally {
+					stop?.();
+				}
+			},
+		);
+
+		// Custom templatesFolder inside a nested RO subfolder hides "Customize templates…" even when default docs/templates is writable
+		setState((s) => {
+			s.workspace = {
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/locked-tpl`, name: "locked-tpl", readOnly: true },
+				],
+			};
+			s.settings.templatesFolder = "locked-tpl";
+		});
+		flush();
+		const labelsLocked = docsPanel
+			.buildDocsHeaderMenuItems({ inApp: true })
+			.filter((e): e is { label: string; run: () => void } => e !== "separator")
+			.map((e) => e.label);
+		expect(labelsLocked).not.toContain("Customize templates…");
+
+		setState((s) => {
+			s.settings.templatesFolder = "writable-tpl";
+		});
+		flush();
+		const labelsWritable = docsPanel
+			.buildDocsHeaderMenuItems({ inApp: true })
+			.filter((e): e is { label: string; run: () => void } => e !== "separator")
+			.map((e) => e.label);
+		expect(labelsWritable).toContain("Customize templates…");
+	});
+
+	test("C2-D3 [REQ-02][REQ-15][KNOB-06][STATE-05][CTR-07]: Docs filter state resets on full workspace switch (even with same Primary root), preserves on live mutation, and auto-clears deleted activeTag", async () => {
+		let curDocs: DocFile[] = [
+			{ path: `${ROOT}/docs/tickets/LIMS-1.md`, name: "LIMS-1.md", group: "tickets", exists: true, ticket: "LIMS-1", status: "open", release: "v2.0", tags: ["lims", "urgent"] },
+		];
+		let truncResponse: { folder: string; limit: number; total: number }[] = [{ folder: "docs", limit: 500, total: 505 }];
+		await withMockBackend(
+			(method) => {
+				if (method === "docs") return curDocs;
+				if (method === "docsTruncated") return truncResponse;
+				if (method === "settings") return { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, problems: [] };
+				if (method === "project") return { ...BASE_PROJECT };
+				return null;
+			},
+			async () => {
+				const wsAB = {
+					id: "ws-ab",
+					root: ROOT,
+					name: "proj + b",
+					folders: [
+						{ path: ROOT, name: "proj", primary: true },
+						{ path: "/ws/b", name: "b" },
+					],
+				};
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+				});
+				flush();
+
+				let stop: (() => void) | undefined;
+				let ctrl!: ReturnType<typeof docsPanel.createDocsFilterController>;
+				createRoot((dispose) => {
+					stop = dispose;
+					useProject();
+					ctrl = docsPanel.createDocsFilterController();
+				});
+				try {
+					flush();
+					await new Promise((r) => setTimeout(r, 220));
+					expect(docs().length).toBe(1);
+
+					ctrl.setFilter("sample");
+					ctrl.setMode("active");
+					ctrl.setReleaseFilter("v2.0");
+					ctrl.setActiveTag("lims");
+					ctrl.setSelectedPaths(new Set([`${ROOT}/docs/tickets/LIMS-1.md`]));
+					ctrl.setAnchorPath(`${ROOT}/docs/tickets/LIMS-1.md`);
+					flush();
+					expect(ctrl.filter()).toBe("sample");
+					expect(ctrl.mode()).toBe("active");
+					expect(ctrl.activeTag()).toBe("lims");
+					expect(ctrl.releaseFilter()).toBe("v2.0");
+
+					// 1. Live multi-root mutation (`reason: "mutation"` adding secondary folder): MUST preserve active UI filters!
+					const wsABD = {
+						...wsAB,
+						folders: [...wsAB.folders, { path: "/ws/d", name: "d" }],
+					};
+					await handleRemoteWorkspaceChange(wsABD, "mutation");
+					flush();
+					expect(ctrl.filter()).toBe("sample");
+					expect(ctrl.mode()).toBe("active");
+					expect(ctrl.activeTag()).toBe("lims");
+					expect(ctrl.releaseFilter()).toBe("v2.0");
+
+					// 2. Removing the last document carrying `activeTag` auto-clears `activeTag` cleanly (never stranded empty)
+					curDocs = [
+						{ path: `${ROOT}/docs/tickets/LIMS-1.md`, name: "LIMS-1.md", group: "tickets", exists: true, ticket: "LIMS-1", status: "open", release: "v2.0", tags: ["urgent"] },
+					];
+					setState((s) => {
+						s.treeVersion += 1;
+					});
+					flush();
+					await new Promise((r) => setTimeout(r, 220));
+					flush();
+					expect(ctrl.activeTag()).toBeNull();
+
+					// Re-arm activeTag & filter before full workspace reset keeping the SAME Primary root `[A, B] -> [A, C]`
+					ctrl.setFilter("keep-me-cleared");
+					ctrl.setMode("problems");
+					ctrl.setActiveTag("urgent");
+					ctrl.setSelectedPaths(new Set([`${ROOT}/docs/tickets/LIMS-1.md`]));
+					flush();
+
+					const wsAC = {
+						id: "ws-ac",
+						root: ROOT,
+						name: "proj + c",
+						folders: [
+							{ path: ROOT, name: "proj", primary: true },
+							{ path: "/ws/c", name: "c" },
+						],
+					};
+					truncResponse = [];
+					await handleRemoteWorkspaceChange(wsAC, "reset");
+					flush();
+					expect(ctrl.filter()).toBe("");
+					expect(ctrl.filterBox.shown()).toBe(false);
+					expect(ctrl.mode()).toBe("all");
+					expect(ctrl.activeTag()).toBeNull();
+					expect(ctrl.releaseFilter()).toBe("");
+					expect(ctrl.selectedPaths().size).toBe(0);
+					expect(ctrl.getAnchorPath()).toBeNull();
+					expect(ctrl.truncated()).toEqual([]);
+				} finally {
+					stop?.();
+				}
+			},
+		);
+	});
+
+	test("C2-D4 [ERR-02][CTR-06][REQ-02][REQ-10][REQ-16][REQ-20][REQ-21]: nested Read-Only subfolders inside writable Primary accurately gate header menu, catalog Update, desktop exports, schema SQL, and archive counts", () => {
+		// Case 1: Only `docs/` is nested-RO; `design/` and `schema/` remain writable
+		setState((s) => {
+			s.workspace = {
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/docs`, name: "docs", readOnly: true },
+				],
+			};
+		});
+		flush();
+		const labelsDesktop = docsPanel
+			.buildDocsHeaderMenuItems({ inApp: true })
+			.filter((e): e is { label: string; run: () => void } => e !== "separator")
+			.map((e) => e.label);
+		// Writable design/ and schema/ stay available!
+		expect(labelsDesktop).toContain("New plan…");
+		expect(labelsDesktop).toContain("Generate table doc from SQL…");
+		expect(labelsDesktop).toContain("Update catalogs");
+		expect(labelsDesktop).toContain("Release Readiness…");
+		// Nested-RO docs/ & docs/exports items are hidden on desktop
+		expect(labelsDesktop).not.toContain("New ticket…");
+		expect(labelsDesktop).not.toContain("New document…");
+		expect(labelsDesktop).not.toContain("Export Release Bundle…");
+		expect(labelsDesktop).not.toContain("Export Traceability Matrix (RTM)…");
+		// Browser host still allows Blob Release Bundle & RTM downloads
+		const labelsBrowser = docsPanel
+			.buildDocsHeaderMenuItems({ inApp: false })
+			.filter((e): e is { label: string; run: () => void } => e !== "separator")
+			.map((e) => e.label);
+		expect(labelsBrowser).toContain("Export Release Bundle…");
+		expect(labelsBrowser).toContain("Export Traceability Matrix (RTM)…");
+
+		// Catalog Update helper stays true when a stale catalog sits in writable `schema/` even though `docs/` is RO
+		expect(
+			docsPanel.canUpdateCatalogIssues([
+				{ level: "warn", path: `${ROOT}/docs/INDEX.md`, text: "stale docs", fix: { kind: "catalogs" } },
+				{ level: "warn", path: `${ROOT}/schema/INDEX.md`, text: "stale schema", fix: { kind: "catalogs" } },
+			]),
+		).toBe(true);
+		expect(
+			docsPanel.canUpdateCatalogIssues([
+				{ level: "warn", path: `${ROOT}/docs/INDEX.md`, text: "stale docs", fix: { kind: "catalogs" } },
+			]),
+		).toBe(false);
+
+		// Case 2: Only `schema/database` is nested-RO -> hides "Generate table doc from SQL…" while keeping other schema kinds
+		setState((s) => {
+			s.workspace = {
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/schema/database`, name: "database", readOnly: true },
+				],
+			};
+		});
+		flush();
+		const labelsSchemaDbRo = docsPanel
+			.buildDocsHeaderMenuItems({ inApp: true })
+			.filter((e): e is { label: string; run: () => void } => e !== "separator")
+			.map((e) => e.label);
+		expect(labelsSchemaDbRo).not.toContain("Generate table doc from SQL…");
+		expect(labelsSchemaDbRo).toContain("New ticket…");
+
+		// Case 3: Only `docs/tickets/archive` is nested-RO -> hasArchivableDoneTickets === false & countArchivableDocs excludes tickets (but keeps writable spec)
+		setState((s) => {
+			s.workspace = {
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/docs/tickets/archive`, name: "archive", readOnly: true },
+				],
+			};
+		});
+		flush();
+		const doneTicket: DocFile = { path: `${ROOT}/docs/tickets/LIMS-9.md`, name: "LIMS-9.md", group: "tickets", exists: true, ticket: "LIMS-9", status: "done" };
+		const activeSpec: DocFile = { path: `${ROOT}/docs/specs/due.md`, name: "due.md", group: "specs", exists: true, status: "draft" };
+		expect(docsPanel.hasArchivableDoneTickets([doneTicket])).toBe(false);
+		expect(docsPanel.countArchivableDocs([doneTicket])).toBe(0);
+		expect(docsPanel.countArchivableDocs([doneTicket, activeSpec])).toBe(1);
+	});
+
+	test("C2-D5 [ERR-02][CTR-06][REQ-07][REQ-19][REQ-20][REQ-21]: MenuBar itemsOf disables active-file, Primary, and nested-RO Working Docs mutating commands while preserving read-only-safe actions", () => {
+		const flattenMenu = (entries: ReturnType<typeof itemsOf>) => {
+			const map = new Map<string, { label: string; why?: string }>();
+			const walk = (list: ReturnType<typeof itemsOf>) => {
+				for (const item of list) {
+					if (item === "separator") continue;
+					if (item.kind === "submenu") walk(item.children);
+					else map.set(item.label, { label: item.label, why: item.why });
+				}
+			};
+			walk(entries);
+			return map;
+		};
+		const fileMenu = MENU_BAR.find((m) => m.name === "File")!;
+		const editMenu = MENU_BAR.find((m) => m.name === "Edit")!;
+
+		// 1. Open active Markdown doc inside a nested RO folder while Primary is writable
+		const roDocPath = `${ROOT}/docs/specs/locked.md`;
+		const uri = makeUri("file", roDocPath);
+		const model = createFakeModel("---\ntitle: Locked\n---\n\n# Locked\n", "markdown", uri);
+		const key = canonical(roDocPath);
+		documents.set(key, { path: key, binary: false, model: model as any, savedText: model.getValue(), mtime: 1, encoding: "utf8", eol: "\n" } as any);
+		setState((s) => {
+			s.workspace = {
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/docs/specs`, name: "specs", readOnly: true },
+				],
+			};
+			s.groups = [{ tabs: [key], active: key }];
+			s.activeGroup = 0;
+			s.centerView = "editors";
+		});
+		flush();
+
+		const nestedItems = flattenMenu([...itemsOf(fileMenu.entries, null), ...itemsOf(editMenu.entries, null)]);
+		expect(nestedItems.get("Set document status…")?.why).toContain("read-only");
+		expect(nestedItems.get("Record document approval…")?.why).toContain("read-only");
+		expect(nestedItems.get("Link document to ticket…")?.why).toContain("read-only");
+		expect(nestedItems.get("New spec…")?.why).toContain("read-only");
+		// Unrelated writable areas stay enabled!
+		expect(nestedItems.get("New ticket…")?.why).toBe("");
+		expect(nestedItems.get("New plan…")?.why).toBe("");
+
+		// 2. Primary folder Read-Only: EVERY Primary mutator & Word export disabled; Readiness, Print, Copy HTML/Jira stay enabled!
+		setState((s) => {
+			s.workspace = {
+				root: ROOT,
+				name: "proj",
+				folders: [{ path: ROOT, name: "proj", primary: true, readOnly: true }],
+			};
+		});
+		flush();
+		const primaryRoItems = flattenMenu([...itemsOf(fileMenu.entries, null), ...itemsOf(editMenu.entries, null)]);
+		for (const label of [
+			"New ticket…",
+			"New spec…",
+			"New plan…",
+			"New note from template…",
+			"New decision…",
+			"New question…",
+			"New table…",
+			"Import tickets…",
+			"Import Word / HTML doc…",
+			"Import Mermaid flowchart as Plan…",
+			"Generate table doc from SQL…",
+			"Generate Mermaid ER diagram…",
+			"Generate test execution protocol…",
+			"Close out active ticket…",
+			"Update catalogs",
+			"Onboard existing workspace…",
+			"Rename tag across workspace…",
+			"Export as Word (.docx)…",
+		]) {
+			expect(primaryRoItems.get(label)?.why, `Primary RO disables "${label}"`).toMatch(/read-only/i);
+		}
+		for (const safeLabel of ["Release readiness overview…", "Print / Save as PDF…", "Copy as Jira / Confluence markup", "Copy as HTML"]) {
+			expect(primaryRoItems.get(safeLabel)?.why, `Primary RO keeps "${safeLabel}" enabled`).toBe("");
+		}
+	});
+
+	test("C2-D8 [REQ-17][ERR-02][CTR-07][STATE-06]: followRename skips Read-Only referrers without emitting false 'changed since' errors and aborts on workspaceKey switch", async () => {
+		const fromPath = `${ROOT}/docs/specs/old.md`;
+		const toPath = `${ROOT}/docs/specs/new.md`;
+		const writableRef = `${ROOT}/docs/guide.md`;
+		const roRef = `${ROOT}/locked/ref.md`;
+
+		setState((s) => {
+			s.workspace = {
+				id: "ws-follow-1",
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/locked`, name: "locked", readOnly: true },
+				],
+			};
+		});
+		flush();
+
+		const prompts: string[] = [];
+		const writes: { path: string; text: string }[] = [];
+		chooseHandler = async (prompt, options) => {
+			prompts.push(prompt);
+			return options?.[0] ?? null;
+		};
+
+		await withMockBackend(
+			(method, args) => {
+				if (method === "linksTo") {
+					return [
+						{ path: writableRef, line: 1, column: 10, href: "specs/old.md", rest: "", from: "doc", kind: "markdown" },
+						{ path: roRef, line: 1, column: 10, href: "../docs/specs/old.md", rest: "", from: "doc", kind: "markdown" },
+					];
+				}
+				if (method === "read") {
+					const p = String(args[0]);
+					if (p === writableRef) return { text: "See [Old](specs/old.md).\n", binary: false, mtime: 1, encoding: "utf8" };
+					if (p === roRef) return { text: "See [Old](../docs/specs/old.md).\n", binary: false, mtime: 1, encoding: "utf8" };
+					if (p === toPath) return { text: "# New\n", binary: false, mtime: 1, encoding: "utf8" };
+				}
+				if (method === "write") {
+					writes.push({ path: String(args[0]), text: String(args[1]) });
+					return { mtime: 2 };
+				}
+				if (method === "docs") return [];
+				if (method === "namesIn") return [];
+				if (method === "files") return [toPath, writableRef, roRef];
+				return null;
+			},
+			async () => {
+				await viewDocs.followRename(fromPath, toPath, []);
+			},
+		);
+
+		// Only the writable referrer was prompted & updated; RO referrer never touched and ZERO false "changed since" errors!
+		expect(prompts.length).toBe(1);
+		expect(prompts[0]).toContain("docs/guide.md");
+		expect(writes.map((w) => w.path)).toEqual([writableRef]);
+		expect(writes[0]!.text).toContain("specs/new.md");
+		expect(state.messages.some((m) => m.kind === "error" && /changed since/i.test(m.text))).toBe(false);
+
+		// Second check: workspaceKey switches (same Primary root!) during choose() -> ZERO writes!
+		writes.length = 0;
+		chooseHandler = async (_prompt, options) => {
+			setState((s) => {
+				s.workspace = {
+					id: "ws-follow-2",
+					root: ROOT,
+					name: "proj-2",
+					folders: [{ path: ROOT, name: "proj", primary: true }],
+				};
+			});
+			flush();
+			return options?.[0] ?? null;
+		};
+		await withMockBackend(
+			(method, args) => {
+				if (method === "linksTo") {
+					return [{ path: writableRef, line: 1, column: 10, href: "specs/old.md", rest: "", from: "doc", kind: "markdown" }];
+				}
+				if (method === "read") {
+					const p = String(args[0]);
+					if (p === writableRef) return { text: "See [Old](specs/old.md).\n", binary: false, mtime: 1, encoding: "utf8" };
+					if (p === toPath) return { text: "# New\n", binary: false, mtime: 1, encoding: "utf8" };
+				}
+				if (method === "write") {
+					writes.push({ path: String(args[0]), text: String(args[1]) });
+					return { mtime: 2 };
+				}
+				if (method === "docs") return [];
+				if (method === "namesIn") return [];
+				return null;
+			},
+			async () => {
+				await viewDocs.followRename(fromPath, toPath, []);
+			},
+		);
+		expect(writes).toEqual([]);
+	});
+
+	test("C2-D9 [CTR-07][STATE-09][ERR-02]: live mounted RowMenu closes immediately when a workspace folder toggles readOnly or primary", async () => {
+		setState((s) => {
+			s.workspace = {
+				id: "ws-rm",
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: "/ws/extra", name: "extra", readOnly: false },
+				],
+			};
+		});
+		flush();
+
+		let disposeRm: (() => void) | undefined;
+		createRoot((dispose) => {
+			disposeRm = dispose;
+			RowMenu();
+		});
+		try {
+			flush();
+			// 1. Toggle `readOnly: true` on workspace folder while menu is open -> must auto-close!
+			const p1 = chooseFromMenu("Actions", ["Rename…", "Move to trash…"], { x: 40, y: 40 });
+			flush();
+			expect(rowMenuOpen()).toBe(true);
+			setState((s) => {
+				if (s.workspace?.folders) {
+					s.workspace = {
+						...s.workspace,
+						folders: s.workspace.folders.map((f, i) => (i === 0 ? { ...f, readOnly: true } : f)),
+					};
+				}
+			});
+			flush();
+			expect(rowMenuOpen()).toBe(false);
+			expect(await p1).toBeNull();
+
+			// 2. Toggle `primary` flag while menu is open -> must auto-close!
+			const p2 = chooseFromMenu("Actions", ["Open"], { x: 40, y: 40 });
+			flush();
+			expect(rowMenuOpen()).toBe(true);
+			setState((s) => {
+				if (s.workspace?.folders) {
+					s.workspace = {
+						...s.workspace,
+						root: "/ws/extra",
+						folders: [
+							{ path: ROOT, name: "proj", primary: false, readOnly: true },
+							{ path: "/ws/extra", name: "extra", primary: true, readOnly: false },
+						],
+					};
+				}
+			});
+			flush();
+			expect(rowMenuOpen()).toBe(false);
+			expect(await p2).toBeNull();
+		} finally {
+			disposeRm?.();
+		}
+	});
+
+	test("C2-D10 [CTR-07][CTR-08][ERR-02][REQ-07][REQ-13][REQ-14]: createFileWithText fires historyChanged & cleans 0-byte orphans; ticket workflows guard isWorkspaceSettingsReadOnly, target.path RO, and workspaceKey", async () => {
+		// 1. createFileWithText fires historyChanged on success AND trashes 0-byte orphan when write fails
+		const fired: string[] = [];
+		const stopHist = historyChanged.listen((p) => fired.push(p));
+		const trashed: string[] = [];
+		try {
+			await withMockBackend(
+				(method, args) => {
+					if (method === "create") return null;
+					if (method === "write") {
+						if (String(args[0]).endsWith("fail.md")) throw new Error("disk full");
+						return { mtime: 1 };
+					}
+					if (method === "sizes") return { [String((args[0] as string[])[0])]: 0 };
+					if (method === "trash") {
+						trashed.push(String(args[0]));
+						return null;
+					}
+					return null;
+				},
+				async () => {
+					const okDest = `${ROOT}/docs/ok.md`;
+					await createFileWithText(okDest, "# Ok\n");
+					expect(fired).toEqual([canonical(okDest)]);
+
+					const failDest = `${ROOT}/docs/fail.md`;
+					await expect(createFileWithText(failDest, "# Fail\n")).rejects.toThrow(/disk full/i);
+					expect(trashed).toEqual([failDest]);
+					expect(fired).toEqual([canonical(okDest)]);
+				},
+			);
+		} finally {
+			stopHist();
+		}
+
+		// 2. newDocIn uses createFileWithText (fires historyChanged)
+		const firedDoc: string[] = [];
+		const stopHist2 = historyChanged.listen((p) => firedDoc.push(p));
+		askHandler = () => "overview";
+		try {
+			await withMockBackend(
+				(method) => {
+					if (method === "sizes") return {};
+					if (method === "create") return null;
+					if (method === "write") return { mtime: 1 };
+					if (method === "read") return { text: "# overview\n", binary: false, mtime: 1, encoding: "utf8" };
+					return null;
+				},
+				async () => {
+					const ok = await newDocIn("docs");
+					expect(ok).toBe(true);
+					expect(firedDoc).toEqual([canonical(`${ROOT}/docs/overview.md`)]);
+				},
+			);
+		} finally {
+			stopHist2();
+		}
+
+		// 3. appendNoteToTicket checks `target.path` (catches nested RO ticket folder even when `docs/tickets` is writable!)
+		const lockedTicketPath = `${ROOT}/docs/tickets/LIMS-77/LIMS-77.md`;
+		let writeCount = 0;
+		setState((s) => {
+			s.workspace = {
+				id: "ws-note",
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/docs/tickets/LIMS-77`, name: "LIMS-77", readOnly: true },
+				],
+			};
+		});
+		flush();
+		await withMockBackend(
+			(method) => {
+				if (method === "docs") {
+					return [{ path: lockedTicketPath, name: "LIMS-77/LIMS-77.md", group: "tickets", exists: true, ticket: "LIMS-77", status: "open" }];
+				}
+				if (method === "write") {
+					writeCount++;
+					return { mtime: 1 };
+				}
+				return null;
+			},
+			async () => {
+				let stop: (() => void) | undefined;
+				createRoot((dispose) => {
+					stop = dispose;
+					useProject();
+				});
+				try {
+					flush();
+					await new Promise((r) => setTimeout(r, 220));
+					await viewDocs.appendNoteToTicket("LIMS-77", "Agent summary");
+				} finally {
+					stop?.();
+				}
+			},
+		);
+		expect(writeCount).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// 4. archiveTicket skips `saveSetting({ activeTicket: null }, "workspace")` when workspace settings (.ssl-studio) are RO
+		resetViewState();
+		const ticketPath = `${ROOT}/docs/tickets/LIMS-88.md`;
+		setState((s) => {
+			s.workspace = {
+				id: "ws-ro-settings",
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/.ssl-studio`, name: ".ssl-studio", readOnly: true },
+				],
+			};
+			s.settings.activeTicket = "LIMS-88";
+		});
+		flush();
+		expect(isWorkspaceSettingsReadOnly()).toBe(true);
+		let saveSettingsCalls = 0;
+		chooseHandler = (_prompt, opts) => opts?.find((o) => o.includes("keep status")) ?? opts?.[0] ?? null;
+		await withMockBackend(
+			(method) => {
+				if (method === "list") return [];
+				if (method === "docs") return [{ path: ticketPath, name: "LIMS-88.md", group: "tickets", exists: true, ticket: "LIMS-88", status: "done" }];
+				if (method === "rename") return null;
+				if (method === "linksTo") return [];
+				if (method === "namesIn") return [];
+				if (method === "saveSettings") {
+					saveSettingsCalls++;
+					return { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, problems: [] };
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.archiveTicket({ path: ticketPath, name: "LIMS-88.md", group: "tickets", exists: true, ticket: "LIMS-88", status: "done" });
+			},
+		);
+		expect(saveSettingsCalls).toBe(0);
+
+		// 5. archiveTicket aborts cleanly when workspaceKey changes mid-prompt (same Primary root!)
+		resetViewState();
+		let renameCalls = 0;
+		setState((s) => {
+			s.workspace = {
+				id: "ws-arch-1",
+				root: ROOT,
+				name: "proj",
+				folders: [{ path: ROOT, name: "proj", primary: true }],
+			};
+		});
+		flush();
+		chooseHandler = async (_prompt, opts) => {
+			setState((s) => {
+				s.workspace = {
+					id: "ws-arch-2",
+					root: ROOT,
+					name: "proj-switched",
+					folders: [{ path: ROOT, name: "proj", primary: true }],
+				};
+			});
+			flush();
+			return opts?.[0] ?? null;
+		};
+		await withMockBackend(
+			(method) => {
+				if (method === "list") return [];
+				if (method === "rename") {
+					renameCalls++;
+					return null;
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.archiveTicket({ path: ticketPath, name: "LIMS-88.md", group: "tickets", exists: true, ticket: "LIMS-88", status: "done" });
+			},
+		);
+		expect(renameCalls).toBe(0);
+	});
+
+	test("C2-P2-2 [ERR-02][CTR-06][REQ-07][REQ-19][REQ-20][REQ-21]: MenuBar itemsOf honors bundle-ticket export targets, active ticket closeout/protocol RO, and Primary RO on secondary-folder docs", async () => {
+		const flattenMenu = (entries: ReturnType<typeof itemsOf>) => {
+			const map = new Map<string, { label: string; why?: string }>();
+			const walk = (list: ReturnType<typeof itemsOf>) => {
+				for (const item of list) {
+					if (item === "separator") continue;
+					if (item.kind === "submenu") walk(item.children);
+					else map.set(item.label, { label: item.label, why: item.why });
+				}
+			};
+			walk(entries);
+			return map;
+		};
+		const fileMenu = MENU_BAR.find((m) => m.name === "File")!;
+		const editMenu = MENU_BAR.find((m) => m.name === "Edit")!;
+		const ticketFolder = `${ROOT}/docs/tickets/LIMS-1`;
+		const ticketPath = `${ticketFolder}/LIMS-1.md`;
+		const bundleTicket: DocFile = {
+			path: ticketPath,
+			name: "LIMS-1/LIMS-1.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-1",
+			title: "Bundle Export Parity",
+			status: "in progress",
+			ticketFolder,
+		};
+
+		await withMockBackend(
+			(method) => {
+				if (method === "docs") return [bundleTicket];
+				return null;
+			},
+			async () => {
+				let stop: (() => void) | undefined;
+				createRoot((dispose) => {
+					stop = dispose;
+					useProject();
+				});
+				try {
+					flush();
+					await new Promise((r) => setTimeout(r, 220));
+
+					// Case A: docs/exports is RO, but active bundle ticket LIMS-1's ticketFolder is writable -> packet & manifest ENABLED, Release Bundle & RTM DISABLED on desktop!
+					setState((s) => {
+						s.workspace = {
+							id: "ws-p22-a",
+							root: ROOT,
+							name: "proj",
+							folders: [
+								{ path: ROOT, name: "proj", primary: true, readOnly: false },
+								{ path: `${ROOT}/docs/exports`, name: "exports", readOnly: true },
+							],
+						};
+						s.settings.activeTicket = "LIMS-1";
+					});
+					flush();
+					await new Promise((r) => setTimeout(r, 220));
+					const caseA = flattenMenu(itemsOf(fileMenu.entries, null, { inApp: true }));
+					expect(caseA.get("Export ticket release packet…")?.why).toBe("");
+					expect(caseA.get("Export deployment manifest…")?.why).toBe("");
+					expect(caseA.get("Export Release Bundle…")?.why).toMatch(/read-only/i);
+					expect(caseA.get("Export Traceability Matrix (RTM)…")?.why).toMatch(/read-only/i);
+
+					// Case B: docs/tickets/LIMS-1 is RO while docs/exports is writable -> packet, manifest, closeout, and test protocol ALL disabled!
+					setState((s) => {
+						s.workspace = {
+							id: "ws-p22-b",
+							root: ROOT,
+							name: "proj",
+							folders: [
+								{ path: ROOT, name: "proj", primary: true, readOnly: false },
+								{ path: ticketFolder, name: "LIMS-1", readOnly: true },
+							],
+						};
+						s.settings.activeTicket = "LIMS-1";
+					});
+					flush();
+					await new Promise((r) => setTimeout(r, 220));
+					const caseB = flattenMenu([...itemsOf(fileMenu.entries, null, { inApp: true }), ...itemsOf(editMenu.entries, null, { inApp: true })]);
+					expect(caseB.get("Export ticket release packet…")?.why).toMatch(/read-only/i);
+					expect(caseB.get("Export deployment manifest…")?.why).toMatch(/read-only/i);
+					expect(caseB.get("Close out active ticket…")?.why).toMatch(/read-only/i);
+					expect(caseB.get("Generate test execution protocol…")?.why).toMatch(/read-only/i);
+					expect(caseB.get("Export Release Bundle…")?.why).toBe("");
+				} finally {
+					stop?.();
+				}
+			},
+		);
+
+		// Case C: Primary folder is RO while active open Markdown doc lives in writable secondary folder -> approval & link-to-ticket disabled, set-doc-status enabled!
+		const secDocPath = "/ws/secondary/note.md";
+		const secUri = makeUri("file", secDocPath);
+		const secModel = createFakeModel("---\ntitle: Secondary Note\nstatus: draft\n---\n\n# Note\n", "markdown", secUri);
+		const secKey = canonical(secDocPath);
+		documents.set(secKey, { path: secKey, binary: false, model: secModel as any, savedText: secModel.getValue(), mtime: 1, encoding: "utf8", eol: "\n" } as any);
+		setState((s) => {
+			s.workspace = {
+				id: "ws-p22-c",
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: true },
+					{ path: "/ws/secondary", name: "secondary", readOnly: false },
+				],
+			};
+			s.groups = [{ tabs: [secKey], active: secKey }];
+			s.activeGroup = 0;
+			s.centerView = "editors";
+		});
+		flush();
+		const caseC = flattenMenu(itemsOf(fileMenu.entries, null, { inApp: true }));
+		expect(caseC.get("Record document approval…")?.why).toMatch(/read-only/i);
+		expect(caseC.get("Link document to ticket…")?.why).toMatch(/read-only/i);
+		expect(caseC.get("Set document status…")?.why).toBe("");
+	});
+
+	test("C2-P2-3 [REQ-22][ERR-02][CTR-06][CTR-07]: importDocxDrop defers attachments RO check to backend for image-free drops and aborts on same-Primary workspaceKey switch", async () => {
+		setState((s) => {
+			s.workspace = {
+				id: "ws-drop-1",
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/docs/attachments`, name: "attachments", readOnly: true },
+				],
+			};
+		});
+		flush();
+
+		let rpcCalls = 0;
+		const destDir = `${ROOT}/docs/knowledge/reference`;
+		const attachDir = `${ROOT}/docs/attachments`;
+
+		// 1. Image-free drop with explicit RO attachmentsDir delegates to backend and succeeds without upfront view rejection!
+		let res: { path: string; images: string[]; warnings?: string[] } | null = null;
+		await withMockBackend(
+			(method) => {
+				if (method === "importDocxBytes") {
+					rpcCalls++;
+					return { path: `${destDir}/clean.md`, images: [], conflict: false };
+				}
+				return null;
+			},
+			async () => {
+				res = await viewDocs.importDocxDrop({
+					fileName: "clean.docx",
+					base64: "UEsDBA==",
+					destDir,
+					attachmentsDir: attachDir,
+				});
+			},
+		);
+		expect(rpcCalls).toBe(1);
+		expect(res).not.toBeNull();
+		expect(res!.path).toBe(`${destDir}/clean.md`);
+
+		// 2. Switching workspaceKey (same Primary root!) during conflict prompt aborts before second importDocxBytes call!
+		rpcCalls = 0;
+		chooseHandler = async (_prompt, opts) => {
+			setState((s) => {
+				s.workspace = {
+					id: "ws-drop-2",
+					root: ROOT,
+					name: "proj-switched",
+					folders: [
+						{ path: ROOT, name: "proj", primary: true, readOnly: false },
+						{ path: "/ws/extra", name: "extra", readOnly: false },
+					],
+				};
+			});
+			flush();
+			return opts?.[0] ?? null;
+		};
+		let res2: { path: string; images: string[]; warnings?: string[] } | null = null;
+		await withMockBackend(
+			(method) => {
+				if (method === "importDocxBytes") {
+					rpcCalls++;
+					return { path: `${destDir}/dup.md`, existingPath: `${destDir}/dup.md`, images: [], conflict: true };
+				}
+				return null;
+			},
+			async () => {
+				res2 = await viewDocs.importDocxDrop({
+					fileName: "dup.docx",
+					base64: "UEsDBA==",
+					destDir,
+				});
+			},
+		);
+		expect(rpcCalls).toBe(1);
+		expect(res2).toBeNull();
+	});
+
+	test("C2-P2-4 [ERR-02][CTR-06][REQ-06][REQ-16][REQ-17][REQ-20]: Docs archive counts & buildDocRowMenuItems enforce Layout 2 ticketFolder RO and destination archive/tickets RO", () => {
+		const flattenEntries = (entries: ReturnType<typeof docsPanel.buildDocRowMenuItems>): string[] => {
+			if (!entries) return [];
+			const labels: string[] = [];
+			const walk = (list: typeof entries) => {
+				for (const item of list) {
+					if (item === "separator") continue;
+					if (typeof item === "string") labels.push(item);
+					else if ("children" in item) {
+						labels.push(item.label);
+						walk(item.children);
+					} else {
+						labels.push(item.label);
+					}
+				}
+			};
+			walk(entries);
+			return labels;
+		};
+
+		const l2TicketFolder = `${ROOT}/docs/tickets/LIMS-44`;
+		const l2Ticket: DocFile = {
+			path: `${ROOT}/docs/tickets/LIMS-44.md`,
+			name: "LIMS-44.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-44",
+			title: "Layout 2 Companion",
+			status: "done",
+			ticketFolder: l2TicketFolder,
+		};
+
+		// 1. Layout 2 ticket with writable .md + nested-RO sibling ticketFolder
+		setState((s) => {
+			s.workspace = {
+				id: "ws-p24-1",
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: l2TicketFolder, name: "LIMS-44", readOnly: true },
+				],
+			};
+		});
+		flush();
+		expect(docsPanel.hasArchivableDoneTickets([l2Ticket])).toBe(false);
+		expect(docsPanel.countArchivableDocs([l2Ticket])).toBe(0);
+		const l2Labels = flattenEntries(docsPanel.buildDocRowMenuItems(l2Ticket, { inApp: true }));
+		expect(l2Labels).not.toContain("Archive ticket…");
+		expect(l2Labels).not.toContain("Rename…");
+		expect(l2Labels).not.toContain("New file in ticket folder…");
+		expect(l2Labels).not.toContain("Generate Test Execution Protocol (IQ/OQ/PQ)…");
+		expect(l2Labels).toContain("Browse ticket files in Explorer");
+
+		// 2. Nested-RO docs/tickets/archive hides Archive ticket… while keeping Set status & Rename…
+		const flatTicket: DocFile = {
+			path: `${ROOT}/docs/tickets/LIMS-45.md`,
+			name: "LIMS-45.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-45",
+			status: "done",
+		};
+		setState((s) => {
+			s.workspace = {
+				id: "ws-p24-2",
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/docs/tickets/archive`, name: "archive", readOnly: true },
+				],
+			};
+		});
+		flush();
+		const archTicketRoLabels = flattenEntries(docsPanel.buildDocRowMenuItems(flatTicket, { inApp: true }));
+		expect(archTicketRoLabels).not.toContain("Archive ticket…");
+		expect(archTicketRoLabels).toContain("Set status");
+		expect(archTicketRoLabels).toContain("Rename…");
+
+		// 3. Nested-RO docs/specs/archive hides Archive / Retire… while keeping Rename…
+		const specDoc: DocFile = {
+			path: `${ROOT}/docs/specs/rule.md`,
+			name: "rule.md",
+			group: "specs",
+			exists: true,
+			status: "approved",
+		};
+		setState((s) => {
+			s.workspace = {
+				id: "ws-p24-3",
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/docs/specs/archive`, name: "archive", readOnly: true },
+				],
+			};
+		});
+		flush();
+		const archSpecRoLabels = flattenEntries(docsPanel.buildDocRowMenuItems(specDoc, { inApp: true }));
+		expect(archSpecRoLabels).not.toContain("Archive / Retire…");
+		expect(archSpecRoLabels).toContain("Rename…");
+
+		// 4. Nested-RO docs/tickets with writable docs/tickets/archive hides Unarchive ticket… on an archived ticket
+		const archivedTicket: DocFile = {
+			path: `${ROOT}/docs/tickets/archive/LIMS-12.md`,
+			name: "archive/LIMS-12.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-12",
+			status: "done",
+		};
+		setState((s) => {
+			s.workspace = {
+				id: "ws-p24-4",
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/docs/tickets`, name: "tickets", readOnly: true },
+					{ path: `${ROOT}/docs/tickets/archive`, name: "archive", readOnly: false },
+				],
+			};
+		});
+		flush();
+		const unarchRoLabels = flattenEntries(docsPanel.buildDocRowMenuItems(archivedTicket, { inApp: true }));
+		expect(unarchRoLabels).not.toContain("Unarchive ticket…");
+		expect(unarchRoLabels).not.toContain("Clone ticket…");
+
+		// 5. Nested-RO docs/exports with writable Layout 2 ticketFolder keeps ticket packet & manifest exports available while hiding generic HTML/DOCX/RTM
+		setState((s) => {
+			s.workspace = {
+				id: "ws-p24-5",
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/docs/exports`, name: "exports", readOnly: true },
+				],
+			};
+		});
+		flush();
+		const expLabels = flattenEntries(docsPanel.buildDocRowMenuItems(l2Ticket, { inApp: true }));
+		expect(expLabels).toContain("Release packet (HTML)…");
+		expect(expLabels).toContain("Release packet (Word .docx)…");
+		expect(expLabels).toContain("Deployment manifest (Markdown)…");
+		expect(expLabels).not.toContain("Export standalone HTML…");
+		expect(expLabels).not.toContain("Export as Word (.docx)…");
+		expect(expLabels).not.toContain("Traceability Matrix (RTM)…");
+	});
+
+	test("C2-P2-5 [CTR-07][REQ-16][STATE-02]: Docs bulk handlers & editDocFrontMatter abort cleanly on same-Primary workspaceKey switch", async () => {
+		const docPath = `${ROOT}/docs/tickets/LIMS-50.md`;
+		setState((s) => {
+			s.workspace = {
+				id: "ws-p25-ab",
+				root: ROOT,
+				name: "proj + b",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true },
+					{ path: "/ws/b", name: "b" },
+				],
+			};
+		});
+		flush();
+
+		let writes = 0;
+		let changed = true;
+		await withMockBackend(
+			(method) => {
+				if (method === "read") {
+					// Same Primary root, different secondary folder -> workspaceKey changes mid-read!
+					setState((s) => {
+						s.workspace = {
+							id: "ws-p25-ac",
+							root: ROOT,
+							name: "proj + c",
+							folders: [
+								{ path: ROOT, name: "proj", primary: true },
+								{ path: "/ws/c", name: "c" },
+							],
+						};
+					});
+					flush();
+					return { binary: false, text: "---\nticket: LIMS-50\nstatus: open\n---\n\n# LIMS-50\n" };
+				}
+				if (method === "write") {
+					writes++;
+					return { mtime: 1 };
+				}
+				return null;
+			},
+			async () => {
+				changed = await docsPanel.editDocFrontMatter(docPath, "status", (t) => t.replace("status: open", "status: done"));
+			},
+		);
+		expect(changed).toBe(false);
+		expect(writes).toBe(0);
+
+		// Structural check: every bulk handler + Tag onMenu in Docs.tsx captures startWsKey and guards via sameWorkspace(startRoot, startWsKey)
+		const docsSrc = readSrc("src/view/panels/Docs.tsx");
+		for (const [startNeedle, endNeedle] of [
+			["const bulkSetStatus = async () => {", "const bulkAddTag = async () => {"],
+			["const bulkAddTag = async () => {", "const bulkSetRelease = async () => {"],
+			["const bulkSetRelease = async () => {", "const bulkGovernance = async () => {"],
+			["const bulkGovernance = async () => {", "const bulkBundleOrRtm = async () => {"],
+			["const bulkBundleOrRtm = async () => {", "const bulkArchive = async () => {"],
+		] as const) {
+			const s = docsSrc.indexOf(startNeedle);
+			const e = docsSrc.indexOf(endNeedle, s);
+			expect(s, `${startNeedle} exists`).toBeGreaterThan(-1);
+			expect(e, `${endNeedle} exists`).toBeGreaterThan(s);
+			const fn = docsSrc.slice(s, e);
+			expect(fn, `${startNeedle} captures startWsKey`).toContain("const startWsKey = workspaceKey(state.workspace);");
+			expect(fn, `${startNeedle} checks sameWorkspace(startRoot, startWsKey)`).toContain("sameWorkspace(startRoot, startWsKey)");
+		}
 	});
 });

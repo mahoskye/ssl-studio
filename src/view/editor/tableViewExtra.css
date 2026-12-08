@@ -30,6 +30,18 @@
 	text-underline-offset: 3px;
 }
 
+/* Keep inline links, warnings, tickets, and hit counts >= WCAG AA 4.5:1 across all 27 themes over row/cell/find washes. */
+.table-view tbody tr:is(:hover, .row-selected, .row-current, .row-revealed) td :is(button.table-cell-link.table-val-warn, button.table-cell-link, button.table-ticket, button.table-use, .table-val-warn, .table-badge-warn, .table-badge-warn-icon, .table-empty-key-warn),
+.table-view tbody tr td:is(.cell-in-range, .cell-selected, .cell-find-match, .cell-find-current, .cell-fill-target) :is(button.table-cell-link.table-val-warn, button.table-cell-link, button.table-ticket, button.table-use, .table-val-warn, .table-badge-warn, .table-badge-warn-icon, .table-empty-key-warn) {
+	color: var(--strong-fg);
+}
+.table-view tbody tr:is(:hover, .row-selected, .row-current, .row-revealed) td :is(button.table-cell-link:not(.table-val-warn), button.table-ticket),
+.table-view tbody tr td:is(.cell-in-range, .cell-selected, .cell-find-match, .cell-find-current, .cell-fill-target) :is(button.table-cell-link:not(.table-val-warn), button.table-ticket) {
+	text-decoration: underline;
+	text-decoration-color: var(--accent);
+	text-underline-offset: 2px;
+}
+
 /* Subtle duplicate-key indicator on column 0 cells + toolbar toggle chip. */
 .table-view td.cell-dupe:not(.col-frozen-last) {
 	box-shadow: inset 2px 0 0 color-mix(in srgb, var(--warning) 75%, transparent);
@@ -256,6 +268,9 @@
 .table-row-num.draggable:hover {
 	color: var(--strong-fg);
 }
+.table-view tbody tr:is(:hover, .row-selected, .row-current, .row-revealed) td.table-sel-col .table-row-num {
+	color: var(--strong-fg);
+}
 .table-scroll.is-dragging-row,
 .table-scroll.is-dragging-row td,
 .table-scroll.is-dragging-row tr {
@@ -353,6 +368,9 @@
 	flex-direction: column;
 	gap: 2px;
 }
+.table-cell-picker .doc-status {
+	background: var(--side-bg);
+}
 .table-cell-picker-opt {
 	flex: none;
 	display: flex;
@@ -446,6 +464,9 @@
 	font-weight: 400;
 	color: var(--muted);
 	font-variant-numeric: tabular-nums;
+}
+.table-view tbody tr.table-group-row:hover .table-group-count {
+	color: var(--fg);
 }
 
 .table-status-strip {

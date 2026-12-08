@@ -1,10 +1,10 @@
 // A picture of the call graph or a plan's chart as a file: the SVG on screen,
 // whole, with the styles it gets from the style sheet written onto each element,
 // so that it looks the same in a document or a browser that has no such sheet.
-import { joinPath } from "../../shared/paths";
+import { isInside, resolvePath } from "../../shared/paths";
 import { backend } from "../backend";
 import { ask, choose } from "../dialogs";
-import { folderForPath, isPathReadOnly, isPrimaryReadOnly, notify, openFile, primaryFolder, readOnlyFolderForPath, setState, state, workspaceKey } from "../state";
+import { applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, openFile, primaryFolder, readOnlyFolderForPath, save, setState, state, workspaceKey } from "../state";
 import type { Size } from "./canvas";
 
 /** What an element is drawn with, and must take with it when it leaves the page. */
@@ -71,7 +71,14 @@ export { pictureName } from "./canvas";
  * Asks where in the workspace to keep the picture, and writes it there. A file
  * that is already there is replaced only if the user says so (ADR 0009).
  */
-export async function savePicture(svg: SVGSVGElement | undefined, content: Size | null | undefined, suggested: string) {
+export async function savePicture(
+	svg: SVGSVGElement | undefined,
+	content: Size | null | undefined,
+	suggested: string,
+	prompts: { ask?: typeof ask; choose?: typeof choose } = {},
+) {
+	const askPrompt = prompts.ask ?? ask;
+	const choosePrompt = prompts.choose ?? choose;
 	const root = state.workspace?.root;
 	if (!svg || !content || !root) return;
 	if (isPrimaryReadOnly()) {
@@ -79,35 +86,91 @@ export async function savePicture(svg: SVGSVGElement | undefined, content: Size 
 		return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to save pictures.`);
 	}
 	const startWs = workspaceKey();
-	const answer = await ask("Save the picture as (a path inside this folder)", suggested);
+	const answer = await askPrompt("Save the picture as (a path inside this folder)", suggested);
 	if (!answer?.trim()) return;
 	if (!state.workspace || state.workspace.root !== root || workspaceKey() !== startWs) return;
-	const relative = /\.svg$/i.test(answer.trim()) ? answer.trim() : `${answer.trim()}.svg`;
-	const path = joinPath(root, relative);
+	const raw = answer.trim();
+	const relative = /\.svg$/i.test(raw) ? raw : `${raw}.svg`;
+	if (/^[a-zA-Z]:/.test(relative) || relative.startsWith("/") || relative.startsWith("\\")) {
+		return notify("The picture must be saved to a relative path inside the workspace folder.", "error");
+	}
+	const path = resolvePath(root, relative);
+	if (!isInside(root, path) || canonical(path) === canonical(root)) {
+		return notify("The picture must be saved inside the workspace folder.", "error");
+	}
 	if (isPathReadOnly(path)) {
 		const folder = readOnlyFolderForPath(path) ?? folderForPath(path) ?? primaryFolder();
 		return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to save pictures.`);
 	}
 	const text = pictureOf(svg, content);
 	if (!text) return notify("There is no picture to save yet.");
+	const canon = canonical(path);
+	let created = false;
 	try {
 		await backend.create(path, "file");
+		created = true;
 	} catch (e: any) {
 		if (!/already exists/.test(String(e?.message ?? e))) return notify(`The picture was not saved: ${e?.message ?? e}`, "error");
-		if ((await choose(`${relative} is already there. Replace it?`, ["Replace"], { danger: "Replace" })) !== "Replace") return;
+		if ((await choosePrompt(`${relative} is already there. Replace it?`, ["Replace"], { danger: "Replace" })) !== "Replace") return;
 		if (!state.workspace || state.workspace.root !== root || workspaceKey() !== startWs) return;
 		if (isPathReadOnly(path)) {
 			const folder = readOnlyFolderForPath(path) ?? folderForPath(path) ?? primaryFolder();
 			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to save pictures.`);
 		}
 	}
+	const cleanupOrphan = async () => {
+		if (!created) return;
+		const sizes = await backend.sizes([path]).catch(() => null);
+		if (!sizes || sizes[path] === 0) await backend.trash(path).catch(() => {});
+	};
+	const openDoc = documents.get(canon);
+	if (openDoc) {
+		if (openDoc.binary) {
+			await cleanupOrphan();
+			return notify(`The picture was not saved: ${relative} is open as a binary file.`, "error");
+		}
+		if (!openDoc.model.isDisposed()) {
+			if (!created) {
+				await backend.historyKeep(path).catch(() => {});
+				if (!state.workspace || state.workspace.root !== root || workspaceKey() !== startWs) return;
+				if (isPathReadOnly(path)) {
+					const folder = readOnlyFolderForPath(path) ?? folderForPath(path) ?? primaryFolder();
+					return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to save pictures.`);
+				}
+				if (documents.get(canon) !== openDoc || openDoc.binary || openDoc.model.isDisposed()) return;
+			}
+			if (!applyText(canon, text)) {
+				await cleanupOrphan();
+				return notify(`The picture was not saved: ${relative} could not be updated in the editor.`, "error");
+			}
+			if (!(await save(canon, { format: false }))) {
+				await cleanupOrphan();
+				return;
+			}
+			setState((s) => {
+				s.treeVersion += 1;
+			});
+			notify(`Saved the picture as ${relative}.`, "info", { label: "Open", run: () => void openFile(path) });
+			return;
+		}
+	}
 	try {
+		if (!created) {
+			await backend.historyKeep(path).catch(() => {});
+			if (!state.workspace || state.workspace.root !== root || workspaceKey() !== startWs) return;
+			if (isPathReadOnly(path)) {
+				const folder = readOnlyFolderForPath(path) ?? folderForPath(path) ?? primaryFolder();
+				return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to save pictures.`);
+			}
+		}
 		await backend.write(path, text);
+		historyChanged.fire(canon);
 		setState((s) => {
 			s.treeVersion += 1;
 		});
 		notify(`Saved the picture as ${relative}.`, "info", { label: "Open", run: () => void openFile(path) });
 	} catch (e: any) {
+		await cleanupOrphan();
 		notify(`The picture was not saved: ${e?.message ?? e}`, "error");
 	}
 }

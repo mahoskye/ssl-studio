@@ -10,7 +10,7 @@ import { createEffect, createMemo, createSignal, createStore, For, Match, onClea
 import { createAsyncQuery } from "../asyncQuery";
 import { findCodeCitations } from "../../shared/codeCitations";
 import { snippetAsText, TEMPLATES } from "../../shared/houseStyle";
-import { dirName, isInside, joinPath, relativeTo, resolvePath } from "../../shared/paths";
+import { dirName, joinPath, resolvePath } from "../../shared/paths";
 import { isCatalog } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
 import { codeMatchesRef, docsGoverningFile } from "../../shared/workContext";
@@ -23,7 +23,7 @@ import { lspAnswering, session } from "../lsp/session";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { noteCursor } from "../navigation";
 import { docs, isMarkdown } from "../project";
-import { canonical, documents, effectiveSettingsForPath, folderForPath, isPathReadOnly, notify, openFile, readOnlyFolderForPath, relativeInWorkspace, setState, state, workspaceKey } from "../state";
+import { canonical, documents, effectiveSettingsForPath, folderForPath, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, readOnlyFolderForPath, relativeInWorkspace, setState, state, workspaceKey } from "../state";
 import { registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
 import {
 	baseIndentOf,
@@ -108,6 +108,22 @@ const codeOpenByPath = new Map<string, Set<string>>();
 /** Scroll position in Blocks mode, remembered per file so Back returns to the exact place. */
 const scrollTopByPath = new Map<string, number>();
 let collapsedRoot: string | undefined;
+const [blocksResetEpoch, setBlocksResetEpoch] = createSignal(0);
+
+/** Clears module-level Blocks session caches on full workspace switch/close, even when BlocksView is unmounted. */
+export function resetBlocksSessionCache(): void {
+	collapsedByPath.clear();
+	codeOpenByPath.clear();
+	scrollTopByPath.clear();
+	collapsedRoot = undefined;
+	setBlocksResetEpoch((v) => v + 1);
+}
+onWorkspaceFullReset(resetBlocksSessionCache);
+
+/** Respects `prefers-reduced-motion: reduce` before smooth-scrolling cards into view (CTR-11). */
+export function preferredScrollBehavior(): ScrollBehavior {
+	return typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ? "auto" : "smooth";
+}
 
 function codeOpenFor(path: string): Set<string> {
 	let set = codeOpenByPath.get(path);
@@ -443,10 +459,20 @@ export function BlocksView(props: { path: string; group: number }) {
 			wsRoot: state.workspace?.root,
 			allDocs: docs(),
 		}));
+		const { folderRoot, relInWs } = untrack(() => ({
+			folderRoot: folderForPath(path)?.path ?? wsRoot,
+			relInWs: relativeInWorkspace(path).replace(/\\/g, "/").toLowerCase(),
+		}));
 		const gov = docsGoverningFile(allDocs, path, wsRoot);
 		const planByProc = new Map<string, BlockPlanBadge[]>();
 		const citations: BlockDocCitation[] = [];
 		const canonSelf = canonical(path);
+		const matchesScriptRef = (ref: string) => {
+			if (codeMatchesRef(path, ref, wsRoot)) return true;
+			if (folderRoot && folderRoot !== wsRoot && codeMatchesRef(path, ref, folderRoot)) return true;
+			const cleanRef = ref.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+			return Boolean(relInWs && cleanRef === relInWs);
+		};
 
 		for (const g of gov) {
 			if (g.file.group === "plans") {
@@ -470,13 +496,13 @@ export function BlocksView(props: { path: string; group: number }) {
 					};
 					for (const u of parsed.built?.units ?? []) {
 						if (!u?.name) continue;
-						if (u.script && !codeMatchesRef(path, u.script, wsRoot)) continue;
+						if (u.script && !matchesScriptRef(u.script)) continue;
 						addProc(u.name, Array.isArray(u.nodes) ? u.nodes.length : 0);
 					}
 					for (const t of parsed.targets ?? []) {
 						if (typeof t === "object" && t && Array.isArray(t.procedures)) {
 							const scriptRef = t.script ?? t.path ?? "";
-							if (scriptRef && !codeMatchesRef(path, scriptRef, wsRoot)) continue;
+							if (scriptRef && !matchesScriptRef(scriptRef)) continue;
 							for (const pName of t.procedures) if (typeof pName === "string") addProc(pName, 0);
 						}
 					}
@@ -497,12 +523,12 @@ export function BlocksView(props: { path: string; group: number }) {
 						: g.file.title || g.file.name;
 				for (const cit of findCodeCitations(text)) {
 					if (!cit.file) continue;
-					let matches = codeMatchesRef(path, cit.file, wsRoot);
-					if (!matches && wsRoot) {
+					let matches = matchesScriptRef(cit.file);
+					if (!matches && (wsRoot || folderRoot)) {
 						const resolved = cit.file.startsWith("/")
-							? joinPath(wsRoot, ...cit.file.split("/").filter(Boolean))
+							? joinPath(wsRoot || folderRoot || "", ...cit.file.split("/").filter(Boolean))
 							: resolvePath(dirName(g.file.path), cit.file);
-						if (isInside(wsRoot, resolved) && canonical(resolved) === canonSelf) matches = true;
+						if (isInsideWorkspace(resolved) && canonical(resolved) === canonSelf) matches = true;
 					}
 					if (matches) {
 						citations.push({ docPath: g.file.path, docTitle, docLine: cit.line, from: cit.from, to: cit.to });
@@ -584,13 +610,21 @@ export function BlocksView(props: { path: string; group: number }) {
 	const [scriptCalls] = createAsyncQuery(
 		() => (state.lsp.state === "running" && session.supports("ssl/callGraph") ? `${props.path}\u0000${read()}\u0000${callsRetry()}` : ""),
 		async (): Promise<Map<string, ProcCallInfo>> => {
-			const { path, model, attempt } = untrack(() => ({ path: props.path, model: doc()?.model, attempt: callsRetry() }));
+			const { path, model, attempt, startWs } = untrack(() => ({
+				path: props.path,
+				model: doc()?.model,
+				attempt: callsRetry(),
+				startWs: workspaceRoot(),
+			}));
 			if (!model || model.isDisposed()) return new Map();
 			const res = await session.request("ssl/callGraph", { textDocument: { uri: model.uri.toString() } }).catch(() => null);
-			if (!callsDisposed && res?.indexing && attempt < 5) {
+			if (callsDisposed || untrack(() => props.path) !== path || untrack(() => workspaceRoot()) !== startWs) return new Map();
+			if (res?.indexing && attempt < 5) {
 				clearTimeout(callsRetryTimer);
 				callsRetryTimer = setTimeout(() => {
-					if (!callsDisposed) setCallsRetry((v) => v + 1);
+					if (!callsDisposed && untrack(() => props.path) === path && untrack(() => workspaceRoot()) === startWs) {
+						setCallsRetry((v) => v + 1);
+					}
 				}, 600);
 			}
 			return extractScriptCalls(res, path, (uri) => monaco.Uri.parse(uri).fsPath, canonical);
@@ -766,11 +800,11 @@ export function BlocksView(props: { path: string; group: number }) {
 		// A name that cannot be a region's name is refused before anything is changed (`regionNameRefusal`), and
 		// asked for again with what was typed, so that only what is in the way has to go.
 		let name = await ask("Name of the new region");
-		while (name && regionNameRefusal(name)) {
+		while (name !== null && regionNameRefusal(name)) {
 			notify(regionNameRefusal(name)!);
 			name = await ask("Name of the new region", name);
 		}
-		if (!name) return;
+		if (name === null) return;
 		name = name.trim();
 		if (!name) return;
 		if (model.isDisposed() || doc()?.model !== model) return;
@@ -1148,11 +1182,11 @@ export function BlocksView(props: { path: string; group: number }) {
 		const model = doc()?.model;
 		if (!canChange(model)) return;
 		let name = await ask("Name of the new region");
-		while (name && regionNameRefusal(name, "added")) {
+		while (name !== null && regionNameRefusal(name, "added")) {
 			notify(regionNameRefusal(name, "added")!);
 			name = await ask("Name of the new region", name);
 		}
-		if (!name) return;
+		if (name === null) return;
 		name = name.trim();
 		if (!name) return;
 		if (model.isDisposed() || doc()?.model !== model) return;
@@ -1169,7 +1203,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		select(target);
 		noteCursor({ path: props.path, line: target.start, column: 1 });
 		const el = scroller?.querySelector<HTMLElement>(`[data-proc-name="${CSS.escape(procName.toLowerCase())}"]`);
-		el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+		el?.scrollIntoView({ behavior: preferredScrollBehavior(), block: "nearest" });
 	};
 	const openCallTarget = (call: CardCallRef, anchorLine?: number) => {
 		if (call.kind === "local" && call.targetProc) {
@@ -1193,7 +1227,7 @@ export function BlocksView(props: { path: string; group: number }) {
 					leaveBlocksForNav(anchorLine);
 					select({ start: c.line, end: c.line });
 					noteCursor({ path: props.path, line: c.line, column: 1 });
-					scroller?.querySelector<HTMLElement>(".wb-main-body")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+					scroller?.querySelector<HTMLElement>(".wb-main-body")?.scrollIntoView({ behavior: preferredScrollBehavior(), block: "nearest" });
 				} else {
 					scrollToLocalProcedure(c.name, anchorLine);
 				}
@@ -1222,7 +1256,7 @@ export function BlocksView(props: { path: string; group: number }) {
 				leaveBlocksForNav(anchorLine);
 				select({ start: picked.line, end: picked.line });
 				noteCursor({ path: props.path, line: picked.line, column: 1 });
-				scroller?.querySelector<HTMLElement>(".wb-main-body")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+				scroller?.querySelector<HTMLElement>(".wb-main-body")?.scrollIntoView({ behavior: preferredScrollBehavior(), block: "nearest" });
 			} else {
 				leaveBlocksForNav(anchorLine);
 				void openFile(picked.path, { reveal: { line: picked.line } });
@@ -1526,6 +1560,10 @@ export function BlocksView(props: { path: string; group: number }) {
 					const target = insertionLineFor(tree.root, selectedNode(), model.getLineCount(), isCollapsed);
 					return insertRawAt(target, text);
 				},
+				openFilter: () => {
+					openWorkbenchFilter();
+					return true;
+				},
 			};
 			registerBlocksView(group, handle);
 			return () => unregisterBlocksView(group, handle);
@@ -1541,28 +1579,37 @@ export function BlocksView(props: { path: string; group: number }) {
 		// An edit kept open because it could not be made yet is dropped with Escape from anywhere in the view, as
 		// its notice says: the editor's own Escape only hears the key while the keyboard is in it.
 		if (editing() && e.key === "Escape") return e.preventDefault(), e.stopPropagation(), void setEditing(null);
-		// An open editor has its own keys, and its own undo; interactive badges handle their own Enter/Space.
-		if (editing() || (e.target as HTMLElement | null)?.closest("input, textarea, button, a")) return;
+		const target = e.target as HTMLElement | null;
+		const inTextControl = Boolean(target?.closest("input, textarea"));
 		const mod = e.ctrlKey || e.metaKey;
 		const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
 		const editor = editors[props.group];
 		const done = () => (e.preventDefault(), e.stopPropagation());
-		// Undo and redo are the text's own: one history for both views (blocked on read-only paths).
-		if (mod && key === "z")
+		// Ctrl+F opens/focuses the workbench filter from anywhere inside Blocks (including toolbar & card buttons).
+		if (!editing() && mod && !e.shiftKey && !e.altKey && key === "f") return done(), openWorkbenchFilter();
+		// Undo and redo are the text's own: one history for both views (blocked on read-only paths; skipped inside text inputs).
+		if (!editing() && !inTextControl && mod && !e.altKey && key === "z")
 			return (
 				done(),
 				void (isPathReadOnly(props.path)
 					? notify(`“${(readOnlyFolderForPath(props.path) ?? folderForPath(props.path))?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`)
-					: editor?.trigger("blocks", e.shiftKey ? "redo" : "undo", null))
+					: editor
+						? editor.trigger("blocks", e.shiftKey ? "redo" : "undo", null)
+						: e.shiftKey
+							? doc()?.model.redo()
+							: doc()?.model.undo())
 			);
-		if (mod && key === "y")
+		if (!editing() && !inTextControl && mod && !e.shiftKey && !e.altKey && key === "y")
 			return (
 				done(),
 				void (isPathReadOnly(props.path)
 					? notify(`“${(readOnlyFolderForPath(props.path) ?? folderForPath(props.path))?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`)
-					: editor?.trigger("blocks", "redo", null))
+					: editor
+						? editor.trigger("blocks", "redo", null)
+						: doc()?.model.redo())
 			);
-		if (mod && key === "f") return done(), openWorkbenchFilter();
+		// An open editor has its own keys; interactive badges & buttons handle their own Enter/Space/Arrows.
+		if (editing() || target?.closest("input, textarea, button, a")) return;
 		if (mod) return;
 		const list = visible();
 		const node = selectedNode();
@@ -1597,10 +1644,19 @@ export function BlocksView(props: { path: string; group: number }) {
 	};
 	let scroller: HTMLDivElement | undefined;
 	let restoredScrollForPath: string | null = null;
+	createEffect(
+		() => blocksResetEpoch(),
+		() => {
+			restoredScrollForPath = null;
+			setCollapseVersion((v) => v + 1);
+			setCodeOpenVersion((v) => v + 1);
+		},
+		{ defer: true },
+	);
 	// Restore saved scroll position when returning to Blocks mode (e.g. via Mouse Back / Alt+Left)
 	// or switching between SSL tabs while staying in Blocks mode.
 	createEffect(
-		() => ({ ready: treePath() === props.path && Boolean(tree.root), path: props.path }),
+		() => ({ ready: treePath() === props.path && Boolean(tree.root), path: props.path, reset: blocksResetEpoch() }),
 		({ ready, path }) => {
 			if (!ready || restoredScrollForPath === path) return;
 			restoredScrollForPath = path;
@@ -1697,7 +1753,7 @@ export function BlocksView(props: { path: string; group: number }) {
 									label: pl.title,
 									icon: "graph",
 									badge: pl.steps ? { text: `${pl.steps} ${pl.steps === 1 ? "step" : "steps"}` } : undefined,
-									detail: relativeTo(state.workspace?.root, pl.path).replace(/\\/g, "/"),
+									detail: relativeInWorkspace(pl.path).replace(/\\/g, "/"),
 								}));
 								const picked = await quickPick<BlockPlanBadge>({
 									title: `Open governing plan for ${p.node.name || "block"}`,
@@ -1740,7 +1796,7 @@ export function BlocksView(props: { path: string; group: number }) {
 											icon: c.drifted ? "warning" : "references",
 											description: `Line ${c.docLine}`,
 											badge: c.drifted ? { text: "drifted", tone: "waiting" } : undefined,
-											detail: relativeTo(state.workspace?.root, c.docPath).replace(/\\/g, "/"),
+											detail: relativeInWorkspace(c.docPath).replace(/\\/g, "/"),
 										}));
 										const picked = await quickPick<BlockDocCitation>({
 											title: `Open citing document for ${p.node.name || "block"}`,
@@ -3136,7 +3192,7 @@ export function BlocksView(props: { path: string; group: number }) {
 	};
 
 	return (
-		<div class="blocks">
+		<div class="blocks" onKeyDown={onKey}>
 			<div class="blocks-bar">
 				<span class="wb-stats" title="Script structure overview. Ctrl+F filters; Alt+Up/Down reorders; Enter toggles code; Ctrl+Z undoes.">
 					{statsLabel() || "Script workbench"}
@@ -3258,7 +3314,6 @@ export function BlocksView(props: { path: string; group: number }) {
 					tabindex={0}
 					role="group"
 					aria-label="Script and procedure workbench. Arrow keys move between cards."
-					onKeyDown={onKey}
 					onDragOver={updateCardDrop}
 					onDragLeave={(e) => {
 						if (!(e.currentTarget as HTMLElement | null)?.contains(e.relatedTarget as globalThis.Node | null)) {

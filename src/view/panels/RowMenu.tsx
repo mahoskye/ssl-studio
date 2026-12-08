@@ -228,7 +228,7 @@ export function RowMenu() {
 			if (!ws) return "";
 			const key = workspaceKey(ws) || ws.root;
 			const folders = workspaceFolders(ws)
-				.map((f) => canonical(f.path))
+				.map((f) => `${canonical(f.path)}:${f.primary ? "P" : ""}:${f.readOnly ? "R" : ""}`)
 				.sort()
 				.join("\0");
 			return `${key}\0${folders}`;

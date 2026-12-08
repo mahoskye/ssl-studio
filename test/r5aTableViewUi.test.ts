@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from "bun:test";
+import { afterAll, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseClipboardGrid, parseCsv } from "../src/shared/csv";
@@ -7,6 +7,19 @@ import type { DraftRule } from "../src/view/editor/CsvFormatDialog";
 import type { OffsetTextEdit } from "../src/view/editor/TableView";
 
 // --- Minimal headless browser, CSS & Monaco shims so exported pure helpers from .tsx views can be imported directly ---
+const R5A_GLOBAL_KEYS = ["localStorage", "window", "document", "self"] as const;
+const savedR5aGlobals = new Map<string, PropertyDescriptor | undefined>();
+for (const key of R5A_GLOBAL_KEYS) {
+	savedR5aGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+}
+afterAll(() => {
+	for (const key of R5A_GLOBAL_KEYS) {
+		const desc = savedR5aGlobals.get(key);
+		if (desc) Object.defineProperty(globalThis, key, desc);
+		else delete (globalThis as any)[key];
+	}
+});
+
 const storage = new Map<string, string>();
 if (typeof (globalThis as any).localStorage === "undefined") {
 	(globalThis as any).localStorage = {

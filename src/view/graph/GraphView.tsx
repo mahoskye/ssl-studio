@@ -23,7 +23,7 @@ import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onC
 import { level } from "../../shared/houseStyle";
 import { backend } from "../backend";
 import { regionColor } from "../editor/regions";
-import { canonical, documents, isInsideWorkspace, isPrimaryReadOnly, notify, openFile, openToSide, primaryFolder, readOnlyFolderForPath, relativeInWorkspace, restartLsp, setState, state, workspaceFolders, workspaceKey } from "../state";
+import { canonical, documents, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, openToSide, primaryFolder, readOnlyFolderForPath, relativeInWorkspace, restartLsp, setState, state, workspaceFolders, workspaceKey } from "../state";
 import { relativeInWorkspace as relativeInWs } from "../../shared/workspaceFile";
 import { canvasMeasure, clearLabels, clearOf, fitShare, fitView, legibleScale, mapArea, nodeClicks, outOfSight, nearest, recall, remember, reveal, smoothEdgePath, smoothEdgePoint, wheelZoom, zoomAt, type Click, type Point } from "./canvas";
 import { loadGraph } from "./load";
@@ -35,7 +35,7 @@ import { registerGraphBridge } from "./graphBridge";
 import { lspAnswering, session } from "../lsp/session";
 import { aroundFocus, buildImpactPickTargets, callList, choices, computeImpactAnalysis, formatImpactMarkdown, isTestScriptInWorkspace, resolveImpactSeedMode, sameStep, dirId, graphIdle, keptFolds, resolveWorkspaceDisplayPath, withoutUnresolved, fold, gather, isFolderEnd, FOLD_ABOVE, foldId, isDir, isFold, RELATION_WORDS, scriptOf, ticketSubgraphFilter, topLabel, UNRESOLVED, visible, type Direction, type DrawnEdge, type Filter, type FocusLink, type Graph, type ImpactDocSummary, type ImpactNode, type ImpactPickTarget, type ImpactReport, type ListedProc, relationOf, type Relation } from "./model";
 import { asksFirst, chosenKey, layoutGate, openedFoldedNote, openingFolds, openingSize, pictureSize, shownWords, sizeOf, unfoldQuestion, type Chosen, type PictureSize } from "./unfold";
-import { baseName, dirName } from "../../shared/paths";
+import { baseName, dirName, joinPath } from "../../shared/paths";
 import { submenuOrInline, type RowMenuEntry } from "../../shared/contextMenu";
 
 type Box = {
@@ -323,9 +323,11 @@ export function GraphView() {
 		if (cached) return cached;
 		const allDocs = docs();
 		if (!hasSchemaTables(allDocs)) return [];
+		const startWs = currentFoldKey();
 		const text = await readScriptText(filePath);
-		if (!text) return [];
+		if (closed || currentFoldKey() !== startWs || !text) return [];
 		const matched = referencedSchemaTables(await searchableFileText(text, filePath), allDocs, 16);
+		if (closed || currentFoldKey() !== startWs) return [];
 		if (matched.length) {
 			setSchemaTablesByScript((prev) => {
 				const next = new Map(prev);
@@ -384,14 +386,17 @@ export function GraphView() {
 	};
 
 	const openGoverningDoc = async (docPath: string, scriptPath?: string, procName?: string, explicitLine?: number) => {
+		const startWs = currentFoldKey();
 		if (isPlanPath(docPath) && scriptPath) {
 			const planText = await readScriptText(docPath);
+			if (closed || currentFoldKey() !== startWs) return;
 			const nodeLine = planText ? findMatchingPlanNodeLine(planText, scriptPath, procName, state.workspace?.root) : null;
 			if (nodeLine) {
 				await openFile(docPath, { reveal: { line: nodeLine, column: 1 } });
 				return;
 			}
 		}
+		if (closed || currentFoldKey() !== startWs) return;
 		await openFile(docPath, explicitLine ? { reveal: { line: explicitLine } } : {});
 	};
 
@@ -714,20 +719,44 @@ export function GraphView() {
 			return;
 		}
 		const startWs = currentFoldKey();
+		const allTickets = docs().filter((d) => d.exists && d.group === "tickets" && d.ticket);
 		let key = impactSeeds()?.ticketKey?.trim() || state.settings.activeTicket?.trim() || ticketHighlightKey()?.trim() || "";
-		if (!key) {
-			const hasTickets = docs().some((d) => d.exists && d.group === "tickets" && d.ticket);
-			if (!hasTickets) {
+		if (key) {
+			const target = allTickets.find((d) => d.ticket?.toLowerCase() === key.toLowerCase());
+			if (target && isPathReadOnly(target.path)) {
+				const folder = readOnlyFolderForPath(target.path) ?? primaryFolder();
+				notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to update tickets.`);
+				return;
+			}
+		} else {
+			const primaryRoot = state.workspace?.root;
+			const ticketsDir = primaryRoot ? joinPath(primaryRoot, state.project?.docs || "docs", "tickets") : "";
+			const lockedTicketsDir = ticketsDir && isPathReadOnly(ticketsDir);
+			const allTicketsLocked = allTickets.length > 0 && allTickets.every((d) => isPathReadOnly(d.path));
+			if (lockedTicketsDir || allTicketsLocked) {
+				const folder =
+					(lockedTicketsDir ? readOnlyFolderForPath(ticketsDir) : null) ??
+					readOnlyFolderForPath(allTickets[0]?.path) ??
+					primaryFolder();
+				notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to update tickets.`);
+				return;
+			}
+			if (!allTickets.length) {
 				notify("No tickets found in docs/tickets/ to append to.");
 				return;
 			}
 			const picked = await pickTicketQuickPick("Append Impact Analysis to ticket");
-			if (!picked?.ticket || currentFoldKey() !== startWs) return;
+			if (!picked?.ticket || closed || currentFoldKey() !== startWs) return;
+			if (isPathReadOnly(picked.path)) {
+				const folder = readOnlyFolderForPath(picked.path) ?? primaryFolder();
+				notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to update tickets.`);
+				return;
+			}
 			key = picked.ticket;
 		}
-		if (!key || currentFoldKey() !== startWs) return;
+		if (!key || closed || currentFoldKey() !== startWs) return;
 		const { appendNoteToTicket } = await import("../projectDocs");
-		if (currentFoldKey() !== startWs) return;
+		if (closed || currentFoldKey() !== startWs) return;
 		await appendNoteToTicket(key, formatImpactMarkdown(report));
 	};
 
@@ -763,9 +792,11 @@ export function GraphView() {
 	const currentFoldKey = () => workspaceKey() || state.workspace?.root || "";
 	const currentFoldersSig = () => workspaceFolders().map((f) => `${f.name}:${canonical(f.path)}`).join("\u0000");
 
-	const refresh = async (startPrimaryRoot = state.workspace?.root ?? "") => {
-		const startRoot = workspaceKey() || startPrimaryRoot;
-		const startFolders = currentFoldersSig();
+	const refresh = async (startPrimaryRoot = untrack(() => state.workspace?.root ?? "")) => {
+		const { startRoot, startFolders } = untrack(() => ({
+			startRoot: workspaceKey() || startPrimaryRoot,
+			startFolders: currentFoldersSig(),
+		}));
 		const run = ++refreshSeq;
 		refreshAbort?.abort();
 		const controller = new AbortController();
@@ -823,13 +854,62 @@ export function GraphView() {
 		},
 	);
 	// In multi-root workspaces (ADR 0056), adding, removing, or renaming a folder or swapping .ssl-workspace
-	// collections must re-read the call graph and re-run openingFolds so large added libraries stay safely folded.
+	// collections must re-read the call graph, clear stale focus/impact state for removed folders, and re-run openingFolds.
 	const workspaceFoldersMemo = createMemo(() => `${currentFoldKey()}\u0000${currentFoldersSig()}`);
+	let prevFolderPaths = new Set(untrack(() => workspaceFolders().map((f) => canonical(f.path))));
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			refreshSeq++;
+			refreshAbort?.abort();
+			refreshAbort = null;
+			schemaScanSeq++;
+			impactRunSeq++;
+			layoutRun++;
+			foldedFor = "";
+			fittedFor = "";
+			agreedNodes = 0;
+			prevFolderPaths = new Set();
+			setGraph(null);
+			setLayout(null);
+			setFilter({ mode: "all", depth: 1 });
+			setCurrent(null);
+			setFolded(new Set<string>());
+			setFoldedDirs(new Set<string>());
+			setSchemaTablesByScript(new Map());
+			setImpactOpen(false);
+			setImpactReport(null);
+			setImpactSeeds(null);
+			resetGraphState();
+		}),
+	);
 	createEffect(
 		() => workspaceFoldersMemo(),
 		() => {
 			const primary = untrack(() => state.workspace?.root ?? "");
 			const lsp = untrack(() => state.lsp.state);
+			const nextFolderPaths = new Set(untrack(() => workspaceFolders().map((f) => canonical(f.path))));
+			const removedAny = [...prevFolderPaths].some((p) => !nextFolderPaths.has(p));
+			prevFolderPaths = nextFolderPaths;
+			if (removedAny) {
+				impactRunSeq++;
+				setImpactOpen(false);
+				setImpactReport(null);
+				setImpactSeeds(null);
+				const curFilter = untrack(filter);
+				if (curFilter.focus) {
+					const focusScript = scriptOf(curFilter.focus);
+					if (focusScript !== UNRESOLVED && !untrack(() => isInsideWorkspace(focusScript))) {
+						setFilter({ mode: "all", depth: curFilter.depth });
+					}
+				}
+				const curNode = untrack(current);
+				if (curNode) {
+					const curScript = scriptOf(curNode);
+					if (curScript !== UNRESOLVED && !untrack(() => isInsideWorkspace(curScript))) {
+						setCurrent(null);
+					}
+				}
+			}
 			foldedFor = "";
 			fittedFor = "";
 			if (primary && lsp === "running") void refresh(primary);
@@ -1439,7 +1519,7 @@ export function GraphView() {
 		});
 	};
 	const onKey = (e: KeyboardEvent) => {
-		if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f") {
+		if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
 			e.preventDefault();
 			e.stopPropagation();
 			focusFinder?.();
@@ -1645,12 +1725,17 @@ export function GraphView() {
 		const boxPath = target.path;
 		if (target.kind === "dir" || target.kind === "folder" || target.kind === "region" || !boxPath || boxPath === "(unresolved)") return;
 		const opener = document.activeElement instanceof SVGElement ? document.activeElement : null;
+		const startWs = currentFoldKey();
+		const startFolders = currentFoldersSig();
+		const stillHere = () => !closed && currentFoldKey() === startWs && currentFoldersSig() === startFolders;
 		void (async () => {
 			const { chooseFromMenu } = await import("../panels/RowMenu");
+			if (!stillHere()) return;
 			const [links, schemaTables] = await Promise.all([
 				backend.linksTo(boxPath).catch(() => []),
 				schemaTablesForScript(boxPath).catch(() => [] as DocFile[]),
 			]);
+			if (!stillHere()) return;
 			const gov = docsGoverningFile(docs(), boxPath, state.workspace?.root, links);
 			const isDs = /\.ds$/i.test(boxPath);
 			const OPEN_ITEM = isDs ? "Open data source" : "Open script";
@@ -1718,6 +1803,7 @@ export function GraphView() {
 				...(inWs ? [SHOW] : []),
 			];
 			const picked = await chooseFromMenu(target.label || rel(boxPath), items, at);
+			if (!stillHere()) return;
 			if (!picked) {
 				if (opener?.isConnected) opener.focus();
 				return;
@@ -1738,9 +1824,13 @@ export function GraphView() {
 						: `${target.label || target.id.slice(target.id.lastIndexOf("#") + 1)} (${baseName(boxPath)})`;
 				runImpactAnalysis([seedId], label);
 			} else if (picked === PATH || picked === RELATIVE || picked === NAME) {
-				await (await import("../commands")).copyPath(picked === PATH ? "whole" : picked === NAME ? "name" : "relative", boxPath);
+				const cmds = await import("../commands");
+				if (!stillHere()) return;
+				await cmds.copyPath(picked === PATH ? "whole" : picked === NAME ? "name" : "relative", boxPath);
 			} else if (picked === SHOW) {
-				(await import("../panels/Explorer")).showInExplorer(boxPath);
+				const exp = await import("../panels/Explorer");
+				if (!stillHere()) return;
+				exp.showInExplorer(boxPath);
 			} else if (picked.startsWith("schema:")) {
 				const hit = schemaChoices.find((s) => s.value === picked);
 				if (hit) await openFile(hit.doc.path);
@@ -1930,7 +2020,7 @@ export function GraphView() {
 				ref={watchWidth}
 				style={{ position: "relative" }}
 				onKeyDown={(e) => {
-					if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f") {
+					if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
 						e.preventDefault();
 						e.stopPropagation();
 						focusFinder?.();

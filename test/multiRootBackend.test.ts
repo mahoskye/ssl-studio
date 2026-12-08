@@ -330,7 +330,7 @@ describe("ADR 0056: Multi-root workspace lifecycle, read-only guards, and nested
 			expect(readFileSync(writableFile, "utf8")).toBe("hello UPDATED\n");
 			expect(readFileSync(siblingRoFile, "utf8")).toBe("ref TARGET\n");
 
-			// 6. Export/Import into read-only blocked (both destDir and attachmentsDir)
+			// 6. Export/Import into read-only blocked (destDir always; attachmentsDir when the .docx embeds images, while image-free imports skip RO attachmentsDir per C2-D6)
 			await expect(
 				backend.api.exportDocx({ path: join(siblingRo, "out.docx"), title: "T", markdown: "# Hi" }),
 			).rejects.toThrow(/read-only/i);
@@ -338,14 +338,24 @@ describe("ADR 0056: Multi-root workspace lifecycle, read-only guards, and nested
 			await expect(
 				backend.api.importDocxBytes({ fileName: "sample.docx", base64: sampleDocx, destDir: siblingRo }),
 			).rejects.toThrow(/read-only/i);
+			const imgSrcDir = join(base, "docx-img-src");
+			mkdirSync(imgSrcDir, { recursive: true });
+			writeFileSync(
+				join(imgSrcDir, "dot.png"),
+				Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"),
+			);
+			const sampleImgDocx = Buffer.from(
+				markdownToDocx({ title: "SampleImg", markdown: "# Hello\n\n![dot](dot.png)\n", baseDir: imgSrcDir, workspaceRoot: imgSrcDir }),
+			).toString("base64");
 			await expect(
 				backend.api.importDocxBytes({
-					fileName: "sample.docx",
-					base64: sampleDocx,
+					fileName: "sample-img.docx",
+					base64: sampleImgDocx,
 					destDir: parentDir,
 					attachmentsDir: siblingRo,
 				}),
 			).rejects.toThrow(/read-only/i);
+			expect(existsSync(join(parentDir, "sample-img.md"))).toBe(false);
 
 			// 7. Folder settings save on read-only folder blocked
 			await expect(backend.api.saveSettings("folder", { fontSize: 18 }, siblingRo)).rejects.toThrow(/read-only/i);

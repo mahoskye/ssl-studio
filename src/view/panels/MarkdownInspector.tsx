@@ -75,6 +75,7 @@ import {
 	generateTestExecutionProtocol,
 	hidesTemplateHeader,
 	isArchivedTicket,
+	isExportTargetReadOnly,
 	linkDocumentToTicket,
 	linkNonTicketToTicket,
 	linkSchemaDocToSql,
@@ -90,7 +91,8 @@ import {
 	unlinkSchemaDocSql,
 	withTitleFrontMatter,
 } from "../projectDocs";
-import { activePath, canonical, documents, folderForPath, historyChanged, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, markdownMode, notify, openFile, save, setState, state } from "../state";
+import { activePath, canonical, documents, folderForPath, historyChanged, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, save, setState, state, workspaceKey } from "../state";
+import { createWithText } from "../templater";
 import {
 	chooseDefaultLinksTab,
 	computeMinimalTextChange,
@@ -99,6 +101,7 @@ import {
 	groupPropertiesForInspector,
 	hasUnclosedFrontMatter,
 	markdownPanelTabRequest,
+	resetMarkdownBridgeState,
 	resolveSqlSourcePath,
 	safeDecodeUriComponent,
 	setMarkdownLinksSummary,
@@ -174,6 +177,37 @@ const PROPERTY_DESCRIPTIONS: Record<string, string> = {
 
 /** Tracks the latest focus request sequence already acted upon across panel mounts. */
 let lastConsumedFocusSeq = 0;
+const [inspectorResetEpoch, setInspectorResetEpoch] = createSignal(0);
+onWorkspaceFullReset(() => {
+	lastConsumedFocusSeq = 0;
+	resetMarkdownBridgeState();
+	setInspectorResetEpoch((v) => v + 1);
+});
+
+/**
+ * True only when the raw YAML textarea has no refused or uncommitted draft so `Ctrl+Z` can safely
+ * delegate to Monaco's model undo; otherwise native textarea undo reverts the draft without losing it.
+ */
+export function shouldYamlBoxUndoModel(opts: { yamlRefusal: string | null; value: string; written: string }): boolean {
+	return !opts.yamlRefusal && opts.value === opts.written;
+}
+
+/**
+ * Unlinked plain-text mentions are turned into `[[wikilinks]]`, which resolve within the Primary project folder
+ * (ADR 0056). Only Primary-folder documents may scan or linkify mentions, and only within Primary-owned files.
+ */
+export function isUnlinkedMentionInOwnerScope(
+	docPath: string,
+	candidatePath: string | null,
+	ownerRoot: string | null | undefined,
+	primaryRoot: string | null | undefined,
+): boolean {
+	if (!ownerRoot || !primaryRoot) return false;
+	if (canonical(ownerRoot) !== canonical(primaryRoot)) return false;
+	if (!isInside(primaryRoot, docPath)) return false;
+	if (candidatePath !== null && !isInside(ownerRoot, candidatePath)) return false;
+	return true;
+}
 
 async function readFileText(path: string): Promise<string> {
 	const key = canonical(path);
@@ -351,7 +385,7 @@ export function MarkdownInspector() {
 		(read) => {
 			if (!read) return;
 			setEditingProp(null);
-			if (editYaml()) {
+			if (untrack(editYaml)) {
 				yamlCompleter?.dispose();
 				yamlCompleter = undefined;
 				setEditYaml(false);
@@ -590,17 +624,27 @@ export function MarkdownInspector() {
 		return out;
 	});
 
+	const wsScopeKey = createMemo(() => {
+		const root = state.workspace?.root;
+		if (!root) return null;
+		return `${workspaceKey() ?? root}\0${inspectorResetEpoch()}`;
+	});
+
 	const [allWorkspaceFiles] = createAsyncQuery(
-		() => (state.workspace?.root ? { root: state.workspace.root, ver: state.treeVersion } : null),
-		async ({ root }) => ({
-			key: root,
+		() => {
+			const wsKey = wsScopeKey();
+			const root = state.workspace?.root;
+			return wsKey && root ? { wsKey, root, ver: state.treeVersion } : null;
+		},
+		async ({ wsKey, root }) => ({
+			key: wsKey,
 			root,
 			value: await backend.files().catch(() => [] as string[]),
 		}),
 	);
 
 	const currentWorkspaceFiles = createMemo(
-		() => freshResourceValue(allWorkspaceFiles.loading, allWorkspaceFiles(), state.workspace?.root) ?? [],
+		() => freshResourceValue(allWorkspaceFiles.loading, allWorkspaceFiles(), wsScopeKey()) ?? [],
 	);
 
 	const workspaceFilesSet = createMemo(() => {
@@ -655,16 +699,17 @@ export function MarkdownInspector() {
 	});
 	const schemaUsageKey = createMemo(() => {
 		const ident = schemaIdent();
-		const root = state.workspace?.root;
-		return ident && root ? `${root}\0${ident}` : null;
+		const wsKey = wsScopeKey();
+		return ident && wsKey ? `${wsKey}\0${ident}` : null;
 	});
 	const [schemaUsages] = createAsyncQuery(
 		() => {
 			const ident = schemaIdent();
+			const wsKey = wsScopeKey();
 			const root = state.workspace?.root;
-			return ident && root ? { ident, root, version: state.treeVersion } : null;
+			return ident && wsKey && root ? { ident, wsKey, root, version: state.treeVersion } : null;
 		},
-		async ({ ident, root }) => {
+		async ({ ident, wsKey, root }) => {
 			const exclude = codeExcludeGlob();
 			// Asked for with whether the scan read every file: the hits of one that ran out of time are not all the uses.
 			// A search that fails is, as before, one that found nothing.
@@ -672,11 +717,11 @@ export function MarkdownInspector() {
 			const timedOut = Boolean(scan?.timedOut);
 			const codeHits = (scan?.hits ?? []).map((h) => ({
 				path: h.path,
-				rel: relativeTo(root, h.path).replace(/\\/g, "/"),
+				rel: relativeTo(folderForPath(h.path)?.path ?? root, h.path).replace(/\\/g, "/"),
 				line: h.line,
 				text: h.text,
 			}));
-			const regHits = docs()
+			const regHits = untrack(docs)
 				.filter(
 					(d) =>
 						d.exists &&
@@ -691,13 +736,13 @@ export function MarkdownInspector() {
 					rel: relativeTo(root, d.path).replace(/\\/g, "/"),
 				}));
 			const groups = groupSchemaUsages(codeHits, regHits, {
-				testsFolder: state.project?.tests,
+				testsFolder: untrack(() => state.project?.tests),
 				canonicalize: canonical,
 			});
 			const totalFiles = groups.reduce((sum, g) => sum + g.items.length, 0);
 			const totalRefs = groups.reduce((sum, g) => sum + g.totalHits, 0);
 			return {
-				key: `${root}\0${ident}`,
+				key: `${wsKey}\0${ident}`,
 				ident,
 				root,
 				value: { ident, exclude, groups, totalFiles, totalRefs, timedOut },
@@ -715,28 +760,29 @@ export function MarkdownInspector() {
 	});
 	const linksResourceKey = createMemo(() => {
 		const p = path();
-		const root = state.workspace?.root;
-		return p && root ? `${root}\0${p}` : null;
+		const wsKey = wsScopeKey();
+		return p && wsKey ? `${wsKey}\0${p}` : null;
 	});
 
 	const linkedQuerySource = createMemo(
 		() => {
 			const p = path();
+			const wsKey = wsScopeKey();
 			const root = state.workspace?.root;
-			return p && root ? { path: p, sig: docsFingerprint(), root, rev: linksRefresh() } : null;
+			return p && wsKey && root ? { path: p, sig: docsFingerprint(), wsKey, root, rev: linksRefresh() } : null;
 		},
 		{
 			equals: (a, b) =>
 				a === b ||
-				(Boolean(a && b) && a!.path === b!.path && a!.sig === b!.sig && a!.root === b!.root && a!.rev === b!.rev),
+				(Boolean(a && b) && a!.path === b!.path && a!.sig === b!.sig && a!.wsKey === b!.wsKey && a!.root === b!.root && a!.rev === b!.rev),
 		},
 	);
 
 	const [linked] = createAsyncQuery(
 		linkedQuerySource,
 		async (src) => {
-			if (!src) return { key: "", path: "", root: "", value: [] as (ReturnType<typeof linkedFrom>[number] & { snippet: string })[] };
-			const key = `${src.root}\0${src.path}`;
+			if (!src) return { key: "", wsKey: "", path: "", root: "", value: [] as (ReturnType<typeof linkedFrom>[number] & { snippet: string })[] };
+			const key = `${src.wsKey}\0${src.path}`;
 			const files = untrack(docs);
 			try {
 				const [byPath, byName] = await Promise.all([backend.linksTo(src.path), backend.namesIn()]);
@@ -753,9 +799,9 @@ export function MarkdownInspector() {
 						return { ...item, snippet: extractLineContextSnippet(content, item.line) };
 					}),
 				);
-				return { key, path: src.path, root: src.root, value: items };
+				return { key, wsKey: src.wsKey, path: src.path, root: src.root, value: items };
 			} catch {
-				return { key, path: src.path, root: src.root, value: [] };
+				return { key, wsKey: src.wsKey, path: src.path, root: src.root, value: [] };
 			}
 		},
 	);
@@ -776,10 +822,12 @@ export function MarkdownInspector() {
 	const unlinkedQuerySource = createMemo(
 		() => {
 			const p = path();
+			const wsKey = wsScopeKey();
 			const root = state.workspace?.root;
-			if (!p || !root) return null;
+			const owner = owningRoot(p);
+			if (!p || !wsKey || !root || !isUnlinkedMentionInOwnerScope(p, null, owner, root)) return null;
 			const backlinksRes = linked();
-			if (linked.loading || !backlinksRes || backlinksRes.path !== p || backlinksRes.root !== root) return null;
+			if (linked.loading || !backlinksRes || backlinksRes.path !== p || backlinksRes.wsKey !== wsKey) return null;
 			const me = listed();
 			const title = me?.title || one(front().values.title) || "";
 			const tKey = ticket();
@@ -787,7 +835,9 @@ export function MarkdownInspector() {
 			const linkedPaths = backlinksRes.value.map((b) => canonical(b.path));
 			return {
 				path: p,
+				wsKey,
 				root,
+				owner,
 				title,
 				ticket: tKey,
 				stem,
@@ -802,7 +852,9 @@ export function MarkdownInspector() {
 				a === b ||
 				(Boolean(a && b) &&
 					a!.path === b!.path &&
+					a!.wsKey === b!.wsKey &&
 					a!.root === b!.root &&
+					a!.owner === b!.owner &&
 					a!.title === b!.title &&
 					a!.ticket === b!.ticket &&
 					a!.stem === b!.stem &&
@@ -816,13 +868,18 @@ export function MarkdownInspector() {
 		unlinkedQuerySource,
 		async (src) => {
 			if (!src) return { key: "", path: "", root: "", value: [] as UnlinkedMentionItem[], timedOut: false };
-			const key = `${src.root}\0${src.path}`;
+			const key = `${src.wsKey}\0${src.path}`;
+			const owner = src.owner;
+			if (!isUnlinkedMentionInOwnerScope(src.path, null, owner, src.root)) {
+				return { key, path: src.path, root: src.root, value: [] as UnlinkedMentionItem[], timedOut: false };
+			}
 			const terms = mentionTermsForDoc({ title: src.title, ticket: src.ticket, stem: src.stem });
 			if (!terms.length) return { key, path: src.path, root: src.root, value: [] as UnlinkedMentionItem[], timedOut: false };
 			const linkedSet = new Set(src.linkedPaths.map((p) => canonical(p)));
 			const allMd = new Map<string, { path: string; name: string; title?: string }>();
 			for (const d of untrack(docs)) {
 				if (!d.exists || !/\.(md|markdown)$/i.test(d.path)) continue;
+				if (!isUnlinkedMentionInOwnerScope(src.path, d.path, owner, src.root)) continue;
 				const k = canonical(d.path);
 				if (k === canonical(src.path) || linkedSet.has(k)) continue;
 				allMd.set(k, { path: d.path, name: d.name, title: d.title });
@@ -876,7 +933,8 @@ export function MarkdownInspector() {
 			if (!p) return null;
 			const key = linksResourceKey();
 			const backlinksFresh = key ? freshResourceValue(linked.loading, linked(), key) : [];
-			const unlinkedFresh = key ? freshResourceValue(unlinkedMentions.loading, unlinkedMentions(), key) : [];
+			const inUnlinkedScope = isUnlinkedMentionInOwnerScope(p, null, owningRoot(p), state.workspace?.root);
+			const unlinkedFresh = key && inUnlinkedScope ? freshResourceValue(unlinkedMentions.loading, unlinkedMentions(), key) : [];
 			if (key && (backlinksFresh === undefined || unlinkedFresh === undefined)) return null;
 			const backlinks = backlinksFresh?.length ?? 0;
 			const outgoing = outgoingLinks().length;
@@ -903,30 +961,32 @@ export function MarkdownInspector() {
 			if (!req || req.tab !== "info" || !req.focus || req.seq <= lastConsumedFocusSeq) return;
 			lastConsumedFocusSeq = req.seq;
 			const target = req.focus;
-			if (target === "properties") {
-				setPropsOpen(true);
-				requestAnimationFrame(() => propsSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
-			} else if (target === "yaml") {
-				if (!isRead()) ensureFrontmatterAndOpenYaml();
-				else setPropsOpen(true);
-				requestAnimationFrame(() => propsSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
-			} else if (target === "work") {
-				setWorkOpen(true);
-				requestAnimationFrame(() => workSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
-			} else if (target === "links") {
-				setLinksOpen(true);
-				const key = linksResourceKey();
-				setLinksTab(
-					chooseDefaultLinksTab({
-						backlinks: currentBacklinks().length,
-						outgoing: outgoingLinks().length,
-						unlinked: currentUnlinked().length,
-						brokenOutgoing: brokenOutgoingCount(),
-						backlinksLoading: Boolean(key && (linked.loading || linked()?.key !== key)),
-					}),
-				);
-				requestAnimationFrame(() => linksSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
-			}
+			untrack(() => {
+				if (target === "properties") {
+					setPropsOpen(true);
+					requestAnimationFrame(() => propsSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
+				} else if (target === "yaml") {
+					if (!isRead()) ensureFrontmatterAndOpenYaml();
+					else setPropsOpen(true);
+					requestAnimationFrame(() => propsSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
+				} else if (target === "work") {
+					setWorkOpen(true);
+					requestAnimationFrame(() => workSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
+				} else if (target === "links") {
+					setLinksOpen(true);
+					const key = linksResourceKey();
+					setLinksTab(
+						chooseDefaultLinksTab({
+							backlinks: currentBacklinks().length,
+							outgoing: outgoingLinks().length,
+							unlinked: currentUnlinked().length,
+							brokenOutgoing: brokenOutgoingCount(),
+							backlinksLoading: Boolean(key && (linked.loading || linked()?.key !== key)),
+						}),
+					);
+					requestAnimationFrame(() => linksSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
+				}
+			});
 		},
 	);
 
@@ -934,7 +994,7 @@ export function MarkdownInspector() {
 	const called = (targetPath: string) => {
 		const key = canonical(targetPath);
 		const file = docs().find((d) => canonical(d.path) === key);
-		if (!file) return relativeTo(state.workspace?.root, targetPath);
+		if (!file) return relativeTo(owningRoot(targetPath), targetPath);
 		const title = file.title || file.name;
 		return file.ticket && !title.toLowerCase().startsWith(file.ticket.toLowerCase()) ? `${file.ticket}: ${title}` : title;
 	};
@@ -1009,11 +1069,16 @@ export function MarkdownInspector() {
 			notify("Cannot create a note inside a read-only workspace folder.", "error");
 			return;
 		}
+		const startWs = workspaceKey();
 		const picked = await choose(`No note named "${parsed.name}" exists yet. Create ${relativeTo(ownerRoot, dest)}?`, ["Create note"]);
-		if (picked !== "Create note") return;
+		if (picked !== "Create note" || workspaceKey() !== startWs) return;
+		if (isPathReadOnly(dest)) {
+			notify("Cannot create a note inside a read-only workspace folder.", "error");
+			return;
+		}
 		try {
-			await backend.create(dest, "file");
-			await backend.write(dest, `# ${parsed.name.replace(/\.md$/i, "")}\n\n`);
+			await createWithText(backend, dest, `# ${parsed.name.replace(/\.md$/i, "")}\n\n`);
+			if (workspaceKey() !== startWs) return;
 			setState((s) => {
 				s.treeVersion += 1;
 			});
@@ -1065,7 +1130,7 @@ export function MarkdownInspector() {
 
 	const pickValueForProperty = async (key: string): Promise<string | null> => {
 		const p = path();
-		const root = state.workspace?.root;
+		const root = owningRoot(p) ?? state.workspace?.root;
 		const all = docs().filter((d) => d.exists && !isCatalog(d));
 		const CUSTOM = "__custom__";
 		if (key === "status") {
@@ -1203,7 +1268,7 @@ export function MarkdownInspector() {
 		if ((key === "specs" || key === "plans") && root) {
 			const grp = key === "specs" ? "specs" : "plans";
 			const pinned = all
-				.filter((d) => d.group === grp)
+				.filter((d) => d.group === grp && isInside(root, d.path))
 				.map((d) => ({
 					path: d.path,
 					rel: relativeTo(root, d.path).replace(/\\/g, "/"),
@@ -1231,7 +1296,7 @@ export function MarkdownInspector() {
 			}
 			if (grp === "schema" && root) {
 				const pinned = all
-					.filter((d) => d.group === "schema" && /\.(sql|ddl|pks|pkb|json|xml|xsd)$/i.test(d.name))
+					.filter((d) => d.group === "schema" && isInside(root, d.path) && /\.(sql|ddl|pks|pkb|json|xml|xsd)$/i.test(d.name))
 					.map((d) => ({
 						path: d.path,
 						rel: relativeTo(root, d.path).replace(/\\/g, "/"),
@@ -1420,22 +1485,26 @@ export function MarkdownInspector() {
 
 	const linkifyUnlinkedMention = async (mention: UnlinkedMentionItem, forPath?: string) => {
 		const origPath = path();
+		const startWs = workspaceKey();
 		if (!origPath) return;
 		if (!forPath || canonical(forPath) !== origPath) return;
+		const root = state.workspace?.root;
+		const owner = owningRoot(origPath);
+		if (!isUnlinkedMentionInOwnerScope(origPath, mention.path, owner, root)) return;
 		if (isPathReadOnly(mention.path)) {
 			notify("Cannot edit a file inside a read-only workspace folder.", "error");
 			return;
 		}
 		const res = unlinkedMentions();
 		if (unlinkedMentions.loading || !res || res.path !== origPath) return;
-		const root = state.workspace?.root;
 		const me = listed();
 		const wikiName = (me ? nameFor(me, docs(), root) : null) ?? baseName(origPath).replace(/\.(md|markdown)$/i, "");
 		if (!wikiName) return;
 		const key = canonical(mention.path);
 		const openDoc = documents.get(key);
 		const curText = openDoc ? openDoc.model.getValue() : await readFileText(mention.path);
-		if (path() !== origPath) return;
+		if (path() !== origPath || workspaceKey() !== startWs) return;
+		if (!isUnlinkedMentionInOwnerScope(origPath, mention.path, owningRoot(origPath), state.workspace?.root)) return;
 		if (isPathReadOnly(mention.path)) {
 			notify("Cannot edit a file inside a read-only workspace folder.", "error");
 			return;
@@ -1471,9 +1540,11 @@ export function MarkdownInspector() {
 				if (!wasDirty) await save(key);
 			} else {
 				await backend.historyKeep(mention.path).catch(() => {});
+				if (workspaceKey() !== startWs || isPathReadOnly(mention.path)) return;
 				await backend.write(mention.path, next);
 				historyChanged.fire(key);
 			}
+			if (workspaceKey() !== startWs) return;
 			setState((s) => {
 				s.treeVersion += 1;
 			});
@@ -1489,10 +1560,17 @@ export function MarkdownInspector() {
 		if (!p) return [];
 		const t = ticket();
 		const me = listed();
+		const docExportCaps = docsExportCapabilities({
+			inApp,
+			primaryReadOnly: isPrimaryReadOnly(),
+			workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+			exportTargetReadOnly: isExportTargetReadOnly(),
+		});
 		const caps = docsExportCapabilities({
 			inApp,
 			primaryReadOnly: isPrimaryReadOnly(),
 			workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+			exportTargetReadOnly: isExportTargetReadOnly(me?.ticketFolder),
 		});
 		const ticketPacketItems: MenuItem[] = [
 			...(caps.canExportTextOrHtml ? [{ label: `Export ${t} packet (HTML)…`, run: () => void exportTicketPacket(p, t!, "html") }] : []),
@@ -1510,7 +1588,7 @@ export function MarkdownInspector() {
 			...(caps.canExportDocx ? [{ label: "Deployment manifest (Word .docx)…", run: () => void exportDeploymentManifest(p, t!, "docx") }] : []),
 		];
 		const ticketAuditItems: MenuItem[] = [
-			...(caps.canExportTextOrHtml
+			...(docExportCaps.canExportTextOrHtml
 				? [{ label: `Requirements Traceability Matrix (RTM)…`, run: () => void exportRtm(undefined, me ? { tickets: [me] } : undefined) }]
 				: []),
 			...(!isPrimaryReadOnly()
@@ -1522,8 +1600,8 @@ export function MarkdownInspector() {
 			{ label: "Copy as Jira / Confluence markup", run: () => void exportDocAs(p, "jira-copy") },
 			"separator",
 			{ label: "Print / Save as PDF…", run: () => void exportDocAs(p, "print") },
-			...(caps.canExportTextOrHtml ? [{ label: "Export standalone HTML…", run: () => void exportDocAs(p, "html-download") }] : []),
-			...(caps.canExportDocx ? [{ label: "Export as Word (.docx)…", run: () => void exportDocAs(p, "docx") }] : []),
+			...(docExportCaps.canExportTextOrHtml ? [{ label: "Export standalone HTML…", run: () => void exportDocAs(p, "html-download") }] : []),
+			...(docExportCaps.canExportDocx ? [{ label: "Export as Word (.docx)…", run: () => void exportDocAs(p, "docx") }] : []),
 			...(!isRead()
 				? [
 						"separator" as const,
@@ -1988,11 +2066,17 @@ export function MarkdownInspector() {
 												const k = e.key.toLowerCase();
 												const model = activeMdDoc()?.model;
 												if (k === "z" && !e.shiftKey) {
-													e.preventDefault();
-													model?.undo();
+													e.stopPropagation();
+													if (shouldYamlBoxUndoModel({ yamlRefusal: yamlRefusal(), value: e.currentTarget.value, written: yamlBoxWritten })) {
+														e.preventDefault();
+														model?.undo();
+													}
 												} else if (k === "y" || (k === "z" && e.shiftKey)) {
-													e.preventDefault();
-													model?.redo();
+													e.stopPropagation();
+													if (shouldYamlBoxUndoModel({ yamlRefusal: yamlRefusal(), value: e.currentTarget.value, written: yamlBoxWritten })) {
+														e.preventDefault();
+														model?.redo();
+													}
 												}
 											}
 										}}
@@ -2155,10 +2239,17 @@ export function MarkdownInspector() {
 										const me = listed();
 										const canCreateInPrimary = !isPrimaryReadOnly();
 										const canEditTicket = !isFileReadOnly();
+										const docExportCaps = docsExportCapabilities({
+											inApp,
+											primaryReadOnly: isPrimaryReadOnly(),
+											workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+											exportTargetReadOnly: isExportTargetReadOnly(),
+										});
 										const caps = docsExportCapabilities({
 											inApp,
 											primaryReadOnly: isPrimaryReadOnly(),
 											workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+											exportTargetReadOnly: isExportTargetReadOnly(me?.ticketFolder),
 										});
 										const exportItems: MenuItem[] = [
 											...(caps.canExportTextOrHtml
@@ -2170,7 +2261,7 @@ export function MarkdownInspector() {
 											...(caps.canExportDocx ? [{ label: "Deployment manifest (Word .docx)…", run: () => void exportDeploymentManifest(p, t, "docx") }] : []),
 											...(caps.canExportTextOrHtml ? [{ label: "Release packet (HTML)…", run: () => void exportTicketPacket(p, t, "html") }] : []),
 											...(caps.canExportDocx ? [{ label: "Release packet (Word .docx)…", run: () => void exportTicketPacket(p, t, "docx") }] : []),
-											...(caps.canExportTextOrHtml
+											...(docExportCaps.canExportTextOrHtml
 												? [{ label: "Requirements Traceability Matrix (RTM)…", run: () => void exportRtm(undefined, me ? { tickets: [me] } : undefined) }]
 												: []),
 										];

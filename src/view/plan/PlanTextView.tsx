@@ -3,8 +3,8 @@
 // supports Focus (Comes from / Goes to) for any step or stage, lets analysts build
 // and edit business test cases by clicking decision branches directly on the flow,
 // stays live-synced with Palette (Design | Assistant), and switches smoothly to Chart or Source.
-import { createEffect, createMemo, createSignal, For, Show, untrack } from "solid-js";
-import { baseName, joinPath, relativeTo } from "../../shared/paths";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import { baseName, relativeTo } from "../../shared/paths";
 import { isCatalog, registryTitle } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
 import { backend } from "../backend";
@@ -13,9 +13,10 @@ import { Icon } from "../Icon";
 import type { IconName } from "../icons";
 import { IconButton } from "../panels/Rows";
 import { docs } from "../project";
-import { notify, openFile, state } from "../state";
+import { notify, openFile, state, workspaceKey } from "../state";
 import { journeyDraft, pathSummary, shortPhrase, type PlanPath } from "./built";
 import { CODE_INDICATOR_WORDS, type CodeIndicator } from "./chart";
+import { resolveLinkedDocPath } from "./drift";
 import { nodeDocsOf, planTestsOf, type Plan, type PlanNode, type PlanTestCase, type PlanTestInput, type PlanTestPatch } from "./model";
 import "./planExtra.css";
 import {
@@ -484,13 +485,29 @@ export function PlanTextView(props: {
 			const tooltip = doc ? `Open ${kind}: ${rel}` : `${ref} (not found in workspace)`;
 			return { ref, doc, label, kind, tooltip };
 		});
+	let textViewDisposed = false;
+	onCleanup(() => {
+		textViewDisposed = true;
+	});
 	const openLinkedDoc = (item: { ref: string; doc: DocFile | null }) => {
 		if (item.doc) return void openFile(item.doc.path);
-		if (state.workspace?.root) {
-			const full = joinPath(state.workspace.root, item.ref);
+		const root = state.workspace?.root;
+		if (root) {
+			const full = resolveLinkedDocPath(root, item.ref);
+			if (!full) {
+				notify(`Linked document "${item.ref}" is outside this workspace.`, "error");
+				return;
+			}
+			const startWs = workspaceKey();
 			void backend.read(full).then(
-				() => void openFile(full),
-				() => notify(`Linked document "${item.ref}" was not found in this workspace.`),
+				() => {
+					if (textViewDisposed || workspaceKey() !== startWs) return;
+					void openFile(full);
+				},
+				() => {
+					if (textViewDisposed || workspaceKey() !== startWs) return;
+					notify(`Linked document "${item.ref}" was not found in this workspace.`);
+				},
 			);
 			return;
 		}
@@ -785,7 +802,7 @@ export function PlanTextView(props: {
 			tabindex={0}
 			aria-label={`${props.plan.title || "Plan"}, text outline`}
 			onKeyDown={(e) => {
-				if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f") {
+				if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
 					e.preventDefault();
 					e.stopPropagation();
 					props.onFind?.();

@@ -1825,7 +1825,11 @@ const withKinds = (catalog: string) =>
  * `dryRun` nothing is written: the answer is what would be, for the user to
  * see before agreeing.
  */
-export async function setupProject(root: string, dryRun = false): Promise<string[]> {
+export async function setupProject(
+	root: string,
+	dryRun = false,
+	options?: { assertWritable?: (targetPath: string) => void },
+): Promise<string[]> {
 	const project = await readProject(root);
 	// What is to be written is worked out and checked first, and only then written. A target that turns out to be
 	// outside the folder (through a link, or a path in project.toml) used to be found half-way, with the first
@@ -1862,6 +1866,10 @@ export async function setupProject(root: string, dryRun = false): Promise<string
 	for (const [path] of targets) {
 		assertPathInsideRoot(root, dirname(path), false);
 		assertPathInsideRoot(root, path, true);
+		if (!dryRun && options?.assertWritable) {
+			options.assertWritable(dirname(path));
+			options.assertWritable(path);
+		}
 	}
 	const made = targets.map(([path]) => relative(root, path));
 	if (dryRun) return made;
@@ -1872,8 +1880,10 @@ export async function setupProject(root: string, dryRun = false): Promise<string
 			if (existsSync(path)) continue;
 			const dir = dirname(path);
 			assertPathInsideRoot(root, dir, false);
+			options?.assertWritable?.(dir);
 			mkdirSync(dir, { recursive: true });
 			assertPathInsideRoot(root, path, true);
+			options?.assertWritable?.(path);
 			await Bun.write(path, content);
 			wrote.set(path, content);
 		}
@@ -1893,7 +1903,10 @@ const lastSetup = new Map<string, Map<string, string>>();
  * empty. A file someone has changed since is theirs, and stays. Says what
  * was removed and what was kept.
  */
-export async function undoSetup(root: string): Promise<{ removed: string[]; kept: string[] }> {
+export async function undoSetup(
+	root: string,
+	options?: { isReadOnly?: (targetPath: string) => boolean; holdsRoot?: (dirPath: string) => boolean },
+): Promise<{ removed: string[]; kept: string[] }> {
 	const wrote = lastSetup.get(root);
 	lastSetup.delete(root);
 	const removed: string[] = [];
@@ -1902,7 +1915,7 @@ export async function undoSetup(root: string): Promise<{ removed: string[]; kept
 	for (const [path, content] of wrote ?? []) {
 		assertPathInsideRoot(root, path, true);
 		if (!existsSync(path)) continue;
-		if (lstatSync(path).isSymbolicLink()) {
+		if (options?.isReadOnly?.(path) || lstatSync(path).isSymbolicLink()) {
 			kept.push(name(path));
 			continue;
 		}
@@ -1911,10 +1924,16 @@ export async function undoSetup(root: string): Promise<{ removed: string[]; kept
 			continue;
 		}
 		assertPathInsideRoot(root, path, true);
+		if (options?.isReadOnly?.(path)) {
+			kept.push(name(path));
+			continue;
+		}
 		unlinkSync(path);
 		removed.push(name(path));
 		// The folder it was in, and the one above, when the file was all they held.
+		// Never remove a mounted workspace folder root or a read-only directory.
 		for (let dir = dirname(path); isPathInsideRoot(root, dir, true); dir = dirname(dir)) {
+			if (options?.holdsRoot?.(dir) || options?.isReadOnly?.(dir)) break;
 			if (lstatSync(dir).isSymbolicLink() || readdirSync(dir).length) break;
 			rmdirSync(dir);
 		}

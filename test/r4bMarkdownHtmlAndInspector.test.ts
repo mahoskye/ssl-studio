@@ -838,11 +838,11 @@ describe("Round 4B — MarkdownInspector.tsx source-level regression invariants"
 	});
 
 	test("all four createResource hooks are key-gated via freshResourceValue and unlinkedMentions waits for linked", () => {
-		expect(inspectorSrc).toContain("freshResourceValue(allWorkspaceFiles.loading, allWorkspaceFiles(), state.workspace?.root)");
+		expect(inspectorSrc).toContain("freshResourceValue(allWorkspaceFiles.loading, allWorkspaceFiles(), wsScopeKey())");
 		expect(inspectorSrc).toContain("freshResourceValue(schemaUsages.loading, schemaUsages(), schemaUsageKey())");
 		expect(inspectorSrc).toContain("freshResourceValue(linked.loading, linked(), linksResourceKey())");
 		expect(inspectorSrc).toContain("freshResourceValue(unlinkedMentions.loading, unlinkedMentions(), key)");
-		expect(inspectorSrc).toContain("if (linked.loading || !backlinksRes || backlinksRes.path !== p || backlinksRes.root !== root) return null;");
+		expect(inspectorSrc).toContain("if (linked.loading || !backlinksRes || backlinksRes.path !== p || backlinksRes.wsKey !== wsKey) return null;");
 		expect(inspectorSrc).toContain("setMarkdownLinksSummary(null);");
 	});
 
@@ -858,7 +858,7 @@ describe("Round 4B — MarkdownInspector.tsx source-level regression invariants"
 		expect(saveIdx).toBeGreaterThan(pushEditIdx);
 		expect(fnBody).toContain("computeMinimalTextChange");
 		expect(fnBody).toContain("canonical(forPath) !== origPath");
-		expect(fnBody).toContain("if (path() !== origPath) return;");
+		expect(fnBody).toContain("if (path() !== origPath || workspaceKey() !== startWs) return;");
 	});
 
 	test("hoverFileButton guards async preview with monotonic hoverSeq across cancel, hide, path switch & cleanup", () => {

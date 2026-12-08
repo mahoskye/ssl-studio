@@ -17,12 +17,12 @@ import { frontMatter, frontMatterInnerSpan, one } from "../../shared/frontMatter
 import { tagSearchPattern } from "../../shared/tags";
 import { buildCalloutBlock, documentHeadings, findHeadingLine, withImageWidth } from "../../shared/markdownEdit";
 import type { TableAlign } from "../../shared/markdownTables";
-import { docByName, namedLink, nameFor } from "../../shared/namedLinks";
+import { docByName, namedLink } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { DOC_FOLDERS, toneOf } from "../../shared/projectDocs";
 import { resolveReadAssistActiveIndex } from "../../shared/readAssist";
 import { lineChanges, type LineChange } from "../../shared/lineDiff";
-import { gitStatus, gitVersion } from "../git";
+import { gitRepos, gitStatus, gitVersion } from "../git";
 import { backend } from "../backend";
 import { choose } from "../dialogs";
 import { Icon } from "../Icon";
@@ -49,6 +49,7 @@ import {
 	isPathReadOnly,
 	isPrimaryReadOnly,
 	notify,
+	onWorkspaceFullReset,
 	openFile,
 	openedForALook,
 	revealSignal,
@@ -57,9 +58,10 @@ import {
 	setState,
 	state,
 	takeReveal,
+	workspaceKey,
 } from "../state";
 import { shouldPreserveExternalFocusOnMount } from "../shellEffects";
-import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate } from "../templater";
+import { createWithText, insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate } from "../templater";
 import { themeVersion } from "../themes/themes";
 import { liveCodeHighlightPlugin } from "./cmCodeHighlight";
 import { cmMarkdownCompletion } from "./cmCompletion";
@@ -75,7 +77,7 @@ import {
 	runTableAction,
 	setLiveKeys,
 } from "./cmKeymap";
-import { liveKeysNow } from "./editorKeys";
+import { liveKeysNow, markdownKeysLabel } from "./editorKeys";
 import "./cmLive.css";
 import {
 	linkAtOffset,
@@ -110,7 +112,7 @@ import {
 	type LiveEditorHandle,
 } from "./liveBridge";
 import { colourCode } from "./markdownCode";
-import { buildHeadingWikiLink, hydrateMathInElement } from "./markdownHtml";
+import { headingWikiLinkForDoc, hydrateMathInElement } from "./markdownHtml";
 import { extractOutgoingLinks } from "./markdownLinks";
 import { mdOutline, setMdOutline } from "./mdOutline";
 import { monaco } from "./monaco";
@@ -118,6 +120,9 @@ import { monaco } from "./monaco";
 type SavedLiveView = { anchor: number; head: number; scrollTop: number; folds?: [number, number][] };
 const SAVED_LIVE_VIEWS_MAX = 80;
 const savedLiveViews = new Map<string, SavedLiveView>();
+onWorkspaceFullReset(() => {
+	savedLiveViews.clear();
+});
 
 function safeDecodeFragment(raw: string): string {
 	try {
@@ -125,6 +130,12 @@ function safeDecodeFragment(raw: string): string {
 	} catch {
 		return raw;
 	}
+}
+
+/** Formats a selection-bubble button tooltip using live platform/custom Markdown keybindings. */
+export function selShortcutTitle(label: string, commandId: string): string {
+	const keys = markdownKeysLabel(commandId);
+	return keys ? `${label} (${keys})` : label;
 }
 
 type HoverCardState = HoverPreviewData & {
@@ -375,8 +386,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		},
 	);
 	onCleanup(() => {
-		const cur = mdOutline();
-		if (state.activeGroup === props.group && cur?.path === props.path && cur.goTo === goToHeading) {
+		const cur = untrack(mdOutline);
+		if (cur?.path === props.path && cur.goTo === goToHeading) {
 			setMdOutline(null);
 		}
 	});
@@ -608,11 +619,16 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			notify("Cannot create a note inside a read-only workspace folder.", "error");
 			return;
 		}
+		const startWs = workspaceKey();
 		const picked = await choose(`No note named “${parsed.name}” exists yet. Create ${relativeTo(ownerRoot, dest)}?`, ["Create note"]);
-		if (picked !== "Create note") return;
+		if (picked !== "Create note" || workspaceKey() !== startWs) return;
+		if (isPathReadOnly(dest)) {
+			notify("Cannot create a note inside a read-only workspace folder.", "error");
+			return;
+		}
 		try {
-			await backend.create(dest, "file");
-			await backend.write(dest, `# ${parsed.name.replace(/\.md$/i, "")}\n\n`);
+			await createWithText(backend, dest, `# ${parsed.name.replace(/\.md$/i, "")}\n\n`);
+			if (workspaceKey() !== startWs) return;
 			setState((s) => {
 				s.treeVersion += 1;
 			});
@@ -1027,8 +1043,9 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				...submenuOrInline("Copy path", [PATH, ...(inFolder ? [RELATIVE] : []), NAME]),
 				...(inFolder ? [SHOW] : []),
 			];
+			const startWs = workspaceKey();
 			const picked = await chooseFromMenu(`Actions for ${baseName(props.path)}`, items, at);
-			if (!picked) return;
+			if (!picked || workspaceKey() !== startWs) return;
 			const { copyPath, copyText } = await import("../commands");
 			if (picked === COPY) await copyText(words, "Copied the selected text.");
 			else if (picked === OPEN && linkEl) {
@@ -1040,15 +1057,14 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				const raw = linkEl.dataset.mdHref ?? linkEl.getAttribute("href") ?? linkEl.dataset.mdWiki ?? linkEl.dataset.mdTicket ?? "";
 				await copyText(raw, "Copied the link.");
 			} else if (picked === COPY_HEADING_LINK && targetHeading) {
-				const me = listed();
-				const docName = (me ? nameFor(me, docs(), state.workspace?.root) : null) ?? baseName(props.path).replace(/\.(md|markdown)$/i, "");
-				const wiki = buildHeadingWikiLink(docName, targetHeading.text);
+				const wiki = headingWikiLinkForDoc(props.path, targetHeading.text, docs(), state.workspace?.root, canonical);
 				await copyText(wiki, `Copied ${wiki}.`);
 			} else if (picked === FIND_DOC && cmView) {
 				openSearchPanel(cmView);
 			} else if (picked === PRINT_PDF) {
 				void exportDocAs(props.path, "print");
 			} else if (picked === EDIT) {
+				if (isReadOnlyFile()) return;
 				setMarkdownMode(props.path, "live", props.group);
 				setState((s) => {
 					s.activeGroup = props.group;
@@ -1135,14 +1151,14 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			{
 				label: "Format",
 				children: [
-					{ label: BOLD, value: BOLD, keys: "Ctrl+B" },
-					{ label: ITALIC, value: ITALIC, keys: "Ctrl+I" },
-					{ label: CODE, value: CODE, keys: "Ctrl+`" },
-					{ label: STRIKE, value: STRIKE, keys: "Ctrl+Shift+X" },
-					{ label: HIGHLIGHT, value: HIGHLIGHT, keys: "Ctrl+Alt+H" },
+					{ label: BOLD, value: BOLD, keys: markdownKeysLabel("md-bold") },
+					{ label: ITALIC, value: ITALIC, keys: markdownKeysLabel("md-italic") },
+					{ label: CODE, value: CODE, keys: markdownKeysLabel("md-code") },
+					{ label: STRIKE, value: STRIKE, keys: markdownKeysLabel("md-strike") },
+					{ label: HIGHLIGHT, value: HIGHLIGHT, keys: markdownKeysLabel("md-highlight") },
 					"separator",
-					{ label: LINK, value: LINK, keys: "Ctrl+K" },
-					{ label: CHECKBOX, value: CHECKBOX, keys: "Alt+C" },
+					{ label: LINK, value: LINK, keys: markdownKeysLabel("md-link") },
+					{ label: CHECKBOX, value: CHECKBOX, keys: markdownKeysLabel("md-checkbox") },
 				],
 			},
 			{
@@ -1172,15 +1188,23 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			...(inFolder ? [SHOW] : []),
 		];
 
+		const startWs = workspaceKey();
 		const picked = await chooseFromMenu(`Actions for ${baseName(props.path)}`, items, at);
-		if (!picked || !cmView) return;
+		if (!picked || !cmView || workspaceKey() !== startWs) return;
 
 		if (picked === FIX_BROKEN && brokenHit?.instead) {
+			if (isRead() || isReadOnlyFile()) {
+				notify("Cannot fix links inside a read-only workspace folder.", "error");
+				return;
+			}
 			const cur = cmView.state.doc.toString();
 			const fixed = withLinkFile(cur, brokenHit.line || clickLine, brokenHit.href, brokenHit.instead, brokenHit.column);
 			if (fixed !== null && fixed !== cur) {
-				cmView.dispatch({ changes: { from: 0, to: cur.length, insert: fixed }, userEvent: "input.fix" });
-				notify(`Fixed broken link to ${brokenHit.instead}.`);
+				const diff = computeMinimalTextChange(cur, fixed);
+				if (diff) {
+					cmView.dispatch({ changes: { from: diff.start, to: diff.endPrev, insert: diff.insert }, userEvent: "input.fix" });
+					notify(`Fixed broken link to ${brokenHit.instead}.`);
+				}
 			}
 		} else if (picked === CREATE_MISSING && missingTargetPath) {
 			if (isPathReadOnly(missingTargetPath)) {
@@ -1188,11 +1212,13 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				return;
 			}
 			try {
-				await backend.create(missingTargetPath, "file");
 				if (/\.(md|markdown)$/i.test(missingTargetPath)) {
 					const titleStem = baseName(missingTargetPath).replace(/\.(md|markdown)$/i, "");
-					await backend.write(missingTargetPath, `# ${titleStem}\n\n`);
+					await createWithText(backend, missingTargetPath, `# ${titleStem}\n\n`);
+				} else {
+					await backend.create(missingTargetPath, "file");
 				}
+				if (workspaceKey() !== startWs) return;
 				setState((s) => {
 					s.treeVersion += 1;
 				});
@@ -1467,6 +1493,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 
 	// --- Lifecycle & Bidirectional Binding -----------------------------------
 	onSettled(() => {
+		if (!cmMountEl) return;
 		const initial = (model?.getValue() ?? "").replace(/\r\n/g, "\n");
 		const syncAnchor = takeMarkdownSyncAnchor(props.group, props.path);
 		const saved = savedLiveViews.get(`${props.group}:${props.path}`);
@@ -1580,10 +1607,14 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							notify("Cannot save a snippet because the primary workspace folder is read-only.", "error");
 							return;
 						}
+						const startRoot = state.workspace?.root;
+						const startWs = workspaceKey();
+						if (!startRoot) return;
 						const { ask } = await import("../dialogs");
 						const { slug, snippetTemplate } = await import("../../shared/projectDocs");
 						const title = (await ask(`Save ${lang.toUpperCase()} snippet to docs/knowledge/snippets/ as`))?.trim();
 						if (!title || !slug(title) || !state.workspace || !state.project) return;
+						if (state.workspace.root !== startRoot || workspaceKey() !== startWs) return;
 						const ext = lang === "sql" ? "sql" : "ssl";
 						const docsParts = state.project.docs.split(/[\\/]/).filter((p) => p && p !== ".");
 						const dest = joinPath(state.workspace.root, ...docsParts, DOC_FOLDERS.knowledge, "snippets", `${slug(title)}.${ext}`);
@@ -1593,8 +1624,8 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 						}
 						const header = snippetTemplate({ title, language: ext });
 						try {
-							await backend.create(dest, "file");
-							await backend.write(dest, `${header.replace(/\n*$/, "\n\n")}${code}\n`);
+							await createWithText(backend, dest, `${header.replace(/\n*$/, "\n\n")}${code}\n`);
+							if (state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
 							setState((s) => {
 								s.treeVersion += 1;
 							});
@@ -1801,7 +1832,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		window.addEventListener("keydown", onKeyDownGlobal);
 		window.addEventListener("mouseup", onMouseUpGlobal);
 		// No click in the rendered document may take the window away; a link no card follows itself (one in a diagram) is followed here.
-		const stopLinkGuard = guardRenderedLinks(hostEl, (href) => void followLink(href));
+		const stopLinkGuard = hostEl ? guardRenderedLinks(hostEl, (href) => void followLink(href)) : () => {};
 
 		syncCursorState(cmView, false);
 		applyReveal();
@@ -1914,7 +1945,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			cmView!.dispatch({ effects: setGitChangesEffect.of(changes) });
 		});
 	};
-	const hasGitRepo = createMemo(() => Boolean(gitStatus()));
+	const hasGitRepo = createMemo(() => Boolean(gitStatus()) || (gitRepos()?.length ?? 0) > 0);
 	createEffect(
 		() => [props.path, gitVersion(), hasGitRepo()] as const,
 		([path, , repo]) => {
@@ -2204,7 +2235,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							<button
 								type="button"
 								class="cm-md-sel-btn cm-md-sel-bold"
-								title="Bold (Ctrl+B)"
+								title={selShortcutTitle("Bold", "md-bold")}
 								onClick={() => {
 									if (cmView) runCmAction(cmView, "md-bold");
 									setSelBubble(null);
@@ -2215,7 +2246,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							<button
 								type="button"
 								class="cm-md-sel-btn cm-md-sel-italic"
-								title="Italic (Ctrl+I)"
+								title={selShortcutTitle("Italic", "md-italic")}
 								onClick={() => {
 									if (cmView) runCmAction(cmView, "md-italic");
 									setSelBubble(null);
@@ -2226,7 +2257,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							<button
 								type="button"
 								class="cm-md-sel-btn cm-md-sel-code"
-								title="Inline code (Ctrl+`)"
+								title={selShortcutTitle("Inline code", "md-code")}
 								onClick={() => {
 									if (cmView) runCmAction(cmView, "md-code");
 									setSelBubble(null);
@@ -2237,7 +2268,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							<button
 								type="button"
 								class="cm-md-sel-btn cm-md-sel-hl"
-								title="Highlight ==text== (Ctrl+Alt+H)"
+								title={selShortcutTitle("Highlight ==text==", "md-highlight")}
 								onClick={() => {
 									if (cmView) runCmAction(cmView, "md-highlight");
 									setSelBubble(null);
@@ -2249,7 +2280,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 							<button
 								type="button"
 								class="cm-md-sel-btn"
-								title="Insert Markdown link (Ctrl+K)"
+								title={selShortcutTitle("Insert Markdown link", "md-link")}
 								aria-label="Insert Markdown link"
 								onClick={() => {
 									if (cmView) runCmAction(cmView, "md-link");

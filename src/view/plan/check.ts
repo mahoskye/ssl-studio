@@ -10,7 +10,7 @@ import { backend } from "../backend";
 import { monaco } from "../editor/monaco";
 import { publishFindings, session } from "../lsp/session";
 import { docs } from "../project";
-import { canonical, documents, state } from "../state";
+import { canonical, documents, state, workspaceKey } from "../state";
 import { checkPlanDocs, checkPlanRefs, planTargetsOf, refMatchesWorkspace, type PlanDocCheckOptions, type WorkspaceSymbolHit } from "./assist";
 import { builtOf, driftFindings } from "./built";
 import { clearDrift, driftFor, readDrift } from "./drift";
@@ -30,7 +30,7 @@ export const recheckPlan = (uri: string) => rechecks.get(uri)?.();
 /** A file changed on disk: the server takes a moment to read it again. */
 export const recheckPlans = () => rechecks.forEach((_soon, uri) => recheckPlan(uri));
 
-async function knownRefs(plan: Plan, workspaceFiles: readonly string[], root = state.workspace?.root): Promise<Set<string> | null> {
+async function knownRefs(plan: Plan, workspaceFiles: readonly string[], root = state.workspace?.root, wsKey = workspaceKey()): Promise<Set<string> | null> {
 	const refs = [
 		...new Set(
 			plan.nodes
@@ -42,14 +42,14 @@ async function knownRefs(plan: Plan, workspaceFiles: readonly string[], root = s
 	const known = new Set<string>();
 	try {
 		for (const ref of refs) {
-			if (state.workspace?.root !== root) return null;
+			if (state.workspace?.root !== root || workspaceKey() !== wsKey) return null;
 			const queryName =
 				ref.includes("/") || ref.includes("\\") || /\.(ssl|srvscr|ds)$/i.test(ref)
 					? baseName(ref).replace(/\.(ssl|srvscr|ds)$/i, "")
 					: (ref.split(".").filter(Boolean).at(-1) ?? "");
 			if (!queryName) continue;
 			const found = await session.workspaceSymbols(queryName);
-			if (state.workspace?.root !== root) return null;
+			if (state.workspace?.root !== root || workspaceKey() !== wsKey) return null;
 			const hits: WorkspaceSymbolHit[] = found.map((s) => ({
 				name: s.name,
 				kind: s.kind,
@@ -75,7 +75,10 @@ export function trackPlan(model: monaco.editor.ITextModel) {
 	const readSpec = async (): Promise<string | null> => {
 		if (!companionCanon) return null;
 		const open = documents.get(companionCanon) ?? documents.get(companionSpec);
-		if (open) return open.model.getValue();
+		if (open) {
+			if (open.binary || open.model.isDisposed()) return null;
+			return open.model.getValue();
+		}
 		return backend.read(companionSpec).then(
 			(f) => f.text,
 			() => null,
@@ -85,6 +88,7 @@ export function trackPlan(model: monaco.editor.ITextModel) {
 		const seq = ++runSeq;
 		const version = model.getVersionId();
 		const root = state.workspace?.root;
+		const wsKey = workspaceKey();
 		const text = model.getValue();
 		const parsed = parsePlan(text);
 		if (parsed.error !== undefined) {
@@ -97,9 +101,9 @@ export function trackPlan(model: monaco.editor.ITextModel) {
 		}
 		const plan = parsed.plan;
 		const workspaceFiles = root ? await backend.files().catch(() => null) : null;
-		if (seq !== runSeq || model.isDisposed() || model.getVersionId() !== version || state.workspace?.root !== root) return;
-		const [known, drift, specText] = await Promise.all([knownRefs(plan, workspaceFiles ?? [], root), readDrift(uri, plan), readSpec()]);
-		if (seq !== runSeq || model.isDisposed() || model.getVersionId() !== version || state.workspace?.root !== root) return;
+		if (seq !== runSeq || model.isDisposed() || model.getVersionId() !== version || state.workspace?.root !== root || workspaceKey() !== wsKey) return;
+		const [known, drift, specText] = await Promise.all([knownRefs(plan, workspaceFiles ?? [], root, wsKey), readDrift(uri, plan), readSpec()]);
+		if (seq !== runSeq || model.isDisposed() || model.getVersionId() !== version || state.workspace?.root !== root || workspaceKey() !== wsKey) return;
 		// The server cannot compare while it is still indexing: ask again, up to a bounded retry cap.
 		if ((builtOf(plan) || planTargetsOf(plan).length > 0) && !driftFor(uri).checked && session.supports("ssl/callGraph")) {
 			if (indexRetries < MAX_INDEX_RETRIES) {

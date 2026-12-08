@@ -633,7 +633,7 @@ describe("B3-10: a change of columns or rows is edits of the places it touches",
 		for (const whole of ["deleteCsvRows(", "addCsvColumn(", "renameCsvColumn(", "deleteCsvColumn(", "reorderCsvColumns(", "csvTextKeepingDelimiter("]) expect(tv).not.toContain(whole);
 		expect(count(tv, "getFullModelRange()")).toBe(1);
 		expect(count(tv, "applyFullText(")).toBe(1);
-		expect(tv).toMatch(/const applyFullText = \(nextText: string, message\?: string\) => \{\n\t\tif \(!model\) return;\n\t\tconst fullRange = model\.getFullModelRange\(\);/);
+		expect(tv).toMatch(/const applyFullText = \(nextText: string, message\?: string\) => \{\n\t\tif \((?:isModelGone\(\) \|\| )?!model\) return;\n\t\tconst fullRange = model\.getFullModelRange\(\);/);
 		expect(tv).toContain("applyFullText(next, `Converted file delimiter to ${delimiterLabel(target)} (Ctrl+Z to undo).`);");
 	});
 });

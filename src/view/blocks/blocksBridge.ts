@@ -7,6 +7,7 @@ import { activeDoc, state } from "../state";
 export type BlocksBridgeHandle = {
 	readonly path: string;
 	insertText(text: string): boolean;
+	openFilter?: () => boolean;
 };
 
 const blocksHandles: Record<number, BlocksBridgeHandle | undefined> = {};

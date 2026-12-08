@@ -109,8 +109,27 @@
 }
 
 .plan-topbar.tight .graph-find-box {
+	flex: 0 0 auto;
+	min-width: 0;
+}
+
+.plan-topbar.tight .graph-find-box:has(input) {
 	flex: 1 1 56px;
 	min-width: 56px;
+}
+
+.plan-topbar.ultratight .plan-dir-switch,
+.plan-topbar.ultratight .plan-export-menu,
+.plan-topbar.ultratight .plan-reset-pill {
+	display: none;
+}
+
+.plan-topbar.ultratight .plan-readonly-pill {
+	padding: 2px 5px;
+}
+
+.plan-topbar.ultratight:has(.graph-find) .plan-topbar-title {
+	display: none;
 }
 
 .plan-topbar.tight .plan-dir-switch button {
@@ -616,12 +635,12 @@
 }
 
 .plan-label.yes rect {
-	fill: color-mix(in srgb, var(--ok) 14%, var(--side-bg));
+	fill: color-mix(in srgb, var(--ok) 10%, var(--side-bg));
 	stroke: color-mix(in srgb, var(--ok) 55%, var(--border));
 }
 
 .plan-label.no rect {
-	fill: color-mix(in srgb, var(--warning) 12%, var(--side-bg));
+	fill: color-mix(in srgb, var(--warning) 10%, var(--side-bg));
 	stroke: color-mix(in srgb, var(--warning) 48%, var(--border));
 }
 
@@ -637,11 +656,11 @@
 }
 
 .plan-label.yes text {
-	fill: var(--ok);
+	fill: color-mix(in srgb, var(--ok) 82%, var(--strong-fg));
 }
 
 .plan-label.no text {
-	fill: var(--warning);
+	fill: color-mix(in srgb, var(--warning) 82%, var(--strong-fg));
 }
 
 .plan-label.missing text {
@@ -659,12 +678,17 @@
 	padding: 3px 4px;
 	max-width: calc(100% - 16px);
 	overflow-x: auto;
+	scrollbar-width: none;
 	background: var(--side-bg);
 	border: 1px solid var(--input-border);
 	border-radius: var(--radius-lg);
 	box-shadow: var(--shadow);
 	transform: translateX(-50%);
 	white-space: nowrap;
+}
+
+.plan-float-bar::-webkit-scrollbar {
+	display: none;
 }
 
 .plan-float-bar button {

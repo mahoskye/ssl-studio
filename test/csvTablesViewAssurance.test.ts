@@ -1,23 +1,33 @@
-// View, UI contract, source-invariant, 27-theme WCAG AA contrast, public hygiene,
-// and state-machine assurance tests for CSV Registries & Table Editor.
-import { describe, expect, test } from "bun:test";
+// View, behavioral, real Solid 2.0.3 createRoot mounted, 27-theme WCAG AA contrast,
+// multi-root, read-only, async-race, and public hygiene assurance tests for
+// CSV Registries & Table Editor (docs/features/csv-registries-and-table-editor.md).
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { flush } from "solid-js";
+import { join, resolve } from "node:path";
+import { createRoot, flush, snapshot } from "solid-js";
 import { contrast, TEXT } from "../src/shared/contrast";
+import { parseCsv } from "../src/shared/csv";
+import { DEFAULT_CSV_TABLE_CONFIG } from "../src/shared/csvFormat";
+import { shouldLetEditorHandleKey } from "../src/shared/menuBar";
 import { allOklchThemes } from "../src/shared/oklchTheme";
-import { askRows, rowsAsked, rowsShown } from "../src/view/editor/tableRows";
+import { DEFAULT_SETTINGS, type Settings, type Workspace } from "../src/shared/protocol";
+import { tableViewStateStorageKey } from "../src/shared/tablePower";
+import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
 
 const ROOT = resolve(import.meta.dir, "..");
-const readSrc = (rel: string) => readFileSync(resolve(ROOT, rel), "utf8");
+const readSrc = (rel: string) => readFileSync(resolve(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 
 function extractFnBody(src: string, anchor: string, maxLen = 8000): string {
 	const idx = src.indexOf(anchor);
 	expect(idx, `Missing anchor: ${anchor}`).toBeGreaterThan(-1);
 	return src.slice(idx, idx + maxLen);
 }
+
+// =============================================================================
+// 1. Static Source-Invariant, 27-Theme WCAG AA Contrast & Public Hygiene Suite
+// =============================================================================
 
 describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast)", () => {
 	const tvSrc = readSrc("src/view/editor/TableView.tsx");
@@ -36,24 +46,24 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 	const styleCss = readSrc("src/view/style.css");
 	const extraCss = readSrc("src/view/editor/tableViewExtra.css");
 
-	test("[B1][REQ-12][KNOB-02][CTR-12][ERR-07] CsvFormatDialog and disableBadgeForColumn respect isWorkspaceSettingsReadOnly and verify saveSetting() succeeded", () => {
+	test("[B1][REQ-12][KNOB-02][CTR-12][ERR-07] CsvFormatDialog and disableColumnBadgeSetting respect isWorkspaceSettingsReadOnly and verify saveSetting() succeeded", () => {
 		expect(fmtSrc).toContain("isWorkspaceSettingsReadOnly");
-		const settledBlock = extractFnBody(fmtSrc, "onSettled(() => {", 600);
+		const settledBlock = extractFnBody(fmtSrc, "onSettled(() => {", 700);
 		expect(settledBlock).toMatch(/!isWorkspaceSettingsReadOnly\(\)/);
-		expect(settledBlock).toMatch(/scopeTouched|userPickedScope/);
+		expect(settledBlock).toMatch(/scopeTouched/);
+		expect(settledBlock).toContain("workspaceKey()");
 
-		const saveBlock = extractFnBody(fmtSrc, "const save = async () => {", 900);
+		const saveBlock = extractFnBody(fmtSrc, "const save = async () => {", 1100);
 		expect(saveBlock).toMatch(/const\s+saved\s*=\s*await\s+saveSetting\(/);
-		expect(saveBlock).toMatch(/if\s*\(\s*!saved\s*\)\s*return/);
+		expect(saveBlock).toMatch(/if\s*\(\s*!mounted\s*\|\|\s*!saved\s*\)\s*return/);
 
 		const footBlock = extractFnBody(fmtSrc, '<div class="csv-fmt-foot">', 900);
 		expect(footBlock).toMatch(/disabled=\{workspaceReadOnly\(\)\}/);
 
-		expect(tvSrc).toContain("isWorkspaceSettingsReadOnly");
-		const disableBlock = extractFnBody(tvSrc, "const disableBadgeForColumn = async", 700);
+		const disableBlock = extractFnBody(tvSrc, "export async function disableColumnBadgeSetting(", 950);
 		expect(disableBlock).toContain("isWorkspaceSettingsReadOnly");
 		expect(disableBlock).toMatch(/const\s+saved\s*=\s*await\s+saveSetting\(/);
-		expect(disableBlock).toMatch(/if\s*\(\s*!saved\s*\)\s*return/);
+		expect(disableBlock).toMatch(/if\s*\(\s*!saved/);
 	});
 
 	test("[B2][KNOB-04][CTR-12][ERR-06] convertDelimiterInteractive guards isReadOnly() up-front and never mutates delimiterOverride before applyFullText succeeds", () => {
@@ -108,7 +118,7 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 		expect(cellKey).toContain("!e.shiftKey && !isReadOnly()");
 	});
 
-	test("[B4][CTR-10][CTR-11][ERR-08] multi-root fileLinkForCell, isMalformedFilePath, and exportVisibleToFile resolve against owning folder root with RO & ws-switch guards", () => {
+	test("[B4][CTR-10][CTR-11][ERR-08] multi-root fileLinkForCell, isMalformedFilePath, and exportTableRowsToFile resolve against owning folder root with RO & ws-switch guards", () => {
 		expect(tvSrc).toContain("const owningRoot = () => folderForPath(props.path)?.path ?? state.workspace?.root;");
 		const fileLinkBlock = extractFnBody(tvSrc, "const fileLinkForCell =", 600);
 		expect(fileLinkBlock).toMatch(/folderForPath\(props\.path\)\?\.path|owningRoot\(\)/);
@@ -116,10 +126,10 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 		const malformedBlock = extractFnBody(tvSrc, "const isMalformedFilePath =", 500);
 		expect(malformedBlock).toMatch(/folderForPath\(props\.path\)\?\.path|owningRoot\(\)/);
 
-		const exportBlock = extractFnBody(tvSrc, "const exportVisibleToFile = async", 2400);
-		expect(exportBlock).toMatch(/folderForPath\(props\.path\)\?\.path|owningRoot\(\)/);
+		const exportBlock = extractFnBody(tvSrc, "export async function exportTableRowsToFile(", 3400);
+		expect(exportBlock).toContain("opts.owningRoot");
 		expect(exportBlock).toContain("isPathReadOnly(dest)");
-		expect(exportBlock).toMatch(/startRoot|wsRoot/);
+		expect(exportBlock).toContain("workspaceKey() !== startWsKey");
 		expect(exportBlock).toContain("fileExists(dest)");
 	});
 
@@ -168,8 +178,7 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 		expect(sbSrc).toContain("tableGridSummary(text, p)");
 	});
 
-	test("[D1][D2][D3][D4][D5][Q1][Q2][REQ-01][REQ-02][REQ-14][REQ-18][KNOB-03][KNOB-04][KNOB-09][KNOB-10][CTR-12][STATE-07][ERR-01][ERR-06] QA Pass 1 ratchets: RO undo/redo (TableView + MenuBar), .tab dupes, RO move/Delete guards, file-backed parseCsv prefer, and debounced view persistence", () => {
-		// D1: TableView Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z guard writable before calling model.undo()/redo()
+	test("[D1][D2][D3][D4][D5][Q1][Q2][REQ-01][REQ-02][REQ-14][REQ-18][KNOB-03][KNOB-04][KNOB-09][KNOB-10][CTR-12][STATE-07][ERR-01][ERR-06] Cycle 1 QA Pass 1 ratchets: RO undo/redo (TableView + MenuBar), .tab dupes, RO move/Delete guards, file-backed parseCsv prefer, and debounced view persistence", () => {
 		const undoKeyBlock = extractFnBody(tvSrc, 'if (key === "z" && !e.shiftKey)', 360);
 		expect(undoKeyBlock).toContain("guardWritable()");
 		expect(undoKeyBlock.indexOf("guardWritable()")).toBeLessThan(undoKeyBlock.indexOf("model.undo()"));
@@ -177,7 +186,6 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 		expect(redoIdx).toBeGreaterThan(-1);
 		expect(undoKeyBlock.slice(redoIdx)).toContain("guardWritable()");
 
-		// D1 (holistic): MenuBar !shown undo/redo checks isPathReadOnly and Edit menu disables undo/redo when read-only
 		const runEdBlock = extractFnBody(menuSrc, "function runEditor(id: string, shown: boolean)", 1800);
 		expect(runEdBlock).toContain("isPathReadOnly(");
 		expect(runEdBlock.indexOf("activeDoc()?.model.undo()")).toBeGreaterThan(-1);
@@ -185,11 +193,9 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 		const editWhyBlock = extractFnBody(menuSrc, "const behind = graphFind ?", 600);
 		expect(editWhyBlock).toContain("isPathReadOnly(");
 
-		// D2: duplicateKeyWarning recognizes .tab registries alongside .csv/.tsv
 		const dupWarnBlock = extractFnBody(tvSrc, "const duplicateKeyWarning = createMemo(", 400);
 		expect(dupWarnBlock).toMatch(/\.tab|csv\|tsv\|tab/);
 
-		// D3: moveRowTo and onCellKey Delete/Backspace guard read-only up front
 		const moveRowBlock = extractFnBody(tvSrc, "const moveRowTo = (", 400);
 		expect(moveRowBlock).toContain("guardWritable()");
 		expect(moveRowBlock.indexOf("guardWritable()")).toBeLessThan(moveRowBlock.indexOf("order().length > 0"));
@@ -198,7 +204,6 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 		expect(delKeyBlock).toContain("guardWritable()");
 		expect(delKeyBlock.indexOf("guardWritable()")).toBeLessThan(delKeyBlock.indexOf("clearCellRange"));
 
-		// D4: file-backed parseCsv callers pass `{ prefer: csvDelimiterForPath(...) }`
 		const projBunSrc = readSrc("src/bun/project.ts");
 		expect(extractFnBody(projBunSrc, "async function cachedParseCsv(", 350)).toContain("csvDelimiterForPath(path)");
 		expect(extractFnBody(projBunSrc, "if (isReg) {", 220)).toContain("csvDelimiterForPath(path)");
@@ -217,7 +222,6 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 		expect(extractFnBody(projDocsSrc, "function rewriteRegistryPathsInCsv(", 350)).toContain("csvDelimiterForPath(regPath)");
 		expect(extractFnBody(projDocsSrc, "function replaceTicketKeyInCsv(", 300)).toContain("csvDelimiterForPath(");
 
-		// D5: TableView debounces localStorage view-state writes (~250ms) and flushes pending write on cleanup / beforeunload
 		const persistIdx = tvSrc.indexOf("const nextStore = upsertTableViewState(");
 		expect(persistIdx).toBeGreaterThan(-1);
 		const persistCtx = tvSrc.slice(Math.max(0, persistIdx - 400), persistIdx + 1400);
@@ -249,52 +253,36 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 	});
 
 	test("[CTR-01][CTR-03][CTR-05][CTR-06][CTR-08][CTR-10][ERR-05][ERR-10] View architecture, Solid 2, holdsPendingEdit, MenuBar Find, ER diagram, and >20k cap invariants", () => {
-		// CTR-01: only 1 applyFullText (delimiter convert) and all other writes go through keptEdits
 		expect(tvSrc.split("getFullModelRange()").length - 1).toBe(1);
 		expect(tvSrc.split("applyFullText(").length - 1).toBe(1);
 
-		// CTR-03: TableView registers pending open cell edit via holdsPendingEdit, and state.ts writes mixed-EOL via tableTextToWrite
 		expect(tvSrc).toContain("holdsPendingEdit(");
 		expect(stateSrc).toContain("tableTextToWrite(path,");
 
-		// CTR-05: Solid 2 keyed Show & stable For & one-shot untrack dialog signals
 		expect(tvSrc).toContain("when={openEdit()}");
 		expect(tvSrc).toContain("when={openGhostEdit()}");
 		expect(tvSrc).toContain("each={drawnEntryIds()}");
 		expect(fmtSrc).toContain("createSignal(untrack(");
 		expect(chkSrc).toContain("createSignal(untrack(");
 
-		// CTR-06: AltGr/Option typedCharacter, greatest(), rootEl focus hold
 		expect(tvSrc).toContain("typedCharacter(e, keyOs)");
 		expect(tvSrc).toContain("greatest(");
 
-		// CTR-08: colSnapshotTransitionKey & columnMoves across schema undo/redo
 		expect(tvSrc).toContain("colSnapshotTransitionKey(");
 		expect(tvSrc).toContain("columnMoves(");
 
-		// ERR-05: unreadFilesSaid & registryRowsGone in both TableView schema sync and generateErDiagramCommand
 		expect(tvSrc).toContain("unreadFilesSaid(");
 		expect(tvSrc).toContain("registryRowsGone(");
 		expect(cmdSrc).toContain("generateMermaidErDiagram(");
 		expect(cmdSrc).toContain("unreadFilesSaid(");
 
-		// ERR-10: 20,000 workspace file index saturation guard
 		expect(tvSrc).toContain("files.length >= 20_000");
 
-		// Shell integration: EditorGroup Text|Table switch & MenuBar Find bridge
 		expect(egSrc).toContain("<TableView path={path} group={props.index} />");
 		expect(menuSrc).toContain("openTableFind(");
-
-		// tableRows signal handoff (ticket -> table filter)
-		askRows("/ws/registries/files.csv", "LIMS-101");
-		flush();
-		expect(rowsAsked()).toMatchObject({ path: "/ws/registries/files.csv", ticket: "LIMS-101" });
-		rowsShown();
-		flush();
-		expect(rowsAsked()).toBeNull();
 	});
 
-	test("[CTR-13] all 27 built-in themes (including Split Warm dual polarity) meet WCAG AA (>= 4.5:1) across TableView, badges, and dialogs", () => {
+	test("[CTR-13][C2-D6] all 27 built-in themes (including all 5 Split Warm themes) meet WCAG AA (>= 4.5:1) across every TableView surface, highlighted cells, badges, ghost row, filter popover, and picker", () => {
 		const parseHex = (h: string) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
 		const mix = (fg: string, pct: number, bg: string) => {
 			const a = parseHex(fg);
@@ -345,12 +333,26 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 		];
 		expect(themes).toHaveLength(27);
 
-		// B8 CSS source invariants + Split Warm .table-view scoping + z-index & reduced-motion guards
+		// B8 + C2-D6 CSS source invariants: no opacity dimming on muted ghost/zero-count items,
+		// opaque badge pills inside cells & picker, high-contrast strong-fg overrides on highlighted cells/rows.
 		expect(styleCss).toMatch(/\.table-view[^{]*\{[^}]*--bg:\s*var\(--editor-bg\)/);
 		expect(styleCss).toMatch(/\.table-bar \.doc-status\.table-missing\[aria-pressed="true"\]\s*\{[^}]*color:\s*var\(--strong-fg\)/);
 		expect(styleCss).toMatch(/\.table-bar \.table-reorder-apply\s*\{[^}]*color:\s*var\(--strong-fg\)/);
+		expect(styleCss).toMatch(/\.table-bar \.table-reorder-reset\s*\{[^}]*color:\s*var\(--fg\)/);
+		expect(styleCss).toMatch(/\.table-view td \.doc-status\s*\{[^}]*background:\s*var\(--bg\)/);
 		expect(styleCss).toMatch(/\.table-bar \.doc-status\.table-col-chip\s*\{[^}]*color:\s*var\(--strong-fg\)/);
+		expect(styleCss).toMatch(/\.table-ghost-placeholder\s*\{[^}]*color:\s*var\(--muted\)/);
+		expect(styleCss).toMatch(/\.table-view tfoot tr\.table-ghost-row td\.cell-selected \.table-ghost-placeholder\s*\{[^}]*color:\s*var\(--strong-fg\)/);
+		expect(styleCss).not.toMatch(/\.table-ghost-placeholder\s*\{[^}]*opacity:\s*\.72/);
+		expect(styleCss).toMatch(/\.table-filter-sort-btns \.icon-btn\.active\s*\{[^}]*color:\s*var\(--strong-fg\)/);
+		expect(styleCss).not.toMatch(/\.table-filter-item\.zero\s*\{[^}]*opacity:\s*\.58/);
+		expect(styleCss).toMatch(/\.table-filter-item\.zero \.table-filter-val\s*\{[^}]*color:\s*var\(--muted\)/);
 		expect(extraCss).toMatch(/\.table-find-toggle\[aria-pressed="true"\]\s*\{[^}]*color:\s*var\(--strong-fg\)/);
+		expect(extraCss).toMatch(/\.table-cell-picker \.doc-status\s*\{[^}]*background:\s*var\(--side-bg\)/);
+		expect(extraCss).toContain("tr:is(:hover, .row-selected, .row-current, .row-revealed)");
+		expect(extraCss).toContain("td:is(.cell-in-range, .cell-selected, .cell-find-match, .cell-find-current, .cell-fill-target)");
+		expect(extraCss).toMatch(/\.table-view tbody tr:is\(:hover, \.row-selected, \.row-current, \.row-revealed\) td\.table-sel-col \.table-row-num\s*\{[^}]*color:\s*var\(--strong-fg\)/);
+		expect(extraCss).toMatch(/\.table-view tbody tr\.table-group-row:hover \.table-group-count\s*\{[^}]*color:\s*var\(--fg\)/);
 		expect(extraCss).toContain("@media (prefers-reduced-motion: reduce)");
 
 		for (const { name, s } of themes) {
@@ -367,14 +369,29 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 			expect(contrast(tFg, tBg), `${name} table cell`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tFg, tStrip), `${name} table header / toolbar`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tStrong, mix(tAccent, 24, tBg)), `${name} .cell-selected`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tStrong, mix(tWarn, 30, tBg)), `${name} .cell-find-current (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tStrong, mix(tWarn, 24, tBg)), `${name} .cell-find-match hover/current (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tStrong, mix(tAccent, 15, tBg)), `${name} .cell-in-range / .cell-fill-target (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tFg, mix(tAccent, 14, tBg)), `${name} .row-selected`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tStrong, mix(tAccent, 14, tBg)), `${name} .row-selected link/warn (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tFg, mix(tFg, 12, tBg)), `${name} row hover`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tStrong, mix(tFg, 12, tBg)), `${name} row hover link/warn/use (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tMuted, mix(tFg, 1.5, tBg)), `${name} .table-ghost-placeholder (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tFg, mix(tFg, 10, tBg)), `${name} .table-ghost-placeholder hover (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tStrong, mix(tAccent, 24, tBg)), `${name} .table-ghost-row td.cell-selected .table-ghost-placeholder (C2P2-1)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tStrong, mix(tAccent, 20, tBg)), `${name} .row-revealed links/warnings/row-num (C2P2-1)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tStrong, mix(tAccent, 10, tBg)), `${name} .row-current .table-row-num (C2P2-1)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tFg, mix(tFg, 7, tStrip)), `${name} .table-group-row:hover .table-group-count (C2P2-1)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tMuted, mix(tFg, 4, tStrip)), `${name} .table-group-row resting .table-group-count (C2P2-1)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tWarn, mix(tWarn, 7, tBg)), `${name} .cell-empty-key warn (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tStrong, mix(tAccent, 10, tStrip)), `${name} .table-bulk-bar count`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(tFg, mix(tAccent, 10, tStrip)), `${name} .table-reorder-reset (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tStrong, mix(tWarn, 12, tStrip)), `${name} .table-dupes-chip[aria-pressed=true]`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tStrong, mix(tWarn, 16, tStrip)), `${name} .table-missing[aria-pressed=true] (B8)`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tWarn, tStrip), `${name} .table-dupes-chip`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tAccent, tBg), `${name} .table-cell-link`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tWarn, tBg), `${name} .table-cell-link.table-val-warn`).toBeGreaterThanOrEqual(TEXT);
+			// Opaque .table-view td .doc-status on var(--bg) holds full contrast inside any selection/find wash
 			expect(contrast(tOk, tBg), `${name} .doc-status.tone-done`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tAccent, tBg), `${name} .doc-status.tone-active`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tWarn, tBg), `${name} .doc-status.tone-warn`).toBeGreaterThanOrEqual(TEXT);
@@ -386,7 +403,15 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 			expect(contrast(tAccent, tStrip), `${name} footer status tone-active`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tWarn, tStrip), `${name} footer status tone-warn`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(tErr, tStrip), `${name} footer status tone-error`).toBeGreaterThanOrEqual(TEXT);
+			// Portaled filter popover, cell picker & dialogs on chrome --side-bg
 			expect(contrast(s.strongFg, s.sideBg), `${name} filter pop / dialog title`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.muted, s.sideBg), `${name} .table-filter-item.zero (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mix(s.accent, 14, s.sideBg)), `${name} .table-filter-sort-btns .icon-btn.active (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.ok, s.sideBg), `${name} picker .doc-status.tone-done (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.accent, s.sideBg), `${name} picker .doc-status.tone-active (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.warning, s.sideBg), `${name} picker .doc-status.tone-warn (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.error, s.sideBg), `${name} picker .doc-status.tone-error (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.muted, s.sideBg), `${name} picker .doc-status.tone-off (C2-D6)`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.fg, mix(s.fg, 2.5, s.sideBg)), `${name} .csv-fmt-rule / .csv-check-preview`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.warning, s.sideBg), `${name} .csv-check-large-note`).toBeGreaterThanOrEqual(TEXT);
 		}
@@ -420,5 +445,1287 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 				expect(re.test(content), `${rel} matched forbidden pattern ${re}`).toBe(false);
 			}
 		}
+	});
+});
+
+// =============================================================================
+// 2. Cycle 2 Behavioral & Real Solid 2.0.3 Mounted Ratchets (D1-D11)
+// =============================================================================
+
+describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)", () => {
+	const GLOBAL_KEYS = [
+		"window",
+		"document",
+		"location",
+		"localStorage",
+		"self",
+		"WebSocket",
+		"Event",
+		"CustomEvent",
+		"KeyboardEvent",
+		"MouseEvent",
+		"requestAnimationFrame",
+		"cancelAnimationFrame",
+		"ResizeObserver",
+		"navigator",
+		"Element",
+		"HTMLElement",
+		"Node",
+	] as const;
+
+	const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
+	const memStorage = new Map<string, string>();
+	let currentPlatform = "Linux x86_64";
+
+	let activeOverlay: DialogOverlay | null = null;
+	const testDialogQueue = DialogQueue.unified((ov) => {
+		activeOverlay = ov;
+	});
+	async function waitForDialog(timeoutMs = 1000): Promise<DialogOverlay | null> {
+		const deadline = Date.now() + timeoutMs;
+		while (!activeOverlay && Date.now() < deadline) {
+			await new Promise((r) => setTimeout(r, 2));
+		}
+		return activeOverlay;
+	}
+	function finishDialog(value: unknown): boolean {
+		const cur = activeOverlay;
+		if (!cur) return false;
+		if (value === null) {
+			testDialogQueue.finishOverlay(cur, null);
+			return true;
+		}
+		if (cur.kind === "dialog") {
+			if (cur.input) testDialogQueue.finishOverlay(cur, { button: "OK", value: String(value) });
+			else testDialogQueue.finishOverlay(cur, { button: String(value), value: "" });
+			return true;
+		}
+		testDialogQueue.finishOverlay(cur, value);
+		return true;
+	}
+
+	function makeFakeModel(initialText: string, language = "csv") {
+		let val = initialText;
+		let versionId = 1;
+		let altVersionId = 1;
+		let disposed = false;
+		const eol = initialText.includes("\r\n") ? "\r\n" : "\n";
+		const listeners = new Set<() => void>();
+		const offsetAt = (lineNumber: number, column: number) => {
+			const lines = val.split(/\r\n|\n|\r/);
+			let off = 0;
+			for (let i = 0; i < Math.min(lineNumber - 1, lines.length); i++) {
+				off += lines[i]!.length + eol.length;
+			}
+			return Math.min(val.length, off + Math.max(0, column - 1));
+		};
+		const positionAt = (offset: number) => {
+			const clamped = Math.max(0, Math.min(offset, val.length));
+			const before = val.slice(0, clamped);
+			const parts = before.split(/\r\n|\n|\r/);
+			return { lineNumber: parts.length, column: (parts[parts.length - 1]?.length ?? 0) + 1 };
+		};
+		const model: any = {
+			uri: { toString: () => "file:///fake.csv" },
+			getValue: () => {
+				if (disposed) throw new Error("Model is disposed");
+				return val;
+			},
+			setValue: (next: string) => {
+				if (disposed) throw new Error("Model is disposed");
+				val = next;
+				versionId++;
+				altVersionId++;
+				for (const fn of listeners) fn();
+			},
+			getEOL: () => eol,
+			getEndOfLineSequence: () => (eol === "\r\n" ? 1 : 0),
+			setEOL() {},
+			getLanguageId: () => language,
+			getVersionId: () => versionId,
+			getAlternativeVersionId: () => altVersionId,
+			isDisposed: () => disposed,
+			dispose: () => {
+				disposed = true;
+			},
+			getFullModelRange: () => {
+				const end = positionAt(val.length);
+				return { startLineNumber: 1, startColumn: 1, endLineNumber: end.lineNumber, endColumn: end.column };
+			},
+			getPositionAt: positionAt,
+			getOffsetAt: (pos: { lineNumber: number; column: number }) => offsetAt(pos.lineNumber, pos.column),
+			pushStackElement() {},
+			pushEditOperations(_sel: any, ops: Array<{ range: any; text: string }>) {
+				if (disposed) throw new Error("Model is disposed");
+				const sorted = [...ops]
+					.map((op) => ({
+						start: offsetAt(op.range.startLineNumber, op.range.startColumn),
+						end: offsetAt(op.range.endLineNumber, op.range.endColumn),
+						text: op.text,
+					}))
+					.sort((a, b) => b.start - a.start || b.end - a.end);
+				let next = val;
+				for (const ed of sorted) {
+					next = next.slice(0, ed.start) + ed.text + next.slice(ed.end);
+				}
+				val = next;
+				versionId++;
+				altVersionId++;
+				for (const fn of listeners) fn();
+				return null;
+			},
+			onDidChangeContent(fn: () => void) {
+				listeners.add(fn);
+				return { dispose: () => listeners.delete(fn) };
+			},
+			undo() {},
+			redo() {},
+		};
+		return model;
+	}
+
+	function installBrowserShims() {
+		const makeEl = (tag = "div"): any => ({
+			tagName: tag.toUpperCase(),
+			localName: tag.toLowerCase(),
+			nodeType: 1,
+			style: { setProperty() {}, removeProperty() {} },
+			dataset: {},
+			classList: { contains: () => false, add() {}, remove() {}, toggle() {} },
+			isConnected: true,
+			clientWidth: 1024,
+			clientHeight: 640,
+			scrollWidth: 1024,
+			scrollLeft: 0,
+			scrollTop: 0,
+			offsetHeight: 28,
+			offsetParent: {},
+			children: [],
+			getBoundingClientRect: () => ({ left: 40, top: 80, right: 200, bottom: 108, width: 160, height: 28 }),
+			querySelector: () => null,
+			querySelectorAll: () => [],
+			closest: () => null,
+			contains: () => false,
+			append() {},
+			appendChild(c: any) { return c; },
+			remove() {},
+			focus() {},
+			blur() {},
+			scrollIntoView() {},
+			addEventListener() {},
+			removeEventListener() {},
+			getContext: () => null,
+		});
+		const loc = { href: "http://127.0.0.1:5190/", protocol: "http:", host: "127.0.0.1:5190" };
+		(globalThis as any).localStorage = {
+			getItem: (k: string) => (memStorage.has(k) ? memStorage.get(k)! : null),
+			setItem: (k: string, v: string) => void memStorage.set(k, String(v)),
+			removeItem: (k: string) => void memStorage.delete(k),
+			clear: () => memStorage.clear(),
+		};
+		(globalThis as any).location = loc;
+		(globalThis as any).window = {
+			Error,
+			Map,
+			Set,
+			innerWidth: 1280,
+			innerHeight: 900,
+			location: loc,
+			addEventListener() {},
+			removeEventListener() {},
+			getSelection: () => null,
+			open: () => null,
+			matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+		};
+		(globalThis as any).document = {
+			documentElement: makeEl("html"),
+			head: makeEl("head"),
+			body: makeEl("body"),
+			activeElement: null,
+			createElement: (tag: string) => makeEl(tag),
+			createRange: () => ({ selectNodeContents() {}, getBoundingClientRect: () => ({ width: 40 }) }),
+			getElementById: () => null,
+			querySelector: () => null,
+			querySelectorAll: () => [],
+			elementFromPoint: () => null,
+			addEventListener() {},
+			removeEventListener() {},
+		};
+		(globalThis as any).self = globalThis;
+		(globalThis as any).requestAnimationFrame = (cb: () => void) => setTimeout(cb, 0) as unknown as number;
+		(globalThis as any).cancelAnimationFrame = (id: number) => clearTimeout(id);
+		(globalThis as any).ResizeObserver = class {
+			observe() {}
+			disconnect() {}
+		};
+		Object.defineProperty(globalThis, "navigator", {
+			configurable: true,
+			get: () => ({ platform: currentPlatform, userAgent: currentPlatform }),
+		});
+		if (typeof (globalThis as any).HTMLElement === "undefined") (globalThis as any).HTMLElement = class {};
+		if (typeof (globalThis as any).Element === "undefined") (globalThis as any).Element = class {};
+		if (typeof (globalThis as any).Node === "undefined") (globalThis as any).Node = class {};
+	}
+
+	async function captureSolidDiagnostics(fn: () => Promise<void> | void): Promise<string[]> {
+		const found: string[] = [];
+		const origWarn = console.warn;
+		const origErr = console.error;
+		const inspect = (args: unknown[]) => {
+			const msg = args.map(String).join(" ");
+			if (
+				msg.includes("STRICT_READ_UNTRACKED") ||
+				msg.includes("PRIMITIVE_IN_EFFECT_CALLBACK") ||
+				msg.includes("REACTIVE_WRITE_IN_OWNED_SCOPE") ||
+				msg.includes("ReferenceError") ||
+				msg.includes("TypeError")
+			) {
+				found.push(msg);
+			}
+		};
+		console.warn = (...args: unknown[]) => inspect(args);
+		console.error = (...args: unknown[]) => inspect(args);
+		try {
+			await fn();
+		} finally {
+			console.warn = origWarn;
+			console.error = origErr;
+		}
+		return found;
+	}
+
+	let stateMod: typeof import("../src/view/state");
+	let backendMod: typeof import("../src/view/backend");
+	let tableMod: typeof import("../src/view/editor/TableView");
+	let fmtDialogMod: typeof import("../src/view/editor/CsvFormatDialog");
+	let chkDialogMod: typeof import("../src/view/editor/CsvCodeCheckDialog");
+	let tableRowsMod: typeof import("../src/view/editor/tableRows");
+	let liveBridgeMod: typeof import("../src/view/editor/liveBridge");
+	let reviewMod: typeof import("../src/view/editor/Review");
+	let projectMod: typeof import("../src/view/project");
+	let projectDocsMod: typeof import("../src/view/projectDocs");
+	let commandsMod: typeof import("../src/view/commands");
+
+	let prevWorkspace: Workspace | null = null;
+	let prevSettings: Settings = structuredClone(DEFAULT_SETTINGS);
+
+	async function withMockBackendWs<T>(
+		handler: (method: string, args: unknown[]) => unknown | Promise<unknown>,
+		fn: (pushEvent: (event: string, payload: unknown) => void) => Promise<T>,
+	): Promise<T> {
+		const clients = new Set<any>();
+		const server = Bun.serve({
+			port: 0,
+			fetch(req, srv) {
+				if (srv.upgrade(req)) return undefined;
+				return new Response("ok");
+			},
+			websocket: {
+				open(ws) {
+					clients.add(ws);
+				},
+				close(ws) {
+					clients.delete(ws);
+				},
+				async message(ws, raw) {
+					const call = JSON.parse(String(raw)) as { id: number; method: string; args: unknown[] };
+					try {
+						const result = await handler(call.method, call.args);
+						ws.send(JSON.stringify({ id: call.id, result }));
+					} catch (e: any) {
+						ws.send(JSON.stringify({ id: call.id, error: String(e?.message ?? e) }));
+					}
+				},
+			},
+		});
+		const prevHost = (globalThis as any).location.host;
+		(globalThis as any).location.host = `127.0.0.1:${server.port}`;
+		const pushEvent = (event: string, payload: unknown) => {
+			const msg = JSON.stringify({ event, payload });
+			for (const c of clients) c.send(msg);
+		};
+		try {
+			await backendMod.connect();
+			return await fn(pushEvent);
+		} finally {
+			backendMod.disconnectForTest();
+			(globalThis as any).location.host = prevHost;
+			server.stop(true);
+		}
+	}
+
+	beforeAll(async () => {
+		for (const key of GLOBAL_KEYS) {
+			savedDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+		}
+		installBrowserShims();
+
+		const noopProxy = (extra: Record<string, any> = {}) =>
+			new Proxy(extra, { get: (target, prop) => (prop in target ? target[prop as any] : () => ({ dispose() {} })) });
+		mock.module(resolve(ROOT, "src/view/editor/tableViewExtra.css"), () => ({}));
+		mock.module(`${resolve(ROOT, "src/view/editor/markdownLive.worker.ts")}?worker`, () => ({ default: class {} }));
+		mock.module("monaco-editor/editor/editor.worker?worker", () => ({ default: class {} }));
+		mock.module("monaco-editor/features/register.all", () => ({}));
+		mock.module("monaco-editor/editor/contrib/semanticTokens/browser/documentSemanticTokens", () => ({}));
+		for (const lang of [
+			"markdown", "sql", "yaml", "xml", "ini", "shell", "powershell", "bat",
+			"javascript", "typescript", "html", "css", "scss", "less", "csharp", "vb",
+			"razor", "pgsql", "mysql", "python", "java", "cpp", "php", "dockerfile",
+			"graphql", "r", "perl", "ruby", "go", "rust", "fsharp",
+		]) {
+			mock.module(`monaco-editor/languages/definitions/${lang}/register`, () => ({}));
+		}
+		class FakeRange {
+			constructor(
+				public startLineNumber: number,
+				public startColumn: number,
+				public endLineNumber: number,
+				public endColumn: number,
+			) {}
+			static fromPositions(a: { lineNumber: number; column: number }, b: { lineNumber: number; column: number }) {
+				return new FakeRange(a.lineNumber, a.column, b.lineNumber, b.column);
+			}
+		}
+		mock.module("monaco-editor/editor/editor.api", () => ({
+			Range: FakeRange,
+			Emitter: class {
+				event = () => ({ dispose() {} });
+				fire() {}
+				dispose() {}
+			},
+			Uri: {
+				from: () => ({}),
+				file: (p: string) => ({ scheme: "file", fsPath: p, path: p, toString: () => `file://${p}` }),
+				parse: (raw: string) => ({ scheme: "file", fsPath: raw, path: raw, toString: () => raw }),
+			},
+			MarkerSeverity: { Hint: 1, Info: 2, Warning: 4, Error: 8 },
+			KeyMod: { CtrlCmd: 2048, Shift: 1024, Alt: 512 },
+			KeyCode: { KeyF: 36, KeyZ: 56, KeyY: 55 },
+			languages: noopProxy({
+				CompletionItemKind: { File: 1, Keyword: 2, Text: 3, Snippet: 4, Field: 5, Struct: 6 },
+				SymbolKind: { Module: 1, Namespace: 2, Package: 3, Class: 4, Method: 5, Function: 11, Variable: 12, Constant: 13, String: 14, Object: 18, Key: 19, Struct: 22 },
+				FoldingRangeKind: { Comment: "comment", Imports: "imports", Region: "region" },
+				CompletionItemInsertTextRule: { InsertAsSnippet: 4 },
+			}),
+			editor: noopProxy({
+				EndOfLineSequence: { LF: 0, CRLF: 1 },
+				ScrollType: { Immediate: 1 },
+				getEditors: () => [],
+				getModels: () => [],
+				getModel: () => null,
+				createModel: (val: string, lang?: string) => makeFakeModel(val, lang ?? "csv"),
+				createDiffEditor: () => ({
+					setModel() {},
+					getOriginalEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null }),
+					getModifiedEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null }),
+					onDidUpdateDiff: () => ({ dispose() {} }),
+					getLineChanges: () => [],
+					updateOptions() {},
+					layout() {},
+					dispose() {},
+				}),
+				onDidCreateModel: () => ({ dispose() {} }),
+				setModelMarkers() {},
+				getModelMarkers: () => [],
+				registerEditorOpener: () => ({ dispose() {} }),
+			}),
+		}));
+		mock.module(resolve(ROOT, "src/view/dialogs.tsx"), () => ({
+			currentDialogOverlay: () => activeOverlay,
+			ask: (title: string, value = "", options?: { secret?: boolean }) => testDialogQueue.ask(title, value, options),
+			choose: (title: string, buttons: string[], options?: { danger?: string; details?: Record<string, string> }) =>
+				testDialogQueue.choose(title, buttons, options),
+			quickPick: (options: any) => (options?.canPickMany ? testDialogQueue.quickPickMany(options) : testDialogQueue.quickPick(options)),
+			quickPickMany: (options: any) => testDialogQueue.quickPickMany(options),
+			browseWorkspaceFile: (options: any) => testDialogQueue.browseWorkspaceFile(options),
+			Dialogs: () => null,
+			FileBrowserModal: () => null,
+		}));
+
+		stateMod = await import("../src/view/state");
+		backendMod = await import("../src/view/backend");
+		tableRowsMod = await import("../src/view/editor/tableRows");
+		liveBridgeMod = await import("../src/view/editor/liveBridge");
+		reviewMod = await import("../src/view/editor/Review");
+		tableMod = await import("../src/view/editor/TableView");
+		fmtDialogMod = await import("../src/view/editor/CsvFormatDialog");
+		chkDialogMod = await import("../src/view/editor/CsvCodeCheckDialog");
+		projectMod = await import("../src/view/project");
+		projectDocsMod = await import("../src/view/projectDocs");
+		commandsMod = await import("../src/view/commands");
+
+		prevWorkspace = snapshot(stateMod.state).workspace;
+		prevSettings = structuredClone(snapshot(stateMod.state).settings);
+	});
+
+	beforeEach(() => {
+		if (activeOverlay) finishDialog(null);
+		memStorage.clear();
+		currentPlatform = "Linux x86_64";
+		reviewMod.closeReview();
+		stateMod.documents.clear();
+		stateMod.forgetKeptRecord();
+		tableRowsMod.rowsShown();
+		stateMod.setState((s) => {
+			s.workspace = null;
+			s.project = null;
+			s.settings = structuredClone(DEFAULT_SETTINGS);
+			s.groups = [{ tabs: [], active: null }];
+			s.activeGroup = 0;
+			s.dirty = {};
+			s.messages = [];
+			s.treeVersion = 0;
+		});
+		flush();
+	});
+
+	afterAll(() => {
+		if (activeOverlay) finishDialog(null);
+		backendMod?.disconnectForTest();
+		reviewMod?.closeReview();
+		stateMod?.documents.clear();
+		stateMod?.forgetKeptRecord();
+		if (stateMod) {
+			stateMod.setState((s) => {
+				s.workspace = prevWorkspace;
+				s.settings = structuredClone(prevSettings);
+				s.groups = [{ tabs: [], active: null }];
+				s.activeGroup = 0;
+				s.dirty = {};
+				s.messages = [];
+			});
+			flush();
+		}
+		for (const key of GLOBAL_KEYS) {
+			const desc = savedDescriptors.get(key);
+			if (desc) Object.defineProperty(globalThis, key, desc);
+			else delete (globalThis as any)[key];
+		}
+	});
+
+	test("[C2-D1][REQ-07] shouldLetEditorHandleKey yields Ctrl+R / Cmd+R to TableView Fill Right while keeping Quick Outline in Markdown, inputs, and custom overrides", () => {
+		// Linux/Windows Ctrl+R inside TableView grid yields quick-outline
+		expect(shouldLetEditorHandleKey({ id: "quick-outline", pressed: ["ctrl+r"], inTable: true, inTableView: true, inLiveMarkdown: false, mac: false })).toBe(true);
+		// macOS Cmd+R inside TableView grid yields quick-outline
+		expect(shouldLetEditorHandleKey({ id: "quick-outline", pressed: ["cmd+r", "ctrl+r"], inTable: true, inTableView: true, inLiveMarkdown: false, mac: true })).toBe(true);
+		// Markdown inline table (.cm-md-table-wrap) does NOT swallow Quick Outline
+		expect(shouldLetEditorHandleKey({ id: "quick-outline", pressed: ["ctrl+r"], inTable: true, inTableView: false, inLiveMarkdown: true, mac: false })).toBe(false);
+		// Text input inside TableView (Find/Filter/editor) does NOT swallow Quick Outline
+		expect(shouldLetEditorHandleKey({ id: "quick-outline", pressed: ["ctrl+r"], inTable: true, inTableView: false, inLiveMarkdown: false, mac: false })).toBe(false);
+		// Explicit user rebind of ctrl+r to another command still wins
+		expect(shouldLetEditorHandleKey({ id: "save", pressed: ["ctrl+r"], inTable: true, inTableView: true, inLiveMarkdown: false, mac: false })).toBe(false);
+		// Outside tables, Ctrl+R opens Quick Outline normally
+		expect(shouldLetEditorHandleKey({ id: "quick-outline", pressed: ["ctrl+r"], inTable: false, inTableView: false, inLiveMarkdown: false, mac: false })).toBe(false);
+
+		// TableView prevents default on Ctrl+D and Ctrl+R even when activeCell is null/ghost so browser never bookmarks/reloads
+		const tvSrc = readSrc("src/view/editor/TableView.tsx");
+		const keyR = extractFnBody(tvSrc, 'else if (key === "r" && !e.shiftKey)', 240);
+		expect(keyR.indexOf("e.preventDefault()")).toBeLessThan(keyR.indexOf("!activeCell()"));
+	});
+
+	test("[C2-D2][REQ-11][CTR-10][CTR-11][ERR-08] exportTableRowsToFile syncs open Monaco buffers, records historyKeep/historyChanged on overwrite, bumps treeVersion, and aborts on [A,B]->[A,C] switch or nested RO", async () => {
+		const rootA = join("/ws", "lab-a");
+		const rootB = join("/ws", "lab-b");
+		const rootC = join("/ws", "lab-c");
+		const nestedRo = join(rootA, "frozen");
+		const srcCsv = join(rootA, "docs", "registries", "files.csv");
+		const closedDest = join(rootA, "docs", "registries", "files-export.csv");
+		const openCleanDest = join(rootA, "docs", "registries", "open-clean.csv");
+		const openDirtyDest = join(rootA, "docs", "registries", "open-dirty.csv");
+		const roDest = join(nestedRo, "blocked.csv");
+
+		const wsAB: Workspace = {
+			id: "multi-ab",
+			root: rootA,
+			name: "AB",
+			folders: [
+				{ path: rootA, name: "Lab A", primary: true },
+				{ path: rootB, name: "Lab B" },
+				{ path: nestedRo, name: "Frozen", readOnly: true },
+			],
+		};
+		const wsAC: Workspace = {
+			id: "multi-ac",
+			root: rootA,
+			name: "AC",
+			folders: [
+				{ path: rootA, name: "Lab A", primary: true },
+				{ path: rootC, name: "Lab C" },
+			],
+		};
+
+		const writes: Array<{ path: string; text: string }> = [];
+		const kept: string[] = [];
+		const historyEvents: string[] = [];
+		let failWrite = false;
+		const stopHist = stateMod.historyChanged.listen((p) => historyEvents.push(p));
+
+		try {
+			await withMockBackendWs(
+				(method, args) => {
+					if (method === "sizes") {
+						const paths = args[0] as string[];
+						const out: Record<string, number> = {};
+						for (const p of paths) {
+							const c = stateMod.canonical(p);
+							if (c === stateMod.canonical(closedDest) || c === stateMod.canonical(openCleanDest) || c === stateMod.canonical(openDirtyDest)) {
+								out[p] = 24;
+							}
+						}
+						return out;
+					}
+					if (method === "historyKeep") {
+						kept.push(String(args[0]));
+						return true;
+					}
+					if (method === "write") {
+						if (failWrite) throw new Error("EACCES: permission denied");
+						writes.push({ path: String(args[0]), text: String(args[1]) });
+						return { mtime: 100 };
+					}
+					if (method === "read") return { path: String(args[0]), text: "id,status\nOLD,draft\n", mtime: 50 };
+					if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+					return null;
+				},
+				async () => {
+					stateMod.setState((s) => { s.workspace = wsAB; });
+					flush();
+
+					// 1. Existing closed file -> calls historyKeep BEFORE write, fires historyChanged, bumps treeVersion
+					const treeBefore = stateMod.state.treeVersion;
+					const p1 = tableMod.exportTableRowsToFile({
+						path: srcCsv,
+						owningRoot: rootA,
+						headers: ["id", "status"],
+						bodyRows: [["EQ-01", "active"]],
+						hasHeader: true,
+						hasActiveFilters: false,
+						fmt: "csv",
+						isDisposed: () => false,
+					});
+					expect(await waitForDialog()).toBeTruthy();
+					finishDialog("docs/registries/files-export.csv");
+					expect(await waitForDialog()).toBeTruthy();
+					finishDialog("Overwrite");
+					expect(await p1).toBe(true);
+					expect(kept.map(stateMod.canonical)).toEqual([stateMod.canonical(closedDest)]);
+					expect(writes).toHaveLength(1);
+					expect(stateMod.canonical(writes[0]!.path)).toBe(stateMod.canonical(closedDest));
+					expect(writes[0]!.text).toBe("id,status\nEQ-01,active\n");
+					expect(historyEvents).toContain(stateMod.canonical(closedDest));
+					expect(stateMod.state.treeVersion).toBe(treeBefore + 1);
+
+					// 2. Open clean Monaco buffer -> updates model via applyText + saves (clean buffer stays synced)
+					const cleanModel = makeFakeModel("id,status\nOLD,draft\n", "csv");
+					const cleanKey = stateMod.canonical(openCleanDest);
+					stateMod.documents.set(cleanKey, { path: openCleanDest, model: cleanModel, mtime: 50, savedVersion: 1, savedText: "id,status\nOLD,draft\n", binary: false } as any);
+					writes.length = 0;
+					const p2 = tableMod.exportTableRowsToFile({
+						path: srcCsv,
+						owningRoot: rootA,
+						headers: ["id", "status"],
+						bodyRows: [["EQ-02", "done"]],
+						hasHeader: true,
+						hasActiveFilters: false,
+						fmt: "csv",
+						isDisposed: () => false,
+					});
+					expect(await waitForDialog()).toBeTruthy();
+					finishDialog("docs/registries/open-clean.csv");
+					expect(await waitForDialog()).toBeTruthy();
+					finishDialog("Overwrite");
+					expect(await p2).toBe(true);
+					expect(cleanModel.getValue()).toBe("id,status\nEQ-02,done\n");
+
+					// 2b. [C2P2-2] Open clean buffer where save() fails (EACCES) -> returns false, no treeVersion bump, no false "Exported" toast
+					const failModel = makeFakeModel("id,status\nOLD,draft\n", "csv");
+					stateMod.documents.set(cleanKey, { path: openCleanDest, model: failModel, mtime: 50, savedVersion: 1, savedText: "id,status\nOLD,draft\n", binary: false } as any);
+					stateMod.setState((s) => { s.dirty[cleanKey] = false; s.messages = []; });
+					flush();
+					const treeBeforeFail = stateMod.state.treeVersion;
+					failWrite = true;
+					const p2Fail = tableMod.exportTableRowsToFile({
+						path: srcCsv,
+						owningRoot: rootA,
+						headers: ["id", "status"],
+						bodyRows: [["EQ-02B", "done"]],
+						hasHeader: true,
+						hasActiveFilters: false,
+						fmt: "csv",
+						isDisposed: () => false,
+					});
+					expect(await waitForDialog()).toBeTruthy();
+					finishDialog("docs/registries/open-clean.csv");
+					expect(await waitForDialog()).toBeTruthy();
+					finishDialog("Overwrite");
+					expect(await p2Fail).toBe(false);
+					failWrite = false;
+					expect(stateMod.state.treeVersion).toBe(treeBeforeFail);
+					expect(stateMod.state.messages.some((m) => m.text.startsWith("Exported "))).toBe(false);
+
+					// 2c. [C2P2-2] Open binary buffer -> rejects overwrite cleanly without false success toast
+					const binModel = makeFakeModel("", "plaintext");
+					stateMod.documents.set(cleanKey, { path: openCleanDest, model: binModel, mtime: 50, savedVersion: 1, binary: { size: 128 } } as any);
+					stateMod.setState((s) => { s.messages = []; });
+					flush();
+					const p2Bin = tableMod.exportTableRowsToFile({
+						path: srcCsv,
+						owningRoot: rootA,
+						headers: ["id"],
+						bodyRows: [["EQ-02C"]],
+						hasHeader: true,
+						hasActiveFilters: false,
+						fmt: "csv",
+						isDisposed: () => false,
+					});
+					expect(await waitForDialog()).toBeTruthy();
+					finishDialog("docs/registries/open-clean.csv");
+					expect(await waitForDialog()).toBeTruthy();
+					finishDialog("Overwrite");
+					expect(await p2Bin).toBe(false);
+					expect(stateMod.state.messages.some((m) => m.kind === "error" && m.text.includes("binary"))).toBe(true);
+					expect(stateMod.state.messages.some((m) => m.text.startsWith("Exported "))).toBe(false);
+
+					// 3. Open dirty Monaco buffer -> updates model via applyText WITHOUT writing behind Monaco's back
+					const dirtyModel = makeFakeModel("id,status\nUNSAVED,draft\n", "csv");
+					const dirtyKey = stateMod.canonical(openDirtyDest);
+					stateMod.documents.set(dirtyKey, { path: openDirtyDest, model: dirtyModel, mtime: 1, savedVersion: 0, binary: false } as any);
+					stateMod.setState((s) => { s.dirty[dirtyKey] = true; });
+					writes.length = 0;
+					const p3 = tableMod.exportTableRowsToFile({
+						path: srcCsv,
+						owningRoot: rootA,
+						headers: ["id", "status"],
+						bodyRows: [["EQ-03", "waiting"]],
+						hasHeader: true,
+						hasActiveFilters: false,
+						fmt: "csv",
+						isDisposed: () => false,
+					});
+					expect(await waitForDialog()).toBeTruthy();
+					finishDialog("docs/registries/open-dirty.csv");
+					expect(await waitForDialog()).toBeTruthy();
+					finishDialog("Overwrite");
+					expect(await p3).toBe(true);
+					expect(dirtyModel.getValue()).toBe("id,status\nEQ-03,waiting\n");
+					expect(writes).toHaveLength(0);
+
+					// 4. Nested read-only subfolder inside writable Primary -> blocks without writing (both absolute/Windows-rooted and relative)
+					for (const candidate of [roDest, "\\ws\\lab-a\\frozen\\blocked.csv", "frozen/blocked.csv"]) {
+						const p4 = tableMod.exportTableRowsToFile({
+							path: srcCsv,
+							owningRoot: rootA,
+							headers: ["id"],
+							bodyRows: [["EQ-04"]],
+							hasHeader: true,
+							hasActiveFilters: false,
+							fmt: "csv",
+							isDisposed: () => false,
+						});
+						expect(await waitForDialog()).toBeTruthy();
+						finishDialog(candidate);
+						expect(await p4).toBe(false);
+					}
+					expect(writes).toHaveLength(0);
+
+					// 5. Same-Primary [A, B] -> [A, C] switch mid-dialog -> aborts without writing
+					const p5 = tableMod.exportTableRowsToFile({
+						path: srcCsv,
+						owningRoot: rootA,
+						headers: ["id"],
+						bodyRows: [["EQ-05"]],
+						hasHeader: true,
+						hasActiveFilters: false,
+						fmt: "csv",
+						isDisposed: () => false,
+					});
+					expect(await waitForDialog()).toBeTruthy();
+					stateMod.setState((s) => { s.workspace = wsAC; });
+					flush();
+					finishDialog("docs/registries/leaked.csv");
+					expect(await p5).toBe(false);
+					expect(writes).toHaveLength(0);
+				},
+			);
+		} finally {
+			stopHist();
+		}
+	});
+
+	test("[C2-D3][REQ-15][REQ-16][KNOB-02][KNOB-09][CTR-11][STATE-04][STATE-07][ERR-09] same-Primary [A,B]->[A,C] workspace resets clear tableRows, isolate TableView localStorage keys, cancel in-flight files/settings, and guard addRegistryRowForTicket & generateErDiagramCommand", async () => {
+		const rootA = join("/ws", "proj-a");
+		const rootB = join("/ws", "proj-b");
+		const rootC = join("/ws", "proj-c");
+		const wsAB: Workspace = {
+			id: "ws-ab",
+			root: rootA,
+			name: "AB",
+			folders: [
+				{ path: rootA, name: "A", primary: true },
+				{ path: rootB, name: "B" },
+			],
+		};
+		const wsAC: Workspace = {
+			id: "ws-ac",
+			root: rootA,
+			name: "AC",
+			folders: [
+				{ path: rootA, name: "A", primary: true },
+				{ path: rootC, name: "C" },
+			],
+		};
+
+		// 1. tableRows.ts clears pending ticket row handoff on full workspace reset
+		tableRowsMod.askRows(join(rootA, "docs", "registries", "files.csv"), "LIMS-101");
+		flush();
+		expect(tableRowsMod.rowsAsked()?.ticket).toBe("LIMS-101");
+		let deferFiles = false;
+		let deferSettings = false;
+		let filesDeferred: { resolve: (v: string[]) => void } | null = null;
+		let settingsDeferred: { resolve: (v: any) => void } | null = null;
+		const writes: string[] = [];
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "workspace") return wsAB;
+				if (method === "settings") {
+					if (deferSettings) {
+						deferSettings = false;
+						return new Promise((resolve) => {
+							settingsDeferred = { resolve };
+						});
+					}
+					return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+				}
+				if (method === "files") {
+					if (deferFiles) {
+						deferFiles = false;
+						return new Promise((resolve) => {
+							filesDeferred = { resolve };
+						});
+					}
+					return [];
+				}
+				if (method === "write") {
+					writes.push(String(args[0]));
+					return { mtime: 2 };
+				}
+				if (method === "read") return { path: String(args[0]), text: "object,status,ticket\nSAMPLES,active,LIMS-1\n", mtime: 1 };
+				if (method === "recent" || method === "docs" || method === "problems") return [];
+				if (method === "project") return { docs: "docs", registries: "docs/registries", tickets: "docs/tickets", schema: "schema", plans: "plans" };
+				if (method === "themes") return [];
+				if (method === "gitStatus") return { branch: "", dirty: false, entries: [] };
+				return null;
+			},
+			async (pushEvent) => {
+				// Distinct localStorage keys for same-Primary [A, B] vs [A, C]
+				expect(tableViewStateStorageKey(stateMod.workspaceKey(wsAB))).not.toBe(tableViewStateStorageKey(stateMod.workspaceKey(wsAC)));
+
+				// Emit a real workspaceChanged reset event so onWorkspaceFullReset listeners run
+				pushEvent("workspaceChanged", { workspace: wsAC, reason: "reset" });
+				await new Promise((r) => setTimeout(r, 30));
+				flush();
+				expect(tableRowsMod.rowsAsked()).toBeNull();
+
+				// 2. Mounted TableView unmounted while backend.files() is pending emits 0 diagnostics when resolved late
+				const filesCsvPath = join(rootA, "docs", "registries", "files.csv");
+				const model = makeFakeModel("path,status\nsrc/a.ssl,active\n", "csv");
+				stateMod.documents.set(stateMod.canonical(filesCsvPath), { path: filesCsvPath, model, mtime: 1, savedVersion: 1, binary: false } as any);
+				stateMod.setState((s) => { s.workspace = wsAB; });
+				flush();
+				const diags = await captureSolidDiagnostics(async () => {
+					deferFiles = true;
+					let disposeTv!: () => void;
+					createRoot((d) => {
+						disposeTv = d;
+						tableMod.TableView({ path: filesCsvPath, group: 0 });
+					});
+					flush();
+					await new Promise((r) => setTimeout(r, 20));
+					disposeTv();
+					filesDeferred?.resolve([join(rootA, "src", "a.ssl")]);
+					filesDeferred = null;
+					await new Promise((r) => setTimeout(r, 20));
+					flush();
+
+					// 3. Mounted CsvFormatDialog unmounted / workspace switched while backend.settings() is pending
+					deferSettings = true;
+					let closeCount = 0;
+					let disposeDlg!: () => void;
+					createRoot((d) => {
+						disposeDlg = d;
+						fmtDialogMod.CsvFormatDialog({
+							table: parseCsv("path,status\nsrc/a.ssl,active\n"),
+							onClose: () => { closeCount++; },
+						});
+					});
+					flush();
+					await new Promise((r) => setTimeout(r, 20));
+					stateMod.setState((s) => { s.workspace = wsAC; });
+					flush();
+					settingsDeferred?.resolve({ user: {}, workspace: { csvTable: DEFAULT_CSV_TABLE_CONFIG }, effective: structuredClone(DEFAULT_SETTINGS) });
+					settingsDeferred = null;
+					await new Promise((r) => setTimeout(r, 20));
+					disposeDlg();
+					expect(closeCount).toBe(0);
+				});
+				expect(diags).toEqual([]);
+			},
+		);
+
+		// 4. addRegistryRowForTicket refuses nested read-only registry folder BEFORE prompting, and aborts on [A, B] -> [A, C]
+		const frozenReg = join(rootA, "docs", "registries", "frozen", "files.csv");
+		const writableReg = join(rootA, "docs", "registries", "files.csv");
+		const wsNestedRo: Workspace = {
+			id: "ws-nested-ro",
+			root: rootA,
+			name: "NestedRO",
+			folders: [
+				{ path: rootA, name: "A", primary: true },
+				{ path: join(rootA, "docs", "registries", "frozen"), name: "FrozenRegs", readOnly: true },
+			],
+		};
+		let mockDocsList: any[] = [];
+		const waitForDocsMatch = async (expectedPath: string) => {
+			const deadline = Date.now() + 800;
+			while (Date.now() < deadline) {
+				if (projectMod.docs().some((d) => stateMod.canonical(d.path) === stateMod.canonical(expectedPath))) return;
+				await new Promise((r) => setTimeout(r, 15));
+			}
+		};
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "docs") return mockDocsList;
+				if (method === "read") return { path: String(args[0]), text: "name,status,ticket\nEQ-01,found,LIMS-1\n", mtime: 1 };
+				if (method === "write") {
+					writes.push(String(args[0]));
+					return { mtime: 2 };
+				}
+				return null;
+			},
+			async () => {
+				let disposeProj!: () => void;
+				createRoot((d) => {
+					disposeProj = d;
+					projectMod.useProject();
+				});
+				try {
+					mockDocsList = [{ path: frozenReg, name: "files.csv", group: "registries", exists: true }];
+					stateMod.setState((s) => {
+						s.workspace = wsNestedRo;
+						s.project = { docs: "docs", registries: "docs/registries", tickets: "docs/tickets", schema: "schema", plans: "plans" } as any;
+					});
+					flush();
+					await waitForDocsMatch(frozenReg);
+					await projectDocsMod.addRegistryRowForTicket("LIMS-99");
+					expect(activeOverlay).toBeNull(); // blocked before ask/choose
+					expect(writes).toHaveLength(0);
+					expect(stateMod.state.messages.some((m) => m.text.includes("read-only"))).toBe(true);
+
+					// Same-Primary [A, B] -> [A, C] switch while addRegistryRowForTicket ask() is open aborts cleanly
+					mockDocsList = [{ path: writableReg, name: "files.csv", group: "registries", exists: true }];
+					stateMod.setState((s) => { s.workspace = wsAB; s.messages = []; });
+					flush();
+					await waitForDocsMatch(writableReg);
+					const addP = projectDocsMod.addRegistryRowForTicket("LIMS-99");
+					expect(await waitForDialog()).toBeTruthy();
+					stateMod.setState((s) => { s.workspace = wsAC; });
+					flush();
+					finishDialog("EQ-99");
+					await addP;
+					expect(writes).toHaveLength(0);
+				} finally {
+					disposeProj();
+				}
+			},
+		);
+
+		// 5. generateErDiagramCommand guards workspaceKey() from entry AND activePath() on insert
+		const cmdSrc = readSrc("src/view/commands.ts");
+		const erFn = extractFnBody(cmdSrc, "async function generateErDiagramCommand()", 7000);
+		expect(erFn.indexOf("const startWs = workspaceKey();")).toBeGreaterThan(-1);
+		expect(erFn.indexOf("const startWs = workspaceKey();")).toBeLessThan(erFn.indexOf("await backend.files()"));
+		expect(erFn).toContain("canonical(curActive) !== canonical(active)");
+
+		const sqlPath = join(rootA, "schema", "tables.sql");
+		const mdA = join(rootA, "docs", "note-a.md");
+		const mdB = join(rootA, "docs", "note-b.md");
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "files") return [sqlPath];
+				if (method === "read") return { path: String(args[0]), text: "CREATE TABLE SAMPLES (\n\tID INT PRIMARY KEY,\n\tNAME VARCHAR(40)\n);\n", mtime: 1 };
+				return null;
+			},
+			async () => {
+				const modelA = makeFakeModel("# Note A\n", "markdown");
+				const modelB = makeFakeModel("# Note B\n", "markdown");
+				stateMod.documents.set(stateMod.canonical(mdA), { path: mdA, model: modelA, mtime: 1, savedVersion: 1, binary: false } as any);
+				stateMod.documents.set(stateMod.canonical(mdB), { path: mdB, model: modelB, mtime: 1, savedVersion: 1, binary: false } as any);
+				stateMod.setState((s) => {
+					s.workspace = wsAB;
+					s.project = { docs: "docs", registries: "docs/registries", tickets: "docs/tickets", schema: "schema", plans: "plans" } as any;
+					s.groups = [{ tabs: [mdA, mdB], active: mdA }];
+					s.activeGroup = 0;
+				});
+				flush();
+
+				// Register a fake live editor handle so canInsert is true, then switch active tab to mdB before picking "insert"
+				let inserted = false;
+				const fakeLive: any = { insertText: () => { inserted = true; } };
+				liveBridgeMod.registerLiveEditor(0, fakeLive);
+				try {
+					commandsMod.runCommand("generate-er-diagram");
+					const erDlg = await waitForDialog(500);
+					expect(erDlg, `ER dialog did not open; messages=${JSON.stringify(stateMod.state.messages)}`).toBeTruthy();
+					stateMod.setState((s) => { s.groups[0]!.active = mdB; });
+					flush();
+					finishDialog("insert");
+					await new Promise((r) => setTimeout(r, 30));
+					flush();
+					expect(inserted).toBe(false);
+					expect(stateMod.state.messages.some((m) => m.text.includes("no longer active"))).toBe(true);
+				} finally {
+					liveBridgeMod.unregisterLiveEditor(0, fakeLive);
+				}
+			},
+		);
+	});
+
+	test("[C2-D4][REQ-12][KNOB-02][CTR-12][ERR-07] disableColumnBadgeSetting refuses silent user-settings fallback when read-only workspace settings own csvTable", async () => {
+		const rootA = join("/ws", "ro-primary");
+		const wsRoPrimary: Workspace = {
+			id: "ws-ro-primary",
+			root: rootA,
+			name: "ROPrimary",
+			folders: [{ path: rootA, name: "ROPrimary", primary: true, readOnly: true }],
+		};
+		const wsWritablePrimary: Workspace = {
+			id: "ws-rw-primary",
+			root: rootA,
+			name: "RWPrimary",
+			folders: [{ path: rootA, name: "RWPrimary", primary: true, readOnly: false }],
+		};
+		const saveCalls: Array<{ scope: string; patch: any }> = [];
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "settings") {
+					return {
+						user: {},
+						workspace: { csvTable: DEFAULT_CSV_TABLE_CONFIG },
+						effective: structuredClone(DEFAULT_SETTINGS),
+					};
+				}
+				if (method === "saveSettings") {
+					saveCalls.push({ scope: String(args[0]), patch: args[1] });
+					return structuredClone(DEFAULT_SETTINGS);
+				}
+				return null;
+			},
+			async () => {
+				// 1. Primary RO + workspace owns csvTable -> must refuse, NEVER write user settings, emit error toast
+				stateMod.setState((s) => { s.workspace = wsRoPrimary; s.messages = []; });
+				flush();
+				const okRo = await tableMod.disableColumnBadgeSetting("status", DEFAULT_CSV_TABLE_CONFIG, () => false);
+				expect(okRo).toBe(false);
+				expect(saveCalls).toHaveLength(0);
+				expect(stateMod.state.messages.some((m) => m.kind === "error" && m.text.includes("read-only"))).toBe(true);
+				expect(stateMod.state.messages.some((m) => m.text.includes("Turned off badge formatting"))).toBe(false);
+
+				// 2. Primary writable + workspace owns csvTable -> saves to workspace scope and succeeds
+				stateMod.setState((s) => { s.workspace = wsWritablePrimary; s.messages = []; });
+				flush();
+				const okRw = await tableMod.disableColumnBadgeSetting("status", DEFAULT_CSV_TABLE_CONFIG, () => false);
+				expect(okRw).toBe(true);
+				expect(saveCalls).toHaveLength(1);
+				expect(saveCalls[0]!.scope).toBe("workspace");
+				expect(stateMod.state.messages.some((m) => m.text.includes("Turned off badge formatting"))).toBe(true);
+			},
+		);
+	});
+
+	test("[C2-D5][REQ-10][REQ-18][CTR-05] liveBridge identity-checked unregisterTableFind & unregisterTableColumnJump prevent outgoing TableView from clobbering incoming TableView", () => {
+		const calls: string[] = [];
+		const openerA = (r?: boolean) => calls.push(`findA:${Boolean(r)}`);
+		const openerB = (r?: boolean) => calls.push(`findB:${Boolean(r)}`);
+		const jumperA = (c: number) => calls.push(`jumpA:${c}`);
+		const jumperB = (c: number) => calls.push(`jumpB:${c}`);
+
+		liveBridgeMod.registerTableFind(0, openerA);
+		liveBridgeMod.registerTableColumnJump(0, jumperA);
+		liveBridgeMod.registerTableFind(0, openerB);
+		liveBridgeMod.registerTableColumnJump(0, jumperB);
+
+		// Outgoing instance A unregistering MUST NOT clobber incoming instance B
+		expect(liveBridgeMod.unregisterTableFind(0, openerA)).toBe(false);
+		expect(liveBridgeMod.unregisterTableColumnJump(0, jumperA)).toBe(false);
+		expect(liveBridgeMod.hasTableFind()).toBe(true);
+		expect(liveBridgeMod.openTableFind(true)).toBe(true);
+		expect(liveBridgeMod.jumpToTableColumn(2)).toBe(true);
+		expect(calls).toEqual(["findB:true", "jumpB:2"]);
+
+		// Incoming instance B unregistering cleans up cleanly
+		expect(liveBridgeMod.unregisterTableFind(0, openerB)).toBe(true);
+		expect(liveBridgeMod.unregisterTableColumnJump(0, jumperB)).toBe(true);
+		expect(liveBridgeMod.hasTableFind()).toBe(false);
+
+		// Real dual-TableView createRoot mount race: mount #1, mount #2, dispose #1 -> bridge stays registered to #2
+		const path1 = join("/ws", "a.csv");
+		const path2 = join("/ws", "b.csv");
+		stateMod.documents.set(stateMod.canonical(path1), { path: path1, model: makeFakeModel("a,b\n1,2\n"), mtime: 1, savedVersion: 1, binary: false } as any);
+		stateMod.documents.set(stateMod.canonical(path2), { path: path2, model: makeFakeModel("x,y\n3,4\n"), mtime: 1, savedVersion: 1, binary: false } as any);
+		let d1!: () => void;
+		let d2!: () => void;
+		createRoot((d) => {
+			d1 = d;
+			tableMod.TableView({ path: path1, group: 0 });
+		});
+		flush();
+		createRoot((d) => {
+			d2 = d;
+			tableMod.TableView({ path: path2, group: 0 });
+		});
+		flush();
+		d1();
+		flush();
+		expect(liveBridgeMod.hasTableFind()).toBe(true);
+		expect(liveBridgeMod.openTableFind(false)).toBe(true);
+		expect(liveBridgeMod.jumpToTableColumn(1)).toBe(true);
+		d2();
+		flush();
+		expect(liveBridgeMod.hasTableFind()).toBe(false);
+	});
+
+	test("[C2-D7][REQ-04][REQ-08][CTR-12][ERR-06][ERR-09] TableView guards disposed models, late read-only menu/edit transitions, multiline timer cleanup, and RO commitCell ghost advance", () => {
+		const tvSrc = readSrc("src/view/editor/TableView.tsx");
+		// All menu/QuickPick async handlers check isModelGone() after await
+		for (const anchor of [
+			'await chooseFromMenu(`Actions for ${col}, row ${row + 1}`',
+			'await chooseFromMenu(`Actions for column ${col}`',
+			'await chooseFromMenu(`Actions for new row (${col})`',
+			'await chooseFromMenu("Table actions"',
+			'await chooseFromMenu("Hidden columns"',
+			'title: "Group rows by column"',
+		]) {
+			const block = extractFnBody(tvSrc, anchor, 320);
+			expect(block, `Missing isModelGone() guard after ${anchor}`).toContain("isModelGone()");
+		}
+		// Cell & ghost edit menu items guard writable before entering edit mode
+		expect(extractFnBody(tvSrc, '} else if (picked === "edit") {', 220)).toContain("guardWritable()");
+		expect(extractFnBody(tvSrc, 'if (picked === "edit-ghost") {', 220)).toContain("guardWritable()");
+		// keptEdits & apply* check isModelGone()
+		expect(extractFnBody(tvSrc, "const keptEdits =", 200)).toContain("isModelGone()");
+		expect(extractFnBody(tvSrc, "const applyTextEdit =", 160)).toContain("isModelGone()");
+		expect(extractFnBody(tvSrc, "const applyTextEdits =", 160)).toContain("isModelGone()");
+		expect(extractFnBody(tvSrc, "const applyFullText =", 160)).toContain("isModelGone()");
+		// commitCell checks !isReadOnly() before targeting ghost row on Tab/Enter
+		const commitBlock = extractFnBody(tvSrc, "if (vis >= 0 && vis + 1 < list.length) {", 1500);
+		expect(commitBlock).toContain("} else if (!isReadOnly()) {");
+		// Shift+Enter multiline timer checks isModelGone() || isReadOnly() and cleans up on unmount
+		expect(tvSrc).toContain("if (multilineTimer !== undefined) clearTimeout(multilineTimer);");
+		expect(tvSrc).toContain("if (isModelGone() || isReadOnly()) return;");
+
+		// Mounted behavioral check: disposing model while TableView is mounted does not throw on cleanup/find
+		const csvPath = join("/ws", "disposed.csv");
+		const model = makeFakeModel("id,status\nEQ-01,active\n", "csv");
+		stateMod.documents.set(stateMod.canonical(csvPath), { path: csvPath, model, mtime: 1, savedVersion: 1, binary: false } as any);
+		let dispose!: () => void;
+		createRoot((d) => {
+			dispose = d;
+			tableMod.TableView({ path: csvPath, group: 0 });
+		});
+		flush();
+		model.dispose();
+		expect(() => liveBridgeMod.openTableFind(false)).not.toThrow();
+		expect(() => dispose()).not.toThrow();
+	});
+
+	test("[C2-D8][REQ-16][CTR-11] isPrimaryDatabaseRegistryPath uses longest-prefix folder ownership so nested Secondary inside Primary is never misclassified as Primary", () => {
+		const primaryRoot = join("/ws", "main-repo");
+		const nestedSecondary = join(primaryRoot, "vendor");
+		const refRo = join("/ws", "frozen-ref");
+
+		// Case 1: Secondary nested inside Primary
+		stateMod.setState((s) => {
+			s.workspace = {
+				id: "nested-sec",
+				root: primaryRoot,
+				name: "NestedSec",
+				folders: [
+					{ path: primaryRoot, name: "Main", primary: true },
+					{ path: nestedSecondary, name: "Vendor", primary: false },
+				],
+			};
+		});
+		flush();
+		expect(tableMod.isPrimaryDatabaseRegistryPath(join(primaryRoot, "docs", "registries", "database.csv"))).toBe(true);
+		expect(tableMod.isPrimaryDatabaseRegistryPath(join(primaryRoot, "docs", "registries", "database.tab"))).toBe(true);
+		expect(tableMod.isPrimaryDatabaseRegistryPath(join(nestedSecondary, "docs", "registries", "database.csv"))).toBe(false);
+		expect(tableMod.isPrimaryDatabaseRegistryPath(join(nestedSecondary, "docs", "registries", "database.tsv"))).toBe(false);
+		expect(tableMod.isPrimaryDatabaseRegistryPath(join(primaryRoot, "docs", "registries", "files.csv"))).toBe(false);
+
+		// Case 2: Primary at index 1 (secondary RO at index 0)
+		stateMod.setState((s) => {
+			s.workspace = {
+				id: "primary-idx-1",
+				root: primaryRoot,
+				name: "PrimaryIdx1",
+				folders: [
+					{ path: refRo, name: "Frozen Ref", readOnly: true },
+					{ path: primaryRoot, name: "Main", primary: true },
+				],
+			};
+		});
+		flush();
+		expect(tableMod.isPrimaryDatabaseRegistryPath(join(primaryRoot, "docs", "registries", "database.tsv"))).toBe(true);
+		expect(tableMod.isPrimaryDatabaseRegistryPath(join(refRo, "docs", "registries", "database.csv"))).toBe(false);
+	});
+
+	test("[C2-D9][REQ-04][REQ-06] keyToActiveCell initializes cell focus on navigation keys when activeCell is null without overwriting on stray letter keys", () => {
+		const tvSrc = readSrc("src/view/editor/TableView.tsx");
+		const block = extractFnBody(tvSrc, "const keyToActiveCell = (e: KeyboardEvent): boolean => {", 1300);
+		expect(block).toContain("if (!ac) {");
+		expect(block).toContain("const isNavKey =");
+		expect(block).toContain("if (!isNavKey) return false;");
+		expect(block).toContain("focusCell(row, col);");
+		expect(block).toContain("if (!isReadOnly()) {");
+		expect(block).toContain("focusGhostCell(cols[0]!);");
+	});
+
+	test("[C2-D10][REQ-05][REQ-09][CTR-05][STATE-08] real Solid 2.0.3 createRoot mounts of TableView (writable/RO/secondary), CsvFormatDialog & CsvCodeCheckDialog emit 0 dev diagnostics; picker & filter scroll clamping hold", async () => {
+		const primaryRoot = join("/ws", "lab");
+		const nestedRo = join(primaryRoot, "locked");
+		const secondaryRoot = join("/ws", "shared");
+		stateMod.setState((s) => {
+			s.workspace = {
+				id: "solid-mount-ws",
+				root: primaryRoot,
+				name: "Lab",
+				folders: [
+					{ path: secondaryRoot, name: "Shared" },
+					{ path: primaryRoot, name: "Lab", primary: true },
+					{ path: nestedRo, name: "Locked", readOnly: true },
+				],
+			};
+		});
+		const csvA = join(primaryRoot, "docs", "registries", "database.csv");
+		const tabRo = join(nestedRo, "files.tab");
+		const tsvSec = join(secondaryRoot, "settings.tsv");
+		stateMod.documents.set(stateMod.canonical(csvA), { path: csvA, model: makeFakeModel("object,kind,status,note\nSAMPLES,table,active,Core\n", "csv"), mtime: 1, savedVersion: 1, binary: false } as any);
+		stateMod.documents.set(stateMod.canonical(tabRo), { path: tabRo, model: makeFakeModel("path\tstatus\nsrc/a.ssl\tdone\n", "csv"), mtime: 1, savedVersion: 1, binary: false } as any);
+		stateMod.documents.set(stateMod.canonical(tsvSec), { path: tsvSec, model: makeFakeModel("key\tvalue\nEQ-01\tBench Unit 01\n", "csv"), mtime: 1, savedVersion: 1, binary: false } as any);
+		flush();
+
+		const diags = await captureSolidDiagnostics(() => {
+			for (const [idx, p] of [csvA, tabRo, tsvSec].entries()) {
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					tableMod.TableView({ path: p, group: idx });
+				});
+				flush();
+				dispose();
+				flush();
+			}
+			const sampleTable = parseCsv("object,status\nSAMPLES,active\nBATCHES,done\n");
+			let dFmt!: () => void;
+			createRoot((d) => {
+				dFmt = d;
+				fmtDialogMod.CsvFormatDialog({ table: sampleTable, initialColumn: "status", onClose() {} });
+			});
+			flush();
+			dFmt();
+			let dChk!: () => void;
+			createRoot((d) => {
+				dChk = d;
+				chkDialogMod.CsvCodeCheckDialog({
+					table: sampleTable,
+					filteredRows: sampleTable.rows,
+					hasActiveFilters: false,
+					selectedRow: { index: 0, cells: sampleTable.rows[0]! },
+					initialColumn: 0,
+					defaultExclude: "docs/**",
+					onRun() {},
+					onClose() {},
+				});
+			});
+			flush();
+			dChk();
+		});
+		expect(diags).toEqual([]);
+
+		// Filter popover scroll guard: closes when column header scrolls outside .table-scroll bounds, remeasures while visible
+		const scrollRect = { left: 100, right: 700, top: 60 };
+		expect(tableMod.filterPopoverScrollAction({ left: 200, right: 320, bottom: 92 }, scrollRect)).toBe("remeasure");
+		expect(tableMod.filterPopoverScrollAction({ left: 20, right: 100, bottom: 92 }, scrollRect)).toBe("close");
+		expect(tableMod.filterPopoverScrollAction({ left: 700, right: 820, bottom: 92 }, scrollRect)).toBe("close");
+		expect(tableMod.filterPopoverScrollAction({ left: 200, right: 320, bottom: 55 }, scrollRect)).toBe("close");
+
+		// Cell picker viewport clamping + dynamic max-height + upward flip near bottom edge
+		const nearBottom = tableMod.computeCellPickerStyle(
+			{ left: 1120, top: 760, right: 1260, bottom: 788, width: 140, height: 28 },
+			20,
+			{ width: 1280, height: 800 },
+		);
+		expect(Number.parseInt(String(nearBottom.left), 10)).toBeLessThanOrEqual(1280 - 220 - 8);
+		expect(Number.parseInt(String(nearBottom.top), 10)).toBeLessThan(760); // flipped upward
+		expect(Number.parseInt(String(nearBottom["max-height"]), 10)).toBeGreaterThan(0);
+		expect(Number.parseInt(String(nearBottom["max-height"]), 10)).toBeLessThanOrEqual(250);
+
+		// Tight viewport clamps max-height below 250px so listbox scrolls inside viewport
+		const tight = tableMod.computeCellPickerStyle(
+			{ left: 40, top: 120, right: 200, bottom: 148, width: 160, height: 28 },
+			20,
+			{ width: 720, height: 280 },
+		);
+		expect(Number.parseInt(String(tight["max-height"]), 10)).toBeLessThanOrEqual(120);
+	});
+
+	test("[C2-D11][REQ-04][REQ-06][REQ-18][CTR-06] dynamic navigator.platform keyOs/modKeyLabel, ghost row Shift+Enter multiline, and untitled CSV ReviewView mount", async () => {
+		currentPlatform = "MacIntel";
+		expect(tableMod.currentKeyOs()).toBe("mac");
+		expect(tableMod.tableModKeyLabel()).toBe("Cmd");
+
+		currentPlatform = "Win32";
+		expect(tableMod.currentKeyOs()).toBe("windows");
+		expect(tableMod.tableModKeyLabel()).toBe("Ctrl");
+
+		currentPlatform = "Linux x86_64";
+		expect(tableMod.currentKeyOs()).toBe("other");
+		expect(tableMod.tableModKeyLabel()).toBe("Ctrl");
+
+		// Ghost row editor supports Shift+Enter / Alt+Enter multiline textarea upgrade
+		const tvSrc = readSrc("src/view/editor/TableView.tsx");
+		const ghostBlock = extractFnBody(tvSrc, "when={openGhostEdit()}", 5500);
+		expect(ghostBlock).toContain('class="table-cell-multiline"');
+		expect(ghostBlock).toContain('if (e.key === "Enter" && (e.shiftKey || e.altKey))');
+		expect(ghostBlock).toContain("forceMultiline: true");
+
+		// ReviewView detects untitled CSV by language === "csv" and mounts with 0 Solid diagnostics
+		const revSrc = readSrc("src/view/editor/Review.tsx");
+		expect(revSrc).toContain('const isCsvReview = /\\.(csv|tsv|tab)$/i.test(r.path ?? "") || r.language === "csv";');
+
+		const diags = await captureSolidDiagnostics(async () => {
+			await reviewMod.openComparison({
+				title: "Untitled CSV Diff",
+				path: "untitled:1",
+				before: "id,status\nEQ-01,draft\n",
+				after: "id,status\nEQ-01,active\n",
+				beforeLabel: "Before",
+				afterLabel: "After",
+				language: "csv",
+			});
+			flush();
+			let disposeRev!: () => void;
+			createRoot((d) => {
+				disposeRev = d;
+				reviewMod.ReviewView();
+			});
+			flush();
+			disposeRev();
+			reviewMod.closeReview();
+			flush();
+		});
+		expect(diags).toEqual([]);
 	});
 });

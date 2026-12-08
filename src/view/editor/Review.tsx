@@ -268,7 +268,7 @@ export function ReviewView() {
 	let untouched = 0;
 	const r = untrack(review)!;
 	const isMdReview = /\.(md|markdown)$/i.test(r.path ?? "") || r.language === "markdown";
-	const isCsvReview = /\.(csv|tsv|tab)$/i.test(r.path ?? "");
+	const isCsvReview = /\.(csv|tsv|tab)$/i.test(r.path ?? "") || r.language === "csv";
 	const reviewFormat: ReviewFormat = isMdReview ? "markdown" : isCsvReview ? "csv" : "code";
 	const layoutKey = reviewLayoutKey(reviewFormat);
 	const [busy, setBusy] = createSignal(false);

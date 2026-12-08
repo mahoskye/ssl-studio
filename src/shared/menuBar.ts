@@ -493,9 +493,54 @@ export const MUTATING_MENU_COMMANDS: ReadonlySet<string> = new Set([
 	"save",
 	"format",
 	"wrap-region",
+	"rename-heading",
 	"md-insert-template",
 	"md-toc",
 	"md-format-code-block",
+	"set-doc-status",
+	"record-doc-approval",
+	"link-doc-to-ticket",
+]);
+
+/**
+ * Primary-folder / working-document mutating commands in the menu bar that
+ * must render disabled when the Primary folder (or their target subfolder)
+ * is read-only (ADR 0056).
+ */
+export const PRIMARY_MUTATING_MENU_COMMANDS: ReadonlySet<string> = new Set([
+	"new-ticket",
+	"new-spec",
+	"new-plan",
+	"md-new-from-template",
+	"new-decision",
+	"new-question",
+	"new-table",
+	"import-tickets",
+	"import-legacy-doc",
+	"import-mermaid-plan",
+	"generate-schema-doc",
+	"generate-er-diagram",
+	"generate-test-protocol",
+	"record-doc-approval",
+	"link-doc-to-ticket",
+	"closeout-ticket",
+	"update-catalogs",
+	"onboard-workspace",
+	"rename-tag",
+	"add-selection-to-registry",
+	"export-docx",
+]);
+
+/**
+ * Working-document export commands that write to the workspace on desktop
+ * (`inApp`) while downloading via Blob in browser builds.
+ */
+export const DESKTOP_EXPORT_MENU_COMMANDS: ReadonlySet<string> = new Set([
+	"export-doc-html",
+	"export-ticket-packet",
+	"export-deployment-manifest",
+	"export-release-bundle",
+	"export-rtm",
 ]);
 
 /**
@@ -733,6 +778,8 @@ export function shouldLetEditorHandleKey(info: {
 	id?: string;
 	pressed: readonly string[];
 	inTable: boolean;
+	/** True when focus is inside the CSV/TSV TableView grid (not a text input or Markdown inline table). */
+	inTableView?: boolean;
 	inLiveMarkdown: boolean;
 	/** The keyboard is in the code editor's text (not in its find box, or another of its own boxes). */
 	inCodeEditor?: boolean;
@@ -742,6 +789,14 @@ export function shouldLetEditorHandleKey(info: {
 		info.inTable &&
 		(info.id === "go-back" || info.id === "go-forward") &&
 		info.pressed.some((k) => k === "alt+arrowleft" || k === "alt+arrowright")
+	) {
+		return true;
+	}
+	const inTableGrid = info.inTableView ?? (info.inTable && !info.inLiveMarkdown);
+	if (
+		inTableGrid &&
+		info.id === "quick-outline" &&
+		info.pressed.some((k) => k === (info.mac ? "cmd+r" : "ctrl+r"))
 	) {
 		return true;
 	}

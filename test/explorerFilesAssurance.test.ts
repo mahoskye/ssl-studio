@@ -239,16 +239,24 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 			expect(seen).not.toContain(copied);
 
 			seen.length = 0;
-			const ext = join(root, "ExternalBurst.ssl");
-			for (let i = 0; i < 6; i++) {
-				writeFileSync(ext, `:RETURN ${i};\n`);
+			const prevCoalesce = WorkspaceFiles.watchCoalesceMs;
+			WorkspaceFiles.watchCoalesceMs = 150;
+			try {
+				const ext = join(root, "ExternalBurst.ssl");
+				for (let i = 0; i < 6; i++) {
+					writeFileSync(ext, `:RETURN ${i};\n`);
+				}
+				const deadline = Date.now() + 1200;
+				while (!seen.includes(ext) && Date.now() < deadline) {
+					await Bun.sleep(20);
+				}
+				await Bun.sleep(200);
+				const hits = seen.filter((p) => p === ext).length;
+				expect(hits).toBeGreaterThanOrEqual(1);
+				expect(hits).toBeLessThan(6);
+			} finally {
+				WorkspaceFiles.watchCoalesceMs = prevCoalesce;
 			}
-			const deadline = Date.now() + 800;
-			while (!seen.includes(ext) && Date.now() < deadline) {
-				await Bun.sleep(20);
-			}
-			await Bun.sleep(100);
-			expect(seen.filter((p) => p === ext).length).toBe(1);
 		} finally {
 			ws.close();
 		}

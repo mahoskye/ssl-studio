@@ -7,6 +7,7 @@ import { createEffect, createMemo, createSignal, For, Show, untrack } from "soli
 import { baseName } from "../../shared/paths";
 import { Icon } from "../Icon";
 import { IconButton } from "../panels/Rows";
+import { isPrimaryReadOnly } from "../state";
 import { testsHashMatches } from "./assist";
 import { builtOf, journeyBreakdown, journeyDraft, journeyOptionLabel, nodeTestContext, pathsForNode, pathStory, pathSummary, planPaths, shortPhrase, type JourneyBreakdownItem, type PlanPath } from "./built";
 import { planTestsOf, type Plan, type PlanNode, type PlanTestCase, type PlanTestInput, type PlanTestPatch } from "./model";
@@ -936,21 +937,22 @@ export function NodeTests(props: {
 									</div>
 								</Show>
 
-								<Show when={ctx().branchDecision && ctx().branches.length > 0}>
+								<Show when={(() => { const bd = ctx().branchDecision; return bd && ctx().branches.length > 0 ? bd : null; })()}>
+									{(bd) => (
 									<div class="plan-test-context-block">
 										<div class="plan-test-head-row">
 											<Show
-												when={ctx().branchDecision!.isSelf}
+												when={bd().isSelf}
 												fallback={
 													<button
 														type="button"
 														class="plan-test-subhead-link"
 														title="Show this check on the chart (keeps current step selected)"
-														onMouseEnter={() => props.onPeekNode?.(ctx().branchDecision!.nodeId, { pan: false })}
+														onMouseEnter={() => props.onPeekNode?.(bd().nodeId, { pan: false })}
 														onMouseLeave={() => props.onPeekNode?.(null)}
-														onClick={() => props.onPeekNode?.(ctx().branchDecision!.nodeId, { pan: true })}
+														onClick={() => props.onPeekNode?.(bd().nodeId, { pan: true })}
 													>
-														<span class="plan-impl-subhead">Next check: {ctx().branchDecision!.text}</span>
+														<span class="plan-impl-subhead">Next check: {bd().text}</span>
 													</button>
 												}
 											>
@@ -990,6 +992,7 @@ export function NodeTests(props: {
 											</For>
 										</div>
 									</div>
+									)}
 								</Show>
 
 								<Show when={ctx().outcomes.length > 1 || (ctx().outcomes.length === 1 && ctx().branches.length === 0)}>
@@ -1131,6 +1134,7 @@ export function PlanTests(props: {
 	activePathIndex: number | null;
 	open: boolean;
 	readOnly?: boolean;
+	writeTestsDisabled?: boolean;
 	onToggle: () => void;
 	onHighlightPath: (index: number | null) => void;
 	onStepPath: (by: 1 | -1) => void;
@@ -1171,6 +1175,9 @@ export function PlanTests(props: {
 		parts.push(n ? `${n}${pathsResult().truncated ? "+" : ""} ${n === 1 ? "journey" : "journeys"}` : "No journeys");
 		return parts.join(" · ");
 	});
+
+	const writeTestsBlocked = () =>
+		Boolean(props.writeTestsDisabled || ((props.readOnly || isPrimaryReadOnly()) && (builtOf(props.plan)?.units.length ?? 0) > 0));
 
 	return (
 		<section class="plan-prop-section plan-impl-section plan-tests-drawer" aria-label="Plan tests">
@@ -1313,7 +1320,12 @@ export function PlanTests(props: {
 						<button
 							type="button"
 							class="plan-sched-btn"
-							title="Generate a STARLIMS SSL test script from this plan's flowchart journeys and business test cases"
+							disabled={writeTestsBlocked()}
+							title={
+								writeTestsBlocked()
+									? "Unlock the read-only folder to write the STARLIMS test script"
+									: "Generate a STARLIMS SSL test script from this plan's flowchart journeys and business test cases"
+							}
 							onClick={() => props.onTriggerScheduled({ kind: "tests", label: props.plan.title || "this plan" })}
 						>
 							<Icon name="beaker" />

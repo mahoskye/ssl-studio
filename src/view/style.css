@@ -165,7 +165,7 @@
 
 /* Split Warm (dark chrome framing a warm light paper editor): re-scope editor-interior surfaces
    and the tucked active tab to editor-calibrated tokens so every view keeps full WCAG AA contrast. */
-:root:is([data-theme="dark"][data-editor-theme="light"], [data-split="true"]) :is(.group:not(.chrome-surface) .tab.active, .folio-hdr, .editor-row, .breadcrumbs, .blocks, .plan, .graph, .md-view, .cm-md-host, .table-view, .file-view, .diff, .welcome) {
+:root:is([data-theme="dark"][data-editor-theme="light"], [data-split="true"]) :is(.group:not(.chrome-surface) .tab.active, .folio-hdr, .editor-row, .breadcrumbs, .blocks, .plan, .graph, .graph-find-list, .md-view, .cm-md-host, .table-view, .file-view, .diff, .welcome) {
 	--bg: var(--editor-bg);
 	--fg: var(--editor-fg);
 	--strong-fg: var(--editor-strong);
@@ -1252,7 +1252,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .plan-prop-toggle { display: flex; align-items: center; gap: var(--space-2); padding: 0; width: 100%; text-align: left; font-size: var(--text-sm); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
 .plan-prop-toggle:hover { color: var(--strong-fg); }
 .plan-step-head { display: flex; align-items: center; gap: var(--space-2); min-height: 22px; }
-.plan-step-badge { padding: 1px var(--space-3); border-radius: 999px; font-size: var(--text-xs); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.plan-step-badge { padding: 1px var(--space-3); border-radius: 999px; font-size: var(--text-xs); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; background: color-mix(in srgb, var(--accent) 12%, transparent); color: color-mix(in srgb, var(--accent) 75%, var(--strong-fg)); }
 .plan-prop-title { font-size: var(--text-sm); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
 .plan-step-links { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
 .plan-prop-fields { display: flex; flex-direction: column; gap: var(--space-3); }
@@ -2391,8 +2391,9 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .table-bar .table-reorder-label { color: var(--fg); }
 .table-bar .table-reorder-bar button.link { padding: 0; font-size: var(--text-sm); }
 .table-bar .table-reorder-apply { font-weight: 600; color: var(--strong-fg); }
-.table-bar .table-reorder-reset { color: var(--muted); }
+.table-bar .table-reorder-reset { color: var(--fg); }
 .table-bar .table-reorder-reset:hover { color: var(--strong-fg); }
+.table-view td .doc-status { background: var(--bg); }
 .table-view td .table-use { margin-left: var(--space-3); font: var(--text-sm) var(--ui-font); }
 .table-view td span.table-use { text-decoration: none; opacity: 1; color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, transparent); }
 .table-view td button.table-use { min-height: 0; padding: 0; color: var(--muted); }
@@ -2504,8 +2505,9 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .table-view td.cell-selected:not(.col-frozen) { position: relative; z-index: 1; }
 .table-view td.col-frozen.cell-selected { z-index: 3; }
 .table-view td.cell-editing { outline: none; }
-.table-ghost-placeholder { display: inline-flex; align-items: center; gap: var(--space-1); font: var(--text-sm) var(--ui-font); color: var(--muted); opacity: .72; user-select: none; }
-.table-view tfoot tr.table-ghost-row:hover .table-ghost-placeholder { opacity: 1; color: var(--fg); }
+.table-ghost-placeholder { display: inline-flex; align-items: center; gap: var(--space-1); font: var(--text-sm) var(--ui-font); font-style: italic; color: var(--muted); user-select: none; }
+.table-view tfoot tr.table-ghost-row:hover .table-ghost-placeholder { color: var(--fg); }
+.table-view tfoot tr.table-ghost-row td.cell-selected .table-ghost-placeholder { color: var(--strong-fg); }
 .table-view td input:not([type="checkbox"]) { width: 100%; min-width: 12ch; margin: -1px 0; padding: 0 var(--space-2); font: inherit; color: var(--input-fg); background: var(--input-bg); border: 1px solid var(--accent); border-radius: var(--radius-sm); }
 .table-view td textarea.table-cell-multiline { display: block; width: 100%; min-width: 24ch; margin: -1px 0; padding: var(--space-1) var(--space-2); font: inherit; line-height: 1.4; color: var(--input-fg); background: var(--input-bg); border: 1px solid var(--accent); border-radius: var(--radius-sm); resize: vertical; white-space: pre-wrap; }
 
@@ -2515,7 +2517,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .table-filter-title { flex: 1; min-width: 0; font-weight: 600; color: var(--strong-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .table-filter-sort-btns { display: inline-flex; align-items: center; gap: 2px; flex: none; }
 .table-filter-sort-btns .icon-btn { padding: 3px; min-height: 0; color: var(--muted); }
-.table-filter-sort-btns .icon-btn.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.table-filter-sort-btns .icon-btn.active { color: var(--strong-fg); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .table-filter-search-wrap { padding: var(--space-3) var(--space-3) var(--space-2); }
 .table-filter-search { width: 100%; box-sizing: border-box; font-size: var(--text-md); padding: var(--space-1) var(--space-3); }
 .table-filter-actions { display: flex; align-items: center; gap: var(--space-3); padding: 0 var(--space-4) var(--space-2); font-size: var(--text-sm); border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
@@ -2524,7 +2526,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .table-filter-list { flex: 1; min-height: 0; max-height: 220px; overflow: auto; padding: var(--space-2) var(--space-2); display: flex; flex-direction: column; gap: 1px; }
 .table-filter-item { display: flex; align-items: center; gap: var(--space-2); padding: 3px var(--space-2); border-radius: var(--radius-sm); min-width: 0; }
 .table-filter-item:hover { background: var(--hover); }
-.table-filter-item.zero { opacity: .58; }
+.table-filter-item.zero .table-filter-val { color: var(--muted); font-style: italic; }
 .table-filter-check { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--space-2); cursor: pointer; overflow: hidden; }
 .table-filter-check input[type="checkbox"] { flex: none; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .table-filter-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--code-font); font-size: var(--text-sm); }
@@ -2646,7 +2648,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 
 .doc-active-pin { display: inline-flex; align-items: center; color: var(--accent); margin-right: 4px; vertical-align: -1px; font-size: 11px; }
 .doc-row.active-ticket:not(.selected) { background: color-mix(in srgb, var(--accent) 8%, transparent); }
-.doc-archived-badge { flex: none; padding: 0 5px; border-radius: 999px; font-size: var(--text-xs); background: color-mix(in srgb, var(--muted) 14%, transparent); color: var(--fg); border: 1px solid color-mix(in srgb, var(--border) 85%, transparent); }
+.tree-row .meta.doc-archived-badge,
+.doc-archived-badge { flex: none; padding: 0 5px; border-radius: 999px; font-size: var(--text-xs); background: color-mix(in srgb, var(--muted) 14%, var(--side-bg)); color: var(--fg); border: 1px solid color-mix(in srgb, var(--border) 85%, transparent); }
 .doc-row.archived-row .label { color: var(--muted); }
 .docs-work-sort { display: flex; align-items: center; gap: 4px; padding: 2px var(--space-4) var(--space-1) var(--space-5); font-size: var(--text-xs); color: var(--muted); }
 .docs-sort-label { margin-right: 2px; text-transform: uppercase; letter-spacing: .04em; font-size: 10px; }
@@ -2810,14 +2813,16 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .docs-bulk-bar button:hover:not(:disabled) {
 	background: var(--hover);
 }
+.tree-row .meta.doc-release-pill,
 .doc-release-pill {
 	flex: none;
 	font-size: var(--text-xs);
+	line-height: 1.35;
 	padding: 0 5px;
-	border-radius: var(--radius-sm);
+	border-radius: 999px;
 	border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
 	color: var(--accent);
-	background: color-mix(in srgb, var(--accent) 8%, transparent);
+	background: color-mix(in srgb, var(--accent) 8%, var(--side-bg));
 	white-space: nowrap;
 }
 
@@ -2904,22 +2909,6 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	margin: var(--space-2) 0;
 }
 
-.block-ticket-pill {
-	display: inline-flex;
-	align-items: center;
-	padding: 0 5px;
-	margin: 0 1px;
-	border-radius: var(--radius-sm);
-	border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
-	background: color-mix(in srgb, var(--accent) 10%, transparent);
-	color: var(--accent);
-	font-size: 0.9em;
-	font-weight: 600;
-	cursor: pointer;
-}
-.block-ticket-pill:hover {
-	background: color-mix(in srgb, var(--accent) 20%, transparent);
-}
 .block-plan-badge,
 .block-doc-badge {
 	display: inline-flex;
@@ -3312,19 +3301,19 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 }
 
 .md-insp-btn.active {
-	color: var(--accent);
+	color: var(--strong-fg);
 	background: color-mix(in srgb, var(--accent) 13%, transparent);
 	border-color: color-mix(in srgb, var(--accent) 48%, transparent);
 }
 
 .md-insp-btn-accent {
-	color: var(--accent);
+	color: var(--strong-fg);
 	border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
 	background: color-mix(in srgb, var(--accent) 8%, var(--panel-bg));
 }
 
 .md-insp-btn-accent:hover {
-	color: var(--accent);
+	color: var(--strong-fg);
 	background: color-mix(in srgb, var(--accent) 16%, var(--panel-bg));
 	border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
 }
@@ -3589,13 +3578,13 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 }
 
 .md-insp-prop-row .cm-md-prop-tag {
-	color: var(--accent);
+	color: var(--strong-fg);
 	background: color-mix(in srgb, var(--accent) 13%, transparent);
 }
 
 .md-insp-prop-row .cm-md-prop-tag:hover,
 .md-insp-prop-row .cm-md-prop-tag:focus-visible {
-	background: color-mix(in srgb, var(--accent) 22%, transparent);
+	background: color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 .md-insp-subkicker {
@@ -3696,7 +3685,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 }
 
 .md-inspector .md-work-btn.active {
-	color: var(--accent);
+	color: var(--strong-fg);
 	background: color-mix(in srgb, var(--accent) 13%, transparent);
 	border-color: color-mix(in srgb, var(--accent) 45%, transparent);
 }
@@ -4152,7 +4141,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	padding: 0 5px;
 	border-radius: 999px;
 	background: color-mix(in srgb, var(--fg) 8%, transparent);
-	color: var(--muted);
+	color: var(--fg);
 	font-size: 10px;
 	font-weight: 500;
 	font-variant-numeric: tabular-nums;

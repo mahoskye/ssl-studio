@@ -2,7 +2,7 @@
 // palette, status bar, navigation history, Agent panel, and working-doc actions
 // talk to the Markdown Live view with the exact same ergonomics as Monaco.
 import { createSignal } from "solid-js";
-import { state } from "../state";
+import { onWorkspaceFullReset, state } from "../state";
 
 const [liveSelectionVersion, setLiveSelectionVersion] = createSignal(0);
 /** Reactive counter bumped when a mounted CM6 Live Preview selection changes. */
@@ -41,6 +41,9 @@ const tableColumnJumpers: Record<number, ((colIndex: number) => void) | undefine
 
 export type MarkdownSyncAnchor = { line: number; column: number; topLine?: number; at: number };
 const syncAnchors = new Map<string, MarkdownSyncAnchor>();
+onWorkspaceFullReset(() => {
+	syncAnchors.clear();
+});
 
 /** Saves cursor/scroll position before toggling between Markdown Live/Read and Source modes. */
 export function saveMarkdownSyncAnchor(group: number, path: string, anchor: { line: number; column: number; topLine?: number }) {
@@ -74,6 +77,13 @@ export function registerTableFind(group: number, opener: ((replace?: boolean) =>
 	else delete tableFinders[group];
 }
 
+/** Identity-checked unregistration: clears `group` only when `opener` is still the registered instance. */
+export function unregisterTableFind(group: number, opener: (replace?: boolean) => void): boolean {
+	if (tableFinders[group] !== opener) return false;
+	delete tableFinders[group];
+	return true;
+}
+
 /** Opens the TableView Find/Replace bar on the active group when a CSV/TSV table is visible. */
 export function openTableFind(replace = false): boolean {
 	const fn = tableFinders[state.activeGroup];
@@ -89,6 +99,13 @@ export function hasTableFind(): boolean {
 export function registerTableColumnJump(group: number, jumper: ((colIndex: number) => void) | undefined) {
 	if (jumper) tableColumnJumpers[group] = jumper;
 	else delete tableColumnJumpers[group];
+}
+
+/** Identity-checked unregistration: clears `group` only when `jumper` is still the registered instance. */
+export function unregisterTableColumnJump(group: number, jumper: (colIndex: number) => void): boolean {
+	if (tableColumnJumpers[group] !== jumper) return false;
+	delete tableColumnJumpers[group];
+	return true;
 }
 
 export function jumpToTableColumn(colIndex: number): boolean {

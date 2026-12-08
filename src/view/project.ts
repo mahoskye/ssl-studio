@@ -9,7 +9,31 @@ import { joinPath } from "../shared/paths";
 import { backend } from "./backend";
 import { ask, choose } from "./dialogs";
 import { showPanel } from "./panels/registry";
-import { fileRemoved, heldFromBefore, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, openFile, setState, state } from "./state";
+import { canonical, fileRemoved, heldFromBefore, historyChanged, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, openFile, setState, state, workspaceKey } from "./state";
+
+/**
+ * Creates a brand-new file with `text`, removes any 0-byte orphan if writing fails,
+ * and notifies the Local History panel for closed-file writes.
+ */
+export async function createFileWithText(dest: string, text: string): Promise<boolean> {
+	const startRoot = state.workspace?.root ?? null;
+	const startWsKey = state.workspace ? workspaceKey(state.workspace) : null;
+	const sameWs = () =>
+		startRoot === null
+			? true
+			: Boolean(state.workspace && state.workspace.root === startRoot && workspaceKey(state.workspace) === startWsKey);
+	await backend.create(dest, "file");
+	if (!sameWs()) return false;
+	try {
+		await backend.write(dest, text);
+	} catch (e) {
+		const sizes = await backend.sizes([dest]).catch(() => null);
+		if (sizes?.[dest] === 0) await backend.trash(dest).catch(() => {});
+		throw e;
+	}
+	historyChanged.fire(canonical(dest));
+	return true;
+}
 
 const [docs, setDocs] = createSignal<DocFile[]>([]);
 const [docsLoading, setDocsLoading] = createSignal(false);
@@ -32,19 +56,21 @@ export function useProject() {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let seq = 0;
 	let prevRoot: string | undefined;
+	let prevWsKey: string | null | undefined;
 	onCleanup(() => {
 		clearTimeout(timer);
 		seq++;
 	});
 	const source = createMemo(
-		() => [state.workspace?.root, state.treeVersion] as const,
-		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] },
+		() => [state.workspace?.root, workspaceKey(state.workspace), state.treeVersion, state.settings.templatesFolder ?? ""] as const,
+		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] },
 	);
-	createEffect(source, ([root]) => {
+	createEffect(source, ([root, wsKey]) => {
 		clearTimeout(timer);
 		const mySeq = ++seq;
-		const rootChanged = root !== prevRoot;
+		const rootChanged = root !== prevRoot || wsKey !== prevWsKey;
 		prevRoot = root;
+		prevWsKey = wsKey;
 		if (!root) {
 			setDocs([]);
 			setDocsLoading(false);
@@ -162,6 +188,8 @@ export async function newDocIn(folder?: string): Promise<boolean> {
 	if (!state.workspace || !state.project) return notify("Open a folder first."), false;
 	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to create a document.", "error"), false;
 	const startRoot = state.workspace.root;
+	const startWsKey = workspaceKey(state.workspace);
+	const sameWs = () => Boolean(state.workspace && state.workspace.root === startRoot && workspaceKey(state.workspace) === startWsKey);
 	const into = folderParts(folder ?? state.project.docs);
 	if (isPathReadOnly(joinPath(startRoot, ...into))) {
 		return notify("This document folder is read-only. Unlock it to create a document.", "error"), false;
@@ -169,20 +197,21 @@ export async function newDocIn(folder?: string): Promise<boolean> {
 	// A slash in the name is a folder, not part of the name: said, since it is not what a title's slash means.
 	const typed = (await ask(`Name of the new document in ${folderSaid(into.join("/"))} (a folder may come first: guides/Intro)`))?.trim();
 	if (!typed) return false;
-	if (!state.workspace || state.workspace.root !== startRoot) return false;
+	if (!sameWs()) return false;
 	const named = typedDocument(typed);
 	if ("problem" in named) return notify(named.problem, "error"), false;
 	const path = joinPath(startRoot, ...into, ...named.folders, named.file);
+	if (isPrimaryReadOnly() || isPathReadOnly(path)) {
+		return notify("This document folder is read-only. Unlock it to create a document.", "error"), false;
+	}
 	if (await heldFromBefore(path)) return false;
-	if (!state.workspace || state.workspace.root !== startRoot) return false;
+	if (!sameWs() || isPrimaryReadOnly() || isPathReadOnly(path)) return false;
 	try {
-		await backend.create(path, "file");
-		if (!state.workspace || state.workspace.root !== startRoot) return false;
-		await backend.write(path, `# ${named.title}\n`);
+		await createFileWithText(path, `# ${named.title}\n`);
 	} catch (e: any) {
 		return notify(String(e?.message ?? e), "error"), false;
 	}
-	if (!snapshot(state).workspace || snapshot(state).workspace?.root !== startRoot) return false;
+	if (!sameWs()) return false;
 	setState((s) => {
 		s.treeVersion += 1;
 	});

@@ -5,14 +5,15 @@
 // Plan (.plan.json) stages & steps + drag-to-chart SSL procedures, and
 // outlines for TOML / INI / JSON / SQL / YAML (shared/outline.ts).
 import { Icon, type IconName } from "../Icon";
-import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { backend } from "../backend";
 import { activeLiveEditor, jumpToTableColumn, liveSelectionVersion, onSplitScrollSync } from "../editor/liveBridge";
+import { headingWikiLinkForDoc } from "../editor/markdownHtml";
 import { mdOutline } from "../editor/mdOutline";
 import { monaco } from "../editor/monaco";
 import { lspReadyEpoch, session } from "../lsp/session";
-import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMode, notify, openFile, relativeInWorkspace, setState, state } from "../state";
+import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceKey } from "../state";
 import { cycleRegionColor, isRegion, regionColor, symbolPath } from "../editor/regions";
 import { isPlanPath, PROCEDURE_DRAG } from "../plan/model";
 import { docs, docsLoading, isMarkdown, isTable } from "../project";
@@ -49,6 +50,7 @@ import {
 	markdownLinksSummary,
 	markdownPanelTabRequest,
 	registerMarkdownPanelOpener,
+	resetMarkdownBridgeState,
 	setActiveMarkdownTab,
 } from "./markdownBridge";
 import { MarkdownInspector } from "./MarkdownInspector";
@@ -344,6 +346,12 @@ const savedSort = recall("outline.sort");
 const [outlineSort, setOutlineSortSignal] = createSignal<OutlineSort>(savedSort === "name" || savedSort === "kind" ? savedSort : "position");
 const [outlineFollow, setOutlineFollowSignal] = createSignal<boolean>(recall("outline.follow") !== "off");
 const [outlineClosed, setOutlineClosed] = createSignal<Set<string>>(new Set());
+onWorkspaceFullReset(() => {
+	lastAutoDefaultMdPath = "";
+	lastHandledMdTabReqSeq = 0;
+	setOutlineClosed(new Set<string>());
+	resetMarkdownBridgeState();
+});
 
 export const setOutlineSort = (next: OutlineSort) => {
 	setOutlineSortSignal(next);
@@ -738,6 +746,8 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 	const openSectionMenu = async (sec: MarkdownSection, at: Point) => {
 		const path = activePath();
 		if (!path) return;
+		const origPath = canonical(path);
+		const startWs = workspaceKey();
 		const isRo = isPathReadOnly(path);
 		const inPositionOrder = outlineSort() === "position";
 		const info = findSectionInfo(mdSections(), (s) => s.line === sec.line);
@@ -745,11 +755,11 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 		const canMoveDown = Boolean(inPositionOrder && info && info.index < info.siblings.length - 1);
 		const canPromote = sec.level > 1;
 		const canDemote = maxSectionLevel(sec) < 6;
-		const stem = baseName(path).replace(/\.(md|markdown)$/i, "");
+		const wikiLink = headingWikiLinkForDoc(path, sec.text, docs(), state.workspace?.root, canonical);
 		const entries: RowMenuEntry[] = [
 			{ label: "Jump to section", value: "jump" },
 			"separator",
-			{ label: `Copy link ([[${stem}#${sec.text}]])`, value: "copy-link" },
+			{ label: `Copy link (${wikiLink})`, value: "copy-link" },
 			{ label: "Rename heading across workspace…", value: "rename-heading", disabled: isRo },
 			"separator",
 			{ label: "Promote heading (#)", value: "promote", keys: "Alt+Shift+Left", disabled: isRo || !canPromote },
@@ -759,12 +769,15 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 			{ label: "Move section down", value: "move-down", keys: "Alt+Down", disabled: isRo || !canMoveDown },
 		];
 		const picked = await chooseFromMenu(`Actions for ${sec.text}`, entries, at);
-		if (!picked) return;
+		if (!picked || workspaceKey() !== startWs) return;
+		const curPath = activePath();
+		if (!curPath || canonical(curPath) !== origPath) return;
 		if (picked === "jump") {
 			jumpToSection(sec);
 		} else if (picked === "copy-link") {
-			await copyClipboardText(`[[${stem}#${sec.text}]]`, `Copied [[${stem}#${sec.text}]].`);
+			await copyClipboardText(wikiLink, `Copied ${wikiLink}.`);
 		} else if (picked === "rename-heading") {
+			if (isPathReadOnly(path)) return notify("Cannot rename a heading inside a read-only workspace folder.", "error");
 			await (await import("../projectDocs")).renameHeadingAcrossWorkspace(path, sec.line);
 		} else if (picked === "promote") {
 			shiftSectionLevel(sec, "promote");
@@ -1327,7 +1340,7 @@ export function Objects() {
 	createEffect(
 		mdAutoDefault,
 		(info) => {
-			if (!info || hasSavedMarkdownTab()) return;
+			if (!info || untrack(hasSavedMarkdownTab)) return;
 			if (info.key === lastAutoDefaultMdPath) return;
 			const d = documents.get(info.key);
 			const hasFm = Boolean(d && !d.binary && frontMatter(d.model.getValue()).lines > 0);

@@ -10,8 +10,8 @@ import { agent, currentModel, resume } from "../agent/store";
 import { choose } from "../dialogs";
 import { showPanel } from "../panels/registry";
 import { promoteToKnowledge } from "../projectDocs";
-import { canonical, documents, isPathReadOnly, isPrimaryReadOnly, openFile, state } from "../state";
-import { baseName } from "../../shared/paths";
+import { canonical, documents, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, openFile, state, workspaceKey } from "../state";
+import { baseName, joinPath } from "../../shared/paths";
 import { buildDriftAgentDraft, buildPlanAgentDraft, buildTestsAgentDraft, decisionsOf, describeSuggestion, planHashMatches, planTargetsOf, testsHashMatches, type Decision } from "./assist";
 import { planTestsOf, type Plan, type PlanNode, type PlanTestInput, type PlanTestPatch } from "./model";
 import { modelCostNote, unbuiltNodes, unitsToReview } from "./build";
@@ -77,18 +77,53 @@ export function resolveDriftOpenAction(
 	return null;
 }
 
-/** Local draft input for decided answers so unrelated plan edits never overwrite in-progress typing, while unchanged commits snap back after flush. */
-function DraftAnswerInput(props: { value: string; ariaLabel: string; disabled?: boolean; onCommit: (value: string) => void }) {
+/** Local draft input for decided answers so unrelated plan edits never overwrite in-progress typing, while unchanged commits snap back after flush, Escape reverts cleanly, and save/close flushes pending typing. */
+export function DraftAnswerInput(props: { value: string; ariaLabel: string; disabled?: boolean; onCommit: (value: string) => void }) {
 	const [draft, setDraft] = createDraft(() => props.value);
+	let dirty = false;
+	let latestText = "";
+	createEffect(
+		() => props.value,
+		() => {
+			dirty = false;
+		},
+		{ defer: true },
+	);
+	onCleanup(
+		holdsPendingEdit(
+			() => {
+				if (!dirty || props.disabled) return;
+				dirty = false;
+				props.onCommit(latestText);
+			},
+			() => dirty,
+		),
+	);
 	return (
 		<input
 			value={draft()}
 			aria-label={props.ariaLabel}
 			disabled={Boolean(props.disabled)}
 			readonly={Boolean(props.disabled)}
-			onInput={(e) => setDraft(e.currentTarget.value)}
+			onInput={(e) => {
+				dirty = true;
+				latestText = e.currentTarget.value;
+				setDraft(latestText);
+			}}
+			onKeyDown={(e) => {
+				if (e.key === "Escape") {
+					e.preventDefault();
+					e.stopPropagation();
+					dirty = false;
+					const cur = untrack(() => props.value);
+					setDraft(cur);
+					e.currentTarget.value = cur;
+					e.currentTarget.blur();
+				}
+			}}
 			onChange={(e) => {
 				if (props.disabled) return;
+				dirty = false;
 				const el = e.currentTarget;
 				props.onCommit(el.value);
 				onSettled(() => {
@@ -103,8 +138,15 @@ function DraftAnswerInput(props: { value: string; ariaLabel: string; disabled?: 
 }
 
 /** Explicit input + Submit button for a stuck build unit's question so users never have to guess to press Enter. */
-function StuckUnitAnswerInput(props: { ariaLabel: string; disabled?: boolean; onSubmit: (value: string) => void }) {
+export function StuckUnitAnswerInput(props: { resetKey?: string; ariaLabel: string; disabled?: boolean; onSubmit: (value: string) => void }) {
 	const [val, setVal] = createSignal("");
+	createEffect(
+		() => props.resetKey,
+		() => {
+			setVal("");
+		},
+		{ defer: true },
+	);
 	const submit = () => {
 		if (props.disabled) return;
 		const trimmed = val().trim();
@@ -125,6 +167,12 @@ function StuckUnitAnswerInput(props: { ariaLabel: string; disabled?: boolean; on
 					if (e.key === "Enter") {
 						e.preventDefault();
 						submit();
+					} else if (e.key === "Escape") {
+						e.preventDefault();
+						e.stopPropagation();
+						setVal("");
+						e.currentTarget.value = "";
+						e.currentTarget.blur();
 					}
 				}}
 			/>
@@ -159,7 +207,18 @@ export function PlanAssistant(props: {
 	inPalette?: boolean;
 }) {
 	const a = () => assistOf(props.path);
+	let unmounted = false;
+	onCleanup(() => {
+		unmounted = true;
+	});
 	const isReadOnly = () => isPathReadOnly(props.path) || isPrimaryReadOnly();
+	const isKnowledgeDirReadOnly = (kind: "questions" | "decisions") => {
+		const root = state.workspace?.root;
+		if (!root || isPrimaryReadOnly()) return true;
+		const docsParts = (state.project?.docs ?? "docs").split(/[\\/]/).filter((part) => part && part !== ".");
+		const dir = joinPath(root, ...docsParts, "knowledge", kind);
+		return isPathReadOnly(dir);
+	};
 	const [localPath, setLocalPath] = createSignal<number | null>(null);
 	const [buildOpen, setBuildOpen] = createSignal(true);
 	const [inputOpen, setInputOpen] = createSignal(false);
@@ -222,7 +281,7 @@ export function PlanAssistant(props: {
 	);
 
 	const [spec] = createAsyncQuery(
-		() => [props.path, props.text, a().specVersion] as const,
+		() => [props.path, props.text, a().specVersion, workspaceKey()] as const,
 		([path]) => specState(path),
 	);
 
@@ -231,11 +290,14 @@ export function PlanAssistant(props: {
 	const discard = async () => {
 		const r = run();
 		if (!r) return;
+		const startWs = workspaceKey();
+		const startPath = props.path;
 		// The units that passed and have not been given to their script: a script can be accepted and still have one waiting.
 		const done = unitsToReview(r, props.plan).length;
 		const spent = `${r.tokens.toLocaleString()} tokens${r.cost ? `, cost ${r.cost.toFixed(2)}` : ""}`;
 		const what = done ? `${done} built ${done === 1 ? "unit" : "units"} not yet accepted (${spent})` : `its progress (${spent})`;
-		if ((await choose(`Discard this build? It throws away ${what}, and that cannot be brought back. Code already accepted stays.`, [DISCARD], { danger: DISCARD })) === DISCARD) discardRun(props.path);
+		const ans = await choose(`Discard this build? It throws away ${what}, and that cannot be brought back. Code already accepted stays.`, [DISCARD], { danger: DISCARD });
+		if (!unmounted && ans === DISCARD && workspaceKey() === startWs && props.path === startPath && !isReadOnly()) discardRun(startPath);
 	};
 
 	const specHint = createUniqueId();
@@ -387,31 +449,34 @@ export function PlanAssistant(props: {
 			return;
 		}
 		const startRoot = snapshot(state).workspace?.root ?? "";
+		const startWs = workspaceKey();
 		const draft = buildPlanAgentDraft(props.plan, { planLabel: baseName(props.path), driftItems: drift().items });
 		const opts = await planAgentHandoffOptions(props.path, props.plan);
-		if (!opts || (snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		if (unmounted || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
-		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
 		openAgentWithDraft(draft, opts);
 	};
 
 	const fixDriftWithAgent = async () => {
 		const startRoot = snapshot(state).workspace?.root ?? "";
+		const startWs = workspaceKey();
 		const draft = buildDriftAgentDraft(props.plan, drift().items, { planLabel: baseName(props.path) });
 		const opts = await planAgentHandoffOptions(props.path, props.plan);
-		if (!opts || (snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		if (unmounted || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
-		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
 		openAgentWithDraft(draft, opts);
 	};
 
 	const draftTestsWithAgent = async () => {
 		const startRoot = snapshot(state).workspace?.root ?? "";
+		const startWs = workspaceKey();
 		const draft = buildTestsAgentDraft(props.plan, { planLabel: baseName(props.path) });
 		const opts = await planAgentHandoffOptions(props.path, props.plan);
-		if (!opts || (snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		if (unmounted || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
-		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
 		openAgentWithDraft(draft, opts);
 	};
 
@@ -626,8 +691,8 @@ export function PlanAssistant(props: {
 											<button
 												type="button"
 												class="link pa-promote-btn"
-												disabled={isPrimaryReadOnly()}
-												title={isPrimaryReadOnly() ? "Unlock the Primary folder to save knowledge docs" : "Save this open question to docs/knowledge/questions/"}
+												disabled={isKnowledgeDirReadOnly("questions")}
+												title={isKnowledgeDirReadOnly("questions") ? "Unlock this read-only folder to save knowledge docs" : "Save this open question to docs/knowledge/questions/"}
 												onClick={() =>
 													void promoteToKnowledge("questions", {
 														title: q().question,
@@ -693,8 +758,8 @@ export function PlanAssistant(props: {
 												<button
 													type="button"
 													class="link pa-promote-btn"
-													disabled={isPrimaryReadOnly()}
-													title={isPrimaryReadOnly() ? "Unlock the Primary folder to save knowledge docs" : "Promote this settled answer to a numbered Decision ADR in docs/knowledge/decisions/"}
+													disabled={isKnowledgeDirReadOnly("decisions")}
+													title={isKnowledgeDirReadOnly("decisions") ? "Unlock this read-only folder to save knowledge docs" : "Promote this settled answer to a numbered Decision ADR in docs/knowledge/decisions/"}
 													onClick={() =>
 														void promoteToKnowledge("decisions", {
 															title: q().question.replace(/\?+$/, ""),
@@ -847,6 +912,7 @@ export function PlanAssistant(props: {
 													</Show>
 													<Show when={unit().status === "stuck" && unit().question && !unit().answer}>
 														<StuckUnitAnswerInput
+															resetKey={props.path}
 															ariaLabel={unit().question!}
 															disabled={isReadOnly()}
 															onSubmit={(val) => answerUnit(props.path, unit().name, val)}
