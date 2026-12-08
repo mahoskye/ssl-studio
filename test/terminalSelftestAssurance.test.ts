@@ -407,15 +407,49 @@ describe("Integrated Terminal — Pure Shared Contracts (src/shared/terminal.ts)
 					ok: "#284a",
 				},
 			},
+			// C2-D6: hostile imported themes with bright selection on dark bg or dark selection on light bg
+			{
+				label: "dark-hostile-bright-sel",
+				tokens: {
+					panelBg: "#1b1d23ff",
+					fg: "#e6e2daff",
+					strongFg: "#ffffff",
+					muted: "#9a958d",
+					accent: "#60a5fa",
+					selected: "#d8e8ffdd",
+					error: "#f87171",
+					warning: "#facc15",
+					info: "#60a5fa",
+					ok: "#4ade80",
+				},
+			},
+			{
+				label: "light-hostile-dark-sel",
+				tokens: {
+					panelBg: "#f8f6f2",
+					fg: "#1f1d1a",
+					strongFg: "#0f0d0a",
+					muted: "#57524b",
+					accent: "#1d4ed8",
+					selected: "#1a2030dd",
+					error: "#b91c1c",
+					warning: "#a16207",
+					info: "#1d4ed8",
+					ok: "#15803d",
+				},
+			},
 		]) {
 			const pal = buildXtermTheme(imported.tokens);
 			expect(pal.background).toMatch(/^#[0-9a-f]{6}$/);
 			expect(pal.selectionBackground).toMatch(/^#[0-9a-f]{6}$/);
+			expect(pal.selectionInactiveBackground).toMatch(/^#[0-9a-f]{6}$/);
 			for (const k of readableKeys) {
 				expect(pal[k], `${imported.label}.${k}`).toMatch(/^#[0-9a-f]{6}$/);
 				expect(contrast(pal[k], pal.background), `${imported.label}.${k}`).toBeGreaterThanOrEqual(TEXT);
 			}
 			expect(contrast(pal.cursor, pal.background), `${imported.label}.cursor`).toBeGreaterThanOrEqual(BOUNDARY);
+			expect(contrast(pal.foreground, pal.selectionBackground), `${imported.label}.selection`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(pal.foreground, pal.selectionInactiveBackground), `${imported.label}.selectionInactive`).toBeGreaterThanOrEqual(TEXT);
 		}
 	});
 });
@@ -637,6 +671,51 @@ describe("Integrated Terminal — Backend TerminalManager (src/bun/terminal.ts)"
 		}
 	}, 20_000);
 
+	test("[REQ-02][CTR-03][ERR-04][ERR-06] C2-D1: POSIX PTY bridge never deadlocks or leaves <defunct> zombies on >16KB paste while foreground command is busy", async () => {
+		if (process.platform === "win32") return;
+		const dir = makeTempDir("ssl-term-paste-deadlock-");
+		let out = "";
+		let exitCode: number | null | undefined;
+		const manager = new TerminalManager({
+			onData: (_id, d) => {
+				out += d;
+			},
+			onExit: (_id, code) => {
+				exitCode = code;
+			},
+		});
+		try {
+			const info = manager.create({ cols: 80, rows: 24 }, dir);
+			if (!info.pty) return; // Host without python3
+			manager.write(info.id, "sleep 0.2; echo AFTER_SLEEP_OK; exit 0\r");
+			await Bun.sleep(80);
+			// Exceed Linux N_TTY canonical buffer (~4KB) while foreground `sleep` is not reading stdin
+			manager.write(info.id, `# ${"B".repeat(20 * 1024)}\r`);
+
+			const exited = await waitFor(() => exitCode !== undefined, 8_000, 50);
+			expect(exited).toBe(true);
+			expect(exitCode).toBe(0);
+			expect(out).toContain("AFTER_SLEEP_OK");
+			expect(manager.list()).toEqual([]);
+
+			// Confirm the bridge process itself exited (no wedged bridge / <defunct> child)
+			if (info.pid) {
+				const bridgeGone = await waitFor(() => {
+					try {
+						process.kill(info.pid!, 0);
+						return false;
+					} catch (err: any) {
+						return err?.code === "ESRCH";
+					}
+				}, 3_000, 50);
+				expect(bridgeGone).toBe(true);
+			}
+		} finally {
+			manager.disposeAll();
+			safeRmDir(dir);
+		}
+	}, 15_000);
+
 	test("[CTR-03][STATE-02] seeded deterministic state machine over TerminalManager create/write/resize/kill/disposeAll invariants", () => {
 		const dir = makeTempDir("ssl-term-fsm-");
 		const manager = new TerminalManager({ onData: () => {}, onExit: () => {} }, { forcePipe: true });
@@ -787,6 +866,51 @@ describe("Integrated Terminal & Selftest — Backend RPC & Browser Web Host", ()
 			await be.api.openFolder(otherWs);
 			expect(await be.api.terminalList()).toEqual([]);
 
+			// Cycle 2 multi-root checks: Primary at index 1+ defaults cwd to true Primary, and [A, B] -> [A, C] full reset disposes terminals
+			const folderA = join(sandbox, "ws-a");
+			const folderB = join(sandbox, "ws-b");
+			const folderC = join(sandbox, "ws-c");
+			const nestedRo = join(folderB, "locked-sub");
+			mkdirSync(folderA, { recursive: true });
+			mkdirSync(nestedRo, { recursive: true });
+			mkdirSync(folderC, { recursive: true });
+			const wsFileAB = join(sandbox, "ab.ssl-workspace");
+			const wsFileAC = join(sandbox, "ac.ssl-workspace");
+			writeFileSync(
+				wsFileAB,
+				JSON.stringify({
+					folders: [
+						{ path: folderA, name: "FolderA" },
+						{ path: folderB, name: "FolderB", primary: true },
+						{ path: nestedRo, name: "LockedSub", readOnly: true },
+					],
+				}),
+			);
+			writeFileSync(
+				wsFileAC,
+				JSON.stringify({
+					folders: [
+						{ path: folderA, name: "FolderA", primary: true },
+						{ path: folderC, name: "FolderC" },
+					],
+				}),
+			);
+			await be.api.openWorkspace(wsFileAB);
+			const primaryIdx1Term = await be.api.terminalCreate({ title: "PrimaryAtIndex1" });
+			expect(primaryIdx1Term.cwd).toBe(folderB);
+			const nestedRoTerm = await be.api.terminalCreate({ title: "NestedRoShell", cwd: nestedRo });
+			expect(nestedRoTerm.cwd).toBe(nestedRo);
+			expect((await be.api.terminalList()).length).toBe(2);
+
+			// Same folder A present, different workspace [A, B] -> [A, C]: full reset MUST dispose all terminals & emit reason: "reset"
+			const eventsBeforeSwitch = events.length;
+			await be.api.openWorkspace(wsFileAC);
+			expect(await be.api.terminalList()).toEqual([]);
+			const resetEvents = events
+				.slice(eventsBeforeSwitch)
+				.filter((e) => e.event === "workspaceChanged" && (e.payload as any)?.reason === "reset");
+			expect(resetEvents.length).toBeGreaterThanOrEqual(1);
+
 			// Output channel logs terminal start line
 			expect(events.some((e) => e.event === "output" && String((e.payload as any)?.text).includes("Terminal started: SurvivesPrimarySwitch"))).toBe(true);
 
@@ -918,6 +1042,19 @@ describe("Integrated Terminal & Selftest — Backend RPC & Browser Web Host", ()
 			const termB = await tabB.call("terminalCreate", [{ title: "TabB" }]);
 			expect(termA.id).not.toBe(termB.id);
 
+			// C2-D2: terminalList is strictly scoped per WebSocket tab (no cross-tab leakage)
+			const listA = await tabA.call("terminalList");
+			const listB = await tabB.call("terminalList");
+			expect(listA.map((t: any) => t.id)).toEqual([termA.id]);
+			expect(listB.map((t: any) => t.id)).toEqual([termB.id]);
+
+			// C2-D2: Tab B MUST NOT be able to write to, resize, or kill Tab A's terminal!
+			await expect(
+				tabB.call("terminalWrite", [termA.id, process.platform === "win32" ? "echo INJECTED_BY_TAB_B\r\n" : "echo INJECTED_BY_TAB_B\r"]),
+			).rejects.toThrow(/not owned/i);
+			await expect(tabB.call("terminalResize", [termA.id, 120, 40])).rejects.toThrow(/not owned/i);
+			await expect(tabB.call("terminalKill", [termA.id])).rejects.toThrow(/not owned/i);
+
 			const markerA = "TAB_A_ISOLATED_MARKER_99";
 			await tabA.call("terminalWrite", [termA.id, process.platform === "win32" ? `echo ${markerA}\r\n` : `echo ${markerA}\r`]);
 
@@ -926,8 +1063,10 @@ describe("Integrated Terminal & Selftest — Backend RPC & Browser Web Host", ()
 				10_000,
 			);
 			expect(sawA).toBe(true);
-			// Tab B MUST NOT receive Tab A's terminal output!
+			// Tab A stayed alive and never received Tab B's injected command; Tab B never saw Tab A's output!
+			expect(tabA.events.some((e) => e.event === "terminalData" && String(e.payload.data).includes("INJECTED_BY_TAB_B"))).toBe(false);
 			expect(tabB.events.some((e) => e.event === "terminalData" && e.payload.id === termA.id)).toBe(false);
+			expect((await tabA.call("terminalList")).map((t: any) => t.id)).toEqual([termA.id]);
 
 			// Closing Tab A kills ONLY termA while keeping termB alive
 			await tabA.close();

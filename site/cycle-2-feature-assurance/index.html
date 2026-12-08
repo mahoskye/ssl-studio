@@ -1,0 +1,559 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cycle 2 Adversarial Re-Audit (18 / 18 Subsystems) · SSL Studio</title>
+<meta name="description" content="Why auditing every SSL Studio subsystem a second time in fresh-context QA-first mode caught 259 more defects across Solid 2.0.3 mounts, multi-root workspace resets, nested Read-Only folders, Split Warm contrast, PTY deadlocks, and 3-OS CI (6–8 December 2026).">
+<style>
+:root {
+	--bg: #fbf8f3;
+	--surface: #ffffff;
+	--fg: #23201c;
+	--muted: #6b645a;
+	--rule: #e6dfd3;
+	--accent: #a4471d;
+	--accent-fg: #ffffff;
+	--accent-soft: #f6e6db;
+	--code-bg: #f1ece4;
+	--good: #2f6f3e;
+	--good-soft: #e3f0e4;
+	--warn: #8a5a00;
+	--warn-soft: #f8edd3;
+	--danger: #9e2a2b;
+	--danger-soft: #fae4e4;
+	--shadow: 0 1px 2px rgba(40, 30, 20, .06), 0 4px 16px rgba(40, 30, 20, .05);
+	color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+	:root:not([data-theme="light"]) {
+		--bg: #1b1916;
+		--surface: #24211d;
+		--fg: #ece6dc;
+		--muted: #a49b8e;
+		--rule: #38332c;
+		--accent: #e88a5a;
+		--accent-fg: #1b1916;
+		--accent-soft: #3a2a20;
+		--code-bg: #2c2823;
+		--good: #8fcf9c;
+		--good-soft: #1f3324;
+		--warn: #e2b55c;
+		--warn-soft: #3a2f18;
+		--danger: #f28b8b;
+		--danger-soft: #3d2020;
+		--shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 4px 16px rgba(0, 0, 0, .25);
+		color-scheme: dark;
+	}
+}
+:root[data-theme="dark"] {
+	--bg: #1b1916;
+	--surface: #24211d;
+	--fg: #ece6dc;
+	--muted: #a49b8e;
+	--rule: #38332c;
+	--accent: #e88a5a;
+	--accent-fg: #1b1916;
+	--accent-soft: #3a2a20;
+	--code-bg: #2c2823;
+	--good: #8fcf9c;
+	--good-soft: #1f3324;
+	--warn: #e2b55c;
+	--warn-soft: #3a2f18;
+	--danger: #f28b8b;
+	--danger-soft: #3d2020;
+	--shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 4px 16px rgba(0, 0, 0, .25);
+	color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--fg);
+	font: 17px/1.65 Charter, "Bitstream Charter", "Sitka Text", Cambria, Georgia, serif;
+}
+.ui { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif; }
+code, kbd, pre { font-family: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace; font-size: .86em; }
+code { background: var(--code-bg); padding: .1em .35em; border-radius: 4px; overflow-wrap: anywhere; }
+kbd {
+	display: inline-block;
+	padding: .05em .4em;
+	border: 1px solid var(--rule);
+	border-bottom-width: 2px;
+	border-radius: 5px;
+	background: var(--surface);
+	font-size: .8em;
+	line-height: 1.4;
+	white-space: nowrap;
+}
+a { color: var(--accent); text-underline-offset: 2px; }
+a:hover { text-decoration-thickness: 2px; }
+
+.wrap { max-width: 720px; margin: 0 auto; padding: 0 16px; }
+header.masthead { padding: 56px 0 28px; border-bottom: 1px solid var(--rule); }
+.kicker { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); font-weight: 600; margin: 0 0 14px; }
+.kicker a { color: inherit; text-decoration: none; }
+.kicker a:hover { text-decoration: underline; }
+h1 { font-size: clamp(30px, 5.4vw, 44px); line-height: 1.12; letter-spacing: -.01em; margin: 0 0 16px; font-weight: 700; }
+.dek { font-size: 20px; line-height: 1.5; color: var(--muted); margin: 0 0 22px; }
+.byline { font-size: 14px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.byline span { min-width: 0; }
+
+.stats {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 12px;
+	margin: 28px 0 8px;
+}
+.stat { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 14px 14px 12px; box-shadow: var(--shadow); }
+.stat b { display: block; font-size: 26px; line-height: 1.1; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+.stat span { display: block; font-size: 13px; color: var(--muted); margin-top: 6px; line-height: 1.35; }
+@media (max-width: 640px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+nav.toc { margin: 32px 0 8px; padding: 18px 20px; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; }
+nav.toc h2 { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
+nav.toc ol { margin: 0; padding-left: 22px; font-size: 15px; line-height: 1.7; columns: 2; column-gap: 28px; }
+nav.toc li { break-inside: avoid; }
+@media (max-width: 640px) { nav.toc ol { columns: 1; } }
+
+article h2 {
+	font-size: 27px;
+	line-height: 1.25;
+	margin: 56px 0 14px;
+	letter-spacing: -.005em;
+	scroll-margin-top: 16px;
+}
+article h2 .num { color: var(--accent); font-weight: 600; margin-right: 8px; font-size: .8em; }
+article h3 { font-size: 19px; margin: 32px 0 8px; line-height: 1.35; }
+article p, article li { margin: 0 0 1em; }
+article ul, article ol { padding-left: 24px; margin: 0 0 1.2em; }
+article li { margin-bottom: .55em; }
+article li::marker { color: var(--muted); }
+
+.adr { font-size: 12px; font-weight: 600; letter-spacing: .03em; color: var(--accent); background: var(--accent-soft); padding: 2px 7px; border-radius: 999px; white-space: nowrap; vertical-align: 2px; margin-left: 4px; }
+.pill-good { font-size: 12px; font-weight: 600; color: var(--good); background: var(--good-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.pill-warn { font-size: 12px; font-weight: 600; color: var(--warn); background: var(--warn-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.pill-danger { font-size: 12px; font-weight: 700; color: var(--danger); background: var(--danger-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+
+.callout { border-left: 3px solid var(--accent); background: var(--surface); padding: 14px 18px; margin: 1.6em 0; border-radius: 0 8px 8px 0; box-shadow: var(--shadow); }
+.callout p:last-child { margin-bottom: 0; }
+.callout .label { display: block; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); font-weight: 700; margin-bottom: 4px; }
+.callout.lesson { border-left-color: var(--warn); }
+.callout.lesson .label { color: var(--warn); }
+
+.compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 1.4em 0; }
+.compare > div { border-radius: 8px; padding: 12px 14px; font-size: 15px; line-height: 1.5; min-width: 0; }
+.compare .before { background: var(--warn-soft); }
+.compare .before.p0 { background: var(--danger-soft); }
+.compare .after { background: var(--good-soft); }
+.compare h4 { margin: 0 0 4px; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; }
+.compare .before h4 { color: var(--warn); }
+.compare .before.p0 h4 { color: var(--danger); }
+.compare .after h4 { color: var(--good); }
+.compare p { margin: 0; }
+@media (max-width: 560px) { .compare { grid-template-columns: 1fr; } }
+
+/* Interactive editorial widgets styled natively in site/ tokens */
+.interactive-box { margin: 1.6em 0; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 18px 20px; box-shadow: var(--shadow); }
+.tab-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.tab-btn {
+	font: 600 13px/1.2 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+	padding: 7px 12px;
+	border-radius: 999px;
+	border: 1px solid var(--rule);
+	background: var(--bg);
+	color: var(--fg);
+	cursor: pointer;
+	transition: border-color .15s, background-color .15s, color .15s;
+}
+.tab-btn:hover { border-color: var(--accent); }
+.tab-btn[aria-selected="true"], .tab-btn[aria-pressed="true"] {
+	background: var(--accent);
+	border-color: var(--accent);
+	color: var(--accent-fg);
+}
+.tab-btn:focus-visible, .theme-toggle:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.sub-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 12px; }
+.sub-header h3 { margin: 0; font-size: 20px; }
+
+.sub-cards { display: grid; gap: 10px; margin-top: 12px; }
+.sub-card { background: var(--bg); border: 1px solid var(--rule); border-radius: 8px; padding: 12px 14px; font-size: 14px; line-height: 1.48; overflow-wrap: anywhere; }
+.sub-card-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 6px 10px; margin-bottom: 4px; }
+.sub-card-top strong { font-size: 15px; color: var(--fg); }
+.sub-card-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.sub-card p { margin: 4px 0 0; color: var(--muted); font-size: 13.8px; }
+
+.bug-list { display: grid; gap: 12px; }
+.bug-card { border: 1px solid var(--rule); border-radius: 8px; background: var(--bg); overflow: hidden; }
+.bug-card-body { padding: 13px 15px; }
+.bug-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.bug-card h4 { margin: 0 0 6px; font-size: 16.5px; line-height: 1.3; }
+.bug-card p { margin: 0; font-size: 15px; line-height: 1.5; color: var(--muted); }
+.bug-ratchet { padding: 9px 15px; background: var(--good-soft); border-top: 1px solid var(--rule); font-size: 13.5px; line-height: 1.45; }
+.bug-ratchet strong { color: var(--good); }
+
+figure.bar { margin: 1.6em 0; padding: 16px 18px; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; box-shadow: var(--shadow); }
+figure.bar figcaption { font-size: 14px; color: var(--muted); margin-bottom: 12px; }
+.barrow { display: grid; grid-template-columns: 156px 1fr; align-items: center; gap: 10px; margin: 9px 0; font-size: 13.5px; }
+.barrow .track { position: relative; height: 26px; background: var(--code-bg); border-radius: 5px; overflow: hidden; }
+.barrow .fill { height: 100%; border-radius: 5px; display: flex; align-items: center; padding-left: 10px; color: #fff; font-weight: 600; font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.barrow .fill.a { background: #a4471d; }
+.barrow .fill.b { background: #2f6f3e; }
+.barrow .fill.c { background: #5a6f8f; }
+.barrow .fill.d { background: #7a4962; }
+@media (max-width: 480px) { .barrow { grid-template-columns: 112px 1fr; font-size: 12.5px; } }
+
+.progress-meter { margin: 1.4em 0; padding: 14px 18px; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; box-shadow: var(--shadow); }
+.progress-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 14px; margin-bottom: 8px; flex-wrap: wrap; }
+.progress-head strong { font-variant-numeric: tabular-nums; color: var(--good); }
+.progress-track { height: 12px; background: var(--code-bg); border-radius: 999px; overflow: hidden; display: flex; }
+.progress-w1 { background: #5a6f8f; }
+.progress-w2 { background: #2f6f3e; }
+.progress-w3 { background: #a4471d; }
+.progress-w4 { background: #7a4962; }
+.progress-foot { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 8px; font-size: 12.5px; color: var(--muted); }
+
+.wave-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 1.2em 0; }
+.wave-item { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 12px 14px; font-size: 14.5px; line-height: 1.45; }
+.wave-item strong { display: block; margin-bottom: 3px; }
+.wave-item span { color: var(--muted); font-size: 13.5px; }
+@media (max-width: 560px) { .wave-grid { grid-template-columns: 1fr; } }
+
+footer { margin: 64px 0 0; padding: 28px 0 56px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 14px; }
+footer p { margin: 0 0 .6em; }
+.theme-toggle {
+	position: absolute; top: 12px; right: 12px;
+	border: 1px solid var(--rule); background: var(--surface); color: var(--fg);
+	border-radius: 999px; padding: 6px 12px; font-size: 13px; cursor: pointer; box-shadow: var(--shadow);
+}
+.theme-toggle:hover { border-color: var(--accent); }
+@media (max-width: 480px) { body { font-size: 16.5px; } .dek { font-size: 18px; } header.masthead { padding-top: 52px; } .interactive-box { padding: 14px; } }
+@media print { .theme-toggle, .tab-row { display: none; } }
+</style>
+</head>
+<body>
+<button class="theme-toggle ui" type="button" aria-label="Switch between light and dark">Theme</button>
+
+<div class="wrap">
+<header class="masthead">
+	<p class="kicker ui"><a href="../">SSL Studio</a> · Feature assurance · 6–8 December 2026</p>
+	<h1>Why we audited all 18 subsystems a second time—and found 259 more defects</h1>
+	<p class="dek">Cycle 1 put every SSL Studio subsystem under an Active living spec. Cycle 2 started back at #1 in adversarial QA-first mode to hunt what single-subsystem passes miss: cross-wave regressions, live Solid 2.0.3 mount crashes, nested Read-Only bypasses, same-Primary workspace resets, PTY deadlocks, and 3-OS alphabetical CI leaks.</p>
+	<div class="byline ui">
+		<span>18 / 18 subsystems re-verified PASS (1,157 / 1,157 IDs)</span>
+		<span>4 waves · PRs #15, #16, #17, #18</span>
+		<span>Single pinned Bun 1.4.4 · Linux, macOS &amp; Windows CI</span>
+	</div>
+	<div class="stats ui" role="list">
+		<div class="stat" role="listitem"><b>259</b><span>Cycle 2 defects ratcheted across all 18 subsystems (W1 65 · W2 58 · W3 93 · W4 43)</span></div>
+		<div class="stat" role="listitem"><b>60,024</b><span>lines across 36 <code>*Assurance.test.ts</code> suites (+19,723 above Cycle 1)</span></div>
+		<div class="stat" role="listitem"><b>5,421</b><span>passing Bun 1.4.4 tests across 236 files (1,156,519 assertions · 0 fail)</span></div>
+		<div class="stat" role="listitem"><b>6</b><span>new product-intent calls settled cleanly (117 cumulative across Cycles 1–2)</span></div>
+	</div>
+</header>
+
+<nav class="toc ui" aria-label="Contents">
+	<h2>Contents</h2>
+	<ol>
+		<li><a href="#why-cycle-2">Why a second full pass paid off so heavily</a></li>
+		<li><a href="#standouts">Four catches worth the whole pass</a></li>
+		<li><a href="#explorer">Interactive 4-wave / 18-subsystem explorer</a></li>
+		<li><a href="#bugs">16 standout Cycle 2 catches by failure class</a></li>
+		<li><a href="#intent">Six sharp product-intent calls</a></li>
+		<li><a href="#patterns">Five systemic failure classes we eliminated</a></li>
+		<li><a href="#ci">3-OS alphabetical CI &amp; single-runtime discipline</a></li>
+		<li><a href="#checks">Final verification evidence</a></li>
+	</ol>
+</nav>
+
+<article>
+
+<h2 id="why-cycle-2"><span class="num ui">1</span>Why a second full pass paid off so heavily</h2>
+<p>When Cycle 1 ended on 5 December, every one of SSL Studio's 18 subsystems had an <code>Active</code> spec in <code>docs/features/</code>, <code>1,157 / 1,157</code> spec IDs passing, and <code>40,301</code> lines of deterministic test backing. It would have been easy to declare victory and move on.</p>
+<p>Instead, we started back at subsystem #1 and ran every single subsystem through <strong>Adversarial QA-First</strong> mode: no spec drafting up front—each feature opened immediately with a fresh, read-only <code>qa-evaluator</code> hunting for cross-wave interactions created by Waves 2–4, mounting real Solid 2.0.3 components under dev-runtime diagnostics, exercising multi-root workspaces with Primary at index 1+ and nested Read-Only folders, and driving the built app live in headless Chromium across wide (<code>1440&times;900</code>), narrow (<code>720&times;800</code>), Light, Dark, and Split Warm.</p>
+<p>The payoff was dramatic: Cycle 2 uncovered and permanently ratcheted <strong>259 real defects</strong>, expanded the 36 assurance suites by <strong>+19,723 lines</strong> (to <code>60,024</code> lines total), and caught cross-platform bugs on all three GitHub Actions runners (Linux, macOS, and Windows).</p>
+
+<div class="progress-meter ui">
+	<div class="progress-head">
+		<span>Cycle 2 defects ratcheted across all four waves (18 / 18 PASS)</span>
+		<strong>259 defects &middot; 1,157 / 1,157 IDs PASS</strong>
+	</div>
+	<div class="progress-track" role="img" aria-label="259 Cycle 2 defects: 65 in Wave 1, 58 in Wave 2, 93 in Wave 3, and 43 in Wave 4">
+		<div class="progress-w1" style="width: 25.10%"></div>
+		<div class="progress-w2" style="width: 22.39%"></div>
+		<div class="progress-w3" style="width: 35.91%"></div>
+		<div class="progress-w4" style="width: 16.60%"></div>
+	</div>
+	<div class="progress-foot">
+		<span><strong>Wave 1 (PR #15):</strong> 65 defects (4 subsystems)</span>
+		<span><strong>Wave 2 (PR #16):</strong> 58 defects (5 subsystems)</span>
+		<span><strong>Wave 3 (PR #17):</strong> 93 defects (5 subsystems)</span>
+		<span><strong>Wave 4 (PR #18):</strong> 43 defects (4 subsystems)</span>
+	</div>
+</div>
+
+<figure class="bar ui">
+	<figcaption>Assurance test-backing growth from Cycle 1 to Cycle 2 (lines across all 36 <code>*Assurance.test.ts</code> suites)</figcaption>
+	<div class="barrow"><span>Cycle 1 end</span><div class="track"><div class="fill c" style="width: 67.14%">40,301 lines</div></div></div>
+	<div class="barrow"><span>Cycle 2 end</span><div class="track"><div class="fill a" style="width: 100%">60,024 lines (+48.9%)</div></div></div>
+</figure>
+
+<h2 id="standouts"><span class="num ui">2</span>Four catches worth the whole pass</h2>
+<p>Cycle 1 eliminated obvious single-feature defects. Cycle 2 found the deep, nasty bugs that only happen when two features collide—or when a real user clicks fast across multi-root folders, browser tabs, or live PTY shells:</p>
+
+<div class="compare ui">
+	<div class="before p0"><h4>P0 · <code>historyFor()</code> fallback could wipe a Read-Only Primary</h4><p>In <code>src/bun/backend.ts</code>, <code>historyFor(ws, path)</code> fell back to <code>?? ws.primary</code> when a path was no longer owned by any folder. A concurrent <code>removeWorkspaceFolder</code> + <code>historyClear</code> silently redirected the clear straight into a Read-Only Primary's SQLite history DB and double-counted <code>historyStats</code>.</p></div>
+	<div class="after"><h4>Ratcheted fix · Fail-closed ownership &amp; deduped stats</h4><p>Removed the <code>?? ws.primary</code> fallback completely (<code>C2-P2-D1</code>), threw on unowned paths, deduplicated per-folder history DB aggregation, and locked the concurrent removal race in <code>localHistoryAssurance.test.ts</code>.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before p0"><h4>P1 · POSIX PTY bridge deadlocked on &gt;4 KB pastes &amp; leaked zombies</h4><p>In <code>src/bun/terminal.ts</code>, <code>PY_PTY_BRIDGE</code> synchronously called <code>write_all(master, raw)</code> inside its <code>select</code> loop. Pasting &gt;4–8 KB while a foreground command was busy permanently froze <code>Ctrl+C</code> and resize, and left exited shells stranded as <code>&lt;defunct&gt;</code> zombies.</p></div>
+	<div class="after"><h4>Ratcheted fix · Non-blocking write buffer &amp; zombie reap</h4><p>Buffered input in <code>master_out</code> drained via <code>select</code>'s write list (<code>C2-D1</code>) while continuing to read output and reap exited children—verified live with a 20 KB paste during <code>sleep 0.2</code>.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before p0"><h4>P1 · Browser-host tabs could inject commands into another tab's shell</h4><p>In <code>src/bun/web.ts</code>, <code>terminalData</code> and <code>terminalExit</code> were scoped per WebSocket tab, but <code>terminalList</code> leaked every tab's terminals and <code>terminalWrite</code> / <code>terminalResize</code> / <code>terminalKill</code> never checked <code>terminalOwner.get(tid) === ws</code>.</p></div>
+	<div class="after"><h4>Ratcheted fix · Strict per-tab ownership auth</h4><p>Enforced <code>terminalOwner.get(tid) === ws</code> on list, write, resize, and kill (<code>C2-D2</code>), added a bounded <code>exitedTerminals</code> guard against early-exit re-insertion, and ratcheted a live 2-tab <code>startWebHost</code> test.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before"><h4>P1 · 209 live Solid 2.0.3 dev warnings &amp; <code>&lt;Show&gt;</code> mount crashes</h4><p>Running real Solid 2.0.3 <code>createRoot</code> mounts under <code>test/setupSolid.ts</code> surfaced 209 live <code>[STRICT_READ_UNTRACKED]</code> warnings in Settings alone, 36 in Local History, 29 in Planning <code>drift.ts</code>, plus eager <code>&lt;Show&gt;</code> non-null deref crashes in <code>TableView</code>, <code>CsvCodeCheckDialog</code>, <code>PlanView</code>, <code>PlanTests</code>, and <code>Output</code>.</p></div>
+	<div class="after"><h4>Ratcheted fix · Real <code>createRoot</code> dev mounts across all 18 suites</h4><p>Converted eager <code>&lt;Show&gt;</code> blocks to render-prop narrowing, wrapped imperative reads with <code>untrack()</code>, and added 0-diagnostic Solid 2.0.3 mount assertions across every view assurance suite.</p></div>
+</div>
+
+<h2 id="explorer"><span class="num ui">3</span>Interactive 4-wave / 18-subsystem explorer</h2>
+<p>Switch between the four Cycle 2 waves below to inspect all 18 re-audited subsystems, their exact pass convergence, defect counts, and what each pass uncovered.</p>
+
+<div class="interactive-box ui">
+	<div id="waveTabs" class="tab-row" role="tablist" aria-label="Cycle 2 waves">
+		<button type="button" class="tab-btn" role="tab" aria-selected="true" data-wave="w1">Wave 1 · Foundations (65)</button>
+		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-wave="w2">Wave 2 · Core Engines (58)</button>
+		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-wave="w3">Wave 3 · Projections (93)</button>
+		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-wave="w4">Wave 4 · Auxiliary &amp; Shell (43)</button>
+	</div>
+	<div id="waveView"></div>
+</div>
+
+<h2 id="bugs"><span class="num ui">4</span>16 standout Cycle 2 catches by failure class</h2>
+<p>Cycle 2 defects clustered into four recurring architectural patterns. Filter 16 representative catches from across all four waves below:</p>
+
+<div class="interactive-box ui">
+	<div id="bugFilters" class="tab-row" role="group" aria-label="Filter Cycle 2 catches by failure class">
+		<button type="button" class="tab-btn" aria-pressed="true" data-filter="all">All classes (16)</button>
+		<button type="button" class="tab-btn" aria-pressed="false" data-filter="safety">Data-loss &amp; security (4)</button>
+		<button type="button" class="tab-btn" aria-pressed="false" data-filter="reactivity">Solid 2.0.3 &amp; races (4)</button>
+		<button type="button" class="tab-btn" aria-pressed="false" data-filter="multiroot">Multi-root &amp; RO (4)</button>
+		<button type="button" class="tab-btn" aria-pressed="false" data-filter="ux">Visual, keys &amp; 3-OS CI (4)</button>
+	</div>
+	<div id="bugList" class="bug-list"></div>
+</div>
+
+<h2 id="intent"><span class="num ui">5</span>Six sharp product-intent calls</h2>
+<p>Because Cycle 1 had already resolved 111 product-intent ambiguities, Cycle 2 ran mostly autonomously and paused for human product calls only <strong>6 times</strong> across all 18 subsystems—every time on a crisp UX boundary:</p>
+
+<div class="compare ui">
+	<div class="before"><h4>Shell Chrome · Read-Only menus &amp; virtual focus fallback</h4><p>MenuBar left 13 mutating <code>Edit</code>/<code>Selection</code> items active on Read-Only files, and closing a QuickPick or modal over a virtual center surface (like Settings or Start) dropped focus to <code>document.body</code>.</p></div>
+	<div class="after"><h4>Confirmed intent (<code>I-01</code> &amp; <code>I-02</code> · Wave 1)</h4><p>Disable all 13 mutating <code>Edit</code>/<code>Selection</code> MenuBar commands on Read-Only folders with clear explanations, and fall back modal/QuickPick focus into the active virtual center surface instead of <code>document.body</code>.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before"><h4>Planning Mode · <code>plan.direction</code> storage &amp; RO Agent drafts</h4><p>Spec <code>KNOB-02</code> claimed flowchart direction lived on <code>.plan.json</code> while <code>PlanView</code> stored it in <code>localStorage</code>; Read-Only plans also blurred mutating automation vs non-sending Agent composer drafts.</p></div>
+	<div class="after"><h4>Confirmed intent (<code>D14</code> &amp; <code>D5</code> · Wave 3)</h4><p>Keep <code>plan.direction</code> in <code>localStorage</code> (matching <code>KNOB-01</code>, keeping ADR 0005 diffs small, and letting users toggle Horizontal/Vertical on Read-Only plans); disable all write/build/export/promote actions on RO while keeping non-sending Agent drafts enabled.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before"><h4>Integrated Terminal · Workspace switch &amp; MenuBar <code>Edit</code></h4><p>Switching workspaces while the Terminal panel was open left an ambiguity over auto-spawning a shell in the new workspace, and <code>.xterm-helper-textarea</code> was misclassified as a plain <code>&lt;textarea&gt;</code>.</p></div>
+	<div class="after"><h4>Confirmed intent (<code>I-1</code> &amp; <code>I-2</code> · Wave 4)</h4><p>Keep the safe <code>No open terminals</code> empty state on workspace switch (avoiding unsolicited shell rc execution); route MenuBar <code>Edit &rarr; Copy/Paste/Find</code> and <code>Selection &rarr; Select all</code> to the focused terminal while disabling editor-only mutators (<span class="adr ui">ADR 0032</span>).</p></div>
+</div>
+
+<h2 id="patterns"><span class="num ui">6</span>Five systemic failure classes we eliminated</h2>
+<p>Looking across all 259 Cycle 2 ratchets, five structural classes accounted for nearly every high-severity find—and each one is now prevented by shared infrastructure rather than per-panel luck:</p>
+<ul>
+	<li><strong>Same-Primary workspace resets (<code>[A, B] &rarr; [A, C]</code> and <code>A &rarr; A</code>):</strong> Checking <code>state.workspace?.root !== startRoot</code> silently passed whenever two multi-root workspaces shared the same Primary root or the same folder was re-opened. Cycle 2 introduced <code>workspaceChanged</code> <code>reason: "reset" | "mutation"</code>, <code>onWorkspaceFullReset()</code>, <code>workspaceKey()</code>, and monotonic <code>workspaceResetEpoch()</code>—wiring them cleanly across Explorer, Search, Git, History, Markdown, Docs, TableView, Blocks, Call Graph, Planning, Agent, Health, Problems, Output, Reference, and Terminal.</li>
+	<li><strong>Nested Read-Only subfolders inside a writable Primary:</strong> Checking only <code>isPrimaryReadOnly()</code> missed a read-only folder mounted inside a writable Primary (such as <code>docs/attachments/</code>, <code>design/</code>, or <code>.ssl-studio/</code>). Longest-prefix ownership (<code>folderForPath</code> / <code>isPathReadOnly</code>) now gates every backend write, pre-flight check, context menu, MenuBar item, and post-confirmation re-check across all 18 subsystems.</li>
+	<li><strong>Real Solid 2.0.3 dev-runtime diagnostics &amp; eager <code>&lt;Show&gt;</code> traps:</strong> Static source assertions and pure-helper tests never caught <code>[STRICT_READ_UNTRACKED]</code>, <code>[PRIMITIVE_IN_EFFECT_CALLBACK]</code>, or eager <code>&lt;Show&gt;</code> non-null derefs (<code>baseRev()!</code>, <code>nodeDrag()!</code>, <code>pickerAnchor()!</code>). Every view assurance suite now mounts real components inside <code>createRoot</code> under <code>test/setupSolid.ts</code> asserting zero Solid dev warnings.</li>
+	<li><strong>Split Warm dual polarity &amp; 27-theme WCAG AA contrast (<span class="adr ui">ADR 0007</span> <span class="adr ui">ADR 0027</span>):</strong> Split Warm combines dark IDE chrome with a warm light editor canvas. Cycle 2 swept all 27 themes + Split Warm across Monaco suggest highlights (<code>1.79:1 &rarr; 6.35:1</code>), Classic Light History scrubbing tints (<code>378/378 &ge; 4.5:1</code>), Markdown callouts &amp; property tags (<code>19</code> rules fixed), opaque Docs badges, TableView highlight states (<code>0/27</code> failures), portaled <code>.graph-find-list</code>, Planning badges, and imported VS Code terminal themes.</li>
+	<li><strong>Closed-file Local History broadcasts &amp; 0-byte orphan cleanup:</strong> Direct disk writers (exports, imports, scaffolds, Tidy notes, Health repairs, picture saves) previously skipped <code>backend.historyKeep()</code>, omitted <code>historyChanged.fire()</code>, or left 0-byte orphan files when <code>backend.write()</code> failed after <code>backend.create()</code>. Every writer now snapshots before overwriting, broadcasts <code>historyChanged</code>, and cleans 0-byte orphans safely on failure.</li>
+</ul>
+
+<h2 id="ci"><span class="num ui">7</span>3-OS alphabetical CI &amp; single-runtime discipline</h2>
+<p>Cycle 2 standardized SSL Studio on a single pinned <strong>Bun 1.4.4</strong> runtime (matching Electrobun and GitHub Actions) and treated cross-OS CI failures as real defects rather than retries. Every wave opened its own PR and waited for 3/3 green runs on <code>ubuntu-latest</code>, <code>macos-latest</code>, and <code>windows-latest</code>:</p>
+<div class="wave-grid ui">
+	<div class="wave-item"><strong>PR #15 · Wave 1 (3/3 OS green)</strong><span>Caught Windows <code>recentParams</code> path canonicalization in <code>debugViewAssurance</code> and macOS module-level frozen <code>navigator.platform</code> in <code>Terminal.tsx</code> &rarr; switched to dynamic <code>isMacPlatform()</code> across Terminal, editor keys, TableView, and commands.</span></div>
+	<div class="wave-item"><strong>PR #16 · Wave 2 (3/3 OS green)</strong><span>Caught a macOS cross-file leak where <code>localHistoryViewAssurance</code> returned <code>{ effective: {} }</code> for mocked <code>settings</code> RPC, wiping <code>state.settings.layout</code> for the next suite &rarr; enforced full <code>structuredClone(DEFAULT_SETTINGS)</code> restoration everywhere.</span></div>
+	<div class="wave-item"><strong>PR #17 · Wave 3 (3/3 OS green)</strong><span>Caught two real production bugs on Windows CI: leading-backslash Windows paths treated as relative in <code>exportTableRowsToFile</code> (bypassing nested RO), and <code>Search.tsx</code> <code>currentTextFor</code>/<code>places</code> reading removed workspace folders when <code>workspaceKey()</code> stayed constant—plus hardened macOS FSEvents burst coalescing.</span></div>
+	<div class="wave-item"><strong>PR #18 · Wave 4 (final wave)</strong><span>Caught <code>DialogQueue.unified</code> isolation against 23 other suites' <code>mock.module("dialogs.tsx")</code> stubs, a JSDoc glyph violation in <code>Terminal.tsx</code> (<code>test/icons.test.ts</code>), and a legacy source-invariant expectation in <code>pass3MediumsDocs.test.ts</code> before even opening the PR.</span></div>
+</div>
+
+<div class="callout lesson">
+	<span class="label ui">Operational lesson · Alphabetical sweeps &amp; watchdog timers</span>
+	<p>macOS APFS and Windows NTFS run test files alphabetically, exposing cross-file global/state leaks that Linux ext4 hides. Running <code>LC_ALL=C ls test/*Assurance.test.ts | xargs bun test</code> locally before every PR—paired with <code>--timeout</code> flags and automated subagent watchdog health checks—turned multi-hour silent test hangs and flaky OS surprises into fast, repeatable local checks.</p>
+</div>
+
+<h2 id="checks"><span class="num ui">8</span>Final verification evidence</h2>
+<ul>
+	<li><strong>18 / 18 living spec traceability &amp; ADR 0008 audit:</strong> <code>audit_spec_traceability.py --repo-root . --strict-tables --fail-on-unverified --check-test-tags docs/features/</code> exits <code>0</code> across all <strong>18 Active specs</strong> (<code>1,157 / 1,157 IDs PASS</code>, <code>0</code> fail, <code>0</code> unverified, <code>0</code> waived, <code>0</code> <code>[inferred]</code> markers).</li>
+	<li><strong>CI spec, table &amp; site gates:</strong> <code>bun test test/docTables.test.ts test/featureSpecs.test.ts</code> passes 100% with the writing-site floor ratcheted to <code>&ge;6</code> verified zero-dependency posts.</li>
+	<li><strong>Type check and production bundle:</strong> <code>tsc --noEmit -p .</code> exits <code>0</code>; <code>vite build</code> transforms <code>3,013</code> modules cleanly.</li>
+	<li><strong>Full pinned Bun 1.4.4 suite &amp; alphabetical sweep:</strong> <code>bun test</code> passes <strong>5,421 tests</strong> (<code>1</code> Bun 1.3-only skip, <code>0</code> fail, <code>1,156,519</code> assertions across <code>236</code> files); <code>LC_ALL=C ls test/*Assurance.test.ts | xargs bun test</code> passes <strong>1,085 / 1,085</strong> across all 36 files (<code>60,024</code> lines).</li>
+	<li><strong>Live 5-point headless Chromium verification:</strong> All 18 subsystems—plus this writing-site post—passed live headless Chromium checks across wide (<code>1440&times;900</code>) and narrow (<code>720&times;800</code>, plus <code>720&times;260</code> short-viewport portal tests) in Light, Dark, and Split Warm with zero console/page errors and zero horizontal overflow.</li>
+	<li><strong>Public repository &amp; zero paid-model hygiene:</strong> Verified zero work STARLIMS code, staff names, deployment hosts, credentials, <code>service.json</code> reads, paid model calls (local <code>test/fake-opencode.ts</code> only), or legacy demo identifiers anywhere in the repository or <code>site/</code>.</li>
+</ul>
+
+</article>
+
+<footer class="ui">
+	<p>Written from the Cycle 2 living specs (<code>docs/features/</code>), test suites, PRs #15–#18, and independent <code>qa-evaluator</code> runs across 6–8 December 2026.</p>
+	<p><a href="../">All writing</a> &middot; <a href="https://github.com/mahoskye/ssl-studio">The repository</a> &middot; <a href="../wave-4-feature-assurance/">Previous: Wave 4 feature assurance</a></p>
+</footer>
+</div>
+
+<script>
+(() => {
+	// Shared site/ theme toggle
+	const root = document.documentElement;
+	const toggle = document.querySelector(".theme-toggle");
+	let saved = null;
+	try { saved = localStorage.getItem("blog-theme"); } catch {}
+	if (saved === "light" || saved === "dark") root.dataset.theme = saved;
+	const current = () => root.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+	const updateToggle = () => { toggle.textContent = current() === "dark" ? "Light" : "Dark"; };
+	updateToggle();
+	toggle.addEventListener("click", () => {
+		const next = current() === "dark" ? "light" : "dark";
+		root.dataset.theme = next;
+		try { localStorage.setItem("blog-theme", next); } catch {}
+		updateToggle();
+	});
+	matchMedia("(prefers-color-scheme: dark)").addEventListener("change", updateToggle);
+
+	// Interactive 4-Wave / 18-Subsystem Explorer
+	const waves = {
+		w1: {
+			title: "Wave 1 · Foundations (PR #15 · 0040f91)",
+			summary: "4 subsystems · 263 / 263 IDs PASS · 65 defects ratcheted · 2 intent calls · 3/3 OS CI green",
+			items: [
+				{ name: "#1 Multi-Root Workspaces", ids: "59/59", passes: "Pass 3", defects: "13 + 3 Solid", spec: "docs/features/multi-root-workspaces.md", note: "Added workspaceChanged reason (reset vs mutation) & self-echo suppression, cold RO add hydration, nested-root search dedup, serialized WorkspaceCollection mutations, nested-RO subfolder guards across Docs/Health/Terminal/templater, and real Solid createRoot mounts." },
+				{ name: "#2 Debugger & Data Source Runner", ids: "77/77", passes: "Pass 3", defects: "15", spec: "docs/features/debugger-and-datasource-runner.md", note: "Fixed CSS \\uea9c -> \\ea9c Monaco execution gutter glyph, async stdin EPIPE guards in debug.ts/localSqlRunner.ts, Primary-at-index-1 SQL fixture discovery, .ds :NULLASBLANK & offline SSL rejection, live DAP breakpoint remap on rename/trash with Windows canonical(), and unclipped narrow filenames." },
+				{ name: "#3 Settings, Themes & Customizations", ids: "66/66", passes: "Pass 4b", defects: "20", spec: "docs/features/settings-themes-and-customizations.md", note: "Eliminated 209 live [STRICT_READ_UNTRACKED] warnings, fixed [PRIMITIVE_IN_EFFECT_CALLBACK] on external Settings JSON sync, stopped capture-phase Ctrl+S from stealing Settings (JSON) & Customizations saves, blocked nested-RO skill deletion, fixed Split Warm dark-chrome virtual tab polarity, and sanitized imported tokenColors fontStyle." },
+				{ name: "#4 Shell Chrome, Menus & Navigation", ids: "61/61", passes: "Pass 5", defects: "17 · 2 intent", spec: "docs/features/shell-chrome-menus-and-navigation.md", note: "Confirmed I-01 (disable 13 mutating Edit/Selection MenuBar commands on RO) & I-02 (modal/QuickPick focus fallback into active virtual center surface); extracted shellEffects.ts (useBottomByMode, useLayoutPersistence, focusCenterSurface); fixed Studio Light danger hover (4.30:1 -> 5.78:1) and 580px/720px bottom-bar wrapping." }
+			]
+		},
+		w2: {
+			title: "Wave 2 · Core Engines (PR #16 · 7158027)",
+			summary: "5 subsystems · 320 / 320 IDs PASS · 58 defects ratcheted · 3/3 OS CI green",
+			items: [
+				{ name: "#5 Code Editor, LSP & Formatting", ids: "76/76", passes: "Pass 2", defects: "10", spec: "docs/features/code-editor-lsp-and-formatting.md", note: "Fixed Split Warm Monaco autocomplete suggest highlights (1.79:1 -> 6.35:1–6.57:1), multi-root session.formatText folderRoot forwarding, per-folder indentOnType & split EditorGroup settings, .ssl-workspace/.code-workspace JSONC formatting, schemaHover WeakMap/isDisposed guards, and dynamic isMac()." },
+				{ name: "#6 Explorer & Workspace Files", ids: "68/68", passes: "Pass 3", defects: "8", spec: "docs/features/explorer-and-workspace-files.md", note: "Introduced planExplorerMenu() fixing root-enclosing context menus & scoped holdsRoot protection, Primary-at-index-1+ resolveCreateTarget(), Windows drive-casing explorerPathKey(), unmounted resetExplorerWorkspaceState(), Primary-promotion clip/fold preservation, and post-rename dispose() SQLite guards." },
+				{ name: "#7 Source Control & Review", ids: "59/59", passes: "Pass 4", defects: "15", spec: "docs/features/source-control-and-review.md", note: "Closed shared + nested RO Git bypasses, fixed --no-ff merge-commit rename detection (-m/-M), added Git.spawn() Windows taskkill /T /F & POSIX SIGKILL escalation, implemented shouldPreserveExternalFocusOnMount across EditorGroup/MarkdownLiveEditor/PlanView, and wired unmounted Git/useGit full-reset." },
+				{ name: "#8 Search & Replace", ids: "62/62", passes: "Pass 4b", defects: "12", spec: "docs/features/search-and-replace.md", note: "Fixed nested multi-root exclude/.gitignore skipDirKeys, unmounted F4 removed-folder hits, Alt+C/W/R/P scoping, Delete last-row focus recovery, nested-RO <mark> vs <del>/<ins> previews, Primary-promotion ticketScopeKey, and focus recovery across transient buttons & all 5 hover row actions." },
+				{ name: "#9 Local History & Snapshots", ids: "55/55", passes: "Pass 3", defects: "13 (incl. P0)", spec: "docs/features/local-history-and-snapshots.md", note: "Fixed P0 historyFor() ?? ws.primary fallback wiping RO Primary on concurrent removeWorkspaceFolder + historyClear & double-counting stats, post-dispose writes in importDocFile/importDocxBytes, 36 Solid warnings, Escape closing Restore reviews, Classic Light 10% scrubbing tint (378/378 >= 4.5:1), and closed-file historyChanged across 11 writers." }
+			]
+		},
+		w3: {
+			title: "Wave 3 · Projections & Authoring (PR #17 · 7cc64dd)",
+			summary: "5 subsystems · 326 / 326 IDs PASS · 93 defects ratcheted · 2 intent calls · 3/3 OS CI green",
+			items: [
+				{ name: "#10 Markdown Live Preview & Inspector", ids: "64/64", passes: "Pass 4", defects: "20", spec: "docs/features/markdown-live-preview-and-inspector.md", note: "Eliminated 18 Solid warnings, fixed multi-root linksTo/imageResolve & Secondary markdownLinksSummary() publication, fixed 19 WCAG AA rules across 27 themes, fixed callout picker mouse Escape & Read-mode listener disposal, fixed 720px callout title clipping via opaque overlay actions, and added dynamic selection-bubble tooltips." },
+				{ name: "#11 Working Documents, Tickets & Exports", ids: "68/68", passes: "Pass 3", defects: "17", spec: "docs/features/working-documents-tickets-and-exports.md", note: "Added atomic nested-RO preflight in setupProject/setupUndo, reactive templatesFolder & onWorkspaceFullReset in Docs.tsx, nested-RO MenuBar/Layout-2 ticketFolder parity, image-free vs image-bearing DOCX RO preflight, centralized createFileWithText (history + orphan cleanup + workspace guard), and high-specificity opaque Docs badges." },
+				{ name: "#12 CSV Registries & Table Editor", ids: "61/61", passes: "Pass 3", defects: "14", spec: "docs/features/csv-registries-and-table-editor.md", note: "Yielded Ctrl+R Fill Right from quick-outline inside .table-view, unified exportTableRowsToFile open-buffer/history/save/Windows-path sync, blocked RO workspace csvTable fallback, identity-checked liveBridge unregistration, achieved 0/27 WCAG AA failures, and fixed .table-cell-picker & CsvCodeCheckDialog Solid mount crashes." },
+				{ name: "#13 Blocks View & Call Graph", ids: "64/64", passes: "Pass 4b", defects: "19", spec: "docs/features/blocks-view-and-call-graph.md", note: "Keyed GraphView remount on onWorkspaceFullReset, portaled .graph-find-list with edge/scrollbar clamping, internal scroll preservation & ResizeObserver sidebar re-anchoring (verified down to 720×260), fixed duplicate .block-ticket-pill CSS, reactive LspSession.supports(), and hardened savePicture normalization/orphan cleanup." },
+				{ name: "#14 Planning Mode & Flowcharts", ids: "69/69", passes: "Pass 3", defects: "23 · 2 intent", spec: "docs/features/planning-mode-and-flowcharts.md", note: "Confirmed D14 (plan.direction in localStorage) & D5 (disable write/build/export on RO while keeping non-sending Agent drafts); fixed root-level planPictureSuggestedPath, 720px topbar/float-bar clipping, Split Warm .graph-find-list polarity, eager <Show> & 29 drift.ts Solid reads, IME/Escape revert, Classic Light badges, and unique SVG marker IDs." }
+			]
+		},
+		w4: {
+			title: "Wave 4 · Auxiliary & Shell (PR #18 · Final Wave)",
+			summary: "4 subsystems · 248 / 248 IDs PASS · 43 defects ratcheted · 2 intent calls · 5,421 repo tests green",
+			items: [
+				{ name: "#15 Agent Integration & Tidy", ids: "66/66", passes: "Pass 3", defects: "12", spec: "docs/features/agent-integration-and-tidy.md", note: "Introduced workspaceResetEpoch() across Agent/store/tidy, nested-RO preflight across design/specs/knowledge/tickets, post-dispose opencode spawn guards, 720px narrow Tidy scroll & uncrushed AGENT header, .ssl-workspace SQLite thread isolation, async stdin EPIPE cleanup, IME guards, and 0 paid model calls." },
+				{ name: "#16 Health, Problems & Output", ids: "65/65", passes: "Pass 5", defects: "17", spec: "docs/features/health-problems-and-output.md", note: "Wired onWorkspaceFullReset & workspaceResetEpoch() across Health, Problems, Output, Objects, docAudit, writeCatalog, writeDocEdit, start, exportRtm, saveExportFile, saveDocxExport & undoSetUp; added pruneRemovedFolderDocs(), focusRowsBelow + Output focus ring, Output <Show> narrowing, and DialogQueue.unified test isolation." },
+				{ name: "#17 Reference Panel & Read Assist", ids: "58/58", passes: "Pass 2", defects: "8", spec: "docs/features/reference-panel-and-read-assist.md", note: "Wired onWorkspaceFullReset & epoch guards in Reference, fixed pre-didOpen null caching in facts.ts via lspDocOpenEpoch, eliminated hover overlap between .ref-sec-web & .ref-count at 720px, fixed case-sensitive .DS.TXT/.SSL.TXT regex, hardened insertReferenceText() on nested RO, and added Read Assist unmount lifecycle guards." },
+				{ name: "#18 Integrated Terminal & Self-Test", ids: "59/59", passes: "Pass 2", defects: "6 · 2 intent", spec: "docs/features/integrated-terminal-and-selftest.md", note: "Confirmed I-1 (safe empty state on workspace switch) & I-2 (VS Code-style Terminal-aware MenuBar Edit routing); eliminated POSIX PY_PTY_BRIDGE >4–8KB paste deadlock & zombie shells, closed web.ts multi-tab terminal command-injection hole, fixed Terminal: Find focus leak into live PTY, and fixed removed-folder restart fallback." }
+			]
+		}
+	};
+
+	const waveTabs = Array.from(document.querySelectorAll("#waveTabs [role='tab']"));
+	const waveView = document.getElementById("waveView");
+	const renderWave = (key) => {
+		const w = waves[key];
+		waveTabs.forEach((b) => b.setAttribute("aria-selected", String(b.dataset.wave === key)));
+		waveView.innerHTML = `
+			<div class="sub-header">
+				<h3>${w.title}</h3>
+				<span class="pill-good">ALL PASS</span>
+			</div>
+			<div style="font-size:13.5px;color:var(--muted);margin-bottom:8px;">${w.summary}</div>
+			<div class="sub-cards">
+				${w.items.map((item) => `
+					<div class="sub-card">
+						<div class="sub-card-top">
+							<strong>${item.name}</strong>
+							<div class="sub-card-meta">
+								<span class="pill-good">${item.ids} PASS</span>
+								<span class="adr">${item.defects}</span>
+								<span class="pill-warn">${item.passes}</span>
+							</div>
+						</div>
+						<div style="font-size:12.5px;color:var(--muted);">Spec: <code>${item.spec}</code></div>
+						<p>${item.note}</p>
+					</div>
+				`).join("")}
+			</div>
+		`;
+	};
+	waveTabs.forEach((b) => b.addEventListener("click", () => renderWave(b.dataset.wave)));
+	renderWave("w1");
+
+	// Filterable Cycle 2 Bug Deck (16 catches across all 4 waves)
+	const bugs = [
+		{ cat: "safety", tag: "Data-loss & security", sev: "P0", area: "W2 · Local History", title: "historyFor() primary fallback could wipe a Read-Only Primary on concurrent folder removal", desc: "historyFor(ws, path) fell back to ?? ws.primary for unowned paths; a concurrent removeWorkspaceFolder + historyClear redirected clearing into the RO Primary's SQLite DB and double-counted workspace stats.", ratchet: "Removed ?? ws.primary fallback (C2-P2-D1), enforced strict owning-folder lookup, and added a concurrent removal + historyClear backend regression test." },
+		{ cat: "safety", tag: "Data-loss & security", sev: "P1", area: "W4 · Terminal", title: "POSIX PY_PTY_BRIDGE deadlocked on >4–8 KB pastes & leaked <defunct> zombies", desc: "Synchronous write_all(master, raw) inside Python's select loop blocked forever when a foreground command wasn't draining stdin—freezing Ctrl+C/resize and stranding exited shells as zombies.", ratchet: "Replaced with non-blocking master_out write buffer drained via select's write list while continuing to read output and reap children; verified live with a 20 KB paste during sleep 0.2." },
+		{ cat: "safety", tag: "Data-loss & security", sev: "P1", area: "W4 · Terminal Web Host", title: "Browser-host web.ts leaked all tabs in terminalList and allowed cross-tab command injection", desc: "While terminalData/Exit were tab-scoped, terminalList returned every open tab's shells and terminalWrite/Resize/Kill lacked ownership verification—letting Tab B write into or kill Tab A's shell.", ratchet: "Enforced terminalOwner.get(tid) === ws across list/write/resize/kill, prevented early-exit ID re-insertion, and added a live 2-tab startWebHost isolation test." },
+		{ cat: "safety", tag: "Data-loss & security", sev: "P1", area: "W3 · CSV Tables", title: "exportTableRowsToFile bypassed open Monaco buffers, Local History, and Windows rooted RO paths", desc: "Table export wrote directly behind open Monaco models, skipped historyKeep/historyChanged on overwrite, ignored false save() returns, and treated leading-backslash Windows paths as relative.", ratchet: "Unified exportTableRowsToFile() with open-buffer sync, historyKeep/historyChanged, checked save(), leading-backslash absolute detection, and workspaceKey() guards." },
+
+		{ cat: "reactivity", tag: "Solid 2.0.3 & races", sev: "P1", area: "W1 · Settings & Themes", title: "209 live [STRICT_READ_UNTRACKED] warnings & [PRIMITIVE_IN_EFFECT_CALLBACK] in Settings", desc: "Running real Solid 2.0.3 dev-runtime mounts surfaced 209 untracked signal reads across Settings sections, a primitive-in-effect crash on external Settings JSON sync, and capture-phase Ctrl+S stealing saves.", ratchet: "Eliminated all 209 dev warnings, fixed external JSON sync & Ctrl+S scoping, and added 0-warning createRoot mount assertions." },
+		{ cat: "reactivity", tag: "Solid 2.0.3 & races", sev: "P1", area: "W3 · Tables & Plans", title: "Eager Solid 2.0.3 <Show> children threw null-deref crashes on mount", desc: "Non-null assertions inside <Show> (pickerAnchor()! in TableView, checkedRows! in CsvCodeCheckDialog, nodeDrag()!/wireDrag()!/plan()! in PlanView, selectedChannelMeta() in Output) threw under Solid 2.0.3 dev mounts.", ratchet: "Converted every nullable <Show> to render-prop narrowing across TableView, CsvCodeCheckDialog, PlanView, PlanTests, History, and Output with live mount tests." },
+		{ cat: "reactivity", tag: "Solid 2.0.3 & races", sev: "P1", area: "W4 · Health & Agent", title: "Same-Primary [A, B] -> [A, C] and A -> A resets leaked async writes & Agent prompts", desc: "Root-only checks missed multi-root resets sharing a Primary folder or reloading the same folder—letting in-flight Agent prompts, writeCatalog, writeDocEdit, exportRtm, and undoSetUp mutate the new session.", ratchet: "Added monotonic workspaceResetEpoch() + onWorkspaceFullReset() across Agent, Health, Problems, Output, docAudit, projectDocs, and project.ts with RPC-hold abort tests." },
+		{ cat: "reactivity", tag: "Solid 2.0.3 & races", sev: "P1", area: "W4 · Reference & LSP", title: "Pre-didOpen LSP queries permanently poisoned facts.ts cache with [null, null]", desc: "Querying LSP while epoch === 0 or before didOpen cached [null, null] forever in kept, breaking Read Assist & symbol lookup until reopening the file.", ratchet: "Tracked lspDocOpenEpoch + session.hasOpen(model), short-circuited epoch <= 0, and evicted failed/null responses without reactive retry loops." },
+
+		{ cat: "multiroot", tag: "Multi-root & RO", sev: "P1", area: "W2 · Git & Explorer", title: "Shared-repo & nested Read-Only Git/Explorer bypasses & root-enclosing context menus", desc: "Shared Git repos containing a Read-Only folder or nested RO subfolders still permitted mutating Git actions, and Explorer context menus misclassified folders enclosing a mounted root.", ratchet: "Closed shared + nested RO Git locks in backend.ts/commands.ts, introduced planExplorerMenu() with scoped holdsRoot protection, and added multi-root/nested-RO tests." },
+		{ cat: "multiroot", tag: "Multi-root & RO", sev: "P1", area: "W3 · Working Docs", title: "setupProject/setupUndo, Layout-2 ticketFolder & image-bearing DOCX bypassed nested RO", desc: "Nested Read-Only subfolders inside writable Primary allowed partial setupProject writes, rmdir into RO parents, Layout-2 ticket archiving, and image extraction into RO attachments.", ratchet: "Added atomic assertWritable preflight in setupProject/setupUndo, Layout-2 ticketFolder RO gating in Docs/MenuBar, and image-free vs image-bearing DOCX RO preflight." },
+		{ cat: "multiroot", tag: "Multi-root & RO", sev: "P1", area: "W3 · Markdown Live", title: "Secondary-folder docs stranded markdownLinksSummary() at null while Primary-only checks blocked heading rename", desc: "Blocking Primary-scoped unlinked-mention scans on Secondary docs left unlinkedMentions() undefined, causing the summary bar to display Links (0) when Backlinks (1) existed.", ratchet: "Routed linksTo/imageResolve/heading rename by owning folder and decoupled Secondary summary publication from Primary-only unlinked-mention scans." },
+		{ cat: "multiroot", tag: "Multi-root & RO", sev: "P1", area: "W2/W3 · Search", title: "Removing a secondary folder from .ssl-workspace let background places/safeCache read outside workspace", desc: "Because workspaceKey() and root stayed constant when shrinking a .ssl-workspace, Search.tsx's places and safeCache loops kept issuing backend.read() for removed-folder paths (caught by Windows CI).", ratchet: "Guarded currentTextFor(), places, and safeCache with isUntitled || isInsideWorkspace and pruned unmounted F4 hits across removed folders." },
+
+		{ cat: "ux", tag: "Visual, keys & 3-OS CI", sev: "P1", area: "W2 · Code Editor", title: "Split Warm Monaco autocomplete suggest highlights dropped to 1.79:1 contrast", desc: "Split Warm pairs dark IDE chrome with a warm light editor canvas, leaving dark-polarity Monaco suggest highlights barely legible at 1.79:1.", ratchet: "Calibrated Split Warm editor highlight tokens to 6.35:1–6.57:1 (and extended Split Warm editor scoping to portaled .graph-find-list at 14.72:1 and TableView 0/27 failures)." },
+		{ cat: "ux", tag: "Visual, keys & 3-OS CI", sev: "P1", area: "W3 · Blocks & Call Graph", title: "Portaled .graph-find-list snapped scrollTop to 0, detached on Ctrl+B, and overflowed by scrollbar width", desc: "Portaling Finder above right sidebars exposed three live Chromium bugs: capture-phase window scroll caught the list's own scroll, sidebar toggles skipped window.resize, and a 10px scrollbar pushed right past the viewport.", ratchet: "Ignored self-scroll events, attached ResizeObserver to box/.graph-bar/.plan-topbar/.center, and re-measured unconstrained post-scrollbar width—verified live at 720×260." },
+		{ cat: "ux", tag: "Visual, keys & 3-OS CI", sev: "P1", area: "W3/W4 · Tables & Terminal", title: "Ctrl+R Fill Right hijacked by Quick Outline & Terminal: Find leaked search text into live bash PTY", desc: "commands.ts intercepted Ctrl+R before TableView saw it, and opening Terminal: Find via Command Palette while auto-spawning dropped focus back into xterm-helper-textarea.", ratchet: "Yielded quick-outline Ctrl+R inside .table-view and added synchronous requestTerminalFind() + focus-steal guards so Find keeps focus cleanly until Escape." },
+		{ cat: "ux", tag: "Visual, keys & 3-OS CI", sev: "P2", area: "W1/W2 · 3-OS CI", title: "Frozen navigator.platform on macOS & partial settings RPC mock broke alphabetical CI", desc: "Top-level const onMac froze macOS runners to MacIntel across tests, and returning { effective: {} } from a mocked settings RPC stripped state.settings.layout for the next test file.", ratchet: "Switched to dynamic isMac()/isMacPlatform() everywhere, enforced structuredClone(DEFAULT_SETTINGS) + full globalThis descriptor restore, and gated every PR on LC_ALL=C alphabetical sweeps." }
+	];
+
+	const filterBtns = Array.from(document.querySelectorAll("#bugFilters .tab-btn"));
+	const bugList = document.getElementById("bugList");
+	const renderBugs = (filter) => {
+		filterBtns.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.filter === filter)));
+		const shown = filter === "all" ? bugs : bugs.filter((b) => b.cat === filter);
+		bugList.innerHTML = shown.map((b) => `
+			<div class="bug-card">
+				<div class="bug-card-body">
+					<div class="bug-meta">
+						<span class="${b.sev === "P0" ? "pill-danger" : b.sev === "P1" ? "adr" : "pill-warn"}">${b.sev}</span>
+						<span>${b.tag}</span>
+						<span>&middot;</span>
+						<span>${b.area}</span>
+					</div>
+					<h4>${b.title}</h4>
+					<p>${b.desc}</p>
+				</div>
+				<div class="bug-ratchet"><strong>Ratchet:</strong> ${b.ratchet}</div>
+			</div>
+		`).join("");
+	};
+	filterBtns.forEach((b) => b.addEventListener("click", () => renderBugs(b.dataset.filter)));
+	renderBugs("all");
+})();
+</script>
+</body>
+</html>

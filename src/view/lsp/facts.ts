@@ -7,9 +7,9 @@ import { isDataSourceName, NO_FACTS, withoutComments, type LexToken, type SslFac
 import { baseName } from "../../shared/paths";
 import type { monaco } from "../editor/monaco";
 import { sslCommentSpans } from "../editor/textmate";
-import { lspReadyEpoch, session } from "./session";
+import { lspDocOpenEpoch, lspReadyEpoch, session } from "./session";
 
-type Kept = { version: number; epoch: number; asked: Promise<SslFacts>; facts?: SslFacts };
+type Kept = { version: number; epoch: number; docOpen: boolean; asked: Promise<SslFacts>; facts?: SslFacts };
 const kept = new WeakMap<monaco.editor.ITextModel, Kept>();
 const [arrived, setArrived] = createSignal(0);
 
@@ -17,14 +17,34 @@ const orNull = <T>(asked: Promise<T | null>): Promise<T | null> => asked.catch((
 
 function entryFor(model: monaco.editor.ITextModel): Kept | null {
 	if (model.isDisposed() || model.getLanguageId() !== "ssl") return null;
-	const version = model.getVersionId();
 	const epoch = lspReadyEpoch();
+	if (epoch <= 0) return null;
+	// Track document opens so reactive readers (`sslFactsNow`) retry as soon as `session.open(model)` runs.
+	lspDocOpenEpoch();
+	const version = model.getVersionId();
+	const docOpen = session.hasOpen(model);
 	const have = kept.get(model);
-	if (have && have.version === version && have.epoch === epoch) return have;
-	const entry: Kept = { version, epoch, asked: Promise.resolve(NO_FACTS) };
-	entry.asked = Promise.all([orNull(session.lexicalTokens(model)), orNull(session.nameTokens(model))]).then(([lexical, names]) => {
-		// An answer for a text that has since changed says nothing of the text as it is.
-		const facts = model.isDisposed() || model.getVersionId() !== version ? NO_FACTS : { lexical, names };
+	if (have && have.version === version && have.epoch === epoch && have.docOpen === docOpen) return have;
+	let failed = false;
+	const safe = <T>(asked: Promise<T | null>): Promise<T | null> =>
+		asked.catch(() => {
+			failed = true;
+			return null;
+		});
+	const entry: Kept = { version, epoch, docOpen, asked: Promise.resolve(NO_FACTS) };
+	entry.asked = Promise.all([safe(session.lexicalTokens(model)), safe(session.nameTokens(model))]).then(([lexical, names]) => {
+		// An answer for a text, language, or server epoch that has since changed says nothing of the text as it is.
+		const stillValid =
+			!model.isDisposed() &&
+			model.getLanguageId() === "ssl" &&
+			model.getVersionId() === version &&
+			lspReadyEpoch() === epoch;
+		const facts = stillValid ? { lexical, names } : NO_FACTS;
+		// Never permanently cache stale answers, RPC failures, or pre-didOpen all-null results so recovery retries cleanly.
+		if (!stillValid || failed || (lexical === null && names === null)) {
+			if (kept.get(model) === entry) kept.delete(model);
+			return facts;
+		}
 		entry.facts = facts;
 		if (kept.get(model) === entry) setArrived((n) => n + 1);
 		return facts;
@@ -68,12 +88,15 @@ function cut(model: monaco.editor.ITextModel, whole: string, selection?: Selecti
 export async function searchableText(model: monaco.editor.ITextModel, selection?: Selection | null): Promise<string> {
 	if (model.isDisposed()) return "";
 	const text = model.getValue();
+	const version = model.getVersionId();
 	const language = model.getLanguageId();
 	const lexical = language === "ssl" ? (await sslFacts(model)).lexical : null;
 	if (model.isDisposed()) return "";
-	// The answer is for the text as it was when asked. If the text has moved on, the grammar reads the new one.
+	// The answer is for the text & language as they were when asked. If either moved on, the grammar/SQL scanner reads the new one.
 	const latest = model.getValue();
-	return cut(model, plain(latest, language, latest === text ? lexical : null, model.uri.path), selection);
+	const latestLang = model.getLanguageId();
+	const reuseLexical = latestLang === language && model.getVersionId() === version && latest === text ? lexical : null;
+	return cut(model, plain(latest, latestLang, reuseLexical, model.uri.path), selection);
 }
 
 /** The same for a reader that cannot wait (`sslFactsNow`): the grammar's comments until the server's have come. */

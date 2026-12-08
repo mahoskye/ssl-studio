@@ -112,6 +112,8 @@ export async function colourCode(root: HTMLElement) {
 			// The document may have been drawn again, or the theme changed, while this was worked out.
 			if (code.isConnected && code.dataset.coloured === stamp && currentThemeVersion() === themeVer) {
 				code.innerHTML = html;
+			} else if (code.dataset.coloured === stamp) {
+				delete code.dataset.coloured;
 			}
 		} catch {
 			if (code.dataset.coloured === stamp) delete code.dataset.coloured;

@@ -518,9 +518,9 @@ describe("3. Health: a wikilink is not given another note's name without a word"
 		const one = src.slice(src.indexOf("const mendWikiLinks = async"), src.indexOf("const fixReciprocalAdr = async"));
 		expect(one).toContain("await choose(guessedMendQuestion(baseName(path), guessed)");
 		expect(one.indexOf("await choose(")).toBeLessThan(one.indexOf("withNames(before, mends)"));
-		expect(one).toContain("if (!picked || state.workspace?.root !== startRoot) return;");
+		expect(one).toMatch(/if \(!picked \|\| (?:\!sameWorkspace\(\)|state\.workspace\?\.root !== startRoot)\) return;/);
 		const all = src.slice(src.indexOf("const mendAllBrokenLinks = async"), src.indexOf("const syncSchemaFromSql = async"));
-		expect(all).toContain("= bulkMends()");
+		expect(all).toMatch(/= (?:deps\.)?bulkMends\(\)/);
 		expect(all).toContain("not among them");
 		expect(src).toContain("const bulkMends = createMemo(() => movedLinkMends(mendableChecks()));");
 	});

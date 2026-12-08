@@ -219,9 +219,12 @@ export const liveCodeHighlightPlugin = ViewPlugin.fromClass(
 
 			if (missing.length) {
 				this.schedule(view, missing, debounce);
-			} else if (this.debounceTimer !== undefined) {
-				clearTimeout(this.debounceTimer);
-				this.debounceTimer = undefined;
+			} else {
+				this.requestSeq++;
+				if (this.debounceTimer !== undefined) {
+					clearTimeout(this.debounceTimer);
+					this.debounceTimer = undefined;
+				}
 			}
 		}
 

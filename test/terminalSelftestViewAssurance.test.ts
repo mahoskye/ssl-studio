@@ -3,11 +3,12 @@
 // WAI-ARIA listbox nav, and selftest view contract tests for Integrated Terminal & Self-Test
 // (docs/features/integrated-terminal-and-selftest.md).
 // Strictly saves & restores all globalThis shims, WebSocket, localStorage, and state in afterAll.
-import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRoot, flush } from "solid-js";
 import { contrast, TEXT } from "../src/shared/contrast";
+import { MENU_BAR } from "../src/shared/menuBar";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import { DEFAULT_SETTINGS, type Workspace } from "../src/shared/protocol";
 import type { TerminalInfo, TerminalProfile } from "../src/shared/terminal";
@@ -17,8 +18,8 @@ import lightClassic from "../src/view/themes/studio-light.json";
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const readSrc = (rel: string) => readFileSync(join(REPO_ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 
-// --- Save all original globals for clean afterAll restoration ---
-const savedGlobals: [string, boolean, unknown][] = [
+// --- Save ALL original global property descriptors for 3-OS alphabetical CI restoration ---
+const GLOBAL_KEYS = [
 	"window",
 	"document",
 	"self",
@@ -30,11 +31,17 @@ const savedGlobals: [string, boolean, unknown][] = [
 	"cancelAnimationFrame",
 	"ResizeObserver",
 	"WebSocket",
-].map((k) => [k, k in globalThis, (globalThis as any)[k]]);
+	"matchMedia",
+	"Element",
+	"HTMLElement",
+	"HTMLInputElement",
+	"HTMLTextAreaElement",
+] as const;
+const savedGlobalDescriptors = GLOBAL_KEYS.map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
 
 function restoreGlobals() {
-	for (const [k, had, val] of savedGlobals) {
-		if (had) (globalThis as any)[k] = val;
+	for (const [k, desc] of savedGlobalDescriptors) {
+		if (desc) Object.defineProperty(globalThis, k, desc);
 		else delete (globalThis as any)[k];
 	}
 }
@@ -57,166 +64,184 @@ let liveCssTokens: Record<string, string> = {
 	"--code-font": '"JetBrains Mono", monospace',
 };
 
-type FakeEl = {
-	tagName: string;
-	id: string;
-	className: string;
-	textContent: string;
-	value: string;
-	disabled: boolean;
-	isConnected: boolean;
-	clientWidth: number;
-	clientHeight: number;
-	parentElement: FakeEl | null;
-	children: FakeEl[];
-	attrs: Map<string, string>;
-	listeners: Map<string, ((e: any) => void)[]>;
-	style: { setProperty: (k: string, v: string) => void; getPropertyValue: (k: string) => string };
-	dataset: Record<string, string>;
-	classList: { add: (...c: string[]) => void; remove: (...c: string[]) => void; toggle: (c: string) => void; contains: (c: string) => boolean };
-	setAttribute: (k: string, v: string) => void;
-	getAttribute: (k: string) => string | null;
-	removeAttribute: (k: string) => void;
-	appendChild: (c: any) => any;
-	insertBefore: (c: any, ref?: any) => any;
-	removeChild: (c: any) => any;
-	replaceChildren: (...c: any[]) => void;
-	remove: () => void;
-	addEventListener: (ev: string, fn: (e: any) => void) => void;
-	removeEventListener: (ev: string, fn: (e: any) => void) => void;
-	dispatchEvent: (ev: any) => boolean;
-	querySelectorAll: (sel: string) => FakeEl[];
-	querySelector: (sel: string) => FakeEl | null;
-	closest: (sel: string) => FakeEl | null;
-	focus: () => void;
-	select: () => void;
-	scrollIntoView: () => void;
-	cloneNode: () => FakeEl;
-};
+type FakeEl = FakeHTMLElement;
 
 let focusedEl: FakeEl | null = null;
-function makeEl(tag = "div"): FakeEl {
-	const attrs = new Map<string, string>();
-	const listeners = new Map<string, ((e: any) => void)[]>();
-	const classes = new Set<string>();
-	const el: FakeEl = {
-		tagName: tag.toUpperCase(),
-		id: "",
-		className: "",
-		textContent: "",
-		value: "",
-		disabled: false,
-		isConnected: true,
-		clientWidth: 640,
-		clientHeight: 220,
-		parentElement: null,
-		children: [],
-		attrs,
-		listeners,
-		style: { setProperty() {}, getPropertyValue: () => "" },
-		dataset: {},
-		classList: {
-			add: (...cs) => cs.forEach((c) => classes.add(c)),
-			remove: (...cs) => cs.forEach((c) => classes.delete(c)),
-			toggle: (c) => (classes.has(c) ? classes.delete(c) : classes.add(c)),
-			contains: (c) => classes.has(c) || el.className.split(/\s+/).includes(c),
-		},
-		setAttribute(k, v) {
-			attrs.set(k, String(v));
-			if (k === "class") el.className = String(v);
-		},
-		getAttribute: (k) => (k === "class" ? el.className : attrs.get(k) ?? null),
-		removeAttribute: (k) => void attrs.delete(k),
-		appendChild(c) {
-			if (c && typeof c === "object") {
-				c.parentElement = el;
-				el.children.push(c);
-			}
-			return c;
-		},
-		insertBefore(c, ref) {
-			if (c && typeof c === "object") {
-				c.parentElement = el;
-				const idx = ref ? el.children.indexOf(ref) : -1;
-				if (idx >= 0) el.children.splice(idx, 0, c);
-				else el.children.push(c);
-			}
-			return c;
-		},
-		removeChild(c) {
-			const idx = el.children.indexOf(c);
-			if (idx >= 0) el.children.splice(idx, 1);
-			if (c && typeof c === "object") c.parentElement = null;
-			return c;
-		},
-		replaceChildren(...cs) {
-			for (const old of el.children) if (old && typeof old === "object") old.parentElement = null;
-			el.children.length = 0;
-			for (const c of cs) el.appendChild(c);
-		},
-		remove() {
-			el.parentElement?.removeChild(el);
-		},
-		addEventListener(ev, fn) {
-			const list = listeners.get(ev) ?? [];
-			list.push(fn);
-			listeners.set(ev, list);
-		},
-		removeEventListener(ev, fn) {
-			const list = listeners.get(ev);
-			if (!list) return;
-			const idx = list.indexOf(fn);
-			if (idx >= 0) list.splice(idx, 1);
-		},
-		dispatchEvent(ev) {
-			const list = listeners.get(ev.type) ?? [];
-			for (const fn of [...list]) fn(ev);
-			return !ev.defaultPrevented;
-		},
-		querySelectorAll(sel) {
-			const out: FakeEl[] = [];
-			const walk = (node: FakeEl) => {
-				for (const c of node.children) {
-					if (!c || typeof c !== "object" || !c.attrs) continue;
-					if (matchesSimpleSelector(c, sel)) out.push(c);
-					walk(c);
-				}
-			};
-			walk(el);
-			return out;
-		},
-		querySelector(sel) {
-			return el.querySelectorAll(sel)[0] ?? null;
-		},
-		closest(sel) {
-			let cur: FakeEl | null = el;
-			while (cur) {
-				if (matchesSimpleSelector(cur, sel)) return cur;
-				cur = cur.parentElement;
-			}
-			return null;
-		},
-		focus() {
-			focusedEl = el;
-		},
-		select() {},
-		scrollIntoView() {},
-		cloneNode() {
-			return makeEl(tag);
-		},
-	};
-	return el;
+const schemeListeners = new Set<() => void>();
+let rafSeq = 0;
+const pendingRafs = new Map<number, ReturnType<typeof setTimeout>>();
+let cancelledRafCount = 0;
+
+function matchesSingleSelector(el: FakeEl, raw: string): boolean {
+	let s = raw.trim();
+	if (!s) return false;
+	for (const attr of [...s.matchAll(/\[([^=\]]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g)]) {
+		const name = attr[1]!;
+		const expected = attr[2] ?? attr[3] ?? attr[4];
+		const actual = name === "type" ? (el as any).type ?? el.getAttribute("type") : el.getAttribute(name);
+		if (expected === undefined) {
+			if (actual === null || actual === undefined) return false;
+		} else if (String(actual ?? "") !== expected) {
+			return false;
+		}
+	}
+	s = s.replace(/\[[^\]]+\]/g, "");
+	const classes = [...s.matchAll(/\.([A-Za-z0-9_-]+)/g)].map((m) => m[1]!);
+	for (const c of classes) {
+		if (!el.classList.contains(c)) return false;
+	}
+	const tag = s.replace(/\.[A-Za-z0-9_-]+/g, "").trim();
+	if (tag && el.tagName.toLowerCase() !== tag.toLowerCase()) return false;
+	return true;
 }
 
-function matchesSimpleSelector(el: FakeEl, sel: string): boolean {
-	if (sel.startsWith(".")) return el.className.split(/\s+/).includes(sel.slice(1));
-	const attr = /^\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(sel);
-	if (attr) {
-		const val = el.getAttribute(attr[1]!);
-		return attr[2] === undefined ? val !== null : val === attr[2];
-	}
-	return el.tagName.toLowerCase() === sel.toLowerCase();
+function matchesSelectorList(el: FakeEl, sel: string): boolean {
+	return sel.split(",").some((part) => matchesSingleSelector(el, part));
 }
+
+class FakeElement {
+	tagName: string;
+	id = "";
+	className = "";
+	textContent = "";
+	value = "";
+	type = "";
+	disabled = false;
+	readOnly = false;
+	isConnected = true;
+	clientWidth = 640;
+	clientHeight = 220;
+	parentElement: FakeEl | null = null;
+	children: FakeEl[] = [];
+	attrs = new Map<string, string>();
+	listeners = new Map<string, ((e: any) => void)[]>();
+	style = { setProperty() {}, getPropertyValue: () => "" };
+	dataset: Record<string, string> = {};
+	private _classes = new Set<string>();
+	classList = {
+		add: (...cs: string[]) => cs.forEach((c) => this._classes.add(c)),
+		remove: (...cs: string[]) => cs.forEach((c) => this._classes.delete(c)),
+		toggle: (c: string) => (this._classes.has(c) ? this._classes.delete(c) : this._classes.add(c)),
+		contains: (c: string) => this._classes.has(c) || this.className.split(/\s+/).includes(c),
+	};
+	constructor(tag = "div") {
+		this.tagName = tag.toUpperCase();
+	}
+	setAttribute(k: string, v: string) {
+		this.attrs.set(k, String(v));
+		if (k === "class") this.className = String(v);
+		if (k === "type") this.type = String(v);
+	}
+	getAttribute(k: string): string | null {
+		return k === "class" ? this.className : (this.attrs.get(k) ?? null);
+	}
+	removeAttribute(k: string) {
+		this.attrs.delete(k);
+	}
+	appendChild(c: any) {
+		if (c && typeof c === "object") {
+			c.parentElement = this as unknown as FakeEl;
+			this.children.push(c);
+		}
+		return c;
+	}
+	insertBefore(c: any, ref?: any) {
+		if (c && typeof c === "object") {
+			c.parentElement = this as unknown as FakeEl;
+			const idx = ref ? this.children.indexOf(ref) : -1;
+			if (idx >= 0) this.children.splice(idx, 0, c);
+			else this.children.push(c);
+		}
+		return c;
+	}
+	removeChild(c: any) {
+		const idx = this.children.indexOf(c);
+		if (idx >= 0) this.children.splice(idx, 1);
+		if (c && typeof c === "object") c.parentElement = null;
+		return c;
+	}
+	replaceChildren(...cs: any[]) {
+		for (const old of this.children) if (old && typeof old === "object") old.parentElement = null;
+		this.children.length = 0;
+		for (const c of cs) this.appendChild(c);
+	}
+	remove() {
+		this.parentElement?.removeChild(this);
+	}
+	addEventListener(ev: string, fn: (e: any) => void) {
+		const list = this.listeners.get(ev) ?? [];
+		list.push(fn);
+		this.listeners.set(ev, list);
+	}
+	removeEventListener(ev: string, fn: (e: any) => void) {
+		const list = this.listeners.get(ev);
+		if (!list) return;
+		const idx = list.indexOf(fn);
+		if (idx >= 0) list.splice(idx, 1);
+	}
+	dispatchEvent(ev: any) {
+		const list = this.listeners.get(ev.type) ?? [];
+		for (const fn of [...list]) fn(ev);
+		return !ev.defaultPrevented;
+	}
+	matches(sel: string) {
+		return matchesSelectorList(this as unknown as FakeEl, sel);
+	}
+	querySelectorAll(sel: string): FakeEl[] {
+		const out: FakeEl[] = [];
+		const walk = (node: FakeEl) => {
+			for (const c of node.children) {
+				if (!c || typeof c !== "object" || !c.attrs) continue;
+				if (matchesSelectorList(c, sel)) out.push(c);
+				walk(c);
+			}
+		};
+		walk(this as unknown as FakeEl);
+		return out;
+	}
+	querySelector(sel: string): FakeEl | null {
+		return this.querySelectorAll(sel)[0] ?? null;
+	}
+	closest(sel: string): FakeEl | null {
+		let cur: FakeEl | null = this as unknown as FakeEl;
+		while (cur) {
+			if (matchesSelectorList(cur, sel)) return cur;
+			cur = cur.parentElement;
+		}
+		return null;
+	}
+	focus() {
+		focusedEl = this as unknown as FakeEl;
+	}
+	select() {}
+	scrollIntoView() {}
+	cloneNode() {
+		return makeEl(this.tagName.toLowerCase());
+	}
+}
+class FakeHTMLElement extends FakeElement {}
+class FakeHTMLInputElement extends FakeHTMLElement {
+	constructor() {
+		super("input");
+	}
+}
+class FakeHTMLTextAreaElement extends FakeHTMLElement {
+	constructor() {
+		super("textarea");
+	}
+}
+
+function makeEl(tag = "div"): FakeEl {
+	const low = tag.toLowerCase();
+	if (low === "input") return new FakeHTMLInputElement();
+	if (low === "textarea") return new FakeHTMLTextAreaElement();
+	return new FakeHTMLElement(low);
+}
+
+(globalThis as any).Element = FakeElement;
+(globalThis as any).HTMLElement = FakeHTMLElement;
+(globalThis as any).HTMLInputElement = FakeHTMLInputElement;
+(globalThis as any).HTMLTextAreaElement = FakeHTMLTextAreaElement;
 
 (globalThis as any).localStorage = {
 	getItem: (k: string) => storage.get(k) ?? null,
@@ -245,9 +270,14 @@ function matchesSimpleSelector(el: FakeEl, sel: string): boolean {
 		return null;
 	},
 	location: { href: "http://127.0.0.1:5190/", protocol: "http:", host: "127.0.0.1:5190" },
-	matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+	matchMedia: () => ({
+		matches: false,
+		addEventListener: (_ev: string, fn: () => void) => schemeListeners.add(fn),
+		removeEventListener: (_ev: string, fn: () => void) => schemeListeners.delete(fn),
+	}),
 };
 (globalThis as any).location = (globalThis as any).window.location;
+(globalThis as any).matchMedia = (globalThis as any).window.matchMedia;
 const bodyEl = makeEl("body");
 const docRootEl = makeEl("html");
 (globalThis as any).document = {
@@ -272,8 +302,23 @@ const docRootEl = makeEl("html");
 (globalThis as any).getComputedStyle = () => ({
 	getPropertyValue: (name: string) => liveCssTokens[name] ?? "",
 });
-(globalThis as any).requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
-(globalThis as any).cancelAnimationFrame = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+(globalThis as any).requestAnimationFrame = (cb: FrameRequestCallback) => {
+	const id = ++rafSeq;
+	const timer = setTimeout(() => {
+		pendingRafs.delete(id);
+		cb(Date.now());
+	}, 0);
+	pendingRafs.set(id, timer);
+	return id;
+};
+(globalThis as any).cancelAnimationFrame = (id: number) => {
+	const timer = pendingRafs.get(id);
+	if (timer !== undefined) {
+		clearTimeout(timer);
+		pendingRafs.delete(id);
+		cancelledRafCount++;
+	}
+};
 (globalThis as any).ResizeObserver = class {
 	observe() {}
 	disconnect() {}
@@ -524,10 +569,15 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 }));
 
 // Dynamically import project modules AFTER shims are installed
-const { connect } = await import("../src/view/backend");
+const { connect, disconnectForTest } = await import("../src/view/backend");
 const stateMod = await import("../src/view/state");
+const { closeReview } = await import("../src/view/editor/Review");
+const menuBarMod = await import("../src/view/MenuBar");
+const commandsMod = await import("../src/view/commands");
 const termMod = await import("../src/view/panels/Terminal");
-const { CLOSE_LANGUAGE, CLOSE_MARK, CLOSE_MARK_LATE, CLOSE_TOLD, CLOSE_UNTITLED } = await import("../src/view/selftestClose");
+const { errors: selftestErrors } = await import("../src/view/errors");
+const selftestMod = await import("../src/view/selftest");
+const { CLOSE_LANGUAGE, CLOSE_MARK, CLOSE_MARK_LATE, CLOSE_TOLD, CLOSE_UNTITLED, selftestClose } = await import("../src/view/selftestClose");
 
 const WS_PRIMARY: Workspace = {
 	id: "/ws/primary",
@@ -564,6 +614,13 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		await connect();
 	});
 
+	beforeEach(() => {
+		closeReview();
+		stateMod.documents.clear();
+		stateMod.forgetKeptRecord();
+		(globalThis as any).navigator.platform = "Linux x86_64";
+	});
+
 	afterEach(() => {
 		termMod.resetAllTerminalViews();
 		termMod.setTerminalTabsRailOverride(null);
@@ -573,13 +630,30 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		openedUrls.length = 0;
 		storage.clear();
 		focusedEl = null;
+		selftestErrors.length = 0;
+		cancelledRafCount = 0;
+		for (const timer of pendingRafs.values()) clearTimeout(timer);
+		pendingRafs.clear();
+		schemeListeners.clear();
+		closeReview();
+		stateMod.documents.clear();
+		stateMod.forgetKeptRecord();
+		stateMod.setState((s) => {
+			s.info = null;
+			s.lsp = { state: "stopped" };
+			s.bottomView = "problems";
+			s.centerView = "editors";
+		});
 		setWorkspace(null);
 		rpcHandler = async () => null;
 	});
 
 	afterAll(() => {
 		termMod.resetAllTerminalViews();
+		closeReview();
 		stateMod.documents.clear();
+		stateMod.forgetKeptRecord();
+		disconnectForTest();
 		setWorkspace(null);
 		storage.clear();
 		restoreGlobals();
@@ -1178,6 +1252,424 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		const stateSrc = readSrc("src/view/state.ts");
 		expect(stateSrc).toMatch(/if \(back\)\s*\{[\s\S]{0,180}resetChatSession\(false\);\s*runWorkspaceFullResets\(\);/);
 	});
+
+	test("[REQ-05][REQ-07][REQ-08][CTR-06] C2-D3 & I-2 Option A: textBox/contextMenu exclude .xterm-helper-textarea and MenuBar Edit/Selection routes Copy, Paste, Find, Select all to focused Terminal", async () => {
+		setWorkspace(WS_PRIMARY);
+		installDefaultBackend();
+
+		// 1. `.xterm-helper-textarea` MUST NOT be misclassified as a plain HTML text box
+		const panel = makeEl("div");
+		panel.className = "term-panel";
+		const xtermWrap = makeEl("div");
+		xtermWrap.className = "term-xterm";
+		const helperTextarea = makeEl("textarea");
+		helperTextarea.className = "xterm-helper-textarea";
+		xtermWrap.appendChild(helperTextarea);
+		panel.appendChild(xtermWrap);
+
+		const findBar = makeEl("div");
+		findBar.className = "term-find-bar";
+		const findInput = makeEl("input");
+		findInput.type = "search";
+		findInput.className = "term-find-input";
+		findBar.appendChild(findInput);
+		panel.appendChild(findBar);
+
+		expect(menuBarMod.textBox(helperTextarea as unknown as Element)).toBeNull();
+		expect(menuBarMod.textBox(findInput as unknown as Element)).toBe(findInput as unknown as HTMLElement);
+		expect(menuBarMod.isTerminalFocus(helperTextarea as unknown as Element)).toBe(true);
+		// Find input inside `.term-panel` IS a real text box, so `isTerminalFocus` returns false
+		expect(menuBarMod.isTerminalFocus(findInput as unknown as Element)).toBe(false);
+
+		const ctxSrc = readSrc("src/view/contextMenu.ts");
+		expect(ctxSrc).toContain(".cm-content, .inputarea, .ime-text-area, .native-edit-context, .xterm-helper-textarea");
+
+		// 2. With a live active terminal (and ZERO open files in the editor), MenuBar Edit & Selection route to Terminal
+		const t1 = (await termMod.createTerminal("bash", "menu-shell"))!;
+		flush();
+		const rec = xtermRecords[0]!;
+		const editMenu = MENU_BAR.find((m) => m.name === "Edit")!;
+		const selMenu = MENU_BAR.find((m) => m.name === "Selection")!;
+
+		const leafMap = (entries: ReturnType<typeof menuBarMod.itemsOf>) =>
+			new Map(
+				entries
+					.filter((e): e is Extract<typeof e, { kind: "item" }> => e !== "separator" && e.kind === "item")
+					.map((e) => [e.label, e]),
+			);
+
+		const editNoSel = leafMap(menuBarMod.itemsOf(editMenu.entries, null, { inTerminal: true }));
+		expect(editNoSel.get("Undo")?.why).toBe("Not available in the terminal");
+		expect(editNoSel.get("Redo")?.why).toBe("Not available in the terminal");
+		expect(editNoSel.get("Cut")?.why).toBe("Not available in the terminal");
+		expect(editNoSel.get("Replace")?.why).toBe("Not available in the terminal");
+		expect(editNoSel.get("Toggle line comment")?.why).toBe("Not available in the terminal");
+		expect(editNoSel.get("Toggle block comment")?.why).toBe("Not available in the terminal");
+		expect(editNoSel.get("Copy")?.why).toBe("Select text in the terminal first");
+		expect(editNoSel.get("Paste")?.why).toBe("");
+		expect(editNoSel.get("Find")?.why).toBe("");
+
+		// Paste via MenuBar calls rt.term.paste() -> PTY write
+		clipboardReadImpl = async () => "menubar-paste\r\n";
+		editNoSel.get("Paste")!.run();
+		await Bun.sleep(10);
+		expect(rec.pastes).toEqual(["menubar-paste\r\n"]);
+
+		// Find via MenuBar opens Terminal Find
+		editNoSel.get("Find")!.run();
+		flush();
+		expect(termMod.terminalFindState().open).toBe(true);
+		termMod.closeTerminalFind();
+		flush();
+
+		// Selection -> Select all selects all terminal text; other Selection actions disabled
+		const selItems = leafMap(menuBarMod.itemsOf(selMenu.entries, null, { inTerminal: true }));
+		expect(selItems.get("Select all")?.why).toBe("");
+		expect(selItems.get("Join lines")?.why).toBe("Not available in the terminal");
+		selItems.get("Select all")!.run();
+		expect(rec.selectAllCalls).toBe(1);
+		expect(rec.selection).toBe("all-text");
+
+		// With selection active, Edit -> Copy is enabled
+		const editWithSel = leafMap(menuBarMod.itemsOf(editMenu.entries, null, { inTerminal: true }));
+		expect(editWithSel.get("Copy")?.why).toBe("");
+
+		// Once terminal exits, Edit -> Paste is disabled with "Terminal has exited"
+		pushServerEvent("terminalExit", { id: t1.id, exitCode: 0, signal: null });
+		flush();
+		const editExited = leafMap(menuBarMod.itemsOf(editMenu.entries, null, { inTerminal: true }));
+		expect(editExited.get("Paste")?.why).toBe("Terminal has exited");
+	});
+
+	test("[REQ-05][REQ-08][STATE-01] C2-D4: runCommand('terminal-find') from closed panel + auto-spawn retains Find focus without xterm stealing focus", async () => {
+		setWorkspace(WS_PRIMARY);
+		installDefaultBackend();
+		stateMod.setState((s) => {
+			s.settings.layout.bottom = false;
+			s.bottomView = "problems";
+		});
+		flush();
+
+		const stage = makeEl("div");
+		stage.className = "term-stage";
+		const findBar = makeEl("div");
+		findBar.className = "term-find-bar";
+		const findInput = makeEl("input");
+		findInput.className = "term-find-input";
+		findBar.appendChild(findInput);
+
+		// Invoke Terminal: Find while bottom panel is closed and 0 terminals exist
+		commandsMod.runCommand("terminal-find");
+		flush();
+		expect(stateMod.state.settings.layout.bottom).toBe(true);
+		expect(stateMod.state.bottomView).toBe("terminal");
+
+		let dispose = () => {};
+		try {
+			// Mount <Terminal /> immediately after terminal-find (triggers auto-spawn + mountTerminalIntoStage)
+			createRoot((d) => {
+				dispose = d;
+				termMod.Terminal({ initialStageEl: stage as any, initialFindInputEl: findInput as any });
+			});
+			flush();
+			await Bun.sleep(35);
+			flush();
+			await Promise.resolve();
+			await Promise.resolve();
+
+			expect(termMod.terminalFindState().open).toBe(true);
+			expect(xtermRecords.length).toBe(1);
+			// xterm MUST NOT have stolen focus while Find is open!
+			expect(xtermRecords[0]!.focused).toBe(0);
+			expect(document.activeElement).toBe(findInput as any);
+
+			// Closing Find returns focus cleanly into xterm
+			termMod.closeTerminalFind();
+			flush();
+			expect(termMod.terminalFindState().open).toBe(false);
+			expect(xtermRecords[0]!.focused).toBe(1);
+		} finally {
+			dispose();
+		}
+	});
+
+	test("[REQ-09][STATE-03][STATE-04][ERR-02] C2-D5: restartTerminal falls back to Primary after live secondary removal, aborts on mid-kill reset, and createTerminal suppresses stale catch toast", async () => {
+		setWorkspace(WS_MULTI);
+		installDefaultBackend();
+
+		// 1. Spawn in secondary folder, then remove secondary folder live from workspace
+		const tSec = (await termMod.createTerminal("bash", "Secondary", "/ws/secondary"))!;
+		expect(tSec.cwd).toBe("/ws/secondary");
+		stateMod.setState((s) => {
+			s.workspace = {
+				id: "/ws/primary",
+				root: "/ws/primary",
+				name: "primary",
+				folders: [{ path: "/ws/primary", name: "Primary", primary: true }],
+			};
+		});
+		flush();
+
+		backendCalls.length = 0;
+		await termMod.restartTerminal(tSec.id);
+		flush();
+		const restartCreate = backendCalls.find((c) => c.method === "terminalCreate");
+		expect(restartCreate).toBeDefined();
+		// Removed folder cwd MUST NOT be forwarded (falls back to Primary cwd: undefined)
+		expect((restartCreate!.args[0] as any)?.cwd).toBeUndefined();
+		expect(termMod.terminalCount()).toBe(1);
+
+		// 2. Full workspace reset while restartTerminal's killTerminal is in flight MUST abort with 0 terminalCreate calls
+		const liveTerm = (await termMod.createTerminal("bash", "MidKill"))!;
+		flush();
+		let resolveKill!: () => void;
+		backendCalls.length = 0;
+		rpcHandler = (method, args) => {
+			backendCalls.push({ method, args });
+			if (method === "terminalKill") {
+				return new Promise<void>((res) => {
+					resolveKill = res;
+				});
+			}
+			return null;
+		};
+		const restartPending = termMod.restartTerminal(liveTerm.id);
+		await Promise.resolve();
+		termMod.resetAllTerminalViews();
+		resolveKill();
+		await restartPending;
+		expect(backendCalls.some((c) => c.method === "terminalCreate")).toBe(false);
+
+		// 3. Rejected createTerminal after workspace reset MUST NOT emit stale error toast
+		let rejectCreate!: (e: Error) => void;
+		stateMod.setState((s) => {
+			s.messages = [];
+		});
+		flush();
+		rpcHandler = (method, args) => {
+			backendCalls.push({ method, args });
+			if (method === "terminalCreate") {
+				return new Promise((_res, rej) => {
+					rejectCreate = rej;
+				});
+			}
+			return null;
+		};
+		const failedCreate = termMod.createTerminal();
+		await Promise.resolve();
+		termMod.resetAllTerminalViews();
+		rejectCreate(new Error("no workspace open"));
+		expect(await failedCreate).toBeNull();
+		flush();
+		expect(stateMod.state.messages.length).toBe(0);
+	});
+
+	test("[REQ-10][STATE-04][STATE-06] I-1 Option A & C2-D6: full switch [A,B]->[A,C] while mounted keeps empty state, schemeRaf cancels on unmount, and commands.ts evaluates mac platform dynamically", async () => {
+		const wsAB: Workspace = {
+			id: "/ws/ab.ssl-workspace",
+			root: "/ws/a",
+			name: "AB",
+			folders: [
+				{ path: "/ws/a", name: "FolderA", primary: true },
+				{ path: "/ws/b", name: "FolderB" },
+			],
+		};
+		const wsAC: Workspace = {
+			id: "/ws/ac.ssl-workspace",
+			root: "/ws/a",
+			name: "AC",
+			folders: [
+				{ path: "/ws/a", name: "FolderA", primary: true },
+				{ path: "/ws/c", name: "FolderC" },
+			],
+		};
+		setWorkspace(wsAB);
+		installDefaultBackend();
+
+		let dispose = () => {};
+		try {
+			createRoot((d) => {
+				dispose = d;
+				termMod.Terminal();
+			});
+			flush();
+			await Bun.sleep(25);
+			flush();
+			expect(termMod.terminalCount()).toBe(1);
+			const createsBeforeSwitch = backendCalls.filter((c) => c.method === "terminalCreate").length;
+
+			// I-1 Option A: full workspace reset `[A, B] -> [A, C]` while <Terminal /> stays mounted clears terminals
+			// and remains on empty state with ZERO unsolicited auto-spawn
+			termMod.resetAllTerminalViews();
+			stateMod.setState((s) => {
+				s.workspace = wsAC;
+			});
+			flush();
+			await Bun.sleep(25);
+			flush();
+			expect(termMod.terminalCount()).toBe(0);
+			expect(backendCalls.filter((c) => c.method === "terminalCreate").length).toBe(createsBeforeSwitch);
+
+			// C2-D6: scheme change rAF scheduled right before unmount MUST be cancelled on dispose
+			expect(schemeListeners.size).toBeGreaterThanOrEqual(1);
+			const cancelledBefore = cancelledRafCount;
+			for (const fn of schemeListeners) fn();
+			dispose();
+			dispose = () => {};
+			expect(cancelledRafCount).toBeGreaterThan(cancelledBefore);
+		} finally {
+			dispose();
+		}
+
+		// C2-D6: commands.ts evaluates navigator.platform dynamically instead of freezing top-level onMac
+		try {
+			(globalThis as any).navigator.platform = "Linux x86_64";
+			expect(commandsMod.keymap()["alt+arrowleft"]).toBe("go-back");
+			expect(commandsMod.keymap()["cmd+-"]).toBeUndefined();
+
+			(globalThis as any).navigator.platform = "MacIntel";
+			expect(commandsMod.keymap()["alt+arrowleft"]).toBeUndefined();
+			expect(commandsMod.keymap()["cmd+-"]).toBe("zoom-out");
+			expect(commandsMod.keymap()["ctrl+-"]).toBe("go-back");
+			const resolvedMac = commandsMod.resolveCommandKey(
+				{ key: "-", code: "Minus", ctrlKey: false, metaKey: true, altKey: false, shiftKey: false },
+				commandsMod.keymap(),
+			);
+			expect(resolvedMac.id).toBe("zoom-out");
+		} finally {
+			(globalThis as any).navigator.platform = "Linux x86_64";
+		}
+	});
+
+	test("[REQ-03][REQ-04][REQ-05][REQ-13][REQ-15][ERR-09] Test-Honesty: mounted TerminalHeaderActions (Primary idx 1 + nested RO), live commands, and behavioral selftest()/selftestClose() error paths", async () => {
+		// 1. Mounted TerminalHeaderActions + Primary at index 1 + nested RO subfolder inside writable Primary
+		const wsNestedRo: Workspace = {
+			id: "/ws/nested.ssl-workspace",
+			root: "/ws/primary",
+			name: "NestedRO",
+			folders: [
+				{ path: "/ws/secondary", name: "Secondary" },
+				{ path: "/ws/primary", name: "Primary", primary: true },
+				{ path: "/ws/primary/vendor-ro", name: "VendorRO", readOnly: true },
+				{ path: "/ws/ref-ro", name: "RefLib", readOnly: true },
+			],
+		};
+		setWorkspace(wsNestedRo);
+		installDefaultBackend();
+
+		const t1 = (await termMod.createTerminal("bash", "Alpha", "/ws/primary"))!;
+		expect(t1.cwd).toBe("/ws/primary");
+		const t2 = (await termMod.createTerminal("sh", "Vendor", "/ws/primary/vendor-ro"))!;
+		pushServerEvent("terminalExit", { id: t2.id, exitCode: 2, signal: null });
+		flush();
+
+		let disposeHeader = () => {};
+		try {
+			createRoot((d) => {
+				disposeHeader = d;
+				termMod.TerminalHeaderActions();
+			});
+			flush();
+			await Bun.sleep(20);
+			flush();
+
+			const profileItems = termMod.buildTerminalProfileMenuItems();
+			expect(Array.isArray(profileItems)).toBe(true);
+			const labels = profileItems.filter((i) => i !== "separator").map((i) => i.label);
+			expect(labels).toContain("Alpha");
+			expect(labels).toContain("Vendor (exited)");
+			expect(labels).toContain("New bash (Default)");
+			expect(labels).toContain("New sh");
+			expect(labels).toContain("New Terminal in Secondary");
+			expect(labels).toContain("New Terminal in Primary");
+			expect(labels).toContain("New Terminal in VendorRO (Read-Only)");
+			expect(labels).toContain("New Terminal in RefLib (Read-Only)");
+
+			// Active terminal is t2 (exited) -> More menu disables Paste with "Terminal has exited"
+			const moreItems = termMod.buildTerminalMoreMenuItems();
+			expect(Array.isArray(moreItems)).toBe(true);
+			const pasteItem = moreItems.find((i) => i !== "separator" && i.label === "Paste");
+			expect(pasteItem && pasteItem !== "separator" && pasteItem.disabled).toBe(true);
+			expect(pasteItem && pasteItem !== "separator" && pasteItem.why).toBe("Terminal has exited");
+
+			// Switching via profile menu item activates Alpha (alive) -> Paste becomes enabled
+			const alphaItem = profileItems.find((i) => i !== "separator" && i.label === "Alpha");
+			if (alphaItem && alphaItem !== "separator") alphaItem.run();
+			flush();
+			const moreAlive = termMod.buildTerminalMoreMenuItems();
+			const pasteAlive = moreAlive.find((i) => i !== "separator" && i.label === "Paste");
+			expect(pasteAlive && pasteAlive !== "separator" && pasteAlive.disabled).toBe(false);
+		} finally {
+			disposeHeader();
+		}
+
+		// 2. Live commands: terminal toggle open/close & terminal-new single-spawn
+		termMod.resetAllTerminalViews();
+		backendCalls.length = 0;
+		stateMod.setState((s) => {
+			s.settings.layout.bottom = false;
+			s.bottomView = "problems";
+		});
+		flush();
+		commandsMod.runCommand("terminal");
+		flush();
+		expect(stateMod.state.settings.layout.bottom).toBe(true);
+		expect(stateMod.state.bottomView).toBe("terminal");
+		commandsMod.runCommand("terminal");
+		flush();
+		expect(stateMod.state.settings.layout.bottom).toBe(false);
+
+		commandsMod.runCommand("terminal-new");
+		await Bun.sleep(25);
+		flush();
+		expect(stateMod.state.settings.layout.bottom).toBe(true);
+		expect(stateMod.state.bottomView).toBe("terminal");
+		expect(backendCalls.filter((c) => c.method === "terminalCreate").length).toBe(1);
+
+		// 3. Real behavioral execution of selftest(): failing backend.files() caught -> selftestDone({ ok: false })
+		const doneReports: any[] = [];
+		stateMod.setState((s) => {
+			s.workspace = WS_PRIMARY;
+			s.info = {
+				app: "test",
+				host: "app",
+				lsp: { ok: true, path: "/fake/lsp", version: "1.0" },
+				opencode: { ok: false },
+				selftest: true,
+			};
+			s.lsp = { state: "running" };
+		});
+		flush();
+		rpcHandler = async (method, args) => {
+			if (method === "files") throw new Error("simulated workspace scan failure");
+			if (method === "selftestDone") {
+				doneReports.push(args[0]);
+				return undefined;
+			}
+			return null;
+		};
+		await selftestMod.selftest();
+		expect(doneReports.length).toBe(1);
+		expect(doneReports[0].ok).toBe(false);
+		expect(Array.isArray(doneReports[0].errors)).toBe(true);
+		expect(doneReports[0].errors.some((e: string) => e.includes("simulated workspace scan failure"))).toBe(true);
+
+		// 4. Real behavioral execution of selftestClose(): workspace with no .ssl file -> selftestNote({ stage: "failed" })
+		const closeNotes: any[] = [];
+		rpcHandler = async (method, args) => {
+			if (method === "files") return [];
+			if (method === "selftestNote") {
+				closeNotes.push(args[0]);
+				return undefined;
+			}
+			return null;
+		};
+		await selftestClose();
+		expect(closeNotes.length).toBeGreaterThanOrEqual(1);
+		expect(closeNotes.at(-1)?.stage).toBe("failed");
+		expect(String(closeNotes.at(-1)?.error ?? "")).toContain("no SSL file");
+		expect(await selftestMod.editorKeysCheck({} as any)).toEqual({ read: false });
+	}, 20_000);
 });
 
 // ============================================================================

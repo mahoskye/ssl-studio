@@ -13,7 +13,7 @@ import { review, openReview, type Check } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import { parseCustomAgentDocument, parsePromptFileDocument, parseSkillDocument, type AgentCustomizationsSnapshot } from "../../shared/agentCustomizations";
 import { isLocalModelRef, parseModelRef } from "../../shared/agentModels";
-import { activeDoc, activePath, applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, openFile, relativeInWorkspace, save, scriptsCameTo, setState, state, workspaceKey } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, save, scriptsCameTo, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { activeThreadWorkspaceKey, agent, ask, chatSessionEpoch, chooseModel, clearEntries, clearSavedThreads, currentModel, currentModelNow, deleteThread, effectiveAgentModels, interrupt, isSessionBreak, pinThread, resetChatSession, resume, safely, setAgent, start, startNewThread, stop, switchThread, syncWorkspaceThreads, type Entry } from "./store";
 import {
 	applySimpleUnifiedDiff,
@@ -62,7 +62,7 @@ export type AgentDraftOptions = {
 };
 
 /** Pending draft handed into AgentPanel from another panel (e.g. Plan handoffs, stale catalog reconciliation). */
-const [pendingDraft, setPendingDraft] = createSignal<(AgentDraftOptions & { text: string; originRoot: string; seq: number }) | null>(null);
+const [pendingDraft, setPendingDraft] = createSignal<(AgentDraftOptions & { text: string; originRoot: string; originResetEpoch: number; seq: number }) | null>(null);
 let draftSeq = 0;
 
 /** Opens the Agent panel and pre-fills the composer box with `text` (never auto-sends). */
@@ -71,6 +71,7 @@ export function openAgentWithDraft(text: string, opts?: AgentDraftOptions) {
 	setPendingDraft({
 		text,
 		originRoot: workspaceKey(snapshot(state).workspace) ?? "",
+		originResetEpoch: workspaceResetEpoch(),
 		cleanContext: opts?.cleanContext,
 		ticket: opts?.ticket,
 		attachFiles: opts?.attachFiles,
@@ -131,6 +132,7 @@ const [agentCtx, setAgentCtx] = createStore<AgentContextState>({
 	activeCustomAgent: null,
 });
 const [sentTick, setSentTick] = createSignal(0);
+const [wsResetTick, setWsResetTick] = createSignal(0);
 /** Synchronous preparing lock held across async context assembly before `ask()` sets `agent.busy`. */
 const [preparing, setPreparing] = createSignal(false);
 let preparingLock = false;
@@ -181,10 +183,73 @@ export function configuredPaidModelFor(
 	return !isLocalModelRef(modelRefStr, ownModels);
 }
 
-/** Builds the Export QuickPick menu items, omitting Primary-mutating doc targets when Primary is read-only (B6, Q4). */
-export function buildExportThreadItems(ticketKey: string, primaryRo: boolean) {
-	return [
-		...(!primaryRo
+/** Pure keyboard guard for composer Ctrl/Cmd+Enter send, ignoring active IME composition (C2-08, ADR 0034). */
+export function shouldSendOnComposerKeyDown(e: {
+	key: string;
+	ctrlKey?: boolean;
+	metaKey?: boolean;
+	isComposing?: boolean;
+	keyCode?: number;
+}): boolean {
+	if (e.isComposing || e.keyCode === 229) return false;
+	return e.key === "Enter" && Boolean(e.ctrlKey || e.metaKey);
+}
+
+/** True only while the same workspace identity remains open with no intervening full workspace reset (C2-01, C2-09). */
+function sameWorkspaceSession(startKey: string | null, startRoot: string | null, startResetEpoch: number): boolean {
+	if (workspaceResetEpoch() !== startResetEpoch) return false;
+	const wsNow = snapshot(state).workspace;
+	const curKey = workspaceKey(wsNow);
+	const curKeyCanon = curKey ? canonical(curKey) : null;
+	if (curKeyCanon === startKey) return true;
+	// Allow live in-place `Save Workspace As…` migration (Primary unchanged, thread key migrated).
+	const curRootCanon = wsNow?.root ? canonical(wsNow.root) : null;
+	return Boolean(startRoot && curRootCanon === startRoot && curKeyCanon !== null && activeThreadWorkspaceKey() === curKeyCanon);
+}
+
+/** Resolves the Primary project docs root (`docs/` or configured `project.docs`) for read-only subfolder checks (C2-02). */
+function primaryDocsRoot(ws: Workspace | null = state.workspace): string {
+	const root = ws?.root;
+	if (!root) return "";
+	const docsParts = (state.project?.docs ?? "docs").split(/[\\/]/).filter((part) => part && part !== ".");
+	return joinPath(root, ...docsParts);
+}
+
+type DocWriteArea = "specs" | "plans" | "tickets" | "decisions" | "questions" | "reference" | "snippets";
+
+/** Resolves the Primary target folder for a project-doc capture/export area (C2-02). */
+export function primaryDocTargetDir(area: DocWriteArea, ws: Workspace | null = state.workspace): string {
+	const root = ws?.root;
+	if (!root) return "";
+	if (area === "plans") {
+		const planParts = (state.project?.plans ?? "design").split(/[\\/]/).filter((part) => part && part !== ".");
+		return joinPath(root, ...planParts);
+	}
+	const docsDir = primaryDocsRoot(ws);
+	if (!docsDir) return "";
+	if (area === "specs") return joinPath(docsDir, DOC_FOLDERS.specs);
+	if (area === "tickets") return joinPath(docsDir, DOC_FOLDERS.tickets);
+	return joinPath(docsDir, DOC_FOLDERS.knowledge, area);
+}
+
+/** True when Primary OR the nested target doc folder (e.g. `docs/specs/`, `docs/knowledge/decisions/`) is read-only (C2-02). */
+export function isDocAreaReadOnly(area: DocWriteArea, ws: Workspace | null = state.workspace): boolean {
+	if (isPrimaryReadOnly(ws)) return true;
+	const dir = primaryDocTargetDir(area, ws);
+	return Boolean(dir && isPathReadOnly(dir, ws));
+}
+
+/** Builds the Export QuickPick menu items, omitting Primary or nested-RO doc targets while keeping Copy formatted thread (B6, Q4, C2-02). */
+export function buildExportThreadItems(
+	ticketKey: string,
+	primaryRo: boolean,
+	targetRo?: { question?: boolean; decision?: boolean; ticket?: boolean },
+) {
+	const questionRo = primaryRo || Boolean(targetRo?.question);
+	const decisionRo = primaryRo || Boolean(targetRo?.decision);
+	const ticketRo = primaryRo || Boolean(targetRo?.ticket);
+	const writeItems = [
+		...(!questionRo
 			? [
 					{
 						label: "Save as Question (docs/knowledge/questions/)",
@@ -192,30 +257,42 @@ export function buildExportThreadItems(ticketKey: string, primaryRo: boolean) {
 						detail: "Create a new knowledge-base Question note",
 						icon: "question" as const,
 					},
+				]
+			: []),
+		...(!decisionRo
+			? [
 					{
 						label: "Save as Decision ADR (docs/knowledge/decisions/)",
 						value: "decision" as const,
 						detail: "Create a numbered architecture/design Decision",
 						icon: "lightbulb" as const,
 					},
-					...(ticketKey
-						? [
-								{
-									label: `Append to ${ticketKey} ticket notes`,
-									value: "ticket" as const,
-									detail: `Append dated Q&A summary to ${ticketKey}`,
-									icon: "checklist" as const,
-								},
-							]
-						: []),
 				]
 			: []),
+		...(ticketKey && !ticketRo
+			? [
+					{
+						label: `Append to ${ticketKey} ticket notes`,
+						value: "ticket" as const,
+						detail: `Append dated Q&A summary to ${ticketKey}`,
+						icon: "checklist" as const,
+					},
+				]
+			: []),
+	];
+	const allLocked = writeItems.length === 0;
+	return [
+		...writeItems,
 		{
 			label: "Copy formatted thread as Markdown",
 			value: "copy" as const,
-			detail: primaryRo ? "Copy clean Q&A Markdown to clipboard (Primary folder is read-only)" : "Copy clean Q&A Markdown to clipboard",
+			detail: allLocked
+				? primaryRo
+					? "Copy clean Q&A Markdown to clipboard (Primary folder is read-only)"
+					: "Copy clean Q&A Markdown to clipboard (target document folders are read-only)"
+				: "Copy clean Q&A Markdown to clipboard",
 			icon: "copy" as const,
-			divide: !primaryRo,
+			divide: !allLocked,
 		},
 	];
 }
@@ -287,6 +364,36 @@ function ensureAgentWorkspace(): boolean {
 	setSentTick((n) => n + 1);
 	return true;
 }
+
+// Reset all module-level Agent context, draft, pending handoff, and preparing state on every full workspace
+// switch/close — including same-Primary `[A, B] -> [A, C]` and `A -> A` resets even while unmounted (C2-01).
+onWorkspaceFullReset(() => {
+	lastWorkspaceKey = null;
+	lastWorkspaceRoot = null;
+	preparingEpoch++;
+	preparingLock = false;
+	setPreparing(false);
+	setPendingDraft(null);
+	setActiveReplyIndex(undefined);
+	setDraft("");
+	setWithSelection(true);
+	setAgentCtx((s) => {
+		s.root = null;
+		s.pickedTicket = null;
+		s.withSchema = false;
+		s.withRefTables = false;
+		s.withRegistries = false;
+		s.withState = false;
+		s.withGitDiff = false;
+		s.withGoverningDocs = false;
+		s.attachedFiles = [];
+		s.attachedSkills = [];
+		s.activeCustomAgent = null;
+	});
+	sentContext = { session: null, root: null, hashes: new Map() };
+	setSentTick((n) => n + 1);
+	setWsResetTick((n) => n + 1);
+});
 
 /** How long the panel waits after a key or a cursor move before it works out its context again. */
 const CONTEXT_SETTLE_MS = 250;
@@ -810,15 +917,8 @@ async function runAskAbout(
 	// Reset delta tracker whenever starting a brand-new conversation session or switching workspaces.
 	const curKey = rawKey ? canonical(rawKey) : null;
 	const curRootCanon = root ? canonical(root) : null;
-	const sameWorkspace = () => {
-		const wsLatest = snapshot(state).workspace;
-		const k = workspaceKey(wsLatest);
-		const kCanon = k ? canonical(k) : null;
-		if (kCanon === curKey) return true;
-		// Allow live in-place `Save Workspace As…` migration while a turn is in flight (Primary unchanged, thread key migrated).
-		const rCanon = wsLatest?.root ? canonical(wsLatest.root) : null;
-		return Boolean(curRootCanon && rCanon === curRootCanon && kCanon !== null && activeThreadWorkspaceKey() === kCanon);
-	};
+	const startResetEpoch = workspaceResetEpoch();
+	const sameWorkspace = () => sameWorkspaceSession(curKey, curRootCanon, startResetEpoch);
 	const effectiveKey = () => {
 		const k = workspaceKey(snapshot(state).workspace);
 		return k ? canonical(k) : curKey;
@@ -977,13 +1077,18 @@ export function reviewTargetRefusal(rel: string, now: ReviewTarget, compared?: s
 
 /** Extracts the best fenced code/Markdown block (prompting when multiple blocks exist) and opens side-by-side ReviewView against a workspace file. */
 export async function reviewProposedEdit(replyText: string, preferredPath?: string) {
-	const root = state.workspace?.root;
+	const curWs = snapshot(state).workspace;
+	const root = curWs?.root;
 	if (!root) return notify("Open a folder first.");
+	const startRawKey = workspaceKey(curWs);
+	const startKey = startRawKey ? canonical(startRawKey) : null;
+	const startRoot = canonical(root);
+	const startReset = workspaceResetEpoch();
+	const stillSameWs = () => sameWorkspaceSession(startKey, startRoot, startReset);
 
 	const curActive = activePath() || "";
 	const openCur = preferredPath || curActive;
 	const candidates: { label: string; path: string }[] = [];
-	const curWs = snapshot(state).workspace;
 	if (openCur && isAllowedWorkspaceFile(openCur, curWs)) {
 		const tag = preferredPath && canonical(preferredPath) !== canonical(curActive) ? "(from turn)" : "(active file)";
 		candidates.push({ label: `${relativeInWorkspace(openCur, curWs)} ${tag}`, path: openCur });
@@ -992,7 +1097,7 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 	let targetPath = candidates[0]?.path ?? "";
 	if (candidates.length) {
 		const picked = await choose("Compare proposed reply against which file?", [candidates[0]!.label, PICK_OTHER]);
-		if (!picked) return;
+		if (!picked || !stillSameWs()) return;
 		if (picked === PICK_OTHER) targetPath = "";
 	}
 	if (!targetPath) {
@@ -1000,6 +1105,7 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 			title: "Select workspace file to diff against",
 			root,
 		});
+		if (!stillSameWs()) return;
 		const wsAfterPick = snapshot(state).workspace;
 		if (!chosen || !isInsideWorkspace(chosen.path, wsAfterPick)) return;
 		if (!isAllowedWorkspaceFile(chosen.path, wsAfterPick)) {
@@ -1010,6 +1116,7 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 
 	const rel = relativeInWorkspace(targetPath).replace(/\\/g, "/");
 	const target = await readReviewTarget(targetPath);
+	if (!stillSameWs()) return;
 	if ("refused" in target) return notify(reviewTargetRefusal(rel, target) ?? `${rel} could not be read.`, "error");
 	const original = target.text;
 	const targetLang = languageFor(targetPath).toLowerCase();
@@ -1032,7 +1139,7 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 				icon: c.block ? "file" : "note",
 			})),
 		});
-		if (picked === null) return;
+		if (picked === null || !stillSameWs()) return;
 		chosenBlock = extraction.choices[picked]?.block ?? null;
 	}
 
@@ -1111,13 +1218,16 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 			// may have stood open a while, and the file may have been edited, saved over or opened since.
 			const wsNow = snapshot(state).workspace;
 			const rootNow = wsNow?.root;
-			if (!wsNow || !rootNow || canonical(rootNow) !== canonical(root) || !isInsideWorkspace(targetPath, wsNow)) {
+			if (!stillSameWs() || !wsNow || !rootNow || canonical(rootNow) !== startRoot || !isInsideWorkspace(targetPath, wsNow)) {
 				throw new Error("The workspace changed while this proposal was open. Nothing was written.");
 			}
 			if (isPathReadOnly(targetPath, wsNow)) {
 				throw new Error(`${rel} is inside a read-only workspace folder. Nothing was written.`);
 			}
 			const stale = reviewTargetRefusal(rel, await readReviewTarget(targetPath), original);
+			if (!stillSameWs()) {
+				throw new Error("The workspace changed while this proposal was open. Nothing was written.");
+			}
 			if (stale) throw new Error(stale);
 			if (documents.get(key)) {
 				if (!applyText(key, final)) {
@@ -1181,29 +1291,46 @@ async function saveReplyAsSpec(replyText: string, ticketKey?: string): Promise<s
 		notify("Cannot save a spec because the Primary workspace folder is read-only.", "error");
 		return null;
 	}
+	const docsParts = (state.project.docs ?? "docs").split(/[\\/]/).filter((part) => part && part !== ".");
+	const specsDir = joinPath(root, ...docsParts, DOC_FOLDERS.specs);
+	if (isPathReadOnly(specsDir, ws)) {
+		notify("Cannot save a spec because docs/specs/ is read-only.", "error");
+		return null;
+	}
+	const startRawKey = workspaceKey(ws);
+	const startKey = startRawKey ? canonical(startRawKey) : null;
+	const startRoot = canonical(root);
+	const startReset = workspaceResetEpoch();
+	const stillSameWs = () => sameWorkspaceSession(startKey, startRoot, startReset);
 	const headingMatch = /^#\s+([^\r\n]+)/m.exec(replyText.trim());
 	const defaultTitle = headingMatch ? headingMatch[1]!.trim() : "";
 	const title = (await askDialog("Spec title", defaultTitle))?.trim();
-	if (!title || snapshot(state).workspace?.root !== root) return null;
+	if (!title || !stillSameWs()) return null;
 	const fileSlug = slug(title);
 	if (!fileSlug) {
 		notify("Give the spec a title with at least one letter or digit.", "error");
 		return null;
 	}
-	const docsParts = (state.project.docs ?? "docs").split(/[\\/]/).filter((part) => part && part !== ".");
-	const specsDir = joinPath(root, ...docsParts, DOC_FOLDERS.specs);
 	const dest = joinPath(specsDir, `${fileSlug}.md`);
+	if (isPathReadOnly(dest, snapshot(state).workspace)) {
+		notify("Cannot save a spec because its destination folder is read-only.", "error");
+		return null;
+	}
 	if (await fileExists(dest)) {
-		if (snapshot(state).workspace?.root !== root) return null;
+		if (!stillSameWs()) return null;
 		const OPEN_EXISTING = "Open existing spec";
 		const picked = await choose(`${relativeTo(root, dest)} already exists.`, [OPEN_EXISTING]);
-		if (picked === OPEN_EXISTING && snapshot(state).workspace?.root === root) {
+		if (picked === OPEN_EXISTING && stillSameWs()) {
 			await openFile(dest, { keep: true });
 			return dest;
 		}
 		return null;
 	}
-	if (snapshot(state).workspace?.root !== root) return null;
+	if (!stillSameWs()) return null;
+	if (isPrimaryReadOnly(snapshot(state).workspace) || isPathReadOnly(dest, snapshot(state).workspace)) {
+		notify("Cannot save a spec because its destination folder is read-only.", "error");
+		return null;
+	}
 	const linkedTicket = ticketKey?.trim() || state.settings.activeTicket?.trim() || ticketAtHand() || "";
 	const fmLines = [
 		"---",
@@ -1222,6 +1349,7 @@ async function saveReplyAsSpec(replyText: string, ticketKey?: string): Promise<s
 		notify(String(e?.message ?? e), "error");
 		return null;
 	}
+	if (!stillSameWs()) return null;
 	setState((s) => { s.treeVersion += 1; });
 	refreshDocAudit();
 	await openFile(dest, { keep: true });
@@ -1281,6 +1409,15 @@ function EntryView(props: { entry: Entry }) {
 		const allDocs = docs().filter((d) => d.exists && !isCatalog(d));
 		const plans = allDocs.filter((d) => d.group === "plans" && d.path.toLowerCase().endsWith(".plan.json"));
 		if (!plans.length) return notify("No .plan.json files exist in this project yet. Create one with New plan… first.");
+		const writablePlans = plans.filter((p) => !isPathReadOnly(p.path, ws));
+		if (!writablePlans.length) {
+			return notify("Cannot add tests because the plan folder is read-only.", "error");
+		}
+		const startRawKey = workspaceKey(ws);
+		const startKey = startRawKey ? canonical(startRawKey) : null;
+		const startRoot = canonical(root);
+		const startReset = workspaceResetEpoch();
+		const stillSameWs = () => sameWorkspaceSession(startKey, startRoot, startReset);
 
 		const curTicket = activeTicketForReply().toLowerCase();
 		const govPaths = new Set(
@@ -1288,7 +1425,7 @@ function EntryView(props: { entry: Entry }) {
 				canonical(g.file.path),
 			),
 		);
-		const orderedPlans = [...plans].sort((a, b) => {
+		const orderedPlans = [...writablePlans].sort((a, b) => {
 			const aGov = govPaths.has(canonical(a.path)) ? 0 : 1;
 			const bGov = govPaths.has(canonical(b.path)) ? 0 : 1;
 			const aTkt = curTicket && (a.ticket?.toLowerCase() === curTicket || a.tickets?.some((t) => t.toLowerCase() === curTicket)) ? 0 : 1;
@@ -1307,7 +1444,10 @@ function EntryView(props: { entry: Entry }) {
 				icon: "graph",
 			})),
 		});
-		if (!pickedPlan || snapshot(state).workspace?.root !== root) return;
+		if (!pickedPlan || !stillSameWs()) return;
+		if (isPathReadOnly(pickedPlan.path, snapshot(state).workspace)) {
+			return notify(`Cannot update ${baseName(pickedPlan.path)} because it is inside a read-only workspace folder.`, "error");
+		}
 
 		let selectedTests: ExtractedPlanTestCase[] = candidates;
 		if (candidates.length > 1) {
@@ -1324,15 +1464,18 @@ function EntryView(props: { entry: Entry }) {
 				initialSelected: candidates,
 				confirmLabel: "Add tests",
 			});
-			if (!picked || !picked.length || snapshot(state).workspace?.root !== root) return;
+			if (!picked || !picked.length || !stillSameWs()) return;
 			selectedTests = picked;
 		}
 
 		const key = canonical(pickedPlan.path);
 		const open = documents.get(key);
 		const raw = open ? open.model.getValue() : await backend.read(pickedPlan.path).then((r) => (r.binary ? null : r.text), () => null);
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!stillSameWs()) return;
 		if (raw === null) return notify(`Could not read ${baseName(pickedPlan.path)}.`, "error");
+		if (isPathReadOnly(pickedPlan.path, snapshot(state).workspace)) {
+			return notify(`Cannot update ${baseName(pickedPlan.path)} because it is inside a read-only workspace folder.`, "error");
+		}
 		const parsed = parsePlan(raw);
 		if (!parsed.plan) return notify(`Could not parse ${baseName(pickedPlan.path)}: ${parsed.error}`, "error");
 
@@ -1365,20 +1508,29 @@ function EntryView(props: { entry: Entry }) {
 			if (clean) await save(key, { format: false });
 		} else {
 			await backend.historyKeep(pickedPlan.path).catch(() => {});
+			if (!stillSameWs()) return;
 			await backend.write(pickedPlan.path, printed);
 			historyChanged.fire(key);
 		}
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!stillSameWs()) return;
 		setState((s) => { s.treeVersion += 1; });
 		await openFile(pickedPlan.path, { keep: true });
 		notify(`Added ${added} test ${added === 1 ? "case" : "cases"} to ${baseName(pickedPlan.path)}.`);
 	};
 	const saveReplySnippet = async () => {
-		if (isPrimaryReadOnly(snapshot(state).workspace)) {
+		const ws = snapshot(state).workspace;
+		if (isPrimaryReadOnly(ws)) {
 			return notify("Cannot save a snippet because the Primary workspace folder is read-only.", "error");
+		}
+		if (isDocAreaReadOnly("snippets", ws)) {
+			return notify("Cannot save a snippet because docs/knowledge/snippets/ is read-only.", "error");
 		}
 		const blocks = replyCodeBlocks();
 		if (!blocks.length) return;
+		const startRawKey = workspaceKey(ws);
+		const startKey = startRawKey ? canonical(startRawKey) : null;
+		const startRoot = ws?.root ? canonical(ws.root) : null;
+		const startReset = workspaceResetEpoch();
 		const chosen =
 			blocks.length === 1
 				? blocks[0]!
@@ -1398,7 +1550,11 @@ function EntryView(props: { entry: Entry }) {
 							};
 						}),
 					});
-		if (chosen) await saveAsSnippet(chosen.code, chosen.lang);
+		if (!chosen || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
+		if (isDocAreaReadOnly("snippets", snapshot(state).workspace)) {
+			return notify("Cannot save a snippet because docs/knowledge/snippets/ is read-only.", "error");
+		}
+		await saveAsSnippet(chosen.code, chosen.lang);
 	};
 	const answerOpenQuestion = async () => {
 		const ws = snapshot(state).workspace;
@@ -1407,12 +1563,21 @@ function EntryView(props: { entry: Entry }) {
 		if (isPrimaryReadOnly(ws)) return notify("Cannot record an answer because the Primary workspace folder is read-only.", "error");
 		const questions = openQuestionsForTicket();
 		if (!questions.length) return;
-		let target: DocFile | null = questions[0]!;
-		if (questions.length > 1) {
+		const writableQuestions = questions.filter((q) => !isPathReadOnly(q.path, ws));
+		if (!writableQuestions.length) {
+			return notify("Cannot record an answer because the question document is in a read-only workspace folder.", "error");
+		}
+		const startRawKey = workspaceKey(ws);
+		const startKey = startRawKey ? canonical(startRawKey) : null;
+		const startRoot = canonical(root);
+		const startReset = workspaceResetEpoch();
+		const stillSameWs = () => sameWorkspaceSession(startKey, startRoot, startReset);
+		let target: DocFile | null = writableQuestions[0]!;
+		if (writableQuestions.length > 1) {
 			target = await quickPick<DocFile>({
 				title: `Answer which open question for ${activeTicketForReply()}?`,
 				placeholder: "Filter open questions by title or file name…",
-				items: questions.map((q) => ({
+				items: writableQuestions.map((q) => ({
 					label: q.title || q.name,
 					value: q,
 					icon: "question" as const,
@@ -1422,16 +1587,22 @@ function EntryView(props: { entry: Entry }) {
 				})),
 			});
 		}
-		if (!target || snapshot(state).workspace?.root !== root) return;
+		if (!target || !stillSameWs()) return;
+		if (isPathReadOnly(target.path, snapshot(state).workspace)) {
+			return notify("Cannot record an answer because the question document is in a read-only workspace folder.", "error");
+		}
 		const WRITE_MARK = "Write answer & mark answered";
 		const WRITE_ONLY = "Write answer only";
 		const action = await choose(`Write this reply into "## Answer" of ${target.title || target.name}?`, [WRITE_MARK, WRITE_ONLY]);
-		if (!action || snapshot(state).workspace?.root !== root) return;
+		if (!action || !stillSameWs()) return;
 		const key = canonical(target.path);
 		const open = documents.get(key);
 		const cur = open ? open.model.getValue() : await backend.read(target.path).then((r) => (r.binary ? null : r.text), () => null);
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!stillSameWs()) return;
 		if (cur === null) return notify("Could not read the question document.", "error");
+		if (isPathReadOnly(target.path, snapshot(state).workspace)) {
+			return notify("Cannot record an answer because the question document is in a read-only workspace folder.", "error");
+		}
 		const { text: next, unmarked } = answeredQuestion(cur, props.entry.text, action === WRITE_MARK);
 		if (open) {
 			const clean = !state.dirty[key];
@@ -1441,10 +1612,11 @@ function EntryView(props: { entry: Entry }) {
 			if (clean) await save(key, { format: false });
 		} else {
 			await backend.historyKeep(target.path).catch(() => {});
+			if (!stillSameWs()) return;
 			await backend.write(target.path, next);
 			historyChanged.fire(key);
 		}
-		if (snapshot(state).workspace?.root !== root) return;
+		if (!stillSameWs()) return;
 		setState((s) => { s.treeVersion += 1; });
 		refreshDocAudit();
 		await openFile(target.path, { keep: true });
@@ -1452,7 +1624,28 @@ function EntryView(props: { entry: Entry }) {
 		else notify(`Recorded answer in ${target.title || baseName(target.path)}.`);
 	};
 	const primaryReadOnly = () => isPrimaryReadOnly(state.workspace);
-	const roTip = (fallback: string) => (primaryReadOnly() ? "Primary workspace folder is read-only." : fallback);
+	const areaLocked = (area: DocWriteArea) => isDocAreaReadOnly(area, state.workspace);
+	const plansLocked = () => {
+		const ws = state.workspace;
+		if (isPrimaryReadOnly(ws)) return true;
+		const plans = docs().filter((d) => d.exists && !isCatalog(d) && d.group === "plans" && d.path.toLowerCase().endsWith(".plan.json"));
+		return plans.length ? plans.every((p) => isPathReadOnly(p.path, ws)) : isDocAreaReadOnly("plans", ws);
+	};
+	const catalogsLocked = () => primaryReadOnly() || Boolean(primaryDocsRoot(state.workspace) && isPathReadOnly(primaryDocsRoot(state.workspace), state.workspace));
+	const questionsLocked = () => {
+		const ws = state.workspace;
+		if (isPrimaryReadOnly(ws)) return true;
+		const qs = openQuestionsForTicket();
+		return qs.length ? qs.every((q) => isPathReadOnly(q.path, ws)) : isDocAreaReadOnly("questions", ws);
+	};
+	const ticketTargetLocked = (key: string) => {
+		const ws = state.workspace;
+		if (isPrimaryReadOnly(ws)) return true;
+		const doc = docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase());
+		return doc ? isPathReadOnly(doc.path, ws) : isDocAreaReadOnly("tickets", ws);
+	};
+	const roTipFor = (locked: boolean, fallback: string) =>
+		locked ? (primaryReadOnly() ? "Primary workspace folder is read-only." : "Target document folder is read-only.") : fallback;
 	return (
 		<div class={["entry", props.entry.role, { streaming: Boolean(props.entry.streaming) }]} aria-busy={props.entry.streaming ? "true" : undefined}>
 			<Show when={props.entry.role === "agent"} fallback={<pre>{props.entry.text}</pre>}>
@@ -1469,41 +1662,41 @@ function EntryView(props: { entry: Entry }) {
 							<button
 								type="button"
 								class="link"
-								disabled={primaryReadOnly()}
-								title={roTip(`Add ${extractedTests().length} extracted test ${extractedTests().length === 1 ? "case" : "cases"} to a .plan.json`)}
+								disabled={plansLocked()}
+								title={roTipFor(plansLocked(), `Add ${extractedTests().length} extracted test ${extractedTests().length === 1 ? "case" : "cases"} to a .plan.json`)}
 								onClick={() => void safely("Could not add tests to plan", () => addReplyToPlanTests())}
 							>
 								Add to Plan tests…
 							</button>
 						</Show>
 						<Show when={hasCatalogDrift()}>
-							<button type="button" class="link" disabled={primaryReadOnly()} title={roTip("Apply Update catalogs now (manual ADR 0031 reconciliation)")} onClick={() => void safely("Could not update catalogs", () => updateCatalogs())}>
+							<button type="button" class="link" disabled={catalogsLocked()} title={roTipFor(catalogsLocked(), "Apply Update catalogs now (manual ADR 0031 reconciliation)")} onClick={() => void safely("Could not update catalogs", () => updateCatalogs())}>
 								Update catalogs
 							</button>
 						</Show>
 						<Show when={replyCodeBlocks().length > 0}>
-							<button type="button" class="link" disabled={primaryReadOnly()} title={roTip("Save code block as a kept snippet in docs/knowledge/snippets/")} onClick={() => void safely("Could not save snippet", () => saveReplySnippet())}>
+							<button type="button" class="link" disabled={areaLocked("snippets")} title={roTipFor(areaLocked("snippets"), "Save code block as a kept snippet in docs/knowledge/snippets/")} onClick={() => void safely("Could not save snippet", () => saveReplySnippet())}>
 								Save as Snippet
 							</button>
 						</Show>
-						<button type="button" class="link" disabled={primaryReadOnly()} title={roTip("Save this reply as a Spec in docs/specs/ linked to the active ticket")} onClick={() => void safely("Could not save spec", () => saveReplyAsSpec(props.entry.text, activeTicketForReply() || undefined))}>
+						<button type="button" class="link" disabled={areaLocked("specs")} title={roTipFor(areaLocked("specs"), "Save this reply as a Spec in docs/specs/ linked to the active ticket")} onClick={() => void safely("Could not save spec", () => saveReplyAsSpec(props.entry.text, activeTicketForReply() || undefined))}>
 							Save as Spec…
 						</button>
-						<button type="button" class="link" disabled={primaryReadOnly()} title={roTip("Save this reply as a Decision ADR")} onClick={() => void safely("Could not save decision", () => promoteToKnowledge("decisions", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
+						<button type="button" class="link" disabled={areaLocked("decisions")} title={roTipFor(areaLocked("decisions"), "Save this reply as a Decision ADR")} onClick={() => void safely("Could not save decision", () => promoteToKnowledge("decisions", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
 							Save as Decision
 						</button>
-						<button type="button" class="link" disabled={primaryReadOnly()} title={roTip("Save this reply as a Question")} onClick={() => void safely("Could not save question", () => promoteToKnowledge("questions", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
+						<button type="button" class="link" disabled={areaLocked("questions")} title={roTipFor(areaLocked("questions"), "Save this reply as a Question")} onClick={() => void safely("Could not save question", () => promoteToKnowledge("questions", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
 							Save as Question
 						</button>
-						<button type="button" class="link" disabled={primaryReadOnly()} title={roTip("Save this reply as a Reference note")} onClick={() => void safely("Could not save note", () => promoteToKnowledge("reference", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
+						<button type="button" class="link" disabled={areaLocked("reference")} title={roTipFor(areaLocked("reference"), "Save this reply as a Reference note")} onClick={() => void safely("Could not save note", () => promoteToKnowledge("reference", { body: props.entry.text, ticket: activeTicketForReply() || undefined, codePath: entryCode() }))}>
 							Save as Note
 						</button>
 						<Show when={openQuestionsForTicket().length > 0}>
 							<button
 								type="button"
 								class="link"
-								disabled={primaryReadOnly()}
-								title={roTip(`Write this reply into ## Answer for an open question on ${activeTicketForReply()}`)}
+								disabled={questionsLocked()}
+								title={roTipFor(questionsLocked(), `Write this reply into ## Answer for an open question on ${activeTicketForReply()}`)}
 								onClick={() => void safely("Could not record answer", () => answerOpenQuestion())}
 							>
 								Answer open question…
@@ -1511,7 +1704,7 @@ function EntryView(props: { entry: Entry }) {
 						</Show>
 						<Show when={activeTicketForReply()}>
 							{(key) => (
-								<button type="button" class="link" disabled={primaryReadOnly()} title={roTip(`Append this reply as a dated note on ${key()}`)} onClick={() => void safely("Could not append note to ticket", () => appendNoteToTicket(key(), props.entry.text))}>
+								<button type="button" class="link" disabled={ticketTargetLocked(key())} title={roTipFor(ticketTargetLocked(key()), `Append this reply as a dated note on ${key()}`)} onClick={() => void safely("Could not append note to ticket", () => appendNoteToTicket(key(), props.entry.text))}>
 									Append to {key()}
 								</button>
 							)}
@@ -1547,7 +1740,7 @@ export function AgentPanel() {
 		void resume();
 	});
 	createEffect(
-		() => [workspaceKey(state.workspace), state.workspace?.root, state.workspace?.folders?.map((f) => f.path).join("\0") ?? ""] as const,
+		() => [workspaceKey(state.workspace), state.workspace?.root, state.workspace?.folders?.map((f) => f.path).join("\0") ?? "", wsResetTick()] as const,
 		() => {
 			ensureAgentWorkspace();
 		},
@@ -1570,8 +1763,11 @@ export function AgentPanel() {
 			if (!handed) return;
 			let cancelled = false;
 			let awaitingConfirm = false;
+			const stillOriginWs = () =>
+				workspaceResetEpoch() === handed.originResetEpoch &&
+				(workspaceKey(snapshot(state).workspace) ?? "") === handed.originRoot;
 			void (async () => {
-				if ((workspaceKey(snapshot(state).workspace) ?? "") !== handed.originRoot) {
+				if (!stillOriginWs()) {
 					setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
 					return;
 				}
@@ -1582,19 +1778,19 @@ export function AgentPanel() {
 					const picked = await choose("Replace your current Agent draft?", [REPLACE]);
 					awaitingConfirm = false;
 					if (cancelled) return;
-					if (picked !== REPLACE || (workspaceKey(snapshot(state).workspace) ?? "") !== handed.originRoot) {
+					if (picked !== REPLACE || !stillOriginWs()) {
 						setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
 						return;
 					}
 				}
-				if (cancelled || (workspaceKey(snapshot(state).workspace) ?? "") !== handed.originRoot) {
+				if (cancelled || !stillOriginWs()) {
 					setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
 					return;
 				}
 				setPendingDraft((cur) => (cur?.seq === handed.seq ? null : cur));
 				ensureAgentWorkspace();
 				const curWs = snapshot(state).workspace;
-				if ((workspaceKey(curWs) ?? "") !== handed.originRoot) return;
+				if (!stillOriginWs()) return;
 				const nextFiles: { path: string; rel: string }[] = [];
 				if (curWs && handed.attachFiles?.length) {
 					const seen = new Set<string>();
@@ -1911,8 +2107,13 @@ export function AgentPanel() {
 		return { tokens, chars, warn, droppedCount, summary: parts.length ? parts.join(" + ") : "No context attached yet" };
 	});
 	const pickContextFile = async () => {
-		const root = snapshot(state).workspace?.root;
+		const startWs = snapshot(state).workspace;
+		const root = startWs?.root;
 		if (!root) return notify("Open a folder first.");
+		const startRawKey = workspaceKey(startWs);
+		const startKey = startRawKey ? canonical(startRawKey) : null;
+		const startRoot = canonical(root);
+		const startReset = workspaceResetEpoch();
 		const curAttached = snapshot(agentCtx).attachedFiles;
 		const already = new Set(curAttached.map((f) => canonical(f.path)));
 		const ticketFiles = (activeTicketDoc()?.ticketFiles ?? []).filter(
@@ -1925,8 +2126,9 @@ export function AgentPanel() {
 			pinnedLabel: ticket() || "Ticket",
 			exclude: curAttached.map((f) => f.path),
 		});
-		if (!picked || snapshot(state).workspace?.root !== root || !isInsideWorkspace(picked.path, snapshot(state).workspace)) return;
+		if (!picked || unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
 		const wsNow = snapshot(state).workspace;
+		if (!wsNow || !isInsideWorkspace(picked.path, wsNow)) return;
 		const owner = folderForPath(picked.path, wsNow);
 		const ownerRel = owner ? relativeTo(owner.path, picked.path).replace(/\\/g, "/") : relativeInWorkspace(picked.path, wsNow).replace(/\\/g, "/");
 		if (!isAllowedContextPath(ownerRel)) {
@@ -1988,7 +2190,11 @@ export function AgentPanel() {
 		if (result.send === null) return;
 		toEnd();
 		ensureAgentWorkspace();
-		const sendKey = workspaceKey(snapshot(state).workspace) ?? "";
+		const sendWs = snapshot(state).workspace;
+		const sendRawKey = workspaceKey(sendWs);
+		const sendKey = sendRawKey ? canonical(sendRawKey) : null;
+		const sendRoot = sendWs?.root ? canonical(sendWs.root) : null;
+		const sendReset = workspaceResetEpoch();
 		const ctx = snapshot(agentCtx);
 		const targetTicket = ctx.pickedTicket === null ? resolvedAutoTicketNow() : ctx.pickedTicket;
 		const sendWork = Boolean(targetTicket) && (ctx.pickedTicket !== null || untrack(withWork));
@@ -2004,7 +2210,7 @@ export function AgentPanel() {
 					},
 				}),
 			);
-			if (!sent && !untrack(draft).trim() && (workspaceKey(snapshot(state).workspace) ?? "") === sendKey) {
+			if (!sent && !untrack(draft).trim() && sameWorkspaceSession(sendKey, sendRoot, sendReset)) {
 				setDraft(result.send!);
 			}
 		})();
@@ -2024,12 +2230,16 @@ export function AgentPanel() {
 	};
 	const clearConversation = async () => {
 		if (isBusy()) return;
-		const expectedKey = workspaceKey(snapshot(state).workspace) ?? "";
+		const startWs = snapshot(state).workspace;
+		const startRawKey = workspaceKey(startWs);
+		const startKey = startRawKey ? canonical(startRawKey) : null;
+		const startRoot = startWs?.root ? canonical(startWs.root) : null;
+		const startReset = workspaceResetEpoch();
 		if (agent.entries.length > 0) {
 			const CLEAR = "Clear conversation";
 			if ((await choose("Clear the current conversation view? Saved conversations stay in History.", [CLEAR], { danger: CLEAR })) !== CLEAR) return;
 		}
-		if ((workspaceKey(snapshot(state).workspace) ?? "") !== expectedKey || isBusy()) return;
+		if (unmounted || !sameWorkspaceSession(startKey, startRoot, startReset) || isBusy()) return;
 		sentContext = { session: null, root: lastWorkspaceKey, hashes: new Map() };
 		setSentTick((n) => n + 1);
 		clearEntries();
@@ -2044,8 +2254,13 @@ export function AgentPanel() {
 	};
 	const openThreadHistory = async () => {
 		if (isBusy()) return notify("Wait for the current reply to finish before switching conversations.");
-		const expectedKey = workspaceKey(snapshot(state).workspace) ?? "";
-		const stillValid = () => (workspaceKey(snapshot(state).workspace) ?? "") === expectedKey && !isBusy();
+		const startWs = snapshot(state).workspace;
+		const startRawKey = workspaceKey(startWs);
+		const startKey = startRawKey ? canonical(startRawKey) : null;
+		const startRoot = startWs?.root ? canonical(startWs.root) : null;
+		const startReset = workspaceResetEpoch();
+		const stillSameWs = () => !unmounted && sameWorkspaceSession(startKey, startRoot, startReset);
+		const stillValid = () => stillSameWs() && !isBusy();
 		const threads = agent.threads;
 		if (!threads.length) return notify("No saved conversations for this workspace yet.");
 		const activeThread = agent.activeThreadId ? threads.find((t) => t.id === agent.activeThreadId) : undefined;
@@ -2106,7 +2321,7 @@ export function AgentPanel() {
 		if (picked === TOGGLE_PIN && activeThread) {
 			const nextPinned = !activeThread.pinned;
 			const ok = await pinThread(activeThread.id, nextPinned);
-			if (ok && (workspaceKey(snapshot(state).workspace) ?? "") === expectedKey) {
+			if (ok && stillSameWs()) {
 				notify(nextPinned ? "Pinned current conversation." : "Unpinned current conversation.");
 			}
 			return;
@@ -2116,7 +2331,7 @@ export function AgentPanel() {
 			if ((await choose(`Delete "${activeThread.title}" from workspace history?`, [DELETE], { danger: DELETE })) !== DELETE) return;
 			if (!stillValid()) return;
 			const ok = await deleteThread(activeThread.id);
-			if (ok && (workspaceKey(snapshot(state).workspace) ?? "") === expectedKey) {
+			if (ok && stillSameWs()) {
 				sentContext = { session: null, root: lastWorkspaceKey, hashes: new Map() };
 				setSentTick((n) => n + 1);
 				notify("Deleted conversation from workspace history.");
@@ -2159,37 +2374,71 @@ export function AgentPanel() {
 		toEnd();
 	};
 	const exportThread = async () => {
+		const startWs = snapshot(state).workspace;
+		const startRawKey = workspaceKey(startWs);
+		const startKey = startRawKey ? canonical(startRawKey) : null;
+		const startRoot = startWs?.root ? canonical(startWs.root) : null;
+		const startReset = workspaceResetEpoch();
 		const key = ticket() || state.settings.activeTicket?.trim() || ticketAtHand() || "";
 		const md = formatAgentThreadMarkdown(agent.entries, { ticket: key || undefined });
 		if (!md) return notify("There is no conversation to export yet.");
-		const primaryRo = isPrimaryReadOnly(snapshot(state).workspace);
+		const primaryRo = isPrimaryReadOnly(startWs);
+		const ticketDoc = key
+			? docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase())
+			: undefined;
+		const targetRo = {
+			question: isDocAreaReadOnly("questions", startWs),
+			decision: isDocAreaReadOnly("decisions", startWs),
+			ticket: Boolean(key) && (ticketDoc ? isPathReadOnly(ticketDoc.path, startWs) : isDocAreaReadOnly("tickets", startWs)),
+		};
+		const items = buildExportThreadItems(key, primaryRo, targetRo);
+		const allWritesLocked = items.length === 1;
 		const picked = await quickPick<"question" | "decision" | "ticket" | "copy">({
 			title: "Export Agent conversation",
-			placeholder: primaryRo ? "Primary folder is read-only — copy formatted Markdown…" : "Choose where to save this conversation…",
-			items: buildExportThreadItems(key, primaryRo),
+			placeholder: allWritesLocked
+				? primaryRo
+					? "Primary folder is read-only — copy formatted Markdown…"
+					: "Target document folders are read-only — copy formatted Markdown…"
+				: "Choose where to save this conversation…",
+			items,
 		});
-		if (!picked) return;
+		if (!picked || unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
 		if (picked === "copy") {
 			await (await import("../commands")).copyText(md, "Copied formatted Agent thread.");
 			return;
 		}
-		if (isPrimaryReadOnly(snapshot(state).workspace)) {
+		const wsNow = snapshot(state).workspace;
+		if (isPrimaryReadOnly(wsNow)) {
 			return notify("Cannot write to the Primary workspace folder because it is read-only.", "error");
 		}
 		if (picked === "question") {
+			if (isDocAreaReadOnly("questions", wsNow)) {
+				return notify("Cannot save a Question because docs/knowledge/questions/ is read-only.", "error");
+			}
 			await promoteToKnowledge("questions", { body: md, ticket: key || undefined });
 		} else if (picked === "decision") {
+			if (isDocAreaReadOnly("decisions", wsNow)) {
+				return notify("Cannot save a Decision because docs/knowledge/decisions/ is read-only.", "error");
+			}
 			await promoteToKnowledge("decisions", { body: md, ticket: key || undefined });
 		} else if (picked === "ticket" && key) {
+			const curTicketDoc = docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase());
+			if (curTicketDoc ? isPathReadOnly(curTicketDoc.path, wsNow) : isDocAreaReadOnly("tickets", wsNow)) {
+				return notify(`Cannot append to ${key} because its ticket folder is read-only.`, "error");
+			}
 			await appendNoteToTicket(key, md);
 		}
 	};
 	const loadKeptPrompt = (file: DocFile) => {
-		const expectedKey = workspaceKey(snapshot(state).workspace) ?? "";
+		const startWs = snapshot(state).workspace;
+		const startRawKey = workspaceKey(startWs);
+		const startKey = startRawKey ? canonical(startRawKey) : null;
+		const startRoot = startWs?.root ? canonical(startWs.root) : null;
+		const startReset = workspaceResetEpoch();
 		void (async () => {
 			try {
 				const words = await wordsOf(file);
-				if (unmounted || (workspaceKey(snapshot(state).workspace) ?? "") !== expectedKey) return;
+				if (unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
 				if (!words) return notify(`${file.title || file.name} has no words in it yet.`);
 				let finalText = words;
 				if (words.includes("<%") || words.includes("{{")) {
@@ -2228,7 +2477,7 @@ export function AgentPanel() {
 						},
 						clipboard: () => navigator.clipboard?.readText().catch(() => "") ?? "",
 					});
-					if (rendered.cancelled || unmounted || (workspaceKey(snapshot(state).workspace) ?? "") !== expectedKey) return;
+					if (rendered.cancelled || unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
 					finalText = rendered.text;
 				}
 				setDraft(finalText);
@@ -2307,7 +2556,11 @@ export function AgentPanel() {
 	};
 	/** Grounds release-notes drafting in local Git commits across ALL open Git repos for the active ticket + current Git diff + STATE.md (Q3). */
 	const runReleaseNotesStarter = async () => {
-		const expectedKey = workspaceKey(snapshot(state).workspace) ?? "";
+		const startWs = snapshot(state).workspace;
+		const startRawKey = workspaceKey(startWs);
+		const startKey = startRawKey ? canonical(startRawKey) : null;
+		const startRoot = startWs?.root ? canonical(startWs.root) : null;
+		const startReset = workspaceResetEpoch();
 		const key = ticket();
 		if (!key) return;
 		setAgentCtx((s) => {
@@ -2315,7 +2568,7 @@ export function AgentPanel() {
 			s.withState = true;
 		});
 		const commits = await aggregateReleaseNotesCommits(key, untrack(gitRepos) ?? []);
-		if (unmounted || (workspaceKey(snapshot(state).workspace) ?? "") !== expectedKey) return;
+		if (unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
 		const basePrompt = releaseNotesStarterPrompt();
 		let fullPrompt = basePrompt;
 		if (commits.length) {
@@ -2340,16 +2593,27 @@ export function AgentPanel() {
 		box?.focus();
 	};
 	const [customSnap, setCustomSnap] = createSignal<AgentCustomizationsSnapshot | null>(null);
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			setNotSent("");
+			setCustomSnap(null);
+			deltaSrcInitialized = false;
+			setDebouncedDeltaSrc(null);
+		}),
+	);
 	createEffect(
-		() => [state.workspace?.root ?? "", customizationsVersion()] as const,
-		([expectedRoot]) => {
+		() => [workspaceKey(state.workspace) ?? "", state.workspace?.root ?? "", customizationsVersion(), wsResetTick()] as const,
+		([expectedKey, expectedRoot]) => {
 			let cancelled = false;
+			const startKey = expectedKey ? canonical(expectedKey) : null;
+			const startRoot = expectedRoot ? canonical(expectedRoot) : null;
+			const startReset = workspaceResetEpoch();
 			void backend.customizations().then(
 				(snap) => {
-					if (!cancelled && (snapshot(state).workspace?.root ?? "") === expectedRoot) setCustomSnap(snap);
+					if (!cancelled && !unmounted && sameWorkspaceSession(startKey, startRoot, startReset)) setCustomSnap(snap);
 				},
 				() => {
-					if (!cancelled && (snapshot(state).workspace?.root ?? "") === expectedRoot) setCustomSnap(null);
+					if (!cancelled && !unmounted && sameWorkspaceSession(startKey, startRoot, startReset)) setCustomSnap(null);
 				},
 			);
 			return () => {
@@ -2359,9 +2623,15 @@ export function AgentPanel() {
 	);
 
 	const pickSkill = async () => {
+		const startWs = snapshot(state).workspace;
+		const startRawKey = workspaceKey(startWs);
+		const startKey = startRawKey ? canonical(startRawKey) : null;
+		const startRoot = startWs?.root ? canonical(startWs.root) : null;
+		const startReset = workspaceResetEpoch();
 		const skills = customSnap()?.skills ?? [];
 		if (!skills.length) {
 			const picked = await choose("No Agent Skills (SKILL.md) found yet. Open Agent Customizations to create one?", ["Open Customizations"]);
+			if (unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
 			if (picked === "Open Customizations") openCustomizations("skills");
 			return;
 		}
@@ -2381,7 +2651,7 @@ export function AgentPanel() {
 				{ label: "Configure Agent Customizations…", value: "__open__", icon: "gear", divide: true },
 			],
 		});
-		if (!picked) return;
+		if (!picked || unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
 		if (picked === "__open__") return openCustomizations("skills");
 		const found = skills.find((s) => s.id === picked);
 		if (!found) return;
@@ -2393,6 +2663,11 @@ export function AgentPanel() {
 	};
 
 	const pickCustomAgent = async () => {
+		const startWs = snapshot(state).workspace;
+		const startRawKey = workspaceKey(startWs);
+		const startKey = startRawKey ? canonical(startRawKey) : null;
+		const startRoot = startWs?.root ? canonical(startWs.root) : null;
+		const startReset = workspaceResetEpoch();
 		const list = customSnap()?.agents ?? [];
 		if (!list.length) {
 			openCustomizations("agents");
@@ -2415,7 +2690,7 @@ export function AgentPanel() {
 				{ label: "Configure Custom Agents…", value: "__open__", icon: "gear", divide: true },
 			],
 		});
-		if (!picked) return;
+		if (!picked || unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
 		if (picked === "__open__") return openCustomizations("agents");
 		if (picked === "__default__") {
 			setAgentCtx((s) => { s.activeCustomAgent = null; });
@@ -2438,10 +2713,14 @@ export function AgentPanel() {
 				items.push({
 					label: `${pf.command} — ${pf.title}`,
 					run: () => {
-						const expectedRoot = snapshot(state).workspace?.root ?? "";
+						const startWs = snapshot(state).workspace;
+						const startRawKey = workspaceKey(startWs);
+						const startKey = startRawKey ? canonical(startRawKey) : null;
+						const startRoot = startWs?.root ? canonical(startWs.root) : null;
+						const startReset = workspaceResetEpoch();
 						void backend.customizationRead(pf.path).then(
 							(res) => {
-								if (unmounted || (snapshot(state).workspace?.root ?? "") !== expectedRoot) return;
+								if (unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
 								const parsed = parsePromptFileDocument(res.text, pf.name);
 								setDraft(parsed.body || res.text);
 								setNotSent("");
@@ -2523,9 +2802,13 @@ export function AgentPanel() {
 			contextual.push({
 				label: `Reconcile ${totalCat === 1 ? "1 out-of-sync index" : `${totalCat} out-of-sync indexes`}`,
 				run: () => {
-					const expectedRoot = snapshot(state).workspace?.root ?? "";
+					const startWs = snapshot(state).workspace;
+					const startRawKey = workspaceKey(startWs);
+					const startKey = startRawKey ? canonical(startRawKey) : null;
+					const startRoot = startWs?.root ? canonical(startWs.root) : null;
+					const startReset = workspaceResetEpoch();
 					void staleCatalogSummaryAsync().then(({ prompt }) => {
-						if (!prompt || unmounted || (snapshot(state).workspace?.root ?? "") !== expectedRoot) return;
+						if (!prompt || unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
 						setWithSelection(false);
 						setDraft(prompt);
 						setNotSent("");
@@ -2548,6 +2831,7 @@ export function AgentPanel() {
 		if (!ws || !isInsideWorkspace(doc.path, ws)) return "Open an SSL file inside the workspace to tidy it.";
 		if (isPathReadOnly(doc.path, ws)) return "Cannot tidy a file inside a read-only workspace folder.";
 		if (isPrimaryReadOnly(ws)) return "Cannot tidy while the Primary workspace folder is read-only (tidy notes are written to Primary design/).";
+		if (isPathReadOnly(notePath(doc.path, ws.root, ws), ws)) return "Cannot tidy while the target tidy notes folder (design/) is read-only.";
 		if (isBusy()) return "The agent is still working on the last request.";
 		if (tidy.steps.includes("review")) return "A step is under review. Accept or reject it first.";
 		return "";
@@ -2559,6 +2843,7 @@ export function AgentPanel() {
 		if (!isInsideWorkspace(target, ws)) return "The file being tidied is outside the open workspace.";
 		if (isPathReadOnly(target, ws)) return "Cannot run tidy steps while this file's workspace folder is read-only.";
 		if (isPrimaryReadOnly(ws)) return "Cannot run tidy steps while the Primary workspace folder is read-only.";
+		if (isPathReadOnly(notePath(target, ws.root, ws), ws)) return "Cannot run tidy steps while the target tidy notes folder (design/) is read-only.";
 		return "";
 	};
 	const canDismissTidy = () => Boolean(tidy.path) && !tidy.steps.includes("running") && !tidy.steps.includes("review");
@@ -2791,7 +3076,7 @@ export function AgentPanel() {
 					placeholder="Ask about this code (Ctrl+Enter)"
 					value={draft()}
 					onInput={(e) => (setDraft(e.currentTarget.value), setNotSent(""))}
-					onKeyDown={(e) => e.key === "Enter" && (e.ctrlKey || e.metaKey) && (e.preventDefault(), send())}
+					onKeyDown={(e) => shouldSendOnComposerKeyDown(e) && (e.preventDefault(), send())}
 				/>
 				<Show when={notSent()}>
 					<p class="composer-note" role="status">

@@ -2,7 +2,7 @@
 // and 27-theme WCAG AA contrast assurance tests for Agent Integration & Tidy
 // (docs/features/agent-integration-and-tidy.md).
 // Never invokes live paid providers or reads ~/.config/opencode/service.json (AGENTS.md).
-import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
@@ -12,18 +12,17 @@ import { DEFAULT_SETTINGS, type AgentReply, type Workspace } from "../src/shared
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
 
-// --- Save original globals so afterAll restores cross-OS CI cleanliness ---
-const hadWindow = "window" in globalThis;
-const origWindow = (globalThis as any).window;
-const hadDocument = "document" in globalThis;
-const origDocument = (globalThis as any).document;
-const hadSelf = "self" in globalThis;
-const origSelf = (globalThis as any).self;
-const hadLocalStorage = "localStorage" in globalThis;
-const origLocalStorage = (globalThis as any).localStorage;
-const savedWebSocket = globalThis.WebSocket;
-const hadLocation = "location" in globalThis;
-const origLocation = (globalThis as any).location;
+// --- Capture full globalThis descriptors so afterAll restores 3-OS CI cleanliness (C2-10) ---
+const SAVED_GLOBAL_KEYS = ["window", "document", "self", "localStorage", "WebSocket", "location"] as const;
+const savedGlobalDescriptors = new Map<string, PropertyDescriptor | undefined>(
+	SAVED_GLOBAL_KEYS.map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]),
+);
+function restoreGlobalDescriptors() {
+	for (const [k, desc] of savedGlobalDescriptors) {
+		if (desc) Object.defineProperty(globalThis, k, desc);
+		else delete (globalThis as any)[k];
+	}
+}
 
 const storage = new Map<string, string>();
 let storageQuotaBytes: number | null = null;
@@ -291,10 +290,11 @@ mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
 	browseWorkspaceFile: async (options: { title?: string; root: string }) => browseHandler(options),
 }));
 
-const { connect } = await import("../src/view/backend");
+const { connect, disconnectForTest } = await import("../src/view/backend");
 const { closeReview, currentReviewSync, openReview, review } = await import("../src/view/editor/Review");
 const { session } = await import("../src/view/lsp/session");
-const { canonical, documents, setState, state } = await import("../src/view/state");
+const { canonical, documents, forgetKeptRecord, historyChanged, openFolder, setState, state, workspaceResetEpoch } = await import("../src/view/state");
+const { runCommand } = await import("../src/view/commands");
 const {
 	activeThreadWorkspaceKey,
 	agent,
@@ -331,9 +331,11 @@ const {
 	startTidy,
 	STEPS,
 	tidy,
+	tidyNoteReadOnly,
 } = await import("../src/view/agent/tidy");
 const {
 	buildReplyLinkIndex,
+	followReplyKeyDown,
 	followReplyLink,
 	REPLY_PURIFY_CONFIG,
 	replyKeepsAttribute,
@@ -352,11 +354,18 @@ const {
 	collectGoverningDocsForContext,
 	configuredPaidModelFor,
 	currentAgentContext,
+	isDocAreaReadOnly,
+	openAgentWithDraft,
+	primaryDocTargetDir,
 	pruneAttachedFilesForWorkspace,
 	resolveGitDiffRepo,
 	reviewProposedEdit,
 	reviewTargetRefusal,
+	shouldSendOnComposerKeyDown,
 } = await import("../src/view/agent/Agent");
+
+const initialStateWorkspace = structuredClone(snapshot(state).workspace);
+const initialStateSettings = structuredClone(snapshot(state).settings);
 
 const readSrc = (rel: string) => readFileSync(resolve(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
 
@@ -417,13 +426,6 @@ async function connectTestRpc() {
 	await connect();
 }
 
-async function disconnectTestRpc() {
-	failNextConnect = true;
-	await connect().catch(() => {});
-	failNextConnect = false;
-	activeSocket = null;
-}
-
 function makeWorkspace(overrides: Partial<Workspace> = {}): Workspace {
 	const root = overrides.root ?? "/ws-primary";
 	return {
@@ -448,6 +450,7 @@ function mulberry32(seed: number) {
 function resetViewStores() {
 	resetTidy();
 	closeReview();
+	forgetKeptRecord();
 	syncWorkspaceThreads(null);
 	setAgent((s) => {
 		s.status = { state: "off" };
@@ -465,6 +468,7 @@ function resetViewStores() {
 	setState((s) => {
 		s.workspace = null;
 		s.settings = structuredClone(DEFAULT_SETTINGS);
+		s.project = null;
 		s.groups = [{ tabs: [], active: null, preview: null }];
 		s.activeGroup = 0;
 		s.dirty = {};
@@ -479,6 +483,7 @@ function resetViewStores() {
 	quickPickHandler = (opts) => opts.items[0]?.value ?? null;
 	askHandler = () => null;
 	browseHandler = () => null;
+	rpcHandler = () => null;
 	flush();
 }
 
@@ -486,26 +491,26 @@ beforeAll(async () => {
 	await connectTestRpc();
 });
 
+beforeEach(() => {
+	resetViewStores();
+});
+
 afterEach(() => {
 	resetViewStores();
 });
 
-afterAll(async () => {
+afterAll(() => {
 	try {
 		resetViewStores();
-		await disconnectTestRpc();
+		setState((s) => {
+			s.workspace = structuredClone(initialStateWorkspace);
+			s.settings = structuredClone(initialStateSettings);
+		});
+		flush();
+		disconnectForTest();
+		activeSocket = null;
 	} finally {
-		(globalThis as any).WebSocket = savedWebSocket;
-		if (hadLocation) (globalThis as any).location = origLocation;
-		else delete (globalThis as any).location;
-		if (hadWindow) (globalThis as any).window = origWindow;
-		else delete (globalThis as any).window;
-		if (hadDocument) (globalThis as any).document = origDocument;
-		else delete (globalThis as any).document;
-		if (hadSelf) (globalThis as any).self = origSelf;
-		else delete (globalThis as any).self;
-		if (hadLocalStorage) (globalThis as any).localStorage = origLocalStorage;
-		else delete (globalThis as any).localStorage;
+		restoreGlobalDescriptors();
 	}
 });
 
@@ -1219,26 +1224,46 @@ function hexContrast(fg: string, bg: string): number {
 	return contrast(fg, bg);
 }
 
-describe("27-Theme WCAG AA Contrast Sweep & Narrow Viewport Wrapping (B10, B11, CTR-13)", () => {
-	test("[B10][CTR-13] Agent panel text & chip foreground/background pairs meet WCAG AA >= 4.5:1 across ALL 27 built-in themes (including Split Warm)", () => {
-		type ThemeVars = { id: string; sideBg: string; fg: string; strongFg: string; muted: string; accent: string; warning: string; selected: string; inputBg: string; inputFg: string };
+describe("27-Theme WCAG AA Contrast Sweep & Narrow Viewport Wrapping (B10, B11, CTR-13, C2-04, C2-10)", () => {
+	test("[B10][C2-10][CTR-13] Agent panel & Tidy actual rendered foreground/background pairs meet WCAG AA >= 4.5:1 across ALL 27 built-in themes (including Split Warm)", () => {
+		type ThemeVars = {
+			id: string;
+			sideBg: string;
+			sideFg: string;
+			panelBg: string;
+			hover: string;
+			fg: string;
+			strongFg: string;
+			muted: string;
+			accent: string;
+			warning: string;
+			error: string;
+			ok: string;
+			selected: string;
+			inputBg: string;
+			inputFg: string;
+		};
 		const themes: ThemeVars[] = [];
 
-		// Classic Dark & Classic Light (mapped identically to src/view/themes.ts)
+		// Classic Dark & Classic Light (mapped identically to src/view/themes/themes.ts)
 		for (const [id, raw] of [
 			["studio-dark", darkTheme],
 			["studio-light", lightTheme],
 		] as const) {
 			const c = (raw as any).colors as Record<string, string>;
-			const isDark = id === "studio-dark";
 			themes.push({
 				id,
 				sideBg: c["sideBar.background"],
-				fg: c["sideBar.foreground"] ?? c["foreground"],
-				strongFg: isDark ? "#ffffff" : "#111111",
+				sideFg: c["sideBar.foreground"] ?? c["foreground"],
+				panelBg: c["panel.background"] ?? c["sideBar.background"],
+				hover: c["list.hoverBackground"],
+				fg: c["foreground"],
+				strongFg: c["tab.activeForeground"],
 				muted: c["descriptionForeground"],
 				accent: c["focusBorder"] ?? c["button.background"],
 				warning: c["editorWarning.foreground"],
+				error: c["editorError.foreground"],
+				ok: c["testing.iconPassed"],
 				selected: c["list.activeSelectionBackground"],
 				inputBg: c["input.background"],
 				inputFg: c["input.foreground"],
@@ -1251,11 +1276,16 @@ describe("27-Theme WCAG AA Contrast Sweep & Narrow Viewport Wrapping (B10, B11, 
 			themes.push({
 				id: t.id,
 				sideBg: s.sideBg,
+				sideFg: s.sideFg,
+				panelBg: s.panelBg,
+				hover: s.hover,
 				fg: s.fg,
 				strongFg: s.strongFg,
 				muted: s.muted,
 				accent: s.accent,
 				warning: s.warning,
+				error: s.error,
+				ok: s.ok,
 				selected: s.selected,
 				inputBg: s.inputBg,
 				inputFg: s.inputFg,
@@ -1270,9 +1300,13 @@ describe("27-Theme WCAG AA Contrast Sweep & Narrow Viewport Wrapping (B10, B11, 
 			const pairs: [string, string, string][] = [
 				[".agent-reply-actions (resting muted on side-bg)", t.muted, t.sideBg],
 				[".agent-ctx-chip.active (strong-fg on 14% accent mix)", t.strongFg, activeChipBg],
-				[".agent-note.warn / .tidy-problem (warning on side-bg)", t.warning, t.sideBg],
-				[".entry.agent (fg on side-bg)", t.fg, t.sideBg],
-				[".entry.user (strong-fg on selected)", t.strongFg, t.selected],
+				[".agent-note.warn / .tidy-problem / .tidy-step.review .icon (warning on side-bg)", t.warning, t.sideBg],
+				[".tidy-step.accepted .icon (ok on side-bg)", t.ok, t.sideBg],
+				[".tidy-step.failed .icon (error on side-bg)", t.error, t.sideBg],
+				[".entry.agent (side-fg on side-bg)", t.sideFg, t.sideBg],
+				[".entry.user (inherited side-fg on selected)", t.sideFg, t.selected],
+				[".agent-starters button (fg on panel-bg)", t.fg, t.panelBg],
+				[".agent-starters button:hover (fg on hover)", t.fg, t.hover],
 				[".composer textarea (input-fg on input-bg)", t.inputFg, t.inputBg],
 			];
 			for (const [label, fg, bg] of pairs) {
@@ -1285,15 +1319,25 @@ describe("27-Theme WCAG AA Contrast Sweep & Narrow Viewport Wrapping (B10, B11, 
 		expect(failures).toEqual([]);
 	});
 
-	test("[B10][B11][CTR-13] style.css removes opacity:.78 on reply actions, fixes active chip contrast, wraps narrow Agent headers, and Agent.tsx uses Codicons/ARIA cleanly", () => {
+	test("[B10][B11][C2-04][CTR-13] style.css preserves AA reply actions, narrow Agent header/vertical scroll bounds, and Codicons/ARIA cleanly", () => {
 		const css = readSrc("src/view/style.css");
 		// B10: .agent-reply-actions no longer dims below WCAG AA; .agent-ctx-chip.active uses --strong-fg on 14% mix.
 		const replyActionsLine = css.split("\n").find((l) => l.startsWith(".agent-reply-actions {")) ?? "";
 		expect(replyActionsLine).not.toContain("opacity:");
 		const activeChipLine = css.split("\n").find((l) => l.startsWith(".agent-ctx-chip.active {")) ?? "";
 		expect(activeChipLine).toContain("color: var(--strong-fg)");
-		// B11: narrow layout wrapping rules for .agent .panel-title, .agent-header-actions, and .tidy-head.
+		// B11 + C2-04: narrow layout wrapping & vertical scroll/min-height bounds prevent 0px conversation, clipped Send button, and "AG..." title crush.
+		expect(css).toContain(".panel-body.agent { overflow-y: auto; overflow-x: hidden; }");
 		expect(css).toContain(".agent .panel-title { flex-wrap: wrap;");
+		expect(css).toContain(".agent .panel-title > span:first-child { flex: 1 0 auto; min-width: max-content; }");
+		const tidyLine = css.split("\n").find((l) => l.startsWith(".tidy {")) ?? "";
+		expect(tidyLine).toContain("flex: none;");
+		expect(tidyLine).toContain("max-height:");
+		expect(tidyLine).toContain("overflow-y: auto;");
+		const convLine = css.split("\n").find((l) => l.startsWith(".conversation {")) ?? "";
+		expect(convLine).toContain("min-height:");
+		const composerLine = css.split("\n").find((l) => l.startsWith(".composer {")) ?? "";
+		expect(composerLine).toContain("flex: none;");
 		expect(css).toContain(".tidy-head { display: flex; flex-wrap: wrap;");
 		const hdrBlock = css.slice(css.indexOf(".agent-header-actions {"), css.indexOf(".agent-hdr-btn {"));
 		expect(hdrBlock).toContain("flex-wrap: wrap;");
@@ -1553,7 +1597,7 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 		expect(currentAgentContext().workOptions.ticketFiles?.map((f) => f.path)).toEqual(["/ws-dot-pri/src/Primary.ssl"]);
 	});
 
-	test("[P2-1][P0][REQ-03][REQ-04][REQ-06][KNOB-06][CTR-13] AgentPanel mounts synchronously under Solid 2.0.3 createRoot without TDZ ReferenceError", () => {
+	test("[P2-1][P0][C2-10][REQ-03][REQ-04][REQ-06][KNOB-06][CTR-13] AgentPanel mounts synchronously under Solid 2.0.3 dev runtime with zero reactive diagnostics or TDZ errors", () => {
 		const ws = makeWorkspace({ root: "/ws-mount-smoke" });
 		setState((s) => {
 			s.info = null;
@@ -1569,9 +1613,15 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 		});
 		flush();
 
+		const warns: string[] = [];
+		const errs: string[] = [];
+		const origWarn = console.warn;
+		const origErr = console.error;
+		console.warn = (...a: unknown[]) => warns.push(a.map(String).join(" "));
+		console.error = (...a: unknown[]) => errs.push(a.map(String).join(" "));
 		let disposePanel: (() => void) | undefined;
 		try {
-			// Must NOT throw TDZ `ReferenceError: Cannot access 'modelOf' before initialization` during synchronous createMemo init!
+			// Must NOT throw TDZ `ReferenceError: Cannot access 'modelOf' before initialization` or emit Solid 2.0.3 dev diagnostics!
 			expect(() => {
 				createRoot((dispose) => {
 					disposePanel = dispose;
@@ -1579,14 +1629,23 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 				});
 				flush();
 			}).not.toThrow();
+			// Live settings mutation, file attach, and draft handoff while mounted must emit zero Solid 2.0.3 dev warnings/errors.
+			setState((s) => {
+				s.settings = { ...structuredClone(DEFAULT_SETTINGS), agentModel: "openrouter/paid-model", agentOwnModels: ["openrouter/paid-model"] };
+			});
+			flush();
+			attachFileToAgent("/ws-mount-smoke/src/Rule.ssl");
+			openAgentWithDraft("Check EQ-01 routine");
+			flush();
 		} finally {
 			disposePanel?.();
+			console.warn = origWarn;
+			console.error = origErr;
 		}
-		// Live settings mutation while mounted must also not throw.
-		setState((s) => {
-			s.settings = { ...structuredClone(DEFAULT_SETTINGS), agentModel: "openrouter/paid-model", agentOwnModels: ["openrouter/paid-model"] };
-		});
-		flush();
+		const diagPattern = /STRICT_READ_UNTRACKED|PRIMITIVE_IN_EFFECT_CALLBACK|REACTIVE_WRITE_IN_OWNED_SCOPE|ReferenceError/i;
+		expect(warns.filter((w) => diagPattern.test(w))).toEqual([]);
+		expect(errs.filter((e) => diagPattern.test(e))).toEqual([]);
+		expect(errs).toEqual([]);
 	});
 
 	test("[P2-2][REQ-14][REQ-17][STATE-06][STATE-07][STATE-10] async openReview Replace dialog raced with reconcileTidyWorkspace never leaves an orphaned Tidy ReviewView", async () => {
@@ -1663,5 +1722,510 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 		flush();
 		expect(currentReviewSync()).toBeNull();
 		expect(review()).toBeNull();
+	});
+});
+
+describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2-09, C2-11)", () => {
+	test("[C2-01][STATE-06][STATE-02][REQ-05][REQ-19] same-Primary [A, B] -> [A, C] full reset tears down Agent/store state and aborts mid-prep askAbout without recursive re-send", async () => {
+		const wsAB = makeWorkspace({
+			root: "/ws-c201-a",
+			id: "/ws-c201-a",
+			folders: [
+				{ path: "/ws-c201-a", name: "PrimaryA", primary: true },
+				{ path: "/ws-c201-b", name: "LibB" },
+			],
+		});
+		const wsAC = makeWorkspace({
+			root: "/ws-c201-a",
+			id: "/ws-c201-a",
+			folders: [
+				{ path: "/ws-c201-a", name: "PrimaryA", primary: true },
+				{ path: "/ws-c201-c", name: "LibC" },
+			],
+		});
+		setState((s) => {
+			s.workspace = wsAB;
+		});
+		syncWorkspaceThreads(canonical(wsAB.root), wsAB.root);
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.1" };
+			s.chatSession = "sess-ab";
+		});
+		attachFileToAgent("/ws-c201-a/src/Shared.ssl");
+		attachFileToAgent("/ws-c201-b/src/FromB.ssl");
+		expect(currentAgentContext().workOptions.ticketFiles?.length).toBe(2);
+		flush();
+
+		let resolveRead!: (v: any) => void;
+		let suspendedRead = false;
+		let askCalls = 0;
+		rpcHandler = (method, args) => {
+			if (method === "read" && !suspendedRead) {
+				suspendedRead = true;
+				return new Promise((res) => {
+					resolveRead = res;
+				});
+			}
+			if (method === "read") return { text: ":RETURN 1;\n", mtime: 1, binary: false };
+			if (method === "openFolder") return wsAC;
+			if (method === "settings") return { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, sources: {}, problems: [] };
+			if (method === "project") return null;
+			if (method === "info") return { version: "0.0.0-test", opencode: { ok: true, version: "2.3.1" } };
+			if (method === "lspState") return { state: "stopped" };
+			if (method === "recentFolders" || method === "agentThreadsList" || method === "unsavedKept" || method === "gitRepos") return [];
+			if (method === "agent" && args[0] === "ask") {
+				askCalls++;
+				return { sessionID: "sess-leaked", outcome: "succeeded", text: "leaked" };
+			}
+			return null;
+		};
+
+		// Start askAbout while in [A, B]; it suspends inside prepareContextDelta reading attached files.
+		const resetBefore = workspaceResetEpoch();
+		const askPromise = askAbout("Audit Shared.ssl from [A, B]", false, false, {
+			workOptions: { ticketFiles: currentAgentContext().workOptions.ticketFiles },
+		});
+		for (let i = 0; i < 40 && !resolveRead; i++) {
+			await new Promise((r) => setTimeout(r, 5));
+		}
+		expect(typeof resolveRead).toBe("function");
+
+		// Trigger a real same-Primary `[A, B] -> [A, C]` full workspace open (same workspaceKey `/ws-c201-a`!).
+		await openFolder("/ws-c201-a");
+		flush();
+		expect(workspaceResetEpoch()).toBeGreaterThan(resetBefore);
+		// Attached files & chatSession MUST be cleared even though Primary key stayed `/ws-c201-a`.
+		expect(currentAgentContext().workOptions.ticketFiles ?? []).toEqual([]);
+		expect(snapshot(agent).chatSession).toBeNull();
+
+		// Release the suspended file read -> askAbout MUST return false without recursively sending into [A, C]!
+		resolveRead({ text: ":RETURN 1;\n", mtime: 1, binary: false });
+		const sent = await askPromise;
+		expect(sent).toBe(false);
+		expect(askCalls).toBe(0);
+	});
+
+	test("[C2-02][C2-P2-01][REQ-12][REQ-14][REQ-19][ERR-10] nested Read-Only subfolders inside writable Primary (incl. ADR 0005 design/, custom project dirs & Windows case) block Tidy and reply capture/export upfront", async () => {
+		const nestedRoWs = makeWorkspace({
+			root: "/ws-nested",
+			folders: [
+				{ path: "/ws-nested", name: "Primary", primary: true },
+				{ path: "/ws-nested/design", name: "DesignRO", readOnly: true },
+				{ path: "/ws-nested/docs/specs", name: "SpecsRO", readOnly: true },
+				{ path: "/ws-nested/docs/knowledge/decisions", name: "DecisionsRO", readOnly: true },
+				{ path: "/ws-nested/docs/knowledge/questions", name: "QuestionsRO", readOnly: true },
+				{ path: "/ws-nested/docs/knowledge/snippets", name: "SnippetsRO", readOnly: true },
+				{ path: "/ws-nested/docs/tickets", name: "TicketsRO", readOnly: true },
+			],
+		});
+		const scriptPath = "/ws-nested/src/Calib.ssl";
+		const model = createFakeModel(":PROCEDURE Run;\n:RETURN 1;\n:ENDPROC;\n", "ssl", makeUri("file", scriptPath));
+		documents.set(canonical(scriptPath), {
+			path: scriptPath,
+			model: model as any,
+			savedVersion: model.getAlternativeVersionId(),
+			savedText: model.getValue(),
+			mtime: 1,
+		});
+		setState((s) => {
+			s.workspace = nestedRoWs;
+			s.groups = [{ tabs: [canonical(scriptPath)], active: canonical(scriptPath), preview: null }];
+			s.activeGroup = 0;
+		});
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.1" };
+		});
+		flush();
+
+		// 1. Tidy blocks upfront when nested `design/` is RO even though Primary and `src/Calib.ssl` are writable!
+		expect(tidyNoteReadOnly(scriptPath, nestedRoWs)).toBe(true);
+		startTidy();
+		flush();
+		expect(snapshot(tidy).path).toBeNull();
+		expect(snapshot(state).messages.some((m) => /design\/.*read-only/i.test(m.text))).toBe(true);
+
+		// Also verify runStep refuses upfront without burning an LLM call if `design/` is locked after startTidy.
+		const writableDesignWs = makeWorkspace({
+			root: "/ws-nested",
+			folders: [{ path: "/ws-nested", name: "Primary", primary: true }],
+		});
+		setState((s) => {
+			s.workspace = writableDesignWs;
+		});
+		flush();
+		startTidy();
+		expect(snapshot(tidy).path).toBe(canonical(scriptPath));
+		// Now lock nested `design/` while Tidy is open.
+		setState((s) => {
+			s.workspace = nestedRoWs;
+		});
+		flush();
+		let askCalls = 0;
+		rpcHandler = (method, args) => {
+			if (method === "agent" && args[0] === "ask") {
+				askCalls++;
+				return { sessionID: "s-ro", outcome: "succeeded", text: "```markdown\n# Note\n```" };
+			}
+			return null;
+		};
+		await runStep(0);
+		expect(askCalls).toBe(0);
+		resetTidy();
+
+		// 2. Per-area nested RO checks with `state.project === null`: plans defaults to ADR 0005 `design/` (C2-P2-01),
+		//    and locked areas are distinguished cleanly from writable `docs/knowledge/reference/`.
+		expect(primaryDocTargetDir("plans", nestedRoWs)).toBe("/ws-nested/design");
+		expect(isDocAreaReadOnly("specs", nestedRoWs)).toBe(true);
+		expect(isDocAreaReadOnly("decisions", nestedRoWs)).toBe(true);
+		expect(isDocAreaReadOnly("questions", nestedRoWs)).toBe(true);
+		expect(isDocAreaReadOnly("snippets", nestedRoWs)).toBe(true);
+		expect(isDocAreaReadOnly("tickets", nestedRoWs)).toBe(true);
+		expect(isDocAreaReadOnly("plans", nestedRoWs)).toBe(true);
+		expect(isDocAreaReadOnly("reference", nestedRoWs)).toBe(false);
+
+		// 3. Custom `project.docs` (nested path & `.`) and custom `project.plans` are honored (C2-P2-01).
+		const customProjWs = makeWorkspace({
+			root: "/ws-custom",
+			folders: [
+				{ path: "/ws-custom", name: "Primary", primary: true },
+				{ path: "/ws-custom/documentation/lims/specs", name: "CustomSpecsRO", readOnly: true },
+				{ path: "/ws-custom/custom-design", name: "CustomPlansRO", readOnly: true },
+			],
+		});
+		setState((s) => {
+			s.workspace = customProjWs;
+			s.project = {
+				name: "Custom",
+				docs: "documentation/lims",
+				plans: "custom-design",
+				schema: "schema",
+				code: "src",
+				tests: "tests",
+				configured: true,
+			} as any;
+		});
+		flush();
+		expect(primaryDocTargetDir("specs", customProjWs)).toBe("/ws-custom/documentation/lims/specs");
+		expect(primaryDocTargetDir("plans", customProjWs)).toBe("/ws-custom/custom-design");
+		expect(isDocAreaReadOnly("specs", customProjWs)).toBe(true);
+		expect(isDocAreaReadOnly("plans", customProjWs)).toBe(true);
+		expect(isDocAreaReadOnly("decisions", customProjWs)).toBe(false);
+
+		// `project.docs: "."` puts `specs/` directly under Primary root.
+		const dotDocsWs = makeWorkspace({
+			root: "/ws-dotdocs",
+			folders: [
+				{ path: "/ws-dotdocs", name: "Primary", primary: true },
+				{ path: "/ws-dotdocs/specs", name: "RootSpecsRO", readOnly: true },
+			],
+		});
+		setState((s) => {
+			s.workspace = dotDocsWs;
+			s.project = { ...snapshot(state).project!, docs: ".", plans: "design" } as any;
+		});
+		flush();
+		expect(primaryDocTargetDir("specs", dotDocsWs)).toBe("/ws-dotdocs/specs");
+		expect(isDocAreaReadOnly("specs", dotDocsWs)).toBe(true);
+		expect(isDocAreaReadOnly("tickets", dotDocsWs)).toBe(false);
+
+		// 4. Windows-style mixed-case nested RO paths match case-insensitively (C2-P2-01).
+		const winWs = makeWorkspace({
+			root: "C:\\Ws",
+			folders: [
+				{ path: "C:\\Ws", name: "Primary", primary: true },
+				{ path: "c:\\ws\\DOCS\\SPECS", name: "WinSpecsRO", readOnly: true },
+				{ path: "c:\\ws\\DESIGN", name: "WinDesignRO", readOnly: true },
+			],
+		});
+		setState((s) => {
+			s.workspace = winWs;
+			s.project = null;
+		});
+		flush();
+		expect(isDocAreaReadOnly("specs", winWs)).toBe(true);
+		expect(isDocAreaReadOnly("plans", winWs)).toBe(true);
+		expect(tidyNoteReadOnly("C:\\Ws\\src\\Rule.ssl", winWs)).toBe(true);
+		expect(isDocAreaReadOnly("reference", winWs)).toBe(false);
+
+		// 5. Export QuickPick omits nested-RO targets individually and keeps Copy available.
+		expect(buildExportThreadItems("DEMO-103", false, { question: true, decision: true, ticket: true }).map((i) => i.value)).toEqual(["copy"]);
+		expect(buildExportThreadItems("DEMO-103", false, { question: true, decision: false, ticket: false }).map((i) => i.value)).toEqual([
+			"decision",
+			"ticket",
+			"copy",
+		]);
+	});
+
+	test("[C2-05][REQ-13][REQ-19][CTR-06] view deleteThread refuses plain-folder root fallback when backend reports a saved .ssl-workspace", async () => {
+		const folderA = "/ws-c205-a";
+		const wsFile = "/ws-c205-a/lab.ssl-workspace";
+		const plainWs = makeWorkspace({ root: folderA, id: folderA });
+		setState((s) => {
+			s.workspace = plainWs;
+		});
+		syncWorkspaceThreads(canonical(folderA), folderA);
+		setAgent((s) => {
+			s.threads = [
+				{
+					id: "thr-plain",
+					title: "Plain thread",
+					updatedAt: 1000,
+					entries: [{ role: "user", text: "Keep me" }],
+				},
+			];
+			s.activeThreadId = "thr-plain";
+			s.entries = [{ id: 1, role: "user", text: "Keep me" }];
+		});
+		flush();
+
+		// Backend switched in another tab to `lab.ssl-workspace` (same Primary root `folderA`, different SQLite DB!).
+		rpcHandler = (method) => {
+			if (method === "agentThreadDelete") return false;
+			if (method === "workspace") {
+				return makeWorkspace({
+					root: folderA,
+					id: wsFile,
+					workspaceFile: wsFile,
+					folders: [{ path: folderA, name: "Primary", primary: true }],
+				});
+			}
+			return null;
+		};
+
+		const deleted = await deleteThread("thr-plain");
+		expect(deleted).toBe(false);
+		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["thr-plain"]);
+	});
+
+	test("[C2-07][REQ-14][REQ-17][CTR-10] accepting a closed-file Tidy note review calls historyKeep before write, fires historyChanged, and bumps treeVersion", async () => {
+		const ws = makeWorkspace({ root: "/ws-c207" });
+		const scriptPath = "/ws-c207/src/Calib.ssl";
+		const expectedNote = notePath(scriptPath, ws.root, ws);
+		const model = createFakeModel(":PROCEDURE Run;\n:RETURN 1;\n:ENDPROC;\n", "ssl", makeUri("file", scriptPath));
+		documents.set(canonical(scriptPath), {
+			path: scriptPath,
+			model: model as any,
+			savedVersion: model.getAlternativeVersionId(),
+			savedText: model.getValue(),
+			mtime: 1,
+		});
+		setState((s) => {
+			s.workspace = ws;
+			s.groups = [{ tabs: [canonical(scriptPath)], active: canonical(scriptPath), preview: null }];
+			s.activeGroup = 0;
+		});
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.1" };
+		});
+		flush();
+
+		const callOrder: string[] = [];
+		const firedHistory: string[] = [];
+		const stopHistory = historyChanged.listen((key) => firedHistory.push(key));
+		const treeBefore = snapshot(state).treeVersion;
+		let noteOnDisk = "# Existing context note\nOld text.\n";
+		rpcHandler = (method, args) => {
+			if (method === "read" && canonical(String(args[0])) === canonical(expectedNote)) {
+				return { text: noteOnDisk, mtime: 1, binary: false };
+			}
+			if (method === "searchScan") return { hits: [], timedOut: false };
+			if (method === "agent" && args[0] === "ask") {
+				return { sessionID: "s-c207", outcome: "succeeded", text: "```markdown\n# Updated context note\nFresh details.\n```" };
+			}
+			if (method === "historyKeep") {
+				callOrder.push(`historyKeep:${canonical(String(args[0]))}`);
+				return true;
+			}
+			if (method === "write") {
+				callOrder.push(`write:${canonical(String(args[0]))}`);
+				noteOnDisk = String(args[1]);
+				return undefined;
+			}
+			return null;
+		};
+		try {
+			startTidy();
+			await runStep(0);
+			flush();
+			const rev = currentReviewSync();
+			expect(rev).not.toBeNull();
+			await rev!.onAccept(rev!.proposed);
+			flush();
+			expect(callOrder).toEqual([`historyKeep:${canonical(expectedNote)}`, `write:${canonical(expectedNote)}`]);
+			expect(firedHistory).toEqual([canonical(expectedNote)]);
+			expect(snapshot(state).treeVersion).toBe(treeBefore + 1);
+		} finally {
+			stopHistory();
+		}
+	});
+
+	test("[C2-08][CTR-13] IME composition events (isComposing / keyCode 229) never trigger composer Ctrl+Enter send or reply tag search", () => {
+		// Composer Ctrl/Cmd+Enter guard:
+		expect(shouldSendOnComposerKeyDown({ key: "Enter", ctrlKey: true, isComposing: false, keyCode: 13 })).toBe(true);
+		expect(shouldSendOnComposerKeyDown({ key: "Enter", metaKey: true, isComposing: false, keyCode: 13 })).toBe(true);
+		expect(shouldSendOnComposerKeyDown({ key: "Enter", ctrlKey: true, isComposing: true, keyCode: 13 })).toBe(false);
+		expect(shouldSendOnComposerKeyDown({ key: "Enter", ctrlKey: true, isComposing: false, keyCode: 229 })).toBe(false);
+		expect(shouldSendOnComposerKeyDown({ key: "Enter", ctrlKey: false, metaKey: false })).toBe(false);
+
+		// Reply inline tag keyboard guard:
+		let prevented = 0;
+		const makeTagKeyEvent = (overrides: Record<string, unknown>) =>
+			({
+				key: "Enter",
+				isComposing: false,
+				keyCode: 13,
+				preventDefault: () => {
+					prevented++;
+				},
+				target: {
+					closest: (sel: string) => (sel === ".md-tag" ? { dataset: { tag: "#eq01" }, textContent: "#eq01" } : null),
+				},
+				...overrides,
+			}) as unknown as KeyboardEvent;
+
+		followReplyKeyDown(makeTagKeyEvent({ isComposing: true }));
+		followReplyKeyDown(makeTagKeyEvent({ keyCode: 229 }));
+		expect(prevented).toBe(0);
+		followReplyKeyDown(makeTagKeyEvent({}));
+		expect(prevented).toBe(1);
+	});
+
+	test("[C2-09][STATE-06][REQ-09][REQ-11][REQ-12] reviewProposedEdit and askCommand abort cleanly when workspace resets mid-dialog", async () => {
+		const wsA = makeWorkspace({ root: "/ws-c209-a" });
+		const wsB = makeWorkspace({ root: "/ws-c209-b" });
+		const fileA = "/ws-c209-a/src/Check.ssl";
+		const model = createFakeModel(":RETURN 1;\n", "ssl", makeUri("file", fileA));
+		documents.set(canonical(fileA), {
+			path: fileA,
+			model: model as any,
+			savedVersion: model.getAlternativeVersionId(),
+			savedText: model.getValue(),
+			mtime: 1,
+		});
+		setState((s) => {
+			s.workspace = wsA;
+			s.groups = [{ tabs: [canonical(fileA)], active: canonical(fileA), preview: null }];
+			s.activeGroup = 0;
+		});
+		flush();
+
+		let resolveChoose!: (choice: string | null) => void;
+		chooseHandler = () =>
+			new Promise<string | null>((res) => {
+				resolveChoose = res;
+			}) as any;
+		rpcHandler = (method) => {
+			if (method === "openFolder") return wsB;
+			if (method === "settings") return { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, sources: {}, problems: [] };
+			if (method === "project") return null;
+			if (method === "info") return { version: "0.0.0-test" };
+			if (method === "lspState") return { state: "stopped" };
+			if (method === "recentFolders" || method === "agentThreadsList" || method === "unsavedKept" || method === "gitRepos") return [];
+			return null;
+		};
+
+		// 1. Workspace switches while reviewProposedEdit awaits its target-file choose() dialog -> must NOT open ReviewView!
+		const revPromise = reviewProposedEdit("```ssl\n:RETURN 2;\n```", fileA);
+		for (let i = 0; i < 40 && !resolveChoose; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(typeof resolveChoose).toBe("function");
+		await openFolder(wsB.root);
+		flush();
+		resolveChoose("src/Check.ssl (from turn)");
+		await revPromise;
+		flush();
+		expect(currentReviewSync()).toBeNull();
+
+		// 2. Workspace switches while askCommand awaits its input dialog -> must NOT call agent ask!
+		let resolveAsk!: (val: string | null) => void;
+		let askCalls = 0;
+		askHandler = () =>
+			new Promise<string | null>((res) => {
+				resolveAsk = res;
+			}) as any;
+		rpcHandler = (method, args) => {
+			if (method === "openFolder") return wsA;
+			if (method === "settings") return { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, sources: {}, problems: [] };
+			if (method === "project") return null;
+			if (method === "info") return { version: "0.0.0-test" };
+			if (method === "lspState") return { state: "stopped" };
+			if (method === "recentFolders" || method === "agentThreadsList" || method === "unsavedKept" || method === "gitRepos") return [];
+			if (method === "agent" && args[0] === "ask") {
+				askCalls++;
+				return { sessionID: "s-leaked", outcome: "succeeded", text: "leaked" };
+			}
+			return null;
+		};
+		const cmdPromise = runCommand("agent-ask");
+		for (let i = 0; i < 40 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(typeof resolveAsk).toBe("function");
+		await openFolder(wsA.root);
+		flush();
+		resolveAsk("Explain old workspace");
+		await cmdPromise;
+		await new Promise((r) => setTimeout(r, 20));
+		expect(askCalls).toBe(0);
+	});
+
+	test("[C2-11][REQ-14][REQ-19][STATE-10] reconcileTidyWorkspace resets Tidy when live 1->2 root addition or alias rename shifts notePath", () => {
+		const singleWs = makeWorkspace({
+			root: "/ws-c211-a",
+			folders: [{ path: "/ws-c211-a", name: "Primary", primary: true }],
+		});
+		const scriptPath = "/ws-c211-a/src/Rule.ssl";
+		const model = createFakeModel(":PROCEDURE Check;\n:RETURN 1;\n:ENDPROC;\n", "ssl", makeUri("file", scriptPath));
+		documents.set(canonical(scriptPath), {
+			path: scriptPath,
+			model: model as any,
+			savedVersion: model.getAlternativeVersionId(),
+			savedText: model.getValue(),
+			mtime: 1,
+		});
+		setState((s) => {
+			s.workspace = singleWs;
+			s.groups = [{ tabs: [canonical(scriptPath)], active: canonical(scriptPath), preview: null }];
+			s.activeGroup = 0;
+		});
+		flush();
+
+		// 1. Live 1 -> 2 root addition changes `design/src/Rule.tidy.md` to `design/Primary/src/Rule.tidy.md` -> resets Tidy cleanly!
+		startTidy();
+		expect(snapshot(tidy).path).toBe(canonical(scriptPath));
+		const twoRootWs = makeWorkspace({
+			root: "/ws-c211-a",
+			folders: [
+				{ path: "/ws-c211-a", name: "Primary", primary: true },
+				{ path: "/ws-c211-b", name: "SharedLib" },
+			],
+		});
+		reconcileTidyWorkspace(twoRootWs, false);
+		expect(snapshot(tidy).path).toBeNull();
+
+		// 2. Starting Tidy in 2-root workspace, then renaming folder alias `Primary` -> `Core` shifts notePath -> resets Tidy cleanly!
+		setState((s) => {
+			s.workspace = twoRootWs;
+		});
+		flush();
+		startTidy();
+		expect(snapshot(tidy).path).toBe(canonical(scriptPath));
+		// Unrelated secondary folder RO flag change keeps notePath identical -> preserves Tidy!
+		const secondaryRoWs = makeWorkspace({
+			root: "/ws-c211-a",
+			folders: [
+				{ path: "/ws-c211-a", name: "Primary", primary: true },
+				{ path: "/ws-c211-b", name: "SharedLib", readOnly: true },
+			],
+		});
+		reconcileTidyWorkspace(secondaryRoWs, false);
+		expect(snapshot(tidy).path).toBe(canonical(scriptPath));
+
+		const renamedWs = makeWorkspace({
+			root: "/ws-c211-a",
+			folders: [
+				{ path: "/ws-c211-a", name: "Core", primary: true },
+				{ path: "/ws-c211-b", name: "SharedLib" },
+			],
+		});
+		reconcileTidyWorkspace(renamedWs, false);
+		expect(snapshot(tidy).path).toBeNull();
 	});
 });

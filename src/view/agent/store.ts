@@ -3,7 +3,7 @@ import { createStore, snapshot } from "solid-js";
 import { isLocalModelRef } from "../../shared/agentModels";
 import type { AgentModel, AgentReply, AgentStatus, AgentThreadRecord, AgentThreadSummary } from "../../shared/protocol";
 import { backend, on } from "../backend";
-import { canonical, log, notify, saveSetting, state, workspaceKey } from "../state";
+import { canonical, log, notify, onWorkspaceFullReset, saveSetting, state, workspaceKey } from "../state";
 import { choose } from "../dialogs";
 import { looksCut } from "../plan/assist";
 import { attempt, cutNote, decideModel, errorText, Turns } from "./logic";
@@ -497,8 +497,8 @@ export function migrateWorkspaceThreadsKey(canonRoot: string, rawRoot: string) {
 }
 
 /** Loads saved conversation threads for `canonRoot` on workspace open/switch (without writing outgoing entries into the new workspace). */
-export function syncWorkspaceThreads(canonRoot: string | null, rawRoot?: string | null) {
-	if (canonRoot === activeWorkspaceKey) return;
+export function syncWorkspaceThreads(canonRoot: string | null, rawRoot?: string | null, force = false) {
+	if (!force && canonRoot === activeWorkspaceKey) return;
 	if (snapshot(agent).busy || turns.busy) {
 		void turns.stop().catch(() => {});
 		turns.end();
@@ -554,6 +554,27 @@ export function syncWorkspaceThreads(canonRoot: string | null, rawRoot?: string 
 	}
 	void hydrateWorkspaceThreads(canonRoot, resolvedRaw ?? undefined, seq, loadSeq, loaded);
 }
+
+// Tear down any in-flight turn, streaming buffer, pending lazy-load, and chatSession on full workspace resets
+// (including same-Primary `[A, B] -> [A, C]` or `A -> A` resets; C2-01). Never cancels a fresh hydration just kicked off.
+onWorkspaceFullReset(() => {
+	if (snapshot(agent).busy || turns.busy) {
+		void turns.stop().catch(() => {});
+		turns.end();
+		activeTurn = null;
+	}
+	if (loadingThreadId !== null) {
+		loadingThreadId = null;
+		threadLoadSeq++;
+	}
+	turnEpoch++;
+	streaming.clear();
+	setAgent((s) => {
+		s.busy = false;
+		s.stopping = false;
+		dropChatSession(s, false);
+	});
+});
 
 /** Switches the conversation view to a previously saved thread from this workspace's History. */
 export function switchThread(threadId: string) {
@@ -641,9 +662,12 @@ export async function deleteThread(threadId: string): Promise<boolean> {
 	if (activeWorkspaceKey !== rootKey || snapshot(agent).busy) return false;
 	if (!ok) {
 		// Distinguish "already absent from SQLite (e.g. localStorage fallback / pruned)" from a multi-tab workspace mismatch.
+		// Never treat a plain Primary root as matching a saved `.ssl-workspace` file with its own DB (C2-05).
 		const ws = await backend.workspace().catch(() => null);
 		const wsKey = workspaceKey(ws);
-		const matchesWs = Boolean(ws && ((wsKey && canonical(wsKey) === rootKey) || canonical(ws.root) === rootKey));
+		const matchesWs = Boolean(
+			ws && ((wsKey && canonical(wsKey) === rootKey) || (!ws.workspaceFile && canonical(ws.root) === rootKey)),
+		);
 		if (!matchesWs || activeWorkspaceKey !== rootKey || snapshot(agent).busy) return false;
 	}
 	deletedThreadIds.add(threadId);

@@ -19,7 +19,7 @@ import { docAuditData, refreshDocAudit } from "../docAudit";
 import { monaco } from "../editor/monaco";
 import { diagnostics } from "../lsp/session";
 import { size } from "../StatusBar";
-import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, openFile, relativeInWorkspace, save, setState, state } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, save, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { baseName, dirName, isInside, joinPath } from "../../shared/paths";
 import { symbols } from "./Objects";
 import { SeverityMark, SEVERITY } from "./Problems";
@@ -209,19 +209,29 @@ export function createHealthScopeState() {
 	const filterBox = filterToggle(healthQuery, setHealthQuery);
 	// Initialize from the current workspace root and defer so mounting never clobbers a pending requestHealthScope jump (D2).
 	let lastWorkspaceRoot: string | undefined = state.workspace?.root;
+	const resetScopeAndFilters = () => {
+		userPinnedScope = false;
+		setSectionOverrides({});
+		setHealthMode("all");
+		filterBox.clear();
+		setHealthScope(untrack(activePath) ? "file" : "project");
+	};
 	createEffect(
 		() => state.workspace?.root,
 		(root) => {
 			if (root !== lastWorkspaceRoot) {
 				lastWorkspaceRoot = root;
-				userPinnedScope = false;
-				setSectionOverrides({});
-				setHealthMode("all");
-				filterBox.clear();
-				setHealthScope(untrack(activePath) ? "file" : "project");
+				resetScopeAndFilters();
 			}
 		},
 		{ defer: true },
+	);
+	// Also reset on same-Primary full resets (e.g. [A, B] -> [A, C] or A -> A) via workspace full-reset listener.
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			lastWorkspaceRoot = untrack(() => state.workspace?.root);
+			resetScopeAndFilters();
+		}),
 	);
 
 	return {
@@ -235,6 +245,17 @@ export function createHealthScopeState() {
 		setHealthQuery,
 		filterBox,
 	};
+}
+
+/** Captures workspace identity & full-reset epoch before async Health prompts/reads so mid-action switches abort cleanly. */
+export function captureHealthWorkspaceGuard() {
+	const startRoot = state.workspace?.root ?? "";
+	const startKey = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
+	return () =>
+		(state.workspace?.root ?? "") === startRoot &&
+		workspaceKey() === startKey &&
+		workspaceResetEpoch() === startEpoch;
 }
 
 /** True when a Health write target cannot be mutated (Primary RO or nested RO folder; C2-D9). */
@@ -252,6 +273,431 @@ export function isCheckFixReadOnly(check: DocCheck, docsDir: string): boolean {
 	if (check.fix.kind === "catalogs") return isHealthPathReadOnly(check.path || docsDir);
 	if (check.fix.kind === "links" || check.fix.kind === "mend-wikilinks") return isHealthPathReadOnly(check.path);
 	return isHealthPathReadOnly(check.fix.path);
+}
+
+/**
+ * Health repair & maintenance actions (workspace-switch and post-confirm RO guarded; ADR 0009, ADR 0056).
+ * Exported so both `Health()` and behavioral assurance tests drive the exact same async handlers.
+ */
+export function createHealthActions(deps: {
+	reanchorableCitations: () => readonly AuditCitationIssue[];
+	filteredOrphans: () => readonly string[];
+	bulkMends: () => ReturnType<typeof movedLinkMends>;
+	schemaDirPath: () => string;
+	databaseSchemaDirPath?: () => string;
+	registriesDirPath: () => string;
+}) {
+	/** Reads live editor text when open as a non-disposed text buffer, otherwise reads from disk. */
+	const readDocText = async (path: string): Promise<string | null> => {
+		const open = documents.get(canonical(path));
+		if (open?.binary) return null;
+		if (open && !open.binary && !open.model.isDisposed()) return open.model.getValue();
+		return backend.read(path).then((r) => (r.binary ? null : r.text), () => null);
+	};
+
+	/** Applies an edit to an open or closed document: clean open buffers save to disk; dirty buffers stay unsaved (ADR 0009). */
+	const writeDocEdit = async (path: string, next: string) => {
+		if (isHealthPathReadOnly(path)) throw new Error("Cannot modify a document inside a read-only workspace folder.");
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		const key = canonical(path);
+		const open = documents.get(key);
+		if (open?.binary) throw new Error(`${baseName(path)} is a binary file and cannot be edited as text.`);
+		if (open && !open.binary && !open.model.isDisposed()) {
+			const clean = !state.dirty[key];
+			if (!applyText(key, next)) throw new Error(`Could not update open buffer for ${baseName(path)}.`);
+			if (clean && !(await save(key, { format: false }))) {
+				if (!sameWorkspace()) return;
+				throw new Error(`${baseName(path)} was changed in the editor and could not be saved.`);
+			}
+		} else {
+			await backend.historyKeep(path).catch(() => {});
+			if (!sameWorkspace()) return;
+			if (isHealthPathReadOnly(path)) throw new Error("Cannot modify a document inside a read-only workspace folder.");
+			await backend.write(path, next);
+			if (!sameWorkspace()) return;
+			historyChanged.fire(key);
+		}
+	};
+
+	const tickOpenTask = async (task: OpenTaskItem) => {
+		if (isHealthPathReadOnly(task.path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		const cur = await readDocText(task.path);
+		if (!sameWorkspace()) return;
+		if (isHealthPathReadOnly(task.path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		if (cur === null) return notify("Could not read the document.", "error");
+		const offset = findOpenTaskOffset(cur, task);
+		if (offset < 0) return notify("Could not locate that task box — the document changed. Open it to tick it.", "error");
+		const next = `${cur.slice(0, offset)}x${cur.slice(offset + 1)}`;
+		try {
+			await writeDocEdit(task.path, next);
+			if (!sameWorkspace()) return;
+			setState((s) => { s.treeVersion += 1; });
+			refreshDocAudit();
+			notify(`Ticked off task in ${task.ticket ?? task.title ?? baseName(task.path)}.`);
+		} catch (e: any) {
+			notify(`Could not update ${baseName(task.path)}: ${e?.message ?? e}`, "error");
+		}
+	};
+
+	const reanchorIssue = async (issue: AuditCitationIssue) => {
+		if (!issue.reanchor) return;
+		if (isHealthPathReadOnly(issue.docPath)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		const cur = await readDocText(issue.docPath);
+		if (!sameWorkspace()) return;
+		if (isHealthPathReadOnly(issue.docPath)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		if (cur === null) return notify("Could not read the document.", "error");
+		const next = reanchorCitation(cur, issue.citation, issue.reanchor.from, issue.reanchor.to);
+		if (next === cur) return;
+		try {
+			await writeDocEdit(issue.docPath, next);
+			if (!sameWorkspace()) return;
+			setState((s) => { s.treeVersion += 1; });
+			refreshDocAudit();
+			notify(`Re-anchored citation to L${issue.reanchor.from}-L${issue.reanchor.to}.`);
+		} catch (e: any) {
+			notify(`Could not update ${baseName(issue.docPath)}: ${e?.message ?? e}`, "error");
+		}
+	};
+
+	const refreshExcerptIssue = async (issue: AuditCitationIssue) => {
+		if (issue.kind !== "drifted") return;
+		if (isHealthPathReadOnly(issue.docPath)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		const [docText, targetText] = await Promise.all([readDocText(issue.docPath), readDocText(issue.targetPath)]);
+		if (!sameWorkspace()) return;
+		if (docText === null || targetText === null) return notify("Could not read the document or cited file.", "error");
+		const previewNext = refreshCitationExcerpt(docText, issue.citation, targetText);
+		if (!previewNext || previewNext === docText) return notify("Could not find a following fenced code block to refresh.", "error");
+		const REFRESH = "Refresh excerpt";
+		const rangeLabel = issue.citation.from === issue.citation.to ? `L${issue.citation.from}` : `L${issue.citation.from}-L${issue.citation.to}`;
+		if (
+			(await choose(
+				`Replace the quoted snippet in ${baseName(issue.docPath)} (line ${issue.docLine}) with current lines ${rangeLabel} from ${baseName(issue.targetPath)}?`,
+				[REFRESH],
+			)) !== REFRESH
+		) {
+			return;
+		}
+		if (!sameWorkspace()) return;
+		if (isHealthPathReadOnly(issue.docPath)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		// Re-read both buffers after confirmation so concurrent edits are never overwritten.
+		const [freshDoc, freshTarget] = await Promise.all([readDocText(issue.docPath), readDocText(issue.targetPath)]);
+		if (!sameWorkspace()) return;
+		if (isHealthPathReadOnly(issue.docPath)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		if (freshDoc === null || freshTarget === null) return notify("Could not read the document or cited file.", "error");
+		const next = refreshCitationExcerpt(freshDoc, issue.citation, freshTarget);
+		if (!next || next === freshDoc) return notify("Could not refresh excerpt — the document changed since.", "error");
+		try {
+			await writeDocEdit(issue.docPath, next);
+			if (!sameWorkspace()) return;
+			setState((s) => { s.treeVersion += 1; });
+			refreshDocAudit();
+			notify(`Refreshed quoted excerpt in ${baseName(issue.docPath)}.`);
+		} catch (e: any) {
+			notify(`Could not update ${baseName(issue.docPath)}: ${e?.message ?? e}`, "error");
+		}
+	};
+
+	const reanchorAll = async (subset?: readonly AuditCitationIssue[]) => {
+		const list = (subset ?? deps.reanchorableCitations()).filter((c) => Boolean(c.reanchor) && !isHealthPathReadOnly(c.docPath));
+		if (!list.length) return;
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		const byDoc = new Map<string, AuditCitationIssue[]>();
+		for (const item of list) {
+			const k = canonical(item.docPath);
+			byDoc.set(k, [...(byDoc.get(k) ?? []), item]);
+		}
+		const GO = "Re-anchor all";
+		const answer = await choose(
+			`Re-anchor ${count(list.length, "code citation")} across ${count(byDoc.size, "document")}?`,
+			[GO],
+		);
+		if (answer !== GO || !sameWorkspace()) return;
+		let updated = 0;
+		let changedFiles = 0;
+		let failed = 0;
+		for (const [, docItems] of byDoc) {
+			if (!sameWorkspace()) break;
+			const docPath = docItems[0]!.docPath;
+			if (isHealthPathReadOnly(docPath)) {
+				failed++;
+				notify(`Cannot update ${baseName(docPath)}: folder is read-only.`, "error");
+				continue;
+			}
+			let cur = await readDocText(docPath);
+			if (!sameWorkspace()) break;
+			if (cur === null) continue;
+			let docUpdated = 0;
+			for (const item of docItems) {
+				if (!item.reanchor) continue;
+				const next = reanchorCitation(cur, item.citation, item.reanchor.from, item.reanchor.to);
+				if (next !== cur) {
+					cur = next;
+					docUpdated++;
+				}
+			}
+			if (docUpdated > 0) {
+				try {
+					await writeDocEdit(docPath, cur);
+					if (!sameWorkspace()) break;
+					updated += docUpdated;
+					changedFiles++;
+				} catch (e: any) {
+					if (!sameWorkspace()) break;
+					failed++;
+					notify(`Could not update ${baseName(docPath)}: ${e?.message ?? e}`, "error");
+				}
+			}
+		}
+		if (!sameWorkspace()) return;
+		if (changedFiles) {
+			setState((s) => { s.treeVersion += 1; });
+			refreshDocAudit();
+		}
+		if (updated) {
+			notify(`Re-anchored ${count(updated, "citation")}${failed ? ` (${failed} ${failed === 1 ? "file" : "files"} failed)` : ""}.`);
+		} else if (!failed) {
+			notify("Citations were already up to date.");
+		}
+	};
+
+	const trashOrphanAttachment = async (path: string) => {
+		if (isHealthPathReadOnly(path)) return notify("Cannot move a file inside a read-only workspace folder to trash.", "error");
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		const root = state.workspace?.root ?? "";
+		const rel = root ? relativeInWorkspace(path).split("\\").join("/") : baseName(path);
+		const TRASH = "Move to trash";
+		if ((await choose(`Move unused attachment ${rel} to the trash?`, [TRASH], { danger: TRASH })) !== TRASH) return;
+		if (!sameWorkspace()) return;
+		if (isHealthPathReadOnly(path)) return notify("Cannot move a file inside a read-only workspace folder to trash.", "error");
+		try {
+			await backend.trash(path);
+			if (!sameWorkspace()) return;
+			fileRemoved(path);
+			setState((s) => { s.treeVersion += 1; });
+			refreshDocAudit();
+			notify(`Moved unused attachment ${baseName(path)} to trash.`);
+		} catch (e: any) {
+			notify(`Could not move to trash: ${e?.message ?? e}`, "error");
+		}
+	};
+
+	const trashAllOrphans = async () => {
+		const list = deps.filteredOrphans().filter((p) => !isHealthPathReadOnly(p));
+		if (!list.length) return;
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		const TRASH_ALL = `Trash ${list.length} unused`;
+		const preview = list.slice(0, 4).map(baseName).join(", ") + (list.length > 4 ? ` and ${list.length - 4} more` : "");
+		const picked = await choose(
+			`Move ${count(list.length, "unused attachment")} (${preview}) to the trash?`,
+			[TRASH_ALL],
+			{ danger: TRASH_ALL },
+		);
+		if (picked !== TRASH_ALL || !sameWorkspace()) return;
+		let trashed = 0;
+		let failed = 0;
+		for (const p of list) {
+			if (!sameWorkspace()) break;
+			if (isHealthPathReadOnly(p)) {
+				failed++;
+				notify(`Cannot move ${baseName(p)} to trash: folder is read-only.`, "error");
+				continue;
+			}
+			try {
+				await backend.trash(p);
+				if (!sameWorkspace()) break;
+				fileRemoved(p);
+				trashed++;
+			} catch (e: any) {
+				if (!sameWorkspace()) break;
+				failed++;
+				notify(`Could not move ${baseName(p)} to trash: ${e?.message ?? e}`, "error");
+			}
+		}
+		if (!sameWorkspace()) return;
+		if (trashed) {
+			setState((s) => { s.treeVersion += 1; });
+			refreshDocAudit();
+			notify(`Moved ${count(trashed, "unused attachment")} to trash${failed ? ` (${failed} failed)` : ""}.`);
+		}
+	};
+
+	const mendWikiLinks = async (path: string, all: WikiLinkMend[]) => {
+		if (isHealthPathReadOnly(path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		// A mend that gives a link another note's name is a guess: `[[Release 2.1 notes]]` may be a note not written
+		// yet, and not a slip for `Release-2.0-notes`. It is shown, old name and new, and made only on the person's word.
+		const { moved, guessed } = splitWikiMends(all);
+		let mends = all;
+		if (guessed.length) {
+			const REWRITE = guessed.length === 1 ? "Rewrite link" : `Rewrite ${guessed.length} links`;
+			const MOVED_ONLY = `Mend ${count(moved.length, "moved link")} only`;
+			const picked = await choose(guessedMendQuestion(baseName(path), guessed), moved.length ? [REWRITE, MOVED_ONLY] : [REWRITE]);
+			if (!picked || !sameWorkspace()) return;
+			if (picked === MOVED_ONLY) mends = moved;
+		}
+		if (isHealthPathReadOnly(path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		const before = await readDocText(path);
+		if (!sameWorkspace()) return;
+		if (isHealthPathReadOnly(path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		if (before === null) return notify("Could not read the document.", "error");
+		const { text: after, done } = withNames(before, mends);
+		if (!done || after === before) return notify("Those wikilinks could not be mended — the document may have already changed.");
+		try {
+			await writeDocEdit(path, after);
+			if (!sameWorkspace()) return;
+			setState((s) => { s.treeVersion += 1; });
+			refreshDocAudit();
+			notify(`Mended ${count(done, "wikilink")} in ${baseName(path)}.`);
+		} catch (e: any) {
+			notify(`Could not update ${baseName(path)}: ${e?.message ?? e}`, "error");
+		}
+	};
+
+	const fixReciprocalAdr = async (fixSpec: { path: string; field: "supersedes" | "superseded-by"; value: string }) => {
+		if (isHealthPathReadOnly(fixSpec.path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		const before = await readDocText(fixSpec.path);
+		if (!sameWorkspace()) return;
+		if (isHealthPathReadOnly(fixSpec.path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		if (before === null) return notify("Could not read the decision document.", "error");
+		const fm = frontMatter(before);
+		const existing = many(fm.values[fixSpec.field]);
+		const next = existing.length
+			? addToFrontMatterList(before, fixSpec.field, fixSpec.value)
+			: withFrontMatter(before, fixSpec.field, fixSpec.value);
+		// Null says the field is laid out over several lines and was left alone: it is not said to list the value already.
+		if (next === null) return notify(`Could not add ${fixSpec.field}: ${fixSpec.value} to ${baseName(fixSpec.path)}: the field is written over several lines. Add it in the text.`, "error");
+		if (next === before) return notify(`${baseName(fixSpec.path)} already lists ${fixSpec.field}: ${fixSpec.value}.`);
+		try {
+			await writeDocEdit(fixSpec.path, next);
+			if (!sameWorkspace()) return;
+			setState((s) => { s.treeVersion += 1; });
+			refreshDocAudit();
+			notify(`Added ${fixSpec.field}: ${fixSpec.value} to ${baseName(fixSpec.path)}.`);
+		} catch (e: any) {
+			notify(`Could not update ${baseName(fixSpec.path)}: ${e?.message ?? e}`, "error");
+		}
+	};
+
+	const runRecordApproval = async (path: string) => {
+		if (isHealthPathReadOnly(path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		await recordDocApproval(path);
+		if (sameWorkspace()) refreshDocAudit();
+	};
+
+	const mendAllBrokenLinks = async () => {
+		// Only the links whose files moved, grouped by canonical(check.path): the prompt says "where their files
+		// moved", and a wikilink that would be given another note's name is left to its own row, which asks.
+		const { byPath, links: totalLinks, checks: withMends, guessed } = deps.bulkMends();
+		if (withMends < 2) return;
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		const uniquePaths = [...byPath.values()].map((e) => e.path);
+		const preview =
+			uniquePaths
+				.slice(0, 4)
+				.map((p) => baseName(p))
+				.join(", ") + (uniquePaths.length > 4 ? ` and ${uniquePaths.length - 4} more` : "");
+		const GO = "Mend all links";
+		const picked = await choose(
+			`Rewrite ${count(totalLinks, "broken link")} across ${count(byPath.size, "document")} (${preview}) to point at where their files moved?${
+				guessed ? ` ${count(guessed, "wikilink")} that would be given a different note's name ${guessed === 1 ? "is" : "are"} not among them: mend ${guessed === 1 ? "it" : "them"} one at a time.` : ""
+			}`,
+			[GO],
+		);
+		if (picked !== GO || !sameWorkspace()) return;
+		const mendedPaths = new Set<string>();
+		let mendedLinks = 0;
+		let failed = 0;
+		for (const [key, entry] of byPath) {
+			if (!sameWorkspace()) break;
+			if (isHealthPathReadOnly(entry.path)) {
+				failed++;
+				notify(`Cannot update ${baseName(entry.path)}: folder is read-only.`, "error");
+				continue;
+			}
+			const before = await readDocText(entry.path);
+			if (!sameWorkspace()) break;
+			if (before === null) continue;
+			const { text: after, done } = applyCombinedLinkMends(before, entry.mends);
+			if (!done || after === before) continue;
+			try {
+				await writeDocEdit(entry.path, after);
+				if (!sameWorkspace()) break;
+				mendedPaths.add(key);
+				mendedLinks += done;
+			} catch (e: any) {
+				if (!sameWorkspace()) break;
+				failed++;
+				notify(`Could not update ${baseName(entry.path)}: ${e?.message ?? e}`, "error");
+			}
+		}
+		if (!sameWorkspace()) return;
+		if (mendedPaths.size) {
+			setState((s) => { s.treeVersion += 1; });
+			refreshDocAudit();
+		}
+		if (mendedLinks) {
+			notify(`Mended ${count(mendedLinks, "link")} across ${count(mendedPaths.size, "document")}${failed ? ` (${failed} failed)` : ""}.`);
+		} else if (!failed) {
+			notify("No links needed mending — the documents may have already changed.");
+		}
+	};
+
+	const syncSchemaFromSql = async (sqlPath: string, schemaPath?: string) => {
+		if (isHealthPathReadOnly(schemaPath ?? deps.schemaDirPath())) return notify("Cannot modify a schema document inside a read-only workspace folder.", "error");
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		try {
+			await generateSchemaDocFromSql(sqlPath, schemaPath);
+			if (sameWorkspace()) refreshDocAudit();
+		} catch (e: any) {
+			notify(String(e?.message ?? e), "error");
+		}
+	};
+
+	const createSchemaForUndocRef = async (ref: UndocumentedSchemaRef) => {
+		const targetDir = deps.databaseSchemaDirPath ? deps.databaseSchemaDirPath() : deps.schemaDirPath();
+		if (isHealthPathReadOnly(targetDir)) return notify("Cannot create a schema document inside a read-only workspace folder.", "error");
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		try {
+			await newSchema("database", undefined, ref.object);
+			if (sameWorkspace()) refreshDocAudit();
+		} catch (e: any) {
+			notify(String(e?.message ?? e), "error");
+		}
+	};
+
+	const addUndocRefToDatabaseCsv = async (ref: UndocumentedSchemaRef) => {
+		if (isHealthPathReadOnly(deps.registriesDirPath())) return notify("Cannot update registries inside a read-only workspace folder.", "error");
+		const sameWorkspace = captureHealthWorkspaceGuard();
+		try {
+			await addDatabaseRegistryRow(ref.object, ref.path, ref.line);
+			if (sameWorkspace()) refreshDocAudit();
+		} catch (e: any) {
+			notify(String(e?.message ?? e), "error");
+		}
+	};
+
+	return {
+		readDocText,
+		writeDocEdit,
+		tickOpenTask,
+		reanchorIssue,
+		refreshExcerptIssue,
+		reanchorAll,
+		trashOrphanAttachment,
+		trashAllOrphans,
+		mendWikiLinks,
+		fixReciprocalAdr,
+		runRecordApproval,
+		mendAllBrokenLinks,
+		syncSchemaFromSql,
+		createSchemaForUndocRef,
+		addUndocRefToDatabaseCsv,
+	};
 }
 
 export function Health() {
@@ -431,6 +877,12 @@ export function Health() {
 	const schemaDirPath = () => {
 		const r = state.workspace?.root;
 		return r ? joinPath(r, ...folderParts(state.project?.schema ?? "schema")) : "";
+	};
+	const databaseSchemaDirPath = () => {
+		const base = schemaDirPath();
+		if (!base) return "";
+		const kept = docs().find((file) => file.group === "schema" && file.kind === "database")?.name.split(/[\\/]/)[0];
+		return joinPath(base, kept || "database");
 	};
 	const registriesDirPath = () => {
 		const d = docsDirPath();
@@ -622,345 +1074,38 @@ export function Health() {
 		setSectionOverrides(next);
 	};
 
-	/** Reads live editor text when open as a non-disposed text buffer, otherwise reads from disk. */
-	const readDocText = async (path: string): Promise<string | null> => {
-		const open = documents.get(canonical(path));
-		if (open?.binary) return null;
-		if (open && !open.binary && !open.model.isDisposed()) return open.model.getValue();
-		return backend.read(path).then((r) => (r.binary ? null : r.text), () => null);
-	};
-
-	/** Applies an edit to an open or closed document: clean open buffers save to disk; dirty buffers stay unsaved (ADR 0009). */
-	const writeDocEdit = async (path: string, next: string) => {
-		if (isHealthPathReadOnly(path)) throw new Error("Cannot modify a document inside a read-only workspace folder.");
-		const key = canonical(path);
-		const open = documents.get(key);
-		if (open?.binary) throw new Error(`${baseName(path)} is a binary file and cannot be edited as text.`);
-		if (open && !open.binary && !open.model.isDisposed()) {
-			const clean = !state.dirty[key];
-			if (!applyText(key, next)) throw new Error(`Could not update open buffer for ${baseName(path)}.`);
-			if (clean && !(await save(key, { format: false }))) {
-				throw new Error(`${baseName(path)} was changed in the editor and could not be saved.`);
-			}
-		} else {
-			await backend.historyKeep(path).catch(() => {});
-			await backend.write(path, next);
-			historyChanged.fire(key);
-		}
-	};
-
-	const tickOpenTask = async (task: OpenTaskItem) => {
-		if (isHealthPathReadOnly(task.path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
-		const cur = await readDocText(task.path);
-		if (cur === null) return notify("Could not read the document.", "error");
-		const offset = findOpenTaskOffset(cur, task);
-		if (offset < 0) return notify("Could not locate that task box — the document changed. Open it to tick it.", "error");
-		const next = `${cur.slice(0, offset)}x${cur.slice(offset + 1)}`;
-		try {
-			await writeDocEdit(task.path, next);
-			setState((s) => { s.treeVersion += 1; });
-			refreshDocAudit();
-			notify(`Ticked off task in ${task.ticket ?? task.title ?? baseName(task.path)}.`);
-		} catch (e: any) {
-			notify(`Could not update ${baseName(task.path)}: ${e?.message ?? e}`, "error");
-		}
-	};
-
-	const reanchorIssue = async (issue: AuditCitationIssue) => {
-		if (!issue.reanchor) return;
-		if (isHealthPathReadOnly(issue.docPath)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
-		const cur = await readDocText(issue.docPath);
-		if (cur === null) return notify("Could not read the document.", "error");
-		const next = reanchorCitation(cur, issue.citation, issue.reanchor.from, issue.reanchor.to);
-		if (next === cur) return;
-		try {
-			await writeDocEdit(issue.docPath, next);
-			setState((s) => { s.treeVersion += 1; });
-			refreshDocAudit();
-			notify(`Re-anchored citation to L${issue.reanchor.from}-L${issue.reanchor.to}.`);
-		} catch (e: any) {
-			notify(`Could not update ${baseName(issue.docPath)}: ${e?.message ?? e}`, "error");
-		}
-	};
-
-	const refreshExcerptIssue = async (issue: AuditCitationIssue) => {
-		if (issue.kind !== "drifted") return;
-		if (isHealthPathReadOnly(issue.docPath)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
-		const startRoot = state.workspace?.root;
-		const [docText, targetText] = await Promise.all([readDocText(issue.docPath), readDocText(issue.targetPath)]);
-		if (docText === null || targetText === null) return notify("Could not read the document or cited file.", "error");
-		const previewNext = refreshCitationExcerpt(docText, issue.citation, targetText);
-		if (!previewNext || previewNext === docText) return notify("Could not find a following fenced code block to refresh.", "error");
-		const REFRESH = "Refresh excerpt";
-		const rangeLabel = issue.citation.from === issue.citation.to ? `L${issue.citation.from}` : `L${issue.citation.from}-L${issue.citation.to}`;
-		if (
-			(await choose(
-				`Replace the quoted snippet in ${baseName(issue.docPath)} (line ${issue.docLine}) with current lines ${rangeLabel} from ${baseName(issue.targetPath)}?`,
-				[REFRESH],
-			)) !== REFRESH
-		) {
-			return;
-		}
-		if (state.workspace?.root !== startRoot) return;
-		// Re-read both buffers after confirmation so concurrent edits are never overwritten.
-		const [freshDoc, freshTarget] = await Promise.all([readDocText(issue.docPath), readDocText(issue.targetPath)]);
-		if (freshDoc === null || freshTarget === null) return notify("Could not read the document or cited file.", "error");
-		const next = refreshCitationExcerpt(freshDoc, issue.citation, freshTarget);
-		if (!next || next === freshDoc) return notify("Could not refresh excerpt — the document changed since.", "error");
-		try {
-			await writeDocEdit(issue.docPath, next);
-			setState((s) => { s.treeVersion += 1; });
-			refreshDocAudit();
-			notify(`Refreshed quoted excerpt in ${baseName(issue.docPath)}.`);
-		} catch (e: any) {
-			notify(`Could not update ${baseName(issue.docPath)}: ${e?.message ?? e}`, "error");
-		}
-	};
-
-	const reanchorAll = async (subset?: readonly AuditCitationIssue[]) => {
-		const list = (subset ?? reanchorableCitations()).filter((c) => Boolean(c.reanchor) && !isHealthPathReadOnly(c.docPath));
-		if (!list.length) return;
-		const startRoot = state.workspace?.root;
-		const byDoc = new Map<string, AuditCitationIssue[]>();
-		for (const item of list) {
-			const k = canonical(item.docPath);
-			byDoc.set(k, [...(byDoc.get(k) ?? []), item]);
-		}
-		const GO = "Re-anchor all";
-		const answer = await choose(
-			`Re-anchor ${count(list.length, "code citation")} across ${count(byDoc.size, "document")}?`,
-			[GO],
-		);
-		if (answer !== GO || state.workspace?.root !== startRoot) return;
-		let updated = 0;
-		let changedFiles = 0;
-		let failed = 0;
-		for (const [, docItems] of byDoc) {
-			if (state.workspace?.root !== startRoot) break;
-			const docPath = docItems[0]!.docPath;
-			let cur = await readDocText(docPath);
-			if (cur === null) continue;
-			let docUpdated = 0;
-			for (const item of docItems) {
-				if (!item.reanchor) continue;
-				const next = reanchorCitation(cur, item.citation, item.reanchor.from, item.reanchor.to);
-				if (next !== cur) {
-					cur = next;
-					docUpdated++;
-				}
-			}
-			if (docUpdated > 0) {
-				try {
-					await writeDocEdit(docPath, cur);
-					updated += docUpdated;
-					changedFiles++;
-				} catch (e: any) {
-					failed++;
-					notify(`Could not update ${baseName(docPath)}: ${e?.message ?? e}`, "error");
-				}
-			}
-		}
-		if (changedFiles) {
-			setState((s) => { s.treeVersion += 1; });
-			refreshDocAudit();
-		}
-		if (updated) {
-			notify(`Re-anchored ${count(updated, "citation")}${failed ? ` (${failed} ${failed === 1 ? "file" : "files"} failed)` : ""}.`);
-		} else if (!failed) {
-			notify("Citations were already up to date.");
-		}
-	};
-
-	const trashOrphanAttachment = async (path: string) => {
-		if (isHealthPathReadOnly(path)) return notify("Cannot move a file inside a read-only workspace folder to trash.", "error");
-		const root = state.workspace?.root ?? "";
-		const rel = root ? relativeInWorkspace(path).split("\\").join("/") : baseName(path);
-		const TRASH = "Move to trash";
-		if ((await choose(`Move unused attachment ${rel} to the trash?`, [TRASH], { danger: TRASH })) !== TRASH) return;
-		if ((state.workspace?.root ?? "") !== root) return;
-		try {
-			await backend.trash(path);
-			fileRemoved(path);
-			setState((s) => { s.treeVersion += 1; });
-			refreshDocAudit();
-			notify(`Moved unused attachment ${baseName(path)} to trash.`);
-		} catch (e: any) {
-			notify(`Could not move to trash: ${e?.message ?? e}`, "error");
-		}
-	};
-
-	const trashAllOrphans = async () => {
-		const list = filteredOrphans().filter((p) => !isHealthPathReadOnly(p));
-		if (!list.length) return;
-		const startRoot = state.workspace?.root;
-		const TRASH_ALL = `Trash ${list.length} unused`;
-		const preview = list.slice(0, 4).map(baseName).join(", ") + (list.length > 4 ? ` and ${list.length - 4} more` : "");
-		const picked = await choose(
-			`Move ${count(list.length, "unused attachment")} (${preview}) to the trash?`,
-			[TRASH_ALL],
-			{ danger: TRASH_ALL },
-		);
-		if (picked !== TRASH_ALL || state.workspace?.root !== startRoot) return;
-		let trashed = 0;
-		let failed = 0;
-		for (const p of list) {
-			if (state.workspace?.root !== startRoot) break;
-			try {
-				await backend.trash(p);
-				fileRemoved(p);
-				trashed++;
-			} catch (e: any) {
-				failed++;
-				notify(`Could not move ${baseName(p)} to trash: ${e?.message ?? e}`, "error");
-			}
-		}
-		if (trashed) {
-			setState((s) => { s.treeVersion += 1; });
-			refreshDocAudit();
-			notify(`Moved ${count(trashed, "unused attachment")} to trash${failed ? ` (${failed} failed)` : ""}.`);
-		}
-	};
-
-	const mendWikiLinks = async (path: string, all: WikiLinkMend[]) => {
-		if (isHealthPathReadOnly(path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
-		// A mend that gives a link another note's name is a guess: `[[Release 2.1 notes]]` may be a note not written
-		// yet, and not a slip for `Release-2.0-notes`. It is shown, old name and new, and made only on the person's word.
-		const { moved, guessed } = splitWikiMends(all);
-		let mends = all;
-		if (guessed.length) {
-			const startRoot = state.workspace?.root;
-			const REWRITE = guessed.length === 1 ? "Rewrite link" : `Rewrite ${guessed.length} links`;
-			const MOVED_ONLY = `Mend ${count(moved.length, "moved link")} only`;
-			const picked = await choose(guessedMendQuestion(baseName(path), guessed), moved.length ? [REWRITE, MOVED_ONLY] : [REWRITE]);
-			if (!picked || state.workspace?.root !== startRoot) return;
-			if (picked === MOVED_ONLY) mends = moved;
-		}
-		const before = await readDocText(path);
-		if (before === null) return notify("Could not read the document.", "error");
-		const { text: after, done } = withNames(before, mends);
-		if (!done || after === before) return notify("Those wikilinks could not be mended — the document may have already changed.");
-		try {
-			await writeDocEdit(path, after);
-			setState((s) => { s.treeVersion += 1; });
-			refreshDocAudit();
-			notify(`Mended ${count(done, "wikilink")} in ${baseName(path)}.`);
-		} catch (e: any) {
-			notify(`Could not update ${baseName(path)}: ${e?.message ?? e}`, "error");
-		}
-	};
-
-	const fixReciprocalAdr = async (fixSpec: { path: string; field: "supersedes" | "superseded-by"; value: string }) => {
-		if (isHealthPathReadOnly(fixSpec.path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
-		const before = await readDocText(fixSpec.path);
-		if (before === null) return notify("Could not read the decision document.", "error");
-		const fm = frontMatter(before);
-		const existing = many(fm.values[fixSpec.field]);
-		const next = existing.length
-			? addToFrontMatterList(before, fixSpec.field, fixSpec.value)
-			: withFrontMatter(before, fixSpec.field, fixSpec.value);
-		// Null says the field is laid out over several lines and was left alone: it is not said to list the value already.
-		if (next === null) return notify(`Could not add ${fixSpec.field}: ${fixSpec.value} to ${baseName(fixSpec.path)}: the field is written over several lines. Add it in the text.`, "error");
-		if (next === before) return notify(`${baseName(fixSpec.path)} already lists ${fixSpec.field}: ${fixSpec.value}.`);
-		try {
-			await writeDocEdit(fixSpec.path, next);
-			setState((s) => { s.treeVersion += 1; });
-			refreshDocAudit();
-			notify(`Added ${fixSpec.field}: ${fixSpec.value} to ${baseName(fixSpec.path)}.`);
-		} catch (e: any) {
-			notify(`Could not update ${baseName(fixSpec.path)}: ${e?.message ?? e}`, "error");
-		}
-	};
-
-	const runRecordApproval = async (path: string) => {
-		await recordDocApproval(path);
-		refreshDocAudit();
-	};
-
-	const mendAllBrokenLinks = async () => {
-		// Only the links whose files moved, grouped by canonical(check.path): the prompt says "where their files
-		// moved", and a wikilink that would be given another note's name is left to its own row, which asks.
-		const { byPath, links: totalLinks, checks: withMends, guessed } = bulkMends();
-		if (withMends < 2) return;
-		const startRoot = state.workspace?.root;
-		const uniquePaths = [...byPath.values()].map((e) => e.path);
-		const preview =
-			uniquePaths
-				.slice(0, 4)
-				.map((p) => baseName(p))
-				.join(", ") + (uniquePaths.length > 4 ? ` and ${uniquePaths.length - 4} more` : "");
-		const GO = "Mend all links";
-		const picked = await choose(
-			`Rewrite ${count(totalLinks, "broken link")} across ${count(byPath.size, "document")} (${preview}) to point at where their files moved?${
-				guessed ? ` ${count(guessed, "wikilink")} that would be given a different note's name ${guessed === 1 ? "is" : "are"} not among them: mend ${guessed === 1 ? "it" : "them"} one at a time.` : ""
-			}`,
-			[GO],
-		);
-		if (picked !== GO || state.workspace?.root !== startRoot) return;
-		const mendedPaths = new Set<string>();
-		let mendedLinks = 0;
-		let failed = 0;
-		for (const [key, entry] of byPath) {
-			if (state.workspace?.root !== startRoot) break;
-			const before = await readDocText(entry.path);
-			if (before === null) continue;
-			const { text: after, done } = applyCombinedLinkMends(before, entry.mends);
-			if (!done || after === before) continue;
-			try {
-				await writeDocEdit(entry.path, after);
-				mendedPaths.add(key);
-				mendedLinks += done;
-			} catch (e: any) {
-				failed++;
-				notify(`Could not update ${baseName(entry.path)}: ${e?.message ?? e}`, "error");
-			}
-		}
-		if (mendedPaths.size) {
-			setState((s) => { s.treeVersion += 1; });
-			refreshDocAudit();
-		}
-		if (mendedLinks) {
-			notify(`Mended ${count(mendedLinks, "link")} across ${count(mendedPaths.size, "document")}${failed ? ` (${failed} failed)` : ""}.`);
-		} else if (!failed) {
-			notify("No links needed mending — the documents may have already changed.");
-		}
-	};
-
-	const syncSchemaFromSql = async (sqlPath: string, schemaPath?: string) => {
-		if (isHealthPathReadOnly(schemaPath ?? schemaDirPath())) return notify("Cannot modify a schema document inside a read-only workspace folder.", "error");
-		try {
-			await generateSchemaDocFromSql(sqlPath, schemaPath);
-			refreshDocAudit();
-		} catch (e: any) {
-			notify(String(e?.message ?? e), "error");
-		}
-	};
-
-	const createSchemaForUndocRef = async (ref: UndocumentedSchemaRef) => {
-		if (isHealthPathReadOnly(schemaDirPath())) return notify("Cannot create a schema document inside a read-only workspace folder.", "error");
-		try {
-			await newSchema("database", undefined, ref.object);
-			refreshDocAudit();
-		} catch (e: any) {
-			notify(String(e?.message ?? e), "error");
-		}
-	};
-
-	const addUndocRefToDatabaseCsv = async (ref: UndocumentedSchemaRef) => {
-		if (isHealthPathReadOnly(registriesDirPath())) return notify("Cannot update registries inside a read-only workspace folder.", "error");
-		try {
-			await addDatabaseRegistryRow(ref.object, ref.path, ref.line);
-			refreshDocAudit();
-		} catch (e: any) {
-			notify(String(e?.message ?? e), "error");
-		}
-	};
+	const {
+		tickOpenTask,
+		reanchorIssue,
+		refreshExcerptIssue,
+		reanchorAll,
+		trashOrphanAttachment,
+		trashAllOrphans,
+		mendWikiLinks,
+		fixReciprocalAdr,
+		runRecordApproval,
+		mendAllBrokenLinks,
+		syncSchemaFromSql,
+		createSchemaForUndocRef,
+		addUndocRefToDatabaseCsv,
+	} = createHealthActions({
+		reanchorableCitations,
+		filteredOrphans,
+		bulkMends,
+		schemaDirPath,
+		databaseSchemaDirPath,
+		registriesDirPath,
+	});
 
 	const exportRtmFromHealth = async () => {
+		const sameWorkspace = captureHealthWorkspaceGuard();
 		try {
 			const mod = (await import("../projectDocs")) as { exportRtm?: () => Promise<void> };
+			if (!sameWorkspace()) return;
 			if (typeof mod.exportRtm === "function") await mod.exportRtm();
 			else notify("Export Traceability Matrix (RTM) is not available yet.", "error");
 		} catch (e: any) {
+			if (!sameWorkspace()) return;
 			notify(String(e?.message ?? e), "error");
 		}
 	};
@@ -1005,7 +1150,7 @@ export function Health() {
 		const SHOW = "Show in the Explorer";
 		const inWs = isInsideWorkspace(ref.path);
 		const writes: RowMenuEntry[] = [
-			...(!isHealthPathReadOnly(schemaDirPath()) ? [CREATE_DOC] : []),
+			...(!isHealthPathReadOnly(databaseSchemaDirPath()) ? [CREATE_DOC] : []),
 			...(!isHealthPathReadOnly(registriesDirPath()) ? [ADD_CSV] : []),
 		];
 		const items: RowMenuEntry[] = [
@@ -1168,7 +1313,7 @@ export function Health() {
 								? `Record approval metadata on ${baseName(check.fix.path)}`
 								: "";
 	const fix = (check: DocCheck) => {
-		if (!check.fix) return;
+		if (!check.fix || checkFixReadOnly(check)) return;
 		if (check.fix.kind === "catalogs") void updateCatalogs();
 		else if (check.fix.kind === "ticket") void newTicket(check.fix.key, check.fix.related);
 		else if (check.fix.kind === "links") void mendLinks(check.path, check.fix.mends);
@@ -1268,7 +1413,7 @@ export function Health() {
 						class="check-row health-row clickable"
 						key={`${check.path}:${check.line ?? 0}:${check.text}`}
 						label={check.text}
-						title={`${check.text}\nClick it, or press Enter on it, to open the document.${check.fix ? ` The menu key, or a right-click, offers: ${fixTitle(check).toLowerCase()}.` : ""}`}
+						title={`${check.text}\nClick it, or press Enter on it, to open the document.${check.fix && !checkFixReadOnly(check) ? ` The menu key, or a right-click, offers: ${fixTitle(check).toLowerCase()}.` : ""}`}
 						onActivate={() => void openCheck(check)}
 						onMenu={(at) => void checkMenu(check, at)}
 					>
@@ -1299,7 +1444,7 @@ export function Health() {
 							class="check-row health-row clickable"
 							key={`${issue.path}:${issue.line}:${issue.kind}:${issue.message}`}
 							label={issue.message}
-							title={`${relativeInWorkspace(issue.path)}:${issue.line} — ${issue.message}\nClick or press Enter to open.${issue.fix ? ` Menu key offers: ${docIssueFixTitle(issue).toLowerCase()}.` : ""}`}
+							title={`${relativeInWorkspace(issue.path)}:${issue.line} — ${issue.message}\nClick or press Enter to open.${issue.fix && !docIssueFixReadOnly(issue) ? ` Menu key offers: ${docIssueFixTitle(issue).toLowerCase()}.` : ""}`}
 							onActivate={() => void openFile(issue.path, { reveal: { line: issue.line, column: issue.column } })}
 							onMenu={(at) => void docIssueMenu(issue, at)}
 						>
@@ -1386,7 +1531,7 @@ export function Health() {
 							class="check-row health-row clickable"
 							key={`undoc:${ref.path}:${ref.line}:${ref.object}`}
 							label={`${ref.object} (${baseName(ref.path)}:${ref.line})`}
-							title={`Undocumented table ${ref.object} queried at ${relativeInWorkspace(ref.path)}:${ref.line}.\nClick or press Enter to open. Menu key offers Create schema doc or Add to database.csv.`}
+							title={`Undocumented table ${ref.object} queried at ${relativeInWorkspace(ref.path)}:${ref.line}.\nClick or press Enter to open.${!isHealthPathReadOnly(databaseSchemaDirPath()) && !isHealthPathReadOnly(registriesDirPath()) ? " Menu key offers Create schema doc or Add to database.csv." : !isHealthPathReadOnly(databaseSchemaDirPath()) ? " Menu key offers Create schema doc." : !isHealthPathReadOnly(registriesDirPath()) ? " Menu key offers Add to database.csv." : ""}`}
 							onActivate={() => void openFile(ref.path, { reveal: { line: ref.line } })}
 							onMenu={(at) => void undocRefMenu(ref, at)}
 						>
@@ -1397,9 +1542,9 @@ export function Health() {
 								<strong>{ref.object}</strong>{" "}
 								<span class="meta">{showFileMeta ? `${baseName(ref.path)}:${ref.line}` : `L${ref.line}`}</span>
 							</span>
-							<Show when={!isHealthPathReadOnly(schemaDirPath()) || !isHealthPathReadOnly(registriesDirPath())}>
+							<Show when={!isHealthPathReadOnly(databaseSchemaDirPath()) || !isHealthPathReadOnly(registriesDirPath())}>
 								<span class="health-row-acts">
-									<Show when={!isHealthPathReadOnly(schemaDirPath())}>
+									<Show when={!isHealthPathReadOnly(databaseSchemaDirPath())}>
 										<button
 											type="button"
 											class="link"
@@ -1441,7 +1586,7 @@ export function Health() {
 						class="check-row health-row clickable"
 						key={`${issue.docPath}:${issue.docLine}:${issue.citation.href}`}
 						label={issue.text}
-						title={`${issue.text}\nClick or Enter to open ${baseName(issue.docPath)} at line ${issue.docLine}. Menu key has Re-anchor / Refresh excerpt.`}
+						title={`${issue.text}\nClick or Enter to open ${baseName(issue.docPath)} at line ${issue.docLine}.${!isHealthPathReadOnly(issue.docPath) && (issue.reanchor || issue.kind === "drifted") ? " Menu key has Re-anchor / Refresh excerpt." : ""}`}
 						onActivate={() => void openFile(issue.docPath, { reveal: { line: issue.docLine } })}
 						onMenu={(at) => void citationMenu(issue, at)}
 					>
@@ -1490,7 +1635,7 @@ export function Health() {
 							class="check-row health-row task-check-row clickable"
 							key={`${task.path}:${task.line}:${task.offset}`}
 							label={task.text}
-							title={`${task.ticket ? `${task.ticket} — ` : ""}${relativeInWorkspace(task.path)}:${task.line}\nEnter opens at line ${task.line}; Space ticks the box; menu key has both.`}
+							title={`${task.ticket ? `${task.ticket} — ` : ""}${relativeInWorkspace(task.path)}:${task.line}\nEnter opens at line ${task.line}${isHealthPathReadOnly(task.path) ? " (read-only)." : "; Space ticks the box; menu key has both."}`}
 							onActivate={() => void openFile(task.path, { reveal: { line: task.line } })}
 							onKeep={() => void openFile(task.path, { keep: true, reveal: { line: task.line } })}
 							onMenu={(at) => void openTaskMenu(task, at)}
@@ -2445,7 +2590,8 @@ export function Health() {
 									{(file) => {
 										const info = projectDocLabel(file);
 										const label = info?.label ?? file.name;
-										const lockedMissing = () => !canActivateProjectFile(file, isPrimaryReadOnly());
+										const pathReadOnly = () => isHealthPathReadOnly(file.path);
+										const lockedMissing = () => !canActivateProjectFile(file, pathReadOnly());
 										return (
 											<Row
 												class={lockedMissing() ? "meter-row compact" : "meter-row compact clickable"}
@@ -2454,12 +2600,12 @@ export function Health() {
 													file.exists
 														? `${label} (${file.name}): ${formatProjectFileState(file)}. ${file.path}`
 														: lockedMissing()
-															? `${label} (${file.name}) is missing. Primary folder is read-only.`
+															? `${label} (${file.name}) is missing. ${isPrimaryReadOnly() ? "Primary folder is read-only." : "Target folder is read-only."}`
 															: `${label} (${file.name}) is missing. Click it, or press Enter on it, to create it.`
 												}
 												onActivate={() => {
 													if (file.exists) void openFile(file.path);
-													else if (!isPrimaryReadOnly()) void setUpProject();
+													else if (!pathReadOnly()) void setUpProject();
 												}}
 											>
 												<span class="health-project-label">

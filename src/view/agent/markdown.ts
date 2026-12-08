@@ -14,7 +14,7 @@ import { backend } from "../backend";
 import { finishMarkdown, type NameResolver, type TicketRef } from "../editor/markdownHtml";
 import { searchFor } from "../panels/Search";
 import { docs } from "../project";
-import { canonical, documents, isInsideWorkspace, openFile, state, workspaceFolders, workspaceKey } from "../state";
+import { canonical, documents, isInsideWorkspace, openFile, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 
 /**
  * A reply is a model's words, and may repeat text it was shown. Nothing in it
@@ -193,6 +193,7 @@ function safeDecode(value: string): string {
 
 /** Keyboard activation (Enter / Space) for inline `.md-tag` badges inside rendered agent replies. */
 export function followReplyKeyDown(e: KeyboardEvent) {
+	if (e.isComposing || e.keyCode === 229) return;
 	if (e.key !== "Enter" && e.key !== " ") return;
 	const targetEl = e.target as HTMLElement | null;
 	const tagEl = targetEl?.closest<HTMLElement>(".md-tag");
@@ -226,7 +227,8 @@ export async function followReplyLink(e: MouseEvent) {
 	const ws = snapshot(state).workspace;
 	const root = ws?.root;
 	const curWsKey = workspaceKey(ws);
-	const sameWs = () => workspaceKey(snapshot(state).workspace) === curWsKey;
+	const startReset = workspaceResetEpoch();
+	const sameWs = () => workspaceResetEpoch() === startReset && workspaceKey(snapshot(state).workspace) === curWsKey;
 	if (/^https?:/i.test(href)) return void window.open(href, "_blank", "noopener");
 
 	// Ticket key link injected by finishMarkdown (`data-ticket` or `ticket:` href)

@@ -29,6 +29,7 @@ import { keymap, keysFor, onOpenMenu, runCommand } from "./commands";
 import { debug, isDebuggableFile, isDebugLaunchPending, isDebugSessionActive, isRunnablePath } from "./debug/store";
 import { Icon } from "./Icon";
 import { crowdedOut, isPanelAvailable, isShown, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, showPanel, sideOf } from "./panels/registry";
+import { activeTerminalBridge } from "./panels/terminalBridge";
 import { activeBlocksView } from "./blocks/blocksBridge";
 import { activeEditor } from "./editor/EditorGroup";
 import { baseEditorKeys, displayEditorKey, editorKeysOf } from "./editor/editorKeys";
@@ -137,7 +138,7 @@ function runEditor(id: string, shown: boolean) {
 }
 
 const NON_TEXT_BOX =
-	".cm-content, .inputarea, .ime-text-area, .native-edit-context, input[type=checkbox], input[type=radio], input[type=button], input[type=submit], input[type=reset], input[type=range], input[type=color], input[type=file]";
+	".cm-content, .inputarea, .ime-text-area, .native-edit-context, .xterm-helper-textarea, input[type=checkbox], input[type=radio], input[type=button], input[type=submit], input[type=reset], input[type=range], input[type=color], input[type=file]";
 const MUTATING_BOX_COMMANDS = new Set<(typeof FIELD_COMMANDS)[string]>(["cut", "paste", "undo", "redo"]);
 
 function boxCannotEdit(box: HTMLElement): string {
@@ -148,12 +149,21 @@ function boxCannotEdit(box: HTMLElement): string {
 	return "";
 }
 
-/** A box that text is typed into, other than the code/markdown editors' own text surface: a search, a filter, Find/Replace, inline inputs, or the agent's prompt. */
+/** A box that text is typed into, other than the code/markdown editors' or terminal's own hidden surface: a search, a filter, Find/Replace, inline inputs, or the agent's prompt. */
 export function textBox(el: Element | null): HTMLElement | null {
 	if (!(el instanceof HTMLElement)) return null;
 	if (!el.matches("input, textarea, [contenteditable=''], [contenteditable=true]")) return null;
 	if (el.matches(NON_TEXT_BOX)) return null;
 	return el;
+}
+
+/** True when keyboard focus sits inside the Integrated Terminal surface (excluding real text inputs such as Terminal Find; I-2 Option A). */
+export function isTerminalFocus(el: Element | null): boolean {
+	if (!el || typeof el !== "object") return false;
+	if (textBox(el)) return false;
+	const matches = typeof (el as HTMLElement).matches === "function" && (el as HTMLElement).matches(".xterm-helper-textarea");
+	const inside = typeof (el as HTMLElement).closest === "function" && Boolean((el as HTMLElement).closest(".term-panel, .term-xterm"));
+	return matches || inside;
 }
 
 /** One of a text box's own six commands, run in the box. */
@@ -428,7 +438,7 @@ function nextBarItem(entries: readonly BarMenuEntry[], from: number, by: 1 | -1)
 }
 
 /** A menu's entries as they are now, with the keys they have. One that cannot run says why. `box` is the text box the keyboard was in. */
-export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, options?: { inApp?: boolean }): BarMenuEntry[] {
+export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, options?: { inApp?: boolean; inTerminal?: boolean }): BarMenuEntry[] {
 	const hostInApp = options?.inApp ?? inApp;
 	const now = has();
 	const bytes = now.file && documents.get(activePath()!)?.binary ? "The open file is not text" : "";
@@ -461,6 +471,27 @@ export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, o
 				if (!inBox) return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => {}, why: "For the code: the keyboard is in a text box" };
 				const readOnlyWhy = MUTATING_BOX_COMMANDS.has(inBox) ? boxCannotEdit(box) : "";
 				return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => void runInBox(box, inBox), why: readOnlyWhy || noPaste };
+			}
+			// With the keyboard in the Integrated Terminal (ADR 0032, I-2 Option A), route Copy/Paste/Find/Select All
+			// to the focused terminal and disable editor-only actions cleanly.
+			if (options?.inTerminal) {
+				const term = activeTerminalBridge();
+				const hasTerm = Boolean(term?.hasActiveTerminal());
+				if (entry.editor === "editor.action.clipboardCopyAction") {
+					const why = !hasTerm ? "Open a terminal first" : !term?.activeTerminalHasSelection() ? "Select text in the terminal first" : "";
+					return { kind: "item", label: entry.label, keys: term?.copyKeys() ?? "", run: () => void term?.copySelection(), why };
+				}
+				if (entry.editor === "editor.action.clipboardPasteAction") {
+					const why = !hasTerm ? "Open a terminal first" : !term?.activeTerminalAlive() ? "Terminal has exited" : noPaste;
+					return { kind: "item", label: entry.label, keys: term?.pasteKeys() ?? "", run: () => void term?.paste(), why };
+				}
+				if (entry.editor === "actions.find") {
+					return { kind: "item", label: entry.label, keys: term?.findKeys() ?? "", run: () => term?.openFind(), why: hasTerm ? "" : "Open a terminal first" };
+				}
+				if (entry.editor === "editor.action.selectAll") {
+					return { kind: "item", label: entry.label, keys: "", run: () => term?.selectAll(), why: hasTerm ? "" : "Open a terminal first" };
+				}
+				return { kind: "item", label: entry.label, keys: editorKeys(entry.editor), run: () => {}, why: "Not available in the terminal" };
 			}
 			// Undo and redo reach text that is not shown as text (blocks, a page), but not a file that is behind something else.
 			// A picture, or other bytes, has no text to undo anything in.
@@ -807,7 +838,8 @@ export function MenuBar() {
 		// What has the keyboard now, when it is not the bar already: a text box there has the Edit menu to itself.
 		const from = bar?.contains(document.activeElement) ? before : (document.activeElement as HTMLElement | null);
 		const menuDef = MENU_BAR[index]!;
-		const loaded = itemsOf(menuDef.entries, textBox(from));
+		const box = textBox(from);
+		const loaded = itemsOf(menuDef.entries, box, { inTerminal: !box && isTerminalFocus(from) });
 		const recentSub = loaded.find((it): it is BarMenuSub => it !== "separator" && it.kind === "submenu" && it.dynamic === "open-recent");
 		const prevFoldersKey = recentFolders().join("\0");
 		moving = true;

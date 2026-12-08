@@ -14,7 +14,7 @@ import { closeReview, currentReviewSync, openReview, type Check, type Review } f
 import { monaco } from "../editor/monaco";
 import { codeOnly } from "../editor/textmate";
 import { session } from "../lsp/session";
-import { applyText, canonical, documents, folderForPath, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, keepTab, log, notify, relativeInWorkspace, save, state } from "../state";
+import { applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, keepTab, log, notify, onWorkspaceFullReset, relativeInWorkspace, save, setState, state, workspaceResetEpoch } from "../state";
 import { isAllowedContextPath } from "../plan/assist";
 import { agent, ask, interrupt, safely } from "./store";
 import type { StepState } from "./logic";
@@ -46,6 +46,8 @@ export const [tidy, setTidy] = createStore({
 const proposals = new Map<number, Review>();
 /** Counts the tidy runs: a step that finishes after "Restart" must not mark the new run's steps. */
 let generation = 0;
+/** Canonical notePath pinned when the current tidy run started so live 1->2 root/alias shifts reset cleanly (C2-11). */
+let activeNoteKey: string | null = null;
 
 const rel = (path: string, root: string | undefined = state.workspace?.root, ws?: Workspace | null) => {
 	const activeWs = ws !== undefined ? ws : root === state.workspace?.root ? state.workspace : null;
@@ -71,6 +73,13 @@ export const notePath = (path: string, root: string | undefined = state.workspac
 	return root ? joinPath(root, "design", ...parts) : joinPath("design", ...parts);
 };
 
+/** True when Primary or the resolved `design/<rel>.tidy.md` note target lives inside a read-only folder (C2-02). */
+export const tidyNoteReadOnly = (path: string, ws: Workspace | null = state.workspace): boolean => {
+	if (!ws) return false;
+	if (isPrimaryReadOnly(ws)) return true;
+	return isPathReadOnly(notePath(path, ws.root, ws), ws);
+};
+
 export function startTidy() {
 	if (snapshot(agent).busy) return notify("The agent is still working on the last request.");
 	if (snapshot(tidy).steps.includes("review")) return notify("A tidy step is already under review. Accept or reject it first.");
@@ -81,7 +90,10 @@ export function startTidy() {
 	if (!root || !isInsideWorkspace(path, cur.workspace)) return notify("Open an SSL file inside the workspace to tidy.");
 	if (isPathReadOnly(path, cur.workspace)) return notify("Cannot tidy a file inside a read-only workspace folder.", "error");
 	if (isPrimaryReadOnly(cur.workspace)) return notify("Cannot tidy while the Primary workspace folder is read-only (tidy notes are written to Primary design/).", "error");
+	const targetNote = notePath(path, root, cur.workspace);
+	if (isPathReadOnly(targetNote, cur.workspace)) return notify("Cannot tidy while the target tidy notes folder (design/) is read-only.", "error");
 	generation++;
+	activeNoteKey = canonical(targetNote);
 	// The steps are proposed for this file: its tab stays while they are.
 	keepTab(path);
 	proposals.clear();
@@ -98,6 +110,7 @@ export function resetTidy() {
 	const activeRev = currentReviewSync();
 	const ownedByTidy = Boolean(activeRev && [...proposals.values()].some((p) => p === activeRev));
 	generation++;
+	activeNoteKey = null;
 	proposals.clear();
 	setTidy((s) => {
 		s.path = null;
@@ -108,11 +121,16 @@ export function resetTidy() {
 	if (wasRunning) void interrupt();
 }
 
-/** Resets Tidy cleanly whenever a live Primary switch or folder removal invalidates the active tidy target. */
+onWorkspaceFullReset(() => {
+	resetTidy();
+});
+
+/** Resets Tidy cleanly whenever a live Primary switch, folder removal, or note-path shift invalidates the active tidy target (C2-11). */
 export function reconcileTidyWorkspace(nextWs: Workspace | null, primaryChanged: boolean) {
 	const curPath = snapshot(tidy).path;
 	if (!curPath) return;
-	if (!nextWs || primaryChanged || !isInsideWorkspace(curPath, nextWs)) {
+	const nextNoteKey = nextWs ? canonical(notePath(curPath, nextWs.root, nextWs)) : null;
+	if (!nextWs || primaryChanged || !isInsideWorkspace(curPath, nextWs) || (activeNoteKey !== null && nextNoteKey !== activeNoteKey)) {
 		resetTidy();
 	}
 }
@@ -173,11 +191,18 @@ async function writeNoteFile(
 		}
 	}
 	try {
+		await backend.historyKeep(noteFile).catch(() => {});
+		if (stillActive && !stillActive()) return;
 		await backend.write(noteFile, content);
 	} catch (err) {
 		if (stillActive && !stillActive()) return;
 		throw err;
 	}
+	if (stillActive && !stillActive()) return;
+	historyChanged.fire(key);
+	setState((s) => {
+		s.treeVersion += 1;
+	});
 }
 
 function matchesFenceLanguage(actual: string, wanted: string): boolean {
@@ -402,13 +427,16 @@ export async function runStep(index: number) {
 	if (!isInsideWorkspace(path, pinnedWs)) return notify("The file being tidied is outside the open workspace.");
 	if (isPathReadOnly(path, pinnedWs)) return notify("Cannot tidy a file inside a read-only workspace folder.", "error");
 	if (isPrimaryReadOnly(pinnedWs)) return notify("Cannot tidy while the Primary workspace folder is read-only.", "error");
+	const targetNote = notePath(path, pinnedRoot, pinnedWs);
+	if (isPathReadOnly(targetNote, pinnedWs)) return notify("Cannot tidy while the target tidy notes folder (design/) is read-only.", "error");
 	if (snapshot(agent).busy || snapshot(tidy).steps.includes("running")) {
 		return notify("A tidy step or agent request is already running.");
 	}
 	const pinnedRootCanon = canonical(pinnedRoot);
+	const startResetEpoch = workspaceResetEpoch();
 	const startVersion = doc.model.getAlternativeVersionId();
-	const targetNote = notePath(path, pinnedRoot, pinnedWs);
 	const stillSameWorkspace = () => {
+		if (workspaceResetEpoch() !== startResetEpoch) return false;
 		const wsNow = snapshot(state).workspace;
 		const root = wsNow?.root;
 		return Boolean(root && canonical(root) === pinnedRootCanon && isInsideWorkspace(path, wsNow));
@@ -451,8 +479,9 @@ export async function runStep(index: number) {
 				if (mine !== generation || !stillSameWorkspace()) {
 					throw new Error("The workspace or tidy session changed while this tidy step was running.");
 				}
-				if (isPrimaryReadOnly(snapshot(state).workspace)) {
-					throw new Error("Cannot save tidy context note while the Primary workspace folder is read-only.");
+				const curWs = snapshot(state).workspace;
+				if (isPrimaryReadOnly(curWs) || isPathReadOnly(targetNote, curWs)) {
+					throw new Error("Cannot save tidy context note while its workspace folder is read-only.");
 				}
 				const now = (await readNote(path, pinnedRoot, pinnedWs)) ?? "";
 				if (mine !== generation || !stillSameWorkspace()) {
@@ -584,8 +613,9 @@ export async function runStep(index: number) {
 					let noteWarning = "";
 					const isActive = () => mine === generation && stillSameWorkspace();
 					if (markdown && !noteAppended && isActive()) {
-						if (isPrimaryReadOnly(snapshot(state).workspace)) {
-							noteWarning = " (Context note skipped because Primary workspace folder is read-only.)";
+						const noteWs = snapshot(state).workspace;
+						if (isPrimaryReadOnly(noteWs) || isPathReadOnly(targetNote, noteWs)) {
+							noteWarning = " (Context note skipped because its workspace folder is read-only.)";
 						} else {
 							try {
 								const wrote = await appendToNote(path, `Step ${index + 1}: ${step.title}`, markdown, pinnedRoot, isActive, pinnedWs);

@@ -21,7 +21,7 @@ function typedInto(el: Element | null): HTMLInputElement | HTMLTextAreaElement |
 	if (
 		!box ||
 		box.matches(
-			".cm-content, .inputarea, .ime-text-area, .native-edit-context, input[type=checkbox], input[type=radio], input[type=button], input[type=submit], input[type=reset], input[type=range], input[type=color], input[type=file]",
+			".cm-content, .inputarea, .ime-text-area, .native-edit-context, .xterm-helper-textarea, input[type=checkbox], input[type=radio], input[type=button], input[type=submit], input[type=reset], input[type=range], input[type=color], input[type=file]",
 		)
 	) {
 		return null;

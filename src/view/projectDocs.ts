@@ -136,13 +136,18 @@ import {
 	type WorkTextOptions,
 } from "../shared/workContext";
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, openFile, revert, save, saveSetting, setState, state, workspaceKey } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, openFile, revert, save, saveSetting, setState, state, workspaceKey, workspaceResetEpoch } from "./state";
 
 const today = () => localDay();
 const root = () => state.workspace?.root ?? "";
-/** True only while the exact same Primary root and workspace identity remain open across awaits (ADR 0056). */
-const sameWorkspace = (startRoot: string | undefined, startKey: string | null) =>
-	Boolean(startRoot && state.workspace?.root === startRoot && workspaceKey(state.workspace) === startKey);
+/** True only while the exact same Primary root, workspace identity, and reset epoch remain open across awaits (ADR 0056). */
+const sameWorkspace = (startRoot: string | undefined, startKey: string | null, startEpoch?: number) =>
+	Boolean(
+		startRoot &&
+		state.workspace?.root === startRoot &&
+		workspaceKey(state.workspace) === startKey &&
+		(startEpoch === undefined || workspaceResetEpoch() === startEpoch),
+	);
 // "." is the project's own folder: no part of a path, or the same file would have two spellings.
 const docsFolder = () => joinPath(root(), ...(state.project?.docs ?? "docs").split(/[\\/]/).filter((part) => part && part !== "."));
 // "." is the project's own folder here too.
@@ -214,6 +219,10 @@ export async function whyNotRead(path: string): Promise<string> {
  */
 async function put(path: string, text: string, existed: boolean) {
 	if (isPathReadOnly(path)) throw new Error(`${baseName(path)} is inside a read-only workspace folder.`);
+	const startRoot = root();
+	const startKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
+	const stillSame = () => (!startRoot ? workspaceResetEpoch() === startEpoch : sameWorkspace(startRoot, startKey, startEpoch));
 	const open = canonical(path);
 	const openDoc = documents.get(open);
 	if (openDoc && !openDoc.binary && !openDoc.model.isDisposed()) {
@@ -221,22 +230,36 @@ async function put(path: string, text: string, existed: boolean) {
 		if (!applyText(open, text)) throw new Error(`${relativeTo(root(), path)} could not be updated in the editor.`);
 		// A save that fails has said why; whoever asked for the write is told it was not made. The text is saved as
 		// it was put: with format on save, a link mended in an SSL comment would have its whole procedure reformatted.
-		if (clean && !(await save(open, { format: false }))) throw new Error(`${relativeTo(root(), path)} was changed in the editor and could not be saved.`);
+		if (clean && !(await save(open, { format: false }))) {
+			if (!stillSame()) return;
+			throw new Error(`${relativeTo(root(), path)} was changed in the editor and could not be saved.`);
+		}
 		return;
 	}
 	if (!existed) {
 		await backend.create(path, "file");
+		if (!stillSame()) return;
+		if (isPathReadOnly(path)) throw new Error(`${baseName(path)} is inside a read-only workspace folder.`);
 		try {
 			await backend.write(path, text);
 		} catch (e) {
-			const sizes = await backend.sizes([path]).catch(() => null);
-			if (sizes?.[path] === 0) await backend.trash(path).catch(() => {});
+			if (!stillSame()) return;
+			if (!isPathReadOnly(path)) {
+				const sizes = await backend.sizes([path]).catch(() => null);
+				if (sizes?.[path] === 0 && stillSame() && !isPathReadOnly(path)) await backend.trash(path).catch(() => {});
+			}
+			if (!stillSame()) return;
 			throw e;
 		}
+		if (!stillSame()) return;
 		historyChanged.fire(open);
 		return;
 	}
+	await backend.historyKeep(path).catch(() => {});
+	if (!stillSame()) return;
+	if (isPathReadOnly(path)) throw new Error(`${baseName(path)} is inside a read-only workspace folder.`);
 	await backend.write(path, text);
+	if (!stillSame()) return;
 	historyChanged.fire(open);
 }
 
@@ -254,6 +277,9 @@ async function writeCatalog(
 	} = {},
 ): Promise<boolean> {
 	if (!catalogued(area)) return false;
+	const startRoot = root();
+	const startKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	// The catalog the folder already has, however its name is cased: a second one is not made beside it.
 	const folder = canonical(areaFolder(area));
 	const has = files.find((file) => file.exists && isCatalog(file) && canonical(dirName(file.path)) === folder && (file.catalog?.area ?? file.group) === area);
@@ -262,17 +288,21 @@ async function writeCatalog(
 	if (isFileArea(area)) {
 		// The tests' and the code's list their files as they lie. A folder with more than a catalog lists has none kept.
 		const paths = await backend.catalogFiles(area);
+		if (!sameWorkspace(startRoot, startKey, startEpoch)) return false;
 		if (!paths) return false;
 		items = fileItems(paths);
 	} else items = catalogItems(area, files, catalogFolders());
 	const before = await current(path);
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return false;
 	const optional = OPTIONAL_CATALOGS.includes(area);
 	if (before === null && (!items.length || options.kept || (optional && !options.start))) return false;
 	// In a folder that may do without a catalog, a file of that name with no place for the list is a person's own.
 	if (before !== null && optional && !hasCatalogPlace(before)) return false;
 	if (before !== null && !catalogStale(before, items)) return false;
+	if (isPathReadOnly(path)) return false;
 	const written = withCatalog(before ?? catalogTemplate(area), items);
 	await put(path, written, before !== null);
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return false;
 	// A list written under a code fence that is never closed is code to whatever shows the catalog, until the fence
 	// is closed: the person is told which line opens it.
 	const openFence = catalogUnderOpenFence(written);
@@ -286,7 +316,11 @@ async function writeCatalog(
 	}
 	// The docs folder's catalog names the catalogs of the folders under it: one of those just started is one more for
 	// it to name, where it is kept.
-	if (before === null && area in DOC_FOLDERS && !options.alone) await writeCatalog("docs", await backend.docs(), { kept: true });
+	if (before === null && area in DOC_FOLDERS && !options.alone) {
+		const latest = await backend.docs();
+		if (!sameWorkspace(startRoot, startKey, startEpoch)) return false;
+		await writeCatalog("docs", latest, { kept: true });
+	}
 	return true;
 }
 
@@ -308,20 +342,23 @@ async function start(path: string, text: string, _area?: CatalogArea): Promise<b
 	if (!writablePrimary(path)) return false;
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	if ((await current(path)) !== null) {
-		if (!sameWorkspace(startRoot, startWsKey)) return false;
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 		notify(`${relativeTo(root(), path)} is already there: opened.`);
 		await openFile(path);
 		return false;
 	}
-	if (!sameWorkspace(startRoot, startWsKey) || isPrimaryReadOnly() || isPathReadOnly(path)) return false;
+	if (!sameWorkspace(startRoot, startWsKey, startEpoch) || isPrimaryReadOnly() || isPathReadOnly(path)) return false;
+	let created = false;
 	try {
-		await createFileWithText(path, text);
+		created = await createFileWithText(path, text);
 	} catch (e: any) {
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 		notify(String(e?.message ?? e), "error");
 		return false;
 	}
-	if (!sameWorkspace(startRoot, startWsKey)) return false;
+	if (!created || !sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 	setState((s) => { s.treeVersion += 1; });
 	await openFile(path);
 	return true;
@@ -363,15 +400,17 @@ export async function workPrompt(key: string, options: WorkTextOptions = {}): Pr
 export async function newTicket(known?: string, related?: string, options?: { parent?: string; type?: string }) {
 	if (!writablePrimary(() => areaFolder("tickets"))) return;
 	const startRoot = root();
+	const startKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	const key = ticketKey(known ?? (await ask(options?.parent ? `Sub-ticket key under ${options.parent} (e.g. LIMS-124)` : "The ticket's key, as in LIMS-123")) ?? "");
-	if (!key || !state.workspace || root() !== startRoot) return;
+	if (!key || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 	const existing = docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase());
 	if (existing) {
 		notify(`${key} already exists (${relativeTo(root(), existing.path)}): opened.`);
 		return openFile(existing.path);
 	}
 	const title = (await ask(`${key}: its title, as the ticket has it`))?.trim();
-	if (!title || !state.workspace || root() !== startRoot) return;
+	if (!title || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 	let parent = options?.parent;
 	let type = options?.type;
 	if (!parent && !known) {
@@ -386,7 +425,7 @@ export async function newTicket(known?: string, related?: string, options?: { pa
 				{ label: "Sub-task", value: "Sub-task", icon: "list-tree", description: "Child item rolled up under a parent ticket" },
 			],
 		});
-		if (!kindPick || !state.workspace || root() !== startRoot) return;
+		if (!kindPick || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 		type = kindPick;
 		if (kindPick !== "Epic") {
 			const parentCandidates = docs()
@@ -410,17 +449,17 @@ export async function newTicket(known?: string, related?: string, options?: { pa
 						{ label: "Enter another ticket key…", value: "__other__", icon: "edit", divide: true },
 					],
 				});
-				if (!parentPick || !state.workspace || root() !== startRoot) return;
+				if (!parentPick || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 				if (parentPick === "__other__") {
 					const parentInput = ticketKey((await ask(`${key}: parent epic/ticket key (leave empty for none)`)) ?? "");
-					if (!state.workspace || root() !== startRoot) return;
+					if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 					if (parentInput) parent = parentInput;
 				} else if (parentPick !== "__none__") {
 					parent = parentPick;
 				}
 			} else {
 				const parentInput = ticketKey((await ask(`${key}: parent epic/ticket key (leave empty for none)`)) ?? "");
-				if (!state.workspace || root() !== startRoot) return;
+				if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 				if (parentInput) parent = parentInput;
 			}
 		}
@@ -428,15 +467,16 @@ export async function newTicket(known?: string, related?: string, options?: { pa
 		type = "Sub-task";
 	}
 	const source = (await ask(`${key}: a link to the ticket (leave empty for none)`))?.trim();
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 	const FOLDER = "Ticket folder";
 	const SINGLE = "Single file";
 	const layout = await choose(
 		`Create ${key} in its own ticket folder (${relativeTo(root(), joinPath(areaFolder("tickets"), key))}/) for reference docs, code samples, and fixtures, or as a single Markdown file?`,
 		[FOLDER, SINGLE],
 	);
-	if (!layout || !state.workspace || root() !== startRoot) return;
+	if (!layout || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 	const target = layout === FOLDER ? joinPath(areaFolder("tickets"), key, `${key}.md`) : joinPath(areaFolder("tickets"), `${key}.md`);
+	if (!writablePrimary(target)) return;
 	await start(target, ticketTemplate({ key, title, type, parent, source: source || undefined, related: related ? [related] : undefined }), "tickets");
 }
 
@@ -864,6 +904,8 @@ export async function schemaCatalogKept() {
 export async function newSchema(id: SchemaKind["id"], inFolder?: string, initialTitle?: string): Promise<boolean> {
 	if (!writablePrimary()) return false;
 	const startRoot = root();
+	const startKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	const kind = SCHEMAS.find((known) => known.id === id)!;
 	// Asked for with no folder named (the Schema heading, the New menu, the palette), it goes where the project
 	// already keeps that kind, whatever capitals the folder is written in; only a project with none gets a new one.
@@ -873,7 +915,7 @@ export async function newSchema(id: SchemaKind["id"], inFolder?: string, initial
 	// A folder inside the interfaces' is a system the project exchanges messages with: the message is with it.
 	const system = id === "interfaces" ? into[1] : undefined;
 	const title = (await ask(id === "database" ? "The table's name, as the database has it" : `The ${kind.one}${system ? ` with ${system}` : ""}, in a few words`, initialTitle ?? ""))?.trim();
-	if (!title || !state.workspace || root() !== startRoot || !state.project) return false;
+	if (!title || !sameWorkspace(startRoot, startKey, startEpoch) || !state.project) return false;
 	// A file, so a table called BUILD is described: only a folder of that name is left out of the app's lists.
 	const named = typedParts(id === "database" ? title : slug(title), "file");
 	if ("problem" in named || named.parts.length !== 1) return notify("problem" in named ? named.problem : `“${title}” is not one name: a table is described in the ${kind.name.toLowerCase()} folder itself.`, "error"), false;
@@ -882,7 +924,7 @@ export async function newSchema(id: SchemaKind["id"], inFolder?: string, initial
 	if (isCatalog({ name: `${named.parts[0]}.md` })) return notify(`“${title}” would be the file ${CATALOG_FILE}, which is a folder's catalog. Call the ${kind.one} something else.`, "error"), false;
 	// One already there is opened, before anything more is asked about a new one.
 	const existing = await current(path);
-	if (!state.workspace || root() !== startRoot) return false;
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return false;
 	if (existing !== null) return await start(path, "", "schema"), false;
 	// Which way a message goes is part of what was agreed: asked, since a wrong guess would stand as if it were known.
 	const way =
@@ -897,10 +939,11 @@ export async function newSchema(id: SchemaKind["id"], inFolder?: string, initial
 					})),
 				})
 			: undefined;
-	if (!state.workspace || root() !== startRoot) return false;
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return false;
 	if (id === "interfaces" && !way) return false;
+	if (!writablePrimary(path)) return false;
 	await start(path, schemaTemplate(kind, title, { with: system, direction: way ?? undefined }), "schema");
-	if (!state.workspace || root() !== startRoot) return false;
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return false;
 	return (await current(path)) !== null;
 }
 
@@ -1173,13 +1216,19 @@ export async function tickTask(path: string, index: number) {
  */
 export async function mendLinks(path: string, mends: readonly LinkMend[]) {
 	if (isPathReadOnly(path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
+	const startRoot = root();
+	const startKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	const before = await current(path);
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
+	if (isPathReadOnly(path)) return notify("Cannot modify a document inside a read-only workspace folder.", "error");
 	if (before === null) return;
 	const { text: after, done } = withLinkFiles(before, mends);
 	// The listing may be older than the text: a link that is no longer where it was is left to the person.
 	if (!done) return notify("The link is not where it was: the document has changed since. Mend it in the text.", "error");
 	try {
 		await put(path, after, true);
+		if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 		setState((s) => { s.treeVersion += 1; });
 		notify(done === 1 && mends.length === 1 ? `The link now leads to ${mends[0]!.instead}.` : `${done} ${done === 1 ? "link now leads" : "links now lead"} to where ${done === 1 ? "its file is" : "their files are"}.`);
 	} catch (e: any) {
@@ -2227,23 +2276,29 @@ export async function newState() {
 export async function updateCatalogs() {
 	if (!writablePrimary()) return;
 	const startRoot = root();
+	const startKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	try {
 		const files = await backend.docs();
-		if (!state.workspace || root() !== startRoot) return;
+		if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 		const changed: string[] = [];
 		const skippedReadOnly: string[] = [];
 		for (const area of CATALOG_AREAS) {
-			if (!state.workspace || root() !== startRoot) return;
+			if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 			if (catalogued(area) && isPathReadOnly(areaFolder(area))) {
 				skippedReadOnly.push(catalogSaid(area));
 				continue;
 			}
 			// The docs folder's names the catalogs under it, which this pass may have just started: listed afresh for it.
 			const areaFiles = area === "docs" ? await backend.docs() : files;
-			if (!state.workspace || root() !== startRoot) return;
+			if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
+			if (catalogued(area) && isPathReadOnly(areaFolder(area))) {
+				skippedReadOnly.push(catalogSaid(area));
+				continue;
+			}
 			if (await writeCatalog(area, areaFiles, { alone: true })) changed.push(catalogSaid(area));
 		}
-		if (!state.workspace || root() !== startRoot) return;
+		if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 		setState((s) => { s.treeVersion += 1; });
 		if (changed.length) {
 			notify(skippedReadOnly.length ? `Updated ${changed.join(", ")} (skipped read-only: ${skippedReadOnly.join(", ")}).` : `Updated ${changed.join(", ")}.`);
@@ -3676,6 +3731,8 @@ function sqlNonTableObjectsToMarkdown(
 export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?: string): Promise<void> {
 	if (!writablePrimary(() => targetDocPath ?? areaFolder("schema"))) return;
 	const startRoot = root();
+	const startKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	let sourcePath = sqlPath;
 	if (!sourcePath) {
 		const sqlFiles = docs().filter((d) => d.exists && d.group === "schema" && /\.(sql|ddl|pks|pkb)$/i.test(d.name));
@@ -3686,7 +3743,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 				root: startRoot,
 				initialDir: schemaFolder(),
 			});
-			if (!browsed || !state.workspace || root() !== startRoot) return;
+			if (!browsed || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 			sourcePath = browsed.path;
 		} else {
 			const picked = await quickPick<string>({
@@ -3708,14 +3765,14 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 					},
 				],
 			});
-			if (!picked || !state.workspace || root() !== startRoot) return;
+			if (!picked || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 			if (picked === BROWSE) {
 				const browsed = await browseWorkspaceFile({
 					title: "Choose a SQL/DDL file to document",
 					root: startRoot,
 					initialDir: schemaFolder(),
 				});
-				if (!browsed || !state.workspace || root() !== startRoot) return;
+				if (!browsed || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 				sourcePath = browsed.path;
 			} else {
 				sourcePath = picked;
@@ -3724,17 +3781,17 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 	}
 	if (!sourcePath) return;
 	const sqlText = await current(sourcePath);
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 	if (sqlText === null) return notify("Could not read the SQL file.", "error");
 	const tables = parseCreateTables(sqlText, { includeStandaloneAlter: true });
 	const relSql = relativeTo(startRoot, sourcePath).split("\\").join("/");
 	const schemaEntries = await backend.list(schemaFolder()).catch(() => []);
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 	const dbFolderEntry = schemaEntries.find((e) => e.kind === "dir" && e.name.toLowerCase() === "database");
 	const existingDbDoc = docs().find((d) => d.exists && d.group === "schema" && d.kind === "database" && d.name.includes("/"));
 	const dbSubfolder = dbFolderEntry?.name || existingDbDoc?.name.split(/[\\/]/)[0] || "database";
 	const directTargetMd = targetDocPath ? await current(targetDocPath) : null;
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 
 	// Handle Views, Stored Procedures, Functions, Triggers, Packages, Sequences, Synonyms, and Types when no CREATE TABLE exists.
 	if (!tables.length) {
@@ -3750,14 +3807,15 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 		} else {
 			const defaultName = objects.length === 1 ? objects[0]!.bareName : baseName(sourcePath).replace(/\.[^.]+$/, "");
 			const name = (await ask(`Schema document name (saved under ${state.project!.schema}/${dbSubfolder}/)`, defaultName))?.trim();
-			if (!name || !state.workspace || root() !== startRoot) return;
+			if (!name || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 			const named = typedParts(name, "file");
 			if ("problem" in named || named.parts.length !== 1) return notify("Give a single valid filename.", "error");
 			dest = joinPath(schemaFolder(), dbSubfolder, `${named.parts[0]}.md`);
 			docTitle = objects.length === 1 ? objects[0]!.bareName : name;
 		}
 		const existingMd = dest === targetDocPath ? directTargetMd : await current(dest);
-		if (!state.workspace || root() !== startRoot) return;
+		if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
+		if (!writablePrimary(dest)) return;
 		if (existingMd !== null) {
 			const missingObjs = objects.filter(
 				(o) => !existingMd.toLowerCase().includes(o.bareName.toLowerCase()) && !existingMd.toLowerCase().includes(o.name.toLowerCase()),
@@ -3780,6 +3838,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 			}
 			try {
 				await put(dest, nextText, true);
+				if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 				setState((s) => { s.treeVersion += 1; });
 				notify(`Updated ${baseName(dest)} with ${missingObjs.length} new SQL ${missingObjs.length === 1 ? "object" : "objects"} from ${baseName(sourcePath)}.`);
 				await openFile(dest);
@@ -3800,7 +3859,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 	} else {
 		const defaultName = tables.length === 1 ? tables[0]!.tableName : baseName(sourcePath).replace(/\.[^.]+$/, "");
 		const name = (await ask(`Table document name (saved under ${state.project!.schema}/${dbSubfolder}/)`, defaultName))?.trim();
-		if (!name || !state.workspace || root() !== startRoot) return;
+		if (!name || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 		const named = typedParts(name, "file");
 		if ("problem" in named || named.parts.length !== 1) return notify("Give a single valid filename.", "error");
 		dest = joinPath(schemaFolder(), dbSubfolder, `${named.parts[0]}.md`);
@@ -3808,7 +3867,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 	}
 
 	const existingMd = dest === targetDocPath ? directTargetMd : await current(dest);
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 	if (existingMd !== null) {
 		// Unify dropped/modified detection via `diffSqlAgainstSchemaMarkdown` so already-tagged
 		// `[deprecated / dropped in SQL]` rows are never re-prompted.
@@ -3829,11 +3888,12 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 				`${dropped.length} documented ${dropped.length === 1 ? "column is" : "columns are"} no longer in ${baseName(sourcePath)}: ${droppedPreview}.${modNote} Existing rows are preserved — how should dropped columns be handled?`,
 				[MARK_DROPPED, KEEP],
 			);
-			if (!action || !state.workspace || root() !== startRoot) return;
+			if (!action || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 			markDropped = action === MARK_DROPPED;
 			latestMd = (await current(dest)) ?? existingMd;
-			if (!state.workspace || root() !== startRoot) return;
+			if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 		}
+		if (!writablePrimary(dest)) return;
 
 		const targetTables = filterSqlTablesForMarkdown(tables, latestMd);
 		const merged = mergeSqlTablesIntoMarkdown(latestMd, targetTables, relSql, { markDropped });
@@ -3853,6 +3913,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 		}
 		try {
 			await put(dest, nextText, true);
+			if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 			setState((s) => { s.treeVersion += 1; });
 			void import("./docAudit").then((m) => m.refreshDocAudit());
 			const parts = [
@@ -3872,6 +3933,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 		}
 		return;
 	}
+	if (!writablePrimary(dest)) return;
 	const mdBody = [
 		"---",
 		`title: ${quoteYamlScalar(docTitle)}`,
@@ -4612,22 +4674,25 @@ export function exportCaps(ticketFolder?: string | null) {
 }
 
 /** Saves an exported file into the workspace in desktop Electrobun builds, or downloads via Blob in browser builds. */
-async function saveExportFile(
+export async function saveExportFile(
 	defaultRelPath: string,
 	filename: string,
 	content: string | ((destPath: string) => string | Promise<string>),
 	mime: string,
+	options?: { desktop?: boolean },
 ): Promise<boolean> {
 	const startRoot = state.workspace?.root;
 	const startWsKey = workspaceKey(state.workspace);
-	if (inApp && startRoot) {
+	const startEpoch = workspaceResetEpoch();
+	const useApp = options?.desktop ?? inApp;
+	if (useApp && startRoot) {
 		if (isPrimaryReadOnly()) {
 			notify("Cannot save export inside a read-only Primary folder.", "error");
 			return false;
 		}
 		const picked = (await ask("Save export to (path in workspace)", defaultRelPath))?.trim();
 		if (!picked) return false;
-		if (!sameWorkspace(startRoot, startWsKey)) return false;
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 		const cleanRel = picked.replace(/\\/g, "/").replace(/^\/+/, "");
 		const dest = resolvePath(startRoot, cleanRel);
 		if (!isInside(startRoot, dest)) {
@@ -4640,17 +4705,17 @@ async function saveExportFile(
 		}
 		try {
 			const exists = await fileExists(dest);
-			if (!sameWorkspace(startRoot, startWsKey)) return false;
+			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 			if (exists) {
 				const OVERWRITE = "Overwrite file";
 				if ((await choose(`${relativeTo(startRoot, dest)} already exists. Overwrite it?`, [OVERWRITE], { danger: OVERWRITE })) !== OVERWRITE) {
 					return false;
 				}
-				if (!sameWorkspace(startRoot, startWsKey)) return false;
+				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 			}
 			// Compute payload BEFORE creating or touching any file on disk.
 			const payload = typeof content === "function" ? await content(dest) : content;
-			if (!sameWorkspace(startRoot, startWsKey)) return false;
+			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 			if (isPrimaryReadOnly() || isPathReadOnly(dest)) {
 				notify("Cannot save export inside a read-only workspace folder.", "error");
 				return false;
@@ -4659,32 +4724,44 @@ async function saveExportFile(
 			await changingOnDisk(dest, async () => {
 				if (!exists) {
 					await backend.create(dest, "file");
+					if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+					if (isPrimaryReadOnly() || isPathReadOnly(dest)) throw new Error("Cannot save export inside a read-only workspace folder.");
 					try {
 						await backend.write(dest, payload);
 					} catch (e) {
-						const sizes = await backend.sizes([dest]).catch(() => null);
-						if (sizes?.[dest] === 0) await backend.trash(dest).catch(() => {});
+						if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+						if (!isPathReadOnly(dest)) {
+							const sizes = await backend.sizes([dest]).catch(() => null);
+							if (sizes?.[dest] === 0 && sameWorkspace(startRoot, startWsKey, startEpoch) && !isPathReadOnly(dest)) {
+								await backend.trash(dest).catch(() => {});
+							}
+						}
+						if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 						throw e;
 					}
 				} else {
 					await backend.historyKeep(dest).catch(() => {});
+					if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+					if (isPrimaryReadOnly() || isPathReadOnly(dest)) throw new Error("Cannot save export inside a read-only workspace folder.");
 					await backend.write(dest, payload);
 				}
+				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 				historyChanged.fire(openKey);
 				if (documents.get(openKey)) await revert(openKey);
 			});
-			if (!sameWorkspace(startRoot, startWsKey)) return false;
+			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 			setState((s) => { s.treeVersion += 1; });
 			notify(`Saved export to ${relativeTo(startRoot, dest)}.`);
 			return true;
 		} catch (e: any) {
+			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 			notify(`Could not save export: ${e?.message ?? e}`, "error");
 			return false;
 		}
 	}
 	const fallbackDest = startRoot ? resolvePath(startRoot, defaultRelPath) : defaultRelPath;
 	const payload = typeof content === "function" ? await content(fallbackDest) : content;
-	if (startRoot && !sameWorkspace(startRoot, startWsKey)) return false;
+	if (startRoot ? !sameWorkspace(startRoot, startWsKey, startEpoch) : workspaceResetEpoch() !== startEpoch) return false;
 	downloadBlobFile(filename, payload, mime);
 	notify(`Exported ${filename}.`);
 	return true;
@@ -4933,7 +5010,7 @@ async function buildDeploymentRunbookData(options: {
 }
 
 /** Saves an OpenXML `.docx` document generated by the backend inside the workspace (embedding local images, Mermaid PNGs, rasterized SVG/WebP, hyperlinks, footnotes & metadata). */
-async function saveDocxExport(
+export async function saveDocxExport(
 	defaultRelPath: string,
 	title: string,
 	subtitle: string | undefined,
@@ -4950,9 +5027,10 @@ async function saveDocxExport(
 	}
 	const startRoot = state.workspace.root;
 	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	const picked = (await ask("Save Word document to (path in workspace)", defaultRelPath))?.trim();
 	if (!picked) return false;
-	if (!sameWorkspace(startRoot, startWsKey)) return false;
+	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 	const cleanRel = picked.replace(/\\/g, "/").replace(/^\/+/, "");
 	const withExt = /\.docx$/i.test(cleanRel) ? cleanRel : `${cleanRel}.docx`;
 	const dest = resolvePath(startRoot, withExt);
@@ -4966,13 +5044,13 @@ async function saveDocxExport(
 	}
 	try {
 		const exists = await fileExists(dest);
-		if (!sameWorkspace(startRoot, startWsKey)) return false;
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 		if (exists) {
 			const OVERWRITE = "Overwrite file";
 			if ((await choose(`${relativeTo(startRoot, dest)} already exists. Overwrite it?`, [OVERWRITE], { danger: OVERWRITE })) !== OVERWRITE) {
 				return false;
 			}
-			if (!sameWorkspace(startRoot, startWsKey)) return false;
+			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 		}
 		const meta = options?.meta ?? extractExportMeta(markdown);
 		const baseDocPath = options?.baseDocPath ?? (options?.baseDir ? joinPath(options.baseDir, "doc.md") : joinPath(docsFolder(), "INDEX.md"));
@@ -4980,7 +5058,7 @@ async function saveDocxExport(
 			rasterizeMermaidPngsForDocx(markdown),
 			rasterizeVectorAndWebpImagesForDocx(markdown, baseDocPath),
 		]);
-		if (!sameWorkspace(startRoot, startWsKey)) return false;
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 		if (isPrimaryReadOnly() || isPathReadOnly(dest)) {
 			notify("Cannot save Word export inside a read-only workspace folder.", "error");
 			return false;
@@ -4999,7 +5077,7 @@ async function saveDocxExport(
 			...(options?.toc !== undefined ? { toc: options.toc } : {}),
 			headerFooter: options?.headerFooter ?? true,
 		});
-		if (!sameWorkspace(startRoot, startWsKey)) return false;
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 		setState((s) => { s.treeVersion += 1; });
 		notify(`Saved Word document to ${relativeTo(startRoot, res.path)}.`, "info", {
 			label: "Open externally",
@@ -5007,6 +5085,7 @@ async function saveDocxExport(
 		});
 		return true;
 	} catch (e: any) {
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return false;
 		notify(`Could not export Word document: ${e?.message ?? e}`, "error");
 		return false;
 	}
@@ -6110,6 +6189,8 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 	}
 	const startRoot = root();
 	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
+	const sameWs = () => sameWorkspace(startRoot, startWs, startEpoch);
 	const docPath = targetPath ?? activePath();
 	if (!docPath || !isMarkdown(docPath)) {
 		notify("Open a Markdown document first to rename a heading.");
@@ -6120,7 +6201,7 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 		return;
 	}
 	const sourceText = await current(docPath);
-	if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
+	if (!sameWs()) return;
 	if (sourceText === null) return notify("Could not read the active Markdown document.", "error");
 	const headings = documentHeadings(sourceText);
 	if (!headings.length) {
@@ -6165,11 +6246,11 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 			})) ?? undefined;
 	}
 	if (!pickedHeading) return;
-	if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
+	if (!sameWs()) return;
 
 	const typed = (await ask(`Rename heading “${pickedHeading.text}” to`, pickedHeading.text))?.trim();
 	if (!typed || typed === pickedHeading.text) return;
-	if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
+	if (!sameWs()) return;
 
 	const renameSourceHeading = (raw: string): { text: string; newAnchor: string } | null => {
 		const curHeadings = documentHeadings(raw);
@@ -6191,7 +6272,7 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 	};
 
 	const freshSourceBeforeConfirm = await current(docPath);
-	if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
+	if (!sameWs()) return;
 	if (freshSourceBeforeConfirm === null) return notify("Could not read the active Markdown document.", "error");
 	const sourcePreview = renameSourceHeading(freshSourceBeforeConfirm);
 	if (!sourcePreview) return;
@@ -6210,7 +6291,7 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 	}
 	if (canonical(docOwnerRoot) !== canonical(wsRoot)) {
 		const ownerFiles = await backend.files().catch(() => [] as string[]);
-		if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
+		if (!sameWs()) return;
 		for (const f of ownerFiles) {
 			if (!isMarkdown(f) || !isInside(docOwnerRoot, f)) continue;
 			const c = canonical(f);
@@ -6250,7 +6331,7 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 		const isSameDoc = canon === targetCanon;
 		if (!isSameDoc && isPathReadOnly(filePath)) continue;
 		const baseText = isSameDoc ? sourcePreview.text : await current(filePath);
-		if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
+		if (!sameWs()) return;
 		if (baseText === null) continue;
 		const res = rewriteFileRefs(baseText, filePath, isSameDoc, sourcePreview.newAnchor);
 		if (isSameDoc || res.refs > 0) {
@@ -6268,7 +6349,7 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 				: `${totalRefs} ${totalRefs === 1 ? "reference" : "references"} in ${baseName(docPath)}`;
 		const ok = await choose(`Rename “${pickedHeading.text}” to “${typed}” and update ${scope}?`, [GO]);
 		if (ok !== GO) return;
-		if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
+		if (!sameWs()) return;
 	}
 	if (isPathReadOnly(docPath)) {
 		notify("Cannot rename a heading inside a read-only workspace folder.", "error");
@@ -6279,14 +6360,14 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 	let writtenRefs = 0;
 	let activeNewAnchor = sourcePreview.newAnchor;
 	for (const item of candidateFiles) {
-		if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
+		if (!sameWs()) return;
 		if (isPathReadOnly(item.path)) {
 			if (item.isSource) return;
 			continue;
 		}
 		// Re-read current buffer after confirmation so edits made meanwhile are never overwritten.
 		const freshText = await current(item.path);
-		if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
+		if (!sameWs()) return;
 		if (freshText === null) continue;
 		let baseText = freshText;
 		if (item.isSource) {
@@ -6299,14 +6380,17 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 		if (rewritten.text === freshText) continue;
 		try {
 			await put(item.path, rewritten.text, true);
+			if (!sameWs()) return;
 			written++;
 			writtenRefs += rewritten.refs;
 		} catch (e: any) {
+			if (!sameWs()) return;
 			notify(`Could not update ${baseName(item.path)}: ${e?.message ?? e}`, "error");
 			// Abort immediately if the source document could not be updated so external links are never left dangling.
 			if (item.isSource) return;
 		}
 	}
+	if (!sameWs()) return;
 	if (written) {
 		setState((s) => { s.treeVersion += 1; });
 		notify(
@@ -6775,6 +6859,8 @@ export async function exportRtm(
 		return;
 	}
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	const allDocs = docs();
 	const allTickets = allDocs.filter((d) => d.exists && d.group === "tickets" && !isCatalog(d) && d.ticket);
 	if (!allTickets.length) return notify("No tickets exist in this project yet.");
@@ -6851,7 +6937,7 @@ export async function exportRtm(
 			})),
 		});
 		if (!hit) return;
-		if (!state.workspace || root() !== startRoot) return;
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		selectedTickets = hit.tickets;
 		scopeSlug = hit.slug;
 		scopeTitle = hit.title;
@@ -6873,7 +6959,7 @@ export async function exportRtm(
 			],
 		});
 		if (!pickedFmt) return;
-		if (!state.workspace || root() !== startRoot) return;
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		chosenFormat = pickedFmt;
 	}
 
@@ -6881,7 +6967,7 @@ export async function exportRtm(
 		backend.gitHeadSha().catch(() => null),
 		loadWorkspaceTestRuns(allDocs),
 	]);
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	const rows = buildRtmRows({
 		docs: allDocs,
 		tickets: selectedTickets,
@@ -7385,6 +7471,8 @@ export function applyApprovalToMarkdown(
 export async function recordDocApproval(targetPath?: string): Promise<void> {
 	if (!writablePrimary(() => targetPath ?? activePath())) return;
 	const startRoot = root();
+	const startKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	const docPath = targetPath ?? activePath();
 	if (!docPath || !isMarkdown(docPath)) {
 		notify("Open a Markdown document first to record approval.");
@@ -7395,9 +7483,11 @@ export async function recordDocApproval(targetPath?: string): Promise<void> {
 		return;
 	}
 	const before = await current(docPath);
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 	if (before === null) return notify("Could not read the document.", "error");
 	const fm = frontMatter(before);
 	const gitAuthor = (await backend.gitLog(docPath, 1).catch(() => []))[0]?.author?.trim() ?? "";
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 	const defaultApprover =
 		one(fm.values["approved-by"]) ||
 		recall("docs.lastApprover")?.trim() ||
@@ -7405,13 +7495,11 @@ export async function recordDocApproval(targetPath?: string): Promise<void> {
 		gitAuthor;
 
 	const approver = (await ask(`Approver name or role for ${baseName(docPath)}`, defaultApprover))?.trim();
-	if (!approver) return;
-	if (!state.workspace || root() !== startRoot) return;
+	if (!approver || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 	remember("docs.lastApprover", approver);
 
 	const ccInput = await ask("Change-control / CAB ID (optional, leave empty to skip)", one(fm.values["change-control"]) || "");
-	if (ccInput === null) return;
-	if (!state.workspace || root() !== startRoot) return;
+	if (ccInput === null || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 	const changeControl = ccInput.trim();
 
 	const curVer = one(fm.values.version);
@@ -7433,8 +7521,7 @@ export async function recordDocApproval(targetPath?: string): Promise<void> {
 					{ label: "Keep unversioned", value: "__none__", icon: "dash", description: "Do not add a version field" },
 				],
 	});
-	if (!versionPick) return;
-	if (!state.workspace || root() !== startRoot) return;
+	if (!versionPick || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 	const nextVersion = versionPick === "__none__" ? "" : versionPick;
 
 	const approvalDate = today();
@@ -7450,12 +7537,16 @@ export async function recordDocApproval(targetPath?: string): Promise<void> {
 			{ label: "None", value: "__none__", icon: "dash", description: "Do not set review-due" },
 		],
 	});
-	if (!reviewPick) return;
-	if (!state.workspace || root() !== startRoot) return;
+	if (!reviewPick || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 	const reviewDue = reviewPick === "__none__" ? "" : reviewPick;
 
 	// Re-read current buffer after confirmation modals so edits made meanwhile are preserved.
 	const freshBefore = await current(docPath);
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
+	if (isPathReadOnly(docPath)) {
+		notify("Cannot record approval on a file inside a read-only workspace folder.", "error");
+		return;
+	}
 	if (freshBefore === null) return notify("Could not read the document.", "error");
 	const summary = changeControl ? `Approved (${changeControl})` : "Formal approval recorded";
 	// An approval is recorded whole or not at all: a field the document writes over several lines is not set from
@@ -7479,6 +7570,7 @@ export async function recordDocApproval(targetPath?: string): Promise<void> {
 	});
 	try {
 		await put(docPath, after, true);
+		if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 		setState((s) => { s.treeVersion += 1; });
 		notify(`Recorded approval on ${baseName(docPath)} (${nextVersion ? `v${nextVersion}, ` : ""}${approver}, ${approvalDate}).`);
 		await openFile(docPath);
@@ -8116,6 +8208,8 @@ export async function splitTicketSubticket(targetPath?: string): Promise<void> {
 export async function addDatabaseRegistryRow(objectName: string, sourcePath: string, line?: number): Promise<void> {
 	if (!writablePrimary(() => joinPath(areaFolder("registries"), "database.csv"))) return;
 	const startRoot = root();
+	const startKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	const cleanObj = objectName.trim();
 	if (!cleanObj) return;
 	const dbKind = REGISTRIES.find((r) => r.id === "database")!;
@@ -8125,11 +8219,13 @@ export async function addDatabaseRegistryRow(objectName: string, sourcePath: str
 	const citeNote = line ? `Referenced in ${relSrc}:${line}` : `Referenced in ${relSrc}`;
 
 	const existingText = await current(dbPath);
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
+	if (isPathReadOnly(dbPath)) return notify("Cannot update registries inside a read-only workspace folder.", "error");
 	if (existingText === null) {
 		const fresh = `${csvRow(dbKind.columns)}\n${csvRow([cleanObj, "table", relSrc, "", "found", citeNote])}\n`;
 		try {
 			await put(dbPath, fresh, false);
+			if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 			setState((s) => { s.treeVersion += 1; });
 			notify(`Created database.csv and added ${cleanObj}.`);
 		} catch (e: any) {
@@ -8166,6 +8262,7 @@ export async function addDatabaseRegistryRow(objectName: string, sourcePath: str
 	const nextText = `${existingText}${prefix}${csvRow(newRow, table.delimiter)}${nl}`;
 	try {
 		await put(dbPath, nextText, true);
+		if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 		setState((s) => { s.treeVersion += 1; });
 		notify(`Added ${cleanObj} to database.csv (${relSrc}).`);
 	} catch (e: any) {

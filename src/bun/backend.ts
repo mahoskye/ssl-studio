@@ -142,7 +142,9 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	// SSL_STUDIO_OPENCODE replaces the opencode command (tests use test/fake-opencode.ts).
 	const command = parseOpencodeCommandEnv(process.env.SSL_STUDIO_OPENCODE);
 	const agent = new Agent(
-		(type, data) => host.emit("agent", { type, data }),
+		(type, data) => {
+			if (!disposed) host.emit("agent", { type, data });
+		},
 		() => workspace?.root ?? null,
 		command,
 		(line) => {
@@ -398,6 +400,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		if (!expectedRoot) return true;
 		if (!workspace) return false;
 		if (sameWorkspaceId(expectedRoot, workspace.id) || fileKey(expectedRoot) === fileKey(workspace.id)) return true;
+		// When a `.ssl-workspace` file is open it owns a separate SQLite DB; never match stale plain-folder Primary root RPCs (C2-05).
+		if (workspace.workspaceFile) return false;
 		return sameWorkspaceId(expectedRoot, workspace.root) || fileKey(expectedRoot) === fileKey(workspace.root);
 	};
 	/** What keeping local history last failed with, so that it is said once and not at every save; null while it works. */
@@ -1902,6 +1906,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			if (method !== "status" && method !== "interrupt" && method !== "stop" && method !== "closeSession") {
 				await syncAgentConfig();
 			}
+			if (disposed) throw new Error("backend is disposed");
 			return agent.call(method, args);
 		},
 		agentThreadsList: async (expectedRoot) => {

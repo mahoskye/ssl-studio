@@ -7,12 +7,22 @@ import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { isInside } from "../shared/paths";
 import type { AuditCitationIssue, DocAuditResult } from "../shared/protocol";
 import { backend } from "./backend";
-import { activeDoc, documents, log, state } from "./state";
+import { activeDoc, documents, log, onWorkspaceFullReset, state } from "./state";
 
 const EMPTY: DocAuditResult = { unusedAttachments: [], openTasks: [], issues: [], citationIssues: [] };
 
 const [docAuditData, setDocAuditData] = createSignal<DocAuditResult>(EMPTY);
 const [auditNonce, setAuditNonce] = createSignal(0);
+
+// Always clear module-level audit cache on full workspace resets even if StatusBar is unmounted.
+onWorkspaceFullReset(() => {
+	setDocAuditData(EMPTY);
+});
+
+/** Clears cached workspace document audit results for test isolation. */
+export function resetDocAuditForTest() {
+	setDocAuditData(EMPTY);
+}
 
 export { docAuditData };
 export const docCitationIssues = (): AuditCitationIssue[] => docAuditData().citationIssues ?? [];
@@ -54,18 +64,27 @@ export function useDocAudit() {
 		};
 	});
 
+	const [resetNonce, setResetNonce] = createSignal(0);
 	let seq = 0;
 	let prevRoot: string | undefined;
+	let prevReset = 0;
 	let lastAuditSummary = "";
+	const stopFullReset = onWorkspaceFullReset(() => {
+		seq++;
+		setDocAuditData(EMPTY);
+		lastAuditSummary = "";
+		setResetNonce((n) => n + 1);
+	});
 	onCleanup(() => {
 		seq++;
+		stopFullReset();
 	});
 	const auditDeps = createMemo(
 		() => {
 			const root = state.workspace?.root;
 			const attach = state.settings.attachmentsFolder ?? "";
 			const templates = state.settings.templatesFolder ?? "";
-			// Depend on workspace tree edits, dirty buffer transitions, debounced active edits, & explicit refreshes.
+			// Depend on workspace tree edits, dirty buffer transitions, debounced active edits, full resets, & explicit refreshes.
 			const dirtyKeys = Object.keys(state.dirty).filter((k) => state.dirty[k]);
 			return {
 				root,
@@ -76,6 +95,7 @@ export function useDocAudit() {
 				treeVersion: state.treeVersion,
 				edit: editNonce(),
 				audit: auditNonce(),
+				reset: resetNonce(),
 			};
 		},
 		{
@@ -86,13 +106,15 @@ export function useDocAudit() {
 				a.dirtySig === b.dirtySig &&
 				a.treeVersion === b.treeVersion &&
 				a.edit === b.edit &&
-				a.audit === b.audit,
+				a.audit === b.audit &&
+				a.reset === b.reset,
 		},
 	);
-	createEffect(auditDeps, ({ root, attach, templates, dirtyKeys }) => {
+	createEffect(auditDeps, ({ root, attach, templates, dirtyKeys, reset }) => {
 		const mine = ++seq;
-		const rootChanged = root !== prevRoot;
+		const rootChanged = root !== prevRoot || reset !== prevReset;
 		prevRoot = root;
+		prevReset = reset;
 		if (!root) {
 			setDocAuditData(EMPTY);
 			return () => {

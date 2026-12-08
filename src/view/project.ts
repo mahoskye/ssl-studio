@@ -9,7 +9,7 @@ import { joinPath } from "../shared/paths";
 import { backend } from "./backend";
 import { ask, choose } from "./dialogs";
 import { showPanel } from "./panels/registry";
-import { canonical, fileRemoved, heldFromBefore, historyChanged, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, openFile, setState, state, workspaceKey } from "./state";
+import { canonical, fileRemoved, heldFromBefore, historyChanged, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "./state";
 
 /**
  * Creates a brand-new file with `text`, removes any 0-byte orphan if writing fails,
@@ -18,19 +18,25 @@ import { canonical, fileRemoved, heldFromBefore, historyChanged, isPathReadOnly,
 export async function createFileWithText(dest: string, text: string): Promise<boolean> {
 	const startRoot = state.workspace?.root ?? null;
 	const startWsKey = state.workspace ? workspaceKey(state.workspace) : null;
+	const startEpoch = workspaceResetEpoch();
 	const sameWs = () =>
 		startRoot === null
-			? true
-			: Boolean(state.workspace && state.workspace.root === startRoot && workspaceKey(state.workspace) === startWsKey);
+			? workspaceResetEpoch() === startEpoch
+			: Boolean(state.workspace && state.workspace.root === startRoot && workspaceKey(state.workspace) === startWsKey && workspaceResetEpoch() === startEpoch);
 	await backend.create(dest, "file");
-	if (!sameWs()) return false;
+	if (!sameWs() || isPathReadOnly(dest)) return false;
 	try {
 		await backend.write(dest, text);
 	} catch (e) {
-		const sizes = await backend.sizes([dest]).catch(() => null);
-		if (sizes?.[dest] === 0) await backend.trash(dest).catch(() => {});
+		if (!sameWs()) return false;
+		if (!isPathReadOnly(dest)) {
+			const sizes = await backend.sizes([dest]).catch(() => null);
+			if (sizes?.[dest] === 0 && sameWs() && !isPathReadOnly(dest)) await backend.trash(dest).catch(() => {});
+		}
+		if (!sameWs()) return false;
 		throw e;
 	}
+	if (!sameWs()) return false;
 	historyChanged.fire(canonical(dest));
 	return true;
 }
@@ -121,25 +127,37 @@ export async function setUpProject() {
 	if (!state.workspace) return notify("Open a folder first.");
 	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to set up the project.", "error");
 	const startRoot = state.workspace.root;
+	const startKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
+	const stillSameWs = () => {
+		const ws = snapshot(state).workspace;
+		return Boolean(ws && ws.root === startRoot && workspaceKey(ws) === startKey && workspaceResetEpoch() === startEpoch);
+	};
 	let made: string[];
 	try {
 		const planned = await backend.setupPreview();
-		if (!state.workspace || state.workspace.root !== startRoot) return;
+		if (!stillSameWs()) return;
 		if (!planned.length) return notify("This project already has its settings, README and AGENTS files.");
 		// The self-test presses the button on a copy of the workspace and has nobody to ask.
-		if (!state.info?.selftest && (await choose(setupQuestion(state.workspace.name, planned), [`Create ${planned.length === 1 ? "the file" : `${planned.length} files`}`])) === null) return;
-		if (!state.workspace || state.workspace.root !== startRoot) return;
+		if (!state.info?.selftest && (await choose(setupQuestion(state.workspace!.name, planned), [`Create ${planned.length === 1 ? "the file" : `${planned.length} files`}`])) === null) return;
+		if (!stillSameWs()) return;
+		if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to set up the project.", "error");
 		made = await backend.setupProject();
 	} catch (e: any) {
+		if (!stillSameWs()) return;
 		return notify(String(e?.message ?? e), "error");
 	}
-	if (!state.workspace || state.workspace.root !== startRoot) return;
+	if (!stillSameWs()) return;
 	await Promise.all([loadProject(), loadSettings()]);
-	if (!snapshot(state).workspace || snapshot(state).workspace?.root !== startRoot) return;
+	if (!stillSameWs()) return;
 	setState((s) => {
 		s.treeVersion += 1;
 	});
-	notify(made.length ? `Created ${made.join(", ")}.` : "This project already has its settings, README and AGENTS files.", "info", made.length ? { label: "Undo", run: () => void undoSetUp() } : undefined);
+	notify(
+		made.length ? `Created ${made.join(", ")}.` : "This project already has its settings, README and AGENTS files.",
+		"info",
+		made.length ? { label: "Undo", run: () => { if (stillSameWs()) void undoSetUp(); } } : undefined,
+	);
 	showPanel("docs");
 	let readme: DocFile | undefined;
 	try {
@@ -147,7 +165,7 @@ export async function setUpProject() {
 	} catch {
 		return;
 	}
-	if (readme?.exists && state.workspace?.root === startRoot) await openFile(readme.path);
+	if (readme?.exists && stillSameWs()) await openFile(readme.path);
 }
 
 /**
@@ -158,16 +176,23 @@ export async function undoSetUp() {
 	if (!state.workspace) return notify("Open a folder first.");
 	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to undo project setup.", "error");
 	const root = state.workspace.root;
+	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
+	const stillSameWs = () => {
+		const ws = snapshot(state).workspace;
+		return Boolean(ws && ws.root === root && workspaceKey(ws) === startWsKey && workspaceResetEpoch() === startEpoch);
+	};
 	let result: { removed: string[]; kept: string[] };
 	try {
 		result = await backend.setupUndo();
 	} catch (e: any) {
+		if (!stillSameWs()) return;
 		return notify(String(e?.message ?? e), "error");
 	}
-	if (state.workspace?.root !== root) return;
+	if (!stillSameWs()) return;
 	for (const file of result.removed) fileRemoved(joinPath(root, ...file.split(/[\\/]/)));
 	await Promise.all([loadProject(), loadSettings()]);
-	if (snapshot(state).workspace?.root !== root) return;
+	if (!stillSameWs()) return;
 	setState((s) => {
 		s.treeVersion += 1;
 	});
@@ -189,7 +214,8 @@ export async function newDocIn(folder?: string): Promise<boolean> {
 	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to create a document.", "error"), false;
 	const startRoot = state.workspace.root;
 	const startWsKey = workspaceKey(state.workspace);
-	const sameWs = () => Boolean(state.workspace && state.workspace.root === startRoot && workspaceKey(state.workspace) === startWsKey);
+	const startEpoch = workspaceResetEpoch();
+	const sameWs = () => Boolean(state.workspace && state.workspace.root === startRoot && workspaceKey(state.workspace) === startWsKey && workspaceResetEpoch() === startEpoch);
 	const into = folderParts(folder ?? state.project.docs);
 	if (isPathReadOnly(joinPath(startRoot, ...into))) {
 		return notify("This document folder is read-only. Unlock it to create a document.", "error"), false;
@@ -206,12 +232,14 @@ export async function newDocIn(folder?: string): Promise<boolean> {
 	}
 	if (await heldFromBefore(path)) return false;
 	if (!sameWs() || isPrimaryReadOnly() || isPathReadOnly(path)) return false;
+	let created = false;
 	try {
-		await createFileWithText(path, `# ${named.title}\n`);
+		created = await createFileWithText(path, `# ${named.title}\n`);
 	} catch (e: any) {
+		if (!sameWs()) return false;
 		return notify(String(e?.message ?? e), "error"), false;
 	}
-	if (!sameWs()) return false;
+	if (!created || !sameWs()) return false;
 	setState((s) => {
 		s.treeVersion += 1;
 	});

@@ -136,13 +136,22 @@ function isWindowsCmdShim(command: readonly string[]): boolean {
 	return process.platform === "win32" && Boolean(command[0] && /(?:^|[\\/])cmd(?:\.exe)?$/i.test(command[0]));
 }
 
-function killProcessTree(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined, command: readonly string[], force = false) {
-	if (!proc) return;
+/** Safely closes a subprocess stdin pipe, absorbing both sync throws and async EPIPE/BrokenPipe rejections (C2-06). */
+export function closeStdinQuietly(stdin: { end(): unknown } | undefined) {
+	if (!stdin) return;
 	try {
-		proc.stdin.end();
+		const res = stdin.end();
+		if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+			void Promise.resolve(res).catch(() => {});
+		}
 	} catch {
 		// Already closed.
 	}
+}
+
+function killProcessTree(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined, command: readonly string[], force = false) {
+	if (!proc) return;
+	closeStdinQuietly(proc.stdin);
 	if (!isProcAlive(proc)) return;
 	// On Windows, `proc.kill()` immediately TerminateProcesses `cmd.exe` without touching its grandchild server;
 	// invoke `taskkill /T /F` directly on cmd shims so the entire process tree is terminated cleanly.
@@ -304,6 +313,7 @@ export class Agent implements AgentRuntime {
 	private events?: AbortController;
 	private reqAbort?: AbortController;
 	private options: AgentOptions = {};
+	private disposed = false;
 
 	constructor(
 		readonly emit: (type: string, data: unknown) => void,
@@ -314,6 +324,7 @@ export class Agent implements AgentRuntime {
 	) {}
 
 	configure(options: AgentOptions) {
+		if (this.disposed) return;
 		const prevMerged = mergeMcpIntoOpencodeConfig(this.options.serverConfig, this.options.mcpServers ?? []);
 		const nextMerged = mergeMcpIntoOpencodeConfig(options.serverConfig, options.mcpServers ?? []);
 		const changed =
@@ -325,6 +336,7 @@ export class Agent implements AgentRuntime {
 	}
 
 	async workspaceChanged(restartPrivateServer = false) {
+		if (this.disposed) return;
 		this.workspaceEpoch++;
 		// Resolve, abort in-flight POST /prompt requests, and clear all pending waiters BEFORE clearing sessions.
 		for (const waiter of this.waiters.values()) {
@@ -352,10 +364,13 @@ export class Agent implements AgentRuntime {
 
 	private setStatus(status: AgentStatus) {
 		this.status = status;
-		this.emit("status", status);
+		if (!this.disposed) this.emit("status", status);
 	}
 
 	async call(method: string, args: unknown[]): Promise<unknown> {
+		if (this.disposed && method !== "status" && method !== "stop" && method !== "closeSession") {
+			throw new Error("agent is disposed");
+		}
 		switch (method) {
 			case "status":
 				return this.status;
@@ -413,12 +428,14 @@ export class Agent implements AgentRuntime {
 	}
 
 	private async ensure() {
+		if (this.disposed) throw new Error("agent is disposed");
 		if (this.status.state === "ready") return;
 		if (this.status.state === "failed" && !this.starting) this.stop();
 		const starting = (this.starting ??= this.start().finally(() => {
 			if (this.starting === starting) this.starting = undefined;
 		}));
 		await starting;
+		if (this.disposed) throw new Error("agent is disposed");
 		const after: AgentStatus = this.status;
 		if (after.state !== "ready") {
 			throw new Error(after.message || "opencode is not ready.");
@@ -426,8 +443,9 @@ export class Agent implements AgentRuntime {
 	}
 
 	private async start() {
+		if (this.disposed) throw new Error("agent is disposed");
 		const epoch = ++this.startEpoch;
-		const stale = () => epoch !== this.startEpoch;
+		const stale = () => this.disposed || epoch !== this.startEpoch;
 		const reqAbort = new AbortController();
 		this.reqAbort = reqAbort;
 		this.setStatus({ state: "starting" });
@@ -552,11 +570,7 @@ export class Agent implements AgentRuntime {
 			const proc = this.proc;
 			this.proc = undefined;
 			this.dyingProcs.add(proc);
-			try {
-				proc.stdin.end();
-			} catch {
-				// Already closed.
-			}
+			closeStdinQuietly(proc.stdin);
 			let forceTimer: ReturnType<typeof setTimeout> | undefined;
 			const timer = setTimeout(() => {
 				killProcessTree(proc, this.command, false);
@@ -578,12 +592,14 @@ export class Agent implements AgentRuntime {
 	}
 
 	dispose() {
+		this.disposed = true;
 		const procs: Subprocess<"pipe", "pipe", "pipe">[] = [...this.dyingProcs];
 		if (this.proc) {
 			procs.push(this.proc);
 			this.proc = undefined;
 		}
-		this.teardown(true);
+		this.teardown(false);
+		this.status = { state: "off" };
 		for (const proc of procs) {
 			killProcessTree(proc, this.command, true);
 			this.dyingProcs.delete(proc);

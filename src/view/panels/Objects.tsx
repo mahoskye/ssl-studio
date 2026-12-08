@@ -5,7 +5,7 @@
 // Plan (.plan.json) stages & steps + drag-to-chart SSL procedures, and
 // outlines for TOML / INI / JSON / SQL / YAML (shared/outline.ts).
 import { Icon, type IconName } from "../Icon";
-import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { backend } from "../backend";
 import { activeLiveEditor, jumpToTableColumn, liveSelectionVersion, onSplitScrollSync } from "../editor/liveBridge";
@@ -13,7 +13,7 @@ import { headingWikiLinkForDoc } from "../editor/markdownHtml";
 import { mdOutline } from "../editor/mdOutline";
 import { monaco } from "../editor/monaco";
 import { lspReadyEpoch, session } from "../lsp/session";
-import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceKey } from "../state";
+import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { cycleRegionColor, isRegion, regionColor, symbolPath } from "../editor/regions";
 import { isPlanPath, PROCEDURE_DRAG } from "../plan/model";
 import { docs, docsLoading, isMarkdown, isTable } from "../project";
@@ -124,7 +124,7 @@ const isActiveCsv = () => {
 	void state.kindVersion;
 	const path = activePath();
 	const doc = activeDoc();
-	return Boolean(doc && !doc.binary && (isTable(path) || doc.model.getLanguageId() === "csv"));
+	return Boolean(doc && !doc.binary && !doc.model.isDisposed() && (isTable(path) || doc.model.getLanguageId() === "csv"));
 };
 
 export function useSymbols() {
@@ -147,10 +147,11 @@ export function useSymbols() {
 			setCsvColumns([]);
 			setPlanStages([]);
 			setReading("idle");
-			if (!doc || doc.binary) return;
+			if (!doc || doc.binary || doc.model.isDisposed()) return;
 
 			if (isPlanPath(path)) {
 				const readPlan = () => {
+					if (doc.model.isDisposed()) return;
 					setPlanStages(planStageOutline(doc.model.getValue()));
 					setSymbolsReadyPath(canonPath);
 					setReading("read");
@@ -168,6 +169,7 @@ export function useSymbols() {
 
 			if (isMarkdown(path)) {
 				const readMd = () => {
+					if (doc.model.isDisposed()) return;
 					const val = doc.model.getValue();
 					setMdSections(markdownSectionTree(val));
 					setSymbols(outline("markdown", val).map((item) => asSymbol(item, doc.model)));
@@ -187,6 +189,7 @@ export function useSymbols() {
 
 			if (isTable(path) || doc.model.getLanguageId() === "csv") {
 				const readCsv = () => {
+					if (doc.model.isDisposed()) return;
 					const val = doc.model.getValue();
 					setCsvColumns(csvColumnOutline(val, path ?? undefined));
 					setSymbols(outline("csv", val).map((item) => asSymbol(item, doc.model)));
@@ -206,11 +209,12 @@ export function useSymbols() {
 
 			// A document that is not SSL is outlined here, from its own text: nothing is asked of the language server.
 			if (hasOutline(doc.model.getLanguageId())) {
-				const read = () => (
-					setSymbols(outline(doc.model.getLanguageId(), doc.model.getValue()).map((item) => asSymbol(item, doc.model))),
-					setSymbolsReadyPath(canonPath),
-					setReading("read")
-				);
+				const read = () => {
+					if (doc.model.isDisposed()) return;
+					setSymbols(outline(doc.model.getLanguageId(), doc.model.getValue()).map((item) => asSymbol(item, doc.model)));
+					setSymbolsReadyPath(canonPath);
+					setReading("read");
+				};
 				read();
 				const sub = doc.model.onDidChangeContent(() => {
 					clearTimeout(timer);
@@ -228,16 +232,19 @@ export function useSymbols() {
 			let current = true;
 			let reqSeq = 0;
 			const load = () => {
+				if (!current || doc.model.isDisposed()) return;
 				const seq = ++reqSeq;
 				session.documentSymbols(doc.model).then(
 					(list) => {
 						if (!current || seq !== reqSeq) return;
+						if (doc.model.isDisposed()) return;
 						setSymbols(list);
 						setSymbolsReadyPath(canonPath);
 						setReading("read");
 					},
 					(e) => {
 						if (!current || seq !== reqSeq) return;
+						if (doc.model.isDisposed()) return;
 						setSymbols([]);
 						setSymbolsReadyPath(null);
 						setFailure(String(e?.message ?? e));
@@ -748,6 +755,7 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 		if (!path) return;
 		const origPath = canonical(path);
 		const startWs = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const isRo = isPathReadOnly(path);
 		const inPositionOrder = outlineSort() === "position";
 		const info = findSectionInfo(mdSections(), (s) => s.line === sec.line);
@@ -769,7 +777,7 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 			{ label: "Move section down", value: "move-down", keys: "Alt+Down", disabled: isRo || !canMoveDown },
 		];
 		const picked = await chooseFromMenu(`Actions for ${sec.text}`, entries, at);
-		if (!picked || workspaceKey() !== startWs) return;
+		if (!picked || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 		const curPath = activePath();
 		if (!curPath || canonical(curPath) !== origPath) return;
 		if (picked === "jump") {
@@ -778,7 +786,9 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 			await copyClipboardText(wikiLink, `Copied ${wikiLink}.`);
 		} else if (picked === "rename-heading") {
 			if (isPathReadOnly(path)) return notify("Cannot rename a heading inside a read-only workspace folder.", "error");
-			await (await import("../projectDocs")).renameHeadingAcrossWorkspace(path, sec.line);
+			const mod = await import("../projectDocs");
+			if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
+			await mod.renameHeadingAcrossWorkspace(path, sec.line);
 		} else if (picked === "promote") {
 			shiftSectionLevel(sec, "promote");
 		} else if (picked === "demote") {
@@ -1304,11 +1314,22 @@ export function SymbolOutline(props: { filter?: string; compact?: boolean; label
 	);
 }
 
-/** Unified Document panel (internal id "objects"): shares Info | Outline for Markdown, Outline for all other files. */
-export function Objects() {
+/** Reactive Outline filter state used by `Objects()`; clears on full workspace resets and unsubscribes on cleanup. */
+export function createObjectsFilterState() {
 	const [filter, setFilter] = createSignal("");
 	// Out of sight until the panel's menu or Ctrl+F asks for it (ADR 0050).
 	const filterBox = filterToggle(filter, setFilter);
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			filterBox.clear();
+		}),
+	);
+	return { filter, setFilter, filterBox };
+}
+
+/** Unified Document panel (internal id "objects"): shares Info | Outline for Markdown, Outline for all other files. */
+export function Objects() {
+	const { filter, setFilter, filterBox } = createObjectsFilterState();
 	const [planTab, setPlanTab] = createSignal<"outline" | "procedures">("outline");
 	const isPlan = () => isPlanPath(activePath());
 	const isMd = () => isMarkdown(activePath());
@@ -1343,7 +1364,7 @@ export function Objects() {
 			if (!info || untrack(hasSavedMarkdownTab)) return;
 			if (info.key === lastAutoDefaultMdPath) return;
 			const d = documents.get(info.key);
-			const hasFm = Boolean(d && !d.binary && frontMatter(d.model.getValue()).lines > 0);
+			const hasFm = Boolean(d && !d.binary && !d.model.isDisposed() && frontMatter(d.model.getValue()).lines > 0);
 			setActiveMarkdownTab(defaultMarkdownPanelTab(hasFm || info.isTicketDoc, null));
 			if (!info.loading) lastAutoDefaultMdPath = info.key;
 		},
