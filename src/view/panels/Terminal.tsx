@@ -25,6 +25,7 @@ import { Menu, type MenuItem } from "../Menu";
 import { chooseFromMenu } from "./RowMenu";
 import {
 	canonical,
+	isInsideWorkspace,
 	isMultiRootWorkspace,
 	isPathReadOnly,
 	notify,
@@ -35,6 +36,7 @@ import {
 	workspaceKey,
 } from "../state";
 import { themeVersion } from "../themes/themes";
+import { registerTerminalBridge } from "./terminalBridge";
 
 type TerminalRuntime = {
 	id: string;
@@ -73,6 +75,7 @@ let terminalWorkspaceEpoch = 0;
 let trackedWorkspaceKey: string | null = null;
 let trackedWorkspaceRoots = new Set<string>();
 let findInputEl: HTMLInputElement | undefined;
+let findBarOpen = false;
 let preserveTabsFocus = false;
 
 const isMacPlatform = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
@@ -354,6 +357,8 @@ export function resetAllTerminalViews() {
 	terminalWorkspaceEpoch++;
 	autoCreating = false;
 	preserveTabsFocus = false;
+	findBarOpen = false;
+	findInputEl = undefined;
 	trackedWorkspaceKey = null;
 	trackedWorkspaceRoots = new Set<string>();
 	earlyOutput.clear();
@@ -414,10 +419,14 @@ export async function createTerminal(profileId?: string, title?: string, cwd?: s
 
 		setTerminals((prev) => [...prev, finalInfo]);
 		setActiveTerminalId(finalInfo.id);
-		queueMicrotask(() => focusActiveTerminal());
+		queueMicrotask(() => {
+			if (!findBarOpen) focusActiveTerminal();
+		});
 		return finalInfo;
 	} catch (err: any) {
-		notify(`Could not start terminal: ${err?.message ?? String(err)}`, "error");
+		if (epoch === terminalWorkspaceEpoch) {
+			notify(`Could not start terminal: ${err?.message ?? String(err)}`, "error");
+		}
 		return null;
 	} finally {
 		pendingCreateCount = Math.max(0, pendingCreateCount - 1);
@@ -434,6 +443,7 @@ export async function killTerminal(id: string) {
 	const remaining = list.filter((t) => t.id !== id);
 	setTerminals(remaining);
 	if (remaining.length === 0) {
+		findBarOpen = false;
 		setFindOpen(false);
 		setFindNotFound(false);
 	}
@@ -462,11 +472,14 @@ export async function restartTerminal(id: string) {
 	if (restartingIds.has(id)) return;
 	const existing = terminals().find((t) => t.id === id);
 	if (!existing) return;
+	const epoch = terminalWorkspaceEpoch;
 	restartingIds.add(id);
 	try {
 		const { profileId, title, cwd } = existing;
 		await killTerminal(id);
-		await createTerminal(profileId, title, cwd);
+		if (epoch !== terminalWorkspaceEpoch || !state.workspace) return;
+		const nextCwd = isInsideWorkspace(cwd, state.workspace) ? cwd : undefined;
+		await createTerminal(profileId, title, nextCwd);
 	} finally {
 		restartingIds.delete(id);
 	}
@@ -500,6 +513,7 @@ export function clearTerminalFindDecorations() {
 }
 
 export function closeTerminalFind() {
+	findBarOpen = false;
 	clearTerminalFindDecorations();
 	setFindOpen(false);
 	setFindNotFound(false);
@@ -507,11 +521,13 @@ export function closeTerminalFind() {
 }
 
 export function openTerminalFind() {
+	findBarOpen = true;
 	setFindOpen(true);
 	setFindNotFound(false);
 	queueMicrotask(() => {
-		findInputEl?.focus();
-		findInputEl?.select();
+		if (!findBarOpen || !findInputEl?.isConnected) return;
+		findInputEl.focus();
+		findInputEl.select();
 	});
 }
 
@@ -653,6 +669,146 @@ export function terminalFolderMenuLabel(folder: { path: string; name: string }):
 	return isPathReadOnly(folder.path) ? `New Terminal in ${folder.name} (Read-Only)` : `New Terminal in ${folder.name}`;
 }
 
+// Register lightweight bridge for MenuBar Edit / Selection actions while focus sits in Terminal (ADR 0032, I-2 Option A).
+registerTerminalBridge({
+	hasActiveTerminal: () => {
+		const id = activeTerminalId();
+		return Boolean(id && runtimes.has(id));
+	},
+	activeTerminalAlive: () => {
+		const id = activeTerminalId();
+		if (!id || !runtimes.has(id)) return false;
+		return Boolean(terminals().find((t) => t.id === id)?.alive);
+	},
+	activeTerminalHasSelection: () => {
+		const id = activeTerminalId();
+		return Boolean(id && runtimes.get(id)?.term.hasSelection());
+	},
+	copyKeys: () => (isMacPlatform() ? "Cmd+C" : "Ctrl+Shift+C"),
+	pasteKeys: () => (isMacPlatform() ? "Cmd+V" : "Ctrl+V"),
+	findKeys: () => findShortcutLabel(),
+	copySelection: async () => {
+		const id = activeTerminalId();
+		const rt = id ? runtimes.get(id) : undefined;
+		if (rt) await copySelection(rt);
+	},
+	paste: () => pasteActiveTerminal(),
+	openFind: () => openTerminalFind(),
+	selectAll: () => {
+		const id = activeTerminalId();
+		const rt = id ? runtimes.get(id) : undefined;
+		rt?.term.selectAll();
+	},
+});
+
+/** Builds the split `+ ⌄` launcher / profile / multi-root folder menu items. */
+export function buildTerminalProfileMenuItems(): MenuItem[] {
+	const list = terminals();
+	const profs = profiles();
+	const items: MenuItem[] = [];
+	if (list.length > 0) {
+		for (const t of list) {
+			items.push({
+				label: t.alive ? t.title : `${t.title} (exited)`,
+				checked: t.id === activeTerminalId(),
+				run: () => {
+					setActiveTerminalId(t.id);
+					queueMicrotask(() => focusActiveTerminal());
+				},
+			});
+		}
+		items.push("separator");
+	}
+	if (profs.length > 0) {
+		for (const p of profs) {
+			items.push({
+				label: p.isDefault ? `New ${p.label} (Default)` : `New ${p.label}`,
+				run: () => void createTerminal(p.id),
+			});
+		}
+	} else {
+		items.push({
+			label: "New Default Terminal",
+			run: () => void createTerminal(),
+		});
+	}
+	if (isMultiRootWorkspace()) {
+		items.push("separator");
+		for (const folder of workspaceFolders()) {
+			items.push({
+				label: terminalFolderMenuLabel(folder),
+				run: () => void createTerminal(undefined, folder.name, folder.path),
+			});
+		}
+	}
+	return items;
+}
+
+/** Builds the More Terminal Actions menu items for the active terminal. */
+export function buildTerminalMoreMenuItems(): MenuItem[] {
+	const id = activeTerminalId();
+	const info = terminals().find((t) => t.id === id) ?? null;
+	const rt = id ? runtimes.get(id) : undefined;
+	const hasSel = Boolean(rt?.term.hasSelection());
+	const hasTerm = Boolean(rt);
+	const isAlive = Boolean(info?.alive && rt);
+	const findKey = findShortcutLabel();
+	return [
+		{
+			label: "Find in Terminal…",
+			...(findKey ? { keys: findKey } : {}),
+			disabled: !hasTerm,
+			why: "Open a terminal first",
+			run: openTerminalFind,
+		},
+		"separator",
+		{
+			label: "Copy Selection",
+			keys: isMacPlatform() ? "Cmd+C" : "Ctrl+Shift+C",
+			disabled: !hasSel,
+			why: "Select text in the terminal first",
+			run: () => {
+				if (rt) void copySelection(rt);
+			},
+		},
+		{
+			label: "Paste",
+			keys: isMacPlatform() ? "Cmd+V" : "Ctrl+V",
+			disabled: !isAlive,
+			why: hasTerm ? "Terminal has exited" : "Open a terminal first",
+			run: () => void pasteActiveTerminal(),
+		},
+		{
+			label: "Select All",
+			disabled: !hasTerm,
+			why: "Open a terminal first",
+			run: () => rt?.term.selectAll(),
+		},
+		"separator",
+		{
+			label: "Restart Terminal",
+			disabled: !id,
+			why: "Open a terminal first",
+			run: () => {
+				if (id) void restartTerminal(id);
+			},
+		},
+		{
+			label: "Rename Terminal…",
+			disabled: !id,
+			why: "Open a terminal first",
+			run: () => {
+				if (id) void renameTerminal(id);
+			},
+		},
+		{
+			label: "Show Terminal Tabs",
+			checked: showTabsRail(),
+			run: toggleTerminalTabsRail,
+		},
+	];
+}
+
 /**
  * VS Code-style Terminal controls mounted directly in `.bottom-tabs` when Terminal is active:
  * Joined `+ ⌄` New Terminal / Launch Profile split button, Kill, Clear, and More Actions menu.
@@ -668,111 +824,8 @@ export function TerminalHeaderActions() {
 
 	const activeInfo = createMemo(() => terminals().find((t) => t.id === activeTerminalId()) ?? null);
 
-	const profileMenuItems = (): MenuItem[] => {
-		const list = terminals();
-		const profs = profiles();
-		const items: MenuItem[] = [];
-		if (list.length > 0) {
-			for (const t of list) {
-				items.push({
-					label: t.alive ? t.title : `${t.title} (exited)`,
-					checked: t.id === activeTerminalId(),
-					run: () => {
-						setActiveTerminalId(t.id);
-						queueMicrotask(() => focusActiveTerminal());
-					},
-				});
-			}
-			items.push("separator");
-		}
-		if (profs.length > 0) {
-			for (const p of profs) {
-				items.push({
-					label: p.isDefault ? `New ${p.label} (Default)` : `New ${p.label}`,
-					run: () => void createTerminal(p.id),
-				});
-			}
-		} else {
-			items.push({
-				label: "New Default Terminal",
-				run: () => void createTerminal(),
-			});
-		}
-		if (isMultiRootWorkspace()) {
-			items.push("separator");
-			for (const folder of workspaceFolders()) {
-				items.push({
-					label: terminalFolderMenuLabel(folder),
-					run: () => void createTerminal(undefined, folder.name, folder.path),
-				});
-			}
-		}
-		return items;
-	};
-
-	const moreMenuItems = (): MenuItem[] => {
-		const id = activeTerminalId();
-		const info = activeInfo();
-		const rt = id ? runtimes.get(id) : undefined;
-		const hasSel = Boolean(rt?.term.hasSelection());
-		const hasTerm = Boolean(rt);
-		const isAlive = Boolean(info?.alive && rt);
-		const findKey = findShortcutLabel();
-		return [
-			{
-				label: "Find in Terminal…",
-				...(findKey ? { keys: findKey } : {}),
-				disabled: !hasTerm,
-				why: "Open a terminal first",
-				run: openTerminalFind,
-			},
-			"separator",
-			{
-				label: "Copy Selection",
-				keys: isMacPlatform() ? "Cmd+C" : "Ctrl+Shift+C",
-				disabled: !hasSel,
-				why: "Select text in the terminal first",
-				run: () => {
-					if (rt) void copySelection(rt);
-				},
-			},
-			{
-				label: "Paste",
-				keys: isMacPlatform() ? "Cmd+V" : "Ctrl+V",
-				disabled: !isAlive,
-				why: hasTerm ? "Terminal has exited" : "Open a terminal first",
-				run: () => void pasteActiveTerminal(),
-			},
-			{
-				label: "Select All",
-				disabled: !hasTerm,
-				why: "Open a terminal first",
-				run: () => rt?.term.selectAll(),
-			},
-			"separator",
-			{
-				label: "Restart Terminal",
-				disabled: !id,
-				why: "Open a terminal first",
-				run: () => {
-					if (id) void restartTerminal(id);
-				},
-			},
-			{
-				label: "Rename Terminal…",
-				disabled: !id,
-				why: "Open a terminal first",
-				run: () => {
-					if (id) void renameTerminal(id);
-				},
-			},
-			{
-				label: "Show Terminal Tabs",
-				checked: showTabsRail(),
-				run: toggleTerminalTabsRail,
-			},
-		];
-	};
+	const profileMenuItems = () => buildTerminalProfileMenuItems();
+	const moreMenuItems = () => buildTerminalMoreMenuItems();
 
 	return (
 		<div class="bottom-terminal-acts">
@@ -852,8 +905,10 @@ export function mountTerminalIntoStage(el: HTMLDivElement, id: string | null): b
 	return true;
 }
 
-export function Terminal(props?: { initialStageEl?: HTMLDivElement | null }) {
+export function Terminal(props?: { initialStageEl?: HTMLDivElement | null; initialFindInputEl?: HTMLInputElement | null }) {
 	const [stageEl, setStageEl] = createSignal<HTMLDivElement | null>(props?.initialStageEl ?? null);
+	const [findInputRef, setFindInputRef] = createSignal<HTMLInputElement | null>(props?.initialFindInputEl ?? null);
+	if (props?.initialFindInputEl) findInputEl = props.initialFindInputEl;
 	let fitRaf = 0;
 
 	const scheduleFit = () => {
@@ -915,6 +970,19 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null }) {
 		},
 	);
 
+	// Focus & select the Find input whenever Terminal Find opens and its input is mounted (C2-D4).
+	createEffect(
+		() => [findOpen(), findInputRef()] as const,
+		([open, el]) => {
+			if (!open || !el) return;
+			queueMicrotask(() => {
+				if (!findBarOpen || !el.isConnected) return;
+				el.focus();
+				el.select();
+			});
+		},
+	);
+
 	// Mount the active terminal's persistent xterm hostEl into `.term-stage`.
 	createEffect(
 		() => [stageEl(), activeTerminalId()] as const,
@@ -925,11 +993,12 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null }) {
 			if (!mountTerminalIntoStage(el, id)) return;
 			const rt = id ? runtimes.get(id) : undefined;
 			scheduleFit();
-			// Do not steal keyboard focus when navigating `.term-tabs` with Arrow/Home/End (D2, ADR 0010).
-			if (rt && !keepTabsFocus) {
+			// Do not steal keyboard focus when navigating `.term-tabs` (D2) or while Terminal Find is open (C2-D4).
+			if (rt && !keepTabsFocus && !findBarOpen) {
 				queueMicrotask(() => {
+					if (findBarOpen) return;
 					const activeEl = typeof document !== "undefined" ? (document.activeElement as Element | null) : null;
-					if (activeEl?.closest?.(".term-tabs")) return;
+					if (activeEl?.closest?.(".term-tabs, .term-find-bar")) return;
 					rt.term.focus();
 				});
 			}
@@ -942,16 +1011,24 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null }) {
 			ensureBackendListeners();
 			void ensureProfilesLoaded();
 
+			let schemeRaf = 0;
 			const mq = typeof window !== "undefined" ? window.matchMedia?.("(prefers-color-scheme: dark)") : undefined;
-			const onScheme = () => requestAnimationFrame(syncAllTerminalThemes);
+			const onScheme = () => {
+				if (schemeRaf) cancelAnimationFrame(schemeRaf);
+				schemeRaf = requestAnimationFrame(() => {
+					schemeRaf = 0;
+					syncAllTerminalThemes();
+				});
+			};
 			mq?.addEventListener?.("change", onScheme);
 
 			// Auto-spawn the first terminal on open unless a spawn is already in flight (`terminal-new`, B6).
 			const initial = untrack(() => ({ empty: terminals().length === 0, hasWorkspace: Boolean(state.workspace) }));
 			if (initial.empty && !autoCreating && pendingCreateCount === 0 && initial.hasWorkspace) {
+				const spawnEpoch = terminalWorkspaceEpoch;
 				autoCreating = true;
 				void createTerminal().finally(() => {
-					autoCreating = false;
+					if (spawnEpoch === terminalWorkspaceEpoch) autoCreating = false;
 				});
 			} else {
 				scheduleFit();
@@ -959,7 +1036,10 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null }) {
 
 			return () => {
 				if (fitRaf) cancelAnimationFrame(fitRaf);
+				if (schemeRaf) cancelAnimationFrame(schemeRaf);
 				mq?.removeEventListener?.("change", onScheme);
+				findInputEl = undefined;
+				setFindInputRef(null);
 				setStageEl(null);
 			};
 		},
@@ -1034,7 +1114,10 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null }) {
 					}}
 				>
 					<input
-						ref={findInputEl}
+						ref={(el) => {
+							findInputEl = el;
+							setFindInputRef(el);
+						}}
 						type="search"
 						class={`term-find-input${findNotFound() ? " not-found" : ""}`}
 						placeholder="Find in terminal…"

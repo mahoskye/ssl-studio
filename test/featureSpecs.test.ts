@@ -155,7 +155,7 @@ describe("Writing site integrity & public hygiene (site/)", () => {
 	test("site/index.html post links resolve locally, use zero external scripts, and contain no legacy demo identifiers", () => {
 		const indexHtml = readFileSync(join(SITE_DIR, "index.html"), "utf8");
 		const postHrefs = [...indexHtml.matchAll(/<a\s+class="post"\s+href="([^"]+)"/g)].map((m) => m[1]!);
-		expect(postHrefs.length).toBeGreaterThanOrEqual(5);
+		expect(postHrefs.length).toBeGreaterThanOrEqual(6);
 
 		const htmlFiles = [join(SITE_DIR, "index.html")];
 		for (const href of postHrefs) {

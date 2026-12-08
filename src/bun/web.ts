@@ -379,8 +379,10 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 			if (owner === ws) orphan(sid);
 		}
 	};
-	/** Per-tab terminal ownership (Q3): routes terminalData/terminalExit to the creator tab and reaps on tab close. */
+	/** Per-tab terminal ownership (Q3, C2-D2): scopes list/write/resize/kill/events to the creator tab and reaps on tab close. */
 	const terminalOwner = new Map<string, ServerWebSocket<unknown>>();
+	/** Recently exited terminal IDs so a fast exit before `terminalCreate` resolves never re-inserts a dead owner entry (C2-D2). */
+	const exitedTerminals = new Set<string>();
 	const reapTabTerminals = (ws: ServerWebSocket<unknown>) => {
 		for (const [tid, owner] of terminalOwner) {
 			if (owner === ws) {
@@ -442,6 +444,10 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					// A session nobody is known to have asked for is told to every tab, as all events were before.
 					return push(event, payload, sessionID ? sessionOwner.get(sessionID) : undefined);
 				}
+				if (event === "workspaceChanged" && (payload as { reason?: unknown } | null)?.reason === "reset") {
+					terminalOwner.clear();
+					exitedTerminals.clear();
+				}
 				if (event === "terminalData" || event === "terminalExit") {
 					const tid = typeof (payload as { id?: unknown } | null)?.id === "string" ? (payload as { id: string }).id : "";
 					if (!tid) return;
@@ -453,7 +459,11 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 							owner = ctx.ws;
 						}
 					}
-					if (event === "terminalExit") terminalOwner.delete(tid);
+					if (event === "terminalExit") {
+						terminalOwner.delete(tid);
+						exitedTerminals.add(tid);
+						if (exitedTerminals.size > 256) exitedTerminals.delete(exitedTerminals.values().next().value!);
+					}
 					if (owner && sockets.has(owner)) push(event, payload, owner);
 					return;
 				}
@@ -605,18 +615,32 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 						? new Set([...sessionOwner.keys(), ...activeAgentSessions.keys(), ...orphanedSessions])
 						: null;
 				const preOpenTerminals = isFullWsSwitch ? new Set(terminalOwner.keys()) : null;
+				if (call.method === "terminalWrite" || call.method === "terminalResize" || call.method === "terminalKill") {
+					const tid = typeof args[0] === "string" ? args[0] : "";
+					if (!tid || terminalOwner.get(tid) !== ws) {
+						reply = { id: call.id, error: `Terminal is not owned by this tab: ${tid || "(empty)"}` };
+					}
+				}
 				try {
 					reply ??= { id: call.id, result: await calling.run(callCtx, () => dispatch(backend.api, call.method, args)) };
-					if (call.method === "terminalCreate" && reply.result && typeof (reply.result as { id?: unknown }).id === "string") {
+					if (call.method === "terminalList" && !reply.error && Array.isArray(reply.result)) {
+						reply = {
+							id: call.id,
+							result: (reply.result as { id?: unknown }[]).filter((t) => typeof t?.id === "string" && terminalOwner.get(t.id) === ws),
+						};
+					}
+					if (call.method === "terminalCreate" && !reply.error && reply.result && typeof (reply.result as { id?: unknown }).id === "string") {
 						const tid = (reply.result as { id: string }).id;
-						if (sockets.has(ws)) {
+						if (exitedTerminals.delete(tid)) {
+							terminalOwner.delete(tid);
+						} else if (sockets.has(ws)) {
 							terminalOwner.set(tid, ws);
 						} else {
 							terminalOwner.delete(tid);
 							void backend.api.terminalKill(tid).catch(() => {});
 						}
 					}
-					if (call.method === "terminalKill" && typeof args[0] === "string") {
+					if (call.method === "terminalKill" && !reply.error && typeof args[0] === "string") {
 						terminalOwner.delete(args[0]);
 					}
 					const nextPrimaryRoot =

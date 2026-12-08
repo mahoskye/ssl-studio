@@ -36,6 +36,8 @@ const [activeOverlay, setActiveOverlay] = createSignal<DialogOverlay | null>(nul
 const queue = DialogQueue.unified(setActiveOverlay);
 /** Active queued overlay (read-only accessor for live component tests). */
 export const currentDialogOverlay = () => activeOverlay();
+/** Finishes the active queued overlay (advancing the FIFO queue) for deterministic live component tests. */
+export const finishDialogOverlay = (overlay: DialogOverlay, value: any) => queue.finishOverlay(overlay, value);
 
 // --- VS Code-style QuickPick & File Browser overlay API ----------------------
 

@@ -208,6 +208,69 @@ async function readFileText(path: string): Promise<string> {
 	}
 }
 
+/** Reactive Read Assist rAF/disposal controller shared by MarkdownLiveEditor and lifecycle tests (C2-5). */
+export function createReadAssistLifecycle(opts: {
+	isRead: () => boolean;
+	enabled: () => boolean;
+	overlay: () => boolean;
+	apply: () => void;
+	clearDom: () => void;
+}) {
+	let assistFrame = 0;
+	let disposed = false;
+
+	const clearReadAssist = () => {
+		if (assistFrame) {
+			cancelAnimationFrame(assistFrame);
+			assistFrame = 0;
+		}
+		opts.clearDom();
+	};
+
+	const applyReadAssist = () => {
+		assistFrame = 0;
+		if (disposed || !untrack(opts.enabled) || untrack(opts.overlay)) {
+			clearReadAssist();
+			return;
+		}
+		opts.apply();
+	};
+
+	const scheduleReadAssist = () => {
+		if (disposed) return;
+		if (!untrack(opts.enabled) || untrack(opts.overlay)) {
+			clearReadAssist();
+			return;
+		}
+		if (!assistFrame) assistFrame = requestAnimationFrame(applyReadAssist);
+	};
+
+	const scheduleReadAssistDeferred = () => {
+		queueMicrotask(() => {
+			if (!disposed) scheduleReadAssist();
+		});
+	};
+
+	createEffect(
+		() => ({ read: opts.isRead(), enabled: opts.enabled(), overlay: opts.overlay() }),
+		({ enabled, overlay }) => {
+			if (disposed || !enabled || overlay) clearReadAssist();
+			else if (!assistFrame) assistFrame = requestAnimationFrame(applyReadAssist);
+		},
+	);
+	onCleanup(() => {
+		disposed = true;
+		clearReadAssist();
+	});
+
+	return {
+		clearReadAssist,
+		scheduleReadAssist,
+		scheduleReadAssistDeferred,
+		isDisposed: () => disposed,
+	};
+}
+
 export function MarkdownLiveEditor(props: { path: string; group: number; mode?: "live" | "read" }) {
 	const doc = documents.get(props.path);
 	const model = doc?.model;
@@ -394,14 +457,9 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 
 	// --- Unified Pointer-Y Reading Assist (smooth across empty margins/gaps in BOTH Live & Read) ---
 	let pointerY: number | null = null;
-	let assistFrame = 0;
 	let dimmed = new Set<HTMLElement>();
 
-	const clearReadAssist = () => {
-		if (assistFrame) {
-			cancelAnimationFrame(assistFrame);
-			assistFrame = 0;
-		}
+	const clearDimmed = () => {
 		for (const el of dimmed) el.classList.remove("cm-md-read-below");
 		dimmed.clear();
 	};
@@ -409,7 +467,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	const readingHighlightEnabled = () => state.settings.markdownReadingHighlight !== false;
 
 	const findCursorUnitIndex = (content: HTMLElement, units: HTMLElement[]): number | null => {
-		if (isRead() || !cmView) return null;
+		if (untrack(isRead) || !cmView) return null;
 		const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		const widgetFocused = Boolean(activeEl && activeEl !== content && content.contains(activeEl));
 		if (!cmView.hasFocus && !widgetFocused) return null;
@@ -449,11 +507,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		return idx;
 	};
 
-	const applyReadAssist = () => {
-		assistFrame = 0;
-		if (!readingHighlightEnabled() || !cmMountEl || lightbox() || mermaidBox()) return clearReadAssist();
+	const applyReadAssistDom = () => {
+		if (!untrack(readingHighlightEnabled) || !cmMountEl || untrack(() => lightbox() || mermaidBox())) return clearDimmed();
 		const content = cmMountEl.querySelector<HTMLElement>(".cm-content");
-		if (!content) return clearReadAssist();
+		if (!content) return clearDimmed();
 
 		const units: HTMLElement[] = [];
 		for (const child of content.children) {
@@ -462,7 +519,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			if (child.getBoundingClientRect().height === 0) continue;
 			units.push(child);
 		}
-		if (!units.length) return clearReadAssist();
+		if (!units.length) return clearDimmed();
 
 		const cursorIndex = findCursorUnitIndex(content, units);
 		let pointerIndex: number | null = null;
@@ -481,12 +538,12 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		}
 
 		const active = resolveReadAssistActiveIndex({
-			enabled: readingHighlightEnabled(),
+			enabled: untrack(readingHighlightEnabled),
 			unitCount: units.length,
 			cursorIndex,
 			pointerIndex,
 		});
-		if (active === null) return clearReadAssist();
+		if (active === null) return clearDimmed();
 
 		const nextDimmed = new Set<HTMLElement>();
 		// Reconcile directly against each element's real DOM classList because CM6 resets
@@ -506,21 +563,14 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		dimmed = nextDimmed;
 	};
 
-	const scheduleReadAssist = () => {
-		if (!readingHighlightEnabled()) {
-			clearReadAssist();
-			return;
-		}
-		if (!assistFrame) assistFrame = requestAnimationFrame(applyReadAssist);
-	};
-	createEffect(
-		() => ({ read: isRead(), enabled: readingHighlightEnabled(), overlay: Boolean(lightbox() || mermaidBox()) }),
-		({ enabled, overlay }) => {
-			if (!enabled || overlay) clearReadAssist();
-			else if (!assistFrame) assistFrame = requestAnimationFrame(applyReadAssist);
-		},
-	);
-	onCleanup(clearReadAssist);
+	const readAssist = createReadAssistLifecycle({
+		isRead,
+		enabled: readingHighlightEnabled,
+		overlay: () => Boolean(lightbox() || mermaidBox()),
+		apply: applyReadAssistDom,
+		clearDom: clearDimmed,
+	});
+	const scheduleReadAssist = readAssist.scheduleReadAssist;
 
 	// --- Raw Table Toolbar HUD (shown ONLY when explicitly editing a table in `Raw` pipe mode;
 	//     interactive Live Table Grid uses its own zero-jump bottom `.cm-tbl-bar` inside the table card) ---
@@ -2028,7 +2078,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				scheduleReadAssist();
 			}}
 			onFocusIn={() => scheduleReadAssist()}
-			onFocusOut={() => queueMicrotask(scheduleReadAssist)}
+			onFocusOut={() => readAssist.scheduleReadAssistDeferred()}
 			onContextMenu={(e) => void onContextMenu(e)}
 			onKeyDown={(e) => {
 				if (isRead() && (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f" && cmView) {

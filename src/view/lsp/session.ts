@@ -25,12 +25,13 @@ export type Diagnostic = {
 
 const [diagnostics, setDiagnostics] = createStore<Record<string, Diagnostic[]>>({});
 const [lspReadyEpoch, setLspReadyEpoch] = createSignal(0);
+const [lspDocOpenEpoch, setLspDocOpenEpoch] = createSignal(0);
 /**
  * False while the server runs and leaves what it was asked unanswered (the rule is the client's, `answerWait`).
  * The one source of that fact: the status bar, the panels and format on save all read it here.
  */
 const [lspAnswering, setLspAnswering] = createSignal(true);
-export { diagnostics, lspAnswering, lspReadyEpoch };
+export { diagnostics, lspAnswering, lspDocOpenEpoch, lspReadyEpoch };
 
 type Range = { start: { line: number; character: number }; end: { line: number; character: number } };
 const toRange = (r: Range) => new monaco.Range(r.start.line + 1, r.start.character + 1, r.end.line + 1, r.end.character + 1);
@@ -93,6 +94,21 @@ function clearOwnerDiagnostics(owner: string) {
 	}
 	for (const model of monaco.editor.getModels()) {
 		if (!model.isDisposed()) monaco.editor.setModelMarkers(model, owner, []);
+	}
+}
+
+/** Removes all diagnostics across every owner for a URI (e.g. when its workspace folder is removed). */
+export function clearUriDiagnostics(uri: string) {
+	const owners = [...(diagnosticsByOwner.get(uri)?.keys() ?? [])];
+	diagnosticsByOwner.delete(uri);
+	setDiagnostics((s) => {
+		delete s[uri];
+	});
+	const model = monaco.editor.getModel(monaco.Uri.parse(uri));
+	if (model && !model.isDisposed()) {
+		for (const owner of new Set([LSP_MARKER_OWNER, ...owners])) {
+			monaco.editor.setModelMarkers(model, owner, []);
+		}
 	}
 }
 
@@ -378,7 +394,7 @@ export class LspSession {
 		await this.ready();
 		if (!this.supports("ssl/lexicalTokens")) return null;
 		const myEpoch = this.epoch;
-		const ending = /(\.(?:ssl|ds)\.txt|\.[A-Za-z0-9]+)$/.exec(name)?.[1] ?? ".ssl";
+		const ending = (/(\.(?:ssl|ds)\.txt|\.[A-Za-z0-9]+)$/i.exec(name)?.[1] ?? ".ssl").toLowerCase();
 		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/lexical-${++this.scratchCount}${ending}`).toString();
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
 		try {
@@ -526,7 +542,7 @@ export class LspSession {
 	async formatText(text: string, options: { tabSize: number; insertSpaces: boolean }, name = "text.ssl", folderRoot?: string): Promise<string> {
 		await this.ready();
 		const myEpoch = this.epoch;
-		const ending = /(\.(?:ssl|ds)\.txt|\.[A-Za-z0-9]+)$/.exec(name)?.[1] ?? ".ssl";
+		const ending = (/(\.(?:ssl|ds)\.txt|\.[A-Za-z0-9]+)$/i.exec(name)?.[1] ?? ".ssl").toLowerCase();
 		const baseRoot = folderRoot || this.root;
 		const uri = monaco.Uri.file(`${baseRoot}/.ssl-studio/format-${++this.scratchCount}${ending}`).toString();
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
@@ -569,10 +585,16 @@ export class LspSession {
 		if (!this.readyFlag) throw new Error("language server not running");
 	}
 
+	/** True when the language server currently holds an open copy of `model` (`didOpen` sent). */
+	hasOpen(model: monaco.editor.ITextModel): boolean {
+		return (this.versions.get(model.uri.toString()) ?? 0) > 0;
+	}
+
 	private open(model: monaco.editor.ITextModel) {
 		const uri = model.uri.toString();
 		this.versions.set(uri, 1);
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text: model.getValue() } });
+		setLspDocOpenEpoch((n) => n + 1);
 	}
 
 	/** Keeps the server's copy of an SSL model in step with the editor. */
@@ -607,6 +629,7 @@ export class LspSession {
 
 	/** Stops tracking a model when its language mode switches away from SSL or it is disposed. */
 	untrack(model: monaco.editor.ITextModel) {
+		if (!model?.uri) return;
 		const uri = model.uri.toString();
 		const stop = this.tracked.get(uri);
 		if (!stop) return;

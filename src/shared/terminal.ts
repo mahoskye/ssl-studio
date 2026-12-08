@@ -206,8 +206,8 @@ export function buildXtermTheme(tokens: TerminalThemeInput): XtermPalette {
 	const accentOpaque = resolveOpaqueHex(tokens.accent, bg, liftTarget);
 	const selectedOpaque = resolveOpaqueHex(tokens.selected, bg, isDark ? "#35302a" : "#d8d3cb");
 	const cursor = ensureContrast(accentOpaque, bg, liftTarget, 3.0);
-	const selectionBg = blendHex(selectedOpaque, accentOpaque, 0.72);
-	const selectionInactiveBg = blendHex(selectedOpaque, bg, 0.65);
+	const selectionBg = ensureContrast(blendHex(selectedOpaque, accentOpaque, 0.72), fg, bg, TEXT);
+	const selectionInactiveBg = ensureContrast(blendHex(selectedOpaque, bg, 0.65), fg, bg, TEXT);
 
 	return {
 		background: bg,

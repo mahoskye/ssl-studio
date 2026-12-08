@@ -6,7 +6,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createEffect, createMemo, createRoot, createSignal, flush } from "solid-js";
+import { createEffect, createMemo, createRoot, createSignal, flush, snapshot } from "solid-js";
 import { NO_FACTS } from "../src/shared/lexicalTokens";
 import { generateOklchTheme } from "../src/shared/oklchTheme";
 import { DEFAULT_SETTINGS, type Workspace } from "../src/shared/protocol";
@@ -14,19 +14,19 @@ import { DEFAULT_SETTINGS, type Workspace } from "../src/shared/protocol";
 const REPO_ROOT = join(import.meta.dir, "..");
 const readSrc = (rel: string) => readFileSync(join(REPO_ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 
-// --- Save original globals for clean afterAll restoration ---
-const hadWindow = "window" in globalThis;
-const origWindow = (globalThis as any).window;
-const hadDocument = "document" in globalThis;
-const origDocument = (globalThis as any).document;
-const hadSelf = "self" in globalThis;
-const origSelf = (globalThis as any).self;
-const hadLocalStorage = "localStorage" in globalThis;
-const origLocalStorage = (globalThis as any).localStorage;
-const hadRaf = "requestAnimationFrame" in globalThis;
-const origRaf = (globalThis as any).requestAnimationFrame;
-const hadCaf = "cancelAnimationFrame" in globalThis;
-const origCaf = (globalThis as any).cancelAnimationFrame;
+// --- Save original global descriptors for clean afterAll restoration (3-OS CI safe) ---
+const SAVED_GLOBAL_KEYS = [
+	"window",
+	"document",
+	"self",
+	"localStorage",
+	"location",
+	"requestAnimationFrame",
+	"cancelAnimationFrame",
+] as const;
+const savedGlobalDescriptors = SAVED_GLOBAL_KEYS.map(
+	(k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const,
+);
 
 const openedUrls: { url: string; target?: string; features?: string }[] = [];
 const storage = new Map<string, string>();
@@ -38,6 +38,8 @@ const storage = new Map<string, string>();
 	removeItem: (k: string) => void storage.delete(k),
 	clear: () => storage.clear(),
 };
+const mockLocation = { href: "http://127.0.0.1:5190/", protocol: "http:", host: "127.0.0.1:5190" };
+(globalThis as any).location = mockLocation;
 (globalThis as any).window = {
 	Error,
 	Map,
@@ -50,7 +52,7 @@ const storage = new Map<string, string>();
 		openedUrls.push({ url, target, features });
 		return null;
 	},
-	location: { href: "http://127.0.0.1:5190/", protocol: "http:", host: "127.0.0.1:5190" },
+	location: mockLocation,
 	matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
 };
 const makeMockElement = () => ({
@@ -171,7 +173,8 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 	}),
 }));
 
-const { documents, setState, state } = await import("../src/view/state");
+const { connect: connectBackend, disconnectForTest } = await import("../src/view/backend");
+const { documents, forgetKeptRecord, setState, state, workspaceResetEpoch } = await import("../src/view/state");
 const { editors } = await import("../src/view/editor/EditorGroup");
 const { registerLiveEditor } = await import("../src/view/editor/liveBridge");
 const { closeReview, openReview } = await import("../src/view/editor/Review");
@@ -184,6 +187,7 @@ const { colourCode, getCachedCodeTokens, resolveCodeLanguage, tokenizeCodeBlock 
 const { serverDown, serverSilent, sslOutlineEmpty } = await import("../src/view/panels/server");
 const {
 	clampReferenceHeight,
+	createReferencePanelState,
 	describeElement,
 	describeReferenceEntry,
 	focusConnectedTreeRow,
@@ -194,10 +198,113 @@ const {
 	openReferenceUrl,
 	Reference,
 	resolveReferenceDetailContent,
+	resolveTreeRowElement,
 	restoreFocusAfterDetailClose,
 	shouldCloseReferenceDetailOnPanelKey,
 	shouldCloseReferenceScratch,
 } = await import("../src/view/panels/Reference");
+const { createReadAssistLifecycle } = await import("../src/view/editor/MarkdownLiveEditor");
+const { buildReferenceEntries } = await import("../src/shared/referenceCatalog");
+
+async function captureSolidDiagnostics(fn: () => void | Promise<void>): Promise<string[]> {
+	const found: string[] = [];
+	const origWarn = console.warn;
+	const origErr = console.error;
+	const inspect = (args: unknown[]) => {
+		const msg = args.map(String).join(" ");
+		if (
+			msg.includes("STRICT_READ_UNTRACKED") ||
+			msg.includes("PRIMITIVE_IN_EFFECT_CALLBACK") ||
+			msg.includes("REACTIVE_WRITE_IN_OWNED_SCOPE") ||
+			msg.includes("ReferenceError") ||
+			msg.includes("TypeError")
+		) {
+			found.push(msg);
+		}
+	};
+	console.warn = (...args: unknown[]) => inspect(args);
+	console.error = (...args: unknown[]) => inspect(args);
+	try {
+		await fn();
+	} finally {
+		console.warn = origWarn;
+		console.error = origErr;
+	}
+	return found;
+}
+
+async function startLiveSessionForTest(caps: Record<string, any> = { experimental: { ssl: { lexicalTokens: 1 } } }, root = "/ws/app") {
+	const origReq = session.client.request;
+	const origNotif = session.client.notify;
+	const sent: { method: string; params: any }[] = [];
+	(session.client as any).notify = (method: string, params: any) => sent.push({ method, params });
+	(session.client as any).request = async (method: string, params: any) => {
+		sent.push({ method, params });
+		if (method === "initialize") return { serverInfo: { name: "starlims-lsp", version: "0.40.0" }, capabilities: caps };
+		return null;
+	};
+	setState((s) => {
+		s.lsp = { state: "running", message: "" };
+	});
+	flush();
+	await session.start(root);
+	flush();
+	return {
+		sent,
+		restore: () => {
+			(session.client as any).request = origReq;
+			(session.client as any).notify = origNotif;
+		},
+	};
+}
+
+async function withMockBackendWs<T>(
+	handler: (method: string, args: unknown[]) => unknown | Promise<unknown>,
+	fn: (pushEvent: (event: string, payload: unknown) => void) => Promise<T>,
+): Promise<T> {
+	const clients = new Set<any>();
+	const server = Bun.serve({
+		port: 0,
+		fetch(req, srv) {
+			if (srv.upgrade(req)) return undefined;
+			return new Response("ok");
+		},
+		websocket: {
+			open(ws) {
+				clients.add(ws);
+			},
+			close(ws) {
+				clients.delete(ws);
+			},
+			async message(ws, raw) {
+				const call = JSON.parse(String(raw)) as { id: number; method: string; args: unknown[] };
+				try {
+					const result = await handler(call.method, call.args);
+					ws.send(JSON.stringify({ id: call.id, result }));
+				} catch (e: any) {
+					ws.send(JSON.stringify({ id: call.id, error: String(e?.message ?? e) }));
+				}
+			},
+		},
+	});
+	const prevHost = mockLocation.host;
+	mockLocation.host = `127.0.0.1:${server.port}`;
+	const pushEvent = (event: string, payload: unknown) => {
+		const msg = JSON.stringify({ event, payload });
+		for (const c of clients) c.send(msg);
+	};
+	try {
+		await connectBackend();
+		return await fn(pushEvent);
+	} finally {
+		disconnectForTest();
+		mockLocation.host = prevHost;
+		server.stop(true);
+	}
+}
+
+const initialWorkspace = snapshot(state).workspace ? structuredClone(snapshot(state).workspace) : null;
+const initialSettings = structuredClone(DEFAULT_SETTINGS);
 
 beforeAll(async () => {
 	const origFetch = globalThis.fetch;
@@ -217,6 +324,7 @@ beforeAll(async () => {
 
 function makeFakeModel(fsPath: string, text: string, lang = "ssl") {
 	let val = text;
+	let curLang = lang;
 	let ver = 1;
 	let disposed = false;
 	return {
@@ -226,12 +334,17 @@ function makeFakeModel(fsPath: string, text: string, lang = "ssl") {
 			val = next;
 			ver++;
 		},
-		getLanguageId: () => lang,
+		setLanguageId: (next: string) => {
+			curLang = next;
+		},
+		getLanguageId: () => curLang,
 		getVersionId: () => ver,
 		isDisposed: () => disposed,
 		dispose: () => {
 			disposed = true;
 		},
+		onDidChangeContent: () => ({ dispose() {} }),
+		onWillDispose: () => ({ dispose() {} }),
 		getOffsetAt: (pos: { lineNumber: number; column: number }) => {
 			const lines = val.split("\n");
 			let off = 0;
@@ -270,7 +383,7 @@ function setWorkspace(ws: Workspace | null) {
 		s.groups = [{ tabs: [], active: null, mode: "text", preview: null, pinned: [] }];
 		s.messages = [];
 		s.lsp = { state: "stopped", message: "" };
-		s.settings = { ...DEFAULT_SETTINGS };
+		s.settings = structuredClone(DEFAULT_SETTINGS);
 	});
 	flush();
 }
@@ -279,6 +392,9 @@ afterEach(() => {
 	closeReview();
 	registerLiveEditor(0, undefined);
 	documents.clear();
+	forgetKeptRecord();
+	disconnectForTest();
+	session.reset();
 	delete editors[0];
 	openedUrls.length = 0;
 	setWorkspace(null);
@@ -296,19 +412,19 @@ afterAll(() => {
 	closeReview();
 	registerLiveEditor(0, undefined);
 	documents.clear();
+	forgetKeptRecord();
+	disconnectForTest();
+	session.reset();
 	delete editors[0];
-	if (hadWindow) (globalThis as any).window = origWindow;
-	else delete (globalThis as any).window;
-	if (hadDocument) (globalThis as any).document = origDocument;
-	else delete (globalThis as any).document;
-	if (hadSelf) (globalThis as any).self = origSelf;
-	else delete (globalThis as any).self;
-	if (hadLocalStorage) (globalThis as any).localStorage = origLocalStorage;
-	else delete (globalThis as any).localStorage;
-	if (hadRaf) (globalThis as any).requestAnimationFrame = origRaf;
-	else delete (globalThis as any).requestAnimationFrame;
-	if (hadCaf) (globalThis as any).cancelAnimationFrame = origCaf;
-	else delete (globalThis as any).cancelAnimationFrame;
+	setState((s) => {
+		s.workspace = initialWorkspace;
+		s.settings = structuredClone(initialSettings);
+	});
+	flush();
+	for (const [key, desc] of savedGlobalDescriptors) {
+		if (desc) Object.defineProperty(globalThis, key, desc);
+		else delete (globalThis as any)[key];
+	}
 });
 
 // ============================================================================
@@ -747,39 +863,42 @@ describe("Reference Panel View — B1 RO insert lock, URL safety, Solid 2 mount 
 		}
 	});
 
-	test("real Solid 2.0.3 createRoot mount of Reference() runs cleanly across WS & LSP transitions with zero TDZ or untracked-read errors [REQ-04] [STATE-01] [STATE-03] [STATE-04] [B7]", () => {
-		setWorkspace({
-			root: "/ws/one",
-			name: "one",
-			folders: [{ path: "/ws/one", name: "one", primary: true, readOnly: false }],
+	test("real Solid 2.0.3 createRoot mount of Reference() runs cleanly across WS & LSP transitions with zero TDZ or Solid dev diagnostics [REQ-04] [STATE-01] [STATE-03] [STATE-04] [B7]", async () => {
+		const diags = await captureSolidDiagnostics(() => {
+			setWorkspace({
+				root: "/ws/one",
+				name: "one",
+				folders: [{ path: "/ws/one", name: "one", primary: true, readOnly: false }],
+			});
+			const dispose = createRoot((d) => {
+				expect(() => Reference()).not.toThrow();
+				return d;
+			});
+			try {
+				flush();
+				// Transition LSP state & workspace root while mounted
+				setState((s) => {
+					s.lsp = { state: "starting", message: "" };
+				});
+				flush();
+				setState((s) => {
+					s.lsp = { state: "failed", message: "boom" };
+				});
+				flush();
+				setState((s) => {
+					s.workspace = {
+						root: "/ws/two",
+						name: "two",
+						folders: [{ path: "/ws/two", name: "two", primary: true, readOnly: true }],
+					};
+				});
+				flush();
+				expect(lspReadyEpoch()).toBe(0);
+			} finally {
+				dispose();
+			}
 		});
-		const dispose = createRoot((d) => {
-			expect(() => Reference()).not.toThrow();
-			return d;
-		});
-		try {
-			flush();
-			// Transition LSP state & workspace root while mounted
-			setState((s) => {
-				s.lsp = { state: "starting", message: "" };
-			});
-			flush();
-			setState((s) => {
-				s.lsp = { state: "failed", message: "boom" };
-			});
-			flush();
-			setState((s) => {
-				s.workspace = {
-					root: "/ws/two",
-					name: "two",
-					folders: [{ path: "/ws/two", name: "two", primary: true, readOnly: true }],
-				};
-			});
-			flush();
-			expect(lspReadyEpoch()).toBe(0);
-		} finally {
-			dispose();
-		}
+		expect(diags).toEqual([]);
 	});
 });
 
@@ -867,6 +986,7 @@ describe("facts.ts & server.ts — caching, stale discard, data sources & status
 		const origNames = session.nameTokens;
 		const origScratch = session.scratchLexical;
 		let lexCalls = 0;
+		const live = await startLiveSessionForTest();
 
 		try {
 			(session as any).lexicalTokens = async () => {
@@ -924,6 +1044,7 @@ describe("facts.ts & server.ts — caching, stale discard, data sources & status
 			expect(closedDs).not.toContain("OLD");
 			expect(closedDs).toContain("from ORDERS");
 		} finally {
+			live.restore();
 			(session as any).lexicalTokens = origLex;
 			(session as any).nameTokens = origNames;
 			(session as any).scratchLexical = origScratch;
@@ -934,6 +1055,7 @@ describe("facts.ts & server.ts — caching, stale discard, data sources & status
 		const origLex = session.lexicalTokens;
 		const origNames = session.nameTokens;
 		let dispose!: () => void;
+		const live = await startLiveSessionForTest();
 
 		try {
 			// Part A: deferred promise -> sslFactsNow returns undefined while pending, then triggers createEffect via arrived()
@@ -994,6 +1116,7 @@ describe("facts.ts & server.ts — caching, stale discard, data sources & status
 			expect(safeText).toContain("UPDATED := 2;");
 		} finally {
 			dispose?.();
+			live.restore();
 			(session as any).lexicalTokens = origLex;
 			(session as any).nameTokens = origNames;
 		}
@@ -1093,8 +1216,9 @@ describe("Source-invariant & CSS contracts across Reference, CM6, Read Assist & 
 
 		const mdLive = readSrc("src/view/editor/MarkdownLiveEditor.tsx");
 		expect(mdLive).toContain("lightbox() || mermaidBox()");
-		expect(mdLive).toContain("overlay: Boolean(lightbox() || mermaidBox())");
+		expect(mdLive).toContain("overlay: () => Boolean(lightbox() || mermaidBox())");
 		expect(mdLive).toContain("else if (!assistFrame) assistFrame = requestAnimationFrame(applyReadAssist);");
+		expect(mdLive).toContain("readAssist.scheduleReadAssistDeferred()");
 
 		const cmCss = readSrc("src/view/editor/cmLive.css");
 		expect(cmCss).toContain(".cm-md-host .cm-md-read-below");
@@ -1105,5 +1229,633 @@ describe("Source-invariant & CSS contracts across Reference, CM6, Read Assist & 
 		expect(css).toContain(".ref-insert-btn:disabled");
 		expect(css).toContain(".ref-silent-note");
 		expect(css).toContain(".ref-tree");
+	});
+});
+
+// ============================================================================
+// 5. Cycle 2 Adversarial Ratchet Regressions (C2-1 .. C2-8)
+// ============================================================================
+describe("Cycle 2 Ratchet — C2-1..C2-8 behavioral Solid 2.0.3, multi-root, disposal & LSP regressions [REQ-04] [REQ-05] [REQ-06] [REQ-08] [REQ-09] [REQ-11] [REQ-15] [REQ-16] [REQ-17] [CTR-03] [CTR-05] [CTR-08] [CTR-09] [CTR-12] [STATE-03] [STATE-04] [STATE-06] [STATE-07] [STATE-08] [ERR-04] [ERR-05] [ERR-08]", () => {
+	test("C2-1: createReferencePanelState clears open & activeTreeKey on same-Primary [B, A] -> [C, A] full reset via onWorkspaceFullReset while preserving Q5 filter/sectionFilter and ignoring live folder mutations [REQ-04] [REQ-05] [STATE-03] [STATE-04]", async () => {
+		const sampleEntries = buildReferenceEntries([
+			{ label: "SQLExecute", kind: 3, detail: "SQLExecute(sSql)", doc: "Runs SQL." },
+			{ label: "==", kind: 24, detail: "Strict Equals" },
+		]);
+		const sqlEntry = sampleEntries.find((e) => e.label === "SQLExecute")!;
+		const eqEntry = sampleEntries.find((e) => e.label === "==")!;
+		expect(sqlEntry).toBeDefined();
+		expect(eqEntry).toBeDefined();
+		expect(eqEntry.hoverProbe).toBeUndefined();
+
+		const wsBA: Workspace = {
+			root: "/ws/primaryA",
+			name: "ws-ba",
+			workspaceFile: "/ws/ba.ssl-workspace",
+			folders: [
+				{ path: "/ws/secB", name: "secB", primary: false, readOnly: true },
+				{ path: "/ws/primaryA", name: "primaryA", primary: true, readOnly: false },
+			],
+		};
+		const wsBAMutated: Workspace = {
+			...wsBA,
+			folders: [
+				...wsBA.folders!,
+				{ path: "/ws/secExtra", name: "secExtra", primary: false, readOnly: false },
+			],
+		};
+		const wsCA: Workspace = {
+			root: "/ws/primaryA",
+			name: "ws-ca",
+			workspaceFile: "/ws/ca.ssl-workspace",
+			folders: [
+				{ path: "/ws/secC", name: "secC", primary: false, readOnly: true },
+				{ path: "/ws/primaryA", name: "primaryA", primary: true, readOnly: false },
+			],
+		};
+
+		const diags = await captureSolidDiagnostics(async () => {
+			await withMockBackendWs(
+				(method) => {
+					if (method === "settings") {
+						return { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, folders: {} };
+					}
+					if (method === "themes") return [];
+					if (method === "project") return null;
+					if (method === "docs") return [];
+					if (method === "workspace") return wsBA;
+					return null;
+				},
+				async (pushEvent) => {
+					setWorkspace(wsBA);
+					let ctrl!: ReturnType<typeof createReferencePanelState>;
+					const dispose = createRoot((d) => {
+						ctrl = createReferencePanelState();
+						return d;
+					});
+					try {
+						flush();
+						ctrl.setFilter("sql");
+						ctrl.setSectionFilter("operators");
+						ctrl.setOpen(eqEntry);
+						ctrl.setActiveTreeKey(`entry:${eqEntry.key}`);
+						flush();
+
+						expect(ctrl.open()?.key).toBe(eqEntry.key);
+						expect(ctrl.activeTreeKey()).toBe(`entry:${eqEntry.key}`);
+
+						// 1. Live multi-root mutation (reason: "mutation") MUST NOT clear open detail pane!
+						const epochBeforeMut = workspaceResetEpoch();
+						pushEvent("workspaceChanged", { workspace: wsBAMutated, reason: "mutation" });
+						await Bun.sleep(25);
+						flush();
+						expect(workspaceResetEpoch()).toBe(epochBeforeMut);
+						expect(ctrl.open()?.key).toBe(eqEntry.key);
+
+						// 2. Same-Primary full workspace reset ([B, A] -> [C, A], state.workspace.root stays "/ws/primaryA"!)
+						//    MUST clear open() & activeTreeKey() while preserving Q5 filter() and sectionFilter()!
+						const epochBeforeReset = workspaceResetEpoch();
+						pushEvent("workspaceChanged", { workspace: wsCA, reason: "reset" });
+						await Bun.sleep(30);
+						flush();
+						expect(workspaceResetEpoch()).toBeGreaterThan(epochBeforeReset);
+						expect(state.workspace?.root).toBe("/ws/primaryA");
+						expect(ctrl.open()).toBeNull();
+						expect(ctrl.activeTreeKey()).toBeNull();
+						expect(ctrl.filter()).toBe("sql");
+						expect(ctrl.sectionFilter()).toBe("operators");
+
+						// 3. Mid-flight describeReferenceEntry started before a full reset MUST abort without sending stale didClose
+						const origWait = session.waitReady;
+						const origReq = session.request;
+						const origNotif = session.client.notify;
+						const sentNotifs: string[] = [];
+						let resolveHover!: (v: any) => void;
+						try {
+							setState((s) => {
+								s.lsp = { state: "running", message: "" };
+							});
+							flush();
+							(session as any).waitReady = async () => {};
+							(session.client as any).notify = (method: string) => sentNotifs.push(method);
+							(session as any).request = () => new Promise((r) => (resolveHover = r));
+							const pendingDesc = describeReferenceEntry(sqlEntry, "/ws/primaryA", () => 2);
+							await Bun.sleep(5);
+							pushEvent("workspaceChanged", { workspace: wsBA, reason: "reset" });
+							await Bun.sleep(20);
+							resolveHover({ contents: { kind: "markdown", value: "**STALE HOVER**" } });
+							const result = await pendingDesc;
+							// Must return fallback (not stale hover from previous workspace) and send ZERO didClose!
+							expect(result).not.toContain("STALE HOVER");
+							expect(sentNotifs.includes("textDocument/didClose")).toBe(false);
+						} finally {
+							(session as any).waitReady = origWait;
+							(session as any).request = origReq;
+							(session.client as any).notify = origNotif;
+						}
+					} finally {
+						dispose();
+					}
+					// 4. After dispose, subsequent full reset must not throw or leak listeners
+					pushEvent("workspaceChanged", { workspace: null, reason: "reset" });
+					await Bun.sleep(15);
+					flush();
+				},
+			);
+		});
+		expect(diags).toEqual([]);
+	});
+
+	test("C2-2: facts.ts short-circuits epoch 0, retries reactively after session.open(model), and discards language-switched or epoch-stale answers [REQ-16] [REQ-17] [CTR-09] [STATE-08] [ERR-08]", async () => {
+		const origLex = session.lexicalTokens;
+		const origNames = session.nameTokens;
+		let lexCalls = 0;
+		let nameCalls = 0;
+
+		try {
+			// 1. Offline epoch === 0 MUST short-circuit without calling session.lexicalTokens / nameTokens
+			(session as any).lexicalTokens = async () => {
+				lexCalls++;
+				return null;
+			};
+			(session as any).nameTokens = async () => {
+				nameCalls++;
+				return null;
+			};
+			const offlineModel = makeFakeModel("/ws/app/Offline.ssl", "/* comment;\nA := 1;", "ssl");
+			expect(lspReadyEpoch()).toBe(0);
+			expect(await sslFacts(offlineModel as any)).toEqual(NO_FACTS);
+			expect(lexCalls).toBe(0);
+			expect(nameCalls).toBe(0);
+
+			// 2. Start live LSP session -> pre-didOpen null MUST NOT poison the cache and retries reactively once didOpen runs!
+			const live = await startLiveSessionForTest({
+				experimental: { ssl: { lexicalTokens: 1 } },
+				semanticTokensProvider: { legend: { tokenTypes: ["variable"], tokenModifiers: ["declaration"] } },
+			});
+			try {
+				const origHasOpen = session.hasOpen;
+				let opened = false;
+				(session as any).hasOpen = () => opened;
+				(session as any).lexicalTokens = async () => {
+					lexCalls++;
+					return opened
+						? [{ kind: "comment", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 12 } } }]
+						: null;
+				};
+				(session as any).nameTokens = async () => {
+					nameCalls++;
+					return opened ? [{ line: 1, character: 0, length: 6, type: "variable", modifiers: ["declaration"] }] : null;
+				};
+				try {
+					const raceModel = makeFakeModel("/ws/app/Race.ssl", "/* comment;\nORDERS := 1;", "ssl");
+					// First call before didOpen completes -> returns NO_FACTS
+					expect(await sslFacts(raceModel as any)).toEqual(NO_FACTS);
+					expect(lexCalls).toBe(1);
+					// Once didOpen completes -> subsequent sslFacts() MUST retry and return real facts!
+					opened = true;
+					const retryFacts = await sslFacts(raceModel as any);
+					expect(lexCalls).toBe(2);
+					expect(retryFacts.lexical).toHaveLength(1);
+					expect(retryFacts.names).toHaveLength(1);
+				} finally {
+					(session as any).hasOpen = origHasOpen;
+				}
+
+				// 2b. Real session.track(model) -> open(model) bumps lspDocOpenEpoch so reactive sslFactsNow upgrades automatically!
+				const seenOpenUpgrade: any[] = [];
+				const trackedModel = makeFakeModel("/ws/app/TrackedUpgrade.ssl", "/* comment;\nITEM := 1;", "ssl");
+				(session as any).lexicalTokens = async (m: any) =>
+					session.hasOpen(m)
+						? [{ kind: "comment", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 11 } } }]
+						: null;
+				(session as any).nameTokens = async (m: any) =>
+					session.hasOpen(m) ? [{ line: 1, character: 0, length: 4, type: "variable", modifiers: ["declaration"] }] : null;
+				const disposeTrack = createRoot((d) => {
+					createEffect(
+						() => sslFactsNow(trackedModel as any),
+						(v) => {
+							seenOpenUpgrade.push(v);
+						},
+					);
+					return d;
+				});
+				try {
+					flush();
+					// Not opened yet -> returns undefined, resolves null without poisoning
+					await Bun.sleep(10);
+					flush();
+					expect(seenOpenUpgrade.some((v) => v?.lexical?.length === 1)).toBe(false);
+					// Now session.track(model) asynchronously runs session.open(model) -> bumps lspDocOpenEpoch -> auto-upgrades!
+					session.track(trackedModel as any);
+					await Bun.sleep(20);
+					flush();
+					expect(seenOpenUpgrade[seenOpenUpgrade.length - 1]?.lexical).toHaveLength(1);
+					expect(seenOpenUpgrade[seenOpenUpgrade.length - 1]?.names).toHaveLength(1);
+				} finally {
+					disposeTrack();
+					session.untrack(trackedModel as any);
+				}
+
+				// 3. Mid-flight language toggle (ssl -> sql on .ds) inside searchableText MUST NOT use stale SSL language
+				let resolveLex!: (v: any) => void;
+				(session as any).lexicalTokens = () => new Promise((r) => (resolveLex = r));
+				(session as any).nameTokens = async () => [];
+				const dsModel = makeFakeModel("/ws/app/Orders.ds", "select ID -- OLD_TBL\nfrom ORDERS", "ssl");
+				const pending = searchableText(dsModel as any);
+				dsModel.setLanguageId("sql");
+				resolveLex([]);
+				const plainSql = await pending;
+				expect(plainSql).not.toContain("OLD_TBL");
+				expect(plainSql).toContain("from ORDERS");
+				expect(await sslFacts(dsModel as any)).toEqual(NO_FACTS);
+
+				// 4. Mid-flight LSP reset (epoch changes 1 -> 0) discards stale sslFacts answer
+				let resolveEpochLex!: (v: any) => void;
+				(session as any).lexicalTokens = () => new Promise((r) => (resolveEpochLex = r));
+				(session as any).nameTokens = async () => [];
+				const epochModel = makeFakeModel("/ws/app/EpochRace.ssl", "/* c;\nX := 1;", "ssl");
+				const pendingEpoch = sslFacts(epochModel as any);
+				session.reset();
+				flush();
+				resolveEpochLex([{ kind: "comment", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } } }]);
+				expect(await pendingEpoch).toEqual(NO_FACTS);
+			} finally {
+				live.restore();
+			}
+		} finally {
+			(session as any).lexicalTokens = origLex;
+			(session as any).nameTokens = origNames;
+		}
+	});
+
+	test("C2-3: .ref-sec-head-wrap hides .ref-count on hover/focus-within and onTreeKeyDown navigates cleanly from sibling .ref-sec-web [CTR-12] [REQ-04] [REQ-09]", async () => {
+		const css = readSrc("src/view/style.css");
+		expect(css).toMatch(/\.ref-sec-head-wrap:hover\s+\.ref-count[\s\S]*?\.ref-sec-head-wrap:focus-within\s+\.ref-count\s*\{[^}]*(visibility:\s*hidden|opacity:\s*0)/);
+
+		// Behavioral keyboard test from .ref-sec-web sibling button inside .ref-sec-head-wrap
+		const focusedRows: string[] = [];
+		const makeFakeRow = (rowKey: string) => ({
+			dataset: { row: rowKey },
+			isConnected: true,
+			focus: () => focusedRows.push(rowKey),
+			scrollIntoView: () => {},
+			closest: (sel: string) => (sel === "[data-row]" ? undefined : null),
+		});
+		const secGuidesRow = makeFakeRow("sec:guides");
+		const guideRow0 = makeFakeRow("guide:getting-started");
+		const secWebBtn = {
+			closest: (sel: string) => {
+				if (sel === "[data-row]") return null;
+				if (sel === ".ref-sec-head-wrap") return { querySelector: (q: string) => (q === "[data-row]" ? secGuidesRow : null) };
+				return null;
+			},
+		};
+		expect(resolveTreeRowElement(secWebBtn as any)).toBe(secGuidesRow as any);
+
+		const fakeTree = {
+			isConnected: true,
+			querySelectorAll: () => [secGuidesRow, guideRow0] as any,
+		};
+		let ctrl!: ReturnType<typeof createReferencePanelState>;
+		const dispose = createRoot((d) => {
+			ctrl = createReferencePanelState({ treeEl: () => fakeTree });
+			return d;
+		});
+		try {
+			flush();
+			// Expand Guides so ArrowDown from sec:guides (.ref-sec-web) steps into the first guide row
+			ctrl.toggleSection("guides");
+			flush();
+			const visible = ctrl.visibleTreeItems();
+			expect(visible[0]?.key).toBe("sec:guides");
+			expect(visible.length).toBeGreaterThan(1);
+			const nextGuideKey = visible[1]!.key;
+			guideRow0.dataset.row = nextGuideKey;
+
+			let arrowPrevented = false;
+			ctrl.onTreeKeyDown({
+				key: "ArrowDown",
+				target: secWebBtn,
+				ctrlKey: false,
+				metaKey: false,
+				altKey: false,
+				preventDefault: () => {
+					arrowPrevented = true;
+				},
+			} as any);
+			flush();
+			expect(arrowPrevented).toBe(true);
+			expect(focusedRows).toEqual([nextGuideKey]);
+			expect(ctrl.activeTreeKey()).toBe(nextGuideKey);
+
+			// Enter on .ref-sec-web MUST NOT be intercepted by tree navigation so the link button itself fires
+			let enterPrevented = false;
+			ctrl.onTreeKeyDown({
+				key: "Enter",
+				target: secWebBtn,
+				ctrlKey: false,
+				metaKey: false,
+				altKey: false,
+				preventDefault: () => {
+					enterPrevented = true;
+				},
+			} as any);
+			expect(enterPrevented).toBe(false);
+		} finally {
+			dispose();
+		}
+	});
+
+	test("C2-4: session.scratchLexical preserves uppercase compound .DS.TXT and .SSL.TXT extensions [REQ-16] [CTR-03] [CTR-08]", async () => {
+		const live = await startLiveSessionForTest({ experimental: { ssl: { lexicalTokens: 1 } } });
+		try {
+			const origReq = session.client.request;
+			(session.client as any).request = async (method: string, params: any) => {
+				live.sent.push({ method, params });
+				if (method === "ssl/lexicalTokens") return { tokens: [] };
+				return null;
+			};
+			try {
+				await searchableFileText("select ID -- OLD_TBL\nfrom ORDERS", "/ws/app/Query.DS.TXT");
+				await searchableFileText("/* note;\nA := 1;", "/ws/app/Script.SSL.TXT");
+			} finally {
+				(session.client as any).request = origReq;
+			}
+			const opens = live.sent
+				.filter((m) => m.method === "textDocument/didOpen")
+				.map((m) => String(m.params?.textDocument?.uri ?? ""));
+			expect(opens.some((u) => /\.ds\.txt$/i.test(u))).toBe(true);
+			expect(opens.some((u) => /\.ssl\.txt$/i.test(u))).toBe(true);
+		} finally {
+			live.restore();
+		}
+	});
+
+	test("C2-5: Reference closeDetail(true) and Markdown Read Assist lifecycle cancel focus/rAF cleanly on disposal with zero Solid 2 dev warnings [REQ-09] [REQ-11] [STATE-03] [STATE-06]", async () => {
+		const sampleEntry = buildReferenceEntries([{ label: "AAdd", kind: 3, detail: "AAdd(a, v)" }])[0]!;
+		const diags = await captureSolidDiagnostics(async () => {
+			// Part A: Reference closeDetail(true) disposed before microtask runs -> zero focus calls!
+			let filterFocused = 0;
+			let treeFocused = 0;
+			const connectedFilter = { isConnected: true, focus: () => filterFocused++ };
+			const connectedTree = {
+				isConnected: true,
+				querySelectorAll: () => [{ dataset: { row: `entry:${sampleEntry.key}` }, isConnected: true, focus: () => treeFocused++ }] as any,
+			};
+			let ctrl!: ReturnType<typeof createReferencePanelState>;
+			const disposeRef = createRoot((d) => {
+				ctrl = createReferencePanelState({ treeEl: () => connectedTree, filterEl: () => connectedFilter });
+				return d;
+			});
+			flush();
+			ctrl.setOpen(sampleEntry);
+			flush();
+			ctrl.closeDetail(true);
+			// Unmount BEFORE queued microtask runs!
+			disposeRef();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(treeFocused).toBe(0);
+			expect(filterFocused).toBe(0);
+
+			// Part A2: Mounted Reference with detached filterEl (isConnected: false) never focuses detached input
+			const detachedFilter = { isConnected: false, focus: () => filterFocused++ };
+			const emptyTree = { isConnected: false, querySelectorAll: () => [] as any };
+			let ctrl2!: ReturnType<typeof createReferencePanelState>;
+			const disposeRef2 = createRoot((d) => {
+				ctrl2 = createReferencePanelState({ treeEl: () => emptyTree, filterEl: () => detachedFilter });
+				return d;
+			});
+			try {
+				flush();
+				ctrl2.setOpen(sampleEntry);
+				flush();
+				ctrl2.closeDetail(true);
+				await Promise.resolve();
+				await Promise.resolve();
+				expect(filterFocused).toBe(0);
+			} finally {
+				disposeRef2();
+			}
+
+			// Part B: Markdown Read Assist lifecycle (onFocusOut microtask + overlay + toggle + disposal)
+			const prevRaf = globalThis.requestAnimationFrame;
+			const prevCaf = globalThis.cancelAnimationFrame;
+			let nextRafId = 1;
+			const queuedRafs = new Map<number, FrameRequestCallback>();
+			let rafScheduledCount = 0;
+			let rafCancelledCount = 0;
+			(globalThis as any).requestAnimationFrame = (cb: FrameRequestCallback) => {
+				const id = nextRafId++;
+				rafScheduledCount++;
+				queuedRafs.set(id, cb);
+				return id;
+			};
+			(globalThis as any).cancelAnimationFrame = (id: number) => {
+				if (queuedRafs.delete(id)) rafCancelledCount++;
+			};
+
+			try {
+				let applyCount = 0;
+				let clearCount = 0;
+				const [isRead, setIsRead] = createSignal(false);
+				const [enabled, setEnabled] = createSignal(true);
+				const [overlay, setOverlay] = createSignal(false);
+				let ra!: ReturnType<typeof createReadAssistLifecycle>;
+				const disposeRa = createRoot((d) => {
+					ra = createReadAssistLifecycle({
+						isRead,
+						enabled,
+						overlay,
+						apply: () => applyCount++,
+						clearDom: () => clearCount++,
+					});
+					return d;
+				});
+				flush();
+				expect(queuedRafs.size).toBe(1);
+				// Run scheduled rAF -> applies Read Assist cleanly
+				for (const [id, cb] of [...queuedRafs.entries()]) {
+					queuedRafs.delete(id);
+					cb(0);
+				}
+				expect(applyCount).toBe(1);
+
+				// Opening lightbox / mermaidBox clears immediately & cancels pending rAF
+				ra.scheduleReadAssist();
+				expect(queuedRafs.size).toBe(1);
+				setOverlay(true);
+				flush();
+				expect(queuedRafs.size).toBe(0);
+				expect(rafCancelledCount).toBeGreaterThanOrEqual(1);
+				expect(clearCount).toBeGreaterThanOrEqual(1);
+
+				// Closing overlay & toggling setting off clears immediately
+				setOverlay(false);
+				flush();
+				expect(queuedRafs.size).toBe(1);
+				setEnabled(false);
+				flush();
+				expect(queuedRafs.size).toBe(0);
+				setEnabled(true);
+				setIsRead(true);
+				flush();
+				expect(queuedRafs.size).toBe(1);
+
+				// Critical C2-5 race: onFocusOut calls scheduleReadAssistDeferred(), then tab unmounts BEFORE microtask!
+				const rafsBeforeDispose = rafScheduledCount;
+				ra.scheduleReadAssistDeferred();
+				disposeRa();
+				expect(ra.isDisposed()).toBe(true);
+				expect(queuedRafs.size).toBe(0);
+				await Promise.resolve();
+				await Promise.resolve();
+				// Zero new rAFs may be scheduled after disposal!
+				expect(rafScheduledCount).toBe(rafsBeforeDispose);
+				expect(queuedRafs.size).toBe(0);
+			} finally {
+				(globalThis as any).requestAnimationFrame = prevRaf;
+				(globalThis as any).cancelAnimationFrame = prevCaf;
+			}
+		});
+		expect(diags).toEqual([]);
+	});
+
+	test("C2-6: insertReferenceText blocks nested-RO subfolder inside writable Primary, Primary at index 1+ with RO sibling, stale live.path, and mismatched Monaco model; activeReadOnly tracks state.kindVersion [REQ-06] [CTR-05] [ERR-04]", () => {
+		// Multi-root with RO sibling at index 0, writable Primary at index 1, and nested-RO subfolder inside Primary
+		setWorkspace({
+			root: "/ws/primary",
+			name: "multi",
+			folders: [
+				{ path: "/ws/ro-lib", name: "ro-lib", primary: false, readOnly: true },
+				{ path: "/ws/primary", name: "primary", primary: true, readOnly: false },
+				{ path: "/ws/primary/frozen", name: "frozen", primary: false, readOnly: true },
+			],
+		});
+
+		// 1. Nested-RO file inside writable Primary -> blocked fail-closed!
+		const nestedRo = "/ws/primary/frozen/Locked.ssl";
+		const nestedModel = makeFakeModel(nestedRo, ":DECLARE x;");
+		const nestedMonaco = makeFakeMonaco(nestedModel, true);
+		editors[0] = nestedMonaco.editor;
+		documents.set(nestedRo, { path: nestedRo, model: nestedModel as any, language: "ssl", eol: "\n" } as any);
+		setState((s) => {
+			s.groups[0]!.tabs = [nestedRo];
+			s.groups[0]!.active = nestedRo;
+		});
+		flush();
+		expect(insertReferenceText("SQLExecute")).toBe(false);
+		expect(nestedMonaco.typed).toEqual([]);
+
+		// 1b. activeReadOnly() tracks state.kindVersion when a nested-RO doc flips binary -> text without changing activePath
+		let ctrl!: ReturnType<typeof createReferencePanelState>;
+		const dispose = createRoot((d) => {
+			ctrl = createReferencePanelState();
+			return d;
+		});
+		try {
+			flush();
+			expect(ctrl.activeReadOnly()).toBe(true);
+			documents.set(nestedRo, { path: nestedRo, model: nestedModel as any, binary: { size: 12 }, language: "ssl", eol: "\n" } as any);
+			setState((s) => {
+				s.kindVersion++;
+			});
+			flush();
+			expect(ctrl.activeReadOnly()).toBe(false);
+			documents.set(nestedRo, { path: nestedRo, model: nestedModel as any, language: "ssl", eol: "\n" } as any);
+			setState((s) => {
+				s.kindVersion++;
+			});
+			flush();
+			expect(ctrl.activeReadOnly()).toBe(true);
+		} finally {
+			dispose();
+		}
+
+		// 2. Writable Primary file, but stale activeLiveEditor still points at a DIFFERENT (or RO) file -> blocked!
+		const rwMd = "/ws/primary/docs/Guide.md";
+		const rwMdModel = makeFakeModel(rwMd, "# Guide", "markdown");
+		documents.set(rwMd, { path: rwMd, model: rwMdModel as any, language: "markdown", eol: "\n" } as any);
+		setState((s) => {
+			s.groups[0]!.tabs = [rwMd];
+			s.groups[0]!.active = rwMd;
+		});
+		flush();
+		const staleLiveInserted: string[] = [];
+		registerLiveEditor(0, { path: "/ws/primary/docs/Other.md", insertText: (t: string) => staleLiveInserted.push(t) } as any);
+		expect(insertReferenceText("AAdd")).toBe(false);
+		expect(staleLiveInserted).toEqual([]);
+		registerLiveEditor(0, undefined);
+
+		// 3. Writable Primary file, but Monaco editor still holds a DIFFERENT (mismatched) model -> blocked!
+		const rwSsl = "/ws/primary/src/Work.ssl";
+		const rwModel = makeFakeModel(rwSsl, "");
+		const mismatchedMonaco = makeFakeMonaco(nestedModel, true);
+		editors[0] = mismatchedMonaco.editor;
+		documents.set(rwSsl, { path: rwSsl, model: rwModel as any, language: "ssl", eol: "\n" } as any);
+		setState((s) => {
+			s.groups[0]!.tabs = [rwSsl];
+			s.groups[0]!.active = rwSsl;
+		});
+		flush();
+		expect(insertReferenceText("SQLExecute")).toBe(false);
+		expect(mismatchedMonaco.typed).toEqual([]);
+	});
+
+	test("C2-7: colourCode clears data-coloured stamp when element disconnects mid-await so reconnect re-colours cleanly; cmCodeHighlight bumps requestSeq when missing is empty [REQ-15] [STATE-07]", async () => {
+		let resolveColor!: (html: string) => void;
+		colorizeHandler = () => new Promise<string>((r) => (resolveColor = r));
+		const codeEl: any = {
+			classList: ["language-ssl"],
+			dataset: {},
+			textContent: ":RETURN .T.;\n",
+			innerHTML: "",
+			isConnected: true,
+		};
+		const root: any = { querySelectorAll: () => [codeEl] };
+		const firstRun = colourCode(root);
+		// Disconnect while colorize is in flight
+		codeEl.isConnected = false;
+		resolveColor('<span><span class="mtk1">:RETURN .T.;</span></span>');
+		await firstRun;
+		expect(codeEl.innerHTML).toBe("");
+		expect(codeEl.dataset.coloured).toBeUndefined();
+
+		// Reconnect at same themeVer -> next colourCode MUST colour it!
+		codeEl.isConnected = true;
+		colorizeHandler = async () => '<span><span class="mtk2">:RETURN .T.;</span></span>';
+		await colourCode(root);
+		expect(codeEl.innerHTML).toContain("mtk2");
+		expect(codeEl.dataset.coloured).toBe(`ssl@${currentThemeVersion()}`);
+
+		// Verify cmCodeHighlight cancels in-flight requestSeq when missing.length === 0
+		const cmHl = readSrc("src/view/editor/cmCodeHighlight.ts");
+		expect(cmHl).toMatch(/if \(missing\.length\) \{[\s\S]*?\} else \{\s*this\.requestSeq\+\+;/);
+	});
+
+	test("C2-8: describeElement short-circuits empty/whitespace names with zero LSP traffic [REQ-08] [ERR-05]", async () => {
+		let calls = 0;
+		const origWait = session.waitReady;
+		const origReq = session.request;
+		const origNotif = session.client.notify;
+		try {
+			(session as any).waitReady = async () => {
+				calls++;
+			};
+			(session as any).request = async () => {
+				calls++;
+				return { contents: "unexpected" };
+			};
+			(session.client as any).notify = () => {
+				calls++;
+			};
+			expect(await describeElement("", "/ws/app")).toBe("");
+			expect(await describeElement("   \t\n ", "/ws/app")).toBe("");
+			expect(calls).toBe(0);
+		} finally {
+			(session as any).waitReady = origWait;
+			(session as any).request = origReq;
+			(session.client as any).notify = origNotif;
+		}
 	});
 });

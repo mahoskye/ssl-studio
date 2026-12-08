@@ -487,7 +487,7 @@ export function IconButton(props: {
 
 /** From a filter box, Down goes into the first list below it in document order. Returns true when it did. */
 export function focusRowsBelow(from: Element): boolean {
-	const panel = from.closest(".panel-body");
+	const panel = from.closest(".panel-body") ?? from.closest(".problems-wrap") ?? from.closest("[data-rows-scope]");
 	if (!panel) return false;
 	const FOLLOWING = typeof Node !== "undefined" ? Node.DOCUMENT_POSITION_FOLLOWING : 4;
 	for (const list of panel.querySelectorAll<HTMLElement>("[data-rows]")) {

@@ -29,6 +29,7 @@ import { openStyleProfile } from "./StyleProfile";
 import { crowdedOut, movePanel, narrowHosted, narrowPanels, panelOn, resetOutlineActive, resetPlanPaletteActive, setNarrowHosted, showPanel, sideOf, toggleSide } from "./panels/registry";
 import { explorerDelete, explorerNewFile, explorerNewFolder, explorerRename, explorerRevealInFileManager, showInExplorer } from "./panels/Explorer";
 import { shouldLetSearchHandleAltKey } from "./panels/searchLines";
+import { requestTerminalFind } from "./panels/terminalBridge";
 import { insertTemplate } from "./panels/Palette";
 import { TEMPLATES } from "../shared/houseStyle";
 import { askAbout, attachFileToAgent } from "./agent/Agent";
@@ -141,6 +142,7 @@ import {
 	saveAll,
 	saveSetting,
 	workspaceFolders,
+	workspaceResetEpoch,
 	setState,
 	split,
 	state,
@@ -198,13 +200,13 @@ function toggleMaximizeBottom() {
 		s.bottomMaximized = !s.bottomMaximized;
 	});
 }
-const showBottom = (view: "problems" | "output" | "terminal" | "debug") => {
+const showBottom = (view: "problems" | "output" | "terminal" | "debug", opts?: { focus?: boolean }) => {
 	if (!snapshot(state).workspace) return notify("Open a folder first.");
 	setState((s) => {
 		s.bottomView = view;
 		s.settings.layout.bottom = true;
 	});
-	if (view === "terminal") {
+	if (view === "terminal" && opts?.focus !== false) {
 		void import("./panels/Terminal").then((t) => queueMicrotask(() => t.focusActiveTerminal()));
 	}
 };
@@ -703,7 +705,8 @@ export const commands: Command[] = [
 	} },
 	{ id: "terminal-find", label: "Terminal: Find", detail: "Search inside the active terminal output", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
-		showBottom("terminal");
+		requestTerminalFind();
+		showBottom("terminal", { focus: false });
 		void import("./panels/Terminal").then((t) => t.openTerminalFind());
 	} },
 	{ id: "graph", label: "Show Call graph", detail: "Again to go back to the editors", run: () => (!snapshot(state).workspace ? notify("Open a folder first.") : setState((s) => { s.centerView = s.centerView === "graph" ? "editors" : "graph"; })) },
@@ -1186,11 +1189,22 @@ async function copyCodeCitation(withExcerpt: boolean) {
 }
 
 async function askCommand() {
-	if (!state.workspace) return notify("Open a folder first.");
+	const startWs = snapshot(state).workspace;
+	if (!startWs) return notify("Open a folder first.");
+	const startKey = workspaceKey(startWs);
+	const startReset = workspaceResetEpoch();
+	const stillSame = () => {
+		if (workspaceResetEpoch() !== startReset) return false;
+		const curWs = snapshot(state).workspace;
+		if (!curWs) return false;
+		if (startKey && workspaceKey(curWs) === startKey) return true;
+		return canonical(curWs.root) === canonical(startWs.root);
+	};
 	const question = await ask("Ask the agent about the selection");
-	if (!question) return;
+	if (!question || !stillSame()) return;
 	showPanel("agent");
 	const { currentAgentContext } = await import("./agent/Agent");
+	if (!stillSame()) return;
 	const ctx = currentAgentContext();
 	await askAbout(question, true, ctx.includeWork, { ticket: ctx.ticket, workOptions: ctx.workOptions });
 }
@@ -2713,17 +2727,17 @@ const MAC_DEFAULT_KEYS: Record<string, string> = {
 	"ctrl+shift+_": "go-forward",
 	"cmd+-": "zoom-out",
 };
-const onMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
+const isMacPlatform = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
 
 export function defaultKeysForPlatform(mac: boolean): Record<string, string> {
 	return mac ? { ...Object.fromEntries(Object.entries(KEYS).filter(([key]) => !NOT_ON_A_MAC.has(key))), ...MAC_DEFAULT_KEYS } : KEYS;
 }
 
-export const DEFAULT_KEYS: Record<string, string> = defaultKeysForPlatform(onMac);
+export const DEFAULT_KEYS: Record<string, string> = defaultKeysForPlatform(isMacPlatform());
 
 /** The default shortcuts with the user's overrides ("" unbinds). */
 export function keymap(): Record<string, string> {
-	return effectiveKeys(DEFAULT_KEYS, state.settings.keys ?? {});
+	return effectiveKeys(defaultKeysForPlatform(isMacPlatform()), state.settings.keys ?? {});
 }
 
 /** A command's shortcuts as they are shown: "Ctrl+Shift+P", several joined by ", ". */
@@ -2740,7 +2754,7 @@ export const keysShownFor = (id: string) =>
 export function resolveCommandKey(
 	e: KeyPress,
 	map: Record<string, string>,
-	mac = onMac,
+	mac = isMacPlatform(),
 	overrides: Record<string, string> = {},
 ): { id: string | undefined; pressed: string[] } {
 	const pressed = keyNamesForPlatform(e, mac);
@@ -2779,6 +2793,7 @@ export function installKeys() {
 			// being recorded in Settings runs nothing.
 			// Never intercept IME composition or AltGr character typing.
 			if (e.isComposing || e.keyCode === 229 || modalOpen() || isModifierKey(e.key) || e.getModifierState?.("AltGraph")) return;
+			const onMac = isMacPlatform();
 			const pressed = keyNamesForPlatform(e, onMac);
 			const targetEl = e.target instanceof Element ? e.target : document.activeElement;
 			// The code editor's text, where its own keys work: not its find box or its rename box, which are within it.

@@ -6,7 +6,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Agent, extractNewMessages, failureText, UNGUARDED_TOOLS } from "../src/bun/agent";
+import { Agent, closeStdinQuietly, extractNewMessages, failureText, UNGUARDED_TOOLS } from "../src/bun/agent";
 import { extractReplyParts, type AgentRuntime } from "../src/bun/agentRuntime";
 import { AgentThreadsStore, clampEntryText } from "../src/bun/agentThreads";
 import { createBackend, type Host } from "../src/bun/backend";
@@ -39,7 +39,7 @@ const rootTmp = mkdtempSync(join(tmpdir(), "ssl-agent-assurance-"));
 const FAKE_BIN = [process.execPath, join(import.meta.dir, "fake-opencode.ts")];
 
 afterAll(() => {
-	rmSync(rootTmp, { recursive: true, force: true });
+	rmSync(rootTmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
 });
 
 function makeHost(notices: { kind: string; text: string }[] = []): Host {
@@ -1142,5 +1142,155 @@ describe("Public Repo, Secrets Hygiene & Source-Invariant Contracts (CTR-11, CTR
 		}
 		const specText = readFileSync(resolve(import.meta.dir, "..", "docs/features/agent-integration-and-tidy.md"), "utf8");
 		expect(specText).not.toMatch(/\bBAL-\d+\b/);
+	});
+});
+
+describe("Cycle 2 Pass 1 QA Backend Ratchets (C2-03, C2-05, C2-06)", () => {
+	test("[C2-03][REQ-01][CTR-06][STATE-01] backend.dispose() suppresses post-dispose agent events and blocks orphan opencode spawns raced with syncAgentConfig()", async () => {
+		await withDirs("c2-03-dispose-race", async (sandbox) => {
+			const folder = join(sandbox, "Proj");
+			mkdirSync(folder, { recursive: true });
+			const prevCmd = process.env.SSL_STUDIO_OPENCODE;
+			process.env.SSL_STUDIO_OPENCODE = JSON.stringify(FAKE_BIN);
+			const events: { name: string; payload: unknown }[] = [];
+			let disposeFired = false;
+			const postDisposeAgentEvents: unknown[] = [];
+			const host: Host = {
+				...makeHost(),
+				emit(name, payload) {
+					events.push({ name, payload });
+					if (disposeFired && name === "agent") postDisposeAgentEvents.push(payload);
+				},
+			};
+			try {
+				// (a) Starting opencode and disposing must emit ZERO `"agent"` status events after dispose starts.
+				const { api, dispose } = createBackend(host);
+				await api.openFolder(folder);
+				const st = (await api.agent("start", [])) as AgentStatus;
+				expect(st.state).toBe("ready");
+				disposeFired = true;
+				dispose();
+				await new Promise((r) => setTimeout(r, 40));
+				expect(postDisposeAgentEvents).toEqual([]);
+
+				// (b) Racing `api.agent("start", [])` with immediate `dispose()` must reject cleanly and never spawn an orphan.
+				const host2Events: unknown[] = [];
+				let disposed2 = false;
+				const { api: api2, dispose: dispose2 } = createBackend({
+					...host,
+					emit(name, payload) {
+						if (disposed2 && name === "agent") host2Events.push(payload);
+					},
+				});
+				await api2.openFolder(folder);
+				const startPromise = api2.agent("start", []);
+				disposed2 = true;
+				dispose2();
+				await expect(startPromise).rejects.toThrow(/disposed/i);
+				await new Promise((r) => setTimeout(r, 40));
+				expect(host2Events).toEqual([]);
+
+				// (c) Direct Agent instance rejects start/ask/models after dispose() without emitting events.
+				const directEvents: { type: string; data: unknown }[] = [];
+				const direct = new Agent((type, data) => directEvents.push({ type, data }), () => folder, FAKE_BIN);
+				direct.dispose();
+				const countAfterDispose = directEvents.length;
+				await expect(direct.call("start", [])).rejects.toThrow(/disposed/i);
+				await expect(direct.call("models", [])).rejects.toThrow(/disposed/i);
+				await expect(direct.call("ask", [{ text: "hi" }])).rejects.toThrow(/disposed/i);
+				expect(directEvents.length).toBe(countAfterDispose);
+			} finally {
+				if (prevCmd === undefined) delete process.env.SSL_STUDIO_OPENCODE;
+				else process.env.SSL_STUDIO_OPENCODE = prevCmd;
+			}
+		});
+	});
+
+	test("[C2-05][REQ-13][REQ-19][CTR-06][CTR-07] matchesExpectedWorkspace refuses stale plain-folder expectedRoot when a .ssl-workspace file owns a separate SQLite DB", async () => {
+		await withDirs("c2-05-ws-db-isolation", async (sandbox) => {
+			const folderA = join(sandbox, "PrimaryA");
+			const folderB = join(sandbox, "SecondaryB");
+			mkdirSync(folderA, { recursive: true });
+			mkdirSync(folderB, { recursive: true });
+			const { api: backend, dispose } = createBackend(makeHost());
+			try {
+				await backend.openFolder(folderA);
+				await backend.agentThreadSave(
+					{
+						id: "plain-thr",
+						title: "Plain folder thread",
+						updatedAt: 1000,
+						entries: [{ role: "user", text: "Plain folder note" }],
+					},
+					folderA,
+				);
+				await backend.addWorkspaceFolder(folderB);
+				const savedWs = await backend.saveWorkspaceAs(folderA, "isolated.ssl-workspace");
+				const wsFile = savedWs!.workspaceFile!;
+				await backend.agentThreadsClear(false, wsFile);
+				await backend.agentThreadSave(
+					{
+						id: "ws-thr",
+						title: "Workspace file thread",
+						updatedAt: 2000,
+						entries: [{ role: "user", text: "EQ-01 workspace note" }],
+					},
+					wsFile,
+				);
+
+				// Every stale plain-folder RPC passing `folderA` must fail closed and NEVER read/mutate `isolated.ssl-workspace`'s DB!
+				expect(await backend.agentThreadsList(folderA)).toEqual([]);
+				expect(await backend.agentThreadLoad("ws-thr", folderA)).toBeNull();
+				expect(await backend.agentThreadPin("ws-thr", true, folderA)).toBe(false);
+				expect(await backend.agentThreadDelete("ws-thr", folderA)).toBe(false);
+				expect(await backend.agentThreadsClear(false, folderA)).toBe(0);
+				await expect(
+					backend.agentThreadSave(
+						{ id: "stale-write", title: "Stale", updatedAt: 3000, entries: [{ role: "user", text: "Leak" }] },
+						folderA,
+					),
+				).rejects.toThrow(/workspace changed/i);
+				await expect(
+					backend.agentThreadsImportLegacy(
+						[{ id: "stale-legacy", title: "Legacy", updatedAt: 3000, entries: [{ role: "user", text: "Leak" }] }],
+						folderA,
+					),
+				).rejects.toThrow(/workspace changed/i);
+
+				// Saved `.ssl-workspace` DB remains intact and unmutated.
+				const currentList = await backend.agentThreadsList(wsFile);
+				expect(currentList.map((t) => t.id)).toEqual(["ws-thr"]);
+				expect(currentList[0]?.pinned).toBeFalsy();
+			} finally {
+				dispose();
+			}
+		});
+	});
+
+	test("[C2-06][REQ-01][REQ-20][ERR-02] closeStdinQuietly absorbs both synchronous throws and async EPIPE/BrokenPipe rejections", async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			expect(() => closeStdinQuietly(undefined)).not.toThrow();
+			expect(() =>
+				closeStdinQuietly({
+					end() {
+						throw new Error("sync EPIPE");
+					},
+				}),
+			).not.toThrow();
+			expect(() =>
+				closeStdinQuietly({
+					end() {
+						return Promise.reject(new Error("EPIPE: broken pipe"));
+					},
+				}),
+			).not.toThrow();
+			await new Promise((r) => setTimeout(r, 25));
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
 	});
 });

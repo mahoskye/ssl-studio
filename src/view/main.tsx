@@ -15,8 +15,9 @@ import { syncWorkspaceThreads } from "./agent/store";
 import { flushDebugPersistedState, hydrateActiveDebugSession, syncDebugWorkspace } from "./debug/store";
 import { canonical, keepUnsavedOnLeave, loadProject, loadRecentFilesForWorkspace, loadSettings, log, notify, notSavedText, refreshRecentFolders, reloadWithoutTabs, restoreTabs, saveAllUnasked, setState, state, unsavedPaths, workspaceKey } from "./state";
 import { applyFonts, applyTheme, resolveTheme, shapeEditorMenus } from "./themes/themes";
+import { errors } from "./errors";
 
-export const errors: string[] = [];
+export { errors };
 
 /**
  * An error nobody caught. It is kept for the self-test, written to Output and

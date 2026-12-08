@@ -102,15 +102,19 @@ def main():
     signal.signal(signal.SIGHUP, forward_term)
 
     in_buf = bytearray()
+    master_out = bytearray()
     stdin_open = True
     master_open = True
 
     while master_open:
-        watch = [master]
+        if term_sent_at[0] is not None and master_out:
+            master_out.clear()
+        rwatch = [master]
         if stdin_open:
-            watch.append(stdin_fd)
+            rwatch.append(stdin_fd)
+        wwatch = [master] if (master_out and term_sent_at[0] is None) else []
         try:
-            rlist, _, _ = select.select(watch, [], [], 0.1)
+            rlist, wlist, _ = select.select(rwatch, wwatch, [], 0.1)
         except InterruptedError:
             continue
         except OSError:
@@ -136,6 +140,7 @@ def main():
                 data = os.read(stdin_fd, 8192)
                 if not data:
                     stdin_open = False
+                    master_out.clear()
                     forward_term(None, None)
                 else:
                     in_buf.extend(data)
@@ -154,8 +159,8 @@ def main():
                             kind = msg.get("t")
                             if kind == "i":
                                 raw = base64.b64decode(msg.get("b", ""))
-                                if raw:
-                                    write_all(master, raw)
+                                if raw and term_sent_at[0] is None:
+                                    master_out.extend(raw)
                             elif kind == "r":
                                 c = max(20, min(400, int(msg.get("c", cols))))
                                 r = max(4, min(150, int(msg.get("r", rows))))
@@ -167,7 +172,19 @@ def main():
                 pass
             except OSError:
                 stdin_open = False
+                master_out.clear()
                 forward_term(None, None)
+
+        if master_open and master in wlist and master_out and term_sent_at[0] is None:
+            try:
+                n = os.write(master, master_out[:4096])
+                if n > 0:
+                    del master_out[:n]
+            except BlockingIOError:
+                pass
+            except OSError:
+                # Stop writing if the slave side closed; let the read path drain remaining output & observe EOF/EIO.
+                master_out.clear()
 
         if term_sent_at[0] is not None:
             try:

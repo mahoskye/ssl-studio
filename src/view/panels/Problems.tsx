@@ -2,11 +2,11 @@
 // promoted to the top as a normal collapsible file group with clean hairline
 // delineation from other project files, and single-bar header actions (ADR 0050).
 import { Icon, type IconName } from "../Icon";
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show, untrack } from "solid-js";
 import { monaco } from "../editor/monaco";
 import { docAuditData } from "../docAudit";
 import { diagnostics, type Diagnostic } from "../lsp/session";
-import { activePath, canonical, displayName, isInsideWorkspace, isUntitled, openFile, relativeInWorkspace, state } from "../state";
+import { activePath, canonical, displayName, isInsideWorkspace, isUntitled, onWorkspaceFullReset, openFile, relativeInWorkspace, state } from "../state";
 import { docIssueCode } from "../../shared/contextMenu";
 import { baseName, dirName } from "../../shared/paths";
 import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
@@ -59,7 +59,7 @@ export function problemRowKey(uri: string, d: Pick<Diagnostic, "line" | "column"
 	return `${uri}#${d.line}:${d.column}:${d.code ?? ""}:${d.message}`;
 }
 
-function collectMergedProblems(): { uri: string; path: string; canonPath: string; list: Diagnostic[] }[] {
+export function collectMergedProblems(): { uri: string; path: string; canonPath: string; list: Diagnostic[] }[] {
 	const byPath = new Map<string, { uri: string; path: string; canonPath: string; list: Diagnostic[] }>();
 	const seenKeys = new Set<string>();
 	for (const [uri, list] of Object.entries(diagnostics)) {
@@ -165,6 +165,45 @@ const setCurrentCollapsed = (next: boolean | ((v: boolean) => boolean)) => {
 };
 const problemsFilterBox = filterToggle(problemsQuery, setProblemsQuery);
 let lastProblemsRoot: string | undefined;
+let lastProblemsActivePath: string | null | undefined;
+
+const resetProblemsWorkspaceState = () => {
+	setProblemsScope("all");
+	setActiveFileOnly(false);
+	setSeverityFilter({ ...DEFAULT_SEVERITY_FILTER });
+	problemsFilterBox.clear();
+	dispatchFold({ type: "resetWorkspace" });
+};
+
+// Always clear module-level Problems filters & folds on full workspace resets (even while unmounted or same-Primary [A,B]->[A,C]).
+onWorkspaceFullReset(() => {
+	lastProblemsRoot = untrack(() => state.workspace?.root);
+	lastProblemsActivePath = undefined;
+	resetProblemsWorkspaceState();
+});
+
+/** Exposed Problems filter/fold state controller for deterministic reactive tests. */
+export const problemsPanelState = {
+	scope: problemsScope,
+	setScope: setProblemsScope,
+	activeFileOnly,
+	setActiveFileOnly,
+	severityFilter,
+	setSeverityFilter,
+	query: problemsQuery,
+	setQuery: setProblemsQuery,
+	filterBox: problemsFilterBox,
+	foldState,
+	dispatchFold,
+	viewMode,
+	setViewMode,
+	tableSort,
+	setTableSort,
+	reset: () => {
+		lastProblemsActivePath = undefined;
+		resetProblemsWorkspaceState();
+	},
+};
 
 const isDocDiag = (uri: string, d: Diagnostic): boolean => {
 	if (d.source === "docs") return true;
@@ -300,11 +339,8 @@ export function Problems() {
 		(root) => {
 			if (root !== lastProblemsRoot) {
 				lastProblemsRoot = root;
-				setProblemsScope("all");
-				setActiveFileOnly(false);
-				setSeverityFilter({ ...DEFAULT_SEVERITY_FILTER });
-				problemsFilterBox.clear();
-				dispatchFold({ type: "resetWorkspace" });
+				lastProblemsActivePath = undefined;
+				resetProblemsWorkspaceState();
 			}
 		},
 	);
@@ -320,9 +356,14 @@ export function Problems() {
 			if (shouldReset) setActiveFileOnly(false);
 		},
 	);
-	// When switching to a different active file, expand its group so its diagnostics are immediately visible.
-	createEffect(activePath, () => {
-		dispatchFold({ type: "activeFileChanged" });
+	// When switching to a different active file, expand its group so its diagnostics are immediately visible;
+	// remounting Problems on the same active file (e.g. Problems -> Output -> Problems) preserves collapsed state (C2P2-D2).
+	createEffect(activePath, (path) => {
+		if (path !== lastProblemsActivePath) {
+			const hadPrev = lastProblemsActivePath !== undefined;
+			lastProblemsActivePath = path;
+			if (hadPrev) dispatchFold({ type: "activeFileChanged" });
+		}
 	});
 	// When typing a new filter query, auto-expand file groups once so matches surface immediately;
 	// subsequent chevron clicks and Collapse All remain fully responsive while filtering (B2).
@@ -496,7 +537,9 @@ export function Problems() {
 						value={problemsQuery()}
 						onInput={setProblemsQuery}
 						onKeyDown={(e) => e.key === "ArrowDown" && focusRowsBelow(e.currentTarget) && e.preventDefault()}
-						onDismiss={(box) => focusRowsBelow(box)}
+						onDismiss={(box) => {
+							if (!focusRowsBelow(box)) box.closest(".problems-wrap")?.querySelector<HTMLElement>("[data-rows]")?.focus();
+						}}
 					/>
 					<Show when={activeFilterChips().length > 0}>
 						<div class="docs-filter-chips" role="group" aria-label="Active Problems filters">

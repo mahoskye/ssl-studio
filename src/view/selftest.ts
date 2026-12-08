@@ -7,7 +7,7 @@ import { baseEditorKeys, liveKeysNow, markdownKeysNow } from "./editor/editorKey
 import { activeLiveEditor } from "./editor/liveBridge";
 import { monaco } from "./editor/monaco";
 import { keysOf, rebind, unbind } from "./keys";
-import { errors } from "./main";
+import { errors } from "./errors";
 import { session, diagnostics } from "./lsp/session";
 import { procedureSpans } from "./plan/build";
 import { isPlanPath } from "./plan/model";
@@ -39,7 +39,7 @@ async function pictureParses(svg: SVGSVGElement): Promise<number> {
  * cleared, and is back on its own when the change is taken away. Saved as Settings saves it, to the self-test's
  * own settings, so the way from the setting to the editor is the app's own.
  */
-async function editorKeysCheck(editor: monaco.editor.IStandaloneCodeEditor): Promise<Record<string, unknown>> {
+export async function editorKeysCheck(editor: monaco.editor.IStandaloneCodeEditor): Promise<Record<string, unknown>> {
 	const base = baseEditorKeys();
 	if (!base) return { read: false };
 	const join = "editor.action.joinLines";

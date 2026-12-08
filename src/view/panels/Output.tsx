@@ -208,6 +208,10 @@ export function Output() {
 	const end = endFollower();
 
 	const entries = createMemo(visibleOutputEntries);
+	const selectedChannelMeta = createMemo(() => {
+		const ch = selectedChannel();
+		return ch === "all" ? null : OUTPUT_CHANNEL_MAP[ch];
+	});
 	const channelTotal = createMemo(() => {
 		const ch = selectedChannel();
 		return countOutputByChannel(state.outputEntries)[ch];
@@ -255,6 +259,13 @@ export function Output() {
 						placeholder="Filter output…"
 						value={outputQuery()}
 						onInput={setOutputQuery}
+						onKeyDown={(e) => {
+							if (e.key === "ArrowDown" && box) {
+								box.focus();
+								e.preventDefault();
+							}
+						}}
+						onDismiss={() => box?.focus()}
 					/>
 					<Show when={hiddenLevelChips().length > 0}>
 						<div class="docs-filter-chips" role="group" aria-label="Active Output level filters">
@@ -279,8 +290,9 @@ export function Output() {
 			<div
 				class={`output${wordWrap() ? " wrap" : " nowrap"}`}
 				role="log"
+				tabindex={0}
 				aria-live="off"
-				aria-label={selectedChannel() === "all" ? "All output logs" : `${OUTPUT_CHANNEL_MAP[selectedChannel() as keyof typeof OUTPUT_CHANNEL_MAP].label} output`}
+				aria-label={selectedChannelMeta() ? `${selectedChannelMeta()!.label} output` : "All output logs"}
 				ref={box}
 				onScroll={(e) => end.scrolled(e.currentTarget)}
 			>
@@ -292,22 +304,25 @@ export function Output() {
 								when={isOutputFiltering() && channelTotal() > 0}
 								fallback={
 									<Show
-										when={selectedChannel() !== "all"}
+										when={selectedChannelMeta()}
 										fallback={
 											<span class="output-empty">
 												Nothing here yet. Output keeps workspace events, language server logs, Agent &amp; MCP status, Git activity, and document audit summaries.
 											</span>
 										}
 									>
-										<span class="output-empty">
-											No entries in <strong>{OUTPUT_CHANNEL_MAP[selectedChannel() as keyof typeof OUTPUT_CHANNEL_MAP].label}</strong> yet.{" "}
-											{OUTPUT_CHANNEL_MAP[selectedChannel() as keyof typeof OUTPUT_CHANNEL_MAP].description}
-										</span>
-										<Show when={state.outputEntries.length > 0}>
-											<button type="button" class="link output-empty-link" onClick={() => setSelectedChannel("all")}>
-												Show All Channels ({state.outputEntries.length})
-											</button>
-										</Show>
+										{(meta) => (
+											<>
+												<span class="output-empty">
+													No entries in <strong>{meta().label}</strong> yet. {meta().description}
+												</span>
+												<Show when={state.outputEntries.length > 0}>
+													<button type="button" class="link output-empty-link" onClick={() => setSelectedChannel("all")}>
+														Show All Channels ({state.outputEntries.length})
+													</button>
+												</Show>
+											</>
+										)}
 									</Show>
 								}
 							>

@@ -25,7 +25,7 @@ import { DEFAULT_SQL_DIALECT, fixedSqlDialectFor, isSqlLanguage, sqlDialectInfo,
 import { isDataSourceName } from "../shared/lexicalTokens";
 import { sqlBodyStart } from "../shared/sqlDataSource";
 import { getPath, SERVER_DEFAULTS } from "../shared/styleProfile";
-import { session } from "./lsp/session";
+import { clearUriDiagnostics, diagnostics, session } from "./lsp/session";
 import { changedRanges, FORMAT_WHOLE_UP_TO, minimalReplace } from "./lsp/edits";
 import { ask, choose } from "./dialogs";
 import { closeComparison, closeReview, openReview } from "./editor/Review";
@@ -244,8 +244,14 @@ export const isInsideWorkspace = (path: string, ws: Workspace | null = state.wor
 
 // Hoisted `var` avoids ESM circular-init TDZ when panels register reset listeners at module load.
 var workspaceFullResetListeners: Set<() => void> | undefined;
+var wsFullResetEpoch: number | undefined;
 function getWorkspaceFullResetListeners(): Set<() => void> {
 	return (workspaceFullResetListeners ??= new Set());
+}
+
+/** Monotonic counter incremented on every full workspace switch/close (never on live multi-root edits). */
+export function workspaceResetEpoch(): number {
+	return wsFullResetEpoch ?? 0;
 }
 
 /** Registers a synchronous cleanup callback run on full workspace switch/close (never on live multi-root edits). */
@@ -256,6 +262,7 @@ export function onWorkspaceFullReset(listener: () => void): () => void {
 }
 
 function runWorkspaceFullResets() {
+	wsFullResetEpoch = (wsFullResetEpoch ?? 0) + 1;
 	for (const listener of getWorkspaceFullResetListeners()) {
 		try {
 			listener();
@@ -783,6 +790,7 @@ async function switchFolder(
 				session.setRoot(prevRoot, prevFolders);
 				resetChatSession(false);
 				runWorkspaceFullResets();
+				syncWorkspaceThreads(canonical(prevKey ?? prevRoot), prevKey ?? prevRoot, true);
 				syncDebugWorkspace(canonical(prevKey ?? prevRoot), prevRoot, true, prevKey ?? prevRoot);
 				void restartLsp();
 				const names = editedMeanwhile.length === 1 ? displayName(editedMeanwhile[0]!) : `${editedMeanwhile.length} files`;
@@ -808,7 +816,8 @@ async function hydrateOpenedWorkspace(workspace: Workspace, seq: number, prevKey
 	if (nextKey !== workspace.root) syncDebugWorkspace(canonical(nextKey), workspace.root, false, nextKey);
 	else syncDebugWorkspace(canonical(workspace.root), workspace.root);
 	if (prevKey && canonical(nextKey) === canonical(prevKey)) {
-		// Re-opening the same folder still clears backend agent & debug sessions via `workspaceChanged()`.
+		// Re-opening the same folder or switching [A, B] -> [A, C] still clears backend agent & debug sessions via `workspaceChanged()`.
+		syncWorkspaceThreads(canonical(nextKey), nextKey, true);
 		resetChatSession(false);
 		syncDebugWorkspace(canonical(nextKey), workspace.root, true, nextKey);
 	}
@@ -873,6 +882,33 @@ async function hydrateOpenedWorkspace(workspace: Workspace, seq: number, prevKey
 	await restoreTabs();
 }
 
+/** Disposes non-tabbed (`only-read`) models belonging to removed workspace folders and clears orphaned diagnostics outside `nextWs`. */
+function pruneRemovedFolderDocs(nextWs: Workspace) {
+	const cur = snapshot(state);
+	const tabbed = new Set<string>();
+	for (const g of cur.groups) {
+		for (const t of g.tabs) tabbed.add(t);
+	}
+	for (const [key, doc] of [...docs.entries()]) {
+		if (isUntitled(doc.path) || isInsideWorkspace(doc.path, nextWs)) continue;
+		if (tabbed.has(key) || cur.dirty[key]) continue;
+		docs.delete(key);
+		disposeDoc(doc);
+	}
+	const openUris = new Set<string>();
+	for (const key of tabbed) {
+		const d = docs.get(key);
+		if (d) openUris.add(d.model.uri.toString());
+	}
+	for (const uri of Object.keys(snapshot(diagnostics))) {
+		if (uri.startsWith("untitled:") || openUris.has(uri)) continue;
+		const path = monaco.Uri.parse(uri).fsPath;
+		if (!isInsideWorkspace(path, nextWs)) {
+			clearUriDiagnostics(uri);
+		}
+	}
+}
+
 /** Applies a live workspace update (add/remove/options/reorder/saveAs) and refreshes affected subsystems. */
 async function applyLiveWorkspaceChange(
 	nextWs: Workspace,
@@ -904,6 +940,7 @@ async function applyLiveWorkspaceChange(
 				}
 			}
 		}
+		pruneRemovedFolderDocs(nextWs);
 	}
 
 	// Update workspace debug key BEFORE pruning so saves pass the new workspaceId (never dropped by assertRoot)
@@ -2107,7 +2144,8 @@ function attachUntitledKept(kept: KeptText): boolean {
 function disposeDoc(doc: Doc) {
 	doc.validatorDispose?.();
 	doc.validatorDispose = undefined;
-	if (!doc.model.isDisposed()) doc.model.dispose();
+	if (doc.model?.uri) session.untrack(doc.model);
+	if (doc.model && !doc.model.isDisposed()) doc.model.dispose();
 }
 
 /**
@@ -3813,6 +3851,7 @@ export async function handleRemoteWorkspaceChange(
 		syncWorkspaceThreads(canonical(nextKey), nextKey);
 		syncDebugWorkspace(canonical(nextKey), workspace.root, false, nextKey);
 		if (prevKey && canonical(nextKey) === canonical(prevKey)) {
+			syncWorkspaceThreads(canonical(nextKey), nextKey, true);
 			resetChatSession(false);
 			syncDebugWorkspace(canonical(nextKey), workspace.root, true, nextKey);
 		}
@@ -3893,6 +3932,7 @@ export async function handleRemoteWorkspaceChange(
 		}
 	}
 	if (seq !== remoteWorkspaceSeq || foldersOpening > 0) return;
+	pruneRemovedFolderDocs(workspace);
 	if (strandedDirty.length) {
 		notify(`A folder was removed in another tab; unsaved tabs (${namesOf(strandedDirty)}) were kept open.`, "error");
 	}

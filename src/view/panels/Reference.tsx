@@ -3,7 +3,7 @@
 // (ADR 0003), organized by the published STARLIMS SSL Reference taxonomy
 // (https://mahoskye.github.io/starlims-ssl-reference/) with direct links to
 // full documentation, examples, and conceptual guides.
-import { createEffect, createMemo, createSignal, For, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
 import type { DocFile } from "../../shared/protocol";
 import {
 	buildReferenceEntries,
@@ -41,7 +41,7 @@ import { activeLiveEditor } from "../editor/liveBridge";
 import { review } from "../editor/Review";
 import { lspReadyEpoch, session } from "../lsp/session";
 import { docs } from "../project";
-import { activeDoc, isPathReadOnly, notify, openFile, state } from "../state";
+import { activeDoc, canonical, isPathReadOnly, notify, onWorkspaceFullReset, openFile, primaryFolder, state, workspaceResetEpoch } from "../state";
 import { focusRowsBelow, IconButton } from "./Rows";
 import { docsFolderGlob, searchFor } from "./Search";
 import { SectionSplitter } from "./SectionSplitter";
@@ -157,6 +157,15 @@ export function restoreFocusAfterDetailClose(
 	return "filter";
 }
 
+/** Resolves the `[data-row]` element governing a keyboard/focus target inside `.ref-tree` (including `.ref-sec-web` siblings). */
+export function resolveTreeRowElement(
+	target: { closest?: <E extends Element = Element>(selector: string) => E | null } | null | undefined,
+): HTMLElement | null {
+	const direct = target?.closest?.<HTMLElement>("[data-row]");
+	if (direct) return direct;
+	return target?.closest?.<HTMLElement>(".ref-sec-head-wrap")?.querySelector?.<HTMLElement>("[data-row]") ?? null;
+}
+
 /** Inserts a reference identifier into the active visible editable text editor, refusing Read-Only folders and non-text views. */
 export function insertReferenceText(label: string): boolean {
 	if (state.centerView !== "editors" || review()) {
@@ -164,7 +173,7 @@ export function insertReferenceText(label: string): boolean {
 		return false;
 	}
 	const doc = activeDoc();
-	if (!doc || doc.binary) {
+	if (!doc || doc.binary || !doc.model || doc.model.isDisposed()) {
 		notify(`Open an editable text file to insert ${label}.`);
 		return false;
 	}
@@ -174,13 +183,25 @@ export function insertReferenceText(label: string): boolean {
 	}
 	const live = activeLiveEditor();
 	if (live) {
+		if (isPathReadOnly(live.path)) {
+			notify("Cannot edit a file inside a read-only workspace folder.", "error");
+			return false;
+		}
+		if (canonical(live.path) !== canonical(doc.path)) {
+			notify(`Switch to an editable text view to insert ${label}.`);
+			return false;
+		}
 		live.insertText(label);
 		return true;
 	}
 	const editor = activeEditor();
 	const model = editor?.getModel();
-	if (!editor || !model || model.isDisposed() || !editor.getDomNode()?.offsetParent) {
+	if (!editor || !model || model.isDisposed() || model !== doc.model || !editor.getDomNode()?.offsetParent) {
 		notify(`Switch to an editable text view to insert ${label}.`);
+		return false;
+	}
+	if (model.uri?.fsPath && isPathReadOnly(model.uri.fsPath)) {
+		notify("Cannot edit a file inside a read-only workspace folder.", "error");
 		return false;
 	}
 	editor.focus();
@@ -189,12 +210,15 @@ export function insertReferenceText(label: string): boolean {
 }
 
 async function loadReference(root: string): Promise<ReferenceEntry[]> {
+	const startWsEpoch = workspaceResetEpoch();
 	await session.waitReady();
+	if (workspaceResetEpoch() !== startWsEpoch) return [];
 	const epoch = lspReadyEpoch();
 	const uri = nextReferenceScratchUri(root);
 	session.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text: "\n" } });
 	try {
 		const result = await session.request("textDocument/completion", { textDocument: { uri }, position: { line: 0, character: 0 } });
+		if (workspaceResetEpoch() !== startWsEpoch) return [];
 		const items = (result?.items ?? result ?? []) as any[];
 		const lspItems: LspReferenceCompletion[] = items
 			.filter((i) => LISTED_LSP_COMPLETION_KINDS.has(i.kind))
@@ -206,7 +230,7 @@ async function loadReference(root: string): Promise<ReferenceEntry[]> {
 			}));
 		return buildReferenceEntries(lspItems);
 	} finally {
-		if (shouldCloseReferenceScratch(uri, epoch, lspReadyEpoch(), state.lsp.state)) {
+		if (workspaceResetEpoch() === startWsEpoch && shouldCloseReferenceScratch(uri, epoch, lspReadyEpoch(), state.lsp.state)) {
 			session.client.notify("textDocument/didClose", { textDocument: { uri } });
 		}
 	}
@@ -226,10 +250,12 @@ async function describe(
 	const short = () => formatReferenceFallback(entry);
 	if (!entry.hoverProbe) return short();
 	const probe = entry.hoverProbe;
+	const startWsEpoch = workspaceResetEpoch();
 	let uri: string | null = null;
 	let epoch = 0;
 	try {
 		await session.waitReady();
+		if (workspaceResetEpoch() !== startWsEpoch) return short();
 		epoch = getEpoch();
 		uri = nextReferenceScratchUri(root);
 		session.client.notify("textDocument/didOpen", {
@@ -239,6 +265,7 @@ async function describe(
 			textDocument: { uri },
 			position: { line: probe.line, character: probe.character },
 		});
+		if (workspaceResetEpoch() !== startWsEpoch) return short();
 		const contents = hover?.contents;
 		const full = (Array.isArray(contents) ? contents : [contents])
 			.map((c: any) => (typeof c === "string" ? c : c?.value ?? ""))
@@ -247,7 +274,7 @@ async function describe(
 	} catch {
 		return short();
 	} finally {
-		if (shouldCloseReferenceScratch(uri, epoch, getEpoch(), state.lsp.state)) {
+		if (workspaceResetEpoch() === startWsEpoch && shouldCloseReferenceScratch(uri, epoch, getEpoch(), state.lsp.state)) {
 			session.client.notify("textDocument/didClose", { textDocument: { uri } });
 		}
 	}
@@ -257,25 +284,47 @@ async function describe(
 export const describeReferenceEntry = describe;
 
 /** The server's words on a built-in, for an agent that asked. */
-export const describeElement = (name: string, root: string) =>
-	describe({ label: name, hoverProbe: { text: name, line: 0, character: Math.min(1, Math.max(0, name.length - 1)) } }, root);
+export const describeElement = (name: string, root: string) => {
+	const trimmed = name.trim();
+	if (!trimmed) return Promise.resolve("");
+	return describe(
+		{ label: trimmed, hoverProbe: { text: trimmed, line: 0, character: Math.min(1, Math.max(0, trimmed.length - 1)) } },
+		root,
+	);
+};
 
-export function Reference() {
-	let treeEl: HTMLDivElement | undefined;
-	let filterEl: HTMLInputElement | undefined;
+/** Reactive Reference panel controller shared by `Reference()` and deterministic Solid 2.0.3 assurance tests. */
+export function createReferencePanelState(refs?: {
+	treeEl?: () => { isConnected?: boolean; querySelectorAll: <E extends Element = Element>(selector: string) => Iterable<E> } | undefined;
+	filterEl?: () => { isConnected?: boolean; focus: () => void } | undefined;
+}) {
+	let disposed = false;
+	onCleanup(() => {
+		disposed = true;
+	});
+
 	const [filter, setFilter] = createSignal("");
 	const [sectionFilter, setSectionFilter] = createSignal<ReferenceSectionId | "all">("all");
 	const [open, setOpen] = createSignal<ReferenceEntry | null>(null);
 	// At rest, keep Functions expanded so its 17 domain categories are immediately scannable while other sections stay compact.
 	const [folds, setFolds] = createSignal<ReferenceFoldState>(createReferenceFoldState());
 	const [activeTreeKey, setActiveTreeKey] = createSignal<string | null>(null);
+	const [wsResetTick, setWsResetTick] = createSignal(workspaceResetEpoch());
 
 	const clearOpen = () => setOpen(null);
-	const wsRoot = createMemo(() => state.workspace?.root);
+	const wsRoot = createMemo(() => primaryFolder()?.path ?? state.workspace?.root ?? "");
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			setWsResetTick(workspaceResetEpoch());
+			clearOpen();
+			setActiveTreeKey(null);
+		}),
+	);
 	createEffect(
 		() => wsRoot(),
 		() => {
 			clearOpen();
+			setActiveTreeKey(null);
 		},
 		{ defer: true },
 	);
@@ -301,6 +350,7 @@ export function Reference() {
 	};
 
 	const activeReadOnly = createMemo(() => {
+		void state.kindVersion;
 		const doc = activeDoc();
 		return Boolean(doc && !doc.binary && isPathReadOnly(doc.path));
 	});
@@ -308,11 +358,12 @@ export function Reference() {
 	const [reference, { refetch }] = createAsyncQuery(
 		() => {
 			const epoch = lspReadyEpoch();
-			const root = state.workspace?.root;
-			return state.lsp.state === "running" && epoch > 0 && root ? `${root}\0${epoch}` : false;
+			const root = wsRoot();
+			const reset = wsResetTick();
+			return state.lsp.state === "running" && epoch > 0 && root ? `${root}\0${epoch}\0${reset}` : false;
 		},
 		(key) => {
-			const root = key.slice(0, key.lastIndexOf("\0"));
+			const root = key.slice(0, key.indexOf("\0"));
 			return loadReference(root).then(
 				(entries) => ({ entries, error: "" }),
 				(e) => ({ entries: [] as ReferenceEntry[], error: String(e?.message ?? e) }),
@@ -326,15 +377,16 @@ export function Reference() {
 
 	const detailKey = createMemo(() => {
 		const cur = open();
-		const root = state.workspace?.root;
+		const root = wsRoot();
+		const reset = wsResetTick();
 		if (!cur || !root) return false as const;
-		if (!cur.hoverProbe) return `local\0${cur.key}`;
-		return `${root}\0${lspReadyEpoch()}\0${cur.key}`;
+		if (!cur.hoverProbe) return `local\0${reset}\0${cur.key}`;
+		return `${root}\0${lspReadyEpoch()}\0${reset}\0${cur.key}`;
 	});
 
 	const [details] = createAsyncQuery(detailKey, () => {
 		const cur = untrack(open);
-		const root = untrack(() => state.workspace?.root);
+		const root = untrack(wsRoot);
 		if (!cur || !root) return "";
 		return describe(cur, root).catch(() => formatReferenceFallback(cur));
 	});
@@ -420,7 +472,7 @@ export function Reference() {
 	});
 
 	const focusTreeKey = (rowKey: string): boolean => {
-		if (!focusConnectedTreeRow(treeEl, rowKey)) return false;
+		if (!focusConnectedTreeRow(refs?.treeEl?.(), rowKey)) return false;
 		setActiveTreeKey(rowKey);
 		return true;
 	};
@@ -430,11 +482,15 @@ export function Reference() {
 		setOpen(null);
 		if (restoreFocus && prev) {
 			queueMicrotask(() => {
+				if (disposed) return;
 				restoreFocusAfterDetailClose(
 					`entry:${prev.key}`,
 					focusTreeKey,
-					effectiveActiveTreeKey(),
-					() => filterEl?.focus(),
+					untrack(effectiveActiveTreeKey),
+					() => {
+						const filterInput = refs?.filterEl?.();
+						if (filterInput?.isConnected) filterInput.focus();
+					},
 				);
 			});
 		}
@@ -448,7 +504,7 @@ export function Reference() {
 		}
 		if (e.ctrlKey || e.metaKey || e.altKey) return;
 		const target = e.target as HTMLElement | null;
-		const rowEl = target?.closest<HTMLElement>("[data-row]");
+		const rowEl = resolveTreeRowElement(target);
 		if (!rowEl) return;
 		const inNestedControl = target !== rowEl;
 		if (inNestedControl && e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
@@ -468,6 +524,86 @@ export function Reference() {
 		const nextItem = items[step.index];
 		if (nextItem) focusTreeKey(nextItem.key);
 	};
+
+	return {
+		filter,
+		setFilter,
+		sectionFilter,
+		setSectionFilter,
+		open,
+		setOpen,
+		folds,
+		activeTreeKey,
+		setActiveTreeKey,
+		detailH,
+		resizeDetail,
+		resetDetail,
+		activeReadOnly,
+		reference,
+		refetch,
+		entries,
+		hasQuery,
+		isFiltering,
+		details,
+		silentDetailFallback,
+		shownDetailMarkdown,
+		sectionCounts,
+		shown,
+		tree,
+		visibleGuides,
+		relatedDocs,
+		relatedGuides,
+		isSectionExpanded,
+		isCategoryExpanded,
+		toggleSection,
+		toggleCategory,
+		collapseAll,
+		visibleTreeItems,
+		effectiveActiveTreeKey,
+		focusTreeKey,
+		closeDetail,
+		onTreeKeyDown,
+	};
+}
+
+export function Reference() {
+	let treeEl: HTMLDivElement | undefined;
+	let filterEl: HTMLInputElement | undefined;
+	const {
+		filter,
+		setFilter,
+		sectionFilter,
+		setSectionFilter,
+		open,
+		setOpen,
+		setActiveTreeKey,
+		detailH,
+		resizeDetail,
+		resetDetail,
+		activeReadOnly,
+		reference,
+		refetch,
+		entries,
+		isFiltering,
+		silentDetailFallback,
+		shownDetailMarkdown,
+		sectionCounts,
+		tree,
+		visibleGuides,
+		relatedDocs,
+		relatedGuides,
+		isSectionExpanded,
+		isCategoryExpanded,
+		toggleSection,
+		toggleCategory,
+		collapseAll,
+		effectiveActiveTreeKey,
+		closeDetail,
+		onTreeKeyDown,
+	} = createReferencePanelState({
+		treeEl: () => treeEl,
+		filterEl: () => filterEl,
+	});
 
 	const findInDocs = (label: string) => {
 		searchFor(label, { include: docsFolderGlob(), exclude: "" });
@@ -885,7 +1021,7 @@ export function Reference() {
 					data-rows=""
 					aria-label="SSL Reference catalog"
 					onFocusIn={(ev) => {
-						const row = (ev.target as HTMLElement | null)?.closest<HTMLElement>("[data-row]");
+						const row = resolveTreeRowElement(ev.target as HTMLElement | null);
 						if (row?.dataset.row) setActiveTreeKey(row.dataset.row);
 					}}
 					onKeyDown={onTreeKeyDown}
