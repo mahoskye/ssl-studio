@@ -296,7 +296,7 @@ export async function exportTableRowsToFile(opts: {
 		)
 	)?.trim();
 	if (!entered || opts.isDisposed() || state.workspace?.root !== startRoot || workspaceKey() !== startWsKey) return false;
-	const isAbs = entered.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(entered);
+	const isAbs = entered.startsWith("/") || entered.startsWith("\\") || /^[a-zA-Z]:[\\/]/.test(entered);
 	const baseDir = inWorkspace && root ? root : curDir;
 	const dest = isAbs ? entered : resolvePath(baseDir, entered);
 	if (isPathReadOnly(dest)) {

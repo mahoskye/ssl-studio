@@ -1110,20 +1110,22 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 					expect(dirtyModel.getValue()).toBe("id,status\nEQ-03,waiting\n");
 					expect(writes).toHaveLength(0);
 
-					// 4. Nested read-only subfolder inside writable Primary -> blocks without writing
-					const p4 = tableMod.exportTableRowsToFile({
-						path: srcCsv,
-						owningRoot: rootA,
-						headers: ["id"],
-						bodyRows: [["EQ-04"]],
-						hasHeader: true,
-						hasActiveFilters: false,
-						fmt: "csv",
-						isDisposed: () => false,
-					});
-					expect(await waitForDialog()).toBeTruthy();
-					finishDialog(roDest);
-					expect(await p4).toBe(false);
+					// 4. Nested read-only subfolder inside writable Primary -> blocks without writing (both absolute/Windows-rooted and relative)
+					for (const candidate of [roDest, "\\ws\\lab-a\\frozen\\blocked.csv", "frozen/blocked.csv"]) {
+						const p4 = tableMod.exportTableRowsToFile({
+							path: srcCsv,
+							owningRoot: rootA,
+							headers: ["id"],
+							bodyRows: [["EQ-04"]],
+							hasHeader: true,
+							hasActiveFilters: false,
+							fmt: "csv",
+							isDisposed: () => false,
+						});
+						expect(await waitForDialog()).toBeTruthy();
+						finishDialog(candidate);
+						expect(await p4).toBe(false);
+					}
 					expect(writes).toHaveLength(0);
 
 					// 5. Same-Primary [A, B] -> [A, C] switch mid-dialog -> aborts without writing
