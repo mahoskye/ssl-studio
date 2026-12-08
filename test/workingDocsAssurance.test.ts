@@ -46,6 +46,7 @@ import {
 import { checkTables, cellText, shownLength } from "../src/shared/docTables";
 import { addToFrontMatterList, frontMatter, frontMatterRefusal, one, withFrontMatter } from "../src/shared/frontMatter";
 import { mergeManifest } from "../src/shared/manifest";
+import { DESKTOP_EXPORT_MENU_COMMANDS, MUTATING_MENU_COMMANDS, PRIMARY_MUTATING_MENU_COMMANDS } from "../src/shared/menuBar";
 import {
 	CATALOG_FILES_MAX,
 	catalogItems,
@@ -108,7 +109,7 @@ afterEach(() => {
 	while (tempDirs.length) {
 		const dir = tempDirs.pop()!;
 		try {
-			rmSync(dir, { recursive: true, force: true });
+			rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
 		} catch {
 			// Best-effort temp cleanup
 		}
@@ -682,7 +683,7 @@ describe("5. Manual Catalogs, Optional Folder Catalogs, Doc Checks & Cached Audi
 		const project = await readProject(root);
 		const listed = await listDocs(files, project);
 		// Q4: docs/exports/ and docs/templates/ are excluded from sidebar listing
-		expect(listed.some((d) => d.path.includes("/exports/"))).toBe(false);
+		expect(listed.some((d) => d.path.replace(/\\/g, "/").includes("/exports/"))).toBe(false);
 
 		const audit = await docAudit(files, project, undefined, {
 			dirtyBuffers: { [specPath]: "---\ntitle: Rule\nstatus: draft\n---\n\n# Rule\n\nSee [Missing](#no-such-heading).\n" },
@@ -691,7 +692,7 @@ describe("5. Manual Catalogs, Optional Folder Catalogs, Doc Checks & Cached Audi
 		expect(audit.unusedAttachments.some((p) => p.endsWith("truly-orphan.png"))).toBe(true);
 		expect(audit.unusedAttachments.some((p) => p.endsWith("used-in-export.png"))).toBe(false);
 		// Q4: exports/ 5-column table did NOT trigger ADR 0008 table warning
-		expect(audit.issues.some((i) => i.path.includes("/exports/"))).toBe(false);
+		expect(audit.issues.some((i) => i.path.replace(/\\/g, "/").includes("/exports/"))).toBe(false);
 		// Dirty buffer broken anchor WAS detected live
 		expect(audit.issues.some((i) => i.kind === "anchor" && i.path === specPath)).toBe(true);
 
@@ -1126,4 +1127,369 @@ describe("9. Seeded Backend/Shared FSM — Project, Tickets, Manifest, Catalogs 
 		for (const p of createdTickets) expect(existsSync(p)).toBe(true);
 		expect(undone.removed.some((r) => r.includes("LIMS-"))).toBe(false);
 	}, 30_000);
+});
+
+// =============================================================================
+// 10. Cycle 2 Backend Nested-RO, Multi-Root & Capability Ratchets (C2-D1, D4, D5, D6, D7)
+// =============================================================================
+
+describe("10. Cycle 2 Backend Nested-RO, Multi-Root & Capability Ratchets", () => {
+	test("C2-D1 [REQ-01][CTR-06][ERR-02]: setupProject rejects atomically when any target lies in a nested RO folder, and setupUndo never removes RO files or mounted folder roots", async () => {
+		// Case 1: Writable Primary + nested RO subfolder targeted by project.toml `docs = "locked-docs/sub"`
+		const proj1 = makeTmp("ssl-c2d1-setup-");
+		mkdirSync(join(proj1, ".ssl-studio"), { recursive: true });
+		mkdirSync(join(proj1, "locked-docs"), { recursive: true });
+		writeFileSync(
+			join(proj1, ".ssl-studio", "project.toml"),
+			`[project]\nname = "Locked Docs"\n\n[folders]\ndocs = "locked-docs/sub"\n`,
+		);
+		const wsFile1 = join(proj1, "demo.ssl-workspace");
+		writeFileSync(
+			wsFile1,
+			JSON.stringify({
+				folders: [
+					{ path: proj1, name: "proj1", primary: true },
+					{ path: join(proj1, "locked-docs"), name: "locked-docs", readOnly: true },
+				],
+			}),
+		);
+		const b1 = createBackend(makeHost());
+		try {
+			await b1.api.openWorkspace(wsFile1);
+			await expect(b1.api.setupProject()).rejects.toThrow(/read-only/i);
+			// Atomic preflight: NOTHING written anywhere (neither README.md nor inside locked-docs)
+			expect(existsSync(join(proj1, "README.md"))).toBe(false);
+			expect(existsSync(join(proj1, "AGENTS.md"))).toBe(false);
+			expect(existsSync(join(proj1, "locked-docs", "sub", "INDEX.md"))).toBe(false);
+		} finally {
+			b1.dispose();
+		}
+
+		// Case 2: setupProject succeeds, then `docs/` is mounted as a nested RO workspace folder -> setupUndo keeps docs/INDEX.md AND preserves docs/ dir
+		const proj2 = makeTmp("ssl-c2d1-undo-ro-");
+		const b2 = createBackend(makeHost());
+		try {
+			await b2.api.openFolder(proj2);
+			const made = await b2.api.setupProject();
+			expect(made.length).toBeGreaterThanOrEqual(4);
+			const docsDir = join(proj2, "docs");
+			expect(existsSync(join(docsDir, "INDEX.md"))).toBe(true);
+			await b2.api.addWorkspaceFolder(docsDir, { readOnly: true });
+
+			const undone = await b2.api.setupUndo();
+			expect(undone.kept.some((p) => p.replace(/\\/g, "/") === "docs/INDEX.md")).toBe(true);
+			expect(undone.removed.some((p) => p.replace(/\\/g, "/") === "docs/INDEX.md")).toBe(false);
+			expect(existsSync(join(docsDir, "INDEX.md"))).toBe(true);
+			expect(existsSync(docsDir)).toBe(true);
+			expect(existsSync(join(proj2, "README.md"))).toBe(false);
+		} finally {
+			b2.dispose();
+		}
+
+		// Case 3: `docs/` is mounted as a WRITABLE nested workspace folder -> setupUndo removes docs/INDEX.md but NEVER rmdirs the mounted folder root!
+		const proj3 = makeTmp("ssl-c2d1-undo-root-");
+		const b3 = createBackend(makeHost());
+		try {
+			await b3.api.openFolder(proj3);
+			await b3.api.setupProject();
+			const docsDir = join(proj3, "docs");
+			await b3.api.addWorkspaceFolder(docsDir);
+
+			const undone = await b3.api.setupUndo();
+			expect(undone.removed.some((p) => p.replace(/\\/g, "/") === "docs/INDEX.md")).toBe(true);
+			expect(existsSync(join(docsDir, "INDEX.md"))).toBe(false);
+			expect(existsSync(docsDir)).toBe(true);
+		} finally {
+			b3.dispose();
+		}
+	});
+
+	test("C2-D6 [REQ-22][ERR-02][CTR-06][KNOB-04]: importDocFile and importDocxBytes skip attachments RO check for image-free imports, reject image-bearing imports before touching disk, and honor custom project.docs", async () => {
+		const root = makeTmp("ssl-c2d6-");
+		mkdirSync(join(root, ".ssl-studio"), { recursive: true });
+		mkdirSync(join(root, "handbook", "attachments"), { recursive: true });
+		mkdirSync(join(root, "handbook", "knowledge", "reference"), { recursive: true });
+		mkdirSync(join(root, "incoming"), { recursive: true });
+		writeFileSync(
+			join(root, ".ssl-studio", "project.toml"),
+			`[project]\nname = "Custom Handbook"\n\n[folders]\ndocs = "handbook"\n`,
+		);
+		const plainMdSrc = join(root, "incoming", "plain.md");
+		writeFileSync(plainMdSrc, "# Plain Note\n\nZero images.\n");
+		const plainHtmlSrc = join(root, "incoming", "plain.html");
+		writeFileSync(plainHtmlSrc, "<h1>Plain HTML</h1><p>No embedded images.</p>");
+		const imgHtmlSrc = join(root, "incoming", "with-img.html");
+		writeFileSync(imgHtmlSrc, `<h1>With Image</h1><img src="data:image/png;base64,${ONE_PX_PNG.toString("base64")}" />`);
+
+		const textOnlyDocx = markdownToDocx({ title: "No Images", markdown: "# Clean\n\nJust prose.\n", baseDir: root, workspaceRoot: root });
+		const textOnlyDocxSrc = join(root, "incoming", "clean.docx");
+		writeFileSync(textOnlyDocxSrc, textOnlyDocx);
+
+		const pngForDocx = join(root, "incoming", "dot.png");
+		writeFileSync(pngForDocx, ONE_PX_PNG);
+		const imgDocx = markdownToDocx({ title: "Has Image", markdown: "# Visual\n\n![Dot](dot.png)\n", baseDir: join(root, "incoming"), workspaceRoot: root });
+		const imgDocxSrc = join(root, "incoming", "visual.docx");
+		writeFileSync(imgDocxSrc, imgDocx);
+
+		const destDir = join(root, "handbook", "knowledge", "reference");
+		const attachDir = join(root, "handbook", "attachments");
+		const b = createBackend(makeHost());
+		try {
+			await b.api.openFolder(root);
+			await b.api.addWorkspaceFolder(attachDir, { readOnly: true });
+
+			// Image-free .md, .html, and .docx imports all succeed even while handbook/attachments is RO!
+			const rMd = await b.api.importDocFile({ sourcePath: plainMdSrc, destDir, onConflict: "overwrite" });
+			expect(rMd?.kind).toBe("md");
+			expect(rMd?.images).toEqual([]);
+			expect(existsSync(join(destDir, "plain.md"))).toBe(true);
+
+			const rHtml = await b.api.importDocFile({ sourcePath: plainHtmlSrc, destDir, onConflict: "overwrite" });
+			expect(rHtml?.kind).toBe("html");
+			expect(rHtml?.images).toEqual([]);
+			expect(existsSync(join(destDir, "plain.md"))).toBe(true);
+
+			const rDocx = await b.api.importDocFile({ sourcePath: textOnlyDocxSrc, destDir, onConflict: "overwrite" });
+			expect(rDocx?.kind).toBe("docx");
+			expect(rDocx?.images).toEqual([]);
+			expect(existsSync(join(destDir, "clean.md"))).toBe(true);
+
+			const rBytes = await b.api.importDocxBytes({
+				fileName: "bytes-clean.docx",
+				base64: Buffer.from(textOnlyDocx).toString("base64"),
+				destDir,
+				onConflict: "overwrite",
+			});
+			expect(rBytes.images).toEqual([]);
+			expect(existsSync(join(destDir, "bytes-clean.md"))).toBe(true);
+
+			// Image-bearing .docx and .html imports REJECT cleanly BEFORE writing destination .md!
+			await expect(b.api.importDocFile({ sourcePath: imgDocxSrc, destDir, onConflict: "overwrite" })).rejects.toThrow(/read-only/i);
+			expect(existsSync(join(destDir, "visual.md"))).toBe(false);
+
+			await expect(
+				b.api.importDocxBytes({
+					fileName: "bytes-visual.docx",
+					base64: Buffer.from(imgDocx).toString("base64"),
+					destDir,
+					onConflict: "overwrite",
+				}),
+			).rejects.toThrow(/read-only/i);
+			expect(existsSync(join(destDir, "bytes-visual.md"))).toBe(false);
+
+			await expect(b.api.importDocFile({ sourcePath: imgHtmlSrc, destDir, onConflict: "overwrite" })).rejects.toThrow(/read-only/i);
+			expect(existsSync(join(destDir, "with-img.md"))).toBe(false);
+
+			// Unlocking handbook/attachments allows image extraction directly into custom `handbook/attachments/` (NOT hardcoded `docs/attachments/`)
+			await b.api.setWorkspaceFolderOptions(attachDir, { readOnly: false });
+			const okVisual = await b.api.importDocFile({ sourcePath: imgDocxSrc, destDir, onConflict: "overwrite" });
+			expect(okVisual?.images.length).toBeGreaterThan(0);
+			expect(okVisual!.images[0]!.replace(/\\/g, "/")).toContain("/handbook/attachments/");
+			expect(existsSync(join(root, "docs", "attachments"))).toBe(false);
+		} finally {
+			b.dispose();
+		}
+	});
+
+	test("C2-D7 [REQ-17][CTR-06][STATE-06]: backend.linksTo scans Primary even when a nested subfolder is mounted as a workspace folder (and when Primary is at index 1+)", async () => {
+		const root = makeTmp("ssl-c2d7-");
+		mkdirSync(join(root, "docs", "specs"), { recursive: true });
+		mkdirSync(join(root, "design"), { recursive: true });
+		mkdirSync(join(root, "src"), { recursive: true });
+
+		const specPath = join(root, "docs", "specs", "auth.md");
+		writeFileSync(specPath, "---\ntitle: Auth Spec\n---\n\n# Auth Spec\n");
+		const readmePath = join(root, "README.md");
+		writeFileSync(readmePath, "# Lab\n\nSee [Auth](docs/specs/auth.md) for details.\n");
+		const planPath = join(root, "design", "auth.plan.json");
+		writeFileSync(
+			planPath,
+			JSON.stringify({
+				version: 1,
+				title: "Auth Flow",
+				nodes: [{ id: "n1", kind: "step", label: "Validate", docs: ["docs/specs/auth.md"] }],
+				edges: [],
+			}),
+		);
+		const sslPath = join(root, "src", "check.ssl");
+		writeFileSync(sslPath, "// Spec: docs/specs/auth.md\n:PROCEDURE CheckAuth;\n:RETURN .T.;\n");
+
+		// Mount nested `docs/` at index 0 and Primary `root` at index 1 (non-zero Primary index!)
+		const wsFile = join(root, "nested.ssl-workspace");
+		writeFileSync(
+			wsFile,
+			JSON.stringify({
+				folders: [
+					{ path: join(root, "docs"), name: "docs" },
+					{ path: root, name: "proj", primary: true },
+				],
+			}),
+		);
+		const b = createBackend(makeHost());
+		try {
+			await b.api.openWorkspace(wsFile);
+			const hits = await b.api.linksTo(specPath);
+			const normPaths = hits.map((h) => h.path.replace(/\\/g, "/"));
+			expect(normPaths.some((p) => p.endsWith("/README.md"))).toBe(true);
+			expect(normPaths.some((p) => p.endsWith("/design/auth.plan.json"))).toBe(true);
+			expect(normPaths.some((p) => p.endsWith("/src/check.ssl"))).toBe(true);
+			// No duplicate hits for identical (path, line, column, kind, href)
+			const unique = new Set(hits.map((h) => `${h.path.replace(/\\/g, "/").toLowerCase()}:${h.line}:${h.column}:${h.kind ?? "markdown"}:${h.href}`));
+			expect(unique.size).toBe(hits.length);
+		} finally {
+			b.dispose();
+		}
+	});
+
+	test("C2-D4 & C2-D5 [ERR-02][CTR-06][REQ-20][REQ-21]: docsExportCapabilities honors nested exportTargetReadOnly and menuBar exports Working Docs RO command sets", () => {
+		// Writable Primary + nested RO docs/exports: desktop blocks both text/HTML & docx; browser allows Blob text/HTML but blocks docx
+		expect(
+			docsExportCapabilities({
+				inApp: true,
+				primaryReadOnly: false,
+				workspaceSettingsReadOnly: false,
+				exportTargetReadOnly: true,
+			}),
+		).toEqual({
+			canWriteWorkspace: true,
+			canReadiness: true,
+			canCopyOrPrint: true,
+			canExportTextOrHtml: false,
+			canExportDocx: false,
+			canSetActiveTicket: true,
+		});
+		expect(
+			docsExportCapabilities({
+				inApp: false,
+				primaryReadOnly: false,
+				workspaceSettingsReadOnly: false,
+				exportTargetReadOnly: true,
+			}),
+		).toEqual({
+			canWriteWorkspace: true,
+			canReadiness: true,
+			canCopyOrPrint: true,
+			canExportTextOrHtml: true,
+			canExportDocx: false,
+			canSetActiveTicket: true,
+		});
+
+		// Shared MenuBar Working Docs RO command sets (C2-D5 & C2-P2-2)
+		for (const id of ["set-doc-status", "record-doc-approval", "link-doc-to-ticket"]) {
+			expect(MUTATING_MENU_COMMANDS.has(id), `MUTATING_MENU_COMMANDS includes ${id}`).toBe(true);
+		}
+		expect(PRIMARY_MUTATING_MENU_COMMANDS.has("set-doc-status")).toBe(false);
+		for (const id of [
+			"new-ticket",
+			"new-spec",
+			"new-plan",
+			"md-new-from-template",
+			"new-decision",
+			"new-question",
+			"new-table",
+			"import-tickets",
+			"import-legacy-doc",
+			"import-mermaid-plan",
+			"generate-schema-doc",
+			"generate-er-diagram",
+			"generate-test-protocol",
+			"closeout-ticket",
+			"update-catalogs",
+			"onboard-workspace",
+			"rename-tag",
+			"add-selection-to-registry",
+			"record-doc-approval",
+			"link-doc-to-ticket",
+			"export-docx",
+		]) {
+			expect(PRIMARY_MUTATING_MENU_COMMANDS.has(id), `PRIMARY_MUTATING_MENU_COMMANDS includes ${id}`).toBe(true);
+		}
+		for (const id of ["export-doc-html", "export-ticket-packet", "export-deployment-manifest", "export-release-bundle", "export-rtm"]) {
+			expect(DESKTOP_EXPORT_MENU_COMMANDS.has(id), `DESKTOP_EXPORT_MENU_COMMANDS includes ${id}`).toBe(true);
+		}
+	});
+
+	test("C2-P2-3 [REQ-22][ERR-02][CTR-06][KNOB-04]: importDocFile and importDocxBytes keep Primary project.docs attachments anchor even when a nested Primary subfolder is mounted", async () => {
+		const root = makeTmp("ssl-c2p23-");
+		mkdirSync(join(root, ".ssl-studio"), { recursive: true });
+		mkdirSync(join(root, "handbook", "attachments"), { recursive: true });
+		mkdirSync(join(root, "handbook", "reference"), { recursive: true });
+		mkdirSync(join(root, "incoming"), { recursive: true });
+		writeFileSync(
+			join(root, ".ssl-studio", "project.toml"),
+			`[project]\nname = "Nested Mount Handbook"\n\n[folders]\ndocs = "handbook"\n`,
+		);
+
+		const pngForDocx = join(root, "incoming", "dot.png");
+		writeFileSync(pngForDocx, ONE_PX_PNG);
+		const imgDocx = markdownToDocx({
+			title: "Nested Submount Visual",
+			markdown: "# Nested Visual\n\n![Dot](dot.png)\n",
+			baseDir: join(root, "incoming"),
+			workspaceRoot: root,
+		});
+		const imgDocxSrc = join(root, "incoming", "nested-visual.docx");
+		writeFileSync(imgDocxSrc, imgDocx);
+		const plainDocx = markdownToDocx({
+			title: "Nested Submount Clean",
+			markdown: "# Nested Clean\n\nNo images.\n",
+			baseDir: join(root, "incoming"),
+			workspaceRoot: root,
+		});
+		const plainDocxSrc = join(root, "incoming", "nested-clean.docx");
+		writeFileSync(plainDocxSrc, plainDocx);
+
+		const handbookDir = join(root, "handbook");
+		const attachDir = join(root, "handbook", "attachments");
+		const destDir = join(root, "handbook", "reference");
+
+		const b = createBackend(makeHost());
+		try {
+			await b.api.openFolder(root);
+			// Mount `handbook/` as a writable nested workspace folder (ownerOf(destDir) now points to handbook/, NOT root!)
+			await b.api.addWorkspaceFolder(handbookDir, { readOnly: false });
+			// And lock `handbook/attachments` as Read-Only!
+			await b.api.addWorkspaceFolder(attachDir, { readOnly: true });
+
+			// Image-free import still succeeds into handbook/reference
+			const cleanRes = await b.api.importDocFile({ sourcePath: plainDocxSrc, destDir, onConflict: "overwrite" });
+			expect(cleanRes?.images).toEqual([]);
+			expect(existsSync(join(destDir, "nested-clean.md"))).toBe(true);
+
+			// Image-bearing imports MUST still resolve to Primary `<root>/handbook/attachments` (NOT rogue `<root>/handbook/docs/attachments`) and reject RO!
+			await expect(b.api.importDocFile({ sourcePath: imgDocxSrc, destDir, onConflict: "overwrite" })).rejects.toThrow(/read-only/i);
+			expect(existsSync(join(destDir, "nested-visual.md"))).toBe(false);
+			expect(existsSync(join(handbookDir, "docs", "attachments"))).toBe(false);
+
+			await expect(
+				b.api.importDocxBytes({
+					fileName: "nested-bytes.docx",
+					base64: Buffer.from(imgDocx).toString("base64"),
+					destDir,
+					onConflict: "overwrite",
+				}),
+			).rejects.toThrow(/read-only/i);
+			expect(existsSync(join(destDir, "nested-bytes.md"))).toBe(false);
+			expect(existsSync(join(handbookDir, "docs", "attachments"))).toBe(false);
+
+			// Unlocking handbook/attachments extracts images into `<root>/handbook/attachments/` and NEVER creates `<root>/handbook/docs/attachments/`
+			await b.api.setWorkspaceFolderOptions(attachDir, { readOnly: false });
+			const okFile = await b.api.importDocFile({ sourcePath: imgDocxSrc, destDir, onConflict: "overwrite" });
+			expect(okFile?.images.length).toBeGreaterThan(0);
+			expect(okFile!.images[0]!.replace(/\\/g, "/")).toContain("/handbook/attachments/");
+			expect(existsSync(join(handbookDir, "docs", "attachments"))).toBe(false);
+
+			const okBytes = await b.api.importDocxBytes({
+				fileName: "nested-bytes.docx",
+				base64: Buffer.from(imgDocx).toString("base64"),
+				destDir,
+				onConflict: "overwrite",
+			});
+			expect(okBytes.images.length).toBeGreaterThan(0);
+			expect(okBytes.images[0]!.replace(/\\/g, "/")).toContain("/handbook/attachments/");
+			expect(existsSync(join(handbookDir, "docs", "attachments"))).toBe(false);
+		} finally {
+			b.dispose();
+		}
+	});
 });

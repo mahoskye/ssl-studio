@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from "bun:test";
+import { afterAll, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createEffect, createMemo, createRoot, createSignal, flush, untrack } from "solid-js";
@@ -7,6 +7,10 @@ import { createDraft } from "../src/view/draft";
 import type { PreviewTarget } from "../src/view/plan/PlanCodeDrilldown";
 
 // Minimal headless browser & Monaco shims so pure exported helpers from .tsx views can be imported cleanly.
+const SHIM_KEYS = ["localStorage", "window", "document", "self"] as const;
+const savedShimDescriptors = new Map<string, PropertyDescriptor | undefined>();
+for (const key of SHIM_KEYS) savedShimDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+
 const storage = new Map<string, string>();
 if (typeof (globalThis as any).localStorage === "undefined") {
 	(globalThis as any).localStorage = {
@@ -38,6 +42,15 @@ if (typeof (globalThis as any).document === "undefined") {
 if (typeof (globalThis as any).self === "undefined") {
 	(globalThis as any).self = globalThis;
 }
+
+afterAll(() => {
+	storage.clear();
+	for (const key of SHIM_KEYS) {
+		const desc = savedShimDescriptors.get(key);
+		if (desc) Object.defineProperty(globalThis, key, desc);
+		else delete (globalThis as any)[key];
+	}
+});
 
 const makeUri = (scheme: string, fsPath: string) => {
 	const normalized = fsPath.replace(/\\/g, "/");

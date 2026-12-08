@@ -3,7 +3,7 @@ import { openInSystemApp, revealPathInFileManager, systemPrefersDark } from "./s
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { existsSync, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
-import type { BackendApi, BackendEvents, HistoryStats, Info, KeptText, LspState, SnapshotSource, Workspace, WorkspaceGitRepo } from "../shared/protocol";
+import type { BackendApi, BackendEvents, HistoryStats, Info, KeptText, LinkTo, LspState, SnapshotSource, Workspace, WorkspaceGitRepo } from "../shared/protocol";
 import { linkWritten } from "../shared/docLinks";
 import { htmlToMarkdown, openTags } from "../shared/htmlToMarkdown";
 import { isWorkspaceFilePath, sameWorkspaceId } from "../shared/workspaceFile";
@@ -1319,13 +1319,18 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		setupProject: async () => {
 			const ws = need();
 			ws.assertWritable(ws.root);
-			return setupProject(ws.root);
+			return setupProject(ws.root, false, {
+				assertWritable: (targetPath) => ws.assertWritable(targetPath),
+			});
 		},
 		setupPreview: async () => setupProject(need().root, true),
 		setupUndo: async () => {
 			const ws = need();
 			ws.assertWritable(ws.root);
-			return undoSetup(ws.root);
+			return undoSetup(ws.root, {
+				isReadOnly: (targetPath) => ws.isReadOnly(targetPath),
+				holdsRoot: (dirPath) => ws.holdsRoot(dirPath),
+			});
 		},
 		unsavedChanged: async (count) => {
 			if (closing) return;
@@ -1503,8 +1508,23 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			}
 
 			const destDir = ws.assertWritable(request.destDir);
+			const inPrimary = (() => {
+				try {
+					ws.primary.files.inside(destDir);
+					return true;
+				} catch {
+					return false;
+				}
+			})();
 			const destOwnerRoot = ws.ownerOf(destDir).path;
-			const attachDir = ws.assertWritable(request.attachmentsDir ? request.attachmentsDir : join(destOwnerRoot, "docs", "attachments"));
+			const resolveAttachDir = async (): Promise<string> => {
+				if (request.attachmentsDir) return ws.assertWritable(request.attachmentsDir);
+				if (inPrimary) {
+					const docsDir = (await readProject(ws.root)).docs || "docs";
+					return ws.assertWritable(join(ws.root, docsDir, "attachments"));
+				}
+				return ws.assertWritable(join(destOwnerRoot, "docs", "attachments"));
+			};
 			const kind: "docx" | "html" | "md" = ext === ".docx" ? "docx" : ext === ".html" || ext === ".htm" ? "html" : "md";
 			const rawStem = basename(src, extname(src)).replace(/[\\/:*?"<>|]+/g, "-").trim() || "imported";
 			const baseDestPath = ws.assertWritable(join(destDir, `${rawStem}.md`));
@@ -1527,6 +1547,29 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			// Overwrite it took the place of the Markdown that was there, after a history snapshot nobody asked for.
 			const docx = kind === "docx" ? (parseDocxToMarkdown(new Uint8Array(await Bun.file(src).arrayBuffer()), basename(src)) as ReturnType<typeof parseDocxToMarkdown> & { warnings?: string[] }) : null;
 			if (disposed || workspace !== ws) return null;
+
+			const DATA_SRC_RE =
+				/(\bsrc\s*=\s*)(?:"data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,([^"]+)"|'data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,([^']+)'|data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,([^\s>]+))/i;
+			const rawText = kind === "docx" ? "" : decode(new Uint8Array(await Bun.file(src).arrayBuffer())).text;
+			if (disposed || workspace !== ws) return null;
+
+			let attachDir: string | null = null;
+			if (docx && docx.images.length > 0) {
+				attachDir = await resolveAttachDir();
+				if (disposed || workspace !== ws) return null;
+			} else if (kind === "html") {
+				let hasHtmlImages = false;
+				for (const m of openTags(rawText, "img")) {
+					if (DATA_SRC_RE.test(m.tag)) {
+						hasHtmlImages = true;
+						break;
+					}
+				}
+				if (hasHtmlImages) {
+					attachDir = await resolveAttachDir();
+					if (disposed || workspace !== ws) return null;
+				}
+			}
 
 			let destPath = baseDestPath;
 			if (pathTaken(baseDestPath)) {
@@ -1553,12 +1596,14 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				const parsed = docx;
 				let md = parsed.markdown;
 				if (parsed.images.length) {
+					const targetAttachDir = attachDir ?? (await resolveAttachDir());
+					if (disposed || workspace !== ws) return null;
 					for (const img of parsed.images) {
 						if (disposed || workspace !== ws) return null;
 						const safeImg = `${rawStem}-${img.name.replace(/[^A-Za-z0-9._-]+/g, "-")}`;
 						const imgExt = extname(safeImg);
 						const imgStem = imgExt ? safeImg.slice(0, -imgExt.length) : safeImg;
-						const imgPath = reserveUniquePath(attachDir, imgStem, imgExt, reservedImgs);
+						const imgPath = reserveUniquePath(targetAttachDir, imgStem, imgExt, reservedImgs);
 						const finalName = basename(imgPath);
 						await ws.writeBytes(imgPath, img.bytes);
 						if (disposed || workspace !== ws) return null;
@@ -1571,12 +1616,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				return { path: destPath, images: savedImages, kind: "docx", ...(parsed.warnings?.length ? { warnings: parsed.warnings } : {}) };
 			}
 
-			const rawBytes = new Uint8Array(await Bun.file(src).arrayBuffer());
-			if (disposed || workspace !== ws) return null;
-			const rawText = decode(rawBytes).text;
 			if (kind === "html") {
-				const DATA_SRC_RE =
-					/(\bsrc\s*=\s*)(?:"data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,([^"]+)"|'data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,([^']+)'|data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,([^\s>]+))/i;
 				const EXT_MAP: Record<string, string> = {
 					png: ".png",
 					jpeg: ".jpg",
@@ -1598,10 +1638,12 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					rewritten += rawText.slice(lastIdx, idx);
 					const srcMatch = DATA_SRC_RE.exec(tag);
 					if (srcMatch) {
+						const targetAttachDir = attachDir ?? (attachDir = await resolveAttachDir());
+						if (disposed || workspace !== ws) return null;
 						const subtype = (srcMatch[2] ?? srcMatch[4] ?? srcMatch[6] ?? "png").toLowerCase();
 						const b64 = (srcMatch[3] ?? srcMatch[5] ?? srcMatch[7] ?? "").replace(/\s+/g, "");
 						const imgExt = EXT_MAP[subtype] ?? ".png";
-						const imgPath = reserveUniquePath(attachDir, `${rawStem}-image-${++imgIdx}`, imgExt, reservedImgs);
+						const imgPath = reserveUniquePath(targetAttachDir, `${rawStem}-image-${++imgIdx}`, imgExt, reservedImgs);
 						const imgBytes = decodeBase64Capped(b64, IMPORT_MAX_BYTES, basename(imgPath));
 						await ws.writeBytes(imgPath, imgBytes);
 						if (disposed || workspace !== ws) return null;
@@ -1628,8 +1670,23 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const ws = need();
 			const bytes = decodeBase64Capped(request.base64, IMPORT_MAX_BYTES, request.fileName || "document.docx");
 			const destDir = ws.assertWritable(request.destDir);
+			const inPrimary = (() => {
+				try {
+					ws.primary.files.inside(destDir);
+					return true;
+				} catch {
+					return false;
+				}
+			})();
 			const destOwnerRoot = ws.ownerOf(destDir).path;
-			const attachDir = ws.assertWritable(request.attachmentsDir ? request.attachmentsDir : join(destOwnerRoot, "docs", "attachments"));
+			const resolveAttachDir = async (): Promise<string> => {
+				if (request.attachmentsDir) return ws.assertWritable(request.attachmentsDir);
+				if (inPrimary) {
+					const docsDir = (await readProject(ws.root)).docs || "docs";
+					return ws.assertWritable(join(ws.root, docsDir, "attachments"));
+				}
+				return ws.assertWritable(join(destOwnerRoot, "docs", "attachments"));
+			};
 			const ext = extname(request.fileName);
 			const rawStem = basename(request.fileName, ext).replace(/[\\/:*?"<>|]+/g, "-").trim() || "imported";
 			const baseDestPath = ws.assertWritable(join(destDir, `${rawStem}.md`));
@@ -1649,6 +1706,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 
 			// Read before anything is asked or touched, as in `importDocFile`: what is not a Word document fails here.
 			const parsed = parseDocxToMarkdown(bytes, request.fileName || "document.docx") as ReturnType<typeof parseDocxToMarkdown> & { warnings?: string[] };
+			const attachDir = parsed.images.length > 0 ? await resolveAttachDir() : null;
+			if (disposed || workspace !== ws) throw new Error("workspace closed");
 
 			let destPath = baseDestPath;
 			if (pathTaken(baseDestPath)) {
@@ -1674,12 +1733,14 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const savedImages: string[] = [];
 			const reservedImgs = new Set<string>();
 			if (parsed.images.length) {
+				const targetAttachDir = attachDir ?? (await resolveAttachDir());
+				if (disposed || workspace !== ws) throw new Error("workspace closed");
 				for (const img of parsed.images) {
 					if (disposed || workspace !== ws) throw new Error("workspace closed");
 					const safeImg = `${rawStem}-${img.name.replace(/[^A-Za-z0-9._-]+/g, "-")}`;
 					const imgExt = extname(safeImg);
 					const imgStem = imgExt ? safeImg.slice(0, -imgExt.length) : safeImg;
-					const imgPath = reserveUniquePath(attachDir, imgStem, imgExt, reservedImgs);
+					const imgPath = reserveUniquePath(targetAttachDir, imgStem, imgExt, reservedImgs);
 					const finalName = basename(imgPath);
 					await ws.writeBytes(imgPath, img.bytes);
 					if (disposed || workspace !== ws) throw new Error("workspace closed");
@@ -1701,7 +1762,35 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		},
 		tomlProblem: async (text) => tomlProblem(text),
 		formatDocument: (request) => formatDocument(request, workspace?.findOwner(request.path)?.path ?? workspace?.root ?? null),
-		linksTo: async (path) => linksTo(need().primary.files, path),
+		linksTo: async (path) => {
+			const ws = need();
+			// Scan every workspace folder containing `path` (Primary first) so nested roots
+			// never blind rename link-following to links in Primary README, plans, schema, or code.
+			const containing = ws.folders.filter((folder) => {
+				try {
+					folder.files.inside(path);
+					return true;
+				} catch {
+					return false;
+				}
+			});
+			const rootsToScan = containing.length
+				? [...containing.filter((f) => f === ws.primary), ...containing.filter((f) => f !== ws.primary)]
+				: [ws.primary];
+			if (rootsToScan.length === 1) return linksTo(rootsToScan[0]!.files, path);
+			const out: LinkTo[] = [];
+			const seen = new Set<string>();
+			for (const folder of rootsToScan) {
+				if (disposed || workspace !== ws) break;
+				for (const hit of await linksTo(folder.files, path)) {
+					const k = `${fileKey(hit.path)}:${hit.line}:${hit.column}:${hit.kind ?? "markdown"}:${hit.href}`;
+					if (seen.has(k)) continue;
+					seen.add(k);
+					out.push(hit);
+				}
+			}
+			return out;
+		},
 		namesIn: async () => namesIn(need().primary.files),
 		settings: (folderRoot) => settings.load(folderRoot),
 		saveSettings: async (scope, patch, folderRoot) => {

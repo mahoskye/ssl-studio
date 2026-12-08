@@ -45,7 +45,7 @@ import { MenuBar } from "./MenuBar";
 import { useNavigation } from "./navigation";
 import { StatusBar } from "./StatusBar";
 import { applyFonts, applyTheme, resolveTheme } from "./themes/themes";
-import { activePath, dismiss, displayName, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isPrimaryReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, openFolder, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
+import { activePath, dismiss, displayName, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isPrimaryReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, onWorkspaceFullReset, openFolder, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
 import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, loadOutlineMemory, loadPlanPaletteMemory, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, sideOf, togglePanel } from "./panels/registry";
 import { transitionOutlineAvailability, transitionPanelAvailability } from "./panels/outlineState";
 import { Welcome } from "./Welcome";
@@ -556,21 +556,37 @@ export function App() {
 		},
 	);
 	// Keep Call Graph mounted once opened in the current workspace so pan/zoom, folds, focus, and impact state survive jumps to code/docs.
+	// Full workspace resets (`onWorkspaceFullReset`) tear down and clear mounted state (including same-key resets like A -> A or [A, B] -> [A, C]),
+	// while live mutations changing `workspaceKey()` (Save Workspace As…, Primary promotion) keep an active Call Graph mounted instead of blanking.
 	const [graphMounted, setGraphMounted] = createSignal(false);
+	const [graphInstance, setGraphInstance] = createSignal(1);
 	const workspaceRoot = createMemo(() => workspaceKey() || state.workspace?.root);
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			setGraphMounted(false);
+			setGraphInstance((v) => v + 1);
+			resetGraphState();
+			setNarrowHosted(null);
+			setNarrowOpenedLeft(false);
+		}),
+	);
 	createEffect(
 		() => workspaceRoot(),
 		() => {
-			setGraphMounted(false);
+			if (!untrack(() => Boolean(state.workspace) && state.centerView === "graph")) {
+				setGraphMounted(false);
+				setGraphInstance((v) => v + 1);
+			}
 			resetGraphState();
 			setNarrowHosted(null);
 			setNarrowOpenedLeft(false);
 		},
+		{ defer: true },
 	);
 	createEffect(
-		() => Boolean(state.workspace) && state.centerView === "graph",
-		(showGraph) => {
-			if (showGraph) setGraphMounted(true);
+		() => ({ show: Boolean(state.workspace) && state.centerView === "graph", gen: graphInstance() }),
+		({ show }) => {
+			if (show) setGraphMounted(true);
 		},
 	);
 	const layout = () => state.settings.layout;
@@ -1001,7 +1017,7 @@ export function App() {
 				</Show>
 				<div class={["editors", { "panel-maximized": layout().bottom && Boolean(state.workspace) && isBottomMaximized() }]}>
 					<Show when={state.workspace} fallback={<Welcome />}>
-						<Show when={graphMounted()}>
+						<Show when={graphMounted() ? graphInstance() : 0} keyed>
 							<div
 								class="graph-persist-host"
 								style={{

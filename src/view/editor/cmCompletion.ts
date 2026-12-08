@@ -27,7 +27,7 @@ import { extractSchemaColumns, findSchemaDocForIdentifier } from "../../shared/s
 import { extractTags, isLikelyHexColorTag, workspaceTags } from "../../shared/tags";
 import { backend } from "../backend";
 import { docs } from "../project";
-import { canonical, documents, folderForPath, state } from "../state";
+import { canonical, documents, folderForPath, onWorkspaceFullReset, state, workspaceKey } from "../state";
 import { focusLiveWidgetAt } from "./cmLiveShared";
 import { listWorkspaceImages } from "./imageResolve";
 
@@ -140,21 +140,28 @@ export function buildSlashCommandSnippet(
 const HEADING_CACHE_MAX = 60;
 const headingCache = new Map<string, { at: number; text: string }>();
 const LINKABLE_FILE_RE = /\.(md|markdown|ssl|ds|sql|xfd)$/i;
-let linkFilesCache: { at: number; treeVer: number; root: string; files: string[] } | null = null;
+let linkFilesCache: { at: number; treeVer: number; key: string; files: string[] } | null = null;
+onWorkspaceFullReset(() => {
+	headingCache.clear();
+	linkFilesCache = null;
+});
 
 async function listWorkspaceLinkFiles(root: string): Promise<string[]> {
 	const now = Date.now();
 	const ver = state.treeVersion;
-	if (linkFilesCache && linkFilesCache.root === root && linkFilesCache.treeVer === ver && now - linkFilesCache.at < 5000) {
+	const key = workspaceKey() ?? root;
+	if (linkFilesCache && linkFilesCache.key === key && linkFilesCache.treeVer === ver && now - linkFilesCache.at < 5000) {
 		return linkFilesCache.files;
 	}
 	try {
 		const all = await backend.files();
 		const filtered = all.filter((p) => LINKABLE_FILE_RE.test(p));
-		linkFilesCache = { at: now, treeVer: ver, root, files: filtered };
+		if ((workspaceKey() ?? state.workspace?.root) === key) {
+			linkFilesCache = { at: now, treeVer: ver, key, files: filtered };
+		}
 		return filtered;
 	} catch {
-		return linkFilesCache?.root === root ? linkFilesCache.files : [];
+		return linkFilesCache?.key === key ? linkFilesCache.files : [];
 	}
 }
 
@@ -486,11 +493,11 @@ function markdownCompletionSource(filePath: () => string) {
 		const here = canonical(filePath());
 		const ownerRoot = folderForPath(here)?.path ?? root;
 
-		// 1b. Obsidian embed completion: `![[name` -> workspace images AND project documents (transclusion).
+		// 1b. Obsidian embed completion: `![[name` -> owning-root workspace images AND project documents (transclusion).
 		const imgEmbedMatch = /!\[\[([^[\]|#\n]*)$/.exec(before);
 		if (imgEmbedMatch && (ownerRoot || root) && !insideBackticks(before.slice(0, imgEmbedMatch.index))) {
 			const typed = imgEmbedMatch[1]!;
-			const images = await listWorkspaceImages();
+			const images = await listWorkspaceImages(ownerRoot);
 			const docOpts = root ? nameChoices(allDocs.filter((f) => canonical(f.path) !== here), here, root, allDocs) : [];
 			const from = context.pos - typed.length;
 			const rest = /^[^[\]|#]*/.exec(after)![0].length;
@@ -870,6 +877,32 @@ export type TextareaCompleter = {
  * Callout body, or inline YAML editor). Call `handleKeyDown(e)` at the top of the textarea's
  * keydown listener, `update()` on input, and `close()` / `dispose()` on blur/teardown.
  */
+/**
+ * Computes viewport-clamped fixed coordinates for a textarea autocomplete popup, flipping above
+ * the anchor when the measured popup height does not fit below it.
+ */
+export function placeCompleterPopup(
+	anchor: { left: number; top: number; bottom: number; width: number },
+	popSize: { width: number; height: number },
+	viewport: { width: number; height: number },
+	margin = 8,
+): { left: number; top: number } {
+	const popW = Math.min(popSize.width, Math.max(0, viewport.width - margin * 2));
+	const popH = Math.min(popSize.height, Math.max(0, viewport.height - margin * 2));
+	const maxLeft = Math.max(margin, viewport.width - popW - margin);
+	const left = Math.max(margin, Math.min(anchor.left, maxLeft));
+	const belowTop = anchor.bottom + 4;
+	const fitsBelow = belowTop + popH <= viewport.height - margin;
+	const aboveTop = anchor.top - popH - 4;
+	const maxTop = Math.max(margin, viewport.height - popH - margin);
+	const top = fitsBelow
+		? Math.max(margin, Math.min(belowTop, maxTop))
+		: aboveTop >= margin
+			? aboveTop
+			: Math.max(margin, Math.min(belowTop, maxTop));
+	return { left, top };
+}
+
 export function createTextareaCompleter(
 	ta: HTMLTextAreaElement,
 	opts: {
@@ -978,13 +1011,17 @@ export function createTextareaCompleter(
 		});
 
 		const rect = ta.getBoundingClientRect();
-		const popW = Math.min(360, Math.max(220, rect.width));
-		const left = Math.max(8, Math.min(rect.left, window.innerWidth - popW - 8));
-		const spaceBelow = window.innerHeight - rect.bottom;
-		const top = spaceBelow >= 140 ? rect.bottom + 4 : Math.max(8, rect.top - Math.min(210, current.items.length * 28 + 12) - 4);
-		popEl.style.left = `${left}px`;
-		popEl.style.top = `${top}px`;
-		popEl.style.minWidth = `${Math.min(popW, 240)}px`;
+		const minWidth = Math.min(240, Math.max(180, Math.min(360, rect.width || 220)));
+		popEl.style.minWidth = `${minWidth}px`;
+		const measuredW = popEl.offsetWidth || Math.min(360, Math.max(220, rect.width || 220));
+		const measuredH = popEl.offsetHeight || Math.min(210, current.items.length * 28 + 12);
+		const placed = placeCompleterPopup(
+			{ left: rect.left, top: rect.top, bottom: rect.bottom, width: rect.width },
+			{ width: measuredW, height: measuredH },
+			{ width: window.innerWidth, height: window.innerHeight },
+		);
+		popEl.style.left = `${placed.left}px`;
+		popEl.style.top = `${placed.top}px`;
 	};
 
 	const update = (explicit = false) => {

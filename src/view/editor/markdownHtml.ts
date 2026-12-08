@@ -6,8 +6,9 @@ import { MAX_SHORT, headingAnchor } from "../../shared/docTables";
 import { frontMatter } from "../../shared/frontMatter";
 import { documentHeadings, parseCalloutHeader } from "../../shared/markdownEdit";
 import { cellValueForEdit, type MarkdownTable } from "../../shared/markdownTables";
-import { namedLinksIn } from "../../shared/namedLinks";
-import { dirName, isInside, resolvePath } from "../../shared/paths";
+import { nameFor, namedLinksIn } from "../../shared/namedLinks";
+import { baseName, dirName, isInside, resolvePath } from "../../shared/paths";
+import type { DocFile } from "../../shared/protocol";
 import { isLikelyHexColorTag } from "../../shared/tags";
 import { ticketMatcher } from "../../shared/ticketRefs";
 
@@ -1016,6 +1017,25 @@ export function buildHeadingWikiLink(docName: string, headingText: string): stri
 	const cleanDoc = docName.trim();
 	const cleanHead = headingText.trim();
 	return cleanDoc ? `[[${cleanDoc}#${cleanHead}]]` : `[[#${cleanHead}]]`;
+}
+
+/**
+ * Resolves a unique heading wikilink (`[[doc#Heading]]`) for `filePath` using `nameFor(...)`
+ * so duplicate filename stems (e.g. `README.md` vs `tickets/T-1/README.md`) stay unambiguous.
+ */
+export function headingWikiLinkForDoc(
+	filePath: string,
+	headingText: string,
+	allDocs: readonly DocFile[],
+	root?: string | null,
+	canonicalize: (p: string) => string = (p) => p.replace(/\\/g, "/").toLowerCase(),
+): string {
+	const target = canonicalize(filePath);
+	const found = allDocs.find((d) => d.exists && canonicalize(d.path) === target);
+	const docName =
+		(found ? nameFor(found, allDocs, root) : null) ??
+		(filePath ? baseName(filePath).replace(/\.(md|markdown)$/i, "") : "");
+	return buildHeadingWikiLink(docName, headingText);
 }
 
 /** Extracts the full Markdown definition text & 1-based line number of `[^id]: ...`, skipping frontmatter and code fences. */

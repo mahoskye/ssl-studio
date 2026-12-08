@@ -239,6 +239,13 @@ export {
 	setMarkdownYamlEditorOpen,
 };
 
+/** Resets transient Markdown bridge signals on a full workspace switch/close. */
+export function resetMarkdownBridgeState(): void {
+	setMarkdownPanelTabRequest(null);
+	setMarkdownYamlEditorOpen(false);
+	setMarkdownLinksSummary(null);
+}
+
 /** Registers a synchronous callback to open the Document ("objects") side panel. */
 export function registerMarkdownPanelOpener(opener: () => void): void {
 	panelOpener = opener;

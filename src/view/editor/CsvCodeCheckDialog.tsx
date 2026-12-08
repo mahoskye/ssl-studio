@@ -207,7 +207,7 @@ export function CsvCodeCheckDialog(props: {
 									onChange={() => setRowScope("checked")}
 								/>
 								<span>
-									Checked rows <span class="hint">({props.checkedRows!.length} selected)</span>
+									Checked rows <span class="hint">({props.checkedRows?.length ?? 0} selected)</span>
 								</span>
 							</label>
 						</Show>

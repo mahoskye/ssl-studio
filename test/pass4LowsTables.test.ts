@@ -241,9 +241,11 @@ describe("B9-2: the table's export asks before it writes over a text file too la
 		}
 	});
 
-	test("the export asks it so (held by source text: the table view is not mounted in any test)", () => {
+	test("the export asks it so (held by source text: exportTableRowsToFile checks fileExists before Overwrite and write)", () => {
 		const src = readSrc("../src/view/editor/TableView.tsx");
-		const fn = src.slice(src.indexOf("const exportVisibleToFile = async"), src.indexOf("const convertDelimiterInteractive = async"));
+		const start = src.indexOf("export async function exportTableRowsToFile(");
+		const end = src.indexOf("export type OffsetTextEdit", start);
+		const fn = src.slice(start, end);
 		expect(fn).toContain("const exists = await fileExists(dest);");
 		expect(fn).not.toContain("backend.read(");
 		expect(fn.indexOf("await fileExists(dest)")).toBeGreaterThan(-1);

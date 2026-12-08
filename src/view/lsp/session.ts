@@ -327,6 +327,7 @@ export class LspSession {
 	 * Shape version 1 is the one SSL Studio reads.
 	 */
 	supports(method: string): boolean {
+		lspReadyEpoch();
 		const name = method.replace(/^ssl\//, "");
 		const version = this.capabilities.experimental?.ssl?.[name];
 		return version === 1;

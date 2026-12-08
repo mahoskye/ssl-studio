@@ -18,14 +18,18 @@
 // menu for the rest of the layout.
 import { createMemo, createSignal, createUniqueId, For, onFlush, onSettled, Show, snapshot } from "solid-js";
 import { clampMenuBarLeftOffset, placeSubmenu, type RectBox } from "../shared/contextMenu";
-import { FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, missing, MUTATING_EDITOR_ACTIONS, MUTATING_MENU_COMMANDS, stepMenu, type BarEntry, type Has } from "../shared/menuBar";
-import { baseName } from "../shared/paths";
+import { folderParts } from "../shared/docSections";
+import { DESKTOP_EXPORT_MENU_COMMANDS, FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, missing, MUTATING_EDITOR_ACTIONS, MUTATING_MENU_COMMANDS, PRIMARY_MUTATING_MENU_COMMANDS, stepMenu, type BarEntry, type Has } from "../shared/menuBar";
+import { baseName, joinPath } from "../shared/paths";
+import { DOC_FOLDERS, isCatalog } from "../shared/projectDocs";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { isEditorCommand } from "../shared/editorKeymap";
+import { inApp } from "./backend";
 import { keymap, keysFor, onOpenMenu, runCommand } from "./commands";
 import { debug, isDebuggableFile, isDebugLaunchPending, isDebugSessionActive, isRunnablePath } from "./debug/store";
 import { Icon } from "./Icon";
 import { crowdedOut, isPanelAvailable, isShown, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, showPanel, sideOf } from "./panels/registry";
+import { activeBlocksView } from "./blocks/blocksBridge";
 import { activeEditor } from "./editor/EditorGroup";
 import { baseEditorKeys, displayEditorKey, editorKeysOf } from "./editor/editorKeys";
 import { activeLiveEditor, hasTableFind, openReadFind, openTableFind } from "./editor/liveBridge";
@@ -34,8 +38,8 @@ import { Menu, type MenuItem } from "./Menu";
 import { canGo } from "./navigation";
 import { isPlanPath } from "./plan/model";
 import { docs, isMarkdown, isTable } from "./project";
-import { pickActiveTicket } from "./projectDocs";
-import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, isInsideWorkspace, isPathReadOnly, markdownMode, notify, openFile, openFolder, openWorkspaceFile, planMode, readOnlyFolderForPath, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode } from "./state";
+import { isExportTargetReadOnly, pickActiveTicket, ticketAtHand } from "./projectDocs";
+import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, openFile, openFolder, openWorkspaceFile, planMode, readOnlyFolderForPath, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode } from "./state";
 
 /** A file is in front, not the call graph or a review of changes. */
 const inFront = () => state.centerView === "editors" && !review();
@@ -107,10 +111,9 @@ function runEditor(id: string, shown: boolean) {
 		openTableFind(id === "editor.action.startFindReplaceAction");
 		return;
 	}
-	// Behind blocks or a rendered page the text is not on screen, but what was done to it can still be undone;
-	// Find also works on a read-mode Markdown page via CodeMirror search, and Quick Outline works in any view.
+	// Undo/redo, Find (Blocks/Markdown), and Quick Outline still work when raw text is hidden.
 	if (!shown) {
-		if (id === "actions.find" && (activeLiveEditor()?.runAction(id) || openReadFind())) return;
+		if (id === "actions.find" && (activeBlocksView()?.openFilter?.() || activeLiveEditor()?.runAction(id) || openReadFind())) return;
 		if (id === "editor.action.quickOutline") {
 			setState((s) => {
 				s.quickPick = "outline";
@@ -353,6 +356,67 @@ function debugCommandWhy(commandId: string, now: Has): string {
 	}
 }
 
+function workingDocsMenuReadOnlyWhy(commandId: string, now: Has, hostInApp: boolean): string {
+	if (!now.folder) return "";
+	const isPrimaryMutator = PRIMARY_MUTATING_MENU_COMMANDS.has(commandId);
+	const isDesktopExport = DESKTOP_EXPORT_MENU_COMMANDS.has(commandId);
+	if (!isPrimaryMutator && !isDesktopExport) return "";
+	const root = state.workspace?.root;
+	if (!root) return "";
+	const docsDir = joinPath(root, ...folderParts(state.project?.docs ?? "docs"));
+	const schemaDir = joinPath(root, ...folderParts(state.project?.schema ?? "schema"));
+	const plansDir = joinPath(root, ...folderParts(state.project?.plans ?? "design"));
+	const targetRo = (target?: string) => isPrimaryReadOnly() || Boolean(target && isPathReadOnly(target));
+	const activeTicketDoc = () => {
+		const key = ticketAtHand();
+		if (!key) return undefined;
+		return docs().find((d) => d.exists && d.group === "tickets" && !isCatalog(d) && d.ticket?.toLowerCase() === key.toLowerCase());
+	};
+	if (isDesktopExport) {
+		if (!hostInApp) return "";
+		const exportLocked =
+			commandId === "export-ticket-packet" || commandId === "export-deployment-manifest"
+				? isExportTargetReadOnly(activeTicketDoc()?.ticketFolder)
+				: isExportTargetReadOnly();
+		return exportLocked ? "Cannot save exports inside a read-only folder." : "";
+	}
+	switch (commandId) {
+		case "export-docx":
+			return isExportTargetReadOnly() ? "Cannot save Word (.docx) exports inside a read-only folder." : "";
+		case "new-ticket":
+		case "import-tickets":
+			return targetRo(joinPath(docsDir, DOC_FOLDERS.tickets)) ? "The tickets folder is read-only. Unlock it to make changes." : "";
+		case "new-spec":
+			return targetRo(joinPath(docsDir, DOC_FOLDERS.specs)) ? "The specs folder is read-only. Unlock it to make changes." : "";
+		case "new-plan":
+		case "import-mermaid-plan":
+			return targetRo(plansDir) ? "The plans folder is read-only. Unlock it to make changes." : "";
+		case "new-decision":
+			return targetRo(joinPath(docsDir, DOC_FOLDERS.knowledge, "decisions")) ? "The decisions folder is read-only. Unlock it to make changes." : "";
+		case "new-question":
+			return targetRo(joinPath(docsDir, DOC_FOLDERS.knowledge, "questions")) ? "The questions folder is read-only. Unlock it to make changes." : "";
+		case "new-table":
+		case "generate-schema-doc":
+			return targetRo(joinPath(schemaDir, "database")) ? "The schema database folder is read-only. Unlock it to make changes." : "";
+		case "generate-er-diagram":
+			return targetRo(schemaDir) ? "The schema folder is read-only. Unlock it to make changes." : "";
+		case "add-selection-to-registry":
+			return targetRo(joinPath(docsDir, DOC_FOLDERS.registries)) ? "The registries folder is read-only. Unlock it to make changes." : "";
+		case "closeout-ticket": {
+			const tDoc = activeTicketDoc();
+			const target = tDoc ? tDoc.path : joinPath(docsDir, DOC_FOLDERS.tickets);
+			return targetRo(target) ? "The active ticket or tickets folder is read-only. Unlock it to close out this ticket." : "";
+		}
+		case "generate-test-protocol": {
+			const tDoc = activeTicketDoc();
+			const runDir = tDoc?.ticketFolder ? joinPath(tDoc.ticketFolder, "test-runs") : joinPath(docsDir, "tests");
+			return targetRo(runDir) ? "The test execution protocol folder is read-only. Unlock it to generate a test protocol." : "";
+		}
+		default:
+			return isPrimaryReadOnly() ? "The Primary folder is read-only. Unlock it to make changes." : "";
+	}
+}
+
 /** Next non-separator entry in a menu panel (disabled items remain focusable so their reason is read aloud). */
 function nextBarItem(entries: readonly BarMenuEntry[], from: number, by: 1 | -1): number {
 	if (!entries.length) return -1;
@@ -364,7 +428,8 @@ function nextBarItem(entries: readonly BarMenuEntry[], from: number, by: 1 | -1)
 }
 
 /** A menu's entries as they are now, with the keys they have. One that cannot run says why. `box` is the text box the keyboard was in. */
-export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null): BarMenuEntry[] {
+export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, options?: { inApp?: boolean }): BarMenuEntry[] {
+	const hostInApp = options?.inApp ?? inApp;
 	const now = has();
 	const bytes = now.file && documents.get(activePath()!)?.binary ? "The open file is not text" : "";
 	const build = (list: readonly BarEntry[]): BarMenuEntry[] =>
@@ -382,10 +447,10 @@ export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null): 
 				const way = ({ "go-back": -1, "go-forward": 1 } as Record<string, 1 | -1>)[entry.command];
 				const nowhere = way && !canGo(way) ? (way < 0 ? "Nowhere to go back to yet" : "Nowhere to go forward to") : "";
 				const readOnlyCmd =
-					MUTATING_MENU_COMMANDS.has(entry.command) && now.file && (entry.command === "save" || inFront()) && isPathReadOnly(activePath())
+					MUTATING_MENU_COMMANDS.has(entry.command) && now.file && (entry.needs === "file" || inFront()) && isPathReadOnly(activePath())
 						? "This folder is read-only. Unlock it to edit this file."
 						: "";
-				const why = missing(entry, effective) || nowhere || readOnlyCmd || debugCommandWhy(entry.command, effective);
+				const why = missing(entry, effective) || nowhere || readOnlyCmd || workingDocsMenuReadOnlyWhy(entry.command, effective, hostInApp) || debugCommandWhy(entry.command, effective);
 				return { kind: "item", label: entry.label, keys: commandKeysLabel(entry.command), run: () => runCommand(entry.command), why };
 			}
 			// A web view that may not read the clipboard cannot paste from a menu; the key still does.
@@ -402,6 +467,7 @@ export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null): 
 			const graphFind = entry.editor === "actions.find" && state.centerView === "graph" && !review();
 			const planFind = entry.editor === "actions.find" && now.file && inFront() && !bytes && isPlanPath(activePath()!);
 			const readFind = entry.editor === "actions.find" && now.file && inFront() && !bytes && isMarkdown(activePath()!);
+			const blocksFind = entry.editor === "actions.find" && now.file && inFront() && !bytes && Boolean(activeBlocksView()?.openFilter);
 			const tableFind =
 				(entry.editor === "actions.find" || entry.editor === "editor.action.startFindReplaceAction") &&
 				now.file &&
@@ -411,7 +477,7 @@ export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null): 
 			const quickOutline = entry.editor === "editor.action.quickOutline" && now.file && inFront() && !bytes;
 			const effective = graphFind
 				? { ...now, file: true, text: true }
-				: planFind || readFind || tableFind || quickOutline
+				: planFind || readFind || blocksFind || tableFind || quickOutline
 					? { ...now, text: true }
 					: now;
 			const behind = graphFind ? "" : bytes || (!effective.text && now.file && !inFront() ? "The file is not in front" : "");

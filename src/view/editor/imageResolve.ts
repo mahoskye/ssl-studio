@@ -8,13 +8,13 @@ import { imageType } from "../../shared/fileKind";
 import { baseName, dirName, isInside, joinPath, relativePath, relativeTo, resolvePath } from "../../shared/paths";
 import { backend } from "../backend";
 import { docs } from "../project";
-import { canonical, folderForPath, isPathReadOnly, notify, setState, state } from "../state";
+import { canonical, folderForPath, historyChanged, isPathReadOnly, notify, onWorkspaceFullReset, setState, state, workspaceKey } from "../state";
 
 const IMAGE_CACHE_MAX_ENTRIES = 40;
 const IMAGE_CACHE_MAX_CHARS = 40 * 1024 * 1024;
 const dataUrlCache = new Map<string, string>();
 let dataUrlCacheChars = 0;
-let workspaceFilesCache: { root: string; at: number; files: string[] } | null = null;
+let workspaceFilesCache: { key: string; treeVer: number; at: number; files: string[] } | null = null;
 
 /**
  * What is known of a picture a document shows, kept under the document's path and the address as written: the
@@ -135,25 +135,31 @@ export function invalidateImageCache(path?: string) {
 	}
 }
 
+onWorkspaceFullReset(() => invalidateImageCache());
+
 async function listWorkspaceFiles(): Promise<string[]> {
 	const root = state.workspace?.root;
-	if (!root) return [];
-	if (workspaceFilesCache && workspaceFilesCache.root === root && Date.now() - workspaceFilesCache.at < 6000) {
+	const key = workspaceKey() ?? root;
+	if (!root || !key) return [];
+	const treeVer = state.treeVersion;
+	if (workspaceFilesCache && workspaceFilesCache.key === key && workspaceFilesCache.treeVer === treeVer && Date.now() - workspaceFilesCache.at < 6000) {
 		return workspaceFilesCache.files;
 	}
 	try {
 		const files = await backend.files();
-		workspaceFilesCache = { root, at: Date.now(), files };
+		if ((workspaceKey() ?? state.workspace?.root) === key) {
+			workspaceFilesCache = { key, treeVer, at: Date.now(), files };
+		}
 		return files;
 	} catch {
 		return [];
 	}
 }
 
-/** Lists all image files in the current workspace (for autocomplete and Insert Image picker). */
-export async function listWorkspaceImages(): Promise<string[]> {
+/** Lists image files in the current workspace, optionally scoped strictly to `ownerRoot` (CTR-13). */
+export async function listWorkspaceImages(ownerRoot?: string): Promise<string[]> {
 	const files = await listWorkspaceFiles();
-	return files.filter((f) => IMAGE_FILE_RE.test(f));
+	return files.filter((f) => IMAGE_FILE_RE.test(f) && (!ownerRoot || isInside(ownerRoot, f)));
 }
 
 /**
@@ -215,10 +221,9 @@ export async function resolveImageTarget(src: string, docPath: string): Promise<
 		}
 	}
 
-	// Fallback: first image in owning folder (then workspace) matching basename (preferring closer path), never for traversal/rooted paths.
+	// Fallback: first image inside the owning workspace folder matching basename (preferring closer path), never cross-root or traversal.
 	if (!decoded.startsWith("/") && !isWinAbs && !hasTraversal) {
-		const inOwner = files.filter((f) => isInside(root, f) && baseName(f).toLowerCase() === wantedName);
-		const matches = inOwner.length ? inOwner : files.filter((f) => baseName(f).toLowerCase() === wantedName);
+		const matches = files.filter((f) => isInside(root, f) && baseName(f).toLowerCase() === wantedName);
 		if (matches.length) {
 			matches.sort((a, b) => relativePath(docDir, a).length - relativePath(docDir, b).length);
 			return { filePath: matches[0]! };
@@ -410,7 +415,9 @@ export async function saveImageAttachment(file: File | Blob, docPath: string): P
 		return null;
 	}
 
+	const startWs = workspaceKey();
 	const existing = new Set((await listWorkspaceFiles()).map((f) => f.toLowerCase()));
+	if (workspaceKey() !== startWs) return null;
 	let candidate = resolvePath(destDir, `${stem}.${ext}`);
 	let n = 2;
 	while (existing.has(candidate.toLowerCase())) {
@@ -429,21 +436,32 @@ export async function saveImageAttachment(file: File | Blob, docPath: string): P
 		let savedPath = candidate;
 		if (ext === "svg") {
 			const rawSvg = await file.text();
+			if (workspaceKey() !== startWs || isPathReadOnly(candidate)) return null;
 			const cleanSvg = DOMPurify.sanitize(rawSvg, { USE_PROFILES: { svg: true, svgFilters: true } });
 			if (!cleanSvg.trim()) {
 				notify("The dropped SVG was empty after sanitization.", "error");
 				return null;
 			}
 			await backend.create(candidate, "file");
-			await backend.write(candidate, cleanSvg);
+			try {
+				await backend.write(candidate, cleanSvg);
+			} catch (writeErr) {
+				const sizes = await backend.sizes([candidate]).catch(() => null);
+				if (sizes?.[candidate] === 0) await backend.trash(candidate).catch(() => {});
+				throw writeErr;
+			}
+			historyChanged.fire(canonical(candidate));
 			cacheSetImage(candidate, `data:image/svg+xml;charset=utf-8,${encodeURIComponent(cleanSvg)}`);
 		} else {
 			const base64 = arrayBufferToBase64(await file.arrayBuffer());
+			if (workspaceKey() !== startWs || isPathReadOnly(candidate)) return null;
 			const saved = await backend.writeImage(candidate, base64);
 			savedPath = saved.path;
+			historyChanged.fire(canonical(savedPath));
 			const dataUrl = `data:${file.type || `image/${ext === "jpg" ? "jpeg" : ext}`};base64,${base64}`;
 			cacheSetImage(savedPath, dataUrl);
 		}
+		if (workspaceKey() !== startWs) return null;
 		workspaceFilesCache = null;
 		setState((s) => {
 			s.treeVersion += 1;

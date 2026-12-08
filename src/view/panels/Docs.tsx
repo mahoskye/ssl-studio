@@ -3,7 +3,7 @@
 // plans. Which folders those are comes from .ssl-studio/project.toml.
 import { Icon } from "../Icon";
 import { DocMark } from "../FileMark";
-import { createContext, createEffect, createMemo, createSignal, For, onSettled, Show, useContext } from "solid-js";
+import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import type { DocFile } from "../../shared/protocol";
 import { backend, inApp } from "../backend";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
@@ -32,6 +32,7 @@ import {
 	importLegacyDoc,
 	importTickets,
 	isArchivedTicket,
+	isExportTargetReadOnly,
 	linkSchemaDocToSql,
 	newKnowledge,
 	newRegistry,
@@ -56,12 +57,12 @@ import {
 	whyNotRead,
 } from "../projectDocs";
 import { codeExcludeGlob, searchFor } from "./Search";
-import { manageTemplates, newNoteFromTemplate } from "../templater";
+import { manageTemplates, newNoteFromTemplate, templatesFolderPath } from "../templater";
 import { folderParts, folderSaid, IMPORT_TICKETS, kindOf, NEW_DOCUMENT, NEW_FOLDER, NEW_PLAN, NEW_REGISTRY, NEW_SPEC, NEW_TICKET, newOfKind, plainSection, schemaFolderOf, schemaOf, sectionFolder, sectionMenuEntries, SHOW_FOLDER, type DocSection } from "../../shared/docSections";
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { schemaList, schemaRowTitle } from "../../shared/schemaList";
 import { isArchivedTicket as isArchivedTicketPath, shownRows, workList, type WorkSort } from "../../shared/workList";
-import { activePath, applyText, canonical, documents, fileRenamed, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, openFile, openToSide, save, saveSetting, setState, state } from "../state";
+import { activePath, applyText, canonical, documents, fileRenamed, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, onWorkspaceFullReset, openFile, openToSide, save, saveSetting, setState, state, workspaceKey } from "../state";
 import { gitStatus } from "../git";
 import { docAuditData, refreshDocAudit } from "../docAudit";
 import { changeLetter } from "../../shared/gitStatus";
@@ -126,17 +127,158 @@ export function isDocTargetReadOnly(targetPath?: string): boolean {
 	return isPrimaryReadOnly() || Boolean(targetPath && isPathReadOnly(targetPath));
 }
 
+const sameWorkspace = (startRoot: string | undefined, startKey: string | null) =>
+	Boolean(startRoot && state.workspace?.root === startRoot && workspaceKey(state.workspace) === startKey);
+
 /** True when at least one out-of-sync or missing catalog lives inside a writable folder (C2-N2). */
 export function canUpdateCatalogIssues(issues: readonly DocCheck[]): boolean {
 	return issues.some((issue) => !isDocTargetReadOnly(issue.path));
 }
 
+/** True when at least one done ticket AND the tickets archive folder are writable (C2-D4). */
+export function hasArchivableDoneTickets(allDocs: readonly DocFile[]): boolean {
+	const root = state.workspace?.root;
+	const project = state.project;
+	if (!root || !project || isPrimaryReadOnly()) return false;
+	const ticketsRoot = joinPath(root, ...folderParts(project.docs ?? "docs"), DOC_FOLDERS.tickets);
+	const ticketArchiveDir = joinPath(ticketsRoot, "archive");
+	if (isDocTargetReadOnly(ticketsRoot) || isDocTargetReadOnly(ticketArchiveDir)) return false;
+	return allDocs.some(
+		(d) =>
+			d.exists &&
+			d.group === "tickets" &&
+			!isCatalog(d) &&
+			!isArchivedTicket(d) &&
+			!isArchivedTicketPath(d) &&
+			toneOf(d.status) === "done" &&
+			!isDocTargetReadOnly(d.path) &&
+			(!d.ticketFolder || !isDocTargetReadOnly(d.ticketFolder)),
+	);
+}
+
+/** Counts selected documents whose source, companion ticketFolder, AND destination `archive/` folder are writable (C2-D4). */
+export function countArchivableDocs(selected: readonly DocFile[]): number {
+	const r = state.workspace?.root;
+	if (!r || isPrimaryReadOnly()) return 0;
+	const ticketArchiveDir = joinPath(r, ...folderParts(state.project?.docs ?? "docs"), DOC_FOLDERS.tickets, "archive");
+	const ticketArchiveRo = isDocTargetReadOnly(ticketArchiveDir);
+	return selected.filter((d) => {
+		if (isDocTargetReadOnly(d.path)) return false;
+		if (d.ticketFolder && isDocTargetReadOnly(d.ticketFolder)) return false;
+		if (d.group === "tickets" && !isCatalog(d) && !isArchivedTicket(d) && !isArchivedTicketPath(d)) {
+			return !ticketArchiveRo;
+		}
+		if ((d.group === "specs" || (d.group === "knowledge" && d.kind === "decisions")) && !isCatalog(d) && !/[\\/]archive[\\/]/i.test(d.path)) {
+			return !isDocTargetReadOnly(joinPath(dirName(d.path), "archive"));
+		}
+		return false;
+	}).length;
+}
+
+/** Builds the Docs panel `+` header menu items respecting Primary and nested Read-Only folders (C2-D2, C2-D4). */
+export function buildDocsHeaderMenuItems(options?: { inApp?: boolean }): MenuItem[] {
+	const hostInApp = options?.inApp ?? inApp;
+	const root = state.workspace?.root ?? "";
+	const docsDir = root ? joinPath(root, ...folderParts(state.project?.docs ?? "docs")) : "";
+	const docsRo = isDocTargetReadOnly(docsDir);
+	const schemaDir = root ? joinPath(root, ...folderParts(state.project?.schema ?? "schema")) : "";
+	const plansDir = root ? joinPath(root, ...folderParts(state.project?.plans ?? "design")) : "";
+	const codeDir = root ? joinPath(root, ...folderParts(state.project?.code ?? "src")) : "";
+	const testsDir = root ? joinPath(root, ...folderParts(state.project?.tests ?? "tests")) : "";
+	const ticketsRo = isDocTargetReadOnly(docsDir ? joinPath(docsDir, DOC_FOLDERS.tickets) : "");
+	const specsRo = isDocTargetReadOnly(docsDir ? joinPath(docsDir, DOC_FOLDERS.specs) : "");
+	const plansRo = isDocTargetReadOnly(plansDir);
+	const knowledgeDir = docsDir ? joinPath(docsDir, DOC_FOLDERS.knowledge) : "";
+	const registriesRo = isDocTargetReadOnly(docsDir ? joinPath(docsDir, DOC_FOLDERS.registries) : "");
+	const schemaRo = isDocTargetReadOnly(schemaDir);
+	const schemaDbRo = isDocTargetReadOnly(schemaDir ? joinPath(schemaDir, "database") : "");
+	const templatesRo = isDocTargetReadOnly(templatesFolderPath() ?? (docsDir ? joinPath(docsDir, "templates") : ""));
+	const stateRo = isDocTargetReadOnly(root ? joinPath(root, "STATE.md") : "");
+	const canUpdateAnyCatalog = !docsRo || !schemaRo || !isDocTargetReadOnly(codeDir) || !isDocTargetReadOnly(testsDir);
+	const canStartFolderCatalog = !docsRo || !isDocTargetReadOnly(codeDir) || !isDocTargetReadOnly(testsDir);
+	const caps = docsExportCapabilities({
+		inApp: hostInApp,
+		primaryReadOnly: isPrimaryReadOnly(),
+		workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+		exportTargetReadOnly: isExportTargetReadOnly(),
+	});
+	const canExportBundle = caps.canExportTextOrHtml || caps.canExportDocx;
+	const groups: MenuItem[][] = [
+		[
+			...(!ticketsRo
+				? [
+						{ label: "New ticket…", run: () => void newTicket() },
+						{ label: "Import tickets…", run: () => void importTickets() },
+					]
+				: []),
+			...(!specsRo ? [{ label: "New spec…", run: () => void newSpec() }] : []),
+			...(!plansRo ? [{ label: "New plan…", run: () => void import("../commands").then((m) => m.runCommand("new-plan")) }] : []),
+		],
+		[
+			...(!isDocTargetReadOnly(knowledgeDir ? joinPath(knowledgeDir, "decisions") : "") ? [{ label: "New decision…", run: () => void newKnowledge("decisions") }] : []),
+			...(!isDocTargetReadOnly(knowledgeDir ? joinPath(knowledgeDir, "questions") : "") ? [{ label: "New question…", run: () => void newKnowledge("questions") }] : []),
+			...(!isDocTargetReadOnly(knowledgeDir ? joinPath(knowledgeDir, "snippets") : "") ? [{ label: "New snippet…", run: () => void newKnowledge("snippets") }] : []),
+			...(!isDocTargetReadOnly(knowledgeDir ? joinPath(knowledgeDir, "prompts") : "") ? [{ label: "New prompt…", run: () => void newKnowledge("prompts") }] : []),
+			...(!isDocTargetReadOnly(knowledgeDir ? joinPath(knowledgeDir, "reference") : "") ? [{ label: "New reference note…", run: () => void newKnowledge("reference") }] : []),
+		],
+		!registriesRo
+			? [
+					{ label: "New registry…", run: () => void newRegistry() },
+					{ label: "Update file manifest", run: () => void updateManifest() },
+				]
+			: [],
+		!schemaRo
+			? [
+					...SCHEMAS.filter((kind) => !isDocTargetReadOnly(schemaDir ? joinPath(schemaDir, kind.id) : "")).map((kind) => ({
+						label: newOfKind(kind),
+						run: () => void newSchema(kind.id),
+					})),
+					...(!schemaDbRo ? [{ label: "Generate table doc from SQL…", run: () => void generateSchemaDocFromSql() }] : []),
+				]
+			: [],
+		[
+			...(!docsRo
+				? [
+						{ label: "New document…", run: () => void newDoc() },
+						{ label: "New from template…", run: () => void newNoteFromTemplate() },
+					]
+				: []),
+			...(!templatesRo ? [{ label: "Customize templates…", run: () => void manageTemplates() }] : []),
+			...(!stateRo ? [{ label: "Project state…", run: () => void newState() }] : []),
+			...(canUpdateAnyCatalog ? [{ label: "Update catalogs", run: () => void updateCatalogs() }] : []),
+			...(canStartFolderCatalog ? [{ label: "Start folder catalogs", run: () => void startFolderCatalogs() }] : []),
+		],
+		[
+			{ label: "Release Readiness…", run: () => void openReleaseReadiness() },
+			...(canExportBundle
+				? [
+						{ label: "Export Release Bundle…", run: () => void exportReleaseBundle() },
+						{ label: "Export Traceability Matrix (RTM)…", run: () => void exportRtm() },
+					]
+				: []),
+			...(!docsRo || !schemaRo ? [{ label: "Import Word / HTML doc…", run: () => void importLegacyDoc() }] : []),
+			{ label: "Onboard existing workspace…", run: () => void onboardBrownfieldWorkspace() },
+		],
+	];
+	const out: MenuItem[] = [];
+	for (const g of groups) {
+		if (!g.length) continue;
+		if (out.length) out.push("separator");
+		out.push(...g);
+	}
+	return out;
+}
+
 export async function editDocFrontMatter(path: string, field: string, transform: (text: string) => string | null): Promise<boolean> {
 	if (isDocTargetReadOnly(path)) throw new Error("Cannot modify a document inside a read-only workspace folder.");
+	const startRoot = state.workspace?.root;
+	const startWsKey = workspaceKey(state.workspace);
 	const key = canonical(path);
 	const open = documents.get(key);
 	const liveOpen = open && !open.binary && !open.model.isDisposed() ? open : undefined;
 	const cur = open?.binary ? null : liveOpen ? liveOpen.model.getValue() : await backend.read(path).then((r) => (r.binary ? null : r.text), () => null);
+	if (startRoot && !sameWorkspace(startRoot, startWsKey)) return false;
+	if (isDocTargetReadOnly(path)) throw new Error("Cannot modify a document inside a read-only workspace folder.");
 	if (cur === null) throw new Error(await whyNotRead(path));
 	const next = transform(cur);
 	if (next === null) throw new Error(frontMatterRefusal(cur, field));
@@ -149,10 +291,129 @@ export async function editDocFrontMatter(path: string, field: string, transform:
 		}
 	} else {
 		await backend.historyKeep(path).catch(() => {});
+		if (startRoot && !sameWorkspace(startRoot, startWsKey)) return false;
+		if (isDocTargetReadOnly(path)) throw new Error("Cannot modify a document inside a read-only workspace folder.");
 		await backend.write(path, next);
 		historyChanged.fire(key);
 	}
 	return true;
+}
+
+/** Reactive Docs panel filter, selection, and truncation controller (used by `<Docs />`; C2-D2, C2-D3). */
+export function createDocsFilterController() {
+	const [filter, setFilter] = createSignal("");
+	const [mode, setMode] = createSignal<DocsMode>("all");
+	// The text filter is out of sight until the filter menu or Ctrl+F asks for it (ADR 0050).
+	const filterBox = filterToggle(filter, setFilter);
+	const [releaseFilter, setReleaseFilter] = createSignal("");
+	const [activeTag, setActiveTag] = createSignal<string | null>(null);
+	const [selectedPaths, setSelectedPaths] = createSignal<Set<string>>(new Set());
+	let anchorPath: string | null = null;
+	const [truncated, setTruncated] = createSignal<{ folder: string; limit: number; total: number }[]>([]);
+	let truncSeq = 0;
+	const resetPanelUiState = () => {
+		filterBox.clear();
+		setMode("all");
+		setReleaseFilter("");
+		setActiveTag(null);
+		setSelectedPaths(new Set<string>());
+		anchorPath = null;
+		setTruncated([]);
+	};
+	const stopWsReset = onWorkspaceFullReset(() => {
+		truncSeq++;
+		resetPanelUiState();
+	});
+	onCleanup(stopWsReset);
+	let prevRoot: string | undefined;
+	let prevWsKey: string | null | undefined;
+	let seenWs = false;
+	createEffect(
+		() => [state.workspace?.root, workspaceKey(state.workspace), state.treeVersion, state.settings.templatesFolder ?? "", docs().length] as const,
+		([root, wsKey]) => {
+			const seq = ++truncSeq;
+			const switched = seenWs && (root !== prevRoot || wsKey !== prevWsKey);
+			seenWs = true;
+			prevRoot = root;
+			prevWsKey = wsKey;
+			if (switched) {
+				resetPanelUiState();
+			}
+			if (!root) {
+				setTruncated([]);
+				return () => {
+					truncSeq++;
+				};
+			}
+			void backend
+				.docsTruncated()
+				.then((list) => {
+					if (seq === truncSeq) setTruncated(list);
+				})
+				.catch(() => {
+					if (seq === truncSeq) setTruncated([]);
+				});
+			return () => {
+				truncSeq++;
+			};
+		},
+	);
+
+	const focusedTicket = () => state.settings.activeTicket?.trim() || "";
+	createEffect(
+		() => !focusedTicket() && mode() === "ticket",
+		(shouldReset) => {
+			if (shouldReset) setMode("all");
+		},
+	);
+	const releases = createMemo(() =>
+		[...new Set(docs().filter((d) => d.exists && !isCatalog(d) && d.release?.trim()).map((d) => d.release!.trim()))].sort((a, b) =>
+			a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }),
+		),
+	);
+	createEffect(
+		() => {
+			const rel = releaseFilter();
+			return Boolean(rel && !releases().some((r) => r.toLowerCase() === rel.toLowerCase()));
+		},
+		(staleRelease) => {
+			if (staleRelease) setReleaseFilter("");
+		},
+	);
+	const tags = createMemo(() => workspaceTags(docs()));
+	createEffect(
+		() => {
+			const tag = activeTag();
+			return Boolean(tag && !tags().some((t) => t.tag.toLowerCase() === tag.toLowerCase()));
+		},
+		(staleTag) => {
+			if (staleTag) setActiveTag(null);
+		},
+	);
+
+	return {
+		filter,
+		setFilter,
+		mode,
+		setMode,
+		filterBox,
+		releaseFilter,
+		setReleaseFilter,
+		activeTag,
+		setActiveTag,
+		selectedPaths,
+		setSelectedPaths,
+		getAnchorPath: () => anchorPath,
+		setAnchorPath: (next: string | null) => {
+			anchorPath = next;
+		},
+		truncated,
+		setTruncated,
+		focusedTicket,
+		releases,
+		tags,
+		resetPanelUiState,
+	};
 }
 
 type DocsMode = "all" | "active" | "ticket" | "problems";
@@ -311,6 +572,7 @@ const TRASH = "Move to trash…";
 /** Moves a spec or decision into a local `archive/` subfolder after ADR 0009 confirmation, following links. */
 async function archiveSpecOrDecision(file: DocFile): Promise<void> {
 	const root = state.workspace?.root;
+	const startWsKey = workspaceKey(state.workspace);
 	const archiveDir = joinPath(dirName(file.path), "archive");
 	if (isPrimaryReadOnly() || isPathReadOnly(file.path) || isPathReadOnly(archiveDir)) {
 		notify("Cannot archive a document inside a read-only workspace folder.", "error");
@@ -320,6 +582,7 @@ async function archiveSpecOrDecision(file: DocFile): Promise<void> {
 	const dest = joinPath(archiveDir, baseName(file.path));
 	const relArchive = relativeTo(root, archiveDir).split("\\").join("/");
 	const existing = await backend.list(archiveDir).catch(() => []);
+	if (!sameWorkspace(root, startWsKey)) return;
 	if (existing.some((e) => e.name.toLowerCase() === baseName(dest).toLowerCase())) {
 		notify(`Cannot archive: ${baseName(dest)} already exists in ${relArchive}/.`, "error");
 		return;
@@ -334,13 +597,19 @@ async function archiveSpecOrDecision(file: DocFile): Promise<void> {
 		needsStatus ? [ARCHIVE_MARK, ARCHIVE_KEEP] : ["Archive"],
 	);
 	if (!picked) return;
-	if (!state.workspace || state.workspace.root !== root) return;
+	if (!sameWorkspace(root, startWsKey)) return;
+	if (isDocTargetReadOnly(file.path) || isDocTargetReadOnly(dest)) {
+		notify("Cannot archive a document inside a read-only workspace folder.", "error");
+		return;
+	}
 	const key = canonical(file.path);
 	if (state.dirty[key] && !(await save(key))) {
 		notify("Save unsaved edits before archiving this document.", "error");
 		return;
 	}
+	if (!sameWorkspace(root, startWsKey)) return;
 	const beforeDocs = await backend.docs().catch(() => docs().slice());
+	if (!sameWorkspace(root, startWsKey) || isDocTargetReadOnly(file.path) || isDocTargetReadOnly(dest)) return;
 	try {
 		await backend.rename(file.path, dest);
 		fileRenamed(file.path, dest);
@@ -352,13 +621,14 @@ async function archiveSpecOrDecision(file: DocFile): Promise<void> {
 		return;
 	}
 	// Update status on the moved path directly without invoking the interactive supersede wizard mid-archive.
-	if (picked === ARCHIVE_MARK) {
+	if (picked === ARCHIVE_MARK && sameWorkspace(root, startWsKey)) {
 		try {
 			await editDocFrontMatter(dest, "status", (text) => withFrontMatter(text, "status", targetStatus));
 		} catch (e: any) {
 			notify(`Archived, but could not update status on ${baseName(dest)}: ${e?.message ?? e}`, "error");
 		}
 	}
+	if (!sameWorkspace(root, startWsKey)) return;
 	setState((s) => {
 		s.treeVersion += 1;
 	});
@@ -374,6 +644,7 @@ async function archiveSpecOrDecision(file: DocFile): Promise<void> {
 /** Batch-archives all non-archived tickets whose status is done into `<tickets>/archive/` after ADR 0009 confirmation. */
 async function archiveAllDoneTickets(): Promise<void> {
 	const root = state.workspace?.root;
+	const startWsKey = workspaceKey(state.workspace);
 	const project = state.project;
 	if (isPrimaryReadOnly()) {
 		notify("Cannot archive tickets inside a read-only workspace folder.", "error");
@@ -395,7 +666,8 @@ async function archiveAllDoneTickets(): Promise<void> {
 			!isArchivedTicket(d) &&
 			!isArchivedTicketPath(d) &&
 			toneOf(d.status) === "done" &&
-			!isDocTargetReadOnly(d.path),
+			!isDocTargetReadOnly(d.path) &&
+			(!d.ticketFolder || !isDocTargetReadOnly(d.ticketFolder)),
 	);
 	if (!doneTickets.length) return notify("No writable done tickets to archive.");
 	const relArchive = relativeTo(root, archiveDir).split("\\").join("/");
@@ -404,20 +676,30 @@ async function archiveAllDoneTickets(): Promise<void> {
 	if ((await choose(`Move ${doneTickets.length} done ${doneTickets.length === 1 ? "ticket" : "tickets"} (${preview}) into ${relArchive}/?`, [GO])) !== GO) {
 		return;
 	}
-	if (!state.workspace || state.workspace.root !== root) return;
+	if (!sameWorkspace(root, startWsKey)) return;
+	if (isDocTargetReadOnly(ticketsRoot) || isDocTargetReadOnly(archiveDir)) {
+		notify("Cannot archive tickets inside a read-only workspace folder.", "error");
+		return;
+	}
 	const { retargetScopedFolder } = await import("./Explorer");
+	if (!sameWorkspace(root, startWsKey)) return;
 	let archived = 0;
 	const skipped: string[] = [];
 	for (const file of doneTickets) {
-		if (!state.workspace || state.workspace.root !== root) break;
+		if (!sameWorkspace(root, startWsKey)) break;
 		const isLayout1 = Boolean(file.ticketFolder && isInside(file.ticketFolder, file.path));
 		const isLayout2 = Boolean(file.ticketFolder && !isLayout1);
 		const fromPrimary = isLayout1 ? file.ticketFolder! : file.path;
 		const toPrimary = joinPath(archiveDir, baseName(fromPrimary));
 		const fromSibling = isLayout2 ? file.ticketFolder! : null;
 		const toSibling = fromSibling ? joinPath(archiveDir, baseName(fromSibling)) : null;
+		if (isDocTargetReadOnly(fromPrimary) || isDocTargetReadOnly(toPrimary) || (fromSibling && isDocTargetReadOnly(fromSibling)) || (toSibling && isDocTargetReadOnly(toSibling))) {
+			skipped.push(file.ticket || baseName(fromPrimary));
+			continue;
+		}
 
 		const archiveEntries = await backend.list(archiveDir).catch(() => []);
+		if (!sameWorkspace(root, startWsKey)) break;
 		const existingNames = new Set(archiveEntries.map((e) => e.name.toLowerCase()));
 		if (existingNames.has(baseName(toPrimary).toLowerCase()) || (toSibling && existingNames.has(baseName(toSibling).toLowerCase()))) {
 			skipped.push(file.ticket || baseName(fromPrimary));
@@ -438,11 +720,17 @@ async function archiveAllDoneTickets(): Promise<void> {
 				break;
 			}
 		}
+		if (!sameWorkspace(root, startWsKey)) break;
 		if (!allSaved) {
 			skipped.push(file.ticket || baseName(fromPrimary));
 			continue;
 		}
 		const beforeDocs = await backend.docs().catch(() => docs().slice());
+		if (!sameWorkspace(root, startWsKey)) break;
+		if (isDocTargetReadOnly(fromPrimary) || isDocTargetReadOnly(toPrimary) || (fromSibling && isDocTargetReadOnly(fromSibling)) || (toSibling && isDocTargetReadOnly(toSibling))) {
+			skipped.push(file.ticket || baseName(fromPrimary));
+			continue;
+		}
 		try {
 			await backend.rename(fromPrimary, toPrimary);
 			fileRenamed(fromPrimary, toPrimary);
@@ -464,7 +752,7 @@ async function archiveAllDoneTickets(): Promise<void> {
 			continue;
 		}
 		archived++;
-		if (state.workspace?.root === root && file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
+		if (sameWorkspace(root, startWsKey) && !isWorkspaceSettingsReadOnly() && file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
 			await saveSetting({ activeTicket: null }, "workspace").catch(() => {});
 		}
 		try {
@@ -474,7 +762,7 @@ async function archiveAllDoneTickets(): Promise<void> {
 			notify(`Archived ${file.ticket || baseName(fromPrimary)}, but could not update links: ${e?.message ?? e}`, "error");
 		}
 	}
-	if (state.workspace?.root !== root) return;
+	if (!sameWorkspace(root, startWsKey)) return;
 	if (archived) {
 		setState((s) => {
 			s.treeVersion += 1;
@@ -493,13 +781,13 @@ async function archiveAllDoneTickets(): Promise<void> {
  * name, its place in the Explorer, a new name, the trash. Right-click, the
  * menu key or Shift+F10 (ADR 0010).
  */
-async function rowMenu(file: DocFile, at: Point) {
-	const startRoot = state.workspace?.root;
+/** Builds context menu entries for a Docs row respecting file, Layout 2 ticketFolder, and destination RO locks (C2-P2-4). */
+export function buildDocRowMenuItems(file: DocFile, options?: { inApp?: boolean }): RowMenuEntry[] | null {
+	const hostInApp = options?.inApp ?? inApp;
+	const root = state.workspace?.root;
 	const catalog = isCatalog(file);
 	const manifest = file.group === "registries" && /(^|[\\/])files\.csv$/i.test(file.name);
-	// A state is a Markdown document's front matter: a query or a table kept in the knowledge base has none.
 	const markdown = /\.(md|markdown)$/i.test(file.name);
-	// A message exchanged with another system is a contract with it, and has a state too: draft, agreed, retired.
 	const contract = file.group === "schema" && file.kind === "interfaces" && !/(^|[\\/])readme\.(md|markdown)$/i.test(file.name);
 	const hasStatus =
 		markdown &&
@@ -509,9 +797,6 @@ async function rowMenu(file: DocFile, at: Point) {
 				(file.status || file.group !== "knowledge" || file.kind === "decisions" || file.kind === "questions")));
 	const allStates = hasStatus ? statusChoices(file) : [];
 	const UPDATE = catalog ? "Update catalogs" : "Update file manifest";
-	// A file that is not there yet has one thing that can be done to it.
-	// The project's own settings file is what makes the folder a project: it is not renamed or thrown away from its
-	// row here, where nothing would read the project again after it.
 	const own = Boolean(state.project && canonical(file.path) === canonical(state.project.path));
 	const isTicket = file.group === "tickets" && !catalog;
 	const isArchivableDoc =
@@ -567,10 +852,29 @@ async function rowMenu(file: DocFile, at: Point) {
 		: [];
 
 	const ro = isDocTargetReadOnly(file.path);
+	const ticketFolderRo = Boolean(file.ticketFolder && isDocTargetReadOnly(file.ticketFolder));
+	const docsDir = root ? joinPath(root, ...folderParts(state.project?.docs ?? "docs")) : "";
+	const ticketsRoot = docsDir ? joinPath(docsDir, DOC_FOLDERS.tickets) : "";
+	const ticketArchiveDir = ticketsRoot ? joinPath(ticketsRoot, "archive") : "";
+	const ticketsRootRo = isDocTargetReadOnly(ticketsRoot);
+	const canArchiveTicket = !ro && !ticketFolderRo && !isDocTargetReadOnly(ticketArchiveDir);
+	const canUnarchiveTicket = !ro && !ticketFolderRo && !ticketsRootRo;
+	const canArchiveDoc = !ro && !isDocTargetReadOnly(joinPath(dirName(file.path), "archive"));
+	const canRenameRow = !ro && !own && !(isTicket && ticketFolderRo);
+	const testRunsDir = file.ticketFolder ? joinPath(file.ticketFolder, "test-runs") : docsDir ? joinPath(docsDir, "tests") : "";
+	const canGenProtocol = !ro && !isDocTargetReadOnly(testRunsDir);
+
 	const caps = docsExportCapabilities({
-		inApp,
+		inApp: hostInApp,
 		primaryReadOnly: isPrimaryReadOnly(),
 		workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+		exportTargetReadOnly: isExportTargetReadOnly(),
+	});
+	const ticketCaps = docsExportCapabilities({
+		inApp: hostInApp,
+		primaryReadOnly: isPrimaryReadOnly(),
+		workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+		exportTargetReadOnly: isExportTargetReadOnly(file.ticketFolder),
 	});
 	const workflowSection: RowMenuEntry[] = ro
 		? [
@@ -581,10 +885,12 @@ async function rowMenu(file: DocFile, at: Point) {
 				...statusSubmenu,
 				...(markdown && !catalog ? [RECORD_APPROVAL] : []),
 				...(catalog || manifest ? [UPDATE] : []),
-				...(isTicket && file.ticket ? [NEW_SUBTICKET, CLONE_TICKET, SPLIT_SUBTICKET, CLOSEOUT_TICKET] : []),
+				...(isTicket && file.ticket
+					? [...(!ticketsRootRo ? [NEW_SUBTICKET, CLONE_TICKET, SPLIT_SUBTICKET] : []), CLOSEOUT_TICKET]
+					: []),
 				...(isTicket
 					? file.ticketFolder
-						? [{ label: "Ticket folder", children: [NEW_TICKET_FILE, SHOW_TICKET_FOLDER] }]
+						? [{ label: "Ticket folder", children: ticketFolderRo ? [SHOW_TICKET_FOLDER] : [NEW_TICKET_FILE, SHOW_TICKET_FOLDER] }]
 						: [CREATE_TICKET_FOLDER]
 					: []),
 				...(isAnsweredQuestion ? [PROMOTE_DECISION] : []),
@@ -594,17 +900,17 @@ async function rowMenu(file: DocFile, at: Point) {
 			];
 
 	const ticketPacketEntries: RowMenuEntry[] = [
-		...(caps.canExportTextOrHtml ? [EXPORT_PACKET_HTML] : []),
-		...(caps.canExportDocx ? [EXPORT_PACKET_DOCX] : []),
-		...(caps.canExportTextOrHtml ? [EXPORT_PACKET_MD] : []),
+		...(ticketCaps.canExportTextOrHtml ? [EXPORT_PACKET_HTML] : []),
+		...(ticketCaps.canExportDocx ? [EXPORT_PACKET_DOCX] : []),
+		...(ticketCaps.canExportTextOrHtml ? [EXPORT_PACKET_MD] : []),
 	];
 	const ticketManifestEntries: RowMenuEntry[] = [
-		...(caps.canExportTextOrHtml ? [EXPORT_MANIFEST_MD, EXPORT_MANIFEST_CSV] : []),
-		...(caps.canExportDocx ? [EXPORT_MANIFEST_DOCX] : []),
+		...(ticketCaps.canExportTextOrHtml ? [EXPORT_MANIFEST_MD, EXPORT_MANIFEST_CSV] : []),
+		...(ticketCaps.canExportDocx ? [EXPORT_MANIFEST_DOCX] : []),
 	];
 	const ticketAuditEntries: RowMenuEntry[] = [
 		...(caps.canExportTextOrHtml ? [EXPORT_TICKET_RTM] : []),
-		...(!ro ? [GEN_TEST_PROTOCOL] : []),
+		...(canGenProtocol ? [GEN_TEST_PROTOCOL] : []),
 	];
 	const exportChildren: RowMenuEntry[] = markdown
 		? [
@@ -636,13 +942,13 @@ async function rowMenu(file: DocFile, at: Point) {
 	const lifecycleSection: RowMenuEntry[] = ro
 		? []
 		: [
-				...(isTicket ? [archived ? UNARCHIVE_TICKET : ARCHIVE_TICKET] : []),
-				...(isArchivableDoc ? [ARCHIVE_RETIRE] : []),
-				...(own ? [] : [{ label: RENAME, value: RENAME, keys: "F2" }]),
+				...(isTicket ? (archived ? (canUnarchiveTicket ? [UNARCHIVE_TICKET] : []) : canArchiveTicket ? [ARCHIVE_TICKET] : []) : []),
+				...(isArchivableDoc && canArchiveDoc ? [ARCHIVE_RETIRE] : []),
+				...(canRenameRow ? [{ label: RENAME, value: RENAME, keys: "F2" }] : []),
 			];
 
-	if (!file.exists && ro) return;
-	const items: RowMenuEntry[] = file.exists
+	if (!file.exists && ro) return null;
+	return file.exists
 		? [
 				OPEN,
 				SIDE,
@@ -656,8 +962,44 @@ async function rowMenu(file: DocFile, at: Point) {
 				...(own || ro ? [] : (["separator", { label: TRASH, value: TRASH, keys: "Delete", danger: true }] as RowMenuEntry[])),
 			]
 		: [CREATE];
+}
+
+async function rowMenu(file: DocFile, at: Point) {
+	const startRoot = state.workspace?.root;
+	const startWsKey = workspaceKey(state.workspace);
+	const catalog = isCatalog(file);
+	const isTicket = file.group === "tickets" && !catalog;
+	const UPDATE = catalog ? "Update catalogs" : "Update file manifest";
+	const EXPORT_HTML_COPY = "Copy as rich HTML";
+	const EXPORT_JIRA_COPY = "Copy as Jira / Confluence markup";
+	const EXPORT_PRINT = "Print / Save as PDF…";
+	const EXPORT_HTML_FILE = "Export standalone HTML…";
+	const EXPORT_DOCX_FILE = "Export as Word (.docx)…";
+	const EXPORT_PACKET_HTML = "Release packet (HTML)…";
+	const EXPORT_PACKET_DOCX = "Release packet (Word .docx)…";
+	const EXPORT_PACKET_MD = "Release packet (Markdown)…";
+	const EXPORT_MANIFEST_MD = "Deployment manifest (Markdown)…";
+	const EXPORT_MANIFEST_CSV = "Deployment manifest (CSV)…";
+	const EXPORT_MANIFEST_DOCX = "Deployment manifest (Word .docx)…";
+	const EXPORT_TICKET_RTM = "Traceability Matrix (RTM)…";
+	const GEN_TEST_PROTOCOL = "Generate Test Execution Protocol (IQ/OQ/PQ)…";
+	const RECORD_APPROVAL = "Record Approval…";
+	const CLONE_TICKET = "Clone ticket…";
+	const SPLIT_SUBTICKET = "Split into sub-ticket…";
+	const CLOSEOUT_TICKET = "Close out ticket…";
+	const UNARCHIVE_TICKET = "Unarchive ticket…";
+	const PROMOTE_DECISION = "Promote answer to decision…";
+	const DOC_FROM_SQL = "Generate table doc from SQL…";
+	const SQL_FROM_DOC = "Generate / update SQL DDL…";
+	const LINK_SQL_SOURCE = "Link / change SQL source…";
+	const FIND_IN_CODE = "Find usages in code";
+	const isFocusedTicket = Boolean(file.ticket && state.settings.activeTicket?.toLowerCase() === file.ticket.toLowerCase());
+	const SET_ACTIVE_TICKET = isFocusedTicket ? `Clear active ticket (${file.ticket})` : `Set ${file.ticket} as active ticket`;
+
+	const items = buildDocRowMenuItems(file);
+	if (!items) return;
 	const picked = await chooseFromMenu(`Actions for ${file.ticket ?? file.title ?? file.name}`, items, at);
-	if (!picked || state.workspace?.root !== startRoot) return;
+	if (!picked || !sameWorkspace(startRoot, startWsKey)) return;
 	if (picked === OPEN) await openFile(file.path, { keep: true });
 	else if (picked === SIDE) await openToSide(file.path);
 	else if (picked === CREATE) await setUpProject();
@@ -822,18 +1164,7 @@ function ItemRow(props: {
 				{props.label ?? (isCatalog(props.file) ? "Catalog" : props.file.title || props.file.name)}
 			</span>
 			<Show when={props.file.group === "tickets" && !isCatalog(props.file) && props.file.release}>
-				<span
-					class="meta doc-release-pill"
-					title={`Release: ${props.file.release}`}
-					style={{
-						padding: "0 5px",
-						"border-radius": "999px",
-						border: "1px solid color-mix(in srgb, var(--border) 90%, transparent)",
-						"font-size": "var(--text-xs)",
-						"line-height": "1.35",
-						"white-space": "nowrap",
-					}}
-				>
+				<span class="meta doc-release-pill" title={`Release: ${props.file.release}`}>
 					{props.file.release}
 				</span>
 			</Show>
@@ -946,19 +1277,16 @@ const allFolds = () => [
 async function headMenu(section: DocSection, title: string, at: Point) {
 	const project = state.project;
 	const root = state.workspace?.root;
+	const startWsKey = workspaceKey(state.workspace);
 	if (!project || !root) return;
 	const folder = sectionFolder(section, project);
-	const hasDoneTickets =
-		section === "work" &&
-		docs().some(
-			(d) => d.exists && d.group === "tickets" && !isCatalog(d) && !isArchivedTicket(d) && !isArchivedTicketPath(d) && toneOf(d.status) === "done",
-		);
+	const hasDoneTickets = section === "work" && hasArchivableDoneTickets(docs());
 	const sectionDir = joinPath(root, ...folderParts(folder));
 	const entries = isDocTargetReadOnly(sectionDir)
 		? [SHOW_FOLDER]
 		: sectionMenuEntries(section, { archiveAllDone: hasDoneTickets ? ARCHIVE_ALL_DONE : undefined });
 	const picked = await chooseFromMenu(`Actions for ${title}, in ${folderSaid(folder)}`, entries, at);
-	if (!picked || state.workspace?.root !== root) return;
+	if (!picked || !sameWorkspace(root, startWsKey)) return;
 	if (picked === ARCHIVE_ALL_DONE) return void archiveAllDoneTickets();
 	const kind = kindOf(section) ?? KNOWLEDGE.find((known) => picked === newOfKind(known));
 	// From the schema's own heading, the kind is the one whose entry was picked; from a kind's heading, that kind.
@@ -1290,71 +1618,25 @@ export function Docs() {
 		});
 	};
 	/** Narrows every list in the panel to the documents the words typed are in. */
-	const [filter, setFilter] = createSignal("");
-	const [mode, setMode] = createSignal<DocsMode>("all");
-	// The text filter is out of sight until the filter menu or Ctrl+F asks for it (ADR 0050).
-	const filterBox = filterToggle(filter, setFilter);
-	const [releaseFilter, setReleaseFilter] = createSignal("");
-	const [activeTag, setActiveTag] = createSignal<string | null>(null);
-	const [selectedPaths, setSelectedPaths] = createSignal<Set<string>>(new Set());
-	let anchorPath: string | null = null;
+	const filterCtrl = createDocsFilterController();
+	const {
+		filter,
+		setFilter,
+		mode,
+		setMode,
+		filterBox,
+		releaseFilter,
+		setReleaseFilter,
+		activeTag,
+		setActiveTag,
+		selectedPaths,
+		setSelectedPaths,
+		truncated,
+		focusedTicket,
+		releases,
+		tags,
+	} = filterCtrl;
 	let panelEl: HTMLDivElement | undefined;
-	const [truncated, setTruncated] = createSignal<{ folder: string; limit: number; total: number }[]>([]);
-	let truncSeq = 0;
-	let prevRoot: string | undefined;
-	createEffect(
-		() => [state.workspace?.root, state.treeVersion, docs().length] as const,
-		([root]) => {
-			const seq = ++truncSeq;
-			const rootChanged = root !== prevRoot;
-			prevRoot = root;
-			if (rootChanged) {
-				setTruncated([]);
-				setSelectedPaths(new Set<string>());
-				anchorPath = null;
-			}
-			if (!root) {
-				setTruncated([]);
-				return () => {
-					truncSeq++;
-				};
-			}
-			void backend
-				.docsTruncated()
-				.then((list) => {
-					if (seq === truncSeq) setTruncated(list);
-				})
-				.catch(() => {
-					if (seq === truncSeq) setTruncated([]);
-				});
-			return () => {
-				truncSeq++;
-			};
-		},
-	);
-
-	const focusedTicket = () => state.settings.activeTicket?.trim() || "";
-	createEffect(
-		() => !focusedTicket() && mode() === "ticket",
-		(shouldReset) => {
-			if (shouldReset) setMode("all");
-		},
-	);
-	const releases = createMemo(() =>
-		[...new Set(docs().filter((d) => d.exists && !isCatalog(d) && d.release?.trim()).map((d) => d.release!.trim()))].sort((a, b) =>
-			a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }),
-		),
-	);
-	createEffect(
-		() => {
-			const rel = releaseFilter();
-			return Boolean(rel && !releases().some((r) => r.toLowerCase() === rel.toLowerCase()));
-		},
-		(staleRelease) => {
-			if (staleRelease) setReleaseFilter("");
-		},
-	);
-	const tags = createMemo(() => workspaceTags(docs()));
 	const filtering = () => Boolean(filter().trim()) || mode() !== "all" || Boolean(activeTag()) || Boolean(releaseFilter());
 	const hasIssue = (d: DocFile) => hasAnyDocIssue(d, issuesByPath(), canonical);
 	const issueCount = createMemo(() => docs().filter((d) => hasIssue(d)).length);
@@ -1383,7 +1665,7 @@ export function Docs() {
 			if (!isBulkSelectable(file)) return false;
 			e.preventDefault();
 			const fallbackAnchor =
-				anchorPath ??
+				filterCtrl.getAnchorPath() ??
 				(() => {
 					const active = activePath();
 					if (!active) return null;
@@ -1392,11 +1674,11 @@ export function Docs() {
 				})();
 			const res = applyMultiSelectClick(selectedPaths(), orderedVisibleSelectable(), fallbackAnchor, file.path, { ctrl, shift });
 			setSelectedPaths(res.selected);
-			anchorPath = res.anchor;
+			filterCtrl.setAnchorPath(res.anchor);
 			return true;
 		}
 		if (selectedPaths().size > 0) setSelectedPaths(new Set<string>());
-		if (isBulkSelectable(file)) anchorPath = file.path;
+		if (isBulkSelectable(file)) filterCtrl.setAnchorPath(file.path);
 		return false;
 	};
 
@@ -1415,6 +1697,7 @@ export function Docs() {
 		const targets = rawTargets.filter((d) => !isPathReadOnly(d.path));
 		if (!targets.length) return;
 		const startRoot = state.workspace?.root;
+		const startWsKey = workspaceKey(state.workspace);
 		const statusPool = [...new Set([...targets.flatMap((d) => statusChoices(d)), "open", "in progress", "waiting", "review", "done", "draft", "approved", "decided", "answered", "retired", "superseded"])];
 		const picked = await quickPick<string>({
 			title: `Set status for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"}`,
@@ -1425,25 +1708,26 @@ export function Docs() {
 				badge: { text: st, tone: toneOf(st) },
 			})),
 		});
-		if (!picked || state.workspace?.root !== startRoot) return;
+		if (!picked || !sameWorkspace(startRoot, startWsKey)) return;
 		if (targets.length > 1) {
 			const GO = `Set status on ${targets.length} documents`;
 			if ((await choose(`Set status to "${picked}" on ${targets.length} documents (${previewNames(targets)})?`, [GO])) !== GO) {
 				return;
 			}
-			if (state.workspace?.root !== startRoot) return;
+			if (!sameWorkspace(startRoot, startWsKey)) return;
 		}
 		const todayStr = localDay();
 		let changed = 0;
 		let failed = 0;
 		for (const doc of targets) {
-			if (state.workspace?.root !== startRoot) break;
+			if (!sameWorkspace(startRoot, startWsKey)) break;
 			try {
 				// The status is set whether or not the day it was answered can be: an `answered:` the document writes
 				// over several lines is left as it is, and said.
 				let answeredLeft = false;
 				if (targets.length === 1) {
 					await setStatus(doc.path, picked);
+					if (!sameWorkspace(startRoot, startWsKey)) break;
 					changed++;
 				} else if (
 					await editDocFrontMatter(doc.path, "status", (text) => {
@@ -1462,13 +1746,15 @@ export function Docs() {
 				) {
 					changed++;
 				}
+				if (!sameWorkspace(startRoot, startWsKey)) break;
 				if (answeredLeft) notify(`${baseName(doc.path)} has its status, but not the day it was answered: its answered: is written over several lines. Change it in the text.`, "error");
 			} catch (e: any) {
+				if (!sameWorkspace(startRoot, startWsKey)) break;
 				failed++;
 				notify(`Could not update ${baseName(doc.path)}: ${e?.message ?? e}`, "error");
 			}
 		}
-		if (state.workspace?.root !== startRoot) return;
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		if (targets.length > 1) {
 			if (changed) {
 				setState((s) => {
@@ -1492,6 +1778,7 @@ export function Docs() {
 		const targets = rawTargets.filter((d) => !isPathReadOnly(d.path));
 		if (!targets.length) return;
 		const startRoot = state.workspace?.root;
+		const startWsKey = workspaceKey(state.workspace);
 		const existingTags = tags();
 		let raw: string | null = null;
 		if (existingTags.length) {
@@ -1515,12 +1802,12 @@ export function Docs() {
 				placeholder: "Search existing tags or add a new tag…",
 				items,
 			});
-			if (!chosen || state.workspace?.root !== startRoot) return;
+			if (!chosen || !sameWorkspace(startRoot, startWsKey)) return;
 			raw = chosen === "__new__" ? (await ask(`New tag for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (without #)`))?.trim() ?? null : chosen;
 		} else {
 			raw = (await ask(`Add tag to ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (without #)`))?.trim() ?? null;
 		}
-		if (!raw || state.workspace?.root !== startRoot) return;
+		if (!raw || !sameWorkspace(startRoot, startWsKey)) return;
 		const tag = normalizeTag(raw, { fromYaml: true });
 		if (!tag) return notify("Enter a valid tag name (letters, digits, _, -, /).", "error");
 		if (targets.length > 1) {
@@ -1528,20 +1815,22 @@ export function Docs() {
 			if ((await choose(`Add tag #${tag} to ${targets.length} documents (${previewNames(targets)})?`, [GO])) !== GO) {
 				return;
 			}
-			if (state.workspace?.root !== startRoot) return;
+			if (!sameWorkspace(startRoot, startWsKey)) return;
 		}
 		let changed = 0;
 		let failed = 0;
 		for (const doc of targets) {
-			if (state.workspace?.root !== startRoot) break;
+			if (!sameWorkspace(startRoot, startWsKey)) break;
 			try {
 				if (await editDocFrontMatter(doc.path, "tags", (text) => addToFrontMatterList(text, "tags", tag))) changed++;
+				if (!sameWorkspace(startRoot, startWsKey)) break;
 			} catch (e: any) {
+				if (!sameWorkspace(startRoot, startWsKey)) break;
 				failed++;
 				notify(`Could not update ${baseName(doc.path)}: ${e?.message ?? e}`, "error");
 			}
 		}
-		if (state.workspace?.root !== startRoot) return;
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		if (changed) {
 			setState((s) => {
 				s.treeVersion += 1;
@@ -1561,6 +1850,7 @@ export function Docs() {
 		const targets = rawTargets.filter((d) => !isPathReadOnly(d.path));
 		if (!targets.length) return;
 		const startRoot = state.workspace?.root;
+		const startWsKey = workspaceKey(state.workspace);
 		const existingReleases = releases();
 		let val: string | null = null;
 		if (existingReleases.length) {
@@ -1583,31 +1873,33 @@ export function Docs() {
 				placeholder: "Search existing releases or enter a new one…",
 				items,
 			});
-			if (!chosen || state.workspace?.root !== startRoot) return;
+			if (!chosen || !sameWorkspace(startRoot, startWsKey)) return;
 			val = chosen === "__new__" ? (await ask(`Set release for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (e.g. R2026.12)`))?.trim() ?? null : chosen;
 		} else {
 			val = (await ask(`Set release for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (e.g. R2026.12)`))?.trim() ?? null;
 		}
-		if (!val || state.workspace?.root !== startRoot) return;
+		if (!val || !sameWorkspace(startRoot, startWsKey)) return;
 		if (targets.length > 1) {
 			const GO = `Set release on ${targets.length} documents`;
 			if ((await choose(`Set release: "${val}" on ${targets.length} documents (${previewNames(targets)})?`, [GO])) !== GO) {
 				return;
 			}
-			if (state.workspace?.root !== startRoot) return;
+			if (!sameWorkspace(startRoot, startWsKey)) return;
 		}
 		let changed = 0;
 		let failed = 0;
 		for (const doc of targets) {
-			if (state.workspace?.root !== startRoot) break;
+			if (!sameWorkspace(startRoot, startWsKey)) break;
 			try {
 				if (await editDocFrontMatter(doc.path, "release", (text) => withFrontMatter(text, "release", val))) changed++;
+				if (!sameWorkspace(startRoot, startWsKey)) break;
 			} catch (e: any) {
+				if (!sameWorkspace(startRoot, startWsKey)) break;
 				failed++;
 				notify(`Could not update ${baseName(doc.path)}: ${e?.message ?? e}`, "error");
 			}
 		}
-		if (state.workspace?.root !== startRoot) return;
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		if (changed) {
 			setState((s) => {
 				s.treeVersion += 1;
@@ -1627,6 +1919,7 @@ export function Docs() {
 		const targets = rawTargets.filter((d) => !isPathReadOnly(d.path));
 		if (!targets.length) return;
 		const startRoot = state.workspace?.root;
+		const startWsKey = workspaceKey(state.workspace);
 		const field = await quickPick<"change-control" | "gxp-impact">({
 			title: `Governance field for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"}`,
 			searchable: false,
@@ -1645,7 +1938,7 @@ export function Docs() {
 				},
 			],
 		});
-		if (!field || state.workspace?.root !== startRoot) return;
+		if (!field || !sameWorkspace(startRoot, startWsKey)) return;
 		let value: string | null = null;
 		if (field === "change-control") {
 			value = (await ask(`Change-control ID for ${targets.length} ${targets.length === 1 ? "document" : "documents"} (e.g. CC-2026-042)`))?.trim() ?? null;
@@ -1663,26 +1956,28 @@ export function Docs() {
 				],
 			});
 		}
-		if (!value || state.workspace?.root !== startRoot) return;
+		if (!value || !sameWorkspace(startRoot, startWsKey)) return;
 		if (targets.length > 1) {
 			const GO = `Set ${field} on ${targets.length} documents`;
 			if ((await choose(`Set ${field}: "${value}" on ${targets.length} documents (${previewNames(targets)})?`, [GO])) !== GO) {
 				return;
 			}
-			if (state.workspace?.root !== startRoot) return;
+			if (!sameWorkspace(startRoot, startWsKey)) return;
 		}
 		let changed = 0;
 		let failed = 0;
 		for (const doc of targets) {
-			if (state.workspace?.root !== startRoot) break;
+			if (!sameWorkspace(startRoot, startWsKey)) break;
 			try {
 				if (await editDocFrontMatter(doc.path, field, (text) => withFrontMatter(text, field, value))) changed++;
+				if (!sameWorkspace(startRoot, startWsKey)) break;
 			} catch (e: any) {
+				if (!sameWorkspace(startRoot, startWsKey)) break;
 				failed++;
 				notify(`Could not update ${baseName(doc.path)}: ${e?.message ?? e}`, "error");
 			}
 		}
-		if (state.workspace?.root !== startRoot) return;
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		if (changed) {
 			setState((s) => {
 				s.treeVersion += 1;
@@ -1698,6 +1993,7 @@ export function Docs() {
 
 	const bulkBundleOrRtm = async () => {
 		const startRoot = state.workspace?.root;
+		const startWsKey = workspaceKey(state.workspace);
 		const tickets = selectedDocs().filter((d) => d.group === "tickets" && !isCatalog(d) && d.ticket);
 		if (!tickets.length) {
 			notify("Select at least one ticket to export a Release Bundle or RTM.");
@@ -1722,13 +2018,14 @@ export function Docs() {
 				},
 			],
 		});
-		if (!picked || state.workspace?.root !== startRoot) return;
+		if (!picked || !sameWorkspace(startRoot, startWsKey)) return;
 		if (picked === "bundle") await exportReleaseBundle(undefined, { tickets });
 		else if (picked === "rtm") await exportRtm(undefined, { tickets });
 	};
 
 	const bulkArchive = async () => {
 		const root = state.workspace?.root;
+		const startWsKey = workspaceKey(state.workspace);
 		const project = state.project;
 		const rawTargets = selectedDocs();
 		if (isPrimaryReadOnly() || bulkTargetsReadOnly(rawTargets)) return notify("Cannot archive documents inside a read-only workspace folder.", "error");
@@ -1739,7 +2036,12 @@ export function Docs() {
 		const ticketsToArchive = isDocTargetReadOnly(ticketArchiveDir)
 			? []
 			: targets.filter(
-					(d) => d.group === "tickets" && !isCatalog(d) && !isArchivedTicket(d) && !isArchivedTicketPath(d),
+					(d) =>
+						d.group === "tickets" &&
+						!isCatalog(d) &&
+						!isArchivedTicket(d) &&
+						!isArchivedTicketPath(d) &&
+						(!d.ticketFolder || !isDocTargetReadOnly(d.ticketFolder)),
 				);
 		const docsToArchive = targets.filter(
 			(d) =>
@@ -1758,21 +2060,27 @@ export function Docs() {
 		if ((await choose(`Move ${total} selected ${total === 1 ? "document" : "documents"} (${previewNames(combined)}) into archive/?`, [GO])) !== GO) {
 			return;
 		}
-		if (!state.workspace || state.workspace.root !== root) return;
+		if (!sameWorkspace(root, startWsKey)) return;
 		const { retargetScopedFolder } = await import("./Explorer");
+		if (!sameWorkspace(root, startWsKey)) return;
 		let archived = 0;
 		const archivedOriginals = new Set<string>();
 		const skipped: string[] = [];
 
 		for (const file of ticketsToArchive) {
-			if (!state.workspace || state.workspace.root !== root) break;
+			if (!sameWorkspace(root, startWsKey)) break;
 			const isLayout1 = Boolean(file.ticketFolder && isInside(file.ticketFolder, file.path));
 			const isLayout2 = Boolean(file.ticketFolder && !isLayout1);
 			const fromPrimary = isLayout1 ? file.ticketFolder! : file.path;
 			const toPrimary = joinPath(ticketArchiveDir, baseName(fromPrimary));
 			const fromSibling = isLayout2 ? file.ticketFolder! : null;
 			const toSibling = fromSibling ? joinPath(ticketArchiveDir, baseName(fromSibling)) : null;
+			if (isDocTargetReadOnly(fromPrimary) || isDocTargetReadOnly(toPrimary) || (fromSibling && isDocTargetReadOnly(fromSibling)) || (toSibling && isDocTargetReadOnly(toSibling))) {
+				skipped.push(file.ticket || baseName(fromPrimary));
+				continue;
+			}
 			const archiveEntries = await backend.list(ticketArchiveDir).catch(() => []);
+			if (!sameWorkspace(root, startWsKey)) break;
 			const existingNames = new Set(archiveEntries.map((e) => e.name.toLowerCase()));
 			if (existingNames.has(baseName(toPrimary).toLowerCase()) || (toSibling && existingNames.has(baseName(toSibling).toLowerCase()))) {
 				skipped.push(file.ticket || baseName(fromPrimary));
@@ -1792,11 +2100,17 @@ export function Docs() {
 					break;
 				}
 			}
+			if (!sameWorkspace(root, startWsKey)) break;
 			if (!allSaved) {
 				skipped.push(file.ticket || baseName(fromPrimary));
 				continue;
 			}
 			const beforeDocs = await backend.docs().catch(() => docs().slice());
+			if (!sameWorkspace(root, startWsKey)) break;
+			if (isDocTargetReadOnly(fromPrimary) || isDocTargetReadOnly(toPrimary) || (fromSibling && isDocTargetReadOnly(fromSibling)) || (toSibling && isDocTargetReadOnly(toSibling))) {
+				skipped.push(file.ticket || baseName(fromPrimary));
+				continue;
+			}
 			try {
 				await backend.rename(fromPrimary, toPrimary);
 				fileRenamed(fromPrimary, toPrimary);
@@ -1819,7 +2133,7 @@ export function Docs() {
 			}
 			archived++;
 			archivedOriginals.add(file.path);
-			if (state.workspace?.root === root && file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
+			if (sameWorkspace(root, startWsKey) && !isWorkspaceSettingsReadOnly() && file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
 				await saveSetting({ activeTicket: null }, "workspace").catch(() => {});
 			}
 			try {
@@ -1831,10 +2145,15 @@ export function Docs() {
 		}
 
 		for (const file of docsToArchive) {
-			if (!state.workspace || state.workspace.root !== root) break;
+			if (!sameWorkspace(root, startWsKey)) break;
 			const archiveDir = joinPath(dirName(file.path), "archive");
 			const dest = joinPath(archiveDir, baseName(file.path));
+			if (isDocTargetReadOnly(file.path) || isDocTargetReadOnly(dest)) {
+				skipped.push(file.title || baseName(file.path));
+				continue;
+			}
 			const existing = await backend.list(archiveDir).catch(() => []);
+			if (!sameWorkspace(root, startWsKey)) break;
 			if (existing.some((e) => e.name.toLowerCase() === baseName(dest).toLowerCase())) {
 				skipped.push(file.title || baseName(file.path));
 				continue;
@@ -1844,7 +2163,13 @@ export function Docs() {
 				skipped.push(file.title || baseName(file.path));
 				continue;
 			}
+			if (!sameWorkspace(root, startWsKey)) break;
 			const beforeDocs = await backend.docs().catch(() => docs().slice());
+			if (!sameWorkspace(root, startWsKey)) break;
+			if (isDocTargetReadOnly(file.path) || isDocTargetReadOnly(dest)) {
+				skipped.push(file.title || baseName(file.path));
+				continue;
+			}
 			try {
 				await backend.rename(file.path, dest);
 				fileRenamed(file.path, dest);
@@ -1861,7 +2186,7 @@ export function Docs() {
 			}
 		}
 
-		if (state.workspace?.root !== root) return;
+		if (!sameWorkspace(root, startWsKey)) return;
 		if (archivedOriginals.size) {
 			setSelectedPaths((prev) => {
 				const next = new Set(prev);
@@ -1960,7 +2285,8 @@ export function Docs() {
 				}
 				return changed ? next : prev;
 			});
-			if (anchorPath && !valid.has(anchorPath)) anchorPath = null;
+			const curAnchor = filterCtrl.getAnchorPath();
+			if (curAnchor && !valid.has(curAnchor)) filterCtrl.setAnchorPath(null);
 		},
 	);
 	const allVisibleSelected = createMemo(() => {
@@ -1984,19 +2310,24 @@ export function Docs() {
 	};
 	const bulkClearSelection = () => {
 		setSelectedPaths(new Set<string>());
-		anchorPath = null;
+		filterCtrl.setAnchorPath(null);
 	};
 	const selectedTicketCount = createMemo(() => selectedDocs().filter((d) => d.group === "tickets" && !isCatalog(d) && d.ticket).length);
-	const selectedArchivableCount = createMemo(
-		() =>
-			selectedDocs().filter(
-				(d) =>
-					(d.group === "tickets" && !isCatalog(d) && !isArchivedTicket(d) && !isArchivedTicketPath(d)) ||
-					((d.group === "specs" || (d.group === "knowledge" && d.kind === "decisions")) && !isCatalog(d) && !/[\\/]archive[\\/]/i.test(d.path)),
-			).length,
-	);
+	const selectedArchivableCount = createMemo(() => countArchivableDocs(selectedDocs()));
+	const docsExportCaps = () =>
+		docsExportCapabilities({
+			inApp,
+			primaryReadOnly: isPrimaryReadOnly(),
+			workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+			exportTargetReadOnly: isExportTargetReadOnly(),
+		});
+	const canBundleExport = () => {
+		const c = docsExportCaps();
+		return c.canExportTextOrHtml || c.canExportDocx;
+	};
 	const openBulkMenu = async (at: Point) => {
 		const startRoot = state.workspace?.root;
+		const startWsKey = workspaceKey(state.workspace);
 		const n = selectedDocs().length;
 		if (!n) return;
 		const STATUS = `Set status (${n} selected)…`;
@@ -2007,14 +2338,10 @@ export function Docs() {
 		const ARCHIVE = `Archive (${selectedArchivableCount()} selected)…`;
 		const CLEAR = "Clear selection";
 		const ro = bulkTargetsReadOnly(selectedDocs());
-		const caps = docsExportCapabilities({
-			inApp,
-			primaryReadOnly: isPrimaryReadOnly(),
-			workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-		});
+		const bundleAllowed = selectedTicketCount() > 0 && canBundleExport();
 		const entries: RowMenuEntry[] = ro
 			? [
-					...(selectedTicketCount() > 0 && caps.canExportTextOrHtml ? [BUNDLE, "separator" as const] : []),
+					...(bundleAllowed ? [BUNDLE, "separator" as const] : []),
 					CLEAR,
 				]
 			: [
@@ -2022,13 +2349,13 @@ export function Docs() {
 					TAG,
 					RELEASE,
 					GOV,
-					...(selectedTicketCount() > 0 ? ["separator" as const, BUNDLE] : []),
+					...(bundleAllowed ? ["separator" as const, BUNDLE] : []),
 					...(selectedArchivableCount() > 0 ? [ARCHIVE] : []),
 					"separator",
 					CLEAR,
 				];
 		const picked = await chooseFromMenu(`${n} selected documents`, entries, at);
-		if (!picked || state.workspace?.root !== startRoot) return;
+		if (!picked || !sameWorkspace(startRoot, startWsKey)) return;
 		if (picked === STATUS) await bulkSetStatus();
 		else if (picked === TAG) await bulkAddTag();
 		else if (picked === RELEASE) await bulkSetRelease();
@@ -2045,11 +2372,6 @@ export function Docs() {
 		issuesOf: (path) => issuesByPath().get(canonical(path)),
 		openBulkMenu,
 	};
-	const docsRootPath = () => {
-		const r = state.workspace?.root;
-		return r ? joinPath(r, ...folderParts(state.project?.docs ?? "docs")) : "";
-	};
-	const docsRootReadOnly = () => isDocTargetReadOnly(docsRootPath());
 	return (
 		<DocsPanelContext value={panelCtx}>
 		<div
@@ -2065,95 +2387,23 @@ export function Docs() {
 		>
 			<div class="panel-title">
 				<span>Docs</span>
-				<Show when={!docsRootReadOnly()}>
+				<Show when={!isPrimaryReadOnly()}>
 					<Menu
 						floating
 						label="New document, export, import, or update the catalogs"
 						title="New…: a ticket, spec, plan, decision, question, snippet, prompt, registry, table, interface message, file layout or document. Also: import, export, onboard, update catalogs"
-						items={() => {
-							const root = state.workspace?.root ?? "";
-							const docsDir = docsRootPath();
-							const schemaDir = root ? joinPath(root, ...folderParts(state.project?.schema ?? "schema")) : "";
-							const plansDir = root ? joinPath(root, ...folderParts(state.project?.plans ?? "design")) : "";
-							const ticketsRo = isDocTargetReadOnly(docsDir ? joinPath(docsDir, DOC_FOLDERS.tickets) : "");
-							const specsRo = isDocTargetReadOnly(docsDir ? joinPath(docsDir, DOC_FOLDERS.specs) : "");
-							const plansRo = isDocTargetReadOnly(plansDir);
-							const knowledgeDir = docsDir ? joinPath(docsDir, DOC_FOLDERS.knowledge) : "";
-							const registriesRo = isDocTargetReadOnly(docsDir ? joinPath(docsDir, DOC_FOLDERS.registries) : "");
-							const schemaRo = isDocTargetReadOnly(schemaDir);
-							const templatesRo = isDocTargetReadOnly(docsDir ? joinPath(docsDir, "templates") : "");
-							const groups: MenuItem[][] = [
-								[
-									...(!ticketsRo
-										? [
-												{ label: "New ticket…", run: () => void newTicket() },
-												{ label: "Import tickets…", run: () => void importTickets() },
-											]
-										: []),
-									...(!specsRo ? [{ label: "New spec…", run: () => void newSpec() }] : []),
-									...(!plansRo ? [{ label: "New plan…", run: () => void import("../commands").then((m) => m.runCommand("new-plan")) }] : []),
-								],
-								[
-									...(!isDocTargetReadOnly(knowledgeDir ? joinPath(knowledgeDir, "decisions") : "") ? [{ label: "New decision…", run: () => void newKnowledge("decisions") }] : []),
-									...(!isDocTargetReadOnly(knowledgeDir ? joinPath(knowledgeDir, "questions") : "") ? [{ label: "New question…", run: () => void newKnowledge("questions") }] : []),
-									...(!isDocTargetReadOnly(knowledgeDir ? joinPath(knowledgeDir, "snippets") : "") ? [{ label: "New snippet…", run: () => void newKnowledge("snippets") }] : []),
-									...(!isDocTargetReadOnly(knowledgeDir ? joinPath(knowledgeDir, "prompts") : "") ? [{ label: "New prompt…", run: () => void newKnowledge("prompts") }] : []),
-									...(!isDocTargetReadOnly(knowledgeDir ? joinPath(knowledgeDir, "reference") : "") ? [{ label: "New reference note…", run: () => void newKnowledge("reference") }] : []),
-								],
-								!registriesRo
-									? [
-											{ label: "New registry…", run: () => void newRegistry() },
-											{ label: "Update file manifest", run: () => void updateManifest() },
-										]
-									: [],
-								!schemaRo
-									? [
-											...SCHEMAS.filter((kind) => !isDocTargetReadOnly(schemaDir ? joinPath(schemaDir, kind.id) : "")).map((kind) => ({
-												label: newOfKind(kind),
-												run: () => void newSchema(kind.id),
-											})),
-											{ label: "Generate table doc from SQL…", run: () => void generateSchemaDocFromSql() },
-										]
-									: [],
-								[
-									{ label: "New document…", run: () => void newDoc() },
-									{ label: "New from template…", run: () => void newNoteFromTemplate() },
-									...(!templatesRo ? [{ label: "Customize templates…", run: () => void manageTemplates() }] : []),
-									{ label: "Project state…", run: () => void newState() },
-									{ label: "Update catalogs", run: () => void updateCatalogs() },
-									{ label: "Start folder catalogs", run: () => void startFolderCatalogs() },
-								],
-								[
-									{ label: "Release Readiness…", run: () => void openReleaseReadiness() },
-									{ label: "Export Release Bundle…", run: () => void exportReleaseBundle() },
-									{ label: "Export Traceability Matrix (RTM)…", run: () => void exportRtm() },
-									{ label: "Import Word / HTML doc…", run: () => void importLegacyDoc() },
-									{ label: "Onboard existing workspace…", run: () => void onboardBrownfieldWorkspace() },
-								],
-							];
-							const out: MenuItem[] = [];
-							for (const g of groups) {
-								if (!g.length) continue;
-								if (out.length) out.push("separator");
-								out.push(...g);
-							}
-							return out;
-						}}
+						items={() => buildDocsHeaderMenuItems()}
 					>
 						<Icon name="add" />
 					</Menu>
 				</Show>
-				<Show when={docsRootReadOnly()}>
+				<Show when={isPrimaryReadOnly()}>
 					<Menu
 						floating
 						label="Release readiness and read-only exports"
 						title="Release Readiness and read-only exports"
 						items={() => {
-							const caps = docsExportCapabilities({
-								inApp,
-								primaryReadOnly: isPrimaryReadOnly(),
-								workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-							});
+							const caps = docsExportCaps();
 							return [
 								{ label: "Release Readiness…", run: () => void openReleaseReadiness() },
 								...(caps.canExportTextOrHtml
@@ -2253,7 +2503,7 @@ export function Docs() {
 						</span>
 					</span>
 					<div class="docs-stale-actions">
-						<Show when={!docsRootReadOnly() && canUpdateCatalogIssues(catalogIssues())}>
+						<Show when={!isPrimaryReadOnly() && canUpdateCatalogIssues(catalogIssues())}>
 							<button type="button" class="docs-stale-btn" title="Rewrite out-of-date or missing INDEX.md catalogs now (manual reconciliation)" onClick={() => void updateCatalogs()}>
 								Update
 							</button>
@@ -2390,7 +2640,7 @@ export function Docs() {
 								Governance…
 							</button>
 						</Show>
-						<Show when={!isPrimaryReadOnly() || !inApp}>
+						<Show when={canBundleExport()}>
 							<button type="button" class="docs-stale-btn" disabled={!selectedTicketCount()} onClick={() => void bulkBundleOrRtm()}>
 								Bundle / RTM…
 							</button>
@@ -2458,6 +2708,7 @@ export function Docs() {
 									onMenu={(at) => {
 										const tag = bucket().tag;
 										const startRoot = state.workspace?.root;
+										const startWsKey = workspaceKey(state.workspace);
 										void (async () => {
 											const FILTER = activeTag()?.toLowerCase() === tag.toLowerCase() ? "Clear tag filter" : `Filter Docs by #${tag}`;
 											const SEARCH = `Search workspace for #${tag} (YAML + prose)`;
@@ -2465,7 +2716,7 @@ export function Docs() {
 											const docsDirFull = startRoot ? joinPath(startRoot, ...folderParts(state.project?.docs ?? "docs")) : undefined;
 											const tagItems: RowMenuEntry[] = isDocTargetReadOnly(docsDirFull) ? [FILTER, SEARCH] : [FILTER, SEARCH, "separator", RENAME_TAG];
 											const picked = await chooseFromMenu(`Tag #${tag}`, tagItems, at);
-											if (!picked || state.workspace?.root !== startRoot) return;
+											if (!picked || !sameWorkspace(startRoot, startWsKey)) return;
 											if (picked === FILTER) setActiveTag((cur) => (cur?.toLowerCase() === tag.toLowerCase() ? null : tag));
 											else if (picked === SEARCH) {
 												searchFor(tagSearchPattern(tag), { regex: true, include: "", exclude: "" });

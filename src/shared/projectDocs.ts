@@ -641,13 +641,15 @@ export function docsExportCapabilities(options: {
 	inApp: boolean;
 	primaryReadOnly: boolean;
 	workspaceSettingsReadOnly: boolean;
+	exportTargetReadOnly?: boolean;
 }): DocsExportCapabilities {
+	const exportLocked = options.primaryReadOnly || Boolean(options.exportTargetReadOnly);
 	return {
 		canWriteWorkspace: !options.primaryReadOnly,
 		canReadiness: true,
 		canCopyOrPrint: true,
-		canExportTextOrHtml: !options.inApp || !options.primaryReadOnly,
-		canExportDocx: !options.primaryReadOnly,
+		canExportTextOrHtml: !options.inApp || !exportLocked,
+		canExportDocx: !exportLocked,
 		canSetActiveTicket: !options.workspaceSettingsReadOnly,
 	};
 }

@@ -42,7 +42,8 @@ import { liveKeyName } from "../../shared/editorKeymap";
 import { DRAG_TYPE, dropEffectFor } from "../../shared/editorDocHelpers";
 import { htmlToMarkdown, looksLikeRichHtml, tsvToMarkdownTable } from "../../shared/htmlToMarkdown";
 import { nameFor } from "../../shared/namedLinks";
-import { baseName, dirName, relativePath } from "../../shared/paths";
+import { baseName, dirName, isInside, relativePath } from "../../shared/paths";
+import type { DocFile } from "../../shared/protocol";
 import {
 	blockquoteEnter,
 	insertLinkEdit,
@@ -79,7 +80,7 @@ import { listEnter } from "../../shared/markdownText";
 import { backend } from "../backend";
 import { docs } from "../project";
 import { showPanel } from "../panels/registry";
-import { canonical, notify, openLinePicker, state as appState } from "../state";
+import { canonical, folderForPath, notify, openLinePicker, state as appState } from "../state";
 import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, type HistoryFallback } from "./cmLiveShared";
 import { IMAGE_FILE_RE, saveImageAttachment } from "./imageResolve";
 import {
@@ -900,6 +901,58 @@ export function extractImageFiles(dt: DataTransfer | null): File[] {
  * 4. Pasting multi-row TSV (Excel/Sheets) outside fenced code inserts a clean GFM table.
  * 5. Pasting rich semantic HTML outside fenced code converts it via `htmlToMarkdown`.
  */
+/** Escapes closing square brackets in Markdown link/image label text so dropped filenames never break link syntax. */
+const escapeLinkLabel = (label: string) => label.replace(/\]/g, "\\]");
+
+/**
+ * Pure multi-root-aware snippet builder for dropping an Explorer row or editor tab into Markdown Live Preview.
+ * Enforces owning-folder isolation for relative links & images (CTR-13) and escapes `]` in link/alt text.
+ */
+export function buildDroppedPathMarkdown(opts: {
+	curPath: string | null;
+	droppedPath: string;
+	shiftKey?: boolean;
+	altKey?: boolean;
+	ownerRoot?: string | null;
+	primaryRoot?: string | null;
+	docs?: readonly DocFile[];
+}): { snippet: string } | { error: string } {
+	const { curPath, droppedPath, shiftKey = false, altKey = false, ownerRoot, primaryRoot, docs: all = [] } = opts;
+	const name = baseName(droppedPath);
+	const stem = name.replace(/\.[^.]+$/, "");
+	const safeName = escapeLinkLabel(name);
+	const safeStem = escapeLinkLabel(stem);
+	const inOwner = !ownerRoot || isInside(ownerRoot, droppedPath);
+
+	if (IMAGE_FILE_RE.test(name)) {
+		if (!inOwner) return { error: "Cannot link an image from a different workspace folder. Copy or paste it into this folder instead." };
+		const relRaw = curPath ? relativePath(dirName(curPath), droppedPath) : name;
+		const rel = linkWritten(relRaw.replace(/\\/g, "/"));
+		return { snippet: `![${safeStem}](${rel})` };
+	}
+
+	if (/\.(md|markdown)$/i.test(name)) {
+		const droppedCanon = canonical(droppedPath);
+		const droppedDoc = all.find((d) => d.exists && canonical(d.path) === droppedCanon);
+		if (shiftKey) {
+			if (!inOwner) return { error: "Cannot insert a relative link across different workspace folders." };
+			const relRaw = curPath ? relativePath(dirName(curPath), droppedPath) : name;
+			const rel = linkWritten(relRaw.replace(/\\/g, "/"));
+			return { snippet: `[${safeStem}](${rel})` };
+		}
+		if (!droppedDoc && !inOwner) {
+			return { error: "Cannot link a Markdown file from a different workspace folder." };
+		}
+		const wikiName = (droppedDoc ? nameFor(droppedDoc, all, primaryRoot) : null) ?? stem;
+		return { snippet: altKey ? `![[${wikiName}]]` : `[[${wikiName}]]` };
+	}
+
+	if (!inOwner) return { error: "Cannot link a file from a different workspace folder." };
+	const relRaw = curPath ? relativePath(dirName(curPath), droppedPath) : name;
+	const rel = linkWritten(relRaw.replace(/\\/g, "/"));
+	return { snippet: altKey ? `![[${relRaw.replace(/\\/g, "/")}]]` : `[${safeName}](${rel})` };
+}
+
 export function cmSmartPasteExtension(filePath: () => string): Extension {
 	let plainPasteUntil = 0;
 	let lastPasteAt = 0;
@@ -1014,22 +1067,22 @@ export function cmSmartPasteExtension(filePath: () => string): Extension {
 			if (droppedPath) {
 				event.preventDefault();
 				const curPath = filePath();
-				const relRaw = curPath ? relativePath(dirName(curPath), droppedPath) : baseName(droppedPath);
-				const rel = linkWritten(relRaw.replace(/\\/g, "/"));
-				const name = baseName(droppedPath);
-				const stem = name.replace(/\.[^.]+$/, "");
-				let snippet: string;
-				if (IMAGE_FILE_RE.test(name)) {
-					snippet = `![${stem}](${rel})`;
-				} else if (/\.(md|markdown)$/i.test(name)) {
-					const root = appState.workspace?.root;
-					const all = docs();
-					const droppedDoc = all.find((d) => d.exists && canonical(d.path) === canonical(droppedPath));
-					const wikiName = (droppedDoc ? nameFor(droppedDoc, all, root) : null) ?? stem;
-					snippet = event.shiftKey ? `[${stem}](${rel})` : event.altKey ? `![[${wikiName}]]` : `[[${wikiName}]]`;
-				} else {
-					snippet = event.altKey ? `![[${relRaw.replace(/\\/g, "/")}]]` : `[${name}](${rel})`;
+				const primaryRoot = appState.workspace?.root ?? null;
+				const ownerRoot = (curPath ? folderForPath(curPath)?.path : undefined) ?? primaryRoot;
+				const built = buildDroppedPathMarkdown({
+					curPath,
+					droppedPath,
+					shiftKey: event.shiftKey,
+					altKey: event.altKey,
+					ownerRoot,
+					primaryRoot,
+					docs: docs(),
+				});
+				if ("error" in built) {
+					notify(built.error, "error");
+					return true;
 				}
+				const snippet = built.snippet;
 				const at = Math.max(0, Math.min(dropPos, view.state.doc.length));
 				view.dispatch({
 					changes: { from: at, to: at, insert: snippet },

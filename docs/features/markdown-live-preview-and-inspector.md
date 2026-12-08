@@ -1,6 +1,6 @@
 # Feature Specification: Markdown Live Preview & Inspector
 
-**Status:** Active | **Area:** Markdown Authoring, Live Preview, Inspector & Templater | **Last Verified:** 2026-12-04
+**Status:** Active | **Area:** Markdown Authoring, Live Preview, Inspector & Templater | **Last Verified:** 2026-12-06
 
 **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-a-requirement.md), [ADR 0008](../adr/0008-readable-tables.md), [ADR 0009](../adr/0009-theme-is-part-of-the-design.md), [ADR 0010](../adr/0010-keyboard-first-accessibility.md), [ADR 0017](../adr/0017-markdown-rendered-not-raw.md), [ADR 0025](../adr/0025-links-by-name.md), [ADR 0027](../adr/0027-ui-modernization-and-design-language.md), [ADR 0028](../adr/0028-codemirror-markdown-live-preview.md), [ADR 0030](../adr/0030-solid-2-reactivity-and-ui-architecture.md), [ADR 0032](../adr/0032-product-design-precedents.md), [ADR 0034](../adr/0034-editor-keybindings-precedence.md), [ADR 0041](../adr/0041-live-preview-shares-editor-keys.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [WORKING-DOCUMENTS.md](../WORKING-DOCUMENTS.md), [UI-DESIGN.md](../UI-DESIGN.md), [multi-root-workspaces.md](multi-root-workspaces.md), [settings-themes-and-customizations.md](settings-themes-and-customizations.md), [shell-chrome-menus-and-navigation.md](shell-chrome-menus-and-navigation.md), [code-editor-lsp-and-formatting.md](code-editor-lsp-and-formatting.md), [explorer-and-workspace-files.md](explorer-and-workspace-files.md), [source-control-and-review.md](source-control-and-review.md), [search-and-replace.md](search-and-replace.md), [local-history-and-snapshots.md](local-history-and-snapshots.md).
 
@@ -143,12 +143,13 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-04` | QA Pass 1 fixes | QA-1..QA-7 | Multi-root `](`/widget links, 3 CM6 RO guards, Export RO, Objects diff, 2 fences, pairwise & proofs. |
 | `2026-12-04` | QA Pass 2 fix | QA-8 | Thread `docsLinkSignature(docs())` into Table, Callout, Details & Transclusion widget `eq()`. |
 | `2026-12-04` | QA Pass 3 PASS | All 64 IDs | Independent QA PASS across 3 passes (B1-B11, QA-1..8) + live Chromium; promoted Active. |
+| `2026-12-06` | Cycle 2 QA fixes | C2-MD-01..20 | Solid 2 mounts, multi-root links/summary, RO, reset, Callout Esc/narrow, 19 AA fixes & keys. |
 
 ---
 
 ## 6. Verification & Traceability
 
-Verified by independent `qa-evaluator` Pass 3 (`PASS`, `64/64`) across deterministic unit, contract, pairwise, seeded FSM, and live Chromium checks.
+Verified by independent `qa-evaluator` across Cycle 1 & Cycle 2 adversarial passes (`64/64`) with Solid 2.0.3 dev mounts, multi-root backend, pairwise, seeded FSM, 27-theme AA, and 5-point Chromium checks.
 
 | ID | Status | Backing | Proof |
 | --- | --- | --- | --- |

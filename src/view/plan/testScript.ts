@@ -11,7 +11,7 @@ import { session } from "../lsp/session";
 import { ticketForFile } from "../../shared/workContext";
 import { docs } from "../project";
 import { catalogsKeptFor, workPrompt } from "../projectDocs";
-import { applyText, canonical, documents, isPathReadOnly, notify, openFile, setState, state } from "../state";
+import { applyText, canonical, documents, historyChanged, isPathReadOnly, notify, openFile, setState, state, workspaceKey } from "../state";
 import { baseName, joinPath } from "../../shared/paths";
 import { TEMPLATES } from "../../shared/houseStyle";
 import { MAX_ATTEMPTS, modelIsLocal, patternsFrom, placeholderIn, procedureText, retryPrompt, sameText, scriptProblem } from "./build";
@@ -30,17 +30,18 @@ function testFile(path: string, plan: Plan) {
 	return `${script.slice(0, at + 1)}${baseName(path).replace(/\.plan\.json$/i, "")}Tests.ssl`;
 }
 
-async function codeUnderTest(plan: Plan, root: string) {
+async function codeUnderTest(plan: Plan, root: string, startWs = workspaceKey()) {
 	const code: { name: string; callAs: string; text: string }[] = [];
+	const stillHere = () => snapshot(state).workspace?.root === root && workspaceKey() === startWs;
 	for (const unit of builtOf(plan)!.units) {
-		if (snapshot(state).workspace?.root !== root) return [];
+		if (!stillHere()) return [];
 		const text = await readScript(unit.script, root);
-		if (snapshot(state).workspace?.root !== root) return [];
+		if (!stillHere()) return [];
 		const found = text === null ? null : procedureText(text, await spansIn(text), unit.name);
-		if (snapshot(state).workspace?.root !== root) return [];
+		if (!stillHere()) return [];
 		if (!found) continue;
 		const script = (await readingOf(unit.script, root))?.name;
-		if (snapshot(state).workspace?.root !== root) return [];
+		if (!stillHere()) return [];
 		code.push({ name: unit.name, callAs: script ? `${script}.${unit.name}` : unit.name, text: found });
 	}
 	return code;
@@ -64,8 +65,9 @@ export function writeTests(path: string) {
 	return begin(path, "tests", async () => {
 		const epoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
+		const startWs = workspaceKey();
 		if (!root) return;
-		const active = () => epoch === currentAssistEpoch() && snapshot(state).workspace?.root === root;
+		const active = () => epoch === currentAssistEpoch() && snapshot(state).workspace?.root === root && workspaceKey() === startWs;
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
 		if (!builtOf(plan)?.units.length) return notify("Accept a build first: the tests are written from its code.");
@@ -180,6 +182,7 @@ export function writeTests(path: string) {
 						}
 						await backend.write(full, final);
 						if (!active()) return;
+						historyChanged.fire(canonical(full));
 						setState((s) => {
 							s.treeVersion += 1;
 						});
@@ -192,14 +195,18 @@ export function writeTests(path: string) {
 						// buffer. A script that could not be opened used to be reported as written, and recorded in the plan
 						// as its tests, though nothing had been written.
 						const doc = documents.get(canonical(full)) ?? documents.get(full);
-						if (!doc) throw new Error(`${file} could not be opened, so nothing was written`);
+						if (!doc || doc.model.isDisposed()) throw new Error(`${file} could not be opened, so nothing was written`);
+						if (doc.binary) throw new Error(`${file} is open as a binary file, so nothing was written`);
 						if (!sameText(doc.model.getValue(), existing)) return again(final);
 						if (!applyText(monaco.Uri.file(full).fsPath, final)) throw new Error(`${file} could not be opened, so nothing was written`);
 					}
 					if (!active()) return;
 					const latest = planOf(path);
 					// Against `plan`, which the paths and the prompt were taken from, not the plan as it is by now.
-					if (latest) savePlan(path, recordTests(latest, file, plan));
+					if (latest && !savePlan(path, recordTests(latest, file, plan))) {
+						notify(`Wrote ${file}, but could not record it on the plan.`, "error");
+						return;
+					}
 					notify(`Wrote ${file}. These tests have not been run: run them in STARLIMS.`);
 				},
 			});

@@ -22,6 +22,7 @@ import {
 	type ParsedCallout,
 } from "../../shared/markdownEdit";
 import { listEnter } from "../../shared/markdownText";
+import { onWorkspaceFullReset } from "../state";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
 import { extractImageFiles } from "./cmKeymap";
 import {
@@ -103,6 +104,9 @@ export function calloutCommitText(
 /** Remembered callout fold toggles so collapsing/expanding persists across Live <-> Read switches. */
 const CALLOUT_FOLD_STATE_MAX = 200;
 const calloutFoldState = new Map<string, boolean>();
+onWorkspaceFullReset(() => {
+	calloutFoldState.clear();
+});
 
 function setCalloutFold(key: string, folded: boolean) {
 	calloutFoldState.delete(key);
@@ -229,6 +233,8 @@ export class CalloutWidget extends WidgetType {
 
 		if (this.readMode) {
 			ctrl.pickerOpen = false;
+			ctrl.disposeOutsideClick();
+			ctrl.typeBtn.setAttribute("aria-expanded", "false");
 			if (ctrl.editingBody) ctrl.closeBodyEditor(false);
 		}
 
@@ -250,6 +256,8 @@ export class CalloutWidget extends WidgetType {
 		typeBtn.className = "cm-callout-type-btn";
 		typeBtn.title = "Change callout type";
 		typeBtn.setAttribute("aria-label", "Change callout type");
+		typeBtn.setAttribute("aria-haspopup", "true");
+		typeBtn.setAttribute("aria-expanded", "false");
 
 		const iconEl = document.createElement("span");
 		iconEl.className = "cm-md-callout-icon";
@@ -289,6 +297,14 @@ export class CalloutWidget extends WidgetType {
 		const pickerEl = document.createElement("div");
 		pickerEl.className = "cm-callout-type-picker";
 		pickerEl.hidden = true;
+		pickerEl.addEventListener("keydown", (e) => {
+			if (e.key === "Escape") {
+				e.preventDefault();
+				e.stopPropagation();
+				setPickerOpen(false);
+				typeBtn.focus();
+			}
+		});
 
 		const bodyEl = document.createElement("div");
 		bodyEl.className = "cm-md-callout-body";
@@ -337,19 +353,26 @@ export class CalloutWidget extends WidgetType {
 		root.__calloutCtrl = ctrl;
 
 		let onOutsideClick: ((e: MouseEvent) => void) | null = null;
+		let onPickerKeyDown: ((e: KeyboardEvent) => void) | null = null;
 		const removeOutsideClick = () => {
 			if (onOutsideClick) {
 				window.removeEventListener("mousedown", onOutsideClick, true);
 				onOutsideClick = null;
 			}
+			if (onPickerKeyDown) {
+				window.removeEventListener("keydown", onPickerKeyDown, true);
+				onPickerKeyDown = null;
+			}
 		};
 		ctrl.disposeOutsideClick = removeOutsideClick;
 		const setPickerOpen = (open: boolean) => {
-			ctrl.pickerOpen = open;
+			const nextOpen = open && !ctrl.readMode;
+			ctrl.pickerOpen = nextOpen;
+			typeBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
 			removeOutsideClick();
-			if (open) {
+			if (nextOpen) {
 				onOutsideClick = (ev: MouseEvent) => {
-					if (!root.isConnected) {
+					if (!root.isConnected || !ctrl.pickerOpen || ctrl.readMode) {
 						removeOutsideClick();
 						return;
 					}
@@ -357,9 +380,28 @@ export class CalloutWidget extends WidgetType {
 						setPickerOpen(false);
 					}
 				};
+				onPickerKeyDown = (ev: KeyboardEvent) => {
+					if (!root.isConnected || !ctrl.pickerOpen || ctrl.readMode) {
+						removeOutsideClick();
+						return;
+					}
+					if (ev.key === "Escape") {
+						ev.preventDefault();
+						ev.stopPropagation();
+						setPickerOpen(false);
+						typeBtn.focus();
+					}
+				};
 				window.addEventListener("mousedown", onOutsideClick, true);
+				window.addEventListener("keydown", onPickerKeyDown, true);
 			}
 			renderPicker();
+			if (nextOpen && !pickerEl.hidden) {
+				const targetPick =
+					pickerEl.querySelector<HTMLButtonElement>(".cm-callout-pick.active") ??
+					pickerEl.querySelector<HTMLButtonElement>(".cm-callout-pick");
+				targetPick?.focus();
+			}
 		};
 
 		// The block as this card last wrote it with the body's last empty line kept (see calloutCommitText).
@@ -792,6 +834,7 @@ export class CalloutWidget extends WidgetType {
 			iconEl.textContent = ctrl.parsed.spec.icon;
 			typeBtn.disabled = ctrl.readMode;
 			typeBtn.title = ctrl.readMode ? ctrl.parsed.spec.label : `Type: ${ctrl.parsed.spec.label} — click to change`;
+			typeBtn.setAttribute("aria-expanded", !ctrl.readMode && ctrl.pickerOpen ? "true" : "false");
 
 			titleSpan.hidden = !ctrl.readMode;
 			titleSpan.textContent = ctrl.parsed.title;
@@ -872,6 +915,14 @@ export class CalloutWidget extends WidgetType {
 			e.stopPropagation();
 			if (ctrl.readMode) return;
 			setPickerOpen(!ctrl.pickerOpen);
+		});
+		typeBtn.addEventListener("keydown", (e) => {
+			if (e.key === "Escape" && ctrl.pickerOpen) {
+				e.preventDefault();
+				e.stopPropagation();
+				setPickerOpen(false);
+				typeBtn.focus();
+			}
 		});
 
 		titleInput.addEventListener("mousedown", (e) => e.stopPropagation());

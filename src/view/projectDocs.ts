@@ -121,7 +121,7 @@ import { tasks, toggleTask } from "../shared/tasks";
 import type { LinkMend } from "../shared/docChecks";
 import { bareNameTarget, isPictureName, linkFile, linkWritten, ownLinkEdits, rewriteHeadingReferences, withLinkFiles, type LinkEdit } from "../shared/docLinks";
 import { parsePlan, printPlan, isPlanPath } from "./plan/model";
-import { docs, isMarkdown } from "./project";
+import { createFileWithText, docs, isMarkdown } from "./project";
 import {
 	codeMatchesRef,
 	descendantTickets,
@@ -136,10 +136,13 @@ import {
 	type WorkTextOptions,
 } from "../shared/workContext";
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, openFile, revert, save, saveSetting, setState, state } from "./state";
+import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, openFile, revert, save, saveSetting, setState, state, workspaceKey } from "./state";
 
 const today = () => localDay();
 const root = () => state.workspace?.root ?? "";
+/** True only while the exact same Primary root and workspace identity remain open across awaits (ADR 0056). */
+const sameWorkspace = (startRoot: string | undefined, startKey: string | null) =>
+	Boolean(startRoot && state.workspace?.root === startRoot && workspaceKey(state.workspace) === startKey);
 // "." is the project's own folder: no part of a path, or the same file would have two spellings.
 const docsFolder = () => joinPath(root(), ...(state.project?.docs ?? "docs").split(/[\\/]/).filter((part) => part && part !== "."));
 // "." is the project's own folder here too.
@@ -221,8 +224,20 @@ async function put(path: string, text: string, existed: boolean) {
 		if (clean && !(await save(open, { format: false }))) throw new Error(`${relativeTo(root(), path)} was changed in the editor and could not be saved.`);
 		return;
 	}
-	if (!existed) await backend.create(path, "file");
+	if (!existed) {
+		await backend.create(path, "file");
+		try {
+			await backend.write(path, text);
+		} catch (e) {
+			const sizes = await backend.sizes([path]).catch(() => null);
+			if (sizes?.[path] === 0) await backend.trash(path).catch(() => {});
+			throw e;
+		}
+		historyChanged.fire(open);
+		return;
+	}
 	await backend.write(path, text);
+	historyChanged.fire(open);
 }
 
 /** Writes an area's catalog afresh from its documents; makes the catalog where there is none. True when it changed. */
@@ -290,18 +305,23 @@ export async function catalogsKeptFor(_paths: readonly string[]) {
  * nothing more comes of it.
  */
 async function start(path: string, text: string, _area?: CatalogArea): Promise<boolean> {
+	if (!writablePrimary(path)) return false;
+	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	if ((await current(path)) !== null) {
+		if (!sameWorkspace(startRoot, startWsKey)) return false;
 		notify(`${relativeTo(root(), path)} is already there: opened.`);
 		await openFile(path);
 		return false;
 	}
+	if (!sameWorkspace(startRoot, startWsKey) || isPrimaryReadOnly() || isPathReadOnly(path)) return false;
 	try {
-		await backend.create(path, "file");
-		await backend.write(path, text);
+		await createFileWithText(path, text);
 	} catch (e: any) {
 		notify(String(e?.message ?? e), "error");
 		return false;
 	}
+	if (!sameWorkspace(startRoot, startWsKey)) return false;
 	setState((s) => { s.treeVersion += 1; });
 	await openFile(path);
 	return true;
@@ -424,6 +444,7 @@ export async function newTicket(known?: string, related?: string, options?: { pa
 export async function createTicketFolder(ticketPath: string): Promise<string | null> {
 	if (!writablePrimary(ticketPath)) return null;
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const clean = canonical(ticketPath);
 	const listed = docs().find((d) => d.exists && d.group === "tickets" && canonical(d.path) === clean);
 	if (listed?.ticketFolder && isInside(listed.ticketFolder, ticketPath)) {
@@ -441,12 +462,18 @@ export async function createTicketFolder(ticketPath: string): Promise<string | n
 		[GO],
 	);
 	if (answer !== GO) return null;
-	if (!state.workspace || root() !== startRoot) return null;
+	if (!sameWorkspace(startRoot, startWsKey)) return null;
+	if (isPrimaryReadOnly() || isPathReadOnly(ticketPath) || isPathReadOnly(targetPath)) {
+		notify("Cannot move a ticket inside a read-only workspace folder.", "error");
+		return null;
+	}
 	if (state.dirty[clean]) {
 		const saved = await save(clean);
 		if (!saved) return null;
 	}
+	if (!sameWorkspace(startRoot, startWsKey)) return null;
 	const beforeDocs = await backend.docs().catch(() => docs().slice());
+	if (!sameWorkspace(startRoot, startWsKey) || isPrimaryReadOnly() || isPathReadOnly(ticketPath) || isPathReadOnly(targetPath)) return null;
 	try {
 		await backend.rename(ticketPath, targetPath);
 	} catch (e: any) {
@@ -1446,6 +1473,7 @@ async function followPaths(
 ) {
 	if (!state.workspace) return;
 	const wsRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const rawPairs = typeof fromOrPairs === "string" ? [{ from: fromOrPairs, to: toSingle! }] : [...fromOrPairs];
 	const pairs = normalizeMovePairs(rawPairs);
 	if (!pairs.length) return;
@@ -1459,6 +1487,7 @@ async function followPaths(
 	const incomingPairs: { link: LinkTo; pair: NormalizedMovePair }[] = [];
 	const seenIncoming = new Set<string>();
 	for (const pair of pairs) {
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
 		let links: LinkTo[];
 		const cached = preloadedByPair?.get(pair.fromCanon);
 		if (cached) {
@@ -1470,6 +1499,7 @@ async function followPaths(
 				continue;
 			}
 		}
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
 		const mdOnly = links.filter(
 			(link) =>
 				link.kind !== "plan" &&
@@ -1478,7 +1508,9 @@ async function followPaths(
 				!isPlanPath(link.path),
 		);
 		const filtered = await withoutCatalogLists(mdOnly);
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
 		for (const link of filtered) {
+			if (isPathReadOnly(link.path)) continue;
 			const lc = canonical(link.path);
 			// Links inside co-moved files themselves are rewritten atomically via `ownLinkEdits(..., canonMoves)`.
 			if (isMovedTarget(lc)) continue;
@@ -1494,17 +1526,19 @@ async function followPaths(
 	const seenOwnFile = new Set<string>();
 	let wsFilesCache: string[] | null = null;
 	for (const pair of pairs) {
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
 		if (isMarkdown(pair.to)) {
-			if (seenOwnFile.has(pair.toCanon)) continue;
+			if (seenOwnFile.has(pair.toCanon) || isPathReadOnly(pair.to)) continue;
 			seenOwnFile.add(pair.toCanon);
 			const moved = (await current(pair.to)) ?? "";
 			const own = moved ? ownLinkEdits(moved, pair.fromCanon, pair.toCanon, canonMoves) : [];
 			if (own.length) ownByFile.set(pair.to, own);
 		} else {
 			wsFilesCache ??= await backend.files().catch(() => []);
+			if (!sameWorkspace(wsRoot, startWsKey)) return;
 			for (const filePath of wsFilesCache) {
 				const fc = canonical(filePath);
-				if (!isMarkdown(filePath) || seenOwnFile.has(fc) || !isInside(pair.toCanon, fc)) continue;
+				if (!isMarkdown(filePath) || seenOwnFile.has(fc) || !isInside(pair.toCanon, fc) || isPathReadOnly(filePath)) continue;
 				seenOwnFile.add(fc);
 				const oldFile = pair.fromCanon + fc.slice(pair.toCanon.length);
 				const movedText = (await current(filePath)) ?? "";
@@ -1552,12 +1586,21 @@ async function followPaths(
 		.join(" ");
 	const go = total === 1 ? "Update it" : "Update them";
 	if ((await choose(said, [go])) !== go) return;
-	if (!state.workspace || root() !== wsRoot) return;
+	if (!sameWorkspace(wsRoot, startWsKey)) return;
 	let done = 0;
+	let skippedOrFailed = 0;
 	for (const [path, changes] of edits) {
-		if (!state.workspace || root() !== wsRoot) return;
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
+		if (isPathReadOnly(path)) {
+			skippedOrFailed += changes.length;
+			continue;
+		}
 		const before = await current(path);
-		if (!state.workspace || root() !== wsRoot) return;
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
+		if (isPathReadOnly(path)) {
+			skippedOrFailed += changes.length;
+			continue;
+		}
 		if (before === null) continue;
 		const changed = withLinkFiles(before, changes);
 		if (!changed.done) continue;
@@ -1565,12 +1608,14 @@ async function followPaths(
 			await put(path, changed.text, true);
 			done += changed.done;
 		} catch (e: any) {
+			skippedOrFailed += changed.done;
 			notify(String(e?.message ?? e), "error");
 		}
 	}
+	if (!sameWorkspace(wsRoot, startWsKey)) return;
 	setState((s) => { s.treeVersion += 1; });
 	if (done) notify(`${done} ${done === 1 ? "place was" : "places were"} written anew for ${baseName(primary.to)}.`);
-	const left = total - done;
+	const left = total - done - skippedOrFailed;
 	if (left > 0) notify(`${left} of them ${left === 1 ? "is" : "are"} not where ${left === 1 ? "it was" : "they were"}: the document has changed since. Mend ${left === 1 ? "it" : "them"} in the text.`, "error");
 }
 
@@ -1582,12 +1627,13 @@ async function followPaths(
 async function followPlanPaths(rawPairs: readonly { from: string; to: string }[]) {
 	if (!state.workspace) return;
 	const wsRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const pairs = normalizeMovePairs(rawPairs);
 	if (!pairs.length) return;
 
 	const allDocs = await backend.docs().catch(() => docs());
-	if (!state.workspace || root() !== wsRoot) return;
-	const planDocs = allDocs.filter((d) => d.exists && isPlanPath(d.path));
+	if (!sameWorkspace(wsRoot, startWsKey)) return;
+	const planDocs = allDocs.filter((d) => d.exists && isPlanPath(d.path) && !isPathReadOnly(d.path));
 	if (!planDocs.length) return;
 
 	const rewritePlanText = (rawText: string, planPath: string): { nextText: string; hits: number } | null => {
@@ -1716,14 +1762,17 @@ async function followPlanPaths(rawPairs: readonly { from: string; to: string }[]
 	const said = `${totalHits === 1 ? "One path" : `${totalHits} paths`} in ${where} (targets / scripts / node docs) still ${totalHits === 1 ? "points" : "point"} to ${baseName(primary.from)}.`;
 	const go = updates.length === 1 ? "Update plan" : `Update ${updates.length} plans`;
 	if ((await choose(said, [go])) !== go) return;
-	if (!state.workspace || root() !== wsRoot) return;
+	if (!sameWorkspace(wsRoot, startWsKey)) return;
 
 	let written = 0;
 	let writtenHits = 0;
 	for (const item of updates) {
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
+		if (isPathReadOnly(item.path)) continue;
 		// Re-read current buffer after confirmation so edits made meanwhile are preserved.
 		const freshRaw = await current(item.path);
-		if (freshRaw === null) continue;
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
+		if (freshRaw === null || isPathReadOnly(item.path)) continue;
 		const fresh = rewritePlanText(freshRaw, item.path);
 		if (!fresh) continue;
 		try {
@@ -1734,6 +1783,7 @@ async function followPlanPaths(rawPairs: readonly { from: string; to: string }[]
 			notify(String(e?.message ?? e), "error");
 		}
 	}
+	if (!sameWorkspace(wsRoot, startWsKey)) return;
 	if (written) {
 		setState((s) => { s.treeVersion += 1; });
 		notify(`Updated ${writtenHits} ${writtenHits === 1 ? "path" : "paths"} in ${written} ${written === 1 ? "plan" : "plans"} for ${baseName(primary.to)}.`);
@@ -1750,12 +1800,14 @@ async function followRegistryPaths(
 ) {
 	if (!state.workspace || !registryHits.length) return;
 	const wsRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const pairs = normalizeMovePairs(rawPairs);
 	if (!pairs.length) return;
 	const isMovedTarget = (fileCanon: string) => pairs.some((p) => fileCanon === p.toCanon || isInside(p.toCanon, fileCanon));
 
 	const uniqueRegPaths = new Map<string, string>();
 	for (const { link } of registryHits) {
+		if (isPathReadOnly(link.path)) continue;
 		const lc = canonical(link.path);
 		if (isMovedTarget(lc)) continue;
 		if (!uniqueRegPaths.has(lc)) uniqueRegPaths.set(lc, link.path);
@@ -1764,6 +1816,7 @@ async function followRegistryPaths(
 
 	const updates: { path: string; hits: number }[] = [];
 	for (const regPath of uniqueRegPaths.values()) {
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
 		const before = await current(regPath);
 		if (before === null) continue;
 		const res = rewriteRegistryPathsInCsv(before, regPath, pairs, wsRoot);
@@ -1771,7 +1824,7 @@ async function followRegistryPaths(
 			updates.push({ path: regPath, hits: res.hits });
 		}
 	}
-	if (!updates.length) return;
+	if (!updates.length || !sameWorkspace(wsRoot, startWsKey)) return;
 
 	const totalHits = updates.reduce((sum, u) => sum + u.hits, 0);
 	const primary = pairs[0]!;
@@ -1779,13 +1832,16 @@ async function followRegistryPaths(
 	const said = `${totalHits === 1 ? "One path cell" : `${totalHits} path cells`} in ${where} still ${totalHits === 1 ? "references" : "reference"} ${baseName(primary.from)}. Status and notes will be preserved.`;
 	const go = updates.length === 1 ? "Update registry" : `Update ${updates.length} registries`;
 	if ((await choose(said, [go])) !== go) return;
-	if (!state.workspace || root() !== wsRoot) return;
+	if (!sameWorkspace(wsRoot, startWsKey)) return;
 
 	let written = 0;
 	let writtenHits = 0;
 	for (const item of updates) {
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
+		if (isPathReadOnly(item.path)) continue;
 		const freshBefore = await current(item.path);
-		if (freshBefore === null) continue;
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
+		if (freshBefore === null || isPathReadOnly(item.path)) continue;
 		const res = rewriteRegistryPathsInCsv(freshBefore, item.path, pairs, wsRoot);
 		if (res.hits <= 0 || res.text === freshBefore) continue;
 		try {
@@ -1796,6 +1852,7 @@ async function followRegistryPaths(
 			notify(String(e?.message ?? e), "error");
 		}
 	}
+	if (!sameWorkspace(wsRoot, startWsKey)) return;
 	if (written) {
 		setState((s) => { s.treeVersion += 1; });
 		notify(`Updated ${writtenHits} ${writtenHits === 1 ? "path cell" : "path cells"} in ${written} ${written === 1 ? "registry" : "registries"} for ${baseName(primary.to)}.`);
@@ -1812,12 +1869,14 @@ async function followCodeCommentLinks(
 ) {
 	if (!state.workspace || !codeHits.length) return;
 	const wsRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const pairs = normalizeMovePairs(rawPairs);
 	if (!pairs.length) return;
 	const isMovedTarget = (fileCanon: string) => pairs.some((p) => fileCanon === p.toCanon || isInside(p.toCanon, fileCanon));
 
 	const byFile = new Map<string, { path: string; hits: { link: LinkTo; pair: NormalizedMovePair }[] }>();
 	for (const hit of codeHits) {
+		if (isPathReadOnly(hit.link.path)) continue;
 		const lc = canonical(hit.link.path);
 		if (isMovedTarget(lc)) continue;
 		const bucket = byFile.get(lc) ?? { path: hit.link.path, hits: [] };
@@ -1828,6 +1887,7 @@ async function followCodeCommentLinks(
 
 	const updates: { path: string; hits: { link: LinkTo; pair: NormalizedMovePair }[]; count: number }[] = [];
 	for (const bucket of byFile.values()) {
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
 		const before = await current(bucket.path);
 		if (before === null) continue;
 		const res = rewriteCodeCommentPaths(before, bucket.path, bucket.hits, wsRoot);
@@ -1835,7 +1895,7 @@ async function followCodeCommentLinks(
 			updates.push({ path: bucket.path, hits: bucket.hits, count: res.done });
 		}
 	}
-	if (!updates.length) return;
+	if (!updates.length || !sameWorkspace(wsRoot, startWsKey)) return;
 
 	const totalHits = updates.reduce((sum, u) => sum + u.count, 0);
 	const primary = pairs[0]!;
@@ -1843,13 +1903,16 @@ async function followCodeCommentLinks(
 	const said = `${totalHits === 1 ? "One comment link" : `${totalHits} comment links`} in ${where} still ${totalHits === 1 ? "references" : "reference"} ${baseName(primary.from)}. Only comment lines will be edited.`;
 	const go = updates.length === 1 ? "Update comment" : `Update ${totalHits} comments`;
 	if ((await choose(said, [go])) !== go) return;
-	if (!state.workspace || root() !== wsRoot) return;
+	if (!sameWorkspace(wsRoot, startWsKey)) return;
 
 	let written = 0;
 	let writtenHits = 0;
 	for (const item of updates) {
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
+		if (isPathReadOnly(item.path)) continue;
 		const freshBefore = await current(item.path);
-		if (freshBefore === null) continue;
+		if (!sameWorkspace(wsRoot, startWsKey)) return;
+		if (freshBefore === null || isPathReadOnly(item.path)) continue;
 		const res = rewriteCodeCommentPaths(freshBefore, item.path, item.hits, wsRoot);
 		if (res.done <= 0 || res.text === freshBefore) continue;
 		try {
@@ -1860,6 +1923,7 @@ async function followCodeCommentLinks(
 			notify(String(e?.message ?? e), "error");
 		}
 	}
+	if (!sameWorkspace(wsRoot, startWsKey)) return;
 	if (written) {
 		setState((s) => { s.treeVersion += 1; });
 		notify(`Updated ${writtenHits} ${writtenHits === 1 ? "comment reference" : "comment references"} across ${written} ${written === 1 ? "file" : "files"} for ${baseName(primary.to)}.`);
@@ -1872,6 +1936,9 @@ async function followCodeCommentLinks(
  * about clearly and written only on the user's word (ADR 0009).
  */
 export async function followRename(from: string, to: string, beforeDocs?: DocFile[], coMoved?: readonly { from: string; to: string }[]) {
+	if (!state.workspace) return;
+	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	// Prefer a caller-provided pre-rename snapshot so `followNames` never races an async `docs()` refresh.
 	const listed = (beforeDocs ?? docs()).map((file) => ({ ...file, path: canonical(file.path) }));
 	const allPairs = coMoved?.length ? [{ from, to }, ...coMoved] : [{ from, to }];
@@ -1881,8 +1948,10 @@ export async function followRename(from: string, to: string, beforeDocs?: DocFil
 	const codeHits: { link: LinkTo; pair: NormalizedMovePair }[] = [];
 
 	for (const pair of normalized) {
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		try {
 			const links = await backend.linksTo(pair.from);
+			if (!sameWorkspace(startRoot, startWsKey)) return;
 			preloadedByPair.set(pair.fromCanon, links);
 			for (const link of links) {
 				if (link.kind === "registry") registryHits.push({ link, pair });
@@ -1893,10 +1962,15 @@ export async function followRename(from: string, to: string, beforeDocs?: DocFil
 		}
 	}
 
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	await followPaths(coMoved?.length ? allPairs : from, to, preloadedByPair);
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	await followNames(allPairs, listed);
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	await followPlanPaths(allPairs);
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	await followRegistryPaths(allPairs, registryHits);
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	await followCodeCommentLinks(allPairs, codeHits);
 }
 
@@ -1942,6 +2016,7 @@ export function bareNameFollowed(
 async function followNames(rawPairs: readonly { from: string; to: string }[], listed: DocFile[]) {
 	if (!state.workspace || !rawPairs.length) return;
 	const wsRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const pairs = normalizeMovePairs(rawPairs);
 	if (!pairs.length) return;
 	const primary = { from: rawPairs[0]!.from, to: rawPairs[0]!.to };
@@ -1972,7 +2047,7 @@ async function followNames(rawPairs: readonly { from: string; to: string }[], li
 	} catch {
 		return;
 	}
-	if (!state.workspace || root() !== wsRoot) return;
+	if (!sameWorkspace(wsRoot, startWsKey)) return;
 	const before = anyUnderFrom(listed)
 		? listed
 		: after.map((file) => {
@@ -1985,9 +2060,10 @@ async function followNames(rawPairs: readonly { from: string; to: string }[], li
 	} catch {
 		return;
 	}
-	if (!state.workspace || root() !== wsRoot) return;
+	if (!sameWorkspace(wsRoot, startWsKey)) return;
 	// Respect ADR 0031: never rewrite wikilinks inside managed `<!-- catalog --> ... <!-- /catalog -->` blocks.
-	places = await withoutCatalogLists(places);
+	places = (await withoutCatalogLists(places)).filter((place) => !isPathReadOnly(place.path));
+	if (!sameWorkspace(wsRoot, startWsKey)) return;
 	const follow: (NameIn & { instead: string })[] = anyUnderFrom(before)
 		? namesToFollow(places, before, after, moved, wsRoot)
 		: [];
@@ -2053,30 +2129,42 @@ async function followNames(rawPairs: readonly { from: string; to: string }[], li
 		const where = holders.length === 1 ? relativeTo(wsRoot, holders[0]!) : `${holders.length} documents`;
 		const said = `${follow.length === 1 ? "One link by name" : `${follow.length} links by name`} in ${where} no longer ${follow.length === 1 ? "means what it" : "mean what they"} meant, now that ${baseName(primary.from)} is ${baseName(primary.from) === baseName(primary.to) ? `in ${relativeTo(wsRoot, dirName(primary.to)) || "the project's folder"}` : baseName(primary.to)}.`;
 		const go = follow.length === 1 ? "Update it" : "Update them";
-		if ((await choose(said, [go])) === go && state.workspace && root() === wsRoot) {
+		if ((await choose(said, [go])) === go && sameWorkspace(wsRoot, startWsKey)) {
 			let done = 0;
+			let skippedOrFailed = 0;
 			for (const path of holders) {
+				if (!sameWorkspace(wsRoot, startWsKey)) return;
+				const pathPlaces = follow.filter((place) => place.path === path);
+				if (isPathReadOnly(path)) {
+					skippedOrFailed += pathPlaces.length;
+					continue;
+				}
 				const text = await current(path);
+				if (!sameWorkspace(wsRoot, startWsKey)) return;
+				if (isPathReadOnly(path)) {
+					skippedOrFailed += pathPlaces.length;
+					continue;
+				}
 				if (text === null) continue;
-				const changed = withNames(
-					text,
-					follow.filter((place) => place.path === path),
-				);
+				const changed = withNames(text, pathPlaces);
 				if (!changed.done) continue;
 				try {
 					await put(path, changed.text, true);
 					done += changed.done;
 				} catch (e: any) {
+					skippedOrFailed += changed.done;
 					notify(String(e?.message ?? e), "error");
 				}
 			}
+			if (!sameWorkspace(wsRoot, startWsKey)) return;
 			setState((s) => { s.treeVersion += 1; });
 			if (done) notify(`${done} ${done === 1 ? "link by name was" : "links by name were"} written anew for ${baseName(primary.to)}.`);
-			const left = follow.length - done;
+			const left = follow.length - done - skippedOrFailed;
 			if (left > 0) notify(`${left} of them ${left === 1 ? "is" : "are"} not where ${left === 1 ? "it was" : "they were"}: the document has changed since. Mend ${left === 1 ? "it" : "them"} in the text.`, "error");
 		}
 	}
 
+	if (!sameWorkspace(wsRoot, startWsKey)) return;
 	// Follow decision `supersedes:` / `superseded-by:` frontmatter stems when renaming a decision file.
 	const movedDecision =
 		before.find((file) => file.path === was && file.group === "knowledge" && file.kind === "decisions") ??
@@ -2086,8 +2174,9 @@ async function followNames(rawPairs: readonly { from: string; to: string }[], li
 	if (movedDecision && oldStem && newStem && oldStem.toLowerCase() !== newStem.toLowerCase()) {
 		const decisionTargets: string[] = [];
 		for (const doc of after) {
-			if (!doc.exists || doc.group !== "knowledge" || doc.kind !== "decisions" || doc.path === is || isCatalog(doc)) continue;
+			if (!doc.exists || doc.group !== "knowledge" || doc.kind !== "decisions" || doc.path === is || isCatalog(doc) || isPathReadOnly(doc.path)) continue;
 			const text = await current(doc.path);
+			if (!sameWorkspace(wsRoot, startWsKey)) return;
 			if (text === null) continue;
 			let next = text;
 			for (const field of ["supersedes", "superseded-by"]) {
@@ -2095,15 +2184,18 @@ async function followNames(rawPairs: readonly { from: string; to: string }[], li
 			}
 			if (next !== text) decisionTargets.push(doc.path);
 		}
-		if (decisionTargets.length) {
+		if (decisionTargets.length && sameWorkspace(wsRoot, startWsKey)) {
 			const count = decisionTargets.length;
 			const go = count === 1 ? "Update decision link" : `Update ${count} decisions`;
 			const said = `${count === 1 ? "One decision" : `${count} decisions`} still ${count === 1 ? "references" : "reference"} ${oldStem} in supersedes / superseded-by frontmatter.`;
-			if ((await choose(said, [go])) === go && state.workspace && root() === wsRoot) {
+			if ((await choose(said, [go])) === go && sameWorkspace(wsRoot, startWsKey)) {
 				let updatedCount = 0;
 				for (const targetPath of decisionTargets) {
+					if (!sameWorkspace(wsRoot, startWsKey)) return;
+					if (isPathReadOnly(targetPath)) continue;
 					const freshText = await current(targetPath);
-					if (freshText === null) continue;
+					if (!sameWorkspace(wsRoot, startWsKey)) return;
+					if (freshText === null || isPathReadOnly(targetPath)) continue;
 					let next = freshText;
 					for (const field of ["supersedes", "superseded-by"]) {
 						next = replaceInFrontMatterList(next, field, oldStem, newStem) ?? next;
@@ -2116,7 +2208,7 @@ async function followNames(rawPairs: readonly { from: string; to: string }[], li
 						notify(String(e?.message ?? e), "error");
 					}
 				}
-				if (updatedCount) {
+				if (updatedCount && sameWorkspace(wsRoot, startWsKey)) {
 					setState((s) => { s.treeVersion += 1; });
 					notify(`Updated supersedes / superseded-by in ${updatedCount} ${updatedCount === 1 ? "decision" : "decisions"} for ${newStem}.`);
 				}
@@ -2675,6 +2767,7 @@ export function registryTextWithRow(text: string, path: string, name: string, ke
 export async function addRegistryRowForTicket(key: string, initialItem?: string): Promise<void> {
 	if (!writablePrimary(() => areaFolder("registries"))) return;
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const regs = docs().filter((d) => d.exists && d.group === "registries" && !isCatalog(d) && /\.(csv|tsv|tab)$/i.test(d.name));
 	if (!regs.length) return notify("No CSV registries exist yet. Create one from Docs -> New -> New registry….");
 	const reg =
@@ -2692,9 +2785,10 @@ export async function addRegistryRowForTicket(key: string, initialItem?: string)
 					})),
 				});
 	if (!reg) return;
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
+	if (!writablePrimary(reg.path)) return;
 	const text = await current(reg.path);
-	if (text === null) return;
+	if (text === null || !sameWorkspace(startRoot, startWsKey)) return;
 	const table = parseCsv(text, { prefer: csvDelimiterForPath(reg.path) });
 	if (!table.header.length) return notify(`${reg.name} has no header row.`, "error");
 	const hasTicketCol = ticketColumn(table) >= 0;
@@ -2704,7 +2798,7 @@ export async function addRegistryRowForTicket(key: string, initialItem?: string)
 		if ((await choose(`${reg.name} has no "ticket" column yet, so a new row wouldn't link to ${key}. Add a "ticket" column first?`, [ADD_COL])) !== ADD_COL) {
 			return;
 		}
-		if (!state.workspace || root() !== startRoot) return;
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		addTicketCol = true;
 	}
 	// The name is asked for by the column it goes in. A registry of tickets and nothing else has no such column: its
@@ -2716,20 +2810,22 @@ export async function addRegistryRowForTicket(key: string, initialItem?: string)
 		const typed = (await ask(`New ${nameCol} for ${key} in ${reg.name}`, initialItem ?? ""))?.trim();
 		if (!typed) return;
 		name = typed;
-		if (!state.workspace || root() !== startRoot) return;
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 	}
 	// Re-read current CSV after user prompts so edits made meanwhile are preserved.
 	const freshText = await current(reg.path);
-	if (freshText === null) return;
+	if (freshText === null || !sameWorkspace(startRoot, startWsKey)) return;
+	if (!writablePrimary(reg.path)) return;
 	const nextText = registryTextWithRow(freshText, reg.path, name, key, addTicketCol);
 	if (nextText === null) return notify(`${reg.name} has no header row.`, "error");
 	try {
 		await put(reg.path, nextText, true);
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		setState((s) => { s.treeVersion += 1; });
 		notify(name ? `Added “${name}” to ${reg.name} for ${key}.` : `Added a row for ${key} to ${reg.name}.`);
 		await openFile(reg.path);
 	} catch (e: any) {
-		notify(String(e?.message ?? e), "error");
+		if (sameWorkspace(startRoot, startWsKey)) notify(String(e?.message ?? e), "error");
 	}
 }
 
@@ -2771,8 +2867,9 @@ function replaceTicketKeyInCsv(text: string, oldKey: string, newKey: string, pat
 export async function trashTicket(file: DocFile): Promise<void> {
 	if (!writablePrimary(file.path)) return;
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const clearActiveIfMatching = async () => {
-		if (!state.workspace || root() !== startRoot) return;
+		if (!sameWorkspace(startRoot, startWsKey) || isWorkspaceSettingsReadOnly()) return;
 		if (file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
 			await saveSetting({ activeTicket: null }, "workspace");
 		}
@@ -2781,12 +2878,12 @@ export async function trashTicket(file: DocFile): Promise<void> {
 	const isLayout2 = Boolean(file.ticketFolder && !isLayout1);
 	if (!file.ticketFolder) {
 		await (await import("./panels/Explorer")).trashFile(file.path);
-		if (!state.workspace || root() !== startRoot) return;
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		const stillExists = await fileExists(file.path);
-		if (!state.workspace || root() !== startRoot) return;
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		if (!stillExists) {
 			await clearActiveIfMatching().catch(() => {});
-			if (!state.workspace || root() !== startRoot) return;
+			if (!sameWorkspace(startRoot, startWsKey)) return;
 			setState((s) => { s.treeVersion += 1; });
 		}
 		return;
@@ -2801,7 +2898,7 @@ export async function trashTicket(file: DocFile): Promise<void> {
 		backend.linksTo(folder).catch(() => []),
 		backend.namesIn().catch(() => []),
 	]);
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	const outsideRefs = new Set<string>();
 	for (const l of [...incomingDoc, ...incomingFolder]) {
 		if (!isCatalog({ name: l.path }) && !isSelf(l.path)) outsideRefs.add(canonical(l.path));
@@ -2828,8 +2925,13 @@ export async function trashTicket(file: DocFile): Promise<void> {
 		{ danger: TRASH_ALL },
 	);
 	if (!picked) return;
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
+	if (isPrimaryReadOnly() || isPathReadOnly(file.path) || (picked === TRASH_ALL && isPathReadOnly(folder))) {
+		notify("Cannot move a ticket inside a read-only workspace folder to the trash.", "error");
+		return;
+	}
 	const { retargetScopedFolder } = await import("./panels/Explorer");
+	if (!sameWorkspace(startRoot, startWsKey) || isPrimaryReadOnly() || isPathReadOnly(file.path)) return;
 	let primaryTrashed = false;
 	try {
 		if (picked === TRASH_ALL) {
@@ -2866,6 +2968,7 @@ export async function trashTicket(file: DocFile): Promise<void> {
 export async function renameTicket(file: DocFile): Promise<void> {
 	if (!writablePrimary(file.path)) return;
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const oldKey = file.ticket;
 	if (!oldKey) {
 		await (await import("./panels/Explorer")).renameFile(file.path);
@@ -2874,10 +2977,10 @@ export async function renameTicket(file: DocFile): Promise<void> {
 	const typed = (await ask(`Rename ticket key ${oldKey} to`, oldKey))?.trim();
 	const newKey = ticketKey(typed ?? "");
 	if (!newKey || newKey === oldKey) return;
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 
 	const beforeDocs = await backend.docs();
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	const duplicate = beforeDocs.find(
 		(d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === newKey.toLowerCase() && canonical(d.path) !== canonical(file.path),
 	);
@@ -2893,11 +2996,17 @@ export async function renameTicket(file: DocFile): Promise<void> {
 	const oldFolder = file.ticketFolder;
 	const newFolder = oldFolder ? joinPath(dirName(oldFolder), newKey) : undefined;
 	const { retargetScopedFolder } = await import("./panels/Explorer");
+	if (!sameWorkspace(startRoot, startWsKey)) return;
+	if (isPrimaryReadOnly() || isPathReadOnly(file.path) || (oldFolder && isPathReadOnly(oldFolder)) || (newFolder && isPathReadOnly(newFolder))) {
+		notify("Cannot rename a ticket inside a read-only workspace folder.", "error");
+		return;
+	}
 
 	if (!(await saveDirtyUnder(oldFolder ? [file.path, oldFolder] : [file.path]))) {
 		notify(`Save unsaved edits in ${oldKey} first before renaming.`, "error");
 		return;
 	}
+	if (!sameWorkspace(startRoot, startWsKey) || isPrimaryReadOnly() || isPathReadOnly(file.path) || (oldFolder && isPathReadOnly(oldFolder)) || (newFolder && isPathReadOnly(newFolder))) return;
 
 	let toPath = file.path;
 	let folderMoved = false;
@@ -2962,14 +3071,14 @@ export async function renameTicket(file: DocFile): Promise<void> {
 	}
 
 	// Always update activeTicket right after rename succeeds so follow-up errors/cancels never leave it stale.
-	if (state.settings.activeTicket?.trim().toLowerCase() === oldKey.toLowerCase()) {
+	if (sameWorkspace(startRoot, startWsKey) && !isWorkspaceSettingsReadOnly() && state.settings.activeTicket?.trim().toLowerCase() === oldKey.toLowerCase()) {
 		await saveSetting({ activeTicket: newKey }, "workspace").catch(() => {});
 	}
 
 	// Update `ticket:` frontmatter + body-only H1 BEFORE `followRename` so `followNames` detects `[[OLD]]` -> `[[NEW]]`.
 	try {
 		const selfText = await current(toPath);
-		if (selfText !== null) {
+		if (selfText !== null && sameWorkspace(startRoot, startWsKey) && !isPathReadOnly(toPath)) {
 			let updated = withFrontMatter(selfText, "ticket", newKey) ?? selfText;
 			const cut = bodyOffset(updated);
 			const head = updated.slice(0, cut);
@@ -2981,6 +3090,7 @@ export async function renameTicket(file: DocFile): Promise<void> {
 	} catch (e: any) {
 		notify(`Renamed file, but could not update header in ${baseName(toPath)}: ${e?.message ?? e}`, "error");
 	}
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 
 	// Follow incoming file path links & [[wikilinks]] atomically with all co-moved bundle paths so intra-bundle links stay intact.
 	const coMoved = oldFolder && newFolder && canonical(oldFolder) !== canonical(newFolder) ? [{ from: oldFolder, to: newFolder }] : undefined;
@@ -2989,6 +3099,7 @@ export async function renameTicket(file: DocFile): Promise<void> {
 	} catch (e: any) {
 		notify(`Renamed ${oldKey} to ${newKey}, but could not follow some links: ${e?.message ?? e}`, "error");
 	}
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 
 	// Collect candidate ticket key refactoring edits across Markdown docs, plans, and CSV registries (Ticket column only!).
 	const candidates: { docPath: string; kind: "plan" | "registry" | "markdown" }[] = [];
@@ -2998,7 +3109,9 @@ export async function renameTicket(file: DocFile): Promise<void> {
 			oldFolder && newFolder && isInside(canonical(oldFolder), canonical(doc.path))
 				? joinPath(newFolder, relativeTo(oldFolder, doc.path))
 				: doc.path;
+		if (isPathReadOnly(docPath)) continue;
 		const text = await current(docPath);
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		if (text === null) continue;
 		if (doc.group === "plans" && isPlanPath(docPath)) {
 			const parsed = parsePlan(text);
@@ -3018,7 +3131,7 @@ export async function renameTicket(file: DocFile): Promise<void> {
 	}
 
 	let refactored = 0;
-	if (candidates.length && state.workspace && root() === startRoot) {
+	if (candidates.length && sameWorkspace(startRoot, startWsKey)) {
 		const preview =
 			candidates
 				.slice(0, 4)
@@ -3029,10 +3142,13 @@ export async function renameTicket(file: DocFile): Promise<void> {
 			`${candidates.length} other ${candidates.length === 1 ? "file references" : "files reference"} ${oldKey} in frontmatter, plan metadata, or registry Ticket columns (${preview}). Update ${candidates.length === 1 ? "it" : "them"} to ${newKey}?`,
 			[GO],
 		);
-		if (picked === GO && state.workspace && root() === startRoot) {
+		if (picked === GO && sameWorkspace(startRoot, startWsKey)) {
 			for (const cand of candidates) {
+				if (!sameWorkspace(startRoot, startWsKey)) return;
+				if (isPathReadOnly(cand.docPath)) continue;
 				const text = await current(cand.docPath);
-				if (text === null) continue;
+				if (!sameWorkspace(startRoot, startWsKey)) return;
+				if (text === null || isPathReadOnly(cand.docPath)) continue;
 				let next: string | null = null;
 				if (cand.kind === "plan") {
 					const parsed = parsePlan(text);
@@ -3059,6 +3175,7 @@ export async function renameTicket(file: DocFile): Promise<void> {
 			}
 		}
 	}
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	setState((s) => { s.treeVersion += 1; });
 	notify(`Renamed ${oldKey} to ${newKey}${refactored ? ` and updated ${refactored} referencing ${refactored === 1 ? "file" : "files"}` : ""}.`);
 }
@@ -3067,8 +3184,10 @@ export async function renameTicket(file: DocFile): Promise<void> {
 export async function archiveTicket(file: DocFile): Promise<void> {
 	if (!writablePrimary(file.path)) return;
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const ticketsRoot = areaFolder("tickets");
 	const archiveDir = joinPath(ticketsRoot, "archive");
+	if (!writablePrimary(archiveDir)) return;
 	const relArchive = relativeTo(startRoot, archiveDir).split("\\").join("/");
 	if (isInside(archiveDir, file.path)) return notify(`${file.ticket ?? baseName(file.path)} is already archived.`);
 
@@ -3081,6 +3200,7 @@ export async function archiveTicket(file: DocFile): Promise<void> {
 
 	// Check destination collisions BEFORE mutating ticket status!
 	const archiveEntries = await backend.list(archiveDir).catch(() => []);
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	const existingNames = new Set(archiveEntries.map((e) => e.name.toLowerCase()));
 	if (existingNames.has(baseName(toPrimary).toLowerCase()) || (toSibling && existingNames.has(baseName(toSibling).toLowerCase()))) {
 		notify(`Cannot archive: ${baseName(toPrimary)} already exists in ${relArchive}/.`, "error");
@@ -3095,15 +3215,21 @@ export async function archiveTicket(file: DocFile): Promise<void> {
 		markDone ? [ARCHIVE_DONE, ARCHIVE_KEEP] : ["Archive"],
 	);
 	if (!picked) return;
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
+	if (isPrimaryReadOnly() || isPathReadOnly(fromPrimary) || isPathReadOnly(toPrimary) || (fromSibling && isPathReadOnly(fromSibling)) || (toSibling && isPathReadOnly(toSibling))) {
+		notify("Cannot archive a ticket inside a read-only workspace folder.", "error");
+		return;
+	}
 	const beforeDocs = await backend.docs();
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	const { retargetScopedFolder } = await import("./panels/Explorer");
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	try {
 		if (!(await saveDirtyUnder(fromSibling ? [fromPrimary, fromSibling] : [fromPrimary]))) {
 			notify("Save unsaved edits before archiving this ticket.", "error");
 			return;
 		}
+		if (!sameWorkspace(startRoot, startWsKey) || isPrimaryReadOnly() || isPathReadOnly(fromPrimary) || isPathReadOnly(toPrimary) || (fromSibling && isPathReadOnly(fromSibling)) || (toSibling && isPathReadOnly(toSibling))) return;
 		await backend.rename(fromPrimary, toPrimary);
 		fileRenamed(fromPrimary, toPrimary);
 		if (fromSibling && toSibling) {
@@ -3129,12 +3255,13 @@ export async function archiveTicket(file: DocFile): Promise<void> {
 	const movedTicketPath = isLayout1
 		? joinPath(toPrimary, ...relativeTo(fromPrimary, file.path).split(/[\\/]/))
 		: toPrimary;
-	if (picked === ARCHIVE_DONE) {
+	if (picked === ARCHIVE_DONE && sameWorkspace(startRoot, startWsKey)) {
 		await setStatus(movedTicketPath, "done");
 	}
-	if (file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
+	if (sameWorkspace(startRoot, startWsKey) && !isWorkspaceSettingsReadOnly() && file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
 		await saveSetting({ activeTicket: null }, "workspace").catch(() => {});
 	}
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	setState((s) => { s.treeVersion += 1; });
 	try {
 		const coMoved = fromSibling && toSibling ? [{ from: fromSibling, to: toSibling }] : undefined;
@@ -3156,7 +3283,9 @@ export function isArchivedTicket(file: Pick<DocFile, "path"> | null | undefined)
 export async function unarchiveTicket(file: DocFile): Promise<void> {
 	if (!writablePrimary(file.path)) return;
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const ticketsRoot = areaFolder("tickets");
+	if (!writablePrimary(ticketsRoot)) return;
 	const archiveDir = joinPath(ticketsRoot, "archive");
 	if (!isInside(archiveDir, file.path)) return notify(`${file.ticket ?? baseName(file.path)} is not in archive/.`);
 
@@ -3169,6 +3298,7 @@ export async function unarchiveTicket(file: DocFile): Promise<void> {
 
 	const relTickets = relativeTo(startRoot, ticketsRoot).split("\\").join("/");
 	const activeEntries = await backend.list(ticketsRoot).catch(() => []);
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	const existingNames = new Set(activeEntries.map((e) => e.name.toLowerCase()));
 	if (existingNames.has(baseName(toPrimary).toLowerCase()) || (toSibling && existingNames.has(baseName(toSibling).toLowerCase()))) {
 		notify(`Cannot unarchive: ${baseName(toPrimary)} already exists in ${relTickets}/.`, "error");
@@ -3182,15 +3312,21 @@ export async function unarchiveTicket(file: DocFile): Promise<void> {
 		toneOf(file.status) === "done" || toneOf(file.status) === "off" ? [RESTORE_ACTIVE, RESTORE_KEEP] : [RESTORE_KEEP],
 	);
 	if (!picked) return;
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
+	if (isPrimaryReadOnly() || isPathReadOnly(fromPrimary) || isPathReadOnly(toPrimary) || (fromSibling && isPathReadOnly(fromSibling)) || (toSibling && isPathReadOnly(toSibling))) {
+		notify("Cannot unarchive a ticket inside a read-only workspace folder.", "error");
+		return;
+	}
 	const beforeDocs = await backend.docs();
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	const { retargetScopedFolder } = await import("./panels/Explorer");
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	try {
 		if (!(await saveDirtyUnder(fromSibling ? [fromPrimary, fromSibling] : [fromPrimary]))) {
 			notify("Save unsaved edits before unarchiving this ticket.", "error");
 			return;
 		}
+		if (!sameWorkspace(startRoot, startWsKey) || isPrimaryReadOnly() || isPathReadOnly(fromPrimary) || isPathReadOnly(toPrimary) || (fromSibling && isPathReadOnly(fromSibling)) || (toSibling && isPathReadOnly(toSibling))) return;
 		await backend.rename(fromPrimary, toPrimary);
 		fileRenamed(fromPrimary, toPrimary);
 		if (fromSibling && toSibling) {
@@ -3475,16 +3611,19 @@ export async function promoteQuestionToDecision(questionPath: string): Promise<v
 
 /** Appends a dated note (e.g. an Agent reply) to a ticket's Markdown document. */
 export async function appendNoteToTicket(key: string, noteMarkdown: string): Promise<void> {
-	if (!writablePrimary(() => areaFolder("tickets"))) return;
+	if (!ready()) return;
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const target = docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase());
 	if (!target) return notify(`Ticket ${key} was not found.`, "error");
+	if (!writablePrimary(target.path)) return;
 	const before = await current(target.path);
-	if (before === null || !state.workspace || root() !== startRoot) return;
+	if (before === null || !sameWorkspace(startRoot, startWsKey) || isPrimaryReadOnly() || isPathReadOnly(target.path)) return;
 	const sep = before.endsWith("\n") ? "\n" : "\n\n";
 	const next = `${before}${sep}## Agent note (${today()})\n\n${noteMarkdown.trim()}\n`;
 	try {
 		await put(target.path, next, true);
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		setState((s) => { s.treeVersion += 1; });
 		notify(`Appended note to ${target.ticket ?? target.name}.`);
 		await openFile(target.path);
@@ -3755,8 +3894,9 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 export async function generateSqlFromSchemaDoc(mdPath: string): Promise<void> {
 	if (!writablePrimary(mdPath)) return;
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const mdText = await current(mdPath);
-	if (mdText === null) return;
+	if (mdText === null || !sameWorkspace(startRoot, startWsKey)) return;
 	const relMd = relativeTo(startRoot, mdPath).split("\\").join("/");
 	const stem = baseName(mdPath).replace(/\.(md|markdown)$/i, "");
 	const generated = schemaMarkdownToSql(mdText, { sourceNote: relMd, fallbackTableName: stem });
@@ -3804,9 +3944,10 @@ export async function generateSqlFromSchemaDoc(mdPath: string): Promise<void> {
 			{ danger: OVERWRITE },
 		);
 		if (picked !== OVERWRITE) return;
-		if (!state.workspace || root() !== startRoot) return;
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		// Re-read the schema doc after confirmation so edits made meanwhile are reflected & preserved.
 		const freshMd = await current(mdPath);
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		if (freshMd === null) return notify("Could not read the schema document.", "error");
 		const regenerated = schemaMarkdownToSql(freshMd, { sourceNote: relMd, fallbackTableName: stem });
 		if (!regenerated) {
@@ -3815,24 +3956,32 @@ export async function generateSqlFromSchemaDoc(mdPath: string): Promise<void> {
 		}
 		finalGenerated = regenerated;
 	}
+	if (!sameWorkspace(startRoot, startWsKey) || isPrimaryReadOnly() || isPathReadOnly(dest)) {
+		if (sameWorkspace(startRoot, startWsKey) && (isPrimaryReadOnly() || isPathReadOnly(dest))) {
+			notify("Cannot write SQL inside a read-only workspace folder.", "error");
+		}
+		return;
+	}
 
 	try {
 		const existedNow = (await current(dest)) !== null;
+		if (!sameWorkspace(startRoot, startWsKey) || isPrimaryReadOnly() || isPathReadOnly(dest)) return;
 		if (existedNow) {
 			await put(dest, finalGenerated.sql, true);
 		} else {
-			await backend.create(dest, "file");
-			await backend.write(dest, finalGenerated.sql);
+			await createFileWithText(dest, finalGenerated.sql);
 		}
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		const latestMd = await current(mdPath);
 		const relSql = relativeTo(startRoot, dest).split("\\").join("/");
-		if (latestMd !== null) {
+		if (latestMd !== null && sameWorkspace(startRoot, startWsKey) && !isPathReadOnly(mdPath)) {
 			const latestSource = one(frontMatter(latestMd).values.source)?.trim() ?? "";
 			if (latestSource.toLowerCase() !== relSql.toLowerCase()) {
 				const updatedMd = withFrontMatter(latestMd, "source", relSql);
 				if (updatedMd && updatedMd !== latestMd) await put(mdPath, updatedMd, true);
 			}
 		}
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		setState((s) => { s.treeVersion += 1; });
 		void import("./docAudit").then((m) => m.refreshDocAudit());
 		notify(`Generated ${baseName(dest)} (${finalGenerated.tables.join(", ")}) from ${baseName(mdPath)}.`);
@@ -4437,12 +4586,28 @@ function downloadBlobFile(filename: string, content: string, mime: string) {
 	setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+/** Default export destination directory for a document/ticket (ticket bundle `exports/` or `<docs>/exports/`). */
+export function defaultExportDir(ticketFolder?: string | null): string {
+	if (ticketFolder) return joinPath(ticketFolder, "exports");
+	const r = state.workspace?.root;
+	if (!r) return "";
+	return joinPath(r, ...folderParts(state.project?.docs ?? "docs"), "exports");
+}
+
+/** True when the default export directory (or Primary folder) is read-only. */
+export function isExportTargetReadOnly(ticketFolder?: string | null): boolean {
+	if (isPrimaryReadOnly()) return true;
+	const dir = defaultExportDir(ticketFolder);
+	return Boolean(dir && isPathReadOnly(dir));
+}
+
 /** Computes current export & settings write capabilities for Docs / Markdown Inspector / Command Palette gating (ADR 0056). */
-function exportCaps() {
+export function exportCaps(ticketFolder?: string | null) {
 	return docsExportCapabilities({
 		inApp,
 		primaryReadOnly: isPrimaryReadOnly(),
 		workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
+		exportTargetReadOnly: isExportTargetReadOnly(ticketFolder),
 	});
 }
 
@@ -4454,6 +4619,7 @@ async function saveExportFile(
 	mime: string,
 ): Promise<boolean> {
 	const startRoot = state.workspace?.root;
+	const startWsKey = workspaceKey(state.workspace);
 	if (inApp && startRoot) {
 		if (isPrimaryReadOnly()) {
 			notify("Cannot save export inside a read-only Primary folder.", "error");
@@ -4461,7 +4627,7 @@ async function saveExportFile(
 		}
 		const picked = (await ask("Save export to (path in workspace)", defaultRelPath))?.trim();
 		if (!picked) return false;
-		if (!state.workspace || state.workspace.root !== startRoot) return false;
+		if (!sameWorkspace(startRoot, startWsKey)) return false;
 		const cleanRel = picked.replace(/\\/g, "/").replace(/^\/+/, "");
 		const dest = resolvePath(startRoot, cleanRel);
 		if (!isInside(startRoot, dest)) {
@@ -4474,26 +4640,40 @@ async function saveExportFile(
 		}
 		try {
 			const exists = await fileExists(dest);
-			if (!state.workspace || state.workspace.root !== startRoot) return false;
+			if (!sameWorkspace(startRoot, startWsKey)) return false;
 			if (exists) {
 				const OVERWRITE = "Overwrite file";
 				if ((await choose(`${relativeTo(startRoot, dest)} already exists. Overwrite it?`, [OVERWRITE], { danger: OVERWRITE })) !== OVERWRITE) {
 					return false;
 				}
-				if (!state.workspace || state.workspace.root !== startRoot) return false;
+				if (!sameWorkspace(startRoot, startWsKey)) return false;
 			}
 			// Compute payload BEFORE creating or touching any file on disk.
 			const payload = typeof content === "function" ? await content(dest) : content;
-			if (!state.workspace || state.workspace.root !== startRoot) return false;
+			if (!sameWorkspace(startRoot, startWsKey)) return false;
+			if (isPrimaryReadOnly() || isPathReadOnly(dest)) {
+				notify("Cannot save export inside a read-only workspace folder.", "error");
+				return false;
+			}
 			const openKey = canonical(dest);
 			await changingOnDisk(dest, async () => {
-				if (!exists) await backend.create(dest, "file");
-				else await backend.historyKeep(dest).catch(() => {});
-				await backend.write(dest, payload);
+				if (!exists) {
+					await backend.create(dest, "file");
+					try {
+						await backend.write(dest, payload);
+					} catch (e) {
+						const sizes = await backend.sizes([dest]).catch(() => null);
+						if (sizes?.[dest] === 0) await backend.trash(dest).catch(() => {});
+						throw e;
+					}
+				} else {
+					await backend.historyKeep(dest).catch(() => {});
+					await backend.write(dest, payload);
+				}
 				historyChanged.fire(openKey);
 				if (documents.get(openKey)) await revert(openKey);
 			});
-			if (!state.workspace || state.workspace.root !== startRoot) return false;
+			if (!sameWorkspace(startRoot, startWsKey)) return false;
 			setState((s) => { s.treeVersion += 1; });
 			notify(`Saved export to ${relativeTo(startRoot, dest)}.`);
 			return true;
@@ -4504,7 +4684,7 @@ async function saveExportFile(
 	}
 	const fallbackDest = startRoot ? resolvePath(startRoot, defaultRelPath) : defaultRelPath;
 	const payload = typeof content === "function" ? await content(fallbackDest) : content;
-	if (state.workspace?.root !== startRoot) return false;
+	if (startRoot && !sameWorkspace(startRoot, startWsKey)) return false;
 	downloadBlobFile(filename, payload, mime);
 	notify(`Exported ${filename}.`);
 	return true;
@@ -4769,9 +4949,10 @@ async function saveDocxExport(
 		return false;
 	}
 	const startRoot = state.workspace.root;
+	const startWsKey = workspaceKey(state.workspace);
 	const picked = (await ask("Save Word document to (path in workspace)", defaultRelPath))?.trim();
 	if (!picked) return false;
-	if (!state.workspace || state.workspace.root !== startRoot) return false;
+	if (!sameWorkspace(startRoot, startWsKey)) return false;
 	const cleanRel = picked.replace(/\\/g, "/").replace(/^\/+/, "");
 	const withExt = /\.docx$/i.test(cleanRel) ? cleanRel : `${cleanRel}.docx`;
 	const dest = resolvePath(startRoot, withExt);
@@ -4785,13 +4966,13 @@ async function saveDocxExport(
 	}
 	try {
 		const exists = await fileExists(dest);
-		if (!state.workspace || state.workspace.root !== startRoot) return false;
+		if (!sameWorkspace(startRoot, startWsKey)) return false;
 		if (exists) {
 			const OVERWRITE = "Overwrite file";
 			if ((await choose(`${relativeTo(startRoot, dest)} already exists. Overwrite it?`, [OVERWRITE], { danger: OVERWRITE })) !== OVERWRITE) {
 				return false;
 			}
-			if (!state.workspace || state.workspace.root !== startRoot) return false;
+			if (!sameWorkspace(startRoot, startWsKey)) return false;
 		}
 		const meta = options?.meta ?? extractExportMeta(markdown);
 		const baseDocPath = options?.baseDocPath ?? (options?.baseDir ? joinPath(options.baseDir, "doc.md") : joinPath(docsFolder(), "INDEX.md"));
@@ -4799,7 +4980,11 @@ async function saveDocxExport(
 			rasterizeMermaidPngsForDocx(markdown),
 			rasterizeVectorAndWebpImagesForDocx(markdown, baseDocPath),
 		]);
-		if (!state.workspace || state.workspace.root !== startRoot) return false;
+		if (!sameWorkspace(startRoot, startWsKey)) return false;
+		if (isPrimaryReadOnly() || isPathReadOnly(dest)) {
+			notify("Cannot save Word export inside a read-only workspace folder.", "error");
+			return false;
+		}
 		const res = await backend.exportDocx({
 			path: dest,
 			title,
@@ -4814,7 +4999,7 @@ async function saveDocxExport(
 			...(options?.toc !== undefined ? { toc: options.toc } : {}),
 			headerFooter: options?.headerFooter ?? true,
 		});
-		if (!state.workspace || state.workspace.root !== startRoot) return false;
+		if (!sameWorkspace(startRoot, startWsKey)) return false;
 		setState((s) => { s.treeVersion += 1; });
 		notify(`Saved Word document to ${relativeTo(startRoot, res.path)}.`, "info", {
 			label: "Open externally",
@@ -4870,11 +5055,21 @@ export async function exportDocAs(
 ): Promise<void> {
 	const caps = exportCaps();
 	if (format === "docx" && !caps.canExportDocx) {
-		notify("Cannot save Word export inside a read-only Primary folder.", "error");
+		notify(
+			isPrimaryReadOnly()
+				? "Cannot save Word export inside a read-only Primary folder."
+				: "Cannot save Word export inside a read-only export folder.",
+			"error",
+		);
 		return;
 	}
 	if (format === "html-download" && !caps.canExportTextOrHtml) {
-		notify("Cannot save HTML export inside a read-only Primary folder.", "error");
+		notify(
+			isPrimaryReadOnly()
+				? "Cannot save HTML export inside a read-only Primary folder."
+				: "Cannot save HTML export inside a read-only export folder.",
+			"error",
+		);
 		return;
 	}
 	const startRoot = state.workspace?.root;
@@ -4956,17 +5151,23 @@ export async function exportDocAs(
 /** Assembles and exports a complete Ticket Release Packet (HTML, Markdown, or Word .docx) rolling up recursive descendants, tests, governance metadata, & Readiness Gate. */
 export async function exportTicketPacket(ticketPath: string, key: string, format: "html" | "markdown" | "docx"): Promise<void> {
 	if (!ready()) return;
-	const caps = exportCaps();
+	const allDocs = docs();
+	const ticketDoc = allDocs.find((d) => canonical(d.path) === canonical(ticketPath));
+	const caps = exportCaps(ticketDoc?.ticketFolder);
 	if (format === "docx" ? !caps.canExportDocx : !caps.canExportTextOrHtml) {
-		notify("Cannot save Release Packet export inside a read-only Primary folder.", "error");
+		notify(
+			isPrimaryReadOnly()
+				? "Cannot save Release Packet export inside a read-only Primary folder."
+				: "Cannot save Release Packet export inside a read-only export folder.",
+			"error",
+		);
 		return;
 	}
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const ticketText = await current(ticketPath);
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	if (ticketText === null) return notify("Could not read the ticket.", "error");
-	const allDocs = docs();
-	const ticketDoc = allDocs.find((d) => canonical(d.path) === canonical(ticketPath));
 	const allDescendants = descendantTickets(allDocs, key);
 	const activeDescendants = allDescendants.filter((s) => toneOf(s.status) !== "off");
 	const scopeDocs = [ticketDoc, ...activeDescendants].filter((d): d is DocFile => Boolean(d));
@@ -5175,17 +5376,23 @@ export async function exportDeploymentManifest(
 	format: "markdown" | "csv" | "html" | "docx",
 ): Promise<void> {
 	if (!ready()) return;
-	const caps = exportCaps();
+	const allDocs = docs();
+	const ticketDoc = allDocs.find((d) => canonical(d.path) === canonical(ticketPath));
+	const caps = exportCaps(ticketDoc?.ticketFolder);
 	if (format === "docx" ? !caps.canExportDocx : !caps.canExportTextOrHtml) {
-		notify("Cannot save Deployment Manifest export inside a read-only Primary folder.", "error");
+		notify(
+			isPrimaryReadOnly()
+				? "Cannot save Deployment Manifest export inside a read-only Primary folder."
+				: "Cannot save Deployment Manifest export inside a read-only export folder.",
+			"error",
+		);
 		return;
 	}
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const ticketText = await current(ticketPath);
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	if (ticketText === null) return notify("Could not read the ticket.", "error");
-	const allDocs = docs();
-	const ticketDoc = allDocs.find((d) => canonical(d.path) === canonical(ticketPath));
 	const descendants = descendantTickets(allDocs, key);
 	const scopeDocs = [ticketDoc, ...descendants].filter((d): d is DocFile => Boolean(d));
 	const scopeKeys = scopeDocs.map((d) => d.ticket!).filter(Boolean);
@@ -5452,6 +5659,7 @@ export async function exportDeploymentManifest(
 export async function closeoutTicket(ticketPath: string, key: string): Promise<void> {
 	if (!writablePrimary(ticketPath)) return;
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const allDocs = docs();
 	const ticketDoc = allDocs.find((d) => canonical(d.path) === canonical(ticketPath));
 	const title = ticketDoc?.title || key;
@@ -5460,7 +5668,7 @@ export async function closeoutTicket(ticketPath: string, key: string): Promise<v
 		backend.gitHeadSha().catch(() => null),
 		loadWorkspaceTestRuns(allDocs),
 	]);
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 	const readiness = evaluateTicketReadiness(allDocs, key, {
 		gitFiles: gitStatus()?.files,
 		root: state.workspace?.root,
@@ -5477,14 +5685,18 @@ export async function closeoutTicket(ticketPath: string, key: string): Promise<v
 	const DONE_ONLY = "Mark done only";
 	const picked = await choose(`Close out ${key}: ${title}?${warnNote}`, [DONE_STATE, DONE_STATE_README, DONE_ONLY]);
 	if (!picked) return;
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 
 	let summaryLine = "";
 	if (picked !== DONE_ONLY) {
 		const typed = (await ask("One-line completion summary for STATE.md", `${key}: ${title}`))?.trim();
 		if (!typed) return;
-		if (!state.workspace || root() !== startRoot) return;
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		summaryLine = typed;
+	}
+	if (isPrimaryReadOnly() || isPathReadOnly(ticketPath)) {
+		notify("Cannot close out a ticket inside a read-only workspace folder.", "error");
+		return;
 	}
 
 	// 1. Mark ticket status `done` if not already.
@@ -5548,9 +5760,10 @@ export async function closeoutTicket(ticketPath: string, key: string): Promise<v
 	}
 
 	// 4. Always clear active workspace ticket focus if it matched this closed-out ticket and refresh tree.
-	if (state.settings.activeTicket?.toLowerCase() === key.toLowerCase()) {
+	if (sameWorkspace(startRoot, startWsKey) && !isWorkspaceSettingsReadOnly() && state.settings.activeTicket?.toLowerCase() === key.toLowerCase()) {
 		await saveSetting({ activeTicket: null }, "workspace").catch(() => {});
 	}
+	if (!sameWorkspace(startRoot, startWsKey)) return;
 
 	setState((s) => { s.treeVersion += 1; });
 	// Respect ADR 0031: never auto-rewrite INDEX.md catalogs silently — check fresh backend docs and offer manual trigger if stale.
@@ -5788,9 +6001,10 @@ export async function setActiveTicket(key: string | null): Promise<void> {
 		return;
 	}
 	const startRoot = state.workspace.root;
+	const startWsKey = workspaceKey(state.workspace);
 	const clean = key?.trim() || null;
 	const saved = await saveSetting({ activeTicket: clean }, "workspace");
-	if (!saved || state.workspace?.root !== startRoot) return;
+	if (!saved || !sameWorkspace(startRoot, startWsKey)) return;
 	notify(clean ? `Active ticket set to ${clean} (Agent, Git, Search & Graph follow it).` : "Cleared active ticket focus.");
 }
 
@@ -5890,8 +6104,12 @@ export function renamedHeadingLine(rawLine: string, typed: string): string {
  * refreshes any existing `<!-- toc -->` block in the source document.
  */
 export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLine?: number): Promise<void> {
-	if (!writablePrimary(() => targetPath ?? activePath())) return;
+	if (!state.workspace) {
+		notify("Open a folder first.");
+		return;
+	}
 	const startRoot = root();
+	const startWs = workspaceKey();
 	const docPath = targetPath ?? activePath();
 	if (!docPath || !isMarkdown(docPath)) {
 		notify("Open a Markdown document first to rename a heading.");
@@ -5902,6 +6120,7 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 		return;
 	}
 	const sourceText = await current(docPath);
+	if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
 	if (sourceText === null) return notify("Could not read the active Markdown document.", "error");
 	const headings = documentHeadings(sourceText);
 	if (!headings.length) {
@@ -5946,11 +6165,11 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 			})) ?? undefined;
 	}
 	if (!pickedHeading) return;
-	if (!state.workspace || root() !== startRoot) return;
+	if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
 
 	const typed = (await ask(`Rename heading “${pickedHeading.text}” to`, pickedHeading.text))?.trim();
 	if (!typed || typed === pickedHeading.text) return;
-	if (!state.workspace || root() !== startRoot) return;
+	if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
 
 	const renameSourceHeading = (raw: string): { text: string; newAnchor: string } | null => {
 		const curHeadings = documentHeadings(raw);
@@ -5972,12 +6191,14 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 	};
 
 	const freshSourceBeforeConfirm = await current(docPath);
+	if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
 	if (freshSourceBeforeConfirm === null) return notify("Could not read the active Markdown document.", "error");
 	const sourcePreview = renameSourceHeading(freshSourceBeforeConfirm);
 	if (!sourcePreview) return;
 
 	const allDocs = docs();
 	const wsRoot = startRoot;
+	const docOwnerRoot = folderForPath(docPath)?.path ?? wsRoot;
 	const targetCanon = canonical(docPath);
 	const nameIdx = buildDocNameIndex(allDocs, wsRoot);
 	const scanPaths = new Map<string, string>();
@@ -5987,14 +6208,24 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 		const c = canonical(d.path);
 		if (!scanPaths.has(c)) scanPaths.set(c, d.path);
 	}
+	if (canonical(docOwnerRoot) !== canonical(wsRoot)) {
+		const ownerFiles = await backend.files().catch(() => [] as string[]);
+		if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
+		for (const f of ownerFiles) {
+			if (!isMarkdown(f) || !isInside(docOwnerRoot, f)) continue;
+			const c = canonical(f);
+			if (!scanPaths.has(c)) scanPaths.set(c, f);
+		}
+	}
 
 	const rewriteFileRefs = (baseText: string, filePath: string, isSameDoc: boolean, newAnchor: string) => {
+		const fileOwnerRoot = folderForPath(filePath)?.path ?? wsRoot;
 		const res = rewriteHeadingReferences(baseText, {
 			isSameDoc,
 			matchesDocHref: (hrefPath) => {
 				const clean = linkFile(hrefPath);
 				if (!clean) return false;
-				const resolved = clean.startsWith("/") ? resolvePath(wsRoot, clean.slice(1)) : resolvePath(dirName(filePath), clean);
+				const resolved = clean.startsWith("/") ? resolvePath(fileOwnerRoot, clean.slice(1)) : resolvePath(dirName(filePath), clean);
 				return canonical(resolved) === targetCanon;
 			},
 			matchesWikiTarget: (name) => {
@@ -6019,6 +6250,7 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 		const isSameDoc = canon === targetCanon;
 		if (!isSameDoc && isPathReadOnly(filePath)) continue;
 		const baseText = isSameDoc ? sourcePreview.text : await current(filePath);
+		if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
 		if (baseText === null) continue;
 		const res = rewriteFileRefs(baseText, filePath, isSameDoc, sourcePreview.newAnchor);
 		if (isSameDoc || res.refs > 0) {
@@ -6036,15 +6268,25 @@ export async function renameHeadingAcrossWorkspace(targetPath?: string, targetLi
 				: `${totalRefs} ${totalRefs === 1 ? "reference" : "references"} in ${baseName(docPath)}`;
 		const ok = await choose(`Rename “${pickedHeading.text}” to “${typed}” and update ${scope}?`, [GO]);
 		if (ok !== GO) return;
-		if (!state.workspace || root() !== startRoot) return;
+		if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
+	}
+	if (isPathReadOnly(docPath)) {
+		notify("Cannot rename a heading inside a read-only workspace folder.", "error");
+		return;
 	}
 
 	let written = 0;
 	let writtenRefs = 0;
 	let activeNewAnchor = sourcePreview.newAnchor;
 	for (const item of candidateFiles) {
+		if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
+		if (isPathReadOnly(item.path)) {
+			if (item.isSource) return;
+			continue;
+		}
 		// Re-read current buffer after confirmation so edits made meanwhile are never overwritten.
 		const freshText = await current(item.path);
+		if (!state.workspace || root() !== startRoot || workspaceKey() !== startWs) return;
 		if (freshText === null) continue;
 		let baseText = freshText;
 		if (item.isSource) {
@@ -6088,7 +6330,12 @@ export async function exportReleaseBundle(
 	if (!ready()) return;
 	const caps = exportCaps();
 	if (format === "docx" ? !caps.canExportDocx : format ? !caps.canExportTextOrHtml : !caps.canExportTextOrHtml && !caps.canExportDocx) {
-		notify("Cannot save Release Bundle exports inside a read-only Primary folder.", "error");
+		notify(
+			isPrimaryReadOnly()
+				? "Cannot save Release Bundle exports inside a read-only Primary folder."
+				: "Cannot save Release Bundle exports inside a read-only export folder.",
+			"error",
+		);
 		return;
 	}
 	const startRoot = root();
@@ -6519,7 +6766,12 @@ export async function exportRtm(
 	if (!ready()) return;
 	const caps = exportCaps();
 	if (format === "docx" ? !caps.canExportDocx : format ? !caps.canExportTextOrHtml : !caps.canExportTextOrHtml && !caps.canExportDocx) {
-		notify("Cannot save Traceability Matrix exports inside a read-only Primary folder.", "error");
+		notify(
+			isPrimaryReadOnly()
+				? "Cannot save Traceability Matrix exports inside a read-only Primary folder."
+				: "Cannot save Traceability Matrix exports inside a read-only export folder.",
+			"error",
+		);
 		return;
 	}
 	const startRoot = root();
@@ -6789,6 +7041,7 @@ export async function importDocxDrop(options: {
 		return null;
 	}
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	if (isPathReadOnly(options.destDir)) {
 		notify("Cannot import into a read-only workspace folder.", "error");
 		return null;
@@ -6797,12 +7050,11 @@ export async function importDocxDrop(options: {
 	const defaultAttach = configuredAttach
 		? resolvePath(startRoot, configuredAttach.replace(/\\/g, "/").replace(/^\/+/, ""))
 		: joinPath(docsFolder(), "attachments");
+	const fallbackAttach = joinPath(options.destDir, "attachments");
+	// Defer attachmentsDir read-only enforcement to the backend so image-free `.docx` drops still succeed
+	// even when `attachments/` is read-only; image-bearing drops reject cleanly before writing disk.
 	const attachmentsDir =
-		options.attachmentsDir ?? (isPathReadOnly(defaultAttach) ? joinPath(options.destDir, "attachments") : defaultAttach);
-	if (isPathReadOnly(attachmentsDir)) {
-		notify("Cannot extract Word images into a read-only workspace folder.", "error");
-		return null;
-	}
+		options.attachmentsDir ?? (isPathReadOnly(defaultAttach) && !isPathReadOnly(fallbackAttach) ? fallbackAttach : defaultAttach);
 
 	try {
 		let res = await backend.importDocxBytes({
@@ -6812,10 +7064,10 @@ export async function importDocxDrop(options: {
 			attachmentsDir,
 			onConflict: "prompt",
 		});
-		if (!state.workspace || root() !== startRoot) return null;
+		if (!sameWorkspace(startRoot, startWsKey)) return null;
 		if (res.conflict) {
 			const resolution = await promptImportConflict(res.existingPath || res.path);
-			if (!resolution || !state.workspace || root() !== startRoot) return null;
+			if (!resolution || !sameWorkspace(startRoot, startWsKey)) return null;
 			res = await backend.importDocxBytes({
 				fileName: options.fileName,
 				base64: options.base64,
@@ -6823,7 +7075,7 @@ export async function importDocxDrop(options: {
 				attachmentsDir,
 				onConflict: resolution,
 			});
-			if (!state.workspace || root() !== startRoot) return null;
+			if (!sameWorkspace(startRoot, startWsKey)) return null;
 		}
 		await syncImportedBuffer(res.path);
 		if (!state.workspace || root() !== startRoot) return null;
@@ -7463,11 +7715,7 @@ export async function openReleaseReadiness(): Promise<void> {
 	const releaseTicketDocs = evals.map((e) => e.doc);
 
 	type DrillAction = { kind: "bundle" } | { kind: "rtm" } | { kind: "open"; path: string };
-	const readinessCaps = docsExportCapabilities({
-		inApp,
-		primaryReadOnly: isPrimaryReadOnly(),
-		workspaceSettingsReadOnly: isWorkspaceSettingsReadOnly(),
-	});
+	const readinessCaps = exportCaps();
 	const exportDrillItems: QuickPickOption<DrillAction>[] = readinessCaps.canExportTextOrHtml
 		? [
 				{
@@ -7753,9 +8001,11 @@ function suggestSubticketKey(parentKey: string, allDocs: readonly DocFile[]): st
 export async function splitTicketSubticket(targetPath?: string): Promise<void> {
 	if (!writablePrimary(() => targetPath ?? areaFolder("tickets"))) return;
 	const startRoot = root();
+	const startWsKey = workspaceKey(state.workspace);
 	const srcDoc = await resolveTargetTicket(targetPath, "Split checklist items from which ticket?");
 	if (!srcDoc?.ticket) return;
-	if (!state.workspace || root() !== startRoot) return;
+	if (!sameWorkspace(startRoot, startWsKey)) return;
+	if (!writablePrimary(srcDoc.path)) return;
 	const parentKey = srcDoc.ticket;
 	const srcText = await current(srcDoc.path);
 	if (srcText === null) return notify("Could not read the ticket.", "error");
@@ -7841,10 +8091,16 @@ export async function splitTicketSubticket(targetPath?: string): Promise<void> {
 	childMd = `${childMd.trimEnd()}\n\nSplit from [[${parentKey}]].\n`;
 
 	const childDest = joinPath(areaFolder("tickets"), `${childKey}.md`);
+	if (!sameWorkspace(startRoot, startWsKey)) return;
+	if (isPrimaryReadOnly() || isPathReadOnly(childDest) || isPathReadOnly(srcDoc.path)) {
+		notify("Cannot split sub-ticket inside a read-only workspace folder.", "error");
+		return;
+	}
 	try {
-		await backend.create(childDest, "file");
-		await backend.write(childDest, childMd);
+		await createFileWithText(childDest, childMd);
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		await put(srcDoc.path, split.text, true);
+		if (!sameWorkspace(startRoot, startWsKey)) return;
 		setState((s) => { s.treeVersion += 1; });
 		notify(`Split ${pickedItems.length} ${pickedItems.length === 1 ? "item" : "items"} from ${parentKey} into ${childKey}.`);
 		await openFile(childDest);

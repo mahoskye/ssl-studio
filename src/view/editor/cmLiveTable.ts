@@ -36,7 +36,8 @@ import {
 import { baseName, isInside, relativeTo, resolvePath } from "../../shared/paths";
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { backend, fileExists, inApp } from "../backend";
-import { canonical, folderForPath, isPathReadOnly, notify, setState, state as appState } from "../state";
+import { canonical, folderForPath, historyChanged, isPathReadOnly, notify, setState, state as appState, workspaceKey } from "../state";
+import { createWithText } from "../templater";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
 import {
 	followRenderedAnchor,
@@ -370,9 +371,10 @@ export class TableWidget extends WidgetType {
 				const isPrimary = !appState.workspace?.root || canonical(exportRoot) === canonical(appState.workspace.root);
 				const docsRel = (appState.project?.docs ?? "docs").replace(/^[./\\]+|[\\/]+$/g, "");
 				const defaultRel = isPrimary ? `${docsRel}/exports/${filename}` : `exports/${filename}`;
+				const startWs = workspaceKey();
 				const { ask, choose } = await import("../dialogs");
 				const picked = (await ask("Export table CSV to (path in workspace)", defaultRel))?.trim();
-				if (!picked) return;
+				if (!picked || workspaceKey() !== startWs) return;
 				const cleanRel = picked.replace(/\\/g, "/").replace(/^\/+/, "");
 				const dest = resolvePath(exportRoot, cleanRel);
 				if (!isInside(exportRoot, dest)) {
@@ -385,6 +387,7 @@ export class TableWidget extends WidgetType {
 				}
 				try {
 					const exists = await fileExists(dest);
+					if (workspaceKey() !== startWs) return;
 					if (exists) {
 						const OVERWRITE = "Overwrite file";
 						if (
@@ -394,10 +397,21 @@ export class TableWidget extends WidgetType {
 						) {
 							return;
 						}
-					} else {
-						await backend.create(dest, "file");
+						if (workspaceKey() !== startWs) return;
 					}
-					await backend.write(dest, csvText);
+					if (isPathReadOnly(dest)) {
+						notify("Cannot export CSV inside a read-only workspace folder.", "error");
+						return;
+					}
+					if (exists) {
+						await backend.historyKeep(dest).catch(() => {});
+						if (workspaceKey() !== startWs) return;
+						await backend.write(dest, csvText);
+						historyChanged.fire(canonical(dest));
+					} else {
+						await createWithText(backend, dest, csvText);
+					}
+					if (workspaceKey() !== startWs) return;
 					setState((s) => {
 						s.treeVersion += 1;
 					});

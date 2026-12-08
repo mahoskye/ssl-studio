@@ -19,22 +19,22 @@ import { closedHtmlCommentSpans, commentBlockHideLines, isStandaloneHtmlComment 
 import { lineSegments, parseCalloutHeader, parseImageExpression, type ParsedImageSpec } from "../../shared/markdownEdit";
 import { isFenceClose as isMdFenceClose, matchFenceOpen, type FenceOpener } from "../../shared/markdownFences";
 import { parseMarkdownTable, parseTableRaw } from "../../shared/markdownTables";
-import { docByName, namedLink, nameFor } from "../../shared/namedLinks";
-import { baseName, dirName, isInside, relativeTo, resolvePath } from "../../shared/paths";
+import { docByName, namedLink } from "../../shared/namedLinks";
+import { dirName, isInside, relativeTo, resolvePath } from "../../shared/paths";
 import { isLikelyHexColorTag } from "../../shared/tags";
 import { ticketMatcher } from "../../shared/ticketRefs";
 import { docs } from "../project";
 import { noteCursor } from "../navigation";
-import { canonical, documents, folderForPath, notify, openFile, state as appState } from "../state";
+import { canonical, documents, folderForPath, notify, onWorkspaceFullReset, openFile, state as appState } from "../state";
 import { currentThemeVersion } from "../themes/themes";
 import { CalloutWidget } from "./cmLiveCallout";
 import { MermaidLivePreviewWidget, MermaidWidget } from "./cmMermaid";
 import { buildHoverPreview } from "./hoverPreview";
 import { colourCode } from "./markdownCode";
 import {
-	buildHeadingWikiLink,
 	deduplicatedHeadingAnchorsByLine,
 	findInlineMathSpans,
+	headingWikiLinkForDoc,
 	hydrateMathInElement,
 	renderKatexHtml,
 	renderKatexSync,
@@ -751,24 +751,19 @@ class CodeHeaderWidget extends WidgetType {
 	}
 }
 
-class HeadingCopyLinkWidget extends WidgetType {
+export class HeadingCopyLinkWidget extends WidgetType {
 	constructor(
 		private readonly headingText: string,
 		private readonly filePath: string,
+		private readonly wikiLink: string,
 	) {
 		super();
 	}
 	eq(other: HeadingCopyLinkWidget) {
-		return other.headingText === this.headingText && other.filePath === this.filePath;
+		return other.headingText === this.headingText && other.filePath === this.filePath && other.wikiLink === this.wikiLink;
 	}
 	toDOM() {
-		const root = appState.workspace?.root;
-		const all = docs();
-		const found = all.find((d) => d.exists && canonical(d.path) === canonical(this.filePath));
-		const docName =
-			(found ? nameFor(found, all, root) : null) ??
-			(this.filePath ? baseName(this.filePath).replace(/\.(md|markdown)$/i, "") : "");
-		const wikiLink = buildHeadingWikiLink(docName, this.headingText);
+		const wikiLink = this.wikiLink;
 
 		const btn = document.createElement("button");
 		btn.type = "button";
@@ -1115,6 +1110,9 @@ const DETAILS_OPEN_STATE_MAX = 200;
  */
 const DETAILS_AWAY_MAX = 64;
 const detailsOpenState = new Map<string, (FoldKept | undefined)[]>();
+onWorkspaceFullReset(() => {
+	detailsOpenState.clear();
+});
 const detailsOpenKey = (filePath: string, summaryMd: string) => `${filePath}\n${summaryMd}`;
 
 function setDetailsOpen(filePath: string, summaryMd: string, nth: number, body: string, open: boolean) {
@@ -2190,9 +2188,10 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 						}).range(line.from),
 					);
 					if (cleanHeading) {
+						const wikiLink = headingWikiLinkForDoc(filePath, cleanHeading, docs(), appState.workspace?.root, canonical);
 						decos.push(
 							Decoration.widget({
-								widget: new HeadingCopyLinkWidget(cleanHeading, filePath),
+								widget: new HeadingCopyLinkWidget(cleanHeading, filePath, wikiLink),
 								side: 1,
 							}).range(line.to),
 						);

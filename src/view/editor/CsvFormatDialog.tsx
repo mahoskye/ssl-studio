@@ -1,7 +1,7 @@
 // Configurable CSV column badge formatting modal: inspect, edit, disable,
 // or extend which CSV columns render values as colored badges and which
 // values map to which tones (with STARLIMS and registry presets).
-import { createMemo, createSignal, createUniqueId, For, onSettled, Show, untrack } from "solid-js";
+import { createMemo, createSignal, createUniqueId, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { Table } from "../../shared/csv";
 import {
 	BADGE_TONES,
@@ -20,7 +20,7 @@ import type { SettingsScope } from "../../shared/protocol";
 import { backend } from "../backend";
 import { Icon } from "../Icon";
 import { Modal } from "../modal";
-import { isWorkspaceSettingsReadOnly, notify, saveSetting, state } from "../state";
+import { isWorkspaceSettingsReadOnly, notify, saveSetting, state, workspaceKey } from "../state";
 
 export type DraftEntry = { id: number; value: string; tone: BadgeTone };
 export type DraftRule = {
@@ -93,13 +93,20 @@ export function CsvFormatDialog(props: {
 	const [scope, setScope] = createSignal<SettingsScope>("user");
 	let scopeTouched = false;
 	const [saving, setSaving] = createSignal(false);
+	let mounted = true;
+	onCleanup(() => {
+		mounted = false;
+	});
 
 	onSettled(() => {
 		if (!state.workspace || isWorkspaceSettingsReadOnly()) return;
+		const startWsKey = workspaceKey();
 		let alive = true;
 		void backend.settings().then(
 			(layers) => {
-				if (alive && !scopeTouched && !isWorkspaceSettingsReadOnly() && "csvTable" in layers.workspace) setScope("workspace");
+				if (alive && mounted && !scopeTouched && workspaceKey() === startWsKey && !isWorkspaceSettingsReadOnly() && "csvTable" in layers.workspace) {
+					setScope("workspace");
+				}
 			},
 			() => {},
 		);
@@ -195,7 +202,8 @@ export function CsvFormatDialog(props: {
 	};
 
 	const save = async () => {
-		if (saving()) return;
+		if (saving() || !mounted) return;
+		const startWsKey = workspaceKey();
 		const targetScope: SettingsScope = scope() === "workspace" && workspaceReadOnly() ? "user" : scope();
 		if (targetScope === "workspace" && isWorkspaceSettingsReadOnly()) {
 			notify("The Primary workspace folder is read-only. Unlock it or choose “Save for you” to save CSV formatting.", "error");
@@ -205,13 +213,16 @@ export function CsvFormatDialog(props: {
 		try {
 			const next = fromDraft(enabled(), rules());
 			const saved = await saveSetting({ csvTable: next }, targetScope);
-			if (!saved) return;
+			if (!mounted || !saved) return;
+			if (targetScope === "workspace" && workspaceKey() !== startWsKey) return;
 			notify(next.badgeFormatting ? `Saved CSV column formatting (${next.rules.length} ${next.rules.length === 1 ? "rule" : "rules"}).` : "Turned off CSV column badge formatting.");
 			props.onClose();
 		} catch (e: any) {
-			notify(`Could not save CSV column formatting: ${e?.message ?? e}`, "error");
+			if (mounted && (targetScope !== "workspace" || workspaceKey() === startWsKey)) {
+				notify(`Could not save CSV column formatting: ${e?.message ?? e}`, "error");
+			}
 		} finally {
-			setSaving(false);
+			if (mounted) setSaving(false);
 		}
 	};
 

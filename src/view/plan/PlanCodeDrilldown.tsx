@@ -428,7 +428,19 @@ export function PlanImplementation(props: {
 							readonly={Boolean(props.readOnly)}
 							disabled={Boolean(props.readOnly)}
 							placeholder="Sample/Release.ssl"
-							onKeyDown={(e) => props.onCommitOnEnter(e)}
+							onKeyDown={(e) => {
+								if (e.key === "Escape") {
+									e.preventDefault();
+									e.stopPropagation();
+									const el = e.currentTarget;
+									const val = scripts.revert();
+									el.value = val;
+									props.fitTextarea(el);
+									el.blur();
+									return;
+								}
+								props.onCommitOnEnter(e);
+							}}
 							onInput={(e) => {
 								scripts.type(e.currentTarget.value);
 								props.fitTextarea(e.currentTarget);

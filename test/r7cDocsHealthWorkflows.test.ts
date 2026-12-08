@@ -479,7 +479,7 @@ describe("Round 7B source invariants across Docs.tsx, Health.tsx, project.ts, do
 		const sqlFn = src.slice(sqlStart, sqlEnd);
 		expect(sqlFn).toContain("{ danger: OVERWRITE }");
 		expect(sqlFn).toContain("isInside(startRoot,");
-		expect(sqlFn).toContain('await backend.create(dest, "file")');
+		expect(sqlFn).toMatch(/await (?:createFileWithText\(dest,|backend\.create\(dest, "file"\))/);
 		expect(sqlFn.indexOf("await choose(")).toBeLessThan(sqlFn.indexOf("const freshMd = await current(mdPath)"));
 
 		// P1-14: syncImportedBuffer uses changingOnDisk + revert; saveExportFile computes payload before create and reverts open buffers

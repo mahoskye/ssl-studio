@@ -10,7 +10,7 @@ import { openReview, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { session } from "../lsp/session";
 import { describeElement } from "../panels/Reference";
-import { applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, keepTab, notify, readOnlyFolderForPath, save, setState, state } from "../state";
+import { applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, keepTab, notify, readOnlyFolderForPath, save, setState, state, workspaceKey } from "../state";
 import { workPrompt } from "../projectDocs";
 import { docs } from "../project";
 import { isInside, joinPath, relativeTo } from "../../shared/paths";
@@ -84,6 +84,8 @@ export async function planAgentHandoffOptions(
 	focusScripts?: readonly string[],
 ): Promise<{ cleanContext: true; ticket?: string; attachFiles: string[]; withGoverningDocs: boolean } | null> {
 	const root = snapshot(state).workspace?.root ?? "";
+	const startWs = workspaceKey();
+	const stillHere = () => (snapshot(state).workspace?.root ?? "") === root && workspaceKey() === startWs;
 	const attachFiles: string[] = [];
 	const seen = new Set<string>();
 	const addIfExists = async (candidate: string): Promise<boolean> => {
@@ -93,7 +95,7 @@ export async function planAgentHandoffOptions(
 		const key = canonical(candidate);
 		if (seen.has(key)) return false;
 		if (documents.get(key) || (await fileExists(candidate))) {
-			if ((snapshot(state).workspace?.root ?? "") !== root) return false;
+			if (!stillHere()) return false;
 			seen.add(key);
 			attachFiles.push(candidate);
 			return true;
@@ -113,11 +115,11 @@ export async function planAgentHandoffOptions(
 	const specFile = specPath(planPath);
 	if (!ticket || !includedPlanKeys.has(canonical(planPath))) {
 		await addIfExists(planPath);
-		if ((snapshot(state).workspace?.root ?? "") !== root) return null;
+		if (!stillHere()) return null;
 	}
 	if (!ticket || !includedPlanKeys.has(canonical(specFile))) {
 		await addIfExists(specFile);
-		if ((snapshot(state).workspace?.root ?? "") !== root) return null;
+		if (!stillHere()) return null;
 	}
 	const explicitFocus = (focusScripts ?? []).map((s) => s.trim()).filter(Boolean);
 	const fallbackScripts = [
@@ -133,7 +135,7 @@ export async function planAgentHandoffOptions(
 			if (attachedScripts >= scriptCap) break;
 			const full = root && isInside(root, script) ? script : root ? joinPath(root, script) : script;
 			if (await addIfExists(full)) attachedScripts++;
-			if ((snapshot(state).workspace?.root ?? "") !== root) return false;
+			if (!stillHere()) return false;
 		}
 		return true;
 	};
@@ -144,7 +146,7 @@ export async function planAgentHandoffOptions(
 	if (attachedScripts === 0) {
 		if (!(await attachCandidates(fallbackScripts))) return null;
 	}
-	if ((snapshot(state).workspace?.root ?? "") !== root) return null;
+	if (!stillHere()) return null;
 	return {
 		cleanContext: true,
 		...(ticket ? { ticket } : {}),
@@ -195,7 +197,7 @@ export async function confirmPaidAutomation(action: string, maxTurns: number, ac
 
 export const planOf = (path: string): Plan | undefined => {
 	const doc = documents.get(canonical(path)) ?? documents.get(path);
-	return doc ? parsePlan(doc.model.getValue()).plan : undefined;
+	return doc && !doc.binary && !doc.model.isDisposed() ? parsePlan(doc.model.getValue()).plan : undefined;
 };
 export const savePlan = (path: string, plan: Plan) => applyText(path, printPlan(plan));
 const rel = (path: string, root = snapshot(state).workspace?.root) => relativeTo(root, path);
@@ -227,14 +229,16 @@ export function surveySaid(text: string, nothing: boolean, unsearched: readonly 
 /** Survey before you build: the agent cannot look, so SSL Studio does. */
 export async function survey(plan: Plan): Promise<string> {
 	const root = snapshot(state).workspace?.root;
+	const startWs = workspaceKey();
+	const stillHere = () => snapshot(state).workspace?.root === root && workspaceKey() === startWs;
 	if (!root) return "Nothing in the workspace matched.";
 	const found: Survey = { calls: [], targets: [], symbols: [], hits: [], callGraph: [] };
 	/** The words whose text search was cut short with nothing found (`surveySaid`). */
 	const unsearched: string[] = [];
 	for (const word of nounsOf(plan)) {
-		if (snapshot(state).workspace?.root !== root) return "";
+		if (!stillHere()) return "";
 		const symbols = await session.workspaceSymbols(word).catch(() => []);
-		if (snapshot(state).workspace?.root !== root) return "";
+		if (!stillHere()) return "";
 		for (const s of symbols) {
 			const fRel = rel(fileOf(s.location.uri), root);
 			if (!isAllowedContextPath(fRel)) continue;
@@ -243,7 +247,7 @@ export async function survey(plan: Plan): Promise<string> {
 		// Asked for with whether the scan read every file. One word at a time, as before: the backend is one thread.
 		// A search that fails or gives no answer is, as before, one that found nothing.
 		const scan = await backend.searchScan(word, { caseSensitive: false }).catch(() => null);
-		if (snapshot(state).workspace?.root !== root) return "";
+		if (!stillHere()) return "";
 		const shown = (scan?.hits ?? []).filter((x) => !/\.(plan\.json|plan\.md|tidy\.md)$/i.test(x.path) && isAllowedContextPath(rel(x.path, root))).slice(0, 3);
 		for (const h of shown) {
 			found.hits.push({ word, file: rel(h.path, root), line: h.line, text: h.text.trim().slice(0, 120) });
@@ -253,19 +257,19 @@ export async function survey(plan: Plan): Promise<string> {
 	found.symbols = found.symbols.slice(0, 30);
 	found.hits = found.hits.slice(0, 20);
 	for (const node of plan.nodes.filter((n) => n.kind === "call" && typeof n.ref === "string" && n.ref.trim())) {
-		if (snapshot(state).workspace?.root !== root) return "";
+		if (!stillHere()) return "";
 		const name = node.ref!.trim().split(".").filter(Boolean).at(-1);
 		if (!name) continue;
 		const symbol = (await session.workspaceSymbols(name).catch(() => [])).find((s) => s.name.toLowerCase() === name.toLowerCase());
-		if (snapshot(state).workspace?.root !== root) return "";
+		if (!stillHere()) return "";
 		if (!symbol || !isAllowedContextPath(rel(fileOf(symbol.location.uri), root))) continue;
 		const start = symbol.location.range.start.line;
 		const code = await readLines(symbol.location.uri, start, start + 12);
-		if (snapshot(state).workspace?.root !== root) return "";
+		if (!stillHere()) return "";
 		if (code !== null) found.calls.push({ ref: node.ref!, code: code.trim() });
 		if (session.supports("ssl/callGraph")) {
 			const graph: any = await session.request("ssl/callGraph", { textDocument: { uri: symbol.location.uri }, procedure: name, depth: 1 }).catch(() => null);
-			if (snapshot(state).workspace?.root !== root) return "";
+			if (!stillHere()) return "";
 			const names = new Map<string, string>((graph?.nodes ?? []).map((n: any) => [n.id, n.name]));
 			for (const e of graph?.edges ?? []) found.callGraph.push(`${names.get(e.from) ?? e.from} calls ${e.target}${e.resolved ? "" : " (unresolved)"}`);
 		}
@@ -274,11 +278,12 @@ export async function survey(plan: Plan): Promise<string> {
 	for (const target of planTargetsOf(plan)) {
 		if (snapshot(state).workspace?.root !== root) return "";
 		if (!isAllowedContextPath(target)) continue;
+		if (!stillHere()) return "";
 		const text = await backend.read(joinPath(root, target)).then(
 			(f) => f.text,
 			() => null,
 		);
-		if (snapshot(state).workspace?.root !== root) return "";
+		if (!stillHere()) return "";
 		if (text === null) {
 			found.targets.push({ path: target, outline: null });
 			continue;
@@ -287,7 +292,7 @@ export async function survey(plan: Plan): Promise<string> {
 		const lines: string[] = [];
 		const walk = (list: monaco.languages.DocumentSymbol[], depth: number) => list.forEach((s) => (lines.push(`${"  ".repeat(depth)}${s.name}`), walk(s.children ?? [], depth + 1)));
 		walk((await session.analyze(text).catch(() => ({ symbols: [] }))).symbols, 1);
-		if (snapshot(state).workspace?.root !== root) return "";
+		if (!stillHere()) return "";
 		found.targets.push({ path: target, outline: lines.join("\n") });
 	}
 	const nothing = !found.calls.length && !found.targets.length && !found.symbols.length && !found.hits.length && !found.callGraph.length;
@@ -299,10 +304,12 @@ const MAX_CONTEXT_CHARS = 8000;
 /** Answers an agent's `CONTEXT` block from the workspace and the server. */
 async function readContext(requests: ContextRequest[]): Promise<string> {
 	const root = snapshot(state).workspace?.root;
+	const startWs = workspaceKey();
+	const stillHere = () => snapshot(state).workspace?.root === root && workspaceKey() === startWs;
 	if (!root) return "";
 	const parts = ["CONTEXT YOU ASKED FOR:"];
 	for (const r of requests) {
-		if (snapshot(state).workspace?.root !== root) return "";
+		if (!stillHere()) return "";
 		if (r.file) {
 			if (!isAllowedContextPath(r.file)) {
 				parts.push(`FILE ${r.file}:`, "(blocked: hidden or outside-workspace paths cannot be read automatically)");
@@ -311,23 +318,23 @@ async function readContext(requests: ContextRequest[]): Promise<string> {
 					(f) => f.text,
 					() => null,
 				);
-				if (snapshot(state).workspace?.root !== root) return "";
+				if (!stillHere()) return "";
 				parts.push(`FILE ${r.file}:`, text === null ? "(no such file in the workspace)" : text.slice(0, MAX_CONTEXT_CHARS));
 			}
 		}
 		if (r.procedure) {
 			const symbols = await session.workspaceSymbols(r.procedure).catch(() => []);
-			if (snapshot(state).workspace?.root !== root) return "";
+			if (!stillHere()) return "";
 			const symbol = symbols.find(
 				(s) => s.name.toLowerCase() === r.procedure!.toLowerCase() && isAllowedContextPath(rel(fileOf(s.location.uri), root)),
 			);
 			const code = symbol && (await readLines(symbol.location.uri, symbol.location.range.start.line, symbol.location.range.end.line));
-			if (snapshot(state).workspace?.root !== root) return "";
+			if (!stillHere()) return "";
 			parts.push(`PROCEDURE ${r.procedure}:`, code ? code.slice(0, MAX_CONTEXT_CHARS) : "(no such procedure in the workspace)");
 		}
 		if (r.element) {
 			const text = await describeElement(r.element, root).catch(() => "");
-			if (snapshot(state).workspace?.root !== root) return "";
+			if (!stillHere()) return "";
 			parts.push(`ELEMENT ${r.element}:`, text || "(the language server does not know it)");
 		}
 	}
@@ -403,6 +410,7 @@ export async function askAgent(path: string, stage: string, text: string, skills
 export const begin = (path: string, running: AssistState["running"], work: () => Promise<void>) => {
 	if (inFlight.has(path) || latestAssistOf(path).running) return Promise.resolve();
 	const root = snapshot(state).workspace?.root;
+	const startWs = workspaceKey();
 	if (!root) return Promise.resolve(notify("Open a folder first."));
 	const epoch = assistEpoch;
 	inFlight.add(path);
@@ -418,7 +426,7 @@ export const begin = (path: string, running: AssistState["running"], work: () =>
 	}
 	return task
 		.catch((e: any) => {
-			if (epoch !== assistEpoch || snapshot(state).workspace?.root !== root) return;
+			if (epoch !== assistEpoch || snapshot(state).workspace?.root !== root || workspaceKey() !== startWs) return;
 			if (e instanceof Stopped) notify("Stopped. Nothing was changed.");
 			else notify(`${e?.message ?? e}`, "error");
 		})
@@ -448,8 +456,9 @@ export function refine(path: string) {
 	return begin(path, "refine", async () => {
 		const epoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
+		const startWs = workspaceKey();
 		if (!root) return;
-		const active = () => epoch === currentAssistEpoch() && snapshot(state).workspace?.root === root;
+		const active = () => epoch === currentAssistEpoch() && snapshot(state).workspace?.root === root && workspaceKey() === startWs;
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
 		if (!(await confirmPaidAutomation("Refine", 4, active))) return;
@@ -482,11 +491,15 @@ export function refine(path: string) {
 		// The plan as it is now: you may have kept working while the agent thought.
 		const current = planOf(path) ?? plan;
 		const suggestions = parseSuggestions(blocks.CHART, current);
-		if (questions.length) savePlan(path, addQuestions(current, questions));
+		let questionsSaved = true;
+		if (questions.length) {
+			questionsSaved = savePlan(path, addQuestions(current, questions));
+			if (!questionsSaved) notify("Could not save the agent's questions to the plan.", "error");
+		}
 		newIds.set(path, new Map());
 		update(path, { suggestions });
 		if (!Object.keys(blocks).length) warn(path, "The agent's reply could not be read, so there is nothing to show. Try again, or choose another model.");
-		else if (!questions.length && !suggestions.length) notify("The agent has no questions and no suggestions.");
+		else if (!questions.length && !suggestions.length && questionsSaved) notify("The agent has no questions and no suggestions.");
 	});
 }
 
@@ -497,8 +510,9 @@ export function writeSpec(path: string) {
 	return begin(path, "spec", async () => {
 		const epoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
+		const startWs = workspaceKey();
 		if (!root) return;
-		const active = () => epoch === currentAssistEpoch() && snapshot(state).workspace?.root === root;
+		const active = () => epoch === currentAssistEpoch() && snapshot(state).workspace?.root === root && workspaceKey() === startWs;
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
 		const open = openQuestions(plan);
@@ -538,7 +552,7 @@ export function writeSpec(path: string) {
 		const latest = planOf(path) ?? plan;
 		const asked = addQuestions(latest, parsed.questions);
 		if (openQuestions(asked).length) {
-			savePlan(path, asked);
+			if (!savePlan(path, asked)) return notify("Could not save the agent's questions to the plan.", "error");
 			return notify("The agent has questions before it can finish the plan doc.");
 		}
 		const missing = unaccounted(plan, parsed.units, parsed.map, settledNodes(plan));
@@ -595,6 +609,7 @@ export function writeSpec(path: string) {
 				} else {
 					await backend.historyKeep(file).catch(() => {});
 					if (!active()) return;
+					const roAfterKeep = readOnlyPlanMessage(path, "approve the plan doc", file); if (roAfterKeep) throw new Error(roAfterKeep);
 					try {
 						await backend.write(file, final);
 					} catch (err) {

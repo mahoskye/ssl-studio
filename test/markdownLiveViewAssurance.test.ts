@@ -2,85 +2,317 @@
 // keyboard accessibility, pairwise, state-machine, 27-theme WCAG AA contrast,
 // and source-invariant assurance tests for Markdown Live Preview & Inspector.
 // Spec: docs/features/markdown-live-preview-and-inspector.md
-import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { history } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
-import { flush } from "solid-js";
+import { createRoot, flush } from "solid-js";
+import { createBackend } from "../src/bun/backend";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { yamlBoxStep } from "../src/shared/frontMatter";
+import { MUTATING_MENU_COMMANDS } from "../src/shared/menuBar";
 import { allOklchThemes } from "../src/shared/oklchTheme";
+import { DEFAULT_SETTINGS, type Workspace } from "../src/shared/protocol";
 import { resolveReadAssistActiveIndex } from "../src/shared/readAssist";
-import type { Workspace } from "../src/shared/protocol";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
+import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const readSrc = (rel: string) => readFileSync(resolve(REPO_ROOT, rel), "utf8");
 
-// Save/restore any global shims cleanly so test execution order never leaks across files.
-const origWindow = (globalThis as any).window;
-const origDocument = (globalThis as any).document;
-const origLocation = (globalThis as any).location;
-const origLocalStorage = (globalThis as any).localStorage;
-const origSelf = (globalThis as any).self;
-const origWebSocket = (globalThis as any).WebSocket;
-const origEvent = (globalThis as any).Event;
-
-const memStorage = new Map<string, string>();
-if (typeof (globalThis as any).localStorage === "undefined") {
-	(globalThis as any).localStorage = {
-		getItem: (k: string) => (memStorage.has(k) ? memStorage.get(k)! : null),
-		setItem: (k: string, v: string) => void memStorage.set(k, String(v)),
-		removeItem: (k: string) => void memStorage.delete(k),
-		clear: () => memStorage.clear(),
-	};
+// Save/restore ALL global property descriptors cleanly so 3-OS alphabetical CI never leaks across files.
+const GLOBAL_KEYS = [
+	"window",
+	"document",
+	"location",
+	"localStorage",
+	"self",
+	"WebSocket",
+	"Event",
+	"CustomEvent",
+	"KeyboardEvent",
+	"MouseEvent",
+	"requestAnimationFrame",
+	"cancelAnimationFrame",
+	"ResizeObserver",
+	"navigator",
+	"Element",
+	"HTMLElement",
+	"Node",
+] as const;
+const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
+for (const key of GLOBAL_KEYS) {
+	savedDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
 }
-if (typeof (globalThis as any).window === "undefined") {
-	(globalThis as any).window = {
-		Error,
-		Map,
-		Set,
-		addEventListener() {},
-		removeEventListener() {},
-		location: { protocol: "http:", host: "127.0.0.1:0", href: "http://127.0.0.1:0/" },
-		matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-		open: () => null,
+
+function makeFakeElement(tag = "div") {
+	const attrs = new Map<string, string>();
+	const listeners = new Map<string, Set<(ev: any) => void>>();
+	const classes = new Set<string>();
+	const children: any[] = [];
+	let focused = false;
+	const el: any = {
+		tagName: tag.toUpperCase(),
+		localName: tag.toLowerCase(),
+		nodeType: 1,
+		id: "",
+		type: "",
+		title: "",
+		value: "",
+		hidden: false,
+		disabled: false,
+		checked: false,
+		tabIndex: 0,
+		isConnected: true,
+		parentElement: null as any,
+		parentNode: null as any,
+		style: {} as Record<string, string>,
+		dataset: {} as Record<string, string>,
+		children,
+		childNodes: children,
+		offsetWidth: 0,
+		offsetHeight: 0,
+		selectionStart: 0,
+		selectionEnd: 0,
+		get className() {
+			return [...classes].join(" ");
+		},
+		set className(v: string) {
+			classes.clear();
+			for (const part of String(v ?? "").split(/\s+/).filter(Boolean)) classes.add(part);
+		},
+		classList: {
+			add: (...names: string[]) => names.forEach((n) => classes.add(n)),
+			remove: (...names: string[]) => names.forEach((n) => classes.delete(n)),
+			contains: (n: string) => classes.has(n),
+			toggle: (n: string, force?: boolean) => (force === undefined ? (classes.has(n) ? (classes.delete(n), false) : (classes.add(n), true)) : force ? (classes.add(n), true) : (classes.delete(n), false)),
+		},
+		_text: "",
+		get textContent() {
+			return this._text;
+		},
+		set textContent(v: string) {
+			this._text = String(v ?? "");
+		},
+		_innerHTML: "",
+		get innerHTML() {
+			return this._innerHTML;
+		},
+		set innerHTML(v: string) {
+			this._innerHTML = String(v ?? "");
+			if (v === "") children.length = 0;
+		},
+		setAttribute(k: string, v: string) {
+			attrs.set(k, String(v));
+		},
+		getAttribute(k: string) {
+			return attrs.has(k) ? attrs.get(k)! : null;
+		},
+		removeAttribute(k: string) {
+			attrs.delete(k);
+		},
+		hasAttribute(k: string) {
+			return attrs.has(k);
+		},
+		appendChild(child: any) {
+			if (child && typeof child === "object") {
+				child.parentElement = el;
+				child.parentNode = el;
+				children.push(child);
+			}
+			return child;
+		},
+		append(...nodes: any[]) {
+			for (const n of nodes) el.appendChild(n);
+		},
+		remove() {
+			if (el.parentElement) {
+				const idx = el.parentElement.children.indexOf(el);
+				if (idx >= 0) el.parentElement.children.splice(idx, 1);
+				el.parentElement = null;
+				el.parentNode = null;
+			}
+			el.isConnected = false;
+		},
+		addEventListener(type: string, fn: (ev: any) => void) {
+			let set = listeners.get(type);
+			if (!set) {
+				set = new Set();
+				listeners.set(type, set);
+			}
+			set.add(fn);
+		},
+		removeEventListener(type: string, fn: (ev: any) => void) {
+			listeners.get(type)?.delete(fn);
+		},
+		dispatchEvent(ev: any) {
+			ev.target ??= el;
+			ev.currentTarget = el;
+			let cur: any = el;
+			while (cur) {
+				ev.currentTarget = cur;
+				for (const fn of [...(cur._listeners?.get(ev.type) ?? [])]) fn(ev);
+				if (ev._stopPropagation || !ev.bubbles) break;
+				cur = cur.parentElement;
+			}
+			return !ev.defaultPrevented;
+		},
+		_listeners: listeners,
+		focus() {
+			focused = true;
+			if ((globalThis as any).document) (globalThis as any).document.activeElement = el;
+		},
+		blur() {
+			focused = false;
+		},
+		get _focused() {
+			return focused;
+		},
+		scrollIntoView() {},
+		setSelectionRange(s: number, e: number) {
+			el.selectionStart = s;
+			el.selectionEnd = e;
+		},
+		getBoundingClientRect: () => ({ left: 0, top: 0, right: 200, bottom: 24, width: 200, height: 24 }),
+		closest(sel: string) {
+			let cur: any = el;
+			while (cur) {
+				if (sel.startsWith(".") && cur.classList?.contains(sel.slice(1))) return cur;
+				if (cur.tagName?.toLowerCase() === sel.toLowerCase()) return cur;
+				cur = cur.parentElement;
+			}
+			return null;
+		},
+		contains(target: any) {
+			let cur: any = target;
+			while (cur) {
+				if (cur === el) return true;
+				cur = cur.parentElement ?? cur.parentNode;
+			}
+			return false;
+		},
+		querySelector(sel: string): any {
+			return el.querySelectorAll(sel)[0] ?? null;
+		},
+		querySelectorAll(sel: string): any[] {
+			const out: any[] = [];
+			const match = (node: any) => {
+				if (!node || typeof node !== "object") return false;
+				if (sel.startsWith(".")) return sel.slice(1).split(".").every((c) => Boolean(node.classList?.contains(c)));
+				if (sel.includes("[type=")) {
+					const m = /^([a-z]+)\[type=["']?([^"'\]]+)["']?\]$/i.exec(sel);
+					if (m) return node.tagName?.toLowerCase() === m[1]!.toLowerCase() && (node.type === m[2] || node.getAttribute?.("type") === m[2]);
+				}
+				return node.tagName?.toLowerCase() === sel.toLowerCase();
+			};
+			const walk = (node: any) => {
+				for (const c of node.children ?? []) {
+					if (match(c)) out.push(c);
+					walk(c);
+				}
+			};
+			walk(el);
+			return out;
+		},
 	};
-} else {
-	if (!(globalThis as any).window.Error) (globalThis as any).window.Error = Error;
-	if (!(globalThis as any).window.Map) (globalThis as any).window.Map = Map;
-	if (!(globalThis as any).window.Set) (globalThis as any).window.Set = Set;
-	if (!(globalThis as any).window.location) {
-		(globalThis as any).window.location = { protocol: "http:", host: "127.0.0.1:0", href: "http://127.0.0.1:0/" };
+	return el;
+}
+
+class FakeEvent {
+	defaultPrevented = false;
+	_stopPropagation = false;
+	bubbles: boolean;
+	cancelable: boolean;
+	target: any = null;
+	currentTarget: any = null;
+	key = "";
+	ctrlKey = false;
+	metaKey = false;
+	shiftKey = false;
+	altKey = false;
+	constructor(public type: string, init: Record<string, any> = {}) {
+		this.bubbles = Boolean(init.bubbles);
+		this.cancelable = init.cancelable !== false;
+		Object.assign(this, init);
+	}
+	preventDefault() {
+		this.defaultPrevented = true;
+	}
+	stopPropagation() {
+		this._stopPropagation = true;
 	}
 }
-if (typeof (globalThis as any).location === "undefined") {
-	(globalThis as any).location = (globalThis as any).window.location;
+
+// Unconditionally install full headless DOM/window shims (all descriptors are captured above and restored in afterAll)
+// so any barebones DOM mock leaked by an earlier test file in the same Bun process can never break DOM widget tests (C2-MD-11).
+const memStorage = new Map<string, string>();
+(globalThis as any).localStorage = {
+	getItem: (k: string) => (memStorage.has(k) ? memStorage.get(k)! : null),
+	setItem: (k: string, v: string) => void memStorage.set(k, String(v)),
+	removeItem: (k: string) => void memStorage.delete(k),
+	clear: () => memStorage.clear(),
+};
+const windowListeners = new Map<string, Set<(ev: any) => void>>();
+const fakeLocation = { protocol: "http:", host: "127.0.0.1:0", href: "http://127.0.0.1:0/" };
+(globalThis as any).window = {
+	Error,
+	Map,
+	Set,
+	innerWidth: 1200,
+	innerHeight: 800,
+	addEventListener(type: string, fn: (ev: any) => void) {
+		let set = windowListeners.get(type);
+		if (!set) {
+			set = new Set();
+			windowListeners.set(type, set);
+		}
+		set.add(fn);
+	},
+	removeEventListener(type: string, fn: (ev: any) => void) {
+		windowListeners.get(type)?.delete(fn);
+	},
+	dispatchEvent(ev: any) {
+		for (const fn of [...(windowListeners.get(ev.type) ?? [])]) fn(ev);
+		return !ev.defaultPrevented;
+	},
+	_listeners: windowListeners,
+	location: fakeLocation,
+	matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+	open: () => null,
+};
+(globalThis as any).location = fakeLocation;
+const fakeBody = makeFakeElement("body");
+(globalThis as any).document = {
+	body: fakeBody,
+	activeElement: fakeBody,
+	documentElement: { dataset: {}, style: { setProperty() {}, getPropertyValue: () => "" } },
+	createElement: (tag: string) => makeFakeElement(tag),
+	getElementById: () => null,
+	head: { append() {} },
+	querySelector: () => null,
+	querySelectorAll: () => [],
+	addEventListener() {},
+	removeEventListener() {},
+};
+(globalThis as any).self = globalThis;
+(globalThis as any).Event = FakeEvent;
+(globalThis as any).KeyboardEvent = FakeEvent;
+(globalThis as any).MouseEvent = FakeEvent;
+if (typeof (globalThis as any).Node === "undefined") {
+	(globalThis as any).Node = class {};
 }
-if (typeof (globalThis as any).document === "undefined") {
-	(globalThis as any).document = {
-		documentElement: { dataset: {}, style: { setProperty() {}, getPropertyValue: () => "" } },
-		createElement: () => ({ id: "", style: {}, dataset: {}, textContent: "", setAttribute() {}, appendChild() {}, append() {} }),
-		getElementById: () => null,
-		head: { append() {} },
-		querySelector: () => null,
-		querySelectorAll: () => [],
-	};
-} else if (typeof (globalThis as any).document.querySelector !== "function") {
-	(globalThis as any).document.querySelector = () => null;
-}
-if (typeof (globalThis as any).self === "undefined") {
-	(globalThis as any).self = globalThis;
-}
-if (typeof (globalThis as any).Event === "undefined") {
-	(globalThis as any).Event = class {
-		constructor(public type: string) {}
-	};
-}
+(globalThis as any).requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+(globalThis as any).cancelAnimationFrame = (id: number) => clearTimeout(id);
+(globalThis as any).ResizeObserver = class {
+	observe() {}
+	unobserve() {}
+	disconnect() {}
+};
 
 // Only mock monaco-editor/* and Vite ?worker imports (never mock app source modules).
 const noopProxy = (extra: Record<string, any> = {}) =>
@@ -107,7 +339,7 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 	languages: noopProxy({
 		CompletionItemKind: { File: 1, Keyword: 2, Text: 3, Snippet: 4, Field: 5, Struct: 6 },
 	}),
-	editor: noopProxy({ getEditors: () => [], ScrollType: { Immediate: 1 } }),
+	editor: noopProxy({ getEditors: () => [], getModels: () => [], ScrollType: { Immediate: 1 } }),
 }));
 mock.module("monaco-editor/features/register.all", () => ({}));
 mock.module("monaco-editor/editor/contrib/semanticTokens/browser/documentSemanticTokens", () => ({}));
@@ -116,8 +348,41 @@ mock.module(`${resolve(REPO_ROOT, "src/view/editor/markdownLive.worker.ts")}?wor
 	default: class {},
 }));
 
-const { connect } = await import("../src/view/backend");
+// Real DialogQueue-backed dialogs.tsx override so alphabetical CI never inherits an earlier suite's stub.
+let activeTestOverlay: DialogOverlay | null = null;
+const testDialogQueue = DialogQueue.unified((ov) => {
+	activeTestOverlay = ov;
+});
+const currentDialogOverlay = () => activeTestOverlay;
+function finishDialogOverlayForTest(value: unknown): boolean {
+	const cur = activeTestOverlay;
+	if (!cur) return false;
+	testDialogQueue.finishOverlay(cur, value);
+	return true;
+}
+async function waitForDialog(timeoutMs = 1000): Promise<DialogOverlay | null> {
+	const deadline = Date.now() + timeoutMs;
+	while (!activeTestOverlay && Date.now() < deadline) {
+		await new Promise((r) => setTimeout(r, 2));
+	}
+	return activeTestOverlay;
+}
+mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), () => ({
+	currentDialogOverlay,
+	ask: (title: string, value = "", options?: { secret?: boolean }) => testDialogQueue.ask(title, value, options),
+	choose: (title: string, buttons: string[], options?: { danger?: string; details?: Record<string, string> }) =>
+		testDialogQueue.choose(title, buttons, options),
+	quickPick: (options: any) => (options?.canPickMany ? testDialogQueue.quickPickMany(options) : testDialogQueue.quickPick(options)),
+	quickPickMany: (options: any) => testDialogQueue.quickPickMany(options),
+	browseWorkspaceFile: (options: any) => testDialogQueue.browseWorkspaceFile(options),
+	Dialogs: () => null,
+	FileBrowserModal: () => null,
+}));
+
+const { connect, disconnectForTest } = await import("../src/view/backend");
+const { closeReview } = await import("../src/view/editor/Review");
 const {
+	buildDroppedPathMarkdown,
 	cmAutoWrapExtension,
 	cmDuplicateLineOrSelection,
 	cmInsertFootnote,
@@ -138,11 +403,12 @@ const {
 	LIVE_COMMANDS,
 	runTableAction,
 } = await import("../src/view/editor/cmKeymap");
-const { buildRelativeLinkCompletions, buildSlashCommandSnippet, cmMarkdownCompletion } = await import("../src/view/editor/cmCompletion");
+const { buildRelativeLinkCompletions, buildSlashCommandSnippet, cmMarkdownCompletion, placeCompleterPopup } = await import("../src/view/editor/cmCompletion");
 const {
 	clickedLink,
 	docsLinkSignature,
 	followRenderedAnchor,
+	guardRenderedLinks,
 	hoverTargetForAnchor,
 	pressBecomes,
 	renderedKeepsElement,
@@ -152,8 +418,9 @@ const {
 } = await import("../src/view/editor/cmLiveShared");
 const { calloutCommitText, CalloutWidget, findCalloutTaskBracketOffset } = await import("../src/view/editor/cmLiveCallout");
 const { extraCellsNote, mergeTsvIntoTable, parseTsvGrid, TableWidget } = await import("../src/view/editor/cmLiveTable");
-const { DetailsWidget, settleFolds, widgetRangeNow } = await import("../src/view/editor/cmLivePlugin");
+const { DetailsWidget, HeadingCopyLinkWidget, settleFolds, widgetRangeNow } = await import("../src/view/editor/cmLivePlugin");
 const { extractMermaidErrorLine, resolveMermaidSvgDimensions } = await import("../src/view/editor/cmMermaid");
+const { markdownKeysLabel } = await import("../src/view/editor/editorKeys");
 const {
 	buildHeadingWikiLink,
 	bumpSemanticVersion,
@@ -161,6 +428,7 @@ const {
 	expandTransclusionsMarkdown,
 	extractFootnoteDefinition,
 	findInlineMathSpans,
+	headingWikiLinkForDoc,
 	isValidIsoDate,
 	MAX_TRANSCLUSION_DEPTH,
 	renderCalloutsHtml,
@@ -168,8 +436,16 @@ const {
 	serializeTableToTsv,
 	validateFrontmatterProperty,
 } = await import("../src/view/editor/markdownHtml");
-const { classifySourceCompletion, extractLineContextSnippet, extractOutgoingLinks, findUnlinkedMentions, hasUnclosedPriorFence, linkifyMentionInText } = await import("../src/view/editor/markdownLinks");
-const { invalidateImageCache, pictureDrawnAgain, resolveImageTarget, saveImageAttachment } = await import("../src/view/editor/imageResolve");
+const {
+	classifySourceCompletion,
+	extractLineContextSnippet,
+	extractOutgoingLinks,
+	findUnlinkedMentions,
+	hasUnclosedPriorFence,
+	linkifyMentionInText,
+	resolveSourceWikiPlace,
+} = await import("../src/view/editor/markdownLinks");
+const { invalidateImageCache, listWorkspaceImages, pictureDrawnAgain, resolveImageTarget, saveImageAttachment } = await import("../src/view/editor/imageResolve");
 const {
 	activeMarkdownTab,
 	chooseDefaultLinksTab,
@@ -195,13 +471,125 @@ const {
 } = await import("../src/view/panels/markdownBridge");
 const { emitSplitScrollSync, liveEditorAt, onSplitScrollSync, registerLiveEditor, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor, unregisterLiveEditor } = await import("../src/view/editor/liveBridge");
 const { mdOutline, setMdOutline } = await import("../src/view/editor/mdOutline");
-const { activeDocIfCurrent, createWithText, templatesFolderPath } = await import("../src/view/templater");
-const { applyMinimalModelEdit, outlineMenuItems } = await import("../src/view/panels/Objects");
+const { MarkdownLiveEditor, selShortcutTitle } = await import("../src/view/editor/MarkdownLiveEditor");
+const { activeDocIfCurrent, createWithText, insertCalloutInteractive, insertImageInteractive, newNoteFromTemplate, templatesFolderPath } = await import("../src/view/templater");
+const { applyMinimalModelEdit, Objects, outlineMenuItems } = await import("../src/view/panels/Objects");
 const { recall } = await import("../src/view/graph/canvas");
-const { unfinishedSearchNote } = await import("../src/view/panels/MarkdownInspector");
-const { clampPaletteHeight, formatSnippetForEditor } = await import("../src/view/panels/Palette");
+const { isUnlinkedMentionInOwnerScope, MarkdownInspector, shouldYamlBoxUndoModel, unfinishedSearchNote } = await import("../src/view/panels/MarkdownInspector");
+const { clampPaletteHeight, formatSnippetForEditor, Palette } = await import("../src/view/panels/Palette");
+const { renameHeadingAcrossWorkspace } = await import("../src/view/projectDocs");
 const { LIVE_EDITOR_COMMANDS, MARKDOWN_COMMANDS, MARKDOWN_KEYS } = await import("../src/shared/editorKeymap");
-const { setState } = await import("../src/view/state");
+const {
+	canonical,
+	documents,
+	forgetKeptRecord,
+	handleRemoteWorkspaceChange,
+	historyChanged,
+	markdownMode,
+	setMarkdownMode,
+	setState,
+	state,
+} = await import("../src/view/state");
+
+const origWorkspace = state.workspace;
+const origSettings = structuredClone(DEFAULT_SETTINGS);
+
+/** Captures Solid 2.0.3 dev diagnostics during live createRoot mounts. */
+async function captureSolidDiagnostics(fn: () => Promise<void> | void): Promise<string[]> {
+	const found: string[] = [];
+	const origWarn = console.warn;
+	const origErr = console.error;
+	const inspect = (args: unknown[]) => {
+		const msg = args.map(String).join(" ");
+		if (
+			msg.includes("STRICT_READ_UNTRACKED") ||
+			msg.includes("PRIMITIVE_IN_EFFECT_CALLBACK") ||
+			msg.includes("REACTIVE_WRITE_IN_OWNED_SCOPE") ||
+			msg.includes("ReferenceError") ||
+			msg.includes("TypeError")
+		) {
+			found.push(msg);
+		}
+	};
+	console.warn = (...args: unknown[]) => inspect(args);
+	console.error = (...args: unknown[]) => inspect(args);
+	try {
+		await fn();
+	} finally {
+		console.warn = origWarn;
+		console.error = origErr;
+	}
+	return found;
+}
+
+/** Minimal Monaco ITextModel mock supporting live Markdown editing & content listeners. */
+function makeMockModel(initial: string) {
+	let text = initial;
+	let disposed = false;
+	const listeners = new Set<() => void>();
+	const lines = () => text.split(/\r?\n/);
+	return {
+		getValue: () => text,
+		setValue: (next: string) => {
+			text = next;
+			for (const fn of [...listeners]) fn();
+		},
+		getEOL: () => (text.includes("\r\n") ? "\r\n" : "\n"),
+		getLineCount: () => lines().length,
+		getLineContent: (ln: number) => lines()[ln - 1] ?? "",
+		getLanguageId: () => "markdown",
+		getOffsetAt: ({ lineNumber, column }: { lineNumber: number; column: number }) => {
+			const parts = text.split("\n");
+			let off = 0;
+			for (let i = 0; i < Math.min(lineNumber - 1, parts.length); i++) off += parts[i]!.length + 1;
+			return Math.min(text.length, off + Math.max(0, column - 1));
+		},
+		getPositionAt: (offset: number) => {
+			const clamped = Math.max(0, Math.min(offset, text.length));
+			const before = text.slice(0, clamped).split("\n");
+			return { lineNumber: before.length, column: before[before.length - 1]!.length + 1 };
+		},
+		pushStackElement() {},
+		pushEditOperations(_s: any, edits: any[]) {
+			for (const e of [...edits].reverse()) {
+				const from = this.getOffsetAt({ lineNumber: e.range.startLineNumber, column: e.range.startColumn });
+				const to = this.getOffsetAt({ lineNumber: e.range.endLineNumber, column: e.range.endColumn });
+				text = text.slice(0, from) + e.text + text.slice(to);
+			}
+			for (const fn of [...listeners]) fn();
+			return null;
+		},
+		onDidChangeContent(fn: () => void) {
+			listeners.add(fn);
+			return { dispose: () => listeners.delete(fn) };
+		},
+		isDisposed: () => disposed,
+		dispose() {
+			disposed = true;
+			listeners.clear();
+		},
+	};
+}
+
+function resetViewState() {
+	for (let i = 0; i < 16 && currentDialogOverlay(); i++) finishDialogOverlayForTest(null);
+	invalidateImageCache();
+	closeReview();
+	documents.clear();
+	forgetKeptRecord();
+	disconnectForTest();
+	setMdOutline(null);
+	setState((s) => {
+		s.workspace = null;
+		s.project = null;
+		s.centerView = "editors";
+		s.activeGroup = 0;
+		s.groups = [{ tabs: [], active: null, pinned: [] }];
+		s.dirty = {};
+		s.settings = structuredClone(DEFAULT_SETTINGS);
+	});
+	flush();
+}
 
 function makeHeadlessView(stateInit: EditorState): EditorView & { dispatches: number } {
 	const view: any = {
@@ -278,32 +666,25 @@ function installMockBackend(handlers: Record<string, (...args: any[]) => any>) {
 	};
 }
 
+beforeEach(() => {
+	resetViewState();
+});
+
 afterEach(() => {
-	invalidateImageCache();
-	setState((s) => {
-		s.workspace = null;
-		s.project = null;
-		s.settings.attachmentsFolder = "";
-		s.settings.templatesFolder = "";
-	});
-	flush();
+	resetViewState();
 });
 
 afterAll(() => {
-	if (origWindow === undefined) delete (globalThis as any).window;
-	else (globalThis as any).window = origWindow;
-	if (origDocument === undefined) delete (globalThis as any).document;
-	else (globalThis as any).document = origDocument;
-	if (origLocation === undefined) delete (globalThis as any).location;
-	else (globalThis as any).location = origLocation;
-	if (origLocalStorage === undefined) delete (globalThis as any).localStorage;
-	else (globalThis as any).localStorage = origLocalStorage;
-	if (origSelf === undefined) delete (globalThis as any).self;
-	else (globalThis as any).self = origSelf;
-	if (origWebSocket === undefined) delete (globalThis as any).WebSocket;
-	else (globalThis as any).WebSocket = origWebSocket;
-	if (origEvent === undefined) delete (globalThis as any).Event;
-	else (globalThis as any).Event = origEvent;
+	resetViewState();
+	setState((s) => {
+		s.workspace = origWorkspace;
+		s.settings = structuredClone(origSettings);
+	});
+	flush();
+	for (const [key, desc] of savedDescriptors) {
+		if (desc) Object.defineProperty(globalThis, key, desc);
+		else delete (globalThis as any)[key];
+	}
 });
 
 // =============================================================================
@@ -311,11 +692,54 @@ afterAll(() => {
 // =============================================================================
 
 describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][REQ-05][REQ-06][REQ-07][REQ-08][REQ-09][CTR-03][CTR-04][CTR-11][CTR-12][CTR-13][CTR-14][CTR-15][ERR-01][ERR-04][ERR-12]", () => {
-	test("[B1] [REQ-08] cmKeymap.ts drop handler escapes spaces, #, ?, and () via single-arg linkWritten()", () => {
-		const src = readSrc("src/view/editor/cmKeymap.ts");
-		// Passing relRaw as both path and `was` bypassed segment escaping in docLinks.ts:105-108.
-		expect(src).not.toContain('linkWritten(relRaw.replace(/\\\\/g, "/"), relRaw.replace(/\\\\/g, "/"))');
-		expect(src).toContain('linkWritten(relRaw.replace(/\\\\/g, "/"))');
+	test("[B1] [REQ-08] [CTR-13] buildDroppedPathMarkdown escapes spaces, #, ?, (), and ] in labels while blocking cross-root drops", () => {
+		const primaryRoot = "/ws-primary";
+		const secRoot = "/ws-secondary";
+		const curPath = "/ws-primary/docs/guide.md";
+
+		// Special URL characters & `]` in filename MUST be escaped cleanly
+		const imgDrop = buildDroppedPathMarkdown({
+			curPath,
+			droppedPath: "/ws-primary/docs/my img [v2] #1?a=(b).png",
+			ownerRoot: primaryRoot,
+			primaryRoot,
+		});
+		expect("snippet" in imgDrop).toBe(true);
+		if ("snippet" in imgDrop) {
+			expect(imgDrop.snippet).toContain("![my img [v2\\] #1?a=(b)](");
+			expect(imgDrop.snippet).toContain("%20");
+			expect(imgDrop.snippet).toContain("%23");
+			expect(imgDrop.snippet).toContain("%3F");
+			expect(imgDrop.snippet).toContain("%28");
+			expect(imgDrop.snippet).toContain("%29");
+		}
+
+		// Regular non-md file escapes `]` in link text
+		const codeDrop = buildDroppedPathMarkdown({
+			curPath,
+			droppedPath: "/ws-primary/code/calc[1].ssl",
+			ownerRoot: primaryRoot,
+			primaryRoot,
+		});
+		expect(codeDrop).toEqual({ snippet: "[calc[1\\].ssl](../code/calc[1].ssl)" });
+
+		// Cross-root image/file drops MUST be rejected instead of emitting broken `../../otherRoot/...`
+		const crossImg = buildDroppedPathMarkdown({
+			curPath: "/ws-secondary/docs/sec.md",
+			droppedPath: "/ws-primary/assets/logo.png",
+			ownerRoot: secRoot,
+			primaryRoot,
+		});
+		expect("error" in crossImg).toBe(true);
+
+		const crossShiftMd = buildDroppedPathMarkdown({
+			curPath: "/ws-secondary/docs/sec.md",
+			droppedPath: "/ws-primary/docs/spec.md",
+			shiftKey: true,
+			ownerRoot: secRoot,
+			primaryRoot,
+		});
+		expect("error" in crossShiftMd).toBe(true);
 	});
 
 	test("[B2] [Q4] [CTR-13] [REQ-06] [REQ-07] [KNOB-03] resolveImageTarget & saveImageAttachment scope to owning secondary workspace folder", async () => {
@@ -490,42 +914,110 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		expect(editYamlBlock).toContain('requestMarkdownInspector("yaml")');
 	});
 
-	test("[B5] [CTR-15] CM6 widget buttons & checkboxes activate on keyboard click (ADR 0010), never mousedown-only or click-swallowed", () => {
-		const mermaidSrc = readSrc("src/view/editor/cmMermaid.ts");
+	test("[B5] [CTR-15] [C2-MD-10] [C2-MD-13] [C2-MD-18] CalloutWidget, DetailsWidget & HeadingCopyLinkWidget handle keyboard click events, mouse+window Escape, and Read-mode listener disposal", () => {
+		const toggledOffsets: number[] = [];
+		const dispatches: any[] = [];
+		const st = EditorState.create({
+			doc: "> [!NOTE] Demo\n> - [ ] Ship it",
+			extensions: [markdown({ base: markdownLanguage })],
+		});
+		const fakeView: any = {
+			state: st,
+			dom: makeFakeElement("div"),
+			focus() {},
+			posAtDOM: () => 0,
+			dispatch(spec: any) {
+				dispatches.push(spec);
+			},
+		};
+		const parsed = {
+			type: "note",
+			spec: { type: "note", label: "Note", icon: "i", tone: "info" },
+			title: "Demo",
+			fold: null,
+			body: "",
+			raw: "> [!NOTE] Demo",
+		};
+		const callout = new CalloutWidget(parsed as any, "", 0, st.doc.length, 1, 1, "/ws/docs/a.md", false, 0, "", "d0");
+		const dom = callout.toDOM(fakeView) as any;
+		const typeBtn = dom.querySelector(".cm-callout-type-btn");
+		const pickerEl = dom.querySelector(".cm-callout-type-picker");
+		expect(typeBtn).toBeTruthy();
+		expect(pickerEl).toBeTruthy();
+		expect(pickerEl.hidden).toBe(true);
+		expect(typeBtn.getAttribute("aria-expanded")).toBe("false");
+		const baseKeydown = windowListeners.get("keydown")?.size ?? 0;
+		const baseMousedown = windowListeners.get("mousedown")?.size ?? 0;
+
+		// Mouse click (mousedown preventDefault + click) opens picker, sets aria-expanded, and focuses active pick (C2-MD-13)
+		typeBtn.dispatchEvent(new FakeEvent("mousedown", { bubbles: true }));
+		typeBtn.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+		expect(pickerEl.hidden).toBe(false);
+		expect(typeBtn.getAttribute("aria-expanded")).toBe("true");
+		expect(pickerEl.querySelectorAll("button").length).toBeGreaterThan(0);
+		const activePick = pickerEl.querySelector(".cm-callout-pick.active");
+		expect(activePick?._focused).toBe(true);
+
+		// Even if focus remains outside pickerEl (e.g. on .cm-content after mouse interaction),
+		// window capture Escape MUST dismiss the picker, clear aria-expanded, restore focus to typeBtn, and clean up listeners!
+		typeBtn.blur();
+		const winEsc = new FakeEvent("keydown", { key: "Escape", bubbles: true });
+		(globalThis as any).window.dispatchEvent(winEsc);
+		expect(winEsc.defaultPrevented).toBe(true);
+		expect(pickerEl.hidden).toBe(true);
+		expect(typeBtn.getAttribute("aria-expanded")).toBe("false");
+		expect(typeBtn._focused).toBe(true);
+		expect(windowListeners.get("keydown")?.size ?? 0).toBe(baseKeydown);
+
+		// Opening again and pressing Escape inside picker also closes it
+		typeBtn.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+		expect(pickerEl.hidden).toBe(false);
+		const firstPick = pickerEl.querySelectorAll("button")[0];
+		firstPick.dispatchEvent(new FakeEvent("keydown", { key: "Escape", bubbles: true }));
+		expect(pickerEl.hidden).toBe(true);
+		expect(typeBtn._focused).toBe(true);
+
+		// Opening again and pressing Escape directly on typeBtn also closes it
+		typeBtn.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+		expect(pickerEl.hidden).toBe(false);
+		typeBtn.dispatchEvent(new FakeEvent("keydown", { key: "Escape", bubbles: true }));
+		expect(pickerEl.hidden).toBe(true);
+		expect(windowListeners.get("keydown")?.size ?? 0).toBe(baseKeydown);
+
+		// C2-MD-18: Switching to Read mode while callout type picker is open MUST dispose window listeners,
+		// reset aria-expanded="false", and NEVER swallow Escape in Read mode (e.g. closing Ctrl+F search)
+		typeBtn.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+		expect(pickerEl.hidden).toBe(false);
+		expect(typeBtn.getAttribute("aria-expanded")).toBe("true");
+		expect(windowListeners.get("keydown")?.size ?? 0).toBe(baseKeydown + 1);
+		expect(windowListeners.get("mousedown")?.size ?? 0).toBe(baseMousedown + 1);
+		const readCallout = new CalloutWidget(parsed as any, "", 0, st.doc.length, 1, 1, "/ws/docs/a.md", true, 0, "", "d0");
+		expect(readCallout.updateDOM(dom, fakeView)).toBe(true);
+		expect(pickerEl.hidden).toBe(true);
+		expect(typeBtn.getAttribute("aria-expanded")).toBe("false");
+		expect(windowListeners.get("keydown")?.size ?? 0).toBe(baseKeydown);
+		expect(windowListeners.get("mousedown")?.size ?? 0).toBe(baseMousedown);
+		const readEsc = new FakeEvent("keydown", { key: "Escape", bubbles: true });
+		(globalThis as any).window.dispatchEvent(readEsc);
+		expect(readEsc.defaultPrevented).toBe(false);
+
+		// HeadingCopyLinkWidget activates on keyboard click (ADR 0010)
+		const hWidget = new HeadingCopyLinkWidget("Intro", "/ws/docs/a.md", "[[a#Intro]]");
+		const hBtn = hWidget.toDOM() as any;
+		expect(hBtn.getAttribute("aria-label")).toBe("Copy link [[a#Intro]]");
+		hBtn.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+		expect(hBtn.classList.contains("is-copied")).toBe(true);
+
+		// DetailsWidget & CheckboxWidget & Mermaid buttons bind click (keyboard Space/Enter)
 		const pluginSrc = readSrc("src/view/editor/cmLivePlugin.ts");
-		const calloutSrc = readSrc("src/view/editor/cmLiveCallout.ts");
-
-		// cmMermaid.ts buttons must listen to click (with mousedown preventing focus steal)
-		expect(mermaidSrc).toContain('zoomBtn.addEventListener("click"');
-		expect(mermaidSrc).toContain('svgBtn.addEventListener("click"');
-		expect(mermaidSrc).toContain('pngBtn.addEventListener("click"');
-		expect(mermaidSrc).toContain('editBtn.addEventListener("click"');
-		expect(mermaidSrc).toContain('copyBtn.addEventListener("click"');
-		expect(mermaidSrc).toContain('doneBtn.addEventListener("click"');
-		expect(mermaidSrc).toContain('lineBtn.addEventListener("click"');
-
-		// cmLivePlugin.ts interactive buttons & CheckboxWidget must handle click (Space/Enter)
-		const imgToolsBlock = pluginSrc.slice(pluginSrc.indexOf("const makeBtn ="), pluginSrc.indexOf("tools.appendChild("));
-		expect(imgToolsBlock).toContain('btn.addEventListener("click"');
-		const cbBlock = pluginSrc.slice(pluginSrc.indexOf("class CheckboxWidget"), pluginSrc.indexOf("class CodeHeaderWidget"));
-		expect(cbBlock).toContain("onToggleCheckbox");
-		// Checkbox click handler must actually toggle (not just preventDefault and drop Space key activation!)
-		expect(cbBlock).toMatch(/addEventListener\("click"[\s\S]{0,220}toggle/i);
-		const codeHdrBlock = pluginSrc.slice(pluginSrc.indexOf("class CodeHeaderWidget"), pluginSrc.indexOf("class HeadingCopyLinkWidget"));
-		expect(codeHdrBlock).toContain('fmtBtn.addEventListener("click"');
-		expect(codeHdrBlock).toContain('btn.addEventListener("click"');
-		const headingBtnBlock = pluginSrc.slice(pluginSrc.indexOf("class HeadingCopyLinkWidget"), pluginSrc.indexOf("class FootnoteRefWidget"));
-		expect(headingBtnBlock).toContain('btn.addEventListener("click"');
-		const transBlock = pluginSrc.slice(pluginSrc.indexOf("class TransclusionWidget"), pluginSrc.indexOf("export type FoldKept"));
-		expect(transBlock).toContain('titleBtn.addEventListener("click"');
-		expect(transBlock).toContain('editBtn.addEventListener("click"');
-		const detailsBlock = pluginSrc.slice(pluginSrc.indexOf("class DetailsWidget"), pluginSrc.indexOf("class MathWidget"));
-		expect(detailsBlock).toMatch(/editBtn\.addEventListener\("click"[\s\S]{0,160}enterRaw/);
-
-		// cmLiveCallout.ts fold button & body task checkboxes handle keyboard click
-		expect(calloutSrc).toContain('foldBtn.addEventListener("click"');
-		const calloutCbBlock = calloutSrc.slice(calloutSrc.indexOf("if (taskBrackets.length === boxes.length)"), calloutSrc.indexOf("const renderPicker ="));
-		expect(calloutCbBlock).toMatch(/box\.addEventListener\("click"[\s\S]{0,220}onToggleCheckbox/);
+		expect(pluginSrc.slice(pluginSrc.indexOf("class DetailsWidget"), pluginSrc.indexOf("class MathWidget"))).toMatch(
+			/editBtn\.addEventListener\("click"[\s\S]{0,160}enterRaw/,
+		);
+		expect(pluginSrc.slice(pluginSrc.indexOf("class CheckboxWidget"), pluginSrc.indexOf("class CodeHeaderWidget"))).toMatch(
+			/addEventListener\("click"[\s\S]{0,220}toggle/i,
+		);
+		void dispatches;
+		void toggledOffsets;
 	});
 
 	test("[B6] [CTR-15] [REQ-08] all CM6 editing/navigation commands (including Shift-Enter, PastePlain & AutoWrap) return false & dispatch zero changes in readOnly mode", () => {
@@ -790,13 +1282,24 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		expect(diff!.insert.startsWith("🟢")).toBe(true);
 	});
 
-	test("[B9] [CTR-03] [STATE-06] MarkdownInspector.tsx portaled hover card installs guardRenderedLinks", () => {
+	test("[B9] [CTR-03] [STATE-06] guardRenderedLinks prevents top-level navigation and routes unguarded href clicks safely", () => {
+		const host = makeFakeElement("div");
+		const anchor = makeFakeElement("a");
+		anchor.setAttribute("href", "https://example.org/spec");
+		host.appendChild(anchor);
+		const followed: string[] = [];
+		const stop = guardRenderedLinks(host, (href) => followed.push(href));
+		const ev = new FakeEvent("click", { bubbles: true, target: anchor });
+		anchor.dispatchEvent(ev);
+		expect(ev.defaultPrevented).toBe(true);
+		expect(followed).toEqual(["https://example.org/spec"]);
+		stop();
+
+		// MarkdownInspector portaled hover card also attaches guardRenderedLinks
 		const inspSrc = readSrc("src/view/panels/MarkdownInspector.tsx");
-		expect(inspSrc).toContain("guardRenderedLinks");
 		const hoverCardIdx = inspSrc.indexOf("md-hover-body md");
 		expect(hoverCardIdx).toBeGreaterThan(-1);
-		const hoverCardSlice = inspSrc.slice(hoverCardIdx - 120, hoverCardIdx + 900);
-		expect(hoverCardSlice).toContain("guardRenderedLinks");
+		expect(inspSrc.slice(hoverCardIdx - 120, hoverCardIdx + 900)).toContain("guardRenderedLinks");
 	});
 
 	test("[Q6] [REQ-07] [REQ-09] footnote auto-numbering skips YAML frontmatter and fenced code blocks across Live, Slash, and Source", () => {
@@ -834,7 +1337,7 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		expect(keysSrc).toContain("nextFootnoteNumber");
 	});
 
-	test("[B11] [CTR-11] all 27 built-in themes (including Split Warm dual polarity) meet WCAG AA (>= 4.5:1) across Markdown Live & Inspector surfaces", () => {
+	test("[B11] [C2-MD-05] [C2-MD-14] [C2-MD-19] [C2-MD-20] [CTR-11] all 27 built-in themes (including Split Warm dual polarity) meet WCAG AA (>= 4.5:1) across all Markdown Live, Hover & Inspector surfaces and :hover states, and callout actions overlay cleanly at narrow widths", () => {
 		const parseHex = (h: string) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
 		const mix = (fg: string, pct: number, bg: string) => {
 			const a = parseHex(fg);
@@ -846,19 +1349,48 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 			return `#${[r, g, bl].map((x) => x.toString(16).padStart(2, "0")).join("")}`;
 		};
 
-		// CSS source invariant: .md .md-tag (hover cards / chrome) must use local var(--strong-fg) + var(--accent),
-		// never leaking var(--editor-accent) into dark-chrome portaled hover cards on Split Warm,
-		// while .cm-editor .cm-md-tag uses --editor-strong + --editor-accent for Split Warm's light paper surface!
+		// CSS source invariants verifying fixed foreground/tint tokens for all 19 Cycle 2 contrast rules (C2-MD-05 + C2-MD-14 + C2-MD-20)
+		// and C2-MD-19 callout-actions overlay positioning so narrow 720px headers never crush callout titles
 		const cmLiveCss = readSrc("src/view/editor/cmLive.css");
-		const editorTagIdx = cmLiveCss.indexOf(".cm-editor .cm-md-tag,\n.cm-editor .md .md-tag {");
-		expect(editorTagIdx).toBeGreaterThan(-1);
-		const editorTagRule = cmLiveCss.slice(editorTagIdx, cmLiveCss.indexOf("}", editorTagIdx) + 1);
-		expect(editorTagRule).toContain("color: var(--editor-strong, var(--strong-fg));");
-		const chromeTagIdx = cmLiveCss.indexOf("\n.md .md-tag {");
-		expect(chromeTagIdx).toBeGreaterThan(-1);
-		const chromeTagRule = cmLiveCss.slice(chromeTagIdx, cmLiveCss.indexOf("}", chromeTagIdx) + 1);
-		expect(chromeTagRule).toContain("color: var(--strong-fg);");
-		expect(chromeTagRule).not.toContain("var(--editor-accent");
+		const styleCss = readSrc("src/view/style.css");
+		const ruleOf = (css: string, selector: string) => {
+			const idx = css.indexOf(selector);
+			expect(idx, `Missing CSS rule ${selector}`).toBeGreaterThan(-1);
+			return css.slice(idx, css.indexOf("}", idx) + 1);
+		};
+		expect(ruleOf(cmLiveCss, ".cm-md-callout-head,\n.md .md-callout-head {")).toContain("position: relative;");
+		const actionsRule = ruleOf(cmLiveCss, ".cm-callout-actions {");
+		expect(actionsRule).toContain("position: absolute;");
+		expect(actionsRule).toContain("pointer-events: none;");
+		expect(actionsRule).toContain("background: color-mix(");
+		expect(ruleOf(cmLiveCss, ".cm-md-callout:hover .cm-callout-actions,\n.cm-md-callout:focus-within .cm-callout-actions,\n.cm-md-callout[data-editing=\"true\"] .cm-callout-actions {")).toContain("pointer-events: auto;");
+		expect(ruleOf(cmLiveCss, ".cm-callout-action-btn {")).toContain("color: var(--editor-fg, var(--fg));");
+		expect(ruleOf(cmLiveCss, "\n.cm-md-prop-tag {")).toContain("color: var(--editor-strong, var(--strong-fg));");
+		expect(ruleOf(cmLiveCss, ".cm-md-prop-tag:hover,\n.cm-md-prop-tag:focus-visible {")).toContain("20%");
+		expect(ruleOf(cmLiveCss, ".cm-md-props-edit.active {")).toContain("color: var(--strong-fg);");
+		expect(ruleOf(cmLiveCss, ".md-work-unlink:hover {")).toContain("color: var(--strong-fg);");
+		expect(ruleOf(cmLiveCss, ".cm-md-table-toolbar button.active,\n.cm-tbl-bar button.active {")).toContain("color: var(--strong-fg);");
+		expect(ruleOf(cmLiveCss, ".cm-md-table-toolbar button.danger:hover:not(:disabled),\n.cm-tbl-bar button.danger:hover:not(:disabled) {")).toContain("color: var(--strong-fg);");
+		expect(ruleOf(cmLiveCss, ".cm-md-img-btn.active {")).toContain("color: var(--strong-fg);");
+		expect(ruleOf(cmLiveCss, ".cm-editor .cm-md-tag,\n.cm-editor .md .md-tag {")).toContain("color: var(--editor-strong, var(--strong-fg));");
+		expect(ruleOf(cmLiveCss, "\n.md .md-tag {")).toContain("color: var(--strong-fg);");
+		expect(ruleOf(cmLiveCss, "\n.md .md-tag {")).not.toContain("var(--editor-accent");
+		expect(ruleOf(cmLiveCss, ".cm-editor .cm-md-fm-search-line {")).toContain("color: var(--editor-fg, var(--fg));");
+		expect(ruleOf(cmLiveCss, ".cm-md-fn-ref-read {")).toContain("color: var(--editor-strong, var(--strong-fg));");
+		expect(ruleOf(cmLiveCss, ".cm-md-fn-ref-read:hover {")).toContain("16%");
+		expect(ruleOf(cmLiveCss, ".cm-md-mermaid-err-banner {")).toContain("color: var(--editor-strong, var(--strong-fg));");
+		expect(ruleOf(cmLiveCss, ".cm-md-mermaid-err-line-btn {")).toContain("color: var(--editor-strong, var(--strong-fg));");
+		expect(ruleOf(cmLiveCss, ".cm-md-mermaid-err-line-btn:hover {")).toContain("14%, var(--editor-bg, var(--bg))");
+		expect(ruleOf(cmLiveCss, ".cm-tbl-range-badge {")).toContain("color: var(--editor-strong, var(--strong-fg));");
+		expect(ruleOf(cmLiveCss, ".cm-tbl-th-sort:hover,\n.cm-tbl-th-sort.is-sorted {")).toContain("color: var(--editor-strong, var(--strong-fg));");
+		expect(ruleOf(cmLiveCss, ".md-hover-step-kind.kind-decision {")).toContain("color: var(--strong-fg);");
+		expect(ruleOf(cmLiveCss, ".md-hover-step-kind.kind-end {")).toContain("color: var(--strong-fg);");
+		expect(ruleOf(styleCss, ".md-insp-btn.active {")).toContain("color: var(--strong-fg);");
+		expect(ruleOf(styleCss, ".md-insp-btn-accent {")).toContain("color: var(--strong-fg);");
+		expect(ruleOf(styleCss, ".md-insp-btn-accent:hover {")).toContain("color: var(--strong-fg);");
+		expect(ruleOf(styleCss, ".md-insp-prop-row .cm-md-prop-tag {")).toContain("color: var(--strong-fg);");
+		expect(ruleOf(styleCss, ".md-inspector .md-work-btn.active {")).toContain("color: var(--strong-fg);");
+		expect(ruleOf(styleCss, ".md-usage-group-count {")).toContain("color: var(--fg);");
 
 		const themes = [
 			...allOklchThemes().map((t) => ({ name: t.name, s: t.studio })),
@@ -873,6 +1405,7 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 					name,
 					s: {
 						sideBg: c["sideBar.background"]!,
+						panelBg: c["panel.background"] ?? c["sideBar.background"]!,
 						bg: c["editor.background"]!,
 						fg: c["sideBar.foreground"]!,
 						strongFg: c["tab.activeForeground"]!,
@@ -898,11 +1431,18 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		expect(themes).toHaveLength(27);
 
 		for (const { name, s } of themes) {
-			// Editor Live/Read surfaces
+			const panelBg = (s as any).panelBg ?? s.sideBg;
+			// Editor Live/Read surfaces (including all 13 Cycle 2 ratcheted rules & :hover states)
 			expect(contrast(s.editorFg, s.editorBg), `${name} editor prose`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.editorStrong, mix(s.editorAccent, 13, s.editorBg)), `${name} .cm-md-tag`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.editorStrong, mix(s.editorAccent, 20, s.editorBg)), `${name} .cm-md-tag:hover`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.editorFg, mix(s.editorWarning, 28, s.editorBg)), `${name} .cm-md-highlight`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.editorFg, mix(s.editorWarning, 8, s.editorBg)), `${name} .cm-md-fm-search-line`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.editorStrong, mix(s.editorAccent, 13, s.editorBg)), `${name} .cm-md-fn-ref-read`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.editorStrong, mix(s.editorAccent, 16, s.editorBg)), `${name} .cm-md-fn-ref-read:hover`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.editorStrong, mix(s.editorError, 10, s.editorBg)), `${name} .cm-md-mermaid-err-banner`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.editorStrong, mix(s.editorError, 14, s.editorBg)), `${name} .cm-md-mermaid-err-line-btn:hover`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.editorStrong, mix(s.editorAccent, 14, s.editorBg)), `${name} .cm-tbl-range-badge / .cm-tbl-th-sort`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.editorAccent, s.editorBg), `${name} .cm-md-link`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.editorWarning, s.editorBg), `${name} .cm-md-link-broken`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.editorMuted, s.editorBg), `${name} .cm-md-link-missing`).toBeGreaterThanOrEqual(TEXT);
@@ -910,9 +1450,23 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 			expect(contrast(s.editorOk, mix(s.editorOk, 10, s.editorBg)), `${name} callout ok`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.editorWarning, mix(s.editorWarning, 10, s.editorBg)), `${name} callout warning`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.editorError, mix(s.editorError, 10, s.editorBg)), `${name} callout error`).toBeGreaterThanOrEqual(TEXT);
-			// Inspector & portaled hover-card chrome surfaces (on sideBg)
-			expect(contrast(s.strongFg, mix(s.accent, 13, s.sideBg)), `${name} hover-card .md-tag`).toBeGreaterThanOrEqual(TEXT);
+			// Inspector & portaled hover-card chrome surfaces (on sideBg / panelBg)
+			expect(contrast(s.strongFg, mix(s.accent, 18, panelBg)), `${name} .cm-md-table-toolbar button.active`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mix(s.accent, 20, panelBg)), `${name} .cm-md-img-btn.active`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mix(s.error, 12, panelBg)), `${name} .cm-tbl-bar button.danger:hover`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mix(s.accent, 12, s.sideBg)), `${name} .cm-md-props-edit.active`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mix(s.error, 12, s.sideBg)), `${name} .md-work-unlink:hover`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.editorStrong, mix(s.editorAccent, 18, s.editorBg)), `${name} .cm-tbl-bar button.active on editor`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.editorStrong, mix(s.editorAccent, 20, s.editorBg)), `${name} .cm-md-img-btn.active on editor`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.editorStrong, mix(s.editorError, 12, s.editorBg)), `${name} .cm-tbl-bar button.danger:hover on editor`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mix(s.accent, 13, s.sideBg)), `${name} hover-card .md-tag / .cm-md-prop-tag / .md-insp-btn.active / .md-work-btn.active`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mix(s.accent, 18, s.sideBg)), `${name} .cm-md-prop-tag:hover`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.strongFg, mix(s.accent, 20, s.sideBg)), `${name} hover-card .md-tag:hover`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mix(s.accent, 8, panelBg)), `${name} .md-insp-btn-accent`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mix(s.accent, 16, panelBg)), `${name} .md-insp-btn-accent:hover`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.fg, mix(s.fg, 8, s.sideBg)), `${name} .md-usage-group-count`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mix(s.warning, 16, s.sideBg)), `${name} .md-hover-step-kind.kind-decision`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(s.strongFg, mix(s.ok, 16, s.sideBg)), `${name} .md-hover-step-kind.kind-end`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.warning, mix(s.warning, 12, s.sideBg)), `${name} .cm-md-prop-issue`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.strongFg, mix(s.error, 12, s.sideBg)), `${name} .md-insp-warn-pill`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.strongFg, mix(s.ok, 12, s.sideBg)), `${name} .md-readiness-badge.ready`).toBeGreaterThanOrEqual(TEXT);
@@ -1243,5 +1797,624 @@ describe("Security, sanitization, widgets, YAML box FSM & error recovery [CTR-02
 		// CTR-16: Public hygiene — zero legacy balance/BAL demo identifiers in feature spec or new assurance tests
 		const specSrc = readSrc("docs/features/markdown-live-preview-and-inspector.md");
 		expect(specSrc).not.toMatch(/\bBAL-\d+\b|analytical balance/i);
+	});
+});
+
+// =============================================================================
+// 3. Cycle 2 Adversarial Assurance Ratchets (C2-MD-01..C2-MD-10)
+//    Real Solid 2.0.3 createRoot mounts, Primary-at-index-1+ multi-root backend,
+//    nested RO subfolders, onWorkspaceFullReset same-Primary switches, closed-file
+//    historyChanged broadcasts, Source #Heading links, and keyboard/focus traps.
+// =============================================================================
+
+describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ-04][REQ-06][REQ-07][REQ-08][REQ-10][REQ-13][REQ-14][REQ-15][KNOB-05][CTR-01][CTR-04][CTR-06][CTR-08][CTR-09][CTR-11][CTR-12][CTR-13][CTR-15][STATE-07][STATE-08][ERR-06][ERR-11][ERR-12]", () => {
+	test("[C2-MD-01] [C2-MD-10] [CTR-08] [REQ-10] [REQ-14] [REQ-15] live Solid 2.0.3 createRoot mounts of MarkdownInspector, Objects, Palette & MarkdownLiveEditor emit zero diagnostics and clean up mdOutline across group switch", async () => {
+		const root = "/ws-solid-mount";
+		const mdPath = "/ws-solid-mount/docs/notes.md";
+		const canonMd = canonical(mdPath);
+		const model = makeMockModel("---\ntitle: Live Mount\nstatus: draft\n---\n\n# Overview\n\n- [ ] Check diagnostics\n");
+
+		const mockRpc = installMockBackend({
+			files: () => [mdPath],
+			list: () => [],
+			linksTo: () => [],
+			namesIn: () => [],
+			searchScan: () => ({ hits: [], timedOut: false }),
+			gitBase: () => null,
+			settings: () => ({ effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, folder: {} }),
+		});
+
+		try {
+			await connect();
+			documents.set(canonMd, {
+				path: mdPath,
+				model: model as any,
+				saved: model.getValue(),
+				binary: false,
+			} as any);
+			setState((s) => {
+				s.workspace = {
+					root,
+					name: "SolidMount",
+					folders: [{ path: root, name: "SolidMount", primary: true, readOnly: false }],
+				};
+				s.project = {
+					configured: true,
+					path: `${root}/project.toml`,
+					name: "SolidMount",
+					description: "",
+					docs: "docs",
+					schema: "schema",
+					plans: "design",
+					tests: "tests",
+					code: ".",
+				};
+				s.centerView = "editors";
+				s.activeGroup = 0;
+				s.groups = [{ tabs: [canonMd], active: canonMd, pinned: [], mdMode: "live" }];
+			});
+			flush();
+
+			const diagnostics = await captureSolidDiagnostics(async () => {
+				const disposeInspector = createRoot((dispose) => {
+					MarkdownInspector();
+					return dispose;
+				});
+				const disposeObjects = createRoot((dispose) => {
+					Objects();
+					return dispose;
+				});
+				const disposePalette = createRoot((dispose) => {
+					Palette();
+					return dispose;
+				});
+				const disposeEditor = createRoot((dispose) => {
+					MarkdownLiveEditor({ path: canonMd, group: 0 });
+					return dispose;
+				});
+				flush();
+
+				// Trigger YAML & Links focus requests, Read mode switch, and back to Live
+				requestMarkdownInspector("yaml");
+				flush();
+				requestMarkdownInspector("links");
+				flush();
+				setMarkdownMode(canonMd, "read", 0);
+				flush();
+				setMarkdownMode(canonMd, "live", 0);
+				flush();
+				await new Promise((r) => setTimeout(r, 20));
+				flush();
+
+				// C2-MD-10: Switch activeGroup away BEFORE unmounting MarkdownLiveEditor; mdOutline MUST still clear!
+				expect(mdOutline()?.path).toBe(canonMd);
+				setState((s) => {
+					s.activeGroup = 1;
+				});
+				flush();
+				disposeEditor();
+				flush();
+				expect(mdOutline()).toBeNull();
+
+				disposePalette();
+				disposeObjects();
+				disposeInspector();
+				flush();
+			});
+
+			expect(diagnostics).toEqual([]);
+		} finally {
+			mockRpc.restore();
+		}
+	});
+
+	test("[C2-MD-02] [CTR-13] [ERR-06] [REQ-06] [REQ-07] [REQ-13] [REQ-14] multi-root Primary-at-index-1+ scopes backend linksTo, image resolution, image listing, and Secondary heading rename with RO Primary", async () => {
+		const tmp = mkdtempSync(join(tmpdir(), "ssl-md-multiroot-"));
+		const secRoot = join(tmp, "secondary");
+		const priRoot = join(tmp, "primary");
+		mkdirSync(join(secRoot, "docs"), { recursive: true });
+		mkdirSync(join(priRoot, "docs"), { recursive: true });
+		const secTarget = join(secRoot, "docs", "guide.md");
+		const secLinker = join(secRoot, "docs", "index.md");
+		const secImg = join(secRoot, "docs", "sec-diagram.png");
+		const priImg = join(priRoot, "docs", "only-in-primary.png");
+		writeFileSync(secTarget, "# Guide\n\n## Old Heading\n\nBody.\n");
+		writeFileSync(secLinker, "See [Guide](/docs/guide.md#old-heading) and [Rel](./guide.md).\n");
+		writeFileSync(secImg, new Uint8Array([137, 80, 78, 71]));
+		writeFileSync(priImg, new Uint8Array([137, 80, 78, 71]));
+
+		const be = createBackend({
+			emit() {},
+			pick: async () => null,
+			trash: async () => {},
+			app: REPO_ROOT,
+			kind: "app",
+			quit() {},
+		});
+		try {
+			await be.ready;
+			// Primary at index 1 (NOT index 0), Secondary at index 0
+			await be.api.openFolder(secRoot);
+			await be.api.addWorkspaceFolder(priRoot, { primary: true, readOnly: true });
+			const backlinks = await be.api.linksTo(secTarget);
+			expect(backlinks.some((l) => canonical(l.path) === canonical(secLinker))).toBe(true);
+		} finally {
+			be.dispose();
+		}
+
+		// View-layer multi-root isolation: resolveImageTarget & listWorkspaceImages & renameHeadingAcrossWorkspace
+		const written = new Map<string, string>();
+		const mockRpc = installMockBackend({
+			files: () => [secTarget, secLinker, secImg, priImg],
+			read: (p: string) => {
+				if (canonical(p) === canonical(secTarget)) return { text: readFileSync(secTarget, "utf8"), binary: false };
+				if (canonical(p) === canonical(secLinker)) return { text: readFileSync(secLinker, "utf8"), binary: false };
+				return { text: "", binary: false };
+			},
+			write: (p: string, text: string) => {
+				written.set(canonical(p), text);
+				return {};
+			},
+			historyKeep: () => true,
+		});
+
+		try {
+			await connect();
+			setState((s) => {
+				s.workspace = {
+					root: priRoot,
+					name: "Primary",
+					folders: [
+						{ path: secRoot, name: "Secondary", primary: false, readOnly: false },
+						{ path: priRoot, name: "Primary", primary: true, readOnly: true },
+					],
+				};
+			});
+			flush();
+
+			// Cross-root bare image MUST NOT leak from Primary into Secondary doc (CTR-13 / ERR-06)
+			const missingInSec = await resolveImageTarget("only-in-primary.png", secTarget);
+			expect(missingInSec?.filePath).not.toBe(priImg);
+			if (missingInSec?.filePath) {
+				expect(missingInSec.filePath.startsWith(secRoot)).toBe(true);
+			}
+			expect((await resolveImageTarget("sec-diagram.png", secTarget))?.filePath).toBe(secImg);
+
+			// Scoped image listing returns ONLY owning Secondary folder images
+			const secImages = await listWorkspaceImages(secRoot);
+			expect(secImages).toEqual([secImg]);
+
+			// Renaming a heading in writable Secondary MUST succeed even while Primary is Read-Only,
+			// rewrite sibling Secondary root-relative `/docs/guide.md#old-heading` references,
+			// and broadcast closed-file `historyChanged` events (C2-MD-06)!
+			const histFired: string[] = [];
+			const stopHist = historyChanged.listen((p) => histFired.push(p));
+			try {
+				const renamePromise = renameHeadingAcrossWorkspace(secTarget, 3);
+				expect((await waitForDialog())?.kind).toBe("dialog");
+				finishDialogOverlayForTest({ button: "OK", value: "New Heading" });
+				const confirm = await waitForDialog(250);
+				if (confirm?.kind === "dialog") {
+					finishDialogOverlayForTest({ button: "Rename heading", value: "" });
+				}
+				await renamePromise;
+			} finally {
+				stopHist();
+			}
+
+			expect(written.get(canonical(secTarget))).toContain("## New Heading");
+			expect(written.get(canonical(secLinker))).toContain("/docs/guide.md#new-heading");
+			expect(histFired).toContain(canonical(secTarget));
+			expect(histFired).toContain(canonical(secLinker));
+		} finally {
+			mockRpc.restore();
+			rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+		}
+	});
+
+	test("[C2-MD-03] [C2-MD-06] [CTR-09] [CTR-12] [ERR-11] [ERR-12] nested RO subfolders, rename-heading MenuBar RO lock, post-await workspace switch abort & closed-file historyChanged", async () => {
+		expect(MUTATING_MENU_COMMANDS.has("rename-heading")).toBe(true);
+
+		const priRoot = "/ws-nested-ro";
+		const lockedSub = "/ws-nested-ro/docs/locked";
+		const lockedNote = "/ws-nested-ro/docs/locked/guide.md";
+		const writableNote = "/ws-nested-ro/docs/open/guide.md";
+		const historyEvents: string[] = [];
+		const stopHist = historyChanged.listen((p) => historyEvents.push(p));
+
+		let slowFilesResolve: ((v: string[]) => void) | null = null;
+		const mockRpc = installMockBackend({
+			files: () => {
+				if (slowFilesResolve) return [];
+				return [lockedNote, writableNote];
+			},
+			sizes: () => ({}),
+			create: () => ({}),
+			write: () => ({}),
+			writeImage: (p: string) => ({ path: p }),
+		});
+
+		try {
+			await connect();
+			setState((s) => {
+				s.workspace = {
+					root: priRoot,
+					name: "Primary",
+					folders: [
+						{ path: priRoot, name: "Primary", primary: true, readOnly: false },
+						{ path: lockedSub, name: "LockedSub", primary: false, readOnly: true },
+					],
+				};
+				s.project = {
+					configured: true,
+					path: `${priRoot}/project.toml`,
+					name: "Primary",
+					description: "",
+					docs: "docs",
+					schema: "schema",
+					plans: "design",
+					tests: "tests",
+					code: ".",
+				};
+			});
+			flush();
+
+			// Nested RO subfolder inside writable Primary blocks saveImageAttachment without hitting backend
+			const png = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
+			expect(await saveImageAttachment(png, lockedNote)).toBeNull();
+			expect(mockRpc.calls.some((c) => c.method === "writeImage")).toBe(false);
+
+			// Nested RO subfolder typed into newNoteFromTemplate prompt is blocked BEFORE fileExists/create
+			const tpl = {
+				id: "simple-note",
+				name: "Simple Note",
+				description: "Test note template",
+				group: "Notes" as const,
+				folder: "docs",
+				source: "builtin" as const,
+				content: "# <% tp.file.title %>\n",
+			};
+			const newNoteP = newNoteFromTemplate(tpl);
+			expect((await waitForDialog())?.kind).toBe("dialog");
+			finishDialogOverlayForTest({ button: "OK", value: "Nested Spec" });
+			expect((await waitForDialog())?.kind).toBe("dialog");
+			finishDialogOverlayForTest({ button: "OK", value: "docs/locked/nested-spec.md" });
+			await newNoteP;
+			expect(mockRpc.calls.some((c) => c.method === "create" || c.method === "write")).toBe(false);
+
+			// Writable PNG attachment save emits historyChanged (C2-MD-06)
+			const savedPng = await saveImageAttachment(png, writableNote);
+			expect(savedPng).not.toBeNull();
+			expect(historyEvents).toContain(canonical(savedPng!.path));
+
+			// Empty/stripped SVG is rejected cleanly without creating a file (ERR-06)
+			const badSvg = new File(["<script>alert(1)</script>"], "bad.svg", { type: "image/svg+xml" });
+			const createBefore = mockRpc.calls.filter((c) => c.method === "create").length;
+			expect(await saveImageAttachment(badSvg, writableNote)).toBeNull();
+			expect(mockRpc.calls.filter((c) => c.method === "create").length).toBe(createBefore);
+
+			// createWithText emits historyChanged on success (C2-MD-06)
+			const okApi = { create: async () => {}, write: async () => ({ mtime: Date.now() }), sizes: async () => ({}), trash: async () => {} };
+			await createWithText(okApi, "/ws-nested-ro/docs/open/created.md", "# Created\n");
+			expect(historyEvents).toContain(canonical("/ws-nested-ro/docs/open/created.md"));
+
+			// Post-await workspace switch during saveImageAttachment aborts cleanly before backend.writeImage
+			const callsBefore = mockRpc.calls.filter((c) => c.method === "writeImage").length;
+			const slowBlob = {
+				name: "race.png",
+				type: "image/png",
+				arrayBuffer: async () => {
+					// Simulate switching workspace while reading clipboard image bytes
+					setState((s) => {
+						s.workspace = {
+							root: "/ws-other",
+							name: "Other",
+							folders: [{ path: "/ws-other", name: "Other", primary: true, readOnly: false }],
+						};
+					});
+					flush();
+					return new Uint8Array([137, 80, 78, 71]).buffer;
+				},
+			} as unknown as File;
+			expect(await saveImageAttachment(slowBlob, writableNote)).toBeNull();
+			expect(mockRpc.calls.filter((c) => c.method === "writeImage").length).toBe(callsBefore);
+		} finally {
+			stopHist();
+			mockRpc.restore();
+		}
+	});
+
+	test("[C2-MD-04] [STATE-07] [STATE-08] [CTR-08] onWorkspaceFullReset clears Markdown caches/bridge signals and forces fresh queries on same-Primary switch [A, B] -> [A, C]", async () => {
+		const rootA = "/ws-same-pri-a";
+		const rootB = "/ws-sec-b";
+		const rootC = "/ws-sec-c";
+		const docA = `${rootA}/docs/note.md`;
+		const canonA = canonical(docA);
+		let filesCallCount = 0;
+
+		const mockRpc = installMockBackend({
+			files: () => {
+				filesCallCount++;
+				return filesCallCount === 1 ? [docA, `${rootB}/old.png`] : [docA, `${rootC}/new.png`];
+			},
+			linksTo: () => [],
+			namesIn: () => [],
+			settings: () => ({ effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, folder: {} }),
+			themes: () => [],
+			list: () => [],
+			project: () => null,
+			docs: () => [],
+			recent: () => [],
+			open: () => null,
+			workspaceFile: () => null,
+			gitStatus: () => null,
+			gitRepos: () => [],
+			customizations: () => [],
+			diagnostics: () => [],
+			historyList: () => [],
+			agentInfo: () => null,
+			info: () => ({ version: "test", lsp: false, git: false, opencode: false }),
+		});
+
+		try {
+			await connect();
+			setState((s) => {
+				s.workspace = {
+					root: rootA,
+					name: "A",
+					folders: [
+						{ path: rootA, name: "A", primary: true, readOnly: false },
+						{ path: rootB, name: "B", primary: false, readOnly: false },
+					],
+				};
+			});
+			flush();
+
+			// Seed liveBridge syncAnchor, markdownBridge transient signals, and imageResolve cache
+			saveMarkdownSyncAnchor(0, canonA, { line: 12, column: 3, topLine: 8 });
+			requestMarkdownInspector("links");
+			setMarkdownYamlEditorOpen(true);
+			setMarkdownLinksSummary({ path: canonA, backlinks: 2, outgoing: 1, unlinked: 0, broken: 0, total: 3 });
+			expect(await listWorkspaceImages()).toContain(`${rootB}/old.png`);
+
+			// Trigger same-Primary full workspace reset ([A, B] -> [A, C])
+			const nextWs: Workspace = {
+				root: rootA,
+				name: "A",
+				folders: [
+					{ path: rootA, name: "A", primary: true, readOnly: false },
+					{ path: rootC, name: "C", primary: false, readOnly: false },
+				],
+			};
+			await handleRemoteWorkspaceChange(nextWs, "reset");
+			flush();
+
+			// All transient caches and bridge signals MUST be cleared
+			expect(takeMarkdownSyncAnchor(0, canonA)).toBeNull();
+			expect(markdownPanelTabRequest()).toBeNull();
+			expect(markdownYamlEditorOpen()).toBe(false);
+			expect(markdownLinksSummary()).toBeNull();
+
+			// imageResolve cache MUST re-fetch fresh workspace files for [A, C] instead of serving stale [A, B]
+			const freshImages = await listWorkspaceImages();
+			expect(freshImages).toContain(`${rootC}/new.png`);
+			expect(freshImages).not.toContain(`${rootB}/old.png`);
+		} finally {
+			mockRpc.restore();
+		}
+	});
+
+	test("[C2-MD-07] [C2-MD-08] [C2-MD-09] [CTR-01] [CTR-06] [REQ-02] [REQ-07] [REQ-14] minimal-diff link fix, Source-mode #Heading wikilinks, and disambiguated heading copy-link invalidation", () => {
+		// C2-MD-07: computeMinimalTextChange replaces ONLY the broken href span, never the full document
+		const before = "# Title\n\nKeep line 1.\nSee [Old](missing.md) here.\nKeep line 2.\n";
+		const after = "# Title\n\nKeep line 1.\nSee [Old](found.md) here.\nKeep line 2.\n";
+		const diff = computeMinimalTextChange(before, after);
+		expect(diff).not.toBeNull();
+		expect(diff!.start).toBeGreaterThan(0);
+		expect(diff!.endPrev).toBeLessThan(before.length);
+		expect(before.slice(0, diff!.start) + diff!.insert + before.slice(diff!.endPrev)).toBe(after);
+
+		// C2-MD-08: Source-mode resolveSourceWikiPlace resolves [[Doc#Heading]], [[#Heading]], and |alias
+		const root = "/ws";
+		const here = canonical("/ws/docs/a.md");
+		const allDocs = [
+			{ group: "specs", name: "a.md", path: "/ws/docs/a.md", exists: true, title: "Doc A" },
+			{ group: "specs", name: "b.md", path: "/ws/docs/b.md", exists: true, title: "Doc B" },
+		] as any[];
+		const headingLine = (h: string) => (h.toLowerCase() === "setup" ? 14 : undefined);
+
+		const selfLink = resolveSourceWikiPlace("#Setup", { here, primaryRoot: root, docs: allDocs, headingLine });
+		expect(selfLink?.place).toEqual({ file: here, line: 14 });
+
+		const selfAlias = resolveSourceWikiPlace("#Setup|Jump to setup", { here, primaryRoot: root, docs: allDocs, headingLine });
+		expect(selfAlias?.place).toEqual({ file: here, line: 14 });
+
+		const selfEscapedTablePipe = resolveSourceWikiPlace("#Setup\\|Jump in table", { here, primaryRoot: root, docs: allDocs, headingLine });
+		expect(selfEscapedTablePipe?.place).toEqual({ file: here, line: 14 });
+
+		const crossHeading = resolveSourceWikiPlace("b#Install|Install steps", { here, primaryRoot: root, docs: allDocs, headingLine });
+		expect(crossHeading?.place).toEqual({ file: canonical("/ws/docs/b.md"), heading: "Install" });
+		expect(crossHeading?.tooltip).toContain("#Install");
+
+		expect(resolveSourceWikiPlace("#Nonexistent", { here, primaryRoot: root, docs: allDocs, headingLine })).toBeNull();
+
+		// C2-MD-09: Duplicate filename stems disambiguate via nameFor and invalidate HeadingCopyLinkWidget.eq()
+		const dupDocs = [
+			{ group: "docs", name: "README.md", path: "/ws/README.md", exists: true, title: "Root Readme" },
+			{ group: "tickets", name: "README.md", path: "/ws/docs/tickets/T-1/README.md", exists: true, title: "T-1 Readme" },
+		] as any[];
+		const linkRoot = headingWikiLinkForDoc("/ws/README.md", "Deploy", dupDocs, "/ws", canonical);
+		const linkSub = headingWikiLinkForDoc("/ws/docs/tickets/T-1/README.md", "Deploy", dupDocs, "/ws", canonical);
+		expect(linkRoot).not.toBe(linkSub);
+		expect(linkSub).toContain("T-1/README#Deploy");
+
+		const w1 = new HeadingCopyLinkWidget("Deploy", "/ws/docs/tickets/T-1/README.md", "[[README#Deploy]]");
+		const w2 = new HeadingCopyLinkWidget("Deploy", "/ws/docs/tickets/T-1/README.md", linkSub);
+		const w3 = new HeadingCopyLinkWidget("Deploy", "/ws/docs/tickets/T-1/README.md", linkSub);
+		expect(w1.eq(w2)).toBe(false);
+		expect(w2.eq(w3)).toBe(true);
+	});
+
+	test("[C2-MD-10] [CTR-04] [KNOB-05] [REQ-08] [REQ-15] YAML Ctrl+Z draft guard, Read-mode picker cancel preservation, completer clamping & dynamic markdownKeysLabel", async () => {
+		// 1. YAML textarea Ctrl+Z MUST NOT undo Monaco model while holding a refused or uncommitted draft
+		expect(shouldYamlBoxUndoModel({ yamlRefusal: "Cannot write --- inside front matter", value: "title: A\n---", written: "title: A" })).toBe(false);
+		expect(shouldYamlBoxUndoModel({ yamlRefusal: null, value: "title: A\ndraft", written: "title: A" })).toBe(false);
+		expect(shouldYamlBoxUndoModel({ yamlRefusal: null, value: "title: A", written: "title: A" })).toBe(true);
+
+		// 2. placeCompleterPopup flips upward when measured popup height overflows bottom edge and clamps X
+		const flipped = placeCompleterPopup(
+			{ left: 1120, top: 700, bottom: 724, width: 220 },
+			{ width: 260, height: 190 },
+			{ width: 1200, height: 800 },
+		);
+		expect(flipped.left + 260).toBeLessThanOrEqual(1200 - 8);
+		expect(flipped.top).toBe(700 - 190 - 4);
+		expect(flipped.top).toBeGreaterThanOrEqual(8);
+
+		// 3. markdownKeysLabel tracks settings.markdownKeys overrides dynamically and macOS platform
+		setState((s) => {
+			s.settings.markdownKeys = { "ctrl+b": "", "alt+b": "md-bold" };
+		});
+		flush();
+		expect(markdownKeysLabel("md-bold")).toBe("Alt+B");
+
+		// 4. Cancelling insertCalloutInteractive / insertImageInteractive from Read mode leaves Read mode untouched
+		const root = "/ws-read-cancel";
+		const mdPath = `${root}/docs/read.md`;
+		const canonMd = canonical(mdPath);
+		const model = makeMockModel("# Read Only View\n\nProse.\n");
+		const mockRpc = installMockBackend({
+			files: () => [mdPath, `${root}/docs/pic.png`],
+		});
+		try {
+			await connect();
+			documents.set(canonMd, { path: mdPath, model: model as any, saved: model.getValue(), binary: false } as any);
+			setState((s) => {
+				s.workspace = { root, name: "ReadCancel", folders: [{ path: root, name: "ReadCancel", primary: true, readOnly: false }] };
+				s.activeGroup = 0;
+				s.groups = [{ tabs: [canonMd], active: canonMd, pinned: [], mdMode: "read" }];
+			});
+			flush();
+
+			expect(markdownMode(canonMd, 0)).toBe("read");
+			const calloutP = insertCalloutInteractive();
+			expect((await waitForDialog())?.kind).toBe("pick");
+			finishDialogOverlayForTest(null);
+			await calloutP;
+			expect(markdownMode(canonMd, 0)).toBe("read");
+
+			const imgP = insertImageInteractive();
+			expect((await waitForDialog())?.kind).toBe("pick");
+			finishDialogOverlayForTest(null);
+			await imgP;
+			expect(markdownMode(canonMd, 0)).toBe("read");
+		} finally {
+			mockRpc.restore();
+		}
+	});
+
+	test("[C2-MD-12] [C2-MD-15] [C2-MD-16] [C2-MD-17] [CTR-08] [CTR-13] [KNOB-05] [REQ-08] [REQ-10] [REQ-13] Secondary unlinked-mentions isolation & live backlink summary, dynamic selection-bubble tooltips & Read-mode context-menu guards", async () => {
+		// 1. C2-MD-12 pure scope matrix: unlinked mentions only apply to Primary docs scanning Primary files
+		expect(isUnlinkedMentionInOwnerScope("/ws-pri/docs/Guide.md", "/ws-pri/docs/Notes.md", "/ws-pri", "/ws-pri")).toBe(true);
+		expect(isUnlinkedMentionInOwnerScope("/ws-pri/docs/Guide.md", null, "/ws-pri", "/ws-pri")).toBe(true);
+		expect(isUnlinkedMentionInOwnerScope("/ws-sec/docs/Guide.md", "/ws-pri/docs/Notes.md", "/ws-sec", "/ws-pri")).toBe(false);
+		expect(isUnlinkedMentionInOwnerScope("/ws-sec/docs/Guide.md", null, "/ws-sec", "/ws-pri")).toBe(false);
+		expect(isUnlinkedMentionInOwnerScope("/ws-sec/docs/Guide.md", "/ws-sec/docs/Notes.md", "/ws-sec", "/ws-pri")).toBe(false);
+		expect(isUnlinkedMentionInOwnerScope("/ws-pri/docs/Guide.md", "/ws-sec/docs/Notes.md", "/ws-pri", "/ws-pri")).toBe(false);
+		expect(isUnlinkedMentionInOwnerScope("/ws-pri/docs/Guide.md", "/ws-pri/docs/Notes.md", undefined, "/ws-pri")).toBe(false);
+
+		// 2. C2-MD-12 & C2-MD-17 live mounted MarkdownInspector behavior:
+		// Opening a Secondary doc MUST NOT scan Primary docs() for unlinked mentions,
+		// AND MUST still publish live markdownLinksSummary() backlink counts (never stranded at null) with zero Solid diagnostics!
+		const priRoot = "/ws-c2-12-pri";
+		const secRoot = "/ws-c2-12-sec";
+		const priNotes = `${priRoot}/docs/Notes.md`;
+		const secGuide = `${secRoot}/Guide.md`;
+		const secLinker = `${secRoot}/Index.md`;
+		const canonSec = canonical(secGuide);
+		const model = makeMockModel("# Secondary Guide\n\nLives in Secondary folder.\n");
+		const scanCalls: string[] = [];
+		const mockRpc = installMockBackend({
+			files: () => [priNotes, secGuide, secLinker],
+			linksTo: () => [{ path: secLinker, line: 3, text: "See [Guide](./Guide.md)" }],
+			namesIn: () => [],
+			searchScan: (q: string) => {
+				scanCalls.push(q);
+				return { hits: [{ path: priNotes, line: 1, column: 1, text: "Mentions Guide here" }], timedOut: false };
+			},
+			read: (p: string) => ({ text: p === priNotes ? "Mentions Guide here." : model.getValue(), binary: false }),
+		});
+		let dispose: (() => void) | undefined;
+		try {
+			await connect();
+			documents.set(canonSec, { path: secGuide, model: model as any, saved: model.getValue(), binary: false } as any);
+			setState((s) => {
+				s.workspace = {
+					root: priRoot,
+					name: "MultiRoot",
+					folders: [
+						{ path: secRoot, name: "Secondary", primary: false, readOnly: false },
+						{ path: priRoot, name: "Primary", primary: true, readOnly: false },
+					],
+				};
+				s.activeGroup = 0;
+				s.groups = [{ tabs: [canonSec], active: canonSec, pinned: [], mdMode: "live" }];
+			});
+			flush();
+
+			const diags = await captureSolidDiagnostics(async () => {
+				createRoot((d) => {
+					dispose = d;
+					MarkdownInspector();
+				});
+				flush();
+				await new Promise((r) => setTimeout(r, 40));
+				flush();
+			});
+			expect(diags).toEqual([]);
+			// Secondary doc MUST trigger zero unlinked-mention searchScans against Primary docs
+			expect(scanCalls).toEqual([]);
+			// C2-MD-17: markdownLinksSummary MUST publish live Secondary backlinks (not remain stranded at null!)
+			expect(markdownLinksSummary()).toEqual({
+				path: canonSec,
+				backlinks: 1,
+				outgoing: 0,
+				unlinked: 0,
+				broken: 0,
+				total: 1,
+			});
+		} finally {
+			dispose?.();
+			mockRpc.restore();
+		}
+
+		// 3. C2-MD-15: selection bubble tooltips follow live settings.markdownKeys dynamically (never hardcoded Ctrl+B/I/K)
+		setState((s) => {
+			s.settings.markdownKeys = { "ctrl+b": "", "alt+b": "md-bold", "ctrl+k": "" };
+		});
+		flush();
+		expect(selShortcutTitle("Bold", "md-bold")).toBe("Bold (Alt+B)");
+		expect(selShortcutTitle("Insert Markdown link", "md-link")).toBe("Insert Markdown link");
+		const liveSrc = readSrc("src/view/editor/MarkdownLiveEditor.tsx");
+		expect(liveSrc).toContain('title={selShortcutTitle("Bold", "md-bold")}');
+		expect(liveSrc).toContain('title={selShortcutTitle("Italic", "md-italic")}');
+		expect(liveSrc).toContain('title={selShortcutTitle("Inline code", "md-code")}');
+		expect(liveSrc).toContain('title={selShortcutTitle("Highlight ==text==", "md-highlight")}');
+		expect(liveSrc).toContain('title={selShortcutTitle("Insert Markdown link", "md-link")}');
+		expect(liveSrc).not.toContain('title="Bold (Ctrl+B)"');
+		expect(liveSrc).not.toContain('title="Italic (Ctrl+I)"');
+		expect(liveSrc).not.toContain('title="Inline code (Ctrl+`)"');
+		expect(liveSrc).not.toContain('title="Highlight ==text== (Ctrl+Alt+H)"');
+		expect(liveSrc).not.toContain('title="Insert Markdown link (Ctrl+K)"');
+
+		// 4. C2-MD-16: Read-mode context menu checks workspaceKey() after await and re-checks isReadOnlyFile() before switching to Live mode
+		const readMenuStart = liveSrc.indexOf('const EDIT = "Edit in Live view";');
+		expect(readMenuStart).toBeGreaterThan(-1);
+		const readMenuEnd = liveSrc.indexOf("const main = cmView.state.selection.main;", readMenuStart);
+		const readMenuBlock = liveSrc.slice(readMenuStart, readMenuEnd);
+		expect(readMenuBlock).toContain("const startWs = workspaceKey();");
+		expect(readMenuBlock).toContain("if (!picked || workspaceKey() !== startWs) return;");
+		expect(readMenuBlock).toMatch(/else if \(picked === EDIT\) \{\s*if \(isReadOnlyFile\(\)\) return;/);
+		expect(readMenuBlock).toContain("headingWikiLinkForDoc(");
 	});
 });

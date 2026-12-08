@@ -579,8 +579,12 @@ describe("B5-2 — a bulk change and a document that cannot be read", () => {
 
 	test("each of the four bulk changes counts what is raised as failed, and says \"already had\" only when nothing failed (source read: the loops are the panel's)", () => {
 		const src = readSrc("../src/view/panels/Docs.tsx");
-		// Each loop: an edit that is raised is counted and named.
-		expect(src.match(/\} catch \(e: any\) \{\n\t+failed\+\+;\n\t+notify\(`Could not update \$\{baseName\(doc\.path\)\}: \$\{e\?\.message \?\? e\}`, "error"\);/g)).toHaveLength(4);
+		// Each loop: an edit that is raised is counted and named (aborting silently if workspace switched mid-await).
+		expect(
+			src.match(
+				/\} catch \(e: any\) \{\n(?:\t+if \(!sameWorkspace\([^)]+\)\) break;\n)?\t+failed\+\+;\n\t+notify\(`Could not update \$\{baseName\(doc\.path\)\}: \$\{e\?\.message \?\? e\}`, "error"\);/g,
+			),
+		).toHaveLength(4);
 		// And "already had" is said only of a selection none of whose documents failed.
 		for (const already of ['notify("Selected documents already had that status.");', "notify(`Selected documents already have #${tag}.`);", 'notify("Selected documents already had that release.");', 'notify(`Selected documents already had ${field}: "${value}".`);']) {
 			const at = src.indexOf(already);

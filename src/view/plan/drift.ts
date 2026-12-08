@@ -1,13 +1,13 @@
 // Reads what the chart is compared with: each built script's procedures and calls, from the
 // server. Run by the plan's check, with no agent and no cost. What it finds is a report only:
 // the code may well be right (ADR 0005).
-import { createStore } from "solid-js";
+import { createStore, untrack } from "solid-js";
 import { backend } from "../backend";
 import { monaco } from "../editor/monaco";
 import { flatRegions } from "../editor/regions";
 import { session } from "../lsp/session";
-import { canonical, documents, notify, openFile, state } from "../state";
-import { baseName, joinPath, relativeTo } from "../../shared/paths";
+import { canonical, documents, notify, onWorkspaceFullReset, openFile, state, workspaceKey } from "../state";
+import { baseName, isInside, joinPath, relativeTo, resolvePath } from "../../shared/paths";
 import { manualPlanDrift, planTargetsOf, stageRegionDrift } from "./assist";
 import { lastPart, procedureBodySpan, scriptEntrySpan } from "./build";
 import { builtOf, driftOf, type BuiltUnit, type Drift, type Reading } from "./built";
@@ -20,14 +20,25 @@ export type DriftState = { items: Drift[]; moved: Record<string, string>; checke
 const EMPTY: DriftState = { items: [], moved: {}, checked: false };
 const [drifts, setDrifts] = createStore<Record<string, DriftState>>({});
 const driftSeq = new Map<string, number>();
+let driftWsEpoch = 0;
+
+onWorkspaceFullReset(() => {
+	driftWsEpoch += 1;
+	driftSeq.clear();
+	setDrifts((s) => {
+		for (const key of Object.keys(s)) delete s[key];
+	});
+});
 
 const bumpDriftSeq = (uri: string) => {
 	const next = (driftSeq.get(uri) ?? 0) + 1;
 	driftSeq.set(uri, next);
 	return next;
 };
-const isDriftCurrent = (uri: string, seq: number, root: string) =>
-	driftSeq.get(uri) === seq && state.workspace?.root === root;
+const isWsCurrent = (root: string, wsKey: string | null, epoch: number) =>
+	untrack(() => state.workspace?.root === root && workspaceKey() === wsKey) && driftWsEpoch === epoch;
+const isDriftCurrent = (uri: string, seq: number, root: string, wsKey: string | null, epoch: number) =>
+	driftSeq.get(uri) === seq && isWsCurrent(root, wsKey, epoch);
 
 /** Keyed by the plan's URI, as findings are. */
 export const driftFor = (uri: string | undefined): DriftState => (uri && drifts[uri]) || EMPTY;
@@ -51,6 +62,16 @@ export const resolvePlanScriptPath = (root: string, script: string): string => {
 	return isAbsoluteScript(trimmed) ? trimmed : joinPath(root, trimmed);
 };
 
+/** Resolves a relative linked-doc reference strictly inside `root`, rejecting absolute paths and `..` traversal escapes. */
+export function resolveLinkedDocPath(root: string, ref: string): string | null {
+	const trimmed = ref.trim();
+	if (!trimmed || trimmed.includes("\0")) return null;
+	if (/^[a-zA-Z]:/.test(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("\\")) return null;
+	const full = resolvePath(root, trimmed);
+	if (!isInside(root, full) || !relativeTo(root, full)) return null;
+	return full;
+}
+
 export const scriptUri = (script: string, root = state.workspace?.root) =>
 	root ? monaco.Uri.file(resolvePlanScriptPath(root, script)).toString() : "";
 
@@ -61,27 +82,28 @@ export async function readingOf(script: string, root = state.workspace?.root): P
 }
 
 /** Reads `/* region <Stage>;` names for an SSL script via starlims-lsp DocumentSymbols (ADR 0003). */
-async function readScriptRegions(script: string, root: string): Promise<string[] | null> {
-	if (state.workspace?.root !== root || !/\.(ssl|srvscr)$/i.test(script)) return null;
+async function readScriptRegions(script: string, root: string, wsKey: string | null, epoch: number): Promise<string[] | null> {
+	if (!isWsCurrent(root, wsKey, epoch) || !/\.(ssl|srvscr)$/i.test(script)) return null;
 	const full = resolvePlanScriptPath(root, script);
-	const openModel = (documents.get(canonical(full)) ?? documents.get(full))?.model;
-	if (openModel) {
-		const syms = await withTimeout(session.documentSymbols(openModel).catch(() => null), 4000, null);
-		return state.workspace?.root === root && syms ? flatRegions(syms).map((r) => r.symbol.name) : null;
+	const openDoc = documents.get(canonical(full)) ?? documents.get(full);
+	if (openDoc) {
+		if (openDoc.binary || openDoc.model.isDisposed()) return null;
+		const syms = await withTimeout(session.documentSymbols(openDoc.model).catch(() => null), 4000, null);
+		return isWsCurrent(root, wsKey, epoch) && syms ? flatRegions(syms).map((r) => r.symbol.name) : null;
 	}
 	const text = await readWorkspaceText(script, root);
-	if (text === null || state.workspace?.root !== root) return null;
+	if (text === null || !isWsCurrent(root, wsKey, epoch)) return null;
 	const syms = await withTimeout(session.scratchSymbols(text).catch(() => null), 4000, null);
-	return state.workspace?.root === root && syms ? flatRegions(syms).map((r) => r.symbol.name) : null;
+	return isWsCurrent(root, wsKey, epoch) && syms ? flatRegions(syms).map((r) => r.symbol.name) : null;
 }
 
-async function collectTargetRegions(scripts: readonly string[], root: string): Promise<{ regions: Set<string>; checked: string[] }> {
+async function collectTargetRegions(scripts: readonly string[], root: string, wsKey: string | null, epoch: number): Promise<{ regions: Set<string>; checked: string[] }> {
 	const regions = new Set<string>();
 	const checked: string[] = [];
 	for (const script of new Set(scripts)) {
-		if (state.workspace?.root !== root) break;
-		const found = await readScriptRegions(script, root);
-		if (state.workspace?.root !== root) break;
+		if (!isWsCurrent(root, wsKey, epoch)) break;
+		const found = await readScriptRegions(script, root, wsKey, epoch);
+		if (!isWsCurrent(root, wsKey, epoch)) break;
 		if (found === null) continue;
 		checked.push(script);
 		for (const name of found) regions.add(name);
@@ -90,7 +112,9 @@ async function collectTargetRegions(scripts: readonly string[], root: string): P
 }
 
 export async function readDrift(uri: string, plan: Plan): Promise<Drift[]> {
-	const root = state.workspace?.root;
+	const root = untrack(() => state.workspace?.root);
+	const wsKey = untrack(() => workspaceKey());
+	const epoch = driftWsEpoch;
 	const seq = bumpDriftSeq(uri);
 	if (!root) {
 		setDrift(uri, EMPTY);
@@ -103,13 +127,13 @@ export async function readDrift(uri: string, plan: Plan): Promise<Drift[]> {
 	if (!built?.units.length) {
 		const sslTargets = targets.filter((t) => /\.(ssl|srvscr)$/i.test(t));
 		if (!sslTargets.length) {
-			if (isDriftCurrent(uri, seq, root)) setDrift(uri, { items: [], moved: {}, checked: true });
+			if (isDriftCurrent(uri, seq, root, wsKey, epoch)) setDrift(uri, { items: [], moved: {}, checked: true });
 			return [];
 		}
 		const existingTargets: string[] = [];
 		for (const script of sslTargets) {
 			const text = await readWorkspaceText(script, root);
-			if (!isDriftCurrent(uri, seq, root)) return [];
+			if (!isDriftCurrent(uri, seq, root, wsKey, epoch)) return [];
 			if (text !== null) existingTargets.push(script);
 		}
 		if (!existingTargets.length) {
@@ -120,14 +144,14 @@ export async function readDrift(uri: string, plan: Plan): Promise<Drift[]> {
 		if (session.supports("ssl/callGraph")) {
 			for (const script of existingTargets) {
 				const reading = await readingOf(script, root);
-				if (!isDriftCurrent(uri, seq, root)) return [];
+				if (!isDriftCurrent(uri, seq, root, wsKey, epoch)) return [];
 				// Script exists on disk/editor, so a null reading means the LSP is still indexing.
 				if (!reading) return driftFor(uri).items;
 				readings.set(script, reading);
 			}
 		}
-		const regionInfo = plan.groups.length ? await collectTargetRegions(existingTargets, root) : { regions: new Set<string>(), checked: [] };
-		if (!isDriftCurrent(uri, seq, root)) return [];
+		const regionInfo = plan.groups.length ? await collectTargetRegions(existingTargets, root, wsKey, epoch) : { regions: new Set<string>(), checked: [] };
+		if (!isDriftCurrent(uri, seq, root, wsKey, epoch)) return [];
 		const items = manualPlanDrift(
 			plan,
 			readings,
@@ -142,7 +166,7 @@ export async function readDrift(uri: string, plan: Plan): Promise<Drift[]> {
 	const supportsCallGraph = session.supports("ssl/callGraph");
 	for (const script of new Set(built.units.map((u) => u.script))) {
 		const text = await readWorkspaceText(script, root);
-		if (!isDriftCurrent(uri, seq, root)) return [];
+		if (!isDriftCurrent(uri, seq, root, wsKey, epoch)) return [];
 		// Missing / deleted script: record null reading so driftOf reports "gone" + checked: true (no infinite polling).
 		if (text === null) {
 			readings.set(script, null);
@@ -150,7 +174,7 @@ export async function readDrift(uri: string, plan: Plan): Promise<Drift[]> {
 		}
 		if (!supportsCallGraph) continue;
 		const reading = await readingOf(script, root);
-		if (!isDriftCurrent(uri, seq, root)) return [];
+		if (!isDriftCurrent(uri, seq, root, wsKey, epoch)) return [];
 		// Script exists, so a null reading means the LSP is still indexing.
 		if (!reading) return driftFor(uri).items;
 		readings.set(script, reading);
@@ -160,8 +184,8 @@ export async function readDrift(uri: string, plan: Plan): Promise<Drift[]> {
 		const items: Drift[] = [];
 		if (plan.groups.length) {
 			const regionScripts = [...new Set([...targets, ...built.units.map((u) => u.script)])];
-			const regionInfo = await collectTargetRegions(regionScripts, root);
-			if (!isDriftCurrent(uri, seq, root)) return [];
+			const regionInfo = await collectTargetRegions(regionScripts, root, wsKey, epoch);
+			if (!isDriftCurrent(uri, seq, root, wsKey, epoch)) return [];
 			if (regionInfo.checked.length) items.push(...stageRegionDrift(plan, regionInfo.regions, regionInfo.checked));
 		}
 		setDrift(uri, { items, moved: {}, checked: true });
@@ -173,13 +197,13 @@ export async function readDrift(uri: string, plan: Plan): Promise<Drift[]> {
 		if (!supportsCallGraph && !readings.has(unit.script)) continue;
 		if (readings.get(unit.script)?.procedures.some((p) => p.name.toLowerCase() === unit.name.toLowerCase())) continue;
 		const symbols = await session.workspaceSymbols(unit.name).catch(() => []);
-		if (!isDriftCurrent(uri, seq, root)) return [];
+		if (!isDriftCurrent(uri, seq, root, wsKey, epoch)) return [];
 		const found = symbols.find((s) => s.name.toLowerCase() === unit.name.toLowerCase() && (s.kind === 6 || s.kind === 12));
 		if (!found) continue;
 		const script = relativeTo(root, monaco.Uri.parse(found.location.uri).fsPath).replace(/\\/g, "/");
 		if (script === unit.script || script.startsWith(".ssl-studio")) continue;
 		const reading = readings.get(script) ?? (await readingOf(script, root));
-		if (!isDriftCurrent(uri, seq, root)) return [];
+		if (!isDriftCurrent(uri, seq, root, wsKey, epoch)) return [];
 		if (!reading) continue;
 		readings.set(script, reading);
 		moved[unit.name] = script;
@@ -187,8 +211,8 @@ export async function readDrift(uri: string, plan: Plan): Promise<Drift[]> {
 	const items = driftOf(plan, readings, moved);
 	if (plan.groups.length) {
 		const regionScripts = [...new Set([...targets, ...built.units.map((u) => moved[u.name] ?? u.script)])];
-		const regionInfo = await collectTargetRegions(regionScripts, root);
-		if (!isDriftCurrent(uri, seq, root)) return [];
+		const regionInfo = await collectTargetRegions(regionScripts, root, wsKey, epoch);
+		if (!isDriftCurrent(uri, seq, root, wsKey, epoch)) return [];
 		if (regionInfo.checked.length) {
 			items.push(...stageRegionDrift(plan, regionInfo.regions, regionInfo.checked));
 		}
@@ -199,11 +223,13 @@ export async function readDrift(uri: string, plan: Plan): Promise<Drift[]> {
 
 /** Follows a link from the chart to the code. */
 export async function openProcedure(uri: string | undefined, unit: BuiltUnit) {
-	const root = state.workspace?.root;
+	const root = untrack(() => state.workspace?.root);
+	const wsKey = untrack(() => workspaceKey());
+	const epoch = driftWsEpoch;
 	if (!root) return;
-	const script = driftFor(uri).moved[unit.name] ?? unit.script;
+	const script = untrack(() => driftFor(uri).moved[unit.name]) ?? unit.script;
 	const line = (await readingOf(script, root))?.procedures.find((p) => p.name.toLowerCase() === unit.name.toLowerCase())?.line;
-	if (state.workspace?.root !== root) return;
+	if (!isWsCurrent(root, wsKey, epoch)) return;
 	if (!line) return notify(`${unit.name} is not in ${script} now.`);
 	await openFile(resolvePlanScriptPath(root, script), { reveal: { line } });
 }
@@ -213,7 +239,7 @@ export type ProcedurePreview = { name: string; script: string; line: number; end
 
 /** Opens a workspace-relative script path, optionally revealing a 1-based line. */
 export async function openScript(script: string, line?: number) {
-	const root = state.workspace?.root;
+	const root = untrack(() => state.workspace?.root);
 	if (!root || !script.trim()) return;
 	await openFile(resolvePlanScriptPath(root, script), line ? { reveal: { line } } : undefined);
 }
@@ -235,14 +261,16 @@ const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<
 
 /** Resolves a procedure, script, or data-source reference (e.g. DueDates.DueRules.RuleFor or src/DueDates/Holidays.ds) via starlims-lsp. */
 export async function resolveReference(ref: string): Promise<ResolvedRef | null> {
-	const root = state.workspace?.root;
+	const root = untrack(() => state.workspace?.root);
+	const wsKey = untrack(() => workspaceKey());
+	const epoch = driftWsEpoch;
 	const raw = ref.trim();
 	if (!root || !raw) return null;
 
 	// Explicit relative path or file extension (e.g. src/DueDates/Holidays.ds, Sample/Release.ssl).
 	if (raw.includes("/") || raw.includes("\\") || /\.(ssl|srvscr|ds)$/i.test(raw)) {
 		const files = await backend.files().catch(() => [] as string[]);
-		if (state.workspace?.root !== root) return null;
+		if (!isWsCurrent(root, wsKey, epoch)) return null;
 		const clean = raw.replace(/\\/g, "/").replace(/^\.?\/+/, "").toLowerCase();
 		const targetFile = files.find((f) => {
 			const rel = relativeTo(root, f).replace(/\\/g, "/").toLowerCase();
@@ -263,7 +291,7 @@ export async function resolveReference(ref: string): Promise<ResolvedRef | null>
 	const qualifiers = parts.slice(0, -1).map((p) => p.toLowerCase());
 	const qualPath = qualifiers.join("/");
 	const symbols = await withTimeout(session.workspaceSymbols(shortName).catch(() => []), 4000, []);
-	if (state.workspace?.root !== root) return null;
+	if (!isWsCurrent(root, wsKey, epoch)) return null;
 	const matches = symbols
 		.filter((s) => s.name.toLowerCase() === shortName.toLowerCase())
 		.map((s) => {
@@ -293,7 +321,7 @@ export async function resolveReference(ref: string): Promise<ResolvedRef | null>
 	}
 	// Dotted script, data source, or qualified procedure path (e.g. DueDates.Holidays, DueDates.SaveDueDates, DueDates.DueRules.RuleFor).
 	const files = await backend.files().catch(() => [] as string[]);
-	if (state.workspace?.root !== root) return null;
+	if (!isWsCurrent(root, wsKey, epoch)) return null;
 	const candidates = [parts.join("/"), stripped, ...(parts.length >= 3 ? [parts.slice(0, -1).join("/")] : [])];
 	for (const base of candidates) {
 		const lowerBase = base.replace(/\\/g, "/").toLowerCase();
@@ -319,16 +347,24 @@ export async function resolveReference(ref: string): Promise<ResolvedRef | null>
 
 /** Resolves and opens a procedure or script reference in the editor. */
 export async function openReference(ref: string) {
+	const root = untrack(() => state.workspace?.root);
+	const wsKey = untrack(() => workspaceKey());
+	const epoch = driftWsEpoch;
+	if (!root) return;
 	const found = await resolveReference(ref);
+	if (!isWsCurrent(root, wsKey, epoch)) return;
 	if (!found) return notify(`Could not locate ${ref} in this workspace.`);
 	await openScript(found.script, found.line);
 }
 
-async function readWorkspaceText(script: string, root = state.workspace?.root): Promise<string | null> {
+async function readWorkspaceText(script: string, root = untrack(() => state.workspace?.root)): Promise<string | null> {
 	if (!root) return null;
 	const full = resolvePlanScriptPath(root, script);
-	const open = (documents.get(canonical(full)) ?? documents.get(full))?.model.getValue();
-	if (open !== undefined) return open;
+	const openDoc = documents.get(canonical(full)) ?? documents.get(full);
+	if (openDoc) {
+		if (openDoc.binary || openDoc.model.isDisposed()) return null;
+		return openDoc.model.getValue();
+	}
 	return backend.read(full).then(
 		(f) => f.text,
 		() => null,
@@ -399,31 +435,33 @@ export async function readProcedurePreview(
 	uri: string | undefined,
 	target: { name: string; script?: string; hintScript?: string },
 ): Promise<ProcedurePreview | null> {
-	const root = state.workspace?.root;
+	const root = untrack(() => state.workspace?.root);
+	const wsKey = untrack(() => workspaceKey());
+	const epoch = driftWsEpoch;
 	const rawName = target.name.trim();
 	if (!root || !rawName) return null;
 	const strippedName = rawName.replace(/\.(ssl|srvscr|ds)$/i, "");
 	const shortName = strippedName.split(/[./\\]/).filter(Boolean).at(-1) ?? lastPart(rawName);
-	let script = target.script ? (driftFor(uri).moved[target.name] ?? target.script) : undefined;
+	let script = target.script ? (untrack(() => driftFor(uri).moved[target.name]) ?? target.script) : undefined;
 
 	// For unqualified local calls (e.g. PlanDueDate inside the same script), check hintScript first.
 	if (!script && target.hintScript && !rawName.includes(".") && !rawName.includes("/") && !rawName.includes("\\")) {
 		const hintText = await readWorkspaceText(target.hintScript, root);
-		if (state.workspace?.root !== root) return null;
+		if (!isWsCurrent(root, wsKey, epoch)) return null;
 		if (hintText !== null) {
 			const hit = await findSpanInScript(hintText, shortName, false);
-			if (state.workspace?.root !== root) return null;
+			if (!isWsCurrent(root, wsKey, epoch)) return null;
 			if (hit) return { name: hit.name, script: target.hintScript, line: hit.startLine + 1, endLine: hit.endLine + 1, code: hit.code };
 		}
 	}
 
 	if (!script) {
 		const resolved = await resolveReference(rawName);
-		if (state.workspace?.root !== root || !resolved) return null;
+		if (!isWsCurrent(root, wsKey, epoch) || !resolved) return null;
 		script = resolved.script;
 	}
 	const text = await readWorkspaceText(script, root);
-	if (state.workspace?.root !== root || text === null) return null;
+	if (!isWsCurrent(root, wsKey, epoch) || text === null) return null;
 
 	// Data-source `.ds` files hold SQL/query definitions directly (not SSL `:PROCEDURE` blocks).
 	if (/\.ds$/i.test(script)) {
@@ -442,7 +480,7 @@ export async function readProcedurePreview(
 	const stem = baseName(script).replace(/\.(ssl|srvscr|ds)$/i, "").toLowerCase();
 	const isScriptEntry = stem === shortName.toLowerCase();
 	const hit = await findSpanInScript(text, shortName, isScriptEntry);
-	if (state.workspace?.root !== root) return null;
+	if (!isWsCurrent(root, wsKey, epoch)) return null;
 	if (hit) return { name: hit.name, script, line: hit.startLine + 1, endLine: hit.endLine + 1, code: hit.code };
 
 	return null;

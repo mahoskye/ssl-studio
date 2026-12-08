@@ -195,3 +195,9 @@ export const markdownKeyChanges = () => markdownOverrides(state.settings.markdow
 
 /** Markdown's keys with the user's changes: the key's name to the command on it. */
 export const markdownKeysNow = (): Record<string, string> => effectiveKeys(MARKDOWN_KEYS, markdownKeyChanges());
+
+/** Display label for a Markdown formatting command (respecting `settings.markdownKeys` overrides and platform). */
+export const markdownKeysLabel = (id: string): string | undefined => {
+	const label = keysOf(id, markdownKeysNow()).map(displayKey).join(", ");
+	return label || undefined;
+};

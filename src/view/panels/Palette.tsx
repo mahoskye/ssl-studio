@@ -7,7 +7,7 @@ import { createAsyncQuery } from "../asyncQuery";
 import { snippetAsText, TEMPLATES, type Template } from "../../shared/houseStyle";
 import { CALLOUT_PRESETS } from "../../shared/markdownEdit";
 import { createEmptyTable } from "../../shared/markdownTables";
-import { baseName, joinPath, relativeTo } from "../../shared/paths";
+import { baseName, relativeTo } from "../../shared/paths";
 import { isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
 import type { MarkdownTemplate } from "../../shared/templater";
@@ -32,7 +32,7 @@ import {
 import { recall, remember } from "../graph/canvas";
 import { buildDriftAgentDraft, openQuestions } from "../plan/assist";
 import { CODE_INDICATOR_WORDS } from "../plan/chart";
-import { driftFor } from "../plan/drift";
+import { driftFor, resolveLinkedDocPath } from "../plan/drift";
 import { addNodeDoc, nodeDocsOf, printPlan, removeNodeDoc, SHAPE_DRAG, type NodeKind, type Plan } from "../plan/model";
 import { PlanAssistant } from "../plan/PlanAssistant";
 import { NodeImplementation, PlanImplementation } from "../plan/PlanCodeDrilldown";
@@ -41,12 +41,17 @@ import "../plan/planExtra.css";
 import { NodeTests, PlanTests } from "../plan/PlanTests";
 import { assistOf, planAgentHandoffOptions } from "../plan/run";
 import { docs, isMarkdown } from "../project";
-import { activeDoc, activePath, applyText, holdsPendingEdit, isPathReadOnly, markdownMode, notify, openFile, planMode, setMarkdownMode, state, workspaceKey } from "../state";
+import { activeDoc, activePath, applyText, holdsPendingEdit, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, planMode, setMarkdownMode, state, workspaceKey } from "../state";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, loadMarkdownTemplates, manageTemplates, newNoteFromTemplate } from "../templater";
 import { IconButton, Row, RowGroup, Rows, setFolds } from "./Rows";
 import { SectionSplitter } from "./SectionSplitter";
 
 let lastHandledPlanTabSeq = 0;
+const [paletteResetEpoch, setPaletteResetEpoch] = createSignal(0);
+onWorkspaceFullReset(() => {
+	lastHandledPlanTabSeq = 0;
+	setPaletteResetEpoch((v) => v + 1);
+});
 
 /** Clamps a recalled splitter height into `[min, max]`, falling back when missing or non-numeric. */
 export function clampPaletteHeight(raw: string | null, min = 80, max = 440, fallback = 190): number {
@@ -199,7 +204,7 @@ async function ensureEditableMd() {
 		if (markdownMode(path) === "read") {
 			setMarkdownMode(path, state.settings.livePreview === false ? "source" : "live");
 			await new Promise((r) => setTimeout(r, 40));
-			if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || workspaceKey() !== startWs || activePath() !== path) return null;
+			if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || workspaceKey() !== startWs || activePath() !== path || isPathReadOnly(path)) return null;
 		}
 	}
 	const live = activeLiveEditor();
@@ -373,17 +378,29 @@ export function Palette() {
 		return path && isMarkdown(path) ? path : null;
 	};
 	const [mdTemplates] = createAsyncQuery(
-		() => (activeMdPath() ? ([state.workspace?.root ?? "", state.treeVersion, state.settings.templatesFolder ?? ""] as const) : null),
+		() => (activeMdPath() ? ([workspaceKey() ?? "", state.treeVersion, state.settings.templatesFolder ?? "", paletteResetEpoch()] as const) : null),
 		() => loadMarkdownTemplates(),
 	);
 	const [shownMd, setShownMd] = createSignal<MdPalettePreview | null>(null);
+	let paletteDisposed = false;
+	onCleanup(() => {
+		paletteDisposed = true;
+	});
 	let askedMdSnippet = "";
 	const showMdSnippet = (file: DocFile) => {
+		const startWs = untrack(wsKey);
+		const startTree = state.treeVersion;
 		askedMdSnippet = file.path;
 		setShownMd({ kind: "snippet", file, text: null, note: file.summary });
 		void snippetText(file).then(
-			(text) => askedMdSnippet === file.path && setShownMd({ kind: "snippet", file, text, note: file.summary }),
-			() => askedMdSnippet === file.path && setShownMd({ kind: "snippet", file, text: "", note: "It could not be read." }),
+			(text) => {
+				if (paletteDisposed || untrack(wsKey) !== startWs || state.treeVersion !== startTree) return;
+				if (askedMdSnippet === file.path) setShownMd({ kind: "snippet", file, text, note: file.summary });
+			},
+			() => {
+				if (paletteDisposed || untrack(wsKey) !== startWs) return;
+				if (askedMdSnippet === file.path) setShownMd({ kind: "snippet", file, text: "", note: "It could not be read." });
+			},
 		);
 	};
 	const [previewH, setPreviewH] = createSignal(clampPaletteHeight(recall("palette.preview.h"), 80, 440, 190));
@@ -514,14 +531,15 @@ export function Palette() {
 	};
 	const fixPlanDriftWithAgent = async (planPath: string, curPlan: Plan, planUri?: string, focusItems?: readonly ReturnType<typeof driftFor>["items"][number][], focusScripts?: readonly string[]) => {
 		const startRoot = snapshot(state).workspace?.root ?? "";
+		const startWs = untrack(wsKey);
 		const drift = driftFor(planUri ?? "");
 		const items = focusItems?.length ? focusItems : drift.items;
 		if (!items.length) return notify("No drift between chart and code right now.");
 		const planRel = relativeTo(startRoot, planPath).replace(/\\/g, "/");
 		const opts = await planAgentHandoffOptions(planPath, curPlan, focusScripts);
-		if (!opts || (snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		if (paletteDisposed || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || untrack(wsKey) !== startWs) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
-		if ((snapshot(state).workspace?.root ?? "") !== startRoot) return;
+		if (paletteDisposed || (snapshot(state).workspace?.root ?? "") !== startRoot || untrack(wsKey) !== startWs) return;
 		openAgentWithDraft(buildDriftAgentDraft(curPlan, items, { planLabel: planRel }), opts);
 	};
 	const setPlanTab = (tab: "design" | "assistant") => {
@@ -537,24 +555,36 @@ export function Palette() {
 		},
 	);
 	const snippetCache = new Map<string, string>();
-	const wsRoot = createMemo(() => state.workspace?.root);
+	const wsKey = createMemo(() => `${workspaceKey() ?? ""}\0${paletteResetEpoch()}`);
 	createEffect(
-		() => `${wsRoot() ?? ""}:${state.treeVersion}`,
+		() => `${wsKey()}:${state.treeVersion}`,
 		() => {
 			snippetCache.clear();
 		},
 		{ defer: true },
 	);
 	createEffect(
-		() => wsRoot(),
+		() => wsKey(),
 		() => {
 			asked = "";
 			askedMdSnippet = "";
 			snippetCache.clear();
 			setShown(null);
 			setShownMd(null);
+			setDocPickerOpen(false);
+			setDocPickerQuery("");
+			setDocPickerIdx(0);
 		},
 		{ defer: true },
+	);
+	createEffect(
+		() => Boolean(activePlanBridge()?.readOnly()),
+		(ro) => {
+			if (!ro) return;
+			setDocPickerOpen(false);
+			setDocPickerQuery("");
+			setDocPickerIdx(0);
+		},
 	);
 	const commitOnEnter = (e: KeyboardEvent) => {
 		// Not the Enter that takes an input method's candidate (as Escape below leaves one alone): that one belongs
@@ -728,14 +758,20 @@ export function Palette() {
 	/** A snippet's text is read when it is pointed at: the row asked for last is the one shown. */
 	let asked = "";
 	const showSnippet = (file: DocFile) => {
+		const startWs = untrack(wsKey);
+		const startTree = state.treeVersion;
 		asked = file.path;
 		const label = file.title || file.name;
 		void snippetText(file).then(
 			(text) => {
+				if (paletteDisposed || untrack(wsKey) !== startWs || state.treeVersion !== startTree) return;
 				snippetCache.set(file.path, text);
 				if (asked === file.path) setShown({ label, note: file.summary, text, path: file.path });
 			},
-			() => asked === file.path && setShown({ label, note: "It could not be read.", text: "", path: file.path }),
+			() => {
+				if (paletteDisposed || untrack(wsKey) !== startWs) return;
+				if (asked === file.path) setShown({ label, note: "It could not be read.", text: "", path: file.path });
+			},
 		);
 	};
 	const copy = async (text: string) => {
@@ -1454,7 +1490,12 @@ export function Palette() {
 																				<button
 																					type="button"
 																					class="plan-sched-btn"
-																					title="Implement this plan with Agent or run the plan doc build"
+																					disabled={Boolean(plan.buildPlanDisabled?.())}
+																					title={
+																						plan.buildPlanDisabled?.()
+																							? "Unlock the read-only folder to run the plan doc build"
+																							: "Implement this plan with Agent or run the plan doc build"
+																					}
 																					onClick={() => plan.triggerScheduledBuild({ kind: "plan", label: curPlan().title || "this plan" })}
 																				>
 																					<Icon name="tools" />
@@ -1488,6 +1529,7 @@ export function Palette() {
 																				activePathIndex={plan.activePathIndex()}
 																				open={planTestsOpen()}
 																				readOnly={plan.readOnly()}
+																				writeTestsDisabled={plan.writeTestsDisabled?.()}
 																				onToggle={() => setPlanTestsOpen((o) => !o)}
 																				onHighlightPath={(idx) => plan.setActivePathIndex(idx)}
 																				onStepPath={(by) => plan.stepActivePath(by)}
@@ -1586,11 +1628,23 @@ export function Palette() {
 																};
 																const openLinkedDoc = (item: { ref: string; doc: DocFile | null }) => {
 																	if (item.doc) return void openFile(item.doc.path);
-																	if (state.workspace?.root) {
-																		const full = joinPath(state.workspace.root, item.ref);
+																	const root = state.workspace?.root;
+																	if (root) {
+																		const full = resolveLinkedDocPath(root, item.ref);
+																		if (!full) {
+																			notify(`Linked document "${item.ref}" is outside this workspace.`, "error");
+																			return;
+																		}
+																		const startWs = untrack(wsKey);
 																		void backend.read(full).then(
-																			() => void openFile(full),
-																			() => notify(`Linked document "${item.ref}" was not found in this workspace.`),
+																			() => {
+																				if (paletteDisposed || untrack(wsKey) !== startWs) return;
+																				void openFile(full);
+																			},
+																			() => {
+																				if (paletteDisposed || untrack(wsKey) !== startWs) return;
+																				notify(`Linked document "${item.ref}" was not found in this workspace.`);
+																			},
 																		);
 																		return;
 																	}

@@ -8,6 +8,11 @@ import type { EditorView } from "@codemirror/view";
 import type { LiveEditorHandle } from "../src/view/editor/liveBridge";
 
 // Minimal headless browser & Monaco shims so editor modules load cleanly under Bun tests.
+const R4A_GLOBAL_KEYS = ["window", "document", "location", "self", "Event"] as const;
+const savedR4aGlobals = new Map<string, PropertyDescriptor | undefined>();
+for (const key of R4A_GLOBAL_KEYS) {
+	savedR4aGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+}
 if (typeof (globalThis as any).window === "undefined") {
 	(globalThis as any).window = {
 		Error,
@@ -594,4 +599,11 @@ describe("Round 4A — markdownFoldService 3,000-line performance & block widget
 		});
 		expect(decos3).toEqual([[st3.doc.line(3).from, st3.doc.line(4).to]]);
 	});
+});
+
+afterAll(() => {
+	for (const [key, desc] of savedR4aGlobals) {
+		if (desc) Object.defineProperty(globalThis, key, desc);
+		else delete (globalThis as any)[key];
+	}
 });

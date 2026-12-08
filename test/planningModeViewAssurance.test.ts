@@ -1,6 +1,7 @@
-// View-layer runtime, bridge, automation, Read-Only, multi-root, paid-model,
-// 27-theme WCAG AA contrast, and source-invariant assurance tests for
-// Planning Mode & Flowcharts (docs/features/planning-mode-and-flowcharts.md).
+// View-layer runtime, real Solid 2.0.3 createRoot mounted diagnostics, bridge,
+// automation, Read-Only, multi-root, paid-model, 27-theme WCAG AA contrast,
+// and adversarial assurance tests for Planning Mode & Flowcharts
+// (docs/features/planning-mode-and-flowcharts.md).
 import { afterAll, describe, expect, mock, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -8,25 +9,17 @@ import { createRoot, createSignal, flush, snapshot } from "solid-js";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { checkTables } from "../src/shared/docTables";
 import { allOklchThemes } from "../src/shared/oklchTheme";
-import type { Workspace } from "../src/shared/protocol";
+import { DEFAULT_SETTINGS, type Workspace } from "../src/shared/protocol";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
 
-// --- Save original globals for clean cross-file isolation --------------------
-const origStorage = (globalThis as any).localStorage;
-const origWindow = (globalThis as any).window;
-const origDocument = (globalThis as any).document;
-const origSelf = (globalThis as any).self;
-const origLocation = (globalThis as any).location;
+// --- Save original global descriptors for clean 3-OS cross-file isolation ----
+const SHIM_KEYS = ["localStorage", "window", "document", "self", "location", "WebSocket"] as const;
+const savedGlobalDescriptors = new Map<string, PropertyDescriptor | undefined>();
+for (const key of SHIM_KEYS) savedGlobalDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
 
 const storage = new Map<string, string>();
-const hadLocalStorage = typeof origStorage !== "undefined";
-const hadWindow = typeof origWindow !== "undefined";
-const hadDocument = typeof origDocument !== "undefined";
-const hadSelf = typeof origSelf !== "undefined";
-const hadLocation = typeof origLocation !== "undefined";
-
-if (!hadLocalStorage) {
+if (typeof (globalThis as any).localStorage === "undefined") {
 	(globalThis as any).localStorage = {
 		getItem: (k: string) => storage.get(k) ?? null,
 		setItem: (k: string, v: string) => void storage.set(k, String(v)),
@@ -34,7 +27,7 @@ if (!hadLocalStorage) {
 		clear: () => storage.clear(),
 	};
 }
-if (!hadWindow) {
+if (typeof (globalThis as any).window === "undefined") {
 	(globalThis as any).window = {
 		Error,
 		Map,
@@ -51,7 +44,7 @@ if (!hadWindow) {
 	if (!(globalThis as any).window.Map) (globalThis as any).window.Map = Map;
 	if (!(globalThis as any).window.Set) (globalThis as any).window.Set = Set;
 }
-if (!hadDocument) {
+if (typeof (globalThis as any).document === "undefined") {
 	(globalThis as any).document = {
 		documentElement: { dataset: {}, style: {} },
 		head: { appendChild() {} },
@@ -71,8 +64,8 @@ if (!hadDocument) {
 	if (!(globalThis as any).document.removeEventListener) (globalThis as any).document.removeEventListener = () => {};
 	if (typeof (globalThis as any).document.querySelectorAll !== "function") (globalThis as any).document.querySelectorAll = () => [];
 }
-if (!hadSelf) (globalThis as any).self = globalThis;
-if (!hadLocation) (globalThis as any).location = (globalThis as any).window.location;
+if (typeof (globalThis as any).self === "undefined") (globalThis as any).self = globalThis;
+if (typeof (globalThis as any).location === "undefined") (globalThis as any).location = (globalThis as any).window.location;
 
 const makeUri = (scheme: string, fsPath: string) => {
 	const normalized = fsPath.replace(/\\/g, "/");
@@ -178,6 +171,7 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 		},
 		setModelMarkers() {},
 		getModelMarkers: () => [],
+		getModels: () => [],
 		defineTheme() {},
 		setTheme() {},
 	}),
@@ -195,9 +189,16 @@ const between = (src: string, start: string, end: string) => {
 
 // Runtime mocks for backend / dialogs / agent so automation tests NEVER touch paid models or disk
 let chooseAnswer: string | null = null;
+let askHandler: ((title: string, initial?: string) => Promise<string | null> | string | null) | null = null;
+let chooseHandler: ((title: string, choices?: readonly string[]) => Promise<string | null> | string | null) | null = null;
+let quickPickHandler: ((opts: any) => Promise<any> | any) | null = null;
+let onHistoryKeepHook: ((path: string) => Promise<void> | void) | null = null;
+let onAgentAskHook: (() => Promise<void> | void) | null = null;
+let openWorkspaceResult: Workspace | null = null;
 const chooseCalls: string[] = [];
 const askDialogCalls: string[] = [];
 const writeCalls: { path: string; text: string }[] = [];
+const historyKeepCalls: string[] = [];
 const searchScanHits: { path: string; line: number; text: string }[] = [];
 const diskFiles = new Map<string, string>();
 let agentAskCalls = 0;
@@ -206,27 +207,33 @@ let agentSkills: { id: string }[] = [{ id: "ssl-unit-test" }, { id: "ssl-new-pro
 let agentReplyText = "";
 
 mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
-	ask: async (title: string) => {
+	ask: async (title: string, initial?: string) => {
 		askDialogCalls.push(title);
+		if (askHandler) return await askHandler(title, initial);
 		return "1";
 	},
-	choose: async (title: string) => {
+	choose: async (title: string, choices?: readonly string[]) => {
 		chooseCalls.push(title);
+		if (chooseHandler) return await chooseHandler(title, choices);
 		return chooseAnswer;
 	},
-	quickPick: async () => null,
+	quickPick: async (opts: any) => {
+		if (quickPickHandler) return await quickPickHandler(opts);
+		return null;
+	},
 	quickPickMany: async () => null,
 	browseWorkspaceFile: async () => null,
 }));
 
-const { connect } = await import("../src/view/backend");
+const { connect, disconnectForTest } = await import("../src/view/backend");
 const { agent, setAgent } = await import("../src/view/agent/store");
 const { closeReview, review } = await import("../src/view/editor/Review");
-const { canonical, documents, setState, state } = await import("../src/view/state");
+const { canonical, commitPendingEdits, documents, forgetKeptRecord, historyChanged, openWorkspaceFile, setState, state, workspaceKey } = await import("../src/view/state");
 const { monaco } = await import("../src/view/editor/monaco");
 const { session } = await import("../src/view/lsp/session");
 
-const origWebSocket = (globalThis as any).WebSocket;
+const savedWorkspace = structuredClone(snapshot(state.workspace));
+const savedSettings = structuredClone(snapshot(state.settings));
 const origSessionWorkspaceSymbols = session.workspaceSymbols;
 const origSessionScriptCalls = session.scriptCalls;
 const origSessionAnalyze = session.analyze;
@@ -265,6 +272,20 @@ class TestRpcSocket extends EventTarget {
 					writeCalls.push({ path: p, text });
 					diskFiles.set(p, text);
 					result = undefined;
+				} else if (method === "create") {
+					const p = String(args[0]);
+					if (diskFiles.has(p)) throw new Error(`EEXIST: file already exists '${p}'`);
+					diskFiles.set(p, "");
+					result = undefined;
+				} else if (method === "sizes") {
+					const out: Record<string, number> = {};
+					for (const p of (args[0] as string[]) ?? []) {
+						if (diskFiles.has(p)) out[p] = diskFiles.get(p)!.length;
+					}
+					result = out;
+				} else if (method === "trash") {
+					diskFiles.delete(String(args[0]));
+					result = undefined;
 				} else if (method === "stat") {
 					const p = String(args[0]);
 					result = diskFiles.has(p) ? { exists: true, kind: "file", size: diskFiles.get(p)!.length } : { exists: false };
@@ -273,12 +294,24 @@ class TestRpcSocket extends EventTarget {
 				} else if (method === "searchScan") {
 					result = { hits: [...searchScanHits], timedOut: false };
 				} else if (method === "historyKeep") {
+					const p = String(args[0]);
+					historyKeepCalls.push(p);
+					if (onHistoryKeepHook) await onHistoryKeepHook(p);
 					result = undefined;
+				} else if (method === "settings") {
+					result = { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+				} else if (method === "project") {
+					result = null;
+				} else if (method === "lspState") {
+					result = { state: "stopped" };
+				} else if (method === "openWorkspace") {
+					result = openWorkspaceResult;
 				} else if (method === "agent") {
 					const [sub] = args;
 					if (sub === "skills") result = agentSkills;
 					else if (sub === "ask") {
 						agentAskCalls++;
+						if (onAgentAskHook) await onAgentAskHook();
 						result = { outcome: "succeeded", text: agentReplyText, tokens: { input: 100, output: 50 }, cost: 0.01 };
 					} else if (sub === "status" || sub === "start") {
 						result = { state: agentStartState };
@@ -330,27 +363,63 @@ const {
 } = await import("../src/view/plan/run");
 const { discardRun, resetBuildRuns, reviewBuild, startBuild } = await import("../src/view/plan/buildRun");
 const { writeTests } = await import("../src/view/plan/testScript");
-const { resolvePlanScriptPath, scriptUri } = await import("../src/view/plan/drift") as any;
+const { driftFor, readDrift, resolveLinkedDocPath, resolvePlanScriptPath, resolveReference, scriptUri } = await import("../src/view/plan/drift") as any;
 const { parsePlan, printPlan } = await import("../src/view/plan/model");
 const { addQuestions, planHash, printSpec } = await import("../src/view/plan/assist");
 const { recordBuilt } = await import("../src/view/plan/built");
 const { activePlanBridge, builderRequests, pendingField, registerPlanBridge, requestPlanPaletteTab, planPaletteTabRequest } = await import("../src/view/plan/planBridge");
-const { planTextUndoAction, resolveBuilderSaveMode } = await import("../src/view/plan/PlanTextView");
-const { resolveDriftOpenAction, safeDecisionsOf } = await import("../src/view/plan/PlanAssistant");
-const { flowchartSourceRows } = await import("../src/view/commands");
+const { PlanView, planPictureSuggestedPath } = await import("../src/view/plan/PlanView");
+const { PlanTextView, planTextUndoAction, resolveBuilderSaveMode } = await import("../src/view/plan/PlanTextView");
+const { DraftAnswerInput, PlanAssistant, StuckUnitAnswerInput, resolveDriftOpenAction, safeDecisionsOf } = await import("../src/view/plan/PlanAssistant");
+const { NodeImplementation, PlanImplementation, targetsField } = await import("../src/view/plan/PlanCodeDrilldown");
+const { NodeTests, PlanTests, TestCaseList } = await import("../src/view/plan/PlanTests");
+const { Palette } = await import("../src/view/panels/Palette");
+const { recall } = await import("../src/view/graph/canvas");
+const { savePicture } = await import("../src/view/graph/picture");
+const { flowchartSourceRows, importMermaidPlanCommand, newPlanCommand } = await import("../src/view/commands");
 
-function setupPlanWorkspace(opts: { readOnly?: boolean; model?: string; localModel?: boolean; planText?: string; planDoc?: string; built?: boolean } = {}) {
+async function captureSolidDiagnostics(fn: () => void | Promise<void>): Promise<string[]> {
+	const diags: string[] = [];
+	const origWarn = console.warn;
+	const origError = console.error;
+	const inspect = (args: unknown[]) => {
+		const msg = args.map((a) => (a instanceof Error ? a.message : String(a))).join(" ");
+		if (/STRICT_READ_UNTRACKED|PRIMITIVE_IN_EFFECT_CALLBACK|REACTIVE_WRITE_IN_OWNED_SCOPE|TypeError|ReferenceError|Cannot access .* before initialization/i.test(msg)) {
+			const frame = (new Error().stack ?? "").split("\n").find((l) => l.includes("/src/"))?.trim() ?? "";
+			diags.push(frame ? `${msg} @ ${frame}` : msg);
+		}
+	};
+	console.warn = (...args: unknown[]) => inspect(args);
+	console.error = (...args: unknown[]) => inspect(args);
+	try {
+		await fn();
+	} finally {
+		console.warn = origWarn;
+		console.error = origError;
+	}
+	return diags;
+}
+
+function setupPlanWorkspace(opts: { readOnly?: boolean; model?: string; localModel?: boolean; planText?: string; planDoc?: string; built?: boolean; extraFolders?: Workspace["folders"] } = {}) {
 	resetAssists();
 	resetBuildRuns();
 	closeReview();
+	forgetKeptRecord();
 	documents.clear();
 	diskFiles.clear();
 	writeCalls.length = 0;
+	historyKeepCalls.length = 0;
 	chooseCalls.length = 0;
 	askDialogCalls.length = 0;
 	searchScanHits.length = 0;
 	agentAskCalls = 0;
 	chooseAnswer = null;
+	askHandler = null;
+	chooseHandler = null;
+	quickPickHandler = null;
+	onHistoryKeepHook = null;
+	onAgentAskHook = null;
+	openWorkspaceResult = null;
 
 	const ws: Workspace = {
 		root: "/ws",
@@ -358,6 +427,7 @@ function setupPlanWorkspace(opts: { readOnly?: boolean; model?: string; localMod
 		folders: [
 			{ path: "/ws", name: "PrimaryWS", primary: true, readOnly: Boolean(opts.readOnly) },
 			{ path: "/shared", name: "SharedLib", primary: false, readOnly: false },
+			...(opts.extraFolders ?? []),
 		],
 	};
 	const planPath = "/ws/design/SampleFlow.plan.json";
@@ -430,8 +500,16 @@ afterAll(() => {
 	resetAssists();
 	resetBuildRuns();
 	closeReview();
+	forgetKeptRecord();
+	askHandler = null;
+	chooseHandler = null;
+	quickPickHandler = null;
+	onHistoryKeepHook = null;
+	onAgentAskHook = null;
+	openWorkspaceResult = null;
 	setState((s) => {
-		s.workspace = null;
+		s.workspace = savedWorkspace;
+		s.settings = structuredClone(savedSettings);
 		s.project = null;
 		s.centerView = "editors";
 		s.groups = [{ tabs: [], active: null, pinned: [], mode: "text" }];
@@ -441,8 +519,9 @@ afterAll(() => {
 		s.busy = false;
 	});
 	documents.clear();
+	storage.clear();
+	disconnectForTest();
 	flush();
-	(globalThis as any).WebSocket = origWebSocket;
 	(session as any).workspaceSymbols = origSessionWorkspaceSymbols;
 	(session as any).scriptCalls = origSessionScriptCalls;
 	(session as any).analyze = origSessionAnalyze;
@@ -452,16 +531,11 @@ afterAll(() => {
 	(session as any).scratchTree = origSessionScratchTree;
 	(session as any).formatText = origSessionFormatText;
 	(session as any).supports = origSessionSupports;
-	if (!hadLocalStorage) delete (globalThis as any).localStorage;
-	else (globalThis as any).localStorage = origStorage;
-	if (!hadWindow) delete (globalThis as any).window;
-	else (globalThis as any).window = origWindow;
-	if (!hadDocument) delete (globalThis as any).document;
-	else (globalThis as any).document = origDocument;
-	if (!hadSelf) delete (globalThis as any).self;
-	else (globalThis as any).self = origSelf;
-	if (!hadLocation) delete (globalThis as any).location;
-	else (globalThis as any).location = origLocation;
+	for (const key of SHIM_KEYS) {
+		const desc = savedGlobalDescriptors.get(key);
+		if (desc) Object.defineProperty(globalThis, key, desc);
+		else delete (globalThis as any)[key];
+	}
 });
 
 function parseHex(h: string): [number, number, number] {
@@ -759,6 +833,12 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 			expect(contrast(s.inputFg, s.inputBg), `${name} plan-impl-pre`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(eStrong, mixSrgb(eError, 12, eSide)), `${name} danger:hover on editor side`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.strongFg, mixSrgb(s.error, 12, s.sideBg)), `${name} danger:hover on panel side`).toBeGreaterThanOrEqual(TEXT);
+			// Cycle 2 D11: edge Yes/No/Missing pill labels, step badge, and RO pill across all 27 themes
+			expect(contrast(mixSrgb(eOk, 82, eStrong), mixSrgb(eOk, 10, eSide)), `${name} plan-label.yes`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(mixSrgb(eWarn, 82, eStrong), mixSrgb(eWarn, 10, eSide)), `${name} plan-label.no`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(eWarn, eSide), `${name} plan-label.missing`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(mixSrgb(s.accent, 75, s.strongFg), mixSrgb(s.accent, 12, s.sideBg)), `${name} plan-step-badge`).toBeGreaterThanOrEqual(TEXT);
+			expect(contrast(eStrong, mixSrgb(eWarn, 10, eTab)), `${name} plan-readonly-pill`).toBeGreaterThanOrEqual(TEXT);
 		}
 	});
 });
@@ -1154,5 +1234,899 @@ describe("Planning Mode — Bridge, Runtime Automation, Hygiene & Source Contrac
 		expect(nodeTests).toMatch(/props\.readOnly\s*\?/);
 		const planTests = testsSrc.slice(testsSrc.indexOf("export function PlanTests("));
 		expect(planTests).toMatch(/props\.readOnly\s*\?/);
+	});
+});
+
+// =============================================================================
+// 3. CYCLE 2 REAL SOLID 2.0.3 MOUNTS & ADVERSARIAL RATCHETS (D1-D14)
+// =============================================================================
+describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () => {
+	test("[D7][D10][D12][D13][REQ-02][REQ-03][REQ-15][REQ-16][REQ-24][CTR-10][STATE-09] Real Solid 2.0.3 createRoot mounts of PlanView (chart, text, corrupt, split), PlanTextView, PlanAssistant, PlanCodeDrilldown, PlanTests & Palette emit zero diagnostics and clean up bridges", async () => {
+		const { planPath, planObj } = setupPlanWorkspace({ readOnly: false, built: true });
+		const secondPath = "/ws/design/BenchUnit01.plan.json";
+		const secondText = printPlan({ ...planObj, title: "Bench Unit 01 Verification" });
+		const secondModel = monaco.editor.createModel(secondText, "json", monaco.Uri.file(secondPath));
+		documents.set(canonical(secondPath), { path: secondPath, model: secondModel, binary: false, savedText: secondText } as any);
+
+		const corruptPath = "/ws/design/Corrupt.plan.json";
+		const corruptModel = monaco.editor.createModel("{ bad json", "json", monaco.Uri.file(corruptPath));
+		documents.set(canonical(corruptPath), { path: corruptPath, model: corruptModel, binary: false, savedText: "{ bad json" } as any);
+
+		setState((s) => {
+			s.centerView = "editors";
+			s.groups = [
+				{ tabs: [planPath], active: planPath, pinned: [], mode: "text" },
+				{ tabs: [secondPath], active: secondPath, pinned: [], mode: "text" },
+			];
+			s.activeGroup = 0;
+		});
+		flush();
+
+		const diags = await captureSolidDiagnostics(async () => {
+			// Mount PlanView in chart mode, split chart mode, text mode, and corrupt JSON mode (D7 + D12)
+			const disposeChartA = createRoot((d) => {
+				PlanView({ path: planPath, group: 0, mode: "chart" });
+				return d;
+			});
+			const disposeChartB = createRoot((d) => {
+				PlanView({ path: secondPath, group: 1, mode: "chart" });
+				return d;
+			});
+			const disposeText = createRoot((d) => {
+				PlanView({ path: planPath, group: 0, mode: "text" });
+				return d;
+			});
+			const disposeCorrupt = createRoot((d) => {
+				PlanView({ path: corruptPath, group: 0, mode: "chart" });
+				return d;
+			});
+			const disposeTextView = createRoot((d) => {
+				PlanTextView({
+					plan: planObj,
+					selectedId: "n2",
+					peekedId: null,
+					readOnly: false,
+					allPaths: { paths: [], truncated: false },
+					activePathIndex: null,
+					onPathNodes: null,
+					codeStateOf: () => "grey",
+					troubleOf: () => undefined,
+					onSelectNode() {},
+					onPeekNode() {},
+					onShowOnChart() {},
+					onStepPath() {},
+					onClearPath() {},
+					onHighlightPath() {},
+					onAddTestCase() {},
+					onUpdateTestCase() {},
+					onRemoveTestCase() {},
+				});
+				return d;
+			});
+			const disposeAssistant = createRoot((d) => {
+				PlanAssistant({
+					path: planPath,
+					plan: planObj,
+					text: printPlan(planObj),
+					onSelect() {},
+				});
+				return d;
+			});
+			const disposeImpl = createRoot((d) => {
+				PlanImplementation({
+					plan: planObj,
+					builtUnits: [],
+					open: true,
+					readOnly: false,
+					onToggle() {},
+					onOpenUnit() {},
+					onOpenScript() {},
+					onSetTargets() {},
+					onCommitOnEnter() {},
+					bindTextarea: () => () => {},
+					fitTextarea() {},
+				});
+				NodeImplementation({
+					plan: planObj,
+					planUri: monaco.Uri.file(planPath).toString(),
+					node: planObj.nodes[1]!,
+					open: true,
+					onToggle() {},
+					onOpenUnit() {},
+					onOpenRef() {},
+					onOpenScript() {},
+				});
+				return d;
+			});
+			const disposeTests = createRoot((d) => {
+				PlanTests({
+					plan: planObj,
+					allPaths: { paths: [], truncated: false },
+					activePathIndex: null,
+					open: true,
+					readOnly: false,
+					onToggle() {},
+					onHighlightPath() {},
+					onStepPath() {},
+					onJumpToNode() {},
+					onOpenScript() {},
+					onAddTestCase() {},
+					onUpdateTestCase() {},
+					onRemoveTestCase() {},
+					onTriggerScheduled() {},
+				});
+				NodeTests({
+					plan: planObj,
+					node: planObj.nodes[1]!,
+					allPaths: { paths: [], truncated: false },
+					activePathIndex: null,
+					open: true,
+					readOnly: false,
+					onToggle() {},
+					onHighlightPath() {},
+					onJumpToNode() {},
+					onOpenScript() {},
+					onAddTestCase() {},
+					onUpdateTestCase() {},
+					onRemoveTestCase() {},
+					onTriggerScheduled() {},
+				});
+				TestCaseList({
+					plan: planObj,
+					cases: [],
+					paths: [],
+					activePathIndex: null,
+					heading: "Business tests",
+					emptyText: "No tests yet",
+					readOnly: false,
+					onHighlightPath() {},
+					onJumpToNode() {},
+					onAddTestCase() {},
+					onUpdateTestCase() {},
+					onRemoveTestCase() {},
+				});
+				return d;
+			});
+			const disposePalette = createRoot((d) => {
+				Palette();
+				return d;
+			});
+			flush();
+
+			// Active group 0 registered its bridge cleanly; toggling Read-Only mid-mount emits zero errors (D10)
+			expect(activePlanBridge()?.path).toBe(planPath);
+			expect(activePlanBridge()?.readOnly()).toBe(false);
+			setState((s) => {
+				s.workspace = {
+					root: "/ws",
+					name: "PrimaryWS",
+					folders: [{ path: "/ws", name: "PrimaryWS", primary: true, readOnly: true }],
+				};
+			});
+			flush();
+			expect(activePlanBridge()?.readOnly()).toBe(true);
+
+			// DraftAnswerInput & StuckUnitAnswerInput mount cleanly with reactive resetKey (D8 + D13)
+			const [resetPath, setResetPath] = createSignal(planPath);
+			const [ansVal, setAnsVal] = createSignal("Initial answer");
+			const disposeInputs = createRoot((d) => {
+				DraftAnswerInput({
+					get value() {
+						return ansVal();
+					},
+					ariaLabel: "Question answer",
+					onCommit() {},
+				});
+				StuckUnitAnswerInput({
+					get resetKey() {
+						return resetPath();
+					},
+					ariaLabel: "Stuck unit answer",
+					onSubmit() {},
+				});
+				return d;
+			});
+			flush();
+			setResetPath(secondPath);
+			setAnsVal("Updated answer");
+			flush();
+
+			disposeInputs();
+			disposePalette();
+			disposeTests();
+			disposeImpl();
+			disposeAssistant();
+			disposeTextView();
+			disposeCorrupt();
+			disposeText();
+			disposeChartB();
+			disposeChartA();
+			flush();
+			expect(activePlanBridge()).toBeNull();
+		});
+		expect(diags).toEqual([]);
+
+		// Verify per-instance unique SVG marker IDs (D12 — zero global #plan-arrow-* collisions in split view)
+		const planViewSrc = readSrc("src/view/plan/PlanView.tsx");
+		expect(planViewSrc).toContain("const arrowPrefix = createUniqueId();");
+		expect(planViewSrc).not.toContain('id={`plan-arrow-${kind}`}');
+		expect(planViewSrc).not.toContain('marker-end="url(#plan-arrow-on)"');
+	});
+
+	test("[D1][REQ-11][CTR-07][ERR-08][ERR-09] planPictureSuggestedPath omits leading slash for root-level & secondary plans and passes live savePicture()", async () => {
+		setupPlanWorkspace({ readOnly: false });
+
+		expect(planPictureSuggestedPath("/ws", "/ws/RootLevel.plan.json", "Bench Unit 01 Verification")).toBe("Bench-Unit-01-Verification.svg");
+		expect(planPictureSuggestedPath("/ws", "/ws/design/BenchUnit01.plan.json", "Bench Unit 01")).toBe("design/Bench-Unit-01.svg");
+		expect(planPictureSuggestedPath("/ws", "/shared/sub/RemoteFlow.plan.json", "EQ-01 Flow")).toBe("EQ-01-Flow.svg");
+		expect(planPictureSuggestedPath(undefined, "/ws/RootLevel.plan.json", "EQ-01")).toBe("EQ-01.svg");
+
+		// Execute real savePicture() with the root-level suggested path: must succeed with zero relative-path error
+		const suggested = planPictureSuggestedPath("/ws", "/ws/RootLevel.plan.json", "Bench Unit 01 Verification");
+		expect(suggested.startsWith("/")).toBe(false);
+		const makeNode = (html: string): any => ({
+			children: [],
+			setAttribute() {},
+			removeAttribute() {},
+			querySelectorAll: () => [],
+			cloneNode() {
+				return makeNode(html);
+			},
+			outerHTML: html,
+		});
+		const drawnNode = makeNode("<g><rect width=\"10\" height=\"10\"/></g>");
+		const fakeSvg = {
+			querySelector: (sel: string) => (sel.includes("g[transform]") ? drawnNode : null),
+			querySelectorAll: () => [],
+		} as unknown as SVGSVGElement;
+		const origSerializer = (globalThis as any).XMLSerializer;
+		const origGetComputed = (globalThis as any).getComputedStyle;
+		(globalThis as any).XMLSerializer = class {
+			serializeToString(node: any) {
+				return node.outerHTML ?? "<g/>";
+			}
+		};
+		(globalThis as any).getComputedStyle = () => ({ getPropertyValue: () => "" });
+		try {
+			await savePicture(fakeSvg, { width: 320, height: 180 }, suggested, {
+				ask: async (_title, def) => def ?? null,
+			});
+		} finally {
+			if (origSerializer === undefined) delete (globalThis as any).XMLSerializer;
+			else (globalThis as any).XMLSerializer = origSerializer;
+			if (origGetComputed === undefined) delete (globalThis as any).getComputedStyle;
+			else (globalThis as any).getComputedStyle = origGetComputed;
+		}
+		expect(writeCalls.some((w) => w.path === "/ws/Bench-Unit-01-Verification.svg")).toBe(true);
+		expect(state.messages.some((m) => m.kind === "error")).toBe(false);
+	});
+
+	test("[D2][D3][REQ-02][REQ-07][CTR-12] Narrow ultratight topbar folds secondary controls, float-bar Decision has Codicon + no scrollbar, and Split Warm re-scopes portaled .graph-find-list", () => {
+		const styleCss = readSrc("src/view/style.css");
+		const splitLine = styleCss.split("\n").find((line) => line.includes('[data-editor-theme="light"]') && line.includes(".plan"));
+		expect(splitLine).toBeDefined();
+		expect(splitLine!).toContain(".graph-find-list");
+
+		const canvasCss = readSrc("src/view/plan/planCanvas.css");
+		expect(canvasCss).toMatch(/\.plan-topbar\.tight\s+\.graph-find-box\s*\{[^}]*flex:\s*0 0 auto;[^}]*min-width:\s*0;/);
+		expect(canvasCss).toContain(".plan-topbar.tight .graph-find-box:has(input)");
+		expect(canvasCss).toContain(".plan-topbar.ultratight .plan-dir-switch");
+		expect(canvasCss).toContain(".plan-topbar.ultratight .plan-export-menu");
+		expect(canvasCss).toContain(".plan-topbar.ultratight .plan-reset-pill");
+		expect(canvasCss).toContain(".plan-topbar.ultratight:has(.graph-find) .plan-topbar-title");
+		expect(canvasCss).toMatch(/\.plan-float-bar\s*\{[^}]*scrollbar-width:\s*none;/);
+		expect(canvasCss).toContain(".plan-float-bar::-webkit-scrollbar");
+
+		// Float-bar Decision button carries a Codicon glyph so compact/tight icon-only collapse works cleanly
+		const planViewSrc = readSrc("src/view/plan/PlanView.tsx");
+		expect(planViewSrc).toContain("setUltraTight(width > 0 && width < 300)");
+		expect(planViewSrc).toMatch(/Toggle Step \/ Decision \(D\)[\s\S]{0,180}<Icon name=\{node\(\)\.kind === "decision" \? "symbol-field" : "question"\}/);
+	});
+
+	test("[D4][REQ-01][REQ-11][REQ-24][CTR-06][ERR-09][STATE-10] newPlanCommand & importMermaidPlanCommand block nested RO design/, abort on same-Primary [A,B]->[A,C] switch, re-check RO post-await, and reject open binary targets", async () => {
+		// 1. Nested RO design/ inside writable Primary blocks newPlanCommand upfront before ask()
+		setupPlanWorkspace({
+			readOnly: false,
+			extraFolders: [{ path: "/ws/design", name: "DesignRO", primary: false, readOnly: true }],
+		});
+		await newPlanCommand();
+		expect(askDialogCalls.length).toBe(0);
+		expect(writeCalls.length).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// 2. Nested RO design/ blocks importMermaidPlanCommand upfront before quickPick/ask
+		setupPlanWorkspace({
+			readOnly: false,
+			extraFolders: [{ path: "/ws/design", name: "DesignRO", primary: false, readOnly: true }],
+		});
+		let qpCalls = 0;
+		quickPickHandler = async () => {
+			qpCalls++;
+			return null;
+		};
+		await importMermaidPlanCommand();
+		expect(qpCalls).toBe(0);
+		expect(writeCalls.length).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// 3. Same-Primary [A, B] -> [A, C] workspace switch mid-ask aborts newPlanCommand with 0 writes
+		setupPlanWorkspace({ readOnly: false });
+		askHandler = async () => {
+			setState((s) => {
+				s.workspace = {
+					root: "/ws",
+					name: "PrimaryWS",
+					workspaceFile: "/ws/alt.ssl-workspace",
+					folders: [
+						{ path: "/ws", name: "PrimaryWS", primary: true, readOnly: false },
+						{ path: "/other", name: "OtherLib", primary: false, readOnly: false },
+					],
+				};
+			});
+			flush();
+			return "BenchUnit02";
+		};
+		await newPlanCommand();
+		expect(writeCalls.length).toBe(0);
+
+		// 4. Mid-prompt RO toggle blocks newPlanCommand before backend.write
+		setupPlanWorkspace({ readOnly: false });
+		askHandler = async () => {
+			setState((s) => {
+				s.workspace = {
+					root: "/ws",
+					name: "PrimaryWS",
+					folders: [
+						{ path: "/ws", name: "PrimaryWS", primary: true, readOnly: false },
+						{ path: "/ws/design", name: "DesignRO", primary: false, readOnly: true },
+					],
+				};
+			});
+			flush();
+			return "BenchUnit03";
+		};
+		await newPlanCommand();
+		expect(writeCalls.length).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// 5. importMermaidPlanCommand aborts on same-Primary [A, B] -> [A, C] switch mid-prompt
+		setupPlanWorkspace({ readOnly: false });
+		quickPickHandler = async () => ({ from: "text", name: "Imported", source: "flowchart TD\nA[Start] --> B[Verify EQ-01]" });
+		askHandler = async () => {
+			setState((s) => {
+				s.workspace = {
+					root: "/ws",
+					name: "PrimaryWS",
+					workspaceFile: "/ws/alt.ssl-workspace",
+					folders: [
+						{ path: "/ws", name: "PrimaryWS", primary: true, readOnly: false },
+						{ path: "/other", name: "OtherLib", primary: false, readOnly: false },
+					],
+				};
+			});
+			flush();
+			return "EqImport";
+		};
+		await importMermaidPlanCommand();
+		expect(writeCalls.length).toBe(0);
+
+		// 6. importMermaidPlanCommand rejects open binary destination document without writing
+		setupPlanWorkspace({ readOnly: false });
+		const binDest = "/ws/design/EqBinary.plan.json";
+		const binModel = monaco.editor.createModel("", "plaintext", monaco.Uri.file(binDest));
+		documents.set(canonical(binDest), { path: binDest, model: binModel, binary: true, savedText: "" } as any);
+		quickPickHandler = async () => ({ from: "text", name: "EqBinary", source: "flowchart TD\nA[Start] --> B[Verify EQ-01]" });
+		askHandler = async () => "EqBinary";
+		chooseHandler = async () => "Overwrite existing plan";
+		await importMermaidPlanCommand();
+		expect(writeCalls.length).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /binary/i.test(m.text))).toBe(true);
+	});
+
+	test("[D5][REQ-18][REQ-19][REQ-20][REQ-22][REQ-23][REQ-24][CTR-06][ERR-09] Nested RO runFile/scripts, post-historyKeep RO, historyChanged.fire, binary open-doc guard, savePlan return check, and RO menu gating", async () => {
+		// 1. Nested RO .ssl-studio/plans/ blocks startBuild upfront before spending any LLM turn
+		const { planPath: p1 } = setupPlanWorkspace({
+			readOnly: false,
+			extraFolders: [{ path: "/ws/.ssl-studio/plans", name: "PlansStateRO", primary: false, readOnly: true }],
+		});
+		await startBuild(p1);
+		expect(agentAskCalls).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// 2. Nested RO target script dir blocks startBuild upfront before spending any LLM turn
+		const { planPath: p2 } = setupPlanWorkspace({
+			readOnly: false,
+			extraFolders: [{ path: "/ws/src", name: "SrcRO", primary: false, readOnly: true }],
+		});
+		await startBuild(p2);
+		expect(agentAskCalls).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// 3. writeSpec closed-file onAccept re-checks RO after await backend.historyKeep(file)
+		const { planPath: p3, planDocPath } = setupPlanWorkspace({ readOnly: false, planDoc: "" });
+		diskFiles.delete(planDocPath);
+		agentReplyText = [
+			"<<<SPEC",
+			"# Plan Doc\n## Prior art\nNone.",
+			"<<<UNITS",
+			JSON.stringify([{ name: "ValidateFields", script: "src/SampleFlow.ssl", nodes: ["n2"], lines: 12 }]),
+			"<<<MAP",
+			JSON.stringify([{ node: "n2", becomes: "ValidateFields" }]),
+			"<<<END",
+		].join("\n");
+		await writeSpec(p3);
+		expect(review()).not.toBeNull();
+		onHistoryKeepHook = () => {
+			setState((s) => {
+				s.workspace = {
+					root: "/ws",
+					name: "PrimaryWS",
+					folders: [
+						{ path: "/ws", name: "PrimaryWS", primary: true, readOnly: false },
+						{ path: "/ws/design", name: "DesignRO", primary: false, readOnly: true },
+					],
+				};
+			});
+			flush();
+		};
+		await expect(review()!.onAccept(review()!.proposed)).rejects.toThrow(/read-only/i);
+		expect(writeCalls.some((w) => w.path === planDocPath)).toBe(false);
+		closeReview();
+
+		// 4. reviewBuild closed-file accept fires historyChanged.fire(canonical(full)) & open binary doc throws cleanly
+		const { planPath: p4, planObj: obj4 } = setupPlanWorkspace({ readOnly: false });
+		diskFiles.delete("/ws/src/SampleFlow.ssl");
+		updateAssist(p4, {
+			run: {
+				planHash: planHash(obj4),
+				model: "ollama/qwen3",
+				started: "2026-12-06T00:00:00Z",
+				status: "built",
+				tokens: 50,
+				cost: 0,
+				budget: { tokens: 400_000 },
+				accepted: [],
+				map: [{ node: "n2", unit: "ValidateFields" }],
+				units: [
+					{
+						name: "ValidateFields",
+						script: "src/SampleFlow.ssl",
+						signature: ":PROCEDURE ValidateFields;",
+						nodes: ["n2"],
+						status: "passed",
+						attempts: 1,
+						code: ":PROCEDURE ValidateFields;\n\t:RETURN .T.;\n:ENDPROC;\n",
+					},
+				],
+			} as any,
+		});
+		flush();
+		const firedPaths: string[] = [];
+		const unsubHistory = historyChanged.listen((p) => firedPaths.push(p));
+		try {
+			await reviewBuild(p4);
+			flush();
+			expect(review()).not.toBeNull();
+			await review()!.onAccept(review()!.proposed);
+			expect(firedPaths).toContain(canonical("/ws/src/SampleFlow.ssl"));
+		} finally {
+			unsubHistory();
+			closeReview();
+			flush();
+		}
+
+		// 5. reviewBuild onReject refuses upfront when folder turned RO (never prompts askUser)
+		const { planPath: p5, planObj: obj5 } = setupPlanWorkspace({ readOnly: false });
+		updateAssist(p5, {
+			run: {
+				planHash: planHash(obj5),
+				model: "ollama/qwen3",
+				started: "2026-12-06T00:00:00Z",
+				status: "built",
+				tokens: 50,
+				cost: 0,
+				budget: { tokens: 400_000 },
+				accepted: [],
+				map: [{ node: "n2", unit: "ValidateFields" }],
+				units: [
+					{
+						name: "ValidateFields",
+						script: "src/SampleFlow.ssl",
+						signature: ":PROCEDURE ValidateFields;",
+						nodes: ["n2"],
+						status: "passed",
+						attempts: 1,
+						code: ":PROCEDURE ValidateFields;\n\t:RETURN .T.;\n:ENDPROC;\n",
+					},
+				],
+			} as any,
+		});
+		flush();
+		await reviewBuild(p5);
+		flush();
+		expect(review()).not.toBeNull();
+		setState((s) => {
+			s.workspace = {
+				root: "/ws",
+				name: "PrimaryWS",
+				folders: [{ path: "/ws", name: "PrimaryWS", primary: true, readOnly: true }],
+			};
+		});
+		flush();
+		askDialogCalls.length = 0;
+		await review()!.onReject?.();
+		expect(askDialogCalls.length).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+		closeReview();
+		flush();
+
+		// 6. writeTests closed-file accept fires historyChanged.fire(canonical(full))
+		const { planPath: p6 } = setupPlanWorkspace({ readOnly: false, built: true });
+		agentReplyText = "```ssl\n/* Path 1 */\n:PROCEDURE RunTests;\n\t:RETURN .T.;\n:ENDPROC;\n```";
+		const testFired: string[] = [];
+		const unsubTestHistory = historyChanged.listen((p) => testFired.push(p));
+		try {
+			await writeTests(p6);
+			flush();
+			expect(review()).not.toBeNull();
+			await review()!.onAccept(review()!.proposed);
+			expect(testFired).toContain(canonical("/ws/src/SampleFlowTests.ssl"));
+		} finally {
+			unsubTestHistory();
+			closeReview();
+			flush();
+		}
+
+		// 7. refine notifies error when savePlan returns false (plan model disposed mid-run)
+		const { planPath: p7 } = setupPlanWorkspace({ readOnly: false });
+		agentReplyText = `<<<QUESTIONS\n${JSON.stringify([{ question: "Which EQ-01 status code applies?" }])}\n<<<END`;
+		onAgentAskHook = () => {
+			documents.get(canonical(p7))?.model.dispose();
+		};
+		await refine(p7);
+		flush();
+		expect(state.messages.some((m) => m.kind === "error" && /could not save/i.test(m.text))).toBe(true);
+
+		// Confirm PlanView & PlanAssistant Option A RO gating (write/build/export/promote disabled on RO; non-sending drafts stay enabled)
+		const planViewSrc = readSrc("src/view/plan/PlanView.tsx");
+		expect(planViewSrc).toContain("disabled: buildPlanDisabled()");
+		expect(planViewSrc).toContain("disabled: writeTestsDisabled()");
+		expect(planViewSrc).toContain("disabled: primaryRo");
+		expect(planViewSrc).toContain('disabled: ro || isStepDocDirReadOnly("questions")');
+		expect(planViewSrc).toContain('disabled: ro || isStepDocDirReadOnly("decisions")');
+		expect(planViewSrc).toContain('disabled: ro || isStepDocDirReadOnly("specs")');
+		const assistantSrc = readSrc("src/view/plan/PlanAssistant.tsx");
+		expect(assistantSrc).toContain('disabled={isKnowledgeDirReadOnly("questions")}');
+		expect(assistantSrc).toContain('disabled={isKnowledgeDirReadOnly("decisions")}');
+	});
+
+	test("[D6][STATE-10][CTR-13][ERR-09][REQ-08][REQ-12][REQ-13] drift.ts resets on onWorkspaceFullReset ([A,B]->[A,C]), resolveLinkedDocPath blocks traversal escapes, and planAgentHandoffOptions aborts on same-Primary [A,B]->[A,C] switch", async () => {
+		const { planPath, planObj } = setupPlanWorkspace({ readOnly: false, built: true });
+		const uri = monaco.Uri.file(planPath).toString();
+
+		// 1. Seed drift cache, then perform a real same-Primary [A, B] -> [A, C] full workspace switch via openWorkspaceFile
+		await readDrift(uri, planObj);
+		expect(driftFor(uri).checked).toBe(true);
+
+		openWorkspaceResult = {
+			root: "/ws",
+			name: "PrimaryWS",
+			workspaceFile: "/ws/alt.ssl-workspace",
+			folders: [
+				{ path: "/ws", name: "PrimaryWS", primary: true, readOnly: false },
+				{ path: "/other", name: "OtherLib", primary: false, readOnly: false },
+			],
+		};
+		await openWorkspaceFile("/ws/alt.ssl-workspace");
+		flush();
+		expect(driftFor(uri).checked).toBe(false);
+		expect(driftFor(uri).items).toEqual([]);
+
+		// 2. resolveLinkedDocPath blocks path traversal, absolute paths, NUL bytes, and workspace root itself
+		expect(resolveLinkedDocPath("/ws", "../../etc/passwd")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", "docs/../../secret.md")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", "/etc/passwd")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", "C:\\Windows\\win.ini")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", ".")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", "")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", "docs/specs/EQ-01.md")).toBe("/ws/docs/specs/EQ-01.md");
+
+		// 3. planAgentHandoffOptions aborts cleanly when workspace switches [A, B] -> [A, C] with same Primary root
+		const { planPath: p2, planObj: obj2 } = setupPlanWorkspace({ readOnly: false });
+		const prevRoot = state.workspace?.root;
+		const keyBefore = workspaceKey();
+		// Flip workspace identity immediately after triggering handoff (before stat RPC resolves)
+		const handoffPromise = planAgentHandoffOptions(p2, obj2);
+		setState((s) => {
+			s.workspace = {
+				root: "/ws",
+				name: "PrimaryWS",
+				workspaceFile: "/ws/third.ssl-workspace",
+				folders: [
+					{ path: "/ws", name: "PrimaryWS", primary: true, readOnly: false },
+					{ path: "/third", name: "ThirdLib", primary: false, readOnly: false },
+				],
+			};
+		});
+		flush();
+		expect(state.workspace?.root).toBe(prevRoot);
+		expect(workspaceKey()).not.toBe(keyBefore);
+		expect(await handoffPromise).toBeNull();
+
+		// 4. drift.ts readWorkspaceText / readScriptRegions skips disposed open docs & resolveReference aborts on [A,B]->[A,C] switch
+		const { planPath: p3, planObj: obj3 } = setupPlanWorkspace({ readOnly: false });
+		const binScript = "/ws/src/SampleFlow.ssl";
+		const disposedModel = monaco.editor.createModel(":PROCEDURE ValidateFields;\n:ENDPROC;\n", "ssl", monaco.Uri.file(binScript));
+		disposedModel.dispose();
+		documents.set(canonical(binScript), { path: binScript, model: disposedModel, binary: false, savedText: "" } as any);
+		await expect(readDrift(monaco.Uri.file(p3).toString(), obj3)).resolves.toEqual([]);
+		const refPromise = resolveReference("src/SampleFlow.ssl");
+		setState((s) => {
+			s.workspace = {
+				root: "/ws",
+				name: "PrimaryWS",
+				workspaceFile: "/ws/fourth.ssl-workspace",
+				folders: [{ path: "/ws", name: "PrimaryWS", primary: true, readOnly: false }],
+			};
+		});
+		flush();
+		expect(await refPromise).toBeNull();
+	});
+
+	test("[D8][D9][D13][REQ-07][REQ-09][REQ-15][REQ-16][CTR-05][STATE-07] Target scripts Escape revert & pending commit, DraftAnswerInput Escape + holdsPendingEdit, inline IME guard, and Ctrl+Shift+F/C/V/Y non-interception", () => {
+		// 1. targetsField supports Escape revert and holdsPendingEdit flush cleanly (writes run outside owned root like DOM events)
+		const commits: string[] = [];
+		const ctx = createRoot((dispose) => {
+			const [targets, setTargets] = createSignal<string[]>(["src/Eq01.ssl"]);
+			const field = targetsField({
+				get targets() {
+					return targets();
+				},
+				onSetTargets: (v) => commits.push(v),
+			});
+			return { field, setTargets, dispose };
+		});
+		try {
+			flush();
+			ctx.field.type("src/Eq01.ssl, src/Bogus.ssl");
+			flush();
+			expect(ctx.field.draft()).toBe("src/Eq01.ssl, src/Bogus.ssl");
+			// Escape reverts without committing
+			expect(ctx.field.revert()).toBe("src/Eq01.ssl");
+			flush();
+			expect(ctx.field.draft()).toBe("src/Eq01.ssl");
+			commitPendingEdits();
+			expect(commits).toEqual([]);
+
+			// Typing again and flushing pending edits commits cleanly
+			ctx.field.type("src/Eq01.ssl, src/Eq02.ssl");
+			flush();
+			commitPendingEdits();
+			expect(commits).toEqual(["src/Eq01.ssl, src/Eq02.ssl"]);
+			ctx.setTargets(["src/Eq01.ssl", "src/Eq02.ssl"]);
+			flush();
+		} finally {
+			ctx.dispose();
+		}
+
+		// 2. PlanCodeDrilldown Target scripts handles Escape revert+blur; DraftAnswerInput handles Escape + holdsPendingEdit; inline edit guards IME
+		const drilldownSrc = readSrc("src/view/plan/PlanCodeDrilldown.tsx");
+		expect(drilldownSrc).toMatch(/if \(e\.key === "Escape"\)[\s\S]{0,180}scripts\.revert\(\)[\s\S]{0,80}el\.blur\(\)/);
+
+		const assistantSrc = readSrc("src/view/plan/PlanAssistant.tsx");
+		const draftFn = between(assistantSrc, "export function DraftAnswerInput(", "export function StuckUnitAnswerInput(");
+		expect(draftFn).toContain("holdsPendingEdit(");
+		expect(draftFn).toMatch(/if \(e\.key === "Escape"\)[\s\S]{0,180}e\.currentTarget\.blur\(\)/);
+		const stuckFn = between(assistantSrc, "export function StuckUnitAnswerInput(", "export function PlanAssistant(");
+		expect(stuckFn).toContain("() => props.resetKey");
+		expect(stuckFn).toContain('e.key === "Escape"');
+
+		// 3. PlanView & PlanTextView never intercept Ctrl+Shift+F/C/V/Y and guard inline editor IME
+		const planViewSrc = readSrc("src/view/plan/PlanView.tsx");
+		expect(planViewSrc).toContain('if (mod && !e.shiftKey && !e.altKey && key === "f")');
+		expect(planViewSrc).toContain('if (mod && !e.shiftKey && !e.altKey && key === "c")');
+		expect(planViewSrc).toContain('if (mod && !e.shiftKey && !e.altKey && key === "v")');
+		expect(planViewSrc).toContain('if (mod && !e.shiftKey && !e.altKey && key === "y")');
+		expect(planViewSrc).toContain('if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f")');
+		expect(planViewSrc).toContain("if (e.isComposing || e.keyCode === 229) return;");
+
+		const textViewSrc = readSrc("src/view/plan/PlanTextView.tsx");
+		expect(textViewSrc).toContain('if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f")');
+	});
+
+	test("[D14][KNOB-02][REQ-02][REQ-03][REQ-24] plan.direction persists in localStorage as a viewer preference, works on Read-Only plans, and never mutates .plan.json", () => {
+		const { planPath } = setupPlanWorkspace({ readOnly: true });
+		const doc = documents.get(canonical(planPath))!;
+		const beforeText = doc.model.getValue();
+		localStorage.clear();
+
+		const dispose = createRoot((d) => {
+			PlanView({ path: planPath, group: 0, mode: "chart" });
+			return d;
+		});
+		try {
+			flush();
+			const bridge = activePlanBridge();
+			expect(bridge).not.toBeNull();
+			expect(bridge!.readOnly()).toBe(true);
+			expect(bridge!.layoutDir()).toBe("DOWN");
+
+			// Toggle direction on a Read-Only plan: persists via remember()/localStorage, leaves .plan.json untouched
+			bridge!.toggleLayoutDir();
+			flush();
+			expect(bridge!.layoutDir()).toBe("RIGHT");
+			expect(recall("plan.direction")).toBe("RIGHT");
+			expect(doc.model.getValue()).toBe(beforeText);
+
+			// Toggle back to DOWN
+			bridge!.toggleLayoutDir();
+			flush();
+			expect(bridge!.layoutDir()).toBe("DOWN");
+			expect(recall("plan.direction")).toBe("DOWN");
+			expect(doc.model.getValue()).toBe(beforeText);
+		} finally {
+			dispose();
+			localStorage.clear();
+			flush();
+		}
+	});
+
+	test("[P2-1][D5][REQ-24][CTR-06] ActivePlanBridge buildPlanDisabled & writeTestsDisabled accurately gate Palette Design & PlanTests across RO, nested-RO, built/unbuilt, and spec states", async () => {
+		const waitTick = async () => {
+			for (let i = 0; i < 6; i++) await Promise.resolve();
+			flush();
+		};
+
+		// 1. RO workspace + current .plan.md + built units -> both buildPlanDisabled & writeTestsDisabled are true
+		const roBuilt = setupPlanWorkspace({ readOnly: true, built: true });
+		setState((s) => {
+			s.centerView = "editors";
+			s.groups = [{ tabs: [roBuilt.planPath], active: roBuilt.planPath, pinned: [], mode: "text" }];
+			s.activeGroup = 0;
+		});
+		flush();
+		let dispose = createRoot((d) => {
+			PlanView({ path: roBuilt.planPath, group: 0, mode: "chart" });
+			Palette();
+			PlanTests({
+				plan: roBuilt.planObj,
+				activePathIndex: null,
+				open: true,
+				readOnly: true,
+				writeTestsDisabled: true,
+				onToggle() {},
+				onHighlightPath() {},
+				onStepPath() {},
+				onJumpToNode() {},
+				onOpenScript() {},
+				onAddTestCase() {},
+				onUpdateTestCase() {},
+				onRemoveTestCase() {},
+				onTriggerScheduled() {},
+			});
+			return d;
+		});
+		try {
+			await waitTick();
+			expect(activePlanBridge()?.buildPlanDisabled?.()).toBe(true);
+			expect(activePlanBridge()?.writeTestsDisabled?.()).toBe(true);
+		} finally {
+			dispose();
+			flush();
+		}
+
+		// 2. RO workspace + NO .plan.md + unbuilt -> both false so non-sending Agent composer drafts stay enabled
+		const roDraft = setupPlanWorkspace({ readOnly: true, built: false, planDoc: "" });
+		diskFiles.delete(roDraft.planDocPath);
+		setState((s) => {
+			s.centerView = "editors";
+			s.groups = [{ tabs: [roDraft.planPath], active: roDraft.planPath, pinned: [], mode: "text" }];
+			s.activeGroup = 0;
+		});
+		flush();
+		dispose = createRoot((d) => {
+			PlanView({ path: roDraft.planPath, group: 0, mode: "chart" });
+			return d;
+		});
+		try {
+			await waitTick();
+			expect(activePlanBridge()?.buildPlanDisabled?.()).toBe(false);
+			expect(activePlanBridge()?.writeTestsDisabled?.()).toBe(false);
+		} finally {
+			dispose();
+			flush();
+		}
+
+		// 3. Writable plan with nested-RO target script folder (/ws/src) + nested-RO build state (/ws/.ssl-studio/plans)
+		const nested = setupPlanWorkspace({
+			readOnly: false,
+			built: true,
+			extraFolders: [
+				{ path: "/ws/src", name: "SrcRO", primary: false, readOnly: true },
+				{ path: "/ws/.ssl-studio/plans", name: "PlansRO", primary: false, readOnly: true },
+			],
+		});
+		setState((s) => {
+			s.centerView = "editors";
+			s.groups = [{ tabs: [nested.planPath], active: nested.planPath, pinned: [], mode: "text" }];
+			s.activeGroup = 0;
+		});
+		flush();
+		dispose = createRoot((d) => {
+			PlanView({ path: nested.planPath, group: 0, mode: "chart" });
+			return d;
+		});
+		try {
+			await waitTick();
+			expect(activePlanBridge()?.buildPlanDisabled?.()).toBe(true);
+			expect(activePlanBridge()?.writeTestsDisabled?.()).toBe(true);
+		} finally {
+			dispose();
+			flush();
+		}
+
+		// Verify Palette & PlanTests bind those exact disabled guards
+		const paletteSrc = readSrc("src/view/panels/Palette.tsx");
+		expect(paletteSrc).toContain("disabled={Boolean(plan.buildPlanDisabled?.())}");
+		expect(paletteSrc).toContain("writeTestsDisabled={plan.writeTestsDisabled?.()}");
+		const planTestsSrc = readSrc("src/view/plan/PlanTests.tsx");
+		expect(planTestsSrc).toContain("disabled={writeTestsBlocked()}");
+	});
+
+	test("[P2-2][P3-1][D5][D6][REQ-20][REQ-24][CTR-06][ERR-09][STATE-10] Resumed startBuild re-checks cannotWrite after budget dialog, and PlanAssistant guards unmount & workspaceKey()", async () => {
+		// 1. P2-2: Mid-budget-prompt RO toggle on target script folder aborts resumed startBuild before spending any LLM turn
+		const { planPath, planObj } = setupPlanWorkspace({ readOnly: false, model: "cloud/pro", localModel: false });
+		updateAssist(planPath, {
+			run: {
+				planHash: planHash(planObj),
+				model: "cloud/pro",
+				started: "2026-12-06T00:00:00Z",
+				status: "budget",
+				tokens: 100,
+				cost: 1.0,
+				budget: { cost: 1.0, tokens: 400_000 },
+				accepted: [],
+				map: [{ node: "n2", unit: "ValidateFields" }],
+				units: [
+					{
+						name: "ValidateFields",
+						script: "src/SampleFlow.ssl",
+						signature: ":PROCEDURE ValidateFields;",
+						nodes: ["n2"],
+						status: "pending",
+						attempts: 0,
+					},
+				],
+			} as any,
+		});
+		flush();
+		askHandler = () => {
+			// Flip target script directory read-only while the budget prompt is open
+			setState((s) => {
+				s.workspace = {
+					root: "/ws",
+					name: "PrimaryWS",
+					folders: [
+						{ path: "/ws", name: "PrimaryWS", primary: true, readOnly: false },
+						{ path: "/ws/src", name: "SrcRO", primary: false, readOnly: true },
+					],
+				};
+			});
+			flush();
+			return "2";
+		};
+		await startBuild(planPath);
+		flush();
+		expect(askDialogCalls.length).toBe(1);
+		expect(agentAskCalls).toBe(0);
+		expect(writeCalls.length).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// 2. P3-1: PlanAssistant includes workspaceKey() in spec query key and checks unmounted across async handlers
+		const assistantSrc = readSrc("src/view/plan/PlanAssistant.tsx");
+		expect(assistantSrc).toContain("() => [props.path, props.text, a().specVersion, workspaceKey()] as const");
+		expect(assistantSrc).toContain("let unmounted = false;");
+		expect(assistantSrc).toContain("if (!unmounted && ans === DISCARD");
+		expect(assistantSrc).toContain("if (unmounted || !opts ||");
 	});
 });
