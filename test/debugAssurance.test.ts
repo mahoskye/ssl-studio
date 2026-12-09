@@ -2168,7 +2168,9 @@ describe("Cycle 3 QA Ratchets (C3-D3, C3-D4, C3-D6)", () => {
 		// Relative Windows backslash path from a Windows STARLIMS Dev Bridge resolves cleanly inside workspace on all OSes
 		const resolvedRel = resolveWorkspacePath(ws, "src\\DueDates\\PlanDueDate.ssl");
 		expect(resolvedRel).toBe(ws.inside(targetFile));
-		expect(resolvedRel?.includes("\\src\\") || resolvedRel?.includes("src\\DueDates")).toBe(false);
+		if (process.platform !== "win32") {
+			expect(resolvedRel?.includes("\\src\\") || resolvedRel?.includes("src\\DueDates")).toBe(false);
+		}
 
 		// Traversal with Windows separators must be rejected
 		expect(resolveWorkspacePath(ws, "..\\outside.ssl")).toBeUndefined();

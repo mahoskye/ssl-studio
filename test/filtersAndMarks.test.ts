@@ -7,6 +7,7 @@ import { createRoot, createSignal, flush } from "solid-js";
 import { docKindOf } from "../src/shared/projectDocs";
 import { docIcon, fileIcon } from "../src/view/fileIcon";
 import { filterKey, filterMenuItem, filterToggle } from "../src/view/FilterBox";
+import { isMacPlatform } from "../src/view/keys";
 import { ICON, type IconName } from "../src/view/icons";
 
 const source = (path: string) => readFileSync(join(import.meta.dir, "..", path), "utf8");
@@ -55,7 +56,7 @@ describe("a filter out of sight until it is asked for", () => {
 		expect(item).not.toBe("separator");
 		if (item === "separator") return;
 		expect(item.label).toBe("Filter…");
-		expect(item.keys).toBe("Ctrl+F");
+		expect(item.keys).toBe(isMacPlatform() ? "Cmd+F" : "Ctrl+F");
 		item.run();
 		flush();
 		expect(order).toEqual(["section opened"]);

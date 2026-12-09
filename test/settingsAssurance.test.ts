@@ -1018,6 +1018,14 @@ describe("Cycle 3 Adversarial QA Ratchets — Symlink 0o444, MCP Trust/URL, Them
 				expect(lstatSync(linkRw).isSymbolicLink()).toBe(true);
 				expect(readFileSync(writableRule, "utf8")).toBe("# Updated via safe symlink\n");
 
+				// Workspace opened through a symlinked ancestor (like macOS /var -> /private/var) still honors 0o444 and writable symlinks.
+				const wsAlias = join(box, "ws-alias");
+				symlinkSync(wsA, wsAlias);
+				const aliasStore = new CustomizationsStore(() => wsAlias, () => home);
+				await expect(aliasStore.save(join(wsAlias, ".agents", "rules", "link-ro.md"), "# Alias Bypass!\n")).rejects.toThrow(/read-only/i);
+				await aliasStore.save(join(wsAlias, ".agents", "rules", "link-rw.md"), "# Updated via alias symlink\n");
+				expect(readFileSync(writableRule, "utf8")).toBe("# Updated via alias symlink\n");
+
 				// Symlink -> outside workspace is rejected and target stays untouched.
 				await expect(store.save(linkOutside, "# Escaped!\n")).rejects.toThrow(/outside|escape/i);
 				expect(readFileSync(outsideFile, "utf8")).toBe("# Outside Secret\n");

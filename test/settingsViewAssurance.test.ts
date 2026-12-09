@@ -8,6 +8,7 @@ import { createEffect, createMemo, createRoot, createSignal, flush, snapshot } f
 import { contrast, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import { DEFAULT_SETTINGS, type HistoryStats, type Settings, type SettingsScope, type Workspace } from "../src/shared/protocol";
+import { type DialogOverlay, DialogQueue } from "../src/view/dialogQueue";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
 
@@ -173,12 +174,33 @@ for (const lang of [
 	mock.module(`monaco-editor/languages/definitions/${lang}/register`, () => ({}));
 }
 
+// Isolate dialogs.tsx against other test files' mock.module("../src/view/dialogs.tsx") stubs
+// using the real FIFO DialogQueue so cross-file alphabetical CI order stays deterministic across OSes.
+const [settingsDialogOverlay, setSettingsDialogOverlay] = createSignal<DialogOverlay | null>(null);
+const settingsDialogQueue = DialogQueue.unified(setSettingsDialogOverlay);
+const currentDialogOverlay = () => settingsDialogOverlay();
+const finishDialogOverlay = (overlay: DialogOverlay, value: any) => settingsDialogQueue.finishOverlay(overlay, value);
+function installSettingsDialogsMock() {
+	mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+		currentDialogOverlay,
+		finishDialogOverlay,
+		ask: (title: string, value = "", options?: { secret?: boolean }) => settingsDialogQueue.ask(title, value, options),
+		choose: (title: string, buttons: string[], options: { danger?: string; details?: Record<string, string> } = {}) =>
+			settingsDialogQueue.choose(title, buttons, options),
+		quickPick: (options: any) => (options?.canPickMany ? settingsDialogQueue.quickPickMany(options) : settingsDialogQueue.quickPick(options)),
+		quickPickMany: (options: any) => settingsDialogQueue.quickPickMany(options),
+		browseWorkspaceFile: (options: any) => settingsDialogQueue.browseWorkspaceFile({ ...options, exclude: new Set(options?.exclude ?? []) }),
+		Dialogs: () => null,
+		FileBrowserModal: () => null,
+	}));
+}
+installSettingsDialogsMock();
+
 const { loadGrammar } = await import("../src/view/editor/textmate");
 const { applyEditorKeys, baseEditorKeys } = await import("../src/view/editor/editorKeys");
 const { closeReview } = await import("../src/view/editor/Review");
 const { LspSession, session } = await import("../src/view/lsp/session");
 const { disconnectForTest } = await import("../src/view/backend");
-const { currentDialogOverlay, finishDialogOverlay } = await import("../src/view/dialogs");
 const { formatWorkspaceStorageSummary } = await import("../src/view/panels/historyTimeline");
 const settingsMod = await import("../src/view/Settings");
 const {
@@ -284,6 +306,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+	installSettingsDialogsMock();
 	resetViewState();
 });
 

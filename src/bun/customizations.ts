@@ -151,8 +151,11 @@ function isOsReadOnly(path: string): boolean {
 async function atomicWriteText(named: string, text: string, access: FileAccess = "shared", boundary?: string): Promise<void> {
 	// Follow safe in-boundary symlinks (matching `settings.ts` `atomicWrite`) so OS `0o444` targets are honored
 	// and safe symlinks are never silently replaced by plain files (`C3-2`).
+	if (boundary && !isContainedWithin(boundary, named, false)) {
+		throw new Error(`${named} escapes its allowed folder.`);
+	}
 	const target = landing(named);
-	if (boundary && !isContainedWithin(boundary, target, false)) {
+	if (boundary && target !== named && !isContainedWithin(resolveRealPath(resolve(boundary), boundary), target, false)) {
 		throw new Error(`${named} escapes its allowed folder.`);
 	}
 	mkdirSync(dirname(target), { recursive: true });

@@ -1716,7 +1716,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 						return d;
 					});
 					try {
-						for (let i = 0; i < 30 && symCtrl.items().length < 2; i++) {
+						for (let i = 0; i < 50 && !symCtrl.items().some((it) => it.label === "BetaProc"); i++) {
 							await new Promise((r) => setTimeout(r, 15));
 							flush();
 						}
