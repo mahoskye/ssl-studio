@@ -53,14 +53,17 @@ import {
 	mergeRecentPath,
 	missing,
 	MUTATING_EDITOR_ACTIONS,
+	MUTATING_MENU_COMMANDS,
 	shouldLetEditorHandleKey,
 	startsEditorChord,
 	stepMenu,
+	WORKSPACE_MUTATING_MENU_COMMANDS,
 	type BarEntry,
 } from "../src/shared/menuBar";
 import { createMiddleClickGuard, createMiddleCloseTracker, isExplicitPasteKey } from "../src/shared/middleClickGuard";
 import { canGoBack, canGoForward, NO_TRAIL, stepTrail, TRAIL_LENGTH, trailRenamed, trailWithout, visited, type Trail } from "../src/shared/navHistory";
 import { allOklchThemes, studioVars } from "../src/shared/oklchTheme";
+import { dirName, isInside } from "../src/shared/paths";
 import { DEFAULT_SETTINGS } from "../src/shared/protocol";
 import { fileTarget, isPlainListJumpKey, lineAsked, parseQuickFacets, prefixFor, QUICK_PREFIXES, readQuick } from "../src/shared/quickPrefix";
 import {
@@ -83,7 +86,7 @@ import {
 	shouldUpdateDefaultMode,
 } from "../src/shared/viewModes";
 import { ICON } from "../src/view/icons";
-import { bindable, displayKey, effectiveKeys, keyNamesForPlatform, rebind, unbind } from "../src/view/keys";
+import { bindable, displayKey, displayKeyForPlatform, effectiveKeys, keyNamesForPlatform, MAC_PHYSICAL_CTRL_KEYS, rebind, shellKeysLabel, unbind } from "../src/view/keys";
 import {
 	ACTIVITY,
 	BOTTOM_MIN,
@@ -983,7 +986,7 @@ describe("Pairwise Covering Matrix (17 rows / 117 pairs over 6 Shell Chrome Knob
 		{ centerView: "customizations", viewport: "wide", rightDock: "closed", primaryRo: true, modal: "modal_with_rowmenu", menuBar: "hide" },
 	];
 
-	test.each(MATRIX)("[REQ-01][REQ-04][REQ-10][KNOB-01][KNOB-05][STATE-03][STATE-04][STATE-05] pairwise row %#", (row) => {
+	test.each(MATRIX)("[REQ-01][REQ-04][REQ-10][KNOB-01][KNOB-05][STATE-03][STATE-04][STATE-05][CTR-05][STATE-08] pairwise row %#", async (row) => {
 		// 1. StatusBar surface & Read-only pill contract
 		const surf = resolveStatusSurface({ ...baseSurface, centerView: row.centerView });
 		const isNonEditor = row.centerView !== "editors";
@@ -1018,10 +1021,118 @@ describe("Pairwise Covering Matrix (17 rows / 117 pairs over 6 Shell Chrome Knob
 			expect(fitted.right).toBe(0);
 		}
 
-		// 4. MenuBar visibility setting (boolean) remains valid in merged settings
+		// 4. Overlay/modal interaction contract exercised behaviorally for every row (C3-14)
+		let headOverlay: any = null;
+		const q = DialogQueue.unified((ov) => { headOverlay = ov; });
+		if (row.modal === "none") {
+			expect(headOverlay).toBeNull();
+			expect(q.length).toBe(0);
+		} else if (row.modal === "quickpick") {
+			const pickP = q.quickPick({ title: "Choose target", items: [{ label: "Alpha", value: "alpha" }] });
+			const queuedFileP = q.browseWorkspaceFile({ title: "Browse", root: "/ws/A" });
+			expect(headOverlay?.kind).toBe("pick");
+			expect(q.length).toBe(2);
+			// Cancelling queued file-browser overlays on reset leaves the active quickPick intact
+			expect(q.cancelOverlaysByKind("file", null)).toBe(1);
+			expect(await queuedFileP).toBeNull();
+			expect(headOverlay?.kind).toBe("pick");
+			q.finishOverlay(headOverlay, "alpha");
+			expect(await pickP).toBe("alpha");
+			expect(q.active).toBeNull();
+		} else {
+			// modal_with_rowmenu: compact danger dialog keeps Enter safe (defaultButton=null) and clamps accompanying RowMenu submenu
+			const dlgP = q.choose("Delete file?", ["Delete"], { danger: "Delete" });
+			expect(headOverlay?.kind).toBe("dialog");
+			expect(defaultButton(headOverlay)).toBeNull();
+			const entries = normalizeMenuEntries([{ label: "Copy", value: "copy" }, { label: "More", children: [{ label: "Sub", value: "sub" }] }]);
+			expect(entries.length).toBe(2);
+			const placedSub = placeSubmenu({ left: width - 40, right: width - 8, top: 80, bottom: 108 }, { width: 180, height: 90 }, { width, height: 800 });
+			expect(placedSub.left).toBeGreaterThanOrEqual(8);
+			expect(placedSub.left + 180).toBeLessThanOrEqual(Math.max(width - 8, 188));
+			q.finishOverlay(headOverlay, null);
+			expect(await dlgP).toBeNull();
+		}
+
+		// 5. MenuBar visibility setting & Alt-letter menu mapping invariant
 		const menuBarBool = row.menuBar === "show";
 		const merged = merge(DEFAULT_SETTINGS, { menuBar: menuBarBool });
 		expect(merged.menuBar).toBe(menuBarBool);
+		expect(menuForLetter("f")).toBe(0);
+	});
+});
+
+describe("Cycle 3 Shared & Backend Ratchets [C3-4][C3-6][C3-7][C3-12][C3-Q1]", () => {
+	test("[KNOB-10][ERR-06] C3-6: sameRecentPath normalizes Windows drive, mixed separators, trailing slashes, and UNC case on POSIX hosts", () => {
+		expect(sameRecentPath("C:\\Work\\Proj", "c:\\work\\proj\\", "win32")).toBe(true);
+		expect(sameRecentPath("C:/Work/Proj", "C:\\Work\\Proj", "win32")).toBe(true);
+		expect(sameRecentPath("\\\\server\\share\\Proj", "\\\\SERVER\\SHARE\\proj\\", "win32")).toBe(true);
+		expect(sameRecentPath("\\\\server\\share\\", "//SERVER/SHARE", "win32")).toBe(true);
+		expect(sameRecentPath("C:\\Work\\Sub\\..\\Proj", "c:/work/proj", "win32")).toBe(true);
+		expect(sameRecentPath("C:\\Work\\ProjA", "C:\\Work\\ProjB", "win32")).toBe(false);
+		expect(sameRecentPath("/Users/Dev/Proj/", "/users/dev/proj", "darwin")).toBe(true);
+		expect(sameRecentPath("/home/dev/Proj", "/home/dev/proj", "linux")).toBe(false);
+		expect(sameRecentPath("/home/dev/Proj/", "/home/dev/Proj", "linux")).toBe(true);
+	});
+
+	test("[REQ-12][CTR-10] C3-12: dirName handles bare backslashes and isInside matches mixed-separator paths consistently", () => {
+		expect(dirName("\\")).toBe("\\");
+		expect(dirName("\\\\")).toBe("\\");
+		expect(dirName("/")).toBe("/");
+		expect(dirName("///")).toBe("/");
+		expect(dirName("\\a")).toBe("\\");
+		expect(isInside("/Ws", "\\Ws\\a.ssl")).toBe(true);
+		expect(isInside("\\Ws", "/Ws/a.ssl")).toBe(true);
+		expect(isInside("C:\\Work", "c:/work/sub/Rule.ssl")).toBe(true);
+		expect(isInside("\\\\server\\share", "//SERVER/SHARE/sub/Rule.ssl")).toBe(true);
+		// Pure POSIX paths retain strict case sensitivity
+		expect(isInside("/Ws", "/ws/a.ssl")).toBe(false);
+	});
+
+	test("[REQ-06][CTR-01][ERR-01] C3-7: MUTATING_MENU_COMMANDS includes rename-file & trash-file and WORKSPACE_MUTATING_MENU_COMMANDS covers all-RO creates", () => {
+		expect(MUTATING_MENU_COMMANDS.has("rename-file")).toBe(true);
+		expect(MUTATING_MENU_COMMANDS.has("trash-file")).toBe(true);
+		for (const id of ["new-file", "new-folder", "rename-file", "trash-file"]) {
+			expect(WORKSPACE_MUTATING_MENU_COMMANDS.has(id)).toBe(true);
+		}
+	});
+
+	test("[REQ-09][CTR-05] C3-4: DialogQueue.cancelOverlaysByKind cancels both active and queued file-browser overlays cleanly", async () => {
+		let active: any = null;
+		const q = DialogQueue.unified((ov) => { active = ov; });
+		const choiceP = q.choose("Save changes?", ["Save"]);
+		const file1P = q.browseWorkspaceFile({ title: "Browse 1", root: "/ws/A" });
+		const pickP = q.quickPick({ title: "Pick", items: [{ label: "One", value: "1" }] });
+		const file2P = q.browseWorkspaceFile({ title: "Browse 2", root: "/ws/B" });
+		expect(active?.kind).toBe("dialog");
+		expect(q.length).toBe(4);
+
+		// Cancel only file-browser overlays while dialog & quickPick stay queued in FIFO order
+		expect(q.cancelOverlaysByKind("file", null)).toBe(2);
+		expect(await file1P).toBeNull();
+		expect(await file2P).toBeNull();
+		expect(active?.kind).toBe("dialog");
+		expect(q.length).toBe(2);
+
+		q.finishOverlay(active, { button: "Save", value: "" });
+		expect(await choiceP).toBe("Save");
+		expect(active?.kind).toBe("pick");
+		q.finishOverlay(active, "1");
+		expect(await pickP).toBe("1");
+		expect(q.active).toBeNull();
+	});
+
+	test("[KNOB-09][REQ-06][REQ-13] C3-Q1 Option A: displayKeyForPlatform renders Cmd+ on macOS while keeping physical Ctrl chords and pure displayKey unchanged", () => {
+		expect(displayKey("ctrl+shift+p")).toBe("Ctrl+Shift+P");
+		expect(displayKeyForPlatform("ctrl+s", true)).toBe("Cmd+S");
+		expect(displayKeyForPlatform("ctrl+shift+p", true)).toBe("Cmd+Shift+P");
+		expect(displayKeyForPlatform("ctrl+s", false)).toBe("Ctrl+S");
+		for (const chord of MAC_PHYSICAL_CTRL_KEYS) {
+			expect(displayKeyForPlatform(chord, true)).toMatch(/^Ctrl\+/);
+		}
+		expect(shellKeysLabel("save", {}, true)).toBe("Cmd+S");
+		expect(shellKeysLabel("go-back", {}, true)).toBe("Ctrl+-");
+		expect(shellKeysLabel("zoom-out", {}, true)).toBe("Cmd+-");
+		expect(shellKeysLabel("go-to-line", { "ctrl+g": "", "alt+l": "go-to-line" }, true)).toBe("Alt+L");
 	});
 });
 

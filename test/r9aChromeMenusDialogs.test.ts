@@ -266,9 +266,9 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 const { isolateOutsideOverlay } = await import("../src/view/modal");
 const { nextItem } = await import("../src/view/Menu");
 const { textBox } = await import("../src/view/MenuBar");
-const { clampNumericSetting, validateWorkspaceFolderSetting } = await import("../src/view/Settings");
+const { clampNumericSetting, importThemeAction, validateWorkspaceFolderSetting } = await import("../src/view/Settings");
 const { templatesFolderPath } = await import("../src/view/templater");
-const { setState } = await import("../src/view/state");
+const { setState, state } = await import("../src/view/state");
 
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, rel), "utf8").replace(/\r\n/g, "\n");
 const rootTmp = mkdtempSync(join(tmpdir(), "ssl-studio-r9a-"));
@@ -663,14 +663,25 @@ describe("R9A P1 — Settings.tsx, templater.ts, and USER_ONLY_SETTINGS security
 		}
 	});
 
-	test("Settings.tsx uses keyNamesForPlatform, guards IME & inApp theme cancel, and commits text inputs on Enter", () => {
+	test("Settings.tsx uses keyNamesForPlatform, guards IME & inApp theme cancel, and commits text inputs on Enter", async () => {
 		expect(keyNamesForPlatform({ key: "a", ctrlKey: true }, true)).toEqual([]);
 		expect(keyNamesForPlatform({ key: "k", metaKey: true }, true)).toEqual(["cmd+k", "ctrl+k"]);
+
+		// Behavioral check (C3-1): browser host (isDesktop = false) notifies desktop-only limitation and skips saving.
+		let savedTheme = false;
+		setState((s) => { s.messages = []; });
+		const imported = await importThemeAction(async () => {
+			savedTheme = true;
+			return true;
+		}, false);
+		expect(imported).toBe(false);
+		expect(savedTheme).toBe(false);
+		expect(state.messages.some((m) => m.text.includes("only available in the desktop app"))).toBe(true);
+		setState((s) => { s.messages = []; });
 
 		const src = readSrc("../src/view/Settings.tsx");
 		expect(src).toContain("keyNamesForPlatform(e, onMac)");
 		expect(src).toContain("if (e.isComposing || e.keyCode === 229) return true;");
-		expect(src).toContain("if (!inApp) notify(");
 		expect(src).toContain("onKeyDown={commitOnEnter}");
 		expect(src).toContain('saveRelFolder("attachmentsFolder"');
 		expect(src).toContain('saveRelFolder("templatesFolder"');

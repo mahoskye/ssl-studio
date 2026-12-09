@@ -53,7 +53,7 @@ function parseCollapsed(p: string): CollapsedPath {
 }
 
 /** Normalizes separators, collapses `.` and `..` segments, and lowercases Windows paths. */
-function collapsePath(p: string): string {
+export function collapsePath(p: string): string {
 	const { prefix, segments, windows } = parseCollapsed(p);
 	const normPrefix = windows ? prefix.toLowerCase() : prefix;
 	const normSegments = windows ? segments.map((s) => s.toLowerCase()) : segments;
@@ -66,7 +66,7 @@ export const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).po
 
 export const dirName = (path: string): string => {
 	if (!path) return "";
-	if (/^\/+$/.test(path)) return "/";
+	if (/^[\\/]+$/.test(path)) return path.startsWith("\\") ? "\\" : "/";
 	const winRoot = /^([a-zA-Z]:)([\\/])[\\/]*$/.exec(path);
 	if (winRoot) return winRoot[1]! + winRoot[2]!;
 	const uncRoot = /^([\\/]{2}[^\\/]+[\\/][^\\/]+)[\\/]*$/.exec(path);
@@ -80,7 +80,7 @@ export const dirName = (path: string): string => {
 	if (/^[a-zA-Z]:$/.test(dir)) return dir + trimmed[cut]!;
 	const dirWinRoot = /^([a-zA-Z]:)([\\/])[\\/]*$/.exec(dir);
 	if (dirWinRoot) return dirWinRoot[1]! + dirWinRoot[2]!;
-	if (/^\/+$/.test(dir)) return "/";
+	if (/^[\\/]+$/.test(dir)) return dir.startsWith("\\") ? "\\" : "/";
 	const uncPrefix = /^([\\/]{2}[^\\/]+[\\/][^\\/]+)[\\/]*$/.exec(dir);
 	if (uncPrefix) return uncPrefix[1]!;
 	return dir.replace(/[\\/]+$/, "");
@@ -91,22 +91,55 @@ export const joinPath = (base: string, ...parts: string[]) => [base.replace(/[\\
 
 /** `relative` applied to `dir`, "." and ".." included, with the separator `dir` uses. */
 export function resolvePath(dir: string, relative: string): string {
-	const parts = dir.replace(/[\\/]+$/, "").split(/[\\/]/);
+	const sep = dir.includes("\\") && !dir.includes("/") ? "\\" : "/";
+	const trimmedDir = dir.replace(/[\\/]+$/, "");
+	const unc = /^([\\/]{2}[^\\/]+[\\/][^\\/]+)(?:[\\/](.*))?$/.exec(trimmedDir);
+	if (unc) {
+		const uncRoot = unc[1]!.replace(/[\\/]/g, sep);
+		const segs: string[] = [];
+		for (const part of (unc[2] ?? "").split(/[\\/]/)) {
+			if (!part || part === ".") continue;
+			if (part === "..") {
+				if (segs.length > 0) segs.pop();
+			} else {
+				segs.push(part);
+			}
+		}
+		for (const part of relative.split(/[\\/]/)) {
+			if (!part || part === ".") continue;
+			if (part === "..") {
+				if (segs.length > 0) segs.pop();
+			} else {
+				segs.push(part);
+			}
+		}
+		return segs.length ? `${uncRoot}${sep}${segs.join(sep)}` : uncRoot;
+	}
+	const parts = trimmedDir.split(/[\\/]/);
 	for (const part of relative.split(/[\\/]/)) {
 		if (!part || part === ".") continue;
 		if (part !== "..") parts.push(part);
 		else if (parts.length > 1) parts.pop();
 	}
-	const sep = dir.includes("\\") && !dir.includes("/") ? "\\" : "/";
-	if (parts.length === 1 && parts[0] === "") return "/";
+	if (parts.length === 1 && parts[0] === "") return sep;
 	if (parts.length === 1 && /^[a-zA-Z]:$/.test(parts[0]!)) return parts[0]! + sep;
 	return parts.join(sep);
 }
 
 export function isInside(root: string, path: string): boolean {
 	if (!root || !path) return false;
-	const r = collapsePath(root);
-	const p = collapsePath(path);
+	const rp = parseCollapsed(root);
+	const pp = parseCollapsed(path);
+	const fold = rp.windows || pp.windows;
+	const format = (parsed: CollapsedPath) => {
+		const normPrefix = fold ? parsed.prefix.toLowerCase() : parsed.prefix;
+		const normSegments = fold ? parsed.segments.map((s) => s.toLowerCase()) : parsed.segments;
+		if (!normPrefix) return normSegments.join("/");
+		if (normPrefix.endsWith("/")) return normPrefix + normSegments.join("/");
+		return normSegments.length ? `${normPrefix}/${normSegments.join("/")}` : normPrefix;
+	};
+	const r = format(rp);
+	const p = format(pp);
 	if (!r || !p) return false;
 	if (p === r) return true;
 	return r.endsWith("/") ? p.startsWith(r) : p.startsWith(r + "/");

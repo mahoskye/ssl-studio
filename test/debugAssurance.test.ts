@@ -4,11 +4,11 @@
 // generated via pairwise.py, deterministic seeded state-machine transitions,
 // security/sandbox contracts, and all backend/protocol/storage error modes.
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createBackend, dispatch, type Host } from "../src/bun/backend";
-import { DebugManager } from "../src/bun/debug";
+import { DebugManager, resolveWorkspacePath } from "../src/bun/debug";
 import { DebugStateStore, sanitizePersistedDebugState } from "../src/bun/debugStore";
 import {
 	assertSafeLocalSqlStatement,
@@ -2041,6 +2041,258 @@ describe("Cycle 2 QA Ratchets (C2-D1, C2-D2, C2-D3, C2-D4, C2-D7, C2-D10)", () =
 			} finally {
 				be.dispose();
 			}
+		});
+	});
+});
+
+describe("Cycle 3 QA Ratchets (C3-D3, C3-D4, C3-D6)", () => {
+	test("[CTR-03] [ERR-03] [C3-D3] HTTP bridge redacts secrets before error body truncation and across environment, bridgeVersion, and columns", async () => {
+		const SECRET = "SUPER_SECRET_TOKEN_999";
+		let mode: "health-500" | "run-500" | "echo-fields" = "health-500";
+		const srv = trackServer(
+			Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch(req) {
+					const url = new URL(req.url);
+					if (url.pathname === "/health") {
+						if (mode === "health-500") {
+							// Secret starts at byte 189 and ends at byte 211 (straddling byte 200);
+							// redacting before slicing prevents leaking "SUPER_SECRE" and keeps "[REDACTED]".
+							return new Response(`${"x".repeat(182)}Bearer ${SECRET}`, { status: 500 });
+						}
+						if (mode === "echo-fields") {
+							return Response.json({
+								ok: true,
+								production: false,
+								environment: `DEV-${SECRET}`,
+								bridgeVersion: `v1-${SECRET}`,
+								message: `Ready with ${SECRET}`,
+							});
+						}
+						return Response.json({ ok: true, production: false, environment: "DEV" });
+					}
+					if (url.pathname === "/run-script") {
+						// Secret starts at byte 288 and ends at byte 310 (straddling byte 300).
+						return new Response(`${"y".repeat(288)}${SECRET}`, { status: 500 });
+					}
+					if (url.pathname === "/run-datasource") {
+						return Response.json({
+							ok: true,
+							dataSourceResult: {
+								columns: ["ID", `COL_${SECRET}`],
+								rows: [[1, `ROW_${SECRET}`]],
+								rowCount: 1,
+							},
+						});
+					}
+					return new Response("not found", { status: 404 });
+				},
+			}),
+		);
+
+		const wsDir = mkdtempSync(join(rootTmp, "c3-d3-"));
+		const scriptFile = join(wsDir, "Demo.ssl");
+		const dsFile = join(wsDir, "Echo.ds");
+		writeFileSync(scriptFile, ":RETURN 1;\n");
+		writeFileSync(dsFile, ":RETURN 'ok';\n");
+		const ws = new WorkspaceFiles(wsDir);
+		const events: DebugEvent[] = [];
+		const mgr = trackManager(new DebugManager((ev) => events.push(ev), () => ws));
+		mgr.configure({
+			serverUrl: `http://127.0.0.1:${srv.port}`,
+			serverAuthMode: "bearer",
+		});
+
+		// 1. /health HTTP 500 straddling byte 200 must redact before slicing
+		mode = "health-500";
+		const h500 = await mgr.health("starlims-http", SECRET);
+		expect(h500.ok).toBe(false);
+		expect(h500.message).not.toContain("SUPER_SECRET");
+		expect(h500.message).not.toContain(SECRET.slice(0, 8));
+		expect(h500.message).toContain("[REDACTED]");
+
+		// 2. /run-script HTTP 500 straddling byte 300 must redact before slicing
+		mode = "run-500";
+		events.length = 0;
+		let thrownMsg = "";
+		try {
+			await mgr.launch({
+				backend: "starlims-http",
+				targetKind: "script",
+				path: scriptFile,
+				parameters: [],
+				traceMode: false,
+				authSecret: SECRET,
+				confirmNonProduction: true,
+			});
+		} catch (e: any) {
+			thrownMsg = String(e?.message ?? e);
+		}
+		expect(thrownMsg).toContain("HTTP 500");
+		expect(thrownMsg).not.toContain("SUPER_SECRET");
+		expect(thrownMsg).not.toContain(SECRET.slice(0, 8));
+		expect(thrownMsg).toContain("[REDACTED]");
+		expect(JSON.stringify(events)).not.toContain("SUPER_SECRET");
+
+		// 3. Echoed secret in environment, bridgeVersion, and dataSourceResult.columns must be redacted everywhere
+		mode = "echo-fields";
+		events.length = 0;
+		const hOk = await mgr.health("starlims-http", SECRET);
+		expect(hOk.ok).toBe(true);
+		expect(hOk.environment).toBe("DEV-[REDACTED]");
+		expect(hOk.bridgeVersion).toBe("v1-[REDACTED]");
+		expect(hOk.message).toBe("Ready with [REDACTED]");
+
+		await mgr.launch({
+			backend: "starlims-http",
+			targetKind: "datasource",
+			path: dsFile,
+			parameters: [],
+			authSecret: SECRET,
+			confirmNonProduction: true,
+		});
+		const resultEv = events.find((e) => e.type === "result");
+		expect(resultEv && resultEv.type === "result" ? resultEv.result.columns : []).toEqual(["ID", "COL_[REDACTED]"]);
+		expect(resultEv && resultEv.type === "result" ? resultEv.result.rows : []).toEqual([[1, "ROW_[REDACTED]"]]);
+		expect(JSON.stringify(events)).not.toContain("SUPER_SECRET");
+	});
+
+	test("[CTR-08] [REQ-11] [REQ-12] [REQ-24] [C3-D4] resolveWorkspacePath normalizes Windows relative paths and rejects foreign absolute/UNC/rooted paths", async () => {
+		const wsDir = mkdtempSync(join(rootTmp, "c3-d4-"));
+		mkdirSync(join(wsDir, "src", "DueDates"), { recursive: true });
+		const targetFile = join(wsDir, "src", "DueDates", "PlanDueDate.ssl");
+		writeFileSync(targetFile, ":RETURN 1;\n");
+		const ws = new WorkspaceFiles(wsDir);
+
+		// Relative Windows backslash path from a Windows STARLIMS Dev Bridge resolves cleanly inside workspace on all OSes
+		const resolvedRel = resolveWorkspacePath(ws, "src\\DueDates\\PlanDueDate.ssl");
+		expect(resolvedRel).toBe(ws.inside(targetFile));
+		expect(resolvedRel?.includes("\\src\\") || resolvedRel?.includes("src\\DueDates")).toBe(false);
+
+		// Traversal with Windows separators must be rejected
+		expect(resolveWorkspacePath(ws, "..\\outside.ssl")).toBeUndefined();
+		expect(resolveWorkspacePath(ws, "src\\..\\..\\outside.ssl")).toBeUndefined();
+
+		// Foreign Windows drive, UNC, and leading-backslash paths must NEVER be fabricated inside wsDir on POSIX
+		expect(resolveWorkspacePath(ws, "C:\\inetpub\\evil.ssl")).toBeUndefined();
+		expect(resolveWorkspacePath(ws, "C:/inetpub/evil.ssl")).toBeUndefined();
+		expect(resolveWorkspacePath(ws, "C:relative.ssl")).toBeUndefined();
+		expect(resolveWorkspacePath(ws, "\\\\server\\share\\evil.ssl")).toBeUndefined();
+		expect(resolveWorkspacePath(ws, "//server/share/evil.ssl")).toBeUndefined();
+		expect(resolveWorkspacePath(ws, "\\Windows\\win.ini")).toBeUndefined();
+		expect(resolveWorkspacePath(ws, "/etc/passwd")).toBeUndefined();
+
+		// End-to-end Trace Replay verifies frame mapping uses normalized workspace paths and ignores foreign paths
+		const srv = trackServer(
+			Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch(req) {
+					const url = new URL(req.url);
+					if (url.pathname === "/health") return Response.json({ ok: true, production: false, environment: "DEV" });
+					if (url.pathname === "/trace-script") {
+						return Response.json({
+							ok: true,
+							traceFrames: [
+								{ path: "src\\DueDates\\PlanDueDate.ssl", line: 1, procedure: "Plan", locals: { n: 1 } },
+								{ path: "C:\\inetpub\\secret.ssl", line: 9, procedure: "External", locals: {} },
+							],
+						});
+					}
+					return new Response("not found", { status: 404 });
+				},
+			}),
+		);
+		const mgr = trackManager(new DebugManager(() => {}, () => ws));
+		mgr.configure({ serverUrl: `http://127.0.0.1:${srv.port}`, serverAuthMode: "none" });
+		const st = await mgr.launch({
+			backend: "starlims-http",
+			targetKind: "script",
+			path: targetFile,
+			parameters: [],
+			traceMode: true,
+			confirmNonProduction: true,
+		});
+		expect(st.phase).toBe("replaying");
+		expect(st.frames[0]?.path).toBe(ws.inside(targetFile));
+		await mgr.stepOver();
+		const st2 = mgr.currentState();
+		// Foreign Windows absolute path must be dropped (undefined), NEVER fabricated as `<wsDir>/C:\inetpub\...`
+		expect(st2.frames[0]?.path).toBeUndefined();
+	});
+
+	test("[CTR-08] [CTR-09] [REQ-20] [REQ-21] [REQ-24] [C3-D6] storage confinement, UNC workspace IDs, symlink fixture dedup, and same-fileKey breakpoint remap", async () => {
+		await withTempDirs(async () => {
+			const wsDir = mkdtempSync(join(rootTmp, "c3-d6-"));
+			const fileA = join(wsDir, "Demo.ssl");
+			writeFileSync(fileA, ":RETURN 1;\n");
+
+			// 1. sanitizePersistedDebugState rejects traversal, foreign Windows/UNC/rooted, and empty recentParams keys
+			const sanitized = sanitizePersistedDebugState(
+				{
+					breakpoints: [],
+					watches: [],
+					recentParams: {
+						[`${fileA}::Main`]: [{ name: "ok", type: "string", value: "1" }],
+						"Demo.ssl::Main": [{ name: "relOk", type: "string", value: "2" }],
+						"../outside.ssl::Main": [{ name: "bad1", type: "string", value: "x" }],
+						"sub/../../outside.ssl::Main": [{ name: "bad2", type: "string", value: "x" }],
+						"..\\outside.ssl::Main": [{ name: "bad3", type: "string", value: "x" }],
+						"C:\\evil\\x.ssl::Main": [{ name: "bad4", type: "string", value: "x" }],
+						"\\\\server\\share\\x.ssl::Main": [{ name: "bad5", type: "string", value: "x" }],
+						"\\Windows\\x.ssl::Main": [{ name: "bad6", type: "string", value: "x" }],
+						"::Main": [{ name: "bad7", type: "string", value: "x" }],
+					},
+					selectedFixtures: null,
+				},
+				[wsDir],
+			);
+			expect(Object.keys(sanitized.recentParams).sort()).toEqual([`${fileA}::Main`, "Demo.ssl::Main"].sort());
+
+			// 2. UNC workspace IDs with forward/backslash and `..` segments normalize to identical store keys & accept each other
+			const uncFwd = new DebugStateStore("//server/share/a/../ws.ssl-workspace");
+			const uncBack = new DebugStateStore("\\\\server\\share\\ws.ssl-workspace");
+			try {
+				await uncFwd.save(
+					{ breakpoints: [], watches: ["uncWatch"], recentParams: {}, selectedFixtures: null },
+					"\\\\server\\share\\ws.ssl-workspace",
+				);
+				const loaded = await uncBack.load("//server/share/a/../ws.ssl-workspace");
+				expect(loaded.watches).toEqual(["uncWatch"]);
+			} finally {
+				uncFwd.close();
+				uncBack.close();
+			}
+
+			// 3. Explicit fixturePaths deduplicate symlink aliases via fileKey() without duplicate DDL errors
+			const schemaDir = join(wsDir, "schema", "database");
+			mkdirSync(schemaDir, { recursive: true });
+			const ddlReal = join(schemaDir, "01_items.sql");
+			const ddlLink = join(schemaDir, "01_items_alias.sql");
+			writeFileSync(ddlReal, "CREATE TABLE ITEMS (ID INTEGER PRIMARY KEY, NAME TEXT);\nINSERT INTO ITEMS VALUES (1, 'Alpha');\n");
+			symlinkSync(ddlReal, ddlLink);
+			const sqlRun = runLocalSqlDataSource({
+				sqlText: "SELECT ID, NAME FROM ITEMS;",
+				isDataSource: false,
+				parameters: [],
+				fixturePaths: [ddlReal, ddlLink],
+				workspaceRoot: wsDir,
+			});
+			expect(sqlRun.result.rows).toEqual([[1, "Alpha"]]);
+
+			// 4. remapBreakpointsForPath skips redundant `breakpoints: []` clear when old & new paths share the same fileKey
+			const aliasFile = join(wsDir, "DemoAlias.ssl");
+			symlinkSync(fileA, aliasFile);
+			const ws = new WorkspaceFiles(wsDir);
+			const events: DebugEvent[] = [];
+			const mgr = trackManager(new DebugManager((ev) => events.push(ev), () => ws));
+			await mgr.setBreakpoints(fileA, [{ id: "bp-same", path: fileA, line: 1, enabled: true }]);
+			events.length = 0;
+			await mgr.remapBreakpointsForPath(fileA, aliasFile);
+			const bpEvents = events.filter((e) => e.type === "breakpoints");
+			expect(bpEvents.some((e) => e.type === "breakpoints" && e.breakpoints.length === 0)).toBe(false);
+			expect(bpEvents.some((e) => e.type === "breakpoints" && e.breakpoints.length === 1)).toBe(true);
 		});
 	});
 });

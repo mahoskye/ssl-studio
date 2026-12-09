@@ -2,7 +2,7 @@
 // Operates strictly on SQL text and SQL-mode data source directives — contains no SSL parser.
 import { Database } from "bun:sqlite";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	coerceDebugParamValue,
@@ -946,7 +946,8 @@ export function runLocalSqlDataSource(options: LocalSqlRunOptions): LocalSqlRunO
 		const seenFixtures = new Set<string>();
 		const uniqueFixtures: string[] = [];
 		for (const fp of options.fixturePaths) {
-			const norm = process.platform === "win32" ? resolve(fp).toLowerCase() : resolve(fp);
+			// Use fileKey() so macOS case variants and symlink aliases deduplicate identically to discovery (C3-D6).
+			const norm = fileKey(fp);
 			if (seenFixtures.has(norm)) continue;
 			seenFixtures.add(norm);
 			uniqueFixtures.push(fp);

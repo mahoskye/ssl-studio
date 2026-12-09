@@ -64,7 +64,7 @@ import {
 	markdownKeyChanges,
 	markdownKeysNow,
 } from "./editor/editorKeys";
-import { bindable, conflict, displayKey, isModifierKey, keyNamesForPlatform, keysOf, rebind, sharedKeyName, unbind } from "./keys";
+import { bindable, conflict, displayKey, displayKeyForPlatform, isMacPlatform, isModifierKey, keyNamesForPlatform, keysOf, rebind, sharedKeyName, unbind } from "./keys";
 import { Modal } from "./modal";
 import { matchWords } from "./quickRank";
 import { AgentSettingsSection } from "./settings/AgentSettingsSection";
@@ -72,7 +72,8 @@ import { DebugSettingsSection } from "./settings/DebugSettingsSection";
 import { clearSessionAuthSecret } from "./debug/store";
 import { SettingsJsonEditor } from "./settings/SettingsJsonEditor";
 import { StorageLimitsSection } from "./settings/StorageLimitsSection";
-import { canonical, folderSettingsNonce, isFolderSettingsReadOnly, isMultiRootWorkspace, isWorkspaceSettingsReadOnly, loadSettings, notify, refreshInfo, restartLsp, saveSetting, setState, state, syncLivePreviewMode, workspaceFolders, workspaceKey } from "./state";
+import { session } from "./lsp/session";
+import { canonical, folderSettingsNonce, isFolderSettingsReadOnly, isMultiRootWorkspace, isWorkspaceSettingsReadOnly, loadSettings, notify, onWorkspaceFullReset, refreshInfo, restartLsp, saveSetting, setHouseIndentEverywhere, setState, state, syncLivePreviewMode, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 import { openStyleProfile } from "./StyleProfile";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 
@@ -95,7 +96,16 @@ const [jsonMode, setJsonMode] = createSignal(false);
 const [layers, setLayers] = createSignal<SettingsLayers>({ user: {}, workspace: {}, folder: {} });
 const [effectiveView, setEffectiveView] = createSignal<Settings | null>(null);
 const [layersNonce, setLayersNonce] = createSignal(0);
+const [wsResetNonce, setWsResetNonce] = createSignal(0);
 let layersSeq = 0;
+
+onWorkspaceFullReset(() => {
+	layersSeq++;
+	setSelectedFolderRoot("");
+	setLayers({ user: {}, workspace: {}, folder: {} });
+	setEffectiveView(null);
+	setWsResetNonce((n) => n + 1);
+});
 
 /** Computes scope-specific displayed settings so the User tab always shows User values (never Workspace/Folder overrides that cause checkbox snapback; DEF-6). */
 export function scopeDisplayedSettings(
@@ -131,11 +141,15 @@ function effectiveFolderRoot(): string | undefined {
 
 function refreshLayers(folderRoot?: string, opts?: { multi?: boolean; scope?: SettingsScope }) {
 	const seq = ++layersSeq;
+	const startEpoch = workspaceResetEpoch();
 	const startWsKey = workspaceKey(snapshot(state).workspace);
 	const multi = opts?.multi ?? untrack(isMultiRootWorkspace);
 	const targetFolder = folderRoot ?? (multi ? untrack(effectiveFolderRoot) : undefined);
 	const scope = opts?.scope ?? untrack(activeScope);
-	const isCurrent = () => seq === layersSeq && workspaceKey(snapshot(state).workspace) === startWsKey;
+	const isCurrent = () =>
+		seq === layersSeq &&
+		workspaceResetEpoch() === startEpoch &&
+		workspaceKey(snapshot(state).workspace) === startWsKey;
 	if (scope === "folder" && targetFolder) {
 		return backend.settings(targetFolder).then(
 			(s) => {
@@ -167,6 +181,28 @@ function refreshLayers(folderRoot?: string, opts?: { multi?: boolean; scope?: Se
 		},
 		() => {},
 	);
+}
+
+/** Imports a desktop VS Code theme into User scope, or reports the desktop-only limitation cleanly in the browser host (`REQ-08`, `ERR-10`). */
+export async function importThemeAction(
+	saveUserTheme: (themeId: string) => Promise<boolean>,
+	isDesktop: boolean = inApp,
+): Promise<boolean> {
+	if (!isDesktop) {
+		notify("Importing a theme uses the system file dialog and is only available in the desktop app.");
+		return false;
+	}
+	try {
+		const added = await backend.importTheme();
+		if (!added) return false;
+		await loadSettings();
+		const saved = await saveUserTheme(added.id);
+		if (saved) notify(`Imported theme “${added.name}”.`);
+		return saved;
+	} catch (e: any) {
+		notify(`Could not import theme: ${String(e?.message ?? e)}`, "error");
+		return false;
+	}
 }
 
 /** Resolves the classic/imported `<select>` value so unknown or deleted theme IDs fall back to Warm Material (`"__warm__"`) instead of rendering blank. */
@@ -345,11 +381,12 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 
 	const externalSettingsKey = createMemo(() => JSON.stringify({ ...state.settings, layout: undefined }));
 
-	// Reload layers whenever workspace, workspaceFile, selected folder, scope, external settings, folder cache, or Settings tab visibility changes.
+	// Reload layers whenever workspace, workspaceFile, full reset, selected folder, scope, external settings, folder cache, or Settings tab visibility changes.
 	createEffect(
 		() => [
 			state.workspace?.root ?? "",
 			state.workspace?.workspaceFile ?? "",
+			wsResetNonce(),
 			isMultiRootWorkspace(),
 			activeScope(),
 			effectiveFolderRoot() ?? "",
@@ -357,7 +394,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 			folderSettingsNonce(),
 			state.centerView === "settings" || modalOpen(),
 		] as const,
-		([, , multi, scope, folderRoot, , , visible]) => {
+		([, , , multi, scope, folderRoot, , , visible]) => {
 			if (visible) void refreshLayers(folderRoot || undefined, { multi, scope });
 		},
 	);
@@ -530,7 +567,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 	const bindMarkdown = async (id: string, key: string) => {
 		const taken = conflict(key, id, markdownKeysNow());
 		const mine = markdownCommandLabel(id);
-		const name = displayKey(key);
+		const name = displayKeyForPlatform(key, isMacPlatform());
 		const editors = editorsOn(key);
 		const shells = editors ? undefined : keymap()[key];
 		const elsewhere = editors ? `the editor's key for “${editorCommandLabel(editors)}”` : shells ? `the shortcut for “${labelOf(shells)}”` : "";
@@ -622,7 +659,12 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 	};
 
 	const editorKeysFor = (id: string) => editorKeysOf(id, shellKeys()).map(displayEditorKey).join(", ");
-	const markdownKeysFor = (id: string) => keysOf(id, markdownKeysNow()).map(displayKey).join(", ");
+	const markdownKeysFor = (id: string) => {
+		const mac = isMacPlatform();
+		return keysOf(id, markdownKeysNow())
+			.map((k) => displayKeyForPlatform(k, mac))
+			.join(", ");
+	};
 
 	const allShortcutRows = createMemo<ShortcutRow[]>(() => {
 		const shellChanges = state.settings.keys ?? {};
@@ -732,19 +774,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 		return pills;
 	});
 
-	const importTheme = async () => {
-		if (!inApp) notify("Importing a theme uses the system file dialog and is only available in the desktop app.");
-		if (!inApp) return;
-		try {
-			const added = await backend.importTheme();
-			if (!added) return;
-			await loadSettings();
-			await saveUserOnly("theme", added.id);
-			notify(`Imported theme “${added.name}”.`);
-		} catch (e: any) {
-			notify(`Could not import theme: ${String(e?.message ?? e)}`, "error");
-		}
-	};
+	const importTheme = () => importThemeAction((id) => saveUserOnly("theme", id));
 
 	const scale = () => clampScale(shownSettings().uiScale);
 	const serverStatusText = () => {
@@ -1183,7 +1213,11 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 									clearSessionAuthSecret();
 								}
 								if (layers().user.lspPath !== prevLsp) await restartLsp();
-								else await refreshInfo();
+								else {
+									await refreshInfo();
+									if (snapshot(state).lsp.state === "running") session.configure();
+									setHouseIndentEverywhere();
+								}
 							}
 						}}
 						onSwitchToUi={() => setJsonMode(false)}

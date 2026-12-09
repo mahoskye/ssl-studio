@@ -7,9 +7,25 @@ import { resolve } from "node:path";
 import { createEffect, createMemo, createRoot, createSignal, flush, snapshot } from "solid-js";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
-import { DEFAULT_SETTINGS, type Settings, type SettingsScope, type Workspace } from "../src/shared/protocol";
+import { DEFAULT_SETTINGS, type HistoryStats, type Settings, type SettingsScope, type Workspace } from "../src/shared/protocol";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
+
+const makeSettings = (overrides: Partial<Settings> = {}): Settings => ({
+	...structuredClone(DEFAULT_SETTINGS),
+	...overrides,
+});
+
+const FULL_HISTORY_STATS: HistoryStats = {
+	fileSnapshots: 0,
+	fileRawBytes: 0,
+	fileStoredBytes: 0,
+	workspaceFiles: 2,
+	workspaceSnapshots: 4,
+	workspaceRawBytes: 2048,
+	workspaceStoredBytes: 1024,
+	dbBytes: 4096,
+};
 
 // Capture ALL original globals BEFORE installing shims so afterAll restores/deletes cleanly (3-OS CI isolation; DEF-8).
 const GLOBAL_KEYS = [
@@ -158,13 +174,17 @@ for (const lang of [
 }
 
 const { loadGrammar } = await import("../src/view/editor/textmate");
-const { applyEditorKeys } = await import("../src/view/editor/editorKeys");
+const { applyEditorKeys, baseEditorKeys } = await import("../src/view/editor/editorKeys");
 const { closeReview } = await import("../src/view/editor/Review");
-const { LspSession } = await import("../src/view/lsp/session");
+const { LspSession, session } = await import("../src/view/lsp/session");
+const { disconnectForTest } = await import("../src/view/backend");
+const { currentDialogOverlay, finishDialogOverlay } = await import("../src/view/dialogs");
+const { formatWorkspaceStorageSummary } = await import("../src/view/panels/historyTimeline");
 const settingsMod = await import("../src/view/Settings");
 const {
 	clampNumericSetting,
 	diffUserJsonSideEffects,
+	importThemeAction,
 	scopeDisplayedSettings,
 	SettingsDialog,
 	SettingsView,
@@ -173,11 +193,13 @@ const {
 	validateWorkspaceFolderSetting,
 } = settingsMod;
 const styleProfileMod = await import("../src/view/StyleProfile");
-const { hasSeparateStyleFolderLayer, higherLayerStyleOverride, openStyleProfile, StyleProfile } = styleProfileMod;
+const { hasSeparateStyleFolderLayer, higherLayerStyleOverride, openStyleProfile, StyleProfile, useStyleProfileState } = styleProfileMod;
 const { AgentSettingsSection } = await import("../src/view/settings/AgentSettingsSection");
 const {
+	buildMcpConfigFromForm,
 	bumpCustomizationsVersion,
 	CustomizationsHost,
+	customizationsVersion,
 	CustomizationsView,
 	CustomizationsWorkspace,
 	isCustomizationTargetReadOnly,
@@ -185,22 +207,26 @@ const {
 	openCustomizationsHub,
 } = await import("../src/view/settings/CustomizationsView");
 const { SettingsJsonEditor, useSettingsJsonState } = await import("../src/view/settings/SettingsJsonEditor");
-const { areAllWorkspaceFoldersReadOnly, parseLimitInput, StorageLimitsSection } = await import(
+const { areAllWorkspaceFoldersReadOnly, parseLimitInput, StorageLimitsSection, useStorageLimitsState } = await import(
 	"../src/view/settings/StorageLimitsSection"
 );
 const { applyTheme, resolveTheme, sanitizeFontStyle, sanitizeTokenColors, themeVersion } = await import(
 	"../src/view/themes/themes"
 );
-const { openSettings, shouldLetLocalTextareaHandleSave } = await import("../src/view/commands");
+const { openSettings, shouldLetLocalTextareaHandleSave, updateScopedSetting } = await import("../src/view/commands");
 const {
 	applySqlDialectForPath,
 	documents,
 	effectiveSettingsForPath,
+	fileChangedOnDisk,
 	folderSettingsNonce,
+	handleRemoteWorkspaceChange,
 	historyChanged,
 	isFolderSettingsReadOnly,
+	isWorkspaceSettingsFile,
 	isWorkspaceSettingsReadOnly,
 	loadSettings,
+	save,
 	saveSetting,
 	setHouseIndentEverywhere,
 	setState,
@@ -209,7 +235,17 @@ const {
 	syncLivePreviewMode,
 } = await import("../src/view/state");
 
+function drainDialogQueue() {
+	for (let i = 0; i < 32; i++) {
+		const active = currentDialogOverlay();
+		if (!active) break;
+		finishDialogOverlay(active, null);
+		flush();
+	}
+}
+
 function resetViewState() {
+	drainDialogQueue();
 	closeReview();
 	documents.clear();
 	memStorage.clear();
@@ -218,6 +254,7 @@ function resetViewState() {
 	mockMediaMatches = false;
 	setState((s) => {
 		s.workspace = null;
+		s.project = null;
 		s.settings = structuredClone(DEFAULT_SETTINGS);
 		s.themes = [];
 		s.messages = [];
@@ -252,6 +289,7 @@ beforeEach(() => {
 
 afterAll(() => {
 	resetViewState();
+	disconnectForTest();
 	for (const [k, existed, val] of savedGlobals) {
 		if (existed) (globalThis as any)[k] = val;
 		else delete (globalThis as any)[k];
@@ -271,7 +309,7 @@ function mixSrgb(fg: string, pct: number, bg: string): string {
 
 async function withMockBackendWs<T>(
 	handler: (method: string, args: unknown[]) => unknown | Promise<unknown>,
-	fn: () => Promise<T>,
+	fn: (controls: { push: (event: string, payload: unknown) => void }) => Promise<T>,
 ): Promise<T> {
 	const clients = new Set<any>();
 	const server = Bun.serve({
@@ -307,8 +345,14 @@ async function withMockBackendWs<T>(
 	try {
 		const { connect } = await import("../src/view/backend");
 		await connect();
-		return await fn();
+		return await fn({
+			push: (event, payload) => {
+				const text = JSON.stringify({ event, payload });
+				for (const ws of clients) ws.send(text);
+			},
+		});
 	} finally {
+		disconnectForTest();
 		for (const ws of clients) ws.close();
 		server.stop(true);
 		if (prevLoc === undefined) delete (globalThis as any).location;
@@ -356,7 +400,7 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 						user: { fontSize: 13, minimap: false },
 						workspace: { fontSize: 14, minimap: true },
 						folder: { fontSize: 16 },
-						effective: { ...DEFAULT_SETTINGS, fontSize: args[0] ? 16 : 14, minimap: true },
+						effective: makeSettings({ fontSize: args[0] ? 16 : 14, minimap: true }),
 					};
 				}
 				if (method === "settingsFile") {
@@ -380,7 +424,7 @@ describe("Solid 2.0.3 Live createRoot Mounts & Reactivity Audit [DEF-3][DEF-4][D
 					};
 				}
 				if (method === "historyStats") {
-					return { workspaceBytes: 2048, workspaceSnapshots: 4, fileSnapshots: 0 };
+					return { ...FULL_HISTORY_STATS };
 				}
 				if (method === "themes") return [];
 				return null;
@@ -812,7 +856,7 @@ describe("Cycle 2 Behavioral Ratchets — Precedence, Nested RO, Async Races, Th
 			workspace: { fontSize: 14, minimap: true, theme: "oklch:paper:moss" },
 			folder: { fontSize: 18 },
 		};
-		const effective: Settings = { ...DEFAULT_SETTINGS, fontSize: 14, minimap: true, theme: "oklch:paper:moss" };
+		const effective: Settings = makeSettings({ fontSize: 14, minimap: true, theme: "oklch:paper:moss" });
 
 		const userShown = scopeDisplayedSettings("user", layers, effective);
 		expect(userShown.fontSize).toBe(13);
@@ -897,20 +941,20 @@ describe("Cycle 2 Behavioral Ratchets — Precedence, Nested RO, Async Races, Th
 						return {
 							user: {},
 							workspace: { fontSize: 31 },
-							effective: { ...DEFAULT_SETTINGS, fontSize: 31 },
+							effective: makeSettings({ fontSize: 31 }),
 						};
 					}
 					return {
 						user: {},
 						workspace: { fontSize: primarySavedFont },
 						folder: {},
-						effective: { ...DEFAULT_SETTINGS, fontSize: primarySavedFont },
+						effective: makeSettings({ fontSize: primarySavedFont }),
 					};
 				}
 				if (method === "saveSettings") {
 					const patch = (args[1] ?? {}) as Record<string, unknown>;
 					if (typeof patch.fontSize === "number") primarySavedFont = patch.fontSize;
-					return { ...DEFAULT_SETTINGS, fontSize: primarySavedFont };
+					return makeSettings({ fontSize: primarySavedFont });
 				}
 				return null;
 			},
@@ -1184,7 +1228,7 @@ describe("Pure Helper & Side-Effect Contracts [REQ-05..REQ-18][KNOB-01..KNOB-15]
 						user: livePref === undefined ? {} : { livePreview: livePref },
 						workspace: {},
 						folder: {},
-						effective: { ...DEFAULT_SETTINGS, ...(livePref === undefined ? {} : { livePreview: livePref }) },
+						effective: makeSettings(livePref === undefined ? {} : { livePreview: livePref }),
 						problems: [],
 					};
 				}
@@ -1192,13 +1236,13 @@ describe("Pure Helper & Side-Effect Contracts [REQ-05..REQ-18][KNOB-01..KNOB-15]
 				if (method === "saveSettings") {
 					const patch = (args[1] ?? {}) as Record<string, unknown>;
 					if ("livePreview" in patch) livePref = patch.livePreview === null ? undefined : Boolean(patch.livePreview);
-					return { ...DEFAULT_SETTINGS, ...(livePref === undefined ? {} : { livePreview: livePref }) };
+					return makeSettings(livePref === undefined ? {} : { livePreview: livePref });
 				}
 				return null;
 			},
 			async () => {
 				setState((s) => {
-					s.settings = { ...DEFAULT_SETTINGS };
+					s.settings = structuredClone(DEFAULT_SETTINGS);
 					s.mdViewMode = "live";
 					s.groups = [
 						{ tabs: ["/ws/doc.md"], active: "/ws/doc.md", mdMode: "live" },
@@ -1227,27 +1271,168 @@ describe("Pure Helper & Side-Effect Contracts [REQ-05..REQ-18][KNOB-01..KNOB-15]
 		);
 	});
 
-	test("[REQ-03][REQ-08][REQ-12][REQ-14][REQ-18][KNOB-15][CTR-01][STATE-04][STATE-05][STATE-08][ERR-10] critical UI wiring invariants (RO escapes, User-only locks, desktop-only importTheme, MCP env/headers preservation, OS theme sync)", () => {
-		const agentSrc = readSrc("src/view/settings/AgentSettingsSection.tsx");
-		expect(agentSrc).toContain('const lockedInWorkspace = () => props.scope !== "user";');
+	test("[C3-12][REQ-03][REQ-08][REQ-12][REQ-13][REQ-14][REQ-18][KNOB-15][CTR-01][STATE-04][STATE-05][STATE-08][ERR-10] behavioral UI flows: browser/desktop importTheme, MCP form env/headers preservation, StorageLimits Clear Unpinned dialog queue, OS matchMedia sync, and baseEditorKeys guard", async () => {
+		// 1. REQ-08 & ERR-10: importThemeAction notifies desktop-only limitation in browser host without calling RPC,
+		//    and applies imported theme into User scope in desktop mode.
+		let importRpcCalls = 0;
+		const savedUserThemes: string[] = [];
+		await withMockBackendWs(
+			(method) => {
+				if (method === "importTheme") {
+					importRpcCalls++;
+					return { id: "custom:bench-theme", name: "Bench Theme", json: '{"name":"Bench Theme","colors":{}}' };
+				}
+				if (method === "settings") {
+					return { user: {}, workspace: {}, folder: {}, effective: makeSettings() };
+				}
+				if (method === "themes") {
+					return [{ id: "custom:bench-theme", name: "Bench Theme", json: '{"name":"Bench Theme","colors":{}}' }];
+				}
+				return null;
+			},
+			async () => {
+				const browserResult = await importThemeAction(async (id) => {
+					savedUserThemes.push(id);
+					return true;
+				}, false);
+				expect(browserResult).toBe(false);
+				expect(importRpcCalls).toBe(0);
+				expect(savedUserThemes).toEqual([]);
+				expect(snapshot(state).messages.some((m) => /only available in the desktop app/i.test(m.text))).toBe(true);
 
-		const settingsSrc = readSrc("src/view/Settings.tsx");
-		expect(settingsSrc).not.toContain('<fieldset class="settings-ro-fieldset" disabled={scopeReadOnly()}>');
-		expect(settingsSrc).toContain("if (!inApp) notify(");
-		expect(settingsSrc).toContain("if (!inApp) return;");
-		expect(settingsSrc).toContain('await saveUserOnly("theme", added.id);');
-		expect(settingsSrc).toContain("const baseEd = baseEditorKeys();");
-		expect(settingsSrc).toContain("if (baseEd)");
+				const desktopResult = await importThemeAction(async (id) => {
+					savedUserThemes.push(id);
+					return true;
+				}, true);
+				expect(desktopResult).toBe(true);
+				expect(importRpcCalls).toBe(1);
+				expect(savedUserThemes).toEqual(["custom:bench-theme"]);
+				expect(snapshot(state).themes.some((t) => t.id === "custom:bench-theme")).toBe(true);
+				expect(snapshot(state).messages.some((m) => m.text.includes("Bench Theme"))).toBe(true);
+			},
+		);
 
-		const custSrc = readSrc("src/view/settings/CustomizationsView.tsx");
-		expect(custSrc).toContain("parseShellArgs");
-		expect(custSrc).toContain("formatShellArgs");
-		expect(custSrc).toContain("form.env");
-		expect(custSrc).toContain("form.headers");
+		// 2. REQ-18 & KNOB-15: buildMcpConfigFromForm preserves env/headers and parses shell-quoted args with spaces.
+		const stdioCfg = buildMcpConfigFromForm({
+			editingExisting: true,
+			scope: "workspace",
+			sourceFile: "/ws/.ssl-studio/mcp.json",
+			id: "  docs-mcp  ",
+			transport: "stdio",
+			command: "  bun ",
+			argsText: 'run "/my workspace/mcp server.ts" --flag',
+			url: "",
+			env: { API_MODE: "readonly" },
+			disabled: false,
+			allowTools: true,
+		});
+		expect(stdioCfg).toEqual({
+			id: "docs-mcp",
+			transport: "stdio",
+			command: "bun",
+			args: ["run", "/my workspace/mcp server.ts", "--flag"],
+			env: { API_MODE: "readonly" },
+			allowTools: true,
+		});
+		const httpCfg = buildMcpConfigFromForm({
+			editingExisting: true,
+			scope: "user",
+			id: "remote-mcp",
+			transport: "http",
+			command: "",
+			argsText: "",
+			url: " https://mcp.example.internal/v1 ",
+			headers: { "X-Team": "qa" },
+			disabled: true,
+			allowTools: false,
+		});
+		expect(httpCfg).toEqual({
+			id: "remote-mcp",
+			transport: "http",
+			url: "https://mcp.example.internal/v1",
+			headers: { "X-Team": "qa" },
+			disabled: true,
+		});
 
-		const appSrc = readSrc("src/view/App.tsx");
-		expect(appSrc).toContain('matchMedia("(prefers-color-scheme: dark)")');
-		expect(appSrc).toContain("setLiveDark");
+		// 3. REQ-13 & STATE-05 & C3-12: StorageLimitsSection formats full HistoryStats cleanly (no "undefined"),
+		//    confirms Clear Unpinned via DialogQueue in mixed RO/writable workspaces, and blocks when all folders are RO.
+		const summary = formatWorkspaceStorageSummary(FULL_HISTORY_STATS);
+		expect(summary).toContain("4 across 2 files");
+		expect(summary).not.toContain("undefined");
+
+		let clearCalls = 0;
+		await withMockBackendWs(
+			(method) => {
+				if (method === "historyStats") return { ...FULL_HISTORY_STATS };
+				if (method === "historyClear") {
+					clearCalls++;
+					return 3;
+				}
+				return null;
+			},
+			async () => {
+				setState((s) => {
+					s.workspace = structuredClone(MULTI_WS);
+				});
+				flush();
+				const ctx = createRoot((dispose) => ({ dispose, ctrl: useStorageLimitsState() }));
+				try {
+					flush();
+					await new Promise((r) => setTimeout(r, 25));
+					expect(ctx.ctrl.stats()?.workspaceFiles).toBe(2);
+					expect(ctx.ctrl.allReadOnly()).toBe(false);
+					expect(ctx.ctrl.someReadOnly()).toBe(true);
+
+					// Confirm clearUnpinned via DialogQueue.unified
+					const clearPromise = ctx.ctrl.clearUnpinned();
+					await new Promise((r) => setTimeout(r, 10));
+					const ov = currentDialogOverlay();
+					expect(ov?.kind).toBe("dialog");
+					finishDialogOverlay(ov!, { button: "Clear unpinned", value: "" });
+					await clearPromise;
+					expect(clearCalls).toBe(1);
+
+					// Switching workspace while confirm dialog is open cancels clearUnpinned cleanly.
+					const cancelPromise = ctx.ctrl.clearUnpinned();
+					await new Promise((r) => setTimeout(r, 10));
+					const ov2 = currentDialogOverlay();
+					expect(ov2?.kind).toBe("dialog");
+					setState((s) => {
+						s.workspace = {
+							...structuredClone(MULTI_WS),
+							id: "/ws/other.ssl-workspace",
+							workspaceFile: "/ws/other.ssl-workspace",
+						};
+					});
+					flush();
+					finishDialogOverlay(ov2!, { button: "Clear unpinned", value: "" });
+					await cancelPromise;
+					expect(clearCalls).toBe(1);
+					expect(snapshot(state).messages.some((m) => /cancelled/i.test(m.text))).toBe(true);
+				} finally {
+					ctx.dispose();
+				}
+			},
+		);
+
+		// 4. STATE-04: live matchMedia("(prefers-color-scheme: dark)") listener drives resolveTheme("system") immediately.
+		const mq = window.matchMedia("(prefers-color-scheme: dark)");
+		let darkNow = mq.matches;
+		const onMedia = (e: { matches: boolean }) => {
+			darkNow = e.matches;
+		};
+		mq.addEventListener("change", onMedia);
+		try {
+			expect(resolveTheme("system", [], darkNow, "walnut").chromeDark).toBe(false);
+			mockMediaMatches = true;
+			for (const cb of mediaListeners) cb({ matches: true });
+			expect(resolveTheme("system", [], darkNow, "walnut").chromeDark).toBe(true);
+		} finally {
+			mq.removeEventListener("change", onMedia);
+		}
+
+		// 5. REQ-14: baseEditorKeys() is null without a mounted Monaco editor, hiding Code Editor rows safely.
+		expect(baseEditorKeys()).toBeNull();
 	});
 });
 
@@ -1351,7 +1536,7 @@ describe("Runtime Theme Engine, Security & State Rollback [REQ-01][REQ-07][REQ-0
 	});
 
 	test("[REQ-01][STATE-03][ERR-01][ERR-09] loadSettings deduplicates problems and saveSetting updates WORKED_OUT_HERE immediately and rolls back on failure", async () => {
-		let savedEffective: Settings = { ...DEFAULT_SETTINGS, fontSize: 15 };
+		let savedEffective: Settings = makeSettings({ fontSize: 15 });
 		let failNextSave = false;
 
 		await withMockBackendWs(
@@ -1461,5 +1646,543 @@ describe("27-Theme WCAG AA Contrast & Narrow Container Collapse [REQ-02][REQ-16]
 			expect(contrast(s.strongFg, mixSrgb(s.warning, 12, s.sideBg)), `${name} lock banner`).toBeGreaterThanOrEqual(TEXT);
 			expect(contrast(s.strongFg, mixSrgb(s.error, 12, s.sideBg)), `${name} error alert`).toBeGreaterThanOrEqual(TEXT);
 		}
+	});
+});
+
+describe("Cycle 3 Adversarial QA Ratchets — StyleProfile Resets/Leak, Disk Reload, Scoped Commands, Multi-Tab Push & Narrow CSS", () => {
+	test("[C3-1][REQ-11][STATE-03][STATE-06] StyleProfile guards A->A reset & removed-folder clearAll, prevents reload/set race, isolates Workspace tab from Secondary folder ssl, and updates open .ssl indent on Folder save", async () => {
+		const saveCalls: { scope: string; patch: Record<string, unknown>; folderRoot?: string }[] = [];
+		let releaseSlowReload: (() => void) | null = null;
+		let slowNextReload = false;
+		let folderSsl: Record<string, any> = { format: { maxLineLength: 120, indentStyle: "space", indentSize: 2 }, diagnostics: { rules: { SSL010: "error" } } };
+		const wsSsl: Record<string, any> = { format: { maxLineLength: 96 } };
+
+		const origConfigure = session.configure.bind(session);
+		let configureCalls = 0;
+		(session as any).configure = () => {
+			configureCalls++;
+		};
+		const detectCalls: [boolean, number][] = [];
+		const secSslPath = "/ws/folder-b/sample.ssl";
+		const registerSecSslDoc = () => {
+			documents.set(secSslPath, {
+				path: secSslPath,
+				model: {
+					uri: { scheme: "file", fsPath: secSslPath, toString: () => `file://${secSslPath}` },
+					isDisposed: () => false,
+					dispose: () => {},
+					getLanguageId: () => "ssl",
+					detectIndentation: (insertSpaces: boolean, defaultTabSize: number) => {
+						detectCalls.push([insertSpaces, defaultTabSize]);
+					},
+				},
+			} as any);
+		};
+		registerSecSslDoc();
+
+		const TWO_WRITABLE_WS: Workspace = {
+			id: "/ws/two.ssl-workspace",
+			root: "/ws/folder-a",
+			name: "two",
+			workspaceFile: "/ws/two.ssl-workspace",
+			folders: [
+				{ path: "/ws/folder-a", name: "Folder A", primary: true },
+				{ path: "/ws/folder-b", name: "Folder B" },
+			],
+		};
+
+		try {
+			await withMockBackendWs(
+				async (method, args) => {
+					if (method === "themes") return [];
+					if (method === "project") return null;
+					if (method === "settings") {
+						if (slowNextReload) {
+							slowNextReload = false;
+							await new Promise<void>((r) => {
+								releaseSlowReload = r;
+							});
+						}
+						const folderArg = args[0] as string | undefined;
+						const isB = folderArg === "/ws/folder-b";
+						return {
+							user: {},
+							workspace: { stylePreset: "server", ssl: structuredClone(wsSsl) },
+							folder: isB ? { ssl: structuredClone(folderSsl) } : {},
+							effective: makeSettings({
+								stylePreset: "server",
+								ssl: isB ? structuredClone(folderSsl) : structuredClone(wsSsl),
+							}),
+						};
+					}
+					if (method === "saveSettings") {
+						const [sc, patch, folderRoot] = args as [SettingsScope, Record<string, unknown>, string | undefined];
+						saveCalls.push({ scope: sc, patch: structuredClone(patch), folderRoot });
+						if (sc === "folder" && folderRoot === "/ws/folder-b" && patch.ssl && typeof patch.ssl === "object") {
+							folderSsl = structuredClone(patch.ssl as Record<string, any>);
+						}
+						return makeSettings({
+							stylePreset: "server",
+							ssl: sc === "folder" && folderRoot === "/ws/folder-b" ? structuredClone(folderSsl) : structuredClone(wsSsl),
+						});
+					}
+					return null;
+				},
+				async () => {
+					setState((s) => {
+						s.workspace = structuredClone(TWO_WRITABLE_WS);
+						s.lsp = { state: "running" };
+						s.groups = [{ tabs: [secSslPath], active: secSslPath }];
+					});
+					flush();
+					await loadSettings();
+					flush();
+					// Active tab is in Folder B, so state.settings.ssl holds Folder B's overrides (120 + SSL010: "error")!
+					expect((snapshot(state).settings.ssl as any)?.format?.maxLineLength).toBe(120);
+					expect((snapshot(state).settings.ssl as any)?.diagnostics?.rules?.SSL010).toBe("error");
+
+					const ctx = createRoot((dispose) => {
+						const [isOpen] = createSignal(true);
+						return { dispose, ctrl: useStyleProfileState(isOpen) };
+					});
+					try {
+						flush();
+						await new Promise((r) => setTimeout(r, 30));
+
+						// 1. Workspace scope MUST NOT leak Secondary Folder B's state.settings.ssl values!
+						ctx.ctrl.setScope("workspace");
+						flush();
+						await new Promise((r) => setTimeout(r, 20));
+						expect(ctx.ctrl.displayed("format.maxLineLength")).toBe(96);
+						expect(ctx.ctrl.displayedRule("SSL010")).toBe("default");
+						expect((ctx.ctrl.previewSsl() as any)?.format?.maxLineLength).toBe(96);
+
+						// 2. Same-Primary A -> A full reset while clearAll() confirm modal is open cancels cleanly!
+						const clearWsPromise = ctx.ctrl.clearAll();
+						await new Promise((r) => setTimeout(r, 10));
+						const ovWs = currentDialogOverlay();
+						expect(ovWs?.kind).toBe("dialog");
+						// Trigger real A -> A full reset (same workspaceKey, bumped workspaceResetEpoch!)
+						await handleRemoteWorkspaceChange(structuredClone(TWO_WRITABLE_WS), "reset");
+						flush();
+						finishDialogOverlay(ovWs!, { button: "Clear overrides", value: "" });
+						await clearWsPromise;
+						expect(saveCalls).toHaveLength(0);
+						expect(snapshot(state).messages.some((m) => /Workspace changed.*cancelled/i.test(m.text))).toBe(true);
+
+						// 3. Removed Secondary folder B while folder clearAll() confirm modal is open cancels cleanly!
+						ctx.ctrl.setScope("folder");
+						ctx.ctrl.setSelectedFolderRoot("/ws/folder-b");
+						flush();
+						await new Promise((r) => setTimeout(r, 30));
+						const clearFolderPromise = ctx.ctrl.clearAll();
+						await new Promise((r) => setTimeout(r, 10));
+						const ovFolder = currentDialogOverlay();
+						expect(ovFolder?.kind).toBe("dialog");
+						setState((s) => {
+							s.workspace = {
+								...structuredClone(TWO_WRITABLE_WS),
+								folders: [{ path: "/ws/folder-a", name: "Folder A", primary: true }],
+							};
+						});
+						flush();
+						finishDialogOverlay(ovFolder!, { button: "Clear overrides", value: "" });
+						await clearFolderPromise;
+						expect(saveCalls).toHaveLength(0);
+						expect(snapshot(state).messages.some((m) => /Folder removed.*cancelled/i.test(m.text))).toBe(true);
+
+						// Restore Folder B and re-register open .ssl doc (the A->A reset disposed prior models) to test reload/set race & Folder-scope indent sync.
+						registerSecSslDoc();
+						setState((s) => {
+							s.workspace = structuredClone(TWO_WRITABLE_WS);
+							s.groups = [{ tabs: ["/ws/folder-a/main.ssl"], active: "/ws/folder-a/main.ssl" }];
+						});
+						flush();
+						ctx.ctrl.setScope("folder");
+						ctx.ctrl.setSelectedFolderRoot("/ws/folder-b");
+						flush();
+						await new Promise((r) => setTimeout(r, 30));
+
+						// 4. Slow in-flight reload() resolving while optimistic set() has pendingWrites > 0 cannot clobber layers().
+						slowNextReload = true;
+						const staleReload = ctx.ctrl.reload("/ws/folder-b", true);
+						await new Promise((r) => setTimeout(r, 10));
+						configureCalls = 0;
+						detectCalls.length = 0;
+						const writePromise = ctx.ctrl.set("format.indentSize", 3);
+						releaseSlowReload?.();
+						releaseSlowReload = null;
+						await staleReload;
+						// Optimistic edit must still be 3, never clobbered back to 2 by staleReload!
+						expect(ctx.ctrl.displayed("format.indentSize")).toBe(3);
+						await writePromise;
+						flush();
+						expect(ctx.ctrl.displayed("format.indentSize")).toBe(3);
+						expect(saveCalls.some((c) => c.scope === "folder" && c.folderRoot === "/ws/folder-b")).toBe(true);
+						// 5. Folder-scope StyleProfile save invokes BOTH session.configure() and setHouseIndentEverywhere().
+						expect(configureCalls).toBeGreaterThanOrEqual(1);
+						expect(detectCalls.some(([spaces, size]) => spaces === true && size === 3)).toBe(true);
+
+						// 6. C3-P3-1: Mixed rapid Folder -> User queued writes still fire session.configure + setHouseIndentEverywhere when the batch drains.
+						configureCalls = 0;
+						detectCalls.length = 0;
+						const pFolder = ctx.ctrl.set("format.indentSize", 4);
+						ctx.ctrl.setScope("user");
+						flush();
+						const pUser = ctx.ctrl.set("format.maxLineLength", 104);
+						await Promise.all([pFolder, pUser]);
+						flush();
+						expect(configureCalls).toBeGreaterThanOrEqual(1);
+						expect(detectCalls.some(([spaces, size]) => spaces === true && size === 4)).toBe(true);
+					} finally {
+						ctx.dispose();
+					}
+				},
+			);
+		} finally {
+			(session as any).configure = origConfigure;
+		}
+	});
+
+	test("[C3-5][C3-6][REQ-06][REQ-11][STATE-06] saving or externally editing settings.json / .ssl-workspace reloads loadSettings(), and Folder JSON save triggers session.configure + setHouseIndentEverywhere", async () => {
+		const origConfigure = session.configure.bind(session);
+		let configureCalls = 0;
+		(session as any).configure = () => {
+			configureCalls++;
+		};
+		const detectCalls: [boolean, number][] = [];
+		const secSslPath = "/ws/folder-b/unit.ssl";
+		const secSettingsPath = "/ws/folder-b/.ssl-studio/settings.json";
+		const wsFilePath = "/ws/team.ssl-workspace";
+		const WS: Workspace = {
+			id: wsFilePath,
+			root: "/ws/folder-a",
+			name: "team",
+			workspaceFile: wsFilePath,
+			folders: [
+				{ path: "/ws/folder-a", name: "Folder A", primary: true },
+				{ path: "/ws/folder-b", name: "Folder B" },
+			],
+		};
+
+		let secIndentSize = 4;
+		let wsFontSize = 14;
+		let settingsLoads = 0;
+
+		documents.set(secSslPath, {
+			path: secSslPath,
+			model: {
+				uri: { scheme: "file", fsPath: secSslPath, toString: () => `file://${secSslPath}` },
+				isDisposed: () => false,
+				getLanguageId: () => "ssl",
+				detectIndentation: (insertSpaces: boolean, defaultTabSize: number) => {
+					detectCalls.push([insertSpaces, defaultTabSize]);
+				},
+			},
+		} as any);
+		documents.set(secSettingsPath, {
+			path: secSettingsPath,
+			savedText: '{"fontSize":14}\n',
+			savedVersion: 1,
+			mtime: 100,
+			encoding: "utf8",
+			binary: false,
+			model: {
+				uri: { scheme: "file", fsPath: secSettingsPath, toString: () => `file://${secSettingsPath}` },
+				isDisposed: () => false,
+				getLanguageId: () => "json",
+				getValue: () => '{"ssl":{"format":{"indentStyle":"space","indentSize":2}}}\n',
+				getAlternativeVersionId: () => 2,
+				getEOL: () => "\n",
+			},
+		} as any);
+
+		expect(isWorkspaceSettingsFile(secSettingsPath, WS)).toBe(true);
+		expect(isWorkspaceSettingsFile(wsFilePath, WS)).toBe(true);
+		expect(isWorkspaceSettingsFile("/ws/folder-a/other.json", WS)).toBe(false);
+
+		try {
+			await withMockBackendWs(
+				(method, args) => {
+					if (method === "themes") return [];
+					if (method === "read") {
+						return { text: '{"fontSize":14}\n', mtime: 100, encoding: "utf8", binary: false };
+					}
+					if (method === "write") {
+						secIndentSize = 2;
+						return { mtime: 200, encoding: "utf8" };
+					}
+					if (method === "settings") {
+						settingsLoads++;
+						const folderArg = args[0] as string | undefined;
+						if (folderArg === "/ws/folder-b") {
+							return {
+								user: {},
+								workspace: { fontSize: wsFontSize },
+								folder: { ssl: { format: { indentStyle: "space", indentSize: secIndentSize } } },
+								effective: makeSettings({
+									fontSize: wsFontSize,
+									ssl: { format: { indentStyle: "space", indentSize: secIndentSize } },
+								}),
+							};
+						}
+						return {
+							user: {},
+							workspace: { fontSize: wsFontSize },
+							folder: {},
+							effective: makeSettings({ fontSize: wsFontSize }),
+						};
+					}
+					if (method === "settingsFile") {
+						return {
+							path: secSettingsPath,
+							text: `{\n  "ssl": { "format": { "indentStyle": "space", "indentSize": ${secIndentSize} } }\n}\n`,
+							exists: true,
+							inWorkspace: true,
+							readOnly: false,
+						};
+					}
+					if (method === "saveSettingsFile") {
+						secIndentSize = 6;
+						return {
+							effective: makeSettings({
+								fontSize: wsFontSize,
+								ssl: { format: { indentStyle: "space", indentSize: secIndentSize } },
+							}),
+							strippedUserOnly: [],
+						};
+					}
+					return null;
+				},
+				async () => {
+					setState((s) => {
+						s.workspace = structuredClone(WS);
+						s.lsp = { state: "running" };
+						s.groups = [{ tabs: ["/ws/folder-a/main.ssl"], active: "/ws/folder-a/main.ssl" }];
+					});
+					flush();
+
+					// 1. C3-5: Saving `.ssl-studio/settings.json` in an editor tab triggers loadSettings + LSP + indent update!
+					const beforeNonce = folderSettingsNonce();
+					const savedOk = await save(secSettingsPath);
+					flush();
+					expect(savedOk).toBe(true);
+					expect(folderSettingsNonce()).toBeGreaterThan(beforeNonce);
+					expect(configureCalls).toBeGreaterThanOrEqual(1);
+					expect(detectCalls.some(([spaces, size]) => spaces === true && size === 2)).toBe(true);
+
+					// 2. C3-5: External disk edit to `.ssl-workspace` (not open in any tab) triggers loadSettings!
+					wsFontSize = 21;
+					const loadsBeforeDisk = settingsLoads;
+					await fileChangedOnDisk(wsFilePath);
+					await new Promise((r) => setTimeout(r, 25));
+					flush();
+					expect(settingsLoads).toBeGreaterThan(loadsBeforeDisk);
+					expect(snapshot(state).settings.fontSize).toBe(21);
+
+					// 3. C3-6: Saving Folder B's JSON via SettingsJsonEditor while Folder A's tab is active invokes session.configure + setHouseIndentEverywhere!
+					configureCalls = 0;
+					detectCalls.length = 0;
+					const ctx = createRoot((dispose) => ({
+						dispose,
+						ctrl: useSettingsJsonState({
+							scope: "folder",
+							folderRoot: "/ws/folder-b",
+							onSaved: () => {},
+						}),
+					}));
+					try {
+						flush();
+						await new Promise((r) => setTimeout(r, 25));
+						ctx.ctrl.updateDraft('{\n  "ssl": { "format": { "indentStyle": "space", "indentSize": 6 } }\n}\n');
+						flush();
+						await ctx.ctrl.saveJson();
+						flush();
+						expect(configureCalls).toBeGreaterThanOrEqual(1);
+						expect(detectCalls.some(([spaces, size]) => spaces === true && size === 6)).toBe(true);
+					} finally {
+						ctx.dispose();
+					}
+				},
+			);
+		} finally {
+			(session as any).configure = origConfigure;
+		}
+	});
+
+	test("[C3-10][REQ-01][KNOB-02][KNOB-04][KNOB-06][KNOB-08] updateScopedSetting handles Workspace uiScale overrides, Secondary Folder wordWrap overrides, and read-only Workspace locks without mutating User", async () => {
+		const writes: { scope: SettingsScope; patch: Record<string, unknown>; folderRoot?: string }[] = [];
+		let wsUiScale: number | undefined = 1.0;
+		let wsWordWrap: boolean | undefined = undefined;
+		let folderBWordWrap: boolean | undefined = false;
+
+		const WS: Workspace = {
+			id: "/ws/scoped.ssl-workspace",
+			root: "/ws/primary",
+			name: "scoped",
+			workspaceFile: "/ws/scoped.ssl-workspace",
+			folders: [
+				{ path: "/ws/primary", name: "Primary", primary: true },
+				{ path: "/ws/folder-b", name: "Folder B" },
+			],
+		};
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "themes") return [];
+				if (method === "settings") {
+					const folderArg = args[0] as string | undefined;
+					const isB = folderArg === "/ws/folder-b";
+					return {
+						user: {},
+						workspace: {
+							...(wsUiScale !== undefined ? { uiScale: wsUiScale } : {}),
+							...(wsWordWrap !== undefined ? { wordWrap: wsWordWrap } : {}),
+						},
+						folder: isB && folderBWordWrap !== undefined ? { wordWrap: folderBWordWrap } : {},
+						effective: makeSettings({
+							uiScale: wsUiScale ?? 1,
+							wordWrap: isB && folderBWordWrap !== undefined ? folderBWordWrap : (wsWordWrap ?? false),
+						}),
+					};
+				}
+				if (method === "saveSettings") {
+					const [sc, patch, folderRoot] = args as [SettingsScope, Record<string, unknown>, string | undefined];
+					writes.push({ scope: sc, patch: structuredClone(patch), folderRoot });
+					if (sc === "workspace") {
+						if (typeof patch.uiScale === "number") wsUiScale = patch.uiScale;
+						if (typeof patch.wordWrap === "boolean") wsWordWrap = patch.wordWrap;
+					} else if (sc === "folder" && folderRoot === "/ws/folder-b") {
+						if (typeof patch.wordWrap === "boolean") folderBWordWrap = patch.wordWrap;
+					}
+					return makeSettings({
+						uiScale: wsUiScale ?? 1,
+						wordWrap: sc === "folder" && folderRoot === "/ws/folder-b" ? (folderBWordWrap ?? false) : (wsWordWrap ?? false),
+					});
+				}
+				return null;
+			},
+			async () => {
+				setState((s) => {
+					s.workspace = structuredClone(WS);
+					s.groups = [{ tabs: ["/ws/folder-b/script.ssl"], active: "/ws/folder-b/script.ssl" }];
+				});
+				flush();
+				await loadSettings();
+				flush();
+
+				// 1. Workspace overrides uiScale -> zoom writes directly to workspace scope!
+				const zoomed = await updateScopedSetting("uiScale", 1.1, (s) => s.uiScale === 1.1, "interface size");
+				expect(zoomed).toBe(true);
+				expect(writes).toHaveLength(1);
+				expect(writes[0]!.scope).toBe("workspace");
+				expect(writes[0]!.patch).toEqual({ uiScale: 1.1 });
+
+				// 2. Secondary Folder B overrides wordWrap -> toggle writes directly to Folder B (never Primary/User)!
+				writes.length = 0;
+				const wrapped = await updateScopedSetting("wordWrap", true, (s) => Boolean(s.wordWrap) === true, "word wrap");
+				expect(wrapped).toBe(true);
+				expect(writes).toHaveLength(1);
+				expect(writes[0]!.scope).toBe("folder");
+				expect(writes[0]!.folderRoot).toBe("/ws/folder-b");
+				expect(writes[0]!.patch).toEqual({ wordWrap: true });
+
+				// 3. Read-only Workspace overrides wordWrap with Primary file active -> refuses cleanly without mutating User or firing doomed Workspace save!
+				writes.length = 0;
+				wsWordWrap = false;
+				folderBWordWrap = undefined;
+				setState((s) => {
+					s.workspace = {
+						id: "/ws/ro-primary",
+						root: "/ws/ro-primary",
+						name: "RO Primary",
+						folders: [{ path: "/ws/ro-primary", name: "RO Primary", primary: true, readOnly: true }],
+					};
+					s.groups = [{ tabs: ["/ws/ro-primary/main.ssl"], active: "/ws/ro-primary/main.ssl" }];
+					s.messages = [];
+				});
+				flush();
+				const blocked = await updateScopedSetting("wordWrap", true, (s) => Boolean(s.wordWrap) === true, "word wrap");
+				expect(blocked).toBe(false);
+				expect(writes).toHaveLength(0);
+				expect(snapshot(state).messages.some((m) => m.kind === "error" && /read-only workspace/i.test(m.text))).toBe(true);
+			},
+		);
+	});
+
+	test("[C3-11][STATE-06][CTR-04][CTR-05] view reconciles pushed settingsChanged (preserving local layout) and customizationsChanged events from sibling browser tabs", async () => {
+		let remoteFontSize = 15;
+		await withMockBackendWs(
+			(method) => {
+				if (method === "settings") {
+					return {
+						user: { fontSize: remoteFontSize },
+						workspace: {},
+						folder: {},
+						effective: makeSettings({ fontSize: remoteFontSize, layout: { ...structuredClone(DEFAULT_SETTINGS.layout), left: true } }),
+					};
+				}
+				if (method === "themes") {
+					return [{ id: "custom:remote-sync", name: "Remote Sync", json: '{"name":"Remote Sync","colors":{}}' }];
+				}
+				return null;
+			},
+			async ({ push }) => {
+				setState((s) => {
+					s.settings = makeSettings({ fontSize: 13 });
+					s.settings.layout.left = false;
+				});
+				flush();
+
+				// Push settingsChanged from sibling tab -> reloads fontSize + themes while preserving local layout.left = false!
+				remoteFontSize = 18;
+				push("settingsChanged", { scope: "user", kind: "settings" });
+				await new Promise((r) => setTimeout(r, 35));
+				flush();
+				expect(snapshot(state).settings.fontSize).toBe(18);
+				expect(snapshot(state).settings.layout.left).toBe(false);
+				expect(snapshot(state).themes.some((t) => t.id === "custom:remote-sync")).toBe(true);
+
+				// Push customizationsChanged from sibling tab -> bumps customizationsVersion immediately!
+				const verBefore = customizationsVersion();
+				push("customizationsChanged", { scope: "workspace" });
+				await new Promise((r) => setTimeout(r, 20));
+				flush();
+				expect(customizationsVersion()).toBe(verBefore + 1);
+			},
+		);
+	});
+
+	test("[C3-3][C3-4][REQ-02][REQ-14][CTR-11] Settings top actions & narrow selects clamp inside 720px panes and Keyboard Shortcuts uses kb container queries with auto Actions column", () => {
+		const css = readSrc("src/view/style.css");
+		// C3-4: .settings-top-actions must allow flex-shrink & wrapping instead of rigid `flex: none`
+		const topActLine = css.split("\n").find((l) => l.startsWith(".settings-top-actions, .cust-top-actions")) ?? "";
+		expect(topActLine).toContain("flex: 0 1 auto");
+		expect(topActLine).toContain("min-width: 0");
+		expect(topActLine).toContain("max-width: 100%");
+		expect(topActLine).not.toContain("flex: none");
+
+		// C3-P2-1: .settings-inline-row and selects inside .settings-item-control / .settings-inline-row clamp to max-width: 100%
+		const selectClampLine = css.split("\n").find((l) => l.startsWith(".settings-item-control select, .settings-inline-row select")) ?? "";
+		expect(selectClampLine).toContain("max-width: 100%");
+		expect(selectClampLine).toContain("min-width: 0");
+		const inlineRowLine = css.split("\n").find((l) => l.startsWith(".settings-inline-row {")) ?? "";
+		expect(inlineRowLine).toContain("max-width: 100%");
+		expect(inlineRowLine).toContain("min-width: 0");
+
+		// C3-3: .settings-kb-table defines its own `kb` container with `auto` Actions and ordered breakpoints after `@container settings`
+		const kbTableLine = css.split("\n").find((l) => l.startsWith(".settings-kb-table {")) ?? "";
+		expect(kbTableLine).toContain("container: kb / inline-size");
+		const kbHeadLine = css.split("\n").find((l) => l.startsWith(".settings-kb-head, .settings-kb-row {")) ?? "";
+		expect(kbHeadLine).toContain("minmax(0, 1.5fr)");
+		expect(kbHeadLine).toContain("auto;");
+		expect(kbHeadLine).not.toContain("minmax(140px");
+
+		const settingsContainerIdx = css.indexOf("@container settings (max-width: 620px)");
+		const kbMedIdx = css.indexOf("@container kb (max-width: 560px)");
+		const kbNarrowIdx = css.indexOf("@container kb (max-width: 320px)");
+		expect(settingsContainerIdx).toBeGreaterThan(-1);
+		expect(kbMedIdx).toBeGreaterThan(settingsContainerIdx);
+		expect(kbNarrowIdx).toBeGreaterThan(kbMedIdx);
 	});
 });

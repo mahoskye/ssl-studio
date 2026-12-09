@@ -333,6 +333,7 @@ const debugConsoleMod = await import("../src/view/panels/DebugConsole");
 const debugSettingsMod = await import("../src/view/settings/DebugSettingsSection");
 const debugMarksMod = await import("../src/view/editor/debugMarks");
 const commandsMod = await import("../src/view/commands");
+const menuBarMod = await import("../src/view/MenuBar");
 
 afterEach(() => {
 	askHandler = () => null;
@@ -901,8 +902,9 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 
 		// REQ-19 & KNOB-15: Context-aware debug keys do not steal Sublime keys when idle or inside terminal/settings/menus
 		const cmdSrc = repoRead("src/view/commands.ts");
-		expect(cmdSrc).toContain('"ctrl+shift+f5": "debug-run"');
-		expect(cmdSrc).toContain('"ctrl+f9": "debug-toggle-breakpoint"');
+		const keysSrc = repoRead("src/view/keys.ts");
+		expect(keysSrc).toContain('"ctrl+shift+f5": "debug-run"');
+		expect(keysSrc).toContain('"ctrl+f9": "debug-toggle-breakpoint"');
 		expect(cmdSrc).toContain("if (isDebugSessionActive() && !targetEl?.closest(\".term-xterm\"))");
 
 		// CTR-05: Zero private conformance runtime references
@@ -1913,6 +1915,1090 @@ describe("Cycle 2 Live Solid 2.0.3 Mounts & Behavioral Ratchets (C2-D1, C2-D5, C
 				expect(expectedKey).not.toBe(`${winFileUpper}::Main`);
 				expect(hydrated[expectedKey]).toEqual([{ name: "sUnit", type: "string", value: "EQ-01" }]);
 				expect(Object.keys(hydrated)).toEqual([expectedKey]);
+			},
+		);
+	});
+});
+
+describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () => {
+	test("[CTR-03] [CTR-04] [CTR-13] [ERR-03] [C3-D1] async bridge confirm/auth modals abort on URL swap and slow 401/403 never wipes a newly switched server secret", async () => {
+		const wsRoot = join(tmpBase, "c3-d1-ws");
+		const scriptPath = join(wsRoot, "Run.ssl");
+		const rpcCalls: { method: string; args: unknown[] }[] = [];
+		let releaseSlowHealth!: (val: any) => void;
+		let releaseSlowLaunch!: (err: Error) => void;
+		let healthMode: "normal" | "slow-401" = "normal";
+		let launchMode: "normal" | "slow-401" = "normal";
+
+		await withMockBackendWs(
+			(method, args) => {
+				rpcCalls.push({ method, args });
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method === "debugPersistedSave") return;
+				if (method === "debugState") return { sessionId: null, phase: "idle", backend: null, targetPath: null, targetKind: null, frames: [] };
+				if (method === "debugHealth") {
+					if (healthMode === "slow-401") {
+						return new Promise((res) => {
+							releaseSlowHealth = res;
+						});
+					}
+					return { ok: true, backend: "starlims-http", production: false, environment: "DEV" };
+				}
+				if (method === "debugLaunch") {
+					if (launchMode === "slow-401") {
+						return new Promise((_res, rej) => {
+							releaseSlowLaunch = rej;
+						});
+					}
+					return { sessionId: "s1", phase: "stopped", backend: "starlims-http", targetPath: scriptPath, targetKind: "script", frames: [] };
+				}
+				return null;
+			},
+			async () => {
+				const ws: Workspace = {
+					root: wsRoot,
+					name: "c3-d1",
+					id: wsRoot,
+					folders: [{ path: wsRoot, name: "c3-d1", primary: true }],
+				};
+				stateMod.setState((s) => {
+					s.workspace = ws;
+					s.settings.debugServerUrl = "https://dev-a.example/bridge";
+					s.settings.debugServerAuthMode = "bearer";
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(wsRoot), wsRoot, false, wsRoot);
+				await Bun.sleep(15);
+
+				// 1. Mutating debugServerUrl while non-prod confirmation modal is open aborts before credential prompt & RPC
+				let askCalled = 0;
+				chooseHandler = async () => {
+					stateMod.setState((s) => {
+						s.settings.debugServerUrl = "https://dev-b.example/bridge";
+					});
+					return "Confirm Dev Server";
+				};
+				askHandler = async () => {
+					askCalled++;
+					return "SECRET_SHOULD_NOT_BE_ASKED";
+				};
+				rpcCalls.length = 0;
+				const okAfterConfirmSwap = await debugStoreMod.launchDebug({
+					path: scriptPath,
+					targetKind: "script",
+					backend: "starlims-http",
+					parameters: [],
+				});
+				expect(okAfterConfirmSwap).toBe(false);
+				expect(askCalled).toBe(0);
+				expect(rpcCalls.some((c) => c.method === "debugLaunch")).toBe(false);
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(false);
+
+				// 2. Mutating debugServerUrl while secret prompt is open aborts launchDebug & testDebugHealth without caching or sending
+				stateMod.setState((s) => {
+					s.settings.debugServerUrl = "http://127.0.0.1:8781";
+					s.settings.debugServerAuthMode = "bearer";
+				});
+				const seenAskOpts: any[] = [];
+				askHandler = async (_prompt, _initial, opts) => {
+					seenAskOpts.push(opts);
+					stateMod.setState((s) => {
+						s.settings.debugServerUrl = "http://127.0.0.1:8782";
+					});
+					return "SECRET_FOR_8781";
+				};
+				rpcCalls.length = 0;
+				const okAfterAskSwap = await debugStoreMod.launchDebug({
+					path: scriptPath,
+					targetKind: "script",
+					backend: "starlims-http",
+					parameters: [],
+				});
+				expect(okAfterAskSwap).toBe(false);
+				expect(seenAskOpts.at(-1)?.secret).toBe(true);
+				expect(rpcCalls.some((c) => c.method === "debugLaunch")).toBe(false);
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(false);
+
+				stateMod.setState((s) => {
+					s.settings.debugServerUrl = "http://127.0.0.1:8783";
+				});
+				askHandler = async (_prompt, _initial, opts) => {
+					seenAskOpts.push(opts);
+					stateMod.setState((s) => {
+						s.settings.debugServerUrl = "http://127.0.0.1:8784";
+					});
+					return "SECRET_FOR_8783";
+				};
+				rpcCalls.length = 0;
+				const healthSwap = await debugStoreMod.testDebugHealth("starlims-http");
+				expect(healthSwap).toBeNull();
+				expect(seenAskOpts.at(-1)?.secret).toBe(true);
+				expect(rpcCalls.some((c) => c.method === "debugHealth")).toBe(false);
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(false);
+
+				// 3. Slow 401 from Server A resolving AFTER switching to Server B with a valid secret preserves Server B's secret
+				stateMod.setState((s) => {
+					s.settings.debugServerUrl = "http://127.0.0.1:8791";
+					s.settings.debugServerAuthMode = "bearer";
+				});
+				debugStoreMod.setSessionAuthSecret("SECRET_A", "http://127.0.0.1:8791", "bearer");
+				healthMode = "slow-401";
+				const pendingHealthA = debugStoreMod.testDebugHealth("starlims-http");
+				await Bun.sleep(10);
+				// Switch to Server B and cache Server B's token while Server A's health request is still in flight
+				stateMod.setState((s) => {
+					s.settings.debugServerUrl = "http://127.0.0.1:8792";
+				});
+				debugStoreMod.setSessionAuthSecret("SECRET_B", "http://127.0.0.1:8792", "bearer");
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(true);
+				releaseSlowHealth({ ok: false, backend: "starlims-http", message: "Bridge /health returned HTTP 401: bad token" });
+				expect(await pendingHealthA).toBeNull();
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(true);
+				expect(snapshot(debugStoreMod.debug).health).toBeNull();
+
+				// 4. Slow 401 rejection from launchDebug on Server A also preserves Server B's freshly cached secret
+				stateMod.setState((s) => {
+					s.settings.debugServerUrl = "http://127.0.0.1:8793";
+				});
+				debugStoreMod.setSessionAuthSecret("SECRET_A2", "http://127.0.0.1:8793", "bearer");
+				launchMode = "slow-401";
+				const pendingLaunchA = debugStoreMod.launchDebug({
+					path: scriptPath,
+					targetKind: "script",
+					backend: "starlims-http",
+					parameters: [],
+				});
+				await Bun.sleep(15);
+				stateMod.setState((s) => {
+					s.settings.debugServerUrl = "http://127.0.0.1:8794";
+				});
+				debugStoreMod.setSessionAuthSecret("SECRET_B2", "http://127.0.0.1:8794", "bearer");
+				releaseSlowLaunch(new Error("Bridge /run-script returned HTTP 401 Unauthorized"));
+				expect(await pendingLaunchA).toBe(false);
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(true);
+			},
+		);
+	});
+
+	test("[STATE-11] [REQ-14] [REQ-16] [REQ-24] [C3-D2] stale Remove All Breakpoints, Add Watch, Target Picker, and Edit Condition modals abort across workspace switch, close, and same-Primary reset", async () => {
+		const dirA = join(tmpBase, "c3-d2-a");
+		const dirB = join(tmpBase, "c3-d2-b");
+		const dirC = join(tmpBase, "c3-d2-c");
+		const fileA = join(dirA, "Alpha.ssl");
+		const fileB = join(dirB, "Beta.ssl");
+		const persistedSaves: any[] = [];
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method === "debugPersistedSave") {
+					persistedSaves.push(args);
+					return;
+				}
+				if (method === "debugSetBreakpoints") return args[1];
+				if (method === "debugState") return { sessionId: null, phase: "idle", backend: null, targetPath: null, targetKind: null, frames: [] };
+				if (method === "read") return { text: ":RETURN 1;\n", binary: false, mtime: 1 };
+				return null;
+			},
+			async () => {
+				const wsAB: Workspace = {
+					root: dirA,
+					name: "A (Workspace)",
+					id: dirA,
+					folders: [
+						{ path: dirA, name: "A", primary: true },
+						{ path: dirB, name: "B" },
+					],
+				};
+				const wsB: Workspace = {
+					root: dirB,
+					name: "B",
+					id: dirB,
+					folders: [{ path: dirB, name: "B", primary: true }],
+				};
+				const wsAC: Workspace = {
+					root: dirA,
+					name: "A (Workspace)",
+					id: dirA,
+					folders: [
+						{ path: dirA, name: "A", primary: true },
+						{ path: dirC, name: "C" },
+					],
+				};
+
+				// 1. confirmClearAllBreakpoints across WS A -> WS B switch must NOT wipe WS B's breakpoints
+				stateMod.setState((s) => {
+					s.workspace = wsAB;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, false, dirA);
+				await Bun.sleep(15);
+				await debugStoreMod.toggleBreakpoint(fileA, 3);
+				expect(snapshot(debugStoreMod.debug).breakpoints).toHaveLength(1);
+
+				let releaseConfirm!: (v: string | null) => void;
+				chooseHandler = () =>
+					new Promise<string | null>((res) => {
+						releaseConfirm = res;
+					});
+				const pendingClearSwitch = debugStoreMod.confirmClearAllBreakpoints();
+				await Bun.sleep(5);
+
+				// Switch to Workspace B and set a breakpoint in B while the confirmation modal is open
+				stateMod.setState((s) => {
+					s.workspace = wsB;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirB), dirB, false, dirB);
+				await Bun.sleep(15);
+				await debugStoreMod.toggleBreakpoint(fileB, 7);
+				persistedSaves.length = 0;
+
+				// Clicking "Remove All" on the stale Workspace A modal must abort cleanly!
+				releaseConfirm("Remove All");
+				expect(await pendingClearSwitch).toBe(false);
+				expect(snapshot(debugStoreMod.debug).breakpoints.map((b) => [b.path, b.line])).toEqual([[fileB, 7]]);
+				expect(persistedSaves).toHaveLength(0);
+
+				// 2. confirmClearAllBreakpoints across same-Primary reset [A, B] -> [A, C] must NOT wipe reset workspace's breakpoints
+				stateMod.setState((s) => {
+					s.workspace = wsAB;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, true, dirA);
+				await Bun.sleep(15);
+				await debugStoreMod.toggleBreakpoint(fileA, 4);
+				let releaseSamePrimaryConfirm!: (v: string | null) => void;
+				chooseHandler = () =>
+					new Promise<string | null>((res) => {
+						releaseSamePrimaryConfirm = res;
+					});
+				const pendingClearReset = debugStoreMod.confirmClearAllBreakpoints();
+				await Bun.sleep(5);
+				stateMod.setState((s) => {
+					s.workspace = wsAC;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, true, dirA);
+				await Bun.sleep(15);
+				await debugStoreMod.toggleBreakpoint(fileA, 9);
+				persistedSaves.length = 0;
+				releaseSamePrimaryConfirm("Remove All");
+				expect(await pendingClearReset).toBe(false);
+				expect(snapshot(debugStoreMod.debug).breakpoints.map((b) => b.line)).toEqual([9]);
+				expect(persistedSaves).toHaveLength(0);
+
+				// 3. promptAddWatch across close-to-Welcome must NOT inject a stale watch when workspace is null
+				let releaseWatch!: (v: string | null) => void;
+				askHandler = () =>
+					new Promise<string | null>((res) => {
+						releaseWatch = res;
+					});
+				const pendingWatch = debugStoreMod.promptAddWatch();
+				await Bun.sleep(5);
+				stateMod.setState((s) => {
+					s.workspace = null;
+				});
+				debugStoreMod.syncDebugWorkspace(null, null);
+				releaseWatch("sStaleWatch");
+				expect(await pendingWatch).toBe(false);
+				expect(snapshot(debugStoreMod.debug).watches).toEqual([]);
+
+				// 4. pickDebugTargetFile across same-Primary reset [A, B] -> [A, C] must NOT pin a stale file
+				stateMod.setState((s) => {
+					s.workspace = wsAB;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, true, dirA);
+				await Bun.sleep(15);
+				let releaseBrowse!: (v: { path: string } | null) => void;
+				browseHandler = () =>
+					new Promise<{ path: string } | null>((res) => {
+						releaseBrowse = res;
+					});
+				const pendingPick = debugPanelMod.pickDebugTargetFile();
+				await Bun.sleep(5);
+				// Trigger same-Primary full reset while target browser is open
+				stateMod.setState((s) => {
+					s.workspace = wsAC;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, true, dirA);
+				await Bun.sleep(15);
+				releaseBrowse({ path: fileA });
+				expect(await pendingPick).toBe(false);
+				expect(snapshot(debugStoreMod.debug).pinnedTarget).toBeNull();
+
+				// 5. editBreakpointDetails across same-Primary reset must NOT mutate breakpoints in reset workspace
+				let releaseCond!: (v: string | null) => void;
+				askHandler = () =>
+					new Promise<string | null>((res) => {
+						releaseCond = res;
+					});
+				const pendingCond = debugStoreMod.editBreakpointDetails(fileA, 5, "condition");
+				await Bun.sleep(5);
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, true, dirA);
+				await Bun.sleep(15);
+				releaseCond("n > 10");
+				await pendingCond;
+				expect(snapshot(debugStoreMod.debug).breakpoints).toEqual([]);
+
+				// 6. Gutter context menu choice after same-Primary reset must abort cleanly (C3-D2)
+				await debugStoreMod.toggleBreakpoint(fileA, 6);
+				const bpBefore = snapshot(debugStoreMod.debug).breakpoints[0]!;
+				const startWsEpoch = stateMod.workspaceResetEpoch();
+				const startDbgEpoch = debugStoreMod.debugWorkspaceEpoch();
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, true, dirA);
+				await Bun.sleep(15);
+				await debugStoreMod.toggleBreakpoint(fileA, 6);
+				const applied = debugMarksMod.applyGutterBreakpointChoice({
+					choice: "remove",
+					path: fileA,
+					line: 6,
+					existingId: bpBefore.id,
+					startWsKey: dirA,
+					startWsEpoch,
+					startDbgEpoch,
+				});
+				expect(applied).toBe(false);
+				expect(snapshot(debugStoreMod.debug).breakpoints.map((b) => b.line)).toEqual([6]);
+			},
+		);
+	});
+
+	test("[STATE-11] [REQ-16] [REQ-17] [REQ-24] [C3-D5] createDebugParamsController resets locallyEditedKeys on same-Primary reset and rollback clears watchResults", async () => {
+		const dirA = join(tmpBase, "c3-d5-a");
+		const dirB = join(tmpBase, "c3-d5-b");
+		const dirC = join(tmpBase, "c3-d5-c");
+		const scriptA = join(dirA, "Check.ssl");
+		let phase: "ab" | "ac" = "ab";
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "debugPersistedLoad") {
+					return {
+						breakpoints: [],
+						watches: [],
+						recentParams: {
+							[`${stateMod.canonical(scriptA)}::`]: [
+								{ name: "sUnit", type: "string", value: phase === "ab" ? "EQ-AB" : "EQ-AC" },
+							],
+						},
+						selectedFixtures: null,
+					};
+				}
+				if (method === "debugPersistedSave") return;
+				if (method === "debugState") return { sessionId: null, phase: "idle", backend: null, targetPath: null, targetKind: null, frames: [] };
+				return null;
+			},
+			async () => {
+				const wsAB: Workspace = {
+					root: dirA,
+					name: "A (Workspace)",
+					id: dirA,
+					folders: [
+						{ path: dirA, name: "A", primary: true },
+						{ path: dirB, name: "B" },
+					],
+				};
+				const wsAC: Workspace = {
+					root: dirA,
+					name: "A (Workspace)",
+					id: dirA,
+					folders: [
+						{ path: dirA, name: "A", primary: true },
+						{ path: dirC, name: "C" },
+					],
+				};
+				stateMod.setState((s) => {
+					s.workspace = wsAB;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, true, dirA);
+				await Bun.sleep(20);
+
+				let ctrl!: ReturnType<typeof debugPanelMod.createDebugParamsController>;
+				const dispose = createRoot((d) => {
+					ctrl = debugPanelMod.createDebugParamsController({
+						wsKey: () => stateMod.state.workspace?.id ?? stateMod.state.workspace?.root ?? "",
+						targetPath: () => scriptA,
+						isTargetOpenInTabs: () => true,
+						symbolsReady: () => true,
+						targetParamKey: () => `${stateMod.canonical(scriptA)}::`,
+						procedures: () => [],
+						topLevelParams: () => ["sUnit"],
+						closedPinnedSql: () => null,
+						docEditTick: () => 0,
+					});
+					return d;
+				});
+				try {
+					flush();
+					expect(ctrl.params().map((p) => [p.name, p.value])).toEqual([["sUnit", "EQ-AB"]]);
+
+					// User edits sUnit locally in [A, B], marking key in locallyEditedKeys
+					ctrl.updateParamById(ctrl.params()[0]!.id, { value: "USER_EDIT_AB" });
+					flush();
+					expect(ctrl.params()[0]!.value).toBe("USER_EDIT_AB");
+
+					// Perform same-Primary full reset [A, B] -> [A, C] (wsKey stays dirA!)
+					phase = "ac";
+					stateMod.setState((s) => {
+						s.workspace = wsAC;
+					});
+					debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, true, dirA);
+					flush();
+					await Bun.sleep(25);
+					flush();
+
+					// Parameter form MUST drop stale locallyEditedKeys and hydrate cleanly to EQ-AC!
+					expect(ctrl.params().map((p) => [p.name, p.value])).toEqual([["sUnit", "EQ-AC"]]);
+				} finally {
+					dispose();
+				}
+
+				// 2. syncDebugWorkspace(..., "rollback") must clear stale watchResults from the rolled-back session
+				debugStoreMod.setDebug((s) => {
+					s.watchResults = { sUnit: { value: '"EQ-AC"', type: "string" } };
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, "rollback", dirA);
+				expect(snapshot(debugStoreMod.debug).watchResults).toEqual({});
+			},
+		);
+	});
+
+	test("[REQ-21] [CTR-08] [C3-D6] pathChanges.renamed serializes breakpoint clear before set and pathChanges.gone prunes all view debug state", async () => {
+		const wsRoot = join(tmpBase, "c3-d6-view");
+		const oldFile = join(wsRoot, "old.ssl");
+		const newFile = join(wsRoot, "OldRenamed.ssl");
+		const oldFix = join(wsRoot, "schema", "database", "old.sql");
+		const newFix = join(wsRoot, "schema", "database", "OldRenamed.sql");
+		const bpEventsOrder: string[] = [];
+		let releaseClear!: () => void;
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method === "debugPersistedSave") return;
+				if (method === "debugState") return { sessionId: null, phase: "idle", backend: null, targetPath: null, targetKind: null, frames: [] };
+				if (method === "debugSetBreakpoints") {
+					const [p, list] = args as [string, any[]];
+					bpEventsOrder.push(`start:${p}:${list.length}`);
+					if (p === oldFile && list.length === 0) {
+						return new Promise((res) => {
+							releaseClear = () => {
+								bpEventsOrder.push(`end:${p}:0`);
+								res([]);
+							};
+						});
+					}
+					bpEventsOrder.push(`end:${p}:${list.length}`);
+					return list;
+				}
+				return null;
+			},
+			async () => {
+				const ws: Workspace = {
+					root: wsRoot,
+					name: "c3-d6-view",
+					id: wsRoot,
+					folders: [{ path: wsRoot, name: "c3-d6-view", primary: true }],
+				};
+				stateMod.setState((s) => {
+					s.workspace = ws;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(wsRoot), wsRoot, false, wsRoot);
+				await Bun.sleep(15);
+
+				await debugStoreMod.toggleBreakpoint(oldFile, 6);
+				debugStoreMod.saveRecentParams(`${stateMod.canonical(oldFile)}::Main`, [{ name: "n", type: "number", value: "1" }], true);
+				debugStoreMod.setSelectedFixtures([oldFix]);
+				debugStoreMod.setCachedDebugSymbols(stateMod.canonical(oldFile), [{ name: "Main" }]);
+				debugStoreMod.setDebug((s) => {
+					s.pinnedTarget = oldFile;
+					s.selectedProcedure = "Main";
+					s.selectedProcedurePath = stateMod.canonical(oldFile);
+				});
+				bpEventsOrder.length = 0;
+
+				// Trigger view pathChanges.renamed for oldFile -> newFile and oldFix -> newFix
+				const oldCanon = stateMod.canonical(oldFile);
+				const oldFixCanon = stateMod.canonical(oldFix);
+				for (const fn of stateMod.pathChanges.renamed) {
+					fn((p) => (p === oldCanon ? newFile : p === oldFixCanon ? newFix : p));
+				}
+				await Bun.sleep(15);
+
+				// Old clear MUST start first, and new set MUST wait until old clear settles!
+				expect(bpEventsOrder).toEqual([`start:${oldFile}:0`]);
+				releaseClear();
+				await Bun.sleep(15);
+				expect(bpEventsOrder).toEqual([
+					`start:${oldFile}:0`,
+					`end:${oldFile}:0`,
+					`start:${newFile}:1`,
+					`end:${newFile}:1`,
+				]);
+
+				const afterRename = snapshot(debugStoreMod.debug);
+				expect(afterRename.breakpoints.map((b) => [b.path, b.line])).toEqual([[newFile, 6]]);
+				expect(Object.keys(afterRename.recentParams)).toEqual([`${stateMod.canonical(newFile)}::Main`]);
+				expect(afterRename.selectedFixtures).toEqual([newFix]);
+				expect(afterRename.pinnedTarget).toBe(newFile);
+				expect(afterRename.selectedProcedurePath).toBe(stateMod.canonical(newFile));
+				expect(debugStoreMod.getCachedDebugSymbols(stateMod.canonical(newFile))).toEqual([{ name: "Main" }]);
+
+				// Trigger pathChanges.gone for newFile and newFix -> all references pruned cleanly
+				const newCanon = stateMod.canonical(newFile);
+				const newFixCanon = stateMod.canonical(newFix);
+				bpEventsOrder.length = 0;
+				for (const fn of stateMod.pathChanges.gone) {
+					fn((p) => p === newCanon || p === newFixCanon);
+				}
+				await Bun.sleep(15);
+				const afterGone = snapshot(debugStoreMod.debug);
+				expect(afterGone.breakpoints).toEqual([]);
+				expect(afterGone.recentParams).toEqual({});
+				expect(afterGone.selectedFixtures).toEqual([]);
+				expect(afterGone.pinnedTarget).toBeNull();
+				expect(afterGone.selectedProcedure).toBe("");
+				expect(afterGone.selectedProcedurePath).toBeNull();
+				expect(debugStoreMod.getCachedDebugSymbols(newCanon)).toBeUndefined();
+				expect(bpEventsOrder).toContain(`start:${newFile}:0`);
+			},
+		);
+	});
+
+	test("[STATE-12] [STATE-10] [C3-D7] second-tab hydration does not clobber live DAP breakpoints, idle clears acceptedSessionId, and web.ts cancels in-flight local-sql when last tab closes", async () => {
+		const wsRoot = join(tmpBase, "c3-d7-view");
+		const fileA = join(wsRoot, "Run.ssl");
+		let setBpCalls = 0;
+		let backendLiveState: any = {
+			sessionId: "dap_live_1",
+			phase: "paused",
+			backend: "dap-stdio",
+			targetPath: fileA,
+			targetKind: "script",
+			frames: [{ id: 1, name: "Main", path: fileA, line: 12 }],
+		};
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "debugPersistedLoad") {
+					return {
+						breakpoints: [{ id: "bp-sql-5", path: fileA, line: 5, enabled: true }],
+						watches: [],
+						recentParams: {},
+						selectedFixtures: null,
+					};
+				}
+				if (method === "debugState") return backendLiveState;
+				if (method === "debugSetBreakpoints") {
+					setBpCalls++;
+					return [];
+				}
+				if (method === "debugScopes") return [];
+				if (method === "read") return { text: ":RETURN 1;\n".repeat(15), binary: false, mtime: 1 };
+				return null;
+			},
+			async ({ push }) => {
+				const ws: Workspace = {
+					root: wsRoot,
+					name: "c3-d7",
+					id: wsRoot,
+					folders: [{ path: wsRoot, name: "c3-d7", primary: true }],
+				};
+				stateMod.setState((s) => {
+					s.workspace = ws;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(wsRoot), wsRoot, false, wsRoot);
+				await debugStoreMod.hydrateActiveDebugSession();
+				await Bun.sleep(25);
+
+				// Tab 2 adopted live session WITHOUT clobbering live DAP breakpoints via debugSetBreakpoints!
+				expect(snapshot(debugStoreMod.debug).session.sessionId).toBe("dap_live_1");
+				expect(snapshot(debugStoreMod.debug).session.phase).toBe("paused");
+				expect(setBpCalls).toBe(0);
+
+				// Receiving an idle state push from another tab stopping the session must clear acceptedSessionId
+				push("debug", {
+					type: "state",
+					state: { sessionId: null, phase: "idle", backend: null, targetPath: null, targetKind: null, frames: [] },
+				});
+				await Bun.sleep(15);
+				expect(snapshot(debugStoreMod.debug).session.phase).toBe("idle");
+
+				// A subsequent live session with a brand-new sessionId can now be adopted cleanly via hydrateActiveDebugSession()
+				backendLiveState = {
+					sessionId: "dap_live_2",
+					phase: "paused",
+					backend: "dap-stdio",
+					targetPath: fileA,
+					targetKind: "script",
+					frames: [{ id: 2, name: "Next", path: fileA, line: 4 }],
+				};
+				await debugStoreMod.hydrateActiveDebugSession();
+				expect(snapshot(debugStoreMod.debug).session.sessionId).toBe("dap_live_2");
+				expect(snapshot(debugStoreMod.debug).session.phase).toBe("paused");
+			},
+		);
+
+		// Multi-tab web.ts cancellation of an in-flight local-sql run when the last tab closes
+		const wsDir = mkdtempSync(join(tmpdir(), "ssl-web-sql-c3-"));
+		const xdgBase = mkdtempSync(join(tmpdir(), "ssl-web-sql-xdg-"));
+		const prevDirs = { config: dirs.config, data: dirs.data, state: dirs.state };
+		dirs.config = join(xdgBase, "config");
+		dirs.data = join(xdgBase, "data");
+		dirs.state = join(xdgBase, "state");
+		const slowSql = join(wsDir, "Slow.sql");
+		writeFileSync(
+			slowSql,
+			"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 50000000) SELECT COUNT(*) AS N FROM c;\n",
+		);
+		const host = startWebHost({ port: 0, folder: wsDir, token: "sql-tok-c3" });
+		const openWs = async () => {
+			const sock = new WebSocket(`ws://127.0.0.1:${host.server.port}/backend?token=sql-tok-c3`, {
+				headers: { Origin: `http://127.0.0.1:${host.server.port}` },
+			} as any);
+			await new Promise<void>((res, rej) => {
+				sock.addEventListener("open", () => res(), { once: true });
+				sock.addEventListener("error", (e) => rej(e), { once: true });
+			});
+			return sock;
+		};
+		let tab1: WebSocket | undefined;
+		let tab2: WebSocket | undefined;
+		try {
+			await host.backend.ready;
+			tab1 = await openWs();
+			tab2 = await openWs();
+
+			// Start heavy local-sql run (will stay running in subprocess worker)
+			const runPromise = host.backend.api
+				.debugLaunch({
+					backend: "local-sql",
+					targetKind: "sql",
+					path: slowSql,
+					parameters: [],
+					fixtures: [],
+					timeoutMs: 15_000,
+				})
+				.catch(() => null);
+
+			const dlStart = Date.now() + 2500;
+			while (Date.now() < dlStart && (await host.backend.api.debugState()).phase !== "running") await Bun.sleep(15);
+			expect((await host.backend.api.debugState()).phase).toBe("running");
+
+			// Closing Tab 2 while Tab 1 remains open MUST NOT cancel Tab 1's SQL run
+			tab2.close();
+			await Bun.sleep(40);
+			expect((await host.backend.api.debugState()).phase).toBe("running");
+
+			// Closing the last remaining tab (Tab 1) MUST immediately stop & SIGKILL the SQL worker
+			tab1.close();
+			const dlStop = Date.now() + 3000;
+			while (Date.now() < dlStop && (await host.backend.api.debugState()).phase !== "idle") await Bun.sleep(20);
+			expect((await host.backend.api.debugState()).phase).toBe("idle");
+			await runPromise;
+		} finally {
+			tab1?.close();
+			tab2?.close();
+			host.stop();
+			dirs.config = prevDirs.config;
+			dirs.data = prevDirs.data;
+			dirs.state = prevDirs.state;
+			rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+			rmSync(xdgBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		}
+	});
+
+	test("[REQ-18] [REQ-21] [REQ-22] [CTR-13] [C3-D8] behavioral verification of REPL/CSV/JSON/caps, MenuBar.debugCommandWhy, DebugSettingsSection commits, and keyboard nav helpers", async () => {
+		const wsRoot = join(tmpBase, "c3-d8-behav");
+		const scriptFile = join(wsRoot, "Main.ssl");
+		const evalCalls: [string, number | null | undefined, string | undefined][] = [];
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method === "debugPersistedSave") return;
+				if (method === "debugState") return { sessionId: null, phase: "idle", backend: null, targetPath: null, targetKind: null, frames: [] };
+				if (method === "debugEvaluate") {
+					evalCalls.push(args as [string, number | undefined, string | undefined]);
+					if (args[0] === "badExpr") return { result: "Unknown identifier", type: "error" };
+					if (args[1] === null || args[1] === undefined) {
+						return { result: "Pause or replay a debug session to evaluate expressions.", type: "note" };
+					}
+					return { result: "42", type: "number" };
+				}
+				return null;
+			},
+			async ({ push }) => {
+				const ws: Workspace = {
+					root: wsRoot,
+					name: "c3-d8",
+					id: wsRoot,
+					folders: [{ path: wsRoot, name: "c3-d8", primary: true }],
+				};
+				stateMod.setState((s) => {
+					s.workspace = ws;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(wsRoot), wsRoot, false, wsRoot);
+				await Bun.sleep(15);
+
+				// 1. REQ-18: evaluateRepl while idle echoes prompt and renders backend guidance note cleanly
+				await debugStoreMod.evaluateRepl("nCount");
+				expect(evalCalls).toEqual([["nCount", null, "repl"]]);
+				expect(snapshot(debugStoreMod.debug).consoleEntries.some((e) => e.category === "console" && e.text === "> nCount")).toBe(true);
+				expect(snapshot(debugStoreMod.debug).consoleEntries.some((e) => e.category === "stdout" && /Pause or replay/i.test(e.text))).toBe(true);
+
+				// REQ-18: evaluateRepl while paused evaluates in active frame, logs type/error categories, and enforces 500-entry caps
+				evalCalls.length = 0;
+				debugStoreMod.setDebug((s) => {
+					s.session = {
+						sessionId: "s-repl",
+						phase: "paused",
+						backend: "dap-stdio",
+						targetPath: scriptFile,
+						targetKind: "script",
+						frames: [{ id: 7, name: "Main", path: scriptFile, line: 3 }],
+						capabilities: { supportsStepBack: true },
+					};
+					s.activeFrameId = 7;
+				});
+				await debugStoreMod.evaluateRepl("nCount");
+				await debugStoreMod.evaluateRepl("badExpr");
+				expect(evalCalls).toEqual([
+					["nCount", 7, "repl"],
+					["badExpr", 7, "repl"],
+				]);
+				expect(snapshot(debugStoreMod.debug).consoleEntries.some((e) => e.category === "stdout" && e.text === "42  (number)")).toBe(true);
+				expect(snapshot(debugStoreMod.debug).consoleEntries.some((e) => e.category === "stderr" && e.text === "Unknown identifier")).toBe(true);
+
+				for (let i = 0; i < 520; i++) {
+					push("debug", { type: "output", entry: { category: "stdout", text: `line-${i}`, timestamp: i } });
+					push("debug", { type: "sql", event: { id: i, sql: `SELECT ${i}`, timestamp: i } });
+				}
+				const capDeadline = Date.now() + 3000;
+				while (
+					Date.now() < capDeadline &&
+					(snapshot(debugStoreMod.debug).consoleEntries.at(-1)?.text !== "line-519" ||
+						snapshot(debugStoreMod.debug).sqlEvents.at(-1)?.id !== 519)
+				) {
+					await Bun.sleep(10);
+				}
+				expect(snapshot(debugStoreMod.debug).consoleEntries).toHaveLength(500);
+				expect(snapshot(debugStoreMod.debug).consoleEntries.at(-1)?.text).toBe("line-519");
+				expect(snapshot(debugStoreMod.debug).sqlEvents).toHaveLength(500);
+				expect(snapshot(debugStoreMod.debug).sqlEvents.at(-1)?.id).toBe(519);
+
+				// REQ-18: CSV escaping, duplicate-column JSON keys, and 200-row page size
+				expect(debugConsoleMod.GRID_PAGE_SIZE).toBe(200);
+				const sampleResult = {
+					columns: ["ID", "ID", "NOTE"],
+					rows: [
+						[1, 2, 'Hello, "world"\nline2'],
+						[3, null, "ok"],
+					],
+					rowCount: 2,
+				};
+				const csv = debugConsoleMod.resultToCsv(sampleResult);
+				expect(csv).toBe('ID,ID,NOTE\n1,2,"Hello, ""world""\nline2"\n3,,ok\n');
+				expect(debugConsoleMod.uniqueColumnKeys(["ID", "ID", ""])).toEqual(["ID", "ID_2", "col_3"]);
+				const parsedJson = JSON.parse(debugConsoleMod.resultToJson(sampleResult));
+				expect(parsedJson).toEqual([
+					{ ID: 1, ID_2: 2, NOTE: 'Hello, "world"\nline2' },
+					{ ID: 3, ID_2: null, NOTE: "ok" },
+				]);
+
+				// 2. REQ-21: MenuBar.debugCommandWhy across paused/replaying/running/idle states
+				const hasFolder = { folder: true, file: true, text: true };
+				expect(menuBarMod.debugCommandWhy("debug-continue", hasFolder)).toBe("");
+				expect(menuBarMod.debugCommandWhy("debug-step-back", hasFolder)).toBe("");
+				expect(menuBarMod.debugCommandWhy("debug-pause", hasFolder)).toContain("running");
+				expect(menuBarMod.debugCommandWhy("debug-clear-breakpoints", hasFolder)).toContain("No breakpoints");
+				// Disable supportsStepBack -> Step Back disabled cleanly
+				debugStoreMod.setDebug((s) => {
+					s.session.capabilities = { supportsStepBack: false };
+				});
+				expect(menuBarMod.debugCommandWhy("debug-step-back", hasFolder)).toContain("Step Back");
+				// Replay index 0 disables Step Back; replay index 2 enables it
+				debugStoreMod.setDebug((s) => {
+					s.session.phase = "replaying";
+					s.session.replayIndex = 0;
+				});
+				expect(menuBarMod.debugCommandWhy("debug-step-back", hasFolder)).toContain("first trace step");
+				debugStoreMod.setDebug((s) => {
+					s.session.replayIndex = 2;
+				});
+				expect(menuBarMod.debugCommandWhy("debug-step-back", hasFolder)).toBe("");
+				// Running DAP allows Pause; running local-sql disables Pause
+				debugStoreMod.setDebug((s) => {
+					s.session.phase = "running";
+					s.session.backend = "dap-stdio";
+				});
+				expect(menuBarMod.debugCommandWhy("debug-pause", hasFolder)).toBe("");
+				debugStoreMod.setDebug((s) => {
+					s.session.backend = "local-sql";
+				});
+				expect(menuBarMod.debugCommandWhy("debug-pause", hasFolder)).toContain("DAP");
+				// Idle disables Stop and stepping
+				debugStoreMod.setDebug((s) => {
+					s.session.phase = "idle";
+				});
+				expect(menuBarMod.debugCommandWhy("debug-stop", hasFolder)).toContain("No active");
+				expect(menuBarMod.debugCommandWhy("debug-step-over", hasFolder)).toContain("Pause or replay");
+
+				// 3. REQ-22: DebugSettingsSection scope locks, URL validation/normalization, auth mode clear, and args parsing
+				expect(debugSettingsMod.isDebugSettingsScopeLocked("user")).toBe(false);
+				expect(debugSettingsMod.isDebugSettingsScopeLocked("workspace")).toBe(true);
+				expect(debugSettingsMod.isDebugSettingsScopeLocked("folder")).toBe(true);
+				expect(debugSettingsMod.parseDebugAdapterArgsInput(" dap , --stdio , ")).toEqual(["dap", "--stdio"]);
+				expect(debugSettingsMod.parseDebugAdapterArgsInput(" ,  ")).toBeNull();
+
+				const savedSettings: [string, unknown][] = [];
+				const onSaveUser = async (k: any, v: any) => {
+					savedSettings.push([k, v]);
+					return true;
+				};
+				stateMod.setState((s) => {
+					s.settings.debugServerUrl = "https://old.example/bridge";
+					s.settings.debugServerAuthMode = "bearer";
+				});
+				debugStoreMod.setSessionAuthSecret("TOK_OLD", "https://old.example/bridge", "bearer");
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(true);
+
+				// Reject invalid non-loopback HTTP URL without calling onSaveUser or clearing valid secret
+				const badOk = await debugSettingsMod.commitDebugServerUrlSetting("http://evil.example/bridge", "https://old.example/bridge", onSaveUser);
+				expect(badOk).toBe(false);
+				expect(savedSettings).toEqual([]);
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(true);
+
+				// Valid HTTPS URL normalizes trailing slash, saves, and clears old cached secret
+				const goodOk = await debugSettingsMod.commitDebugServerUrlSetting("https://dev.example/bridge/", "https://old.example/bridge", onSaveUser);
+				expect(goodOk).toBe(true);
+				expect(savedSettings).toEqual([["debugServerUrl", "https://dev.example/bridge"]]);
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(false);
+
+				// Auth mode commit clears cached secret and maps "none" -> null
+				stateMod.setState((s) => {
+					s.settings.debugServerUrl = "https://dev.example/bridge";
+					s.settings.debugServerAuthMode = "bearer";
+				});
+				debugStoreMod.setSessionAuthSecret("TOK_NEW", "https://dev.example/bridge", "bearer");
+				expect(await debugSettingsMod.commitDebugAuthModeSetting("none", onSaveUser)).toBe(true);
+				expect(savedSettings.at(-1)).toEqual(["debugServerAuthMode", null]);
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(false);
+
+				// 4. CTR-13: Keyboard navigation helpers (subtabs, result grid, variable tree)
+				expect(debugConsoleMod.nextConsoleTabForKey("console", "ArrowRight")).toBe("result");
+				expect(debugConsoleMod.nextConsoleTabForKey("console", "ArrowLeft")).toBe("diff");
+				expect(debugConsoleMod.nextConsoleTabForKey("sql", "Home")).toBe("console");
+				expect(debugConsoleMod.nextConsoleTabForKey("console", "End")).toBe("diff");
+				expect(debugConsoleMod.nextResultGridCell(0, 0, 3, 4, "ArrowUp")).toEqual([0, 0]);
+				expect(debugConsoleMod.nextResultGridCell(0, 0, 3, 4, "ArrowDown")).toEqual([1, 0]);
+				expect(debugConsoleMod.nextResultGridCell(1, 2, 3, 4, "End")).toEqual([1, 3]);
+				expect(debugConsoleMod.nextResultGridCell(1, 2, 3, 4, "Home")).toEqual([1, 0]);
+				expect(debugPanelMod.nextVarTreeFocusIndex(0, 5, "up")).toBe(0);
+				expect(debugPanelMod.nextVarTreeFocusIndex(2, 5, "down")).toBe(3);
+				expect(debugPanelMod.nextVarTreeFocusIndex(2, 5, "home")).toBe(0);
+				expect(debugPanelMod.nextVarTreeFocusIndex(2, 5, "end")).toBe(4);
+			},
+		);
+	});
+
+	test("[ERR-03] [CTR-03] [C3-D1] [P2-D1] returned-failed 401/403 clears cached secret and same-URL token replacement is never wiped by a late 401 health check", async () => {
+		const wsRoot = join(tmpBase, "c3-p2-d1");
+		const scriptPath = join(wsRoot, "Run.ssl");
+		let releaseSlowHealth!: (val: any) => void;
+		let launchCount = 0;
+		const seenSecrets: (string | undefined)[] = [];
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method === "debugPersistedSave") return;
+				if (method === "debugState") return { sessionId: null, phase: "idle", backend: null, targetPath: null, targetKind: null, frames: [] };
+				if (method === "debugHealth") {
+					return new Promise((res) => {
+						releaseSlowHealth = res;
+					});
+				}
+				if (method === "debugLaunch") {
+					launchCount++;
+					seenSecrets.push((args[0] as any)?.authSecret);
+					if (launchCount === 1) {
+						// Resolves (does NOT throw) with phase: "failed" and HTTP 401 error
+						return {
+							sessionId: "s-fail-401",
+							phase: "failed",
+							backend: "starlims-http",
+							targetPath: scriptPath,
+							targetKind: "script",
+							frames: [],
+							error: "Bridge returned HTTP 401 Unauthorized",
+						};
+					}
+					return {
+						sessionId: "s-ok",
+						phase: "stopped",
+						backend: "starlims-http",
+						targetPath: scriptPath,
+						targetKind: "script",
+						frames: [],
+					};
+				}
+				return null;
+			},
+			async () => {
+				const ws: Workspace = {
+					root: wsRoot,
+					name: "c3-p2-d1",
+					id: wsRoot,
+					folders: [{ path: wsRoot, name: "c3-p2-d1", primary: true }],
+				};
+				const urlA = "http://127.0.0.1:8797";
+				stateMod.setState((s) => {
+					s.workspace = ws;
+					s.settings.debugServerUrl = urlA;
+					s.settings.debugServerAuthMode = "bearer";
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(wsRoot), wsRoot, false, wsRoot);
+				await Bun.sleep(15);
+
+				// 1. Returned-failed 401 in launchDebug must clear the rejected cached secret
+				debugStoreMod.setSessionAuthSecret("STALE_TOKEN", urlA, "bearer");
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(true);
+				await debugStoreMod.launchDebug({
+					path: scriptPath,
+					targetKind: "script",
+					backend: "starlims-http",
+					parameters: [],
+				});
+				expect(seenSecrets).toEqual(["STALE_TOKEN"]);
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(false);
+
+				// 2. Slow 401 testDebugHealth on Server A after replacing token for the SAME Server A must preserve GOOD_TOKEN & not overwrite debug.health
+				debugStoreMod.setSessionAuthSecret("BAD_TOKEN", urlA, "bearer");
+				const pendingHealth = debugStoreMod.testDebugHealth("starlims-http");
+				await Bun.sleep(10);
+				// User clears BAD_TOKEN and caches GOOD_TOKEN for the exact same urlA while health check is still in flight
+				debugStoreMod.clearSessionAuthSecret();
+				debugStoreMod.setSessionAuthSecret("GOOD_TOKEN", urlA, "bearer");
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(true);
+
+				releaseSlowHealth({ ok: false, backend: "starlims-http", message: "Bridge /health returned HTTP 401: invalid token" });
+				expect(await pendingHealth).toBeNull();
+				expect(debugStoreMod.hasSessionAuthSecret()).toBe(true);
+				expect(snapshot(debugStoreMod.debug).health).toBeNull();
+				expect(snapshot(debugStoreMod.debug).checkingHealth).toBe(false);
+
+				// Follow-up launch uses GOOD_TOKEN without re-prompting
+				await debugStoreMod.launchDebug({
+					path: scriptPath,
+					targetKind: "script",
+					backend: "starlims-http",
+					parameters: [],
+				});
+				expect(seenSecrets).toEqual(["STALE_TOKEN", "GOOD_TOKEN"]);
+			},
+		);
+	});
+
+	test("[REQ-21] [STATE-11] [CTR-08] [C3-D6] [P2-D2] pathChanges.renamed aborts on workspace switch, preserves concurrent edits on newPath, and chains lastBpSyncPromise before launch", async () => {
+		const dirA = join(tmpBase, "c3-p2-d2-a");
+		const dirB = join(tmpBase, "c3-p2-d2-b");
+		const oldFile = join(dirA, "old.ssl");
+		const newFile = join(dirA, "new.ssl");
+		const oldFile2 = join(dirA, "old2.ssl");
+		const newFile2 = join(dirA, "new2.ssl");
+		const oldFile3 = join(dirA, "old3.ssl");
+		const newFile3 = join(dirA, "new3.ssl");
+		const bpCalls: { path: string; lines: number[] }[] = [];
+		const launchOrder: string[] = [];
+		let releaseClear!: () => void;
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method === "debugPersistedSave") return;
+				if (method === "debugState") return { sessionId: null, phase: "idle", backend: null, targetPath: null, targetKind: null, frames: [] };
+				if (method === "debugSetBreakpoints") {
+					const [p, list] = args as [string, { line: number }[]];
+					const lines = list.map((b) => b.line);
+					bpCalls.push({ path: p, lines });
+					if ((p === oldFile || p === oldFile2 || p === oldFile3) && lines.length === 0) {
+						return new Promise((res) => {
+							releaseClear = () => {
+								launchOrder.push(`clear-done:${p}`);
+								res([]);
+							};
+						});
+					}
+					launchOrder.push(`set-done:${p}:${lines.join(",")}`);
+					return list;
+				}
+				if (method === "debugLaunch") {
+					launchOrder.push("launch");
+					return { sessionId: "s-ren", phase: "stopped", backend: "local-sql", targetPath: newFile3, targetKind: "sql", frames: [] };
+				}
+				return null;
+			},
+			async () => {
+				const wsA: Workspace = { root: dirA, name: "A", id: dirA, folders: [{ path: dirA, name: "A", primary: true }] };
+				const wsB: Workspace = { root: dirB, name: "B", id: dirB, folders: [{ path: dirB, name: "B", primary: true }] };
+
+				// 1. Workspace switch during oldFile clear MUST abort before sending newFile breakpoints
+				stateMod.setState((s) => {
+					s.workspace = wsA;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, false, dirA);
+				await Bun.sleep(15);
+				await debugStoreMod.toggleBreakpoint(oldFile, 6);
+				bpCalls.length = 0;
+
+				const oldCanon = stateMod.canonical(oldFile);
+				for (const fn of stateMod.pathChanges.renamed) fn((p) => (p === oldCanon ? newFile : p));
+				await Bun.sleep(10);
+				expect(bpCalls).toEqual([{ path: oldFile, lines: [] }]);
+
+				// Switch to wsB while oldFile clear is still in flight
+				stateMod.setState((s) => {
+					s.workspace = wsB;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirB), dirB, false, dirB);
+				releaseClear();
+				await Bun.sleep(20);
+				expect(bpCalls.some((c) => c.path === newFile)).toBe(false);
+
+				// 2. Concurrent toggleBreakpoint on newFile2 during oldFile2 clear MUST NOT be overwritten back to [6]
+				stateMod.setState((s) => {
+					s.workspace = wsA;
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, false, dirA);
+				await Bun.sleep(15);
+				await debugStoreMod.toggleBreakpoint(oldFile2, 6);
+				bpCalls.length = 0;
+
+				const old2Canon = stateMod.canonical(oldFile2);
+				for (const fn of stateMod.pathChanges.renamed) fn((p) => (p === old2Canon ? newFile2 : p));
+				await Bun.sleep(10);
+				// User toggles line 12 on newFile2 while oldFile2 clear is still in flight
+				await debugStoreMod.toggleBreakpoint(newFile2, 12);
+				releaseClear();
+				await Bun.sleep(20);
+				expect(snapshot(debugStoreMod.debug).breakpoints.filter((b) => b.path === newFile2).map((b) => b.line)).toEqual([6, 12]);
+				expect(bpCalls.filter((c) => c.path === newFile2).map((c) => c.lines)).toEqual([[6, 12]]);
+
+				// 3. launchDebug awaits lastBpSyncPromise across the full rename clear + set sequence
+				await debugStoreMod.toggleBreakpoint(oldFile3, 4);
+				launchOrder.length = 0;
+				const old3Canon = stateMod.canonical(oldFile3);
+				for (const fn of stateMod.pathChanges.renamed) fn((p) => (p === old3Canon ? newFile3 : p));
+				await Bun.sleep(10);
+				const launchPromise = debugStoreMod.launchDebug({
+					path: newFile3,
+					targetKind: "sql",
+					backend: "local-sql",
+					parameters: [],
+					fixtures: [],
+				});
+				await Bun.sleep(10);
+				expect(launchOrder).toEqual([]);
+				releaseClear();
+				expect(await launchPromise).toBe(true);
+				expect(launchOrder).toEqual([`clear-done:${oldFile3}`, `set-done:${newFile3}:4`, "launch"]);
 			},
 		);
 	});

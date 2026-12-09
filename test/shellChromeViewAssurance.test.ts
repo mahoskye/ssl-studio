@@ -4,7 +4,7 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createMemo, createRoot, flush, snapshot } from "solid-js";
+import { createEffect, createMemo, createRoot, createSignal, Errored, flush, snapshot } from "solid-js";
 import { MENU_BAR, MUTATING_EDITOR_ACTIONS, flattenBarEntries } from "../src/shared/menuBar";
 import { DEFAULT_SETTINGS, type Workspace } from "../src/shared/protocol";
 
@@ -79,38 +79,50 @@ class MockElement {
 	}
 	matches(selector: string): boolean {
 		return selector.split(",").some((raw) => {
-			let s = raw.trim();
-			if (!s) return false;
-			if (s.includes(":not([disabled])")) {
-				if (this.disabled || this.hasAttribute("disabled")) return false;
-				s = s.replace(/:not\(\[disabled\]\)/g, "");
+			const chain = raw.trim().split(/\s+/).filter(Boolean);
+			if (!chain.length) return false;
+			const matchPart = (el: MockElement, part: string): boolean => {
+				let s = part;
+				if (!s) return false;
+				if (s.includes(":not([disabled])")) {
+					if (el.disabled || el.hasAttribute("disabled")) return false;
+					s = s.replace(/:not\(\[disabled\]\)/g, "");
+				}
+				if (s.includes(':not([tabindex="-1"])')) {
+					if (el.getAttribute("tabindex") === "-1") return false;
+					s = s.replace(/:not\(\[tabindex="-1"\]\)/g, "");
+				}
+				if (s.includes("[href]")) {
+					if (!el.hasAttribute("href")) return false;
+					s = s.replace(/\[href\]/g, "");
+				}
+				if (s.includes("[inert]")) {
+					if (!(el as any).inert && !el.hasAttribute("inert")) return false;
+					s = s.replace(/\[inert\]/g, "");
+				}
+				for (const attr of [...s.matchAll(/\[([a-z0-9-]+)(?:="([^"]*)")?\]/gi)]) {
+					const k = attr[1]!;
+					const v = attr[2];
+					if (v !== undefined) {
+						if (el.getAttribute(k) !== v) return false;
+					} else if (!el.hasAttribute(k)) return false;
+				}
+				s = s.replace(/\[[^\]]+\]/g, "");
+				const classes = [...s.matchAll(/\.([a-z0-9_-]+)/gi)].map((m) => m[1]!);
+				for (const c of classes) {
+					if (!el.classList.contains(c)) return false;
+				}
+				const tag = s.replace(/\.[a-z0-9_-]+/gi, "").trim();
+				if (tag && el.tagName !== tag.toUpperCase()) return false;
+				return true;
+			};
+			if (!matchPart(this, chain[chain.length - 1]!)) return false;
+			let anc = this.parentElement;
+			for (let idx = chain.length - 2; idx >= 0; idx--) {
+				while (anc && !matchPart(anc, chain[idx]!)) anc = anc.parentElement;
+				if (!anc) return false;
+				anc = anc.parentElement;
 			}
-			if (s.includes(':not([tabindex="-1"])')) {
-				if (this.getAttribute("tabindex") === "-1") return false;
-				s = s.replace(/:not\(\[tabindex="-1"\]\)/g, "");
-			}
-			if (s.includes("[href]")) {
-				if (!this.hasAttribute("href")) return false;
-				s = s.replace(/\[href\]/g, "");
-			}
-			if (s.includes("[inert]")) {
-				if (!(this as any).inert && !this.hasAttribute("inert")) return false;
-				s = s.replace(/\[inert\]/g, "");
-			}
-			for (const attr of [...s.matchAll(/\[([a-z0-9-]+)(?:="([^"]*)")?\]/gi)]) {
-				const k = attr[1]!;
-				const v = attr[2];
-				if (v !== undefined) {
-					if (this.getAttribute(k) !== v) return false;
-				} else if (!this.hasAttribute(k)) return false;
-			}
-			s = s.replace(/\[[^\]]+\]/g, "");
-			const classes = [...s.matchAll(/\.([a-z0-9_-]+)/gi)].map((m) => m[1]!);
-			for (const c of classes) {
-				if (!this.classList.contains(c)) return false;
-			}
-			const tag = s.replace(/\.[a-z0-9_-]+/gi, "").trim();
-			if (tag && this.tagName !== tag.toUpperCase()) return false;
 			return true;
 		});
 	}
@@ -332,8 +344,14 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 
 const { connect } = await import("../src/view/backend");
 const { closeReview } = await import("../src/view/editor/Review");
-const { remember } = await import("../src/view/graph/canvas");
+const { recall, remember } = await import("../src/view/graph/canvas");
+const { outlineKey, planPaletteKey } = await import("../src/view/panels/outlineState");
 const {
+	canonical,
+	closeAllTabs,
+	closeOtherTabs,
+	closeTab,
+	closeTabsToRight,
 	dismiss,
 	documents,
 	focusRequest,
@@ -342,34 +360,40 @@ const {
 	recallLocalLayout,
 	recentFolders,
 	rememberLocalLayout,
+	reopenClosedTab,
 	setState,
 	state,
 	workspaceKey,
 } = await import("../src/view/state");
-const { defaultKeysForPlatform, moveActiveSidePanel, onOpenMenu, openMenu, resolveCommandKey, runCommand } = await import("../src/view/commands");
+const { defaultKeysForPlatform, installKeys, keysFor, keysShownFor, moveActiveSidePanel, onOpenMenu, openMenu, openRecentCommand, resolveCommandKey, runCommand } = await import("../src/view/commands");
 const { effectiveKeys } = await import("../src/view/keys");
-const { narrowHosted, panelOn, PANELS, setCrowded, setNarrowHosted, setNarrowPanels, sideOf, toggleSide } = await import("../src/view/panels/registry");
+const { markdownKeysLabel } = await import("../src/view/editor/editorKeys");
+const { getOutlineMemory, getPlanPaletteMemory, narrowHosted, panelOn, PANELS, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, sideOf, toggleSide } = await import("../src/view/panels/registry");
 const { canGo, goAlong, noteCursor, parseViewKey, resetNavigationTrail, useNavigation } = await import("../src/view/navigation");
-const { Modal, ROW_MENU_MODAL_KEYS, setFocusFallback } = await import("../src/view/modal");
+const { anyMenuOpen, Modal, ROW_MENU_MODAL_KEYS, setFocusFallback } = await import("../src/view/modal");
 const { chooseFromMenu, createPointerTracker, RowMenu, rowMenuOpen, stepKeptMenuKey } = await import("../src/view/panels/RowMenu");
-const { CenterTabStrip, nextTabStripIndex } = await import("../src/view/editor/CenterTabStrip");
-const { matchesDocType, Picker, QUICK_PICK_COMMAND_MODE, QuickPick, quickModeForCommand, symbolsFor } = await import("../src/view/QuickPick");
+const { attachTabStripResizeObserver, CenterTabStrip, centerTabCloseMenuEntry, nextTabStripIndex, reviewedTargetPathFor } = await import("../src/view/editor/CenterTabStrip");
+const { buildGoverningMenuItems, editorGroupShortcutTooltips } = await import("../src/view/editor/EditorGroup");
+const { createPickerState, matchesDocType, Picker, QUICK_PICK_COMMAND_MODE, QuickPick, quickModeForCommand, symbolsFor } = await import("../src/view/QuickPick");
 const { isCurrentRecentWorkspace, Welcome } = await import("../src/view/Welcome");
 const { PRIMARY_WRITE_WAYS, Start, visibleStartWays } = await import("../src/view/Start");
 const { removeRecentGroup, resetRecentTabs, stepRecent, tabShown } = await import("../src/view/recentTabs");
 const { focusRowsBelow } = await import("../src/view/panels/Rows");
-const { FilterBox, filterToggle } = await import("../src/view/FilterBox");
+const { FilterBox, filterMenuItem, filterToggle } = await import("../src/view/FilterBox");
+const { boxContextKey } = await import("../src/view/contextMenu");
 const { itemsOf, MenuBar } = await import("../src/view/MenuBar");
-const { Menu } = await import("../src/view/Menu");
-const { StatusBar } = await import("../src/view/StatusBar");
+const { createMenuController, Menu } = await import("../src/view/Menu");
+const { StatusBar, statusBarGoToLineTitle } = await import("../src/view/StatusBar");
+const { createSashSnapController, createSplitterDragController, Splitter } = await import("../src/view/Splitter");
+const { session } = await import("../src/view/lsp/session");
 // P2-1: load real unmocked dialogs.tsx via query-string specifier so shared-process alphabetical CI order
 // never collides with other test files' mock.module("../src/view/dialogs.tsx") stubs.
 const dialogsModuleUrl = "../src/view/dialogs.tsx";
-const { browseWorkspaceFile, currentDialogOverlay, Dialogs, FileBrowserModal } = (await import(
+const { browseWorkspaceFile, choose: chooseReal, createFileBrowserState, currentDialogOverlay, Dialogs, FileBrowserModal, finishDialogOverlay } = (await import(
 	`${dialogsModuleUrl}?shellChromeReal`,
 )) as typeof import("../src/view/dialogs");
 const { SectionSplitter } = await import("../src/view/panels/SectionSplitter");
-const { RegionBoundary } = await import("../src/view/RegionBoundary");
+const { recordRegionError, RegionBoundary } = await import("../src/view/RegionBoundary");
 const { focusCenterSurface, useBottomByMode } = await import("../src/view/shellEffects");
 
 /** Captures Solid 2.0.3 dev runtime diagnostics during live createRoot mounts. */
@@ -514,6 +538,7 @@ describe("Cycle 2 Solid 2.0.3 Live Mounts & Reactivity Audit [T-01][D-01][D-02][
 						Start();
 						Welcome();
 						SectionSplitter({ label: "Split", value: 120, min: 60, max: 300, onDrag: () => {}, onReset: () => {} });
+						Splitter({ axis: "x", label: "Left sash", value: 260, min: 170, max: 600, onDragDelta: () => {}, onStep: () => {}, onReset: () => {} });
 						CenterTabStrip({ title: "Settings", icon: "gear", onClose: () => {}, children: null });
 						const toggle = filterToggle(() => "", () => {});
 						FilterBox({ toggle, value: "", onInput: () => {}, label: "Filter", placeholder: "Filter..." });
@@ -676,7 +701,7 @@ describe("Cycle 2 Solid 2.0.3 Live Mounts & Reactivity Audit [T-01][D-01][D-02][
 
 		await withMockBackendWs(
 			(method) => {
-				if (method === "settings") return { user: {}, workspace: {}, effective: DEFAULT_SETTINGS };
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
 				if (method === "project") return { configured: true, name: "A" };
 				if (method === "lspState") return { state: "stopped" };
 				if (method === "list" || method === "files" || method === "recent") return [];
@@ -779,9 +804,9 @@ describe("Cycle 2 Solid 2.0.3 Live Mounts & Reactivity Audit [T-01][D-01][D-02][
 					if (method === "saveSettings") {
 						savedMenuBar = true;
 						const patch = (args[1] ?? {}) as Record<string, unknown>;
-						return { ...DEFAULT_SETTINGS, ...patch };
+						return { ...structuredClone(DEFAULT_SETTINGS), ...patch };
 					}
-					if (method === "settings") return { user: { menuBar: false }, workspace: {}, effective: { ...DEFAULT_SETTINGS, menuBar: false } };
+					if (method === "settings") return { user: { menuBar: false }, workspace: {}, effective: { ...structuredClone(DEFAULT_SETTINGS), menuBar: false } };
 					return null;
 				},
 				async () => {
@@ -1209,7 +1234,7 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 		}
 	});
 
-	test("[REQ-12][CTR-08] B6 & D-08: CenterTabStrip nextTabStripIndex wraps arrows/Home/End and tab strips scroll active tab into view on resize", () => {
+	test("[REQ-12][CTR-08] B6 & D-08: CenterTabStrip nextTabStripIndex wraps arrows/Home/End and ResizeObserver scrolls .tab.active into view", () => {
 		expect(nextTabStripIndex(0, 0, "ArrowRight")).toBeNull();
 		expect(nextTabStripIndex(3, 0, "ArrowLeft")).toBe(2);
 		expect(nextTabStripIndex(3, 2, "ArrowRight")).toBe(0);
@@ -1217,11 +1242,25 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 		expect(nextTabStripIndex(3, 1, "End")).toBe(2);
 		expect(nextTabStripIndex(3, 1, "Escape")).toBeNull();
 
-		// D-08 ratchet: both CenterTabStrip and EditorGroup scroll the active tab into view inside ResizeObserver
-		const ctsSrc = readSrc("src/view/editor/CenterTabStrip.tsx");
-		expect(ctsSrc).toMatch(/new ResizeObserver\(\(\) => \{[\s\S]*?\.tab\.active[\s\S]*?scrollIntoView/);
-		const egSrc = readSrc("src/view/editor/EditorGroup.tsx");
-		expect(egSrc).toMatch(/new ResizeObserver\(\(\) => \{[\s\S]*?scrollIntoView/);
+		// D-08 & C3-14 behavioral ratchet: firing ResizeObserver scrolls `.tab.active` into view and recalculates overflow
+		const host = new MockElement("div", "tabs");
+		const inactiveTab = new MockElement("div", "tab");
+		const activeTab = new MockElement("div", "tab active");
+		host.appendChild(inactiveTab);
+		host.appendChild(activeTab);
+		let overflowChecks = 0;
+		const beforeCount = resizeObservers.length;
+		const ro = attachTabStripResizeObserver(host as any, () => {
+			overflowChecks++;
+		});
+		expect(ro).not.toBeNull();
+		expect(resizeObservers.length).toBe(beforeCount + 1);
+		resizeObservers[resizeObservers.length - 1]!.cb();
+		expect(activeTab.scrolledIntoView).toBe(1);
+		expect(inactiveTab.scrolledIntoView).toBe(0);
+		expect(overflowChecks).toBe(1);
+		ro?.disconnect();
+		expect(resizeObservers[resizeObservers.length - 1]!.targets.size).toBe(0);
 	});
 
 	test("[REQ-07][CTR-04][STATE-08] B4: Modal yields ArrowLeft/ArrowRight to kept RowMenu submenus and pointer tracker blocks still-pointer jumps", () => {
@@ -1249,7 +1288,7 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 		expect(tracker({ screenX: 104, screenY: 100 })).toBe(true);
 	});
 
-	test("[REQ-08][KNOB-08][STATE-09] B8/Q5 & D7: QuickPick switches mode in place, leaves Shift+Home/End to input selection, and marks readOnly", () => {
+	test("[REQ-08][KNOB-08][STATE-09] B8/Q5 & D7: QuickPick switches mode in place, leaves Shift+Home/End to input selection, and marks readOnly", async () => {
 		expect(QUICK_PICK_COMMAND_MODE).toEqual({
 			"quick-open": "files",
 			"command-palette": "commands",
@@ -1274,11 +1313,76 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 		expect(matchesDocType(undefined, "/ws/src/Rule.ssl", "ssl")).toBe(true);
 		expect(matchesDocType(undefined, "/ws/docs/data.csv", "csv")).toBe(true);
 
-		const src = readSrc("src/view/QuickPick.tsx");
-		expect(src).toContain("isPlainListJumpKey");
-		expect((src.match(/readOnly:\s*isPathReadOnly\(/g) ?? []).length).toBeGreaterThanOrEqual(7);
-		const dlgSrc = readSrc("src/view/dialogs.tsx");
-		expect(dlgSrc).toContain("isPlainListJumpKey");
+		// C3-14 behavioral ratchet: real live QuickPick marks RO & nested-RO files, jumps on plain Home/End, leaves Shift+Home/End to input
+		await withMockBackendWs(
+			(method) => {
+				if (method === "files") return ["/ws/A/Alpha.ssl", "/ws/A/ro-sub/Beta.ssl", "/ws/B/Gamma.ssl"];
+				return null;
+			},
+			async () => {
+				setState((s) => {
+					s.workspace = {
+						id: "/ws/qp.ssl-workspace",
+						root: "/ws/A",
+						name: "QP",
+						workspaceFile: "/ws/qp.ssl-workspace",
+						folders: [
+							{ path: "/ws/A", name: "A", primary: true },
+							{ path: "/ws/A/ro-sub", name: "RO Sub", readOnly: true },
+							{ path: "/ws/B", name: "B", readOnly: true },
+						],
+					};
+					s.quickPick = "files";
+				});
+				flush();
+
+				let ctrl!: ReturnType<typeof createPickerState>;
+				const dispose = createRoot((d) => {
+					ctrl = createPickerState(() => "files");
+					return d;
+				});
+				try {
+					for (let i = 0; i < 20 && ctrl.items().length < 3; i++) {
+						await new Promise((r) => setTimeout(r, 10));
+						flush();
+					}
+					const rows = ctrl.items();
+					expect(rows.length).toBe(3);
+					expect(rows.find((r) => r.label === "Alpha.ssl")?.readOnly).toBe(false);
+					expect(rows.find((r) => r.label === "Beta.ssl")?.readOnly).toBe(true);
+					expect(rows.find((r) => r.label === "Gamma.ssl")?.readOnly).toBe(true);
+
+					// Plain End jumps selection to last row; plain Home jumps back to 0
+					let prevented = false;
+					ctrl.onInputKeyDown({ key: "End", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, preventDefault: () => { prevented = true; }, stopPropagation: () => {} } as any);
+					flush();
+					expect(prevented).toBe(true);
+					expect(ctrl.selected()).toBe(2);
+
+					// Shift+Home must NOT intercept or change selection
+					prevented = false;
+					ctrl.onInputKeyDown({ key: "Home", shiftKey: true, ctrlKey: false, metaKey: false, altKey: false, preventDefault: () => { prevented = true; }, stopPropagation: () => {} } as any);
+					flush();
+					expect(prevented).toBe(false);
+					expect(ctrl.selected()).toBe(2);
+
+					// Plain Home returns selection to 0; Shift+End leaves selection at 0
+					prevented = false;
+					ctrl.onInputKeyDown({ key: "Home", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, preventDefault: () => { prevented = true; }, stopPropagation: () => {} } as any);
+					flush();
+					expect(prevented).toBe(true);
+					expect(ctrl.selected()).toBe(0);
+
+					prevented = false;
+					ctrl.onInputKeyDown({ key: "End", shiftKey: true, ctrlKey: false, metaKey: false, altKey: false, preventDefault: () => { prevented = true; }, stopPropagation: () => {} } as any);
+					flush();
+					expect(prevented).toBe(false);
+					expect(ctrl.selected()).toBe(0);
+				} finally {
+					dispose();
+				}
+			},
+		);
 	});
 
 	test("[REQ-14][STATE-01][STATE-02] B9/Q7 & D8: Welcome untitled multi-root guard, Start RO Primary creation filter, and App .setup-bar RO guard", () => {
@@ -1315,7 +1419,7 @@ describe("Phase 2 & Pass 1 Bug Ratchets — View Runtime", () => {
 });
 
 describe("Toasts, Hidden MenuBar, MRU Tabs, Filter Funnel, Key Resolution & Error Recovery", () => {
-	test("[REQ-06][REQ-16][KNOB-04][KNOB-05][ERR-05][ERR-06][ERR-07] Toasts, hidden MenuBar F10 notice, RO layout sanitization, and RegionBoundary recovery", () => {
+	test("[REQ-06][REQ-16][KNOB-04][KNOB-05][ERR-05][ERR-06][ERR-07] Toasts, hidden MenuBar F10 notice, RO layout sanitization, and RegionBoundary recovery", async () => {
 		setState((s) => { s.messages = []; });
 		flush();
 		notify("Duplicate notice");
@@ -1350,9 +1454,52 @@ describe("Toasts, Hidden MenuBar, MRU Tabs, Filter Funnel, Key Resolution & Erro
 		flush();
 		expect(snapshot(state).messages.some((m) => m.text.includes("menu bar is hidden"))).toBe(true);
 
-		const mainSrc = readSrc("src/view/main.tsx");
-		expect(mainSrc).toContain("saveAllUnasked");
-		expect(mainSrc).toContain("Reload without");
+		// C3-14 behavioral ratchet: Solid 2.0.3 Errored + recordRegionError catches pane crash, logs to output, and recovers cleanly on reset()
+		setState((s) => { s.output = []; });
+		flush();
+		let failOnce = true;
+		let caughtMsg = "";
+		let triggerReset: (() => void) | null = null;
+		let recovered = false;
+		const disposeBoundary = createRoot((d) => {
+			const [tick, setTick] = createSignal(0);
+			Errored({
+				fallback: (err, reset) => {
+					caughtMsg = recordRegionError("Outline pane", err());
+					triggerReset = () => {
+						failOnce = false;
+						reset();
+						setTick((n) => n + 1);
+					};
+					return null;
+				},
+				get children() {
+					return createRoot(() => {
+						createEffect(
+							() => tick(),
+							() => {
+								if (failOnce) throw new Error("boom in pane");
+								recovered = true;
+							},
+						);
+						return null;
+					});
+				},
+			});
+			return d;
+		});
+		try {
+			flush();
+			await Promise.resolve();
+			expect(caughtMsg).toBe("boom in pane");
+			expect(snapshot(state).output.some((line) => line.includes("display error (Outline pane)") && line.includes("boom in pane"))).toBe(true);
+			expect(triggerReset).not.toBeNull();
+			triggerReset!();
+			flush();
+			expect(recovered).toBe(true);
+		} finally {
+			disposeBoundary();
+		}
 	});
 
 	test("[REQ-12][STATE-07] recentTabs MRU Ctrl+Tab walk cycles and preserves order across group removal", () => {
@@ -1423,5 +1570,1077 @@ describe("Toasts, Hidden MenuBar, MRU Tabs, Filter Funnel, Key Resolution & Erro
 		} finally {
 			(globalThis as any).navigator.clipboard = origClip;
 		}
+	});
+});
+
+describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
+	test("[REQ-11][ERR-04] C3-2: goAlong never resurrects old workspace nav trail or centerView across same-Primary reset", async () => {
+		const wsAB: Workspace = {
+			id: "/ws/A",
+			root: "/ws/A",
+			name: "AB",
+			folders: [
+				{ path: "/ws/A", name: "A", primary: true },
+				{ path: "/ws/B", name: "B" },
+			],
+		};
+		const wsAC: Workspace = {
+			id: "/ws/A",
+			root: "/ws/A",
+			name: "AC",
+			folders: [
+				{ path: "/ws/A", name: "A", primary: true },
+				{ path: "/ws/C", name: "C" },
+			],
+		};
+		let resolveRead!: (v: unknown) => void;
+		let rejectRead!: (e: Error) => void;
+		await withMockBackendWs(
+			(method) => {
+				if (method === "read") {
+					return new Promise((res, rej) => {
+						resolveRead = res;
+						rejectRead = rej;
+					});
+				}
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+				if (method === "project") return { configured: true, name: "A" };
+				if (method === "lspState") return { state: "stopped" };
+				if (method === "list" || method === "files" || method === "recent") return [];
+				return null;
+			},
+			async () => {
+				const dispose = createRoot((d) => {
+					useNavigation();
+					return d;
+				});
+				try {
+					setState((s) => {
+						s.workspace = structuredClone(wsAB);
+						s.centerView = "editors";
+						s.groups = [{ tabs: ["/ws/A/main.ssl"], active: "/ws/A/main.ssl", mode: "text" } as any];
+					});
+					flush();
+					noteCursor({ path: "/ws/B/old.ssl", line: 12, column: 1, view: "editors|" });
+					noteCursor({ path: "/ws/A/main.ssl", line: 1, column: 1, view: "editors|" });
+					expect(canGo(-1)).toBe(true);
+
+					// Start goAlong(-1), which awaits backend.read("/ws/B/old.ssl") inside openFile
+					const navPromise = goAlong(-1);
+					for (let i = 0; i < 20 && !resolveRead; i++) await new Promise((r) => setTimeout(r, 5));
+					expect(resolveRead).toBeDefined();
+
+					// Trigger same-Primary workspace reset ([A, B] -> [A, C], workspaceKey() stays "/ws/A")
+					await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
+					setState((s) => { s.centerView = "settings"; });
+					flush();
+					expect(canGo(-1)).toBe(false);
+
+					// Fail the stale read so goAlong reaches its trailWithout(from, ...) fallback
+					rejectRead(new Error("ENOENT"));
+					await navPromise;
+					flush();
+
+					expect(canGo(-1)).toBe(false);
+					expect(canGo(1)).toBe(false);
+					expect(snapshot(state).centerView).toBe("settings");
+				} finally {
+					dispose();
+				}
+			},
+		);
+	});
+
+	test("[REQ-08][STATE-09][ERR-03] C3-3: QuickPick drops removed-folder # symbols, ignores stale files() errors, and aborts pick() across reset", async () => {
+		const wsAB: Workspace = {
+			id: "/ws/c3-qp.ssl-workspace",
+			root: "/ws/A",
+			name: "AB",
+			workspaceFile: "/ws/c3-qp.ssl-workspace",
+			folders: [
+				{ path: "/ws/A", name: "A", primary: true },
+				{ path: "/ws/B", name: "B" },
+			],
+		};
+		const origLoose = session.looseSymbols;
+		const origWsSyms = session.workspaceSymbols;
+		let rejectFiles!: (e: Error) => void;
+		let filesCalls = 0;
+		let looseCalls = 0;
+		let resolveSecondLoose!: (v: any) => void;
+		try {
+			(session as any).looseSymbols = () => {
+				looseCalls++;
+				if (looseCalls === 1) {
+					return Promise.resolve({
+						all: [
+							{ name: "AlphaProc", containerName: "A", location: { uri: "file:///ws/A/Alpha.ssl", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } } } },
+							{ name: "BetaProc", containerName: "B", location: { uri: "file:///ws/B/Beta.ssl", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } } } },
+						],
+						loose: [
+							{ name: "AlphaProc", containerName: "A", location: { uri: "file:///ws/A/Alpha.ssl", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } } } },
+							{ name: "BetaProc", containerName: "B", location: { uri: "file:///ws/B/Beta.ssl", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } } } },
+						],
+						capped: false,
+					});
+				}
+				return new Promise((res) => { resolveSecondLoose = res; });
+			};
+			(session as any).workspaceSymbols = async () => [];
+
+			await withMockBackendWs(
+				(method) => {
+					if (method === "files") {
+						filesCalls++;
+						if (filesCalls === 1) {
+							return new Promise((_res, rej) => { rejectFiles = rej; });
+						}
+						return ["/ws/A/Alpha.ssl"];
+					}
+					if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+					if (method === "project") return { configured: true, name: "A" };
+					if (method === "lspState") return { state: "stopped" };
+					return null;
+				},
+				async () => {
+					setState((s) => {
+						s.workspace = structuredClone(wsAB);
+						s.quickPick = "symbols";
+					});
+					flush();
+
+					// 1. Removing folder B in-place immediately drops B's # symbols before LSP resolves
+					let symCtrl!: ReturnType<typeof createPickerState>;
+					const disposeSym = createRoot((d) => {
+						symCtrl = createPickerState(() => "symbols");
+						return d;
+					});
+					try {
+						for (let i = 0; i < 30 && symCtrl.items().length < 2; i++) {
+							await new Promise((r) => setTimeout(r, 15));
+							flush();
+						}
+						expect(symCtrl.items().map((it) => it.label)).toContain("BetaProc");
+
+						// Remove folder B in-place while the new looseSymbols() promise is still pending
+						setState((s) => {
+							if (s.workspace) s.workspace = { ...s.workspace, folders: [{ path: "/ws/A", name: "A", primary: true }] };
+						});
+						flush();
+						expect(symCtrl.items().some((it) => it.label === "BetaProc")).toBe(false);
+						resolveSecondLoose?.({ all: [], loose: [], capped: false });
+					} finally {
+						disposeSym();
+					}
+
+					// 2. Late backend.files() rejection after workspace reset does NOT poison failed()
+					let fileCtrl!: ReturnType<typeof createPickerState>;
+					const disposeFiles = createRoot((d) => {
+						fileCtrl = createPickerState(() => "files");
+						return d;
+					});
+					try {
+						for (let i = 0; i < 20 && !rejectFiles; i++) await new Promise((r) => setTimeout(r, 5));
+						expect(rejectFiles).toBeDefined();
+						await handleRemoteWorkspaceChange(structuredClone(wsAB), "reset");
+						flush();
+						rejectFiles(new Error("stale files failure"));
+						await new Promise((r) => setTimeout(r, 20));
+						flush();
+						expect(fileCtrl.failed()).toBe("");
+
+						// 3. Workspace reset between pick() and setTimeout(..., 0) aborts item.run()
+						let ran = false;
+						fileCtrl.pick({ label: "Stale item", run: () => { ran = true; } });
+						await handleRemoteWorkspaceChange(structuredClone(wsAB), "reset");
+						await new Promise((r) => setTimeout(r, 20));
+						expect(ran).toBe(false);
+					} finally {
+						disposeFiles();
+					}
+				},
+			);
+		} finally {
+			(session as any).looseSymbols = origLoose;
+			(session as any).workspaceSymbols = origWsSyms;
+		}
+	});
+
+	test("[REQ-09][CTR-05][STATE-09] C3-4: FileBrowserModal cancels on activeRoot/subfolder removal, scopes search, and Dialogs cancels queued file browsers on reset", async () => {
+		const wsABC: Workspace = {
+			id: "/ws/abc.ssl-workspace",
+			root: "/ws/A",
+			name: "ABC",
+			workspaceFile: "/ws/abc.ssl-workspace",
+			folders: [
+				{ path: "/ws/A", name: "A", primary: true },
+				{ path: "/ws/B", name: "B" },
+				{ path: "/ws/C", name: "C" },
+			],
+		};
+		let wsFilesNow = ["/ws/A/Alpha.ssl", "/ws/B/sub/Keep.ssl", "/ws/B/Other.ssl", "/ws/C/Gamma.ssl"];
+		await withMockBackendWs(
+			(method) => {
+				if (method === "files") return [...wsFilesNow];
+				if (method === "list") return [];
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+				if (method === "project") return { configured: true, name: "A" };
+				if (method === "lspState") return { state: "stopped" };
+				return null;
+			},
+			async () => {
+				setState((s) => { s.workspace = structuredClone(wsABC); });
+				flush();
+
+				// 1. Active root pill switched to C -> removing C cancels modal cleanly
+				const p1 = browseWorkspaceFile({ title: "Pick file", root: "/ws/A" });
+				flush();
+				const ov1 = currentDialogOverlay();
+				expect(ov1?.kind).toBe("file");
+				let fb1!: ReturnType<typeof createFileBrowserState>;
+				const d1 = createRoot((d) => {
+					if (ov1?.kind === "file") fb1 = createFileBrowserState(ov1);
+					return d;
+				});
+				try {
+					flush();
+					fb1.setActiveRoot("/ws/C");
+					fb1.setDir("/ws/C");
+					flush();
+					setState((s) => {
+						if (s.workspace) {
+							s.workspace = {
+								...s.workspace,
+								folders: [
+									{ path: "/ws/A", name: "A", primary: true },
+									{ path: "/ws/B", name: "B" },
+								],
+							};
+						}
+					});
+					flush();
+					expect(await p1).toBeNull();
+				} finally {
+					d1();
+				}
+
+				// 2. Subfolder req.root = "/ws/B/sub" scopes search to B/sub and cancels when B is removed
+				const p2 = browseWorkspaceFile({ title: "Pick in sub", root: "/ws/B/sub" });
+				flush();
+				const ov2 = currentDialogOverlay();
+				expect(ov2?.kind).toBe("file");
+				let fb2!: ReturnType<typeof createFileBrowserState>;
+				const d2 = createRoot((d) => {
+					if (ov2?.kind === "file") fb2 = createFileBrowserState(ov2);
+					return d;
+				});
+				try {
+					fb2.setQuery("ssl");
+					flush();
+					for (let i = 0; i < 20 && fb2.rows().length === 0; i++) {
+						await new Promise((r) => setTimeout(r, 10));
+						flush();
+					}
+					expect(fb2.rows().map((r) => (r.kind === "file" ? r.path : ""))).toEqual(["/ws/B/sub/Keep.ssl"]);
+
+					wsFilesNow = ["/ws/A/Alpha.ssl"];
+					setState((s) => {
+						if (s.workspace) s.workspace = { ...s.workspace, folders: [{ path: "/ws/A", name: "A", primary: true }] };
+					});
+					flush();
+					expect(await p2).toBeNull();
+				} finally {
+					d2();
+				}
+
+				// 3. Queued FileBrowserModal behind active choose() resolves null on workspace full reset
+				const dHost = createRoot((d) => {
+					Dialogs();
+					return d;
+				});
+				try {
+					const activeChoice = chooseReal("Keep active?", ["Yes"]);
+					const queuedBrowser = browseWorkspaceFile({ title: "Queued", root: "/ws/A" });
+					flush();
+					expect(currentDialogOverlay()?.kind).toBe("dialog");
+
+					await handleRemoteWorkspaceChange(structuredClone(wsABC), "reset");
+					flush();
+					expect(await queuedBrowser).toBeNull();
+					// Active choice stayed intact; finish it cleanly
+					const cur = currentDialogOverlay();
+					expect(cur?.kind).toBe("dialog");
+					if (cur) finishDialogOverlay(cur, { button: "Yes", value: "" });
+					expect(await activeChoice).toBe("Yes");
+				} finally {
+					dHost();
+				}
+			},
+		);
+	});
+
+	test("[REQ-06][REQ-07][ERR-03] C3-5: open MenuBar dropdowns and async <Menu> popups close on workspace reset and ignore stale async loads", async () => {
+		let resolveRecent!: (v: string[]) => void;
+		let resolveMenuItems!: (v: any[]) => void;
+		const wsA: Workspace = { id: "/ws/A", root: "/ws/A", name: "A", folders: [{ path: "/ws/A", name: "A", primary: true }] };
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "recent") return new Promise<string[]>((res) => { resolveRecent = res; });
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+				if (method === "project") return { configured: true, name: "A" };
+				if (method === "lspState") return { state: "stopped" };
+				return null;
+			},
+			async () => {
+				let menuCtrl!: ReturnType<typeof createMenuController>;
+				const dispose = createRoot((d) => {
+					MenuBar();
+					menuCtrl = createMenuController({
+						items: () => new Promise((res) => { resolveMenuItems = res; }),
+					});
+					return d;
+				});
+				try {
+					setState((s) => { s.workspace = structuredClone(wsA); });
+					flush();
+
+					// Open MenuBar File menu (starts async refreshRecentFolders) and start async <Menu> load
+					expect(openMenu(0)).toBe(true);
+					expect(anyMenuOpen()).toBe(true);
+					const openMenuP = menuCtrl.open();
+					for (let i = 0; i < 20 && (!resolveRecent || !resolveMenuItems); i++) await new Promise((r) => setTimeout(r, 5));
+
+					// Trigger same-Primary workspace reset while both are open / pending
+					await handleRemoteWorkspaceChange(structuredClone(wsA), "reset");
+					flush();
+					expect(anyMenuOpen()).toBe(false);
+
+					// Resolve both stale promises -> neither MenuBar nor <Menu> may reopen
+					resolveRecent(["/ws/stale-recent"]);
+					resolveMenuItems([{ label: "Stale action", run: () => {} }]);
+					await openMenuP;
+					await new Promise((r) => setTimeout(r, 20));
+					flush();
+					expect(menuCtrl.items()).toBeNull();
+					expect(anyMenuOpen()).toBe(false);
+				} finally {
+					dispose();
+				}
+			},
+		);
+	});
+
+	test("[REQ-06][REQ-14][CTR-01][ERR-01] C3-7: nested RO subfolder & all-RO workspace guards disable mutators in MenuBar, Start, and governingMenu", () => {
+		const nestedRoFile = "/ws/primary/src/ro/Rule.ssl";
+		documents.set(nestedRoFile, {
+			path: nestedRoFile,
+			binary: false,
+			model: { isDisposed: () => false, getLanguageId: () => "ssl", getValue: () => "", getEOL: () => "\n" },
+		} as any);
+
+		// 1. Writable Primary with nested RO subfolders: src/ro, docs, design
+		setState((s) => {
+			s.workspace = {
+				id: "/ws/nested-ro.ssl-workspace",
+				root: "/ws/primary",
+				name: "NestedRO",
+				workspaceFile: "/ws/nested-ro.ssl-workspace",
+				folders: [
+					{ path: "/ws/primary", name: "Primary", primary: true },
+					{ path: "/ws/primary/src/ro", name: "RO Code", readOnly: true },
+					{ path: "/ws/primary/docs", name: "RO Docs", readOnly: true },
+					{ path: "/ws/primary/design", name: "RO Plans", readOnly: true },
+				],
+			};
+			s.groups = [{ tabs: [nestedRoFile], active: nestedRoFile, mode: "text" } as any];
+			s.activeGroup = 0;
+			s.centerView = "editors";
+		});
+		flush();
+
+		const fileDef = MENU_BAR.find((m) => m.name === "File")!;
+		const editDef = MENU_BAR.find((m) => m.name === "Edit")!;
+		const collectLeaves = (entries: ReturnType<typeof itemsOf>) => {
+			const out: { label: string; why?: string }[] = [];
+			const walk = (list: ReturnType<typeof itemsOf>) => {
+				for (const it of list) {
+					if (it === "separator") continue;
+					if (it.kind === "submenu") walk(it.children);
+					else out.push(it);
+				}
+			};
+			walk(entries);
+			return out;
+		};
+		const fileLeaves = collectLeaves(itemsOf(fileDef.entries, null));
+		const editLeaves = collectLeaves(itemsOf(editDef.entries, null));
+		const whyOf = (leaves: { label: string; why?: string }[], label: string) => leaves.find((l) => l.label === label)?.why ?? "";
+
+		// Active file in nested RO subfolder disables Rename, Move to trash, Save
+		expect(whyOf(fileLeaves, "Rename…")).toContain("read-only");
+		expect(whyOf(fileLeaves, "Move to trash…")).toContain("read-only");
+		expect(whyOf(fileLeaves, "Save")).toContain("read-only");
+		// Nested RO docs/ disables working-docs mutators under a writable Primary
+		expect(whyOf(fileLeaves, "New note from template…")).toContain("read-only");
+		expect(whyOf(fileLeaves, "Import Word / HTML doc…")).toContain("read-only");
+		expect(whyOf(fileLeaves, "Update catalogs")).toContain("read-only");
+		expect(whyOf(fileLeaves, "Onboard existing workspace…")).toContain("read-only");
+		expect(whyOf(editLeaves, "Rename tag across workspace…")).toContain("read-only");
+		// Writable Primary still allows New file… / New folder…
+		expect(whyOf(fileLeaves, "New file…")).toBe("");
+		expect(whyOf(fileLeaves, "New folder…")).toBe("");
+
+		// Start hides new-ticket, new-plan, new-doc when their nested subfolders are read-only
+		const allIds = new Set(["quick-open", "new-ticket", "new-plan", "new-doc", "setup-project"]);
+		const nestedStart = visibleStartWays({
+			configured: false,
+			primaryReadOnly: false,
+			ticketsReadOnly: true,
+			plansReadOnly: true,
+			docsReadOnly: true,
+			availableIds: allIds,
+		}).map(([id]) => id);
+		expect(nestedStart).not.toContain("new-ticket");
+		expect(nestedStart).not.toContain("new-plan");
+		expect(nestedStart).not.toContain("new-doc");
+		expect(nestedStart).toContain("setup-project");
+
+		// EditorGroup governingMenu disables New decision & New question when docs/knowledge/* is RO
+		const govItems = buildGoverningMenuItems([], { codePath: nestedRoFile, allowEmptySelection: true });
+		const decItem = govItems.find((i) => i !== "separator" && i.label.includes("New decision"));
+		const qItem = govItems.find((i) => i !== "separator" && i.label.includes("New question"));
+		expect(decItem !== "separator" && decItem?.disabled).toBe(true);
+		expect(qItem !== "separator" && qItem?.disabled).toBe(true);
+
+		// 2. All-RO workspace disables New file…, New folder…, Rename…, Move to trash… even with 0 open files
+		setState((s) => {
+			s.workspace = {
+				id: "/ws/all-ro.ssl-workspace",
+				root: "/ws/ro1",
+				name: "AllRO",
+				workspaceFile: "/ws/all-ro.ssl-workspace",
+				folders: [
+					{ path: "/ws/ro1", name: "RO1", primary: true, readOnly: true },
+					{ path: "/ws/ro2", name: "RO2", readOnly: true },
+				],
+			};
+			s.groups = [{ tabs: [], active: null, mode: "text" } as any];
+		});
+		flush();
+		const allRoLeaves = collectLeaves(itemsOf(fileDef.entries, null));
+		expect(whyOf(allRoLeaves, "New file…")).toContain("read-only");
+		expect(whyOf(allRoLeaves, "New folder…")).toContain("read-only");
+		expect(whyOf(allRoLeaves, "Rename…")).toContain("read-only");
+		expect(whyOf(allRoLeaves, "Move to trash…")).toContain("read-only");
+	});
+
+	let shellKeysInstalled = false;
+	test("[REQ-06][REQ-07][REQ-13][CTR-06][STATE-08] C3-8 & C3-9: Alt+R in Monaco/Terminal find widgets and shortcuts behind open RowMenu/MenuBar never leak", async () => {
+		if (!shellKeysInstalled) {
+			installKeys();
+			shellKeysInstalled = true;
+		}
+		const listeners = [...(winListeners.get("keydown") ?? [])];
+		expect(listeners.length).toBeGreaterThan(0);
+
+		let openedMenu: number | undefined = -1;
+		onOpenMenu((idx) => { openedMenu = idx; });
+		const dispatchKey = (opts: { key: string; altKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean; metaKey?: boolean; target?: any }) => {
+			let prevented = false;
+			let stopped = false;
+			const evt = {
+				key: opts.key,
+				code: opts.key.length === 1 ? `Key${opts.key.toUpperCase()}` : opts.key,
+				altKey: Boolean(opts.altKey),
+				ctrlKey: Boolean(opts.ctrlKey),
+				shiftKey: Boolean(opts.shiftKey),
+				metaKey: Boolean(opts.metaKey),
+				isComposing: false,
+				keyCode: 0,
+				target: opts.target ?? mockBody,
+				getModifierState: () => false,
+				preventDefault: () => { prevented = true; },
+				stopPropagation: () => { stopped = true; },
+			};
+			for (const fn of listeners) fn(evt);
+			return { prevented, stopped };
+		};
+
+		// C3-8: Alt+R inside Monaco .find-widget and Terminal .term-find-bar must NOT open Run menu
+		const monacoRoot = new MockElement("div", "monaco-editor");
+		const findWidget = new MockElement("div", "find-widget");
+		const findInput = new MockInputElement("input");
+		monacoRoot.appendChild(findWidget);
+		findWidget.appendChild(findInput);
+
+		openedMenu = -1;
+		const monacoRes = dispatchKey({ key: "r", altKey: true, target: findInput });
+		expect(openedMenu).toBe(-1);
+		expect(monacoRes.prevented).toBe(false);
+
+		const termFindBar = new MockElement("div", "term-find-bar");
+		const termInput = new MockInputElement("input");
+		termFindBar.appendChild(termInput);
+
+		openedMenu = -1;
+		const termRes = dispatchKey({ key: "r", altKey: true, target: termInput });
+		expect(openedMenu).toBe(-1);
+		expect(termRes.prevented).toBe(false);
+
+		// Control: Alt+R on neutral body DOES open Run menu (index 5) when no menu is open
+		openedMenu = -1;
+		const bodyRes = dispatchKey({ key: "r", altKey: true, target: mockBody });
+		expect(openedMenu).toBe(5);
+		expect(bodyRes.prevented).toBe(true);
+
+		// C3-9: With RowMenu open, Alt+F and Ctrl+W must NOT open MenuBar or close active tab
+		setState((s) => {
+			s.workspace = { id: "/ws/A", root: "/ws/A", name: "A", folders: [{ path: "/ws/A", name: "A", primary: true }] };
+			s.groups = [{ tabs: ["/ws/A/Keep.ssl"], active: "/ws/A/Keep.ssl", mode: "text" } as any];
+		});
+		flush();
+		const rmPromise = chooseFromMenu("Tab menu", [{ label: "Copy", value: "copy" }], { x: 10, y: 10 });
+		expect(rowMenuOpen()).toBe(true);
+		expect(anyMenuOpen()).toBe(true);
+		try {
+			openedMenu = -1;
+			const altF = dispatchKey({ key: "f", altKey: true, target: mockBody });
+			expect(openedMenu).toBe(-1);
+			expect(altF.prevented).toBe(false);
+
+			const ctrlW = dispatchKey({ key: "w", ctrlKey: true, target: mockBody });
+			expect(ctrlW.prevented).toBe(false);
+			expect(snapshot(state).groups[0]?.tabs).toEqual(["/ws/A/Keep.ssl"]);
+		} finally {
+			// Calling chooseFromMenu with empty items finishes and clears the open RowMenu cleanly
+			await chooseFromMenu("Close", [], { x: 0, y: 0 });
+			await rmPromise;
+			onOpenMenu(null);
+		}
+	});
+
+	test("[REQ-01][REQ-02][REQ-03][KNOB-04][KNOB-06] C3-10: same-Primary reset clears bottomByMode & outline/palette memory, and Splitter cancel skips onDragEnd", async () => {
+		const wsMulti: Workspace = {
+			id: "/ws/team.ssl-workspace",
+			root: "/ws/A",
+			name: "Team",
+			workspaceFile: "/ws/team.ssl-workspace",
+			folders: [{ path: "/ws/A", name: "A", primary: true }],
+		};
+
+		// 1. useBottomByMode resets per-mode overrides on same-Primary reset
+		await withMockBackendWs(
+			(method) => {
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+				if (method === "project") return { configured: true, name: "A" };
+				if (method === "lspState") return { state: "stopped" };
+				return null;
+			},
+			async () => {
+				const dispose = createRoot((d) => {
+					const wsRoot = createMemo(() => workspaceKey() || state.workspace?.root);
+					useBottomByMode(wsRoot);
+					return d;
+				});
+				try {
+					setState((s) => {
+						s.info = { selftest: true } as any;
+						s.workspace = structuredClone(wsMulti);
+						s.settings.layout.bottom = true;
+						s.centerView = "settings";
+					});
+					flush();
+					// User explicitly opens bottom panel in settings mode
+					setState((s) => { s.settings.layout.bottom = true; });
+					flush();
+					// Same-Primary reset with identical workspaceKey() MUST reset bottomByMode to defaults
+					await handleRemoteWorkspaceChange(structuredClone(wsMulti), "reset");
+					setState((s) => {
+						s.info = { selftest: true } as any;
+						s.settings.layout.bottom = true;
+						s.centerView = "editors";
+					});
+					flush();
+					await Promise.resolve();
+					setState((s) => { s.centerView = "settings"; });
+					flush();
+					await Promise.resolve();
+					expect(snapshot(state).settings.layout.bottom).toBe(false);
+
+					// 2. Outline & Plan Palette memory key on workspaceKey() (not primary root) and reload on reset
+					recordOutlineActive(false, null);
+					recordPlanPaletteActive(false, null);
+					expect(recall(outlineKey("/ws/team.ssl-workspace"))).toBe("off");
+					expect(recall(planPaletteKey("/ws/team.ssl-workspace"))).toBe("off");
+					expect(recall(outlineKey("/ws/A"))).toBeNull();
+					expect(getOutlineMemory().active).toBe(false);
+					expect(getPlanPaletteMemory().active).toBe(false);
+
+					await handleRemoteWorkspaceChange({ id: "/ws/other.ssl-workspace", root: "/ws/A", name: "Other", workspaceFile: "/ws/other.ssl-workspace", folders: [{ path: "/ws/A", name: "A", primary: true }] }, "reset");
+					expect(getOutlineMemory().active).toBe(true);
+					expect(getPlanPaletteMemory().active).toBe(true);
+				} finally {
+					dispose();
+				}
+
+				// 3. Splitter unmount & workspace reset cancel drag without calling onDragEnd
+				let dragEnds = 0;
+				let ctrl!: ReturnType<typeof createSplitterDragController>;
+				const disposeSplit = createRoot((d) => {
+					ctrl = createSplitterDragController({
+						axis: "x",
+						onDragDelta: () => {},
+						onDragEnd: () => { dragEnds++; },
+					});
+					return d;
+				});
+				mockBody.style.cursor = "";
+				mockBody.style.userSelect = "";
+				ctrl.beginDrag(100);
+				flush();
+				expect(ctrl.dragging()).toBe(true);
+				expect(mockBody.style.cursor).toBe("col-resize");
+				await handleRemoteWorkspaceChange(structuredClone(wsMulti), "reset");
+				flush();
+				expect(ctrl.dragging()).toBe(false);
+				expect(dragEnds).toBe(0);
+				expect(mockBody.style.cursor).toBe("");
+
+				// Normal finish commits onDragEnd cleanly (proving cancel is selective, not broken)
+				const activeDrag = ctrl.beginDrag(100);
+				flush();
+				expect(ctrl.dragging()).toBe(true);
+				activeDrag.finish();
+				flush();
+				expect(ctrl.dragging()).toBe(false);
+				expect(dragEnds).toBe(1);
+
+				// Mid-drag unmount also cancels without invoking onDragEnd
+				ctrl.beginDrag(100);
+				flush();
+				expect(ctrl.dragging()).toBe(true);
+				disposeSplit();
+				flush();
+				expect(dragEnds).toBe(1);
+				expect(mockBody.style.cursor).toBe("");
+			},
+		);
+	});
+
+	test("[REQ-06][REQ-12][ERR-04] C3-11: closeTab, reopenClosedTab, and openRecentCommand abort across same-Primary reset and format multi-root hints", async () => {
+		const wsAB: Workspace = {
+			id: "/ws/A",
+			root: "/ws/A",
+			name: "AB",
+			folders: [
+				{ path: "/ws/A", name: "A", primary: true },
+				{ path: "/ws/B", name: "B" },
+			],
+		};
+		const wsAC: Workspace = {
+			id: "/ws/A",
+			root: "/ws/A",
+			name: "AC",
+			folders: [
+				{ path: "/ws/A", name: "A", primary: true },
+				{ path: "/ws/C", name: "C" },
+			],
+		};
+		let resolveRead!: (v: unknown) => void;
+		let readCalled = 0;
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "read") {
+					readCalled++;
+					return new Promise((res) => { resolveRead = res; });
+				}
+				if (method === "recent") return ["/ws/A", "/ws/B"];
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+				if (method === "project") return { configured: true, name: "A" };
+				if (method === "lspState") return { state: "stopped" };
+				return null;
+			},
+			async () => {
+				// 1. closeTab dirty confirmation interrupted by same-Primary reset does NOT close new workspace's tab
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+					s.groups = [{ tabs: ["/ws/A/shared.ssl"], active: "/ws/A/shared.ssl", mode: "text" } as any];
+					s.dirty = { "/ws/A/shared.ssl": true };
+				});
+				flush();
+				let resolveChoose!: (v: string | null) => void;
+				const closeP = closeTab("/ws/A/shared.ssl", 0, {
+					prompt: () => new Promise<string | null>((res) => { resolveChoose = res; }),
+				});
+				for (let i = 0; i < 20 && !resolveChoose; i++) await new Promise((r) => setTimeout(r, 5));
+
+				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
+				setState((s) => {
+					s.groups = [{ tabs: ["/ws/A/shared.ssl"], active: "/ws/A/shared.ssl", mode: "text" } as any];
+				});
+				flush();
+				resolveChoose("Discard changes");
+				expect(await closeP).toBe(false);
+				expect(snapshot(state).groups[0]?.tabs).toEqual(["/ws/A/shared.ssl"]);
+
+				// 2. reopenClosedTab interrupted by same-Primary reset while loadDoc is pending never opens stale tab
+				await closeTab("/ws/A/shared.ssl", 0, { discard: true });
+				const reopenP = reopenClosedTab();
+				for (let i = 0; i < 20 && !resolveRead; i++) await new Promise((r) => setTimeout(r, 5));
+				expect(readCalled).toBe(1);
+				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
+				resolveRead({ text: "x := 1;", encoding: "utf-8", eol: "\n", binary: false });
+				await reopenP;
+				flush();
+				expect(snapshot(state).groups[0]?.tabs).toEqual([]);
+
+				// 3. openRecentCommand formats multi-root secondary file hints cleanly & aborts on same-Primary reset
+				remember("recent-files:/ws/A", JSON.stringify(["/ws/B/scripts/Calc.ssl"]));
+				await handleRemoteWorkspaceChange(structuredClone(wsAB), "reset");
+				flush();
+				let capturedItems: any[] = [];
+				let resolvePick!: (v: any) => void;
+				const recentP = openRecentCommand(async (opts: any) => {
+					capturedItems = opts.items;
+					return new Promise((res) => { resolvePick = res; });
+				});
+				for (let i = 0; i < 20 && !resolvePick; i++) await new Promise((r) => setTimeout(r, 5));
+				const fileItem = capturedItems.find((i) => i.value?.kind === "file");
+				expect(fileItem).toBeDefined();
+				expect(fileItem.detail).toBe("B/scripts/Calc.ssl");
+				expect(fileItem.description).toBe("B/scripts");
+
+				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
+				const callsBefore = readCalled;
+				resolvePick(fileItem.value);
+				await recentP;
+				expect(readCalled).toBe(callsBefore);
+			},
+		);
+	});
+
+	test("[REQ-12][CTR-10] C3-12: CenterTabStrip reviewedTargetPathFor preserves UNC and leading-backslash review paths", () => {
+		const uncTarget = reviewedTargetPathFor({ path: "\\\\server\\share\\Rule.ssl" }, "/ws/A");
+		expect(uncTarget).toBe(canonical("\\\\server\\share\\Rule.ssl"));
+		expect(uncTarget).not.toContain("/ws/A");
+		const leadingBs = reviewedTargetPathFor({ path: "\\ws\\Rule.ssl" }, "/ws/A");
+		expect(leadingBs).toBe(canonical("\\ws\\Rule.ssl"));
+		expect(leadingBs).not.toContain("/ws/A");
+		expect(reviewedTargetPathFor({ path: "src/Rule.ssl" }, "/ws/A")).toBe(canonical("/ws/A/src/Rule.ssl"));
+		expect(reviewedTargetPathFor({ path: "untitled:1" }, "/ws/A")).toBe("untitled:1");
+		expect(reviewedTargetPathFor({ compare: true, path: "src/Rule.ssl" }, "/ws/A")).toBeNull();
+	});
+
+	test("[REQ-06][REQ-10][REQ-12][KNOB-09] C3-13 & C3-Q1 Option A: dynamic shortcut hints honor keymap overrides and macOS Cmd vs physical Ctrl labels", () => {
+		const origPlatform = (globalThis as any).navigator.platform;
+		try {
+			// 1. Linux defaults
+			(globalThis as any).navigator.platform = "Linux";
+			setState((s) => { s.settings.keys = {}; });
+			flush();
+			expect(keysFor("save")).toBe("Ctrl+S");
+			expect(keysFor("go-back")).toContain("Alt+");
+			expect(statusBarGoToLineTitle()).toBe("Go to a line (Ctrl+G in the editor)");
+			expect(centerTabCloseMenuEntry().keys).toBe("Ctrl+W");
+			expect(editorGroupShortcutTooltips()).toEqual({
+				closeKeys: "Ctrl+W",
+				closeTitle: "Close (Ctrl+W)",
+				liveTitle: "Live Preview while editing (Ctrl+E toggles Live and Read)",
+				readTitle: "Finished reading view (Ctrl+E toggles Live and Read)",
+				formatTitle: "Format document (Ctrl+Shift+I)",
+			});
+			expect(boxContextKey("copy")).toBe("Ctrl+C");
+			const linuxFilter = filterMenuItem(filterToggle(() => "", () => {}));
+			expect(linuxFilter !== "separator" && linuxFilter.keys).toBe("Ctrl+F");
+
+			// 2. macOS defaults (C3-Q1 Option A): cross-platform ctrl+ -> Cmd+, physical Ctrl chords stay Ctrl+
+			(globalThis as any).navigator.platform = "MacIntel";
+			expect(keysFor("save")).toBe("Cmd+S");
+			expect(keysShownFor("command-palette")).toBe("Cmd+Shift+P, F1");
+			expect(keysFor("go-back")).toBe("Ctrl+-");
+			expect(keysFor("zoom-out")).toBe("Cmd+-");
+			expect(keysFor("recent-tab")).toBe("Ctrl+Tab");
+			expect(keysFor("terminal")).toBe("Ctrl+`");
+			expect(markdownKeysLabel("md-bold")).toBe("Cmd+B");
+			expect(statusBarGoToLineTitle()).toBe("Go to a line (Cmd+G in the editor)");
+			expect(centerTabCloseMenuEntry().keys).toBe("Cmd+W");
+			expect(editorGroupShortcutTooltips().formatTitle).toBe("Format document (Cmd+Shift+I)");
+			expect(boxContextKey("copy")).toBe("Cmd+C");
+			expect(boxContextKey("paste")).toBe("Cmd+V");
+			const macFilter = filterMenuItem(filterToggle(() => "", () => {}));
+			expect(macFilter !== "separator" && macFilter.keys).toBe("Cmd+F");
+
+			// 3. User keymap overrides & unbinds propagate dynamically to every chrome hint
+			setState((s) => {
+				s.settings.keys = {
+					"ctrl+g": "",
+					"alt+l": "go-to-line",
+					"ctrl+w": "",
+					"ctrl+shift+i": "",
+					"ctrl+e": "",
+					"alt+m": "toggle-markdown-mode",
+				};
+			});
+			flush();
+			expect(statusBarGoToLineTitle()).toBe("Go to a line (Alt+L in the editor)");
+			expect(centerTabCloseMenuEntry().keys).toBeUndefined();
+			expect(editorGroupShortcutTooltips()).toEqual({
+				closeKeys: undefined,
+				closeTitle: "Close",
+				liveTitle: "Live Preview while editing (Alt+M toggles Live and Read)",
+				readTitle: "Finished reading view (Alt+M toggles Live and Read)",
+				formatTitle: "Format document",
+			});
+		} finally {
+			(globalThis as any).navigator.platform = origPlatform;
+			setState((s) => { s.settings.keys = {}; });
+			flush();
+		}
+	});
+
+	test("[REQ-02][KNOB-01][KNOB-02][KNOB-04] C3-P2-1: cancelling Splitter drag mid-snap clears snapHide/snapMaximize without committing hide or maximize", async () => {
+		const wsA: Workspace = { id: "/ws/A", root: "/ws/A", name: "A", folders: [{ path: "/ws/A", name: "A", primary: true }] };
+		await withMockBackendWs(
+			(method) => {
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+				if (method === "project") return { configured: true, name: "A" };
+				if (method === "lspState") return { state: "stopped" };
+				return null;
+			},
+			async () => {
+				setState((s) => { s.workspace = structuredClone(wsA); });
+				flush();
+
+				let leftWidth = 260;
+				let bottomHeight = 200;
+				let hiddenSides: string[] = [];
+				let hiddenBottoms: number[] = [];
+				let maxCommits: boolean[] = [];
+				let cancelEvents = 0;
+				let endEvents = 0;
+
+				let snap!: ReturnType<typeof createSashSnapController>;
+				const disposeHost = createRoot((d) => {
+					snap = createSashSnapController({
+						getHorizontalContext: () => ({ left: leftWidth, right: 0, usable: 1200 }),
+						getBottomContext: () => ({ savedHeight: bottomHeight, centerHeight: 700, splitterHeight: 6, wasMaximized: false }),
+						setWidths: (p) => { if (p.leftWidth !== undefined) leftWidth = p.leftWidth; },
+						setBottomHeight: (h) => { bottomHeight = h; },
+						commitHideSide: (side) => { hiddenSides.push(side); },
+						commitHideBottom: (h) => { hiddenBottoms.push(h); },
+						commitBottomMaximized: (m) => { maxCommits.push(m); },
+					});
+					return d;
+				});
+				try {
+					// 1. Mid-snap-hide left Splitter unmount (e.g. Ctrl+B) clears snapHide and restores pre-drag width without hiding
+					let leftDrag!: ReturnType<typeof createSplitterDragController>;
+					const disposeLeft1 = createRoot((d) => {
+						leftDrag = createSplitterDragController({
+							axis: "x",
+							onDragStart: () => snap.startHorizontalDrag("left"),
+							onDragDelta: snap.dragHorizontal,
+							onDragEnd: () => { endEvents++; snap.endHorizontalDrag(); },
+							onDragCancel: () => { cancelEvents++; snap.cancelHorizontalDrag(); },
+						});
+						return d;
+					});
+					leftDrag.beginDrag(260);
+					snap.dragHorizontal(-220); // well below 50% of LEFT_MIN (170px)
+					flush();
+					expect(snap.snapHide()).toBe("left");
+					disposeLeft1();
+					flush();
+					expect(cancelEvents).toBe(1);
+					expect(endEvents).toBe(0);
+					expect(snap.snapHide()).toBeNull();
+					expect(leftWidth).toBe(260);
+					expect(hiddenSides).toEqual([]);
+
+					// 2. Mid-snap-hide workspace full reset clears snapHide without writing old width into new workspace
+					let leftDrag2!: ReturnType<typeof createSplitterDragController>;
+					const disposeLeft2 = createRoot((d) => {
+						leftDrag2 = createSplitterDragController({
+							axis: "x",
+							onDragStart: () => snap.startHorizontalDrag("left"),
+							onDragDelta: snap.dragHorizontal,
+							onDragEnd: () => { endEvents++; snap.endHorizontalDrag(); },
+							onDragCancel: () => { cancelEvents++; snap.cancelHorizontalDrag(); },
+						});
+						return d;
+					});
+					try {
+						leftWidth = 260;
+						leftDrag2.beginDrag(260);
+						snap.dragHorizontal(-220);
+						flush();
+						expect(snap.snapHide()).toBe("left");
+						leftWidth = 310; // simulate new workspace's width
+						await handleRemoteWorkspaceChange(structuredClone(wsA), "reset");
+						flush();
+						expect(snap.snapHide()).toBeNull();
+						expect(leftWidth).toBe(310);
+						expect(hiddenSides).toEqual([]);
+					} finally {
+						disposeLeft2();
+					}
+
+					// 3. Bottom mid-snap-maximize unmount clears snapMaximize without committing maximize; normal finish DOES commit
+					let bottomDrag!: ReturnType<typeof createSplitterDragController>;
+					const disposeBot1 = createRoot((d) => {
+						bottomDrag = createSplitterDragController({
+							axis: "y",
+							onDragStart: snap.startBottomDrag,
+							onDragDelta: snap.dragBottom,
+							onDragEnd: () => { endEvents++; snap.endBottomDrag(); },
+							onDragCancel: () => { cancelEvents++; snap.cancelBottomDrag(); },
+						});
+						return d;
+					});
+					bottomDrag.beginDrag(600);
+					snap.dragBottom(-560); // past EDITOR_MIN_HEIGHT -> snap maximize
+					flush();
+					expect(snap.snapMaximize()).toBe(true);
+					disposeBot1();
+					flush();
+					expect(snap.snapMaximize()).toBeNull();
+					expect(maxCommits).toEqual([]);
+
+					// 4. Normal finish on snap-hide commits hide and does NOT invoke onDragCancel
+					const prevCancel = cancelEvents;
+					let bottomDrag2!: ReturnType<typeof createSplitterDragController>;
+					const disposeBot2 = createRoot((d) => {
+						bottomDrag2 = createSplitterDragController({
+							axis: "y",
+							onDragStart: snap.startBottomDrag,
+							onDragDelta: snap.dragBottom,
+							onDragEnd: () => { endEvents++; snap.endBottomDrag(); },
+							onDragCancel: () => { cancelEvents++; snap.cancelBottomDrag(); },
+						});
+						return d;
+					});
+					try {
+						const active = bottomDrag2.beginDrag(600);
+						snap.dragBottom(190); // below 50% of BOTTOM_MIN (80px) -> snap hide
+						flush();
+						expect(snap.snapHide()).toBe("bottom");
+						active.finish();
+						flush();
+						expect(cancelEvents).toBe(prevCancel);
+						expect(endEvents).toBe(1);
+						expect(snap.snapHide()).toBeNull();
+						expect(hiddenBottoms).toEqual([200]);
+					} finally {
+						disposeBot2();
+					}
+				} finally {
+					disposeHost();
+				}
+			},
+		);
+	});
+
+	test("[REQ-12][STATE-01][ERR-04] C3-P2-2: closeAllTabs, closeOtherTabs, and closeTabsToRight abort cleanly across same-Primary workspace reset", async () => {
+		const wsAB: Workspace = {
+			id: "/ws/A",
+			root: "/ws/A",
+			name: "AB",
+			folders: [
+				{ path: "/ws/A", name: "A", primary: true },
+				{ path: "/ws/B", name: "B" },
+			],
+		};
+		const wsAC: Workspace = {
+			id: "/ws/A",
+			root: "/ws/A",
+			name: "AC",
+			folders: [
+				{ path: "/ws/A", name: "A", primary: true },
+				{ path: "/ws/C", name: "C" },
+			],
+		};
+		await withMockBackendWs(
+			(method) => {
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+				if (method === "project") return { configured: true, name: "A" };
+				if (method === "lspState") return { state: "stopped" };
+				return null;
+			},
+			async () => {
+				// 1. closeAllTabs across 2 groups must NOT close Group 0 tabs in the new workspace after reset
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+					s.groups = [
+						{ tabs: ["/ws/A/g0.ssl"], active: "/ws/A/g0.ssl", mode: "text" } as any,
+						{ tabs: ["/ws/A/g1-dirty.ssl"], active: "/ws/A/g1-dirty.ssl", mode: "text" } as any,
+					];
+					s.dirty = { "/ws/A/g1-dirty.ssl": true };
+					s.activeGroup = 1;
+				});
+				flush();
+				let resolvePrompt!: (v: string | null) => void;
+				const allP = closeAllTabs(undefined, {
+					prompt: () => new Promise<string | null>((res) => { resolvePrompt = res; }),
+				});
+				for (let i = 0; i < 20 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
+				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
+				setState((s) => {
+					s.groups = [{ tabs: ["/ws/A/new-g0.ssl"], active: "/ws/A/new-g0.ssl", mode: "text" } as any];
+				});
+				flush();
+				resolvePrompt("Discard changes");
+				await allP;
+				flush();
+				expect(snapshot(state).groups[0]?.tabs).toEqual(["/ws/A/new-g0.ssl"]);
+
+				// 2. closeOtherTabs must NOT continue to subsequent tabs after same-Primary reset
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+					s.groups = [{ tabs: ["/ws/A/keep.ssl", "/ws/A/d1.ssl", "/ws/A/c2.ssl"], active: "/ws/A/keep.ssl", mode: "text" } as any];
+					s.dirty = { "/ws/A/d1.ssl": true };
+					s.activeGroup = 0;
+				});
+				flush();
+				resolvePrompt = undefined as any;
+				const othersP = closeOtherTabs("/ws/A/keep.ssl", 0, {
+					prompt: () => new Promise<string | null>((res) => { resolvePrompt = res; }),
+				});
+				for (let i = 0; i < 20 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
+				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
+				setState((s) => {
+					s.groups = [{ tabs: ["/ws/A/c2.ssl"], active: "/ws/A/c2.ssl", mode: "text" } as any];
+				});
+				flush();
+				resolvePrompt("Discard changes");
+				await othersP;
+				flush();
+				expect(snapshot(state).groups[0]?.tabs).toEqual(["/ws/A/c2.ssl"]);
+
+				// 3. closeTabsToRight must NOT close matching tabs in the new workspace after same-Primary reset
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+					s.groups = [{ tabs: ["/ws/A/keep.ssl", "/ws/A/r1.ssl", "/ws/A/r2.ssl"], active: "/ws/A/keep.ssl", mode: "text" } as any];
+					s.dirty = { "/ws/A/r1.ssl": true };
+					s.activeGroup = 0;
+				});
+				flush();
+				resolvePrompt = undefined as any;
+				const rightP = closeTabsToRight("/ws/A/keep.ssl", 0, {
+					prompt: () => new Promise<string | null>((res) => { resolvePrompt = res; }),
+				});
+				for (let i = 0; i < 20 && !resolvePrompt; i++) await new Promise((r) => setTimeout(r, 5));
+				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
+				setState((s) => {
+					s.groups = [{ tabs: ["/ws/A/r2.ssl"], active: "/ws/A/r2.ssl", mode: "text" } as any];
+				});
+				flush();
+				resolvePrompt("Discard changes");
+				await rightP;
+				flush();
+				expect(snapshot(state).groups[0]?.tabs).toEqual(["/ws/A/r2.ssl"]);
+			},
+		);
 	});
 });

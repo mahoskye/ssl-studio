@@ -2,7 +2,7 @@
 
 - **Status:** `Active`
 - **Area:** `src/shared/workspaceFile.ts`, `src/bun/workspaceCollection.ts`, `src/bun/backend.ts`, `src/bun/settings.ts`, `src/bun/index.ts`, `src/view/`
-- **Last Verified:** `2026-12-05`
+- **Last Verified:** `2026-12-08`
 - **Related Docs:** [ADR 0056](../adr/0056-multi-root-workspaces.md), [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0003](../adr/0003-the-language-server-owns-ssl.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0022](../adr/0022-source-control-is-the-users-own-git-and-stays-on-this-machine.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0042](../adr/0042-closing-keeps-unsaved-work-and-asks-nothing.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0053](../adr/0053-settings-editor-and-agent-customizations.md), [ADR 0055](../adr/0055-pluggable-debugger-and-data-source-runner.md)
 
 ---
@@ -134,6 +134,7 @@ Append-only log of changes from the initial design.
 | `2026-12-01` | JSON-RPC null guard | `options = {}` | Trim trailing `undefined` RPC args and guard `null` options in `WorkspaceCollection`. |
 | `2026-12-03` | Cross-root history | Seed-only `STATE-10` | Migrate full SQLite history (files & folders, pins/labels) across roots on rename (`Q3`). |
 | `2026-12-05` | Cycle 2 QA ratchets | C2 D1–D11, N1–N2 | Reset reason, Welcome RO, search/RO, Debug SQL, queue, Solid 2, pre-prompt RO & clean CI shims. |
+| `2026-12-08` | Cycle 3 QA ratchets | C3-1..10, P2..P3 | Same-Primary resets, mutation/picker races, external openFile, Git/unsaved, UNC, corrupt save. |
 
 ---
 

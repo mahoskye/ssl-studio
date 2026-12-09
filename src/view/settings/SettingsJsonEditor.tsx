@@ -6,7 +6,8 @@ import { jsonProblem } from "../../shared/jsonCheck";
 import type { SettingsScope } from "../../shared/protocol";
 import { backend } from "../backend";
 import { Icon } from "../Icon";
-import { folderSettingsNonce, loadSettings, notify, openFile, state, syncLivePreviewMode, workspaceKey } from "../state";
+import { session } from "../lsp/session";
+import { canonical, folderSettingsNonce, loadSettings, notify, onWorkspaceFullReset, openFile, setHouseIndentEverywhere, state, syncLivePreviewMode, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 
 export function useSettingsJsonState(props: {
 	scope: SettingsScope;
@@ -25,12 +26,20 @@ export function useSettingsJsonState(props: {
 	const [loading, setLoading] = createSignal(false);
 	const [saving, setSaving] = createSignal(false);
 	const [error, setError] = createSignal("");
+	const [wsResetNonce, setWsResetNonce] = createSignal(0);
 	let reqSeq = 0;
 	let syncSeq = 0;
 	let editSeq = 0;
 	let inOwnSave = false;
 	let pendingExternalSync = false;
 	let disposed = false;
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			reqSeq++;
+			syncSeq++;
+			setWsResetNonce((n) => n + 1);
+		}),
+	);
 	onCleanup(() => {
 		disposed = true;
 	});
@@ -46,13 +55,14 @@ export function useSettingsJsonState(props: {
 		const seq = ++reqSeq;
 		syncSeq++;
 		pendingExternalSync = false;
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = workspaceKey(snapshot(state).workspace);
 		if (preserveDraftAfterEditSeq === undefined) setLoading(true);
 		setError("");
 		try {
 			const res = await backend.settingsFile(scope, folderRoot);
 			if (disposed || seq !== reqSeq) return;
-			if (scope !== "user" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (scope !== "user" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			setFilePath(res.path);
 			setExists(res.exists);
 			setInWorkspace(res.inWorkspace);
@@ -87,12 +97,13 @@ export function useSettingsJsonState(props: {
 		const folderRoot = activeFolderRootVal;
 		const myReloadSeq = reqSeq;
 		const mySyncSeq = ++syncSeq;
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = workspaceKey(snapshot(state).workspace);
 		const snapEditSeq = editSeq;
 		try {
 			const res = await backend.settingsFile(scope, folderRoot);
 			if (disposed || inOwnSave || myReloadSeq !== reqSeq || mySyncSeq !== syncSeq) return;
-			if (scope !== "user" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (scope !== "user" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			if (activeScopeVal !== scope || activeFolderRootVal !== folderRoot) return;
 			setFilePath(res.path);
 			setExists(res.exists);
@@ -114,7 +125,7 @@ export function useSettingsJsonState(props: {
 	};
 
 	createEffect(
-		() => [currentScope(), currentFolderRoot() ?? "", state.workspace?.root ?? "", state.workspace?.workspaceFile ?? ""] as const,
+		() => [currentScope(), currentFolderRoot() ?? "", state.workspace?.root ?? "", state.workspace?.workspaceFile ?? "", wsResetNonce()] as const,
 		([scope, folderRoot]) => {
 			activeScopeVal = scope;
 			activeFolderRootVal = folderRoot || undefined;
@@ -184,16 +195,26 @@ export function useSettingsJsonState(props: {
 		if (effectiveReadOnly() || saving() || liveProblem()) return;
 		const savedScope = props.scope;
 		const savedFolderRoot = activeFolderRootVal;
+		const startEpoch = workspaceResetEpoch();
 		const savedWsKey = workspaceKey(snapshot(state).workspace);
 		const myEditSeq = editSeq;
 		const prevEffectiveModel = snapshot(state).settings.agentModel;
 		const prevLivePreview = snapshot(state).settings.livePreview !== false;
 		const textToSave = draft();
+		const isSameWsScope = () => {
+			if (savedScope === "user") return true;
+			const liveWs = snapshot(state).workspace;
+			if (workspaceResetEpoch() !== startEpoch || workspaceKey(liveWs) !== savedWsKey) return false;
+			if (savedScope === "folder" && savedFolderRoot) {
+				return workspaceFolders(liveWs).some((f) => canonical(f.path) === canonical(savedFolderRoot));
+			}
+			return true;
+		};
 		const isStillShowing = () =>
 			!disposed &&
 			activeScopeVal === savedScope &&
 			(savedScope !== "folder" || activeFolderRootVal === savedFolderRoot) &&
-			(savedScope === "user" || workspaceKey(snapshot(state).workspace) === savedWsKey);
+			isSameWsScope();
 		inOwnSave = true;
 		setSaving(true);
 		setError("");
@@ -201,13 +222,21 @@ export function useSettingsJsonState(props: {
 		try {
 			props.onBeforeSave?.(savedScope);
 			const res = await backend.saveSettingsFile(savedScope, textToSave, savedFolderRoot);
+			if (!isSameWsScope()) return;
 			await loadSettings();
+			if (!isSameWsScope()) return;
 			const nextLivePreview = snapshot(state).settings.livePreview !== false;
 			if (nextLivePreview !== prevLivePreview) syncLivePreviewMode(nextLivePreview);
+			if (savedScope === "folder" || savedScope === "workspace") {
+				if (snapshot(state).lsp.state === "running") session.configure();
+				setHouseIndentEverywhere();
+			}
 			if (isStillShowing()) {
 				await reload(savedScope, savedFolderRoot, myEditSeq);
 			}
+			if (!isSameWsScope()) return;
 			await props.onSaved(savedScope, prevEffectiveModel);
+			if (!isSameWsScope()) return;
 			if (res.strippedUserOnly.length) {
 				notify(
 					`Saved ${scopeLabel.toLowerCase()} settings. Ignored user-only security keys: ${res.strippedUserOnly.join(", ")}.`,
@@ -216,6 +245,7 @@ export function useSettingsJsonState(props: {
 				notify(`Saved ${scopeLabel} settings.json.`);
 			}
 		} catch (e: any) {
+			if (!isSameWsScope()) return;
 			if (isStillShowing()) setError(String(e?.message ?? e));
 			else notify(`Failed to save ${scopeLabel} settings.json: ${e?.message ?? e}`, "error");
 		} finally {

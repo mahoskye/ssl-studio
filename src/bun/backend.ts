@@ -286,13 +286,19 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		}
 		return hist;
 	};
-	const gitForFolder = (folder: ManagedWorkspaceFolder): Git => {
+	const gitForFolder = (ws: WorkspaceCollection, folder: ManagedWorkspaceFolder): Git | null => {
+		if (disposed || workspace !== ws) return null;
 		const key = fileKey(folder.path);
 		let g = gitByRoot.get(key);
 		if (!g) {
 			g = new Git(folder.path);
 			gitByRoot.set(key, g);
 		}
+		return g;
+	};
+	const requireGitForFolder = (ws: WorkspaceCollection, folder: ManagedWorkspaceFolder): Git => {
+		const g = gitForFolder(ws, folder);
+		if (!g) throw new Error("Workspace closed or changed.");
 		return g;
 	};
 	const closeAllHistories = () => {
@@ -326,14 +332,15 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		const ws = need();
 		if (!repoRoot) {
 			const primary = ws.primary;
-			return { ws, folder: primary, git: gitForFolder(primary) };
+			return { ws, folder: primary, git: requireGitForFolder(ws, primary) };
 		}
 		const direct = ws.findFolderByRoot(repoRoot) ?? ws.findOwner(repoRoot);
-		if (direct) return { ws, folder: direct, git: gitForFolder(direct) };
+		if (direct) return { ws, folder: direct, git: requireGitForFolder(ws, direct) };
 		const targetKey = fileKey(resolve(repoRoot));
-		for (const folder of ws.folders) {
-			const g = gitForFolder(folder);
+		for (const folder of [...ws.folders]) {
+			const g = requireGitForFolder(ws, folder);
 			const top = await g.repository();
+			if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
 			if (top && fileKey(top) === targetKey) return { ws, folder, git: g };
 		}
 		throw new Error(`outside the workspace: ${repoRoot}`);
@@ -350,9 +357,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		targetGit: Git,
 		targetFolder: ManagedWorkspaceFolder,
 	): Promise<ManagedWorkspaceFolder | null> => {
+		if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
 		const enclosing = ws.readOnlyOwner(targetFolder.path);
 		if (enclosing) return enclosing;
 		const top = await targetGit.repository();
+		if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
 		const realTop = top ? realPathBestEffort(top) : null;
 		if (top) {
 			const topBlocker = ws.readOnlyOwner(top);
@@ -362,9 +371,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		const sharedRoots: string[] = [targetFolder.realRoot];
 		if (realTop) sharedRoots.push(realTop);
 		if (topKey) {
-			for (const sibling of ws.folders) {
+			for (const sibling of [...ws.folders]) {
 				if (sibling === targetFolder) continue;
-				const siblingTop = await gitForFolder(sibling).repository();
+				const sg = requireGitForFolder(ws, sibling);
+				const siblingTop = await sg.repository();
+				if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
 				if (siblingTop && fileKey(siblingTop) === topKey) {
 					if (sibling.readOnly) return sibling;
 					sharedRoots.push(sibling.realRoot);
@@ -386,13 +397,15 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	): Promise<{ folder: ManagedWorkspaceFolder; git: Git; full: string }> => {
 		const owner = ws.findOwner(path);
 		if (owner) {
-			return { folder: owner, git: gitForFolder(owner), full: owner.files.inside(path) };
+			return { folder: owner, git: requireGitForFolder(ws, owner), full: owner.files.inside(path) };
 		}
-		for (const folder of ws.folders) {
-			const g = gitForFolder(folder);
+		for (const folder of [...ws.folders]) {
+			const g = requireGitForFolder(ws, folder);
 			if (await g.isStagedRenameSource(path)) {
+				if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
 				return { folder, git: g, full: await g.insideRepo(path) };
 			}
+			if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
 		}
 		throw new Error(`outside the workspace: ${path}`);
 	};
@@ -443,14 +456,33 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	/** The unsaved text kept for each folder while it is not open (ADR 0042). */
 	const kept = new Unsaved();
 	/** Open workspaces and their folder roots seen in this run: unsaved text is kept for these and no arbitrary caller-named folder. */
+	const MAX_HISTORY_ROOTS_PER_WS = 64;
 	const wasOpenRoots = new Map<string, { primary: string; roots: string[] }>();
 	const recordWasOpen = (col: WorkspaceCollection) => {
-		const entry = { primary: col.primary.path, roots: col.roots };
-		wasOpenRoots.set(col.id, entry);
-		wasOpenRoots.set(fileKey(col.id), entry);
-		for (const r of entry.roots) {
-			wasOpenRoots.set(r, entry);
-			wasOpenRoots.set(fileKey(r), entry);
+		// Preserve historical roots previously seen under this workspace ID (e.g. [A, B] -> [A, C] or removing B)
+		// so in-flight `unsavedKeep` flushes for removed folders still route cleanly instead of throwing UnsavedPathError (C3-4).
+		const mergeEntry = (existing: { primary: string; roots: string[] } | undefined): { primary: string; roots: string[] } => {
+			const merged = [...col.roots];
+			const seen = new Set(merged.map((r) => fileKey(r)));
+			if (existing) {
+				for (const r of existing.roots) {
+					const k = fileKey(r);
+					if (!seen.has(k) && merged.length < MAX_HISTORY_ROOTS_PER_WS) {
+						seen.add(k);
+						merged.push(r);
+					}
+				}
+			}
+			return { primary: col.primary.path, roots: merged };
+		};
+		const idEntry = mergeEntry(wasOpenRoots.get(col.id) ?? wasOpenRoots.get(fileKey(col.id)));
+		wasOpenRoots.set(col.id, idEntry);
+		wasOpenRoots.set(fileKey(col.id), idEntry);
+		for (const r of idEntry.roots) {
+			const prevR = wasOpenRoots.get(r) ?? wasOpenRoots.get(fileKey(r));
+			const rEntry = prevR && prevR !== idEntry ? mergeEntry(prevR) : idEntry;
+			wasOpenRoots.set(r, rEntry);
+			wasOpenRoots.set(fileKey(r), rEntry);
 		}
 	};
 	/**
@@ -626,12 +658,26 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		return activateWorkspace(WorkspaceCollection.fromFolder(target));
 	}
 
+	/** Per-workspace FIFO queue serializing live folder mutations + `syncLiveMutation` so concurrent RPCs never interleave `prevId`/`prevPrimary`, DB migrations, or `workspaceChanged` emissions (C3-3). */
+	const wsMutationTail = new WeakMap<WorkspaceCollection, Promise<unknown>>();
+	const runWorkspaceMutation = <T>(ws: WorkspaceCollection, fn: () => Promise<T>): Promise<T> => {
+		const prev = wsMutationTail.get(ws) ?? Promise.resolve();
+		const next = prev.then(fn, fn);
+		wsMutationTail.set(
+			ws,
+			next.then(
+				() => undefined,
+				() => undefined,
+			),
+		);
+		return next;
+	};
+
 	async function syncLiveMutation(
 		ws: WorkspaceCollection,
 		opts: { primaryChanged?: boolean; prevPrimary?: string; idChanged?: boolean; restartLsp?: boolean; migrateDebugState?: boolean; migrateAgentThreads?: boolean; prunedFolder?: boolean },
 	): Promise<Workspace> {
-		const snap = ws.toWorkspace();
-		if (disposed || workspace !== ws) return snap;
+		if (disposed || workspace !== ws) return ws.toWorkspace();
 		reconcileFolderMaps(ws);
 		recordWasOpen(ws);
 		if (opts.idChanged) {
@@ -641,7 +687,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				await prevThreads.migrateTo(nextThreads).catch((e) => console.error(`Agent threads were not migrated on workspace save: ${e?.message ?? e}`));
 				if (disposed || workspace !== ws) {
 					nextThreads.close();
-					return snap;
+					return ws.toWorkspace();
 				}
 			}
 			if (agentThreads && agentThreads !== prevThreads) agentThreads.close();
@@ -651,21 +697,21 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		if (opts.primaryChanged) {
 			if (opts.prevPrimary && fileKey(opts.prevPrimary) !== fileKey(ws.root)) {
 				await kept.migrateUntitled(opts.prevPrimary, ws.root).catch((e) => console.error(`Untitled unsaved drafts were not migrated on Primary change: ${e?.message ?? e}`));
-				if (disposed || workspace !== ws) return snap;
+				if (disposed || workspace !== ws) return ws.toWorkspace();
 			}
 			projectSchemaFolder = "schema";
 			const proj = await readProject(ws.root).catch(() => null);
-			if (disposed || workspace !== ws) return snap;
+			if (disposed || workspace !== ws) return ws.toWorkspace();
 			if (proj?.schema) projectSchemaFolder = proj.schema;
 			await agent.workspaceChanged(true).catch((e) => console.error(`The agent's sessions were not refreshed on Primary change: ${e?.message ?? e}`));
-			if (disposed || workspace !== ws) return snap;
+			if (disposed || workspace !== ws) return ws.toWorkspace();
 			await syncAgentConfig().catch(() => {});
-			if (disposed || workspace !== ws) return snap;
+			if (disposed || workspace !== ws) return ws.toWorkspace();
 		}
 		if (opts.idChanged || opts.primaryChanged) {
 			const prevStore = debugStore;
 			const prevDebugState = opts.migrateDebugState && opts.idChanged && prevStore ? await prevStore.load().catch(() => null) : null;
-			if (disposed || workspace !== ws) return snap;
+			if (disposed || workspace !== ws) return ws.toWorkspace();
 			if (debugStore && debugStore !== prevStore) debugStore.close();
 			prevStore?.close();
 			const nextStore = new DebugStateStore(ws.root, {
@@ -685,7 +731,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				if (disposed || workspace !== ws) {
 					if (debugStore === nextStore) debugStore = null;
 					nextStore.close();
-					return snap;
+					return ws.toWorkspace();
 				}
 			}
 		}
@@ -695,9 +741,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			if (disposed || workspace !== ws) {
 				if (debugStore === curStore) debugStore = null;
 				curStore.close();
-				return snap;
+				return ws.toWorkspace();
 			}
 		}
+		const snap = ws.toWorkspace();
 		if (disposed || workspace !== ws) return snap;
 		host.emit("workspaceChanged", { workspace: snap, reason: "mutation" });
 		if (opts.restartLsp && !disposed && workspace === ws) {
@@ -718,43 +765,56 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		},
 		addWorkspaceFolder: async (path, options) => {
 			if (disposed) throw new Error("backend is disposed");
+			const startWs = workspace;
 			const target = path ?? (await host.pick("folder"));
-			if (!target) return null;
-			if (!workspace) {
+			if (!target || disposed || workspace !== startWs) return null;
+			if (!startWs) {
 				return activateWorkspace(WorkspaceCollection.fromFolder(target, options));
 			}
-			const ws = workspace;
-			const prevId = ws.id;
-			const prevPrimary = ws.root;
-			const { primaryChanged } = await ws.addFolder(target, options);
-			return syncLiveMutation(ws, { primaryChanged, prevPrimary, idChanged: prevId !== ws.id, restartLsp: true, migrateDebugState: true });
+			const ws = startWs;
+			return runWorkspaceMutation(ws, async () => {
+				if (disposed || workspace !== ws) return null;
+				const prevId = ws.id;
+				const prevPrimary = ws.root;
+				const { primaryChanged } = await ws.addFolder(target, options);
+				return syncLiveMutation(ws, { primaryChanged, prevPrimary, idChanged: prevId !== ws.id, restartLsp: true, migrateDebugState: true });
+			});
 		},
 		removeWorkspaceFolder: async (path) => {
 			const ws = need();
-			const prevId = ws.id;
-			const prevPrimary = ws.root;
-			const { primaryChanged } = await ws.removeFolder(path);
-			if (!disposed && workspace === ws) await debug.pruneBreakpointsOutsideWorkspace();
-			return syncLiveMutation(ws, { primaryChanged, prevPrimary, idChanged: prevId !== ws.id, restartLsp: true, migrateDebugState: true, prunedFolder: true });
+			return runWorkspaceMutation(ws, async () => {
+				if (disposed || workspace !== ws) return ws.toWorkspace();
+				const prevId = ws.id;
+				const prevPrimary = ws.root;
+				const { primaryChanged } = await ws.removeFolder(path);
+				if (!disposed && workspace === ws) await debug.pruneBreakpointsOutsideWorkspace();
+				return syncLiveMutation(ws, { primaryChanged, prevPrimary, idChanged: prevId !== ws.id, restartLsp: true, migrateDebugState: true, prunedFolder: true });
+			});
 		},
 		setWorkspaceFolderOptions: async (path, options) => {
 			const ws = need();
-			const prevId = ws.id;
-			const prevPrimary = ws.root;
-			const { primaryChanged } = await ws.setFolderOptions(path, options);
-			return syncLiveMutation(ws, { primaryChanged, prevPrimary, idChanged: prevId !== ws.id, restartLsp: primaryChanged, migrateDebugState: true });
+			return runWorkspaceMutation(ws, async () => {
+				if (disposed || workspace !== ws) return ws.toWorkspace();
+				const prevId = ws.id;
+				const prevPrimary = ws.root;
+				const { primaryChanged } = await ws.setFolderOptions(path, options);
+				return syncLiveMutation(ws, { primaryChanged, prevPrimary, idChanged: prevId !== ws.id, restartLsp: primaryChanged, migrateDebugState: true });
+			});
 		},
 		reorderWorkspaceFolders: async (paths) => {
 			const ws = need();
-			await ws.reorderFolders(paths);
-			return syncLiveMutation(ws, {});
+			return runWorkspaceMutation(ws, async () => {
+				if (disposed || workspace !== ws) return ws.toWorkspace();
+				await ws.reorderFolders(paths);
+				return syncLiveMutation(ws, {});
+			});
 		},
 		saveWorkspaceAs: async (dir, fileName) => {
 			const ws = need();
 			let targetPath: string;
 			if (!dir) {
 				const picked = await host.pick("folder");
-				if (!picked) return null;
+				if (!picked || disposed || workspace !== ws) return null;
 				const cleanName = (fileName?.trim() || `${ws.primary.name}.ssl-workspace`).replace(/[\\/]+/g, "-");
 				const withExt = isWorkspaceFilePath(cleanName) ? cleanName : `${cleanName}.ssl-workspace`;
 				targetPath = join(picked, withExt);
@@ -768,15 +828,20 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				const withExt = isWorkspaceFilePath(rawName) ? rawName : `${rawName}.ssl-workspace`;
 				targetPath = resolve(dir, withExt);
 			}
-			if (restricted()) {
-				ws.assertWritable(targetPath);
-			} else if (ws.isInside(targetPath)) {
-				ws.assertWritable(targetPath);
-			}
-			const prevId = ws.id;
-			const savedFile = await ws.saveWorkspaceAs(targetPath);
-			await recent(savedFile).catch((e) => console.error(`The list of recent workspaces was not written: ${e?.message ?? e}`));
-			return syncLiveMutation(ws, { idChanged: prevId !== ws.id, migrateDebugState: true, migrateAgentThreads: true });
+			return runWorkspaceMutation(ws, async () => {
+				if (disposed || workspace !== ws) return null;
+				if (restricted()) {
+					ws.assertWritable(targetPath);
+				} else if (ws.isInside(targetPath)) {
+					ws.assertWritable(targetPath);
+				}
+				const prevId = ws.id;
+				const savedFile = await ws.saveWorkspaceAs(targetPath);
+				if (!disposed && workspace === ws) {
+					await recent(savedFile).catch((e) => console.error(`The list of recent workspaces was not written: ${e?.message ?? e}`));
+				}
+				return syncLiveMutation(ws, { idChanged: prevId !== ws.id, migrateDebugState: true, migrateAgentThreads: true });
+			});
 		},
 		closeWorkspace: async () => {
 			if (disposed) return;
@@ -905,21 +970,25 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			return git.status();
 		},
 		gitRepos: async () => {
-			if (!workspace) return [];
+			if (disposed || !workspace) return [];
 			const ws = workspace;
 			const out: WorkspaceGitRepo[] = [];
 			const byTop = new Map<string, WorkspaceGitRepo>();
 			const totalStagedByTop = new Map<string, number>();
-			for (const folder of ws.folders) {
-				const g = gitForFolder(folder);
+			for (const folder of [...ws.folders]) {
+				const g = gitForFolder(ws, folder);
+				if (!g) return [];
 				const folderReadOnly = ws.isReadOnly(folder.path);
 				let top: string | null = null;
 				let status: Awaited<ReturnType<Git["status"]>> = null;
 				let repoError: string | undefined;
 				try {
 					top = await g.repository(true);
+					if (disposed || workspace !== ws) return [];
 					status = top ? await g.status() : null;
+					if (disposed || workspace !== ws) return [];
 				} catch (e: any) {
+					if (disposed || workspace !== ws) return [];
 					repoError = String(e?.message ?? e);
 				}
 				if (top) {
@@ -1108,7 +1177,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				const k = fileKey(owner.path);
 				let bucket = grouped.get(k);
 				if (!bucket) {
-					bucket = { folder: owner, git: gitForFolder(owner), paths: [] };
+					bucket = { folder: owner, git: requireGitForFolder(ws, owner), paths: [] };
 					grouped.set(k, bucket);
 				}
 				bucket.paths.push(full);
@@ -1152,7 +1221,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const full = ws.assertWritable(path);
 			rejectRoot(ws, full, "discard");
 			const owner = ws.ownerOf(full);
-			const g = gitForFolder(owner);
+			const g = requireGitForFolder(ws, owner);
 			const blocker = await findReadOnlyBlockerForRepo(ws, g, owner);
 			if (blocker) throw new Error(readOnlyRepoMessage(blocker, "discard changes"));
 			const hist = historyFor(ws, full);
@@ -1806,6 +1875,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				}
 			}
 			await syncAgentConfig();
+			const keys = patch && typeof patch === "object" ? Object.keys(patch) : [];
+			const isLayoutOnly = keys.length > 0 && keys.every((k) => k === "layout");
+			if (!disposed && !isLayoutOnly) {
+				host.emit("settingsChanged", { scope, ...(folderRoot ? { folderRoot } : {}), kind: "settings" });
+			}
 			return res;
 		},
 		settingsFile: (scope, folderRoot) => settings.readFile(scope, folderRoot),
@@ -1816,30 +1890,52 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				info = null;
 			}
 			await syncAgentConfig();
+			if (!disposed) {
+				host.emit("settingsChanged", { scope, ...(folderRoot ? { folderRoot } : {}), kind: "settings" });
+			}
 			return res;
 		},
 		customizations: async () => customizations.list(),
 		customizationRead: async (path) => customizations.read(path),
-		customizationSave: (path, text) => customizations.save(path, text),
-		customizationCreate: (request) => customizations.create(request),
-		customizationDelete: (path) => customizations.remove(path),
+		customizationSave: async (path, text) => {
+			await customizations.save(path, text);
+			if (!disposed) host.emit("customizationsChanged", {});
+		},
+		customizationCreate: async (request) => {
+			const res = await customizations.create(request);
+			if (!disposed) host.emit("customizationsChanged", { scope: request.scope });
+			return res;
+		},
+		customizationDelete: async (path) => {
+			const removed = await customizations.remove(path);
+			if (removed && !disposed) host.emit("customizationsChanged", {});
+			return removed;
+		},
 		mcpSave: async (scope, server) => {
 			await customizations.saveMcpServer(scope, server);
 			await syncAgentConfig();
+			if (!disposed) host.emit("customizationsChanged", { scope });
 		},
 		mcpDelete: async (scope, id) => {
 			const removed = await customizations.deleteMcpServer(scope, id);
-			if (removed) await syncAgentConfig();
+			if (removed) {
+				await syncAgentConfig();
+				if (!disposed) host.emit("customizationsChanged", { scope });
+			}
 			return removed;
 		},
 		mcpSetTrust: async (id, fingerprint, trusted) => {
 			await customizations.setMcpTrust(id, fingerprint, trusted);
 			await syncAgentConfig();
+			if (!disposed) host.emit("customizationsChanged", { scope: "workspace" });
 		},
 		themes: () => settings.themes(),
 		importTheme: async () => {
 			const path = await host.pick("file");
-			return path ? settings.importTheme(path) : null;
+			if (!path) return null;
+			const added = await settings.importTheme(path);
+			if (!disposed) host.emit("settingsChanged", { scope: "user", kind: "theme" });
+			return added;
 		},
 		// An export is read from where the person says it is: a download is not in the project's folder.
 		pickExport: async () => {

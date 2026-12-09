@@ -14,7 +14,7 @@ import { modalOpen } from "./modal";
 import { narrowHosted, narrowPanels, showPanel } from "./panels/registry";
 import { isPlanPath } from "./plan/model";
 import { activePlanTab, requestPlanPaletteTab } from "./plan/planBridge";
-import { activePath, canonical, documents, isInsideWorkspace, isUntitled, notify, onWorkspaceFullReset, openFile, pathChanges, setState, state, workspaceFolders, workspaceKey, type PanelId } from "./state";
+import { activePath, canonical, documents, isInsideWorkspace, isUntitled, notify, onWorkspaceFullReset, openFile, pathChanges, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch, type PanelId } from "./state";
 
 let trail: Trail = NO_TRAIL;
 const [trailTick, setTrailTick] = createSignal(0);
@@ -299,12 +299,15 @@ export const canGo = (by: 1 | -1) => {
 /** One place back, or forward again. A place in a file that can no longer be opened is passed over, for the one beyond it. */
 export async function goAlong(by: 1 | -1): Promise<void> {
 	const startKey = currentWorkspaceKey();
+	const startResetEpoch = workspaceResetEpoch();
 	if (!startKey) return;
+	const resetMoved = () => currentWorkspaceKey() !== startKey || workspaceResetEpoch() !== startResetEpoch;
 	// Where the cursor/panel is now is the place to come back to, even if it has not moved far enough to be one by itself.
 	const now = here();
 	if (now) noteCursor(now);
 	for (let tries = 0; tries <= TRAIL_LENGTH; tries++) {
 		if (currentWorkspaceKey() !== startKey) return;
+		if (workspaceResetEpoch() !== startResetEpoch) return;
 		const from = trail;
 		const next = stepTrail(trail, by);
 		if (!next) return notify(by < 0 ? "There is nowhere to go back to." : "There is nowhere to go forward to.");
@@ -354,7 +357,7 @@ export async function goAlong(by: 1 | -1): Promise<void> {
 							...(targetBlocks ? {} : { reveal: { line: next.place.line, column: next.place.column } }),
 							...(groupIndex >= 0 ? { group: groupIndex } : {}),
 						});
-						if (currentWorkspaceKey() !== startKey) return;
+						if (resetMoved() || stepEpoch !== trailEpoch) return;
 					}
 				}
 				restoreView(next.place.view);
@@ -375,7 +378,7 @@ export async function goAlong(by: 1 | -1): Promise<void> {
 			}, 60);
 		}
 		const afterState = snapshot(state);
-		if (currentWorkspaceKey() !== startKey) return;
+		if (resetMoved() || stepEpoch !== trailEpoch) return;
 		const afterActive = afterState.groups[afterState.activeGroup]?.active ?? null;
 		if (isGraphPlace || !next.place.path || afterActive === next.place.path) return;
 		// It could not be opened (and the app has said why): its places are no use, and the cursor is where it was.

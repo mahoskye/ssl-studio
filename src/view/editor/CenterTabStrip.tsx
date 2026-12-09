@@ -9,8 +9,9 @@ import { joinPath } from "../../shared/paths";
 import { othersOf, rightOf } from "../../shared/tabOrder";
 import { FileMark } from "../FileMark";
 import { Icon, type IconName } from "../Icon";
+import { shellKeysLabel } from "../keys";
 import { chooseFromMenu } from "../panels/RowMenu";
-import { canonical, closeTab, displayName, isInsideWorkspace, isPathReadOnly, isUntitled, keepTab, newUntitled, notify, setState, state, togglePin } from "../state";
+import { canonical, closeTab, displayName, isInsideWorkspace, isPathReadOnly, isUntitled, keepTab, newUntitled, notify, setState, state, togglePin, workspaceResetEpoch } from "../state";
 import { closeComparison, review } from "./Review";
 import { tabLabels } from "./tabs";
 
@@ -23,6 +24,37 @@ export function nextTabStripIndex(count: number, current: number, key: string): 
 	if (key === "Home") return 0;
 	if (key === "End") return count - 1;
 	return null;
+}
+
+/** Resolves an active non-compare review target path against the workspace root without mangling UNC or leading-backslash paths (`C3-12`). */
+export function reviewedTargetPathFor(
+	activeReview: { compare?: unknown; path?: string | null } | null | undefined,
+	root: string | undefined,
+): string | null {
+	if (!activeReview || activeReview.compare || !activeReview.path) return null;
+	const raw = activeReview.path;
+	if (raw.startsWith("untitled:")) return raw;
+	if (root && !isInsideWorkspace(raw) && !/^[\\/]/.test(raw) && !/^[A-Za-z]:[\\/]/.test(raw)) {
+		return canonical(joinPath(root, ...raw.split(/[\\/]/)));
+	}
+	return canonical(raw);
+}
+
+/** Attaches a `ResizeObserver` to a horizontal tab strip that keeps `.tab.active` scrolled into view (`D-08`). */
+export function attachTabStripResizeObserver(el: HTMLElement | undefined, onResize: () => void): ResizeObserver | null {
+	if (!el || typeof ResizeObserver === "undefined") return null;
+	const ro = new ResizeObserver(() => {
+		el.querySelector<HTMLElement>(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+		onResize();
+	});
+	ro.observe(el);
+	return ro;
+}
+
+/** Close-tab entry in `CenterTabStrip` context menus reflecting active `close` keybindings and platform (`C3-13`). */
+export function centerTabCloseMenuEntry(overrides = state.settings.keys): { label: string; value: string; keys?: string } {
+	const keys = shellKeysLabel("close", overrides);
+	return { label: "Close", value: "Close", ...(keys ? { keys } : {}) };
 }
 
 export function CenterTabStrip(props: {
@@ -69,15 +101,8 @@ export function CenterTabStrip(props: {
 	};
 	onSettled(() => {
 		const el = tabsHost;
-		const ro =
-			el && typeof ResizeObserver !== "undefined"
-				? new ResizeObserver(() => {
-						el.querySelector<HTMLElement>(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-						updateTabOverflow();
-					})
-				: null;
+		const ro = attachTabStripResizeObserver(el, updateTabOverflow);
 		if (el) {
-			ro?.observe(el);
 			el.scrollLeft = el.scrollWidth;
 			updateTabOverflow();
 		}
@@ -94,17 +119,7 @@ export function CenterTabStrip(props: {
 		},
 	);
 
-	const reviewedTargetPath = (): string | null => {
-		const activeReview = review();
-		if (!activeReview || activeReview.compare || !activeReview.path) return null;
-		const raw = activeReview.path;
-		if (raw.startsWith("untitled:")) return raw;
-		const root = state.workspace?.root;
-		if (root && !isInsideWorkspace(raw) && !raw.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(raw)) {
-			return canonical(joinPath(root, ...raw.split(/[\\/]/)));
-		}
-		return canonical(raw);
-	};
+	const reviewedTargetPath = (): string | null => reviewedTargetPathFor(review(), state.workspace?.root);
 
 	const isBlockedByReview = (path: string): boolean => {
 		const target = reviewedTargetPath();
@@ -120,8 +135,11 @@ export function CenterTabStrip(props: {
 	};
 
 	const tryCloseTabs = async (paths: readonly string[], groupIdx: number) => {
+		const startEpoch = workspaceResetEpoch();
 		for (const p of paths) {
+			if (workspaceResetEpoch() !== startEpoch) return;
 			if (!(await tryCloseTab(p, groupIdx))) return;
+			if (workspaceResetEpoch() !== startEpoch) return;
 		}
 	};
 
@@ -161,7 +179,7 @@ export function CenterTabStrip(props: {
 			ALL,
 		];
 		const items: RowMenuEntry[] = [
-			...(isPinned ? [] : [{ label: CLOSE, value: CLOSE, keys: "Ctrl+W" }]),
+			...(isPinned ? [] : [centerTabCloseMenuEntry(state.settings.keys)]),
 			...submenuOrInline("Close tabs", bulkClose),
 			"separator",
 			...(g.preview === path ? [KEEP] : []),
@@ -170,8 +188,9 @@ export function CenterTabStrip(props: {
 			...submenuOrInline("Copy path", [...(untitled ? [] : [PATH]), ...(inFolder ? [RELATIVE] : []), NAME]),
 			...(inFolder ? [SHOW] : []),
 		];
+		const startEpoch = workspaceResetEpoch();
 		const picked = await chooseFromMenu(`Actions for the tab ${displayName(path)}`, items, at);
-		if (!picked) return;
+		if (!picked || workspaceResetEpoch() !== startEpoch) return;
 		const latestGroup = state.groups[gIdx];
 		if (picked === CLOSE) await tryCloseTab(path, gIdx);
 		else if (picked === KEEP) keepTab(path, gIdx);

@@ -16,10 +16,10 @@
 // At the bar's far end are the window's parts as buttons: the side panel, the
 // bottom panel and the right panel, each shown or hidden by a press, and a
 // menu for the rest of the layout.
-import { createMemo, createSignal, createUniqueId, For, onFlush, onSettled, Show, snapshot } from "solid-js";
+import { createMemo, createSignal, createUniqueId, For, onCleanup, onFlush, onSettled, Show, snapshot } from "solid-js";
 import { clampMenuBarLeftOffset, placeSubmenu, type RectBox } from "../shared/contextMenu";
 import { folderParts } from "../shared/docSections";
-import { DESKTOP_EXPORT_MENU_COMMANDS, FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, missing, MUTATING_EDITOR_ACTIONS, MUTATING_MENU_COMMANDS, PRIMARY_MUTATING_MENU_COMMANDS, stepMenu, type BarEntry, type Has } from "../shared/menuBar";
+import { DESKTOP_EXPORT_MENU_COMMANDS, FIELD_COMMANDS, formatRecentFileItem, formatRecentFolderItem, isBarSubmenu, letterItem, MENU_BAR, missing, MUTATING_EDITOR_ACTIONS, MUTATING_MENU_COMMANDS, PRIMARY_MUTATING_MENU_COMMANDS, stepMenu, WORKSPACE_MUTATING_MENU_COMMANDS, type BarEntry, type Has } from "../shared/menuBar";
 import { baseName, joinPath } from "../shared/paths";
 import { DOC_FOLDERS, isCatalog } from "../shared/projectDocs";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
@@ -36,11 +36,12 @@ import { baseEditorKeys, displayEditorKey, editorKeysOf } from "./editor/editorK
 import { activeLiveEditor, hasTableFind, openReadFind, openTableFind } from "./editor/liveBridge";
 import { review } from "./editor/Review";
 import { Menu, type MenuItem } from "./Menu";
+import { setMenuPopupOpen } from "./modal";
 import { canGo } from "./navigation";
 import { isPlanPath } from "./plan/model";
 import { docs, isMarkdown, isTable } from "./project";
 import { isExportTargetReadOnly, pickActiveTicket, ticketAtHand } from "./projectDocs";
-import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, openFile, openFolder, openWorkspaceFile, planMode, readOnlyFolderForPath, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode } from "./state";
+import { activeDoc, activePath, canonical, documents, focusEditor, hasClosedTabs, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, openFolder, openWorkspaceFile, planMode, readOnlyFolderForPath, recentFiles, recentFolders, refreshRecentFolders, relativeInWorkspace, setState, state, tableTextMode, workspaceFolders, workspaceResetEpoch } from "./state";
 
 /** A file is in front, not the call graph or a review of changes. */
 const inFront = () => state.centerView === "editors" && !review();
@@ -322,7 +323,7 @@ function commandKeysLabel(id: string): string {
 	return overridden ? "" : hint.label;
 }
 
-function debugCommandWhy(commandId: string, now: Has): string {
+export function debugCommandWhy(commandId: string, now: Has): string {
 	if (!commandId.startsWith("debug-")) return "";
 	const snap = snapshot(debug);
 	const sess = snap.session;
@@ -422,6 +423,18 @@ function workingDocsMenuReadOnlyWhy(commandId: string, now: Has, hostInApp: bool
 			const runDir = tDoc?.ticketFolder ? joinPath(tDoc.ticketFolder, "test-runs") : joinPath(docsDir, "tests");
 			return targetRo(runDir) ? "The test execution protocol folder is read-only. Unlock it to generate a test protocol." : "";
 		}
+		case "md-new-from-template":
+			return targetRo(docsDir) ? "The docs folder is read-only. Unlock it to create a note from a template." : "";
+		case "import-legacy-doc":
+			return targetRo(docsDir) ? "The docs folder is read-only. Unlock it to import a document." : "";
+		case "update-catalogs":
+			return targetRo(docsDir) ? "The docs folder is read-only. Unlock it to update catalogs." : "";
+		case "rename-tag":
+			return targetRo(docsDir) ? "The docs folder is read-only. Unlock it to rename tags." : "";
+		case "onboard-workspace":
+			return targetRo(docsDir) || targetRo(joinPath(root, ".ssl-studio"))
+				? "The docs or project settings folder is read-only. Unlock it to onboard the workspace."
+				: "";
 		default:
 			return isPrimaryReadOnly() ? "The Primary folder is read-only. Unlock it to make changes." : "";
 	}
@@ -456,11 +469,17 @@ export function itemsOf(entries: readonly BarEntry[], box: HTMLElement | null, o
 				const effective = lifted ? { ...now, text: true } : now;
 				const way = ({ "go-back": -1, "go-forward": 1 } as Record<string, 1 | -1>)[entry.command];
 				const nowhere = way && !canGo(way) ? (way < 0 ? "Nowhere to go back to yet" : "Nowhere to go forward to") : "";
+				const allFolders = now.folder ? workspaceFolders() : [];
+				const allFoldersReadOnly = allFolders.length > 0 && allFolders.every((f) => isPathReadOnly(f.path));
+				const allRoCmd =
+					WORKSPACE_MUTATING_MENU_COMMANDS.has(entry.command) && allFoldersReadOnly
+						? "All workspace folders are read-only. Unlock a folder to make changes."
+						: "";
 				const readOnlyCmd =
 					MUTATING_MENU_COMMANDS.has(entry.command) && now.file && (entry.needs === "file" || inFront()) && isPathReadOnly(activePath())
 						? "This folder is read-only. Unlock it to edit this file."
 						: "";
-				const why = missing(entry, effective) || nowhere || readOnlyCmd || workingDocsMenuReadOnlyWhy(entry.command, effective, hostInApp) || debugCommandWhy(entry.command, effective);
+				const why = missing(entry, effective) || nowhere || allRoCmd || readOnlyCmd || workingDocsMenuReadOnlyWhy(entry.command, effective, hostInApp) || debugCommandWhy(entry.command, effective);
 				return { kind: "item", label: entry.label, keys: commandKeysLabel(entry.command), run: () => runCommand(entry.command), why };
 			}
 			// A web view that may not read the clipboard cannot paste from a menu; the key still does.
@@ -663,6 +682,7 @@ function LayoutControls() {
 export function MenuBar() {
 	/** The menu that is open, by its place in the bar. */
 	const [open, setOpen] = createSignal<number | null>(null);
+	const menuBarToken = Symbol("menubar");
 	const [items, setItems] = createSignal<BarMenuEntry[]>([]);
 	/** Live entries for the dynamic `Open Recent` submenu so async refresh updates depth-1 without tearing down depth-0 triggers (D-04). */
 	const [recentSubEntries, setRecentSubEntries] = createSignal<BarMenuEntry[]>([]);
@@ -848,6 +868,7 @@ export function MenuBar() {
 		if (recentSub) setRecentSubEntries(recentSub.children);
 		setFocusedItem({ depth: -1, index: -1 });
 		setOpen(index);
+		setMenuPopupOpen(menuBarToken, true);
 		setStop(index);
 		document.addEventListener("mousedown", outside, true);
 		window.addEventListener("resize", reposition);
@@ -855,9 +876,10 @@ export function MenuBar() {
 		moving = false;
 		if (keyboard) onFlush(() => focusItemAt(0, nextBarItem(loaded, -1, 1)));
 		if (recentSub) {
+			const startEpoch = workspaceResetEpoch();
 			void refreshRecentFolders()
 				.then((fresh) => {
-					if (mySeq !== menuOpenSeq || open() !== index) return;
+					if (mySeq !== menuOpenSeq || open() !== index || workspaceResetEpoch() !== startEpoch) return;
 					if (fresh.join("\0") === prevFoldersKey) return;
 					const refreshedChildren = buildOpenRecentEntries(has());
 					const wasFocusedInRecent = Boolean(
@@ -868,7 +890,7 @@ export function MenuBar() {
 					moving = true;
 					setRecentSubEntries(refreshedChildren);
 					onFlush(() => {
-						if (mySeq === menuOpenSeq && open() === index) {
+						if (mySeq === menuOpenSeq && open() === index && workspaceResetEpoch() === startEpoch) {
 							if (wasFocusedInRecent) focusItemAt(1, nextBarItem(refreshedChildren, -1, 1));
 							const subEl = panelEl(1);
 							const sub = trail()[0];
@@ -896,6 +918,7 @@ export function MenuBar() {
 		setTrail([]);
 		setFocusedItem({ depth: -1, index: -1 });
 		setOpen(null);
+		setMenuPopupOpen(menuBarToken, false);
 		list = undefined;
 		document.removeEventListener("mousedown", outside, true);
 		window.removeEventListener("resize", reposition);
@@ -904,6 +927,15 @@ export function MenuBar() {
 		if (to === "before") leave();
 		else if (to === "nowhere") before = null;
 	};
+	onCleanup(() => {
+		setMenuPopupOpen(menuBarToken, false);
+	});
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			if (open() !== null) shut("nowhere");
+			else menuOpenSeq++;
+		}),
+	);
 	onSettled(() => {
 		onOpenMenu((index) => (index === undefined ? names()[stop()]?.focus() : show(index, true)));
 		window.addEventListener("mousemove", track, true);

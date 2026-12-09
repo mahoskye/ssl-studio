@@ -14,14 +14,14 @@ import {
 	type McpTransport,
 } from "../../shared/agentCustomizations";
 import type { Workspace } from "../../shared/protocol";
-import { backend } from "../backend";
+import { backend, on } from "../backend";
 import { onOpenCustomizations, openSettings, type CustomizationsTab } from "../commands";
 import { ask, choose } from "../dialogs";
 import { closeComparison } from "../editor/Review";
 import { Icon, type IconName } from "../Icon";
 import { Modal } from "../modal";
 import { matchWords } from "../quickRank";
-import { isPathReadOnly, isPrimaryReadOnly, notify, openFile, setState, state, workspaceKey } from "../state";
+import { isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 
 function joinUnder(root: string, ...parts: string[]): string {
 	const sep = root.includes("\\") && !root.includes("/") ? "\\" : "/";
@@ -70,6 +70,27 @@ export function bumpCustomizationsVersion() {
 	setReloadNonce((n) => n + 1);
 }
 
+// Keep Customizations hub & Agent panel in sync when a sibling browser tab mutates customizations or MCP trust (`C3-11`).
+on("customizationsChanged", () => {
+	bumpCustomizationsVersion();
+});
+
+/** Builds a clean `McpServerConfig` from the edit/add form, preserving `env`/`headers` and shell-quoted `args` (`REQ-18`, `KNOB-15`). */
+export function buildMcpConfigFromForm(form: McpFormState): McpServerConfig {
+	const args = parseShellArgs(form.argsText);
+	const preservedEnv = form.env && Object.keys(form.env).length ? { ...form.env } : undefined;
+	const preservedHeaders = form.headers && Object.keys(form.headers).length ? { ...form.headers } : undefined;
+	return {
+		id: form.id.trim(),
+		transport: form.transport,
+		...(form.transport === "stdio"
+			? { command: form.command.trim(), ...(args.length ? { args } : {}), ...(preservedEnv ? { env: preservedEnv } : {}) }
+			: { url: form.url.trim(), ...(preservedHeaders ? { headers: preservedHeaders } : {}) }),
+		...(form.disabled ? { disabled: true } : {}),
+		...(form.allowTools ? { allowTools: true } : {}),
+	};
+}
+
 const TABS: { id: CustomizationsTab; label: string; icon: IconName; subtitle: string }[] = [
 	{ id: "instructions", label: "Instructions", icon: "book", subtitle: "Always-on project rules (AGENTS.md, .agents/rules/*.md, .github/instructions/)" },
 	{ id: "skills", label: "Skills", icon: "extensions", subtitle: "Open-standard SKILL.md bundles discovered from .agents/skills/ and User skills" },
@@ -109,24 +130,35 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 	const [scopeFilter, setScopeFilter] = createSignal<ScopeFilter>("all");
 	const [drawer, setDrawer] = createSignal<EditorDrawerState | null>(null);
 	const [mcpForm, setMcpForm] = createSignal<McpFormState | null>(null);
+	const [wsResetNonce, setWsResetNonce] = createSignal(0);
 	let loadSeq = 0;
 	let drawerSeq = 0;
 	let disposed = false;
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			loadSeq++;
+			drawerSeq++;
+			setDrawer((cur) => (cur?.scope === "workspace" ? null : cur));
+			setMcpForm((cur) => (cur?.scope === "workspace" ? null : cur));
+			setWsResetNonce((n) => n + 1);
+		}),
+	);
 	onCleanup(() => {
 		disposed = true;
 	});
 
 	const load = async () => {
 		const seq = ++loadSeq;
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = workspaceKey(snapshot(state).workspace);
 		setLoading(true);
 		setError("");
 		try {
 			const snap = await backend.customizations();
-			if (disposed || seq !== loadSeq || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (disposed || seq !== loadSeq || workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			setData(snap);
 		} catch (e: any) {
-			if (disposed || seq !== loadSeq || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (disposed || seq !== loadSeq || workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			setError(String(e?.message ?? e));
 		} finally {
 			if (!disposed && seq === loadSeq) setLoading(false);
@@ -135,8 +167,8 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 
 	let prevWorkspaceKey = workspaceKey(snapshot(state).workspace) ?? "";
 	createEffect(
-		() => [workspaceKey(state.workspace) ?? "", reloadNonce(), state.centerView === "customizations" || modalOpen()] as const,
-		([wsKey, , visible]) => {
+		() => [workspaceKey(state.workspace) ?? "", wsResetNonce(), reloadNonce(), state.centerView === "customizations" || modalOpen()] as const,
+		([wsKey, , , visible]) => {
 			if (wsKey !== prevWorkspaceKey) {
 				prevWorkspaceKey = wsKey;
 				drawerSeq++;
@@ -208,11 +240,12 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 
 	const openInlineEditor = async (path: string) => {
 		const seq = ++drawerSeq;
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = workspaceKey(snapshot(state).workspace);
 		try {
 			const res = await backend.customizationRead(path);
 			if (disposed || seq !== drawerSeq) return;
-			if (res.scope === "workspace" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (res.scope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			setDrawer({ path: res.path, scope: res.scope, original: res.text, draft: res.text, saving: false });
 		} catch (e: any) {
 			if (!disposed && seq === drawerSeq) notify(`Could not open customization file: ${String(e?.message ?? e)}`, "error");
@@ -229,6 +262,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 	const saveDrawer = async () => {
 		const cur = drawer();
 		if (!cur || cur.saving) return;
+		const startEpoch = workspaceResetEpoch();
 		const startWs = snapshot(state).workspace;
 		const startWsKey = workspaceKey(startWs);
 		if (isItemLocked(cur.path, cur.scope, startWs)) {
@@ -242,7 +276,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		try {
 			await backend.customizationSave(savedPath, savedDraft);
 			if (disposed) return;
-			if (savedScope === "workspace" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (savedScope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			setDrawer((prev) => {
 				if (!prev || prev.path !== savedPath) return prev;
 				return { ...prev, original: savedDraft, saving: false };
@@ -258,6 +292,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 	};
 
 	const createItem = async (kind: CustomizationKind) => {
+		const startEpoch = workspaceResetEpoch();
 		const startWs = snapshot(state).workspace;
 		const startWsKey = workspaceKey(startWs);
 		if (scopeFilter() === "workspace" && isCustomizationTargetReadOnly(kind, startWs)) {
@@ -292,7 +327,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		}
 		if (scope === "workspace") {
 			const liveWs = snapshot(state).workspace;
-			if (workspaceKey(liveWs) !== startWsKey) {
+			if (workspaceResetEpoch() !== startEpoch || workspaceKey(liveWs) !== startWsKey) {
 				notify("Workspace changed — creation cancelled.");
 				return;
 			}
@@ -304,7 +339,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		try {
 			const created = await backend.customizationCreate({ kind, scope, name: name.trim(), applyTo });
 			if (disposed) return;
-			if (scope === "workspace" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (scope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			bumpCustomizationsVersion();
 			notify(`Created ${kind} “${name.trim()}”.`);
 			if (scope === "workspace") {
@@ -318,6 +353,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 	};
 
 	const deleteItem = async (path: string, title: string, scope: CustomizationScope) => {
+		const startEpoch = workspaceResetEpoch();
 		const startWs = snapshot(state).workspace;
 		const startWsKey = workspaceKey(startWs);
 		if (isItemLocked(path, scope, startWs)) {
@@ -328,7 +364,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		if (picked !== "Delete" || disposed) return;
 		if (scope === "workspace") {
 			const liveWs = snapshot(state).workspace;
-			if (workspaceKey(liveWs) !== startWsKey) {
+			if (workspaceResetEpoch() !== startEpoch || workspaceKey(liveWs) !== startWsKey) {
 				notify("Workspace changed — deletion cancelled.");
 				return;
 			}
@@ -340,6 +376,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		try {
 			await backend.customizationDelete(path);
 			if (disposed) return;
+			if (scope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			if (drawer()?.path === path) setDrawer(null);
 			bumpCustomizationsVersion();
 			notify(`Deleted “${title}”.`);
@@ -395,28 +432,18 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		e.preventDefault();
 		const form = mcpForm();
 		if (!form) return;
+		const startEpoch = workspaceResetEpoch();
 		const startWs = snapshot(state).workspace;
 		const startWsKey = workspaceKey(startWs);
 		if (isMcpFormTargetReadOnly(form, startWs)) {
 			notify("This workspace MCP configuration is read-only — unlock its folder or save this MCP server in User scope.", "error");
 			return;
 		}
-		const args = parseShellArgs(form.argsText);
-		const preservedEnv = form.env && Object.keys(form.env).length ? { ...form.env } : undefined;
-		const preservedHeaders = form.headers && Object.keys(form.headers).length ? { ...form.headers } : undefined;
-		const cfg: McpServerConfig = {
-			id: form.id.trim(),
-			transport: form.transport,
-			...(form.transport === "stdio"
-				? { command: form.command.trim(), ...(args.length ? { args } : {}), ...(preservedEnv ? { env: preservedEnv } : {}) }
-				: { url: form.url.trim(), ...(preservedHeaders ? { headers: preservedHeaders } : {}) }),
-			...(form.disabled ? { disabled: true } : {}),
-			...(form.allowTools ? { allowTools: true } : {}),
-		};
+		const cfg = buildMcpConfigFromForm(form);
 		try {
 			await backend.mcpSave(form.scope, cfg);
 			if (disposed) return;
-			if (form.scope === "workspace" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (form.scope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			setMcpForm(null);
 			bumpCustomizationsVersion();
 			notify(
@@ -430,6 +457,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 	};
 
 	const toggleMcpField = async (entry: McpServerEntry, patch: Partial<Pick<McpServerConfig, "disabled" | "allowTools">>) => {
+		const startEpoch = workspaceResetEpoch();
 		const startWs = snapshot(state).workspace;
 		const startWsKey = workspaceKey(startWs);
 		if (isItemLocked(entry.sourceFile, entry.scope, startWs)) {
@@ -450,7 +478,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		try {
 			await backend.mcpSave(entry.scope, next);
 			if (disposed) return;
-			if (entry.scope === "workspace" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (entry.scope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			bumpCustomizationsVersion();
 		} catch (err: any) {
 			if (!disposed) notify(`Could not update MCP server: ${String(err?.message ?? err)}`, "error");
@@ -459,6 +487,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 
 	const toggleMcpTrust = async (entry: McpServerEntry) => {
 		if (entry.scope !== "workspace") return;
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = workspaceKey(snapshot(state).workspace);
 		if (!entry.trusted) {
 			const targetDesc =
@@ -470,14 +499,14 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 				["Trust server"],
 			);
 			if (picked !== "Trust server" || disposed) return;
-			if (workspaceKey(snapshot(state).workspace) !== startWsKey) {
+			if (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey) {
 				notify("Workspace changed — MCP trust update cancelled.");
 				return;
 			}
 		}
 		try {
 			await backend.mcpSetTrust(entry.id, entry.fingerprint, !entry.trusted);
-			if (disposed || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			bumpCustomizationsVersion();
 			notify(!entry.trusted ? `Trusted workspace MCP server “${entry.id}”.` : `Revoked trust for “${entry.id}”.`);
 		} catch (err: any) {
@@ -486,6 +515,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 	};
 
 	const deleteMcp = async (entry: McpServerEntry) => {
+		const startEpoch = workspaceResetEpoch();
 		const startWs = snapshot(state).workspace;
 		const startWsKey = workspaceKey(startWs);
 		if (isItemLocked(entry.sourceFile, entry.scope, startWs)) {
@@ -496,7 +526,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		if (picked !== "Remove server" || disposed) return;
 		if (entry.scope === "workspace") {
 			const liveWs = snapshot(state).workspace;
-			if (workspaceKey(liveWs) !== startWsKey) {
+			if (workspaceResetEpoch() !== startEpoch || workspaceKey(liveWs) !== startWsKey) {
 				notify("Workspace changed — MCP server removal cancelled.");
 				return;
 			}
@@ -508,6 +538,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		try {
 			await backend.mcpDelete(entry.scope, entry.id);
 			if (disposed) return;
+			if (entry.scope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			bumpCustomizationsVersion();
 			notify(`Removed MCP server “${entry.id}”.`);
 		} catch (err: any) {

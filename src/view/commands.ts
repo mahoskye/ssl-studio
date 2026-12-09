@@ -36,7 +36,7 @@ import { askAbout, attachFileToAgent } from "./agent/Agent";
 import { startTidy } from "./agent/tidy";
 import { isDebugSessionActive, isDebugSteppingActive } from "./debug/store";
 import { baseName, dirName, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
-import { defaultLayout, type DocFile, type Settings } from "../shared/protocol";
+import { defaultLayout, type DocFile, type Settings, type SettingsPatch } from "../shared/protocol";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
 import { resolveMarkdownMode, resolvePlanMode, resolveTableTextMode } from "../shared/viewModes";
@@ -80,10 +80,10 @@ import {
 	updateManifest,
 } from "./projectDocs";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, manageTemplates, newNoteFromTemplate } from "./templater";
-import { displayKey, effectiveKeys, isModifierKey, keyNamesByLetter, keyNamesForPlatform, keysOf, type KeyPress } from "./keys";
-import { modalOpen, setFocusFallback } from "./modal";
+import { defaultKeysForPlatform, displayKeyForPlatform, effectiveKeys, isMacPlatform, isModifierKey, keyNamesByLetter, keyNamesForPlatform, keysOf, type KeyPress } from "./keys";
+import { anyMenuOpen, modalOpen, setFocusFallback } from "./modal";
 import { noteUsed } from "./quickRank";
-import { stepScale, UI_SCALE } from "./uiScale";
+import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 import {
 	activeDoc,
 	activePath,
@@ -104,12 +104,14 @@ import {
 	focusSidePanel,
 	hasClosedTabs,
 	heldFromBefore,
+	isFolderSettingsReadOnly,
 	isInsideWorkspace,
 	isPathReadOnly,
 	isPrimaryReadOnly,
 	isUntitled,
 	isWorkspaceSettingsReadOnly,
 	keepTab,
+	liveSettingsForPath,
 	nextTab,
 	notify,
 	openFile,
@@ -350,15 +352,90 @@ async function openActiveTicketToSide() {
 }
 
 /**
- * Switches a setting that is on or off. Where the project's own settings hold it, yours would not be seen while
- * the project's is in the way: it is switched there. Says whether it is now as asked.
+ * Updates a layered setting (`wordWrap`, `menuBar`, `livePreview`, `markdownReadingHighlight`, `uiScale`)
+ * in the narrowest overriding scope that currently controls the active file/window, refusing cleanly
+ * instead of mutating User or firing doomed Workspace writes when that overriding layer is read-only (`C3-10`).
+ */
+export async function updateScopedSetting<
+	K extends "wordWrap" | "menuBar" | "livePreview" | "markdownReadingHighlight" | "uiScale",
+>(
+	key: K,
+	value: Settings[K],
+	matches: (settings: Settings) => boolean,
+	label: string,
+): Promise<boolean> {
+	const startEpoch = workspaceResetEpoch();
+	const ws = snapshot(state).workspace;
+	const startKey = workspaceKey(ws);
+	if (!ws) {
+		const saved = await saveSetting({ [key]: value } as SettingsPatch);
+		return Boolean(saved) && matches(saved!);
+	}
+	const active = activePathNow();
+	const folder = active && !isUntitled(active) ? folderForPath(active, ws) : null;
+	const isDistinctFolder = Boolean(folder && (Boolean(ws.workspaceFile) || canonical(folder.path) !== canonical(ws.root)));
+	const layers = await backend.settings(folder?.path).catch(() => null);
+	const liveWs = snapshot(state).workspace;
+	if (workspaceResetEpoch() !== startEpoch || workspaceKey(liveWs) !== startKey) return false;
+	const liveFolder = liveWs && active && !isUntitled(active) ? folderForPath(active, liveWs) : null;
+	if (folder && (!liveFolder || canonical(liveFolder.path) !== canonical(folder.path))) return false;
+	const effectiveNow = (): Settings => {
+		const curWs = snapshot(state).workspace;
+		return curWs && (curWs.workspaceFile || workspaceFolders(curWs).length > 1)
+			? liveSettingsForPath(active, curWs)
+			: snapshot(state).settings;
+	};
+
+	// 1. Active file's Folder layer explicitly overrides `key` -> update that Folder (or refuse if read-only).
+	if (isDistinctFolder && liveFolder && layers?.folder?.[key] !== undefined) {
+		if (isFolderSettingsReadOnly(liveFolder.path, liveWs)) {
+			notify(`Cannot change ${label}: “${liveFolder.name}” is read-only and overrides ${key} in folder settings.`, "error");
+			return false;
+		}
+		const savedFolder = await saveSetting({ [key]: value } as SettingsPatch, "folder", liveFolder.path);
+		return Boolean(savedFolder) && matches(effectiveNow());
+	}
+
+	// 2. Workspace layer explicitly overrides `key` -> update Workspace if writable, else distinct writable Folder, else refuse cleanly.
+	if (liveWs && layers?.workspace?.[key] !== undefined) {
+		if (!isWorkspaceSettingsReadOnly(liveWs)) {
+			const savedWs = await saveSetting({ [key]: value } as SettingsPatch, "workspace");
+			return Boolean(savedWs) && matches(effectiveNow());
+		}
+		if (isDistinctFolder && liveFolder && !isFolderSettingsReadOnly(liveFolder.path, liveWs)) {
+			const savedFolder = await saveSetting({ [key]: value } as SettingsPatch, "folder", liveFolder.path);
+			return Boolean(savedFolder) && matches(effectiveNow());
+		}
+		notify(`Cannot change ${label}: read-only workspace settings override ${key}.`, "error");
+		return false;
+	}
+
+	// 3. No Workspace/Folder override -> write User scope only.
+	const savedUser = await saveSetting({ [key]: value } as SettingsPatch);
+	if (!savedUser) return false;
+	if (matches(effectiveNow())) return true;
+	// Fallback when `backend.settings` was unavailable (layers === null) and Workspace actually overrode `key`.
+	if (!layers && liveWs && !isWorkspaceSettingsReadOnly(liveWs)) {
+		const savedWs = await saveSetting({ [key]: value } as SettingsPatch, "workspace");
+		return Boolean(savedWs) && matches(effectiveNow());
+	}
+	notify(`Saved user ${label}, but a read-only workspace or folder override still takes precedence.`, "error");
+	return false;
+}
+
+const SETTING_LABELS: Record<"wordWrap" | "menuBar" | "livePreview" | "markdownReadingHighlight", string> = {
+	wordWrap: "word wrap",
+	menuBar: "menu bar",
+	livePreview: "Markdown live preview",
+	markdownReadingHighlight: "Markdown reading highlight",
+};
+
+/**
+ * Switches a setting that is on or off. Where the project's or active folder's own settings hold it,
+ * switches it in that controlling scope (or refuses cleanly when that scope is read-only).
  */
 async function switchSetting(key: "wordWrap" | "menuBar" | "livePreview" | "markdownReadingHighlight", to: boolean, now: (settings: Settings) => boolean): Promise<boolean> {
-	// Asked of what each save left, not of what is on screen: the screen may by then show a later save's settings,
-	// and a save that was refused has left nothing to ask.
-	let left = await saveSetting({ [key]: to });
-	if (left && now(left) !== to && state.workspace) left = await saveSetting({ [key]: to }, "workspace");
-	return Boolean(left) && now(left!) === to;
+	return updateScopedSetting(key, to, (settings) => now(settings) === to, SETTING_LABELS[key]);
 }
 
 /** What this is, and what it found to work with: for a report of a fault, and to know which version is running. */
@@ -368,8 +445,11 @@ function about() {
 	notify(text, "info", { label: "Copy", run: () => void copyText(text, "Copied what this is.") });
 }
 
-/** The `uiScale` setting, one step up or down, or back to 1. */
-const zoom = (by: 1 | -1 | 0) => void saveSetting({ uiScale: by ? stepScale(state.settings.uiScale, by) : UI_SCALE.normal });
+/** The `uiScale` setting, one step up or down, or back to 1 (respecting Workspace/Folder overrides and read-only locks). */
+const zoom = (by: 1 | -1 | 0) => {
+	const target = by ? stepScale(snapshot(state).settings.uiScale, by) : UI_SCALE.normal;
+	void updateScopedSetting("uiScale", target, (settings) => clampScale(settings.uiScale) === target, "interface size");
+};
 
 export const commands: Command[] = [
 	// Files and tabs
@@ -419,7 +499,7 @@ export const commands: Command[] = [
 	{ id: "copy-relative-path", label: "Copy path in the project", detail: "The open file's path from the project's folder", run: () => void copyPath("relative") },
 	{ id: "copy-file-name", label: "Copy file name", detail: "The open file's name, without its folder", run: () => void copyPath("name") },
 	{ id: "word-wrap", label: "Toggle word wrap", detail: "Long lines wrapped at the editor's edge, or not", run: () => void switchSetting("wordWrap", !state.settings.wordWrap, (settings) => Boolean(settings.wordWrap)) },
-	{ id: "live-preview", label: "Toggle Markdown live preview", detail: "A document drawn as it is written, or as its plain text", run: () => { const next = snapshot(state).settings.livePreview === false; syncLivePreviewMode(next); void switchSetting("livePreview", next, (settings) => settings.livePreview !== false); } },
+	{ id: "live-preview", label: "Toggle Markdown live preview", detail: "A document drawn as it is written, or as its plain text", run: () => { const next = snapshot(state).settings.livePreview === false; syncLivePreviewMode(next); void switchSetting("livePreview", next, (settings) => settings.livePreview !== false).then((ok) => { if (!ok) syncLivePreviewMode(snapshot(state).settings.livePreview !== false); }); } },
 	{ id: "toggle-markdown-reading-highlight", label: "Toggle Markdown reading highlight", detail: "Subtly dim lines below the active cursor or mouse pointer in Markdown Live and Read views", run: () => void switchSetting("markdownReadingHighlight", state.settings.markdownReadingHighlight === false, (settings) => settings.markdownReadingHighlight !== false) },
 	{ id: "toggle-markdown-mode", label: "Toggle Markdown Live / Read view", detail: "Switch a Markdown note between Live Preview editing and Reading view", run: toggleMarkdownMode },
 	{ id: "split-markdown-read", label: "Markdown: Split Read preview to side", detail: "Keep editing in this group while previewing Read view side-by-side", run: () => void splitMarkdownRead() },
@@ -667,15 +747,7 @@ export const commands: Command[] = [
 	} },
 	{ id: "debug-clear-breakpoints", label: "Debug: Remove All Breakpoints", detail: "Remove every breakpoint saved in this workspace", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
-		void import("./debug/store").then(async (m) => {
-			const count = snapshot(m.debug).breakpoints.length;
-			if (!count) return notify("No breakpoints set.");
-			const CLEAR = "Remove All";
-			const label = count === 1 ? "Remove the 1 breakpoint in this workspace?" : `Remove all ${count} breakpoints in this workspace?`;
-			if ((await choose(label, [CLEAR], { danger: CLEAR })) === CLEAR) {
-				await m.clearAllBreakpoints();
-			}
-		});
+		void import("./debug/store").then((m) => m.confirmClearAllBreakpoints());
 	} },
 	{ id: "debug-settings", label: "Debug: Open Debugger Settings…", detail: "Configure STARLIMS Dev Bridge, default backend, and offline DAP adapter", run: () => openSettings("debug") },
 	{ id: "debug-continue", label: "Debug: Continue", detail: "Resume a paused debug session or jump to next trace breakpoint", run: () => void import("./debug/store").then((m) => m.continueDebug()) },
@@ -992,13 +1064,14 @@ export async function newPlanCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
 	const startRoot = state.workspace.root;
 	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
 	const planDir = folderParts(state.project?.plans ?? "design");
 	const planDirPath = joinPath(startRoot, ...planDir);
 	if (isPrimaryReadOnly() || isPathReadOnly(planDirPath)) {
 		const folder = readOnlyFolderForPath(planDirPath) ?? readOnlyFolderForPath(startRoot);
 		return notify(`“${folder?.name ?? "The plans folder"}” is marked read-only. Unlock it to create a plan.`, "error");
 	}
-	const elsewhere = () => state.workspace?.root !== startRoot || workspaceKey() !== startWs;
+	const elsewhere = () => state.workspace?.root !== startRoot || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch;
 	const name = (await ask("Name of the new plan"))?.trim();
 	if (!name || elsewhere()) return;
 	const safeStem = name.replace(/\.plan\.json$/i, "").replace(/[\\/:*?"<>|]+/g, "-").trim();
@@ -1240,14 +1313,17 @@ async function togglePrimaryReadOnlyCommand() {
 	else await setFolderReadOnly(pf.path, true);
 }
 
-async function removeWorkspaceFolderCommand() {
-	const folders = workspaceFolders();
+export async function removeWorkspaceFolderCommand() {
+	const startWs = snapshot(state).workspace;
+	const startEpoch = workspaceResetEpoch();
+	const startKey = workspaceKey(startWs);
+	const folders = workspaceFolders(startWs);
 	if (folders.length <= 1) return notify("A workspace must keep at least one folder. Use Close Workspace to close it.");
 	const picked = await quickPick<string>({
 		title: "Remove Folder from Workspace",
 		placeholder: "Choose a folder to remove (files on disk are untouched)…",
 		items: folders.map((f) => {
-			const effRo = isPathReadOnly(f.path);
+			const effRo = isPathReadOnly(f.path, startWs);
 			return {
 				label: f.name,
 				description: [f.primary ? "Primary" : "", effRo ? "Read-only" : ""].filter(Boolean).join(" · ") || undefined,
@@ -1257,18 +1333,30 @@ async function removeWorkspaceFolderCommand() {
 			};
 		}),
 	});
-	if (picked) await removeWorkspaceFolder(picked);
+	if (!picked) return;
+	const liveWs = snapshot(state).workspace;
+	if (
+		workspaceResetEpoch() !== startEpoch ||
+		workspaceKey(liveWs) !== startKey ||
+		!workspaceFolders(liveWs).some((f) => canonical(f.path) === canonical(picked))
+	) {
+		return;
+	}
+	await removeWorkspaceFolder(picked);
 }
 
-async function manageWorkspaceFoldersCommand() {
-	const folders = workspaceFolders();
+export async function manageWorkspaceFoldersCommand() {
+	const startWs = snapshot(state).workspace;
+	const startEpoch = workspaceResetEpoch();
+	const startKey = workspaceKey(startWs);
+	const folders = workspaceFolders(startWs);
 	if (!folders.length) return notify("Open a folder first.");
 	const picked = await quickPick<string>({
 		title: "Manage Workspace Folders",
 		placeholder: "Choose a workspace folder to configure, or add a folder…",
 		items: [
 			...folders.map((f, idx) => {
-				const effRo = isPathReadOnly(f.path);
+				const effRo = isPathReadOnly(f.path, startWs);
 				return {
 					label: f.name,
 					description: [f.primary ? "Primary" : "", effRo ? "Read-only" : "Writable", `#${idx + 1}`].filter(Boolean).join(" · "),
@@ -1286,14 +1374,18 @@ async function manageWorkspaceFoldersCommand() {
 		],
 	});
 	if (!picked) return;
+	const midWs = snapshot(state).workspace;
+	if (workspaceResetEpoch() !== startEpoch || workspaceKey(midWs) !== startKey) return;
 	if (picked === "__add__") {
 		await addWorkspaceFolderCommand();
 		return;
 	}
-	const idx = folders.findIndex((f) => canonical(f.path) === canonical(picked));
-	const folder = idx >= 0 ? folders[idx] : undefined;
+	const midFolders = workspaceFolders(midWs);
+	const idx = midFolders.findIndex((f) => canonical(f.path) === canonical(picked));
+	const folder = idx >= 0 ? midFolders[idx] : undefined;
 	if (!folder) return;
-	const blocker = !folder.readOnly ? readOnlyFolderForPath(folder.path) : null;
+	const actionFoldersSig = midFolders.map((f) => canonical(f.path)).join("\0");
+	const blocker = !folder.readOnly ? readOnlyFolderForPath(folder.path, midWs) : null;
 	const actions: QuickPickOption<string>[] = [];
 	if (!folder.primary) {
 		actions.push({
@@ -1322,10 +1414,10 @@ async function manageWorkspaceFoldersCommand() {
 	if (idx > 0) {
 		actions.push({ label: "Move Folder Up", icon: "arrow-up", value: "up" });
 	}
-	if (idx < folders.length - 1) {
+	if (idx < midFolders.length - 1) {
 		actions.push({ label: "Move Folder Down", icon: "arrow-down", value: "down" });
 	}
-	if (folders.length > 1) {
+	if (midFolders.length > 1) {
 		actions.push({
 			label: "Remove Folder from Workspace",
 			description: "Files on disk remain untouched",
@@ -1339,27 +1431,48 @@ async function manageWorkspaceFoldersCommand() {
 		items: actions,
 	});
 	if (!action) return;
-	if (action === "primary") await setPrimaryFolder(folder.path);
+	const liveWs = snapshot(state).workspace;
+	if (workspaceResetEpoch() !== startEpoch || workspaceKey(liveWs) !== startKey) return;
+	const liveFolders = workspaceFolders(liveWs);
+	const liveIdx = liveFolders.findIndex((f) => canonical(f.path) === canonical(folder.path));
+	const liveFolder = liveIdx >= 0 ? liveFolders[liveIdx] : undefined;
+	if (!liveFolder) return;
+	if (action === "primary") await setPrimaryFolder(liveFolder.path);
 	else if (action === "readonly") {
-		if (folder.readOnly) await setFolderReadOnly(folder.path, false);
-		else if (blocker) await setFolderReadOnly(blocker.path, false);
-		else await setFolderReadOnly(folder.path, true);
-	}
-	else if (action === "rename") {
-		const next = (await ask("Folder label in workspace", folder.name))?.trim();
-		if (next && next !== folder.name) await renameWorkspaceFolder(folder.path, next);
+		if (liveFolder.readOnly) await setFolderReadOnly(liveFolder.path, false);
+		else {
+			const liveBlocker = readOnlyFolderForPath(liveFolder.path, liveWs);
+			if (liveBlocker) await setFolderReadOnly(liveBlocker.path, false);
+			else await setFolderReadOnly(liveFolder.path, true);
+		}
+	} else if (action === "rename") {
+		const next = (await ask("Folder label in workspace", liveFolder.name))?.trim();
+		const afterAskWs = snapshot(state).workspace;
+		if (
+			workspaceResetEpoch() !== startEpoch ||
+			workspaceKey(afterAskWs) !== startKey ||
+			!workspaceFolders(afterAskWs).some((f) => canonical(f.path) === canonical(liveFolder.path))
+		) {
+			return;
+		}
+		if (next && next !== liveFolder.name) await renameWorkspaceFolder(liveFolder.path, next);
 	} else if (action === "up" || action === "down") {
-		const nextOrder = folders.map((f) => f.path);
-		const swap = action === "up" ? idx - 1 : idx + 1;
-		[nextOrder[idx], nextOrder[swap]] = [nextOrder[swap]!, nextOrder[idx]!];
+		const liveSig = liveFolders.map((f) => canonical(f.path)).join("\0");
+		if (liveSig !== actionFoldersSig) return;
+		const swap = action === "up" ? liveIdx - 1 : liveIdx + 1;
+		if (swap < 0 || swap >= liveFolders.length) return;
+		const nextOrder = liveFolders.map((f) => f.path);
+		[nextOrder[liveIdx], nextOrder[swap]] = [nextOrder[swap]!, nextOrder[liveIdx]!];
 		await reorderWorkspaceFolders(nextOrder);
 	} else if (action === "remove") {
-		await removeWorkspaceFolder(folder.path);
+		await removeWorkspaceFolder(liveFolder.path);
 	}
 }
 
-async function openRecentCommand() {
+export async function openRecentCommand(pick: typeof quickPick = quickPick) {
+	const startEpoch = workspaceResetEpoch();
 	const folders = await refreshRecentFolders();
+	if (workspaceResetEpoch() !== startEpoch) return;
 	const cur = snapshot(state);
 	const ws = cur.workspace;
 	const root = ws?.root ?? null;
@@ -1389,20 +1502,21 @@ async function openRecentCommand() {
 	for (const file of files) {
 		const fmt = formatRecentFileItem(file, root);
 		const relWs = ws ? relativeInWorkspace(file, ws) : file;
+		const wsHint = relWs && relWs.includes("/") ? relWs.slice(0, relWs.lastIndexOf("/")) : fmt.hint;
 		options.push({
 			label: fmt.label,
-			description: fmt.hint || undefined,
+			description: wsHint || undefined,
 			detail: relWs,
 			icon: "file",
 			value: { kind: "file", path: file },
 		});
 	}
-	const picked = await quickPick({
+	const picked = await pick({
 		title: "Open Recent",
 		placeholder: "Type to filter recent workspaces, folders, and files…",
 		items: options,
 	});
-	if (!picked) return;
+	if (!picked || workspaceResetEpoch() !== startEpoch) return;
 	if (picked.kind === "workspace") {
 		if (wsFileCanon && canonical(picked.path) === wsFileCanon) {
 			setState((s) => {
@@ -1427,7 +1541,9 @@ async function openRecentCommand() {
 }
 
 async function clearRecentCommand() {
+	const startEpoch = workspaceResetEpoch();
 	const folders = await refreshRecentFolders();
+	if (workspaceResetEpoch() !== startEpoch) return;
 	const files = recentFiles();
 	if (!folders.length && !files.length && !hasClosedTabs()) {
 		notify("No recently opened items to clear.");
@@ -1435,7 +1551,7 @@ async function clearRecentCommand() {
 	}
 	const CLEAR = "Clear Recently Opened";
 	const picked = await choose("Clear all recently opened folders and files?", [CLEAR], { danger: CLEAR });
-	if (picked !== CLEAR) return;
+	if (picked !== CLEAR || workspaceResetEpoch() !== startEpoch) return;
 	try {
 		await clearRecentHistory();
 		notify("Cleared recently opened history.");
@@ -1447,7 +1563,9 @@ async function clearRecentCommand() {
 async function generateErDiagramCommand() {
 	const wsRoot = state.workspace?.root;
 	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
 	if (!wsRoot) return notify("Open a folder first.");
+	const elsewhere = () => state.workspace?.root !== wsRoot || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch;
 	const active = activePath();
 	const activeIsSql = Boolean(active && /\.(sql|ddl)$/i.test(active));
 	const schemaSqlPaths = docs()
@@ -1456,7 +1574,7 @@ async function generateErDiagramCommand() {
 	const allWorkspaceSql = schemaSqlPaths.length
 		? schemaSqlPaths
 		: (await backend.files().catch(() => [])).filter((p) => /\.(sql|ddl)$/i.test(p));
-	if (state.workspace?.root !== wsRoot || workspaceKey() !== startWs) return;
+	if (elsewhere()) return;
 
 	let sourcePaths: string[] = [];
 	if (activeIsSql && active) {
@@ -1465,7 +1583,7 @@ async function generateErDiagramCommand() {
 			const ACTIVE_ONLY = `Active file only (${baseName(active)})`;
 			const ALL_SQL = `All workspace SQL files (${others.length + 1})`;
 			const scope = await choose("Generate Mermaid ER diagram from:", [ACTIVE_ONLY, ALL_SQL]);
-			if (!scope || state.workspace?.root !== wsRoot || workspaceKey() !== startWs) return;
+			if (!scope || elsewhere()) return;
 			sourcePaths = scope === ACTIVE_ONLY ? [active] : [active, ...others];
 		} else {
 			sourcePaths = [active];
@@ -1663,10 +1781,11 @@ async function generateErDiagramCommand() {
 async function renameTagCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
 	const startRoot = state.workspace.root;
+	const startEpoch = workspaceResetEpoch();
 	const buckets = workspaceTags(docs());
 	if (!buckets.length) {
 		const typed = (await ask("Tag to rename across workspace (without #)"))?.trim();
-		if (typed && state.workspace?.root === startRoot) await renameTagAcrossWorkspace(typed);
+		if (typed && state.workspace?.root === startRoot && workspaceResetEpoch() === startEpoch) await renameTagAcrossWorkspace(typed);
 		return;
 	}
 	const picked = await quickPick<string>({
@@ -1679,13 +1798,14 @@ async function renameTagCommand() {
 			icon: "tag",
 		})),
 	});
-	if (!picked || state.workspace?.root !== startRoot) return;
+	if (!picked || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
 	await renameTagAcrossWorkspace(picked);
 }
 
 async function promoteQuestionCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
 	const startRoot = state.workspace.root;
+	const startEpoch = workspaceResetEpoch();
 	const p = activePath();
 	const allDocs = docs();
 	const activeListed = p ? allDocs.find((d) => d.exists && canonical(d.path) === canonical(p)) : undefined;
@@ -1708,7 +1828,7 @@ async function promoteQuestionCommand() {
 			icon: "question",
 		})),
 	});
-	if (!chosen || state.workspace?.root !== startRoot) return;
+	if (!chosen || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
 	await promoteQuestionToDecision(chosen.path);
 }
 
@@ -1730,6 +1850,7 @@ async function linkDocToTicketCommand() {
 async function archiveActiveTicketCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
 	const startRoot = state.workspace.root;
+	const startEpoch = workspaceResetEpoch();
 	const allDocs = docs();
 	const p = activePath();
 	const openTicket = p
@@ -1760,13 +1881,14 @@ async function archiveActiveTicketCommand() {
 			icon: "checklist",
 		})),
 	});
-	if (!chosen || state.workspace?.root !== startRoot) return;
+	if (!chosen || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
 	await archiveTicket(chosen);
 }
 
 async function unarchiveTicketCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
 	const startRoot = state.workspace.root;
+	const startEpoch = workspaceResetEpoch();
 	const allDocs = docs();
 	const p = activePath();
 	const openArchived = p
@@ -1789,7 +1911,7 @@ async function unarchiveTicketCommand() {
 			icon: "checklist",
 		})),
 	});
-	if (!chosen || state.workspace?.root !== startRoot) return;
+	if (!chosen || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
 	await unarchiveTicket(chosen);
 }
 
@@ -1797,6 +1919,7 @@ async function setDocStatusCommand() {
 	const p = activePath();
 	if (!p || !isMarkdown(p)) return notify("Open a Markdown document first.");
 	const startRoot = state.workspace?.root;
+	const startEpoch = workspaceResetEpoch();
 	const listed = docs().find((d) => d.exists && canonical(d.path) === canonical(p));
 	const choices = statusChoices(listed);
 	const CUSTOM = "__custom__";
@@ -1813,15 +1936,16 @@ async function setDocStatusCommand() {
 			{ label: "Custom status…", value: CUSTOM, icon: "edit", divide: true },
 		],
 	});
-	if (!picked || state.workspace?.root !== startRoot) return;
+	if (!picked || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
 	const nextStatus = picked === CUSTOM ? (await ask("New status"))?.trim() : picked;
-	if (!nextStatus || state.workspace?.root !== startRoot) return;
+	if (!nextStatus || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
 	await setStatus(p, nextStatus);
 }
 
 async function createOrAddTicketFolderCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
 	const startRoot = state.workspace.root;
+	const startEpoch = workspaceResetEpoch();
 	const allDocs = docs();
 	const p = activePath();
 	let target = p
@@ -1849,16 +1973,16 @@ async function createOrAddTicketFolderCommand() {
 				})),
 			})) ?? undefined;
 	}
-	if (!target || state.workspace?.root !== startRoot) return;
+	if (!target || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
 	if (target.ticketFolder) {
 		await newTicketFile(target.ticketFolder, target.ticket || baseName(target.path));
 		return;
 	}
 	const made = await createTicketFolder(target.path);
-	if (made && state.workspace?.root === startRoot) {
+	if (made && state.workspace?.root === startRoot && workspaceResetEpoch() === startEpoch) {
 		const ADD_FILE = "Add companion file now…";
 		const answer = await choose(`Created ticket folder for ${target.ticket || baseName(target.path)}.`, [ADD_FILE]);
-		if (answer === ADD_FILE && state.workspace?.root === startRoot) await newTicketFile(made, target.ticket || baseName(target.path));
+		if (answer === ADD_FILE && state.workspace?.root === startRoot && workspaceResetEpoch() === startEpoch) await newTicketFile(made, target.ticket || baseName(target.path));
 	}
 }
 
@@ -1866,8 +1990,9 @@ async function openGoverningDocCommand() {
 	const p = activePath();
 	if (!p) return notify("Open a file first.");
 	const startRoot = state.workspace?.root;
+	const startEpoch = workspaceResetEpoch();
 	const incoming = await backend.linksTo(p).catch(() => []);
-	if (state.workspace?.root !== startRoot) return;
+	if (state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
 	const gov = docsGoverningFile(docs(), p, startRoot, incoming);
 	if (!gov.length) return notify("No governing documents are linked to this file yet.");
 	if (gov.length === 1) {
@@ -1896,7 +2021,7 @@ async function openGoverningDocCommand() {
 			};
 		}),
 	});
-	if (!chosen || state.workspace?.root !== startRoot) return;
+	if (!chosen || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
 	await openFile(chosen.file.path, chosen.line ? { reveal: { line: chosen.line } } : {});
 }
 
@@ -2032,12 +2157,13 @@ export async function importMermaidPlanCommand() {
 	const wsRoot = state.workspace?.root;
 	if (!wsRoot) return notify("Open a folder first.");
 	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
 	const initPlanDir = joinPath(wsRoot, ...folderParts(state.project?.plans ?? "design"));
 	if (isPrimaryReadOnly() || isPathReadOnly(initPlanDir)) {
 		const folder = readOnlyFolderForPath(initPlanDir) ?? readOnlyFolderForPath(wsRoot);
 		return notify(`“${folder?.name ?? "The plans folder"}” is marked read-only. Unlock it to import a plan.`, "error");
 	}
-	const elsewhere = () => state.workspace?.root !== wsRoot || workspaceKey() !== startWs;
+	const elsewhere = () => state.workspace?.root !== wsRoot || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch;
 	// Asked for before anything else, while the key or the click that ran the command still counts as the user's:
 	// a web view may refuse a read of the clipboard that comes later.
 	const clipboardRead = clipboardText();
@@ -2636,102 +2762,7 @@ async function gitStashCommand() {
 	await gitStashForRepo();
 }
 
-/**
- * Every default shortcut: the one place a command's keys are written down.
- * A command may have more than one (a key that differs between layouts).
- */
-const KEYS: Record<string, string> = {
-	"ctrl+o": "open-folder",
-	"ctrl+shift+n": "new-window",
-	"ctrl+p": "quick-open",
-	"ctrl+shift+o": "quick-outline",
-	"ctrl+t": "symbols",
-	// Sublime Text's keys for the same two (ADR 0034), beside VS Code's. Ctrl+T stays the workspace's symbols and
-	// is not "transpose": it is used from the editor far more often than two letters are swapped.
-	"ctrl+r": "quick-outline",
-	"ctrl+shift+r": "symbols",
-	"ctrl+shift+p": "command-palette",
-	"ctrl+n": "new-untitled",
-	"ctrl+s": "save",
-	"ctrl+alt+s": "save-all",
-	"ctrl+w": "close",
-	"ctrl+shift+t": "reopen-tab",
-	"ctrl+tab": "recent-tab",
-	"ctrl+shift+tab": "recent-tab-back",
-	"alt+arrowleft": "go-back",
-	"alt+arrowright": "go-forward",
-	// Sublime Text's "jump back" and "jump forward". With Shift the key is named by what it types on some layouts.
-	"alt+-": "go-back",
-	"alt+shift+-": "go-forward",
-	"alt+shift+_": "go-forward",
-	"alt+z": "word-wrap",
-	"alt+shift+c": "copy-path",
-	"ctrl+pagedown": "next-tab",
-	"ctrl+pageup": "previous-tab",
-	"ctrl+shift+pagedown": "move-tab-right",
-	"ctrl+shift+pageup": "move-tab-left",
-	"ctrl+\\": "split",
-	// Where the backslash needs AltGr, Ctrl with it arrives as Ctrl+Alt.
-	"ctrl+alt+\\": "split",
-	"ctrl+1": "focus-editor",
-	"ctrl+0": "focus-side-panel",
-	"ctrl+shift+f": "search",
-	"ctrl+shift+e": "explorer",
-	"ctrl+shift+d": "docs",
-	"ctrl+alt+g": "git",
-	"ctrl+alt+k": "switch-active-ticket",
-	"ctrl+alt+o": "open-active-ticket-side",
-	"alt+shift+d": "open-schema-at-cursor",
-	"ctrl+alt+enter": "open-link",
-	"ctrl+e": "toggle-markdown-mode",
-	"ctrl+alt+t": "md-insert-template",
-	"ctrl+alt+n": "md-new-from-template",
-	"ctrl+b": "toggle-sidebar",
-	"ctrl+alt+b": "toggle-right-panel",
-	"ctrl+j": "toggle-panel",
-	"ctrl+`": "terminal",
-	"ctrl+shift+`": "terminal-new",
-	"ctrl+shift+~": "terminal-new",
-	"ctrl+shift+m": "problems",
-	"ctrl+shift+f5": "debug-run",
-	"ctrl+f9": "debug-toggle-breakpoint",
-	"ctrl+,": "settings",
-	// Not Ctrl+Shift+A: that is the editor's block comment on Linux.
-	"ctrl+shift+h": "agent-ask",
-	"ctrl+shift+b": "blocks",
-	"ctrl+shift+g": "graph",
-	"ctrl+shift+c": "copy-designer",
-	"ctrl+shift+i": "format",
-	"ctrl+=": "zoom-in",
-	// The plus key itself, where it needs no Shift, US Shift+= (`+`), and the number pad's.
-	"ctrl++": "zoom-in",
-	"ctrl+shift++": "zoom-in",
-	"ctrl+-": "zoom-out",
-	"ctrl+shift+0": "zoom-reset",
-	f1: "command-palette",
-	f4: "search-next-match",
-	"shift+f4": "search-prev-match",
-	"ctrl+g": "go-to-line",
-	f10: "menu-bar",
-};
-
-/**
- * On a Mac, Alt with an arrow moves the cursor by a word, in the editor and in every box, and Alt with the hyphen
- * types a dash: those keys stay the text's.
- */
-const NOT_ON_A_MAC = new Set(["alt+arrowleft", "alt+arrowright", "alt+-", "alt+shift+-", "alt+shift+_"]);
-/** macOS VS Code defaults for Go Back / Go Forward while keeping Cmd+- reachable as Zoom Out (ADR 0032). */
-const MAC_DEFAULT_KEYS: Record<string, string> = {
-	"ctrl+-": "go-back",
-	"ctrl+shift+-": "go-forward",
-	"ctrl+shift+_": "go-forward",
-	"cmd+-": "zoom-out",
-};
-const isMacPlatform = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
-
-export function defaultKeysForPlatform(mac: boolean): Record<string, string> {
-	return mac ? { ...Object.fromEntries(Object.entries(KEYS).filter(([key]) => !NOT_ON_A_MAC.has(key))), ...MAC_DEFAULT_KEYS } : KEYS;
-}
+export { defaultKeysForPlatform };
 
 export const DEFAULT_KEYS: Record<string, string> = defaultKeysForPlatform(isMacPlatform());
 
@@ -2740,15 +2771,25 @@ export function keymap(): Record<string, string> {
 	return effectiveKeys(defaultKeysForPlatform(isMacPlatform()), state.settings.keys ?? {});
 }
 
-/** A command's shortcuts as they are shown: "Ctrl+Shift+P", several joined by ", ". */
-export const keysFor = (id: string) => keysOf(id, keymap()).map(displayKey).join(", ");
+/** A command's shortcuts as they are shown: "Ctrl+Shift+P" (or "Cmd+Shift+P" on macOS per C3-Q1 Option A), several joined by ", ". */
+export const keysFor = (id: string) => {
+	const mac = isMacPlatform();
+	return keysOf(id, keymap())
+		.map((k) => displayKeyForPlatform(k, mac))
+		.join(", ");
+};
 
 /**
  * The keys to show beside a command in a list of commands to run: its shortcuts, and for one of Markdown's
  * commands the keys it has while a document is edited (ADR 0041), which are the ones a writer presses.
  */
-export const keysShownFor = (id: string) =>
-	id.startsWith(EDITOR_PREFIX) ? editorKeysShown(id.slice(EDITOR_PREFIX.length)) : [...new Set([...keysOf(id, keymap()), ...keysOf(id, markdownKeysNow())])].map(displayKey).join(", ");
+export const keysShownFor = (id: string) => {
+	if (id.startsWith(EDITOR_PREFIX)) return editorKeysShown(id.slice(EDITOR_PREFIX.length));
+	const mac = isMacPlatform();
+	return [...new Set([...keysOf(id, keymap()), ...keysOf(id, markdownKeysNow())])]
+		.map((k) => displayKeyForPlatform(k, mac))
+		.join(", ");
+};
 
 /** Resolves a keydown press against `map`, preserving macOS Cmd+- as Zoom Out independently of Go Back overrides. */
 export function resolveCommandKey(
@@ -2789,10 +2830,11 @@ export function installKeys() {
 	window.addEventListener(
 		"keydown",
 		(e) => {
-			// A modal has the keyboard: only its own keys work, and a shortcut
-			// being recorded in Settings runs nothing.
+			// A modal or floating menu has the keyboard: only its own keys work, and a shortcut
+			// being recorded in Settings runs nothing (C3-9).
 			// Never intercept IME composition or AltGr character typing.
-			if (e.isComposing || e.keyCode === 229 || modalOpen() || isModifierKey(e.key) || e.getModifierState?.("AltGraph")) return;
+			const menuOpenNow = anyMenuOpen() || (typeof document !== "undefined" && Boolean(document.querySelector(".menu-pop, .row-menu")));
+			if (e.isComposing || e.keyCode === 229 || modalOpen() || menuOpenNow || isModifierKey(e.key) || e.getModifierState?.("AltGraph")) return;
 			const onMac = isMacPlatform();
 			const pressed = keyNamesForPlatform(e, onMac);
 			const targetEl = e.target instanceof Element ? e.target : document.activeElement;
@@ -2897,8 +2939,9 @@ export function installKeys() {
 			if (shouldLetLocalTextareaHandleSave(id, targetEl)) return;
 			// Ctrl+Alt+Enter inside Search triggers Replace All rather than Follow Link.
 			if (id === "open-link" && targetEl?.closest('[data-panel="search"]')) return;
-			// Alt+C/W/R/P inside Search toggle match switches (preventing Alt+R from opening the Run menu).
-			if (!id && shouldLetSearchHandleAltKey(e, Boolean(targetEl?.closest('[data-panel="search"]')))) return;
+			// Alt+C/W/R/P inside Search, Monaco's find widget, or Terminal's find bar toggle match switches
+			// without letting MenuBar's Alt+R open the Run menu (ADR 0034, C3-8).
+			if (!id && shouldLetSearchHandleAltKey(e, Boolean(targetEl?.closest('[data-panel="search"], .monaco-editor .find-widget, .term-find-bar')))) return;
 			// Alt and a menu's first letter opens that menu, where no shortcut has the key. Not with Ctrl or Shift, and not
 			// where Alt and a letter types a character: the key is then that character, not the letter.
 			const menu = !id && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.length === 1 ? menuForLetter(e.key) : -1;

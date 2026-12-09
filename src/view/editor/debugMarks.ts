@@ -6,6 +6,7 @@ import {
 	activeExecutionFrame,
 	breakpointsForPath,
 	debug,
+	debugWorkspaceEpoch,
 	editBreakpointDetails,
 	registerDebugMarksFlusher,
 	removeBreakpoint,
@@ -14,7 +15,7 @@ import {
 	toggleBreakpoint,
 } from "../debug/store";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
-import { canonical, documents, isUntitled } from "../state";
+import { canonical, documents, isInsideWorkspace, isUntitled, state, workspaceResetEpoch } from "../state";
 import { monaco } from "./monaco";
 
 const activeFlushers = new Set<() => boolean>();
@@ -37,6 +38,53 @@ function isDebuggablePath(path: string | null): boolean {
 	if (!doc || doc.binary) return false;
 	const lang = doc.model.getLanguageId();
 	return lang === "ssl" || isSqlLanguage(lang);
+}
+
+/** Applies a chosen gutter breakpoint menu action only if the workspace & debug epochs still match and the target remains in-workspace (C3-D2). */
+export function applyGutterBreakpointChoice(opts: {
+	choice: string | null;
+	path: string;
+	line: number;
+	existingId?: string;
+	startWsKey: string;
+	startWsEpoch: number;
+	startDbgEpoch: number;
+}): boolean {
+	const { choice, path, line, existingId, startWsKey, startWsEpoch, startDbgEpoch } = opts;
+	if (!choice) return false;
+	const curWs = snapshot(state).workspace;
+	const curWsKey = curWs ? (curWs.id ?? curWs.root) : "";
+	if (
+		!curWs ||
+		curWsKey !== startWsKey ||
+		workspaceResetEpoch() !== startWsEpoch ||
+		debugWorkspaceEpoch() !== startDbgEpoch ||
+		!isInsideWorkspace(path, curWs)
+	) {
+		return false;
+	}
+	const liveExisting = existingId ? snapshot(debug).breakpoints.find((b) => b.id === existingId) : undefined;
+	if (choice === "add") {
+		void toggleBreakpoint(path, line);
+		return true;
+	}
+	if (choice === "toggle-enable" && liveExisting) {
+		void setBreakpointEnabled(liveExisting, !liveExisting.enabled);
+		return true;
+	}
+	if (choice === "condition") {
+		void editBreakpointDetails(path, line, "condition");
+		return true;
+	}
+	if (choice === "logMessage") {
+		void editBreakpointDetails(path, line, "logMessage");
+		return true;
+	}
+	if (choice === "remove" && liveExisting) {
+		void removeBreakpoint(liveExisting);
+		return true;
+	}
+	return false;
 }
 
 /** Draws breakpoint glyphs and active paused/replay execution line marks on one Monaco editor. */
@@ -361,13 +409,20 @@ export function useDebugMarks(editor: monaco.editor.IStandaloneCodeEditor, activ
 					{ label: "Add Conditional Breakpoint…", value: "condition" },
 					{ label: "Add Logpoint…", value: "logMessage" },
 				];
+		const startWs = snapshot(state).workspace;
+		const startWsKey = startWs ? (startWs.id ?? startWs.root) : "";
+		const startWsEpoch = workspaceResetEpoch();
+		const startDbgEpoch = debugWorkspaceEpoch();
 		void chooseFromMenu(`Breakpoint options for line ${line}`, entries, { x: e.event.posx, y: e.event.posy }).then((choice) => {
-			if (!choice) return;
-			if (choice === "add") void toggleBreakpoint(path, line);
-			else if (choice === "toggle-enable" && existing) void setBreakpointEnabled(existing, !existing.enabled);
-			else if (choice === "condition") void editBreakpointDetails(path, line, "condition");
-			else if (choice === "logMessage") void editBreakpointDetails(path, line, "logMessage");
-			else if (choice === "remove" && existing) void removeBreakpoint(existing);
+			applyGutterBreakpointChoice({
+				choice,
+				path,
+				line,
+				existingId: existing?.id,
+				startWsKey,
+				startWsEpoch,
+				startDbgEpoch,
+			});
 		});
 	});
 

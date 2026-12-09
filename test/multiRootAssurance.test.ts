@@ -6,10 +6,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { BackendEvents } from "../src/shared/protocol";
+import { resolvePath } from "../src/shared/paths";
 import {
 	folderForPath,
+	isAbsolutePath,
 	isPathInReadOnlyFolder,
 	parseWorkspaceFile,
+	readOnlyFolderForPath,
+	resolveWorkspaceFolderPath,
 	sameWorkspaceId,
 	serializeWorkspaceFile,
 } from "../src/shared/workspaceFile";
@@ -67,6 +71,7 @@ function makeTestHost(opts: {
 	kind?: "app" | "browser";
 	onEvent?: <K extends keyof BackendEvents>(event: K, payload: BackendEvents[K]) => void;
 	onNewWindow?: (target?: string) => boolean;
+	pick?: Host["pick"];
 } = {}): { host: Host; events: { event: keyof BackendEvents; payload: unknown }[]; trashed: string[] } {
 	const events: { event: keyof BackendEvents; payload: unknown }[] = [];
 	const trashed: string[] = [];
@@ -78,7 +83,7 @@ function makeTestHost(opts: {
 			events.push({ event, payload });
 			opts.onEvent?.(event, payload);
 		},
-		pick: async () => null,
+		pick: opts.pick ?? (async () => null),
 		trash: async (path) => {
 			trashed.push(path);
 			rmSync(path, { recursive: true, force: true });
@@ -1494,6 +1499,329 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — Backend (D1, D3, D4, D8, D10)"
 			} finally {
 				ws.close();
 				webHost.stop();
+			}
+		});
+	});
+});
+
+describe("Cycle 3 Adversarial QA Ratchets (C3-3, C3-4, C3-5, C3-10)", () => {
+	test("[REQ-03][REQ-18][STATE-03][STATE-06][STATE-09][ERR-09] C3-3: concurrent backend live mutations serialize syncLiveMutation in order and saveWorkspaceAs aborts if workspace closes mid-picker", async () => {
+		await withTempDirs(async ({ root }) => {
+			const dirA = join(root, "alpha");
+			const dirB = join(root, "beta");
+			const pickDir = join(root, "picked-dest");
+			mkdirSync(dirA, { recursive: true });
+			mkdirSync(dirB, { recursive: true });
+			mkdirSync(pickDir, { recursive: true });
+			writeFileSync(join(dirA, "a.ssl"), ":DECLARE x;\n");
+			writeFileSync(join(dirB, "b.ssl"), ":DECLARE y;\n");
+
+			let resolvePick: ((p: string | null) => void) | null = null;
+			const { host, events } = makeTestHost({
+				pick: () =>
+					new Promise<string | null>((res) => {
+						resolvePick = res;
+					}),
+			});
+			const backend = createBackend(host);
+			try {
+				await backend.api.openFolder(dirA);
+				await backend.api.addWorkspaceFolder(dirB);
+				events.length = 0;
+
+				// (a) Fire concurrent Primary promotion + folder rename against the same workspace:
+				// final workspaceChanged emission MUST include BOTH mutations (never overwritten by an out-of-order snapshot).
+				const [resPrimary, resRename] = await Promise.all([
+					backend.api.setWorkspaceFolderOptions(dirB, { primary: true }),
+					backend.api.setWorkspaceFolderOptions(dirB, { name: "Beta-Renamed" }),
+				]);
+				expect(resPrimary.root).toBe(dirB);
+				expect(resRename.root).toBe(dirB);
+				expect(resRename.folders?.find((f) => f.path === dirB)?.name).toBe("Beta-Renamed");
+
+				const wsMutations = events
+					.filter((e) => e.event === "workspaceChanged")
+					.map((e) => e.payload as BackendEvents["workspaceChanged"]);
+				expect(wsMutations.length).toBe(2);
+				const lastEmit = wsMutations.at(-1)!;
+				expect(lastEmit.reason).toBe("mutation");
+				expect(lastEmit.workspace?.root).toBe(dirB);
+				expect(lastEmit.workspace?.folders?.find((f) => f.path === dirB)?.primary).toBe(true);
+				expect(lastEmit.workspace?.folders?.find((f) => f.path === dirB)?.name).toBe("Beta-Renamed");
+
+				// (b) Start saveWorkspaceAs() with native folder picker, close workspace while picker is pending,
+				// then resolve picker -> MUST return null, write ZERO file, and NOT add to recent list!
+				const savePromise = backend.api.saveWorkspaceAs(undefined, "aborted.ssl-workspace");
+				await Bun.sleep(10);
+				expect(resolvePick).not.toBeNull();
+				await backend.api.closeWorkspace();
+				resolvePick!(pickDir);
+				const savedAfterClose = await savePromise;
+				expect(savedAfterClose).toBeNull();
+				expect(existsSync(join(pickDir, "aborted.ssl-workspace"))).toBe(false);
+				const recents = await backend.api.recent();
+				expect(recents.some((r) => r.includes("aborted.ssl-workspace"))).toBe(false);
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
+
+	test("[REQ-06][REQ-12][REQ-15][STATE-05][STATE-06][CTR-05][CTR-06] C3-4: gitRepos exits cleanly under concurrent close/dispose and in-flight unsavedKeep survives removed/switched secondary roots", async () => {
+		await withTempDirs(async ({ root }) => {
+			const dirA = join(root, "alpha");
+			const dirB = join(root, "beta");
+			const dirC = join(root, "gamma");
+			mkdirSync(dirA, { recursive: true });
+			mkdirSync(dirB, { recursive: true });
+			mkdirSync(dirC, { recursive: true });
+			const fileB = join(dirB, "late-edit.ssl");
+			writeFileSync(join(dirA, "a.ssl"), ":DECLARE a;\n");
+			writeFileSync(fileB, ":DECLARE b;\n");
+			writeFileSync(join(dirC, "c.ssl"), ":DECLARE c;\n");
+
+			// Initialize git repos in A & B so gitRepos actually spawns git processes across folders.
+			for (const d of [dirA, dirB]) {
+				execFileSync("git", ["init"], { cwd: d, stdio: "ignore" });
+			}
+
+			const { host } = makeTestHost();
+			const backend = createBackend(host);
+			try {
+				await backend.api.openFolder(dirA);
+				await backend.api.addWorkspaceFolder(dirB);
+
+				// (a) Remove B (or switch untitled [A, B] -> [A, C] sharing workspace.id === dirA),
+				// then flush an in-flight unsavedKeep(dirA, [fileB]) -> MUST route to B's bucket cleanly without UnsavedPathError!
+				await backend.api.removeWorkspaceFolder(dirB);
+				await backend.api.addWorkspaceFolder(dirC);
+				await backend.api.unsavedKeep(
+					dirA,
+					[{ path: fileB, text: ":DECLARE b;\n// kept late\n", saved: { text: ":DECLARE b;\n", mtime: 100 } }],
+					[],
+				);
+				// Confirm fileB's kept draft landed in B's unsaved bucket by reopening B.
+				await backend.api.openFolder(dirB);
+				const keptInB = await backend.api.unsavedKept();
+				expect(keptInB.some((k) => k.path === fileB && k.text.includes("kept late"))).toBe(true);
+
+				// (b) Concurrent gitRepos() + closeWorkspace() MUST settle cleanly to [] without throwing or leaking.
+				await backend.api.openFolder(dirA);
+				await backend.api.addWorkspaceFolder(dirB);
+				const [reposRes] = await Promise.all([backend.api.gitRepos(), backend.api.closeWorkspace()]);
+				expect(Array.isArray(reposRes)).toBe(true);
+				expect(reposRes).toEqual([]);
+			} finally {
+				backend.dispose();
+			}
+
+			// (c) Concurrent gitRepos() + dispose() MUST also resolve cleanly with zero post-dispose errors.
+			const { host: host2 } = makeTestHost();
+			const backend2 = createBackend(host2);
+			await backend2.api.openFolder(dirA);
+			await backend2.api.addWorkspaceFolder(dirB);
+			const reposPromise = backend2.api.gitRepos();
+			backend2.dispose();
+			const afterDispose = await reposPromise;
+			expect(afterDispose).toEqual([]);
+		});
+	});
+
+	test("[CTR-01][CTR-02][CTR-06][ERR-03] C3-5: cross-OS UNC normalization/dedup, uncollapsed dot-segment prefix routing, rooted backslash paths, and UNC resolvePath pinning", () => {
+		// (a) Forward-slash vs backslash UNC identity & parseWorkspaceFile deduplication.
+		expect(sameWorkspaceId("//Server/Share/App", "\\\\server\\share\\app")).toBe(true);
+		expect(sameWorkspaceId("//Server/Share/App/", "\\\\SERVER\\SHARE\\sub\\..\\App")).toBe(true);
+		const uncWs = parseWorkspaceFile(
+			JSON.stringify({
+				folders: [
+					{ path: "//Server/Share/App", name: "UNC Forward", primary: true },
+					{ path: "\\\\server\\share\\app", name: "UNC Backslash Dup" },
+				],
+			}),
+			"//Server/Share/team.ssl-workspace",
+		);
+		expect(uncWs.folders.length).toBe(1);
+		expect(uncWs.folders[0]!.name).toBe("UNC Forward");
+
+		// (b) Uncollapsed '.' and '..' segments do not inflate normKey length or break longest/shortest prefix matching.
+		expect(sameWorkspaceId("/ws/a/sub/..", "/ws/a")).toBe(true);
+		const folders = [
+			{ path: "/ws/a/sub/..", name: "Root A Uncollapsed", primary: true, readOnly: true },
+			{ path: "/ws/a/child", name: "Child", primary: false, readOnly: false },
+		];
+		expect(folderForPath(folders, "/ws/a/child/file.ssl")?.name).toBe("Child");
+		expect(readOnlyFolderForPath(folders, "/ws/a/child/file.ssl")?.name).toBe("Root A Uncollapsed");
+
+		// (c) Single leading-backslash Windows rooted path is recognized as absolute and resolves against drive root.
+		expect(isAbsolutePath("\\ws\\a")).toBe(true);
+		expect(resolveWorkspaceFolderPath("C:\\work\\sub", "\\ws\\a")).toBe("C:\\ws\\a");
+		expect(resolveWorkspaceFolderPath("/home/user", "\\ws\\a")).toBe("\\ws\\a");
+
+		// (d) resolvePath pins UNC \\server\share (both backslash and forward-slash) so '..' never escapes share root.
+		expect(resolvePath("\\\\server\\share\\proj", "../../../other")).toBe("\\\\server\\share\\other");
+		expect(resolvePath("\\\\server\\share\\proj", "../../..")).toBe("\\\\server\\share");
+		expect(resolvePath("//server/share/proj", "../../../other")).toBe("//server/share/other");
+		expect(resolvePath("//server/share/proj", "../../..")).toBe("//server/share");
+	});
+
+	test("[ERR-07][CTR-01][REQ-17] C3-10: WorkspaceCollection.saveWorkspaceAs refuses to overwrite a corrupt .ssl-workspace file while allowing recovery to a new path", async () => {
+		await withTempDirs(async ({ root }) => {
+			const dirA = join(root, "alpha");
+			const dirB = join(root, "beta");
+			mkdirSync(dirA, { recursive: true });
+			mkdirSync(dirB, { recursive: true });
+
+			const wsFile = join(root, "team.ssl-workspace");
+			writeFileSync(
+				wsFile,
+				serializeWorkspaceFile(
+					wsFile,
+					[
+						{ path: dirA, name: "Alpha", primary: true },
+						{ path: dirB, name: "Beta" },
+					],
+					{ fontSize: 16 },
+				),
+			);
+			const { collection } = await WorkspaceCollection.fromWorkspaceFile(wsFile);
+			try {
+				const brokenText = "{ \"folders\": [ broken-jsonc\n";
+				writeFileSync(wsFile, brokenText);
+
+				// Saving back over the same corrupt file MUST throw and preserve exact corrupt bytes on disk (ERR-07).
+				let sameErr = "";
+				try {
+					await collection.saveWorkspaceAs(wsFile);
+				} catch (e: any) {
+					sameErr = String(e?.message ?? e);
+				}
+				expect(sameErr).toMatch(/could not be read/i);
+				expect(sameErr).not.toMatch(/could not be read.*could not be read/i);
+				expect(readFileSync(wsFile, "utf8")).toBe(brokenText);
+
+				// Saving over another corrupt file on disk MUST also refuse and preserve its bytes.
+				const otherCorrupt = join(root, "other-broken.ssl-workspace");
+				writeFileSync(otherCorrupt, "{ not valid json");
+				await expect(collection.saveWorkspaceAs(otherCorrupt)).rejects.toThrow(/could not be read/i);
+				expect(readFileSync(otherCorrupt, "utf8")).toBe("{ not valid json");
+
+				// Recovery via Save Workspace As to a fresh filename MUST succeed cleanly.
+				const recovered = join(root, "recovered.ssl-workspace");
+				const savedPath = await collection.saveWorkspaceAs(recovered);
+				expect(savedPath).toBe(recovered);
+				expect(parseWorkspaceFile(readFileSync(recovered, "utf8"), recovered).folders.length).toBe(2);
+			} finally {
+				collection.close();
+			}
+		});
+	});
+
+	test("[REQ-03][REQ-18][STATE-06][STATE-09][ERR-09] C3-P2-1: backend addWorkspaceFolder aborts cleanly if workspace closes or switches while native folder picker is open", async () => {
+		await withTempDirs(async ({ root }) => {
+			const dirA = join(root, "alpha");
+			const dirB = join(root, "beta");
+			const dirC = join(root, "gamma");
+			mkdirSync(dirA, { recursive: true });
+			mkdirSync(dirB, { recursive: true });
+			mkdirSync(dirC, { recursive: true });
+
+			let resolvePick: ((p: string | null) => void) | null = null;
+			const { host } = makeTestHost({
+				pick: () =>
+					new Promise<string | null>((res) => {
+						resolvePick = res;
+					}),
+			});
+			const backend = createBackend(host);
+			try {
+				// (a) Open dirA, start addWorkspaceFolder() with native picker, closeWorkspace() mid-picker -> MUST return null and stay closed!
+				await backend.api.openFolder(dirA);
+				const addAfterClose = backend.api.addWorkspaceFolder();
+				await Bun.sleep(10);
+				expect(resolvePick).not.toBeNull();
+				await backend.api.closeWorkspace();
+				resolvePick!(dirB);
+				expect(await addAfterClose).toBeNull();
+				await expect(backend.api.files()).rejects.toThrow();
+
+				// (b) Open dirA, start addWorkspaceFolder() with native picker, switch to dirC mid-picker -> MUST return null and leave dirC untouched!
+				resolvePick = null;
+				await backend.api.openFolder(dirA);
+				const addAfterSwitch = backend.api.addWorkspaceFolder();
+				await Bun.sleep(10);
+				await backend.api.openFolder(dirC);
+				resolvePick!(dirB);
+				expect(await addAfterSwitch).toBeNull();
+				expect((await backend.api.gitRepos()).map((r) => r.root)).toEqual([dirC]);
+
+				// (c) Welcome (no workspace open), start addWorkspaceFolder() with picker, open dirC mid-picker -> MUST return null without attaching dirB!
+				resolvePick = null;
+				await backend.api.closeWorkspace();
+				const addFromWelcome = backend.api.addWorkspaceFolder();
+				await Bun.sleep(10);
+				await backend.api.openFolder(dirC);
+				resolvePick!(dirB);
+				expect(await addFromWelcome).toBeNull();
+				expect((await backend.api.gitRepos()).map((r) => r.root)).toEqual([dirC]);
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
+
+	test("[REQ-03][STATE-09][CTR-05] C3-P3-2: concurrent live mutations racing openFolder/closeWorkspace abort cleanly without throwing or emitting stale mutation events", async () => {
+		await withTempDirs(async ({ root }) => {
+			const dirA = join(root, "alpha");
+			const dirB = join(root, "beta");
+			const dirC = join(root, "gamma");
+			mkdirSync(dirA, { recursive: true });
+			mkdirSync(dirB, { recursive: true });
+			mkdirSync(dirC, { recursive: true });
+
+			const { host, events } = makeTestHost();
+			const backend = createBackend(host);
+			try {
+				// (a) removeWorkspaceFolder racing openFolder(dirC): MUST settle without throwing,
+				// leave active workspace as [dirC], and emit ZERO stale "mutation" events after "reset".
+				await backend.api.openFolder(dirA);
+				await backend.api.addWorkspaceFolder(dirB);
+				events.length = 0;
+				const [removedRes, openedC] = await Promise.all([
+					backend.api.removeWorkspaceFolder(dirA),
+					backend.api.openFolder(dirC),
+				]);
+				expect(removedRes).toBeDefined();
+				expect(openedC?.root).toBe(dirC);
+				expect((await backend.api.gitRepos()).map((r) => r.root)).toEqual([dirC]);
+				const afterOpenEvents = events
+					.filter((e) => e.event === "workspaceChanged")
+					.map((e) => e.payload as BackendEvents["workspaceChanged"]);
+				expect(afterOpenEvents.some((e) => e.reason === "mutation")).toBe(false);
+				expect(afterOpenEvents.at(-1)?.reason).toBe("reset");
+				expect(afterOpenEvents.at(-1)?.workspace?.root).toBe(dirC);
+
+				// (b) addWorkspaceFolder, setWorkspaceFolderOptions, and reorderWorkspaceFolders racing closeWorkspace():
+				// MUST all settle cleanly (add -> null, others -> snapshot) without throwing or leaving a workspace open.
+				await backend.api.openFolder(dirA);
+				await backend.api.addWorkspaceFolder(dirB);
+				events.length = 0;
+				const [addRes, optRes, reorderRes] = await Promise.all([
+					backend.api.addWorkspaceFolder(dirC),
+					backend.api.setWorkspaceFolderOptions(dirB, { name: "StaleBeta" }),
+					backend.api.reorderWorkspaceFolders([dirB, dirA]),
+					backend.api.closeWorkspace(),
+				]);
+				expect(addRes).toBeNull();
+				expect(optRes).toBeDefined();
+				expect(reorderRes).toBeDefined();
+				await expect(backend.api.files()).rejects.toThrow();
+				const afterCloseEvents = events
+					.filter((e) => e.event === "workspaceChanged")
+					.map((e) => e.payload as BackendEvents["workspaceChanged"]);
+				expect(afterCloseEvents.some((e) => e.reason === "mutation")).toBe(false);
+				expect(afterCloseEvents.at(-1)).toEqual({ workspace: null, reason: "reset" });
+			} finally {
+				backend.dispose();
 			}
 		});
 	});

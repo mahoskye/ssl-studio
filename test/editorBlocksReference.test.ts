@@ -159,7 +159,7 @@ describe("MENU_BAR command coverage and view architecture guards", () => {
 		]) {
 			expect(registeredIds.has(required)).toBe(true);
 		}
-		expect(cmdSource).toContain('"ctrl+shift+o": "quick-outline"');
+		expect(readFileSync(join(import.meta.dir, "../src/view/keys.ts"), "utf8")).toContain('"ctrl+shift+o": "quick-outline"');
 	});
 
 	test("editor/, blocks/, and panels/ never statically import ../commands", () => {

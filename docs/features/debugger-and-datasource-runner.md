@@ -2,7 +2,7 @@
 
 - **Status:** `Active`
 - **Area:** `src/bun/debug.ts`, `src/bun/debugStore.ts`, `src/bun/localSqlRunner.ts`, `src/bun/localSqlWorker.ts`, `src/shared/debugProtocol.ts`, `src/shared/sqlDataSource.ts`, `src/view/debug/store.ts`, `src/view/panels/Debug.tsx`, `src/view/panels/DebugConsole.tsx`, `src/view/editor/debugMarks.ts`, `src/view/settings/DebugSettingsSection.tsx`
-- **Last Verified:** `2026-12-05`
+- **Last Verified:** `2026-12-08`
 - **Related Docs:** [ADR 0055](../adr/0055-pluggable-debugger-and-data-source-runner.md), [ADR 0038](../adr/0038-an-sql-data-source-is-shown-and-formatted-as-sql.md), [DEBUGGER-PROTOCOL.md](../DEBUGGER-PROTOCOL.md), [STARLIMS-DEBUG-BRIDGE.md](../STARLIMS-DEBUG-BRIDGE.md), [Multi-Root Workspaces](multi-root-workspaces.md), [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0003](../adr/0003-the-language-server-owns-ssl.md), [ADR 0015](../adr/0015-what-is-not-ssl-is-read-here.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0053](../adr/0053-settings-editor-and-agent-customizations.md)
 
 ---
@@ -154,6 +154,7 @@ Append-only log of changes from the initial design.
 | `2026-12-02` | Pass 2 QA ratchets | Pass 2 findings | Ratcheted P2-D1..D4: hydrate key migrate, `bpPendingCount`, DB root prune, `.ds` cache hooks. |
 | `2026-12-02` | Pass 3 QA ratchet | `P3-D1` race | Guarded `syncLiveMutation` & folder removal against concurrent switch/close/dispose. |
 | `2026-12-05` | Cycle 2 QA ratchets | `C2-D1..12, P2-D1..3` | All-root Primary, .ds SSL/NULLASBLANK, EPIPE, store/rename/params, F-keys, gutter & flex CSS. |
+| `2026-12-08` | Cycle 3 QA ratchets | `C3-D1..8, P2-D1..2` | Cross-URL/token auth, reset modals/params, redaction, Win/UNC paths, rename/tab sync & real tests. |
 
 ---
 

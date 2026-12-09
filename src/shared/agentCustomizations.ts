@@ -248,11 +248,20 @@ export function isValidMcpServerId(raw: string): boolean {
 	return Boolean(id) && !FORBIDDEN_IDS.has(id) && MCP_SERVER_ID_RE.test(id);
 }
 
-/** Validates that a remote MCP server URL uses http: or https:. */
+/** True when `raw` embeds userinfo (`user:pass@`, `user@`, `:@`, or `@`) in the URL authority (before `/`, `?`, `#`, or `\`). */
+export function hasEmbeddedUrlCredentials(raw: string): boolean {
+	return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#\\]*@/.test(raw.trim());
+}
+
+/** Validates that a remote MCP server URL uses http: or https: and contains no embedded credentials (`user:pass@`). */
 export function isValidMcpHttpUrl(raw: string): boolean {
+	const trimmed = raw.trim();
+	if (!trimmed || hasEmbeddedUrlCredentials(trimmed)) return false;
 	try {
-		const parsed = new URL(raw.trim());
-		return parsed.protocol === "http:" || parsed.protocol === "https:";
+		const parsed = new URL(trimmed);
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+		if (parsed.username || parsed.password) return false;
+		return true;
 	} catch {
 		return false;
 	}

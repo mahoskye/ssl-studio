@@ -10,7 +10,7 @@ import { choose } from "./dialogs";
 import { diagnostics, session } from "./lsp/session";
 import { monaco } from "./editor/monaco";
 import { Modal } from "./modal";
-import { canonical, isFolderSettingsReadOnly, isMultiRootWorkspace, isWorkspaceSettingsReadOnly, liveSettingsForPath, loadSettings, notify, state, workspaceFolders, workspaceKey } from "./state";
+import { canonical, folderSettingsNonce, isFolderSettingsReadOnly, isMultiRootWorkspace, isWorkspaceSettingsReadOnly, liveSettingsForPath, loadSettings, notify, onWorkspaceFullReset, setHouseIndentEverywhere, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 
 /**
  * A few untidy lines, written for this dialog, that touch what the profile
@@ -87,28 +87,41 @@ export function higherLayerStyleOverride(
 	return null;
 }
 
+const EMPTY_LAYERS: LayersState = {
+	user: {},
+	workspace: {},
+	folder: {},
+	userPreset: undefined,
+	workspacePreset: undefined,
+	folderPreset: undefined,
+};
+
 const [open, setOpen] = createSignal(false);
 export const openStyleProfile = () => setOpen(true);
 
-export function StyleProfile() {
+/** Reactive state and guarded save/clear/reload controller for `StyleProfile` (extracted for direct behavioral testing; `C3-1`). */
+export function useStyleProfileState(isOpen: () => boolean = open) {
 	const [scope, setScope] = createSignal<SettingsScope>("user");
 	const [selectedFolderRoot, setSelectedFolderRoot] = createSignal("");
-	const [layers, setLayers] = createSignal<LayersState>({
-		user: {},
-		workspace: {},
-		folder: {},
-		userPreset: undefined,
-		workspacePreset: undefined,
-		folderPreset: undefined,
-	});
+	const [layers, setLayers] = createSignal<LayersState>({ ...EMPTY_LAYERS });
 	/** Why the settings could not be read: said in the dialog, not swallowed. */
 	const [loadError, setLoadError] = createSignal("");
-	const titleId = createUniqueId();
-	const presetId = createUniqueId();
+	const [wsResetNonce, setWsResetNonce] = createSignal(0);
 	let writeChain: Promise<void> = Promise.resolve();
 	let pendingWrites = 0;
+	let pendingFolderSave = false;
 	let reloadSeq = 0;
 	let disposed = false;
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			reloadSeq++;
+			pendingFolderSave = false;
+			setSelectedFolderRoot("");
+			setLayers({ ...EMPTY_LAYERS });
+			setLoadError("");
+			setWsResetNonce((n) => n + 1);
+		}),
+	);
 	onCleanup(() => {
 		disposed = true;
 	});
@@ -129,11 +142,20 @@ export function StyleProfile() {
 
 	const reload = async (folderRoot?: string, multi = untrack(isMultiRootWorkspace)) => {
 		const seq = ++reloadSeq;
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = workspaceKey(snapshot(state).workspace);
 		const targetFolder = folderRoot ?? (multi ? untrack(effectiveFolderRoot) : undefined);
 		try {
 			const s = targetFolder ? await backend.settings(targetFolder) : await backend.settings();
-			if (disposed || seq !== reloadSeq || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (
+				disposed ||
+				seq !== reloadSeq ||
+				pendingWrites > 0 ||
+				workspaceResetEpoch() !== startEpoch ||
+				workspaceKey(snapshot(state).workspace) !== startWsKey
+			) {
+				return;
+			}
 			setLayers({
 				user: s.user.ssl ?? {},
 				workspace: s.workspace.ssl ?? {},
@@ -144,14 +166,22 @@ export function StyleProfile() {
 			});
 			setLoadError("");
 		} catch (e: any) {
-			if (disposed || seq !== reloadSeq || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (
+				disposed ||
+				seq !== reloadSeq ||
+				pendingWrites > 0 ||
+				workspaceResetEpoch() !== startEpoch ||
+				workspaceKey(snapshot(state).workspace) !== startWsKey
+			) {
+				return;
+			}
 			setLoadError(String(e?.message ?? e));
 		}
 	};
 	createEffect(
-		() => [open(), state.workspace?.root ?? "", state.workspace?.workspaceFile ?? "", isMultiRootWorkspace(), effectiveFolderRoot() ?? ""] as const,
-		([isOpen, , , multi, folderRoot]) => {
-			if (isOpen) void reload(folderRoot || undefined, multi);
+		() => [isOpen(), state.workspace?.root ?? "", state.workspace?.workspaceFile ?? "", wsResetNonce(), folderSettingsNonce(), isMultiRootWorkspace(), effectiveFolderRoot() ?? ""] as const,
+		([showing, , , , , multi, folderRoot]) => {
+			if (showing && pendingWrites === 0) void reload(folderRoot || undefined, multi);
 		},
 	);
 	createEffect(
@@ -171,7 +201,9 @@ export function StyleProfile() {
 	const previewFolderRoot = () => (scope() === "folder" ? effectiveFolderRoot() : undefined);
 	const previewSsl = () => {
 		const f = previewFolderRoot();
-		return f ? liveSettingsForPath(f, state.workspace).ssl : state.settings.ssl;
+		const ws = state.workspace;
+		if (f) return liveSettingsForPath(f, ws).ssl;
+		return ws ? liveSettingsForPath(ws.root, ws).ssl : state.settings.ssl;
 	};
 	const previewTabSize = () => {
 		const raw = Number(getPath(previewSsl(), "format.indentSize") ?? SERVER_DEFAULTS.format.indentSize);
@@ -179,48 +211,39 @@ export function StyleProfile() {
 	};
 	const previewInsertSpaces = () => (getPath(previewSsl(), "format.indentStyle") ?? SERVER_DEFAULTS.format.indentStyle) === "space";
 
-	// What the profile does, shown: the sample is formatted again whenever a setting changes. The wait lets the
-	// change reach the server first (App sends it when the settings change). Scopes scratch URI to the selected
-	// secondary folder when editing `For a folder` so multi-root folder overrides preview accurately (DEF-12).
-	const [preview] = createAsyncQuery(
-		() => {
-			if (!open() || state.lsp.state !== "running" || !state.workspace) return false as const;
-			return [
-				state.workspace.root,
-				previewFolderRoot() ?? "",
-				JSON.stringify(previewSsl() ?? {}),
-				state.settings.theme,
-				state.settings.themeMaterial ?? "",
-				previewTabSize(),
-				previewInsertSpaces(),
-			] as const;
-		},
-		async ([, folderRoot, , , , tabSize, insertSpaces]) => {
-			await new Promise((done) => setTimeout(done, 150));
-			try {
-				const formatted = await session.formatText(SAMPLE, { tabSize, insertSpaces }, "text.ssl", folderRoot || undefined);
-				return { html: await monaco.editor.colorize(formatted, "ssl", { tabSize }), error: "" };
-			} catch (e: any) {
-				return { html: "", error: String(e?.message ?? e) };
-			}
-		},
-	);
-
 	// Serialize writes and apply optimistic updates to `layers()` so rapid clicks chain cleanly instead of overwriting each other.
 	const enqueueSave = (targetScope: SettingsScope, patch: Record<string, unknown>, folderRoot?: string) => {
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = workspaceKey(snapshot(state).workspace);
+		reloadSeq++;
 		pendingWrites++;
+		if (targetScope === "folder") pendingFolderSave = true;
 		const task = writeChain.then(async () => {
 			try {
-				if (targetScope !== "user" && workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+				if (targetScope !== "user") {
+					const liveWs = snapshot(state).workspace;
+					if (workspaceResetEpoch() !== startEpoch || workspaceKey(liveWs) !== startWsKey) return;
+					if (
+						targetScope === "folder" &&
+						(!folderRoot || !workspaceFolders(liveWs).some((f) => canonical(f.path) === canonical(folderRoot)))
+					) {
+						return;
+					}
+				}
 				await backend.saveSettings(targetScope, patch, targetScope === "folder" ? folderRoot : undefined);
 			} catch (e: any) {
 				if (!disposed) notify(String(e?.message ?? e), "error");
 			} finally {
 				pendingWrites--;
 				if (pendingWrites === 0 && !disposed) {
+					const hadFolderSave = pendingFolderSave;
+					pendingFolderSave = false;
+					const stillSameWs = workspaceResetEpoch() === startEpoch && workspaceKey(snapshot(state).workspace) === startWsKey;
 					await Promise.all([reload(), loadSettings()]);
-					if (targetScope === "folder" && snapshot(state).lsp.state === "running") session.configure();
+					if (stillSameWs && hadFolderSave) {
+						if (snapshot(state).lsp.state === "running") session.configure();
+						setHouseIndentEverywhere();
+					}
 				}
 			}
 		});
@@ -243,7 +266,7 @@ export function StyleProfile() {
 			nextSsl = setPath(prev[targetScope], path, value);
 			return { ...prev, [targetScope]: nextSsl };
 		});
-		void enqueueSave(targetScope, { ssl: nextSsl }, targetFolder);
+		return enqueueSave(targetScope, { ssl: nextSsl }, targetFolder);
 	};
 
 	const preset = (stylePreset: "house" | "server") => {
@@ -261,7 +284,7 @@ export function StyleProfile() {
 					? { folderPreset: stylePreset }
 					: { workspacePreset: stylePreset }),
 		}));
-		void enqueueSave(targetScope, { stylePreset }, targetFolder);
+		return enqueueSave(targetScope, { stylePreset }, targetFolder);
 	};
 
 	const whose = () =>
@@ -275,6 +298,7 @@ export function StyleProfile() {
 	const clearAll = async () => {
 		const targetScope = scope();
 		const targetFolder = targetScope === "folder" ? effectiveFolderRoot() : undefined;
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = workspaceKey(snapshot(state).workspace);
 		if ((targetScope === "workspace" && workspaceReadOnly()) || (targetScope === "folder" && folderReadOnly())) {
 			notify("Cannot clear style settings in a read-only workspace or folder scope.", "error");
@@ -284,9 +308,18 @@ export function StyleProfile() {
 		const answer = await choose(`Clear all of ${label} overrides? Every value goes back to what it inherits, and this cannot be undone.`, ["Clear overrides"], { danger: "Clear overrides" });
 		if (!answer || disposed) return;
 		const liveWs = snapshot(state).workspace;
-		if (targetScope !== "user" && workspaceKey(liveWs) !== startWsKey) {
-			notify("Workspace changed — style override clear cancelled.");
-			return;
+		if (targetScope !== "user") {
+			if (workspaceResetEpoch() !== startEpoch || workspaceKey(liveWs) !== startWsKey) {
+				notify("Workspace changed — style override clear cancelled.");
+				return;
+			}
+			if (
+				targetScope === "folder" &&
+				(!targetFolder || !workspaceFolders(liveWs).some((f) => canonical(f.path) === canonical(targetFolder)))
+			) {
+				notify("Folder removed — style override clear cancelled.");
+				return;
+			}
 		}
 		if (
 			(targetScope === "workspace" && isWorkspaceSettingsReadOnly(liveWs)) ||
@@ -300,10 +333,10 @@ export function StyleProfile() {
 	};
 
 	const userBaseStyle = () => ((layers().userPreset ?? "house") === "server" ? {} : HOUSE_STYLE);
-	const effectiveBaseStyle = () => ((layers().workspacePreset ?? layers().userPreset ?? state.settings.stylePreset) === "server" ? {} : HOUSE_STYLE);
-	const folderBaseStyle = () => ((layers().folderPreset ?? layers().workspacePreset ?? layers().userPreset ?? state.settings.stylePreset) === "server" ? {} : HOUSE_STYLE);
+	const effectiveBaseStyle = () => ((layers().workspacePreset ?? state.project?.stylePreset ?? layers().userPreset ?? "house") === "server" ? {} : HOUSE_STYLE);
+	const folderBaseStyle = () => ((layers().folderPreset ?? layers().workspacePreset ?? state.project?.stylePreset ?? layers().userPreset ?? "house") === "server" ? {} : HOUSE_STYLE);
 
-	/** Displayed value for the selected scope (`user`: baseStyle + user; `workspace`: effective; `folder`: workspace + folder). */
+	/** Displayed value for the selected scope (`user`: baseStyle + user; `workspace`: baseStyle + user + workspace; `folder`: baseStyle + user + workspace + folder). */
 	const displayed = (path: PathKey) => {
 		if (scope() === "user") {
 			return getPath(layers().user, path) ?? getPath(userBaseStyle(), path) ?? getPath(SERVER_DEFAULTS, path);
@@ -311,7 +344,7 @@ export function StyleProfile() {
 		if (scope() === "folder") {
 			return getPath(layers().folder, path) ?? getPath(layers().workspace, path) ?? getPath(layers().user, path) ?? getPath(folderBaseStyle(), path) ?? getPath(SERVER_DEFAULTS, path);
 		}
-		return getPath(layers().workspace, path) ?? getPath(layers().user, path) ?? getPath(effectiveBaseStyle(), path) ?? getPath(state.settings.ssl, path) ?? getPath(SERVER_DEFAULTS, path);
+		return getPath(layers().workspace, path) ?? getPath(layers().user, path) ?? getPath(effectiveBaseStyle(), path) ?? getPath(SERVER_DEFAULTS, path);
 	};
 
 	/** Fallback value inherited from lower layers, skipping the active scope's own override. */
@@ -345,7 +378,7 @@ export function StyleProfile() {
 		if (scope() === "folder") {
 			return getPath(layers().folder, path) ?? getPath(layers().workspace, path) ?? getPath(layers().user, path) ?? getPath(folderBaseStyle(), path) ?? "default";
 		}
-		return getPath(layers().workspace, path) ?? getPath(layers().user, path) ?? getPath(effectiveBaseStyle(), path) ?? getPath(state.settings.ssl, path) ?? "default";
+		return getPath(layers().workspace, path) ?? getPath(layers().user, path) ?? getPath(effectiveBaseStyle(), path) ?? "default";
 	};
 
 	const inheritedRule = (rule: string): string | undefined => {
@@ -365,20 +398,110 @@ export function StyleProfile() {
 			const inherited = inheritedRule(rule);
 			// Write explicit "default" when a lower layer (such as HOUSE_STYLE) sets a non-default level,
 			// so resetting a rule doesn't silently snap back to "off".
-			set(path, inherited && inherited !== "default" ? "default" : undefined);
-		} else {
-			set(path, val);
+			return set(path, inherited && inherited !== "default" ? "default" : undefined);
 		}
+		return set(path, val);
 	};
 
 	const rules = () => {
 		const seen = new Set<string>();
-		for (const src of [state.settings.ssl, layers().user, layers().workspace, layers().folder, userBaseStyle()]) {
+		for (const src of [layers().user, layers().workspace, layers().folder, userBaseStyle(), effectiveBaseStyle(), previewSsl()]) {
 			for (const k of Object.keys(getPath(src, ["diagnostics", "rules"]) ?? {})) seen.add(k);
 		}
 		for (const list of Object.values(diagnostics)) for (const d of list ?? []) if (d.code) seen.add(d.code);
 		return [...seen].sort();
 	};
+
+	return {
+		scope,
+		setScope,
+		selectedFolderRoot,
+		setSelectedFolderRoot,
+		layers,
+		loadError,
+		effectiveFolderRoot,
+		selectedFolder,
+		reload,
+		current,
+		previewFolderRoot,
+		previewSsl,
+		previewTabSize,
+		previewInsertSpaces,
+		scopeLocked,
+		set,
+		preset,
+		whose,
+		clearAll,
+		userBaseStyle,
+		effectiveBaseStyle,
+		folderBaseStyle,
+		displayed,
+		inheritedValue,
+		hasSeparateFolderLayer,
+		higherOverride,
+		displayedRule,
+		inheritedRule,
+		setRule,
+		rules,
+	};
+}
+
+export function StyleProfile() {
+	const {
+		scope,
+		setScope,
+		setSelectedFolderRoot,
+		layers,
+		loadError,
+		effectiveFolderRoot,
+		selectedFolder,
+		current,
+		previewFolderRoot,
+		previewSsl,
+		previewTabSize,
+		previewInsertSpaces,
+		scopeLocked,
+		set,
+		preset,
+		whose,
+		clearAll,
+		displayed,
+		inheritedValue,
+		hasSeparateFolderLayer,
+		higherOverride,
+		displayedRule,
+		setRule,
+		rules,
+	} = useStyleProfileState(open);
+	const titleId = createUniqueId();
+	const presetId = createUniqueId();
+
+	// What the profile does, shown: the sample is formatted again whenever a setting changes. The wait lets the
+	// change reach the server first (App sends it when the settings change). Scopes scratch URI to the selected
+	// secondary folder when editing `For a folder` so multi-root folder overrides preview accurately (DEF-12).
+	const [preview] = createAsyncQuery(
+		() => {
+			if (!open() || state.lsp.state !== "running" || !state.workspace) return false as const;
+			return [
+				state.workspace.root,
+				previewFolderRoot() ?? "",
+				JSON.stringify(previewSsl() ?? {}),
+				state.settings.theme,
+				state.settings.themeMaterial ?? "",
+				previewTabSize(),
+				previewInsertSpaces(),
+			] as const;
+		},
+		async ([, folderRoot, , , , tabSize, insertSpaces]) => {
+			await new Promise((done) => setTimeout(done, 150));
+			try {
+				const formatted = await session.formatText(SAMPLE, { tabSize, insertSpaces }, "text.ssl", folderRoot || undefined);
+				return { html: await monaco.editor.colorize(formatted, "ssl", { tabSize }), error: "" };
+			} catch (e: any) {
+				return { html: "", error: String(e?.message ?? e) };
+			}
+		},
+	);
 
 	const commitNumber = (rawValue: string, field: Extract<Field, { kind: "number" }>): string => {
 		const raw = rawValue.trim();
@@ -563,8 +686,8 @@ export function StyleProfile() {
 							scope() === "user"
 								? (layers().userPreset ?? "house")
 								: scope() === "folder"
-									? (layers().folderPreset ?? layers().workspacePreset ?? layers().userPreset ?? state.settings.stylePreset)
-									: (layers().workspacePreset ?? layers().userPreset ?? state.settings.stylePreset)
+									? (layers().folderPreset ?? layers().workspacePreset ?? state.project?.stylePreset ?? layers().userPreset ?? "house")
+									: (layers().workspacePreset ?? state.project?.stylePreset ?? layers().userPreset ?? "house")
 						}
 						onChange={(e) => preset(e.currentTarget.value as "house" | "server")}
 					>

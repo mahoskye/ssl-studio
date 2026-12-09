@@ -2,7 +2,9 @@
 // the ways into it, each with the keys that do the same. commands.ts imports
 // the editors, so it is loaded here when it is needed, not at the top.
 import { createSignal, For, onSettled, Show } from "solid-js";
-import { baseName } from "../shared/paths";
+import { folderParts } from "../shared/docSections";
+import { baseName, joinPath } from "../shared/paths";
+import { DOC_FOLDERS } from "../shared/projectDocs";
 import { isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, state, workspaceFolders } from "./state";
 
 type CommandsMod = typeof import("./commands");
@@ -26,18 +28,23 @@ const WAYS_IN: readonly (readonly [id: string, label: string, what: string])[] =
 /** Creation commands on Start that write into the Primary folder and are hidden when Primary is read-only. */
 export const PRIMARY_WRITE_WAYS: ReadonlySet<string> = new Set(["setup-project", "new-ticket", "new-plan", "new-doc"]);
 
-/** Filters `WAYS_IN` for the active project configuration, Primary read-only state, and available command IDs. */
+/** Filters `WAYS_IN` for the active project configuration, Primary & nested-subfolder read-only state, and available command IDs. */
 export function visibleStartWays(opts: {
 	configured: boolean;
 	primaryReadOnly: boolean;
 	availableIds: ReadonlySet<string>;
+	ticketsReadOnly?: boolean;
+	plansReadOnly?: boolean;
+	docsReadOnly?: boolean;
 }) {
-	return WAYS_IN.filter(
-		([id]) =>
-			(id !== "setup-project" || !opts.configured) &&
-			(!opts.primaryReadOnly || !PRIMARY_WRITE_WAYS.has(id)) &&
-			opts.availableIds.has(id),
-	);
+	return WAYS_IN.filter(([id]) => {
+		if (id === "setup-project" && opts.configured) return false;
+		if (opts.primaryReadOnly && PRIMARY_WRITE_WAYS.has(id)) return false;
+		if (id === "new-ticket" && opts.ticketsReadOnly) return false;
+		if (id === "new-plan" && opts.plansReadOnly) return false;
+		if (id === "new-doc" && opts.docsReadOnly) return false;
+		return opts.availableIds.has(id);
+	});
 }
 
 export function Start() {
@@ -67,9 +74,15 @@ export function Start() {
 		const all = loaded();
 		if (!all) return [];
 		const availableIds = new Set(all.commands.map((c) => c.id));
+		const root = state.workspace?.root;
+		const docsDir = root ? joinPath(root, ...folderParts(state.project?.docs ?? "docs")) : "";
+		const plansDir = root ? joinPath(root, ...folderParts(state.project?.plans ?? "design")) : "";
 		return visibleStartWays({
 			configured: Boolean(state.project?.configured),
 			primaryReadOnly: isPrimaryReadOnly(),
+			ticketsReadOnly: Boolean(docsDir && isPathReadOnly(joinPath(docsDir, DOC_FOLDERS.tickets))),
+			plansReadOnly: Boolean(plansDir && isPathReadOnly(plansDir)),
+			docsReadOnly: Boolean(docsDir && isPathReadOnly(docsDir)),
 			availableIds,
 		}).map(([id, label, what]) => ({ id, label, what, keys: all.keysFor(id) }));
 	};

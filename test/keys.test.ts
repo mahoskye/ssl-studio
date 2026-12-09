@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bindable, conflict, displayKey, effectiveKeys, isModifierKey, keyNames, keysOf, rebind, unbind } from "../src/view/keys";
+import { bindable, conflict, defaultKeysForPlatform, displayKey, displayKeyForPlatform, effectiveKeys, isModifierKey, keyNames, keysOf, MAC_PHYSICAL_CTRL_KEYS, rebind, shellKeysLabel, unbind } from "../src/view/keys";
 import { clampScale, stepScale } from "../src/view/uiScale";
 
 const DEFAULTS = { "ctrl+s": "save", "ctrl+\\": "split", "ctrl+alt+\\": "split", "ctrl+shift+p": "command-palette", "ctrl+b": "toggle-sidebar" };
@@ -30,6 +30,39 @@ describe("what a key press is called", () => {
 		expect(displayKey("ctrl+,")).toBe("Ctrl+,");
 		expect(displayKey("ctrl+alt+\\")).toBe("Ctrl+Alt+\\");
 		expect(displayKey("f1")).toBe("F1");
+	});
+
+	test("platform-aware display formats macOS Cmd shortcuts while keeping physical Ctrl chords (C3-Q1 Option A)", () => {
+		// Pure displayKey stays unchanged everywhere
+		expect(displayKey("ctrl+s")).toBe("Ctrl+S");
+		expect(displayKeyForPlatform("ctrl+s", false)).toBe("Ctrl+S");
+		expect(displayKeyForPlatform("ctrl+s", true)).toBe("Cmd+S");
+		expect(displayKeyForPlatform("ctrl+shift+p", true)).toBe("Cmd+Shift+P");
+		expect(displayKeyForPlatform("ctrl+alt+s", true)).toBe("Cmd+Alt+S");
+		expect(displayKeyForPlatform("ctrl+,", true)).toBe("Cmd+,");
+		expect(displayKeyForPlatform("cmd+-", true)).toBe("Cmd+-");
+		expect(displayKeyForPlatform("alt+z", true)).toBe("Alt+Z");
+		expect(displayKeyForPlatform("f1", true)).toBe("F1");
+
+		// Physical Ctrl chords on macOS remain Ctrl+...
+		for (const chord of MAC_PHYSICAL_CTRL_KEYS) {
+			expect(displayKeyForPlatform(chord, true)).toMatch(/^Ctrl\+/);
+		}
+		expect(displayKeyForPlatform("ctrl+-", true)).toBe("Ctrl+-");
+		expect(displayKeyForPlatform("ctrl+shift+-", true)).toBe("Ctrl+Shift+-");
+		expect(displayKeyForPlatform("ctrl+tab", true)).toBe("Ctrl+Tab");
+		expect(displayKeyForPlatform("ctrl+pageup", true)).toBe("Ctrl+PageUp");
+		expect(displayKeyForPlatform("ctrl+pagedown", true)).toBe("Ctrl+PageDown");
+		expect(displayKeyForPlatform("ctrl+`", true)).toBe("Ctrl+`");
+
+		// shellKeysLabel respects platform and user overrides/unbinds
+		expect(shellKeysLabel("save", {}, false)).toBe("Ctrl+S");
+		expect(shellKeysLabel("save", {}, true)).toBe("Cmd+S");
+		expect(shellKeysLabel("go-back", {}, true)).toBe("Ctrl+-");
+		expect(shellKeysLabel("zoom-out", {}, true)).toBe("Cmd+-");
+		expect(shellKeysLabel("close", { "ctrl+w": "", "alt+q": "close" }, true)).toBe("Alt+Q");
+		expect(shellKeysLabel("close", { "ctrl+w": "" }, false)).toBe("");
+		expect(defaultKeysForPlatform(true)["cmd+-"]).toBe("zoom-out");
 	});
 
 	test("keys that are only held", () => {

@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { DebugBreakpoint, DebugParamInput, DebugPersistedState } from "../shared/debugProtocol";
+import { collapsePath } from "../shared/paths";
 import { sameWorkspaceId } from "../shared/workspaceFile";
 import { historyKey } from "./history";
 import { dirs } from "./paths";
@@ -101,6 +102,10 @@ function sanitizeWatches(raw: unknown): string[] {
 
 const VALID_PARAM_TYPES = new Set(["string", "number", "boolean", "date", "null", "json"]);
 
+function isForeignAbsolutePath(p: string): boolean {
+	return /^[a-zA-Z]:/.test(p) || p.startsWith("\\\\") || p.startsWith("//") || p.startsWith("\\");
+}
+
 function sanitizeRecentParams(raw: unknown, roots?: string | readonly string[]): Record<string, DebugParamInput[]> {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
 	const rootList = normalizeRoots(roots);
@@ -111,8 +116,16 @@ function sanitizeRecentParams(raw: unknown, roots?: string | readonly string[]):
 		if (!Array.isArray(list)) continue;
 		if (rootList.length) {
 			const sep = safeTarget.indexOf("::");
-			const rawPath = sep >= 0 ? safeTarget.slice(0, sep) : safeTarget;
-			if (isAbsolute(rawPath) && !isInsideAnyDebugRoot(rootList, resolve(rawPath))) continue;
+			const rawPath = (sep >= 0 ? safeTarget.slice(0, sep) : safeTarget).trim();
+			if (!rawPath) continue;
+			if (isAbsolute(rawPath)) {
+				if (!isInsideAnyDebugRoot(rootList, resolve(rawPath))) continue;
+			} else {
+				if (isForeignAbsolutePath(rawPath)) continue;
+				const collapsed = collapsePath(rawPath.replace(/\\/g, "/"));
+				if (!collapsed || collapsed === ".." || collapsed.startsWith("../") || collapsed.startsWith("/")) continue;
+				if (!isInsideAnyDebugRoot(rootList, resolve(rootList[0]!, collapsed))) continue;
+			}
 		}
 		const params: DebugParamInput[] = [];
 		for (const item of list) {
@@ -198,10 +211,16 @@ function isCorruptSqliteError(err: unknown): boolean {
 	);
 }
 
+function isWinOrUncWorkspaceId(rawId: string): boolean {
+	return /^[a-zA-Z]:[\\/]/.test(rawId) || rawId.startsWith("\\\\") || (rawId.startsWith("//") && rawId[2] !== "/");
+}
+
 function normalizeWorkspaceIdForStore(rawId: string): { id: string; key: string } {
-	// On POSIX, avoid calling path.resolve() on synthetic/Windows drive or UNC paths (e.g. C:\Work\App.ssl-workspace).
-	if (process.platform !== "win32" && (/^[a-zA-Z]:[\\/]/.test(rawId) || rawId.startsWith("\\\\"))) {
-		return { id: rawId, key: rawId.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() };
+	// On POSIX, avoid calling path.resolve() on synthetic/Windows drive or UNC paths
+	// (e.g. C:\Work\App.ssl-workspace, \\server\share\ws, //server/share/a/../ws) and collapse `.`/`..` cleanly (C3-D6).
+	if (process.platform !== "win32" && isWinOrUncWorkspaceId(rawId)) {
+		const collapsed = collapsePath(rawId);
+		return { id: collapsed, key: collapsed };
 	}
 	const resolved = resolve(rawId);
 	return { id: resolved, key: fileKey(resolved) };
@@ -219,8 +238,9 @@ export class DebugStateStore {
 	private closed = false;
 
 	constructor(workspaceRoot: string, opts?: { workspaceId?: string; getRoots?: () => readonly string[] }) {
-		this.root = resolve(workspaceRoot);
-		this.rootFileKey = fileKey(this.root);
+		const normRoot = normalizeWorkspaceIdForStore(workspaceRoot);
+		this.root = normRoot.id;
+		this.rootFileKey = normRoot.key;
 		if (opts?.workspaceId) {
 			const norm = normalizeWorkspaceIdForStore(opts.workspaceId);
 			this.workspaceId = norm.id;
@@ -230,8 +250,9 @@ export class DebugStateStore {
 			this.workspaceIdFileKey = this.rootFileKey;
 		}
 		this.getRoots = opts?.getRoots ?? (() => [this.root]);
+		const isForeignRootOnPosix = process.platform !== "win32" && isWinOrUncWorkspaceId(workspaceRoot);
 		const key =
-			this.workspaceIdFileKey === this.rootFileKey
+			this.workspaceIdFileKey === this.rootFileKey && !isForeignRootOnPosix
 				? historyKey(this.root, this.root).rootKey
 				: createHash("sha256").update(this.workspaceIdFileKey).digest("hex").slice(0, 16);
 		const normalizedPath = join(dirs.data, "debug", `${key}.sqlite`);

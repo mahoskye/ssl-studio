@@ -320,13 +320,14 @@ describe("VS Code Search panel — icons, layout, commands & shortcuts wiring", 
 
 	test("commands.ts wires selection-seeded Ctrl+Shift+F, F4/Shift+F4 navigation, and Ctrl+Alt+Enter guard in Search", () => {
 		const src = read("src/view/commands.ts");
+		const keysSrc = read("src/view/keys.ts");
 		expect(src).toContain("selectedSearchSeed");
 		expect(src).toContain("search.focusSearch(seed)");
 		expect(src).toContain("search.showReplace(seed)");
 		expect(src).toContain('"search-next-match"');
 		expect(src).toContain('"search-prev-match"');
-		expect(src).toContain('f4: "search-next-match"');
-		expect(src).toContain('"shift+f4": "search-prev-match"');
+		expect(keysSrc).toContain('f4: "search-next-match"');
+		expect(keysSrc).toContain('"shift+f4": "search-prev-match"');
 		expect(src).toContain('id === "open-link" && targetEl?.closest(\'[data-panel="search"]\')');
 	});
 });

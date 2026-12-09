@@ -23,7 +23,7 @@ import {
 	type EditorChord,
 	type EditorKeys,
 } from "../../shared/editorKeymap";
-import { bindable, displayKey, effectiveKeys, keysOf } from "../keys";
+import { bindable, displayKey, displayKeyForPlatform, effectiveKeys, isMacPlatform, keysOf } from "../keys";
 import { state } from "../state";
 import { monaco, setEditorKeys } from "./monaco";
 
@@ -198,6 +198,9 @@ export const markdownKeysNow = (): Record<string, string> => effectiveKeys(MARKD
 
 /** Display label for a Markdown formatting command (respecting `settings.markdownKeys` overrides and platform). */
 export const markdownKeysLabel = (id: string): string | undefined => {
-	const label = keysOf(id, markdownKeysNow()).map(displayKey).join(", ");
+	const mac = isMacPlatform();
+	const label = keysOf(id, markdownKeysNow())
+		.map((k) => displayKeyForPlatform(k, mac))
+		.join(", ");
 	return label || undefined;
 };

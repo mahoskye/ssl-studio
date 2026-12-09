@@ -1,7 +1,7 @@
 // Pure multi-root workspace file parser/serializer (.ssl-workspace & .code-workspace)
 // and longest-prefix path routing helpers shared by src/bun/ and src/view/ (ADR 0056).
 import { parseJsonc } from "./jsonc";
-import { baseName, dirName, isInside, relativePath, relativeTo, resolvePath } from "./paths";
+import { baseName, collapsePath, dirName, isInside, relativePath, relativeTo, resolvePath } from "./paths";
 import type { Settings, Workspace, WorkspaceFolder } from "./protocol";
 
 export const WORKSPACE_FILE_EXT = ".ssl-workspace";
@@ -22,20 +22,23 @@ export function workspaceFileDisplayName(filePath: string): string {
 
 /** Normalizes a path for case/separator-aware comparison across Linux, macOS, and Windows. */
 function normKey(p: string): string {
-	const cleaned = p.replace(/\\/g, "/").replace(/\/+$/, "");
-	if (/^[a-zA-Z]:/.test(cleaned) || p.includes("\\")) return cleaned.toLowerCase();
-	return cleaned || "/";
+	return collapsePath(p) || "/";
 }
 
-/** True when `p` is an absolute POSIX, Windows drive, or UNC path. */
+/** True when `p` is an absolute POSIX, Windows drive, rooted backslash, or UNC path. */
 export function isAbsolutePath(p: string): boolean {
-	return p.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith("\\\\") || p.startsWith("//");
+	return p.startsWith("/") || p.startsWith("\\") || /^[a-zA-Z]:[\\/]/.test(p);
 }
 
 /** Resolves a folder entry's `path` relative to the directory containing a `.ssl-workspace` / `.code-workspace` file. */
 export function resolveWorkspaceFolderPath(workspaceFileDir: string, entryPath: string): string {
 	const trimmed = entryPath.trim();
 	if (!trimmed) return "";
+	if (trimmed.startsWith("\\") && !trimmed.startsWith("\\\\")) {
+		const drive = /^([a-zA-Z]:)/.exec(workspaceFileDir);
+		if (drive) return resolvePath(`${drive[1]}\\`, trimmed.slice(1));
+		return trimmed;
+	}
 	if (isAbsolutePath(trimmed)) return trimmed;
 	return resolvePath(workspaceFileDir, trimmed);
 }

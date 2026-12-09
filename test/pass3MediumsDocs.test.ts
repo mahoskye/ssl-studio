@@ -662,8 +662,8 @@ describe("7. quick pick: the workspace symbols listed are the ones of what is ty
 
 	test("the list is kept with its question, and Enter waits where no row answers (source read: the picker is a component)", () => {
 		const src = readSrc("../src/view/QuickPick.tsx");
-		expect(src).toContain("return { query: q, list: seq === symbolSeq ? list : [], capped: all.capped };");
-		expect(src).toContain("symbolsFor(symbols(), query()).slice(0, 150)");
+		expect(src).toContain("return { query: q, list: seq === symbolSeq && workspaceResetEpoch() === epoch ? list : [], capped: all.capped, sig, resetEpoch: epoch };");
+		expect(src).toContain("symbolsFor(symbols(), query(), { sig: currentWsSig(), resetEpoch: workspaceResetEpoch() })");
 		expect(src).toContain("else if (loading()) setPendingEnter(true);");
 	});
 });

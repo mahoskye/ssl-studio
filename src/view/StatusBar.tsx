@@ -36,10 +36,17 @@ import { chooseFromMenu } from "./panels/RowMenu";
 import { isPlanPath } from "./plan/model";
 import { isMarkdown, isTable } from "./project";
 import { choose } from "./dialogs";
-import { activeDoc, activePath, canonical, displayName, folderForPath, isPathReadOnly, markdownMode, notify, openLinePicker, planMode, readOnlyFolderForPath, restartLsp, setFolderReadOnly, setState, state, tableTextMode } from "./state";
+import { shellKeysLabel } from "./keys";
+import { activeDoc, activePath, canonical, displayName, folderForPath, isPathReadOnly, markdownMode, notify, openLinePicker, planMode, readOnlyFolderForPath, restartLsp, setFolderReadOnly, setState, state, tableTextMode, workspaceResetEpoch } from "./state";
 
 const [size, setSize] = createSignal<SizeReport | null>(null);
 export { size };
+
+/** Dynamic tooltip for the StatusBar cursor item reflecting active `go-to-line` keybinding and platform (`C3-13`). */
+export function statusBarGoToLineTitle(overrides = state.settings.keys): string {
+	const keys = shellKeysLabel("go-to-line", overrides);
+	return keys ? `Go to a line (${keys} in the editor)` : "Go to a line";
+}
 
 function useSizeMeter() {
 	const active = createMemo(
@@ -461,8 +468,9 @@ export function StatusBar() {
 						const p = activePath();
 						const folder = p ? (readOnlyFolderForPath(p) ?? folderForPath(p)) : null;
 						if (!folder) return;
+						const epoch = workspaceResetEpoch();
 						void choose(`Unlock “${folder.name}” so files inside it can be edited?`, ["Make Writable"]).then((ans) => {
-							if (ans === "Make Writable") void setFolderReadOnly(folder.path, false);
+							if (ans === "Make Writable" && workspaceResetEpoch() === epoch) void setFolderReadOnly(folder.path, false);
 						});
 					}}
 				>
@@ -514,7 +522,7 @@ export function StatusBar() {
 			<Show when={surface().showCursor}>
 				<button
 					class="item"
-					title="Go to a line (Ctrl+G in the editor)"
+					title={statusBarGoToLineTitle(state.settings.keys)}
 					aria-label={`Line ${state.cursor.line}, column ${state.cursor.column}. Go to a line.`}
 					onClick={() => void goToLine()}
 				>

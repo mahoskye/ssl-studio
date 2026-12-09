@@ -256,16 +256,41 @@ mock.module(`${resolve(import.meta.dir, "../src/view/editor/markdownLive.worker.
 
 let askHandler: (prompt: string, initial?: string) => Promise<string | null> | string | null = () => null;
 let chooseHandler: (prompt: string, options?: string[]) => Promise<string | null> | string | null = () => null;
+let quickPickHandler: (opts: any) => Promise<any> | any = () => null;
 mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
 	Dialogs: () => null,
 	ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
 	choose: async (prompt: string, options?: string[]) => chooseHandler(prompt, options),
-	quickPick: async () => null,
+	quickPick: async (opts: any) => quickPickHandler(opts),
 	quickPickMany: async () => null,
 	browseWorkspaceFile: async () => null,
 }));
 
-afterAll(() => {
+afterAll(async () => {
+	askHandler = () => null;
+	chooseHandler = () => null;
+	quickPickHandler = () => null;
+	for (const model of [...mockModels.values()]) model.dispose();
+	mockModels.clear();
+	memStorage.clear();
+	try {
+		const st = await import("../src/view/state");
+		st.setState((s) => {
+			s.workspace = null;
+			s.groups = [{ tabs: [], active: null }];
+			s.activeGroup = 0;
+			s.dirty = {};
+			s.conflicts = {};
+			s.messages = [];
+			s.project = null;
+			s.info = null;
+			s.lsp = { state: "stopped" } as any;
+			s.settings = structuredClone(DEFAULT_SETTINGS);
+		});
+		flush();
+	} catch {
+		// Ignore if state was never loaded.
+	}
 	for (const [k, had, val] of savedGlobals) {
 		if (had) (globalThis as any)[k] = val;
 		else delete (globalThis as any)[k];
@@ -408,8 +433,8 @@ describe("View State: Folder Settings Activation, Local Layout Fallback, Dirty L
 		const rootB = "/ws/lib-b";
 		const fileA = `${rootA}/main.ssl`;
 		const fileB = `${rootB}/helper.ssl`;
-		const baseSettings: Settings = { ...DEFAULT_SETTINGS, fontSize: 13, ssl: { format: { indentSize: 4 } } };
-		let folderBSettings: Settings = { ...DEFAULT_SETTINGS, fontSize: 18, ssl: { format: { indentSize: 2 } } };
+		const baseSettings: Settings = { ...structuredClone(DEFAULT_SETTINGS), fontSize: 13, ssl: { format: { indentSize: 4 } } };
+		let folderBSettings: Settings = { ...structuredClone(DEFAULT_SETTINGS), fontSize: 18, ssl: { format: { indentSize: 2 } } };
 
 		await withMockBackendWs(
 			(method, args) => {
@@ -552,7 +577,7 @@ describe("View State: Folder Settings Activation, Local Layout Fallback, Dirty L
 					};
 					return currentWs;
 				}
-				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
 				if (method === "themes") return [];
 				if (method === "project") return { name: "proj-a", path: `${rootA}/.ssl-studio/project.toml`, configured: false, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
 				if (method === "recent") return [];
@@ -717,7 +742,7 @@ describe("UI Contracts: Explorer, Tabs, Menus, Keybindings, Terminal, Git, Agent
 		try {
 			await withMockBackendWs(
 				(method) => {
-					if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+					if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
 					if (method === "themes") return [];
 					if (method === "recent") return [];
 					if (method === "list") return [];
@@ -728,7 +753,7 @@ describe("UI Contracts: Explorer, Tabs, Menus, Keybindings, Terminal, Git, Agent
 					if (method === "gitStatus") return { isRepo: false, branch: "", files: [], ahead: 0, behind: 0 };
 					if (method === "historyStats") return { workspaceSnapshots: 0, workspaceBytes: 0, totalSnapshots: 0, totalBytes: 0, pinnedSnapshots: 0 };
 					if (method === "terminalProfiles") return [{ id: "bash", label: "Bash", isDefault: true }];
-					if (method === "customizationsList") return { user: [], workspace: [], mcp: [] };
+					if (method === "customizations") return { instructions: [], skills: [], agents: [], prompts: [], mcpServers: [] };
 					if (method === "unsavedCount") return undefined;
 					if (method === "read") return { text: "// bench\n", mtime: 1 };
 					return null;
@@ -814,8 +839,9 @@ describe("UI Contracts: Explorer, Tabs, Menus, Keybindings, Terminal, Git, Agent
 					}
 				},
 			);
-			// Zero Solid 2.0.3 [STRICT_READ_UNTRACKED] warnings across all 8 mounted multi-root views!
+			// Zero Solid 2.0.3 [STRICT_READ_UNTRACKED] / [PRIMITIVE_IN_EFFECT_CALLBACK] warnings across all 8 mounted multi-root views!
 			expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
+			expect(warnings.filter((w) => w.includes("PRIMITIVE_IN_EFFECT_CALLBACK"))).toEqual([]);
 		} finally {
 			console.warn = origWarn;
 		}
@@ -888,7 +914,7 @@ describe("Pass 1 QA Bug Ratchets — View, LSP Rename & Commands (Red -> Green)"
 		await withMockBackendWs(
 			(method) => {
 				if (method === "read") return { text: "// disk\n", mtime: 1 };
-				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
 				if (method === "themes") return [];
 				if (method === "recent") return [];
 				if (method === "unsavedCount") return undefined;
@@ -954,8 +980,8 @@ describe("Pass 1 QA Bug Ratchets — View, LSP Rename & Commands (Red -> Green)"
 		const blameCalls: { path: string; line: number }[] = [];
 		const clipboardTexts: string[] = [];
 		let failNextSave = false;
-		const baseSettings: Settings = { ...DEFAULT_SETTINGS, fontSize: 13 };
-		const secSettings: Settings = { ...DEFAULT_SETTINGS, fontSize: 18 };
+		const baseSettings: Settings = { ...structuredClone(DEFAULT_SETTINGS), fontSize: 13 };
+		const secSettings: Settings = { ...structuredClone(DEFAULT_SETTINGS), fontSize: 18 };
 
 		await withMockBackendWs(
 			(method, args) => {
@@ -1304,7 +1330,7 @@ describe("Pass 2 QA Bug Ratchets — N1, N2, N3, N4 (Red -> Green)", () => {
 					return { mtime: 11 };
 				}
 				if (method === "gitLog") return [];
-				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
 				if (method === "themes") return [];
 				if (method === "recent") return [];
 				if (method === "unsavedCount") return undefined;
@@ -1409,7 +1435,7 @@ describe("Pass 2 QA Bug Ratchets — N1, N2, N3, N4 (Red -> Green)", () => {
 		const askedDefaults: string[] = [];
 		await withMockBackendWs(
 			(method) => {
-				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
 				if (method === "themes") return [];
 				if (method === "recent") return [];
 				if (method === "unsavedCount") return undefined;
@@ -1417,6 +1443,7 @@ describe("Pass 2 QA Bug Ratchets — N1, N2, N3, N4 (Red -> Green)", () => {
 			},
 			async () => {
 				const st = await import("../src/view/state");
+				const prevInfo = snapshot(st.state).info;
 				const prevAsk = askHandler;
 				askHandler = (_q, def) => {
 					askedDefaults.push(def ?? "");
@@ -1444,6 +1471,7 @@ describe("Pass 2 QA Bug Ratchets — N1, N2, N3, N4 (Red -> Green)", () => {
 				} finally {
 					askHandler = prevAsk;
 					st.setState((s) => {
+						s.info = prevInfo;
 						s.workspace = null;
 					});
 					flush();
@@ -1466,7 +1494,7 @@ describe("Pass 2 QA Bug Ratchets — N1, N2, N3, N4 (Red -> Green)", () => {
 		const roMd = `${rootSec}/RefGuide.md`;
 		await withMockBackendWs(
 			(method) => {
-				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
 				if (method === "themes") return [];
 				if (method === "recent") return [];
 				if (method === "unsavedCount") return undefined;
@@ -1552,7 +1580,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 				if (method === "read") return { text: "// ssl file\n", mtime: 100 };
 				if (method === "settings") {
 					if (args.length === 0 || args[0] === undefined) globalSettingsCalls++;
-					return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+					return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
 				}
 				if (method === "themes") return [];
 				if (method === "project") return { name: "A", path: `${rootA}/.ssl-studio/project.toml`, configured: false, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
@@ -1561,11 +1589,11 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 				if (method === "unsavedKept") return [];
 				if (method === "unsavedKeep") return undefined;
 				if (method === "unsavedCount") return undefined;
-				if (method === "debugLoadState") {
+				if (method === "debugPersistedLoad") {
 					debugLoads.push(String(args[0] ?? ""));
 					return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
 				}
-				if (method === "debugSaveState") {
+				if (method === "debugPersistedSave") {
 					debugSaves.push({ wsId: args[1] as string | undefined, state: args[0] });
 					return undefined;
 				}
@@ -1598,18 +1626,23 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					flush();
 					await st.openFile(`${rootA}/a.ssl`);
 					await st.openFile(`${rootB}/b.ssl`);
-					// Seed ws1 debug state with a watch so any erroneous migration onto ws2 would call debugSaveState for ws2!
+					// Seed ws1 debug state with a watch and flush so we PROVE debugPersistedSave/Load mocks are genuinely wired (C3-9)!
 					dbg.syncDebugWorkspace(st.canonical(ws1File), rootA, false, ws1File);
+					await Bun.sleep(20);
 					dbg.addWatch("nWs1Only");
+					await dbg.flushDebugPersistedState();
 					flush();
+					expect(debugLoads).toContain(ws1File);
+					expect(debugSaves.some((d) => d.wsId === ws1File)).toBe(true);
 					debugSaves.length = 0;
 
 					// (a) Overlapping remote full workspace switch ([A, B] -> [A, C]) with reason: "reset"
-					// MUST run full resets and MUST NOT overwrite ws2's DebugStateStore with ws1's watches!
+					// MUST run full resets, load ws2's store, and MUST NOT overwrite ws2's DebugStateStore with ws1's watches!
 					await (st.handleRemoteWorkspaceChange as any)(ws2, "reset");
 					flush();
 					await Bun.sleep(40);
 					expect(fullResets).toBe(1);
+					expect(debugLoads).toContain(ws2File);
 					expect(debugSaves.some((d) => d.wsId === ws2File)).toBe(false);
 					expect(snapshot(st.state).workspace?.workspaceFile).toBe(ws2File);
 
@@ -1685,7 +1718,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 						folders: [{ path: p, name: opts?.name ?? "c2-ref", primary: true, readOnly: Boolean(opts?.readOnly) }],
 					};
 				}
-				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
 				if (method === "themes") return [];
 				if (method === "project") return { name: "Ref", path: `${refPath}/.ssl-studio/project.toml`, configured: false, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
 				if (method === "recent") return [];
@@ -1693,7 +1726,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 				if (method === "lspState") return { state: "stopped" };
 				if (method === "unsavedKept") return [];
 				if (method === "unsavedCount") return undefined;
-				if (method === "debugLoadState") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
 				if (method === "agentThreadsList") return [];
 				return null;
 			},
@@ -1788,7 +1821,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					};
 				}
 				if (method === "read") return { text: "// bench\nBenchUnit := 'EQ-01';\n", mtime: 1 };
-				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
 				if (method === "themes") return [];
 				if (method === "recent") return [];
 				if (method === "unsavedCount") return undefined;
@@ -1855,6 +1888,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					flush();
 					expect(searchMod.stepSearchResult(1)).toBe(false);
 					expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
+					expect(warnings.filter((w) => w.includes("PRIMITIVE_IN_EFFECT_CALLBACK"))).toEqual([]);
 				} finally {
 					console.warn = origWarn;
 					dispose();
@@ -1951,8 +1985,9 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					expect(statsCalls).toBeGreaterThan(callsBeforeLockAll);
 					expect(areAllWorkspaceFoldersReadOnly()).toBe(true);
 
-					// Zero Solid 2.0.3 [STRICT_READ_UNTRACKED] warnings!
+					// Zero Solid 2.0.3 [STRICT_READ_UNTRACKED] / [PRIMITIVE_IN_EFFECT_CALLBACK] warnings!
 					expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
+					expect(warnings.filter((w) => w.includes("PRIMITIVE_IN_EFFECT_CALLBACK"))).toEqual([]);
 				} finally {
 					console.warn = origWarn;
 					dispose();
@@ -1984,7 +2019,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					saveSettingsCalls.push(args);
 					throw new Error("read-only folder");
 				}
-				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
 				if (method === "themes") return [];
 				if (method === "recent") return [];
 				if (method === "unsavedCount") return undefined;
@@ -2000,6 +2035,8 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 				const jsonModel = createMockModel("{\"a\":1}", "json", MockUri.file(jsonPath));
 				const sslModel = createMockModel(":IF x;\n\t:ENDIF;", "ssl", MockUri.file(sslPath));
 
+				const prevSettings = structuredClone(snapshot(st.state).settings);
+				const prevLsp = structuredClone(snapshot(st.state).lsp);
 				const origFormatText = session.formatText.bind(session);
 				try {
 					st.setState((s) => {
@@ -2010,7 +2047,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 							folders: [{ path: rootA, name: "A", primary: true, readOnly: false }],
 						};
 						s.messages = [];
-						s.settings = { ...DEFAULT_SETTINGS, indentOnType: true };
+						s.settings = { ...structuredClone(DEFAULT_SETTINGS), indentOnType: true };
 						s.lsp = { state: "running" } as any;
 					});
 					flush();
@@ -2158,6 +2195,8 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					sslModel.dispose();
 					st.setState((s) => {
 						s.workspace = null;
+						s.settings = prevSettings;
+						s.lsp = prevLsp;
 					});
 					flush();
 				}
@@ -2173,7 +2212,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 
 		await withMockBackendWs(
 			(method) => {
-				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: DEFAULT_SETTINGS, problems: [] };
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
 				if (method === "themes") return [];
 				if (method === "recent") return [];
 				if (method === "docs") {
@@ -2407,11 +2446,1280 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 					flush();
 					expect(terminalFolderMenuLabel({ path: child, name: "Child" })).toBe("New Terminal in Child");
 					expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
+					expect(warnings.filter((w) => w.includes("PRIMITIVE_IN_EFFECT_CALLBACK"))).toEqual([]);
 				} finally {
 					console.warn = origWarn;
 					dispose();
 					st.setState((s) => {
 						s.workspace = null;
+					});
+					flush();
+				}
+			},
+		);
+	});
+});
+
+describe("Cycle 3 Adversarial QA View Ratchets (C3-1, C3-2, C3-6, C3-7, C3-8, C3-10)", () => {
+	test("[STATE-06][STATE-09][REQ-16][CTR-06] C3-1: same-Primary full resets ([A, B] -> [A] and [A, B] -> [A, C]) purge removed-folder Debug state and never push removed-folder breakpoints to backend", async () => {
+		const rootA = "/ws/c3-dbg-a";
+		const rootB = "/ws/c3-dbg-b";
+		const rootC = "/ws/c3-dbg-c";
+		const fileA = `${rootA}/a.ssl`;
+		const fileB = `${rootB}/b.ssl`;
+		const fixA = `${rootA}/schema/database/01_a.sql`;
+		const fixB = `${rootB}/schema/database/02_b.sql`;
+		const wsAB: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-dbg-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootB, name: "B", primary: false, readOnly: false },
+			],
+		};
+		const wsA: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-dbg-a",
+			folders: [{ path: rootA, name: "A", primary: true, readOnly: false }],
+		};
+		const wsAC: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-dbg-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootC, name: "C", primary: false, readOnly: false },
+			],
+		};
+		const pushedBpPaths: string[] = [];
+		const persistedSnapshot = {
+			breakpoints: [
+				{ id: "bp-a", path: fileA, line: 3, enabled: true },
+				{ id: "bp-b", path: fileB, line: 7, enabled: true },
+			],
+			watches: ["nRet"],
+			recentParams: {
+				[fileA]: [{ name: "nA", value: "1", type: "number" }],
+				[fileB]: [{ name: "nB", value: "2", type: "number" }],
+			},
+			selectedFixtures: [fixA, fixB],
+		};
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "openFolder") return wsA;
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
+				if (method === "themes") return [];
+				if (method === "project") return { name: "A", path: `${rootA}/.ssl-studio/project.toml`, configured: false, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
+				if (method === "recent") return [];
+				if (method === "info") return { app: "0.1.0-test", host: "browser", lsp: { ok: false, message: "off" } };
+				if (method === "lspState") return { state: "stopped" };
+				if (method === "unsavedKept") return [];
+				if (method === "unsavedKeep") return undefined;
+				if (method === "unsavedCount") return undefined;
+				if (method === "agentThreadsList") return [];
+				if (method === "debugPersistedLoad") return structuredClone(persistedSnapshot);
+				if (method === "debugPersistedSave") return undefined;
+				if (method === "debugSetBreakpoints") {
+					pushedBpPaths.push(String(args[0] ?? ""));
+					return Array.isArray(args[1]) ? args[1] : [];
+				}
+				return null;
+			},
+			async () => {
+				const st = await import("../src/view/state");
+				const dbg = await import("../src/view/debug/store");
+				const seedTransientBState = () => {
+					dbg.setDebug((s) => {
+						s.breakpoints = [
+							{ id: "bp-a", path: fileA, line: 3, enabled: true },
+							{ id: "bp-b", path: fileB, line: 7, enabled: true },
+						];
+						s.selectedFixtures = [fixA, fixB];
+						s.pinnedTarget = fileB;
+						s.selectedProcedure = "ProcB";
+						s.selectedProcedurePath = fileB;
+						s.selectedProcedureTopLevelPath = fileB;
+						s.consoleEntries = [{ kind: "stdout", text: "from-B", ts: 1 } as any];
+						s.sqlEvents = [{ sql: "SELECT 1", rows: 1, ms: 2, ts: 1 } as any];
+						s.result = { ok: true, value: "stale-B" } as any;
+						s.dbDiff = { tables: [] } as any;
+					});
+					flush();
+				};
+
+				try {
+					// Start in untitled [A, B] (workspaceKey === rootA).
+					st.setState((s) => {
+						s.workspace = wsAB;
+						s.groups = [{ tabs: [], active: null }];
+						s.activeGroup = 0;
+						s.dirty = {};
+						s.conflicts = {};
+						s.messages = [];
+					});
+					flush();
+					dbg.syncDebugWorkspace(st.canonical(rootA), rootA, false, rootA);
+					await Bun.sleep(25);
+					seedTransientBState();
+					pushedBpPaths.length = 0;
+
+					// (a) Local openFolder(A): same Primary rootA ([A, B] -> [A]).
+					await st.openFolder(rootA);
+					flush();
+					await Bun.sleep(35);
+					const afterLocal = snapshot(dbg.debug);
+					expect(afterLocal.breakpoints.map((b) => b.path)).toEqual([fileA]);
+					expect(afterLocal.selectedFixtures).toEqual([fixA]);
+					expect(afterLocal.pinnedTarget).toBeNull();
+					expect(afterLocal.selectedProcedurePath).toBeNull();
+					expect(afterLocal.consoleEntries).toEqual([]);
+					expect(afterLocal.sqlEvents).toEqual([]);
+					expect(afterLocal.result).toBeNull();
+					expect(afterLocal.dbDiff).toBeNull();
+					expect(Object.keys(afterLocal.recentParams).some((k) => k.includes(rootB))).toBe(false);
+					expect(pushedBpPaths).toContain(fileA);
+					expect(pushedBpPaths.some((p) => p.includes(rootB))).toBe(false);
+
+					// (b) Remote same-Primary reset ([A, B] -> [A, C]).
+					st.setState((s) => {
+						s.workspace = wsAB;
+					});
+					flush();
+					seedTransientBState();
+					pushedBpPaths.length = 0;
+
+					await st.handleRemoteWorkspaceChange(wsAC, "reset");
+					flush();
+					await Bun.sleep(35);
+					const afterRemote = snapshot(dbg.debug);
+					expect(afterRemote.breakpoints.map((b) => b.path)).toEqual([fileA]);
+					expect(afterRemote.selectedFixtures).toEqual([fixA]);
+					expect(afterRemote.pinnedTarget).toBeNull();
+					expect(afterRemote.selectedProcedurePath).toBeNull();
+					expect(afterRemote.consoleEntries).toEqual([]);
+					expect(afterRemote.sqlEvents).toEqual([]);
+					expect(afterRemote.result).toBeNull();
+					expect(afterRemote.dbDiff).toBeNull();
+					expect(pushedBpPaths).toContain(fileA);
+					expect(pushedBpPaths.some((p) => p.includes(rootB))).toBe(false);
+				} finally {
+					dbg.syncDebugWorkspace(null, null);
+					st.setState((s) => {
+						s.workspace = null;
+						s.groups = [{ tabs: [], active: null }];
+						s.dirty = {};
+					});
+					flush();
+				}
+			},
+		);
+	});
+
+	test("[STATE-05][STATE-06][STATE-09][REQ-15][REQ-17][CTR-05][CTR-06] C3-2 & C3-10: stale async openFile, refreshFolderSettingsCache, restoreTabs, and same-Primary useLayoutPersistence abort cleanly with zero STRICT_READ_UNTRACKED warnings", async () => {
+		const rootA = "/ws/c3-race-a";
+		const rootB = "/ws/c3-race-b";
+		const rootC = "/ws/c3-race-c";
+		const fileB = `${rootB}/slow.ssl`;
+		const fileC = `${rootC}/fresh.ssl`;
+		const wsFile = `${rootA}/team.ssl-workspace`;
+		const wsAB: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-race-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootB, name: "B", primary: false, readOnly: false },
+			],
+		};
+		const wsAC: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-race-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootC, name: "C", primary: false, readOnly: false },
+			],
+		};
+		const wsABC: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-race-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootB, name: "B", primary: false, readOnly: false },
+				{ path: rootC, name: "C", primary: false, readOnly: false },
+			],
+		};
+		const wsFileBacked: Workspace = {
+			id: wsFile,
+			root: rootA,
+			name: "team",
+			workspaceFile: wsFile,
+			folders: [{ path: rootA, name: "A", primary: true, readOnly: false }],
+		};
+
+		let resolveSlowRead: ((v: { text: string; mtime: number }) => void) | null = null;
+		let deferReadPath: string | null = null;
+		let deferSettingsB = false;
+		let resolveSlowSettingsB: ((v: any) => void) | null = null;
+		let failLayoutSave = false;
+		const saveSettingsCalls: any[] = [];
+		const warnings: string[] = [];
+		const origWarn = console.warn;
+		console.warn = (...a: any[]) => warnings.push(a.map(String).join(" "));
+
+		try {
+			await withMockBackendWs(
+				(method, args) => {
+					if (method === "read") {
+						const p = String(args[0]);
+						if (deferReadPath && p === deferReadPath) {
+							return new Promise<{ text: string; mtime: number }>((res) => {
+								resolveSlowRead = res;
+							});
+						}
+						return { text: `// ${p}\n`, mtime: 10 };
+					}
+					if (method === "settings") {
+						const folder = args[0] as string | undefined;
+						if (folder === rootB && deferSettingsB) {
+							deferSettingsB = false;
+							return new Promise((res) => {
+								resolveSlowSettingsB = res;
+							});
+						}
+						if (folder === rootC) {
+							return { user: {}, workspace: {}, folder: { fontSize: 19 }, effective: { ...structuredClone(DEFAULT_SETTINGS), fontSize: 19 }, problems: [] };
+						}
+						return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
+					}
+					if (method === "saveSettings") {
+						saveSettingsCalls.push(args);
+						if (failLayoutSave) throw new Error("disk full");
+						return structuredClone(DEFAULT_SETTINGS);
+					}
+					if (method === "themes") return [];
+					if (method === "project") return { name: "A", path: `${rootA}/.ssl-studio/project.toml`, configured: false, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
+					if (method === "recent") return [];
+					if (method === "lspState") return { state: "stopped" };
+					if (method === "unsavedKept") return [];
+					if (method === "unsavedKeep") return undefined;
+					if (method === "unsavedCount") return undefined;
+					if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+					if (method === "agentThreadsList") return [];
+					return null;
+				},
+				async () => {
+					const st = await import("../src/view/state");
+					const appMod = await import("../src/view/shellEffects");
+					const { remember } = await import("../src/view/graph/canvas");
+					const { tabsKey } = await import("../src/view/editor/sessionTabs");
+					try {
+						// (a) openFile(fileB) mid-flight when workspace switches [A, B] -> [A, C] (same Primary rootA)
+						// MUST NOT open tab for fileB and MUST dispose its Monaco model.
+						st.setState((s) => {
+							s.workspace = wsAB;
+							s.groups = [{ tabs: [], active: null }];
+							s.activeGroup = 0;
+							s.dirty = {};
+							s.messages = [];
+						});
+						flush();
+						deferReadPath = fileB;
+						const openPromise = st.openFile(fileB);
+						await Bun.sleep(15);
+						await st.handleRemoteWorkspaceChange(wsAC, "reset");
+						flush();
+						deferReadPath = null;
+						resolveSlowRead!({ text: "// late B\n", mtime: 10 });
+						await openPromise;
+						flush();
+						expect(snapshot(st.state).groups[0]!.tabs).not.toContain(st.canonical(fileB));
+						expect(st.documents.has(st.canonical(fileB))).toBe(false);
+
+						// (b) Overlapping loadSettings/refreshFolderSettingsCache on [A, B] -> [A, B, C] (same key rootA):
+						// earlier slow settings(B) resolves AFTER newer settings(C) -> MUST NOT wipe C's cached fontSize=19!
+						st.setState((s) => {
+							s.workspace = wsAB;
+						});
+						flush();
+						deferSettingsB = true;
+						const slowLoad = st.loadSettings(false);
+						await Bun.sleep(15);
+						st.setState((s) => {
+							s.workspace = wsABC;
+						});
+						flush();
+						await st.loadSettings(false);
+						expect(st.effectiveSettingsForPath(fileC, wsABC).fontSize).toBe(19);
+						// Now resolve the stale earlier settings(B) with fontSize=11; newer cache for C MUST survive!
+						resolveSlowSettingsB!({
+							user: {},
+							workspace: {},
+							folder: { fontSize: 11 },
+							effective: { ...structuredClone(DEFAULT_SETTINGS), fontSize: 11 },
+							problems: [],
+						});
+						await slowLoad;
+						expect(st.effectiveSettingsForPath(fileC, wsABC).fontSize).toBe(19);
+
+						// (c) Overlapping restoreTabs on same-Primary [A, B] -> [A, C] reset:
+						// earlier restoreTabs awaiting read(fileB) resolves AFTER reset -> MUST NOT open fileB!
+						remember(tabsKey(rootA), JSON.stringify({ groups: [{ tabs: [fileB], active: fileB }], activeGroup: 0 }));
+						st.setState((s) => {
+							s.workspace = wsAB;
+							s.groups = [{ tabs: [], active: null }];
+						});
+						flush();
+						deferReadPath = fileB;
+						const staleRestore = st.restoreTabs();
+						await Bun.sleep(15);
+						remember(tabsKey(rootA), JSON.stringify({ groups: [{ tabs: [fileC], active: fileC }], activeGroup: 0 }));
+						deferReadPath = null;
+						await st.handleRemoteWorkspaceChange(wsAC, "reset");
+						resolveSlowRead!({ text: "// stale restore B\n", mtime: 10 });
+						await staleRestore;
+						flush();
+						expect(snapshot(st.state).groups[0]!.tabs).toEqual([st.canonical(fileC)]);
+						expect(st.documents.has(st.canonical(fileB))).toBe(false);
+
+						// (d) useLayoutPersistence: switch same-Primary [A, C] -> team.ssl-workspace during debounce -> 0 RPCs!
+						// Plus rejected saveSettings in error callback emits ZERO [STRICT_READ_UNTRACKED] warnings (C3-10).
+						saveSettingsCalls.length = 0;
+						const stopLayout = createRoot((d) => {
+							appMod.useLayoutPersistence(() => false, 30);
+							return d;
+						});
+						try {
+							flush();
+							st.setState((s) => {
+								s.settings = { ...snapshot(s.settings), layout: { ...snapshot(s.settings.layout), leftWidth: 344 } };
+							});
+							flush();
+							// Switch same-Primary [A, C] -> team.ssl-workspace BEFORE debounce fires!
+							await st.handleRemoteWorkspaceChange(wsFileBacked, "reset");
+							flush();
+							await Bun.sleep(60);
+							expect(saveSettingsCalls).toEqual([]);
+
+							// Trigger a real rejected saveSettings in team.ssl-workspace to verify error callback emits zero STRICT_READ_UNTRACKED!
+							failLayoutSave = true;
+							warnings.length = 0;
+							st.setState((s) => {
+								s.settings = { ...snapshot(s.settings), layout: { ...snapshot(s.settings.layout), leftWidth: 356 } };
+							});
+							flush();
+							await Bun.sleep(60);
+							expect(saveSettingsCalls.length).toBe(1);
+							expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
+							expect(warnings.filter((w) => w.includes("PRIMITIVE_IN_EFFECT_CALLBACK"))).toEqual([]);
+						} finally {
+							stopLayout();
+						}
+					} finally {
+						st.setState((s) => {
+							s.workspace = null;
+							s.groups = [{ tabs: [], active: null }];
+							s.dirty = {};
+							s.messages = [];
+						});
+						flush();
+					}
+				},
+			);
+		} finally {
+			console.warn = origWarn;
+		}
+	});
+
+	test("[STATE-04][STATE-05][REQ-03][REQ-07][STATE-09] C3-6: removeWorkspaceFolder flushes pending edits, modal prompts cancel on mid-prompt reset, and folder removal prunes recentFiles & closedTabs", async () => {
+		const rootA = "/ws/c3-rm-a";
+		const rootB = "/ws/c3-rm-b";
+		const rootC = "/ws/c3-rm-c";
+		const fileA = `${rootA}/keep.ssl`;
+		const fileB = `${rootB}/table.csv`;
+		const wsAB: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-rm-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootB, name: "B", primary: false, readOnly: false },
+			],
+		};
+		const wsA: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-rm-a",
+			folders: [{ path: rootA, name: "A", primary: true, readOnly: false }],
+		};
+		const wsAC: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-rm-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootC, name: "C", primary: false, readOnly: false },
+			],
+		};
+		const backendCalls: string[] = [];
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "read") return { text: "col1,col2\n1,2\n", mtime: 10 };
+				if (method === "removeWorkspaceFolder") {
+					backendCalls.push(`remove:${args[0]}`);
+					return wsA;
+				}
+				if (method === "setWorkspaceFolderOptions") {
+					backendCalls.push(`opts:${args[0]}`);
+					return wsAB;
+				}
+				if (method === "saveWorkspaceAs") {
+					backendCalls.push(`saveAs:${args[0]}`);
+					return { ...wsAB, id: String(args[0]), workspaceFile: String(args[0]) };
+				}
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
+				if (method === "themes") return [];
+				if (method === "project") return { name: "A", path: `${rootA}/.ssl-studio/project.toml`, configured: false, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
+				if (method === "recent") return [];
+				if (method === "lspState") return { state: "stopped" };
+				if (method === "unsavedKept") return [];
+				if (method === "unsavedKeep") return undefined;
+				if (method === "unsavedCount") return undefined;
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method === "agentThreadsList") return [];
+				return null;
+			},
+			async () => {
+				const st = await import("../src/view/state");
+				const prevChoose = chooseHandler;
+				const prevAsk = askHandler;
+				let unregPending = () => {};
+				try {
+					st.setState((s) => {
+						s.workspace = wsAB;
+						s.groups = [{ tabs: [], active: null }];
+						s.activeGroup = 0;
+						s.dirty = {};
+						s.messages = [];
+					});
+					flush();
+					await st.openFile(fileA);
+					await st.openFile(fileB);
+					flush();
+
+					// (a) Register an uncommitted inline edit in fileB (e.g. TableView cell) without marking dirty yet.
+					// removeWorkspaceFolder(rootB) MUST call commitPendingEdits() first and show Save & Remove / Discard & Remove!
+					let pendingFlushed = false;
+					unregPending = st.holdsPendingEdit(() => {
+						pendingFlushed = true;
+						st.documents.get(st.canonical(fileB))?.model.setValue("col1,col2\n1,EDITED\n");
+						st.setState((s) => {
+							s.dirty[st.canonical(fileB)] = true;
+						});
+						flush();
+					});
+					let resolveChoice: ((v: string | null) => void) | null = null;
+					let promptedOptions: string[] = [];
+					chooseHandler = (_msg, opts) => {
+						promptedOptions = opts ?? [];
+						return new Promise<string | null>((res) => {
+							resolveChoice = res;
+						});
+					};
+					const removeWithResetPromise = st.removeWorkspaceFolder(rootB);
+					await Bun.sleep(15);
+					expect(pendingFlushed).toBe(true);
+					expect(promptedOptions).toEqual(["Save & Remove", "Discard & Remove"]);
+
+					// (b) Workspace resets while modal is open -> confirming "Discard & Remove" MUST abort without backend RPC!
+					await st.handleRemoteWorkspaceChange(wsAC, "reset");
+					resolveChoice!("Discard & Remove");
+					expect(await removeWithResetPromise).toBe(false);
+					expect(backendCalls).toEqual([]);
+
+					// Also verify saveWorkspaceAs cancels cleanly when workspace resets while ask() is pending.
+					let resolveAsk: ((v: string | null) => void) | null = null;
+					askHandler = () =>
+						new Promise<string | null>((res) => {
+							resolveAsk = res;
+						});
+					const saveAsPromise = st.saveWorkspaceAs();
+					await Bun.sleep(15);
+					await st.handleRemoteWorkspaceChange(wsAB, "reset");
+					resolveAsk!(`${rootA}/stale.ssl-workspace`);
+					expect(await saveAsPromise).toBeNull();
+					expect(backendCalls).toEqual([]);
+
+					// (c) Removing rootB prunes rootB files from recentFiles() AND closedTabs!
+					unregPending();
+					unregPending = () => {};
+					chooseHandler = () => null;
+					await st.openFile(fileA);
+					await st.openFile(fileB);
+					await st.closeTab(st.canonical(fileB), 0);
+					flush();
+					expect(st.recentFiles()).toContain(st.canonical(fileB));
+					expect(st.hasClosedTabs()).toBe(true);
+
+					expect(await st.removeWorkspaceFolder(rootB)).toBe(true);
+					flush();
+					expect(st.recentFiles()).toContain(st.canonical(fileA));
+					expect(st.recentFiles()).not.toContain(st.canonical(fileB));
+					expect(st.hasClosedTabs()).toBe(false);
+				} finally {
+					unregPending();
+					chooseHandler = prevChoose;
+					askHandler = prevAsk;
+					st.setState((s) => {
+						s.workspace = null;
+						s.groups = [{ tabs: [], active: null }];
+						s.dirty = {};
+						s.messages = [];
+					});
+					flush();
+				}
+			},
+		);
+	});
+
+	test("[STATE-06][STATE-09][REQ-14][REQ-17][REQ-21][KNOB-05] C3-7: Settings, SettingsJsonEditor, CustomizationsView, and StorageLimitsSection react to same-Primary full resets and cancel stale clearUnpinned", async () => {
+		const rootA = "/ws/c3-set-a";
+		const rootB = "/ws/c3-set-b";
+		const rootC = "/ws/c3-set-c";
+		const wsAB: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-set-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootB, name: "B", primary: false, readOnly: false },
+			],
+		};
+		const wsAC: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-set-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootC, name: "C", primary: false, readOnly: false },
+			],
+		};
+		let settingsCalls = 0;
+		let settingsFileCalls = 0;
+		let customizationsCalls = 0;
+		let historyClearCalls = 0;
+		const warnings: string[] = [];
+		const origWarn = console.warn;
+		console.warn = (...a: any[]) => warnings.push(a.map(String).join(" "));
+
+		try {
+			await withMockBackendWs(
+				(method) => {
+					if (method === "settings") {
+						settingsCalls++;
+						return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
+					}
+					if (method === "settingsFile") {
+						settingsFileCalls++;
+						return { path: `${rootA}/.ssl-studio/settings.json`, exists: true, inWorkspace: true, readOnly: false, text: "{}\n" };
+					}
+					if (method === "customizations") {
+						customizationsCalls++;
+						return { instructions: [], skills: [], agents: [], prompts: [], mcpServers: [] };
+					}
+					if (method === "historyStats") {
+						return { workspaceSnapshots: 4, workspaceBytes: 1024, totalSnapshots: 4, totalBytes: 1024, pinnedSnapshots: 0 };
+					}
+					if (method === "historyClear") {
+						historyClearCalls++;
+						return 4;
+					}
+					if (method === "themes") return [];
+					if (method === "project") return { name: "A", path: `${rootA}/.ssl-studio/project.toml`, configured: false, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
+					if (method === "recent") return [];
+					if (method === "lspState") return { state: "stopped" };
+					if (method === "unsavedKept") return [];
+					if (method === "unsavedCount") return undefined;
+					if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+					if (method === "agentThreadsList") return [];
+					return null;
+				},
+				async () => {
+					const st = await import("../src/view/state");
+					const { SettingsWorkspace } = await import("../src/view/Settings");
+					const { useSettingsJsonState } = await import("../src/view/settings/SettingsJsonEditor");
+					const { CustomizationsWorkspace } = await import("../src/view/settings/CustomizationsView");
+					const { useStorageLimitsState } = await import("../src/view/settings/StorageLimitsSection");
+					const prevChoose = chooseHandler;
+					const disposers: (() => void)[] = [];
+					try {
+						st.setState((s) => {
+							s.workspace = wsAB;
+							s.centerView = "settings";
+						});
+						flush();
+
+						let storageCtrl!: ReturnType<typeof useStorageLimitsState>;
+						createRoot((d) => {
+							disposers.push(d);
+							SettingsWorkspace({ embedded: true });
+							useSettingsJsonState({ scope: "workspace", onSaved: () => {} });
+							storageCtrl = useStorageLimitsState();
+						});
+						st.setState((s) => {
+							s.centerView = "customizations";
+						});
+						createRoot((d) => {
+							disposers.push(d);
+							CustomizationsWorkspace({ embedded: true });
+						});
+						flush();
+						await Bun.sleep(30);
+
+						// Snapshot call counts BEFORE same-Primary [A, B] -> [A, C] reset (keep centerView on settings for Settings check, then customizations).
+						st.setState((s) => {
+							s.centerView = "settings";
+						});
+						flush();
+						await Bun.sleep(20);
+						const beforeSettings = settingsCalls;
+						const beforeJson = settingsFileCalls;
+						await st.handleRemoteWorkspaceChange(wsAC, "reset");
+						st.setState((s) => {
+							s.centerView = "settings";
+						});
+						flush();
+						await Bun.sleep(30);
+						expect(settingsCalls).toBeGreaterThan(beforeSettings);
+						expect(settingsFileCalls).toBeGreaterThan(beforeJson);
+
+						st.setState((s) => {
+							s.centerView = "customizations";
+						});
+						flush();
+						await Bun.sleep(20);
+						const beforeCustom = customizationsCalls;
+						await st.handleRemoteWorkspaceChange(wsAB, "reset");
+						st.setState((s) => {
+							s.centerView = "customizations";
+						});
+						flush();
+						await Bun.sleep(30);
+						expect(customizationsCalls).toBeGreaterThan(beforeCustom);
+
+						// clearUnpinned modal confirmation race on same-Primary [A, B] -> [A, C] reset:
+						// confirming "Clear unpinned" AFTER reset MUST cancel without calling backend.historyClear!
+						let resolveClearChoice: ((v: string | null) => void) | null = null;
+						chooseHandler = () =>
+							new Promise<string | null>((res) => {
+								resolveClearChoice = res;
+							});
+						const clearPromise = storageCtrl.clearUnpinned();
+						await Bun.sleep(15);
+						await st.handleRemoteWorkspaceChange(wsAC, "reset");
+						resolveClearChoice!("Clear unpinned");
+						await clearPromise;
+						expect(historyClearCalls).toBe(0);
+
+						expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
+						expect(warnings.filter((w) => w.includes("PRIMITIVE_IN_EFFECT_CALLBACK"))).toEqual([]);
+					} finally {
+						chooseHandler = prevChoose;
+						for (const d of disposers) d();
+						st.setState((s) => {
+							s.workspace = null;
+							s.centerView = "editors";
+							s.messages = [];
+						});
+						flush();
+					}
+				},
+			);
+		} finally {
+			console.warn = origWarn;
+		}
+	});
+
+	test("[REQ-07][REQ-12][KNOB-03][KNOB-04][STATE-05][STATE-09] C3-8: Git stage/unstage/commit/showChange, commands.ts manageWorkspaceFolders, and Explorer RENAME_FOLDER_LABEL abort cleanly on concurrent reset/mutation", async () => {
+		const rootA = "/ws/c3-git-a";
+		const rootB = "/ws/c3-git-b";
+		const rootC = "/ws/c3-git-c";
+		const fileB = `${rootB}/mod.ssl`;
+		const wsAB: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-git-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootB, name: "B", primary: false, readOnly: false },
+			],
+		};
+		const wsABC: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-git-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootB, name: "B", primary: false, readOnly: false },
+				{ path: rootC, name: "C", primary: false, readOnly: false },
+			],
+		};
+		const wsAC: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-git-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootC, name: "C", primary: false, readOnly: false },
+			],
+		};
+		let resolveStage: (() => void) | null = null;
+		let resolveGitBase: ((v: string) => void) | null = null;
+		const reorderCalls: string[][] = [];
+		const renameCalls: [string, any][] = [];
+		let gitRefreshCalls = 0;
+		const warnings: string[] = [];
+		const origWarn = console.warn;
+		console.warn = (...a: any[]) => warnings.push(a.map(String).join(" "));
+
+		try {
+			await withMockBackendWs(
+				(method, args) => {
+					if (method === "gitStage") {
+						return new Promise<void>((res) => {
+							resolveStage = res;
+						});
+					}
+					if (method === "gitBase") {
+						return new Promise<string>((res) => {
+							resolveGitBase = res;
+						});
+					}
+					if (method === "gitRepos") {
+						gitRefreshCalls++;
+						return [];
+					}
+					if (method === "reorderWorkspaceFolders") {
+						reorderCalls.push(args[0] as string[]);
+						return wsAB;
+					}
+					if (method === "setWorkspaceFolderOptions") {
+						renameCalls.push([String(args[0]), args[1]]);
+						return wsAB;
+					}
+					if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
+					if (method === "themes") return [];
+					if (method === "project") return { name: "A", path: `${rootA}/.ssl-studio/project.toml`, configured: false, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
+					if (method === "recent") return [];
+					if (method === "lspState") return { state: "stopped" };
+					if (method === "unsavedKept") return [];
+					if (method === "unsavedCount") return undefined;
+					if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+					if (method === "agentThreadsList") return [];
+					return null;
+				},
+				async () => {
+					const st = await import("../src/view/state");
+					const gitMod = await import("../src/view/git");
+					const reviewMod = await import("../src/view/editor/Review");
+					const cmdMod = await import("../src/view/commands");
+					const expMod = await import("../src/view/panels/Explorer");
+					const prevQp = quickPickHandler;
+					const prevAsk = askHandler;
+					try {
+						// (a) git.stage() mid-flight when workspace resets [A, B] -> [A, C]:
+						// MUST NOT refresh git or fire stale dirty-stage toast, and zero STRICT_READ_UNTRACKED!
+						st.setState((s) => {
+							s.workspace = wsAB;
+							s.dirty = { [st.canonical(fileB)]: true };
+							s.messages = [];
+						});
+						flush();
+						gitRefreshCalls = 0;
+						const stagePromise = gitMod.stage([{ path: fileB, staged: null, unstaged: "modified" }]);
+						await Bun.sleep(15);
+						await st.handleRemoteWorkspaceChange(wsAC, "reset");
+						resolveStage!();
+						await stagePromise;
+						expect(gitRefreshCalls).toBe(0);
+						expect(snapshot(st.state).messages.some((m) => m.text.includes("what is staged"))).toBe(false);
+
+						// (b) git.showChange() mid-flight when folder B is removed via live mutation -> MUST NOT open review!
+						st.setState((s) => {
+							s.workspace = wsAB;
+						});
+						flush();
+						reviewMod.closeReview();
+						const showPromise = gitMod.showChange({ path: fileB, staged: null, unstaged: "modified" }, false);
+						await Bun.sleep(15);
+						st.setState((s) => {
+							s.workspace = { ...wsAB, folders: [{ path: rootA, name: "A", primary: true, readOnly: false }] };
+						});
+						flush();
+						resolveGitBase!("// old\n");
+						await showPromise;
+						expect(reviewMod.review()).toBeNull();
+
+						// (c) commands.ts manageWorkspaceFoldersCommand reorder cancels if another tab adds folder C mid-QuickPick!
+						st.setState((s) => {
+							s.workspace = wsAB;
+						});
+						flush();
+						let qpStep = 0;
+						let resolveActionQp: ((v: string | null) => void) | null = null;
+						quickPickHandler = () => {
+							qpStep++;
+							if (qpStep === 1) return rootA; // Pick folder A
+							return new Promise<string | null>((res) => {
+								resolveActionQp = res;
+							});
+						};
+						const managePromise = cmdMod.manageWorkspaceFoldersCommand();
+						await Bun.sleep(15);
+						// Another tab adds folder C while action QuickPick is open!
+						st.setState((s) => {
+							s.workspace = wsABC;
+						});
+						flush();
+						resolveActionQp!("down");
+						await managePromise;
+						expect(reorderCalls).toEqual([]);
+
+						// (d) Explorer RENAME_FOLDER_LABEL cancels if workspace resets while ask() is pending!
+						st.setState((s) => {
+							s.workspace = wsAB;
+						});
+						flush();
+						let resolveRenameAsk: ((v: string | null) => void) | null = null;
+						askHandler = () =>
+							new Promise<string | null>((res) => {
+								resolveRenameAsk = res;
+							});
+						const renamePromise = expMod.renameFolderLabel(rootB);
+						await Bun.sleep(15);
+						await st.handleRemoteWorkspaceChange(wsAC, "reset");
+						resolveRenameAsk!("New Name For Gone B");
+						await renamePromise;
+						expect(renameCalls).toEqual([]);
+
+						expect(warnings.filter((w) => w.includes("STRICT_READ_UNTRACKED"))).toEqual([]);
+						expect(warnings.filter((w) => w.includes("PRIMITIVE_IN_EFFECT_CALLBACK"))).toEqual([]);
+					} finally {
+						quickPickHandler = prevQp;
+						askHandler = prevAsk;
+						reviewMod.closeReview();
+						st.setState((s) => {
+							s.workspace = null;
+							s.dirty = {};
+							s.messages = [];
+						});
+						flush();
+					}
+				},
+			);
+		} finally {
+			console.warn = origWarn;
+		}
+	});
+
+	test("[REQ-03][REQ-18][STATE-06][STATE-09][ERR-09] C3-P2-1: view addWorkspaceFolder, setPrimaryFolder, renameWorkspaceFolder, and reorderWorkspaceFolders abort cleanly on mid-prompt/mid-flush/mid-RPC workspace reset", async () => {
+		const rootA = "/ws/c3-p2-a";
+		const rootB = "/ws/c3-p2-b";
+		const rootC = "/ws/c3-p2-c";
+		const wsAB: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-p2-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootB, name: "B", primary: false, readOnly: false },
+			],
+		};
+		const wsOther: Workspace = {
+			id: rootC,
+			root: rootC,
+			name: "c3-p2-c",
+			folders: [{ path: rootC, name: "C", primary: true, readOnly: false }],
+		};
+
+		const addCalls: any[] = [];
+		const optCalls: any[] = [];
+		let resolveDebugSave: (() => void) | null = null;
+		let deferDebugSave = false;
+		let resolveRenameRpc: ((v: Workspace) => void) | null = null;
+		let resolveReorderRpc: ((v: Workspace) => void) | null = null;
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "addWorkspaceFolder") {
+					addCalls.push(args);
+					return wsAB;
+				}
+				if (method === "setWorkspaceFolderOptions") {
+					optCalls.push(args);
+					if ((args[1] as any)?.name) {
+						return new Promise<Workspace>((res) => {
+							resolveRenameRpc = res;
+						});
+					}
+					return wsAB;
+				}
+				if (method === "reorderWorkspaceFolders") {
+					return new Promise<Workspace>((res) => {
+						resolveReorderRpc = res;
+					});
+				}
+				if (method === "debugPersistedSave") {
+					if (deferDebugSave) {
+						deferDebugSave = false;
+						return new Promise<void>((res) => {
+							resolveDebugSave = res;
+						});
+					}
+					return undefined;
+				}
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
+				if (method === "themes") return [];
+				if (method === "project") return { name: "C", path: `${rootC}/.ssl-studio/project.toml`, configured: false, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
+				if (method === "recent") return [];
+				if (method === "lspState") return { state: "stopped" };
+				if (method === "unsavedKept") return [];
+				if (method === "unsavedCount") return undefined;
+				if (method === "agentThreadsList") return [];
+				return null;
+			},
+			async () => {
+				const st = await import("../src/view/state");
+				const dbg = await import("../src/view/debug/store");
+				const prevAsk = askHandler;
+				try {
+					// (a) Browser addWorkspaceFolder() with deferred ask() + mid-prompt reset -> returns null, 0 RPCs, wsOther intact!
+					st.setState((s) => {
+						s.workspace = wsAB;
+						s.messages = [];
+					});
+					flush();
+					let resolveAddAsk: ((v: string | null) => void) | null = null;
+					askHandler = () =>
+						new Promise<string | null>((res) => {
+							resolveAddAsk = res;
+						});
+					const addPromise = st.addWorkspaceFolder();
+					await Bun.sleep(15);
+					await st.handleRemoteWorkspaceChange(wsOther, "reset");
+					resolveAddAsk!("/ws/late-folder");
+					expect(await addPromise).toBeNull();
+					expect(addCalls).toEqual([]);
+					expect(snapshot(st.state).workspace?.root).toBe(rootC);
+
+					// (b) setPrimaryFolder(rootB) with mid-flush reset -> returns false, 0 setWorkspaceFolderOptions RPCs!
+					st.setState((s) => {
+						s.workspace = wsAB;
+					});
+					flush();
+					dbg.syncDebugWorkspace(st.canonical(rootA), rootA, false, rootA);
+					await Bun.sleep(20);
+					dbg.addWatch("nPending");
+					deferDebugSave = true;
+					const primaryPromise = st.setPrimaryFolder(rootB);
+					await Bun.sleep(15);
+					await st.handleRemoteWorkspaceChange(wsOther, "reset");
+					resolveDebugSave?.();
+					expect(await primaryPromise).toBe(false);
+					expect(optCalls).toEqual([]);
+					expect(snapshot(st.state).workspace?.root).toBe(rootC);
+
+					// (c) renameWorkspaceFolder & reorderWorkspaceFolders mid-RPC reset -> return false and NEVER clobber wsOther!
+					st.setState((s) => {
+						s.workspace = wsAB;
+					});
+					flush();
+					const renamePromise = st.renameWorkspaceFolder(rootB, "StaleB");
+					await Bun.sleep(15);
+					await st.handleRemoteWorkspaceChange(wsOther, "reset");
+					resolveRenameRpc!({
+						...wsAB,
+						folders: [
+							{ path: rootA, name: "A", primary: true, readOnly: false },
+							{ path: rootB, name: "StaleB", primary: false, readOnly: false },
+						],
+					});
+					expect(await renamePromise).toBe(false);
+					expect(snapshot(st.state).workspace?.root).toBe(rootC);
+
+					st.setState((s) => {
+						s.workspace = wsAB;
+					});
+					flush();
+					const reorderPromise = st.reorderWorkspaceFolders([rootB, rootA]);
+					await Bun.sleep(15);
+					await st.handleRemoteWorkspaceChange(wsOther, "reset");
+					resolveReorderRpc!({
+						...wsAB,
+						folders: [
+							{ path: rootB, name: "B", primary: false, readOnly: false },
+							{ path: rootA, name: "A", primary: true, readOnly: false },
+						],
+					});
+					expect(await reorderPromise).toBe(false);
+					expect(snapshot(st.state).workspace?.root).toBe(rootC);
+				} finally {
+					askHandler = prevAsk;
+					dbg.syncDebugWorkspace(null, null);
+					st.setState((s) => {
+						s.workspace = null;
+						s.messages = [];
+					});
+					flush();
+				}
+			},
+		);
+	});
+
+	test("[REQ-17][STATE-09] C3-P2-2: saveSetting and SettingsJsonEditor.saveJson ignore stale resolutions/rejections across same-Primary full resets ([A, B] -> [A, C])", async () => {
+		const rootA = "/ws/c3-save-a";
+		const rootB = "/ws/c3-save-b";
+		const rootC = "/ws/c3-save-c";
+		const fileB = `${rootB}/old.ssl`;
+		const wsAB: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-save-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootB, name: "B", primary: false, readOnly: false },
+			],
+		};
+		const wsAC: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-save-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootC, name: "C", primary: false, readOnly: false },
+			],
+		};
+
+		let currentDiskFontSize = 13;
+		let settingsReadsAfterReset = 0;
+		let countingReads = false;
+		let resolveSaveSetting: ((v: Settings) => void) | null = null;
+		let rejectSaveSetting: ((e: Error) => void) | null = null;
+		let resolveSaveJsonFile: ((v: { strippedUserOnly: string[] }) => void) | null = null;
+		let saveSettingMode: "resolve" | "reject" = "resolve";
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "saveSettings") {
+					return new Promise<Settings>((res, rej) => {
+						if (saveSettingMode === "resolve") resolveSaveSetting = res;
+						else rejectSaveSetting = rej;
+					});
+				}
+				if (method === "saveSettingsFile") {
+					return new Promise<{ strippedUserOnly: string[] }>((res) => {
+						resolveSaveJsonFile = res;
+					});
+				}
+				if (method === "settingsFile") {
+					return { path: `${rootB}/.ssl-studio/settings.json`, exists: true, inWorkspace: true, readOnly: false, text: "{\n  \"fontSize\": 18\n}\n" };
+				}
+				if (method === "settings") {
+					if (countingReads) settingsReadsAfterReset++;
+					return {
+						user: {},
+						workspace: { fontSize: currentDiskFontSize },
+						folder: {},
+						effective: { ...structuredClone(DEFAULT_SETTINGS), fontSize: currentDiskFontSize },
+						problems: [],
+					};
+				}
+				if (method === "themes") return [];
+				if (method === "project") return { name: "A", path: `${rootA}/.ssl-studio/project.toml`, configured: false, docs: "docs", schema: "schema", plans: "design", code: "src", tests: "tests" };
+				if (method === "recent") return [];
+				if (method === "lspState") return { state: "stopped" };
+				if (method === "unsavedKept") return [];
+				if (method === "unsavedCount") return undefined;
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method === "agentThreadsList") return [];
+				return null;
+			},
+			async () => {
+				const st = await import("../src/view/state");
+				const { useSettingsJsonState } = await import("../src/view/settings/SettingsJsonEditor");
+				const prevSettings = structuredClone(snapshot(st.state).settings);
+				let disposeJson = () => {};
+				try {
+					// (a) Stale folder saveSetting({ fontSize: 18 }, "folder", rootB) resolves AFTER same-Primary reset [A, B] -> [A, C]:
+					// MUST NOT cache removed rootB or alter wsAC's fontSize (13)!
+					st.setState((s) => {
+						s.workspace = wsAB;
+						s.messages = [];
+					});
+					flush();
+					saveSettingMode = "resolve";
+					const staleFolderSave = st.saveSetting({ fontSize: 18 }, "folder", rootB);
+					await Bun.sleep(15);
+					currentDiskFontSize = 13;
+					await st.handleRemoteWorkspaceChange(wsAC, "reset");
+					flush();
+					resolveSaveSetting!({ ...structuredClone(DEFAULT_SETTINGS), fontSize: 18 });
+					await staleFolderSave;
+					flush();
+					expect(st.effectiveSettingsForPath(fileB, wsAB).fontSize).toBe(13);
+					expect(snapshot(st.state).settings.fontSize).toBe(13);
+
+					// (b) Stale rejected workspace saveSetting in [A, B] rejects AFTER same-Primary reset to [A, C] (fontSize: 15):
+					// MUST NOT flip settingFailed or trigger a rollback read against wsAC!
+					st.setState((s) => {
+						s.workspace = wsAB;
+					});
+					flush();
+					saveSettingMode = "reject";
+					const staleFailedSave = st.saveSetting({ fontSize: 22 }, "workspace");
+					await Bun.sleep(15);
+					currentDiskFontSize = 15;
+					await st.handleRemoteWorkspaceChange(wsAC, "reset");
+					flush();
+					settingsReadsAfterReset = 0;
+					countingReads = true;
+					rejectSaveSetting!(new Error("simulated stale write error"));
+					await staleFailedSave;
+					countingReads = false;
+					expect(settingsReadsAfterReset).toBe(0);
+					expect(snapshot(st.state).settings.fontSize).toBe(15);
+
+					// (c) SettingsJsonEditor.saveJson for folder rootB resolves AFTER same-Primary reset [A, B] -> [A, C]:
+					// MUST NOT invoke onSaved or emit a stale "Saved Folder settings.json." toast into wsAC!
+					st.setState((s) => {
+						s.workspace = wsAB;
+						s.messages = [];
+					});
+					flush();
+					let onSavedCalls = 0;
+					let jsonCtrl!: ReturnType<typeof useSettingsJsonState>;
+					createRoot((d) => {
+						disposeJson = d;
+						jsonCtrl = useSettingsJsonState({
+							scope: "folder",
+							folderRoot: rootB,
+							onSaved: () => {
+								onSavedCalls++;
+							},
+						});
+					});
+					flush();
+					await Bun.sleep(25);
+					const saveJsonPromise = jsonCtrl.saveJson();
+					await Bun.sleep(15);
+					await st.handleRemoteWorkspaceChange(wsAC, "reset");
+					st.setState((s) => {
+						s.messages = [];
+					});
+					flush();
+					resolveSaveJsonFile!({ strippedUserOnly: [] });
+					await saveJsonPromise;
+					expect(onSavedCalls).toBe(0);
+					expect(snapshot(st.state).messages.some((m) => m.text.includes("Saved Folder settings.json"))).toBe(false);
+				} finally {
+					disposeJson();
+					st.setState((s) => {
+						s.workspace = null;
+						s.settings = prevSettings;
+						s.messages = [];
+					});
+					flush();
+				}
+			},
+		);
+	});
+
+	test("[REQ-03][STATE-09] C3-P3-1: openFile still opens external paths outside workspaceFolders while aborting in-workspace paths whose folder was removed mid-read", async () => {
+		const rootA = "/ws/c3-ext-a";
+		const rootB = "/ws/c3-ext-b";
+		const fileB = `${rootB}/dropped.ssl`;
+		const externalFile = "/external/symlink-target.ssl";
+		const wsAB: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-ext-a (Workspace)",
+			folders: [
+				{ path: rootA, name: "A", primary: true, readOnly: false },
+				{ path: rootB, name: "B", primary: false, readOnly: false },
+			],
+		};
+		const wsA: Workspace = {
+			id: rootA,
+			root: rootA,
+			name: "c3-ext-a",
+			folders: [{ path: rootA, name: "A", primary: true, readOnly: false }],
+		};
+
+		let resolveSlowB: ((v: { text: string; mtime: number }) => void) | null = null;
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "read") {
+					const p = String(args[0]);
+					if (p === fileB) {
+						return new Promise<{ text: string; mtime: number }>((res) => {
+							resolveSlowB = res;
+						});
+					}
+					return { text: `// ${p}\n`, mtime: 42 };
+				}
+				if (method === "settings") return { user: {}, workspace: {}, folder: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
+				if (method === "themes") return [];
+				if (method === "recent") return [];
+				if (method === "unsavedCount") return undefined;
+				return null;
+			},
+			async () => {
+				const st = await import("../src/view/state");
+				try {
+					st.setState((s) => {
+						s.workspace = wsAB;
+						s.groups = [{ tabs: [], active: null }];
+						s.activeGroup = 0;
+						s.dirty = {};
+						s.messages = [];
+					});
+					flush();
+
+					// (a) External path (not inside startWs) opens normally when no workspace reset occurred.
+					await st.openFile(externalFile);
+					flush();
+					expect(snapshot(st.state).groups[0]!.tabs).toContain(st.canonical(externalFile));
+					expect(st.documents.has(st.canonical(externalFile))).toBe(true);
+					await st.closeTab(st.canonical(externalFile), 0, { discard: true, pinned: true });
+
+					// (b) In-workspace fileB whose owning folder B is removed via live mutation mid-read MUST abort and dispose its model
+					// while surviving folder A tabs stay open!
+					const fileA = `${rootA}/keep.ssl`;
+					await st.openFile(fileA);
+					flush();
+					const openBPromise = st.openFile(fileB);
+					await Bun.sleep(15);
+					await st.handleRemoteWorkspaceChange(wsA, "mutation");
+					flush();
+					resolveSlowB!({ text: "// dropped B\n", mtime: 42 });
+					await openBPromise;
+					flush();
+					expect(snapshot(st.state).groups[0]!.tabs).not.toContain(st.canonical(fileB));
+					expect(st.documents.has(st.canonical(fileB))).toBe(false);
+					expect(snapshot(st.state).groups[0]!.tabs).toContain(st.canonical(fileA));
+				} finally {
+					await st.closeTab(st.canonical(`${rootA}/keep.ssl`), 0, { discard: true, pinned: true });
+					st.setState((s) => {
+						s.workspace = null;
+						s.groups = [{ tabs: [], active: null }];
+						s.dirty = {};
+						s.messages = [];
 					});
 					flush();
 				}

@@ -953,7 +953,7 @@ describe("Keyboard Routing, Shortcuts & B3/Q4 [REQ-02][REQ-03][REQ-10][KNOB-01][
 			const inSearchTarget = Object.assign(new FakeEl(), {
 				tagName: "INPUT",
 				closest(sel: string) {
-					if (sel === '[data-panel="search"]') return {};
+					if (sel.split(",").some((part) => part.trim() === '[data-panel="search"]')) return {};
 					return null;
 				},
 			});

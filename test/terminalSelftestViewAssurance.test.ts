@@ -1735,8 +1735,9 @@ describe("Integrated Terminal & Self-Test — 27-Theme CSS AA, Commands & Source
 
 	test("[REQ-05][REQ-06][REQ-18][CTR-12] Q5/B6/B8: commands, menu bar, focus return, listbox roving tabindex, and source invariants", () => {
 		const cmdSrc = readSrc("src/view/commands.ts");
-		expect(cmdSrc).toContain('"ctrl+`": "terminal"');
-		expect(cmdSrc).toContain('"ctrl+shift+`": "terminal-new"');
+		const keysSrc = readSrc("src/view/keys.ts");
+		expect(keysSrc).toContain('"ctrl+`": "terminal"');
+		expect(keysSrc).toContain('"ctrl+shift+`": "terminal-new"');
 		expect(cmdSrc).toContain("shouldTerminalAllowShellCommand");
 		// Q5: toggleTerminal returns focus to editor when hiding bottom panel
 		const toggleIdx = cmdSrc.indexOf("const toggleTerminal =");

@@ -61,6 +61,8 @@ function spawnWindow(target?: string | string[]) {
 			},
 			emit: (event, payload) => {
 				if (!rpcReady) return;
+				// Each desktop window owns an isolated backend instance; skip echoing its own settings/customizations mutations back to itself.
+				if (event === "settingsChanged" || event === "customizationsChanged") return;
 				try {
 					rpc.send.event({ event, payload });
 				} catch {

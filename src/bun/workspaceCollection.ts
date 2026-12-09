@@ -821,9 +821,24 @@ export class WorkspaceCollection {
 			let settingsToWrite: Partial<Settings> = workspaceSettings ? (stripUserOnly(workspaceSettings as Record<string, unknown>) as Partial<Settings>) : {};
 			if (!workspaceSettings && this._workspaceFile) {
 				const prev = await this.readWorkspaceFileSettings();
+				if (prev.wrong && fileKey(resolvedFile) === fileKey(this._workspaceFile)) {
+					throw new Error(
+						`Workspace file "${basename(resolvedFile)}" ${prev.wrong}. Fix it by hand or save to a different file name.`,
+					);
+				}
 				settingsToWrite = stripUserOnly(prev.held) as Partial<Settings>;
 			}
 			await workspaceFileSaves.run(fileKey(resolvedFile), async () => {
+				// Refuse to overwrite an existing corrupt workspace file on disk (ERR-07).
+				if (existsSync(resolvedFile)) {
+					try {
+						parseWorkspaceFile(await Bun.file(resolvedFile).text(), resolvedFile);
+					} catch (e: any) {
+						throw new Error(
+							`Workspace file "${basename(resolvedFile)}" could not be read (${String(e?.message ?? e)}). Fix it by hand or save to a different file name.`,
+						);
+					}
+				}
 				// Clear cached rawPaths so relative paths compute freshly against the new file directory.
 				this._rawPaths.clear();
 				const text = serializeWorkspaceFile(resolvedFile, this.toWorkspace().folders!, settingsToWrite, {

@@ -18,6 +18,7 @@ import {
 	type DebugParamInput,
 	type DebugPersistedState,
 	type DebugScope,
+	type DebugServerAuthMode,
 	type DebugSessionState,
 	type DebugSqlEvent,
 	type DebugTargetKind,
@@ -29,7 +30,7 @@ import { baseName, isInside, resolvePath } from "../../shared/paths";
 import type { Workspace } from "../../shared/protocol";
 import { backend, on } from "../backend";
 import { ask, choose } from "../dialogs";
-import { activePath, canonical, documents, isInsideWorkspace, isUntitled, notify, openFile, pathChanges, save, setState, state, workspaceFolders } from "../state";
+import { activePath, canonical, documents, isInsideWorkspace, isUntitled, notify, openFile, pathChanges, save, setState, state, workspaceFolders, workspaceResetEpoch } from "../state";
 
 export type DebugConsoleTab = "console" | "result" | "sql" | "diff";
 
@@ -75,6 +76,8 @@ export type DebugUiState = {
 	checkingHealth: boolean;
 	/** Incremented whenever workspace persisted state finishes hydrating. */
 	hydrationVersion: number;
+	/** Incremented on every full workspace switch/close/same-Primary reset so panel local edit caches clear cleanly (C3-D5). */
+	workspaceResetVersion: number;
 };
 
 function idleSession(): DebugSessionState {
@@ -100,6 +103,7 @@ let activeWorkspaceCanon: string | null = null;
 let activeWorkspaceRaw: string | null = null;
 let activeWorkspaceId: string | null = null;
 let hydrateSeq = 0;
+let wsEpochCounter = 0;
 let hydratingWorkspace = false;
 let hydratePendingPersist = false;
 let bpEpoch = 0;
@@ -155,9 +159,15 @@ export function isDebugLaunchPending(): boolean {
 	return launchPending();
 }
 
+/** Monotonic epoch bumped on every full debug workspace reset/close or rollback (guards async modals & pickers; C3-D2). */
+export function debugWorkspaceEpoch(): number {
+	return wsEpochCounter;
+}
+
 // Runtime-only credential bound to the exact normalized URL + auth mode (never persisted!).
 type BoundSecret = { secret: string; normalizedUrl: string; authMode: string };
 let boundAuthSecret: BoundSecret | null = null;
+let authSecretSeq = 0;
 const confirmedNonProdUrls = new Set<string>();
 const [secretVersion, setSecretVersion] = createSignal(0);
 
@@ -188,17 +198,24 @@ export const [debug, setDebug] = createStore<DebugUiState>({
 	health: null,
 	checkingHealth: false,
 	hydrationVersion: 0,
+	workspaceResetVersion: 0,
 });
 
-function currentBridgeKey(): { normalizedUrl: string; authMode: string } | null {
+function currentBridgeTarget(): { normalizedUrl: string; authMode: DebugServerAuthMode } | null {
 	const rawUrl = snapshot(state).settings.debugServerUrl?.trim() ?? "";
+	if (!rawUrl) return null;
 	const authMode = snapshot(state).settings.debugServerAuthMode ?? "none";
-	if (!rawUrl || authMode === "none") return null;
 	try {
 		return { normalizedUrl: validateDebugServerUrl(rawUrl), authMode };
 	} catch {
 		return null;
 	}
+}
+
+function currentBridgeKey(): { normalizedUrl: string; authMode: string } | null {
+	const target = currentBridgeTarget();
+	if (!target || target.authMode === "none") return null;
+	return target;
 }
 
 function getBoundSessionSecret(normalizedUrl: string, authMode: string): string {
@@ -233,13 +250,28 @@ export function setSessionAuthSecret(secret: string, normalizedUrl?: string, aut
 	} else {
 		boundAuthSecret = { secret: clean, normalizedUrl: key.normalizedUrl, authMode: key.authMode };
 	}
+	authSecretSeq++;
 	setSecretVersion((n) => n + 1);
 }
 
 export function clearSessionAuthSecret() {
 	boundAuthSecret = null;
 	confirmedNonProdUrls.clear();
+	authSecretSeq++;
 	setSecretVersion((n) => n + 1);
+}
+
+/** Clears cached credentials ONLY when they still match the failing `(normalizedUrl, authMode, expectedSecret)` (C3-D1, P2-D1). */
+function clearBoundSessionSecretFor(normalizedUrl: string, authMode: string, expectedSecret?: string) {
+	if (!boundAuthSecret) return;
+	if (
+		boundAuthSecret.normalizedUrl === normalizedUrl &&
+		boundAuthSecret.authMode === authMode &&
+		(expectedSecret === undefined || boundAuthSecret.secret === expectedSecret)
+	) {
+		boundAuthSecret = null;
+		setSecretVersion((n) => n + 1);
+	}
 }
 
 /** True when a path is a standalone `.sql` or `.sql.txt` file. */
@@ -573,7 +605,10 @@ function startWorkspaceHydration(seq: number, canonRoot: string, rawRoot: string
 			const rawBps = Array.isArray(persisted.breakpoints) ? persisted.breakpoints : [];
 			const rawWatches = Array.isArray(persisted.watches) ? persisted.watches : [];
 			const rawParams = persisted.recentParams && typeof persisted.recentParams === "object" ? persisted.recentParams : {};
-			const insideWs = (p: string) => isInside(rawRoot, p) || isInsideWorkspace(p, snapshot(state).workspace);
+			const insideWs = (p: string) => {
+				const curWs = snapshot(state).workspace;
+				return curWs ? isInsideWorkspace(p, curWs) : isInside(rawRoot, p);
+			};
 			const safeParams: Record<string, DebugParamInput[]> = {};
 			for (const [k, v] of Object.entries(rawParams)) {
 				if (!Array.isArray(v)) continue;
@@ -635,7 +670,33 @@ function startWorkspaceHydration(seq: number, canonRoot: string, rawRoot: string
 			bpClearedAllDuringHydrate = false;
 			bpRemovedDuringHydrate.clear();
 			watchesRemovedDuringHydrate.clear();
-			pushBreakpointsToBackend(snapshot(debug).breakpoints);
+			const hydratedBps = snapshot(debug).breakpoints;
+			if (hydratedBps.length > 0 && !isDebugSessionActive()) {
+				// Avoid overwriting live DAP adapter-snapped breakpoints when a second/reloaded browser tab hydrates (C3-D7).
+				if (typeof backend.debugState === "function") {
+					void Promise.resolve(backend.debugState())
+						.then((liveState) => {
+							if (seq !== hydrateSeq || activeWorkspaceCanon !== canonRoot) return;
+							const isLive =
+								liveState &&
+								(liveState.phase === "launching" ||
+									liveState.phase === "running" ||
+									liveState.phase === "paused" ||
+									liveState.phase === "replaying") &&
+								(!liveState.targetPath || insideWs(liveState.targetPath));
+							if (!isLive && !isDebugSessionActive()) {
+								pushBreakpointsToBackend(snapshot(debug).breakpoints);
+							}
+						})
+						.catch(() => {
+							if (seq === hydrateSeq && activeWorkspaceCanon === canonRoot && !isDebugSessionActive()) {
+								pushBreakpointsToBackend(snapshot(debug).breakpoints);
+							}
+						});
+				} else {
+					pushBreakpointsToBackend(hydratedBps);
+				}
+			}
 			if (shouldPersistMerged) void persistWorkspaceDebugState();
 		},
 		() => {
@@ -652,7 +713,7 @@ function startWorkspaceHydration(seq: number, canonRoot: string, rawRoot: string
 	);
 }
 
-export function syncDebugWorkspace(canonRoot: string | null, rawRoot?: string | null, force = false, workspaceId?: string | null) {
+export function syncDebugWorkspace(canonRoot: string | null, rawRoot?: string | null, force: boolean | "rollback" = false, workspaceId?: string | null) {
 	ensurePathChangeHooks();
 	const nextId = workspaceId ?? rawRoot ?? null;
 	if (canonRoot === activeWorkspaceCanon && !force) {
@@ -661,9 +722,10 @@ export function syncDebugWorkspace(canonRoot: string | null, rawRoot?: string | 
 		if (nextId) activeWorkspaceId = nextId;
 		return;
 	}
-	if (canonRoot === activeWorkspaceCanon && force) {
-		// Same-folder reopen or rollback: backend DebugManager wiped breakpoints via workspaceChanged();
-		// restart hydration if an earlier load against the closed DebugStateStore was still in flight.
+	if (canonRoot === activeWorkspaceCanon && force === "rollback") {
+		// Failed folder-switch rollback: backend DebugManager wiped breakpoints via workspaceChanged();
+		// clear active session, prune against current workspace, and re-push valid breakpoints.
+		wsEpochCounter++;
 		bpEpoch++;
 		bpFileSeq.clear();
 		bpPendingCount.clear();
@@ -682,11 +744,13 @@ export function syncDebugWorkspace(canonRoot: string | null, rawRoot?: string | 
 			s.scopes = [];
 			s.variables = {};
 			s.expandedRefs = {};
+			s.watchResults = {};
 			s.checkingHealth = false;
 		});
 		if (canonRoot && rawRoot) {
 			activeWorkspaceRaw = rawRoot;
 			activeWorkspaceId = nextId ?? rawRoot;
+			pruneDebugStateForWorkspace(snapshot(state).workspace, false);
 			if (hydratingWorkspace) {
 				const seq = ++hydrateSeq;
 				startWorkspaceHydration(seq, canonRoot, rawRoot);
@@ -696,9 +760,12 @@ export function syncDebugWorkspace(canonRoot: string | null, rawRoot?: string | 
 		}
 		return;
 	}
+	// Workspace switch OR same-key full reset (`force === true`, e.g. untitled [A, B] -> [A] / [A, C] or A -> A):
+	// wipe all transient & stale-root debug state and re-hydrate cleanly against the new workspace folders (C3-1).
 	activeWorkspaceCanon = canonRoot;
 	activeWorkspaceRaw = rawRoot ?? null;
 	activeWorkspaceId = nextId;
+	wsEpochCounter++;
 	const seq = ++hydrateSeq;
 	hydratingWorkspace = false;
 	hydratePendingPersist = false;
@@ -749,6 +816,7 @@ export function syncDebugWorkspace(canonRoot: string | null, rawRoot?: string | 
 		s.selectedProcedureTopLevelPath = null;
 		s.health = null;
 		s.checkingHealth = false;
+		s.workspaceResetVersion += 1;
 	});
 	if (!canonRoot || !rawRoot) return;
 	startWorkspaceHydration(seq, canonRoot, rawRoot);
@@ -928,6 +996,7 @@ function reconcileSessionSnapshot(next: DebugSessionState | null | undefined) {
 		s.scopes = [];
 		s.variables = {};
 		s.expandedRefs = {};
+		s.watchResults = {};
 	});
 }
 
@@ -1075,13 +1144,29 @@ function ensurePathChangeHooks() {
 		});
 		persistWorkspaceDebugState();
 		if (typeof backend.debugSetBreakpoints === "function") {
-			for (const oldPath of touchedOld) {
-				void sendBreakpointsForPath(oldPath, []);
-			}
-			for (const newPath of touchedNew) {
-				const list = nextBps.filter((b) => canonical(b.path) === canonical(newPath));
-				void sendBreakpointsForPath(newPath, list);
-			}
+			// Skip clearing oldPath when a case-only rename collides on canonical() (macOS/Windows),
+			// serialize clears before sets, guard workspace switches (`bpEpoch`) and concurrent edits
+			// on `newPath`, and chain into `lastBpSyncPromise` so launches wait for rename sync (C3-D6, P2-D2).
+			const myBpEpoch = bpEpoch;
+			const touchedNewCanon = new Set([...touchedNew].map((p) => canonical(p)));
+			const oldToClear = [...touchedOld].filter((p) => !touchedNewCanon.has(canonical(p)));
+			const newTargets = [...touchedNew].map((newPath) => {
+				const canonNew = canonical(newPath);
+				return { newPath, canonNew, startSeq: bpFileSeq.get(canonNew) ?? 0 };
+			});
+			const renameSyncPromise = (async () => {
+				for (const oldPath of oldToClear) {
+					if (myBpEpoch !== bpEpoch) return;
+					await sendBreakpointsForPath(oldPath, []);
+				}
+				for (const { newPath, canonNew, startSeq } of newTargets) {
+					if (myBpEpoch !== bpEpoch) return;
+					if ((bpFileSeq.get(canonNew) ?? 0) !== startSeq) continue;
+					const liveList = snapshot(debug).breakpoints.filter((b) => canonical(b.path) === canonNew);
+					await sendBreakpointsForPath(newPath, liveList);
+				}
+			})();
+			lastBpSyncPromise = Promise.all([lastBpSyncPromise, renameSyncPromise.catch(() => undefined)]).then(() => undefined);
 		}
 	});
 
@@ -1273,6 +1358,8 @@ on("debug", (event: DebugEvent) => {
 				return;
 			} else if (next.phase === "launching") {
 				acceptedSessionId = next.sessionId;
+			} else if (next.phase === "idle") {
+				acceptedSessionId = null;
 			}
 			debugStateSeq++;
 			const prev = snapshot(debug).session;
@@ -1398,13 +1485,17 @@ export async function setBreakpointEnabled(bp: DebugBreakpoint, enabled: boolean
 export async function editBreakpointDetails(path: string, line: number, kind: "condition" | "logMessage") {
 	if (!isDebuggableFile(path)) return;
 	const wsEpoch = hydrateSeq;
+	const startResetEpoch = workspaceResetEpoch();
+	const startDbgEpoch = wsEpochCounter;
 	const canonPath = canonical(path);
 	const before = snapshot(debug).breakpoints.filter((b) => canonical(b.path) === canonPath);
 	const initialBp = before.find((b) => b.line === line);
 	const title = kind === "condition" ? `Breakpoint condition on line ${line}` : `Logpoint message on line ${line}`;
 	const initial = kind === "condition" ? (initialBp?.condition ?? "") : (initialBp?.logMessage ?? "");
 	const answer = await ask(title, initial);
-	if (answer === null || wsEpoch !== hydrateSeq) return;
+	if (answer === null || wsEpoch !== hydrateSeq || workspaceResetEpoch() !== startResetEpoch || wsEpochCounter !== startDbgEpoch) return;
+	const curWs = snapshot(state).workspace;
+	if (!curWs || !isInsideWorkspace(path, curWs)) return;
 	// Re-snapshot breakpoints after the async prompt so concurrent DAP verifications or line edits aren't overwritten.
 	const current = snapshot(debug).breakpoints.filter((b) => canonical(b.path) === canonPath);
 	const existing = (initialBp ? current.find((b) => b.id === initialBp.id) : undefined) ?? current.find((b) => b.line === line);
@@ -1497,6 +1588,49 @@ export async function clearAllBreakpoints() {
 	await Promise.all(paths.map((p) => sendBreakpointsForPath(p, [])));
 }
 
+/** Prompts to clear all breakpoints in the active workspace, aborting if the workspace switches, resets, or closes while open (C3-D2). */
+export async function confirmClearAllBreakpoints(): Promise<boolean> {
+	const startWs = snapshot(state).workspace;
+	if (!startWs) {
+		notify("Open a folder first.");
+		return false;
+	}
+	const count = snapshot(debug).breakpoints.length;
+	if (!count) {
+		notify("No breakpoints set.");
+		return false;
+	}
+	const startResetEpoch = workspaceResetEpoch();
+	const startDbgEpoch = wsEpochCounter;
+	const startKey = startWs.id ?? startWs.root;
+	const CLEAR = "Remove All";
+	const label = count === 1 ? "Remove the 1 breakpoint in this workspace?" : `Remove all ${count} breakpoints in this workspace?`;
+	if ((await choose(label, [CLEAR], { danger: CLEAR })) !== CLEAR) return false;
+	const curWs = snapshot(state).workspace;
+	if (!curWs || workspaceResetEpoch() !== startResetEpoch || wsEpochCounter !== startDbgEpoch || (curWs.id ?? curWs.root) !== startKey) {
+		return false;
+	}
+	await clearAllBreakpoints();
+	return true;
+}
+
+/** Prompts to add a watch expression, aborting if the workspace switches, resets, or closes while open (C3-D2). */
+export async function promptAddWatch(): Promise<boolean> {
+	const startWs = snapshot(state).workspace;
+	if (!startWs) return false;
+	const startResetEpoch = workspaceResetEpoch();
+	const startDbgEpoch = wsEpochCounter;
+	const startKey = startWs.id ?? startWs.root;
+	const expr = await ask("Add Watch expression", "");
+	if (!expr || !expr.trim()) return false;
+	const curWs = snapshot(state).workspace;
+	if (!curWs || workspaceResetEpoch() !== startResetEpoch || wsEpochCounter !== startDbgEpoch || (curWs.id ?? curWs.root) !== startKey) {
+		return false;
+	}
+	addWatch(expr);
+	return true;
+}
+
 export function addWatch(rawExpr: string) {
 	const expr = rawExpr.trim();
 	if (!expr) return;
@@ -1547,6 +1681,7 @@ export function setSelectedFixtures(fixtures: string[] | null) {
 export function dismissDebugError() {
 	const cur = snapshot(debug).session;
 	if (cur.phase === "failed") {
+		acceptedSessionId = null;
 		setDebug((s) => {
 			s.session = idleSession();
 		});
@@ -1556,7 +1691,7 @@ export function dismissDebugError() {
 async function ensureBridgeAuthAndConfirmation(
 	backendKind: DebugBackendKind,
 	isStale: () => boolean,
-): Promise<{ ok: boolean; confirmNonProd: boolean; authSecret?: string }> {
+): Promise<{ ok: boolean; confirmNonProd: boolean; authSecret?: string; bridgeTarget?: { normalizedUrl: string; authMode: DebugServerAuthMode } }> {
 	if (backendKind !== "starlims-http") return { ok: true, confirmNonProd: false };
 	const rawUrl = snapshot(state).settings.debugServerUrl?.trim() ?? "";
 	if (!rawUrl) {
@@ -1581,6 +1716,12 @@ async function ensureBridgeAuthAndConfirmation(
 			{ danger: CONFIRM },
 		);
 		if (isStale() || picked !== CONFIRM) return { ok: false, confirmNonProd: false };
+		// Re-verify debugServerUrl did not change while the confirmation modal was open (C3-D1).
+		const afterConfirm = currentBridgeTarget();
+		if (!afterConfirm || afterConfirm.normalizedUrl !== normalizedUrl) {
+			notify("STARLIMS Dev bridge settings changed while waiting for confirmation. Please retry.", "error");
+			return { ok: false, confirmNonProd: false };
+		}
 		confirmedNonProdUrls.add(normalizedUrl);
 		confirmNonProd = true;
 	}
@@ -1596,25 +1737,38 @@ async function ensureBridgeAuthAndConfirmation(
 					: "STARLIMS Dev bridge Bearer token (kept in memory only)";
 		const entered = await ask(prompt, "", { secret: true });
 		if (isStale() || entered === null || !entered.trim()) return { ok: false, confirmNonProd };
+		// Re-verify (url, authMode) did not change while the credential modal was open so secrets never leak cross-URL (C3-D1).
+		const afterAsk = currentBridgeTarget();
+		if (!afterAsk || afterAsk.normalizedUrl !== normalizedUrl || afterAsk.authMode !== authMode) {
+			notify("STARLIMS Dev bridge settings changed while entering credentials. Please retry.", "error");
+			return { ok: false, confirmNonProd: false };
+		}
 		secret = entered.trim();
 		setSessionAuthSecret(secret, normalizedUrl, authMode);
 	}
-	return { ok: true, confirmNonProd, authSecret: authMode !== "none" ? secret : undefined };
+	return {
+		ok: true,
+		confirmNonProd,
+		authSecret: authMode !== "none" ? secret : undefined,
+		bridgeTarget: { normalizedUrl, authMode },
+	};
 }
 
 export async function testDebugHealth(backendKind: DebugBackendKind): Promise<DebugHealthResult | null> {
 	if (snapshot(debug).checkingHealth) return null;
 	const myHealthSeq = ++healthSeq;
 	const wsEpoch = hydrateSeq;
+	let attemptedTarget: { normalizedUrl: string; authMode: DebugServerAuthMode } | null = null;
+	let authSecret: string | undefined;
+	let secretSeqBeforeHealth = authSecretSeq;
 	setDebug((s) => {
 		s.checkingHealth = true;
 	});
 	try {
-		let authSecret: string | undefined;
 		if (backendKind === "starlims-http") {
 			const rawUrl = snapshot(state).settings.debugServerUrl?.trim() ?? "";
 			const authMode = snapshot(state).settings.debugServerAuthMode ?? "none";
-			if (rawUrl && authMode !== "none") {
+			if (rawUrl) {
 				let normalizedUrl: string;
 				try {
 					normalizedUrl = validateDebugServerUrl(rawUrl);
@@ -1628,25 +1782,43 @@ export async function testDebugHealth(backendKind: DebugBackendKind): Promise<De
 					}
 					return failed;
 				}
-				authSecret = getBoundSessionSecret(normalizedUrl, authMode);
-				if (!authSecret) {
-					const entered = await ask(
-						authMode === "basic" ? "STARLIMS bridge username:password (session only)" : "STARLIMS bridge token (session only)",
-						"",
-						{ secret: true },
-					);
-					if (myHealthSeq !== healthSeq || wsEpoch !== hydrateSeq) return null;
-					if (entered === null || !entered.trim()) return null;
-					authSecret = entered.trim();
-					setSessionAuthSecret(authSecret, normalizedUrl, authMode);
+				attemptedTarget = { normalizedUrl, authMode };
+				if (authMode !== "none") {
+					authSecret = getBoundSessionSecret(normalizedUrl, authMode);
+					if (!authSecret) {
+						const entered = await ask(
+							authMode === "basic" ? "STARLIMS bridge username:password (session only)" : "STARLIMS bridge token (session only)",
+							"",
+							{ secret: true },
+						);
+						if (myHealthSeq !== healthSeq || wsEpoch !== hydrateSeq) return null;
+						if (entered === null || !entered.trim()) return null;
+						// Abort without caching or sending if debugServerUrl/authMode changed while prompt was open (C3-D1).
+						const afterAsk = currentBridgeTarget();
+						if (!afterAsk || afterAsk.normalizedUrl !== normalizedUrl || afterAsk.authMode !== authMode) {
+							notify("STARLIMS Dev bridge settings changed while entering credentials. Please retry.", "error");
+							return null;
+						}
+						authSecret = entered.trim();
+						setSessionAuthSecret(authSecret, normalizedUrl, authMode);
+					}
 				}
 			}
 		}
+		secretSeqBeforeHealth = authSecretSeq;
 		const res = await backend.debugHealth(backendKind, backendKind === "starlims-http" ? authSecret : undefined);
 		if (myHealthSeq !== healthSeq || wsEpoch !== hydrateSeq) return null;
+		const secretReplacedWhileInFlight = backendKind === "starlims-http" && authSecretSeq !== secretSeqBeforeHealth;
 		if (!res.ok && backendKind === "starlims-http" && res.message && CREDENTIAL_ERROR_RE.test(res.message)) {
-			// Clear mistyped/invalid/expired credentials so the next attempt re-prompts cleanly.
-			clearSessionAuthSecret();
+			// Clear only credentials still matching the exact failing `(url, authMode, secret)` (C3-D1, P2-D1).
+			if (attemptedTarget) clearBoundSessionSecretFor(attemptedTarget.normalizedUrl, attemptedTarget.authMode, authSecret);
+		}
+		if (secretReplacedWhileInFlight) return null;
+		if (backendKind === "starlims-http" && attemptedTarget) {
+			const liveTarget = currentBridgeTarget();
+			if (!liveTarget || liveTarget.normalizedUrl !== attemptedTarget.normalizedUrl || liveTarget.authMode !== attemptedTarget.authMode) {
+				return null;
+			}
 		}
 		setDebug((s) => {
 			s.health = res;
@@ -1656,8 +1828,16 @@ export async function testDebugHealth(backendKind: DebugBackendKind): Promise<De
 	} catch (e: any) {
 		if (myHealthSeq !== healthSeq || wsEpoch !== hydrateSeq) return null;
 		const msg = String(e?.message ?? e);
+		const secretReplacedWhileInFlight = backendKind === "starlims-http" && authSecretSeq !== secretSeqBeforeHealth;
 		if (backendKind === "starlims-http" && CREDENTIAL_ERROR_RE.test(msg)) {
-			clearSessionAuthSecret();
+			if (attemptedTarget) clearBoundSessionSecretFor(attemptedTarget.normalizedUrl, attemptedTarget.authMode, authSecret);
+		}
+		if (secretReplacedWhileInFlight) return null;
+		if (backendKind === "starlims-http" && attemptedTarget) {
+			const liveTarget = currentBridgeTarget();
+			if (!liveTarget || liveTarget.normalizedUrl !== attemptedTarget.normalizedUrl || liveTarget.authMode !== attemptedTarget.authMode) {
+				return null;
+			}
 		}
 		const failed: DebugHealthResult = { ok: false, backend: backendKind, message: msg };
 		setDebug((s) => {
@@ -1758,6 +1938,15 @@ export async function launchDebug(opts: {
 		await lastBpSyncPromise;
 		if (myLaunchSeq !== launchSeq) return false;
 
+		// Final re-check that bridge (url, authMode) did not change across async fixture/breakpoint awaits (C3-D1).
+		if (chosenBackend === "starlims-http" && guard.bridgeTarget) {
+			const liveTarget = currentBridgeTarget();
+			if (!liveTarget || liveTarget.normalizedUrl !== guard.bridgeTarget.normalizedUrl || liveTarget.authMode !== guard.bridgeTarget.authMode) {
+				notify("STARLIMS Dev bridge settings changed before launch. Please retry.", "error");
+				return false;
+			}
+		}
+
 		inspectSeq++;
 		debugStateSeq++;
 		awaitingNewSession = true;
@@ -1799,6 +1988,15 @@ export async function launchDebug(opts: {
 		};
 		try {
 			const finalState = await backend.debugLaunch(req);
+			if (
+				chosenBackend === "starlims-http" &&
+				finalState?.phase === "failed" &&
+				finalState.error &&
+				CREDENTIAL_ERROR_RE.test(finalState.error) &&
+				guard.bridgeTarget
+			) {
+				clearBoundSessionSecretFor(guard.bridgeTarget.normalizedUrl, guard.bridgeTarget.authMode, guard.authSecret);
+			}
 			// If another tab or backend stop/launch superseded this request before a `"launching"` event arrived,
 			// clear `awaitingNewSession` and reconcile UI session state against the backend's returned snapshot.
 			if (myLaunchSeq === launchSeq && awaitingNewSession) {
@@ -1813,7 +2011,9 @@ export async function launchDebug(opts: {
 			awaitingNewSession = false;
 			const msg = String(e?.message ?? e);
 			if (chosenBackend === "starlims-http" && CREDENTIAL_ERROR_RE.test(msg)) {
-				clearSessionAuthSecret();
+				if (guard.bridgeTarget) {
+					clearBoundSessionSecretFor(guard.bridgeTarget.normalizedUrl, guard.bridgeTarget.authMode, guard.authSecret);
+				}
 			}
 			notify(msg, "error");
 			if (wasAwaiting && typeof backend.debugState === "function") {

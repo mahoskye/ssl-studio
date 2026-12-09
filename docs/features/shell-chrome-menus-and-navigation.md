@@ -1,8 +1,8 @@
 # Shell Chrome, Menus & Navigation
 
 **Status:** `Active`
-**Area:** `src/shared/{menuBar,contextMenu,statusBar,quickPrefix,navHistory,tabOrder,middleClickGuard,viewModes}.ts`, `src/view/{App,shellEffects,MenuBar,Menu,QuickPick,StatusBar,Start,Welcome,modal,dialogs,dialogQueue,contextMenu,keys,layout,navigation,quickRank,recentTabs,commands,state,main,icons,Icon,RegionBoundary,FilterBox,style.css}.*`, `src/view/panels/{registry,outlineState,SectionSplitter,RowMenu}.*`, `src/view/editor/CenterTabStrip.tsx`, `src/bun/{window,index,web,backend,settings}.ts`
-**Last Verified:** `2026-12-06`
+**Area:** `src/shared/{menuBar,contextMenu,statusBar,quickPrefix,navHistory,tabOrder,middleClickGuard,viewModes,paths}.ts`, `src/view/{App,Splitter,shellEffects,MenuBar,Menu,QuickPick,StatusBar,Start,Welcome,modal,dialogs,dialogQueue,contextMenu,keys,layout,navigation,quickRank,recentTabs,commands,state,main,icons,Icon,RegionBoundary,FilterBox,style.css}.*`, `src/view/panels/{registry,outlineState,SectionSplitter,RowMenu}.*`, `src/view/editor/{CenterTabStrip,EditorGroup}.tsx`, `src/bun/{window,index,web,backend,settings}.ts`
+**Last Verified:** `2026-12-08`
 **Related Docs:**
 [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md),
 [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md),
@@ -109,8 +109,12 @@ and crash recovery.
   neither tabs nor maximize/close buttons ever collapse or clip. Per-mode
   `bottomByMode` (`useBottomByMode`) tracks
   `workspaceKey() || state.workspace?.root` uniformly across single-root and
-  multi-root `.ssl-workspace` sessions, defaulting bottom hidden on `welcome`,
-  `graph`, `settings`, `customizations`, `doc`, `plan`, `table`, and `review`.
+  multi-root `.ssl-workspace` sessions, resets on `onWorkspaceFullReset` (along
+  with `outlineMemory`, `planPaletteMemory`, `EditorGroup` tab drag globals, and
+  mid-drag `Splitter` cancellation via `onDragCancel` clearing transient
+  `snapHide`/`snapMaximize` previews without invoking `onDragEnd`), and defaults
+  bottom hidden on `welcome`, `graph`, `settings`, `customizations`, `doc`,
+  `plan`, `table`, and `review`.
 - **Top Bar, MenuBar & Floating Menus (`REQ-05`..`REQ-07`):** `MenuBar.tsx`
   renders the Home/Projects toggle, 7 canonical menus (`File`, `Edit`,
   `Selection`, `View`, `Go`, `Run`, `Help`), Back/Forward arrows, Command
@@ -119,20 +123,28 @@ and crash recovery.
   via CSS `max-height: calc(100vh - var(--menubar-height) - var(--status-height))`
   and clamp horizontally via `clampMenuBarLeftOffset`. Async `Open Recent`
   refreshes update only the reactive depth-1 submenu signal (`recentSubEntries`)
-  without tearing down depth-0 trigger elements. On read-only files (`I-01`),
-  all mutating `Edit` / `Selection` editor actions (`MUTATING_EDITOR_ACTIONS`:
-  Undo, Redo, Cut, Paste, Replace, line/block comment, copy/move line,
-  duplicate, join lines) render `aria-disabled="true"` with a read-only `why`
-  reason while read-only-safe actions (Copy, Find, Select all, Expand/Shrink,
-  multi-cursor, bracket navigation) stay enabled. When `menuBar` is `false`
+  without tearing down depth-0 trigger elements, and both open `MenuBar`
+  dropdowns and floating `<Menu>` popups close immediately on
+  `onWorkspaceFullReset` while discarding stale async loads (`C3-5`). On
+  read-only files or nested read-only subfolders (`I-01`, `C3-7`), all mutating
+  `Edit` / `Selection` editor actions (`MUTATING_EDITOR_ACTIONS`), file-level
+  mutators including `rename-file` / `trash-file` (`MUTATING_MENU_COMMANDS`),
+  working-docs commands targeting read-only `docs/` / `design/` / `.ssl-studio`,
+  and `EditorGroup` `governingMenu` creation items render disabled with a
+  read-only reason while read-only-safe actions stay enabled; all-read-only
+  workspaces also disable `WORKSPACE_MUTATING_MENU_COMMANDS` (`new-file`,
+  `new-folder`, `rename-file`, `trash-file`). When `menuBar` is `false`
   (`scope: "any"`), `<MenuBar />` unmounts completely, `toggleMenuBar()`
   flushes unmount before restoring focus off `.menubar`/`document.body`, `F10`
   / `Focus the menu bar` notifies `MENU_HIDDEN`, `Alt+<letter>` is inactive,
   and `Toggle menu bar` restores the bar. Hover intent timers (`95ms` open /
   `55ms` or `45ms` switch / `160ms` close) and `createPointerTracker` prevent
-  synthetic hover jumps. `App.tsx` suppresses native webview context menus
-  globally, routing editable text boxes to a kept-focus `RowMenu` that closes
-  cleanly across workspace switches (including same-Primary multi-root).
+  synthetic hover jumps. Global capture-phase keydown yields `Alt+C/W/R/P` to
+  Search, Monaco `.find-widget`, and Terminal `.term-find-bar` (`C3-8`), and
+  stands down while any `RowMenu`, `MenuBar` dropdown, or `<Menu>` popup is
+  open (`C3-9`). `App.tsx` suppresses native webview context menus globally,
+  routing editable text boxes to a kept-focus `RowMenu` that closes cleanly
+  across workspace switches (including same-Primary multi-root).
 - **Unified QuickPick (`REQ-08`):** `QuickPick.tsx` and `quickPrefix.ts` route
   bare file queries (capped at `200` displayed / `20_000` walked) with facets
   (`tag:`, `status:`, `type:`), `file#heading`, and `file:line:col`; `>`
@@ -145,14 +157,20 @@ and crash recovery.
   the query is empty while `Shift+Home`/`Shift+End` select input text (including
   the leading prefix), and all file-backed items (`files`, `file#heading`,
   `#tag`, workspace headings, docs, code symbols, ticket files) show the
-  `readOnly` lock badge when applicable. Workspace open, close, and remote
-  switches clear `state.quickPick` and invalidate cached `#` symbol promises.
-  `pendingEnter` picks on async settle and `setTimeout(..., 0)` prevents CM6
-  stray newlines.
+  `readOnly` lock badge when applicable. Workspace open, close, remote resets,
+  and in-place folder removals clear `state.quickPick` / invalidate `#` symbol
+  results by signature & `workspaceResetEpoch()` (filtering by
+  `isInsideWorkspace`), guard `files()` rejections against stale epochs, and
+  abort `pick()` `setTimeout` and unindexed `file#heading` follow-ups across
+  resets (`C3-3`). `pendingEnter` picks on async settle and `setTimeout(..., 0)`
+  prevents CM6 stray newlines.
 - **Modals, Dialogs & StatusBar (`REQ-09`, `REQ-10`):** `DialogQueue`
   serializes `ask`, `choose`, `quickPick`, `quickPickMany`, and
-  `browseWorkspaceFile` FIFO (cancelling active `FileBrowserModal` overlays on
-  workspace close/switch or root removal). `shouldUseQuickPick` routes `>3`
+  `browseWorkspaceFile` FIFO, cancelling both active and queued
+  `FileBrowserModal` overlays (`cancelOverlaysByKind("file", null)`) on
+  `onWorkspaceFullReset`, tracking both `req.root` (including subfolders) and
+  the active root pill via `isInside`, and keying search `allFiles` by
+  workspace/tree/folders/epoch (`C3-4`). `shouldUseQuickPick` routes `>3`
   buttons, `>=2` with details, or any button `>34` chars to top-center
   `ChooseQuickPick`, keeping `<=3`-button `danger` prompts as compact centered
   modals. When a modal or menu closes with no connected prior target on a
@@ -160,9 +178,11 @@ and crash recovery.
   focuses the active view's primary control or falls back to the active center
   tab (`[role="tab"][tabindex="0"]`), never dropping focus to `document.body`.
   `StatusBar.tsx` renders services left-to-right (LSP, Agent, Git, Problems,
-  Debug pill) and suppresses file cursor, encoding, indent, EOL, language
-  picker, size alerts, and `Read-only` pill on quiet non-editor surfaces
-  (`welcome`, `graph`, `settings`, `customizations`, `none`).
+  Debug pill), guards read-only folder unlock `.then()` callbacks (alongside
+  `EditorGroup.tsx`) with `workspaceResetEpoch()`, and suppresses file cursor,
+  encoding, indent, EOL, language picker, size alerts, and `Read-only` pill on
+  quiet non-editor surfaces (`welcome`, `graph`, `settings`, `customizations`,
+  `none`).
 - **Navigation, Tabs, Start/Welcome & Chrome Services (`REQ-11`..`REQ-18`):**
   `navHistory.ts` retains `50` stops (`TRAIL_LENGTH = 50`) with a `10`-line
   same-file distance threshold (`FAR = 10`, coalescing deltas `<= 9`);
@@ -170,11 +190,25 @@ and crash recovery.
   `customizations` without stamping hidden files, keeps an open right panel
   open when stepping to a stop with empty `rightId`, tracks `workspaceKey()`
   plus `onWorkspaceFullReset()` (pruning stops on removed multi-root folders),
-  and calls `resetNavigationTrail()` on workspace change to invalidate stale
-  settle timers. `CenterTabStrip` and `EditorGroup` provide roving tabindex
-  (`0` on focused tab, `-1` on others) with `ArrowLeft`/`ArrowRight`/`Home`/
-  `End`/`Enter`/`Space` and scroll `.tab.active` into view on strip resize.
-  `Start.tsx` hides Primary-write creation buttons (`setup-project`,
+  and guards `goAlong()` with `workspaceResetEpoch()` + `trailEpoch` so stale
+  async steps never resurrect old trails across same-Primary resets (`C3-2`).
+  Async `closeTab`, `closeOtherTabs`, `closeTabsToRight`, `closeAllTabs`,
+  `reopenClosedTab`, `tryCloseTabs`, `openRecentCommand`
+  (formatting multi-root recent file hints relative to their folder), and
+  workspace commands guard `workspaceResetEpoch()` (`C3-11`). `sameRecentPath`
+  normalizes Windows drive, mixed-separator, trailing-slash, and UNC paths
+  cross-OS (`C3-6`), and `dirName` / `isInside` / `CenterTabStrip`
+  `reviewedTargetPathFor` preserve UNC and leading-backslash paths (`C3-12`).
+  Per confirmed `C3-Q1` (Option A) and `C3-13`, `displayKeyForPlatform` renders
+  cross-platform `"ctrl+..."` shell and Markdown shortcuts as `Cmd+...` on macOS
+  (keeping `MAC_PHYSICAL_CTRL_KEYS` such as `Ctrl+-`, `Ctrl+Tab`, `Ctrl+PageUp`,
+  ``Ctrl+` `` as `Ctrl+...` and leaving pure `displayKey` unchanged), and every
+  chrome shortcut hint (`App`, `StatusBar`, `CenterTabStrip`, `EditorGroup`,
+  `FilterBox`, `contextMenu`) reflects live user keymap overrides and platform.
+  `CenterTabStrip` and `EditorGroup` provide roving tabindex (`0` on focused
+  tab, `-1` on others) with `ArrowLeft`/`ArrowRight`/`Home`/`End`/`Enter`/
+  `Space` and scroll `.tab.active` into view on strip resize. `Start.tsx` hides
+  Primary-write and nested-RO subfolder creation buttons (`setup-project`,
   `new-ticket`, `new-plan`, `new-doc`) and `App.tsx` hides `.setup-bar` when
   Primary is read-only. `Welcome.tsx` checks `(folders?.length ?? 1) <= 1` so
   untitled multi-root workspaces never mislabel Primary as `"Open now"`.
@@ -200,7 +234,7 @@ and crash recovery.
 | `KNOB-06` | `outline/palette` | `"on"` | LocalStorage `outline.active:<root>` & `plan.palette.active:<root>` (`"on"\|"off"`). |
 | `KNOB-07` | `view.*.mode` | mode defaults | LocalStorage `view.markdown.mode`, `view.plan.mode`, `view.table.text` (`viewModes`). |
 | `KNOB-08` | QuickPick prefix | none (files) | Leading `>`, `@`, `#`, `:`, `?`, facets, `#heading`, plus in-place shortcut switch. |
-| `KNOB-09` | `keys` / platform | `DEFAULT_KEYS` | User-only shell keymap; macOS `Cmd` map + `Cmd+-` zoom guard, never workspace-set. |
+| `KNOB-09` | `keys` / platform | `DEFAULT_KEYS` | User-only keymap; macOS `Cmd` labels (`C3-Q1` Opt A), physical `Ctrl` chords, `Cmd+-` guard. |
 | `KNOB-10` | Recent caps | `15` / `25` | `recent.json` holds 15 deduped workspaces (`sameRecentPath`); 25 files; 6+6 in menu. |
 | `KNOB-11` | `uiScale` | `1` | Chrome scale (`0.8..1.6`); user setting owned by Settings spec (cross-linked). |
 | `KNOB-12` | `FilterBox` open | `false` | Funnel-gated panel filter starts closed and clears/hides on `Escape` (ADR 0050). |
@@ -277,15 +311,16 @@ and crash recovery.
 | `2026-12-02` | Pass 2 ratchet | `REQ-01`, `STATE-04` | Wrapped narrow `.bottom-bar` (`<=360px` Output/Terminal, `<=240px` all) to stop 0px tabs. |
 | `2026-12-02` | Pass 3 ratchet | `REQ-01`, `STATE-05` | Raised Output `.bottom-bar` wrap to `<=520px` (`P3-1`), eliminating mid-width tab clip. |
 | `2026-12-06` | Cycle 2 ratchets | `REQ-01`..`ERR-07` | Ratcheted D-01..D-08, I-01/I-02, P2-1..P2-4 & P3-1 (shellEffects, BODY modal, <=260px tabs). |
+| `2026-12-08` | Cycle 3 ratchets | `REQ-01`..`ERR-07` | Ratcheted C3-1..C3-14, C3-P2-1..2 & C3-Q1 Opt A (macOS Cmd, resets, sash cancel, RO, paths). |
 
 ---
 
 ## 6. Verification & Traceability
 
 All 61 IDs independently verified `PASS` by fresh-context `qa-evaluator`
-across Cycle 1 and Cycle 2 (deterministic suites, Solid 2.0.3 live mounts,
-27-theme WCAG AA sweep, 3-OS alphabetical CI, and live 4-point + Split Warm
-Chromium verification).
+across Cycle 1, Cycle 2, and Cycle 3 (deterministic suites, Solid 2.0.3 live
+mounts, 27-theme WCAG AA sweep, 3-OS alphabetical CI, and live 4-point + Split
+Warm Chromium verification).
 
 | ID | Status | Layer | Proof / note |
 | --- | --- | --- | --- |
@@ -355,5 +390,7 @@ Chromium verification).
 
 ## 7. Open Questions & Ambiguities
 
-None — Cycle 1 Q1–Q7 and Cycle 2 I-01/I-02 product-intent decisions were
-confirmed by the user and ratcheted into code and regression tests.
+None — Cycle 1 Q1–Q7, Cycle 2 I-01/I-02, and Cycle 3 C3-Q1 (Option A: macOS
+`Cmd+...` display for cross-platform shell/Markdown shortcuts while keeping
+physical-`Ctrl` chords as `Ctrl+...`) were confirmed by the user and ratcheted
+into code and regression tests.
