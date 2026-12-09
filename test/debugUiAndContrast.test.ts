@@ -260,12 +260,13 @@ describe("Debugger & Data Source Runner UI — 27-theme WCAG AA contrast & wirin
 
 		// Context-aware active-debug stepping shortcuts never override Sublime keys during normal editing (ADR 0034).
 		const cmdSrc = repoRead("src/view/commands.ts");
+		const keysSrc = repoRead("src/view/keys.ts");
 		expect(cmdSrc).toContain("if (isDebugSessionActive() && !targetEl?.closest(\".term-xterm\"))");
 		expect(cmdSrc).toContain("Boolean(v) && pressed.includes(k.trim().toLowerCase())");
 		expect(cmdSrc).toContain("(inCodeEditor || inLiveTextEarly)");
 		expect(cmdSrc).toContain("flushActiveDebugMarks()");
-		expect(cmdSrc).toContain('"ctrl+f9": "debug-toggle-breakpoint"');
-		expect(cmdSrc).toContain('"ctrl+shift+f5": "debug-run"');
+		expect(keysSrc).toContain('"ctrl+f9": "debug-toggle-breakpoint"');
+		expect(keysSrc).toContain('"ctrl+shift+f5": "debug-run"');
 
 		// Zero private ssl-cs references anywhere in public ssl-studio debugger code!
 		for (const file of [

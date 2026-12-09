@@ -259,4 +259,22 @@ export class DialogQueue {
 		this.emitHead();
 		(overlay.resolve as (v: any) => void)(value);
 	}
+
+	/** Cancels every active and queued overlay matching `kind`, resolving each with `value` without disturbing other overlays. */
+	cancelOverlaysByKind(kind: DialogOverlay["kind"], value: any = null): number {
+		const headBefore = this.waiting[0] ?? null;
+		const cancelled: DialogOverlay[] = [];
+		const kept: DialogOverlay[] = [];
+		for (const overlay of this.waiting) {
+			if (overlay.kind === kind) cancelled.push(overlay);
+			else kept.push(overlay);
+		}
+		if (!cancelled.length) return 0;
+		this.waiting = kept;
+		if ((this.waiting[0] ?? null) !== headBefore) this.emitHead();
+		for (const overlay of cancelled) {
+			(overlay.resolve as (v: any) => void)(value);
+		}
+		return cancelled.length;
+	}
 }

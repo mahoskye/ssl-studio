@@ -10,7 +10,7 @@ import { backend, inApp } from "./backend";
 import { choose } from "./dialogs";
 import { openReview } from "./editor/Review";
 import { languageFor } from "./editor/languages";
-import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isPathReadOnly, log, notify, onWorkspaceFullReset, relativeInWorkspace, revert, setState, state, workspaceKey } from "./state";
+import { activePath, canonical, changingOnDisk, documents, fileChangedOnDisk, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, log, notify, onWorkspaceFullReset, relativeInWorkspace, revert, setState, state, workspaceKey } from "./state";
 
 /** True when OS trash is available (desktop app host; browser host cannot move files to trash). */
 export const canTrashInHost = (): boolean => inApp || snapshot(state).info?.host === "app";
@@ -269,14 +269,21 @@ export async function stage(files: GitFile[]): Promise<void> {
 		notify("Cannot stage files in a read-only workspace folder.", "error");
 		return;
 	}
+	const startId = gitWorkspaceIdentity();
 	await backend.gitStage(files.map((file) => file.path)).then(
 		async () => {
+			if (!startId || gitWorkspaceIdentity() !== startId) return;
 			await refreshGit();
+			if (gitWorkspaceIdentity() !== startId) return;
 			// git stages what is on disk: edits that are only in the editor are not in it, and that is said.
-			const unsaved = files.filter((file) => state.dirty[canonical(file.path)]);
+			const curDirty = snapshot(state).dirty;
+			const unsaved = files.filter((file) => curDirty[canonical(file.path)]);
 			if (unsaved.length) notify(`${unsaved.length === 1 ? `${baseName(unsaved[0]!.path)} has` : `${unsaved.length} of these files have`} unsaved changes: what is staged is what is saved.`);
 		},
-		failed("Not staged"),
+		(e) => {
+			if (!startId || gitWorkspaceIdentity() !== startId) return;
+			failed("Not staged")(e);
+		},
 	);
 }
 
@@ -301,14 +308,25 @@ export async function unstage(files: GitFile[], repoRoot?: string): Promise<void
 		notify("Cannot unstage files in a read-only workspace folder.", "error");
 		return;
 	}
-	const paths = unstagePaths(files, repoRoot ?? state.workspace?.root);
+	const startId = gitWorkspaceIdentity();
+	const paths = unstagePaths(files, repoRoot ?? snapshot(state).workspace?.root);
 	if (!paths.length) return;
-	await backend.gitUnstage(paths).then(refreshGit, failed("Not unstaged"));
+	await backend.gitUnstage(paths).then(
+		async () => {
+			if (!startId || gitWorkspaceIdentity() !== startId) return;
+			await refreshGit();
+		},
+		(e) => {
+			if (!startId || gitWorkspaceIdentity() !== startId) return;
+			failed("Not unstaged")(e);
+		},
+	);
 }
 
 /** Commits what is staged. True when it was made. */
 export async function commit(message: string, repoRoot?: string): Promise<boolean> {
-	const primaryRoot = state.workspace?.root ?? "";
+	const startId = gitWorkspaceIdentity();
+	const primaryRoot = snapshot(state).workspace?.root ?? "";
 	const targetRoot = repoRoot ?? primaryRoot;
 	const targetCanon = targetRoot ? canonical(targetRoot) : "";
 	const targetRepo = targetCanon
@@ -320,11 +338,13 @@ export async function commit(message: string, repoRoot?: string): Promise<boolea
 	}
 	try {
 		const said = await backend.gitCommit(message, repoRoot);
+		if (!startId || gitWorkspaceIdentity() !== startId) return false;
 		log(`git commit: ${said}`, "git", "info");
 		notify(`Committed: ${said}`);
 		await refreshGit();
 		return true;
 	} catch (e: any) {
+		if (!startId || gitWorkspaceIdentity() !== startId) return false;
 		// git's own words: a check its repository runs may have refused the commit, and says why.
 		const msg = String(e?.message ?? e);
 		log(`git commit failed: ${msg}`, "git", "error");
@@ -342,9 +362,9 @@ export async function discard(file: GitFile): Promise<void> {
 		notify("Cannot discard changes in a read-only workspace folder.", "error");
 		return;
 	}
-	const root = state.workspace?.root;
+	const root = snapshot(state).workspace?.root;
 	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || state.workspace?.root !== root || gitWorkspaceIdentity() !== startId;
+	const isStale = () => !startId || snapshot(state).workspace?.root !== root || gitWorkspaceIdentity() !== startId;
 	const canon = canonical(file.path);
 	const name = baseName(file.path);
 	const untracked = file.unstaged === "untracked";
@@ -353,7 +373,7 @@ export async function discard(file: GitFile): Promise<void> {
 		return;
 	}
 	const open = documents.get(canon);
-	const unsaved = Boolean(open && state.dirty[canon]);
+	const unsaved = Boolean(open && snapshot(state).dirty[canon]);
 	const DISCARD = untracked ? "Move to trash" : "Discard changes";
 	const what = untracked
 		? `${name} is new, and git has nothing of it to go back to. Move it to the trash?`
@@ -418,9 +438,10 @@ export async function discardMany(files: readonly GitFile[], scopeLabel?: string
 	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
 	const untracked = eligible.filter((f) => f.unstaged === "untracked");
 	const tracked = eligible.filter((f) => f.unstaged !== "untracked");
+	const curDirty = snapshot(state).dirty;
 	const unsavedTracked = tracked.filter((f) => {
 		const c = canonical(f.path);
-		return Boolean(documents.get(c) && state.dirty[c]);
+		return Boolean(documents.get(c) && curDirty[c]);
 	});
 	const parts: string[] = [];
 	if (tracked.length) {
@@ -533,10 +554,17 @@ let showingChange = 0;
 
 /** Shows a change: the file as git has it beside the file as it is. `staged` is the change that is staged for the next commit. */
 export async function showChange(file: GitFile, staged: boolean): Promise<void> {
-	const root = state.workspace?.root;
-	const wsKey = workspaceKey(state.workspace);
+	const startWs = snapshot(state).workspace;
+	const root = startWs?.root;
+	const wsKey = workspaceKey(startWs);
+	const startId = gitWorkspaceIdentity();
 	const req = ++showingChange;
-	const stale = () => req !== showingChange || state.workspace?.root !== root || workspaceKey(state.workspace) !== wsKey;
+	const stale = () => {
+		if (req !== showingChange) return true;
+		const liveWs = snapshot(state).workspace;
+		if (!liveWs || liveWs.root !== root || workspaceKey(liveWs) !== wsKey || gitWorkspaceIdentity() !== startId) return true;
+		return !isInsideWorkspace(file.path, liveWs);
+	};
 	const name = relativeInWorkspace(file.path) || relativeTo(root, file.path);
 	const kind = staged ? file.staged : file.unstaged;
 	// A folder or tracked submodule has no file text to compare: explain rather than failing with "not text in git".

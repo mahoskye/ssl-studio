@@ -821,6 +821,10 @@ export type BackendEvents = {
 	debug: DebugEvent;
 	/** Emitted when workspace folders, primary designation, read-only flags, or workspace file change (ADR 0056). */
 	workspaceChanged: { workspace: Workspace | null; reason?: "reset" | "mutation" };
+	/** Emitted when settings or imported themes change so sibling browser tabs reload cleanly. */
+	settingsChanged: { scope: SettingsScope; folderRoot?: string; kind: "settings" | "theme" };
+	/** Emitted when customization files or MCP server config/trust change so sibling browser tabs refresh. */
+	customizationsChanged: { scope?: "user" | "workspace" };
 };
 
 export type AgentModel = { providerID: string; id: string; name: string; local: boolean; tools: boolean; variants: string[] };

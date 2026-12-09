@@ -30,7 +30,7 @@ import { FileMark } from "./FileMark";
 import { Icon, type IconName } from "./Icon";
 import { Modal } from "./modal";
 import { fileTier, matchWords } from "./quickRank";
-import { canonical, isPathReadOnly, onWorkspaceFullReset, relativeInWorkspace, state, workspaceFolders, workspaceKey } from "./state";
+import { canonical, isInsideWorkspace, isPathReadOnly, onWorkspaceFullReset, relativeInWorkspace, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 
 const [activeOverlay, setActiveOverlay] = createSignal<DialogOverlay | null>(null);
 const queue = DialogQueue.unified(setActiveOverlay);
@@ -542,8 +542,8 @@ type BrowserRow =
 	| { kind: "dir"; label: string; path: string; rel: string; divide?: boolean }
 	| { kind: "file"; label: string; path: string; rel: string; detail?: string; badge?: string; divide?: boolean };
 
-export function FileBrowserModal(props: { req: FileBrowserRequest }) {
-	const req = props.req;
+/** Reactive state controller for `<FileBrowserModal>` (shared with live Solid 2.0.3 assurance tests). */
+export function createFileBrowserState(req: FileBrowserRequest) {
 	const listId = createUniqueId();
 	const wsFolders = () => workspaceFolders();
 	const multiRoot = () => wsFolders().length > 1 && wsFolders().some((f) => canonical(f.path) === canonical(req.root));
@@ -554,11 +554,17 @@ export function FileBrowserModal(props: { req: FileBrowserRequest }) {
 	let inputEl: HTMLInputElement | undefined;
 	let listEl: HTMLDivElement | undefined;
 
+	const wsFolderSig = createMemo(() =>
+		wsFolders()
+			.map((f) => canonical(f.path))
+			.sort()
+			.join("\0"),
+	);
 	const [entries] = createAsyncQuery(dir, (folder) =>
 		backend.list(folder).catch(() => []),
 	);
 	const [allFiles] = createAsyncQuery(
-		() => Boolean(query().trim()),
+		() => (query().trim() ? `${workspaceKey()}\0${state.treeVersion}\0${wsFolderSig()}\0${workspaceResetEpoch()}` : (false as const)),
 		() => backend.files().catch(() => [] as string[]),
 	);
 
@@ -583,9 +589,13 @@ export function FileBrowserModal(props: { req: FileBrowserRequest }) {
 		const q = query().trim();
 		if (q) {
 			const wsFiles = allFiles() ?? [];
+			const folders = wsFolders();
+			const isReqSubfolder = folders.length > 0 && !folders.some((f) => canonical(f.path) === canonical(req.root));
 			const ranked: { row: Extract<BrowserRow, { kind: "file" }>; tier: number }[] = [];
 			for (const full of wsFiles) {
 				if (req.exclude.has(canonical(full))) continue;
+				if (!isInsideWorkspace(full)) continue;
+				if ((isReqSubfolder || !multiRoot()) && !isInside(req.root, full)) continue;
 				const rel = (multiRoot() ? relativeInWorkspace(full) : relativeTo(req.root, full)).replace(/\\/g, "/");
 				const tier = fileTier(q, rel);
 				if (tier === null) continue;
@@ -655,16 +665,20 @@ export function FileBrowserModal(props: { req: FileBrowserRequest }) {
 
 	const finish = (picked: { path: string; rel: string } | null) => queue.finishOverlay(req, picked);
 	// Cancel a stale FileBrowserModal immediately if the workspace closes, switches (including same-Primary multi-root),
-	// or removes the root folder being browsed (D-02).
+	// or removes either the original target folder (incl. subfolder roots) or the currently active root pill (D-02, C3-4).
 	onCleanup(onWorkspaceFullReset(() => finish(null)));
+	const folderValidSig = createMemo(() => {
+		const ws = state.workspace;
+		if (!ws) return "\x000\x000";
+		const folders = workspaceFolders(ws);
+		const key = workspaceKey(ws) || ws.root;
+		const curActiveRoot = activeRoot();
+		const targetValid = folders.some((f) => isInside(f.path, req.root)) ? "1" : "0";
+		const activeValid = folders.some((f) => isInside(f.path, curActiveRoot)) ? "1" : "0";
+		return `${key}\0${targetValid}\0${activeValid}`;
+	});
 	createEffect(
-		() => {
-			const ws = state.workspace;
-			if (!ws) return "";
-			const key = workspaceKey(ws) || ws.root;
-			const hasTargetRoot = workspaceFolders(ws).some((f) => canonical(f.path) === canonical(req.root));
-			return `${key}\0${hasTargetRoot ? "1" : "0"}`;
-		},
+		() => folderValidSig(),
 		(sig, prev) => {
 			if (prev !== undefined && sig !== prev) finish(null);
 		},
@@ -690,6 +704,42 @@ export function FileBrowserModal(props: { req: FileBrowserRequest }) {
 		pointer = at;
 		setSelected(idx);
 	};
+
+	return {
+		listId,
+		wsFolders,
+		multiRoot,
+		activeRoot,
+		setActiveRoot,
+		dir,
+		setDir,
+		query,
+		setQuery,
+		selected,
+		setSelected,
+		entries,
+		allFiles,
+		breadcrumbs,
+		rows,
+		finish,
+		move,
+		activate,
+		pointed,
+		getInputEl: () => inputEl,
+		setInputEl: (el: HTMLInputElement) => {
+			inputEl = el;
+		},
+		setListEl: (el: HTMLDivElement) => {
+			listEl = el;
+		},
+	};
+}
+
+export function FileBrowserModal(props: { req: FileBrowserRequest }) {
+	const req = props.req;
+	const fb = createFileBrowserState(req);
+	const { listId, wsFolders, multiRoot, activeRoot, setActiveRoot, dir, setDir, query, setQuery, selected, setSelected, entries, allFiles, breadcrumbs, rows, finish, move, activate, pointed } = fb;
+	let inputEl: HTMLInputElement | undefined;
 
 	return (
 		<Modal class="quickpick quickpick-dialog file-browser-pick" top asked label={req.title} onClose={() => finish(null)}>
@@ -748,7 +798,10 @@ export function FileBrowserModal(props: { req: FileBrowserRequest }) {
 				</nav>
 			</Show>
 			<input
-				ref={inputEl}
+				ref={(el) => {
+					inputEl = el;
+					fb.setInputEl(el);
+				}}
 				data-autofocus
 				role="combobox"
 				aria-label={req.title}
@@ -780,7 +833,7 @@ export function FileBrowserModal(props: { req: FileBrowserRequest }) {
 					}
 				}}
 			/>
-			<div class="items" role="listbox" id={listId} aria-label={req.title} ref={listEl}>
+			<div class="items" role="listbox" id={listId} aria-label={req.title} ref={fb.setListEl}>
 				<For each={rows()}>
 					{(row, i) => (
 						<div
@@ -1061,8 +1114,7 @@ function Dialog(props: { request: Request }) {
 export function Dialogs() {
 	onCleanup(
 		onWorkspaceFullReset(() => {
-			const cur = activeOverlay();
-			if (cur?.kind === "file") queue.finishOverlay(cur, null);
+			queue.cancelOverlaysByKind("file", null);
 		}),
 	);
 	return (

@@ -587,9 +587,12 @@ describe("R10B #4 — resetTidy() clears tidy store and proposals across workspa
 			expect(proposalOf(i)).toBeUndefined();
 		}
 
-		// Verify openFolder() invokes resetTidy() beside closeReview() and syncWorkspaceThreads().
+		// Verify hydrateOpenedWorkspace() invokes resetTidy() beside closeReview()/runWorkspaceFullResets() and syncs workspace threads.
 		const stateSrc = readSrc("src/view/state.ts");
-		expect(stateSrc).toMatch(/closeReview\(\);\s*resetTidy\(\);\s*syncWorkspaceThreads\(canonical\(nextKey\), nextKey\);/);
+		const hydrateStart = stateSrc.indexOf("async function hydrateOpenedWorkspace(");
+		const hydrateBody = stateSrc.slice(hydrateStart, stateSrc.indexOf("\nasync function ", hydrateStart + 1));
+		expect(hydrateBody).toMatch(/closeReview\(\);\s*resetTidy\(\);\s*runWorkspaceFullResets\(\);/);
+		expect(hydrateBody).toContain("syncWorkspaceThreads(canonical(nextKey), nextKey");
 	});
 });
 

@@ -467,6 +467,14 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					if (owner && sockets.has(owner)) push(event, payload, owner);
 					return;
 				}
+				if (event === "settingsChanged" || event === "customizationsChanged") {
+					const origin = calling.getStore()?.ws;
+					const text = JSON.stringify({ event, payload } satisfies Push);
+					for (const [sock, outbox] of sockets) {
+						if (sock !== origin) outbox.send(text);
+					}
+					return;
+				}
 				push(event, payload);
 			},
 			// No native dialogs in a browser tab: the UI asks for a path instead.

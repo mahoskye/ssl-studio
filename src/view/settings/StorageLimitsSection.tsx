@@ -7,7 +7,7 @@ import { backend } from "../backend";
 import { choose } from "../dialogs";
 import { Icon } from "../Icon";
 import { formatWorkspaceStorageSummary } from "../panels/historyTimeline";
-import { historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, state, workspaceFolders, workspaceKey } from "../state";
+import { historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 
 /** True when every open workspace folder is read-only (blocking workspace-wide Clear Unpinned; C2-D6). */
 export function areAllWorkspaceFoldersReadOnly(ws: Workspace | null = snapshot(state).workspace): boolean {
@@ -86,18 +86,20 @@ function LimitNumberInput(props: {
 	);
 }
 
-export function StorageLimitsSection(props: {
-	scope: SettingsScope;
-	layers: SettingsLayers;
-	limits: Settings["limits"];
-	readOnly?: boolean;
-	showLimits: boolean;
-	onSave: <K extends keyof Settings>(key: K, value: Settings[K] | null) => Promise<boolean>;
-}) {
+/** Reactive state & actions for SQLite local history metrics and unpinned clear (used by `StorageLimitsSection` and tests). */
+export function useStorageLimitsState() {
 	const [stats, setStats] = createSignal<HistoryStats | null>(null);
 	const [clearing, setClearing] = createSignal(false);
+	const [wsResetNonce, setWsResetNonce] = createSignal(0);
 	let statsSeq = 0;
 	let disposed = false;
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			statsSeq++;
+			setStats(null);
+			setWsResetNonce((n) => n + 1);
+		}),
+	);
 	onCleanup(() => {
 		disposed = true;
 	});
@@ -109,17 +111,18 @@ export function StorageLimitsSection(props: {
 
 	const loadStats = (expectedRoot = currentFolderSig()) => {
 		const seq = ++statsSeq;
+		const startEpoch = workspaceResetEpoch();
 		if (!expectedRoot) {
 			setStats(null);
 			return;
 		}
 		void backend.historyStats().then(
 			(s) => {
-				if (disposed || seq !== statsSeq || currentFolderSig() !== expectedRoot) return;
+				if (disposed || seq !== statsSeq || workspaceResetEpoch() !== startEpoch || currentFolderSig() !== expectedRoot) return;
 				setStats(s);
 			},
 			() => {
-				if (disposed || seq !== statsSeq || currentFolderSig() !== expectedRoot) return;
+				if (disposed || seq !== statsSeq || workspaceResetEpoch() !== startEpoch || currentFolderSig() !== expectedRoot) return;
 				setStats(null);
 			},
 		);
@@ -131,26 +134,22 @@ export function StorageLimitsSection(props: {
 			.join("|"),
 	);
 	createEffect(
-		() => folderSig(),
-		(sig) => loadStats(sig),
+		() => [folderSig(), wsResetNonce()] as const,
+		([sig]) => loadStats(sig),
 	);
 	onCleanup(historyChanged.listen(() => loadStats()));
 
-	const limits = () => props.limits ?? DEFAULT_SETTINGS.limits;
-	const modified = () => isSettingDefinedInScope("limits", props.layers, props.scope);
-	const note = () => settingScopeNote("limits", props.layers, props.scope, Boolean(state.workspace));
 	const allReadOnly = () => {
 		const folders = workspaceFolders();
 		return folders.length > 0 ? folders.every((f) => isPathReadOnly(f.path)) : isPrimaryReadOnly();
 	};
 	const someReadOnly = () => workspaceFolders().some((f) => isPathReadOnly(f.path));
 
-	const saveLimitField = (field: keyof Settings["limits"], next: number) =>
-		props.onSave("limits", { ...limits(), [field]: next });
-
 	const clearUnpinned = async () => {
+		const startEpoch = workspaceResetEpoch();
 		const startWs = snapshot(state).workspace;
 		const startWsKey = workspaceKey(startWs);
+		const startFolderSig = currentFolderSig(startWs);
 		if (areAllWorkspaceFoldersReadOnly(startWs)) {
 			notify("All open workspace folders are read-only — unlock a folder to clear local history snapshots.", "error");
 			return;
@@ -164,7 +163,11 @@ export function StorageLimitsSection(props: {
 		);
 		if (picked !== "Clear unpinned" || disposed) return;
 		const liveWs = snapshot(state).workspace;
-		if (workspaceKey(liveWs) !== startWsKey) {
+		if (
+			workspaceResetEpoch() !== startEpoch ||
+			workspaceKey(liveWs) !== startWsKey ||
+			currentFolderSig(liveWs) !== startFolderSig
+		) {
 			notify("Workspace changed — local history clear cancelled.");
 			return;
 		}
@@ -175,7 +178,7 @@ export function StorageLimitsSection(props: {
 		setClearing(true);
 		try {
 			const removed = await backend.historyClear(undefined, true);
-			if (disposed || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			historyChanged.fire("");
 			loadStats();
 			notify(removed ? `Removed ${removed} unpinned local snapshots.` : "No unpinned snapshots to clear.");
@@ -185,6 +188,26 @@ export function StorageLimitsSection(props: {
 			if (!disposed) setClearing(false);
 		}
 	};
+
+	return { stats, clearing, loadStats, clearUnpinned, allReadOnly, someReadOnly };
+}
+
+export function StorageLimitsSection(props: {
+	scope: SettingsScope;
+	layers: SettingsLayers;
+	limits: Settings["limits"];
+	readOnly?: boolean;
+	showLimits: boolean;
+	onSave: <K extends keyof Settings>(key: K, value: Settings[K] | null) => Promise<boolean>;
+}) {
+	const { stats, clearing, clearUnpinned, allReadOnly, someReadOnly } = useStorageLimitsState();
+
+	const limits = () => props.limits ?? DEFAULT_SETTINGS.limits;
+	const modified = () => isSettingDefinedInScope("limits", props.layers, props.scope);
+	const note = () => settingScopeNote("limits", props.layers, props.scope, Boolean(state.workspace));
+
+	const saveLimitField = (field: keyof Settings["limits"], next: number) =>
+		props.onSave("limits", { ...limits(), [field]: next });
 
 	return (
 		<div class="settings-subsection">

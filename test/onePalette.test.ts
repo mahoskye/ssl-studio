@@ -13,9 +13,10 @@ const source = (path: string) => readFileSync(join(import.meta.dir, "..", path),
 describe("one command palette", () => {
 	test("F1 and Ctrl+Shift+P open it, and Ctrl+G the box for a line, from anywhere", () => {
 		const commands = source("src/view/commands.ts");
-		expect(commands).toContain('\tf1: "command-palette",');
-		expect(commands).toContain('\t"ctrl+shift+p": "command-palette",');
-		expect(commands).toContain('\t"ctrl+g": "go-to-line",');
+		const keys = source("src/view/keys.ts");
+		expect(keys).toContain('\tf1: "command-palette",');
+		expect(keys).toContain('\t"ctrl+shift+p": "command-palette",');
+		expect(keys).toContain('\t"ctrl+g": "go-to-line",');
 		expect(commands).not.toContain('"editor-commands"');
 		// In the code editor its own commands for the two are the app's boxes, so its keys open them as well.
 		expect(commands).toContain('monaco.editor.addCommand({ id: "editor.action.quickCommand", run: () => runCommand("command-palette") });');

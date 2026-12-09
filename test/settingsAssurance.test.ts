@@ -2,14 +2,15 @@
 // state-machine assurance tests for Settings, Themes & Customizations
 // (docs/features/settings-themes-and-customizations.md).
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "../src/bun/agent";
 import { createBackend, type Host } from "../src/bun/backend";
 import { CustomizationsStore } from "../src/bun/customizations";
 import { dirs } from "../src/bun/paths";
-import { atomicWrite, checked, SettingsStore, stripUserOnly, USER_ONLY_SETTINGS } from "../src/bun/settings";
+import { atomicWrite, checked, MAX_THEME_BYTES, SettingsStore, stripUserOnly, USER_ONLY_SETTINGS } from "../src/bun/settings";
+import { startWebHost } from "../src/bun/web";
 import { WorkspaceCollection } from "../src/bun/workspaceCollection";
 import * as agentCustomizations from "../src/shared/agentCustomizations";
 import {
@@ -970,6 +971,302 @@ describe("Cycle 2 Pass 1 QA Bug Ratchets — Backend, Nested RO, .ssl-workspace 
 				await expect(cust.save(created.path, "# Blocked")).rejects.toThrow(/read-only/i);
 			} finally {
 				col.close();
+			}
+		});
+	});
+});
+
+describe("Cycle 3 Adversarial QA Ratchets — Symlink 0o444, MCP Trust/URL, Theme Caps & Multi-Tab Sync", () => {
+	test("[C3-2][CTR-03][ERR-03][REQ-17][REQ-18] CustomizationsStore follows safe in-root symlinks, honors 0o444 target locks, and blocks symlink escapes", async () => {
+		const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+		if (process.platform === "win32" || isRoot) return;
+		await withSandbox(async ({ box, home, wsA }) => {
+			const rulesDir = join(wsA, ".agents", "rules");
+			const sslStudioDir = join(wsA, ".ssl-studio");
+			mkdirSync(rulesDir, { recursive: true });
+			mkdirSync(sslStudioDir, { recursive: true });
+
+			const lockedRule = join(rulesDir, "locked.md");
+			const linkRo = join(rulesDir, "link-ro.md");
+			const writableRule = join(rulesDir, "writable.md");
+			const linkRw = join(rulesDir, "link-rw.md");
+			const outsideFile = join(box, "outside-secret.md");
+			const linkOutside = join(rulesDir, "link-escape.md");
+			const lockedMcp = join(sslStudioDir, "mcp-locked.json");
+			const linkMcp = join(sslStudioDir, "mcp.json");
+
+			writeFileSync(lockedRule, "# Immutable Rule\n");
+			writeFileSync(writableRule, "# Original Writable Rule\n");
+			writeFileSync(outsideFile, "# Outside Secret\n");
+			writeFileSync(lockedMcp, JSON.stringify({ servers: { locked: { transport: "stdio", command: "bun" } } }, null, 2) + "\n");
+			symlinkSync(lockedRule, linkRo);
+			symlinkSync(writableRule, linkRw);
+			symlinkSync(outsideFile, linkOutside);
+			symlinkSync(lockedMcp, linkMcp);
+			chmodSync(lockedRule, 0o444);
+			chmodSync(lockedMcp, 0o444);
+
+			const store = new CustomizationsStore(() => wsA, () => home);
+			try {
+				// Symlink -> 0o444 file MUST reject and preserve both the symlink and locked target.
+				await expect(store.save(linkRo, "# Bypassed!\n")).rejects.toThrow(/read-only/i);
+				expect(lstatSync(linkRo).isSymbolicLink()).toBe(true);
+				expect(readFileSync(lockedRule, "utf8")).toBe("# Immutable Rule\n");
+
+				// Symlink -> writable in-root file writes through to target while keeping the symlink intact.
+				await store.save(linkRw, "# Updated via safe symlink\n");
+				expect(lstatSync(linkRw).isSymbolicLink()).toBe(true);
+				expect(readFileSync(writableRule, "utf8")).toBe("# Updated via safe symlink\n");
+
+				// Workspace opened through a symlinked ancestor (like macOS /var -> /private/var) still honors 0o444 and writable symlinks.
+				const wsAlias = join(box, "ws-alias");
+				symlinkSync(wsA, wsAlias);
+				const aliasStore = new CustomizationsStore(() => wsAlias, () => home);
+				await expect(aliasStore.save(join(wsAlias, ".agents", "rules", "link-ro.md"), "# Alias Bypass!\n")).rejects.toThrow(/read-only/i);
+				await aliasStore.save(join(wsAlias, ".agents", "rules", "link-rw.md"), "# Updated via alias symlink\n");
+				expect(readFileSync(writableRule, "utf8")).toBe("# Updated via alias symlink\n");
+
+				// Symlink -> outside workspace is rejected and target stays untouched.
+				await expect(store.save(linkOutside, "# Escaped!\n")).rejects.toThrow(/outside|escape/i);
+				expect(readFileSync(outsideFile, "utf8")).toBe("# Outside Secret\n");
+
+				// Symlinked mcp.json -> 0o444 target MUST reject without replacing symlink.
+				await expect(
+					store.saveMcpServer("workspace", { id: "locked", transport: "stdio", command: "node" }),
+				).rejects.toThrow(/read-only/i);
+				expect(lstatSync(linkMcp).isSymbolicLink()).toBe(true);
+				expect(readFileSync(lockedMcp, "utf8")).toContain('"command": "bun"');
+			} finally {
+				chmodSync(lockedRule, 0o644);
+				chmodSync(lockedMcp, 0o644);
+			}
+		});
+	});
+
+	test("[C3-7][CTR-07][ERR-07][STATE-09] CustomizationsStore.setMcpTrust refuses to clobber corrupt/non-object mcp-trust.json, preserves sibling workspaces, and guards root switches", async () => {
+		await withSandbox(async ({ config, home, wsA, wsB }) => {
+			let activeRoot = wsA;
+			const store = new CustomizationsStore(() => activeRoot, () => home);
+			const trustPath = join(config, "mcp-trust.json");
+			const fp = "a".repeat(64);
+
+			// 1. Corrupt JSON must NEVER be clobbered by setMcpTrust; discovery still treats servers as untrusted.
+			await store.saveMcpServer("workspace", { id: "demo", transport: "stdio", command: "bun" });
+			const corruptText = '{ "other1234567890ab:srv": broken }';
+			writeFileSync(trustPath, corruptText);
+			expect(store.listMcpServers().find((m) => m.id === "demo")?.trusted).toBe(false);
+			await expect(store.setMcpTrust("demo", fp, true)).rejects.toThrow(/Refusing to overwrite mcp-trust\.json.*invalid JSON/i);
+			expect(readFileSync(trustPath, "utf8")).toBe(corruptText);
+
+			// 2. Non-object JSON must also be refused without clobbering.
+			writeFileSync(trustPath, "[]\n");
+			await expect(store.setMcpTrust("demo", fp, true)).rejects.toThrow(/Refusing to overwrite mcp-trust\.json.*JSON object/i);
+			expect(readFileSync(trustPath, "utf8")).toBe("[]\n");
+
+			// 3. Valid sibling trust entry is preserved when adding a new workspace trust entry.
+			const siblingKey = "1111222233334444:other-srv";
+			const siblingFp = "b".repeat(64);
+			writeFileSync(trustPath, JSON.stringify({ [siblingKey]: siblingFp }, null, 2) + "\n");
+			const demoEntry = store.listMcpServers().find((m) => m.id === "demo")!;
+			await store.setMcpTrust("demo", demoEntry.fingerprint, true);
+			const written = JSON.parse(readFileSync(trustPath, "utf8")) as Record<string, string>;
+			expect(written[siblingKey]).toBe(siblingFp);
+			expect(store.listMcpServers().find((m) => m.id === "demo")?.trusted).toBe(true);
+			if (process.platform !== "win32") {
+				expect(statSync(trustPath).mode & 0o777).toBe(0o600);
+			}
+
+			// 4. Queued setMcpTrust rejects cleanly if workspace root changes before it runs inside mcpSerial.
+			const p1 = store.setMcpTrust("demo", demoEntry.fingerprint, false).catch((e) => e as Error);
+			const p2 = store.setMcpTrust("demo", demoEntry.fingerprint, true).catch((e) => e as Error);
+			activeRoot = wsB;
+			const [err1, err2] = await Promise.all([p1, p2]);
+			expect(err1).toBeInstanceOf(Error);
+			expect((err1 as Error).message).toMatch(/workspace changed/i);
+			expect(err2).toBeInstanceOf(Error);
+			expect((err2 as Error).message).toMatch(/workspace changed/i);
+		});
+	});
+
+	test("[C3-8][REQ-18][CTR-12][ERR-07] Remote MCP URLs forbid embedded credentials, accept query/fragment @ without leading slash, and error messages never echo raw URL secrets", async () => {
+		expect(isValidMcpHttpUrl("https://user:secret@mcp.example.internal/mcp")).toBe(false);
+		expect(isValidMcpHttpUrl("http://token@127.0.0.1:8080/mcp")).toBe(false);
+		expect(isValidMcpHttpUrl("https://:@mcp.example.internal/mcp")).toBe(false);
+		expect(isValidMcpHttpUrl("https://@mcp.example.internal/mcp")).toBe(false);
+		expect(isValidMcpHttpUrl("https://mcp.example.internal/mcp")).toBe(true);
+		// C3-P2-2: credential-free URLs with `@` in query or fragment (even with no `/` before `?`/`#`) must be accepted.
+		expect(isValidMcpHttpUrl("https://mcp.example.com?email=a@b.com")).toBe(true);
+		expect(isValidMcpHttpUrl("http://127.0.0.1:8080?user=a@b")).toBe(true);
+		expect(isValidMcpHttpUrl("https://mcp.example.com#team@org")).toBe(true);
+
+		// parseMcpConfigJson drops credentialed remote entries while keeping clean siblings (including query/fragment `@`).
+		const parsed = agentCustomizations.parseMcpConfigJson(
+			JSON.stringify({
+				servers: {
+					leaky: { transport: "http", url: "https://alice:S3CR3T_PASS@mcp.example/api" },
+					emptyCred: { transport: "http", url: "https://:@mcp.example/api" },
+					clean: { transport: "http", url: "https://mcp.example/api" },
+					queryAt: { transport: "http", url: "https://mcp.example.com?email=a@b.com" },
+					fragAt: { transport: "sse", url: "https://mcp.example.com#team@org" },
+				},
+			}),
+		);
+		expect(Object.keys(parsed).sort()).toEqual(["clean", "fragAt", "queryAt"]);
+
+		await withSandbox(async ({ home, wsA }) => {
+			const store = new CustomizationsStore(() => wsA, () => home);
+			await store.saveMcpServer("workspace", {
+				id: "query-at-srv",
+				transport: "http",
+				url: "https://mcp.example.com?email=a@b.com",
+			});
+			expect(store.listMcpServers().some((m) => m.id === "query-at-srv" && m.url === "https://mcp.example.com?email=a@b.com")).toBe(true);
+
+			let credErr = "";
+			try {
+				await store.saveMcpServer("workspace", {
+					id: "cred-srv",
+					transport: "http",
+					url: "https://alice:TOP_SECRET_CRED@mcp.example/api",
+				});
+			} catch (e: any) {
+				credErr = String(e?.message ?? e);
+			}
+			expect(credErr).toMatch(/embedded credentials/i);
+			expect(credErr).not.toContain("TOP_SECRET_CRED");
+
+			let malformedErr = "";
+			try {
+				await store.saveMcpServer("workspace", {
+					id: "bad-url",
+					transport: "sse",
+					url: "not a valid url ?api_key=LEAKED_TOKEN_42",
+				});
+			} catch (e: any) {
+				malformedErr = String(e?.message ?? e);
+			}
+			expect(malformedErr).toMatch(/Invalid MCP server URL/i);
+			expect(malformedErr).not.toContain("LEAKED_TOKEN_42");
+		});
+	});
+
+	test("[C3-9][REQ-08][CTR-09][ERR-05] SettingsStore.importTheme and themes() enforce regular-file checks, 2 MB size cap, 250-char NAME_MAX ID cap, and symlink containment", async () => {
+		await withSandbox(async ({ box, config }) => {
+			const store = new SettingsStore(() => null);
+
+			// 1. Directory path rejected.
+			await expect(store.importTheme(box)).rejects.toThrow(/not a regular file/i);
+
+			// 2. Oversized theme (> MAX_THEME_BYTES) rejected on import.
+			const hugePath = join(box, "huge.json");
+			writeFileSync(hugePath, `{"name":"Huge","pad":"${"a".repeat(MAX_THEME_BYTES + 1024)}"}`);
+			await expect(store.importTheme(hugePath)).rejects.toThrow(/exceeds the maximum size/i);
+
+			// 3. Long filename caps ID cleanly to <= 250 chars (fitting <id>.json within POSIX 255-byte NAME_MAX) and loads back via themes().
+			const longName = `${"longtheme".repeat(12)}.jsonc`;
+			const longPath = join(box, longName);
+			writeFileSync(longPath, '// bench theme\n{"name":"Long Bench Theme","colors":{"editor.background":"#181818"}}\n');
+			const imported = await store.importTheme(longPath);
+			expect(imported.id.startsWith("custom:")).toBe(true);
+			expect(imported.id.slice("custom:".length).length).toBeLessThanOrEqual(250);
+			expect(imported.name).toBe("Long Bench Theme");
+
+			if (process.platform !== "win32") {
+				// Extensionless 255-char filename would exceed NAME_MAX once ".json" is appended without the 250-char cap.
+				const maxLenPath = join(box, "z".repeat(255));
+				writeFileSync(maxLenPath, '{"name":"Max Len Theme","colors":{"editor.background":"#191919"}}\n');
+				const capped = await store.importTheme(maxLenPath);
+				expect(capped.id).toBe(`custom:${"z".repeat(250)}`);
+			}
+
+			// 4. themes() skips oversized files and escaping symlinks inside themes/ without breaking valid themes.
+			const themesDir = join(config, "themes");
+			writeFileSync(join(themesDir, "bloated.json"), `{"name":"Bloated","pad":"${"b".repeat(MAX_THEME_BYTES + 1024)}"}`);
+			if (process.platform !== "win32") {
+				const outsideSecret = join(box, "outside-theme.json");
+				writeFileSync(outsideSecret, '{"name":"Outside","colors":{}}\n');
+				symlinkSync(outsideSecret, join(themesDir, "escaped.json"));
+				const escapedSource = join(box, "escaped.json");
+				writeFileSync(escapedSource, '{"name":"OverwriteAttempt","colors":{}}\n');
+				await expect(store.importTheme(escapedSource)).rejects.toThrow(/symlink|outside|workspace/i);
+				expect(readFileSync(outsideSecret, "utf8")).toContain('"Outside"');
+			}
+
+			const list = await store.themes();
+			expect(list.some((t) => t.id === imported.id)).toBe(true);
+			expect(list.some((t) => t.id === "custom:bloated")).toBe(false);
+			expect(list.some((t) => t.id === "custom:escaped")).toBe(false);
+		});
+	});
+
+	test("[C3-11][STATE-06][CTR-04][CTR-05] startWebHost broadcasts settingsChanged and customizationsChanged to sibling tabs only (no self-echo, no layout spam)", async () => {
+		await withSandbox(async ({ wsA }) => {
+			const token = "c3-multitab-sync-token";
+			const webHost = startWebHost({ port: 0, folder: wsA, token });
+			const port = webHost.server.port!;
+			const openClient = () =>
+				new Promise<{ ws: WebSocket; pushes: { event: string; payload: any }[]; call: (method: string, args?: unknown[]) => Promise<any> }>(
+					(resolveClient, rejectClient) => {
+						const ws = new WebSocket(`ws://127.0.0.1:${port}/backend?token=${token}`, {
+							headers: { origin: `http://127.0.0.1:${port}` },
+						} as any);
+						let nextId = 1;
+						const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+						const pushes: { event: string; payload: any }[] = [];
+						ws.addEventListener("message", (ev) => {
+							const msg = JSON.parse(String(ev.data));
+							if ("event" in msg) {
+								pushes.push({ event: msg.event, payload: msg.payload });
+								return;
+							}
+							const w = pending.get(msg.id);
+							pending.delete(msg.id);
+							if (msg.error !== undefined) w?.reject(new Error(msg.error));
+							else w?.resolve(msg.result);
+						});
+						ws.addEventListener(
+							"open",
+							() =>
+								resolveClient({
+									ws,
+									pushes,
+									call: (method, args = []) =>
+										new Promise((res, rej) => {
+											const id = nextId++;
+											pending.set(id, { resolve: res, reject: rej });
+											ws.send(JSON.stringify({ id, method, args }));
+										}),
+								}),
+							{ once: true },
+						);
+						ws.addEventListener("error", () => rejectClient(new Error("ws open failed")), { once: true });
+					},
+				);
+
+			const tab1 = await openClient();
+			const tab2 = await openClient();
+			try {
+				// 1. Non-layout settings save broadcasts settingsChanged to tab2 only (never self-echo to tab1).
+				await tab1.call("saveSettings", ["workspace", { fontSize: 19 }]);
+				await new Promise((r) => setTimeout(r, 30));
+				expect(tab2.pushes.some((p) => p.event === "settingsChanged" && p.payload?.scope === "workspace")).toBe(true);
+				expect(tab1.pushes.some((p) => p.event === "settingsChanged")).toBe(false);
+
+				// 2. Layout-only settings save does NOT spam sibling tabs with settingsChanged.
+				tab2.pushes.length = 0;
+				await tab1.call("saveSettings", ["workspace", { layout: { left: false } }]);
+				await new Promise((r) => setTimeout(r, 30));
+				expect(tab2.pushes.some((p) => p.event === "settingsChanged")).toBe(false);
+
+				// 3. MCP save broadcasts customizationsChanged to tab2 only (no self-echo to tab1).
+				await tab1.call("mcpSave", ["user", { id: "sync-srv", transport: "http", url: "https://mcp.example/api" }]);
+				await new Promise((r) => setTimeout(r, 30));
+				expect(tab2.pushes.some((p) => p.event === "customizationsChanged" && p.payload?.scope === "user")).toBe(true);
+				expect(tab1.pushes.some((p) => p.event === "customizationsChanged")).toBe(false);
+			} finally {
+				tab1.ws.close();
+				tab2.ws.close();
+				webHost.stop();
 			}
 		});
 	});

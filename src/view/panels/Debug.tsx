@@ -16,13 +16,13 @@ import { splitAtLine } from "../../shared/sqlDataSource";
 import { backend } from "../backend";
 import { openSettings } from "../commands";
 import {
-	addWatch,
 	autoDebugBackend,
 	cachedDataSourceSqlStartLine,
-	clearAllBreakpoints,
 	clearSessionAuthSecret,
+	confirmClearAllBreakpoints,
 	continueDebug,
 	debug,
+	debugWorkspaceEpoch,
 	discoverLiveWorkspaceFixtures,
 	dismissDebugError,
 	effectiveDebugBackend,
@@ -35,6 +35,7 @@ import {
 	isSqlPath,
 	launchDebug,
 	pauseDebug,
+	promptAddWatch,
 	removeBreakpoint,
 	removeWatch,
 	replayJumpDebug,
@@ -52,12 +53,12 @@ import {
 	testDebugHealth,
 	toggleVariableExpand,
 } from "../debug/store";
-import { ask, browseWorkspaceFile, choose } from "../dialogs";
+import { browseWorkspaceFile } from "../dialogs";
 import { flushActiveDebugMarks } from "../editor/debugMarks";
 import { monaco } from "../editor/monaco";
 import { Icon } from "../Icon";
 import { lspReadyEpoch, session } from "../lsp/session";
-import { activePath, canonical, documents, folderForPath, isInsideWorkspace, isMultiRootWorkspace, notify, openFile, relativeInWorkspace, state, workspaceFolders } from "../state";
+import { activePath, canonical, documents, folderForPath, isInsideWorkspace, isMultiRootWorkspace, notify, openFile, relativeInWorkspace, state, workspaceFolders, workspaceResetEpoch } from "../state";
 import { symbols, symbolsReadyPath } from "./Objects";
 
 const PARAM_TYPES: readonly DebugParamType[] = ["string", "number", "boolean", "date", "null", "json"];
@@ -81,18 +82,309 @@ function targetKindFor(path: string): DebugTargetKind {
 	return "script";
 }
 
+export function nextVarTreeFocusIndex(currentIdx: number, itemCount: number, delta: "up" | "down" | "home" | "end"): number {
+	if (itemCount <= 0 || currentIdx < 0) return -1;
+	if (delta === "up") return Math.max(0, currentIdx - 1);
+	if (delta === "down") return Math.min(itemCount - 1, currentIdx + 1);
+	if (delta === "home") return 0;
+	return itemCount - 1;
+}
+
 function moveTreeFocus(currentEl: HTMLElement, delta: "up" | "down" | "home" | "end") {
 	const tree = currentEl.closest('[role="tree"]');
 	if (!tree) return;
 	const items = Array.from(tree.querySelectorAll<HTMLElement>('[role="treeitem"]'));
 	const idx = items.indexOf(currentEl);
-	if (idx < 0) return;
-	let nextIdx = idx;
-	if (delta === "up") nextIdx = Math.max(0, idx - 1);
-	else if (delta === "down") nextIdx = Math.min(items.length - 1, idx + 1);
-	else if (delta === "home") nextIdx = 0;
-	else if (delta === "end") nextIdx = items.length - 1;
-	items[nextIdx]?.focus();
+	const nextIdx = nextVarTreeFocusIndex(idx, items.length, delta);
+	if (nextIdx >= 0) items[nextIdx]?.focus();
+}
+
+let targetPickSeq = 0;
+
+/** Opens the workspace file browser to pin a runnable target, aborting if a workspace switch/reset occurs while open (C3-D2). */
+export async function pickDebugTargetFile(): Promise<boolean> {
+	const ws = snapshot(state).workspace;
+	const r = ws?.root ?? "";
+	const key = ws?.id ?? ws?.root ?? "";
+	if (!r || !key) return false;
+	const startWsEpoch = workspaceResetEpoch();
+	const startDbgEpoch = debugWorkspaceEpoch();
+	const myPickSeq = ++targetPickSeq;
+	const picked = await browseWorkspaceFile({
+		title: "Select Script, Data Source, or SQL File to Debug",
+		root: r,
+	});
+	const curWsAfterPick = snapshot(state).workspace;
+	const curKeyAfterPick = curWsAfterPick?.id ?? curWsAfterPick?.root ?? "";
+	if (
+		!picked ||
+		myPickSeq !== targetPickSeq ||
+		curKeyAfterPick !== key ||
+		workspaceResetEpoch() !== startWsEpoch ||
+		debugWorkspaceEpoch() !== startDbgEpoch
+	) {
+		return false;
+	}
+	if (!isRunnablePath(picked.path)) {
+		notify("Choose an .ssl, .srvscr, .ds, or .sql file.", "error");
+		return false;
+	}
+	if (!isInsideWorkspace(picked.path, curWsAfterPick)) return false;
+	await openFile(picked.path);
+	const curWsAfterOpen = snapshot(state).workspace;
+	const curKeyAfterOpen = curWsAfterOpen?.id ?? curWsAfterOpen?.root ?? "";
+	if (
+		myPickSeq !== targetPickSeq ||
+		curKeyAfterOpen !== key ||
+		workspaceResetEpoch() !== startWsEpoch ||
+		debugWorkspaceEpoch() !== startDbgEpoch ||
+		!isInsideWorkspace(picked.path, curWsAfterOpen)
+	) {
+		return false;
+	}
+	const opened = documents.get(canonical(picked.path));
+	if (!opened || opened.binary || opened.model.isDisposed()) {
+		notify("Could not open the selected file as a text document.", "error");
+		return false;
+	}
+	setDebug((s) => {
+		s.pinnedTarget = picked.path;
+	});
+	return true;
+}
+
+export type DebugParamsController = {
+	params: () => ParamRow[];
+	readLatestParams: () => ParamRow[];
+	updateParamById: (id: string, patch: Partial<DebugParamInput>) => void;
+	removeParamById: (id: string) => void;
+	addParam: () => void;
+};
+
+/**
+ * Reactive parameter-form controller shared by `DebugPanel` and unit tests:
+ * auto-populates from LSP `:PARAMETERS` / SQL placeholders + persisted drafts and clears
+ * `locallyEditedKeys` on BOTH workspace switches and same-Primary full resets (C3-D5).
+ */
+export function createDebugParamsController(deps: {
+	wsKey: () => string;
+	targetPath: () => string | null;
+	isTargetOpenInTabs: () => boolean;
+	symbolsReady: () => boolean;
+	targetParamKey: () => string;
+	procedures: () => { name: string; params: string[]; line: number }[];
+	topLevelParams: () => string[];
+	closedPinnedSql: () => { path: string; text: string } | null;
+	docEditTick: () => number;
+}): DebugParamsController {
+	const [params, setParams] = createSignal<ParamRow[]>([]);
+	let lastWsKey = "";
+	let lastResetVer = -1;
+	let lastParamKey = "";
+	let lastHydration = -1;
+	const locallyEditedKeys = new Set<string>();
+
+	// Auto-populate parameter form from LSP `:PARAMETERS` (procedure or top-level) or SQL `?param?` + persisted drafts.
+	createEffect(
+		() => {
+			const p = deps.targetPath();
+			return [
+				deps.wsKey(),
+				debug.workspaceResetVersion,
+				p,
+				deps.isTargetOpenInTabs(),
+				p ? isSqlDataSourcePath(p) : false,
+				deps.symbolsReady(),
+				debug.selectedProcedure,
+				deps.targetParamKey(),
+				debug.hydrationVersion,
+				deps.procedures(),
+				deps.topLevelParams(),
+				deps.closedPinnedSql(),
+				deps.docEditTick(),
+			] as const;
+		},
+		([curWsKey, curResetVer, p, isOpen, isSql, ready, proc, key, hv, procs, topParams, closedSql]) => {
+			if (curWsKey !== lastWsKey || curResetVer !== lastResetVer) {
+				lastWsKey = curWsKey;
+				lastResetVer = curResetVer;
+				lastParamKey = "";
+				lastHydration = -1;
+				locallyEditedKeys.clear();
+			}
+			if (!p) {
+				lastParamKey = "";
+				lastHydration = hv;
+				setParams([]);
+				return;
+			}
+			const sameKey = key === lastParamKey;
+			// Do not wipe active parameter rows while LSP symbols are transiently reloading for the same target/procedure,
+			// but still apply late workspace SQLite hydration (`hv !== lastHydration`) even if LSP is unready.
+			if (!isSql && !ready && sameKey && hv === lastHydration) return;
+			const saved = snapshot(debug).recentParams[key] ?? [];
+			const savedByName = new Map(saved.map((item) => [item.name.toLowerCase(), item]));
+			let discovered: string[] = [];
+			if (isSql) {
+				const canonP = canonical(p);
+				const doc = isOpen ? documents.get(canonP) : undefined;
+				let text =
+					doc && !doc.binary && !doc.model.isDisposed()
+						? doc.model.getValue()
+						: closedSql && closedSql.path === canonP
+							? closedSql.text
+							: "";
+				const sqlLine =
+					doc && typeof doc.sqlBodyLine === "number"
+						? doc.sqlBodyLine
+						: cachedDataSourceSqlStartLine(p);
+				if (typeof sqlLine === "number" && sqlLine > 0) {
+					text = splitAtLine(text, sqlLine).body;
+				} else if (isDataSourceName(p) && /^\s*\/\*/.test(text) && !text.includes("*/")) {
+					// Skip leading SSL `;`-terminated header banner comments (`/* ...;`) when LSP sqlBodyLine is unavailable (offline/cold pinned .ds).
+					let idx = 0;
+					while (idx < text.length) {
+						while (idx < text.length && /\s/.test(text[idx]!)) idx++;
+						if (text[idx] === "/" && text[idx + 1] === "*") {
+							const semi = text.indexOf(";", idx + 2);
+							if (semi >= 0) {
+								idx = semi + 1;
+								continue;
+							}
+						}
+						break;
+					}
+					text = text.slice(idx);
+				}
+				discovered = extractSqlPlaceholders(text);
+			} else if (proc) {
+				discovered = procs.find((pr) => pr.name === proc)?.params ?? [];
+			} else {
+				discovered = topParams;
+			}
+
+			const sameHydration = hv === lastHydration;
+			const hasLocalEdits = locallyEditedKeys.has(key);
+			lastParamKey = key;
+			lastHydration = hv;
+
+			// Rebuild cleanly when switching file/procedure, or when workspace hydration completes before any local edit.
+			if (!sameKey || (!sameHydration && !hasLocalEdits)) {
+				const fresh: ParamRow[] = [];
+				const seen = new Set<string>();
+				for (const name of discovered) {
+					const low = name.toLowerCase();
+					if (seen.has(low)) continue;
+					seen.add(low);
+					const persisted = savedByName.get(low);
+					fresh.push(makeParamRow(persisted ? { ...persisted } : { name, type: "string", value: "" }));
+				}
+				for (const item of saved) {
+					const low = item.name.toLowerCase();
+					if (seen.has(low)) continue;
+					seen.add(low);
+					fresh.push(makeParamRow({ ...item }));
+				}
+				setParams(fresh);
+				return;
+			}
+
+			// Same target (live code edits or late hydration after user already typed): preserve live row IDs & values!
+			const prevRows = untrack(params);
+			const discoveredSet = new Set(discovered.map((n) => n.toLowerCase()));
+			const merged: ParamRow[] = [];
+			const seen = new Set<string>();
+			for (const row of prevRows) {
+				const low = row.name.toLowerCase();
+				if (
+					!hasLocalEdits &&
+					!discoveredSet.has(low) &&
+					!savedByName.has(low) &&
+					row.value === "" &&
+					row.type === "string"
+				) {
+					continue;
+				}
+				seen.add(low);
+				merged.push(row);
+			}
+			for (const name of discovered) {
+				const low = name.toLowerCase();
+				if (seen.has(low)) continue;
+				seen.add(low);
+				const persisted = savedByName.get(low);
+				merged.push(makeParamRow(persisted ? { ...persisted } : { name, type: "string", value: "" }));
+			}
+			if (!sameHydration && hasLocalEdits) {
+				for (const item of saved) {
+					const low = item.name.toLowerCase();
+					if (seen.has(low)) continue;
+					seen.add(low);
+					merged.push(makeParamRow({ ...item }));
+				}
+			}
+			setParams(merged);
+		},
+	);
+
+	const readLatestParams = (): ParamRow[] => {
+		let latest: ParamRow[] = [];
+		setParams((prev) => {
+			latest = prev;
+			return prev;
+		});
+		return latest;
+	};
+
+	const updateParamById = (id: string, patch: Partial<DebugParamInput>) => {
+		let next: ParamRow[] = [];
+		setParams((prev) => {
+			next = prev.map((p) => {
+				if (p.id !== id) return p;
+				const updated = { ...p, ...patch };
+				if (patch.type === "null") updated.value = "";
+				else if (patch.type === "boolean" && !/^(?:true|false)$/i.test(updated.value.trim())) updated.value = "false";
+				return updated;
+			});
+			return next;
+		});
+		const key = deps.targetParamKey();
+		if (key) {
+			locallyEditedKeys.add(key);
+			saveRecentParams(key, next.map(stripParamRow), false);
+		}
+	};
+
+	const removeParamById = (id: string) => {
+		let next: ParamRow[] = [];
+		setParams((prev) => {
+			next = prev.filter((p) => p.id !== id);
+			return next;
+		});
+		const key = deps.targetParamKey();
+		if (key) {
+			locallyEditedKeys.add(key);
+			saveRecentParams(key, next.map(stripParamRow), true);
+		}
+	};
+
+	const addParam = () => {
+		let next: ParamRow[] = [];
+		setParams((prev) => {
+			const used = new Set(prev.map((p) => p.name.toLowerCase()));
+			let n = prev.length + 1;
+			while (used.has(`parg${n}`)) n++;
+			next = [...prev, makeParamRow({ name: `pArg${n}`, type: "string", value: "" })];
+			return next;
+		});
+		const key = deps.targetParamKey();
+		if (key) {
+			locallyEditedKeys.add(key);
+			saveRecentParams(key, next.map(stripParamRow), true);
+		}
+	};
+
+	return { params, readLatestParams, updateParamById, removeParamById, addParam };
 }
 
 function VariableTreeNodes(props: {
@@ -218,7 +510,6 @@ function VariableTreeNodes(props: {
 }
 
 export function DebugPanel() {
-	const [params, setParams] = createSignal<ParamRow[]>([]);
 	const [availableFixtures, setAvailableFixtures] = createSignal<string[]>([]);
 	const [fixturesLoaded, setFixturesLoaded] = createSignal(false);
 	const [pinnedSymbols, setPinnedSymbols] = createSignal<monaco.languages.DocumentSymbol[]>([]);
@@ -407,9 +698,9 @@ export function DebugPanel() {
 	createEffect(
 		() => {
 			const p = targetPath();
-			return [root(), p, isTargetOpenInTabs(), p ? isSqlDataSourcePath(p) : false, state.treeVersion] as const;
+			return [root(), debug.workspaceResetVersion, p, isTargetOpenInTabs(), p ? isSqlDataSourcePath(p) : false, state.treeVersion] as const;
 		},
-		([r, p, isOpen, isSql]) => {
+		([r, _rv, p, isOpen, isSql]) => {
 			if (!r || !p || !isSql) {
 				setClosedPinnedSql(null);
 				return;
@@ -551,8 +842,8 @@ export function DebugPanel() {
 	// Discover workspace SQL fixture files from `<schema>/database/*.sql` across all open workspace roots (C2-D4).
 	const fixtureFolderSig = createMemo(() => workspaceFolders().map((f) => canonical(f.path)).join("\n"));
 	createEffect(
-		() => [root(), fixtureFolderSig(), state.treeVersion, state.project?.schema] as const,
-		([r, _fs, _tv, projSchema]) => {
+		() => [root(), debug.workspaceResetVersion, fixtureFolderSig(), state.treeVersion, state.project?.schema] as const,
+		([r, _rv, _fs, _tv, projSchema]) => {
 			if (!r) {
 				setAvailableFixtures([]);
 				setFixturesLoaded(true);
@@ -586,236 +877,19 @@ export function DebugPanel() {
 		return p ? `${canonical(p)}::${debug.selectedProcedure}` : "";
 	});
 
-	let lastWsKey = "";
-	let lastParamKey = "";
-	let lastHydration = -1;
-	const locallyEditedKeys = new Set<string>();
+	const { params, readLatestParams, updateParamById, removeParamById, addParam } = createDebugParamsController({
+		wsKey,
+		targetPath,
+		isTargetOpenInTabs,
+		symbolsReady,
+		targetParamKey,
+		procedures,
+		topLevelParams,
+		closedPinnedSql,
+		docEditTick,
+	});
 
-	// Auto-populate parameter form from LSP `:PARAMETERS` (procedure or top-level) or SQL `?param?` + persisted drafts.
-	createEffect(
-		() => {
-			const p = targetPath();
-			return [
-				wsKey(),
-				p,
-				isTargetOpenInTabs(),
-				p ? isSqlDataSourcePath(p) : false,
-				symbolsReady(),
-				debug.selectedProcedure,
-				targetParamKey(),
-				debug.hydrationVersion,
-				procedures(),
-				topLevelParams(),
-				closedPinnedSql(),
-				docEditTick(),
-			] as const;
-		},
-		([curWsKey, p, isOpen, isSql, ready, proc, key, hv, procs, topParams, closedSql]) => {
-			if (curWsKey !== lastWsKey) {
-				lastWsKey = curWsKey;
-				lastParamKey = "";
-				lastHydration = -1;
-				locallyEditedKeys.clear();
-			}
-			if (!p) {
-				lastParamKey = "";
-				lastHydration = hv;
-				setParams([]);
-				return;
-			}
-			const sameKey = key === lastParamKey;
-			// Do not wipe active parameter rows while LSP symbols are transiently reloading for the same target/procedure,
-			// but still apply late workspace SQLite hydration (`hv !== lastHydration`) even if LSP is unready.
-			if (!isSql && !ready && sameKey && hv === lastHydration) return;
-			const saved = snapshot(debug).recentParams[key] ?? [];
-			const savedByName = new Map(saved.map((item) => [item.name.toLowerCase(), item]));
-			let discovered: string[] = [];
-			if (isSql) {
-				const canonP = canonical(p);
-				const doc = isOpen ? documents.get(canonP) : undefined;
-				let text =
-					doc && !doc.binary && !doc.model.isDisposed()
-						? doc.model.getValue()
-						: closedSql && closedSql.path === canonP
-							? closedSql.text
-							: "";
-				const sqlLine =
-					doc && typeof doc.sqlBodyLine === "number"
-						? doc.sqlBodyLine
-						: cachedDataSourceSqlStartLine(p);
-				if (typeof sqlLine === "number" && sqlLine > 0) {
-					text = splitAtLine(text, sqlLine).body;
-				} else if (isDataSourceName(p) && /^\s*\/\*/.test(text) && !text.includes("*/")) {
-					// Skip leading SSL `;`-terminated header banner comments (`/* ...;`) when LSP sqlBodyLine is unavailable (offline/cold pinned .ds).
-					let idx = 0;
-					while (idx < text.length) {
-						while (idx < text.length && /\s/.test(text[idx]!)) idx++;
-						if (text[idx] === "/" && text[idx + 1] === "*") {
-							const semi = text.indexOf(";", idx + 2);
-							if (semi >= 0) {
-								idx = semi + 1;
-								continue;
-							}
-						}
-						break;
-					}
-					text = text.slice(idx);
-				}
-				discovered = extractSqlPlaceholders(text);
-			} else if (proc) {
-				discovered = procs.find((pr) => pr.name === proc)?.params ?? [];
-			} else {
-				discovered = topParams;
-			}
-
-			const sameHydration = hv === lastHydration;
-			const hasLocalEdits = locallyEditedKeys.has(key);
-			lastParamKey = key;
-			lastHydration = hv;
-
-			// Rebuild cleanly when switching file/procedure, or when workspace hydration completes before any local edit.
-			if (!sameKey || (!sameHydration && !hasLocalEdits)) {
-				const fresh: ParamRow[] = [];
-				const seen = new Set<string>();
-				for (const name of discovered) {
-					const low = name.toLowerCase();
-					if (seen.has(low)) continue;
-					seen.add(low);
-					const persisted = savedByName.get(low);
-					fresh.push(makeParamRow(persisted ? { ...persisted } : { name, type: "string", value: "" }));
-				}
-				for (const item of saved) {
-					const low = item.name.toLowerCase();
-					if (seen.has(low)) continue;
-					seen.add(low);
-					fresh.push(makeParamRow({ ...item }));
-				}
-				setParams(fresh);
-				return;
-			}
-
-			// Same target (live code edits or late hydration after user already typed): preserve live row IDs & values!
-			const prevRows = untrack(params);
-			const discoveredSet = new Set(discovered.map((n) => n.toLowerCase()));
-			const merged: ParamRow[] = [];
-			const seen = new Set<string>();
-			for (const row of prevRows) {
-				const low = row.name.toLowerCase();
-				if (
-					!hasLocalEdits &&
-					!discoveredSet.has(low) &&
-					!savedByName.has(low) &&
-					row.value === "" &&
-					row.type === "string"
-				) {
-					continue;
-				}
-				seen.add(low);
-				merged.push(row);
-			}
-			for (const name of discovered) {
-				const low = name.toLowerCase();
-				if (seen.has(low)) continue;
-				seen.add(low);
-				const persisted = savedByName.get(low);
-				merged.push(makeParamRow(persisted ? { ...persisted } : { name, type: "string", value: "" }));
-			}
-			if (!sameHydration && hasLocalEdits) {
-				for (const item of saved) {
-					const low = item.name.toLowerCase();
-					if (seen.has(low)) continue;
-					seen.add(low);
-					merged.push(makeParamRow({ ...item }));
-				}
-			}
-			setParams(merged);
-		},
-	);
-
-	const readLatestParams = (): ParamRow[] => {
-		let latest: ParamRow[] = [];
-		setParams((prev) => {
-			latest = prev;
-			return prev;
-		});
-		return latest;
-	};
-
-	const updateParamById = (id: string, patch: Partial<DebugParamInput>) => {
-		let next: ParamRow[] = [];
-		setParams((prev) => {
-			next = prev.map((p) => {
-				if (p.id !== id) return p;
-				const updated = { ...p, ...patch };
-				if (patch.type === "null") updated.value = "";
-				else if (patch.type === "boolean" && !/^(?:true|false)$/i.test(updated.value.trim())) updated.value = "false";
-				return updated;
-			});
-			return next;
-		});
-		const key = targetParamKey();
-		if (key) {
-			locallyEditedKeys.add(key);
-			saveRecentParams(key, next.map(stripParamRow), false);
-		}
-	};
-
-	const removeParamById = (id: string) => {
-		let next: ParamRow[] = [];
-		setParams((prev) => {
-			next = prev.filter((p) => p.id !== id);
-			return next;
-		});
-		const key = targetParamKey();
-		if (key) {
-			locallyEditedKeys.add(key);
-			saveRecentParams(key, next.map(stripParamRow), true);
-		}
-	};
-
-	const addParam = () => {
-		let next: ParamRow[] = [];
-		setParams((prev) => {
-			const used = new Set(prev.map((p) => p.name.toLowerCase()));
-			let n = prev.length + 1;
-			while (used.has(`parg${n}`)) n++;
-			next = [...prev, makeParamRow({ name: `pArg${n}`, type: "string", value: "" })];
-			return next;
-		});
-		const key = targetParamKey();
-		if (key) {
-			locallyEditedKeys.add(key);
-			saveRecentParams(key, next.map(stripParamRow), true);
-		}
-	};
-
-	let pickSeq = 0;
-	const pickTargetFile = async () => {
-		const r = root();
-		const key = wsKey();
-		if (!r || !key) return;
-		const myPickSeq = ++pickSeq;
-		const picked = await browseWorkspaceFile({
-			title: "Select Script, Data Source, or SQL File to Debug",
-			root: r,
-		});
-		if (!picked || myPickSeq !== pickSeq || wsKey() !== key) return;
-		if (!isRunnablePath(picked.path)) {
-			notify("Choose an .ssl, .srvscr, .ds, or .sql file.", "error");
-			return;
-		}
-		if (!isInsideWorkspace(picked.path, snapshot(state).workspace)) return;
-		await openFile(picked.path);
-		if (myPickSeq !== pickSeq || wsKey() !== key || !isInsideWorkspace(picked.path, snapshot(state).workspace)) return;
-		const opened = documents.get(canonical(picked.path));
-		if (!opened || opened.binary || opened.model.isDisposed()) {
-			notify("Could not open the selected file as a text document.", "error");
-			return;
-		}
-		setDebug((s) => {
-			s.pinnedTarget = picked.path;
-		});
-	};
+	const pickTargetFile = () => void pickDebugTargetFile();
 
 	// Resolve effective checked SQL fixtures: intersect stored explicit selection with live workspace files (canonicalized).
 	const activeFixtures = createMemo<string[]>(() => {
@@ -879,16 +953,12 @@ export function DebugPanel() {
 	};
 
 	const handleAddWatch = async () => {
-		const expr = await ask("Add Watch expression", "");
-		if (expr && expr.trim()) addWatch(expr);
+		await promptAddWatch();
 	};
 
 	const handleClearBreakpoints = async () => {
 		if (!debug.breakpoints.length) return;
-		const CLEAR = "Remove All";
-		if ((await choose(`Remove all ${debug.breakpoints.length} breakpoints in this workspace?`, [CLEAR], { danger: CLEAR })) === CLEAR) {
-			await clearAllBreakpoints();
-		}
+		await confirmClearAllBreakpoints();
 	};
 
 	const active = () => isDebugActiveReactive();

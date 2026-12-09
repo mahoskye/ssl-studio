@@ -500,6 +500,19 @@ export const MUTATING_MENU_COMMANDS: ReadonlySet<string> = new Set([
 	"set-doc-status",
 	"record-doc-approval",
 	"link-doc-to-ticket",
+	"rename-file",
+	"trash-file",
+]);
+
+/**
+ * Workspace file-system mutation commands (`File -> New file…` and `File Actions`)
+ * that must disable when every open workspace folder is read-only.
+ */
+export const WORKSPACE_MUTATING_MENU_COMMANDS: ReadonlySet<string> = new Set([
+	"new-file",
+	"new-folder",
+	"rename-file",
+	"trash-file",
 ]);
 
 /**

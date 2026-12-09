@@ -7,7 +7,7 @@ import { recall, remember } from "../graph/canvas";
 import { ICON } from "../icons";
 import { dockedView } from "../layout";
 import { isPlanPath } from "../plan/model";
-import { activeDoc, activePath, focusEditor, planMode, setState, state, type PanelId } from "../state";
+import { activeDoc, activePath, focusEditor, onWorkspaceFullReset, planMode, setState, state, workspaceKey, type PanelId } from "../state";
 import { formatOutlineActive, observeOutlineState, outlineKey, parseOutlineActive, planPaletteKey, type OutlineMemory, type SideSnapshot } from "./outlineState";
 
 /** True when the active editor tab is a Plan file shown as its visual chart. */
@@ -94,6 +94,11 @@ export const isShown = (id: PanelId) => {
 	return isOpen(id) && !crowdedOut(sideOf(id));
 };
 
+const activeWorkspaceMemoryKey = () => {
+	const ws = snapshot(state).workspace;
+	return workspaceKey(ws) || ws?.root;
+};
+
 /** Remembered active/inactive preference for Document outline ("objects"), defaulting to active. */
 let outlineMemory: OutlineMemory = { active: true, before: null };
 export const getOutlineMemory = () => outlineMemory;
@@ -103,8 +108,8 @@ export function loadOutlineMemory(root: string | undefined) {
 }
 export function recordOutlineActive(active: boolean, before?: SideSnapshot | null) {
 	outlineMemory = active ? { active: true, before: before !== undefined ? before : outlineMemory.before } : observeOutlineState(false, outlineMemory);
-	const root = snapshot(state).workspace?.root;
-	if (root) remember(outlineKey(root), formatOutlineActive(outlineMemory.active));
+	const key = activeWorkspaceMemoryKey();
+	if (key) remember(outlineKey(key), formatOutlineActive(outlineMemory.active));
 }
 export function resetOutlineActive() {
 	recordOutlineActive(true, null);
@@ -119,12 +124,19 @@ export function loadPlanPaletteMemory(root: string | undefined) {
 }
 export function recordPlanPaletteActive(active: boolean, before?: SideSnapshot | null) {
 	planPaletteMemory = active ? { active: true, before: before !== undefined ? before : planPaletteMemory.before } : observeOutlineState(false, planPaletteMemory);
-	const root = snapshot(state).workspace?.root;
-	if (root) remember(planPaletteKey(root), formatOutlineActive(planPaletteMemory.active));
+	const key = activeWorkspaceMemoryKey();
+	if (key) remember(planPaletteKey(key), formatOutlineActive(planPaletteMemory.active));
 }
 export function resetPlanPaletteActive() {
 	recordPlanPaletteActive(true, null);
 }
+
+onWorkspaceFullReset(() => {
+	// Reset synchronously before state.workspace switches to the next workspace so stale `before` snapshots
+	// or old-workspace "off" preferences never bleed across same-Primary reloads or multi-root switches (C3-10).
+	outlineMemory = { active: true, before: null };
+	planPaletteMemory = { active: true, before: null };
+});
 
 export function showPanel(id: PanelId) {
 	const cur = snapshot(state);

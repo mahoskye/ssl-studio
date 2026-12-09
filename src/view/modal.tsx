@@ -20,6 +20,25 @@ const [depth, setDepth] = createSignal(0);
 /** True while a modal is open. The keymap stands down: only the modal's own keys work. */
 export const modalOpen = () => depth() > 0;
 
+/** Active MenuBar dropdowns and floating `<Menu>` popups, tracked by owner token so global shortcuts stand down while any menu is open (`C3-5`, `C3-9`). */
+const openMenuTokens = new Set<symbol>();
+const [openMenuCount, setOpenMenuCount] = createSignal(0);
+export function setMenuPopupOpen(token: symbol, isOpen: boolean) {
+	if (isOpen) {
+		if (!openMenuTokens.has(token)) {
+			openMenuTokens.add(token);
+			setOpenMenuCount(openMenuTokens.size);
+		}
+	} else if (openMenuTokens.delete(token)) {
+		setOpenMenuCount(openMenuTokens.size);
+	}
+}
+/** True while a `RowMenu`, `MenuBar` dropdown, or floating `<Menu>` popup is open. */
+export const anyMenuOpen = () => {
+	void openMenuCount();
+	return rowMenuOpen() || openMenuTokens.size > 0;
+};
+
 let focusFallback: () => void = () => {};
 /** Where the keyboard goes on close when what had it before is gone: the active editor. */
 export const setFocusFallback = (focus: () => void) => (focusFallback = focus);

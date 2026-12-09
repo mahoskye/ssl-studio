@@ -1,12 +1,12 @@
 // Shell-level reactive effects & center-surface focus fallback extracted from App.tsx
 // so both App.tsx and isolated Solid 2.0.3 tests execute the exact same production logic
 // without pulling in all 30 workspace panel modules.
-import { createEffect, createMemo, snapshot, untrack } from "solid-js";
+import { createEffect, createMemo, onCleanup, snapshot, untrack } from "solid-js";
 import { backend } from "./backend";
 import { review } from "./editor/Review";
 import { isPlanPath } from "./plan/model";
 import { isMarkdown, isTable } from "./project";
-import { activePath, isTabsReady, isWorkspaceSettingsReadOnly, keepForFolder, markdownMode, notify, planMode, rememberLocalLayout, setState, state, tableTextMode, workspaceKey } from "./state";
+import { activePath, isTabsReady, isWorkspaceSettingsReadOnly, keepForFolder, markdownMode, notify, onWorkspaceFullReset, planMode, rememberLocalLayout, setState, state, tableTextMode, workspaceKey, workspaceResetEpoch } from "./state";
 
 type ModeKey = "code" | "plan" | "graph" | "doc" | "table" | "review" | "welcome" | "settings" | "customizations";
 
@@ -47,6 +47,14 @@ export function useBottomByMode(workspaceRoot: () => string | undefined) {
 	const bottomByMode: Record<ModeKey, boolean> = { ...DEFAULT_BOTTOM_BY_MODE };
 	let syncingBottomMode = 0;
 	let bottomModeRoot: string | undefined;
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			Object.assign(bottomByMode, DEFAULT_BOTTOM_BY_MODE);
+			untrack(() => {
+				bottomModeRoot = workspaceRoot();
+			});
+		}),
+	);
 	createEffect(
 		() => workspaceRoot(),
 		(root) => {
@@ -62,7 +70,10 @@ export function useBottomByMode(workspaceRoot: () => string | undefined) {
 	createEffect(
 		() => rootReadyKey(),
 		([root, ready]) => {
-			if (root && ready) untrack(() => { bottomByMode[activeMode()] = state.settings.layout.bottom; });
+			if (root && ready) {
+				bottomModeRoot = root;
+				untrack(() => { bottomByMode[activeMode()] = state.settings.layout.bottom; });
+			}
 		},
 	);
 	createEffect(
@@ -183,10 +194,16 @@ export function focusCenterSurface(
  * without pulling in every panel module (`P3-1`).
  */
 export function useLayoutPersistence(isTemporaryNarrowLeft: () => boolean, delayMs = 600) {
-	/** The folder whose layout was last refused a save, which has been said: said again for another folder. */
+	/** The workspace whose layout was last refused a save, which has been said: said again for another workspace. */
 	let layoutRefused: string | null = null;
 	let lastKey: string | null = null;
 	let wasReady = false;
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			layoutRefused = null;
+			wasReady = false;
+		}),
+	);
 	const persistedKey = createMemo(
 		() => {
 			const current = state.settings.layout;
@@ -228,13 +245,15 @@ export function useLayoutPersistence(isTemporaryNarrowLeft: () => boolean, delay
 				return;
 			}
 			const targetRoot = ws.root;
+			const targetKey = wsKey;
+			const targetEpoch = workspaceResetEpoch();
 			// A moment after the layout stops changing, and only into the folder it is the layout of: when another
 			// folder is opened first, it is written before the backend leaves this one, or not at all (keepForFolder).
 			return keepForFolder(targetRoot, () => {
-				// Re-check workspace read-only state when the debounced timer fires (C2-D7):
-				// locking the folder within the debounce window falls back locally without firing a doomed RPC.
+				// Re-check workspace key, reset epoch, and read-only state when the debounced timer fires (C2-D7, C3-2):
+				// switching same-Primary [A] -> team.ssl-workspace drops the write; locking falls back locally without firing a doomed RPC.
 				const liveWs = snapshot(state).workspace;
-				if (!liveWs || liveWs.root !== targetRoot) return;
+				if (!liveWs || liveWs.root !== targetRoot || workspaceKey(liveWs) !== targetKey || workspaceResetEpoch() !== targetEpoch) return;
 				const liveKey = workspaceKey(liveWs);
 				if (isWorkspaceSettingsReadOnly(liveWs)) {
 					if (liveKey) rememberLocalLayout(liveKey, JSON.parse(layout));
@@ -245,17 +264,17 @@ export function useLayoutPersistence(isTemporaryNarrowLeft: () => boolean, delay
 					() => (layoutRefused = null),
 					(e) => {
 						// The folder's settings file cannot be written (it does not read as settings, say). Said once
-						// for a folder, not at every move of a panel; said again after a save has gone through.
-						if (state.workspace?.root !== targetRoot) return;
+						// for a workspace, not at every move of a panel; said again after a save has gone through.
 						const afterWs = snapshot(state).workspace;
-						if (afterWs && isWorkspaceSettingsReadOnly(afterWs)) {
+						if (!afterWs || afterWs.root !== targetRoot || workspaceKey(afterWs) !== targetKey || workspaceResetEpoch() !== targetEpoch) return;
+						if (isWorkspaceSettingsReadOnly(afterWs)) {
 							const afterKey = workspaceKey(afterWs);
 							if (afterKey) rememberLocalLayout(afterKey, JSON.parse(layout));
 							layoutRefused = null;
 							return;
 						}
-						if (layoutRefused !== targetRoot) notify(`The window's layout is not being kept for this folder: ${String(e?.message ?? e)}`, "error");
-						layoutRefused = targetRoot;
+						if (layoutRefused !== targetKey) notify(`The window's layout is not being kept for this folder: ${String(e?.message ?? e)}`, "error");
+						layoutRefused = targetKey;
 					},
 				);
 			}, delayMs);

@@ -299,7 +299,11 @@ function matchPathTail(candidate: string, base: string): string | null {
 	return candNorm.slice(baseNorm.length + 1);
 }
 
-function resolveWorkspacePath(ws: WorkspaceContext, rawPath: unknown, preferredRoot?: string): string | undefined {
+function isForeignAbsolutePath(p: string): boolean {
+	return /^[a-zA-Z]:/.test(p) || p.startsWith("\\\\") || p.startsWith("//") || p.startsWith("\\");
+}
+
+export function resolveWorkspacePath(ws: WorkspaceContext, rawPath: unknown, preferredRoot?: string): string | undefined {
 	if (typeof rawPath !== "string") return undefined;
 	const trimmed = rawPath.trim();
 	if (!trimmed) return undefined;
@@ -310,6 +314,10 @@ function resolveWorkspacePath(ws: WorkspaceContext, rawPath: unknown, preferredR
 			return undefined;
 		}
 	}
+	if (isForeignAbsolutePath(trimmed)) {
+		return undefined;
+	}
+	const normRel = trimmed.replace(/\\/g, "/");
 	const rawRoots = ws.roots?.length ? ws.roots : [ws.root];
 	const orderedRoots: string[] = [];
 	const seenRoots = new Set<string>();
@@ -321,14 +329,14 @@ function resolveWorkspacePath(ws: WorkspaceContext, rawPath: unknown, preferredR
 	}
 	for (const r of orderedRoots) {
 		try {
-			const candidate = ws.inside(join(r, trimmed));
+			const candidate = ws.inside(join(r, normRel));
 			if (existsSync(candidate)) return candidate;
 		} catch {
 			// Try next root.
 		}
 	}
 	try {
-		return ws.inside(join(preferredRoot ?? ws.root, trimmed));
+		return ws.inside(join(preferredRoot ?? ws.root, normRel));
 	} catch {
 		return undefined;
 	}
@@ -566,10 +574,12 @@ export class DebugManager {
 			});
 			const text = await readResponseTextWithCap(res, MAX_HEALTH_BODY_BYTES);
 			if (!res.ok) {
+				// Redact BEFORE slicing so secrets straddling byte 200 can never leak prefixes (C3-D3).
+				const safeText = redactSecret(text, authSecret, authMode).slice(0, 200);
 				return {
 					ok: false,
 					backend: "starlims-http",
-					message: redactSecret(`Bridge /health returned HTTP ${res.status}: ${text.slice(0, 200)}`, authSecret, authMode),
+					message: redactSecret(`Bridge /health returned HTTP ${res.status}: ${safeText}`, authSecret, authMode),
 				};
 			}
 			if (!text.trim()) {
@@ -585,6 +595,9 @@ export class DebugManager {
 				return { ok: false, backend: "starlims-http", message: "Bridge /health returned a non-object JSON payload." };
 			}
 			const envLabel = typeof data.environment === "string" ? data.environment : typeof data.Environment === "string" ? data.Environment : undefined;
+			const safeEnvLabel = envLabel !== undefined ? redactSecret(envLabel, authSecret, authMode) : undefined;
+			const safeBridgeVersion =
+				typeof data.bridgeVersion === "string" ? redactSecret(data.bridgeVersion, authSecret, authMode) : undefined;
 			const prodAliases = [data.production, data.Production, data.isProduction, data.IsProduction];
 			const anyTruthyProd = prodAliases.some((v) => v === true || v === 1 || (typeof v === "string" && /^(?:true|1|\.t\.|yes)$/i.test(v.trim())));
 			if (anyTruthyProd || isProductionEnvironmentName(envLabel)) {
@@ -592,7 +605,7 @@ export class DebugManager {
 					ok: false,
 					backend: "starlims-http",
 					production: true,
-					environment: envLabel ?? "PRODUCTION",
+					environment: safeEnvLabel ?? "PRODUCTION",
 					message: "Refused: this STARLIMS bridge reports a Production environment. Debugging against Production is blocked.",
 				};
 			}
@@ -601,7 +614,7 @@ export class DebugManager {
 				return {
 					ok: false,
 					backend: "starlims-http",
-					environment: envLabel,
+					environment: safeEnvLabel,
 					message: 'Refused: bridge /health must explicitly return "production": false before execution is allowed.',
 				};
 			}
@@ -610,7 +623,7 @@ export class DebugManager {
 					ok: false,
 					backend: "starlims-http",
 					production: false,
-					environment: envLabel,
+					environment: safeEnvLabel,
 					message: redactSecret(
 						typeof data.message === "string"
 							? data.message
@@ -625,11 +638,11 @@ export class DebugManager {
 			return {
 				ok: true,
 				backend: "starlims-http",
-				bridgeVersion: typeof data.bridgeVersion === "string" ? data.bridgeVersion : undefined,
-				environment: envLabel ?? "DEV",
+				bridgeVersion: safeBridgeVersion,
+				environment: safeEnvLabel ?? "DEV",
 				production: false,
 				message: redactSecret(
-					typeof data.message === "string" ? data.message : `Connected to ${envLabel ?? "DEV"} bridge.`,
+					typeof data.message === "string" ? data.message : `Connected to ${safeEnvLabel ?? "DEV"} bridge.`,
 					authSecret,
 					authMode,
 				),
@@ -1010,7 +1023,9 @@ export class DebugManager {
 				});
 				const text = await readResponseTextWithCap(res, MAX_RUN_BODY_BYTES);
 				if (!res.ok) {
-					throw new Error(redactSecret(`Bridge ${route} returned HTTP ${res.status}: ${text.slice(0, 300)}`, req.authSecret, authMode));
+					// Redact BEFORE slicing so secrets straddling byte 300 can never leak prefixes (C3-D3).
+					const safeText = redactSecret(text, req.authSecret, authMode).slice(0, 300);
+					throw new Error(redactSecret(`Bridge ${route} returned HTTP ${res.status}: ${safeText}`, req.authSecret, authMode));
 				}
 				if (!text.trim()) {
 					throw new Error(`Bridge ${route} returned an empty response body.`);
@@ -1065,7 +1080,7 @@ export class DebugManager {
 				this.emit({
 					type: "result",
 					result: {
-						columns: Array.isArray(ds.columns) ? ds.columns.map(String) : [],
+						columns: Array.isArray(ds.columns) ? ds.columns.map((c) => scrubText(String(c))) : [],
 						rows: safeRows,
 						nullCells: Array.isArray(ds.nullCells) ? ds.nullCells.filter(Array.isArray) : undefined,
 						rowCount: typeof ds.rowCount === "number" && Number.isFinite(ds.rowCount) ? ds.rowCount : safeRows.length,
@@ -2123,10 +2138,12 @@ export class DebugManager {
 					continue;
 				}
 			}
-			touchedOld.push(entry.path);
+			const nextKey = fileKey(safeNext);
+			if (nextKey !== k) {
+				touchedOld.push(entry.path);
+			}
 			this.breakpointsByPath.delete(k);
 			this.bpSyncSeq.delete(k);
-			const nextKey = fileKey(safeNext);
 			const existing = this.breakpointsByPath.get(nextKey)?.list ?? [];
 			const merged: DebugBreakpoint[] = [];
 			const seenLines = new Set<number>();
@@ -2139,10 +2156,12 @@ export class DebugManager {
 			this.breakpointsByPath.set(nextKey, { path: safeNext, list: merged });
 			movedEntries.push({ newPath: safeNext, list: merged });
 		}
-		if (touchedOld.length === 0) return;
+		if (touchedOld.length === 0 && movedEntries.length === 0) return;
+		const movedKeys = new Set(movedEntries.map((m) => fileKey(m.newPath)));
 		const activeProc = this.dapProc;
 		const syncDap = Boolean(activeProc && this.dapInitialized && isProcAlive(activeProc) && this.state.backend === "dap-stdio");
 		for (const oldPath of touchedOld) {
+			if (movedKeys.has(fileKey(oldPath))) continue;
 			this.emit({ type: "breakpoints", path: oldPath, breakpoints: [] });
 			if (syncDap && activeProc) {
 				await this.sendDapRequestOn(activeProc, "setBreakpoints", {

@@ -8,12 +8,15 @@
 // text box, selected words get "Copy", and anything else gets no menu.
 import { askedByKey, boxMenu } from "../shared/menuBar";
 import { copyText } from "./commands";
+import { displayKeyForPlatform, isMacPlatform } from "./keys";
 import { runInBox } from "./MenuBar";
 import { chooseFromMenu, type RowMenuEntry } from "./panels/RowMenu";
 import type { Point } from "./panels/Rows";
 
 const NAMES = { cut: "Cut", copy: "Copy", paste: "Paste", selectAll: "Select all" } as const;
-const KEYS = { cut: "Ctrl+X", copy: "Ctrl+C", paste: "Ctrl+V", selectAll: "Ctrl+A" } as const;
+const KEY_SPECS = { cut: "ctrl+x", copy: "ctrl+c", paste: "ctrl+v", selectAll: "ctrl+a" } as const;
+/** Platform-aware shortcut label for standard text-box clipboard/selection actions (`C3-13`, `C3-Q1`). */
+export const boxContextKey = (item: keyof typeof KEY_SPECS, mac = isMacPlatform()) => displayKeyForPlatform(KEY_SPECS[item], mac);
 
 /** A box that text is typed into. Not the text editor's own hidden one: the code has the editor's menu. */
 function typedInto(el: Element | null): HTMLInputElement | HTMLTextAreaElement | HTMLElement | null {
@@ -89,8 +92,8 @@ export function installContextMenu() {
 			if (!items.length) return;
 			const clip = items.filter((item) => item !== "selectAll");
 			const entries: RowMenuEntry[] = [
-				...clip.map((item) => ({ label: NAMES[item], value: NAMES[item], keys: KEYS[item] })),
-				...(items.includes("selectAll") ? (["separator", { label: NAMES.selectAll, value: NAMES.selectAll, keys: KEYS.selectAll }] as RowMenuEntry[]) : []),
+				...clip.map((item) => ({ label: NAMES[item], value: NAMES[item], keys: boxContextKey(item) })),
+				...(items.includes("selectAll") ? (["separator", { label: NAMES.selectAll, value: NAMES.selectAll, keys: boxContextKey("selectAll") }] as RowMenuEntry[]) : []),
 			];
 			// The keyboard stays in the box: one that saves or shuts when it loses the keyboard is not to do so for its menu.
 			void chooseFromMenu("Actions for this text box", entries, at, { box }).then((picked) => {
@@ -110,6 +113,6 @@ export function installContextMenu() {
 		const pointed = !askedByKey(keyAt, pressAt, e.timeStamp);
 		const onWords = pointed ? wordBoxes(selection.getRangeAt(0)).some((rect) => e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) : selection.containsNode(on, true);
 		if (!onWords) return;
-		void chooseFromMenu("Actions for the selected text", [{ label: NAMES.copy, value: NAMES.copy, keys: KEYS.copy }], at).then((picked) => picked === NAMES.copy && void copyText(words, "Copied the selected text."));
+		void chooseFromMenu("Actions for the selected text", [{ label: NAMES.copy, value: NAMES.copy, keys: boxContextKey("copy") }], at).then((picked) => picked === NAMES.copy && void copyText(words, "Copied the selected text."));
 	});
 }

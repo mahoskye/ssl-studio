@@ -9,6 +9,7 @@ import { DEBUG_AUTH_MODES, DEBUG_BACKENDS } from "../shared/debugProtocol";
 import { SQL_DIALECTS } from "../shared/format";
 import { jsonProblem } from "../shared/jsonCheck";
 import { parseJsonc } from "../shared/jsonc";
+import { collapsePath } from "../shared/paths";
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type SettingsScope, type ThemeFile } from "../shared/protocol";
 import { HOUSE_STYLE } from "../shared/styleProfile";
 import { sameWorkspaceId } from "../shared/workspaceFile";
@@ -41,6 +42,10 @@ export const USER_ONLY_SETTINGS = new Set([
 
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const OBJECT_KEYS = new Set(["layout", "limits", "regionColors", "keys", "editorKeys", "markdownKeys", "ssl"]);
+/** Maximum allowed byte size for an imported or loaded VS Code theme JSON/JSONC file (2 MB). */
+export const MAX_THEME_BYTES = 2 * 1024 * 1024;
+/** Maximum safe length for a sanitized imported theme filename stem (250 + ".json" = 255 bytes, POSIX NAME_MAX). */
+export const MAX_THEME_ID_LENGTH = 250;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -678,10 +683,15 @@ export class SettingsStore {
 		}
 		const loaded = await Promise.all(
 			entries
-				.filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+				.filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".json"))
 				.map(async (entry): Promise<ThemeFile | null> => {
 					try {
-						const json = await Bun.file(join(dir, entry.name)).text();
+						const full = join(dir, entry.name);
+						if (!isPathInsideRoot(dir, full, false)) return null;
+						const st = statSync(full);
+						if (!st.isFile() || st.size > MAX_THEME_BYTES) return null;
+						const json = await Bun.file(full).text();
+						if (Buffer.byteLength(json, "utf8") > MAX_THEME_BYTES) return null;
 						const baseId = basename(entry.name, ".json");
 						let name = baseId;
 						try {
@@ -704,7 +714,22 @@ export class SettingsStore {
 
 	async importTheme(source: string): Promise<ThemeFile> {
 		const dir = join(dirs.config, "themes");
+		let st;
+		try {
+			st = statSync(source);
+		} catch (e: any) {
+			throw new Error(`Theme file ${basename(source)} could not be read: ${e?.message ?? e}`);
+		}
+		if (!st.isFile()) {
+			throw new Error(`Theme path ${basename(source)} is not a regular file.`);
+		}
+		if (st.size > MAX_THEME_BYTES) {
+			throw new Error(`Theme file ${basename(source)} exceeds the maximum size (2 MB).`);
+		}
 		const json = await Bun.file(source).text();
+		if (Buffer.byteLength(json, "utf8") > MAX_THEME_BYTES) {
+			throw new Error(`Theme file ${basename(source)} exceeds the maximum size (2 MB).`);
+		}
 		let parsed: unknown;
 		try {
 			parsed = parseJsonc(json);
@@ -718,9 +743,13 @@ export class SettingsStore {
 			.replace(/\.(json|jsonc)$/i, "")
 			.replace(/[^\w.-]+/g, "-")
 			.replace(/^\.+/, "")
+			.replace(/\.+$/, "")
+			.slice(0, MAX_THEME_ID_LENGTH)
 			.replace(/\.+$/, "");
 		const id = !cleaned || cleaned === "." || cleaned === ".." || /^[-.]+$/.test(cleaned) ? "theme" : cleaned;
-		await atomicWrite(join(dir, `${id}.json`), json);
+		mkdirSync(dir, { recursive: true });
+		const dest = assertPathInsideRoot(dir, join(dir, `${id}.json`), true);
+		await atomicWrite(dest, json);
 		const name = typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : id;
 		return { id: `custom:${id}`, name, json };
 	}
@@ -733,9 +762,13 @@ const MAX_RECENT_WORKSPACES = 15;
 export function sameRecentPath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
 	if (!a || !b) return false;
 	if (a === b) return true;
+	const isAbsoluteLike = (p: string) => p.startsWith("/") || p.startsWith("\\") || /^[a-zA-Z]:(?:[\\/]|$)/.test(p);
 	const fold = (p: string) => {
-		const norm = resolve(p);
-		return platform === "win32" || platform === "darwin" ? norm.toLowerCase() : norm;
+		const collapsed =
+			platform === "win32" || /^[a-zA-Z]:(?:[\\/]|$)/.test(p) || p.includes("\\") || /^\/\/[^/]/.test(p)
+				? collapsePath(p)
+				: collapsePath(isAbsoluteLike(p) ? p : resolve(p));
+		return platform === "win32" || platform === "darwin" ? collapsed.toLowerCase() : collapsed;
 	};
 	return fold(a) === fold(b);
 }

@@ -201,7 +201,8 @@ describe("Integrated Terminal — real backend PTY lifecycle & UI wiring", () =>
 		expect(appSrc).toContain('state.bottomView === "terminal"');
 
 		const cmdSrc = repoRead("src/view/commands.ts");
-		expect(cmdSrc).toContain('"ctrl+`": "terminal"');
+		const keysSrc = repoRead("src/view/keys.ts");
+		expect(keysSrc).toContain('"ctrl+`": "terminal"');
 		expect(cmdSrc).toContain("shouldTerminalAllowShellCommand");
 
 		const menuSrc = repoRead("src/shared/menuBar.ts");

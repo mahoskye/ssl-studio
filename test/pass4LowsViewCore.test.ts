@@ -1706,7 +1706,7 @@ describe("B6-4: a query is loading from the update in which its question changes
 
 	test("the quick pick is arranged as the copy above is (source text)", () => {
 		const src = readSrc("../src/view/QuickPick.tsx");
-		expect(src).toContain("const [symbols] = createAsyncQuery(symbolFetchKey, async ({ q, sig }) => {");
+		expect(src).toContain("const [symbols] = createAsyncQuery(symbolFetchKey, async ({ q, sig, epoch }) => {");
 		expect(src).toContain('const loading = () => (mode() === "files" && files.loading) || (mode() === "symbols" && (symbolsPending() || symbols.loading));');
 		expect(src).toContain("() => (pendingEnter() && !loading() ? { pick: true as const, item: items()[selected()] } : { pick: false as const }),");
 		expect(src).toContain("onInput={(e) => (setText(e.currentTarget.value), setSelected(0), setPendingEnter(false))}");

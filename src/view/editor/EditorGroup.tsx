@@ -12,7 +12,7 @@ import { tabShown } from "../recentTabs";
 import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "./monaco";
-import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, notify, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook } from "../state";
+import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, focusRequest, folderForPath, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tabLeaving, tableTextMode, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
 import { choose } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { requestHealthScope } from "../panels/healthModel";
@@ -27,15 +27,17 @@ import { flatRegions, regionColor, symbolPath } from "./regions";
 import { BlocksView } from "../blocks/BlocksView";
 import { isPlanPath } from "../plan/model";
 import { PlanView } from "../plan/PlanView";
-import { baseName, dirName, relativePath, relativeTo } from "../../shared/paths";
+import { baseName, dirName, joinPath, relativePath, relativeTo } from "../../shared/paths";
+import { folderParts } from "../../shared/docSections";
 import { linkWritten } from "../../shared/docLinks";
 import { DRAG_TYPE, dragEffect, dropEffectFor, droppedFileNote, droppedInComment, droppedNoteLanguage, effectAllowedFor, extractCommentSpans } from "../../shared/editorDocHelpers";
 import { sslCommentSpans } from "./textmate";
 import { tabLabels } from "./tabs";
 import { Menu, type MenuItem } from "../Menu";
+import { shellKeysLabel } from "../keys";
 import { backend } from "../backend";
 import { docs, isMarkdown, isTable } from "../project";
-import { isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
+import { DOC_FOLDERS, isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
 import { docsGoverningFile, ticketForFile } from "../../shared/workContext";
 import { TableView } from "./TableView";
 import { FileView } from "./FileView";
@@ -107,10 +109,59 @@ export function editorGroupOf(source: monaco.editor.ICodeEditor | null | undefin
 	return undefined;
 }
 
+/** Builds the governing-documents `<Menu>` entries for a code file, enforcing Primary and nested RO subfolder guards (`C3-7`). */
+export function buildGoverningMenuItems(
+	list: readonly { label: string; kind: string; reason: string; path: string; line?: number }[],
+	citeOpts: { ticket?: string; codePath?: string; codeLine?: number; allowEmptySelection: true },
+): MenuItem[] {
+	const items: MenuItem[] = list.map((g) => ({
+		label: `${g.label} (${g.kind} · ${g.reason})`,
+		run: () => void openFile(g.path, g.line ? { reveal: { line: g.line } } : {}),
+	}));
+	if (items.length) items.push("separator");
+	const root = state.workspace?.root;
+	const docsDir = root ? joinPath(root, ...folderParts(state.project?.docs ?? "docs")) : "";
+	const decisionsRo = isPrimaryReadOnly() || Boolean(docsDir && isPathReadOnly(joinPath(docsDir, DOC_FOLDERS.knowledge, "decisions")));
+	const questionsRo = isPrimaryReadOnly() || Boolean(docsDir && isPathReadOnly(joinPath(docsDir, DOC_FOLDERS.knowledge, "questions")));
+	items.push(
+		{
+			label: "New decision about this code…",
+			disabled: decisionsRo,
+			why: decisionsRo ? "The decisions folder is read-only. Unlock it to add a decision." : undefined,
+			run: () => void import("../projectDocs").then((m) => m.newKnowledge("decisions", citeOpts)),
+		},
+		{
+			label: "New question about this code…",
+			disabled: questionsRo,
+			why: questionsRo ? "The questions folder is read-only. Unlock it to add a question." : undefined,
+			run: () => void import("../projectDocs").then((m) => m.newKnowledge("questions", citeOpts)),
+		},
+	);
+	return items;
+}
+
+/** Dynamic tooltip & shortcut labels for EditorGroup chrome respecting user keymap overrides and platform (`C3-13`). */
+export function editorGroupShortcutTooltips(overrides = state.settings.keys) {
+	const close = shellKeysLabel("close", overrides);
+	const mdMode = shellKeysLabel("toggle-markdown-mode", overrides);
+	const format = shellKeysLabel("format", overrides);
+	return {
+		closeKeys: close || undefined,
+		closeTitle: close ? `Close (${close})` : "Close",
+		liveTitle: mdMode ? `Live Preview while editing (${mdMode} toggles Live and Read)` : "Live Preview while editing",
+		readTitle: mdMode ? `Finished reading view (${mdMode} toggles Live and Read)` : "Finished reading view",
+		formatTitle: format ? `Format document (${format})` : "Format document",
+	};
+}
+
 /** The tab being dragged, and the group it is in. One at a time, whichever group it is over. */
 let dragged: { path: string; group: number } | null = null;
 /** Where it would land: in which group, and before which tab (last, with null). */
 const [dropAt, setDropAt] = createSignal<{ group: number; before: string | null } | null>(null);
+onWorkspaceFullReset(() => {
+	dragged = null;
+	setDropAt(null);
+});
 
 const base = (path: string) => displayName(path);
 
@@ -794,8 +845,9 @@ export function EditorGroup(props: { index: number }) {
 			NAME,
 		];
 		// Sectioned tab menu: close actions, tab state & layout, then path & reveal.
+		const { closeKeys } = editorGroupShortcutTooltips(state.settings.keys);
 		const items: RowMenuEntry[] = [
-			...(pinned() ? [] : [{ label: CLOSE, value: CLOSE, keys: "Ctrl+W" }]),
+			...(pinned() ? [] : [{ label: CLOSE, value: CLOSE, ...(closeKeys ? { keys: closeKeys } : {}) }]),
 			...submenuOrInline("Close tabs", bulkClose),
 			"separator",
 			...(g.preview === path ? [KEEP] : []),
@@ -806,7 +858,9 @@ export function EditorGroup(props: { index: number }) {
 			...submenuOrInline("Copy path", pathEntries),
 			...(inFolder ? [SHOW] : []),
 		];
+		const startEpoch = workspaceResetEpoch();
 		const picked = await chooseFromMenu(`Actions for the tab ${base(path)}`, items, at);
+		if (!picked || workspaceResetEpoch() !== startEpoch) return;
 		if (picked === CLOSE) await closeTab(path, props.index);
 		else if (picked === KEEP) keepTab(path, props.index);
 		else if (picked === OTHERS) await closeOtherTabs(path, props.index);
@@ -1024,24 +1078,13 @@ export function EditorGroup(props: { index: number }) {
 		return null;
 	};
 	const governingMenu = (): MenuItem[] => {
-		const list = governingDocs();
-		const items: MenuItem[] = list.map((g) => ({
-			label: `${g.label} (${g.kind} · ${g.reason})`,
-			run: () => void openFile(g.path, g.line ? { reveal: { line: g.line } } : {}),
-		}));
-		if (items.length) items.push("separator");
 		const codePath = active() ?? undefined;
 		const codeLine = editor?.getPosition()?.lineNumber;
 		const govTicket =
 			(codePath ? ticketForFile(docs(), codePath, state.workspace?.root, governingLinks() ?? []) : undefined) ??
 			state.settings.activeTicket?.trim() ??
 			undefined;
-		const citeOpts = { ticket: govTicket, codePath, codeLine, allowEmptySelection: true };
-		items.push(
-			{ label: "New decision about this code…", run: () => void import("../projectDocs").then((m) => m.newKnowledge("decisions", citeOpts)) },
-			{ label: "New question about this code…", run: () => void import("../projectDocs").then((m) => m.newKnowledge("questions", citeOpts)) },
-		);
-		return items;
+		return buildGoverningMenuItems(governingDocs(), { ticket: govTicket, codePath, codeLine, allowEmptySelection: true });
 	};
 
 	return (
@@ -1206,7 +1249,14 @@ export function EditorGroup(props: { index: number }) {
 										<span class="pin-mark" aria-hidden="true" />
 									</button>
 								</Show>
-								<button class="close" tabindex={-1} title="Close (Ctrl+W)" aria-label={`Close ${base(path)}${state.dirty[path] ? " (unsaved changes)" : ""}`} onMouseDown={(e) => e.button !== 1 && e.stopPropagation()} onClick={() => void closeTab(path, props.index)}>
+								<button
+									class="close"
+									tabindex={-1}
+									title={editorGroupShortcutTooltips(state.settings.keys).closeTitle}
+									aria-label={`Close ${base(path)}${state.dirty[path] ? " (unsaved changes)" : ""}`}
+									onMouseDown={(e) => e.button !== 1 && e.stopPropagation()}
+									onClick={() => void closeTab(path, props.index)}
+								>
 									<span class="dot" aria-hidden="true" />
 									<Icon name="close" class="x" />
 								</button>
@@ -1327,7 +1377,7 @@ export function EditorGroup(props: { index: number }) {
 						<button
 							class={{ on: mdViewMode() === "live" }}
 							aria-pressed={mdViewMode() === "live" ? "true" : "false"}
-							title="Live Preview while editing (Ctrl+E toggles Live and Read)"
+							title={editorGroupShortcutTooltips(state.settings.keys).liveTitle}
 							onClick={() => {
 								const p = active();
 								if (!p) return;
@@ -1341,7 +1391,7 @@ export function EditorGroup(props: { index: number }) {
 						<button
 							class={{ on: mdViewMode() === "read" }}
 							aria-pressed={mdViewMode() === "read" ? "true" : "false"}
-							title="Finished reading view (Ctrl+E toggles Live and Read)"
+							title={editorGroupShortcutTooltips(state.settings.keys).readTitle}
 							onClick={() => {
 								const p = active();
 								if (!p) return;
@@ -1395,8 +1445,9 @@ export function EditorGroup(props: { index: number }) {
 										onClick={() => {
 											const folder = readOnlyFolderForPath(roPath()) ?? folderForPath(roPath());
 											if (!folder) return;
+											const epoch = workspaceResetEpoch();
 											void choose(`Unlock “${folder.name}” so files inside it can be edited?`, ["Make Writable"]).then((ans) => {
-												if (ans === "Make Writable") void setFolderReadOnly(folder.path, false);
+												if (ans === "Make Writable" && workspaceResetEpoch() === epoch) void setFolderReadOnly(folder.path, false);
 											});
 										}}
 									>
@@ -1486,7 +1537,11 @@ export function EditorGroup(props: { index: number }) {
 										type="button"
 										class="folio-btn"
 										disabled={formatDisabled()}
-										title={formatDisabled() ? "Start or restart the language server to format SSL files" : "Format document (Ctrl+Shift+I)"}
+										title={
+											formatDisabled()
+												? "Start or restart the language server to format SSL files"
+												: editorGroupShortcutTooltips(state.settings.keys).formatTitle
+										}
 										aria-label="Format document"
 										onClick={runFormat}
 									>

@@ -76,6 +76,50 @@ function DebugFieldInput(props: {
 	);
 }
 
+export function isDebugSettingsScopeLocked(scope: SettingsScope): boolean {
+	return scope !== "user";
+}
+
+export function parseDebugAdapterArgsInput(raw: string): string[] | null {
+	const list = raw
+		.split(",")
+		.map((s) => s.trim())
+		.filter(Boolean);
+	return list.length ? list : null;
+}
+
+export async function commitDebugServerUrlSetting(
+	raw: string,
+	prevSaved: string | undefined,
+	onSaveUser: (key: "debugServerUrl", value: string | null) => Promise<boolean>,
+): Promise<boolean> {
+	const trimmed = raw.trim();
+	const prev = (prevSaved ?? "").trim();
+	if (!trimmed) {
+		const ok = await onSaveUser("debugServerUrl", null);
+		if (ok && prev) clearSessionAuthSecret();
+		return ok;
+	}
+	try {
+		const clean = validateDebugServerUrl(trimmed);
+		const ok = await onSaveUser("debugServerUrl", clean);
+		if (ok && clean !== prev) clearSessionAuthSecret();
+		return ok;
+	} catch (e: any) {
+		notify(String(e?.message ?? e), "error");
+		return false;
+	}
+}
+
+export async function commitDebugAuthModeSetting(
+	mode: DebugServerAuthMode,
+	onSaveUser: (key: "debugServerAuthMode", value: DebugServerAuthMode | null) => Promise<boolean>,
+): Promise<boolean> {
+	const ok = await onSaveUser("debugServerAuthMode", mode === "none" ? null : mode);
+	if (ok) clearSessionAuthSecret();
+	return ok;
+}
+
 export function DebugSettingsSection(props: {
 	scope: SettingsScope;
 	layers: SettingsLayers;
@@ -83,7 +127,7 @@ export function DebugSettingsSection(props: {
 	onSaveUser: <K extends keyof Settings>(key: K, value: Settings[K] | null) => Promise<boolean>;
 	onSwitchToUser: () => void;
 }) {
-	const lockedInWorkspace = () => props.scope !== "user";
+	const lockedInWorkspace = () => props.scope !== "user" && isDebugSettingsScopeLocked(props.scope);
 	const meta = (key: keyof Settings) => SETTINGS_SCHEMA_MAP.get(key)!;
 	const isMod = (key: keyof Settings) => isSettingDefinedInScope(key, props.layers, "user");
 	const argsText = () => (state.settings.debugAdapterArgs ?? []).join(", ");
@@ -95,24 +139,7 @@ export function DebugSettingsSection(props: {
 
 	const commitServerUrl = (raw: string): Promise<boolean> => {
 		if (pendingUrlCommit && pendingUrlCommit.raw === raw) return pendingUrlCommit.promise;
-		const promise = (async () => {
-			const trimmed = raw.trim();
-			const prev = (state.settings.debugServerUrl ?? "").trim();
-			if (!trimmed) {
-				const ok = await props.onSaveUser("debugServerUrl", null);
-				if (ok && prev) clearSessionAuthSecret();
-				return ok;
-			}
-			try {
-				const clean = validateDebugServerUrl(trimmed);
-				const ok = await props.onSaveUser("debugServerUrl", clean);
-				if (ok && clean !== prev) clearSessionAuthSecret();
-				return ok;
-			} catch (e: any) {
-				notify(String(e?.message ?? e), "error");
-				return false;
-			}
-		})();
+		const promise = commitDebugServerUrlSetting(raw, state.settings.debugServerUrl, props.onSaveUser);
 		const entry = { raw, promise };
 		pendingUrlCommit = entry;
 		void promise.finally(() => {
@@ -315,9 +342,8 @@ export function DebugSettingsSection(props: {
 							onChange={(e) => {
 								const el = e.currentTarget;
 								const v = el.value as DebugServerAuthMode;
-								void props.onSaveUser("debugServerAuthMode", v === "none" ? null : v).then((ok) => {
-									if (ok) clearSessionAuthSecret();
-									else el.value = state.settings.debugServerAuthMode ?? "none";
+								void commitDebugAuthModeSetting(v, props.onSaveUser).then((ok) => {
+									if (!ok) el.value = state.settings.debugServerAuthMode ?? "none";
 								});
 							}}
 						>
@@ -410,13 +436,7 @@ export function DebugSettingsSection(props: {
 							disabled={lockedInWorkspace()}
 							placeholder="Comma-separated args, e.g. dap, --stdio"
 							value={argsText()}
-							onCommit={(raw) => {
-								const list = raw
-									.split(",")
-									.map((s) => s.trim())
-									.filter(Boolean);
-								return props.onSaveUser("debugAdapterArgs", list.length ? list : null);
-							}}
+							onCommit={(raw) => props.onSaveUser("debugAdapterArgs", parseDebugAdapterArgsInput(raw))}
 						/>
 					</div>
 				</div>

@@ -49,94 +49,11 @@ import { activePath, dismiss, displayName, focusEditor, focusRequest, folderSett
 import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, loadOutlineMemory, loadPlanPaletteMemory, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, sideOf, togglePanel } from "./panels/registry";
 import { transitionOutlineAvailability, transitionPanelAvailability } from "./panels/outlineState";
 import { Welcome } from "./Welcome";
-import { ACTIVITY, BOTTOM_MIN, canFitBothPanels, CENTER_MIN, crowdedSides, dragBottomPanel, dragHorizontalPanel, EDITOR_MIN_HEIGHT, fitPanels, formatWindowTitle, horizontalChrome, LEFT_MIN, RIGHT_MIN } from "./layout";
+import { ACTIVITY, BOTTOM_MIN, canFitBothPanels, CENTER_MIN, crowdedSides, dragBottomPanel, EDITOR_MIN_HEIGHT, fitPanels, formatWindowTitle, horizontalChrome, LEFT_MIN, RIGHT_MIN } from "./layout";
 import { focusCenterSurface, useBottomByMode, useLayoutPersistence } from "./shellEffects";
+import { createSashSnapController, Splitter } from "./Splitter";
 
-export { focusCenterSurface, useBottomByMode, useLayoutPersistence };
-
-/**
- * The bar between two parts of the window. Dragged with the mouse, or moved
- * with the arrow keys when it has the keyboard; a double-click or Home puts
- * it back where it started.
- */
-function Splitter(props: {
-	axis: "x" | "y";
-	column?: number;
-	extraClass?: string;
-	label: string;
-	value: number;
-	min: number;
-	max: number;
-	onDragStart?: () => void;
-	onDragDelta: (totalDelta: number) => void;
-	onDragEnd?: () => void;
-	onStep: (stepDelta: number) => void;
-	onReset: () => void;
-}) {
-	const [dragging, setDragging] = createSignal(false);
-	let cleanupDrag: (() => void) | null = null;
-	onCleanup(() => cleanupDrag?.());
-	return (
-		<div
-			class={[
-				"splitter",
-				props.axis,
-				{
-					"after-editors": props.column === 5,
-					dragging: dragging(),
-				},
-				props.extraClass,
-			]}
-			role="separator"
-			tabindex={0}
-			aria-orientation={props.axis === "x" ? "vertical" : "horizontal"}
-			aria-label={props.label}
-			aria-valuenow={Math.round(props.value)}
-			aria-valuemin={props.min}
-			aria-valuemax={props.max}
-			title={`${props.label}: drag, or use the arrow keys. Double-click to reset.`}
-			style={props.column ? { "grid-column": String(props.column) } : undefined}
-			onDblClick={() => props.onReset()}
-			onKeyDown={(e) => {
-				const step = e.shiftKey ? 64 : 16;
-				const map: Record<string, number> = props.axis === "x" ? { ArrowLeft: -step, ArrowRight: step } : { ArrowUp: -step, ArrowDown: step };
-				const delta = map[e.key];
-				if (delta !== undefined) (e.preventDefault(), props.onStep(delta));
-				else if (e.key === "Home") (e.preventDefault(), props.onReset());
-			}}
-			onMouseDown={(start) => {
-				if (start.button !== 0) return;
-				start.preventDefault();
-				cleanupDrag?.();
-				const origin = props.axis === "x" ? start.clientX : start.clientY;
-				const prevCursor = document.body.style.cursor;
-				const prevSelect = document.body.style.userSelect;
-				document.body.style.cursor = props.axis === "x" ? "col-resize" : "row-resize";
-				document.body.style.userSelect = "none";
-				setDragging(true);
-				props.onDragStart?.();
-				const move = (e: MouseEvent) => {
-					const now = props.axis === "x" ? e.clientX : e.clientY;
-					props.onDragDelta(now - origin);
-				};
-				const finish = () => {
-					window.removeEventListener("mousemove", move);
-					window.removeEventListener("mouseup", finish);
-					window.removeEventListener("blur", finish);
-					document.body.style.cursor = prevCursor;
-					document.body.style.userSelect = prevSelect;
-					setDragging(false);
-					cleanupDrag = null;
-					props.onDragEnd?.();
-				};
-				cleanupDrag = finish;
-				window.addEventListener("mousemove", move);
-				window.addEventListener("mouseup", finish);
-				window.addEventListener("blur", finish);
-			}}
-		/>
-	);
-}
+export { focusCenterSurface, Splitter, useBottomByMode, useLayoutPersistence };
 
 /** A command's shortcut as it is now, for a tooltip: it stays true after a rebind. */
 const shortcut = (id: string) => (keysFor(id) ? ` (${keysFor(id)})` : "");
@@ -304,20 +221,30 @@ export function App() {
 	);
 	// Document outline ("objects") defaults to the right side when available and remembers
 	// whether the user left it active or inactive across tab switches and sessions.
+	const wsMemoryKey = () => workspaceKey() || state.workspace?.root;
+	const [panelResetTick, setPanelResetTick] = createSignal(0);
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			setPanelResetTick((n) => n + 1);
+		}),
+	);
 	let syncingOutline = 0;
 	const outlineAvailKey = createMemo(
 		() => {
 			const side = sideOf("objects");
 			const key = side === "left" ? ("leftView" as const) : ("rightView" as const);
 			const avail = isPanelAvailable("objects");
-			return [state.workspace?.root, isTabsReady(), avail, side, narrowPanels(), !avail && state[key] === "objects"] as const;
+			return [wsMemoryKey(), isTabsReady(), avail, side, narrowPanels(), !avail && state[key] === "objects", panelResetTick()] as const;
 		},
-		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5] },
+		{
+			equals: (a, b) =>
+				a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5] && a[6] === b[6],
+		},
 	);
 	createEffect(
 		() => outlineAvailKey(),
-		([root, ready, avail, side, narrow], prev) => {
-			if (root !== prev?.[0]) loadOutlineMemory(root);
+		([root, ready, avail, side, narrow, , resetTick], prev) => {
+			if (root !== prev?.[0] || resetTick !== prev?.[6]) loadOutlineMemory(root);
 			const res = untrack(() => {
 				if (!root || !ready || state.info?.selftest) return null;
 				const key = side === "left" ? ("leftView" as const) : ("rightView" as const);
@@ -386,17 +313,17 @@ export function App() {
 			const key = side === "left" ? ("leftView" as const) : ("rightView" as const);
 			const inPlan = isPlanChartActive();
 			const avail = isPanelAvailable("palette");
-			return [state.workspace?.root, isTabsReady(), inPlan, side, narrowPanels(), !avail && state[key] === "palette", avail] as const;
+			return [wsMemoryKey(), isTabsReady(), inPlan, side, narrowPanels(), !avail && state[key] === "palette", avail, panelResetTick()] as const;
 		},
 		{
 			equals: (a, b) =>
-				a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5] && a[6] === b[6],
+				a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5] && a[6] === b[6] && a[7] === b[7],
 		},
 	);
 	createEffect(
 		() => paletteAvailKey(),
-		([root, ready, inPlan, side, narrow, , avail], prev) => {
-			if (root !== prev?.[0]) loadPlanPaletteMemory(root);
+		([root, ready, inPlan, side, narrow, , avail, resetTick], prev) => {
+			if (root !== prev?.[0] || resetTick !== prev?.[7]) loadPlanPaletteMemory(root);
 			const res = untrack(() => {
 				if (!root || !ready || state.info?.selftest) return null;
 				// If Palette is legitimately available outside a plan chart (Markdown, SSL, Call Graph)
@@ -719,123 +646,80 @@ export function App() {
 	const bottom = () => (layout().bottom && state.workspace ? Math.max(BOTTOM_MIN, Math.min(safeBottomHeight(), maxBottom())) : 0);
 
 	// VS Code sash drag state: snapshot at drag start so overshooting never drifts,
-	// dragging below half minimum snap-closes, and dragging the bottom panel past the
-	// editor minimum snaps it to fill the entire center pane.
-	const [snapHide, setSnapHide] = createSignal<"left" | "right" | "bottom" | null>(null);
-	const [snapMaximize, setSnapMaximize] = createSignal<boolean | null>(null);
-	const isBottomMaximized = () => (snapMaximize() !== null ? snapMaximize()! : state.bottomMaximized);
-	let hSnap: { side: "left" | "right"; left: number; right: number; usable: number } | null = null;
-	let bSnap: { savedHeight: number; centerHeight: number; splitterHeight: number; wasMaximized: boolean } | null = null;
-
-	const applyHorizontal = (side: "left" | "right", startL: number, startR: number, usable: number, delta: number, allowSnap: boolean) => {
-		const res = dragHorizontalPanel(side, startL, startR, usable, delta, allowSnap);
-		if (res.collapsed) {
-			if ((side === "left" && startR > 0) || (side === "right" && startL > 0)) {
-				setState((s) => {
-					if (side === "left" && startR > 0) s.settings.layout.rightWidth = startR;
-					if (side === "right" && startL > 0) s.settings.layout.leftWidth = startL;
-				});
-			}
-			setSnapHide(side);
-			return;
-		}
-		if (snapHide() === side) setSnapHide(null);
-		if (startL > 0 || startR > 0) {
-			setState((s) => {
-				if (startL > 0) s.settings.layout.leftWidth = res.left;
-				if (startR > 0) s.settings.layout.rightWidth = res.right;
-			});
-		}
-	};
-	const startHorizontalDrag = (side: "left" | "right") => {
-		const f = fit();
-		hSnap = { side, left: f.left, right: f.right, usable: Math.max(0, size().width - horizontalChrome(f.left > 0, f.right > 0, chrome())) };
-	};
-	const dragHorizontal = (delta: number) => {
-		if (!hSnap) return;
-		applyHorizontal(hSnap.side, hSnap.left, hSnap.right, hSnap.usable, delta, true);
-	};
-	const endHorizontalDrag = () => {
-		const snap = hSnap;
-		hSnap = null;
-		if (!snap) return;
-		if (snapHide() === snap.side) {
-			setSnapHide(null);
-			// Keep pre-drag width so reopening restores the panel as the user had it.
-			if (snap.side === "left") {
-				if (narrowPanels() && narrowHosted()) setNarrowHosted(null);
-				setState((s) => {
-					s.settings.layout.leftWidth = snap.left;
-					s.settings.layout.left = false;
-				});
-			} else {
-				setState((s) => {
-					s.settings.layout.rightWidth = snap.right;
-					s.settings.layout.right = false;
-				});
-			}
-			queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && focusEditor());
-		}
-	};
-	const stepHorizontal = (side: "left" | "right", delta: number) => {
-		const f = fit();
-		const usable = Math.max(0, size().width - horizontalChrome(f.left > 0, f.right > 0, chrome()));
-		applyHorizontal(side, f.left, f.right, usable, delta, false);
-	};
-
-	const startBottomDrag = () => {
-		bSnap = {
+	// dragging below half minimum snap-closes, dragging the bottom panel past the
+	// editor minimum snaps it to fill the entire center pane, and cancelling a drag
+	// on unmount or workspace reset clears transient snap previews cleanly (C3-P2-1).
+	const sashSnap = createSashSnapController({
+		getHorizontalContext: () => {
+			const f = fit();
+			return { left: f.left, right: f.right, usable: Math.max(0, size().width - horizontalChrome(f.left > 0, f.right > 0, chrome())) };
+		},
+		getBottomContext: () => ({
 			savedHeight: bottom(),
 			centerHeight: effectiveCenterH(),
 			splitterHeight: splitSize(),
 			wasMaximized: state.bottomMaximized,
-		};
-	};
-	const dragBottom = (delta: number) => {
-		if (!bSnap) return;
-		const res = dragBottomPanel(bSnap.savedHeight, bSnap.centerHeight, bSnap.splitterHeight, delta, true, bSnap.wasMaximized);
-		if (res.collapsed) {
-			setSnapMaximize(false);
-			setSnapHide("bottom");
-			return;
-		}
-		if (snapHide() === "bottom") setSnapHide(null);
-		if (res.maximized) {
-			setSnapMaximize(true);
-			return;
-		}
-		setSnapMaximize(false);
-		setState((s) => {
-			s.settings.layout.bottomHeight = res.height;
-		});
-	};
-	const endBottomDrag = () => {
-		const snap = bSnap;
-		const maxNow = snapMaximize();
-		bSnap = null;
-		setSnapMaximize(null);
-		if (!snap) return;
-		if (snapHide() === "bottom") {
-			setSnapHide(null);
+		}),
+		setWidths: (patch) => {
+			setState((s) => {
+				if (patch.leftWidth !== undefined) s.settings.layout.leftWidth = patch.leftWidth;
+				if (patch.rightWidth !== undefined) s.settings.layout.rightWidth = patch.rightWidth;
+			});
+		},
+		setBottomHeight: (height) => {
+			setState((s) => {
+				s.settings.layout.bottomHeight = height;
+			});
+		},
+		commitHideSide: (side, restoreWidth) => {
+			// Keep pre-drag width so reopening restores the panel as the user had it.
+			if (side === "left") {
+				if (narrowPanels() && narrowHosted()) setNarrowHosted(null);
+				setState((s) => {
+					s.settings.layout.leftWidth = restoreWidth;
+					s.settings.layout.left = false;
+				});
+			} else {
+				setState((s) => {
+					s.settings.layout.rightWidth = restoreWidth;
+					s.settings.layout.right = false;
+				});
+			}
+			queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && focusEditor());
+		},
+		commitHideBottom: (restoreHeight) => {
 			setState((s) => {
 				s.bottomMaximized = false;
-				s.settings.layout.bottomHeight = snap.savedHeight;
+				s.settings.layout.bottomHeight = restoreHeight;
 				s.settings.layout.bottom = false;
 			});
 			queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && focusEditor());
-			return;
-		}
-		if (maxNow === true) {
-			// Keep pre-drag height so Restore brings the panel back where it was.
+		},
+		commitBottomMaximized: (maximized, restoreHeight) => {
 			setState((s) => {
-				s.settings.layout.bottomHeight = snap.savedHeight;
-				s.bottomMaximized = true;
+				if (restoreHeight !== undefined) s.settings.layout.bottomHeight = restoreHeight;
+				s.bottomMaximized = maximized;
 			});
-		} else if (maxNow === false) {
-			setState((s) => {
-				s.bottomMaximized = false;
-			});
-		}
+		},
+	});
+	const {
+		snapHide,
+		snapMaximize,
+		applyHorizontal,
+		startHorizontalDrag,
+		dragHorizontal,
+		endHorizontalDrag,
+		cancelHorizontalDrag,
+		startBottomDrag,
+		dragBottom,
+		endBottomDrag,
+		cancelBottomDrag,
+	} = sashSnap;
+	const isBottomMaximized = () => (snapMaximize() !== null ? snapMaximize()! : state.bottomMaximized);
+	const stepHorizontal = (side: "left" | "right", delta: number) => {
+		const f = fit();
+		const usable = Math.max(0, size().width - horizontalChrome(f.left > 0, f.right > 0, chrome()));
+		applyHorizontal(side, f.left, f.right, usable, delta, false);
 	};
 	const stepBottom = (delta: number) => {
 		const res = dragBottomPanel(bottom(), effectiveCenterH(), splitSize(), delta, false, state.bottomMaximized);
@@ -998,6 +882,7 @@ export function App() {
 					onDragStart={() => startHorizontalDrag("left")}
 					onDragDelta={dragHorizontal}
 					onDragEnd={endHorizontalDrag}
+					onDragCancel={cancelHorizontalDrag}
 					onStep={(d) => stepHorizontal("left", d)}
 					onReset={() => setState((s) => { s.settings.layout.leftWidth = Math.min(260, maxLeft()); })}
 				/>
@@ -1038,7 +923,7 @@ export function App() {
 							</CenterTabStrip>
 						</Show>
 						<Show when={state.centerView === "settings"}>
-							<CenterTabStrip chromeSurface title="Settings" tooltip="User and Workspace Settings (Ctrl+,)" icon="gear" onClose={() => setState((s) => { s.centerView = "editors"; })}>
+							<CenterTabStrip chromeSurface title="Settings" tooltip={`User and Workspace Settings${shortcut("settings")}`} icon="gear" onClose={() => setState((s) => { s.centerView = "editors"; })}>
 								<RegionBoundary what="Settings">
 									<SettingsView />
 								</RegionBoundary>
@@ -1085,6 +970,7 @@ export function App() {
 						onDragStart={startBottomDrag}
 						onDragDelta={dragBottom}
 						onDragEnd={endBottomDrag}
+						onDragCancel={cancelBottomDrag}
 						onStep={stepBottom}
 						onReset={() =>
 							setState((s) => {
@@ -1216,6 +1102,7 @@ export function App() {
 					onDragStart={() => startHorizontalDrag("right")}
 					onDragDelta={dragHorizontal}
 					onDragEnd={endHorizontalDrag}
+					onDragCancel={cancelHorizontalDrag}
 					onStep={(d) => stepHorizontal("right", d)}
 					onReset={() => setState((s) => { s.settings.layout.rightWidth = Math.min(360, maxRight()); })}
 				/>

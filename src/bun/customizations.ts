@@ -7,6 +7,7 @@ import { basename, dirname, extname, join, relative, resolve, sep } from "node:p
 import {
 	canonicalMcpSignature,
 	customizationTemplate,
+	hasEmbeddedUrlCredentials,
 	isValidMcpHttpUrl,
 	isValidMcpServerId,
 	parseCustomAgentDocument,
@@ -124,9 +125,18 @@ function modeFor(path: string, access: FileAccess): number | undefined {
 	}
 }
 
+function landing(named: string): string {
+	try {
+		if (lstatSync(named).isSymbolicLink()) return resolveRealPath(named);
+	} catch {
+		// Nothing at that path yet, or an unresolvable link: write to `named` itself.
+	}
+	return named;
+}
+
 function isOsReadOnly(path: string): boolean {
 	try {
-		if (!lstatSync(path).isFile()) return false;
+		if (!statSync(path).isFile()) return false;
 	} catch {
 		return false;
 	}
@@ -138,10 +148,19 @@ function isOsReadOnly(path: string): boolean {
 	}
 }
 
-async function atomicWriteText(target: string, text: string, access: FileAccess = "shared"): Promise<void> {
+async function atomicWriteText(named: string, text: string, access: FileAccess = "shared", boundary?: string): Promise<void> {
+	// Follow safe in-boundary symlinks (matching `settings.ts` `atomicWrite`) so OS `0o444` targets are honored
+	// and safe symlinks are never silently replaced by plain files (`C3-2`).
+	if (boundary && !isContainedWithin(boundary, named, false)) {
+		throw new Error(`${named} escapes its allowed folder.`);
+	}
+	const target = landing(named);
+	if (boundary && target !== named && !isContainedWithin(resolveRealPath(resolve(boundary), boundary), target, false)) {
+		throw new Error(`${named} escapes its allowed folder.`);
+	}
 	mkdirSync(dirname(target), { recursive: true });
 	if (isOsReadOnly(target)) {
-		throw new Error(`${target} is read-only, so it is not written over. Make the file writable and try again.`);
+		throw new Error(`${named} is read-only, so it is not written over. Make the file writable and try again.`);
 	}
 	const temp = join(dirname(target), `.ssl-studio.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
 	const mode = modeFor(target, access);
@@ -156,7 +175,7 @@ async function atomicWriteText(target: string, text: string, access: FileAccess 
 			fd = openSync(temp, flags, 0o600);
 		} catch (e: any) {
 			if (e?.code !== "EACCES" && e?.code !== "EPERM" && e?.code !== "EROFS") throw e;
-			throw new Error(`${target} cannot be saved: its folder is read-only or does not take new files.`);
+			throw new Error(`${named} cannot be saved: its folder is read-only or does not take new files.`);
 		}
 		created = true;
 		try {
@@ -277,18 +296,23 @@ export class CustomizationsStore {
 		return list;
 	}
 
-	private resolveAllowedPath(rawPath: string): { path: string; scope: CustomizationScope; skillRoot?: string } {
+	private resolveAllowedPath(rawPath: string): { path: string; scope: CustomizationScope; container: string; skillRoot?: string } {
 		const resolved = resolve(rawPath);
 		for (const target of this.allowedTargets()) {
 			if (target.kind === "file") {
 				if (isSameExactFile(target.path, resolved, target.container)) {
-					return { path: resolved, scope: target.scope };
+					return { path: resolved, scope: target.scope, container: target.container };
 				}
 				continue;
 			}
 			if (extname(resolved).toLowerCase() !== ".md") continue;
 			if (isContainedWithin(target.dir, resolved, true, target.container)) {
-				return { path: resolved, scope: target.scope, ...(target.isSkillRoot ? { skillRoot: target.dir } : {}) };
+				return {
+					path: resolved,
+					scope: target.scope,
+					container: target.container,
+					...(target.isSkillRoot ? { skillRoot: target.dir } : {}),
+				};
 			}
 		}
 		throw new Error(`Path is outside allowed customization folders: ${rawPath}`);
@@ -302,12 +326,39 @@ export class CustomizationsStore {
 			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
 			const out: Record<string, string> = {};
 			for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+				if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
 				if (typeof v === "string" && /^[0-9a-f]{64}$/.test(v)) out[k] = v;
 			}
 			return out;
 		} catch {
 			return {};
 		}
+	}
+
+	/** Reads `mcp-trust.json` strictly for writes, refusing to silently clobber corrupt, non-object, or oversized files (`C3-7`). */
+	private readTrustMapStrict(): Record<string, string> {
+		const trustFile = this.userMcpTrustPath();
+		if (!existsSync(trustFile)) return {};
+		const raw = readTextSafe(trustFile, this.userConfigDir());
+		if (!raw) {
+			throw new Error("Refusing to overwrite mcp-trust.json: the existing file is unreadable, oversized, or outside the allowed folder.");
+		}
+		if (!raw.text.trim()) return {};
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw.text);
+		} catch (e: any) {
+			throw new Error(`Refusing to overwrite mcp-trust.json: invalid JSON (${String(e?.message ?? e)}). Fix the file before updating MCP trust.`);
+		}
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			throw new Error("Refusing to overwrite mcp-trust.json: expected a JSON object at the root.");
+		}
+		const out: Record<string, string> = {};
+		for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+			if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+			if (typeof v === "string" && /^[0-9a-f]{64}$/.test(v)) out[k] = v;
+		}
+		return out;
 	}
 
 	private trustKey(root: string, serverId: string): string {
@@ -595,8 +646,9 @@ export class CustomizationsStore {
 	/** Atomically saves edits to a customization file inside an allowed customization root. */
 	async save(rawPath: string, text: string): Promise<void> {
 		const expectedRoot = this.getRoot();
-		const { path, scope } = this.resolveAllowedPath(rawPath);
+		const { path, scope, container } = this.resolveAllowedPath(rawPath);
 		this.assertWritable(path, scope);
+		this.assertWritable(landing(path), scope);
 		if (Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES) {
 			throw new Error("Customization file exceeds maximum size (512 KB).");
 		}
@@ -605,7 +657,8 @@ export class CustomizationsStore {
 				throw new Error("Workspace changed before customization save could complete.");
 			}
 			this.assertWritable(path, scope);
-			await atomicWriteText(path, text, scope === "user" ? "private" : "shared");
+			this.assertWritable(landing(path), scope);
+			await atomicWriteText(path, text, scope === "user" ? "private" : "shared", container);
 		});
 	}
 
@@ -634,7 +687,7 @@ export class CustomizationsStore {
 				break;
 		}
 		// Double-check allowed root containment (including symlink checks on existing ancestors).
-		const { path, scope } = this.resolveAllowedPath(target);
+		const { path, scope, container } = this.resolveAllowedPath(target);
 		this.assertWritable(path, scope);
 		await fileSerial.run(foldFor(path)(path), async () => {
 			if (scope === "workspace" && this.getRoot() !== root) {
@@ -644,7 +697,7 @@ export class CustomizationsStore {
 			if (existsSync(path)) {
 				throw new Error(`A ${req.kind} named "${slug}" already exists at ${path}.`);
 			}
-			await atomicWriteText(path, customizationTemplate(req), scope === "user" ? "private" : "shared");
+			await atomicWriteText(path, customizationTemplate(req), scope === "user" ? "private" : "shared", container);
 		});
 		return { path };
 	}
@@ -748,13 +801,20 @@ export class CustomizationsStore {
 			throw new Error("A remote MCP server requires a URL.");
 		}
 		if (server.url?.trim()) {
+			const trimmedUrl = server.url.trim();
+			if (hasEmbeddedUrlCredentials(trimmedUrl)) {
+				throw new Error("MCP server URL must not contain embedded credentials (use HTTP headers in user mcp.json instead).");
+			}
 			let parsedUrl: URL;
 			try {
-				parsedUrl = new URL(server.url.trim());
+				parsedUrl = new URL(trimmedUrl);
 			} catch {
-				throw new Error(`Invalid MCP server URL: ${server.url}`);
+				throw new Error("Invalid MCP server URL. Expected an http:// or https:// URL without embedded credentials.");
 			}
-			if (!isValidMcpHttpUrl(server.url)) {
+			if (parsedUrl.username || parsedUrl.password) {
+				throw new Error("MCP server URL must not contain embedded credentials (use HTTP headers in user mcp.json instead).");
+			}
+			if (!isValidMcpHttpUrl(trimmedUrl)) {
 				throw new Error(`MCP server URL must use http: or https: (got ${parsedUrl.protocol}).`);
 			}
 		}
@@ -767,12 +827,14 @@ export class CustomizationsStore {
 				? this.resolveWorkspaceMcpTarget(root!, id)
 				: { path: this.userMcpPath(), boundary: this.userConfigDir() };
 		this.assertWritable(targetInfo.path, scope);
+		this.assertWritable(landing(targetInfo.path), scope);
 		const access: FileAccess = scope === "user" ? "private" : "shared";
-		await mcpSerial.run(targetInfo.path, async () => {
+		await mcpSerial.run(foldFor(targetInfo.path)(targetInfo.path), async () => {
 			if (scope === "workspace" && this.getRoot() !== root) {
 				throw new Error("Workspace changed before MCP server save could complete.");
 			}
 			this.assertWritable(targetInfo.path, scope);
+			this.assertWritable(landing(targetInfo.path), scope);
 			const loaded = this.readExistingMcpFile(targetInfo.path, targetInfo.boundary);
 			const map = loaded?.map ?? {};
 			const rootKey = loaded?.rootKey ?? (basename(targetInfo.path) === ".mcp.json" ? "mcpServers" : "servers");
@@ -799,7 +861,7 @@ export class CustomizationsStore {
 				serversObj[k] = rest;
 			}
 			baseObj[rootKey] = serversObj;
-			await atomicWriteText(targetInfo.path, JSON.stringify(baseObj, null, 2) + "\n", access);
+			await atomicWriteText(targetInfo.path, JSON.stringify(baseObj, null, 2) + "\n", access, targetInfo.boundary);
 		});
 	}
 
@@ -814,12 +876,14 @@ export class CustomizationsStore {
 				? this.resolveWorkspaceMcpTarget(root!, id)
 				: { path: this.userMcpPath(), boundary: this.userConfigDir() };
 		this.assertWritable(targetInfo.path, scope);
+		this.assertWritable(landing(targetInfo.path), scope);
 		const access: FileAccess = scope === "user" ? "private" : "shared";
-		return mcpSerial.run(targetInfo.path, async () => {
+		return mcpSerial.run(foldFor(targetInfo.path)(targetInfo.path), async () => {
 			if (scope === "workspace" && this.getRoot() !== root) {
 				throw new Error("Workspace changed before MCP server removal could complete.");
 			}
 			this.assertWritable(targetInfo.path, scope);
+			this.assertWritable(landing(targetInfo.path), scope);
 			const loaded = this.readExistingMcpFile(targetInfo.path, targetInfo.boundary);
 			if (!loaded) return false;
 			const { map, rootKey, rawObj } = loaded;
@@ -831,7 +895,7 @@ export class CustomizationsStore {
 				serversObj[k] = rest;
 			}
 			const baseObj: Record<string, unknown> = { ...rawObj, [rootKey]: serversObj };
-			await atomicWriteText(targetInfo.path, JSON.stringify(baseObj, null, 2) + "\n", access);
+			await atomicWriteText(targetInfo.path, JSON.stringify(baseObj, null, 2) + "\n", access, targetInfo.boundary);
 			return true;
 		});
 	}
@@ -844,11 +908,14 @@ export class CustomizationsStore {
 		if (!/^[0-9a-f]{64}$/.test(fingerprint)) throw new Error("Invalid MCP trust fingerprint.");
 		const trustFile = this.userMcpTrustPath();
 		const key = this.trustKey(root, id.trim());
-		await mcpSerial.run(trustFile, async () => {
-			const map = this.readTrustMap();
+		await mcpSerial.run(foldFor(trustFile)(trustFile), async () => {
+			if (this.getRoot() !== root) {
+				throw new Error("Workspace changed before MCP trust update could complete.");
+			}
+			const map = this.readTrustMapStrict();
 			if (trusted) map[key] = fingerprint;
 			else delete map[key];
-			await atomicWriteText(trustFile, JSON.stringify(map, null, 2) + "\n", "private");
+			await atomicWriteText(trustFile, JSON.stringify(map, null, 2) + "\n", "private", this.userConfigDir());
 		});
 	}
 }

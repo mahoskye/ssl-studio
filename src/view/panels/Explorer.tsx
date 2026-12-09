@@ -5,7 +5,7 @@
 // onto a folder is moved there, after asking.
 import { Icon } from "../Icon";
 import { FileMark } from "../FileMark";
-import { createEffect, createMemo, createSignal, createStore, For, onSettled, reconcile, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, createStore, For, onSettled, reconcile, Show, snapshot, untrack } from "solid-js";
 import type { DocFile, Entry, WorkspaceFolder } from "../../shared/protocol";
 import { level } from "../../shared/houseStyle";
 import { backend, inApp } from "../backend";
@@ -146,10 +146,11 @@ let workspaceEpoch = 0;
 
 type ExplorerOpContext = { epoch: number; wsKey: string | null };
 function captureExplorerOpContext(): ExplorerOpContext {
-	return { epoch: workspaceEpoch, wsKey: workspaceKey() };
+	return { epoch: workspaceEpoch, wsKey: workspaceKey(snapshot(state).workspace) };
 }
 function isExplorerOpCurrent(ctx: ExplorerOpContext): boolean {
-	return workspaceEpoch === ctx.epoch && workspaceKey() === ctx.wsKey && Boolean(state.workspace);
+	const liveWs = snapshot(state).workspace;
+	return workspaceEpoch === ctx.epoch && workspaceKey(liveWs) === ctx.wsKey && Boolean(liveWs);
 }
 /** Explorer accordion section names backed by `localStorage`. */
 export type ExplorerSectionKey = "openEditors" | "workspace" | "outline";
@@ -1000,6 +1001,9 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 			const folder = folderForPath(entry.path);
 			if (folder) {
 				const next = (await ask("Folder label in workspace", folder.name))?.trim();
+				if (!isExplorerOpCurrent(opCtx)) return;
+				const stillPresent = workspaceFolders(snapshot(state).workspace).some((f) => sameExplorerPath(f.path, folder.path));
+				if (!stillPresent) return;
 				if (next && next !== folder.name) await renameWorkspaceFolder(folder.path, next);
 			}
 			back = entry.path;
@@ -1416,6 +1420,8 @@ function target(verb: string): { entry: Entry; where: { home?: string; follow: b
 
 /** Renames a file named from elsewhere (a row of the Docs panel): the tree's own steps, asking and all. */
 export const renameFile = (path: string) => act(RENAME, { path, name: baseName(path), kind: "file", size: 0 }, { follow: false });
+/** Prompts for and renames a workspace folder's display label (guarded against mid-prompt workspace resets/removals; C3-8). */
+export const renameFolderLabel = (path: string) => act(RENAME_FOLDER_LABEL, { path, name: baseName(path), kind: "dir", size: 0 }, { follow: false });
 /** Moves a file named from elsewhere to the trash, after asking. */
 export const trashFile = (path: string) => act(TRASH, { path, name: baseName(path), kind: "file", size: 0 }, { follow: false });
 /** Cuts an Explorer entry onto the app-internal clipboard. */

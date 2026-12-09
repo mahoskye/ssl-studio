@@ -8,6 +8,14 @@ import { log } from "./state";
  * window, and a tab that threw as it was restored did so again after every reload. Around a panel, an editor
  * group and each editor view, the same throw costs that region alone: the tabs, the menus and Save stay.
  */
+/** Formats a caught region error and schedules the stack trace to Output without mutating store during render. */
+export function recordRegionError(what: string, err: unknown): string {
+	const message = err instanceof Error ? err.message : String(err ?? "Unknown error");
+	const stack = err instanceof Error ? (err.stack ?? err.message) : String(err);
+	queueMicrotask(() => log(`display error (${what}): ${stack}`));
+	return message;
+}
+
 export function RegionBoundary(props: { what: string; hint?: string; children: JSX.Element }) {
 	return (
 		<Errored
@@ -18,9 +26,7 @@ export function RegionBoundary(props: { what: string; hint?: string; children: J
 				};
 				// Output keeps the stack: the card says what failed, the log says where. Written after this render,
 				// since the fallback is built inside a tracked scope and may not write to the store there.
-				const first = untrack(err);
-				const what = untrack(() => props.what);
-				queueMicrotask(() => log(`display error (${what}): ${first instanceof Error ? (first.stack ?? first.message) : String(first)}`));
+				recordRegionError(untrack(() => props.what), untrack(err));
 				return (
 					<div class="region-error" role="alert">
 						<strong>{props.what} could not be shown</strong>

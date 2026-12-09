@@ -5,6 +5,7 @@
 // is hiding rows is always in sight and can be cleared.
 import { createSignal, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
+import { displayKeyForPlatform, isMacPlatform } from "./keys";
 import type { MenuItem } from "./Menu";
 
 export type FilterToggle = {
@@ -59,7 +60,7 @@ export function filterToggle(text: () => string, setText: (value: string) => voi
 /** The menu item that shows a list's filter; `before` runs first (to open a folded section, say). */
 export const filterMenuItem = (toggle: FilterToggle, before?: () => void, label = "Filter…"): MenuItem => ({
 	label,
-	keys: "Ctrl+F",
+	keys: displayKeyForPlatform("ctrl+f", isMacPlatform()),
 	run: () => {
 		before?.();
 		toggle.open();

@@ -14,10 +14,10 @@ export function debugConsoleSourceLabel(path: string): string {
 	return owner ? `${owner.name}/${baseName(path)}` : baseName(path);
 }
 
-const GRID_PAGE_SIZE = 200;
-const SUBTABS: readonly DebugConsoleTab[] = ["console", "result", "sql", "diff"];
+export const GRID_PAGE_SIZE = 200;
+const CONSOLE_TABS: readonly DebugConsoleTab[] = ["console", "result", "sql", "diff"];
 
-function resultToCsv(res: DebugDataSourceResult): string {
+export function resultToCsv(res: DebugDataSourceResult): string {
 	const esc = (v: unknown) => {
 		const s = formatDebugCell(v, 10_000);
 		return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -27,7 +27,7 @@ function resultToCsv(res: DebugDataSourceResult): string {
 	return `${lines.join("\n")}\n`;
 }
 
-function uniqueColumnKeys(columns: readonly string[]): string[] {
+export function uniqueColumnKeys(columns: readonly string[]): string[] {
 	const used = new Set<string>();
 	return columns.map((col, idx) => {
 		const base = col || `col_${idx + 1}`;
@@ -39,6 +39,44 @@ function uniqueColumnKeys(columns: readonly string[]): string[] {
 		used.add(candidate);
 		return candidate;
 	});
+}
+
+export function resultToJson(res: DebugDataSourceResult): string {
+	const keys = uniqueColumnKeys(res.columns);
+	const objs = res.rows.map((row) => Object.fromEntries(keys.map((k, i) => [k, row[i] ?? null])));
+	return JSON.stringify(objs, null, 2) + "\n";
+}
+
+export function nextConsoleTabForKey(current: DebugConsoleTab, key: string): DebugConsoleTab | null {
+	const idx = CONSOLE_TABS.indexOf(current);
+	if (idx < 0) return null;
+	if (key === "ArrowRight") return CONSOLE_TABS[(idx + 1) % CONSOLE_TABS.length]!;
+	if (key === "ArrowLeft") return CONSOLE_TABS[(idx - 1 + CONSOLE_TABS.length) % CONSOLE_TABS.length]!;
+	if (key === "Home") return CONSOLE_TABS[0]!;
+	if (key === "End") return CONSOLE_TABS[CONSOLE_TABS.length - 1]!;
+	return null;
+}
+
+export function nextResultGridCell(
+	row: number,
+	col: number,
+	rowCount: number,
+	colCount: number,
+	key: string,
+): [number, number] | null {
+	const maxR = Math.max(0, rowCount - 1);
+	const maxC = Math.max(0, colCount - 1);
+	const clamp = (r: number, c: number): [number, number] => [
+		Math.max(0, Math.min(maxR, r)),
+		Math.max(0, Math.min(maxC, c)),
+	];
+	if (key === "ArrowRight") return clamp(row, col + 1);
+	if (key === "ArrowLeft") return clamp(row, col - 1);
+	if (key === "ArrowDown") return clamp(row + 1, col);
+	if (key === "ArrowUp") return clamp(row - 1, col);
+	if (key === "Home") return clamp(row, 0);
+	if (key === "End") return clamp(row, maxC);
+	return null;
 }
 
 export function DebugConsoleHeaderActions() {
@@ -96,22 +134,13 @@ export function DebugConsole() {
 	const copyResultJson = () => {
 		const res = debug.result;
 		if (!res) return;
-		const keys = uniqueColumnKeys(res.columns);
-		const objs = res.rows.map((row) => Object.fromEntries(keys.map((k, i) => [k, row[i] ?? null])));
-		void copyText(JSON.stringify(objs, null, 2) + "\n", "Copied Result Grid as JSON.");
+		void copyText(resultToJson(res), "Copied Result Grid as JSON.");
 	};
 
 	const onSubtabKeyDown = (e: KeyboardEvent & { currentTarget: HTMLElement }, current: DebugConsoleTab) => {
-		const idx = SUBTABS.indexOf(current);
-		if (idx < 0) return;
-		let nextIdx = idx;
-		if (e.key === "ArrowRight") nextIdx = (idx + 1) % SUBTABS.length;
-		else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + SUBTABS.length) % SUBTABS.length;
-		else if (e.key === "Home") nextIdx = 0;
-		else if (e.key === "End") nextIdx = SUBTABS.length - 1;
-		else return;
+		const target = nextConsoleTabForKey(current, e.key);
+		if (!target) return;
 		e.preventDefault();
-		const target = SUBTABS[nextIdx]!;
 		setTab(target);
 		const btn = e.currentTarget.closest('[role="tablist"]')?.querySelector<HTMLElement>(`#debug-subtab-${target}`);
 		btn?.focus();
@@ -413,25 +442,11 @@ export function DebugConsole() {
 																						copyCell();
 																						return;
 																					}
-																					const tbody = e.currentTarget.closest("tbody");
-																					if (e.key === "ArrowRight") {
+																					const nextPos = nextResultGridCell(rIdx(), cIdx(), visiblePageRows().length, res().columns.length, e.key);
+																					if (nextPos) {
 																						e.preventDefault();
-																						moveGridFocus(tbody, rIdx(), cIdx() + 1);
-																					} else if (e.key === "ArrowLeft") {
-																						e.preventDefault();
-																						moveGridFocus(tbody, rIdx(), cIdx() - 1);
-																					} else if (e.key === "ArrowDown") {
-																						e.preventDefault();
-																						moveGridFocus(tbody, rIdx() + 1, cIdx());
-																					} else if (e.key === "ArrowUp") {
-																						e.preventDefault();
-																						moveGridFocus(tbody, rIdx() - 1, cIdx());
-																					} else if (e.key === "Home") {
-																						e.preventDefault();
-																						moveGridFocus(tbody, rIdx(), 0);
-																					} else if (e.key === "End") {
-																						e.preventDefault();
-																						moveGridFocus(tbody, rIdx(), res().columns.length - 1);
+																						const tbody = e.currentTarget.closest("tbody");
+																						moveGridFocus(tbody, nextPos[0], nextPos[1]);
 																					}
 																				}}
 																				title="Click or press Enter to copy cell value (Arrow keys navigate)"

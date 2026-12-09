@@ -16,7 +16,7 @@ import { Modal } from "./modal";
 import { isPlanPath } from "./plan/model";
 import { fileTier, filterCommands, isScript, matchWords, orderCommands, rankSymbols } from "./quickRank";
 import { csvColumns, mdSections, planStages, symbols as fileSymbols } from "./panels/Objects";
-import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMode, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceFolders, workspaceKey } from "./state";
+import { activeDoc, activePath, canonical, documents, isInsideWorkspace, isPathReadOnly, markdownMode, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 import { docs, isMarkdown, isTable } from "./project";
 import { csvDelimiterForPath, parseCsv } from "../shared/csv";
 import { findHeadingLine } from "../shared/markdownEdit";
@@ -111,8 +111,14 @@ export function matchesDocType(doc: DocFile | undefined, path: string, wantedRaw
  * only where a symbol's name has every word typed now: such a row answers the new question too. Without this the
  * rows of the earlier question stayed in the list through the wait, and Enter opened one of them.
  */
-export function symbolsFor<S extends { name: string }>(held: { query: string; list: readonly S[] } | undefined, query: string): readonly S[] {
+export function symbolsFor<S extends { name: string }>(
+	held: { query: string; list: readonly S[]; sig?: string; resetEpoch?: number } | undefined,
+	query: string,
+	expected?: { sig?: string; resetEpoch?: number },
+): readonly S[] {
 	if (!held) return [];
+	if (expected?.sig !== undefined && held.sig !== undefined && held.sig !== expected.sig) return [];
+	if (expected?.resetEpoch !== undefined && held.resetEpoch !== undefined && held.resetEpoch !== expected.resetEpoch) return [];
 	if (held.query === query) return held.list;
 	if (!query.trim()) return [];
 	return rankSymbols(query, held.list);
@@ -134,11 +140,12 @@ export function quickModeForCommand(commandId: string | undefined): PickerOpenMo
 	return commandId ? (QUICK_PICK_COMMAND_MODE[commandId] ?? null) : null;
 }
 
-export function Picker(props: { mode: PickerOpenMode }) {
+/** Reactive state & keyboard controller for `<Picker>` (shared with behavioral Solid 2.0.3 assurance tests). */
+export function createPickerState(getMode: () => PickerOpenMode) {
 	const listId = createUniqueId();
 	let inputEl: HTMLInputElement | undefined;
 	/** What is in the box, the first character included. */
-	const [text, setText] = createSignal(prefixFor(props.mode));
+	const [text, setText] = createSignal(prefixFor(getMode()));
 	const read = createMemo(() => readQuick(text()));
 	const mode = () => read().mode;
 	const query = () => read().query;
@@ -163,7 +170,7 @@ export function Picker(props: { mode: PickerOpenMode }) {
 		});
 	};
 	createEffect(
-		() => props.mode,
+		() => getMode(),
 		(nextMode, prevMode) => {
 			if (prevMode === undefined || nextMode === prevMode) return;
 			const nextText = prefixFor(nextMode);
@@ -173,19 +180,35 @@ export function Picker(props: { mode: PickerOpenMode }) {
 		},
 	);
 	const rel = (path: string) => relativeInWorkspace(path);
-	const failedKey = createMemo(() => `${mode()}\0${workspaceKey()}`);
+	const currentWsSig = createMemo(() => {
+		const ws = state.workspace;
+		if (!ws) return "";
+		const key = workspaceKey(ws) || ws.root;
+		const folders = workspaceFolders(ws)
+			.map((f) => canonical(f.path))
+			.sort()
+			.join("\0");
+		return `${key}\0${folders}`;
+	});
+	const failedKey = createMemo(() => `${mode()}\0${currentWsSig()}\0${workspaceResetEpoch()}`);
 	createEffect(
 		() => failedKey(),
 		() => {
 			setFailed("");
 		},
 	);
+	let filesSeq = 0;
+	onCleanup(() => filesSeq++);
 	const [files] = createAsyncQuery(
-		() => (mode() === "files" && state.workspace?.root ? `${workspaceKey()}#${state.treeVersion}` : (false as const)),
+		() => (mode() === "files" && state.workspace?.root ? `${currentWsSig()}#${state.treeVersion}#${workspaceResetEpoch()}` : (false as const)),
 		() => {
+			const seq = ++filesSeq;
+			const epoch = workspaceResetEpoch();
 			setFailed("");
 			return backend.files().catch((e: any) => {
-				setFailed(String(e?.message ?? e));
+				if (seq === filesSeq && workspaceResetEpoch() === epoch) {
+					setFailed(String(e?.message ?? e));
+				}
 				return [] as string[];
 			});
 		},
@@ -219,16 +242,6 @@ export function Picker(props: { mode: PickerOpenMode }) {
 	// documents' only, and the list says so when it finds nothing.
 	let allSymbols: ReturnType<typeof session.looseSymbols> | null = null;
 	let allSymbolsWsSig = "";
-	const currentWsSig = createMemo(() => {
-		const ws = state.workspace;
-		if (!ws) return "";
-		const key = workspaceKey(ws) || ws.root;
-		const folders = workspaceFolders(ws)
-			.map((f) => canonical(f.path))
-			.sort()
-			.join("\0");
-		return `${key}\0${folders}`;
-	});
 	createEffect(
 		() => currentWsSig(),
 		(sig, prev) => {
@@ -236,6 +249,7 @@ export function Picker(props: { mode: PickerOpenMode }) {
 				allSymbols = null;
 				allSymbolsWsSig = "";
 				symbolSeq++;
+				filesSeq++;
 			}
 		},
 	);
@@ -244,14 +258,16 @@ export function Picker(props: { mode: PickerOpenMode }) {
 			allSymbols = null;
 			allSymbolsWsSig = "";
 			symbolSeq++;
+			filesSeq++;
+			setFailed("");
 			close();
 		}),
 	);
 	const symbolFetchKey = createMemo(() => {
 		const q = debouncedSymbolQuery();
-		return q === false ? (false as const) : { q, sig: currentWsSig() };
+		return q === false ? (false as const) : { q, sig: currentWsSig(), epoch: workspaceResetEpoch() };
 	});
-	const [symbols] = createAsyncQuery(symbolFetchKey, async ({ q, sig }) => {
+	const [symbols] = createAsyncQuery(symbolFetchKey, async ({ q, sig, epoch }) => {
 		const seq = ++symbolSeq;
 		try {
 			if (!allSymbols || allSymbolsWsSig !== sig) {
@@ -273,9 +289,9 @@ export function Picker(props: { mode: PickerOpenMode }) {
 			});
 			// With nothing typed, the server's answer, as it gave it before.
 			const list = q.trim() ? rankSymbols(q, both) : all.all;
-			return { query: q, list: seq === symbolSeq ? list : [], capped: all.capped };
+			return { query: q, list: seq === symbolSeq && workspaceResetEpoch() === epoch ? list : [], capped: all.capped, sig, resetEpoch: epoch };
 		} catch {
-			return { query: q, list: [], capped: false };
+			return { query: q, list: [], capped: false, sig, resetEpoch: epoch };
 		}
 	});
 	const items = createMemo<Item[]>(() => {
@@ -285,6 +301,7 @@ export function Picker(props: { mode: PickerOpenMode }) {
 			const asked = fileTarget(facets.text);
 			const docByPath = new Map(docs().filter((d) => d.exists).map((d) => [canonical(d.path), d]));
 			const found = (files() ?? [])
+				.filter((path) => isInsideWorkspace(path))
 				.map((path) => {
 					const doc = docByPath.get(canonical(path));
 					const title = doc ? docDisplayTitle(doc) : "";
@@ -372,10 +389,12 @@ export function Picker(props: { mode: PickerOpenMode }) {
 							readOnly: isPathReadOnly(f.path),
 							run: () =>
 								void (async () => {
+									const epoch = workspaceResetEpoch();
 									await openFile(f.path, { keep: true });
+									if (workspaceResetEpoch() !== epoch || !isInsideWorkspace(f.path)) return;
 									const open = documents.get(canonical(f.path));
 									const line = open ? findHeadingLine(open.model.getValue(), headingQ) : null;
-									if (line) await openFile(f.path, { reveal: { line, column: 1 }, keep: true });
+									if (line && workspaceResetEpoch() === epoch) await openFile(f.path, { reveal: { line, column: 1 }, keep: true });
 								})(),
 						});
 					}
@@ -548,16 +567,19 @@ export function Picker(props: { mode: PickerOpenMode }) {
 			run: () => void openFile(d.path, { keep: true }),
 		}));
 
-		const codeSymbols: Item[] = symbolsFor(symbols(), query()).slice(0, 150).map((s) => {
-			const path = monaco.Uri.parse(s.location.uri).fsPath;
-			const r = s.location.range;
-			return {
-				label: s.name,
-				detail: `${s.containerName ? s.containerName + " · " : ""}${rel(path)}`,
-				readOnly: isPathReadOnly(path),
-				run: () => void openFile(path, { reveal: { line: r.start.line + 1, column: r.start.character + 1 } }),
-			};
-		});
+		const codeSymbols: Item[] = symbolsFor(symbols(), query(), { sig: currentWsSig(), resetEpoch: workspaceResetEpoch() })
+			.map((s) => ({ s, path: monaco.Uri.parse(s.location.uri).fsPath }))
+			.filter(({ path }) => isInsideWorkspace(path))
+			.slice(0, 150)
+			.map(({ s, path }) => {
+				const r = s.location.range;
+				return {
+					label: s.name,
+					detail: `${s.containerName ? s.containerName + " · " : ""}${rel(path)}`,
+					readOnly: isPathReadOnly(path),
+					run: () => void openFile(path, { reveal: { line: r.start.line + 1, column: r.start.character + 1 } }),
+				};
+			});
 
 		// Workspace Markdown `doc.headings` jump (`doc.title › Heading`).
 		const headingItems: Item[] = [];
@@ -632,9 +654,13 @@ export function Picker(props: { mode: PickerOpenMode }) {
 	const pick = (item?: Item) => {
 		if (!item) return;
 		if (!item.stay) {
+			const epoch = workspaceResetEpoch();
 			close();
 			// Defer running after the current Enter keydown/keypress cycle settles so focus-shifting commands never leak a stray newline into CM6.
-			setTimeout(() => item.run(), 0);
+			setTimeout(() => {
+				if (workspaceResetEpoch() !== epoch) return;
+				item.run();
+			}, 0);
 		} else {
 			item.run();
 			setSelected(0);
@@ -699,6 +725,51 @@ export function Picker(props: { mode: PickerOpenMode }) {
 		pointer = at;
 		setSelected(index);
 	};
+	const onInputKeyDown = (e: KeyboardEvent) => {
+		if (e.isComposing || e.keyCode === 229) return;
+		if (e.key === "ArrowDown") (e.preventDefault(), move(1));
+		else if (e.key === "ArrowUp") (e.preventDefault(), move(-1));
+		else if (e.key === "PageDown") (e.preventDefault(), move(PAGE));
+		else if (e.key === "PageUp") (e.preventDefault(), move(-PAGE));
+		else if (isPlainListJumpKey(e) === "Home" && !query()) (e.preventDefault(), setSelected(0));
+		else if (isPlainListJumpKey(e) === "End" && !query()) (e.preventDefault(), setSelected(Math.max(0, items().length - 1)));
+		else if (e.key === "Enter") {
+			e.preventDefault();
+			e.stopPropagation();
+			const current = items()[selected()];
+			if (current) pick(current);
+			else if (loading()) setPendingEnter(true);
+		}
+	};
+	return {
+		listId,
+		text,
+		setText,
+		mode,
+		query,
+		selected,
+		setSelected,
+		failed,
+		close,
+		setPendingEnter,
+		switchMode,
+		items,
+		pick,
+		status,
+		pointed,
+		onInputKeyDown,
+		setInputEl: (el: HTMLInputElement) => {
+			inputEl = el;
+		},
+		setListEl: (el: HTMLDivElement) => {
+			list = el;
+		},
+	};
+}
+
+export function Picker(props: { mode: PickerOpenMode }) {
+	const ctrl = createPickerState(() => props.mode);
+	const { listId, text, setText, mode, selected, setSelected, close, setPendingEnter, switchMode, items, pick, status, pointed, onInputKeyDown } = ctrl;
 	return (
 		<Modal
 			class="quickpick"
@@ -718,7 +789,7 @@ export function Picker(props: { mode: PickerOpenMode }) {
 			}}
 		>
 			<input
-				ref={inputEl}
+				ref={ctrl.setInputEl}
 				data-autofocus
 				role="combobox"
 				aria-label={TITLES[mode()]}
@@ -732,24 +803,9 @@ export function Picker(props: { mode: PickerOpenMode }) {
 				value={text()}
 				// What is typed after Enter was pressed is a new question: the Enter that was waiting for the list is let go.
 				onInput={(e) => (setText(e.currentTarget.value), setSelected(0), setPendingEnter(false))}
-				onKeyDown={(e) => {
-					if (e.isComposing || e.keyCode === 229) return;
-					if (e.key === "ArrowDown") (e.preventDefault(), move(1));
-					else if (e.key === "ArrowUp") (e.preventDefault(), move(-1));
-					else if (e.key === "PageDown") (e.preventDefault(), move(PAGE));
-					else if (e.key === "PageUp") (e.preventDefault(), move(-PAGE));
-					else if (isPlainListJumpKey(e) === "Home" && !query()) (e.preventDefault(), setSelected(0));
-					else if (isPlainListJumpKey(e) === "End" && !query()) (e.preventDefault(), setSelected(Math.max(0, items().length - 1)));
-					else if (e.key === "Enter") {
-						e.preventDefault();
-						e.stopPropagation();
-						const current = items()[selected()];
-						if (current) pick(current);
-						else if (loading()) setPendingEnter(true);
-					}
-				}}
+				onKeyDown={onInputKeyDown}
 			/>
-			<div class="items" role="listbox" id={listId} aria-label={TITLES[mode()]} ref={list}>
+			<div class="items" role="listbox" id={listId} aria-label={TITLES[mode()]} ref={ctrl.setListEl}>
 				<For each={items()}>
 					{(item, i) => (
 						<div

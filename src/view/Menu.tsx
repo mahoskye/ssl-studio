@@ -6,7 +6,8 @@ import { createEffect, createSignal, For, onCleanup, onFlush, Show } from "solid
 import { Portal } from "@solidjs/web";
 import { placeAnchoredMenu } from "../shared/contextMenu";
 import { Icon } from "./Icon";
-import { modalOpen } from "./modal";
+import { modalOpen, setMenuPopupOpen } from "./modal";
+import { onWorkspaceFullReset, workspaceResetEpoch } from "./state";
 
 export type MenuItem = { label: string; keys?: string; checked?: boolean; run: () => void; disabled?: boolean; why?: string } | "separator";
 
@@ -20,23 +21,14 @@ export function nextItem(items: MenuItem[], from: number, by: 1 | -1): number {
 	return from;
 }
 
-export function Menu(props: {
-	label: string;
-	title: string;
-	class?: string;
-	/**
-	 * Rendered in a Portal by default (`true`) so menus inside clipping containers
-	 * (toolbars, side panels, tab bars, properties bars, bottom bars) clamp cleanly
-	 * inside the viewport and flip upward when near the bottom edge. Pass
-	 * `floating={false}` to opt out.
-	 */
+export function createMenuController(props: {
 	floating?: boolean;
 	items: () => MenuItem[] | Promise<MenuItem[]>;
-	children: any;
 }) {
 	const isFloating = () => props.floating !== false;
 	const [items, setItems] = createSignal<MenuItem[] | null>(null);
-	let button!: HTMLButtonElement;
+	const menuToken = Symbol("menu");
+	let button: HTMLButtonElement | undefined;
 	let list: HTMLDivElement | undefined;
 	let openSeq = 0;
 	let disposed = false;
@@ -57,12 +49,13 @@ export function Menu(props: {
 	const close = (refocus = true) => {
 		openSeq++;
 		setItems(null);
+		setMenuPopupOpen(menuToken, false);
 		list = undefined;
 		detachListeners();
-		if (refocus && button.isConnected) button.focus();
+		if (refocus && button?.isConnected) button.focus();
 	};
 	const outside = (e: MouseEvent) => {
-		if (!list?.contains(e.target as Node) && !button.contains(e.target as Node)) close(false);
+		if (!list?.contains(e.target as Node) && !button?.contains(e.target as Node)) close(false);
 	};
 	const onBlur = () => close(false);
 	const onScroll = (e: Event) => {
@@ -72,7 +65,7 @@ export function Menu(props: {
 	const onFocusOut = (e: FocusEvent) => {
 		if (items() === null) return;
 		const to = e.relatedTarget as Node | null;
-		if (to && !list?.contains(to) && !button.contains(to)) close(false);
+		if (to && !list?.contains(to) && !button?.contains(to)) close(false);
 	};
 	createEffect(
 		() => modalOpen() && items() !== null,
@@ -81,7 +74,7 @@ export function Menu(props: {
 		},
 	);
 	const reposition = () => {
-		if (!list || !button.isConnected) return;
+		if (!list || !button?.isConnected) return;
 		// Clear previous constraints so window resizes re-measure natural dimensions cleanly.
 		list.style.maxHeight = "";
 		list.style.maxWidth = "";
@@ -134,6 +127,7 @@ export function Menu(props: {
 	};
 	const open = async (focus: "first" | "last" = "first") => {
 		const seq = ++openSeq;
+		const startEpoch = workspaceResetEpoch();
 		let loaded: MenuItem[];
 		try {
 			loaded = await props.items();
@@ -141,21 +135,29 @@ export function Menu(props: {
 			if (seq === openSeq && items() !== null) close(false);
 			return;
 		}
-		if (disposed || seq !== openSeq || !button.isConnected || modalOpen()) return;
+		if (disposed || seq !== openSeq || workspaceResetEpoch() !== startEpoch || (button && !button.isConnected) || modalOpen()) return;
 		setItems(loaded);
+		setMenuPopupOpen(menuToken, true);
 		document.addEventListener("mousedown", outside, true);
 		window.addEventListener("resize", reposition);
 		window.addEventListener("blur", onBlur);
 		window.addEventListener("scroll", onScroll, true);
 		onFlush(() => {
-			if (disposed || seq !== openSeq) return;
+			if (disposed || seq !== openSeq || workspaceResetEpoch() !== startEpoch) return;
 			reposition();
 			focusAt(focus === "last" ? nextItem(loaded, loaded.length, -1) : nextItem(loaded, -1, 1));
 		});
 	};
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			openSeq++;
+			if (items() !== null) close(false);
+		}),
+	);
 	onCleanup(() => {
 		disposed = true;
 		openSeq++;
+		setMenuPopupOpen(menuToken, false);
 		detachListeners();
 	});
 	const onKey = (e: KeyboardEvent) => {
@@ -177,6 +179,38 @@ export function Menu(props: {
 			close();
 		}
 	};
+	return {
+		isFloating,
+		items,
+		open,
+		close,
+		onKey,
+		onFocusOut,
+		setButton: (el: HTMLButtonElement) => {
+			button = el;
+		},
+		setList: (el: HTMLDivElement) => {
+			list = el;
+		},
+	};
+}
+
+export function Menu(props: {
+	label: string;
+	title: string;
+	class?: string;
+	/**
+	 * Rendered in a Portal by default (`true`) so menus inside clipping containers
+	 * (toolbars, side panels, tab bars, properties bars, bottom bars) clamp cleanly
+	 * inside the viewport and flip upward when near the bottom edge. Pass
+	 * `floating={false}` to opt out.
+	 */
+	floating?: boolean;
+	items: () => MenuItem[] | Promise<MenuItem[]>;
+	children: any;
+}) {
+	const ctrl = createMenuController(props);
+	const { isFloating, items, open, close, onKey, onFocusOut } = ctrl;
 
 	// In a menu where some items carry a tick, every item keeps the tick's room, so their words start in one column.
 	const anyTicks = (all: MenuItem[]) => all.some((item) => item !== "separator" && item.checked !== undefined);
@@ -187,7 +221,7 @@ export function Menu(props: {
 			aria-label={props.label}
 			tabindex={-1}
 			ref={(el) => {
-				list = el;
+				ctrl.setList(el);
 			}}
 			onKeyDown={onKey}
 			onFocusOut={onFocusOut}
@@ -231,7 +265,7 @@ export function Menu(props: {
 	return (
 		<span class={["menu", props.class]}>
 			<button
-				ref={button}
+				ref={ctrl.setButton}
 				title={props.title}
 				aria-label={props.label}
 				aria-haspopup="menu"

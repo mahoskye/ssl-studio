@@ -102,6 +102,147 @@ export function displayKey(name: string): string {
 	return `${p.cmd ? "Cmd+" : ""}${p.ctrl ? "Ctrl+" : ""}${p.alt ? "Alt+" : ""}${p.shift ? "Shift+" : ""}${key}`;
 }
 
+/** True when running on macOS/iOS, evaluated dynamically so platform changes in tests take effect immediately. */
+export const isMacPlatform = (): boolean => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
+
+/**
+ * Cross-platform shell chords that stay on the physical `Ctrl` key on macOS
+ * (Go Back/Forward, MRU/tab cycling, and integrated Terminal toggle) rather than
+ * translating to `Cmd` in shortcut hints (C3-Q1 Option A).
+ */
+export const MAC_PHYSICAL_CTRL_KEYS: ReadonlySet<string> = new Set([
+	"ctrl+-",
+	"ctrl+shift+-",
+	"ctrl+shift+_",
+	"ctrl+tab",
+	"ctrl+shift+tab",
+	"ctrl+pageup",
+	"ctrl+pagedown",
+	"ctrl+shift+pageup",
+	"ctrl+shift+pagedown",
+	"ctrl+`",
+	"ctrl+shift+`",
+	"ctrl+shift+~",
+]);
+
+/**
+ * Formats a stored key spec for display on the active platform (`C3-Q1` Option A):
+ * on macOS, cross-platform `"ctrl+..."` bindings (dispatched via `Cmd`) render as `"Cmd+..."`,
+ * while physical-Ctrl chords (`MAC_PHYSICAL_CTRL_KEYS`) remain `"Ctrl+..."`.
+ */
+export function displayKeyForPlatform(name: string, mac: boolean): string {
+	if (!mac) return displayKey(name);
+	const lower = name.toLowerCase();
+	if (lower.startsWith("ctrl+") && !MAC_PHYSICAL_CTRL_KEYS.has(lower)) {
+		return displayKey(`cmd+${lower.slice(5)}`);
+	}
+	return displayKey(name);
+}
+
+/**
+ * Every default shell shortcut: the one place a command's keys are written down.
+ * A command may have more than one (a key that differs between layouts).
+ */
+export const SHELL_KEYS: Record<string, string> = {
+	"ctrl+o": "open-folder",
+	"ctrl+shift+n": "new-window",
+	"ctrl+p": "quick-open",
+	"ctrl+shift+o": "quick-outline",
+	"ctrl+t": "symbols",
+	// Sublime Text's keys for the same two (ADR 0034), beside VS Code's. Ctrl+T stays the workspace's symbols and
+	// is not "transpose": it is used from the editor far more often than two letters are swapped.
+	"ctrl+r": "quick-outline",
+	"ctrl+shift+r": "symbols",
+	"ctrl+shift+p": "command-palette",
+	"ctrl+n": "new-untitled",
+	"ctrl+s": "save",
+	"ctrl+alt+s": "save-all",
+	"ctrl+w": "close",
+	"ctrl+shift+t": "reopen-tab",
+	"ctrl+tab": "recent-tab",
+	"ctrl+shift+tab": "recent-tab-back",
+	"alt+arrowleft": "go-back",
+	"alt+arrowright": "go-forward",
+	// Sublime Text's "jump back" and "jump forward". With Shift the key is named by what it types on some layouts.
+	"alt+-": "go-back",
+	"alt+shift+-": "go-forward",
+	"alt+shift+_": "go-forward",
+	"alt+z": "word-wrap",
+	"alt+shift+c": "copy-path",
+	"ctrl+pagedown": "next-tab",
+	"ctrl+pageup": "previous-tab",
+	"ctrl+shift+pagedown": "move-tab-right",
+	"ctrl+shift+pageup": "move-tab-left",
+	"ctrl+\\": "split",
+	// Where the backslash needs AltGr, Ctrl with it arrives as Ctrl+Alt.
+	"ctrl+alt+\\": "split",
+	"ctrl+1": "focus-editor",
+	"ctrl+0": "focus-side-panel",
+	"ctrl+shift+f": "search",
+	"ctrl+shift+e": "explorer",
+	"ctrl+shift+d": "docs",
+	"ctrl+alt+g": "git",
+	"ctrl+alt+k": "switch-active-ticket",
+	"ctrl+alt+o": "open-active-ticket-side",
+	"alt+shift+d": "open-schema-at-cursor",
+	"ctrl+alt+enter": "open-link",
+	"ctrl+e": "toggle-markdown-mode",
+	"ctrl+alt+t": "md-insert-template",
+	"ctrl+alt+n": "md-new-from-template",
+	"ctrl+b": "toggle-sidebar",
+	"ctrl+alt+b": "toggle-right-panel",
+	"ctrl+j": "toggle-panel",
+	"ctrl+`": "terminal",
+	"ctrl+shift+`": "terminal-new",
+	"ctrl+shift+~": "terminal-new",
+	"ctrl+shift+m": "problems",
+	"ctrl+shift+f5": "debug-run",
+	"ctrl+f9": "debug-toggle-breakpoint",
+	"ctrl+,": "settings",
+	// Not Ctrl+Shift+A: that is the editor's block comment on Linux.
+	"ctrl+shift+h": "agent-ask",
+	"ctrl+shift+b": "blocks",
+	"ctrl+shift+g": "graph",
+	"ctrl+shift+c": "copy-designer",
+	"ctrl+shift+i": "format",
+	"ctrl+=": "zoom-in",
+	// The plus key itself, where it needs no Shift, US Shift+= (`+`), and the number pad's.
+	"ctrl++": "zoom-in",
+	"ctrl+shift++": "zoom-in",
+	"ctrl+-": "zoom-out",
+	"ctrl+shift+0": "zoom-reset",
+	f1: "command-palette",
+	f4: "search-next-match",
+	"shift+f4": "search-prev-match",
+	"ctrl+g": "go-to-line",
+	f10: "menu-bar",
+};
+
+/**
+ * On a Mac, Alt with an arrow moves the cursor by a word, in the editor and in every box, and Alt with the hyphen
+ * types a dash: those keys stay the text's.
+ */
+const NOT_ON_A_MAC = new Set(["alt+arrowleft", "alt+arrowright", "alt+-", "alt+shift+-", "alt+shift+_"]);
+/** macOS VS Code defaults for Go Back / Go Forward while keeping Cmd+- reachable as Zoom Out (ADR 0032). */
+const MAC_DEFAULT_KEYS: Record<string, string> = {
+	"ctrl+-": "go-back",
+	"ctrl+shift+-": "go-forward",
+	"ctrl+shift+_": "go-forward",
+	"cmd+-": "zoom-out",
+};
+
+export function defaultKeysForPlatform(mac: boolean): Record<string, string> {
+	return mac ? { ...Object.fromEntries(Object.entries(SHELL_KEYS).filter(([key]) => !NOT_ON_A_MAC.has(key))), ...MAC_DEFAULT_KEYS } : SHELL_KEYS;
+}
+
+/** Formats a shell command's active shortcuts for display using platform-aware labels (cycle-free for leaf view components). */
+export function shellKeysLabel(id: string, overrides: Record<string, string> | undefined, mac = isMacPlatform()): string {
+	const map = effectiveKeys(defaultKeysForPlatform(mac), overrides ?? {});
+	return keysOf(id, map)
+		.map((k) => displayKeyForPlatform(k, mac))
+		.join(", ");
+}
+
 /** The keys text is edited with: a shortcut on one of them would take it away everywhere. */
 const EDITING_KEYS = new Set(["ctrl+c", "ctrl+x", "ctrl+v", "ctrl+z", "ctrl+shift+z", "ctrl+y", "ctrl+a"]);
 
