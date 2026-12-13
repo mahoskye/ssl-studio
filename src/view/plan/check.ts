@@ -80,7 +80,7 @@ export function trackPlan(model: monaco.editor.ITextModel) {
 			return open.model.getValue();
 		}
 		return backend.read(companionSpec).then(
-			(f) => f.text,
+			(f) => (f && typeof f.text === "string" ? f.text : null),
 			() => null,
 		);
 	};
@@ -138,7 +138,9 @@ export function trackPlan(model: monaco.editor.ITextModel) {
 	};
 	const soon = (ms = 200) => {
 		clearTimeout(timer);
-		timer = setTimeout(() => void run(), ms);
+		timer = setTimeout(() => {
+			void run().catch(() => {});
+		}, ms);
 	};
 	const changes = model.onDidChangeContent(() => {
 		indexRetries = 0;
@@ -187,7 +189,7 @@ export function trackPlan(model: monaco.editor.ITextModel) {
 		indexRetries = 0;
 		soon(1000);
 	});
-	void run();
+	void run().catch(() => {});
 	// The workspace index may still be filling when a plan opens.
 	soon(3000);
 	model.onWillDispose(() => {

@@ -680,7 +680,8 @@ describe("R9A P1 — Settings.tsx, templater.ts, and USER_ONLY_SETTINGS security
 		setState((s) => { s.messages = []; });
 
 		const src = readSrc("../src/view/Settings.tsx");
-		expect(src).toContain("keyNamesForPlatform(e, onMac)");
+		expect(src).toContain("isMacPlatform()");
+		expect(src).toContain("keyNamesForPlatform(e, mac)");
 		expect(src).toContain("if (e.isComposing || e.keyCode === 229) return true;");
 		expect(src).toContain("onKeyDown={commitOnEnter}");
 		expect(src).toContain('saveRelFolder("attachmentsFolder"');

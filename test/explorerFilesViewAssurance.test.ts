@@ -16,6 +16,7 @@ import { flattenBarEntries, MENU_BAR } from "../src/shared/menuBar";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import { DEFAULT_SETTINGS } from "../src/shared/protocol";
 import { dirName, isInside, joinPath } from "../src/shared/paths";
+import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import { docIcon, fileIcon, fileKind } from "../src/view/fileIcon";
 import { filterKey, filterMenuItem, filterToggle } from "../src/view/FilterBox";
 import { recall, remember } from "../src/view/graph/canvas";
@@ -301,8 +302,12 @@ let fileChangedOnDisk: (typeof import("../src/view/state"))["fileChangedOnDisk"]
 let fileRemoved: (typeof import("../src/view/state"))["fileRemoved"];
 let fileRenamed: (typeof import("../src/view/state"))["fileRenamed"];
 let forgetKeptRecord: (typeof import("../src/view/state"))["forgetKeptRecord"];
+let handleRemoteWorkspaceChange: (typeof import("../src/view/state"))["handleRemoteWorkspaceChange"];
 let heldFromBefore: (typeof import("../src/view/state"))["heldFromBefore"];
+let historyChanged: (typeof import("../src/view/state"))["historyChanged"];
+let newUntitled: (typeof import("../src/view/state"))["newUntitled"];
 let openFolder: (typeof import("../src/view/state"))["openFolder"];
+let save: (typeof import("../src/view/state"))["save"];
 let setState: (typeof import("../src/view/state"))["setState"];
 let state: (typeof import("../src/view/state"))["state"];
 let closeReview: (typeof import("../src/view/editor/Review"))["closeReview"];
@@ -317,6 +322,7 @@ let explorerCut: (typeof import("../src/view/panels/Explorer"))["explorerCut"];
 let explorerDelete: (typeof import("../src/view/panels/Explorer"))["explorerDelete"];
 let explorerNewFile: (typeof import("../src/view/panels/Explorer"))["explorerNewFile"];
 let explorerNewFolder: (typeof import("../src/view/panels/Explorer"))["explorerNewFolder"];
+let explorerOutlineFilter: (typeof import("../src/view/panels/Explorer"))["explorerOutlineFilter"];
 let explorerPaste: (typeof import("../src/view/panels/Explorer"))["explorerPaste"];
 let explorerPathKey: (typeof import("../src/view/panels/Explorer"))["explorerPathKey"];
 let explorerPrompts: (typeof import("../src/view/panels/Explorer"))["explorerPrompts"];
@@ -324,11 +330,13 @@ let explorerRowKeyAction: (typeof import("../src/view/panels/Explorer"))["explor
 let explorerSnapshot: (typeof import("../src/view/panels/Explorer"))["explorerSnapshot"];
 let gitKindMapFor: (typeof import("../src/view/panels/Explorer"))["gitKindMapFor"];
 let hasOpenExplorerFolders: (typeof import("../src/view/panels/Explorer"))["hasOpenExplorerFolders"];
+let importExternalFiles: (typeof import("../src/view/panels/Explorer"))["importExternalFiles"];
 let isAttachableExplorerFile: (typeof import("../src/view/panels/Explorer"))["isAttachableExplorerFile"];
 let LISTING_REFRESH_DEBOUNCE_MS: (typeof import("../src/view/panels/Explorer"))["LISTING_REFRESH_DEBOUNCE_MS"];
 let MAX_DROP_FILE_BYTES: (typeof import("../src/view/panels/Explorer"))["MAX_DROP_FILE_BYTES"];
 let OPEN_EDITORS_MAX_H: (typeof import("../src/view/panels/Explorer"))["OPEN_EDITORS_MAX_H"];
 let OPEN_EDITORS_MIN_H: (typeof import("../src/view/panels/Explorer"))["OPEN_EDITORS_MIN_H"];
+let openExplorerEntryMenu: (typeof import("../src/view/panels/Explorer"))["openExplorerEntryMenu"];
 let persistExplorerTreeIfAllowed: (typeof import("../src/view/panels/Explorer"))["persistExplorerTreeIfAllowed"];
 let planExplorerMenu: (typeof import("../src/view/panels/Explorer"))["planExplorerMenu"];
 let readExplorerSectionOpen: (typeof import("../src/view/panels/Explorer"))["readExplorerSectionOpen"];
@@ -342,12 +350,16 @@ let sanitizeDropName: (typeof import("../src/view/panels/Explorer"))["sanitizeDr
 let setWorkspaceSectionOpen: (typeof import("../src/view/panels/Explorer"))["setWorkspaceSectionOpen"];
 let showInExplorer: (typeof import("../src/view/panels/Explorer"))["showInExplorer"];
 let trashFile: (typeof import("../src/view/panels/Explorer"))["trashFile"];
+let trashEntry: (typeof import("../src/view/panels/Explorer"))["trashEntry"];
+let explorerHost: (typeof import("../src/view/panels/Explorer"))["explorerHost"];
+let nestedRepoTrashWarning: (typeof import("../src/view/panels/Explorer"))["nestedRepoTrashWarning"];
 let useListing: (typeof import("../src/view/panels/Explorer"))["useListing"];
 let writeExplorerSectionOpen: (typeof import("../src/view/panels/Explorer"))["writeExplorerSectionOpen"];
 let copyPath: (typeof import("../src/view/commands"))["copyPath"];
 let FileMark: (typeof import("../src/view/FileMark"))["FileMark"];
 let DocMark: (typeof import("../src/view/FileMark"))["DocMark"];
 let FilterBox: (typeof import("../src/view/FilterBox"))["FilterBox"];
+let useProject: (typeof import("../src/view/project"))["useProject"];
 
 const menuValues = (entries: ReturnType<typeof menuEntriesFor>): string[] =>
 	entries.flatMap((e) =>
@@ -394,9 +406,31 @@ class MockRpcSocket extends EventTarget {
 	}
 }
 
+// Isolate dialogs.tsx against other test files' mock.module("../src/view/dialogs.tsx") stubs
+// using the real FIFO DialogQueue so cross-file alphabetical CI order stays deterministic across OSes.
+const [explorerDialogOverlay, setExplorerDialogOverlay] = createSignal<DialogOverlay | null>(null);
+const explorerDialogQueue = DialogQueue.unified(setExplorerDialogOverlay);
+const currentDialogOverlay = () => explorerDialogOverlay();
+const finishDialogOverlay = (overlay: DialogOverlay, value: any) => explorerDialogQueue.finishOverlay(overlay, value);
+function installExplorerDialogsMock() {
+	mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+		currentDialogOverlay,
+		finishDialogOverlay,
+		ask: (title: string, value = "", options?: { secret?: boolean }) => explorerDialogQueue.ask(title, value, options),
+		choose: (title: string, buttons: string[], options: { danger?: string; details?: Record<string, string> } = {}) =>
+			explorerDialogQueue.choose(title, buttons, options),
+		quickPick: (options: any) => (options?.canPickMany ? explorerDialogQueue.quickPickMany(options) : explorerDialogQueue.quickPick(options)),
+		quickPickMany: (options: any) => explorerDialogQueue.quickPickMany(options),
+		browseWorkspaceFile: (options: any) => explorerDialogQueue.browseWorkspaceFile({ ...options, exclude: new Set(options?.exclude ?? []) }),
+		Dialogs: () => null,
+		FileBrowserModal: () => null,
+	}));
+}
+
 beforeAll(async () => {
 	savedGlobals = GLOBAL_KEYS.map((k) => [k, k in globalThis, (globalThis as any)[k]]);
 	installBrowserShims();
+	installExplorerDialogsMock();
 	(globalThis as any).WebSocket = MockRpcSocket;
 	(globalThis as any).location = { protocol: "http:", host: "127.0.0.1:5197" };
 
@@ -411,8 +445,12 @@ beforeAll(async () => {
 	fileRemoved = stateMod.fileRemoved;
 	fileRenamed = stateMod.fileRenamed;
 	forgetKeptRecord = stateMod.forgetKeptRecord;
+	handleRemoteWorkspaceChange = stateMod.handleRemoteWorkspaceChange;
 	heldFromBefore = stateMod.heldFromBefore;
+	historyChanged = stateMod.historyChanged;
+	newUntitled = stateMod.newUntitled;
 	openFolder = stateMod.openFolder;
+	save = stateMod.save;
 	setState = stateMod.setState;
 	state = stateMod.state;
 
@@ -430,6 +468,7 @@ beforeAll(async () => {
 	explorerDelete = expMod.explorerDelete;
 	explorerNewFile = expMod.explorerNewFile;
 	explorerNewFolder = expMod.explorerNewFolder;
+	explorerOutlineFilter = expMod.explorerOutlineFilter;
 	explorerPaste = expMod.explorerPaste;
 	explorerPathKey = expMod.explorerPathKey;
 	explorerPrompts = expMod.explorerPrompts;
@@ -437,11 +476,13 @@ beforeAll(async () => {
 	explorerSnapshot = expMod.explorerSnapshot;
 	gitKindMapFor = expMod.gitKindMapFor;
 	hasOpenExplorerFolders = expMod.hasOpenExplorerFolders;
+	importExternalFiles = expMod.importExternalFiles;
 	isAttachableExplorerFile = expMod.isAttachableExplorerFile;
 	LISTING_REFRESH_DEBOUNCE_MS = expMod.LISTING_REFRESH_DEBOUNCE_MS;
 	MAX_DROP_FILE_BYTES = expMod.MAX_DROP_FILE_BYTES;
 	OPEN_EDITORS_MAX_H = expMod.OPEN_EDITORS_MAX_H;
 	OPEN_EDITORS_MIN_H = expMod.OPEN_EDITORS_MIN_H;
+	openExplorerEntryMenu = expMod.openExplorerEntryMenu;
 	persistExplorerTreeIfAllowed = expMod.persistExplorerTreeIfAllowed;
 	planExplorerMenu = expMod.planExplorerMenu;
 	readExplorerSectionOpen = expMod.readExplorerSectionOpen;
@@ -455,12 +496,16 @@ beforeAll(async () => {
 	setWorkspaceSectionOpen = expMod.setWorkspaceSectionOpen;
 	showInExplorer = expMod.showInExplorer;
 	trashFile = expMod.trashFile;
+	trashEntry = expMod.trashEntry;
+	explorerHost = expMod.explorerHost;
+	nestedRepoTrashWarning = expMod.nestedRepoTrashWarning;
 	useListing = expMod.useListing;
 	writeExplorerSectionOpen = expMod.writeExplorerSectionOpen;
 
 	({ copyPath } = await import("../src/view/commands"));
 	({ FileMark, DocMark } = await import("../src/view/FileMark"));
 	({ FilterBox } = await import("../src/view/FilterBox"));
+	({ useProject } = await import("../src/view/project"));
 
 	await connect();
 });
@@ -469,6 +514,7 @@ afterAll(() => {
 	try {
 		disconnectForTest?.();
 		resetExplorerWorkspaceState?.();
+		setWorkspaceSectionOpen?.(true);
 		closeReview?.();
 		forgetKeptRecord?.();
 		documents?.clear();
@@ -477,12 +523,15 @@ afterAll(() => {
 			setState((s) => {
 				s.workspace = null;
 				s.project = null;
+				s.info = null;
+				s.settings = structuredClone(DEFAULT_SETTINGS);
 				s.groups = [{ tabs: [], active: null }];
 				s.activeGroup = 0;
 				s.dirty = {};
 				s.conflicts = {};
 				s.messages = [];
 				s.leftView = "explorer";
+				s.centerView = "editors";
 			});
 			flush();
 		}
@@ -571,7 +620,6 @@ describe("D1-D4 & Pass 1 Ratchets [REQ-04][REQ-06][REQ-12][REQ-13][REQ-15][REQ-1
 		const createdCalls: { path: string; kind: string }[] = [];
 		rpcHandlers.create = (path: string, kind: string) => {
 			createdCalls.push({ path, kind });
-			return { ok: true };
 		};
 		rpcHandlers.read = (path: string) => ({ path, text: "", mtime: 100, encoding: "utf-8" });
 		rpcHandlers.sizes = () => ({});
@@ -822,7 +870,9 @@ describe("D1-D4 & Pass 1 Ratchets [REQ-04][REQ-06][REQ-12][REQ-13][REQ-15][REQ-1
 
 	test("[REQ-06][ERR-10] browser-host trashFile and explorerDelete guard pre-modal with desktop-only error and zero backend trash RPCs (Q2)", async () => {
 		const called: string[] = [];
-		rpcHandlers.trash = () => (called.push("trash"), true);
+		rpcHandlers.trash = () => {
+			called.push("trash");
+		};
 		rpcHandlers.linksTo = () => (called.push("linksTo"), []);
 		rpcHandlers.namesIn = () => (called.push("namesIn"), []);
 
@@ -1770,7 +1820,9 @@ describe("Cycle 2 Pass 1 Ratchets [REQ-04][REQ-05][REQ-07][REQ-11][REQ-12][REQ-1
 
 	test("C2-D2 [REQ-04] multi-root Primary-at-index-1+: explorerNewFile/Folder prefer writable Primary over index-0 secondary (default and RO fallback)", async () => {
 		const created: string[] = [];
-		rpcHandlers.create = (p: string) => (created.push(p), { ok: true });
+		rpcHandlers.create = (p: string) => {
+			created.push(p);
+		};
 		rpcHandlers.read = (p: string) => ({ path: p, text: "", mtime: 100, encoding: "utf-8" });
 		rpcHandlers.sizes = () => ({});
 		rpcHandlers.list = () => [];
@@ -1860,7 +1912,9 @@ describe("Cycle 2 Pass 1 Ratchets [REQ-04][REQ-05][REQ-07][REQ-11][REQ-12][REQ-1
 		document.querySelector = (() => ({}) as any) as any;
 		const origAsk = explorerPrompts.ask;
 		const created: string[] = [];
-		rpcHandlers.create = (p: string) => (created.push(p), { ok: true });
+		rpcHandlers.create = (p: string) => {
+			created.push(p);
+		};
 		rpcHandlers.read = (p: string) => ({ path: p, text: "", mtime: 100, encoding: "utf-8" });
 		rpcHandlers.sizes = () => ({});
 		rpcHandlers.list = () => [];
@@ -1870,14 +1924,19 @@ describe("Cycle 2 Pass 1 Ratchets [REQ-04][REQ-05][REQ-07][REQ-11][REQ-12][REQ-1
 			name: "ws-b",
 			folders: [{ path: p, name: "ws-b", primary: true }],
 		});
-		rpcHandlers.settings = () => ({ user: {}, workspace: {}, effective: DEFAULT_SETTINGS, problems: [] });
+		rpcHandlers.settings = () => ({ user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] });
 		rpcHandlers.project = () => null;
-		rpcHandlers.info = () => ({ app: "test", version: "0", platform: "linux", cwd: "/w/ws-b" });
+		rpcHandlers.info = () => ({
+			app: "test",
+			host: "browser",
+			lsp: { ok: false, message: "test" },
+			opencode: { ok: false, message: "test" },
+		});
 		rpcHandlers.lspState = () => ({ state: "stopped" });
 		rpcHandlers.recent = () => [];
-		rpcHandlers.unsavedLoad = () => [];
+		rpcHandlers.unsavedKept = () => [];
 		rpcHandlers.debugPersistedLoad = () => ({ breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null });
-		rpcHandlers.agentThreadsLoad = () => [];
+		rpcHandlers.agentThreadsList = () => [];
 		try {
 			// Start in workspace A with Explorer UNMOUNTED and scope set to /w/ws-a/tickets/T-1
 			setState((s) => {
@@ -1977,8 +2036,12 @@ describe("Cycle 2 Pass 1 Ratchets [REQ-04][REQ-05][REQ-07][REQ-11][REQ-12][REQ-1
 	test("C2-D6 [REQ-04][REQ-05][REQ-07][ERR-05][STATE-04][STATE-06] create/rename block nested-RO destinations & mid-prompt switches, and paste preserves newer clip", async () => {
 		const created: string[] = [];
 		const renamed: [string, string][] = [];
-		rpcHandlers.create = (p: string) => (created.push(p), { ok: true });
-		rpcHandlers.rename = (from: string, to: string) => (renamed.push([from, to]), { ok: true });
+		rpcHandlers.create = (p: string) => {
+			created.push(p);
+		};
+		rpcHandlers.rename = (from: string, to: string) => {
+			renamed.push([from, to]);
+		};
 		rpcHandlers.sizes = () => ({});
 		rpcHandlers.list = () => [];
 		rpcHandlers.files = () => [];
@@ -2029,7 +2092,7 @@ describe("Cycle 2 Pass 1 Ratchets [REQ-04][REQ-05][REQ-07][REQ-11][REQ-12][REQ-1
 			rpcHandlers.rename = (from: string, to: string) => {
 				renamed.push([from, to]);
 				return new Promise((resolve) => {
-					releaseRename = () => resolve({ ok: true });
+					releaseRename = () => resolve(undefined);
 				});
 			};
 			await explorerCut({ name: "First.ssl", path: "/w/app/First.ssl", kind: "file", size: 10 });
@@ -2066,11 +2129,24 @@ describe("Cycle 2 Pass 1 Ratchets [REQ-04][REQ-05][REQ-07][REQ-11][REQ-12][REQ-1
 		}
 	});
 
-	test("C2-D7 [REQ-11][REQ-21][REQ-22][CTR-13] Solid 2.0.3 live createRoot mounts of Explorer, FileMark, DocMark & FilterBox produce 0 dev warnings or TDZ errors", async () => {
+	test("C2-D7 [REQ-11][REQ-21][REQ-22][CTR-13][STATE-06] Solid 2.0.3 live createRoot mounts survive scopedFolder, A->A reload, [A,B]->[A,C] reset, folder removal, and RO toggle with 0 dev warnings", async () => {
 		rpcHandlers.list = () => [
 			{ name: "Orders.ssl", path: "/w/live/Orders.ssl", kind: "file", size: 1024 },
 			{ name: "Sample.tab", path: "/w/live/Sample.tab", kind: "file", size: 256 },
 		];
+		rpcHandlers.settings = () => ({ user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] });
+		rpcHandlers.project = () => null;
+		rpcHandlers.lspState = () => ({ state: "stopped" });
+		rpcHandlers.recent = () => [];
+		rpcHandlers.unsavedKept = () => [];
+		rpcHandlers.debugPersistedLoad = () => ({ breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null });
+		rpcHandlers.agentThreadsList = () => [];
+		rpcHandlers.info = () => ({
+			app: "test",
+			host: "browser",
+			lsp: { ok: false, message: "" },
+			opencode: { ok: false, message: "" },
+		});
 		const origWarn = console.warn;
 		const origErr = console.error;
 		const warns: string[] = [];
@@ -2137,12 +2213,62 @@ describe("Cycle 2 Pass 1 Ratchets [REQ-04][REQ-05][REQ-07][REQ-11][REQ-12][REQ-1
 			flush();
 			expect(filterHandle.tog.shown()).toBe(false);
 
-			await Bun.sleep(25);
-			// Exercise live reactive mutations while Explorer is mounted
+			// Exercise scopedFolder, live RO toggle, live folder removal, A -> A reload, and [A, B] -> [A, C] reset
+			browseFolderInExplorer("/w/live/docs/tickets/T-1", "T-1");
+			flush();
+			expect(explorerSnapshot().scopedFolder?.path).toBe("/w/live/docs/tickets/T-1");
 			setState((s) => {
+				s.workspace = {
+					id: "/w/live.ssl-workspace",
+					workspaceFile: "/w/live.ssl-workspace",
+					root: "/w/live",
+					name: "live",
+					folders: [
+						{ path: "/w/live-ro", name: "Ref", readOnly: false },
+						{ path: "/w/live", name: "Live", primary: true },
+					],
+				};
 				s.treeVersion += 1;
 				s.dirty = {};
 			});
+			flush();
+			// Live secondary removal
+			setState((s) => {
+				s.workspace = {
+					id: "/w/live.ssl-workspace",
+					workspaceFile: "/w/live.ssl-workspace",
+					root: "/w/live",
+					name: "live",
+					folders: [{ path: "/w/live", name: "Live", primary: true }],
+				};
+			});
+			flush();
+			// Same-Primary [A, B] -> [A, C] full reset & A -> A reload
+			await handleRemoteWorkspaceChange(
+				{
+					id: "/w/live",
+					root: "/w/live",
+					name: "live + C",
+					folders: [
+						{ path: "/w/live", name: "Live", primary: true },
+						{ path: "/w/live-c", name: "C" },
+					],
+				},
+				"reset",
+			);
+			flush();
+			await handleRemoteWorkspaceChange(
+				{
+					id: "/w/live",
+					root: "/w/live",
+					name: "live + C",
+					folders: [
+						{ path: "/w/live", name: "Live", primary: true },
+						{ path: "/w/live-c", name: "C" },
+					],
+				},
+				"reset",
+			);
 			flush();
 			await Bun.sleep(20);
 		} finally {
@@ -2155,5 +2281,618 @@ describe("Cycle 2 Pass 1 Ratchets [REQ-04][REQ-05][REQ-07][REQ-11][REQ-12][REQ-1
 			/STRICT_READ_UNTRACKED|PRIMITIVE_IN_EFFECT_CALLBACK|REACTIVE_WRITE_IN_OWNED_SCOPE|ReferenceError/i.test(m),
 		);
 		expect(solidWarnings).toEqual([]);
+	});
+});
+
+describe("Cycle 3 Adversarial QA View Ratchets (C3-5..C3-10)", () => {
+	test("C3-5 [REQ-04][ERR-11][CTR-02] saving an untitled buffer writes directly via backend.write without pre-creating a 0-byte orphan via backend.create", async () => {
+		const createCalls: string[] = [];
+		const writeCalls: { path: string; text: string }[] = [];
+		rpcHandlers.create = (p: string) => {
+			createCalls.push(p);
+		};
+		rpcHandlers.sizes = () => ({});
+		rpcHandlers.write = (p: string, text: string) => {
+			writeCalls.push({ path: p, text });
+			if (/\.png$/i.test(p)) throw new Error(`${p} is not text: it is not written over from here.`);
+			return { mtime: 500, encoding: "utf-8" };
+		};
+
+		setState((s) => {
+			s.workspace = {
+				id: "/w/app",
+				root: "/w/app",
+				name: "app",
+				folders: [{ path: "/w/app", name: "app", primary: true }],
+			};
+			s.groups = [{ tabs: [], active: null }];
+			s.activeGroup = 0;
+			s.dirty = {};
+			s.messages = [];
+		});
+		flush();
+
+		const untitledPath = newUntitled();
+		const doc = documents.get(untitledPath)!;
+		doc.model.setValue(":RETURN 1;\n");
+		flush();
+
+		// Saving to a rejected image target MUST fail cleanly without calling backend.create (no 0-byte orphan!)
+		const savingBad = save(untitledPath);
+		await Bun.sleep(5);
+		const overlay1 = currentDialogOverlay();
+		expect(overlay1?.kind).toBe("dialog");
+		if (overlay1) finishDialogOverlay(overlay1, { button: "OK", value: "bad.png" });
+		const badSaved = await savingBad;
+		expect(badSaved).toBe(false);
+		expect(createCalls).toEqual([]);
+		expect(writeCalls.map((w) => w.path)).toEqual(["/w/app/bad.png"]);
+
+		// Saving to a valid .ssl target also uses backend.write directly without redundant backend.create
+		const savingGood = save(untitledPath);
+		await Bun.sleep(5);
+		const overlay2 = currentDialogOverlay();
+		expect(overlay2?.kind).toBe("dialog");
+		if (overlay2) finishDialogOverlay(overlay2, { button: "OK", value: "Good.ssl" });
+		const goodSaved = await savingGood;
+		expect(goodSaved).toBe(true);
+		expect(createCalls).toEqual([]);
+		expect(writeCalls.at(-1)).toEqual({ path: "/w/app/Good.ssl", text: ":RETURN 1;\n" });
+	});
+
+	test("C3-6 [STATE-06][KNOB-04][REQ-11] reconcileExplorerWorkspace auto-expands roots on single->multi saved subfolder reuse AND [A,B]->[A,C] resets while keeping collapsed roots on reload", () => {
+		// 1. Single-root A saved `tree:A = '["/w/a/src"]'` -> opening unsaved multi-root [A, B] (same key A) MUST open BOTH roots A & B!
+		const singleToUnsavedMulti = reconcileExplorerWorkspace({
+			root: "/w/a",
+			key: "/w/a",
+			roots: ["/w/a", "/w/b"],
+			keeps: true,
+			recalledFor: undefined,
+			expanded: new Set(),
+			seenMultiRoots: new Set(),
+			clip: null,
+			scoped: null,
+			recallTree: (k) => (k === "tree:/w/a" ? JSON.stringify(["/w/a/src"]) : null),
+		});
+		expect(singleToUnsavedMulti.expanded.has("/w/a")).toBe(true);
+		expect(singleToUnsavedMulti.expanded.has("/w/b")).toBe(true);
+		expect(singleToUnsavedMulti.expanded.has("/w/a/src")).toBe(true);
+		expect(hasOpenExplorerFolders(singleToUnsavedMulti.expanded, ["/w/a", "/w/b"], null)).toBe(true);
+		// If all multi-root roots are collapsed, hasOpenExplorerFolders MUST be false even if an inner subfolder key remains.
+		expect(hasOpenExplorerFolders(["/w/a/src"], ["/w/a", "/w/b"], null)).toBe(false);
+
+		// 2. Same-Primary reset [A, B] -> [A, C] with persisted tree-roots:A (even if B was collapsed) auto-expands brand-new C!
+		const abToAcTracked = reconcileExplorerWorkspace({
+			root: "/w/a",
+			key: "/w/a",
+			roots: ["/w/a", "/w/c"],
+			keeps: true,
+			recalledFor: undefined,
+			expanded: new Set(),
+			seenMultiRoots: new Set(),
+			clip: null,
+			scoped: null,
+			recallTree: (k) => {
+				if (k === "tree:/w/a") return JSON.stringify(["/w/a", "/w/a/src"]);
+				if (k === "tree-roots:/w/a") return JSON.stringify(["/w/a", "/w/b"]);
+				return null;
+			},
+		});
+		expect(abToAcTracked.expanded.has("/w/a")).toBe(true);
+		expect(abToAcTracked.expanded.has("/w/a/src")).toBe(true);
+		expect(abToAcTracked.expanded.has("/w/c")).toBe(true);
+
+		// 3. Same-Primary reset [A, B] -> [A, C] without tree-roots:A fallback (legacy storage with pruned /w/b) auto-expands C and prunes B!
+		const abToAcFallback = reconcileExplorerWorkspace({
+			root: "/w/a",
+			key: "/w/a",
+			roots: ["/w/a", "/w/c"],
+			keeps: true,
+			recalledFor: undefined,
+			expanded: new Set(),
+			seenMultiRoots: new Set(),
+			clip: null,
+			scoped: null,
+			recallTree: (k) => (k === "tree:/w/a" ? JSON.stringify(["/w/a", "/w/a/src", "/w/b"]) : null),
+		});
+		expect(abToAcFallback.expanded.has("/w/a")).toBe(true);
+		expect(abToAcFallback.expanded.has("/w/c")).toBe(true);
+		expect(abToAcFallback.expanded.has("/w/b")).toBe(false);
+
+		// 4. Reloading identical [A, B] with B deliberately collapsed preserves B collapsed.
+		const reloadAb = reconcileExplorerWorkspace({
+			root: "/w/a",
+			key: "/w/a",
+			roots: ["/w/a", "/w/b"],
+			keeps: true,
+			recalledFor: undefined,
+			expanded: new Set(),
+			seenMultiRoots: new Set(),
+			clip: null,
+			scoped: null,
+			recallTree: (k) => {
+				if (k === "tree:/w/a") return JSON.stringify(["/w/a"]);
+				if (k === "tree-roots:/w/a") return JSON.stringify(["/w/a", "/w/b"]);
+				return null;
+			},
+		});
+		expect(reloadAb.expanded.has("/w/a")).toBe(true);
+		expect(reloadAb.expanded.has("/w/b")).toBe(false);
+
+		// 5. persistExplorerTreeIfAllowed persists tree-roots:<key> for multi-root workspaces.
+		localStorage.clear();
+		expect(persistExplorerTreeIfAllowed("/w/a", ["/w/a", "/w/b"], true, "/w/a", ["/w/a", "/w/b"])).toBe(true);
+		expect(recall("tree-roots:/w/a")).toBe(JSON.stringify(["/w/a", "/w/b"]));
+	});
+
+	test("C3-7 [REQ-21][STATE-06] Outline FilterBox clears and hides automatically on workspace full reset", async () => {
+		rpcHandlers.list = () => [];
+		rpcHandlers.openFolder = (p: string) => ({
+			id: p,
+			root: p,
+			name: "ws-b",
+			folders: [{ path: p, name: "ws-b", primary: true }],
+		});
+		rpcHandlers.settings = () => ({ user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] });
+		rpcHandlers.project = () => null;
+		rpcHandlers.info = () => ({
+			app: "test",
+			host: "browser",
+			lsp: { ok: false, message: "" },
+			opencode: { ok: false, message: "" },
+		});
+		rpcHandlers.lspState = () => ({ state: "stopped" });
+		rpcHandlers.recent = () => [];
+		rpcHandlers.unsavedKept = () => [];
+		rpcHandlers.debugPersistedLoad = () => ({ breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null });
+		rpcHandlers.agentThreadsList = () => [];
+
+		setState((s) => {
+			s.workspace = {
+				id: "/w/ws-a",
+				root: "/w/ws-a",
+				name: "ws-a",
+				folders: [{ path: "/w/ws-a", name: "ws-a", primary: true }],
+			};
+			s.groups = [{ tabs: [], active: null }];
+			s.activeGroup = 0;
+			s.dirty = {};
+		});
+		flush();
+
+		const dispose = createRoot((d) => {
+			Explorer();
+			return d;
+		});
+		try {
+			explorerOutlineFilter.toggle.open();
+			explorerOutlineFilter.set("DueRules");
+			flush();
+			expect(explorerSnapshot().outlineFilter).toBe("DueRules");
+			expect(explorerSnapshot().outlineFilterShown).toBe(true);
+
+			await openFolder("/w/ws-b");
+			flush();
+			expect(explorerSnapshot().outlineFilter).toBe("");
+			expect(explorerSnapshot().outlineFilterShown).toBe(false);
+		} finally {
+			dispose();
+			resetExplorerWorkspaceState();
+		}
+	});
+
+	test("C3-8 [REQ-09][REQ-05][ERR-05][STATE-06] importExternalFiles scopes project.docs to Primary, aborts on mid-drop removal/RO, and rename/move/import fire historyChanged", async () => {
+		const historyEvents: string[] = [];
+		const offHistory = historyChanged.listen((p) => historyEvents.push(p));
+		const docxCalls: any[] = [];
+		const written: string[] = [];
+
+		const origAsk = explorerPrompts.ask;
+		try {
+			// 1. Dropping .docx into Secondary root uses Secondary's docs/attachments (NOT Primary's custom project.docs)
+			rpcHandlers.list = () => [];
+			rpcHandlers.sizes = () => ({});
+			rpcHandlers.importDocxBytes = (req: any) => {
+				docxCalls.push(req);
+				return { path: `${req.destDir}/${req.fileName.replace(/\.docx$/i, ".md")}`, images: [] };
+			};
+			rpcHandlers.write = (p: string) => {
+				written.push(p);
+				return { mtime: 100, encoding: "utf-8" };
+			};
+			rpcHandlers.read = (p: string) => ({ path: p, text: "# Doc\n", mtime: 100, encoding: "utf-8" });
+			rpcHandlers.rename = () => {};
+
+			setState((s) => {
+				s.workspace = {
+					id: "/w/multi.ssl-workspace",
+					workspaceFile: "/w/multi.ssl-workspace",
+					root: "/w/primary",
+					name: "multi",
+					folders: [
+						{ path: "/w/primary", name: "Primary", primary: true },
+						{ path: "/w/secondary", name: "Secondary" },
+					],
+				};
+				s.project = { path: "/w/primary/.ssl-studio/project.toml", docs: "custom-docs", specs: "specs", plans: "plans", tickets: "tickets", schema: "schema" } as any;
+				s.settings = structuredClone(DEFAULT_SETTINGS);
+				s.groups = [{ tabs: [], active: null }];
+				s.activeGroup = 0;
+				s.messages = [];
+			});
+			flush();
+
+			const docxFile = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], "Spec.docx");
+			await importExternalFiles([docxFile], "/w/secondary/notes");
+			expect(docxCalls).toHaveLength(1);
+			expect(docxCalls[0].attachmentsDir).toBe("/w/secondary/docs/attachments");
+			expect(historyEvents).toContain("/w/secondary/notes/Spec.md");
+
+			// 2. Dropping text file when target folder is removed mid-backend.list MUST abort before backend.write!
+			written.length = 0;
+			rpcHandlers.list = async () => {
+				setState((s) => {
+					s.workspace = {
+						id: "/w/multi.ssl-workspace",
+						workspaceFile: "/w/multi.ssl-workspace",
+						root: "/w/primary",
+						name: "multi",
+						folders: [{ path: "/w/primary", name: "Primary", primary: true }],
+					};
+				});
+				flush();
+				return [];
+			};
+			const txtFile = new File(["hello\n"], "Late.txt");
+			await importExternalFiles([txtFile], "/w/secondary/notes");
+			expect(written).toEqual([]);
+
+			// 3. Dropping text file when target folder becomes Read-Only mid-sizes check MUST abort before backend.write!
+			setState((s) => {
+				s.workspace = {
+					id: "/w/multi.ssl-workspace",
+					workspaceFile: "/w/multi.ssl-workspace",
+					root: "/w/primary",
+					name: "multi",
+					folders: [
+						{ path: "/w/primary", name: "Primary", primary: true },
+						{ path: "/w/secondary", name: "Secondary" },
+					],
+				};
+			});
+			flush();
+			rpcHandlers.list = () => [];
+			rpcHandlers.sizes = async () => {
+				setState((s) => {
+					s.workspace = {
+						id: "/w/multi.ssl-workspace",
+						workspaceFile: "/w/multi.ssl-workspace",
+						root: "/w/primary",
+						name: "multi",
+						folders: [
+							{ path: "/w/primary", name: "Primary", primary: true },
+							{ path: "/w/secondary", name: "Secondary", readOnly: true },
+						],
+					};
+				});
+				flush();
+				return {};
+			};
+			await importExternalFiles([new File(["hello\n"], "RoRace.txt")], "/w/secondary/notes");
+			expect(written).toEqual([]);
+
+			// 4. renameFile and cut-paste moveInto fire historyChanged for both old and new paths!
+			historyEvents.length = 0;
+			rpcHandlers.sizes = () => ({});
+			rpcHandlers.files = () => [];
+			rpcHandlers.docs = () => [];
+			rpcHandlers.linksTo = () => [];
+			rpcHandlers.namesIn = () => [];
+			explorerPrompts.ask = async () => "Renamed.ssl";
+			await renameFile("/w/primary/Old.ssl");
+			expect(historyEvents).toContain("/w/primary/Old.ssl");
+			expect(historyEvents).toContain("/w/primary/Renamed.ssl");
+
+			historyEvents.length = 0;
+			await explorerCut({ name: "Renamed.ssl", path: "/w/primary/Renamed.ssl", kind: "file", size: 10 });
+			await explorerPaste({ name: "sub", path: "/w/primary/sub", kind: "dir", size: 0 });
+			expect(historyEvents).toContain("/w/primary/Renamed.ssl");
+			expect(historyEvents).toContain("/w/primary/sub/Renamed.ssl");
+		} finally {
+			offHistory();
+			explorerPrompts.ask = origAsk;
+			resetExplorerWorkspaceState();
+		}
+	});
+
+	test("C3-9 [STATE-06][REQ-15][REQ-04][REQ-05] entryMenu, OPEN_GOVERNING_DOC quickPick, and post-RPC continuations abort on mid-flight workspace switch or folder removal", async () => {
+		const origMenu = explorerPrompts.chooseFromMenu;
+		const origQuickPick = explorerPrompts.quickPick;
+		const origAsk = explorerPrompts.ask;
+		const readCalls: string[] = [];
+		const createCalls: string[] = [];
+		rpcHandlers.read = (p: string) => {
+			readCalls.push(p);
+			return { path: p, text: "", mtime: 100, encoding: "utf-8" };
+		};
+		rpcHandlers.list = () => [];
+		rpcHandlers.sizes = () => ({});
+		rpcHandlers.files = () => [];
+		rpcHandlers.linksTo = () => [];
+		rpcHandlers.namesIn = () => [];
+		rpcHandlers.settings = () => ({ user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] });
+		rpcHandlers.project = () => null;
+		rpcHandlers.lspState = () => ({ state: "stopped" });
+		rpcHandlers.recent = () => [];
+		rpcHandlers.unsavedKept = () => [];
+		rpcHandlers.debugPersistedLoad = () => ({ breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null });
+		rpcHandlers.agentThreadsList = () => [];
+		rpcHandlers.info = () => ({
+			app: "test",
+			host: "browser",
+			lsp: { ok: false, message: "" },
+			opencode: { ok: false, message: "" },
+		});
+
+		try {
+			resetExplorerWorkspaceState();
+			setState((s) => {
+				s.workspace = {
+					id: "/w/ws-1.ssl-workspace",
+					workspaceFile: "/w/ws-1.ssl-workspace",
+					root: "/w/a",
+					name: "ws-1",
+					folders: [
+						{ path: "/w/a", name: "A", primary: true },
+						{ path: "/w/b", name: "B" },
+					],
+				};
+				s.groups = [{ tabs: [], active: null }];
+				s.activeGroup = 0;
+				s.messages = [];
+			});
+			flush();
+
+			// 1. entryMenu aborts when secondary folder is removed while chooseFromMenu is open
+			explorerPrompts.chooseFromMenu = async () => {
+				setState((s) => {
+					s.workspace = {
+						id: "/w/ws-1.ssl-workspace",
+						workspaceFile: "/w/ws-1.ssl-workspace",
+						root: "/w/a",
+						name: "ws-1",
+						folders: [{ path: "/w/a", name: "A", primary: true }],
+					};
+				});
+				flush();
+				return OPEN;
+			};
+			await openExplorerEntryMenu({ name: "FromB.ssl", path: "/w/b/FromB.ssl", kind: "file", size: 10 });
+			expect(readCalls).toEqual([]);
+
+			// 2. OPEN_GOVERNING_DOC aborts when workspace resets while quickPick is awaiting user selection
+			rpcHandlers.docs = () => [
+				{ path: "/w/a/docs/specs/S1.md", name: "S1.md", group: "specs", exists: true, targets: ["src/Orders.ssl"] },
+				{ path: "/w/a/docs/specs/S2.md", name: "S2.md", group: "specs", exists: true, targets: ["src/Orders.ssl"] },
+			];
+			const disposeProj = createRoot((d) => {
+				useProject();
+				return d;
+			});
+			try {
+				setState((s) => {
+					s.treeVersion += 1;
+				});
+				flush();
+				await Bun.sleep(210);
+
+				explorerPrompts.chooseFromMenu = async () => OPEN_GOVERNING_DOC;
+				explorerPrompts.quickPick = async (opts: any) => {
+					await handleRemoteWorkspaceChange(
+						{
+							id: "/w/other",
+							root: "/w/other",
+							name: "other",
+							folders: [{ path: "/w/other", name: "Other", primary: true }],
+						},
+						"reset",
+					);
+					flush();
+					return opts.items[0]?.value ?? null;
+				};
+				await openExplorerEntryMenu({ name: "Orders.ssl", path: "/w/a/src/Orders.ssl", kind: "file", size: 10 });
+				expect(readCalls).toEqual([]);
+			} finally {
+				disposeProj();
+			}
+
+			// 3. Post-RPC continuation in create() aborts without expanding/opening if secondary folder was removed mid-RPC
+			setState((s) => {
+				s.workspace = {
+					id: "/w/ws-2.ssl-workspace",
+					workspaceFile: "/w/ws-2.ssl-workspace",
+					root: "/w/a",
+					name: "ws-2",
+					folders: [
+						{ path: "/w/a", name: "A", primary: true },
+						{ path: "/w/b", name: "B" },
+					],
+				};
+				s.groups = [{ tabs: ["/w/b/Existing.ssl"], active: "/w/b/Existing.ssl" }];
+			});
+			flush();
+			resetExplorerWorkspaceState();
+			rpcHandlers.create = async (p: string) => {
+				createCalls.push(p);
+				setState((s) => {
+					s.workspace = {
+						id: "/w/ws-2.ssl-workspace",
+						workspaceFile: "/w/ws-2.ssl-workspace",
+						root: "/w/a",
+						name: "ws-2",
+						folders: [{ path: "/w/a", name: "A", primary: true }],
+					};
+				});
+				flush();
+			};
+			explorerPrompts.ask = async () => "sub/CreatedInB.ssl";
+			await explorerNewFile();
+			expect(createCalls).toEqual(["/w/b/sub/CreatedInB.ssl"]);
+			expect(readCalls).toEqual([]);
+			expect(explorerSnapshot().expanded.some((p) => p.startsWith("/w/b"))).toBe(false);
+		} finally {
+			explorerPrompts.chooseFromMenu = origMenu;
+			explorerPrompts.quickPick = origQuickPick;
+			explorerPrompts.ask = origAsk;
+			resetExplorerWorkspaceState();
+		}
+	});
+
+	test("C3-10 [STATE-02][REQ-01] useListing resets loadedPath on collapse so re-expanding fetches immediately (0ms)", async () => {
+		let listCalls = 0;
+		rpcHandlers.list = () => {
+			listCalls++;
+			return [{ name: "Item.ssl", path: "/w/dir/Item.ssl", kind: "file", size: 10 }];
+		};
+
+		const [key, setKey] = createSignal<readonly [string, number] | false>(["/w/dir", 0]);
+		const dispose = createRoot((d) => {
+			useListing(key);
+			return d;
+		});
+		try {
+			flush();
+			await Bun.sleep(10);
+			expect(listCalls).toBe(1);
+
+			// Collapse (falsy key) then re-expand the same folder -> MUST load immediately (0ms, well below 50ms debounce)
+			setKey(false);
+			flush();
+			setKey(["/w/dir", 0]);
+			flush();
+			await Bun.sleep(10);
+			expect(listCalls).toBe(2);
+		} finally {
+			dispose();
+		}
+	});
+
+	test("F-12 [REQ-06][CTR-05] nestedRepoTrashWarning names the repo itself, up to 3 nested repos (+N more), ignores foreign paths, and flags an incomplete scan", () => {
+		expect(nestedRepoTrashWarning("/w/app/plain", [], "/w/app")).toBe("");
+		expect(nestedRepoTrashWarning("/w/app/self", ["/w/app/self"], "/w/app")).toBe(
+			" Warning: self is a Git repository of its own (.git); its history goes to the trash with it.",
+		);
+		expect(nestedRepoTrashWarning("/w/app/vendor", ["/w/app/vendor/sub"], "/w/app")).toBe(
+			" Warning: contains a nested Git repository (vendor/sub/.git); its history goes to the trash with it.",
+		);
+		const five = ["a", "b", "c", "d", "e"].map((n) => `/w/app/vendor/${n}`);
+		expect(nestedRepoTrashWarning("/w/app/vendor", five, "/w/app")).toBe(
+			" Warning: contains 5 nested Git repositories (vendor/a/.git, vendor/b/.git, vendor/c/.git and 2 more); their history goes to the trash with it.",
+		);
+		// Paths that are not the entry or below it (sibling-prefix, outside) never appear in the dialog.
+		expect(nestedRepoTrashWarning("/w/app/vendor", ["/w/app/vendor-old/x", "/elsewhere/repo"], "/w/app")).toBe("");
+		// A bounded scan that stopped early says so instead of implying an all-clear.
+		expect(nestedRepoTrashWarning("/w/app/huge", [], "/w/app", true)).toBe(
+			" Note: the check for nested Git repositories could not look through the whole folder, so it may hold some.",
+		);
+		expect(nestedRepoTrashWarning("/w/app/huge", ["/w/app/huge/r"], "/w/app", true)).toContain(
+			"(huge/r/.git); its history goes to the trash with it. The check could not look through the whole folder, so there may be more.",
+		);
+	});
+
+	test("F-12 [REQ-06][STATE-09][ERR-10] desktop Explorer folder trash names nested repos in the danger dialog, trashes only after confirmation, and never scans files", async () => {
+		const origChoose = explorerPrompts.choose;
+		const origCanTrash = explorerHost.canTrash;
+		const asked: { title: string; buttons: string[]; danger?: string }[] = [];
+		const scanned: string[] = [];
+		const trashed: string[] = [];
+		let answer: string | null = TRASH;
+		let scanResult: unknown = { repos: ["/w/app/vendor/subrepo", "/w/app/vendor/deep/worktree"], truncated: false };
+		rpcHandlers.linksTo = () => [];
+		rpcHandlers.namesIn = () => [];
+		rpcHandlers.docs = () => [];
+		rpcHandlers.files = () => [];
+		rpcHandlers.sizes = () => ({});
+		rpcHandlers.nestedRepos = (p: string) => {
+			scanned.push(p);
+			if (scanResult instanceof Error) throw scanResult;
+			return scanResult;
+		};
+		rpcHandlers.trash = (p: string) => void trashed.push(p);
+		explorerHost.canTrash = () => true;
+		explorerPrompts.choose = (async (title: string, buttons: string[], options: { danger?: string } = {}) => {
+			asked.push({ title, buttons, danger: options.danger });
+			return answer;
+		}) as typeof explorerPrompts.choose;
+		try {
+			resetExplorerWorkspaceState();
+			setState((s) => {
+				s.workspace = { root: "/w/app", name: "app", folders: [{ path: "/w/app", name: "app", primary: true }] };
+				s.groups = [{ tabs: [], active: null }];
+				s.activeGroup = 0;
+				s.messages = [];
+			});
+			flush();
+			const vendor = { name: "vendor", path: "/w/app/vendor", kind: "dir" as const, size: 0 };
+
+			// Cancel: the dialog named both nested repos with a danger button, and nothing was trashed.
+			answer = null;
+			await trashEntry(vendor);
+			expect(scanned).toEqual(["/w/app/vendor"]);
+			expect(asked).toHaveLength(1);
+			expect(asked[0]!.buttons).toEqual([TRASH]);
+			expect(asked[0]!.danger).toBe(TRASH);
+			expect(asked[0]!.title).toStartWith("Move the folder vendor and everything in it to the trash?");
+			expect(asked[0]!.title).toContain("2 nested Git repositories (vendor/subrepo/.git, vendor/deep/worktree/.git)");
+			expect(trashed).toEqual([]);
+
+			// Confirm: Option B still trashes intentionally after the named warning.
+			answer = TRASH;
+			await trashEntry(vendor);
+			expect(asked[1]!.title).toContain("vendor/subrepo/.git");
+			expect(trashed).toEqual(["/w/app/vendor"]);
+
+			// A folder that IS a repository is named as such.
+			scanResult = { repos: ["/w/app/library"], truncated: false };
+			await trashEntry({ name: "library", path: "/w/app/library", kind: "dir", size: 0 });
+			expect(asked[2]!.title).toContain("Warning: library is a Git repository of its own (.git)");
+
+			// A failed scan never reads as an all-clear: it says the check was incomplete.
+			scanResult = new Error("scan failed");
+			await trashEntry({ name: "big", path: "/w/app/big", kind: "dir", size: 0 });
+			expect(asked[3]!.title).toContain("could not look through the whole folder");
+
+			// Files are never scanned and carry no repository warning.
+			const before = scanned.length;
+			await trashEntry({ name: "App.ssl", path: "/w/app/App.ssl", kind: "file", size: 10 });
+			expect(scanned.length).toBe(before);
+			expect(asked[4]!.title).toBe("Move App.ssl to the trash?");
+
+			// A workspace switch while the scan is in flight aborts before the dialog opens (no stale confirm).
+			let release!: () => void;
+			scanResult = { repos: ["/w/app/slow/r"], truncated: false };
+			rpcHandlers.nestedRepos = (p: string) =>
+				new Promise((done) => {
+					scanned.push(p);
+					release = () => done(scanResult);
+				});
+			const askedBefore = asked.length;
+			const trashedBefore = trashed.length;
+			const pending = trashEntry({ name: "slow", path: "/w/app/slow", kind: "dir", size: 0 });
+			await Bun.sleep(5);
+			setState((s) => {
+				s.workspace = { root: "/w/other", name: "other", folders: [{ path: "/w/other", name: "other", primary: true }] };
+			});
+			flush();
+			release();
+			await pending;
+			expect(asked.length).toBe(askedBefore);
+			expect(trashed.length).toBe(trashedBefore);
+		} finally {
+			explorerPrompts.choose = origChoose;
+			explorerHost.canTrash = origCanTrash;
+			delete rpcHandlers.nestedRepos;
+			resetExplorerWorkspaceState();
+		}
 	});
 });

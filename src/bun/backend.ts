@@ -17,9 +17,22 @@ import { clearRecent, recent, removeRecent, SettingsStore } from "./settings";
 import { CustomizationsStore } from "./customizations";
 import { findLsp, findOpencode } from "./tools";
 import { Unsaved, UnsavedPathError, unsavedNotKept } from "./unsaved";
-import { fileKey, isPathInsideRoot } from "./workspace";
+import { fileKey, isPathInsideRoot, relativeWithinRoot, resolveRealPath } from "./workspace";
+
+function realOrResolved(p: string): string {
+	const abs = resolve(p);
+	try {
+		return resolveRealPath(abs);
+	} catch {
+		return abs;
+	}
+}
+
+function pathMatchesRoot(root: string, target: string): boolean {
+	return isPathInsideRoot(root, target, true) || isPathInsideRoot(realOrResolved(root), realOrResolved(target), true);
+}
 import { WorkspaceCollection, type ManagedWorkspaceFolder } from "./workspaceCollection";
-import { Git } from "./git";
+import { Git, nearestDotGit, scanOwnRepositories } from "./git";
 import { Agent } from "./agent";
 import { AgentThreadsStore } from "./agentThreads";
 import { DebugManager } from "./debug";
@@ -92,6 +105,12 @@ export type Host = {
 	/** When true (or when kind === "browser"), restrict readExport and importDocFile sourcePath to the open workspace. */
 	restrictPaths?: boolean;
 	isWebHost?: boolean;
+	/**
+	 * Shared web host only: sends an event to every connected tab EXCEPT the one whose RPC is running now
+	 * (peer sync without self-echo). Plain `emit` always reaches every tab, so watcher callbacks that inherit an
+	 * RPC's async context are never misread as that tab's own mutation (C3-3b).
+	 */
+	emitPeer?<K extends keyof BackendEvents>(event: K, payload: BackendEvents[K]): void;
 	app: string;
 	kind: "app" | "browser";
 	quit(): void;
@@ -105,7 +124,6 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	let debugStore: DebugStateStore | null = null;
 	let projectSchemaFolder = "schema";
 	let lsp: LspProcess | null = null;
-	let lspPath = "";
 	let lspRestartSeq = 0;
 	let info: Info | null = null;
 	let infoSeq = 0;
@@ -211,7 +229,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	};
 
 	const need = () => {
-		if (!workspace) throw new Error("no workspace open");
+		if (disposed || !workspace || workspace.closed) throw new Error("no workspace open");
 		return workspace;
 	};
 	const rejectRoot = (ws: WorkspaceCollection, full: string, action: string) => {
@@ -219,6 +237,22 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			throw new Error(`cannot ${action} a workspace root folder`);
 		}
 	};
+	/** Broadcasts file/tree mutations to peer browser tabs in shared web-host mode (suppressed for originating tab in web.ts). */
+	const emitPeerFileChanged = (ws: WorkspaceCollection, ...paths: string[]) => {
+		if (disposed || workspace !== ws || ws.closed || !host.emitPeer) return;
+		for (const p of paths) host.emitPeer("fileChanged", { path: p });
+	};
+	/** Broadcasts Git mutations to peer browser tabs in shared web-host mode so sibling tabs refresh Source Control, gutter marks, and open buffers (C3-3). */
+	const emitPeerGitChanged = (ws: WorkspaceCollection, payload: BackendEvents["gitChanged"]) => {
+		if (disposed || workspace !== ws || ws.closed || !host.emitPeer) return;
+		host.emitPeer("gitChanged", payload);
+	};
+	/** Broadcasts local history snapshot writes to peer browser tabs so sibling History timelines stay synchronized (C3-D3). */
+	const emitPeerHistoryChanged = (ws: WorkspaceCollection, ...paths: string[]) => {
+		if (disposed || workspace !== ws || ws.closed || !host.emitPeer) return;
+		for (const p of paths) host.emitPeer("historyChanged", { path: p });
+	};
+	class GitMutationGuardError extends Error {}
 	let selftestWriteSeq = 0;
 	let selftestQuitTimer: ReturnType<typeof setTimeout> | undefined;
 	const writeSelftestReport = async (path: string, report: object) => {
@@ -277,8 +311,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	};
 	const historyFor = (ws: WorkspaceCollection, pathOrRoot: string): History => {
 		const owner = ws.findOwner(pathOrRoot) ?? ws.findFolderByRoot(pathOrRoot);
-		if (!owner || disposed || workspace !== ws) return closedHistory(owner?.path ?? pathOrRoot);
-		const key = fileKey(owner.path);
+		if (!owner || disposed || workspace !== ws || ws.closed) return closedHistory(owner?.path ?? pathOrRoot);
+		const key = fileKey(owner.realRoot);
 		let hist = histories.get(key);
 		if (!hist) {
 			hist = createHistoryStore(owner.path);
@@ -310,21 +344,22 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		gitByRoot.clear();
 	};
 	const reconcileFolderMaps = (ws: WorkspaceCollection) => {
-		const activeKeys = new Set(ws.folders.map((f) => fileKey(f.path)));
+		const activeHistoryKeys = new Set(ws.folders.map((f) => fileKey(f.realRoot)));
+		const activeGitKeys = new Set(ws.folders.map((f) => fileKey(f.path)));
 		for (const [key, h] of histories) {
-			if (!activeKeys.has(key)) {
+			if (!activeHistoryKeys.has(key)) {
 				h.close();
 				histories.delete(key);
 			}
 		}
 		for (const [key, g] of gitByRoot) {
-			if (!activeKeys.has(key)) {
+			if (!activeGitKeys.has(key)) {
 				g.dispose();
 				gitByRoot.delete(key);
 			}
 		}
 		for (const folder of ws.folders) {
-			const key = fileKey(folder.path);
+			const key = fileKey(folder.realRoot);
 			if (!histories.has(key)) histories.set(key, createHistoryStore(folder.path));
 		}
 	};
@@ -337,11 +372,24 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		const direct = ws.findFolderByRoot(repoRoot) ?? ws.findOwner(repoRoot);
 		if (direct) return { ws, folder: direct, git: requireGitForFolder(ws, direct) };
 		const targetKey = fileKey(resolve(repoRoot));
+		const targetRealKey = fileKey(realPathBestEffort(repoRoot));
 		for (const folder of [...ws.folders]) {
+			if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+			if (!ws.findFolderByRoot(folder.path)) continue;
 			const g = requireGitForFolder(ws, folder);
-			const top = await g.repository();
-			if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
-			if (top && fileKey(top) === targetKey) return { ws, folder, git: g };
+			let top: string | null = null;
+			try {
+				top = await g.repository();
+			} catch {
+				// Isolate broken or live-removed folders so remaining healthy folders still resolve (C3-P2-1).
+				if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+				continue;
+			}
+			if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+			if (!ws.findFolderByRoot(folder.path)) continue;
+			if (top && (fileKey(top) === targetKey || fileKey(realPathBestEffort(top)) === targetRealKey)) {
+				return { ws, folder, git: g };
+			}
 		}
 		throw new Error(`outside the workspace: ${repoRoot}`);
 	};
@@ -357,26 +405,41 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		targetGit: Git,
 		targetFolder: ManagedWorkspaceFolder,
 	): Promise<ManagedWorkspaceFolder | null> => {
-		if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
+		if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(targetFolder.path)) {
+			throw new Error("Workspace closed or changed.");
+		}
 		const enclosing = ws.readOnlyOwner(targetFolder.path);
 		if (enclosing) return enclosing;
 		const top = await targetGit.repository();
-		if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
+		if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(targetFolder.path)) {
+			throw new Error("Workspace closed or changed.");
+		}
 		const realTop = top ? realPathBestEffort(top) : null;
 		if (top) {
 			const topBlocker = ws.readOnlyOwner(top);
 			if (topBlocker) return topBlocker;
 		}
-		const topKey = top ? fileKey(top) : null;
+		const topKey = realTop ? fileKey(realTop) : null;
 		const sharedRoots: string[] = [targetFolder.realRoot];
 		if (realTop) sharedRoots.push(realTop);
 		if (topKey) {
 			for (const sibling of [...ws.folders]) {
-				if (sibling === targetFolder) continue;
+				if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+				if (sibling === targetFolder || !ws.findFolderByRoot(sibling.path)) continue;
 				const sg = requireGitForFolder(ws, sibling);
-				const siblingTop = await sg.repository();
-				if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
-				if (siblingTop && fileKey(siblingTop) === topKey) {
+				let siblingTop: string | null = null;
+				try {
+					siblingTop = await sg.repository();
+				} catch {
+					// Broken or live-removed sibling must not break healthy repos; fall back to realRoot `.git` lookup
+					// so a read-only sibling genuinely sharing `topKey` still fails closed (C3-P2-1).
+					if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+					if (!ws.findFolderByRoot(sibling.path)) continue;
+					siblingTop = nearestDotGit(sibling.realRoot);
+				}
+				if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+				if (!ws.findFolderByRoot(sibling.path)) continue;
+				if (siblingTop && fileKey(realPathBestEffort(siblingTop)) === topKey) {
 					if (sibling.readOnly) return sibling;
 					sharedRoots.push(sibling.realRoot);
 				}
@@ -387,6 +450,50 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			if (sharedRoots.some((r) => isPathInsideRoot(r, other.realRoot, false))) return other;
 		}
 		return null;
+	};
+	const findReadOnlyBlockerForRepoSync = (
+		ws: WorkspaceCollection,
+		targetGit: Git,
+		targetFolder: ManagedWorkspaceFolder,
+	): ManagedWorkspaceFolder | null => {
+		const enclosing = ws.readOnlyOwner(targetFolder.path);
+		if (enclosing) return enclosing;
+		const top = targetGit.peekTop() ?? nearestDotGit(targetFolder.realRoot);
+		const realTop = top ? realPathBestEffort(top) : null;
+		if (top) {
+			const topBlocker = ws.readOnlyOwner(top);
+			if (topBlocker) return topBlocker;
+		}
+		const topKey = realTop ? fileKey(realTop) : null;
+		const sharedRoots: string[] = [targetFolder.realRoot];
+		if (realTop) sharedRoots.push(realTop);
+		if (topKey) {
+			for (const sibling of ws.folders) {
+				if (sibling === targetFolder) continue;
+				const siblingTop = gitByRoot.get(fileKey(sibling.path))?.peekTop() ?? nearestDotGit(sibling.realRoot);
+				if (siblingTop && fileKey(realPathBestEffort(siblingTop)) === topKey) {
+					if (sibling.readOnly) return sibling;
+					sharedRoots.push(sibling.realRoot);
+				}
+			}
+		}
+		for (const other of ws.folders) {
+			if (!other.readOnly) continue;
+			if (sharedRoots.some((r) => isPathInsideRoot(r, other.realRoot, false))) return other;
+		}
+		return null;
+	};
+	const assertRepoMutableSync = (
+		ws: WorkspaceCollection,
+		targetGit: Git,
+		targetFolder: ManagedWorkspaceFolder,
+		action: string,
+	): void => {
+		if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(targetFolder.path)) {
+			throw new GitMutationGuardError("Workspace closed or changed.");
+		}
+		const blocker = findReadOnlyBlockerForRepoSync(ws, targetGit, targetFolder);
+		if (blocker) throw new GitMutationGuardError(readOnlyRepoMessage(blocker, action));
 	};
 	const readOnlyRepoMessage = (blocker: ManagedWorkspaceFolder, action: string) =>
 		`"${blocker.name}" is marked read-only. Unlock the folder to ${action}.`;
@@ -400,12 +507,22 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			return { folder: owner, git: requireGitForFolder(ws, owner), full: owner.files.inside(path) };
 		}
 		for (const folder of [...ws.folders]) {
+			if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+			if (!ws.findFolderByRoot(folder.path)) continue;
 			const g = requireGitForFolder(ws, folder);
-			if (await g.isStagedRenameSource(path)) {
-				if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
+			let matched = false;
+			try {
+				matched = await g.isStagedRenameSource(path);
+			} catch {
+				// Broken or live-removed folder must not abort rename-source lookup across remaining folders (C3-P2-1).
+				if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+				continue;
+			}
+			if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+			if (!ws.findFolderByRoot(folder.path)) continue;
+			if (matched) {
 				return { folder, git: g, full: await g.insideRepo(path) };
 			}
-			if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
 		}
 		throw new Error(`outside the workspace: ${path}`);
 	};
@@ -479,10 +596,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		wasOpenRoots.set(col.id, idEntry);
 		wasOpenRoots.set(fileKey(col.id), idEntry);
 		for (const r of idEntry.roots) {
-			const prevR = wasOpenRoots.get(r) ?? wasOpenRoots.get(fileKey(r));
+			const prevR = wasOpenRoots.get(r) ?? wasOpenRoots.get(fileKey(r)) ?? wasOpenRoots.get(fileKey(realOrResolved(r)));
 			const rEntry = prevR && prevR !== idEntry ? mergeEntry(prevR) : idEntry;
 			wasOpenRoots.set(r, rEntry);
 			wasOpenRoots.set(fileKey(r), rEntry);
+			wasOpenRoots.set(fileKey(realOrResolved(r)), rEntry);
 		}
 	};
 	/**
@@ -535,7 +653,6 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		projectSchemaFolder = "schema";
 		recordWasOpen(nextWs);
 		lsp = null;
-		lspPath = "";
 		const restartSeq = ++lspRestartSeq;
 		prevWs?.close();
 		prevAgentThreads?.close();
@@ -613,7 +730,6 @@ export function createBackend(host: Host, initial?: string | string[]) {
 						);
 						startedLsp = nextLsp;
 						lsp = nextLsp;
-						lspPath = status.path;
 						nextLsp.start();
 					} else {
 						emitLspState({ state: "failed", message: status.message });
@@ -830,13 +946,17 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			}
 			return runWorkspaceMutation(ws, async () => {
 				if (disposed || workspace !== ws) return null;
+				const checkTarget = () => {
+					if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
+					if (restricted()) ws.assertWritable(targetPath, "save");
+				};
 				if (restricted()) {
-					ws.assertWritable(targetPath);
+					ws.assertWritable(targetPath, "save");
 				} else if (ws.isInside(targetPath)) {
-					ws.assertWritable(targetPath);
+					ws.assertWritable(targetPath, "save");
 				}
 				const prevId = ws.id;
-				const savedFile = await ws.saveWorkspaceAs(targetPath);
+				const savedFile = await ws.saveWorkspaceAs(targetPath, undefined, checkTarget);
 				if (!disposed && workspace === ws) {
 					await recent(savedFile).catch((e) => console.error(`The list of recent workspaces was not written: ${e?.message ?? e}`));
 				}
@@ -856,7 +976,6 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			agentThreads = null;
 			debugStore = null;
 			lsp = null;
-			lspPath = "";
 			projectSchemaFolder = "schema";
 			prevWs?.close();
 			closeAllHistories();
@@ -899,23 +1018,44 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		},
 		write: async (path, text, asText, encoding) => {
 			const ws = need();
-			const full = ws.assertWritable(path);
-			const hist = historyFor(ws, full);
-			return ws.alone(full, async (writeNow) => {
-				const result = await writeNow(text, asText, encoding);
-				if (!disposed && workspace === ws) await keepWritten(hist, full, text);
-				return result;
-			});
+			const full = ws.assertWritable(path, "write");
+			return ws.alone(
+				full,
+				async (writeNow) => {
+					if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+					ws.assertWritable(full, "write");
+					const result = await writeNow(text, asText, encoding);
+					if (!disposed && workspace === ws && !ws.closed) {
+						await keepWritten(historyFor(ws, full), full, text);
+					}
+					emitPeerFileChanged(ws, full);
+					emitPeerHistoryChanged(ws, full);
+					return result;
+				},
+				"write",
+			);
 		},
-		create: async (path, kind) => need().create(path, kind),
+		create: async (path, kind) => {
+			const ws = need();
+			const full = ws.assertWritable(path, "create");
+			await ws.create(full, kind);
+			emitPeerFileChanged(ws, full);
+		},
 		rename: async (from, to) => {
 			const ws = need();
-			const fromFull = ws.assertWritable(from);
-			const toFull = ws.assertWritable(to);
+			const fromFull = ws.assertWritable(from, "rename");
+			const toFull = ws.assertWritable(to, "rename");
 			const fromOwner = ws.ownerOf(fromFull);
 			const toOwner = ws.ownerOf(toFull);
 			await ws.rename(fromFull, toFull);
-			if (!disposed && workspace === ws) {
+			emitPeerFileChanged(ws, fromFull, toFull);
+			if (!disposed && workspace === ws && !ws.closed) {
+				let isDir = false;
+				try {
+					isDir = statSync(toFull).isDirectory();
+				} catch {
+					isDir = false;
+				}
 				if (fromOwner === toOwner) {
 					if (ws.findFolderByRoot(fromOwner.path)) {
 						await historyFor(ws, fromOwner.path)
@@ -929,10 +1069,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 							console.error(`Local history did not migrate across roots: ${e?.message ?? e}`);
 							return 0;
 						});
-					if (migrated === 0 && !disposed && workspace === ws && ws.findFolderByRoot(toOwner.path)) {
+					if (migrated === 0 && !disposed && workspace === ws && !ws.closed && ws.findFolderByRoot(toOwner.path)) {
 						try {
 							const moved = await ws.read(toFull);
-							if (!moved.binary && !disposed && workspace === ws && ws.findFolderByRoot(toOwner.path)) {
+							if (!moved.binary && !disposed && workspace === ws && !ws.closed && ws.findFolderByRoot(toOwner.path)) {
 								await keepWritten(historyFor(ws, toOwner.path), toFull, moved.text, "save");
 							}
 						} catch {
@@ -940,42 +1080,63 @@ export function createBackend(host: Host, initial?: string | string[]) {
 						}
 					}
 				}
+				if (isDir) emitPeerHistoryChanged(ws, "");
+				else emitPeerHistoryChanged(ws, fromFull, toFull);
 			}
-			if (!disposed && workspace === ws) {
+			if (!disposed && workspace === ws && !ws.closed) {
 				await debug.remapBreakpointsForPath(fromFull, toFull).catch(() => {});
 				if (debugStore && workspace === ws) {
 					await debugStore.remapPath(fromFull, toFull).catch(() => {});
 				}
 			}
 		},
-		copy: async (from, to) => need().copy(from, to),
+		copy: async (from, to) => {
+			const ws = need();
+			await ws.copy(from, to);
+			emitPeerFileChanged(ws, resolve(to));
+		},
 		image: async (path) => need().image(path),
-		writeImage: async (path, base64) => need().writeImage(path, base64),
+		writeImage: async (path, base64) => {
+			const ws = need();
+			const res = await ws.writeImage(path, base64);
+			emitPeerFileChanged(ws, res.path);
+			return res;
+		},
 		historyKeep: async (path, text, source) => {
 			const ws = need();
-			const full = ws.assertWritable(path);
-			const hist = historyFor(ws, full);
+			const full = ws.assertWritable(path, "replace");
 			const keepSource: SnapshotSource = source ?? "replace";
 			if (typeof text === "string") {
-				await hist.keep(full, text, undefined, keepSource);
+				if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+				ws.assertWritable(full, "replace");
+				await historyFor(ws, full).keep(full, text, undefined, keepSource);
+				emitPeerHistoryChanged(ws, full);
 				return;
 			}
 			const now = await ws.read(full);
+			// Re-verify open/writable/confinement after awaiting disk read (no TOCTOU bypass, C3-D2/C3-D4).
+			if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+			ws.assertWritable(full, "replace");
 			// Kept whatever its size: this is asked for before something writes over the file, and is then its way back.
-			if (!now.binary) await hist.keep(full, now.text, undefined, keepSource);
+			if (!now.binary) {
+				await historyFor(ws, full).keep(full, now.text, undefined, keepSource);
+				emitPeerHistoryChanged(ws, full);
+			}
 		},
 		gitStatus: async (repoRoot) => {
-			if (!workspace) return null;
+			if (disposed || !workspace || workspace.closed) return null;
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.status();
 		},
 		gitRepos: async () => {
-			if (disposed || !workspace) return [];
+			if (disposed || !workspace || workspace.closed) return [];
 			const ws = workspace;
 			const out: WorkspaceGitRepo[] = [];
 			const byTop = new Map<string, WorkspaceGitRepo>();
 			const totalStagedByTop = new Map<string, number>();
 			for (const folder of [...ws.folders]) {
+				if (disposed || workspace !== ws || ws.closed) return [];
+				if (!ws.findFolderByRoot(folder.path)) continue;
 				const g = gitForFolder(ws, folder);
 				if (!g) return [];
 				const folderReadOnly = ws.isReadOnly(folder.path);
@@ -984,16 +1145,20 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				let repoError: string | undefined;
 				try {
 					top = await g.repository(true);
-					if (disposed || workspace !== ws) return [];
+					if (disposed || workspace !== ws || ws.closed) return [];
+					if (!ws.findFolderByRoot(folder.path)) continue;
 					status = top ? await g.status() : null;
-					if (disposed || workspace !== ws) return [];
+					if (disposed || workspace !== ws || ws.closed) return [];
+					if (!ws.findFolderByRoot(folder.path)) continue;
 				} catch (e: any) {
-					if (disposed || workspace !== ws) return [];
+					if (disposed || workspace !== ws || ws.closed) return [];
+					// Folder removed live while git was running: its helper was intentionally disposed, never surface a ghost error (C3-4).
+					if (!ws.findFolderByRoot(folder.path)) continue;
 					repoError = String(e?.message ?? e);
 				}
 				if (top) {
 					const isRo = folderReadOnly || ws.isReadOnly(top);
-					const topKey = fileKey(top);
+					const topKey = fileKey(realPathBestEffort(top));
 					const existing = byTop.get(topKey);
 					if (existing) {
 						(existing.folderRoots ??= [existing.root]).push(folder.path);
@@ -1049,8 +1214,22 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					});
 				}
 			}
-			// Mark any repo whose folder(s) or repository top-level enclose a nested read-only root as read-only too.
+			if (disposed || workspace !== ws || ws.closed) return [];
+			// Drop any folder removed concurrently while later folders were queried (C3-4).
+			const liveOut: WorkspaceGitRepo[] = [];
 			for (const repo of out) {
+				const liveRoots = (repo.folderRoots?.length ? repo.folderRoots : [repo.root]).filter((fr) => Boolean(ws.findFolderByRoot(fr)));
+				if (!liveRoots.length) continue;
+				if (!ws.findFolderByRoot(repo.root)) {
+					const replacement = ws.findFolderByRoot(liveRoots[0]!);
+					repo.root = liveRoots[0]!;
+					if (replacement) repo.name = replacement.name;
+				}
+				repo.folderRoots = liveRoots;
+				liveOut.push(repo);
+			}
+			// Mark any repo whose folder(s) or repository top-level enclose a nested read-only root as read-only too.
+			for (const repo of liveOut) {
 				if (repo.readOnly) continue;
 				const rootsToCheck: string[] = [];
 				const folderRoots = repo.folderRoots?.length ? repo.folderRoots : [repo.root];
@@ -1063,7 +1242,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					repo.readOnly = true;
 				}
 			}
-			return out;
+			return liveOut;
 		},
 		gitBase: async (path, from) => {
 			const ws = need();
@@ -1071,49 +1250,59 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			return git.base(full, from);
 		},
 		gitLog: async (path, limit) => {
-			if (!workspace) return [];
+			if (disposed || !workspace || workspace.closed) return [];
 			const { git, full } = await resolveGitForPath(workspace, path);
 			return git.log(full, limit);
 		},
 		gitTicketLog: async (ticketKey, limit, repoRoot) => {
-			if (!workspace) return [];
+			if (disposed || !workspace || workspace.closed) return [];
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.ticketLog(ticketKey, limit);
 		},
 		gitRecentLog: async (limit, repoRoot) => {
-			if (!workspace) return [];
+			if (disposed || !workspace || workspace.closed) return [];
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.recentLog(limit);
 		},
 		gitInit: async (repoRoot) => {
-			if (!workspace) return { ok: false, message: "No workspace open." };
+			if (disposed || !workspace || workspace.closed) return { ok: false, message: "No workspace open." };
 			const { ws, folder, git } = await resolveRepoTarget(repoRoot);
 			const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
 			if (blocker) return { ok: false, message: readOnlyRepoMessage(blocker, "initialize a Git repository") };
-			return git.init();
+			try {
+				const res = await git.init(() => assertRepoMutableSync(ws, git, folder, "initialize a Git repository"));
+				if (res.ok) emitPeerGitChanged(ws, { repoRoot: folder.path });
+				return res;
+			} catch (e: any) {
+				if (e instanceof GitMutationGuardError) return { ok: false, message: e.message };
+				throw e;
+			}
 		},
 		gitShow: async (path, sha, repoPath) => {
-			if (!workspace) return null;
+			if (disposed || !workspace || workspace.closed) return null;
 			const { git, full } = await resolveGitForPath(workspace, path);
 			return git.show(full, sha, repoPath);
 		},
 		gitDiff: async (options) => {
-			if (!workspace) return "";
+			if (disposed || !workspace || workspace.closed) return "";
 			const ws = workspace;
 			if (options?.paths?.length) {
-				const grouped = new Map<string, { git: Git; paths: string[] }>();
+				const grouped = new Map<string, { folder: ManagedWorkspaceFolder; git: Git; paths: string[] }>();
 				for (const p of options.paths) {
+					if (disposed || workspace !== ws || ws.closed) return "";
 					const resolved = await resolveGitForPath(ws, p);
 					const k = fileKey(resolved.folder.path);
 					let bucket = grouped.get(k);
 					if (!bucket) {
-						bucket = { git: resolved.git, paths: [] };
+						bucket = { folder: resolved.folder, git: resolved.git, paths: [] };
 						grouped.set(k, bucket);
 					}
 					bucket.paths.push(resolved.full);
 				}
 				const parts: string[] = [];
 				for (const bucket of grouped.values()) {
+					if (disposed || workspace !== ws || ws.closed) return "";
+					if (!ws.findFolderByRoot(bucket.folder.path)) continue;
 					const chunk = await bucket.git.diff({ ...options, paths: bucket.paths });
 					if (chunk) parts.push(chunk);
 				}
@@ -1123,56 +1312,78 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			return git.diff(options);
 		},
 		gitTags: async (repoRoot) => {
-			if (!workspace) return [];
+			if (disposed || !workspace || workspace.closed) return [];
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.tags();
 		},
 		gitHeadSha: async (repoRoot) => {
-			if (!workspace) return null;
+			if (disposed || !workspace || workspace.closed) return null;
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.headSha();
 		},
 		gitRangeLog: async (from, to, limit, repoRoot) => {
-			if (!workspace) return [];
+			if (disposed || !workspace || workspace.closed) return [];
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.rangeLog(from, to, limit);
 		},
 		gitCommitFile: async (path, sha, repoPath) => {
-			if (!workspace) return { before: null, after: null };
+			if (disposed || !workspace || workspace.closed) return { before: null, after: null };
 			const { git, full } = await resolveGitForPath(workspace, path);
 			return git.commitFile(full, sha, repoPath);
 		},
 		gitBlameLine: async (path, line) => {
-			if (!workspace) return null;
+			if (disposed || !workspace || workspace.closed) return null;
 			const { git, full } = await resolveGitForPath(workspace, path);
 			return git.blameLine(full, line);
 		},
 		gitBranches: async (repoRoot) => {
-			if (!workspace) return null;
+			if (disposed || !workspace || workspace.closed) return null;
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.branches();
 		},
 		gitCheckout: async (branch, repoRoot) => {
-			if (!workspace) return { ok: false, message: "No workspace open." };
+			if (disposed || !workspace || workspace.closed) return { ok: false, message: "No workspace open." };
 			const { ws, folder, git } = await resolveRepoTarget(repoRoot);
 			const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
 			if (blocker) return { ok: false, message: readOnlyRepoMessage(blocker, "switch Git branches") };
-			return git.checkout(branch);
+			try {
+				const res = await git.checkout(branch, () => assertRepoMutableSync(ws, git, folder, "switch Git branches"));
+				if (res.ok) emitPeerGitChanged(ws, { repoRoot: folder.path, diskChanged: true });
+				return res;
+			} catch (e: any) {
+				if (e instanceof GitMutationGuardError) return { ok: false, message: e.message };
+				throw e;
+			}
 		},
 		gitStash: async (action, message, repoRoot) => {
-			if (!workspace) return { ok: false, message: "No workspace open." };
+			if (disposed || !workspace || workspace.closed) return { ok: false, message: "No workspace open." };
 			const { ws, folder, git } = await resolveRepoTarget(repoRoot);
+			const guard = action !== "list" ? () => assertRepoMutableSync(ws, git, folder, "modify the Git stash") : undefined;
 			if (action !== "list") {
 				const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
 				if (blocker) return { ok: false, message: readOnlyRepoMessage(blocker, "modify the Git stash") };
 			}
-			return git.stash(action, message);
+			try {
+				const res = await git.stash(action, message, guard);
+				const mutated =
+					action === "push"
+						? res.ok
+						: action === "pop" || action === "apply"
+							? res.ok || !/^Invalid stash reference:|^This folder is not in a git repository\./i.test(res.message)
+							: false;
+				if (mutated) emitPeerGitChanged(ws, { repoRoot: folder.path, diskChanged: true });
+				return res;
+			} catch (e: any) {
+				if (e instanceof GitMutationGuardError) return { ok: false, message: e.message };
+				throw e;
+			}
 		},
 		gitStage: async (paths) => {
 			const ws = need();
 			const grouped = new Map<string, { folder: ManagedWorkspaceFolder; git: Git; paths: string[] }>();
 			for (const p of paths) {
 				const full = ws.assertWritable(p);
+				rejectRoot(ws, full, "stage");
 				const owner = ws.ownerOf(full);
 				const k = fileKey(owner.path);
 				let bucket = grouped.get(k);
@@ -1183,16 +1394,22 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				bucket.paths.push(full);
 			}
 			for (const bucket of grouped.values()) {
+				if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(bucket.folder.path)) {
+					throw new Error("Workspace closed or changed.");
+				}
 				const blocker = await findReadOnlyBlockerForRepo(ws, bucket.git, bucket.folder);
 				if (blocker) throw new Error(readOnlyRepoMessage(blocker, "stage changes"));
-				await bucket.git.stage(bucket.paths);
+				await bucket.git.stage(bucket.paths, () => assertRepoMutableSync(ws, bucket.git, bucket.folder, "stage changes"));
+				emitPeerGitChanged(ws, { repoRoot: bucket.folder.path });
 			}
 		},
 		gitUnstage: async (paths) => {
 			const ws = need();
 			const grouped = new Map<string, { folder: ManagedWorkspaceFolder; git: Git; paths: string[] }>();
 			for (const p of paths) {
+				if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
 				const resolved = await resolveGitForPath(ws, p);
+				rejectRoot(ws, resolved.full, "unstage");
 				if (ws.isInside(resolved.full)) ws.assertWritable(resolved.full);
 				const k = fileKey(resolved.folder.path);
 				let bucket = grouped.get(k);
@@ -1203,51 +1420,99 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				bucket.paths.push(resolved.full);
 			}
 			for (const bucket of grouped.values()) {
+				if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(bucket.folder.path)) {
+					throw new Error("Workspace closed or changed.");
+				}
 				const blocker = await findReadOnlyBlockerForRepo(ws, bucket.git, bucket.folder);
 				if (blocker) throw new Error(readOnlyRepoMessage(blocker, "unstage changes"));
-				await bucket.git.unstage(bucket.paths);
+				await bucket.git.unstage(bucket.paths, () => assertRepoMutableSync(ws, bucket.git, bucket.folder, "unstage changes"));
+				emitPeerGitChanged(ws, { repoRoot: bucket.folder.path });
 			}
 		},
 		gitCommit: async (message, repoRoot) => {
 			const { ws, folder, git } = await resolveRepoTarget(repoRoot);
 			const blocker = await findReadOnlyBlockerForRepo(ws, git, folder);
 			if (blocker) throw new Error(readOnlyRepoMessage(blocker, "commit changes"));
-			return git.commit(message);
+			const out = await git.commit(message, () => assertRepoMutableSync(ws, git, folder, "commit changes"));
+			emitPeerGitChanged(ws, { repoRoot: folder.path });
+			return out;
 		},
 		// A discard and a trash wait for a save of the file that is under way, and the saves asked for after them
 		// wait in turn: thrown away in the middle of a save, the file would have come back.
 		gitDiscard: async (path) => {
 			const ws = need();
-			const full = ws.assertWritable(path);
+			const full = ws.assertWritable(path, "discard");
 			rejectRoot(ws, full, "discard");
 			const owner = ws.ownerOf(full);
 			const g = requireGitForFolder(ws, owner);
 			const blocker = await findReadOnlyBlockerForRepo(ws, g, owner);
 			if (blocker) throw new Error(readOnlyRepoMessage(blocker, "discard changes"));
-			const hist = historyFor(ws, full);
-			await ws.alone(full, async () => {
-				const followed = await g.follows(full);
-				let text: string | null = null;
-				try {
-					const now = await ws.read(full);
-					if (!now.binary) text = now.text;
-				} catch (e: any) {
-					if (followed && e?.code !== "ENOENT") throw new Error(copyNotKept(basename(full), String(e?.message ?? e)));
-				}
-				if (text !== null) {
-					await hist.keep(full, text, undefined, "discard").catch((e: any) => {
-						if (followed) throw new Error(copyNotKept(basename(full), String(e?.message ?? e)));
-					});
-				}
-				if (followed) await g.discard(full);
-				else await host.trash(full);
-			});
+			await ws.alone(
+				full,
+				async () => {
+					if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(owner.path)) {
+						throw new Error("Workspace closed or changed.");
+					}
+					ws.assertWritable(full, "discard");
+					rejectRoot(ws, full, "discard");
+					const blockerInside = await findReadOnlyBlockerForRepo(ws, g, owner);
+					if (blockerInside) throw new Error(readOnlyRepoMessage(blockerInside, "discard changes"));
+					const followed = await g.follows(full);
+					let text: string | null = null;
+					try {
+						const now = await ws.read(full);
+						if (!now.binary) text = now.text;
+					} catch (e: any) {
+						if (followed && e?.code !== "ENOENT") throw new Error(copyNotKept(basename(full), String(e?.message ?? e)));
+					}
+					if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(owner.path)) {
+						throw new Error("Workspace closed or changed.");
+					}
+					ws.assertWritable(full, "discard");
+					let keptSnapshot = false;
+					if (text !== null) {
+						await historyFor(ws, full)
+							.keep(full, text, undefined, "discard")
+							.then(() => {
+								keptSnapshot = true;
+							})
+							.catch((e: any) => {
+								if (followed) throw new Error(copyNotKept(basename(full), String(e?.message ?? e)));
+							});
+					}
+					try {
+						if (followed) {
+							await g.discard(full, () => assertRepoMutableSync(ws, g, owner, "discard changes"));
+						} else {
+							assertRepoMutableSync(ws, g, owner, "discard changes");
+							await host.trash(full);
+						}
+					} catch (discardErr) {
+						if (keptSnapshot) emitPeerHistoryChanged(ws, full);
+						throw discardErr;
+					}
+					emitPeerFileChanged(ws, full);
+					emitPeerGitChanged(ws, { repoRoot: owner.path, diskChanged: true, path: full });
+					if (keptSnapshot) emitPeerHistoryChanged(ws, full);
+				},
+				"discard",
+			);
 		},
 		trash: async (path) => {
 			const ws = need();
-			const full = ws.assertWritable(path);
+			const full = ws.assertWritable(path, "trash");
 			rejectRoot(ws, full, "trash");
-			await ws.alone(full, () => host.trash(full));
+			await ws.alone(
+				full,
+				async () => {
+					if (disposed || workspace !== ws) throw new Error("Workspace closed or changed.");
+					ws.assertWritable(full, "trash");
+					rejectRoot(ws, full, "trash");
+					await host.trash(full);
+					emitPeerFileChanged(ws, full);
+				},
+				"trash",
+			);
 			if (!disposed && workspace === ws) {
 				await debug.removeBreakpointsForPath(full).catch(() => {});
 				if (debugStore && workspace === ws) {
@@ -1261,25 +1526,38 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const ws = need();
 			const done: { path: string; count: number; error?: string; skippedProtected?: number; invalidJson?: boolean; changed?: boolean }[] = [];
 			for (const path of paths) {
-				if (disposed || workspace !== ws) break;
+				if (disposed || workspace !== ws || ws.closed) break;
 				try {
-					const full = ws.assertWritable(path);
-					const hist = historyFor(ws, full);
-					const outcome = await ws.alone(full, async (write) => {
-						if (disposed || workspace !== ws) return null;
-						const change = await ws.replaced(full, query, replacement, options);
-						if (disposed || workspace !== ws || !change) return null;
-						if (change.changed) return { count: 0, changed: true };
-						if (change.invalidJson || !change.count) {
-							return { count: 0, skippedProtected: change.skippedProtected, invalidJson: change.invalidJson };
-						}
-						// The file as it was goes into local history first, so that there is a way back.
-						await hist.keep(full, change.before, undefined, "replace");
-						if (disposed || workspace !== ws) return null;
-						await write(change.after, false);
-						if (!disposed && workspace === ws) await keepWritten(hist, full, change.after, "save");
-						return { count: change.count, skippedProtected: change.skippedProtected, invalidJson: false };
-					});
+					const full = ws.assertWritable(path, "replace");
+					const outcome = await ws.alone(
+						full,
+						async (write) => {
+							if (disposed || workspace !== ws || ws.closed) return null;
+							const change = await ws.replaced(full, query, replacement, options);
+							if (disposed || workspace !== ws || ws.closed || !change) return null;
+							if (change.changed) return { count: 0, changed: true };
+							if (change.invalidJson || !change.count) {
+								return { count: 0, skippedProtected: change.skippedProtected, invalidJson: change.invalidJson };
+							}
+							// Re-verify writability/confinement/open state and resolve freshest owner DB before keeping history & writing disk (C3-D2/C3-D4).
+							ws.assertWritable(full, "replace");
+							const hist = historyFor(ws, full);
+							// The file as it was goes into local history first, so that there is a way back.
+							await hist.keep(full, change.before, undefined, "replace");
+							if (disposed || workspace !== ws || ws.closed) return null;
+							try {
+								await write(change.after, false);
+							} catch (writeErr) {
+								emitPeerHistoryChanged(ws, full);
+								throw writeErr;
+							}
+							if (!disposed && workspace === ws && !ws.closed) await keepWritten(historyFor(ws, full), full, change.after, "save");
+							emitPeerFileChanged(ws, full);
+							emitPeerHistoryChanged(ws, full);
+							return { count: change.count, skippedProtected: change.skippedProtected, invalidJson: false };
+						},
+						"replace",
+					);
 					if (outcome && "changed" in outcome) done.push({ path: full, count: 0, changed: true });
 					else if (outcome && (outcome.count || outcome.skippedProtected || outcome.invalidJson)) {
 						done.push({
@@ -1319,12 +1597,12 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				workspaceStoredBytes: 0,
 				dbBytes: 0,
 			};
-			for (const folder of ws.folders) {
-				if (disposed || workspace !== ws) break;
+			for (const folder of [...ws.folders]) {
+				if (disposed || workspace !== ws || ws.closed) break;
 				if (!ws.findFolderByRoot(folder.path)) continue;
 				const hist = historyFor(ws, folder.path);
 				const st = await hist.stats(targetOwner === folder ? full : undefined);
-				if (disposed || workspace !== ws) break;
+				if (disposed || workspace !== ws || ws.closed) break;
 				if (targetOwner === folder) {
 					totals.fileSnapshots = st.fileSnapshots;
 					totals.fileRawBytes = st.fileRawBytes;
@@ -1341,44 +1619,71 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		historyCheckpoint: async (path, text, label) => {
 			const ws = need();
 			const full = ws.assertWritable(path);
-			const hist = historyFor(ws, full);
 			let content = typeof text === "string" ? text : undefined;
 			if (content === undefined) {
 				const current = await ws.read(full);
 				if (current.binary) return null;
 				content = current.text;
 			}
-			return hist.checkpoint(full, content, typeof label === "string" ? label : undefined);
+			// Re-verify open/writable state and resolve freshest owner DB after any await (C3-D4).
+			if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+			ws.assertWritable(full);
+			const snap = await historyFor(ws, full).checkpoint(full, content, typeof label === "string" ? label : undefined);
+			emitPeerHistoryChanged(ws, full);
+			return snap;
 		},
 		historyLabel: async (path, id, label, pinned) => {
 			const ws = need();
 			const full = ws.assertWritable(path);
-			return historyFor(ws, full).setLabel(
+			const updated = await historyFor(ws, full).setLabel(
 				full,
 				id,
 				typeof label === "string" ? label : null,
 				typeof pinned === "boolean" ? pinned : undefined,
 			);
+			if (updated) emitPeerHistoryChanged(ws, full);
+			return updated;
 		},
 		historyDelete: async (path, id) => {
 			const ws = need();
 			const full = ws.assertWritable(path);
-			return historyFor(ws, full).remove(full, id);
+			const deleted = await historyFor(ws, full).remove(full, id);
+			if (deleted) emitPeerHistoryChanged(ws, full);
+			return deleted;
 		},
 		historyClear: async (path, keepPinned = true) => {
 			const ws = need();
 			const preservePinned = typeof keepPinned === "boolean" ? keepPinned : true;
 			if (path) {
 				const full = ws.assertWritable(path);
-				return historyFor(ws, full).clearFile(full, preservePinned);
+				const removed = await historyFor(ws, full).clearFile(full, preservePinned);
+				if (removed > 0) emitPeerHistoryChanged(ws, full);
+				return removed;
 			}
+			const foldCase = process.platform === "win32" || process.platform === "darwin";
 			let removed = 0;
-			for (const folder of ws.folders) {
-				if (disposed || workspace !== ws) break;
+			for (const folder of [...ws.folders]) {
+				if (disposed || workspace !== ws || ws.closed) break;
 				if (!ws.findFolderByRoot(folder.path)) continue;
 				if (ws.isReadOnly(folder.path)) continue;
-				removed += await historyFor(ws, folder.path).clearWorkspace(preservePinned);
+				// Exclude snapshots under any nested Read-Only folder or symlink targeting a Read-Only folder (C3-D5, C3-P2-D3).
+				const excludedPrefixes: string[] = [];
+				let hasAnyReadOnly = false;
+				for (const other of ws.folders) {
+					if (other === folder || !ws.isReadOnly(other.path)) continue;
+					hasAnyReadOnly = true;
+					const relReal = relativeWithinRoot(folder.realRoot, other.realRoot, foldCase);
+					if (relReal) excludedPrefixes.push(relReal);
+					const relLex = relativeWithinRoot(folder.path, other.path, foldCase);
+					if (relLex && !excludedPrefixes.includes(relLex)) excludedPrefixes.push(relLex);
+				}
+				const isPathExcluded = hasAnyReadOnly
+					? (relPath: string) =>
+							ws.isReadOnly(join(folder.path, relPath)) || ws.isReadOnly(join(folder.realRoot, relPath))
+					: undefined;
+				removed += await historyFor(ws, folder.path).clearWorkspace(preservePinned, excludedPrefixes, isPathExcluded);
 			}
+			if (removed > 0) emitPeerHistoryChanged(ws, "");
 			return removed;
 		},
 		project: async () => {
@@ -1423,44 +1728,88 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		unsavedKeep: async (root, keep, drop) => {
 			// The view is there, and at work on what was asked of it.
 			askedToClose = 0;
-			const allowed = typeof root === "string" && root ? (wasOpenRoots.get(root) ?? wasOpenRoots.get(fileKey(root))) : undefined;
+			const allowed =
+				typeof root === "string" && root
+					? (wasOpenRoots.get(root) ?? wasOpenRoots.get(fileKey(root)) ?? wasOpenRoots.get(fileKey(realOrResolved(root))))
+					: undefined;
 			if (!allowed?.roots.length) {
 				throw new Error(`unsaved text is kept only for a folder that was opened here: ${String(root)}`);
 			}
 			const primaryRoot = allowed.primary;
 			const allowedRoots = allowed.roots;
+			const matchingRootsFor = (docPath: string): string[] => {
+				if (docPath.startsWith("untitled:")) return [primaryRoot];
+				return allowedRoots.filter((r) => pathMatchesRoot(r, docPath));
+			};
 			const bucketFor = (docPath: string): string => {
 				if (docPath.startsWith("untitled:")) return primaryRoot;
 				let best: string | null = null;
-				for (const r of allowedRoots) {
-					if (isPathInsideRoot(r, docPath, true) && (!best || r.length > best.length)) best = r;
+				let bestLen = -1;
+				for (const r of matchingRootsFor(docPath)) {
+					const len = realOrResolved(r).length;
+					if (!best || len > bestLen) {
+						best = r;
+						bestLen = len;
+					}
 				}
 				return best ?? primaryRoot;
 			};
-			const buckets = new Map<string, { keep: KeptText[]; drop: string[] }>();
-			const getBucket = (r: string) => {
-				let b = buckets.get(r);
-				if (!b) {
-					b = { keep: [], drop: [] };
-					buckets.set(r, b);
+			const keepBuckets = new Map<string, KeptText[]>();
+			const dropBuckets = new Map<string, Set<string>>();
+			const addDrop = (r: string, p: string) => {
+				let set = dropBuckets.get(r);
+				if (!set) {
+					set = new Set();
+					dropBuckets.set(r, set);
 				}
-				return b;
+				set.add(p);
 			};
+			// Track shallower containing roots to clean up after keeping in the deepest nested root succeeds (C3-3).
+			const shadowDrops = new Map<string, { root: string; path: string }[]>();
 			for (const doc of Array.isArray(keep) ? keep : []) {
-				getBucket(bucketFor(doc.path)).keep.push(doc);
+				const best = bucketFor(doc.path);
+				const list = keepBuckets.get(best) ?? [];
+				list.push(doc);
+				keepBuckets.set(best, list);
+				if (!doc.path.startsWith("untitled:")) {
+					for (const r of matchingRootsFor(doc.path)) {
+						if (r === best || fileKey(realOrResolved(r)) === fileKey(realOrResolved(best))) continue;
+						const arr = shadowDrops.get(best) ?? [];
+						arr.push({ root: r, path: doc.path });
+						shadowDrops.set(best, arr);
+					}
+				}
 			}
 			for (const p of Array.isArray(drop) ? drop : []) {
-				getBucket(bucketFor(p)).drop.push(p);
+				const matches = matchingRootsFor(p);
+				if (matches.length) {
+					for (const r of matches) addDrop(r, p);
+				} else {
+					addDrop(primaryRoot, p);
+				}
 			}
 			try {
 				let firstErr: unknown;
-				for (const [bucketRoot, batch] of buckets) {
+				const recordErr = (err: unknown) => {
+					if (!firstErr || (firstErr instanceof UnsavedPathError && !(err instanceof UnsavedPathError))) {
+						firstErr = err;
+					}
+				};
+				for (const [bucketRoot, batch] of keepBuckets) {
 					try {
-						await kept.keep(bucketRoot, batch.keep, batch.drop);
-					} catch (err) {
-						if (!firstErr || (firstErr instanceof UnsavedPathError && !(err instanceof UnsavedPathError))) {
-							firstErr = err;
+						await kept.keep(bucketRoot, batch, []);
+						for (const shadow of shadowDrops.get(bucketRoot) ?? []) {
+							addDrop(shadow.root, shadow.path);
 						}
+					} catch (err) {
+						recordErr(err);
+					}
+				}
+				for (const [bucketRoot, drops] of dropBuckets) {
+					try {
+						await kept.keep(bucketRoot, [], [...drops]);
+					} catch (err) {
+						recordErr(err);
 					}
 				}
 				if (firstErr) throw firstErr;
@@ -1481,19 +1830,25 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const ws = need();
 			const out: KeptText[] = [];
 			const seen = new Set<string>();
+			// Primary folder owns untitled drafts.
 			const primaryItems = await kept.list(ws.root);
 			for (const item of primaryItems) {
-				const k = item.path.startsWith("untitled:") ? item.path : fileKey(item.path);
-				if (seen.has(k)) continue;
-				seen.add(k);
+				if (!item.path.startsWith("untitled:")) continue;
+				if (seen.has(item.path)) continue;
+				seen.add(item.path);
 				out.push(item);
 			}
-			for (const folder of ws.folders) {
-				if (fileKey(folder.path) === fileKey(ws.root)) continue;
-				const items = await kept.list(folder.path);
+			// For file drafts across nested multi-root folders, deepest root wins over shallower ancestors (C3-3).
+			const foldersByDepth = [...ws.folders].sort((a, b) => {
+				const diff = realOrResolved(b.path).length - realOrResolved(a.path).length;
+				if (diff !== 0) return diff;
+				return a.primary === b.primary ? 0 : a.primary ? -1 : 1;
+			});
+			for (const folder of foldersByDepth) {
+				const items = fileKey(realOrResolved(folder.path)) === fileKey(realOrResolved(ws.root)) ? primaryItems : await kept.list(folder.path);
 				for (const item of items) {
 					if (item.path.startsWith("untitled:")) continue;
-					const k = fileKey(item.path);
+					const k = fileKey(realOrResolved(item.path));
 					if (seen.has(k)) continue;
 					seen.add(k);
 					out.push(item);
@@ -1556,6 +1911,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			};
 			const bytes = markdownToDocx(opts);
 			const written = await ws.writeBytes(full, bytes);
+			emitPeerFileChanged(ws, written.path);
 			return { path: written.path, bytes: written.size };
 		},
 		importDocFile: async (request) => {
@@ -1602,7 +1958,6 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const rawStem = basename(src, extname(src)).replace(/[\\/:*?"<>|]+/g, "-").trim() || "imported";
 			const baseDestPath = ws.assertWritable(join(destDir, `${rawStem}.md`));
 			const mode = request.onConflict ?? "copy";
-			const hist = historyFor(ws, destDir);
 
 			const reserveUniquePath = (dir: string, stem: string, fileExt: string, reserved?: Set<string>): string => {
 				let candidate = ws.inside(join(dir, `${stem}${fileExt}`));
@@ -1619,17 +1974,17 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			// the name, one behind a password, half a download) used to import as an empty document, and with
 			// Overwrite it took the place of the Markdown that was there, after a history snapshot nobody asked for.
 			const docx = kind === "docx" ? (parseDocxToMarkdown(new Uint8Array(await Bun.file(src).arrayBuffer()), basename(src)) as ReturnType<typeof parseDocxToMarkdown> & { warnings?: string[] }) : null;
-			if (disposed || workspace !== ws) return null;
+			if (disposed || workspace !== ws || ws.closed) return null;
 
 			const DATA_SRC_RE =
 				/(\bsrc\s*=\s*)(?:"data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,([^"]+)"|'data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,([^']+)'|data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,([^\s>]+))/i;
 			const rawText = kind === "docx" ? "" : decode(new Uint8Array(await Bun.file(src).arrayBuffer())).text;
-			if (disposed || workspace !== ws) return null;
+			if (disposed || workspace !== ws || ws.closed) return null;
 
 			let attachDir: string | null = null;
 			if (docx && docx.images.length > 0) {
 				attachDir = await resolveAttachDir();
-				if (disposed || workspace !== ws) return null;
+				if (disposed || workspace !== ws || ws.closed) return null;
 			} else if (kind === "html") {
 				let hasHtmlImages = false;
 				for (const m of openTags(rawText, "img")) {
@@ -1640,11 +1995,12 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				}
 				if (hasHtmlImages) {
 					attachDir = await resolveAttachDir();
-					if (disposed || workspace !== ws) return null;
+					if (disposed || workspace !== ws || ws.closed) return null;
 				}
 			}
 
 			let destPath = baseDestPath;
+			let keptOverwriteHistory = false;
 			if (pathTaken(baseDestPath)) {
 				if (mode === "prompt") {
 					return { path: baseDestPath, images: [], kind, conflict: true, existingPath: baseDestPath, sourcePath: src };
@@ -1652,92 +2008,119 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				if (mode === "copy") {
 					destPath = reserveUniquePath(destDir, rawStem, ".md");
 				} else if (mode === "overwrite") {
+					ws.assertWritable(baseDestPath, "write");
+					let prevText: string | null = null;
 					try {
 						const before = await ws.read(baseDestPath);
-						if (disposed || workspace !== ws) return null;
-						if (!before.binary) await hist.keep(baseDestPath, before.text, undefined, "import");
-					} catch {
-						// Ignore if unreadable before snapshot.
+						if (disposed || workspace !== ws || ws.closed) return null;
+						if (!before.binary) prevText = before.text;
+					} catch (e: any) {
+						if (disposed || workspace !== ws || ws.closed) return null;
+						if (e?.code !== "ENOENT") throw new Error(copyNotKept(basename(baseDestPath), String(e?.message ?? e)));
+					}
+					if (prevText !== null) {
+						// Fail closed if pre-overwrite safety snapshot cannot be written (ADR 0009, 0021; C3-D4, C3-D12).
+						ws.assertWritable(baseDestPath, "write");
+						try {
+							await historyFor(ws, baseDestPath).keep(baseDestPath, prevText, undefined, "import");
+						} catch (e: any) {
+							throw new Error(copyNotKept(basename(baseDestPath), String(e?.message ?? e)));
+						}
+						keptOverwriteHistory = true;
 					}
 				}
 			}
-			if (disposed || workspace !== ws) return null;
+			if (disposed || workspace !== ws || ws.closed) return null;
 
 			const savedImages: string[] = [];
 			const reservedImgs = new Set<string>();
-			if (docx) {
-				const parsed = docx;
-				let md = parsed.markdown;
-				if (parsed.images.length) {
-					const targetAttachDir = attachDir ?? (await resolveAttachDir());
-					if (disposed || workspace !== ws) return null;
-					for (const img of parsed.images) {
-						if (disposed || workspace !== ws) return null;
-						const safeImg = `${rawStem}-${img.name.replace(/[^A-Za-z0-9._-]+/g, "-")}`;
-						const imgExt = extname(safeImg);
-						const imgStem = imgExt ? safeImg.slice(0, -imgExt.length) : safeImg;
-						const imgPath = reserveUniquePath(targetAttachDir, imgStem, imgExt, reservedImgs);
-						const finalName = basename(imgPath);
-						await ws.writeBytes(imgPath, img.bytes);
-						if (disposed || workspace !== ws) return null;
-						savedImages.push(imgPath);
-						md = md.split(`{{DOCX_IMG:${img.name}}}`).join(`![[${finalName}]]`);
+			try {
+				if (docx) {
+					const parsed = docx;
+					let md = parsed.markdown;
+					if (parsed.images.length) {
+						const targetAttachDir = attachDir ?? (await resolveAttachDir());
+						if (disposed || workspace !== ws || ws.closed) return null;
+						for (const img of parsed.images) {
+							if (disposed || workspace !== ws || ws.closed) return null;
+							const safeImg = `${rawStem}-${img.name.replace(/[^A-Za-z0-9._-]+/g, "-")}`;
+							const imgExt = extname(safeImg);
+							const imgStem = imgExt ? safeImg.slice(0, -imgExt.length) : safeImg;
+							const imgPath = reserveUniquePath(targetAttachDir, imgStem, imgExt, reservedImgs);
+							const finalName = basename(imgPath);
+							await ws.writeBytes(imgPath, img.bytes);
+							if (disposed || workspace !== ws || ws.closed) return null;
+							savedImages.push(imgPath);
+							md = md.split(`{{DOCX_IMG:${img.name}}}`).join(`![[${finalName}]]`);
+						}
 					}
+					if (disposed || workspace !== ws || ws.closed) return null;
+					ws.assertWritable(destPath, "write");
+					await ws.write(destPath, md.endsWith("\n") ? md : `${md}\n`);
+					emitPeerFileChanged(ws, destPath, ...savedImages);
+					if (keptOverwriteHistory) emitPeerHistoryChanged(ws, baseDestPath);
+					return { path: destPath, images: savedImages, kind: "docx", ...(parsed.warnings?.length ? { warnings: parsed.warnings } : {}) };
 				}
-				if (disposed || workspace !== ws) return null;
-				await ws.write(destPath, md.endsWith("\n") ? md : `${md}\n`);
-				return { path: destPath, images: savedImages, kind: "docx", ...(parsed.warnings?.length ? { warnings: parsed.warnings } : {}) };
-			}
 
-			if (kind === "html") {
-				const EXT_MAP: Record<string, string> = {
-					png: ".png",
-					jpeg: ".jpg",
-					jpg: ".jpg",
-					gif: ".gif",
-					webp: ".webp",
-					"svg+xml": ".svg",
-				};
-				let rewritten = "";
-				let lastIdx = 0;
-				let imgIdx = 0;
-				// Each `<img …>` up to its ">", looked for once. As the pattern `<img\b[^>]*>`, every "<img " of a page with
-				// no ">" left was read to the end of the page: 100 KB of them took seven seconds, 400 KB over a minute,
-				// and a save asked for in that time waited (the backend has one thread).
-				for (const m of openTags(rawText, "img")) {
-					if (disposed || workspace !== ws) return null;
-					const idx = m.index;
-					const tag = m.tag;
-					rewritten += rawText.slice(lastIdx, idx);
-					const srcMatch = DATA_SRC_RE.exec(tag);
-					if (srcMatch) {
-						const targetAttachDir = attachDir ?? (attachDir = await resolveAttachDir());
-						if (disposed || workspace !== ws) return null;
-						const subtype = (srcMatch[2] ?? srcMatch[4] ?? srcMatch[6] ?? "png").toLowerCase();
-						const b64 = (srcMatch[3] ?? srcMatch[5] ?? srcMatch[7] ?? "").replace(/\s+/g, "");
-						const imgExt = EXT_MAP[subtype] ?? ".png";
-						const imgPath = reserveUniquePath(targetAttachDir, `${rawStem}-image-${++imgIdx}`, imgExt, reservedImgs);
-						const imgBytes = decodeBase64Capped(b64, IMPORT_MAX_BYTES, basename(imgPath));
-						await ws.writeBytes(imgPath, imgBytes);
-						if (disposed || workspace !== ws) return null;
-						savedImages.push(imgPath);
-						const relImg = linkWritten(relative(dirname(destPath), imgPath).split(sep).join("/"));
-						const updatedTag = `${tag.slice(0, srcMatch.index)}${srcMatch[1]}"${relImg}"${tag.slice(srcMatch.index + srcMatch[0].length)}`;
-						rewritten += updatedTag;
-					} else {
-						rewritten += tag;
+				if (kind === "html") {
+					const EXT_MAP: Record<string, string> = {
+						png: ".png",
+						jpeg: ".jpg",
+						jpg: ".jpg",
+						gif: ".gif",
+						webp: ".webp",
+						"svg+xml": ".svg",
+					};
+					let rewritten = "";
+					let lastIdx = 0;
+					let imgIdx = 0;
+					// Each `<img …>` up to its ">", looked for once. As the pattern `<img\b[^>]*>`, every "<img " of a page with
+					// no ">" left was read to the end of the page: 100 KB of them took seven seconds, 400 KB over a minute,
+					// and a save asked for in that time waited (the backend has one thread).
+					for (const m of openTags(rawText, "img")) {
+						if (disposed || workspace !== ws || ws.closed) return null;
+						const idx = m.index;
+						const tag = m.tag;
+						rewritten += rawText.slice(lastIdx, idx);
+						const srcMatch = DATA_SRC_RE.exec(tag);
+						if (srcMatch) {
+							const targetAttachDir = attachDir ?? (attachDir = await resolveAttachDir());
+							if (disposed || workspace !== ws || ws.closed) return null;
+							const subtype = (srcMatch[2] ?? srcMatch[4] ?? srcMatch[6] ?? "png").toLowerCase();
+							const b64 = (srcMatch[3] ?? srcMatch[5] ?? srcMatch[7] ?? "").replace(/\s+/g, "");
+							const imgExt = EXT_MAP[subtype] ?? ".png";
+							const imgPath = reserveUniquePath(targetAttachDir, `${rawStem}-image-${++imgIdx}`, imgExt, reservedImgs);
+							const imgBytes = decodeBase64Capped(b64, IMPORT_MAX_BYTES, basename(imgPath));
+							await ws.writeBytes(imgPath, imgBytes);
+							if (disposed || workspace !== ws || ws.closed) return null;
+							savedImages.push(imgPath);
+							const relImg = linkWritten(relative(dirname(destPath), imgPath).split(sep).join("/"));
+							const updatedTag = `${tag.slice(0, srcMatch.index)}${srcMatch[1]}"${relImg}"${tag.slice(srcMatch.index + srcMatch[0].length)}`;
+							rewritten += updatedTag;
+						} else {
+							rewritten += tag;
+						}
+						lastIdx = idx + tag.length;
 					}
-					lastIdx = idx + tag.length;
+					rewritten += rawText.slice(lastIdx);
+					const md = htmlToMarkdown(rewritten);
+					if (disposed || workspace !== ws || ws.closed) return null;
+					ws.assertWritable(destPath, "write");
+					await ws.write(destPath, md.endsWith("\n") ? md : `${md}\n`);
+					emitPeerFileChanged(ws, destPath, ...savedImages);
+					if (keptOverwriteHistory) emitPeerHistoryChanged(ws, baseDestPath);
+					return { path: destPath, images: savedImages, kind: "html" };
 				}
-				rewritten += rawText.slice(lastIdx);
-				const md = htmlToMarkdown(rewritten);
-				if (disposed || workspace !== ws) return null;
-				await ws.write(destPath, md.endsWith("\n") ? md : `${md}\n`);
-				return { path: destPath, images: savedImages, kind: "html" };
+				if (disposed || workspace !== ws || ws.closed) return null;
+				ws.assertWritable(destPath, "write");
+				await ws.write(destPath, rawText.endsWith("\n") ? rawText : `${rawText}\n`);
+				emitPeerFileChanged(ws, destPath);
+				if (keptOverwriteHistory) emitPeerHistoryChanged(ws, baseDestPath);
+				return { path: destPath, images: [], kind: "md" };
+			} catch (writeErr) {
+				if (keptOverwriteHistory) emitPeerHistoryChanged(ws, baseDestPath);
+				throw writeErr;
 			}
-			if (disposed || workspace !== ws) return null;
-			await ws.write(destPath, rawText.endsWith("\n") ? rawText : `${rawText}\n`);
-			return { path: destPath, images: [], kind: "md" };
 		},
 		importDocxBytes: async (request) => {
 			const ws = need();
@@ -1764,7 +2147,6 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const rawStem = basename(request.fileName, ext).replace(/[\\/:*?"<>|]+/g, "-").trim() || "imported";
 			const baseDestPath = ws.assertWritable(join(destDir, `${rawStem}.md`));
 			const mode = request.onConflict ?? "copy";
-			const hist = historyFor(ws, destDir);
 
 			const reserveUniquePath = (dir: string, stem: string, fileExt: string, reserved?: Set<string>): string => {
 				let candidate = ws.inside(join(dir, `${stem}${fileExt}`));
@@ -1780,9 +2162,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			// Read before anything is asked or touched, as in `importDocFile`: what is not a Word document fails here.
 			const parsed = parseDocxToMarkdown(bytes, request.fileName || "document.docx") as ReturnType<typeof parseDocxToMarkdown> & { warnings?: string[] };
 			const attachDir = parsed.images.length > 0 ? await resolveAttachDir() : null;
-			if (disposed || workspace !== ws) throw new Error("workspace closed");
+			if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
 
 			let destPath = baseDestPath;
+			let keptOverwriteHistory = false;
 			if (pathTaken(baseDestPath)) {
 				if (mode === "prompt") {
 					return { path: baseDestPath, images: [], conflict: true, existingPath: baseDestPath };
@@ -1790,40 +2173,60 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				if (mode === "copy") {
 					destPath = reserveUniquePath(destDir, rawStem, ".md");
 				} else if (mode === "overwrite") {
+					ws.assertWritable(baseDestPath, "write");
+					let prevText: string | null = null;
 					try {
 						const before = await ws.read(baseDestPath);
-						if (disposed || workspace !== ws) throw new Error("workspace closed");
-						if (!before.binary) await hist.keep(baseDestPath, before.text, undefined, "import");
+						if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
+						if (!before.binary) prevText = before.text;
 					} catch (e: any) {
-						if (disposed || workspace !== ws) throw e;
-						// Ignore if unreadable before snapshot.
+						if (disposed || workspace !== ws || ws.closed) throw e;
+						if (e?.code !== "ENOENT") throw new Error(copyNotKept(basename(baseDestPath), String(e?.message ?? e)));
+					}
+					if (prevText !== null) {
+						// Fail closed if pre-overwrite safety snapshot cannot be written (ADR 0009, 0021; C3-D4, C3-D12).
+						ws.assertWritable(baseDestPath, "write");
+						try {
+							await historyFor(ws, baseDestPath).keep(baseDestPath, prevText, undefined, "import");
+						} catch (e: any) {
+							throw new Error(copyNotKept(basename(baseDestPath), String(e?.message ?? e)));
+						}
+						keptOverwriteHistory = true;
 					}
 				}
 			}
-			if (disposed || workspace !== ws) throw new Error("workspace closed");
+			if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
 
 			let md = parsed.markdown;
 			const savedImages: string[] = [];
 			const reservedImgs = new Set<string>();
-			if (parsed.images.length) {
-				const targetAttachDir = attachDir ?? (await resolveAttachDir());
-				if (disposed || workspace !== ws) throw new Error("workspace closed");
-				for (const img of parsed.images) {
-					if (disposed || workspace !== ws) throw new Error("workspace closed");
-					const safeImg = `${rawStem}-${img.name.replace(/[^A-Za-z0-9._-]+/g, "-")}`;
-					const imgExt = extname(safeImg);
-					const imgStem = imgExt ? safeImg.slice(0, -imgExt.length) : safeImg;
-					const imgPath = reserveUniquePath(targetAttachDir, imgStem, imgExt, reservedImgs);
-					const finalName = basename(imgPath);
-					await ws.writeBytes(imgPath, img.bytes);
-					if (disposed || workspace !== ws) throw new Error("workspace closed");
-					savedImages.push(imgPath);
-					md = md.split(`{{DOCX_IMG:${img.name}}}`).join(`![[${finalName}]]`);
+			try {
+				if (parsed.images.length) {
+					const targetAttachDir = attachDir ?? (await resolveAttachDir());
+					if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
+					for (const img of parsed.images) {
+						if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
+						const safeImg = `${rawStem}-${img.name.replace(/[^A-Za-z0-9._-]+/g, "-")}`;
+						const imgExt = extname(safeImg);
+						const imgStem = imgExt ? safeImg.slice(0, -imgExt.length) : safeImg;
+						const imgPath = reserveUniquePath(targetAttachDir, imgStem, imgExt, reservedImgs);
+						const finalName = basename(imgPath);
+						await ws.writeBytes(imgPath, img.bytes);
+						if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
+						savedImages.push(imgPath);
+						md = md.split(`{{DOCX_IMG:${img.name}}}`).join(`![[${finalName}]]`);
+					}
 				}
+				if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
+				ws.assertWritable(destPath, "write");
+				await ws.write(destPath, md.endsWith("\n") ? md : `${md}\n`);
+				emitPeerFileChanged(ws, destPath, ...savedImages);
+				if (keptOverwriteHistory) emitPeerHistoryChanged(ws, baseDestPath);
+				return { path: destPath, images: savedImages, ...(parsed.warnings?.length ? { warnings: parsed.warnings } : {}) };
+			} catch (writeErr) {
+				if (keptOverwriteHistory) emitPeerHistoryChanged(ws, baseDestPath);
+				throw writeErr;
 			}
-			if (disposed || workspace !== ws) throw new Error("workspace closed");
-			await ws.write(destPath, md.endsWith("\n") ? md : `${md}\n`);
-			return { path: destPath, images: savedImages, ...(parsed.warnings?.length ? { warnings: parsed.warnings } : {}) };
 		},
 		manifest: async () => {
 			const ws = need();
@@ -1863,6 +2266,15 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				}
 			}
 			return out;
+		},
+		nestedRepos: async (path) => {
+			// F-12 (ADR 0009): read-only, confined, bounded look for nested `.git` repositories a folder trash would take.
+			const ws = need();
+			const full = ws.inside(path);
+			if (ws.holdsRoot(full)) return { repos: [], truncated: false };
+			const scan = scanOwnRepositories(full);
+			// Report only paths still confined to the workspace (never echo anything outside it).
+			return { repos: scan.repos.filter((p) => ws.findOwner(p) !== null), truncated: scan.truncated };
 		},
 		namesIn: async () => namesIn(need().primary.files),
 		settings: (folderRoot) => settings.load(folderRoot),
@@ -1957,26 +2369,19 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const seq = openSeq;
 			const restartSeq = ++lspRestartSeq;
 			const isStale = () => disposed || seq !== openSeq || restartSeq !== lspRestartSeq;
+			if (workspace && lsp) {
+				// Stop the dying LSP synchronously BEFORE awaiting loadInfo() so no fast-reconnecting
+				// browser tab can observe stale "running" state or reuse cached initialize from a dying process (C3-10).
+				const prev = lsp;
+				lsp = null;
+				prev.stop();
+				emitLspState({ state: "stopped" });
+			}
 			const { lsp: status } = await loadInfo();
 			if (isStale() || !workspace) return;
 			if (!status.ok || !status.path) {
-				const prev = lsp;
-				lsp = null;
-				lspPath = "";
-				prev?.stop();
 				emitLspState({ state: "failed", message: status.message });
 				return;
-			}
-			if (lsp && lspPath === status.path) {
-				lsp.restart();
-				return;
-			}
-			const prev = lsp;
-			lsp = null;
-			lspPath = "";
-			if (prev) {
-				prev.stop();
-				emitLspState({ state: "stopped" });
 			}
 			const nextLsp = new LspProcess(
 				status.path,
@@ -1993,7 +2398,6 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				},
 			);
 			lsp = nextLsp;
-			lspPath = status.path;
 			nextLsp.start();
 		},
 		lspState: async () => lspState,
@@ -2216,7 +2620,6 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			debug.dispose();
 			lsp?.stop();
 			lsp = null;
-			lspPath = "";
 			if (selftestQuitTimer !== undefined) {
 				clearTimeout(selftestQuitTimer);
 				selftestQuitTimer = undefined;

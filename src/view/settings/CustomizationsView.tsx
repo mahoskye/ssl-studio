@@ -17,7 +17,7 @@ import type { Workspace } from "../../shared/protocol";
 import { backend, on } from "../backend";
 import { onOpenCustomizations, openSettings, type CustomizationsTab } from "../commands";
 import { ask, choose } from "../dialogs";
-import { closeComparison } from "../editor/Review";
+import { closeComparison, closeReplaceableReview } from "../editor/Review";
 import { Icon, type IconName } from "../Icon";
 import { Modal } from "../modal";
 import { matchWords } from "../quickRank";
@@ -1166,6 +1166,7 @@ export function openCustomizationsHub(tab?: CustomizationsTab) {
 	if (tab) setActiveTab(tab);
 	if (snapshot(state).workspace) {
 		closeComparison();
+		closeReplaceableReview();
 		setModalOpen(false);
 		setState((s) => {
 			s.centerView = "customizations";

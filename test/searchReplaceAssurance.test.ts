@@ -3,14 +3,14 @@
 // Covers: B1, B5, B6, B8, B10d, Q3, Q5, Matrix #1 (pairwise.py, 8 rows / 60 pairs),
 // 80-step seeded createAsyncQuery FSM, and 100-step seeded Search/Replace/History FSM.
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createEffect, createMemo, createRoot, createSignal, flush } from "solid-js";
 import { createBackend, type Host } from "../src/bun/backend";
 import { encode } from "../src/bun/encoding";
 import { dirs } from "../src/bun/paths";
-import { WorkspaceFiles } from "../src/bun/workspace";
+import { isDotGitSegment, WorkspaceFiles } from "../src/bun/workspace";
 import { WorkspaceCollection } from "../src/bun/workspaceCollection";
 import { createMultiRootFileFilter, folderPattern } from "../src/shared/fileGlob";
 import { overlapsProtectedSpan, planLineBreadcrumb, protectedMarkdownSpans, replaceSafeInText } from "../src/shared/menuBar";
@@ -939,5 +939,608 @@ describe("State-Machine #2 — Backend Search, Replace, External Edit, RO & Hist
 				backend.dispose();
 			}
 		});
+	});
+});
+
+// ============================================================================
+// 7. Cycle 3 Adversarial QA Ratchets (C3-D2..C3-D7, C3-D9)
+// ============================================================================
+
+describe("Cycle 3 Adversarial QA Backend Ratchets [REQ-05][REQ-06][REQ-16][REQ-17][REQ-18][KNOB-06][CTR-03][CTR-04][CTR-05][CTR-09][STATE-08][ERR-08]", () => {
+	test("C3-D2 [ERR-08][CTR-04][CTR-05][REQ-16][REQ-18] WorkspaceCollection.alone re-checks Read-Only, nested RO, removed folder, and closed state inside its write callback (no TOCTOU bypass)", async () => {
+		const rootA = fresh("c3-d2-a");
+		const nestedRo = join(rootA, "frozen");
+		const rootB = fresh("c3-d2-b");
+		mkdirSync(nestedRo, { recursive: true });
+		const fileA = join(rootA, "Rule.ssl");
+		const fileB = join(rootB, "Sub.ssl");
+		const fileNested = join(nestedRo, "Locked.ssl");
+		writeFileSync(fileA, "alpha := 1;\n");
+		writeFileSync(fileB, "alpha := 2;\n");
+		writeFileSync(fileNested, "alpha := 3;\n");
+
+		// 1. Folder toggled Read-Only AFTER alone() lock entered, BEFORE write() runs
+		const ws1 = WorkspaceCollection.fromFolders([
+			{ path: rootA, name: "A", primary: true },
+			{ path: rootB, name: "B" },
+		]);
+		try {
+			await expect(
+				ws1.alone(fileA, async (write) => {
+					await ws1.setFolderOptions(rootA, { readOnly: true });
+					await write("OVERWRITTEN_RO");
+				}),
+			).rejects.toThrow(/read-only/i);
+			expect(readFileSync(fileA, "utf8")).toBe("alpha := 1;\n");
+		} finally {
+			ws1.close();
+		}
+
+		// 2. Nested Read-Only folder added while inside parent root's alone() BEFORE write() runs
+		const ws2 = WorkspaceCollection.fromFolder(rootA);
+		try {
+			await expect(
+				ws2.alone(fileNested, async (write) => {
+					await ws2.addFolder(nestedRo, { readOnly: true, name: "Frozen" });
+					await write("OVERWRITTEN_NESTED_RO");
+				}),
+			).rejects.toThrow(/read-only/i);
+			expect(readFileSync(fileNested, "utf8")).toBe("alpha := 3;\n");
+		} finally {
+			ws2.close();
+		}
+
+		// 3. Secondary folder removed AFTER alone() lock entered, BEFORE write() runs
+		const ws3 = WorkspaceCollection.fromFolders([
+			{ path: rootA, name: "A", primary: true },
+			{ path: rootB, name: "B" },
+		]);
+		try {
+			await expect(
+				ws3.alone(fileB, async (write) => {
+					await ws3.removeFolder(rootB);
+					await write("OVERWRITTEN_REMOVED");
+				}),
+			).rejects.toThrow(/outside the workspace/i);
+			expect(readFileSync(fileB, "utf8")).toBe("alpha := 2;\n");
+		} finally {
+			ws3.close();
+		}
+
+		// 4. Workspace closed AFTER alone() lock entered, BEFORE write() runs
+		const ws4 = WorkspaceCollection.fromFolder(rootA);
+		try {
+			await expect(
+				ws4.alone(fileA, async (write) => {
+					ws4.close();
+					await write("OVERWRITTEN_CLOSED");
+				}),
+			).rejects.toThrow(/closed/i);
+			expect(readFileSync(fileA, "utf8")).toBe("alpha := 1;\n");
+		} finally {
+			ws4.close();
+		}
+	});
+
+	test("C3-D2 [ERR-08][CTR-04][REQ-16] backend.historyKeep refuses Read-Only, nested RO, removed, and closed workspace targets cleanly", async () => {
+		await withIsolatedDirs("c3-d2-hist", async () => {
+			const rootA = fresh("c3-d2-hist-a");
+			const nestedRo = join(rootA, "ro-sub");
+			mkdirSync(nestedRo, { recursive: true });
+			const writableFile = join(rootA, "ok.ssl");
+			const roFile = join(nestedRo, "locked.ssl");
+			writeFileSync(writableFile, "needle := 1;\n");
+			writeFileSync(roFile, "needle := 2;\n");
+
+			const backend = createBackend(host, rootA);
+			try {
+				await backend.api.addWorkspaceFolder(nestedRo, { readOnly: true, name: "RoSub" });
+				await expect(backend.api.historyKeep(roFile)).rejects.toThrow(/read-only/i);
+				// Toggling writable folder RO while historyKeep awaits read must refuse
+				const origRead = WorkspaceFiles.prototype.read;
+				let toggled = false;
+				WorkspaceFiles.prototype.read = async function (this: WorkspaceFiles, p: string) {
+					const res = await origRead.call(this, p);
+					if (!toggled && p === writableFile) {
+						toggled = true;
+						await backend.api.setWorkspaceFolderOptions(rootA, { readOnly: true });
+					}
+					return res;
+				};
+				try {
+					await expect(backend.api.historyKeep(writableFile)).rejects.toThrow(/read-only/i);
+				} finally {
+					WorkspaceFiles.prototype.read = origRead;
+				}
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
+
+	test("C3-D3 [REQ-16][CTR-04][CTR-09] backend.replace, backend.write, and backend.historyKeep broadcast peer historyChanged alongside fileChanged via Host.emitPeer", async () => {
+		await withIsolatedDirs("c3-d3-peer", async () => {
+			const root = fresh("c3-d3-ws");
+			const closedFile = join(root, "Closed.ssl");
+			const openFile = join(root, "Open.ssl");
+			writeFileSync(closedFile, "sOld := 1;\n");
+			writeFileSync(openFile, "sOld := 2;\n");
+
+			const peerEvents: { event: string; payload: any }[] = [];
+			const peerHost: Host = {
+				...host,
+				emitPeer: (event, payload) => {
+					peerEvents.push({ event, payload });
+				},
+			};
+			const backend = createBackend(peerHost, root);
+			try {
+				// 1. Closed-file backend.replace() must emit both fileChanged and historyChanged to peers
+				const scan = await backend.api.searchScan("sOld", {}, []);
+				peerEvents.length = 0;
+				const rep = await backend.api.replace("sOld", "sNew", { asSearched: scan.marks }, [closedFile]);
+				expect(rep).toEqual([{ path: closedFile, count: 1 }]);
+				expect(peerEvents.some((e) => e.event === "fileChanged" && e.payload?.path === closedFile)).toBe(true);
+				expect(peerEvents.some((e) => e.event === "historyChanged" && e.payload?.path === closedFile)).toBe(true);
+
+				// 2. Open-tab backend.historyKeep() must emit historyChanged to peers
+				peerEvents.length = 0;
+				await backend.api.historyKeep(openFile);
+				expect(peerEvents.some((e) => e.event === "historyChanged" && e.payload?.path === openFile)).toBe(true);
+
+				// 3. Open-tab save (backend.write) must emit both fileChanged and historyChanged to peers
+				peerEvents.length = 0;
+				await backend.api.write(openFile, "sNew := 2;\n");
+				expect(peerEvents.some((e) => e.event === "fileChanged" && e.payload?.path === openFile)).toBe(true);
+				expect(peerEvents.some((e) => e.event === "historyChanged" && e.payload?.path === openFile)).toBe(true);
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
+
+	test("C3-D4 [REQ-06][REQ-18][CTR-05][KNOB-05] multi-root options.paths canonical absolute paths never collide on duplicate folder names or folder/subdir prefixes", async () => {
+		const v1App = join(fresh("c3-d4-dup-v1"), "app");
+		const v2App = join(fresh("c3-d4-dup-v2"), "app");
+		mkdirSync(v1App, { recursive: true });
+		mkdirSync(v2App, { recursive: true });
+		const f1 = join(v1App, "Rule.ssl");
+		const f2 = join(v2App, "Rule.ssl");
+		writeFileSync(f1, "needle := 1;\n");
+		writeFileSync(f2, "needle := 2;\n");
+
+		const wsDup = WorkspaceCollection.fromFolders([
+			{ path: v1App, name: "app", primary: true },
+			{ path: v2App, name: "app" },
+		]);
+		try {
+			const res = await wsDup.searchScan("needle", { paths: [f1] });
+			expect(res.hits.map((h) => h.path)).toEqual([f1]);
+		} finally {
+			wsDup.close();
+		}
+
+		// Root "App" has subdir "Lib/a.ssl"; Root "Lib" has top-level "a.ssl"
+		const appRoot = join(fresh("c3-d4-prefix-a"), "App");
+		const libRoot = join(fresh("c3-d4-prefix-b"), "Lib");
+		mkdirSync(join(appRoot, "Lib"), { recursive: true });
+		mkdirSync(libRoot, { recursive: true });
+		const appLibA = join(appRoot, "Lib", "a.ssl");
+		const libA = join(libRoot, "a.ssl");
+		writeFileSync(appLibA, "needle := 10;\n");
+		writeFileSync(libA, "needle := 20;\n");
+
+		const wsPrefix = WorkspaceCollection.fromFolders([
+			{ path: appRoot, name: "App", primary: true },
+			{ path: libRoot, name: "Lib" },
+		]);
+		try {
+			const res = await wsPrefix.searchScan("needle", { paths: [libA] });
+			expect(res.hits.map((h) => h.path)).toEqual([libA]);
+		} finally {
+			wsPrefix.close();
+		}
+	});
+
+	test("C3-D5 [REQ-05][KNOB-06][CTR-05] walk() uses isDotGitSegment for case-folding/Win32 .git variants and search skips .git metadata", () => {
+		expect(isDotGitSegment(".git", "linux", false)).toBe(true);
+		expect(isDotGitSegment(".GIT", "darwin", true)).toBe(true);
+		expect(isDotGitSegment(".git.", "win32", true)).toBe(true);
+		expect(isDotGitSegment(".git ", "win32", true)).toBe(true);
+		expect(isDotGitSegment(".git::$DATA", "win32", true)).toBe(true);
+		const wsSrc = readFileSync(join(import.meta.dir, "..", "src", "bun", "workspace.ts"), "utf8");
+		const walkStart = wsSrc.indexOf("private *walk(");
+		const walkEnd = wsSrc.indexOf("async search(", walkStart);
+		expect(wsSrc.slice(walkStart, walkEnd)).toContain("isDotGitSegment(");
+	});
+
+	test.skipIf(process.platform === "win32")("C3-D5 & C3-D9 [REQ-05][KNOB-06][CTR-05][ERR-08] symlinked .gitignore escape, symlink-to-outside, symlink-to-.git, and symlink-to-RO are confined and never read/written", async () => {
+		const outsideDir = fresh("c3-d5-outside");
+		const outsideIgnore = join(outsideDir, "evil-ignore");
+		const outsideFile = join(outsideDir, "secret.ssl");
+		writeFileSync(outsideIgnore, "*.ssl\n");
+		writeFileSync(outsideFile, "needle := 'SECRET';\n");
+
+		const root = fresh("c3-d5-ws");
+		const nestedRo = join(root, "nested-ro");
+		const roRoot = fresh("c3-d5-ro");
+		mkdirSync(join(root, ".git"), { recursive: true });
+		mkdirSync(nestedRo, { recursive: true });
+		writeFileSync(join(root, ".git", "config"), "needle := 'GITMETA';\n");
+		const keptSsl = join(root, "Rule.ssl");
+		writeFileSync(keptSsl, "needle := 'KEEP';\n");
+		const nestedRoFile = join(nestedRo, "NestedFrozen.ssl");
+		writeFileSync(nestedRoFile, "needle := 'NESTED_RO';\n");
+		const roFile = join(roRoot, "Frozen.ssl");
+		writeFileSync(roFile, "needle := 'RO';\n");
+
+		// Symlinked .gitignore escaping workspace must NOT be read (so Rule.ssl must still be found!)
+		symlinkSync(outsideIgnore, join(root, ".gitignore"));
+		// Symlinked file/dir escaping workspace, pointing to .git, pointing to nested RO inside same root, and pointing into RO sibling
+		symlinkSync(outsideDir, join(root, "escape-dir"));
+		symlinkSync(outsideFile, join(root, "escape-file.ssl"));
+		symlinkSync(join(root, ".git", "config"), join(root, "git-link.ssl"));
+		symlinkSync(nestedRoFile, join(root, "nested-ro-link.ssl"));
+		symlinkSync(roFile, join(root, "ro-link.ssl"));
+
+		const ws = WorkspaceCollection.fromFolders([
+			{ path: root, name: "App", primary: true },
+			{ path: nestedRo, name: "NestedRO", readOnly: true },
+			{ path: roRoot, name: "RefRO", readOnly: true },
+		]);
+		try {
+			const scan = await ws.searchScan("needle", { useExcludes: true });
+			const hitPaths = scan.hits.map((h) => h.path);
+			expect(hitPaths).toContain(keptSsl);
+			expect(hitPaths).toContain(nestedRoFile);
+			expect(hitPaths).toContain(roFile);
+			expect(hitPaths.some((p) => p.includes("secret.ssl") || p.includes("escape-") || p.includes(".git"))).toBe(false);
+
+			// Replace must refuse symlink escapes, symlink-to-.git, symlink-to-nested-RO, and cross-root symlink-to-RO-sibling
+			expect(() => ws.assertWritable(join(root, "escape-file.ssl"), "replace")).toThrow(/outside/i);
+			expect(() => ws.assertWritable(join(root, "git-link.ssl"), "replace")).toThrow(/\.git/i);
+			expect(() => ws.assertWritable(join(root, "nested-ro-link.ssl"), "replace")).toThrow(/read-only/i);
+			expect(() => ws.assertWritable(join(root, "ro-link.ssl"), "replace")).toThrow(/outside|read-only/i);
+			expect(readFileSync(outsideFile, "utf8")).toBe("needle := 'SECRET';\n");
+			expect(readFileSync(nestedRoFile, "utf8")).toBe("needle := 'NESTED_RO';\n");
+			expect(readFileSync(roFile, "utf8")).toBe("needle := 'RO';\n");
+		} finally {
+			ws.close();
+		}
+	});
+
+	test.skipIf(process.platform === "win32")("C3-D6 & C3-D9 [REQ-16][REQ-17][CTR-03][CTR-09] POSIX symlinked-ancestor workspace (/var -> /private/var pattern) resolves linesByPath and asSearched aliases without widening partial replaces", async () => {
+		const realRoot = fresh("c3-d6-real");
+		const linkParent = fresh("c3-d6-link-parent");
+		const linkRoot = join(linkParent, "ws-alias");
+		mkdirSync(join(realRoot, "src"), { recursive: true });
+		const realFile = join(realRoot, "src", "Rule.ssl");
+		const orig = "needle := 1;\nneedle := 2;\nneedle := 3;\n";
+		writeFileSync(realFile, orig);
+		symlinkSync(realRoot, linkRoot);
+
+		const linkFile = join(linkRoot, "src", "Rule.ssl");
+		const ws = WorkspaceCollection.fromFolder(linkRoot);
+		try {
+			const scan = await ws.searchScan("needle", {}, []);
+			expect(scan.hits.map((h) => h.line)).toEqual([1, 2, 3]);
+			const mark = scan.marks![linkFile]!;
+			expect(mark).toBe(textMark(orig));
+
+			// 1. Keyed by realpath (while caller passes symlinked path) must honor linesByPath=[1] and asSearched
+			const resReal = await ws.replaced(linkFile, "needle", "fixed", {
+				asSearched: { [realFile]: mark },
+				linesByPath: { [realFile]: [1] },
+			});
+			expect(resReal?.changed).toBeUndefined();
+			expect(resReal?.count).toBe(1);
+			expect(resReal?.after).toBe("fixed := 1;\nneedle := 2;\nneedle := 3;\n");
+
+			// 2. Keyed by backslash relative path must NOT silently widen to whole file
+			const resBackslash = await ws.replaced(linkFile, "needle", "fixed", {
+				asSearched: { "src\\Rule.ssl": mark },
+				linesByPath: { "src\\Rule.ssl": [2] },
+			});
+			expect(resBackslash?.changed).toBeUndefined();
+			expect(resBackslash?.count).toBe(1);
+			expect(resBackslash?.after).toBe("needle := 1;\nfixed := 2;\nneedle := 3;\n");
+
+			// 3. Keyed by `./src/Rule.ssl` must match cleanly too
+			const resDotRel = await ws.replaced(linkFile, "needle", "fixed", {
+				asSearched: { "./src/Rule.ssl": mark },
+				linesByPath: { "./src/Rule.ssl": [3] },
+			});
+			expect(resDotRel?.changed).toBeUndefined();
+			expect(resDotRel?.count).toBe(1);
+			expect(resDotRel?.after).toBe("needle := 1;\nneedle := 2;\nfixed := 3;\n");
+		} finally {
+			ws.close();
+		}
+	});
+
+	test("C3-D7 [REQ-18][CTR-05][STATE-08] WorkspaceCollection.searchScan does not skip roots on concurrent removeFolder and aborts cleanly on close()", async () => {
+		const rootA = fresh("c3-d7-a");
+		const rootB = fresh("c3-d7-b");
+		const rootC = fresh("c3-d7-c");
+		const fileA = join(rootA, "a.ssl");
+		const fileB = join(rootB, "b.ssl");
+		const fileC = join(rootC, "c.ssl");
+		writeFileSync(fileA, "needle := 'A';\n");
+		writeFileSync(fileB, "needle := 'B';\n");
+		writeFileSync(fileC, "needle := 'C';\n");
+
+		// 1. Removing folder A while scanning A must NOT shift-skip folder B and must drop A's hits
+		const ws1 = WorkspaceCollection.fromFolders([
+			{ path: rootA, name: "A", primary: true },
+			{ path: rootB, name: "B" },
+			{ path: rootC, name: "C" },
+		]);
+		try {
+			const folderA = ws1.folders[0]!;
+			const origScan = folderA.files.searchScan.bind(folderA.files);
+			folderA.files.searchScan = async (...args) => {
+				const out = await origScan(...args);
+				await ws1.removeFolder(rootA);
+				return out;
+			};
+			const res = await ws1.searchScan("needle", {});
+			expect(res.hits.map((h) => h.path).sort()).toEqual([fileB, fileC].sort());
+		} finally {
+			ws1.close();
+		}
+
+		// 2. Closing the collection mid-scan stops scanning remaining roots and returns empty hits
+		const ws2 = WorkspaceCollection.fromFolders([
+			{ path: rootA, name: "A", primary: true },
+			{ path: rootB, name: "B" },
+		]);
+		try {
+			const folderA = ws2.folders[0]!;
+			const origScan = folderA.files.searchScan.bind(folderA.files);
+			folderA.files.searchScan = async (...args) => {
+				const out = await origScan(...args);
+				ws2.close();
+				return out;
+			};
+			const res = await ws2.searchScan("needle", {}, []);
+			expect(res.hits).toEqual([]);
+			expect(res.marks).toEqual({});
+		} finally {
+			ws2.close();
+		}
+	});
+
+	test("C3-P2-D1 [REQ-18][CTR-05][STATE-08] WorkspaceCollection.searchScan drops removed-folder dirty open buffers while keeping untitled buffers across concurrent removeFolder", async () => {
+		const rootA = fresh("c3-p2-d1-a");
+		const rootB = fresh("c3-p2-d1-b");
+		const fileA = join(rootA, "a.ssl");
+		const fileB = join(rootB, "b.ssl");
+		writeFileSync(fileA, "needle := 'A';\n");
+		writeFileSync(fileB, "needle := 'B';\n");
+
+		const ws = WorkspaceCollection.fromFolders([
+			{ path: rootA, name: "A", primary: true },
+			{ path: rootB, name: "B" },
+		]);
+		try {
+			const folderA = ws.folders[0]!;
+			const origScan = folderA.files.searchScan.bind(folderA.files);
+			let removed = false;
+			folderA.files.searchScan = async (...args) => {
+				const out = await origScan(...args);
+				if (!removed) {
+					removed = true;
+					await ws.removeFolder(rootB);
+				}
+				return out;
+			};
+			const res = await ws.searchScan(
+				"needle",
+				{},
+				[
+					{ path: fileB, text: "needle := 'DIRTY_B';\n" },
+					{ path: "untitled:Untitled-1", text: "needle := 'UNTITLED';\n" },
+				],
+			);
+			const hitPaths = res.hits.map((h) => h.path).sort();
+			expect(hitPaths).toEqual([fileA, "untitled:Untitled-1"].sort());
+			expect(res.marks?.[fileB]).toBeUndefined();
+			expect(res.marks?.["untitled:Untitled-1"]).toBeDefined();
+		} finally {
+			ws.close();
+		}
+	});
+
+	test("C3-P2-D3 [ERR-08][CTR-04][REQ-16] WorkspaceFiles.writeNow re-invokes check across await Bun.file().arrayBuffer() before atomicWriteFile", async () => {
+		const root = fresh("c3-p2-d3-ws");
+		const target = join(root, "Target.ssl");
+		const origText = "alpha := 1;\n";
+		writeFileSync(target, origText);
+
+		// 1. Toggle Read-Only while writeNow awaits existing file bytes
+		const wsRo = WorkspaceCollection.fromFolder(root);
+		const origBunFile = Bun.file;
+		let injected = false;
+		(Bun as any).file = (p: any, ...rest: any[]) => {
+			const f = origBunFile(p, ...rest);
+			if (!injected && String(p) === target) {
+				injected = true;
+				const origArrBuf = f.arrayBuffer.bind(f);
+				return new Proxy(f, {
+					get(obj, prop) {
+						if (prop === "arrayBuffer") {
+							return async () => {
+								const buf = await origArrBuf();
+								await wsRo.setFolderOptions(root, { readOnly: true });
+								return buf;
+							};
+						}
+						const v = (obj as any)[prop];
+						return typeof v === "function" ? v.bind(obj) : v;
+					},
+				});
+			}
+			return f;
+		};
+		try {
+			await expect(wsRo.write(target, "OVERWRITTEN_MID_READ")).rejects.toThrow(/read-only/i);
+			expect(readFileSync(target, "utf8")).toBe(origText);
+		} finally {
+			(Bun as any).file = origBunFile;
+			wsRo.close();
+		}
+
+		// 2. Close workspace while writeNow awaits existing file bytes inside alone()
+		const wsClosed = WorkspaceCollection.fromFolder(root);
+		let injectedClose = false;
+		(Bun as any).file = (p: any, ...rest: any[]) => {
+			const f = origBunFile(p, ...rest);
+			if (!injectedClose && String(p) === target) {
+				injectedClose = true;
+				const origArrBuf = f.arrayBuffer.bind(f);
+				return new Proxy(f, {
+					get(obj, prop) {
+						if (prop === "arrayBuffer") {
+							return async () => {
+								const buf = await origArrBuf();
+								wsClosed.close();
+								return buf;
+							};
+						}
+						const v = (obj as any)[prop];
+						return typeof v === "function" ? v.bind(obj) : v;
+					},
+				});
+			}
+			return f;
+		};
+		try {
+			await expect(wsClosed.alone(target, async (write) => write("OVERWRITTEN_CLOSED_MID_READ"))).rejects.toThrow(/closed/i);
+			expect(readFileSync(target, "utf8")).toBe(origText);
+		} finally {
+			(Bun as any).file = origBunFile;
+			wsClosed.close();
+		}
+	});
+
+	test("C3-P3-D1 [REQ-16][CTR-04][ERR-08] hard-linked atomicWriteFile never truncates to 0 bytes when check fails during open() and writes shorter/longer/empty payloads cleanly on same inode", async () => {
+		const root = fresh("c3-p3-d1-hardlink");
+		const fileA = join(root, "a.ssl");
+		const fileB = join(root, "b.ssl");
+		const orig = "IMPORTANT_ORIGINAL_SSL_CONTENT_0123456789();\n";
+		writeFileSync(fileA, orig);
+		linkSync(fileA, fileB);
+		const origIno = statSync(fileA).ino;
+		expect(statSync(fileB).ino).toBe(origIno);
+		expect(statSync(fileA).nlink).toBeGreaterThanOrEqual(2);
+
+		// 1. Read-Only race right when linked.run starts open() must NOT truncate either hard link!
+		const wsRo = WorkspaceCollection.fromFolder(root);
+		const origAssertRo = wsRo.assertWritable.bind(wsRo);
+		let roCalls = 0;
+		wsRo.assertWritable = (p: string, action?: string) => {
+			roCalls++;
+			const res = origAssertRo(p, action);
+			// Call #6 is check?.() right before `await open(full, ...)` inside linked.run; flip RO during open()!
+			if (roCalls === 6) {
+				queueMicrotask(() => {
+					void wsRo.setFolderOptions(root, { readOnly: true });
+				});
+			}
+			return res;
+		};
+		try {
+			await expect(wsRo.write(fileA, "SHOULD_NOT_TRUNCATE_OR_WRITE")).rejects.toThrow(/read-only/i);
+			expect(readFileSync(fileA, "utf8")).toBe(orig);
+			expect(readFileSync(fileB, "utf8")).toBe(orig);
+			expect(statSync(fileA).ino).toBe(origIno);
+		} finally {
+			wsRo.close();
+		}
+
+		// 2. Close race right when linked.run starts open() must NOT truncate either hard link!
+		const wsClose = WorkspaceCollection.fromFolder(root);
+		const origAssertClose = wsClose.assertWritable.bind(wsClose);
+		let closeCalls = 0;
+		wsClose.assertWritable = (p: string, action?: string) => {
+			closeCalls++;
+			const res = origAssertClose(p, action);
+			if (closeCalls === 6) {
+				queueMicrotask(() => {
+					wsClose.close();
+				});
+			}
+			return res;
+		};
+		try {
+			await expect(wsClose.write(fileA, "SHOULD_NOT_TRUNCATE_ON_CLOSE")).rejects.toThrow(/closed/i);
+			expect(readFileSync(fileA, "utf8")).toBe(orig);
+			expect(readFileSync(fileB, "utf8")).toBe(orig);
+			expect(statSync(fileA).ino).toBe(origIno);
+		} finally {
+			wsClose.close();
+		}
+
+		// 3. Successful writes (shorter, longer, and empty) preserve the shared inode and leave zero trailing garbage
+		const wsOk = WorkspaceCollection.fromFolder(root);
+		try {
+			const shorter = "SHORT();\n";
+			await wsOk.write(fileA, shorter);
+			expect(readFileSync(fileA, "utf8")).toBe(shorter);
+			expect(readFileSync(fileB, "utf8")).toBe(shorter);
+			expect(statSync(fileA).ino).toBe(origIno);
+			expect(statSync(fileB).ino).toBe(origIno);
+
+			const longer = "LONGER_REPLACEMENT_PAYLOAD_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789();\n";
+			await wsOk.write(fileA, longer);
+			expect(readFileSync(fileA, "utf8")).toBe(longer);
+			expect(readFileSync(fileB, "utf8")).toBe(longer);
+			expect(statSync(fileA).ino).toBe(origIno);
+			expect(statSync(fileB).ino).toBe(origIno);
+
+			await wsOk.write(fileA, "");
+			expect(readFileSync(fileA, "utf8")).toBe("");
+			expect(readFileSync(fileB, "utf8")).toBe("");
+			expect(statSync(fileA).ino).toBe(origIno);
+			expect(statSync(fileB).ino).toBe(origIno);
+		} finally {
+			wsOk.close();
+		}
+	});
+
+	test("C3-P3-D2 [REQ-18][CTR-05][STATE-08] WorkspaceCollection.searchScan drops disk hits & marks from a folder removed during the open-buffer await", async () => {
+		const rootA = fresh("c3-p3-d2-a");
+		const rootB = fresh("c3-p3-d2-b");
+		const fileA = join(rootA, "a.ssl");
+		const fileB = join(rootB, "b.ssl");
+		writeFileSync(fileA, "needle := 'A';\n");
+		writeFileSync(fileB, "needle := 'B';\n");
+
+		const ws = WorkspaceCollection.fromFolders([
+			{ path: rootA, name: "A", primary: true },
+			{ path: rootB, name: "B" },
+		]);
+		try {
+			const folderA = ws.folders[0]!;
+			const origScan = folderA.files.searchScan.bind(folderA.files);
+			let callCount = 0;
+			folderA.files.searchScan = async (...args) => {
+				callCount++;
+				const out = await origScan(...args);
+				// Call #1 is rootA's disk scan; Call #2 is scanHost's open-buffer scan AFTER rootB's disk scan already completed.
+				if (callCount === 2) {
+					await ws.removeFolder(rootB);
+				}
+				return out;
+			};
+			const res = await ws.searchScan("needle", {}, [{ path: "untitled:Untitled-1", text: "needle := 'UNTITLED';\n" }]);
+			expect(callCount).toBe(2);
+			expect(res.hits.map((h) => h.path).sort()).toEqual([fileA, "untitled:Untitled-1"].sort());
+			expect(res.marks?.[fileB]).toBeUndefined();
+			expect(res.marks?.[fileA]).toBeDefined();
+			expect(res.marks?.["untitled:Untitled-1"]).toBeDefined();
+		} finally {
+			ws.close();
+		}
 	});
 });

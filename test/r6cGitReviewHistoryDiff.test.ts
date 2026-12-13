@@ -354,7 +354,7 @@ describe("Round 6B frontend repair regression guards", () => {
 		expect(src).toContain("f.inWorkspace === false");
 		expect(src).toContain("backend.gitCommitFile(targetPath, commitItem.sha, repoPath)");
 		expect(src).toContain("const req = ++commitDiffReq");
-		expect(src).toContain("finally {\n\t\t\tsetBusy(false);");
+		expect(src).toContain("finally {\n\t\t\tif (gitPanelResetEpoch === startEpoch) setBusy(false);");
 		expect(src).toContain("message() === submitted");
 		expect(src).toContain("if (root !== messageRoot)");
 	});

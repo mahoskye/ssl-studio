@@ -534,8 +534,11 @@ describe("R9C responsive 900x800, uiScale=1.6, print/PDF & wrapping invariants",
 		expect(blockOf(cmLiveCss, /\.md-lightbox-btn\s*\{/)).toContain("flex: none;");
 
 		expect(blockOf(styleCss, /\.folio-title-row\s*\{/)).toContain("flex-wrap: wrap;");
+		expect(blockOf(styleCss, /\.folio-title-left\s*\{/)).toContain("min-width: 0;");
+		expect(blockOf(styleCss, /\.folio-crumb-path\s*\{/)).toContain("min-width: 0;");
 		const folioFn = blockOf(styleCss, /\.folio-filename\s*\{/);
-		expect(folioFn).toContain("min-width: 0;");
+		expect(folioFn).toContain("min-width: min(6ch, 100%);");
+		expect(folioFn).toContain("overflow: hidden;");
 		expect(folioFn).toContain("text-overflow: ellipsis;");
 
 		expect(blockOf(styleCss, /\.graph-find-list\s*\{/)).toContain("max-width: min(360px, calc(100vw - 24px));");

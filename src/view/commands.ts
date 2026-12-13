@@ -677,23 +677,43 @@ export const commands: Command[] = [
 	{ id: "reference", label: "Show Reference", detail: "Built-in functions, classes and keywords", run: () => showWorkspacePanel("reference") },
 	{ id: "search", label: "Show Search", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
+		const startEpoch = workspaceResetEpoch();
+		const startWs = workspaceKey(snapshot(state).workspace);
 		const seed = selectedSearchSeed();
-		void import("./panels/Search").then((search) => search.focusSearch(seed));
+		void import("./panels/Search").then((search) => {
+			const ws = snapshot(state).workspace;
+			if (!ws || workspaceResetEpoch() !== startEpoch || workspaceKey(ws) !== startWs) return;
+			search.focusSearch(seed);
+		});
 	} },
 	{ id: "replace-in-files", label: "Replace in files…", detail: "In Search: what would change is shown first, and nothing is written until it is confirmed", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
+		const startEpoch = workspaceResetEpoch();
+		const startWs = workspaceKey(snapshot(state).workspace);
 		const seed = selectedSearchSeed();
-		void import("./panels/Search").then((search) => search.showReplace(seed));
+		void import("./panels/Search").then((search) => {
+			const ws = snapshot(state).workspace;
+			if (!ws || workspaceResetEpoch() !== startEpoch || workspaceKey(ws) !== startWs) return;
+			search.showReplace(seed);
+		});
 	} },
 	{ id: "search-next-match", label: "Search: Focus Next Search Result", detail: "Jump to the next match listed in the Search panel", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
+		const startEpoch = workspaceResetEpoch();
+		const startWs = workspaceKey(snapshot(state).workspace);
 		void import("./panels/Search").then((search) => {
+			const ws = snapshot(state).workspace;
+			if (!ws || workspaceResetEpoch() !== startEpoch || workspaceKey(ws) !== startWs) return;
 			if (!search.stepSearchResult(1)) notify("No search results to navigate.");
 		});
 	} },
 	{ id: "search-prev-match", label: "Search: Focus Previous Search Result", detail: "Jump to the previous match listed in the Search panel", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
+		const startEpoch = workspaceResetEpoch();
+		const startWs = workspaceKey(snapshot(state).workspace);
 		void import("./panels/Search").then((search) => {
+			const ws = snapshot(state).workspace;
+			if (!ws || workspaceResetEpoch() !== startEpoch || workspaceKey(ws) !== startWs) return;
 			if (!search.stepSearchResult(-1)) notify("No search results to navigate.");
 		});
 	} },
@@ -943,6 +963,7 @@ async function formatActiveDocument() {
 	if (!editor) return;
 	const before = doc.model.getAlternativeVersionId();
 	await editor.getAction("editor.action.formatDocument")?.run();
+	if (doc.model.isDisposed()) return;
 	if (doc.model.getAlternativeVersionId() === before && !hadRecentFormatError(doc.model)) {
 		notify(`${displayName(path)} is already formatted.`);
 	}
@@ -1122,13 +1143,33 @@ async function copyForDesigner() {
 		text = proc ? model.getValueInRange(new monaco.Range(proc.range.startLineNumber, 1, proc.range.endLineNumber, model.getLineMaxColumn(proc.range.endLineNumber))) : model.getValue();
 		what = proc ? `procedure ${proc.name}` : "file";
 	}
-	if (model.getLanguageId() === "ssl" && snapshot(state).lsp.state === "running") {
+	let formatted = false;
+	const isSslModel = model.getLanguageId() === "ssl";
+	const lspRunning = snapshot(state).lsp.state === "running";
+	if (isSslModel && lspRunning) {
 		const options = model.getOptions();
 		const folderRoot = !isUntitled(doc.path) ? folderForPath(doc.path, snapshot(state).workspace)?.path : undefined;
-		text = await session.formatText(text, { tabSize: options.tabSize, insertSpaces: options.insertSpaces }, doc.path, folderRoot).catch(() => text);
+		try {
+			text = await session.formatText(text, { tabSize: options.tabSize, insertSpaces: options.insertSpaces }, doc.path, folderRoot);
+			formatted = true;
+		} catch {
+			// Fall back to copying unformatted SSL text so Designer workflow is not blocked, with an honest notice (C3-12).
+		}
 	}
 	const copied = (await backend.clipboard(text).catch(() => false)) || (await navigator.clipboard?.writeText(text).then(() => true, () => false));
-	notify(copied ? `Copied the ${what}, formatted, for Designer.` : "Could not reach the clipboard.", copied ? "info" : "error");
+	if (!copied) {
+		notify("Could not reach the clipboard.", "error");
+		return;
+	}
+	if (formatted) {
+		notify(`Copied the ${what}, formatted, for Designer.`);
+	} else if (isSslModel && !lspRunning) {
+		notify(`Copied the ${what} for Designer (unformatted — language server is not running).`);
+	} else if (isSslModel) {
+		notify(`Copied the ${what} for Designer (unformatted — formatter did not answer).`);
+	} else {
+		notify(`Copied the ${what} for Designer (unformatted).`);
+	}
 }
 
 async function upsertMarkdownToc() {
@@ -1185,7 +1226,11 @@ async function findReferencesInDocs() {
 		query = baseName(path).replace(/\.[^.]+$/, "");
 	}
 	if (!query) return notify("Open a file or select a symbol to search in Docs.");
+	const startEpoch = workspaceResetEpoch();
+	const startWs = workspaceKey(snapshot(state).workspace);
 	const { docsFolderGlob, searchFor } = await import("./panels/Search");
+	const ws = snapshot(state).workspace;
+	if (!ws || workspaceResetEpoch() !== startEpoch || workspaceKey(ws) !== startWs) return;
 	searchFor(query, { include: docsFolderGlob() });
 }
 

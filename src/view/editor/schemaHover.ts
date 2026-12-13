@@ -30,7 +30,8 @@ import { docAuditData } from "../docAudit";
 import { searchableText, sslFacts } from "../lsp/facts";
 import { session } from "../lsp/session";
 import { docs, isMarkdown } from "../project";
-import { activeDoc, activePath, canonical, documents, notify, openFile, state } from "../state";
+import { isMacPlatform } from "../keys";
+import { activeDoc, activePath, canonical, documents, notify, onWorkspaceFullReset, openFile, state, workspaceResetEpoch } from "../state";
 import { activeEditor } from "./EditorGroup";
 import { activeLiveEditor } from "./liveBridge";
 import { monaco } from "./monaco";
@@ -196,7 +197,9 @@ let modelSymbolCache = new WeakMap<monaco.editor.ITextModel, { version: number; 
 async function documentSymbolsForModel(model: monaco.editor.ITextModel): Promise<monaco.languages.DocumentSymbol[]> {
 	if (model.isDisposed() || model.uri.scheme !== "file" || model.getLanguageId() !== "ssl") return [];
 	const version = model.getVersionId();
-	const hit = modelSymbolCache.get(model);
+	const targetCache = modelSymbolCache;
+	const startEpoch = workspaceResetEpoch();
+	const hit = targetCache.get(model);
 	if (hit && hit.version === version) return hit.symbols;
 	if (snapshot(state).lsp.state !== "running") return [];
 	let list: monaco.languages.DocumentSymbol[];
@@ -205,8 +208,8 @@ async function documentSymbolsForModel(model: monaco.editor.ITextModel): Promise
 	} catch {
 		return [];
 	}
-	if (!model.isDisposed() && model.getVersionId() === version) {
-		modelSymbolCache.set(model, { version, symbols: list });
+	if (!model.isDisposed() && model.getVersionId() === version && modelSymbolCache === targetCache && workspaceResetEpoch() === startEpoch) {
+		targetCache.set(model, { version, symbols: list });
 	}
 	return list;
 }
@@ -247,6 +250,7 @@ function textMentionsAny(text: string, keys: readonly string[]): boolean {
 }
 
 async function loadPlanSummary(planDoc: DocFile): Promise<ParsedPlanSummary | null> {
+	const startEpoch = workspaceResetEpoch();
 	const verStr = docVersionStamp(planDoc.path);
 	const hit = planCache.get(planDoc.path);
 	if (hit && hit.version === verStr) return hit.data;
@@ -287,19 +291,24 @@ async function loadPlanSummary(planDoc: DocFile): Promise<ParsedPlanSummary | nu
 			data = null;
 		}
 	}
-	if (planCache.size > 60) planCache.delete(planCache.keys().next().value!);
-	planCache.set(planDoc.path, { version: verStr, data });
+	if (workspaceResetEpoch() === startEpoch) {
+		if (planCache.size > 60) planCache.delete(planCache.keys().next().value!);
+		planCache.set(planDoc.path, { version: verStr, data });
+	}
 	return data;
 }
 
 async function loadDocCitations(docPath: string): Promise<CodeCitation[]> {
+	const startEpoch = workspaceResetEpoch();
 	const verStr = docVersionStamp(docPath);
 	const hit = citationCache.get(docPath);
 	if (hit && hit.version === verStr) return hit.citations;
 	const text = await readDocText(docPath);
 	const citations = text ? findCodeCitations(text) : [];
-	if (citationCache.size > 120) citationCache.delete(citationCache.keys().next().value!);
-	citationCache.set(docPath, { version: verStr, citations });
+	if (workspaceResetEpoch() === startEpoch) {
+		if (citationCache.size > 120) citationCache.delete(citationCache.keys().next().value!);
+		citationCache.set(docPath, { version: verStr, citations });
+	}
 	return citations;
 }
 
@@ -361,7 +370,9 @@ async function loadSchemaMarkdown(docPath: string, doc: DocFile): Promise<string
 		})
 		.filter(Boolean)
 		.join("|");
-	const cacheVer = `${docVersionStamp(docPath)}:${allDocs.length}:${openRegs}`;
+	const mac = isMacPlatform();
+	const startEpoch = workspaceResetEpoch();
+	const cacheVer = `${docVersionStamp(docPath)}:${allDocs.length}:${openRegs}:${mac ? "mac" : "std"}`;
 	const hit = previewCache.get(docPath);
 	if (hit && hit.ver === cacheVer) return hit.value;
 	const text = await readDocText(docPath);
@@ -409,23 +420,28 @@ async function loadSchemaMarkdown(docPath: string, doc: DocFile): Promise<string
 		...(preview ? ["", preview] : []),
 		...extra,
 		"",
-		"*Ctrl+Click or F12 to jump directly to this schema doc.*",
+		`*${mac ? "Cmd+Click" : "Ctrl+Click"} or F12 to jump directly to this schema doc.*`,
 	].join("\n");
-	if (previewCache.has(docPath)) previewCache.delete(docPath);
-	else if (previewCache.size >= 120) previewCache.delete(previewCache.keys().next().value!);
-	previewCache.set(docPath, { ver: cacheVer, value: markdown });
+	if (workspaceResetEpoch() === startEpoch) {
+		if (previewCache.has(docPath)) previewCache.delete(docPath);
+		else if (previewCache.size >= 120) previewCache.delete(previewCache.keys().next().value!);
+		previewCache.set(docPath, { ver: cacheVer, value: markdown });
+	}
 	return markdown;
 }
 
 async function loadColumnsForDoc(doc: DocFile): Promise<SchemaColumnInfo[]> {
+	const startEpoch = workspaceResetEpoch();
 	const cacheVer = docVersionStamp(doc.path);
 	const hit = columnCache.get(doc.path);
 	if (hit && hit.ver === cacheVer) return hit.value;
 	const text = await readDocText(doc.path);
 	const columns = text ? extractSchemaColumns(doc, text) : [];
-	if (columnCache.has(doc.path)) columnCache.delete(doc.path);
-	else if (columnCache.size >= 120) columnCache.delete(columnCache.keys().next().value!);
-	columnCache.set(doc.path, { ver: cacheVer, value: columns });
+	if (workspaceResetEpoch() === startEpoch) {
+		if (columnCache.has(doc.path)) columnCache.delete(doc.path);
+		else if (columnCache.size >= 120) columnCache.delete(columnCache.keys().next().value!);
+		columnCache.set(doc.path, { ver: cacheVer, value: columns });
+	}
 	return columns;
 }
 
@@ -489,7 +505,7 @@ function docRefHoverMarkdown(ref: CommentDocRef): string {
 		...(meta ? ["", meta] : []),
 		...(d.summary ? ["", d.summary] : []),
 		"",
-		"*Ctrl+Click or F12 to open this document.*",
+		`*${isMacPlatform() ? "Cmd+Click" : "Ctrl+Click"} or F12 to open this document.*`,
 	].join("\n");
 }
 
@@ -710,7 +726,9 @@ export function registerSchemaHoverProviders(): void {
 				if (place.line) {
 					void openFile(place.file, { reveal: { line: place.line, ...(place.endLine ? { endLine: place.endLine } : {}) } });
 				} else if (place.heading) {
+					const startEpoch = workspaceResetEpoch();
 					void readDocText(place.file).then((text) => {
+						if (workspaceResetEpoch() !== startEpoch) return;
 						const line = text ? findHeadingLine(text, place.heading!) : null;
 						void openFile(place.file, line ? { reveal: { line } } : {});
 					});
@@ -1299,9 +1317,10 @@ export function registerSchemaHoverProviders(): void {
 		async provideCodeLenses(model, token) {
 			if (model.isDisposed() || model.uri.scheme !== "file" || token.isCancellationRequested) return null;
 			const startVersion = model.getVersionId();
+			const startEpoch = workspaceResetEpoch();
 			const filePath = canonical(model.uri.fsPath);
 			const fileSyms = await documentSymbolsForModel(model);
-			if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== startVersion) return null;
+			if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== startVersion || workspaceResetEpoch() !== startEpoch) return null;
 			const procs = flattenSymbols(fileSyms, PROC_SYMBOL_KINDS);
 			const prevCount = lastLensProcCount.get(filePath) ?? 0;
 			if (procs.length < prevCount && model.getValueLength() > 0) {
@@ -1324,13 +1343,14 @@ export function registerSchemaHoverProviders(): void {
 			const loadedPlans = await Promise.all(
 				planDocs.slice(0, 8).map(async (planDoc) => ({ planDoc, data: await loadPlanSummary(planDoc) })),
 			);
+			if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== startVersion || workspaceResetEpoch() !== startEpoch) return null;
 			const loadedCitations = await Promise.all(
 				mdDocs.slice(0, 12).map(async (doc) => ({
 					doc,
 					citations: (await loadDocCitations(doc.path)).filter((c) => citationTargetsFile(doc.path, c, filePath, wsRoot)),
 				})),
 			);
-			if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== startVersion) return null;
+			if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== startVersion || workspaceResetEpoch() !== startEpoch) return null;
 
 			const lenses: monaco.languages.CodeLens[] = [];
 			for (const proc of procs) {
@@ -1436,6 +1456,20 @@ export function registerSchemaHoverProviders(): void {
 	providers.codeLens = codeLensProvider;
 	monaco.languages.registerCodeLensProvider("ssl", codeLensProvider);
 
+	// Clear all hover/plan/symbol caches and re-fire CodeLenses on every full workspace reset (including same-Primary [A,B]->[A,C] and A->A, C3-11).
+	onWorkspaceFullReset(() => {
+		previewCache.clear();
+		columnCache.clear();
+		citationCache.clear();
+		planCache.clear();
+		cachedTicketSource = null;
+		cachedTicketMap = new Map();
+		cachedTicketMatch = () => [];
+		modelSymbolCache = new WeakMap();
+		lastLensProcCount.clear();
+		lensEmitter.fire(codeLensProvider);
+	});
+
 	// Refresh CodeLenses reactively when workspace/LSP state, workspace docs, or doc audit results update.
 	// Do NOT re-fire on the Outline's debounced `symbols()` signal — Monaco already re-requests CodeLenses on edits.
 	runWithOwner(null, () =>
@@ -1501,12 +1535,13 @@ export async function openSchemaAtCursor(): Promise<void> {
 		description: d.summary || undefined,
 		keywords: [d.title ?? "", d.name, ...(d.schemaObjects ?? [])].filter(Boolean).join(" "),
 	}));
+	const startEpoch = workspaceResetEpoch();
 	const found = await quickPick<DocFile>({
 		title: "Open schema document",
 		placeholder: "Filter schema tables, views, or DDL…",
 		items,
 	});
-	if (found) await openFile(found.path);
+	if (found && workspaceResetEpoch() === startEpoch) await openFile(found.path);
 }
 
 /** Command Palette action: appends the selected constant/setting/table identifier to a CSV registry pre-linked to the active ticket. */

@@ -31,7 +31,7 @@ export type SearchOptions = {
 	include?: string;
 	/** The files to leave out, as a list of patterns. */
 	exclude?: string;
-	/** Explicit workspace-relative normalized path allowlist (matched verbatim, avoiding glob/comma splitting). */
+	/** Explicit workspace file allowlist (canonical absolute or workspace-relative normalized paths, matched verbatim). */
 	paths?: string[];
 	/** Safe Docs guard for replace: skips YAML frontmatter keys, Markdown link targets, and invalid .plan.json edits. */
 	safeDocs?: boolean;

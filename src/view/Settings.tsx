@@ -51,9 +51,9 @@ import { isInside, resolvePath } from "../shared/paths";
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type SettingsScope } from "../shared/protocol";
 import { resetChatSession } from "./agent/store";
 import { backend, inApp } from "./backend";
-import { commands, DEFAULT_KEYS, keymap, keysFor, onOpenSettings, openCustomizations } from "./commands";
+import { commands, defaultKeysForPlatform, keymap, keysFor, onOpenSettings, openCustomizations } from "./commands";
 import { choose } from "./dialogs";
-import { closeComparison } from "./editor/Review";
+import { closeComparison, closeReplaceableReview } from "./editor/Review";
 import {
 	baseEditorKeys,
 	displayEditorKey,
@@ -61,10 +61,13 @@ import {
 	editorKeysNow,
 	editorKeysOf,
 	editorTakesKey,
+	markdownCommandOn,
 	markdownKeyChanges,
 	markdownKeysNow,
+	normalizeGlobalKeyForPlatform,
+	shellCommandOn,
 } from "./editor/editorKeys";
-import { bindable, conflict, displayKey, displayKeyForPlatform, isMacPlatform, isModifierKey, keyNamesForPlatform, keysOf, rebind, sharedKeyName, unbind } from "./keys";
+import { bindable, conflict, displayKey, displayKeyForPlatform, isMacPlatform, isModifierKey, keyNamesForPlatform, keysOf, MAC_PHYSICAL_CTRL_KEYS, rebind, sharedKeyName, unbind } from "./keys";
 import { Modal } from "./modal";
 import { matchWords } from "./quickRank";
 import { AgentSettingsSection } from "./settings/AgentSettingsSection";
@@ -77,6 +80,117 @@ import { canonical, folderSettingsNonce, isFolderSettingsReadOnly, isMultiRootWo
 import { openStyleProfile } from "./StyleProfile";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 
+/**
+ * Applies a Global shortcut rebind cleanly on any OS: lowercases override keys, normalizes
+ * cross-platform macOS `cmd+...` captures (outside `MAC_PHYSICAL_CTRL_KEYS`) to `"ctrl+..."`,
+ * and strips any case-insensitive legacy `cmd+...` counterpart so stale overrides cannot hijack
+ * the newly bound shortcut at runtime (C3-P3-1).
+ */
+export function applyGlobalShortcutRebind(
+	defaults: Record<string, string>,
+	overrides: Record<string, string> | undefined,
+	id: string,
+	rawKey: string,
+	mac = isMacPlatform(),
+): Record<string, string> {
+	const planKey = normalizeGlobalKeyForPlatform(rawKey, mac);
+	const lowerOverrides: Record<string, string> = {};
+	for (const [k, v] of Object.entries(overrides ?? {})) {
+		lowerOverrides[k.toLowerCase()] = v;
+	}
+	if (mac && planKey.startsWith("ctrl+") && !MAC_PHYSICAL_CTRL_KEYS.has(planKey)) {
+		const legacyCmd = `cmd+${planKey.slice(5)}`;
+		if (defaults[legacyCmd]) lowerOverrides[legacyCmd] = "";
+		else delete lowerOverrides[legacyCmd];
+	}
+	return rebind(defaults, lowerOverrides, id, planKey);
+}
+
+/** Pure shortcut conflict planner shared by Settings `bind` & `bindEditor` for deterministic macOS/cross-OS verification (C3-P2-1, C3-P3-1). */
+export function planGlobalShortcutConflict(
+	id: string,
+	rawKey: string,
+	ctx: {
+		shellMap: Readonly<Record<string, string>>;
+		shellChosen: Readonly<Record<string, string>>;
+		mdKeys: Readonly<Record<string, string>>;
+		editorNow: Readonly<Record<string, string>> | null;
+		editorChosen: Readonly<Record<string, string>>;
+		editorTakes: (ek: string) => boolean;
+		labelOf: (cmd: string) => string;
+		mac?: boolean;
+	},
+): { key: string; taken?: string; editors?: string; markdown?: string; question: string; yes: string } {
+	const mac = ctx.mac ?? isMacPlatform();
+	const key = normalizeGlobalKeyForPlatform(rawKey, mac);
+	const lower = key.toLowerCase();
+	const ek = mac && lower.startsWith("ctrl+") && !MAC_PHYSICAL_CTRL_KEYS.has(lower) ? `cmd+${lower.slice(5)}` : key;
+	// Check macOS `cmd+...` counterpart before `ctrl+...` because runtime dispatch (`keyNamesForPlatform`)
+	// matches `cmd+...` first, regardless of whether caller passes raw `"cmd+b"` or normalized `"ctrl+b"` (C3-P3-1).
+	const taken = (ek !== key ? conflict(ek, id, ctx.shellMap) : undefined) ?? conflict(key, id, ctx.shellMap);
+	const editors = ctx.editorTakes(ek) ? ctx.editorNow?.[ek] : undefined;
+	const stays = Boolean(editors && ctx.editorChosen[ek]);
+	const name = displayKeyForPlatform(key, mac);
+	let question = "";
+	let yes = "Replace";
+	if (editors && stays) {
+		question = `${name} is the editor's key for “${editorCommandLabel(editors)}”, as you set it, and stays that while you edit text. ${taken ? `Everywhere else it is the shortcut for “${ctx.labelOf(taken)}”. Use it for “${ctx.labelOf(id)}” there instead?` : `Use it for “${ctx.labelOf(id)}” everywhere else?`}`;
+		if (!taken) yes = "Use elsewhere";
+	} else if (editors) {
+		question = `${name} is ${taken ? `the shortcut for “${ctx.labelOf(taken)}”, and ` : ""}the editor's key for “${editorCommandLabel(editors)}”. Use it for “${ctx.labelOf(id)}” instead, in the editor too?`;
+	} else if (taken) {
+		question = `${name} is the shortcut for “${ctx.labelOf(taken)}”. Use it for “${ctx.labelOf(id)}” instead?`;
+	}
+	const markdown = markdownCommandOn(key, ctx.mdKeys, mac);
+	if (markdown && question) question += ` While you edit a Markdown document it stays “${markdownCommandLabel(markdown)}”.`;
+	else if (markdown) {
+		question = `${name} is Markdown's key for “${markdownCommandLabel(markdown)}”, and stays that while you edit a Markdown document. Use it for “${ctx.labelOf(id)}” everywhere else?`;
+		yes = "Use elsewhere";
+	}
+	return { key, taken, editors, markdown, question, yes };
+}
+
+/** Pure editor shortcut conflict planner shared by Settings `bindEditor` for deterministic macOS/cross-OS verification (C3-P2-1). */
+export function planEditorShortcutConflict(
+	id: string,
+	key: string,
+	ctx: {
+		shellMap: Readonly<Record<string, string>>;
+		shellChosen: Readonly<Record<string, string>>;
+		mdKeys: Readonly<Record<string, string>>;
+		editorNow: Readonly<Record<string, string>>;
+		editorTakes: (k: string) => boolean;
+		labelOf: (cmd: string) => string;
+		mac?: boolean;
+	},
+): { taken?: string; shells?: string; markdown?: string; question: string; yes: string } {
+	const mac = ctx.mac ?? isMacPlatform();
+	const taken = conflict(key, id, ctx.editorNow);
+	const shells =
+		pressesOf(key).length === 1 && !ctx.editorTakes(key)
+			? shellCommandOn(key, { map: ctx.shellMap, chosen: ctx.shellChosen }, mac)
+			: undefined;
+	const name = displayEditorKey(key);
+	const mine = editorCommandLabel(id);
+	let question = "";
+	let yes = "Replace";
+	if (taken && shells) {
+		question = `${name} is the editor's key for “${editorCommandLabel(taken)}”, and the shortcut for “${ctx.labelOf(shells)}”. Use it for “${mine}” while you edit text? “${ctx.labelOf(shells)}” keeps it everywhere else.`;
+	} else if (taken) {
+		question = `${name} is the editor's key for “${editorCommandLabel(taken)}”. Use it for “${mine}” instead?`;
+	} else if (shells) {
+		question = `${name} is the shortcut for “${ctx.labelOf(shells)}”. Use it for “${mine}” while you edit text? “${ctx.labelOf(shells)}” keeps it everywhere else.`;
+		yes = "Use in the editor";
+	}
+	const markdown = pressesOf(key).length === 1 ? markdownCommandOn(key, ctx.mdKeys, mac) : undefined;
+	if (markdown && question) question += ` While you edit a Markdown document it stays “${markdownCommandLabel(markdown)}”.`;
+	else if (markdown) {
+		question = `${name} is Markdown's key for “${markdownCommandLabel(markdown)}”, and stays that while you edit a Markdown document. Use it for “${mine}” in other files?`;
+		yes = "Use elsewhere";
+	}
+	return { taken, shells, markdown, question, yes };
+}
+
 type NavCategory = "all" | SettingsCategoryId;
 type ShortcutContextFilter = "all" | "global" | "editor" | "markdown" | "modified";
 
@@ -84,7 +198,6 @@ type ShortcutContextFilter = "all" | "global" | "editor" | "markdown" | "modifie
 const MARKDOWN_ROW = "markdown-key:";
 
 const FONT = { min: 8, max: 40, normal: 13 };
-const onMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
 
 // Shared view state so SettingsDialog (modal fallback when no workspace is open) and SettingsView (center tab) stay in sync.
 const [modalOpen, setModalOpen] = createSignal(false);
@@ -506,60 +619,48 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 
 	const labelOf = (id: string) => commands.find((c) => c.id === id)?.label ?? id;
 	const shellKeys = () => ({ map: keymap(), chosen: state.settings.keys ?? {} });
-	const editorsOn = (key: string) => (editorTakesKey([key], shellKeys()) ? editorKeysNow()?.[key] : undefined);
-	const inMarkdown = (command: string) => `While you edit a Markdown document it stays “${markdownCommandLabel(command)}”.`;
+	const editorKeyForShell = (key: string) => {
+		const lower = key.toLowerCase();
+		return isMacPlatform() && lower.startsWith("ctrl+") && !MAC_PHYSICAL_CTRL_KEYS.has(lower) ? `cmd+${lower.slice(5)}` : key;
+	};
+	const editorsOn = (key: string) => {
+		const ek = editorKeyForShell(key);
+		return editorTakesKey([ek], shellKeys()) ? editorKeysNow()?.[ek] : undefined;
+	};
 
-	const bind = async (id: string, key: string) => {
-		const taken = conflict(key, id, keymap());
-		const editors = editorsOn(key);
-		const stays = Boolean(editors && editorKeyChanges()[key]);
-		const name = displayKey(key);
-		let question = "";
-		let yes = "Replace";
-		if (editors && stays) {
-			question = `${name} is the editor's key for “${editorCommandLabel(editors)}”, as you set it, and stays that while you edit text. ${taken ? `Everywhere else it is the shortcut for “${labelOf(taken)}”. Use it for “${labelOf(id)}” there instead?` : `Use it for “${labelOf(id)}” everywhere else?`}`;
-			if (!taken) yes = "Use elsewhere";
-		} else if (editors) {
-			question = `${name} is ${taken ? `the shortcut for “${labelOf(taken)}”, and ` : ""}the editor's key for “${editorCommandLabel(editors)}”. Use it for “${labelOf(id)}” instead, in the editor too?`;
-		} else if (taken) {
-			question = `${name} is the shortcut for “${labelOf(taken)}”. Use it for “${labelOf(id)}” instead?`;
-		}
-		const markdown = markdownKeysNow()[key];
-		if (markdown && question) question += ` ${inMarkdown(markdown)}`;
-		else if (markdown) {
-			question = `${name} is Markdown's key for “${markdownCommandLabel(markdown)}”, and stays that while you edit a Markdown document. Use it for “${labelOf(id)}” everywhere else?`;
-			yes = "Use elsewhere";
-		}
-		if (question && (await choose(question, [yes])) !== yes) return;
-		await saveSetting({ keys: rebind(DEFAULT_KEYS, state.settings.keys ?? {}, id, key) });
+	const bind = async (id: string, rawKey: string) => {
+		const mac = isMacPlatform();
+		const plan = planGlobalShortcutConflict(id, rawKey, {
+			shellMap: keymap(),
+			shellChosen: state.settings.keys ?? {},
+			mdKeys: markdownKeysNow(),
+			editorNow: editorKeysNow(),
+			editorChosen: editorKeyChanges(),
+			editorTakes: (ek) => Boolean(editorTakesKey([ek], shellKeys())),
+			labelOf,
+			mac,
+		});
+		if (plan.question && (await choose(plan.question, [plan.yes])) !== plan.yes) return;
+		const defaults = defaultKeysForPlatform(mac);
+		await saveSetting({ keys: applyGlobalShortcutRebind(defaults, state.settings.keys, id, rawKey, mac) });
 		await refreshLayers();
 	};
 
 	const bindEditor = async (id: string, key: string) => {
 		const base = baseEditorKeys();
 		if (!base) return;
+		const mac = isMacPlatform();
 		const changes = editorKeyChanges();
-		const taken = conflict(key, id, editorKeysNow() ?? {});
-		const shells = pressesOf(key).length === 1 && !editorTakesKey([key], shellKeys()) ? keymap()[key] : undefined;
-		const name = displayEditorKey(key);
-		const mine = editorCommandLabel(id);
-		let question = "";
-		let yes = "Replace";
-		if (taken && shells) {
-			question = `${name} is the editor's key for “${editorCommandLabel(taken)}”, and the shortcut for “${labelOf(shells)}”. Use it for “${mine}” while you edit text? “${labelOf(shells)}” keeps it everywhere else.`;
-		} else if (taken) {
-			question = `${name} is the editor's key for “${editorCommandLabel(taken)}”. Use it for “${mine}” instead?`;
-		} else if (shells) {
-			question = `${name} is the shortcut for “${labelOf(shells)}”. Use it for “${mine}” while you edit text? “${labelOf(shells)}” keeps it everywhere else.`;
-			yes = "Use in the editor";
-		}
-		const markdown = pressesOf(key).length === 1 ? markdownKeysNow()[key] : undefined;
-		if (markdown && question) question += ` ${inMarkdown(markdown)}`;
-		else if (markdown) {
-			question = `${name} is Markdown's key for “${markdownCommandLabel(markdown)}”, and stays that while you edit a Markdown document. Use it for “${mine}” in other files?`;
-			yes = "Use elsewhere";
-		}
-		if (question && (await choose(question, [yes])) !== yes) return;
+		const plan = planEditorShortcutConflict(id, key, {
+			shellMap: keymap(),
+			shellChosen: state.settings.keys ?? {},
+			mdKeys: markdownKeysNow(),
+			editorNow: editorKeysNow() ?? {},
+			editorTakes: (k) => Boolean(editorTakesKey([k], shellKeys())),
+			labelOf,
+			mac,
+		});
+		if (plan.question && (await choose(plan.question, [plan.yes])) !== plan.yes) return;
 		await saveSetting({ editorKeys: rebind(base, changes, id, key) });
 		await refreshLayers();
 	};
@@ -569,7 +670,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 		const mine = markdownCommandLabel(id);
 		const name = displayKeyForPlatform(key, isMacPlatform());
 		const editors = editorsOn(key);
-		const shells = editors ? undefined : keymap()[key];
+		const shells = editors ? undefined : shellCommandOn(editorKeyForShell(key), shellKeys(), isMacPlatform());
 		const elsewhere = editors ? `the editor's key for “${editorCommandLabel(editors)}”` : shells ? `the shortcut for “${labelOf(shells)}”` : "";
 		let question = "";
 		let yes = "Replace";
@@ -596,7 +697,8 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 			setChord(null);
 			return true;
 		}
-		const names = keyNamesForPlatform(e, onMac);
+		const mac = isMacPlatform();
+		const names = keyNamesForPlatform(e, mac);
 		if (!names.length) {
 			setRefused("On macOS, bare Ctrl+letter shortcuts are reserved for system text navigation. Use Cmd, Alt, or add Shift.");
 			return true;
@@ -604,7 +706,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 		const key = names[0]!;
 		if (isEditorCommand(id)) {
 			const first = chordFirst();
-			if (!first && startsEditorChord(names, onMac)) {
+			if (!first && startsEditorChord(names, mac)) {
 				setRefused("");
 				setChord({ id, first: key });
 				return true;
@@ -625,11 +727,18 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 			return true;
 		}
 		const forMarkdown = id.startsWith(MARKDOWN_ROW);
-		const chosen = forMarkdown ? (sharedKeyName(e, onMac) ?? key) : key;
-		const check = bindable(chosen);
+		const check = bindable(key);
 		if (!check.ok) {
 			setRefused(check.why);
 			return true;
+		}
+		const chosen = forMarkdown ? (sharedKeyName(e, mac) ?? key) : key;
+		if (chosen !== key) {
+			const chosenCheck = bindable(chosen);
+			if (!chosenCheck.ok) {
+				setRefused(chosenCheck.why);
+				return true;
+			}
 		}
 		setRefused("");
 		setCapturing(null);
@@ -687,7 +796,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 				context: "Global",
 				contextKey: "global",
 				keysText: keysFor(c.id),
-				modified: isCmdModified(c.id, shellChanges, DEFAULT_KEYS),
+				modified: isCmdModified(c.id, shellChanges, defaultKeysForPlatform(isMacPlatform())),
 			});
 		}
 		if (baseEd) {
@@ -732,7 +841,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 
 	const clearShortcut = async (row: ShortcutRow) => {
 		if (row.contextKey === "global") {
-			await saveSetting({ keys: unbind(DEFAULT_KEYS, state.settings.keys ?? {}, row.commandId) });
+			await saveSetting({ keys: unbind(defaultKeysForPlatform(isMacPlatform()), state.settings.keys ?? {}, row.commandId) });
 		} else if (row.contextKey === "editor") {
 			const base = baseEditorKeys();
 			if (base) await saveSetting({ editorKeys: unbind(base, editorKeyChanges(), row.commandId) });
@@ -1782,7 +1891,7 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 									<div>
 										<h3>Keyboard Shortcuts</h3>
 										<p class="settings-item-desc">
-											Saved in User settings. Editor chords start with {displayKey(onMac ? "cmd+k" : "ctrl+k")}; Markdown keys take priority inside Markdown editors.
+											Saved in User settings. Editor chords start with {displayKey(isMacPlatform() ? "cmd+k" : "ctrl+k")}; Markdown keys take priority inside Markdown editors.
 										</p>
 									</div>
 									<button type="button" disabled={!anyCustomShortcuts()} onClick={() => void resetAllShortcuts()}>
@@ -1908,6 +2017,7 @@ export function SettingsDialog() {
 		void refreshLayers();
 		if (snapshot(state).workspace) {
 			closeComparison();
+			closeReplaceableReview();
 			setModalOpen(false);
 			setState((s) => {
 				s.centerView = "settings";

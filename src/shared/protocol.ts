@@ -708,6 +708,8 @@ export interface BackendApi {
 	formatDocument(request: FormatDocumentRequest): Promise<FormatDocumentResult>;
 	/** The links in the workspace's Markdown documents that lead to this file, or into this folder. */
 	linksTo(path: string): Promise<LinkTo[]>;
+	/** Nested Git repository folders at or transitively beneath `path` inside the workspace, from a bounded scan; `truncated` when the scan stopped early (F-12, ADR 0009 trash warnings). */
+	nestedRepos(path: string): Promise<{ repos: string[]; truncated: boolean }>;
 	/** The links by name ([[name]]) in the workspace's Markdown documents, as they stand on disk. */
 	namesIn(): Promise<NameIn[]>;
 	/** `problems`: a settings file that is there and does not read as settings, by its path and the place that is wrong; none of it is used. */
@@ -825,6 +827,10 @@ export type BackendEvents = {
 	settingsChanged: { scope: SettingsScope; folderRoot?: string; kind: "settings" | "theme" };
 	/** Emitted when customization files or MCP server config/trust change so sibling browser tabs refresh. */
 	customizationsChanged: { scope?: "user" | "workspace" };
+	/** Emitted to peer browser tabs when a Git mutation runs so sibling tabs refresh Source Control, gutter marks, and open buffers. */
+	gitChanged: { repoRoot?: string; diskChanged?: boolean; path?: string };
+	/** Emitted to peer browser tabs when a local history snapshot is written (save, replace, historyKeep) so sibling History panels stay synchronized. */
+	historyChanged: { path: string };
 };
 
 export type AgentModel = { providerID: string; id: string; name: string; local: boolean; tools: boolean; variants: string[] };

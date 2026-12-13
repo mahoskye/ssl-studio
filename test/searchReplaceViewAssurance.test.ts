@@ -6,13 +6,14 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createEffect, createRoot, flush, snapshot } from "solid-js";
+import { createEffect, createRoot, createSignal, flush, snapshot } from "solid-js";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { createMultiRootFileFilter } from "../src/shared/fileGlob";
 import { flattenBarEntries, MENU_BAR, menuForLetter } from "../src/shared/menuBar";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import { isInside } from "../src/shared/paths";
-import type { SearchHit } from "../src/shared/protocol";
+import { DEFAULT_SETTINGS, type SearchHit } from "../src/shared/protocol";
+import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import {
 	becomesFound,
 	folderScope,
@@ -300,10 +301,39 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 	}),
 }));
 
+// Isolate src/view/dialogs.tsx with the full DialogQueue.unified export set so 3-OS alphabetical
+// LC_ALL=C runs across all 18 *ViewAssurance.test.ts files never collide (C3-D9).
+const [searchDialogOverlay, setSearchDialogOverlay] = createSignal<DialogOverlay | null>(null);
+const searchDialogQueue = DialogQueue.unified(setSearchDialogOverlay);
+const currentDialogOverlay = () => searchDialogOverlay();
+const finishDialogOverlay = (overlay: DialogOverlay, value: any) => searchDialogQueue.finishOverlay(overlay, value);
+function drainDialogQueue() {
+	for (let i = 0; i < 32; i++) {
+		const active = currentDialogOverlay();
+		if (!active) break;
+		finishDialogOverlay(active, null);
+		flush();
+	}
+}
+mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+	currentDialogOverlay,
+	finishDialogOverlay,
+	Dialogs: () => null,
+	FileBrowserModal: () => null,
+	ask: (title: string, value = "", options?: { secret?: boolean }) => searchDialogQueue.ask(title, value, options),
+	choose: (title: string, buttons: string[], options?: { danger?: string; details?: Record<string, string> }) =>
+		searchDialogQueue.choose(title, buttons, options),
+	quickPick: (options: any) => (options?.canPickMany ? searchDialogQueue.quickPickMany(options) : searchDialogQueue.quickPick(options)),
+	quickPickMany: (options: any) => searchDialogQueue.quickPickMany(options),
+	browseWorkspaceFile: (options: any) => searchDialogQueue.browseWorkspaceFile(options),
+}));
+
 let relativeInWorkspace!: typeof import("../src/view/state").relativeInWorkspace;
 let setState!: typeof import("../src/view/state").setState;
 let state!: typeof import("../src/view/state").state;
 let workspaceKey!: typeof import("../src/view/state").workspaceKey;
+let workspaceResetEpoch!: typeof import("../src/view/state").workspaceResetEpoch;
+let historyChanged!: typeof import("../src/view/state").historyChanged;
 let documents!: typeof import("../src/view/state").documents;
 let forgetKeptRecord!: typeof import("../src/view/state").forgetKeptRecord;
 let isPathReadOnly!: typeof import("../src/view/state").isPathReadOnly;
@@ -339,6 +369,8 @@ beforeAll(async () => {
 	setState = stateMod.setState;
 	state = stateMod.state;
 	workspaceKey = stateMod.workspaceKey;
+	workspaceResetEpoch = stateMod.workspaceResetEpoch;
+	historyChanged = stateMod.historyChanged;
 	documents = stateMod.documents;
 	forgetKeptRecord = stateMod.forgetKeptRecord;
 	isPathReadOnly = stateMod.isPathReadOnly;
@@ -374,6 +406,7 @@ beforeAll(async () => {
 
 afterAll(() => {
 	try {
+		drainDialogQueue();
 		resetSearchState?.();
 		closeReview?.();
 		forgetKeptRecord?.();
@@ -391,6 +424,7 @@ afterAll(() => {
 			s.dirty = {};
 			s.conflicts = {};
 			s.messages = [];
+			s.settings = structuredClone(DEFAULT_SETTINGS);
 			s.settings.activeTicket = prevActiveTicket;
 		});
 		flush();
@@ -406,7 +440,7 @@ afterAll(() => {
 /** Runs `fn` against an ephemeral loopback WebSocket RPC backend, always disconnecting and restoring `location` in `finally`. */
 async function withMockBackendWs<T>(
 	handler: (method: string, args: unknown[]) => unknown | Promise<unknown>,
-	fn: () => Promise<T>,
+	fn: (push: (event: string, payload: unknown) => void) => Promise<T>,
 ): Promise<T> {
 	const clients = new Set<any>();
 	const server = Bun.serve({
@@ -426,7 +460,10 @@ async function withMockBackendWs<T>(
 			async message(ws, raw) {
 				const call = JSON.parse(String(raw)) as { id: number; method: string; args: unknown[] };
 				try {
-					const result = await handler(call.method, call.args);
+					let result = await handler(call.method, call.args);
+					if (call.method === "settings" && (result === null || result === undefined)) {
+						result = { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {} };
+					}
 					ws.send(JSON.stringify({ id: call.id, result }));
 				} catch (err: any) {
 					ws.send(JSON.stringify({ id: call.id, error: String(err?.message ?? err) }));
@@ -434,6 +471,10 @@ async function withMockBackendWs<T>(
 			},
 		},
 	});
+	const push = (event: string, payload: unknown) => {
+		const msg = JSON.stringify({ event, payload });
+		for (const ws of clients) ws.send(msg);
+	};
 	const prevLoc = (globalThis as any).location;
 	const prevWinLoc = (globalThis as any).window?.location;
 	const loc = { protocol: "http:", host: `127.0.0.1:${server.port}`, href: `http://127.0.0.1:${server.port}/` };
@@ -441,8 +482,9 @@ async function withMockBackendWs<T>(
 	if ((globalThis as any).window) (globalThis as any).window.location = loc;
 	try {
 		await connectBackend();
-		return await fn();
+		return await fn(push);
 	} finally {
+		drainDialogQueue();
 		disconnectForTest();
 		for (const ws of clients) ws.close();
 		server.stop(true);
@@ -2060,5 +2102,523 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — Live Solid 2.0.3 Mount, Unmoun
 			expect(searchSrc.slice(idx, end), `${fnSig} must call keepRowActionFocus`).toContain("keepRowActionFocus(");
 		}
 		expect(searchSrc).toContain('if (prev && !prev.matches?.("[data-row]")) keepFocusInSearch(prev);');
+	});
+});
+
+// ============================================================================
+// 8. Cycle 3 Adversarial QA View Ratchets (C3-D1, C3-D2, C3-D3, C3-D4, C3-D8, C3-D9)
+// ============================================================================
+
+describe("Cycle 3 Adversarial QA View Ratchets [REQ-03][REQ-06][REQ-15][REQ-16][REQ-18][KNOB-01][KNOB-02][KNOB-05][KNOB-11][CTR-04][CTR-11][STATE-05][STATE-08][STATE-09][ERR-08]", () => {
+	test("C3-D1 [STATE-05][STATE-08] resetSearchState clears queued searchFor request so stale queries never fire in the next workspace", async () => {
+		let scanCalls = 0;
+		await withMockBackendWs(
+			(method) => {
+				if (method === "searchScan") {
+					scanCalls++;
+					return { hits: [], timedOut: false, marks: {} };
+				}
+				if (method === "files") return [];
+				return null;
+			},
+			async () => {
+				resetSearchState();
+				setState((s) => {
+					s.workspace = {
+						id: "/ws/next",
+						root: "/ws/next",
+						name: "next",
+						folders: [{ path: "/ws/next", name: "next", primary: true }],
+					};
+				});
+				flush();
+
+				// Queue a search request BEFORE Search mounts, then simulate a full workspace reset
+				searchFor("stale-prev-workspace-query");
+				resetSearchState();
+
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					Search({ initialInputEl: makeFakeInput() });
+				});
+				flush();
+				await Bun.sleep(25);
+				flush();
+				dispose();
+
+				expect(scanCalls).toBe(0);
+				expect(searchExtras.peekSearchStateForTest().asked).toBe("");
+			},
+		);
+	});
+
+	test("C3-D1 & C3-D9 [STATE-05][STATE-08][STATE-09][REQ-15][REQ-16] same-Primary workspace reset aborts in-flight executeReplace without post-reset mutations or clobbering new workspace replaceBusy lock", async () => {
+		const fileA = "/ws/app/a.ssl";
+		const fileText = "needle := 1;\n";
+		const replaceCalls: { id: number; resolve: (v: any) => void }[] = [];
+		let callSeq = 0;
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "searchScan") {
+					return {
+						hits: [{ path: fileA, line: 1, column: 1, length: 6, text: "needle := 1;" }],
+						timedOut: false,
+						marks: { [fileA]: textMark(fileText) },
+					};
+				}
+				if (method === "replace") {
+					const id = ++callSeq;
+					return new Promise((resolve) => {
+						replaceCalls.push({ id, resolve });
+					});
+				}
+				if (method === "read") return { path: String(args[0] ?? ""), text: fileText, mtime: 1 };
+				if (method === "files") return [fileA];
+				if (method === "project") return null;
+				if (method === "themes") return [];
+				if (method === "unsavedList") return [];
+				if (method === "unsavedCount") return undefined;
+				if (method === "lspState") return { state: "stopped" };
+				return null;
+			},
+			async (push) => {
+				resetSearchState();
+				setState((s) => {
+					s.messages = [];
+					s.workspace = {
+						id: "/ws/app",
+						root: "/ws/app",
+						name: "app (Workspace)",
+						folders: [
+							{ path: "/ws/app", name: "app", primary: true },
+							{ path: "/ws/sec1", name: "sec1" },
+						],
+					};
+				});
+				flush();
+
+				let hooks: any = null;
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					(Search as any)({
+						initialInputEl: makeFakeInput(),
+						onTestHooks: (h: any) => {
+							hooks = h;
+						},
+					});
+				});
+				flush();
+				expect(hooks, "Search must expose onTestHooks for live behavioral replace/preview tests").toBeTruthy();
+
+				showReplace("needle");
+				flush();
+				await Bun.sleep(25);
+				flush();
+				hooks.setReplacement("fixed");
+
+				// Start Replace #1 via live confirmation modal
+				const rep1 = hooks.replaceAll();
+				flush();
+				const overlay1 = currentDialogOverlay();
+				expect(overlay1?.kind).toBe("dialog");
+				finishDialogOverlay(overlay1!, { button: "Replace", value: "" });
+				await Bun.sleep(20);
+				expect(replaceCalls.length).toBe(1);
+
+				// Trigger a SAME-PRIMARY full workspace reset (root & workspaceKey remain identical, epoch bumps!)
+				const epochBefore = workspaceResetEpoch();
+				push("workspaceChanged", {
+					reason: "reset",
+					workspace: {
+						id: "/ws/app",
+						root: "/ws/app",
+						name: "app (Workspace)",
+						folders: [
+							{ path: "/ws/app", name: "app", primary: true },
+							{ path: "/ws/sec2", name: "sec2" },
+						],
+					},
+				});
+				await Bun.sleep(30);
+				flush();
+				expect(workspaceResetEpoch()).toBeGreaterThan(epochBefore);
+
+				// Start Search + Replace #2 in the NEW workspace while Replace #1 is still in-flight
+				setState((s) => {
+					s.messages = [];
+				});
+				showReplace("needle");
+				flush();
+				await Bun.sleep(25);
+				flush();
+				hooks.setReplacement("fixed2");
+				const rep2 = hooks.replaceAll();
+				flush();
+				const overlay2 = currentDialogOverlay();
+				expect(overlay2?.kind).toBe("dialog");
+				finishDialogOverlay(overlay2!, { button: "Replace", value: "" });
+				await Bun.sleep(20);
+				expect(replaceCalls.length).toBe(2);
+
+				// Now settle abandoned Replace #1: it must NOT notify, NOT refresh, and NOT unlock Replace #2!
+				replaceCalls[0]!.resolve([{ path: fileA, count: 1 }]);
+				await rep1;
+				await Bun.sleep(20);
+				flush();
+				expect(snapshot(state).messages.some((m) => /Replaced 1 match/.test(m.text))).toBe(false);
+
+				// Because Replace #2 is still locked, attempting a 3rd replace must be blocked (no 3rd dialog!)
+				void hooks.replaceAll();
+				flush();
+				expect(currentDialogOverlay()).toBeNull();
+
+				// Finish Replace #2 cleanly
+				replaceCalls[1]!.resolve([{ path: fileA, count: 1 }]);
+				await rep2;
+				await Bun.sleep(20);
+				flush();
+				expect(snapshot(state).messages.some((m) => /Replaced 1 match/.test(m.text))).toBe(true);
+
+				dispose();
+				resetSearchState();
+			},
+		);
+	});
+
+	test("C3-D2 & C3-D9 [ERR-08][REQ-15][REQ-16][REQ-18] live executeReplace re-checks Read-Only status after confirmation modal before editing a dirty open Monaco tab", async () => {
+		const dirtyPath = "/ws/app/Dirty.ssl";
+		const dirtyText = "needle := 1;\n";
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "searchScan") {
+					return {
+						hits: [{ path: dirtyPath, line: 1, column: 1, length: 6, text: "needle := 1;" }],
+						timedOut: false,
+						marks: { [dirtyPath]: textMark(dirtyText) },
+					};
+				}
+				if (method === "files") return [dirtyPath];
+				return null;
+			},
+			async () => {
+				resetSearchState();
+				const model = createFakeModel(dirtyText, "ssl", makeUri("file", dirtyPath));
+				documents.set(dirtyPath, {
+					path: dirtyPath,
+					model,
+					savedVersion: 0,
+					savedText: "orig := 0;\n",
+					mtime: 1,
+				});
+				setState((s) => {
+					s.messages = [];
+					s.workspace = {
+						id: "/ws/app",
+						root: "/ws/app",
+						name: "app",
+						folders: [{ path: "/ws/app", name: "app", primary: true, readOnly: false }],
+					};
+					s.groups = [{ tabs: [dirtyPath], active: dirtyPath }];
+					s.dirty = { [dirtyPath]: true };
+				});
+				flush();
+
+				let hooks: any = null;
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					(Search as any)({
+						initialInputEl: makeFakeInput(),
+						onTestHooks: (h: any) => {
+							hooks = h;
+						},
+					});
+				});
+				flush();
+
+				showReplace("needle");
+				flush();
+				await Bun.sleep(25);
+				flush();
+				hooks.setReplacement("mutated");
+
+				// Open Replace confirmation modal while folder is writable
+				const rep = hooks.replaceAll();
+				flush();
+				const overlay = currentDialogOverlay();
+				expect(overlay?.kind).toBe("dialog");
+
+				// Toggle folder Read-Only WHILE confirmation dialog is open!
+				setState((s) => {
+					s.workspace = {
+						id: "/ws/app",
+						root: "/ws/app",
+						name: "app",
+						folders: [{ path: "/ws/app", name: "app", primary: true, readOnly: true }],
+					};
+				});
+				flush();
+
+				finishDialogOverlay(overlay!, { button: "Replace", value: "" });
+				await rep;
+				await Bun.sleep(20);
+				flush();
+
+				// Dirty model MUST remain completely untouched and RO skip disclosed!
+				expect(model.getValue()).toBe(dirtyText);
+				expect(model.pushedOps.length).toBe(0);
+				expect(snapshot(state).messages.some((m) => /read-only/i.test(m.text))).toBe(true);
+
+				documents.delete(dirtyPath);
+				model.dispose();
+				dispose();
+				resetSearchState();
+			},
+		);
+	});
+
+	test("C3-D3 [REQ-16][CTR-04] peer historyChanged WebSocket event triggers local historyChanged listeners", async () => {
+		const seen: string[] = [];
+		const off = historyChanged.listen((p) => seen.push(p));
+		try {
+			await withMockBackendWs(
+				() => null,
+				async (push) => {
+					push("historyChanged", { path: "/ws/app/PeerEdited.ssl" });
+					await Bun.sleep(25);
+					flush();
+					expect(seen).toContain("/ws/app/PeerEdited.ssl");
+				},
+			);
+		} finally {
+			off();
+		}
+	});
+
+	test("C3-D4 [REQ-06][REQ-18][KNOB-05] Search Open Editors passes canonical absolute paths so duplicate folder names never collide", async () => {
+		const seenOptions: any[] = [];
+		const v1File = "/ws/v1/app/Rule.ssl";
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "searchScan") {
+					seenOptions.push(args[1]);
+					return { hits: [], timedOut: false, marks: {} };
+				}
+				if (method === "files") return [v1File, "/ws/v2/app/Rule.ssl"];
+				return null;
+			},
+			async () => {
+				resetSearchState();
+				setState((s) => {
+					s.workspace = {
+						id: "/ws/dup.ssl-workspace",
+						root: "/ws/v1/app",
+						name: "dup",
+						workspaceFile: "/ws/dup.ssl-workspace",
+						folders: [
+							{ path: "/ws/v1/app", name: "app", primary: true },
+							{ path: "/ws/v2/app", name: "app" },
+						],
+					};
+					s.groups = [{ tabs: [v1File], active: v1File }];
+					s.dirty = {};
+				});
+				flush();
+
+				let hooks: any = null;
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					(Search as any)({
+						initialInputEl: makeFakeInput(),
+						onTestHooks: (h: any) => {
+							hooks = h;
+						},
+					});
+				});
+				flush();
+
+				hooks.toggleOpenEditorsOnly();
+				focusSearch("needle");
+				flush();
+				await Bun.sleep(25);
+				flush();
+
+				expect(seenOptions.length).toBeGreaterThan(0);
+				const lastOpts = seenOptions[seenOptions.length - 1];
+				expect(lastOpts?.paths).toEqual([v1File]);
+
+				dispose();
+				resetSearchState();
+			},
+		);
+	});
+
+	test("C3-D8 [REQ-03][KNOB-01][KNOB-02][KNOB-11][CTR-11] macOS Option+C/W/R/P toggles match switches and Replace All tooltip formats platform-appropriately (C3-Q1 Option A)", () => {
+		// 1. macOS Option+C/W/R/P produces composed characters ("ç", "∑", "®", "π") with physical KeyC/W/R/P codes
+		for (const [key, code] of [
+			["ç", "KeyC"],
+			["∑", "KeyW"],
+			["®", "KeyR"],
+			["π", "KeyP"],
+		] as const) {
+			expect(
+				shouldLetSearchHandleAltKey({ altKey: true, ctrlKey: false, metaKey: false, shiftKey: false, key, code } as any, true),
+				`macOS Option+${code} (${key}) must be claimed by Search`,
+			).toBe(true);
+		}
+		// Plain ASCII non-C/W/R/P letter on a non-QWERTY layout whose physical code happens to be KeyC must NOT be hijacked
+		expect(
+			shouldLetSearchHandleAltKey({ altKey: true, ctrlKey: false, metaKey: false, shiftKey: false, key: "j", code: "KeyC" } as any, true),
+		).toBe(false);
+
+		// 2. Live Search onSearchShortcut handles macOS Option+C/W/R/P events
+		let hooks: any = null;
+		let dispose!: () => void;
+		resetSearchState();
+		createRoot((d) => {
+			dispose = d;
+			(Search as any)({
+				initialInputEl: makeFakeInput(),
+				onTestHooks: (h: any) => {
+					hooks = h;
+				},
+			});
+		});
+		flush();
+		try {
+			showReplace();
+			flush();
+			for (const [key, code] of [
+				["ç", "KeyC"],
+				["∑", "KeyW"],
+				["®", "KeyR"],
+				["π", "KeyP"],
+			] as const) {
+				let prevented = false;
+				let stopped = false;
+				const handled = hooks.onSearchShortcut({
+					altKey: true,
+					ctrlKey: false,
+					metaKey: false,
+					shiftKey: false,
+					key,
+					code,
+					preventDefault: () => {
+						prevented = true;
+					},
+					stopPropagation: () => {
+						stopped = true;
+					},
+				} as any);
+				expect(handled, `onSearchShortcut must handle macOS Option+${code}`).toBe(true);
+				expect(prevented).toBe(true);
+				expect(stopped).toBe(true);
+			}
+		} finally {
+			dispose();
+			resetSearchState();
+		}
+
+		// 3. Platform-aware Replace All shortcut label (C3-Q1 Option A)
+		expect(typeof searchExtras.replaceAllShortcutLabel).toBe("function");
+		expect(searchExtras.replaceAllShortcutLabel(false)).toBe("Ctrl+Alt+Enter");
+		expect(searchExtras.replaceAllShortcutLabel(true)).toBe("Cmd+Alt+Enter");
+		const searchSrc = readSrc("src/view/panels/Search.tsx");
+		expect(searchSrc).not.toContain('"Replace All (Ctrl+Alt+Enter)"');
+		expect(searchSrc).toContain("replaceAllShortcutLabel(");
+	});
+
+	test("C3-P2-D1 [REQ-18][STATE-05][STATE-08] in-flight Search run() prunes hits & marks from a secondary folder removed before searchScan resolves", async () => {
+		const fileA = "/ws/app/keep.ssl";
+		const fileB = "/ws/sec/removed.ssl";
+		let resolveScan!: (v: any) => void;
+		const scanPending = new Promise<any>((resolve) => {
+			resolveScan = resolve;
+		});
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "searchScan") return scanPending;
+				if (method === "files") return [fileA, fileB];
+				return null;
+			},
+			async () => {
+				resetSearchState();
+				setState((s) => {
+					s.workspace = {
+						id: "/ws/app",
+						root: "/ws/app",
+						name: "app (Workspace)",
+						folders: [
+							{ path: "/ws/app", name: "app", primary: true },
+							{ path: "/ws/sec", name: "sec" },
+						],
+					};
+				});
+				flush();
+
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					Search({ initialInputEl: makeFakeInput() });
+				});
+				flush();
+
+				// Start search while both folders are open
+				focusSearch("needle");
+				flush();
+				await Bun.sleep(15);
+
+				// Remove secondary folder /ws/sec BEFORE searchScan resolves (same Primary, no full reset)
+				setState((s) => {
+					s.workspace = {
+						id: "/ws/app",
+						root: "/ws/app",
+						name: "app",
+						folders: [{ path: "/ws/app", name: "app", primary: true }],
+					};
+				});
+				flush();
+
+				// Now resolve the in-flight searchScan with hits from BOTH folders
+				resolveScan({
+					hits: [
+						{ path: fileA, line: 1, column: 1, length: 6, text: "needle := 1;" },
+						{ path: fileB, line: 1, column: 1, length: 6, text: "needle := 2;" },
+					],
+					timedOut: false,
+					marks: {
+						[fileA]: textMark("needle := 1;\n"),
+						[fileB]: textMark("needle := 2;\n"),
+					},
+				});
+				await Bun.sleep(25);
+				flush();
+
+				const snap = searchExtras.peekSearchStateForTest();
+				expect(snap.hits.map((h: any) => h.path)).toEqual([fileA]);
+
+				dispose();
+				resetSearchState();
+			},
+		);
+	});
+
+	test("C3-P2-D2 [STATE-05][STATE-08] openFileMenu reveal re-checks workspaceResetEpoch, root, workspaceKey, and isInsideWorkspace after async Explorer import", () => {
+		const src = readSrc("src/view/panels/Search.tsx");
+		const start = src.indexOf('else if (picked === "reveal")');
+		expect(start).toBeGreaterThan(0);
+		const end = src.indexOf('else if (picked === "copy-path")', start);
+		expect(end).toBeGreaterThan(start);
+		const block = src.slice(start, end);
+		expect(block).toContain("import(\"./Explorer\").then(");
+		expect(block).toContain("workspaceResetEpoch() !== startEpoch");
+		expect(block).toContain("isInsideWorkspace(path");
 	});
 });

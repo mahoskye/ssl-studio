@@ -165,6 +165,33 @@ onWorkspaceFullReset(() => {
 
 const base = (path: string) => displayName(path);
 
+/** Resolves the Folio SQL dialect pill state (fixed read-only badge vs switchable menu button) (B8, C3-14). */
+export function folioDialectIndicator(
+	path: string | null | undefined,
+	languageId: string | undefined,
+	configuredDialect: Parameters<typeof sqlDialectInfo>[0],
+): { fixed: boolean; id: string; short: string; label: string; title: string; ariaLabel: string } {
+	const fixed = fixedSqlDialectFor(path ?? undefined, languageId);
+	const info = sqlDialectInfo(fixed ?? configuredDialect);
+	return fixed
+		? {
+				fixed: true,
+				id: info.id,
+				short: info.short,
+				label: info.label,
+				title: `SQL formatting dialect: ${info.label} (fixed by file type).`,
+				ariaLabel: `SQL formatting dialect: ${info.label} (fixed by file type)`,
+			}
+		: {
+				fixed: false,
+				id: info.id,
+				short: info.short,
+				label: info.label,
+				title: `SQL formatting dialect: ${info.label}. Click to switch.`,
+				ariaLabel: `SQL formatting dialect: ${info.label}`,
+			};
+}
+
 /**
  * Opens the SQL formatting dialect menu for an already-captured `targetPath` so
  * switching tabs while the menu is open cannot apply the dialect to another file (D6).
@@ -175,10 +202,11 @@ export async function pickSqlDialectFor(
 	anchor: Point,
 	pick: typeof chooseFromMenu = chooseFromMenu,
 ): Promise<boolean> {
-	if (!targetPath) return false;
+	if (!targetPath || fixedSqlDialectFor(targetPath)) return false;
+	const startEpoch = workspaceResetEpoch();
 	const items: RowMenuEntry[] = SQL_DIALECTS.map((d) => ({ label: d.label, value: d.label, checked: d.id === activeId }));
 	const picked = await pick("SQL formatting dialect", items, anchor);
-	if (!picked) return false;
+	if (!picked || workspaceResetEpoch() !== startEpoch) return false;
 	const found = SQL_DIALECTS.find((d) => d.label === picked);
 	if (!found || found.id === activeId) return false;
 	if (await applySqlDialectForPath(found.id, targetPath)) {
@@ -227,12 +255,13 @@ export function EditorGroup(props: { index: number }) {
 		return lang === "ssl" || canFormatNonSsl(lang, path);
 	};
 	const formatDisabled = () => activeLang() === "ssl" && state.lsp.state !== "running";
-	const fixedDialect = () => fixedSqlDialectFor(active() ?? undefined, activeLang());
-	const sqlDialect = () => sqlDialectInfo(fixedDialect() ?? activeSettings().sqlDialect);
+	const dialectIndicator = () => folioDialectIndicator(active(), activeLang(), activeSettings().sqlDialect);
 	const pickSqlDialect = (e: MouseEvent) => {
 		const targetPath = active();
+		const ind = dialectIndicator();
+		if (ind.fixed) return;
 		const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
-		return pickSqlDialectFor(targetPath, sqlDialect().id, { x: box.left, y: box.bottom + 4 });
+		return pickSqlDialectFor(targetPath, ind.id, { x: box.left, y: box.bottom + 4 });
 	};
 	const runFormat = () => {
 		setState((s) => {
@@ -947,6 +976,21 @@ export function EditorGroup(props: { index: number }) {
 			return typeof baseItem === "string" || !readOnly ? baseItem : { ...baseItem, disabled: true, why: roWhy };
 		};
 		const hasOtherClosable = othersOf(g.tabs, g.pinned ?? [], path).length > 0;
+		const viewToggleItems: MenuItem[] =
+			isSsl() && !isPlan() && !showFile()
+				? [
+						{
+							label: groupMode() === "blocks" ? "Switch to Text view" : "Switch to Blocks view",
+							keys: keysFor("blocks") || undefined,
+							run: inThisGroup(() =>
+								setState((s) => {
+									const grp = s.groups[props.index];
+									if (grp) grp.mode = grp.mode === "blocks" ? "text" : "blocks";
+								}),
+							),
+						},
+					]
+				: [];
 		return [
 			{ label: "Save", keys: keysFor("save") || undefined, run: inThisGroup(() => void save(path)), disabled: !path || readOnly || (!state.dirty[path] && !untitled), why: readOnly ? roWhy : path ? "Nothing to save" : none },
 			{ label: "Save all", keys: keysFor("save-all") || undefined, run: () => void saveAll(), disabled: !Object.values(state.dirty).some(Boolean), why: "Nothing to save" },
@@ -956,6 +1000,7 @@ export function EditorGroup(props: { index: number }) {
 			command("copy-designer", "Copy for Designer"),
 			editCommand("wrap-region", "Wrap the selected lines in a region…"),
 			editCommand("tidy", "Tidy this file with the agent"),
+			...(viewToggleItems.length ? (["separator", ...viewToggleItems] as MenuItem[]) : []),
 			"separator",
 			{ label: "Split editor", keys: keysFor("split") || undefined, run: inThisGroup(split), disabled: !path, why: none },
 			{ label: "Close other tabs", run: inThisGroup(() => void closeOtherTabs(path, props.index)), disabled: !hasOtherClosable, why: "No other tabs" },
@@ -1414,7 +1459,7 @@ export function EditorGroup(props: { index: number }) {
 							<div class="folio-title-left">
 								<Show when={folioFolder()}>
 									<span class="folio-crumb-prefix">
-										<span>{folioFolder()}</span>
+										<span class="folio-crumb-path" title={folioFolder()!}>{folioFolder()}</span>
 										<span class="sep">›</span>
 									</span>
 								</Show>
@@ -1506,29 +1551,29 @@ export function EditorGroup(props: { index: number }) {
 								</Show>
 								<Show when={isSql()}>
 									<Show
-										when={fixedDialect()}
+										when={dialectIndicator().fixed}
 										fallback={
 											<button
 												type="button"
 												class="folio-btn folio-dialect-btn"
-												title={`SQL formatting dialect: ${sqlDialect().label}. Click to switch.`}
-												aria-label={`SQL formatting dialect: ${sqlDialect().label}`}
+												title={dialectIndicator().title}
+												aria-label={dialectIndicator().ariaLabel}
 												aria-haspopup="menu"
 												onClick={(e) => void pickSqlDialect(e)}
 											>
 												<Icon name="database" />
-												<span>{sqlDialect().short}</span>
+												<span>{dialectIndicator().short}</span>
 												<Icon name="chevron-down" />
 											</button>
 										}
 									>
 										<span
 											class="folio-btn folio-dialect-btn is-fixed"
-											title={`SQL formatting dialect: ${sqlDialect().label} (fixed by file type).`}
-											aria-label={`SQL formatting dialect: ${sqlDialect().label} (fixed by file type)`}
+											title={dialectIndicator().title}
+											aria-label={dialectIndicator().ariaLabel}
 										>
 											<Icon name="database" />
-											<span>{sqlDialect().short}</span>
+											<span>{dialectIndicator().short}</span>
 										</span>
 									</Show>
 								</Show>

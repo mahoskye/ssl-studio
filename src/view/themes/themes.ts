@@ -252,10 +252,10 @@ export function applyTheme(theme: VsTheme) {
 		}
 	}
 	const themed: Record<string, string> = { ...base.colors, ...validThemeColors };
+	const studioObj = isPlainObject(safeTheme.studio) ? (safeTheme.studio as StudioTokens) : null;
 	const splitSuggestAccent =
-		chromeDark !== editorDark && isPlainObject(safeTheme.studio) && validColor((safeTheme.studio as StudioTokens).editorAccent)
-			? (safeTheme.studio as StudioTokens).editorAccent
-			: undefined;
+		chromeDark !== editorDark && studioObj && validColor(studioObj.editorAccent) ? studioObj.editorAccent : undefined;
+	const menuBorder = (studioObj && validColor(studioObj.inputBorder) ? studioObj.inputBorder : undefined) ?? themed["input.border"];
 	// The editor's right-click menu takes the colours the app's own menus are drawn in, whatever the theme says of
 	// "menu.*": those keys are for a window's menu bar, which this app does not have.
 	const colors: Record<string, string> = {
@@ -265,7 +265,7 @@ export function applyTheme(theme: VsTheme) {
 		"menu.selectionBackground": themed["list.hoverBackground"],
 		"menu.selectionForeground": themed["sideBar.foreground"],
 		"menu.separatorBackground": themed["sideBar.border"],
-		"menu.border": themed["input.border"],
+		"menu.border": menuBorder,
 		"peekView.border": themed["peekView.border"] ?? themed["focusBorder"],
 		"peekViewTitle.background": themed["peekViewTitle.background"] ?? themed["panel.background"],
 		"peekViewTitleLabel.foreground": themed["peekViewTitleLabel.foreground"] ?? themed["tab.activeForeground"] ?? themed["editor.foreground"],
@@ -295,6 +295,11 @@ export function applyTheme(theme: VsTheme) {
 		"editorHoverWidget.background": themed["editorHoverWidget.background"] ?? themed["editorWidget.background"] ?? themed["sideBar.background"],
 		"editorHoverWidget.foreground": themed["editorHoverWidget.foreground"] ?? themed["sideBar.foreground"] ?? themed["editor.foreground"],
 		"editorHoverWidget.border": themed["editorHoverWidget.border"] ?? themed["input.border"] ?? themed["sideBar.border"],
+		"input.placeholderForeground": themed["input.placeholderForeground"] ?? themed["descriptionForeground"],
+		"inputOption.activeBackground": themed["inputOption.activeBackground"] ?? themed["button.background"],
+		"inputOption.activeForeground": themed["inputOption.activeForeground"] ?? themed["button.foreground"],
+		"inputOption.activeBorder": themed["inputOption.activeBorder"] ?? themed["focusBorder"],
+		"inputOption.hoverBackground": themed["inputOption.hoverBackground"] ?? themed["list.hoverBackground"],
 	};
 	const tokenColors = sanitizeTokenColors(safeTheme.tokenColors);
 	const sanitizedTheme: VsTheme = {

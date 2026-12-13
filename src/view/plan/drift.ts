@@ -366,7 +366,7 @@ async function readWorkspaceText(script: string, root = untrack(() => state.work
 		return openDoc.model.getValue();
 	}
 	return backend.read(full).then(
-		(f) => f.text,
+		(f) => (f && typeof f.text === "string" ? f.text : null),
 		() => null,
 	);
 }

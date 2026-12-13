@@ -12,7 +12,7 @@ import { Icon, type IconName } from "../Icon";
 import { shellKeysLabel } from "../keys";
 import { chooseFromMenu } from "../panels/RowMenu";
 import { canonical, closeTab, displayName, isInsideWorkspace, isPathReadOnly, isUntitled, keepTab, newUntitled, notify, setState, state, togglePin, workspaceResetEpoch } from "../state";
-import { closeComparison, review } from "./Review";
+import { closeComparison, closeReplaceableReview, review } from "./Review";
 import { tabLabels } from "./tabs";
 
 /** Computes the next tab index for roving-tabindex navigation inside a horizontal `role="tablist"`. */
@@ -26,12 +26,12 @@ export function nextTabStripIndex(count: number, current: number, key: string): 
 	return null;
 }
 
-/** Resolves an active non-compare review target path against the workspace root without mangling UNC or leading-backslash paths (`C3-12`). */
+/** Resolves an active non-compare, non-replaceable review target path against the workspace root without mangling UNC or leading-backslash paths (`C3-12`, `C3-D8`). */
 export function reviewedTargetPathFor(
-	activeReview: { compare?: unknown; path?: string | null } | null | undefined,
+	activeReview: { compare?: unknown; replaceable?: unknown; path?: string | null } | null | undefined,
 	root: string | undefined,
 ): string | null {
-	if (!activeReview || activeReview.compare || !activeReview.path) return null;
+	if (!activeReview || activeReview.compare || activeReview.replaceable || !activeReview.path) return null;
 	const raw = activeReview.path;
 	if (raw.startsWith("untitled:")) return raw;
 	if (root && !isInsideWorkspace(raw) && !/^[\\/]/.test(raw) && !/^[A-Za-z]:[\\/]/.test(raw)) {
@@ -131,6 +131,13 @@ export function CenterTabStrip(props: {
 			notify("Accept or reject the open review before closing this file.");
 			return false;
 		}
+		const activeReview = review();
+		if (activeReview?.replaceable && activeReview.path) {
+			const replaceableTarget = reviewedTargetPathFor({ path: activeReview.path }, state.workspace?.root);
+			if (replaceableTarget && canonical(path) === replaceableTarget) {
+				closeReplaceableReview();
+			}
+		}
 		return closeTab(path, groupIdx);
 	};
 
@@ -145,11 +152,12 @@ export function CenterTabStrip(props: {
 
 	const activateFile = (path: string) => {
 		const activeReview = review();
-		if (activeReview && !activeReview.compare) {
+		if (activeReview && !activeReview.compare && !activeReview.replaceable) {
 			notify("Accept or reject the open review before switching to another file.");
 			return;
 		}
 		closeComparison();
+		closeReplaceableReview();
 		setState((s) => {
 			s.centerView = "editors";
 			const g = s.groups[s.activeGroup];
@@ -237,8 +245,9 @@ export function CenterTabStrip(props: {
 						onDblClick={(e) => {
 							if (e.target === e.currentTarget) {
 								const activeReview = review();
-								if (activeReview && !activeReview.compare) return;
+								if (activeReview && !activeReview.compare && !activeReview.replaceable) return;
 								closeComparison();
+								closeReplaceableReview();
 								void newUntitled(state.activeGroup);
 							}
 						}}

@@ -12,7 +12,7 @@ import { closeReview, currentReviewSync, openComparison, openReview, review, typ
 import { gitStatus, gitVersion, refreshGit, repoForPath } from "../git";
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
-import { activeDoc, activePath, applyText, documents, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, state, workspaceFolders, workspaceKey } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 import {
 	createHistoryReviewTracker,
 	filterHistoryTimeline,
@@ -25,6 +25,7 @@ import {
 	groupTimelineByDay,
 	mergeHistoryTimeline,
 	orderRevisionsChronologically,
+	reconcileBaseRev,
 	resolveHistoryChangedEffect,
 	resolveRowActivation,
 	resolveScrubberIndex,
@@ -90,6 +91,7 @@ export type HistoryController = {
 	showCommitVsCurrent: (commit: Loaded<GitCommit>) => Promise<void>;
 	showCommitDiff: (commit: Loaded<GitCommit>) => Promise<void>;
 	compareTwoRevs: (a: HistoryRev, b: HistoryRev) => Promise<void>;
+	compareBaseWithCurrent: () => Promise<void>;
 	scheduleScrub: (index: number, immediate?: boolean) => void;
 	switchScrubMode: (nextMode: ScrubMode) => void;
 	exitScrub: () => void;
@@ -105,6 +107,7 @@ export type HistoryController = {
 export function History(props?: { onControllerForTest?: (ctrl: HistoryController) => void }) {
 	const [version, setVersion] = createSignal(0);
 	const [statsVersion, setStatsVersion] = createSignal(0);
+	const [wsResetNonce, setWsResetNonce] = createSignal(0);
 	const [baseRev, setBaseRev] = createSignal<HistoryRev | null>(null);
 	const [filter, setFilter] = createSignal<TimelineFilter>("all");
 	const [scrubMode, setScrubMode] = createSignal<ScrubMode>("step");
@@ -116,9 +119,21 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	let sliderEl: HTMLInputElement | undefined;
 	let scrubTimer: ReturnType<typeof setTimeout> | null = null;
 	let scrubSeq = 0;
+	let revCacheGen = 0;
 	let disposed = false;
 	const reviewTracker = createHistoryReviewTracker<Review>();
 	const revCache = new Map<string, string>();
+
+	const clearRevCache = (prefix?: string) => {
+		revCacheGen++;
+		if (!prefix) {
+			revCache.clear();
+			return;
+		}
+		for (const k of [...revCache.keys()]) {
+			if (k.startsWith(prefix)) revCache.delete(k);
+		}
+	};
 
 	const clearScrubTimer = () => {
 		if (scrubTimer !== null) {
@@ -132,6 +147,10 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	};
 
 	const currentWsKey = () => workspaceKey(snapshot(state).workspace);
+	const currentFolderSig = (ws = snapshot(state).workspace) =>
+		workspaceFolders(ws)
+			.map((f) => `${f.path}:${Boolean(f.readOnly)}`)
+			.join("|");
 	const isReadOnlyNow = (p: string) => isPathReadOnly(p, snapshot(state).workspace);
 	const canClearWsNow = () => workspaceFolders(snapshot(state).workspace).some((f) => !isPathReadOnly(f.path, snapshot(state).workspace));
 
@@ -139,7 +158,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		disposed = true;
 		scrubSeq++;
 		clearScrubTimer();
-		revCache.clear();
+		clearRevCache();
 	});
 
 	onCleanup(
@@ -147,11 +166,12 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 			if (disposed) return;
 			clearScrubTimer();
 			scrubSeq++;
-			revCache.clear();
+			clearRevCache();
 			setFilter("all");
 			setBaseRev(null);
 			setScrubKey(null);
 			setScrubBusy(false);
+			setWsResetNonce((n) => n + 1);
 			closeOwnHistoryReview();
 		}),
 	);
@@ -159,11 +179,12 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	onCleanup(
 		historyChanged.listen((path) => {
 			if (disposed) return;
-			const effect = resolveHistoryChangedEffect(path, untrack(activePath));
+			const active = untrack(activePath);
+			const effect = resolveHistoryChangedEffect(path ? canonical(path) : "", active ? canonical(active) : active);
 			if (effect === "workspace-reset") {
 				clearScrubTimer();
 				scrubSeq++;
-				revCache.clear();
+				clearRevCache();
 				setBaseRev(null);
 				setScrubKey(null);
 				setScrubBusy(false);
@@ -173,9 +194,8 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 				return;
 			}
 			if (effect === "active-refresh") {
-				for (const k of [...revCache.keys()]) {
-					if (k.startsWith(`${path}\0`)) revCache.delete(k);
-				}
+				clearRevCache(`${path}\0`);
+				if (active && active !== path) clearRevCache(`${active}\0`);
 				setVersion((v) => v + 1);
 				setStatsVersion((v) => v + 1);
 				return;
@@ -186,7 +206,10 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 
 	const currentPath = createMemo(() => activePath());
 	const workspaceScopeKey = createMemo(
-		() => `${workspaceKey() ?? ""}\0${workspaceFolders().map((f) => f.path).join("\0")}`,
+		() =>
+			`${workspaceResetEpoch()}\0${wsResetNonce()}\0${workspaceKey() ?? ""}\0${workspaceFolders()
+				.map((f) => `${f.path}:${Boolean(f.readOnly)}`)
+				.join("\0")}`,
 	);
 	const inWorkspace = (path: string | null | undefined, root: string, ws = snapshot(state).workspace) =>
 		Boolean(
@@ -210,7 +233,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 			setBaseRev(null);
 			setScrubKey(null);
 			setScrubBusy(false);
-			revCache.clear();
+			clearRevCache();
 		},
 	);
 
@@ -226,13 +249,15 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 
 	const [history] = createAsyncQuery(
 		() => [activePath(), version(), isWorkspaceFile(), workspaceScopeKey()] as const,
-		([path, , inWs]): Promise<{ path: string; rows: Loaded<Snapshot>[]; error: string }> | { path: string; rows: Loaded<Snapshot>[]; error: string } =>
+		([path, , inWs, scopeKey]):
+			| Promise<{ path: string; scopeKey: string; rows: Loaded<Snapshot>[]; error: string }>
+			| { path: string; scopeKey: string; rows: Loaded<Snapshot>[]; error: string } =>
 			inWs && path
 				? backend.history(path).then(
-						(list) => ({ path, rows: list.map((snap): Loaded<Snapshot> => ({ ...snap, forPath: path })), error: "" }),
-						(e) => ({ path, rows: [] as Loaded<Snapshot>[], error: String(e?.message ?? e) }),
+						(list) => ({ path, scopeKey, rows: list.map((snap): Loaded<Snapshot> => ({ ...snap, forPath: path })), error: "" }),
+						(e) => ({ path, scopeKey, rows: [] as Loaded<Snapshot>[], error: String(e?.message ?? e) }),
 					)
-				: { path: path ?? "", rows: [] as Loaded<Snapshot>[], error: "" },
+				: { path: path ?? "", scopeKey, rows: [] as Loaded<Snapshot>[], error: "" },
 	);
 
 	const [commits] = createAsyncQuery(
@@ -241,34 +266,56 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 			const inRepo = Boolean(p ? repoForPath(p)?.status ?? gitStatus() : gitStatus());
 			return [p, gitVersion(), inRepo, isWorkspaceFile(), workspaceScopeKey()] as const;
 		},
-		([path, , inRepo, inWs]): Promise<{ path: string; rows: Loaded<GitCommit>[] }> | { path: string; rows: Loaded<GitCommit>[] } =>
+		([path, , inRepo, inWs, scopeKey]):
+			| Promise<{ path: string; scopeKey: string; rows: Loaded<GitCommit>[] }>
+			| { path: string; scopeKey: string; rows: Loaded<GitCommit>[] } =>
 			inRepo && inWs && path
 				? backend.gitLog(path, 50).then(
-						(list) => ({ path, rows: list.map((commit): Loaded<GitCommit> => ({ ...commit, forPath: path })) }),
-						() => ({ path, rows: [] as Loaded<GitCommit>[] }),
+						(list) => ({ path, scopeKey, rows: list.map((commit): Loaded<GitCommit> => ({ ...commit, forPath: path })) }),
+						() => ({ path, scopeKey, rows: [] as Loaded<GitCommit>[] }),
 					)
-				: { path: path ?? "", rows: [] as Loaded<GitCommit>[] },
+				: { path: path ?? "", scopeKey, rows: [] as Loaded<GitCommit>[] },
 	);
 
 	const [stats] = createAsyncQuery(
 		() => [activePath(), version(), statsVersion(), state.workspace?.root ?? "", isWorkspaceFile(), workspaceScopeKey()] as const,
-		([path, , , root, inWs]): Promise<{ path: string; data: HistoryStats | null }> | { path: string; data: HistoryStats | null } =>
+		([path, , , root, inWs, scopeKey]):
+			| Promise<{ path: string; scopeKey: string; data: HistoryStats | null }>
+			| { path: string; scopeKey: string; data: HistoryStats | null } =>
 			root
 				? backend
 						.historyStats(inWs && path ? path : undefined)
 						.then(
-							(data) => ({ path: path ?? "", data }),
-							() => ({ path: path ?? "", data: null }),
+							(data) => ({ path: path ?? "", scopeKey, data }),
+							() => ({ path: path ?? "", scopeKey, data: null }),
 						)
-				: { path: path ?? "", data: null },
+				: { path: path ?? "", scopeKey, data: null },
 	);
 
-	// What is loaded is shown only while it is the open file's: the moment another file is opened there are no rows.
-	const snapshots = () => rowsFor(history(), activePath());
-	const gitCommits = () => rowsFor(commits(), activePath());
-	const historyError = () => (stillFor(history()?.path, activePath()) ? history()!.error : "");
-	const activeStats = () => (stats()?.path === (activePath() ?? "") ? stats()!.data : null);
-	const reading = () => history.loading || commits.loading || history()?.path !== (activePath() ?? "") || commits()?.path !== (activePath() ?? "");
+	// What is loaded is shown only while it belongs to the active file AND active workspace scope/epoch (C3-D6).
+	const snapshots = () => {
+		const loaded = history();
+		return loaded?.scopeKey === workspaceScopeKey() ? rowsFor(loaded, activePath()) : [];
+	};
+	const gitCommits = () => {
+		const loaded = commits();
+		return loaded?.scopeKey === workspaceScopeKey() ? rowsFor(loaded, activePath()) : [];
+	};
+	const historyError = () => {
+		const loaded = history();
+		return loaded?.scopeKey === workspaceScopeKey() && stillFor(loaded.path, activePath()) ? loaded.error : "";
+	};
+	const activeStats = () => {
+		const loaded = stats();
+		return loaded && loaded.scopeKey === workspaceScopeKey() && loaded.path === (activePath() ?? "") ? loaded.data : null;
+	};
+	const reading = () =>
+		history.loading ||
+		commits.loading ||
+		history()?.path !== (activePath() ?? "") ||
+		history()?.scopeKey !== workspaceScopeKey() ||
+		commits()?.path !== (activePath() ?? "") ||
+		commits()?.scopeKey !== workspaceScopeKey();
 
 	const allTimeline = createMemo(() => mergeHistoryTimeline(snapshots(), gitCommits()));
 	const visibleTimeline = createMemo(() => filterHistoryTimeline(allTimeline(), filter()));
@@ -351,11 +398,29 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	const itemToRev = (item: TimelineItem<Loaded<Snapshot>, Loaded<GitCommit>>): HistoryRev =>
 		item.kind === "snapshot" ? snapToRev(item.snap) : commitToRev(item.commit);
 
+	// Reconcile Compare Base against refreshed timeline (clears deleted peer snapshots & updates labels; C3-D7).
+	createEffect(
+		() => [baseRev(), allTimeline(), reading()] as const,
+		([base, all, isLoading]) => {
+			if (!base || isLoading) return;
+			const next = reconcileBaseRev(base, all, isLoading, (item) => itemToRev(item).label);
+			if (next !== base) setBaseRev(next);
+		},
+	);
+
 	const loadRevText = async (path: string, rev: HistoryRev): Promise<string | null> => {
 		const cacheKey = `${path}\0${rev.key}`;
 		if (revCache.has(cacheKey)) return revCache.get(cacheKey)!;
+		const startGen = revCacheGen;
+		const startEpoch = workspaceResetEpoch();
 		const text = rev.kind === "snapshot" ? await backend.snapshot(path, rev.id) : await backend.gitShow(path, rev.sha, rev.repoPath);
-		if (text !== null && !disposed) {
+		if (
+			text !== null &&
+			!disposed &&
+			revCacheGen === startGen &&
+			workspaceResetEpoch() === startEpoch &&
+			untrack(activePath) === path
+		) {
 			if (revCache.size > 60) {
 				const oldestKey = revCache.keys().next().value;
 				if (oldestKey !== undefined) revCache.delete(oldestKey);
@@ -388,6 +453,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		restoredMessage: string;
 	}): Promise<boolean> => {
 		const { path, doc, docVersion } = opts;
+		const openEpoch = workspaceResetEpoch();
 		const nextReview: Review = {
 			title: opts.title,
 			path,
@@ -401,7 +467,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 			acceptLabel: opts.acceptLabel,
 			rejectLabel: "Close",
 			onAccept: async (restored) => {
-				if (doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) {
+				if (workspaceResetEpoch() !== openEpoch || doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) {
 					throw new Error(`${baseName(path)} is no longer open as text.`);
 				}
 				if (doc.model.getVersionId() !== docVersion) {
@@ -413,8 +479,10 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 				}
 				if (beforeRestore !== restored && !isPathReadOnly(path)) {
 					await backend.historyKeep(path, beforeRestore, "restore").catch(() => {});
+					if (workspaceResetEpoch() !== openEpoch) return;
 					historyChanged.fire(path);
 				}
+				if (workspaceResetEpoch() !== openEpoch) return;
 				reviewTracker.clearIfOwned(nextReview);
 				if (!disposed) setScrubKey(null);
 				notify(opts.restoredMessage);
@@ -432,6 +500,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	const showSnapshot = async (snap: Loaded<Snapshot>) => {
 		const path = fileOf(snap);
 		if (!path || disposed) return;
+		const startEpoch = workspaceResetEpoch();
 		const doc = activeDoc();
 		if (!doc || doc.model.isDisposed()) return notify("Open the file again to see its snapshots.", "error");
 		if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to compare.`);
@@ -441,7 +510,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		try {
 			const text = await loadRevText(path, rev);
 			if (text === null) return;
-			if (disposed || activePath() !== path || doc.model.isDisposed() || doc.binary) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed() || doc.binary) return;
 			if (doc.model.getVersionId() !== docVersion) {
 				notify(`${baseName(path)} changed while loading the snapshot. Try again.`);
 				return;
@@ -459,11 +528,11 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 				docVersion,
 				restoredMessage: "Snapshot restored into the editor. Save to keep it; undo to go back.",
 			});
-			if (!opened || disposed || activePath() !== path || doc.model.isDisposed()) return;
+			if (!opened || disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed()) return;
 			setScrubMode("current");
 			setScrubKey(rev.key);
 		} catch (e: any) {
-			if (disposed || activePath() !== path || doc.model.isDisposed()) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed()) return;
 			notify(`The snapshot of ${when(snap.time)} could not be opened: ${String(e?.message ?? e)}`, "error");
 		}
 	};
@@ -472,6 +541,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	const showCommitVsCurrent = async (commit: Loaded<GitCommit>) => {
 		const path = fileOf(commit);
 		if (!path || disposed) return;
+		const startEpoch = workspaceResetEpoch();
 		const doc = activeDoc();
 		if (!doc || doc.model.isDisposed()) return notify("Open the file again to inspect its Git history.", "error");
 		if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to compare.`);
@@ -480,7 +550,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		const rev = commitToRev(commit);
 		try {
 			const historical = await loadRevText(path, rev);
-			if (disposed || activePath() !== path || doc.model.isDisposed() || doc.binary) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed() || doc.binary) return;
 			if (doc.model.getVersionId() !== docVersion) {
 				notify(`${baseName(path)} changed while loading commit ${commit.shortSha}. Try again.`);
 				return;
@@ -502,11 +572,11 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 				docVersion,
 				restoredMessage: `Restored ${baseName(path)} from ${commit.shortSha} into the editor. Save to keep it; undo to go back.`,
 			});
-			if (!opened || disposed || activePath() !== path || doc.model.isDisposed()) return;
+			if (!opened || disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed()) return;
 			setScrubMode("current");
 			setScrubKey(rev.key);
 		} catch (e: any) {
-			if (disposed || activePath() !== path || doc.model.isDisposed()) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed()) return;
 			notify(`Could not load commit ${commit.shortSha}: ${String(e?.message ?? e)}`, "error");
 		}
 	};
@@ -515,12 +585,13 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	const showCommitDiff = async (commit: Loaded<GitCommit>) => {
 		const path = fileOf(commit);
 		if (!path || disposed) return;
+		const startEpoch = workspaceResetEpoch();
 		const doc = activeDoc();
 		if (!doc || doc.model.isDisposed()) return notify("Open the file again to inspect its Git history.", "error");
 		if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to compare.`);
 		try {
 			const { before, after } = await backend.gitCommitFile(path, commit.sha, commit.path);
-			if (disposed || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) return;
 			if (before === null && after === null) {
 				notify(`Could not read text diff for ${baseName(path)} at commit ${commit.shortSha}.`, "error");
 				return;
@@ -535,11 +606,11 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 				language: doc.model.getLanguageId(),
 				effect: `Changes introduced by commit ${commit.shortSha} (${shortDay(commit.time)}). Nothing here changes the file.`,
 			});
-			if (!opened || disposed || activePath() !== path || doc.model.isDisposed()) return;
+			if (!opened || disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed()) return;
 			setScrubMode("step");
 			setScrubKey(`git:${commit.sha}`);
 		} catch (e: any) {
-			if (disposed || activePath() !== path || doc.model.isDisposed()) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed()) return;
 			notify(`Could not load diff for commit ${commit.shortSha}: ${String(e?.message ?? e)}`, "error");
 		}
 	};
@@ -550,6 +621,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		if (!path) return;
 		if (b.forPath !== path) return notify("Choose a revision of the same file to compare with.");
 		if (disposed) return;
+		const startEpoch = workspaceResetEpoch();
 		const doc = activeDoc();
 		if (!doc || doc.model.isDisposed()) return notify("Open the file again to compare revisions.", "error");
 		if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to compare.`);
@@ -557,7 +629,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		const [older, newer] = orderRevisionsChronologically(a, b);
 		try {
 			const [before, after] = await Promise.all([loadRevText(path, older), loadRevText(path, newer)]);
-			if (disposed || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) return;
 			if (before === null || after === null) {
 				notify(`Could not read both revisions (${older.label} and ${newer.label}) as text.`, "error");
 				return;
@@ -572,10 +644,10 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 				language: doc.model.getLanguageId(),
 				effect: `Comparing ${older.label} (older) with ${newer.label} (newer). Nothing here changes the file.`,
 			});
-			if (!opened || disposed || activePath() !== path || doc.model.isDisposed()) return;
+			if (!opened || disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed()) return;
 			setBaseRev(null);
 		} catch (e: any) {
-			if (disposed || activePath() !== path || doc.model.isDisposed()) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed()) return;
 			notify(`Could not compare ${older.label} and ${newer.label}: ${String(e?.message ?? e)}`, "error");
 		}
 	};
@@ -598,6 +670,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		}
 
 		const seq = ++scrubSeq;
+		const startEpoch = workspaceResetEpoch();
 
 		// Rightmost position (`Current`)
 		if (clamped >= list.length) {
@@ -612,7 +685,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 			setScrubBusy(true);
 			try {
 				const before = await loadRevText(path, latestRev);
-				if (disposed || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
+				if (disposed || seq !== scrubSeq || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
 				if (before === null) return false;
 				const opened = await openHistoryComparison({
 					title: `Time travel: ${latestRev.label} → Current`,
@@ -624,11 +697,11 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 					language: doc.model.getLanguageId(),
 					effect: `Step ${list.length + 1} of ${list.length + 1}: changes since ${latestRev.label}. Nothing here changes the file.`,
 				});
-				if (!opened || disposed || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed()) return false;
+				if (!opened || disposed || seq !== scrubSeq || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed()) return false;
 				setScrubKey("current");
 				return true;
 			} catch (e: any) {
-				if (!disposed && seq === scrubSeq && activePath() === path) notify(`Could not load revision: ${String(e?.message ?? e)}`, "error");
+				if (!disposed && seq === scrubSeq && workspaceResetEpoch() === startEpoch && activePath() === path) notify(`Could not load revision: ${String(e?.message ?? e)}`, "error");
 				return false;
 			} finally {
 				if (!disposed && seq === scrubSeq) setScrubBusy(false);
@@ -645,7 +718,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		try {
 			if (mode === "current") {
 				const historical = await loadRevText(path, targetRev);
-				if (disposed || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
+				if (disposed || seq !== scrubSeq || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
 				if (historical === null) {
 					notify(`Could not read ${baseName(path)} at ${targetRev.label}.`, "error");
 					return false;
@@ -670,7 +743,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 						? `Restored ${baseName(path)} from ${targetItem.commit.shortSha} into the editor. Save to keep it; undo to go back.`
 						: "Snapshot restored into the editor. Save to keep it; undo to go back.",
 				});
-				if (!opened || disposed || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed()) return false;
+				if (!opened || disposed || seq !== scrubSeq || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed()) return false;
 				setScrubKey(targetRev.key);
 				scrollRowIntoView(targetRev.key);
 				return true;
@@ -683,7 +756,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 				prevRev ? loadRevText(path, prevRev) : Promise.resolve(""),
 				loadRevText(path, targetRev),
 			]);
-			if (disposed || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
+			if (disposed || seq !== scrubSeq || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed() || doc.binary) return false;
 			if (before === null || after === null) {
 				notify(`Could not read ${targetRev.label} as text.`, "error");
 				return false;
@@ -700,12 +773,12 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 					? `Step ${clamped + 1} of ${list.length}: changes from ${prevRev.label} to ${targetRev.label} (${when(targetRev.time)}).`
 					: `Step 1 of ${list.length}: earliest revision in this timeline (${when(targetRev.time)}).`,
 			});
-			if (!opened || disposed || seq !== scrubSeq || activePath() !== path || doc.model.isDisposed()) return false;
+			if (!opened || disposed || seq !== scrubSeq || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed()) return false;
 			setScrubKey(targetRev.key);
 			scrollRowIntoView(targetRev.key);
 			return true;
 		} catch (e: any) {
-			if (!disposed && seq === scrubSeq && activePath() === path) notify(`Could not load revision: ${String(e?.message ?? e)}`, "error");
+			if (!disposed && seq === scrubSeq && workspaceResetEpoch() === startEpoch && activePath() === path) notify(`Could not load revision: ${String(e?.message ?? e)}`, "error");
 			return false;
 		} finally {
 			if (!disposed && seq === scrubSeq) setScrubBusy(false);
@@ -767,22 +840,35 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		closeOwnHistoryReview();
 	};
 
-	const compareBaseWithCurrent = () => {
+	const compareBaseWithCurrent = async () => {
 		const base = baseRev();
 		if (!base) return;
-		setBaseRev(null);
+		const prevRev = currentReviewSync();
+		const clearIfOpened = () => {
+			const nowRev = currentReviewSync();
+			if (!disposed && Boolean(nowRev) && nowRev !== prevRev && baseRev()?.key === base.key) {
+				setBaseRev(null);
+			}
+		};
 		if (base.kind === "snapshot") {
 			const snap = snapshots().find((s) => s.id === base.id);
-			if (snap) void showSnapshot(snap);
+			if (snap) {
+				await showSnapshot(snap);
+				clearIfOpened();
+			}
 		} else {
 			const commit = gitCommits().find((c) => c.sha === base.sha);
-			if (commit) void showCommitVsCurrent(commit);
+			if (commit) {
+				await showCommitVsCurrent(commit);
+				clearIfOpened();
+			}
 		}
 	};
 
 	const saveCheckpoint = async () => {
 		const path = currentPath();
 		const root = snapshot(state).workspace?.root ?? "";
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = currentWsKey();
 		if (!inWorkspace(path, root) || !path) return;
 		if (isReadOnlyNow(path)) return notify("Cannot save checkpoints for files in a read-only workspace folder.", "error");
@@ -791,16 +877,14 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		if (doc.binary) return notify(`${baseName(path)} is not text: checkpoints only apply to text files.`);
 		const label = await ask(`Save pinned checkpoint for ${baseName(path)} (optional label)`, "");
 		if (label === null || disposed) return;
-		if (currentWsKey() !== startWsKey) return void notify("Workspace changed — checkpoint cancelled.");
+		if (workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey) return void notify("Workspace changed — checkpoint cancelled.");
 		if (isReadOnlyNow(path)) return void notify("Cannot save checkpoints for files in a read-only workspace folder.", "error");
 		if (activePath() !== path || doc.model.isDisposed() || doc.binary) return;
 		try {
 			const saved = await backend.historyCheckpoint(path, doc.model.getValue(), label.trim() || undefined);
-			if (disposed || currentWsKey() !== startWsKey) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey) return;
 			if (!saved) return notify(`Could not save a checkpoint for ${baseName(path)}.`, "error");
-			for (const k of [...revCache.keys()]) {
-				if (k.startsWith(`${path}\0`)) revCache.delete(k);
-			}
+			clearRevCache(`${path}\0`);
 			historyChanged.fire(path);
 			if (activePath() === path) setVersion((v) => v + 1);
 			notify(saved.label ? `Saved checkpoint "${saved.label}".` : `Saved pinned checkpoint for ${baseName(path)}.`);
@@ -812,15 +896,16 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	const editSnapshotLabel = async (snap: Loaded<Snapshot>) => {
 		const path = fileOf(snap);
 		if (!path) return;
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = currentWsKey();
 		if (isReadOnlyNow(path)) return notify("Cannot modify snapshot labels in a read-only workspace folder.", "error");
 		const next = await ask(`Label for snapshot (${shortTime(snap.time)})`, snap.label ?? "");
 		if (next === null || disposed) return;
-		if (currentWsKey() !== startWsKey) return void notify("Workspace changed — label update cancelled.");
+		if (workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey) return void notify("Workspace changed — label update cancelled.");
 		if (isReadOnlyNow(path)) return void notify("Cannot modify snapshot labels in a read-only workspace folder.", "error");
 		try {
 			const ok = await backend.historyLabel(path, snap.id, next.trim() || null, snap.pinned ?? (next.trim() ? true : undefined));
-			if (disposed || currentWsKey() !== startWsKey) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey) return;
 			if (ok) {
 				historyChanged.fire(path);
 				if (activePath() === path) setVersion((v) => v + 1);
@@ -833,12 +918,13 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	const togglePinSnapshot = async (snap: Loaded<Snapshot>) => {
 		const path = fileOf(snap);
 		if (!path) return;
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = currentWsKey();
 		if (isReadOnlyNow(path)) return notify("Cannot pin or unpin snapshots in a read-only workspace folder.", "error");
 		const nextPinned = !snap.pinned;
 		try {
 			const ok = await backend.historyLabel(path, snap.id, snap.label ?? null, nextPinned);
-			if (disposed || currentWsKey() !== startWsKey) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey) return;
 			if (ok) {
 				historyChanged.fire(path);
 				if (activePath() === path) setVersion((v) => v + 1);
@@ -852,16 +938,18 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	const deleteSnapshot = async (snap: Loaded<Snapshot>) => {
 		const path = fileOf(snap);
 		if (!path) return;
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = currentWsKey();
 		if (isReadOnlyNow(path)) return notify("Cannot delete snapshots in a read-only workspace folder.", "error");
 		const picked = await choose(`Delete snapshot "${sourceTitle(snap)}" (${when(snap.time)})? This cannot be undone.`, ["Delete snapshot"]);
 		if (picked !== "Delete snapshot" || disposed) return;
-		if (currentWsKey() !== startWsKey) return void notify("Workspace changed — snapshot deletion cancelled.");
+		if (workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey) return void notify("Workspace changed — snapshot deletion cancelled.");
 		if (isReadOnlyNow(path)) return void notify("Cannot delete snapshots in a read-only workspace folder.", "error");
 		try {
 			const ok = await backend.historyDelete(path, snap.id);
-			if (disposed || currentWsKey() !== startWsKey) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey) return;
 			if (ok) {
+				revCacheGen++;
 				revCache.delete(`${path}\0snap:${snap.id}`);
 				if (activePath() === path) {
 					if (baseRev()?.key === `snap:${snap.id}`) setBaseRev(null);
@@ -879,6 +967,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	const clearFileHistory = async (keepPinned: boolean) => {
 		const path = currentPath();
 		const root = snapshot(state).workspace?.root ?? "";
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = currentWsKey();
 		if (!inWorkspace(path, root) || !path) return;
 		if (isReadOnlyNow(path)) return notify("Cannot clear history for files in a read-only workspace folder.", "error");
@@ -888,14 +977,12 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		const button = keepPinned ? "Clear unpinned" : "Clear all";
 		const picked = await choose(prompt, [button]);
 		if (picked !== button || disposed) return;
-		if (currentWsKey() !== startWsKey) return void notify("Workspace changed — file history clear cancelled.");
+		if (workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey) return void notify("Workspace changed — file history clear cancelled.");
 		if (isReadOnlyNow(path)) return void notify("Cannot clear history for files in a read-only workspace folder.", "error");
 		try {
 			const count = await backend.historyClear(path, keepPinned);
-			if (disposed || currentWsKey() !== startWsKey) return;
-			for (const k of [...revCache.keys()]) {
-				if (k.startsWith(`${path}\0`)) revCache.delete(k);
-			}
+			if (disposed || workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey) return;
+			clearRevCache(`${path}\0`);
 			if (activePath() === path) {
 				setBaseRev(null);
 				exitScrub();
@@ -909,18 +996,22 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	};
 
 	const clearWorkspaceHistory = async () => {
+		const startEpoch = workspaceResetEpoch();
 		const startWsKey = currentWsKey();
+		const startFolderSig = currentFolderSig();
 		if (!canClearWsNow()) return notify("All workspace folders are read-only.", "error");
 		const picked = await choose(
 			"Clear unpinned local snapshots across writable workspace folders? Pinned checkpoints will be kept.",
 			["Clear workspace history"],
 		);
 		if (picked !== "Clear workspace history" || disposed) return;
-		if (currentWsKey() !== startWsKey) return void notify("Workspace changed — local history clear cancelled.");
+		if (workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey || currentFolderSig() !== startFolderSig) {
+			return void notify("Workspace changed — local history clear cancelled.");
+		}
 		if (!canClearWsNow()) return void notify("All workspace folders are read-only.", "error");
 		try {
 			const count = await backend.historyClear(undefined, true);
-			if (disposed || currentWsKey() !== startWsKey) return;
+			if (disposed || workspaceResetEpoch() !== startEpoch || currentWsKey() !== startWsKey) return;
 			historyChanged.fire("");
 			notify(count ? `Removed ${count} unpinned local ${count === 1 ? "snapshot" : "snapshots"} from workspace history.` : "No unpinned snapshots to remove.");
 		} catch (e: any) {
@@ -929,13 +1020,14 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	};
 
 	const refreshAll = () => {
-		revCache.clear();
+		clearRevCache();
 		setVersion((v) => v + 1);
 		void refreshGit();
 	};
 
 	const openSnapshotMenu = async (snap: Loaded<Snapshot>, at: Point) => {
 		const path = fileOf(snap);
+		const startEpoch = workspaceResetEpoch();
 		const doc = activeDoc();
 		if (!path || !doc || doc.model.isDisposed()) return;
 		const rev = snapToRev(snap);
@@ -972,7 +1064,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 					DELETE,
 				];
 		const picked = await chooseFromMenu(rev.label, entries, at);
-		if (!picked || disposed || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc) return;
+		if (!picked || disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc) return;
 		if (picked === CMP_CURRENT) void showSnapshot(snap);
 		else if (CMP_PREV && picked === CMP_PREV && olderItem) void compareTwoRevs(itemToRev(olderItem), rev);
 		else if (CMP_BASE && picked === CMP_BASE && base) void compareTwoRevs(base, rev);
@@ -984,6 +1076,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 
 	const openCommitMenu = async (commit: Loaded<GitCommit>, at: Point) => {
 		const path = fileOf(commit);
+		const startEpoch = workspaceResetEpoch();
 		const doc = activeDoc();
 		if (!path || !doc || doc.model.isDisposed()) return;
 		const rev = commitToRev(commit);
@@ -1000,7 +1093,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 			SET_BASE,
 		];
 		const picked = await chooseFromMenu(`${commit.shortSha}: ${commit.subject}`, entries, at);
-		if (!picked || disposed || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc) return;
+		if (!picked || disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc) return;
 		if (picked === COMMIT_DIFF) void showCommitDiff(commit);
 		else if (picked === CMP_CURRENT) void showCommitVsCurrent(commit);
 		else if (CMP_BASE && picked === CMP_BASE && base) void compareTwoRevs(base, rev);
@@ -1097,6 +1190,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		showCommitVsCurrent,
 		showCommitDiff,
 		compareTwoRevs,
+		compareBaseWithCurrent,
 		scheduleScrub,
 		switchScrubMode,
 		exitScrub,
@@ -1309,7 +1403,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 																snap.source === "restore";
 															return (
 																<Row
-																	class={`tree-row history-row${isScrubbing() ? " scrubbing" : ""}${snap.pinned ? " pinned" : ""}`}
+																	class={`tree-row history-row${isScrubbing() ? " scrubbing" : ""}${snap.pinned ? " pinned" : ""}${otherBase() ? " comparing-other" : ""}`}
 																	key={rev().key}
 																	selected={isBase() || isScrubbing()}
 																	title={`${sourceTitle(snap)}${sub() ? ` (${sub()})` : ""}\n${when(snap.time)} · ${size(snap.size)}\n${
@@ -1368,7 +1462,6 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 																	</span>
 																	<span
 																		class="history-row-acts"
-																		style={otherBase() ? { display: "inline-flex" } : undefined}
 																		onClick={(e) => e.stopPropagation()}
 																	>
 																		<Show
@@ -1436,7 +1529,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 														const isScrubbing = () => scrubKey() === rev().key;
 														return (
 															<Row
-																class={`tree-row history-row history-commit${isScrubbing() ? " scrubbing" : ""}`}
+																class={`tree-row history-row history-commit${isScrubbing() ? " scrubbing" : ""}${otherBase() ? " comparing-other" : ""}`}
 																key={rev().key}
 																selected={isBase() || isScrubbing()}
 																title={`${commit.shortSha} · ${commit.subject}\n${commit.author ? `${commit.author} · ` : ""}${when(commit.time)}\n${
@@ -1472,7 +1565,6 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 																</span>
 																<span
 																	class="history-row-acts"
-																	style={otherBase() ? { display: "inline-flex" } : undefined}
 																	onClick={(e) => e.stopPropagation()}
 																>
 																	<Show

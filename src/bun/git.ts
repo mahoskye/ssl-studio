@@ -2,7 +2,7 @@
 // changed, a file as it was, and the steps of making a commit. Only what
 // stays on this machine: nothing here fetches, pulls or pushes, and nothing
 // rewrites what was committed.
-import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Subprocess } from "bun";
 import { parseStatus, type GitFile, type GitStatus } from "../shared/gitStatus";
@@ -10,7 +10,7 @@ import type { GitActionResult, GitBlameLine, GitBranchesResult, GitBranchInfo, G
 import { decode, looksBinary } from "./encoding";
 
 type Ran = { code: number; out: Uint8Array; err: string; truncated?: boolean };
-type RunOptions = { timeoutMs?: number; maxStdoutBytes?: number; cwd?: string };
+type RunOptions = { timeoutMs?: number; maxStdoutBytes?: number; cwd?: string; guard?: () => void };
 
 /** As many paths as one git command is given. */
 const BATCH = 100;
@@ -116,6 +116,115 @@ export function holdsOwnRepository(path: string): boolean {
 	}
 }
 
+const SKIP_NESTED_GIT_SCAN = new Set(["node_modules", ".ssl-studio", ".hutch"]);
+
+/** Default bounds for the nested-repository scan (F-12): folder depth, directory entries read, repositories reported. */
+export const NESTED_REPO_SCAN_LIMITS: Readonly<NestedRepoScanLimits> = { maxDepth: 12, maxEntries: 2000, maxRepos: 20 };
+export type NestedRepoScanLimits = { maxDepth: number; maxEntries: number; maxRepos: number };
+
+/** What a bounded nested-repository scan found, and whether it stopped before looking at everything (F-12). */
+export type OwnRepositoryScan = { repos: string[]; truncated: boolean };
+
+/** Probes `join(dir, ".git")` distinguishing found, cleanly absent, and unreadable (`EACCES`/`EPERM`) so `0o444` dirs never fail open (C3-P2-3). */
+function probeDotGit(dir: string): "found" | "missing" | "unreadable" {
+	try {
+		lstatSync(join(dir, ".git"));
+		return "found";
+	} catch (e: any) {
+		if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return "missing";
+		return "unreadable";
+	}
+}
+
+/**
+ * Finds directories at or beneath `path` that have their own `.git` entry (the folder itself, or nested
+ * repositories directly or transitively below it). Breadth-first, bounded by depth, entries read, and repositories
+ * reported; never follows symlinks (a `Dirent` for a link is not a directory) and does not descend into a found
+ * repository. `truncated` is true when a bound stopped the walk before every folder was looked at, so a caller can
+ * say the check was incomplete instead of implying nothing is there (ADR 0009).
+ */
+export function scanOwnRepositories(path: string, limits: Partial<NestedRepoScanLimits> = {}): OwnRepositoryScan {
+	const { maxDepth, maxEntries, maxRepos } = { ...NESTED_REPO_SCAN_LIMITS, ...limits };
+	let rootIsDir = false;
+	try {
+		rootIsDir = lstatSync(path).isDirectory();
+	} catch (e: any) {
+		// Only ENOENT/ENOTDIR is a clean "not a directory"; EACCES/EPERM means the folder could not be inspected (C3-1).
+		const missing = e?.code === "ENOENT" || e?.code === "ENOTDIR";
+		return { repos: [], truncated: !missing };
+	}
+	if (!rootIsDir) return { repos: [], truncated: false };
+	const rootProbe = probeDotGit(path);
+	if (rootProbe === "found") return { repos: [path], truncated: false };
+	if (rootProbe === "unreadable") return { repos: [], truncated: true };
+	const found: string[] = [];
+	const queue: { dir: string; depth: number }[] = [{ dir: path, depth: 0 }];
+	let visited = 0;
+	let truncated = false;
+	while (queue.length > 0) {
+		if (visited >= maxEntries || found.length >= maxRepos) {
+			truncated = true;
+			break;
+		}
+		const { dir, depth } = queue.shift()!;
+		let entries;
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			// An unreadable folder was not looked through: the scan is incomplete, never a silent all-clear (D3).
+			truncated = true;
+			continue;
+		}
+		for (let i = 0; i < entries.length; i++) {
+			const d = entries[i]!;
+			if (visited >= maxEntries || found.length >= maxRepos) {
+				truncated = true;
+				break;
+			}
+			visited++;
+			if (d.name === ".git") {
+				found.push(dir);
+				break;
+			}
+			if (SKIP_NESTED_GIT_SCAN.has(d.name) || !d.isDirectory()) continue;
+			const child = join(dir, d.name);
+			const childProbe = probeDotGit(child);
+			if (childProbe === "found") {
+				found.push(child);
+				continue;
+			}
+			if (childProbe === "unreadable") {
+				truncated = true;
+				continue;
+			}
+			if (depth + 1 >= maxDepth) {
+				truncated = true;
+				continue;
+			}
+			queue.push({ dir: child, depth: depth + 1 });
+		}
+		if (truncated) break;
+	}
+	return { repos: found.sort(), truncated };
+}
+
+/**
+ * Returns directory paths at or beneath `path` that have their own `.git` entry (see `scanOwnRepositories`).
+ */
+export function findOwnRepositories(path: string, maxDepth = 12, maxEntries = 2000, maxRepos = 20): string[] {
+	return scanOwnRepositories(path, { maxDepth, maxEntries, maxRepos }).repos;
+}
+
+/**
+ * Whether `path` is itself a nested Git repository OR a directory transitively enclosing one (bounded, non-symlink walk).
+ * Fails closed when the bounded scan is truncated (depth/entry cap or unreadable subfolder) so `gitDiscard`
+ * never silently trashes an unverified subtree that could hold a nested `.git` repository (ADR 0009, C3-1).
+ */
+export function containsOwnRepository(path: string, maxDepth = 12, maxEntries = 2000): boolean {
+	const scan = scanOwnRepositories(path, { maxDepth, maxEntries, maxRepos: 1 });
+	return scan.repos.length > 0 || scan.truncated;
+}
+
 function concatChunks(chunks: Uint8Array[], total: number): Uint8Array {
 	if (chunks.length === 0) return new Uint8Array(0);
 	if (chunks.length === 1) return chunks[0]!;
@@ -169,9 +278,11 @@ async function readStreamCapped(
 /** Resolves a path through symlinks (including missing leaf paths and dangling symlinks) with depth protection. */
 function resolveRealPath(target: string, origPath: string, depth = 0): string {
 	if (depth > MAX_SYMLINK_DEPTH) throw new Error(`outside the git repository: ${origPath}`);
+	let realErr: any = null;
 	try {
 		return realpathSync.native(target);
 	} catch (e: any) {
+		realErr = e;
 		if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR" && e?.code !== "ELOOP" && e?.code !== "EACCES") throw e;
 	}
 	try {
@@ -184,6 +295,7 @@ function resolveRealPath(target: string, origPath: string, depth = 0): string {
 	} catch (e: any) {
 		if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") throw e;
 	}
+	if (realErr?.code === "EACCES") throw realErr;
 	const parent = dirname(target);
 	if (parent === target) return target;
 	const parentReal = resolveRealPath(parent, origPath, depth + 1);
@@ -368,6 +480,11 @@ export class Git {
 		private readonly defaultMaxStdoutBytes = MAX_STDOUT_BYTES,
 	) {}
 
+	/** Returns the last discovered repository top-level synchronously without spawning git (`undefined` if never probed). */
+	peekTop(): string | null | undefined {
+		return this.top;
+	}
+
 	/** Terminates any active git child processes (including Windows trees / POSIX SIGKILL) and prevents new ones from starting. */
 	dispose(): void {
 		this.disposed = true;
@@ -400,6 +517,8 @@ export class Git {
 
 	private async spawn(args: string[], options?: RunOptions): Promise<Ran> {
 		if (this.disposed) throw new Error("git helper has been disposed.");
+		// Synchronous pre-spawn guard (e.g. read-only / closed-workspace check) runs inside the FIFO queue right before spawning (C3-2).
+		options?.guard?.();
 		const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
 		const maxStdoutBytes = options?.maxStdoutBytes ?? this.defaultMaxStdoutBytes;
 		const cwd = options?.cwd ?? this.root;
@@ -504,6 +623,7 @@ export class Git {
 	 * "not in a git repository" until the app was started again, and a folder whose `.git` was removed stayed one.
 	 */
 	async repository(again = false): Promise<string | null> {
+		if (this.disposed) throw new Error("git helper has been disposed.");
 		if (again && this.top !== undefined && this.moved()) {
 			this.top = undefined;
 			this.repoInit = undefined;
@@ -515,11 +635,25 @@ export class Git {
 			this.repoInit = (async () => {
 				try {
 					const ran = await this.run(["rev-parse", "--show-toplevel"]);
-					const rawTop = ran.code === 0 ? text(ran.out).replace(/\r?\n$/, "") : "";
+					if (ran.truncated) throw new Error("git rev-parse output exceeded size limit.");
+					if (ran.code !== 0) {
+						const errText = ran.err.trim();
+						// Only a clean non-repository / bare-repo exit maps to `null` (STATE-02); real git errors
+						// (dubious ownership, corrupt .git, missing binary, timeout, dispose) must surface (ADR 0022, ERR-01, C3-9).
+						if (!errText || /not a git repository|must be run in a work tree/i.test(errText)) {
+							this.prefix = "";
+							this.realTop = null;
+							this.top = null;
+							return null;
+						}
+						throw new Error(errText);
+					}
+					const rawTop = text(ran.out).replace(/\r?\n$/, "");
 					const top = rawTop ? resolve(rawTop) : null;
 					let prefix = "";
 					if (top) {
 						const prefRan = await this.run(["-c", "core.quotePath=false", "rev-parse", "--show-prefix"]);
+						if (prefRan.truncated) throw new Error("git rev-parse output exceeded size limit.");
 						if (prefRan.code === 0) {
 							// Strip only the trailing newline so leading spaces in folder names survive.
 							prefix = text(prefRan.out).replace(/\r?\n$/, "");
@@ -536,11 +670,10 @@ export class Git {
 					this.prefix = prefix;
 					this.top = top;
 					return top;
-				} catch {
-					this.prefix = "";
-					this.realTop = null;
-					this.top = null;
-					return null;
+				} catch (e) {
+					// Never cache a failed probe (timeout, dispose, missing git binary, git error) as "not a repo".
+					this.repoInit = undefined;
+					throw e;
 				}
 			})();
 		}
@@ -847,11 +980,11 @@ export class Git {
 	}
 
 	/** Initializes a new local Git repository in the workspace folder when none encloses it. */
-	async init(): Promise<GitActionResult> {
+	async init(guard?: () => void): Promise<GitActionResult> {
 		if (await this.repository(true)) {
 			return { ok: false, message: "This folder is already inside a Git repository." };
 		}
-		const ran = await this.run(["init"]);
+		const ran = await this.run(["init"], { guard });
 		const msg = (text(ran.out) || ran.err).trim();
 		if (ran.code !== 0) return { ok: false, message: msg || "git init failed." };
 		this.top = undefined;
@@ -994,12 +1127,12 @@ export class Git {
 	}
 
 	/** Puts files into the next commit as they are now: changed, new or gone. */
-	async stage(paths: string[]): Promise<void> {
-		for (const some of await this.batches(paths)) await this.done(["add", "-A", "--", ...some]);
+	async stage(paths: string[], guard?: () => void): Promise<void> {
+		for (const some of await this.batches(paths)) await this.done(["add", "-A", "--", ...some], { guard });
 	}
 
 	/** Takes files out of the next commit, including both sides of staged renames. Their text in the folder stays as it is. */
-	async unstage(paths: string[]): Promise<void> {
+	async unstage(paths: string[], guard?: () => void): Promise<void> {
 		if (!paths.length) return;
 		const top = await this.repository();
 		if (!top) throw new Error("This folder is not in a git repository.");
@@ -1018,15 +1151,15 @@ export class Git {
 		// Before the first commit there is nothing to put the staged file back to: it is only taken out.
 		const how = committed ? ["restore", "--staged", "--"] : ["rm", "--cached", "-r", "-q", "--"];
 		for (let at = 0; at < all.length; at += BATCH) {
-			await this.done([...how, ...all.slice(at, at + BATCH)], { cwd: top });
+			await this.done([...how, ...all.slice(at, at + BATCH)], { cwd: top, guard });
 		}
 	}
 
 	/** Makes a commit of what is staged, with the user's own name and any checks their repository runs. Says what git said. */
-	async commit(message: string): Promise<string> {
+	async commit(message: string, guard?: () => void): Promise<string> {
 		if (!message.trim()) throw new Error("A commit needs a message.");
 		const timeoutMs = this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs;
-		return (await this.done(["commit", "-m", message], { timeoutMs })).split("\n")[0] ?? "";
+		return (await this.done(["commit", "-m", message], { timeoutMs, guard })).split("\n")[0] ?? "";
 	}
 
 	/**
@@ -1037,7 +1170,13 @@ export class Git {
 	 * followed", and the whole folder went to the trash with its own history, as one new file would.
 	 */
 	async follows(path: string): Promise<boolean> {
-		if (holdsOwnRepository(path)) throw new Error(`${basename(path)} is a folder with a git repository of its own, not a file: nothing of it is discarded or moved to the trash from here.`);
+		const scan = scanOwnRepositories(path, { maxRepos: 1 });
+		if (scan.repos.length > 0) {
+			throw new Error(`${basename(path)} is a folder with a git repository of its own, not a file: nothing of it is discarded or moved to the trash from here.`);
+		}
+		if (scan.truncated) {
+			throw new Error(`${basename(path)} could not be fully checked for nested git repositories: nothing of it is discarded or moved to the trash from here.`);
+		}
 		return (await this.done(["ls-files", "-z", "--", await this.here(path)])).length > 0;
 	}
 
@@ -1045,8 +1184,8 @@ export class Git {
 	 * Puts a followed file back to what is staged of it (or to the last commit, with nothing staged): the changes
 	 * in the folder that are not staged are gone. A file removed from the folder comes back.
 	 */
-	async discard(path: string): Promise<void> {
-		await this.done(["restore", "--worktree", "--", await this.here(path)]);
+	async discard(path: string, guard?: () => void): Promise<void> {
+		await this.done(["restore", "--worktree", "--", await this.here(path)], { guard });
 	}
 
 	/** Single-line Git blame attribution (`git blame -L line,line --porcelain -- <rel>`). Null outside a repo or on untracked files. */
@@ -1126,7 +1265,7 @@ export class Git {
 	}
 
 	/** Switches to an existing local Git branch after validating the ref name safely. */
-	async checkout(branch: string): Promise<GitActionResult> {
+	async checkout(branch: string, guard?: () => void): Promise<GitActionResult> {
 		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
 		const clean = branch.trim();
 		if (!isSafeBranchName(clean)) {
@@ -1134,9 +1273,9 @@ export class Git {
 		}
 		const check = await this.run(["show-ref", "--verify", "--quiet", `refs/heads/${clean}`]);
 		if (check.code !== 0) return { ok: false, message: `Local branch "${clean}" was not found.` };
-		let ran = await this.run(["switch", "--no-guess", "--", clean]);
+		let ran = await this.run(["switch", "--no-guess", "--", clean], { guard });
 		if (ran.code !== 0 && /not a git command|unknown option/i.test(ran.err)) {
-			ran = await this.run(["checkout", clean, "--"]);
+			ran = await this.run(["checkout", clean, "--"], { guard });
 		}
 		const msg = (ran.err || text(ran.out)).trim();
 		if (ran.code !== 0) return { ok: false, message: msg || `Could not switch to branch '${clean}'.` };
@@ -1144,7 +1283,7 @@ export class Git {
 	}
 
 	/** Pushes, pops, applies (optionally targeting a validated `stash@{n}` ref), or lists local Git stash entries. */
-	async stash(action: "push" | "pop" | "apply" | "list", message?: string): Promise<GitStashResult> {
+	async stash(action: "push" | "pop" | "apply" | "list", message?: string, guard?: () => void): Promise<GitStashResult> {
 		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
 		if (action === "list") {
 			const ran = await this.run(["stash", "list", "--format=%gd\x1f%gs"]);
@@ -1174,7 +1313,7 @@ export class Git {
 			const args = this.prefix
 				? ["--no-literal-pathspecs", "stash", "push", ...(cleanMsg ? ["-m", cleanMsg] : []), "--", "."]
 				: ["stash", "push", ...(cleanMsg ? ["-m", cleanMsg] : [])];
-			const ran = await this.run(args);
+			const ran = await this.run(args, { guard });
 			const out = (text(ran.out) || ran.err).trim();
 			// A folder in which git follows no file has nothing a stash could hold.
 			if (ran.code !== 0 && this.prefix && /did not match any file/i.test(out)) return { ok: false, message: "No local changes to save." };
@@ -1188,7 +1327,7 @@ export class Git {
 				return { ok: false, message: `Invalid stash reference: ${message}` };
 			}
 			const args = rawRef ? ["stash", action, rawRef] : ["stash", action];
-			const ran = await this.run(args);
+			const ran = await this.run(args, { guard });
 			const out = (text(ran.out) || ran.err).trim();
 			if (ran.code !== 0) return { ok: false, message: (ran.err || text(ran.out)).trim() || `git stash ${action} failed.` };
 			const fallback =

@@ -3,7 +3,7 @@
 // longest-realpath routing, deduplicated walking/watching/searching, and
 // .ssl-workspace / .code-workspace JSONC persistence.
 import { cpSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
-import { basename, dirname, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
 import type { Entry, FileText, SearchHit, Settings, Workspace, WorkspaceFolder } from "../shared/protocol";
 import type { OpenText, SearchOptions } from "../shared/searchPattern";
 import {
@@ -14,7 +14,7 @@ import {
 import { renameReplacing } from "./atomic";
 import { Serial } from "./serial";
 import { atomicWrite, stripUserOnly } from "./settings";
-import { fileKey, heldAcrossPaths, isPathInsideRoot, markProcessOwnWrite, resolveRealPath, WorkspaceFiles } from "./workspace";
+import { fileKey, hasDotGitPathSegment, heldAcrossPaths, isGitMetadataPath, isPathInsideRoot, markProcessOwnWrite, resolveRealPath, WorkspaceFiles } from "./workspace";
 
 const withSep = (p: string) => (p.endsWith(sep) ? p : p + sep);
 const SEARCH_LIMIT = 2000;
@@ -35,6 +35,7 @@ function normCompare(p: string): string {
 }
 
 export class WorkspaceCollection {
+	private _closed = false;
 	/** Overridable only in fault-injection tests to simulate mid-copy / EEXIST races during cross-root operations. */
 	static copyEntries = cpSync;
 	private _folders: ManagedWorkspaceFolder[];
@@ -323,13 +324,33 @@ export class WorkspaceCollection {
 		return this.readOnlyOwner(targetPath) !== null;
 	}
 
-	/** Asserts `targetPath` is inside the workspace AND not in a read-only folder. Returns resolved path. */
-	assertWritable(targetPath: string): string {
+	/** Refuses any path that addresses `.git` metadata inside an open folder (lexically or via symlink target, fail-closed; D5/D6/D7/D8). */
+	assertNotGitMetadata(targetPath: string, action = "modify"): string {
+		const full = this.inside(targetPath);
+		const owner = this.findOwner(full);
+		if (!owner) throw new Error(`outside the workspace: ${targetPath}`);
+		if (isGitMetadataPath(owner.path, owner.realRoot, full)) {
+			throw new Error(`cannot ${action} Git repository metadata (.git)`);
+		}
+		for (const folder of this._folders) {
+			if (folder === owner) continue;
+			if (isGitMetadataPath(folder.path, folder.realRoot, full)) {
+				throw new Error(`cannot ${action} Git repository metadata (.git)`);
+			}
+		}
+		return full;
+	}
+
+	/** Asserts the collection is still open, `targetPath` is inside the workspace, not read-only, and not `.git` metadata. Returns resolved path. */
+	assertWritable(targetPath: string, action = "modify"): string {
+		// A closed (switched-away or disposed) workspace takes no more mutations, including ones queued behind a lock (C3-2b).
+		if (this._closed) throw new Error("Workspace closed or changed.");
 		const full = this.inside(targetPath);
 		const ro = this.readOnlyOwner(full);
 		if (ro) {
 			throw new Error(`"${ro.name}" is marked read-only. Unlock the folder to make changes.`);
 		}
+		this.assertNotGitMetadata(full, action);
 		return full;
 	}
 
@@ -375,40 +396,55 @@ export class WorkspaceCollection {
 	}
 
 	write(path: string, text: string, asText = false, encoding?: string) {
-		this.assertWritable(path);
-		return this.ownerOf(path).files.write(path, text, asText, encoding);
+		const full = this.assertWritable(path, "write");
+		return this.ownerOf(full).files.write(full, text, asText, encoding, () => {
+			this.assertWritable(full, "write");
+		});
 	}
 
 	writeBytes(path: string, bytes: Uint8Array) {
-		this.assertWritable(path);
-		return this.ownerOf(path).files.writeBytes(path, bytes);
+		const full = this.assertWritable(path, "write");
+		return this.ownerOf(full).files.writeBytes(full, bytes, () => {
+			this.assertWritable(full, "write");
+		});
 	}
 
 	writeImage(path: string, base64: string) {
-		this.assertWritable(path);
-		return this.ownerOf(path).files.writeImage(path, base64);
+		const full = this.assertWritable(path, "write");
+		return this.ownerOf(full).files.writeImage(full, base64, () => {
+			this.assertWritable(full, "write");
+		});
 	}
 
-	alone<T>(path: string, work: (write: (text: string, asText?: boolean, encoding?: string) => Promise<{ mtime: number }>) => Promise<T> | T): Promise<T> {
-		this.assertWritable(path);
-		return this.ownerOf(path).files.alone(path, work);
+	alone<T>(path: string, work: (write: (text: string, asText?: boolean, encoding?: string) => Promise<{ mtime: number }>) => Promise<T> | T, action = "modify"): Promise<T> {
+		const full = this.assertWritable(path, action);
+		return this.ownerOf(full).files.alone(full, work, () => {
+			this.assertWritable(full, action);
+		});
 	}
 
 	create(path: string, kind: "file" | "dir") {
-		this.assertWritable(path);
-		return this.ownerOf(path).files.create(path, kind);
+		const full = this.assertWritable(path, "create");
+		return this.ownerOf(full).files.create(full, kind, () => {
+			this.assertWritable(full, "create");
+		});
 	}
 
 	async rename(from: string, to: string): Promise<void> {
-		const srcFull = this.assertWritable(from);
-		const dstFull = this.assertWritable(to);
-		if (this.holdsRoot(srcFull) || this.holdsRoot(dstFull)) {
-			throw new Error("cannot rename a workspace root folder");
-		}
+		const srcFull = this.assertWritable(from, "rename");
+		const dstFull = this.assertWritable(to, "rename");
+		const assertRenameAllowed = () => {
+			this.assertWritable(srcFull, "rename");
+			this.assertWritable(dstFull, "rename");
+			if (this.holdsRoot(srcFull) || this.holdsRoot(dstFull)) {
+				throw new Error("cannot rename a workspace root folder");
+			}
+		};
+		assertRenameAllowed();
 		const srcOwner = this.ownerOf(srcFull);
 		const dstOwner = this.ownerOf(dstFull);
 		if (srcOwner === dstOwner) {
-			return srcOwner.files.rename(srcFull, dstFull);
+			return srcOwner.files.rename(srcFull, dstFull, assertRenameAllowed);
 		}
 		// Cross-folder rename between two writable roots, serialized via shared write locks (`heldAcrossPaths`).
 		const srcKey = fileKey(srcFull);
@@ -419,8 +455,7 @@ export class WorkspaceCollection {
 		await heldAcrossPaths(
 			[srcFull, dstFull],
 			async () => {
-				this.assertWritable(srcFull);
-				this.assertWritable(dstFull);
+				assertRenameAllowed();
 				let exists = false;
 				try {
 					lstatSync(dstFull);
@@ -464,13 +499,22 @@ export class WorkspaceCollection {
 	}
 
 	async copy(from: string, to: string): Promise<void> {
-		// Copying FROM a read-only folder INTO a writable folder is allowed!
-		const srcFull = this.inside(from);
-		const dstFull = this.assertWritable(to);
+		// Copying FROM a read-only folder INTO a writable folder is allowed, but `.git` metadata is never copied (C3-4b, D5, D6).
+		const srcFull = this.assertNotGitMetadata(from, "copy");
+		const dstFull = this.assertWritable(to, "copy");
+		const assertCopyAllowed = () => {
+			if (this._closed) throw new Error("Workspace closed or changed.");
+			this.assertNotGitMetadata(srcFull, "copy");
+			this.assertWritable(dstFull, "copy");
+			if (this.holdsRoot(srcFull) || this.holdsRoot(dstFull)) {
+				throw new Error("cannot copy a workspace root folder");
+			}
+		};
+		assertCopyAllowed();
 		const srcOwner = this.ownerOf(srcFull);
 		const dstOwner = this.ownerOf(dstFull);
 		if (srcOwner === dstOwner) {
-			return srcOwner.files.copy(srcFull, dstFull);
+			return srcOwner.files.copy(srcFull, dstFull, assertCopyAllowed);
 		}
 		const srcKey = fileKey(srcFull);
 		const dstKey = fileKey(dstFull);
@@ -480,8 +524,7 @@ export class WorkspaceCollection {
 		await heldAcrossPaths(
 			[srcFull, dstFull],
 			async () => {
-				this.inside(srcFull);
-				this.assertWritable(dstFull);
+				assertCopyAllowed();
 				let exists = false;
 				try {
 					lstatSync(dstFull);
@@ -516,8 +559,21 @@ export class WorkspaceCollection {
 	}
 
 	async searchScan(query: string, options: SearchOptions, open?: readonly OpenText[]): Promise<{ hits: SearchHit[]; timedOut: boolean; marks?: Record<string, string> }> {
-		if (this._folders.length === 1) {
-			return this._folders[0]!.files.searchScan(query, options, open);
+		const empty = () => (open ? { hits: [] as SearchHit[], timedOut: false, marks: {} as Record<string, string> } : { hits: [] as SearchHit[], timedOut: false });
+		if (this._closed) return empty();
+		// Keep untitled buffers (`!isAbsolute`) and live workspace files, dropping removed-folder absolute paths (C3-P2-D1).
+		const keepOpenPath = (p: string) => !isAbsolute(p) || this.findOwner(p) !== null;
+		const snapshotFolders = [...this._folders];
+		if (snapshotFolders.length === 1) {
+			const only = snapshotFolders[0]!;
+			const filteredOpen = open ? open.filter((o) => typeof o?.path === "string" && keepOpenPath(o.path)) : undefined;
+			const res = await only.files.searchScan(query, options, filteredOpen);
+			if (this._closed || !this._folders.includes(only)) return empty();
+			const singleHits = res.hits.filter((h) => keepOpenPath(h.path));
+			const singleMarks = res.marks
+				? Object.fromEntries(Object.entries(res.marks).filter(([p]) => keepOpenPath(p)))
+				: undefined;
+			return singleMarks ? { hits: singleHits, timedOut: res.timedOut, marks: singleMarks } : { hits: singleHits, timedOut: res.timedOut };
 		}
 		const deadline = performance.now() + WorkspaceFiles.searchTimeoutMs;
 		const seenKeys = new Set<string>();
@@ -525,8 +581,10 @@ export class WorkspaceCollection {
 		const allMarks: Record<string, string> | undefined = open ? {} : undefined;
 		let timedOut = false;
 
-		for (let i = 0; i < this._folders.length; i++) {
-			const folder = this._folders[i]!;
+		// Iterate an immutable snapshot so concurrent `removeFolder()` never index-shifts and skips sibling roots (C3-D7).
+		for (const folder of snapshotFolders) {
+			if (this._closed) return empty();
+			if (!this._folders.includes(folder)) continue;
 			const remaining = Math.max(0, SEARCH_LIMIT - allHits.length);
 			if (remaining <= 0) break;
 			if (performance.now() > deadline) {
@@ -550,6 +608,8 @@ export class WorkspaceCollection {
 				skipOpenScan: true,
 				...(skipDirKeys.size ? { skipDirKeys } : {}),
 			});
+			if (this._closed) return empty();
+			if (!this._folders.includes(folder)) continue;
 			allHits.push(...res.hits);
 			if (allMarks && res.marks) Object.assign(allMarks, res.marks);
 			if (res.timedOut) {
@@ -557,17 +617,27 @@ export class WorkspaceCollection {
 				break;
 			}
 		}
-		// Scan open unsaved texts once after disk roots (matching single-root `[...diskHits, ...unsavedHits]` budget & order).
-		if (!timedOut && open?.length) {
-			const openRes = await this._folders[0]!.files.searchScan(query, { ...options, paths: [] }, open, {
+		if (this._closed) return empty();
+		// Scan open unsaved texts once after disk roots (matching single-root `[...diskHits, ...unsavedHits]` budget & order),
+		// filtering out absolute paths from folders removed before or during any scan await (C3-P2-D1, C3-P3-D2).
+		const scanHost = this._folders[0];
+		const liveOpen = open ? open.filter((o) => typeof o?.path === "string" && keepOpenPath(o.path)) : [];
+		if (!timedOut && liveOpen.length && scanHost && !this._closed) {
+			const openRes = await scanHost.files.searchScan(query, { ...options, paths: [] }, liveOpen, {
 				deadline,
 				limit: 0,
 			});
+			if (this._closed) return empty();
 			allHits.push(...openRes.hits);
 			if (allMarks && openRes.marks) Object.assign(allMarks, openRes.marks);
 			if (openRes.timedOut) timedOut = true;
 		}
-		return allMarks ? { hits: allHits, timedOut, marks: allMarks } : { hits: allHits, timedOut };
+		if (this._closed) return empty();
+		const finalHits = allHits.filter((h) => keepOpenPath(h.path));
+		const finalMarks: Record<string, string> | undefined = allMarks
+			? Object.fromEntries(Object.entries(allMarks).filter(([p]) => keepOpenPath(p)))
+			: undefined;
+		return finalMarks ? { hits: finalHits, timedOut, marks: finalMarks } : { hits: finalHits, timedOut };
 	}
 
 	replaced(path: string, query: string, replacement: string, options: SearchOptions) {
@@ -594,7 +664,13 @@ export class WorkspaceCollection {
 		}
 	}
 
+	/** Whether `close()` ran: a closed collection refuses every mutation (`assertWritable`). */
+	get closed(): boolean {
+		return this._closed;
+	}
+
 	close() {
+		this._closed = true;
 		this._watchCb = undefined;
 		for (const f of this._folders) f.files.close();
 	}
@@ -776,15 +852,35 @@ export class WorkspaceCollection {
 		}
 	}
 
+	/** Central pre-lock & in-lock guard for workspace-file persistence (`saveWorkspaceAs`, settings, folder edits; D9, D11). */
+	private assertWorkspaceFileWritable(filePath: string, action: "save" | "update", forcePersistLock = false, check?: () => void): string {
+		if (this._closed) throw new Error("Workspace closed or changed.");
+		const resolvedFile = resolve(filePath);
+		check?.();
+		if (!forcePersistLock && this.isReadOnly(resolvedFile)) {
+			throw action === "save"
+				? new Error("Cannot save a workspace file inside a read-only folder.")
+				: this.readOnlyWorkspaceFileError();
+		}
+		if (hasDotGitPathSegment(resolvedFile)) {
+			throw new Error(`cannot ${action} Git repository metadata (.git)`);
+		}
+		for (const folder of this._folders) {
+			if (isGitMetadataPath(folder.path, folder.realRoot, resolvedFile)) {
+				throw new Error(`cannot ${action} Git repository metadata (.git)`);
+			}
+		}
+		return resolvedFile;
+	}
+
 	saveWorkspaceFileSettings(nextSettings: Record<string, unknown>): Promise<void> {
 		return this.serializeMutation(async () => {
+			if (this._closed) throw new Error("Workspace closed or changed.");
 			if (!this._workspaceFile) throw new Error("Workspace is not backed by a workspace file.");
-			const filePath = this._workspaceFile;
+			const filePath = this.assertWorkspaceFileWritable(this._workspaceFile, "update");
 			const safeSettings = stripUserOnly(nextSettings);
 			await workspaceFileSaves.run(fileKey(filePath), async () => {
-				if (this.isReadOnly(filePath)) {
-					throw new Error("Workspace file resides in a read-only folder. Unlock the folder before saving workspace settings.");
-				}
+				this.assertWorkspaceFileWritable(filePath, "update");
 				// Preserve latest extras from disk; refuse to overwrite a corrupt workspace file (ERR-07).
 				if (existsSync(filePath)) {
 					let parsed;
@@ -797,6 +893,7 @@ export class WorkspaceCollection {
 					}
 					this._extras = parsed.extras;
 				}
+				this.assertWorkspaceFileWritable(filePath, "update");
 				const text = serializeWorkspaceFile(filePath, this.toWorkspace().folders!, safeSettings as Partial<Settings>, {
 					extras: this._extras,
 					folderExtrasByKey: this._folderExtras,
@@ -808,15 +905,12 @@ export class WorkspaceCollection {
 		});
 	}
 
-	saveWorkspaceAs(targetFilePath: string, workspaceSettings?: Partial<Settings>): Promise<string> {
+	saveWorkspaceAs(targetFilePath: string, workspaceSettings?: Partial<Settings>, check?: () => void): Promise<string> {
 		return this.serializeMutation(async () => {
-			const resolvedFile = resolve(targetFilePath);
+			const resolvedFile = this.assertWorkspaceFileWritable(targetFilePath, "save", false, check);
 			const parentDir = dirname(resolvedFile);
 			if (!existsSync(parentDir) || !statSync(parentDir).isDirectory()) {
 				throw new Error(`Destination folder does not exist: ${parentDir}`);
-			}
-			if (this.isReadOnly(resolvedFile)) {
-				throw new Error("Cannot save a workspace file inside a read-only folder.");
 			}
 			let settingsToWrite: Partial<Settings> = workspaceSettings ? (stripUserOnly(workspaceSettings as Record<string, unknown>) as Partial<Settings>) : {};
 			if (!workspaceSettings && this._workspaceFile) {
@@ -829,6 +923,7 @@ export class WorkspaceCollection {
 				settingsToWrite = stripUserOnly(prev.held) as Partial<Settings>;
 			}
 			await workspaceFileSaves.run(fileKey(resolvedFile), async () => {
+				this.assertWorkspaceFileWritable(resolvedFile, "save", false, check);
 				// Refuse to overwrite an existing corrupt workspace file on disk (ERR-07).
 				if (existsSync(resolvedFile)) {
 					try {
@@ -839,6 +934,7 @@ export class WorkspaceCollection {
 						);
 					}
 				}
+				this.assertWorkspaceFileWritable(resolvedFile, "save", false, check);
 				// Clear cached rawPaths so relative paths compute freshly against the new file directory.
 				this._rawPaths.clear();
 				const text = serializeWorkspaceFile(resolvedFile, this.toWorkspace().folders!, settingsToWrite, {
@@ -855,11 +951,9 @@ export class WorkspaceCollection {
 
 	private async persistIfFileBacked(forcePersistLock = false): Promise<void> {
 		if (!this._workspaceFile) return;
-		const filePath = this._workspaceFile;
-		if (!forcePersistLock && this.isReadOnly(filePath)) {
-			throw this.readOnlyWorkspaceFileError();
-		}
+		const filePath = this.assertWorkspaceFileWritable(this._workspaceFile, "update", forcePersistLock);
 		await workspaceFileSaves.run(fileKey(filePath), async () => {
+			this.assertWorkspaceFileWritable(filePath, "update", forcePersistLock);
 			let settingsOnDisk: Record<string, unknown> = {};
 			if (existsSync(filePath)) {
 				let parsed;
@@ -873,6 +967,7 @@ export class WorkspaceCollection {
 				settingsOnDisk = stripUserOnly(parsed.settings as Record<string, unknown>);
 				this._extras = parsed.extras;
 			}
+			this.assertWorkspaceFileWritable(filePath, "update", forcePersistLock);
 			const text = serializeWorkspaceFile(filePath, this.toWorkspace().folders!, settingsOnDisk as Partial<Settings>, {
 				extras: this._extras,
 				folderExtrasByKey: this._folderExtras,

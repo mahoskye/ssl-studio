@@ -18,7 +18,7 @@ import { renameReplacing } from "./atomic";
 import { dirs, workspaceDir } from "./paths";
 import { projectSettings, readProject } from "./project";
 import { Serial } from "./serial";
-import { assertPathInsideRoot, isPathInsideRoot, resolveRealPath } from "./workspace";
+import { assertPathInsideRoot, hasDotGitPathSegment, isGitMetadataPath, isPathInsideRoot, resolveRealPath } from "./workspace";
 
 /**
  * Settings that control executable paths, remote servers, billing trust, or personal keybindings: never honored from
@@ -217,6 +217,10 @@ function readOnly(path: string): boolean {
  * written and that is the user's to put right: what there is to do next, in the words of what was asked for.
  */
 export async function atomicWrite(named: string, content: string, access: Access = "private", again = "then try again"): Promise<void> {
+	// Never follow a symlink (including dangling symlinks) into `.git` repository metadata (D9).
+	if (hasDotGitPathSegment(named)) {
+		throw new Error("cannot write Git repository metadata (.git)");
+	}
 	// A settings file that is a link (kept in a repository of dotfiles and linked into place) is written where the
 	// link leads. The temporary file renamed over the link's own name left a plain file in its place, and the file
 	// in the repository kept the old settings.
@@ -536,7 +540,12 @@ export class SettingsStore {
 				}
 			}
 			this.assertScopeWritable(scope, path);
-			if (targetRoot) assertPathInsideRoot(targetRoot, path, true);
+			if (targetRoot) {
+				assertPathInsideRoot(targetRoot, path, true);
+				if (isGitMetadataPath(targetRoot, resolveRealPath(targetRoot), path)) {
+					throw new Error("cannot write Git repository metadata (.git)");
+				}
+			}
 			let current: Partial<Settings>;
 			if (isWsFile && this.ctx.readWorkspaceFileSettings) {
 				const res = await this.ctx.readWorkspaceFileSettings();
@@ -619,7 +628,12 @@ export class SettingsStore {
 				}
 			}
 			this.assertScopeWritable(scope, path);
-			if (targetRoot) assertPathInsideRoot(targetRoot, path, true);
+			if (targetRoot) {
+				assertPathInsideRoot(targetRoot, path, true);
+				if (isGitMetadataPath(targetRoot, resolveRealPath(targetRoot), path)) {
+					throw new Error("cannot write Git repository metadata (.git)");
+				}
+			}
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(rawText.trim() ? rawText : "{}");

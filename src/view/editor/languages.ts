@@ -422,23 +422,35 @@ export async function formatFenceInModel(
 	return "changed";
 }
 
+type NonSslFormatResult =
+	| { ok: true; text: string; changed: boolean; notice?: string; path: string; uri: string }
+	| { ok: false; error?: string; notice?: string; path: string; uri: string };
+
+function emitNonSslFormatFeedback(res: NonSslFormatResult): void {
+	if (!res.ok) {
+		lastFormatError = { uri: res.uri, at: Date.now() };
+		if (res.error) formattingHost.onError(res.error, res.path);
+		else if (res.notice) formattingHost.onNotice?.(res.notice);
+		return;
+	}
+	if (res.notice) formattingHost.onNotice?.(res.notice);
+}
+
 async function computeNonSslFormat(
 	model: monaco.editor.ITextModel,
 	indent: { tabSize: number; insertSpaces: boolean },
-): Promise<{ ok: true; text: string; changed: boolean } | { ok: false }> {
-	if (isModelReadOnly(model)) return { ok: true, text: model.getValue(), changed: false };
-	const languageId = model.getLanguageId();
+): Promise<NonSslFormatResult> {
 	const uri = model.uri.toString();
 	const path = model.uri.fsPath || model.uri.path;
-	if (!canFormatNonSsl(languageId, path)) return { ok: true, text: model.getValue(), changed: false };
+	if (isModelReadOnly(model)) return { ok: true, text: model.getValue(), changed: false, path, uri };
+	const languageId = model.getLanguageId();
+	if (!canFormatNonSsl(languageId, path)) return { ok: true, text: model.getValue(), changed: false, path, uri };
 	const whole = model.getValue();
 	// Of an SQL data source the SQL is formatted and what stands above it is left as it is: the directives there
 	// (`:PARAMETERS …;`) are SSL, which no SQL formatter is to be given. One with no detected SQL body tells the user (Q6).
 	const bodyLine = isDataSourceName(path) ? await formattingHost.sqlBodyLine?.(model) : 0;
 	if (bodyLine === undefined) {
-		lastFormatError = { uri, at: Date.now() };
-		formattingHost.onNotice?.(`${baseName(path)} has no detected SQL query body to format as SQL.`);
-		return { ok: false };
+		return { ok: false, notice: `${baseName(path)} has no detected SQL query body to format as SQL.`, path, uri };
 	}
 	const { above, body: text } = splitAtLine(whole, bodyLine);
 	const extra = formattingHost.options(path);
@@ -457,35 +469,30 @@ async function computeNonSslFormat(
 			sqlKeywordCase: extra.sqlKeywordCase,
 		});
 		if (!result.ok) {
-			lastFormatError = { uri, at: Date.now() };
 			// The formatter was given the SQL below the directives: where it names a line, it is that line of the file.
-			formattingHost.onError(linesInFile(result.error, bodyLine), path);
-			return { ok: false };
+			return { ok: false, error: linesInFile(result.error, bodyLine), path, uri };
 		}
 		let finalText = above + result.text;
+		let notice: string | undefined;
 		if (languageId === "markdown") {
 			const embedded = await formatAllMarkdownFences(finalText, path);
 			finalText = embedded.text;
 			if (embedded.skippedErrors.length) {
 				// The document was formatted: only the code block was not, and "Could not format" said the opposite.
 				const blocks = embedded.skippedErrors.length === 1 ? "One code block" : `${embedded.skippedErrors.length} code blocks`;
-				formattingHost.onNotice?.(`${baseName(path)} was formatted. ${blocks} in it could not be: ${embedded.skippedErrors[0]}`);
+				notice = `${baseName(path)} was formatted. ${blocks} in it could not be: ${embedded.skippedErrors[0]}`;
 			} else if (embedded.skippedSslOffline > 0) {
-				formattingHost.onNotice?.(
-					`Skipped ${embedded.skippedSslOffline} SSL code ${embedded.skippedSslOffline === 1 ? "block" : "blocks"} because the language server is not running.`,
-				);
+				notice = `Skipped ${embedded.skippedSslOffline} SSL code ${embedded.skippedSslOffline === 1 ? "block" : "blocks"} because the language server is not running.`;
 			}
 		}
-		return { ok: true, text: finalText, changed: finalText !== whole };
+		return { ok: true, text: finalText, changed: finalText !== whole, notice, path, uri };
 	} catch (err: any) {
 		// If the backend is unreachable for plain JSON, keep the local zero-dependency JSON formatter working.
 		if (languageId === "json" && !isJsoncPath(path) && !/\.plan\.json$/i.test(path)) {
 			const fallback = formatJson(text, indent.insertSpaces ? " ".repeat(indent.tabSize) : "\t");
-			if (fallback !== null) return { ok: true, text: fallback, changed: fallback !== text };
+			if (fallback !== null) return { ok: true, text: fallback, changed: fallback !== text, path, uri };
 		}
-		lastFormatError = { uri, at: Date.now() };
-		formattingHost.onError(String(err?.message ?? err), path);
-		return { ok: false };
+		return { ok: false, error: String(err?.message ?? err), path, uri };
 	}
 }
 
@@ -496,6 +503,7 @@ export async function formatNonSslModel(model: monaco.editor.ITextModel): Promis
 	const opts = model.getOptions();
 	const res = await computeNonSslFormat(model, { tabSize: opts.tabSize, insertSpaces: opts.insertSpaces });
 	if (model.isDisposed() || model.getVersionId() !== version || isModelReadOnly(model)) return "unchanged";
+	emitNonSslFormatFeedback(res);
 	if (!res.ok) return "error";
 	if (!res.changed) return "unchanged";
 	const edits = minimalWholeEdits(model, res.text);
@@ -514,6 +522,7 @@ export async function provideNonSslDocumentFormattingEdits(
 	const version = model.getVersionId();
 	const res = await computeNonSslFormat(model, options);
 	if (model.isDisposed() || model.getVersionId() !== version || isModelReadOnly(model)) return [];
+	emitNonSslFormatFeedback(res);
 	if (!res.ok || !res.changed) return [];
 	return minimalWholeEdits(model, res.text);
 }
@@ -527,6 +536,7 @@ export async function provideNonSslRangeFormattingEdits(
 	const version = model.getVersionId();
 	const res = await computeNonSslFormat(model, options);
 	if (model.isDisposed() || model.getVersionId() !== version || isModelReadOnly(model)) return [];
+	emitNonSslFormatFeedback(res);
 	if (!res.ok || !res.changed) return [];
 	return (linesFromFormatted(model, res.text, selectedLines(range)) ?? []).map((e) => ({ range: e.range, text: e.text ?? "" }));
 }

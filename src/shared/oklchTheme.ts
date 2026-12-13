@@ -307,6 +307,7 @@ export function generateOklchTheme(tone: ThemeTone, material: ThemeMaterial): Ge
 	const lineNumActive = safeFgOnAll(edDark ? 0.80 : 0.34, edC * 0.5, edH, editorSurfaces, 6.5);
 	const editorAccent = safeFgOnAll(edDark ? 0.75 : 0.46, m.accC, m.accH, editorSemanticSurfaces, 4.65);
 	const editorAccentFg = pickAccentFg(editorAccent);
+	const editorButton = isSplit ? safeButton(editorAccent, m.accC, m.accH, false) : button;
 	const editorInputBorder = safeFgOnAll(edDark ? 0.50 : 0.56, edC * 0.85, edH, editorSemanticSurfaces, 3.15);
 	const editorOk = isSplit ? safeFgOnAll(0.45, 0.13, 148, editorSemanticSurfaces, 4.65) : ok;
 	const editorWarning = isSplit ? safeFgOnAll(0.50, 0.13, 78, editorSemanticSurfaces, 4.65) : warning;
@@ -465,9 +466,14 @@ export function generateOklchTheme(tone: ThemeTone, material: ThemeMaterial): Ge
 		"editorBracketHighlight.unexpectedBracket.foreground": editorError,
 		"button.background": button.bg,
 		"button.foreground": button.fg,
-		"input.background": inputBg,
-		"input.foreground": inputFg,
-		"input.border": inputBorder,
+		"input.background": isSplit ? editorBg : inputBg,
+		"input.foreground": isSplit ? editorFg : inputFg,
+		"input.border": isSplit ? editorInputBorder : inputBorder,
+		"input.placeholderForeground": isSplit ? editorMuted : muted,
+		"inputOption.activeBackground": editorButton.bg,
+		"inputOption.activeForeground": editorButton.fg,
+		"inputOption.activeBorder": isSplit ? editorAccent : accent,
+		"inputOption.hoverBackground": isSplit ? lineHl : hover,
 		"list.hoverBackground": hover,
 		"list.activeSelectionBackground": selected,
 		"list.activeSelectionForeground": strongFg,

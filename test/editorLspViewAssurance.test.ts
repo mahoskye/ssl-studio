@@ -5,12 +5,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createRoot, flush, snapshot } from "solid-js";
-import { contrast } from "../src/shared/contrast";
+import { createRoot, createSignal, flush, snapshot } from "solid-js";
+import { contrast, luminance } from "../src/shared/contrast";
 import { fixedSqlDialectFor } from "../src/shared/format";
 import { MENU_BAR } from "../src/shared/menuBar";
 import { generateOklchTheme } from "../src/shared/oklchTheme";
 import { DEFAULT_SETTINGS, type BackendEvents, type Settings } from "../src/shared/protocol";
+import { type DialogOverlay, DialogQueue } from "../src/view/dialogQueue";
 
 // --- 3-OS Alphabetical CI isolated headless browser & Monaco shims (D5) ---
 const GLOBAL_KEYS = [
@@ -162,12 +163,14 @@ const parseUri = (raw: string) => {
 const fakeModels = new Map<string, any>();
 const formattingProviders = new Map<string, any>();
 const rangeFormattingProviders = new Map<string, any>();
+const renameProviders = new Map<string, any>();
 const hoverProviders = new Map<string, any[]>();
 const definitionProviders = new Map<string, any[]>();
 const completionProviders = new Map<string, any[]>();
 const codeLensProviders = new Map<string, any[]>();
 const definedThemes = new Map<string, any>();
 const createdEditors: any[] = [];
+let fakeKeybindingItems: any[] = [];
 
 function createFakeEditor(initialOptions: Record<string, any> = {}) {
 	let model: any = initialOptions.model ?? null;
@@ -248,6 +251,9 @@ function createFakeEditor(initialOptions: Record<string, any> = {}) {
 		getScrollHeight: () => 600,
 		getDomNode: () => makeDummyEl("div"),
 		getContainerDomNode: () => makeDummyEl("div"),
+		_standaloneKeybindingService: {
+			getKeybindings: () => fakeKeybindingItems,
+		},
 		hasTextFocus: () => true,
 		focus: () => {},
 		layout: () => {},
@@ -466,6 +472,10 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 			rangeFormattingProviders.set(lang, provider);
 			return { dispose() {} };
 		},
+		registerRenameProvider: (lang: string, provider: any) => {
+			renameProviders.set(lang, provider);
+			return { dispose() {} };
+		},
 		registerHoverProvider: (lang: string, provider: any) => {
 			const list = hoverProviders.get(lang) ?? [];
 			list.push(provider);
@@ -525,26 +535,58 @@ for (const lang of [
 	mock.module(`monaco-editor/languages/definitions/${lang}/register`, () => ({}));
 }
 
+// Isolate dialogs.tsx with a real FIFO DialogQueue.unified export set so 3-OS alphabetical CI
+// never collides with sibling view test files (C3-14), while keeping test handler overrides ergonomic.
+const [viewDialogOverlay, setViewDialogOverlay] = createSignal<DialogOverlay | null>(null);
+const viewDialogQueue = DialogQueue.unified(setViewDialogOverlay);
+const currentDialogOverlay = () => viewDialogOverlay();
+const finishDialogOverlay = (overlay: DialogOverlay, value: any) => viewDialogQueue.finishOverlay(overlay, value);
+function drainDialogQueue() {
+	for (let i = 0; i < 32; i++) {
+		const active = currentDialogOverlay();
+		if (!active) break;
+		finishDialogOverlay(active, null);
+		flush();
+	}
+}
+
 let askCalls: { prompt: string; initial?: string }[] = [];
-let askHandler: (prompt: string, initial?: string) => string | null = () => null;
-let chooseHandler: (prompt: string, options?: string[]) => string | null = () => null;
+let askHandler: (prompt: string, initial?: string) => string | null | Promise<string | null> = () => null;
+let chooseHandler: (prompt: string, options?: string[]) => string | null | Promise<string | null> = () => null;
+let quickPickHandler: ((options: any) => any) | null = null;
 mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
+	currentDialogOverlay,
+	finishDialogOverlay,
+	Dialogs: () => null,
+	FileBrowserModal: () => null,
 	ask: async (prompt: string, initial?: string) => {
 		askCalls.push({ prompt, initial });
 		return askHandler(prompt, initial);
 	},
 	choose: async (prompt: string, options?: string[]) => chooseHandler(prompt, options),
-	quickPick: async () => null,
-	quickPickMany: async () => null,
-	browseWorkspaceFile: async () => null,
+	quickPick: async (options?: any) => (quickPickHandler ? quickPickHandler(options) : null),
+	quickPickMany: async (options?: any) => (quickPickHandler ? quickPickHandler(options) : null),
+	browseWorkspaceFile: async (options?: any) => viewDialogQueue.browseWorkspaceFile({ ...options, exclude: new Set(options?.exclude ?? []) }),
 }));
 
 const { connect } = await import("../src/view/backend");
-const { runCommand } = await import("../src/view/commands");
+const { resolveCommandKey, runCommand } = await import("../src/view/commands");
 const { CenterTabStrip } = await import("../src/view/editor/CenterTabStrip");
-const { clearEditorViewStates, EditorGroup, editors, pickSqlDialectFor } = await import("../src/view/editor/EditorGroup");
-const { liveKeysNow } = await import("../src/view/editor/editorKeys");
+const { clearEditorViewStates, EditorGroup, editors, folioDialectIndicator, pickSqlDialectFor } = await import("../src/view/editor/EditorGroup");
+const {
+	editorKeysOf,
+	editorTakesKey,
+	liveKeysNow,
+	liveTakesKey,
+	markdownCommandOn,
+	markdownKeysNow,
+	normalizeGlobalKeyForPlatform,
+	readEditorKeys,
+	resetEditorKeysForTest,
+	shellCommandOn,
+} = await import("../src/view/editor/editorKeys");
 const { FileView, markdownEmbedFor } = await import("../src/view/editor/FileView");
+const { pickLanguageMode } = await import("../src/view/editor/languagePicker");
 const {
 	formatFenceInModel,
 	formatNonSslModel,
@@ -554,19 +596,21 @@ const {
 const { cycleRegionColor, REGION_PALETTE, regionColor } = await import("../src/view/editor/regions");
 const { closeReview } = await import("../src/view/editor/Review");
 const schemaHoverUrl = "../src/view/editor/schemaHover.ts";
-const { getSchemaHoverProviders } = (await import(`${schemaHoverUrl}?editorLspReal`)) as typeof import("../src/view/editor/schemaHover");
+const { getSchemaHoverProviders, openSchemaAtCursor } = (await import(`${schemaHoverUrl}?editorLspReal`)) as typeof import("../src/view/editor/schemaHover");
 const { LEGEND, semanticRules, translateTokens } = await import("../src/view/editor/semantic");
 const { packTabs, unpackTabs } = await import("../src/view/editor/sessionTabs");
 const { toggleSslComment } = await import("../src/view/editor/sslComments");
 const { installFormatterIndent } = await import("../src/view/editor/sslIndent");
 const { tabLabels } = await import("../src/view/editor/tabs");
 const { resetGrammarForTest } = await import("../src/view/editor/textmate");
+const { bindable, defaultKeysForPlatform, effectiveKeys, keysOf } = await import("../src/view/keys");
 const { FORMAT_WHOLE_UP_TO, minimalReplace, typedLead } = await import("../src/view/lsp/edits");
 const {
 	completionContext,
 	diagnostics,
 	lspAnswering,
 	publishFindings,
+	registerProviders,
 	renameFailure,
 	renameRefusal,
 	session,
@@ -574,7 +618,9 @@ const {
 	WORKSPACE_SYMBOL_CAP,
 } = await import("../src/view/lsp/session");
 const { itemsOf, MenuBar } = await import("../src/view/MenuBar");
+const { applyGlobalShortcutRebind, planEditorShortcutConflict, planGlobalShortcutConflict } = await import("../src/view/Settings");
 const {
+	addWorkspaceFolder,
 	applySqlDialectForPath,
 	closeTab,
 	documents,
@@ -586,6 +632,8 @@ const {
 	loadSettings,
 	newUntitled,
 	openFile,
+	removeWorkspaceFolder,
+	reopenClosedTab,
 	restoreTabs,
 	save,
 	saveAll,
@@ -654,6 +702,7 @@ let hadLoc = false;
 let savedWS: typeof globalThis.WebSocket;
 let savedLoc: unknown;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const mockSettingsReply = () => ({ effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, problems: [] });
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, rel), "utf8").replace(/\r\n/g, "\n");
 
 /** Captures Solid 2.0.3 dev runtime diagnostics during live createRoot mounts. */
@@ -718,9 +767,11 @@ async function disconnectRpc() {
 }
 
 function resetView() {
+	drainDialogQueue();
 	closeReview();
 	resetGrammarForTest();
 	clearEditorViewStates();
+	fakeKeybindingItems = [];
 	for (const doc of [...documents.values()]) doc.model?.dispose?.();
 	documents.clear();
 	fakeModels.clear();
@@ -733,6 +784,7 @@ function resetView() {
 	askCalls = [];
 	askHandler = () => null;
 	chooseHandler = () => null;
+	quickPickHandler = null;
 	rpcHandler = () => null;
 	setState((s) => {
 		s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: false }] };
@@ -1002,8 +1054,8 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 		expect(msg).not.toContain("untitled:");
 	});
 
-	test("[REQ-23] [KNOB-03] B8: Folio header displays fixed non-switchable dialect indicator for .pks/.pkb/.pls/.pgsql/.mysql files", () => {
-		// Verify all 5 fixed-dialect extensions and explicit language IDs vs switchable generic .sql.
+	test("[REQ-23] [KNOB-03] B8: Folio dialect indicator renders fixed read-only badge for .pks/.pkb/.pls/.pgsql/.mysql and switchable control for generic .sql / SQL .ds", async () => {
+		// Verify all 5 fixed-dialect extensions and explicit language IDs vs switchable generic .sql via EditorGroup's real helper.
 		expect(fixedSqlDialectFor("/ws/pkg.pks", "sql")).toBe("plsql");
 		expect(fixedSqlDialectFor("/ws/pkg.pkb", "sql")).toBe("plsql");
 		expect(fixedSqlDialectFor("/ws/proc.pls", "sql")).toBe("plsql");
@@ -1014,22 +1066,53 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 		expect(fixedSqlDialectFor("/ws/generic.sql", "sql")).toBeNull();
 		expect(fixedSqlDialectFor("/ws/Orders.ds", "sql")).toBeNull();
 
-		// Verify EditorGroup.tsx renders a non-interactive <span class="folio-btn folio-dialect-btn is-fixed"> (no chevron-down)
-		// for fixed dialects, and keeps the switchable <button> with chevron-down + applySqlDialectForPath in the fallback.
-		const src = readSrc("../src/view/editor/EditorGroup.tsx");
-		expect(src).toContain("fixedSqlDialectFor");
-		expect(src).toContain("applySqlDialectForPath");
-		const fixedBlock = src.slice(src.indexOf("<Show when={isSql()}>"), src.indexOf("<Show when={canFormat()}>"));
-		const fixedIdx = fixedBlock.indexOf('class="folio-btn folio-dialect-btn is-fixed"');
-		expect(fixedIdx).toBeGreaterThan(0);
-		const fixedBranch = fixedBlock.slice(fixedIdx);
-		const switchableBranch = fixedBlock.slice(0, fixedIdx);
-		expect(switchableBranch).toContain("<button");
-		expect(switchableBranch).toContain("chevron-down");
-		expect(switchableBranch).toContain('aria-haspopup="menu"');
-		expect(fixedBlock.slice(fixedIdx - 30, fixedIdx)).toContain("<span");
-		expect(fixedBranch).not.toContain("chevron-down");
-		expect(fixedBranch).not.toContain("aria-haspopup");
+		const pgInd = folioDialectIndicator("/ws/q.pgsql", "pgsql", "tsql");
+		expect(pgInd.fixed).toBe(true);
+		expect(pgInd.id).toBe("postgresql");
+		expect(pgInd.title).toContain("fixed by file type");
+		const plInd = folioDialectIndicator("/ws/pkg.pks", "sql", "tsql");
+		expect(plInd.fixed).toBe(true);
+		expect(plInd.id).toBe("plsql");
+		const genericInd = folioDialectIndicator("/ws/generic.sql", "sql", "tsql");
+		expect(genericInd.fixed).toBe(false);
+		expect(genericInd.id).toBe("tsql");
+		expect(genericInd.title).toContain("Click to switch");
+
+		// Behavioral guard: pickSqlDialectFor refuses fixed-dialect files without even opening the menu!
+		let pickerOpened = 0;
+		expect(
+			await pickSqlDialectFor("/ws/q.pgsql", "postgresql", { x: 0, y: 0 }, async () => {
+				pickerOpened++;
+				return "MySQL";
+			}),
+		).toBe(false);
+		expect(pickerOpened).toBe(0);
+
+		// Behavioral Solid 2.0.3 live mount for both fixed-dialect and switchable SQL tabs with zero runtime diagnostics.
+		rpcHandler = (method) => {
+			if (method === "read") return { text: "SELECT 1;\n", mtime: 1, encoding: "utf-8" };
+			if (method === "linksTo") return [];
+			if (method === "settings") return mockSettingsReply();
+			return null;
+		};
+		await openFile("/ws/q.pgsql");
+		await openFile("/ws/generic.sql");
+		const diags = await captureSolidDiagnostics(() => {
+			const dispose = createRoot((d) => {
+				EditorGroup({ index: 0 });
+				return d;
+			});
+			try {
+				flush();
+				setState((s) => {
+					s.groups[0]!.active = "/ws/q.pgsql";
+				});
+				flush();
+			} finally {
+				dispose();
+			}
+		});
+		expect(diags).toEqual([]);
 	});
 
 	test("[REQ-23] [KNOB-10] [CTR-12] B9: cycleRegionColor guards read-only workspace settings instead of attempting a failing workspace write", async () => {
@@ -1711,7 +1794,7 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 		expect(notSaved.some((n) => n.path === untitled && n.asks)).toBe(true);
 	});
 
-	test("[REQ-22] [REQ-23] [REQ-24] [KNOB-06] [KNOB-10] [ERR-07] [ERR-14] Regions palette, tab labels, sessionTabs, display knobs, schemaHover/copyForDesigner, partial MD fence & disposed guards", async () => {
+	test("[REQ-22] [REQ-23] [REQ-24] [KNOB-10] [ERR-07] [ERR-14] Regions palette, tab labels, sessionTabs, schemaHover/copyForDesigner, partial MD fence & disposed guards", async () => {
 		// KNOB-10: regions palette hash determinism & writable cycling +1/-1.
 		let lastSavedColors: Record<string, string> | undefined;
 		rpcHandler = (method, args) => {
@@ -2790,6 +2873,1112 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 			expect(Object.keys(macKeys).some((k) => k.startsWith("cmd+"))).toBe(true);
 		} finally {
 			(globalThis as any).navigator = origNav;
+		}
+	});
+});
+
+describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3-2, C3-4..C3-8, C3-11..C3-13", () => {
+	beforeAll(connectRpc);
+	afterAll(disconnectRpc);
+	beforeEach(resetView);
+
+	test("[REQ-03] [REQ-06] [STATE-01] [CTR-04] C3-1: addWorkspaceFolder, removeWorkspaceFolder, and setPrimaryFolder initialize restarted LSP with updated rootUri/workspaceFolders and never didOpen removed-folder tabs", async () => {
+		const folderA = "/ws/alpha";
+		const folderB = "/ws/beta";
+		const fileA = `${folderA}/Main.ssl`;
+		const fileB = `${folderB}/Helper.ssl`;
+		const wsA = { root: folderA, name: "alpha", folders: [{ path: folderA, name: "alpha", primary: true, readOnly: false }] };
+		const wsAB = {
+			root: folderA,
+			name: "alpha",
+			folders: [
+				{ path: folderA, name: "alpha", primary: true, readOnly: false },
+				{ path: folderB, name: "beta", primary: false, readOnly: false },
+			],
+		};
+		const wsBA = {
+			root: folderB,
+			name: "beta",
+			folders: [
+				{ path: folderB, name: "beta", primary: true, readOnly: false },
+				{ path: folderA, name: "alpha", primary: false, readOnly: false },
+			],
+		};
+
+		const sentLsp: any[] = [];
+		const respondInit = (id: unknown) => {
+			pushed(
+				"lsp",
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id,
+					result: {
+						serverInfo: { name: "starlims-lsp", version: "0.33.1" },
+						capabilities: { experimental: { ssl: { lexicalTokens: 1, syntaxTree: 1, callGraph: 1 } } },
+					},
+				}),
+			);
+		};
+
+		rpcHandler = (method, args) => {
+			if (method === "read") return { text: ":PROCEDURE Run;\n:ENDPROC;\n", mtime: 1, encoding: "utf-8" };
+			if (method === "settings") return mockSettingsReply();
+			if (method === "project") return null;
+			if (method === "recent") return [];
+			if (method === "lspSend") {
+				const msg = JSON.parse(String(args[0]));
+				sentLsp.push(msg);
+				if (msg.method === "initialize") queueMicrotask(() => respondInit(msg.id));
+				return null;
+			}
+			// Simulate real backend.ts syncLiveMutation: emit workspaceChanged("mutation") -> lspState("stopped") -> lspState("running") BEFORE RPC resolves!
+			if (method === "addWorkspaceFolder") {
+				pushed("workspaceChanged", { workspace: wsAB, reason: "mutation" });
+				pushed("lspState", { state: "stopped" });
+				pushed("lspState", { state: "running" });
+				return wsAB;
+			}
+			if (method === "setWorkspaceFolderOptions") {
+				pushed("workspaceChanged", { workspace: wsBA, reason: "mutation" });
+				pushed("lspState", { state: "stopped" });
+				pushed("lspState", { state: "running" });
+				return wsBA;
+			}
+			if (method === "removeWorkspaceFolder") {
+				pushed("workspaceChanged", { workspace: wsA, reason: "mutation" });
+				pushed("lspState", { state: "stopped" });
+				pushed("lspState", { state: "running" });
+				return wsA;
+			}
+			return null;
+		};
+
+		setState((s) => {
+			s.workspace = wsA;
+			s.lsp = { state: "running" };
+		});
+		flush();
+		session.setRoot(wsA.root, wsA.folders);
+		await session.ensureStarted(wsA.root, wsA.folders);
+		await openFile(fileA);
+
+		// 1. addWorkspaceFolder(folderB) -> new initialize MUST carry BOTH alpha & beta!
+		sentLsp.length = 0;
+		await addWorkspaceFolder(folderB);
+		await sleep(25);
+		const addInit = sentLsp.find((m) => m.method === "initialize");
+		expect(addInit).toBeDefined();
+		expect(addInit.params.rootUri).toBe(makeUri("file", folderA).toString());
+		expect(addInit.params.workspaceFolders.map((f: any) => f.uri)).toEqual([
+			makeUri("file", folderA).toString(),
+			makeUri("file", folderB).toString(),
+		]);
+
+		// Open a clean tab in folderB before promoting / removing.
+		await openFile(fileB);
+
+		// 2. setPrimaryFolder(folderB) -> new initialize MUST carry rootUri = folderB and folderB first!
+		sentLsp.length = 0;
+		expect(await setPrimaryFolder(folderB)).toBe(true);
+		await sleep(25);
+		const primaryInit = sentLsp.find((m) => m.method === "initialize");
+		expect(primaryInit).toBeDefined();
+		expect(primaryInit.params.rootUri).toBe(makeUri("file", folderB).toString());
+		expect(primaryInit.params.workspaceFolders[0].uri).toBe(makeUri("file", folderB).toString());
+
+		// 3. removeWorkspaceFolder(folderB) -> new initialize MUST carry ONLY folderA AND MUST NOT didOpen removed fileB!
+		setState((s) => {
+			s.workspace = wsAB;
+		});
+		flush();
+		session.setRoot(wsAB.root, wsAB.folders);
+		sentLsp.length = 0;
+		expect(await removeWorkspaceFolder(folderB)).toBe(true);
+		await sleep(25);
+		const remInit = sentLsp.find((m) => m.method === "initialize");
+		expect(remInit).toBeDefined();
+		expect(remInit.params.rootUri).toBe(makeUri("file", folderA).toString());
+		expect(remInit.params.workspaceFolders.map((f: any) => f.uri)).toEqual([makeUri("file", folderA).toString()]);
+		const reopenedUris = sentLsp.filter((m) => m.method === "textDocument/didOpen").map((m) => m.params.textDocument.uri);
+		expect(reopenedUris).toContain(makeUri("file", fileA).toString());
+		expect(reopenedUris).not.toContain(makeUri("file", fileB).toString());
+	});
+
+	test("[REQ-07] [REQ-23] C3-2: applyTheme defines Split Warm Monaco inputbox & active toggle tokens with light editor polarity while keeping dark chrome menu border", () => {
+		const splitTheme = generateOklchTheme("split", "walnut");
+		applyTheme(splitTheme as any);
+		const defined = definedThemes.get("studio");
+		expect(defined).toBeDefined();
+		expect(defined.base).toBe("vs");
+		const c = defined.colors as Record<string, string>;
+		expect(luminance(c["input.background"]!)).toBeGreaterThan(0.5);
+		expect(contrast(c["input.foreground"]!, c["input.background"]!)).toBeGreaterThanOrEqual(4.5);
+		expect(contrast(c["input.placeholderForeground"]!, c["input.background"]!)).toBeGreaterThanOrEqual(4.5);
+		expect(contrast(c["inputOption.activeForeground"]!, c["inputOption.activeBackground"]!)).toBeGreaterThanOrEqual(4.5);
+		expect(contrast(c["input.border"]!, c["input.background"]!)).toBeGreaterThanOrEqual(3.0);
+		// Right-click menu sits on dark chrome sideBar.background so menu.border keeps dark-chrome studio.inputBorder!
+		expect(c["menu.border"]).toBe(splitTheme.studio.inputBorder);
+	});
+
+	test("[REQ-17] [KNOB-07] C3-4: macOS shellOn resolves cross-platform ctrl+ shell bindings for cmd+ editor chords while honoring user overrides and ADR 0034", () => {
+		const origNav = (globalThis as any).navigator;
+		try {
+			(globalThis as any).navigator = { platform: "MacIntel", clipboard: { writeText: async () => {} } };
+			resetEditorKeysForTest();
+			// Populate fake Monaco keybinding service with real macOS Cmd bindings for colliding commands.
+			fakeKeybindingItems = [
+				{
+					command: "editor.action.nextMatchFindAction",
+					when: { serialize: () => "editorFocus" },
+					resolvedKeybinding: { getChords: () => [{ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, keyLabel: "G" }] },
+				},
+				{
+					command: "editor.action.previousMatchFindAction",
+					when: { serialize: () => "editorFocus" },
+					resolvedKeybinding: { getChords: () => [{ metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, keyLabel: "G" }] },
+				},
+				{
+					command: "editor.action.joinLines",
+					when: { serialize: () => "editorTextFocus" },
+					resolvedKeybinding: { getChords: () => [{ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, keyLabel: "J" }] },
+				},
+				{
+					command: "editor.action.addSelectionToNextFindMatch",
+					when: { serialize: () => "editorTextFocus" },
+					resolvedKeybinding: { getChords: () => [{ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, keyLabel: "D" }] },
+				},
+			];
+			expect(readEditorKeys()).toBe(true);
+
+			const defaultShellMap = effectiveKeys(defaultKeysForPlatform(true), {});
+			const defaultShell = { map: defaultShellMap, chosen: {} as Record<string, string> };
+
+			// Cmd+G / Cmd+Shift+G MUST yield to shell go-to-line / graph (not hijacked by Monaco!)
+			expect(shellCommandOn("cmd+g", defaultShell, true)).toBe("go-to-line");
+			expect(shellCommandOn("cmd+shift+g", defaultShell, true)).toBe("graph");
+			expect(editorTakesKey(["cmd+g", "ctrl+g"], defaultShell)).toBe(false);
+			expect(editorTakesKey(["cmd+shift+g", "ctrl+shift+g"], defaultShell)).toBe(false);
+			expect(editorKeysOf("editor.action.nextMatchFindAction", defaultShell)).toEqual([]);
+
+			// Cmd+J (joinLines) beats default shell toggle-panel (ADR 0034), AND Cmd+D has no shell conflict.
+			expect(editorTakesKey(["cmd+j", "ctrl+j"], defaultShell)).toBe(true);
+			expect(liveTakesKey(["cmd+j", "ctrl+j"], defaultShell)).toBe(true);
+			expect(editorTakesKey(["cmd+d", "ctrl+d"], defaultShell)).toBe(true);
+
+			// User shell rebind stored cross-platform under "ctrl+j": "save" MUST override Monaco on macOS!
+			const userShellOverrides = { "ctrl+j": "save", "ctrl+d": "save" };
+			const userShell = { map: effectiveKeys(defaultKeysForPlatform(true), userShellOverrides), chosen: userShellOverrides };
+			expect(editorTakesKey(["cmd+j", "ctrl+j"], userShell)).toBe(false);
+			expect(liveTakesKey(["cmd+j", "ctrl+j"], userShell)).toBe(false);
+			expect(editorTakesKey(["cmd+d", "ctrl+d"], userShell)).toBe(false);
+
+			// Physical-Ctrl chords (MAC_PHYSICAL_CTRL_KEYS like "ctrl+-") must NOT alias to "cmd+-": cmd+- stays zoom-out.
+			expect(shellCommandOn("cmd+-", defaultShell, true)).toBe("zoom-out");
+		} finally {
+			resetEditorKeysForTest();
+			fakeKeybindingItems = [];
+			(globalThis as any).navigator = origNav;
+		}
+	});
+
+	test("[REQ-03] [REQ-05] [CTR-12] [STATE-09] [ERR-14] C3-5: stale ensureModel, reopenClosedTab, and provideRenameEdits abort cleanly on workspace reset, null target, or mid-rename RO lock", async () => {
+		const ws1 = { root: "/ws1", name: "ws1", folders: [{ path: "/ws1", name: "ws1", primary: true, readOnly: false }] };
+		const ws2 = { root: "/ws2", name: "ws2", folders: [{ path: "/ws2", name: "ws2", primary: true, readOnly: false }] };
+
+		// 1. ensureModel mid-read workspace reset returns null and never leaks a zombie doc or sends didOpen!
+		let resolveRead!: (v: any) => void;
+		const sentLsp: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "read") return new Promise((r) => (resolveRead = r));
+			if (method === "settings") return mockSettingsReply();
+			if (method === "project") return null;
+			if (method === "lspState") return { state: "stopped" };
+			if (method === "recent") return [];
+			if (method === "unsavedKept") return [];
+			if (method === "lspSend") {
+				sentLsp.push(JSON.parse(String(args[0])));
+				return null;
+			}
+			return null;
+		};
+		setState((s) => {
+			s.workspace = ws1;
+		});
+		flush();
+		const ensurePromise = session.ensureModel(makeUri("file", "/ws1/Target.ssl").toString());
+		await sleep(5);
+		await handleRemoteWorkspaceChange(ws2, "reset");
+		resolveRead({ text: ":PROCEDURE Target;\n:ENDPROC;\n", mtime: 1, encoding: "utf-8" });
+		expect(await ensurePromise).toBeNull();
+		expect(documents.has("/ws1/Target.ssl")).toBe(false);
+		expect(sentLsp.some((m) => m.method === "textDocument/didOpen" && m.params?.textDocument?.uri?.includes("Target.ssl"))).toBe(false);
+
+		// 2. reopenClosedTab mid-read workspace reset leaks zero models and opens zero tabs!
+		setState((s) => {
+			s.workspace = ws1;
+		});
+		flush();
+		rpcHandler = (method) => {
+			if (method === "read") return { text: ":RETURN 1;\n", mtime: 1, encoding: "utf-8" };
+			if (method === "settings") return mockSettingsReply();
+			if (method === "project") return null;
+			if (method === "lspState") return { state: "stopped" };
+			if (method === "recent") return [];
+			if (method === "unsavedKept") return [];
+			return null;
+		};
+		await openFile("/ws1/Closed.ssl");
+		await closeTab("/ws1/Closed.ssl", 0, { discard: true });
+		expect(documents.has("/ws1/Closed.ssl")).toBe(false);
+
+		let resolveReopenRead!: (v: any) => void;
+		rpcHandler = (method) => {
+			if (method === "read") return new Promise((r) => (resolveReopenRead = r));
+			if (method === "settings") return mockSettingsReply();
+			if (method === "project") return null;
+			if (method === "lspState") return { state: "stopped" };
+			if (method === "recent") return [];
+			if (method === "unsavedKept") return [];
+			return null;
+		};
+		const reopenPromise = reopenClosedTab();
+		await sleep(5);
+		await handleRemoteWorkspaceChange(ws2, "reset");
+		resolveReopenRead({ text: ":RETURN 1;\n", mtime: 1, encoding: "utf-8" });
+		await reopenPromise;
+		expect(documents.has("/ws1/Closed.ssl")).toBe(false);
+		expect(snapshot(state).groups[0]!.tabs).toEqual([]);
+
+		// 3. provideRenameEdits refuses when target ensureModel returns null OR target locks RO mid-await!
+		const notices: string[] = [];
+		registerProviders((msg) => notices.push(msg));
+		const renameProvider = renameProviders.get("ssl");
+		expect(renameProvider).toBeDefined();
+
+		const origRequest = session.request.bind(session);
+		const origEnsure = session.ensureModel;
+		try {
+			setState((s) => {
+				s.workspace = ws1;
+			});
+			flush();
+			const srcModel = createFakeModel(":DECLARE x;\nx := 1;\n", "ssl", makeUri("file", "/ws1/Src.ssl"));
+			const outsideUri = makeUri("file", "/outside/Ghost.ssl").toString();
+
+			// 3a. ensureModel returns null for outside-workspace target -> MUST refuse with 0 edits!
+			(session as any).request = async () => ({
+				changes: {
+					[srcModel.uri.toString()]: [{ range: { start: { line: 0, character: 9 }, end: { line: 0, character: 10 } }, newText: "y" }],
+					[outsideUri]: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, newText: "y" }],
+				},
+			});
+			session.ensureModel = async (u) => (u === outsideUri ? null : srcModel);
+			const resNull = await renameProvider.provideRenameEdits(srcModel, { lineNumber: 1, column: 10 }, "y");
+			expect(resNull.edits).toEqual([]);
+			expect(resNull.rejectReason).toContain("could not open");
+
+			// 3b. Folder locks RO while ensureModel is awaiting -> MUST refuse with 0 edits!
+			const peerUri = makeUri("file", "/ws1/Peer.ssl").toString();
+			(session as any).request = async () => ({
+				changes: {
+					[peerUri]: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, newText: "y" }],
+				},
+			});
+			session.ensureModel = async () => {
+				setState((s) => {
+					s.workspace = { root: "/ws1", name: "ws1", folders: [{ path: "/ws1", name: "ws1", primary: true, readOnly: true }] };
+				});
+				flush();
+				return createFakeModel("x := 1;\n", "ssl", makeUri("file", "/ws1/Peer.ssl"));
+			};
+			const resRo = await renameProvider.provideRenameEdits(srcModel, { lineNumber: 1, column: 10 }, "y");
+			expect(resRo.edits).toEqual([]);
+			expect(resRo.rejectReason).toMatch(/read-only/i);
+		} finally {
+			(session as any).request = origRequest;
+			session.ensureModel = origEnsure;
+		}
+	});
+
+	test("[REQ-11] [REQ-19] [CTR-12] [STATE-03] [STATE-10] C3-6: mid-await RO lock races abort save+formatChanged, SSL format providers, chooseIndentation, chooseLineEnds, and pickLanguageMode", async () => {
+		const path = "/ws/App.ssl";
+		let writeCalls = 0;
+		rpcHandler = (method) => {
+			if (method === "read") return { text: ":DECLARE x;\n", mtime: 1, encoding: "utf-8" };
+			if (method === "write") {
+				writeCalls++;
+				return { mtime: 2, encoding: "utf-8" };
+			}
+			return null;
+		};
+		setState((s) => {
+			s.lsp = { state: "running" };
+			s.settings = { ...structuredClone(DEFAULT_SETTINGS), formatOnSave: true };
+		});
+		flush();
+		await openFile(path);
+		const doc = documents.get(path)!;
+		doc.model.setValue(":DECLARE x;\nx:=1;\n");
+		flush();
+
+		// 1. save() + formatChanged() when folder becomes RO mid-format -> neither mutates buffer nor calls backend.write!
+		const origDocSyms = session.documentSymbols.bind(session);
+		const origFmtDoc = session.formatRangesAsDocument.bind(session);
+		const origReq = session.request.bind(session);
+		try {
+			(session as any).documentSymbols = async () => [];
+			(session as any).formatRangesAsDocument = async () => {
+				setState((s) => {
+					s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: true }] };
+				});
+				flush();
+				return [{ range: new FakeRange(2, 1, 2, 6), text: "x := 1;" }];
+			};
+			expect(await save(path)).toBe(false);
+			expect(writeCalls).toBe(0);
+			expect(doc.model.getValue()).toBe(":DECLARE x;\nx:=1;\n");
+
+			// 2. SSL provideDocumentFormattingEdits & provideDocumentRangeFormattingEdits re-check RO after await!
+			registerProviders();
+			const sslFmt = formattingProviders.get("ssl");
+			const sslRangeFmt = rangeFormattingProviders.get("ssl");
+			expect(sslFmt).toBeDefined();
+			expect(sslRangeFmt).toBeDefined();
+
+			setState((s) => {
+				s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: false }] };
+			});
+			flush();
+			(session as any).request = async () => {
+				setState((s) => {
+					s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: true }] };
+				});
+				flush();
+				return [{ range: { start: { line: 1, character: 0 }, end: { line: 1, character: 5 } }, newText: "x := 1;" }];
+			};
+			expect(await sslFmt.provideDocumentFormattingEdits(doc.model, { tabSize: 4, insertSpaces: false })).toEqual([]);
+
+			setState((s) => {
+				s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: false }] };
+			});
+			flush();
+			expect(await sslRangeFmt.provideDocumentRangeFormattingEdits(doc.model, new FakeRange(1, 1, 2, 6), { tabSize: 4, insertSpaces: false })).toEqual([]);
+		} finally {
+			(session as any).documentSymbols = origDocSyms;
+			(session as any).formatRangesAsDocument = origFmtDoc;
+			(session as any).request = origReq;
+		}
+
+		// 3. chooseIndentation & chooseLineEnds re-check RO after awaiting menu selection!
+		setState((s) => {
+			s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: false }] };
+		});
+		flush();
+		const beforeOpts = doc.model.getOptions();
+		let pushEolCalls = 0;
+		const origPushEol = doc.model.pushEOL.bind(doc.model);
+		doc.model.pushEOL = (seq: number) => {
+			pushEolCalls++;
+			return origPushEol(seq);
+		};
+		await chooseLineEnds(undefined, async () => {
+			setState((s) => {
+				s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: true }] };
+			});
+			flush();
+			return "CRLF: two characters, as on Windows";
+		});
+		expect(pushEolCalls).toBe(0);
+
+		setState((s) => {
+			s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: false }] };
+		});
+		flush();
+		await chooseIndentation(undefined, async (label) => {
+			if (label.startsWith("Indentation")) return "spaces";
+			setState((s) => {
+				s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: true }] };
+			});
+			flush();
+			return "2";
+		});
+		expect(doc.model.getOptions()).toEqual(beforeOpts);
+
+		// 4. pickLanguageMode cancels if workspace resets while QuickPick is open!
+		setState((s) => {
+			s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly: false }] };
+		});
+		flush();
+		let resolvePick!: (v: string | null) => void;
+		quickPickHandler = () => new Promise((r) => (resolvePick = r));
+		const pickPromise = pickLanguageMode();
+		await sleep(5);
+		rpcHandler = (method) => {
+			if (method === "settings") return mockSettingsReply();
+			if (method === "project") return null;
+			if (method === "lspState") return { state: "stopped" };
+			if (method === "recent") return [];
+			if (method === "unsavedKept") return [];
+			return null;
+		};
+		await handleRemoteWorkspaceChange(
+			{ root: "/ws2", name: "ws2", folders: [{ path: "/ws2", name: "ws2", primary: true, readOnly: false }] },
+			"reset",
+		);
+		resolvePick("sql");
+		await pickPromise;
+		expect(doc.model.isDisposed()).toBe(true);
+	});
+
+	test("[REQ-21] C3-7: untitled Save-As preserves Windows UNC (\\\\server\\share\\...) and rooted backslash (\\abs\\...) paths instead of prefixing workspace root", async () => {
+		const writtenPaths: string[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "sizes") return {};
+			if (method === "create") return null;
+			if (method === "write") {
+				writtenPaths.push(String(args[0]));
+				return { mtime: 1, encoding: "utf-8" };
+			}
+			return null;
+		};
+
+		// 1. Windows UNC path must never be prefixed with /ws/...
+		const u1 = newUntitled(0, "ssl");
+		askHandler = () => "\\\\fileserver\\lims\\Out.ssl";
+		expect(await save(u1)).toBe(true);
+		expect(writtenPaths.at(-1)).toBe("\\\\fileserver\\lims\\Out.ssl");
+
+		// 2. Rooted backslash path under a Windows drive workspace root resolves to that drive root (C:\abs\Out.ssl), not C:\ws\abs\Out.ssl!
+		setState((s) => {
+			s.workspace = { root: "C:\\ws", name: "ws", folders: [{ path: "C:\\ws", name: "ws", primary: true, readOnly: false }] };
+		});
+		flush();
+		const u2 = newUntitled(0, "ssl");
+		askHandler = () => "\\abs\\Out.ssl";
+		expect(await save(u2)).toBe(true);
+		expect(writtenPaths.at(-1)).toBe("C:\\abs\\Out.ssl");
+	});
+
+	test("[REQ-22] [STATE-09] [ERR-14] C3-8: Discard & Remove on a Secondary folder disposes dirty non-tabbed documents (e.g. closed files edited by cross-file rename)", async () => {
+		const primary = "/ws/primary";
+		const secondary = "/ws/secondary";
+		const closedPeer = `${secondary}/ClosedPeer.ssl`;
+		const wsBoth = {
+			root: primary,
+			name: "primary",
+			folders: [
+				{ path: primary, name: "primary", primary: true, readOnly: false },
+				{ path: secondary, name: "secondary", primary: false, readOnly: false },
+			],
+		};
+		const wsPrimary = {
+			root: primary,
+			name: "primary",
+			folders: [{ path: primary, name: "primary", primary: true, readOnly: false }],
+		};
+
+		rpcHandler = (method) => {
+			if (method === "read") return { text: ":DECLARE x;\n", mtime: 1, encoding: "utf-8" };
+			if (method === "removeWorkspaceFolder") return wsPrimary;
+			if (method === "settings") return mockSettingsReply();
+			if (method === "project") return null;
+			if (method === "recent") return [];
+			return null;
+		};
+		setState((s) => {
+			s.workspace = wsBoth;
+		});
+		flush();
+
+		// Load a Secondary file via ensureModel (no tab open!) and dirty it as cross-file Rename does.
+		const peerModel = await session.ensureModel(makeUri("file", closedPeer).toString());
+		expect(peerModel).not.toBeNull();
+		peerModel!.setValue(":DECLARE y;\n");
+		flush();
+		expect(documents.has(closedPeer)).toBe(true);
+		expect(snapshot(state).dirty[closedPeer]).toBe(true);
+		expect(snapshot(state).groups[0]!.tabs).not.toContain(closedPeer);
+
+		chooseHandler = () => "Discard & Remove";
+		expect(await removeWorkspaceFolder(secondary)).toBe(true);
+		flush();
+
+		expect(documents.has(closedPeer)).toBe(false);
+		expect(peerModel!.isDisposed()).toBe(true);
+		expect(snapshot(state).dirty[closedPeer]).toBeFalsy();
+	});
+
+	test("[REQ-24] [STATE-09] [ERR-14] C3-11: schemaHover clears caches on same-Primary reset, blocks late documentSymbols write-back across LSP restart, guards openSchemaAtCursor reset, and renders Cmd+Click on macOS", async () => {
+		const schemaProviders = getSchemaHoverProviders();
+		const wsAB = {
+			root: "/ws/primary",
+			name: "primary",
+			folders: [
+				{ path: "/ws/primary", name: "primary", primary: true, readOnly: false },
+				{ path: "/ws/b", name: "b", primary: false, readOnly: false },
+			],
+		};
+		const wsAC = {
+			root: "/ws/primary",
+			name: "primary",
+			folders: [
+				{ path: "/ws/primary", name: "primary", primary: true, readOnly: false },
+				{ path: "/ws/c", name: "c", primary: false, readOnly: false },
+			],
+		};
+
+		rpcHandler = (method) => {
+			if (method === "settings") return mockSettingsReply();
+			if (method === "project") return null;
+			if (method === "lspState") return { state: "running" };
+			if (method === "recent") return [];
+			if (method === "unsavedKept") return [];
+			return null;
+		};
+		setState((s) => {
+			s.workspace = wsAB;
+			s.lsp = { state: "running" };
+		});
+		flush();
+
+		// 1. Same-Primary reset ([A,B] -> [A,C]) invalidates modelSymbolCache even though workspace.root did not change!
+		const origDocSyms = session.documentSymbols;
+		let symCalls = 0;
+		let resolveSlowSyms!: (list: any[]) => void;
+		try {
+			(session as any).documentSymbols = async () => {
+				symCalls++;
+				return [{ name: `Proc${symCalls}`, detail: "", kind: 11, tags: [], range: new FakeRange(1, 1, 2, 10), selectionRange: new FakeRange(1, 1, 1, 10), children: [] }];
+			};
+			const token = { isCancellationRequested: false } as any;
+			const model = createFakeModel(":PROCEDURE Run;\n:ENDPROC;\n", "ssl", makeUri("file", "/ws/primary/Same.ssl"));
+			await schemaProviders.codeLens!.provideCodeLenses(model, token);
+			expect(symCalls).toBe(1);
+			// Cached hit
+			await schemaProviders.codeLens!.provideCodeLenses(model, token);
+			expect(symCalls).toBe(1);
+
+			// Same-Primary full reset ([A,B] -> [A,C]) MUST clear modelSymbolCache!
+			await handleRemoteWorkspaceChange(wsAC, "reset");
+			setState((s) => {
+				s.lsp = { state: "running" };
+			});
+			flush();
+			await schemaProviders.codeLens!.provideCodeLenses(model, token);
+			expect(symCalls).toBe(2);
+
+			// 2. In-flight documentSymbols spanning LSP restart must NOT poison the freshly cleared modelSymbolCache!
+			(session as any).documentSymbols = () => new Promise((r) => (resolveSlowSyms = r));
+			const modelRace = createFakeModel(":PROCEDURE Race;\n:ENDPROC;\n", "ssl", makeUri("file", "/ws/primary/Race.ssl"));
+			const slowLensPromise = schemaProviders.codeLens!.provideCodeLenses(modelRace, token);
+			await sleep(5);
+			// Trigger LSP restart -> clears modelSymbolCache!
+			setState((s) => {
+				s.lsp = { state: "stopped" };
+			});
+			flush();
+			setState((s) => {
+				s.lsp = { state: "running" };
+			});
+			flush();
+			// Late reply from pre-restart LSP resolves now — must NOT be written into new cache!
+			resolveSlowSyms([{ name: "StaleProc", detail: "", kind: 11, tags: [], range: new FakeRange(1, 1, 2, 10), selectionRange: new FakeRange(1, 1, 1, 10), children: [] }]);
+			await slowLensPromise;
+			let postRestartCalls = 0;
+			(session as any).documentSymbols = async () => {
+				postRestartCalls++;
+				return [{ name: "FreshProc", detail: "", kind: 11, tags: [], range: new FakeRange(1, 1, 2, 10), selectionRange: new FakeRange(1, 1, 1, 10), children: [] }];
+			};
+			await schemaProviders.codeLens!.provideCodeLenses(modelRace, token);
+			expect(postRestartCalls).toBe(1);
+		} finally {
+			(session as any).documentSymbols = origDocSyms;
+		}
+
+		// 3. macOS platform hover hints render "Cmd+Click" instead of hardcoded "Ctrl+Click", and openSchemaAtCursor cancels on reset!
+		const { docs, useProject } = await import("../src/view/project");
+		const origNav = (globalThis as any).navigator;
+		let disposeProject = () => {};
+		try {
+			(globalThis as any).navigator = { platform: "MacIntel", clipboard: { writeText: async () => {} } };
+			const schemaPath = "/ws/primary/schema/ORDERS.md";
+			rpcHandler = (method) => {
+				if (method === "project") return { root: "/ws/primary", path: "/ws/primary/.ssl-studio/project.toml", schema: "schema" };
+				if (method === "docs") {
+					return [
+						{
+							path: schemaPath,
+							name: "ORDERS.md",
+							title: "ORDERS",
+							group: "schema",
+							kind: "table",
+							exists: true,
+							schemaObjects: ["ORDERS"],
+							summary: "Customer orders table",
+						},
+					];
+				}
+				if (method === "read") return { text: "# ORDERS\n\nCustomer orders table.\n", mtime: 1, encoding: "utf-8" };
+				if (method === "settings") return mockSettingsReply();
+				if (method === "lspState") return { state: "stopped" };
+				if (method === "recent") return [];
+				if (method === "unsavedKept") return [];
+				return null;
+			};
+			disposeProject = createRoot((d) => {
+				useProject();
+				return d;
+			});
+			flush();
+			for (let i = 0; i < 20 && docs().length === 0; i++) await sleep(20);
+			expect(docs().length).toBe(1);
+			const sqlModel = createFakeModel("SELECT * FROM ORDERS;\n", "sql", makeUri("file", "/ws/primary/q.sql"));
+			const hoverRes = await schemaProviders.hover.sql!.provideHover(sqlModel, { lineNumber: 1, column: 16 } as any, { isCancellationRequested: false } as any);
+			const hoverMd = hoverRes?.contents?.map((c: any) => c.value).join("\n") ?? "";
+			expect(hoverMd).toContain("Cmd+Click or F12");
+			expect(hoverMd).not.toContain("Ctrl+Click");
+
+			// openSchemaAtCursor QuickPick cancelled by workspace reset must not open stale schema file!
+			let resolveSchemaPick!: (v: any) => void;
+			quickPickHandler = () => new Promise((r) => (resolveSchemaPick = r));
+			const openSchemaPromise = openSchemaAtCursor();
+			await sleep(5);
+			await handleRemoteWorkspaceChange(wsAB, "reset");
+			resolveSchemaPick({ path: schemaPath, name: "ORDERS.md" });
+			await openSchemaPromise;
+			expect(documents.has(schemaPath)).toBe(false);
+		} finally {
+			disposeProject();
+			(globalThis as any).navigator = origNav;
+		}
+	});
+
+	test("[REQ-06] [REQ-08] [REQ-24] [ERR-03] [ERR-07] [ERR-14] C3-12: copyForDesigner honest unformatted notice, disposed/stale non-SSL format feedback suppression, formatFailures clearing, and isScratchUri/.srvscr.txt hygiene", async () => {
+		const path = "/ws/Script.ssl";
+		let copiedText = "";
+		rpcHandler = (method, args) => {
+			if (method === "read") return { text: "x:=1;\n", mtime: 1, encoding: "utf-8" };
+			if (method === "clipboard") {
+				copiedText = String(args[0]);
+				return true;
+			}
+			return null;
+		};
+		await openFile(path);
+		const doc = documents.get(path)!;
+		const ed = createFakeEditor({ model: doc.model });
+		editors[0] = ed;
+
+		// 1a. copyForDesigner with LSP stopped copies unformatted text and says "unformatted" (never "formatted"!).
+		setState((s) => {
+			s.lsp = { state: "stopped" };
+			s.messages = [];
+		});
+		flush();
+		runCommand("copy-designer");
+		await sleep(20);
+		expect(copiedText).toBe("x:=1;\n");
+		const stopMsg = snapshot(state).messages.at(-1)?.text ?? "";
+		expect(stopMsg).toContain("unformatted");
+		expect(stopMsg).not.toContain(", formatted,");
+
+		// 1b. copyForDesigner when LSP formatText rejects also says "unformatted".
+		const origFmtText = session.formatText.bind(session);
+		try {
+			setState((s) => {
+				s.lsp = { state: "running" };
+				s.messages = [];
+			});
+			flush();
+			(session as any).formatText = async () => {
+				throw new Error("timeout");
+			};
+			runCommand("copy-designer");
+			await sleep(20);
+			const failMsg = snapshot(state).messages.at(-1)?.text ?? "";
+			expect(failMsg).toContain("unformatted");
+			expect(failMsg).not.toContain(", formatted,");
+		} finally {
+			(session as any).formatText = origFmtText;
+		}
+
+		// 2. computeNonSslFormat / provideNonSslDocumentFormattingEdits suppresses stale error toast if model drifts or disposes mid-format!
+		let resolveBadFmt!: (v: any) => void;
+		rpcHandler = (method) => {
+			if (method === "formatDocument") return new Promise((r) => (resolveBadFmt = r));
+			return null;
+		};
+		const xmlModel = createFakeModel("<root></root>\n", "xml", makeUri("file", "/ws/Bad.xml"));
+		setState((s) => {
+			s.messages = [];
+		});
+		flush();
+		const fmtPromise = provideNonSslDocumentFormattingEdits(xmlModel, { tabSize: 2, insertSpaces: true });
+		await sleep(5);
+		// User edits the buffer before backend returns error -> stale error toast MUST be suppressed!
+		xmlModel.setValue("<root><ok/></root>\n");
+		resolveBadFmt({ ok: false, error: "Unclosed tag" });
+		expect(await fmtPromise).toEqual([]);
+		expect(snapshot(state).messages.length).toBe(0);
+
+		// 3. sslFormatFailure clears on untrack(model) and on LSP down/reset!
+		registerProviders();
+		const sslFmt = formattingProviders.get("ssl");
+		const origReq = session.request.bind(session);
+		try {
+			(session as any).request = async () => {
+				throw new Error("syntax boom");
+			};
+			const fModel = createFakeModel("bad\n", "ssl", makeUri("file", "/ws/Fail.ssl"));
+			session.track(fModel);
+			await sslFmt.provideDocumentFormattingEdits(fModel, { tabSize: 4, insertSpaces: false });
+			expect(sslFormatFailure(fModel)).toBe("syntax boom");
+			session.untrack(fModel);
+			expect(sslFormatFailure(fModel)).toBeUndefined();
+
+			// Also clears on session.reset() / LSP down
+			session.track(fModel);
+			await sslFmt.provideDocumentFormattingEdits(fModel, { tabSize: 4, insertSpaces: false });
+			expect(sslFormatFailure(fModel)).toBe("syntax boom");
+			session.reset();
+			expect(sslFormatFailure(fModel)).toBeUndefined();
+		} finally {
+			(session as any).request = origReq;
+		}
+
+		// 4. isScratchUri survives malformed %ZZ URI without throwing URIError, and formatText/scratchLexical preserve .srvscr.txt!
+		const sentUris: string[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "lspSend") {
+				const msg = JSON.parse(String(args[0]));
+				if (msg.method === "initialize") {
+					queueMicrotask(() =>
+						pushed(
+							"lsp",
+							JSON.stringify({
+								jsonrpc: "2.0",
+								id: msg.id,
+								result: { capabilities: { experimental: { ssl: { lexicalTokens: 1 } } } },
+							}),
+						),
+					);
+				} else if (msg.method === "textDocument/didOpen") {
+					sentUris.push(msg.params.textDocument.uri);
+				} else if (msg.method === "textDocument/formatting") {
+					queueMicrotask(() => pushed("lsp", JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: [] })));
+				} else if (msg.method === "ssl/lexicalTokens") {
+					queueMicrotask(() => pushed("lsp", JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tokens: [] } })));
+				}
+			}
+			return null;
+		};
+		session.setRoot("/ws", [{ path: "/ws", name: "ws" }]);
+		await session.ensureStarted("/ws", [{ path: "/ws", name: "ws" }]);
+		// Malformed percent encoding in publishDiagnostics must NOT throw URIError!
+		expect(() =>
+			pushed(
+				"lsp",
+				JSON.stringify({
+					jsonrpc: "2.0",
+					method: "textDocument/publishDiagnostics",
+					params: { uri: "file:///ws/bad%ZZname.ssl", diagnostics: [] },
+				}),
+			),
+		).not.toThrow();
+
+		sentUris.length = 0;
+		await session.formatText(":RETURN 1;\n", { tabSize: 4, insertSpaces: false }, "/ws/Run.srvscr.txt");
+		await session.scratchLexical(":RETURN 1;\n", "/ws/Run.srvscr.txt");
+		expect(sentUris.length).toBe(2);
+		expect(sentUris.every((u) => u.endsWith(".srvscr.txt"))).toBe(true);
+	});
+
+	test("[REQ-22] [REQ-23] C3-13: narrow split tab-strip container-query rules and compact Folio breadcrumb ellipsis prevent mid-character clipping", () => {
+		const css = readSrc("../src/view/style.css");
+		expect(css).toContain("container-name: editor-group");
+		expect(css).toContain("@container editor-group (max-width: 340px)");
+		expect(css).toContain("@container editor-group (max-width: 260px)");
+		expect(css).toContain(".folio-crumb-path");
+		expect(css).toMatch(/\.folio-crumb-path\s*\{[^}]*text-overflow:\s*ellipsis/);
+
+		const egSrc = readSrc("../src/view/editor/EditorGroup.tsx");
+		expect(egSrc).toContain('class="folio-crumb-path"');
+		expect(egSrc).toContain("Switch to Blocks view");
+		expect(egSrc).toContain("Switch to Text view");
+	});
+
+	test("[REQ-17] [KNOB-07] C3-P2-1: macOS Settings conflict planner resolves cmd+ captures against ctrl+ Markdown & Global maps without duplicate Cmd+B rows", () => {
+		const origNav = (globalThis as any).navigator;
+		try {
+			(globalThis as any).navigator = { platform: "MacIntel", clipboard: { writeText: async () => {} } };
+			const mdMap = markdownKeysNow();
+			const macDefaults = defaultKeysForPlatform(true);
+			const shellMap = effectiveKeys(macDefaults, {});
+			const labels: Record<string, string> = { "toggle-sidebar": "Toggle sidebar", save: "Save" };
+			const labelOf = (id: string) => labels[id] ?? id;
+
+			// 1. macOS cmd+i / cmd+b resolve to ctrl+i / ctrl+b Markdown keys; cmd+- stays distinct from physical ctrl+-.
+			expect(markdownCommandOn("cmd+i", mdMap, true)).toBe("md-italic");
+			expect(markdownCommandOn("cmd+b", mdMap, true)).toBe("md-bold");
+			expect(normalizeGlobalKeyForPlatform("cmd+b", true)).toBe("ctrl+b");
+			expect(normalizeGlobalKeyForPlatform("cmd+-", true)).toBe("cmd+-");
+			expect(normalizeGlobalKeyForPlatform("ctrl+-", true)).toBe("ctrl+-");
+
+			// 2. bindEditor conflict planner warns about Markdown on cmd+i (no shell conflict) and BOTH shell + Markdown on cmd+b.
+			const edItalic = planEditorShortcutConflict("editor.action.commentLine", "cmd+i", {
+				shellMap,
+				shellChosen: {},
+				mdKeys: mdMap,
+				editorNow: {},
+				editorTakes: () => false,
+				labelOf,
+				mac: true,
+			});
+			expect(edItalic.markdown).toBe("md-italic");
+			expect(edItalic.question).toContain("Markdown");
+			expect(edItalic.question).toContain("Toggle italic");
+
+			const edBold = planEditorShortcutConflict("editor.action.commentLine", "cmd+b", {
+				shellMap,
+				shellChosen: {},
+				mdKeys: mdMap,
+				editorNow: {},
+				editorTakes: () => false,
+				labelOf,
+				mac: true,
+			});
+			expect(edBold.shells).toBe("toggle-sidebar");
+			expect(edBold.markdown).toBe("md-bold");
+			expect(edBold.question).toContain("Toggle sidebar");
+			expect(edBold.question).toContain("Toggle bold");
+
+			// 3. bind Global conflict planner normalizes cmd+b -> ctrl+b, detects BOTH toggle-sidebar & md-bold, displays "Cmd+B",
+			//    and rebinding releases toggle-sidebar instead of leaving duplicate Cmd+B bindings.
+			const globalBold = planGlobalShortcutConflict("save", "cmd+b", {
+				shellMap,
+				shellChosen: {},
+				mdKeys: mdMap,
+				editorNow: {},
+				editorChosen: {},
+				editorTakes: () => false,
+				labelOf,
+				mac: true,
+			});
+			expect(globalBold.key).toBe("ctrl+b");
+			expect(globalBold.taken).toBe("toggle-sidebar");
+			expect(globalBold.markdown).toBe("md-bold");
+			expect(globalBold.question).toContain("Cmd+B");
+			expect(globalBold.question).toContain("Toggle sidebar");
+			expect(globalBold.question).toContain("Toggle bold");
+
+			const updatedOverrides = applyGlobalShortcutRebind(macDefaults, {}, "save", globalBold.key, true);
+			const nextMap = effectiveKeys(macDefaults, updatedOverrides);
+			expect(keysOf("toggle-sidebar", nextMap)).toEqual([]);
+			expect(keysOf("save", nextMap)).toEqual(["ctrl+b"]);
+			expect(nextMap["cmd+b"]).toBeUndefined();
+
+			// 4. C3-P3-1: legacy macOS `{ "cmd+b": "open-folder", "ctrl+b": "" }` and mixed-case `{ "Cmd+B": "open-folder" }`
+			//    overrides trigger conflict detection (whether caller passes raw "cmd+b" or pre-normalized "ctrl+b")
+			//    and applyGlobalShortcutRebind strips them cleanly so stale cmd+b never hijacks newly bound Save at runtime!
+			const legacyCases: Record<string, string>[] = [
+				{ "cmd+b": "open-folder", "ctrl+b": "" },
+				{ "Cmd+B": "open-folder" },
+			];
+			for (const legacyOverrides of legacyCases) {
+				const legacyMap = effectiveKeys(macDefaults, legacyOverrides);
+				for (const incomingKey of ["cmd+b", "ctrl+b"]) {
+					const plan = planGlobalShortcutConflict("save", incomingKey, {
+						shellMap: legacyMap,
+						shellChosen: legacyOverrides,
+						mdKeys: mdMap,
+						editorNow: {},
+						editorChosen: {},
+						editorTakes: () => false,
+						labelOf: (id) => ({ "open-folder": "Open folder", "toggle-sidebar": "Toggle sidebar", save: "Save" })[id] ?? id,
+						mac: true,
+					});
+					expect(plan.key).toBe("ctrl+b");
+					expect(plan.taken).toBe("open-folder");
+					expect(plan.question).toContain("Open folder");
+
+					const nextOverrides = applyGlobalShortcutRebind(macDefaults, legacyOverrides, "save", incomingKey, true);
+					expect(Object.keys(nextOverrides).some((k) => k.toLowerCase() === "cmd+b")).toBe(false);
+					const reboundMap = effectiveKeys(macDefaults, nextOverrides);
+					expect(reboundMap["cmd+b"]).toBeUndefined();
+					expect(keysOf("save", reboundMap)).toEqual(["ctrl+b"]);
+					expect(keysOf("open-folder", reboundMap)).not.toContain("cmd+b");
+					expect(keysOf("open-folder", reboundMap)).not.toContain("ctrl+b");
+					// Runtime dispatch of Cmd+B on macOS MUST run "save", never hijacked by stale "open-folder"!
+					expect(resolveCommandKey({ key: "b", metaKey: true }, reboundMap, true, nextOverrides).id).toBe("save");
+				}
+			}
+
+			// 5. Physical-Ctrl ctrl+- (go-back) and macOS cmd+- (zoom-out) stay independent across applyGlobalShortcutRebind.
+			const cmdMinusRebound = applyGlobalShortcutRebind(macDefaults, {}, "save", "cmd+-", true);
+			const cmdMinusMap = effectiveKeys(macDefaults, cmdMinusRebound);
+			expect(cmdMinusMap["cmd+-"]).toBe("save");
+			expect(cmdMinusMap["ctrl+-"]).toBe("go-back");
+
+			const ctrlMinusRebound = applyGlobalShortcutRebind(macDefaults, {}, "save", "ctrl+-", true);
+			const ctrlMinusMap = effectiveKeys(macDefaults, ctrlMinusRebound);
+			expect(ctrlMinusMap["ctrl+-"]).toBe("save");
+			expect(ctrlMinusMap["cmd+-"]).toBe("zoom-out");
+
+			// 6. macOS Cmd+C refusal displays "Cmd+C" (not "Ctrl+C"), and Settings.tsx validates raw key before normalizing.
+			const cmdCCheck = bindable("cmd+c");
+			expect(cmdCCheck.ok).toBe(false);
+			if (!cmdCCheck.ok) {
+				expect(cmdCCheck.why).toContain("Cmd+C");
+				expect(cmdCCheck.why).not.toContain("Ctrl+C");
+			}
+
+			// Dynamic platform check: Settings.tsx must not freeze platform in a static module-level `const onMac`.
+			const settingsSrc = readSrc("../src/view/Settings.tsx");
+			expect(settingsSrc).not.toMatch(/\bconst\s+onMac\s*=/);
+			expect(settingsSrc).toContain("applyGlobalShortcutRebind(");
+		} finally {
+			(globalThis as any).navigator = origNav;
+		}
+	});
+
+	test("[REQ-24] [STATE-09] C3-P2-2: schemaHover loadPlanSummary and loadDocCitations guard cache writes across workspace reset without relying on treeVersion shift", async () => {
+		const { docs, useProject } = await import("../src/view/project");
+		const schemaProviders = getSchemaHoverProviders();
+		const wsA = { root: "/ws/a", name: "a", folders: [{ path: "/ws/a", name: "a", primary: true, readOnly: false }] };
+		const wsB = { root: "/ws/a", name: "a", folders: [{ path: "/ws/a", name: "a", primary: true, readOnly: false }] };
+		const planPath = "/ws/a/docs/plans/flow.plan.json";
+		const specPath = "/ws/a/docs/specs/run.md";
+		let planReads = 0;
+		let specReads = 0;
+		let pausePlanRead = true;
+		let pauseSpecRead = false;
+		let resolveSlowPlan: ((v: any) => void) | null = null;
+		let resolveSlowSpec: ((v: any) => void) | null = null;
+		let planPayload = JSON.stringify({
+			title: "Old Plan",
+			nodes: [{ id: "n1", text: "Step", ref: "ProcA" }],
+			targets: [{ script: "Run.ssl", procedures: ["ProcA"] }],
+		});
+
+		rpcHandler = (method, args) => {
+			if (method === "project") return { root: "/ws/a", path: "/ws/a/.ssl-studio/project.toml", schema: "schema" };
+			if (method === "docs") {
+				return [
+					{
+						path: planPath,
+						name: "flow.plan.json",
+						title: "Flow",
+						group: "plans",
+						kind: "plan",
+						exists: true,
+						codeRefs: ["Run.ssl"],
+					},
+					{
+						path: specPath,
+						name: "run.md",
+						title: "Run Spec",
+						group: "knowledge",
+						kind: "specs",
+						exists: true,
+						codeRefs: ["Run.ssl"],
+					},
+				];
+			}
+			if (method === "read") {
+				const p = String(args[0] ?? "");
+				if (p === planPath) {
+					planReads++;
+					if (pausePlanRead) {
+						pausePlanRead = false;
+						return new Promise((r) => (resolveSlowPlan = r));
+					}
+					return { text: planPayload, mtime: planReads, encoding: "utf-8" };
+				}
+				if (p === specPath) {
+					specReads++;
+					if (pauseSpecRead) {
+						pauseSpecRead = false;
+						return new Promise((r) => (resolveSlowSpec = r));
+					}
+					return { text: "# Run\n\nSee `Run.ssl:1`.\n", mtime: specReads, encoding: "utf-8" };
+				}
+			}
+			if (method === "settings") return mockSettingsReply();
+			if (method === "lspState") return { state: "running" };
+			if (method === "recent") return [];
+			if (method === "unsavedKept") return [];
+			return null;
+		};
+		setState((s) => {
+			s.workspace = wsA;
+			s.lsp = { state: "running" };
+		});
+		flush();
+
+		const origDocSyms = session.documentSymbols;
+		let disposeProj = () => {};
+		try {
+			(session as any).documentSymbols = async () => [
+				{ name: "ProcA", detail: "", kind: 11, tags: [], range: new FakeRange(1, 1, 2, 10), selectionRange: new FakeRange(1, 12, 1, 17), children: [] },
+			];
+			disposeProj = createRoot((d) => {
+				useProject();
+				return d;
+			});
+			flush();
+			for (let i = 0; i < 20 && docs().length === 0; i++) await sleep(20);
+			const sslModel = createFakeModel(":PROCEDURE ProcA;\n:ENDPROC;\n", "ssl", makeUri("file", "/ws/a/Run.ssl"));
+			const token = { isCancellationRequested: false } as any;
+
+			// 1. Start CodeLens (triggers loadPlanSummary first), reset workspace mid-read before plan resolves!
+			const prePlanTreeVer = snapshot(state).treeVersion;
+			const firstLens = schemaProviders.codeLens!.provideCodeLenses(sslModel, token);
+			for (let i = 0; i < 20 && !resolveSlowPlan; i++) await sleep(5);
+			expect(resolveSlowPlan).not.toBeNull();
+			await handleRemoteWorkspaceChange(wsB, "reset");
+			// Restore pre-reset treeVersion so docVersionStamp() produces the EXACT same cache version string:
+			// proving the workspaceResetEpoch() === startEpoch guard (not treeVersion shift) blocked stale planCache write-back!
+			setState((s) => {
+				s.lsp = { state: "running" };
+				s.treeVersion = prePlanTreeVer;
+			});
+			flush();
+			resolveSlowPlan!({ text: planPayload, mtime: 1, encoding: "utf-8" });
+			expect(await firstLens).toBeNull();
+
+			// 2. Next pass MUST re-read plan fresh (not cached from pre-reset) even with identical treeVersion,
+			//    and now hits slow loadDocCitations -> reset mid-read!
+			for (let i = 0; i < 20 && docs().length === 0; i++) await sleep(20);
+			planPayload = JSON.stringify({
+				title: "Fresh Plan",
+				nodes: [{ id: "n1", text: "Step", ref: "ProcA" }],
+				targets: [{ script: "Run.ssl", procedures: ["ProcA"] }],
+			});
+			const plansBefore = planReads;
+			const preSpecTreeVer = snapshot(state).treeVersion;
+			pauseSpecRead = true;
+			const secondLens = schemaProviders.codeLens!.provideCodeLenses(sslModel, token);
+			for (let i = 0; i < 20 && !resolveSlowSpec; i++) await sleep(5);
+			expect(planReads).toBeGreaterThan(plansBefore);
+			expect(resolveSlowSpec).not.toBeNull();
+			await handleRemoteWorkspaceChange(wsA, "reset");
+			setState((s) => {
+				s.lsp = { state: "running" };
+				s.treeVersion = preSpecTreeVer;
+			});
+			flush();
+			resolveSlowSpec!({ text: "# Run\n\nSee `Run.ssl:1`.\n", mtime: 1, encoding: "utf-8" });
+			expect(await secondLens).toBeNull();
+
+			// 3. Third pass after second reset MUST re-read spec fresh even with identical treeVersion!
+			for (let i = 0; i < 20 && docs().length === 0; i++) await sleep(20);
+			const specsBefore = specReads;
+			const thirdResult = await schemaProviders.codeLens!.provideCodeLenses(sslModel, token);
+			expect(thirdResult).not.toBeNull();
+			expect(specReads).toBeGreaterThan(specsBefore);
+		} finally {
+			disposeProj();
+			(session as any).documentSymbols = origDocSyms;
 		}
 	});
 });

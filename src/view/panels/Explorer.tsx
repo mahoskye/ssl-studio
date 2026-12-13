@@ -21,6 +21,7 @@ import {
 	focusEditor,
 	folderForPath,
 	heldFromBefore,
+	historyChanged,
 	isInsideWorkspace,
 	isMultiRootWorkspace,
 	isPathReadOnly,
@@ -43,8 +44,9 @@ import {
 	state,
 	workspaceFolders,
 	workspaceKey,
+	workspaceResetEpoch,
 } from "../state";
-import { closeComparison } from "../editor/Review";
+import { closeComparison, closeReplaceableReview } from "../editor/Review";
 import { baseName, dirName, isAllowedContextPath, isInside, joinPath, relativeTo, resolvePath } from "../../shared/paths";
 import { imageType, looksBinary, utf16Kind } from "../../shared/fileKind";
 import { DRAG_TYPE, dragEffect, effectAllowedFor } from "../../shared/editorDocHelpers";
@@ -144,13 +146,22 @@ let lastWorkspaceKey: string | null | undefined;
 /** Monotonic epoch bumped on full workspace resets so in-flight async file ops abort cleanly if the workspace switches mid-prompt or mid-RPC. */
 let workspaceEpoch = 0;
 
-type ExplorerOpContext = { epoch: number; wsKey: string | null };
+type ExplorerOpContext = { epoch: number; stateEpoch: number; wsKey: string | null };
 function captureExplorerOpContext(): ExplorerOpContext {
-	return { epoch: workspaceEpoch, wsKey: workspaceKey(snapshot(state).workspace) };
+	return {
+		epoch: workspaceEpoch,
+		stateEpoch: workspaceResetEpoch(),
+		wsKey: workspaceKey(snapshot(state).workspace),
+	};
 }
 function isExplorerOpCurrent(ctx: ExplorerOpContext): boolean {
 	const liveWs = snapshot(state).workspace;
-	return workspaceEpoch === ctx.epoch && workspaceKey(liveWs) === ctx.wsKey && Boolean(liveWs);
+	return (
+		workspaceEpoch === ctx.epoch &&
+		workspaceResetEpoch() === ctx.stateEpoch &&
+		workspaceKey(liveWs) === ctx.wsKey &&
+		Boolean(liveWs)
+	);
 }
 /** Explorer accordion section names backed by `localStorage`. */
 export type ExplorerSectionKey = "openEditors" | "workspace" | "outline";
@@ -165,20 +176,59 @@ export function writeExplorerSectionOpen(section: ExplorerSectionKey, open: bool
 	remember(`explorer.${section}`, open ? "open" : "closed");
 }
 
-/** Persists `tree:<key>` only when persistence is allowed (not in selftest) and recall for `key` already completed. */
+/** Persists `tree:<key>` (and multi-root `tree-roots:<key>`) only when persistence is allowed (not in selftest) and recall for `key` already completed. */
 export function persistExplorerTreeIfAllowed(
 	key: string | null | undefined,
 	open: readonly string[],
 	keep: boolean,
 	lastRecalledFor: string | undefined,
+	roots?: readonly string[],
 ): boolean {
 	if (!key || !keep || lastRecalledFor !== key) return false;
 	remember(`tree:${key}`, JSON.stringify(open));
+	if (roots && roots.length > 1) {
+		remember(`tree-roots:${key}`, JSON.stringify(roots.map(explorerPathKey)));
+	}
 	return true;
 }
 
-/** Prompt hooks used by Explorer file actions (defaulting to `ask`/`choose`; overridable in headless tests without touching DialogQueue). */
-export const explorerPrompts = { ask, choose };
+/** Prompt hooks used by Explorer file actions (delegating to live ESM bindings; overridable in headless tests without touching DialogQueue). */
+export const explorerPrompts = {
+	ask: (...args: Parameters<typeof ask>) => ask(...args),
+	choose: (...args: Parameters<typeof choose>) => choose(...args),
+	quickPick: ((options: any) => quickPick(options)) as typeof quickPick,
+	chooseFromMenu: (...args: Parameters<typeof chooseFromMenu>) => chooseFromMenu(...args),
+};
+
+/** Host capability hook (defaults to `inApp`; overridable in headless tests for desktop-only trash confirmation flows). */
+export const explorerHost = {
+	canTrash: () => inApp,
+};
+
+/**
+ * Formats an explicit ADR 0009 warning sentence when trashing a folder that is, or directly or transitively holds,
+ * nested `.git` repositories (F-12, hidden in Explorer by `UNLISTED`). Names up to 3 repositories relative to the
+ * owning root; `truncated` (the bounded backend scan stopped early) says the check was incomplete rather than
+ * implying nothing is there.
+ */
+export function nestedRepoTrashWarning(entryPath: string, repos: readonly string[], ownerRoot?: string | null, truncated = false): string {
+	const valid = repos.filter((p) => sameExplorerPath(p, entryPath) || isInside(entryPath, p));
+	const incomplete = truncated ? " The check could not look through the whole folder, so there may be more." : "";
+	if (!valid.length) {
+		return truncated ? " Note: the check for nested Git repositories could not look through the whole folder, so it may hold some." : "";
+	}
+	const labelOf = (p: string) => {
+		const rel = ownerRoot && isInside(ownerRoot, p) ? relativeTo(ownerRoot, p).replace(/\\/g, "/") : baseName(p);
+		return rel || baseName(p);
+	};
+	if (valid.length === 1 && sameExplorerPath(valid[0]!, entryPath)) {
+		return ` Warning: ${labelOf(valid[0]!)} is a Git repository of its own (.git); its history goes to the trash with it.`;
+	}
+	const shown = valid.slice(0, 3).map((p) => `${labelOf(p)}/.git`).join(", ");
+	const more = valid.length > 3 ? ` and ${valid.length - 3} more` : "";
+	const count = valid.length === 1 ? "a nested Git repository" : `${valid.length} nested Git repositories`;
+	return ` Warning: contains ${count} (${shown}${more}); ${valid.length === 1 ? "its" : "their"} history goes to the trash with it.${incomplete}`;
+}
 
 /** Maps Ctrl/Cmd chord keys on an Explorer row to Cut/Copy/Paste (by key letter or physical key code). */
 export function explorerChordAction(key: string, code: string): Action | null {
@@ -202,8 +252,9 @@ export function hasOpenExplorerFolders(
 ): boolean {
 	if (!roots.length) return false;
 	if (!scopedPath && roots.length > 1) {
+		const rootKeySet = new Set(roots.map(explorerPathKey));
 		for (const p of expandedPaths) {
-			if (roots.some((r) => isInside(r, p))) return true;
+			if (rootKeySet.has(explorerPathKey(p))) return true;
 		}
 		return false;
 	}
@@ -266,7 +317,34 @@ export function reconcileExplorerWorkspace(input: ExplorerReconcileInput): Explo
 	if (keeps && input.recalledFor !== key) {
 		const savedForKey = recallTree(`tree:${key}`);
 		const kept = normalizeExpanded(openFolders(savedForKey ?? (key !== root ? recallTree(`tree:${root}`) : null), roots));
-		const autoOpen = isMulti && (!kept.length || savedForKey === null) ? rootKeys : [];
+		const rawSaved = (() => {
+			if (savedForKey === null) return [] as string[];
+			try {
+				const parsed: unknown = JSON.parse(savedForKey);
+				return Array.isArray(parsed) ? parsed.filter((p): p is string => typeof p === "string") : [];
+			} catch {
+				return [] as string[];
+			}
+		})();
+		const prevSavedRoots = (() => {
+			const raw = recallTree(`tree-roots:${key}`);
+			if (raw === null) return null;
+			try {
+				const parsed: unknown = JSON.parse(raw);
+				return Array.isArray(parsed)
+					? new Set(parsed.filter((p): p is string => typeof p === "string").map(explorerPathKey))
+					: null;
+			} catch {
+				return null;
+			}
+		})();
+		const autoOpen = (() => {
+			if (!isMulti) return [];
+			if (savedForKey === null || !kept.some((p) => rootKeySet.has(p))) return rootKeys;
+			if (prevSavedRoots) return rootKeys.filter((r) => !prevSavedRoots.has(r));
+			const hadRemovedRoots = rawSaved.some((p) => !roots.some((r) => isInside(r, p)));
+			return hadRemovedRoots ? rootKeys.filter((r) => !kept.some((p) => isInside(r, p))) : [];
+		})();
 		const carried = normalizeExpanded(input.expanded);
 		return {
 			recalledFor: key,
@@ -299,6 +377,11 @@ export function reconcileExplorerWorkspace(input: ExplorerReconcileInput): Explo
 
 /** Whether the Workspace tree accordion is expanded (module-level so `showInExplorer` and create commands can open it before mount). */
 const [wsOpen, setWsOpen] = createSignal(readExplorerSectionOpen("workspace"));
+/** Outline section filter text & ADR 0050 toggle (module-level so `onWorkspaceFullReset` clears it whether Explorer is mounted or unmounted). */
+const [outlineFilter, setOutlineFilter] = createSignal("");
+const outlineFilterBox = filterToggle(outlineFilter, setOutlineFilter);
+/** Exposed Outline filter controls for deterministic tests. */
+export const explorerOutlineFilter = { toggle: outlineFilterBox, set: setOutlineFilter };
 
 /** Sets and persists the Workspace accordion open state. */
 export function setWorkspaceSectionOpen(open: boolean) {
@@ -313,6 +396,8 @@ export function explorerSnapshot() {
 		expanded: [...untrack(expanded)],
 		scopedFolder: untrack(scopedFolder),
 		clip: untrack(clip),
+		outlineFilter: untrack(outlineFilter),
+		outlineFilterShown: untrack(outlineFilterBox.shown),
 	};
 }
 /** Monotonic sequence & active timer for `showInExplorer` / `browseFolderInExplorer` focus retry loops. */
@@ -412,7 +497,10 @@ export function useListing(source: () => readonly [string, number] | false | nul
 	createEffect(
 		() => keyMemo(),
 		(key) => {
-			if (!key) return;
+			if (!key) {
+				loadedPath = "";
+				return;
+			}
 			let stale = false;
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			const [path] = key;
@@ -713,7 +801,7 @@ async function create(parent: string, kind: "file" | "dir"): Promise<string | nu
 	if (await heldFromBefore(path)) return null;
 	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(path) || isPathReadOnly(path)) return null;
 	await backend.create(path, kind);
-	if (!isExplorerOpCurrent(opCtx)) return null;
+	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(path)) return null;
 	setWorkspaceSectionOpen(true);
 	expandAncestorsOf(path, parent);
 	void changed(path);
@@ -755,9 +843,11 @@ async function rename(entry: Entry): Promise<string | null> {
 	// Snapshot docs before renaming so followNames has the exact pre-rename metadata without racing docs() refresh.
 	const beforeDocs = docs().slice();
 	await backend.rename(entry.path, to);
-	if (!isExplorerOpCurrent(opCtx)) return null;
+	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(to)) return null;
 	// Open tabs follow the file, so saving one does not bring the old name back.
 	fileRenamed(entry.path, to);
+	historyChanged.fire(canonical(entry.path));
+	historyChanged.fire(canonical(to));
 	setExpanded((set) => new Set(retarget(set, entry.path, to).map(explorerPathKey)));
 	expandAncestorsOf(to);
 	setClip((held) => held && { ...held, path: retarget([held.path], entry.path, to)[0]! });
@@ -771,7 +861,7 @@ async function rename(entry: Entry): Promise<string | null> {
 async function trash(entry: Entry): Promise<string | null> {
 	if (!state.workspace || holdsRoot(allWorkspaceRoots(), entry.path)) return notify("The workspace folder itself cannot be moved to the trash from here.", "error"), null;
 	if (isPathReadOnly(entry.path)) return notify("Cannot move files inside a read-only workspace folder to the trash.", "error"), null;
-	if (!inApp) return notify("Move to trash is only available in the desktop app.", "error"), null;
+	if (!explorerHost.canTrash()) return notify("Move to trash is only available in the desktop app.", "error"), null;
 	// Delegate ticket bundle files/folders to `trashTicket` so Layout 1 & Layout 2 folders are never stranded on disk.
 	const ticketDoc = ticketDocForEntry(entry);
 	if (ticketDoc?.ticketFolder) {
@@ -780,15 +870,18 @@ async function trash(entry: Entry): Promise<string | null> {
 	}
 	const opCtx = captureExplorerOpContext();
 	const what = entry.kind === "dir" ? `the folder ${entry.name} and everything in it` : entry.name;
-	// Pre-delete impact check: Markdown path links, [[wikilinks]], and unified governing docs (plans/specs/tickets/registries).
+	// Pre-delete impact check: Markdown path links, [[wikilinks]], unified governing docs, and nested `.git` repositories (ADR 0009 / F-12).
 	const isSelf = (p: string) => sameExplorerPath(p, entry.path) || isInside(entry.path, p);
 	const allDocs = docs();
 	const root = state.workspace.root;
-	const [incoming, allNames] = await Promise.all([
+	const [incoming, allNames, nestedGitRepos] = await Promise.all([
 		backend.linksTo(entry.path).catch(() => []),
 		backend.namesIn().catch(() => []),
+		entry.kind === "dir"
+			? backend.nestedRepos(entry.path).catch(() => ({ repos: [] as string[], truncated: true }))
+			: Promise.resolve({ repos: [] as string[], truncated: false }),
 	]);
-	if (!isExplorerOpCurrent(opCtx)) return null;
+	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(entry.path) || holdsRoot(allWorkspaceRoots(), entry.path) || isPathReadOnly(entry.path)) return null;
 	const referencingDocs = new Set<string>();
 	for (const l of incoming) {
 		if (!isSelf(l.path)) referencingDocs.add(canonical(l.path));
@@ -844,10 +937,14 @@ async function trash(entry: Entry): Promise<string | null> {
 	if (referencingPlans.length) {
 		impactParts.push(`${referencingPlans.length} ${referencingPlans.length === 1 ? "plan" : "plans"} (${planNames})`);
 	}
+	const ownerRoot = folderForPath(entry.path)?.path ?? root;
+	const nestedRepoNote = entry.kind === "dir" ? nestedRepoTrashWarning(entry.path, nestedGitRepos.repos, ownerRoot, nestedGitRepos.truncated) : "";
 	const impact =
 		(impactParts.length
 			? ` Warning: referenced by ${impactParts.join(" and ")}${referencingOtherDocs.length ? " (links, wikilinks, specs, or registries)" : ""}.`
-			: "") + siblingNote;
+			: "") +
+		siblingNote +
+		nestedRepoNote;
 	if ((await explorerPrompts.choose(`Move ${what} to the trash?${impact}`, [TRASH], { danger: TRASH })) !== TRASH) return null;
 	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(entry.path) || holdsRoot(allWorkspaceRoots(), entry.path) || isPathReadOnly(entry.path)) return null;
 	await backend.trash(entry.path);
@@ -857,6 +954,7 @@ async function trash(entry: Entry): Promise<string | null> {
 	setClip((held) => (held && without([held.path], entry.path).length ? held : null));
 	setExpanded((set) => new Set(without(set, entry.path).map(explorerPathKey)));
 	setScopedFolder((cur) => (cur && without([cur.path], entry.path).length ? cur : null));
+	if (!isInsideWorkspace(entry.path)) return null;
 	void changed(entry.path);
 	// Its row is going: the keyboard lands on the row that takes its place.
 	return "";
@@ -880,8 +978,10 @@ async function moveInto(from: { path: string; kind: "file" | "dir" }, into: stri
 	if (!isExplorerOpCurrent(opCtx) || moveProblem(from.path, into, allWorkspaceRoots()) || isPathReadOnly(from.path) || isPathReadOnly(into) || isPathReadOnly(to)) return null;
 	const beforeDocs = docs().slice();
 	await backend.rename(from.path, to);
-	if (!isExplorerOpCurrent(opCtx)) return null;
+	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(to)) return null;
 	fileRenamed(from.path, to);
+	historyChanged.fire(canonical(from.path));
+	historyChanged.fire(canonical(to));
 	setExpanded((set) => new Set(retarget(set, from.path, to).map(explorerPathKey)));
 	expandAncestorsOf(to, into);
 	setClip((held) => held && { ...held, path: retarget([held.path], from.path, to)[0]! });
@@ -910,7 +1010,7 @@ async function copyInto(from: { path: string; kind: "file" | "dir" }, into: stri
 	if (await heldFromBefore(to)) return null;
 	if (!isExplorerOpCurrent(opCtx) || copyProblem(from.path, into, allWorkspaceRoots()) || isPathReadOnly(into) || isPathReadOnly(to)) return null;
 	await backend.copy(from.path, to);
-	if (!isExplorerOpCurrent(opCtx)) return null;
+	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(to)) return null;
 	expandAncestorsOf(to, into);
 	void scriptsCameTo(to, undefined, from.kind);
 	void changed(to);
@@ -1000,7 +1100,7 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 		} else if (action === RENAME_FOLDER_LABEL) {
 			const folder = folderForPath(entry.path);
 			if (folder) {
-				const next = (await ask("Folder label in workspace", folder.name))?.trim();
+				const next = (await explorerPrompts.ask("Folder label in workspace", folder.name))?.trim();
 				if (!isExplorerOpCurrent(opCtx)) return;
 				const stillPresent = workspaceFolders(snapshot(state).workspace).some((f) => sameExplorerPath(f.path, folder.path));
 				if (!stillPresent) return;
@@ -1016,10 +1116,12 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 				notify(`No governing documents found for ${entry.name}.`);
 				back = entry.path;
 			} else if (governing.length === 1) {
-				await openFile(governing[0]!.file.path, { keep: true });
+				if (isInsideWorkspace(governing[0]!.file.path)) {
+					await openFile(governing[0]!.file.path, { keep: true });
+				}
 				return;
 			} else {
-				const picked = await quickPick<DocFile>({
+				const picked = await explorerPrompts.quickPick<DocFile>({
 					title: `Open governing doc for ${entry.name}`,
 					placeholder: "Filter governing documents…",
 					items: governing.map((g) => {
@@ -1037,7 +1139,9 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 						};
 					}),
 				});
+				if (!isExplorerOpCurrent(opCtx)) return;
 				if (picked) {
+					if (!isInsideWorkspace(picked.path)) return;
 					await openFile(picked.path, { keep: true });
 					return;
 				}
@@ -1074,7 +1178,7 @@ async function act(action: string | null, entry: Entry, where: { home?: string; 
 	// A new file opens in the editor, which takes the keyboard itself.
 	if (!isExplorerOpCurrent(opCtx)) return;
 	const to = back === null ? where.home : where.follow && action !== NEW_FILE ? back : undefined;
-	if (to !== undefined) tree?.focus(to ? explorerPathKey(to) : to);
+	if (to !== undefined && (!to || isInsideWorkspace(to))) tree?.focus(to ? explorerPathKey(to) : to);
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -1161,7 +1265,7 @@ export function resolveDropAttachmentsDir(root: string, attachmentsFolder?: stri
 		: joinPath(root, ...(docsRel && docsRel !== "." ? docsRel.split("/") : ["docs"]), "attachments");
 }
 
-async function importExternalFiles(files: File[], into: string): Promise<void> {
+export async function importExternalFiles(files: File[], into: string): Promise<void> {
 	const owner = folderForPath(into);
 	const root = owner?.path ?? state.workspace?.root;
 	if (!root || !isInsideWorkspace(into)) {
@@ -1173,10 +1277,21 @@ async function importExternalFiles(files: File[], into: string): Promise<void> {
 		return;
 	}
 	const opCtx = captureExplorerOpContext();
-	const attachmentsDir = resolveDropAttachmentsDir(root, state.settings.attachmentsFolder, state.project?.docs);
+	const primary = primaryFolder();
+	const inPrimary = Boolean(primary && sameExplorerPath(root, primary.path));
+	const attachmentsDir = resolveDropAttachmentsDir(
+		root,
+		state.settings.attachmentsFolder,
+		inPrimary ? state.project?.docs : undefined,
+	);
+	const dropTargetValid = (destPath?: string) =>
+		isExplorerOpCurrent(opCtx) &&
+		isInsideWorkspace(into) &&
+		!isPathReadOnly(into) &&
+		(!destPath || (isInsideWorkspace(destPath) && !isPathReadOnly(destPath)));
 
 	const existing = new Set((await backend.list(into).catch(() => [])).map((entry) => entry.name.toLowerCase()));
-	if (!isExplorerOpCurrent(opCtx)) return;
+	if (!dropTargetValid()) return;
 	const taken = (name: string) => existing.has(name.toLowerCase());
 	const reserveName = (wanted: string) => {
 		const finalName = taken(wanted) ? copyName(wanted, taken, "file") : wanted;
@@ -1200,7 +1315,9 @@ async function importExternalFiles(files: File[], into: string): Promise<void> {
 				candidate = reserveName(wanted);
 				continue;
 			}
+			if (!dropTargetValid(destPath)) return null;
 			if (await heldFromBefore(destPath)) return null;
+			if (!dropTargetValid(destPath)) return null;
 			return { name: candidate, path: destPath };
 		}
 		throw new Error(`could not find an unused file name for ${wanted}`);
@@ -1211,7 +1328,7 @@ async function importExternalFiles(files: File[], into: string): Promise<void> {
 	let extractedImages = 0;
 
 	for (const file of files) {
-		if (!isExplorerOpCurrent(opCtx) || isPathReadOnly(into)) return;
+		if (!dropTargetValid()) return;
 		if (file.size > MAX_DROP_FILE_BYTES) {
 			errors.push(`${file.name}: exceeds the ${Math.round(MAX_DROP_FILE_BYTES / (1024 * 1024))} MB drop size limit`);
 			continue;
@@ -1223,10 +1340,14 @@ async function importExternalFiles(files: File[], into: string): Promise<void> {
 			if (/\.docx$/i.test(safeName)) {
 				const stem = safeName.replace(/\.docx$/i, "") || "imported";
 				const dest = await reserveAvailableDest(`${stem}.md`);
-				if (!dest) continue;
+				if (!dest) {
+					if (!dropTargetValid()) return;
+					continue;
+				}
 				const docxNameForBackend = `${dest.name.replace(/\.md$/i, "")}.docx`;
 				sentAs = docxNameForBackend;
 				const bytes = new Uint8Array(await file.arrayBuffer());
+				if (!dropTargetValid(dest.path)) return;
 				const res = await backend.importDocxBytes({
 					fileName: docxNameForBackend,
 					base64: bytesToBase64(bytes),
@@ -1238,19 +1359,28 @@ async function importExternalFiles(files: File[], into: string): Promise<void> {
 			} else if (/\.html?$/i.test(safeName)) {
 				const stem = safeName.replace(/\.html?$/i, "") || "imported";
 				const dest = await reserveAvailableDest(`${stem}.md`);
-				if (!dest) continue;
+				if (!dest) {
+					if (!dropTargetValid()) return;
+					continue;
+				}
 				const bytes = new Uint8Array(await file.arrayBuffer());
+				if (!dropTargetValid(dest.path)) return;
 				const md = htmlToMarkdown(decodeDroppedText(bytes));
 				await backend.write(dest.path, md.endsWith("\n") ? md : `${md}\n`, true);
 				imported.push(dest.path);
 			} else if (imageType(safeName)) {
 				const dest = await reserveAvailableDest(safeName);
-				if (!dest) continue;
+				if (!dest) {
+					if (!dropTargetValid()) return;
+					continue;
+				}
 				const bytes = new Uint8Array(await file.arrayBuffer());
+				if (!dropTargetValid(dest.path)) return;
 				await backend.writeImage(dest.path, bytesToBase64(bytes));
 				imported.push(dest.path);
 			} else {
 				const bytes = new Uint8Array(await file.arrayBuffer());
+				if (!dropTargetValid()) return;
 				if (looksBinary(bytes)) {
 					errors.push(`${file.name}: ${NOT_DROPPABLE}`);
 					continue;
@@ -1258,7 +1388,11 @@ async function importExternalFiles(files: File[], into: string): Promise<void> {
 				// Read before a name is taken for it: bytes that turn out not to be text take none.
 				const text = decodeDroppedText(bytes);
 				const dest = await reserveAvailableDest(safeName);
-				if (!dest) continue;
+				if (!dest) {
+					if (!dropTargetValid()) return;
+					continue;
+				}
+				if (!dropTargetValid(dest.path)) return;
 				await backend.write(dest.path, text, true);
 				imported.push(dest.path);
 			}
@@ -1267,10 +1401,11 @@ async function importExternalFiles(files: File[], into: string): Promise<void> {
 		}
 	}
 
-	if (!isExplorerOpCurrent(opCtx)) return;
+	if (!isExplorerOpCurrent(opCtx) || !isInsideWorkspace(into)) return;
 	if (imported.length) {
 		expandAncestorsOf(imported[0]!, into);
 		void changed(...imported);
+		for (const p of imported) historyChanged.fire(canonical(p));
 		const imgNote = extractedImages ? ` (${extractedImages} ${extractedImages === 1 ? "image" : "images"} extracted)` : "";
 		if (imported.length === 1) {
 			const rel = relativeTo(root, imported[0]!).replace(/\\/g, "/");
@@ -1319,7 +1454,10 @@ async function dropOn(e: DragEvent, into: string) {
 	const opCtx = captureExplorerOpContext();
 	try {
 		const to = await moveInto(from, into, { ask: true });
-		if (isExplorerOpCurrent(opCtx)) tree?.focus(explorerPathKey(to ?? from.path));
+		if (isExplorerOpCurrent(opCtx)) {
+			const focusTarget = to ?? from.path;
+			if (isInsideWorkspace(focusTarget)) tree?.focus(explorerPathKey(focusTarget));
+		}
 	} catch (error) {
 		notify(errorText(error), "error");
 	}
@@ -1333,6 +1471,7 @@ export function isAttachableExplorerFile(name: string, relPath: string): boolean
 }
 
 async function rootFolderMenu(folder: WorkspaceFolder, at: Point) {
+	const opCtx = captureExplorerOpContext();
 	const folders = workspaceFolders();
 	const entry: Entry = { name: folder.name, path: folder.path, kind: "dir", size: 0 };
 	const effectiveRo = isPathReadOnly(folder.path);
@@ -1346,7 +1485,10 @@ async function rootFolderMenu(folder: WorkspaceFolder, at: Point) {
 			canRemove: folders.length > 1,
 		},
 	});
-	const action = await chooseFromMenu(`Folder ${folder.name}`, entries, at);
+	const action = await explorerPrompts.chooseFromMenu(`Folder ${folder.name}`, entries, at);
+	if (!action || !isExplorerOpCurrent(opCtx)) return;
+	const stillPresent = workspaceFolders(snapshot(state).workspace).some((f) => sameExplorerPath(f.path, folder.path));
+	if (!stillPresent) return;
 	await act(action, entry, { home: folder.path, follow: true });
 }
 
@@ -1379,6 +1521,7 @@ export function planExplorerMenu(
 async function entryMenu(entry: Entry, at: Point) {
 	const root = state.workspace?.root;
 	if (!root) return;
+	const opCtx = captureExplorerOpContext();
 	const scope = scopedFolder();
 	const folders = workspaceFolders();
 	const folderRoots = folders.map((f) => f.path);
@@ -1394,15 +1537,16 @@ async function entryMenu(entry: Entry, at: Point) {
 					governingCount: docsGoverningFile(docs(), entry.path, root).length,
 					attachable: isAttachableExplorerFile(entry.name, relForContext),
 					readOnly,
-					canTrash: inApp,
+					canTrash: explorerHost.canTrash(),
 				}
-			: { readOnly, canTrash: inApp };
+			: { readOnly, canTrash: explorerHost.canTrash() };
 	const planned = planExplorerMenu(entry, scope, folders, clip() !== null, extra);
 	if (planned.kind === "rootFolder") {
 		await rootFolderMenu(planned.folder, at);
 		return;
 	}
-	const action = await chooseFromMenu(planned.title, planned.entries, at);
+	const action = await explorerPrompts.chooseFromMenu(planned.title, planned.entries, at);
+	if (!action || !isExplorerOpCurrent(opCtx) || !isInsideWorkspace(entry.path)) return;
 	await act(action, entry, { home: planned.home, follow: true });
 }
 
@@ -1424,12 +1568,16 @@ export const renameFile = (path: string) => act(RENAME, { path, name: baseName(p
 export const renameFolderLabel = (path: string) => act(RENAME_FOLDER_LABEL, { path, name: baseName(path), kind: "dir", size: 0 }, { follow: false });
 /** Moves a file named from elsewhere to the trash, after asking. */
 export const trashFile = (path: string) => act(TRASH, { path, name: baseName(path), kind: "file", size: 0 }, { follow: false });
+/** Moves a file or folder entry to the trash, after pre-delete impact/nested-repo scan and confirmation. */
+export const trashEntry = (entry: Entry) => act(TRASH, entry, { follow: false });
 /** Cuts an Explorer entry onto the app-internal clipboard. */
 export const explorerCut = (entry: Entry) => act(CUT, entry, { follow: false });
 /** Copies an Explorer entry onto the app-internal clipboard. */
 export const explorerCopy = (entry: Entry) => act(COPY, entry, { follow: false });
 /** Pastes the app-internal Explorer clipboard into `entry`'s folder. */
 export const explorerPaste = (entry: Entry) => act(PASTE, entry, { follow: false });
+/** Opens the Explorer context menu (entry or workspace-root menu) for `entry`. */
+export const openExplorerEntryMenu = (entry: Entry, at: Point = { x: 0, y: 0 }) => entryMenu(entry, at);
 
 /** Shows a file's or a folder's row in the Explorer, the folders above it opened, and puts the keyboard on it. */
 export function showInExplorer(path: string) {
@@ -1613,12 +1761,12 @@ export function Explorer() {
 		},
 	);
 	createEffect(
-		() => ({ key: wsKey(), open: [...expanded()], keep: keeps() }),
-		({ key, open, keep }) => {
+		() => ({ key: wsKey(), open: [...expanded()], keep: keeps(), roots: allWorkspaceRoots() }),
+		({ key, open, keep, roots }) => {
 			// Only what was recalled for this workspace is written back for it. On a change of folder this effect
 			// runs before the one above has recalled the new folder's tree, with the previous folder's set still in
 			// hand: written then, it replaced the new folder's remembered tree, which came up shut for good.
-			persistExplorerTreeIfAllowed(key, open, keep, recalledFor);
+			persistExplorerTreeIfAllowed(key, open, keep, recalledFor, roots);
 		},
 	);
 	const [openEdOpen, setOpenEdOpen] = createSignal(readExplorerSectionOpen("openEditors"));
@@ -1639,9 +1787,6 @@ export function Explorer() {
 		remember("explorer.openEditors.h", "120");
 	};
 
-	const [outlineFilter, setOutlineFilter] = createSignal("");
-	// The outline's filter is out of sight until its menu or Ctrl+F asks for it (ADR 0050).
-	const outlineFilterBox = filterToggle(outlineFilter, setOutlineFilter);
 	const hasScope = createMemo(() => Boolean(scopedFolder()));
 	createEffect(
 		() => hasScope(),
@@ -1700,10 +1845,16 @@ export function Explorer() {
 		if (multiRoot()) {
 			const rootKeys = allWorkspaceRoots().map(explorerPathKey);
 			const rootSet = new Set(rootKeys);
-			const hasSub = [...expanded()].some((p) => !rootSet.has(explorerPathKey(p)));
-			if (hasSub) {
-				setExpanded(new Set(rootKeys));
-			} else if (anyOpen()) {
+			const openRoots = rootKeys.filter((r) => expanded().has(r));
+			const hasVisibleSub =
+				openRoots.length > 0 &&
+				[...expanded()].some((p) => {
+					const key = explorerPathKey(p);
+					return !rootSet.has(key) && openRoots.some((r) => isInside(r, key));
+				});
+			if (hasVisibleSub) {
+				setExpanded(new Set(openRoots));
+			} else if (openRoots.length > 0) {
 				setExpanded(new Set<string>());
 			} else {
 				setExpanded(new Set(rootKeys));
@@ -1775,6 +1926,7 @@ export function Explorer() {
 										const activateOpenEditor = () => {
 											const cur = item();
 											closeComparison();
+											closeReplaceableReview();
 											setState((s) => {
 												if (s.bottomMaximized) s.bottomMaximized = false;
 												s.centerView = "editors";
@@ -2016,6 +2168,7 @@ export function resetExplorerWorkspaceState() {
 	setExpanded(new Set<string>());
 	setDropInto(null);
 	setFocused(null);
+	outlineFilterBox.clear();
 }
 
 onWorkspaceFullReset(resetExplorerWorkspaceState);

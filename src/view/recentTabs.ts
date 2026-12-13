@@ -4,6 +4,7 @@
 // one that is showing when Ctrl is let go is the one that was gone to.
 import { onFlush, snapshot } from "solid-js";
 import { ofOpen, stepped, used, walkHolds } from "../shared/tabOrder";
+import { closeReplaceableReview } from "./editor/Review";
 import { focusEditor, pathChanges, revealSignal, setState, state } from "./state";
 
 const orders = new Map<number, string[]>();
@@ -95,6 +96,7 @@ export function stepRecent(by: 1 | -1, hold?: boolean) {
 	if (!next) return void (stepping = null);
 	stepping.at = next.at;
 	// Activate the already-open tab synchronously so rapid Ctrl+Tab steps advance A -> B -> C without racing async openFile.
+	closeReplaceableReview();
 	setState((s) => {
 		const g = s.groups[index];
 		if (g) g.active = next.path;
