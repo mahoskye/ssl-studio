@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createBackend, type Host } from "../src/bun/backend";
@@ -28,7 +28,7 @@ import {
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
 
-const rootTmp = mkdtempSync(join(tmpdir(), "ssl-hist-sqlite-"));
+const rootTmp = realpathSync(mkdtempSync(join(tmpdir(), "ssl-hist-sqlite-")));
 afterAll(() => {
 	rmSync(rootTmp, { recursive: true, force: true });
 });
@@ -326,6 +326,15 @@ describe("SQLite local history — compression, deduplication, deltas, checkpoin
 	});
 
 	test("backend RPC wires historyCheckpoint, historyLabel, historyDelete, historyClear, historyStats, and rename tracking", async () => {
+		const sandbox = join(rootTmp, "rpc-dirs");
+		const origDirs = { ...dirs };
+		dirs.config = join(sandbox, "config");
+		dirs.data = join(sandbox, "data");
+		dirs.state = join(sandbox, "state");
+		mkdirSync(dirs.config, { recursive: true });
+		mkdirSync(dirs.data, { recursive: true });
+		mkdirSync(dirs.state, { recursive: true });
+
 		const ws = join(rootTmp, "rpc-ws");
 		mkdirSync(ws, { recursive: true });
 		const fileA = join(ws, "Script.ssl");
@@ -360,10 +369,7 @@ describe("SQLite local history — compression, deduplication, deltas, checkpoin
 			expect(await b.api.history(fileB)).toEqual([]);
 		} finally {
 			b.dispose();
-			const { rootKey } = historyKey(ws, ws);
-			for (const suffix of ["", "-wal", "-shm"]) {
-				rmSync(join(dirs.data, "history", `${rootKey}.sqlite${suffix}`), { force: true });
-			}
+			Object.assign(dirs, origDirs);
 		}
 	});
 });

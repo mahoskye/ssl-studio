@@ -5,11 +5,12 @@ import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
 import DOMPurify from "dompurify";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { createRoot, flush, snapshot } from "solid-js";
+import { createRoot, createSignal, flush, snapshot } from "solid-js";
 import type { GitStatus } from "../src/shared/gitStatus";
-import type { BackendEvents, Workspace, WorkspaceGitRepo } from "../src/shared/protocol";
+import { DEFAULT_SETTINGS, type BackendEvents, type Workspace, type WorkspaceGitRepo } from "../src/shared/protocol";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
+import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import { diffCsvTables, shouldCloseComparisonOnEscape } from "../src/view/editor/reviewFlow";
 import { folderRowMenuEntries, folderTrailInRepo, pruneRepoDrafts, relPathInRepo } from "../src/view/panels/gitTree";
 import dark from "../src/view/themes/studio-dark.json";
@@ -436,15 +437,25 @@ mock.module("monaco-editor/editor/contrib/semanticTokens/browser/documentSemanti
 mock.module("monaco-editor/editor/editor.worker?worker", () => ({ default: class {} }));
 mock.module(`${resolve(import.meta.dir, "../src/view/editor/markdownLive.worker.ts")}?worker`, () => ({ default: class {} }));
 
-let askHandler: (prompt: string, initial?: string) => Promise<string | null> | string | null = () => null;
-let chooseHandler: (prompt: string, options?: string[], opts?: any) => Promise<string | null> | string | null = () => null;
-let quickPickHandler: (options: any) => Promise<any> | any = () => null;
+// Full DialogQueue.unified export isolation so alphabetical LC_ALL=C CI order never poisons downstream view tests (C3-11).
+const [gitDialogOverlay, setGitDialogOverlay] = createSignal<DialogOverlay | null>(null);
+const gitDialogQueue = DialogQueue.unified(setGitDialogOverlay);
+let askHandler: ((prompt: string, initial?: string) => Promise<string | null> | string | null) | null = () => null;
+let chooseHandler: ((prompt: string, options?: string[], opts?: any) => Promise<string | null> | string | null) | null = () => null;
+let quickPickHandler: ((options: any) => Promise<any> | any) | null = () => null;
 mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
-	ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
-	choose: async (prompt: string, options?: string[], opts?: any) => chooseHandler(prompt, options, opts),
-	quickPick: async (options: any) => quickPickHandler(options),
-	quickPickMany: async () => null,
-	browseWorkspaceFile: async () => null,
+	currentDialogOverlay: () => gitDialogOverlay(),
+	finishDialogOverlay: (overlay: DialogOverlay, value: any) => gitDialogQueue.finishOverlay(overlay, value),
+	ask: async (prompt: string, initial = "", options?: { secret?: boolean }) =>
+		askHandler ? askHandler(prompt, initial) : gitDialogQueue.ask(prompt, initial, options),
+	choose: async (prompt: string, options: string[] = [], opts: any = {}) =>
+		chooseHandler ? chooseHandler(prompt, options, opts) : gitDialogQueue.choose(prompt, options, opts),
+	quickPick: async (options: any) =>
+		quickPickHandler ? quickPickHandler(options) : options?.canPickMany ? gitDialogQueue.quickPickMany(options) : gitDialogQueue.quickPick(options),
+	quickPickMany: async (options: any) => gitDialogQueue.quickPickMany(options),
+	browseWorkspaceFile: async (options: any) => gitDialogQueue.browseWorkspaceFile({ ...options, exclude: new Set(options?.exclude ?? []) }),
+	Dialogs: () => null,
+	FileBrowserModal: () => null,
 }));
 
 const readSrc = (rel: string) => readFileSync(resolve(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
@@ -524,9 +535,13 @@ async function withMockBackendWs<T>(
 		for (const ws of clients) ws.send(msg);
 	};
 	try {
-		const { connect } = await import("../src/view/backend");
+		const { connect, disconnectForTest } = await import("../src/view/backend");
 		await connect();
-		return await fn({ push });
+		try {
+			return await fn({ push });
+		} finally {
+			disconnectForTest();
+		}
 	} finally {
 		for (const ws of clients) {
 			try {
@@ -557,16 +572,17 @@ const {
 	gitFailure,
 	gitRepos,
 	gitStatus,
+	gitVersion,
 	reconcileOpenTabsForRepo,
 	refreshGit,
 	showChange,
 	useGit,
 } = await import("../src/view/git");
-const { closeReview, openComparison, openReview, review, ReviewView } = await import("../src/view/editor/Review");
+const { closeReview, openComparison, openReview, resolveReviewTargetPath, review, ReviewView } = await import("../src/view/editor/Review");
 const { gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { useGitMarks } = await import("../src/view/editor/gitMarks");
 const gitPanelMod = await import("../src/view/panels/Git");
-const { GitPanel } = gitPanelMod;
+const { commitShortcutLabel, GitPanel, gitPanelStateForTest, repoMultiSelectLabel } = gitPanelMod;
 const { StatusBar } = await import("../src/view/StatusBar");
 const { focusCenterSurface } = await import("../src/view/shellEffects");
 
@@ -614,6 +630,10 @@ afterEach(() => {
 
 afterAll(() => {
 	resetViewTestState();
+	// Release local handler overrides so subsequent test files in alphabetical CI order fall through to real DialogQueue.unified (C3-11).
+	askHandler = null;
+	chooseHandler = null;
+	quickPickHandler = null;
 	if (hadDomPurifySanitize) (DOMPurify as any).sanitize = origDomPurifySanitize;
 	else delete (DOMPurify as any).sanitize;
 	for (const [k, existed, val] of savedGlobals) {
@@ -2284,5 +2304,528 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 		const stopFocusBlock = egSrc.slice(egSrc.indexOf("const stopFocus = focusRequest.listen("), egSrc.indexOf("setMountedEditor(editor);"));
 		expect(stopFocusBlock).toContain("queueMicrotask(");
 		expect(stopFocusBlock).toContain("liveEditorAt(props.index)");
+	});
+});
+
+// =============================================================================
+// 6. Cycle 3 Adversarial QA Ratchets (C3-3, C3-5, C3-6, C3-7, C3-8, C3-10)
+// =============================================================================
+describe("Cycle 3 adversarial QA view ratchets (peer sync, review lifecycle, UNC, platform shortcuts, GitPanel & gitMarks)", () => {
+	test("[REQ-01][REQ-04][REQ-08][REQ-17][REQ-18] C3-3: useGit refreshes status, gitVersion, and open tabs immediately when peer gitChanged event arrives over WebSocket", async () => {
+		const ws: Workspace = {
+			id: "ws-peer-git",
+			root: "/peer",
+			name: "Peer",
+			folders: [{ path: "/peer", name: "Peer", primary: true }],
+		};
+		let stagedNow = false;
+		let diskText = ":RETURN 1;\n";
+		let sizesCalls = 0;
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitStatus") {
+					return {
+						branch: stagedNow ? "feat/peer" : "main",
+						detached: false,
+						initial: false,
+						ahead: 0,
+						behind: 0,
+						files: stagedNow
+							? [{ path: "/peer/a.ssl", staged: "modified", unstaged: null }]
+							: [{ path: "/peer/a.ssl", staged: null, unstaged: "modified" }],
+					} satisfies GitStatus;
+				}
+				if (method === "read") {
+					return { text: diskText, encoding: "utf8", binary: false, size: diskText.length, mtime: diskText === ":RETURN 1;\n" ? 100 : 200 };
+				}
+				if (method === "sizes") {
+					sizesCalls++;
+					return { [String((args[0] as string[])[0])]: diskText.length };
+				}
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				return null;
+			},
+			async ({ push }) => {
+				let disposeGit: (() => void) | undefined;
+				try {
+					createRoot((d) => {
+						disposeGit = d;
+						useGit();
+					});
+					setState((s) => {
+						s.workspace = structuredClone(ws);
+					});
+					flush();
+					await Bun.sleep(25);
+					await openFile("/peer/a.ssl", { keep: true });
+					expect(gitStatus()?.files[0]?.staged).toBeNull();
+					const verBefore = gitVersion();
+
+					// 1. Peer stage notification updates gitStatus and bumps gitVersion (for gitMarks / Graph)
+					stagedNow = true;
+					push("gitChanged", { repoRoot: "/peer" });
+					await Bun.sleep(30);
+					expect(gitStatus()?.files[0]?.staged).toBe("modified");
+					expect(gitVersion()).toBeGreaterThan(verBefore);
+
+					// 2. Peer checkout/stash notification with diskChanged: true reconciles clean open buffer from disk
+					diskText = ":RETURN 99;\n";
+					const sizesBefore = sizesCalls;
+					push("gitChanged", { repoRoot: "/peer", diskChanged: true });
+					await Bun.sleep(40);
+					expect(sizesCalls).toBeGreaterThan(sizesBefore);
+					expect(documents.get("/peer/a.ssl")?.model.getValue()).toBe(":RETURN 99;\n");
+				} finally {
+					disposeGit?.();
+				}
+			},
+		);
+	});
+
+	test("[REQ-14][REQ-16][CTR-08][STATE-09] C3-5: openReview drops stale workspace reviews across same-Primary full resets and closes reviews targeting removed Secondary folders", async () => {
+		const wsAB: Workspace = {
+			id: "ws-ab",
+			root: "/wsA",
+			name: "AB",
+			folders: [
+				{ path: "/wsA", name: "A", primary: true },
+				{ path: "/wsB", name: "B", primary: false },
+			],
+		};
+		const wsAC: Workspace = {
+			id: "ws-ac",
+			root: "/wsA",
+			name: "AC",
+			folders: [
+				{ path: "/wsA", name: "A", primary: true },
+				{ path: "/wsC", name: "C", primary: false },
+			],
+		};
+		const wsOnlyA: Workspace = {
+			id: "ws-ab",
+			root: "/wsA",
+			name: "A",
+			folders: [{ path: "/wsA", name: "A", primary: true }],
+		};
+
+		await withMockBackendWs(
+			async (method) => {
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				if (method === "gitRepos" || method === "gitRecentLog" || method === "gitTicketLog" || method === "listDocs" || method === "files") return [];
+				if (method === "docAudit") return { issues: [], unusedAttachments: [] };
+				if (method === "project") return null;
+				if (method === "unsavedKept") return [];
+				return null;
+			},
+			async () => {
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+				});
+				flush();
+
+				// Part 1: Actionable R1 open, R2 paused in Replace prompt -> same-Primary full reset [A, B] -> [A, C]
+				let resolveChoose!: (v: string | null) => void;
+				chooseHandler = () =>
+					new Promise<string | null>((res) => {
+						resolveChoose = res;
+					});
+
+				expect(
+					await openReview({
+						title: "R1",
+						path: "/wsA/a.ssl",
+						original: "a",
+						proposed: "b",
+						language: "ssl",
+						onAccept: () => {},
+					}),
+				).toBe(true);
+				expect(review()?.title).toBe("R1");
+
+				const pendingR2 = openReview({
+					title: "R2 stale",
+					path: "/wsB/b.ssl",
+					original: "x",
+					proposed: "y",
+					language: "ssl",
+					onAccept: () => {},
+				});
+				await Bun.sleep(10);
+
+				await handleRemoteWorkspaceChange(structuredClone(wsAC), "reset");
+				flush();
+				expect(review()).toBeNull();
+
+				// Resolve the stale modal with Replace -> R2 MUST NOT resurface on workspace [A, C]
+				resolveChoose("Replace");
+				expect(await pendingR2).toBe(false);
+				expect(review()).toBeNull();
+
+				// Part 2: Review targeting removed Secondary folder /wsB closes automatically on live folder removal
+				chooseHandler = () => null;
+				setState((s) => {
+					s.workspace = structuredClone(wsAB);
+				});
+				flush();
+				let rejectedSecondary = false;
+				expect(
+					await openComparison({
+						title: "Secondary diff",
+						path: "/wsB/sub.ssl",
+						before: "old",
+						after: "new",
+						beforeLabel: "HEAD",
+						afterLabel: "Now",
+					}),
+				).toBe(true);
+				// Also test actionable review on removed secondary so onReject fires
+				expect(
+					await openReview({
+						title: "Secondary actionable",
+						path: "/wsB/sub.ssl",
+						original: "old",
+						proposed: "new",
+						language: "ssl",
+						onAccept: () => {},
+						onReject: () => {
+							rejectedSecondary = true;
+						},
+					}),
+				).toBe(true);
+				expect(review()?.path).toBe("/wsB/sub.ssl");
+
+				await handleRemoteWorkspaceChange(structuredClone(wsOnlyA), "mutation");
+				flush();
+				expect(review()).toBeNull();
+				expect(rejectedSecondary).toBe(true);
+			},
+		);
+	});
+
+	test("[REQ-16][CTR-03][STATE-09] C3-6: resolveReviewTargetPath preserves Windows UNC and leading-backslash paths without prefixing wsRoot", () => {
+		const neverInside = () => false;
+		const identity = (p: string) => p;
+		expect(resolveReviewTargetPath("\\\\server\\share\\file.ssl", "C:\\ws", neverInside, identity)).toBe("\\\\server\\share\\file.ssl");
+		expect(resolveReviewTargetPath("\\dir\\file.ssl", "C:\\ws", neverInside, identity)).toBe("\\dir\\file.ssl");
+		expect(resolveReviewTargetPath("C:\\other\\file.ssl", "C:\\ws", neverInside, identity)).toBe("C:\\other\\file.ssl");
+		expect(resolveReviewTargetPath("/abs/file.ssl", "/ws", neverInside, identity)).toBe("/abs/file.ssl");
+		expect(resolveReviewTargetPath("untitled:1", "/ws", neverInside, identity)).toBe("untitled:1");
+		expect(resolveReviewTargetPath("src/a.ssl", "/ws", neverInside, identity)).toBe("/ws/src/a.ssl");
+	});
+
+	test("[REQ-05][CTR-10] C3-7: GitPanel shortcut hints adapt to macOS (Cmd+Enter / Cmd+Click) vs non-macOS (Ctrl+Enter / Ctrl+Click)", async () => {
+		expect(commitShortcutLabel(true)).toBe("Cmd+Enter");
+		expect(commitShortcutLabel(false)).toBe("Ctrl+Enter");
+		expect(repoMultiSelectLabel(true)).toBe("Cmd+Click");
+		expect(repoMultiSelectLabel(false)).toBe("Ctrl+Click");
+
+		const gitSrc = readSrc("src/view/panels/Git.tsx");
+		expect(gitSrc).not.toContain('"Ctrl+Enter"');
+		expect(gitSrc).not.toContain("(Ctrl+Enter");
+		expect(gitSrc).not.toContain("Ctrl/Cmd+Click");
+
+		const origNavDescriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+		const setPlatform = (platform: string) => {
+			Object.defineProperty(globalThis, "navigator", { value: { platform }, configurable: true });
+		};
+		const ws: Workspace = {
+			id: "ws-mac-keys",
+			root: "/macws",
+			name: "MacWs",
+			folders: [{ path: "/macws", name: "MacWs", primary: true }],
+		};
+		try {
+			await withMockBackendWs(
+				async (method) => {
+					if (method === "gitStatus") {
+						return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [{ path: "/macws/a.ssl", staged: "modified", unstaged: null }] };
+					}
+					if (method === "gitRecentLog" || method === "gitTicketLog" || method === "listDocs" || method === "files") return [];
+					if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+					return null;
+				},
+				async () => {
+					setState((s) => {
+						s.workspace = structuredClone(ws);
+					});
+					flush();
+					await refreshGit();
+					let disposePanel: (() => void) | undefined;
+					try {
+						createRoot((d) => {
+							disposePanel = d;
+							GitPanel();
+						});
+						flush();
+						const mounted = gitPanelStateForTest().mounted()!;
+						setPlatform("MacIntel");
+						const macCommit = mounted.moreMenuItems().find((i) => typeof i === "object" && i.label === "Commit");
+						expect(typeof macCommit === "object" && macCommit.keys).toBe("Cmd+Enter");
+
+						setPlatform("Linux x86_64");
+						const linuxCommit = mounted.moreMenuItems().find((i) => typeof i === "object" && i.label === "Commit");
+						expect(typeof linuxCommit === "object" && linuxCommit.keys).toBe("Ctrl+Enter");
+					} finally {
+						disposePanel?.();
+					}
+				},
+			);
+		} finally {
+			if (origNavDescriptor) Object.defineProperty(globalThis, "navigator", origNavDescriptor);
+			else delete (globalThis as any).navigator;
+		}
+	});
+
+	test("[REQ-05][REQ-07][REQ-11][STATE-08] C3-8: mounted GitPanel clears local disclosure state on same-Primary reset and guards stale initRepoFor/make/stageAll across switches", async () => {
+		const wsA: Workspace = {
+			id: "ws-c3-8",
+			root: "/c38",
+			name: "C38",
+			folders: [
+				{ path: "/c38", name: "C38", primary: true },
+				{ path: "/c38-b", name: "B", primary: false },
+			],
+		};
+		const wsA2: Workspace = {
+			id: "ws-c3-8-alt",
+			root: "/c38",
+			name: "C38",
+			folders: [
+				{ path: "/c38", name: "C38", primary: true },
+				{ path: "/c38-c", name: "C", primary: false },
+			],
+		};
+		let resolveInit!: (v: { ok: boolean; message: string }) => void;
+		let resolveInit2!: (v: { ok: boolean; message: string }) => void;
+		let initCall = 0;
+		let resolveStage!: () => void;
+		let useNonRepo = false;
+
+		await withMockBackendWs(
+			async (method) => {
+				if (method === "gitRepos") {
+					if (useNonRepo) {
+						return [
+							{ root: "/c38", repoTop: null, name: "C38", folderRoots: ["/c38"], readOnly: false, status: null },
+							{ root: "/c38-b", repoTop: null, name: "B", folderRoots: ["/c38-b"], readOnly: false, status: null },
+						];
+					}
+					return [
+						{
+							root: "/c38",
+							repoTop: "/c38",
+							name: "C38",
+							folderRoots: ["/c38"],
+							readOnly: false,
+							status: {
+								branch: "main",
+								detached: false,
+								initial: false,
+								ahead: 0,
+								behind: 0,
+								files: [
+									{ path: "/c38/a.ssl", staged: null, unstaged: "modified" },
+									{ path: "/c38/subrepo", staged: null, unstaged: "untracked", repository: true },
+									{ path: "/c38/conflict.ssl", staged: null, unstaged: "conflict" },
+								],
+							},
+						},
+						{ root: "/c38-b", repoTop: null, name: "B", folderRoots: ["/c38-b"], readOnly: false, status: null },
+					];
+				}
+				if (method === "gitInit") {
+					initCall++;
+					return new Promise((res) => {
+						if (initCall === 1) resolveInit = res;
+						else resolveInit2 = res;
+					});
+				}
+				if (method === "gitStage") {
+					return new Promise<void>((res) => {
+						resolveStage = res;
+					});
+				}
+				if (method === "gitRecentLog" || method === "gitTicketLog" || method === "listDocs" || method === "files" || method === "unsavedKept") return [];
+				if (method === "docAudit") return { issues: [], unusedAttachments: [] };
+				if (method === "project") return null;
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				return null;
+			},
+			async () => {
+				setState((s) => {
+					s.workspace = structuredClone(wsA);
+				});
+				flush();
+				await refreshGit();
+
+				let disposePanel: (() => void) | undefined;
+				try {
+					createRoot((d) => {
+						disposePanel = d;
+						GitPanel();
+					});
+					flush();
+					const ps = gitPanelStateForTest();
+					const mounted = ps.mounted()!;
+
+					// 1. Mounted GitPanel local disclosure state resets on same-Primary full workspace reset!
+					mounted.setCollapsed(new Set(["sec:changes"]));
+					mounted.setExpandedCommit("abcdef123456");
+					mounted.setDriftOpen(true);
+					mounted.setCommitsOpen(true);
+					mounted.setCommitScope("file");
+					flush();
+
+					await handleRemoteWorkspaceChange(structuredClone(wsA2), "reset");
+					flush();
+					expect(mounted.collapsed().size).toBe(0);
+					expect(mounted.expandedCommit()).toBeNull();
+					expect(mounted.driftOpen()).toBe(false);
+					expect(mounted.commitsOpen()).toBe(false);
+					expect(mounted.commitScope()).toBe("active");
+
+					// 2. Stale initRepoFor resolving after reset fires zero toast & does NOT wipe a new init's busy state
+					useNonRepo = true;
+					await refreshGit();
+					setState((s) => {
+						s.messages = [];
+					});
+					const staleInit = mounted.initRepoFor("/c38", false);
+					await Bun.sleep(10);
+					expect(ps.initializing()).toBe(true);
+
+					// Reset workspace and start a brand-new init in the new workspace
+					await handleRemoteWorkspaceChange(structuredClone(wsA), "reset");
+					flush();
+					expect(ps.initializing()).toBe(false);
+					const freshInit = mounted.initRepoFor("/c38", false);
+					await Bun.sleep(10);
+					expect(ps.initializing()).toBe(true);
+
+					// Now resolve the STALE first init -> must NOT notify or clear freshInit's initializing() flag!
+					setState((s) => {
+						s.messages = [];
+					});
+					resolveInit({ ok: true, message: "Stale init toast" });
+					await staleInit;
+					expect(snapshot(state).messages.some((m) => m.text.includes("Stale init toast"))).toBe(false);
+					expect(ps.initializing()).toBe(true);
+
+					// Cleanly finish freshInit
+					resolveInit2({ ok: true, message: "Fresh init ok" });
+					await freshInit;
+					expect(ps.initializing()).toBe(false);
+
+					// 3. Stale stageAll across workspace switch must NOT fire skipped own-repo / conflict toasts into new workspace
+					useNonRepo = false;
+					await refreshGit();
+					setState((s) => {
+						s.messages = [];
+					});
+					const staleStageAll = mounted.stageAll();
+					await Bun.sleep(10);
+					await handleRemoteWorkspaceChange(structuredClone(wsA2), "reset");
+					flush();
+					setState((s) => {
+						s.messages = [];
+					});
+					resolveStage();
+					await staleStageAll;
+					expect(snapshot(state).messages.some((m) => /Left out|Skipped 1 conflicted/i.test(m.text))).toBe(false);
+				} finally {
+					disposePanel?.();
+				}
+			},
+		);
+	});
+
+	test("[REQ-17][ERR-10] C3-10: useGitMarks clears decorations when active path leaves documents and avoids Primary gitStatus fallback for newly added non-Git Secondary folders", async () => {
+		const baseCalls: string[] = [];
+		const wsInitial: Workspace = {
+			id: "ws-c3-10",
+			root: "/repoA",
+			name: "RepoA",
+			folders: [{ path: "/repoA", name: "RepoA", primary: true }],
+		};
+		const wsWithNewSecondary: Workspace = {
+			id: "ws-c3-10",
+			root: "/repoA",
+			name: "RepoA",
+			folders: [
+				{ path: "/repoA", name: "RepoA", primary: true },
+				{ path: "/newPlainC", name: "PlainC", primary: false },
+			],
+		};
+
+		await withMockBackendWs(
+			async (method, args) => {
+				if (method === "gitStatus") {
+					return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
+				}
+				if (method === "gitBase") {
+					baseCalls.push(String(args[0]));
+					return "orig\n";
+				}
+				if (method === "read") return { text: "changed\n", encoding: "utf8", binary: false, size: 8, mtime: 100 };
+				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };
+				return null;
+			},
+			async () => {
+				setState((s) => {
+					s.workspace = structuredClone(wsInitial);
+				});
+				flush();
+				await refreshGit();
+				await openFile("/repoA/tracked.ssl", { keep: true });
+				const repoModel = documents.get("/repoA/tracked.ssl")!.model;
+				let currentEditorModel: any = repoModel;
+				const applied: any[] = [];
+				let modelChangeCb: (() => void) | null = null;
+				const fakeEditor: any = {
+					getModel: () => currentEditorModel,
+					createDecorationsCollection: () => ({
+						set: (d: any[]) => applied.push(d),
+						clear: () => applied.push([]),
+					}),
+					onDidChangeModel: (cb: () => void) => {
+						modelChangeCb = cb;
+						return { dispose: () => {} };
+					},
+					onDidChangeModelContent: () => ({ dispose: () => {} }),
+				};
+
+				const [activeMarkPath, setActiveMarkPath] = createSignal<string | null>("/repoA/tracked.ssl");
+				const dispose = createRoot((d) => {
+					useGitMarks(fakeEditor, activeMarkPath);
+					return d;
+				});
+				try {
+					flush();
+					await Bun.sleep(25);
+					expect(baseCalls).toEqual(["/repoA/tracked.ssl"]);
+					expect(applied.at(-1)?.length).toBeGreaterThan(0);
+
+					// 1. Remove active path from `documents` while editor still transiently holds undisposed repoModel -> marks MUST clear!
+					documents.delete("/repoA/tracked.ssl");
+					modelChangeCb!();
+					expect(applied.at(-1)).toEqual([]);
+
+					// 2. Add a new non-Git Secondary folder /newPlainC BEFORE gitRepos() refreshes -> MUST NOT inherit Primary's gitStatus()!
+					setState((s) => {
+						s.workspace = structuredClone(wsWithNewSecondary);
+					});
+					await openFile("/newPlainC/plain.ssl", { keep: true });
+					currentEditorModel = documents.get("/newPlainC/plain.ssl")!.model;
+					baseCalls.length = 0;
+					setActiveMarkPath("/newPlainC/plain.ssl");
+					flush();
+					await Bun.sleep(25);
+					expect(baseCalls).toEqual([]);
+				} finally {
+					dispose();
+					repoModel.dispose();
+				}
+			},
+		);
 	});
 });

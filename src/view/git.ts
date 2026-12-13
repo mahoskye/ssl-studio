@@ -5,8 +5,8 @@
 import { createEffect, createMemo, createSignal, onSettled, snapshot } from "solid-js";
 import { branchLabel, changeWord, type GitFile, type GitStatus } from "../shared/gitStatus";
 import { baseName, isInside, relativeTo } from "../shared/paths";
-import type { WorkspaceGitRepo } from "../shared/protocol";
-import { backend, inApp } from "./backend";
+import type { BackendEvents, WorkspaceGitRepo } from "../shared/protocol";
+import { backend, inApp, on } from "./backend";
 import { choose } from "./dialogs";
 import { openReview } from "./editor/Review";
 import { languageFor } from "./editor/languages";
@@ -185,6 +185,22 @@ export function refreshGitSoon() {
 	timer = setTimeout(() => void refreshGit(), 400);
 }
 
+/** Handles a peer browser tab's Git mutation event: reconciles open tabs/history on disk changes and refreshes Git status & gutter marks (C3-3). */
+export async function handlePeerGitChanged(payload: BackendEvents["gitChanged"]): Promise<void> {
+	const startId = gitWorkspaceIdentity();
+	if (!startId) return;
+	if (payload.diskChanged) {
+		if (payload.path) {
+			historyChanged.fire(canonical(payload.path));
+		} else {
+			await reconcileOpenTabsForRepo(payload.repoRoot);
+			if (gitWorkspaceIdentity() !== startId) return;
+			bumpTreeWithoutDoubleGitPoll();
+		}
+	}
+	await refreshGit();
+}
+
 /** Keeps the status in step with the workspace: when a folder opens, when files change, and when the window is come back to. Called once, from the window. */
 export function useGit() {
 	const root = createMemo(() => [workspaceKey(state.workspace) || undefined, resetNonce()] as const);
@@ -219,10 +235,15 @@ export function useGit() {
 		{ defer: true },
 	);
 	// A commit made in a terminal is not heard of: coming back to the window asks again.
+	// Peer browser-tab Git mutations arrive immediately via `gitChanged` (C3-3).
 	onSettled(() => {
 		const focused = () => snapshot(state).workspace && refreshGitSoon();
+		const offPeerGit = on("gitChanged", (payload) => {
+			void handlePeerGitChanged(payload);
+		});
 		window.addEventListener("focus", focused);
 		return () => {
+			offPeerGit();
 			suppressedTreeVersion = -1;
 			clearTimeout(timer);
 			window.removeEventListener("focus", focused);

@@ -853,7 +853,10 @@ describe("R8B-6 — Explorer hardening, explorerMoves, and Rows focus", () => {
 
 	test("Explorer.tsx and Rows.tsx structural hardening checks", () => {
 		const expSrc = readSrc("../src/view/panels/Explorer.tsx");
-		expect(expSrc).toContain("await quickPick<DocFile>");
+		// Governing-doc pick is a QuickPick (ADR 0032), reached through the test-overridable `explorerPrompts.quickPick` hook (C3-9),
+		// which must itself delegate to the shell `quickPick` (never a button-bar `choose`).
+		expect(expSrc).toContain("await explorerPrompts.quickPick<DocFile>");
+		expect(expSrc).toContain("quickPick: ((options: any) => quickPick(options)) as typeof quickPick,");
 		expect(expSrc).not.toContain("choose(`Open governing doc");
 		expect(expSrc).toContain("if (key !== lastWorkspaceKey)");
 		expect(expSrc).toContain("setClip(null);");

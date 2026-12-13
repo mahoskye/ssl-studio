@@ -377,7 +377,7 @@ describe("M4 — the part of a Windows path that case never tells apart", () => 
 	test("every compare of a path with the workspace's folder goes through it (source only: the paths are Windows's)", () => {
 		const src = readSrc("src/bun/workspace.ts");
 		expect(src).toContain("const folding = (root: string) => (foldsCase(root) ? (p: string) => p.toLowerCase() : (p: string) => foldVolume(p));");
-		expect(src.match(/const fold = folding\(/g)?.length).toBe(3);
+		expect(src.match(/const fold = folding\(/g)?.length).toBe(4);
 		expect(src).not.toContain(": (p: string) => p;");
 	});
 });

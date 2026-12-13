@@ -405,6 +405,16 @@ function setupPlanWorkspace(opts: { readOnly?: boolean; model?: string; localMod
 	resetBuildRuns();
 	closeReview();
 	forgetKeptRecord();
+	for (const doc of [...documents.values()]) {
+		try {
+			doc.model?.dispose?.();
+		} catch {}
+	}
+	for (const m of [...monaco.editor.getModels()]) {
+		try {
+			m?.dispose?.();
+		} catch {}
+	}
 	documents.clear();
 	diskFiles.clear();
 	writeCalls.length = 0;
@@ -518,6 +528,16 @@ afterAll(() => {
 	setAgent((s) => {
 		s.busy = false;
 	});
+	for (const doc of [...documents.values()]) {
+		try {
+			doc.model?.dispose?.();
+		} catch {}
+	}
+	for (const m of [...monaco.editor.getModels()]) {
+		try {
+			m?.dispose?.();
+		} catch {}
+	}
 	documents.clear();
 	storage.clear();
 	disconnectForTest();

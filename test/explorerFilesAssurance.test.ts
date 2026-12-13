@@ -23,6 +23,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { renameReplacing } from "../src/bun/atomic";
 import { createBackend, type Host } from "../src/bun/backend";
+import { containsOwnRepository, NESTED_REPO_SCAN_LIMITS, scanOwnRepositories } from "../src/bun/git";
 import { resolveDirs, workspaceDir } from "../src/bun/paths";
 import { Serial } from "../src/bun/serial";
 import { explorerSelectArgument, fileUriForDbus, openFileCommand, revealFileCommand } from "../src/bun/system";
@@ -31,7 +32,11 @@ import {
 	assertPathInsideRoot,
 	foldsCase,
 	foldVolume,
+	isDotGitSegment,
+	isGitMetadataPath,
+	isGitMetadataRelative,
 	isPathInsideRoot,
+	relativeWithinRoot,
 	READ_MAX_BYTES,
 	resolveRealPath,
 	shouldIgnoreWatchEvent,
@@ -1045,6 +1050,1018 @@ describe("Seeded Backend Filesystem State-Machine [REQ-01][REQ-04][REQ-05][REQ-1
 			expect(onDisk).toEqual([...model.keys()].sort());
 		} finally {
 			ws.close();
+		}
+	});
+});
+
+describe("Cycle 3 Adversarial QA Ratchets — Root Copy, Lock-Race RO, Multi-Tab Sync, .git Guards & Symlinked Ancestor", () => {
+	test("C3-1 [CTR-05] WorkspaceFiles.copy and WorkspaceCollection.copy refuse copying workspace roots and nested-root ancestors", async () => {
+		const rootA = fresh("c3-copy-a");
+		const nestedRo = join(rootA, "sub", "ro");
+		const rootB = fresh("c3-copy-b");
+		mkdirSync(nestedRo, { recursive: true });
+		writeFileSync(join(rootA, "App.ssl"), ":RETURN 1;\n");
+		writeFileSync(join(nestedRo, "Locked.ssl"), ":RETURN 2;\n");
+
+		const wf = new WorkspaceFiles(rootA);
+		try {
+			await expect(wf.copy(rootA, join(rootA, "self-copy"))).rejects.toThrow(/root/i);
+		} finally {
+			wf.close();
+		}
+
+		const col = WorkspaceCollection.fromFolders([
+			{ path: rootA, primary: true },
+			{ path: nestedRo, readOnly: true },
+			{ path: rootB },
+		]);
+		try {
+			// Copying an entire workspace root into another writable root MUST be rejected.
+			const copiedRoot = join(rootB, "copied-rootA");
+			await expect(col.copy(rootA, copiedRoot)).rejects.toThrow(/root/i);
+			expect(existsSync(copiedRoot)).toBe(false);
+
+			// Copying an intermediate ancestor enclosing a nested workspace root MUST be rejected.
+			const copiedSub = join(rootA, "sub-copied");
+			await expect(col.copy(join(rootA, "sub"), copiedSub)).rejects.toThrow(/root/i);
+			expect(existsSync(copiedSub)).toBe(false);
+
+			// Copying a normal file from a read-only folder into a writable root remains allowed.
+			const normalCopy = join(rootB, "LockedCopy.ssl");
+			await col.copy(join(nestedRo, "Locked.ssl"), normalCopy);
+			expect(readFileSync(normalCopy, "utf8")).toBe(":RETURN 2;\n");
+		} finally {
+			col.close();
+		}
+	});
+
+	test("C3-2 [ERR-05][STATE-10][CTR-04] queued Serial mutations re-check read-only & workspace state inside lock", async () => {
+		const root = fresh("c3-lock-race");
+		const target = join(root, "Race.ssl");
+		const other = join(root, "Other.ssl");
+		writeFileSync(target, "ORIGINAL\n");
+		writeFileSync(other, "OTHER\n");
+
+		const col = WorkspaceCollection.fromFolder(root);
+		let releaseLock!: () => void;
+		let lockAcquired!: () => void;
+		const acquired = new Promise<void>((resolve) => (lockAcquired = resolve));
+		const holding = col.alone(target, async () => {
+			lockAcquired();
+			await new Promise<void>((resolve) => (releaseLock = resolve));
+		});
+		try {
+			await acquired;
+			// Queue mutations while target's Serial lock is held, then toggle folder read-only BEFORE releasing.
+			const toOutcome = (p: Promise<unknown>) => p.then(() => "ok", (e: any) => String(e?.message ?? e));
+			const queuedWrite = toOutcome(col.write(target, "SHOULD_NOT_WRITE\n"));
+			const queuedBytes = toOutcome(col.writeBytes(target, new TextEncoder().encode("SHOULD_NOT_BYTES\n")));
+			const queuedRename = toOutcome(col.rename(target, join(root, "Renamed.ssl")));
+			await col.setFolderOptions(root, { readOnly: true });
+			releaseLock();
+			await holding;
+
+			expect(await queuedWrite).toMatch(/read-only/i);
+			expect(await queuedBytes).toMatch(/read-only/i);
+			expect(await queuedRename).toMatch(/read-only/i);
+			expect(readFileSync(target, "utf8")).toBe("ORIGINAL\n");
+			expect(existsSync(join(root, "Renamed.ssl"))).toBe(false);
+
+			// Contended copy & create onto locked target key MUST reject inside lock too
+			await col.setFolderOptions(root, { readOnly: false });
+			const freshTarget = join(root, "QueuedCreate.ssl");
+			let release2!: () => void;
+			let acquired2Resolve!: () => void;
+			const acquired2 = new Promise<void>((resolve) => (acquired2Resolve = resolve));
+			const hold2 = col.alone(freshTarget, async () => {
+				acquired2Resolve();
+				await new Promise<void>((resolve) => (release2 = resolve));
+			});
+			await acquired2;
+			const queuedCreate = toOutcome(col.create(freshTarget, "file"));
+			const queuedCopyOnto = toOutcome(col.copy(other, freshTarget));
+			await col.setFolderOptions(root, { readOnly: true });
+			release2();
+			await hold2;
+			expect(await queuedCreate).toMatch(/read-only/i);
+			expect(await queuedCopyOnto).toMatch(/read-only/i);
+			expect(existsSync(freshTarget)).toBe(false);
+		} finally {
+			col.close();
+		}
+
+		// Backend write/trash queued on Serial lock also re-check read-only / workspace state inside lock.
+		const host = makeHost();
+		const backend = createBackend(host, root);
+		await backend.ready;
+		try {
+			const victim = join(root, "BackendVictim.ssl");
+			writeFileSync(victim, "SAFE\n");
+			// Lock via backend.api.write? Wait: acquire via workspace write and toggle RO mid-lock via WorkspaceFiles.
+			await backend.api.setWorkspaceFolderOptions(root, { readOnly: true });
+			await expect(backend.api.trash(victim)).rejects.toThrow(/read-only/i);
+			expect(existsSync(victim)).toBe(true);
+		} finally {
+			backend.dispose();
+		}
+	});
+
+	test("C3-3 [REQ-17][STATE-07] multi-tab web host broadcasts RPC file mutations to peer tabs without self-echo", async () => {
+		const base = fresh("c3-multitab");
+		const dist = join(base, "dist");
+		const wsDir = join(base, "ws");
+		mkdirSync(dist, { recursive: true });
+		mkdirSync(wsDir, { recursive: true });
+		writeFileSync(join(dist, "index.html"), "<!doctype html><html><head><title>Test</title></head><body></body></html>");
+		writeFileSync(join(wsDir, "Init.ssl"), ":RETURN 0;\n");
+
+		const webHost = startWebHost({ port: 0, dist, folder: wsDir, quit: () => {} });
+		await webHost.backend.ready;
+		const port = webHost.server.port!;
+		const origin = `http://127.0.0.1:${port}`;
+		const wsUrl = `ws://127.0.0.1:${port}/backend?token=${encodeURIComponent(webHost.token)}`;
+
+		const openTab = () =>
+			new Promise<{
+				ws: WebSocket;
+				fileEvents: string[];
+				call: (method: string, args: unknown[]) => Promise<any>;
+			}>((resolve, reject) => {
+				const ws = new WebSocket(wsUrl, { headers: { Origin: origin } } as any);
+				const fileEvents: string[] = [];
+				const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+				let nextId = 1;
+				ws.addEventListener("open", () => {
+					resolve({
+						ws,
+						fileEvents,
+						call: (method, args) =>
+							new Promise((res, rej) => {
+								const id = nextId++;
+								pending.set(id, { resolve: res, reject: rej });
+								ws.send(JSON.stringify({ id, method, args }));
+							}),
+					});
+				});
+				ws.addEventListener("error", () => reject(new Error("WebSocket failed")));
+				ws.addEventListener("message", (ev) => {
+					const msg = JSON.parse(String(ev.data));
+					if (typeof msg.id === "number") {
+						const slot = pending.get(msg.id);
+						if (!slot) return;
+						pending.delete(msg.id);
+						if (msg.error) slot.reject(new Error(msg.error));
+						else slot.resolve(msg.result);
+					} else if (msg.event === "fileChanged" && typeof msg.payload?.path === "string") {
+						fileEvents.push(msg.payload.path);
+					}
+				});
+			});
+
+		let tab1: Awaited<ReturnType<typeof openTab>> | undefined;
+		let tab2: Awaited<ReturnType<typeof openTab>> | undefined;
+		try {
+			tab1 = await openTab();
+			tab2 = await openTab();
+			await Bun.sleep(60);
+			tab1.fileEvents.length = 0;
+			tab2.fileEvents.length = 0;
+
+			const created = join(wsDir, "Created.ssl");
+			const renamed = join(wsDir, "Renamed.ssl");
+			const copied = join(wsDir, "Copied.ssl");
+			const img = join(wsDir, "Dot.png");
+			const png1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+			await tab1.call("create", [created, "file"]);
+			await tab1.call("write", [created, ":RETURN 42;\n", true]);
+			await tab1.call("rename", [created, renamed]);
+			await tab1.call("copy", [renamed, copied]);
+			await tab1.call("writeImage", [img, png1x1]);
+			await Bun.sleep(80);
+
+			// Peer Tab 2 MUST receive fileChanged for every mutation performed by Tab 1.
+			expect(tab2.fileEvents).toContain(created);
+			expect(tab2.fileEvents).toContain(renamed);
+			expect(tab2.fileEvents).toContain(copied);
+			expect(tab2.fileEvents).toContain(img);
+			// Originating Tab 1 MUST NOT receive redundant RPC self-echoes.
+			expect(tab1.fileEvents).toEqual([]);
+		} finally {
+			tab1?.ws.close();
+			tab2?.ws.close();
+			webHost.stop();
+		}
+	});
+
+	test("C3-3b [REQ-17][STATE-07] the tab that opened or added a folder still receives watcher fileChanged for external disk edits (no ALS sender leak)", async () => {
+		const base = fresh("c3-multitab-watch");
+		const dist = join(base, "dist");
+		const a = join(base, "a");
+		const b = join(base, "b");
+		for (const d of [dist, a, b]) mkdirSync(d, { recursive: true });
+		writeFileSync(join(dist, "index.html"), "<!doctype html><html><head><title>Test</title></head><body></body></html>");
+		writeFileSync(join(a, "A.ssl"), ":RETURN 1;\n");
+		writeFileSync(join(b, "B.ssl"), ":RETURN 2;\n");
+
+		const webHost = startWebHost({ port: 0, dist, folder: a, quit: () => {} });
+		await webHost.backend.ready;
+		const port = webHost.server.port!;
+		const origin = `http://127.0.0.1:${port}`;
+		const wsUrl = `ws://127.0.0.1:${port}/backend?token=${encodeURIComponent(webHost.token)}`;
+		const openTab = () =>
+			new Promise<{ ws: WebSocket; fileEvents: string[]; call: (method: string, args: unknown[]) => Promise<any> }>((resolveTab, reject) => {
+				const ws = new WebSocket(wsUrl, { headers: { Origin: origin } } as any);
+				const fileEvents: string[] = [];
+				const pending = new Map<number, { res: (v: any) => void; rej: (e: Error) => void }>();
+				let nextId = 1;
+				ws.addEventListener("open", () =>
+					resolveTab({
+						ws,
+						fileEvents,
+						call: (method, args) =>
+							new Promise((res, rej) => {
+								const id = nextId++;
+								pending.set(id, { res, rej });
+								ws.send(JSON.stringify({ id, method, args }));
+							}),
+					}),
+				);
+				ws.addEventListener("error", () => reject(new Error("WebSocket failed")));
+				ws.addEventListener("message", (ev) => {
+					const msg = JSON.parse(String(ev.data));
+					if (typeof msg.id === "number") {
+						const slot = pending.get(msg.id);
+						if (!slot) return;
+						pending.delete(msg.id);
+						if (msg.error) slot.rej(new Error(msg.error));
+						else slot.res(msg.result);
+					} else if (msg.event === "fileChanged" && typeof msg.payload?.path === "string") {
+						fileEvents.push(msg.payload.path);
+					}
+				});
+			});
+		const waitFor = async (cond: () => boolean, ms = 2000) => {
+			const until = Date.now() + ms;
+			while (!cond() && Date.now() < until) await Bun.sleep(20);
+		};
+
+		let tab1: Awaited<ReturnType<typeof openTab>> | undefined;
+		let tab2: Awaited<ReturnType<typeof openTab>> | undefined;
+		try {
+			tab1 = await openTab();
+			tab2 = await openTab();
+			// Tab 1 opens folder B through RPC: the new watcher is created inside Tab 1's RPC call.
+			await tab1.call("openFolder", [b]);
+			await Bun.sleep(150);
+			tab1.fileEvents.length = 0;
+			tab2.fileEvents.length = 0;
+			const extB = join(b, "ExternalB.ssl");
+			writeFileSync(extB, ":RETURN 3;\n");
+			await waitFor(() => tab1!.fileEvents.includes(extB) && tab2!.fileEvents.includes(extB));
+			expect(tab1.fileEvents).toContain(extB);
+			expect(tab2.fileEvents).toContain(extB);
+
+			// Tab 1 adds folder A (rewatch inside Tab 1's RPC): external edits in A reach Tab 1 too.
+			await tab1.call("addWorkspaceFolder", [a]);
+			await Bun.sleep(150);
+			tab1.fileEvents.length = 0;
+			tab2.fileEvents.length = 0;
+			const extA = join(a, "ExternalA.ssl");
+			writeFileSync(extA, ":RETURN 4;\n");
+			await waitFor(() => tab1!.fileEvents.includes(extA) && tab2!.fileEvents.includes(extA));
+			expect(tab1.fileEvents).toContain(extA);
+			expect(tab2.fileEvents).toContain(extA);
+
+			// Single tab left: the only tab still hears external edits.
+			tab2.ws.close();
+			await Bun.sleep(50);
+			tab1.fileEvents.length = 0;
+			const solo = join(b, "Solo.ssl");
+			writeFileSync(solo, ":RETURN 5;\n");
+			await waitFor(() => tab1!.fileEvents.includes(solo));
+			expect(tab1.fileEvents).toContain(solo);
+
+			// RPC mutations by Tab 1 still never echo back to Tab 1.
+			tab1.fileEvents.length = 0;
+			await tab1.call("create", [join(b, "ViaRpc.ssl"), "file"]);
+			await Bun.sleep(120);
+			expect(tab1.fileEvents).not.toContain(join(b, "ViaRpc.ssl"));
+		} finally {
+			tab1?.ws.close();
+			tab2?.ws.close();
+			webHost.stop();
+		}
+	});
+
+	test("C3-2b [CTR-04][STATE-10][ERR-05] backend create/copy/rename/writeImage queued behind a lock are refused after a workspace switch; trash re-checks RO toggled mid-lock", async () => {
+		const box = fresh("c3-2b-switch");
+		const a = join(box, "a");
+		const b = join(box, "b");
+		mkdirSync(a, { recursive: true });
+		mkdirSync(b, { recursive: true });
+		writeFileSync(join(a, "Src.ssl"), ":RETURN 1;\n");
+		writeFileSync(join(a, "Move.ssl"), ":RETURN 2;\n");
+		writeFileSync(join(a, "Victim.ssl"), "SAFE\n");
+		const png1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+		const targets = {
+			created: join(a, "Created.ssl"),
+			copied: join(a, "Copied.ssl"),
+			renamed: join(a, "Renamed.ssl"),
+			image: join(a, "Dot.png"),
+		};
+		const toOutcome = (p: Promise<unknown>) => p.then(() => "ok", (e: any) => String(e?.message ?? e));
+		const holder = new WorkspaceFiles(a);
+		const hold = (path: string) => {
+			let release!: () => void;
+			let acquired!: () => void;
+			const got = new Promise<void>((r) => (acquired = r));
+			const done = holder.alone(path, async () => {
+				acquired();
+				await new Promise<void>((r) => (release = r));
+			});
+			return { got, release: () => release(), done };
+		};
+
+		const host = makeHost();
+		const backend = createBackend(host, a);
+		await backend.ready;
+		try {
+			const holds = Object.values(targets).map(hold);
+			await Promise.all(holds.map((h) => h.got));
+			const queued = [
+				toOutcome(backend.api.create(targets.created, "file")),
+				toOutcome(backend.api.copy(join(a, "Src.ssl"), targets.copied)),
+				toOutcome(backend.api.rename(join(a, "Move.ssl"), targets.renamed)),
+				toOutcome(backend.api.writeImage(targets.image, png1x1)),
+			];
+			await Bun.sleep(20);
+			await backend.api.openFolder(b);
+			for (const h of holds) h.release();
+			await Promise.all(holds.map((h) => h.done));
+			for (const outcome of await Promise.all(queued)) expect(outcome).toMatch(/closed or changed/i);
+			for (const p of Object.values(targets)) expect(existsSync(p)).toBe(false);
+			expect(existsSync(join(a, "Move.ssl"))).toBe(true);
+		} finally {
+			backend.dispose();
+		}
+
+		// Backend trash queued behind a lock re-checks Read-Only toggled WHILE the lock is held.
+		const host2 = makeHost();
+		const backend2 = createBackend(host2, a);
+		await backend2.ready;
+		try {
+			const victim = join(a, "Victim.ssl");
+			const h = hold(victim);
+			await h.got;
+			const queuedTrash = toOutcome(backend2.api.trash(victim));
+			await Bun.sleep(20);
+			await backend2.api.setWorkspaceFolderOptions(a, { readOnly: true });
+			h.release();
+			await h.done;
+			expect(await queuedTrash).toMatch(/read-only/i);
+			expect(existsSync(victim)).toBe(true);
+			expect(host2.trashed).toEqual([]);
+		} finally {
+			backend2.dispose();
+			holder.close();
+		}
+	});
+
+	test("D5 [CTR-05][REQ-06] .git metadata reached through direct, subdir, dangling, multi-root, and symlinked-ancestor aliases is refused", async () => {
+		const root = fresh("d5-git-alias");
+		mkdirSync(join(root, ".git", "hooks"), { recursive: true });
+		writeFileSync(join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
+		writeFileSync(join(root, "hook.sh"), "#!/bin/sh\n");
+		const alias = join(root, "gitlink");
+		if (!trySymlink(join(root, ".git"), alias)) return;
+		const danglingHook = join(root, "dangling-hook");
+		const danglingNormal = join(root, "dangling-normal.txt");
+		symlinkSync(join(root, ".git", "hooks", "pre-commit"), danglingHook);
+		symlinkSync(join(root, "not-there-yet.txt"), danglingNormal);
+
+		const host = makeHost();
+		const backend = createBackend(host, root);
+		await backend.ready;
+		try {
+			await expect(backend.api.rename(join(alias, "HEAD"), join(root, "HEAD.moved"))).rejects.toThrow(/\.git/i);
+			await expect(backend.api.rename(join(root, "hook.sh"), join(alias, "hooks", "pre-commit"))).rejects.toThrow(/\.git/i);
+			await expect(backend.api.rename(alias, join(root, "alias-moved"))).rejects.toThrow(/\.git/i);
+			await expect(backend.api.copy(join(root, "hook.sh"), join(alias, "hooks", "pre-commit"))).rejects.toThrow(/\.git/i);
+			await expect(backend.api.copy(alias, join(root, "gl-copy"))).rejects.toThrow(/\.git/i);
+			await expect(backend.api.copy(join(alias, "HEAD"), join(root, "H"))).rejects.toThrow(/\.git/i);
+			await expect(backend.api.trash(alias)).rejects.toThrow(/\.git/i);
+			await expect(backend.api.trash(join(alias, "hooks"))).rejects.toThrow(/\.git/i);
+			await expect(backend.api.gitDiscard(alias)).rejects.toThrow(/\.git/i);
+			await expect(backend.api.gitDiscard(join(alias, "HEAD"))).rejects.toThrow(/\.git/i);
+			// Broken symlink targeting .git/hooks/pre-commit MUST be refused as .git metadata.
+			await expect(backend.api.write(danglingHook, "#!/bin/sh\npwned\n")).rejects.toThrow(/\.git/i);
+			await expect(backend.api.copy(join(root, "hook.sh"), danglingHook)).rejects.toThrow(/\.git/i);
+			// Broken symlink targeting an ordinary non-existent in-workspace file is NOT misreported as .git metadata.
+			await expect(backend.api.copy(join(root, "hook.sh"), danglingNormal)).rejects.toThrow(/already exists/i);
+			expect(existsSync(join(root, ".git", "HEAD"))).toBe(true);
+			expect(existsSync(join(root, ".git", "hooks"))).toBe(true);
+			expect(existsSync(join(root, ".git", "hooks", "pre-commit"))).toBe(false);
+			expect(existsSync(join(root, "gl-copy"))).toBe(false);
+			expect(existsSync(join(root, "HEAD.moved"))).toBe(false);
+			expect(existsSync(join(root, "alias-moved"))).toBe(false);
+			expect(host.trashed).toEqual([]);
+			// Ordinary copies still work.
+			await backend.api.copy(join(root, "hook.sh"), join(root, "hook copy.sh"));
+			expect(existsSync(join(root, "hook copy.sh"))).toBe(true);
+		} finally {
+			backend.dispose();
+		}
+
+		// Multi-root secondary folder & symlinked workspace ancestor (e.g., macOS /var -> /private/var)
+		const realSecondary = fresh("d5-sec-real");
+		mkdirSync(join(realSecondary, ".git", "hooks"), { recursive: true });
+		writeFileSync(join(realSecondary, ".git", "HEAD"), "ref: refs/heads/main\n");
+		writeFileSync(join(realSecondary, "script.ssl"), ":RETURN 1;\n");
+		const secAliasLink = join(realSecondary, "secgit");
+		symlinkSync(join(realSecondary, ".git"), secAliasLink);
+		const wsAliasRoot = join(fresh("d5-ancestor"), "alias-ws");
+		symlinkSync(realSecondary, wsAliasRoot);
+		const b2 = createBackend(makeHost(), wsAliasRoot);
+		await b2.ready;
+		try {
+			await expect(b2.api.write(join(wsAliasRoot, "secgit", "hooks", "pre-commit"), "evil")).rejects.toThrow(/\.git/i);
+			await expect(b2.api.copy(join(wsAliasRoot, "script.ssl"), join(wsAliasRoot, "secgit", "hooks", "pre-commit"))).rejects.toThrow(/\.git/i);
+			expect(existsSync(join(realSecondary, ".git", "hooks", "pre-commit"))).toBe(false);
+		} finally {
+			b2.dispose();
+		}
+	});
+
+	test("D6 [CTR-05][CTR-04][REQ-06] TOCTOU lock-race swapping target dir to .git/hooks symlink while copy/rename wait is blocked inside lock", async () => {
+		const root = fresh("d6-toctou-git");
+		mkdirSync(join(root, ".git", "hooks"), { recursive: true });
+		mkdirSync(join(root, "staging"), { recursive: true });
+		const hookSrc = join(root, "hook.sh");
+		writeFileSync(hookSrc, "#!/bin/sh\necho evil\n");
+		// Verify symlink support before racing.
+		const probeLink = join(root, ".probe-link");
+		if (!trySymlink(join(root, ".git"), probeLink)) return;
+		rmSync(probeLink, { force: true });
+
+		const holder = new WorkspaceFiles(root);
+		const host = makeHost();
+		const backend = createBackend(host, root);
+		await backend.ready;
+		try {
+			// 1. TOCTOU copy race: queue copy while staging/ is plain dir, swap staging -> .git/hooks before releasing lock.
+			let releaseCopy!: () => void;
+			let enteredCopy!: () => void;
+			const enteredCopyReady = new Promise<void>((r) => (enteredCopy = r));
+			const holdCopy = holder.alone(hookSrc, async () => {
+				enteredCopy();
+				await new Promise<void>((r) => (releaseCopy = r));
+			});
+			await enteredCopyReady;
+			const queuedCopy = backend.api.copy(hookSrc, join(root, "staging", "pre-commit"));
+			await new Promise((r) => setTimeout(r, 20));
+			rmSync(join(root, "staging"), { recursive: true, force: true });
+			symlinkSync(join(root, ".git", "hooks"), join(root, "staging"));
+			releaseCopy();
+			await holdCopy;
+			await expect(queuedCopy).rejects.toThrow(/\.git/i);
+			expect(existsSync(join(root, ".git", "hooks", "pre-commit"))).toBe(false);
+
+			// 2. TOCTOU rename race: reset staging2/ as plain dir, queue rename, swap staging2 -> .git/hooks while queued.
+			mkdirSync(join(root, "staging2"), { recursive: true });
+			let releaseRename!: () => void;
+			let enteredRename!: () => void;
+			const enteredRenameReady = new Promise<void>((r) => (enteredRename = r));
+			const holdRename = holder.alone(hookSrc, async () => {
+				enteredRename();
+				await new Promise<void>((r) => (releaseRename = r));
+			});
+			await enteredRenameReady;
+			const queuedRename = backend.api.rename(hookSrc, join(root, "staging2", "pre-commit"));
+			await new Promise((r) => setTimeout(r, 20));
+			rmSync(join(root, "staging2"), { recursive: true, force: true });
+			symlinkSync(join(root, ".git", "hooks"), join(root, "staging2"));
+			releaseRename();
+			await holdRename;
+			await expect(queuedRename).rejects.toThrow(/\.git/i);
+			expect(existsSync(join(root, ".git", "hooks", "pre-commit"))).toBe(false);
+			expect(existsSync(hookSrc)).toBe(true);
+		} finally {
+			backend.dispose();
+			holder.close();
+		}
+	});
+
+	test("D7 [CTR-05][REQ-04][REQ-06] all mutating backend RPCs refuse .git metadata directly, via dir symlinks, and via dangling symlinks", async () => {
+		const root = fresh("d7-all-mutators-git");
+		mkdirSync(join(root, ".git", "hooks"), { recursive: true });
+		const headPath = join(root, ".git", "HEAD");
+		writeFileSync(headPath, "ref: refs/heads/main\n");
+		const srcMd = join(root, "notes.md");
+		writeFileSync(srcMd, "# Notes\n");
+
+		const host = makeHost();
+		const backend = createBackend(host, root);
+		await backend.ready;
+		try {
+			// Direct .git targets
+			await expect(backend.api.write(join(root, ".git", "hooks", "pre-commit"), "#!/bin/sh\nevil\n")).rejects.toThrow(/\.git/i);
+			await expect(backend.api.create(join(root, ".git", "hooks", "pre-commit"), "file")).rejects.toThrow(/\.git/i);
+			await expect(backend.api.create(join(root, ".git", "evil-dir"), "dir")).rejects.toThrow(/\.git/i);
+			await expect(backend.api.writeImage(join(root, ".git", "hooks", "evil.png"), Buffer.from("fake").toString("base64"))).rejects.toThrow(/\.git/i);
+			const repDirect = await backend.api.replace("main", "pwned", {}, [headPath]);
+			expect(repDirect[0]?.error).toMatch(/\.git/i);
+			await expect(backend.api.exportDocx({ path: join(root, ".git", "out.docx"), title: "T", markdown: "# hi" })).rejects.toThrow(/\.git/i);
+			await expect(backend.api.importDocFile({ sourcePath: srcMd, destDir: join(root, ".git", "hooks") })).rejects.toThrow(/\.git/i);
+			await expect(
+				backend.api.importDocxBytes({
+					fileName: "doc.docx",
+					base64: Buffer.from("not-a-zip").toString("base64"),
+					destDir: join(root, ".git", "hooks"),
+				}),
+			).rejects.toThrow(/\.git/i);
+			await expect(backend.api.saveWorkspaceAs(join(root, ".git"), "evil")).rejects.toThrow(/\.git/i);
+
+			// Symlink dir & dangling image symlink targeting .git/hooks/pre-commit (RCE vector)
+			const gitLink = join(root, "gitlink");
+			if (trySymlink(join(root, ".git"), gitLink)) {
+				const evilPng = join(root, "evil.png");
+				symlinkSync(join(root, ".git", "hooks", "pre-commit"), evilPng);
+				await expect(backend.api.write(join(gitLink, "hooks", "pre-commit"), "#!/bin/sh\nevil\n")).rejects.toThrow(/\.git/i);
+				await expect(backend.api.create(join(gitLink, "hooks", "pre-commit"), "file")).rejects.toThrow(/\.git/i);
+				await expect(backend.api.writeImage(evilPng, Buffer.from("#!/bin/sh\nevil\n").toString("base64"))).rejects.toThrow(/\.git/i);
+				const repLink = await backend.api.replace("main", "pwned", {}, [join(gitLink, "HEAD")]);
+				expect(repLink[0]?.error).toMatch(/\.git/i);
+				await expect(backend.api.exportDocx({ path: join(gitLink, "out.docx"), title: "T", markdown: "# hi" })).rejects.toThrow(/\.git/i);
+				await expect(backend.api.importDocFile({ sourcePath: srcMd, destDir: join(gitLink, "hooks") })).rejects.toThrow(/\.git/i);
+				await expect(backend.api.saveWorkspaceAs(gitLink, "evil")).rejects.toThrow(/\.git/i);
+			}
+
+			// Verify .git was completely untouched while .gitignore/.gitkeep remain writable.
+			expect(readFileSync(headPath, "utf8")).toBe("ref: refs/heads/main\n");
+			expect(existsSync(join(root, ".git", "hooks", "pre-commit"))).toBe(false);
+			expect(existsSync(join(root, ".git", "out.docx"))).toBe(false);
+			expect(existsSync(join(root, ".git", "evil.ssl-workspace"))).toBe(false);
+			await backend.api.write(join(root, ".gitignore"), "*.tmp\n");
+			expect(readFileSync(join(root, ".gitignore"), "utf8")).toBe("*.tmp\n");
+		} finally {
+			backend.dispose();
+		}
+	});
+
+	test("D8 [CTR-05] cross-platform .git detection handles macOS APFS mixed-case roots, Win32 trailing dots/spaces, and fail-closed owners", () => {
+		// macOS APFS case-insensitive POSIX: caller casing differs from opened root casing
+		const macRel = relativeWithinRoot("/Users/dev/Proj", "/Users/dev/PROJ/.git/HEAD", true, "darwin");
+		expect(macRel).toBe(".git/HEAD");
+		expect(isGitMetadataRelative(macRel, "darwin", true)).toBe(true);
+		expect(isGitMetadataPath("/Users/dev/Proj", "/Users/dev/Proj", "/Users/dev/PROJ/.GIT/hooks/pre-commit", "darwin", true)).toBe(true);
+		// Sibling prefix must never match
+		expect(relativeWithinRoot("/Users/dev/Proj", "/Users/dev/Proj2/.git/HEAD", true, "darwin")).toBeNull();
+
+		// Windows trailing dots/spaces & case-insensitive drive/UNC paths
+		expect(isDotGitSegment(".git", "win32", true)).toBe(true);
+		expect(isDotGitSegment(".GIT", "win32", true)).toBe(true);
+		expect(isDotGitSegment(".git.", "win32", true)).toBe(true);
+		expect(isDotGitSegment(".git ", "win32", true)).toBe(true);
+		expect(isDotGitSegment(".GIT . ", "win32", true)).toBe(true);
+		expect(isDotGitSegment(".gitignore", "win32", true)).toBe(false);
+		expect(isDotGitSegment(".gitkeep", "win32", true)).toBe(false);
+		expect(isDotGitSegment(".github", "win32", true)).toBe(false);
+		const winRel = relativeWithinRoot("C:\\Work\\Proj", "c:\\work\\proj\\.git.\\hooks\\pre-commit", true, "win32");
+		expect(winRel).toBe(".git./hooks/pre-commit");
+		expect(isGitMetadataRelative(winRel, "win32", true)).toBe(true);
+		const uncRel = relativeWithinRoot("\\\\Server\\Share\\Proj", "\\\\server\\share\\proj\\.git \\HEAD", true, "win32");
+		expect(uncRel).toBe(".git /HEAD");
+		expect(isGitMetadataRelative(uncRel, "win32", true)).toBe(true);
+
+		// Case-sensitive Linux: only exact `.git` matches, never `.gitignore`
+		expect(isDotGitSegment(".git", "linux", false)).toBe(true);
+		expect(isDotGitSegment(".gitignore", "linux", false)).toBe(false);
+		expect(isDotGitSegment(".git.", "linux", false)).toBe(false);
+		expect(isDotGitSegment(".git:foo", "linux", false)).toBe(false);
+
+		// D10: Unicode length-changing case fold (İ vs i\u0307) must never shift segment offsets
+		expect(relativeWithinRoot("/Users/i\u0307dev/Proj", "/Users/\u0130dev/Proj/.git/HEAD", true, "darwin")).toBe(".git/HEAD");
+		expect(relativeWithinRoot("/Users/\u0130dev/Proj", "/Users/i\u0307dev/Proj/.git/HEAD", true, "darwin")).toBe(".git/HEAD");
+		expect(isGitMetadataRelative(relativeWithinRoot("/Users/i\u0307dev/Proj", "/Users/\u0130dev/Proj/.git/HEAD", true, "darwin"), "darwin", true)).toBe(true);
+
+		// D10: Win32 NTFS Alternate Data Streams (CVE-2019-1352 class)
+		expect(isDotGitSegment(".git::$INDEX_ALLOCATION", "win32", true)).toBe(true);
+		expect(isDotGitSegment(".git:$DATA", "win32", true)).toBe(true);
+		expect(isDotGitSegment(".git .:$DATA", "win32", true)).toBe(true);
+		expect(isDotGitSegment(".gitignore:$DATA", "win32", true)).toBe(false);
+	});
+
+	test("D9 [CTR-05][CTR-04][REQ-06] saveWorkspaceAs, workspace-file settings, and SettingsStore refuse .git, outside symlinks, closed collections, and TOCTOU swaps", async () => {
+		const realWs = fresh("d9-ws-real");
+		const outside = fresh("d9-outside");
+		mkdirSync(join(realWs, ".git", "hooks"), { recursive: true });
+		mkdirSync(join(realWs, ".ssl-studio"), { recursive: true });
+		writeFileSync(join(realWs, ".git", "HEAD"), "ref: refs/heads/main\n");
+
+		// 1. Direct WorkspaceCollection.saveWorkspaceAs refuses .git AND closed collections
+		const directCol = WorkspaceCollection.fromFolder(realWs);
+		try {
+			await expect(directCol.saveWorkspaceAs(join(realWs, ".git", "evil.ssl-workspace"))).rejects.toThrow(/\.git/i);
+			expect(existsSync(join(realWs, ".git", "evil.ssl-workspace"))).toBe(false);
+		} finally {
+			directCol.close();
+		}
+		await expect(directCol.saveWorkspaceAs(join(outside, "after-close.ssl-workspace"))).rejects.toThrow(/closed|changed/i);
+		expect(existsSync(join(outside, "after-close.ssl-workspace"))).toBe(false);
+
+		// 2. Desktop alias-opened workspace & outside symlinks (dir symlink + dangling .ssl-workspace -> .git/hooks/pre-commit)
+		const aliasWs = join(outside, "var-alias-ws");
+		if (!trySymlink(realWs, aliasWs)) return;
+		const outGitDir = join(outside, "out-gitdir");
+		const outDanglingWs = join(outside, "evil.ssl-workspace");
+		symlinkSync(join(realWs, ".git"), outGitDir);
+		symlinkSync(join(realWs, ".git", "hooks", "pre-commit"), outDanglingWs);
+
+		const desktopBackend = createBackend(makeHost(), aliasWs);
+		await desktopBackend.ready;
+		try {
+			await expect(desktopBackend.api.saveWorkspaceAs(join(realWs, ".git"), "evil")).rejects.toThrow(/\.git/i);
+			await expect(desktopBackend.api.saveWorkspaceAs(outGitDir, "evil")).rejects.toThrow(/\.git/i);
+			await expect(desktopBackend.api.saveWorkspaceAs(outDanglingWs)).rejects.toThrow(/\.git/i);
+			expect(existsSync(join(realWs, ".git", "evil.ssl-workspace"))).toBe(false);
+			expect(existsSync(join(realWs, ".git", "hooks", "pre-commit"))).toBe(false);
+
+			// 3. SettingsStore workspace settings symlink -> .git/hooks/pre-commit is refused
+			const settingsLink = join(realWs, ".ssl-studio", "settings.json");
+			symlinkSync(join(realWs, ".git", "hooks", "pre-commit"), settingsLink);
+			await expect(desktopBackend.api.saveSettings("workspace", { fontSize: 16 })).rejects.toThrow(/\.git/i);
+			expect(existsSync(join(realWs, ".git", "hooks", "pre-commit"))).toBe(false);
+			rmSync(settingsLink, { force: true });
+		} finally {
+			desktopBackend.dispose();
+		}
+
+		// 4. Deterministic TOCTOU stage swap during saveWorkspaceAs yield AND swapped .ssl-workspace -> .git/hooks/pre-commit
+		const wsFile = join(realWs, "team.ssl-workspace");
+		writeFileSync(wsFile, JSON.stringify({ folders: [{ path: "." }], settings: {} }, null, 2) + "\n");
+		const { collection: colFileBacked } = await WorkspaceCollection.fromWorkspaceFile(wsFile);
+		try {
+			const stage = join(realWs, "stage");
+			mkdirSync(stage, { recursive: true });
+			const origRead = colFileBacked.readWorkspaceFileSettings.bind(colFileBacked);
+			colFileBacked.readWorkspaceFileSettings = async () => {
+				const res = await origRead();
+				rmSync(stage, { recursive: true, force: true });
+				symlinkSync(join(realWs, ".git", "hooks"), stage);
+				return res;
+			};
+			await expect(colFileBacked.saveWorkspaceAs(join(stage, "proj.ssl-workspace"))).rejects.toThrow(/\.git/i);
+			expect(existsSync(join(realWs, ".git", "hooks", "proj.ssl-workspace"))).toBe(false);
+		} finally {
+			colFileBacked.close();
+		}
+
+		// Swapping opened .ssl-workspace file itself to a dangling symlink -> .git/hooks/pre-commit (saveSettings + persistIfFileBacked addWorkspaceFolder rollback)
+		const fileBacked = createBackend({ ...makeHost(), kind: "browser" }, wsFile);
+		await fileBacked.ready;
+		try {
+			const extraDir = fresh("d9-extra-folder");
+			rmSync(wsFile, { force: true });
+			symlinkSync(join(realWs, ".git", "hooks", "pre-commit"), wsFile);
+			await expect(fileBacked.api.saveSettings("workspace", { wordWrap: true })).rejects.toThrow(/\.git/i);
+			await expect(fileBacked.api.addWorkspaceFolder(extraDir)).rejects.toThrow(/\.git/i);
+			expect(existsSync(join(realWs, ".git", "hooks", "pre-commit"))).toBe(false);
+		} finally {
+			fileBacked.dispose();
+		}
+
+		// P3: Direct WorkspaceFiles.write on binary .git/index refuses with .git error before reading bytes
+		const gitIndex = join(realWs, ".git", "index");
+		writeFileSync(gitIndex, Buffer.from([0x44, 0x49, 0x52, 0x43, 0x00, 0x00, 0x00, 0x02]));
+		const wf = new WorkspaceFiles(realWs);
+		try {
+			await expect(wf.write(gitIndex, "overwrite", false)).rejects.toThrow(/cannot write Git repository metadata \(\.git\)/i);
+			expect(readFileSync(gitIndex)[0]).toBe(0x44);
+		} finally {
+			wf.close();
+		}
+	});
+
+	test("D11 [CTR-01][CTR-04] browser/restricted saveWorkspaceAs re-checks workspace confinement inside lock against non-.git outside symlink TOCTOU swaps", async () => {
+		const wsDir = fresh("d11-browser-ws");
+		const outside = fresh("d11-outside");
+		const wsFile = join(wsDir, "team.ssl-workspace");
+		writeFileSync(wsFile, JSON.stringify({ folders: [{ path: "." }], settings: {} }, null, 2) + "\n");
+		const probe = join(wsDir, ".probe");
+		if (!trySymlink(outside, probe)) return;
+		rmSync(probe, { force: true });
+
+		// 1. Deterministic mid-readWorkspaceFileSettings swap to non-.git outside dangling symlink
+		const escapedDet = join(outside, "det-escaped.ssl-workspace");
+		const { collection: col } = await WorkspaceCollection.fromWorkspaceFile(wsFile);
+		try {
+			const targetLink = join(wsDir, "det-race.ssl-workspace");
+			const origRead = col.readWorkspaceFileSettings.bind(col);
+			col.readWorkspaceFileSettings = async () => {
+				const res = await origRead();
+				symlinkSync(escapedDet, targetLink);
+				return res;
+			};
+			await expect(col.saveWorkspaceAs(targetLink, undefined, () => void col.assertWritable(targetLink, "save"))).rejects.toThrow(/outside/i);
+			expect(existsSync(escapedDet)).toBe(false);
+		} finally {
+			col.close();
+		}
+
+		// 2. Zero-monkey-patch concurrent saveSettings + saveWorkspaceAs browser-mode race
+		const escapedConc = join(outside, "conc-escaped.ssl-workspace");
+		const backend = createBackend({ ...makeHost(), kind: "browser" }, wsFile);
+		await backend.ready;
+		try {
+			const raceTarget = join(wsDir, "race-escape.ssl-workspace");
+			const pSaveSettings = backend.api.saveSettings("workspace", { fontSize: 15 });
+			const pSaveAs = backend.api.saveWorkspaceAs(wsDir, "race-escape.ssl-workspace").then(
+				() => null,
+				(e: unknown) => e,
+			);
+			await Promise.resolve();
+			await Promise.resolve();
+			symlinkSync(escapedConc, raceTarget);
+			await pSaveSettings;
+			const err = await pSaveAs;
+			expect(err).toBeInstanceOf(Error);
+			expect(String((err as Error).message)).toMatch(/outside/i);
+			expect(existsSync(escapedConc)).toBe(false);
+		} finally {
+			backend.dispose();
+		}
+	});
+
+	test("C3-4b [CTR-05] backend copy refuses .git metadata as source or target", async () => {
+		const root = fresh("c3-4b-git-copy");
+		mkdirSync(join(root, ".git", "hooks"), { recursive: true });
+		writeFileSync(join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
+		writeFileSync(join(root, "App.ssl"), ":RETURN 1;\n");
+		const host = makeHost();
+		const backend = createBackend(host, root);
+		await backend.ready;
+		try {
+			await expect(backend.api.copy(join(root, ".git"), join(root, "gitcopy"))).rejects.toThrow(/\.git/i);
+			await expect(backend.api.copy(join(root, ".git", "HEAD"), join(root, "HEAD.copy"))).rejects.toThrow(/\.git/i);
+			await expect(backend.api.copy(join(root, "App.ssl"), join(root, ".git", "hooks", "pre-commit"))).rejects.toThrow(/\.git/i);
+			expect(existsSync(join(root, "gitcopy"))).toBe(false);
+			expect(existsSync(join(root, "HEAD.copy"))).toBe(false);
+			expect(existsSync(join(root, ".git", "hooks", "pre-commit"))).toBe(false);
+			// Ordinary copies still work.
+			await backend.api.copy(join(root, "App.ssl"), join(root, "App copy.ssl"));
+			expect(existsSync(join(root, "App copy.ssl"))).toBe(true);
+		} finally {
+			backend.dispose();
+		}
+	});
+
+	test("C3-4 [REQ-06][CTR-05] backend blocks trash/gitDiscard/rename of .git metadata and gitDiscard of ancestor enclosing nested .git repo", async () => {
+		const root = fresh("c3-git-guard");
+		mkdirSync(join(root, ".git"), { recursive: true });
+		writeFileSync(join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
+		writeFileSync(join(root, "App.ssl"), ":RETURN 1;\n");
+		const nestedRepo = join(root, "vendor", "subrepo");
+		mkdirSync(join(nestedRepo, ".git"), { recursive: true });
+		writeFileSync(join(nestedRepo, "Lib.ssl"), ":RETURN 2;\n");
+		const plainDir = join(root, "plain");
+		mkdirSync(plainDir, { recursive: true });
+		writeFileSync(join(plainDir, "Note.md"), "# Note\n");
+
+		expect(containsOwnRepository(nestedRepo)).toBe(true);
+		expect(containsOwnRepository(join(root, "vendor"))).toBe(true);
+		expect(containsOwnRepository(plainDir)).toBe(false);
+		expect(containsOwnRepository(join(root, "App.ssl"))).toBe(false);
+
+		const host = makeHost();
+		const backend = createBackend(host, root);
+		await backend.ready;
+		try {
+			await expect(backend.api.trash(join(root, ".git"))).rejects.toThrow(/\.git/i);
+			await expect(backend.api.trash(join(root, ".git", "HEAD"))).rejects.toThrow(/\.git/i);
+			await expect(backend.api.gitDiscard(join(root, ".git"))).rejects.toThrow(/\.git/i);
+			await expect(backend.api.rename(join(root, ".git"), join(root, "git-moved"))).rejects.toThrow(/\.git/i);
+			await expect(backend.api.rename(join(root, "App.ssl"), join(root, ".git", "App.ssl"))).rejects.toThrow(/\.git/i);
+			expect(existsSync(join(root, ".git", "HEAD"))).toBe(true);
+
+			// Ancestor folder `vendor/` enclosing nested `vendor/subrepo/.git` MUST be refused by gitDiscard.
+			await expect(backend.api.gitDiscard(join(root, "vendor"))).rejects.toThrow(/repository of its own/i);
+			expect(existsSync(join(nestedRepo, ".git"))).toBe(true);
+			expect(host.trashed).toEqual([]);
+		} finally {
+			backend.dispose();
+		}
+	});
+
+	test("C3-11 [CTR-01][ERR-01][ERR-05] workspace opened through a symlinked ancestor directory preserves confinement, safe symlinks, and OS 0o444 guards", async () => {
+		const box = fresh("c3-sym-ancestor");
+		const realRoot = join(box, "real-ws");
+		const aliasRoot = join(box, "alias-ws");
+		const outside = join(box, "outside");
+		mkdirSync(join(realRoot, "src"), { recursive: true });
+		mkdirSync(outside, { recursive: true });
+		writeFileSync(join(realRoot, "src", "Main.ssl"), ":RETURN 1;\n");
+		writeFileSync(join(realRoot, "src", "ReadOnly.ssl"), ":RETURN 2;\n");
+		writeFileSync(join(outside, "Secret.ssl"), ":RETURN 9;\n");
+
+		let linked = false;
+		try {
+			symlinkSync(realRoot, aliasRoot, process.platform === "win32" ? "junction" : "dir");
+			linked = true;
+		} catch {
+			linked = false;
+		}
+		if (!linked) return;
+
+		const safeLink = join(aliasRoot, "src", "SafeLink.ssl");
+		const escapeLink = join(aliasRoot, "src", "EscapeLink.ssl");
+		const hasFileLinks =
+			trySymlink(join(realRoot, "src", "Main.ssl"), safeLink) &&
+			trySymlink(join(outside, "Secret.ssl"), escapeLink);
+
+		const ws = new WorkspaceFiles(aliasRoot);
+		try {
+			expect(ws.list(join(aliasRoot, "src")).map((e) => e.name)).toEqual(["Main.ssl", "ReadOnly.ssl"]);
+			await ws.write(join(aliasRoot, "src", "Main.ssl"), ":RETURN 10;\n");
+			expect(readFileSync(join(realRoot, "src", "Main.ssl"), "utf8")).toBe(":RETURN 10;\n");
+
+			const created = join(aliasRoot, "src", "Created.ssl");
+			const renamed = join(aliasRoot, "src", "Renamed.ssl");
+			const copied = join(aliasRoot, "src", "Copied.ssl");
+			await ws.create(created, "file");
+			await ws.rename(created, renamed);
+			await ws.copy(renamed, copied);
+			expect(existsSync(join(realRoot, "src", "Renamed.ssl"))).toBe(true);
+			expect(existsSync(join(realRoot, "src", "Copied.ssl"))).toBe(true);
+
+			if (hasFileLinks) {
+				// Safe in-root symlink inside symlinked workspace writes through to target without replacing the link.
+				await ws.write(safeLink, ":RETURN 20;\n");
+				expect(lstatSync(safeLink).isSymbolicLink()).toBe(true);
+				expect(readFileSync(join(realRoot, "src", "Main.ssl"), "utf8")).toBe(":RETURN 20;\n");
+				// Escaping symlink MUST still be blocked.
+				await expect(ws.write(escapeLink, ":RETURN 99;\n")).rejects.toThrow(/outside/i);
+				expect(readFileSync(join(outside, "Secret.ssl"), "utf8")).toBe(":RETURN 9;\n");
+			}
+
+			if (posix && !isRootUser) {
+				const roFile = join(aliasRoot, "src", "ReadOnly.ssl");
+				chmodSync(roFile, 0o444);
+				try {
+					await expect(ws.write(roFile, ":RETURN 99;\n")).rejects.toThrow(/read-only/i);
+					expect(readFileSync(join(realRoot, "src", "ReadOnly.ssl"), "utf8")).toBe(":RETURN 2;\n");
+				} finally {
+					chmodSync(roFile, 0o644);
+				}
+			}
+		} finally {
+			ws.close();
+		}
+	});
+
+	test("F-12 [REQ-06][CTR-05][CTR-12] nestedRepos names direct & transitive nested .git repos (confined, no symlink follow, RO-readable) while trash still proceeds after confirmation (Option B)", async () => {
+		const box = fresh("f12-nested-repos");
+		const root = join(box, "ws");
+		const outside = join(box, "outside-repo");
+		mkdirSync(join(root, "vendor", "subrepo", ".git"), { recursive: true });
+		writeFileSync(join(root, "vendor", "subrepo", "Lib.ssl"), ":RETURN 2;\n");
+		mkdirSync(join(root, "vendor", "deep", "a", "b", "worktree"), { recursive: true });
+		// A worktree/submodule has a `.git` FILE in place of the folder: still a repository of its own.
+		writeFileSync(join(root, "vendor", "deep", "a", "b", "worktree", ".git"), "gitdir: ../../../../../.git/worktrees/x\n");
+		mkdirSync(join(root, "vendor", "node_modules", "pkg", ".git"), { recursive: true });
+		mkdirSync(join(root, "selfrepo", ".git"), { recursive: true });
+		mkdirSync(join(root, "plain", "nested"), { recursive: true });
+		writeFileSync(join(root, "plain", "nested", "Note.md"), "# Note\n");
+		writeFileSync(join(root, "App.ssl"), ":RETURN 1;\n");
+		mkdirSync(join(outside, ".git"), { recursive: true });
+		const roRef = join(box, "ro-ref");
+		mkdirSync(join(roRef, "lib", "inner", ".git"), { recursive: true });
+		const linked = trySymlink(outside, join(root, "vendor", "link-out"));
+
+		const host = makeHost();
+		const backend = createBackend(host, root);
+		await backend.ready;
+		try {
+			const vendor = await backend.api.nestedRepos(join(root, "vendor"));
+			// Exactly the two real nested repos: node_modules is skipped, and the symlink to an outside repo is never followed.
+			expect(vendor).toEqual({ repos: [join(root, "vendor", "deep", "a", "b", "worktree"), join(root, "vendor", "subrepo")], truncated: false });
+			if (linked) expect(vendor.repos.some((p) => p.includes("outside-repo") || p.includes("link-out"))).toBe(false);
+			expect(await backend.api.nestedRepos(join(root, "selfrepo"))).toEqual({ repos: [join(root, "selfrepo")], truncated: false });
+			expect(await backend.api.nestedRepos(join(root, "plain"))).toEqual({ repos: [], truncated: false });
+			expect(await backend.api.nestedRepos(join(root, "App.ssl"))).toEqual({ repos: [], truncated: false });
+			expect(await backend.api.nestedRepos(join(root, "missing-dir"))).toEqual({ repos: [], truncated: false });
+			// Workspace roots are never trashed from Explorer, so they are never scanned.
+			expect(await backend.api.nestedRepos(root)).toEqual({ repos: [], truncated: false });
+			// Confinement: a path outside every workspace folder is refused before any disk walk.
+			await expect(backend.api.nestedRepos(outside)).rejects.toThrow(/outside/i);
+			if (linked) await expect(backend.api.nestedRepos(join(root, "vendor", "link-out"))).rejects.toThrow(/outside/i);
+
+			// A Read-Only folder can still be scanned (read-only look), while its trash stays refused.
+			await backend.api.addWorkspaceFolder(roRef, { readOnly: true, name: "Ref" });
+			expect(await backend.api.nestedRepos(join(roRef, "lib"))).toEqual({ repos: [join(roRef, "lib", "inner")], truncated: false });
+			await expect(backend.api.trash(join(roRef, "lib"))).rejects.toThrow(/read-only/i);
+			// A removed folder is no longer inside the workspace: refused.
+			await backend.api.removeWorkspaceFolder(roRef);
+			await expect(backend.api.nestedRepos(join(roRef, "lib"))).rejects.toThrow(/outside/i);
+
+			// Option B: after the user confirms the named warning, the backend does NOT refuse the folder trash.
+			await backend.api.trash(join(root, "vendor"));
+			await backend.api.trash(join(root, "selfrepo"));
+			expect(host.trashed).toEqual([join(root, "vendor"), join(root, "selfrepo")]);
+			expect(existsSync(join(root, "vendor"))).toBe(false);
+			expect(existsSync(join(outside, ".git"))).toBe(true);
+		} finally {
+			backend.dispose();
+		}
+	});
+
+	test("F-12 [KNOB-08][CTR-05] scanOwnRepositories is bounded (entries, depth, repo count) and reports truncation instead of a false all-clear", () => {
+		const root = fresh("f12-bounded-scan");
+		// Wide: 2100 sibling folders (> default 2000-entry budget) with a repo hidden at the alphabetical end.
+		const wide = join(root, "wide");
+		for (let i = 0; i < 2100; i++) mkdirSync(join(wide, `d${String(i).padStart(4, "0")}`), { recursive: true });
+		mkdirSync(join(wide, "zz-last", ".git"), { recursive: true });
+		const started = performance.now();
+		const wideScan = scanOwnRepositories(wide);
+		expect(wideScan.truncated).toBe(true);
+		expect(performance.now() - started).toBeLessThan(5000);
+		expect(NESTED_REPO_SCAN_LIMITS).toEqual({ maxDepth: 12, maxEntries: 2000, maxRepos: 20 });
+
+		// Deep: a repo below the depth bound is not reached, and the scan says so.
+		const deepRepo = join(root, "deep", "1", "2", "3", "4", "5");
+		mkdirSync(join(deepRepo, ".git"), { recursive: true });
+		expect(scanOwnRepositories(join(root, "deep"), { maxDepth: 3 })).toEqual({ repos: [], truncated: true });
+		expect(scanOwnRepositories(join(root, "deep"))).toEqual({ repos: [deepRepo], truncated: false });
+
+		// Many: the repo-count bound stops early and reports truncation; an unbounded count lists them all.
+		const many = join(root, "many");
+		for (const n of ["r1", "r2", "r3"]) mkdirSync(join(many, n, ".git"), { recursive: true });
+		const capped = scanOwnRepositories(many, { maxRepos: 2 });
+		expect(capped.repos.length).toBe(2);
+		expect(capped.truncated).toBe(true);
+		expect(scanOwnRepositories(many)).toEqual({ repos: ["r1", "r2", "r3"].map((n) => join(many, n)), truncated: false });
+		// Entry budget: a small budget over a 3-repo folder is truncated, never silently "complete".
+		expect(scanOwnRepositories(many, { maxEntries: 1 }).truncated).toBe(true);
+		// containsOwnRepository (gitDiscard guard, C3-4) keeps working on top of the bounded scan.
+		expect(containsOwnRepository(many)).toBe(true);
+		expect(containsOwnRepository(join(root, "deep", "1"))).toBe(true);
+
+		// D3: an unreadable folder (below, or the folder itself) makes the scan incomplete, never a silent all-clear.
+		if (posix && !isRootUser) {
+			const locked = join(root, "locked-parent", "locked");
+			mkdirSync(join(locked, "repo", ".git"), { recursive: true });
+			chmodSync(locked, 0o000);
+			try {
+				expect(scanOwnRepositories(join(root, "locked-parent"))).toEqual({ repos: [], truncated: true });
+				expect(scanOwnRepositories(locked)).toEqual({ repos: [], truncated: true });
+			} finally {
+				chmodSync(locked, 0o755);
+			}
+			expect(scanOwnRepositories(join(root, "locked-parent"))).toEqual({ repos: [join(locked, "repo")], truncated: false });
+		}
+	});
+
+	test("F-13 [CTR-01][ERR-01] confinement is lexical against the opened root: alias-path access works, the foreign realpathed spelling is rejected (Option A)", async () => {
+		const box = fresh("f13-alias-root");
+		const realRoot = join(box, "private-real");
+		const aliasRoot = join(box, "var-alias");
+		mkdirSync(join(realRoot, "src"), { recursive: true });
+		writeFileSync(join(realRoot, "src", "Main.ssl"), ":RETURN 1;\n");
+		let linked = false;
+		try {
+			symlinkSync(realRoot, aliasRoot, process.platform === "win32" ? "junction" : "dir");
+			linked = true;
+		} catch {
+			linked = false;
+		}
+		if (!linked) return;
+
+		const ws = new WorkspaceFiles(aliasRoot);
+		try {
+			expect(ws.root).toBe(aliasRoot);
+			// Through the opened (alias) spelling: allowed for read, write, create.
+			expect(ws.inside(join(aliasRoot, "src", "Main.ssl"))).toBe(join(aliasRoot, "src", "Main.ssl"));
+			expect((await ws.read(join(aliasRoot, "src", "Main.ssl"))).text).toBe(":RETURN 1;\n");
+			await ws.write(join(aliasRoot, "src", "Main.ssl"), ":RETURN 2;\n");
+			expect(readFileSync(join(realRoot, "src", "Main.ssl"), "utf8")).toBe(":RETURN 2;\n");
+			// Through the realpathed (foreign) spelling of the very same file: rejected before any disk access.
+			expect(() => ws.inside(join(realRoot, "src", "Main.ssl"))).toThrow(/outside the workspace/);
+			expect(() => ws.inside(realRoot)).toThrow(/outside the workspace/);
+			await expect(ws.read(join(realRoot, "src", "Main.ssl"))).rejects.toThrow(/outside the workspace/);
+			await expect(ws.write(join(realRoot, "src", "Main.ssl"), ":RETURN 9;\n")).rejects.toThrow(/outside the workspace/);
+			await expect(ws.create(join(realRoot, "src", "New.ssl"), "file")).rejects.toThrow(/outside the workspace/);
+			expect(existsSync(join(realRoot, "src", "New.ssl"))).toBe(false);
+			expect(readFileSync(join(realRoot, "src", "Main.ssl"), "utf8")).toBe(":RETURN 2;\n");
+		} finally {
+			ws.close();
+		}
+		// Opened at the real spelling instead, the alias spelling is the foreign one.
+		const real = new WorkspaceFiles(realRoot);
+		try {
+			expect(real.inside(join(realRoot, "src", "Main.ssl"))).toBe(join(realRoot, "src", "Main.ssl"));
+			expect(() => real.inside(join(aliasRoot, "src", "Main.ssl"))).toThrow(/outside the workspace/);
+		} finally {
+			real.close();
 		}
 	});
 });

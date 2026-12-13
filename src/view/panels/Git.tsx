@@ -5,7 +5,7 @@
 // there is no fetch, pull or push here (ADR 0022).
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
-import { createContext, createEffect, createMemo, createSignal, For, onSettled, Show, useContext } from "solid-js";
+import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { branchLabel, changeLetter, changeWord, commitProblem, GIT_ACTIONS, rowMenuEntries, stagedOf, unstagedOf, type GitFile } from "../../shared/gitStatus";
 import { formatTicketChangelog } from "../../shared/markdownDiff";
@@ -21,6 +21,7 @@ import { openComparison } from "../editor/Review";
 import { FileMark } from "../FileMark";
 import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, refreshGit, repoForPath, showChange, stage, unstage } from "../git";
 import { recall, remember } from "../graph/canvas";
+import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
 import { appendNoteToTicket, staleCatalogSummary, ticketAtHand, updateCatalogs, updateManifest } from "../projectDocs";
 import { activePath, canonical, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, state, workspaceFolders, workspaceKey } from "../state";
@@ -110,13 +111,21 @@ function formatCommitDate(ms: number): string {
 	return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
+/** Platform-aware commit shortcut label (`Cmd+Enter` on macOS, `Ctrl+Enter` on Windows/Linux; C3-Q1 Option A, C3-7). */
+export const commitShortcutLabel = (mac = isMacPlatform()): string => displayKeyForPlatform("ctrl+enter", mac);
+/** Platform-aware repo multi-select click hint (`Cmd+Click` on macOS, `Ctrl+Click` elsewhere; C3-7). */
+export const repoMultiSelectLabel = (mac = isMacPlatform()): string => (mac ? "Cmd+Click" : "Ctrl+Click");
+
 /** Selected repository roots filter in Source Control Repositories (empty = show all repositories stacked, matching VS Code). */
 const [selectedRepoRoots, setSelectedRepoRoots] = createSignal<Set<string>>(new Set());
 /** Focused repository root driving Graph, Ticket commits, and header overflow actions in multi-root workspaces. */
 const [focusedRepoRoot, setFocusedRepoRoot] = createSignal<string | null>(null);
+/** Monotonic reset epoch so in-flight init/commit `finally` blocks from an earlier workspace never wipe a new workspace's busy state (C3-8). */
+let gitPanelResetEpoch = 0;
 
 /** Clears module-scoped Source Control UI state on full workspace switch/close even when GitPanel is unmounted (Cycle 2 D5). */
 function resetGitPanelWorkspaceState() {
+	gitPanelResetEpoch += 1;
 	messageRoot = undefined;
 	commitDiffReq += 1;
 	setRepoMessages({});
@@ -129,12 +138,33 @@ function resetGitPanelWorkspaceState() {
 }
 onWorkspaceFullReset(resetGitPanelWorkspaceState);
 
-/** Test seam exposing module-scoped Source Control state for unmounted workspace-reset verification. */
+type MountedGitPanelForTest = {
+	collapsed: () => Set<string>;
+	setCollapsed: (next: Set<string>) => void;
+	expandedCommit: () => string | null;
+	setExpandedCommit: (sha: string | null) => void;
+	driftOpen: () => boolean;
+	setDriftOpen: (v: boolean) => void;
+	commitsOpen: () => boolean;
+	setCommitsOpen: (v: boolean) => void;
+	commitScope: () => "active" | "file";
+	setCommitScope: (v: "active" | "file") => void;
+	initRepoFor: (targetRoot?: string, isRo?: boolean) => Promise<void>;
+	make: () => Promise<void>;
+	stageAll: () => Promise<void>;
+	moreMenuItems: () => MenuItem[];
+};
+let mountedPanelForTest: MountedGitPanelForTest | null = null;
+
+/** Test seam exposing module-scoped & live mounted Source Control state for reset/staleness verification. */
 export function gitPanelStateForTest() {
 	return {
 		drafts: repoMessages,
 		selectedRepos: selectedRepoRoots,
 		focusedRepo: focusedRepoRoot,
+		busy,
+		initializing,
+		mounted: () => mountedPanelForTest,
 		seedForTest: (drafts: Record<string, string>, selected: string[], focused: string | null) => {
 			setRepoMessages({ ...drafts });
 			setSelectedRepoRoots(new Set(selected.map((r) => canonical(r))));
@@ -277,6 +307,15 @@ export function GitPanel() {
 	const [commitScope, setCommitScope] = createSignal<"active" | "file">("active");
 	const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set());
 	const [expandedCommit, setExpandedCommit] = createSignal<string | null>(null);
+	// Reset component-local Source Control disclosure state on full workspace switch/close even while GitPanel stays mounted (C3-8).
+	const stopPanelReset = onWorkspaceFullReset(() => {
+		setDriftOpen(false);
+		setCommitsOpen(false);
+		setCommitScope("active");
+		setCollapsed(new Set<string>());
+		setExpandedCommit(null);
+	});
+	onCleanup(stopPanelReset);
 	const activeTicketKey = () => state.settings.activeTicket?.trim() || "";
 	const fileTicketKey = createMemo(() => {
 		const fromFile = ticketsForFile(docs(), activePath(), state.workspace?.root)[0];
@@ -685,22 +724,29 @@ export function GitPanel() {
 			notify("Cannot initialize a Git repository in a read-only workspace folder.", "error");
 			return;
 		}
+		const wsId = gitWorkspaceIdentity();
+		const startEpoch = gitPanelResetEpoch;
+		const isStale = () => gitPanelResetEpoch !== startEpoch || !wsId || gitWorkspaceIdentity() !== wsId;
 		setInitializing(true);
 		if (rk) setInitializingRepos((prev) => new Set(prev).add(rk));
 		try {
 			const res = await backend.gitInit(root || undefined);
+			if (isStale()) return;
 			notify(res.message, res.ok ? "info" : "error");
 			await refreshGit();
 		} catch (e: any) {
+			if (isStale()) return;
 			notify(`Could not initialize repository: ${String(e?.message ?? e)}`, "error");
 		} finally {
-			setInitializing(false);
-			if (rk) {
-				setInitializingRepos((prev) => {
-					const next = new Set(prev);
-					next.delete(rk);
-					return next;
-				});
+			if (gitPanelResetEpoch === startEpoch) {
+				setInitializing(false);
+				if (rk) {
+					setInitializingRepos((prev) => {
+						const next = new Set(prev);
+						next.delete(rk);
+						return next;
+					});
+				}
 			}
 		}
 	};
@@ -718,6 +764,7 @@ export function GitPanel() {
 		}
 	};
 	const menu = async (file: GitFile, isStaged: boolean, at: Point) => {
+		const startId = gitWorkspaceIdentity();
 		const inWorkspace = Boolean(state.workspace && isInsideWorkspace(file.path));
 		const entries = !isStaged && isOwnRepository(file) ? ownRepositoryMenu(inWorkspace) : rowMenuEntries(file, isStaged, inWorkspace);
 		const fileRepo = repoForPath(file.path);
@@ -725,6 +772,7 @@ export function GitPanel() {
 		const hostFiltered = canTrashInHost() ? entries : filterBrowserTrashMenu(entries);
 		const finalEntries = isRo ? filterReadOnlyGitMenu(hostFiltered) : hostFiltered;
 		const action = await chooseFromMenu(`Actions for ${baseName(file.path)}`, finalEntries, at);
+		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
 		if (action === SHOW) await showChange(file, isStaged);
 		else await act(action, file, fileRepo?.root);
 	};
@@ -732,17 +780,19 @@ export function GitPanel() {
 		if (problem()) return notify(`${problem()}.`);
 		const submitted = message();
 		const wsId = gitWorkspaceIdentity();
+		const startEpoch = gitPanelResetEpoch;
 		const repoRoot = currentRepoRoot() || undefined;
 		setBusy(true);
 		let made = false;
 		try {
 			made = await commit(submitted.trim(), repoRoot);
 		} finally {
-			setBusy(false);
+			if (gitPanelResetEpoch === startEpoch) setBusy(false);
 		}
-		if (made && gitWorkspaceIdentity() === wsId && message() === submitted) setMessage("");
+		if (made && gitPanelResetEpoch === startEpoch && gitWorkspaceIdentity() === wsId && message() === submitted) setMessage("");
 	};
 	const stageAll = async () => {
+		const startId = gitWorkspaceIdentity();
 		const all = changes();
 		// A folder with a repository of its own is not one of the files. Given to git in the one command with them,
 		// one that has no commit yet made git refuse the lot ("does not have a commit checked out"): nothing was
@@ -751,6 +801,7 @@ export function GitPanel() {
 		const stageable = all.filter((f) => f.unstaged !== "conflict").filter((f) => !isOwnRepository(f));
 		const skipped = all.length - stageable.length - own.length;
 		if (stageable.length) await stage(stageable);
+		if (!startId || gitWorkspaceIdentity() !== startId) return;
 		if (own.length) {
 			notify(
 				own.length === 1
@@ -783,10 +834,12 @@ export function GitPanel() {
 		if (drafted) setMessage(drafted);
 	};
 	const stageAllFiles = async (all: readonly GitFile[]) => {
+		const startId = gitWorkspaceIdentity();
 		const own = all.filter(isOwnRepository);
 		const stageable = all.filter((f) => f.unstaged !== "conflict").filter((f) => !isOwnRepository(f));
 		const skipped = all.length - stageable.length - own.length;
 		if (stageable.length) await stage(stageable);
+		if (!startId || gitWorkspaceIdentity() !== startId) return;
 		if (own.length) {
 			notify(
 				own.length === 1
@@ -813,18 +866,21 @@ export function GitPanel() {
 				: commitProblem(repo.status, submitted);
 		if (prob) return notify(`${prob}.`);
 		const wsId = gitWorkspaceIdentity();
+		const startEpoch = gitPanelResetEpoch;
 		setBusyRepos((prev) => new Set(prev).add(rk));
 		let made = false;
 		try {
 			made = await commit(submitted.trim(), repo.root);
 		} finally {
-			setBusyRepos((prev) => {
-				const next = new Set(prev);
-				next.delete(rk);
-				return next;
-			});
+			if (gitPanelResetEpoch === startEpoch) {
+				setBusyRepos((prev) => {
+					const next = new Set(prev);
+					next.delete(rk);
+					return next;
+				});
+			}
 		}
-		if (made && gitWorkspaceIdentity() === wsId && messageForRepo(repo.root) === submitted) {
+		if (made && gitPanelResetEpoch === startEpoch && gitWorkspaceIdentity() === wsId && messageForRepo(repo.root) === submitted) {
 			setMessageForRepo(repo.root, "");
 		}
 	};
@@ -856,6 +912,7 @@ export function GitPanel() {
 		readOnly: boolean,
 		at: Point,
 	) => {
+		const startId = gitWorkspaceIdentity();
 		const discardable = folder.files.filter(isDiscardableFile);
 		const entries = folderRowMenuEntries({
 			staged: isStaged,
@@ -865,6 +922,7 @@ export function GitPanel() {
 		});
 		if (!entries.length) return;
 		const action = await chooseFromMenu(`Actions for ${folder.relDir}`, entries, at);
+		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
 		if (action === STAGE) await stageFolderFiles(folder.files);
 		else if (action === UNSTAGE) await unstage(folder.files, repoRoot);
 		else if (action === DISCARD) await discardMany(folder.files, folder.relDir);
@@ -920,11 +978,13 @@ export function GitPanel() {
 		void openFile(resolved.fullPath, { keep: true });
 	};
 	const commitFileMenu = async (commitItem: TicketGitCommit, f: CommitFileEntry, at: Point) => {
+		const startId = gitWorkspaceIdentity();
 		const VIEW_DIFF = "View commit diff";
 		const OPEN_CUR = "Open current file";
 		const resolved = resolveCommitFile(f);
 		const entries = resolved?.inWorkspace ? [VIEW_DIFF, OPEN_CUR] : [VIEW_DIFF];
 		const action = await chooseFromMenu(baseName(f.path), entries, at);
+		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
 		if (action === VIEW_DIFF) await openCommitFileDiff(commitItem, f);
 		else if (action === OPEN_CUR) openCommitCurrentFile(f);
 	};
@@ -982,7 +1042,7 @@ export function GitPanel() {
 		return [
 			{
 				label: "Commit",
-				keys: "Ctrl+Enter",
+				keys: commitShortcutLabel(),
 				disabled: Boolean(prob),
 				why: prob || undefined,
 				run: () => void (activeRepo ? makeForRepo(activeRepo) : make()),
@@ -1019,6 +1079,26 @@ export function GitPanel() {
 			{ label: "Show Graph", checked: graphOpen(), run: toggleGraphOpen },
 		];
 	};
+	const testHandle: MountedGitPanelForTest = {
+		collapsed,
+		setCollapsed: (next) => setCollapsed(next),
+		expandedCommit,
+		setExpandedCommit: (sha) => setExpandedCommit(sha),
+		driftOpen,
+		setDriftOpen: (v) => setDriftOpen(v),
+		commitsOpen,
+		setCommitsOpen: (v) => setCommitsOpen(v),
+		commitScope,
+		setCommitScope: (v) => setCommitScope(v),
+		initRepoFor,
+		make,
+		stageAll,
+		moreMenuItems,
+	};
+	mountedPanelForTest = testHandle;
+	onCleanup(() => {
+		if (mountedPanelForTest === testHandle) mountedPanelForTest = null;
+	});
 	const IndentGuides = (props: { depth: number }) => (
 		<Show when={props.depth > 0}>
 			<For each={Array.from({ length: props.depth }, (_, i) => i)}>
@@ -1639,7 +1719,7 @@ export function GitPanel() {
 											<div class="git-message-row">
 												<textarea
 													aria-label={`Commit message for ${props.repo.name}`}
-													placeholder={`Message (Ctrl+Enter to commit on "${st()?.branch || "HEAD"}")`}
+													placeholder={`Message (${commitShortcutLabel()} to commit on "${st()?.branch || "HEAD"}")`}
 													rows={2}
 													spellcheck="true"
 													value={msg()}
@@ -1670,7 +1750,7 @@ export function GitPanel() {
 											type="submit"
 											class="primary git-commit-btn"
 											aria-disabled={rProb() ? "true" : undefined}
-											title={rProb() || `Commit the ${rStagedTotal()} staged ${rStagedTotal() === 1 ? "file" : "files"} in ${props.repo.name} (Ctrl+Enter)`}
+											title={rProb() || `Commit the ${rStagedTotal()} staged ${rStagedTotal() === 1 ? "file" : "files"} in ${props.repo.name} (${commitShortcutLabel()})`}
 										>
 											<Icon name="check" />
 											<span>{rBusy() ? "Committing…" : rStagedTotal() > 0 ? `Commit (${rStagedTotal()})` : "Commit"}</span>
@@ -1849,7 +1929,7 @@ export function GitPanel() {
 												},
 											]}
 											aria-pressed={filtered() ? (selected() ? "true" : "false") : focused() ? "true" : "false"}
-											title={`${repo.name} — ${repo.root}${isRepoReadOnly(repo) ? " (Read-only)" : ""}. Click to filter & focus; Ctrl/Cmd+Click to multi-select.`}
+											title={`${repo.name} — ${repo.root}${isRepoReadOnly(repo) ? " (Read-only)" : ""}. Click to filter & focus; ${repoMultiSelectLabel()} to multi-select.`}
 											onClick={(e) => toggleRepoSelection(repo.root, e.ctrlKey || e.metaKey || e.shiftKey)}
 										>
 											<Icon name="repo" />
@@ -1973,7 +2053,7 @@ export function GitPanel() {
 							<div class="git-message-row">
 								<textarea
 									aria-label="Commit message"
-									placeholder={`Message (Ctrl+Enter to commit on "${currentStatus()?.branch || "HEAD"}")`}
+									placeholder={`Message (${commitShortcutLabel()} to commit on "${currentStatus()?.branch || "HEAD"}")`}
 									rows={2}
 									spellcheck="true"
 									value={message()}
@@ -2005,7 +2085,7 @@ export function GitPanel() {
 							type="submit"
 							class="primary git-commit-btn"
 							aria-disabled={problem() ? "true" : undefined}
-							title={problem() || `Commit the ${stagedTotal()} staged ${stagedTotal() === 1 ? "file" : "files"} (Ctrl+Enter)`}
+							title={problem() || `Commit the ${stagedTotal()} staged ${stagedTotal() === 1 ? "file" : "files"} (${commitShortcutLabel()})`}
 						>
 							<Icon name="check" />
 							<span>{busy() ? "Committing…" : stagedTotal() > 0 ? `Commit (${stagedTotal()})` : "Commit"}</span>

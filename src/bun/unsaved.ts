@@ -10,7 +10,16 @@ import { isEncoding } from "./encoding";
 import { historyKey } from "./history";
 import { dirs } from "./paths";
 import { Serial } from "./serial";
-import { isPathInsideRoot } from "./workspace";
+import { isPathInsideRoot, resolveRealPath } from "./workspace";
+
+function realOrResolved(p: string): string {
+	const abs = resolve(p);
+	try {
+		return resolveRealPath(abs);
+	} catch {
+		return abs;
+	}
+}
 
 /** Path/argument validation error distinct from storage I/O failures (B13). */
 export class UnsavedPathError extends Error {
@@ -85,15 +94,20 @@ export class Unsaved {
 
 	/** Where the kept texts of a workspace are. */
 	dir(root: string): string {
-		return join(this.base, historyKey(resolve(root), resolve(root)).rootKey);
+		const realRoot = realOrResolved(root);
+		return join(this.base, historyKey(realRoot, realRoot).rootKey);
 	}
 
 	/** Where a document's text is kept, and the name it is known by there. A path that is neither in the folder nor a document without a file has no place. */
 	private place(root: string, path: string): { file: string; name: { path: string } | { untitled: string } } {
 		if (typeof path !== "string" || !path) throw new UnsavedPathError("unsaved text was given no document to be kept for");
 		if (UNTITLED.test(path)) return { file: join(this.dir(root), `u-${hash(path)}.json`), name: { untitled: path } };
-		if (!isPathInsideRoot(root, path, true)) throw new UnsavedPathError(`outside the workspace: ${path}`);
-		const { relKey, rel } = historyKey(resolve(root), path);
+		const lexInside = isPathInsideRoot(root, path, true);
+		const realRoot = realOrResolved(root);
+		const realPath = realOrResolved(path);
+		const realInside = isPathInsideRoot(realRoot, realPath, true);
+		if (!lexInside && !realInside) throw new UnsavedPathError(`outside the workspace: ${path}`);
+		const { relKey, rel } = lexInside ? historyKey(resolve(root), resolve(path)) : historyKey(realRoot, realPath);
 		return { file: join(this.dir(root), `f-${relKey}.json`), name: { path: rel } };
 	}
 

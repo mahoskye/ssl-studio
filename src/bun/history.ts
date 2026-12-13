@@ -4,14 +4,18 @@
 // earlier versions remain readable transparently.
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { gunzipSync } from "node:zlib";
 import type { HistoryStats, Snapshot, SnapshotSource } from "../shared/protocol";
 import { dirs } from "./paths";
 import { Serial } from "./serial";
+import { relativeWithinRoot, resolveRealPath } from "./workspace";
 
 const DEFAULT_KEEP = 100;
 export const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+/** Hard decompression / read ceiling for any single stored snapshot blob (defeats gzip bombs; C3-D3). */
+export const MAX_DECODE_BYTES = 32 * 1024 * 1024;
 /** As many copies larger than `MAX_SNAPSHOT_BYTES` as are kept of one file (`keep`): each is as large as the file was. */
 const DEFAULT_KEEP_LARGE = 5;
 /** Default retention window for unpinned snapshots (90 days). */
@@ -55,18 +59,54 @@ export function isCorruptSqliteError(err: unknown): boolean {
 	);
 }
 
+function realOrResolved(p: string): string {
+	const abs = resolve(p);
+	try {
+		return resolveRealPath(abs);
+	} catch {
+		return abs;
+	}
+}
+
+/**
+ * Strips `prefixRel` from `relPath` by segment-wise comparison so Unicode length-changing
+ * case folds (e.g. Turkish `İ` U+0130 -> `i\u0307`) never shift character offsets (`C3-D2`).
+ * Returns the trailing relative path (non-empty) when `relPath` is strictly beneath `prefixRel`, else `null`.
+ */
+function stripRelativePrefix(relPath: string, prefixRel: string, caseInsensitive = CASE_INSENSITIVE): string | null {
+	const pSegs = prefixRel.replace(/\\/g, "/").split("/").filter(Boolean);
+	if (pSegs.length === 0) return null;
+	const rSegs = relPath.replace(/\\/g, "/").split("/").filter(Boolean);
+	if (rSegs.length <= pSegs.length) return null;
+	for (let i = 0; i < pSegs.length; i++) {
+		const a = caseInsensitive ? rSegs[i]!.toLowerCase() : rSegs[i]!;
+		const b = caseInsensitive ? pSegs[i]!.toLowerCase() : pSegs[i]!;
+		if (a !== b) return null;
+	}
+	return rSegs.slice(pSegs.length).join("/");
+}
+
+/** True when `relPath` equals or is nested beneath `prefixRel` using segment-wise comparison (`C3-D5`). */
+function isUnderRelativePrefix(relPath: string, prefixRel: string, caseInsensitive = CASE_INSENSITIVE): boolean {
+	const pSegs = prefixRel.replace(/\\/g, "/").split("/").filter(Boolean);
+	if (pSegs.length === 0) return false;
+	const rSegs = relPath.replace(/\\/g, "/").split("/").filter(Boolean);
+	if (rSegs.length < pSegs.length) return false;
+	for (let i = 0; i < pSegs.length; i++) {
+		const a = caseInsensitive ? rSegs[i]!.toLowerCase() : rSegs[i]!;
+		const b = caseInsensitive ? pSegs[i]!.toLowerCase() : pSegs[i]!;
+		if (a !== b) return false;
+	}
+	return true;
+}
+
 export function historyKey(root: string, path: string, caseInsensitive = CASE_INSENSITIVE): { rootKey: string; relKey: string; rel: string } {
 	const normRoot = resolve(root).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
 	const normPath = resolve(path).replace(/\\/g, "/");
 	const rootCmp = caseInsensitive ? normRoot.toLowerCase() : normRoot;
 	const pathCmp = caseInsensitive ? normPath.toLowerCase() : normPath;
-	const prefix = rootCmp === "/" ? "/" : `${rootCmp}/`;
-	const rel =
-		pathCmp === rootCmp
-			? ""
-			: pathCmp.startsWith(prefix)
-				? normPath.slice(prefix.length)
-				: relative(rootCmp, pathCmp).replace(/\\/g, "/");
+	const insideRel = relativeWithinRoot(normRoot, normPath, caseInsensitive);
+	const rel = insideRel !== null ? insideRel : relative(rootCmp, pathCmp).replace(/\\/g, "/");
 	const relForHash = caseInsensitive ? rel.toLowerCase() : rel;
 	return { rootKey: hash16(rootCmp), relKey: hash16(relForHash), rel };
 }
@@ -169,15 +209,35 @@ function encodeBlob(text: string): { sha256: string; rawBytes: number; storedByt
 	return { sha256, rawBytes: raw.byteLength, storedBytes: raw.byteLength, encoding: "raw", data: raw };
 }
 
-function decodeBlob(encoding: string, data: Uint8Array): string {
+function decodeBlob(encoding: string, data: Uint8Array, maxBytes = MAX_DECODE_BYTES): string {
+	const ceiling = Math.max(1, maxBytes);
 	if (encoding === "gzip") {
 		try {
-			return Buffer.from(Bun.gunzipSync(data as Uint8Array<ArrayBuffer>)).toString("utf8");
-		} catch {
+			const inflated = gunzipSync(data, { maxOutputLength: ceiling });
+			return Buffer.from(inflated).toString("utf8");
+		} catch (err: any) {
+			if (err?.code === "ERR_BUFFER_TOO_LARGE" || err?.code === "ERR_OUT_OF_RANGE") {
+				throw new Error("Corrupt or oversized compressed snapshot data");
+			}
 			throw new Error("Corrupt compressed snapshot data");
 		}
 	}
-	return Buffer.from(data).toString("utf8");
+	if (encoding === "raw") {
+		if (data.byteLength > ceiling) {
+			throw new Error("Corrupt or oversized snapshot data");
+		}
+		return Buffer.from(data).toString("utf8");
+	}
+	throw new Error("Corrupt compressed snapshot data");
+}
+
+/** Reads a legacy `.txt` snapshot while enforcing the same `MAX_DECODE_BYTES` ceiling as SQLite blobs (`C3-P2-D4`). */
+async function readLegacyText(filePath: string, maxBytes = MAX_DECODE_BYTES): Promise<string> {
+	const st = statSync(filePath);
+	if (st.size > maxBytes) {
+		throw new Error("Corrupt or oversized snapshot data");
+	}
+	return Bun.file(filePath).text();
 }
 
 function validSource(value: unknown): SnapshotSource {
@@ -230,9 +290,13 @@ function fileSizeOrZero(path: string): number {
 }
 
 export class History {
+	private lexicalRoot: string;
 	private normalizedRoot: string;
-	private rootKey: string;
-	private dbPath: string;
+	readonly rootKey: string;
+	readonly dbPath: string;
+	private aliasRootKey: string | null;
+	private aliasDbPath: string | null;
+	private activeDbPath: string;
 	private db: Database | null = null;
 	private dbIdentity: { dev: number; ino: number } | null = null;
 	private closed = false;
@@ -248,9 +312,14 @@ export class History {
 		readonly base = join(dirs.data, "history"),
 		options?: HistoryOptions,
 	) {
-		this.normalizedRoot = resolve(root);
+		this.lexicalRoot = resolve(root);
+		this.normalizedRoot = realOrResolved(this.lexicalRoot);
 		this.rootKey = historyKey(this.normalizedRoot, this.normalizedRoot).rootKey;
 		this.dbPath = join(this.base, `${this.rootKey}.sqlite`);
+		const lexKey = historyKey(this.lexicalRoot, this.lexicalRoot).rootKey;
+		this.aliasRootKey = lexKey !== this.rootKey ? lexKey : null;
+		this.aliasDbPath = this.aliasRootKey ? join(this.base, `${this.aliasRootKey}.sqlite`) : null;
+		this.activeDbPath = this.dbPath;
 		this.keepLimit = Math.max(1, options?.keep ?? DEFAULT_KEEP);
 		this.keepLargeLimit = Math.max(1, options?.keepLarge ?? DEFAULT_KEEP_LARGE);
 		this.maxAgeMs = options?.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
@@ -259,8 +328,52 @@ export class History {
 	}
 
 	private bucket(path: string) {
-		const { rootKey, relKey, rel } = historyKey(this.normalizedRoot, path);
-		return { rootKey, relKey, rel, legacyDir: join(this.base, rootKey, relKey) };
+		const abs = resolve(path);
+		const normReal = this.normalizedRoot.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+		const normLex = this.lexicalRoot.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+		const normAbs = abs.replace(/\\/g, "/");
+		let keyed: { rootKey: string; relKey: string; rel: string };
+		if (relativeWithinRoot(normReal, normAbs, CASE_INSENSITIVE) !== null) {
+			keyed = historyKey(this.normalizedRoot, abs);
+		} else {
+			const lexRel = relativeWithinRoot(normLex, normAbs, CASE_INSENSITIVE);
+			if (lexRel !== null) {
+				keyed = historyKey(this.normalizedRoot, lexRel ? join(this.normalizedRoot, lexRel) : this.normalizedRoot);
+			} else {
+				const realTarget = realOrResolved(abs);
+				if (relativeWithinRoot(normReal, realTarget.replace(/\\/g, "/"), CASE_INSENSITIVE) !== null) {
+					keyed = historyKey(this.normalizedRoot, realTarget);
+				} else {
+					keyed = historyKey(this.normalizedRoot, abs);
+				}
+			}
+		}
+		const legacyDir = join(this.base, keyed.rootKey, keyed.relKey);
+		const legacyDirs = this.aliasRootKey ? [legacyDir, join(this.base, this.aliasRootKey, keyed.relKey)] : [legacyDir];
+		return {
+			rootKey: keyed.rootKey,
+			relKey: keyed.relKey,
+			rel: keyed.rel,
+			legacyDir,
+			legacyDirs,
+		};
+	}
+
+	private legacyRoots(): string[] {
+		const primary = join(this.base, this.rootKey);
+		return this.aliasRootKey ? [primary, join(this.base, this.aliasRootKey)] : [primary];
+	}
+
+	private listLegacyDirs(dirsToScan: readonly string[]): Array<Snapshot & { seq: number; filePath: string }> {
+		const byId = new Map<string, Snapshot & { seq: number; filePath: string }>();
+		for (const dir of dirsToScan) {
+			for (const item of this.listLegacy(dir)) {
+				if (!byId.has(item.id)) {
+					byId.set(item.id, { ...item, filePath: join(dir, `${item.id}.txt`) });
+				}
+			}
+		}
+		return [...byId.values()];
 	}
 
 	/** Closes the active SQLite fd without permanently retiring this History instance. */
@@ -276,20 +389,20 @@ export class History {
 	}
 
 	/** Moves a corrupted SQLite DB aside to `.corrupt-<ts>`, clears WAL/SHM sidecars, and notifies once (Q1). */
-	private quarantineCorruptDb(reason: string): string {
+	private quarantineCorruptDb(reason: string, targetPath = this.activeDbPath): string {
 		this.closeHandle();
 		const stamp = Date.now();
-		let quarantinePath = `${this.dbPath}.corrupt-${stamp}`;
+		let quarantinePath = `${targetPath}.corrupt-${stamp}`;
 		let n = 1;
 		while (existsSync(quarantinePath)) {
-			quarantinePath = `${this.dbPath}.corrupt-${stamp}-${n++}`;
+			quarantinePath = `${targetPath}.corrupt-${stamp}-${n++}`;
 		}
-		if (existsSync(this.dbPath)) {
+		if (existsSync(targetPath)) {
 			try {
-				renameSync(this.dbPath, quarantinePath);
+				renameSync(targetPath, quarantinePath);
 			} catch {
 				try {
-					rmSync(this.dbPath, { force: true });
+					rmSync(targetPath, { force: true });
 				} catch {
 					// Best-effort recovery.
 				}
@@ -297,7 +410,7 @@ export class History {
 		}
 		for (const suffix of ["-wal", "-shm"]) {
 			try {
-				rmSync(`${this.dbPath}${suffix}`, { force: true });
+				rmSync(`${targetPath}${suffix}`, { force: true });
 			} catch {
 				// Best-effort sidecar cleanup.
 			}
@@ -308,6 +421,101 @@ export class History {
 			// Never let a notice callback abort DB recovery.
 		}
 		return quarantinePath;
+	}
+
+	/**
+	 * Seamlessly adopts a pre-upgrade symlink-alias DB (`<aliasRootKey>.sqlite`) onto the canonical
+	 * realpath DB (`<rootKey>.sqlite`) before the first mutation (`C3-D11`, `C3-P2-D1`).
+	 * Uses SQLite `VACUUM INTO` into a temp file + atomic rename so uncheckpointed `-wal` frames
+	 * are preserved even while another reader holds a WAL lock (`busy === 1`), and only unlinks
+	 * the alias files when a final `wal_checkpoint(TRUNCATE)` completes cleanly with `busy === 0`.
+	 */
+	private adoptAliasDbIfNeeded(): void {
+		if (this.closed || !this.aliasDbPath || existsSync(this.dbPath) || !existsSync(this.aliasDbPath)) return;
+		if (this.db && this.activeDbPath === this.aliasDbPath) this.closeHandle();
+		mkdirSync(this.base, { recursive: true });
+		const tempPath = `${this.dbPath}.adopt-${process.pid}-${Date.now()}.tmp`;
+		let cleanCheckpoint = false;
+		try {
+			const tmp = new Database(this.aliasDbPath);
+			try {
+				tmp.exec("PRAGMA busy_timeout = 5000;");
+				const escaped = tempPath.replace(/'/g, "''");
+				tmp.exec(`VACUUM INTO '${escaped}'`);
+				try {
+					// Avoid 5s stall when another reader holds WAL lock during optional cleanup; VACUUM INTO already preserved all frames.
+					tmp.exec("PRAGMA busy_timeout = 0;");
+					const ckpt = tmp
+						.query<{ busy: number; log: number; checkpointed: number }, []>("PRAGMA wal_checkpoint(TRUNCATE);")
+						.get();
+					cleanCheckpoint = Boolean(ckpt && ckpt.busy === 0 && ckpt.checkpointed === ckpt.log);
+				} catch {
+					cleanCheckpoint = false;
+				}
+			} finally {
+				tmp.close();
+			}
+			if (this.closed) {
+				rmSync(tempPath, { force: true });
+				return;
+			}
+			try {
+				renameSync(tempPath, this.dbPath);
+			} catch {
+				copyFileSync(tempPath, this.dbPath);
+				rmSync(tempPath, { force: true });
+			}
+		} catch (err) {
+			rmSync(tempPath, { force: true });
+			if (isCorruptSqliteError(err)) {
+				this.quarantineCorruptDb(String((err as any)?.message ?? err), this.aliasDbPath);
+				return;
+			}
+			throw err;
+		}
+		if (cleanCheckpoint) {
+			for (const suffix of ["", "-wal", "-shm"]) {
+				try {
+					rmSync(`${this.aliasDbPath}${suffix}`, { force: true });
+				} catch {
+					// Best-effort cleanup of fully checkpointed alias files.
+				}
+			}
+		}
+		this.activeDbPath = this.dbPath;
+	}
+
+	private openReadonlyAliasDb(path: string): Database | null {
+		const db = new Database(path, { readonly: true });
+		try {
+			db.exec("PRAGMA busy_timeout = 5000;");
+			const hasSchema =
+				db
+					.query<{ c: number }, []>(
+						"SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table' AND name IN ('snapshots', 'blobs')",
+					)
+					.get()?.c === 2;
+			if (!hasSchema) {
+				db.close();
+				return null;
+			}
+			try {
+				const st = statSync(path);
+				this.dbIdentity = { dev: st.dev, ino: st.ino };
+			} catch {
+				this.dbIdentity = null;
+			}
+			this.activeDbPath = path;
+			this.db = db;
+			return db;
+		} catch (err) {
+			try {
+				db.close();
+			} catch {
+				// Best-effort close on failed readonly open.
+			}
+			throw err;
+		}
 	}
 
 	private openAndInitDb(): Database {
@@ -358,6 +566,7 @@ export class History {
 			} catch {
 				this.dbIdentity = null;
 			}
+			this.activeDbPath = this.dbPath;
 			this.db = db;
 			return db;
 		} catch (err) {
@@ -370,12 +579,20 @@ export class History {
 		}
 	}
 
-	private ensureDb(create: boolean): Database | null {
+	private ensureDb(create: boolean, forMutation = create): Database | null {
 		if (this.closed) return null;
+		if (forMutation) this.adoptAliasDbIfNeeded();
+		if (this.closed) return null;
+		const useReadonlyAlias = !forMutation && !existsSync(this.dbPath) && Boolean(this.aliasDbPath && existsSync(this.aliasDbPath));
+		const targetPath = useReadonlyAlias ? this.aliasDbPath! : this.dbPath;
 		if (this.db) {
 			try {
-				const st = statSync(this.dbPath);
-				if (st.isFile() && (!this.dbIdentity || (st.dev === this.dbIdentity.dev && st.ino === this.dbIdentity.ino))) {
+				const st = statSync(targetPath);
+				if (
+					this.activeDbPath === targetPath &&
+					st.isFile() &&
+					(!this.dbIdentity || (st.dev === this.dbIdentity.dev && st.ino === this.dbIdentity.ino))
+				) {
 					return this.db;
 				}
 			} catch {
@@ -383,12 +600,12 @@ export class History {
 			}
 			this.closeHandle();
 		}
-		if (!create && !existsSync(this.dbPath)) return null;
+		if (!create && !existsSync(targetPath)) return null;
 		try {
-			return this.openAndInitDb();
+			return useReadonlyAlias ? this.openReadonlyAliasDb(targetPath) : this.openAndInitDb();
 		} catch (err) {
 			if (isCorruptSqliteError(err)) {
-				this.quarantineCorruptDb(String((err as any)?.message ?? err));
+				this.quarantineCorruptDb(String((err as any)?.message ?? err), targetPath);
 				if (create && !this.closed) return this.openAndInitDb();
 				return null;
 			}
@@ -431,11 +648,12 @@ export class History {
 
 	list(path: string): Snapshot[] {
 		if (this.closed) return [];
-		const { relKey, legacyDir } = this.bucket(path);
+		const { relKey, legacyDirs } = this.bucket(path);
 		const byId = new Map<string, Snapshot & { seq: number }>();
 
-		for (const item of this.listLegacy(legacyDir)) {
-			byId.set(item.id, item);
+		for (const item of this.listLegacyDirs(legacyDirs)) {
+			const { filePath: _filePath, ...snap } = item;
+			byId.set(item.id, snap);
 		}
 
 		const db = this.ensureDb(false);
@@ -465,9 +683,9 @@ export class History {
 	}
 
 	async read(path: string, id: string): Promise<string> {
-		if (!SNAPSHOT_ID.test(id)) throw new Error("bad snapshot id");
+		if (typeof id !== "string" || !SNAPSHOT_ID.test(id)) throw new Error("bad snapshot id");
 		if (this.closed) throw new Error("history store closed");
-		const { relKey, legacyDir } = this.bucket(path);
+		const { relKey, legacyDirs } = this.bucket(path);
 		const db = this.ensureDb(false);
 		if (db) {
 			try {
@@ -486,7 +704,13 @@ export class History {
 			}
 		}
 		if (this.closed) throw new Error("history store closed");
-		return Bun.file(join(legacyDir, `${id}.txt`)).text();
+		for (const dir of legacyDirs) {
+			const candidate = join(dir, `${id}.txt`);
+			if (existsSync(candidate)) {
+				return readLegacyText(candidate);
+			}
+		}
+		return readLegacyText(join(legacyDirs[0]!, `${id}.txt`));
 	}
 
 	/**
@@ -494,6 +718,7 @@ export class History {
 	 * written: one passed over wrote nothing, and so does not show that the folder can be written.
 	 */
 	async record(path: string, text: string, now = Date.now(), source: SnapshotSource = "save"): Promise<boolean> {
+		if (typeof text !== "string") throw new Error("snapshot text must be a string");
 		if (this.closed) return false;
 		if (Buffer.byteLength(text, "utf8") > MAX_SNAPSHOT_BYTES) return false;
 		const res = await this.snapshot(path, text, now, { source: validSource(source), throwOnClosed: false });
@@ -508,6 +733,7 @@ export class History {
 	 * (`record`) nothing was, with nothing said. Such a step is rare, and its copy is the only way back from it.
 	 */
 	async keep(path: string, text: string, now = Date.now(), source: SnapshotSource = "replace"): Promise<void> {
+		if (typeof text !== "string") throw new Error("snapshot text must be a string");
 		if (this.closed) throw new Error("history store closed");
 		await this.snapshot(path, text, now, { source: validSource(source), throwOnClosed: true });
 	}
@@ -516,8 +742,9 @@ export class History {
 	 * Creates a pinned manual checkpoint for `path`, or promotes the newest snapshot if its text matches `text`.
 	 */
 	async checkpoint(path: string, text: string, label?: string, now = Date.now()): Promise<Snapshot> {
+		if (typeof text !== "string") throw new Error("snapshot text must be a string");
 		if (this.closed) throw new Error("history store closed");
-		const cleanLabel = label?.trim() ? label.trim().slice(0, 120) : undefined;
+		const cleanLabel = typeof label === "string" && label.trim() ? label.trim().slice(0, 120) : undefined;
 		const res = await this.snapshot(path, text, now, {
 			source: "manual",
 			label: cleanLabel,
@@ -530,20 +757,21 @@ export class History {
 
 	/** Updates a snapshot's label and/or pinned state (migrating a legacy `.txt` snapshot into SQLite if needed). */
 	async setLabel(path: string, id: string, label: string | null, pinned?: boolean): Promise<boolean> {
-		if (!SNAPSHOT_ID.test(id)) throw new Error("bad snapshot id");
+		if (typeof id !== "string" || !SNAPSHOT_ID.test(id)) throw new Error("bad snapshot id");
 		if (this.closed) return false;
-		const { relKey, rel, legacyDir } = this.bucket(path);
-		const cleanLabel = label && label.trim() ? label.trim().slice(0, 120) : null;
+		const { relKey, rel, legacyDirs } = this.bucket(path);
+		const cleanLabel = typeof label === "string" && label.trim() ? label.trim().slice(0, 120) : null;
+		const cleanPinned = typeof pinned === "boolean" ? pinned : undefined;
 		return historySerial.run(this.dbPath, async () => {
 			if (this.closed) return false;
-			const db = this.ensureDb(false);
+			const db = this.ensureDb(false, true);
 			if (db) {
 				try {
 					const existing = db
 						.query<{ pinned: number }, [string, string]>("SELECT pinned FROM snapshots WHERE rel_key = ? AND id = ?")
 						.get(relKey, id);
 					if (existing) {
-						const nextPinned = pinned === undefined ? existing.pinned : pinned ? 1 : 0;
+						const nextPinned = cleanPinned === undefined ? existing.pinned : cleanPinned ? 1 : 0;
 						db.query("UPDATE snapshots SET label = ?, pinned = ? WHERE rel_key = ? AND id = ?").run(cleanLabel, nextPinned, relKey, id);
 						return true;
 					}
@@ -556,13 +784,13 @@ export class History {
 				}
 			}
 			if (this.closed) return false;
-			// Transparent migration if user labels/pins a legacy `.txt` snapshot.
-			const legacyFile = join(legacyDir, `${id}.txt`);
-			if (!existsSync(legacyFile)) return false;
+			// Transparent migration if user labels/pins a legacy `.txt` snapshot (checking both canonical and alias legacy roots).
+			const legacyFile = legacyDirs.map((dir) => join(dir, `${id}.txt`)).find((candidate) => existsSync(candidate));
+			if (!legacyFile) return false;
 			const m = SNAPSHOT_ID.exec(id)!;
 			const time = Number(m[1]);
 			const seq = Number(m[2]);
-			const text = await Bun.file(legacyFile).text();
+			const text = await readLegacyText(legacyFile);
 			if (this.closed) return false;
 			const blob = encodeBlob(text);
 			const migrateLegacy = () => {
@@ -576,7 +804,7 @@ export class History {
 						.query(
 							"INSERT OR REPLACE INTO snapshots (id, rel_key, rel_path, time, seq, size, sha256, source, label, pinned, added_lines, removed_lines) VALUES (?, ?, ?, ?, ?, ?, ?, 'save', ?, ?, NULL, NULL)",
 						)
-						.run(id, relKey, rel, time, seq, blob.rawBytes, blob.sha256, cleanLabel, pinned ? 1 : 0);
+						.run(id, relKey, rel, time, seq, blob.rawBytes, blob.sha256, cleanLabel, cleanPinned ? 1 : 0);
 				});
 				tx();
 				return true;
@@ -591,20 +819,20 @@ export class History {
 					throw err;
 				}
 			}
-			rmSync(legacyFile, { force: true });
+			for (const dir of legacyDirs) rmSync(join(dir, `${id}.txt`), { force: true });
 			return true;
 		});
 	}
 
 	/** Deletes a single snapshot (from SQLite and/or legacy `.txt`) and collects any orphaned blob. */
 	async remove(path: string, id: string): Promise<boolean> {
-		if (!SNAPSHOT_ID.test(id)) throw new Error("bad snapshot id");
+		if (typeof id !== "string" || !SNAPSHOT_ID.test(id)) throw new Error("bad snapshot id");
 		if (this.closed) return false;
-		const { relKey, legacyDir } = this.bucket(path);
+		const { relKey, legacyDirs } = this.bucket(path);
 		return historySerial.run(this.dbPath, async () => {
 			if (this.closed) return false;
 			let removed = false;
-			const db = this.ensureDb(false);
+			const db = this.ensureDb(false, true);
 			if (db) {
 				try {
 					let changed = 0;
@@ -627,10 +855,12 @@ export class History {
 				}
 			}
 			if (this.closed) return removed;
-			const legacyFile = join(legacyDir, `${id}.txt`);
-			if (existsSync(legacyFile)) {
-				rmSync(legacyFile, { force: true });
-				removed = true;
+			for (const dir of legacyDirs) {
+				const legacyFile = join(dir, `${id}.txt`);
+				if (existsSync(legacyFile)) {
+					rmSync(legacyFile, { force: true });
+					removed = true;
+				}
 			}
 			return removed;
 		});
@@ -639,11 +869,11 @@ export class History {
 	/** Clears history for a single file (preserving pinned snapshots by default). Returns count removed. */
 	async clearFile(path: string, keepPinned = true): Promise<number> {
 		if (this.closed) return 0;
-		const { relKey, legacyDir } = this.bucket(path);
+		const { relKey, legacyDirs } = this.bucket(path);
 		return historySerial.run(this.dbPath, async () => {
 			if (this.closed) return 0;
 			let removed = 0;
-			const db = this.ensureDb(false);
+			const db = this.ensureDb(false, true);
 			if (db) {
 				try {
 					let changed = 0;
@@ -666,29 +896,71 @@ export class History {
 				}
 			}
 			if (this.closed) return removed;
-			for (const legacy of this.listLegacy(legacyDir)) {
-				rmSync(join(legacyDir, `${legacy.id}.txt`), { force: true });
-				removed++;
+			const seenLegacy = new Set<string>();
+			for (const dir of legacyDirs) {
+				for (const legacy of this.listLegacy(dir)) {
+					rmSync(join(dir, `${legacy.id}.txt`), { force: true });
+					if (!seenLegacy.has(legacy.id)) {
+						seenLegacy.add(legacy.id);
+						removed++;
+					}
+				}
 			}
 			return removed;
 		});
 	}
 
-	/** Clears local history across the workspace (preserving pinned snapshots by default). Returns count removed. */
-	async clearWorkspace(keepPinned = true): Promise<number> {
+	/**
+	 * Clears local history across the workspace (preserving pinned snapshots by default, and skipping
+	 * any snapshots belonging to nested read-only subpath prefixes in `excludedPrefixes` or matched by
+	 * `isPathExcluded`, failing closed for internal symlinks and unmarked legacy `.txt` buckets; `C3-D5`, `C3-P2-D3`).
+	 * Returns count removed.
+	 */
+	async clearWorkspace(
+		keepPinned = true,
+		excludedPrefixes: readonly string[] = [],
+		isPathExcluded?: (relPath: string) => boolean,
+	): Promise<number> {
 		if (this.closed) return 0;
+		const exclusions = excludedPrefixes.map((p) => p.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")).filter(Boolean);
+		const hasExclusions = exclusions.length > 0 || Boolean(isPathExcluded);
+		const normRootSlash = this.normalizedRoot.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+		const isExcluded = (relPath: string): boolean => {
+			if (!hasExclusions) return false;
+			if (exclusions.some((prefix) => isUnderRelativePrefix(relPath, prefix, CASE_INSENSITIVE))) return true;
+			if (isPathExcluded?.(relPath)) return true;
+			// Resolve internal symlinks so a symlink targeting a nested RO folder is also excluded fail-closed (C3-P2-D3).
+			const realTarget = realOrResolved(join(this.normalizedRoot, relPath));
+			const realRel = relativeWithinRoot(normRootSlash, realTarget.replace(/\\/g, "/"), CASE_INSENSITIVE);
+			if (realRel && exclusions.some((prefix) => isUnderRelativePrefix(realRel, prefix, CASE_INSENSITIVE))) return true;
+			if (realRel && realRel !== relPath && isPathExcluded?.(realRel)) return true;
+			return false;
+		};
 		return historySerial.run(this.dbPath, async () => {
 			if (this.closed) return 0;
 			let removed = 0;
-			const db = this.ensureDb(false);
+			const db = this.ensureDb(false, true);
 			if (db) {
 				try {
 					let changed = 0;
 					const tx = db.transaction(() => {
-						const res = keepPinned
-							? db.query("DELETE FROM snapshots WHERE pinned = 0").run()
-							: db.query("DELETE FROM snapshots").run();
-						changed = res.changes;
+						if (!hasExclusions) {
+							const res = keepPinned
+								? db.query("DELETE FROM snapshots WHERE pinned = 0").run()
+								: db.query("DELETE FROM snapshots").run();
+							changed = res.changes;
+						} else {
+							const distinctFiles = db
+								.query<{ rel_key: string; rel_path: string }, []>("SELECT DISTINCT rel_key, rel_path FROM snapshots")
+								.all();
+							for (const file of distinctFiles) {
+								if (isExcluded(file.rel_path)) continue;
+								const res = keepPinned
+									? db.query("DELETE FROM snapshots WHERE rel_key = ? AND pinned = 0").run(file.rel_key)
+									: db.query("DELETE FROM snapshots WHERE rel_key = ?").run(file.rel_key);
+								changed += res.changes;
+							}
+						}
 						if (changed > 0) this.gcBlobs(db);
 					});
 					tx();
@@ -703,13 +975,44 @@ export class History {
 				}
 			}
 			if (this.closed) return removed;
-			const legacyRoot = join(this.base, this.rootKey);
-			if (existsSync(legacyRoot)) {
+			const seenLegacy = new Set<string>();
+			for (const legacyRoot of this.legacyRoots()) {
+				if (!existsSync(legacyRoot)) continue;
 				try {
-					for (const bucketName of readdirSync(legacyRoot)) {
-						removed += this.listLegacy(join(legacyRoot, bucketName)).length;
+					if (!hasExclusions) {
+						for (const bucketName of readdirSync(legacyRoot)) {
+							for (const item of this.listLegacy(join(legacyRoot, bucketName))) {
+								const k = `${bucketName}\0${item.id}`;
+								if (!seenLegacy.has(k)) {
+									seenLegacy.add(k);
+									removed++;
+								}
+							}
+						}
+						rmSync(legacyRoot, { recursive: true, force: true });
+					} else {
+						for (const bucketName of readdirSync(legacyRoot)) {
+							const bucketDir = join(legacyRoot, bucketName);
+							const pathMarker = join(bucketDir, "PATH");
+							// Fail closed when nested RO exclusions are active: unmarked legacy buckets cannot be proven writable (C3-P2-D3).
+							if (!existsSync(pathMarker)) continue;
+							try {
+								const storedRel = readFileSync(pathMarker, "utf8").trim().replace(/\\/g, "/");
+								if (!storedRel || isExcluded(storedRel)) continue;
+							} catch {
+								continue;
+							}
+							const items = this.listLegacy(bucketDir);
+							for (const legacy of items) {
+								rmSync(join(bucketDir, `${legacy.id}.txt`), { force: true });
+								const k = `${bucketName}\0${legacy.id}`;
+								if (!seenLegacy.has(k)) {
+									seenLegacy.add(k);
+									removed++;
+								}
+							}
+						}
 					}
-					rmSync(legacyRoot, { recursive: true, force: true });
 				} catch {
 					// Best-effort cleanup of legacy directory.
 				}
@@ -728,7 +1031,7 @@ export class History {
 			if (this.closed) return 0;
 			let moved = 0;
 			let deletedAny = false;
-			const db = this.ensureDb(false);
+			const db = this.ensureDb(false, true);
 			if (db) {
 				try {
 					const tx = db.transaction(() => {
@@ -771,17 +1074,14 @@ export class History {
 						// 1. Exact file rename
 						moveRelKey(prev.relKey, next.relKey, next.rel);
 
-						// 2. Folder rename (any nested rel_path starting with `${prev.rel}/`)
+						// 2. Folder rename (segment-wise prefix match safe under Unicode case folds; C3-D2)
 						if (prev.rel) {
-							const prefix = `${prev.rel}/`;
-							const prefixCmp = CASE_INSENSITIVE ? prefix.toLowerCase() : prefix;
 							const distinctFiles = db
 								.query<{ rel_key: string; rel_path: string }, []>("SELECT DISTINCT rel_key, rel_path FROM snapshots")
 								.all();
 							for (const entry of distinctFiles) {
-								const cmp = CASE_INSENSITIVE ? entry.rel_path.toLowerCase() : entry.rel_path;
-								if (!cmp.startsWith(prefixCmp)) continue;
-								const suffix = entry.rel_path.slice(prefix.length);
+								const suffix = stripRelativePrefix(entry.rel_path, prev.rel, CASE_INSENSITIVE);
+								if (suffix === null) continue;
 								const updatedRel = next.rel ? `${next.rel}/${suffix}` : suffix;
 								const updatedKey = historyKey(this.normalizedRoot, join(this.normalizedRoot, updatedRel)).relKey;
 								moveRelKey(entry.rel_key, updatedKey, updatedRel);
@@ -800,10 +1100,39 @@ export class History {
 				}
 			}
 			if (this.closed) return moved;
-			// Best-effort move of legacy file bucket if present and destination does not exist.
-			if (existsSync(prev.legacyDir) && !existsSync(next.legacyDir)) {
+			// Best-effort move/merge of ALL legacy file buckets (canonical + pre-upgrade alias roots) without clobbering existing destination snapshots (C3-P3-D1).
+			for (const prevDir of prev.legacyDirs) {
+				if (prevDir === next.legacyDir) {
+					try {
+						const marker = join(next.legacyDir, "PATH");
+						if (existsSync(marker)) writeFileSync(marker, next.rel);
+					} catch {
+						// Best-effort PATH marker update on case-only rename.
+					}
+					continue;
+				}
+				if (!existsSync(prevDir)) continue;
 				try {
-					renameSync(prev.legacyDir, next.legacyDir);
+					if (!existsSync(next.legacyDir)) {
+						const count = this.listLegacy(prevDir).length;
+						mkdirSync(dirname(next.legacyDir), { recursive: true });
+						renameSync(prevDir, next.legacyDir);
+						moved += count;
+						const marker = join(next.legacyDir, "PATH");
+						if (existsSync(marker)) writeFileSync(marker, next.rel);
+					} else {
+						for (const item of this.listLegacy(prevDir)) {
+							const srcFile = join(prevDir, `${item.id}.txt`);
+							const dstFile = join(next.legacyDir, `${item.id}.txt`);
+							if (!existsSync(dstFile)) {
+								renameSync(srcFile, dstFile);
+								moved++;
+							} else {
+								rmSync(srcFile, { force: true });
+							}
+						}
+						rmSync(prevDir, { recursive: true, force: true });
+					}
 				} catch {
 					// Ignore cross-device or missing legacy folder errors.
 				}
@@ -853,22 +1182,19 @@ export class History {
 
 				const entries: MigratedEntry[] = [];
 				const sqlIdsByKey = new Map<string, Set<string>>();
-				const srcDb = this.ensureDb(false);
+				const srcDb = this.ensureDb(false, true);
 				if (srcDb) {
 					try {
 						const targets: Array<{ fromKey: string; toKey: string; toRel: string }> = [
 							{ fromKey: prev.relKey, toKey: next.relKey, toRel: next.rel },
 						];
 						if (prev.rel) {
-							const prefix = `${prev.rel}/`;
-							const prefixCmp = CASE_INSENSITIVE ? prefix.toLowerCase() : prefix;
 							const distinctFiles = srcDb
 								.query<{ rel_key: string; rel_path: string }, []>("SELECT DISTINCT rel_key, rel_path FROM snapshots")
 								.all();
 							for (const file of distinctFiles) {
-								const cmp = CASE_INSENSITIVE ? file.rel_path.toLowerCase() : file.rel_path;
-								if (!cmp.startsWith(prefixCmp)) continue;
-								const suffix = file.rel_path.slice(prefix.length);
+								const suffix = stripRelativePrefix(file.rel_path, prev.rel, CASE_INSENSITIVE);
+								if (suffix === null) continue;
 								const updatedRel = next.rel ? `${next.rel}/${suffix}` : suffix;
 								const updatedKey = historyKey(target.normalizedRoot, join(target.normalizedRoot, updatedRel)).relKey;
 								targets.push({ fromKey: file.rel_key, toKey: updatedKey, toRel: updatedRel });
@@ -908,13 +1234,20 @@ export class History {
 
 				// Also migrate legacy `.txt` snapshots (exact file and nested folder buckets whose PATH matches).
 				const legacyToMove: LegacyMigrated[] = [];
+				const seenLegacyIds = new Map<string, Set<string>>();
 				const collectLegacyBucket = async (dir: string, fromKey: string, toRelKey: string, toRelPath: string) => {
 					const existingIds = sqlIdsByKey.get(fromKey);
+					let seen = seenLegacyIds.get(fromKey);
+					if (!seen) {
+						seen = new Set();
+						seenLegacyIds.set(fromKey, seen);
+					}
 					for (const snap of this.listLegacy(dir)) {
-						if (existingIds?.has(snap.id)) continue;
+						if (existingIds?.has(snap.id) || seen.has(snap.id)) continue;
+						seen.add(snap.id);
 						const filePath = join(dir, `${snap.id}.txt`);
 						try {
-							const text = await Bun.file(filePath).text();
+							const text = await readLegacyText(filePath);
 							legacyToMove.push({
 								filePath,
 								id: snap.id,
@@ -925,16 +1258,16 @@ export class History {
 								blob: encodeBlob(text),
 							});
 						} catch {
-							// Skip vanished legacy file.
+							// Skip vanished or oversized legacy file.
 						}
 					}
 				};
-				await collectLegacyBucket(prev.legacyDir, prev.relKey, next.relKey, next.rel);
+				for (const dir of prev.legacyDirs) {
+					await collectLegacyBucket(dir, prev.relKey, next.relKey, next.rel);
+				}
 				if (prev.rel) {
-					const legacyRoot = join(this.base, this.rootKey);
-					if (existsSync(legacyRoot)) {
-						const prefix = `${prev.rel}/`;
-						const prefixCmp = CASE_INSENSITIVE ? prefix.toLowerCase() : prefix;
+					for (const legacyRoot of this.legacyRoots()) {
+						if (!existsSync(legacyRoot)) continue;
 						try {
 							for (const bucketName of readdirSync(legacyRoot)) {
 								if (bucketName === prev.relKey) continue;
@@ -947,9 +1280,8 @@ export class History {
 								} catch {
 									continue;
 								}
-								const cmp = CASE_INSENSITIVE ? storedRel.toLowerCase() : storedRel;
-								if (!cmp.startsWith(prefixCmp)) continue;
-								const suffix = storedRel.slice(prefix.length);
+								const suffix = stripRelativePrefix(storedRel, prev.rel, CASE_INSENSITIVE);
+								if (suffix === null) continue;
 								const updatedRel = next.rel ? `${next.rel}/${suffix}` : suffix;
 								const updatedKey = historyKey(target.normalizedRoot, join(target.normalizedRoot, updatedRel)).relKey;
 								await collectLegacyBucket(bucketDir, bucketName, updatedKey, updatedRel);
@@ -1031,7 +1363,7 @@ export class History {
 
 				// 2. Clean source SQLite rows and orphan blobs ONLY after destination commit succeeds.
 				if (entries.length > 0) {
-					const activeSrc = this.ensureDb(false);
+					const activeSrc = this.ensureDb(false, true);
 					if (activeSrc) {
 						try {
 							const tx = activeSrc.transaction(() => {
@@ -1076,7 +1408,8 @@ export class History {
 		const sqlIdsByRel = new Map<string, Set<string>>();
 
 		const db = this.ensureDb(false);
-		out.dbBytes = fileSizeOrZero(this.dbPath) + fileSizeOrZero(`${this.dbPath}-wal`);
+		const measuredPath = db ? this.activeDbPath : this.dbPath;
+		out.dbBytes = fileSizeOrZero(measuredPath) + fileSizeOrZero(`${measuredPath}-wal`);
 		if (db) {
 			try {
 				const wsSnap = db
@@ -1144,9 +1477,11 @@ export class History {
 			return out;
 		}
 
-		// Include all unmigrated legacy `.txt` buckets across the workspace (B5).
-		const legacyRoot = join(this.base, this.rootKey);
-		if (existsSync(legacyRoot)) {
+		// Include all unmigrated legacy `.txt` buckets across canonical and alias legacy roots (B5, C3-P2-D1).
+		const seenLegacyIdsByRel = new Map<string, Set<string>>();
+		const countedLegacyFiles = new Set<string>();
+		for (const legacyRoot of this.legacyRoots()) {
+			if (!existsSync(legacyRoot)) continue;
 			let bucketNames: string[] = [];
 			try {
 				bucketNames = readdirSync(legacyRoot);
@@ -1157,9 +1492,15 @@ export class History {
 				const legacy = this.listLegacy(join(legacyRoot, bucketName));
 				if (!legacy.length) continue;
 				const existingIds = sqlIdsByRel.get(bucketName);
+				let seenIds = seenLegacyIdsByRel.get(bucketName);
+				if (!seenIds) {
+					seenIds = new Set();
+					seenLegacyIdsByRel.set(bucketName, seenIds);
+				}
 				let unmigratedCount = 0;
 				for (const item of legacy) {
-					if (existingIds?.has(item.id)) continue;
+					if (existingIds?.has(item.id) || seenIds.has(item.id)) continue;
+					seenIds.add(item.id);
 					unmigratedCount++;
 					out.workspaceSnapshots++;
 					out.workspaceRawBytes += item.size;
@@ -1170,7 +1511,8 @@ export class History {
 						out.fileStoredBytes += item.size;
 					}
 				}
-				if (unmigratedCount > 0 && !sqlRelKeys.has(bucketName)) {
+				if (unmigratedCount > 0 && !sqlRelKeys.has(bucketName) && !countedLegacyFiles.has(bucketName)) {
+					countedLegacyFiles.add(bucketName);
 					out.workspaceFiles++;
 				}
 			}
@@ -1198,7 +1540,7 @@ export class History {
 		now: number,
 		opts: { source: SnapshotSource; label?: string; pinned?: boolean; promoteDuplicate?: boolean; throwOnClosed?: boolean },
 	): Promise<{ written: boolean; snapshot: Snapshot }> {
-		const { relKey, rel, legacyDir } = this.bucket(path);
+		const { relKey, rel, legacyDirs } = this.bucket(path);
 		const safeSource = validSource(opts.source);
 		return historySerial.run(this.dbPath, async () => {
 			if (this.closed) {
@@ -1220,13 +1562,13 @@ export class History {
 				}
 				const blob = encodeBlob(text);
 
-				// Inspect newest snapshot (checking both SQLite and legacy `.txt` files).
+				// Inspect newest snapshot (checking both SQLite and legacy `.txt` files across canonical/alias roots).
 				const latestSql = db
 					.query<SnapshotRow, [string]>(
 						"SELECT id, time, seq, size, sha256, source, label, pinned, added_lines, removed_lines FROM snapshots WHERE rel_key = ? ORDER BY time DESC, seq DESC LIMIT 1",
 					)
 					.get(relKey);
-				const legacyList = this.listLegacy(legacyDir).sort((a, b) => b.time - a.time || b.seq - a.seq);
+				const legacyList = this.listLegacyDirs(legacyDirs).sort((a, b) => b.time - a.time || b.seq - a.seq);
 				const latestLegacy = legacyList[0] ?? null;
 
 				const legacyIsNewer =
@@ -1256,19 +1598,19 @@ export class History {
 							.get(latestSql.sha256);
 						if (prevBlob) {
 							try {
-								prevText = decodeBlob(prevBlob.encoding, prevBlob.data);
+								prevText = decodeBlob(prevBlob.encoding, prevBlob.data, MAX_DELTA_CHARS);
 							} catch {
 								prevText = null;
 							}
 						}
 					}
 				} else if (latestLegacy) {
-					const legacyFile = join(legacyDir, `${latestLegacy.id}.txt`);
+					const legacyFile = latestLegacy.filePath;
 					let legacyText: string | null = null;
 					try {
-						legacyText = await Bun.file(legacyFile).text();
+						legacyText = await readLegacyText(legacyFile, MAX_DECODE_BYTES);
 					} catch {
-						// Legacy snapshot removed concurrently; continue recording.
+						// Legacy snapshot removed concurrently or oversized; continue recording.
 						legacyText = null;
 					}
 					// Re-verify store wasn't closed or rotated while awaiting legacy file I/O (D6).
@@ -1282,7 +1624,7 @@ export class History {
 					if (legacyText !== null) {
 						if (legacyText === text) {
 							if (!opts.promoteDuplicate) {
-								const { seq: _seq, ...snap } = latestLegacy;
+								const { seq: _seq, filePath: _filePath, ...snap } = latestLegacy;
 								return { written: false, snapshot: snap };
 							}
 							// B6: Promote identical newest legacy `.txt` snapshot in-place into SQLite without duplicating.
@@ -1301,7 +1643,7 @@ export class History {
 								).run(latestLegacy.id, relKey, rel, latestLegacy.time, latestLegacy.seq, blob.rawBytes, blob.sha256, nextLabel, nextPinned);
 							});
 							migrateTx();
-							rmSync(legacyFile, { force: true });
+							for (const dir of legacyDirs) rmSync(join(dir, `${latestLegacy.id}.txt`), { force: true });
 							const promoted: SnapshotRow = {
 								id: latestLegacy.id,
 								time: latestLegacy.time,

@@ -53,7 +53,14 @@ const LSP_MARKER_OWNER = "starlims-lsp";
 export const WORKSPACE_SYMBOL_CAP = 500;
 export type WorkspaceSymbol = { name: string; kind: number; containerName?: string; location: { uri: string; range: Range } };
 /** The copies the app has the server read for a moment, under `.ssl-studio/`. */
-const isScratchUri = (uri: string) => /\/\.ssl-studio\//.test(decodeURIComponent(uri));
+const isScratchUri = (uri: string) => {
+	try {
+		return /\/\.ssl-studio\//.test(decodeURIComponent(uri));
+	} catch {
+		return /\/\.ssl-studio\//.test(uri);
+	}
+};
+const SCRATCH_EXT = /(\.(?:ssl|srvscr|ds)\.txt|\.[A-Za-z0-9]+)$/i;
 const diagnosticsByOwner = new Map<string, Map<string, Diagnostic[]>>();
 
 function setOwnerDiagnostics(uri: string, owner: string, list: Diagnostic[] | null) {
@@ -204,6 +211,11 @@ export class LspSession {
 		for (const uri of this.versions.keys()) this.versions.set(uri, 0);
 	}
 
+	/** Monotonic session generation bumped on every start, restart, stop, failure, or workspace reset (C3-5). */
+	get currentEpoch(): number {
+		return this.epoch;
+	}
+
 	private handleDown(reason: string) {
 		this.epoch++;
 		this.starting = false;
@@ -217,6 +229,7 @@ export class LspSession {
 		this.clearLspDiagnostics();
 		// The next server is asked afresh.
 		this.symbolAnswers.clear();
+		formatFailures.clear();
 	}
 
 	/** Clears session state and LSP diagnostics (e.g. when switching or closing a workspace). */
@@ -394,7 +407,7 @@ export class LspSession {
 		await this.ready();
 		if (!this.supports("ssl/lexicalTokens")) return null;
 		const myEpoch = this.epoch;
-		const ending = (/(\.(?:ssl|ds)\.txt|\.[A-Za-z0-9]+)$/i.exec(name)?.[1] ?? ".ssl").toLowerCase();
+		const ending = (SCRATCH_EXT.exec(name)?.[1] ?? ".ssl").toLowerCase();
 		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/lexical-${++this.scratchCount}${ending}`).toString();
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
 		try {
@@ -542,7 +555,7 @@ export class LspSession {
 	async formatText(text: string, options: { tabSize: number; insertSpaces: boolean }, name = "text.ssl", folderRoot?: string): Promise<string> {
 		await this.ready();
 		const myEpoch = this.epoch;
-		const ending = (/(\.(?:ssl|ds)\.txt|\.[A-Za-z0-9]+)$/i.exec(name)?.[1] ?? ".ssl").toLowerCase();
+		const ending = (SCRATCH_EXT.exec(name)?.[1] ?? ".ssl").toLowerCase();
 		const baseRoot = folderRoot || this.root;
 		const uri = monaco.Uri.file(`${baseRoot}/.ssl-studio/format-${++this.scratchCount}${ending}`).toString();
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
@@ -638,6 +651,7 @@ export class LspSession {
 		const hadOpen = (this.versions.get(uri) ?? 0) > 0;
 		this.versions.delete(uri);
 		this.symbolAnswers.delete(uri);
+		formatFailures.delete(uri);
 		if (this.readyFlag && hadOpen) this.client.notify("textDocument/didClose", { textDocument: { uri } });
 		setOwnerDiagnostics(uri, LSP_MARKER_OWNER, null);
 		if (!model.isDisposed()) monaco.editor.setModelMarkers(model, LSP_MARKER_OWNER, []);
@@ -928,13 +942,15 @@ function isServed(model: monaco.editor.ITextModel) {
 const doc = (model: monaco.editor.ITextModel) => ({ textDocument: { uri: model.uri.toString() } });
 const quiet = <T>(work: Promise<T>, fallback: T) => work.catch(() => fallback);
 
-async function locations(result: any): Promise<monaco.languages.Location[]> {
+async function locations(result: any, startEpoch = session.currentEpoch): Promise<monaco.languages.Location[]> {
 	const list = Array.isArray(result) ? result : result ? [result] : [];
 	const out: monaco.languages.Location[] = [];
 	for (const l of list) {
+		if (session.currentEpoch !== startEpoch) return [];
 		const uri = l.uri ?? l.targetUri;
 		const range = l.range ?? l.targetSelectionRange ?? l.targetRange;
 		await session.ensureModel(uri);
+		if (session.currentEpoch !== startEpoch) return [];
 		out.push({ uri: monaco.Uri.parse(uri), range: toRange(range) });
 	}
 	return out;
@@ -1080,14 +1096,17 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 	monaco.languages.registerDefinitionProvider("ssl", {
 		async provideDefinition(model, position) {
 			if (!isServed(model)) return [];
-			return locations(await quiet(session.request("textDocument/definition", { ...doc(model), position: toPosition(position) }), null));
+			const startEpoch = session.currentEpoch;
+			return locations(await quiet(session.request("textDocument/definition", { ...doc(model), position: toPosition(position) }), null), startEpoch);
 		},
 	});
 	monaco.languages.registerReferenceProvider("ssl", {
 		async provideReferences(model, position, context) {
 			if (!isServed(model)) return [];
+			const startEpoch = session.currentEpoch;
 			return locations(
 				await quiet(session.request("textDocument/references", { ...doc(model), position: toPosition(position), context: { includeDeclaration: context.includeDeclaration } }), null),
+				startEpoch,
 			);
 		},
 	});
@@ -1098,29 +1117,53 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 			// A reason given back to the editor here goes to its notifications, and this editor's are written to the
 			// console and nowhere else: the box closed, nothing changed and nothing was said. So it is told as well.
 			const refuse = (reason: string) => (tell(reason), { edits: [], rejectReason: reason });
-			if (!isServed(model)) return refuse("Nothing to rename here.");
+			if (!isServed(model) || model.isDisposed()) return refuse("Nothing to rename here.");
 			if (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath)) {
 				return refuse("Cannot rename inside a read-only workspace folder. Unlock the folder first.");
 			}
+			const startEpoch = session.currentEpoch;
 			const edits: monaco.languages.IWorkspaceTextEdit[] = [];
 			try {
 				const edit: any = await session.request("textDocument/rename", { ...doc(model), position: toPosition(position), newName });
+				if (model.isDisposed() || session.currentEpoch !== startEpoch) {
+					return refuse("Rename cancelled because the workspace or document changed.");
+				}
+				if (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath)) {
+					return refuse("Cannot rename inside a read-only workspace folder. Unlock the folder first.");
+				}
 				const changes: Record<string, any[]> = { ...(edit?.changes ?? {}) };
 				for (const change of edit?.documentChanges ?? []) {
 					if (!change?.textDocument?.uri || !Array.isArray(change.edits)) continue;
 					changes[change.textDocument.uri] = [...(changes[change.textDocument.uri] ?? []), ...change.edits];
 				}
-				for (const [uri, list] of Object.entries(changes)) {
-					if (!list?.length) continue;
+				const targetEntries = Object.entries(changes).filter(([, list]) => Boolean(list?.length));
+				for (const [uri] of targetEntries) {
 					const parsed = monaco.Uri.parse(uri);
 					if (parsed.scheme === "file" && session.isPathReadOnly(parsed.fsPath)) {
 						return refuse("Cannot rename: this symbol is also referenced in a read-only workspace folder. Unlock that folder to rename across files.");
 					}
 				}
-				for (const [uri, list] of Object.entries(changes)) {
-					if (!list?.length) continue;
-					await session.ensureModel(uri);
-					for (const e of list) edits.push({ resource: monaco.Uri.parse(uri), textEdit: { range: toRange(e.range), text: e.newText }, versionId: undefined });
+				for (const [uri, list] of targetEntries) {
+					const parsed = monaco.Uri.parse(uri);
+					if (parsed.scheme === "file") {
+						const ensured = await session.ensureModel(uri);
+						if (model.isDisposed() || session.currentEpoch !== startEpoch) {
+							return refuse("Rename cancelled because the workspace or document changed.");
+						}
+						if (!ensured) {
+							return refuse(`Cannot rename: could not open ${baseName(parsed.fsPath)} inside the current workspace.`);
+						}
+						if (session.isPathReadOnly(parsed.fsPath)) {
+							return refuse("Cannot rename: a target folder became read-only. Unlock that folder to rename across files.");
+						}
+					}
+					for (const e of list) edits.push({ resource: parsed, textEdit: { range: toRange(e.range), text: e.newText }, versionId: undefined });
+				}
+				if (model.isDisposed() || session.currentEpoch !== startEpoch) {
+					return refuse("Rename cancelled because the workspace or document changed.");
+				}
+				if (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath)) {
+					return refuse("Cannot rename inside a read-only workspace folder. Unlock the folder first.");
 				}
 			} catch (err: any) {
 				return refuse(renameFailure(err));
@@ -1129,7 +1172,7 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 			return { edits };
 		},
 		async resolveRenameLocation(model, position) {
-			if (!isServed(model)) {
+			if (!isServed(model) || model.isDisposed()) {
 				return { range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column), text: "", rejectReason: "Nothing to rename here." };
 			}
 			if (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath)) {
@@ -1139,13 +1182,23 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 					rejectReason: "This folder is read-only. Unlock the folder to rename symbols.",
 				};
 			}
+			const startEpoch = session.currentEpoch;
 			let result: any;
 			try {
 				result = await session.request("textDocument/prepareRename", { ...doc(model), position: toPosition(position) });
 			} catch (err: any) {
 				return { range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column), text: "", rejectReason: String(err?.message ?? "Nothing to rename here.") };
 			}
-			if (!result || model.isDisposed()) return { range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column), text: "", rejectReason: "Nothing to rename here." };
+			if (!result || model.isDisposed() || session.currentEpoch !== startEpoch) {
+				return { range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column), text: "", rejectReason: "Nothing to rename here." };
+			}
+			if (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath)) {
+				return {
+					range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column),
+					text: "",
+					rejectReason: "This folder is read-only. Unlock the folder to rename symbols.",
+				};
+			}
 			const range = toRange(result.range ?? result);
 			const text = result.placeholder ?? model.getValueInRange(range);
 			renaming = { uri: model.uri.toString(), name: text };
@@ -1182,7 +1235,7 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 				formatFailures.set(uri, String(e?.message ?? e).trim() || "the language server did not answer");
 				return [];
 			}
-			if (!edits || model.isDisposed() || model.getVersionId() !== version) return [];
+			if (!edits || model.isDisposed() || model.getVersionId() !== version || (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath))) return [];
 			return toMinimalEdits(model, edits);
 		},
 	});
@@ -1196,7 +1249,7 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 			// at the wrong depth, both came back at that depth, the right one taken out of its block.
 			if (model.getValueLength() <= FORMAT_WHOLE_UP_TO) {
 				const whole = await quiet(session.formatRangesAsDocument(model, selectedLines(range), options), null);
-				if (model.isDisposed() || model.getVersionId() !== version) return [];
+				if (model.isDisposed() || model.getVersionId() !== version || (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath))) return [];
 				if (whole) return whole.map((e) => ({ range: e.range, text: e.text ?? "" }));
 			}
 			const edits = await quiet(
@@ -1207,7 +1260,7 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 				}),
 				null,
 			);
-			if (!edits || model.isDisposed() || model.getVersionId() !== version) return [];
+			if (!edits || model.isDisposed() || model.getVersionId() !== version || (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath))) return [];
 			return toMinimalEdits(model, edits);
 		},
 	});

@@ -3,7 +3,7 @@
 // Covers: B1, B4 (backend encoding return), B10, B11, B13, Q1, Q2, Q3a, Q4, Q7,
 // pairwise knob matrix, and seeded state-machine transitions.
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBackend, VIEW_ANSWERS_WITHIN, type Host } from "../src/bun/backend";
@@ -32,7 +32,7 @@ import { canFormatNonSsl, fixedSqlDialectFor, linesInFile, sqlDialectFor, sqlTok
 import { parseJsonc } from "../src/shared/jsonc";
 import { formatJson, jsonOpenedOut } from "../src/shared/jsonFormat";
 import { defaultExtensionForLanguage, languageFor } from "../src/shared/languages";
-import { contrast } from "../src/shared/contrast";
+import { contrast, luminance } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import classicDark from "../src/view/themes/studio-dark.json";
 import classicLight from "../src/view/themes/studio-light.json";
@@ -548,15 +548,18 @@ describe("Pairwise Knob Matrix (32 covering rows across lang/readOnly/EOL/encodi
 				expect(res.ok).toBe(false);
 			} else {
 				expect(canFormatNonSsl(sample.languageId, filePath)).toBe(true);
-				const res = await formatDocument({
-					path: filePath,
-					text,
-					languageId: sample.languageId,
-					tabSize: 2,
-					insertSpaces: true,
-					sqlDialect: "tsql",
-					sqlKeywordCase: "upper",
-				});
+				const res = await formatDocument(
+					{
+						path: filePath,
+						text,
+						languageId: sample.languageId,
+						tabSize: 2,
+						insertSpaces: true,
+						sqlDialect: "tsql",
+						sqlKeywordCase: "upper",
+					},
+					dir,
+				);
 				expect(res.ok).toBe(true);
 				if (res.ok) {
 					if (row.lang === "pgsql") {
@@ -1006,6 +1009,196 @@ describe("Cycle 2 Adversarial Regressions (Backend, Themes & Shared): D1, D7", (
 				expect(res.text).toContain('"folders": [');
 				expect(res.text).toContain('"formatOnSave": false');
 			}
+		}
+	});
+});
+
+describe("Cycle 3 Adversarial Regressions (Backend, Themes & Shared): C3-2, C3-3, C3-9, C3-10", () => {
+	test("[REQ-07] [REQ-23] C3-2: Monaco inputbox & active Find/Rename toggles achieve WCAG AA (>= 4.5:1) and match editor polarity on Split Warm across all 27 themes", () => {
+		const oklch = allOklchThemes();
+		const themes: { id: string; isSplit: boolean; colors: Record<string, string>; studioInputBg?: string }[] = [
+			...oklch.map((t) => ({ id: t.id, isSplit: t.tone === "split", colors: t.colors, studioInputBg: t.studio.inputBg })),
+			{ id: "dark", isSplit: false, colors: classicDark.colors as Record<string, string> },
+			{ id: "light", isSplit: false, colors: classicLight.colors as Record<string, string> },
+		];
+		expect(themes.length).toBe(27);
+		let splitCount = 0;
+		for (const t of themes) {
+			const c = t.colors;
+			const inputBg = c["input.background"]!;
+			const inputFg = c["input.foreground"]!;
+			const inputBorder = c["input.border"]!;
+			const placeholder = c["input.placeholderForeground"]!;
+			const optBg = c["inputOption.activeBackground"]!;
+			const optFg = c["inputOption.activeForeground"]!;
+			const optBorder = c["inputOption.activeBorder"]!;
+			const widgetBg = c["editorWidget.background"] ?? c["sideBar.background"]!;
+
+			expect(contrast(inputFg, inputBg), `${t.id} input fg/bg`).toBeGreaterThanOrEqual(4.5);
+			expect(contrast(placeholder, inputBg), `${t.id} input placeholder/bg`).toBeGreaterThanOrEqual(4.5);
+			expect(contrast(inputBorder, inputBg), `${t.id} input border/bg`).toBeGreaterThanOrEqual(3.0);
+			expect(contrast(optFg, optBg), `${t.id} inputOption active fg/bg`).toBeGreaterThanOrEqual(4.5);
+			expect(optBorder, `${t.id} inputOption activeBorder`).toMatch(/^#[0-9a-f]{6}$/i);
+
+			if (t.isSplit) {
+				splitCount++;
+				// Split Warm Monaco Find/Rename input must match light warm-paper editor widget polarity while studio chrome inputBg stays dark.
+				expect(luminance(widgetBg), `${t.id} widgetBg is light`).toBeGreaterThan(0.5);
+				expect(luminance(inputBg), `${t.id} Monaco input.background is light`).toBeGreaterThan(0.5);
+				expect(luminance(t.studioInputBg!), `${t.id} chrome studio.inputBg remains dark`).toBeLessThan(0.25);
+			}
+		}
+		expect(splitCount).toBe(5);
+	});
+
+	test("[REQ-20] [CTR-10] [STATE-06] [STATE-07] C3-3: nested multi-root hot-exit favors deepest root over stale Primary draft, drops across all ancestors, and unifies symlinked roots", async () => {
+		const sandbox = fresh("c3-3-nested");
+		const root = join(sandbox, "ws");
+		const nested = join(root, "sub");
+		mkdirSync(nested, { recursive: true });
+		const file = join(nested, "A.ssl");
+		writeFileSync(file, "original\n");
+
+		const prevDirs = { ...dirs };
+		Object.assign(dirs, { config: join(sandbox, "cfg"), data: join(sandbox, "data"), state: join(sandbox, "state") });
+		const { host } = makeHost();
+		const backend = createBackend(host);
+		try {
+			// 1. Single-root edit in /ws stores "OLD" in /ws bucket.
+			await backend.api.openFolder(root);
+			await backend.api.unsavedKeep(root, [{ path: file, text: "OLD\n", saved: { text: "original\n", mtime: 1 } }], []);
+			expect((await backend.api.unsavedKept()).find((i) => i.path === file)?.text).toBe("OLD\n");
+
+			// 2. Add nested Secondary /ws/sub and write newer draft "NEW" -> deepest root wins AND cleans ancestor /ws bucket.
+			await backend.api.addWorkspaceFolder(nested);
+			await backend.api.unsavedKeep(root, [{ path: file, text: "NEW\n", saved: { text: "original\n", mtime: 1 } }], []);
+			const keptAfterNested = await backend.api.unsavedKept();
+			expect(keptAfterNested.filter((i) => i.path === file).length).toBe(1);
+			expect(keptAfterNested.find((i) => i.path === file)?.text).toBe("NEW\n");
+
+			// 3. Even if a stale "STALE-PRIMARY" draft was left in the shallower /ws bucket directly, unsavedKept still returns deepest "NEW"!
+			const rawStore = new Unsaved(join(dirs.state, "unsaved"));
+			await rawStore.keep(root, [{ path: file, text: "STALE-PRIMARY\n", saved: { text: "original\n", mtime: 1 } }], []);
+			const keptWithCollision = await backend.api.unsavedKept();
+			expect(keptWithCollision.find((i) => i.path === file)?.text).toBe("NEW\n");
+
+			// 4. Dropping via backend.unsavedKeep removes from BOTH /ws/sub and /ws so "STALE-PRIMARY" never resurrects!
+			await backend.api.unsavedKeep(root, [], [file]);
+			expect((await backend.api.unsavedKept()).some((i) => i.path === file)).toBe(false);
+		} finally {
+			backend.dispose();
+			Object.assign(dirs, prevDirs);
+		}
+
+		// 5. Symlinked workspace root alias (/link -> /real) shares one hot-exit bucket and accepts cross-alias file paths.
+		const realRoot = fresh("c3-3-real");
+		const linkRoot = join(base, `c3-3-link-${++seq}`);
+		const stateDir = fresh("c3-3-state");
+		writeFileSync(join(realRoot, "Mod.ssl"), "disk\n");
+		let linked = false;
+		try {
+			symlinkSync(realRoot, linkRoot, process.platform === "win32" ? "junction" : "dir");
+			linked = true;
+		} catch {
+			linked = false;
+		}
+		if (linked) {
+			const store = new Unsaved(stateDir);
+			expect(store.dir(linkRoot)).toBe(store.dir(realRoot));
+			// Mix logical root with real file path (like macOS /var vs /private/var).
+			await store.keep(linkRoot, [{ path: join(realRoot, "Mod.ssl"), text: "edited-via-alias\n" }], []);
+			const viaReal = await store.list(realRoot);
+			expect(viaReal.map((i) => [i.path, i.text])).toEqual([[join(realRoot, "Mod.ssl"), "edited-via-alias\n"]]);
+			const viaLink = await store.list(linkRoot);
+			expect(viaLink.map((i) => [i.path, i.text])).toEqual([[join(linkRoot, "Mod.ssl"), "edited-via-alias\n"]]);
+		}
+	});
+
+	test("[KNOB-11] [REQ-13] C3-9: loadProjectPrettierConfig resolves symlinked workspace roots, requires workspaceRoot, and blocks escaping .prettierrc symlinks", () => {
+		const realWs = fresh("c3-9-real");
+		const outside = fresh("c3-9-outside");
+		mkdirSync(join(realWs, "sub"), { recursive: true });
+		writeFileSync(join(realWs, ".prettierrc.json"), JSON.stringify({ tabWidth: 3, singleQuote: true }));
+		writeFileSync(join(realWs, "sub", "app.js"), "const x = 1;\n");
+		writeFileSync(join(outside, ".prettierrc.json"), JSON.stringify({ tabWidth: 7, semi: false }));
+
+		// 1. Missing workspaceRoot never traverses upward to filesystem root.
+		expect(loadProjectPrettierConfig(join(realWs, "sub", "app.js"), null)).toEqual({});
+		expect(loadProjectPrettierConfig(join(realWs, "sub", "app.js"), undefined)).toEqual({});
+
+		// 2. Symlinked workspace root matches both logical & real file paths.
+		const linkWs = join(base, `c3-9-link-${++seq}`);
+		let dirLinked = false;
+		try {
+			symlinkSync(realWs, linkWs, process.platform === "win32" ? "junction" : "dir");
+			dirLinked = true;
+		} catch {
+			dirLinked = false;
+		}
+		if (dirLinked) {
+			expect(loadProjectPrettierConfig(join(realWs, "sub", "app.js"), linkWs)).toEqual({ tabWidth: 3, singleQuote: true });
+			expect(loadProjectPrettierConfig(join(linkWs, "sub", "app.js"), realWs)).toEqual({ tabWidth: 3, singleQuote: true });
+		}
+
+		// 3. Escaping .prettierrc symlink inside workspace is rejected by isPathInsideRoot.
+		const escapeWs = fresh("c3-9-escape");
+		writeFileSync(join(escapeWs, "app.js"), "const y = 2;\n");
+		let fileLinked = false;
+		try {
+			symlinkSync(join(outside, ".prettierrc.json"), join(escapeWs, ".prettierrc.json"), "file");
+			fileLinked = true;
+		} catch {
+			fileLinked = false;
+		}
+		if (fileLinked) {
+			expect(loadProjectPrettierConfig(join(escapeWs, "app.js"), escapeWs)).toEqual({});
+		}
+	});
+
+	test("[CTR-04] [STATE-01] C3-10: backend.lspRestart stops dying LSP synchronously before loadInfo resolves and web host resets init cache immediately on last socket close", async () => {
+		// Create a fast fake LSP script so openFolder starts a live LspProcess without touching real starlims-lsp.
+		const sandbox = fresh("c3-10-sb");
+		const ws = join(sandbox, "ws");
+		const binDir = join(sandbox, "bin");
+		mkdirSync(ws, { recursive: true });
+		mkdirSync(binDir, { recursive: true });
+		const fakeBin = join(binDir, process.platform === "win32" ? "fake-lsp.cmd" : "fake-lsp.sh");
+		if (process.platform === "win32") {
+			writeFileSync(fakeBin, `@echo off\nif "%1"=="--version" (echo starlims-lsp 0.33.1 & exit /b 0)\nping -n 30 127.0.0.1 >nul\n`);
+		} else {
+			writeFileSync(fakeBin, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "starlims-lsp 0.33.1"; exit 0; fi\nsleep 30\n`);
+			chmodSync(fakeBin, 0o755);
+		}
+		const prevDirs = { ...dirs };
+		Object.assign(dirs, { config: join(sandbox, "cfg"), data: join(sandbox, "data"), state: join(sandbox, "state") });
+		const states: string[] = [];
+		const baseHost = makeHost().host;
+		const host: Host = {
+			...baseHost,
+			emit: (event, payload) => {
+				if (event === "lspState") states.push((payload as { state: string }).state);
+			},
+		};
+		const prevEnv = process.env.STARLIMS_LSP;
+		process.env.STARLIMS_LSP = fakeBin;
+		const backend = createBackend(host);
+		try {
+			await backend.api.openFolder(ws);
+			expect((await backend.api.lspState()).state).toBe("running");
+
+			states.length = 0;
+			// Start restart WITHOUT awaiting: lspState MUST transition synchronously to "stopped" before loadInfo() resolves!
+			const restartPromise = backend.api.lspRestart();
+			expect((await backend.api.lspState()).state).toBe("stopped");
+			expect(states[0]).toBe("stopped");
+			await restartPromise;
+			expect((await backend.api.lspState()).state).toBe("running");
+			expect(states).toEqual(["stopped", "starting", "running"]);
+		} finally {
+			backend.dispose();
+			Object.assign(dirs, prevDirs);
+			if (prevEnv === undefined) delete process.env.STARLIMS_LSP;
+			else process.env.STARLIMS_LSP = prevEnv;
 		}
 	});
 });

@@ -146,15 +146,17 @@ function menuPoint(anchor: HTMLElement | undefined, height: number) {
 }
 
 /** The open file's indentation: tabs or spaces, how wide, turning the one into the other, or worked out from the text. */
-export async function chooseIndentation(anchor?: HTMLElement) {
+export async function chooseIndentation(anchor?: HTMLElement, picker: typeof chooseFromMenu = chooseFromMenu) {
 	const doc = activeDoc();
 	if (!doc || doc.binary || doc.model.isDisposed()) return;
 	if (isPathReadOnly(doc.path)) {
 		notify("This folder is read-only. Unlock the folder to change indentation.");
 		return;
 	}
+	const startEpoch = workspaceResetEpoch();
 	const now = doc.model.getOptions();
 	const { activeEditor } = await import("./editor/EditorGroup");
+	if (doc.model.isDisposed() || workspaceResetEpoch() !== startEpoch) return;
 	const editor = activeEditor();
 	const shown = editor?.getModel() === doc.model ? editor : null;
 	const at = (height: number) => menuPoint(anchor, height);
@@ -171,8 +173,12 @@ export async function chooseIndentation(anchor?: HTMLElement) {
 			: []),
 		{ label: "Detect from the content", value: "detect" },
 	];
-	const picked = await chooseFromMenu(`Indentation of this file, now ${indentName(now.insertSpaces, now.tabSize).toLowerCase()}`, choices, at(36 * choices.length + 4));
-	if (!picked || doc.model.isDisposed()) return;
+	const picked = await picker(`Indentation of this file, now ${indentName(now.insertSpaces, now.tabSize).toLowerCase()}`, choices, at(36 * choices.length + 4));
+	if (!picked || doc.model.isDisposed() || workspaceResetEpoch() !== startEpoch) return;
+	if (isPathReadOnly(doc.path)) {
+		notify("This folder is read-only. Unlock the folder to change indentation.");
+		return;
+	}
 	if (picked === "to-spaces" || picked === "to-tabs") {
 		shown?.focus();
 		await shown?.getAction(picked === "to-spaces" ? "editor.action.indentationToSpaces" : "editor.action.indentationToTabs")?.run();
@@ -185,8 +191,12 @@ export async function chooseIndentation(anchor?: HTMLElement) {
 		return;
 	}
 	const sizes = [1, 2, 3, 4, 5, 6, 7, 8].map((size) => ({ label: String(size), value: String(size), checked: size === now.tabSize }));
-	const size = Number(await chooseFromMenu(picked === "size" ? "Tab size" : picked === "spaces" ? "Spaces to a level" : "Tab size", sizes, at(36 * sizes.length + 4)));
-	if (!size || doc.model.isDisposed()) return;
+	const size = Number(await picker(picked === "size" ? "Tab size" : picked === "spaces" ? "Spaces to a level" : "Tab size", sizes, at(36 * sizes.length + 4)));
+	if (!size || doc.model.isDisposed() || workspaceResetEpoch() !== startEpoch) return;
+	if (isPathReadOnly(doc.path)) {
+		notify("This folder is read-only. Unlock the folder to change indentation.");
+		return;
+	}
 	doc.model.updateOptions({ insertSpaces: picked === "size" ? now.insertSpaces : picked === "spaces", tabSize: size, indentSize: size });
 }
 
@@ -194,15 +204,16 @@ const LF = "LF: one character, as on Linux and macOS";
 const CRLF = "CRLF: two characters, as on Windows";
 
 /** Changes every line end of the open file to the other kind. It is an edit: it can be undone, and is kept by saving. */
-export async function chooseLineEnds(anchor?: HTMLElement) {
+export async function chooseLineEnds(anchor?: HTMLElement, picker: typeof chooseFromMenu = chooseFromMenu) {
 	const doc = activeDoc();
 	if (!doc || doc.binary || doc.model.isDisposed()) return;
 	if (isPathReadOnly(doc.path)) {
 		notify("This folder is read-only. Unlock the folder to change line ends.");
 		return;
 	}
+	const startEpoch = workspaceResetEpoch();
 	const now = eolName(doc.model.getEOL());
-	const picked = await chooseFromMenu(
+	const picked = await picker(
 		`Line ends of this file, now ${now}`,
 		[
 			{ label: LF, value: LF, checked: now === "LF" },
@@ -211,7 +222,11 @@ export async function chooseLineEnds(anchor?: HTMLElement) {
 		menuPoint(anchor, 76),
 	);
 	const want = picked === LF ? "LF" : picked === CRLF ? "CRLF" : null;
-	if (!want || want === now || doc.model.isDisposed()) return;
+	if (!want || want === now || doc.model.isDisposed() || workspaceResetEpoch() !== startEpoch) return;
+	if (isPathReadOnly(doc.path)) {
+		notify("This folder is read-only. Unlock the folder to change line ends.");
+		return;
+	}
 	doc.model.pushStackElement();
 	doc.model.pushEOL(want === "LF" ? monaco.editor.EndOfLineSequence.LF : monaco.editor.EndOfLineSequence.CRLF);
 	doc.model.pushStackElement();

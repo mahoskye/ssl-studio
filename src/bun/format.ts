@@ -24,6 +24,7 @@ import * as pluginYaml from "prettier/plugins/yaml";
 import * as pluginXmlModule from "@prettier/plugin-xml";
 import { format as formatSql, type KeywordCase, type SqlLanguage } from "sql-formatter";
 import { isJsoncPath } from "../shared/jsonCheck";
+import { isPathInsideRoot, resolveRealPath } from "./workspace";
 import {
 	DEFAULT_SQL_DIALECT,
 	isSqlDialect,
@@ -254,29 +255,38 @@ function parseRcText(text: string): Record<string, unknown> | null {
 	return pickPrettierOptions(out);
 }
 
-const isWin = process.platform === "win32";
-const foldPath = (p: string) => (isWin ? p.toLowerCase() : p);
+const CASE_INSENSITIVE_FS = process.platform === "win32" || process.platform === "darwin";
+const foldPath = (p: string) => (CASE_INSENSITIVE_FS ? p.toLowerCase() : p);
 const withSep = (p: string) => (p.endsWith(sep) || p.endsWith("/") || p.endsWith("\\") ? p : `${p}${sep}`);
+
+function realOrResolved(p: string): string {
+	const abs = resolve(p);
+	try {
+		return resolveRealPath(abs);
+	} catch {
+		return abs;
+	}
+}
 
 /**
  * Walks up from `filePath` to `workspaceRoot` looking for static Prettier config
  * (.prettierrc, .prettierrc.json, .prettierrc.yml, .prettierrc.yaml, or package.json#prettier).
- * Never executes arbitrary JS configs from untrusted workspaces.
+ * Never executes arbitrary JS configs or traverses outside `workspaceRoot` (C3-9).
  */
 export function loadProjectPrettierConfig(filePath: string, workspaceRoot?: string | null): Record<string, unknown> {
-	if (!filePath || filePath.startsWith("untitled:") || !isAbsolute(filePath)) return {};
-	const absFile = resolve(filePath);
-	const root = workspaceRoot ? resolve(workspaceRoot) : null;
-	const foldedFile = foldPath(absFile);
-	const foldedRoot = root ? foldPath(root) : null;
-	if (foldedRoot && foldedFile !== foldedRoot && !foldedFile.startsWith(withSep(foldedRoot))) {
+	if (!filePath || filePath.startsWith("untitled:") || !isAbsolute(filePath) || !workspaceRoot) return {};
+	const realFile = realOrResolved(filePath);
+	const realRoot = realOrResolved(workspaceRoot);
+	const foldedFile = foldPath(realFile);
+	const foldedRoot = foldPath(realRoot);
+	if (foldedFile !== foldedRoot && !foldedFile.startsWith(withSep(foldedRoot))) {
 		return {};
 	}
-	let dir = foldedRoot && foldedFile === foldedRoot ? absFile : dirname(absFile);
+	let dir = foldedFile === foldedRoot ? realFile : dirname(realFile);
 	for (let depth = 0; depth < 32; depth++) {
 		for (const name of [".prettierrc.json", ".prettierrc", ".prettierrc.yml", ".prettierrc.yaml"]) {
 			const candidate = join(dir, name);
-			if (existsSync(candidate)) {
+			if (existsSync(candidate) && isPathInsideRoot(realRoot, candidate, true)) {
 				try {
 					const parsed = parseRcText(readFileSync(candidate, "utf8"));
 					if (parsed) return parsed;
@@ -286,7 +296,7 @@ export function loadProjectPrettierConfig(filePath: string, workspaceRoot?: stri
 			}
 		}
 		const pkgPath = join(dir, "package.json");
-		if (existsSync(pkgPath)) {
+		if (existsSync(pkgPath) && isPathInsideRoot(realRoot, pkgPath, true)) {
 			try {
 				const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { prettier?: unknown };
 				if (pkg?.prettier && typeof pkg.prettier === "object") {
@@ -296,7 +306,7 @@ export function loadProjectPrettierConfig(filePath: string, workspaceRoot?: stri
 				// Ignore invalid package.json.
 			}
 		}
-		if (foldedRoot && foldPath(dir) === foldedRoot) break;
+		if (foldPath(dir) === foldedRoot) break;
 		const parent = dirname(dir);
 		if (parent === dir) break;
 		dir = parent;

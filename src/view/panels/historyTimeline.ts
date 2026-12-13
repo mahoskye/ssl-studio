@@ -295,7 +295,31 @@ export function resolveHistoryChangedEffect(
 ): "workspace-reset" | "active-refresh" | "stats-only" {
 	if (!changedPath) return "workspace-reset";
 	if (changedPath === activePath) return "active-refresh";
+	if (activePath && changedPath.replace(/\\/g, "/") === activePath.replace(/\\/g, "/")) return "active-refresh";
 	return "stats-only";
+}
+
+/**
+ * Reconciles an active Compare Base revision against the freshly loaded timeline (`C3-D7`):
+ * clears `base` if its snapshot/commit disappeared (e.g. deleted in a peer tab), and updates
+ * its display label when a snapshot was relabeled externally.
+ */
+export function reconcileBaseRev<
+	B extends { key: string; label: string },
+	S extends Snapshot,
+	C extends GitCommit,
+>(
+	base: B | null,
+	all: readonly TimelineItem<S, C>[],
+	isLoading: boolean,
+	labelForItem: (item: TimelineItem<S, C>) => string,
+): B | null {
+	if (!base || isLoading) return base;
+	const match = all.find((item) => item.key === base.key);
+	if (!match) return null;
+	const nextLabel = labelForItem(match);
+	if (nextLabel !== base.label) return { ...base, label: nextLabel };
+	return base;
 }
 
 /**

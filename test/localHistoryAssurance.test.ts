@@ -6,9 +6,11 @@
 // STATE-09..10, ERR-01..04, ERR-09.
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deflateRawSync } from "node:zlib";
 import { createBackend, type Host } from "../src/bun/backend";
 import {
 	computeLineDelta,
@@ -23,7 +25,7 @@ import {
 import { dirs } from "../src/bun/paths";
 import type { BackendEvents } from "../src/shared/protocol";
 
-const rootTmp = mkdtempSync(join(tmpdir(), "ssl-local-hist-assurance-"));
+const rootTmp = realpathSync(mkdtempSync(join(tmpdir(), "ssl-local-hist-assurance-")));
 let seq = 0;
 const fresh = (tag: string) => {
 	const dir = join(rootTmp, `${tag}-${++seq}`);
@@ -65,9 +67,13 @@ function withTempDirs<T>(fn: (d: { config: string; data: string; state: string; 
 function makeHost() {
 	const notices: BackendEvents["notice"][] = [];
 	const trashed: string[] = [];
+	const peerHistory: string[] = [];
 	const host: Host = {
 		emit: (event, data) => {
 			if (event === "notice") notices.push(data as BackendEvents["notice"]);
+		},
+		emitPeer: (event, data) => {
+			if (event === "historyChanged") peerHistory.push((data as BackendEvents["historyChanged"]).path);
 		},
 		pick: async () => null,
 		trash: async (p) => {
@@ -78,7 +84,7 @@ function makeHost() {
 		kind: "app",
 		quit: () => {},
 	};
-	return { host, notices, trashed };
+	return { host, notices, trashed, peerHistory };
 }
 
 describe("Phase 2 Red->Green Backend Ratchets (B5-B9, Q1-Q3)", () => {
@@ -1559,5 +1565,677 @@ describe("Cycle 2 Adversarial QA Bug Ratchets (C2-D1, C2-D6) — Red -> Green", 
 				backend.dispose();
 			}
 		});
+	});
+});
+
+function makeMiniDocxBase64(text: string): string {
+	const name = Buffer.from("word/document.xml");
+	const raw = Buffer.from(
+		`<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:body></w:document>`,
+	);
+	const packed = deflateRawSync(raw);
+	const local = new Uint8Array(30 + name.length + packed.length);
+	const lv = new DataView(local.buffer);
+	lv.setUint32(0, 0x04034b50, true);
+	lv.setUint16(8, 8, true);
+	lv.setUint32(18, packed.length, true);
+	lv.setUint32(22, raw.length, true);
+	lv.setUint16(26, name.length, true);
+	local.set(name, 30);
+	local.set(packed, 30 + name.length);
+	const central = new Uint8Array(46 + name.length);
+	const cv = new DataView(central.buffer);
+	cv.setUint32(0, 0x02014b50, true);
+	cv.setUint16(10, 8, true);
+	cv.setUint32(20, packed.length, true);
+	cv.setUint32(24, raw.length, true);
+	cv.setUint16(28, name.length, true);
+	cv.setUint32(42, 0, true);
+	central.set(name, 46);
+	const end = new Uint8Array(22);
+	const ev = new DataView(end.buffer);
+	ev.setUint32(0, 0x06054b50, true);
+	ev.setUint16(8, 1, true);
+	ev.setUint16(10, 1, true);
+	ev.setUint32(12, central.length, true);
+	ev.setUint32(16, local.length, true);
+	return Buffer.concat([local, central, end]).toString("base64");
+}
+
+const hasGit = (() => {
+	try {
+		execFileSync("git", ["--version"], { stdio: "ignore" });
+		return true;
+	} catch {
+		return false;
+	}
+})();
+
+describe("Cycle 3 Adversarial QA Bug Ratchets (C3-D1..D5, C3-D11..D12)", () => {
+	test("[C3-D1][REQ-18][STATE-09][CTR-04] Every history-mutating backend RPC emits peer historyChanged events (checkpoint, label, delete, file/ws clear, rename, folder rename, gitDiscard, import overwrite)", async () => {
+		await withTempDirs(async ({ root }) => {
+			const wsPrimary = join(root, "c3d1-primary");
+			const wsSecondary = join(root, "c3d1-secondary");
+			const extDir = join(root, "c3d1-ext");
+			mkdirSync(join(wsPrimary, "dirA"), { recursive: true });
+			mkdirSync(wsSecondary, { recursive: true });
+			mkdirSync(extDir, { recursive: true });
+
+			const fileA = join(wsPrimary, "Alpha.ssl");
+			const fileRenamed = join(wsPrimary, "Beta.ssl");
+			const fileMovedCross = join(wsSecondary, "Gamma.ssl");
+			const dirOld = join(wsPrimary, "dirA");
+			const dirNew = join(wsPrimary, "dirB");
+			const nestedFile = join(dirOld, "Nested.ssl");
+			const docDest = join(wsPrimary, "Guide.md");
+			const docSrc = join(extDir, "Guide.md");
+			writeFileSync(fileA, ":RETURN 1;\n");
+			writeFileSync(nestedFile, ":RETURN 'nested';\n");
+			writeFileSync(docDest, "# Existing Guide\n");
+			writeFileSync(docSrc, "# Imported Guide\n");
+
+			if (hasGit) {
+				execFileSync("git", ["init"], { cwd: wsPrimary, stdio: "ignore" });
+				execFileSync("git", ["config", "user.email", "qa@example.com"], { cwd: wsPrimary, stdio: "ignore" });
+				execFileSync("git", ["config", "user.name", "QA"], { cwd: wsPrimary, stdio: "ignore" });
+				execFileSync("git", ["add", "."], { cwd: wsPrimary, stdio: "ignore" });
+				execFileSync("git", ["commit", "-m", "initial"], { cwd: wsPrimary, stdio: "ignore" });
+			}
+
+			const { host, peerHistory } = makeHost();
+			const backend = createBackend(host);
+			try {
+				await backend.api.openFolder(wsPrimary);
+				await backend.api.addWorkspaceFolder(wsSecondary);
+
+				// 1. historyCheckpoint
+				peerHistory.length = 0;
+				const cp = await backend.api.historyCheckpoint(fileA, ":RETURN 1;\n", "Cut 1");
+				expect(cp).not.toBeNull();
+				expect(peerHistory).toEqual([fileA]);
+
+				// 2. historyLabel
+				peerHistory.length = 0;
+				expect(await backend.api.historyLabel(fileA, cp!.id, "Cut 1 Renamed", true)).toBe(true);
+				expect(peerHistory).toEqual([fileA]);
+
+				// 3. historyDelete
+				await backend.api.write(fileA, ":RETURN 2;\n");
+				const snaps = await backend.api.history(fileA);
+				const unpinned = snaps.find((s) => !s.pinned)!;
+				peerHistory.length = 0;
+				expect(await backend.api.historyDelete(fileA, unpinned.id)).toBe(true);
+				expect(peerHistory).toEqual([fileA]);
+
+				// 4. historyClear (file-scoped)
+				await backend.api.write(fileA, ":RETURN 3;\n");
+				peerHistory.length = 0;
+				expect(await backend.api.historyClear(fileA, true)).toBe(1);
+				expect(peerHistory).toEqual([fileA]);
+
+				// 5. Same-root file rename
+				peerHistory.length = 0;
+				await backend.api.rename(fileA, fileRenamed);
+				expect(peerHistory).toContain(fileA);
+				expect(peerHistory).toContain(fileRenamed);
+
+				// 6. Cross-root file rename
+				peerHistory.length = 0;
+				await backend.api.rename(fileRenamed, fileMovedCross);
+				expect(peerHistory).toContain(fileRenamed);
+				expect(peerHistory).toContain(fileMovedCross);
+
+				// 7. Folder rename emits workspace-wide "" peer history refresh for descendant tabs
+				await backend.api.write(nestedFile, ":RETURN 'nested-v2';\n");
+				peerHistory.length = 0;
+				await backend.api.rename(dirOld, dirNew);
+				expect(peerHistory).toContain("");
+
+				// 8. importDocFile overwrite & importDocxBytes overwrite
+				peerHistory.length = 0;
+				await backend.api.importDocFile({ sourcePath: docSrc, destDir: wsPrimary, onConflict: "overwrite" });
+				expect(peerHistory).toContain(docDest);
+
+				peerHistory.length = 0;
+				await backend.api.importDocxBytes({
+					fileName: "Guide.docx",
+					base64: makeMiniDocxBase64("Docx Imported Body"),
+					destDir: wsPrimary,
+					onConflict: "overwrite",
+				});
+				expect(peerHistory).toContain(docDest);
+
+				// 9. gitDiscard on tracked file
+				if (hasGit) {
+					writeFileSync(docDest, "# Dirty Before Discard\n");
+					peerHistory.length = 0;
+					await backend.api.gitDiscard(docDest);
+					expect(peerHistory).toContain(docDest);
+				}
+
+				// 10. historyClear (workspace-wide) emits ""
+				await backend.api.write(fileMovedCross, ":RETURN 'clear-me';\n");
+				peerHistory.length = 0;
+				expect(await backend.api.historyClear(undefined, true)).toBeGreaterThan(0);
+				expect(peerHistory).toEqual([""]);
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
+
+	test("[C3-D2][CTR-02][REQ-08][REQ-17] Unicode length-changing case-fold (Turkish İ U+0130) never crops relative paths or collides across files in historyKey, rename, and migrateTo", async () => {
+		const rootOne = "/tmp/İws";
+		const kOne = historyKey(rootOne, "/tmp/İws/foo.ssl", true);
+		expect(kOne.rel).toBe("foo.ssl");
+
+		const rootFour = "/tmp/İİİİ";
+		const kA = historyKey(rootFour, "/tmp/İİİİ/a.ssl", true);
+		const kB = historyKey(rootFour, "/tmp/İİİİ/b.ssl", true);
+		expect(kA.rel).toBe("a.ssl");
+		expect(kB.rel).toBe("b.ssl");
+		expect(kA.relKey).not.toBe(kB.relKey);
+
+		// Folder rename & cross-root migrateTo with Turkish İ folder name
+		const wsA = fresh("c3d2-İrootA");
+		const wsB = fresh("c3d2-İrootB");
+		const base = fresh("c3d2-base");
+		const srcSub = join(wsA, "İdir", "Script.ssl");
+		const dstSub = join(wsA, "RenamedDir", "Script.ssl");
+		const crossSub = join(wsB, "MovedDir", "Script.ssl");
+		mkdirSync(join(wsA, "İdir"), { recursive: true });
+		mkdirSync(join(wsB, "MovedDir"), { recursive: true });
+
+		const histA = new History(wsA, base);
+		const histB = new History(wsB, base);
+		try {
+			await histA.record(srcSub, ":RETURN 'v1';\n", 1000);
+			await histA.record(srcSub, ":RETURN 'v2';\n", 2000);
+			const movedSame = await histA.rename(join(wsA, "İdir"), join(wsA, "RenamedDir"));
+			expect(movedSame).toBe(2);
+			expect(histA.list(dstSub).length).toBe(2);
+			expect(await histA.read(dstSub, histA.list(dstSub)[0]!.id)).toBe(":RETURN 'v2';\n");
+
+			// Rename back to İdir and cross-root migrate into wsB
+			await histA.rename(join(wsA, "RenamedDir"), join(wsA, "İdir"));
+			const movedCross = await histA.migrateTo(histB, join(wsA, "İdir"), join(wsB, "MovedDir"));
+			expect(movedCross).toBe(2);
+			expect(histB.list(crossSub).length).toBe(2);
+			expect(await histB.read(crossSub, histB.list(crossSub)[0]!.id)).toBe(":RETURN 'v2';\n");
+		} finally {
+			histA.close();
+			histB.close();
+		}
+	});
+
+	test("[C3-D3][CTR-02][ERR-01][ERR-09] Gzip decompression bombs are capped safely and non-string id/label arguments fail or normalize cleanly without raw SQLite/TypeError leaks", async () => {
+		const ws = fresh("c3d3-ws");
+		const base = fresh("c3d3-base");
+		const file = join(ws, "Rule.ssl");
+		const hist = new History(ws, base);
+		try {
+			await hist.record(file, ":RETURN 1;\n", 1000);
+			const snap = hist.list(file)[0]!;
+
+			// Non-string id must throw controlled "bad snapshot id" (never bun:sqlite binding error)
+			await expect(hist.read(file, ["1000-0"] as any)).rejects.toThrow("bad snapshot id");
+			await expect(hist.setLabel(file, ["1000-0"] as any, "x")).rejects.toThrow("bad snapshot id");
+			await expect(hist.remove(file, ["1000-0"] as any)).rejects.toThrow("bad snapshot id");
+
+			// Non-string label must normalize cleanly without TypeError
+			expect(await hist.setLabel(file, snap.id, 12345 as any, true)).toBe(true);
+			const cp = await hist.checkpoint(file, ":RETURN 1;\n", { bad: true } as any, 2000);
+			expect(cp.pinned).toBe(true);
+			expect(cp.label).toBeUndefined();
+
+			// Inject a 40 MiB gzip bomb (tiny ~40 KB compressed payload with falsified raw_bytes=10)
+			const bombRaw = Buffer.alloc(40 * 1024 * 1024, 0x41);
+			const bombGz = Bun.gzipSync(bombRaw, { level: 6 });
+			hist.close();
+
+			const dbPath = join(base, `${historyKey(ws, ws).rootKey}.sqlite`);
+			const rawDb = new Database(dbPath);
+			try {
+				rawDb.query("INSERT INTO blobs (sha256, raw_bytes, stored_bytes, encoding, data) VALUES (?, ?, ?, 'gzip', ?)").run(
+					"bomb-sha256",
+					10,
+					bombGz.byteLength,
+					bombGz,
+				);
+				rawDb.query("UPDATE snapshots SET sha256 = 'bomb-sha256', size = 10 WHERE id = ?").run(snap.id);
+			} finally {
+				rawDb.close();
+			}
+
+			const hist2 = new History(ws, base);
+			try {
+				await expect(hist2.read(file, snap.id)).rejects.toThrow(/Corrupt|oversized/i);
+				// Subsequent record() must also refuse to inflate the disguised bomb when computing line delta
+				const ok = await hist2.record(file, ":RETURN 2;\n", 3000);
+				expect(ok).toBe(true);
+			} finally {
+				hist2.close();
+			}
+		} finally {
+			hist.close();
+		}
+	});
+
+	test("[C3-D4][CTR-05][ERR-03][REQ-05] historyCheckpoint re-checks read-only state after awaiting ws.read (no TOCTOU bypass) and resolves deepest owner DB after await", async () => {
+		await withTempDirs(async ({ root }) => {
+			const wsDir = join(root, "c3d4-ws");
+			const nestedDir = join(wsDir, "sub");
+			mkdirSync(nestedDir, { recursive: true });
+			const file = join(wsDir, "Target.ssl");
+			const nestedFile = join(nestedDir, "Deep.ssl");
+			writeFileSync(file, ":RETURN 'before';\n");
+			writeFileSync(nestedFile, ":RETURN 'deep';\n");
+
+			const { host } = makeHost();
+			const backend = createBackend(host, wsDir);
+			try {
+				await backend.ready;
+				const { WorkspaceFiles } = await import("../src/bun/workspace");
+				const origRead = WorkspaceFiles.prototype.read;
+
+				// Case 1: Folder locked Read-Only while historyCheckpoint awaits ws.read -> MUST reject, zero snapshots persisted!
+				let releaseRead!: () => void;
+				const readStarted = new Promise<void>((r) => {
+					WorkspaceFiles.prototype.read = async function (this: InstanceType<typeof WorkspaceFiles>, p: string) {
+						const res = await origRead.call(this, p);
+						r();
+						await new Promise<void>((res2) => {
+							releaseRead = res2;
+						});
+						return res;
+					};
+				});
+				try {
+					const toctouP = backend.api.historyCheckpoint(file, undefined, "Blocked-TOCTOU");
+					await readStarted;
+					await backend.api.setWorkspaceFolderOptions(wsDir, { readOnly: true });
+					releaseRead();
+					await expect(toctouP).rejects.toThrow(/read-only/i);
+					expect(await backend.api.history(file)).toEqual([]);
+				} finally {
+					WorkspaceFiles.prototype.read = origRead;
+				}
+
+				// Case 2: Nested folder added while historyCheckpoint awaits ws.read -> checkpoint MUST land in nested folder DB, not stale parent DB!
+				await backend.api.setWorkspaceFolderOptions(wsDir, { readOnly: false });
+				let releaseRead2!: () => void;
+				const readStarted2 = new Promise<void>((r) => {
+					WorkspaceFiles.prototype.read = async function (this: InstanceType<typeof WorkspaceFiles>, p: string) {
+						const res = await origRead.call(this, p);
+						r();
+						await new Promise<void>((res2) => {
+							releaseRead2 = res2;
+						});
+						return res;
+					};
+				});
+				try {
+					const deepP = backend.api.historyCheckpoint(nestedFile, undefined, "Nested-Owner");
+					await readStarted2;
+					await backend.api.addWorkspaceFolder(nestedDir);
+					releaseRead2();
+					const cp = await deepP;
+					expect(cp?.label).toBe("Nested-Owner");
+					// Must be visible via the nested folder's own history!
+					const nestedList = await backend.api.history(nestedFile);
+					expect(nestedList.length).toBe(1);
+					expect(nestedList[0]!.label).toBe("Nested-Owner");
+				} finally {
+					WorkspaceFiles.prototype.read = origRead;
+				}
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
+
+	test("[C3-D5][REQ-15][REQ-17][CTR-05][ERR-03] Workspace-wide historyClear preserves pre-existing snapshots inside a nested Read-Only folder", async () => {
+		await withTempDirs(async ({ root }) => {
+			const parentDir = join(root, "c3d5-parent");
+			const nestedRoDir = join(parentDir, "locked");
+			mkdirSync(nestedRoDir, { recursive: true });
+			const writableFile = join(parentDir, "Open.ssl");
+			const nestedFile = join(nestedRoDir, "Secret.ssl");
+			writeFileSync(writableFile, ":RETURN 'open';\n");
+			writeFileSync(nestedFile, ":RETURN 'secret';\n");
+
+			const { host } = makeHost();
+			const backend = createBackend(host, parentDir);
+			try {
+				await backend.ready;
+				// Record snapshots in parent-ws.sqlite BEFORE mounting nested folder as Read-Only
+				await backend.api.write(writableFile, ":RETURN 'open-v2';\n");
+				await backend.api.write(nestedFile, ":RETURN 'secret-v2';\n");
+				expect((await backend.api.history(writableFile)).length).toBe(1);
+				expect((await backend.api.history(nestedFile)).length).toBe(1);
+
+				// Mount nested subfolder as Read-Only
+				await backend.api.addWorkspaceFolder(nestedRoDir, { readOnly: true });
+
+				// Clear workspace unpinned history: writableFile must clear, nestedFile snapshot MUST survive!
+				const removed = await backend.api.historyClear(undefined, true);
+				expect(removed).toBe(1);
+				expect(await backend.api.history(writableFile)).toEqual([]);
+
+				// Remove nested RO mount and inspect parent-ws.sqlite history for nestedFile: MUST still exist!
+				await backend.api.removeWorkspaceFolder(nestedRoDir);
+				const surviving = await backend.api.history(nestedFile);
+				expect(surviving.length).toBe(1);
+				expect(await backend.api.snapshot(nestedFile, surviving[0]!.id)).toBe(":RETURN 'secret-v2';\n");
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"[C3-D11][CTR-02][REQ-17] POSIX symlinked-ancestor workspace (/var -> /private/var pattern) unifies SQLite history across symlink and realpath aliases and adopts legacy alias DBs cleanly",
+		async () => {
+			const container = fresh("c3d11-sym");
+			const realWs = join(container, "real-ws");
+			const linkWs = join(container, "link-ws");
+			const base = fresh("c3d11-base");
+			mkdirSync(realWs, { recursive: true });
+			symlinkSync(realWs, linkWs);
+
+			const fileViaLink = join(linkWs, "Rule.ssl");
+			const fileViaReal = join(realWs, "Rule.ssl");
+			writeFileSync(fileViaReal, ":RETURN 'sym';\n");
+
+			// 1. Opening via symlink and opening via realpath share one DB & one file history
+			const hLink = new History(linkWs, base);
+			const hReal = new History(realWs, base);
+			try {
+				await hLink.record(fileViaLink, ":RETURN 'v1';\n", 1000);
+				expect(hReal.list(fileViaReal).length).toBe(1);
+				expect(await hReal.read(fileViaReal, hReal.list(fileViaReal)[0]!.id)).toBe(":RETURN 'v1';\n");
+				// Passing the cross-alias path into either instance also resolves identically
+				expect(hReal.list(fileViaLink).length).toBe(1);
+				expect(hLink.list(fileViaReal).length).toBe(1);
+			} finally {
+				hLink.close();
+				hReal.close();
+			}
+
+			// 2. Backwards compatibility: pre-existing DB keyed by lexical symlink rootKey is readable without writing on read, and adopted on write
+			const baseLegacy = fresh("c3d11-legacy-base");
+			const aliasKey = historyKey(linkWs, linkWs).rootKey;
+			const realKey = historyKey(realWs, realWs).rootKey;
+			expect(aliasKey).not.toBe(realKey);
+			// Seed a valid DB at the old alias path
+			const seed = new History(realWs, baseLegacy);
+			await seed.record(fileViaReal, ":RETURN 'pre-upgrade';\n", 5000);
+			seed.close();
+			const canonicalDbPath = join(baseLegacy, `${realKey}.sqlite`);
+			const aliasDbPath = join(baseLegacy, `${aliasKey}.sqlite`);
+			for (const suffix of ["-wal", "-shm"]) rmSync(`${canonicalDbPath}${suffix}`, { force: true });
+			writeFileSync(aliasDbPath, readFileSync(canonicalDbPath));
+			rmSync(canonicalDbPath, { force: true });
+
+			const hUpgrade = new History(linkWs, baseLegacy);
+			try {
+				// Read-only list sees pre-upgrade snapshot WITHOUT creating canonicalDbPath yet (CTR-01 lazy init!)
+				const beforeList = hUpgrade.list(fileViaLink);
+				expect(beforeList.length).toBe(1);
+				expect(await hUpgrade.read(fileViaLink, beforeList[0]!.id)).toBe(":RETURN 'pre-upgrade';\n");
+				expect(existsSync(canonicalDbPath)).toBe(false);
+
+				// First write adopts aliasDbPath -> canonicalDbPath seamlessly preserving prior snapshot!
+				await hUpgrade.record(fileViaLink, ":RETURN 'post-upgrade';\n", 6000);
+				expect(existsSync(canonicalDbPath)).toBe(true);
+				const afterList = hUpgrade.list(fileViaReal);
+				expect(afterList.length).toBe(2);
+			} finally {
+				hUpgrade.close();
+			}
+		},
+	);
+
+	test("[C3-D12][REQ-02][ERR-04] importDocFile and importDocxBytes overwrite fail closed with copyNotKept when history base is unwritable, leaving existing file untouched", async () => {
+		await withTempDirs(async ({ data, root }) => {
+			const wsDir = join(root, "c3d12-ws");
+			const extDir = join(root, "c3d12-ext");
+			mkdirSync(wsDir, { recursive: true });
+			mkdirSync(extDir, { recursive: true });
+			const existing = join(wsDir, "Spec.md");
+			const incoming = join(extDir, "Spec.md");
+			writeFileSync(existing, "# Precious Existing Spec\n");
+			writeFileSync(incoming, "# Overwriting Spec\n");
+
+			// Block history directory creation by placing a regular file at `<dirs.data>/history` (works on POSIX, root, & Windows!)
+			writeFileSync(join(data, "history"), "not-a-directory");
+
+			const { host } = makeHost();
+			const backend = createBackend(host, wsDir);
+			try {
+				await backend.ready;
+				await expect(
+					backend.api.importDocFile({ sourcePath: incoming, destDir: wsDir, onConflict: "overwrite" }),
+				).rejects.toThrow(/no copy of Spec\.md could be kept in local history/i);
+				expect(readFileSync(existing, "utf8")).toBe("# Precious Existing Spec\n");
+
+				await expect(
+					backend.api.importDocxBytes({
+						fileName: "Spec.docx",
+						base64: makeMiniDocxBase64("Replacement"),
+						destDir: wsDir,
+						onConflict: "overwrite",
+					}),
+				).rejects.toThrow(/no copy of Spec\.md could be kept in local history/i);
+				expect(readFileSync(existing, "utf8")).toBe("# Precious Existing Spec\n");
+			} finally {
+				backend.dispose();
+			}
+		});
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"[C3-P2-D1][REQ-09][REQ-17][CTR-01][CTR-02][ERR-09] Alias DB adoption preserves uncheckpointed WAL frames under active readonly readers, handles schema-less alias DBs cleanly, and exposes legacy .txt buckets under aliasRootKey",
+		async () => {
+			const container = fresh("c3p2d1");
+			const realWs = join(container, "real-ws");
+			const linkWs = join(container, "link-ws");
+			mkdirSync(realWs, { recursive: true });
+			symlinkSync(realWs, linkWs);
+			const fileViaLink = join(linkWs, "Rule.ssl");
+			const fileViaReal = join(realWs, "Rule.ssl");
+			writeFileSync(fileViaReal, ":RETURN 0;\n");
+
+			const aliasKey = historyKey(linkWs, linkWs).rootKey;
+			const realKey = historyKey(realWs, realWs).rootKey;
+			expect(aliasKey).not.toBe(realKey);
+
+			// (a) Active readonly transaction holding WAL lock during alias DB adoption must NEVER lose uncheckpointed WAL snapshots!
+			const baseWal = fresh("c3p2d1-wal");
+			const aliasDbPath = join(baseWal, `${aliasKey}.sqlite`);
+			const seed = new History(realWs, baseWal);
+			await seed.record(fileViaReal, ":RETURN 'base';\n", 500);
+			seed.close();
+			const canonicalSeedPath = join(baseWal, `${realKey}.sqlite`);
+			for (const suffix of ["-wal", "-shm"]) rmSync(`${canonicalSeedPath}${suffix}`, { force: true });
+			writeFileSync(aliasDbPath, readFileSync(canonicalSeedPath));
+			rmSync(canonicalSeedPath, { force: true });
+
+			// Open a writer + readonly reader on aliasDbPath so newly inserted rows stay in -wal with busy=1
+			const writerDb = new Database(aliasDbPath);
+			writerDb.exec("PRAGMA journal_mode = WAL;");
+			const readerDb = new Database(aliasDbPath, { readonly: true });
+			readerDb.exec("BEGIN; SELECT COUNT(*) FROM snapshots;");
+			const { relKey } = historyKey(realWs, fileViaReal);
+			const blob1 = Buffer.from(":RETURN 'wal-1';\n", "utf8");
+			const blob2 = Buffer.from(":RETURN 'wal-2';\n", "utf8");
+			writerDb.query("INSERT OR IGNORE INTO blobs VALUES ('sha-wal-1', ?, ?, 'raw', ?)").run(blob1.byteLength, blob1.byteLength, blob1);
+			writerDb.query("INSERT OR IGNORE INTO blobs VALUES ('sha-wal-2', ?, ?, 'raw', ?)").run(blob2.byteLength, blob2.byteLength, blob2);
+			writerDb.query("INSERT INTO snapshots VALUES ('1000-0', ?, 'Rule.ssl', 1000, 0, ?, 'sha-wal-1', 'save', NULL, 0, NULL, NULL)").run(relKey, blob1.byteLength);
+			writerDb.query("INSERT INTO snapshots VALUES ('2000-0', ?, 'Rule.ssl', 2000, 0, ?, 'sha-wal-2', 'save', NULL, 0, NULL, NULL)").run(relKey, blob2.byteLength);
+			writerDb.close();
+
+			const hAdopt = new History(linkWs, baseWal);
+			try {
+				await hAdopt.record(fileViaLink, ":RETURN 'post-adopt';\n", 3000);
+				const ids = hAdopt.list(fileViaReal).map((s) => s.id);
+				expect(ids).toContain("1000-0");
+				expect(ids).toContain("2000-0");
+				expect(ids).toContain("3000-0");
+				expect(await hAdopt.read(fileViaReal, "2000-0")).toBe(":RETURN 'wal-2';\n");
+			} finally {
+				readerDb.close();
+				hAdopt.close();
+			}
+
+			// (b) Empty / schema-less valid SQLite DB at aliasDbPath must NOT throw uncaught SQLITE_ERROR on list()/stats()
+			const baseEmpty = fresh("c3p2d1-empty");
+			const emptyAliasPath = join(baseEmpty, `${aliasKey}.sqlite`);
+			const emptyDb = new Database(emptyAliasPath, { create: true });
+			emptyDb.exec("CREATE TABLE unrelated (k TEXT);");
+			emptyDb.close();
+
+			const hEmpty = new History(linkWs, baseEmpty);
+			try {
+				expect(hEmpty.list(fileViaLink)).toEqual([]);
+				expect(hEmpty.stats(fileViaLink).workspaceSnapshots).toBe(0);
+			} finally {
+				hEmpty.close();
+			}
+
+			// (c) Pre-upgrade legacy .txt bucket stored under <base>/<aliasRootKey>/<relKey>/ must be visible in list(), read(), and stats()
+			const baseLegacy = fresh("c3p2d1-legacy");
+			const aliasLegacyDir = join(baseLegacy, aliasKey, relKey);
+			mkdirSync(aliasLegacyDir, { recursive: true });
+			writeFileSync(join(aliasLegacyDir, "7000-0.txt"), ":RETURN 'alias-legacy';\n");
+
+			const hLegacy = new History(linkWs, baseLegacy);
+			try {
+				const listed = hLegacy.list(fileViaLink);
+				expect(listed.map((s) => s.id)).toContain("7000-0");
+				expect(await hLegacy.read(fileViaLink, "7000-0")).toBe(":RETURN 'alias-legacy';\n");
+				const st = hLegacy.stats(fileViaLink);
+				expect(st.fileSnapshots).toBe(1);
+				expect(st.workspaceSnapshots).toBe(1);
+				expect(st.workspaceFiles).toBe(1);
+
+				// [C3-P3-D1][REQ-08][REQ-09] Same-root rename() merges ALL legacy .txt buckets (canonical + pre-upgrade alias roots) cleanly without clobbering existing destination snapshots
+				const canonicalSrcLegacyDir = join(baseLegacy, realKey, relKey);
+				mkdirSync(canonicalSrcLegacyDir, { recursive: true });
+				writeFileSync(join(canonicalSrcLegacyDir, "7500-0.txt"), ":RETURN 'canonical-legacy';\n");
+				const renamedViaReal = join(realWs, "RenamedRule.ssl");
+				const renamedViaLink = join(linkWs, "RenamedRule.ssl");
+				const { relKey: dstRelKey } = historyKey(realWs, renamedViaReal);
+				const dstLegacyDir = join(baseLegacy, realKey, dstRelKey);
+				mkdirSync(dstLegacyDir, { recursive: true });
+				writeFileSync(join(dstLegacyDir, "8000-0.txt"), ":RETURN 'existing-dst';\n");
+
+				const movedCount = await hLegacy.rename(fileViaLink, renamedViaLink);
+				expect(movedCount).toBe(2);
+				expect(hLegacy.list(fileViaLink)).toEqual([]);
+				const afterRename = hLegacy.list(renamedViaLink);
+				expect(afterRename.map((s) => s.id)).toContain("7000-0");
+				expect(afterRename.map((s) => s.id)).toContain("7500-0");
+				expect(afterRename.map((s) => s.id)).toContain("8000-0");
+				expect(await hLegacy.read(renamedViaLink, "7000-0")).toBe(":RETURN 'alias-legacy';\n");
+				expect(await hLegacy.read(renamedViaLink, "7500-0")).toBe(":RETURN 'canonical-legacy';\n");
+				expect(await hLegacy.read(renamedViaLink, "8000-0")).toBe(":RETURN 'existing-dst';\n");
+			} finally {
+				hLegacy.close();
+			}
+
+			// [C3-P3-D2][CTR-03][STATE-10][ERR-09] Synchronous onQuarantine -> close() during corrupt alias adoption never opens canonical DB or leaks db handle
+			const baseCorruptAlias = fresh("c3p3d2-corrupt-alias");
+			const corruptAliasPath = join(baseCorruptAlias, `${aliasKey}.sqlite`);
+			const canonicalPath = join(baseCorruptAlias, `${realKey}.sqlite`);
+			writeFileSync(corruptAliasPath, "CORRUPT ALIAS BYTES FOR C3-P3-D2");
+			let quarantinedPath = "";
+			let hClosed!: History;
+			hClosed = new History(linkWs, baseCorruptAlias, {
+				onQuarantine: (qPath) => {
+					quarantinedPath = qPath;
+					hClosed.close();
+				},
+			});
+			try {
+				const wrote = await hClosed.record(fileViaLink, ":RETURN 'should-not-write';\n", 9000);
+				expect(quarantinedPath).toContain(".sqlite.corrupt-");
+				expect(wrote).toBe(false);
+				expect(existsSync(canonicalPath)).toBe(false);
+				expect((hClosed as any).db).toBeNull();
+			} finally {
+				hClosed.close();
+			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"[C3-P2-D3][REQ-09][REQ-15][REQ-17][CTR-05][ERR-03] Workspace-wide historyClear fails closed for legacy buckets without PATH marker and for internal symlinks targeting a nested RO folder",
+		async () => {
+			await withTempDirs(async ({ data, root }) => {
+				const parentDir = join(root, "c3p2d3-parent");
+				const roRealDir = join(parentDir, "ro-real");
+				const symlinkToRo = join(parentDir, "alias-to-ro");
+				mkdirSync(roRealDir, { recursive: true });
+				symlinkSync(roRealDir, symlinkToRo);
+
+				const writableFile = join(parentDir, "Open.ssl");
+				const roViaSymFile = join(symlinkToRo, "Secret.ssl");
+				const roDirectFile = join(roRealDir, "Secret.ssl");
+				writeFileSync(writableFile, ":RETURN 'open';\n");
+				writeFileSync(roDirectFile, ":RETURN 'secret';\n");
+
+				const { host } = makeHost();
+				const backend = createBackend(host, parentDir);
+				try {
+					await backend.ready;
+					await backend.api.write(writableFile, ":RETURN 'open-v2';\n");
+					await backend.api.write(roViaSymFile, ":RETURN 'secret-via-sym';\n");
+					expect((await backend.api.history(roViaSymFile)).length).toBe(1);
+
+					// Seed a legacy .txt bucket WITHOUT a PATH marker under parentDir's history root
+					const { rootKey, relKey } = historyKey(parentDir, roDirectFile);
+					const legacyNoPathDir = join(data, "history", rootKey, relKey);
+					mkdirSync(legacyNoPathDir, { recursive: true });
+					const legacyNoPathFile = join(legacyNoPathDir, "9000-0.txt");
+					writeFileSync(legacyNoPathFile, ":RETURN 'legacy-no-path';\n");
+
+					// Mount roRealDir as Read-Only
+					await backend.api.addWorkspaceFolder(roRealDir, { readOnly: true });
+
+					// Workspace clear MUST clear Open.ssl, but MUST preserve BOTH the symlinked RO snapshot AND the legacy no-PATH snapshot!
+					const removed = await backend.api.historyClear(undefined, true);
+					expect(removed).toBe(1);
+					expect(await backend.api.history(writableFile)).toEqual([]);
+					expect(existsSync(legacyNoPathFile)).toBe(true);
+
+					// Remove RO mount and verify symlinked RO snapshot survived in parent DB
+					await backend.api.removeWorkspaceFolder(roRealDir);
+					const survivingSym = await backend.api.history(roViaSymFile);
+					expect(survivingSym.length).toBe(1);
+					expect(await backend.api.snapshot(roViaSymFile, survivingSym[0]!.id)).toBe(":RETURN 'secret-via-sym';\n");
+				} finally {
+					backend.dispose();
+				}
+			});
+		},
+	);
+
+	test("[C3-P2-D4][REQ-03][REQ-09][ERR-09] Legacy .txt snapshot reads enforce MAX_DECODE_BYTES ceiling cleanly", async () => {
+		const ws = fresh("c3p2d4-ws");
+		const base = fresh("c3p2d4-base");
+		const file = join(ws, "HugeLegacy.ssl");
+		const { rootKey, relKey } = historyKey(ws, file);
+		const legacyDir = join(base, rootKey, relKey);
+		mkdirSync(legacyDir, { recursive: true });
+		// 33 MiB legacy .txt file (> 32 MiB MAX_DECODE_BYTES ceiling)
+		writeFileSync(join(legacyDir, "1000-0.txt"), Buffer.alloc(33 * 1024 * 1024, 0x78));
+
+		const hist = new History(ws, base);
+		try {
+			await expect(hist.read(file, "1000-0")).rejects.toThrow(/oversized/i);
+		} finally {
+			hist.close();
+		}
 	});
 });

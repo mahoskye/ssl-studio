@@ -54,6 +54,15 @@ const GITIGNORE_MAX_BYTES = 64 * 1024;
  */
 function loadGitignoreMatcher(root: string): ((relPath: string) => boolean) | null {
 	const ignorePath = join(root, ".gitignore");
+	// Refuse symlinked `.gitignore` targets escaping the workspace root or pointing into `.git` metadata (C3-D5).
+	if (!isPathInsideRoot(root, ignorePath, true)) return null;
+	try {
+		const resolvedRoot = resolve(root);
+		const realRoot = realpathSync.native(resolvedRoot);
+		if (isGitMetadataPath(resolvedRoot, realRoot, ignorePath)) return null;
+	} catch {
+		return null;
+	}
 	let raw: string;
 	try {
 		const st = statSync(ignorePath);
@@ -209,6 +218,121 @@ export function assertPathInsideRoot(root: string, target: string, strict = fals
 		throw new Error(`outside the workspace: ${target}`);
 	}
 	return full;
+}
+
+/** True when a single path segment names Git repository metadata (`.git`, honoring case-folding & Win32 NTFS ADS / trailing dots & spaces; D8, D10). */
+export function isDotGitSegment(
+	seg: string,
+	platform: NodeJS.Platform = process.platform,
+	caseInsensitive = platform === "win32" || platform === "darwin",
+): boolean {
+	if (!seg) return false;
+	const clean = platform === "win32" ? seg.replace(/:.*$/, "").replace(/[. ]+$/, "") : seg;
+	return caseInsensitive ? clean.toLowerCase() === ".git" : clean === ".git";
+}
+
+/**
+ * Returns `target` relative to `root` by segment-wise folded comparison so Unicode length-changing
+ * case folds (e.g. `İ` vs `i\u0307`) and case-sensitive `path.posix.relative` on macOS APFS never
+ * shift offsets or skip `.git` segments (`D8`, `D10`), or `null` when `target` is outside `root`.
+ */
+export function relativeWithinRoot(
+	root: string,
+	target: string,
+	caseInsensitive: boolean,
+	platform: NodeJS.Platform = process.platform,
+): string | null {
+	const fold = caseInsensitive ? (p: string) => p.toLowerCase() : (p: string) => foldVolume(p, platform === "win32");
+	const splitPath = (raw: string): { prefix: string; segs: string[] } => {
+		const s = raw.replace(/\\/g, "/");
+		let prefix = "";
+		let rest = s;
+		if (s.startsWith("//")) {
+			const m = /^(\/\/[^/]+\/[^/]+)(?:\/(.*))?$/.exec(s);
+			if (m) {
+				prefix = m[1]!;
+				rest = m[2] ?? "";
+			} else {
+				prefix = "//";
+				rest = s.slice(2);
+			}
+		} else if (/^[a-zA-Z]:/.test(s)) {
+			prefix = s.slice(0, 2);
+			rest = s.slice(2).replace(/^\/+/, "");
+		} else if (s.startsWith("/")) {
+			prefix = "/";
+			rest = s.slice(1);
+		}
+		return { prefix, segs: rest.split("/").filter(Boolean) };
+	};
+	const r = splitPath(root);
+	const t = splitPath(target);
+	if (fold(r.prefix) !== fold(t.prefix)) return null;
+	if (t.segs.length < r.segs.length) return null;
+	for (let i = 0; i < r.segs.length; i++) {
+		if (fold(t.segs[i]!) !== fold(r.segs[i]!)) return null;
+	}
+	return t.segs.slice(r.segs.length).join("/");
+}
+
+/** True when a workspace-relative path addresses `.git` or any entry beneath `.git/`. */
+export function isGitMetadataRelative(
+	rel: string | null,
+	platform: NodeJS.Platform = process.platform,
+	caseInsensitive = platform === "win32" || platform === "darwin",
+): boolean {
+	if (!rel) return false;
+	return rel.split(/[\\/]+/).some((seg) => isDotGitSegment(seg, platform, caseInsensitive));
+}
+
+/**
+ * True when any path segment of `targetPath` or its resolved real/symlink target
+ * (including dangling symlinks) names Git repository metadata (`.git`).
+ * Used for paths that may originate outside workspace roots (e.g. `saveWorkspaceAs`, settings files; D9).
+ */
+export function hasDotGitPathSegment(targetPath: string, platform: NodeJS.Platform = process.platform): boolean {
+	const caseInsensitive = platform === "win32" || platform === "darwin";
+	const check = (p: string) =>
+		p
+			.replace(/\\/g, "/")
+			.split("/")
+			.filter(Boolean)
+			.some((seg) => isDotGitSegment(seg, platform, caseInsensitive));
+	const resolved = resolve(targetPath);
+	if (check(resolved)) return true;
+	try {
+		if (check(resolveRealPath(resolved))) return true;
+	} catch {
+		// Unresolvable path: lexical check already ran above.
+	}
+	return false;
+}
+
+/**
+ * True when `full` addresses `.git` metadata inside `root` either lexically or through its resolved
+ * symlink target (including dangling symlinks). Honors `foldsCase(root)` on macOS/Windows and Win32
+ * trailing dots/spaces (`D5`, `D7`, `D8`).
+ */
+export function isGitMetadataPath(
+	root: string,
+	realRoot: string,
+	full: string,
+	platform: NodeJS.Platform = process.platform,
+	caseInsensitive = platform === "win32" || foldsCase(root),
+): boolean {
+	const relLex = relativeWithinRoot(root, full, caseInsensitive, platform);
+	if (isGitMetadataRelative(relLex, platform, caseInsensitive)) return true;
+	let realFull: string | null = null;
+	try {
+		realFull = resolveRealPath(full);
+	} catch {
+		realFull = null;
+	}
+	if (realFull !== null) {
+		const relReal = relativeWithinRoot(realRoot, realFull, caseInsensitive, platform);
+		if (isGitMetadataRelative(relReal, platform, caseInsensitive)) return true;
+	}
+	return false;
 }
 
 /**
@@ -384,8 +508,9 @@ export class WorkspaceFiles {
 	list(dir: string): Entry[] {
 		const full = this.inside(dir);
 		const out: Entry[] = [];
+		const caseInsensitive = process.platform === "win32" || foldsCase(this.root);
 		for (const d of readdirSync(full, { withFileTypes: true })) {
-			if (SKIP.has(d.name) || d.name.endsWith(TMP_SUFFIX)) continue;
+			if (isDotGitSegment(d.name, process.platform, caseInsensitive) || SKIP.has(d.name) || d.name.endsWith(TMP_SUFFIX)) continue;
 			if (!d.isDirectory() && !d.isFile()) continue;
 			const path = join(full, d.name);
 			if (d.isDirectory()) {
@@ -443,19 +568,23 @@ export class WorkspaceFiles {
 	 * they were asked for: asked for at once (Ctrl+S twice), they used to share the temporary file, and one failed
 	 * or the file was left with the older text.
 	 */
-	async write(path: string, text: string, asText = false, encoding?: string) {
+	async write(path: string, text: string, asText = false, encoding?: string, check?: () => void) {
 		const full = this.inside(path);
-		return writes.run(fileKey(full), () => this.writeNow(full, text, asText, encoding));
+		return writes.run(fileKey(full), () => {
+			check?.();
+			return this.writeNow(full, text, asText, encoding, check);
+		});
 	}
 
 	/**
 	 * Atomic serialized binary write inside the workspace (used for `.docx` exports and extracted images).
 	 */
-	async writeBytes(path: string, bytes: Uint8Array): Promise<{ path: string; size: number; mtime: number }> {
+	async writeBytes(path: string, bytes: Uint8Array, check?: () => void): Promise<{ path: string; size: number; mtime: number }> {
 		const full = this.inside(path);
 		return writes.run(fileKey(full), async () => {
+			check?.();
 			this.inside(full);
-			await this.atomicWriteFile(full, bytes);
+			await this.atomicWriteFile(full, bytes, undefined, check);
 			return { path: full, size: bytes.byteLength, mtime: statSync(full).mtimeMs };
 		});
 	}
@@ -465,9 +594,20 @@ export class WorkspaceFiles {
 	 * and writing it as one step (a replace across files), renaming it, throwing it away. The work is given the
 	 * write itself: `write` here would wait for the work it is part of.
 	 */
-	async alone<T>(path: string, work: (write: (text: string, asText?: boolean, encoding?: string) => Promise<{ mtime: number }>) => Promise<T> | T): Promise<T> {
+	async alone<T>(
+		path: string,
+		work: (write: (text: string, asText?: boolean, encoding?: string) => Promise<{ mtime: number }>) => Promise<T> | T,
+		check?: () => void,
+	): Promise<T> {
 		const full = this.inside(path);
-		return this.held([full], () => work((text, asText = false, encoding) => this.writeNow(full, text, asText, encoding)));
+		return this.held([full], () => {
+			check?.();
+			return work((text, asText = false, encoding) => {
+				// Re-verify writability/confinement/closed state right before disk write (no TOCTOU across awaits, C3-D2).
+				check?.();
+				return this.writeNow(full, text, asText, encoding, check);
+			});
+		});
 	}
 
 	/**
@@ -504,8 +644,12 @@ export class WorkspaceFiles {
 		return real;
 	}
 
-	private async atomicWriteFile(named: string, bytes: Uint8Array, mode?: number) {
+	private async atomicWriteFile(named: string, bytes: Uint8Array, mode?: number, check?: () => void) {
+		check?.();
 		this.inside(named);
+		if (isGitMetadataPath(this.root, this.realRoot, named)) {
+			throw new Error("cannot write Git repository metadata (.git)");
+		}
 		const full = this.landing(named);
 		mkdirSync(dirname(full), { recursive: true });
 		let there: ReturnType<typeof lstatSync> | undefined;
@@ -533,10 +677,19 @@ export class WorkspaceFiles {
 				// One such write of the file at a time, by whatever names they come (`linked`): the line a save stands
 				// in is its name's, and two names of one file are two lines.
 				await linked.run(linkedKey(there), async () => {
-					this.markOwnWrite(full);
-					const fh = await open(full, process.platform === "win32" ? "w" : constants.O_WRONLY | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0));
+					check?.();
+					// Open without O_TRUNC so a failing post-open `check?.()` never truncates hard-linked files to 0 bytes (C3-P3-D1).
+					const fh = await open(full, process.platform === "win32" ? "r+" : constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0));
 					try {
-						await fh.writeFile(bytes);
+						check?.();
+						this.markOwnWrite(full);
+						await fh.truncate(0);
+						let written = 0;
+						while (written < bytes.byteLength) {
+							const res = await fh.write(bytes, written, bytes.byteLength - written, written);
+							if (res.bytesWritten <= 0) throw new Error(`short write to ${relative(this.root, named)}`);
+							written += res.bytesWritten;
+						}
 					} finally {
 						await fh.close();
 					}
@@ -579,6 +732,8 @@ export class WorkspaceFiles {
 					// A system that keeps no such thing has nothing to carry over.
 				}
 			}
+			// Re-verify writability/confinement/closed state right before committing rename (C3-P2-D3).
+			check?.();
 			this.markOwnWrite(full);
 			await renameReplacing(temp, full);
 			created = false;
@@ -595,9 +750,13 @@ export class WorkspaceFiles {
 		}
 	}
 
-	private async writeNow(full: string, text: string, asText: boolean, wanted?: string) {
-		// Re-check containment inside the serialized lock (blocks symlinks pointing outside root).
+	private async writeNow(full: string, text: string, asText: boolean, wanted?: string, check?: () => void) {
+		// Re-check containment & `.git` metadata refusal inside the serialized lock before reading disk bytes (D7/P3).
+		check?.();
 		this.inside(full);
+		if (isGitMetadataPath(this.root, this.realRoot, full)) {
+			throw new Error("cannot write Git repository metadata (.git)");
+		}
 		// A picture by its name is never text, even if the file does not exist yet.
 		if (imageType(full)) throw new Error(`${relative(this.root, full)} is not text: it is not written over from here.`);
 
@@ -634,6 +793,8 @@ export class WorkspaceFiles {
 			if (e?.code !== "ENOENT") throw e;
 			// ENOENT: new file, write as UTF-8.
 		}
+		// Re-verify writability/confinement/closed state after awaiting existing bytes on disk (C3-P2-D3).
+		check?.();
 		// What is read as bytes has no text here, and text written over it would be the end of it.
 		// Other bytes are let be, unless what is written is known to be the file's own text
 		// (a zero byte typed into it, and saved, makes it look like bytes from then on).
@@ -651,14 +812,21 @@ export class WorkspaceFiles {
 		} catch (e: any) {
 			throw new Error(`${relative(this.root, full)}: ${e?.message ?? e}`);
 		}
-		await this.atomicWriteFile(full, bytes, prevMode);
+		await this.atomicWriteFile(full, bytes, prevMode, check);
 		return { mtime: statSync(full).mtimeMs, encoding };
 	}
 
-	async create(path: string, kind: "file" | "dir") {
+	async create(path: string, kind: "file" | "dir", check?: () => void) {
 		const full = this.inside(path);
+		if (isGitMetadataPath(this.root, this.realRoot, full)) {
+			throw new Error("cannot create Git repository metadata (.git)");
+		}
 		await writes.run(fileKey(full), async () => {
+			check?.();
 			this.inside(full);
+			if (isGitMetadataPath(this.root, this.realRoot, full)) {
+				throw new Error("cannot create Git repository metadata (.git)");
+			}
 			let exists = false;
 			try {
 				lstatSync(full);
@@ -696,7 +864,7 @@ export class WorkspaceFiles {
 	 * a save of it, the save would have put the old name back beside the new; renamed onto a name being saved for
 	 * the first time, the save would have written the renamed file away.
 	 */
-	async rename(from: string, to: string) {
+	async rename(from: string, to: string, check?: () => void) {
 		const source = this.inside(from);
 		const target = this.inside(to);
 		const rootKey = fileKey(this.root);
@@ -709,8 +877,12 @@ export class WorkspaceFiles {
 			throw new Error(`${relative(this.root, source)} cannot be moved into itself`);
 		}
 		await this.held([source, target], async () => {
+			check?.();
 			this.inside(source);
 			this.inside(target);
+			if (isGitMetadataPath(this.root, this.realRoot, source) || isGitMetadataPath(this.root, this.realRoot, target)) {
+				throw new Error("cannot rename Git repository metadata (.git)");
+			}
 			// A change of case alone is a rename of the file onto itself only where the two names are one file. That
 			// is asked of the files, not of the platform: on a case-sensitive volume `Report.ssl` and `report.ssl` are
 			// two, and renaming one to the other's name without the check below replaced the other.
@@ -764,7 +936,7 @@ export class WorkspaceFiles {
 	}
 
 	/** Saves a pasted or dropped picture inside the workspace atomically, refusing non-image extensions or oversized payloads. */
-	async writeImage(path: string, base64: string) {
+	async writeImage(path: string, base64: string, check?: () => void) {
 		const full = this.inside(path);
 		if (!imageType(full)) throw new Error(`${relative(this.root, full)} is not a supported image format.`);
 		const maxB64 = Math.ceil((IMAGE_MAX_BYTES * 4) / 3) + 4;
@@ -780,8 +952,9 @@ export class WorkspaceFiles {
 		const bytes = Buffer.from(compact, "base64");
 		if (bytes.length > IMAGE_MAX_BYTES) throw new Error(`${relative(this.root, full)} is ${sizeText(bytes.length)}: too large to save (the most is ${sizeText(IMAGE_MAX_BYTES)}).`);
 		return writes.run(fileKey(full), async () => {
+			check?.();
 			this.inside(full);
-			await this.atomicWriteFile(full, bytes);
+			await this.atomicWriteFile(full, bytes, undefined, check);
 			return { path: full, size: bytes.length };
 		});
 	}
@@ -790,11 +963,15 @@ export class WorkspaceFiles {
 	 * A copy of a file, or of a folder and everything in it, under a name nothing has yet. A copy that fails part
 	 * of the way is taken away again: nothing was there before it, so nothing is lost by that.
 	 */
-	async copy(from: string, to: string) {
+	async copy(from: string, to: string, check?: () => void) {
 		const source = this.inside(from);
 		const target = this.inside(to);
+		const rootKey = fileKey(this.root);
 		const srcKey = fileKey(source);
 		const dstKey = fileKey(target);
+		if (srcKey === rootKey || dstKey === rootKey) {
+			throw new Error("cannot copy the workspace root");
+		}
 		// A folder copied into itself would be copied into its own copy, without end.
 		if (dstKey === srcKey || dstKey.startsWith(withSep(srcKey))) {
 			throw new Error(`${relative(this.root, source)} cannot be copied into itself`);
@@ -803,8 +980,15 @@ export class WorkspaceFiles {
 		// copy is to take held too, so that whether it is taken is asked when the copy is made, and what is taken
 		// away when a copy fails is only ever what the copy itself put there.
 		await this.held([source, target], async () => {
+			check?.();
 			this.inside(source);
 			this.inside(target);
+			if (isGitMetadataPath(this.root, this.realRoot, source) || isGitMetadataPath(this.root, this.realRoot, target)) {
+				throw new Error("cannot copy Git repository metadata (.git)");
+			}
+			if (fileKey(source) === rootKey || fileKey(target) === rootKey) {
+				throw new Error("cannot copy the workspace root");
+			}
 			let targetExists = false;
 			try {
 				lstatSync(target);
@@ -856,8 +1040,9 @@ export class WorkspaceFiles {
 		} catch {
 			return;
 		}
+		const caseInsensitive = process.platform === "win32" || foldsCase(this.root);
 		for (const d of entries) {
-			if (d.name === ".git" || d.name.endsWith(TMP_SUFFIX)) continue;
+			if (isDotGitSegment(d.name, process.platform, caseInsensitive) || d.name.endsWith(TMP_SUFFIX)) continue;
 			if (!includeExcluded && SKIP.has(d.name)) continue;
 			const path = join(dir, d.name);
 			if (d.isDirectory()) {
@@ -906,14 +1091,13 @@ export class WorkspaceFiles {
 		const pattern = open && isRegex ? withGroups(searchPattern(query, options)) : searchPattern(query, options);
 		const filter = createMultiRootFileFilter(options.include, options.exclude);
 		const normRel = (p: string) => p.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
-		const pathSet =
-			options.paths !== undefined
-				? new Set(options.paths.map((p) => foldPath(normRel(p))))
-				: null;
-		const absPathSet =
-			options.paths !== undefined
-				? new Set(options.paths.filter((p) => isAbsolute(p)).map((p) => fileKey(resolve(p))))
-				: null;
+		const hasPathFilter = options.paths !== undefined;
+		const relPathSet = hasPathFilter
+			? new Set(options.paths!.filter((p) => !isAbsolute(p)).map((p) => foldPath(normRel(p))))
+			: null;
+		const absPathSet = hasPathFilter
+			? new Set(options.paths!.filter((p) => isAbsolute(p)).map((p) => fileKey(resolve(p))))
+			: null;
 		// The files that are open with unsaved changes, by canonical key: what is on disk of them is
 		// not what the editor shows, and is not read.
 		const openKeys = new Set(named.filter((each) => isAbsolute(each.path)).map((each) => fileKey(resolve(each.path))));
@@ -964,7 +1148,7 @@ export class WorkspaceFiles {
 		}
 		if (noFiles || hitLimit <= 0) return answer(all(), false);
 		const useExcludes = options.useExcludes !== false;
-		const gitignored = useExcludes && pathSet === null ? loadGitignoreMatcher(this.root) : null;
+		const gitignored = useExcludes && !hasPathFilter ? loadGitignoreMatcher(this.root) : null;
 		const walkFiles = () => {
 			try {
 				this.inside(this.root);
@@ -981,11 +1165,11 @@ export class WorkspaceFiles {
 			if (imageType(path)) continue;
 			const relPath = normRel(relative(this.root, path));
 			const prefixedRel = folderPrefix ? `${folderPrefix}${relPath}` : relPath;
-			if (pathSet !== null) {
+			if (hasPathFilter) {
 				const matched =
 					(absPathSet !== null && absPathSet.has(key)) ||
-					pathSet.has(foldPath(relPath)) ||
-					(folderPrefix !== "" && pathSet.has(foldPath(prefixedRel)));
+					(relPathSet !== null &&
+						(relPathSet.has(foldPath(relPath)) || (folderPrefix !== "" && relPathSet.has(foldPath(prefixedRel)))));
 				if (!matched) continue;
 			}
 			if (gitignored && gitignored(relPath)) continue;
@@ -1021,14 +1205,21 @@ export class WorkspaceFiles {
 		const relNorm = relative(this.root, full).replace(/\\/g, "/");
 		const direct = byPath[path] ?? byPath[full] ?? byPath[relNorm];
 		if (direct !== undefined) return direct;
-		if (process.platform === "win32" || process.platform === "darwin") {
-			const targetKey = fileKey(full);
-			for (const [k, v] of Object.entries(byPath)) {
-				try {
-					if (fileKey(this.inside(k)) === targetKey) return v;
-				} catch {
-					if (k.replace(/\\/g, "/").toLowerCase() === relNorm.toLowerCase()) return v;
+		// Normalize relative slashes/leading `./` and resolve realpath `fileKey` on ALL platforms (incl. Linux symlinked ancestors, C3-D6).
+		const targetKey = fileKey(full);
+		const fold = folding(this.root);
+		const relNormFolded = fold(relNorm);
+		for (const [k, v] of Object.entries(byPath)) {
+			const normKey = k.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+			if (normKey === relNorm || fold(normKey) === relNormFolded) return v;
+			try {
+				if (isAbsolute(k)) {
+					if (fileKey(resolve(k)) === targetKey) return v;
+				} else {
+					if (fileKey(this.inside(resolve(this.root, normKey))) === targetKey) return v;
 				}
+			} catch {
+				// Key refers to another root or non-member path; keep checking.
 			}
 		}
 		return undefined;

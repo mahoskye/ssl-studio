@@ -5,9 +5,10 @@
 // out in src/shared/lineDiff.ts; this draws them and keeps them current.
 import { createEffect, createMemo, onCleanup } from "solid-js";
 import { lineChanges } from "../../shared/lineDiff";
+import { isInside } from "../../shared/paths";
 import { backend } from "../backend";
-import { gitStatus, gitVersion, repoForPath } from "../git";
-import { documents, isUntitled } from "../state";
+import { gitStatus, gitVersion, gitWorkspaceIdentity, repoForPath } from "../git";
+import { canonical, documents, isUntitled, state } from "../state";
 import { monaco } from "./monaco";
 
 /** How long after the last key the marks are worked out again. */
@@ -23,8 +24,8 @@ export function useGitMarks(editor: monaco.editor.IStandaloneCodeEditor, active:
 	const draw = () => {
 		const model = editor.getModel();
 		const curPath = active();
-		const expected = curPath ? documents.get(curPath)?.model : null;
-		if (!model || model.isDisposed() || !base || (expected && model !== expected)) return marks.clear();
+		const expected = curPath ? documents.get(canonical(curPath))?.model : null;
+		if (!model || model.isDisposed() || !base || !expected || model !== expected) return marks.clear();
 		const last = model.getLineCount();
 		const out: monaco.editor.IModelDeltaDecoration[] = [];
 		for (const change of lineChanges(base, model.getLinesContent())) {
@@ -56,7 +57,10 @@ export function useGitMarks(editor: monaco.editor.IStandaloneCodeEditor, active:
 		() => {
 			const p = active();
 			const ownerRepo = p ? repoForPath(p) : null;
-			const hasRepo = Boolean(ownerRepo ? ownerRepo.status : gitStatus());
+			const primaryRoot = state.workspace?.root;
+			const inPrimary = Boolean(p && primaryRoot && isInside(primaryRoot, p));
+			// Never fall back to Primary's gitStatus for a Secondary folder not yet in `gitRepos()` (C3-10).
+			const hasRepo = Boolean(ownerRepo ? ownerRepo.status : inPrimary ? gitStatus() : false);
 			return [p, gitVersion(), hasRepo] as const;
 		},
 		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] },
@@ -70,16 +74,17 @@ export function useGitMarks(editor: monaco.editor.IStandaloneCodeEditor, active:
 			base = null;
 			marks.clear();
 		}
-		if (!path || !repository || isUntitled(path) || documents.get(path)?.binary) return;
+		if (!path || !repository || isUntitled(path) || documents.get(canonical(path))?.binary) return;
+		const startId = gitWorkspaceIdentity();
 		let stale = false;
 		backend.gitBase(path, "index").then(
 			(text) => {
-				if (stale) return;
+				if (stale || gitWorkspaceIdentity() !== startId) return;
 				base = text === null ? null : text.split(/\r?\n/);
 				draw();
 			},
 			() => {
-				if (stale) return;
+				if (stale || gitWorkspaceIdentity() !== startId) return;
 				clearTimeout(timer);
 				timer = undefined;
 				base = null;

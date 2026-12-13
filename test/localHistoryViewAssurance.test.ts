@@ -6,7 +6,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { createRoot, flush, snapshot } from "solid-js";
+import { createRoot, createSignal, flush, snapshot } from "solid-js";
+import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import * as timeline from "../src/view/panels/historyTimeline";
 
 const readSrc = (rel: string) => readFileSync(resolve(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
@@ -671,7 +672,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 		(globalThis as any).CSS = { escape: (s: string) => s };
 	}
 
-	const makeFakeModel = (initial: string, lang = "ssl") => {
+	const makeFakeModel = (initial: string, lang = "ssl", uri: any = { scheme: "file", path: "", fsPath: "", toString: () => "file://" }) => {
 		let value = initial;
 		let versionId = 1;
 		let altVersionId = 1;
@@ -699,6 +700,9 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 			return Math.min(value.length, off + Math.max(0, pos.column - 1));
 		};
 		return {
+			uri,
+			updateOptions() {},
+			detectIndentation() {},
 			getValue: () => value,
 			setValue: (next: string) => {
 				value = next;
@@ -736,6 +740,8 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 				changeListeners.add(cb);
 				return { dispose: () => changeListeners.delete(cb) };
 			},
+			onWillDispose: () => ({ dispose() {} }),
+			onDidChangeLanguage: () => ({ dispose() {} }),
 		};
 	};
 
@@ -744,15 +750,25 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 	let documents!: typeof import("../src/view/state").documents;
 	let historyChanged!: typeof import("../src/view/state").historyChanged;
 	let forgetKeptRecord!: typeof import("../src/view/state").forgetKeptRecord;
+	let openFile!: typeof import("../src/view/state").openFile;
+	let newUntitled!: typeof import("../src/view/state").newUntitled;
+	let closeTab!: typeof import("../src/view/state").closeTab;
+	let nextTab!: typeof import("../src/view/state").nextTab;
+	let previousTab!: typeof import("../src/view/state").previousTab;
 	let connectBackend!: typeof import("../src/view/backend").connect;
 	let disconnectForTest!: typeof import("../src/view/backend").disconnectForTest;
 	let openReview!: typeof import("../src/view/editor/Review").openReview;
 	let closeReview!: typeof import("../src/view/editor/Review").closeReview;
 	let currentReviewSync!: typeof import("../src/view/editor/Review").currentReviewSync;
+	let reviewedTargetPathFor!: typeof import("../src/view/editor/CenterTabStrip").reviewedTargetPathFor;
 	let History!: typeof import("../src/view/panels/History").History;
 	let areAllWorkspaceFoldersReadOnly!: typeof import("../src/view/settings/StorageLimitsSection").areAllWorkspaceFoldersReadOnly;
 	let prevWorkspace: Workspace | null = null;
 	let prevSettings: Settings = structuredClone(DEFAULT_SETTINGS);
+	const [histDialogOverlay, setHistDialogOverlay] = createSignal<DialogOverlay | null>(null);
+	const histDialogQueue = DialogQueue.unified(setHistDialogOverlay);
+	let askHandlerOverride: ((prompt: string, initial?: string) => Promise<string | null> | string | null) | null = null;
+	let chooseHandlerOverride: ((prompt: string, options?: string[]) => Promise<string | null> | string | null) | null = null;
 
 	/** Captures Solid 2.0.3 dev diagnostics during live createRoot mounts. */
 	async function captureSolidDiagnostics(fn: () => Promise<void> | void): Promise<string[]> {
@@ -866,8 +882,8 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 			},
 			Uri: {
 				from: () => ({}),
-				file: (p: string) => ({ scheme: "file", path: p, toString: () => `file://${p}` }),
-				parse: (raw: string) => ({ scheme: "file", path: raw, toString: () => raw }),
+				file: (p: string) => ({ scheme: "file", path: p, fsPath: p, toString: () => `file://${p}` }),
+				parse: (raw: string) => ({ scheme: "file", path: raw, fsPath: raw, toString: () => raw }),
 			},
 			MarkerSeverity: { Hint: 1, Info: 2, Warning: 4, Error: 8 },
 			KeyMod: { CtrlCmd: 2048, Shift: 1024, Alt: 512 },
@@ -884,7 +900,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 				getEditors: () => [],
 				getModels: () => [],
 				getModel: () => null,
-				createModel: (val: string, lang?: string) => makeFakeModel(val, lang ?? "ssl"),
+				createModel: (val: string, lang?: string, uri?: any) => makeFakeModel(val, lang ?? "ssl", uri),
 				createDiffEditor: () => ({
 					setModel() {},
 					getOriginalEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null }),
@@ -901,12 +917,21 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 				registerEditorOpener: () => ({ dispose() {} }),
 			}),
 		}));
+		// Full DialogQueue.unified export isolation so alphabetical LC_ALL=C CI order never poisons downstream view tests (C3-D9).
 		mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
-			ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
-			choose: async (prompt: string, buttons?: string[]) => chooseHandler(prompt, buttons),
-			quickPick: async () => null,
-			quickPickMany: async () => null,
-			browseWorkspaceFile: async () => null,
+			currentDialogOverlay: () => histDialogOverlay(),
+			finishDialogOverlay: (overlay: DialogOverlay, value: any) => histDialogQueue.finishOverlay(overlay, value),
+			ask: async (prompt: string, initial = "", options?: { secret?: boolean }) =>
+				askHandlerOverride ? askHandlerOverride(prompt, initial) : histDialogQueue.ask(prompt, initial, options),
+			choose: async (prompt: string, options: string[] = [], opts: any = {}) =>
+				chooseHandlerOverride ? chooseHandlerOverride(prompt, options) : histDialogQueue.choose(prompt, options, opts),
+			quickPick: async (options: any) =>
+				options?.canPickMany ? histDialogQueue.quickPickMany(options) : histDialogQueue.quickPick(options),
+			quickPickMany: async (options: any) => histDialogQueue.quickPickMany(options),
+			browseWorkspaceFile: async (options: any) =>
+				histDialogQueue.browseWorkspaceFile({ ...options, exclude: new Set(options?.exclude ?? []) }),
+			Dialogs: () => null,
+			FileBrowserModal: () => null,
 		}));
 
 		const stateMod = await import("../src/view/state");
@@ -915,6 +940,11 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 		documents = stateMod.documents;
 		historyChanged = stateMod.historyChanged;
 		forgetKeptRecord = stateMod.forgetKeptRecord;
+		openFile = stateMod.openFile;
+		newUntitled = stateMod.newUntitled;
+		closeTab = stateMod.closeTab;
+		nextTab = stateMod.nextTab;
+		previousTab = stateMod.previousTab;
 		prevWorkspace = snapshot(state).workspace;
 		prevSettings = structuredClone(snapshot(state).settings);
 
@@ -927,6 +957,9 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 		closeReview = reviewMod.closeReview;
 		currentReviewSync = reviewMod.currentReviewSync;
 
+		const tabStripMod = await import("../src/view/editor/CenterTabStrip");
+		reviewedTargetPathFor = tabStripMod.reviewedTargetPathFor;
+
 		const histMod = await import("../src/view/panels/History");
 		History = histMod.History;
 
@@ -937,6 +970,8 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 	beforeEach(() => {
 		askHandler = () => null;
 		chooseHandler = () => null;
+		askHandlerOverride = (p, i) => askHandler(p, i);
+		chooseHandlerOverride = (p, o) => chooseHandler(p, o);
 		closeReview();
 		documents.clear();
 		forgetKeptRecord();
@@ -952,6 +987,9 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 	});
 
 	afterAll(() => {
+		// Release local overrides so subsequent alphabetical CI files fall through to real DialogQueue.unified (C3-D9).
+		askHandlerOverride = null;
+		chooseHandlerOverride = null;
 		disconnectForTest();
 		closeReview();
 		documents.clear();
@@ -1559,6 +1597,555 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 				await runUnmountedCase("compareTwoRevs", (ctrl) =>
 					ctrl.compareTwoRevs(ctrl.snapToRev(ctrl.snapshots()[0]!), ctrl.snapToRev(ctrl.snapshots()[1]!)),
 				);
+			},
+		);
+	});
+
+	test("[C3-D1][REQ-18][STATE-09] Peer WebSocket historyChanged with empty path '' resets and reloads live History panel", async () => {
+		const file = "/ws/primary/Rule.ssl";
+		let currentSnaps: Snapshot[] = [
+			{ id: "2000-0", time: 2000, size: 120, source: "manual", label: "Pinned", pinned: true },
+			{ id: "1000-0", time: 1000, size: 100, source: "save" },
+		];
+		let statsCount = 2;
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
+				if (method === "themes") return [];
+				if (method === "folderSettings") return {};
+				if (method === "history") return currentSnaps;
+				if (method === "historyStats") {
+					return {
+						fileSnapshots: statsCount,
+						fileRawBytes: statsCount * 100,
+						fileStoredBytes: statsCount * 60,
+						workspaceFiles: 1,
+						workspaceSnapshots: statsCount,
+						workspaceRawBytes: statsCount * 100,
+						workspaceStoredBytes: statsCount * 60,
+						dbBytes: 4096,
+					} satisfies HistoryStats;
+				}
+				if (method === "snapshot") return ":RETURN 'old';\n";
+				return null;
+			},
+			async (pushEvent) => {
+				let ctrl!: import("../src/view/panels/History").HistoryController;
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					History({ onControllerForTest: (c) => (ctrl = c) });
+				});
+				try {
+					setState((s) => {
+						s.workspace = structuredClone(MULTI_WS);
+					});
+					setOpenDoc(file, ":RETURN 'cur';\n");
+					await Bun.sleep(30);
+					flush();
+					expect(ctrl.snapshots().length).toBe(2);
+
+					// Select unpinned snap as baseRev and start scrubbing it
+					ctrl.setBaseRev(ctrl.snapToRev(ctrl.snapshots()[1]!));
+					await ctrl.showSnapshot(ctrl.snapshots()[1]!);
+					flush();
+					expect(ctrl.baseRev()).not.toBeNull();
+					expect(ctrl.scrubKey()).toBe("snap:1000-0");
+
+					// Peer tab clears workspace unpinned history and emits WebSocket historyChanged { path: "" }
+					currentSnaps = [currentSnaps[0]!];
+					statsCount = 1;
+					const seenPeerPaths: string[] = [];
+					const off = historyChanged.listen((p) => seenPeerPaths.push(p));
+					try {
+						pushEvent("historyChanged", { path: "" });
+						await Bun.sleep(40);
+						flush();
+					} finally {
+						off();
+					}
+					expect(seenPeerPaths).toContain("");
+					expect(ctrl.baseRev()).toBeNull();
+					expect(ctrl.scrubKey()).toBeNull();
+					expect(ctrl.snapshots().length).toBe(1);
+					expect(ctrl.activeStats()?.workspaceSnapshots).toBe(1);
+				} finally {
+					dispose();
+					closeReview();
+				}
+			},
+		);
+	});
+
+	test("[C3-D6][REQ-15][REQ-16][REQ-18][STATE-03][STATE-09] Same-Primary workspace reset invalidates stale History queries/stats, cancels mid-prompt folderSig mutations, and guards post-await Restore onAccept", async () => {
+		const file = "/ws/primary/Rule.ssl";
+		let statsCall = 0;
+		let clearCalls = 0;
+		let releaseSlowStats: (() => void) | null = null;
+		let holdStats = false;
+		let holdKeep = false;
+		let releaseKeep: (() => void) | null = null;
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
+				if (method === "themes") return [];
+				if (method === "folderSettings") return {};
+				if (method === "recent") return [];
+				if (method === "gitRepos") return [];
+				if (method === "project") return { name: "Demo", docs: "docs", schema: "schema" };
+				if (method === "unsaved") return [];
+				if (method === "history") return [{ id: "1000-0", time: 1000, size: 100, source: "save" }];
+				if (method === "historyStats") {
+					statsCall++;
+					const payload: HistoryStats = {
+						fileSnapshots: statsCall,
+						fileRawBytes: 100,
+						fileStoredBytes: 50,
+						workspaceFiles: 1,
+						workspaceSnapshots: statsCall,
+						workspaceRawBytes: 100,
+						workspaceStoredBytes: 50,
+						dbBytes: 4096,
+					};
+					if (holdStats) {
+						return new Promise<HistoryStats>((res) => {
+							releaseSlowStats = () => res(payload);
+						});
+					}
+					return payload;
+				}
+				if (method === "historyClear") {
+					clearCalls++;
+					return 1;
+				}
+				if (method === "snapshot") return ":RETURN 'old';\n";
+				if (method === "historyKeep") {
+					if (holdKeep) {
+						return new Promise<void>((res) => {
+							releaseKeep = res;
+						});
+					}
+					return undefined;
+				}
+				return null;
+			},
+			async (pushEvent) => {
+				let ctrl!: import("../src/view/panels/History").HistoryController;
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					History({ onControllerForTest: (c) => (ctrl = c) });
+				});
+				try {
+					const SAME_PRIMARY: Workspace = {
+						id: "/ws/primary",
+						root: "/ws/primary",
+						name: "Primary",
+						folders: [{ path: "/ws/primary", name: "Primary", primary: true }],
+					};
+					setState((s) => {
+						s.workspace = structuredClone(SAME_PRIMARY);
+					});
+					setOpenDoc(file, ":RETURN 'cur';\n");
+					await Bun.sleep(30);
+					flush();
+					const initialStats = ctrl.activeStats();
+					expect(initialStats?.workspaceSnapshots).toBe(1);
+
+					// 1. Adding a folder immediately hides stale activeStats while reloading (no cross-scope stale flash!)
+					holdStats = true;
+					setState((s) => {
+						s.workspace = structuredClone(MULTI_WS);
+					});
+					flush();
+					expect(ctrl.activeStats()).toBeNull();
+					holdStats = false;
+					releaseSlowStats?.();
+					await Bun.sleep(30);
+					flush();
+					expect(ctrl.activeStats()).not.toBeNull();
+
+					// 2. Mid-prompt folder unlock/addition cancels clearWorkspaceHistory() via folderSig guard
+					let resolvePrompt!: (v: string | null) => void;
+					chooseHandler = () =>
+						new Promise<string | null>((r) => {
+							resolvePrompt = r;
+						});
+					const clearP = ctrl.clearWorkspaceHistory();
+					await Bun.sleep(10);
+					// Unlock nested RO folder while confirmation dialog is open (same workspaceKey!)
+					setState((s) => {
+						s.workspace = {
+							...structuredClone(MULTI_WS),
+							folders: (MULTI_WS.folders ?? []).map((f) => ({ ...f, readOnly: false })),
+						};
+					});
+					flush();
+					resolvePrompt("Clear workspace history");
+					await clearP;
+					expect(clearCalls).toBe(0);
+
+					// 3. Same-Primary workspace reset during Restore onAccept historyKeep does NOT fire historyChanged into new workspace
+					const firedAfterReset: string[] = [];
+					const off = historyChanged.listen((p) => firedAfterReset.push(p));
+					try {
+						setState((s) => {
+							s.workspace = structuredClone(SAME_PRIMARY);
+						});
+						setOpenDoc(file, ":RETURN 'cur2';\n");
+						await Bun.sleep(30);
+						flush();
+						await ctrl.showSnapshot(ctrl.snapshots()[0]!);
+						flush();
+						const openRev = currentReviewSync();
+						expect(openRev).not.toBeNull();
+
+						holdKeep = true;
+						const acceptP = openRev!.onAccept!(":RETURN 'old';\n");
+						await Bun.sleep(15);
+						// Trigger real same-Primary workspace reset while historyKeep is in flight!
+						pushEvent("workspaceChanged", { workspace: structuredClone(SAME_PRIMARY), reason: "reset" });
+						await Bun.sleep(25);
+						firedAfterReset.length = 0;
+						holdKeep = false;
+						releaseKeep?.();
+						await acceptP;
+						expect(firedAfterReset).toEqual([]);
+					} finally {
+						off();
+					}
+				} finally {
+					dispose();
+					closeReview();
+				}
+			},
+		);
+	});
+
+	test("[C3-D7][REQ-13][REQ-18][STATE-03] Stale baseRev clears when peer deletes base snapshot, updates label on relabel, and Explorer fires canonical historyChanged paths", async () => {
+		const file = "/ws/primary/Rule.ssl";
+		let snaps: Snapshot[] = [
+			{ id: "2000-0", time: 2000, size: 120, source: "save", label: "First label" },
+			{ id: "1000-0", time: 1000, size: 100, source: "save" },
+		];
+
+		// Source guard: Explorer.tsx fires canonical(...) into historyChanged
+		const explorerSrc = readSrc("src/view/panels/Explorer.tsx");
+		expect(explorerSrc).not.toContain("historyChanged.fire(entry.path)");
+		expect(explorerSrc).not.toContain("historyChanged.fire(from.path)");
+		expect(explorerSrc).not.toContain("historyChanged.fire(to)");
+		expect(explorerSrc).not.toContain("historyChanged.fire(p)");
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
+				if (method === "themes") return [];
+				if (method === "folderSettings") return {};
+				if (method === "history") return snaps;
+				if (method === "historyStats") return null;
+				return null;
+			},
+			async (pushEvent) => {
+				let ctrl!: import("../src/view/panels/History").HistoryController;
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					History({ onControllerForTest: (c) => (ctrl = c) });
+				});
+				try {
+					setState((s) => {
+						s.workspace = structuredClone(MULTI_WS);
+					});
+					setOpenDoc(file, ":RETURN 'cur';\n");
+					await Bun.sleep(30);
+					flush();
+
+					// Select snap 2000-0 as Compare Base
+					ctrl.setBaseRev(ctrl.snapToRev(ctrl.snapshots()[0]!));
+					flush();
+					expect(ctrl.baseRev()?.key).toBe("snap:2000-0");
+					expect(ctrl.baseRev()?.label).toContain("First label");
+
+					// Peer tab relabels snap 2000-0 -> baseRev label updates cleanly
+					snaps = [
+						{ id: "2000-0", time: 2000, size: 120, source: "save", label: "Updated Peer Label" },
+						{ id: "1000-0", time: 1000, size: 100, source: "save" },
+					];
+					pushEvent("historyChanged", { path: file });
+					await Bun.sleep(40);
+					flush();
+					expect(ctrl.baseRev()?.key).toBe("snap:2000-0");
+					expect(ctrl.baseRev()?.label).toContain("Updated Peer Label");
+
+					// Peer tab deletes snap 2000-0 -> stale baseRev clears automatically
+					snaps = [{ id: "1000-0", time: 1000, size: 100, source: "save" }];
+					pushEvent("historyChanged", { path: file });
+					await Bun.sleep(40);
+					flush();
+					expect(ctrl.baseRev()).toBeNull();
+				} finally {
+					dispose();
+					closeReview();
+				}
+			},
+		);
+	});
+
+	test("[C3-D8][C3-D10][REQ-12][REQ-13][STATE-03] CenterTabStrip treats History replaceable Restore review as non-blocking and Compare-mode rows avoid overlaying line-delta badges", () => {
+		// C3-D8: replaceable review must NOT block tab switching or closing (unlike actionable Agent/Tidy reviews)
+		expect(reviewedTargetPathFor({ replaceable: true, path: "/ws/primary/Rule.ssl" } as any, "/ws/primary")).toBeNull();
+		expect(reviewedTargetPathFor({ path: "/ws/primary/Rule.ssl" }, "/ws/primary")).toBe("/ws/primary/Rule.ssl");
+
+		const stripSrc = readSrc("src/view/editor/CenterTabStrip.tsx");
+		expect(stripSrc).toContain("!activeReview.replaceable");
+		expect(stripSrc).toContain("closeReplaceableReview()");
+
+		// C3-D10: History rows in Compare-other mode swap .history-meta for inline-flex Compare button
+		const histSrc = readSrc("src/view/panels/History.tsx");
+		expect(histSrc).toContain("comparing-other");
+		const cssSrc = readSrc("src/view/style.css");
+		expect(cssSrc).toContain(".history-row.comparing-other .history-meta");
+		expect(cssSrc).toContain(".history-row.comparing-other .history-row-acts");
+	});
+
+	test("[C3-P2-D2][REQ-12][STATE-03][CTR-09] openFile, newUntitled, Explorer, Settings, CustomizationsView, and recentTabs dismiss History replaceable Restore reviews even after History unmounts, while keeping Agent reviews intact", async () => {
+		const fileA = "/ws/primary/Alpha.ssl";
+		const fileB = "/ws/primary/Beta.ssl";
+
+		// Source guards for all navigation sites
+		expect(readSrc("src/view/state.ts")).toContain("closeReplaceableReview()");
+		expect(readSrc("src/view/panels/Explorer.tsx")).toContain("closeReplaceableReview()");
+		expect(readSrc("src/view/Settings.tsx")).toContain("closeReplaceableReview()");
+		expect(readSrc("src/view/settings/CustomizationsView.tsx")).toContain("closeReplaceableReview()");
+		expect(readSrc("src/view/recentTabs.ts")).toContain("closeReplaceableReview()");
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
+				if (method === "themes") return [];
+				if (method === "folderSettings") return {};
+				if (method === "history") return [{ id: "1000-0", time: 1000, size: 80, source: "save" }];
+				if (method === "historyStats") return null;
+				if (method === "snapshot") return ":RETURN 'old';\n";
+				if (method === "read") return { text: `:RETURN '${String(args[0])}';\n`, mtime: 10, encoding: "utf-8" };
+				return null;
+			},
+			async () => {
+				let ctrl!: import("../src/view/panels/History").HistoryController;
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					History({ onControllerForTest: (c) => (ctrl = c) });
+				});
+				try {
+					setState((s) => {
+						s.workspace = structuredClone(MULTI_WS);
+					});
+					setOpenDoc(fileA, ":RETURN 'cur';\n");
+					await Bun.sleep(30);
+					flush();
+
+					// 1. Open History replaceable Restore review, then unmount History (simulating Activity Bar -> Explorer)
+					await ctrl.showSnapshot(ctrl.snapshots()[0]!);
+					flush();
+					expect(currentReviewSync()?.replaceable).toBe(true);
+					dispose();
+
+					// Navigating via openFile(fileB) MUST dismiss the replaceable Restore review cleanly!
+					await openFile(fileB);
+					flush();
+					expect(snapshot(state).messages).toEqual([]);
+					expect(currentReviewSync()).toBeNull();
+
+					// 2. Open replaceable review again and invoke newUntitled() -> MUST dismiss replaceable review cleanly!
+					await openReview({
+						title: "Snapshot vs Current",
+						path: fileB,
+						original: "old",
+						proposed: "new",
+						language: "ssl",
+						acceptSide: "original",
+						replaceable: true,
+						onAccept: async () => {},
+					});
+					expect(currentReviewSync()?.replaceable).toBe(true);
+					await newUntitled();
+					flush();
+					expect(currentReviewSync()).toBeNull();
+
+					// 3. [C3-P3-D3][REQ-12][STATE-03] nextTab()/previousTab() and closeTab() dismiss History replaceable Restore reviews even after History unmounts
+					await openFile(fileA);
+					flush();
+					await openReview({
+						title: "Snapshot vs Current (nextTab)",
+						path: fileA,
+						original: "old",
+						proposed: "new",
+						language: "ssl",
+						acceptSide: "original",
+						replaceable: true,
+						onAccept: async () => {},
+					});
+					expect(currentReviewSync()?.replaceable).toBe(true);
+					nextTab();
+					flush();
+					expect(currentReviewSync()).toBeNull();
+
+					await openReview({
+						title: "Snapshot vs Current (previousTab)",
+						path: fileB,
+						original: "old",
+						proposed: "new",
+						language: "ssl",
+						acceptSide: "original",
+						replaceable: true,
+						onAccept: async () => {},
+					});
+					previousTab();
+					flush();
+					expect(currentReviewSync()).toBeNull();
+
+					await openReview({
+						title: "Snapshot vs Current (closeTab)",
+						path: fileA,
+						original: "old",
+						proposed: "new",
+						language: "ssl",
+						acceptSide: "original",
+						replaceable: true,
+						onAccept: async () => {},
+					});
+					await closeTab(fileA);
+					flush();
+					expect(currentReviewSync()).toBeNull();
+
+					// 4. Actionable Agent review (non-replaceable) MUST NOT be silently closed by openFile/newUntitled/nextTab/closeTab!
+					await openFile(fileA);
+					flush();
+					await openReview({
+						title: "Agent edit",
+						path: fileB,
+						original: "a",
+						proposed: "b",
+						language: "ssl",
+						onAccept: async () => {},
+					});
+					expect(currentReviewSync()?.title).toBe("Agent edit");
+					await newUntitled();
+					flush();
+					expect(currentReviewSync()?.title).toBe("Agent edit");
+					nextTab();
+					flush();
+					expect(currentReviewSync()?.title).toBe("Agent edit");
+					await closeTab(fileB);
+					flush();
+					expect(currentReviewSync()?.title).toBe("Agent edit");
+				} finally {
+					dispose();
+					closeReview();
+				}
+			},
+		);
+	});
+
+	test("[C3-P2-D5][C3-P3-D4][REQ-13][REQ-18][KNOB-07][STATE-03][STATE-09] In-flight loadRevText never repopulates revCache after refreshAll/reset, and compareBaseWithCurrent only clears baseRev when a new review actually opens", async () => {
+		const file = "/ws/primary/Rule.ssl";
+		let snapCalls = 0;
+		let failSnapshot = false;
+		let releaseFirstSnap!: (text: string) => void;
+
+		await withMockBackendWs(
+			(method) => {
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS), problems: [] };
+				if (method === "themes") return [];
+				if (method === "folderSettings") return {};
+				if (method === "history") return [{ id: "1000-0", time: 1000, size: 80, source: "save" }];
+				if (method === "historyStats") return null;
+				if (method === "snapshot") {
+					snapCalls++;
+					if (failSnapshot) throw new Error("Simulated snapshot read failure");
+					if (snapCalls === 1) {
+						return new Promise<string>((res) => {
+							releaseFirstSnap = res;
+						});
+					}
+					return ":RETURN 'fresh-v2';\n";
+				}
+				return null;
+			},
+			async () => {
+				let ctrl!: import("../src/view/panels/History").HistoryController;
+				let dispose!: () => void;
+				createRoot((d) => {
+					dispose = d;
+					History({ onControllerForTest: (c) => (ctrl = c) });
+				});
+				try {
+					setState((s) => {
+						s.workspace = structuredClone(MULTI_WS);
+					});
+					setOpenDoc(file, ":RETURN 'cur';\n");
+					await Bun.sleep(30);
+					flush();
+
+					// 1. Start slow snapshot read #1, trigger refreshAll() while in flight, then resolve stale #1
+					const slowP = ctrl.showSnapshot(ctrl.snapshots()[0]!);
+					await Bun.sleep(15);
+					ctrl.refreshAll();
+					await Bun.sleep(15);
+					releaseFirstSnap(":RETURN 'stale-v1';\n");
+					await slowP;
+					closeReview();
+
+					// Subsequent showSnapshot MUST fetch fresh text (snapCalls === 2), NOT return stale cached 'stale-v1'!
+					await ctrl.showSnapshot(ctrl.snapshots()[0]!);
+					flush();
+					expect(snapCalls).toBe(2);
+					expect(currentReviewSync()?.original).toBe(":RETURN 'fresh-v2';\n");
+					closeReview();
+
+					// 2. [C3-P3-D4] compareBaseWithCurrent() preserves baseRev when user cancels replacing an Agent review
+					const base = ctrl.snapToRev(ctrl.snapshots()[0]!);
+					ctrl.setBaseRev(base);
+					await openReview({
+						title: "Agent pending edit",
+						path: file,
+						original: "a",
+						proposed: "b",
+						language: "ssl",
+						onAccept: async () => {},
+					});
+					chooseHandler = () => null; // Keep open Agent review
+					await ctrl.compareBaseWithCurrent();
+					flush();
+					expect(ctrl.baseRev()?.key).toBe(base.key);
+					expect(currentReviewSync()?.title).toBe("Agent pending edit");
+
+					// 3. [C3-P3-D4] compareBaseWithCurrent() preserves baseRev when prevRev closes externally AND snapshot load fails (null !== prevRev trap)
+					ctrl.refreshAll();
+					await Bun.sleep(20);
+					flush();
+					ctrl.setBaseRev(base);
+					failSnapshot = true;
+					const failP = ctrl.compareBaseWithCurrent();
+					closeReview(); // prevRev was Agent review, now currentReviewSync() becomes null while showSnapshot fails!
+					await failP;
+					flush();
+					expect(currentReviewSync()).toBeNull();
+					expect(ctrl.baseRev()?.key).toBe(base.key);
+
+					// 4. [C3-P3-D4] compareBaseWithCurrent() clears baseRev when a new review genuinely opens
+					failSnapshot = false;
+					await ctrl.compareBaseWithCurrent();
+					flush();
+					expect(currentReviewSync()?.replaceable).toBe(true);
+					expect(ctrl.baseRev()).toBeNull();
+				} finally {
+					dispose();
+					closeReview();
+				}
 			},
 		);
 	});

@@ -13,7 +13,8 @@ import { createEffect, createMemo, createSignal, For, onSettled, Show, snapshot,
 import { choose } from "../dialogs";
 import { modalOpen } from "../modal";
 import { rowMenuOpen } from "../panels/RowMenu";
-import { canonical, focusEditor, isInsideWorkspace, isPathReadOnly, keepTab, relativeInWorkspace, setState, state, notify } from "../state";
+import { canonical, focusEditor, isInsideWorkspace, isPathReadOnly, keepTab, relativeInWorkspace, setState, state, notify, workspaceResetEpoch } from "../state";
+import type { Workspace } from "../../shared/protocol";
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
 import { recall, remember } from "../graph/canvas";
 import { CenterTabStrip } from "./CenterTabStrip";
@@ -106,7 +107,7 @@ export function resolveReviewTargetPath(
 ): string | undefined {
 	if (!raw) return undefined;
 	if (raw.startsWith("untitled:")) return raw;
-	if (wsRoot && !insideWs(raw) && !raw.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(raw)) {
+	if (wsRoot && !insideWs(raw) && !/^[\\/]/.test(raw) && !/^[A-Za-z]:[\\/]/.test(raw)) {
 		return canon(joinPath(wsRoot, ...raw.split(/[\\/]/)));
 	}
 	return canon(raw);
@@ -118,19 +119,36 @@ export function resolveReviewTargetPath(
  * the open one, so this one was not shown.
  */
 export const openReview = async (r: Review): Promise<boolean> => {
+	const startEpoch = workspaceResetEpoch();
 	const opened = await flow.open(r);
+	if (!opened) return false;
+	if (workspaceResetEpoch() !== startEpoch) {
+		if (currentReview === r) flow.close();
+		return false;
+	}
 	// What is accepted here is written into the file's document: a tab it has for a look is kept only once the
 	// review is actually shown (never if replacement was cancelled), so the next click cannot drop it under the review.
-	if (opened && !r.compare && r.path) {
+	if (!r.compare && r.path) {
 		const target = resolveReviewTargetPath(r.path, snapshot(state).workspace?.root, isInsideWorkspace, canonical);
 		if (target) keepTab(target);
 	}
-	return opened;
+	return true;
 };
 /** Force-closes any open review without prompting, notifying its owner via `onReject`. */
 export const closeReview = () => flow.close();
+/** Closes any open review whose target file path is no longer inside `ws` (e.g. after Secondary folder removal; C3-5). */
+export function closeReviewOutsideWorkspace(ws: Workspace, prevRoot?: string | null): void {
+	const cur = currentReview;
+	if (!cur?.path || cur.path.startsWith("untitled:")) return;
+	const target = resolveReviewTargetPath(cur.path, prevRoot ?? ws.root, (p) => isInsideWorkspace(p, ws), canonical);
+	if (target && !isInsideWorkspace(target, ws)) {
+		flow.close();
+	}
+}
 /** A comparison gives way to a file that is opened: it holds nothing to lose, and would otherwise stand in front of the file. */
 export const closeComparison = () => void (currentReview?.compare && flow.close());
+/** Closes a read-only comparison or replaceable preview (e.g. Local History restore diff) when switching/closing tabs (`C3-D8`). */
+export const closeReplaceableReview = () => void ((currentReview?.compare || currentReview?.replaceable) && flow.close());
 
 /** Opens a read-only side-by-side comparison (`before` on the left vs `after` on the right) in ReviewView. */
 export function openComparison(input: ComparisonInput): Promise<boolean> {

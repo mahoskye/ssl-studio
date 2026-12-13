@@ -477,6 +477,16 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 				}
 				push(event, payload);
 			},
+			// RPC-originated file mutations reach the other tabs only. Only the backend's explicit peer channel skips
+			// the calling tab: watcher callbacks inherit the async context of the RPC that created the watcher
+			// (openFolder / addWorkspaceFolder), so inferring the sender inside `emit` silenced that tab (C3-3b).
+			emitPeer: (event, payload) => {
+				const origin = calling.getStore()?.ws;
+				const text = JSON.stringify({ event, payload } satisfies Push);
+				for (const [sock, outbox] of sockets) {
+					if (sock !== origin) outbox.send(text);
+				}
+			},
 			// No native dialogs in a browser tab: the UI asks for a path instead.
 			pick: async () => null,
 			trash: async () => {
@@ -549,6 +559,8 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 				// Give a reloading browser tab a fresh LSP process and stop any orphaned debug/terminal subprocesses.
 				if (sockets.size === 0) {
 					terminalOwner.clear();
+					// Drop cached initialize immediately so a fast refresh never receives stale handshake from a dying LSP (C3-10).
+					lspRoutes.reset();
 					void backend.api
 						.terminalList()
 						.then((list) => {

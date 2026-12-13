@@ -2,7 +2,7 @@
 
 - **Status:** `Active`
 - **Area:** `src/shared/searchPattern.ts`, `src/shared/menuBar.ts` (Safe Docs & plan breadcrumbs), `src/view/panels/{Search,searchLines}.*`, `src/view/asyncQuery.ts`, `src/bun/{workspace,workspaceCollection,backend}.ts` (search/replace RPCs), `src/view/{commands,style.css}.*`
-- **Last Verified:** `2026-12-06`
+- **Last Verified:** `2026-12-13`
 - **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0019](../adr/0019-a-file-is-written-back-in-what-it-was-written-in.md), [ADR 0020](../adr/0020-the-shell-does-what-vs-code-does-and-stays-its-own.md), [ADR 0021](../adr/0021-what-the-shell-does-to-files-it-does-without-loss.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0034](../adr/0034-in-a-text-editor-sublime-texts-editing-keys-come-first.md), [ADR 0046](../adr/0046-a-save-writes-the-encoding-the-text-was-read-in.md), [ADR 0050](../adr/0050-a-filter-is-out-of-sight-until-it-is-asked-for.md), [ADR 0052](../adr/0052-workspace-sqlite-storage-and-local-history.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [VSCODE-AUDIT.md](../VSCODE-AUDIT.md), [Multi-Root Workspaces](multi-root-workspaces.md), [Explorer & Workspace Files](explorer-and-workspace-files.md), [Code Editor, LSP & Formatting](code-editor-lsp-and-formatting.md), [Shell Chrome, Menus & Navigation](shell-chrome-menus-and-navigation.md), [Source Control & Review](source-control-and-review.md)
 
 ---
@@ -79,12 +79,14 @@ confirmed product decisions (`Q1`–`Q6`).
   active Monaco or CodeMirror Live single-line selection (`<=200` chars) into
   `focusSearch(seed)` (`Ctrl+Shift+F`) or `showReplace(seed)` (`Replace in
   files…`) unless focus is already inside `[data-panel="search"]`. Inside
-  `[data-panel="search"]`, `Alt+C`/`Alt+W`/`Alt+R`/`Alt+P` yield to Search's
-  inline switches instead of opening Menu Bar accelerators (`Run` menu `Alt+R`,
-  `B3`), and `Ctrl+Alt+Enter` triggers Replace All rather than Follow Link.
-- For `REQ-04` and `REQ-05` (`B1`, `B4`, `B10`, `Q3`, `Q6`), `files to include`
-  and `files to exclude` apply only while the `…` details drawer (`choosing`) is
-  expanded so hidden patterns never silently filter results
+  `[data-panel="search"]`, `Alt+C`/`Alt+W`/`Alt+R`/`Alt+P` (including macOS
+  `Option` composed characters via `searchAltToggleKey`, `C3-D8`) yield to
+  Search's inline switches instead of opening Menu Bar accelerators (`Run` menu
+  `Alt+R`, `B3`), and `Ctrl+Alt+Enter` / `Cmd+Alt+Enter` (`replaceAllShortcutLabel()`,
+  `C3-D8`) triggers Replace All rather than Follow Link.
+- For `REQ-04` and `REQ-05` (`B1`, `B4`, `B10`, `Q3`, `Q6`, `C3-D5`), `files to
+  include` and `files to exclude` apply only while the `…` details drawer
+  (`choosing`) is expanded so hidden patterns never silently filter results
   (`docs/VSCODE-AUDIT.md`). `folderScope(dir)` clears `exclude`, and calling
   `findInFolder(dir)` from Explorer immediately re-runs the search when a query
   is already typed (`Q6`). In multi-root workspaces, `include` and `exclude`
@@ -95,18 +97,21 @@ confirmed product decisions (`Q1`–`Q6`).
   `exclude` edits differ from the active `searched()` scope (or a debounced
   scope search is pending), Replace is refused until the search refreshes (`B4`).
   When `useExcludes` is `true`, `searchScan` skips `UNLISTED` directories and
-  compiles each folder root's `.gitignore` (`<=64 KiB`, honoring `#` comments,
-  `!` negations last-match-wins, trailing `/` directory-only rules, root
-  anchors, and literal `,`/`{`/`}` escaping, `Q3`/`B10`); when `useExcludes` is
-  `false`, `.git` and `*.ssl-studio-tmp` still remain excluded.
-- For `REQ-06` and `REQ-07` (`B2`, `B6`, `B10`), the header funnel menu (ADR
-  0050) offers `All files`, `Code only` (`codeExcludeGlob()`), `Docs only`
+  compiles each folder root's confined `.gitignore` (`<=64 KiB`, rejecting
+  symlinks escaping the root or targeting `.git`, honoring `#` comments, `!`
+  negations last-match-wins, trailing `/` directory-only rules, root anchors,
+  and literal `,`/`{`/`}` escaping, `Q3`/`B10`/`C3-D5`); when `useExcludes` is
+  `false`, `.git` (via `isDotGitSegment`, covering case-folding & Win32
+  variants) and `*.ssl-studio-tmp` still remain excluded.
+- For `REQ-06` and `REQ-07` (`B2`, `B6`, `B10`, `C3-D4`), the header funnel menu
+  (ADR 0050) offers `All files`, `Code only` (`codeExcludeGlob()`), `Docs only`
   (`docsIncludeGlob()`), and `This ticket (<KEY>)` (active ticket + descendants +
   folder + linked specs/plans/decisions/scripts), plus `Safe docs` and `Preview
-  replace changes…`. Multi-root path scoping normalizes Primary ticket/doc
-  paths, `Open Editors`, dirty buffers, and include/exclude filters consistently
-  so combining scopes never drops valid matches or leaks identically named paths
-  from secondary roots (`B2`). Non-regex searches outside `Code only` parse
+  replace changes…`. Multi-root path scoping passes canonical absolute paths in
+  `options.paths` for `This ticket`, doc filters, and `Open Editors` (kept
+  separate from relative allowlist entries in `searchScan`) so duplicate folder
+  display names or folder/subdirectory prefix overlaps never leak closed or
+  wrong-root files (`B2`/`C3-D4`). Non-regex searches outside `Code only` parse
   structured tokens (`tag:`, `status:`, `ticket:`, `parent:`, `group:`, `kind:`,
   `heading:`, `task:`, 19 known YAML keys, and custom frontmatter keys scanned
   across up to 200 Markdown docs), with `stripTokenSpans()` leaving no stray
@@ -144,15 +149,25 @@ confirmed product decisions (`Q1`–`Q6`).
   per-line Replace buttons/menu entries apply immediately without a modal (`Q1`)
   and preserve remaining `dismissedFiles` and `dismissedLines` across the
   post-replace refresh (`Q2`). Every open or disk file is guarded by
-  `textMark()`; clean open tabs record `backend.historyKeep(at)` before
+  `textMark()` (with `forPath()` normalizing relative slashes and realpath
+  `fileKey` across Linux/macOS/Windows symlinked workspaces so partial
+  `linesByPath` replaces never widen, `C3-D6`); clean open tabs record
+  `backend.historyKeep(at)` (firing local and peer `historyChanged`) before
   undoable `replaceInModel()` + `save(at, { format: false })`; dirty tabs and
-  untitled buffers (`isUntitled(at)`, `B7`) are edited in Monaco and left
-  unsaved with a `"Save all"` toast action; closed files route through locked
-  `backend.replace()` which keeps history before atomic write and notifies
-  `historyChanged.fire()` (`B10`). Workspace resets track `workspaceKey()` and
-  prune hits from removed secondary roots (including unmounted `F4` stepping,
-  `B9`/`C2-D3`), while live Primary promotions preserve active hits and clear
-  stale `ticketScopeKey` chips (`C2-D8`).
+  untitled buffers (`isUntitled(at)`, `B7`) are edited in Monaco (re-checking
+  Read-Only and folder membership after confirmation, `C3-D2`) and left unsaved
+  with a `"Save all"` toast action; closed files route through locked
+  `backend.replace()` which re-verifies confinement, Read-Only, and open
+  workspace state inside `ws.alone`'s write callback (`C3-D2`), keeps history
+  before atomic write, notifies `historyChanged.fire()` (`B10`), and broadcasts
+  both `fileChanged` and `historyChanged` to sibling browser tabs via
+  `Host.emitPeer` (`C3-D3`). Workspace resets track `workspaceResetEpoch()` and
+  `workspaceKey()`, clear queued `request`s, isolate `replaceBusy` ownership via
+  monotonic `replaceToken` (`C3-D1`), snapshot `WorkspaceCollection.searchScan`
+  folders against concurrent removal/close (`C3-D7`), and prune hits from
+  removed secondary roots (including unmounted `F4` stepping, `B9`/`C2-D3`),
+  while live Primary promotions preserve active hits and clear stale
+  `ticketScopeKey` chips (`C2-D8`).
 
 ---
 
@@ -178,12 +193,12 @@ are linked below rather than duplicated.
 | `CTR-01` | Pattern & replace | `searchPattern.ts` | Shared `searchPattern`, `matchesOn`, `replacementFor`, `becomesFound`, `replaceIn`/`Searched`. |
 | `CTR-02` | No UI regex exec | Window isolation | `Search.tsx` never compiles/runs user regex; backend scans open buffers under budget (ADR 0021). |
 | `CTR-03` | Text mark guard | `textMark()` | Line-ending-agnostic fingerprint gates open & locked disk replace (`asSearched`) (ADR 0021). |
-| `CTR-04` | History & encoding | `alone` + `keep` | `History.keep` runs before disk/open replace; keeps encoding, EOL, mode & bin guard (0019/0021). |
-| `CTR-05` | Multi-root dedup | `WorkspaceCollection` | Shared deadline, `SEARCH_LIMIT`, `seenKeys` dedup, independent inc/exc & RO refusal (0056). |
+| `CTR-04` | History & encoding | `alone` + `keep` | `History.keep` + peer `historyChanged` + TOCTOU `alone` guard; keeps enc/EOL/mode/bin (0019). |
+| `CTR-05` | Multi-root dedup | `WorkspaceCollection` | Shared deadline, `SEARCH_LIMIT`, `seenKeys` dedup, snapshot scan, abs paths & RO refusal (0056). |
 | `CTR-06` | Safe Docs spans | `menuBar.ts` | `protectedMarkdownSpans` (BOM/template-safe), `overlapsProtectedSpan`, `replaceSafeInText`. |
 | `CTR-07` | Result rendering | `searchLines.ts` | `byLine`, `segments`, `markedColumns`, `buildSearchTree`, `stepResultKey`, `resolveSearchQuery`. |
 | `CTR-08` | `createAsyncQuery` | `asyncQuery.ts` | Explicit `loading` (sync `awaited` + `setBegun(undefined)`), `error`, `latest`, `seq`, `mutate`. |
-| `CTR-09` | Search RPC API | `BackendApi` (4) | `search`, `searchScan(q, opts, open?)`, `replace(q, rep, opts, paths)`, `historyKeep(path)`. |
+| `CTR-09` | Search RPC API | `BackendApi` (4) | `search`, `searchScan`, `replace`, `historyKeep` RPCs + peer `fileChanged`/`historyChanged`. |
 | `CTR-10` | Source invariants | Guard tests (8) | Preserves `Search.tsx` source contracts in `pass4Main*`, `pass3Mediums*`, `r8a*`, `solid2*`. |
 | `CTR-11` | A11y & 27-theme AA | ARIA + `>=4.5:1` | `role="search"`/`tree`/`alert`/`status`, `aria-pressed` chips, strike+underline, 27-theme AA. |
 | `CTR-12` | Public boundary | `AGENTS.md` | No work STARLIMS code, deployment hosts, staff names, opencode transcripts, or secrets. |
@@ -250,7 +265,7 @@ Lifecycle states (`STATE-*`) and error/recovery paths (`ERR-*`).
 | `STATE-02` | Busy / scanning | Progress bar | Shows indeterminate bar (`prefers-reduced-motion` static), blocks Replace, drops stale runs. |
 | `STATE-03` | Complete / empty | Count or empty msg | Shows count + scope tails, `Restore N` if all dismissed, or `Clear filters` when narrowed. |
 | `STATE-04` | Panel hide / show | State preserved | Query, replacement, results, toggles & file globs survive switching sidebar panels. |
-| `STATE-05` | Workspace switch | Full state reset | Resets on `workspaceKey()` change; prunes hits/marks from removed secondary roots. |
+| `STATE-05` | Workspace switch | Full state reset | Resets on `workspaceResetEpoch`/key change & clears queued request; prunes removed secondary roots. |
 | `STATE-06` | Dirty / untitled | Editor text used | Batches via `openBatches`, skips disk copy, edits Monaco & leaves dirty/untitled unsaved. |
 | `STATE-07` | Clean open tab | Undoable + saved | Calls `historyKeep`, applies 1 undo step via `replaceInModel`, saves `{ format: false }`. |
 | `STATE-08` | Async race / close | Stale reply dropped | Sequence counters (`latest`, `placesSeq`, `safeCacheSeq`, `asyncQuery`) drop late replies. |
@@ -284,13 +299,17 @@ Append-only log of changes from the initial living spec.
 | `2026-12-06` | C2 Pass 2 P2-D1 | — | Recover focus to #search-input via onFlush when transient status/chip controls unmount or disable. |
 | `2026-12-06` | C2 Pass 3–4 D1 | — | Prevent mousedown focus steal on hover row buttons & recover focus on inline Dismiss/Replace. |
 | `2026-12-06` | Cycle 2 QA PASS | — | Fresh qa-evaluator PASS (62/62) on Bun 1.4.4, Solid 2 live mounts & 6-pt Chrome (0 defects). |
+| `2026-12-13` | C3 Pass 1 D1–D9 | — | Epoch resets, TOCTOU RO/alone, peer history, abs paths, .git/symlink, Linux forPath & Mac Option. |
+| `2026-12-13` | C3 Pass 2 P2-D1..3 | — | Prune removed-folder open/in-flight hits, guard reveal import, re-check writeNow/atomicWriteFile. |
+| `2026-12-13` | C3 Pass 3 P3-D1..2 | — | Open hard-links without O_TRUNC before check/truncate+write; final post-await searchScan filter. |
+| `2026-12-13` | Cycle 3 QA PASS | — | Fresh qa-evaluator Pass 4 PASS (62/62) on Bun 1.4.4, 18-file CI sweep & 6-pt + 2-tab Chrome. |
 
 ---
 
 ## 6. Verification & Traceability
 
-Default-FAIL traceability matrix verified via Phase 2 deterministic test backing
-and Phase 3 fresh-context `qa-evaluator` Pass 2 (`PASS`, 62/62).
+Default-FAIL traceability matrix verified via deterministic test backing and
+fresh-context `qa-evaluator` Cycle 3 Pass 4 (`PASS`, 62/62).
 
 | ID | Status | Layer | Proof / note |
 | --- | --- | --- | --- |

@@ -2,11 +2,12 @@
 // pairwise knob matrix, and seeded state-machine assurance tests for
 // Source Control & Review (docs/features/source-control-and-review.md).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createBackend, type Host } from "../src/bun/backend";
-import { Git, gitEnv, isSafeRepoPath, isSafeStashRef } from "../src/bun/git";
+import { containsOwnRepository, Git, gitEnv, isSafeRepoPath, isSafeStashRef, NESTED_REPO_SCAN_LIMITS, scanOwnRepositories } from "../src/bun/git";
+import { startWebHost } from "../src/bun/web";
 import {
 	GIT_ACTIONS,
 	branchLabel,
@@ -1087,4 +1088,662 @@ describe("Deterministic seeded state machines", () => {
 			}
 		}
 	});
+});
+
+// =============================================================================
+// 6. Cycle 3 Adversarial QA Ratchets (C3-1, C3-2, C3-3, C3-4, C3-5, C3-9, C3-11)
+// =============================================================================
+describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & reviewFlow)", () => {
+	test.skipIf(!hasGit)("[REQ-03][REQ-06][CTR-03][CTR-06][ERR-06] C3-1: containsOwnRepository & gitDiscard fail closed when nested-repo scan is truncated (depth, entries, unreadable dir)", async () => {
+		const { root, runGit } = initRepo("c3-1-fail-closed");
+		writeFileSync(join(root, "base.ssl"), ":RETURN 1;\n");
+		runGit("add", "-A");
+		runGit("commit", "-m", "init");
+
+		// 1. Deeply nested repo past default maxDepth (12) inside an untracked folder
+		let deepDir = join(root, "deep-vendor");
+		for (let i = 0; i <= NESTED_REPO_SCAN_LIMITS.maxDepth; i++) {
+			deepDir = join(deepDir, `d${i}`);
+		}
+		mkdirSync(join(deepDir, ".git"), { recursive: true });
+		writeFileSync(join(deepDir, "keep.ssl"), ":RETURN 42;\n");
+
+		const deepParent = join(root, "deep-vendor");
+		expect(scanOwnRepositories(deepParent).truncated).toBe(true);
+		expect(containsOwnRepository(deepParent)).toBe(true);
+
+		// 2. Entry-cap truncation with zero found repos still fails closed
+		const wideDir = join(root, "wide-dir");
+		mkdirSync(wideDir, { recursive: true });
+		for (let i = 0; i < 6; i++) mkdirSync(join(wideDir, `sub-${i}`));
+		expect(scanOwnRepositories(wideDir, { maxEntries: 2 })).toEqual({ repos: [], truncated: true });
+		expect(containsOwnRepository(wideDir, 12, 2)).toBe(true);
+
+		const trashed: string[] = [];
+		const backend = createBackend(
+			makeHost({
+				trash: async (p) => {
+					trashed.push(p);
+				},
+			}),
+			root,
+		);
+		await backend.ready;
+		try {
+			await expect(backend.api.gitDiscard(deepParent)).rejects.toThrow(/nested git repositories|repository of its own/i);
+			expect(trashed).toEqual([]);
+			expect(existsSync(join(deepDir, ".git"))).toBe(true);
+
+			// 3. Unreadable child directory (0o000) & readable non-searchable 0o444 dir holding a `.git` file (C3-P2-3, POSIX non-root): fail closed
+			if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+				const unreadableParent = join(root, "locked-vendor");
+				const lockedChild = join(unreadableParent, "secret");
+				mkdirSync(join(lockedChild, ".git"), { recursive: true });
+				chmodSync(lockedChild, 0o000);
+				try {
+					expect(scanOwnRepositories(unreadableParent).truncated).toBe(true);
+					expect(containsOwnRepository(unreadableParent)).toBe(true);
+					await expect(backend.api.gitDiscard(unreadableParent)).rejects.toThrow(/nested git repositories|repository of its own/i);
+					expect(trashed).toEqual([]);
+				} finally {
+					chmodSync(lockedChild, 0o755);
+				}
+
+				const parent444 = join(root, "vendor-444");
+				const worktree444 = join(parent444, "sub-worktree");
+				mkdirSync(worktree444, { recursive: true });
+				writeFileSync(join(worktree444, ".git"), "gitdir: ../elsewhere\n");
+				chmodSync(worktree444, 0o444);
+				try {
+					expect(scanOwnRepositories(worktree444).truncated).toBe(true);
+					expect(containsOwnRepository(worktree444)).toBe(true);
+					expect(scanOwnRepositories(parent444).truncated).toBe(true);
+					expect(containsOwnRepository(parent444)).toBe(true);
+					await expect(backend.api.gitDiscard(worktree444)).rejects.toThrow(/nested git repositories|repository of its own/i);
+					await expect(backend.api.gitDiscard(parent444)).rejects.toThrow(/nested git repositories|repository of its own/i);
+					expect(trashed).toEqual([]);
+				} finally {
+					chmodSync(worktree444, 0o755);
+				}
+			}
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test.skipIf(!hasGit)("[ERR-06][CTR-03][CTR-05][CTR-06][REQ-04][REQ-05][REQ-06][REQ-07][REQ-08][REQ-09] C3-2: queued Git mutations and gitDiscard re-verify RO/closed state inside locks & reject root pathspecs", async () => {
+		const { root: monoTop, runGit } = initRepo("c3-2-toctou-mono");
+		const pkgA = join(monoTop, "pkgA");
+		const pkgB = join(monoTop, "pkgB");
+		mkdirSync(pkgA, { recursive: true });
+		mkdirSync(pkgB, { recursive: true });
+		const fileA = join(pkgA, "a.ssl");
+		const fileB = join(pkgB, "b.ssl");
+		writeFileSync(fileA, "v1\n");
+		writeFileSync(fileB, "b1\n");
+		runGit("add", "-A");
+		runGit("commit", "-m", "initial");
+		runGit("branch", "feat/other");
+
+		const plainInitDir = join(rootTmp, "c3-2-init-dir");
+		mkdirSync(plainInitDir, { recursive: true });
+
+		const backend = createBackend(makeHost(), [pkgA, pkgB]);
+		await backend.ready;
+		const capture = <T>(p: Promise<T>): Promise<{ ok: true; value: T } | { ok: false; err: Error }> =>
+			p.then(
+				(value) => ({ ok: true as const, value }),
+				(e: any) => ({ ok: false as const, err: e instanceof Error ? e : new Error(String(e)) }),
+			);
+		try {
+			// 1. Root pathspecs are rejected on gitStage and gitUnstage
+			await expect(backend.api.gitStage([pkgA])).rejects.toThrow(/cannot stage a workspace root folder/i);
+			await expect(backend.api.gitUnstage([pkgA])).rejects.toThrow(/cannot unstage a workspace root folder/i);
+
+			// 2. Direct Git FIFO pre-spawn guard check: guard runs inside `this.last` AFTER earlier git cmd finishes, BEFORE spawning
+			const directGit = new Git(pkgA);
+			try {
+				await directGit.status();
+				writeFileSync(fileA, "v1b\n");
+				let lockedInsideFifo = false;
+				const firstInFifo = directGit.recentLog(25);
+				const secondInFifo = capture(
+					directGit.stage([fileA], () => {
+						if (lockedInsideFifo) throw new Error('"pkgB" is marked read-only. Unlock the folder to stage changes.');
+					}),
+				);
+				// Flip lock while firstInFifo is occupying `this.last` so secondInFifo's guard runs right before spawn!
+				lockedInsideFifo = true;
+				await firstInFifo;
+				const secondRes = await secondInFifo;
+				expect(secondRes.ok).toBe(false);
+				if (!secondRes.ok) expect(secondRes.err.message).toMatch(/read-only/i);
+				expect((await directGit.status())!.files.some((f) => f.staged)).toBe(false);
+			} finally {
+				directGit.dispose();
+			}
+
+			// Warm up repo discovery so `top` is cached
+			await backend.api.gitStatus(pkgA);
+
+			// 3. TOCTOU inside ws.alone for gitDiscard: hold ws.alone via write, queue gitDiscard, lock sibling pkgB RO
+			writeFileSync(fileA, "v2\n");
+			const writeProm = backend.api.write(fileA, "v3-saved\n");
+			const discardProm = capture(backend.api.gitDiscard(fileA));
+			await backend.api.setWorkspaceFolderOptions(pkgB, { readOnly: true });
+			await writeProm;
+			const discardRes = await discardProm;
+			expect(discardRes.ok).toBe(false);
+			if (!discardRes.ok) expect(discardRes.err.message).toMatch(/read-only/i);
+			expect(readFileSync(fileA, "utf8")).toBe("v3-saved\n");
+
+			// Unlock pkgB for FIFO-queued Git mutation TOCTOU checks
+			await backend.api.setWorkspaceFolderOptions(pkgB, { readOnly: false });
+
+			// 4. TOCTOU inside Git FIFO queue for gitStage, gitUnstage, gitCommit, gitCheckout, gitStash
+			const blockerStatus = backend.api.gitRecentLog(25, pkgA);
+			const queuedStage = capture(backend.api.gitStage([fileA]));
+			const queuedCheckout = capture(backend.api.gitCheckout("feat/other", pkgA));
+			const queuedStash = capture(backend.api.gitStash("push", "wip", pkgA));
+			const queuedCommit = capture(backend.api.gitCommit("should fail", pkgA));
+			// Let pre-checks resolve via cached repository() so mutations actually queue behind `blockerStatus` in Git's FIFO
+			await Promise.resolve();
+			await Promise.resolve();
+			await backend.api.setWorkspaceFolderOptions(pkgB, { readOnly: true });
+
+			await blockerStatus;
+			const stageRes = await queuedStage;
+			expect(stageRes.ok).toBe(false);
+			if (!stageRes.ok) expect(stageRes.err.message).toMatch(/read-only/i);
+			const commitRes = await queuedCommit;
+			expect(commitRes.ok).toBe(false);
+			if (!commitRes.ok) expect(commitRes.err.message).toMatch(/read-only/i);
+			const coOut = await queuedCheckout;
+			expect(coOut.ok).toBe(true);
+			if (coOut.ok) {
+				expect(coOut.value.ok).toBe(false);
+				expect(coOut.value.message).toMatch(/read-only/i);
+			}
+			const stOut = await queuedStash;
+			expect(stOut.ok).toBe(true);
+			if (stOut.ok) {
+				expect(stOut.value.ok).toBe(false);
+				expect(stOut.value.message).toMatch(/read-only/i);
+			}
+
+			// Verify fileA was NOT staged and branch did NOT change
+			const stAfter = (await backend.api.gitStatus(pkgA))!;
+			expect(stAfter.branch).toBe("main");
+			expect(stAfter.files.some((f) => f.staged)).toBe(false);
+
+			// Stage cleanly while writable, then test queued gitUnstage TOCTOU
+			await backend.api.setWorkspaceFolderOptions(pkgB, { readOnly: false });
+			await backend.api.gitStage([fileA]);
+			const blocker2 = backend.api.gitRecentLog(25, pkgA);
+			const queuedUnstage = capture(backend.api.gitUnstage([fileA]));
+			await Promise.resolve();
+			await Promise.resolve();
+			await backend.api.setWorkspaceFolderOptions(pkgB, { readOnly: true });
+			await blocker2;
+			const unstageRes = await queuedUnstage;
+			expect(unstageRes.ok).toBe(false);
+			if (!unstageRes.ok) expect(unstageRes.err.message).toMatch(/read-only/i);
+			expect((await backend.api.gitStatus(pkgA))!.files.some((f) => f.staged === "modified")).toBe(true);
+
+			// 5. gitInit TOCTOU when folder becomes read-only while queued
+			await backend.api.addWorkspaceFolder(plainInitDir);
+			const blockerInit = backend.api.gitStatus(plainInitDir);
+			const queuedInit = capture(backend.api.gitInit(plainInitDir));
+			await Promise.resolve();
+			await Promise.resolve();
+			await backend.api.setWorkspaceFolderOptions(plainInitDir, { readOnly: true });
+			await blockerInit;
+			const initOut = await queuedInit;
+			expect(initOut.ok).toBe(true);
+			if (initOut.ok) {
+				expect(initOut.value.ok).toBe(false);
+				expect(initOut.value.message).toMatch(/read-only/i);
+			}
+			expect(existsSync(join(plainInitDir, ".git"))).toBe(false);
+
+			// 5b. C3-P2-4 (POSIX): symlinked-subdir sibling outside lexical repo tree added RO live while mutation is queued in FIFO
+			if (process.platform !== "win32") {
+				await backend.api.removeWorkspaceFolder(pkgB);
+				await backend.api.gitUnstage([fileA]);
+				const outsideDir = join(rootTmp, "c3-p2-4-outside");
+				mkdirSync(outsideDir, { recursive: true });
+				const linkPkgB = join(outsideDir, "link-pkgB");
+				symlinkSync(pkgB, linkPkgB, "dir");
+
+				const slowBin = join(rootTmp, "c3-p2-4-slow-git");
+				mkdirSync(slowBin, { recursive: true });
+				const realGitPath = Bun.which("git")!;
+				const shimPath = join(slowBin, "git");
+				writeFileSync(
+					shimPath,
+					`#!/bin/sh\nif [ "$4" = "log" ] || [ "$5" = "log" ] || [ "$6" = "log" ] || [ "$7" = "log" ]; then sleep 0.08; fi\nexec "${realGitPath}" "$@"\n`,
+				);
+				chmodSync(shimPath, 0o755);
+				const prevPath = process.env.PATH;
+				try {
+					process.env.PATH = `${slowBin}:${prevPath ?? ""}`;
+					const blockerLog = backend.api.gitRecentLog(5, pkgA);
+					const queuedSymlinkStage = capture(backend.api.gitStage([fileA]));
+					await Promise.resolve();
+					await Promise.resolve();
+					// Add symlinked-subdir sibling RO while `queuedSymlinkStage` is waiting in Git's FIFO (peekTop undefined on new sibling!)
+					await backend.api.addWorkspaceFolder(linkPkgB, { readOnly: true });
+					await blockerLog;
+					const symlinkStageRes = await queuedSymlinkStage;
+					expect(symlinkStageRes.ok).toBe(false);
+					if (!symlinkStageRes.ok) expect(symlinkStageRes.err.message).toMatch(/read-only/i);
+					expect((await backend.api.gitStatus(pkgA))!.files.some((f) => f.staged)).toBe(false);
+				} finally {
+					if (prevPath === undefined) delete process.env.PATH;
+					else process.env.PATH = prevPath;
+				}
+			}
+
+			// 6. Closed workspace rejects all Git RPCs cleanly
+			await backend.api.closeWorkspace();
+			expect(await backend.api.gitStatus()).toBeNull();
+			expect(await backend.api.gitRepos()).toEqual([]);
+			expect((await backend.api.gitInit()).ok).toBe(false);
+			expect((await backend.api.gitCheckout("main")).ok).toBe(false);
+			expect((await backend.api.gitStash("list")).ok).toBe(false);
+			await expect(backend.api.gitStage([fileA])).rejects.toThrow(/no workspace open/i);
+			await expect(backend.api.gitCommit("x")).rejects.toThrow(/no workspace open/i);
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test.skipIf(!hasGit)("[REQ-01][REQ-04][REQ-05][REQ-06][REQ-08][REQ-09][CTR-09] C3-3: shared web host broadcasts gitChanged peer events to sibling tabs without self-echo", async () => {
+		const { root, runGit } = initRepo("c3-3-peer-sync");
+		const f = join(root, "app.ssl");
+		writeFileSync(f, ":RETURN 1;\n");
+		runGit("add", "-A");
+		runGit("commit", "-m", "initial");
+		runGit("branch", "feat/peer");
+
+		const distDir = join(rootTmp, "c3-3-dist");
+		mkdirSync(distDir, { recursive: true });
+		writeFileSync(join(distDir, "index.html"), "<!doctype html><html><head></head><body>ok</body></html>");
+
+		const host = startWebHost({ port: 0, dist: distDir, folder: root, quit: () => {} });
+		await host.backend.ready;
+		const token = host.token;
+		expect(token.length).toBeGreaterThan(0);
+		const origin = `http://127.0.0.1:${host.server.port}`;
+
+		const openWs = async () => {
+			const wsUrl = `ws://127.0.0.1:${host.server.port}/backend?token=${encodeURIComponent(token)}`;
+			const ws = new WebSocket(wsUrl, { headers: { Origin: origin } } as any);
+			const events: { event: string; payload: any }[] = [];
+			const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+			let nextId = 1;
+			await new Promise<void>((res, rej) => {
+				ws.addEventListener("open", () => res(), { once: true });
+				ws.addEventListener("error", () => rej(new Error("ws open failed")), { once: true });
+			});
+			ws.addEventListener("message", (ev) => {
+				const msg = JSON.parse(String(ev.data));
+				if (typeof msg.id === "number") {
+					const p = pending.get(msg.id);
+					if (!p) return;
+					pending.delete(msg.id);
+					if ("error" in msg) p.reject(new Error(msg.error));
+					else p.resolve(msg.result);
+				} else if (msg.event) {
+					events.push({ event: msg.event, payload: msg.payload });
+				}
+			});
+			const call = (method: string, ...args: unknown[]) =>
+				new Promise<any>((res, rej) => {
+					const id = nextId++;
+					pending.set(id, { resolve: res, reject: rej });
+					ws.send(JSON.stringify({ id, method, args }));
+				});
+			return { ws, events, call };
+		};
+
+		const tab1 = await openWs();
+		const tab2 = await openWs();
+		try {
+			const waitForPeerEvent = async (pred: (e: { event: string; payload: any }) => boolean) => {
+				const deadline = Date.now() + 3000;
+				while (Date.now() < deadline) {
+					const hit = tab2.events.find(pred);
+					if (hit) return hit;
+					await Bun.sleep(15);
+				}
+				throw new Error(`Timed out waiting for peer event; saw: ${JSON.stringify(tab2.events)}`);
+			};
+
+			// 1. gitStage from tab1 -> tab2 gets gitChanged, tab1 gets zero self-echo
+			writeFileSync(f, ":RETURN 2;\n");
+			tab1.events.length = 0;
+			tab2.events.length = 0;
+			await tab1.call("gitStage", [f]);
+			await waitForPeerEvent((e) => e.event === "gitChanged" && !e.payload.diskChanged);
+			expect(tab1.events.filter((e) => e.event === "gitChanged")).toEqual([]);
+
+			// 2. gitUnstage from tab1 -> tab2 gets gitChanged
+			tab1.events.length = 0;
+			tab2.events.length = 0;
+			await tab1.call("gitUnstage", [f]);
+			await waitForPeerEvent((e) => e.event === "gitChanged" && !e.payload.diskChanged);
+			expect(tab1.events.filter((e) => e.event === "gitChanged")).toEqual([]);
+
+			// 3. gitStage + gitCommit from tab1 -> tab2 gets gitChanged
+			await tab1.call("gitStage", [f]);
+			tab1.events.length = 0;
+			tab2.events.length = 0;
+			await tab1.call("gitCommit", "peer sync commit", root);
+			await waitForPeerEvent((e) => e.event === "gitChanged");
+			expect(tab1.events.filter((e) => e.event === "gitChanged")).toEqual([]);
+
+			// 4. gitCheckout from tab1 -> tab2 gets gitChanged with diskChanged: true
+			tab1.events.length = 0;
+			tab2.events.length = 0;
+			const co = await tab1.call("gitCheckout", "feat/peer", root);
+			expect(co.ok).toBe(true);
+			await waitForPeerEvent((e) => e.event === "gitChanged" && e.payload.diskChanged === true);
+			expect(tab1.events.filter((e) => e.event === "gitChanged")).toEqual([]);
+
+			// 5. gitStash push & pop -> tab2 gets gitChanged with diskChanged: true
+			writeFileSync(f, ":RETURN 3;\n");
+			tab1.events.length = 0;
+			tab2.events.length = 0;
+			expect((await tab1.call("gitStash", "push", "peer wip", root)).ok).toBe(true);
+			await waitForPeerEvent((e) => e.event === "gitChanged" && e.payload.diskChanged === true);
+			tab2.events.length = 0;
+			expect((await tab1.call("gitStash", "pop", undefined, root)).ok).toBe(true);
+			await waitForPeerEvent((e) => e.event === "gitChanged" && e.payload.diskChanged === true);
+
+			// 6. gitDiscard -> tab2 gets gitChanged with diskChanged: true and path
+			tab1.events.length = 0;
+			tab2.events.length = 0;
+			await tab1.call("gitDiscard", f);
+			await waitForPeerEvent((e) => e.event === "gitChanged" && e.payload.diskChanged === true && e.payload.path === f);
+			expect(tab1.events.filter((e) => e.event === "gitChanged")).toEqual([]);
+		} finally {
+			tab1.ws.close();
+			tab2.ws.close();
+			host.stop();
+		}
+	}, 30_000);
+
+	test.skipIf(!hasGit)("[REQ-19][STATE-08][ERR-01] C3-4: removing a Secondary folder during in-flight gitRepos() never emits a ghost disposed-helper error", async () => {
+		const { root: repoA, runGit: gitA } = initRepo("c3-4-repoA");
+		const { root: repoB, runGit: gitB } = initRepo("c3-4-repoB");
+		writeFileSync(join(repoA, "a.ssl"), ":RETURN 1;\n");
+		gitA("add", "-A");
+		gitA("commit", "-m", "init A");
+		writeFileSync(join(repoB, "b.ssl"), ":RETURN 2;\n");
+		gitB("add", "-A");
+		gitB("commit", "-m", "init B");
+
+		const backend = createBackend(makeHost(), [repoA, repoB]);
+		await backend.ready;
+		try {
+			// Fire gitRepos() and remove repoB concurrently across multiple races
+			for (let round = 0; round < 3; round++) {
+				if (round > 0) await backend.api.addWorkspaceFolder(repoB);
+				const reposProm = backend.api.gitRepos();
+				const removeProm = backend.api.removeWorkspaceFolder(repoB);
+				const [repos] = await Promise.all([reposProm, removeProm]);
+				expect(repos.some((r) => r.root === repoB)).toBe(false);
+				expect(repos.some((r) => Boolean(r.error))).toBe(false);
+				expect(repos.some((r) => r.root === repoA && r.status !== null)).toBe(true);
+			}
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-14][REQ-16][CTR-08][STATE-09] C3-5: reviewFlow.close() cancels in-flight replace prompt and queued opens so stale workspace reviews never resurface", async () => {
+		type R = { id: string; title: string; onAccept: () => void; onReject: () => void };
+		const slot: { cur: R | null } = { cur: null };
+		let resolveChoose!: (v: string | null) => void;
+		const rejected: string[] = [];
+
+		const flow = reviewFlow<R>({
+			current: () => slot.cur,
+			show: (r) => {
+				slot.cur = r;
+			},
+			choose: () =>
+				new Promise<string | null>((res) => {
+					resolveChoose = res;
+				}),
+			fail: () => {},
+		});
+
+		const makeRev = (id: string): R => ({
+			id,
+			title: id,
+			onAccept: () => {},
+			onReject: () => rejected.push(id),
+		});
+
+		expect(await flow.open(makeRev("R1"))).toBe(true);
+		expect(slot.cur?.id).toBe("R1");
+
+		// Start R2 (pauses on Replace modal) and queue R3 behind it
+		const openR2 = flow.open(makeRev("R2"));
+		const openR3 = flow.open(makeRev("R3"));
+		await Promise.resolve();
+
+		// Workspace switch force-closes review while R2 prompt & R3 queue are pending
+		flow.close();
+		expect(slot.cur).toBeNull();
+		expect(rejected).toEqual(["R1"]);
+
+		// Now stale modal resolves with REPLACE — neither R2 nor R3 may appear!
+		resolveChoose("Replace");
+		expect(await openR2).toBe(false);
+		expect(await openR3).toBe(false);
+		expect(slot.cur).toBeNull();
+
+		// A fresh review opened AFTER workspace switch still opens cleanly
+		expect(await flow.open(makeRev("R4"))).toBe(true);
+		expect(slot.cur?.id).toBe("R4");
+	});
+
+	test.skipIf(!hasGit)("[ERR-01][ERR-02][ERR-10][STATE-02] C3-9: Git.repository() propagates dispose, timeout, and missing-git failures instead of caching null", async () => {
+		const { root, runGit } = initRepo("c3-9-repo-errors");
+		writeFileSync(join(root, "a.ssl"), ":RETURN 1;\n");
+		runGit("add", "-A");
+		runGit("commit", "-m", "init");
+
+		// 1. Mid-flight dispose during repository() rejects instead of returning null
+		const gDispose = new Git(root);
+		const pStatus = gDispose.status();
+		gDispose.dispose();
+		await expect(pStatus).rejects.toThrow(/disposed/i);
+
+		// 2. Deterministic timeout during repository() (C3-P2-2): slow fake git shim guarantees rev-parse times out & does NOT cache null
+		if (process.platform !== "win32") {
+			const slowBin = join(rootTmp, "c3-9-slow-bin");
+			mkdirSync(slowBin, { recursive: true });
+			const shim = join(slowBin, "git");
+			writeFileSync(shim, "#!/bin/sh\nsleep 0.25\n");
+			chmodSync(shim, 0o755);
+			const prevPath = process.env.PATH;
+			const gTimeout = new Git(root, 40);
+			try {
+				process.env.PATH = `${slowBin}:${prevPath ?? ""}`;
+				await expect(gTimeout.repository()).rejects.toThrow(/timed out/i);
+				expect(gTimeout.peekTop()).toBeUndefined();
+			} finally {
+				if (prevPath === undefined) delete process.env.PATH;
+				else process.env.PATH = prevPath;
+			}
+			// Same Git instance recovers cleanly once normal git is back on PATH (no poisoned null cache)
+			try {
+				const top = await gTimeout.repository();
+				expect(top).not.toBeNull();
+				expect(realpathSync.native(top!)).toBe(realpathSync.native(root));
+			} finally {
+				gTimeout.dispose();
+			}
+		}
+
+		// 3. Missing git binary (POSIX PATH pointing to empty dir, avoiding _PATH_DEFPATH fallback on empty string) rejects instead of masquerading as non-repo (ERR-01)
+		if (process.platform !== "win32") {
+			const emptyBin = join(rootTmp, "c3-9-empty-bin");
+			mkdirSync(emptyBin, { recursive: true });
+			const prevPath = process.env.PATH;
+			const gNoGit = new Git(root);
+			try {
+				process.env.PATH = emptyBin;
+				await expect(gNoGit.status()).rejects.toThrow();
+				// Must NOT have cached null: once PATH is restored, the same Git instance succeeds!
+				expect(gNoGit.peekTop()).toBeUndefined();
+			} finally {
+				if (prevPath === undefined) delete process.env.PATH;
+				else process.env.PATH = prevPath;
+			}
+			try {
+				const st = await gNoGit.status();
+				expect(st).not.toBeNull();
+				expect(st!.branch).toBe("main");
+			} finally {
+				gNoGit.dispose();
+			}
+		}
+	}, 30_000);
+
+	test.skipIf(!hasGit || process.platform === "win32")("[CTR-03][REQ-01][REQ-04][REQ-06][ERR-06] C3-11: symlinked-ancestor workspace root (macOS /var -> /private/var pattern) deduplicates shared repo, enforces RO, and runs stage/unstage/discard cleanly", async () => {
+		const realContainer = join(rootTmp, "c3-11-real");
+		const linkContainer = join(rootTmp, "c3-11-link");
+		mkdirSync(realContainer, { recursive: true });
+		symlinkSync(realContainer, linkContainer, "dir");
+
+		const repoReal = join(realContainer, "mono");
+		mkdirSync(repoReal, { recursive: true });
+		const run = (...args: string[]) => {
+			const r = Bun.spawnSync(["git", "-C", repoReal, ...args], { env: { ...process.env, ...gitIdentity } });
+			if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+		};
+		run("init", "-q");
+		run("symbolic-ref", "HEAD", "refs/heads/main");
+		run("config", "core.autocrlf", "false");
+		run("config", "commit.gpgsign", "false");
+
+		const pkgAReal = join(repoReal, "pkgA");
+		const pkgBReal = join(repoReal, "pkgB");
+		mkdirSync(pkgAReal, { recursive: true });
+		mkdirSync(pkgBReal, { recursive: true });
+		writeFileSync(join(pkgAReal, "a.ssl"), "v1\n");
+		writeFileSync(join(pkgBReal, "b.ssl"), "b1\n");
+		run("add", "-A");
+		run("commit", "-m", "init");
+
+		const pkgALink = join(linkContainer, "mono", "pkgA");
+		const pkgBLink = join(linkContainer, "mono", "pkgB");
+		const fileALink = join(pkgALink, "a.ssl");
+
+		const backend = createBackend(makeHost(), [pkgALink, pkgBLink]);
+		await backend.ready;
+		try {
+			await backend.api.setWorkspaceFolderOptions(pkgBLink, { readOnly: true });
+			const repos = await backend.api.gitRepos();
+			// Both symlinked sibling folders deduplicate into 1 shared repo and inherit RO lock
+			expect(repos.length).toBe(1);
+			expect(repos[0]!.readOnly).toBe(true);
+			expect(repos[0]!.folderRoots?.length).toBe(2);
+
+			// resolveRepoTarget matches the real repoTop as well as symlinked folder root
+			expect(await backend.api.gitStatus(repoReal)).not.toBeNull();
+
+			writeFileSync(fileALink, "v2\n");
+			await expect(backend.api.gitStage([fileALink])).rejects.toThrow(/read-only/i);
+			await expect(backend.api.gitDiscard(fileALink)).rejects.toThrow(/read-only/i);
+
+			// Unlocking pkgB allows stage, unstage, and discard cleanly via symlinked paths
+			await backend.api.setWorkspaceFolderOptions(pkgBLink, { readOnly: false });
+			await backend.api.gitStage([fileALink]);
+			expect((await backend.api.gitStatus(pkgALink))!.files.some((f) => f.staged === "modified")).toBe(true);
+			await backend.api.gitUnstage([fileALink]);
+			await backend.api.gitDiscard(fileALink);
+			expect(readFileSync(fileALink, "utf8")).toBe("v1\n");
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test.skipIf(!hasGit)("[REQ-18][REQ-19][ERR-01][ERR-06][STATE-08] C3-P2-1: corrupt .git sibling or live-removed sibling never breaks mutations, repo resolution, or rename unstage on healthy repos", async () => {
+		const { root: healthyTop, runGit: gitA } = initRepo("c3-p2-1-healthy");
+		const healthySub = join(healthyTop, "app");
+		mkdirSync(healthySub, { recursive: true });
+		const fileA = join(healthySub, "ok.ssl");
+		const outsideOld = join(healthyTop, "old.ssl");
+		writeFileSync(fileA, ":RETURN 1;\n");
+		writeFileSync(outsideOld, ":RETURN 0;\n");
+		gitA("add", "-A");
+		gitA("commit", "-m", "initial");
+		gitA("branch", "feat/ok");
+
+		// Corrupt sibling with invalid `.git` file (causes `git rev-parse` to exit 128 with "invalid gitfile format")
+		const corruptB = join(rootTmp, "c3-p2-1-corrupt");
+		mkdirSync(corruptB, { recursive: true });
+		writeFileSync(join(corruptB, ".git"), "NOT A VALID GITFILE\n");
+
+		// Unrelated healthy sibling C to test live removal race
+		const { root: siblingC, runGit: gitC } = initRepo("c3-p2-1-siblingC");
+		writeFileSync(join(siblingC, "c.ssl"), ":RETURN 3;\n");
+		gitC("add", "-A");
+		gitC("commit", "-m", "init C");
+
+		// Place corruptB FIRST so resolveRepoTarget / resolveGitForPath / findReadOnlyBlockerForRepo all visit it before healthySub!
+		const backend = createBackend(makeHost(), [corruptB, healthySub, siblingC]);
+		await backend.ready;
+		try {
+			// 1. gitRepos isolates corruptB's error while reporting healthySub cleanly
+			const repos = await backend.api.gitRepos();
+			const badEntry = repos.find((r) => r.root === corruptB)!;
+			const goodEntry = repos.find((r) => r.root === healthySub)!;
+			expect(badEntry.error).toBeTruthy();
+			expect(goodEntry.status).not.toBeNull();
+			expect(goodEntry.error).toBeUndefined();
+
+			// 2. resolveRepoTarget(healthyTop) succeeds despite corruptB being first
+			expect(await backend.api.gitStatus(healthyTop)).not.toBeNull();
+
+			// 3. All mutating RPCs succeed on healthySub despite corruptB failing `repository()`
+			writeFileSync(fileA, ":RETURN 2;\n");
+			await backend.api.gitStage([fileA]);
+			expect((await backend.api.gitStatus(healthySub))!.files.some((f) => f.staged === "modified")).toBe(true);
+			await backend.api.gitUnstage([fileA]);
+			await backend.api.gitStage([fileA]);
+			expect(await backend.api.gitCommit("healthy commit", healthySub)).toContain("healthy commit");
+
+			writeFileSync(fileA, ":RETURN 3;\n");
+			expect((await backend.api.gitStash("push", "healthy wip", healthySub)).ok).toBe(true);
+			expect((await backend.api.gitStash("pop", undefined, healthySub)).ok).toBe(true);
+			await backend.api.gitDiscard(fileA);
+			expect(readFileSync(fileA, "utf8")).toBe(":RETURN 2;\n");
+			expect((await backend.api.gitCheckout("feat/ok", healthySub)).ok).toBe(true);
+			expect((await backend.api.gitCheckout("main", healthySub)).ok).toBe(true);
+
+			// 4. resolveGitForPath cross-subdir staged rename lookup succeeds despite corruptB being first
+			const renamedNew = join(healthySub, "moved.ssl");
+			gitA("mv", "old.ssl", "app/moved.ssl");
+			expect(await backend.api.gitBase(outsideOld, "head")).toBe(":RETURN 0;\n");
+			await backend.api.gitUnstage([renamedNew, outsideOld]);
+
+			// 5. Removing unrelated siblingC concurrently while staging on healthySub never fails healthySub
+			writeFileSync(fileA, ":RETURN 4;\n");
+			const [stageOutcome] = await Promise.all([
+				backend.api.gitStage([fileA]),
+				backend.api.removeWorkspaceFolder(siblingC),
+			]);
+			expect(stageOutcome).toBeUndefined();
+			expect((await backend.api.gitStatus(healthySub))!.files.some((f) => f.staged === "modified")).toBe(true);
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
 });

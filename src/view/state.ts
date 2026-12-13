@@ -5,6 +5,7 @@ import { createSignal, createStore, flush, onFlush, reconcile, snapshot } from "
 import { DEFAULT_SETTINGS, type Info, type KeptText, type LspState, type Project, type Settings, type SettingsPatch, type SettingsScope, type ThemeFile, type Workspace, type WorkspaceFolder } from "../shared/protocol";
 import {
 	folderForPath as findWorkspaceFolder,
+	isAbsolutePath,
 	isInsideAnyRoot,
 	isPathInReadOnlyFolder,
 	isWorkspaceFilePath,
@@ -28,7 +29,7 @@ import { getPath, SERVER_DEFAULTS } from "../shared/styleProfile";
 import { clearUriDiagnostics, diagnostics, session } from "./lsp/session";
 import { changedRanges, FORMAT_WHOLE_UP_TO, minimalReplace } from "./lsp/edits";
 import { ask, choose } from "./dialogs";
-import { closeComparison, closeReview, openReview } from "./editor/Review";
+import { closeComparison, closeReplaceableReview, closeReview, closeReviewOutsideWorkspace, currentReviewSync, openReview, resolveReviewTargetPath } from "./editor/Review";
 import { flushCurrentThread, migrateWorkspaceThreadsKey, resetChatSession, syncWorkspaceThreads } from "./agent/store";
 import { flushDebugPersistedState, migrateDebugWorkspaceKey, pruneDebugStateForWorkspace, syncDebugWorkspace } from "./debug/store";
 import { reconcileTidyWorkspace, resetTidy } from "./agent/tidy";
@@ -36,7 +37,7 @@ import { resetBuildRuns } from "./plan/buildRun";
 import { resetAssists } from "./plan/run";
 import { clearEditorViewStates } from "./editor/EditorGroup";
 import { invalidateImageCache } from "./editor/imageResolve";
-import { baseName, isInside, joinPath, plainFileError } from "../shared/paths";
+import { baseName, isInside, joinPath, plainFileError, resolvePath } from "../shared/paths";
 import { lineEnds } from "../shared/fileKind";
 import { tableTextToWrite } from "../shared/csv";
 import { isPlanPath } from "./plan/model";
@@ -963,6 +964,7 @@ async function applyLiveWorkspaceChange(
 	session.setRoot(nextWs.root, workspaceFolders(nextWs));
 
 	if (opts.closedFolder) {
+		closeReviewOutsideWorkspace(nextWs, prevPrimary);
 		// Close any clean open tabs that are no longer inside any remaining workspace folder.
 		const cur = snapshot(state);
 		for (let gi = cur.groups.length - 1; gi >= 0; gi--) {
@@ -1103,12 +1105,29 @@ export async function removeWorkspaceFolder(folderPath: string): Promise<boolean
 				if (workspaceResetEpoch() !== startEpoch) return false;
 			}
 		} else {
+			let discardedUntabbed = false;
 			for (const p of dirtyLeaving) {
 				for (let gi = snapshot(state).groups.length - 1; gi >= 0; gi--) {
 					if (snapshot(state).groups[gi]?.tabs.includes(p)) {
 						await closeTab(p, gi, { discard: true, pinned: true });
 					}
 				}
+				// Also dispose dirty non-tabbed docs (e.g. closed files edited by cross-file LSP Rename) (C3-8).
+				const stray = docs.get(p);
+				if (stray) {
+					docs.delete(p);
+					disposeDoc(stray);
+					discardedUntabbed = true;
+				}
+			}
+			if (discardedUntabbed) {
+				setState((s) => {
+					for (const p of dirtyLeaving) {
+						delete s.dirty[p];
+						delete s.conflicts[p];
+					}
+				});
+				keepUnsavedSoon(0);
 			}
 		}
 	}
@@ -1545,7 +1564,12 @@ export async function restoreTabs() {
 				}
 				if (!isInsideWorkspace(path, snapshot(state).workspace)) continue;
 				try {
-					const loaded = (await loadDoc(path, true)).path;
+					const loadedDoc = await loadDoc(path, true);
+					if (!loadedDoc) {
+						if (!isCurrent()) return;
+						continue;
+					}
+					const loaded = loadedDoc.path;
 					if (!isCurrent()) {
 						letGoIfOnlyRead(loaded);
 						return;
@@ -1674,7 +1698,12 @@ async function openKeptPending(root: string, isCurrent: () => boolean = () => wo
 		} else {
 			if (!isInsideWorkspace(kept.path, snapshot(state).workspace)) continue;
 			try {
-				path = (await loadDoc(kept.path, true)).path;
+				const loadedDoc = await loadDoc(kept.path, true);
+				if (!loadedDoc) {
+					if (!isCurrent()) return;
+					continue;
+				}
+				path = loadedDoc.path;
 			} catch {
 				continue;
 			}
@@ -2245,6 +2274,7 @@ export function newUntitled(group = snapshot(state).activeGroup, language = "pla
 	const path = `untitled:Untitled-${n}`;
 	attachUntitled(path, "", language);
 	closeComparison();
+	closeReplaceableReview();
 	setState((s) => {
 		const g = s.groups[targetGroup];
 		if (g) {
@@ -2468,10 +2498,13 @@ session.onReady(() => {
  * in a tab: it opens with the unsaved text that was kept for it, if there is any (ADR 0042). A file that is only
  * read (a definition peeked at) is read as it is on disk, and the kept text waits for its tab.
  */
-async function loadDoc(path: string, forTab = false): Promise<Doc> {
+async function loadDoc(path: string, forTab = false): Promise<Doc | null> {
 	path = canonical(path);
 	const existing = docs.get(path);
 	if (existing) return existing;
+	const startEpoch = workspaceResetEpoch();
+	const startWs = snapshot(state).workspace;
+	const startedInsideWs = Boolean(!isUntitled(path) && startWs && isInsideWorkspace(path, startWs));
 	const kept = forTab ? keptPending.get(path) : undefined;
 	let file: Awaited<ReturnType<typeof backend.read>> | null = null;
 	let unread = "";
@@ -2481,6 +2514,11 @@ async function loadDoc(path: string, forTab = false): Promise<Doc> {
 		// A file that is gone, or does not read, still has the text that was kept for it.
 		if (!kept) throw e;
 		unread = String(e?.message ?? e);
+	}
+	// Drop stale reads if a workspace reset or folder removal happened mid-read so no zombie model or stale didOpen attaches (C3-5).
+	const curWsAfter = snapshot(state).workspace;
+	if (workspaceResetEpoch() !== startEpoch || (startedInsideWs && !isInsideWorkspace(path, curWsAfter))) {
+		return null;
 	}
 	// Two callers may have asked for the same file while it was being read.
 	const known = docs.get(path);
@@ -2596,11 +2634,20 @@ setFormattingHost({
 
 /** Models for files the language server points at (peek, rename) without opening a tab. */
 session.ensureModel = async (uri) => {
-	const path = monaco.Uri.parse(uri).fsPath;
+	const startEpoch = workspaceResetEpoch();
+	const path = canonical(monaco.Uri.parse(uri).fsPath);
 	const ws = snapshot(state).workspace;
 	if (!ws || !isInsideWorkspace(path, ws)) return null;
+	const existed = docs.has(path);
 	try {
-		return (await loadDoc(path)).model;
+		const doc = await loadDoc(path);
+		if (!doc || doc.binary || doc.model.isDisposed()) return null;
+		const curWs = snapshot(state).workspace;
+		if (workspaceResetEpoch() !== startEpoch || !curWs || !isInsideWorkspace(path, curWs)) {
+			if (!existed) letGoIfOnlyRead(path);
+			return null;
+		}
+		return doc.model;
 	} catch {
 		return null;
 	}
@@ -2666,6 +2713,7 @@ export async function openFile(path: string, options: { group?: number; reveal?:
 	const group = Math.max(0, Math.min(options.group ?? curAfterRead.activeGroup, Math.max(0, curAfterRead.groups.length - 1)));
 	if (options.reveal) pendingReveal.set(path, options.reveal);
 	closeComparison();
+	closeReplaceableReview();
 	/** The tab that gave its place to this one: it was only looked at. */
 	let replaced: string | null = null as string | null;
 	// Said for as long as the editors hear of the change during the pending flush.
@@ -2886,6 +2934,7 @@ export async function closeTab(
 	const closingLastView = curNow.groups.filter((g) => g.tabs.includes(closePath)).length === 1;
 	if (closingLastView && !isUntitled(closePath)) closedTabs.push(closePath);
 	let removedGroup = false;
+	let activeChanged = false;
 	setState((s) => {
 		const g = s.groups[group];
 		if (!g) return;
@@ -2894,13 +2943,25 @@ export async function closeTab(
 		g.tabs.splice(index, 1);
 		if (g.pinned) g.pinned = g.pinned.filter((p) => p !== closePath);
 		if (g.preview === closePath) g.preview = null;
-		if (g.active === closePath) g.active = g.tabs[Math.min(index, g.tabs.length - 1)] ?? null;
+		if (g.active === closePath) {
+			g.active = g.tabs[Math.min(index, g.tabs.length - 1)] ?? null;
+			if (group === curNow.activeGroup) activeChanged = true;
+		}
 		if (s.groups.length > 1 && !g.tabs.length) {
 			s.groups.splice(group, 1);
 			s.activeGroup = 0;
 			removedGroup = true;
 		}
 	});
+	// Dismiss any open comparison or replaceable review (e.g. Local History restore preview) when its target closes or active tab changes (C3-P3-D3).
+	const openRev = currentReviewSync();
+	if (openRev && (openRev.compare || openRev.replaceable)) {
+		const revTarget = resolveReviewTargetPath(openRev.path, curNow.workspace?.root, isInsideWorkspace, canonical);
+		if (activeChanged || (closingLastView && revTarget && revTarget === canonical(closePath))) {
+			closeComparison();
+			closeReplaceableReview();
+		}
+	}
 	if (removedGroup) removeRecentGroup(group);
 	clearEditorViewStates(closePath, group);
 	if (!snapshot(state).groups.some((g) => g.tabs.includes(closePath))) {
@@ -2932,6 +2993,8 @@ function stepTab(by: number) {
 	const group = cur.groups[cur.activeGroup];
 	if (!group?.active || group.tabs.length < 2) return;
 	const next = group.tabs[(group.tabs.indexOf(group.active) + by + group.tabs.length) % group.tabs.length]!;
+	closeComparison();
+	closeReplaceableReview();
 	setState((s) => {
 		if (s.groups[cur.activeGroup]) s.groups[cur.activeGroup]!.active = next;
 	});
@@ -3079,14 +3142,23 @@ export async function reopenClosedTab() {
 	for (let path = closedTabs.pop(); path; path = closedTabs.pop()) {
 		if (workspaceResetEpoch() !== startEpoch) return;
 		if (snapshot(state).groups.some((g) => g.tabs.includes(path!))) continue;
+		const existed = docs.has(canonical(path));
+		let loaded: Doc | null = null;
 		try {
-			await loadDoc(path);
+			loaded = await loadDoc(path);
 		} catch {
 			if (workspaceResetEpoch() !== startEpoch) return;
 			continue; // Gone from disk since it was closed: try the one before.
 		}
-		if (workspaceResetEpoch() !== startEpoch) return;
-		return openFile(path);
+		if (!loaded) {
+			if (workspaceResetEpoch() !== startEpoch) return;
+			continue;
+		}
+		if (workspaceResetEpoch() !== startEpoch || !isInsideWorkspace(loaded.path, snapshot(state).workspace)) {
+			if (!existed) letGoIfOnlyRead(loaded.path);
+			return;
+		}
+		return openFile(loaded.path);
 	}
 	if (workspaceResetEpoch() !== startEpoch) return;
 	notify("No closed tab to reopen.");
@@ -3445,9 +3517,16 @@ export async function save(
 		const entered = (await ask(root ? "Save file as (relative to workspace, or absolute path)" : "Save file as (absolute path)", suggested))?.trim();
 		if (!entered) return false;
 		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
-		const isAbs = entered.startsWith("/") || /^[A-Za-z]:[\\/]/.test(entered);
+		const isAbs = isAbsolutePath(entered);
 		if (!isAbs && !root) return notify("Open a folder or enter an absolute file path to save.", "error"), false;
-		const target = canonical(isAbs ? entered : joinPath(root!, ...entered.split(/[\\/]/).filter(Boolean)));
+		let resolvedTarget: string;
+		if (entered.startsWith("\\") && !entered.startsWith("\\\\")) {
+			const drive = root ? /^([a-zA-Z]:)/.exec(root) : null;
+			resolvedTarget = drive ? resolvePath(`${drive[1]}\\`, entered.slice(1)) : entered;
+		} else {
+			resolvedTarget = isAbs ? entered : joinPath(root!, ...entered.split(/[\\/]/).filter(Boolean));
+		}
+		const target = canonical(resolvedTarget);
 		if (isPathReadOnly(target, snapshot(state).workspace)) {
 			notify("Cannot save into a read-only workspace folder. Choose a writable folder or unlock it first.", "error");
 			return false;
@@ -3468,6 +3547,11 @@ export async function save(
 			if (answer !== "Overwrite") return false;
 			if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
 		}
+		// Re-check read-only status after awaiting disk check / overwrite prompt (C3-6).
+		if (isPathReadOnly(target, snapshot(state).workspace)) {
+			notify("Cannot save into a read-only workspace folder. Choose a writable folder or unlock it first.", "error");
+			return false;
+		}
 		const curBeforeFormat = snapshot(state);
 		if (
 			options.format !== false &&
@@ -3476,15 +3560,16 @@ export async function save(
 			languageFor(target) === "ssl" &&
 			curBeforeFormat.lsp.state === "running"
 		) {
-			await formatChanged(doc);
+			await formatChanged(doc, target);
 			if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
+		}
+		if (isPathReadOnly(target, snapshot(state).workspace)) {
+			notify("Cannot save into a read-only workspace folder. Choose a writable folder or unlock it first.", "error");
+			return false;
 		}
 		const version = doc.model.getAlternativeVersionId();
 		const text = doc.model.getValue();
-		const created = await guarded(async () => {
-			await backend.create(target, "file").catch(() => undefined);
-			return backend.write(target, text, true, doc.encoding);
-		});
+		const created = await guarded(() => backend.write(target, text, true, doc.encoding));
 		if (!created) return false;
 		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
 		const currentText = doc.model.getValue();
@@ -3554,11 +3639,23 @@ export async function save(
 	}
 	if (!(await settleConflict(doc, options.unasked))) return false;
 	if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
+	if (isPathReadOnly(path, snapshot(state).workspace)) {
+		const folder = readOnlyFolderForPath(path, snapshot(state).workspace) ?? folderForPath(path, snapshot(state).workspace);
+		notify(`“${folder?.name ?? baseName(path)}” is marked read-only. Unlock the folder to save changes.`, "error");
+		options.unasked?.("its workspace folder is read-only");
+		return false;
+	}
 	const curBeforeFormat = snapshot(state);
 	const docSettings = resolveLiveSettingsForPath(path, curBeforeFormat.workspace);
 	if (options.format !== false && docSettings.formatOnSave && doc.model.getLanguageId() === "ssl" && curBeforeFormat.lsp.state === "running") {
 		await formatChanged(doc);
 		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
+	}
+	if (isPathReadOnly(path, snapshot(state).workspace)) {
+		const folder = readOnlyFolderForPath(path, snapshot(state).workspace) ?? folderForPath(path, snapshot(state).workspace);
+		notify(`“${folder?.name ?? baseName(path)}” is marked read-only. Unlock the folder to save changes.`, "error");
+		options.unasked?.("its workspace folder is read-only");
+		return false;
 	}
 	const version = doc.model.getAlternativeVersionId();
 	// A table Excel wrote keeps its bare LF inside cells: the model made every line end of it CRLF when it was opened.
@@ -3651,15 +3748,21 @@ let saidUnformatted = 0;
  * save no longer than `formatOnSaveWait`: a server that runs and does not answer once kept Ctrl+S from writing
  * the file at all.
  */
-async function formatChanged(doc: Doc) {
+async function formatChanged(doc: Doc, targetPath?: string) {
 	if (doc.model.isDisposed()) return;
+	const checkPath = targetPath ?? doc.path;
+	if (!isUntitled(checkPath) && isPathReadOnly(checkPath, snapshot(state).workspace)) return;
 	const eol = doc.model.getEOL();
 	const version = doc.model.getAlternativeVersionId();
 	const ranges = changedRanges(doc.savedText.split(/\r?\n/), doc.model.getValue().split(eol));
 	if (!ranges.length) return;
 	// Set when the save has gone on without the answer: one that comes later is not put into a file already written.
 	let left = false;
-	const wanted = () => !left && !doc.model.isDisposed() && doc.model.getAlternativeVersionId() === version;
+	const wanted = () =>
+		!left &&
+		!doc.model.isDisposed() &&
+		doc.model.getAlternativeVersionId() === version &&
+		(isUntitled(checkPath) || !isPathReadOnly(checkPath, snapshot(state).workspace));
 	const answered = (async () => {
 		// A lone line formats without its block's indentation: widen each range
 		// to the procedure the server says it is in.
@@ -3917,6 +4020,9 @@ function scheduleWatcherTreeRefresh(root: string | undefined, epoch = workspaceR
 }
 
 on("fileChanged", ({ path }) => fileChangedOnDisk(path, { deferTree: true }));
+on("historyChanged", ({ path }) => {
+	historyChanged.fire(path ? canonical(path) : "");
+});
 
 /** Files the app itself is about to change on disk, and will see to afterwards: what the watcher says of them meanwhile is not news. */
 const awaited = new Set<string>();
@@ -4033,7 +4139,22 @@ export async function handleRemoteWorkspaceChange(
 	workspace: Workspace | null,
 	reason?: "reset" | "mutation",
 ): Promise<void> {
-	if (foldersOpening > 0 || (reason === "mutation" && liveMutationsInFlight > 0)) return;
+	if (foldersOpening > 0) return;
+	if (reason === "mutation" && liveMutationsInFlight > 0) {
+		// Sync LSP root/folders and untrack clean removed-folder docs immediately BEFORE backend's
+		// syncLiveMutation restarts starlims-lsp so initialize uses the updated workspaceFolders
+		// and never re-opens removed-folder tabs (C3-1).
+		if (workspace) {
+			session.setRoot(workspace.root, workspaceFolders(workspace));
+			const curDirty = snapshot(state).dirty;
+			for (const [key, doc] of docs) {
+				if (!isUntitled(doc.path) && !isInsideWorkspace(doc.path, workspace) && !curDirty[key]) {
+					session.untrack(doc.model);
+				}
+			}
+		}
+		return;
+	}
 	const seq = ++remoteWorkspaceSeq;
 	const curWs = snapshot(state).workspace;
 
@@ -4176,8 +4297,15 @@ export async function handleRemoteWorkspaceChange(
 	session.setRoot(workspace.root);
 	if (workspace.folders?.length) session.setRoot(workspace.root, workspaceFolders(workspace));
 
-	// Close any clean open tabs belonging to folders removed in another tab.
+	// Untrack clean removed-folder models synchronously before awaiting closeTab so an in-flight
+	// LSP restart never re-opens tabs whose folder was removed in a sibling tab (C3-1).
 	const cur = snapshot(state);
+	for (const [key, doc] of docs) {
+		if (!isUntitled(doc.path) && !isInsideWorkspace(doc.path, workspace) && !cur.dirty[key]) {
+			session.untrack(doc.model);
+		}
+	}
+	// Close any clean open tabs belonging to folders removed in another tab.
 	const strandedDirty: string[] = [];
 	for (let gi = cur.groups.length - 1; gi >= 0; gi--) {
 		const tabs = [...(cur.groups[gi]?.tabs ?? [])];
@@ -4196,7 +4324,10 @@ export async function handleRemoteWorkspaceChange(
 		notify(`A folder was removed in another tab; unsaved tabs (${namesOf(strandedDirty)}) were kept open.`, "error");
 	}
 	const folderRemoved = nextFolderPaths.length < prevFolderPaths.size || [...prevFolderPaths].some((p) => !nextFolderPaths.includes(p));
-	if (folderRemoved) pruneRemovedFolderHistory(workspace);
+	if (folderRemoved) {
+		closeReviewOutsideWorkspace(workspace, prevPrimary);
+		pruneRemovedFolderHistory(workspace);
+	}
 	reconcileTidyWorkspace(workspace, primaryChanged);
 	if (keyChanged && prevKey) {
 		rememberTabs();

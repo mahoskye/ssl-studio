@@ -620,18 +620,51 @@ export function stepResultKey(keys: readonly string[], current: string | null, s
 }
 
 /**
+ * Returns the Search inline match-switch letter (`"c" | "w" | "r" | "p"`) for an
+ * `Alt+<letter>` keypress, supporting macOS `Option+C/W/R/P` where `e.key` is a
+ * composed character (`"ç"`, `"∑"`, `"®"`, `"π"`) while `e.code` preserves `"KeyC"`–`"KeyP"`,
+ * without hijacking plain ASCII letters on non-QWERTY layouts or `AltGraph` typing (`C3-D8`).
+ */
+export function searchAltToggleKey(
+	e: {
+		altKey: boolean;
+		ctrlKey: boolean;
+		metaKey: boolean;
+		shiftKey: boolean;
+		key: string;
+		code?: string;
+		getModifierState?: (key: string) => boolean;
+	},
+): "c" | "w" | "r" | "p" | null {
+	if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.getModifierState?.("AltGraph")) return null;
+	const k = e.key.toLowerCase();
+	if (k === "c" || k === "w" || k === "r" || k === "p") return k;
+	if (!/^[a-z]$/i.test(e.key)) {
+		const codeLetter = /^Key([A-Z])$/.exec(e.code ?? "")?.[1]?.toLowerCase();
+		if (codeLetter === "c" || codeLetter === "w" || codeLetter === "r" || codeLetter === "p") return codeLetter;
+	}
+	return null;
+}
+
+/**
  * True when an `Alt+<letter>` keypress inside the Search panel belongs to Search's
  * inline match switches (`Alt+C` case, `Alt+W` whole word, `Alt+R` regex, `Alt+P`
  * preserve case) and must NOT be hijacked by the Menu Bar's Alt-letter accelerators
  * (notably `Alt+R` -> `Run` menu).
  */
 export function shouldLetSearchHandleAltKey(
-	e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; key: string },
+	e: {
+		altKey: boolean;
+		ctrlKey: boolean;
+		metaKey: boolean;
+		shiftKey: boolean;
+		key: string;
+		code?: string;
+		getModifierState?: (key: string) => boolean;
+	},
 	inSearchPanel: boolean,
 ): boolean {
-	if (!inSearchPanel || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
-	const k = e.key.toLowerCase();
-	return k === "c" || k === "w" || k === "r" || k === "p";
+	return inSearchPanel && searchAltToggleKey(e) !== null;
 }
 
 export type SearchScopeSnapshot = {
