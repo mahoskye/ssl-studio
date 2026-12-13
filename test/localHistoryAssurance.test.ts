@@ -25,7 +25,7 @@ import {
 import { dirs } from "../src/bun/paths";
 import type { BackendEvents } from "../src/shared/protocol";
 
-const rootTmp = realpathSync(mkdtempSync(join(tmpdir(), "ssl-local-hist-assurance-")));
+const rootTmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-local-hist-assurance-")));
 let seq = 0;
 const fresh = (tag: string) => {
 	const dir = join(rootTmp, `${tag}-${++seq}`);

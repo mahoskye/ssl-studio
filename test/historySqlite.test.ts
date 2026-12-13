@@ -28,7 +28,7 @@ import {
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
 
-const rootTmp = realpathSync(mkdtempSync(join(tmpdir(), "ssl-hist-sqlite-")));
+const rootTmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-hist-sqlite-")));
 afterAll(() => {
 	rmSync(rootTmp, { recursive: true, force: true });
 });

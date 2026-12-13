@@ -486,33 +486,48 @@ export class History {
 	}
 
 	private openReadonlyAliasDb(path: string): Database | null {
-		const db = new Database(path, { readonly: true });
+		const openCheck = (readonlyMode: boolean): Database | null => {
+			const db = readonlyMode ? new Database(path, { readonly: true }) : new Database(path, { create: false });
+			try {
+				db.exec("PRAGMA busy_timeout = 5000;");
+				if (!readonlyMode) db.exec("PRAGMA query_only = ON;");
+				const hasSchema =
+					db
+						.query<{ c: number }, []>(
+							"SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table' AND name IN ('snapshots', 'blobs')",
+						)
+						.get()?.c === 2;
+				if (!hasSchema) {
+					db.close();
+					return null;
+				}
+				try {
+					const st = statSync(path);
+					this.dbIdentity = { dev: st.dev, ino: st.ino };
+				} catch {
+					this.dbIdentity = null;
+				}
+				this.activeDbPath = path;
+				this.db = db;
+				return db;
+			} catch (err) {
+				try {
+					db.close();
+				} catch {
+					// Best-effort close on failed readonly open.
+				}
+				throw err;
+			}
+		};
 		try {
-			db.exec("PRAGMA busy_timeout = 5000;");
-			const hasSchema =
-				db
-					.query<{ c: number }, []>(
-						"SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table' AND name IN ('snapshots', 'blobs')",
-					)
-					.get()?.c === 2;
-			if (!hasSchema) {
-				db.close();
-				return null;
-			}
-			try {
-				const st = statSync(path);
-				this.dbIdentity = { dev: st.dev, ino: st.ino };
-			} catch {
-				this.dbIdentity = null;
-			}
-			this.activeDbPath = path;
-			this.db = db;
-			return db;
+			return openCheck(true);
 		} catch (err) {
-			try {
-				db.close();
-			} catch {
-				// Best-effort close on failed readonly open.
+			// On macOS, opening a cleanly-closed WAL-mode SQLite DB in strict readonly mode without an
+			// existing -shm sidecar throws SQLITE_CANTOPEN (errno 14). Retry with create:false + query_only=ON
+			// so SQLite can map -shm for reading without ever creating or mutating any database content.
+			const code = String((err as any)?.code ?? "").toUpperCase();
+			if (code === "SQLITE_CANTOPEN" || (err as any)?.errno === 14) {
+				return openCheck(false);
 			}
 			throw err;
 		}
