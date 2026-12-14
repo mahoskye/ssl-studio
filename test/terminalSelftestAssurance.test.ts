@@ -602,12 +602,14 @@ describe("Integrated Terminal — Backend TerminalManager (src/bun/terminal.ts)"
 		const dir = makeTempDir("ssl-term-burst-");
 		let calls = 0;
 		let totalChars = 0;
+		let sawAfterThrow = false;
 		let exited = false;
 		const manager = new TerminalManager(
 			{
 				onData: (_id, d) => {
 					calls++;
 					totalChars += d.length;
+					if (d.includes("AFTER_THROW_MARKER")) sawAfterThrow = true;
 					if (calls === 1) throw new Error("transient listener boom");
 				},
 				onExit: () => {
@@ -619,14 +621,15 @@ describe("Integrated Terminal — Backend TerminalManager (src/bun/terminal.ts)"
 		try {
 			const info = manager.create({}, dir);
 			if (info.profileId === "pwsh" || info.profileId === "powershell") {
-				manager.write(info.id, '1..500 | ForEach-Object { "BURST_LINE_${_}_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" }; exit 0\r\n');
+				manager.write(info.id, '1..500 | ForEach-Object { "BURST_LINE_${_}_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" }; Start-Sleep -Milliseconds 60; "AFTER_THROW_MARKER"; exit 0\r\n');
 			} else if (info.profileId === "cmd") {
-				manager.write(info.id, 'for /L %i in (1,1,400) do @echo LINE_%i_0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\r\nexit 0\r\n');
+				manager.write(info.id, 'for /L %i in (1,1,400) do @echo LINE_%i_0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\r\nping -n 2 127.0.0.1 >nul\r\necho AFTER_THROW_MARKER\r\nexit 0\r\n');
 			} else {
-				manager.write(info.id, 'i=0; while [ $i -lt 500 ]; do echo "BURST_LINE_${i}_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"; i=$((i+1)); done; exit 0\n');
+				manager.write(info.id, 'i=0; while [ $i -lt 500 ]; do echo "BURST_LINE_${i}_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"; i=$((i+1)); done; sleep 0.06; echo "AFTER_THROW_MARKER"; exit 0\n');
 			}
 			expect(await waitFor(() => exited, 20_000)).toBe(true);
 			expect(totalChars).toBeGreaterThan(20_000);
+			expect(sawAfterThrow).toBe(true);
 			expect(calls).toBeGreaterThanOrEqual(2);
 			expect(manager.list()).toEqual([]);
 		} finally {
