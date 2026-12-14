@@ -58,17 +58,82 @@ const rel = (path: string, root: string | undefined = state.workspace?.root, ws?
 };
 const base = (path: string) => baseName(path).replace(/\.[^.]+$/, "");
 
-/** Disambiguates tidy note paths by the script's relative path under Primary `design/` (folder-prefixed in multi-root; B4). */
+const SAFE_ALIAS_PART_RE = /[\u0000-\u001f\u007f\\/]+/g;
+
+function sanitizeFolderNoteBase(folderName: string, folderIdx: number): string {
+	const raw = folderName.trim();
+	if (!raw || raw === "." || raw === "..") return `folder-${folderIdx + 1}`;
+	const clean = raw.replace(SAFE_ALIAS_PART_RE, "_").replace(/^\.+/, "_");
+	if (!clean || clean === "_" || clean === "." || clean === "..") return `folder-${folderIdx + 1}`;
+	return clean;
+}
+
+/** Assigns a unique, case-insensitive, dot-safe `design/` subfolder segment to every open folder (C3-12, C3-P2-02). */
+function resolveFolderNoteSegments(folders: readonly { path: string; name: string }[]): string[] {
+	const bases = folders.map((f, idx) => sanitizeFolderNoteBase(f.name, idx));
+	const counts = new Map<string, number>();
+	for (const b of bases) {
+		const k = b.toLowerCase();
+		counts.set(k, (counts.get(k) ?? 0) + 1);
+	}
+	const used = new Set<string>();
+	const assigned = new Array<string>(folders.length);
+	// Reserve non-colliding folder aliases first so a suffixed duplicate (e.g. `App-2`) never collides with an existing literal `App-2` folder.
+	for (let i = 0; i < folders.length; i++) {
+		const b = bases[i]!;
+		if ((counts.get(b.toLowerCase()) ?? 0) === 1) {
+			assigned[i] = b;
+			used.add(b.toLowerCase());
+		}
+	}
+	for (let i = 0; i < folders.length; i++) {
+		if (assigned[i] !== undefined) continue;
+		const b = bases[i]!;
+		let n = i + 1;
+		let candidate = `${b}-${n}`;
+		while (used.has(candidate.toLowerCase())) {
+			n++;
+			candidate = `${b}-${n}`;
+		}
+		assigned[i] = candidate;
+		used.add(candidate.toLowerCase());
+	}
+	return assigned;
+}
+
+/** Disambiguates tidy note paths by the script's relative path under Primary `design/` (folder-prefixed, collision-proof, and dot-sanitized in multi-root; B4, C3-12, C3-P2-02). */
 export const notePath = (path: string, root: string | undefined = state.workspace?.root, ws?: Workspace | null): string => {
 	const activeWs = ws !== undefined ? ws : root === state.workspace?.root ? state.workspace : null;
 	const useWsRel = Boolean(activeWs && ((activeWs.folders?.length ?? 0) > 1 || (root && !isInside(root, path))) && isInsideWorkspace(path, activeWs));
-	const relPath = useWsRel
-		? relativeInWorkspace(path, activeWs).replace(/\\/g, "/")
-		: root && isInside(root, path)
-			? relativeTo(root, path).replace(/\\/g, "/")
-			: baseName(path);
-	const parts = relPath.split("/").filter((p) => p && p !== "." && p !== "..");
-	if (!parts.length) parts.push(baseName(path));
+	let parts: string[];
+	if (useWsRel && activeWs) {
+		const folders = activeWs.folders ?? [];
+		const owner = folderForPath(path, activeWs);
+		if (owner && folders.length > 0) {
+			const ownerIdx = Math.max(0, folders.findIndex((f) => canonical(f.path) === canonical(owner.path)));
+			const segments = resolveFolderNoteSegments(folders);
+			const prefix = segments[ownerIdx] ?? sanitizeFolderNoteBase(owner.name, ownerIdx);
+			const innerParts = relativeTo(owner.path, path)
+				.replace(/\\/g, "/")
+				.split("/")
+				.filter((p) => p && p !== "." && p !== "..")
+				.map((p) => (p.startsWith(".") ? p.replace(/^\.+/, "_") : p));
+			parts = [prefix, ...innerParts];
+		} else {
+			parts = relativeInWorkspace(path, activeWs)
+				.replace(/\\/g, "/")
+				.split("/")
+				.filter((p) => p && p !== "." && p !== "..")
+				.map((p) => (p.startsWith(".") ? p.replace(/^\.+/, "_") : p));
+		}
+	} else {
+		const relPath = root && isInside(root, path) ? relativeTo(root, path).replace(/\\/g, "/") : baseName(path);
+		parts = relPath
+			.split("/")
+			.filter((p) => p && p !== "." && p !== "..")
+			.map((p) => (p.startsWith(".") ? p.replace(/^\.+/, "_") : p));
+	}
+	if (!parts.length) parts.push(baseName(path).replace(/^\.+/, "_") || "script");
 	parts[parts.length - 1] = `${parts[parts.length - 1]!.replace(/\.[^.]+$/, "")}.tidy.md`;
 	return root ? joinPath(root, "design", ...parts) : joinPath("design", ...parts);
 };
@@ -88,6 +153,9 @@ export function startTidy() {
 	const root = cur.workspace?.root;
 	if (!path || documents.get(path)?.model.getLanguageId() !== "ssl") return notify("Open an SSL file to tidy.");
 	if (!root || !isInsideWorkspace(path, cur.workspace)) return notify("Open an SSL file inside the workspace to tidy.");
+	const owner = folderForPath(path, cur.workspace);
+	const ownerRel = owner ? relativeTo(owner.path, path).replace(/\\/g, "/") : relativeTo(root, path).replace(/\\/g, "/");
+	if (!isAllowedContextPath(ownerRel)) return notify("Cannot tidy hidden files or workspace metadata.", "error");
 	if (isPathReadOnly(path, cur.workspace)) return notify("Cannot tidy a file inside a read-only workspace folder.", "error");
 	if (isPrimaryReadOnly(cur.workspace)) return notify("Cannot tidy while the Primary workspace folder is read-only (tidy notes are written to Primary design/).", "error");
 	const targetNote = notePath(path, root, cur.workspace);

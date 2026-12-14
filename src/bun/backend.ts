@@ -7,6 +7,8 @@ import type { BackendApi, BackendEvents, HistoryStats, Info, KeptText, LinkTo, L
 import { linkWritten } from "../shared/docLinks";
 import { htmlToMarkdown, openTags } from "../shared/htmlToMarkdown";
 import { isWorkspaceFilePath, sameWorkspaceId } from "../shared/workspaceFile";
+import { hasControlChars, hasScratchSegment } from "../shared/paths";
+import { redactSecrets } from "../shared/redact";
 import { renameReplacing } from "./atomic";
 import { markdownToDocx, parseDocxToMarkdown } from "./docx";
 import { decode } from "./encoding";
@@ -17,7 +19,7 @@ import { clearRecent, recent, removeRecent, SettingsStore } from "./settings";
 import { CustomizationsStore } from "./customizations";
 import { findLsp, findOpencode } from "./tools";
 import { Unsaved, UnsavedPathError, unsavedNotKept } from "./unsaved";
-import { fileKey, isPathInsideRoot, relativeWithinRoot, resolveRealPath } from "./workspace";
+import { fileKey, foldsCase, isPathInsideRoot, relativeWithinRoot, resolveRealPath } from "./workspace";
 
 function realOrResolved(p: string): string {
 	const abs = resolve(p);
@@ -30,6 +32,47 @@ function realOrResolved(p: string): string {
 
 function pathMatchesRoot(root: string, target: string): boolean {
 	return isPathInsideRoot(root, target, true) || isPathInsideRoot(realOrResolved(root), realOrResolved(target), true);
+}
+
+/**
+ * Fail-closed path validator for host-OS launchers (`openExternal`, `revealInFileManager`) and
+ * terminal `cwd` (`terminalCreate`): requires an absolute, control-char-free path strictly inside
+ * an open workspace root, rejecting `.git` metadata and `.ssl-studio` internal scratch directories
+ * both lexically and through symlinks (C3-D1).
+ */
+function assertSafeWorkspaceHostPath(ws: WorkspaceCollection, rawPath: unknown, action: string): string {
+	if (typeof rawPath !== "string" || !rawPath.trim()) {
+		throw new Error(`Invalid path for ${action}.`);
+	}
+	if (hasControlChars(rawPath) || /[\u0080-\u009f]/.test(rawPath)) {
+		throw new Error(`Invalid control characters in path for ${action}.`);
+	}
+	const absoluteOk =
+		process.platform === "win32"
+			? /^(?:[a-zA-Z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/.test(rawPath)
+			: isAbsolute(rawPath);
+	if (!absoluteOk) {
+		throw new Error(`Path must be absolute for ${action}: ${rawPath}`);
+	}
+	const full = ws.assertNotGitMetadata(rawPath, action);
+	let realFull = full;
+	try {
+		realFull = resolveRealPath(full, rawPath);
+	} catch {
+		// Fall back to lexical check when target does not yet exist.
+	}
+	for (const folder of ws.folders) {
+		const caseInsensitive = process.platform === "win32" || foldsCase(folder.path);
+		const lexRel = relativeWithinRoot(folder.path, full, caseInsensitive);
+		if (lexRel && hasScratchSegment(lexRel)) {
+			throw new Error(`cannot ${action} SSL Studio internal metadata (.ssl-studio)`);
+		}
+		const realRel = relativeWithinRoot(folder.realRoot, realFull, caseInsensitive);
+		if (realRel && hasScratchSegment(realRel)) {
+			throw new Error(`cannot ${action} SSL Studio internal metadata (.ssl-studio)`);
+		}
+	}
+	return full;
 }
 import { WorkspaceCollection, type ManagedWorkspaceFolder } from "./workspaceCollection";
 import { Git, nearestDotGit, scanOwnRepositories } from "./git";
@@ -221,7 +264,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		() => workspace?.root ?? null,
 		command,
 		(line) => {
-			if (!disposed) host.emit("output", { channel: "agent", text: line });
+			if (!disposed) host.emit("output", { channel: "agent", text: redactSecrets(line) });
 		},
 	);
 	const debug = new DebugManager(
@@ -244,7 +287,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			};
 		},
 		(line, level) => {
-			if (!disposed) host.emit("output", { channel: "studio", level, text: `[Debug] ${line}` });
+			if (!disposed) host.emit("output", { channel: "studio", level, text: `[Debug] ${redactSecrets(line)}` });
 		},
 	);
 	let agentConfigChain: Promise<void> = Promise.resolve();
@@ -306,6 +349,16 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	const emitPeerHistoryChanged = (ws: WorkspaceCollection, ...paths: string[]) => {
 		if (disposed || workspace !== ws || ws.closed || !host.emitPeer) return;
 		for (const p of paths) host.emitPeer("historyChanged", { path: p });
+	};
+	/** Broadcasts Agent SQLite thread mutations to peer browser tabs so sibling History lists stay synchronized (C3-11). */
+	const emitPeerAgentThreadsChanged = (
+		ws: WorkspaceCollection,
+		store: AgentThreadsStore,
+		action: BackendEvents["agentThreadsChanged"]["action"],
+		threadId?: string,
+	) => {
+		if (disposed || workspace !== ws || ws.closed || agentThreads !== store || !host.emitPeer) return;
+		host.emitPeer("agentThreadsChanged", { workspaceId: store.workspaceId, action, ...(threadId ? { threadId } : {}) });
 	};
 	class GitMutationGuardError extends Error {}
 	let selftestWriteSeq = 0;
@@ -779,7 +832,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 							},
 							undefined,
 							undefined,
-							(line) => {
+							(rawLine) => {
+								const line = redactSecrets(rawLine);
 								if (!isStale() && lsp === nextLsp) host.emit("output", { channel: "lsp", text: line });
 							},
 						);
@@ -1011,11 +1065,90 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					ws.assertWritable(targetPath, "save");
 				}
 				const prevId = ws.id;
-				const savedFile = await ws.saveWorkspaceAs(targetPath, undefined, checkTarget);
-				if (!disposed && workspace === ws) {
-					await recent(savedFile).catch((e) => console.error(`The list of recent workspaces was not written: ${e?.message ?? e}`));
-				}
-				return syncLiveMutation(ws, { idChanged: prevId !== ws.id, migrateDebugState: true, migrateAgentThreads: true });
+				let committedSnap: Workspace | null = null;
+				await ws.saveWorkspaceAs(targetPath, undefined, checkTarget, async (resolvedFile) => {
+					if (disposed || workspace !== ws) return;
+					await recent(resolvedFile).catch((e) => console.error(`The list of recent workspaces was not written: ${e?.message ?? e}`));
+					if (disposed || workspace !== ws) return;
+					const idChanged = prevId !== resolvedFile;
+					let nextStore: DebugStateStore | null = null;
+					let nextThreads: AgentThreadsStore | null = null;
+					const cleanup = () => {
+						nextThreads?.close();
+						nextThreads = null;
+						nextStore?.close();
+						nextStore = null;
+					};
+					try {
+						if (idChanged) {
+							const prevStore = debugStore;
+							const prevDebugState = prevStore ? await prevStore.load().catch(() => null) : null;
+							if (disposed || workspace !== ws) {
+								cleanup();
+								return;
+							}
+							nextStore = new DebugStateStore(ws.root, {
+								workspaceId: resolvedFile,
+								getRoots: () => workspace?.roots ?? [],
+							});
+							if (
+								prevDebugState &&
+								(prevDebugState.breakpoints.length > 0 ||
+									prevDebugState.watches.length > 0 ||
+									Object.keys(prevDebugState.recentParams).length > 0 ||
+									prevDebugState.selectedFixtures !== null)
+							) {
+								const migrated = sanitizePersistedDebugState(prevDebugState, ws.roots);
+								await nextStore.save(migrated, resolvedFile).catch(() => {});
+								if (disposed || workspace !== ws) {
+									cleanup();
+									return;
+								}
+							}
+							// Migrate Agent threads LAST (right before the synchronous commit turn) so every thread saved up to the final microtask is copied (C3-P9-01).
+							const prevThreads = agentThreads;
+							nextThreads = createAgentThreadsStore(ws.root, resolvedFile);
+							if (prevThreads) {
+								await prevThreads.migrateTo(nextThreads).catch((e) => console.error(`Agent threads were not migrated on workspace save: ${e?.message ?? e}`));
+								if (disposed || workspace !== ws) {
+									cleanup();
+									return;
+								}
+							}
+						}
+					} catch (err) {
+						cleanup();
+						throw err;
+					}
+					return {
+						cleanup,
+						commit: () => {
+							if (disposed || workspace !== ws) {
+								cleanup();
+								return;
+							}
+							reconcileFolderMaps(ws);
+							recordWasOpen(ws);
+							if (idChanged) {
+								if (nextThreads) {
+									const prevThreads = agentThreads;
+									agentThreads = nextThreads;
+									nextThreads = null;
+									prevThreads?.close();
+								}
+								if (nextStore) {
+									const prevStore = debugStore;
+									debugStore = nextStore;
+									nextStore = null;
+									prevStore?.close();
+								}
+							}
+							committedSnap = ws.toWorkspace();
+							host.emit("workspaceChanged", { workspace: committedSnap, reason: "mutation" });
+						},
+					};
+				});
+				return committedSnap ?? ws.toWorkspace();
 			});
 		},
 		closeWorkspace: async () => {
@@ -1964,12 +2097,12 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			return docAudit(ws.primary.files, await readProject(ws.root), attachmentsFolder, { ...options, templatesFolder: effective });
 		},
 		openExternal: async (path) => {
-			const full = need().inside(path);
+			const full = assertSafeWorkspaceHostPath(need(), path, "open");
 			if (!existsSync(full)) throw new Error(`Path does not exist: ${path}`);
 			await openInSystemApp(full);
 		},
 		revealInFileManager: async (path) => {
-			const full = need().inside(path);
+			const full = assertSafeWorkspaceHostPath(need(), path, "reveal");
 			if (!existsSync(full)) throw new Error(`Path does not exist: ${path}`);
 			await revealPathInFileManager(full);
 		},
@@ -2562,7 +2695,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				},
 				undefined,
 				undefined,
-				(line) => {
+				(rawLine) => {
+					const line = redactSecrets(rawLine);
 					if (!disposed && seq === openSeq && lsp === nextLsp) host.emit("output", { channel: "lsp", text: line });
 				},
 			);
@@ -2593,36 +2727,59 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			if (!matchesExpectedWorkspace(expectedRoot)) {
 				throw new Error("workspace changed before saving agent thread");
 			}
-			await agentThreads.save(thread);
+			const ws = workspace;
+			const store = agentThreads;
+			await store.save(thread);
+			const savedId = typeof thread?.id === "string" ? thread.id.trim() : "";
+			emitPeerAgentThreadsChanged(ws, store, "save", savedId || undefined);
 		},
 		agentThreadPin: async (id, pinned, expectedRoot) => {
 			if (disposed || !agentThreads || !workspace) return false;
 			if (!matchesExpectedWorkspace(expectedRoot)) return false;
-			return agentThreads.setPinned(id, pinned);
+			const ws = workspace;
+			const store = agentThreads;
+			const ok = await store.setPinned(id, pinned);
+			if (ok) emitPeerAgentThreadsChanged(ws, store, "pin", typeof id === "string" ? id.trim() : undefined);
+			return ok;
 		},
 		agentThreadDelete: async (id, expectedRoot) => {
 			if (disposed || !agentThreads || !workspace) return false;
 			if (!matchesExpectedWorkspace(expectedRoot)) return false;
-			return agentThreads.remove(id);
+			const ws = workspace;
+			const store = agentThreads;
+			const ok = await store.remove(id);
+			if (ok) emitPeerAgentThreadsChanged(ws, store, "delete", typeof id === "string" ? id.trim() : undefined);
+			return ok;
 		},
 		agentThreadsClear: async (keepPinned = true, expectedRoot) => {
 			if (disposed || !agentThreads || !workspace) return 0;
 			if (!matchesExpectedWorkspace(expectedRoot)) return 0;
-			return agentThreads.clear(keepPinned);
+			const ws = workspace;
+			const store = agentThreads;
+			const removed = await store.clear(keepPinned);
+			if (removed > 0) emitPeerAgentThreadsChanged(ws, store, "clear");
+			return removed;
 		},
 		agentThreadsImportLegacy: async (threads, expectedRoot) => {
 			if (disposed || !agentThreads || !workspace) throw new Error("no workspace open");
 			if (!matchesExpectedWorkspace(expectedRoot)) {
 				throw new Error("workspace changed before migrating legacy agent threads");
 			}
-			return agentThreads.importLegacy(threads);
+			const ws = workspace;
+			const store = agentThreads;
+			const imported = await store.importLegacy(threads);
+			if (imported > 0) emitPeerAgentThreadsChanged(ws, store, "import");
+			return imported;
 		},
 		terminalProfiles: async () => terminals.profiles(),
 		terminalList: async () => terminals.list(),
 		terminalCreate: async (req) => {
 			if (disposed) throw new Error("backend is disposed");
+			if (req !== undefined && (typeof req !== "object" || req === null || Array.isArray(req))) {
+				throw new Error("Invalid terminal create request.");
+			}
 			const ws = need();
-			const cwd = req?.cwd ? ws.inside(req.cwd) : ws.root;
+			const cwd = req?.cwd !== undefined ? assertSafeWorkspaceHostPath(ws, req.cwd, "open terminal in") : ws.root;
 			let isDir = false;
 			try {
 				isDir = statSync(cwd).isDirectory();
@@ -2633,18 +2790,19 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				throw new Error(`Terminal working directory does not exist or is not a directory: ${req?.cwd ?? cwd}`);
 			}
 			const created = terminals.create({ ...req, cwd }, ws.root);
-			host.emit("output", { channel: "studio", text: `Terminal started: ${created.title} (${created.pty ? "PTY" : "pipe"}) in ${created.cwd}` });
+			host.emit("output", { channel: "studio", text: redactSecrets(`Terminal started: ${created.title} (${created.pty ? "PTY" : "pipe"}) in ${created.cwd}`) });
 			return created;
 		},
 		terminalWrite: async (id, data) => {
-			if (disposed) return;
+			if (disposed || typeof id !== "string" || !id || typeof data !== "string") return;
 			terminals.write(id, data);
 		},
 		terminalResize: async (id, cols, rows) => {
-			if (disposed) return;
+			if (disposed || typeof id !== "string" || !id) return;
 			terminals.resize(id, cols, rows);
 		},
 		terminalKill: async (id) => {
+			if (typeof id !== "string" || !id) return;
 			terminals.kill(id);
 		},
 		debugState: async () => debug.currentState(),

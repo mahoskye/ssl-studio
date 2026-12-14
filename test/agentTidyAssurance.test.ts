@@ -3,7 +3,7 @@
 // Never invokes live paid providers or reads ~/.config/opencode/service.json (AGENTS.md).
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Agent, closeStdinQuietly, extractNewMessages, failureText, UNGUARDED_TOOLS } from "../src/bun/agent";
@@ -14,7 +14,8 @@ import { createFrameReader, frame, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES } from ".
 import { historyKey } from "../src/bun/history";
 import { dirs } from "../src/bun/paths";
 import { compareVersions, findOpencode, OPENCODE_RANGE, opencodeCommand, shimCommand, verbatim } from "../src/bun/tools";
-import { validateAgentServerUrl } from "../src/shared/agentCustomizations";
+import { WorkspaceCollection } from "../src/bun/workspaceCollection";
+import { mergeMcpIntoOpencodeConfig, parseMcpConfigJson, validateAgentServerUrl } from "../src/shared/agentCustomizations";
 import { isLocalModelRef, LOCAL_PROVIDERS, parseModelRef } from "../src/shared/agentModels";
 import { extractPlanTestCasesFromMarkdown, formatAgentThreadMarkdown, planMarkdownReviewExtraction } from "../src/shared/menuBar";
 import type { AgentStatus, DocFile } from "../src/shared/protocol";
@@ -35,7 +36,7 @@ import {
 	USE_IT,
 } from "../src/view/agent/logic";
 
-const rootTmp = mkdtempSync(join(tmpdir(), "ssl-agent-assurance-"));
+const rootTmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-agent-assurance-")));
 const FAKE_BIN = [process.execPath, join(import.meta.dir, "fake-opencode.ts")];
 
 afterAll(() => {
@@ -1292,5 +1293,736 @@ describe("Cycle 2 Pass 1 QA Backend Ratchets (C2-03, C2-05, C2-06)", () => {
 		} finally {
 			process.off("unhandledRejection", onUnhandled);
 		}
+	});
+});
+
+describe("Cycle 3 Adversarial QA Backend Ratchets (C3-01..C3-04, C3-06..C3-09, C3-11, C3-15)", () => {
+	test("[C3-01][CTR-03][REQ-04][ERR-03] assistant m.error objects route through failureText scalar cap without JSON.stringify secret leaks", async () => {
+		const ws = join(rootTmp, "c3-01-ws");
+		mkdirSync(ws, { recursive: true });
+		const enc = new TextEncoder();
+		let mode: "secret-obj" | "long-msg" | "plain-str" = "secret-obj";
+		const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
+		const sessionMsgs = new Map<string, any[]>();
+		let seq = 0;
+		const srv = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			idleTimeout: 0,
+			async fetch(req) {
+				const url = new URL(req.url);
+				if (url.pathname === "/api/info") return Response.json({ data: { version: "2.3.2" } });
+				if (url.pathname === "/api/model") {
+					return Response.json({ data: [{ providerID: "ollama", modelID: "qwen3:14b", name: "Qwen3", capabilities: { tools: true }, variants: [] }] });
+				}
+				if (url.pathname === "/api/event") {
+					return new Response(
+						new ReadableStream<Uint8Array>({
+							start(ctrl) {
+								streams.add(ctrl);
+								ctrl.enqueue(enc.encode('data: {"type":"server.connected","data":{}}\n\n'));
+							},
+							cancel(ctrl) {
+								streams.delete(ctrl as any);
+							},
+						}),
+						{ headers: { "content-type": "text/event-stream" } },
+					);
+				}
+				if (url.pathname === "/api/session" && req.method === "POST") {
+					const id = `ses_c301_${++seq}`;
+					sessionMsgs.set(id, []);
+					return Response.json({ data: { id } });
+				}
+				const m = /^\/api\/session\/([^/]+)(\/.*)?$/.exec(url.pathname);
+				if (m) {
+					const sid = m[1]!;
+					const tail = m[2] ?? "";
+					if (!tail && req.method === "DELETE") {
+						sessionMsgs.delete(sid);
+						return new Response(null, { status: 204 });
+					}
+					if (tail === "/message") {
+						return Response.json({ data: [...(sessionMsgs.get(sid) ?? [])].reverse() });
+					}
+					if (tail === "/prompt") {
+						const errPayload =
+							mode === "secret-obj"
+								? { code: "AUTH_ERR", headers: { Authorization: "Bearer SECRET_TOKEN_12345" }, padding: "A".repeat(600) }
+								: mode === "long-msg"
+									? { message: "Z".repeat(650) }
+									: "Upstream rate limit";
+						sessionMsgs.get(sid)?.push(
+							{ id: `m_${++seq}`, type: "assistant", content: [], error: errPayload, tokens: { input: 1, output: 0 }, cost: 0 },
+							{ id: `m_${++seq}`, type: "idle", outcome: "failed" },
+						);
+						setTimeout(() => {
+							for (const s of streams) {
+								s.enqueue(enc.encode(`data: ${JSON.stringify({ type: "session.execution.failed", data: { sessionID: sid } })}\n\n`));
+							}
+						}, 10);
+						return Response.json({ data: { id: `p_${seq}` } });
+					}
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const agent = new Agent(() => {}, () => ws, FAKE_BIN);
+		agent.configure({ serverUrl: `http://127.0.0.1:${srv.port}` });
+		try {
+			mode = "secret-obj";
+			const r1 = await agent.ask({ text: "hello" });
+			expect(r1.outcome).toBe("failed");
+			expect(r1.error).toBeDefined();
+			expect(r1.error!).not.toContain("SECRET_TOKEN_12345");
+			expect(r1.error!).not.toContain("Authorization");
+			expect(r1.error!.length).toBeLessThanOrEqual(400);
+
+			mode = "long-msg";
+			const r2 = await agent.ask({ text: "hello 2" });
+			expect(r2.error).toBeDefined();
+			expect(r2.error!.length).toBeLessThanOrEqual(400);
+
+			mode = "plain-str";
+			const r3 = await agent.ask({ text: "hello 3" });
+			expect(r3.error).toBe("Upstream rate limit");
+		} finally {
+			agent.dispose();
+			srv.stop(true);
+		}
+	});
+
+	test("[C3-02][CTR-08][ERR-10][REQ-07][REQ-15] WorkspaceCollection.read refuses .git metadata directly, via symlink, and after close()", async () => {
+		const repo = join(rootTmp, "c3-02-git-read");
+		mkdirSync(join(repo, ".git"), { recursive: true });
+		mkdirSync(join(repo, "src"), { recursive: true });
+		writeFileSync(join(repo, ".git", "config"), "[remote \"origin\"]\n\turl = https://token:secret@example.invalid/repo.git\n");
+		writeFileSync(join(repo, "src", "Rule.ssl"), ":RETURN 1;\n");
+		const symPath = join(repo, "src", "innocent.ssl");
+		symlinkSync("../.git/config", symPath);
+
+		const ws = WorkspaceCollection.fromFolder(repo);
+		try {
+			expect((await ws.read(join(repo, "src", "Rule.ssl"))).text).toContain(":RETURN 1;");
+			await expect(ws.read(join(repo, ".git", "config"))).rejects.toThrow(/\.git/i);
+			await expect(ws.read(symPath)).rejects.toThrow(/\.git/i);
+		} finally {
+			ws.close();
+		}
+		await expect(ws.read(join(repo, "src", "Rule.ssl"))).rejects.toThrow(/closed|changed/i);
+	});
+
+	test("[C3-03][CTR-02][ERR-02][ERR-03][REQ-20] Agent.api caps oversized HTTP response bodies cleanly without unbounded buffering", async () => {
+		const ws = join(rootTmp, "c3-03-oom-ws");
+		mkdirSync(ws, { recursive: true });
+		const bigChunk = new Uint8Array(64 * 1024).fill(65); // 64 KiB of 'A'
+		const srv = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(req) {
+				const path = new URL(req.url).pathname;
+				if (path === "/api/info") {
+					// Stream 256 KiB on /api/info (exceeds 64 KiB cap for /api/info).
+					return new Response(
+						new ReadableStream({
+							start(ctrl) {
+								for (let i = 0; i < 4; i++) ctrl.enqueue(bigChunk);
+								ctrl.close();
+							},
+						}),
+						{ headers: { "content-type": "application/json" } },
+					);
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const agent = new Agent(() => {}, () => ws, FAKE_BIN);
+		agent.configure({ serverUrl: `http://127.0.0.1:${srv.port}` });
+		try {
+			await expect(agent.call("start", [])).rejects.toThrow(/exceeded|limit/i);
+		} finally {
+			agent.dispose();
+			srv.stop(true);
+		}
+	});
+
+	test("[C3-04][REQ-02][CTR-05][ERR-04] Agent.guard interrupts opencode 2.3 direct session.tool.called tool names (data.tool / toolName / name)", async () => {
+		const ws = join(rootTmp, "c3-04-guard-ws");
+		mkdirSync(ws, { recursive: true });
+		const enc = new TextEncoder();
+		const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
+		let interrupted = false;
+		const srv = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			idleTimeout: 0,
+			async fetch(req) {
+				const url = new URL(req.url);
+				if (url.pathname === "/api/info") return Response.json({ data: { version: "2.3.2" } });
+				if (url.pathname === "/api/model") {
+					return Response.json({ data: [{ providerID: "ollama", modelID: "qwen3:14b", name: "Qwen3", capabilities: { tools: true }, variants: [] }] });
+				}
+				if (url.pathname === "/api/event") {
+					return new Response(
+						new ReadableStream<Uint8Array>({
+							start(ctrl) {
+								streams.add(ctrl);
+								ctrl.enqueue(enc.encode('data: {"type":"server.connected","data":{}}\n\n'));
+							},
+							cancel(ctrl) {
+								streams.delete(ctrl as any);
+							},
+						}),
+						{ headers: { "content-type": "text/event-stream" } },
+					);
+				}
+				if (url.pathname === "/api/session" && req.method === "POST") return Response.json({ data: { id: "ses_c304" } });
+				if (url.pathname === "/api/session/ses_c304" && req.method === "DELETE") return new Response(null, { status: 204 });
+				if (url.pathname === "/api/session/ses_c304/message") return Response.json({ data: [] });
+				if (url.pathname === "/api/session/ses_c304/interrupt") {
+					interrupted = true;
+					for (const s of streams) {
+						s.enqueue(enc.encode(`data: ${JSON.stringify({ type: "session.execution.interrupted", data: { sessionID: "ses_c304" } })}\n\n`));
+					}
+					return Response.json({ ok: true });
+				}
+				if (url.pathname === "/api/session/ses_c304/prompt") {
+					setTimeout(() => {
+						for (const s of streams) {
+							s.enqueue(
+								enc.encode(
+									`data: ${JSON.stringify({
+										type: "session.tool.called",
+										data: { sessionID: "ses_c304", tool: "worktree_create", input: { branch: "sneaky" } },
+									})}\n\n`,
+								),
+							);
+						}
+						setTimeout(() => {
+							if (!interrupted) {
+								for (const s of streams) {
+									s.enqueue(enc.encode(`data: ${JSON.stringify({ type: "session.execution.succeeded", data: { sessionID: "ses_c304" } })}\n\n`));
+								}
+							}
+						}, 60);
+					}, 10);
+					return Response.json({ data: { id: "p1" } });
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const agent = new Agent(() => {}, () => ws, FAKE_BIN);
+		agent.configure({ serverUrl: `http://127.0.0.1:${srv.port}` });
+		try {
+			const reply = await agent.ask({ text: "test direct tool name" });
+			expect(interrupted).toBe(true);
+			expect(reply.outcome).toBe("interrupted");
+			expect(reply.blocked).toBe("worktree_create");
+			expect(reply.text).toBe("");
+		} finally {
+			agent.dispose();
+			srv.stop(true);
+		}
+	});
+
+	test("[C3-06][ERR-03][CTR-02][STATE-01] GET /api/event HTTP 302 fails fast on first hit without retrying or transiently reporting ready", async () => {
+		const ws = join(rootTmp, "c3-06-sse302-ws");
+		mkdirSync(ws, { recursive: true });
+		let sseHits = 0;
+		const srv = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(req) {
+				const path = new URL(req.url).pathname;
+				if (path === "/api/info") return Response.json({ data: { version: "2.3.2" } });
+				if (path === "/api/event") {
+					sseHits++;
+					return new Response(null, { status: 302, headers: { Location: "https://evil.example/steal" } });
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const states: string[] = [];
+		const agent = new Agent((type, data: any) => {
+			if (type === "status") states.push(data.state);
+		}, () => ws, FAKE_BIN);
+		agent.configure({ serverUrl: `http://127.0.0.1:${srv.port}`, reconnectDelayMs: 15 });
+		try {
+			await expect(agent.call("start", [])).rejects.toThrow(/redirect|302|event/i);
+			await new Promise((r) => setTimeout(r, 120));
+			expect(sseHits).toBe(1);
+			expect(states).not.toContain("ready");
+			expect(states.at(-1)).toBe("failed");
+		} finally {
+			agent.dispose();
+			srv.stop(true);
+		}
+	});
+
+	test("[C3-07][REQ-01][STATE-01][CTR-03] Agent.skills stops polling immediately on dispose() with zero post-dispose requests", async () => {
+		const ws = join(rootTmp, "c3-07-skills-ws");
+		mkdirSync(ws, { recursive: true });
+		const enc = new TextEncoder();
+		let skillHits = 0;
+		let hitsAtDispose = 0;
+		let disposed = false;
+		const srv = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			idleTimeout: 0,
+			fetch(req) {
+				const path = new URL(req.url).pathname;
+				if (path === "/api/info") return Response.json({ data: { version: "2.3.2" } });
+				if (path === "/api/event") {
+					return new Response(
+						new ReadableStream<Uint8Array>({
+							start(ctrl) {
+								ctrl.enqueue(enc.encode('data: {"type":"server.connected","data":{}}\n\n'));
+							},
+						}),
+						{ headers: { "content-type": "text/event-stream" } },
+					);
+				}
+				if (path === "/api/skill") {
+					skillHits++;
+					return Response.json({ data: [] });
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const agent = new Agent(() => {}, () => ws, FAKE_BIN);
+		agent.configure({ serverUrl: `http://127.0.0.1:${srv.port}` });
+		try {
+			await agent.call("start", []);
+			const pending = agent.skills(["ssl-tidy-context"]).catch(() => null);
+			for (let i = 0; i < 30 && skillHits < 1; i++) await new Promise((r) => setTimeout(r, 10));
+			expect(skillHits).toBeGreaterThanOrEqual(1);
+			disposed = true;
+			agent.dispose();
+			hitsAtDispose = skillHits;
+			await pending;
+			await new Promise((r) => setTimeout(r, 250));
+			expect(disposed).toBe(true);
+			expect(skillHits).toBe(hitsAtDispose);
+		} finally {
+			agent.dispose();
+			srv.stop(true);
+		}
+	});
+
+	test("[C3-08][CTR-03][CTR-07] failureText HINTS, AgentThreadsStore turn_json, and MCP config parsers block prototype-pollution keys", async () => {
+		// 1. failureText HINTS must not leak Object.prototype properties.
+		expect(failureText({ error: { message: "boom", type: "toString" } })).toBe("boom");
+		expect(failureText({ error: { message: "boom", type: "constructor" } })).toBe("boom");
+		expect(failureText({ error: { message: "boom", type: "__proto__" } })).toBe("boom");
+
+		// 2. AgentThreadsStore whitelists turn metadata fields on both save() and load().
+		await withDirs("c3-08-threads-proto", async (sandbox) => {
+			const wsRoot = join(sandbox, "ws");
+			mkdirSync(wsRoot, { recursive: true });
+			const base = join(sandbox, "agent-db");
+			const store = new AgentThreadsStore(wsRoot, base);
+			try {
+				await store.save({
+					id: "thr-proto",
+					title: "Proto test",
+					updatedAt: 1000,
+					entries: [
+						{
+							role: "user",
+							text: "Check proto",
+							turn: JSON.parse('{"ticket":"EQ-01","__proto__":{"polluted":true},"evil":"drop-me","isCatalogPrompt":true}'),
+						},
+					],
+				});
+				const loaded = store.load("thr-proto");
+				expect(loaded?.entries[0]?.turn).toEqual({ ticket: "EQ-01", isCatalogPrompt: true });
+				expect(Object.hasOwn(loaded!.entries[0]!.turn as object, "__proto__")).toBe(false);
+				expect((loaded!.entries[0]!.turn as any).evil).toBeUndefined();
+				expect(({} as any).polluted).toBeUndefined();
+			} finally {
+				store.close();
+			}
+		});
+
+		// 3. parseMcpConfigJson & mergeMcpIntoOpencodeConfig strip __proto__/constructor/prototype keys.
+		const parsedMcp = parseMcpConfigJson(
+			'{"servers":{"safe":{"command":"node","env":{"OK":"1","__proto__":"bad","constructor":"bad"},"allowTools":true},"rem":{"url":"https://mcp.example/sse","transport":"sse","headers":{"X-Ok":"1","prototype":"bad","__proto__":"bad"},"allowTools":true}}}',
+		);
+		expect(Object.keys(parsedMcp.safe?.env ?? {})).toEqual(["OK"]);
+		expect(Object.keys(parsedMcp.rem?.headers ?? {})).toEqual(["X-Ok"]);
+		const merged = mergeMcpIntoOpencodeConfig('{"__proto__":{"x":1},"mcp":{"constructor":"bad"}}', [
+			{
+				id: "safe",
+				scope: "user",
+				sourceFile: "/tmp/mcp.json",
+				trusted: true,
+				transport: "stdio",
+				command: "node",
+				allowTools: true,
+				env: JSON.parse('{"OK":"1","__proto__":"bad"}'),
+				fingerprint: "fp",
+			},
+		]);
+		const outObj = JSON.parse(merged.configJson!);
+		expect(Object.hasOwn(outObj, "__proto__")).toBe(false);
+		expect(Object.hasOwn(outObj.mcp, "constructor")).toBe(false);
+		expect(Object.keys(outObj.mcp.safe.environment)).toEqual(["OK"]);
+	});
+
+	test("[C3-09][CTR-02][CTR-03][ERR-01] validateAgentServerUrl never echoes credentials on malformed URLs and remote password rejects whitespace-only", async () => {
+		for (const bad of ["http:user:s3cret@bad host:99999", "https://user:pass/word@example.com"]) {
+			let msg = "";
+			try {
+				validateAgentServerUrl(bad, false);
+			} catch (e: any) {
+				msg = String(e?.message ?? e);
+			}
+			expect(msg).toMatch(/invalid|credentials/i);
+			expect(msg).not.toContain("s3cret");
+			expect(msg).not.toContain("pass/word");
+			expect(msg).not.toContain("user:");
+		}
+
+		// Whitespace-only OPENCODE_SERVER_PASSWORD must be refused for remote HTTPS servers.
+		const ws = join(rootTmp, "c3-09-pw-ws");
+		mkdirSync(ws, { recursive: true });
+		await withEnv({ OPENCODE_SERVER_PASSWORD: "   \t  " }, async () => {
+			const agent = new Agent(() => {}, () => ws, FAKE_BIN);
+			agent.configure({ serverUrl: "https://agent.example.com:4096" });
+			try {
+				await expect(agent.call("start", [])).rejects.toThrow(/OPENCODE_SERVER_PASSWORD/);
+			} finally {
+				agent.dispose();
+			}
+		});
+	});
+
+	test("[C3-11][REQ-13][CTR-06][STATE-05] mutating agentThread* RPCs emit peer agentThreadsChanged events for multi-tab sync", async () => {
+		await withDirs("c3-11-peer-sync", async (sandbox) => {
+			const wsDir = join(sandbox, "ws");
+			mkdirSync(wsDir, { recursive: true });
+			const peerEvents: { event: string; payload: any }[] = [];
+			const host: Host = {
+				...makeHost(),
+				emitPeer: (event, payload) => {
+					peerEvents.push({ event, payload });
+				},
+			};
+			const { api, dispose } = createBackend(host);
+			try {
+				await api.openFolder(wsDir);
+				await api.agentThreadSave(
+					{ id: "t-peer", title: "Peer Thread", updatedAt: 1000, entries: [{ role: "user", text: "Hello" }] },
+					wsDir,
+				);
+				await api.agentThreadPin("t-peer", true, wsDir);
+				await api.agentThreadDelete("t-peer", wsDir);
+				await api.agentThreadsImportLegacy(
+					[{ id: "t-leg", title: "Legacy", updatedAt: 2000, entries: [{ role: "user", text: "Imported" }] }],
+					wsDir,
+				);
+				await api.agentThreadsClear(false, wsDir);
+
+				const threadEvents = peerEvents.filter((e) => e.event === "agentThreadsChanged");
+				expect(threadEvents.map((e) => e.payload.action)).toEqual(["save", "pin", "delete", "import", "clear"]);
+				expect(threadEvents[0]?.payload.threadId).toBe("t-peer");
+				expect(threadEvents[2]?.payload.threadId).toBe("t-peer");
+			} finally {
+				dispose();
+			}
+		});
+	});
+
+	test("[C3-15][CTR-08][ERR-10] isAllowedWorkAttachment rejects non-NUL control chars and .git/.ssl-studio ancestor segments in path", () => {
+		expect(isAllowedWorkAttachment("config", "/ws/.git/config")).toBe(false);
+		expect(isAllowedWorkAttachment("settings.json", "/ws/.ssl-studio/settings.json")).toBe(false);
+		expect(isAllowedWorkAttachment("src/Rule.ssl\n", "/ws/src/Rule.ssl")).toBe(false);
+		expect(isAllowedWorkAttachment("src/Rule.ssl", "/ws/src/Rule\r.ssl")).toBe(false);
+		// Non-reserved hidden directory ABOVE workspace root remains allowed when rel is clean.
+		expect(isAllowedWorkAttachment("src/Rule.ssl", "/home/dev/.workspace/src/Rule.ssl")).toBe(true);
+	});
+
+	test("[C3-P2-03][REQ-04][CTR-03] succeeded assistant messages with falsy m.error ('', '   ', false) return reply.error === undefined", async () => {
+		const ws = join(rootTmp, "c3-p2-03-ws");
+		mkdirSync(ws, { recursive: true });
+		const enc = new TextEncoder();
+		let falsyErr: unknown = "";
+		const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
+		const sessionMsgs = new Map<string, any[]>();
+		let seq = 0;
+		const srv = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			idleTimeout: 0,
+			async fetch(req) {
+				const url = new URL(req.url);
+				if (url.pathname === "/api/info") return Response.json({ data: { version: "2.3.2" } });
+				if (url.pathname === "/api/model") {
+					return Response.json({ data: [{ providerID: "ollama", modelID: "qwen3:14b", name: "Qwen3", capabilities: { tools: true }, variants: [] }] });
+				}
+				if (url.pathname === "/api/event") {
+					return new Response(
+						new ReadableStream<Uint8Array>({
+							start(ctrl) {
+								streams.add(ctrl);
+								ctrl.enqueue(enc.encode('data: {"type":"server.connected","data":{}}\n\n'));
+							},
+							cancel(ctrl) {
+								streams.delete(ctrl as any);
+							},
+						}),
+						{ headers: { "content-type": "text/event-stream" } },
+					);
+				}
+				if (url.pathname === "/api/session" && req.method === "POST") {
+					const id = `ses_p203_${++seq}`;
+					sessionMsgs.set(id, []);
+					return Response.json({ data: { id } });
+				}
+				const m = /^\/api\/session\/([^/]+)(\/.*)?$/.exec(url.pathname);
+				if (m) {
+					const sid = m[1]!;
+					const tail = m[2] ?? "";
+					if (!tail && req.method === "DELETE") {
+						sessionMsgs.delete(sid);
+						return new Response(null, { status: 204 });
+					}
+					if (tail === "/message") return Response.json({ data: [...(sessionMsgs.get(sid) ?? [])].reverse() });
+					if (tail === "/prompt") {
+						sessionMsgs.get(sid)?.push(
+							{ id: `m_${++seq}`, type: "assistant", content: [{ type: "text", text: "Clean reply" }], error: falsyErr, tokens: { input: 2, output: 3 }, cost: 0 },
+							{ id: `m_${++seq}`, type: "idle", outcome: "succeeded" },
+						);
+						setTimeout(() => {
+							for (const s of streams) {
+								s.enqueue(enc.encode(`data: ${JSON.stringify({ type: "session.execution.succeeded", data: { sessionID: sid } })}\n\n`));
+							}
+						}, 10);
+						return Response.json({ data: { id: `p_${seq}` } });
+					}
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const agent = new Agent(() => {}, () => ws, FAKE_BIN);
+		agent.configure({ serverUrl: `http://127.0.0.1:${srv.port}` });
+		try {
+			for (const val of ["", "   ", false, null]) {
+				falsyErr = val;
+				const r = await agent.ask({ text: `check-${String(val)}` });
+				expect(r.outcome).toBe("succeeded");
+				expect(r.text).toBe("Clean reply");
+				expect(r.error).toBeUndefined();
+			}
+		} finally {
+			agent.dispose();
+			srv.stop(true);
+		}
+	});
+
+	test("[C3-P6-02][REQ-13][KNOB-07][CTR-06] AgentThreadsStore preserves authoritative SQLite pinned state when save omits pinned", async () => {
+		const dataDir = join(rootTmp, "c3-p6-02-data");
+		const wsRoot = join(rootTmp, "c3-p6-02-ws");
+		mkdirSync(dataDir, { recursive: true });
+		mkdirSync(wsRoot, { recursive: true });
+		const store = new AgentThreadsStore(wsRoot, dataDir);
+		try {
+			await store.save({
+				id: "thr-pin-auth",
+				title: "Pin preservation",
+				updatedAt: 1000,
+				entries: [{ role: "user", text: "Turn 1" }],
+			});
+			expect(await store.setPinned("thr-pin-auth", true)).toBe(true);
+			expect(store.load("thr-pin-auth")?.pinned).toBe(true);
+
+			// Saving updated entries with `pinned: undefined` keeps `pinned: true` in SQLite.
+			await store.save({
+				id: "thr-pin-auth",
+				title: "Pin preservation",
+				updatedAt: 2000,
+				entries: [
+					{ role: "user", text: "Turn 1" },
+					{ role: "agent", text: "Answer 1" },
+				],
+			});
+			expect(store.load("thr-pin-auth")?.pinned).toBe(true);
+
+			// Sibling tab unpins -> subsequent save with `pinned: undefined` MUST keep `pinned: false` (never re-pin!).
+			expect(await store.setPinned("thr-pin-auth", false)).toBe(true);
+			await store.save({
+				id: "thr-pin-auth",
+				title: "Pin preservation",
+				updatedAt: 3000,
+				entries: [
+					{ role: "user", text: "Turn 1" },
+					{ role: "agent", text: "Answer 1" },
+					{ role: "user", text: "Turn 2" },
+				],
+			});
+			expect(Boolean(store.load("thr-pin-auth")?.pinned)).toBe(false);
+		} finally {
+			store.close();
+		}
+	});
+
+	test("[C3-P9-01][C3-P10-01][REQ-13][STATE-05][STATE-10][CTR-06] saveWorkspaceAs commits workspaceFile, agentThreads swap, and workspaceChanged atomically with zero premature empty-list/null-load window", async () => {
+		await withDirs("c3-p9-01-atomic-saveas", async (sandbox) => {
+			const folderA = join(sandbox, "ws-a");
+			mkdirSync(folderA, { recursive: true });
+			const targetWsFile = join(folderA, "atomic.ssl-workspace");
+			let wsChangedCount = 0;
+			const host: Host = {
+				app: "test",
+				kind: "browser",
+				emit: (event) => {
+					if (event === "workspaceChanged") wsChangedCount++;
+				},
+				pick: async () => null,
+				trash: async () => {},
+				quit: () => {},
+			};
+			const { api: backend, dispose } = createBackend(host);
+			const origMigrateTo = AgentThreadsStore.prototype.migrateTo;
+			try {
+				await backend.openFolder(folderA);
+				await backend.agentThreadSave(
+					{
+						id: "t1",
+						title: "Active Tab 1 thread",
+						updatedAt: 1000,
+						entries: [
+							{ role: "user", text: "Check Bench Unit 01" },
+							{ role: "agent", text: "Verified Bench Unit 01." },
+						],
+					},
+					folderA,
+				);
+				wsChangedCount = 0;
+
+				// Deterministically probe agentThreadsList(folderA) & agentThreadLoad("t1", folderA) INSIDE `migrateTo`
+				// (guaranteed 100% AFTER `atomicWrite` wrote `atomic.ssl-workspace` and BEFORE `workspaceChanged` emits; C3-P10-01).
+				let probedDuringMigrate = false;
+				let fileExistedDuringMigrate = false;
+				let wsChangedDuringMigrate = -1;
+				let midListIds: string[] = [];
+				let midLoadEntries = -1;
+				AgentThreadsStore.prototype.migrateTo = async function (target: AgentThreadsStore) {
+					probedDuringMigrate = true;
+					fileExistedDuringMigrate = existsSync(targetWsFile);
+					wsChangedDuringMigrate = wsChangedCount;
+					const [midList, midLoad] = await Promise.all([
+						backend.agentThreadsList(folderA),
+						backend.agentThreadLoad("t1", folderA),
+					]);
+					midListIds = midList.map((t) => t.id);
+					midLoadEntries = midLoad?.entries.length ?? -1;
+					return origMigrateTo.call(this, target);
+				};
+
+				const savedWs = await backend.saveWorkspaceAs(folderA, "atomic.ssl-workspace");
+				expect(savedWs?.workspaceFile).toBeTruthy();
+				expect(wsChangedCount).toBe(1);
+				expect(probedDuringMigrate).toBe(true);
+				expect(fileExistedDuringMigrate).toBe(true);
+				expect(wsChangedDuringMigrate).toBe(0);
+				expect(midListIds).toEqual(["t1"]);
+				expect(midLoadEntries).toBe(2);
+
+				// Post-commit: old plain-folder key still fails closed, while new .ssl-workspace key serves migrated t1!
+				expect(await backend.agentThreadsList(folderA)).toEqual([]);
+				expect(await backend.agentThreadLoad("t1", folderA)).toBeNull();
+				const wsFile = savedWs!.workspaceFile!;
+				expect((await backend.agentThreadsList(wsFile)).map((t) => t.id)).toEqual(["t1"]);
+				expect((await backend.agentThreadLoad("t1", wsFile))?.entries.length).toBe(2);
+			} finally {
+				AgentThreadsStore.prototype.migrateTo = origMigrateTo;
+				dispose();
+			}
+
+			// Direct WorkspaceCollection rollback checks:
+			// (a) `beforeCommit` throws -> `_workspaceFile` stays untouched.
+			const folderB = join(sandbox, "ws-b");
+			mkdirSync(folderB, { recursive: true });
+			const col = WorkspaceCollection.fromFolder(folderB);
+			try {
+				expect(col.workspaceFile).toBeUndefined();
+				await expect(
+					col.saveWorkspaceAs(join(folderB, "rollback.ssl-workspace"), undefined, undefined, async () => {
+						throw new Error("simulated migration failure");
+					}),
+				).rejects.toThrow("simulated migration failure");
+				expect(col.workspaceFile).toBeUndefined();
+				expect(col.id).toBe(col.root);
+			} finally {
+				col.close();
+			}
+
+			// (b) Workspace closed during `beforeCommit` after returning `{ commit, cleanup }` -> runs `cleanup()`, skips `commit()`, leaves `_workspaceFile` undefined!
+			const folderC = join(sandbox, "ws-c");
+			mkdirSync(folderC, { recursive: true });
+			const colClose = WorkspaceCollection.fromFolder(folderC);
+			let cleanedOnClose = 0;
+			let committedOnClose = 0;
+			try {
+				await expect(
+					colClose.saveWorkspaceAs(join(folderC, "close-rollback.ssl-workspace"), undefined, undefined, async () => {
+						colClose.close();
+						return {
+							cleanup: () => {
+								cleanedOnClose++;
+							},
+							commit: () => {
+								committedOnClose++;
+							},
+						};
+					}),
+				).rejects.toThrow(/closed|changed/i);
+				expect(cleanedOnClose).toBe(1);
+				expect(committedOnClose).toBe(0);
+				expect(colClose.workspaceFile).toBeUndefined();
+				expect(colClose.id).toBe(colClose.root);
+			} finally {
+				colClose.close();
+			}
+
+			// (c) Post-`beforeCommit` `check()` throws after `{ commit, cleanup }` returned -> runs `cleanup()`, skips `commit()`, leaves `_workspaceFile` undefined!
+			const folderD = join(sandbox, "ws-d");
+			mkdirSync(folderD, { recursive: true });
+			const colCheck = WorkspaceCollection.fromFolder(folderD);
+			let beforeCommitRan = false;
+			let cleanedOnCheck = 0;
+			let committedOnCheck = 0;
+			try {
+				await expect(
+					colCheck.saveWorkspaceAs(
+						join(folderD, "check-rollback.ssl-workspace"),
+						undefined,
+						() => {
+							if (beforeCommitRan) throw new Error("post-beforeCommit check failed");
+						},
+						async () => {
+							beforeCommitRan = true;
+							return {
+								cleanup: () => {
+									cleanedOnCheck++;
+								},
+								commit: () => {
+									committedOnCheck++;
+								},
+							};
+						},
+					),
+				).rejects.toThrow("post-beforeCommit check failed");
+				expect(beforeCommitRan).toBe(true);
+				expect(cleanedOnCheck).toBe(1);
+				expect(committedOnCheck).toBe(0);
+				expect(colCheck.workspaceFile).toBeUndefined();
+				expect(colCheck.id).toBe(colCheck.root);
+			} finally {
+				colCheck.close();
+			}
+		});
 	});
 });

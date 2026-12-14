@@ -1,6 +1,31 @@
 // A thin LSP client wired straight to Monaco (ARCHITECTURE: monaco-languageclient
 // needs the whole VS Code workbench). It knows the protocol, not SSL.
+import { redactSecrets } from "../../shared/redact";
 import { backend, on } from "../backend";
+
+function safeErrorMessage(err: unknown, fallback = "LSP request failed"): string {
+	if (err === undefined || err === null) return fallback;
+	if (err instanceof Error) {
+		try {
+			return typeof err.message === "string" ? err.message : String(err.message);
+		} catch {
+			return fallback;
+		}
+	}
+	if (typeof err === "object" && "message" in err) {
+		try {
+			const msg = (err as { message?: unknown }).message;
+			if (typeof msg === "string") return msg;
+		} catch {
+			return fallback;
+		}
+	}
+	try {
+		return String(err);
+	} catch {
+		return fallback;
+	}
+}
 
 type Pending = { resolve: (value: any) => void; reject: (error: any) => void; method: string; asked: number };
 
@@ -48,7 +73,7 @@ export class LspClient {
 			const waiter = this.pending.get(message.id);
 			if (!waiter) return;
 			this.pending.delete(message.id);
-			if (message.error) waiter.reject(Object.assign(new Error(message.error.message), { code: message.error.code }));
+			if (message.error) waiter.reject(Object.assign(new Error(redactSecrets(safeErrorMessage(message.error.message, "LSP request failed"))), { code: message.error.code }));
 			else waiter.resolve(message.result);
 		} else if (message.method && message.id !== undefined) {
 			// A request from the server: answer what we know, null otherwise.
@@ -60,7 +85,7 @@ export class LspClient {
 					(err: any) =>
 						this.send({
 							id: message.id,
-							error: { code: -32603, message: String(err?.message ?? err) },
+							error: { code: -32603, message: redactSecrets(safeErrorMessage(err, "LSP request failed")) },
 						}).catch(() => {}),
 				);
 		} else if (message.method) {
@@ -91,14 +116,17 @@ export class LspClient {
 				this.pending.delete(id);
 				// It never reached the server: its wait says nothing about the server.
 				this.watchOldest();
-				waiter.reject(err instanceof Error ? err : new Error(String(err)));
+				const rawMsg = safeErrorMessage(err, "LSP request failed");
+				const safeMsg = redactSecrets(rawMsg);
+				waiter.reject(err instanceof Error && safeMsg === rawMsg ? err : new Error(safeMsg));
 			});
 		});
 	}
 
 	/** Fails every request in flight, e.g. when the server restarts. */
 	rejectAll(reason: string) {
-		for (const waiter of this.pending.values()) waiter.reject(new Error(`${waiter.method}: ${reason}`));
+		const safeReason = redactSecrets(safeErrorMessage(reason, "LSP session reset"));
+		for (const waiter of this.pending.values()) waiter.reject(new Error(`${waiter.method}: ${safeReason}`));
 		this.pending.clear();
 		// Nothing is owed any more, so nothing shows a silence: the next server is judged by what it is asked.
 		this.heardAnswer();

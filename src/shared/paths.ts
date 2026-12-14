@@ -190,6 +190,11 @@ export const UNLISTED = [".git", "node_modules", ".ssl-studio", ".hutch", "dist"
 /** True when `p` contains ASCII control characters (including NUL, CR, LF, DEL). */
 export const hasControlChars = (p: string): boolean => /[\x00-\x1f\x7f]/.test(p);
 
+/** Normalizes a single path segment against Win32 NTFS ADS (`:stream`) and trailing dots/spaces. */
+function normalizeWin32Segment(seg: string): string {
+	return seg.replace(/:.*$/, "").replace(/[. ]+$/, "").toLowerCase();
+}
+
 /**
  * True when any path segment names Git repository metadata (`.git`), matching
  * case-insensitively and ignoring Win32 NTFS ADS suffixes (`:stream`) and
@@ -201,7 +206,20 @@ export function hasDotGitSegment(p: string): boolean {
 		.replace(/\\/g, "/")
 		.split("/")
 		.filter(Boolean)
-		.some((seg) => seg.replace(/:.*$/, "").replace(/[. ]+$/, "").toLowerCase() === ".git");
+		.some((seg) => normalizeWin32Segment(seg) === ".git");
+}
+
+/**
+ * True when any path segment names SSL Studio's internal scratch directory (`.ssl-studio`),
+ * matching case-insensitively and stripping Win32 NTFS ADS suffixes and trailing dots/spaces.
+ */
+export function hasScratchSegment(p: string): boolean {
+	if (!p) return false;
+	return p
+		.replace(/\\/g, "/")
+		.split("/")
+		.filter(Boolean)
+		.some((seg) => normalizeWin32Segment(seg) === ".ssl-studio");
 }
 
 /**

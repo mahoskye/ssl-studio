@@ -57,10 +57,13 @@ export function filterToggle(text: () => string, setText: (value: string) => voi
 	};
 }
 
+/** Platform-aware shortcut label for list filtering (`Cmd+F` on macOS, `Ctrl+F` elsewhere). */
+export const filterShortcutLabel = (mac = isMacPlatform()): string => displayKeyForPlatform("ctrl+f", mac);
+
 /** The menu item that shows a list's filter; `before` runs first (to open a folded section, say). */
 export const filterMenuItem = (toggle: FilterToggle, before?: () => void, label = "Filter…"): MenuItem => ({
 	label,
-	keys: displayKeyForPlatform("ctrl+f", isMacPlatform()),
+	keys: filterShortcutLabel(),
 	run: () => {
 		before?.();
 		toggle.open();

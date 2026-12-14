@@ -11,18 +11,21 @@ import {
 	buildXtermTheme,
 	classifyTerminalKeyAction,
 	formatReadOnlyTerminalAdvisory,
-	isSafeTerminalLink,
 	nextTerminalListboxIndex,
+	parseSafeTerminalLink,
 	resolveTerminalFindKeySpec,
+	sanitizeTerminalTitle,
 	type TerminalInfo,
 	type TerminalProfile,
 } from "../../shared/terminal";
+import { redactSecrets } from "../../shared/redact";
 import { backend, on } from "../backend";
 import { ask } from "../dialogs";
 import { Icon } from "../Icon";
-import { displayKey, effectiveKeys, keysOf } from "../keys";
+import { displayKeyForPlatform, effectiveKeys, keysOf } from "../keys";
 import { Menu, type MenuItem } from "../Menu";
 import { chooseFromMenu } from "./RowMenu";
+import { searchAltToggleKey } from "./searchLines";
 import {
 	canonical,
 	isInsideWorkspace,
@@ -80,6 +83,11 @@ let preserveTabsFocus = false;
 
 const isMacPlatform = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
 
+/** True while an IME composition session is active (prevents hijacking CJK Escape/Enter/shortcuts; C3-D7). */
+export function isImeComposing(e: { isComposing?: boolean; keyCode?: number } | null | undefined): boolean {
+	return Boolean(e && (e.isComposing || e.keyCode === 229));
+}
+
 function formatExitBanner(exitCode: number | null): string {
 	const codeLabel = exitCode === null ? "" : ` with code ${exitCode}`;
 	return `\r\n\x1b[2m[Process exited${codeLabel} — press Enter to restart]\x1b[0m\r\n`;
@@ -111,18 +119,23 @@ function bufferEarlyExit(id: string, exitCode: number | null) {
 	earlyExits.set(id, exitCode);
 }
 
-function newTerminalShortcutLabel(): string {
+export function newTerminalShortcutLabel(): string {
+	const mac = isMacPlatform();
+	const overrides = state.settings.keys ?? {};
+	const custom = Object.entries(overrides).find(([, cmd]) => cmd === "terminal-new")?.[0]?.trim().toLowerCase();
+	if (custom) return displayKeyForPlatform(custom, mac);
 	const map = effectiveKeys(
 		{ "ctrl+shift+`": "terminal-new", "ctrl+shift+~": "terminal-new" },
-		state.settings.keys ?? {},
+		overrides,
 	);
 	const first = keysOf("terminal-new", map)[0];
-	return first ? displayKey(first) : "";
+	return first ? displayKeyForPlatform(first, mac) : "";
 }
 
-function findShortcutLabel(): string {
-	const spec = resolveTerminalFindKeySpec(isMacPlatform(), state.settings.keys);
-	return spec ? displayKey(spec) : "";
+export function findShortcutLabel(): string {
+	const mac = isMacPlatform();
+	const spec = resolveTerminalFindKeySpec(mac, state.settings.keys);
+	return spec ? displayKeyForPlatform(spec, mac) : "";
 }
 
 function readCssToken(styles: CSSStyleDeclaration, name: string, fallback: string): string {
@@ -227,19 +240,27 @@ async function ensureProfilesLoaded() {
 }
 
 async function copySelection(rt: TerminalRuntime) {
+	const epoch = terminalWorkspaceEpoch;
+	if (runtimes.get(rt.id) !== rt) return;
 	const text = rt.term.getSelection();
 	if (!text) return;
 	const { copyText } = await import("../commands");
+	if (epoch !== terminalWorkspaceEpoch) return;
 	await copyText(text, "Copied terminal selection.");
 }
 
 async function pasteIntoTerminal(rt: TerminalRuntime) {
+	const epoch = terminalWorkspaceEpoch;
 	const info = terminals().find((t) => t.id === rt.id);
-	if (!info?.alive) return;
+	if (!info?.alive || runtimes.get(rt.id) !== rt) return;
 	try {
 		const text = await navigator.clipboard?.readText();
+		if (epoch !== terminalWorkspaceEpoch || runtimes.get(rt.id) !== rt) return;
+		const latest = terminals().find((t) => t.id === rt.id);
+		if (!latest?.alive) return;
 		if (text) rt.term.paste(text);
 	} catch {
+		if (epoch !== terminalWorkspaceEpoch || runtimes.get(rt.id) !== rt) return;
 		notify(
 			isMacPlatform()
 				? "Could not read from clipboard. Press Cmd+V in the terminal to paste."
@@ -273,8 +294,10 @@ function createRuntimeFor(info: TerminalInfo): TerminalRuntime {
 	const fit = new FitAddon();
 	const search = new SearchAddon();
 	const webLinks = new WebLinksAddon((event, uri) => {
-		if (!(event.ctrlKey || event.metaKey) || !isSafeTerminalLink(uri)) return;
-		window.open(uri, "_blank", "noopener,noreferrer");
+		if (!(event.ctrlKey || event.metaKey)) return;
+		const safeHref = parseSafeTerminalLink(uri);
+		if (!safeHref) return;
+		window.open(safeHref, "_blank", "noopener,noreferrer");
 	});
 	term.loadAddon(fit);
 	term.loadAddon(search);
@@ -296,7 +319,7 @@ function createRuntimeFor(info: TerminalInfo): TerminalRuntime {
 	};
 
 	term.attachCustomKeyEventHandler((ev) => {
-		if (ev.type !== "keydown") return true;
+		if (ev.type !== "keydown" || isImeComposing(ev)) return true;
 		const action = classifyTerminalKeyAction(ev, {
 			mac: isMacPlatform(),
 			hasSelection: term.hasSelection(),
@@ -425,7 +448,7 @@ export async function createTerminal(profileId?: string, title?: string, cwd?: s
 		return finalInfo;
 	} catch (err: any) {
 		if (epoch === terminalWorkspaceEpoch) {
-			notify(`Could not start terminal: ${err?.message ?? String(err)}`, "error");
+			notify(`Could not start terminal: ${redactSecrets(String(err?.message ?? err))}`, "error");
 		}
 		return null;
 	} finally {
@@ -486,10 +509,12 @@ export async function restartTerminal(id: string) {
 }
 
 export async function renameTerminal(id: string) {
+	const epoch = terminalWorkspaceEpoch;
 	const existing = terminals().find((t) => t.id === id);
 	if (!existing) return;
 	const next = await ask("Rename terminal", existing.title);
-	const trimmed = next?.trim();
+	if (epoch !== terminalWorkspaceEpoch) return;
+	const trimmed = sanitizeTerminalTitle(next, "");
 	if (!trimmed) return;
 	setTerminals((prev) => prev.map((t) => (t.id === id ? { ...t, title: trimmed } : t)));
 }
@@ -624,19 +649,88 @@ export function activateTerminalFromListbox(id: string) {
 }
 
 /**
- * Handles keyboard events on `.term-tab-row` `[role="option"]` (D2, N1, ADR 0010).
- * Ignores events bubbled from child controls (such as inline Kill / Restart `<button>`s)
+ * Handles keyboard events on `.term-find-bar` (C3-D7 IME guard, C3-D8 Alt+C / Alt+R toggles, Escape close).
+ */
+export function handleTerminalFindBarKeyDown(e: {
+	key: string;
+	code?: string;
+	altKey?: boolean;
+	ctrlKey?: boolean;
+	metaKey?: boolean;
+	shiftKey?: boolean;
+	isComposing?: boolean;
+	keyCode?: number;
+	getModifierState?: (key: string) => boolean;
+	preventDefault: () => void;
+	stopPropagation: () => void;
+}): boolean {
+	if (isImeComposing(e)) return false;
+	if (e.key === "Escape") {
+		e.preventDefault();
+		e.stopPropagation();
+		closeTerminalFind();
+		return true;
+	}
+	const altKey = searchAltToggleKey({
+		altKey: Boolean(e.altKey),
+		ctrlKey: Boolean(e.ctrlKey),
+		metaKey: Boolean(e.metaKey),
+		shiftKey: Boolean(e.shiftKey),
+		key: e.key,
+		code: e.code,
+		getModifierState: typeof e.getModifierState === "function" ? (k) => e.getModifierState!(k) : undefined,
+	});
+	if (altKey === "c") {
+		e.preventDefault();
+		e.stopPropagation();
+		toggleTerminalFindCaseSensitive();
+		return true;
+	}
+	if (altKey === "r") {
+		e.preventDefault();
+		e.stopPropagation();
+		toggleTerminalFindRegex();
+		return true;
+	}
+	return false;
+}
+
+/** Handles keyboard events on `.term-find-input` (C3-D7 IME guard + Enter / Shift+Enter navigation). */
+export function handleTerminalFindInputKeyDown(e: {
+	key: string;
+	shiftKey?: boolean;
+	isComposing?: boolean;
+	keyCode?: number;
+	preventDefault: () => void;
+	stopPropagation: () => void;
+}): boolean {
+	if (isImeComposing(e)) return false;
+	if (e.key === "Enter") {
+		e.preventDefault();
+		e.stopPropagation();
+		runTerminalFind(e.shiftKey ? "prev" : "next");
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Handles keyboard events on `.term-tab-row` `[role="option"]` (D2, N1, ADR 0010, C3-D7).
+ * Ignores IME composition and events bubbled from child controls (such as inline Kill / Restart `<button>`s)
  * so keyboard `Enter`/`Space` activates the focused child button natively instead of being swallowed.
  */
 export function handleTerminalTabRowKeyDown(
 	item: TerminalInfo,
 	e: {
 		key: string;
+		isComposing?: boolean;
+		keyCode?: number;
 		target: unknown;
 		currentTarget: { parentElement: { querySelectorAll: <T extends Element = Element>(sel: string) => ArrayLike<T> } | null } | null;
 		preventDefault: () => void;
 	},
 ): boolean {
+	if (isImeComposing(e)) return false;
 	if (!e.currentTarget || e.target !== e.currentTarget) return false;
 	const list = terminals();
 	const curIdx = list.findIndex((t) => t.id === item.id);
@@ -1047,6 +1141,7 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null; initi
 
 	const openStageContextMenu = async (e: MouseEvent) => {
 		e.preventDefault();
+		const epoch = terminalWorkspaceEpoch;
 		const id = activeTerminalId();
 		const info = terminals().find((t) => t.id === id) ?? null;
 		const rt = id ? runtimes.get(id) : undefined;
@@ -1069,20 +1164,26 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null; initi
 			],
 			{ x: e.clientX, y: e.clientY },
 		);
-		if (!choice) return;
-		if (choice === "copy" && rt) void copySelection(rt);
-		else if (choice === "paste") void pasteActiveTerminal();
-		else if (choice === "select-all" && rt) rt.term.selectAll();
-		else if (choice === "find") openTerminalFind();
-		else if (choice === "clear") clearActiveTerminal();
-		else if (choice === "new") void createTerminal();
-		else if (choice === "restart" && id) void restartTerminal(id);
-		else if (choice === "kill" && id) void killTerminal(id);
+		if (!choice || epoch !== terminalWorkspaceEpoch) return;
+		const liveRt = id ? runtimes.get(id) : undefined;
+		const liveInfo = id ? (terminals().find((t) => t.id === id) ?? null) : null;
+		const sameRuntime = Boolean(rt && liveRt === rt);
+		if (choice === "copy" && sameRuntime && liveRt) void copySelection(liveRt);
+		else if (choice === "paste" && sameRuntime && liveRt && liveInfo?.alive) void pasteIntoTerminal(liveRt);
+		else if (choice === "select-all" && sameRuntime && liveRt) liveRt.term.selectAll();
+		else if (choice === "find" && sameRuntime) openTerminalFind();
+		else if (choice === "clear" && sameRuntime && liveRt) {
+			liveRt.term.clear();
+			liveRt.term.focus();
+		} else if (choice === "new" && state.workspace) void createTerminal();
+		else if (choice === "restart" && id && liveInfo) void restartTerminal(id);
+		else if (choice === "kill" && id && liveInfo) void killTerminal(id);
 	};
 
 	const openTabContextMenu = async (info: TerminalInfo, e: MouseEvent) => {
 		e.preventDefault();
 		e.stopPropagation();
+		const epoch = terminalWorkspaceEpoch;
 		const choice = await chooseFromMenu(
 			`${info.title} terminal actions`,
 			[
@@ -1093,6 +1194,8 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null; initi
 			],
 			{ x: e.clientX, y: e.clientY },
 		);
+		if (!choice || epoch !== terminalWorkspaceEpoch) return;
+		if (!terminals().some((t) => t.id === info.id)) return;
 		if (choice === "rename") void renameTerminal(info.id);
 		else if (choice === "restart") void restartTerminal(info.id);
 		else if (choice === "kill") void killTerminal(info.id);
@@ -1105,13 +1208,7 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null; initi
 					class="term-find-bar"
 					role="search"
 					aria-label="Find in terminal"
-					onKeyDown={(e) => {
-						if (e.key === "Escape") {
-							e.preventDefault();
-							e.stopPropagation();
-							closeTerminalFind();
-						}
-					}}
+					onKeyDown={(e) => handleTerminalFindBarKeyDown(e)}
 				>
 					<input
 						ref={(el) => {
@@ -1127,18 +1224,12 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null; initi
 						onInput={(e) => {
 							updateTerminalFindQuery(e.currentTarget.value);
 						}}
-						onKeyDown={(e) => {
-							if (e.key === "Enter") {
-								e.preventDefault();
-								e.stopPropagation();
-								runTerminalFind(e.shiftKey ? "prev" : "next");
-							}
-						}}
+						onKeyDown={(e) => handleTerminalFindInputKeyDown(e)}
 					/>
 					<button
 						type="button"
 						class={`term-find-btn${findCaseSensitive() ? " active" : ""}`}
-						title="Match Case"
+						title={`Match Case (${isMacPlatform() ? "Option+C" : "Alt+C"})`}
 						aria-label="Match Case"
 						aria-pressed={findCaseSensitive() ? "true" : "false"}
 						onClick={toggleTerminalFindCaseSensitive}
@@ -1148,7 +1239,7 @@ export function Terminal(props?: { initialStageEl?: HTMLDivElement | null; initi
 					<button
 						type="button"
 						class={`term-find-btn${findRegex() ? " active" : ""}`}
-						title="Use Regular Expression"
+						title={`Use Regular Expression (${isMacPlatform() ? "Option+R" : "Alt+R"})`}
 						aria-label="Use Regular Expression"
 						aria-pressed={findRegex() ? "true" : "false"}
 						onClick={toggleTerminalFindRegex}

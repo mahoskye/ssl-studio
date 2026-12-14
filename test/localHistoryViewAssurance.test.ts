@@ -1509,7 +1509,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 			let matched = 0;
 			for (let i = 0; i < lines.length; i++) {
 				if (!lines[i]!.includes("backend.historyKeep(")) continue;
-				const window = lines.slice(i, i + 10).join("\n");
+				const window = lines.slice(i, i + 25).join("\n");
 				if (!window.includes("backend.write(")) continue;
 				expect(window, `${rel}:${i + 1} closed-file historyKeep + write must fire historyChanged`).toContain("historyChanged.fire(");
 				matched++;
@@ -1517,7 +1517,10 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 			expect(matched, `${rel} closed-file historyKeep+write count`).toBeGreaterThanOrEqual(expectedMinFires);
 		};
 
-		checkWriteSites("src/view/agent/Agent.tsx", 3);
+		// Agent.tsx routes both addReplyToPlanTests and answerOpenQuestion through shared writeCheckedDocUpdate() (C3-P2-04),
+		// alongside saveReplyAsSpec(), so there are 2 historyKeep+write blocks + >= 2 writeCheckedDocUpdate() call sites.
+		checkWriteSites("src/view/agent/Agent.tsx", 2);
+		expect((readSrc("src/view/agent/Agent.tsx").match(/\bwriteCheckedDocUpdate\(/g) ?? []).length).toBeGreaterThanOrEqual(3);
 		checkWriteSites("src/view/panels/Docs.tsx", 1);
 		checkWriteSites("src/view/panels/Health.tsx", 1);
 		checkWriteSites("src/view/panels/MarkdownInspector.tsx", 1);

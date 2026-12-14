@@ -973,9 +973,13 @@ export function hydrateMathInElement(root: HTMLElement): void {
 }
 
 /** `html` must already be sanitised. Anchors are for a document; a reply has no links into itself. */
-export function finishMarkdown(html: string, options: { anchors?: boolean; tickets?: readonly TicketRef[]; named?: NameResolver } = {}): string {
+export function finishMarkdown(
+	html: string,
+	options: { anchors?: boolean; tickets?: readonly TicketRef[]; named?: NameResolver; math?: boolean } = {},
+): string {
+	const runMath = options.math !== false;
 	const names = options.named && html.includes("[[") ? options.named : undefined;
-	const hasExtra = html.includes("==") || html.includes("#") || html.includes("[!") || html.includes("$");
+	const hasExtra = html.includes("==") || html.includes("#") || html.includes("[!") || (runMath && html.includes("$"));
 	if (!options.anchors && !options.tickets?.length && !names && !html.includes("<table") && !hasExtra) return html;
 	const holder = document.createElement("template");
 	holder.innerHTML = html;
@@ -983,7 +987,7 @@ export function finishMarkdown(html: string, options: { anchors?: boolean; ticke
 	if (options.anchors) anchorHeadings(holder);
 	if (names) linkNames(holder, names);
 	if (options.tickets?.length) linkTickets(holder, options.tickets);
-	if (html.includes("$")) renderMath(holder);
+	if (runMath && html.includes("$")) renderMath(holder);
 	if (html.includes("==")) renderHighlights(holder);
 	if (html.includes("#")) renderTags(holder);
 	markShortColumns(holder);

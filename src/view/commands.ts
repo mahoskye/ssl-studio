@@ -2980,7 +2980,7 @@ export function resolveCommandKey(
 	overrides: Record<string, string> = {},
 ): { id: string | undefined; pressed: string[] } {
 	const pressed = keyNamesForPlatform(e, mac);
-	let id = pressed.map((name) => map[name]).find(Boolean);
+	let id = pressed.map((name) => (Object.hasOwn(map, name) ? map[name] : undefined)).find(Boolean);
 	if (mac && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "-" || e.code === "Minus")) {
 		const cmdMinusUnbound = Object.entries(overrides).some(([k, v]) => k.toLowerCase() === "cmd+-" && v === "");
 		if (!cmdMinusUnbound && (id === undefined || id === "go-back")) {

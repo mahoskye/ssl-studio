@@ -11,6 +11,7 @@ import { errors } from "./errors";
 import { session, diagnostics } from "./lsp/session";
 import { procedureSpans } from "./plan/build";
 import { isPlanPath } from "./plan/model";
+import { redactSecrets } from "../shared/redact";
 import { activeDoc, openFile, saveSetting, setMarkdownMode, setState, state } from "./state";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -217,13 +218,13 @@ export async function selftest() {
 			report.procedureSpans = procedureSpans(await session.scratchTree("/* Doc;\n:PROCEDURE P;\n:ENDPROC;\n"));
 		}
 	} catch (e: any) {
-		errors.push(String(e?.stack ?? e));
+		errors.push(redactSecrets(String(e?.stack ?? e)));
 	}
 	try {
 		// A Markdown document's Live editor, in this webview: its keys, as Settings has them.
 		report.liveKeys = await liveKeysCheck(await backend.files());
 	} catch (e: any) {
-		errors.push(String(e?.stack ?? e));
+		errors.push(redactSecrets(String(e?.stack ?? e)));
 	}
 	try {
 		// A plan's chart, in this webview: laid out, and its findings in Problems.
@@ -234,7 +235,7 @@ export async function selftest() {
 			report.planEdges = document.querySelectorAll(".plan-edge").length;
 		}
 	} catch (e: any) {
-		errors.push(String(e?.stack ?? e));
+		errors.push(redactSecrets(String(e?.stack ?? e)));
 	}
 	try {
 		// The chart's lines are drawn with rounded corners, and its picture can be written out, in this webview.
@@ -245,7 +246,7 @@ export async function selftest() {
 			report.planPicture = await pictureParses(chart);
 		}
 	} catch (e: any) {
-		errors.push(String(e?.stack ?? e));
+		errors.push(redactSecrets(String(e?.stack ?? e)));
 	}
 	try {
 		// The call graph, in this webview: laid out and drawn, with its key, and its picture written out.
@@ -270,14 +271,14 @@ export async function selftest() {
 			});
 		}
 	} catch (e: any) {
-		errors.push(String(e?.stack ?? e));
+		errors.push(redactSecrets(String(e?.stack ?? e)));
 	}
 	let docs: typeof import("./selftestDocs") | null = null;
 	try {
 		docs = await import("./selftestDocs");
 		report.docs = await docs.selftestDocs();
 	} catch (e: any) {
-		errors.push(String(e?.stack ?? e));
+		errors.push(redactSecrets(String(e?.stack ?? e)));
 	}
 	try {
 		const plan = state.info?.selftestCycle ? (await backend.files()).find(isPlanPath) : undefined;
@@ -289,7 +290,7 @@ export async function selftest() {
 		// Writing a document, once the working documents are there: the ticket it links to is one of them.
 		if (state.info?.selftestCycle && docs && report.work && !(report.work as any).failed) report.writing = await docs.selftestWriting();
 	} catch (e: any) {
-		errors.push(String(e?.stack ?? e));
+		errors.push(redactSecrets(String(e?.stack ?? e)));
 	}
 	report.timingsMs = timings;
 	// Monaco cancels work when a diff or an editor closes before it finishes, as an accepted review does.

@@ -53,6 +53,10 @@ import { docs } from "../project";
 import { appendNoteToTicket, promoteToKnowledge, saveAsSnippet, staleCatalogSummary, staleCatalogSummaryAsync, ticketAtHand, updateCatalogs, workPrompt } from "../projectDocs";
 import { languageFor } from "../editor/languages";
 import { recall, remember } from "../graph/canvas";
+import { displayKeyForPlatform, isMacPlatform } from "../keys";
+
+/** Platform-aware shortcut label for sending the Agent composer prompt (`Cmd+Enter` on macOS, `Ctrl+Enter` elsewhere; C3-14). */
+export const composerSendShortcutLabel = (mac = isMacPlatform()): string => displayKeyForPlatform("ctrl+enter", mac);
 
 export type AgentDraftOptions = {
 	cleanContext?: boolean;
@@ -1229,17 +1233,38 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 				throw new Error("The workspace changed while this proposal was open. Nothing was written.");
 			}
 			if (stale) throw new Error(stale);
-			if (documents.get(key)) {
+			const openNow = documents.get(key);
+			if (openNow && !openNow.model.isDisposed()) {
 				if (!applyText(key, final)) {
 					throw new Error(`${rel} could not be updated because its editor was closed.`);
 				}
 			} else {
 				await backend.historyKeep(targetPath).catch(() => {});
-				await backend.write(targetPath, final);
-				historyChanged.fire(key);
-				void scriptsCameTo(targetPath, targetPath, "file");
-				setState((s) => { s.treeVersion += 1; });
+				if (!stillSameWs()) {
+					throw new Error("The workspace changed while this proposal was open. Nothing was written.");
+				}
+				if (isPathReadOnly(targetPath, snapshot(state).workspace)) {
+					throw new Error(`${rel} is inside a read-only workspace folder. Nothing was written.`);
+				}
+				const openedDuringKeep = documents.get(key);
+				if (openedDuringKeep && !openedDuringKeep.model.isDisposed()) {
+					const recheck = reviewTargetRefusal(rel, await readReviewTarget(targetPath), original);
+					if (!stillSameWs()) {
+						throw new Error("The workspace changed while this proposal was open. Nothing was written.");
+					}
+					if (recheck) throw new Error(recheck);
+					if (!applyText(key, final)) {
+						throw new Error(`${rel} could not be updated because its editor was closed.`);
+					}
+				} else {
+					await backend.write(targetPath, final);
+					if (!stillSameWs()) return;
+					historyChanged.fire(key);
+					void scriptsCameTo(targetPath, targetPath, "file");
+					setState((s) => { s.treeVersion += 1; });
+				}
 			}
+			if (!stillSameWs()) return;
 			notify(`Applied reviewed edit to ${rel}.`);
 		},
 	});
@@ -1279,8 +1304,56 @@ export function answeredQuestion(docText: string, answerMd: string, mark: boolea
 	return marked === null ? { text, unmarked: true } : { text: marked, unmarked: false };
 }
 
+/**
+ * Applies a computed document update to either an open editor buffer (refusing if the buffer
+ * drifted from `expectedText` while async reads/historyKeep ran; ADR 0009, C3-P2-04) or a closed
+ * workspace file (with pre-write `historyKeep`, workspace-reset/RO re-checks, and `historyChanged.fire`).
+ */
+export async function writeCheckedDocUpdate(options: {
+	path: string;
+	expectedText: string;
+	nextText: string;
+	stillSameWs: () => boolean;
+	readOnlyError: string;
+	staleError: string;
+	closedEditorError: string;
+}): Promise<"ok" | "stale" | "aborted"> {
+	const key = canonical(options.path);
+	const tryApplyOpen = async (openDoc: { model: monaco.editor.ITextModel }): Promise<"ok" | "stale" | "aborted"> => {
+		if (openDoc.model.getValue() !== options.expectedText) {
+			notify(options.staleError, "error");
+			return "stale";
+		}
+		const clean = !state.dirty[key];
+		if (!applyText(key, options.nextText)) {
+			notify(options.closedEditorError, "error");
+			return "aborted";
+		}
+		if (clean) await save(key, { format: false });
+		return options.stillSameWs() ? "ok" : "aborted";
+	};
+	const openNow = documents.get(key);
+	if (openNow && !openNow.model.isDisposed()) {
+		return tryApplyOpen(openNow);
+	}
+	await backend.historyKeep(options.path).catch(() => {});
+	if (!options.stillSameWs()) return "aborted";
+	if (isPathReadOnly(options.path, snapshot(state).workspace)) {
+		notify(options.readOnlyError, "error");
+		return "aborted";
+	}
+	const openedDuringKeep = documents.get(key);
+	if (openedDuringKeep && !openedDuringKeep.model.isDisposed()) {
+		return tryApplyOpen(openedDuringKeep);
+	}
+	await backend.write(options.path, options.nextText);
+	if (!options.stillSameWs()) return "aborted";
+	historyChanged.fire(key);
+	return "ok";
+}
+
 /** Creates a new spec document in `docs/specs/` from an Agent reply, pre-linked to the active ticket. */
-async function saveReplyAsSpec(replyText: string, ticketKey?: string): Promise<string | null> {
+export async function saveReplyAsSpec(replyText: string, ticketKey?: string): Promise<string | null> {
 	const ws = snapshot(state).workspace;
 	const root = ws?.root;
 	if (!root || !state.project) {
@@ -1342,14 +1415,32 @@ async function saveReplyAsSpec(replyText: string, ticketKey?: string): Promise<s
 	];
 	const cleanBody = replyText.trim().replace(/^#\s+[^\r\n]+\r?\n+/, "");
 	const content = `${fmLines.join("\n")}# ${title}\n\n${cleanBody}\n`;
+	let createdFile = false;
+	const cleanupEmptyFile = async () => {
+		if (!createdFile || !stillSameWs() || isPathReadOnly(dest, snapshot(state).workspace)) return;
+		const sizes = await backend.sizes([dest]).catch(() => null);
+		if (sizes?.[dest] === 0 && stillSameWs() && !isPathReadOnly(dest, snapshot(state).workspace)) {
+			await backend.trash(dest).catch(() => {});
+		}
+	};
 	try {
 		await backend.create(dest, "file");
+		createdFile = true;
+		if (!stillSameWs()) return null;
+		if (isPrimaryReadOnly(snapshot(state).workspace) || isPathReadOnly(dest, snapshot(state).workspace)) {
+			await cleanupEmptyFile();
+			notify("Cannot save a spec because its destination folder is read-only.", "error");
+			return null;
+		}
 		await backend.write(dest, content);
 	} catch (e: any) {
+		await cleanupEmptyFile();
+		if (!stillSameWs()) return null;
 		notify(String(e?.message ?? e), "error");
 		return null;
 	}
 	if (!stillSameWs()) return null;
+	historyChanged.fire(canonical(dest));
 	setState((s) => { s.treeVersion += 1; });
 	refreshDocAudit();
 	await openFile(dest, { keep: true });
@@ -1500,18 +1591,16 @@ function EntryView(props: { entry: Entry }) {
 			return notify(`All selected test cases are already present in ${baseName(pickedPlan.path)}.`);
 		}
 		const printed = printPlan(updated);
-		if (open) {
-			const clean = !state.dirty[key];
-			if (!applyText(key, printed)) {
-				return notify(`Could not update ${baseName(pickedPlan.path)} because its editor was closed.`, "error");
-			}
-			if (clean) await save(key, { format: false });
-		} else {
-			await backend.historyKeep(pickedPlan.path).catch(() => {});
-			if (!stillSameWs()) return;
-			await backend.write(pickedPlan.path, printed);
-			historyChanged.fire(key);
-		}
+		const written = await writeCheckedDocUpdate({
+			path: pickedPlan.path,
+			expectedText: raw,
+			nextText: printed,
+			stillSameWs,
+			readOnlyError: `Cannot update ${baseName(pickedPlan.path)} because it is inside a read-only workspace folder.`,
+			staleError: `${baseName(pickedPlan.path)} was edited while preparing tests. Try again so your edits are not overwritten.`,
+			closedEditorError: `Could not update ${baseName(pickedPlan.path)} because its editor was closed.`,
+		});
+		if (written !== "ok") return;
 		if (!stillSameWs()) return;
 		setState((s) => { s.treeVersion += 1; });
 		await openFile(pickedPlan.path, { keep: true });
@@ -1604,18 +1693,16 @@ function EntryView(props: { entry: Entry }) {
 			return notify("Cannot record an answer because the question document is in a read-only workspace folder.", "error");
 		}
 		const { text: next, unmarked } = answeredQuestion(cur, props.entry.text, action === WRITE_MARK);
-		if (open) {
-			const clean = !state.dirty[key];
-			if (!applyText(key, next)) {
-				return notify("Could not update the question document because its editor was closed.", "error");
-			}
-			if (clean) await save(key, { format: false });
-		} else {
-			await backend.historyKeep(target.path).catch(() => {});
-			if (!stillSameWs()) return;
-			await backend.write(target.path, next);
-			historyChanged.fire(key);
-		}
+		const written = await writeCheckedDocUpdate({
+			path: target.path,
+			expectedText: cur,
+			nextText: next,
+			stillSameWs,
+			readOnlyError: "Cannot record an answer because the question document is in a read-only workspace folder.",
+			staleError: `${target.title || baseName(target.path)} was edited while recording the answer. Try again so your edits are not overwritten.`,
+			closedEditorError: "Could not update the question document because its editor was closed.",
+		});
+		if (written !== "ok") return;
 		if (!stillSameWs()) return;
 		setState((s) => { s.treeVersion += 1; });
 		refreshDocAudit();
@@ -2829,6 +2916,7 @@ export function AgentPanel() {
 		if (!doc) return "Open an SSL file to tidy it.";
 		if (doc.model.getLanguageId() !== "ssl") return "Tidy works on SSL files. This is not one.";
 		if (!ws || !isInsideWorkspace(doc.path, ws)) return "Open an SSL file inside the workspace to tidy it.";
+		if (!isAllowedWorkspaceFile(doc.path, ws)) return "Cannot tidy hidden files or workspace metadata.";
 		if (isPathReadOnly(doc.path, ws)) return "Cannot tidy a file inside a read-only workspace folder.";
 		if (isPrimaryReadOnly(ws)) return "Cannot tidy while the Primary workspace folder is read-only (tidy notes are written to Primary design/).";
 		if (isPathReadOnly(notePath(doc.path, ws.root, ws), ws)) return "Cannot tidy while the target tidy notes folder (design/) is read-only.";
@@ -3073,7 +3161,7 @@ export function AgentPanel() {
 				<textarea
 					ref={box}
 					aria-label="Question for the agent"
-					placeholder="Ask about this code (Ctrl+Enter)"
+					placeholder={`Ask about this code (${composerSendShortcutLabel()})`}
 					value={draft()}
 					onInput={(e) => (setDraft(e.currentTarget.value), setNotSent(""))}
 					onKeyDown={(e) => shouldSendOnComposerKeyDown(e) && (e.preventDefault(), send())}
@@ -3298,7 +3386,7 @@ export function AgentPanel() {
 							{agent.stopping ? "Stopping…" : "Stop this reply"}
 						</button>
 					</Show>
-					<button class="primary" type="submit" disabled={isBusy()} title={isBusy() ? "The agent is still working on the last request. Stop this reply to send another." : "Send (Ctrl+Enter)"}>
+					<button class="primary" type="submit" disabled={isBusy()} title={isBusy() ? "The agent is still working on the last request. Stop this reply to send another." : `Send (${composerSendShortcutLabel()})`}>
 						Send
 					</button>
 				</div>

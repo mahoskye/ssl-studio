@@ -17,13 +17,13 @@ import { backend } from "../backend";
 import { choose } from "../dialogs";
 import { docAuditData, refreshDocAudit } from "../docAudit";
 import { monaco } from "../editor/monaco";
-import { diagnostics } from "../lsp/session";
+import { diagnostics, normalizeSeverity } from "../lsp/session";
 import { size } from "../StatusBar";
 import { activeDoc, activePath, applyText, canonical, documents, fileRemoved, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, save, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { baseName, dirName, isInside, joinPath } from "../../shared/paths";
 import { symbols } from "./Objects";
 import { SeverityMark, SEVERITY } from "./Problems";
-import { focusRowsBelow, IconButton, Row, Rows, type Point } from "./Rows";
+import { focusRowsBelow, focusRowsOrPanelFallback, handleTablistKeyDown, IconButton, Row, Rows, type Point } from "./Rows";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
 import { Menu } from "../Menu";
 import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
@@ -37,6 +37,7 @@ import { addDatabaseRegistryRow, generateSchemaDocFromSql, mendLinks, newSchema,
 import {
 	canActivateProjectFile,
 	classifyHealthFile,
+	clearHealthScopeRequest,
 	countProjectFileAttention,
 	deduplicateActiveFileFindings,
 	formatHealthReport,
@@ -54,6 +55,15 @@ import {
 } from "./healthModel";
 
 let lastHandledHealthScopeSeq = 0;
+
+// Clear any queued scope-navigation request on full workspace reset even when Health is unmounted (C3-D7).
+onWorkspaceFullReset(() => {
+	lastHandledHealthScopeSeq = 0;
+	clearHealthScopeRequest();
+});
+
+/** Maximum rows rendered in Health check/drift/citation/orphan sections to keep DOM bounded. */
+export const MAX_HEALTH_ROWS = 100;
 
 const PROCEDURE = new Set([monaco.languages.SymbolKind.Function, monaco.languages.SymbolKind.Method]);
 
@@ -717,15 +727,18 @@ export function Health() {
 
 	const findings = () => {
 		const doc = activeDoc();
-		return doc ? (diagnostics[doc.model.uri.toString()] ?? []) : [];
+		if (!doc) return [];
+		const uri = doc.model.uri.toString();
+		return Object.hasOwn(diagnostics, uri) ? (diagnostics[uri] ?? []) : [];
 	};
 	const groupFindingsByRule = (list: readonly { code?: string; severity: number }[]) => {
-		const map = new Map<string, { count: number; severity: number }>();
+		const map = new Map<string, { count: number; severity: 1 | 2 | 3 | 4 }>();
 		for (const d of list) {
+			const sev = normalizeSeverity(d.severity);
 			const key = d.code ?? "(no code)";
-			const entry = map.get(key) ?? { count: 0, severity: d.severity };
+			const entry = map.get(key) ?? { count: 0, severity: sev };
 			entry.count++;
-			entry.severity = Math.min(entry.severity, d.severity);
+			entry.severity = Math.min(entry.severity, sev) as 1 | 2 | 3 | 4;
 			map.set(key, entry);
 		}
 		return [...map].sort((a, b) => a[1].severity - b[1].severity || b[1].count - a[1].count);
@@ -1133,17 +1146,20 @@ export function Health() {
 	};
 
 	const driftMenu = async (item: SchemaDriftItem, at: Point) => {
+		const sameWorkspace = captureHealthWorkspaceGuard();
 		const OPEN_DOC = "Open schema document";
 		const OPEN_SQL = `Open ${baseName(item.sqlPath)}`;
 		const SYNC = "Sync from SQL…";
 		const items: RowMenuEntry[] = isHealthPathReadOnly(item.schemaPath) ? [OPEN_DOC, OPEN_SQL] : [OPEN_DOC, OPEN_SQL, "separator", SYNC];
 		const picked = await chooseFromMenu(item.table, items, at);
+		if (!picked || !sameWorkspace()) return;
 		if (picked === OPEN_DOC) await openFile(item.schemaPath);
 		else if (picked === OPEN_SQL) await openFile(item.sqlPath);
 		else if (picked === SYNC) await syncSchemaFromSql(item.sqlPath, item.schemaPath);
 	};
 
 	const undocRefMenu = async (ref: UndocumentedSchemaRef, at: Point) => {
+		const sameWorkspace = captureHealthWorkspaceGuard();
 		const OPEN = `Open at line ${ref.line}`;
 		const CREATE_DOC = "Create schema doc…";
 		const ADD_CSV = "Add to database.csv";
@@ -1159,13 +1175,19 @@ export function Health() {
 			...(inWs ? (["separator", SHOW] as RowMenuEntry[]) : []),
 		];
 		const picked = await chooseFromMenu(ref.object, items, at);
+		if (!picked || !sameWorkspace()) return;
 		if (picked === OPEN) await openFile(ref.path, { reveal: { line: ref.line } });
 		else if (picked === CREATE_DOC) await createSchemaForUndocRef(ref);
 		else if (picked === ADD_CSV) await addUndocRefToDatabaseCsv(ref);
-		else if (picked === SHOW) (await import("./Explorer")).showInExplorer(ref.path);
+		else if (picked === SHOW) {
+			const mod = await import("./Explorer");
+			if (!sameWorkspace()) return;
+			mod.showInExplorer(ref.path);
+		}
 	};
 
 	const copyHealthReport = async () => {
+		const sameWorkspace = captureHealthWorkspaceGuard();
 		const rel = (p: string) => (state.workspace ? relativeInWorkspace(p).split("\\").join("/") : baseName(p));
 		const name = state.project?.name || state.workspace?.name || "Workspace";
 		const s = activePath() ? size() : null;
@@ -1198,6 +1220,7 @@ export function Health() {
 			registries: filteredRegistries(),
 		});
 		const { copyText } = await import("../commands");
+		if (!sameWorkspace()) return;
 		await copyText(report, "Copied Health report as Markdown.");
 	};
 
@@ -1220,6 +1243,7 @@ export function Health() {
 	};
 
 	const docIssueMenu = async (issue: WorkspaceDocIssue, at: Point) => {
+		const sameWorkspace = captureHealthWorkspaceGuard();
 		const OPEN = "Open at line";
 		const SHOW = "Show in the Explorer";
 		const FIX =
@@ -1235,19 +1259,27 @@ export function Health() {
 			...(inWs ? (["separator", SHOW] as RowMenuEntry[]) : []),
 		];
 		const picked = await chooseFromMenu(baseName(issue.path), items, at);
+		if (!picked || !sameWorkspace()) return;
 		if (picked === OPEN) await openFile(issue.path, { reveal: { line: issue.line, column: issue.column } });
 		else if (FIX && picked === FIX) runDocIssueFix(issue);
-		else if (picked === SHOW) (await import("./Explorer")).showInExplorer(issue.path);
+		else if (picked === SHOW) {
+			const mod = await import("./Explorer");
+			if (!sameWorkspace()) return;
+			mod.showInExplorer(issue.path);
+		}
 	};
 	const openTaskMenu = async (task: OpenTaskItem, at: Point) => {
+		const sameWorkspace = captureHealthWorkspaceGuard();
 		const OPEN = "Open at line";
 		const TICK = "Mark task done";
 		const items: RowMenuEntry[] = isHealthPathReadOnly(task.path) ? [OPEN] : [OPEN, "separator", TICK];
 		const picked = await chooseFromMenu(task.ticket ? `${task.ticket} task` : baseName(task.path), items, at);
+		if (!picked || !sameWorkspace()) return;
 		if (picked === OPEN) await openFile(task.path, { reveal: { line: task.line } });
 		else if (picked === TICK) await tickOpenTask(task);
 	};
 	const citationMenu = async (issue: AuditCitationIssue, at: Point) => {
+		const sameWorkspace = captureHealthWorkspaceGuard();
 		const OPEN_DOC = "Open document at citation";
 		const OPEN_TARGET = `Open ${baseName(issue.targetPath)} at L${issue.citation.from}`;
 		const REANCHOR = issue.reanchor ? `Re-anchor to L${issue.reanchor.from}-L${issue.reanchor.to}` : "";
@@ -1255,12 +1287,14 @@ export function Health() {
 		const fixes = isHealthPathReadOnly(issue.docPath) ? [] : [...(REANCHOR ? [REANCHOR] : []), ...(REFRESH ? [REFRESH] : [])];
 		const items: RowMenuEntry[] = [OPEN_DOC, OPEN_TARGET, ...(fixes.length ? (["separator", ...fixes] as RowMenuEntry[]) : [])];
 		const picked = await chooseFromMenu("Code citation", items, at);
+		if (!picked || !sameWorkspace()) return;
 		if (picked === OPEN_DOC) await openFile(issue.docPath, { reveal: { line: issue.docLine } });
 		else if (picked === OPEN_TARGET) await openFile(issue.targetPath, { reveal: { line: issue.citation.from } });
 		else if (REANCHOR && picked === REANCHOR) await reanchorIssue(issue);
 		else if (REFRESH && picked === REFRESH) await refreshExcerptIssue(issue);
 	};
 	const orphanMenu = async (imgPath: string, at: Point) => {
+		const sameWorkspace = captureHealthWorkspaceGuard();
 		const PREVIEW = "Preview image";
 		const SHOW = "Show in the Explorer";
 		const TRASH = "Move to trash…";
@@ -1271,9 +1305,13 @@ export function Health() {
 			...(!isHealthPathReadOnly(imgPath) ? (["separator", { label: TRASH, value: TRASH, danger: true }] as RowMenuEntry[]) : []),
 		];
 		const picked = await chooseFromMenu(baseName(imgPath), items, at);
+		if (!picked || !sameWorkspace()) return;
 		if (picked === PREVIEW) await openFile(imgPath);
-		else if (picked === SHOW) (await import("./Explorer")).showInExplorer(imgPath);
-		else if (picked === TRASH) await trashOrphanAttachment(imgPath);
+		else if (picked === SHOW) {
+			const mod = await import("./Explorer");
+			if (!sameWorkspace()) return;
+			mod.showInExplorer(imgPath);
+		} else if (picked === TRASH) await trashOrphanAttachment(imgPath);
 	};
 
 	/** A mend that asks before it is made: one of its wikilinks would be given another note's name. */
@@ -1325,6 +1363,7 @@ export function Health() {
 	const openCheck = (check: DocCheck) => openFile(check.path, check.line ? { reveal: { line: check.line } } : {});
 	/** A check's menu: open its document, or put it right where the IDE can. */
 	const checkMenu = async (check: DocCheck, at: Point) => {
+		const sameWorkspace = captureHealthWorkspaceGuard();
 		const open = "Open the document";
 		const put =
 			check.fix?.kind === "catalogs"
@@ -1341,12 +1380,14 @@ export function Health() {
 									? "Record approval…"
 									: "";
 		const picked = await chooseFromMenu("What to do about it", [open, ...(put && !checkFixReadOnly(check) ? (["separator", put] as RowMenuEntry[]) : [])], at);
+		if (!picked || !sameWorkspace()) return;
 		if (picked === open) await openCheck(check);
 		else if (picked && picked === put) fix(check);
 	};
 	const bindTaskSpace = (taskSource: () => readonly OpenTaskItem[]) => {
 		let boundEl: HTMLElement | undefined;
 		const onTaskSpace = (e: KeyboardEvent) => {
+			if (e.isComposing || e.keyCode === 229) return;
 			if (isPrimaryReadOnly()) return;
 			if (e.key !== " " || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
 			const row = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-row]");
@@ -1406,33 +1447,38 @@ export function Health() {
 
 	// Shared row list renderers used by both Current File and Project tabs.
 	const renderCheckRows = (items: () => readonly DocCheck[]) => (
-		<Rows class="health-rows" role="listbox" label="What the working documents need">
-			<For each={items()}>
-				{(check) => (
-					<Row
-						class="check-row health-row clickable"
-						key={`${check.path}:${check.line ?? 0}:${check.text}`}
-						label={check.text}
-						title={`${check.text}\nClick it, or press Enter on it, to open the document.${check.fix && !checkFixReadOnly(check) ? ` The menu key, or a right-click, offers: ${fixTitle(check).toLowerCase()}.` : ""}`}
-						onActivate={() => void openCheck(check)}
-						onMenu={(at) => void checkMenu(check, at)}
-					>
-						<span class={`check-mark ${check.level}`} aria-hidden="true">
-							<Icon name={check.level === "warn" ? "warning" : "circle-small-filled"} />
-						</span>
-						<span class="label">{check.text}</span>
-						<Show when={check.fix && !checkFixReadOnly(check)}>
-							{/* For the pointer. From the keyboard the row's menu has it: a control inside a row is not a stop of its own (ADR 0010). */}
-							<span class="health-row-acts">
-								<button type="button" class="link" tabindex={-1} title={fixTitle(check)} onClick={(e) => (e.stopPropagation(), fix(check))}>
-									{fixLabel(check)}
-								</button>
+		<>
+			<Rows class="health-rows" role="listbox" label="What the working documents need">
+				<For each={items().slice(0, MAX_HEALTH_ROWS)}>
+					{(check) => (
+						<Row
+							class="check-row health-row clickable"
+							key={`${check.path}:${check.line ?? 0}:${check.text}`}
+							label={check.text}
+							title={`${check.text}\nClick it, or press Enter, to open the document.${check.fix && !checkFixReadOnly(check) ? ` The menu key, or a right-click, offers: ${fixTitle(check).toLowerCase()}.` : ""}`}
+							onActivate={() => void openCheck(check)}
+							onMenu={(at) => void checkMenu(check, at)}
+						>
+							<span class={`check-mark ${check.level}`} aria-hidden="true">
+								<Icon name={check.level === "warn" ? "warning" : "circle-small-filled"} />
 							</span>
-						</Show>
-					</Row>
-				)}
-			</For>
-		</Rows>
+							<span class="label">{check.text}</span>
+							<Show when={check.fix && !checkFixReadOnly(check)}>
+								{/* For the pointer. From the keyboard the row's menu has it: a control inside a row is not a stop of its own (ADR 0010). */}
+								<span class="health-row-acts">
+									<button type="button" class="link" tabindex={-1} title={fixTitle(check)} onClick={(e) => (e.stopPropagation(), fix(check))}>
+										{fixLabel(check)}
+									</button>
+								</span>
+							</Show>
+						</Row>
+					)}
+				</For>
+			</Rows>
+			<Show when={items().length > MAX_HEALTH_ROWS}>
+				<p class="hint">Showing first {MAX_HEALTH_ROWS} of {items().length} work checks.</p>
+			</Show>
+		</>
 	);
 
 	const renderDocIssueRows = (items: () => readonly WorkspaceDocIssue[], showFileMeta: boolean) => (
@@ -1486,40 +1532,45 @@ export function Health() {
 	);
 
 	const renderDriftRows = (items: () => readonly SchemaDriftItem[]) => (
-		<Rows class="health-rows" role="listbox" label="Schema drift between SQL DDL and Markdown docs">
-			<For each={items()}>
-				{(item) => (
-					<Row
-						class="check-row health-row clickable"
-						key={`drift:${item.schemaPath}:${item.table}`}
-						label={`${item.table} ${driftCountsLabel(item)}`}
-						title={driftTooltip(item)}
-						onActivate={() => void openFile(item.schemaPath)}
-						onMenu={(at) => void driftMenu(item, at)}
-					>
-						<span class="check-mark warn" aria-hidden="true">
-							<Icon name="warning" />
-						</span>
-						<span class="label">
-							<strong>{item.table}</strong> <span class="meta">{driftCountsLabel(item)}</span>
-						</span>
-						<Show when={!isHealthPathReadOnly(item.schemaPath)}>
-							<span class="health-row-acts">
-								<button
-									type="button"
-									class="link"
-									tabindex={-1}
-									title={`Sync ${baseName(item.schemaPath)} from ${baseName(item.sqlPath)}`}
-									onClick={(e) => (e.stopPropagation(), void syncSchemaFromSql(item.sqlPath, item.schemaPath))}
-								>
-									Sync SQL
-								</button>
+		<>
+			<Rows class="health-rows" role="listbox" label="Schema drift between SQL DDL and Markdown docs">
+				<For each={items().slice(0, MAX_HEALTH_ROWS)}>
+					{(item) => (
+						<Row
+							class="check-row health-row clickable"
+							key={`drift:${item.schemaPath}:${item.table}`}
+							label={`${item.table} ${driftCountsLabel(item)}`}
+							title={driftTooltip(item)}
+							onActivate={() => void openFile(item.schemaPath)}
+							onMenu={(at) => void driftMenu(item, at)}
+						>
+							<span class="check-mark warn" aria-hidden="true">
+								<Icon name="warning" />
 							</span>
-						</Show>
-					</Row>
-				)}
-			</For>
-		</Rows>
+							<span class="label">
+								<strong>{item.table}</strong> <span class="meta">{driftCountsLabel(item)}</span>
+							</span>
+							<Show when={!isHealthPathReadOnly(item.schemaPath)}>
+								<span class="health-row-acts">
+									<button
+										type="button"
+										class="link"
+										tabindex={-1}
+										title={`Sync ${baseName(item.schemaPath)} from ${baseName(item.sqlPath)}`}
+										onClick={(e) => (e.stopPropagation(), void syncSchemaFromSql(item.sqlPath, item.schemaPath))}
+									>
+										Sync SQL
+									</button>
+								</span>
+							</Show>
+						</Row>
+					)}
+				</For>
+			</Rows>
+			<Show when={items().length > MAX_HEALTH_ROWS}>
+				<p class="hint">Showing first {MAX_HEALTH_ROWS} of {items().length} schema drift items.</p>
+			</Show>
+		</>
 	);
 
 	const renderUndocRows = (items: () => readonly UndocumentedSchemaRef[], showFileMeta: boolean) => (
@@ -1579,51 +1630,56 @@ export function Health() {
 	);
 
 	const renderCitationRows = (items: () => readonly AuditCitationIssue[]) => (
-		<Rows class="health-rows" role="listbox" label="Drifted code citations">
-			<For each={items()}>
-				{(issue) => (
-					<Row
-						class="check-row health-row clickable"
-						key={`${issue.docPath}:${issue.docLine}:${issue.citation.href}`}
-						label={issue.text}
-						title={`${issue.text}\nClick or Enter to open ${baseName(issue.docPath)} at line ${issue.docLine}.${!isHealthPathReadOnly(issue.docPath) && (issue.reanchor || issue.kind === "drifted") ? " Menu key has Re-anchor / Refresh excerpt." : ""}`}
-						onActivate={() => void openFile(issue.docPath, { reveal: { line: issue.docLine } })}
-						onMenu={(at) => void citationMenu(issue, at)}
-					>
-						<span class={`check-mark ${issue.level}`} aria-hidden="true">
-							<Icon name={issue.level === "warn" ? "warning" : "circle-small-filled"} />
-						</span>
-						<span class="label">{issue.text}</span>
-						<Show when={!isHealthPathReadOnly(issue.docPath) && (issue.reanchor || issue.kind === "drifted")}>
-							<span class="health-row-acts">
-								<Show when={issue.reanchor}>
-									<button
-										type="button"
-										class="link"
-										tabindex={-1}
-										title={`Update citation to #L${issue.reanchor!.from}-L${issue.reanchor!.to}`}
-										onClick={(e) => (e.stopPropagation(), void reanchorIssue(issue))}
-									>
-										Re-anchor
-									</button>
-								</Show>
-								<Show when={issue.kind === "drifted"}>
-									<button
-										type="button"
-										class="link"
-										tabindex={-1}
-										title={`Replace quoted snippet with current lines from ${baseName(issue.targetPath)}`}
-										onClick={(e) => (e.stopPropagation(), void refreshExcerptIssue(issue))}
-									>
-										Refresh
-									</button>
-								</Show>
+		<>
+			<Rows class="health-rows" role="listbox" label="Drifted code citations">
+				<For each={items().slice(0, MAX_HEALTH_ROWS)}>
+					{(issue) => (
+						<Row
+							class="check-row health-row clickable"
+							key={`${issue.docPath}:${issue.docLine}:${issue.citation.href}`}
+							label={issue.text}
+							title={`${issue.text}\nClick or Enter to open ${baseName(issue.docPath)} at line ${issue.docLine}.${!isHealthPathReadOnly(issue.docPath) && (issue.reanchor || issue.kind === "drifted") ? " Menu key has Re-anchor / Refresh excerpt." : ""}`}
+							onActivate={() => void openFile(issue.docPath, { reveal: { line: issue.docLine } })}
+							onMenu={(at) => void citationMenu(issue, at)}
+						>
+							<span class={`check-mark ${issue.level}`} aria-hidden="true">
+								<Icon name={issue.level === "warn" ? "warning" : "circle-small-filled"} />
 							</span>
-						</Show>
-					</Row>
-				)}
-			</For>
-		</Rows>
+							<span class="label">{issue.text}</span>
+							<Show when={!isHealthPathReadOnly(issue.docPath) && (issue.reanchor || issue.kind === "drifted")}>
+								<span class="health-row-acts">
+									<Show when={issue.reanchor}>
+										<button
+											type="button"
+											class="link"
+											tabindex={-1}
+											title={`Update citation to #L${issue.reanchor!.from}-L${issue.reanchor!.to}`}
+											onClick={(e) => (e.stopPropagation(), void reanchorIssue(issue))}
+										>
+											Re-anchor
+										</button>
+									</Show>
+									<Show when={issue.kind === "drifted"}>
+										<button
+											type="button"
+											class="link"
+											tabindex={-1}
+											title={`Replace quoted snippet with current lines from ${baseName(issue.targetPath)}`}
+											onClick={(e) => (e.stopPropagation(), void refreshExcerptIssue(issue))}
+										>
+											Refresh
+										</button>
+									</Show>
+								</span>
+							</Show>
+						</Row>
+					)}
+				</For>
+			</Rows>
+			<Show when={items().length > MAX_HEALTH_ROWS}>
+				<p class="hint">Showing first {MAX_HEALTH_ROWS} of {items().length} code citations.</p>
+			</Show>
+		</>
 	);
 
 	const renderOpenTaskRows = (items: () => readonly OpenTaskItem[], showSourceMeta: boolean) => (
@@ -1717,7 +1773,7 @@ export function Health() {
 								class="meter-row compact clickable"
 								key={rule}
 								label={rule}
-								title={`${rule}: ${count(entry.count, "finding")} (${SEVERITY[entry.severity]!.toLowerCase()}). Click, or press Enter, to see them in Problems.`}
+								title={`${rule}: ${count(entry.count, "finding")} (${SEVERITY[normalizeSeverity(entry.severity)]!.toLowerCase()}). Click, or press Enter, to see them in Problems.`}
 								onActivate={() =>
 									setState((s) => {
 										s.bottomView = "problems";
@@ -1747,6 +1803,9 @@ export function Health() {
 
 	const statusIconFor = (tone: "ok" | "warn" | "error" | "note") =>
 		tone === "error" ? "error" : tone === "warn" ? "warning" : tone === "note" ? "info" : "check";
+
+	let fileScopeTabEl: HTMLButtonElement | undefined;
+	let projectScopeTabEl: HTMLButtonElement | undefined;
 
 	return (
 		<div class="panel-body health" data-panel="health" onKeyDown={(e) => filterKey(e, filterBox)}>
@@ -1808,8 +1867,22 @@ export function Health() {
 			</Show>
 
 			{/* Top-level scope split: active document vs workspace-wide project governance */}
-			<div class="health-tabs" role="tablist" aria-label="Health scope">
+			<div
+				class="health-tabs"
+				role="tablist"
+				aria-label="Health scope"
+				onKeyDown={(e) =>
+					handleTablistKeyDown(
+						e,
+						["file", "project"] as const,
+						healthScope(),
+						chooseScope,
+						(next) => (next === "file" ? fileScopeTabEl : projectScopeTabEl)?.focus(),
+					)
+				}
+			>
 				<button
+					ref={fileScopeTabEl}
 					type="button"
 					role="tab"
 					data-health-tab="file"
@@ -1833,6 +1906,7 @@ export function Health() {
 					</Show>
 				</button>
 				<button
+					ref={projectScopeTabEl}
 					type="button"
 					role="tab"
 					data-health-tab="project"
@@ -1872,7 +1946,7 @@ export function Health() {
 						value={healthQuery()}
 						onInput={setHealthQuery}
 						onKeyDown={(e) => e.key === "ArrowDown" && focusRowsBelow(e.currentTarget) && e.preventDefault()}
-						onDismiss={(box) => focusRowsBelow(box)}
+						onDismiss={(box) => focusRowsOrPanelFallback(box, ".health", [".health-scroll", ".health-tab.active", ".health"])}
 					/>
 					<Show when={healthMode() !== "all"}>
 						<div class="docs-filter-chips" role="group" aria-label="Filters that are on">
@@ -1890,7 +1964,7 @@ export function Health() {
 				</div>
 			</Show>
 
-			<div class="health-scroll">
+			<div class="health-scroll" tabindex={-1}>
 				{/* ==================== ACTIVE DOCUMENT SCOPE ==================== */}
 				<Show when={healthScope() === "file"}>
 					<Show
@@ -2497,7 +2571,7 @@ export function Health() {
 							}
 						>
 							<Rows class="health-rows" role="listbox" label="Unused attachment images">
-								<For each={filteredOrphans()}>
+								<For each={filteredOrphans().slice(0, MAX_HEALTH_ROWS)}>
 									{(imgPath) => (
 										<Row
 											class="check-row health-row clickable"
@@ -2533,6 +2607,9 @@ export function Health() {
 									)}
 								</For>
 							</Rows>
+							<Show when={filteredOrphans().length > MAX_HEALTH_ROWS}>
+								<p class="hint">Showing first {MAX_HEALTH_ROWS} of {filteredOrphans().length} unused attachments.</p>
+							</Show>
 						</Section>
 					</Show>
 

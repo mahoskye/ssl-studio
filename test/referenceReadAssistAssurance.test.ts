@@ -34,6 +34,7 @@ import {
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import type { DocFile } from "../src/shared/protocol";
 import { resolveReadAssistActiveIndex } from "../src/shared/readAssist";
+import { parseSafeHttpUrl } from "../src/shared/safeUrl";
 import {
 	buildReferenceEntries,
 	CATALOG_ELEMENT_COUNTS,
@@ -48,6 +49,7 @@ import {
 	isReferenceSectionExpanded,
 	LISTED_LSP_COMPLETION_KINDS,
 	matchingGuides,
+	REFERENCE_GUIDE_MAP,
 	REFERENCE_GUIDES,
 	REFERENCE_SECTION_MAP,
 	REFERENCE_SECTIONS,
@@ -781,6 +783,7 @@ describe("Workspace knowledge matcher, 27-theme WCAG AA contrast & public hygien
 		const files = [
 			"src/shared/referenceCatalog.ts",
 			"src/shared/readAssist.ts",
+			"src/shared/safeUrl.ts",
 			"src/shared/codeTokens.ts",
 			"src/shared/lexicalTokens.ts",
 			"src/view/panels/Reference.tsx",
@@ -793,5 +796,229 @@ describe("Workspace knowledge matcher, 27-theme WCAG AA contrast & public hygien
 			expect(text, `${rel} must not contain legacy BAL identifiers`).not.toMatch(/\bBAL(?:-\d+)?\b|analytical\s+balance/i);
 			expect(text, `${rel} must not reference opencode service password`).not.toContain("service.json");
 		}
+	});
+});
+
+// ============================================================================
+// 8. Cycle 3 Adversarial Ratchet Regressions (C3-1, C3-3, C3-4, C3-5)
+// ============================================================================
+describe("Cycle 3 Ratchet — safeUrl validation, lexicalTokens exact-length, malformed LSP completions, and prototype-chain hardening [REQ-01] [REQ-03] [REQ-04] [REQ-07] [REQ-16] [REQ-17] [CTR-02] [CTR-04] [CTR-08] [ERR-03] [ERR-05] [ERR-07] [ERR-08] [ERR-09]", () => {
+	test("C3-1: parseSafeHttpUrl strictly accepts only safe http(s) URLs and rejects schemes, control chars, credentials, backslashes & oversized inputs [REQ-07] [CTR-04] [ERR-09]", () => {
+		expect(parseSafeHttpUrl("https://mahoskye.github.io/starlims-ssl-reference/")).toBe(
+			"https://mahoskye.github.io/starlims-ssl-reference/",
+		);
+		expect(parseSafeHttpUrl("HTTP://example.com:8080/a?x=1&y=2#frag")).toBe("http://example.com:8080/a?x=1&y=2#frag");
+		expect(parseSafeHttpUrl("https://example.com/@docs/path")).toBe("https://example.com/@docs/path");
+		expect(parseSafeHttpUrl("https://[::1]:8443/ok")).toBe("https://[::1]:8443/ok");
+
+		for (const bad of [
+			"",
+			"   ",
+			null,
+			undefined,
+			42,
+			{ toString: () => "https://example.com/" },
+			"javascript:alert(1)",
+			"java\tscript:alert(1)",
+			"vbscript:msgbox(1)",
+			"file:///etc/passwd",
+			"data:text/html,hi",
+			"blob:https://example.com/1",
+			"\x01https://example.com/",
+			"https:javascript:alert(1)",
+			"http:evil.com",
+			"https://",
+			"http:///etc/passwd",
+			"https://\\evil.com",
+			"https://example.com\\evil.com",
+			"https:/\\evil.com",
+			"https:\\/evil.com",
+			"//evil.com",
+			"/\\evil.com",
+			"\\/evil.com",
+			"https://[bad",
+			"https://.",
+			"https://..",
+			"https://user:pass@example.com/",
+			"https://token@example.com/",
+			"https://@example.com/",
+			"https://:@example.com/",
+			"https://example.com/\r\nX-Inject: 1",
+			"https://ex\tample.com/foo",
+			"https://example.com/\x00foo",
+			"https://example.com/\u0085foo",
+			`https://example.com/${"a".repeat(4100)}`,
+		]) {
+			expect(parseSafeHttpUrl(bad), JSON.stringify(bad)).toBeNull();
+		}
+		// Non-finite maxLen falls back safely to 4096 instead of bypassing length cap; <= 0 fails closed
+		expect(parseSafeHttpUrl(`https://example.com/${"a".repeat(4100)}`, Number.NaN)).toBeNull();
+		expect(parseSafeHttpUrl(`https://example.com/${"a".repeat(4100)}`, Number.POSITIVE_INFINITY)).toBeNull();
+		expect(parseSafeHttpUrl("https://example.com/ok", 0)).toBeNull();
+		expect(parseSafeHttpUrl("https://example.com/ok", -10)).toBeNull();
+	});
+
+	test("C3-3: lexicalTokens guards NaN/Infinity/fractional positions, null/malformed tokens, unsorted tokenAt/isSslOwnWord, and non-finite spans while preserving exact length [REQ-16] [REQ-17] [CTR-08] [ERR-08]", () => {
+		const text = "/* a; keep;\r\n/* b; tail;";
+		const starts = lineStarts(text);
+
+		// offsetAt never returns NaN or fractional numbers
+		for (const badPos of [
+			{ line: Number.NaN, character: 0 },
+			{ line: 0, character: Number.NaN },
+			{ line: 1.5, character: 2.7 },
+			{ line: Number.POSITIVE_INFINITY, character: 0 },
+			{ line: Number.NEGATIVE_INFINITY, character: 0 },
+			{ line: 0, character: Number.POSITIVE_INFINITY },
+			{ line: 0, character: Number.NEGATIVE_INFINITY },
+		]) {
+			const off = offsetAt(text, starts, badPos);
+			expect(Number.isInteger(off), JSON.stringify(badPos)).toBe(true);
+			expect(off).toBeGreaterThanOrEqual(0);
+			expect(off).toBeLessThanOrEqual(text.length);
+		}
+		expect(offsetAt(text, starts, { line: 1.5, character: 2.7 })).toBe(starts[1]! + 2);
+
+		// withoutTokens preserves exact length & lineStarts even on NaN, fractional, null, or malformed tokens
+		const hostileTokens: any[] = [
+			null,
+			undefined,
+			{ kind: "comment" },
+			{ kind: "comment", range: {} },
+			{ kind: "comment", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } } },
+			{ kind: "comment", range: { start: { line: Number.NaN, character: 0 }, end: { line: 1, character: 5 } } },
+			{ kind: "comment", range: { start: { line: 1.5, character: 0 }, end: { line: 1.9, character: 5 } } },
+			{ kind: "comment", range: { start: { line: 0, character: Number.POSITIVE_INFINITY }, end: { line: 1, character: 5 } } },
+		];
+		const cleaned = withoutTokens(text, hostileTokens);
+		expect(cleaned.length).toBe(text.length);
+		expect(lineStarts(cleaned)).toEqual(starts);
+		expect(cleaned.slice(0, 5)).toBe("     ");
+		expect(cleaned).toContain("keep;");
+		expect(cleaned).toContain("tail;");
+		expect(withoutTokens(text, null as any)).toBe(text);
+
+		// withoutSpans guards non-finite & fractional spans while preserving exact length
+		const spanOut = withoutSpans(text, () => [
+			[
+				{ from: Number.NaN, to: 5 },
+				{ from: 0, to: Number.NaN },
+				{ from: 0.9, to: 4.9 },
+				{ from: Number.POSITIVE_INFINITY, to: 5 },
+			],
+			[null as any, { from: 0, to: 5 }],
+		]);
+		expect(spanOut.length).toBe(text.length);
+		expect(lineStarts(spanOut)).toEqual(starts);
+
+		// tokenAt & isSslOwnWord handle unsorted and malformed token arrays cleanly
+		const unsorted: any[] = [
+			null,
+			{ kind: "keyword", range: { start: { line: 2, character: 0 }, end: { line: 2, character: 7 } } },
+			{ kind: "comment", range: { start: { line: Number.NaN, character: 0 }, end: { line: 0, character: 3 } } },
+			{ kind: "keyword", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 8 } } },
+			{ kind: "string", range: { start: { line: 1, character: 5 }, end: { line: 1, character: 12 } } },
+		];
+		expect(tokenAt(unsorted, 0, 1)?.kind).toBe("keyword");
+		expect(tokenAt(unsorted, 1, 7)?.kind).toBe("string");
+		expect(tokenAt(unsorted, 2, 3)?.kind).toBe("keyword");
+		expect(tokenAt(unsorted, Number.NaN, 0)).toBeUndefined();
+		expect(isSslOwnWord({ lexical: unsorted, names: null }, 0, 1)).toBe(true);
+		expect(isSslOwnWord({ lexical: unsorted, names: null }, 2, 3)).toBe(true);
+		expect(isSslOwnWord({ lexical: unsorted, names: null }, 1, 7)).toBe(false);
+
+		// decodeNameTokens guards non-array and NaN entries
+		expect(decodeNameTokens(null as any, { tokenTypes: [], tokenModifiers: [] })).toEqual([]);
+		expect(
+			decodeNameTokens([0, 2, 4, 0, 1, Number.NaN, 1, 2, 0, 0, 1, 0, 3, 0, 0], {
+				tokenTypes: ["variable"],
+				tokenModifiers: ["declaration"],
+			}),
+		).toEqual([
+			{ line: 0, character: 2, length: 4, type: "variable", modifiers: ["declaration"] },
+			{ line: 1, character: 0, length: 3, type: "variable", modifiers: [] },
+		]);
+
+		// P2-2: tokenAt handles in-place mutated arrays (no stale WeakMap cache) AND overlapping/nested ranges
+		const mutableTokens: LexToken[] = [
+			{ kind: "keyword", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } } },
+			{ kind: "comment", range: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } } },
+		];
+		expect(tokenAt(mutableTokens, 0, 1)?.kind).toBe("keyword");
+		mutableTokens[0] = { kind: "string", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } } };
+		expect(tokenAt(mutableTokens, 0, 1)?.kind).toBe("string");
+		mutableTokens.reverse();
+		expect(tokenAt(mutableTokens, 1, 2)?.kind).toBe("comment");
+		expect(tokenAt(mutableTokens, 0, 1)?.kind).toBe("string");
+
+		const nestedTokens: LexToken[] = [
+			{ kind: "codeBlock", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 20 } } },
+			{ kind: "keyword", range: { start: { line: 0, character: 5 }, end: { line: 0, character: 10 } } },
+			{ kind: "string", range: { start: { line: 0, character: 12 }, end: { line: 0, character: 14 } } },
+		];
+		expect(tokenAt(nestedTokens, 0, 15)?.kind).toBe("codeBlock");
+		expect(tokenAt(nestedTokens, 0, 7)?.kind).toBe("keyword");
+		expect(tokenAt(nestedTokens, 0, 13)?.kind).toBe("string");
+		expect(tokenAt(nestedTokens, 0, 20)).toBeUndefined();
+
+		// P2-3: namesByLine and isSslOwnWord survive malformed NameToken elements & truncate floats consistently
+		expect(() => namesByLine([null as any, undefined as any, { line: Number.NaN } as any])).not.toThrow();
+		expect(namesByLine([null as any, { line: 2, character: 0, length: 3, type: "variable", modifiers: [] }]).get(2)).toHaveLength(1);
+		expect(() => isSslOwnWord({ lexical: null, names: [null as any, { line: 0, character: 0, length: 5, type: "variable" } as any] }, 0, 1)).not.toThrow();
+		expect(
+			isSslOwnWord(
+				{ lexical: null, names: [{ line: 0, character: 0, length: 5, type: "variable", modifiers: ["declaration"] }] },
+				0.5,
+				1.5,
+			),
+		).toBe(true);
+	});
+
+	test("C3-4: buildReferenceEntries survives malformed LSP items, keeps empty-server gate on whitespace labels, and clamps 1-char hover probes [REQ-01] [REQ-05] [CTR-02] [ERR-03] [ERR-05]", () => {
+		expect(buildReferenceEntries(null as any)).toEqual([]);
+		expect(
+			buildReferenceEntries([
+				null as any,
+				undefined as any,
+				{ kind: 3 } as any,
+				{ label: 123 as any, kind: 3 },
+				{ label: "   \t\n ", kind: 3 },
+			]),
+		).toEqual([]);
+
+		// Non-string doc/detail must not throw; 1-char items must clamp hoverProbe.character to 0
+		const entries = buildReferenceEntries([
+			{ label: "MYUSERNAME", kind: 6, detail: { bad: true } as any, doc: { value: "hi" } as any },
+			{ label: "X", kind: 3, detail: "X()" },
+			{ label: "C", kind: 7, detail: "Class C" },
+			{ label: "G", kind: 6, detail: "Global G" },
+			{ label: ":", kind: 14, detail: "Colon" },
+		]);
+		const x = entries.find((e) => e.section === "functions" && e.label === "X")!;
+		expect(x.hoverProbe).toEqual({ text: "X", line: 0, character: 0 });
+		const c = entries.find((e) => e.section === "classes" && e.label === "C")!;
+		expect(c.hoverProbe).toEqual({ text: "C", line: 0, character: 0 });
+		const g = entries.find((e) => e.section === "globals" && e.label === "G")!;
+		expect(g.hoverProbe).toEqual({ text: "G", line: 0, character: 0 });
+		const kw = entries.find((e) => e.section === "keywords" && e.label === ":")!;
+		expect(kw.hoverProbe).toEqual({ text: ":", line: 0, character: 0 });
+		const myUser = entries.find((e) => e.section === "globals" && e.label === "MYUSERNAME")!;
+		expect(myUser.doc).toContain("GetUserData()");
+	});
+
+	test("C3-5: exported catalog maps are null-prototype hardened against __proto__/constructor/toString/hasOwnProperty [REQ-01] [REQ-03] [REQ-04] [CTR-02] [ERR-07]", () => {
+		expect(Object.getPrototypeOf(REFERENCE_SECTION_MAP)).toBeNull();
+		expect(Object.getPrototypeOf(REFERENCE_GUIDE_MAP)).toBeNull();
+		for (const badKey of ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"]) {
+			expect((REFERENCE_SECTION_MAP as any)[badKey]).toBeUndefined();
+			expect((REFERENCE_GUIDE_MAP as any)[badKey]).toBeUndefined();
+		}
+		const sample = buildReferenceEntries([{ label: "AAdd", kind: 3, detail: "AAdd(a, v)" }]);
+		const poisoned = [
+			...sample,
+			{ ...sample[0]!, key: "bad:1", section: "constructor" as any },
+		];
+		expect(() => filterReferenceEntries(poisoned, { query: "aadd", section: "all" })).not.toThrow();
+		expect(() => groupReferenceTree(poisoned)).not.toThrow();
 	});
 });

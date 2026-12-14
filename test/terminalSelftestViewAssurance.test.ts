@@ -6,12 +6,13 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createRoot, flush } from "solid-js";
+import { createRoot, createSignal, flush } from "solid-js";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { MENU_BAR } from "../src/shared/menuBar";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import { DEFAULT_SETTINGS, type Workspace } from "../src/shared/protocol";
 import type { TerminalInfo, TerminalProfile } from "../src/shared/terminal";
+import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import darkClassic from "../src/view/themes/studio-dark.json";
 import lightClassic from "../src/view/themes/studio-light.json";
 
@@ -568,12 +569,35 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 	}),
 }));
 
+// Isolate dialogs.tsx against other test files' mock.module("../src/view/dialogs.tsx") stubs
+// using the real FIFO DialogQueue so cross-file test order on Linux/macOS/Windows stays deterministic.
+const [termDialogOverlay, setTermDialogOverlay] = createSignal<DialogOverlay | null>(null);
+const termDialogQueue = DialogQueue.unified(setTermDialogOverlay);
+const termCurrentDialogOverlay = () => termDialogOverlay();
+const termFinishDialogOverlay = (overlay: DialogOverlay, value: any) => termDialogQueue.finishOverlay(overlay, value);
+function installTerminalDialogsMock() {
+	mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), () => ({
+		currentDialogOverlay: termCurrentDialogOverlay,
+		finishDialogOverlay: termFinishDialogOverlay,
+		ask: (title: string, value = "", options?: { secret?: boolean }) => termDialogQueue.ask(title, value, options),
+		choose: (title: string, buttons: string[], options: { danger?: string; details?: Record<string, string> } = {}) =>
+			termDialogQueue.choose(title, buttons, options),
+		quickPick: (options: any) => (options?.canPickMany ? termDialogQueue.quickPickMany(options) : termDialogQueue.quickPick(options)),
+		quickPickMany: (options: any) => termDialogQueue.quickPickMany(options),
+		browseWorkspaceFile: (options: any) => termDialogQueue.browseWorkspaceFile({ ...options, exclude: new Set(options?.exclude ?? []) }),
+		Dialogs: () => null,
+		FileBrowserModal: () => null,
+	}));
+}
+installTerminalDialogsMock();
+
 // Dynamically import project modules AFTER shims are installed
 const { connect, disconnectForTest } = await import("../src/view/backend");
 const stateMod = await import("../src/view/state");
 const { closeReview } = await import("../src/view/editor/Review");
 const menuBarMod = await import("../src/view/MenuBar");
 const commandsMod = await import("../src/view/commands");
+const keysMod = await import("../src/view/keys");
 const termMod = await import("../src/view/panels/Terminal");
 const { errors: selftestErrors } = await import("../src/view/errors");
 const selftestMod = await import("../src/view/selftest");
@@ -615,6 +639,7 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 	});
 
 	beforeEach(() => {
+		installTerminalDialogsMock();
 		closeReview();
 		stateMod.documents.clear();
 		stateMod.forgetKeptRecord();
@@ -1085,9 +1110,10 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		expect(termMod.terminalFindState().open).toBe(false);
 		expect(t2.id).not.toBe(t1.id);
 
-		// P3a: Escape handler sits on `.term-find-bar` so Escape closes Find from any find-bar button too
+		// P3a: Escape handler sits on `.term-find-bar` (via handleTerminalFindBarKeyDown) so Escape closes Find from any find-bar button too
 		const termSrc = readSrc("src/view/panels/Terminal.tsx");
-		expect(termSrc).toMatch(/class="term-find-bar"[\s\S]{0,220}e\.key === "Escape"[\s\S]{0,120}closeTerminalFind\(\)/);
+		expect(termSrc).toMatch(/class="term-find-bar"[\s\S]{0,220}handleTerminalFindBarKeyDown/);
+		expect(termSrc).toMatch(/handleTerminalFindBarKeyDown[\s\S]{0,600}e\.key === "Escape"[\s\S]{0,120}closeTerminalFind\(\)/);
 	});
 
 	test("[REQ-18][STATE-02] D2: WAI-ARIA listbox ArrowUp/ArrowDown/Home/End keeps focus in .term-tabs while Enter commits focus into xterm", async () => {
@@ -1670,6 +1696,310 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		expect(String(closeNotes.at(-1)?.error ?? "")).toContain("no SSL file");
 		expect(await selftestMod.editorKeysCheck({} as any)).toEqual({ read: false });
 	}, 20_000);
+
+	// ============================================================================
+	// Cycle 3 Adversarial QA Ratchets (C3-D3, C3-D7 .. C3-D12)
+	// ============================================================================
+	test("[REQ-07][CTR-06] C3-D3: WebLinksAddon rejects credentialed/control/backslash URLs and opens normalized safe href", async () => {
+		setWorkspace(WS_PRIMARY);
+		installDefaultBackend();
+		await termMod.createTerminal("bash", "links");
+		const rec = xtermRecords.at(-1)!;
+		openedUrls.length = 0;
+
+		rec.webLinkClick?.({ ctrlKey: true, metaKey: false }, "https://user:pass@evil.com/path");
+		rec.webLinkClick?.({ ctrlKey: true, metaKey: false }, "https://evil.com\t/path");
+		rec.webLinkClick?.({ ctrlKey: true, metaKey: false }, "https://evil.com\\@trusted.com");
+		rec.webLinkClick?.({ ctrlKey: true, metaKey: false }, "https://");
+		expect(openedUrls).toEqual([]);
+
+		rec.webLinkClick?.({ ctrlKey: true, metaKey: false }, "  https://example.com/docs  ");
+		expect(openedUrls).toEqual([{ url: "https://example.com/docs", target: "_blank", features: "noopener,noreferrer" }]);
+	});
+
+	test("[REQ-06][REQ-08][KNOB-06][REQ-18] C3-D7 & C3-D8: IME composition guards across xterm/tabs/Find and live Alt+C / Alt+R Find match toggles", async () => {
+		setWorkspace(WS_PRIMARY);
+		installDefaultBackend();
+		const t1 = (await termMod.createTerminal("bash", "one"))!;
+		const t2 = (await termMod.createTerminal("bash", "two"))!;
+		flush();
+		const rec = xtermRecords.at(-1)!;
+
+		// C3-D7: xterm attachCustomKeyEventHandler yields during IME composition (isComposing or keyCode 229)
+		expect(termMod.terminalFindState().open).toBe(false);
+		expect(
+			rec.keyHandler?.({
+				type: "keydown",
+				key: "f",
+				ctrlKey: true,
+				metaKey: false,
+				altKey: false,
+				shiftKey: false,
+				isComposing: true,
+				preventDefault() {},
+			}),
+		).toBe(true);
+		expect(termMod.terminalFindState().open).toBe(false);
+		expect(
+			rec.keyHandler?.({
+				type: "keydown",
+				key: "f",
+				ctrlKey: true,
+				metaKey: false,
+				altKey: false,
+				shiftKey: false,
+				isComposing: false,
+				keyCode: 229,
+				preventDefault() {},
+			}),
+		).toBe(true);
+		expect(termMod.terminalFindState().open).toBe(false);
+
+		// C3-D7: tabs rail row keydown ignores IME composition
+		const fakeRow = { parentElement: null };
+		let rowPrevented = false;
+		const handledIme = termMod.handleTerminalTabRowKeyDown(t2, {
+			key: "Delete",
+			target: fakeRow,
+			currentTarget: fakeRow,
+			isComposing: true,
+			keyCode: 229,
+			preventDefault: () => {
+				rowPrevented = true;
+			},
+		} as any);
+		expect(handledIme).toBe(false);
+		expect(rowPrevented).toBe(false);
+		expect(termMod.terminalCount()).toBe(2);
+
+		// C3-D7 & C3-D8: Find bar IME Escape/Enter guard + Alt+C / Alt+R (and macOS Option+C/R) match toggles
+		const handleFindBarKey = (termMod as any).handleTerminalFindBarKeyDown as ((e: any) => boolean) | undefined;
+		const handleFindInputKey = (termMod as any).handleTerminalFindInputKeyDown as ((e: any) => boolean) | undefined;
+		expect(typeof handleFindBarKey).toBe("function");
+		expect(typeof handleFindInputKey).toBe("function");
+
+		termMod.openTerminalFind();
+		flush();
+		expect(termMod.terminalFindState().open).toBe(true);
+
+		// IME composing Escape MUST NOT close Find bar
+		expect(
+			handleFindBarKey!({
+				key: "Escape",
+				isComposing: true,
+				keyCode: 229,
+				preventDefault() {},
+				stopPropagation() {},
+			}),
+		).toBe(false);
+		expect(termMod.terminalFindState().open).toBe(true);
+
+		// IME composing Enter MUST NOT trigger runTerminalFind
+		rec.searchCalls.length = 0;
+		termMod.updateTerminalFindQuery("needle");
+		rec.searchCalls.length = 0;
+		expect(
+			handleFindInputKey!({
+				key: "Enter",
+				shiftKey: false,
+				isComposing: false,
+				keyCode: 229,
+				preventDefault() {},
+				stopPropagation() {},
+			}),
+		).toBe(false);
+		expect(rec.searchCalls.length).toBe(0);
+
+		// C3-D8: Alt+C toggles Match Case, Alt+R toggles Regex, macOS Option+C ("ç"/KeyC) & Option+R ("®"/KeyR) work, AltGraph ignored
+		// Also verify native DOM KeyboardEvent.prototype.getModifierState receiver binding (never throws Illegal invocation)
+		expect(termMod.terminalFindState().caseSensitive).toBe(false);
+		expect(termMod.terminalFindState().regex).toBe(false);
+		let stopped = false;
+		const strictCaseEvt = {
+			key: "c",
+			code: "KeyC",
+			altKey: true,
+			ctrlKey: false,
+			metaKey: false,
+			shiftKey: false,
+			getModifierState(this: unknown, _m: string) {
+				if (this !== strictCaseEvt) throw new TypeError("Illegal invocation");
+				return false;
+			},
+			preventDefault() {},
+			stopPropagation() {
+				stopped = true;
+			},
+		};
+		expect(handleFindBarKey!(strictCaseEvt)).toBe(true);
+		expect(stopped).toBe(true);
+		flush();
+		expect(termMod.terminalFindState().caseSensitive).toBe(true);
+
+		expect(
+			handleFindBarKey!({
+				key: "®",
+				code: "KeyR",
+				altKey: true,
+				ctrlKey: false,
+				metaKey: false,
+				shiftKey: false,
+				preventDefault() {},
+				stopPropagation() {},
+			}),
+		).toBe(true);
+		flush();
+		expect(termMod.terminalFindState().regex).toBe(true);
+
+		// AltGraph typing must NOT toggle Match Case
+		expect(
+			handleFindBarKey!({
+				key: "c",
+				code: "KeyC",
+				altKey: true,
+				ctrlKey: false,
+				metaKey: false,
+				shiftKey: false,
+				getModifierState: (m: string) => m === "AltGraph",
+				preventDefault() {},
+				stopPropagation() {},
+			}),
+		).toBe(false);
+		flush();
+		expect(termMod.terminalFindState().caseSensitive).toBe(true);
+
+		// Non-composing Escape closes Find bar cleanly
+		expect(
+			handleFindBarKey!({
+				key: "Escape",
+				isComposing: false,
+				keyCode: 27,
+				preventDefault() {},
+				stopPropagation() {},
+			}),
+		).toBe(true);
+		flush();
+		expect(termMod.terminalFindState().open).toBe(false);
+		void t1;
+	});
+
+	test("[REQ-07][REQ-09][STATE-03][STATE-04][ERR-07] C3-D10: post-await stale-epoch & disposed/exited guards in pasteActiveTerminal and renameTerminal", async () => {
+		setWorkspace(WS_PRIMARY);
+		installDefaultBackend();
+
+		// 1. Workspace resets while clipboard.readText() is pending -> must NOT paste into disposed xterm
+		await termMod.createTerminal("bash", "paste-race-1");
+		const rec1 = xtermRecords.at(-1)!;
+		let resolveClip1!: (v: string) => void;
+		clipboardReadImpl = () => new Promise<string>((res) => { resolveClip1 = res; });
+		const pasteP1 = termMod.pasteActiveTerminal();
+		termMod.resetAllTerminalViews();
+		resolveClip1("stale pasted text");
+		await pasteP1;
+		expect(rec1.pastes).toEqual([]);
+
+		// 2. Workspace resets while clipboard.readText() rejects -> must NOT emit stale error toast
+		await termMod.createTerminal("bash", "paste-race-2");
+		let rejectClip2!: (e: Error) => void;
+		clipboardReadImpl = () => new Promise<string>((_res, rej) => { rejectClip2 = rej; });
+		stateMod.setState((s) => { s.messages = []; });
+		const pasteP2 = termMod.pasteActiveTerminal();
+		termMod.resetAllTerminalViews();
+		rejectClip2(new Error("NotAllowedError"));
+		await pasteP2;
+		expect(stateMod.state.messages.length).toBe(0);
+
+		// 3. Terminal exits while clipboard.readText() is pending -> must NOT paste "\r" or trigger unintended restart
+		const t3 = (await termMod.createTerminal("bash", "paste-race-3"))!;
+		const rec3 = xtermRecords.at(-1)!;
+		let resolveClip3!: (v: string) => void;
+		clipboardReadImpl = () => new Promise<string>((res) => { resolveClip3 = res; });
+		backendCalls.length = 0;
+		const pasteP3 = termMod.pasteActiveTerminal();
+		pushServerEvent?.("terminalExit", { id: t3.id, exitCode: 0, signal: null });
+		flush();
+		resolveClip3("\r");
+		await pasteP3;
+		expect(rec3.pastes).toEqual([]);
+		expect(backendCalls.some((c) => c.method === "terminalCreate")).toBe(false);
+
+		// 4. renameTerminal: stale ask() resolution after workspace reset ignored; control chars stripped on valid rename
+		const t4 = (await termMod.createTerminal("bash", "orig"))!;
+		const renameP1 = termMod.renameTerminal(t4.id);
+		flush();
+		const req1 = termCurrentDialogOverlay();
+		expect(req1?.kind).toBe("dialog");
+		termMod.resetAllTerminalViews();
+		termFinishDialogOverlay(req1!, { button: "OK", value: "StaleRename" });
+		await renameP1;
+		flush();
+		expect(termMod.terminalCount()).toBe(0);
+
+		const t5 = (await termMod.createTerminal("bash", "clean"))!;
+		const renameP2 = termMod.renameTerminal(t5.id);
+		flush();
+		const req2 = termCurrentDialogOverlay();
+		expect(req2?.kind).toBe("dialog");
+		termFinishDialogOverlay(req2!, { button: "OK", value: "build\n\x1b[31m\u009b2J" });
+		await renameP2;
+		flush();
+		const profileItems = termMod.buildTerminalProfileMenuItems();
+		const firstItem = profileItems[0];
+		expect(firstItem && typeof firstItem === "object" && "label" in firstItem ? firstItem.label : "").toBe("build[31m2J");
+	});
+
+	test("[REQ-05][REQ-08][KNOB-07] C3-D11: macOS remapped Terminal shortcuts render Cmd+ and keys.ts / resolveCommandKey resist prototype pollution", async () => {
+		setWorkspace(WS_PRIMARY);
+		installDefaultBackend();
+		(globalThis as any).navigator.platform = "MacIntel";
+		stateMod.setState((s) => {
+			s.settings = {
+				...structuredClone(DEFAULT_SETTINGS),
+				keys: {
+					"ctrl+shift+k": "terminal-new",
+					"ctrl+shift+f": "terminal-find",
+				},
+			};
+		});
+		flush();
+		await termMod.createTerminal("bash", "mac-term");
+		expect(termMod.newTerminalShortcutLabel()).toBe("Cmd+Shift+K");
+		expect(termMod.findShortcutLabel()).toBe("Cmd+Shift+F");
+		const moreItems = termMod.buildTerminalMoreMenuItems();
+		const findItem = moreItems.find((i) => typeof i === "object" && "label" in i && i.label === "Find in Terminal…");
+		expect(findItem && typeof findItem === "object" && "keys" in findItem ? findItem.keys : "").toBe("Cmd+Shift+F");
+
+		// Physical-Ctrl default chord (`ctrl+shift+\``) remains Ctrl+Shift+` on macOS
+		stateMod.setState((s) => { s.settings = structuredClone(DEFAULT_SETTINGS); });
+		flush();
+		expect(termMod.newTerminalShortcutLabel()).toBe("Ctrl+Shift+`");
+		expect(termMod.findShortcutLabel()).toBe("Cmd+F");
+
+		// Prototype pollution guards on keys.ts & commands.ts
+		expect(keysMod.displayKey("ctrl+constructor")).toBe("Ctrl+Constructor");
+		expect(keysMod.displayKey("__proto__")).toBe("__proto__");
+		expect(keysMod.displayKey("toString")).toBe("ToString");
+		const emptyEff = keysMod.effectiveKeys({});
+		expect(keysMod.conflict("constructor", "save", emptyEff)).toBeUndefined();
+		expect(keysMod.conflict("toString", "save", emptyEff)).toBeUndefined();
+		expect(keysMod.conflict("__proto__", "save", emptyEff)).toBeUndefined();
+		expect(
+			commandsMod.resolveCommandKey(
+				{ key: "constructor", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false },
+				{ "ctrl+s": "save" },
+				false,
+				{},
+			).id,
+		).toBeUndefined();
+		expect(
+			commandsMod.resolveCommandKey(
+				{ key: "toString", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false },
+				{ "ctrl+s": "save" },
+				false,
+				{},
+			).id,
+		).toBeUndefined();
+	});
 });
 
 // ============================================================================
@@ -1691,7 +2021,27 @@ describe("Integrated Terminal & Self-Test — 27-Theme CSS AA, Commands & Source
 		expect(css).toContain(".term-tab-row.exited .term-tab-name { font-style: italic; }");
 		expect(css).not.toContain(".term-tab-row.exited .term-tab-name { opacity: 0.72; }");
 		expect(css).toContain(".term-find-btn.active { color: var(--strong-fg); background: color-mix(in srgb, var(--accent) 16%, var(--panel-bg));");
-		expect(css).toContain("@container bottom (max-width: 360px)");
+		// C3-D9 & C3-P2-D3: Terminal bottom-bar wraps at <=580px so DEBUG CONSOLE never clips across narrow (720px) OR medium (900px) widths
+		const extractBalanced = (src: string, header: string): string => {
+			const start = src.indexOf(header);
+			if (start < 0) return "";
+			const open = src.indexOf("{", start);
+			if (open < 0) return "";
+			let depth = 0;
+			for (let i = open; i < src.length; i++) {
+				if (src[i] === "{") depth++;
+				else if (src[i] === "}") {
+					depth--;
+					if (depth === 0) return src.slice(open + 1, i);
+				}
+			}
+			return "";
+		};
+		const max580Block = extractBalanced(css, "@container bottom (max-width: 580px)");
+		expect(max580Block).toContain(".bottom-bar:has(.bottom-terminal-acts)");
+		expect(max580Block).toContain(".bottom-bar:has(.bottom-terminal-acts) .bottom-tabs");
+		expect(max580Block).toContain(".bottom-bar:has(.bottom-terminal-acts) .bottom-tab-acts");
+		expect(css).not.toContain("@container bottom (max-width: 360px)");
 		expect(css).toContain("@container bottom (max-width: 480px)");
 
 		const allThemes = [
@@ -1810,8 +2160,13 @@ describe("Integrated Terminal & Self-Test — 27-Theme CSS AA, Commands & Source
 		expect(readSrc("src/view/selftestDocs.ts")).toContain("selftestWriting");
 
 		// Isolation gates across main, App, state, Explorer, Rows, project
-		expect(readSrc("src/view/main.tsx")).toContain("if (state.info?.selftestClose)");
-		expect(readSrc("src/view/main.tsx")).toContain("else if (state.info?.selftest)");
+		const mainSrc = readSrc("src/view/main.tsx");
+		expect(mainSrc).toContain("if (state.info?.selftestClose)");
+		expect(mainSrc).toContain("else if (state.info?.selftest)");
+		// C3-D12: main.tsx, selftest.ts, and selftestClose.ts redact secrets before recording/displaying errors
+		expect(mainSrc).toContain("redactSecrets(");
+		expect(selfSrc).toContain("redactSecrets(");
+		expect(closeSrc).toContain("redactSecrets(");
 		expect(readSrc("src/view/App.tsx")).toContain("!state.info?.selftest");
 		expect(readSrc("src/view/state.ts")).toContain("curStart.info?.selftest || curStart.info?.selftestClose");
 		expect(readSrc("src/view/panels/Explorer.tsx")).toContain("!state.info?.selftest && !state.info?.selftestClose");

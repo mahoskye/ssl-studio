@@ -6,9 +6,11 @@
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+// @ts-expect-error monaco-editor package exports map "./base/common/uri.js" -> "./esm/vs/base/common/uri.js" without a sibling .d.ts
+import { URI as RealMonacoUri } from "monaco-editor/base/common/uri.js";
 import { createRoot, createSignal, flush, snapshot } from "solid-js";
 import { DEFAULT_SETTINGS, type DocFile, type Workspace } from "../src/shared/protocol";
-import { OUTPUT_TIMESTAMPS_KEY, OUTPUT_WORD_WRAP_KEY } from "../src/shared/outputChannels";
+import { MAX_OUTPUT_ENTRIES, MAX_OUTPUT_LINE_CHARS, OUTPUT_TIMESTAMPS_KEY, OUTPUT_WORD_WRAP_KEY } from "../src/shared/outputChannels";
 import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 
 const REPO_ROOT = join(import.meta.dir, "..");
@@ -111,14 +113,28 @@ const fakeModels = new Map<string, FakeModel>();
 const recordedMarkers = new Map<string, any[]>();
 
 const makeUri = (scheme: string, fsPath: string) => {
+	if (scheme === "file") {
+		const parsed = RealMonacoUri.file(fsPath);
+		return {
+			scheme: parsed.scheme,
+			fsPath: parsed.fsPath,
+			path: parsed.path,
+			toString: () => parsed.toString(),
+		};
+	}
 	const normalized = fsPath.replace(/\\/g, "/");
-	const raw = scheme === "file" ? `file://${normalized.startsWith("/") ? "" : "/"}${normalized}` : `${scheme}:${fsPath}`;
+	const raw = `${scheme}:${fsPath}`;
 	return { scheme, fsPath, path: normalized, toString: () => raw };
 };
+// Delegate parsing to real Monaco URI.parse so tolerant %XX / malformed %ZZ decoding matches production identically (C3P3-D5).
 const parseUri = (raw: string) => {
-	if (raw.startsWith("file://")) return makeUri("file", decodeURI(raw.slice("file://".length)));
-	const colon = raw.indexOf(":");
-	return colon >= 0 ? makeUri(raw.slice(0, colon), raw.slice(colon + 1)) : makeUri("file", raw);
+	const parsed = RealMonacoUri.parse(raw);
+	return {
+		scheme: parsed.scheme,
+		fsPath: parsed.fsPath,
+		path: parsed.path,
+		toString: () => parsed.toString(),
+	};
 };
 
 class FakeRange {
@@ -320,6 +336,7 @@ const {
 	historyChanged,
 	isPrimaryReadOnly,
 	log,
+	logLines,
 	notify,
 	relativeInWorkspace,
 	removeWorkspaceFolder,
@@ -331,12 +348,23 @@ const { docAuditData, resetDocAuditForTest, useDocAudit } = await import("../src
 const { createFileWithText, docs, setUpProject, undoSetUp, useProject } = await import("../src/view/project");
 const { addDatabaseRegistryRow, exportRtm, generateSchemaDocFromSql, mendLinks, newSchema, newTicket, recordDocApproval, saveDocxExport, saveExportFile, updateCatalogs } = await import("../src/view/projectDocs");
 const { recall } = await import("../src/view/graph/canvas");
-const { diagnostics, publishFindings, session } = await import("../src/view/lsp/session");
-const { trackDoc, trackJson, trackToml, trackXml } = await import("../src/view/docCheck");
-const { focusRowsBelow } = await import("../src/view/panels/Rows");
+const {
+	diagnostics,
+	isAllowedDocumentUri,
+	isGitDocumentUri,
+	isSafeDiagnosticUri,
+	isScratchUri,
+	normalizeSeverity,
+	publishFindings,
+	session,
+} = await import("../src/view/lsp/session");
+const { isSchemaDoc, TOML_CHARS, trackDoc, trackJson, trackToml, trackXml } = await import("../src/view/docCheck");
+const { filterShortcutLabel } = await import("../src/view/FilterBox");
+const { focusRowsBelow, focusRowsOrPanelFallback, handleTablistKeyDown } = await import("../src/view/panels/Rows");
 const {
 	endFollower,
 	Output,
+	outputFilterButtonTitle,
 	OutputHeaderActions,
 	outputScrollLocked,
 	outputSelectedChannel,
@@ -349,6 +377,7 @@ const {
 } = await import("../src/view/panels/Output");
 const {
 	applyCombinedLinkMends,
+	captureHealthWorkspaceGuard,
 	createHealthActions,
 	createHealthScopeState,
 	findOpenTaskOffset,
@@ -356,36 +385,49 @@ const {
 	Health,
 	isCheckFixReadOnly,
 	isHealthPathReadOnly,
+	MAX_HEALTH_ROWS,
 	movedLinkMends,
 	splitWikiMends,
 } = await import("../src/view/panels/Health");
-const { canActivateProjectFile, requestHealthScope } = await import("../src/view/panels/healthModel");
+const { canActivateProjectFile, healthScopeReq, requestHealthScope } = await import("../src/view/panels/healthModel");
 const {
+	captureProblemsWorkspaceGuard,
 	collectMergedProblems,
 	counts,
+	isSafeProblemUri,
+	openProblemMenu,
 	problemDedupKey,
 	problemPath,
 	problemRowKey,
 	Problems,
+	problemsFilterButtonTitle,
 	ProblemsHeaderActions,
 	problemsPanelState,
 	scopedCounts,
+	SeverityMark,
 } = await import("../src/view/panels/Problems");
+const { MAX_PROBLEMS_PER_FILE, MAX_PROBLEMS_TABLE_ROWS } = await import("../src/view/panels/problemsModel");
 const {
 	applyMinimalModelEdit,
 	applyOutlineCollapseAll,
 	buildSymbolKeyMap,
 	createObjectsFilterState,
+	csvColumns,
+	groupWorkspaceProcedures,
+	mdSections,
 	Objects,
 	outlineFollow,
 	outlineSort,
 	planCollapseKey,
+	planStages,
 	setOutlineFollow,
 	setOutlineSort,
 	sortSections,
 	sortSymbols,
 	symbolCollapseKey,
 	SymbolOutline,
+	symbols,
+	symbolsReadyPath,
 	useSymbols,
 } = await import("../src/view/panels/Objects");
 const { StatusBar } = await import("../src/view/StatusBar");
@@ -768,7 +810,7 @@ describe("Health safe repair helpers, Problems scopedCounts/dedup, Outline colla
 		]);
 		expect(bulk.checks).toBe(1);
 		expect(bulk.guessed).toBe(1);
-		expect(bulk.byPath.get("/ws/docs/SPEC.md")?.mends).toHaveLength(1); // only moved, never guessed!
+		expect(bulk.byPath.get(canonical("/ws/docs/SPEC.md"))?.mends).toHaveLength(1); // only moved, never guessed!
 	});
 
 	test("Problems problemPath, problemDedupKey, problemRowKey, counts & scopedCounts preserve untitled URIs and track active vs project [REQ-08] [REQ-09] [REQ-12] [CTR-08]", () => {
@@ -2940,6 +2982,576 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 			);
 		} finally {
 			stopHist();
+		}
+	});
+});
+
+// ============================================================================
+// 6. CYCLE 3 ADVERSARIAL HARDENING RATCHETS (C3-D1..C3-D14, C3-W1..C3-W6)
+// ============================================================================
+
+describe("Cycle 3 Adversarial Hardening — Redaction, Confinement, Bounds, Severity, Multi-Root, Lifecycle, Cross-OS & A11y [REQ-01] [REQ-03] [REQ-05] [REQ-06] [REQ-07] [REQ-08] [REQ-11] [REQ-12] [REQ-13] [REQ-14] [REQ-15] [REQ-16] [REQ-17] [REQ-18] [REQ-19] [REQ-20] [KNOB-01] [KNOB-12] [CTR-02] [CTR-04] [CTR-06] [CTR-07] [CTR-08] [CTR-09] [CTR-12] [CTR-13] [STATE-01] [STATE-02] [STATE-05] [STATE-07] [ERR-01] [ERR-03] [ERR-04] [ERR-05] [ERR-07] [ERR-09]", () => {
+	test("[C3-D1] [C3-D3] [C3-W1] [C3-W2] notify('error') redacts both toast & Output, and logLines bounds mega-lines & 5,000-line bursts cleanly [CTR-13] [REQ-13] [REQ-15] [KNOB-12] [ERR-09]", () => {
+		clearOutput("all");
+		const ghTok = ["ghp", "abcdef1234567890abcdef12345678"].join("_");
+		notify(`fatal: https://alice:DemoSecret99@git.example.test/repo.git Authorization: Bearer ${ghTok}`, "error");
+		flush();
+
+		const toast = snapshot(state.messages).at(-1);
+		expect(toast?.text).toBeDefined();
+		expect(toast!.text).not.toContain("DemoSecret99");
+		expect(toast!.text).not.toContain(ghTok);
+		expect(toast!.text).toContain("[REDACTED]");
+
+		const lastEntry = snapshot(state.outputEntries).at(-1);
+		expect(lastEntry?.text).toBeDefined();
+		expect(lastEntry!.text).not.toContain("DemoSecret99");
+		expect(lastEntry!.text).not.toContain(ghTok);
+
+		// Mega-line (200 KB) + 5,000-line burst stay fast and strictly bounded
+		clearOutput("all");
+		const t0 = Date.now();
+		log(`${"X".repeat(200_000)}`, "lsp", "info");
+		flush();
+		expect(snapshot(state.outputEntries)).toHaveLength(1);
+		expect(snapshot(state.outputEntries)[0]!.text.length).toBeLessThanOrEqual(MAX_OUTPUT_LINE_CHARS + 20);
+		expect(snapshot(state.outputEntries)[0]!.text.endsWith("… [truncated]")).toBe(true);
+
+		const burst = Array.from({ length: 5000 }, (_, i) => `burst-${i + 1}`);
+		logLines(burst, "agent", "info");
+		flush();
+		const elapsed = Date.now() - t0;
+		expect(elapsed).toBeLessThan(1500);
+		expect(snapshot(state.outputEntries)).toHaveLength(MAX_OUTPUT_ENTRIES);
+		expect(snapshot(state.outputEntries)[0]!.text).toBe(`burst-${5000 - MAX_OUTPUT_ENTRIES + 1}`);
+		expect(snapshot(state.outputEntries).at(-1)!.text).toBe("burst-5000");
+		expect(snapshot(state.output).length).toBeLessThanOrEqual(500);
+	});
+
+	test("[C3-D2] [C3-D4] [C3-D12] [C3-W3] [C3-W4] URI confinement rejects .git/.SSL-STUDIO/%2essl-studio/non-file schemes & out-of-range severities never crash [REQ-03] [REQ-08] [REQ-12] [REQ-20] [CTR-08] [CTR-13] [ERR-01] [ERR-07]", () => {
+		// Case-insensitive & percent-encoded scratch + .git + disallowed schemes
+		expect(isScratchUri("file:///ws/.SSL-STUDIO/scratch.ssl")).toBe(true);
+		expect(isScratchUri("file:///ws/%2essl-studio/scratch.ssl")).toBe(true);
+		expect(isScratchUri("file:///ws/src/EQ01.ssl")).toBe(false);
+
+		expect(isGitDocumentUri("file:///ws/.git/config")).toBe(true);
+		expect(isGitDocumentUri("file:///ws/.GIT/HEAD")).toBe(true);
+		expect(isGitDocumentUri("file:///ws/%2egit/config")).toBe(true);
+		expect(isGitDocumentUri("file:///ws/src/EQ01.ssl")).toBe(false);
+
+		expect(isAllowedDocumentUri("file:///ws/src/EQ01.ssl")).toBe(true);
+		expect(isAllowedDocumentUri("untitled:Untitled-1")).toBe(true);
+		expect(isAllowedDocumentUri("javascript:alert(1)")).toBe(false);
+		expect(isAllowedDocumentUri("https://evil.test/x.ssl")).toBe(false);
+		expect(isAllowedDocumentUri("__proto__")).toBe(false);
+		expect(isAllowedDocumentUri("constructor")).toBe(false);
+
+		for (const badUri of [
+			"file:///ws/.SSL-STUDIO/tmp.ssl",
+			"file:///ws/%2essl-studio/tmp.ssl",
+			"file:///C:/ws/.ssl-studio./tmp.ssl",
+			"file:///C:/ws/.ssl-studio:$DATA/tmp.ssl",
+			"file:///C:/ws/.ssl-studio%20/tmp.ssl",
+			"file:///ws/.git/config",
+			"file:///ws/.git%00/config",
+			"file:///ws/a%00b.ssl",
+			"file:///ws/a%0ab.ssl",
+			"file:///ws/a%2500b.ssl",
+			// C3P3-D5: malformed %ZZ sibling + tolerant double-encoded escapes under real Monaco URI.parse
+			"file:///ws/a%ZZ/%2500foo.ssl",
+			"file:///ws/a%ZZ/%252egit/config",
+			"file:///ws/a%ZZ/%252essl-studio/tmp.ssl",
+			"file:///ws/%FF%00/foo.ssl",
+			"javascript:alert(1)",
+			"https://evil.test/a.ssl",
+		]) {
+			expect(isSafeDiagnosticUri(badUri), `reject ${badUri}`).toBe(false);
+			expect(isSafeProblemUri(badUri), `reject ${badUri}`).toBe(false);
+		}
+		// Legitimate literal `%` in filenames remains allowed under real Monaco URI.parse
+		expect(isSafeDiagnosticUri("file:///ws/100%real/app.ssl")).toBe(true);
+		expect(isSafeProblemUri("file:///ws/100%real/app.ssl")).toBe(true);
+		expect(isAllowedDocumentUri("file:///ws/.git%00/config")).toBe(false);
+		expect(isAllowedDocumentUri("file:///ws/a%00b.ssl")).toBe(false);
+		expect(isAllowedDocumentUri("file:///ws/a%0ab.ssl")).toBe(false);
+		expect(isAllowedDocumentUri("file:///ws/a%ZZ/%2500foo.ssl")).toBe(false);
+		expect(isGitDocumentUri("file:///ws/a%ZZ/%252egit/config")).toBe(true);
+		expect(isScratchUri("file:///ws/a%ZZ/%252essl-studio/tmp.ssl")).toBe(true);
+		expect(isScratchUri("file:///C:/ws/.ssl-studio./tmp.ssl")).toBe(true);
+		expect(isScratchUri("file:///C:/ws/.ssl-studio:$DATA/tmp.ssl")).toBe(true);
+		expect(isScratchUri("file:///C:/ws/.ssl-studio%20/tmp.ssl")).toBe(true);
+
+		// Out-of-range severities normalize cleanly to valid 1..4
+		expect(normalizeSeverity(0)).toBe(1);
+		expect(normalizeSeverity(-5)).toBe(1);
+		expect(normalizeSeverity(5)).toBe(1);
+		expect(normalizeSeverity(Number.NaN)).toBe(1);
+		expect(normalizeSeverity("bad")).toBe(1);
+		expect(normalizeSeverity(2)).toBe(2);
+		expect(normalizeSeverity(3)).toBe(3);
+		expect(normalizeSeverity(4)).toBe(4);
+
+		// publishFindings rejects .git & .SSL-STUDIO models and normalizes bad severities
+		const gitModel = createFakeModel("[core]\n", "ini", makeUri("file", "/ws/.git/config"));
+		const scratchModel = createFakeModel("x", "ssl", makeUri("file", "/ws/.SSL-STUDIO/check.ssl"));
+		const okModel = createFakeModel("x = 1;\n", "ssl", makeUri("file", "/ws/src/EQ01.ssl"));
+		try {
+			publishFindings(gitModel as any, "test-owner", [
+				{ line: 1, column: 1, endLine: 1, endColumn: 2, severity: 1, message: "git leak" },
+			]);
+			publishFindings(scratchModel as any, "test-owner", [
+				{ line: 1, column: 1, endLine: 1, endColumn: 2, severity: 1, message: "scratch leak" },
+			]);
+			publishFindings(okModel as any, "test-owner", [
+				{ line: 1, column: 1, endLine: 1, endColumn: 2, severity: 99 as any, message: "bad sev 99" },
+				{ line: 1, column: 2, endLine: 1, endColumn: 3, severity: 0 as any, message: "bad sev 0" },
+				{ line: 1, column: 3, endLine: 1, endColumn: 4, severity: Number.NaN as any, message: "bad sev NaN" },
+			]);
+			flush();
+
+			const merged = collectMergedProblems();
+			expect(merged.some((m) => m.uri.includes(".git"))).toBe(false);
+			expect(merged.some((m) => m.uri.includes(".SSL-STUDIO"))).toBe(false);
+			const okEntry = merged.find((m) => m.uri === okModel.uri.toString());
+			expect(okEntry?.list).toHaveLength(3);
+			expect(okEntry!.list.every((d) => d.severity === 1)).toBe(true);
+
+			// SeverityMark mounts cleanly under Solid createRoot for out-of-range severities
+			for (const badSev of [0, -1, 5, Number.NaN, "bad" as any]) {
+				const dispose = createRoot((d) => {
+					const el = SeverityMark({ severity: badSev });
+					expect(el).toBeDefined();
+					return d;
+				});
+				dispose();
+			}
+		} finally {
+			publishFindings(gitModel as any, "test-owner", null);
+			publishFindings(scratchModel as any, "test-owner", null);
+			publishFindings(okModel as any, "test-owner", null);
+			gitModel.dispose();
+			scratchModel.dispose();
+			okModel.dispose();
+		}
+	});
+
+	test("[C3-D6] [C3-W4] groupWorkspaceProcedures disambiguates duplicate multi-root folder basenames and blocks .git/.SSL-STUDIO/outside URIs [REQ-19] [REQ-20] [STATE-07]", () => {
+		const rootA = "/team-a/src";
+		const rootB = "/team-b/src";
+		const mkSym = (uri: string, name: string, line: number) => ({
+			name,
+			kind: 12,
+			location: { uri, range: { start: { line, character: 0 }, end: { line: line + 2, character: 0 } } },
+		});
+		const rawSymbols = [
+			mkSym(`file://${rootA}/EQ01.ssl`, "RunAlpha", 10),
+			mkSym(`file://${rootB}/EQ01.ssl`, "RunBeta", 5),
+			mkSym(`file://${rootA}/.git/hooks/evil.ssl`, "GitHook", 1),
+			mkSym(`file://${rootA}/.SSL-STUDIO/tmp.ssl`, "ScratchProc", 1),
+			mkSym("javascript:alert(1)", "JsInject", 1),
+			mkSym("file:///outside/other.ssl", "OutsideProc", 1),
+		];
+		// Simulate colliding relativeInWorkspace() when both multi-root folders share name "src"
+		const groups = groupWorkspaceProcedures(rawSymbols, {
+			canonicalize: (p) => p.replace(/\\/g, "/").toLowerCase(),
+			relativePath: (p) => {
+				const norm = p.replace(/\\/g, "/");
+				if (norm.startsWith(`${rootA}/`)) return `src/${norm.slice(rootA.length + 1)}`;
+				if (norm.startsWith(`${rootB}/`)) return `src/${norm.slice(rootB.length + 1)}`;
+				return norm;
+			},
+			isInsideWorkspace: (p) => {
+				const norm = p.replace(/\\/g, "/");
+				return norm.startsWith(`${rootA}/`) || norm.startsWith(`${rootB}/`);
+			},
+		});
+
+		expect(groups).toHaveLength(2);
+		expect(new Set(groups.map((g) => g.key)).size).toBe(2);
+		expect(new Set(groups.map((g) => g.file)).size).toBe(2);
+		expect(groups.map((g) => g.file)).toEqual(["team-a/src/EQ01.ssl", "team-b/src/EQ01.ssl"]);
+		expect(groups[0]!.items.map((s) => s.name)).toEqual(["RunAlpha"]);
+		expect(groups[1]!.items.map((s) => s.name)).toEqual(["RunBeta"]);
+
+		// C3P2-N1: cross-bucket uniqueness when another folder already uses the first disambiguated label (`a/src/EQ01.ssl`)
+		const crossGroups = groupWorkspaceProcedures(
+			[
+				mkSym("file:///x/a/src/EQ01.ssl", "ProcXA", 1),
+				mkSym("file:///x/b/src/EQ01.ssl", "ProcXB", 1),
+				mkSym("file:///y/src/EQ01.ssl", "ProcY", 1),
+			],
+			{
+				canonicalize: (p) => p.replace(/\\/g, "/").toLowerCase(),
+				relativePath: (p) => {
+					const norm = p.replace(/\\/g, "/");
+					if (norm.startsWith("/x/a/src/")) return `src/${norm.slice("/x/a/src/".length)}`;
+					if (norm.startsWith("/x/b/src/")) return `src/${norm.slice("/x/b/src/".length)}`;
+					if (norm.startsWith("/y/")) return `a/${norm.slice("/y/".length)}`;
+					return norm;
+				},
+			},
+		);
+		expect(crossGroups).toHaveLength(3);
+		expect(new Set(crossGroups.map((g) => g.file)).size).toBe(3);
+		expect(new Set(crossGroups.map((g) => g.key)).size).toBe(3);
+	});
+
+	test("[C3-D7] [C3-W6] onWorkspaceFullReset clears module-level Outline signals & queued healthScopeReq even while unmounted [REQ-01] [KNOB-01] [STATE-02] [STATE-07]", async () => {
+		const rootA = join(REPO_ROOT, "ws-c3-d7-a");
+		const rootB = join(REPO_ROOT, "ws-c3-d7-b");
+		const rootC = join(REPO_ROOT, "ws-c3-d7-c");
+		const wsAB: Workspace = {
+			root: rootA,
+			name: "AB",
+			folders: [
+				{ path: rootA, name: "A", primary: true },
+				{ path: rootB, name: "B" },
+			],
+		};
+		const wsAC: Workspace = {
+			root: rootA,
+			name: "AC",
+			folders: [
+				{ path: rootA, name: "A", primary: true },
+				{ path: rootC, name: "C" },
+			],
+		};
+		const mdPath = join(rootA, "docs", "guide.md");
+		const mdModel = createFakeModel("# Heading One\n## Sub Heading\n", "markdown", makeUri("file", mdPath));
+		try {
+			await withMockBackend(
+				(method) => {
+					if (method === "settings") return { effective: structuredClone(DEFAULT_SETTINGS), workspace: {}, user: {} };
+					if (method === "lspState") return { state: "stopped", detail: "" };
+					return null;
+				},
+				async () => {
+					setState((s) => {
+						s.workspace = wsAB;
+						s.groups = [{ tabs: [canonical(mdPath)], active: canonical(mdPath) }];
+						s.activeGroup = 0;
+					});
+					documents.set(canonical(mdPath), { path: mdPath, model: mdModel as any, savedVersion: 1, savedText: mdModel.getValue(), mtime: 0 });
+
+					// Mount useSymbols briefly to populate module-level symbols/mdSections, then unmount!
+					const stopSymbols = createRoot((dispose) => {
+						useSymbols();
+						return dispose;
+					});
+					flush();
+					expect(mdSections().length).toBeGreaterThan(0);
+					expect(symbols().length).toBeGreaterThan(0);
+					expect(symbolsReadyPath()).toBe(canonical(mdPath));
+					stopSymbols();
+
+					// Queue a Health scope request while Health is unmounted
+					requestHealthScope("project");
+					flush();
+					expect(healthScopeReq()?.scope).toBe("project");
+
+					// Trigger same-Primary [A, B] -> [A, C] full reset while BOTH Objects & Health are unmounted
+					await handleRemoteWorkspaceChange(wsAC, "reset");
+					flush();
+
+					expect(healthScopeReq()).toBeNull();
+					expect(symbols()).toEqual([]);
+					expect(symbolsReadyPath()).toBeNull();
+					expect(mdSections()).toEqual([]);
+					expect(csvColumns()).toEqual([]);
+					expect(planStages()).toEqual([]);
+
+					// Re-opening a file and mounting Health does NOT replay old workspace's queued "project" jump
+					setState((s) => {
+						s.groups = [{ tabs: [canonical(mdPath)], active: canonical(mdPath) }];
+					});
+					flush();
+					let mountedScope = "";
+					const stopHealth = createRoot((dispose) => {
+						const ctrl = createHealthScopeState();
+						mountedScope = ctrl.healthScope();
+						return dispose;
+					});
+					flush();
+					expect(mountedScope).toBe("file");
+					stopHealth();
+				},
+			);
+		} finally {
+			documents.delete(canonical(mdPath));
+			mdModel.dispose();
+		}
+	});
+
+	test("[C3-D8] [C3-W6] Problems & Health context menus abort cleanly when workspace resets mid-menu [REQ-06] [REQ-12] [CTR-09] [ERR-05]", async () => {
+		const rootA = join(REPO_ROOT, "ws-c3-d8-a");
+		const rootB = join(REPO_ROOT, "ws-c3-d8-b");
+		const rootC = join(REPO_ROOT, "ws-c3-d8-c");
+		const wsAB: Workspace = {
+			root: rootA,
+			name: "AB",
+			folders: [
+				{ path: rootA, name: "A", primary: true },
+				{ path: rootB, name: "B" },
+			],
+		};
+		const wsAC: Workspace = {
+			root: rootA,
+			name: "AC",
+			folders: [
+				{ path: rootA, name: "A", primary: true },
+				{ path: rootC, name: "C" },
+			],
+		};
+		let readCalls = 0;
+		await withMockBackend(
+			(method) => {
+				if (method === "settings") return { effective: structuredClone(DEFAULT_SETTINGS), workspace: {}, user: {} };
+				if (method === "lspState") return { state: "stopped", detail: "" };
+				if (method === "read") {
+					readCalls++;
+					return { text: "x", binary: false };
+				}
+				return null;
+			},
+			async () => {
+				setState((s) => {
+					s.workspace = wsAB;
+				});
+				const probGuard = captureProblemsWorkspaceGuard();
+				const healthGuard = captureHealthWorkspaceGuard();
+				expect(probGuard()).toBe(true);
+				expect(healthGuard()).toBe(true);
+
+				// Open Problems context menu, then trigger full workspace reset while menu is open
+				const uri = makeUri("file", join(rootA, "src", "EQ01.ssl")).toString();
+				const menuPromise = openProblemMenu(
+					uri,
+					{ uri, line: 1, column: 1, endLine: 1, endColumn: 5, severity: 1, message: "Err", code: "E1" },
+					{ x: 10, y: 10 },
+				);
+				await handleRemoteWorkspaceChange(wsAC, "reset");
+				await menuPromise;
+
+				expect(probGuard()).toBe(false);
+				expect(healthGuard()).toBe(false);
+				expect(readCalls).toBe(0);
+
+				// Source contract: all 7 Health menu handlers + copyHealthReport guard with captureHealthWorkspaceGuard
+				const healthSrc = readSrc("src/view/panels/Health.tsx");
+				for (const fn of ["driftMenu", "undocRefMenu", "copyHealthReport", "docIssueMenu", "openTaskMenu", "citationMenu", "orphanMenu", "checkMenu"]) {
+					const idx = healthSrc.indexOf(`const ${fn} = async`);
+					expect(idx, `${fn} exists`).toBeGreaterThan(-1);
+					const slice = healthSrc.slice(idx, idx + 1500);
+					expect(slice, `${fn} captures workspace guard`).toContain("captureHealthWorkspaceGuard()");
+					expect(slice, `${fn} checks guard after await`).toContain("!sameWorkspace()");
+				}
+			},
+		);
+	});
+
+	test("[C3-D9] [C3-D10] [C3-D11] [C3-D14] [C3-W5] Cross-OS shortcut labels, empty-state focus retention, IME guards, WAI-ARIA tablist keys, Output disposal & DOM bounds [REQ-04] [REQ-05] [REQ-09] [REQ-10] [REQ-11] [REQ-14] [REQ-18] [REQ-19] [REQ-20] [KNOB-12] [CTR-12] [STATE-01]", () => {
+		// C3-D9: Dynamic macOS Cmd+F vs Windows/Linux Ctrl+F labels
+		expect(filterShortcutLabel(true)).toBe("Cmd+F");
+		expect(filterShortcutLabel(false)).toBe("Ctrl+F");
+		expect(problemsFilterButtonTitle(true)).toContain("(Cmd+F)");
+		expect(problemsFilterButtonTitle(false)).toContain("(Ctrl+F)");
+		expect(outputFilterButtonTitle(true)).toContain("(Cmd+F)");
+		expect(outputFilterButtonTitle(false)).toContain("(Ctrl+F)");
+
+		// C3-D10: focusRowsOrPanelFallback moves focus to panel container when no [data-row] exists (never drops to BODY)
+		const focusedTargets: string[] = [];
+		const fallbackEl = {
+			focus: () => focusedTargets.push("health-scroll"),
+			matches: (s: string) => s === ".health-scroll",
+		};
+		const emptyPanel = {
+			matches: (s: string) => s === ".health",
+			focus: () => focusedTargets.push("health-panel"),
+			querySelectorAll: () => [],
+			querySelector: (s: string) => (s === ".health-scroll" ? fallbackEl : null),
+		};
+		const fakeInput: any = {
+			closest: (sel: string) => (sel === ".health" || sel === ".panel-body" ? emptyPanel : null),
+			compareDocumentPosition: () => 4,
+		};
+		expect(focusRowsOrPanelFallback(fakeInput, ".health", [".health-scroll", ".health"])).toBe(true);
+		expect(focusedTargets).toEqual(["health-scroll"]);
+
+		// C3-D11 & C3-D14: handleTablistKeyDown navigates ArrowRight/ArrowLeft/Home/End and ignores IME composing events
+		const tabs = ["problems", "output", "terminal", "debug"] as const;
+		let active: string = "problems";
+		const focusedTabs: string[] = [];
+		const fire = (opts: Partial<KeyboardEvent>) => {
+			let prevented = false;
+			const handled = handleTablistKeyDown(
+				{
+					key: "ArrowRight",
+					isComposing: false,
+					keyCode: 39,
+					ctrlKey: false,
+					metaKey: false,
+					altKey: false,
+					preventDefault: () => {
+						prevented = true;
+					},
+					...opts,
+				} as KeyboardEvent,
+				tabs,
+				active as (typeof tabs)[number],
+				(n) => {
+					active = n;
+				},
+				(n) => focusedTabs.push(n),
+			);
+			return { handled, prevented };
+		};
+
+		// IME composition (isComposing: true or keyCode: 229) must NOT switch tabs
+		expect(fire({ key: "ArrowRight", isComposing: true })).toEqual({ handled: false, prevented: false });
+		expect(active).toBe("problems");
+		expect(fire({ key: "ArrowRight", keyCode: 229 })).toEqual({ handled: false, prevented: false });
+		expect(active).toBe("problems");
+
+		// Normal WAI-ARIA navigation with wrap-around
+		expect(fire({ key: "ArrowRight" })).toEqual({ handled: true, prevented: true });
+		expect(active).toBe("output");
+		expect(fire({ key: "End" })).toEqual({ handled: true, prevented: true });
+		expect(active).toBe("debug");
+		expect(fire({ key: "ArrowRight" })).toEqual({ handled: true, prevented: true });
+		expect(active).toBe("problems");
+		expect(fire({ key: "ArrowLeft" })).toEqual({ handled: true, prevented: true });
+		expect(active).toBe("debug");
+		expect(fire({ key: "Home" })).toEqual({ handled: true, prevented: true });
+		expect(active).toBe("problems");
+		expect(focusedTabs).toEqual(["output", "debug", "problems", "debug", "problems"]);
+
+		// Source wiring for IME guards, empty-state fallback, Output disposal guard, and DOM row caps
+		const healthSrc = readSrc("src/view/panels/Health.tsx");
+		const objectsSrc = readSrc("src/view/panels/Objects.tsx");
+		const explorerSrc = readSrc("src/view/panels/Explorer.tsx");
+		const outputSrc = readSrc("src/view/panels/Output.tsx");
+		const appSrc = readSrc("src/view/App.tsx");
+		expect(healthSrc).toContain("if (e.isComposing || e.keyCode === 229) return;");
+		expect(healthSrc).toContain("focusRowsOrPanelFallback(box, \".health\"");
+		expect(healthSrc).toContain("handleTablistKeyDown(");
+		expect(objectsSrc).toContain("if (e.isComposing || e.keyCode === 229) return;");
+		expect(objectsSrc).toContain("focusRowsOrPanelFallback(box, \".doc-outline-panel\"");
+		expect(explorerSrc).toContain("focusRowsOrPanelFallback(box, \".explorer-outline-body\"");
+		expect(appSrc).toContain("handleTablistKeyDown(");
+		expect(outputSrc).toContain("!disposed && box?.isConnected && !scrollLocked()");
+		expect(MAX_PROBLEMS_PER_FILE).toBe(500);
+		expect(MAX_PROBLEMS_TABLE_ROWS).toBe(1000);
+		expect(MAX_HEALTH_ROWS).toBe(100);
+	});
+
+	test("[C3-D13] trackToml & trackXml clamp line/column >= 1, trackToml skips >2M & cancels on dispose, and trackDoc reacts to late project.schema load [REQ-16] [CTR-02] [CTR-04] [ERR-03] [ERR-04]", async () => {
+		const root = join(REPO_ROOT, "ws-c3-d13");
+		const mkProject = (schema: string) => ({
+			configured: true,
+			path: join(root, "project.toml"),
+			name: "D13",
+			description: "",
+			docs: "docs",
+			schema,
+			tests: "tests",
+			code: "scripts",
+			plans: "design",
+		});
+		setState((s) => {
+			s.workspace = { root, name: "D13", folders: [{ path: root, name: "D13", primary: true }] };
+			s.project = mkProject("../escape");
+		});
+		// Traversal in `project.schema` must not silence table checks
+		expect(isSchemaDoc(join(root, "..", "escape", "T.md"))).toBe(false);
+
+		// Delayed project.schema resolution: doc under `db-schema/T.md` starts checked (default "schema"), then clears when `state.project.schema = "db-schema"` loads
+		setState((s) => {
+			s.project = null;
+		});
+		const wideTable = "| ColA | ColB | ColC | ColD | ColE |\n| --- | --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 | 5 |\n";
+		const schemaDocPath = join(root, "db-schema", "ORDERS.md");
+		const docModel = createFakeModel(wideTable, "markdown", makeUri("file", schemaDocPath));
+		const tomlModel = createFakeModel("bad = [\n", "toml", makeUri("file", join(root, "project.toml")));
+		const hugeTomlModel = createFakeModel("a = 1\n".repeat(Math.ceil((TOML_CHARS + 10) / 6)), "toml", makeUri("file", join(root, "huge.toml")));
+		const disposeTomlModel = createFakeModel("bad = [\n", "toml", makeUri("file", join(root, "dispose.toml")));
+		const xmlModel = createFakeModel("<root><broken></root>", "xml", makeUri("file", join(root, "bad.xml")));
+
+		const prevDOMParser = (globalThis as any).DOMParser;
+		let tomlRpcCount = 0;
+		let resolveSlowToml: ((v: any) => void) | null = null;
+		try {
+			trackDoc(docModel as any, schemaDocPath);
+			flush();
+			expect((diagnostics[docModel.uri.toString()] ?? []).length).toBeGreaterThan(0);
+
+			// Now simulate backend.project() finishing with custom `schema = "db-schema"`
+			setState((s) => {
+				s.project = mkProject("db-schema");
+			});
+			flush();
+			expect(diagnostics[docModel.uri.toString()] ?? []).toEqual([]);
+
+			// trackToml: clamps line <= 0 to 1, skips >TOML_CHARS IPC, and ignores late answer after dispose
+			await withMockBackend(
+				(method) => {
+					if (method === "tomlProblem") {
+						tomlRpcCount++;
+						if (tomlRpcCount === 1) return { line: 0, message: "Zero line fault" };
+						return new Promise((resolve) => {
+							resolveSlowToml = resolve;
+						});
+					}
+					return null;
+				},
+				async () => {
+					trackToml(tomlModel as any);
+					await new Promise((r) => setTimeout(r, 20));
+					flush();
+					expect(diagnostics[tomlModel.uri.toString()]?.[0]?.line).toBe(1);
+					expect(diagnostics[tomlModel.uri.toString()]?.[0]?.message).toBe("Zero line fault");
+
+					const countBeforeHuge = tomlRpcCount;
+					trackToml(hugeTomlModel as any);
+					await new Promise((r) => setTimeout(r, 20));
+					expect(tomlRpcCount).toBe(countBeforeHuge); // Did NOT ship >2M TOML over IPC
+
+					trackToml(disposeTomlModel as any);
+					await new Promise((r) => setTimeout(r, 10));
+					disposeTomlModel.dispose();
+					resolveSlowToml?.({ line: -5, message: "Late after dispose" });
+					await new Promise((r) => setTimeout(r, 20));
+					flush();
+					expect(diagnostics[disposeTomlModel.uri.toString()]).toBeUndefined();
+				},
+			);
+
+			// trackXml: clamps line/column <= 0 safely to >= 1
+			(globalThis as any).DOMParser = class {
+				parseFromString() {
+					return {
+						querySelectorAll: () => [
+							{
+								namespaceURI: "http://www.mozilla.org/newlayout/xml/parsererror.xml",
+								querySelector: () => null,
+								textContent: "XML Parsing Error: mismatched tag\nLine Number 0, Column 0:",
+							},
+						],
+					};
+				}
+			};
+			trackXml(xmlModel as any);
+			flush();
+			const xmlDiags = diagnostics[xmlModel.uri.toString()] ?? [];
+			expect(xmlDiags).toHaveLength(1);
+			expect(xmlDiags[0]!.line).toBe(1);
+			expect(xmlDiags[0]!.column).toBeGreaterThanOrEqual(1);
+		} finally {
+			(globalThis as any).DOMParser = prevDOMParser;
+			docModel.dispose();
+			tomlModel.dispose();
+			hugeTomlModel.dispose();
+			if (!disposeTomlModel.isDisposed()) disposeTomlModel.dispose();
+			xmlModel.dispose();
 		}
 	});
 });

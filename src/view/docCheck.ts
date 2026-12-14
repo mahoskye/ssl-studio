@@ -2,7 +2,7 @@
 // in Problems like any other finding. The rule is advice for a project's own
 // documents, so each finding is information, not a warning: a README that
 // came from somewhere else is not this project's to fix.
-import { snapshot } from "solid-js";
+import { createEffect, createRoot, snapshot } from "solid-js";
 import { checkTables } from "../shared/docTables";
 import { jsonProblem } from "../shared/jsonCheck";
 import { isInside, joinPath } from "../shared/paths";
@@ -14,23 +14,31 @@ import { state } from "./state";
 
 const OWNER = "doc-tables";
 
-function isSchemaDoc(path?: string): boolean {
+export function isSchemaDoc(path?: string): boolean {
 	const cur = snapshot(state);
 	if (!path || !cur.workspace?.root) return false;
 	const parts = (cur.project?.schema ?? "schema").split(/[\\/]/).filter((p) => p && p !== ".");
-	// If `schema = "."`, the schema folder IS the project root — do not silence ADR 0008 table checks across every doc.
-	if (!parts.length) return false;
+	// If `schema = "."`, or contains traversal (`..`), do not silence ADR 0008 table checks across docs.
+	if (!parts.length || parts.includes("..")) return false;
 	const schemaDir = joinPath(cur.workspace.root, ...parts);
 	return isInside(schemaDir, path);
 }
 
 export function trackDoc(model: monaco.editor.ITextModel, path?: string) {
 	// Schema reference tables hold real STARLIMS SQL identifiers and column types that naturally exceed 20 chars.
-	if (isSchemaDoc(path)) return;
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	let published = false;
 	const run = () => {
 		if (model.isDisposed()) return;
+		if (isSchemaDoc(path)) {
+			if (published) {
+				published = false;
+				publishFindings(model, OWNER, []);
+			}
+			return;
+		}
 		const lines = model.getLineCount();
+		published = true;
 		publishFindings(
 			model,
 			OWNER,
@@ -44,9 +52,19 @@ export function trackDoc(model: monaco.editor.ITextModel, path?: string) {
 		clearTimeout(timer);
 		timer = setTimeout(run, 400);
 	});
+	// Re-evaluate if `project.toml` resolves a custom `schema` folder after a restored doc opened.
+	const stopSchemaWatch = createRoot((dispose) => {
+		createEffect(
+			() => [state.workspace?.root, state.project?.schema] as const,
+			() => run(),
+			{ defer: true },
+		);
+		return dispose;
+	});
 	model.onWillDispose(() => {
 		clearTimeout(timer);
 		changes.dispose();
+		stopSchemaWatch();
 		publishFindings(model, OWNER, null);
 	});
 	run();
@@ -78,6 +96,8 @@ export function trackJson(model: monaco.editor.ITextModel) {
 }
 
 const TOML_OWNER = "toml";
+/** A TOML document larger than this is not shipped over IPC for syntax checking. */
+export const TOML_CHARS = 2_000_000;
 
 /**
  * A TOML document that cannot be read says where: a project's settings, a
@@ -89,11 +109,17 @@ export function trackToml(model: monaco.editor.ITextModel) {
 	let asked = 0;
 	const run = async () => {
 		if (model.isDisposed()) return;
+		const text = model.getValue();
+		if (text.length > TOML_CHARS) {
+			asked++;
+			return publishFindings(model, TOML_OWNER, []);
+		}
 		const mine = ++asked;
-		const problem = await backend.tomlProblem(model.getValue()).catch(() => null);
+		const problem = await backend.tomlProblem(text).catch(() => null);
 		if (mine !== asked || model.isDisposed()) return;
 		if (!problem) return publishFindings(model, TOML_OWNER, []);
-		const line = Math.min(problem.line, model.getLineCount());
+		const lineCount = Math.max(1, model.getLineCount());
+		const line = Math.min(Math.max(Math.trunc(problem.line) || 1, 1), lineCount);
 		// The whole line: the reader says where it gave up, which is often the line's end.
 		publishFindings(model, TOML_OWNER, [{ line, column: model.getLineFirstNonWhitespaceColumn(line) || 1, endLine: line, endColumn: Math.max(model.getLineMaxColumn(line), 2), severity: 1, message: problem.message, code: "toml", source: "docs" }]);
 	};
@@ -102,6 +128,7 @@ export function trackToml(model: monaco.editor.ITextModel) {
 		timer = setTimeout(() => void run(), 500);
 	});
 	model.onWillDispose(() => {
+		asked++;
 		clearTimeout(timer);
 		changes.dispose();
 		publishFindings(model, TOML_OWNER, null);
@@ -133,11 +160,13 @@ export function trackXml(model: monaco.editor.ITextModel) {
 		const said = error?.querySelector("div")?.textContent || error?.textContent;
 		if (!said) return publishFindings(model, XML_OWNER, []);
 		const problem = xmlProblem(said);
-		const line = Math.min(problem.line, model.getLineCount());
-		const column = Math.min(problem.column, model.getLineMaxColumn(line));
+		const lineCount = Math.max(1, model.getLineCount());
+		const line = Math.min(Math.max(Math.trunc(problem.line) || 1, 1), lineCount);
+		const maxCol = Math.max(1, model.getLineMaxColumn(line));
+		const column = Math.min(Math.max(Math.trunc(problem.column) || 1, 1), maxCol);
 		// From where the reader gave up to the end of that line; a fault at the line's end marks the whole line.
-		const from = column >= model.getLineMaxColumn(line) ? model.getLineFirstNonWhitespaceColumn(line) || 1 : column;
-		publishFindings(model, XML_OWNER, [{ line, column: from, endLine: line, endColumn: Math.max(model.getLineMaxColumn(line), from + 1), severity: 1, message: problem.message, code: "xml", source: "docs" }]);
+		const from = column >= maxCol ? model.getLineFirstNonWhitespaceColumn(line) || 1 : column;
+		publishFindings(model, XML_OWNER, [{ line, column: from, endLine: line, endColumn: Math.max(maxCol, from + 1), severity: 1, message: problem.message, code: "xml", source: "docs" }]);
 	};
 	const changes = model.onDidChangeContent(() => {
 		clearTimeout(timer);

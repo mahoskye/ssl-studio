@@ -12,8 +12,9 @@ import { activeLiveEditor, jumpToTableColumn, liveSelectionVersion, onSplitScrol
 import { headingWikiLinkForDoc } from "../editor/markdownHtml";
 import { mdOutline } from "../editor/mdOutline";
 import { monaco } from "../editor/monaco";
-import { lspReadyEpoch, session } from "../lsp/session";
-import { activeDoc, activePath, canonical, documents, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { isSafeDiagnosticUri, lspReadyEpoch, session, type WorkspaceSymbol } from "../lsp/session";
+import { activeDoc, activePath, canonical, documents, isInsideWorkspace, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { cycleRegionColor, isRegion, regionColor, symbolPath } from "../editor/regions";
 import { isPlanPath, PROCEDURE_DRAG } from "../plan/model";
 import { docs, docsLoading, isMarkdown, isTable } from "../project";
@@ -56,7 +57,7 @@ import {
 import { MarkdownInspector } from "./MarkdownInspector";
 import { showPanel } from "./registry";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
-import { focusRowsBelow, IconButton, Row, RowGroup, Rows, type Point, type RowsApi } from "./Rows";
+import { focusRowsBelow, focusRowsOrPanelFallback, handleTablistKeyDown, IconButton, Row, RowGroup, Rows, type Point, type RowsApi } from "./Rows";
 import { serverDown, serverSilent, sslOutlineEmpty } from "./server";
 
 registerMarkdownPanelOpener(() => showPanel("objects"));
@@ -67,7 +68,7 @@ let lastHandledMdTabReqSeq = 0;
 type Sym = monaco.languages.DocumentSymbol;
 // By Monaco's SymbolKind: Module, Namespace (a region), Class, Method, Function, Variable, Constant, String.
 // And for an outline: Package (a heading), Object (a table or section), Key, Struct (a statement).
-const ICONS: Record<number, IconName> = {
+const ICONS: Record<number, IconName> = Object.assign(Object.create(null), {
 	1: "symbol-namespace",
 	2: "symbol-namespace",
 	3: "symbol-string",
@@ -80,7 +81,7 @@ const ICONS: Record<number, IconName> = {
 	18: "symbol-namespace",
 	19: "symbol-key",
 	22: "symbol-structure",
-};
+});
 /** An outline's kinds as the symbols the panel draws: a heading, a table or section, a key, a statement. */
 const OUTLINE_KIND: Record<OutlineItem["kind"], number> = {
 	heading: monaco.languages.SymbolKind.Package,
@@ -130,9 +131,9 @@ const isActiveCsv = () => {
 export function useSymbols() {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const deps = createMemo(
-		() => [activePath(), state.lsp.state, lspReadyEpoch(), state.kindVersion] as const,
+		() => [activePath(), state.lsp.state, lspReadyEpoch(), state.kindVersion, workspaceResetEpoch()] as const,
 		{
-			equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3],
+			equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4],
 		},
 	);
 	createEffect(
@@ -270,41 +271,154 @@ export function useSymbols() {
 // LSP SymbolKind, as the server sends it: Method, Function.
 const PROCEDURE_KINDS = new Set([6, 12]);
 
+export type ProcedureScriptGroup = {
+	/** Canonical file path key (collision-free even when two workspace folders share a display name). */
+	key: string;
+	fsPath: string;
+	/** Disambiguated workspace-relative display path. */
+	file: string;
+	items: WorkspaceSymbol[];
+};
+
+/**
+ * Filters and groups workspace SSL procedures by canonical file path, rejecting `.git`/`.ssl-studio`/
+ * non-`file:`/outside-workspace URIs and disambiguating colliding display labels across multi-root
+ * folders that share the same basename (C3-D2, C3-D6).
+ */
+export function groupWorkspaceProcedures(
+	allSymbols: readonly WorkspaceSymbol[],
+	opts: {
+		filter?: string;
+		limit?: number;
+		canonicalize: (p: string) => string;
+		relativePath: (p: string) => string;
+		isInsideWorkspace?: (p: string) => boolean;
+	},
+): ProcedureScriptGroup[] {
+	const q = (opts.filter ?? "").toLowerCase();
+	const limit = opts.limit ?? 300;
+	const filtered: { sym: WorkspaceSymbol; fsPath: string; canonPath: string }[] = [];
+	for (const sym of allSymbols) {
+		if (!PROCEDURE_KINDS.has(sym.kind)) continue;
+		const uri = sym.location?.uri ?? "";
+		if (!isSafeDiagnosticUri(uri) || !/^file:/i.test(uri)) continue;
+		let fsPath = "";
+		try {
+			fsPath = monaco.Uri.parse(uri).fsPath;
+		} catch {
+			continue;
+		}
+		if (!fsPath) continue;
+		if (opts.isInsideWorkspace && !opts.isInsideWorkspace(fsPath)) continue;
+		if (q && !sym.name.toLowerCase().includes(q)) continue;
+		filtered.push({ sym, fsPath, canonPath: opts.canonicalize(fsPath) });
+		if (filtered.length >= limit) break;
+	}
+
+	const groups = new Map<string, { key: string; fsPath: string; file: string; items: WorkspaceSymbol[] }>();
+	for (const { sym, fsPath, canonPath } of filtered) {
+		let entry = groups.get(canonPath);
+		if (!entry) {
+			entry = { key: canonPath, fsPath, file: opts.relativePath(fsPath).replace(/\\/g, "/"), items: [] };
+			groups.set(canonPath, entry);
+		}
+		entry.items.push(sym);
+	}
+
+	// Disambiguate colliding display paths (e.g. `/team-a/src/EQ01.ssl` and `/team-b/src/EQ01.ssl` both named `src`),
+	// ensuring disambiguated labels never collide with any other group's display label either (C3-D6, C3P2-N1).
+	const byDisplay = new Map<string, { key: string; fsPath: string; file: string; items: WorkspaceSymbol[] }[]>();
+	for (const g of groups.values()) {
+		const bucket = byDisplay.get(g.file) ?? [];
+		bucket.push(g);
+		byDisplay.set(g.file, bucket);
+	}
+	const usedLabels = new Set<string>();
+	for (const [label, bucket] of byDisplay) {
+		if (bucket.length === 1) usedLabels.add(label);
+	}
+	for (const bucket of byDisplay.values()) {
+		if (bucket.length <= 1) continue;
+		const normParts = bucket.map((g) => g.fsPath.replace(/\\/g, "/").split("/").filter(Boolean));
+		let depth = 2;
+		const maxLen = Math.max(...normParts.map((p) => p.length));
+		let resolved = false;
+		while (depth <= maxLen) {
+			const labels = normParts.map((p) => p.slice(-depth).join("/"));
+			if (new Set(labels).size === labels.length && labels.every((l) => !usedLabels.has(l))) {
+				bucket.forEach((g, idx) => {
+					g.file = labels[idx]!;
+					usedLabels.add(g.file);
+				});
+				resolved = true;
+				break;
+			}
+			depth++;
+		}
+		if (!resolved) {
+			for (const g of bucket) {
+				g.file = g.fsPath.replace(/\\/g, "/");
+				usedLabels.add(g.file);
+			}
+		}
+	}
+
+	return [...groups.values()]
+		.sort((a, b) => a.file.localeCompare(b.file) || a.key.localeCompare(b.key))
+		.map((g) => ({
+			...g,
+			items: [...g.items].sort((a, b) => a.location.range.start.line - b.location.range.start.line),
+		}));
+}
+
 /** With a plan open: the workspace's procedures, to drag into the chart as calls. */
 function Procedures(props: { filter: string }) {
 	const [all] = createAsyncQuery(
 		() => {
 			const epoch = lspReadyEpoch();
 			const root = state.workspace?.root;
-			return state.lsp.state === "running" && epoch > 0 && root ? `${root}\0${epoch}` : false;
+			const wsKey = workspaceKey();
+			const resetEpoch = workspaceResetEpoch();
+			const folderSig = (state.workspace?.folders ?? []).map((f) => `${f.path}\t${f.name}\t${f.primary ? "1" : "0"}`).join("\0");
+			return state.lsp.state === "running" && epoch > 0 && root ? `${root}\0${wsKey}\0${resetEpoch}\0${epoch}\0${folderSig}` : false;
 		},
 		() => session.workspaceSymbols("").then((list) => ({ list, error: "" }), (e) => ({ list: [], error: String(e?.message ?? e) })),
 	);
-	const procedures = () => (all()?.list ?? []).filter((s) => PROCEDURE_KINDS.has(s.kind));
-	const list = () => procedures().filter((s) => s.name.toLowerCase().includes(props.filter.toLowerCase())).slice(0, 300);
-	const fileOf = (uri: string) => relativeInWorkspace(monaco.Uri.parse(uri).fsPath);
+	const inWorkspace = (p: string) => !state.workspace || isInsideWorkspace(p);
+	const scripts = createMemo(() =>
+		groupWorkspaceProcedures(all()?.list ?? [], {
+			filter: props.filter,
+			limit: 300,
+			canonicalize: canonical,
+			relativePath: relativeInWorkspace,
+			isInsideWorkspace: inWorkspace,
+		}),
+	);
+	const hasAnyProcedures = createMemo(() =>
+		groupWorkspaceProcedures(all()?.list ?? [], {
+			filter: "",
+			limit: 1,
+			canonicalize: canonical,
+			relativePath: relativeInWorkspace,
+			isInsideWorkspace: inWorkspace,
+		}).length > 0,
+	);
 	const empty = () => {
 		if (serverDown()) return `${serverDown()} The workspace's procedures come from it.`;
 		if (serverSilent() && !all()) return `${serverSilent()} The workspace's procedures come from it.`;
 		if ((all.loading || (state.lsp.state === "running" && lspReadyEpoch() === 0)) && !all()) return "Reading the workspace's procedures…";
 		if (all()?.error) return `The language server could not list the workspace's procedures: ${all()!.error}`;
-		if (!procedures().length) return "The language server found no procedures in the workspace.";
+		if (!hasAnyProcedures()) return "The language server found no procedures in the workspace.";
 		return `No procedure matches “${props.filter}”. Clear the filter to see them all.`;
 	};
-	/** The procedures under the script each is in: the path is said once, and a row is a name. */
-	const scripts = () => {
-		const groups = new Map<string, ReturnType<typeof list>>();
-		for (const s of list()) groups.set(fileOf(s.location.uri), [...(groups.get(fileOf(s.location.uri)) ?? []), s]);
-		return [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([file, items]) => ({ file, items: [...items].sort((a, b) => a.location.range.start.line - b.location.range.start.line) }));
-	};
 	return (
-		<Show when={list().length} fallback={<p class="hint">{empty()}</p>}>
+		<Show when={scripts().length} fallback={<p class="hint">{empty()}</p>}>
 			<p class="hint">Drag a procedure into the chart to call it. Enter opens it.</p>
 			<Rows label="Procedures in the workspace, by script">
-				<For each={scripts()} keyed={(s) => s.file}>
+				<For each={scripts()} keyed={(s) => s.key}>
 					{(script) => (
 						<RowGroup
-							title={script().file}
+							title={script().fsPath}
 							headClass="group-head proc-script"
 							head={
 								<>
@@ -328,6 +442,7 @@ function Procedures(props: { filter: string }) {
 										}}
 										onActivate={() => {
 											const sym = s();
+											if (!isSafeDiagnosticUri(sym.location.uri)) return;
 											void openFile(monaco.Uri.parse(sym.location.uri).fsPath, {
 												reveal: { line: sym.location.range.start.line + 1, column: sym.location.range.start.character + 1 },
 											});
@@ -357,6 +472,13 @@ onWorkspaceFullReset(() => {
 	lastAutoDefaultMdPath = "";
 	lastHandledMdTabReqSeq = 0;
 	setOutlineClosed(new Set<string>());
+	setSymbols([]);
+	setSymbolsReadyPath(null);
+	setMdSections([]);
+	setCsvColumns([]);
+	setPlanStages([]);
+	setReading("idle");
+	setFailure("");
 	resetMarkdownBridgeState();
 });
 
@@ -764,17 +886,18 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 		const canPromote = sec.level > 1;
 		const canDemote = maxSectionLevel(sec) < 6;
 		const wikiLink = headingWikiLinkForDoc(path, sec.text, docs(), state.workspace?.root, canonical);
+		const mac = isMacPlatform();
 		const entries: RowMenuEntry[] = [
 			{ label: "Jump to section", value: "jump" },
 			"separator",
 			{ label: `Copy link (${wikiLink})`, value: "copy-link" },
 			{ label: "Rename heading across workspace…", value: "rename-heading", disabled: isRo },
 			"separator",
-			{ label: "Promote heading (#)", value: "promote", keys: "Alt+Shift+Left", disabled: isRo || !canPromote },
-			{ label: "Demote heading (#)", value: "demote", keys: "Alt+Shift+Right", disabled: isRo || !canDemote },
+			{ label: "Promote heading (#)", value: "promote", keys: displayKeyForPlatform("alt+shift+arrowleft", mac), disabled: isRo || !canPromote },
+			{ label: "Demote heading (#)", value: "demote", keys: displayKeyForPlatform("alt+shift+arrowright", mac), disabled: isRo || !canDemote },
 			"separator",
-			{ label: "Move section up", value: "move-up", keys: "Alt+Up", disabled: isRo || !canMoveUp },
-			{ label: "Move section down", value: "move-down", keys: "Alt+Down", disabled: isRo || !canMoveDown },
+			{ label: "Move section up", value: "move-up", keys: displayKeyForPlatform("alt+arrowup", mac), disabled: isRo || !canMoveUp },
+			{ label: "Move section down", value: "move-down", keys: displayKeyForPlatform("alt+arrowdown", mac), disabled: isRo || !canMoveDown },
 		];
 		const picked = await chooseFromMenu(`Actions for ${sec.text}`, entries, at);
 		if (!picked || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
@@ -939,6 +1062,7 @@ function MarkdownOutline(props: { filter?: string; compact?: boolean; label?: st
 			<div
 				style={{ display: "flex", "flex-direction": "column", flex: "1", "min-height": "0" }}
 				onKeyDown={(e) => {
+					if (e.isComposing || e.keyCode === 229) return;
 					if (!e.altKey || e.ctrlKey || e.metaKey) return;
 					const rowEl = (e.target as Element | null)?.closest<HTMLElement>("[data-row]");
 					const rowKey = rowEl?.dataset.row ?? "";
@@ -1249,7 +1373,7 @@ export function SymbolOutline(props: { filter?: string; compact?: boolean; label
 					</span>
 					<Show
 						when={isRegion(rowProps.symbol)}
-						fallback={<Icon name={parameter() ? "circle-small-filled" : (ICONS[rowProps.symbol.kind] ?? "circle-small-filled")} class="icon" />}
+						fallback={<Icon name={parameter() ? "circle-small-filled" : (Object.hasOwn(ICONS, rowProps.symbol.kind) ? ICONS[rowProps.symbol.kind]! : "circle-small-filled")} class="icon" />}
 					>
 						<button
 							class="swatch"
@@ -1284,7 +1408,7 @@ export function SymbolOutline(props: { filter?: string; compact?: boolean; label
 		const doc = activeDoc();
 		if (!activePath()) return props.compact ? "No file open." : "No file open. Open a script or document to see its outline.";
 		const language = doc?.model.getLanguageId();
-		if (doc && hasOutline(language) && !filter()) return `This file has no ${outlineOf[language!] ?? "outline"} yet.`;
+		if (doc && hasOutline(language) && !filter()) return `This file has no ${language && Object.hasOwn(outlineOf, language) ? outlineOf[language] : "outline"} yet.`;
 		if (doc && hasOutline(language)) return `Nothing here matches “${filter()}”. Clear the filter to see everything.`;
 		if (!doc || language !== "ssl") return props.compact ? "No outline for this file." : "This kind of file has no outline: SSL, Markdown, CSV, Plan, TOML, INI, JSON, SQL and YAML files do.";
 		return sslOutlineEmpty({ reading: reading(), failure: failure(), count: symbols().length, filter: filter(), compact: props.compact });
@@ -1340,6 +1464,8 @@ export function Objects() {
 
 	let mdInfoTabEl: HTMLButtonElement | undefined;
 	let mdOutlineTabEl: HTMLButtonElement | undefined;
+	let planOutlineTabEl: HTMLButtonElement | undefined;
+	let planProcsTabEl: HTMLButtonElement | undefined;
 
 	const currentActivePath = createMemo(() => activePath());
 	const mdAutoDefault = createMemo(
@@ -1390,7 +1516,7 @@ export function Objects() {
 	});
 
 	return (
-		<div class="panel-body doc-outline-panel" data-panel="objects" onKeyDown={(e) => showFilterInput() && filterKey(e, filterBox)}>
+		<div class="panel-body doc-outline-panel" data-panel="objects" tabindex={-1} onKeyDown={(e) => showFilterInput() && filterKey(e, filterBox)}>
 			<div class="panel-title">
 				<span>{isMd() ? "Document" : "Document outline"}</span>
 				<Show when={showFilterInput()}>
@@ -1420,21 +1546,15 @@ export function Objects() {
 					class="plan-palette-tabs"
 					role="tablist"
 					aria-label="Markdown document panel"
-					onKeyDown={(e) => {
-						if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") {
-							e.preventDefault();
-							const next =
-								e.key === "Home"
-									? "info"
-									: e.key === "End"
-										? "outline"
-										: mdTab() === "info"
-											? "outline"
-											: "info";
-							chooseMarkdownPanelTab(next);
-							(next === "info" ? mdInfoTabEl : mdOutlineTabEl)?.focus();
-						}
-					}}
+					onKeyDown={(e) =>
+						handleTablistKeyDown(
+							e,
+							["info", "outline"] as const,
+							mdTab(),
+							chooseMarkdownPanelTab,
+							(next) => (next === "info" ? mdInfoTabEl : mdOutlineTabEl)?.focus(),
+						)
+					}
 				>
 					<button
 						ref={mdInfoTabEl}
@@ -1471,8 +1591,18 @@ export function Objects() {
 					role="tablist"
 					aria-label="Plan outline mode"
 					style={{ margin: "0 var(--space-4) var(--space-2)" }}
+					onKeyDown={(e) =>
+						handleTablistKeyDown(
+							e,
+							["outline", "procedures"] as const,
+							planTab(),
+							setPlanTab,
+							(next) => (next === "outline" ? planOutlineTabEl : planProcsTabEl)?.focus(),
+						)
+					}
 				>
 					<button
+						ref={planOutlineTabEl}
 						type="button"
 						role="tab"
 						aria-selected={planTab() === "outline" ? "true" : "false"}
@@ -1482,6 +1612,7 @@ export function Objects() {
 						Plan Outline
 					</button>
 					<button
+						ref={planProcsTabEl}
 						type="button"
 						role="tab"
 						aria-selected={planTab() === "procedures" ? "true" : "false"}
@@ -1500,7 +1631,7 @@ export function Objects() {
 					value={filter()}
 					onInput={setFilter}
 					onKeyDown={(e) => e.key === "ArrowDown" && focusRowsBelow(e.currentTarget) && e.preventDefault()}
-					onDismiss={(box) => focusRowsBelow(box)}
+					onDismiss={(box) => focusRowsOrPanelFallback(box, ".doc-outline-panel", ["[data-rows]", ".doc-outline-panel"])}
 				/>
 			</Show>
 			<Show

@@ -96,7 +96,7 @@ import { buildDocNameIndex, lookupInIndex } from "../../shared/namedLinks";
 import { docsGoverningFile, ticketWork } from "../../shared/workContext";
 import { gitKindMapForAll, gitStatus } from "../git";
 import { changeLetter } from "../../shared/gitStatus";
-import { focusRowsBelow, IconButton, Row, Rows, type Point, type RowsApi } from "./Rows";
+import { focusRowsBelow, focusRowsOrPanelFallback, IconButton, Row, Rows, type Point, type RowsApi } from "./Rows";
 import { outlineAnyOpen, outlineHasExpandable, outlineMenuItems, SymbolOutline, toggleOutlineCollapseAll } from "./Objects";
 import { SectionSplitter } from "./SectionSplitter";
 import { Menu } from "../Menu";
@@ -2136,7 +2136,7 @@ export function Explorer() {
 					</div>
 				</div>
 				<Show when={outlineOpen()}>
-					<div class="explorer-outline-body" style={{ height: `${outlineH()}px` }} onKeyDown={(e) => filterKey(e, outlineFilterBox)}>
+					<div class="explorer-outline-body" tabindex={-1} style={{ height: `${outlineH()}px` }} onKeyDown={(e) => filterKey(e, outlineFilterBox)}>
 						<FilterBox
 							toggle={outlineFilterBox}
 							label="Filter outline"
@@ -2145,7 +2145,7 @@ export function Explorer() {
 							style={{ margin: "4px 8px 4px", "flex-shrink": "0" }}
 							onInput={setOutlineFilter}
 							onKeyDown={(e) => e.key === "ArrowDown" && focusRowsBelow(e.currentTarget) && e.preventDefault()}
-							onDismiss={(box) => focusRowsBelow(box)}
+							onDismiss={(box) => focusRowsOrPanelFallback(box, ".explorer-outline-body", ["[data-rows]", ".explorer-outline-body"])}
 						/>
 						<SymbolOutline compact filter={outlineFilter()} label="Outline of the open file" />
 					</div>

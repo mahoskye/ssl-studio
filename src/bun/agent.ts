@@ -13,6 +13,8 @@ import { mergeMcpIntoOpencodeConfig, validateAgentServerUrl, type McpServerEntry
 import { extractReplyParts, type AgentRuntime } from "./agentRuntime";
 import { compareVersions, OPENCODE_RANGE, opencodeCommand, verbatim } from "./tools";
 import { isLocalModelRef, LOCAL_PROVIDERS, parseModelRef } from "../shared/agentModels";
+import { createRedactedLineStream } from "../shared/outputChannels";
+import { redactSecrets } from "../shared/redact";
 
 /**
  * opencode 2.2.5 gave a model no tools of its own, only code mode; 2.3 gives
@@ -44,6 +46,9 @@ const FIRST_URL_TIMEOUT_MS = 30_000;
 const SSE_READY_TIMEOUT_MS = 5_000;
 const STDERR_TAIL_BYTES = 8 * 1024;
 const MAX_SSE_BUFFER_CHARS = 8 * 1024 * 1024;
+const MAX_API_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_API_INFO_BYTES = 64 * 1024;
+const MAX_API_ERROR_BYTES = 64 * 1024;
 const MAX_SEEN_MESSAGES = 10_000;
 const SKILLS_WAIT_MS = 5_000;
 const SKILLS_STEADY_MS = 2_000;
@@ -107,12 +112,13 @@ export { isLocalModelRef, parseModelRef };
  * does not answer); only short text is taken, never a whole object, which may
  * hold a provider's settings.
  */
-export function failureText(data: any): string | undefined {
+export function failureText(data: any, extraSecrets?: readonly string[]): string | undefined {
 	for (const value of [data?.error?.message, data?.error?.data?.message, data?.error?.name, data?.error, data?.message, data?.reason]) {
 		if (typeof value !== "string" || !value.trim()) continue;
-		const text = value.trim().replace(/:$/, "").slice(0, 400);
-		const hint = HINTS[String(data?.error?.type)];
-		return hint ? `${text}. ${hint}` : text;
+		const text = redactSecrets(value.trim().replace(/:$/, ""), extraSecrets).slice(0, 400);
+		const errType = typeof data?.error?.type === "string" ? data.error.type : "";
+		const hint = errType && Object.hasOwn(HINTS, errType) ? HINTS[errType] : undefined;
+		return hint ? `${text}. ${hint}`.slice(0, 400) : text;
 	}
 	return undefined;
 }
@@ -120,12 +126,76 @@ export function failureText(data: any): string | undefined {
 const NO_REASON = "opencode gave no reason. The model may not be installed, or its provider may not be reachable: choose another model.";
 
 /** What to do about a failure opencode names by type, where its own words do not say. */
-const HINTS: Record<string, string> = {
+const HINTS: Record<string, string> = Object.assign(Object.create(null), {
 	"provider.no-route": "opencode cannot reach this model's provider: check the provider's entry in opencode's configuration (its package and address), or choose another model.",
-};
+});
 
 function basicAuth(password: string): string {
 	return `Basic ${Buffer.from(`opencode:${password}`, "utf8").toString("base64")}`;
+}
+
+async function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return;
+	await new Promise<void>((resolve) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve();
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		timer.unref?.();
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+async function readBoundedResponseText(
+	response: Response,
+	maxBytes: number,
+	truncateOnLimit: boolean,
+	label: string,
+): Promise<string> {
+	const rawLen = response.headers.get("content-length");
+	if (!truncateOnLimit && rawLen) {
+		const declared = Number(rawLen);
+		if (Number.isFinite(declared) && declared > maxBytes) {
+			void response.body?.cancel().catch(() => {});
+			throw new Error(`${label} response exceeded ${Math.round(maxBytes / 1024)} KiB limit.`);
+		}
+	}
+	if (!response.body) return "";
+	const reader = response.body.getReader();
+	const decoder = new TextDecoder();
+	let total = 0;
+	let out = "";
+	try {
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+			if (total + value.byteLength > maxBytes) {
+				if (truncateOnLimit) {
+					const remaining = maxBytes - total;
+					if (remaining > 0) out += decoder.decode(value.subarray(0, remaining), { stream: true });
+					void reader.cancel().catch(() => {});
+					break;
+				}
+				void reader.cancel().catch(() => {});
+				throw new Error(`${label} response exceeded ${Math.round(maxBytes / 1024)} KiB limit.`);
+			}
+			total += value.byteLength;
+			out += decoder.decode(value, { stream: true });
+		}
+		out += decoder.decode();
+		return out;
+	} finally {
+		try {
+			reader.releaseLock();
+		} catch {
+			// Already released or cancelled.
+		}
+	}
 }
 
 function isProcAlive(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined): boolean {
@@ -174,46 +244,31 @@ function killQuietly(proc: Subprocess<"pipe", "pipe", "pipe"> | undefined, comma
 	killProcessTree(proc, command, false);
 }
 
-/** Continuously drains child stderr into a bounded tail buffer and optional Output callback so the pipe never fills and deadlocks opencode. */
-function drainStderr(
-	proc: Subprocess<"pipe", "pipe", "pipe">,
+/** Continuously drains child stderr into a bounded PEM-suppressed, redacted tail buffer and optional Output callback so the pipe never fills and deadlocks opencode. */
+export function drainStderr(
+	proc: Pick<Subprocess<"pipe", "pipe", "pipe">, "stderr">,
 	onLine?: (line: string) => void,
+	getSecrets?: () => readonly string[],
 ): { tail: () => string; done: Promise<void> } {
 	const decoder = new TextDecoder();
-	let buf = "";
-	let lineBuf = "";
-	const emitLines = (flush = false) => {
-		if (!onLine) return;
-		const lines = lineBuf.split(/\r?\n/);
-		lineBuf = flush ? "" : (lines.pop() ?? "");
-		for (const line of lines) {
-			if (line.trim()) onLine(line);
-		}
-	};
+	const stream = createRedactedLineStream({
+		onLine,
+		getSecrets,
+		maxTailChars: STDERR_TAIL_BYTES,
+	});
 	const done = (async () => {
 		try {
 			for await (const chunk of proc.stderr) {
-				const text = decoder.decode(chunk, { stream: true });
-				buf += text;
-				if (buf.length > STDERR_TAIL_BYTES) buf = buf.slice(buf.length - STDERR_TAIL_BYTES);
-				if (onLine) {
-					lineBuf += text;
-					if (lineBuf.length > STDERR_TAIL_BYTES) lineBuf = lineBuf.slice(lineBuf.length - STDERR_TAIL_BYTES);
-					emitLines(false);
-				}
+				stream.push(decoder.decode(chunk, { stream: true }));
 			}
 			const tail = decoder.decode();
-			buf += tail;
-			if (buf.length > STDERR_TAIL_BYTES) buf = buf.slice(buf.length - STDERR_TAIL_BYTES);
-			if (onLine) {
-				lineBuf += tail;
-				emitLines(true);
-			}
+			if (tail) stream.push(tail);
+			stream.flush();
 		} catch {
 			// Stream closed or process killed.
 		}
 	})();
-	return { tail: () => buf, done };
+	return { tail: () => stream.tail(), done };
 }
 
 /**
@@ -313,6 +368,7 @@ export class Agent implements AgentRuntime {
 	private events?: AbortController;
 	private reqAbort?: AbortController;
 	private options: AgentOptions = {};
+	private activeSecrets: string[] = [];
 	private disposed = false;
 
 	constructor(
@@ -450,21 +506,27 @@ export class Agent implements AgentRuntime {
 		this.reqAbort = reqAbort;
 		this.setStatus({ state: "starting" });
 		let spawned: Subprocess<"pipe", "pipe", "pipe"> | undefined;
+		const runSecrets: string[] = [];
 		try {
 			if (this.options.serverUrl) {
-				const validatedUrl = validateAgentServerUrl(this.options.serverUrl, false);
-				const host = new URL(validatedUrl).hostname.toLowerCase();
 				const serverPassword = process.env.OPENCODE_SERVER_PASSWORD ?? "";
-				if (!LOOPBACK_HOSTS.has(host) && !serverPassword) {
+				if (serverPassword) runSecrets.push(serverPassword);
+				const validatedUrl = validateAgentServerUrl(this.options.serverUrl, false, runSecrets);
+				const host = new URL(validatedUrl).hostname.toLowerCase();
+				if (!LOOPBACK_HOSTS.has(host) && !serverPassword.trim()) {
 					throw new Error("Remote agent server requires OPENCODE_SERVER_PASSWORD to be set in the environment.");
 				}
 				this.base = validatedUrl;
 				this.auth = basicAuth(serverPassword);
+				this.activeSecrets = [...runSecrets];
 			} else {
 				const password = randomBytes(24).toString("base64url");
+				runSecrets.push(password);
+				this.activeSecrets = [...runSecrets];
 				const env: Record<string, string> = {};
 				for (const [k, v] of Object.entries(process.env)) {
-					if (v !== undefined && k !== "OPENCODE_SERVER_PASSWORD" && k !== "OPENCODE_CONFIG_CONTENT") {
+					const upper = k.toUpperCase();
+					if (v !== undefined && upper !== "OPENCODE_SERVER_PASSWORD" && upper !== "OPENCODE_CONFIG_CONTENT" && upper !== "OPENCODE_PASSWORD") {
 						env[k] = v;
 					}
 				}
@@ -479,8 +541,8 @@ export class Agent implements AgentRuntime {
 					throw new Error("opencode start cancelled.");
 				}
 				this.proc = proc;
-				const stderr = drainStderr(proc, this.onOutput);
-				const nextBase = await firstUrl(proc, this.options.startupTimeoutMs ?? FIRST_URL_TIMEOUT_MS, reqAbort.signal, stderr, this.command);
+				const stderr = drainStderr(proc, this.onOutput, () => runSecrets);
+				const nextBase = await firstUrl(proc, this.options.startupTimeoutMs ?? FIRST_URL_TIMEOUT_MS, reqAbort.signal, stderr, this.command, () => runSecrets);
 				if (stale()) {
 					killQuietly(proc, this.command);
 					throw new Error("opencode start cancelled.");
@@ -518,11 +580,12 @@ export class Agent implements AgentRuntime {
 			}
 			// Await initial SSE headers acceptance (with clean timer cleanup) before reporting ready.
 			let sseTimer: ReturnType<typeof setTimeout> | undefined;
+			let sseResult: { ok: boolean; nonRetryable?: boolean; error?: string } = { ok: false };
 			try {
-				await Promise.race([
+				sseResult = await Promise.race([
 					this.subscribe(0, epoch),
-					new Promise<void>((resolve) => {
-						sseTimer = setTimeout(resolve, SSE_READY_TIMEOUT_MS);
+					new Promise<{ ok: boolean }>((resolve) => {
+						sseTimer = setTimeout(() => resolve({ ok: false }), SSE_READY_TIMEOUT_MS);
 						sseTimer.unref?.();
 					}),
 				]);
@@ -533,17 +596,21 @@ export class Agent implements AgentRuntime {
 				killQuietly(spawned, this.command);
 				throw new Error("opencode start cancelled.");
 			}
+			if (!sseResult.ok && sseResult.nonRetryable) {
+				throw new Error(sseResult.error || "opencode event stream was rejected.");
+			}
 			if (this.status.state === "starting") {
 				this.setStatus({ state: "ready", version });
 			}
 		} catch (e: any) {
+			const failMessage = redactSecrets(String(e?.message ?? e), runSecrets.length ? runSecrets : this.activeSecrets);
 			if (stale()) {
 				if (spawned && this.proc !== spawned) killQuietly(spawned, this.command);
-				throw e;
+				throw new Error(failMessage);
 			}
 			this.teardown(false);
-			this.setStatus({ state: "failed", message: String(e?.message ?? e) });
-			throw e;
+			this.setStatus({ state: "failed", message: failMessage });
+			throw new Error(failMessage);
 		}
 	}
 
@@ -552,6 +619,9 @@ export class Agent implements AgentRuntime {
 		this.workspaceEpoch++;
 		this.starting = undefined;
 		this.skillsWarm = false;
+		this.base = "";
+		this.auth = "";
+		this.activeSecrets = [];
 		this.events?.abort();
 		this.events = undefined;
 		this.reqAbort?.abort();
@@ -613,6 +683,8 @@ export class Agent implements AgentRuntime {
 		timeoutMs = this.options.apiTimeoutMs ?? API_TIMEOUT_MS,
 		extraSignal?: AbortSignal,
 	): Promise<any> {
+		if (this.disposed) throw new Error("agent is disposed");
+		if (!this.base) throw new Error("opencode is not running.");
 		const controller = new AbortController();
 		const parentSignal = this.reqAbort?.signal;
 		let timedOut = false;
@@ -629,6 +701,8 @@ export class Agent implements AgentRuntime {
 			timedOut = true;
 			controller.abort();
 		}, timeoutMs);
+		const cleanPath = path.split("?")[0]!;
+		const reqSecrets = [...this.activeSecrets];
 		try {
 			const response = await fetch(this.base + path, {
 				method,
@@ -637,14 +711,22 @@ export class Agent implements AgentRuntime {
 				redirect: "error",
 				signal: controller.signal,
 			});
-			const text = await response.text();
-			if (!response.ok) throw new Error(`opencode ${method} ${path.split("?")[0]}: ${response.status} ${text.slice(0, 300)}`);
+			const maxBytes = !response.ok
+				? MAX_API_ERROR_BYTES
+				: cleanPath === "/api/info"
+					? MAX_API_INFO_BYTES
+					: MAX_API_RESPONSE_BYTES;
+			const text = await readBoundedResponseText(response, maxBytes, !response.ok, `opencode ${method} ${cleanPath}`);
+			if (!response.ok) {
+				const safeBody = redactSecrets(text, reqSecrets).slice(0, 300);
+				throw new Error(redactSecrets(`opencode ${method} ${cleanPath}: ${response.status} ${safeBody}`, reqSecrets));
+			}
 			return text ? JSON.parse(text) : null;
 		} catch (e: any) {
 			if (timedOut) {
-				throw new Error(`opencode ${method} ${path.split("?")[0]} timed out after ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}.`);
+				throw new Error(`opencode ${method} ${cleanPath} timed out after ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}.`);
 			}
-			throw e;
+			throw new Error(redactSecrets(String(e?.message ?? e), reqSecrets));
 		} finally {
 			clearTimeout(timer);
 			if (parentSignal) parentSignal.removeEventListener("abort", onAbort);
@@ -658,25 +740,31 @@ export class Agent implements AgentRuntime {
 	 * flight: those turns fail, and the stream comes back for the next ones.
 	 * Resolves once response headers are accepted (or cleanly falls back on error).
 	 */
-	private subscribe(attempt = 0, epoch = this.startEpoch): Promise<void> {
+	private subscribe(attempt = 0, epoch = this.startEpoch): Promise<{ ok: boolean; nonRetryable?: boolean; error?: string }> {
 		const controller = new AbortController();
 		this.events = controller;
-		let resolveReady!: () => void;
-		const ready = new Promise<void>((r) => (resolveReady = r));
+		let resolveReady!: (res: { ok: boolean; nonRetryable?: boolean; error?: string }) => void;
+		const ready = new Promise<{ ok: boolean; nonRetryable?: boolean; error?: string }>((r) => (resolveReady = r));
 		let nonRetryable = false;
 
 		(async () => {
 			try {
 				const response = await fetch(`${this.base}/api/event`, {
 					headers: { Authorization: this.auth },
-					redirect: "error",
+					redirect: "manual",
 					signal: controller.signal,
 				});
+				if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+					nonRetryable = true;
+					void response.body?.cancel().catch(() => {});
+					throw new Error(`opencode GET /api/event: redirect ${response.status || 302} refused`);
+				}
 				if (!response.ok || !response.body) {
 					if (response.status === 401 || response.status === 403) nonRetryable = true;
+					void response.body?.cancel().catch(() => {});
 					throw new Error(`opencode GET /api/event: ${response.status}`);
 				}
-				resolveReady();
+				resolveReady({ ok: true });
 				const connectedAt = Date.now();
 				void this.catchUp(epoch);
 
@@ -723,15 +811,16 @@ export class Agent implements AgentRuntime {
 				for await (const chunk of response.body) {
 					buffer += decoder.decode(chunk, { stream: true });
 					if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+						nonRetryable = true;
 						throw new Error("opencode event stream buffer exceeded limit.");
 					}
 					drainFrames(false);
 				}
 				buffer += decoder.decode();
 				drainFrames(true);
-			} catch {
-				// Aborted, HTTP error, or dropped; resolved cleanly below.
-				resolveReady();
+			} catch (err: any) {
+				// Aborted, HTTP error, redirect, or dropped; resolved cleanly below.
+				resolveReady({ ok: false, nonRetryable, error: String(err?.message ?? err) });
 			}
 
 			if (!controller.signal.aborted && epoch === this.startEpoch) {
@@ -750,7 +839,7 @@ export class Agent implements AgentRuntime {
 						}
 					}, delay);
 					controller.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
-				} else {
+				} else if (!(nonRetryable && attempt === 0 && this.status.state === "starting")) {
 					this.setStatus({ state: "failed", message: "Lost opencode's event stream." });
 				}
 			}
@@ -789,7 +878,7 @@ export class Agent implements AgentRuntime {
 					}
 					continue;
 				}
-				if (outcome === "failed") waiter.failure = failureText(idle);
+				if (outcome === "failed") waiter.failure = failureText(idle, this.activeSecrets);
 				waiter.resolve(outcome);
 				this.waiters.delete(sessionID);
 			} catch {
@@ -806,7 +895,7 @@ export class Agent implements AgentRuntime {
 		const end = /^session\.execution\.(succeeded|failed|interrupted)$/.exec(event.type);
 		if (end) {
 			const waiting = this.waiters.get(sessionID);
-			if (waiting && end[1] === "failed") waiting.failure = failureText(event.data);
+			if (waiting && end[1] === "failed") waiting.failure = failureText(event.data, this.activeSecrets);
 			waiting?.resolve(end[1] as AgentReply["outcome"]);
 			this.waiters.delete(sessionID);
 		}
@@ -822,11 +911,21 @@ export class Agent implements AgentRuntime {
 	/** Stops a turn that reaches for a tool no permission rule can deny (UNGUARDED_TOOLS). */
 	private guard(sessionID: string, event: { type: string; data?: any }) {
 		let hit: string | undefined;
-		if (event.type === "session.tool.called") hit = UNGUARDED.exec(JSON.stringify(event.data?.input ?? ""))?.[1];
+		if (event.type === "session.tool.called") {
+			const directNames = [event.data?.tool, event.data?.toolName, event.data?.name, event.data?.call?.tool, event.data?.call?.name]
+				.filter((v): v is string => typeof v === "string" && v.length > 0);
+			hit = directNames.map((n) => UNGUARDED.exec(n)?.[1]).find(Boolean)
+				?? UNGUARDED.exec(JSON.stringify(event.data?.input ?? ""))?.[1];
+		}
 		if (event.type === "session.tool.progress") {
+			const directNames = [event.data?.tool, event.data?.toolName, event.data?.name]
+				.filter((v): v is string => typeof v === "string" && v.length > 0);
+			hit = directNames.map((n) => UNGUARDED.exec(n)?.[1]).find(Boolean);
 			const toolCalls = event.data?.metadata?.toolCalls;
-			if (Array.isArray(toolCalls)) {
-				hit = toolCalls.map((c: any) => String(c?.tool ?? "")).find((t: string) => UNGUARDED.test(t));
+			if (!hit && Array.isArray(toolCalls)) {
+				hit = toolCalls
+					.map((c: any) => UNGUARDED.exec(String(c?.tool ?? c?.toolName ?? c?.name ?? ""))?.[1])
+					.find(Boolean);
 			}
 		}
 		if (event.type === "session.moved") hit = "session_move";
@@ -876,15 +975,24 @@ export class Agent implements AgentRuntime {
 	 */
 	async skills(wanted: string[] = []): Promise<{ id: string; name: string; description?: string }[]> {
 		await this.ensure();
+		const sEpoch = this.startEpoch;
+		const abortSignal = this.reqAbort?.signal;
+		const ensureActive = () => {
+			if (this.disposed) throw new Error("agent is disposed");
+			if (this.startEpoch !== sEpoch || abortSignal?.aborted) throw new Error("opencode stopped while loading skills.");
+		};
+		ensureActive();
 		if (this.skillsWarm && wanted.length === 0) {
-			const list = ((await this.api("GET", "/api/skill"))?.data ?? []) as any[];
+			const list = ((await this.api("GET", "/api/skill", undefined, undefined, abortSignal))?.data ?? []) as any[];
 			return list.map((s) => ({ id: s.id, name: s.name ?? s.id, description: s.description }));
 		}
 		const end = Date.now() + SKILLS_WAIT_MS;
 		let last = -1;
 		let steadySince = Date.now();
 		for (;;) {
-			const list = ((await this.api("GET", "/api/skill"))?.data ?? []) as any[];
+			ensureActive();
+			const list = ((await this.api("GET", "/api/skill", undefined, undefined, abortSignal))?.data ?? []) as any[];
+			ensureActive();
 			if (list.length !== last) {
 				last = list.length;
 				steadySince = Date.now();
@@ -896,7 +1004,7 @@ export class Agent implements AgentRuntime {
 				if (settled || found) this.skillsWarm = true;
 				return list.map((s) => ({ id: s.id, name: s.name ?? s.id, description: s.description }));
 			}
-			await Bun.sleep(100);
+			await abortableSleep(100, abortSignal);
 		}
 	}
 
@@ -1137,15 +1245,19 @@ export class Agent implements AgentRuntime {
 					.join("\n");
 				const tokens = assistant.reduce((t, m) => ({ input: t.input + (m.tokens?.input ?? 0), output: t.output + (m.tokens?.output ?? 0) }), { input: 0, output: 0 });
 				const cost = assistant.reduce((c, m) => c + (m.cost ?? 0), 0);
+				const assistantErrorRaw = assistant
+					.map((m) => m.error)
+					.find((err) => err !== undefined && err !== null && err !== false && (typeof err !== "string" || err.trim().length > 0));
+				const assistantError = assistantErrorRaw !== undefined ? (failureText({ error: assistantErrorRaw }, this.activeSecrets) ?? waiter.failure ?? NO_REASON) : undefined;
 				const error = waiter.blocked
-					? { message: `Stopped: the agent tried ${waiter.blocked}, which opencode runs without a permission check.` }
+					? `Stopped: the agent tried ${waiter.blocked}, which opencode runs without a permission check.`
 					: waiter.overLimit
-						? { message: `Stopped: the agent kept calling tools (more than ${waiter.toolLimit}), which can only waste the turn here.` }
+						? `Stopped: the agent kept calling tools (more than ${waiter.toolLimit}), which can only waste the turn here.`
 						: outcome === "timeout"
-							? { message: `The agent turn timed out after ${turnTimeout >= 1000 ? `${Math.round(turnTimeout / 1000)} s` : `${turnTimeout} ms`}.` }
-							: (assistant.map((m) => m.error).find(Boolean) ??
+							? `The agent turn timed out after ${turnTimeout >= 1000 ? `${Math.round(turnTimeout / 1000)} s` : `${turnTimeout} ms`}.`
+							: (assistantError ??
 								// A turn can fail before the model says anything: the model is not there, or its provider does not answer.
-								(outcome === "failed" ? { message: waiter.failure ?? NO_REASON } : undefined));
+								(outcome === "failed" ? (waiter.failure ?? NO_REASON) : undefined));
 
 				returnedReply = true;
 				return {
@@ -1154,7 +1266,7 @@ export class Agent implements AgentRuntime {
 					outcome: waiter.blocked || waiter.overLimit ? "interrupted" : outcome,
 					tokens,
 					cost,
-					error: error ? String(error.message ?? JSON.stringify(error)) : undefined,
+					error,
 					...(waiter.blocked ? { blocked: waiter.blocked } : {}),
 					...(!waiter.blocked && parts.length ? { parts } : {}),
 				};
@@ -1191,8 +1303,9 @@ export async function firstUrl(
 	signal?: AbortSignal,
 	stderr?: { tail: () => string; done: Promise<void> },
 	command: readonly string[] = [],
+	getSecrets?: () => readonly string[],
 ): Promise<string> {
-	const stderrDrain = stderr ?? drainStderr(proc);
+	const stderrDrain = stderr ?? drainStderr(proc, undefined, getSecrets);
 	const reader = proc.stdout.getReader();
 	const decoder = new TextDecoder();
 	let text = "";
@@ -1269,16 +1382,17 @@ export async function firstUrl(
 		parsed = JSON.parse(line);
 	} catch {
 		killQuietly(proc, command);
-		throw new Error(`opencode returned invalid startup JSON: ${line.slice(0, 200)}`);
+		const safeLine = redactSecrets(line, getSecrets?.()).slice(0, 200);
+		throw new Error(`opencode returned invalid startup JSON: ${safeLine}`);
 	}
 	if (typeof parsed?.url !== "string" || !parsed.url.trim()) {
 		killQuietly(proc, command);
 		throw new Error("opencode did not report a server URL.");
 	}
 	try {
-		return validateAgentServerUrl(parsed.url, true);
-	} catch (e) {
+		return validateAgentServerUrl(parsed.url, true, getSecrets?.());
+	} catch (e: any) {
 		killQuietly(proc, command);
-		throw e;
+		throw new Error(redactSecrets(String(e?.message ?? e), getSecrets?.()));
 	}
 }

@@ -16,7 +16,19 @@ import {
 	workspaceKeyOf,
 } from "../shared/workspaceFile";
 import { isJsoncPath } from "../shared/jsonCheck";
-import { sanitizeOutputChannel, sanitizeOutputLevel, splitLogLines, stripAnsi, type OutputChannelId, type OutputChannelSelection, type OutputEntry, type OutputLevel } from "../shared/outputChannels";
+import {
+	MAX_LEGACY_OUTPUT_LINES,
+	MAX_OUTPUT_ENTRIES,
+	sanitizeOutputChannel,
+	sanitizeOutputLevel,
+	sanitizeOutputLine,
+	splitLogLines,
+	type OutputChannelId,
+	type OutputChannelSelection,
+	type OutputEntry,
+	type OutputLevel,
+} from "../shared/outputChannels";
+import { redactSecrets } from "../shared/redact";
 import { backend, inApp, on } from "./backend";
 import { removeRecentGroup, resetRecentTabs } from "./recentTabs";
 import { monaco } from "./editor/monaco";
@@ -30,7 +42,7 @@ import { clearUriDiagnostics, diagnostics, session } from "./lsp/session";
 import { changedRanges, FORMAT_WHOLE_UP_TO, minimalReplace } from "./lsp/edits";
 import { ask, choose } from "./dialogs";
 import { closeComparison, closeReplaceableReview, closeReview, closeReviewOutsideWorkspace, currentReviewSync, openReview, resolveReviewTargetPath } from "./editor/Review";
-import { flushCurrentThread, migrateWorkspaceThreadsKey, resetChatSession, syncWorkspaceThreads } from "./agent/store";
+import { flushCurrentThread, migrateWorkspaceThreadsKey, refreshAgentModels, resetChatSession, syncWorkspaceThreads } from "./agent/store";
 import { flushDebugPersistedState, migrateDebugWorkspaceKey, pruneDebugStateForWorkspace, syncDebugWorkspace } from "./debug/store";
 import { reconcileTidyWorkspace, resetTidy } from "./agent/tidy";
 import { resetBuildRuns } from "./plan/buildRun";
@@ -155,13 +167,15 @@ let nextMessage = 1;
  */
 export function notify(text: string, kind: Message["kind"] = "info", action?: Message["action"]) {
 	const id = nextMessage++;
+	const safe = redactSecrets(text);
 	// The log keeps what was said; the note says it as a person would, with the path as the project names it.
+	let shown = safe;
 	if (kind === "error") {
-		log(`error: ${text}`);
-		text = plainFileError(text, snapshot(state).workspace?.root);
+		log(`error: ${safe}`);
+		shown = plainFileError(safe, snapshot(state).workspace?.root);
 	}
 	setState((s) => {
-		s.messages = [...s.messages.filter((m) => m.text !== text).slice(-4), { id, kind, text, action }];
+		s.messages = [...s.messages.filter((m) => m.text !== shown).slice(-4), { id, kind, text: shown, action }];
 	});
 	// A note that offers something to do stays long enough to do it.
 	if (kind !== "error") setTimeout(() => dismiss(id), action ? 20000 : 4000);
@@ -173,21 +187,36 @@ export const dismiss = (id: number) =>
 	});
 
 let nextOutputId = 1;
-export function log(line: string, channel?: OutputChannelId, level?: OutputLevel) {
-	const clean = stripAnsi(line).replace(/\r\n/g, "\n").replace(/\r/g, "\n").trimEnd();
-	if (!clean.trim()) return;
+/** Appends a batch of sanitized, redacted, length-bounded Output lines in one reactive store update. */
+export function logLines(lines: readonly string[], channel?: OutputChannelId, level?: OutputLevel) {
+	if (!lines.length) return;
+	const tail = lines.length > MAX_OUTPUT_ENTRIES ? lines.slice(-MAX_OUTPUT_ENTRIES) : lines;
 	const time = new Date().toLocaleTimeString();
-	const entry: OutputEntry = {
-		id: nextOutputId++,
-		time,
-		channel: sanitizeOutputChannel(channel, clean),
-		level: sanitizeOutputLevel(level, clean),
-		text: clean,
-	};
+	const entries: OutputEntry[] = [];
+	const legacy: string[] = [];
+	for (const raw of tail) {
+		const clean = sanitizeOutputLine(raw);
+		if (!clean) continue;
+		entries.push({
+			id: nextOutputId++,
+			time,
+			channel: sanitizeOutputChannel(channel, clean),
+			level: sanitizeOutputLevel(level, clean),
+			text: clean,
+		});
+		legacy.push(`${time}  ${clean}`);
+	}
+	if (!entries.length) return;
 	setState((s) => {
-		s.output = [...s.output.slice(-499), `${time}  ${clean}`];
-		s.outputEntries = [...s.outputEntries.slice(-1499), entry];
+		const nextLegacy = s.output.length + legacy.length > MAX_LEGACY_OUTPUT_LINES ? [...s.output, ...legacy].slice(-MAX_LEGACY_OUTPUT_LINES) : [...s.output, ...legacy];
+		const nextEntries = s.outputEntries.length + entries.length > MAX_OUTPUT_ENTRIES ? [...s.outputEntries, ...entries].slice(-MAX_OUTPUT_ENTRIES) : [...s.outputEntries, ...entries];
+		s.output = nextLegacy;
+		s.outputEntries = nextEntries;
 	});
+}
+
+export function log(line: string, channel?: OutputChannelId, level?: OutputLevel) {
+	logLines([line], channel, level);
 }
 
 export function clearOutput(channel: OutputChannelSelection = "all") {
@@ -4416,16 +4445,33 @@ on("workspaceChanged", ({ workspace, reason }) => {
 	void handleRemoteWorkspaceChange(workspace, reason);
 });
 
-// Keep settings, themes, and per-folder caches in sync when a sibling browser tab saves settings (`C3-11`).
+// Keep settings, themes, Agent chat session, and per-folder caches in sync when a sibling browser tab saves settings (`C3-11`, `C3-05`).
 on("settingsChanged", () => {
 	if (settingsOut > 0) return;
 	const startEpoch = workspaceResetEpoch();
 	const startRoot = snapshot(state).workspace?.root;
-	const prevLive = snapshot(state).settings.livePreview !== false;
+	const prevSettings = snapshot(state).settings;
+	const prevLive = prevSettings.livePreview !== false;
+	const prevAgentModel = prevSettings.agentModel ?? "";
+	const prevOwnModels = JSON.stringify(prevSettings.agentOwnModels ?? []);
+	const prevServerUrl = prevSettings.agentServerUrl ?? "";
+	const prevServerConfig = prevSettings.agentServerConfig ?? "";
 	void loadSettings().then(() => {
 		if (workspaceResetEpoch() !== startEpoch || snapshot(state).workspace?.root !== startRoot) return;
-		const nextLive = snapshot(state).settings.livePreview !== false;
+		const nextSettings = snapshot(state).settings;
+		const nextLive = nextSettings.livePreview !== false;
 		if (nextLive !== prevLive) syncLivePreviewMode(nextLive);
+		const modelChanged = (nextSettings.agentModel ?? "") !== prevAgentModel;
+		const ownChanged = JSON.stringify(nextSettings.agentOwnModels ?? []) !== prevOwnModels;
+		const serverChanged =
+			(nextSettings.agentServerUrl ?? "") !== prevServerUrl ||
+			(nextSettings.agentServerConfig ?? "") !== prevServerConfig;
+		if (modelChanged || serverChanged) {
+			resetChatSession(false);
+		}
+		if (ownChanged && !serverChanged) {
+			void refreshAgentModels();
+		}
 		if (snapshot(state).lsp.state === "running") session.configure();
 		setHouseIndentEverywhere();
 	});
@@ -4455,12 +4501,11 @@ on("closeRequested", async () => {
 on("output", (entry) => {
 	if (typeof entry?.text !== "string" || !entry.text) return;
 	const lines = /[\r\n]/.test(entry.text) ? splitLogLines(entry.text) : [entry.text];
-	for (const line of lines) {
-		log(line, entry.channel, entry.level);
-	}
+	logLines(lines, entry.channel, entry.level);
 });
 
 session.onLog = (line, level) => log(line, "lsp", level);
+session.onLogBatch = (lines, level) => logLines(lines, "lsp", level);
 
 let lastLoggedLspState = "";
 on("lspState", (lsp) => {

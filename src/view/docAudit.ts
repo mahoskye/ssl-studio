@@ -33,7 +33,7 @@ export function refreshDocAudit() {
 
 /** Collects in-memory text for all dirty open workspace buffers so audit reflects live unsaved edits. */
 function collectDirtyBuffers(root: string, dirtyKeys: readonly string[]): Record<string, string> | undefined {
-	const out: Record<string, string> = {};
+	const out: Record<string, string> = Object.create(null);
 	let count = 0;
 	for (const key of dirtyKeys) {
 		const doc = documents.get(key);
@@ -85,7 +85,7 @@ export function useDocAudit() {
 			const attach = state.settings.attachmentsFolder ?? "";
 			const templates = state.settings.templatesFolder ?? "";
 			// Depend on workspace tree edits, dirty buffer transitions, debounced active edits, full resets, & explicit refreshes.
-			const dirtyKeys = Object.keys(state.dirty).filter((k) => state.dirty[k]);
+			const dirtyKeys = Object.keys(state.dirty).filter((k) => Object.hasOwn(state.dirty, k) && state.dirty[k]);
 			return {
 				root,
 				attach,

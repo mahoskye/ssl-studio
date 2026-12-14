@@ -27,6 +27,7 @@ export function SectionSplitter(props: {
 			title={`${props.label}: drag, or use Up/Down arrows. Double-click or Home to reset.`}
 			onDblClick={() => props.onReset()}
 			onKeyDown={(e) => {
+				if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
 				const step = e.shiftKey ? 64 : 16;
 				if (e.key === "ArrowUp") (e.preventDefault(), props.onDrag(-step));
 				else if (e.key === "ArrowDown") (e.preventDefault(), props.onDrag(step));

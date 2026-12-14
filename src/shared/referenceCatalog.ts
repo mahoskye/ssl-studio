@@ -90,9 +90,15 @@ export const REFERENCE_SECTIONS: readonly ReferenceSectionMeta[] = [
 	},
 ];
 
-export const REFERENCE_SECTION_MAP: Record<ReferenceSectionId, ReferenceSectionMeta> = Object.fromEntries(
-	REFERENCE_SECTIONS.map((s) => [s.id, s]),
-) as Record<ReferenceSectionId, ReferenceSectionMeta>;
+function nullProtoRecord<K extends string, V>(entries: readonly (readonly [K, V])[]): Readonly<Record<K, V>> {
+	const out = Object.create(null) as Record<K, V>;
+	for (const [k, v] of entries) out[k] = v;
+	return Object.freeze(out);
+}
+
+export const REFERENCE_SECTION_MAP: Readonly<Record<ReferenceSectionId, ReferenceSectionMeta>> = nullProtoRecord(
+	REFERENCE_SECTIONS.map((s) => [s.id, s] as const),
+);
 
 export type ReferenceGuide = {
 	id: string;
@@ -194,8 +200,8 @@ export const REFERENCE_GUIDES: readonly ReferenceGuide[] = [
 	},
 ];
 
-export const REFERENCE_GUIDE_MAP: Record<string, ReferenceGuide> = Object.fromEntries(
-	REFERENCE_GUIDES.map((g) => [g.id, g]),
+export const REFERENCE_GUIDE_MAP: Readonly<Record<string, ReferenceGuide>> = nullProtoRecord(
+	REFERENCE_GUIDES.map((g) => [g.id, g] as const),
 );
 
 // --- Published taxonomy tables (1:1 with mahoskye/starlims-ssl-reference mkdocs.yml) ---
@@ -799,7 +805,10 @@ export const LISTED_LSP_COMPLETION_KINDS = new Set([2, 3, 6, 7, 14, 21, 24]);
  * catalog taxonomy and GitHub Pages URLs. Live LSP facts (detail, summary, hover) always win;
  * any new LSP entry not yet in the taxonomy falls cleanly into an "Other" bucket.
  */
+const probeCharFor = (text: string) => Math.min(1, Math.max(0, text.length - 1));
+
 export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[]): ReferenceEntry[] {
+	if (!Array.isArray(lspItems)) return [];
 	const byKey = new Map<string, ReferenceEntry>();
 	const lspOpBySymbol = new Map<string, LspReferenceCompletion>();
 	const lspLitByLabel = new Map<string, LspReferenceCompletion>();
@@ -808,13 +817,19 @@ export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[
 
 	// Index live LSP completion entries into their categorized sections.
 	for (const item of lspItems) {
-		if (!LISTED_LSP_COMPLETION_KINDS.has(item.kind)) continue;
+		if (!item || typeof item !== "object") continue;
+		if (typeof item.kind !== "number" || !LISTED_LSP_COMPLETION_KINDS.has(item.kind)) continue;
+		if (typeof item.label !== "string") continue;
+		const rawLabel = item.label.trim();
+		if (!rawLabel) continue;
+		const itemDetail = typeof item.detail === "string" ? item.detail : undefined;
+		const itemDoc = typeof item.doc === "string" ? item.doc : undefined;
 		listedCount++;
-		const lower = item.label.toLowerCase();
+		const lower = rawLabel.toLowerCase();
 
 		if (item.kind === 3 || item.kind === 2) {
 			const meta = FUNCTION_LOOKUP.get(lower);
-			const label = meta?.canonical ?? item.label;
+			const label = meta?.canonical ?? rawLabel;
 			const key = `functions:${label.toLowerCase()}`;
 			byKey.set(key, {
 				key,
@@ -823,10 +838,10 @@ export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[
 				category: meta?.category ?? "Other",
 				subcategory: meta?.subcategory,
 				lspKind: item.kind,
-				detail: item.detail,
-				doc: item.doc,
+				detail: itemDetail,
+				doc: itemDoc,
 				insertText: label,
-				hoverProbe: { text: label, line: 0, character: 1 },
+				hoverProbe: { text: label, line: 0, character: probeCharFor(label) },
 				docUrl: meta ? referenceUrl(`reference/functions/${meta.canonical}/`) : referenceUrl("reference/functions/"),
 				order: meta?.order ?? 10_000,
 			});
@@ -835,7 +850,7 @@ export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[
 
 		if (item.kind === 7) {
 			const meta = CLASS_LOOKUP.get(lower);
-			const label = meta?.canonical ?? item.label;
+			const label = meta?.canonical ?? rawLabel;
 			const key = `classes:${label.toLowerCase()}`;
 			byKey.set(key, {
 				key,
@@ -843,10 +858,10 @@ export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[
 				section: "classes",
 				category: meta?.category ?? "Other",
 				lspKind: 7,
-				detail: item.detail,
-				doc: item.doc,
+				detail: itemDetail,
+				doc: itemDoc,
 				insertText: label,
-				hoverProbe: { text: label, line: 0, character: 1 },
+				hoverProbe: { text: label, line: 0, character: probeCharFor(label) },
 				docUrl: meta ? referenceUrl(`reference/classes/${meta.canonical}/`) : referenceUrl("reference/classes/"),
 				order: meta?.order ?? 10_000,
 			});
@@ -855,7 +870,7 @@ export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[
 
 		if (item.kind === 14) {
 			const meta = KEYWORD_LOOKUP.get(lower);
-			const label = meta?.canonical ?? item.label;
+			const label = meta?.canonical ?? rawLabel;
 			const bare = label.replace(/^:/, "");
 			const key = `keywords:${bare.toLowerCase()}`;
 			byKey.set(key, {
@@ -864,10 +879,10 @@ export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[
 				section: "keywords",
 				category: meta?.category ?? "Other",
 				lspKind: 14,
-				detail: item.detail,
-				doc: item.doc,
+				detail: itemDetail,
+				doc: itemDoc,
 				insertText: label,
-				hoverProbe: { text: label, line: 0, character: label.startsWith(":") ? 1 : 0 },
+				hoverProbe: { text: label, line: 0, character: label.startsWith(":") ? probeCharFor(label) : 0 },
 				docUrl: meta ? referenceUrl(`reference/keywords/${meta.slug}/`) : referenceUrl("reference/keywords/"),
 				order: meta?.order ?? 10_000,
 			});
@@ -875,12 +890,12 @@ export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[
 		}
 
 		if (item.kind === 24) {
-			lspOpBySymbol.set(lower, item);
+			lspOpBySymbol.set(lower, { label: rawLabel, kind: item.kind, detail: itemDetail, doc: itemDoc });
 			continue;
 		}
 
 		if (item.kind === 21 && LITERAL_LOOKUP.has(lower)) {
-			lspLitByLabel.set(lower, item);
+			lspLitByLabel.set(lower, { label: rawLabel, kind: item.kind, detail: itemDetail, doc: itemDoc });
 			continue;
 		}
 
@@ -891,9 +906,9 @@ export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[
 			hasLiveGlobals = true;
 			if (PENDING_QUALIFICATION_GLOBALS.has(lower)) continue;
 			const spec = PREDEFINED_GLOBAL_LOOKUP.get(lower);
-			const label = spec?.name ?? item.label;
+			const label = spec?.name ?? rawLabel;
 			const key = `globals:${label.toLowerCase()}`;
-			const hasCustomLspDoc = Boolean(item.doc?.trim() && !GENERIC_LSP_GLOBAL_DOC.test(item.doc.trim()));
+			const hasCustomLspDoc = Boolean(itemDoc?.trim() && !GENERIC_LSP_GLOBAL_DOC.test(itemDoc.trim()));
 			byKey.set(key, {
 				key,
 				label,
@@ -901,12 +916,12 @@ export function buildReferenceEntries(lspItems: readonly LspReferenceCompletion[
 				section: "globals",
 				category: spec?.category ?? "Other",
 				lspKind: 6,
-				detail: hasCustomLspDoc && item.detail ? item.detail : (spec?.detail ?? item.detail),
-				doc: hasCustomLspDoc ? item.doc : (spec?.doc ?? item.doc),
+				detail: hasCustomLspDoc && itemDetail ? itemDetail : (spec?.detail ?? itemDetail),
+				doc: hasCustomLspDoc ? itemDoc : (spec?.doc ?? itemDoc),
 				insertText: label,
 				hoverProbe: spec?.endpointContext
-					? { text: `/* Endpoint: reference;\n${label}`, line: 1, character: 1, endpoint: true }
-					: { text: label, line: 0, character: 1 },
+					? { text: `/* Endpoint: reference;\n${label}`, line: 1, character: probeCharFor(label), endpoint: true }
+					: { text: label, line: 0, character: probeCharFor(label) },
 				docUrl: referenceUrl(spec?.path ?? "guides/predefined-globals/"),
 				order: spec?.order ?? 10_000,
 			});
@@ -1051,7 +1066,7 @@ export function filterReferenceEntries(
 		const hay = [
 			e.label,
 			e.secondary ?? "",
-			REFERENCE_SECTION_MAP[e.section].label,
+			REFERENCE_SECTION_MAP[e.section]?.label ?? "",
 			e.category,
 			e.subcategory ?? "",
 			e.detail ?? "",
@@ -1076,7 +1091,7 @@ export function matchingGuides(query: string): ReferenceGuide[] {
 export function relatedGuidesForEntry(entry: ReferenceEntry): ReferenceGuide[] {
 	const ids: string[] = [];
 	const push = (id: string) => {
-		if (!ids.includes(id) && REFERENCE_GUIDE_MAP[id]) ids.push(id);
+		if (!ids.includes(id) && Object.hasOwn(REFERENCE_GUIDE_MAP, id)) ids.push(id);
 	};
 	if (entry.section === "functions") {
 		if (entry.category === "Database") {
@@ -1114,17 +1129,20 @@ export function relatedGuidesForEntry(entry: ReferenceEntry): ReferenceGuide[] {
 	return ids.map((id) => REFERENCE_GUIDE_MAP[id]!);
 }
 
-const SECTION_CATEGORY_ORDER: Record<ReferenceSectionId, readonly string[]> = {
-	functions: [...new Set(FUNCTION_GROUPS.map((g) => g.category)), "Other"],
-	classes: [...CLASS_GROUPS.map((g) => g.category), "Other"],
-	returns: OBTAINED_OBJECT_GROUPS.map((g) => g.category),
-	keywords: [...KEYWORD_GROUPS.map((g) => g.category), "Other"],
-	operators: ["Unary", "Power & Arithmetic", "Shift", "Relational & Equality", "Logical", "Assignment"],
-	types: ["Core Types"],
-	literals: ["Literals"],
-	"special-forms": ["Class infrastructure", "Endpoint ambients", "Other"],
-	globals: ["Provided by the platform", "User & session", "Character constants", "Environment & batch", "Other"],
-};
+const SECTION_CATEGORY_ORDER: Readonly<Record<ReferenceSectionId, readonly string[]>> = nullProtoRecord<
+	ReferenceSectionId,
+	readonly string[]
+>([
+	["functions", [...new Set(FUNCTION_GROUPS.map((g) => g.category)), "Other"]],
+	["classes", [...CLASS_GROUPS.map((g) => g.category), "Other"]],
+	["returns", OBTAINED_OBJECT_GROUPS.map((g) => g.category)],
+	["keywords", [...KEYWORD_GROUPS.map((g) => g.category), "Other"]],
+	["operators", ["Unary", "Power & Arithmetic", "Shift", "Relational & Equality", "Logical", "Assignment"]],
+	["types", ["Core Types"]],
+	["literals", ["Literals"]],
+	["special-forms", ["Class infrastructure", "Endpoint ambients", "Other"]],
+	["globals", ["Provided by the platform", "User & session", "Character constants", "Environment & batch", "Other"]],
+]);
 
 const SUBCATEGORY_ORDER = new Map<string, readonly string[]>([
 	["Database", ["SQL Queries", "Transactions", "Connections", "Schema", "SQL Utilities", "Dataset Builders"]],
@@ -1168,8 +1186,8 @@ export function groupReferenceTree(entries: readonly ReferenceEntry[]): Referenc
 		}
 
 		const orderedCatNames = [
-			...SECTION_CATEGORY_ORDER[meta.id].filter((c) => byCat.has(c)),
-			...[...byCat.keys()].filter((c) => !SECTION_CATEGORY_ORDER[meta.id].includes(c)).sort(),
+			...(SECTION_CATEGORY_ORDER[meta.id] ?? []).filter((c) => byCat.has(c)),
+			...[...byCat.keys()].filter((c) => !(SECTION_CATEGORY_ORDER[meta.id] ?? []).includes(c)).sort(),
 		];
 
 		const categories: ReferenceCategoryNode[] = [];

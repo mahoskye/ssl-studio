@@ -1,0 +1,565 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cycle 3 Adversarial Security &amp; Concurrency Audit (18 / 18 Subsystems) · SSL Studio</title>
+<meta name="description" content="How a third adversarial QA-first sweep across all 18 SSL Studio subsystems ratcheted 390 more defects—hardening 3-layer Mermaid/DOMPurify XSS defense, O(N) streaming PEM/secret redaction, hard-link O_TRUNC protection, atomic saveWorkspaceAs, per-epoch multi-tab thread sync, and 3-OS Bun 1.4.4 CI (8–14 December 2026).">
+<style>
+:root {
+	--bg: #fbf8f3;
+	--surface: #ffffff;
+	--fg: #23201c;
+	--muted: #6b645a;
+	--rule: #e6dfd3;
+	--accent: #a4471d;
+	--accent-fg: #ffffff;
+	--accent-soft: #f6e6db;
+	--code-bg: #f1ece4;
+	--good: #2f6f3e;
+	--good-soft: #e3f0e4;
+	--warn: #8a5a00;
+	--warn-soft: #f8edd3;
+	--danger: #9e2a2b;
+	--danger-soft: #fae4e4;
+	--shadow: 0 1px 2px rgba(40, 30, 20, .06), 0 4px 16px rgba(40, 30, 20, .05);
+	color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+	:root:not([data-theme="light"]) {
+		--bg: #1b1916;
+		--surface: #24211d;
+		--fg: #ece6dc;
+		--muted: #a49b8e;
+		--rule: #38332c;
+		--accent: #e88a5a;
+		--accent-fg: #1b1916;
+		--accent-soft: #3a2a20;
+		--code-bg: #2c2823;
+		--good: #8fcf9c;
+		--good-soft: #1f3324;
+		--warn: #e2b55c;
+		--warn-soft: #3a2f18;
+		--danger: #f28b8b;
+		--danger-soft: #3d2020;
+		--shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 4px 16px rgba(0, 0, 0, .25);
+		color-scheme: dark;
+	}
+}
+:root[data-theme="dark"] {
+	--bg: #1b1916;
+	--surface: #24211d;
+	--fg: #ece6dc;
+	--muted: #a49b8e;
+	--rule: #38332c;
+	--accent: #e88a5a;
+	--accent-fg: #1b1916;
+	--accent-soft: #3a2a20;
+	--code-bg: #2c2823;
+	--good: #8fcf9c;
+	--good-soft: #1f3324;
+	--warn: #e2b55c;
+	--warn-soft: #3a2f18;
+	--danger: #f28b8b;
+	--danger-soft: #3d2020;
+	--shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 4px 16px rgba(0, 0, 0, .25);
+	color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--fg);
+	font: 17px/1.65 Charter, "Bitstream Charter", "Sitka Text", Cambria, Georgia, serif;
+}
+.ui { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif; }
+code, kbd, pre { font-family: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace; font-size: .86em; }
+code { background: var(--code-bg); padding: .1em .35em; border-radius: 4px; overflow-wrap: anywhere; }
+kbd {
+	display: inline-block;
+	padding: .05em .4em;
+	border: 1px solid var(--rule);
+	border-bottom-width: 2px;
+	border-radius: 5px;
+	background: var(--surface);
+	font-size: .8em;
+	line-height: 1.4;
+	white-space: nowrap;
+}
+a { color: var(--accent); text-underline-offset: 2px; }
+a:hover { text-decoration-thickness: 2px; }
+
+.wrap { max-width: 720px; margin: 0 auto; padding: 0 16px; }
+header.masthead { padding: 56px 0 28px; border-bottom: 1px solid var(--rule); }
+.kicker { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); font-weight: 600; margin: 0 0 14px; }
+.kicker a { color: inherit; text-decoration: none; }
+.kicker a:hover { text-decoration: underline; }
+h1 { font-size: clamp(30px, 5.4vw, 44px); line-height: 1.12; letter-spacing: -.01em; margin: 0 0 16px; font-weight: 700; }
+.dek { font-size: 20px; line-height: 1.5; color: var(--muted); margin: 0 0 22px; }
+.byline { font-size: 14px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.byline span { min-width: 0; }
+
+.stats {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 12px;
+	margin: 28px 0 8px;
+}
+.stat { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 14px 14px 12px; box-shadow: var(--shadow); }
+.stat b { display: block; font-size: 26px; line-height: 1.1; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+.stat span { display: block; font-size: 13px; color: var(--muted); margin-top: 6px; line-height: 1.35; }
+@media (max-width: 640px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+nav.toc { margin: 32px 0 8px; padding: 18px 20px; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; }
+nav.toc h2 { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
+nav.toc ol { margin: 0; padding-left: 22px; font-size: 15px; line-height: 1.7; columns: 2; column-gap: 28px; }
+nav.toc li { break-inside: avoid; }
+@media (max-width: 640px) { nav.toc ol { columns: 1; } }
+
+article h2 {
+	font-size: 27px;
+	line-height: 1.25;
+	margin: 56px 0 14px;
+	letter-spacing: -.005em;
+	scroll-margin-top: 16px;
+}
+article h2 .num { color: var(--accent); font-weight: 600; margin-right: 8px; font-size: .8em; }
+article h3 { font-size: 19px; margin: 32px 0 8px; line-height: 1.35; }
+article p, article li { margin: 0 0 1em; }
+article ul, article ol { padding-left: 24px; margin: 0 0 1.2em; }
+article li { margin-bottom: .55em; }
+article li::marker { color: var(--muted); }
+
+.adr { font-size: 12px; font-weight: 600; letter-spacing: .03em; color: var(--accent); background: var(--accent-soft); padding: 2px 7px; border-radius: 999px; white-space: nowrap; vertical-align: 2px; margin-left: 4px; }
+.pill-good { font-size: 12px; font-weight: 600; color: var(--good); background: var(--good-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.pill-warn { font-size: 12px; font-weight: 600; color: var(--warn); background: var(--warn-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.pill-danger { font-size: 12px; font-weight: 700; color: var(--danger); background: var(--danger-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+
+.callout { border-left: 3px solid var(--accent); background: var(--surface); padding: 14px 18px; margin: 1.6em 0; border-radius: 0 8px 8px 0; box-shadow: var(--shadow); }
+.callout p:last-child { margin-bottom: 0; }
+.callout .label { display: block; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); font-weight: 700; margin-bottom: 4px; }
+.callout.lesson { border-left-color: var(--warn); }
+.callout.lesson .label { color: var(--warn); }
+
+.compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 1.4em 0; }
+.compare > div { border-radius: 8px; padding: 12px 14px; font-size: 15px; line-height: 1.5; min-width: 0; }
+.compare .before { background: var(--warn-soft); }
+.compare .before.p0 { background: var(--danger-soft); }
+.compare .after { background: var(--good-soft); }
+.compare h4 { margin: 0 0 4px; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; }
+.compare .before h4 { color: var(--warn); }
+.compare .before.p0 h4 { color: var(--danger); }
+.compare .after h4 { color: var(--good); }
+.compare p { margin: 0; }
+@media (max-width: 560px) { .compare { grid-template-columns: 1fr; } }
+
+/* Interactive editorial widgets styled natively in site/ tokens */
+.interactive-box { margin: 1.6em 0; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 18px 20px; box-shadow: var(--shadow); }
+.tab-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.tab-btn {
+	font: 600 13px/1.2 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+	padding: 7px 12px;
+	border-radius: 999px;
+	border: 1px solid var(--rule);
+	background: var(--bg);
+	color: var(--fg);
+	cursor: pointer;
+	transition: border-color .15s, background-color .15s, color .15s;
+}
+.tab-btn:hover { border-color: var(--accent); }
+.tab-btn[aria-selected="true"], .tab-btn[aria-pressed="true"] {
+	background: var(--accent);
+	border-color: var(--accent);
+	color: var(--accent-fg);
+}
+.tab-btn:focus-visible, .theme-toggle:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.sub-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 12px; }
+.sub-header h3 { margin: 0; font-size: 20px; }
+
+.sub-cards { display: grid; gap: 10px; margin-top: 12px; }
+.sub-card { background: var(--bg); border: 1px solid var(--rule); border-radius: 8px; padding: 12px 14px; font-size: 14px; line-height: 1.48; overflow-wrap: anywhere; }
+.sub-card-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 6px 10px; margin-bottom: 4px; }
+.sub-card-top strong { font-size: 15px; color: var(--fg); }
+.sub-card-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.sub-card p { margin: 4px 0 0; color: var(--muted); font-size: 13.8px; }
+
+.bug-list { display: grid; gap: 12px; }
+.bug-card { border: 1px solid var(--rule); border-radius: 8px; background: var(--bg); overflow: hidden; }
+.bug-card-body { padding: 13px 15px; }
+.bug-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.bug-card h4 { margin: 0 0 6px; font-size: 16.5px; line-height: 1.3; }
+.bug-card p { margin: 0; font-size: 15px; line-height: 1.5; color: var(--muted); }
+.bug-ratchet { padding: 9px 15px; background: var(--good-soft); border-top: 1px solid var(--rule); font-size: 13.5px; line-height: 1.45; }
+.bug-ratchet strong { color: var(--good); }
+
+figure.bar { margin: 1.6em 0; padding: 16px 18px; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; box-shadow: var(--shadow); }
+figure.bar figcaption { font-size: 14px; color: var(--muted); margin-bottom: 12px; }
+.barrow { display: grid; grid-template-columns: 156px 1fr; align-items: center; gap: 10px; margin: 9px 0; font-size: 13.5px; }
+.barrow .track { position: relative; height: 26px; background: var(--code-bg); border-radius: 5px; overflow: hidden; }
+.barrow .fill { height: 100%; border-radius: 5px; display: flex; align-items: center; padding-left: 10px; color: #fff; font-weight: 600; font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.barrow .fill.a { background: #a4471d; }
+.barrow .fill.b { background: #2f6f3e; }
+.barrow .fill.c { background: #5a6f8f; }
+.barrow .fill.d { background: #7a4962; }
+@media (max-width: 480px) { .barrow { grid-template-columns: 112px 1fr; font-size: 12.5px; } }
+
+.progress-meter { margin: 1.4em 0; padding: 14px 18px; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; box-shadow: var(--shadow); }
+.progress-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 14px; margin-bottom: 8px; flex-wrap: wrap; }
+.progress-head strong { font-variant-numeric: tabular-nums; color: var(--good); }
+.progress-track { height: 12px; background: var(--code-bg); border-radius: 999px; overflow: hidden; display: flex; }
+.progress-w1 { background: #5a6f8f; }
+.progress-w2 { background: #2f6f3e; }
+.progress-w3 { background: #a4471d; }
+.progress-w4 { background: #7a4962; }
+.progress-foot { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 8px; font-size: 12.5px; color: var(--muted); }
+
+.wave-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 1.2em 0; }
+.wave-item { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 12px 14px; font-size: 14.5px; line-height: 1.45; }
+.wave-item strong { display: block; margin-bottom: 3px; }
+.wave-item span { color: var(--muted); font-size: 13.5px; }
+@media (max-width: 560px) { .wave-grid { grid-template-columns: 1fr; } }
+
+footer { margin: 64px 0 0; padding: 28px 0 56px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 14px; }
+footer p { margin: 0 0 .6em; }
+.theme-toggle {
+	position: absolute; top: 12px; right: 12px;
+	border: 1px solid var(--rule); background: var(--surface); color: var(--fg);
+	border-radius: 999px; padding: 6px 12px; font-size: 13px; cursor: pointer; box-shadow: var(--shadow);
+}
+.theme-toggle:hover { border-color: var(--accent); }
+@media (max-width: 480px) { body { font-size: 16.5px; } .dek { font-size: 18px; } header.masthead { padding-top: 52px; } .interactive-box { padding: 14px; } }
+@media print { .theme-toggle, .tab-row { display: none; } }
+</style>
+</head>
+<body>
+<button class="theme-toggle ui" type="button" aria-label="Switch between light and dark">Theme</button>
+
+<div class="wrap">
+<header class="masthead">
+	<p class="kicker ui"><a href="../">SSL Studio</a> · Feature assurance · 8–14 December 2026</p>
+	<h1>Cycle 3: 390 more defects—security sandboxes, streaming redaction, hard-link safety, and per-epoch multi-tab sync</h1>
+	<p class="dek">After Cycle 2 caught 259 defects across all 18 subsystems, we ran a third adversarial QA-first sweep aimed straight at deeper threat models: 3-layer Mermaid and HTML export XSS defense, O(N) streaming secret/PEM redaction, TOCTOU symlink and <code>.git</code> confinement, hard-link <code>O_TRUNC</code> data loss, atomic <code>saveWorkspaceAs</code> migrations, and multi-tab peer synchronization.</p>
+	<div class="byline ui">
+		<span>18 / 18 subsystems verified PASS (1,157 / 1,157 IDs)</span>
+		<span>4 waves · PRs #19, #20, #21, #22</span>
+		<span>Single pinned Bun 1.4.4 · Linux, macOS &amp; Windows CI</span>
+	</div>
+	<div class="stats ui" role="list">
+		<div class="stat" role="listitem"><b>390</b><span>Cycle 3 defects ratcheted across all 18 subsystems (W1 58 · W2 90 · W3 126 · W4 116)</span></div>
+		<div class="stat" role="listitem"><b>87,030</b><span>lines across 36 <code>*Assurance.test.ts</code> suites (+27,006 above Cycle 2)</span></div>
+		<div class="stat" role="listitem"><b>5,726</b><span>passing Bun 1.4.4 tests across 236 files (1,166,068 assertions · 0 fail)</span></div>
+		<div class="stat" role="listitem"><b>5</b><span>new product-intent calls settled cleanly (122 cumulative across Cycles 1–3)</span></div>
+	</div>
+</header>
+
+<nav class="toc ui" aria-label="Contents">
+	<h2>Contents</h2>
+	<ol>
+		<li><a href="#why-cycle-3">Why a third sweep went deeper instead of thinner</a></li>
+		<li><a href="#standouts">Four catches worth the whole cycle</a></li>
+		<li><a href="#explorer">Interactive 4-wave / 18-subsystem explorer</a></li>
+		<li><a href="#bugs">16 standout Cycle 3 catches by failure class</a></li>
+		<li><a href="#intent">Five sharp product-intent calls</a></li>
+		<li><a href="#patterns">Five security &amp; concurrency invariants we built</a></li>
+		<li><a href="#ci">3-OS alphabetical CI &amp; watchdog operations</a></li>
+		<li><a href="#checks">Final verification evidence</a></li>
+	</ol>
+</nav>
+
+<article>
+
+<h2 id="why-cycle-3"><span class="num ui">1</span>Why a third sweep went deeper instead of thinner</h2>
+<p>When a second full-IDE audit still surfaces 259 real bugs, you do not assume the curve has hit zero—you ask what class of bugs survived both passes. Cycle 1 established living specs and baseline correctness across all 18 subsystems. Cycle 2 caught cross-wave regressions, live Solid 2.0.3 mount crashes, nested Read-Only bypasses, and same-Primary workspace resets. Cycle 3 shifted the adversarial lens to <strong>hostile inputs, filesystem races, concurrent browser tabs, and parser differentials</strong>.</p>
+<p>Every subsystem opened immediately with a fresh read-only <code>qa-evaluator</code> running an expanded Cycle 3 checklist: untrusted Markdown/Mermaid/HTML/SVG/DOCX inputs, symlinked ancestors and TOCTOU swaps targeting <code>.git</code> or outside roots, multi-tab WebSocket peer races, prototype pollution, ReDoS/streaming secret leaks across chunk boundaries, IME composition safety, dynamic macOS/Windows/Linux shortcut labels, and 10-minute automated subagent health-check watchdogs.</p>
+<p>Instead of diminishing returns, Cycle 3 found and permanently ratcheted <strong>390 real defects</strong>—more than Cycle 2—expanding the 36 assurance suites from <code>60,024</code> to <strong><code>87,030</code> lines (+45.0%)</strong> and driving <code>1,389 / 1,389</code> assurance tests (and <code>5,726</code> repo tests) green on pinned Bun 1.4.4.</p>
+
+<div class="progress-meter ui">
+	<div class="progress-head">
+		<span>Cycle 3 defects ratcheted across all four waves (18 / 18 PASS)</span>
+		<strong>390 defects &middot; 1,157 / 1,157 IDs PASS</strong>
+	</div>
+	<div class="progress-track" role="img" aria-label="390 Cycle 3 defects: 58 in Wave 1, 90 in Wave 2, 126 in Wave 3, and 116 in Wave 4">
+		<div class="progress-w1" style="width: 14.87%"></div>
+		<div class="progress-w2" style="width: 23.08%"></div>
+		<div class="progress-w3" style="width: 32.31%"></div>
+		<div class="progress-w4" style="width: 29.74%"></div>
+	</div>
+	<div class="progress-foot">
+		<span><strong>Wave 1 (PR #19):</strong> 58 defects (4 subsystems)</span>
+		<span><strong>Wave 2 (PR #20):</strong> 90 defects (5 subsystems)</span>
+		<span><strong>Wave 3 (PR #21):</strong> 126 defects (5 subsystems)</span>
+		<span><strong>Wave 4 (PR #22):</strong> 116 defects (4 subsystems)</span>
+	</div>
+</div>
+
+<figure class="bar ui">
+	<figcaption>Assurance test-backing growth across all three cycles (lines across all 36 <code>*Assurance.test.ts</code> suites)</figcaption>
+	<div class="barrow"><span>Cycle 1 end</span><div class="track"><div class="fill c" style="width: 46.31%">40,301 lines</div></div></div>
+	<div class="barrow"><span>Cycle 2 end</span><div class="track"><div class="fill b" style="width: 68.97%">60,024 lines (+48.9%)</div></div></div>
+	<div class="barrow"><span>Cycle 3 end</span><div class="track"><div class="fill a" style="width: 100%">87,030 lines (+45.0%)</div></div></div>
+</figure>
+
+<h2 id="standouts"><span class="num ui">2</span>Four catches worth the whole cycle</h2>
+<p>Every wave produced catches that ordinary unit tests never touch—bugs that live at the seam between two parsers, two OS kernels, or two open browser tabs:</p>
+
+<div class="compare ui">
+	<div class="before p0"><h4>P0 · Hard-linked file writes truncated targets before re-checking permissions</h4><p>In <code>WorkspaceFiles.atomicWriteFile</code>, writing a hard-linked file opened it with <code>O_TRUNC</code> up front—so a failed post-open lock/RO/workspace check still wiped the file to 0 bytes across every hard link.</p></div>
+	<div class="after"><h4>Ratcheted fix · Check-before-truncate with <code>O_NOFOLLOW</code></h4><p>Opened with <code>"r+"</code> / <code>O_WRONLY | O_NOFOLLOW</code>, ran <code>check?.()</code> synchronously before <code>truncate(0)</code>, wrote in a complete loop, and locked the hard-link + TOCTOU race in <code>searchReplaceAssurance.test.ts</code>.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before p0"><h4>P0 · Mermaid 12.3.0 &amp; HTML export parser differentials enabled XSS &amp; DOM harvest</h4><p>String-only Mermaid filtering could be bypassed by JISON shape syntax, directive comments, or host <code>document.getElementById</code> / <code>Image</code> calls during render; HTML export style inlining could break out of attribute quotes after DOMPurify.</p></div>
+	<div class="after"><h4>Ratcheted fix · 3-layer Mermaid sandbox &amp; quote-aware HTML5 scanner</h4><p>Built <code>sanitizeMermaidSource()</code> + serialized <code>withMermaidRenderSandbox()</code> (inert HTML document, host DOM isolation, blocked <code>Image</code> fetch, <code>22/22</code> descriptors restored) + hardened DOMPurify SVG rules and a quote-aware HTML5 export inliner.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before p0"><h4>P0 · Streaming PEM/secret redaction leaked keys across &gt;8–16 KiB chunk cuts &amp; O(N&sup2;) ReDoS</h4><p>Chunked stderr streams split PEM headers and secrets across 8 KiB/16 KiB boundaries, RFC-1421 blank lines exited PEM suppression early, repeated <code>-----BEGIN </code> headers went O(N&sup2;) (4.3s at 32k), and error slicing truncated secrets before redacting.</p></div>
+	<div class="after"><h4>Ratcheted fix · Unified O(N) stateful stream redactor &amp; lookahead window</h4><p>Unified <code>Agent</code> and <code>LspProcess</code> on <code>createRedactedLineStream()</code> with 4-phase RFC-1421 state, <code>isLineStart</code>/<code>consumedEnd</code> guards, lookahead boundary clamping, and <code>2,908 / 2,908</code> randomized fuzz probes green at <code>&lt; 2ms</code>.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before p0"><h4>P1 · Non-atomic <code>saveWorkspaceAs</code> &amp; multi-tab Agent thread sync could wipe or resurrect threads</h4><p>Mutating <code>ws._workspaceFile</code> before four async store migrations made concurrent <code>agentThreadsList(oldRoot)</code> calls return <code>[]</code> before <code>workspaceChanged</code> fired, wiping active conversations; shared Maps also leaked across epochs on concurrent peer clears and pins.</p></div>
+	<div class="after"><h4>Ratcheted fix · Single-turn atomic commit &amp; per-epoch <code>ThreadSyncState</code></h4><p>Prepared file write, recents, and SQLite migrations before committing <code>_workspaceFile</code> + swapping stores + emitting <code>workspaceChanged</code> in one synchronous turn, and replaced module Maps with wholesale-swapped per-epoch <code>ThreadSyncState</code> + opaque <code>Symbol()</code> tokens.</p></div>
+</div>
+
+<h2 id="explorer"><span class="num ui">3</span>Interactive 4-wave / 18-subsystem explorer</h2>
+<p>Switch between the four Cycle 3 waves below to inspect all 18 re-audited subsystems, their convergence passes, exact defect tallies, and what each subsystem hardened.</p>
+
+<div class="interactive-box ui">
+	<div id="waveTabs" class="tab-row" role="tablist" aria-label="Cycle 3 waves">
+		<button type="button" class="tab-btn" role="tab" aria-selected="true" data-wave="w1">Wave 1 · Foundations (58)</button>
+		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-wave="w2">Wave 2 · Core Engines (90)</button>
+		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-wave="w3">Wave 3 · Projections (126)</button>
+		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-wave="w4">Wave 4 · Auxiliary &amp; Shell (116)</button>
+	</div>
+	<div id="waveView"></div>
+</div>
+
+<h2 id="bugs"><span class="num ui">4</span>16 standout Cycle 3 catches by failure class</h2>
+<p>Across 390 ratcheted defects, four deep architectural risk classes dominated Cycle 3. Filter 16 representative catches from across all four waves below:</p>
+
+<div class="interactive-box ui">
+	<div id="bugFilters" class="tab-row" role="group" aria-label="Filter Cycle 3 catches by failure class">
+		<button type="button" class="tab-btn" aria-pressed="true" data-filter="all">All classes (16)</button>
+		<button type="button" class="tab-btn" aria-pressed="false" data-filter="security">XSS, URL &amp; secret security (4)</button>
+		<button type="button" class="tab-btn" aria-pressed="false" data-filter="fs">Filesystem, .git &amp; SQLite (4)</button>
+		<button type="button" class="tab-btn" aria-pressed="false" data-filter="concurrency">Multi-tab &amp; async races (4)</button>
+		<button type="button" class="tab-btn" aria-pressed="false" data-filter="platform">Cross-OS, IME &amp; 3-OS CI (4)</button>
+	</div>
+	<div id="bugList" class="bug-list"></div>
+</div>
+
+<h2 id="intent"><span class="num ui">5</span>Five sharp product-intent calls</h2>
+<p>With 117 product-intent calls already locked in during Cycles 1–2, Cycle 3 needed human judgment on only <strong>5 genuine product boundaries</strong> across all 18 subsystems:</p>
+
+<div class="compare ui">
+	<div class="before"><h4>Shell Chrome · Dynamic shortcut labels on macOS vs custom keymaps</h4><p>Hardcoded <code>Ctrl+...</code> tooltip and menu strings conflicted with macOS <code>Cmd</code> conventions and user keybindings.</p></div>
+	<div class="after"><h4>Confirmed intent (<code>C3-Q1</code> Option A · Wave 1)</h4><p>Render dynamic platform- and keymap-aware shortcut hints across menus, pickers, editors, and panels—honoring user overrides and distinguishing macOS <code>Cmd</code> from physical <code>Ctrl</code>.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before"><h4>Explorer · Nested <code>.git</code> repo deletion &amp; symlinked-ancestor root spelling</h4><p>Trashing a directory containing a nested Git repo risked silent repo loss, and workspaces opened via a symlinked ancestor (like macOS <code>/var &rarr; /private/var</code>) created two spellings of the same root.</p></div>
+	<div class="after"><h4>Confirmed intent (<code>F-12</code> Option B &amp; <code>F-13</code> Option A · Wave 2)</h4><p>Surface a bounded <code>nestedRepos</code> scan that explicitly names direct and transitive nested repos in the trash confirmation (while still allowing trash after explicit confirmation); keep confinement lexical against the opened root so the alias spelling works while foreign realpathed spellings are refused.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before"><h4>CSV Tables · Verbatim round-trip exports vs stakeholder CSV formula neutralization</h4><p>Neutralizing leading <code>=</code>/<code>+</code>/<code>-</code>/<code>@</code> cells protects stakeholder spreadsheet exports from CWE-1236, but mutating <code>TableView</code> cells would break lossless RFC 4180 round-tripping (<span class="adr ui">ADR 0002</span>).</p></div>
+	<div class="after"><h4>Confirmed intent (<code>C3-11</code> Option A · Wave 3)</h4><p>Keep all <code>TableView</code> exports and clipboard copies (<code>Ctrl+C</code>, <code>Copy TSV</code>, <code>Copy CSV</code>) 100% verbatim for lossless round-trip fidelity, while scoping CWE-1236 formula neutralization strictly to one-way stakeholder reports in <code>docExport.ts</code>.</p></div>
+</div>
+
+<div class="compare ui">
+	<div class="before"><h4>Call Graph · Stale graph visibility after workspace script edits</h4><p>Auto-rebuilding the Call Graph on every save would jolt the user's pan/zoom layout, yet silent staleness left users wondering whether recent edits were reflected.</p></div>
+	<div class="after"><h4>Confirmed intent (<code>C3-BG-Q1</code> Option A · Wave 3)</h4><p>Keep Refresh manual for layout stability and show a quiet, 27-theme WCAG AA stale indicator (<code>Scripts changed &mdash; Refresh</code> wide / <code>Refresh</code> narrow) triggered on local and peer SSL/DS saves, clearing on successful Refresh, reset, or close.</p></div>
+</div>
+
+<h2 id="patterns"><span class="num ui">6</span>Five security &amp; concurrency invariants we built</h2>
+<p>Rather than patching 390 individual sites with one-off checks, Cycle 3 concentrated fixes into five shared security and concurrency primitives reused across subsystems:</p>
+<ul>
+	<li><strong>3-layer defense for untrusted rich content:</strong> Complex third-party renderers (Mermaid 12.3.0, KaTeX, DOMPurify 3.5.0, HTML5 export style inlining, Agent reply Markdown, Reference links) no longer rely on regexes alone. Cycle 3 layered input sanitization, runtime render sandboxing (<code>withMermaidRenderSandbox</code> + inert HTML documents + blocked external fetches), hardened output sanitization (blocking SMIL, <code>&lt;feImage&gt;</code>, <code>&lt;maction&gt;</code>, non-fragment <code>&lt;use&gt;</code>, post-DOMPurify KaTeX injection, and mixed <code>/\</code>/<code>\/</code> protocol-relative URLs), and shared <code>parseSafeHttpUrl()</code>.</li>
+	<li><strong>Fail-closed <code>.git</code>, symlink, hard-link &amp; TOCTOU confinement:</strong> Every mutating backend RPC—plus read, search, copy, rename, discard, terminal <code>cwd</code>, <code>openExternal</code>, and <code>revealInFileManager</code>—now validates paths against <code>assertNotGitMetadata</code>, <code>.ssl-studio</code> scratch filters, Win32 ADS/reserved-name/UNC checks, <code>O_NOFOLLOW</code> check-before-truncate writes, and pre-spawn synchronous <code>Git.spawn</code> guards.</li>
+	<li><strong>Unified O(N) streaming secret &amp; PEM redaction:</strong> <code>src/shared/redact.ts</code> and <code>createRedactedLineStream()</code> in <code>src/shared/outputChannels.ts</code> now scrub bearer tokens, API keys, URL userinfo, JSON secrets (including EOL/EOF trailing backslashes), and full or unclosed RFC-1421 encrypted PEM private keys in strict linear time across chunk boundaries, shared by <code>Agent</code>, <code>LspProcess</code>, Output, Health, Problems, Notifications, Reference, and Self-Test.</li>
+	<li><strong>Per-epoch multi-tab sync &amp; atomic workspace transitions:</strong> <code>Host.emitPeer()</code> broadcasts file, Git, Local History, settings, and Agent thread mutations to sibling browser tabs without self-echo; <code>ThreadSyncState</code> swaps wholesale per workspace epoch with opaque <code>Symbol()</code> op tokens; and <code>WorkspaceCollection.saveWorkspaceAs</code> completes all disk, recent, Debug, and Agent SQLite migrations before flipping <code>_workspaceFile</code> and emitting <code>workspaceChanged</code> in one synchronous turn.</li>
+	<li><strong>Universal IME, prototype-pollution &amp; cross-OS ergonomics:</strong> Every keyboard handler and filter box across editors, Markdown, CSV tables, Blocks/Graph, Plans, Agent, Health, Reference, and Terminal now guards <code>isImeComposing</code> (including <code>keyCode === 229</code>), uses null-prototype / <code>Object.hasOwn</code> dictionaries against <code>__proto__</code>/<code>constructor</code>/<code>prototype</code> keys, and computes shortcut labels dynamically per OS via <code>displayKeyForPlatform()</code>.</li>
+</ul>
+
+<h2 id="ci"><span class="num ui">7</span>3-OS alphabetical CI &amp; watchdog operations</h2>
+<p>Every Cycle 3 wave ran on a single pinned <strong>Bun 1.4.4</strong> runtime with local alphabetical 236-file sweeps before opening a PR, followed by full 3-OS GitHub Actions verification (<code>ubuntu-latest</code>, <code>macos-latest</code>, <code>windows-latest</code>):</p>
+<div class="wave-grid ui">
+	<div class="wave-item"><strong>PR #19 · Wave 1 (<code>70429af</code> · 3/3 OS green)</strong><span>Landed 58 defects across Multi-Root, Debugger, Settings &amp; Shell Chrome with dynamic macOS/keymap shortcut labels (<code>C3-Q1</code>) and zero cross-OS regressions.</span></div>
+	<div class="wave-item"><strong>PR #20 · Wave 2 (<code>9956e66</code> · 3/3 OS green)</strong><span>macOS CI caught a real SQLite bug: opening a cleanly closed WAL-mode alias DB with <code>{ readonly: true }</code> without <code>-shm</code> throws <code>SQLITE_CANTOPEN</code> &rarr; added <code>{ create: false }</code> + <code>PRAGMA query_only = ON</code> fallback (<code>c2aad65</code>); Windows CI caught <code>RUNNER~1</code> 8.3 short paths &rarr; standardized <code>realpathSync.native(mkdtempSync(...))</code>.</span></div>
+	<div class="wave-item"><strong>PR #21 · Wave 3 (<code>e2c793f</code> · 3/3 OS green)</strong><span>Windows CI caught synthetic <code>join("/opt", ...)</code> vs forward-slashed Monaco URI mismatches in <code>blocksGraphViewAssurance</code>; macOS CI exposed pre-watch FSEvents <code>Init.ssl</code> noise in <code>explorerFilesAssurance</code> and a 15ms fixed sleep in <code>debugViewAssurance</code> &rarr; replaced with bounded RPC polls.</span></div>
+	<div class="wave-item"><strong>PR #22 · Wave 4 (final wave)</strong><span>Landed 116 defects across Agent/Tidy, Health/Output, Reference, and Terminal/Self-Test, updated <code>localHistoryViewAssurance</code> for <code>Agent.tsx</code>'s deduplicated <code>writeCheckedDocUpdate()</code> helper, and published this cohesive Cycle 3 engineering report.</span></div>
+</div>
+
+<div class="callout lesson">
+	<span class="label ui">Operational lesson · Automated 10-minute watchdogs &amp; bounded test timeouts</span>
+	<p>Long multi-pass assurance loops can silently stall if a mock server or PTY child hangs. In Cycle 3, every subagent launch armed an automated 10-minute reactive <code>schedule</code> watchdog and every <code>bun test</code> command enforced <code>--timeout 20000</code> plus a 180-second command notification timeout—keeping all 18 sequential audits healthy, observable, and completely free of silent hangs or leaked <code>/tmp</code> sandboxes.</p>
+</div>
+
+<h2 id="checks"><span class="num ui">8</span>Final verification evidence</h2>
+<ul>
+	<li><strong>18 / 18 living spec traceability &amp; ADR 0008 audit:</strong> <code>audit_spec_traceability.py --repo-root . --strict-tables --fail-on-unverified --check-test-tags docs/features/</code> exits <code>0</code> across all <strong>18 Active specs</strong> (<code>1,157 / 1,157 IDs PASS</code>, <code>0</code> fail, <code>0</code> unverified, <code>0</code> waived, <code>0</code> <code>[inferred]</code> markers, every spec stamped with Cycle 3 dates <code>2026-12-08</code>–<code>2026-12-14</code>).</li>
+	<li><strong>CI spec, table &amp; site gates:</strong> <code>bun test test/docTables.test.ts test/featureSpecs.test.ts</code> passes 100% with the writing-site floor ratcheted to <code>&ge;7</code> verified zero-dependency posts.</li>
+	<li><strong>Type check and production bundle:</strong> <code>tsc --noEmit -p .</code> exits <code>0</code>; <code>vite build</code> transforms <code>3,018</code> modules cleanly.</li>
+	<li><strong>Full pinned Bun 1.4.4 suite &amp; alphabetical sweep:</strong> <code>LC_ALL=C ls test/*.test.ts | xargs bun test --timeout 20000</code> passes <strong>5,726 tests</strong> (<code>1</code> Bun 1.3-only skip, <code>0</code> fail, <code>1,166,068</code> assertions across <code>236</code> files); <code>LC_ALL=C ls test/*Assurance.test.ts | xargs bun test</code> passes <strong>1,389 / 1,389</strong> across all 36 files (<code>87,030</code> lines).</li>
+	<li><strong>Live Chromium &amp; fuzz verification:</strong> All UI-modified subsystems (including 17 Markdown/Mermaid captures, 6 Working Docs captures, Call Graph badge layout, narrow Planning palette, 4 Agent live-DOM checks, 26-width Terminal bottom-bar measurements, and this site post) passed headless Chromium across wide (<code>1440&times;900</code>) and narrow (<code>720&times;800</code>) in Light and Dark with zero console errors or horizontal overflow; streaming redaction passed <code>2,908 / 2,908</code> randomized differential fuzz probes.</li>
+	<li><strong>Public repository &amp; zero paid-model hygiene:</strong> Verified zero work STARLIMS code, staff names, deployment hosts, credentials, <code>service.json</code> reads, paid model calls (local <code>test/fake-opencode.ts</code> only), or legacy demo identifiers anywhere in the repository or <code>site/</code>.</li>
+</ul>
+
+</article>
+
+<footer class="ui">
+	<p>Written from the Cycle 3 living specs (<code>docs/features/</code>), test suites, PRs #19–#22, and independent <code>qa-evaluator</code> runs across 8–14 December 2026.</p>
+	<p><a href="../">All writing</a> &middot; <a href="https://github.com/mahoskye/ssl-studio">The repository</a> &middot; <a href="../cycle-2-feature-assurance/">Previous: Cycle 2 adversarial re-audit</a></p>
+</footer>
+</div>
+
+<script>
+(() => {
+	// Shared site/ theme toggle
+	const root = document.documentElement;
+	const toggle = document.querySelector(".theme-toggle");
+	let saved = null;
+	try { saved = localStorage.getItem("blog-theme"); } catch {}
+	if (saved === "light" || saved === "dark") root.dataset.theme = saved;
+	const current = () => root.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+	const updateToggle = () => { toggle.textContent = current() === "dark" ? "Light" : "Dark"; };
+	updateToggle();
+	toggle.addEventListener("click", () => {
+		const next = current() === "dark" ? "light" : "dark";
+		root.dataset.theme = next;
+		try { localStorage.setItem("blog-theme", next); } catch {}
+		updateToggle();
+	});
+	matchMedia("(prefers-color-scheme: dark)").addEventListener("change", updateToggle);
+
+	// Interactive 4-Wave / 18-Subsystem Explorer
+	const waves = {
+		w1: {
+			title: "Wave 1 · Foundations (PR #19 · 70429af)",
+			summary: "4 subsystems · 263 / 263 IDs PASS · 58 defects ratcheted · 1 intent call · 3/3 OS CI green",
+			items: [
+				{ name: "#1 Multi-Root Workspaces", ids: "59/59", passes: "Cycle 3 PASS", defects: "16", spec: "docs/features/multi-root-workspaces.md", note: "Hardened workspace-file JSON/path confinement, multi-window/multi-tab workspace sync, nested-RO ownership invariants, symlinked-ancestor handling, and same-Primary reset races across folder add/remove/reorder." },
+				{ name: "#2 Debugger & Data Source Runner", ids: "77/77", passes: "Cycle 3 PASS", defects: "10", spec: "docs/features/debugger-and-datasource-runner.md", note: "Hardened bridge auth 401/403 token-swap races, serialized pathChanges.renamed breakpoint clear-before-set & pathChanges.gone pruning, protected second-tab live DAP hydration, cancelled in-flight local-sql on last-tab close, and aborted stale debug modals on reset." },
+				{ name: "#3 Settings, Themes & Customizations", ids: "66/66", passes: "Cycle 3 PASS", defects: "16", spec: "docs/features/settings-themes-and-customizations.md", note: "Hardened prototype-pollution & remote URL secret boundaries, nested-RO settings/customization locks, dynamic platform key formatting, multi-tab settings synchronization, and safe theme/font token validation." },
+				{ name: "#4 Shell Chrome, Menus & Navigation", ids: "61/61", passes: "Cycle 3 PASS", defects: "16 · 1 intent", spec: "docs/features/shell-chrome-menus-and-navigation.md", note: "Confirmed C3-Q1 Option A (dynamic macOS/keymap shortcut hints); aborted goAlong/QuickPick/FileBrowser/Menu/closeTab flows across same-Primary resets, fixed Alt+R Monaco/Terminal precedence, preserved UNC/leading-backslash review paths, and guarded Splitter snap cancel." }
+			]
+		},
+		w2: {
+			title: "Wave 2 · Core Engines (PR #20 · 9956e66)",
+			summary: "5 subsystems · 320 / 320 IDs PASS · 90 defects ratcheted (incl. macOS CI SQLite fix) · 2 intent calls · 3/3 OS CI green",
+			items: [
+				{ name: "#5 Code Editor, LSP & Formatting", ids: "76/76", passes: "Pass 4", defects: "17", spec: "docs/features/code-editor-lsp-and-formatting.md", note: "Hardened LSP request cancellation, formatting/unsaved-draft confinement, responsive .folio-filename min(6ch, 100%) truncation, IME composition guards, dynamic macOS shortcut labels, and multi-root open-buffer sync." },
+				{ name: "#6 Explorer & Workspace Files", ids: "68/68", passes: "Pass 6", defects: "22 · 2 intent", spec: "docs/features/explorer-and-workspace-files.md", note: "Confirmed F-12 Option B (bounded nestedRepos warning before trash) & F-13 Option A (lexical confinement on symlinked-ancestor roots); blocked direct, subdir, dangling, and TOCTOU .git mutations across all RPCs & saveWorkspaceAs; added multi-tab peer fileChanged broadcast without self-echo." },
+				{ name: "#7 Source Control & Review", ids: "59/59", passes: "Pass 3", defects: "15", spec: "docs/features/source-control-and-review.md", note: "Added fail-closed nested-.git discard protection (incl. truncated scans & 0o444 probeDotGit), pre-spawn synchronous RunOptions.guard + realRoot checks in Git.spawn(), 2-tab peer gitChanged sync, corrupt/removed sibling repo isolation, reviewFlow.closeEpoch & UNC fixes, and macOS Cmd+Enter labels." },
+				{ name: "#8 Search & Replace", ids: "62/62", passes: "Pass 4", defects: "14 (incl. P0)", spec: "docs/features/search-and-replace.md", note: "Fixed P0 hard-link O_TRUNC data loss in atomicWriteFile (O_NOFOLLOW + check-before-truncate), filtered post-await removed-folder search hits, added TOCTOU RO/nested-RO/symlink replace guards, symlinked .gitignore refusal, peer historyChanged sync, and macOS Option+C/W/R/P labels." },
+				{ name: "#9 Local History & Snapshots", ids: "55/55", passes: "Pass 4 + CI", defects: "22", spec: "docs/features/local-history-and-snapshots.md", note: "Fixed macOS WAL-without--shm SQLITE_CANTOPEN via PRAGMA query_only fallback, added WAL-safe VACUUM INTO alias adoption, 32 MiB gunzip cap, Turkish İ segment-wise keys, peer historyChanged across 7 mutators, nested-RO clear exclusion, unmounted review dismissal, and realpathSync.native Windows test roots." }
+			]
+		},
+		w3: {
+			title: "Wave 3 · Projections & Authoring (PR #21 · e2c793f)",
+			summary: "5 subsystems · 326 / 326 IDs PASS · 126 defects ratcheted · 2 intent calls · 3/3 OS CI green",
+			items: [
+				{ name: "#10 Markdown Live Preview & Inspector", ids: "64/64", passes: "Pass 16", defects: "55", spec: "docs/features/markdown-live-preview-and-inspector.md", note: "Built 3-layer Mermaid 12.3.0 + Markdown + DOMPurify 3.5.0 security defense (JISON-aligned sanitizeMermaidSource, serialized withMermaidRenderSandbox blocking host DOM/Image/CSS leaks, hardened SVG/SMIL/protocol sanitization), frontmatter prototype guard, multi-root wikilinks, IME/macOS labels, and vertical error stage (17 Chrome screenshots clean)." },
+				{ name: "#11 Working Documents, Tickets & Exports", ids: "68/68", passes: "Pass 7", defects: "29", spec: "docs/features/working-documents-tickets-and-exports.md", note: "Built quote-aware HTML5 inlineExportStyles scanner blocking post-DOMPurify attribute breakout XSS, sandboxed CSP print iframe, raw .svg import refusal, CWE-1236 stakeholder CSV formula neutralization, symlink/.git/Win32-ADS confinement, null-proto allowlists, atomic setupProject + peer sync, and workspaceResetEpoch sweep." },
+				{ name: "#12 CSV Registries & Table Editor", ids: "61/61", passes: "Pass 2", defects: "10 · 1 intent", spec: "docs/features/csv-registries-and-table-editor.md", note: "Confirmed C3-11 Option A (lossless verbatim TableView export/clipboard per ADR 0002); added full isImeComposing guards, workspaceResetEpoch teardown, prototype-pollution & live-RO fixes, Mermaid ER FK sanitizeRelLabel, 26 dynamic macOS labels, and UNC/NUL link hardening." },
+				{ name: "#13 Blocks View & Call Graph", ids: "64/64", passes: "Pass 3", defects: "14 · 1 intent", spec: "docs/features/blocks-view-and-call-graph.md", note: "Confirmed C3-BG-Q1 Option A (quiet 27-theme AA stale Refresh indicator on local/peer SSL/DS saves); wired workspaceResetEpoch, hasInlineEditDrifted peer-sync protection, collision-free placeEdgeBadges pills, custom secondary-name ticket matching, 12 IME guards, and legacy .ssl-studio/ fallback filter." },
+				{ name: "#14 Planning Mode & Flowcharts", ids: "69/69", passes: "Pass 3", defects: "18", spec: "docs/features/planning-mode-and-flowcharts.md", note: "Hardened plan path & .git/.ssl-studio confinement, multi-turn createPaidTurnGuard (zero paid models), prototype-pollution guards, reactive workspaceResetTick + Secondary multi-root & peer sync, Mermaid escaping, narrow 720x800 Palette 0px overflow CSS, IME guards, and macOS labels." }
+			]
+		},
+		w4: {
+			title: "Wave 4 · Auxiliary & Shell (PR #22 · Final Wave)",
+			summary: "4 subsystems · 248 / 248 IDs PASS · 116 defects ratcheted · 5,726 repo tests green",
+			items: [
+				{ name: "#15 Agent Integration & Tidy", ids: "66/66", passes: "Pass 11", defects: "40", spec: "docs/features/agent-integration-and-tidy.md", note: "Hardened scalar m.error, .git/dotfile read & link confinement, bounded HTTP/stdout readers, non-retryable 3xx/401/403 SSE auth, KaTeX math suppression in replies, atomic single-turn saveWorkspaceAs migrations, and wholesale-swapped per-epoch ThreadSyncState with Symbol() tokens (zero paid models, 4/4 Chrome PASS)." },
+				{ name: "#16 Health, Problems & Output", ids: "65/65", passes: "Pass 12", defects: "47", spec: "docs/features/health-problems-and-output.md", note: "Built O(N) src/shared/redact.ts & unified createRedactedLineStream() for Agent + LspProcess (4-phase RFC-1421 PEM, isLineStart/consumedEnd guards, lookahead window clamping, WHATWG URL & TextDecoder %XX decoding, 2,908/2,908 fuzz probes <2ms), Monaco URI.parse confinement, DOM/ring caps, and null-proto maps." },
+				{ name: "#17 Reference Panel & Read Assist", ids: "58/58", passes: "Pass 4", defects: "14", spec: "docs/features/reference-panel-and-read-assist.md", note: "Created shared parseSafeHttpUrl() wired into Reference & Agent links, blocked mixed /\\ and \\/ protocol-relative hrefs, redacted & safeErrorMessage()-guarded LspClient failures, hardened lexicalTokens (deep freeze + prefixMaxEnd), added Reference/SectionSplitter IME guards, and gated duplicate hover traffic." },
+				{ name: "#18 Integrated Terminal & Self-Test", ids: "59/59", passes: "Pass 3", defects: "15", spec: "docs/features/integrated-terminal-and-selftest.md", note: "Added fail-closed assertSafeWorkspaceHostPath across terminalCreate/openExternal/revealInFileManager, stripped OPENCODE_*/SSL_STUDIO_* envs, detached POSIX pipe PGID cleanup, 256 KiB UTF-8 write cap & C1 control stripping, IME & Alt+C/R Find guards, 580px bottom-bar wrap (26-width Chrome check), and env-var PowerShell self-test matchers." }
+			]
+		}
+	};
+
+	const waveTabs = Array.from(document.querySelectorAll("#waveTabs [role='tab']"));
+	const waveView = document.getElementById("waveView");
+	const renderWave = (key) => {
+		const w = waves[key];
+		waveTabs.forEach((b) => b.setAttribute("aria-selected", String(b.dataset.wave === key)));
+		waveView.innerHTML = `
+			<div class="sub-header">
+				<h3>${w.title}</h3>
+				<span class="pill-good">ALL PASS</span>
+			</div>
+			<div style="font-size:13.5px;color:var(--muted);margin-bottom:8px;">${w.summary}</div>
+			<div class="sub-cards">
+				${w.items.map((item) => `
+					<div class="sub-card">
+						<div class="sub-card-top">
+							<strong>${item.name}</strong>
+							<div class="sub-card-meta">
+								<span class="pill-good">${item.ids} PASS</span>
+								<span class="adr">${item.defects}</span>
+								<span class="pill-warn">${item.passes}</span>
+							</div>
+						</div>
+						<div style="font-size:12.5px;color:var(--muted);">Spec: <code>${item.spec}</code></div>
+						<p>${item.note}</p>
+					</div>
+				`).join("")}
+			</div>
+		`;
+	};
+	waveTabs.forEach((b) => b.addEventListener("click", () => renderWave(b.dataset.wave)));
+	renderWave("w1");
+
+	// Filterable Cycle 3 Bug Deck (16 catches across all 4 waves)
+	const bugs = [
+		{ cat: "security", tag: "XSS, URL & secret security", sev: "P0", area: "W3 · Markdown Live", title: "Mermaid 12.3.0 render could harvest host DOM elements or fetch external images", desc: "String-level diagram filtering alone left parser differentials in JISON shape syntax and allowed Mermaid render calls to touch host document.getElementById, innerHTML, or Image fetches.", ratchet: "Layered JISON-aligned sanitizeMermaidSource(), serialized withMermaidRenderSandbox() (strict render-host confinement, inert HTML fragment parser, 22/22 descriptors restored), and hardened DOMPurify SVG rules." },
+		{ cat: "security", tag: "XSS, URL & secret security", sev: "P0", area: "W3 · Working Docs", title: "Export inlineExportStyles could break out of HTML attribute quotes after DOMPurify", desc: "Regex-based style inlining operated over sanitized export HTML without tracking HTML5 attribute quote state, risking post-DOMPurify attribute breakout XSS and unguarded print iframes.", ratchet: "Replaced with a quote-aware HTML5 scanner in docExport.ts, sandboxed CSP print iframe, raw .svg import refusal, and CWE-1236 stakeholder CSV formula neutralization." },
+		{ cat: "security", tag: "XSS, URL & secret security", sev: "P0", area: "W4 · Health & Output", title: "Chunked PEM keys, RFC-1421 blank lines & 16 KiB redaction shrink leaked secrets and went O(N²)", desc: "Stderr chunks split secrets across 8–16 KiB boundaries, RFC-1421 header blank lines exited PEM suppression early, repeated -----BEGIN headers took 4.3s at 32k, and error slicing ran before redacting.", ratchet: "Unified Agent & LspProcess onto linear-time createRedactedLineStream() with 4-phase RFC-1421 state, isLineStart/consumedEnd guards, lookahead window clamping, and 2,908/2,908 randomized fuzz probes passing." },
+		{ cat: "security", tag: "XSS, URL & secret security", sev: "P1", area: "W4 · Reference & Terminal", title: "Mixed /\\ protocol-relative links, WHATWG special-scheme URLs & child OPENCODE_* env leaks", desc: "Mixed slash/backslash URLs (/\\evil.com) bypassed // checks, WHATWG URLs lowercased mixed-case secrets before redaction, and terminal/self-test child processes inherited OPENCODE_* / SSL_STUDIO_* vars.", ratchet: "Centralized parseSafeHttpUrl(), blocked /^[/\\\\]{2}/, extracted pre-lowercased raw hosts with UTF-8 TextDecoder %XX decoding, stripped OPENCODE_*/SSL_STUDIO_* envs, and switched PowerShell self-test matchers to env-var literals." },
+
+		{ cat: "fs", tag: "Filesystem, .git & SQLite", sev: "P0", area: "W2 · Search & Replace", title: "Hard-linked file writes opened with O_TRUNC wiped data before lock/RO checks", desc: "WorkspaceFiles.atomicWriteFile truncated hard-linked files on open(), so a failed check() callback or workspace switch left the target permanently truncated to 0 bytes.", ratchet: "Switched hard-link writes to \"r+\" / O_WRONLY | O_NOFOLLOW, invoked check?.() synchronously before truncate(0), and ratcheted TOCTOU + hard-link preservation tests." },
+		{ cat: "fs", tag: "Filesystem, .git & SQLite", sev: "P0", area: "W2 · Explorer & Git", title: "Direct, dangling-symlink & TOCTOU lock-race paths could mutate .git metadata", desc: "Symlink swaps while queued behind a per-path lock or unguarded nested .git discards on truncated/0o444 scans could write into .git/hooks or delete a nested repository.", ratchet: "Enforced assertNotGitMetadata inside every mutating lock & Git.spawn() pre-spawn guard, added fail-closed probeDotGit & bounded nestedRepos scans, and extended confinement to terminalCreate/openExternal/revealInFileManager." },
+		{ cat: "fs", tag: "Filesystem, .git & SQLite", sev: "P1", area: "W2 · Local History (macOS CI)", title: "Opening WAL-mode SQLite alias DBs read-only without -shm threw SQLITE_CANTOPEN on macOS", desc: "Cleanly closed WAL-mode alias databases lack a -shm sidecar; Bun SQLite { readonly: true } failed with errno 14 on macOS runners (plus 32 MiB gunzip bomb & Turkish İ key gaps).", ratchet: "Added SQLITE_CANTOPEN fallback to { create: false } + PRAGMA query_only = ON, WAL-safe VACUUM INTO alias adoption, 32 MiB gunzip cap, and segment-wise Turkish İ keys." },
+		{ cat: "fs", tag: "Filesystem, .git & SQLite", sev: "P1", area: "W4 · Agent & Workspace", title: "Non-atomic saveWorkspaceAs flipped _workspaceFile before 4 async store migrations", desc: "Concurrent agentThreadsList(oldRoot) / agentThreadLoad calls during Save Workspace As saw matchesExpectedWorkspace() === false before workspaceChanged fired, returning []/null and wiping active chat.", ratchet: "Prepared file write, recents, DebugStateStore, and AgentThreadsStore migrations first, then flipped _workspaceFile, swapped stores, and emitted workspaceChanged in one synchronous turn with full rollback cleanup." },
+
+		{ cat: "concurrency", tag: "Multi-tab & async races", sev: "P1", area: "W4 · Agent Store", title: "Multi-tab peer save/pin/delete/clear races corrupted or resurrected SQLite threads", desc: "Interleaved lazy loads, automation turns (Tidy/Plan), local pins, deletes, and peer clears sharing module-level Maps allowed stale replies to overwrite or resurrect threads across tabs.", ratchet: "Replaced module Maps with wholesale-swapped per-epoch ThreadSyncState + opaque Symbol() op tokens, distinguished isChatBusy() from automation turns, omitted pinned on content saves, and reconciled clears in .finally()." },
+		{ cat: "concurrency", tag: "Multi-tab & async races", sev: "P1", area: "W2 · Explorer, Git & History", title: "Sibling browser tabs missed RPC file, Git & Local History mutations (or self-echoed)", desc: "RPC mutations in one browser tab did not consistently notify peer tabs—or risked leaking AsyncLocalStorage sender context onto long-lived fs.watch callbacks.", ratchet: "Wired Host.emitPeer() across file, Git, Local History, Working Docs, and Agent thread RPCs without self-echo while keeping external watcher events delivered to every tab." },
+		{ cat: "concurrency", tag: "Multi-tab & async races", sev: "P1", area: "W1 · Debugger & Shell Chrome", title: "Same-Primary resets & concurrent breakpoint renames raced in-flight RPCs and modals", desc: "A slow 401 health check could wipe a newly switched server token, pathChanges.renamed raced breakpoint clear vs set, and QuickPick/Menu/closeTab flows survived same-Primary resets.", ratchet: "Serialized clear-before-set on pathChanges.renamed, keyed secret invalidation to URL+token identity, and gated QuickPick, FileBrowser, Menu, goAlong, and tab-close commands on workspaceResetEpoch()." },
+		{ cat: "concurrency", tag: "Multi-tab & async races", sev: "P1", area: "W3 · Blocks, Graph & Plans", title: "Peer fileChanged could overwrite live inline block edits or stale Plan fields", desc: "External or peer saves while editing a block inline or typing in Plan Assistant / DraftAnswerInput could clobber user input, while multi-turn plan prompts lacked a per-turn paid-model guard.", ratchet: "Added hasInlineEditDrifted, createPlanDocTicker active-edit preservation, createPaidTurnGuard across multi-turn plan sessions, and stale-epoch loop guards." },
+
+		{ cat: "platform", tag: "Cross-OS, IME & 3-OS CI", sev: "P1", area: "W4 · Terminal & Shell", title: "POSIX pipe fallback leaked grandchild processes & 580px bottom bar clipped DEBUG CONSOLE", desc: "No-python3 piped shells spawned without detached PGID left grandchild processes alive after kill, and the bottom tab bar wrapped only at 360px—clipping DEBUG CONSOLE between 521px and 580px.", ratchet: "Detached POSIX piped shells into their own PGID with process.kill(-pid) cleanup, capped TerminalManager.write() at 256 KiB UTF-8, and raised the terminal bottom-bar container query to 580px (verified across 26 widths)." },
+		{ cat: "platform", tag: "Cross-OS, IME & 3-OS CI", sev: "P1", area: "W1–W4 · All Editors & Panels", title: "IME composition commits & hardcoded Ctrl labels broke CJK input and macOS ergonomics", desc: "Enter/Escape/Alt shortcuts fired mid-IME composition across TableView, FilterBox, Markdown, Blocks/Graph, Plans, Reference, and Terminal; tooltips hardcoded Ctrl/Alt on macOS.", ratchet: "Guarded isImeComposing (isComposing || keyCode === 229) across every interactive keyboard handler and switched shortcut hints to dynamic displayKeyForPlatform() / tableModKeyLabel() / planKeysForPlatform()." },
+		{ cat: "platform", tag: "Cross-OS, IME & 3-OS CI", sev: "P2", area: "W2–W4 · Windows CI", title: "Windows 8.3 RUNNER~1 short paths & \\ vs / mock URIs diverged from resolveRealPath()", desc: "Plain realpathSync(mkdtempSync(...)) preserved 8.3 short paths on GitHub Windows runners while resolveRealPath() used realpathSync.native, and join(\"/ws\", ...) broke Monaco file:// URI round-trips.", ratchet: "Standardized realpathSync.native(mkdtempSync(...)) across backend tests and aligned synthetic URI paths across Windows and POSIX." },
+		{ cat: "platform", tag: "Cross-OS, IME & 3-OS CI", sev: "P2", area: "W2–W3 · Alphabetical CI", title: "Undisposed .plan.json models, 15ms RPC sleeps & macOS FSEvents setup noise flaked CI", desc: "Undisposed Monaco models leaked trackPlan timers into later alphabetical test files, 15ms fixed sleeps raced 2-step WebSocket RPCs on macOS runners, and FSEvents delivered pre-watch Init.ssl late.", ratchet: "Disposed all models in setup/afterAll before documents.clear(), replaced fixed sleeps with bounded RPC polls, and filtered pre-watch FSEvents setup fixtures." }
+	];
+
+	const filterBtns = Array.from(document.querySelectorAll("#bugFilters .tab-btn"));
+	const bugList = document.getElementById("bugList");
+	const renderBugs = (filter) => {
+		filterBtns.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.filter === filter)));
+		const shown = filter === "all" ? bugs : bugs.filter((b) => b.cat === filter);
+		bugList.innerHTML = shown.map((b) => `
+			<div class="bug-card">
+				<div class="bug-card-body">
+					<div class="bug-meta">
+						<span class="${b.sev === "P0" ? "pill-danger" : b.sev === "P1" ? "adr" : "pill-warn"}">${b.sev}</span>
+						<span>${b.tag}</span>
+						<span>&middot;</span>
+						<span>${b.area}</span>
+					</div>
+					<h4>${b.title}</h4>
+					<p>${b.desc}</p>
+				</div>
+				<div class="bug-ratchet"><strong>Ratchet:</strong> ${b.ratchet}</div>
+			</div>
+		`).join("");
+	};
+	filterBtns.forEach((b) => b.addEventListener("click", () => renderBugs(b.dataset.filter)));
+	renderBugs("all");
+})();
+</script>
+</body>
+</html>

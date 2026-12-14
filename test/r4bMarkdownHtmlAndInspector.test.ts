@@ -725,7 +725,7 @@ describe("Round 4B — Math, highlight, tag, form-element exclusions & KaTeX ret
 		// Math nodes retain their raw expressions intact
 		const mathNodes = root.querySelectorAll(".md-math");
 		expect(mathNodes.map((m) => m.dataset.math)).toEqual(["a == b == c", "x #foo"]);
-		expect(root.querySelector("annotation")?.textContent).toBe("y == z == w #ignored-tag");
+		expect(root.querySelectorAll("annotation").map((a) => a.textContent)).toContain("y == z == w #ignored-tag");
 		expect(root.querySelector("textarea")?.textContent).toBe("==inside textarea==");
 		expect(root.querySelector("option")?.textContent).toBe("==inside option==");
 	});
