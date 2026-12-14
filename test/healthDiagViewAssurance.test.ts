@@ -113,8 +113,17 @@ const fakeModels = new Map<string, FakeModel>();
 const recordedMarkers = new Map<string, any[]>();
 
 const makeUri = (scheme: string, fsPath: string) => {
+	if (scheme === "file") {
+		const parsed = RealMonacoUri.file(fsPath);
+		return {
+			scheme: parsed.scheme,
+			fsPath: parsed.fsPath,
+			path: parsed.path,
+			toString: () => parsed.toString(),
+		};
+	}
 	const normalized = fsPath.replace(/\\/g, "/");
-	const raw = scheme === "file" ? `file://${normalized.startsWith("/") ? "" : "/"}${normalized}` : `${scheme}:${fsPath}`;
+	const raw = `${scheme}:${fsPath}`;
 	return { scheme, fsPath, path: normalized, toString: () => raw };
 };
 // Delegate parsing to real Monaco URI.parse so tolerant %XX / malformed %ZZ decoding matches production identically (C3P3-D5).

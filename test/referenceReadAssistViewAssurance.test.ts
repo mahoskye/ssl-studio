@@ -245,6 +245,8 @@ async function captureSolidDiagnostics(fn: () => void | Promise<void>): Promise<
 }
 
 async function startLiveSessionForTest(caps: Record<string, any> = { experimental: { ssl: { lexicalTokens: 1 } } }, root = "/ws/app") {
+	const hadOwnReq = Object.prototype.hasOwnProperty.call(session.client, "request");
+	const hadOwnNotif = Object.prototype.hasOwnProperty.call(session.client, "notify");
 	const origReq = session.client.request;
 	const origNotif = session.client.notify;
 	const sent: { method: string; params: any }[] = [];
@@ -263,8 +265,10 @@ async function startLiveSessionForTest(caps: Record<string, any> = { experimenta
 	return {
 		sent,
 		restore: () => {
-			(session.client as any).request = origReq;
-			(session.client as any).notify = origNotif;
+			if (hadOwnReq) (session.client as any).request = origReq;
+			else delete (session.client as any).request;
+			if (hadOwnNotif) (session.client as any).notify = origNotif;
+			else delete (session.client as any).notify;
 		},
 	};
 }
@@ -2288,9 +2292,9 @@ describe("Cycle 3 Ratchet — URL/XSS hardening, secret redaction, malformed LSP
 			name: "redact",
 			folders: [{ path: "/ws/redact", name: "redact", primary: true, readOnly: false }],
 		});
-		const live = await startLiveSessionForTest(undefined, "/ws/redact");
 		const origReq = session.request;
-		const origNotif = session.client.notify;
+		const hadOwnReq = Object.prototype.hasOwnProperty.call(session, "request");
+		const live = await startLiveSessionForTest(undefined, "/ws/redact");
 		let dispose!: () => void;
 		try {
 			(session.client as any).notify = () => {};
@@ -2311,17 +2315,16 @@ describe("Cycle 3 Ratchet — URL/XSS hardening, secret redaction, malformed LSP
 			expect(refErr).not.toContain("sk-proj-abcdefghijklmnopqrstuvwxyz1234");
 		} finally {
 			dispose?.();
+			if (hadOwnReq) (session as any).request = origReq;
+			else delete (session as any).request;
 			live.restore();
-			(session as any).request = origReq;
-			(session.client as any).notify = origNotif;
 		}
 	});
 
 	test("C3-3 (session): lexicalTokens, nameTokens & scratchLexical survive malformed non-array LSP payloads [REQ-16] [REQ-17] [CTR-08] [ERR-08]", async () => {
-		const live = await startLiveSessionForTest();
 		const origReq = session.request;
-		const origClientReq = session.client.request;
-		const origNotif = session.client.notify;
+		const hadOwnReq = Object.prototype.hasOwnProperty.call(session, "request");
+		const live = await startLiveSessionForTest();
 		try {
 			const model = makeFakeModel("/ws/Malformed.ssl", "/* a;\nORDERS := 1;", "ssl");
 			(session as any).versions.set(model.uri.toString(), 1);
@@ -2362,10 +2365,9 @@ describe("Cycle 3 Ratchet — URL/XSS hardening, secret redaction, malformed LSP
 				{ kind: "comment", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } } },
 			]);
 		} finally {
+			if (hadOwnReq) (session as any).request = origReq;
+			else delete (session as any).request;
 			live.restore();
-			(session as any).request = origReq;
-			(session.client as any).request = origClientReq;
-			(session.client as any).notify = origNotif;
 		}
 	});
 
@@ -2375,9 +2377,9 @@ describe("Cycle 3 Ratchet — URL/XSS hardening, secret redaction, malformed LSP
 			name: "malformed-ref",
 			folders: [{ path: "/ws/malformed-ref", name: "malformed-ref", primary: true, readOnly: false }],
 		});
-		const live = await startLiveSessionForTest(undefined, "/ws/malformed-ref");
 		const origReq = session.request;
-		const origNotif = session.client.notify;
+		const hadOwnReq = Object.prototype.hasOwnProperty.call(session, "request");
+		const live = await startLiveSessionForTest(undefined, "/ws/malformed-ref");
 		let dispose!: () => void;
 		try {
 			(session.client as any).notify = () => {};
@@ -2412,9 +2414,9 @@ describe("Cycle 3 Ratchet — URL/XSS hardening, secret redaction, malformed LSP
 			expect(out).not.toContain("[object Object]");
 		} finally {
 			dispose?.();
+			if (hadOwnReq) (session as any).request = origReq;
+			else delete (session as any).request;
 			live.restore();
-			(session as any).request = origReq;
-			(session.client as any).notify = origNotif;
 		}
 	});
 

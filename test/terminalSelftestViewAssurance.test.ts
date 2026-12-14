@@ -6,12 +6,13 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createRoot, flush } from "solid-js";
+import { createRoot, createSignal, flush } from "solid-js";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { MENU_BAR } from "../src/shared/menuBar";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import { DEFAULT_SETTINGS, type Workspace } from "../src/shared/protocol";
 import type { TerminalInfo, TerminalProfile } from "../src/shared/terminal";
+import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import darkClassic from "../src/view/themes/studio-dark.json";
 import lightClassic from "../src/view/themes/studio-light.json";
 
@@ -568,6 +569,28 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 	}),
 }));
 
+// Isolate dialogs.tsx against other test files' mock.module("../src/view/dialogs.tsx") stubs
+// using the real FIFO DialogQueue so cross-file test order on Linux/macOS/Windows stays deterministic.
+const [termDialogOverlay, setTermDialogOverlay] = createSignal<DialogOverlay | null>(null);
+const termDialogQueue = DialogQueue.unified(setTermDialogOverlay);
+const termCurrentDialogOverlay = () => termDialogOverlay();
+const termFinishDialogOverlay = (overlay: DialogOverlay, value: any) => termDialogQueue.finishOverlay(overlay, value);
+function installTerminalDialogsMock() {
+	mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), () => ({
+		currentDialogOverlay: termCurrentDialogOverlay,
+		finishDialogOverlay: termFinishDialogOverlay,
+		ask: (title: string, value = "", options?: { secret?: boolean }) => termDialogQueue.ask(title, value, options),
+		choose: (title: string, buttons: string[], options: { danger?: string; details?: Record<string, string> } = {}) =>
+			termDialogQueue.choose(title, buttons, options),
+		quickPick: (options: any) => (options?.canPickMany ? termDialogQueue.quickPickMany(options) : termDialogQueue.quickPick(options)),
+		quickPickMany: (options: any) => termDialogQueue.quickPickMany(options),
+		browseWorkspaceFile: (options: any) => termDialogQueue.browseWorkspaceFile({ ...options, exclude: new Set(options?.exclude ?? []) }),
+		Dialogs: () => null,
+		FileBrowserModal: () => null,
+	}));
+}
+installTerminalDialogsMock();
+
 // Dynamically import project modules AFTER shims are installed
 const { connect, disconnectForTest } = await import("../src/view/backend");
 const stateMod = await import("../src/view/state");
@@ -575,7 +598,6 @@ const { closeReview } = await import("../src/view/editor/Review");
 const menuBarMod = await import("../src/view/MenuBar");
 const commandsMod = await import("../src/view/commands");
 const keysMod = await import("../src/view/keys");
-const dialogsMod = await import("../src/view/dialogs");
 const termMod = await import("../src/view/panels/Terminal");
 const { errors: selftestErrors } = await import("../src/view/errors");
 const selftestMod = await import("../src/view/selftest");
@@ -617,6 +639,7 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 	});
 
 	beforeEach(() => {
+		installTerminalDialogsMock();
 		closeReview();
 		stateMod.documents.clear();
 		stateMod.forgetKeptRecord();
@@ -1904,10 +1927,10 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		const t4 = (await termMod.createTerminal("bash", "orig"))!;
 		const renameP1 = termMod.renameTerminal(t4.id);
 		flush();
-		const req1 = dialogsMod.currentDialogOverlay();
+		const req1 = termCurrentDialogOverlay();
 		expect(req1?.kind).toBe("dialog");
 		termMod.resetAllTerminalViews();
-		dialogsMod.finishDialogOverlay(req1!, { button: "OK", value: "StaleRename" });
+		termFinishDialogOverlay(req1!, { button: "OK", value: "StaleRename" });
 		await renameP1;
 		flush();
 		expect(termMod.terminalCount()).toBe(0);
@@ -1915,9 +1938,9 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		const t5 = (await termMod.createTerminal("bash", "clean"))!;
 		const renameP2 = termMod.renameTerminal(t5.id);
 		flush();
-		const req2 = dialogsMod.currentDialogOverlay();
+		const req2 = termCurrentDialogOverlay();
 		expect(req2?.kind).toBe("dialog");
-		dialogsMod.finishDialogOverlay(req2!, { button: "OK", value: "build\n\x1b[31m\u009b2J" });
+		termFinishDialogOverlay(req2!, { button: "OK", value: "build\n\x1b[31m\u009b2J" });
 		await renameP2;
 		flush();
 		const profileItems = termMod.buildTerminalProfileMenuItems();
