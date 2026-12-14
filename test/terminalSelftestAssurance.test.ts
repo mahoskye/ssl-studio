@@ -35,10 +35,12 @@ import {
 	systemPrefersDark,
 } from "../src/bun/system";
 import {
+	collectPosixDescendantTargets,
 	detectShellProfiles,
 	FLUSH_INTERVAL_MS,
 	FLUSH_MAX_CHARS,
 	MAX_TERMINALS,
+	parsePosixProcessTable,
 	TerminalManager,
 } from "../src/bun/terminal";
 import { startWebHost } from "../src/bun/web";
@@ -1469,6 +1471,40 @@ describe("Integrated Terminal & Self-Test — Cycle 3 Adversarial Ratchets", () 
 	});
 
 	test("[REQ-02][CTR-03][ERR-04][ERR-05] C3-D4: POSIX piped-fallback (forcePipe) creates its own PGID and reaps background child processes on kill/disposeAll", async () => {
+		// Pure cross-platform verification of POSIX process-tree discovery & self-PGID guard
+		const table = parsePosixProcessTable([
+			"    PID    PPID    PGID",
+			"      1       0       1",
+			"   1000     500    1000", // self (Bun)
+			"   2000    1000    2000", // detached shell leader
+			"   2001    2000    2000", // direct background child in shell PGID
+			"   2002    2000    2002", // job-control child in its own PGID
+			"   2003    2002    2002", // grandchild in job-control PGID
+			"   3000    1000    1000", // non-detached child sharing self PGID
+			"   3001    3000    1000", // grandchild under non-detached child
+			"   4001       1    4000", // orphaned child of already-exited detached leader 4000
+		].join("\n"));
+		expect(table).toHaveLength(9);
+
+		// Detached leader + normal child + job-control child + grandchild
+		const detached = collectPosixDescendantTargets(table, 2000, 1000);
+		expect(detached.pgids).toEqual([2000, 2002]);
+		expect(detached.pids).toEqual([2001, 2002, 2003]);
+
+		// Non-detached child sharing selfPgid (1000): NEVER targets -1000, still collects descendant PIDs
+		const sharedGroup = collectPosixDescendantTargets(table, 3000, 1000);
+		expect(sharedGroup.pgids).toEqual([]);
+		expect(sharedGroup.pids).toEqual([3001]);
+
+		// Exited leader (4000) with surviving process in PGID 4000
+		const orphanGroup = collectPosixDescendantTargets(table, 4000, 1000);
+		expect(orphanGroup.pgids).toEqual([4000]);
+		expect(orphanGroup.pids).toEqual([4001]);
+
+		// Self-protection: rootPid === selfPid or <= 1 returns empty targets
+		expect(collectPosixDescendantTargets(table, 1000, 1000)).toEqual({ rootPgid: null, pids: [], pgids: [] });
+		expect(collectPosixDescendantTargets(table, 1, 1000)).toEqual({ rootPgid: null, pids: [], pgids: [] });
+
 		if (process.platform === "win32") return;
 		const dir = makeTempDir("ssl-c3-d4-");
 		let out = "";

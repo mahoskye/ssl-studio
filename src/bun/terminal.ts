@@ -463,6 +463,144 @@ function wrapPosixDetachedPipe(child: ChildProcessByStdio<Writable, Readable, Re
 	};
 }
 
+export type PosixProcessRow = { pid: number; ppid: number; pgid: number };
+
+/** Parses `ps -e -o pid,ppid,pgid` output across GNU (Linux) and BSD (macOS) userlands. */
+export function parsePosixProcessTable(output: string): PosixProcessRow[] {
+	const rows: PosixProcessRow[] = [];
+	for (const line of output.split(/\r?\n/)) {
+		const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line);
+		if (!m) continue;
+		const pid = Number(m[1]);
+		const ppid = Number(m[2]);
+		const pgid = Number(m[3]);
+		if (pid > 0 && ppid >= 0 && pgid >= 0) {
+			rows.push({ pid, ppid, pgid });
+		}
+	}
+	return rows;
+}
+
+/**
+ * Walks a POSIX process snapshot to find every descendant PID and safe non-self PGID owned by
+ * `rootPid` (including background children moved into job-control groups or when the runtime
+ * left `rootPid` in the parent's PGID). Never targets `pid <= 1`, `selfPid`, or `selfPgid`.
+ */
+export function collectPosixDescendantTargets(
+	rows: readonly PosixProcessRow[],
+	rootPid: number,
+	selfPid: number,
+): { rootPgid: number | null; pids: number[]; pgids: number[] } {
+	if (!Number.isInteger(rootPid) || rootPid <= 1 || rootPid === selfPid) {
+		return { rootPgid: null, pids: [], pgids: [] };
+	}
+	const selfPgid = rows.find((r) => r.pid === selfPid)?.pgid ?? null;
+	const rootRow = rows.find((r) => r.pid === rootPid);
+	const rootPgid = rootRow ? rootRow.pgid : null;
+
+	const byParent = new Map<number, PosixProcessRow[]>();
+	for (const row of rows) {
+		let list = byParent.get(row.ppid);
+		if (!list) {
+			list = [];
+			byParent.set(row.ppid, list);
+		}
+		list.push(row);
+	}
+
+	const visited = new Set<number>([rootPid]);
+	const queue: number[] = [rootPid];
+	const pids: number[] = [];
+	const pgidSet = new Set<number>();
+
+	const canSignalRootGroup =
+		(selfPgid === null || rootPid !== selfPgid) &&
+		(rootPgid === rootPid || rows.some((r) => r.pgid === rootPid && r.pid !== selfPid && r.pid > 1));
+	if (canSignalRootGroup) {
+		pgidSet.add(rootPid);
+		// Also seed any orphaned process still belonging to rootPid's process group.
+		for (const row of rows) {
+			if (row.pgid === rootPid && row.pid !== rootPid && row.pid !== selfPid && row.pid > 1 && !visited.has(row.pid)) {
+				visited.add(row.pid);
+				pids.push(row.pid);
+				queue.push(row.pid);
+			}
+		}
+	}
+
+	while (queue.length > 0) {
+		const current = queue.shift()!;
+		const children = byParent.get(current);
+		if (!children) continue;
+		for (const child of children) {
+			if (visited.has(child.pid)) continue;
+			visited.add(child.pid);
+			if (child.pid <= 1 || child.pid === selfPid) continue;
+			pids.push(child.pid);
+			if (child.pgid === child.pid && child.pgid > 1 && (selfPgid === null || child.pgid !== selfPgid)) {
+				pgidSet.add(child.pgid);
+			}
+			queue.push(child.pid);
+		}
+	}
+
+	return { rootPgid, pids, pgids: [...pgidSet] };
+}
+
+function snapshotPosixTree(rootPid: number): { rootPgid: number | null; pids: number[]; pgids: number[] } {
+	if (process.platform === "win32" || !Number.isInteger(rootPid) || rootPid <= 1 || rootPid === process.pid) {
+		return { rootPgid: null, pids: [], pgids: [] };
+	}
+	try {
+		const psBin = Bun.which("ps") ?? "/bin/ps";
+		const res = Bun.spawnSync([psBin, "-e", "-o", "pid,ppid,pgid"], { stdout: "pipe", stderr: "ignore" });
+		if (res.exitCode === 0 && res.stdout) {
+			const text = new TextDecoder().decode(res.stdout);
+			return collectPosixDescendantTargets(parsePosixProcessTable(text), rootPid, process.pid);
+		}
+	} catch {
+		// Fall back to direct group signaling below when `ps` is unavailable.
+	}
+	return { rootPgid: rootPid, pids: [], pgids: [rootPid] };
+}
+
+function signalPosixTargets(pgids: Iterable<number>, pids: Iterable<number>, signal: "SIGTERM" | "SIGKILL"): void {
+	for (const pgid of pgids) {
+		try {
+			process.kill(-pgid, signal);
+		} catch {
+			// Process group already exited.
+		}
+	}
+	for (const dpid of [...pids].reverse()) {
+		try {
+			process.kill(dpid, signal);
+		} catch {
+			// Descendant already exited.
+		}
+	}
+}
+
+function anyPosixTargetAlive(pgids: Iterable<number>, pids: Iterable<number>): boolean {
+	for (const pgid of pgids) {
+		try {
+			process.kill(-pgid, 0);
+			return true;
+		} catch {
+			// Group gone.
+		}
+	}
+	for (const dpid of pids) {
+		try {
+			process.kill(dpid, 0);
+			return true;
+		} catch {
+			// Process gone.
+		}
+	}
+	return false;
+}
+
 type ManagedSession = {
 	info: TerminalInfo;
 	proc: ProcessHandle;
@@ -693,13 +831,22 @@ export class TerminalManager {
 			session.flushTimer = undefined;
 		}
 		session.pendingText = "";
+		const proc = session.proc;
+		const pid = proc.pid;
+		// Snapshot POSIX descendants BEFORE closing stdin or signaling the shell so children cannot
+		// reparent to PID 1 before we discover them (handles macOS/BSD job groups & runtime PGID quirks).
+		const trackedPids = new Set<number>();
+		const trackedPgids = new Set<number>();
+		if (session.posixGroup && typeof pid === "number" && pid > 0) {
+			const snap = snapshotPosixTree(pid);
+			for (const p of snap.pids) trackedPids.add(p);
+			for (const g of snap.pgids) trackedPgids.add(g);
+		}
 		try {
 			session.proc.endStdin();
 		} catch {
 			// Already closed.
 		}
-		const proc = session.proc;
-		const pid = proc.pid;
 		if (process.platform === "win32" && typeof pid === "number" && pid > 0) {
 			try {
 				const killer = Bun.spawn(windowsKillTreeCommand(pid), { stdout: "ignore", stderr: "ignore" });
@@ -709,11 +856,7 @@ export class TerminalManager {
 			}
 		}
 		if (session.posixGroup && typeof pid === "number" && pid > 0) {
-			try {
-				process.kill(-pid, "SIGTERM");
-			} catch {
-				// Group may already be gone; fall back to direct kill below.
-			}
+			signalPosixTargets(trackedPgids, trackedPids, "SIGTERM");
 		}
 		try {
 			proc.kill("SIGTERM");
@@ -723,11 +866,12 @@ export class TerminalManager {
 		const grace = this.options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
 		const timer = setTimeout(() => {
 			if (session.posixGroup && typeof pid === "number" && pid > 0) {
-				try {
-					process.kill(-pid, "SIGKILL");
-				} catch {
-					// Group already exited.
+				if (proc.exitCode === null) {
+					const refreshed = snapshotPosixTree(pid);
+					for (const p of refreshed.pids) trackedPids.add(p);
+					for (const g of refreshed.pgids) trackedPgids.add(g);
 				}
+				signalPosixTargets(trackedPgids, trackedPids, "SIGKILL");
 			}
 			if (proc.exitCode === null) {
 				try {
@@ -740,13 +884,8 @@ export class TerminalManager {
 		if (typeof timer === "object" && "unref" in timer) timer.unref();
 		void proc.exited.finally(() => {
 			if (session.posixGroup && typeof pid === "number" && pid > 0) {
-				try {
-					// Only clear early if no background grandchild still occupies the process group.
-					process.kill(-pid, 0);
-					return;
-				} catch {
-					// Process group is completely reaped.
-				}
+				// Only clear early if no tracked process group or descendant still survives.
+				if (anyPosixTargetAlive(trackedPgids, trackedPids)) return;
 			}
 			clearTimeout(timer);
 		});

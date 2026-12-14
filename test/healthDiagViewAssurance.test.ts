@@ -810,7 +810,7 @@ describe("Health safe repair helpers, Problems scopedCounts/dedup, Outline colla
 		]);
 		expect(bulk.checks).toBe(1);
 		expect(bulk.guessed).toBe(1);
-		expect(bulk.byPath.get("/ws/docs/SPEC.md")?.mends).toHaveLength(1); // only moved, never guessed!
+		expect(bulk.byPath.get(canonical("/ws/docs/SPEC.md"))?.mends).toHaveLength(1); // only moved, never guessed!
 	});
 
 	test("Problems problemPath, problemDedupKey, problemRowKey, counts & scopedCounts preserve untitled URIs and track active vs project [REQ-08] [REQ-09] [REQ-12] [CTR-08]", () => {
