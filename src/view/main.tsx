@@ -15,6 +15,7 @@ import { syncWorkspaceThreads } from "./agent/store";
 import { flushDebugPersistedState, hydrateActiveDebugSession, syncDebugWorkspace } from "./debug/store";
 import { canonical, keepUnsavedOnLeave, loadProject, loadRecentFilesForWorkspace, loadSettings, log, notify, notSavedText, refreshRecentFolders, reloadWithoutTabs, restoreTabs, saveAllUnasked, setState, state, unsavedPaths, workspaceKey } from "./state";
 import { applyFonts, applyTheme, resolveTheme, shapeEditorMenus } from "./themes/themes";
+import { redactSecrets } from "../shared/redact";
 import { errors } from "./errors";
 
 export { errors };
@@ -30,10 +31,12 @@ export { errors };
  * used to raise "Something went wrong" over work that had gone right.
  */
 function uncaught(reason: unknown) {
-	const text = String((reason as any)?.message ?? reason ?? "");
-	if (!text || /^cancel{1,2}ed$/i.test(text) || (reason as any)?.name === "Canceled" || /^ResizeObserver loop/.test(text) || /^no diff result available/i.test(text)) return;
+	const raw = String((reason as any)?.message ?? reason ?? "");
+	if (!raw || /^cancel{1,2}ed$/i.test(raw) || (reason as any)?.name === "Canceled" || /^ResizeObserver loop/.test(raw) || /^no diff result available/i.test(raw)) return;
+	const text = redactSecrets(raw);
+	const stack = (reason as any)?.stack ? redactSecrets(String((reason as any).stack)) : "";
 	errors.push(text);
-	log(`uncaught: ${text}${(reason as any)?.stack ? `\n${(reason as any).stack}` : ""}`);
+	log(`uncaught: ${text}${stack ? `\n${stack}` : ""}`);
 	notify(`Something went wrong: ${text}`, "error");
 }
 
@@ -98,7 +101,7 @@ async function start() {
 				fallback={(err, reset) => {
 					const message = () => {
 						const e = err();
-						return e instanceof Error ? e.message : String(e ?? "Unknown error");
+						return redactSecrets(e instanceof Error ? e.message : String(e ?? "Unknown error"));
 					};
 					// "Save all" answers on the card itself. The notices and the dialogs are part of what the card stands in
 					// place of: a save that failed said nothing here, and a file that needs a question (changed on disk,
@@ -110,7 +113,7 @@ async function start() {
 						try {
 							setOutcome(notSavedText(await saveAllUnasked()));
 						} catch (e) {
-							setOutcome(`Not saved: ${e instanceof Error ? e.message : String(e)}`);
+							setOutcome(redactSecrets(`Not saved: ${e instanceof Error ? e.message : String(e)}`));
 						} finally {
 							setSaving(false);
 						}
@@ -188,6 +191,8 @@ async function start() {
 }
 
 start().catch((e) => {
-	document.body.textContent = `SSL Studio failed to start: ${e?.message ?? e}`;
-	console.error(`SSL Studio failed to start: ${e?.message ?? e}`, e?.stack);
+	const msg = redactSecrets(String(e?.message ?? e));
+	const stack = e?.stack ? redactSecrets(String(e.stack)) : undefined;
+	document.body.textContent = `SSL Studio failed to start: ${msg}`;
+	console.error(`SSL Studio failed to start: ${msg}`, stack);
 });

@@ -6,10 +6,16 @@ import { LEGEND, onSemanticThemeChange, refreshSemanticTokens, translateTokens }
 import { backend, on } from "../backend";
 import { LspClient } from "./client";
 import { applyTextEdits, FORMAT_WHOLE_UP_TO, formattedParts, selectedLines, smallEdits, trimEdit, typedLead } from "./edits";
-import { decodeNameTokens, isDataSourceName, type LexToken, type NameToken } from "../../shared/lexicalTokens";
+import { decodeNameTokens, isDataSourceName, sanitizeLexTokens, type LexToken, type NameToken } from "../../shared/lexicalTokens";
 import { isSqlLanguage } from "../../shared/format";
 import { splitLogLines } from "../../shared/outputChannels";
-import { baseName } from "../../shared/paths";
+import { baseName, hasControlChars, hasDotGitSegment, hasScratchSegment } from "../../shared/paths";
+
+/** Normalizes any raw LSP diagnostic severity into the valid 1..4 enum (defaulting invalid values to 1 = Error). */
+export function normalizeSeverity(raw: unknown): 1 | 2 | 3 | 4 {
+	if (raw === 1 || raw === 2 || raw === 3 || raw === 4) return raw;
+	return 1;
+}
 
 export type Diagnostic = {
 	uri: string;
@@ -52,18 +58,98 @@ const LSP_MARKER_OWNER = "starlims-lsp";
 /** starlims-lsp answers a symbol search with at most this many symbols (`maxSymbolResults`), open documents included. */
 export const WORKSPACE_SYMBOL_CAP = 500;
 export type WorkspaceSymbol = { name: string; kind: number; containerName?: string; location: { uri: string; range: Range } };
-/** The copies the app has the server read for a moment, under `.ssl-studio/`. */
-const isScratchUri = (uri: string) => {
-	try {
-		return /\/\.ssl-studio\//.test(decodeURIComponent(uri));
-	} catch {
-		return /\/\.ssl-studio\//.test(uri);
+const ALLOWED_URI_SCHEME_RE = /^(?:file|untitled):/i;
+
+function safeDecodeUri(uri: string): string {
+	let cur = uri;
+	for (let i = 0; i < 3; i++) {
+		const next = cur.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+			try {
+				return decodeURIComponent(seq);
+			} catch {
+				// Invalid UTF-8 byte run (e.g. %FF%00): decode ASCII-range bytes so %00/%2e never hide behind %FF.
+				return seq.replace(/%[0-9A-Fa-f]{2}/g, (b) => {
+					const code = parseInt(b.slice(1), 16);
+					return code < 0x80 ? String.fromCharCode(code) : b;
+				});
+			}
+		});
+		if (next === cur) break;
+		cur = next;
 	}
-};
+	return cur;
+}
+
+/** The copies the app has the server read for a moment, under `.ssl-studio/` (case-insensitive, percent-decoded & Win32 segment-normalized). */
+export function isScratchUri(uri: string): boolean {
+	if (!uri) return false;
+	if (hasScratchSegment(uri)) return true;
+	const decoded = safeDecodeUri(uri);
+	if (hasScratchSegment(decoded)) return true;
+	try {
+		const parsed = monaco.Uri.parse(uri);
+		return (
+			hasScratchSegment(parsed.path) ||
+			hasScratchSegment(parsed.fsPath) ||
+			hasScratchSegment(safeDecodeUri(parsed.path)) ||
+			hasScratchSegment(safeDecodeUri(parsed.fsPath))
+		);
+	} catch {
+		return false;
+	}
+}
+
+/** True when a document/diagnostic URI uses an allowed local scheme (`file:` or `untitled:`) with no raw or decoded control characters. */
+export function isAllowedDocumentUri(uri: string): boolean {
+	if (typeof uri !== "string" || !uri || hasControlChars(uri)) return false;
+	if (!ALLOWED_URI_SCHEME_RE.test(uri)) return false;
+	const decoded = safeDecodeUri(uri);
+	if (hasControlChars(decoded)) return false;
+	try {
+		const parsed = monaco.Uri.parse(uri);
+		if (
+			hasControlChars(parsed.path) ||
+			hasControlChars(parsed.fsPath) ||
+			hasControlChars(safeDecodeUri(parsed.path)) ||
+			hasControlChars(safeDecodeUri(parsed.fsPath))
+		) {
+			return false;
+		}
+	} catch {
+		return false;
+	}
+	return true;
+}
+
+/** True when a URI points into `.git` metadata (raw, percent-decoded, or parsed fsPath). */
+export function isGitDocumentUri(uri: string): boolean {
+	if (!uri) return false;
+	if (hasDotGitSegment(uri)) return true;
+	const decoded = safeDecodeUri(uri);
+	if (hasDotGitSegment(decoded)) return true;
+	try {
+		const parsed = monaco.Uri.parse(uri);
+		return (
+			hasDotGitSegment(parsed.path) ||
+			hasDotGitSegment(parsed.fsPath) ||
+			hasDotGitSegment(safeDecodeUri(parsed.path)) ||
+			hasDotGitSegment(safeDecodeUri(parsed.fsPath))
+		);
+	} catch {
+		return false;
+	}
+}
+
+/** True when a URI may surface in Problems, diagnostics, or workspace symbol listings. */
+export function isSafeDiagnosticUri(uri: string): boolean {
+	return isAllowedDocumentUri(uri) && !isScratchUri(uri) && !isGitDocumentUri(uri);
+}
+
 const SCRATCH_EXT = /(\.(?:ssl|srvscr|ds)\.txt|\.[A-Za-z0-9]+)$/i;
 const diagnosticsByOwner = new Map<string, Map<string, Diagnostic[]>>();
 
 function setOwnerDiagnostics(uri: string, owner: string, list: Diagnostic[] | null) {
+	if (!isAllowedDocumentUri(uri)) return;
 	let byOwner = diagnosticsByOwner.get(uri);
 	if (list === null) {
 		if (byOwner) {
@@ -80,14 +166,14 @@ function setOwnerDiagnostics(uri: string, owner: string, list: Diagnostic[] | nu
 	const current = diagnosticsByOwner.get(uri);
 	if (!current || !current.size) {
 		setDiagnostics((s) => {
-			delete s[uri];
+			if (Object.hasOwn(s, uri)) delete s[uri];
 		});
 		return;
 	}
 	const merged: Diagnostic[] = [];
 	for (const items of current.values()) for (const item of items) merged.push({ ...item });
 	setDiagnostics((s) => {
-		if (s[uri]) reconcile(merged, null)(s[uri]);
+		if (Object.hasOwn(s, uri) && s[uri]) reconcile(merged, null)(s[uri]);
 		else s[uri] = merged;
 	});
 }
@@ -122,18 +208,18 @@ export function clearUriDiagnostics(uri: string) {
 /** Findings that come from SSL Studio rather than the server (a plan's check): Problems and markers, under their own owner. */
 export function publishFindings(model: monaco.editor.ITextModel, owner: string, list: Omit<Diagnostic, "uri">[] | null) {
 	const uri = model.uri.toString();
-	if (!list) {
+	if (!list || !isSafeDiagnosticUri(uri)) {
 		setOwnerDiagnostics(uri, owner, null);
 		if (!model.isDisposed()) monaco.editor.setModelMarkers(model, owner, []);
 		return;
 	}
-	const stamped = list.map((d) => ({ ...d, uri }));
+	const stamped: Diagnostic[] = list.map((d) => ({ ...d, severity: normalizeSeverity(d.severity), uri }));
 	setOwnerDiagnostics(uri, owner, stamped);
 	if (!model.isDisposed()) {
 		monaco.editor.setModelMarkers(
 			model,
 			owner,
-			list.map((d) => ({ startLineNumber: d.line, startColumn: d.column, endLineNumber: d.endLine, endColumn: d.endColumn, severity: markerSeverity[d.severity] ?? monaco.MarkerSeverity.Info, message: d.message, code: d.code, source: d.source })),
+			stamped.map((d) => ({ startLineNumber: d.line, startColumn: d.column, endLineNumber: d.endLine, endColumn: d.endColumn, severity: markerSeverity[d.severity] ?? monaco.MarkerSeverity.Info, message: d.message, code: d.code, source: d.source })),
 		);
 	}
 }
@@ -161,6 +247,8 @@ export class LspSession {
 	ensureModel: (uri: string) => Promise<monaco.editor.ITextModel | null> = async () => null;
 	/** Optional sink for LSP lifecycle & `window/logMessage` entries routed to the Output panel. */
 	onLog: (line: string, level?: "info" | "warn" | "error") => void = () => {};
+	/** Optional batched sink for multi-line LSP messages so bursts commit in a single store update. */
+	onLogBatch?: (lines: string[], level?: "info" | "warn" | "error") => void;
 
 	constructor() {
 		this.client.on("textDocument/publishDiagnostics", (params) => this.publish(params));
@@ -170,7 +258,8 @@ export class LspSession {
 			if (!lines.length) return;
 			const type = Number(params?.type ?? 3);
 			const level = type === 1 ? "error" : type === 2 ? "warn" : "info";
-			for (const line of lines) this.onLog(line, level);
+			if (this.onLogBatch) this.onLogBatch(lines, level);
+			else for (const line of lines) this.onLog(line, level);
 		};
 		this.client.on("window/logMessage", onServerMsg);
 		this.client.on("window/showMessage", onServerMsg);
@@ -368,7 +457,9 @@ export class LspSession {
 		const legend = this.capabilities.semanticTokensProvider?.legend;
 		if (!legend) return null;
 		const result = await this.request("textDocument/semanticTokens/full", { textDocument: { uri: model.uri.toString() } });
-		return result ? translateTokens(result.data ?? [], legend) : null;
+		if (!result || typeof result !== "object") return null;
+		if (result.data !== undefined && !Array.isArray(result.data)) return null;
+		return translateTokens(result.data ?? [], legend);
 	}
 
 	/**
@@ -382,8 +473,9 @@ export class LspSession {
 		const uri = model.uri.toString();
 		if (!((this.versions.get(uri) ?? 0) > 0)) return null;
 		const result = await this.request("ssl/lexicalTokens", { textDocument: { uri } });
-		if (!result || result.version !== this.versions.get(uri)) return null;
-		return result.tokens ?? [];
+		if (!result || typeof result !== "object" || result.version !== this.versions.get(uri)) return null;
+		if (result.tokens === undefined) return [];
+		return sanitizeLexTokens(result.tokens);
 	}
 
 	/** The server's semantic tokens by name, for asking what kind of name a word is. Null as for `lexicalTokens`. */
@@ -395,8 +487,10 @@ export class LspSession {
 		const sent = this.versions.get(uri) ?? 0;
 		if (!(sent > 0)) return null;
 		const result = await this.request("textDocument/semanticTokens/full", { textDocument: { uri } });
-		if (!result || sent !== this.versions.get(uri)) return null;
-		return decodeNameTokens(result.data ?? [], legend);
+		if (!result || typeof result !== "object" || sent !== this.versions.get(uri)) return null;
+		if (result.data === undefined) return [];
+		if (!Array.isArray(result.data)) return null;
+		return decodeNameTokens(result.data, legend);
 	}
 
 	/**
@@ -411,7 +505,9 @@ export class LspSession {
 		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/lexical-${++this.scratchCount}${ending}`).toString();
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
 		try {
-			return (await this.client.request("ssl/lexicalTokens", { textDocument: { uri } }))?.tokens ?? null;
+			const res = await this.client.request("ssl/lexicalTokens", { textDocument: { uri } });
+			const raw = res && typeof res === "object" ? res.tokens : null;
+			return Array.isArray(raw) ? sanitizeLexTokens(raw) : null;
 		} finally {
 			if (this.epoch === myEpoch && this.readyFlag) this.client.notify("textDocument/didClose", { textDocument: { uri } });
 		}
@@ -663,13 +759,16 @@ export class LspSession {
 	}
 
 	private publish(params: { uri: string; diagnostics: any[] }) {
+		if (typeof params?.uri !== "string" || !Array.isArray(params?.diagnostics)) return;
 		const parsedUri = monaco.Uri.parse(params.uri);
 		const uri = parsedUri.toString();
 		// Scratch documents (Reference panel, agent checks) are not the user's files.
-		if (uri.includes("/.ssl-studio/") || parsedUri.path.includes("/.ssl-studio/")) {
+		if (isScratchUri(params.uri) || isScratchUri(uri)) {
 			this.scratchWaiters.get(uri)?.(params.diagnostics);
 			return;
 		}
+		// Reject non-file/untitled schemes and `.git` metadata paths from surfacing in Problems.
+		if (!isAllowedDocumentUri(uri) || isGitDocumentUri(params.uri) || isGitDocumentUri(uri)) return;
 		// A document the server was told is closed: what it found in the edit just before the close comes after it,
 		// and was put back into Problems for a file no longer open, where nothing took it out again.
 		if (!this.tracked.has(uri) && !this.versions.has(uri)) return;
@@ -680,8 +779,8 @@ export class LspSession {
 			column: d.range.start.character + 1,
 			endLine: d.range.end.line + 1,
 			endColumn: d.range.end.character + 1,
-			severity: d.severity ?? 1,
-			message: d.message,
+			severity: normalizeSeverity(d.severity),
+			message: typeof d.message === "string" ? d.message : String(d.message ?? ""),
 			code: d.code == null ? undefined : String(typeof d.code === "object" ? d.code.value : d.code),
 			source: d.source,
 		}));
@@ -697,7 +796,7 @@ export class LspSession {
 					endColumn: d.endColumn,
 					message: d.message,
 					code: d.code,
-					severity: markerSeverity[d.severity]!,
+					severity: markerSeverity[d.severity] ?? monaco.MarkerSeverity.Error,
 					source: d.source,
 				})),
 			);
@@ -751,7 +850,7 @@ export class LspSession {
 		const found = ((await this.request("workspace/symbol", { query })) ?? []) as WorkspaceSymbol[];
 		// The copies the app has the server read for a moment (a format, an indent, a check) are not the user's files:
 		// one open while the list was asked for came back in it.
-		const list = found.filter((symbol) => !isScratchUri(symbol.location?.uri ?? ""));
+		const list = found.filter((symbol) => isSafeDiagnosticUri(symbol.location?.uri ?? ""));
 		return { list, capped: found.length >= WORKSPACE_SYMBOL_CAP };
 	}
 

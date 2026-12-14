@@ -137,26 +137,31 @@ export function ticketAtHand(files: readonly DocFile[], path?: string | null): s
 
 const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const RESERVED_METADATA_DIRS = new Set([".git", ".ssl-studio"]);
+
 /**
  * True when a work-context file attachment is safe to include in a prompt:
  * rejects hidden dotfiles (`.env`, `.npmrc`, `.git/...`, `sub/.env.local`),
- * traversal segments (`..`), NUL bytes, and absolute relative paths.
+ * reserved metadata ancestors (`.git`, `.ssl-studio`), traversal segments (`..`),
+ * ASCII control characters / NUL bytes, and absolute relative paths.
  */
 export function isAllowedWorkAttachment(rel: string, path?: string): boolean {
 	if (typeof rel !== "string") return false;
+	if (CONTROL_CHAR_RE.test(rel)) return false;
 	const trimmed = rel.trim();
-	if (!trimmed || trimmed.includes("\0")) return false;
+	if (!trimmed) return false;
 	const normRel = slashes(trimmed);
 	if (normRel.startsWith("/") || /^[A-Za-z]:/.test(normRel)) return false;
 	const relSegs = normRel.split("/").filter((s) => s.length > 0);
 	if (!relSegs.length || relSegs.some((seg) => seg.startsWith("."))) return false;
 	if (path !== undefined) {
-		if (typeof path !== "string" || !path.trim() || path.includes("\0")) return false;
+		if (typeof path !== "string" || CONTROL_CHAR_RE.test(path) || !path.trim()) return false;
 		const normPath = slashes(path.trim());
 		const pathSegs = normPath.split("/").filter((s) => s.length > 0);
 		if (!pathSegs.length) return false;
 		if (pathSegs[pathSegs.length - 1]!.startsWith(".")) return false;
-		if (pathSegs.some((seg) => seg === "..")) return false;
+		if (pathSegs.some((seg) => seg === ".." || RESERVED_METADATA_DIRS.has(seg.toLowerCase()))) return false;
 	}
 	return true;
 }

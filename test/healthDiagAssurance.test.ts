@@ -5,10 +5,16 @@
 // document outliner (outline.ts), 2-way pairwise knob matrices, seeded FSM &
 // JSON fuzzing, 27-theme WCAG AA contrast, and public repo hygiene (CTR-13).
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { flush } from "solid-js";
-import { tomlProblem } from "../src/bun/project";
+import { Agent, drainStderr, failureText, validateAgentServerUrl } from "../src/bun/agent";
+import { LspProcess } from "../src/bun/lsp";
+import { docAudit, tomlProblem } from "../src/bun/project";
+import { findOpencode } from "../src/bun/tools";
+import { WorkspaceFiles } from "../src/bun/workspace";
+import { checkCodeCitations } from "../src/shared/codeCitations";
 import { contrast, TEXT } from "../src/shared/contrast";
 import type { DocCheck } from "../src/shared/docChecks";
 import { isJsoncPath, jsonProblem } from "../src/shared/jsonCheck";
@@ -30,6 +36,7 @@ import {
 } from "../src/shared/outline";
 import {
 	countOutputByChannel,
+	createRedactedLineStream,
 	filterOutputEntries,
 	formatOutputBoolPref,
 	formatOutputForCopy,
@@ -37,6 +44,8 @@ import {
 	inferOutputLevel,
 	isOutputChannelId,
 	isOutputLevel,
+	MAX_OUTPUT_ENTRIES,
+	MAX_OUTPUT_LINE_CHARS,
 	OUTPUT_CHANNEL_MAP,
 	OUTPUT_CHANNELS,
 	OUTPUT_TIMESTAMPS_KEY,
@@ -44,12 +53,15 @@ import {
 	parseOutputBoolPref,
 	sanitizeOutputChannel,
 	sanitizeOutputLevel,
+	sanitizeOutputLine,
 	splitLogLines,
 	stripAnsi,
+	truncateOutputLine,
 	type OutputChannelSelection,
 	type OutputEntry,
 	type OutputLevelFilter,
 } from "../src/shared/outputChannels";
+import { filterStreamedPemLine, isPemPrivateKeyBegin, isPemPrivateKeyEnd, redactSecrets, scrubPemPrivateKeys } from "../src/shared/redact";
 import type {
 	AuditCitationIssue,
 	OpenTaskItem,
@@ -1330,6 +1342,7 @@ describe("27-theme WCAG AA contrast audit and public repository hygiene [REQ-20]
 			"src/shared/xmlCheck.ts",
 			"src/shared/outline.ts",
 			"src/shared/outputChannels.ts",
+			"src/shared/redact.ts",
 			"src/view/docCheck.ts",
 			"src/view/docAudit.ts",
 			"src/view/panels/healthModel.ts",
@@ -1344,5 +1357,1967 @@ describe("27-theme WCAG AA contrast audit and public repository hygiene [REQ-20]
 			const content = readRepo(rel);
 			expect({ file: rel, match: forbidden.exec(content)?.[0] ?? null }).toEqual({ file: rel, match: null });
 		}
+	});
+});
+
+// ============================================================================
+// 7. CYCLE 3 ADVERSARIAL HARDENING RATCHETS (C3-D1, D2, D3, D5, D12)
+// ============================================================================
+
+describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, Bounds & Prototype/Markdown Safety [REQ-07] [REQ-12] [REQ-13] [REQ-14] [REQ-15] [REQ-17] [KNOB-12] [CTR-05] [CTR-06] [CTR-13] [ERR-07] [ERR-09] [ERR-10]", () => {
+	test("[C3-D1] [C3-W1] redactSecrets, Output channels, Problems copy, and Health report scrub credentials/tokens idempotently without mangling normal text [CTR-13] [REQ-07] [REQ-12] [REQ-14] [REQ-15] [ERR-09]", () => {
+		const ghTok = ["ghp", "1234567890abcdef1234567890abcd"].join("_");
+		const skTok = ["sk", "proj", "1234567890abcdef1234567890"].join("-");
+		const awsKey = ["AKIA", "0000111122223333"].join("");
+		const jwt = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJ0ZXN0In0", "signaturePart12345"].join(".");
+		const pem = ["-----BEGIN ", "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END ", "RSA PRIVATE KEY-----"].join("");
+		const runtimePwd = "runtime-opencode-pass-98765";
+		const basicB64 = Buffer.from(`opencode:${runtimePwd}`, "utf8").toString("base64");
+
+		const raw = [
+			`fatal: unable to access 'https://alice:DemoSecret99@git.example.test/repo.git/?api_key=k_abc123&token=t_xyz'`,
+			`Authorization: Bearer ${ghTok}`,
+			`Proxy-Authorization: Basic ${basicB64}`,
+			`X-Api-Key: secret-hdr-val`,
+			`OPENCODE_PASSWORD=${runtimePwd}`,
+			`{"apiKey":"${skTok}","aws":"${awsKey}","jwt":"${jwt}"}`,
+			pem,
+		].join("\n");
+
+		const scrubbed = redactSecrets(raw, [runtimePwd]);
+		for (const leaked of ["DemoSecret99", "k_abc123", "t_xyz", ghTok, basicB64, "secret-hdr-val", runtimePwd, skTok, awsKey, jwt, "MIIEowIBAAKCAQEA"]) {
+			expect(scrubbed).not.toContain(leaked);
+		}
+		expect(scrubbed).toContain("https://alice:[REDACTED]@git.example.test/repo.git/");
+		expect(scrubbed).toContain("[REDACTED PRIVATE KEY]");
+		// Strict idempotency
+		expect(redactSecrets(scrubbed, [runtimePwd])).toBe(scrubbed);
+
+		// Normal SSL / workspace log strings stay completely intact
+		const normal = "Initialized starlims-lsp 0.33.1 on /ws/scripts/EQ01_Run.ssl: 0 errors, 2 warnings";
+		expect(redactSecrets(normal)).toBe(normal);
+
+		// Output channel helpers scrub secrets on ingest and copy
+		const split = splitLogLines(`fatal: https://alice:DemoSecret99@git.example.test/repo.git Bearer ${ghTok}`);
+		expect(split).toHaveLength(1);
+		expect(split[0]).not.toContain("DemoSecret99");
+		expect(split[0]).not.toContain(ghTok);
+
+		const copiedOut = formatOutputForCopy(
+			[{ id: 1, time: "10:00:00", channel: "git", level: "error", text: `https://alice:DemoSecret99@git.example.test/repo.git` }],
+			{ showTimestamps: true, showChannelTag: true },
+		);
+		expect(copiedOut).not.toContain("DemoSecret99");
+		expect(copiedOut).toContain("[REDACTED]");
+
+		// Problems copy formatter scrubs secrets
+		const copiedProb = formatProblemCopyText(
+			{ line: 4, column: 2, message: `Bad URL https://bob:TopSecret42@host.test/api?token=tok999`, code: "url-check" },
+			"docs/spec.md",
+			"full",
+		);
+		expect(copiedProb).not.toContain("TopSecret42");
+		expect(copiedProb).not.toContain("tok999");
+
+		// Health report scrubs secrets
+		const mdReport = formatHealthReport({
+			workspaceName: "Demo",
+			mode: "all",
+			query: "",
+			rel: (p) => p,
+			projectFiles: [],
+			checks: [{ level: "warn", text: `Token leaked: Authorization: Bearer ${ghTok}` }],
+			docIssues: [],
+			schemaDrift: [],
+			undocRefs: [],
+			truncated: [],
+			openTasks: [],
+			citations: [],
+			orphans: [],
+			registries: [],
+		});
+		expect(mdReport).not.toContain(ghTok);
+		expect(mdReport).toContain("[REDACTED]");
+	});
+
+	test("[C3-D2] [C3-W4] docAudit and checkCodeCitations block .git/config reads while supporting symlinked-ancestor roots [REQ-08] [REQ-20] [CTR-13] [ERR-07]", async () => {
+		const baseDir = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-c3-audit-")));
+		try {
+			const realWs = join(baseDir, "real-ws");
+			mkdirSync(join(realWs, ".git"), { recursive: true });
+			mkdirSync(join(realWs, "docs"), { recursive: true });
+			mkdirSync(join(realWs, "scripts"), { recursive: true });
+			writeFileSync(join(realWs, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+			writeFileSync(join(realWs, "scripts", "EQ01.ssl"), ":PROCEDURE Run;\n\tRETURN 1;\n:ENDPROC;\n");
+			const noteContent = [
+				"# Notes",
+				"",
+				"- [ ] Review citation",
+				"",
+				"See [git cfg](../.git/config#L1-L2):",
+				"```ini",
+				"[fake]",
+				"different = 1",
+				"```",
+				"",
+				"See [script](../scripts/EQ01.ssl#L1-L2):",
+				"```ssl",
+				":PROCEDURE Drifted;",
+				"```",
+				"",
+			].join("\n");
+			const notePath = join(realWs, "docs", "note.md");
+			writeFileSync(notePath, noteContent);
+
+			const project = {
+				configured: true,
+				path: join(realWs, "project.toml"),
+				name: "Test",
+				description: "",
+				docs: "docs",
+				schema: "schema",
+				tests: "tests",
+				code: "scripts",
+				plans: "design",
+			};
+
+			// 1. Real docAudit on canonical root blocks .git/config citation while flagging normal script citation drift
+			const wsFiles = new WorkspaceFiles(realWs);
+			try {
+				const audit = await docAudit(wsFiles, project);
+				expect(audit.citationIssues?.some((c) => c.targetPath.includes(".git"))).toBe(false);
+				expect(audit.citationIssues?.some((c) => c.targetPath.endsWith("EQ01.ssl"))).toBe(true);
+				expect(audit.openTasks.length).toBe(1);
+			} finally {
+				wsFiles.close();
+			}
+
+			// 2. Direct checkCodeCitations also refuses .git reads even if caller passes a permissive readFile
+			const readPaths: string[] = [];
+			const directIssues = await checkCodeCitations(notePath, noteContent, realWs, async (p) => {
+				readPaths.push(p);
+				return readFileSync(p, "utf8");
+			});
+			expect(readPaths.some((p) => p.includes(".git"))).toBe(false);
+			expect(directIssues.some((c) => c.targetPath.includes(".git"))).toBe(false);
+			expect(directIssues.some((c) => c.targetPath.endsWith("EQ01.ssl"))).toBe(true);
+
+			// 3. POSIX symlinked-ancestor root works cleanly while still blocking .git
+			if (process.platform !== "win32") {
+				const linkWs = join(baseDir, "link-ws");
+				symlinkSync(realWs, linkWs, "dir");
+				const linkFiles = new WorkspaceFiles(linkWs);
+				try {
+					const symAudit = await docAudit(linkFiles, { ...project, path: join(linkWs, "project.toml") });
+					expect(symAudit.openTasks.length).toBe(1);
+					expect(symAudit.citationIssues?.some((c) => c.targetPath.includes(".git"))).toBe(false);
+					expect(symAudit.citationIssues?.some((c) => c.targetPath.endsWith("EQ01.ssl"))).toBe(true);
+				} finally {
+					linkFiles.close();
+				}
+			}
+		} finally {
+			rmSync(baseDir, { recursive: true, force: true });
+		}
+	});
+
+	test("[C3-D3] [C3-W2] Output line length cap is surrogate-safe, redacts before truncating, and splitLogLines bounds bursts to 1500 [REQ-15] [KNOB-12] [CTR-06] [ERR-09]", () => {
+		const ghTok = ["ghp", "1234567890abcdef1234567890abcd"].join("_");
+		const megaLine = `${"A".repeat(MAX_OUTPUT_LINE_CHARS - 10)}Bearer ${ghTok}${"B".repeat(200_000)}`;
+		const sanitized = sanitizeOutputLine(megaLine);
+		expect(sanitized.length).toBeLessThanOrEqual(MAX_OUTPUT_LINE_CHARS + 20);
+		expect(sanitized.endsWith("… [truncated]")).toBe(true);
+		expect(sanitized).not.toContain(ghTok);
+
+		// Surrogate pair straddling MAX_OUTPUT_LINE_CHARS must not leave a lone high surrogate
+		const withEmoji = `${"x".repeat(MAX_OUTPUT_LINE_CHARS - 1)}🚀tail`;
+		const truncated = truncateOutputLine(withEmoji, MAX_OUTPUT_LINE_CHARS);
+		const prefix = truncated.slice(0, truncated.indexOf(" … [truncated]"));
+		const lastCode = prefix.charCodeAt(prefix.length - 1);
+		expect(lastCode >= 0xd800 && lastCode <= 0xdbff).toBe(false);
+
+		// 5,000-line burst caps cleanly at MAX_OUTPUT_ENTRIES = 1500 keeping newest tail
+		const burst = Array.from({ length: 5000 }, (_, i) => `line-${i + 1}`).join("\n");
+		const lines = splitLogLines(burst);
+		expect(lines.length).toBe(MAX_OUTPUT_ENTRIES);
+		expect(lines[0]).toBe(`line-${5000 - MAX_OUTPUT_ENTRIES + 1}`);
+		expect(lines[lines.length - 1]).toBe("line-5000");
+	});
+
+	test("[C3-D5] [C3-W2] outline(), markdownSectionTree(), and planStageOutline() enforce global MOST=500 tree budget and deduplicate plan IDs [REQ-17] [KNOB-12] [CTR-05] [ERR-10]", () => {
+		const countTree = (items: readonly { children: readonly any[] }[]): number =>
+			items.reduce((sum, item) => sum + 1 + countTree(item.children), 0);
+
+		// 30 H1 x 30 H2 = 930 headings -> strictly capped at <= 500 total across entire tree
+		const mdBig = Array.from(
+			{ length: 30 },
+			(_, i) => `# H1_${i}\n${Array.from({ length: 30 }, (_, j) => `## H2_${i}_${j}`).join("\n")}`,
+		).join("\n");
+		expect(countTree(outline("markdown", mdBig))).toBe(500);
+		expect(countTree(markdownSectionTree(mdBig))).toBe(500);
+
+		// 30 TOML tables x 30 keys = 930 items -> capped at 500
+		const tomlBig = Array.from(
+			{ length: 30 },
+			(_, i) => `[sec_${i}]\n${Array.from({ length: 30 }, (_, j) => `k_${j} = ${j}`).join("\n")}`,
+		).join("\n");
+		expect(countTree(outline("toml", tomlBig))).toBe(500);
+
+		// 30 JSON top objects x 30 nested keys = 930 items -> capped at 500
+		const jsonObj: Record<string, Record<string, number>> = {};
+		for (let i = 0; i < 30; i++) {
+			jsonObj[`top_${i}`] = {};
+			for (let j = 0; j < 30; j++) jsonObj[`top_${i}`]![`sub_${j}`] = j;
+		}
+		expect(countTree(outline("json", JSON.stringify(jsonObj, null, 2)))).toBe(500);
+
+		// planStageOutline: duplicate group IDs, reserved "__ungrouped__" group ID, duplicate node IDs, & 1,200 nodes
+		const bigPlan = JSON.stringify({
+			groups: [
+				{ id: "g1", name: "Stage One" },
+				{ id: "g1", name: "Duplicate Stage One" },
+				{ id: "__ungrouped__", name: "Literal Ungrouped Group" },
+			],
+			nodes: [
+				{ id: "dup", kind: "step", text: "First dup", group: "g1" },
+				{ id: "dup", kind: "step", text: "Second dup", group: "g1" },
+				{ id: "loose-1", kind: "step", text: "Actually ungrouped" },
+				...Array.from({ length: 1200 }, (_, i) => ({ id: `n-${i}`, kind: "step", text: `Step ${i}`, group: "g1" })),
+			],
+		});
+		const stages = planStageOutline(bigPlan);
+		const stageIds = stages.map((s) => s.id);
+		expect(new Set(stageIds).size).toBe(stageIds.length); // Zero duplicate stage keys even with literal "__ungrouped__"
+		expect(stageIds.filter((id) => id === "g1")).toHaveLength(1);
+		const allNodeIds = stages.flatMap((s) => s.nodes.map((n) => n.id));
+		expect(new Set(allNodeIds).size).toBe(allNodeIds.length); // Zero duplicate node keys
+		expect(stages.length + allNodeIds.length).toBeLessThanOrEqual(500);
+	});
+
+	test("[C3-D12] [C3-W3] outlineOf & OUTPUT_CHANNEL_MAP are null-prototype and formatHealthReport prevents Markdown/heading/backtick injection [REQ-07] [REQ-17] [CTR-05] [CTR-13] [ERR-10]", () => {
+		expect(Object.getPrototypeOf(outlineOf)).toBeNull();
+		expect(outlineOf["constructor"]).toBeUndefined();
+		expect(outlineOf["toString"]).toBeUndefined();
+		expect(outlineOf["__proto__"]).toBeUndefined();
+		expect(Object.getPrototypeOf(OUTPUT_CHANNEL_MAP)).toBeNull();
+		expect((OUTPUT_CHANNEL_MAP as any)["constructor"]).toBeUndefined();
+
+		const injected = formatHealthReport({
+			workspaceName: "Demo\n## Spoofed Workspace",
+			mode: "all",
+			query: "foo\n> Spoofed quote",
+			rel: (p) => p,
+			projectFiles: [],
+			checks: [{ level: "warn", text: "Line one\n## Injected Heading\n- spoofed item" }],
+			docIssues: [{ level: "warn", path: "docs/a`b``c.md", line: 3, message: "Bad\n### Fake H3" }],
+			schemaDrift: [{ table: "TBL**bold**", schemaPath: "s`1.md", sqlPath: "q`2.sql", added: ["A"], modified: [], dropped: [] }],
+			undocRefs: [],
+			truncated: [],
+			openTasks: [{ ticket: "T-1\n## Hack", text: "Check\n## Injected Task Heading", path: "docs/t`1.md", line: 5 }],
+			citations: [],
+			orphans: ["docs/att`x.png"],
+			registries: [],
+		});
+		// No line in the report may contain an injected heading
+		const reportLines = injected.split("\n");
+		expect(reportLines.some((l) => l.startsWith("## Spoofed") || l.startsWith("## Injected") || l.startsWith("### Fake"))).toBe(false);
+		expect(reportLines.some((l) => l.startsWith("> Spoofed"))).toBe(false);
+		// Paths with backticks use multi-backtick CommonMark fences cleanly
+		expect(injected).toContain("```docs/a`b``c.md:3```");
+		expect(injected).toContain("**TBL\\*\\*bold\\*\\***");
+
+		// C3P2-N2: trailing backslash in bolded table/ticket name is escaped so closing ** stays valid
+		const slashMd = formatHealthReport({
+			workspaceName: "Demo",
+			mode: "all",
+			query: "",
+			rel: (p) => p,
+			projectFiles: [],
+			checks: [],
+			docIssues: [],
+			schemaDrift: [{ table: "TBL\\", schemaPath: "s.md", sqlPath: "q.sql", added: ["A"], modified: [], dropped: [] }],
+			undocRefs: [],
+			truncated: [],
+			openTasks: [],
+			citations: [],
+			orphans: [],
+			registries: [],
+		});
+		expect(slashMd).toContain("**TBL\\\\**");
+	});
+
+	test("[C3P2-D1] [C3P2-D2] [C3P2-D5] Linear-time PEM scrubber, multi-line PEM in splitLogLines/drainStderr, JSON/quoted-Bearer/escaped-quote redaction, and surrogate/boundary window safety [CTR-13] [REQ-07] [REQ-12] [REQ-13] [REQ-14] [REQ-15] [KNOB-12] [CTR-06] [ERR-09]", async () => {
+		// C3P2-D1a: 10,000 repeated BEGIN PRIVATE KEY markers without END must run in linear time (< 100ms, was 1,464ms O(N^2))
+		const pemFlood = ["-----BEGIN ", "PRIVATE KEY-----"].join("").repeat(10_000);
+		const t0 = Date.now();
+		const scrubbedFlood = redactSecrets(pemFlood);
+		expect(Date.now() - t0).toBeLessThan(150);
+		expect(scrubbedFlood).toBe("[REDACTED PRIVATE KEY]");
+
+		// C3P2-D1b: multi-line PEM block passed to splitLogLines scrubs the entire key body before splitting
+		const multiLinePem = [
+			"before line",
+			["-----BEGIN ", "RSA PRIVATE KEY-----"].join(""),
+			"MIIEowIBAAKCAQEAsecretBody12345",
+			"secondBase64SecretLine67890",
+			["-----END ", "RSA PRIVATE KEY-----"].join(""),
+			"after line",
+		].join("\n");
+		const pemLines = splitLogLines(multiLinePem);
+		expect(pemLines).toEqual(["before line", "[REDACTED PRIVATE KEY]", "after line"]);
+		expect(pemLines.join("\n")).not.toContain("MIIEowIBAAKCAQEAsecretBody12345");
+		expect(pemLines.join("\n")).not.toContain("secondBase64SecretLine67890");
+
+		// C3P2-D1c: streamed multi-line PEM in agent drainStderr suppresses every key body line
+		const enc = new TextEncoder();
+		const streamedLines: string[] = [];
+		const fakeStderr = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(enc.encode(`${["-----BEGIN ", "RSA PRIVATE KEY-----"].join("")}\nMIIEstreamSecret999\n`));
+				controller.enqueue(enc.encode(`moreStreamSecret888\n${["-----END ", "RSA PRIVATE KEY-----"].join("")}\nok after pem\n`));
+				controller.close();
+			},
+		});
+		const drained = drainStderr({ stderr: fakeStderr as any }, (line) => streamedLines.push(line));
+		await drained.done;
+		expect(streamedLines).toEqual(["[REDACTED PRIVATE KEY]", "ok after pem"]);
+		expect(drained.tail()).not.toContain("MIIEstreamSecret999");
+
+		// C3P2-D2: JSON Authorization, JSON X-Api-Key, quoted Bearer, and JSON password with escaped quote \"
+		const bypassCases: [string, string[]][] = [
+			['{"Authorization":"Bearer supersecret123456"}', ["supersecret123456"]],
+			['{"X-Api-Key":"my-api-secret-99"}', ["my-api-secret-99"]],
+			['Authorization: Bearer "quoted_secret_123"', ["quoted_secret_123"]],
+			['{"password":"abc\\"def987"}', ["abc", "def987"]],
+		];
+		for (const [input, forbidden] of bypassCases) {
+			const once = redactSecrets(input);
+			for (const secret of forbidden) expect(once, `must redact ${secret} in ${input}`).not.toContain(secret);
+			expect(once).toContain("[REDACTED]");
+			expect(redactSecrets(once)).toBe(once); // strict idempotency
+		}
+
+		// C3P2-D5a: redaction shrink after slicing > 16384 chars must never leave a lone high UTF-16 surrogate
+		const prefixHead = `${"a".repeat(100)}Authorization: Bearer ${"s".repeat(13_500)} `;
+		const fillerLen = 16_383 - prefixHead.length;
+		expect(fillerLen).toBeGreaterThan(0);
+		const shrunkSurrogateLine = `${prefixHead}${"b".repeat(fillerLen)}🚀${"c".repeat(200)}`;
+		const sanitizedSurr = sanitizeOutputLine(shrunkSurrogateLine);
+		const bodyBeforeSuffix = sanitizedSurr.slice(0, sanitizedSurr.indexOf(" … [truncated]"));
+		const lastCode = bodyBeforeSuffix.charCodeAt(bodyBeforeSuffix.length - 1);
+		expect(lastCode >= 0xd800 && lastCode <= 0xdbff).toBe(false);
+		expect(sanitizedSurr).not.toContain("s".repeat(20));
+
+		// C3P2-D5b: >512-char secrets (700-char JWT, 700-char & 20KB JSON password, single-line PEM) crossing index 4608 or 16384
+		const longJwt = ["eyJhbGciOiJIUzI1NiJ9", `eyJ${"x".repeat(700)}`, "sigSecret999"].join(".");
+		const jwtLine = `${"p".repeat(4000)} ${longJwt} tail`;
+		expect(sanitizeOutputLine(jwtLine)).not.toContain("eyJ" + "x".repeat(20));
+
+		const longJson700 = `${"p".repeat(4000)} {"password":"${"z".repeat(700)}"} tail`;
+		expect(sanitizeOutputLine(longJson700)).not.toContain("z".repeat(20));
+
+		const hugeJson20k = `${"p".repeat(4000)} {"password":"${"q".repeat(20_000)}"} tail`;
+		expect(sanitizeOutputLine(hugeJson20k)).not.toContain("q".repeat(20));
+
+		const longPem = `${"p".repeat(4000)} ${["-----BEGIN ", "RSA PRIVATE KEY-----"].join("")}${"M".repeat(700)}${["-----END ", "RSA PRIVATE KEY-----"].join("")}`;
+		expect(sanitizeOutputLine(longPem)).not.toContain("M".repeat(20));
+
+		const unclosedHugePem = `${"p".repeat(4000)} ${["-----BEGIN ", "RSA PRIVATE KEY-----"].join("")}${"K".repeat(20_000)}`;
+		expect(sanitizeOutputLine(unclosedHugePem)).not.toContain("K".repeat(20));
+	});
+
+	test("[C3P2-D3] Agent redacts spawned OPENCODE_PASSWORD in thrown start() errors and late post-teardown stderr chunks [CTR-13] [REQ-13] [REQ-15]", async () => {
+		const tmpDir = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-c3-agent-")));
+		const capturedPwdPath = join(tmpDir, "pwd.txt");
+		const fakeScript = join(tmpDir, "fake-agent.ts");
+		writeFileSync(
+			fakeScript,
+			[
+				'import { writeFileSync } from "node:fs";',
+				'const pwd = process.env.OPENCODE_PASSWORD ?? "";',
+				`writeFileSync(${JSON.stringify(capturedPwdPath)}, pwd);`,
+				'const srv = Bun.serve({',
+				'  hostname: "127.0.0.1",',
+				'  port: 0,',
+				'  fetch(req) {',
+				'    const auth = req.headers.get("authorization") ?? "";',
+				'    console.error("err-before-teardown " + pwd);',
+				'    return new Response("bad auth " + pwd + " hdr=" + auth, { status: 500 });',
+				'  },',
+				'});',
+				'console.log(JSON.stringify({ url: `http://127.0.0.1:${srv.port}` }));',
+				'process.stdin.on("end", () => {',
+				'  console.error("late-after-teardown " + pwd);',
+				'  srv.stop(true);',
+				'  process.exit(0);',
+				'});',
+			].join("\n"),
+		);
+		const outputLines: string[] = [];
+		const statusMessages: string[] = [];
+		const agent = new Agent(
+			(type, data: any) => {
+				if (type === "status" && typeof data?.message === "string") statusMessages.push(data.message);
+			},
+			() => tmpDir,
+			[process.execPath, fakeScript],
+			(line) => outputLines.push(line),
+		);
+		try {
+			let thrownMsg = "";
+			try {
+				await agent.call("start", []);
+			} catch (e: any) {
+				thrownMsg = String(e?.message ?? e);
+			}
+			// Wait briefly for late stderr flush after teardown closes stdin
+			await new Promise((r) => setTimeout(r, 150));
+
+			const spawnedPwd = readFileSync(capturedPwdPath, "utf8").trim();
+			expect(spawnedPwd.length).toBeGreaterThan(10);
+			const b64 = Buffer.from(`opencode:${spawnedPwd}`, "utf8").toString("base64");
+
+			expect(thrownMsg.length).toBeGreaterThan(0);
+			expect(thrownMsg).not.toContain(spawnedPwd);
+			expect(thrownMsg).not.toContain(b64);
+			for (const msg of statusMessages) {
+				expect(msg).not.toContain(spawnedPwd);
+				expect(msg).not.toContain(b64);
+			}
+			for (const line of outputLines) {
+				expect(line).not.toContain(spawnedPwd);
+				expect(line).not.toContain(b64);
+			}
+			expect(outputLines.some((l) => l.includes("[REDACTED]"))).toBe(true);
+		} finally {
+			agent.dispose();
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test("[C3P3-D1] [C3P3-D2] [C3P3-D3] True O(N) PEM helpers, >8 KiB drainStderr PEM suppression (incl. BEGIN..END..BEGIN), and trailing-backslash JSON secret redaction [CTR-13] [REQ-13] [REQ-15] [KNOB-12] [CTR-06] [ERR-09]", async () => {
+		// C3P3-D1: strictly linear time (< 50ms) across all adversarial PEM shapes
+		const altUnclosed = `${["-----BEGIN ", "PRIVATE KEY-----"].join("")}\n!x\n`.repeat(10_000);
+		const altWithDiffEnd = `${altUnclosed}${["-----END ", "RSA PRIVATE KEY-----"].join("")}`;
+		const beginFlood = `${"-----BEGIN ".repeat(16_000)}PRIVATE KEY`;
+		const endFlood = `${"-----END ".repeat(16_000)}PRIVATE KEY`;
+
+		for (const [label, fn] of [
+			["scrubPemPrivateKeys altUnclosed", () => scrubPemPrivateKeys(altUnclosed)],
+			["scrubPemPrivateKeys altWithDiffEnd", () => scrubPemPrivateKeys(altWithDiffEnd)],
+			["scrubPemPrivateKeys beginFlood", () => scrubPemPrivateKeys(beginFlood)],
+			["isPemPrivateKeyBegin beginFlood", () => isPemPrivateKeyBegin(beginFlood)],
+			["isPemPrivateKeyEnd endFlood", () => isPemPrivateKeyEnd(endFlood)],
+		] as const) {
+			const start = Date.now();
+			fn();
+			expect(Date.now() - start, `${label} must stay O(N)`).toBeLessThan(80);
+		}
+
+		// C3P3-D2a: >12 KiB PEM block in a single stderr chunk must never leak body lines via onLine or tail()
+		const enc = new TextEncoder();
+		const bigPemLines: string[] = [];
+		const bigPemChunk =
+			`${["-----BEGIN ", "PRIVATE KEY-----"].join("")}\n` +
+			`${"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9SUPERSECRET\n".repeat(200)}` +
+			`${["-----END ", "PRIVATE KEY-----"].join("")}\nafter big pem\n`;
+		const bigStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(enc.encode(bigPemChunk));
+				controller.close();
+			},
+		});
+		const bigDrained = drainStderr({ stderr: bigStream as any }, (line) => bigPemLines.push(line));
+		await bigDrained.done;
+		expect(bigPemLines).toEqual(["[REDACTED PRIVATE KEY]", "after big pem"]);
+		expect(bigPemLines.join("\n")).not.toContain("SUPERSECRET");
+		expect(bigDrained.tail()).not.toContain("SUPERSECRET");
+		expect(bigDrained.tail()).toContain("after big pem");
+
+		// C3P3-D2c: >8 KiB newline-less prefix with PEM BEGIN straddling byte 8192 still suppresses following key lines
+		const straddlePemLines: string[] = [];
+		const straddleStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(enc.encode(`${"p".repeat(8185)}-----BEGIN `));
+				controller.enqueue(enc.encode(`PRIVATE KEY-----\nBOUNDARY_SECRET_BODY_LINE\n${["-----END ", "PRIVATE KEY-----"].join("")}\nafter boundary pem\n`));
+				controller.close();
+			},
+		});
+		const straddleDrained = drainStderr({ stderr: straddleStream as any }, (line) => straddlePemLines.push(line));
+		await straddleDrained.done;
+		expect(straddlePemLines.join("\n")).not.toContain("BOUNDARY_SECRET_BODY_LINE");
+		expect(straddleDrained.tail()).not.toContain("BOUNDARY_SECRET_BODY_LINE");
+		expect(straddlePemLines.at(-1)).toBe("after boundary pem");
+
+		// C3P3-D2b: BEGIN A ... END A ... BEGIN B on one line keeps suppression active on following lines
+		const singleLineMulti = `${["-----BEGIN ", "RSA PRIVATE KEY-----"].join("")}bodyA${["-----END ", "RSA PRIVATE KEY-----"].join("")} ok ${["-----BEGIN ", "EC PRIVATE KEY-----"].join("")}bodyB`;
+		const r1 = filterStreamedPemLine(singleLineMulti, false);
+		expect(r1.nextInPem).toBe(true);
+		expect(r1.output).toBe("[REDACTED PRIVATE KEY] ok [REDACTED PRIVATE KEY]");
+		expect(r1.output).not.toContain("bodyA");
+		expect(r1.output).not.toContain("bodyB");
+		const r2 = filterStreamedPemLine("continuedBodyB999", r1.nextInPem);
+		expect(r2).toEqual({ output: null, nextInPem: true });
+		const r3 = filterStreamedPemLine(`trailingBodyB${["-----END ", "EC PRIVATE KEY-----"].join("")} clean-after`, r2.nextInPem);
+		expect(r3).toEqual({ output: " clean-after", nextInPem: false });
+
+		// C3P3-D3: unclosed JSON secret ending in trailing `\` & >16 KB JSON password with `\"` straddling 16_384
+		const trailingSlash = '{"password":"unclosed_trailing_backslash\\';
+		const scrubbedSlash = redactSecrets(trailingSlash);
+		expect(scrubbedSlash).toBe('{"password":"[REDACTED]');
+		expect(scrubbedSlash).not.toContain("unclosed_trailing_backslash");
+		expect(redactSecrets(scrubbedSlash)).toBe(scrubbedSlash); // idempotent
+
+		const straddleJson = `{"password":"${"s".repeat(16_370)}\\"tail_secret${"x".repeat(4000)}"}`;
+		const sanitizedStraddle = sanitizeOutputLine(straddleJson);
+		expect(sanitizedStraddle).not.toContain("s".repeat(20));
+		expect(sanitizedStraddle).toContain("[REDACTED]");
+	});
+
+	test("[C3P3-D4] Agent.api() and firstUrl() redact OPENCODE_PASSWORD BEFORE slicing error bodies at 300/200 chars [CTR-13] [REQ-13] [REQ-15]", async () => {
+		const tmpDir = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-c3-agent-slice-")));
+		const pwdFile = join(tmpDir, "pwd.txt");
+		const apiScript = join(tmpDir, "fake-api-slice.ts");
+		writeFileSync(
+			apiScript,
+			[
+				'import { writeFileSync } from "node:fs";',
+				'const pwd = process.env.OPENCODE_PASSWORD ?? "";',
+				`writeFileSync(${JSON.stringify(pwdFile)}, pwd);`,
+				'const srv = Bun.serve({',
+				'  hostname: "127.0.0.1",',
+				'  port: 0,',
+				'  fetch() {',
+				'    return new Response("E".repeat(285) + pwd + "tail", { status: 500 });',
+				'  },',
+				'});',
+				'console.log(JSON.stringify({ url: `http://127.0.0.1:${srv.port}` }));',
+				'process.stdin.on("end", () => { srv.stop(true); process.exit(0); });',
+			].join("\n"),
+		);
+		const startupScript = join(tmpDir, "fake-startup-slice.ts");
+		const pwdFile2 = join(tmpDir, "pwd2.txt");
+		writeFileSync(
+			startupScript,
+			[
+				'import { writeFileSync } from "node:fs";',
+				'const pwd = process.env.OPENCODE_PASSWORD ?? "";',
+				`writeFileSync(${JSON.stringify(pwdFile2)}, pwd);`,
+				'console.log("S".repeat(185) + pwd + "not-json");',
+				'process.exit(0);',
+			].join("\n"),
+		);
+
+		const statusMsgs: string[] = [];
+		const agent1 = new Agent(
+			(type, data: any) => {
+				if (type === "status" && typeof data?.message === "string") statusMsgs.push(data.message);
+			},
+			() => tmpDir,
+			[process.execPath, apiScript],
+		);
+		const agent2 = new Agent(
+			(type, data: any) => {
+				if (type === "status" && typeof data?.message === "string") statusMsgs.push(data.message);
+			},
+			() => tmpDir,
+			[process.execPath, startupScript],
+		);
+		try {
+			// 1. Agent.api() error body straddling byte 300
+			let thrown1 = "";
+			try {
+				await agent1.call("start", []);
+			} catch (e: any) {
+				thrown1 = String(e?.message ?? e);
+			}
+			const pwd1 = readFileSync(pwdFile, "utf8").trim();
+			expect(pwd1.length).toBeGreaterThan(10);
+			const half1 = pwd1.slice(0, 10);
+			expect(thrown1).not.toContain(pwd1);
+			expect(thrown1).not.toContain(half1);
+			for (const m of statusMsgs) {
+				expect(m).not.toContain(pwd1);
+				expect(m).not.toContain(half1);
+			}
+
+			// 2. firstUrl() invalid startup JSON line straddling byte 200
+			let thrown2 = "";
+			try {
+				await agent2.call("start", []);
+			} catch (e: any) {
+				thrown2 = String(e?.message ?? e);
+			}
+			const pwd2 = readFileSync(pwdFile2, "utf8").trim();
+			expect(pwd2.length).toBeGreaterThan(10);
+			const half2 = pwd2.slice(0, 10);
+			expect(thrown2).not.toContain(pwd2);
+			expect(thrown2).not.toContain(half2);
+			for (const m of statusMsgs) {
+				expect(m).not.toContain(pwd2);
+				expect(m).not.toContain(half2);
+			}
+		} finally {
+			agent1.dispose();
+			agent2.dispose();
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test("[C3P4-D1] [C3P4-D2] [C3P4-D3] [C3P4-D4] Adjacent/closed PEM chains, strictly O(N) stream/meta scans, >8 KiB PEM fragment safety & EOL backslash JSON redaction [CTR-13] [REQ-07] [REQ-12] [REQ-13] [REQ-15] [KNOB-12] [CTR-06] [ERR-09]", async () => {
+		const beginGeneric = ["-----BEGIN ", "PRIVATE KEY-----"].join("");
+		const beginRsa = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+		const endRsa = ["-----END ", "RSA PRIVATE KEY-----"].join("");
+		const endGeneric = ["-----END ", "PRIVATE KEY-----"].join("");
+
+		// C3P4-D1: consecutive unclosed PEM blocks, unclosed -> closed PEM chains, and mid-line glued BEGIN
+		for (const sample of [
+			`${beginGeneric}\nMIIEsecret1\n${beginGeneric}\nMIIEsecret2`,
+			`${beginGeneric}\n${beginRsa}\nMIIEsecret2\n${endRsa}`,
+			`${beginGeneric}\nMIIEsecret1\n${beginRsa}\nMIIEsecret2\n${endRsa}`,
+			`${beginGeneric}\nMIIEsecret1${beginGeneric}\nMIIEsecret2`,
+			`${beginGeneric}MIIEsecret1${beginRsa}\nMIIEsecret2\n${endRsa}`,
+		]) {
+			const scrubbed = scrubPemPrivateKeys(sample);
+			expect(scrubbed).not.toContain("MIIEsecret1");
+			expect(scrubbed).not.toContain("MIIEsecret2");
+			expect(scrubbed).toContain("[REDACTED PRIVATE KEY]");
+			const split = splitLogLines(sample);
+			expect(split.join("\n")).not.toContain("MIIEsecret1");
+			expect(split.join("\n")).not.toContain("MIIEsecret2");
+		}
+
+		// C3P4-D2: strictly O(N) (< 25ms) on stream floods, PEM_META_LINE_RE spacing, single-line unclosed chains, and URL slash tails
+		const beginFlood32k = `${"-----BEGIN ".repeat(32_000)}PRIVATE KEY`;
+		const endFlood16k = `${"-----END ".repeat(16_000)}PRIVATE KEY`;
+		const metaSpaceBomb = `${beginGeneric}\nA:${" ".repeat(40_000)}x!`;
+		const inlineBeginChain = `${beginGeneric}MIIE`.repeat(5_000);
+		const slashBombUrl = `https://agent.example.com/${"/".repeat(40_000)}`;
+		const longJsonUnclosed = `{"password":"${"a".repeat(50_000)}\\\nnext`;
+
+		for (const [label, fn] of [
+			["filterStreamedPemLine beginFlood32k", () => filterStreamedPemLine(beginFlood32k, false)],
+			["filterStreamedPemLine endFlood16k", () => filterStreamedPemLine(endFlood16k, false)],
+			["scrubPemPrivateKeys metaSpaceBomb", () => scrubPemPrivateKeys(metaSpaceBomb)],
+			["scrubPemPrivateKeys inlineBeginChain", () => scrubPemPrivateKeys(inlineBeginChain)],
+			["validateAgentServerUrl slashBombUrl", () => validateAgentServerUrl(slashBombUrl, false)],
+			["redactSecrets longJsonUnclosed", () => redactSecrets(longJsonUnclosed)],
+		] as const) {
+			const start = Date.now();
+			fn();
+			expect(Date.now() - start, `${label} must stay strictly O(N)`).toBeLessThan(25);
+		}
+		expect(validateAgentServerUrl(slashBombUrl, false)).toBe("https://agent.example.com");
+
+		// C3P4-D3: >8 KiB PEM lines followed by \n or >8 KiB whitespace inside PEM never prematurely clear inPemBlock
+		const enc = new TextEncoder();
+		for (const [label, chunks, secretNeedle] of [
+			[
+				"prefix + BEGIN + 90 body chars then \\n",
+				[`${"a".repeat(8150)}${beginGeneric}${"M".repeat(90)}`, `\nLEAKED_LINE_2_SECRET\n${endGeneric}\nafter\n`],
+				"LEAKED_LINE_2_SECRET",
+			],
+			[
+				"BEGIN + 9000 body chars then \\n",
+				[`${beginGeneric}${"M".repeat(9000)}`, `\nLEAKED_PURE_SECRET\n${endGeneric}\nafter\n`],
+				"LEAKED_PURE_SECRET",
+			],
+			[
+				"BEGIN + 9000 spaces without \\n then body lines",
+				[`${beginGeneric}\n${" ".repeat(9000)}`, `MIIE_AFTER_WS\nSECOND_SECRET\n${endGeneric}\nafter\n`],
+				"SECOND_SECRET",
+			],
+		] as const) {
+			const lines: string[] = [];
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					for (const chunk of chunks) controller.enqueue(enc.encode(chunk));
+					controller.close();
+				},
+			});
+			const drained = drainStderr({ stderr: stream as any }, (line) => lines.push(line));
+			await drained.done;
+			expect(lines.join("\n"), `${label} onLine leak`).not.toContain(secretNeedle);
+			expect(lines.join("\n"), `${label} onLine ws leak`).not.toContain("MIIE_AFTER_WS");
+			expect(drained.tail(), `${label} tail leak`).not.toContain(secretNeedle);
+			expect(drained.tail(), `${label} tail ws leak`).not.toContain("MIIE_AFTER_WS");
+			expect(lines.at(-1), `${label} post-END line`).toBe("after");
+		}
+
+		// C3P4-D4: multi-line EOL trailing backslash (\n, \r\n, bare \r) in JSON secret values
+		for (const [key, eol] of [
+			["password", "\n"],
+			["token", "\r\n"],
+			["secret", "\r"],
+		] as const) {
+			const raw = `{"${key}":"supersecret_eol_val\\${eol}next line`;
+			const scrubbed = redactSecrets(raw);
+			expect(scrubbed).toBe(`{"${key}":"[REDACTED]${eol}next line`);
+			expect(scrubbed).not.toContain("supersecret_eol_val");
+			expect(redactSecrets(scrubbed)).toBe(scrubbed);
+		}
+		// Closed JSON with escaped trailing backslash stays bounded to its own string field
+		const closedEscaped = '{"password":"abc\\\\","ok":"visible"}';
+		expect(redactSecrets(closedEscaped)).toBe('{"password":"[REDACTED]","ok":"visible"}');
+	});
+
+	test("[C3P4-D5] validateAgentServerUrl and failureText redact runtime/provider secrets BEFORE slicing at 120/400 chars [CTR-13] [REQ-13] [REQ-15]", async () => {
+		const ghTok = ["ghp", "1234567890abcdef1234567890abcd"].join("_");
+
+		// 1. Direct validateAgentServerUrl with provider token straddling byte 120
+		let urlErr = "";
+		try {
+			validateAgentServerUrl(`not-a-url-${"x".repeat(98)}/${ghTok}-tail`, false);
+		} catch (e: any) {
+			urlErr = String(e?.message ?? e);
+		}
+		expect(urlErr).toContain("Invalid agent server URL:");
+		expect(urlErr).toContain("[REDACTED]");
+		expect(urlErr).not.toContain(ghTok);
+		expect(urlErr).not.toContain(ghTok.slice(0, 8));
+
+		// 2. failureText redacts secrets straddling byte 400 BEFORE slicing
+		const runtimePwd = "runtime-failure-secret-987654321";
+		const f1 = failureText({ error: { message: `${"F".repeat(386)} ${ghTok}-tail` } }) ?? "";
+		expect(f1.length).toBeLessThanOrEqual(400);
+		expect(f1).toContain("[REDACTED]");
+		expect(f1).not.toContain(ghTok);
+		expect(f1).not.toContain(ghTok.slice(0, 8));
+		const f2 = failureText({ error: { message: `${"F".repeat(386)} ${runtimePwd}-tail` } }, [runtimePwd]) ?? "";
+		expect(f2.length).toBeLessThanOrEqual(400);
+		expect(f2).toContain("[REDACTED]");
+		expect(f2).not.toContain(runtimePwd);
+		expect(f2).not.toContain(runtimePwd.slice(0, 8));
+
+		// 3. Live Agent fake child stdout returning invalid URL containing OPENCODE_PASSWORD straddling byte 120
+		const tmpDir = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-c3p5-url-slice-")));
+		const pwdFile = join(tmpDir, "pwd.txt");
+		const badUrlScript = join(tmpDir, "fake-bad-url.ts");
+		writeFileSync(
+			badUrlScript,
+			[
+				'import { writeFileSync } from "node:fs";',
+				'const pwd = process.env.OPENCODE_PASSWORD ?? "";',
+				`writeFileSync(${JSON.stringify(pwdFile)}, pwd);`,
+				'console.log(JSON.stringify({ url: "not-a-url-" + "x".repeat(100) + pwd + "-tail" }));',
+				'process.exit(0);',
+			].join("\n"),
+		);
+		const statusMsgs: string[] = [];
+		const agent = new Agent(
+			(type, data: any) => {
+				if (type === "status" && typeof data?.message === "string") statusMsgs.push(data.message);
+			},
+			() => tmpDir,
+			[process.execPath, badUrlScript],
+		);
+		const prevServerPwd = process.env.OPENCODE_SERVER_PASSWORD;
+		const remoteStatusMsgs: string[] = [];
+		const remoteAgent = new Agent(
+			(type, data: any) => {
+				if (type === "status" && typeof data?.message === "string") remoteStatusMsgs.push(data.message);
+			},
+			() => tmpDir,
+		);
+		try {
+			let thrown = "";
+			try {
+				await agent.call("start", []);
+			} catch (e: any) {
+				thrown = String(e?.message ?? e);
+			}
+			const spawnedPwd = readFileSync(pwdFile, "utf8").trim();
+			expect(spawnedPwd.length).toBeGreaterThan(10);
+			const prefix10 = spawnedPwd.slice(0, 10);
+			expect(thrown).toContain("Invalid agent server URL:");
+			expect(thrown).not.toContain(spawnedPwd);
+			expect(thrown).not.toContain(prefix10);
+			for (const msg of statusMsgs) {
+				expect(msg).not.toContain(spawnedPwd);
+				expect(msg).not.toContain(prefix10);
+			}
+
+			// 4. Remote serverUrl validation redacts OPENCODE_SERVER_PASSWORD straddling byte 120
+			const envSecret = "remote-opencode-server-pwd-556677";
+			process.env.OPENCODE_SERVER_PASSWORD = envSecret;
+			remoteAgent.configure({ serverUrl: `not-a-url-${"x".repeat(100)}${envSecret}-tail` });
+			let remoteThrown = "";
+			try {
+				await remoteAgent.call("start", []);
+			} catch (e: any) {
+				remoteThrown = String(e?.message ?? e);
+			}
+			expect(remoteThrown).not.toContain(envSecret);
+			expect(remoteThrown).not.toContain(envSecret.slice(0, 10));
+			for (const msg of remoteStatusMsgs) {
+				expect(msg).not.toContain(envSecret);
+				expect(msg).not.toContain(envSecret.slice(0, 10));
+			}
+		} finally {
+			if (prevServerPwd === undefined) delete process.env.OPENCODE_SERVER_PASSWORD;
+			else process.env.OPENCODE_SERVER_PASSWORD = prevServerPwd;
+			agent.dispose();
+			remoteAgent.dispose();
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test("[C3P5-D1] validateAgentServerUrl redacts mixed-case/lowercased hostname & protocol secrets and findOpencode passes OPENCODE_SERVER_PASSWORD [CTR-13] [REQ-13] [REQ-15]", async () => {
+		const awsKey = ["AKIA", "0000111122223333"].join("");
+		const skTok = ["sk", "proj", "1234567890abcdef1234567890"].join("-");
+
+		// 1. Pre-lowercased case-sensitive provider tokens in hostname & protocol (+ tab/percent evasion + 120-char cap)
+		for (const [raw, requireLoopback, extra, forbidden] of [
+			[`https://${awsKey}.evil.test`, true, undefined, awsKey],
+			[`https://%41%4B%49%410000111122223333.evil.test`, true, undefined, awsKey],
+			[`https://AK\tIA0000111122223333.evil.test`, true, undefined, awsKey],
+			[`${skTok}:anything`, false, undefined, skTok],
+			[`MyRuntimeSecretToken98765:anything`, false, ["MyRuntimeSecretToken98765"], "myruntimesecrettoken98765"],
+			[`https://MyRuntimeSecretToken98765.evil.test`, true, ["MyRuntimeSecretToken98765"], "myruntimesecrettoken98765"],
+			[`https://myruntimesecrettoken98765.evil.test`, true, ["MyRuntimeSecretToken98765"], "myruntimesecrettoken98765"],
+		] as const) {
+			let msg = "";
+			try {
+				validateAgentServerUrl(raw, requireLoopback, extra);
+			} catch (e: any) {
+				msg = String(e?.message ?? e);
+			}
+			expect(msg.length).toBeGreaterThan(0);
+			expect(msg.toLowerCase()).not.toContain(forbidden.toLowerCase());
+			expect(msg).toContain("[REDACTED]");
+		}
+		// Unbounded protocol preview is capped <= 120 chars
+		let longProtoMsg = "";
+		try {
+			validateAgentServerUrl(`${"a".repeat(300)}:anything`, false);
+		} catch (e: any) {
+			longProtoMsg = String(e?.message ?? e);
+		}
+		expect(longProtoMsg.length).toBeLessThanOrEqual("Unsupported agent server URL protocol: ".length + 120);
+
+		// 2. Live Agent.call('start') where child stdout prints mixed-case OPENCODE_PASSWORD inside non-loopback hostname
+		const tmpDir = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-c3p6-host-")));
+		const pwdFile = join(tmpDir, "pwd.txt");
+		const hostScript = join(tmpDir, "fake-host-secret.ts");
+		writeFileSync(
+			hostScript,
+			[
+				'import { writeFileSync } from "node:fs";',
+				'const pwd = process.env.OPENCODE_PASSWORD ?? "";',
+				`writeFileSync(${JSON.stringify(pwdFile)}, pwd);`,
+				'console.log(JSON.stringify({ url: `https://${pwd}.evil.test` }));',
+				'process.exit(0);',
+			].join("\n"),
+		);
+		const statusMsgs: string[] = [];
+		const agent = new Agent(
+			(type, data: any) => {
+				if (type === "status" && typeof data?.message === "string") statusMsgs.push(data.message);
+			},
+			() => tmpDir,
+			[process.execPath, hostScript],
+		);
+		const prevEnvPwd = process.env.OPENCODE_SERVER_PASSWORD;
+		try {
+			let thrown = "";
+			try {
+				await agent.call("start", []);
+			} catch (e: any) {
+				thrown = String(e?.message ?? e);
+			}
+			const spawnedPwd = readFileSync(pwdFile, "utf8").trim();
+			expect(spawnedPwd.length).toBeGreaterThan(10);
+			expect(thrown.toLowerCase()).not.toContain(spawnedPwd.toLowerCase());
+			expect(thrown).toContain("[REDACTED]");
+			for (const m of statusMsgs) {
+				expect(m.toLowerCase()).not.toContain(spawnedPwd.toLowerCase());
+			}
+
+			// 3. findOpencode() passes OPENCODE_SERVER_PASSWORD when validating serverUrl
+			const envSecret = "remote-server-env-secret-998877";
+			process.env.OPENCODE_SERVER_PASSWORD = envSecret;
+			const status = await findOpencode(`not-a-url-${"x".repeat(100)}${envSecret}-tail`);
+			expect(status.ok).toBe(false);
+			expect(status.message ?? "").not.toContain(envSecret);
+			expect(status.message ?? "").not.toContain(envSecret.slice(0, 10));
+			expect(status.message ?? "").toContain("[REDACTED]");
+		} finally {
+			if (prevEnvPwd === undefined) delete process.env.OPENCODE_SERVER_PASSWORD;
+			else process.env.OPENCODE_SERVER_PASSWORD = prevEnvPwd;
+			agent.dispose();
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test("[C3P5-D2] [C3P5-D4] PEM meta-header glued BEGIN handoff (strict O(N)) and shrink-proof REDACT_WINDOW_CHARS boundary redaction [CTR-13] [REQ-07] [REQ-12] [REQ-15] [CTR-06] [ERR-09]", () => {
+		const beginGeneric = ["-----BEGIN ", "PRIVATE KEY-----"].join("");
+		const beginRsa = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+		const endRsa = ["-----END ", "RSA PRIVATE KEY-----"].join("");
+
+		// C3P5-D2: RFC-1421 encrypted PEM meta header glued to closed RSA PEM, DEK-Info glued, & colon-spaces glued
+		const rfc1421 = [
+			beginGeneric,
+			`Proc-Type: 4,ENCRYPTED${beginRsa}`,
+			"DEK-Info: AES-128-CBC,0123456789ABCDEF",
+			"",
+			"MIIEowIBAAKCAQEASecretBase64KeyBody999==",
+			endRsa,
+			"visible-after",
+		].join("\n");
+		const dekGlued = [
+			beginGeneric,
+			`DEK-Info: AES-128-CBC,0123${beginRsa}`,
+			"!raw_secret_bytes!",
+			endRsa,
+			"visible-after",
+		].join("\n");
+		const colonSpaceGlued = [
+			beginGeneric,
+			`A:   ${beginRsa}`,
+			"MIIEcolonSecretBody888==",
+			endRsa,
+			"visible-after",
+		].join("\n");
+
+		for (const [label, sample, secretNeedle] of [
+			["RFC-1421 Proc-Type glued", rfc1421, "SecretBase64KeyBody999"],
+			["DEK-Info glued", dekGlued, "raw_secret_bytes"],
+			["Colon-spaces glued", colonSpaceGlued, "colonSecretBody888"],
+		] as const) {
+			const scrubbed = scrubPemPrivateKeys(sample);
+			expect(scrubbed, `${label} scrub`).not.toContain(secretNeedle);
+			expect(scrubbed, `${label} trailing visible`).toContain("visible-after");
+			const split = splitLogLines(sample);
+			expect(split.join("\n"), `${label} splitLogLines`).not.toContain(secretNeedle);
+			expect(split.at(-1), `${label} splitLogLines visible`).toBe("visible-after");
+		}
+		// 40k-space meta header glued to BEGIN remains strictly O(N) (< 25ms)
+		const metaGluedBomb = `${beginGeneric}\nA:${" ".repeat(40_000)}${beginRsa}\nMIIEbomb\n${endRsa}`;
+		const t0 = Date.now();
+		const bombOut = scrubPemPrivateKeys(metaGluedBomb);
+		expect(Date.now() - t0).toBeLessThan(25);
+		expect(bombOut).not.toContain("MIIEbomb");
+
+		// C3P5-D4: shrink-exposing secrets straddling BOTH 16_384 AND 17_408 (REDACT_WINDOW_CHARS + guard)
+		const ghTok = ["ghp", "1234567890abcdef1234567890abcd"].join("_");
+		const extraPwd = "runtime-opencode-secret-9876543210";
+		const pemPrefix = `${beginGeneric}${"M".repeat(13_500)}${["-----END ", "PRIVATE KEY-----"].join("")}`;
+
+		for (const [label, line, secrets, forbidden] of [
+			[
+				"Bearer shrink + extraSecret at 16_384",
+				`Authorization: Bearer ${"s".repeat(13_500)} ${"b".repeat(2_845)} ${extraPwd}${"z".repeat(2000)}`,
+				[extraPwd],
+				extraPwd.slice(0, 12),
+			],
+			[
+				"Bearer shrink + ghp_ at 16_384",
+				`Authorization: Bearer ${"s".repeat(13_500)} ${"b".repeat(2_845)} ${ghTok}${"z".repeat(2000)}`,
+				undefined,
+				ghTok.slice(0, 12),
+			],
+			[
+				"Bearer shrink + extraSecret at 17_408 (REDACT_WINDOW_CHARS + guard)",
+				`Authorization: Bearer ${"s".repeat(13_500)} ${"b".repeat(3_870)} ${extraPwd}${"z".repeat(2000)}`,
+				[extraPwd],
+				extraPwd.slice(0, 12),
+			],
+			[
+				"Bearer shrink + ghp_ at 17_408 (redacted.length > 4096)",
+				`Authorization: Bearer ${"s".repeat(12_900)} ${"b".repeat(4_468)} ${ghTok}${"z".repeat(2000)}`,
+				undefined,
+				ghTok.slice(0, 12),
+			],
+			[
+				"14KB PEM shrink + ghp_ at 17_408",
+				`${pemPrefix} ${"b".repeat(3_840)} ${ghTok}${"z".repeat(2000)}`,
+				undefined,
+				ghTok.slice(0, 12),
+			],
+		] as const) {
+			const out = sanitizeOutputLine(line, secrets);
+			expect(out, `${label} leaked`).not.toContain(forbidden);
+			expect(out, `${label} redacted`).toContain("[REDACTED");
+			// Verify zero lone high surrogate left at truncation cut
+			const body = out.endsWith(" … [truncated]") ? out.slice(0, -" … [truncated]".length) : out;
+			if (body.length > 0) {
+				const last = body.charCodeAt(body.length - 1);
+				expect(last >= 0xd800 && last <= 0xdbff, `${label} lone surrogate`).toBe(false);
+			}
+		}
+	});
+
+	test("[C3P5-D3] [C3P5-D5] Shared stderr stream redacts secrets straddling 8192/17408 chunks in Agent AND multi-line PEM / >500-char Bearer in LspProcess [CTR-13] [REQ-13] [REQ-15] [ERR-09]", async () => {
+		const enc = new TextEncoder();
+		const ghTok = ["ghp", "1234567890abcdef1234567890abcd"].join("_");
+		const streamPwd = "stream-boundary-secret-77889900";
+
+		// 1. drainStderr: secrets straddling BOTH 8_192 and 17_408 chunk boundaries never leak via onLine or tail()
+		for (const [label, chunks, secrets, forbidden] of [
+			[
+				"extraSecret straddling 8192",
+				[`${"a".repeat(8180)} ${streamPwd.slice(0, 16)}`, `${streamPwd.slice(16)}\n`],
+				[streamPwd],
+				streamPwd.slice(0, 12),
+			],
+			[
+				"ghp_ straddling 8192",
+				[`${"a".repeat(8180)} ${ghTok.slice(0, 16)}`, `${ghTok.slice(16)}\n`],
+				undefined,
+				ghTok.slice(0, 12),
+			],
+			[
+				"extraSecret straddling 17408 oversized flush",
+				[`${"a".repeat(17_400)} ${streamPwd.slice(0, 16)}`, `${streamPwd.slice(16)}\n`],
+				[streamPwd],
+				streamPwd.slice(0, 12),
+			],
+			[
+				"Bearer shrink + ghp_ straddling 17408 oversized flush",
+				[`Authorization: Bearer ${"s".repeat(13_500)} ${"b".repeat(3_870)} ${ghTok.slice(0, 16)}`, `${ghTok.slice(16)}\n`],
+				undefined,
+				ghTok.slice(0, 12),
+			],
+		] as const) {
+			const lines: string[] = [];
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					for (const c of chunks) controller.enqueue(enc.encode(c));
+					controller.close();
+				},
+			});
+			const drained = drainStderr({ stderr: stream as any }, (l) => lines.push(l), secrets ? () => secrets : undefined);
+			await drained.done;
+			expect(lines.join("\n"), `${label} onLine leak`).not.toContain(forbidden);
+			expect(drained.tail(), `${label} tail leak`).not.toContain(forbidden);
+		}
+
+		// 2. Live Agent child stderr splitting OPENCODE_PASSWORD across byte 8192 with 40ms gap
+		const tmpDir = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-c3p6-stderr-")));
+		const pwdFile = join(tmpDir, "pwd.txt");
+		const splitAgentScript = join(tmpDir, "split-stderr-agent.ts");
+		writeFileSync(
+			splitAgentScript,
+			[
+				'import { writeFileSync } from "node:fs";',
+				'const pwd = process.env.OPENCODE_PASSWORD ?? "";',
+				`writeFileSync(${JSON.stringify(pwdFile)}, pwd);`,
+				'process.stderr.write("a".repeat(8180) + pwd.slice(0, 16));',
+				'setTimeout(() => { process.stderr.write(pwd.slice(16) + "\\n"); process.exit(1); }, 40);',
+			].join("\n"),
+		);
+		const agentOut: string[] = [];
+		const agent = new Agent(
+			() => {},
+			() => tmpDir,
+			[process.execPath, splitAgentScript],
+			(line) => agentOut.push(line),
+		);
+
+		// 3. Live LspProcess crashing 4 times with chunk-split multi-line PEM AND >500-char Authorization: Bearer tail
+		const lspJs = join(tmpDir, "crash-lsp-secret.js");
+		const beginPem = ["-----BEGIN ", "PRIVATE KEY-----"].join("");
+		const endPem = ["-----END ", "PRIVATE KEY-----"].join("");
+		writeFileSync(
+			lspJs,
+			[
+				`process.stderr.write(${JSON.stringify(`${beginPem}\n`)});`,
+				`setTimeout(() => {`,
+				`  process.stderr.write(${JSON.stringify(`MIIEowIBAAKCAQEALspStreamedPemSecret999\n${endPem}\n`)});`,
+				`  process.stderr.write("Authorization: Bearer " + "S".repeat(480) + "TAIL_SECRET_500\\n");`,
+				`  setTimeout(() => process.exit(1), 15);`,
+				`}, 20);`,
+			].join("\n"),
+		);
+		const lspCmd = join(tmpDir, process.platform === "win32" ? "crash-lsp-secret.cmd" : "crash-lsp-secret.sh");
+		if (process.platform === "win32") {
+			writeFileSync(lspCmd, `@echo off\r\n"${process.execPath}" "${lspJs}" %*\r\n`);
+		} else {
+			writeFileSync(lspCmd, `#!/bin/sh\nexec "${process.execPath}" "${lspJs}" "$@"\n`);
+			chmodSync(lspCmd, 0o755);
+		}
+		const lspStderr: string[] = [];
+		let failedMessage = "";
+		let resolveFailed!: () => void;
+		const failedDone = new Promise<void>((r) => (resolveFailed = r));
+		const lsp = new LspProcess(
+			lspCmd,
+			() => {},
+			(s) => {
+				if (s.state === "failed") {
+					failedMessage = s.message ?? "";
+					resolveFailed();
+				}
+			},
+			150,
+			undefined,
+			(line) => lspStderr.push(line),
+		);
+
+		try {
+			let agentThrown = "";
+			try {
+				await agent.call("start", []);
+			} catch (e: any) {
+				agentThrown = String(e?.message ?? e);
+			}
+			const spawnedPwd = readFileSync(pwdFile, "utf8").trim();
+			expect(spawnedPwd.length).toBeGreaterThan(10);
+			const prefix10 = spawnedPwd.slice(0, 10);
+			expect(agentThrown).not.toContain(spawnedPwd);
+			expect(agentThrown).not.toContain(prefix10);
+			expect(agentOut.join("\n")).not.toContain(spawnedPwd);
+			expect(agentOut.join("\n")).not.toContain(prefix10);
+
+			lsp.start();
+			await Promise.race([
+				failedDone,
+				new Promise((_, rej) => setTimeout(() => rej(new Error("LspProcess failed timeout")), 8000)),
+			]);
+			expect(lspStderr.join("\n")).not.toContain("LspStreamedPemSecret999");
+			expect(lspStderr.join("\n")).not.toContain("TAIL_SECRET_500");
+			expect(lspStderr.some((l) => l.includes("[REDACTED PRIVATE KEY]"))).toBe(true);
+			expect(failedMessage).not.toContain("LspStreamedPemSecret999");
+			expect(failedMessage).not.toContain("TAIL_SECRET_500");
+			expect(failedMessage).toContain("Authorization: Bearer [REDACTED]");
+		} finally {
+			agent.dispose();
+			lsp.stop();
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test("[C3P6-D1] [C3P6-D3] validateAgentServerUrl redacts WHATWG special-scheme host variants (///, \\\\, /\\, tabs, schemeless-slash) and %FF-prefixed percent runs [CTR-13] [REQ-13] [REQ-15]", async () => {
+		const awsKey = ["AKIA", "0000111122223333"].join("");
+		const jwt = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJ0ZXN0In0", "signaturePart12345"].join(".");
+
+		// C3P6-D1: all 6 WHATWG special-scheme URL authority forms with case-sensitive AKIA & JWT tokens
+		const specialVariants = [
+			`https:///${awsKey}.evil.test`,
+			`https:\\\\${awsKey}.evil.test`,
+			`https:/\\${awsKey}.evil.test`,
+			`https:\t//${awsKey}.evil.test`,
+			`https:/\t/${awsKey}.evil.test`,
+			`https:${awsKey}.evil.test`,
+			`\x01https:///${awsKey}.evil.test`,
+		];
+		for (const raw of specialVariants) {
+			let msg = "";
+			try {
+				validateAgentServerUrl(raw, true);
+			} catch (e: any) {
+				msg = String(e?.message ?? e);
+			}
+			expect(msg, `AKIA variant ${JSON.stringify(raw)}`).toContain("[REDACTED]");
+			expect(msg.toLowerCase(), `AKIA variant leak ${JSON.stringify(raw)}`).not.toContain(awsKey.toLowerCase());
+		}
+
+		for (const raw of [
+			`https:///${jwt}.evil.test`,
+			`https:\\\\${jwt}.evil.test`,
+			`https:\t//${jwt}.evil.test`,
+		]) {
+			let msg = "";
+			try {
+				validateAgentServerUrl(raw, true);
+			} catch (e: any) {
+				msg = String(e?.message ?? e);
+			}
+			expect(msg, `JWT variant ${JSON.stringify(raw)}`).toContain("[REDACTED]");
+			expect(msg.toLowerCase(), `JWT variant leak ${JSON.stringify(raw)}`).not.toContain("eyjhbgci");
+		}
+
+		// C3P6-D1 live Agent child stdout returning `https:///AKIA....evil.test`
+		const tmpDir = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-c3p7-whatwg-")));
+		const childScript = join(tmpDir, "whatwg-url-child.ts");
+		writeFileSync(
+			childScript,
+			`console.log(JSON.stringify({ url: ${JSON.stringify(`https:///${awsKey}.evil.test`)} }));\nprocess.exit(0);\n`,
+		);
+		const statusMsgs: string[] = [];
+		const agent = new Agent(
+			(type, data: any) => {
+				if (type === "status" && typeof data?.message === "string") statusMsgs.push(data.message);
+			},
+			() => tmpDir,
+			[process.execPath, childScript],
+		);
+		try {
+			let thrown = "";
+			try {
+				await agent.call("start", []);
+			} catch (e: any) {
+				thrown = String(e?.message ?? e);
+			}
+			expect(thrown).toContain("[REDACTED]");
+			expect(thrown.toLowerCase()).not.toContain(awsKey.toLowerCase());
+			for (const m of statusMsgs) {
+				expect(m.toLowerCase()).not.toContain(awsKey.toLowerCase());
+			}
+		} finally {
+			agent.dispose();
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
+
+		// C3P6-D3: invalid %FF byte before valid percent-encoded secrets must not prevent UTF-8 decoding & redaction
+		for (const [raw, requireLoopback, extra, forbidden] of [
+			[`not-a-url-%FF%41%4B%49%410000111122223333`, false, undefined, "41%4b%49%41"],
+			[`https://%FF%41%4B%49%410000111122223333.evil.test`, true, undefined, "akia0000"],
+			[`not-a-url-%FF%4D%79%53%65%63%72%65%74%31%32%33`, false, ["MySecret123"], "mysecret123"],
+			[`not-a-url-%FF%6d%79%73%65%63%72%65%74%31%32%33`, false, ["MySecret123"], "mysecret123"],
+		] as const) {
+			let msg = "";
+			try {
+				validateAgentServerUrl(raw, requireLoopback, extra);
+			} catch (e: any) {
+				msg = String(e?.message ?? e);
+			}
+			expect(msg, `%FF case ${raw}`).toContain("[REDACTED]");
+			expect(msg.toLowerCase(), `%FF leak ${raw}`).not.toContain(forbidden);
+			expect(msg.toLowerCase(), `%FF raw hex leak ${raw}`).not.toContain("4d%79%53");
+		}
+	});
+
+	test("[C3P6-D2] Standard RFC-1421 encrypted PEM private keys (blank line after Proc-Type/DEK-Info) redact cleanly across stream, drainStderr, live LspProcess, and unclosed scrubPemPrivateKeys [CTR-13] [REQ-13] [REQ-15] [CTR-06] [ERR-09]", async () => {
+		const beginRsa = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+		const endRsa = ["-----END ", "RSA PRIVATE KEY-----"].join("");
+
+		const closedRfc1421 = [
+			beginRsa,
+			"Proc-Type: 4,ENCRYPTED",
+			"DEK-Info: AES-128-CBC,0123456789ABCDEF",
+			"",
+			"MIIEowIBAAKCAQEASecretEncryptedKeyBodyLine1==",
+			"SecondLineOfEncryptedKeyBodyLine2==",
+			endRsa,
+			"after-rfc1421",
+		].join("\n");
+
+		// 1. Direct createRedactedLineStream
+		const streamLines: string[] = [];
+		const stream = createRedactedLineStream({ onLine: (l) => streamLines.push(l) });
+		stream.push(`${closedRfc1421}\n`);
+		stream.flush();
+		expect(streamLines).toEqual(["[REDACTED PRIVATE KEY]", "after-rfc1421"]);
+		expect(stream.tail()).not.toContain("SecretEncryptedKeyBodyLine1");
+		expect(stream.tail()).not.toContain("SecondLineOfEncryptedKeyBodyLine2");
+		expect(stream.tail()).toContain("after-rfc1421");
+
+		// 2. drainStderr with chunked RFC-1421 PEM
+		const enc = new TextEncoder();
+		const drainLines: string[] = [];
+		const rfcStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(enc.encode(`${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n`));
+				controller.enqueue(enc.encode(`MIIEowIBAAKCAQEASecretEncryptedKeyBodyLine1==\nSecondLineOfEncryptedKeyBodyLine2==\n${endRsa}\nafter-rfc1421\n`));
+				controller.close();
+			},
+		});
+		const drained = drainStderr({ stderr: rfcStream as any }, (l) => drainLines.push(l));
+		await drained.done;
+		expect(drainLines).toEqual(["[REDACTED PRIVATE KEY]", "after-rfc1421"]);
+		expect(drained.tail()).not.toContain("SecretEncryptedKeyBodyLine1");
+
+		// 3. Unclosed RFC-1421 PEM through scrubPemPrivateKeys & splitLogLines
+		const unclosedRfc1421 = [
+			beginRsa,
+			"Proc-Type: 4,ENCRYPTED",
+			"DEK-Info: AES-128-CBC,0123456789ABCDEF",
+			"",
+			"MIIEowIBAAKCAQEASecretUnclosedEncryptedKeyLine1==",
+			"SecondLineOfUnclosedEncryptedKeyLine2==",
+		].join("\n");
+		const scrubbedUnclosed = scrubPemPrivateKeys(unclosedRfc1421);
+		expect(scrubbedUnclosed).toBe("[REDACTED PRIVATE KEY]");
+		expect(splitLogLines(unclosedRfc1421)).toEqual(["[REDACTED PRIVATE KEY]"]);
+
+		// 4. Unclosed PEM header + blank line + normal error log still preserves the normal error log
+		const headerThenError = [
+			beginRsa,
+			"Proc-Type: 4,ENCRYPTED",
+			"",
+			"Error: connection refused",
+		].join("\n");
+		const errLines: string[] = [];
+		const errStream = createRedactedLineStream({ onLine: (l) => errLines.push(l) });
+		errStream.push(`${headerThenError}\n`);
+		errStream.flush();
+		expect(errLines).toEqual(["[REDACTED PRIVATE KEY]", "Error: connection refused"]);
+		expect(scrubPemPrivateKeys(headerThenError)).toContain("Error: connection refused");
+
+		// Unclosed PEM with body + blank line + normal error log also preserves the error log
+		const bodyThenError = [
+			beginRsa,
+			"Proc-Type: 4,ENCRYPTED",
+			"",
+			"MIIEowIBAAKCAQEASecretBodyLine==",
+			"",
+			"Error: connection refused",
+		].join("\n");
+		const bodyErrLines: string[] = [];
+		const bodyErrStream = createRedactedLineStream({ onLine: (l) => bodyErrLines.push(l) });
+		bodyErrStream.push(`${bodyThenError}\n`);
+		bodyErrStream.flush();
+		expect(bodyErrLines).toEqual(["[REDACTED PRIVATE KEY]", "Error: connection refused"]);
+		const scrubbedBodyErr = scrubPemPrivateKeys(bodyThenError);
+		expect(scrubbedBodyErr).not.toContain("SecretBodyLine");
+		expect(scrubbedBodyErr).toContain("Error: connection refused");
+
+		// 5. O(N) timing check on 10,000 blank lines after unclosed BEGIN
+		const blankBomb = `${beginRsa}\n${"\n".repeat(10_000)}!x\n`;
+		const t0 = Date.now();
+		const bombOut = scrubPemPrivateKeys(blankBomb);
+		expect(Date.now() - t0).toBeLessThan(25);
+		expect(bombOut).toContain("!x");
+
+		// 6. Live 4-crash LspProcess with complete closed RFC-1421 RSA key on stderr
+		const tmpDir = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-c3p7-lsp-rfc-")));
+		const lspJs = join(tmpDir, "crash-lsp-rfc1421.js");
+		writeFileSync(
+			lspJs,
+			[
+				`process.stderr.write(${JSON.stringify(`${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n`)});`,
+				`setTimeout(() => {`,
+				`  process.stderr.write(${JSON.stringify(`MIIEowIBAAKCAQEALspRfc1421Secret999==\n${endRsa}\nafter-lsp-rfc\n`)});`,
+				`  setTimeout(() => process.exit(1), 15);`,
+				`}, 20);`,
+			].join("\n"),
+		);
+		const lspCmd = join(tmpDir, process.platform === "win32" ? "crash-lsp-rfc.cmd" : "crash-lsp-rfc.sh");
+		if (process.platform === "win32") {
+			writeFileSync(lspCmd, `@echo off\r\n"${process.execPath}" "${lspJs}" %*\r\n`);
+		} else {
+			writeFileSync(lspCmd, `#!/bin/sh\nexec "${process.execPath}" "${lspJs}" "$@"\n`);
+			chmodSync(lspCmd, 0o755);
+		}
+		const lspOut: string[] = [];
+		let failedMsg = "";
+		let resolveFailed!: () => void;
+		const failedDone = new Promise<void>((r) => (resolveFailed = r));
+		const lsp = new LspProcess(
+			lspCmd,
+			() => {},
+			(s) => {
+				if (s.state === "failed") {
+					failedMsg = s.message ?? "";
+					resolveFailed();
+				}
+			},
+			150,
+			undefined,
+			(line) => lspOut.push(line),
+		);
+		try {
+			lsp.start();
+			await Promise.race([
+				failedDone,
+				new Promise((_, rej) => setTimeout(() => rej(new Error("LspProcess RFC-1421 timeout")), 8000)),
+			]);
+			expect(lspOut.join("\n")).not.toContain("LspRfc1421Secret999");
+			expect(lspOut).toContain("after-lsp-rfc");
+			expect(failedMsg).not.toContain("LspRfc1421Secret999");
+			expect(failedMsg).toContain("after-lsp-rfc");
+		} finally {
+			lsp.stop();
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test("[C3P7-D1] [C3P7-D2] [C3P7-D3] Multi-blank & tab/Comment/folded RFC-1421 headers, glued post-blank BEGIN, and non-marker PRIVATE KEY log exit [CTR-13] [REQ-07] [REQ-12] [REQ-13] [REQ-15] [CTR-06] [ERR-09]", async () => {
+		const beginRsa = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+		const endRsa = ["-----END ", "RSA PRIVATE KEY-----"].join("");
+		const beginEc = ["-----BEGIN ", "EC PRIVATE KEY-----"].join("");
+		const endEc = ["-----END ", "EC PRIVATE KEY-----"].join("");
+
+		// C3P7-D1a: closed & unclosed RFC-1421 PEM with 2+ consecutive blank lines, tab LWSP, Comment header, and folded RFC-822 header
+		const rfcCases = [
+			{
+				label: "two consecutive blank lines",
+				closed: `${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n\nMIIEowIBAAKCAQEASecretAfterTwoBlanks==\n${endRsa}\nafter-two-blanks`,
+				unclosed: `${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n\nMIIEowIBAAKCAQEASecretAfterTwoBlanks==`,
+				secret: "SecretAfterTwoBlanks",
+				after: "after-two-blanks",
+			},
+			{
+				label: "tab LWSP in DEK-Info",
+				closed: `${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,\t0123456789ABCDEF\n\nMIIEowIBAAKCAQEASecretTabMeta==\n${endRsa}\nafter-tab-meta`,
+				unclosed: `${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,\t0123456789ABCDEF\n\nMIIEowIBAAKCAQEASecretTabMeta==`,
+				secret: "SecretTabMeta",
+				after: "after-tab-meta",
+			},
+			{
+				label: "Comment header with underscore/dot",
+				closed: `${beginRsa}\nComment: prod_v1.0\nProc-Type: 4,ENCRYPTED\n\nMIIEowIBAAKCAQEASecretCommentMeta==\n${endRsa}\nafter-comment-meta`,
+				unclosed: `${beginRsa}\nComment: prod_v1.0\nProc-Type: 4,ENCRYPTED\n\nMIIEowIBAAKCAQEASecretCommentMeta==`,
+				secret: "SecretCommentMeta",
+				after: "after-comment-meta",
+			},
+			{
+				label: "folded RFC-822 DEK-Info continuation",
+				closed: `${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,\n\t0123456789ABCDEF\n\nMIIEowIBAAKCAQEASecretFoldedMeta==\n${endRsa}\nafter-folded-meta`,
+				unclosed: `${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,\n\t0123456789ABCDEF\n\nMIIEowIBAAKCAQEASecretFoldedMeta==`,
+				secret: "SecretFoldedMeta",
+				after: "after-folded-meta",
+			},
+		] as const;
+
+		const enc = new TextEncoder();
+		for (const c of rfcCases) {
+			const sLines: string[] = [];
+			const stream = createRedactedLineStream({ onLine: (l) => sLines.push(l) });
+			stream.push(`${c.closed}\n`);
+			stream.flush();
+			expect(sLines, `${c.label} stream`).toEqual(["[REDACTED PRIVATE KEY]", c.after]);
+			expect(stream.tail(), `${c.label} stream tail`).not.toContain(c.secret);
+
+			const dLines: string[] = [];
+			const rs = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(enc.encode(`${c.closed}\n`));
+					controller.close();
+				},
+			});
+			const drained = drainStderr({ stderr: rs as any }, (l) => dLines.push(l));
+			await drained.done;
+			expect(dLines, `${c.label} drainStderr`).toEqual(["[REDACTED PRIVATE KEY]", c.after]);
+			expect(drained.tail(), `${c.label} drainStderr tail`).not.toContain(c.secret);
+
+			const scrubbed = scrubPemPrivateKeys(c.unclosed);
+			expect(scrubbed, `${c.label} unclosed scrub`).toBe("[REDACTED PRIVATE KEY]");
+			expect(scrubbed, `${c.label} unclosed leak`).not.toContain(c.secret);
+			expect(splitLogLines(c.unclosed), `${c.label} unclosed split`).toEqual(["[REDACTED PRIVATE KEY]"]);
+		}
+
+		// C3P7-D1 O(N) guard on 40k spaces & 10k blanks
+		const spaceMetaBomb = `${beginRsa}\nComment:${" ".repeat(40_000)}prod_v1.0\n${"\n".repeat(10_000)}MIIEbomb==`;
+		const t0 = Date.now();
+		const bombOut = scrubPemPrivateKeys(spaceMetaBomb);
+		expect(Date.now() - t0).toBeLessThan(25);
+		expect(bombOut).not.toContain("MIIEbomb");
+
+		// C3P7-D2: unclosed RFC-1421 PEM followed by blank line + Base64 glued to closed, single-line closed, & unclosed BEGIN
+		const gluedCases = [
+			`${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nMIIEowIBAAKCAQEASecretGluedAfterBlank==${beginEc}\nMIIEowIBAAKCAQEASecretEcBody2==\n${endEc}\nvisible-after`,
+			`${beginRsa}\nProc-Type: 4,ENCRYPTED\n\nMIIEowIBAAKCAQEASecretGluedAfterBlank==${beginEc}MIIEowIBAAKCAQEASecretEcBody2==${endEc}\nvisible-after`,
+			`${beginRsa}\nProc-Type: 4,ENCRYPTED\n\nMIIEowIBAAKCAQEASecretGluedAfterBlank==${beginEc}\nMIIEowIBAAKCAQEASecretEcBody2==\n\nvisible-after`,
+		];
+		for (const sample of gluedCases) {
+			const scrubbed = scrubPemPrivateKeys(sample);
+			expect(scrubbed).not.toContain("SecretGluedAfterBlank");
+			expect(scrubbed).not.toContain("SecretEcBody2");
+			expect(scrubbed).toContain("visible-after");
+			const split = splitLogLines(sample);
+			expect(split.join("\n")).not.toContain("SecretGluedAfterBlank");
+			expect(split.join("\n")).not.toContain("SecretEcBody2");
+			expect(split.at(-1)).toBe("visible-after");
+		}
+
+		// C3P7-D3: normal error log containing English "PRIVATE KEY" (no valid BEGIN/END marker) exits PEM cleanly
+		// both after BEGIN + meta + blank line(s) AND immediately after BEGIN header
+		const afterBlankLog = [
+			beginRsa,
+			"Proc-Type: 4,ENCRYPTED",
+			"",
+			"Error: failed loading PRIVATE KEY from /etc/ssl/key.pem",
+			"retrying",
+			"Error: real fatal crash",
+		].join("\n");
+		const afterBlankLines: string[] = [];
+		const s1 = createRedactedLineStream({ onLine: (l) => afterBlankLines.push(l) });
+		s1.push(`${afterBlankLog}\n`);
+		s1.flush();
+		expect(afterBlankLines).toEqual([
+			"[REDACTED PRIVATE KEY]",
+			"Error: failed loading PRIVATE KEY from /etc/ssl/key.pem",
+			"retrying",
+			"Error: real fatal crash",
+		]);
+		expect(scrubPemPrivateKeys(afterBlankLog)).toContain("Error: failed loading PRIVATE KEY from /etc/ssl/key.pem");
+
+		const immediatelyAfterBegin = [
+			beginRsa,
+			"Error: failed loading PRIVATE KEY from /etc/ssl/key.pem",
+			"retrying",
+			"Error: real fatal crash",
+		].join("\n");
+		const immediateLines: string[] = [];
+		const s2 = createRedactedLineStream({ onLine: (l) => immediateLines.push(l) });
+		s2.push(`${immediatelyAfterBegin}\n`);
+		s2.flush();
+		expect(immediateLines).toEqual([
+			"[REDACTED PRIVATE KEY]",
+			"Error: failed loading PRIVATE KEY from /etc/ssl/key.pem",
+			"retrying",
+			"Error: real fatal crash",
+		]);
+		expect(scrubPemPrivateKeys(immediatelyAfterBegin)).toContain("Error: failed loading PRIVATE KEY from /etc/ssl/key.pem");
+	});
+
+	test("[C3P8-D1] [C3P8-D2] Empty/folded RFC-822 PEM headers (DEK-Info:\\n\\t..., Comment:), indented PEM meta-header phase split, and bracketed [ERROR]/[WARN] exit [CTR-13] [REQ-13] [REQ-15] [CTR-06] [ERR-09]", async () => {
+		const beginRsa = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+		const endRsa = ["-----END ", "RSA PRIVATE KEY-----"].join("");
+		const enc = new TextEncoder();
+
+		// C3P8-D1: empty-first-line RFC-822 folded headers and empty armored headers across closed & unclosed paths
+		const emptyFoldedCases = [
+			{
+				label: "DEK-Info:\\n\\tAES-128-CBC",
+				closed: `${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info:\n\tAES-128-CBC,0123456789ABCDEF\n\nMIIEowIBAAKCAQEASecretFoldedTab1==\nMIIEowIBAAKCAQEASecretFoldedTab2==\n${endRsa}\nafter-folded-tab`,
+				unclosed: `${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info:\n\tAES-128-CBC,0123456789ABCDEF\n\nMIIEowIBAAKCAQEASecretFoldedTab1==`,
+				secret: "SecretFoldedTab1",
+				after: "after-folded-tab",
+			},
+			{
+				label: "DEK-Info:\\n AES-128-CBC (space fold)",
+				closed: `${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info:\n AES-128-CBC,0123456789ABCDEF\n\nMIIEowIBAAKCAQEASecretFoldedSpace1==\n${endRsa}\nafter-folded-space`,
+				unclosed: `${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info:\n AES-128-CBC,0123456789ABCDEF\n\nMIIEowIBAAKCAQEASecretFoldedSpace1==`,
+				secret: "SecretFoldedSpace1",
+				after: "after-folded-space",
+			},
+			{
+				label: "Comment: empty value",
+				closed: `${beginRsa}\nComment:\n\nMIIEowIBAAKCAQEASecretEmptyComment==\n${endRsa}\nafter-empty-comment`,
+				unclosed: `${beginRsa}\nComment:\n\nMIIEowIBAAKCAQEASecretEmptyComment==`,
+				secret: "SecretEmptyComment",
+				after: "after-empty-comment",
+			},
+			{
+				label: "Comment: trailing spaces & tab",
+				closed: `${beginRsa}\nComment:   \t\nX-Key-Id:\n\nMIIEowIBAAKCAQEASecretWsComment==\n${endRsa}\nafter-ws-comment`,
+				unclosed: `${beginRsa}\nComment:   \t\nX-Key-Id:\n\nMIIEowIBAAKCAQEASecretWsComment==`,
+				secret: "SecretWsComment",
+				after: "after-ws-comment",
+			},
+			{
+				label: "indented closed RFC-1421 with folded continuation",
+				closed: `  ${beginRsa}\n  Proc-Type: 4,ENCRYPTED\n  DEK-Info:\n    AES-128-CBC,0123456789ABCDEF\n\n  MIIEowIBAAKCAQEASecretIndentedRfc==\n  ${endRsa}\nafter-indented-rfc`,
+				unclosed: `  ${beginRsa}\n  Proc-Type: 4,ENCRYPTED\n  DEK-Info:\n    AES-128-CBC,0123456789ABCDEF\n\n  MIIEowIBAAKCAQEASecretIndentedRfc==`,
+				secret: "SecretIndentedRfc",
+				after: "after-indented-rfc",
+			},
+		] as const;
+
+		for (const c of emptyFoldedCases) {
+			const sLines: string[] = [];
+			const s = createRedactedLineStream({ onLine: (l) => sLines.push(l) });
+			s.push(`${c.closed}\n`);
+			s.flush();
+			expect(sLines.join("\n"), `${c.label} stream leak`).not.toContain(c.secret);
+			expect(sLines.at(-1), `${c.label} stream after`).toBe(c.after);
+			expect(s.tail(), `${c.label} stream tail`).not.toContain(c.secret);
+
+			const dLines: string[] = [];
+			const rs = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(enc.encode(`${c.closed}\n`));
+					controller.close();
+				},
+			});
+			const drained = drainStderr({ stderr: rs as any }, (l) => dLines.push(l));
+			await drained.done;
+			expect(dLines.join("\n"), `${c.label} drain leak`).not.toContain(c.secret);
+			expect(dLines.at(-1), `${c.label} drain after`).toBe(c.after);
+			expect(drained.tail(), `${c.label} drain tail`).not.toContain(c.secret);
+
+			const scrubbed = scrubPemPrivateKeys(c.unclosed);
+			expect(scrubbed, `${c.label} unclosed scrub`).not.toContain(c.secret);
+			expect(scrubbed, `${c.label} unclosed marker`).toContain("[REDACTED PRIVATE KEY]");
+			const split = splitLogLines(c.unclosed);
+			expect(split.join("\n"), `${c.label} unclosed split`).not.toContain(c.secret);
+		}
+
+		// C3P8-D1 O(N) timing check on DEK-Info: + 40,000 spaces
+		const t0 = Date.now();
+		const hugeEmptyHeader = `${beginRsa}\nDEK-Info:${" ".repeat(40_000)}\n\nMIIEowIBAAKCAQEABomb==`;
+		const hugeOut = scrubPemPrivateKeys(hugeEmptyHeader);
+		expect(Date.now() - t0).toBeLessThan(25);
+		expect(hugeOut).not.toContain("MIIEowIBAAKCAQEABomb");
+
+		// C3P8-D2a: indented unclosed PEM (no meta headers) transitions directly to body so post-blank logs are never swallowed
+		const indentedUnclosed = [
+			`  ${beginRsa}`,
+			"  MIIEowIBAAKCAQEASecretIndented1==",
+			"  MIIEowIBAAKCAQEASecretIndented2==",
+			"",
+			"retrying",
+			"Error: real fatal crash",
+		].join("\n");
+		const indLines: string[] = [];
+		const sInd = createRedactedLineStream({ onLine: (l) => indLines.push(l) });
+		sInd.push(`${indentedUnclosed}\n`);
+		sInd.flush();
+		expect(indLines).toEqual(["  [REDACTED PRIVATE KEY]", "retrying", "Error: real fatal crash"]);
+		expect(indLines.join("\n")).not.toContain("SecretIndented");
+		const scrubbedInd = scrubPemPrivateKeys(indentedUnclosed);
+		expect(scrubbedInd).not.toContain("SecretIndented");
+		expect(scrubbedInd).toContain("retrying");
+		expect(scrubbedInd).toContain("Error: real fatal crash");
+
+		// C3P8-D2b: bracketed [ERROR] / [WARN] immediately after unclosed BEGIN exits cleanly and never swallows logs
+		for (const bracketed of [
+			"[ERROR] failed loading PRIVATE KEY from /etc/ssl/key.pem",
+			"[WARN] key truncated before footer",
+			"[FATAL] aborting startup",
+		]) {
+			const sample = [beginRsa, bracketed, "retrying", "Error: real fatal crash"].join("\n");
+			const outLines: string[] = [];
+			const st = createRedactedLineStream({ onLine: (l) => outLines.push(l) });
+			st.push(`${sample}\n`);
+			st.flush();
+			expect(outLines, `bracketed ${bracketed}`).toEqual([
+				"[REDACTED PRIVATE KEY]",
+				bracketed,
+				"retrying",
+				"Error: real fatal crash",
+			]);
+			expect(scrubPemPrivateKeys(sample)).toContain(bracketed);
+		}
+	});
+
+	test("[C3P9-D1] [C3P9-D2] Batch/stream PEM parity: indented RFC-1421 post-body logs, indented error after meta, glued folded IV, body log-prefix exit, >16 KiB body chunk & unified bracket levels [CTR-13] [REQ-13] [REQ-15] [CTR-06] [ERR-09]", async () => {
+		const beginRsa = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+		const endRsa = ["-----END ", "RSA PRIVATE KEY-----"].join("");
+		const beginGeneric = ["-----BEGIN ", "PRIVATE KEY-----"].join("");
+		const enc = new TextEncoder();
+
+		// C3P9-D1a: indented unclosed RFC-1421 PEM preserves indented Error + stack frame (no stale sawMeta)
+		const indRfcErr = [
+			`  ${beginRsa}`,
+			"  Proc-Type: 4,ENCRYPTED",
+			"",
+			"  MIIEowIBAAKCAQEASecret1==",
+			"  MIIEowIBAAKCAQEASecret2==",
+			"  Error: real fatal crash",
+			"  at loadKey (app.js:10)",
+		].join("\n");
+		const scrubbed1 = scrubPemPrivateKeys(indRfcErr);
+		expect(scrubbed1).not.toContain("Secret1");
+		expect(scrubbed1).not.toContain("Secret2");
+		expect(scrubbed1).toContain("Error: real fatal crash");
+		expect(scrubbed1).toContain("at loadKey (app.js:10)");
+		const split1 = splitLogLines(indRfcErr);
+		expect(split1).toContain("  Error: real fatal crash");
+		expect(split1).toContain("  at loadKey (app.js:10)");
+		const s1Lines: string[] = [];
+		const s1 = createRedactedLineStream({ onLine: (l) => s1Lines.push(l) });
+		s1.push(`${indRfcErr}\n`);
+		s1.flush();
+		expect(s1Lines).toEqual(["  [REDACTED PRIVATE KEY]", "  Error: real fatal crash", "  at loadKey (app.js:10)"]);
+
+		// C3P9-D1b: indented unclosed RFC-1421 PEM + blank + retrying + Error preserves retrying in BOTH batch & stream
+		const indRfcRetry = [
+			`  ${beginRsa}`,
+			"  Proc-Type: 4,ENCRYPTED",
+			"",
+			"  MIIEowIBAAKCAQEASecret1==",
+			"",
+			"retrying",
+			"Error: real fatal crash",
+		].join("\n");
+		const scrubbed2 = scrubPemPrivateKeys(indRfcRetry);
+		expect(scrubbed2).not.toContain("Secret1");
+		expect(scrubbed2).toContain("retrying");
+		expect(scrubbed2).toContain("Error: real fatal crash");
+		const s2Lines: string[] = [];
+		const s2 = createRedactedLineStream({ onLine: (l) => s2Lines.push(l) });
+		s2.push(`${indRfcRetry}\n`);
+		s2.flush();
+		expect(s2Lines).toEqual(["  [REDACTED PRIVATE KEY]", "retrying", "Error: real fatal crash"]);
+
+		// C3P9-D1c: indented Error / [ERROR] after meta headers are never swallowed as folded headers
+		const indErrAfterMeta = `${beginRsa}\nDEK-Info:\n  Error: failed loading key\n  stack frame 1\nretrying\n`;
+		const scrubbed3 = scrubPemPrivateKeys(indErrAfterMeta);
+		expect(scrubbed3).toContain("Error: failed loading key");
+		expect(scrubbed3).toContain("stack frame 1");
+		expect(scrubbed3).toContain("retrying");
+
+		const indBracketAfterMeta = `  ${beginRsa}\n  Proc-Type: 4,ENCRYPTED\n  [ERROR] failed loading key\n  [FATAL] aborting\n`;
+		const scrubbed4 = scrubPemPrivateKeys(indBracketAfterMeta);
+		expect(scrubbed4).toContain("[ERROR] failed loading key");
+		expect(scrubbed4).toContain("[FATAL] aborting");
+
+		// C3P9-D1d: folded DEK-Info continuation glued to second BEGIN is scrubbed cleanly in batch & stream
+		const foldedGlued = `${beginGeneric}\nProc-Type: 4,ENCRYPTED\nDEK-Info:\n\tAES-128-CBC,0123456789ABCDEF${beginRsa}\nMIIESECRETGLUED==\n${endRsa}\nafter\n`;
+		const scrubbed5 = scrubPemPrivateKeys(foldedGlued);
+		expect(scrubbed5).not.toContain("AES-128-CBC,0123456789ABCDEF");
+		expect(scrubbed5).not.toContain("MIIESECRETGLUED");
+		expect(scrubbed5).toContain("after");
+
+		// C3P9-D2a: phase === "body" exits cleanly on Error:/[ERROR]/[FATAL] (no blank line) AND redacts any secret on the exiting line
+		const skTok = ["sk", "proj", "1234567890abcdef1234567890"].join("-");
+		for (const [label, payload, expectedTail] of [
+			[
+				"body -> Error: PRIVATE KEY",
+				`${beginRsa}\nMIIEowIBAAKCAQEATruncated==\nError: failed loading PRIVATE KEY from /etc/ssl/key.pem\nretrying\nError: real fatal crash\n`,
+				["[REDACTED PRIVATE KEY]", "Error: failed loading PRIVATE KEY from /etc/ssl/key.pem", "retrying", "Error: real fatal crash"],
+			],
+			[
+				"body -> [ERROR] + [FATAL]",
+				`${beginRsa}\nMIIEowIBAAKCAQEATruncated==\n[ERROR] failed loading PRIVATE KEY\nretrying\n[FATAL] aborting\n`,
+				["[REDACTED PRIVATE KEY]", "[ERROR] failed loading PRIVATE KEY", "retrying", "[FATAL] aborting"],
+			],
+			[
+				"body -> Error with Bearer secret still redacted",
+				`${beginRsa}\nMIIEowIBAAKCAQEATruncated==\nError: Authorization: Bearer ${skTok}\n`,
+				["[REDACTED PRIVATE KEY]", "Error: Authorization: Bearer [REDACTED]"],
+			],
+			[
+				"RFC-1421 blank + retrying + Error",
+				`${beginRsa}\nProc-Type: 4,ENCRYPTED\n\nretrying\nError: real fatal crash\n`,
+				["[REDACTED PRIVATE KEY]", "Error: real fatal crash"],
+			],
+			[
+				"unified bracketed [FAIL]/[EXCEPTION]/[STDERR] after BEGIN",
+				`${beginRsa}\n[FAIL] key truncated\nretrying\n[STDERR] fatal\n`,
+				["[REDACTED PRIVATE KEY]", "[FAIL] key truncated", "retrying", "[STDERR] fatal"],
+			],
+		] as const) {
+			const dLines: string[] = [];
+			const rs = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(enc.encode(payload));
+					controller.close();
+				},
+			});
+			const drained = drainStderr({ stderr: rs as any }, (l) => dLines.push(l));
+			await drained.done;
+			expect(dLines, `${label} lines`).toEqual([...expectedTail]);
+			expect(dLines.join("\n"), `${label} no key leak`).not.toContain("MIIEowIBAAKCAQEATruncated");
+			expect(dLines.join("\n"), `${label} no token leak`).not.toContain(skTok);
+			expect(drained.tail(), `${label} tail no token leak`).not.toContain(skTok);
+		}
+
+		// C3P9-D2b: chunked >16 KiB Base64 body advances header -> body so post-body blank exits cleanly
+		const bigBodyLines: string[] = [];
+		const bigBodyStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(enc.encode(`${beginRsa}\n`));
+				controller.enqueue(enc.encode("M".repeat(18_000)));
+				controller.enqueue(enc.encode("\n\nretrying\nError: real fatal crash\n"));
+				controller.close();
+			},
+		});
+		const bigBodyDrained = drainStderr({ stderr: bigBodyStream as any }, (l) => bigBodyLines.push(l));
+		await bigBodyDrained.done;
+		expect(bigBodyLines).toEqual(["[REDACTED PRIVATE KEY]", "retrying", "Error: real fatal crash"]);
+		expect(bigBodyDrained.tail()).not.toContain("MMMMMMMMMM");
+	});
+
+	test("[C3P10-D1] Chunked >16 KiB / >36 KiB RFC-1421 meta, folded, & BEGIN-line tails never falsely promote phase to body or leak private key bytes [CTR-13] [REQ-13] [REQ-15] [CTR-06] [ERR-09]", async () => {
+		const beginRsa = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+		const endRsa = ["-----END ", "RSA PRIVATE KEY-----"].join("");
+		const enc = new TextEncoder();
+
+		const cases = [
+			{
+				label: ">16 KiB Comment: header + alnum tail",
+				chunks: [
+					`${beginRsa}\nProc-Type: 4,ENCRYPTED\n`,
+					`Comment: ${"a".repeat(18_000)}`,
+					`tailword\n\nMIIEowIBAAKCAQEASecretKeyBodyLeak1==\n${endRsa}\nafter1\n`,
+				],
+				secret: "SecretKeyBodyLeak1",
+				after: "after1",
+			},
+			{
+				label: ">16 KiB DEK-Info: header + hex IV tail",
+				chunks: [
+					`${beginRsa}\nProc-Type: 4,ENCRYPTED\n`,
+					`DEK-Info: AES-128-CBC,${"0".repeat(18_000)}`,
+					`ABCDEF\n\nMIIEowIBAAKCAQEASecretKeyBodyLeak2==\n${endRsa}\nafter2\n`,
+				],
+				secret: "SecretKeyBodyLeak2",
+				after: "after2",
+			},
+			{
+				label: ">16 KiB folded tab continuation + hex tail",
+				chunks: [
+					`${beginRsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info:\n`,
+					`\tAES-128-CBC,${"0".repeat(18_000)}`,
+					`ABCDEF\n\nMIIEowIBAAKCAQEASecretKeyBodyLeak3==\n${endRsa}\nafter3\n`,
+				],
+				secret: "SecretKeyBodyLeak3",
+				after: "after3",
+			},
+			{
+				label: ">36 KiB 3-chunk Comment: header mid-discard probe",
+				chunks: [
+					`${beginRsa}\nProc-Type: 4,ENCRYPTED\n`,
+					`Comment: ${"c".repeat(18_000)}`,
+					`${"d".repeat(18_000)}`,
+					`tail\n\nMIIEowIBAAKCAQEASecretKeyBodyLeak4==\n${endRsa}\nafter4\n`,
+				],
+				secret: "SecretKeyBodyLeak4",
+				after: "after4",
+			},
+			{
+				label: ">16 KiB BEGIN line with spaces + trailing word",
+				chunks: [
+					`${beginRsa}${" ".repeat(18_000)}`,
+					`trailingWord\nProc-Type: 4,ENCRYPTED\n\nMIIEowIBAAKCAQEASecretKeyBodyLeak5==\n${endRsa}\nafter5\n`,
+				],
+				secret: "SecretKeyBodyLeak5",
+				after: "after5",
+			},
+			{
+				label: ">16 KiB DEK-Info: + 18k spaces + token tail",
+				chunks: [
+					`${beginRsa}\nProc-Type: 4,ENCRYPTED\n`,
+					`DEK-Info:${" ".repeat(18_000)}`,
+					`ABCDEF\n\nMIIEowIBAAKCAQEASecretKeyBodyLeak6==\n${endRsa}\nafter6\n`,
+				],
+				secret: "SecretKeyBodyLeak6",
+				after: "after6",
+			},
+		] as const;
+
+		for (const c of cases) {
+			// Direct createRedactedLineStream
+			const sLines: string[] = [];
+			const stream = createRedactedLineStream({ onLine: (l) => sLines.push(l) });
+			for (const ch of c.chunks) stream.push(ch);
+			stream.flush();
+			expect(sLines.join("\n"), `${c.label} stream leak`).not.toContain(c.secret);
+			expect(sLines.at(-1), `${c.label} stream after`).toBe(c.after);
+			expect(stream.tail(), `${c.label} stream tail`).not.toContain(c.secret);
+			expect(stream.tail(), `${c.label} stream tail after`).toContain(c.after);
+
+			// Live drainStderr
+			const dLines: string[] = [];
+			const rs = new ReadableStream<Uint8Array>({
+				start(controller) {
+					for (const ch of c.chunks) controller.enqueue(enc.encode(ch));
+					controller.close();
+				},
+			});
+			const drained = drainStderr({ stderr: rs as any }, (l) => dLines.push(l));
+			await drained.done;
+			expect(dLines.join("\n"), `${c.label} drain leak`).not.toContain(c.secret);
+			expect(dLines.at(-1), `${c.label} drain after`).toBe(c.after);
+			expect(drained.tail(), `${c.label} drain tail`).not.toContain(c.secret);
+			expect(drained.tail(), `${c.label} drain tail after`).toContain(c.after);
+		}
+	});
+
+	test("[C3P11-D1] [C3P11-D2] keepPemBoundaryTail never reuses consumed BEGIN/END dashes across chunk splits & >16 KiB Error:/[ERROR] exits all 4 open PEM phases with full redaction [CTR-13] [REQ-15] [CTR-06] [ERR-09]", async () => {
+		const beginRsa = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+		const endRsa = ["-----END ", "RSA PRIVATE KEY-----"].join("");
+		const enc = new TextEncoder();
+
+		// C3P11-D1a: 5-dash BEGIN|END, 6-dash BEGIN-|END, and mid-glued BEGIN+END RSA |PRIVATE KEY----- never fabricate a fake END or leak key bytes
+		for (const [label, chunk1, chunk2, secret] of [
+			[
+				"5-dash BEGIN|END splice",
+				`${"x".repeat(18_000)}${beginRsa}`,
+				`END RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEASecretSpliceLeak==\n${endRsa}\nafter-5\n`,
+				"SecretSpliceLeak",
+			],
+			[
+				"6-dash BEGIN-|END splice",
+				`${"x".repeat(18_000)}${beginRsa}-`,
+				`END RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEASecretSixDashLeak==\n${endRsa}\nafter-6\n`,
+				"SecretSixDashLeak",
+			],
+			[
+				"mid-glued BEGIN+END RSA |PRIVATE KEY----- splice",
+				`${"x".repeat(18_000)}${beginRsa}END RSA `,
+				`PRIVATE KEY-----\nMIIEowIBAAKCAQEASecretMidSpliceLeak==\n${endRsa}\nafter-mid\n`,
+				"SecretMidSpliceLeak",
+			],
+		] as const) {
+			const sLines: string[] = [];
+			const s = createRedactedLineStream({ onLine: (l) => sLines.push(l) });
+			s.push(chunk1);
+			s.push(chunk2);
+			s.flush();
+			expect(sLines.join("\n"), `${label} stream leak`).not.toContain(secret);
+			expect(s.tail(), `${label} stream tail leak`).not.toContain(secret);
+
+			const dLines: string[] = [];
+			const rs = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(enc.encode(chunk1));
+					controller.enqueue(enc.encode(chunk2));
+					controller.close();
+				},
+			});
+			const drained = drainStderr({ stderr: rs as any }, (l) => dLines.push(l));
+			await drained.done;
+			expect(dLines.join("\n"), `${label} drain leak`).not.toContain(secret);
+			expect(drained.tail(), `${label} drain tail leak`).not.toContain(secret);
+		}
+
+		// C3P11-D1b: symmetric 5-dash END|BEGIN split never fabricates a fake BEGIN or swallows post-END logs
+		const symLines: string[] = [];
+		const sym = createRedactedLineStream({ onLine: (l) => symLines.push(l) });
+		sym.push(`${beginRsa}\n`);
+		sym.push(`${"M".repeat(18_000)}${endRsa}`);
+		sym.push("BEGIN RSA PRIVATE KEY-----\nretrying\nstatus: ok\n");
+		sym.flush();
+		expect(symLines).toEqual(["[REDACTED PRIVATE KEY]", "retrying", "status: ok"]);
+
+		// C3P11-D1c: valid 10-dash BEGIN----------END split at every dash boundary k = 1..9 still exits PEM cleanly
+		const fullTenDash = `${"x".repeat(18_000)}-----BEGIN RSA PRIVATE KEY----------END RSA PRIVATE KEY-----\nafter-10\n`;
+		const dashStart = fullTenDash.indexOf("----------");
+		for (let k = 1; k <= 9; k++) {
+			const lines10: string[] = [];
+			const st = createRedactedLineStream({ onLine: (l) => lines10.push(l) });
+			st.push(fullTenDash.slice(0, dashStart + k));
+			st.push(fullTenDash.slice(dashStart + k));
+			st.flush();
+			expect(lines10.at(-1), `10-dash split k=${k}`).toBe("after-10");
+		}
+
+		// C3P11-D2a: chunked >16 KiB Error:/[ERROR]/[FATAL] lines exit ALL 4 open PEM phases and preserve subsequent retrying lines
+		const phasePrefixes = [
+			["header", `${beginRsa}\n`],
+			["meta-header", `${beginRsa}\nProc-Type: 4,ENCRYPTED\n`],
+			["after-header-blank", `${beginRsa}\nProc-Type: 4,ENCRYPTED\n\n`],
+			["body", `${beginRsa}\nMIIETrunc==\n`],
+		] as const;
+		for (const [phaseName, prefix] of phasePrefixes) {
+			for (const tag of ["Error: ", "[ERROR] ", "[FATAL] "] as const) {
+				const dLines: string[] = [];
+				const rs = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(enc.encode(prefix));
+						controller.enqueue(enc.encode(`${tag}${"x".repeat(18_000)}`));
+						controller.enqueue(enc.encode("end\nretrying\n"));
+						controller.close();
+					},
+				});
+				const drained = drainStderr({ stderr: rs as any }, (l) => dLines.push(l));
+				await drained.done;
+				expect(dLines.length, `${phaseName} ${tag} count`).toBe(3);
+				expect(dLines[0]).toBe("[REDACTED PRIVATE KEY]");
+				expect(dLines[1]?.startsWith(tag), `${phaseName} ${tag} emitted`).toBe(true);
+				expect(dLines[2], `${phaseName} ${tag} retrying`).toBe("retrying");
+			}
+		}
+
+		// C3P11-D2b: secrets on an exiting >16 KiB Error: line (including straddling 17,408) remain fully redacted
+		const skTok = ["sk", "proj", "1234567890abcdef1234567890"].join("-");
+		const ghTok = ["ghp", "1234567890abcdef1234567890abcd"].join("_");
+		const secLines: string[] = [];
+		const secStream = createRedactedLineStream({ onLine: (l) => secLines.push(l) });
+		secStream.push(`${beginRsa}\nMIIETrunc==\n`);
+		secStream.push(`Error: Authorization: Bearer ${skTok} ${"b".repeat(17_345)} ${ghTok.slice(0, 16)}`);
+		secStream.push(`${ghTok.slice(16)}\nretrying\n`);
+		secStream.flush();
+		expect(secLines.join("\n")).not.toContain(skTok);
+		expect(secLines.join("\n")).not.toContain(ghTok.slice(0, 12));
+		expect(secLines.join("\n")).not.toContain("MIIETrunc");
+		expect(secLines.at(-1)).toBe("retrying");
+		expect(secLines[1]).toContain("Authorization: Bearer [REDACTED]");
+
+		// C3P11-D2c: >16 KiB Base64 line split mid-END marker in after-header-blank stays suppressed until END
+		const midEndLines: string[] = [];
+		const midEnd = createRedactedLineStream({ onLine: (l) => midEndLines.push(l) });
+		midEnd.push(`${beginRsa}\nProc-Type: 4,ENCRYPTED\n\n`);
+		midEnd.push(`${"M".repeat(18_000)}-----END`);
+		midEnd.push(" RSA PRIVATE KEY-----\nafter-mid-end\n");
+		midEnd.flush();
+		expect(midEndLines).toEqual(["[REDACTED PRIVATE KEY]", "after-mid-end"]);
+		expect(midEnd.tail()).not.toContain("MMMMMMMMMM");
 	});
 });

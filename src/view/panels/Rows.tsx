@@ -501,3 +501,52 @@ export function focusRowsBelow(from: Element): boolean {
 	}
 	return false;
 }
+
+/**
+ * Dismisses a FilterBox cleanly back into rows below, or falls back to a focusable
+ * panel container so keyboard focus never drops to `document.body` in empty states (ADR 0010).
+ */
+export function focusRowsOrPanelFallback(
+	from: Element,
+	panelSelector: string,
+	fallbackSelectors: readonly string[],
+): boolean {
+	if (focusRowsBelow(from)) return true;
+	const scope = from.closest<HTMLElement>(panelSelector);
+	if (!scope) return false;
+	for (const sel of fallbackSelectors) {
+		const target = scope.matches?.(sel) ? scope : scope.querySelector<HTMLElement>(sel);
+		if (target) {
+			target.focus();
+			return true;
+		}
+	}
+	scope.focus();
+	return true;
+}
+
+/** WAI-ARIA tablist ArrowLeft/ArrowRight/Home/End keyboard handler with IME composition guard. */
+export function handleTablistKeyDown<T>(
+	e: KeyboardEvent,
+	tabs: readonly T[],
+	active: T,
+	onSelect: (next: T) => void,
+	focusTab?: (next: T) => void,
+): boolean {
+	if (e.isComposing || e.keyCode === 229) return false;
+	if (e.ctrlKey || e.metaKey || e.altKey || !tabs.length) return false;
+	if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return false;
+	e.preventDefault();
+	const idx = tabs.indexOf(active);
+	const next =
+		e.key === "Home"
+			? tabs[0]!
+			: e.key === "End"
+				? tabs[tabs.length - 1]!
+				: e.key === "ArrowRight"
+					? tabs[(idx + 1) % tabs.length]!
+					: tabs[(idx - 1 + tabs.length) % tabs.length]!;
+	onSelect(next);
+	focusTab?.(next);
+	return true;
+}

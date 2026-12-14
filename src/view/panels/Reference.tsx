@@ -31,7 +31,10 @@ import {
 	type ReferenceEntry,
 	type ReferenceFoldState,
 	type ReferenceSectionId,
+	type ReferenceSectionMeta,
 } from "../../shared/referenceCatalog";
+import { redactSecrets } from "../../shared/redact";
+import { parseSafeHttpUrl } from "../../shared/safeUrl";
 import { createAsyncQuery } from "../asyncQuery";
 import { Icon, type IconName } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
@@ -52,21 +55,33 @@ import { serverDown, serverSilent } from "./server";
 import { matchingProjectDocsForReference } from "../../shared/editorDocHelpers";
 export { matchingProjectDocsForReference };
 
-const SECTION_ICON: Record<ReferenceSectionId, IconName> = {
-	functions: "symbol-method",
-	classes: "symbol-class",
-	returns: "symbol-structure",
-	keywords: "symbol-key",
-	operators: "symbol-event",
-	types: "symbol-namespace",
-	literals: "symbol-constant",
-	"special-forms": "code",
-	globals: "symbol-variable",
-};
+const SECTION_ICON: Readonly<Record<ReferenceSectionId, IconName>> = Object.freeze(
+	Object.assign(Object.create(null), {
+		functions: "symbol-method",
+		classes: "symbol-class",
+		returns: "symbol-structure",
+		keywords: "symbol-key",
+		operators: "symbol-event",
+		types: "symbol-namespace",
+		literals: "symbol-constant",
+		"special-forms": "code",
+		globals: "symbol-variable",
+	}),
+);
+
+function sectionMeta(id: string): ReferenceSectionMeta | undefined {
+	return Object.hasOwn(REFERENCE_SECTION_MAP, id) ? REFERENCE_SECTION_MAP[id as ReferenceSectionId] : undefined;
+}
+
+export function isImeComposing(e: Pick<KeyboardEvent, "isComposing" | "keyCode">): boolean {
+	return Boolean(e.isComposing || e.keyCode === 229);
+}
 
 export function openReferenceUrl(url: string): boolean {
-	if (!/^https?:\/\//i.test(url)) return false;
-	window.open(url, "_blank", "noopener,noreferrer");
+	const safe = parseSafeHttpUrl(url);
+	if (!safe) return false;
+	if (typeof window === "undefined" || typeof window.open !== "function") return false;
+	window.open(safe, "_blank", "noopener,noreferrer");
 	return true;
 }
 
@@ -86,7 +101,9 @@ export function clampReferenceHeight(raw: string | null, min = 100, max = 520, f
 
 /** Formats the completion-provided summary used when LSP hover is absent, skipped, or silent. */
 export function formatReferenceFallback(entry: Pick<ReferenceEntry, "detail" | "doc">): string {
-	return [entry.detail ? `\`${entry.detail}\`` : "", entry.doc ?? ""].filter(Boolean).join("\n\n");
+	const detail = typeof entry.detail === "string" ? entry.detail : "";
+	const doc = typeof entry.doc === "string" ? entry.doc : "";
+	return [detail ? `\`${detail}\`` : "", doc].filter(Boolean).join("\n\n");
 }
 
 /** Resolves what the Reference detail body displays across loading, LSP silence fallback, and resolved hover states. */
@@ -106,7 +123,7 @@ export function resolveReferenceDetailContent(opts: {
 
 /** Formats the no-match message for Reference when entries exist but none match the active query/section. */
 export function formatReferenceNoMatchText(filter: string, section: ReferenceSectionId | "all"): string {
-	const label = filter.trim() || (section !== "all" ? REFERENCE_SECTION_MAP[section]?.label : "") || "";
+	const label = filter.trim() || (section !== "all" ? sectionMeta(section)?.label : "") || "";
 	return `No entry matches “${label}”.`;
 }
 
@@ -138,10 +155,41 @@ export function focusConnectedTreeRow(
 
 /** Returns true when a panel-level key event should dismiss an open Reference detail pane. */
 export function shouldCloseReferenceDetailOnPanelKey(
-	e: Pick<KeyboardEvent, "key" | "defaultPrevented">,
+	e: Pick<KeyboardEvent, "key" | "defaultPrevented"> & Partial<Pick<KeyboardEvent, "isComposing" | "keyCode">>,
 	hasOpenDetail: boolean,
 ): boolean {
-	return e.key === "Escape" && !e.defaultPrevented && hasOpenDetail;
+	return !isImeComposing({ isComposing: Boolean(e.isComposing), keyCode: e.keyCode ?? 0 }) && e.key === "Escape" && !e.defaultPrevented && hasOpenDetail;
+}
+
+/** Handles keyboard navigation and Escape dismissal inside the Reference lookup input with IME composition guards. */
+export function handleReferenceFilterKeyDown(
+	e: Pick<KeyboardEvent, "key" | "isComposing" | "keyCode" | "preventDefault"> & { currentTarget: Element },
+	opts: {
+		filter: () => string;
+		setFilter: (next: string) => void;
+		hasOpenDetail: () => boolean;
+		closeDetail: (restoreFocus?: boolean) => void;
+		focusBelow?: (from: Element) => boolean;
+	},
+): boolean {
+	if (isImeComposing(e)) return false;
+	if (e.key === "ArrowDown" && (opts.focusBelow ?? focusRowsBelow)(e.currentTarget)) {
+		e.preventDefault();
+		return true;
+	}
+	if (e.key === "Escape") {
+		if (opts.filter()) {
+			e.preventDefault();
+			opts.setFilter("");
+			return true;
+		}
+		if (opts.hasOpenDetail()) {
+			e.preventDefault();
+			opts.closeDetail(false);
+			return true;
+		}
+	}
+	return false;
 }
 
 /** Restores keyboard focus cleanly after closing the Reference detail pane, never dropping focus onto `document.body`. */
@@ -219,15 +267,25 @@ async function loadReference(root: string): Promise<ReferenceEntry[]> {
 	try {
 		const result = await session.request("textDocument/completion", { textDocument: { uri }, position: { line: 0, character: 0 } });
 		if (workspaceResetEpoch() !== startWsEpoch) return [];
-		const items = (result?.items ?? result ?? []) as any[];
-		const lspItems: LspReferenceCompletion[] = items
-			.filter((i) => LISTED_LSP_COMPLETION_KINDS.has(i.kind))
-			.map((i) => ({
+		const items = Array.isArray(result) ? result : Array.isArray(result?.items) ? result.items : [];
+		const lspItems: LspReferenceCompletion[] = [];
+		for (const i of items) {
+			if (!i || typeof i !== "object") continue;
+			if (typeof i.label !== "string" || !i.label.trim()) continue;
+			if (typeof i.kind !== "number" || !LISTED_LSP_COMPLETION_KINDS.has(i.kind)) continue;
+			const doc =
+				typeof i.documentation === "string"
+					? i.documentation
+					: typeof i.documentation?.value === "string"
+						? i.documentation.value
+						: undefined;
+			lspItems.push({
 				label: i.label,
 				kind: i.kind,
-				detail: i.detail,
-				doc: typeof i.documentation === "string" ? i.documentation : i.documentation?.value,
-			}));
+				detail: typeof i.detail === "string" ? i.detail : undefined,
+				doc,
+			});
+		}
 		return buildReferenceEntries(lspItems);
 	} finally {
 		if (workspaceResetEpoch() === startWsEpoch && shouldCloseReferenceScratch(uri, epoch, lspReadyEpoch(), state.lsp.state)) {
@@ -267,8 +325,10 @@ async function describe(
 		});
 		if (workspaceResetEpoch() !== startWsEpoch) return short();
 		const contents = hover?.contents;
-		const full = (Array.isArray(contents) ? contents : [contents])
-			.map((c: any) => (typeof c === "string" ? c : c?.value ?? ""))
+		const parts = Array.isArray(contents) ? contents : contents != null ? [contents] : [];
+		const full = parts
+			.map((c: any) => (typeof c === "string" ? c : typeof c?.value === "string" ? c.value : ""))
+			.filter((s) => s.length > 0)
 			.join("\n\n");
 		return full.trim() ? full : short();
 	} catch {
@@ -366,7 +426,7 @@ export function createReferencePanelState(refs?: {
 			const root = key.slice(0, key.indexOf("\0"));
 			return loadReference(root).then(
 				(entries) => ({ entries, error: "" }),
-				(e) => ({ entries: [] as ReferenceEntry[], error: String(e?.message ?? e) }),
+				(e) => ({ entries: [] as ReferenceEntry[], error: redactSecrets(String(e?.message ?? e)) }),
 			);
 		},
 	);
@@ -380,14 +440,16 @@ export function createReferencePanelState(refs?: {
 		const root = wsRoot();
 		const reset = wsResetTick();
 		if (!cur || !root) return false as const;
-		if (!cur.hoverProbe) return `local\0${reset}\0${cur.key}`;
-		return `${root}\0${lspReadyEpoch()}\0${reset}\0${cur.key}`;
+		const epoch = lspReadyEpoch();
+		if (!cur.hoverProbe || state.lsp.state !== "running" || epoch <= 0) return `local\0${reset}\0${cur.key}`;
+		return `${root}\0${epoch}\0${reset}\0${cur.key}`;
 	});
 
-	const [details] = createAsyncQuery(detailKey, () => {
+	const [details] = createAsyncQuery(detailKey, (key) => {
 		const cur = untrack(open);
 		const root = untrack(wsRoot);
 		if (!cur || !root) return "";
+		if (key.startsWith("local\0")) return formatReferenceFallback(cur);
 		return describe(cur, root).catch(() => formatReferenceFallback(cur));
 	});
 
@@ -403,7 +465,7 @@ export function createReferencePanelState(refs?: {
 	const shownDetailMarkdown = () => detailView().markdown;
 
 	const sectionCounts = createMemo(() => {
-		const counts: Record<ReferenceSectionId, number> = {
+		const counts = Object.assign(Object.create(null), {
 			functions: 0,
 			classes: 0,
 			returns: 0,
@@ -413,8 +475,10 @@ export function createReferencePanelState(refs?: {
 			literals: 0,
 			"special-forms": 0,
 			globals: 0,
-		};
-		for (const e of entries()) counts[e.section]++;
+		}) as Record<ReferenceSectionId, number>;
+		for (const e of entries()) {
+			if (Object.hasOwn(counts, e.section)) counts[e.section]++;
+		}
 		return counts;
 	});
 
@@ -497,7 +561,8 @@ export function createReferencePanelState(refs?: {
 	};
 
 	const onTreeKeyDown = (e: KeyboardEvent) => {
-		if (e.key === "Escape" && open()) {
+		if (isImeComposing(e)) return;
+		if (e.key === "Escape" && !e.defaultPrevented && open()) {
 			e.preventDefault();
 			closeDetail(true);
 			return;
@@ -652,8 +717,9 @@ export function Reference() {
 	];
 
 	const breadcrumbOf = (entry: ReferenceEntry) => {
-		const parts = [REFERENCE_SECTION_MAP[entry.section].label];
-		if (entry.category && entry.category !== REFERENCE_SECTION_MAP[entry.section].label && entry.category !== "Core Types") {
+		const secLabel = sectionMeta(entry.section)?.label ?? "";
+		const parts = secLabel ? [secLabel] : [];
+		if (entry.category && entry.category !== secLabel && entry.category !== "Core Types") {
 			parts.push(entry.category);
 		}
 		if (entry.subcategory) parts.push(entry.subcategory);
@@ -667,7 +733,7 @@ export function Reference() {
 		if ((reference.loading || (state.lsp.state === "running" && lspReadyEpoch() === 0)) && !entries().length) {
 			return { text: "Loading the reference…" };
 		}
-		if (reference()?.error) return { text: `The reference could not be loaded: ${reference()!.error}`, retry: true };
+		if (reference()?.error) return { text: `The reference could not be loaded: ${redactSecrets(reference()!.error)}`, retry: true };
 		if (!entries().length) return { text: "The language server sent no reference entries.", retry: true };
 		return { text: formatReferenceNoMatchText(filter(), sectionFilter()) };
 	};
@@ -689,14 +755,14 @@ export function Reference() {
 					setOpen(e);
 				}}
 				onKeyDown={(ev) => {
-					if (ev.target !== ev.currentTarget) return;
+					if (isImeComposing(ev) || ev.target !== ev.currentTarget) return;
 					if (ev.key === "Enter" || ev.key === " ") {
 						ev.preventDefault();
 						setOpen(e);
 					}
 				}}
 			>
-				<Icon name={SECTION_ICON[e.section]} class="ref-row-icon" />
+				<Icon name={SECTION_ICON[e.section] ?? "code"} class="ref-row-icon" />
 				<span class="ref-row-label">{e.label}</span>
 				<Show when={e.secondary}>
 					<span class="ref-row-meta">{e.secondary}</span>
@@ -756,7 +822,7 @@ export function Reference() {
 					<Menu
 						floating
 						class={sectionFilter() !== "all" ? "docs-filter-menu on" : "docs-filter-menu"}
-						label={sectionFilter() !== "all" ? `Filter section: ${REFERENCE_SECTION_MAP[sectionFilter() as ReferenceSectionId].label}` : "Filter by section"}
+						label={sectionFilter() !== "all" && sectionMeta(sectionFilter()) ? `Filter section: ${sectionMeta(sectionFilter())!.label}` : "Filter by section"}
 						title="Filter Reference by language section"
 						items={sectionFilterMenuItems}
 					>
@@ -769,25 +835,23 @@ export function Reference() {
 				class="filter"
 				ref={filterEl}
 				data-autofocus=""
+				autocomplete="off"
+				spellcheck="false"
 				aria-label="Filter the reference"
 				placeholder={entries().length ? `Filter ${entries().length} entries, categories, or guides…` : "Filter reference…"}
 				value={filter()}
 				onInput={(e) => setFilter(e.currentTarget.value)}
 				onKeyDown={(e) => {
-					if (e.key === "ArrowDown" && focusRowsBelow(e.currentTarget)) e.preventDefault();
-					if (e.key === "Escape") {
-						if (filter()) {
-							e.preventDefault();
-							setFilter("");
-						} else if (open()) {
-							e.preventDefault();
-							closeDetail(false);
-						}
-					}
+					handleReferenceFilterKeyDown(e, {
+						filter,
+						setFilter,
+						hasOpenDetail: () => Boolean(open()),
+						closeDetail,
+					});
 				}}
 			/>
 
-			<Show when={sectionFilter() !== "all" ? REFERENCE_SECTION_MAP[sectionFilter() as ReferenceSectionId] : undefined}>
+			<Show when={sectionFilter() !== "all" ? sectionMeta(sectionFilter()) : undefined}>
 				{(sec) => (
 					<div class="docs-filter-chips ref-filter-chips" role="group" aria-label="Active Reference section filter">
 						<button
@@ -812,14 +876,14 @@ export function Reference() {
 							aria-label={`About ${entry().label}`}
 							style={{ height: `${detailH()}px` }}
 							onKeyDown={(ev) => {
-								if (ev.key === "Escape") {
+								if (!isImeComposing(ev) && ev.key === "Escape" && !ev.defaultPrevented) {
 									ev.preventDefault();
 									closeDetail(true);
 								}
 							}}
 						>
 							<div class="reference-head">
-								<Icon name={SECTION_ICON[entry().section]} class="ref-detail-icon" />
+								<Icon name={SECTION_ICON[entry().section] ?? "code"} class="ref-detail-icon" />
 								<strong class="ref-detail-title">{entry().label}</strong>
 								<span class="spacer" />
 								<Show when={entry().insertText}>
@@ -1049,7 +1113,7 @@ export function Reference() {
 											}}
 										>
 											<Icon name={expanded() ? "chevron-down" : "chevron-right"} class="ref-chev" />
-											<Icon name={SECTION_ICON[sec.meta.id]} class="ref-sec-icon" />
+											<Icon name={SECTION_ICON[sec.meta.id] ?? "code"} class="ref-sec-icon" />
 											<span class="ref-sec-label">{sec.meta.label}</span>
 											<span class="ref-count">{sec.total}</span>
 										</button>

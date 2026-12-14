@@ -8,6 +8,60 @@ import type { ToolStatus } from "../shared/protocol";
 
 export const LSP_PIN = "0.33.1";
 export const OPENCODE_RANGE = { min: "2.2.5", below: "2.4.0" };
+const MAX_TOOL_STDOUT_BYTES = 64 * 1024;
+
+function isWindowsCmdShim(command: readonly string[]): boolean {
+	return process.platform === "win32" && Boolean(command[0] && /(?:^|[\\/])cmd(?:\.exe)?$/i.test(command[0]));
+}
+
+function killToolProc(proc: ReturnType<typeof Bun.spawn>, cmd: readonly string[], force = false) {
+	if (isWindowsCmdShim(cmd) && proc.pid) {
+		try {
+			Bun.spawnSync(["taskkill", "/T", "/F", "/PID", String(proc.pid)], { stdout: "ignore", stderr: "ignore" });
+			return;
+		} catch {
+			// Fall through to direct kill.
+		}
+	}
+	try {
+		proc.kill(force && process.platform !== "win32" ? "SIGKILL" : undefined);
+	} catch {
+		// Already exited.
+	}
+}
+
+async function readBoundedStdout(stream: ReadableStream<Uint8Array>, maxBytes: number, onOverflow: () => void): Promise<string> {
+	const reader = stream.getReader();
+	const decoder = new TextDecoder();
+	let total = 0;
+	let out = "";
+	try {
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+			if (total + value.byteLength > maxBytes) {
+				const remaining = maxBytes - total;
+				if (remaining > 0) out += decoder.decode(value.subarray(0, remaining), { stream: true });
+				void reader.cancel().catch(() => {});
+				onOverflow();
+				break;
+			}
+			total += value.byteLength;
+			out += decoder.decode(value, { stream: true });
+		}
+		out += decoder.decode();
+		return out;
+	} catch {
+		return out;
+	} finally {
+		try {
+			reader.releaseLock();
+		} catch {
+			// Already released.
+		}
+	}
+}
 
 async function run(cmd: string[]): Promise<string | null> {
 	try {
@@ -17,25 +71,20 @@ async function run(cmd: string[]): Promise<string | null> {
 		void proc.exited.finally(() => {
 			if (killTimer !== undefined) clearTimeout(killTimer);
 		});
+		const terminate = () => {
+			killToolProc(proc, cmd, false);
+			killTimer = setTimeout(() => {
+				killToolProc(proc, cmd, true);
+			}, 250);
+			killTimer.unref?.();
+		};
 		const timeout = new Promise<null>((resolve) => {
 			timer = setTimeout(() => {
-				try {
-					proc.kill();
-				} catch {
-					// Already exited.
-				}
-				killTimer = setTimeout(() => {
-					try {
-						proc.kill("SIGKILL");
-					} catch {
-						// Already exited.
-					}
-				}, 250);
-				killTimer.unref?.();
+				terminate();
 				resolve(null);
 			}, 5000);
 		});
-		const stdout = new Response(proc.stdout).text().catch(() => "");
+		const stdout = readBoundedStdout(proc.stdout, MAX_TOOL_STDOUT_BYTES, terminate).catch(() => "");
 		try {
 			return await Promise.race([
 				Promise.all([stdout, proc.exited]).then(([out, code]) => (code === 0 ? out : null)),
@@ -175,7 +224,8 @@ export function opencodeCommand(args: string[] = []): string[] {
 export async function findOpencode(serverUrl?: string, commandOverride?: string[]): Promise<ToolStatus> {
 	if (serverUrl?.trim()) {
 		try {
-			const cleanUrl = validateAgentServerUrl(serverUrl, false);
+			const envSecrets = process.env.OPENCODE_SERVER_PASSWORD ? [process.env.OPENCODE_SERVER_PASSWORD] : undefined;
+			const cleanUrl = validateAgentServerUrl(serverUrl, false, envSecrets);
 			return { ok: true, message: `Configured agent server: ${cleanUrl}` };
 		} catch (e: any) {
 			return { ok: false, message: String(e?.message ?? e) };

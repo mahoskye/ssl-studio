@@ -335,13 +335,16 @@ const {
 } = await import("../src/view/agent/tidy");
 const {
 	buildReplyLinkIndex,
+	finishReplyHtml,
 	followReplyKeyDown,
 	followReplyLink,
+	renderReply,
 	REPLY_PURIFY_CONFIG,
 	replyKeepsAttribute,
 	replyMarkup,
 	rewriteFileLinksBeforeParse,
 } = await import("../src/view/agent/markdown");
+const { loadKatex } = await import("../src/view/editor/markdownHtml");
 const { stepAction } = await import("../src/view/agent/logic");
 const {
 	AgentPanel,
@@ -352,6 +355,7 @@ const {
 	buildExportThreadItems,
 	buildGitDiffSlice,
 	collectGoverningDocsForContext,
+	composerSendShortcutLabel,
 	configuredPaidModelFor,
 	currentAgentContext,
 	isDocAreaReadOnly,
@@ -361,7 +365,9 @@ const {
 	resolveGitDiffRepo,
 	reviewProposedEdit,
 	reviewTargetRefusal,
+	saveReplyAsSpec,
 	shouldSendOnComposerKeyDown,
+	writeCheckedDocUpdate,
 } = await import("../src/view/agent/Agent");
 
 const initialStateWorkspace = structuredClone(snapshot(state).workspace);
@@ -667,7 +673,12 @@ describe("Store & Streaming Ratchets (B2, B3, Q1, Q4, Q5, REQ-04/05/13/18)", () 
 		rpcHandler = (method, args) => {
 			if (method === "agentThreadsList") return [...savedBackendThreads.values()];
 			if (method === "agentThreadSave") {
-				savedBackendThreads.set((args[0] as any).id, args[0]);
+				const incoming = args[0] as any;
+				const prev = savedBackendThreads.get(incoming.id);
+				savedBackendThreads.set(incoming.id, {
+					...incoming,
+					...(incoming.pinned !== undefined ? { pinned: incoming.pinned } : prev?.pinned ? { pinned: true } : {}),
+				});
 				return undefined;
 			}
 			if (method === "agentThreadLoad") return savedBackendThreads.get(args[0] as string) ?? null;
@@ -2227,5 +2238,2685 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		});
 		reconcileTidyWorkspace(renamedWs, false);
 		expect(snapshot(tidy).path).toBeNull();
+	});
+});
+
+describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", () => {
+	test("[C3-02][CTR-08][ERR-10][REQ-10] followReplyLink refuses .git, .ssl-studio, hidden dotfiles, and control chars, and handles case-insensitive schemes", async () => {
+		const ws = makeWorkspace({
+			root: "/ws-c302",
+			folders: [{ path: "/ws-c302", name: "Primary", primary: true }],
+		});
+		setState((s) => {
+			s.workspace = ws;
+			s.groups = [{ tabs: [], active: null, preview: null }];
+			s.activeGroup = 0;
+		});
+		flush();
+
+		const readCalls: string[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "files") {
+				return [
+					"/ws-c302/src/Rule.ssl",
+					"/ws-c302/.git/config",
+					"/ws-c302/.ssl-studio/settings.json",
+					"/ws-c302/.env",
+				];
+			}
+			if (method === "read") {
+				readCalls.push(String(args[0]));
+				return { path: String(args[0]), text: "# Heading\n:RETURN 1;\n", mtime: 1 };
+			}
+			return null;
+		};
+
+		const clickHref = async (href: string) => {
+			const link = { getAttribute: (k: string) => (k === "href" ? href : null) };
+			await followReplyLink({
+				target: { closest: (sel: string) => (sel === "a" ? link : null) },
+				preventDefault() {},
+			} as any);
+			await new Promise((r) => setTimeout(r, 15));
+		};
+
+		for (const badHref of [
+			".git/config",
+			".git/config#Heading",
+			".ssl-studio/settings.json",
+			".env",
+			"file-ref://.git%2Fconfig",
+			"FILE-REF://.env",
+			"src/Rule\n.ssl",
+		]) {
+			await clickHref(badHref);
+		}
+		expect(readCalls).toEqual([]);
+		expect(documents.size).toBe(0);
+
+		// Case-insensitive FILE-REF:// on a legitimate workspace file must open cleanly.
+		await clickHref("FILE-REF://src%2FRule.ssl%3A12");
+		expect(readCalls).toContain("/ws-c302/src/Rule.ssl");
+
+		// External HTTP(S) links validate via parseSafeHttpUrl (blocking creds/control-chars/malformed schemes) & pass noopener,noreferrer.
+		const origOpen = (globalThis as any).window?.open;
+		const openedExternal: { url: string; target?: string; features?: string }[] = [];
+		(globalThis as any).window.open = (url: string, target?: string, features?: string) => {
+			openedExternal.push({ url, target, features });
+			return null;
+		};
+		try {
+			for (const badExt of [
+				"https:javascript:alert(1)",
+				"http:evil.com",
+				"https://user:pass@example.com/",
+				"https://example.com/\r\nfoo",
+				"\x01https://example.com/",
+				"https://\\evil.com",
+				"https://",
+				"//evil.com",
+				"/\\evil.com",
+				"\\/evil.com",
+				"/\\user:pass@evil.com/x",
+			]) {
+				await clickHref(badExt);
+			}
+			expect(openedExternal).toEqual([]);
+			for (const badDomHref of ["//evil.com", "/\\evil.com", "\\/evil.com", " /\\evil.com", " \\/evil.com", "/\\user:pass@evil.com/x"]) {
+				expect(replyKeepsAttribute("a", "href", badDomHref), badDomHref).toBe(false);
+				expect(REPLY_PURIFY_CONFIG.ALLOWED_URI_REGEXP.test(badDomHref.trim()), badDomHref).toBe(false);
+			}
+			expect(replyKeepsAttribute("a", "href", "/docs/spec.md")).toBe(true);
+			expect(REPLY_PURIFY_CONFIG.ALLOWED_URI_REGEXP.test("/docs/spec.md")).toBe(true);
+			await clickHref("https://example.com/docs");
+			expect(openedExternal).toEqual([{ url: "https://example.com/docs", target: "_blank", features: "noopener,noreferrer" }]);
+		} finally {
+			(globalThis as any).window.open = origOpen;
+		}
+	});
+
+	test("[C3-05][REQ-03][REQ-05][KNOB-06][CTR-04][ERR-05] multi-tab settingsChanged resets chatSession & refreshes models; revoked kept session clears chatSession", async () => {
+		const ws = makeWorkspace({ root: "/ws-c305" });
+		setState((s) => {
+			s.workspace = ws;
+			s.settings = { ...structuredClone(DEFAULT_SETTINGS), agentModel: "ollama/model-a", agentOwnModels: [] };
+		});
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.2" };
+			s.chatSession = "ses-tab1";
+			s.entries = [
+				{ id: 1, role: "user", text: "Hi" },
+				{ id: 2, role: "agent", text: "Hello from model-a" },
+			];
+		});
+		flush();
+
+		let modelListCalls = 0;
+		let nextSettings = { ...structuredClone(DEFAULT_SETTINGS), agentModel: "ollama/model-b", agentOwnModels: ["custom/local-1"] };
+		rpcHandler = (method, args) => {
+			if (method === "settings") {
+				return { effective: structuredClone(nextSettings), user: { agentModel: nextSettings.agentModel, agentOwnModels: nextSettings.agentOwnModels }, workspace: {}, sources: {}, problems: [] };
+			}
+			if (method === "agent" && args[0] === "models") {
+				modelListCalls++;
+				return [
+					{ providerID: "ollama", id: "model-b", name: "Model B", local: true, tools: true, variants: [] },
+					{ providerID: "custom", id: "local-1", name: "Local 1", local: true, tools: true, variants: [] },
+				];
+			}
+			if (method === "agent" && args[0] === "ask") {
+				throw new Error('Model "openai/gpt-5" is not a local model and has not been confirmed.');
+			}
+			return null;
+		};
+
+		activeSocket!.push("settingsChanged", { scope: "user", kind: "settings" });
+		for (let i = 0; i < 40 && snapshot(agent).chatSession !== null; i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		expect(snapshot(agent).chatSession).toBeNull();
+		expect(snapshot(agent).entries.some((e) => e.text === SESSION_BREAK)).toBe(true);
+		for (let i = 0; i < 40 && modelListCalls === 0; i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		expect(modelListCalls).toBeGreaterThanOrEqual(1);
+
+		// If a kept paid session is rejected by verifyModelAllowed, store clears chatSession instead of wedging Tab 1.
+		setAgent((s) => {
+			s.chatSession = "ses-revoked-paid";
+		});
+		flush();
+		const res = await ask("Follow-up after revoke", { keep: true, sessionID: "ses-revoked-paid" });
+		expect(res).toBeNull();
+		expect(snapshot(agent).chatSession).toBeNull();
+	});
+
+	test("[C3-10][CTR-09][REQ-10] renderReply disables finishMarkdown renderMath so KaTeX never injects <math>/<svg>/style/data-math post-DOMPurify", async () => {
+		// Load real KaTeX into module cache (matching the worst-case state after opening a Markdown doc).
+		await loadKatex();
+
+		// Install a minimal real-DOM template/TreeWalker harness to exercise real finishMarkdown() inside renderReply().
+		const prevDoc = (globalThis as any).document;
+		const prevNF = (globalThis as any).NodeFilter;
+		class MiniText {
+			nodeType = 3;
+			parentNode: any = null;
+			constructor(public data: string) {}
+			get nodeValue() {
+				return this.data;
+			}
+			get parentElement() {
+				return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
+			}
+			replaceWith(...nodes: any[]) {
+				if (!this.parentNode) return;
+				const idx = this.parentNode.childNodes.indexOf(this);
+				if (idx < 0) return;
+				const flat: any[] = [];
+				for (const n of nodes) {
+					if (typeof n === "string") flat.push(new MiniText(n));
+					else if (n.nodeType === 11) flat.push(...n.childNodes);
+					else flat.push(n);
+				}
+				for (const n of flat) n.parentNode = this.parentNode;
+				this.parentNode.childNodes.splice(idx, 1, ...flat);
+			}
+		}
+		class MiniElem {
+			nodeType = 1;
+			parentNode: any = null;
+			childNodes: any[] = [];
+			dataset: Record<string, string> = {};
+			className = "";
+			private _rawHtml: string | null = null;
+			constructor(public tagName: string) {}
+			get textContent() {
+				return this.childNodes.map((c) => c.data ?? c.textContent ?? "").join("");
+			}
+			set textContent(v: string) {
+				this._rawHtml = null;
+				const t = new MiniText(v);
+				t.parentNode = this;
+				this.childNodes = [t];
+			}
+			set innerHTML(v: string) {
+				this._rawHtml = v;
+				this.childNodes = [];
+			}
+			get innerHTML(): string {
+				if (this._rawHtml !== null) return this._rawHtml;
+				return this.childNodes
+					.map((c) => {
+						if (c.nodeType === 3) return c.data;
+						const cls = c.className ? ` class="${c.className}"` : "";
+						const data = Object.entries(c.dataset)
+							.map(([k, val]) => ` data-${k}="${val}"`)
+							.join("");
+						return `<${c.tagName}${cls}${data}>${c.innerHTML}</${c.tagName}>`;
+					})
+					.join("");
+			}
+			closest() {
+				return null;
+			}
+			querySelectorAll() {
+				return [];
+			}
+		}
+		class MiniFrag {
+			nodeType = 11;
+			childNodes: any[] = [];
+			append(...nodes: any[]) {
+				for (const n of nodes) {
+					const node = typeof n === "string" ? new MiniText(n) : n;
+					node.parentNode = this;
+					this.childNodes.push(node);
+				}
+			}
+			querySelectorAll() {
+				return [];
+			}
+		}
+		(globalThis as any).NodeFilter = { SHOW_TEXT: 4 };
+		(globalThis as any).document = {
+			...prevDoc,
+			createDocumentFragment: () => new MiniFrag(),
+			createTextNode: (s: string) => new MiniText(s),
+			createTreeWalker: (root: any) => {
+				const list: any[] = [];
+				const walk = (n: any) => {
+					for (const c of n.childNodes ?? []) {
+						if (c.nodeType === 3) list.push(c);
+						else walk(c);
+					}
+				};
+				walk(root);
+				let i = 0;
+				return { nextNode: () => list[i++] ?? null };
+			},
+			createElement: (tag: string) => {
+				if (tag === "template") {
+					const content = new MiniFrag();
+					return {
+						content,
+						set innerHTML(html: string) {
+							content.childNodes = [];
+							const p = new MiniElem("p");
+							const textOnly = html.replace(/^<p>/, "").replace(/<\/p>\s*$/, "");
+							p.textContent = textOnly;
+							content.append(p);
+						},
+						get innerHTML() {
+							return content.childNodes.map((c: any) => `<${c.tagName}>${c.innerHTML}</${c.tagName}>`).join("");
+						},
+					};
+				}
+				return new MiniElem(tag);
+			},
+		};
+		try {
+			const cleanMarkup = replyMarkup("Formula $a + b = c$ and display $$x^2$$ stay plain prose.");
+			const html = finishReplyHtml(cleanMarkup, buildReplyLinkIndex([], "/ws"));
+			expect(html).not.toContain("<math");
+			expect(html).not.toContain("<svg");
+			expect(html).not.toContain("data-math");
+			expect(html).not.toContain("md-math");
+			expect(html).not.toContain("style=");
+			expect(html).toContain("$a + b = c$");
+			expect(html).toContain("$$x^2$$");
+			expect(typeof renderReply).toBe("function");
+		} finally {
+			(globalThis as any).document = prevDoc;
+			if (prevNF === undefined) delete (globalThis as any).NodeFilter;
+			else (globalThis as any).NodeFilter = prevNF;
+		}
+	});
+
+	test("[C3-11][REQ-13][CTR-06][STATE-05] peer agentThreadsChanged event refreshes sibling threads, invalidates saved cache, and clears deleted active thread", async () => {
+		const ws = makeWorkspace({ root: "/ws-c311" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		let listData: any[] = [
+			{ id: "t1", title: "Thread 1", updatedAt: 2000, createdAt: 1000, entryCount: 1 },
+			{ id: "t2", title: "Thread 2", updatedAt: 1500, createdAt: 1000, entryCount: 1 },
+		];
+		let t2Entries = [{ role: "user", text: "Fresh from Tab 2" }];
+		let loadCalls = 0;
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") return listData;
+			if (method === "agentThreadLoad") {
+				loadCalls++;
+				if (args[0] === "t1") return { id: "t1", title: "Thread 1", updatedAt: 2000, createdAt: 1000, entries: [{ role: "user", text: "T1" }] };
+				if (args[0] === "t2") return { id: "t2", title: "Thread 2", updatedAt: 3000, createdAt: 1000, entries: t2Entries };
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 25));
+		// Seed cached stale entries on t2 in Tab 1.
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.entries = [{ id: 10, role: "user", text: "T1" }];
+			s.threads = [
+				{ id: "t1", title: "Thread 1", updatedAt: 2000, entries: [{ role: "user", text: "T1" }] },
+				{ id: "t2", title: "Thread 2", updatedAt: 1500, entries: [{ role: "user", text: "STALE IN TAB 1" }] },
+			];
+		});
+		flush();
+
+		// 1. Peer saves updated t2 -> Tab 1 refreshes list & invalidates cached t2.entries so switchThread reloads fresh SQLite entries!
+		listData = [
+			{ id: "t2", title: "Thread 2 Updated", updatedAt: 3000, createdAt: 1000, entryCount: 1 },
+			{ id: "t1", title: "Thread 1", updatedAt: 2000, createdAt: 1000, entryCount: 1 },
+		];
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t2" });
+		for (let i = 0; i < 40 && snapshot(agent).threads[0]?.title !== "Thread 2 Updated"; i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		expect(snapshot(agent).threads[0]?.title).toBe("Thread 2 Updated");
+		const loadsBeforeSwitch = loadCalls;
+		switchThread("t2");
+		for (let i = 0; i < 40 && snapshot(agent).entries[0]?.text !== "Fresh from Tab 2"; i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		expect(loadCalls).toBeGreaterThan(loadsBeforeSwitch);
+		expect(snapshot(agent).entries[0]?.text).toBe("Fresh from Tab 2");
+
+		// 2. Peer deletes active thread t2 -> Tab 1 removes t2 and clears active view cleanly.
+		listData = [{ id: "t1", title: "Thread 1", updatedAt: 2000, createdAt: 1000, entryCount: 1 }];
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "delete", threadId: "t2" });
+		for (let i = 0; i < 40 && snapshot(agent).activeThreadId !== null; i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t1"]);
+	});
+
+	test("[C3-12][REQ-10][REQ-14][REQ-15][REQ-19][CTR-08] multi-root duplicate folder aliases disambiguate notePath & followReplyLink, and dot-alias is sanitized", async () => {
+		const dupWs = makeWorkspace({
+			root: "/a/repo-a",
+			folders: [
+				{ path: "/a/repo-a", name: "Shared", primary: true },
+				{ path: "/b/repo-b", name: "Shared" },
+			],
+		});
+		const noteA = notePath("/a/repo-a/src/Util.ssl", dupWs.root, dupWs);
+		const noteB = notePath("/b/repo-b/src/Util.ssl", dupWs.root, dupWs);
+		expect(noteA).not.toBe(noteB);
+		expect(noteA).toMatch(/\.tidy\.md$/);
+		expect(noteB).toMatch(/\.tidy\.md$/);
+
+		// Folder alias named `.git` must not produce a `/.git/` path segment in notePath.
+		const dotAliasWs = makeWorkspace({
+			root: "/a/primary",
+			folders: [
+				{ path: "/a/primary", name: "Primary", primary: true },
+				{ path: "/b/repo-dot", name: ".git" },
+			],
+		});
+		const dotNote = notePath("/b/repo-dot/src/Util.ssl", dotAliasWs.root, dotAliasWs);
+		expect(dotNote.replace(/\\/g, "/")).not.toContain("/.git/");
+
+		// followReplyLink with duplicate custom aliases resolves file living in the second matching folder!
+		setState((s) => {
+			s.workspace = dupWs;
+			s.groups = [{ tabs: [], active: null, preview: null }];
+			s.activeGroup = 0;
+		});
+		flush();
+		const openedPaths: string[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "files") return ["/a/repo-a/src/OnlyInA.ssl", "/b/repo-b/src/OnlyInB.ssl"];
+			if (method === "read") {
+				openedPaths.push(String(args[0]));
+				return { path: String(args[0]), text: ":RETURN 2;\n", mtime: 1 };
+			}
+			return null;
+		};
+		const link = { getAttribute: (k: string) => (k === "href" ? "file-ref://Shared%2Fsrc%2FOnlyInB.ssl" : null) };
+		await followReplyLink({
+			target: { closest: (sel: string) => (sel === "a" ? link : null) },
+			preventDefault() {},
+		} as any);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(openedPaths).toContain("/b/repo-b/src/OnlyInB.ssl");
+	});
+
+	test("[C3-13][REQ-11][REQ-12][STATE-06][CTR-10] reviewProposedEdit aborts closed-file write if workspace resets during historyKeep", async () => {
+		const wsAB = makeWorkspace({
+			root: "/ws-c313-a",
+			id: "/ws-c313-a",
+			folders: [
+				{ path: "/ws-c313-a", name: "PrimaryA", primary: true },
+				{ path: "/ws-c313-b", name: "LibB" },
+			],
+		});
+		const wsAC = makeWorkspace({
+			root: "/ws-c313-a",
+			id: "/ws-c313-a",
+			folders: [
+				{ path: "/ws-c313-a", name: "PrimaryA", primary: true },
+				{ path: "/ws-c313-c", name: "LibC" },
+			],
+		});
+		const closedFile = "/ws-c313-a/src/Closed.ssl";
+		setState((s) => {
+			s.workspace = wsAB;
+			s.groups = [{ tabs: [], active: null, preview: null }];
+			s.activeGroup = 0;
+		});
+		flush();
+
+		let resolveHistoryKeep!: () => void;
+		const written: string[] = [];
+		let historyFired = 0;
+		const stopHistory = historyChanged.listen(() => {
+			historyFired++;
+		});
+		chooseHandler = (_p, buttons) => buttons[0] ?? null;
+		rpcHandler = (method, args) => {
+			if (method === "read") return { path: closedFile, text: ":RETURN 1;\n", mtime: 1 };
+			if (method === "historyKeep") {
+				return new Promise<void>((res) => {
+					resolveHistoryKeep = res;
+				});
+			}
+			if (method === "write") {
+				written.push(String(args[0]));
+				return { mtime: 2 };
+			}
+			if (method === "openFolder") return wsAC;
+			if (method === "settings") return { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, sources: {}, problems: [] };
+			if (method === "project") return null;
+			if (method === "info") return { version: "0.0.0-test" };
+			if (method === "lspState") return { state: "stopped" };
+			if (method === "recentFolders" || method === "agentThreadsList" || method === "unsavedKept" || method === "gitRepos") return [];
+			return null;
+		};
+		try {
+			await reviewProposedEdit("```ssl\n:RETURN 2;\n```", closedFile);
+			flush();
+			const rev = currentReviewSync();
+			expect(rev).not.toBeNull();
+			const acceptPromise = Promise.resolve(rev!.onAccept(":RETURN 2;\n")).catch((e: unknown) => e);
+			for (let i = 0; i < 40 && !resolveHistoryKeep; i++) await new Promise((r) => setTimeout(r, 5));
+			expect(typeof resolveHistoryKeep).toBe("function");
+
+			// Same-Primary full workspace reset while historyKeep is awaiting!
+			await openFolder(wsAC.root);
+			flush();
+			resolveHistoryKeep();
+			const result = await acceptPromise;
+			expect(result).toBeInstanceOf(Error);
+			expect(written).toEqual([]);
+			expect(historyFired).toBe(0);
+
+			// 2. saveReplyAsSpec cleans up 0-byte file if backend.write throws (C3-13).
+			setState((s) => {
+				s.workspace = wsAB;
+				s.project = { name: "Demo", docs: "docs", plans: "design" } as any;
+			});
+			flush();
+			const trashed: string[] = [];
+			let specCreated = false;
+			askHandler = () => "Fail Write Spec";
+			rpcHandler = (method, args) => {
+				if (method === "sizes") {
+					const p = String((args[0] as string[])[0]);
+					return specCreated ? { [p]: 0 } : {};
+				}
+				if (method === "create") {
+					specCreated = true;
+					return null;
+				}
+				if (method === "write") throw new Error("disk full");
+				if (method === "trash") {
+					trashed.push(String(args[0]));
+					return null;
+				}
+				return null;
+			};
+			const savedSpec = await saveReplyAsSpec("# Fail Write Spec\n\nBody", "EQ-01");
+			expect(savedSpec).toBeNull();
+			expect(trashed).toEqual(["/ws-c313-a/docs/specs/Fail-Write-Spec.md"]);
+		} finally {
+			stopHistory();
+		}
+	});
+
+	test("[C3-14][REQ-04][CTR-13] Agent.tsx uses dynamic macOS/Windows-Linux shortcut labels with zero hardcoded Ctrl+Enter UI copy", () => {
+		expect(composerSendShortcutLabel(true)).toBe("Cmd+Enter");
+		expect(composerSendShortcutLabel(false)).toBe("Ctrl+Enter");
+		const agentSrc = readSrc("src/view/agent/Agent.tsx");
+		expect(agentSrc).not.toContain('placeholder="Ask about this code (Ctrl+Enter)"');
+		expect(agentSrc).not.toContain('"Send (Ctrl+Enter)"');
+		expect(agentSrc).toContain("displayKeyForPlatform");
+		expect(agentSrc).toContain("isMacPlatform");
+	});
+
+	test("[C3-P2-01][REQ-13][CTR-06][STATE-05] peer save on active thread reloads fresh entries and never overwrites SQLite with stale sibling state", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p201" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const staleEntries = [
+			{ role: "user" as const, text: "Turn 1" },
+			{ role: "agent" as const, text: "Reply 1" },
+		];
+		const freshEntries = [
+			...staleEntries,
+			{ role: "user" as const, text: "Turn 2 from Tab 2" },
+			{ role: "agent" as const, text: "Reply 2 from Tab 2" },
+		];
+		const savedPayloads: any[] = [];
+		let holdLoad = true;
+		let releaseLoad!: () => void;
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") {
+				return [{ id: "t1", title: "Turn 1", updatedAt: 4000, createdAt: 1000, entryCount: 4 }];
+			}
+			if (method === "agentThreadLoad" && args[0] === "t1") {
+				if (holdLoad) {
+					return new Promise((res) => {
+						releaseLoad = () =>
+							res({ id: "t1", title: "Turn 1", updatedAt: 4000, createdAt: 1000, entries: freshEntries });
+					});
+				}
+				return { id: "t1", title: "Turn 1", updatedAt: 4000, createdAt: 1000, entries: freshEntries };
+			}
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			return null;
+		};
+
+		// 1. Peer save arrives while Tab 1 holds active `t1` (2 stale entries).
+		//    If Tab 1 immediately starts a new thread BEFORE reload settles, `agentThreadSave` must NOT overwrite Tab 2's 4 entries!
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.entries = staleEntries.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [{ id: "t1", title: "Turn 1", updatedAt: 2000, entries: staleEntries }];
+		});
+		flush();
+
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
+		startNewThread();
+		if (releaseLoad) releaseLoad();
+		await new Promise((r) => setTimeout(r, 25));
+		expect(savedPayloads).toEqual([]);
+
+		// 2. When Tab 1 stays idle on `t1` and peer saves `t1`, Tab 1 reloads the fresh 4 entries from SQLite,
+		//    and a subsequent `startNewThread()` without local edits still does NOT bounce a stale/redundant save back!
+		holdLoad = false;
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.entries = staleEntries.map((e, i) => ({ ...e, id: i + 10 }));
+			s.threads = [{ id: "t1", title: "Turn 1", updatedAt: 2000, entries: staleEntries }];
+		});
+		flush();
+
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
+		for (let i = 0; i < 40 && !snapshot(agent).entries.some((e) => e.text === "Reply 2 from Tab 2"); i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		expect(snapshot(agent).entries.some((e) => e.text === "Turn 2 from Tab 2")).toBe(true);
+		expect(snapshot(agent).entries.some((e) => e.text === "Reply 2 from Tab 2")).toBe(true);
+
+		startNewThread();
+		await new Promise((r) => setTimeout(r, 20));
+		expect(savedPayloads).toEqual([]);
+	});
+
+	test("[C3-P2-02][REQ-14][REQ-15][REQ-19] multi-root notePath never collides when duplicate aliases coexist with literal suffixed aliases", () => {
+		const wsApp = makeWorkspace({
+			root: "/ws/a",
+			folders: [
+				{ path: "/ws/a", name: "App", primary: true },
+				{ path: "/ws/b", name: "App" },
+				{ path: "/ws/c", name: "App-2" },
+			],
+		});
+		const pA = notePath("/ws/a/Order.ssl", wsApp.root, wsApp);
+		const pB = notePath("/ws/b/Order.ssl", wsApp.root, wsApp);
+		const pC = notePath("/ws/c/Order.ssl", wsApp.root, wsApp);
+		expect(new Set([pA, pB, pC]).size).toBe(3);
+
+		const wsDots = makeWorkspace({
+			root: "/ws/d1",
+			folders: [
+				{ path: "/ws/d1", name: ".", primary: true },
+				{ path: "/ws/d2", name: ".." },
+				{ path: "/ws/d3", name: "_-2" },
+			],
+		});
+		const d1 = notePath("/ws/d1/Order.ssl", wsDots.root, wsDots);
+		const d2 = notePath("/ws/d2/Order.ssl", wsDots.root, wsDots);
+		const d3 = notePath("/ws/d3/Order.ssl", wsDots.root, wsDots);
+		expect(new Set([d1, d2, d3]).size).toBe(3);
+	});
+
+	test("[C3-P2-04][REQ-12][ERR-07][CTR-10] writeCheckedDocUpdate refuses overwriting user tab edits made during read or historyKeep", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p204" });
+		const targetPath = "/ws-c3p204/docs/knowledge/questions/q-1.md";
+		setState((s) => {
+			s.workspace = ws;
+			s.groups = [{ tabs: [], active: null, preview: null }];
+			s.activeGroup = 0;
+		});
+		flush();
+
+		let resolveKeep!: () => void;
+		const diskWrites: string[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "read") {
+				return { path: targetPath, text: "# Question\n\nOriginal", mtime: 1 };
+			}
+			if (method === "historyKeep") {
+				return new Promise<void>((res) => {
+					resolveKeep = res;
+				});
+			}
+			if (method === "write") {
+				diskWrites.push(String(args[0]));
+				return { mtime: 2 };
+			}
+			return null;
+		};
+
+		// 1. Target is closed when update begins; user opens and edits it while `historyKeep` awaits -> MUST refuse with "stale" and preserve user edits!
+		const updatePromise = writeCheckedDocUpdate({
+			path: targetPath,
+			expectedText: "# Question\n\nOriginal",
+			nextText: "# Question\n\nOriginal\n\n## Answer\n\nAgent answer",
+			stillSameWs: () => true,
+			readOnlyError: "ro",
+			staleError: "stale",
+			closedEditorError: "closed",
+		});
+		for (let i = 0; i < 40 && !resolveKeep; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(typeof resolveKeep).toBe("function");
+
+		const userModel = createFakeModel("# Question\n\nUser unsaved draft edit!", "markdown", makeUri("file", targetPath));
+		documents.set(canonical(targetPath), {
+			path: targetPath,
+			model: userModel as any,
+			savedVersion: userModel.getAlternativeVersionId(),
+			savedText: "# Question\n\nOriginal",
+			mtime: 1,
+		});
+		resolveKeep();
+		const res1 = await updatePromise;
+		expect(res1).toBe("stale");
+		expect(userModel.getValue()).toBe("# Question\n\nUser unsaved draft edit!");
+		expect(diskWrites).toEqual([]);
+
+		// 2. Direct open-editor drift check (`openNow` branch) also refuses overwriting unsaved edits.
+		const res2 = await writeCheckedDocUpdate({
+			path: targetPath,
+			expectedText: "# Question\n\nOriginal",
+			nextText: "# Question\n\nClobbered",
+			stillSameWs: () => true,
+			readOnlyError: "ro",
+			staleError: "stale",
+			closedEditorError: "closed",
+		});
+		expect(res2).toBe("stale");
+		expect(userModel.getValue()).toBe("# Question\n\nUser unsaved draft edit!");
+
+		// 3. When open editor matches `expectedText`, update applies cleanly to the editor model.
+		const res3 = await writeCheckedDocUpdate({
+			path: targetPath,
+			expectedText: "# Question\n\nUser unsaved draft edit!",
+			nextText: "# Question\n\nUser unsaved draft edit!\n\n## Answer\n\nMerged",
+			stillSameWs: () => true,
+			readOnlyError: "ro",
+			staleError: "stale",
+			closedEditorError: "closed",
+		});
+		expect(res3).toBe("ok");
+		expect(userModel.getValue()).toContain("## Answer\n\nMerged");
+	});
+
+	test("[C3-P3-01][REQ-13][STATE-05][CTR-06] peer reload during lazy switchThread clears loadingThreadId so follow-up ask updates t1 without forking a duplicate", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p301" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const freshFromTab2 = [
+			{ role: "user" as const, text: "Turn 1" },
+			{ role: "agent" as const, text: "Reply 1" },
+			{ role: "user" as const, text: "Turn 2 from Tab 2" },
+			{ role: "agent" as const, text: "Reply 2 from Tab 2" },
+		];
+		let loadCall = 0;
+		let releaseFirstLoad!: () => void;
+		const savedThreads: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") {
+				return [{ id: "t1", title: "Turn 1", updatedAt: 4000, createdAt: 1000, entryCount: 4 }];
+			}
+			if (method === "agentThreadLoad" && args[0] === "t1") {
+				loadCall++;
+				if (loadCall === 1) {
+					return new Promise((res) => {
+						releaseFirstLoad = () =>
+							res({ id: "t1", title: "Turn 1", updatedAt: 2000, createdAt: 1000, entries: freshFromTab2.slice(0, 2) });
+					});
+				}
+				return { id: "t1", title: "Turn 1", updatedAt: 4000, createdAt: 1000, entries: freshFromTab2 };
+			}
+			if (method === "agentThreadSave") {
+				savedThreads.push(args[0]);
+				return null;
+			}
+			if (method === "agent" && args[0] === "ask") {
+				return { sessionID: "ses-p301", outcome: "succeeded", text: "Follow-up reply", tokens: { input: 5, output: 5 } };
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+		// Seed unloaded summary for `t1` (entries: []) so `switchThread("t1")` sets `loadingThreadId = "t1"`.
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.2" };
+			s.activeThreadId = null;
+			s.entries = [];
+			s.threads = [{ id: "t1", title: "Turn 1", updatedAt: 2000, entryCount: 2, entries: [] }];
+		});
+		flush();
+
+		switchThread("t1");
+		for (let i = 0; i < 30 && !releaseFirstLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(typeof releaseFirstLoad).toBe("function");
+
+		// Sibling Tab 2 saves `t1` BEFORE Tab 1's lazy switchThread load resolves.
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
+		for (let i = 0; i < 40 && !snapshot(agent).entries.some((e) => e.text === "Reply 2 from Tab 2"); i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		releaseFirstLoad();
+		await new Promise((r) => setTimeout(r, 15));
+		expect(snapshot(agent).activeThreadId).toBe("t1");
+		expect(snapshot(agent).entries.some((e) => e.text === "Reply 2 from Tab 2")).toBe(true);
+
+		// Follow-up user turn in Tab 1 must continue and save under `id: "t1"` (NOT mint a duplicate `thr_*`!).
+		const reply = await ask("Follow-up question", { keep: true });
+		expect(reply?.outcome).toBe("succeeded");
+		expect(snapshot(agent).activeThreadId).toBe("t1");
+		expect(savedThreads.length).toBeGreaterThanOrEqual(1);
+		expect(savedThreads.at(-1)?.id).toBe("t1");
+	});
+
+	test("[C3-P3-02][C3-P3-03][REQ-13][REQ-18][STATE-05] peer sync distinguishes automation vs chat busy turns, clears busy-chat cache, and deleteThread clears peer flags", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p302" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const oldEntries = [
+			{ role: "user" as const, text: "Chat Q1" },
+			{ role: "agent" as const, text: "Chat A1" },
+		];
+		const updatedEntries = [
+			...oldEntries,
+			{ role: "user" as const, text: "Chat Q2 from Tab 2" },
+			{ role: "agent" as const, text: "Chat A2 from Tab 2" },
+		];
+		let resolveAsk!: (val: any) => void;
+		let listData: any[] = [{ id: "t1", title: "Chat Q1", updatedAt: 4000, createdAt: 1000, entryCount: 4 }];
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") return listData;
+			if (method === "agentThreadLoad" && args[0] === "t1") {
+				return { id: "t1", title: "Chat Q1", updatedAt: 4000, createdAt: 1000, entries: updatedEntries };
+			}
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			if (method === "agentThreadDelete") return true;
+			if (method === "agent" && args[0] === "ask") {
+				return new Promise((res) => {
+					resolveAsk = res;
+				});
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.2" };
+			s.activeThreadId = "t1";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [{ id: "t1", title: "Chat Q1", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+
+		// (a) During an in-flight `channel: "automation"` (Tidy/Plan) turn, peer `save` on `t1` reloads fresh entries & keeps `activeThreadId === "t1"`.
+		const autoTurn1 = ask("Tidy step 1", { channel: "automation" });
+		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
+		for (let i = 0; i < 40 && !snapshot(agent).entries.some((e) => e.text === "Chat A2 from Tab 2"); i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		expect(snapshot(agent).activeThreadId).toBe("t1");
+		expect(snapshot(agent).entries.some((e) => e.text === "Chat A2 from Tab 2")).toBe(true);
+		resolveAsk({ sessionID: "ses-auto-1", outcome: "succeeded", text: "ok" });
+		await autoTurn1;
+		// Starting a new thread after automation finishes must NOT emit a ghost duplicate save.
+		startNewThread();
+		await new Promise((r) => setTimeout(r, 15));
+		expect(savedPayloads).toEqual([]);
+
+		// (b) During an automation turn, peer `delete` on active `t1` clears `s.entries` immediately so finishing + `startNewThread()` never resurrects `t1`.
+		resolveAsk = undefined as any;
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 20 }));
+			s.threads = [{ id: "t1", title: "Chat Q1", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+		const autoTurn2 = ask("Tidy step 2", { channel: "automation" });
+		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		listData = [];
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "delete", threadId: "t1" });
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		resolveAsk({ sessionID: "ses-auto-2", outcome: "succeeded", text: "ok" });
+		await autoTurn2;
+		startNewThread();
+		await new Promise((r) => setTimeout(r, 15));
+		expect(savedPayloads).toEqual([]);
+
+		// (c) During a real interactive `channel: "chat"` busy turn, peer `save` detaches `activeThreadId` to `null` AND synchronously clears cached `entries: []` on `t1` in `s.threads`.
+		resolveAsk = undefined as any;
+		listData = [{ id: "t1", title: "Chat Q1", updatedAt: 4000, createdAt: 1000, entryCount: 4 }];
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 40 }));
+			s.threads = [{ id: "t1", title: "Chat Q1", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+		const chatTurn = ask("Concurrent chat question", { keep: true, channel: "chat" });
+		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
+		// Synchronous check BEFORE any refresh resolves: activeThreadId detached & cached entries invalidated!
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).threads.find((t) => t.id === "t1")?.entries).toEqual([]);
+		resolveAsk({ sessionID: "ses-chat-1", outcome: "succeeded", text: "Concurrent answer" });
+		await chatTurn;
+
+		// (d) C3-P3-03 / C3-P4-04: deleteThread genuinely clears BOTH peerSyncedCleanThreadId (reload succeeded) and peerStaleActiveThreadId (reload rejected).
+		const savedRpc = rpcHandler;
+		const reuseReloaded = [
+			{ role: "user" as const, text: "Reuse Q1" },
+			{ role: "agent" as const, text: "Reuse A1 reloaded from Tab 2" },
+		];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadLoad" && args[0] === "t-reuse") {
+				return { id: "t-reuse", title: "Reuse", updatedAt: 5000, createdAt: 1000, entries: reuseReloaded };
+			}
+			if (method === "agentThreadLoad" && args[0] === "t-reuse-err") {
+				return Promise.reject(new Error("transient sqlite load error"));
+			}
+			if (method === "agentThreadsList") {
+				return [
+					{ id: "t-reuse", title: "Reuse", updatedAt: 5000, createdAt: 1000, entryCount: 2 },
+					{ id: "t-reuse-err", title: "Reuse Err", updatedAt: 5000, createdAt: 1000, entryCount: 2 },
+				];
+			}
+			return savedRpc(method, args);
+		};
+		// Part 1: peerSyncedCleanThreadId set after successful peer reload -> blocks persistCurrentThread BEFORE deleteThread, allows AFTER deleteThread.
+		setAgent((s) => {
+			s.activeThreadId = "t-reuse";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 60 }));
+			s.threads = [{ id: "t-reuse", title: "Reuse", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t-reuse" });
+		for (let i = 0; i < 40 && !snapshot(agent).entries.some((e) => e.text === "Reuse A1 reloaded from Tab 2"); i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		expect(snapshot(agent).entries.some((e) => e.text === "Reuse A1 reloaded from Tab 2")).toBe(true);
+		const beforeCleanCheck = savedPayloads.length;
+		await persistCurrentThread();
+		expect(savedPayloads.length).toBe(beforeCleanCheck); // proves peerSyncedCleanThreadId === "t-reuse" is active!
+		expect(await deleteThread("t-reuse")).toBe(true);
+		setAgent((s) => {
+			s.activeThreadId = "t-reuse";
+			s.entries = [{ id: 99, role: "user", text: "Freshly recreated after delete" }];
+		});
+		flush();
+		await persistCurrentThread();
+		expect(savedPayloads.length).toBe(beforeCleanCheck + 1);
+		expect(savedPayloads.at(-1)?.id).toBe("t-reuse");
+
+		// Part 2: peerStaleActiveThreadId remains set after failed peer reload -> blocks persistCurrentThread BEFORE deleteThread, allows AFTER deleteThread.
+		setAgent((s) => {
+			s.activeThreadId = "t-reuse-err";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 120 }));
+			s.threads = [{ id: "t-reuse-err", title: "Reuse Err", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t-reuse-err" });
+		await new Promise((r) => setTimeout(r, 25));
+		const beforeStaleCheck = savedPayloads.length;
+		await persistCurrentThread();
+		expect(savedPayloads.length).toBe(beforeStaleCheck); // proves peerStaleActiveThreadId === "t-reuse-err" is active!
+		expect(await deleteThread("t-reuse-err")).toBe(true);
+		setAgent((s) => {
+			s.activeThreadId = "t-reuse-err";
+			s.entries = [{ id: 130, role: "user", text: "Freshly recreated after failed reload delete" }];
+		});
+		flush();
+		await persistCurrentThread();
+		expect(savedPayloads.length).toBe(beforeStaleCheck + 1);
+		expect(savedPayloads.at(-1)?.id).toBe("t-reuse-err");
+	});
+
+	test("[C3-P4-01][REQ-13][REQ-18][STATE-05] switchThread lazy-load populates entries even when an automation turn is busy so follow-up chat never overwrites SQLite history", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p401" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const persistedHistory = [
+			{ role: "user" as const, text: "Original Q1" },
+			{ role: "agent" as const, text: "Original A1" },
+		];
+		let resolveThreadLoad!: (rec: any) => void;
+		let resolveAutoAsk!: (val: any) => void;
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") {
+				return [{ id: "t1", title: "Original Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 }];
+			}
+			if (method === "agentThreadLoad" && args[0] === "t1") {
+				return new Promise((res) => {
+					resolveThreadLoad = res;
+				});
+			}
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			if (method === "agent" && args[0] === "ask") {
+				const req = (args[1] as any)?.[0];
+				if (req?.text === "Tidy automation") {
+					return new Promise((res) => {
+						resolveAutoAsk = res;
+					});
+				}
+				return { sessionID: "ses-p401-chat", outcome: "succeeded", text: "Follow-up A2", tokens: { input: 4, output: 4 } };
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.2" };
+			s.activeThreadId = null;
+			s.entries = [];
+			s.threads = [{ id: "t1", title: "Original Q1", updatedAt: 2000, entryCount: 2, entries: [] }];
+		});
+		flush();
+
+		switchThread("t1");
+		for (let i = 0; i < 30 && !resolveThreadLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(typeof resolveThreadLoad).toBe("function");
+
+		// Start a background automation turn BEFORE `agentThreadLoad("t1")` resolves.
+		const autoPromise = ask("Tidy automation", { channel: "automation" });
+		for (let i = 0; i < 30 && !resolveAutoAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(snapshot(agent).busy).toBe(true);
+
+		// Resolve lazy-load WHILE automation turn is busy -> MUST still populate `s.entries`!
+		resolveThreadLoad({ id: "t1", title: "Original Q1", updatedAt: 2000, createdAt: 1000, entries: persistedHistory });
+		await new Promise((r) => setTimeout(r, 20));
+		expect(snapshot(agent).activeThreadId).toBe("t1");
+		expect(snapshot(agent).entries.some((e) => e.text === "Original A1")).toBe(true);
+
+		resolveAutoAsk({ sessionID: "ses-p401-auto", outcome: "succeeded", text: "ok" });
+		await autoPromise;
+
+		// Follow-up interactive chat turn MUST preserve original history when saving `t1`.
+		const reply = await ask("Follow-up Q2", { channel: "chat", keep: true });
+		expect(reply?.outcome).toBe("succeeded");
+		const lastSaved = savedPayloads.at(-1);
+		expect(lastSaved?.id).toBe("t1");
+		expect(lastSaved?.entries.some((e: any) => e.text === "Original A1")).toBe(true);
+		expect(lastSaved?.entries.some((e: any) => e.text === "Follow-up Q2")).toBe(true);
+	});
+
+	test("[C3-P4-02][REQ-13][STATE-05][CTR-06] peer clear preserves lazy-load guard for surviving pinned thread so early ask never overwrites SQLite history", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p402" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const pinnedHistory = [
+			{ role: "user" as const, text: "Pinned Q1" },
+			{ role: "agent" as const, text: "Pinned A1" },
+			{ role: "user" as const, text: "Pinned Q2" },
+			{ role: "agent" as const, text: "Pinned A2" },
+		];
+		let resolvePinnedLoad!: (rec: any) => void;
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") {
+				return [{ id: "t-pin", title: "Pinned Q1", updatedAt: 3000, createdAt: 1000, pinned: true, entryCount: 4 }];
+			}
+			if (method === "agentThreadLoad" && args[0] === "t-pin") {
+				return new Promise((res) => {
+					resolvePinnedLoad = res;
+				});
+			}
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			if (method === "agent" && args[0] === "ask") {
+				return { sessionID: "ses-p402", outcome: "succeeded", text: "New reply", tokens: { input: 5, output: 5 } };
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.2" };
+			s.activeThreadId = null;
+			s.entries = [];
+			s.threads = [{ id: "t-pin", title: "Pinned Q1", updatedAt: 3000, pinned: true, entryCount: 4, entries: [] }];
+		});
+		flush();
+
+		// Subcase A: Tab 1 lazy-loads pinned `t-pin`; peer `clear` arrives and `agentThreadsList` resolves with `[t-pin]` BEFORE `agentThreadLoad` resolves.
+		switchThread("t-pin");
+		for (let i = 0; i < 30 && !resolvePinnedLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
+		await new Promise((r) => setTimeout(r, 20)); // allow agentThreadsList() to resolve first!
+
+		// Sending `ask()` BEFORE `agentThreadLoad("t-pin")` completes MUST detach onto a fresh `thr_*` ID (NEVER overwrite `t-pin`!).
+		const earlyReply = await ask("Early question before pinned load finishes", { channel: "chat", keep: true });
+		expect(earlyReply?.outcome).toBe("succeeded");
+		expect(savedPayloads.length).toBeGreaterThanOrEqual(1);
+		expect(savedPayloads.at(-1)?.id).not.toBe("t-pin");
+		expect(savedPayloads.some((p) => p.id === "t-pin")).toBe(false);
+		resolvePinnedLoad({ id: "t-pin", title: "Pinned Q1", updatedAt: 3000, createdAt: 1000, pinned: true, entries: pinnedHistory });
+		await new Promise((r) => setTimeout(r, 15));
+
+		// Subcase B: If user waits for `agentThreadLoad("t-pin")` to finish after peer `clear` confirmed survival, `t-pin` loads and continues cleanly!
+		resolvePinnedLoad = undefined as any;
+		setAgent((s) => {
+			s.activeThreadId = null;
+			s.entries = [];
+			s.threads = [{ id: "t-pin", title: "Pinned Q1", updatedAt: 3000, pinned: true, entryCount: 4, entries: [] }];
+		});
+		flush();
+		switchThread("t-pin");
+		for (let i = 0; i < 30 && !resolvePinnedLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
+		await new Promise((r) => setTimeout(r, 20));
+		resolvePinnedLoad({ id: "t-pin", title: "Pinned Q1", updatedAt: 3000, createdAt: 1000, pinned: true, entries: pinnedHistory });
+		await new Promise((r) => setTimeout(r, 20));
+		expect(snapshot(agent).activeThreadId).toBe("t-pin");
+		expect(snapshot(agent).entries.some((e) => e.text === "Pinned A2")).toBe(true);
+
+		const contReply = await ask("Continue pinned thread", { channel: "chat", keep: true });
+		expect(contReply?.outcome).toBe("succeeded");
+		expect(savedPayloads.at(-1)?.id).toBe("t-pin");
+		expect(savedPayloads.at(-1)?.entries.some((e: any) => e.text === "Pinned A2")).toBe(true);
+		expect(savedPayloads.at(-1)?.entries.some((e: any) => e.text === "Continue pinned thread")).toBe(true);
+	});
+
+	test("[C3-P4-03][C3-P4-04][REQ-13][STATE-05][CTR-06] peer clear preserves post-clear local turns, detaches concurrent busy chat turns, evicts unpinned threads across superseded lists, and peer pin updates locally saved threads", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p403" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const oldEntries = [
+			{ role: "user" as const, text: "Old Q1" },
+			{ role: "agent" as const, text: "Old A1" },
+		];
+		let listResolver: ((items: any[]) => void) | null = null;
+		let deferNextList = false;
+		let immediateList: any[] = [];
+		let askResolver: ((val: any) => void) | null = null;
+		let deferNextAsk = false;
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") {
+				if (deferNextList) {
+					deferNextList = false;
+					return new Promise((res) => {
+						listResolver = res;
+					});
+				}
+				return immediateList;
+			}
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			if (method === "agent" && args[0] === "ask") {
+				if (deferNextAsk) {
+					deferNextAsk = false;
+					return new Promise((res) => {
+						askResolver = res;
+					});
+				}
+				return { sessionID: "ses-p403-fast", outcome: "succeeded", text: "Post-clear answer", tokens: { input: 5, output: 5 } };
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.2" };
+			s.activeThreadId = "t-old";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [{ id: "t-old", title: "Old Q1", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+
+		// (a) Post-clear local turn created while peer clear's `agentThreadsList()` is still in flight MUST survive when `[]` arrives!
+		deferNextList = true;
+		listResolver = null;
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
+		for (let i = 0; i < 30 && !listResolver; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(typeof listResolver).toBe("function");
+
+		const postClearReply = await ask("Brand new post-clear Q", { channel: "chat", keep: true });
+		expect(postClearReply?.outcome).toBe("succeeded");
+		const postClearId = snapshot(agent).activeThreadId;
+		expect(postClearId).toBeTruthy();
+		expect(postClearId).not.toBe("t-old"); // never resurrected cleared `t-old`!
+		expect(savedPayloads.at(-1)?.id).toBe(postClearId);
+
+		// Now resolve the stale `agentThreadsList()` from peer clear with `[]`:
+		listResolver!([]);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(snapshot(agent).activeThreadId).toBe(postClearId);
+		expect(snapshot(agent).entries.some((e) => e.text === "Brand new post-clear Q")).toBe(true);
+		expect(snapshot(agent).threads.some((t) => t.id === postClearId)).toBe(true);
+
+		// (b) Concurrent busy interactive chat turn on `t1` when peer `clear` arrives MUST detach synchronously so finishing never resurrects `t1` and never gets wiped by `[]`.
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 30 }));
+			s.threads = [{ id: "t1", title: "Old Q1", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+		deferNextAsk = true;
+		askResolver = null;
+		const busyChatPromise = ask("Concurrent chat during peer clear", { channel: "chat", keep: true });
+		for (let i = 0; i < 30 && !askResolver; i++) await new Promise((r) => setTimeout(r, 5));
+		deferNextList = true;
+		listResolver = null;
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
+		// Synchronous detach BEFORE `agentThreadsList` resolves!
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries.some((e) => e.text === "Concurrent chat during peer clear")).toBe(true);
+
+		// Finish the chat turn BEFORE `agentThreadsList` resolves:
+		askResolver!({ sessionID: "ses-p403-busy", outcome: "succeeded", text: "Busy chat answer", tokens: { input: 6, output: 6 } });
+		await busyChatPromise;
+		const busyNewId = snapshot(agent).activeThreadId;
+		expect(busyNewId).toBeTruthy();
+		expect(busyNewId).not.toBe("t1");
+		expect(savedPayloads.at(-1)?.id).toBe(busyNewId);
+
+		// Stale `[]` list resolves -> MUST preserve `busyNewId` and its entries!
+		for (let i = 0; i < 30 && !listResolver; i++) await new Promise((r) => setTimeout(r, 5));
+		listResolver!([]);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(snapshot(agent).activeThreadId).toBe(busyNewId);
+		expect(snapshot(agent).entries.some((e) => e.text === "Busy chat answer")).toBe(true);
+		expect(snapshot(agent).threads.some((t) => t.id === busyNewId)).toBe(true);
+
+		// (c) Idle unpinned active thread is evicted on peer `clear`, even if a subsequent peer `pin` supersedes `hydrateSeq` before clear's list resolves.
+		setAgent((s) => {
+			s.activeThreadId = "t-unpinned";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 60 }));
+			s.threads = [
+				{ id: "t-unpinned", title: "Old Q1", updatedAt: 2000, entries: oldEntries },
+				{ id: "t-other", title: "Other", updatedAt: 1500, entries: oldEntries },
+			];
+		});
+		flush();
+		deferNextList = true;
+		listResolver = null;
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
+		for (let i = 0; i < 30 && !listResolver; i++) await new Promise((r) => setTimeout(r, 5));
+		const staleClearListResolver = listResolver!;
+		immediateList = [{ id: "t-other", title: "Other", updatedAt: 2500, createdAt: 1000, pinned: true, entryCount: 2 }];
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-other" });
+		await new Promise((r) => setTimeout(r, 20));
+		staleClearListResolver([]);
+		await new Promise((r) => setTimeout(r, 15));
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t-other"]);
+
+		// (d) Sibling peer `pin` updates a thread that was previously saved locally (`locallyMutatedThreads`).
+		setAgent((s) => {
+			s.activeThreadId = "t-local";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 90 }));
+			s.threads = [{ id: "t-local", title: "Old Q1", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+		await persistCurrentThread(); // adds `t-local` to locallyMutatedThreads
+		immediateList = [{ id: "t-local", title: "Old Q1", updatedAt: 3000, createdAt: 1000, pinned: true, entryCount: 2 }];
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-local" });
+		await new Promise((r) => setTimeout(r, 20));
+		expect(snapshot(agent).threads.find((t) => t.id === "t-local")?.pinned).toBe(true);
+	});
+
+	test("[C3-P5-01][REQ-13][KNOB-07][STATE-05][CTR-06] clearSavedThreads(true) preserves surviving pinned active-thread guards and reconciles pending peer clears", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p501" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const oldEntries = [
+			{ role: "user" as const, text: "Pinned Q1" },
+			{ role: "agent" as const, text: "Pinned A1" },
+		];
+		const tab2Entries = [
+			...oldEntries,
+			{ role: "user" as const, text: "Pinned Q2 from Tab 2" },
+			{ role: "agent" as const, text: "Pinned A2 from Tab 2" },
+		];
+		let loadMode: "reject" | "defer" | "resolve" = "reject";
+		let resolveLoad: ((rec: any) => void) | null = null;
+		let deferList = false;
+		let resolveList: ((items: any[]) => void) | null = null;
+		let listItems: any[] = [{ id: "t-pin", title: "Pinned Q1", updatedAt: 4000, createdAt: 1000, pinned: true, entryCount: 4 }];
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") {
+				if (deferList) {
+					deferList = false;
+					return new Promise((res) => {
+						resolveList = res;
+					});
+				}
+				return listItems;
+			}
+			if (method === "agentThreadLoad" && args[0] === "t-pin") {
+				if (loadMode === "reject") return Promise.reject(new Error("transient load fail"));
+				if (loadMode === "defer") {
+					return new Promise((res) => {
+						resolveLoad = res;
+					});
+				}
+				return { id: "t-pin", title: "Pinned Q1", updatedAt: 4000, createdAt: 1000, pinned: true, entries: tab2Entries };
+			}
+			if (method === "agentThreadsClear") return 1;
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+
+		// (a1) Failed peer save reload on pinned active `t-pin` -> clearSavedThreads(true) MUST keep peerStaleActiveThreadId so startNewThread never overwrites SQLite!
+		loadMode = "reject";
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.2" };
+			s.activeThreadId = "t-pin";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [
+				{ id: "t-pin", title: "Pinned Q1", updatedAt: 2000, pinned: true, entries: oldEntries },
+				{ id: "t-drop", title: "Unpinned", updatedAt: 1500, entries: oldEntries },
+			];
+		});
+		flush();
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t-pin" });
+		await new Promise((r) => setTimeout(r, 25));
+		clearSavedThreads(true);
+		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t-pin"]);
+		expect(snapshot(agent).activeThreadId).toBe("t-pin");
+		await persistCurrentThread();
+		startNewThread();
+		await new Promise((r) => setTimeout(r, 15));
+		expect(savedPayloads).toEqual([]);
+
+		// (a2) In-flight peer save reload on pinned active `t-pin` -> clearSavedThreads(true) MUST NOT cancel threadLoadSeq!
+		loadMode = "defer";
+		resolveLoad = null;
+		setAgent((s) => {
+			s.activeThreadId = "t-pin";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 20 }));
+			s.threads = [
+				{ id: "t-pin", title: "Pinned Q1", updatedAt: 2000, pinned: true, entries: oldEntries },
+				{ id: "t-drop", title: "Unpinned", updatedAt: 1500, entries: oldEntries },
+			];
+		});
+		flush();
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t-pin" });
+		for (let i = 0; i < 30 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		clearSavedThreads(true);
+		resolveLoad!({ id: "t-pin", title: "Pinned Q1", updatedAt: 4000, createdAt: 1000, pinned: true, entries: tab2Entries });
+		await new Promise((r) => setTimeout(r, 25));
+		expect(snapshot(agent).activeThreadId).toBe("t-pin");
+		expect(snapshot(agent).entries.some((e) => e.text === "Pinned A2 from Tab 2")).toBe(true);
+
+		// (d) Freshly peer-synced `peerSyncedCleanThreadId` stays clean across clearSavedThreads(true) -> zero redundant ping-pong save!
+		clearSavedThreads(true);
+		startNewThread();
+		await new Promise((r) => setTimeout(r, 15));
+		expect(savedPayloads).toEqual([]);
+
+		// (b) Lazy-loading pinned `t-pin` -> clearSavedThreads(true) MUST NOT cancel lazy-load or leave `t-pin` blank!
+		loadMode = "defer";
+		resolveLoad = null;
+		setAgent((s) => {
+			s.activeThreadId = null;
+			s.entries = [];
+			s.threads = [
+				{ id: "t-pin", title: "Pinned Q1", updatedAt: 2000, pinned: true, entryCount: 4, entries: [] },
+				{ id: "t-drop", title: "Unpinned", updatedAt: 1500, entries: oldEntries },
+			];
+		});
+		flush();
+		switchThread("t-pin");
+		for (let i = 0; i < 30 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		clearSavedThreads(true);
+		expect(snapshot(agent).activeThreadId).toBe("t-pin");
+		resolveLoad!({ id: "t-pin", title: "Pinned Q1", updatedAt: 4000, createdAt: 1000, pinned: true, entries: tab2Entries });
+		await new Promise((r) => setTimeout(r, 25));
+		expect(snapshot(agent).entries.some((e) => e.text === "Pinned A2 from Tab 2")).toBe(true);
+
+		// (c) Peer unpinned & cleared `t-pin` (`peerClearPending = true`) -> local clearSavedThreads(true) MUST reconcile against SQLite and evict `t-pin` instead of resurrecting it!
+		deferList = true;
+		resolveList = null;
+		listItems = []; // SQLite already unpinned + cleared `t-pin`!
+		setAgent((s) => {
+			s.activeThreadId = "t-pin";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 50 }));
+			s.threads = [
+				{ id: "t-pin", title: "Pinned Q1", updatedAt: 2000, pinned: true, entries: oldEntries },
+				{ id: "t-drop", title: "Unpinned", updatedAt: 1500, entries: oldEntries },
+			];
+		});
+		flush();
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
+		for (let i = 0; i < 30 && !resolveList; i++) await new Promise((r) => setTimeout(r, 5));
+		const stalePreClearList = resolveList!;
+		clearSavedThreads(true);
+		// Immediate persist before post-clear reconciliation MUST be blocked (peerClearPending still true!)
+		await persistCurrentThread();
+		expect(savedPayloads).toEqual([]);
+		await new Promise((r) => setTimeout(r, 30));
+		stalePreClearList([]);
+		await new Promise((r) => setTimeout(r, 15));
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads).toEqual([]);
+		expect(savedPayloads).toEqual([]);
+	});
+
+	test("[C3-P5-02][REQ-13][STATE-05][STATE-10][CTR-06] migrateWorkspaceThreadsKey resolves peerClearPending and re-dispatches orphaned lazy/peer active-thread loads", async () => {
+		const wsOld = makeWorkspace({ root: "/ws-c3p502-old" });
+		setState((s) => {
+			s.workspace = wsOld;
+		});
+		const oldEntries = [
+			{ role: "user" as const, text: "Old Q1" },
+			{ role: "agent" as const, text: "Old A1" },
+		];
+		const freshEntries = [
+			{ role: "user" as const, text: "Migrated Q1" },
+			{ role: "agent" as const, text: "Migrated A1 fresh" },
+		];
+		const savedPayloads: any[] = [];
+		const listByRoot = new Map<string, any[]>();
+		let deferOldList = false;
+		let deferOldLoad = false;
+		let resolveOldList: ((items: any[]) => void) | null = null;
+		let resolveOldLoad: ((rec: any) => void) | null = null;
+		rpcHandler = (method, args) => {
+			const root = String(args.at(-1) ?? "");
+			if (method === "agentThreadsList") {
+				if (deferOldList && root === wsOld.root) {
+					deferOldList = false;
+					return new Promise((res) => {
+						resolveOldList = res;
+					});
+				}
+				return listByRoot.get(root) ?? [];
+			}
+			if (method === "agentThreadLoad") {
+				const id = String(args[0]);
+				const loadRoot = String(args[1] ?? "");
+				if (deferOldLoad && loadRoot === wsOld.root) {
+					deferOldLoad = false;
+					return new Promise((res) => {
+						resolveOldLoad = res;
+					});
+				}
+				return { id, title: "Migrated Q1", updatedAt: 5000, createdAt: 1000, pinned: id === "t-pin", entries: freshEntries };
+			}
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			if (method === "agent" && args[0] === "ask") {
+				return { sessionID: "ses-p502", outcome: "succeeded", text: "Migrated reply", tokens: { input: 5, output: 5 } };
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root);
+		await new Promise((r) => setTimeout(r, 15));
+
+		// (a) Peer `clear` in flight on old workspace -> Save Workspace As migrates key -> MUST clear peerClearPending, evict unpinned thread, and let surviving pinned thread continue under its own ID!
+		const wsNew1 = "/ws-c3p502-new-1.ssl-workspace";
+		listByRoot.set(wsNew1, [{ id: "t-pin", title: "Pinned", updatedAt: 4000, createdAt: 1000, pinned: true, entryCount: 2 }]);
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.2" };
+			s.activeThreadId = "t-unpinned";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [
+				{ id: "t-pin", title: "Pinned", updatedAt: 4000, pinned: true, entries: oldEntries },
+				{ id: "t-unpinned", title: "Old Q1", updatedAt: 2000, entries: oldEntries },
+			];
+		});
+		flush();
+		deferOldList = true;
+		resolveOldList = null;
+		activeSocket!.push("agentThreadsChanged", { workspaceId: wsOld.root, action: "clear" });
+		for (let i = 0; i < 30 && !resolveOldList; i++) await new Promise((r) => setTimeout(r, 5));
+
+		migrateWorkspaceThreadsKey(canonical(wsNew1), wsNew1);
+		await new Promise((r) => setTimeout(r, 30));
+		resolveOldList!([]);
+		await new Promise((r) => setTimeout(r, 15));
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t-pin"]);
+
+		// Continuing pinned `t-pin` after migration MUST NOT be blocked by a leaked `peerClearPending = true`!
+		switchThread("t-pin");
+		await new Promise((r) => setTimeout(r, 25));
+		const replyAfterMigrate = await ask("Continue pinned after Save Workspace As", { channel: "chat", keep: true });
+		expect(replyAfterMigrate?.outcome).toBe("succeeded");
+		expect(snapshot(agent).activeThreadId).toBe("t-pin");
+		expect(savedPayloads.at(-1)?.id).toBe("t-pin");
+
+		// (b) In-flight `switchThread("t1")` lazy-load when `migrateWorkspaceThreadsKey` runs -> MUST re-dispatch against migrated DB and populate entries!
+		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root, true);
+		await new Promise((r) => setTimeout(r, 15));
+		const wsNew2 = "/ws-c3p502-new-2.ssl-workspace";
+		listByRoot.set(wsNew2, [{ id: "t1", title: "Migrated Q1", updatedAt: 5000, createdAt: 1000, entryCount: 2 }]);
+		setAgent((s) => {
+			s.activeThreadId = null;
+			s.entries = [];
+			s.threads = [{ id: "t1", title: "Migrated Q1", updatedAt: 3000, entryCount: 2, entries: [] }];
+		});
+		flush();
+		deferOldLoad = true;
+		resolveOldLoad = null;
+		switchThread("t1");
+		for (let i = 0; i < 30 && !resolveOldLoad; i++) await new Promise((r) => setTimeout(r, 5));
+
+		migrateWorkspaceThreadsKey(canonical(wsNew2), wsNew2);
+		for (let i = 0; i < 40 && !snapshot(agent).entries.some((e) => e.text === "Migrated A1 fresh"); i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		resolveOldLoad!({ id: "t1", title: "Stale Old", updatedAt: 1000, createdAt: 1000, entries: oldEntries });
+		await new Promise((r) => setTimeout(r, 15));
+		expect(snapshot(agent).activeThreadId).toBe("t1");
+		expect(snapshot(agent).entries.some((e) => e.text === "Migrated A1 fresh")).toBe(true);
+
+		// (c) In-flight peer `save` reload when `migrateWorkspaceThreadsKey` runs -> MUST re-dispatch against migrated DB and clear peerStaleActiveThreadId!
+		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root, true);
+		await new Promise((r) => setTimeout(r, 15));
+		const wsNew3 = "/ws-c3p502-new-3.ssl-workspace";
+		listByRoot.set(wsOld.root, [{ id: "t1", title: "Old Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 }]);
+		listByRoot.set(wsNew3, [{ id: "t1", title: "Migrated Q1", updatedAt: 5000, createdAt: 1000, entryCount: 2 }]);
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 40 }));
+			s.threads = [{ id: "t1", title: "Old Q1", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+		deferOldLoad = true;
+		resolveOldLoad = null;
+		activeSocket!.push("agentThreadsChanged", { workspaceId: wsOld.root, action: "save", threadId: "t1" });
+		for (let i = 0; i < 30 && !resolveOldLoad; i++) await new Promise((r) => setTimeout(r, 5));
+
+		migrateWorkspaceThreadsKey(canonical(wsNew3), wsNew3);
+		for (let i = 0; i < 40 && !snapshot(agent).entries.some((e) => e.text === "Migrated A1 fresh"); i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		resolveOldLoad!({ id: "t1", title: "Stale Old", updatedAt: 1000, createdAt: 1000, entries: oldEntries });
+		await new Promise((r) => setTimeout(r, 15));
+		expect(snapshot(agent).activeThreadId).toBe("t1");
+		expect(snapshot(agent).entries.some((e) => e.text === "Migrated A1 fresh")).toBe(true);
+	});
+
+	test("[C3-P5-03][REQ-13][REQ-18][STATE-05][CTR-06] deleteThread prunes deleted thread even if automation or chat starts mid-RPC, and stale pre-clear pinThread cannot block peer clear", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p503" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const oldEntries = [
+			{ role: "user" as const, text: "Del Q1" },
+			{ role: "agent" as const, text: "Del A1" },
+		];
+		let resolveDelete: ((ok: boolean) => void) | null = null;
+		let resolveAsk: ((val: any) => void) | null = null;
+		let resolvePin: ((ok: boolean) => void) | null = null;
+		let resolveClearList: ((items: any[]) => void) | null = null;
+		let deferClearList = false;
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") {
+				if (deferClearList) {
+					deferClearList = false;
+					return new Promise((res) => {
+						resolveClearList = res;
+					});
+				}
+				return [];
+			}
+			if (method === "agentThreadDelete") {
+				return new Promise<boolean>((res) => {
+					resolveDelete = res;
+				});
+			}
+			if (method === "agentThreadPin") {
+				return new Promise<boolean>((res) => {
+					resolvePin = res;
+				});
+			}
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			if (method === "agent" && args[0] === "ask") {
+				return new Promise((res) => {
+					resolveAsk = res;
+				});
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+
+		// (a) Automation turn starts while `agentThreadDelete("t1")` is awaiting -> delete MUST still prune `t1`, clear entries, and prevent resurrection!
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.2" };
+			s.activeThreadId = "t1";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [{ id: "t1", title: "Del Q1", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+		resolveDelete = null;
+		resolveAsk = null;
+		const delAutoPromise = deleteThread("t1");
+		for (let i = 0; i < 30 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
+		const autoPromise = ask("Tidy step mid-delete", { channel: "automation" });
+		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		resolveDelete!(true);
+		expect(await delAutoPromise).toBe(true);
+		expect(snapshot(agent).threads).toEqual([]);
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		resolveAsk!({ sessionID: "ses-p503-auto", outcome: "succeeded", text: "ok" });
+		await autoPromise;
+		startNewThread();
+		await new Promise((r) => setTimeout(r, 15));
+		expect(savedPayloads).toEqual([]);
+
+		// (b) Interactive chat turn starts while `agentThreadDelete("t1")` is awaiting -> delete MUST prune `t1` and detach activeThreadId so finishing saves to a new ID without resurrecting `t1`!
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 20 }));
+			s.threads = [{ id: "t1", title: "Del Q1", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+		resolveDelete = null;
+		resolveAsk = null;
+		const delChatPromise = deleteThread("t1");
+		for (let i = 0; i < 30 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
+		const chatPromise = ask("Concurrent chat mid-delete", { channel: "chat", keep: true });
+		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		resolveDelete!(true);
+		expect(await delChatPromise).toBe(true);
+		expect(snapshot(agent).threads.some((t) => t.id === "t1")).toBe(false);
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries.some((e) => e.text === "Concurrent chat mid-delete")).toBe(true);
+		resolveAsk!({ sessionID: "ses-p503-chat", outcome: "succeeded", text: "Fresh chat answer", tokens: { input: 5, output: 5 } });
+		await chatPromise;
+		expect(savedPayloads.length).toBe(1);
+		expect(savedPayloads[0]?.id).not.toBe("t1");
+		expect(snapshot(agent).activeThreadId).toBe(savedPayloads[0]?.id);
+
+		// (c) Stale pre-clear `pinThread("t-clear", true)` resolving AFTER peer `action: "clear"` must NOT add `t-clear` to `locallyMutatedThreads` or block eviction!
+		setAgent((s) => {
+			s.activeThreadId = "t-clear";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 50 }));
+			s.threads = [{ id: "t-clear", title: "Del Q1", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+		resolvePin = null;
+		resolveClearList = null;
+		const pinPromise = pinThread("t-clear", true);
+		for (let i = 0; i < 30 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
+		deferClearList = true;
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
+		for (let i = 0; i < 30 && !resolveClearList; i++) await new Promise((r) => setTimeout(r, 5));
+		resolvePin!(true);
+		expect(await pinPromise).toBe(false);
+		resolveClearList!([]);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads).toEqual([]);
+	});
+
+	test("[C3-P6-01][REQ-13][STATE-05][STATE-10] migrateWorkspaceThreadsKey never hijacks blank New/Clear canvas and evicts pre-migration deleted threads", async () => {
+		const wsOld = makeWorkspace({ root: "/ws-c3p601-old" });
+		setState((s) => {
+			s.workspace = wsOld;
+		});
+		const savedEntries = [
+			{ role: "user" as const, text: "Historical Q1" },
+			{ role: "agent" as const, text: "Historical A1" },
+		];
+		const listByRoot = new Map<string, any[]>();
+		let resolveDelete: ((ok: boolean) => void) | null = null;
+		let deferNewList = false;
+		let resolveNewList: ((items: any[]) => void) | null = null;
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			const root = String(args.at(-1) ?? "");
+			if (method === "agentThreadsList") {
+				if (deferNewList && root !== wsOld.root) {
+					deferNewList = false;
+					return new Promise((res) => {
+						resolveNewList = res;
+					});
+				}
+				return listByRoot.get(root) ?? [];
+			}
+			if (method === "agentThreadLoad") {
+				return { id: String(args[0]), title: "Historical Q1", updatedAt: 2000, createdAt: 1000, entries: savedEntries };
+			}
+			if (method === "agentThreadDelete") {
+				return new Promise<boolean>((res) => {
+					resolveDelete = res;
+				});
+			}
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			return null;
+		};
+
+		// (a) Single-tab `startNewThread()` followed by `Save Workspace As…` MUST keep canvas blank (never auto-restore `t1`!).
+		const wsNew1 = "/ws-c3p601-new-1.ssl-workspace";
+		listByRoot.set(wsOld.root, [{ id: "t1", title: "Historical Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 }]);
+		listByRoot.set(wsNew1, [{ id: "t1", title: "Historical Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 }]);
+		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root, true);
+		for (let i = 0; i < 40 && snapshot(agent).activeThreadId !== "t1"; i++) await new Promise((r) => setTimeout(r, 10));
+		expect(snapshot(agent).activeThreadId).toBe("t1");
+		startNewThread();
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+
+		migrateWorkspaceThreadsKey(canonical(wsNew1), wsNew1);
+		await new Promise((r) => setTimeout(r, 30));
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t1"]);
+
+		// (b) Single-tab `clearEntries()` followed by `Save Workspace As…` MUST also keep canvas blank!
+		const wsNew2 = "/ws-c3p601-new-2.ssl-workspace";
+		listByRoot.set(wsNew2, [{ id: "t1", title: "Historical Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 }]);
+		switchThread("t1");
+		await new Promise((r) => setTimeout(r, 20));
+		clearEntries();
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		migrateWorkspaceThreadsKey(canonical(wsNew2), wsNew2);
+		await new Promise((r) => setTimeout(r, 30));
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t1"]);
+
+		// (c) `deleteThread("t1")` completed in SQLite right before `Save Workspace As…` -> migrated DB has `[]`, so `t1` MUST be evicted and never resurrected!
+		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root, true);
+		for (let i = 0; i < 40 && snapshot(agent).activeThreadId !== "t1"; i++) await new Promise((r) => setTimeout(r, 10));
+		await persistCurrentThread(); // also proves locallyMutatedThreads pre-migration doesn't resurrect deleted `t1`!
+		savedPayloads.length = 0;
+
+		const wsNew3 = "/ws-c3p601-new-3.ssl-workspace";
+		listByRoot.set(wsNew3, []); // `t1` was already deleted before migration!
+		resolveDelete = null;
+		const delPromise = deleteThread("t1");
+		for (let i = 0; i < 30 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
+
+		deferNewList = true;
+		resolveNewList = null;
+		migrateWorkspaceThreadsKey(canonical(wsNew3), wsNew3);
+		for (let i = 0; i < 30 && !resolveNewList; i++) await new Promise((r) => setTimeout(r, 5));
+		resolveDelete!(true);
+		await delPromise;
+		// Persist BEFORE migrated DB list resolves MUST be blocked (pending delete guard)
+		await persistCurrentThread();
+		expect(savedPayloads).toEqual([]);
+		resolveNewList!([]);
+		await new Promise((r) => setTimeout(r, 25));
+		expect(snapshot(agent).threads).toEqual([]);
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		await persistCurrentThread();
+		expect(savedPayloads).toEqual([]);
+	});
+
+	test("[C3-P6-02][REQ-13][KNOB-07][CTR-06][STATE-05] persistCurrentThread omits pinned from SQLite save and lets peer unpin update local pinned state", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p602" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const entries1 = [
+			{ role: "user" as const, text: "Pin Q1" },
+			{ role: "agent" as const, text: "Pin A1" },
+		];
+		let deferList = false;
+		let resolveList: ((items: any[]) => void) | null = null;
+		let listData: any[] = [{ id: "t-pin", title: "Pin Q1", updatedAt: 2000, createdAt: 1000, pinned: true, entryCount: 2 }];
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") {
+				if (deferList) {
+					deferList = false;
+					return new Promise((res) => {
+						resolveList = res;
+					});
+				}
+				return listData;
+			}
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			if (method === "agentThreadPin") return true;
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+
+		// (a) `persistCurrentThread()` on a locally pinned thread MUST omit `pinned` from `backend.agentThreadSave` payload while preserving local `pinned: true`.
+		setAgent((s) => {
+			s.activeThreadId = "t-pin";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [{ id: "t-pin", title: "Pin Q1", updatedAt: 2000, pinned: true, entries: entries1 }];
+		});
+		flush();
+		await persistCurrentThread();
+		expect(savedPayloads.length).toBe(1);
+		expect(savedPayloads[0]?.id).toBe("t-pin");
+		expect("pinned" in savedPayloads[0]).toBe(false);
+		expect(savedPayloads[0]?.pinned).toBeUndefined();
+		expect(snapshot(agent).threads.find((t) => t.id === "t-pin")?.pinned).toBe(true);
+
+		// (b) Peer Tab 2 unpins `t-pin` (`action: "pin"`), Tab 1 runs `persistCurrentThread()` BEFORE `agentThreadsList` resolves with `pinned: false` -> local `threads` MUST keep new entries AND apply `pinned: undefined`!
+		deferList = true;
+		resolveList = null;
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-pin" });
+		for (let i = 0; i < 30 && !resolveList; i++) await new Promise((r) => setTimeout(r, 5));
+		setAgent((s) => {
+			s.entries = [...s.entries, { id: 99, role: "user", text: "New local entry during peer unpin" }];
+		});
+		flush();
+		await persistCurrentThread();
+		expect(savedPayloads.at(-1)?.pinned).toBeUndefined();
+
+		resolveList!([{ id: "t-pin", title: "Pin Q1", updatedAt: 2500, createdAt: 1000, pinned: false, entryCount: 2 }]);
+		await new Promise((r) => setTimeout(r, 20));
+		const afterPeerUnpin = snapshot(agent).threads.find((t) => t.id === "t-pin");
+		expect(afterPeerUnpin?.pinned).toBeUndefined();
+		expect(afterPeerUnpin?.entries.some((e) => e.text === "New local entry during peer unpin")).toBe(true);
+
+		// (c) Conversely, if Tab 1 runs `pinThread("t-pin", true)` while an older `agentThreadsList` (`pinned: false`) is in flight, Tab 1's local `pinned: true` is preserved!
+		deferList = true;
+		resolveList = null;
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "import" });
+		for (let i = 0; i < 30 && !resolveList; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(await pinThread("t-pin", true)).toBe(true);
+		resolveList!([{ id: "t-pin", title: "Pin Q1", updatedAt: 2500, createdAt: 1000, pinned: false, entryCount: 2 }]);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(snapshot(agent).threads.find((t) => t.id === "t-pin")?.pinned).toBe(true);
+	});
+
+	test("[C3-P6-03][REQ-13][KNOB-07][STATE-05][CTR-06] clearSavedThreads(true) reconciles from SQLite whenever local pinThread or peer pin refresh raced the clear", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p603" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const entries1 = [
+			{ role: "user" as const, text: "Race Q1" },
+			{ role: "agent" as const, text: "Race A1" },
+		];
+		let resolvePin: ((ok: boolean) => void) | null = null;
+		let deferNextList = false;
+		let resolveDeferredList: ((items: any[]) => void) | null = null;
+		let postClearList: any[] = [];
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") {
+				if (deferNextList) {
+					deferNextList = false;
+					return new Promise((res) => {
+						resolveDeferredList = res;
+					});
+				}
+				return postClearList;
+			}
+			if (method === "agentThreadPin") {
+				return new Promise<boolean>((res) => {
+					resolvePin = res;
+				});
+			}
+			if (method === "agentThreadsClear") return 1;
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+
+		// (a) Local `pinThread("t-pin", false)` in flight on active pinned `t-pin` + `clearSavedThreads(true)` -> SQLite deletes `t-pin`; reconcile MUST evict `t-pin` with zero resurrection!
+		postClearList = [];
+		setAgent((s) => {
+			s.activeThreadId = "t-pin";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [{ id: "t-pin", title: "Race Q1", updatedAt: 2000, pinned: true, entries: entries1 }];
+		});
+		flush();
+		await persistCurrentThread(); // also in locallyMutatedThreads!
+		savedPayloads.length = 0;
+
+		resolvePin = null;
+		const unpinPromise = pinThread("t-pin", false);
+		for (let i = 0; i < 30 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
+		clearSavedThreads(true);
+		// Immediate persist before post-clear list finishes MUST be blocked!
+		await persistCurrentThread();
+		expect(savedPayloads).toEqual([]);
+		resolvePin!(true);
+		expect(await unpinPromise).toBe(false);
+		await new Promise((r) => setTimeout(r, 30));
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads).toEqual([]);
+		expect(savedPayloads).toEqual([]);
+
+		// (b) Local `pinThread("t-new-pin", true)` in flight on unpinned `t-new-pin` + `clearSavedThreads(true)` -> SQLite keeps `t-new-pin`; reconcile MUST restore `t-new-pin` (`pinned: true`)!
+		postClearList = [{ id: "t-new-pin", title: "Race Q1", updatedAt: 2500, createdAt: 1000, pinned: true, entryCount: 2 }];
+		setAgent((s) => {
+			s.activeThreadId = null;
+			s.entries = [];
+			s.threads = [{ id: "t-new-pin", title: "Race Q1", updatedAt: 2000, entries: entries1 }];
+		});
+		flush();
+		resolvePin = null;
+		const pinNewPromise = pinThread("t-new-pin", true);
+		for (let i = 0; i < 30 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
+		clearSavedThreads(true);
+		resolvePin!(true);
+		expect(await pinNewPromise).toBe(false);
+		await new Promise((r) => setTimeout(r, 30));
+		expect(snapshot(agent).threads.map((t) => ({ id: t.id, pinned: t.pinned }))).toEqual([{ id: "t-new-pin", pinned: true }]);
+
+		// (c) Sibling `action: "pin"` in flight (`peerRefreshInFlight === true`, `peerClearPending === false`) + `clearSavedThreads(true)` -> reconcile MUST evict peer-unpinned & deleted `t-peer-pin`!
+		postClearList = [];
+		setAgent((s) => {
+			s.activeThreadId = "t-peer-pin";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 40 }));
+			s.threads = [{ id: "t-peer-pin", title: "Race Q1", updatedAt: 2000, pinned: true, entries: entries1 }];
+		});
+		flush();
+		deferNextList = true;
+		resolveDeferredList = null;
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-peer-pin" });
+		for (let i = 0; i < 30 && !resolveDeferredList; i++) await new Promise((r) => setTimeout(r, 5));
+		// Even if Tab 1 saved entries on `t-peer-pin` before clicking Clear unpinned:
+		await persistCurrentThread();
+		savedPayloads.length = 0;
+		const stalePeerPinList = resolveDeferredList!;
+		clearSavedThreads(true);
+		await persistCurrentThread();
+		expect(savedPayloads).toEqual([]);
+		await new Promise((r) => setTimeout(r, 30));
+		stalePeerPinList([]);
+		await new Promise((r) => setTimeout(r, 15));
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads).toEqual([]);
+		expect(savedPayloads).toEqual([]);
+	});
+
+	test("[C3-P7-01][REQ-13][KNOB-07][STATE-05][STATE-10][CTR-06] stale pre-migration pinThread/deleteThread settlements cannot corrupt post-migration pending tokens", async () => {
+		const ws1 = makeWorkspace({ root: "/ws-c3p701-1" });
+		const ws2 = "/ws-c3p701-2.ssl-workspace";
+		const ws3 = "/ws-c3p701-3.ssl-workspace";
+		setState((s) => {
+			s.workspace = ws1;
+		});
+		const entries1 = [
+			{ role: "user" as const, text: "Epoch Q1" },
+			{ role: "agent" as const, text: "Epoch A1" },
+		];
+		const pinResolvers: Array<(ok: boolean) => void> = [];
+		const delResolvers: Array<(ok: boolean) => void> = [];
+		const listByRoot = new Map<string, any[]>();
+		let deferRoot: string | null = null;
+		let resolveDeferredList: ((items: any[]) => void) | null = null;
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			const root = String(args.at(-1) ?? "");
+			if (method === "agentThreadsList") {
+				if (deferRoot && root === deferRoot) {
+					deferRoot = null;
+					return new Promise((res) => {
+						resolveDeferredList = res;
+					});
+				}
+				return listByRoot.get(root) ?? [];
+			}
+			if (method === "agentThreadPin") {
+				return new Promise<boolean>((res) => {
+					pinResolvers.push(res);
+				});
+			}
+			if (method === "agentThreadDelete") {
+				return new Promise<boolean>((res) => {
+					delResolvers.push(res);
+				});
+			}
+			if (method === "agentThreadsClear") return 1;
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			return null;
+		};
+
+		// (a) Pre-migration `pinThread("t1", false)` #1 settles AFTER post-migration `pinThread("t1", false)` #2 starts -> `clearSavedThreads(true)` on W2 MUST still reconcile and evict `t1`!
+		listByRoot.set(ws1.root, [{ id: "t1", title: "Epoch Q1", updatedAt: 2000, createdAt: 1000, pinned: true, entryCount: 2 }]);
+		listByRoot.set(ws2, [{ id: "t1", title: "Epoch Q1", updatedAt: 2000, createdAt: 1000, pinned: true, entryCount: 2 }]);
+		syncWorkspaceThreads(canonical(ws1.root), ws1.root, true);
+		await new Promise((r) => setTimeout(r, 15));
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [{ id: "t1", title: "Epoch Q1", updatedAt: 2000, pinned: true, entries: entries1 }];
+		});
+		flush();
+
+		const oldPin = pinThread("t1", false);
+		for (let i = 0; i < 30 && pinResolvers.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+		migrateWorkspaceThreadsKey(canonical(ws2), ws2);
+		await new Promise((r) => setTimeout(r, 25)); // post-migration list resolves with `[t1 (pinned: true)]`
+
+		// Start post-migration unpin #2 on W2, THEN settle stale W1 unpin #1!
+		const newPin = pinThread("t1", false);
+		for (let i = 0; i < 30 && pinResolvers.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+		pinResolvers[0]!(true);
+		expect(await oldPin).toBe(false);
+
+		// Now W2 clicks Clear unpinned -> post-clear SQLite list is `[]`; W2 MUST reconcile & evict `t1` with zero resurrection!
+		listByRoot.set(ws2, []);
+		clearSavedThreads(true);
+		await persistCurrentThread();
+		expect(savedPayloads).toEqual([]);
+		pinResolvers[1]!(true);
+		expect(await newPin).toBe(false);
+		await new Promise((r) => setTimeout(r, 30));
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads).toEqual([]);
+		expect(savedPayloads).toEqual([]);
+
+		// (b) Pre-migration `deleteThread("t1")` #1 settles AFTER post-migration `deleteThread("t1")` #2 starts -> migration to W3 MUST still set `peerClearPending` and block resurrection!
+		listByRoot.set(ws1.root, [{ id: "t1", title: "Epoch Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 }]);
+		listByRoot.set(ws2, [{ id: "t1", title: "Epoch Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 }]);
+		listByRoot.set(ws3, []);
+		syncWorkspaceThreads(canonical(ws1.root), ws1.root, true);
+		await new Promise((r) => setTimeout(r, 15));
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 30 }));
+			s.threads = [{ id: "t1", title: "Epoch Q1", updatedAt: 2000, entries: entries1 }];
+		});
+		flush();
+
+		const oldDel = deleteThread("t1");
+		for (let i = 0; i < 30 && delResolvers.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+		migrateWorkspaceThreadsKey(canonical(ws2), ws2);
+		await new Promise((r) => setTimeout(r, 25));
+
+		const newDel = deleteThread("t1");
+		for (let i = 0; i < 30 && delResolvers.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+		delResolvers[0]!(true);
+		expect(await oldDel).toBe(false);
+
+		deferRoot = ws3;
+		resolveDeferredList = null;
+		migrateWorkspaceThreadsKey(canonical(ws3), ws3);
+		for (let i = 0; i < 30 && !resolveDeferredList; i++) await new Promise((r) => setTimeout(r, 5));
+		// Persist BEFORE W3 list resolves MUST be blocked because W2's delete token was NOT wiped by W1's settle!
+		await persistCurrentThread();
+		expect(savedPayloads).toEqual([]);
+		delResolvers[1]!(true);
+		await newDel;
+		resolveDeferredList!([]);
+		await new Promise((r) => setTimeout(r, 25));
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads).toEqual([]);
+	});
+
+	test("[C3-P7-02][REQ-13][KNOB-07][STATE-05][CTR-06] clearSavedThreads(true) reconciles after interleaved peer refresh and recovers peerClearPending on clear RPC rejection", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p702" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const entries1 = [
+			{ role: "user" as const, text: "Clear Q1" },
+			{ role: "agent" as const, text: "Clear A1" },
+		];
+		let resolvePin: ((ok: boolean) => void) | null = null;
+		let resolveClear: ((n: number) => void) | null = null;
+		let rejectClear: ((err: Error) => void) | null = null;
+		let listData: any[] = [{ id: "t-pin", title: "Clear Q1", updatedAt: 2000, createdAt: 1000, pinned: true, entryCount: 2 }];
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") return listData;
+			if (method === "agentThreadPin") {
+				return new Promise<boolean>((res) => {
+					resolvePin = res;
+				});
+			}
+			if (method === "agentThreadsClear") {
+				return new Promise<number>((res, rej) => {
+					resolveClear = res;
+					rejectClear = rej;
+				});
+			}
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			if (method === "agent" && args[0] === "ask") {
+				return { sessionID: "ses-p702", outcome: "succeeded", text: "Post-recovery answer", tokens: { input: 5, output: 5 } };
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+
+		// (a) Interleaved peer refresh resolves with pre-clear `[t-pin]` WHILE `agentThreadsClear(true)` is still in flight -> `peerClearPending` MUST stay set and post-clear reconcile MUST evict `t-pin`!
+		listData = [{ id: "t-pin", title: "Clear Q1", updatedAt: 2000, createdAt: 1000, pinned: true, entryCount: 2 }];
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.2" };
+			s.activeThreadId = "t-pin";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [{ id: "t-pin", title: "Clear Q1", updatedAt: 2000, pinned: true, entries: entries1 }];
+		});
+		flush();
+
+		resolvePin = null;
+		resolveClear = null;
+		const unpinP = pinThread("t-pin", false);
+		for (let i = 0; i < 30 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
+		clearSavedThreads(true);
+		for (let i = 0; i < 30 && !resolveClear; i++) await new Promise((r) => setTimeout(r, 5));
+
+		// Sibling event triggers `agentThreadsList` BEFORE `agentThreadsClear(true)` settles, returning pre-clear `[t-pin]`:
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-pin" });
+		await new Promise((r) => setTimeout(r, 20));
+		// `peerClearPending` MUST still block `persistCurrentThread()` while clear RPC is in flight!
+		await persistCurrentThread();
+		expect(savedPayloads).toEqual([]);
+
+		// Now `agentThreadsClear(true)` finishes (post-clear SQLite list is `[]`):
+		listData = [];
+		resolvePin!(true);
+		await unpinP;
+		resolveClear!(1);
+		await new Promise((r) => setTimeout(r, 30));
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads).toEqual([]);
+		expect(savedPayloads).toEqual([]);
+
+		// (b) Rejected `agentThreadsClear(true)` MUST still reconcile in `.finally()` and clear `peerClearPending` so surviving `t-pin` is not permanently stuck!
+		listData = [{ id: "t-pin", title: "Clear Q1", updatedAt: 2000, createdAt: 1000, pinned: true, entryCount: 2 }];
+		setAgent((s) => {
+			s.activeThreadId = "t-pin";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 30 }));
+			s.threads = [{ id: "t-pin", title: "Clear Q1", updatedAt: 2000, pinned: true, entries: entries1 }];
+		});
+		flush();
+		resolvePin = null;
+		rejectClear = null;
+		const pinP2 = pinThread("t-pin", false);
+		for (let i = 0; i < 30 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
+		clearSavedThreads(true);
+		for (let i = 0; i < 30 && !rejectClear; i++) await new Promise((r) => setTimeout(r, 5));
+		rejectClear!(new Error("SQLITE_BUSY transient failure"));
+		resolvePin!(false);
+		await pinP2;
+		await new Promise((r) => setTimeout(r, 30));
+
+		// `peerClearPending` MUST be cleared now -> `ask()` continues and saves under `id: "t-pin"` (NOT forked)!
+		const reply = await ask("Follow-up after failed clear", { channel: "chat", keep: true });
+		expect(reply?.outcome).toBe("succeeded");
+		expect(snapshot(agent).activeThreadId).toBe("t-pin");
+		expect(savedPayloads.at(-1)?.id).toBe("t-pin");
+	});
+
+	test("[C3-P7-03][REQ-13][REQ-04][STATE-05][STATE-10][CTR-06] migrateWorkspaceThreadsKey detaches busy interactive chat turn when pending delete/pin sets peerClearPending", async () => {
+		const wsOld = makeWorkspace({ root: "/ws-c3p703-old" });
+		const wsNew1 = "/ws-c3p703-new-1.ssl-workspace";
+		const wsNew2 = "/ws-c3p703-new-2.ssl-workspace";
+		setState((s) => {
+			s.workspace = wsOld;
+		});
+		const oldEntries = [
+			{ role: "user" as const, text: "Chat Q1" },
+			{ role: "agent" as const, text: "Chat A1" },
+		];
+		let resolveDelete: ((ok: boolean) => void) | null = null;
+		let resolvePin: ((ok: boolean) => void) | null = null;
+		let resolveAsk: ((val: any) => void) | null = null;
+		let resolveNewList: ((items: any[]) => void) | null = null;
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			const root = String(args.at(-1) ?? "");
+			if (method === "agentThreadsList") {
+				if (root === wsNew1 || root === wsNew2) {
+					return new Promise((res) => {
+						resolveNewList = res;
+					});
+				}
+				return [];
+			}
+			if (method === "agentThreadDelete") {
+				return new Promise<boolean>((res) => {
+					resolveDelete = res;
+				});
+			}
+			if (method === "agentThreadPin") {
+				return new Promise<boolean>((res) => {
+					resolvePin = res;
+				});
+			}
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			if (method === "agent" && args[0] === "ask") {
+				return new Promise((res) => {
+					resolveAsk = res;
+				});
+			}
+			return null;
+		};
+
+		// (a) Active chat `ask("Q2")` + in-flight `deleteThread("t1")` + `migrateWorkspaceThreadsKey(wsNew1)` -> MUST detach `activeThreadId = null`, save reply under fresh `thr_*`, and keep entries on screen after `[]` resolves!
+		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root, true);
+		await new Promise((r) => setTimeout(r, 15));
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.2" };
+			s.activeThreadId = "t1";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [{ id: "t1", title: "Chat Q1", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+		resolveDelete = null;
+		resolveAsk = null;
+		resolveNewList = null;
+		const delP = deleteThread("t1");
+		for (let i = 0; i < 30 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
+		const chatP1 = ask("Busy Q2 during delete+migrate", { channel: "chat", keep: true });
+		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+
+		migrateWorkspaceThreadsKey(canonical(wsNew1), wsNew1);
+		// Synchronous detach BEFORE list resolves!
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		for (let i = 0; i < 30 && !resolveNewList; i++) await new Promise((r) => setTimeout(r, 5));
+		resolveDelete!(true);
+		await delP;
+
+		// Finish chat turn BEFORE migrated DB list resolves!
+		resolveAsk!({ sessionID: "ses-p703-1", outcome: "succeeded", text: "Completed A2 reply", tokens: { input: 5, output: 5 } });
+		await chatP1;
+		const savedId1 = snapshot(agent).activeThreadId;
+		expect(savedId1).toBeTruthy();
+		expect(savedId1).not.toBe("t1");
+		expect(savedPayloads.at(-1)?.id).toBe(savedId1);
+		expect(savedPayloads.at(-1)?.entries.some((e: any) => e.text === "Completed A2 reply")).toBe(true);
+
+		// Migrated DB list resolves with `[]` -> MUST keep `savedId1` and `Completed A2 reply` intact!
+		resolveNewList!([]);
+		await new Promise((r) => setTimeout(r, 25));
+		expect(snapshot(agent).activeThreadId).toBe(savedId1);
+		expect(snapshot(agent).entries.some((e) => e.text === "Completed A2 reply")).toBe(true);
+		expect(snapshot(agent).threads.some((t) => t.id === savedId1)).toBe(true);
+
+		// (b) Active chat `ask("Q3")` + in-flight `pinThread("t2", true)` + `migrateWorkspaceThreadsKey(wsNew2)` -> reply MUST be persisted and kept on screen when `[t1, t2]` resolves!
+		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root, true);
+		await new Promise((r) => setTimeout(r, 15));
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 40 }));
+			s.threads = [
+				{ id: "t1", title: "Chat Q1", updatedAt: 2000, entries: oldEntries },
+				{ id: "t2", title: "Other", updatedAt: 1500, entries: oldEntries },
+			];
+		});
+		flush();
+		resolvePin = null;
+		resolveAsk = null;
+		resolveNewList = null;
+		const chatP2 = ask("Busy Q3 during pin+migrate", { channel: "chat", keep: true });
+		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		const pinP = pinThread("t2", true);
+		for (let i = 0; i < 30 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
+
+		migrateWorkspaceThreadsKey(canonical(wsNew2), wsNew2);
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		for (let i = 0; i < 30 && !resolveNewList; i++) await new Promise((r) => setTimeout(r, 5));
+		resolvePin!(true);
+		await pinP;
+
+		const beforeCount = savedPayloads.length;
+		resolveAsk!({ sessionID: "ses-p703-2", outcome: "succeeded", text: "Completed A3 reply", tokens: { input: 5, output: 5 } });
+		await chatP2;
+		expect(savedPayloads.length).toBe(beforeCount + 1);
+		const savedId2 = savedPayloads.at(-1)?.id;
+		expect(savedPayloads.at(-1)?.entries.some((e: any) => e.text === "Completed A3 reply")).toBe(true);
+
+		resolveNewList!([
+			{ id: "t1", title: "Chat Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 },
+			{ id: "t2", title: "Other", updatedAt: 1500, createdAt: 1000, pinned: true, entryCount: 2 },
+		]);
+		await new Promise((r) => setTimeout(r, 25));
+		expect(snapshot(agent).activeThreadId).toBe(savedId2);
+		expect(snapshot(agent).entries.some((e) => e.text === "Completed A3 reply")).toBe(true);
+		expect(snapshot(agent).threads.some((t) => t.id === savedId2)).toBe(true);
+	});
+
+	test("[C3-P8-01][REQ-13][REQ-04][STATE-05][CTR-06] in-flight deleteThread guards persistCurrentThread, switchThread, and fast ask against SQLite resurrection and UI wipe", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p801" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const entries1 = [
+			{ role: "user" as const, text: "Delete Guard Q1" },
+			{ role: "agent" as const, text: "Delete Guard A1" },
+		];
+		const entries2 = [
+			{ role: "user" as const, text: "Other Q2" },
+			{ role: "agent" as const, text: "Other A2" },
+		];
+		let resolveDelete: ((ok: boolean) => void) | null = null;
+		let rejectDelete: ((err: Error) => void) | null = null;
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") return [];
+			if (method === "agentThreadDelete") {
+				return new Promise<boolean>((res, rej) => {
+					resolveDelete = res;
+					rejectDelete = rej;
+				});
+			}
+			if (method === "agentThreadPin") return true;
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			if (method === "agent" && args[0] === "ask") {
+				return { sessionID: "ses-p801-fast", outcome: "succeeded", text: "Fast reply before delete resolves", tokens: { input: 4, output: 4 } };
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+
+		// (a) `deleteThread("t1")` in flight + `switchThread("t2")` / `startNewThread()` / `persistCurrentThread()` before delete resolves -> ZERO resurrection save for `t1`, and switching back to `t1` is ignored!
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.2" };
+			s.activeThreadId = "t1";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [
+				{ id: "t1", title: "Delete Guard Q1", updatedAt: 2000, entries: entries1 },
+				{ id: "t2", title: "Other Q2", updatedAt: 1500, entries: entries2 },
+			];
+		});
+		flush();
+		resolveDelete = null;
+		const delP1 = deleteThread("t1");
+		for (let i = 0; i < 30 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
+
+		await persistCurrentThread();
+		expect(savedPayloads).toEqual([]);
+		switchThread("t2");
+		expect(savedPayloads).toEqual([]);
+		expect(snapshot(agent).activeThreadId).toBe("t2");
+		// Attempting to switch back onto `t1` or pin `t1` while its delete RPC is in flight MUST be ignored!
+		switchThread("t1");
+		expect(snapshot(agent).activeThreadId).toBe("t2");
+		expect(await pinThread("t1", true)).toBe(false);
+		expect(snapshot(agent).threads.find((t) => t.id === "t1")?.pinned).toBeUndefined();
+		resolveDelete!(true);
+		expect(await delP1).toBe(true);
+		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t2"]);
+
+		// (b) `deleteThread("t1")` in flight + fast `ask("Fast Q2")` settles BEFORE `deleteThread("t1")` resolves -> detaches onto fresh `thr_*`, never saves `t1`, and delete resolution never wipes the new reply!
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 20 }));
+			s.threads = [{ id: "t1", title: "Delete Guard Q1", updatedAt: 2000, entries: entries1 }];
+		});
+		flush();
+		savedPayloads.length = 0;
+		resolveDelete = null;
+		const delP2 = deleteThread("t1");
+		for (let i = 0; i < 30 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
+
+		const fastReply = await ask("Fast Q2 during delete", { channel: "chat", keep: true });
+		expect(fastReply?.outcome).toBe("succeeded");
+		const freshId = snapshot(agent).activeThreadId;
+		expect(freshId).toBeTruthy();
+		expect(freshId).not.toBe("t1");
+		expect(savedPayloads.map((p) => p.id)).toEqual([freshId]);
+
+		resolveDelete!(true);
+		expect(await delP2).toBe(true);
+		expect(snapshot(agent).activeThreadId).toBe(freshId);
+		expect(snapshot(agent).entries.some((e) => e.text === "Fast reply before delete resolves")).toBe(true);
+
+		// (c) If `deleteThread("t-fail")` rejects, `finally` removes its token so `persistCurrentThread()` and `switchThread("t-fail")` work normally again!
+		setAgent((s) => {
+			s.activeThreadId = "t-fail";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 40 }));
+			s.threads = [
+				{ id: "t-fail", title: "Delete Guard Q1", updatedAt: 2000, entries: entries1 },
+				{ id: "t2", title: "Other Q2", updatedAt: 1500, entries: entries2 },
+			];
+		});
+		flush();
+		savedPayloads.length = 0;
+		rejectDelete = null;
+		const delFailP = deleteThread("t-fail");
+		for (let i = 0; i < 30 && !rejectDelete; i++) await new Promise((r) => setTimeout(r, 5));
+		rejectDelete!(new Error("transient sqlite error"));
+		expect(await delFailP).toBe(false);
+		await persistCurrentThread();
+		expect(savedPayloads.map((p) => p.id)).toEqual(["t-fail"]);
+		switchThread("t2");
+		switchThread("t-fail");
+		expect(snapshot(agent).activeThreadId).toBe("t-fail");
+	});
+
+	test("[C3-P8-02][REQ-13][KNOB-07][STATE-05][CTR-06] overlapping peer pin during unguarded clearSavedThreads(true) arms peerClearPending & detaches busy chat, and retention prune evicts ghost activeThreadId", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p802" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const entries1 = [
+			{ role: "user" as const, text: "Peer Clear Race Q1" },
+			{ role: "agent" as const, text: "Peer Clear Race A1" },
+		];
+		let resolveClear: ((n: number) => void) | null = null;
+		let deferNextList = false;
+		let resolveList: ((items: any[]) => void) | null = null;
+		let listItems: any[] = [];
+		let resolveAsk: ((val: any) => void) | null = null;
+		const savedPayloads: any[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") {
+				if (deferNextList) {
+					deferNextList = false;
+					return new Promise((res) => {
+						resolveList = res;
+					});
+				}
+				return listItems;
+			}
+			if (method === "agentThreadsClear") {
+				return new Promise<number>((res) => {
+					resolveClear = res;
+				});
+			}
+			if (method === "agentThreadSave") {
+				savedPayloads.push(args[0]);
+				return null;
+			}
+			if (method === "agent" && args[0] === "ask") {
+				return new Promise((res) => {
+					resolveAsk = res;
+				});
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+
+		// (a) `clearSavedThreads(true)` with NO local pin in flight (`needPostClearReconcile === false`) + peer `action: "pin"` arriving while clear is in flight!
+		listItems = [{ id: "t-pin", title: "Peer Clear Race Q1", updatedAt: 2000, createdAt: 1000, pinned: false, entryCount: 2 }];
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.3.2" };
+			s.activeThreadId = "t-pin";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [{ id: "t-pin", title: "Peer Clear Race Q1", updatedAt: 2000, pinned: true, entries: entries1 }];
+		});
+		flush();
+
+		resolveClear = null;
+		clearSavedThreads(true);
+		for (let i = 0; i < 30 && !resolveClear; i++) await new Promise((r) => setTimeout(r, 5));
+
+		// Tab 2's unpin event arrives WHILE `agentThreadsClear(true)` is still awaiting:
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-pin" });
+		await new Promise((r) => setTimeout(r, 20));
+		// MUST be guarded during clear RPC:
+		await persistCurrentThread();
+		expect(savedPayloads).toEqual([]);
+
+		// Now `agentThreadsClear(true)` finishes -> defer `finishClear()`'s post-clear reconcile list!
+		deferNextList = true;
+		resolveList = null;
+		resolveClear!(1);
+		for (let i = 0; i < 30 && !resolveList; i++) await new Promise((r) => setTimeout(r, 5));
+		// MUST STILL be guarded while `finishClear()`'s post-clear list is in flight:
+		await persistCurrentThread();
+		expect(savedPayloads).toEqual([]);
+
+		resolveList!([]);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads).toEqual([]);
+		expect(savedPayloads).toEqual([]);
+
+		// (b) Same race with a concurrent busy interactive chat `ask()` started AFTER `clearSavedThreads(true)` before peer `action: "pin"` arrives -> MUST detach synchronously & save under fresh `thr_*`!
+		listItems = [{ id: "t-pin", title: "Peer Clear Race Q1", updatedAt: 2000, createdAt: 1000, pinned: false, entryCount: 2 }];
+		setAgent((s) => {
+			s.activeThreadId = "t-pin";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 20 }));
+			s.threads = [{ id: "t-pin", title: "Peer Clear Race Q1", updatedAt: 2000, pinned: true, entries: entries1 }];
+		});
+		flush();
+		resolveClear = null;
+		resolveAsk = null;
+		clearSavedThreads(true);
+		for (let i = 0; i < 30 && !resolveClear; i++) await new Promise((r) => setTimeout(r, 5));
+		const chatP = ask("Busy chat after clear before peer pin", { channel: "chat", keep: true });
+		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-pin" });
+		// Synchronous detach!
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		resolveAsk!({ sessionID: "ses-p802", outcome: "succeeded", text: "Busy reply preserved", tokens: { input: 4, output: 4 } });
+		await chatP;
+		const freshChatId = snapshot(agent).activeThreadId;
+		expect(freshChatId).toBeTruthy();
+		expect(freshChatId).not.toBe("t-pin");
+		expect(savedPayloads.at(-1)?.id).toBe(freshChatId);
+
+		listItems = [];
+		resolveClear!(1);
+		await new Promise((r) => setTimeout(r, 30));
+		expect(snapshot(agent).activeThreadId).toBe(freshChatId);
+		expect(snapshot(agent).entries.some((e) => e.text === "Busy reply preserved")).toBe(true);
+		expect(snapshot(agent).threads.some((t) => t.id === freshChatId)).toBe(true);
+
+		// (c) Retention/TTL/budget pruning on peer `action: "save"` omits idle unpinned `t-pruned` -> MUST evict `activeThreadId` and `entries` so `startNewThread()` never resurrects `t-pruned`!
+		savedPayloads.length = 0;
+		listItems = [{ id: "t-newer", title: "Newer", updatedAt: 5000, createdAt: 4000, entryCount: 2 }];
+		setAgent((s) => {
+			s.activeThreadId = "t-pruned";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 50 }));
+			s.threads = [{ id: "t-pruned", title: "Peer Clear Race Q1", updatedAt: 1000, entries: entries1 }];
+		});
+		flush();
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t-newer" });
+		await new Promise((r) => setTimeout(r, 25));
+		expect(snapshot(agent).activeThreadId).toBeNull();
+		expect(snapshot(agent).entries).toEqual([]);
+		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t-newer"]);
+		startNewThread();
+		await new Promise((r) => setTimeout(r, 15));
+		expect(savedPayloads).toEqual([]);
+	});
+
+	test("[C3-P8-03][REQ-13][KNOB-07][STATE-05] late agentThreadLoad in switchThread and reloadActiveThreadFromPeer preserves newer local pinThread state", async () => {
+		const ws = makeWorkspace({ root: "/ws-c3p803" });
+		setState((s) => {
+			s.workspace = ws;
+		});
+		const oldEntries = [
+			{ role: "user" as const, text: "Pin Race Q1" },
+			{ role: "agent" as const, text: "Pin Race A1" },
+		];
+		const updatedEntries = [
+			...oldEntries,
+			{ role: "user" as const, text: "Pin Race Q2 from Tab 2" },
+			{ role: "agent" as const, text: "Pin Race A2 from Tab 2" },
+		];
+		let resolveLoad: ((rec: any) => void) | null = null;
+		let listData: any[] = [{ id: "t1", title: "Pin Race Q1", updatedAt: 3000, createdAt: 1000, entryCount: 4 }];
+		rpcHandler = (method, args) => {
+			if (method === "agentThreadsList") return listData;
+			if (method === "agentThreadLoad" && args[0] === "t1") {
+				return new Promise((res) => {
+					resolveLoad = res;
+				});
+			}
+			if (method === "agentThreadPin") return true;
+			if (method === "agentThreadsClear") return 0;
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		await new Promise((r) => setTimeout(r, 15));
+
+		// (a) Deferred `switchThread("t1")` load + `await pinThread("t1", true)` resolves first + late load resolves with `pinned: false` -> `pinned: true` MUST survive, and `clearSavedThreads(true)` preserves `t1`!
+		setAgent((s) => {
+			s.activeThreadId = null;
+			s.entries = [];
+			s.threads = [{ id: "t1", title: "Pin Race Q1", updatedAt: 2000, entryCount: 2, entries: [] }];
+		});
+		flush();
+		resolveLoad = null;
+		switchThread("t1");
+		for (let i = 0; i < 30 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(await pinThread("t1", true)).toBe(true);
+		expect(snapshot(agent).threads.find((t) => t.id === "t1")?.pinned).toBe(true);
+
+		resolveLoad!({ id: "t1", title: "Pin Race Q1", updatedAt: 2000, createdAt: 1000, pinned: false, entries: oldEntries });
+		await new Promise((r) => setTimeout(r, 20));
+		expect(snapshot(agent).entries.some((e) => e.text === "Pin Race A1")).toBe(true);
+		expect(snapshot(agent).threads.find((t) => t.id === "t1")?.pinned).toBe(true);
+
+		clearSavedThreads(true);
+		expect(snapshot(agent).activeThreadId).toBe("t1");
+		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t1"]);
+
+		// (b) Deferred peer-save `reloadActiveThreadFromPeer("t1")` + `await pinThread("t1", true)` resolves first + late load resolves with `pinned: false` -> `pinned: true` preserved!
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 10 }));
+			s.threads = [{ id: "t1", title: "Pin Race Q1", updatedAt: 2000, entries: oldEntries }];
+		});
+		flush();
+		resolveLoad = null;
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
+		for (let i = 0; i < 30 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(await pinThread("t1", true)).toBe(true);
+		resolveLoad!({ id: "t1", title: "Pin Race Q1", updatedAt: 3000, createdAt: 1000, pinned: false, entries: updatedEntries });
+		await new Promise((r) => setTimeout(r, 20));
+		expect(snapshot(agent).entries.some((e) => e.text === "Pin Race A2 from Tab 2")).toBe(true);
+		expect(snapshot(agent).threads.find((t) => t.id === "t1")?.pinned).toBe(true);
+
+		// Symmetric unpin case: `await pinThread("t1", false)` resolves first + late load resolves with `pinned: true` -> unpinned (`undefined`) preserved!
+		resolveLoad = null;
+		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
+		for (let i = 0; i < 30 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(await pinThread("t1", false)).toBe(true);
+		resolveLoad!({ id: "t1", title: "Pin Race Q1", updatedAt: 4000, createdAt: 1000, pinned: true, entries: updatedEntries });
+		await new Promise((r) => setTimeout(r, 20));
+		expect(snapshot(agent).threads.find((t) => t.id === "t1")?.pinned).toBeUndefined();
+	});
+
+	test("[C3-P9-01][REQ-13][STATE-05][STATE-10][CTR-06] Tab 1 active conversation and chatSession survive peer save + Save Workspace As migration cleanly when old-key [] arrives post-migration", async () => {
+		const wsOld = makeWorkspace({ root: "/ws-c3p901-old" });
+		const wsNew = "/ws-c3p901-old/Proj.ssl-workspace";
+		setState((s) => {
+			s.workspace = wsOld;
+		});
+		const entries1 = [
+			{ role: "user" as const, text: "Tab 1 Q1" },
+			{ role: "agent" as const, text: "Tab 1 A1" },
+		];
+		let resolveOldPeerList: ((items: any[]) => void) | null = null;
+		let deferOldList = false;
+		rpcHandler = (method, args) => {
+			const root = String(args.at(-1) ?? "");
+			if (method === "agentThreadsList") {
+				if (deferOldList && root === wsOld.root) {
+					deferOldList = false;
+					return new Promise((res) => {
+						resolveOldPeerList = res;
+					});
+				}
+				if (root === wsNew) {
+					return [
+						{ id: "t1", title: "Tab 1 Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 },
+						{ id: "t2", title: "Tab 2 Q1", updatedAt: 3000, createdAt: 1500, entryCount: 2 },
+					];
+				}
+				return [{ id: "t1", title: "Tab 1 Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 }];
+			}
+			return null;
+		};
+
+		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root);
+		await new Promise((r) => setTimeout(r, 15));
+		setAgent((s) => {
+			s.activeThreadId = "t1";
+			s.chatSession = "ses-tab1-keep";
+			s.entries = entries1.map((e, i) => ({ ...e, id: i + 1 }));
+			s.threads = [{ id: "t1", title: "Tab 1 Q1", updatedAt: 2000, entries: entries1 }];
+		});
+		flush();
+
+		// Tab 2 flushes t2 before Save Workspace As -> Tab 1 starts agentThreadsList(wsOld.root),
+		// then atomic Save Workspace As emits workspaceChanged (migrateWorkspaceThreadsKey) BEFORE stale [] arrives for wsOld.root!
+		deferOldList = true;
+		resolveOldPeerList = null;
+		activeSocket!.push("agentThreadsChanged", { workspaceId: wsOld.root, action: "save", threadId: "t2" });
+		for (let i = 0; i < 30 && !resolveOldPeerList; i++) await new Promise((r) => setTimeout(r, 5));
+
+		migrateWorkspaceThreadsKey(canonical(wsNew), wsNew);
+		resolveOldPeerList!([]); // stale post-commit old-root reply arrives AFTER workspaceChanged -> opSync !== sync drops it!
+		await new Promise((r) => setTimeout(r, 30));
+
+		expect(snapshot(agent).activeThreadId).toBe("t1");
+		expect(snapshot(agent).chatSession).toBe("ses-tab1-keep");
+		expect(snapshot(agent).entries.some((e) => e.text === "Tab 1 A1")).toBe(true);
+		expect(snapshot(agent).threads.map((t) => t.id)).toContain("t1");
+		expect(snapshot(agent).threads.map((t) => t.id)).toContain("t2");
 	});
 });

@@ -24,7 +24,7 @@ export const OUTLINED = ["markdown", "toml", "ini", "json", "sql", "pgsql", "mys
 export const hasOutline = (language: string | undefined): boolean => (OUTLINED as readonly string[]).includes(language ?? "");
 
 /** What the file's outline is made of, in a few words: for the panel to say when there is none. */
-export const outlineOf: Record<string, string> = {
+export const outlineOf: Record<string, string> = Object.assign(Object.create(null), {
 	markdown: "headings",
 	toml: "tables or keys",
 	ini: "sections or keys",
@@ -34,9 +34,9 @@ export const outlineOf: Record<string, string> = {
 	mysql: "statements",
 	yaml: "keys",
 	csv: "columns",
-};
+});
 
-/** As many items as an outline holds at one level: a file of ten thousand rows is not an outline. */
+/** Maximum total outline items across a document tree: a file of ten thousand rows is not an outline. */
 const MOST = 500;
 
 export function outline(language: string | undefined, text: string, filePath?: string): OutlineItem[] {
@@ -74,6 +74,7 @@ export function outline(language: string | undefined, text: string, filePath?: s
 function markdown(lines: string[]): OutlineItem[] {
 	const top: OutlineItem[] = [];
 	const open: { level: number; item: OutlineItem }[] = [];
+	let total = 0;
 	let fence = "";
 	let at = 0;
 	if (lines[0]?.trim() === "---") {
@@ -99,9 +100,11 @@ function markdown(lines: string[]): OutlineItem[] {
 		if (!name) continue;
 		// A heading ends where the next of its level, or of a higher one, begins.
 		while (open.length && open[open.length - 1]!.level >= level) open.pop()!.item.endLine = at;
+		if (total >= MOST) continue;
 		const item: OutlineItem = { name, kind: "heading", line: at + 1, endLine: lines.length, detail: `level ${level}`, children: [] };
 		const into = open.length ? open[open.length - 1]!.item.children : top;
-		if (into.length < MOST) into.push(item);
+		into.push(item);
+		total++;
 		open.push({ level, item });
 	}
 	return top;
@@ -123,6 +126,7 @@ function hasUnescapedTripleQuote(s: string, from = 0): boolean {
 function tables(lines: string[], toml: boolean): OutlineItem[] {
 	const top: OutlineItem[] = [];
 	let table: OutlineItem | null = null;
+	let total = 0;
 	/** Inside a string of several lines, or an array or inline table still open: its lines are not keys. */
 	let inside = "";
 	let depth = 0;
@@ -142,15 +146,23 @@ function tables(lines: string[], toml: boolean): OutlineItem[] {
 		const header = /^\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:[#;].*)?$/.exec(trimmed);
 		if (header) {
 			if (table) table.endLine = at;
-			table = { name: header[1]!, kind: "section", line: at + 1, endLine: lines.length, detail: trimmed.startsWith("[[") ? "one of a list" : undefined, children: [] };
-			if (top.length < MOST) top.push(table);
+			if (total < MOST) {
+				table = { name: header[1]!, kind: "section", line: at + 1, endLine: lines.length, detail: trimmed.startsWith("[[") ? "one of a list" : undefined, children: [] };
+				top.push(table);
+				total++;
+			} else {
+				table = null;
+			}
 			continue;
 		}
 		const pair = /^("[^"]*"|'[^']*'|[^=:\s][^=:]*?)\s*[=:]\s*(.*)$/.exec(trimmed);
 		if (!pair || (toml && !line.includes("="))) continue;
 		const value = pair[2]!;
 		const into = table ? table.children : top;
-		if (into.length < MOST) into.push({ name: pair[1]!.replace(/^["']|["']$/g, ""), kind: "key", line: at + 1, endLine: at + 1, children: [] });
+		if (total < MOST) {
+			into.push({ name: pair[1]!.replace(/^["']|["']$/g, ""), kind: "key", line: at + 1, endLine: at + 1, children: [] });
+			total++;
+		}
 		if (!toml) continue;
 		// A string of several lines opens the value: three quotes in a comment after it open nothing.
 		const triple = /^("""|''')/.exec(value);
@@ -182,6 +194,7 @@ function json(text: string): OutlineItem[] {
 	/** The objects and arrays open at this point, each with the key it is the value of, if it is an object's. */
 	const open: { object: boolean; item: OutlineItem | null }[] = [];
 	let line = 1;
+	let total = 0;
 	let pending: OutlineItem | null = null;
 	const close = () => {
 		const closed = open.pop();
@@ -245,8 +258,13 @@ function json(text: string): OutlineItem[] {
 			if (here?.object && open.length <= 2 && text[j] === '"' && followedByColon(j + 1)) {
 				const item: OutlineItem = { name: word, kind: "key", line: startLine, endLine: startLine, children: [] };
 				const into = open.length === 1 ? top : (open[0] && here.item ? here.item.children : null);
-				if (into && into.length < MOST) into.push(item);
-				pending = item;
+				if (into && total < MOST) {
+					into.push(item);
+					total++;
+					pending = item;
+				} else {
+					pending = null;
+				}
 			}
 		} else if (c === "{" || c === "[") {
 			open.push({ object: c === "{", item: pending });
@@ -595,7 +613,7 @@ function planSectionLines(text: string, field: string, ids: ReadonlySet<string>)
 	return result;
 }
 
-/** Parses a `.plan.json` document into navigable stages (`groups`) and their steps, decisions, and calls. */
+/** Parses a `.plan.json` document into navigable stages (`groups`) and their steps, decisions, and calls (deduplicated & bounded to `MOST`). */
 export function planStageOutline(text: string): PlanOutlineStage[] {
 	let raw: unknown;
 	try {
@@ -609,20 +627,41 @@ export function planStageOutline(text: string): PlanOutlineStage[] {
 
 	const rawGroups = Array.isArray(obj.groups) ? obj.groups : [];
 	const groups: { id: string; name: string }[] = [];
+	const seenGroupIds = new Set<string>();
 	for (const g of rawGroups) {
+		if (groups.length >= MOST) break;
 		if (g && typeof g === "object" && typeof (g as any).id === "string" && typeof (g as any).name === "string") {
-			groups.push({ id: (g as any).id, name: (g as any).name });
+			const id = (g as any).id as string;
+			if (seenGroupIds.has(id)) continue;
+			seenGroupIds.add(id);
+			groups.push({ id, name: (g as any).name });
 		}
 	}
 	const rawNodes: { id: string; kind: string; text: string; ref?: string; group?: string }[] = [];
+	const seenNodeIds = new Set<string>();
+	let usedItems = groups.length;
+	let reservedUngroupedStage = false;
 	for (const n of obj.nodes) {
+		if (usedItems >= MOST) break;
 		if (n && typeof n === "object" && typeof (n as any).id === "string" && typeof (n as any).text === "string") {
+			const id = (n as any).id as string;
+			if (seenNodeIds.has(id)) continue;
+			const group = typeof (n as any).group === "string" ? ((n as any).group as string) : undefined;
+			const inKnownGroup = Boolean(group && seenGroupIds.has(group));
+			const extraStage = !inKnownGroup && !reservedUngroupedStage ? 1 : 0;
+			if (usedItems + extraStage + 1 > MOST) break;
+			if (extraStage) {
+				reservedUngroupedStage = true;
+				usedItems++;
+			}
+			seenNodeIds.add(id);
+			usedItems++;
 			rawNodes.push({
-				id: (n as any).id,
+				id,
 				kind: typeof (n as any).kind === "string" ? (n as any).kind : "step",
 				text: (n as any).text,
 				...(typeof (n as any).ref === "string" ? { ref: (n as any).ref } : {}),
-				...(typeof (n as any).group === "string" ? { group: (n as any).group } : {}),
+				...(group ? { group } : {}),
 			});
 		}
 	}
@@ -659,8 +698,11 @@ export function planStageOutline(text: string): PlanOutlineStage[] {
 		};
 	});
 	if (ungrouped.length) {
+		let ungroupedId = "__ungrouped__";
+		let suffix = 1;
+		while (seenGroupIds.has(ungroupedId)) ungroupedId = `__ungrouped___${suffix++}`;
 		stages.push({
-			id: "__ungrouped__",
+			id: ungroupedId,
 			name: groups.length ? "Other steps" : "Flow",
 			line: ungrouped[0]!.line,
 			ungrouped: true,
@@ -699,6 +741,7 @@ export function markdownSectionTree(text: string): MarkdownSection[] {
 	const top: MarkdownSection[] = [];
 	const open: MarkdownSection[] = [];
 	const usedSlugs = new Map<string, number>();
+	let total = 0;
 	let fence = "";
 	let at = frontMatter(text).lines;
 
@@ -719,6 +762,7 @@ export function markdownSectionTree(text: string): MarkdownSection[] {
 			const name = plainMarkdown(heading[2]!);
 			if (!name) continue;
 			while (open.length && open[open.length - 1]!.level >= level) open.pop()!.endLine = at;
+			if (total >= MOST) continue;
 			const base = headingAnchor(name) || headingAnchor(heading[2]!) || `section-${at + 1}`;
 			const count = usedSlugs.get(base) ?? 0;
 			usedSlugs.set(base, count + 1);
@@ -734,7 +778,8 @@ export function markdownSectionTree(text: string): MarkdownSection[] {
 				children: [],
 			};
 			const into = open.length ? open[open.length - 1]!.children : top;
-			if (into.length < MOST) into.push(item);
+			into.push(item);
+			total++;
 			open.push(item);
 			continue;
 		}

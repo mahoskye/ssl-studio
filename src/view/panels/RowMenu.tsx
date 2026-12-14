@@ -62,6 +62,11 @@ function finish(item: string | null, refocus = true) {
 	menu.resolve(item);
 }
 
+// Always resolve any open RowMenu promise on full workspace reset, even if <RowMenu /> is unmounted.
+onWorkspaceFullReset(() => {
+	if (currentOpen) finish(null, false);
+});
+
 /**
  * Shows the menu and resolves with the item chosen, or null when it was
  * closed (Escape, Tab, a click elsewhere). <RowMenu /> is on screen for the whole app (App.tsx).

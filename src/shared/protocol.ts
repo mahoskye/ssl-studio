@@ -831,6 +831,8 @@ export type BackendEvents = {
 	gitChanged: { repoRoot?: string; diskChanged?: boolean; path?: string };
 	/** Emitted to peer browser tabs when a local history snapshot is written (save, replace, historyKeep) so sibling History panels stay synchronized. */
 	historyChanged: { path: string };
+	/** Emitted to peer browser tabs when per-workspace Agent SQLite threads are saved, pinned, deleted, cleared, or imported so sibling History panels stay synchronized. */
+	agentThreadsChanged: { workspaceId: string; action: "save" | "pin" | "delete" | "clear" | "import"; threadId?: string };
 };
 
 export type AgentModel = { providerID: string; id: string; name: string; local: boolean; tools: boolean; variants: string[] };

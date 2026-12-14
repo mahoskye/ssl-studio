@@ -377,17 +377,17 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	.output-channel-picker { min-width: 64px; margin-right: 2px; }
 	.bottom-bar .output-channel-menu > button { padding: 0 5px 0 7px; font-size: var(--text-xs); gap: var(--space-1); }
 }
+@container bottom (max-width: 580px) {
+	.bottom-bar:has(.bottom-terminal-acts) { flex-wrap: wrap; row-gap: 2px; }
+	.bottom-bar:has(.bottom-terminal-acts) .bottom-tabs { flex: 1 0 100%; min-width: 0; }
+	.bottom-bar:has(.bottom-terminal-acts) .bottom-tab-acts { flex: 1 0 100%; min-width: 0; justify-content: flex-end; border-left: none; padding-left: 0; padding-top: 2px; border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent); }
+}
 @container bottom (max-width: 520px) {
 	.bottom-bar:has(.bottom-output-acts) { flex-wrap: wrap; row-gap: 2px; }
 	.bottom-bar:has(.bottom-output-acts) .bottom-tabs { flex: 1 0 100%; min-width: 0; }
 	.bottom-bar:has(.bottom-output-acts) .bottom-tab-acts { flex: 1 0 100%; min-width: 0; justify-content: flex-end; border-left: none; padding-left: 0; padding-top: 2px; border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent); }
 	.bottom-bar:has(.bottom-output-acts) .bottom-output-acts { flex: 1 1 auto; min-width: 0; }
 	.bottom-bar:has(.bottom-output-acts) .output-channel-picker { flex: 1 1 0; width: auto; min-width: 0; max-width: none; }
-}
-@container bottom (max-width: 360px) {
-	.bottom-bar:has(.bottom-terminal-acts) { flex-wrap: wrap; row-gap: 2px; }
-	.bottom-bar:has(.bottom-terminal-acts) .bottom-tabs { flex: 1 0 100%; min-width: 0; }
-	.bottom-bar:has(.bottom-terminal-acts) .bottom-tab-acts { flex: 1 0 100%; min-width: 0; justify-content: flex-end; border-left: none; padding-left: 0; padding-top: 2px; border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent); }
 }
 @container bottom (max-width: 300px) {
 	.bottom-tab-ext { display: none; }

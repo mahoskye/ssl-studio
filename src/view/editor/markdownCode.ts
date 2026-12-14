@@ -100,6 +100,8 @@ function languageOf(code: Element): string | null {
 export async function colourCode(root: HTMLElement) {
 	const themeVer = currentThemeVersion();
 	for (const code of root.querySelectorAll<HTMLElement>("pre > code[class*='language-']")) {
+		if (currentThemeVersion() !== themeVer) return;
+		if (!code.isConnected) continue;
 		const language = languageOf(code);
 		if (!language) continue;
 		const stamp = `${language}@${themeVer}`;

@@ -2,8 +2,77 @@
 // VS Code-aligned Agent Customizations (Instructions, Skills, Custom Agents,
 // Prompt Files, and MCP Servers — ADR 0053).
 import { frontMatter, quoteYamlText } from "./frontMatter";
+import { redactExtraSecretsCaseInsensitive, redactSecrets } from "./redact";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const UTF8_DECODER = new TextDecoder("utf-8");
+
+function normalizeWhatwgUrlRaw(raw: string): string {
+	// Mirror WHATWG URL preprocessing in strictly O(N): strip leading/trailing C0+space and all ASCII tab/CR/LF.
+	let start = 0;
+	let end = raw.length;
+	while (start < end && raw.charCodeAt(start) <= 0x20) start++;
+	while (end > start && raw.charCodeAt(end - 1) <= 0x20) end--;
+	const bounded = start === 0 && end === raw.length ? raw : raw.slice(start, end);
+	return bounded.includes("\t") || bounded.includes("\r") || bounded.includes("\n")
+		? bounded.replace(/[\t\r\n]+/g, "")
+		: bounded;
+}
+
+function decodePercentRunsUtf8(input: string): string {
+	if (!input.includes("%")) return input;
+	return input.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+		const count = seq.length / 3;
+		const bytes = new Uint8Array(count);
+		for (let i = 0; i < count; i++) {
+			bytes[i] = parseInt(seq.slice(i * 3 + 1, i * 3 + 3), 16);
+		}
+		return UTF8_DECODER.decode(bytes);
+	});
+}
+
+function extractRawHost(trimmed: string, fallbackHost: string): string {
+	const clean = normalizeWhatwgUrlRaw(trimmed);
+	const colonIdx = clean.indexOf(":");
+	if (colonIdx < 0) return fallbackHost;
+	// Under WHATWG special-scheme parsing (`http:`/`https:`), any count (0, 1, 2, 3+) of `/` or `\` after `:` precedes the host.
+	let i = colonIdx + 1;
+	while (i < clean.length && (clean.charCodeAt(i) === 47 || clean.charCodeAt(i) === 92)) i++;
+	let rest = clean.slice(i);
+	const delimIdx = rest.search(/[/?#\\]/);
+	if (delimIdx >= 0) rest = rest.slice(0, delimIdx);
+	const atIdx = rest.lastIndexOf("@");
+	if (atIdx >= 0) rest = rest.slice(atIdx + 1);
+	if (rest.startsWith("[")) {
+		const close = rest.indexOf("]");
+		return close >= 0 ? rest.slice(0, close + 1) : rest;
+	}
+	const portColon = rest.indexOf(":");
+	const host = portColon >= 0 ? rest.slice(0, portColon) : rest;
+	return host || fallbackHost;
+}
+
+function redactUrlFragment(raw: string, extraSecrets?: readonly string[], maxChars = 120): string {
+	const stripped = normalizeWhatwgUrlRaw(raw);
+	// Redact raw first (handles secrets containing literal `%` sequences), then UTF-8 percent-decode (up to 2 passes) and redact again.
+	let safe = redactSecrets(stripped, extraSecrets);
+	if (extraSecrets?.length) {
+		safe = redactExtraSecretsCaseInsensitive(safe, extraSecrets);
+	}
+	for (let pass = 0; pass < 2 && safe.includes("%"); pass++) {
+		const decoded = decodePercentRunsUtf8(safe);
+		if (decoded === safe) break;
+		safe = redactSecrets(decoded, extraSecrets);
+		if (extraSecrets?.length) {
+			safe = redactExtraSecretsCaseInsensitive(safe, extraSecrets);
+		}
+	}
+	if (safe.length <= maxChars) return safe;
+	let cut = maxChars;
+	const code = safe.charCodeAt(cut - 1);
+	if (code >= 0xd800 && code <= 0xdbff) cut--;
+	return safe.slice(0, cut);
+}
 
 /**
  * Validates and normalizes an opencode server URL:
@@ -11,7 +80,11 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
  * - permits `http:` only on loopback (`127.0.0.1`, `localhost`, `[::1]`) and requires `https:` remotely;
  * - when `requireLoopback` is true (child stdout `firstUrl`), rejects non-loopback hosts.
  */
-export function validateAgentServerUrl(rawUrl: string, requireLoopback = false): string {
+export function validateAgentServerUrl(
+	rawUrl: string,
+	requireLoopback = false,
+	extraSecrets?: readonly string[],
+): string {
 	if (typeof rawUrl !== "string" || !rawUrl.trim()) {
 		throw new Error("Agent server URL is empty.");
 	}
@@ -26,10 +99,17 @@ export function validateAgentServerUrl(rawUrl: string, requireLoopback = false):
 	try {
 		url = new URL(trimmed);
 	} catch {
-		throw new Error(`Invalid agent server URL: ${trimmed.slice(0, 120)}`);
+		if (trimmed.includes("@")) {
+			throw new Error("Agent server URL is invalid and must not contain credentials.");
+		}
+		const safePreview = redactUrlFragment(trimmed, extraSecrets, 120);
+		throw new Error(`Invalid agent server URL: ${safePreview}`);
 	}
 	if (url.protocol !== "http:" && url.protocol !== "https:") {
-		throw new Error(`Unsupported agent server URL protocol: ${url.protocol}`);
+		const colonIdx = trimmed.indexOf(":");
+		const rawProto = colonIdx >= 0 ? trimmed.slice(0, colonIdx + 1) : url.protocol;
+		const safeProto = redactUrlFragment(rawProto, extraSecrets, 120);
+		throw new Error(`Unsupported agent server URL protocol: ${safeProto}`);
 	}
 	if (url.username || url.password) {
 		throw new Error("Agent server URL must not contain credentials.");
@@ -40,12 +120,17 @@ export function validateAgentServerUrl(rawUrl: string, requireLoopback = false):
 	const host = url.hostname.toLowerCase();
 	const isLoopback = LOOPBACK_HOSTS.has(host);
 	if (requireLoopback && !isLoopback) {
-		throw new Error(`Agent server URL must use a loopback address (127.0.0.1, localhost, or [::1]); got ${url.hostname}.`);
+		const rawHost = extractRawHost(trimmed, url.hostname);
+		const safeHost = redactUrlFragment(rawHost, extraSecrets, 120);
+		throw new Error(`Agent server URL must use a loopback address (127.0.0.1, localhost, or [::1]); got ${safeHost}.`);
 	}
 	if (!isLoopback && url.protocol !== "https:") {
 		throw new Error("Remote agent server URL must use https: (http: is only permitted on loopback).");
 	}
-	const path = url.pathname === "/" ? "" : url.pathname.replace(/\/+$/, "");
+	const rawPath = url.pathname;
+	let end = rawPath.length;
+	while (end > 0 && rawPath.charCodeAt(end - 1) === 47) end--;
+	const path = end === 0 ? "" : rawPath.slice(0, end);
 	return `${url.origin}${path}`;
 }
 
@@ -360,6 +445,30 @@ export function canonicalMcpSignature(workspaceRoot: string, server: McpServerCo
 	});
 }
 
+const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function safeStringMap(raw: unknown): Record<string, string> | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const out: Record<string, string> = Object.create(null);
+	let count = 0;
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		if (!k || UNSAFE_OBJECT_KEYS.has(k) || typeof v !== "string") continue;
+		out[k] = v;
+		count++;
+	}
+	return count > 0 ? out : undefined;
+}
+
+function safeRecordCopy(raw: unknown): Record<string, unknown> {
+	const out: Record<string, unknown> = Object.create(null);
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		if (UNSAFE_OBJECT_KEYS.has(k)) continue;
+		out[k] = v;
+	}
+	return out;
+}
+
 /** Parses a `mcp.json` document supporting both `{ "servers": { ... } }` (VS Code) and `{ "mcpServers": { ... } }` (standard). */
 export function parseMcpConfigJson(text: string): Record<string, McpServerConfig> {
 	if (!text.trim()) return {};
@@ -376,7 +485,7 @@ export function parseMcpConfigJson(text: string): Record<string, McpServerConfig
 		(obj.mcpServers && typeof obj.mcpServers === "object" && !Array.isArray(obj.mcpServers) ? obj.mcpServers : null);
 	if (!table) return {};
 
-	const out: Record<string, McpServerConfig> = {};
+	const out: Record<string, McpServerConfig> = Object.create(null);
 	for (const [rawId, entry] of Object.entries(table as Record<string, unknown>)) {
 		const id = rawId.trim();
 		if (!isValidMcpServerId(id)) continue;
@@ -398,22 +507,16 @@ export function parseMcpConfigJson(text: string): Record<string, McpServerConfig
 		if (transport === "stdio" && !command) continue;
 		if ((transport === "http" || transport === "sse") && (!url || !isValidMcpHttpUrl(url))) continue;
 		const args = Array.isArray(rec.args) ? rec.args.filter((a): a is string => typeof a === "string") : undefined;
-		const env =
-			rec.env && typeof rec.env === "object" && !Array.isArray(rec.env)
-				? Object.fromEntries(Object.entries(rec.env).filter(([, v]) => typeof v === "string") as [string, string][])
-				: undefined;
-		const headers =
-			rec.headers && typeof rec.headers === "object" && !Array.isArray(rec.headers)
-				? Object.fromEntries(Object.entries(rec.headers).filter(([, v]) => typeof v === "string") as [string, string][])
-				: undefined;
+		const env = safeStringMap(rec.env);
+		const headers = safeStringMap(rec.headers);
 		out[id] = {
 			id,
 			transport,
 			...(transport === "stdio" && command ? { command } : {}),
 			...(transport === "stdio" && args?.length ? { args } : {}),
-			...(transport === "stdio" && env && Object.keys(env).length ? { env } : {}),
+			...(transport === "stdio" && env ? { env } : {}),
 			...(transport !== "stdio" && url ? { url } : {}),
-			...(transport !== "stdio" && headers && Object.keys(headers).length ? { headers } : {}),
+			...(transport !== "stdio" && headers ? { headers } : {}),
 			...(rec.disabled === true ? { disabled: true } : {}),
 			...(rec.allowTools === true ? { allowTools: true } : {}),
 		};
@@ -434,12 +537,12 @@ export function mergeMcpIntoOpencodeConfig(
 	if (!active.length) {
 		return { configJson: baseConfigJson, activeToolServers: [] };
 	}
-	let base: Record<string, unknown> = {};
+	let base: Record<string, unknown> = Object.create(null);
 	if (baseConfigJson?.trim()) {
 		try {
 			const parsed = JSON.parse(baseConfigJson);
 			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-				base = { ...(parsed as Record<string, unknown>) };
+				base = safeRecordCopy(parsed);
 			}
 		} catch {
 			// Preserve raw baseConfigJson untouched if it isn't valid JSON.
@@ -448,23 +551,25 @@ export function mergeMcpIntoOpencodeConfig(
 	}
 	const existingMcp =
 		base.mcp && typeof base.mcp === "object" && !Array.isArray(base.mcp)
-			? { ...(base.mcp as Record<string, unknown>) }
-			: {};
+			? safeRecordCopy(base.mcp)
+			: Object.create(null) as Record<string, unknown>;
 	const activeSet = new Set<string>();
 	for (const server of active) {
 		if (server.transport === "stdio" && server.command) {
+			const safeEnv = safeStringMap(server.env);
 			existingMcp[server.id] = {
 				type: "local",
 				command: [server.command, ...(server.args ?? [])],
-				...(server.env && Object.keys(server.env).length ? { environment: server.env } : {}),
+				...(safeEnv ? { environment: safeEnv } : {}),
 				enabled: true,
 			};
 			activeSet.add(server.id);
 		} else if ((server.transport === "http" || server.transport === "sse") && server.url && isValidMcpHttpUrl(server.url)) {
+			const safeHeaders = safeStringMap(server.headers);
 			existingMcp[server.id] = {
 				type: "remote",
 				url: server.url,
-				...(server.headers && Object.keys(server.headers).length ? { headers: server.headers } : {}),
+				...(safeHeaders ? { headers: safeHeaders } : {}),
 				enabled: true,
 			};
 			activeSet.add(server.id);

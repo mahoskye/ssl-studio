@@ -2,13 +2,16 @@
 // POSIX PTYs (via python3 pty/termios/TIOCSWINSZ) with a clean piped fallback for
 // Windows or environments without python3, coalesces burst output, and guarantees
 // leak-free teardown on kill, workspace switch, or backend disposal.
+import { spawn as nodeSpawn, type ChildProcessByStdio } from "node:child_process";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
+import type { Readable, Writable } from "node:stream";
 import type { Subprocess } from "bun";
 import {
 	clampTerminalSize,
 	normalizePipedTerminalInput,
 	sanitizeTerminalEnv,
+	sanitizeTerminalTitle,
 	shortShellName,
 	windowsKillTreeCommand,
 	type TerminalCreateRequest,
@@ -101,6 +104,8 @@ def main():
     signal.signal(signal.SIGTERM, forward_term)
     signal.signal(signal.SIGHUP, forward_term)
 
+    MAX_IN_BUF = 1024 * 1024
+    MAX_MASTER_OUT = 512 * 1024
     in_buf = bytearray()
     master_out = bytearray()
     stdin_open = True
@@ -144,6 +149,12 @@ def main():
                     forward_term(None, None)
                 else:
                     in_buf.extend(data)
+                    if len(in_buf) > MAX_IN_BUF:
+                        last_nl = in_buf.rfind(b"\n")
+                        if last_nl >= 0:
+                            del in_buf[:last_nl + 1]
+                        else:
+                            in_buf.clear()
                     while True:
                         nl = in_buf.find(b"\n")
                         if nl < 0:
@@ -160,7 +171,9 @@ def main():
                             if kind == "i":
                                 raw = base64.b64decode(msg.get("b", ""))
                                 if raw and term_sent_at[0] is None:
-                                    master_out.extend(raw)
+                                    room = MAX_MASTER_OUT - len(master_out)
+                                    if room > 0:
+                                        master_out.extend(raw[:room])
                             elif kind == "r":
                                 c = max(20, min(400, int(msg.get("c", cols))))
                                 r = max(4, min(150, int(msg.get("r", rows))))
@@ -309,10 +322,152 @@ export function detectShellProfiles(): TerminalProfile[] {
 	return profiles;
 }
 
+type ProcessHandle = {
+	readonly pid: number | undefined;
+	readonly exitCode: number | null;
+	readonly signalCode: string | number | null;
+	readonly exited: Promise<unknown>;
+	writeStdin(text: string): void;
+	endStdin(): void;
+	kill(signal: "SIGTERM" | "SIGKILL"): void;
+	pumpStreams(enqueue: (text: string) => void, isDisposed: () => boolean, normalizeStdoutLf: boolean): Promise<unknown>;
+};
+
+function wrapBunSubprocess(proc: Subprocess<"pipe", "pipe", "pipe">): ProcessHandle {
+	const pump = async (stream: ReadableStream<Uint8Array>, normalizeLf: boolean, enqueue: (text: string) => void, isDisposed: () => boolean) => {
+		const decoder = new TextDecoder("utf-8");
+		const reader = stream.getReader();
+		try {
+			while (true) {
+				const { value, done } = await reader.read();
+				if (done || isDisposed()) break;
+				let text = decoder.decode(value, { stream: true });
+				if (normalizeLf) text = text.replace(/\r?\n/g, "\r\n");
+				enqueue(text);
+			}
+			if (!isDisposed()) {
+				const tail = decoder.decode();
+				if (tail) enqueue(normalizeLf ? tail.replace(/\r?\n/g, "\r\n") : tail);
+			}
+		} catch {
+			// Stream closed during teardown.
+		} finally {
+			try {
+				reader.releaseLock();
+			} catch {
+				// Already released.
+			}
+		}
+	};
+	return {
+		get pid() {
+			return proc.pid;
+		},
+		get exitCode() {
+			return proc.exitCode;
+		},
+		get signalCode() {
+			return proc.signalCode;
+		},
+		exited: proc.exited,
+		writeStdin(text) {
+			const written = proc.stdin.write(text);
+			if (written && typeof (written as any).catch === "function") (written as Promise<unknown>).catch(() => {});
+		},
+		endStdin() {
+			const ended = proc.stdin.end();
+			if (ended && typeof (ended as any).catch === "function") (ended as Promise<unknown>).catch(() => {});
+		},
+		kill(signal) {
+			proc.kill(signal);
+		},
+		pumpStreams(enqueue, isDisposed, normalizeStdoutLf) {
+			return Promise.allSettled([
+				pump(proc.stdout, normalizeStdoutLf, enqueue, isDisposed),
+				pump(proc.stderr, true, enqueue, isDisposed),
+			]);
+		},
+	};
+}
+
+function wrapPosixDetachedPipe(child: ChildProcessByStdio<Writable, Readable, Readable>): ProcessHandle {
+	let code: number | null = null;
+	let sig: string | null = null;
+	child.stdin.on("error", () => {});
+	child.stdout.on("error", () => {});
+	child.stderr.on("error", () => {});
+	const exited = new Promise<void>((resolve) => {
+		let settled = false;
+		const done = (c: number | null, s: NodeJS.Signals | null) => {
+			if (settled) return;
+			settled = true;
+			code = c;
+			sig = s;
+			resolve();
+		};
+		child.once("exit", done);
+		child.once("error", () => done(null, null));
+	});
+	const pumpNodeStream = (stream: Readable, normalizeLf: boolean, enqueue: (text: string) => void, isDisposed: () => boolean) =>
+		new Promise<void>((resolve) => {
+			const decoder = new TextDecoder("utf-8");
+			let settled = false;
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				if (!isDisposed()) {
+					const tail = decoder.decode();
+					if (tail) enqueue(normalizeLf ? tail.replace(/\r?\n/g, "\r\n") : tail);
+				}
+				resolve();
+			};
+			stream.on("data", (chunk: Buffer | Uint8Array | string) => {
+				if (isDisposed()) return;
+				const raw = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+				enqueue(normalizeLf ? raw.replace(/\r?\n/g, "\r\n") : raw);
+			});
+			stream.once("end", finish);
+			stream.once("close", finish);
+			stream.once("error", finish);
+		});
+	return {
+		get pid() {
+			return child.pid;
+		},
+		get exitCode() {
+			return child.exitCode ?? code;
+		},
+		get signalCode() {
+			return child.signalCode ?? sig;
+		},
+		exited,
+		writeStdin(text) {
+			if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+				child.stdin.write(text);
+			}
+		},
+		endStdin() {
+			if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+				child.stdin.end();
+			}
+		},
+		kill(signal) {
+			child.kill(signal);
+		},
+		pumpStreams(enqueue, isDisposed, normalizeStdoutLf) {
+			return Promise.allSettled([
+				pumpNodeStream(child.stdout, normalizeStdoutLf, enqueue, isDisposed),
+				pumpNodeStream(child.stderr, true, enqueue, isDisposed),
+			]);
+		},
+	};
+}
+
 type ManagedSession = {
 	info: TerminalInfo;
-	proc: Subprocess<"pipe", "pipe", "pipe">;
+	proc: ProcessHandle;
 	pty: boolean;
+	posixGroup: boolean;
 	pendingText: string;
 	flushTimer: ReturnType<typeof setTimeout> | undefined;
 	disposed: boolean;
@@ -321,6 +476,9 @@ type ManagedSession = {
 export const MAX_TERMINALS = 12;
 export const FLUSH_INTERVAL_MS = 6;
 export const FLUSH_MAX_CHARS = 16 * 1024;
+/** Upper bound (UTF-8 bytes) per terminalWrite call to block multi-MiB WS OOM payloads & stay strictly inside PTY bridge bounds (C3-D5, C3-P2-D2). */
+export const MAX_WRITE_BYTES = 256 * 1024;
+export const MAX_WRITE_CHARS = MAX_WRITE_BYTES;
 const DEFAULT_KILL_GRACE_MS = 1200;
 
 export type TerminalCallbacks = {
@@ -358,38 +516,57 @@ export class TerminalManager {
 			throw new Error(`Maximum of ${MAX_TERMINALS} active terminals reached. Close an existing terminal first.`);
 		}
 
+		const safeReq = req && typeof req === "object" ? req : {};
 		const profiles = this.profiles();
-		const profile = (req.profileId ? profiles.find((p) => p.id === req.profileId) : undefined) ?? profiles[0]!;
-		const { cols, rows } = clampTerminalSize(req.cols ?? 80, req.rows ?? 24);
+		const profileId = typeof safeReq.profileId === "string" ? safeReq.profileId : undefined;
+		const profile = (profileId ? profiles.find((p) => p.id === profileId) : undefined) ?? profiles[0]!;
+		const { cols, rows } = clampTerminalSize(
+			typeof safeReq.cols === "number" ? safeReq.cols : 80,
+			typeof safeReq.rows === "number" ? safeReq.rows : 24,
+		);
 		let cwd: string;
-		if (req.cwd) {
-			if (!isExistingDir(req.cwd)) {
-				throw new Error(`Terminal working directory does not exist or is not a directory: ${req.cwd}`);
+		if (safeReq.cwd !== undefined) {
+			if (typeof safeReq.cwd !== "string" || !isExistingDir(safeReq.cwd)) {
+				throw new Error(`Terminal working directory does not exist or is not a directory: ${String(safeReq.cwd)}`);
 			}
-			cwd = req.cwd;
+			cwd = safeReq.cwd;
 		} else if (defaultCwd && isExistingDir(defaultCwd)) {
 			cwd = defaultCwd;
 		} else {
 			cwd = homedir();
 		}
 		const id = `term-${++this.seq}`;
-		const title = req.title?.trim() || profile.label;
+		const title = sanitizeTerminalTitle(safeReq.title, profile.label);
 
 		const env = sanitizeTerminalEnv(process.env, process.platform);
 
 		const python = this.options.forcePipe ? null : findPython3();
 		const usePty = Boolean(python);
-		const cmd = usePty
-			? [python!, "-u", "-c", PY_PTY_BRIDGE, String(cols), String(rows), profile.shell, ...(profile.args ?? [])]
-			: [profile.shell, ...(profile.args ?? [])];
-
-		const proc = Bun.spawn(cmd, {
-			cwd,
-			env,
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "pipe",
-		});
+		const posixGroup = !usePty && process.platform !== "win32";
+		let proc: ProcessHandle;
+		if (posixGroup) {
+			// Give POSIX piped fallback its own session/PGID so kill()/disposeAll() reaps background children (C3-D4).
+			const child = nodeSpawn(profile.shell, profile.args ?? [], {
+				cwd,
+				env,
+				stdio: ["pipe", "pipe", "pipe"],
+				detached: true,
+			});
+			proc = wrapPosixDetachedPipe(child);
+		} else {
+			const cmd = usePty
+				? [python!, "-u", "-c", PY_PTY_BRIDGE, String(cols), String(rows), profile.shell, ...(profile.args ?? [])]
+				: [profile.shell, ...(profile.args ?? [])];
+			proc = wrapBunSubprocess(
+				Bun.spawn(cmd, {
+					cwd,
+					env,
+					stdin: "pipe",
+					stdout: "pipe",
+					stderr: "pipe",
+				}),
+			);
+		}
 
 		const info: TerminalInfo = {
 			id,
@@ -407,6 +584,7 @@ export class TerminalManager {
 			info,
 			proc,
 			pty: usePty,
+			posixGroup,
 			pendingText: "",
 			flushTimer: undefined,
 			disposed: false,
@@ -441,36 +619,9 @@ export class TerminalManager {
 			}
 		};
 
-		const pump = async (stream: ReadableStream<Uint8Array>, normalizeLf: boolean) => {
-			const decoder = new TextDecoder("utf-8");
-			const reader = stream.getReader();
-			try {
-				while (true) {
-					const { value, done } = await reader.read();
-					if (done || session.disposed) break;
-					let text = decoder.decode(value, { stream: true });
-					if (normalizeLf) text = text.replace(/\r?\n/g, "\r\n");
-					enqueue(text);
-				}
-				if (!session.disposed) {
-					const tail = decoder.decode();
-					if (tail) enqueue(normalizeLf ? tail.replace(/\r?\n/g, "\r\n") : tail);
-				}
-			} catch {
-				// Stream closed during teardown.
-			} finally {
-				try {
-					reader.releaseLock();
-				} catch {
-					// Already released.
-				}
-			}
-		};
+		const streamsDone = proc.pumpStreams(enqueue, () => session.disposed, !usePty);
 
-		const stdoutDone = pump(proc.stdout, !usePty);
-		const stderrDone = pump(proc.stderr, true);
-
-		void Promise.allSettled([stdoutDone, stderrDone, proc.exited]).then(() => {
+		void Promise.allSettled([streamsDone, proc.exited]).then(() => {
 			flush();
 			// Release dead Subprocess handle immediately after exit (Q5).
 			if (this.sessions.get(id) === session) {
@@ -492,31 +643,36 @@ export class TerminalManager {
 	}
 
 	write(id: string, data: string): void {
+		if (typeof id !== "string" || !id || typeof data !== "string" || !data) return;
+		if (Buffer.byteLength(data, "utf8") > MAX_WRITE_BYTES) {
+			throw new Error(`Terminal write exceeds maximum payload size of ${MAX_WRITE_BYTES} bytes.`);
+		}
 		const session = this.sessions.get(id);
 		if (!session || !session.info.alive || session.disposed) return;
 		try {
-			const written = session.pty
-				? session.proc.stdin.write(`${JSON.stringify({ t: "i", b: Buffer.from(data, "utf8").toString("base64") })}\n`)
-				: session.proc.stdin.write(normalizePipedTerminalInput(data));
-			if (written && typeof (written as any).catch === "function") (written as Promise<unknown>).catch(() => {});
+			const payload = session.pty
+				? `${JSON.stringify({ t: "i", b: Buffer.from(data, "utf8").toString("base64") })}\n`
+				: normalizePipedTerminalInput(data);
+			session.proc.writeStdin(payload);
 		} catch {
 			// Process stdin already closed.
 		}
 	}
 
 	resize(id: string, cols: number, rows: number): void {
+		if (typeof id !== "string" || !id) return;
 		const session = this.sessions.get(id);
 		if (!session || !session.info.alive || session.disposed || !session.pty) return;
-		const clamped = clampTerminalSize(cols, rows);
+		const clamped = clampTerminalSize(typeof cols === "number" ? cols : 80, typeof rows === "number" ? rows : 24);
 		try {
-			const written = session.proc.stdin.write(`${JSON.stringify({ t: "r", c: clamped.cols, r: clamped.rows })}\n`);
-			if (written && typeof (written as any).catch === "function") (written as Promise<unknown>).catch(() => {});
+			session.proc.writeStdin(`${JSON.stringify({ t: "r", c: clamped.cols, r: clamped.rows })}\n`);
 		} catch {
 			// Process stdin already closed.
 		}
 	}
 
 	kill(id: string): void {
+		if (typeof id !== "string" || !id) return;
 		const session = this.sessions.get(id);
 		if (!session) return;
 		this.sessions.delete(id);
@@ -538,18 +694,25 @@ export class TerminalManager {
 		}
 		session.pendingText = "";
 		try {
-			const ended = session.proc.stdin.end();
-			if (ended && typeof (ended as any).catch === "function") (ended as Promise<unknown>).catch(() => {});
+			session.proc.endStdin();
 		} catch {
 			// Already closed.
 		}
 		const proc = session.proc;
-		if (process.platform === "win32" && typeof proc.pid === "number" && proc.pid > 0) {
+		const pid = proc.pid;
+		if (process.platform === "win32" && typeof pid === "number" && pid > 0) {
 			try {
-				const killer = Bun.spawn(windowsKillTreeCommand(proc.pid), { stdout: "ignore", stderr: "ignore" });
+				const killer = Bun.spawn(windowsKillTreeCommand(pid), { stdout: "ignore", stderr: "ignore" });
 				killer.unref();
 			} catch {
 				// Fallback to direct proc.kill below.
+			}
+		}
+		if (session.posixGroup && typeof pid === "number" && pid > 0) {
+			try {
+				process.kill(-pid, "SIGTERM");
+			} catch {
+				// Group may already be gone; fall back to direct kill below.
 			}
 		}
 		try {
@@ -559,6 +722,13 @@ export class TerminalManager {
 		}
 		const grace = this.options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
 		const timer = setTimeout(() => {
+			if (session.posixGroup && typeof pid === "number" && pid > 0) {
+				try {
+					process.kill(-pid, "SIGKILL");
+				} catch {
+					// Group already exited.
+				}
+			}
 			if (proc.exitCode === null) {
 				try {
 					proc.kill("SIGKILL");
@@ -568,5 +738,17 @@ export class TerminalManager {
 			}
 		}, grace);
 		if (typeof timer === "object" && "unref" in timer) timer.unref();
+		void proc.exited.finally(() => {
+			if (session.posixGroup && typeof pid === "number" && pid > 0) {
+				try {
+					// Only clear early if no background grandchild still occupies the process group.
+					process.kill(-pid, 0);
+					return;
+				} catch {
+					// Process group is completely reaped.
+				}
+			}
+			clearTimeout(timer);
+		});
 	}
 }

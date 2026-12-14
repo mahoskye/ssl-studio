@@ -4,7 +4,7 @@
 import { fenced } from "./catalog";
 import { frontMatter } from "./frontMatter";
 import { isFenceClose, matchFenceOpen } from "./markdownFences";
-import { dirName, isInside, joinPath, resolvePath } from "./paths";
+import { dirName, hasDotGitSegment, isInside, joinPath, resolvePath } from "./paths";
 
 export type CodeCitation = {
 	/** 1-based line number of the link in the Markdown document. */
@@ -207,7 +207,7 @@ export async function checkCodeCitations(
 		const targetPath = decoded.startsWith("/")
 			? joinPath(root, ...decoded.split("/").filter(Boolean))
 			: resolvePath(dirName(docPath), decoded);
-		if (!isInside(root, targetPath)) continue;
+		if (!isInside(root, targetPath) || hasDotGitSegment(targetPath)) continue;
 
 		if (!cache.has(targetPath)) {
 			const txt = await readFile(targetPath);

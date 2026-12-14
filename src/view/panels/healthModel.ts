@@ -5,6 +5,7 @@ import { createSignal } from "solid-js";
 import type { DocCheck } from "../../shared/docChecks";
 import { baseName } from "../../shared/paths";
 import type { AuditCitationIssue, DocFile, OpenTaskItem, SchemaDriftItem, UndocumentedSchemaRef, WorkspaceDocIssue } from "../../shared/protocol";
+import { redactSecrets } from "../../shared/redact";
 
 export type HealthScope = "file" | "project";
 
@@ -96,6 +97,12 @@ export { healthScopeReq };
 
 export function requestHealthScope(scope: HealthScope): void {
 	setHealthScopeReq({ scope, seq: ++scopeSeq });
+}
+
+/** Clears any pending Health scope navigation request and resets the sequence counter on full workspace reset. */
+export function clearHealthScopeRequest(): void {
+	scopeSeq = 0;
+	setHealthScopeReq(null);
 }
 
 /** Classifies the currently active file for tailored active-document health sections. */
@@ -402,14 +409,41 @@ export type HealthReportInput = {
 	registries: readonly { title: string; counted: boolean; done: number; total: number }[];
 };
 
-/** Formats a Markdown Health report honoring disabled size limits (`<= 0`) and active Health filters (`D3`). */
+function mdSingleLine(raw: string): string {
+	return redactSecrets(raw)
+		.replace(/[\r\n\u2028\u2029]+/g, " ")
+		.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+		.trim();
+}
+
+function mdCodeSpan(raw: string): string {
+	const clean = mdSingleLine(raw);
+	let maxRun = 0;
+	for (const m of clean.matchAll(/`+/g)) {
+		if (m[0].length > maxRun) maxRun = m[0].length;
+	}
+	const fence = "`".repeat(maxRun + 1);
+	const pad =
+		clean.startsWith("`") ||
+		clean.endsWith("`") ||
+		(clean.startsWith(" ") && clean.endsWith(" ") && clean.trim().length > 0)
+			? " "
+			: "";
+	return `${fence}${pad}${clean}${pad}${fence}`;
+}
+
+function mdBold(raw: string): string {
+	return `**${mdSingleLine(raw).replace(/\\/g, "\\\\").replace(/\*/g, "\\*")}**`;
+}
+
+/** Formats a Markdown Health report honoring disabled size limits (`<= 0`), active Health filters (`D3`), secret redaction, and Markdown injection safety. */
 export function formatHealthReport(input: HealthReportInput): string {
-	const lines: string[] = [`# Health Report — ${input.workspaceName}`, ""];
-	const trimmedQuery = input.query.trim();
+	const lines: string[] = [`# Health Report — ${mdSingleLine(input.workspaceName)}`, ""];
+	const trimmedQuery = mdSingleLine(input.query);
 	if (input.mode !== "all" || trimmedQuery) {
 		const modeLabel =
 			input.mode === "ticket"
-				? `Active ticket (${input.activeTicketKey ?? ""})`
+				? `Active ticket (${mdSingleLine(input.activeTicketKey ?? "")})`
 				: input.mode === "warnings"
 					? "Warnings only"
 					: "All";
@@ -417,7 +451,7 @@ export function formatHealthReport(input: HealthReportInput): string {
 	}
 	if (input.activeScript) {
 		const s = input.activeScript;
-		lines.push(`## Active script (${input.rel(s.path)})`, "");
+		lines.push(`## Active script (${mdSingleLine(input.rel(s.path))})`, "");
 		lines.push(`- Size: ${formatMeterReading(s.bytes, s.limits.bytes, "KB").text}`);
 		lines.push(`- Code lines: ${formatMeterReading(s.codeLines, s.limits.codeLines).text}`);
 		lines.push(`- Banner changes: ${formatMeterReading(s.historyEntries, s.limits.historyEntries).text}`);
@@ -426,17 +460,17 @@ export function formatHealthReport(input: HealthReportInput): string {
 	}
 	if (input.projectFiles.length) {
 		lines.push("## Project files", "");
-		for (const f of input.projectFiles) lines.push(`- ${f.name}: ${formatProjectFileState(f)}`);
+		for (const f of input.projectFiles) lines.push(`- ${mdSingleLine(f.name)}: ${formatProjectFileState(f)}`);
 		lines.push("");
 	}
 	if (input.checks.length) {
 		lines.push(`## Work checks (${input.checks.length})`, "");
-		for (const c of input.checks) lines.push(`- [${c.level}] ${c.text}`);
+		for (const c of input.checks) lines.push(`- [${mdSingleLine(c.level)}] ${mdSingleLine(c.text)}`);
 		lines.push("");
 	}
 	if (input.docIssues.length) {
 		lines.push(`## Document checks (${input.docIssues.length})`, "");
-		for (const i of input.docIssues) lines.push(`- [${i.level}] \`${input.rel(i.path)}:${i.line}\` — ${i.message}`);
+		for (const i of input.docIssues) lines.push(`- [${mdSingleLine(i.level)}] ${mdCodeSpan(`${input.rel(i.path)}:${i.line}`)} — ${mdSingleLine(i.message)}`);
 		lines.push("");
 	}
 	if (input.schemaDrift.length) {
@@ -447,44 +481,44 @@ export function formatHealthReport(input: HealthReportInput): string {
 				d.modified.length ? `~${d.modified.length} changed` : "",
 				d.dropped.length ? `-${d.dropped.length} dropped` : "",
 			].filter(Boolean);
-			lines.push(`- **${d.table}** (\`${input.rel(d.schemaPath)}\` vs \`${input.rel(d.sqlPath)}\`): ${parts.join(", ")}`);
+			lines.push(`- ${mdBold(d.table)} (${mdCodeSpan(input.rel(d.schemaPath))} vs ${mdCodeSpan(input.rel(d.sqlPath))}): ${parts.join(", ")}`);
 		}
 		lines.push("");
 	}
 	if (input.undocRefs.length) {
 		lines.push(`## Undocumented SQL / .ds tables (${input.undocRefs.length})`, "");
-		for (const r of input.undocRefs) lines.push(`- \`${r.object}\` in \`${input.rel(r.path)}:${r.line}\``);
+		for (const r of input.undocRefs) lines.push(`- ${mdCodeSpan(r.object)} in ${mdCodeSpan(`${input.rel(r.path)}:${r.line}`)}`);
 		lines.push("");
 	}
 	if (input.truncated.length) {
 		lines.push(`## Truncated doc folders (${input.truncated.length})`, "");
-		for (const t of input.truncated) lines.push(`- \`${t.folder}/\` reached the ${t.limit}-file scan limit`);
+		for (const t of input.truncated) lines.push(`- ${mdCodeSpan(`${t.folder}/`)} reached the ${t.limit}-file scan limit`);
 		lines.push("");
 	}
 	if (input.openTasks.length) {
 		lines.push(`## Open tasks (${input.openTasks.length})`, "");
 		for (const t of input.openTasks) {
-			lines.push(`- [ ] ${t.ticket ? `**${t.ticket}** ` : ""}${t.text} (\`${input.rel(t.path)}:${t.line}\`)`);
+			lines.push(`- [ ] ${t.ticket ? `${mdBold(t.ticket)} ` : ""}${mdSingleLine(t.text)} (${mdCodeSpan(`${input.rel(t.path)}:${t.line}`)})`);
 		}
 		lines.push("");
 	}
 	if (input.citations.length) {
 		lines.push(`## Code citations (${input.citations.length})`, "");
-		for (const c of input.citations) lines.push(`- [${c.kind}] \`${input.rel(c.docPath)}:${c.docLine}\` — ${c.text}`);
+		for (const c of input.citations) lines.push(`- [${mdSingleLine(c.kind)}] ${mdCodeSpan(`${input.rel(c.docPath)}:${c.docLine}`)} — ${mdSingleLine(c.text)}`);
 		lines.push("");
 	}
 	if (input.orphans.length) {
 		lines.push(`## Unused attachments (${input.orphans.length})`, "");
-		for (const p of input.orphans) lines.push(`- \`${input.rel(p)}\``);
+		for (const p of input.orphans) lines.push(`- ${mdCodeSpan(input.rel(p))}`);
 		lines.push("");
 	}
 	if (input.registries.length) {
 		lines.push("## Registries", "");
 		for (const r of input.registries) {
 			const rowWord = r.total === 1 ? "row" : "rows";
-			lines.push(`- ${r.title}: ${r.counted ? `${r.done} of ${r.total} done` : `${r.total} ${rowWord}`}`);
+			lines.push(`- ${mdSingleLine(r.title)}: ${r.counted ? `${r.done} of ${r.total} done` : `${r.total} ${rowWord}`}`);
 		}
 		lines.push("");
 	}
-	return `${lines.join("\n").trimEnd()}\n`;
+	return `${redactSecrets(lines.join("\n").trimEnd())}\n`;
 }

@@ -31,11 +31,98 @@ export function lineStarts(text: string): number[] {
 
 /** The place in the text of a position of the server's, kept inside the text: a position past a line's end is the line's end. */
 export function offsetAt(text: string, starts: readonly number[], position: LexPosition): number {
-	if (position.line < 0) return 0;
-	if (position.line >= starts.length) return text.length;
-	const start = starts[position.line]!;
-	const next = position.line + 1 < starts.length ? starts[position.line + 1]! : text.length;
-	return Math.min(start + Math.max(0, position.character), next);
+	if (!position || typeof position !== "object") return 0;
+	if (position.line === Number.POSITIVE_INFINITY) return text.length;
+	if (!Number.isFinite(position.line)) return 0;
+	const line = Math.trunc(position.line);
+	if (line < 0) return 0;
+	if (line >= starts.length) return text.length;
+	const start = starts[line]!;
+	const next = line + 1 < starts.length ? starts[line + 1]! : text.length;
+	if (position.character === Number.POSITIVE_INFINITY) return next;
+	const char = Number.isFinite(position.character) ? Math.max(0, Math.trunc(position.character)) : 0;
+	return Math.min(start + char, next);
+}
+
+function isValidLexToken(token: unknown): token is LexToken {
+	if (!token || typeof token !== "object") return false;
+	const t = token as LexToken;
+	if (typeof t.kind !== "string" || !t.range || typeof t.range !== "object") return false;
+	const { start, end } = t.range;
+	if (!start || typeof start !== "object" || !end || typeof end !== "object") return false;
+	return (
+		Number.isFinite(start.line) &&
+		Number.isFinite(start.character) &&
+		Number.isFinite(end.line) &&
+		Number.isFinite(end.character)
+	);
+}
+
+function compareLexTokens(a: LexToken, b: LexToken): number {
+	return (
+		Math.trunc(a.range.start.line) - Math.trunc(b.range.start.line) ||
+		Math.trunc(a.range.start.character) - Math.trunc(b.range.start.character) ||
+		Math.trunc(b.range.end.line) - Math.trunc(a.range.end.line) ||
+		Math.trunc(b.range.end.character) - Math.trunc(a.range.end.character)
+	);
+}
+
+const before = (a: LexPosition, b: LexPosition) => a.line < b.line || (a.line === b.line && a.character < b.character);
+
+type TokenIndex = { sorted: readonly LexToken[]; prefixMaxEnd: readonly LexPosition[] };
+const frozenTokenIndex = new WeakMap<readonly LexToken[], TokenIndex>();
+
+function buildTokenIndex(sorted: readonly LexToken[]): TokenIndex {
+	const prefixMaxEnd: LexPosition[] = new Array(sorted.length);
+	let curMax: LexPosition = { line: Number.NEGATIVE_INFINITY, character: Number.NEGATIVE_INFINITY };
+	for (let i = 0; i < sorted.length; i++) {
+		const end = sorted[i]!.range.end;
+		if (before(curMax, end)) curMax = end;
+		prefixMaxEnd[i] = curMax;
+	}
+	return { sorted, prefixMaxEnd };
+}
+
+/** Validates, truncates, clones, freezes, and sorts a raw LSP `ssl/lexicalTokens` array; returns `null` when non-array. */
+export function sanitizeLexTokens(raw: unknown): LexToken[] | null {
+	if (!Array.isArray(raw)) return null;
+	const valid: LexToken[] = [];
+	let sorted = true;
+	let prevLine = Number.NEGATIVE_INFINITY;
+	let prevChar = Number.NEGATIVE_INFINITY;
+	let prevEndLine = Number.POSITIVE_INFINITY;
+	let prevEndChar = Number.POSITIVE_INFINITY;
+	for (const item of raw) {
+		if (!isValidLexToken(item)) continue;
+		const sl = Math.trunc(item.range.start.line);
+		const sc = Math.trunc(item.range.start.character);
+		const el = Math.trunc(item.range.end.line);
+		const ec = Math.trunc(item.range.end.character);
+		if (
+			sl < prevLine ||
+			(sl === prevLine &&
+				(sc < prevChar || (sc === prevChar && (el > prevEndLine || (el === prevEndLine && ec > prevEndChar)))))
+		) {
+			sorted = false;
+		}
+		prevLine = sl;
+		prevChar = sc;
+		prevEndLine = el;
+		prevEndChar = ec;
+		valid.push(
+			Object.freeze({
+				kind: item.kind,
+				range: Object.freeze({
+					start: Object.freeze({ line: sl, character: sc }),
+					end: Object.freeze({ line: el, character: ec }),
+				}),
+			}),
+		);
+	}
+	if (!sorted) valid.sort(compareLexTokens);
+	Object.freeze(valid);
+	frozenTokenIndex.set(valid, buildTokenIndex(valid));
+	return valid;
 }
 
 /**
@@ -43,28 +130,22 @@ export function offsetAt(text: string, starts: readonly number[], position: LexP
  * as long as it was and its lines end where they did, so a place in it is the same place in the text.
  */
 export function withoutTokens(text: string, tokens: readonly LexToken[], kinds: readonly string[] = ["comment"]): string {
+	if (!Array.isArray(tokens)) return text;
 	const matched: LexToken[] = [];
 	let sorted = true;
-	let prevLine = -1;
-	let prevChar = -1;
+	let prevLine = Number.NEGATIVE_INFINITY;
+	let prevChar = Number.NEGATIVE_INFINITY;
 	for (const token of tokens) {
-		if (!kinds.includes(token.kind)) continue;
-		const { line, character } = token.range.start;
-		if (line < prevLine || (line === prevLine && character < prevChar)) sorted = false;
+		if (!isValidLexToken(token) || !kinds.includes(token.kind)) continue;
+		const line = Math.trunc(token.range.start.line);
+		const char = Math.trunc(token.range.start.character);
+		if (line < prevLine || (line === prevLine && char < prevChar)) sorted = false;
 		prevLine = line;
-		prevChar = character;
+		prevChar = char;
 		matched.push(token);
 	}
 	if (!matched.length) return text;
-	if (!sorted) {
-		matched.sort(
-			(a, b) =>
-				a.range.start.line - b.range.start.line ||
-				a.range.start.character - b.range.start.character ||
-				a.range.end.line - b.range.end.line ||
-				a.range.end.character - b.range.end.character,
-		);
-	}
+	if (!sorted) matched.sort(compareLexTokens);
 	const starts = lineStarts(text);
 	let out = "";
 	let at = 0;
@@ -82,7 +163,7 @@ export function withoutSpans(text: string, spansOf: (lines: readonly string[]) =
 	const parts = text.split(LINE_END);
 	const lines = parts.filter((_, i) => i % 2 === 0);
 	const spans = spansOf(lines);
-	if (!spans) return text;
+	if (!Array.isArray(spans)) return text;
 	let out = "";
 	for (let i = 0; i < parts.length; i++) {
 		if (i % 2) {
@@ -90,10 +171,14 @@ export function withoutSpans(text: string, spansOf: (lines: readonly string[]) =
 			continue;
 		}
 		let line = parts[i]!;
-		for (const span of spans[i / 2] ?? []) {
-			const from = Math.max(0, Math.min(span.from, line.length));
-			const to = Math.max(from, Math.min(span.to, line.length));
-			line = line.slice(0, from) + " ".repeat(to - from) + line.slice(to);
+		const lineSpans = spans[i / 2];
+		if (Array.isArray(lineSpans)) {
+			for (const span of lineSpans) {
+				if (!span || typeof span !== "object" || !Number.isFinite(span.from) || !Number.isFinite(span.to)) continue;
+				const from = Math.max(0, Math.min(Math.trunc(span.from), line.length));
+				const to = Math.max(from, Math.min(Math.trunc(span.to), line.length));
+				line = line.slice(0, from) + " ".repeat(to - from) + line.slice(to);
+			}
 		}
 		out += line;
 	}
@@ -147,38 +232,65 @@ function withoutSqlCommentsOutside(text: string, unread: string): string {
 	return withoutSpans(text, () => extractCommentSpans(linesOf(unread)));
 }
 
-const before = (a: LexPosition, b: LexPosition) => a.line < b.line || (a.line === b.line && a.character < b.character);
+function indexForLookup(tokens: readonly LexToken[]): TokenIndex {
+	const cached = frozenTokenIndex.get(tokens);
+	if (cached) return cached;
+	const sorted = sanitizeLexTokens(tokens) ?? [];
+	return frozenTokenIndex.get(sorted) ?? buildTokenIndex(sorted);
+}
 
-/** The token a place lies in: from its first character up to, not at, its end. The server's tokens are in the order of the text and do not overlap. */
+/** The token a place lies in: from its first character up to, not at, its end. Handles malformed, unsorted, mutated, and nested arrays cleanly. */
 export function tokenAt(tokens: readonly LexToken[], line: number, character: number): LexToken | undefined {
-	const place = { line, character };
+	if (!Array.isArray(tokens) || !tokens.length || !Number.isFinite(line) || !Number.isFinite(character)) return undefined;
+	const { sorted, prefixMaxEnd } = indexForLookup(tokens);
+	if (!sorted.length) return undefined;
+	const place = { line: Math.trunc(line), character: Math.trunc(character) };
 	let low = 0;
-	let high = tokens.length - 1;
+	let high = sorted.length - 1;
+	let right = -1;
 	while (low <= high) {
 		const mid = (low + high) >> 1;
-		const token = tokens[mid]!;
-		if (before(place, token.range.start)) high = mid - 1;
-		else if (!before(place, token.range.end)) low = mid + 1;
-		else return token;
+		if (before(place, sorted[mid]!.range.start)) {
+			high = mid - 1;
+		} else {
+			right = mid;
+			low = mid + 1;
+		}
+	}
+	for (let i = right; i >= 0; i--) {
+		if (!before(place, prefixMaxEnd[i]!)) break;
+		const token = sorted[i]!;
+		if (before(place, token.range.end)) return token;
 	}
 	return undefined;
 }
 
 /** The server's semantic tokens with their names, from the five numbers a token is sent as. */
 export function decodeNameTokens(data: readonly number[], legend: { tokenTypes: readonly string[]; tokenModifiers: readonly string[] }): NameToken[] {
+	if (!Array.isArray(data) || !legend || !Array.isArray(legend.tokenTypes) || !Array.isArray(legend.tokenModifiers)) return [];
 	const out: NameToken[] = [];
 	let line = 0;
 	let character = 0;
 	for (let i = 0; i + 4 < data.length; i += 5) {
-		line += data[i]!;
-		character = data[i] ? data[i + 1]! : character + data[i + 1]!;
-		const bits = data[i + 4]!;
+		const dLine = data[i];
+		const dChar = data[i + 1];
+		const length = data[i + 2];
+		const typeIdx = data[i + 3];
+		const bits = data[i + 4];
+		if (!Number.isFinite(dLine) || !Number.isFinite(dChar) || !Number.isFinite(length) || !Number.isFinite(typeIdx) || !Number.isFinite(bits)) {
+			continue;
+		}
+		const dl = Math.trunc(dLine!);
+		const dc = Math.trunc(dChar!);
+		line += dl;
+		character = dl ? dc : character + dc;
+		const modBits = Math.trunc(bits!);
 		out.push({
 			line,
 			character,
-			length: data[i + 2]!,
-			type: legend.tokenTypes[data[i + 3]!] ?? "",
-			modifiers: legend.tokenModifiers.filter((_, bit) => bit < 32 && (bits & (1 << bit)) !== 0),
+			length: Math.max(0, Math.trunc(length!)),
+			type: legend.tokenTypes[Math.trunc(typeIdx!)] ?? "",
+			modifiers: legend.tokenModifiers.filter((_, bit) => bit < 32 && (modBits & (1 << bit)) !== 0),
 		});
 	}
 	return out;
@@ -187,10 +299,13 @@ export function decodeNameTokens(data: readonly number[], legend: { tokenTypes: 
 /** The names of one line, for a text that is asked about line by line. */
 export function namesByLine(names: readonly NameToken[]): Map<number, NameToken[]> {
 	const out = new Map<number, NameToken[]>();
+	if (!Array.isArray(names)) return out;
 	for (const name of names) {
-		const list = out.get(name.line);
+		if (!name || typeof name !== "object" || !Number.isFinite(name.line)) continue;
+		const ln = Math.trunc(name.line);
+		const list = out.get(ln);
 		if (list) list.push(name);
-		else out.set(name.line, [name]);
+		else out.set(ln, [name]);
 	}
 	return out;
 }
@@ -205,10 +320,19 @@ export function namesByLine(names: readonly NameToken[]): Map<number, NameToken[
  * lines. Where the server said nothing (`NO_FACTS`), nothing is known and the answer is no.
  */
 export function isSslOwnWord(facts: SslFacts, line: number, character: number, lineNames?: readonly NameToken[]): boolean {
-	if (facts.lexical && tokenAt(facts.lexical, line, character)?.kind === "keyword") return true;
-	for (const name of lineNames ?? facts.names ?? []) {
-		if (name.line !== line || character < name.character || character >= name.character + name.length) continue;
-		return name.modifiers.includes("declaration") || name.type === "property" || name.type === "method";
+	if (!facts || !Number.isFinite(line) || !Number.isFinite(character)) return false;
+	const ln = Math.trunc(line);
+	const ch = Math.trunc(character);
+	if (facts.lexical && tokenAt(facts.lexical, ln, ch)?.kind === "keyword") return true;
+	const list = lineNames ?? facts.names;
+	if (!Array.isArray(list)) return false;
+	for (const name of list) {
+		if (!name || typeof name !== "object") continue;
+		if (!Number.isFinite(name.line) || !Number.isFinite(name.character) || !Number.isFinite(name.length)) continue;
+		if (Math.trunc(name.line) !== ln || ch < Math.trunc(name.character) || ch >= Math.trunc(name.character) + Math.trunc(name.length)) {
+			continue;
+		}
+		return (Array.isArray(name.modifiers) && name.modifiers.includes("declaration")) || name.type === "property" || name.type === "method";
 	}
 	return false;
 }

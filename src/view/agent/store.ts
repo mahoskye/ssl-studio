@@ -51,16 +51,74 @@ let activeWorkspaceKey: string | null = null;
 let activeRawRoot: string | null = null;
 /** Thread ID currently awaiting lazy SQLite load so an early `ask()` never saves empty entries over its full history. */
 let loadingThreadId: string | null = null;
+/** Active thread ID superseded by a sibling tab's newer SQLite save; never write stale local entries over it (C3-P2-01). */
+let peerStaleActiveThreadId: string | null = null;
+/** Active thread ID freshly reloaded from a sibling tab's save with zero local edits yet; skip redundant save on switch (C3-P2-01). */
+let peerSyncedCleanThreadId: string | null = null;
 /** Monotonic epoch incremented on workspace switches / conversation resets so late turn events never bleed across workspaces. */
 let turnEpoch = 0;
 /** Monotonic counter for workspace-level SQLite thread list hydration (bumped only on workspace switch / history clear). */
 let hydrateSeq = 0;
 /** Monotonic counter for per-thread lazy-load / auto-restore (bumped on thread switch, new/clear conversation, or chat ask). */
 let threadLoadSeq = 0;
-/** Thread IDs deleted in this workspace session so an in-flight hydration cannot resurrect them. */
-const deletedThreadIds = new Set<string>();
-/** Thread IDs mutated locally (saved or pinned) in this workspace session so stale SQLite summaries cannot clobber them. */
-const locallyMutatedThreads = new Set<string>();
+
+type ThreadSyncState = {
+	/** True while a peer `clear`, local `clearSavedThreads(true)`, or migration reconcile awaits `agentThreadsList()` confirmation (C3-P4-02, C3-P4-03). */
+	peerClearPending: boolean;
+	/** True while a `refreshWorkspaceThreadsFromPeer()` list RPC is in flight for this epoch (C3-P5-01). */
+	peerRefreshInFlight: boolean;
+	/** True if a peer list refresh overlapped an in-flight local `clearSavedThreads()` RPC (C3-P7-02). */
+	sawPeerDuringClear: boolean;
+	/** Monotonic counter incremented on local/peer clears within this epoch so pre-clear async `pinThread` cannot pollute `locallyMutatedThreads` (C3-P5-03). */
+	clearEpoch: number;
+	/** Thread IDs deleted in this workspace epoch so an in-flight hydration cannot resurrect them. */
+	deletedThreadIds: Set<string>;
+	/** Thread IDs mutated locally (saved or pinned) in this workspace epoch so stale SQLite summaries cannot clobber them. */
+	locallyMutatedThreads: Set<string>;
+	/** Thread IDs whose `pinned` flag was mutated locally by `pinThread()` so content saves never block sibling unpins (C3-P6-02). */
+	locallyPinnedThreads: Set<string>;
+	/** Per-epoch opaque tokens for in-flight local `pinThread()` RPCs (C3-P6-03, C3-P7-01). */
+	pendingPinTokens: Set<symbol>;
+	/** Per-epoch map of opaque tokens to `threadId` for in-flight local `deleteThread()` RPCs (C3-P6-01, C3-P7-01, C3-P8-01). */
+	pendingDeletes: Map<symbol, string>;
+	/** Per-epoch opaque tokens for in-flight local `clearSavedThreads()` RPCs (C3-P7-02). */
+	pendingClearTokens: Set<symbol>;
+};
+
+const freshSyncState = (): ThreadSyncState => ({
+	peerClearPending: false,
+	peerRefreshInFlight: false,
+	sawPeerDuringClear: false,
+	clearEpoch: 0,
+	deletedThreadIds: new Set(),
+	locallyMutatedThreads: new Set(),
+	locallyPinnedThreads: new Set(),
+	pendingPinTokens: new Set(),
+	pendingDeletes: new Map(),
+	pendingClearTokens: new Set(),
+});
+
+/** Per-workspace sync state swapped wholesale on workspace switch / migration / full reset so stale RPCs can never corrupt a newer epoch (C3-P7-01). */
+let sync: ThreadSyncState = freshSyncState();
+
+function isThreadPendingDelete(s: ThreadSyncState, threadId: string): boolean {
+	for (const id of s.pendingDeletes.values()) {
+		if (id === threadId) return true;
+	}
+	return false;
+}
+
+/** Merges a full SQLite record into `s.threads`, preserving any newer local `pinThread()` mutation (C3-P8-03). */
+function mergeLoadedThread(opSync: ThreadSyncState, full: SavedThread) {
+	return (t: SavedThread): SavedThread => {
+		if (t.id !== full.id) return t;
+		if (opSync.locallyPinnedThreads.has(full.id)) {
+			const { pinned: _stalePinned, ...rest } = full;
+			return t.pinned ? { ...rest, pinned: true } : rest;
+		}
+		return full;
+	};
+}
 
 function clipSavedText(text: string, limit: number): string {
 	if (text.length <= limit) return text;
@@ -259,16 +317,21 @@ function dropChatSession(s: { chatSession: string | null; entries: Entry[] }, cl
 	if (sessionBreakDue(s.entries)) s.entries = [...s.entries, { id: nextEntry++, role: "note", text: SESSION_BREAK }];
 }
 
-/** Ends the active chat session so the next turn starts fresh (e.g., after changing `agentModel` in Settings or reopening a workspace). */
-export function resetChatSession(closeRemote = true) {
-	setAgent((s) => {
-		dropChatSession(s, closeRemote);
-	});
+/** Refreshes the cached model catalog from opencode when ready (e.g. after sibling tab updates `agentOwnModels`; C3-05). */
+export async function refreshAgentModels(): Promise<void> {
+	if (snapshot(agent).status.state !== "ready") return;
+	try {
+		const models = (await backend.agent("models", [])) as AgentModel[];
+		if (snapshot(agent).status.state === "ready" && Array.isArray(models)) {
+			setAgent((s) => {
+				s.models = models;
+			});
+		}
+	} catch {
+		// Ignore background refresh errors when opencode is stopping or unreachable.
+	}
 }
 
-let nextEntry = 1;
-/** The reply being written, by session: the entry its text goes into. */
-const streaming = new Map<string, number>();
 type ActiveTurn = {
 	epoch: number;
 	workspaceKey: string | null;
@@ -279,6 +342,260 @@ type ActiveTurn = {
 };
 /** Active in-flight turn binding metadata and stream state to its workspace + epoch. */
 let activeTurn: ActiveTurn | null = null;
+/** True when an interactive chat turn (not a background Tidy/Plan automation turn) is actively writing to `agent.entries` (C3-P3-02). */
+const isChatBusy = (busy: boolean) => busy && activeTurn?.channel !== "automation";
+/** True when `activeThreadId` refers to a persisted thread whose entries are still unloaded (`entries: []`; C3-P4-02). */
+function isActiveThreadUnloaded(cur: { activeThreadId: string | null; entries: readonly Entry[]; threads: readonly SavedThread[] }): boolean {
+	if (!cur.activeThreadId) return false;
+	if (loadingThreadId === cur.activeThreadId) return true;
+	if (cur.entries.length > 0) return false;
+	const meta = cur.threads.find((t) => t.id === cur.activeThreadId);
+	return Boolean(meta && ((meta.entryCount ?? 0) > 0 || meta.entries.length > 0));
+}
+
+/** Arms `peerClearPending` and detaches any unmutated live interactive chat turn so finishing never drops its reply or resurrects a cleared thread (C3-P4-03, C3-P7-03, C3-P8-02). */
+function armPeerClearPending(opSync: ThreadSyncState) {
+	opSync.peerClearPending = true;
+	const cur = snapshot(agent);
+	if (isChatBusy(cur.busy) && cur.activeThreadId && !opSync.locallyMutatedThreads.has(cur.activeThreadId)) {
+		const prevId = cur.activeThreadId;
+		if (loadingThreadId === prevId) loadingThreadId = null;
+		if (peerStaleActiveThreadId === prevId) peerStaleActiveThreadId = null;
+		if (peerSyncedCleanThreadId === prevId) peerSyncedCleanThreadId = null;
+		setAgent((s) => {
+			if (s.activeThreadId === prevId) s.activeThreadId = null;
+		});
+	}
+}
+
+/** Refreshes `agent.threads` when a sibling browser tab mutates SQLite threads (C3-11). */
+async function refreshWorkspaceThreadsFromPeer(
+	canonRoot: string,
+	rawRoot: string | undefined,
+	action: "save" | "pin" | "delete" | "clear" | "import",
+	threadId?: string,
+) {
+	const opSync = sync;
+	const seq = ++hydrateSeq;
+	opSync.peerRefreshInFlight = true;
+	if (opSync.pendingClearTokens.size > 0) {
+		// A peer refresh overlapped an in-flight local `agentThreadsClear` RPC; arm `peerClearPending`,
+		// detach any unmutated busy interactive chat turn, and let clear's `.finally()` run an authoritative post-clear reconcile (C3-P7-02, C3-P8-02).
+		opSync.sawPeerDuringClear = true;
+		armPeerClearPending(opSync);
+	}
+	try {
+		const summaries = await backend.agentThreadsList(rawRoot);
+		if (opSync !== sync || seq !== hydrateSeq || activeWorkspaceKey !== canonRoot || !Array.isArray(summaries)) return;
+		const hadPendingClear = opSync.peerClearPending || action === "clear";
+		// Never clear `peerClearPending` while a local `agentThreadsClear` RPC is still in flight (C3-P7-02).
+		if (opSync.pendingClearTokens.size === 0) {
+			opSync.peerClearPending = false;
+		}
+		const cur = snapshot(agent);
+		const existingById = new Map(cur.threads.map((t) => [t.id, t]));
+		const byId = new Map<string, SavedThread>();
+		const summaryIds = new Set<string>();
+		for (const s of summaries) {
+			if (opSync.deletedThreadIds.has(s.id)) continue;
+			summaryIds.add(s.id);
+			const existing = existingById.get(s.id);
+			// Preserve threads locally mutated (saved or pinned) while `agentThreadsList()` was in flight (C3-P4-03),
+			// while still applying authoritative SQLite `pinned` whenever no newer local `pinThread` mutated `pinned` (C3-P6-02).
+			if (existing && opSync.locallyMutatedThreads.has(s.id)) {
+				if (!opSync.locallyPinnedThreads.has(s.id)) {
+					const { pinned: _stalePinned, ...rest } = existing;
+					byId.set(s.id, s.pinned ? { ...rest, pinned: true } : rest);
+				} else {
+					byId.set(s.id, existing);
+				}
+				continue;
+			}
+			// Invalidate cached entries on a peer-saved thread (including a peer-superseded active thread) so switching reloads fresh SQLite entries.
+			const keepEntries =
+				existing &&
+				!(action === "save" && threadId === s.id && (cur.activeThreadId !== s.id || peerStaleActiveThreadId === s.id)) &&
+				!(hadPendingClear && cur.activeThreadId !== s.id);
+			byId.set(s.id, summaryToSavedThread(s, keepEntries ? existing : undefined));
+		}
+		// Retain threads freshly created or mutated locally in this tab while `agentThreadsList()` was in flight (C3-P4-03).
+		for (const t of cur.threads) {
+			if (!opSync.deletedThreadIds.has(t.id) && opSync.locallyMutatedThreads.has(t.id) && !byId.has(t.id)) {
+				byId.set(t.id, t);
+			}
+		}
+		let reloadSurvivingId: string | null = null;
+		if (hadPendingClear && cur.activeThreadId && summaryIds.has(cur.activeThreadId)) {
+			// Active thread survived peer clear (e.g., pinned); if unloaded with no in-flight load, trigger a fresh SQLite load (C3-P4-02).
+			const survived = byId.get(cur.activeThreadId);
+			const hasPersisted = Boolean(survived && ((survived.entryCount ?? 0) > 0 || survived.entries.length > 0));
+			if (cur.entries.length === 0 && hasPersisted && loadingThreadId !== cur.activeThreadId && peerStaleActiveThreadId !== cur.activeThreadId) {
+				loadingThreadId = cur.activeThreadId;
+				reloadSurvivingId = cur.activeThreadId;
+			}
+		}
+		setAgent((s) => {
+			s.threads = [...byId.values()]
+				.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
+				.slice(0, MAX_SQLITE_THREADS);
+			// Evict any unmutated `activeThreadId` no longer present in authoritative SQLite summaries (deleted, cleared, or retention-pruned; C3-P8-02).
+			if (
+				s.activeThreadId &&
+				!summaryIds.has(s.activeThreadId) &&
+				!opSync.locallyMutatedThreads.has(s.activeThreadId)
+			) {
+				const goneId = s.activeThreadId;
+				threadLoadSeq++;
+				if (loadingThreadId === goneId) loadingThreadId = null;
+				if (peerStaleActiveThreadId === goneId) peerStaleActiveThreadId = null;
+				if (peerSyncedCleanThreadId === goneId) peerSyncedCleanThreadId = null;
+				s.activeThreadId = null;
+				if (!isChatBusy(s.busy)) {
+					s.entries = [];
+					dropChatSession(s, false);
+				}
+			}
+		});
+		if (reloadSurvivingId) {
+			void reloadActiveThreadFromPeer(canonRoot, rawRoot, reloadSurvivingId);
+		}
+	} catch {
+		// Ignore transient peer sync failures.
+	} finally {
+		if (opSync === sync && seq === hydrateSeq) opSync.peerRefreshInFlight = false;
+	}
+}
+
+/** Reloads the active thread from SQLite after a sibling tab saved newer turns to it (C3-P2-01, C3-P3-01, C3-P3-02). */
+async function reloadActiveThreadFromPeer(canonRoot: string, rawRoot: string | undefined, threadId: string) {
+	const opSync = sync;
+	const seq = ++threadLoadSeq;
+	try {
+		const rec = await backend.agentThreadLoad(threadId, rawRoot);
+		if (opSync !== sync || seq !== threadLoadSeq || activeWorkspaceKey !== canonRoot) return;
+		const cur = snapshot(agent);
+		if (cur.activeThreadId !== threadId || isChatBusy(cur.busy)) return;
+		if (!rec) {
+			if (loadingThreadId === threadId) loadingThreadId = null;
+			if (cur.entries.length === 0) {
+				if (peerStaleActiveThreadId === threadId) peerStaleActiveThreadId = null;
+				setAgent((s) => {
+					if (s.activeThreadId === threadId && s.entries.length === 0) s.activeThreadId = null;
+				});
+			}
+			return;
+		}
+		const full = recordToSavedThread(rec);
+		const restored: Entry[] = full.entries.map((e) => ({ ...e, id: nextEntry++ }));
+		if (loadingThreadId === threadId) loadingThreadId = null;
+		if (peerStaleActiveThreadId === threadId) peerStaleActiveThreadId = null;
+		peerSyncedCleanThreadId = threadId;
+		setAgent((s) => {
+			s.threads = s.threads.map(mergeLoadedThread(opSync, full));
+			if (s.activeThreadId === full.id && !isChatBusy(s.busy)) {
+				s.entries = restored;
+				dropChatSession(s, false);
+			}
+		});
+	} catch {
+		// Keep peerStaleActiveThreadId / loadingThreadId set so stale entries never overwrite SQLite on subsequent switch/flush.
+	}
+}
+
+on("agentThreadsChanged", ({ workspaceId, action, threadId }) => {
+	const rootKey = activeWorkspaceKey;
+	if (!rootKey) return;
+	if (workspaceId && canonical(workspaceId) !== rootKey) return;
+	const rawRoot = activeRawRoot ?? undefined;
+	const opSync = sync;
+	if (action === "delete" && threadId) {
+		opSync.deletedThreadIds.add(threadId);
+		opSync.locallyMutatedThreads.delete(threadId);
+		opSync.locallyPinnedThreads.delete(threadId);
+		if (loadingThreadId === threadId) loadingThreadId = null;
+		if (peerStaleActiveThreadId === threadId) peerStaleActiveThreadId = null;
+		if (peerSyncedCleanThreadId === threadId) peerSyncedCleanThreadId = null;
+		const cur = snapshot(agent);
+		if (cur.activeThreadId === threadId) threadLoadSeq++;
+		setAgent((s) => {
+			s.threads = s.threads.filter((t) => t.id !== threadId);
+			if (s.activeThreadId === threadId) {
+				s.activeThreadId = null;
+				if (!isChatBusy(s.busy)) {
+					s.entries = [];
+					dropChatSession(s, false);
+				}
+			}
+		});
+		return;
+	}
+	if (action === "save" && threadId) {
+		opSync.deletedThreadIds.delete(threadId);
+		opSync.locallyMutatedThreads.delete(threadId);
+		const cur = snapshot(agent);
+		if (cur.activeThreadId === threadId) {
+			if (isChatBusy(cur.busy)) {
+				// Detach this tab's concurrent in-flight chat turn onto a new thread ID AND invalidate cached entries so finishing never clobbers the sibling's save (C3-P3-02).
+				if (loadingThreadId === threadId) loadingThreadId = null;
+				if (peerStaleActiveThreadId === threadId) peerStaleActiveThreadId = null;
+				if (peerSyncedCleanThreadId === threadId) peerSyncedCleanThreadId = null;
+				setAgent((s) => {
+					if (s.activeThreadId === threadId) s.activeThreadId = null;
+					s.threads = s.threads.map((t) => (t.id === threadId ? { ...t, entries: [] } : t));
+				});
+			} else {
+				// Mark stale synchronously BEFORE any await so an immediate switch/startNewThread/flush never writes stale entries back (C3-P2-01, C3-P3-02).
+				peerStaleActiveThreadId = threadId;
+				peerSyncedCleanThreadId = null;
+				setAgent((s) => {
+					s.threads = s.threads.map((t) => (t.id === threadId ? { ...t, entries: [] } : t));
+				});
+				void reloadActiveThreadFromPeer(rootKey, rawRoot, threadId);
+			}
+		} else {
+			setAgent((s) => {
+				s.threads = s.threads.map((t) => (t.id === threadId ? { ...t, entries: [] } : t));
+			});
+		}
+	} else if (action === "pin" && threadId) {
+		opSync.locallyMutatedThreads.delete(threadId);
+		opSync.locallyPinnedThreads.delete(threadId);
+	} else if (action === "clear") {
+		const cur = snapshot(agent);
+		opSync.clearEpoch++;
+		opSync.peerClearPending = true;
+		opSync.locallyMutatedThreads.clear();
+		opSync.locallyPinnedThreads.clear();
+		opSync.deletedThreadIds.clear();
+		peerSyncedCleanThreadId = null;
+		if (isChatBusy(cur.busy)) {
+			// Detach a concurrent in-flight chat turn onto a fresh thread ID so finishing never resurrects a cleared thread ID (C3-P4-03).
+			if (cur.activeThreadId) {
+				const prevId = cur.activeThreadId;
+				if (loadingThreadId === prevId) loadingThreadId = null;
+				if (peerStaleActiveThreadId === prevId) peerStaleActiveThreadId = null;
+				setAgent((s) => {
+					if (s.activeThreadId === prevId) s.activeThreadId = null;
+				});
+			}
+		} else if (loadingThreadId && loadingThreadId !== cur.activeThreadId) {
+			// Preserve `loadingThreadId` when the active thread is mid-lazy-load (e.g., a pinned thread surviving clear; C3-P4-02).
+			loadingThreadId = null;
+		}
+	}
+	void refreshWorkspaceThreadsFromPeer(rootKey, rawRoot, action, threadId);
+});
+
+/** Ends the active chat session so the next turn starts fresh (e.g., after changing `agentModel` in Settings or reopening a workspace). */
+export function resetChatSession(closeRemote = true) {
+	setAgent((s) => {
+		dropChatSession(s, closeRemote);
+	});
+}
+
+let nextEntry = 1;
+/** The reply being written, by session: the entry its text goes into. */
+const streaming = new Map<string, number>();
 /** The turn in flight, from the moment it is asked for (logic.ts). */
 const turns = new Turns((sessionID) => backend.agent("interrupt", [sessionID]));
 
@@ -331,10 +648,11 @@ async function hydrateWorkspaceThreads(
 	loadSeq: number,
 	legacy: SavedThread[],
 ) {
+	const opSync = sync;
 	try {
 		if (legacy.length > 0) {
 			await backend.agentThreadsImportLegacy(legacy, rawRoot);
-			if (seq !== hydrateSeq || activeWorkspaceKey !== canonRoot) return;
+			if (opSync !== sync || seq !== hydrateSeq || activeWorkspaceKey !== canonRoot) return;
 			try {
 				localStorage.removeItem(threadStorageKey(canonRoot));
 			} catch {
@@ -342,28 +660,34 @@ async function hydrateWorkspaceThreads(
 			}
 		}
 		const summaries = await backend.agentThreadsList(rawRoot);
-		if (seq !== hydrateSeq || activeWorkspaceKey !== canonRoot) return;
+		if (opSync !== sync || seq !== hydrateSeq || activeWorkspaceKey !== canonRoot) return;
 		if (!Array.isArray(summaries)) return;
 		const mergeList = (currentThreads: readonly SavedThread[], loadedRecord?: SavedThread): SavedThread[] => {
 			const existingById = new Map(currentThreads.map((t) => [t.id, t]));
 			const byId = new Map<string, SavedThread>();
 			for (const s of summaries) {
-				if (deletedThreadIds.has(s.id)) continue;
+				if (opSync.deletedThreadIds.has(s.id)) continue;
 				const existing = existingById.get(s.id);
-				// Never let a stale SQLite summary clobber newer local metadata (pin/title/updatedAt/entries) mutated while hydration was in flight.
-				if (existing && locallyMutatedThreads.has(s.id)) {
-					byId.set(s.id, existing);
+				// Never let a stale SQLite summary clobber newer local metadata (title/updatedAt/entries) mutated while hydration was in flight,
+				// while still applying authoritative SQLite `pinned` whenever no newer local `pinThread` mutated `pinned` (C3-P6-02).
+				if (existing && opSync.locallyMutatedThreads.has(s.id)) {
+					if (!opSync.locallyPinnedThreads.has(s.id)) {
+						const { pinned: _stalePinned, ...rest } = existing;
+						byId.set(s.id, s.pinned ? { ...rest, pinned: true } : rest);
+					} else {
+						byId.set(s.id, existing);
+					}
 				} else {
 					byId.set(s.id, summaryToSavedThread(s, existing));
 				}
 			}
-			if (loadedRecord && !deletedThreadIds.has(loadedRecord.id)) {
+			if (loadedRecord && !opSync.deletedThreadIds.has(loadedRecord.id)) {
 				const existing = existingById.get(loadedRecord.id);
-				byId.set(loadedRecord.id, existing && locallyMutatedThreads.has(loadedRecord.id) ? existing : loadedRecord);
+				byId.set(loadedRecord.id, existing && opSync.locallyMutatedThreads.has(loadedRecord.id) ? existing : loadedRecord);
 			}
 			// Preserve any newly created local thread persisted while agentThreadsList was in flight.
 			for (const t of currentThreads) {
-				if (!deletedThreadIds.has(t.id) && !byId.has(t.id)) byId.set(t.id, t);
+				if (!opSync.deletedThreadIds.has(t.id) && !byId.has(t.id)) byId.set(t.id, t);
 			}
 			return [...byId.values()]
 				.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
@@ -374,22 +698,22 @@ async function hydrateWorkspaceThreads(
 		// Only auto-restore the latest SQLite thread into the chat canvas if the user hasn't started typing/sending or switched threads.
 		if (
 			loadSeq === threadLoadSeq &&
-			!cur.busy &&
+			!isChatBusy(cur.busy) &&
 			cur.entries.length === 0 &&
 			!cur.activeThreadId &&
 			merged.length > 0 &&
-			!deletedThreadIds.has(merged[0]!.id)
+			!opSync.deletedThreadIds.has(merged[0]!.id)
 		) {
 			const loaded = await backend.agentThreadLoad(merged[0]!.id, rawRoot);
-			if (seq !== hydrateSeq || activeWorkspaceKey !== canonRoot) return;
+			if (opSync !== sync || seq !== hydrateSeq || activeWorkspaceKey !== canonRoot) return;
 			const curAfter = snapshot(agent);
 			if (
 				loadSeq === threadLoadSeq &&
-				!curAfter.busy &&
+				!isChatBusy(curAfter.busy) &&
 				curAfter.entries.length === 0 &&
 				!curAfter.activeThreadId &&
 				loaded &&
-				!deletedThreadIds.has(loaded.id) &&
+				!opSync.deletedThreadIds.has(loaded.id) &&
 				loaded.entries.length > 0
 			) {
 				const full = recordToSavedThread(loaded);
@@ -422,9 +746,19 @@ export function persistCurrentThread(): Promise<void> {
 	if (!activeWorkspaceKey) return Promise.resolve();
 	const rootKey = activeWorkspaceKey;
 	const expectedRoot = activeRawRoot ?? undefined;
+	const opSync = sync;
 	const cur = snapshot(agent);
-	// Never overwrite a thread whose entries are still lazy-loading from SQLite.
-	if (loadingThreadId && cur.activeThreadId === loadingThreadId) return Promise.resolve();
+	// Never overwrite a thread whose entries are still lazy-loading from SQLite, superseded/freshly synced from a sibling tab, mid-delete, or pending peer clear verification (C3-P2-01, C3-P4-02, C3-P4-03, C3-P8-01).
+	if (isActiveThreadUnloaded(cur)) return Promise.resolve();
+	if (
+		cur.activeThreadId &&
+		(cur.activeThreadId === peerStaleActiveThreadId ||
+			cur.activeThreadId === peerSyncedCleanThreadId ||
+			isThreadPendingDelete(opSync, cur.activeThreadId) ||
+			(opSync.peerClearPending && !opSync.locallyMutatedThreads.has(cur.activeThreadId)))
+	) {
+		return Promise.resolve();
+	}
 	const hasContent = cur.entries.some((e) => (e.role === "user" || e.role === "agent") && e.text.trim().length > 0);
 	if (!hasContent) return Promise.resolve();
 	const cleanEntries: SavedThreadEntry[] = cur.entries
@@ -456,20 +790,23 @@ export function persistCurrentThread(): Promise<void> {
 	const next = [saved, ...others]
 		.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
 		.slice(0, MAX_SQLITE_THREADS);
-	deletedThreadIds.delete(id);
-	locallyMutatedThreads.add(id);
+	opSync.deletedThreadIds.delete(id);
+	opSync.locallyMutatedThreads.add(id);
 	setAgent((s) => {
 		s.activeThreadId = id;
 		s.threads = next;
 	});
+	// Omit `pinned` from SQLite save payload so `pinThread()` / `agentThreadPin()` remains the sole writer of `pinned`
+	// and a stale local `existing.pinned` never clobbers a sibling tab's unpin (`agentThreads.ts` preserves `existing?.pinned ?? 0`; C3-P6-02).
+	const { pinned: _omitPinned, ...sqlitePayload } = saved;
 	// Dispatch synchronously on the current tick (never microtask-deferred) so any subsequent delete/pin/clear
 	// queues strictly behind this save on the backend's serialized SQLite queue.
 	try {
-		return Promise.resolve(backend.agentThreadSave(saved, expectedRoot)).catch(() => {
-			if (activeWorkspaceKey === rootKey) writeSavedThreads(rootKey, next);
+		return Promise.resolve(backend.agentThreadSave(sqlitePayload, expectedRoot)).catch(() => {
+			if (opSync === sync && activeWorkspaceKey === rootKey) writeSavedThreads(rootKey, next);
 		});
 	} catch {
-		if (activeWorkspaceKey === rootKey) writeSavedThreads(rootKey, next);
+		if (opSync === sync && activeWorkspaceKey === rootKey) writeSavedThreads(rootKey, next);
 		return Promise.resolve();
 	}
 }
@@ -489,11 +826,39 @@ export const activeThreadWorkspaceKey = () => activeWorkspaceKey;
  */
 export function migrateWorkspaceThreadsKey(canonRoot: string, rawRoot: string) {
 	if (!canonRoot || canonRoot === activeWorkspaceKey) return;
+	const prevSync = sync;
+	const hadPendingMutation =
+		prevSync.peerClearPending ||
+		prevSync.pendingDeletes.size > 0 ||
+		prevSync.pendingPinTokens.size > 0 ||
+		prevSync.pendingClearTokens.size > 0;
 	activeWorkspaceKey = canonRoot;
 	activeRawRoot = rawRoot;
 	if (activeTurn) activeTurn.workspaceKey = canonRoot;
-	const seq = ++hydrateSeq;
-	void hydrateWorkspaceThreads(canonRoot, rawRoot, seq, threadLoadSeq, []);
+	// Swap sync state wholesale so settling pre-migration RPCs can never corrupt the migrated epoch (C3-P7-01).
+	const nextSync = freshSyncState();
+	sync = nextSync;
+	const cur = snapshot(agent);
+	if (loadingThreadId && loadingThreadId !== cur.activeThreadId) loadingThreadId = null;
+	if (peerStaleActiveThreadId && peerStaleActiveThreadId !== cur.activeThreadId) peerStaleActiveThreadId = null;
+	if (peerSyncedCleanThreadId && peerSyncedCleanThreadId !== cur.activeThreadId) peerSyncedCleanThreadId = null;
+	if (hadPendingMutation) {
+		armPeerClearPending(nextSync);
+	}
+	const curAfterDetach = snapshot(agent);
+	const needsActiveReload = Boolean(
+		curAfterDetach.activeThreadId &&
+			!isChatBusy(curAfterDetach.busy) &&
+			(loadingThreadId === curAfterDetach.activeThreadId ||
+				peerStaleActiveThreadId === curAfterDetach.activeThreadId ||
+				isActiveThreadUnloaded(curAfterDetach)),
+	);
+	// Always reconcile against the migrated DB without auto-restoring onto an intentionally blank canvas (C3-P5-02, C3-P6-01).
+	void refreshWorkspaceThreadsFromPeer(canonRoot, rawRoot, "clear");
+	if (needsActiveReload && curAfterDetach.activeThreadId) {
+		// Re-dispatch any lazy-load or peer-save reload orphaned by the workspace key change against the migrated DB (C3-P5-02).
+		void reloadActiveThreadFromPeer(canonRoot, rawRoot, curAfterDetach.activeThreadId);
+	}
 }
 
 /** Loads saved conversation threads for `canonRoot` on workspace open/switch (without writing outgoing entries into the new workspace). */
@@ -505,8 +870,9 @@ export function syncWorkspaceThreads(canonRoot: string | null, rawRoot?: string 
 		activeTurn = null;
 	}
 	loadingThreadId = null;
-	deletedThreadIds.clear();
-	locallyMutatedThreads.clear();
+	peerStaleActiveThreadId = null;
+	peerSyncedCleanThreadId = null;
+	sync = freshSyncState();
 	turnEpoch++;
 	const seq = ++hydrateSeq;
 	const loadSeq = ++threadLoadSeq;
@@ -567,6 +933,12 @@ onWorkspaceFullReset(() => {
 		loadingThreadId = null;
 		threadLoadSeq++;
 	}
+	if (peerStaleActiveThreadId !== null) {
+		peerStaleActiveThreadId = null;
+		threadLoadSeq++;
+	}
+	peerSyncedCleanThreadId = null;
+	sync = freshSyncState();
 	turnEpoch++;
 	streaming.clear();
 	setAgent((s) => {
@@ -579,13 +951,17 @@ onWorkspaceFullReset(() => {
 /** Switches the conversation view to a previously saved thread from this workspace's History. */
 export function switchThread(threadId: string) {
 	if (snapshot(agent).busy) return;
+	if (isThreadPendingDelete(sync, threadId)) return;
 	persistCurrentThread();
 	const target = snapshot(agent).threads.find((t) => t.id === threadId);
 	if (!target) return;
+	peerStaleActiveThreadId = null;
+	peerSyncedCleanThreadId = null;
 	turnEpoch++;
 	const seq = ++threadLoadSeq;
 	const rootKey = activeWorkspaceKey;
 	const rawRoot = activeRawRoot ?? undefined;
+	const opSync = sync;
 	streaming.clear();
 	if (target.entries.length > 0) {
 		loadingThreadId = null;
@@ -606,9 +982,11 @@ export function switchThread(threadId: string) {
 	void backend
 		.agentThreadLoad(target.id, rawRoot)
 		.then((rec) => {
-			if (seq !== threadLoadSeq || activeWorkspaceKey !== rootKey) return;
+			if (opSync !== sync || seq !== threadLoadSeq || activeWorkspaceKey !== rootKey) return;
 			if (loadingThreadId === target.id) loadingThreadId = null;
 			if (!rec) {
+				if (peerStaleActiveThreadId === target.id) peerStaleActiveThreadId = null;
+				if (peerSyncedCleanThreadId === target.id) peerSyncedCleanThreadId = null;
 				setAgent((s) => {
 					if (s.activeThreadId === target.id && s.entries.length === 0) s.activeThreadId = null;
 				});
@@ -617,16 +995,18 @@ export function switchThread(threadId: string) {
 			const full = recordToSavedThread(rec);
 			const restored: Entry[] = full.entries.map((e) => ({ ...e, id: nextEntry++ }));
 			setAgent((s) => {
-				s.threads = s.threads.map((t) => (t.id === full.id ? full : t));
-				if (s.activeThreadId === full.id && !s.busy) {
+				s.threads = s.threads.map(mergeLoadedThread(opSync, full));
+				if (s.activeThreadId === full.id && !isChatBusy(s.busy)) {
 					s.entries = restored;
 					dropChatSession(s, false);
 				}
 			});
 		})
 		.catch(() => {
-			if (seq !== threadLoadSeq || activeWorkspaceKey !== rootKey) return;
+			if (opSync !== sync || seq !== threadLoadSeq || activeWorkspaceKey !== rootKey) return;
 			if (loadingThreadId === target.id) loadingThreadId = null;
+			if (peerStaleActiveThreadId === target.id) peerStaleActiveThreadId = null;
+			if (peerSyncedCleanThreadId === target.id) peerSyncedCleanThreadId = null;
 			setAgent((s) => {
 				if (s.activeThreadId === target.id && s.entries.length === 0) s.activeThreadId = null;
 			});
@@ -637,9 +1017,28 @@ export function switchThread(threadId: string) {
 export async function pinThread(threadId: string, pinned: boolean): Promise<boolean> {
 	const rootKey = activeWorkspaceKey;
 	const rawRoot = activeRawRoot ?? undefined;
-	const ok = await backend.agentThreadPin(threadId, pinned, rawRoot).catch(() => false);
-	if (!ok || activeWorkspaceKey !== rootKey) return false;
-	locallyMutatedThreads.add(threadId);
+	const opSync = sync;
+	const myClearEpoch = opSync.clearEpoch;
+	const token = Symbol("pin");
+	opSync.pendingPinTokens.add(token);
+	let ok = false;
+	try {
+		ok = await backend.agentThreadPin(threadId, pinned, rawRoot).catch(() => false);
+	} finally {
+		opSync.pendingPinTokens.delete(token);
+	}
+	if (
+		!ok ||
+		opSync !== sync ||
+		activeWorkspaceKey !== rootKey ||
+		myClearEpoch !== opSync.clearEpoch ||
+		opSync.deletedThreadIds.has(threadId) ||
+		isThreadPendingDelete(opSync, threadId)
+	) {
+		return false;
+	}
+	opSync.locallyMutatedThreads.add(threadId);
+	opSync.locallyPinnedThreads.add(threadId);
 	setAgent((s) => {
 		s.threads = s.threads
 			.map((t) => (t.id === threadId ? { ...t, pinned: pinned || undefined } : t))
@@ -653,26 +1052,38 @@ export async function deleteThread(threadId: string): Promise<boolean> {
 	if (snapshot(agent).busy) return false;
 	const rootKey = activeWorkspaceKey;
 	const rawRoot = activeRawRoot ?? undefined;
-	let ok: boolean;
+	const opSync = sync;
+	const token = Symbol("delete");
+	opSync.pendingDeletes.set(token, threadId);
+	let ok = false;
 	try {
-		ok = await backend.agentThreadDelete(threadId, rawRoot);
-	} catch {
-		return false;
+		try {
+			ok = await backend.agentThreadDelete(threadId, rawRoot);
+		} catch {
+			return false;
+		}
+		if (opSync !== sync || activeWorkspaceKey !== rootKey) return false;
+		if (!ok) {
+			// Distinguish "already absent from SQLite (e.g. localStorage fallback / pruned)" from a multi-tab workspace mismatch.
+			// Never treat a plain Primary root as matching a saved `.ssl-workspace` file with its own DB (C2-05).
+			const ws = await backend.workspace().catch(() => null);
+			const wsKey = workspaceKey(ws);
+			const matchesWs = Boolean(
+				ws && ((wsKey && canonical(wsKey) === rootKey) || (!ws.workspaceFile && canonical(ws.root) === rootKey)),
+			);
+			if (!matchesWs || opSync !== sync || activeWorkspaceKey !== rootKey) return false;
+		}
+	} finally {
+		opSync.pendingDeletes.delete(token);
 	}
-	if (activeWorkspaceKey !== rootKey || snapshot(agent).busy) return false;
-	if (!ok) {
-		// Distinguish "already absent from SQLite (e.g. localStorage fallback / pruned)" from a multi-tab workspace mismatch.
-		// Never treat a plain Primary root as matching a saved `.ssl-workspace` file with its own DB (C2-05).
-		const ws = await backend.workspace().catch(() => null);
-		const wsKey = workspaceKey(ws);
-		const matchesWs = Boolean(
-			ws && ((wsKey && canonical(wsKey) === rootKey) || (!ws.workspaceFile && canonical(ws.root) === rootKey)),
-		);
-		if (!matchesWs || activeWorkspaceKey !== rootKey || snapshot(agent).busy) return false;
-	}
-	deletedThreadIds.add(threadId);
-	locallyMutatedThreads.delete(threadId);
+	// Once SQLite deletion succeeded (or local fallback matched this workspace), always prune local state and detach activeThreadId
+	// even if an automation or chat turn started mid-RPC so the deleted thread can never be resurrected (C3-P5-03).
+	opSync.deletedThreadIds.add(threadId);
+	opSync.locallyMutatedThreads.delete(threadId);
+	opSync.locallyPinnedThreads.delete(threadId);
 	if (loadingThreadId === threadId) loadingThreadId = null;
+	if (peerStaleActiveThreadId === threadId) peerStaleActiveThreadId = null;
+	if (peerSyncedCleanThreadId === threadId) peerSyncedCleanThreadId = null;
 	const cur = snapshot(agent);
 	if (cur.activeThreadId === threadId) threadLoadSeq++;
 	const next = cur.threads.filter((t) => t.id !== threadId);
@@ -689,8 +1100,10 @@ export async function deleteThread(threadId: string): Promise<boolean> {
 		s.threads = next;
 		if (s.activeThreadId === threadId) {
 			s.activeThreadId = null;
-			s.entries = [];
-			dropChatSession(s);
+			if (!isChatBusy(s.busy)) {
+				s.entries = [];
+				dropChatSession(s);
+			}
 		}
 	});
 	return true;
@@ -701,6 +1114,8 @@ export function startNewThread(noteText?: string) {
 	if (snapshot(agent).busy) return;
 	persistCurrentThread();
 	loadingThreadId = null;
+	peerStaleActiveThreadId = null;
+	peerSyncedCleanThreadId = null;
 	turnEpoch++;
 	threadLoadSeq++;
 	streaming.clear();
@@ -715,25 +1130,92 @@ export function startNewThread(noteText?: string) {
 /** Removes saved threads for the current workspace from SQLite and legacy localStorage. */
 export function clearSavedThreads(keepPinned = false) {
 	if (snapshot(agent).busy) return;
+	const rootKey = activeWorkspaceKey;
 	const rawRoot = activeRawRoot ?? undefined;
-	loadingThreadId = null;
-	deletedThreadIds.clear();
-	locallyMutatedThreads.clear();
-	turnEpoch++;
+	const opSync = sync;
+	const cur = snapshot(agent);
+	const keptThreads = keepPinned ? cur.threads.filter((t) => t.pinned) : [];
+	const survivingActiveId =
+		keepPinned && cur.activeThreadId && keptThreads.some((t) => t.id === cur.activeThreadId)
+			? cur.activeThreadId
+			: null;
+	const needPostClearReconcile =
+		keepPinned && (opSync.peerClearPending || opSync.peerRefreshInFlight || opSync.pendingPinTokens.size > 0);
+	opSync.clearEpoch++;
 	hydrateSeq++;
-	threadLoadSeq++;
-	streaming.clear();
-	if (activeWorkspaceKey) {
+	opSync.peerRefreshInFlight = false;
+	if (!survivingActiveId) {
+		loadingThreadId = null;
+		peerStaleActiveThreadId = null;
+		peerSyncedCleanThreadId = null;
+		turnEpoch++;
+		threadLoadSeq++;
+		streaming.clear();
+	} else {
+		// Preserve active-thread lazy-load / peer-stale / peer-clean guards and in-flight threadLoadSeq for the surviving pinned thread (C3-P5-01).
+		if (loadingThreadId && loadingThreadId !== survivingActiveId) loadingThreadId = null;
+		if (peerStaleActiveThreadId && peerStaleActiveThreadId !== survivingActiveId) peerStaleActiveThreadId = null;
+		if (peerSyncedCleanThreadId && peerSyncedCleanThreadId !== survivingActiveId) peerSyncedCleanThreadId = null;
+	}
+	if (!keepPinned) {
+		opSync.peerClearPending = false;
+		opSync.sawPeerDuringClear = false;
+		opSync.deletedThreadIds.clear();
+		opSync.locallyMutatedThreads.clear();
+		opSync.locallyPinnedThreads.clear();
+	} else if (needPostClearReconcile) {
+		// Any prior save/pin serialized ahead of `agentThreadsClear(true)` in SQLite; clear pre-clear local mutation flags so post-clear reconcile is authoritative (C3-P6-03).
+		opSync.peerClearPending = true;
+		opSync.locallyMutatedThreads.clear();
+		opSync.locallyPinnedThreads.clear();
+	} else {
+		const keptIds = new Set(keptThreads.map((t) => t.id));
+		for (const id of [...opSync.locallyMutatedThreads]) {
+			if (!keptIds.has(id)) opSync.locallyMutatedThreads.delete(id);
+		}
+		for (const id of [...opSync.locallyPinnedThreads]) {
+			if (!keptIds.has(id)) opSync.locallyPinnedThreads.delete(id);
+		}
+	}
+	if (rootKey) {
 		try {
-			localStorage.removeItem(threadStorageKey(activeWorkspaceKey));
+			if (keepPinned && keptThreads.length > 0 && localStorage.getItem(threadStorageKey(rootKey)) !== null) {
+				writeSavedThreads(rootKey, keptThreads);
+			} else {
+				localStorage.removeItem(threadStorageKey(rootKey));
+			}
 		} catch {
 			// ignore
 		}
 	}
-	void backend.agentThreadsClear(keepPinned, rawRoot).catch(() => {});
+	const clearToken = Symbol("clear");
+	opSync.pendingClearTokens.add(clearToken);
+	const finishClear = () => {
+		opSync.pendingClearTokens.delete(clearToken);
+		// Always reconcile in `.finally()` (even on RPC rejection or after interleaved peer refreshes) so `peerClearPending` stays armed during reconcile and SQLite wins (C3-P5-01, C3-P7-02, C3-P8-02).
+		if (
+			opSync === sync &&
+			rootKey &&
+			activeWorkspaceKey === rootKey &&
+			opSync.pendingClearTokens.size === 0 &&
+			(needPostClearReconcile || opSync.sawPeerDuringClear || opSync.peerClearPending)
+		) {
+			opSync.sawPeerDuringClear = false;
+			armPeerClearPending(opSync);
+			void refreshWorkspaceThreadsFromPeer(rootKey, rawRoot, "clear");
+		}
+	};
+	let dispatchedClear = false;
+	try {
+		const clearPromise = Promise.resolve(backend.agentThreadsClear(keepPinned, rawRoot));
+		dispatchedClear = true;
+		void clearPromise.catch(() => {}).finally(finishClear);
+	} catch {
+		if (!dispatchedClear) finishClear();
+	}
 	setAgent((s) => {
 		s.threads = keepPinned ? s.threads.filter((t) => t.pinned) : [];
-		if (!keepPinned || !s.threads.some((t) => t.id === s.activeThreadId)) {
+		if (!survivingActiveId) {
 			s.activeThreadId = null;
 			s.entries = [];
 			dropChatSession(s);
@@ -746,6 +1228,8 @@ export function clearEntries() {
 	turnEpoch++;
 	threadLoadSeq++;
 	loadingThreadId = null;
+	peerStaleActiveThreadId = null;
+	peerSyncedCleanThreadId = null;
 	streaming.clear();
 	setAgent((s) => {
 		s.entries = [];
@@ -991,12 +1475,26 @@ export async function ask(
 	}
 	if (channel === "chat") {
 		threadLoadSeq++;
-		// If the user sends while a lazy-loaded SQLite thread hasn't arrived yet, start a new thread instead of overwriting its history.
-		if (loadingThreadId && snapshot(agent).activeThreadId === loadingThreadId) {
+		// If the user sends while a lazy-loaded SQLite thread hasn't arrived yet, after a sibling tab superseded it,
+		// or while a peer clear hasn't confirmed whether the active thread survived, start a fresh thread so local
+		// turns never clobber or resurrect another tab's SQLite state (C3-P2-01, C3-P4-02, C3-P4-03).
+		const curSnap = snapshot(agent);
+		const curActiveId = curSnap.activeThreadId;
+		if (
+			isActiveThreadUnloaded(curSnap) ||
+			(curActiveId &&
+				(curActiveId === peerStaleActiveThreadId ||
+					isThreadPendingDelete(sync, curActiveId) ||
+					(sync.peerClearPending && !sync.locallyMutatedThreads.has(curActiveId))))
+		) {
 			loadingThreadId = null;
+			peerStaleActiveThreadId = null;
+			peerSyncedCleanThreadId = null;
 			setAgent((s) => {
 				s.activeThreadId = null;
 			});
+		} else {
+			peerSyncedCleanThreadId = null;
 		}
 	}
 	const myWorkspace = activeWorkspaceKey;
@@ -1051,8 +1549,19 @@ export async function ask(
 		if (channel === "chat" && reply.outcome !== "succeeded" && outcome !== "stopped by you") log(`agent turn ${reply.outcome}${reply.error ? `: ${reply.error}` : ""}`);
 		return reply;
 	} catch (e) {
-		if (stillCurrent() && channel === "chat") addEntry({ role: "note", text: `failed: ${errorText(e)}` });
-		log(`agent request failed: ${errorText(e)}`, "agent", "error");
+		const msg = errorText(e);
+		if (stillCurrent() && channel === "chat") addEntry({ role: "note", text: `failed: ${msg}` });
+		// If a kept session was rejected because its model was revoked/unconfirmed or closed, clear chatSession so chat is not wedged (C3-05).
+		if (
+			stillCurrent() &&
+			options.sessionID &&
+			/not a local model and has not been confirmed|Invalid agent model|Session was closed/i.test(msg)
+		) {
+			setAgent((s) => {
+				if (s.chatSession === options.sessionID) dropChatSession(s, false);
+			});
+		}
+		log(`agent request failed: ${msg}`, "agent", "error");
 		return null;
 	} finally {
 		const isOwnTurn = activeTurn === turnState;

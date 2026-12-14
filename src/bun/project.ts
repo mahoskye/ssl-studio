@@ -28,7 +28,7 @@ import { classifyTicketEntries, type ScannedTicketEntry } from "../shared/ticket
 import type { AuditCitationIssue, DocAuditResult, DocFile, LinkTo, ManifestFile, NameIn, OpenTaskItem, Project, SchemaDriftItem, Settings, UndocumentedSchemaRef, WorkspaceDocIssue } from "../shared/protocol";
 import { workspaceDir } from "./paths";
 import { isLocalModelRef } from "./agent";
-import { assertPathInsideRoot, fileKey, foldsCase, foldVolume, isDotGitSegment, isGitMetadataPath, isPathInsideRoot, markProcessOwnWrite, withSep, WorkspaceFiles } from "./workspace";
+import { assertPathInsideRoot, fileKey, foldsCase, foldVolume, isDotGitSegment, isGitMetadataPath, isPathInsideRoot, markProcessOwnWrite, resolveRealPath, withSep, WorkspaceFiles } from "./workspace";
 
 export const PROJECT_FILE = "project.toml";
 export const DOC_LIMIT = 500;
@@ -2667,10 +2667,12 @@ export async function docAudit(
 
 	// Second pass: verify `#heading` fragment anchors on Markdown links and `[[doc#Heading]]` wikilinks,
 	// AND verify `#L10-L20` code citations across all workspace project docs (case-insensitive, uncapped).
+	const resolvedRoot = resolve(root);
+	const realRoot = resolveRealPath(resolvedRoot);
 	const targetReadCache = new Map<string, string | null>();
 	const readTarget = async (targetPath: string): Promise<string | null> => {
 		const f = fold(targetPath);
-		if (!isInsideWorkspace(root, targetPath)) {
+		if (!isInsideWorkspace(root, targetPath) || isGitMetadataPath(resolvedRoot, realRoot, targetPath)) {
 			targetReadCache.set(f, null);
 			return null;
 		}

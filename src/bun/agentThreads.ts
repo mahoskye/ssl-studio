@@ -47,6 +47,22 @@ function decodeBlob(encoding: string, data: Uint8Array): string {
 	return Buffer.from(data).toString("utf8");
 }
 
+function sanitizeThreadTurnMeta(raw: unknown): AgentThreadEntryRecord["turn"] | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const obj = raw as Record<string, unknown>;
+	const out: NonNullable<AgentThreadEntryRecord["turn"]> = {};
+	if (Object.hasOwn(obj, "ticket") && typeof obj.ticket === "string" && obj.ticket.trim()) {
+		out.ticket = obj.ticket.trim().slice(0, 128);
+	}
+	if (Object.hasOwn(obj, "codePath") && typeof obj.codePath === "string" && obj.codePath.trim()) {
+		out.codePath = obj.codePath.trim().slice(0, 4096);
+	}
+	if (Object.hasOwn(obj, "isCatalogPrompt") && typeof obj.isCatalogPrompt === "boolean") {
+		out.isCatalogPrompt = obj.isCatalogPrompt;
+	}
+	return Object.keys(out).length ? out : undefined;
+}
+
 export function clampEntryText(text: string, maxBytes = MAX_ENTRY_BYTES): string {
 	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
 	const suffix = "\n… (truncated)";
@@ -352,8 +368,7 @@ export class AgentThreadsStore {
 				let turn: AgentThreadEntryRecord["turn"];
 				if (er.turn_json) {
 					try {
-						const parsed = JSON.parse(er.turn_json);
-						if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) turn = parsed;
+						turn = sanitizeThreadTurnMeta(JSON.parse(er.turn_json));
 					} catch {
 						// Ignore malformed turn metadata.
 					}
@@ -485,6 +500,7 @@ export class AgentThreadsStore {
 				blob.encoding,
 				blob.data,
 			);
+			const safeTurn = sanitizeThreadTurnMeta(e.turn);
 			db.query(
 				`INSERT INTO entries (thread_id, seq, role, blob_sha256, meta, turn_json, tokens_in, tokens_out, cost, created_at)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -494,7 +510,7 @@ export class AgentThreadsStore {
 				e.role,
 				blob.sha256,
 				e.meta ?? null,
-				e.turn ? JSON.stringify(e.turn) : null,
+				safeTurn ? JSON.stringify(safeTurn) : null,
 				typeof e.tokensIn === "number" ? e.tokensIn : null,
 				typeof e.tokensOut === "number" ? e.tokensOut : null,
 				typeof e.cost === "number" ? e.cost : null,
@@ -715,6 +731,15 @@ export class AgentThreadsStore {
 										"INSERT OR IGNORE INTO blobs (sha256, raw_bytes, stored_bytes, encoding, data) VALUES (?, ?, ?, ?, ?)",
 									)
 									.run(er.blob_sha256, er.raw_bytes, er.stored_bytes, er.encoding, er.data);
+								let safeTurnJson: string | null = null;
+								if (er.turn_json) {
+									try {
+										const cleaned = sanitizeThreadTurnMeta(JSON.parse(er.turn_json));
+										if (cleaned) safeTurnJson = JSON.stringify(cleaned);
+									} catch {
+										// Drop malformed turn metadata during migration.
+									}
+								}
 								dstDb
 									.query(
 										`INSERT INTO entries (thread_id, seq, role, blob_sha256, meta, turn_json, tokens_in, tokens_out, cost, created_at)
@@ -726,7 +751,7 @@ export class AgentThreadsStore {
 										er.role,
 										er.blob_sha256,
 										er.meta,
-										er.turn_json,
+										safeTurnJson,
 										er.tokens_in,
 										er.tokens_out,
 										er.cost,

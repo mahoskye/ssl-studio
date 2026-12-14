@@ -387,8 +387,13 @@ export class WorkspaceCollection {
 		}
 	}
 
-	read(path: string): Promise<FileText> {
-		return this.ownerOf(path).files.read(path);
+	async read(path: string): Promise<FileText> {
+		if (this._closed) throw new Error("Workspace closed or changed.");
+		const full = this.assertNotGitMetadata(path, "read");
+		return this.ownerOf(full).files.read(full, () => {
+			if (this._closed) throw new Error("Workspace closed or changed.");
+			this.assertNotGitMetadata(full, "read");
+		});
 	}
 
 	async image(path: string) {
@@ -910,7 +915,12 @@ export class WorkspaceCollection {
 		});
 	}
 
-	saveWorkspaceAs(targetFilePath: string, workspaceSettings?: Partial<Settings>, check?: () => void): Promise<string> {
+	saveWorkspaceAs(
+		targetFilePath: string,
+		workspaceSettings?: Partial<Settings>,
+		check?: () => void,
+		beforeCommit?: (resolvedFile: string) => Promise<{ commit?: () => void; cleanup?: () => void } | void> | { commit?: () => void; cleanup?: () => void } | void,
+	): Promise<string> {
 		return this.serializeMutation(async () => {
 			const resolvedFile = this.assertWorkspaceFileWritable(targetFilePath, "save", false, check);
 			const parentDir = dirname(resolvedFile);
@@ -940,15 +950,36 @@ export class WorkspaceCollection {
 					}
 				}
 				this.assertWorkspaceFileWritable(resolvedFile, "save", false, check);
+				const prevRawPaths = new Map(this._rawPaths);
 				// Clear cached rawPaths so relative paths compute freshly against the new file directory.
 				this._rawPaths.clear();
-				const text = serializeWorkspaceFile(resolvedFile, this.toWorkspace().folders!, settingsToWrite, {
-					extras: this._extras,
-					folderExtrasByKey: this._folderExtras,
-				});
-				markProcessOwnWrite(resolvedFile);
-				await atomicWrite(resolvedFile, text, "shared", "and save the workspace again");
-				this._workspaceFile = resolvedFile;
+				let prepared: { commit?: () => void; cleanup?: () => void } | void = undefined;
+				let committed = false;
+				try {
+					const text = serializeWorkspaceFile(resolvedFile, this.toWorkspace().folders!, settingsToWrite, {
+						extras: this._extras,
+						folderExtrasByKey: this._folderExtras,
+					});
+					markProcessOwnWrite(resolvedFile);
+					await atomicWrite(resolvedFile, text, "shared", "and save the workspace again");
+					// Run caller's async pre-commit work (recent list, debug/thread SQLite migrations)
+					// BEFORE flipping `this._workspaceFile` so concurrent reads against the old workspace key
+					// never observe premature `[]` / `null` before `workspaceChanged` emits (C3-P9-01).
+					if (beforeCommit) prepared = await beforeCommit(resolvedFile);
+					if (this._closed) throw new Error("Workspace closed or changed.");
+					check?.();
+					// Single synchronous commit turn: flip `_workspaceFile` and run caller's synchronous store-swap + emit.
+					this._workspaceFile = resolvedFile;
+					committed = true;
+					prepared?.commit?.();
+				} catch (err) {
+					if (!committed) {
+						prepared?.cleanup?.();
+						this._rawPaths.clear();
+						for (const [k, v] of prevRawPaths) this._rawPaths.set(k, v);
+					}
+					throw err;
+				}
 			});
 			return resolvedFile;
 		});

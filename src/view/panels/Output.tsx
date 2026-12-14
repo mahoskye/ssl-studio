@@ -1,7 +1,7 @@
 // VS Code-aligned Output panel: channel selector dropdown (All Channels,
 // SSL Studio, STARLIMS Language Server, Agent & MCP, Git, Documents & Audit),
 // Clear Output, Auto-Scroll Lock, Word Wrap, Copy Output, and ADR 0050 filtering.
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import {
 	countOutputByChannel,
 	DEFAULT_OUTPUT_LEVEL_FILTER,
@@ -20,10 +20,15 @@ import {
 	type OutputLevelFilter,
 } from "../../shared/outputChannels";
 import { recall, remember } from "../graph/canvas";
-import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
+import { FilterBox, filterKey, filterMenuItem, filterShortcutLabel, filterToggle } from "../FilterBox";
+import { isMacPlatform } from "../keys";
 import { Icon } from "../Icon";
 import { Menu } from "../Menu";
 import { clearOutput, state } from "../state";
+
+/** Platform-aware tooltip for the Output filter & options funnel button (`Cmd+F` on macOS, `Ctrl+F` elsewhere). */
+export const outputFilterButtonTitle = (mac = isMacPlatform()): string =>
+	`Filter Output, word wrap, timestamps, or copy (${filterShortcutLabel(mac)})`;
 
 /** How far from its end, in pixels, the Output still counts as showing it. */
 const NEAR_END = 40;
@@ -176,7 +181,7 @@ export function OutputHeaderActions() {
 				floating
 				class={isOutputFiltering() ? "bottom-action docs-filter-menu on" : "bottom-action docs-filter-menu"}
 				label={isOutputFiltering() ? "Filter Output: a filter is on" : "Filter Output"}
-				title="Filter Output, word wrap, timestamps, or copy (Ctrl+F)"
+				title={outputFilterButtonTitle()}
 				items={() => [
 					filterMenuItem(outputFilterBox, undefined, "Filter Output…"),
 					"separator",
@@ -204,6 +209,10 @@ export function OutputHeaderActions() {
 
 export function Output() {
 	let box: HTMLDivElement | undefined;
+	let disposed = false;
+	onCleanup(() => {
+		disposed = true;
+	});
 	// A new line is followed while the view is at the end (unless scroll-locked).
 	const end = endFollower();
 
@@ -234,7 +243,7 @@ export function Output() {
 			}
 			if (!locked && box && end.following()) {
 				queueMicrotask(() => {
-					if (box && !scrollLocked()) box.scrollTop = box.scrollHeight;
+					if (!disposed && box?.isConnected && !scrollLocked()) box.scrollTop = box.scrollHeight;
 				});
 			}
 		},

@@ -1,6 +1,7 @@
 // Pure shared terminal types, resize guards, keyboard-yield rules, and
 // 27-theme WCAG AA xterm.js palette synthesis (no DOM or Node imports).
 import { contrast, luminance, TEXT } from "./contrast";
+import { parseSafeHttpUrl } from "./safeUrl";
 
 export type TerminalProfile = {
 	id: string;
@@ -247,27 +248,32 @@ export function normalizePipedTerminalInput(data: string): string {
 	return data.replace(/\r\n|\r/g, "\n");
 }
 
-const STRIPPED_TERMINAL_ENV_KEYS = new Set([
-	"OPENCODE_SERVER_PASSWORD",
-	"OPENCODE_PASSWORD",
-	"OPENCODE_CONFIG_CONTENT",
-]);
+/** Maximum length of a terminal display title after stripping C0/C1 controls (C3-D5). */
+export const MAX_TERMINAL_TITLE_CHARS = 120;
 
-/** Builds a clean shell environment: preserves user env, strips sensitive IDE secrets/selftest flags, and sets terminal metadata. */
+/** Strips C0/DEL/C1 control characters and caps terminal titles to safe printable text (C3-D5). */
+export function sanitizeTerminalTitle(title: unknown, fallback: string): string {
+	if (typeof title !== "string") return fallback;
+	const cleaned = title.replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim().slice(0, MAX_TERMINAL_TITLE_CHARS);
+	return cleaned || fallback;
+}
+
+/** Builds a clean shell environment: preserves user env, case-insensitively strips OPENCODE_* / SSL_STUDIO_* secrets & flags (C3-D2), and sets terminal metadata. */
 export function sanitizeTerminalEnv(
 	rawEnv: Record<string, string | undefined>,
 	platform: NodeJS.Platform = typeof process !== "undefined" ? process.platform : "linux",
 ): Record<string, string> {
 	const env: Record<string, string> = {};
 	for (const [k, v] of Object.entries(rawEnv)) {
-		if (typeof v !== "string") continue;
-		if (STRIPPED_TERMINAL_ENV_KEYS.has(k) || k.startsWith("SSL_STUDIO_SELFTEST")) continue;
+		if (typeof v !== "string" || k === "__proto__") continue;
+		const upper = k.toUpperCase();
+		if (upper.startsWith("OPENCODE_") || upper.startsWith("SSL_STUDIO_")) continue;
 		env[k] = v;
 	}
 	env.TERM = "xterm-256color";
 	env.COLORTERM = "truecolor";
 	env.TERM_PROGRAM = "SSL Studio";
-	if (!env.LANG && platform !== "win32") env.LANG = "en_US.UTF-8";
+	if (!Object.hasOwn(env, "LANG") && platform !== "win32") env.LANG = "en_US.UTF-8";
 	return env;
 }
 
@@ -276,14 +282,19 @@ export function windowsKillTreeCommand(pid: number): string[] {
 	return ["taskkill", "/PID", String(Math.trunc(pid)), "/T", "/F"];
 }
 
-/** Defense-in-depth URL scheme allowlist for xterm WebLinksAddon clicks. */
-export function isSafeTerminalLink(uri: string): boolean {
-	return typeof uri === "string" && /^https?:\/\//i.test(uri.trim());
+/** Strict HTTP(S) URL validator/normalizer for xterm WebLinksAddon clicks (delegates to parseSafeHttpUrl; C3-D3). */
+export function parseSafeTerminalLink(uri: string): string | null {
+	return parseSafeHttpUrl(uri);
 }
 
-/** Formats a quiet one-line ANSI startup advisory when opening a shell inside a Read-Only workspace folder (ADR 0056). */
+/** Defense-in-depth URL scheme & authority allowlist for xterm WebLinksAddon clicks (C3-D3). */
+export function isSafeTerminalLink(uri: string): boolean {
+	return parseSafeTerminalLink(uri) !== null;
+}
+
+/** Formats a quiet one-line ANSI startup advisory when opening a shell inside a Read-Only workspace folder (ADR 0056, C3-D6). */
 export function formatReadOnlyTerminalAdvisory(folderName: string): string {
-	const safeName = folderName.replace(/[\x00-\x1f\x7f]/g, "").trim() || "this folder";
+	const safeName = (typeof folderName === "string" ? folderName : "").replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim() || "this folder";
 	return `\x1b[2m[Note: "${safeName}" is marked Read-Only in SSL Studio; OS shell commands are not restricted.]\x1b[0m\r\n`;
 }
 

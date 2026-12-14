@@ -787,7 +787,7 @@ describe("Desktop Window, Browser Host Security, Z-Index & 27-Theme Contrast Con
 		expect(outputWrapBlock).toMatch(/\.bottom-bar:has\(\.bottom-output-acts\)\s+\.output-channel-picker\s*\{[^}]*width:\s*auto/);
 		expect(outputWrapBlock).toMatch(/\.bottom-bar:has\(\.bottom-output-acts\)\s+\.output-channel-picker\s*\{[^}]*flex:\s*1 1 0/);
 
-		const termWrapBlock = extractBalancedBlock(css, "@container bottom (max-width: 360px)");
+		const termWrapBlock = extractBalancedBlock(css, "@container bottom (max-width: 580px)");
 		expect(termWrapBlock).toContain(".bottom-bar:has(.bottom-terminal-acts)");
 		expect(termWrapBlock).toContain("flex-wrap: wrap;");
 		expect(termWrapBlock).toMatch(/\.bottom-bar:has\(\.bottom-terminal-acts\)\s+\.bottom-tabs\s*\{[^}]*flex:\s*1 0 100%/);

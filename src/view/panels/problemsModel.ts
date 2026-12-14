@@ -2,6 +2,12 @@
 // helpers for the Problems panel. Always prioritizes the active file at the top
 // with clear delineation from workspace-wide project findings.
 import type { Diagnostic } from "../lsp/session";
+import { redactSecrets } from "../../shared/redact";
+
+/** Maximum diagnostic rows rendered per file in Tree view to keep DOM bounded. */
+export const MAX_PROBLEMS_PER_FILE = 500;
+/** Maximum diagnostic rows rendered in Table view to keep DOM bounded. */
+export const MAX_PROBLEMS_TABLE_ROWS = 1000;
 
 export type ProblemsSourceScope = "all" | "code" | "docs";
 
@@ -299,16 +305,16 @@ export function formatScopedProblemsTooltip(
 	return `Current file (${activeLabel}): ${fmt(activeTally)} · Other project files: ${fmt(projectTally)}`;
 }
 
-/** Formats a diagnostic for the Problems RowMenu Copy actions (`Q2`). */
+/** Formats a diagnostic for the Problems RowMenu Copy actions (`Q2`), redacting secrets. */
 export function formatProblemCopyText(
 	diag: Pick<Diagnostic, "line" | "column" | "message" | "code">,
 	relPath: string,
 	kind: "message" | "full" | "code",
 ): string {
-	if (kind === "code") return diag.code ?? "";
-	if (kind === "message") return diag.message;
+	if (kind === "code") return redactSecrets(diag.code ?? "");
+	if (kind === "message") return redactSecrets(diag.message);
 	const code = diag.code ? ` [${diag.code}]` : "";
-	return `${relPath}:${diag.line}:${diag.column}: ${diag.message}${code}`;
+	return redactSecrets(`${relPath}:${diag.line}:${diag.column}: ${diag.message}${code}`);
 }
 
 /** Toggles one project file URI in the Problems collapsed set. */

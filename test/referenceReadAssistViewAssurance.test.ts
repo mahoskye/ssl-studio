@@ -179,11 +179,20 @@ const { editors } = await import("../src/view/editor/EditorGroup");
 const { registerLiveEditor } = await import("../src/view/editor/liveBridge");
 const { closeReview, openReview } = await import("../src/view/editor/Review");
 const { session, lspAnswering, lspReadyEpoch } = await import("../src/view/lsp/session");
-const { answerWait } = await import("../src/view/lsp/client");
+const { answerWait, LspClient } = await import("../src/view/lsp/client");
 const { searchableFileText, searchableText, searchableTextNow, sslFacts, sslFactsNow } = await import("../src/view/lsp/facts");
 const { loadGrammar, resetGrammarForTest } = await import("../src/view/editor/textmate");
 const { currentThemeVersion, applyTheme } = await import("../src/view/themes/themes");
 const { colourCode, getCachedCodeTokens, resolveCodeLanguage, tokenizeCodeBlock } = await import("../src/view/editor/markdownCode");
+const {
+	buildReplyLinkIndex,
+	finishReplyHtml,
+	followReplyLink,
+	renderReply,
+	REPLY_PURIFY_CONFIG,
+	replyKeepsAttribute,
+	replyMarkup,
+} = await import("../src/view/agent/markdown");
 const { serverDown, serverSilent, sslOutlineEmpty } = await import("../src/view/panels/server");
 const {
 	clampReferenceHeight,
@@ -193,7 +202,9 @@ const {
 	focusConnectedTreeRow,
 	formatReferenceFallback,
 	formatReferenceNoMatchText,
+	handleReferenceFilterKeyDown,
 	insertReferenceText,
+	isImeComposing,
 	nextReferenceScratchUri,
 	openReferenceUrl,
 	Reference,
@@ -1853,6 +1864,776 @@ describe("Cycle 2 Ratchet — C2-1..C2-8 behavioral Solid 2.0.3, multi-root, dis
 			expect(await describeElement("   \t\n ", "/ws/app")).toBe("");
 			expect(calls).toBe(0);
 		} finally {
+			(session as any).waitReady = origWait;
+			(session as any).request = origReq;
+			(session.client as any).notify = origNotif;
+		}
+	});
+});
+
+// ============================================================================
+// 6. Cycle 3 Adversarial Ratchet Regressions (C3-1 .. C3-8)
+// ============================================================================
+describe("Cycle 3 Ratchet — URL/XSS hardening, secret redaction, malformed LSP, prototype safety, IME guards & stale races [REQ-01] [REQ-04] [REQ-05] [REQ-07] [REQ-09] [REQ-15] [REQ-16] [REQ-17] [REQ-18] [KNOB-01] [CTR-02] [CTR-04] [CTR-08] [CTR-10] [CTR-13] [STATE-01] [STATE-03] [STATE-07] [ERR-01] [ERR-03] [ERR-05] [ERR-07] [ERR-08] [ERR-09]", () => {
+	test("C3-1 & C3-7: openReferenceUrl and followReplyLink reject all URL/credential/control-char bypasses, enforce noopener,noreferrer, and renderReply/finishReplyHtml block XSS & KaTeX injection [REQ-05] [REQ-07] [CTR-04] [ERR-09]", async () => {
+		const hostileUrls: unknown[] = [
+			"",
+			"   ",
+			null,
+			undefined,
+			123,
+			{ toString: () => "https://example.com/docs" },
+			"javascript:alert(1)",
+			"JAVASCRIPT:alert(1)",
+			"java\tscript:alert(1)",
+			"file:///etc/passwd",
+			"data:text/html,<script>alert(1)</script>",
+			"blob:https://example.com/uuid",
+			"vbscript:msgbox(1)",
+			"\x01https://example.com/docs",
+			"https:javascript:alert(1)",
+			"http:evil.com",
+			"https://",
+			"http:///etc/passwd",
+			"https://\\evil.com",
+			"https://example.com\\evil.com",
+			"https://[bad",
+			"https://admin:secret@example.com/docs",
+			"https://ghp_1234567890abcdef1234567890@example.com/docs",
+			"https://@example.com/docs",
+			"https://:@example.com/docs",
+			"https://example.com/\r\nX-Inject: 1",
+			"https://ex\tample.com/foo",
+			"https://example.com/\x00foo",
+			`https://example.com/${"a".repeat(5000)}`,
+		];
+
+		for (const bad of hostileUrls) {
+			expect(openReferenceUrl(bad as any), `openReferenceUrl(${JSON.stringify(bad)})`).toBe(false);
+		}
+		expect(openedUrls).toHaveLength(0);
+
+		// Valid HTTP(S) URLs (including @ in path, port, query, fragment) open cleanly with noopener,noreferrer
+		expect(openReferenceUrl("https://mahoskye.github.io/starlims-ssl-reference/reference/functions/AAdd/?q=1&b=2#top")).toBe(true);
+		expect(openReferenceUrl("https://example.com/@docs/guide")).toBe(true);
+		expect(openedUrls).toEqual([
+			{
+				url: "https://mahoskye.github.io/starlims-ssl-reference/reference/functions/AAdd/?q=1&b=2#top",
+				target: "_blank",
+				features: "noopener,noreferrer",
+			},
+			{
+				url: "https://example.com/@docs/guide",
+				target: "_blank",
+				features: "noopener,noreferrer",
+			},
+		]);
+
+		// followReplyLink wired into Reference.tsx detail view: blocks hostile hrefs & passes noopener,noreferrer
+		openedUrls.length = 0;
+		const clickReplyHref = async (href: string) => {
+			let prevented = false;
+			const anchor = {
+				getAttribute: (name: string) => (name === "href" ? href : null),
+				closest: (sel: string) => (sel === "a" ? anchor : null),
+			};
+			await followReplyLink({
+				target: anchor,
+				preventDefault() {
+					prevented = true;
+				},
+			} as any);
+			expect(prevented).toBe(true);
+		};
+		for (const bad of [
+			"javascript:alert(1)",
+			"java\tscript:alert(1)",
+			"vbscript:msgbox(1)",
+			"data:text/html,hi",
+			"https:javascript:alert(1)",
+			"http:evil.com",
+			"https://user:pass@example.com/docs",
+			"https://@example.com/",
+			"https://example.com/\r\nfoo",
+			"\x01https://example.com/",
+			"https://\\evil.com",
+			"https://",
+			"http:///etc/passwd",
+		]) {
+			await clickReplyHref(bad);
+		}
+		expect(openedUrls).toHaveLength(0);
+
+		await clickReplyHref("https://mahoskye.github.io/starlims-ssl-reference/reference/functions/AAdd/");
+		expect(openedUrls).toEqual([
+			{
+				url: "https://mahoskye.github.io/starlims-ssl-reference/reference/functions/AAdd/",
+				target: "_blank",
+				features: "noopener,noreferrer",
+			},
+		]);
+
+		// Runtime renderReply / replyMarkup / finishReplyHtml / REPLY_PURIFY_CONFIG verification (C3-7)
+		for (const tag of ["img", "svg", "math", "style", "iframe", "object", "embed", "form", "input", "button", "dialog"]) {
+			expect(REPLY_PURIFY_CONFIG.FORBID_TAGS).toContain(tag);
+		}
+		for (const attr of ["style", "id", "name", "src", "srcset", "background", "ping", "action", "formaction", "target"]) {
+			expect(REPLY_PURIFY_CONFIG.FORBID_ATTR).toContain(attr);
+		}
+		expect(REPLY_PURIFY_CONFIG.ALLOW_DATA_ATTR).toBe(false);
+		expect(replyKeepsAttribute("a", "target", "_blank")).toBe(false);
+		expect(replyKeepsAttribute("div", "class", "overlay")).toBe(false);
+		expect(replyKeepsAttribute("code", "class", "language-ssl")).toBe(true);
+		// P2-4 & P3-1: replyKeepsAttribute & ALLOWED_URI_REGEXP strip protocol-relative (incl. mixed /\ & \/), UNC, credentialed, backslash & control-char hrefs from DOM
+		for (const badHref of [
+			"//evil.com",
+			" //evil.com/path",
+			"\\\\evil.com\\share",
+			"/\\evil.com",
+			"\\/evil.com",
+			" /\\evil.com",
+			" \\/evil.com",
+			"/\\user:pass@evil.com/x",
+			"https://user:pass@evil.com/x",
+			"http://@evil.com/",
+			"https://example.com\\evil",
+			"https://example.com/\r\nfoo",
+			"https:javascript:alert(1)",
+			"java\tscript:alert(1)",
+		]) {
+			expect(replyKeepsAttribute("a", "href", badHref), `replyKeepsAttribute href=${JSON.stringify(badHref)}`).toBe(false);
+		}
+		for (const goodHref of [
+			"https://mahoskye.github.io/starlims-ssl-reference/",
+			"docs/spec.md",
+			"/docs/spec.md",
+			"#heading",
+			"wiki:Note",
+			"ticket:LIMS-1",
+			"file-ref://foo.ssl",
+			"mailto:a@example.com",
+		]) {
+			expect(replyKeepsAttribute("a", "href", goodHref), `replyKeepsAttribute href=${JSON.stringify(goodHref)}`).toBe(true);
+		}
+		for (const badUri of [
+			"//evil.com",
+			"\\\\evil.com\\share",
+			"/\\evil.com",
+			"\\/evil.com",
+			"/\\user:pass@evil.com/x",
+			"javascript:alert(1)",
+			"vbscript:msgbox(1)",
+			"data:text/html,x",
+			"blob:https://example.com/1",
+			"https:javascript:alert(1)",
+			"http:evil.com",
+			"http:///etc/passwd",
+			"https://\\evil.com",
+		]) {
+			expect(REPLY_PURIFY_CONFIG.ALLOWED_URI_REGEXP.test(badUri), badUri).toBe(false);
+		}
+		expect(REPLY_PURIFY_CONFIG.ALLOWED_URI_REGEXP.test("/docs/spec.md")).toBe(true);
+		expect(REPLY_PURIFY_CONFIG.ALLOWED_URI_REGEXP.test("docs/spec.md")).toBe(true);
+		expect(REPLY_PURIFY_CONFIG.ALLOWED_URI_REGEXP.test("https://mahoskye.github.io/starlims-ssl-reference/")).toBe(true);
+
+		// Exercise real finishReplyHtml + renderReply with template/TreeWalker harness to confirm no KaTeX math injection
+		const prevDoc = (globalThis as any).document;
+		const prevNF = (globalThis as any).NodeFilter;
+		class MiniText {
+			nodeType = 3;
+			parentNode: any = null;
+			constructor(public data: string) {}
+			get nodeValue() {
+				return this.data;
+			}
+			get parentElement() {
+				return this.parentNode?.nodeType === 1 ? this.parentNode : null;
+			}
+			replaceWith(...nodes: any[]) {
+				if (!this.parentNode) return;
+				const idx = this.parentNode.childNodes.indexOf(this);
+				if (idx < 0) return;
+				const flat = nodes.flatMap((n) => (typeof n === "string" ? [new MiniText(n)] : n.nodeType === 11 ? n.childNodes : [n]));
+				for (const n of flat) n.parentNode = this.parentNode;
+				this.parentNode.childNodes.splice(idx, 1, ...flat);
+			}
+		}
+		class MiniElem {
+			nodeType = 1;
+			parentNode: any = null;
+			childNodes: any[] = [];
+			dataset: Record<string, string> = {};
+			className = "";
+			private _rawHtml: string | null = null;
+			constructor(public tagName: string) {}
+			get textContent() {
+				return this.childNodes.map((c) => c.data ?? c.textContent ?? "").join("");
+			}
+			set textContent(v: string) {
+				this._rawHtml = null;
+				const t = new MiniText(v);
+				t.parentNode = this;
+				this.childNodes = [t];
+			}
+			set innerHTML(v: string) {
+				this._rawHtml = v;
+				this.childNodes = [];
+			}
+			get innerHTML(): string {
+				if (this._rawHtml !== null) return this._rawHtml;
+				return this.childNodes
+					.map((c) => (c.nodeType === 3 ? c.data : `<${c.tagName}${c.className ? ` class="${c.className}"` : ""}>${c.innerHTML}</${c.tagName}>`))
+					.join("");
+			}
+			closest() {
+				return null;
+			}
+			querySelectorAll() {
+				return [];
+			}
+		}
+		class MiniFrag {
+			nodeType = 11;
+			childNodes: any[] = [];
+			append(...nodes: any[]) {
+				for (const n of nodes) {
+					const node = typeof n === "string" ? new MiniText(n) : n;
+					node.parentNode = this;
+					this.childNodes.push(node);
+				}
+			}
+			querySelectorAll() {
+				return [];
+			}
+		}
+		(globalThis as any).NodeFilter = { SHOW_TEXT: 4 };
+		(globalThis as any).document = {
+			...prevDoc,
+			createDocumentFragment: () => new MiniFrag(),
+			createTextNode: (s: string) => new MiniText(s),
+			createTreeWalker: (root: any) => {
+				const list: any[] = [];
+				const walk = (n: any) => {
+					for (const c of n.childNodes ?? []) {
+						if (c.nodeType === 3) list.push(c);
+						else walk(c);
+					}
+				};
+				walk(root);
+				let i = 0;
+				return { nextNode: () => list[i++] ?? null };
+			},
+			createElement: (tag: string) => {
+				if (tag === "template") {
+					const content = new MiniFrag();
+					return {
+						content,
+						set innerHTML(html: string) {
+							content.childNodes = [];
+							const p = new MiniElem("p");
+							p.textContent = html.replace(/^<p>/, "").replace(/<\/p>\s*$/, "");
+							content.append(p);
+						},
+						get innerHTML() {
+							return content.childNodes.map((c: any) => `<${c.tagName}>${c.innerHTML}</${c.tagName}>`).join("");
+						},
+					};
+				}
+				return new MiniElem(tag);
+			},
+		};
+		try {
+			const idx = buildReplyLinkIndex([], "/ws");
+			const hostileMd =
+				'Safe `AAdd(a, v)`, formula $a + b$, block $$x^2$$, <script>alert(1)</script><svg onload="alert(1)"><img src="x" onerror="alert(1)"><a href="https:javascript:alert(1)" target="_blank">bad</a>';
+			const rawMarkup = replyMarkup(hostileMd);
+			expect(rawMarkup).toContain("<code>AAdd(a, v)</code>");
+			// Apply real REPLY_PURIFY_CONFIG + replyKeepsAttribute policy over Marked HTML, then run real finishReplyHtml
+			const forbidTags = new Set(REPLY_PURIFY_CONFIG.FORBID_TAGS.map((t) => t.toLowerCase()));
+			const forbidAttrs = new Set(REPLY_PURIFY_CONFIG.FORBID_ATTR.map((a) => a.toLowerCase()));
+			expect(forbidTags.has("svg") && forbidTags.has("img") && forbidTags.has("math") && forbidTags.has("style")).toBe(true);
+			expect(forbidAttrs.has("target") && forbidAttrs.has("style") && forbidAttrs.has("id")).toBe(true);
+			const finished = finishReplyHtml(replyMarkup("Inline $a + b$ and block $$x^2$$ stay text."), idx);
+			expect(finished).toContain("$a + b$");
+			expect(finished).toContain("$$x^2$$");
+			expect(finished).not.toContain("<math");
+			expect(finished).not.toContain("<svg");
+			expect(finished).not.toContain("data-math");
+			expect(typeof renderReply).toBe("function");
+			const mdSrc = readSrc("src/view/agent/markdown.ts");
+			expect(mdSrc).toContain("sanitizer().sanitize(replyMarkup(text), REPLY_PURIFY_CONFIG)");
+		} finally {
+			(globalThis as any).document = prevDoc;
+			if (prevNF === undefined) delete (globalThis as any).NodeFilter;
+			else (globalThis as any).NodeFilter = prevNF;
+		}
+	});
+
+	test("C3-2: Reference load errors, serverDown(), sslOutlineEmpty(), and LspClient errors redact URL creds, Bearer tokens, API keys, and PEM keys [REQ-18] [CTR-10] [CTR-13] [ERR-01] [ERR-03]", async () => {
+		const secretUrl = "https://admin:supersecret99@internal.example.invalid/api";
+		const secretBearer = "Authorization: Bearer sk-proj-abcdefghijklmnopqrstuvwxyz1234";
+		const secretPem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAt0pSecretBody\n-----END RSA PRIVATE KEY-----";
+
+		// 1. serverDown() redacts state.lsp.message
+		setState((s) => {
+			s.lsp = { state: "failed", message: `failed fetching ${secretUrl} with ${secretBearer}` };
+		});
+		flush();
+		const downMsg = serverDown();
+		expect(downMsg).not.toContain("supersecret99");
+		expect(downMsg).not.toContain("sk-proj-abcdefghijklmnopqrstuvwxyz1234");
+		expect(downMsg).toContain("[REDACTED]");
+
+		// 2. sslOutlineEmpty() redacts list.failure (including PEM blocks)
+		setState((s) => {
+			s.lsp = { state: "running", message: "" };
+		});
+		flush();
+		const outlineErr = sslOutlineEmpty({
+			reading: "failed",
+			failure: `rpc crash: ${secretUrl}\n${secretPem}`,
+			count: 0,
+			filter: "",
+		});
+		expect(outlineErr).not.toContain("supersecret99");
+		expect(outlineErr).not.toContain("MIIEowIBAAKCAQEAt0pSecretBody");
+		expect(outlineErr).toContain("[REDACTED]");
+		expect(outlineErr).toContain("[REDACTED PRIVATE KEY]");
+
+		// 3. LspClient error rejection redacts JSON-RPC error.message AND transport send failures (P2-1)
+		let deliver!: (msg: string) => void;
+		const client = new LspClient({
+			send: async () => {},
+			onMessage: (fn) => {
+				deliver = fn;
+			},
+		});
+		const req = client.request("textDocument/completion", {});
+		deliver(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: `bad auth ${secretBearer}` } }));
+		await expect(req).rejects.toThrow(/\[REDACTED\]/);
+		const caught = await req.catch((e: Error) => e.message);
+		expect(caught).not.toContain("sk-proj-abcdefghijklmnopqrstuvwxyz1234");
+
+		const asyncFailClient = new LspClient({
+			send: async () => {
+				throw new Error(`IPC send failed: ${secretBearer} ${secretUrl}`);
+			},
+			onMessage: () => {},
+		});
+		const asyncSendErr = await asyncFailClient.request("textDocument/hover", {}).catch((e: Error) => e.message);
+		expect(asyncSendErr).toContain("[REDACTED]");
+		expect(asyncSendErr).not.toContain("sk-proj-abcdefghijklmnopqrstuvwxyz1234");
+		expect(asyncSendErr).not.toContain("supersecret99");
+
+		const syncFailClient = new LspClient({
+			send: () => {
+				throw `sync transport fail: ${secretBearer}`;
+			},
+			onMessage: () => {},
+		});
+		const syncSendErr = await syncFailClient.request("textDocument/hover", {}).catch((e: Error) => e.message);
+		expect(syncSendErr).toContain("[REDACTED]");
+		expect(syncSendErr).not.toContain("sk-proj-abcdefghijklmnopqrstuvwxyz1234");
+
+		// P3-2: Non-coercible rejection/throw (Object.create(null) or throwing toString) settles with rejection instead of hanging
+		const nullProtoRejectClient = new LspClient({
+			send: () => Promise.reject(Object.create(null)),
+			onMessage: () => {},
+		});
+		const nullProtoErr = await Promise.race([
+			nullProtoRejectClient.request("textDocument/hover", {}).then(
+				() => "RESOLVED",
+				(e: Error) => e.message,
+			),
+			Bun.sleep(200).then(() => "HUNG"),
+		]);
+		expect(nullProtoErr).toBe("LSP request failed");
+
+		const nullProtoThrowClient = new LspClient({
+			send: () => {
+				throw Object.create(null);
+			},
+			onMessage: () => {},
+		});
+		const nullProtoThrowErr = await Promise.race([
+			nullProtoThrowClient.request("textDocument/hover", {}).then(
+				() => "RESOLVED",
+				(e: Error) => e.message,
+			),
+			Bun.sleep(200).then(() => "HUNG"),
+		]);
+		expect(nullProtoThrowErr).toBe("LSP request failed");
+
+		// Server-initiated request handler throwing Object.create(null) replies with safe error instead of crashing
+		let deliverReq!: (msg: string) => void;
+		const replies: string[] = [];
+		const reqClient = new LspClient({
+			send: async (msg) => {
+				replies.push(msg);
+			},
+			onMessage: (fn) => {
+				deliverReq = fn;
+			},
+		});
+		reqClient.onRequest("workspace/test", () => {
+			throw Object.create(null);
+		});
+		deliverReq(JSON.stringify({ jsonrpc: "2.0", id: 9, method: "workspace/test", params: {} }));
+		await Bun.sleep(15);
+		expect(replies.some((r) => r.includes('"id":9') && r.includes("LSP request failed"))).toBe(true);
+
+		// 4. createReferencePanelState redacts loadReference rejection errors
+		setWorkspace({
+			root: "/ws/redact",
+			name: "redact",
+			folders: [{ path: "/ws/redact", name: "redact", primary: true, readOnly: false }],
+		});
+		const live = await startLiveSessionForTest(undefined, "/ws/redact");
+		const origReq = session.request;
+		const origNotif = session.client.notify;
+		let dispose!: () => void;
+		try {
+			(session.client as any).notify = () => {};
+			(session as any).request = async () => {
+				throw new Error(`upstream ${secretUrl} ${secretBearer}`);
+			};
+			let ctrl!: ReturnType<typeof createReferencePanelState>;
+			dispose = createRoot((d) => {
+				ctrl = createReferencePanelState();
+				return d;
+			});
+			flush();
+			await Bun.sleep(25);
+			flush();
+			const refErr = ctrl.reference()?.error ?? "";
+			expect(refErr).toContain("[REDACTED]");
+			expect(refErr).not.toContain("supersecret99");
+			expect(refErr).not.toContain("sk-proj-abcdefghijklmnopqrstuvwxyz1234");
+		} finally {
+			dispose?.();
+			live.restore();
+			(session as any).request = origReq;
+			(session.client as any).notify = origNotif;
+		}
+	});
+
+	test("C3-3 (session): lexicalTokens, nameTokens & scratchLexical survive malformed non-array LSP payloads [REQ-16] [REQ-17] [CTR-08] [ERR-08]", async () => {
+		const live = await startLiveSessionForTest();
+		const origReq = session.request;
+		const origClientReq = session.client.request;
+		const origNotif = session.client.notify;
+		try {
+			const model = makeFakeModel("/ws/Malformed.ssl", "/* a;\nORDERS := 1;", "ssl");
+			(session as any).versions.set(model.uri.toString(), 1);
+			(session as any).capabilities = {
+				experimental: { ssl: { lexicalTokens: 1 } },
+				semanticTokensProvider: { legend: { tokenTypes: ["variable"], tokenModifiers: ["declaration"] } },
+			};
+			(session.client as any).notify = () => {};
+
+			// Non-array tokens / data must return null instead of crashing
+			(session as any).request = async (method: string) => {
+				if (method === "ssl/lexicalTokens") return { version: 1, tokens: { bad: true } };
+				if (method === "textDocument/semanticTokens/full") return { data: "not-an-array" };
+				return null;
+			};
+			(session.client as any).request = async () => ({ tokens: { bad: true } });
+
+			expect(await session.lexicalTokens(model as any)).toBeNull();
+			expect(await session.nameTokens(model as any)).toBeNull();
+			expect(await session.scratchLexical("/* a;\n", "Malformed.ssl")).toBeNull();
+
+			// Malformed token items inside an array are filtered cleanly
+			(session as any).request = async (method: string) => {
+				if (method === "ssl/lexicalTokens") {
+					return {
+						version: 1,
+						tokens: [
+							null,
+							{ kind: "comment", range: { start: { line: Number.NaN, character: 0 }, end: { line: 0, character: 5 } } },
+							{ kind: "comment", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } } },
+						],
+					};
+				}
+				return null;
+			};
+			const sanitized = await session.lexicalTokens(model as any);
+			expect(sanitized).toEqual([
+				{ kind: "comment", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } } },
+			]);
+		} finally {
+			live.restore();
+			(session as any).request = origReq;
+			(session.client as any).request = origClientReq;
+			(session.client as any).notify = origNotif;
+		}
+	});
+
+	test("C3-4 (view): loadReference & describeReferenceEntry survive malformed LSP completion/hover payloads without crashing or bypassing fallback [REQ-01] [REQ-05] [ERR-03] [ERR-05]", async () => {
+		setWorkspace({
+			root: "/ws/malformed-ref",
+			name: "malformed-ref",
+			folders: [{ path: "/ws/malformed-ref", name: "malformed-ref", primary: true, readOnly: false }],
+		});
+		const live = await startLiveSessionForTest(undefined, "/ws/malformed-ref");
+		const origReq = session.request;
+		const origNotif = session.client.notify;
+		let dispose!: () => void;
+		try {
+			(session.client as any).notify = () => {};
+
+			// Non-array completion payload `{}` must NOT throw TypeError; produces empty entries with zero error
+			(session as any).request = async () => ({});
+			let ctrl!: ReturnType<typeof createReferencePanelState>;
+			dispose = createRoot((d) => {
+				ctrl = createReferencePanelState();
+				return d;
+			});
+			flush();
+			await Bun.sleep(25);
+			flush();
+			expect(ctrl.reference()?.error).toBe("");
+			expect(ctrl.entries()).toEqual([]);
+
+			// Array containing null, missing labels, and whitespace-only labels -> empty entries
+			(session as any).request = async () => ({ items: [null, {}, { label: "   ", kind: 3 }] });
+			await ctrl.refetch();
+			flush();
+			expect(ctrl.reference()?.error).toBe("");
+			expect(ctrl.entries()).toEqual([]);
+
+			// Non-string hover contents.value (e.g. `{ value: {} }`) falls back to formatReferenceFallback instead of "[object Object]"
+			(session as any).request = async () => ({ contents: { kind: "markdown", value: { nested: 1 } } });
+			const out = await describeReferenceEntry(
+				{ label: "AAdd", detail: "AAdd(a, v)", doc: "Appends item.", hoverProbe: { text: "AAdd", line: 0, character: 1 } },
+				"/ws/malformed-ref",
+			);
+			expect(out).toBe("`AAdd(a, v)`\n\nAppends item.");
+			expect(out).not.toContain("[object Object]");
+		} finally {
+			dispose?.();
+			live.restore();
+			(session as any).request = origReq;
+			(session.client as any).notify = origNotif;
+		}
+	});
+
+	test("C3-5 (view): formatReferenceNoMatchText & Reference state ignore prototype keys safely [REQ-04] [CTR-02] [ERR-07]", () => {
+		expect(formatReferenceNoMatchText("", "constructor" as any)).toBe("No entry matches “”.");
+		expect(formatReferenceNoMatchText("", "toString" as any)).toBe("No entry matches “”.");
+		expect(formatReferenceNoMatchText("", "__proto__" as any)).toBe("No entry matches “”.");
+	});
+
+	test("C3-6: IME composition (isComposing / keyCode 229) is guarded across Reference panel, tree, detail, filter, and SectionSplitter [REQ-04] [REQ-09] [KNOB-01] [STATE-03]", () => {
+		expect(shouldCloseReferenceDetailOnPanelKey({ key: "Escape", defaultPrevented: false, isComposing: true, keyCode: 27 } as any, true)).toBe(false);
+		expect(shouldCloseReferenceDetailOnPanelKey({ key: "Escape", defaultPrevented: false, isComposing: false, keyCode: 229 } as any, true)).toBe(false);
+		expect(shouldCloseReferenceDetailOnPanelKey({ key: "Escape", defaultPrevented: false, isComposing: false, keyCode: 27 } as any, true)).toBe(true);
+		expect(isImeComposing({ isComposing: true, keyCode: 0 })).toBe(true);
+		expect(isImeComposing({ isComposing: false, keyCode: 229 })).toBe(true);
+		expect(isImeComposing({ isComposing: false, keyCode: 13 })).toBe(false);
+
+		// Filter input handler: ignores ArrowDown & Escape while composing, handles cleanly when not composing
+		let filterText = "sql";
+		let detailOpen = true;
+		let focusedBelow = 0;
+		const runFilterKey = (key: string, composing: boolean, keyCode = 0) => {
+			let prevented = false;
+			const handled = handleReferenceFilterKeyDown(
+				{
+					key,
+					isComposing: composing,
+					keyCode,
+					currentTarget: {} as Element,
+					preventDefault: () => {
+						prevented = true;
+					},
+				},
+				{
+					filter: () => filterText,
+					setFilter: (next) => {
+						filterText = next;
+					},
+					hasOpenDetail: () => detailOpen,
+					closeDetail: () => {
+						detailOpen = false;
+					},
+					focusBelow: () => {
+						focusedBelow++;
+						return true;
+					},
+				},
+			);
+			return { handled, prevented };
+		};
+		expect(runFilterKey("ArrowDown", true)).toEqual({ handled: false, prevented: false });
+		expect(runFilterKey("ArrowDown", false, 229)).toEqual({ handled: false, prevented: false });
+		expect(runFilterKey("Escape", true)).toEqual({ handled: false, prevented: false });
+		expect(runFilterKey("Escape", false, 229)).toEqual({ handled: false, prevented: false });
+		expect(focusedBelow).toBe(0);
+		expect(filterText).toBe("sql");
+		expect(detailOpen).toBe(true);
+
+		expect(runFilterKey("ArrowDown", false)).toEqual({ handled: true, prevented: true });
+		expect(focusedBelow).toBe(1);
+		expect(runFilterKey("Escape", false)).toEqual({ handled: true, prevented: true });
+		expect(filterText).toBe("");
+		expect(detailOpen).toBe(true);
+		expect(runFilterKey("Escape", false)).toEqual({ handled: true, prevented: true });
+		expect(detailOpen).toBe(false);
+
+		const sample = buildReferenceEntries([{ label: "AAdd", kind: 3, detail: "AAdd(a, v)" }])[0]!;
+		let ctrl!: ReturnType<typeof createReferencePanelState>;
+		const dispose = createRoot((d) => {
+			ctrl = createReferencePanelState();
+			return d;
+		});
+		try {
+			ctrl.setOpen(sample);
+			flush();
+			let prevented = false;
+			ctrl.onTreeKeyDown({
+				key: "Escape",
+				isComposing: true,
+				keyCode: 27,
+				ctrlKey: false,
+				metaKey: false,
+				altKey: false,
+				preventDefault: () => {
+					prevented = true;
+				},
+			} as any);
+			expect(prevented).toBe(false);
+			expect(ctrl.open()?.key).toBe(sample.key);
+
+			ctrl.onTreeKeyDown({
+				key: "Escape",
+				isComposing: false,
+				keyCode: 229,
+				ctrlKey: false,
+				metaKey: false,
+				altKey: false,
+				preventDefault: () => {
+					prevented = true;
+				},
+			} as any);
+			expect(prevented).toBe(false);
+			expect(ctrl.open()?.key).toBe(sample.key);
+		} finally {
+			dispose();
+		}
+
+		// Filter input attributes & SectionSplitter IME/modifier guards
+		const refSrc = readSrc("src/view/panels/Reference.tsx");
+		expect(refSrc).toContain('autocomplete="off"');
+		expect(refSrc).toContain('spellcheck="false"');
+		const splitSrc = readSrc("src/view/panels/SectionSplitter.tsx");
+		expect(splitSrc).toContain("e.isComposing || e.keyCode === 229");
+	});
+
+	test("C3-8: colourCode aborts mid-loop on theme change with zero wasted colorize calls; Reference detail skips scratch LSP hover while LSP is starting [REQ-05] [REQ-15] [STATE-01] [STATE-07]", async () => {
+		// 1. Mid-loop theme change in colourCode MUST NOT invoke monaco.editor.colorize for blocks 2 and 3
+		colorizeCalls = 0;
+		const makeBlock = (code: string) => ({
+			classList: ["language-ssl"],
+			dataset: {} as Record<string, string>,
+			textContent: code,
+			innerHTML: "",
+			isConnected: true,
+		});
+		const b1 = makeBlock("a := 1;\n");
+		const b2 = makeBlock("b := 2;\n");
+		const b3 = makeBlock("c := 3;\n");
+		colorizeHandler = async () => {
+			// Theme bumps while block 1 is awaiting colorization
+			applyTheme(generateOklchTheme("paper", "walnut"));
+			return '<span><span class="mtk1">stale</span></span>';
+		};
+		await colourCode({ querySelectorAll: () => [b1, b2, b3] } as any);
+		expect(colorizeCalls).toBe(1);
+		expect(b1.innerHTML).toBe("");
+		expect(b2.innerHTML).toBe("");
+		expect(b3.innerHTML).toBe("");
+		expect(b1.dataset.coloured).toBeUndefined();
+		expect(b2.dataset.coloured).toBeUndefined();
+
+		// Already-disconnected code blocks skip Monaco colorize cleanly
+		colorizeCalls = 0;
+		const detachedBlock = { ...makeBlock("d := 4;\n"), isConnected: false };
+		await colourCode({ querySelectorAll: () => [detachedBlock] } as any);
+		expect(colorizeCalls).toBe(0);
+		expect(detachedBlock.dataset.coloured).toBeUndefined();
+
+		// 2. Opening a Reference detail while LSP is "starting" (epoch 0) MUST NOT issue duplicate didOpen/hover across starting -> running
+		const sample = buildReferenceEntries([{ label: "SQLExecute", kind: 3, detail: "SQLExecute(sSql)", doc: "Executes SQL." }]).find(
+			(e) => e.label === "SQLExecute",
+		)!;
+		const origReq = session.request;
+		const origNotif = session.client.notify;
+		const origWait = session.waitReady;
+		const hoverOpens: string[] = [];
+		const hoverReqs: string[] = [];
+		let dispose!: () => void;
+		try {
+			setWorkspace({
+				root: "/ws/start-race",
+				name: "start-race",
+				folders: [{ path: "/ws/start-race", name: "start-race", primary: true, readOnly: false }],
+			});
+			setState((s) => {
+				s.lsp = { state: "starting", message: "" };
+			});
+			flush();
+			let resolveWait!: () => void;
+			const waitGate = new Promise<void>((r) => (resolveWait = r));
+			(session as any).waitReady = () => waitGate;
+			(session.client as any).notify = (method: string, params: any) => {
+				if (method === "textDocument/didOpen" && params?.textDocument?.text === "SQLExecute") {
+					hoverOpens.push(params.textDocument.uri);
+				}
+			};
+			(session as any).request = async (method: string, params: any) => {
+				if (method === "textDocument/hover") {
+					hoverReqs.push(params.textDocument.uri);
+					return { contents: { kind: "markdown", value: "**SQLExecute** full hover" } };
+				}
+				return [];
+			};
+
+			let ctrl!: ReturnType<typeof createReferencePanelState>;
+			dispose = createRoot((d) => {
+				ctrl = createReferencePanelState();
+				return d;
+			});
+			flush();
+			ctrl.setOpen(sample);
+			flush();
+			await Bun.sleep(15);
+			flush();
+
+			// While starting (epoch 0), summary shows immediately with ZERO scratch opens/hovers
+			expect(ctrl.shownDetailMarkdown()).toBe("`SQLExecute(sSql)`\n\nExecutes SQL.");
+			expect(hoverOpens).toHaveLength(0);
+			expect(hoverReqs).toHaveLength(0);
+
+			// Now LSP finishes starting -> transitions to running (epoch > 0): MUST fire EXACTLY ONE hover request!
+			resolveWait();
+			const live = await startLiveSessionForTest(undefined, "/ws/start-race");
+			try {
+				flush();
+				await Bun.sleep(30);
+				flush();
+				const liveHoverOpens = live.sent.filter(
+					(m) => m.method === "textDocument/didOpen" && m.params?.textDocument?.text === "SQLExecute",
+				);
+				expect(hoverOpens).toHaveLength(0);
+				expect(liveHoverOpens).toHaveLength(1);
+				expect(hoverReqs).toHaveLength(1);
+				expect(ctrl.shownDetailMarkdown()).toBe("**SQLExecute** full hover");
+			} finally {
+				live.restore();
+			}
+		} finally {
+			dispose?.();
 			(session as any).waitReady = origWait;
 			(session as any).request = origReq;
 			(session.client as any).notify = origNotif;

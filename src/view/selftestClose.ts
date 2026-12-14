@@ -12,6 +12,7 @@
 // Each stage is written to the report, which the runner reads while this runs.
 import { backend } from "./backend";
 import { monaco } from "./editor/monaco";
+import { redactSecrets } from "../shared/redact";
 import { activePath, documents, newUntitled, openFile, save, setDocumentLanguage, state, unsavedPaths } from "./state";
 
 /** The line the first edit adds: kept as it is typed, a second after. */
@@ -74,7 +75,12 @@ export async function selftestClose() {
 	} catch (e: any) {
 		clearInterval(watch);
 		// With what the app had to say, and what was on screen: a step that did not come back is waiting on one of them.
-		await note("failed", { error: `${e?.message ?? e}\n${e?.stack ?? ""}`, lsp: state.lsp.state, output: state.output.slice(-12), onScreen: dialog()?.textContent ?? null });
+		await note("failed", {
+			error: redactSecrets(`${e?.message ?? e}\n${e?.stack ?? ""}`),
+			lsp: state.lsp.state,
+			output: state.output.slice(-12).map((line) => redactSecrets(String(line))),
+			onScreen: dialog()?.textContent ? redactSecrets(dialog()!.textContent!) : null,
+		});
 	}
 }
 

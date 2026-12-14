@@ -1,5 +1,6 @@
 // One sentence, for every panel that shows what the language server knows,
 // on why it has nothing to show and what to do about it.
+import { redactSecrets } from "../../shared/redact";
 import { lspAnswering } from "../lsp/session";
 import { state } from "../state";
 
@@ -8,7 +9,8 @@ export function serverDown(): string {
 	const now = state.lsp.state;
 	if (now === "running") return "";
 	if (now === "starting" || now === "restarting") return "The language server is starting.";
-	return `The language server ${now === "failed" ? "has failed" : "is not running"}${state.lsp.message ? ` (${state.lsp.message})` : ""}. Click “LSP” in the status bar to restart it.`;
+	const detail = state.lsp.message ? redactSecrets(state.lsp.message) : "";
+	return `The language server ${now === "failed" ? "has failed" : "is not running"}${detail ? ` (${detail})` : ""}. Click “LSP” in the status bar to restart it.`;
 }
 
 /**
@@ -28,7 +30,7 @@ export function sslOutlineEmpty(list: { reading: "idle" | "reading" | "read" | "
 	// A list read before the silence stays: with rows that the filter hides, it is the filter that is spoken of.
 	const server = serverDown() || (list.count ? "" : serverSilent());
 	if (server) return `${server} This file's outline comes from it.`;
-	if (list.reading === "failed") return `The language server could not list this file's outline: ${list.failure}`;
+	if (list.reading === "failed") return `The language server could not list this file's outline: ${redactSecrets(list.failure)}`;
 	if (list.reading !== "read") return "Reading this file's outline…";
 	if (!list.count) return list.compact ? "No regions or procedures yet." : "This file has no regions, procedures or public variables yet.";
 	return `Nothing here matches “${list.filter}”. Clear the filter to see everything.`;

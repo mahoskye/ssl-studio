@@ -530,8 +530,12 @@ export class WorkspaceFiles {
 	 * A file's text, read as what the file is written in. A picture, or other bytes that are not text, is not read
 	 * as text: it comes back with no text, and says what it is.
 	 */
-	async read(path: string): Promise<FileText> {
+	async read(path: string, check?: () => void): Promise<FileText> {
+		check?.();
 		const full = this.inside(path);
+		if (isGitMetadataPath(this.root, this.realRoot, full)) {
+			throw new Error("cannot read Git repository metadata (.git)");
+		}
 		try {
 			const st = statSync(full);
 			if (!st.isFile()) {
@@ -544,6 +548,10 @@ export class WorkspaceFiles {
 			if (image) return { path: full, text: "", mtime, binary: { size: st.size, image } };
 			const file = Bun.file(full);
 			const sniff = new Uint8Array(await file.slice(0, SNIFF_BYTES).arrayBuffer());
+			check?.();
+			if (isGitMetadataPath(this.root, this.realRoot, full)) {
+				throw new Error("cannot read Git repository metadata (.git)");
+			}
 			if (looksBinary(sniff, true)) return { path: full, text: "", mtime, binary: { size: st.size } };
 			// Asked of the file's size before any more of it is read: a text of gigabytes (a dump, a log) was read whole
 			// into memory and handed to the window, which could not hold it either.
@@ -553,6 +561,10 @@ export class WorkspaceFiles {
 				throw err;
 			}
 			const bytes = st.size <= SNIFF_BYTES && sniff.length === st.size ? sniff : new Uint8Array(await file.arrayBuffer());
+			check?.();
+			if (isGitMetadataPath(this.root, this.realRoot, full)) {
+				throw new Error("cannot read Git repository metadata (.git)");
+			}
 			const { text, encoding } = decode(bytes);
 			return { path: full, text, mtime, encoding };
 		} catch (e: any) {

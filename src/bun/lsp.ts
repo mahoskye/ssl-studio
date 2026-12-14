@@ -1,7 +1,8 @@
 // Owns the starlims-lsp process for the open workspace: start, pipe
 // messages, restart on crash (ARCHITECTURE, "Language features").
 import type { Subprocess } from "bun";
-import { splitLogLines } from "../shared/outputChannels";
+import { createRedactedLineStream } from "../shared/outputChannels";
+import { redactSecrets } from "../shared/redact";
 import type { LspState } from "../shared/protocol";
 import { createFrameReader, frame } from "./frames";
 import { lspCommand, verbatim } from "./tools";
@@ -130,7 +131,7 @@ export class LspProcess {
 			trees.set(proc, { command, how: this.treeKill });
 		} catch (err: any) {
 			this.proc = undefined;
-			const msg = String(err?.message ?? err).slice(-500);
+			const msg = redactSecrets(String(err?.message ?? err)).slice(-500);
 			this.lastError = msg;
 			this.onState({ state: "failed", message: `Failed to start starlims-lsp: ${msg}`.trim() });
 			return;
@@ -141,7 +142,7 @@ export class LspProcess {
 			try {
 				this.onMessage(body);
 			} catch (err: any) {
-				if (proc === this.proc && !this.stopping) this.lastError = String(err?.message ?? err).slice(-500);
+				if (proc === this.proc && !this.stopping) this.lastError = redactSecrets(String(err?.message ?? err)).slice(-500);
 			}
 		});
 		const stdout = proc.stdout.getReader();
@@ -159,59 +160,55 @@ export class LspProcess {
 					try {
 						read(chunk);
 					} catch (err: any) {
-						if (proc === this.proc && !this.stopping) this.lastError = String(err?.message ?? err).slice(-500);
+						if (proc === this.proc && !this.stopping) this.lastError = redactSecrets(String(err?.message ?? err)).slice(-500);
 					}
 				}
 			} catch {
 				// Stream closed on process exit/stop.
 			}
 		})();
-		(async () => {
+		const stderrDone = (async () => {
 			try {
-				// The server logs to stderr; keep the tail for crash messages and stream lines to Output.
+				// Shared stateful PEM-suppressing & secret-redacting line stream: keeps lastError strictly from redacted lines.
 				const decoder = new TextDecoder();
-				let carry = "";
+				const stream = createRedactedLineStream({
+					maxTailChars: 500,
+					onLine: (line) => {
+						if (proc !== this.proc || this.stopping) return;
+						this.lastError = stream.tail();
+						this.onStderr?.(line);
+					},
+				});
 				for (;;) {
 					const { value: chunk, done } = await stderr.read();
 					if (done || proc !== this.proc || this.stopping) break;
-					const text = decoder.decode(chunk, { stream: true });
-					if (text.trim()) {
-						this.lastError = (this.lastError + text).slice(-500);
-					}
-					if (this.onStderr) {
-						const combined = carry + text;
-						const lastNl = Math.max(combined.lastIndexOf("\n"), combined.lastIndexOf("\r"));
-						if (lastNl >= 0) {
-							for (const line of splitLogLines(combined.slice(0, lastNl + 1))) this.onStderr(line);
-							carry = combined.slice(lastNl + 1);
-						} else if (combined.length > 4096) {
-							for (const line of splitLogLines(combined)) this.onStderr(line);
-							carry = "";
-						} else {
-							carry = combined;
-						}
-					}
+					stream.push(decoder.decode(chunk, { stream: true }));
 				}
-				if (this.onStderr && carry.trim()) {
-					for (const line of splitLogLines(carry)) this.onStderr(line);
+				if (proc === this.proc && !this.stopping) {
+					const tail = decoder.decode();
+					if (tail) stream.push(tail);
+					stream.flush();
 				}
 			} catch {
 				// Stream closed on process exit/stop.
 			}
 		})();
-		proc.exited.then((code) => this.exited(proc, code));
+		proc.exited.then((code) => void this.exited(proc, code, stderrDone));
 		this.onState({ state: "running" });
 	}
 
 	private lastError = "";
 	private release?: () => void;
 
-	private exited(proc: Subprocess, code: number | null) {
+	private async exited(proc: Subprocess, code: number | null, stderrDone: Promise<void>) {
 		if (proc !== this.proc || this.stopping) return;
 		const now = Date.now();
 		this.crashes = [...this.crashes.filter((t) => now - t < RESTART_WINDOW_MS), now];
 		if (this.crashes.length > MAX_RESTARTS) {
-			const errorTail = this.lastError.trim();
+			// Allow final buffered stderr chunk to flush through the redacting line stream before cancelling readers.
+			await Promise.race([stderrDone, Bun.sleep(50)]);
+			if (proc !== this.proc || this.stopping) return;
+			const errorTail = redactSecrets(this.lastError.trim());
 			this.proc = undefined;
 			this.release?.();
 			this.release = undefined;
@@ -251,7 +248,7 @@ export class LspProcess {
 			const written = this.proc.stdin.write(frame(message));
 			if (written && typeof (written as any).catch === "function") (written as Promise<unknown>).catch(() => {});
 		} catch (err: any) {
-			if (!this.stopping) this.lastError = String(err?.message ?? err).slice(-500);
+			if (!this.stopping) this.lastError = redactSecrets(String(err?.message ?? err)).slice(-500);
 		}
 	}
 

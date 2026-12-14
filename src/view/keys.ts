@@ -93,12 +93,21 @@ function parse(name: string): Parsed {
 	return out;
 }
 
-const KEY_LABELS: Record<string, string> = { pagedown: "PageDown", pageup: "PageUp", arrowup: "Up", arrowdown: "Down", arrowleft: "Left", arrowright: "Right", escape: "Esc", space: "Space" };
+const KEY_LABELS: Record<string, string> = Object.assign(Object.create(null), {
+	pagedown: "PageDown",
+	pageup: "PageUp",
+	arrowup: "Up",
+	arrowdown: "Down",
+	arrowleft: "Left",
+	arrowright: "Right",
+	escape: "Esc",
+	space: "Space",
+});
 
 /** "ctrl+shift+p" as it is shown: "Ctrl+Shift+P". */
 export function displayKey(name: string): string {
 	const p = parse(name);
-	const key = KEY_LABELS[p.key] ?? p.key.charAt(0).toUpperCase() + p.key.slice(1);
+	const key = Object.hasOwn(KEY_LABELS, p.key) ? KEY_LABELS[p.key]! : p.key.charAt(0).toUpperCase() + p.key.slice(1);
 	return `${p.cmd ? "Cmd+" : ""}${p.ctrl ? "Ctrl+" : ""}${p.alt ? "Alt+" : ""}${p.shift ? "Shift+" : ""}${key}`;
 }
 
@@ -261,10 +270,14 @@ export function bindable(name: string): { ok: true } | { ok: false; why: string 
 
 /** The defaults with the user's overrides applied; an override of "" unbinds a default. */
 export function effectiveKeys(defaults: Record<string, string>, overrides: Record<string, string> = {}): Record<string, string> {
-	const map: Record<string, string> = { ...defaults };
+	const map: Record<string, string> = Object.create(null);
+	for (const [key, id] of Object.entries(defaults)) {
+		if (id) map[key] = id;
+	}
 	for (const [key, id] of Object.entries(overrides)) {
-		if (id) map[key.toLowerCase()] = id;
-		else delete map[key.toLowerCase()];
+		const lower = key.toLowerCase();
+		if (id) map[lower] = id;
+		else delete map[lower];
 	}
 	return map;
 }
@@ -277,7 +290,8 @@ export const keysOf = (id: string, map: Record<string, string>): string[] =>
 
 /** The command a key runs now, other than `id` itself: what a rebind would take the key from. */
 export function conflict(key: string, id: string, map: Record<string, string>): string | undefined {
-	const owner = map[key.toLowerCase()];
+	const lower = key.toLowerCase();
+	const owner = Object.hasOwn(map, lower) ? map[lower] : undefined;
 	return owner && owner !== id ? owner : undefined;
 }
 
@@ -286,7 +300,7 @@ function normalized(overrides: Record<string, string>) {
 }
 
 function release(next: Record<string, string>, defaults: Record<string, string>, key: string) {
-	if (defaults[key]) next[key] = "";
+	if (Object.hasOwn(defaults, key) && defaults[key]) next[key] = "";
 	else delete next[key];
 }
 
@@ -304,7 +318,7 @@ export function unbind(defaults: Record<string, string>, overrides: Record<strin
 export function rebind(defaults: Record<string, string>, overrides: Record<string, string>, id: string, key: string): Record<string, string> {
 	key = key.toLowerCase();
 	const next = unbind(defaults, overrides, id);
-	if (defaults[key] === id) delete next[key];
+	if (Object.hasOwn(defaults, key) && defaults[key] === id) delete next[key];
 	else next[key] = id;
 	return next;
 }

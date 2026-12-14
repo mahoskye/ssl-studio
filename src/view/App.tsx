@@ -9,6 +9,7 @@ import { backend } from "./backend";
 import { docAuditData } from "./docAudit";
 import { Dialogs } from "./dialogs";
 import { RowMenu } from "./panels/RowMenu";
+import { handleTablistKeyDown } from "./panels/Rows";
 import { review, ReviewView } from "./editor/Review";
 import { RegionBoundary } from "./RegionBoundary";
 import { CenterTabStrip } from "./editor/CenterTabStrip";
@@ -986,7 +987,25 @@ export function App() {
 								if (!(e.target as HTMLElement).closest("button, select, input")) setState((s) => { s.bottomMaximized = !s.bottomMaximized; });
 							}}
 						>
-							<div class="bottom-tabs" role="tablist" aria-label="Bottom panel">
+							<div
+								class="bottom-tabs"
+								role="tablist"
+								aria-label="Bottom panel"
+								onKeyDown={(e) => {
+									const tabs = ["problems", "output", "terminal", "debug"] as const;
+									handleTablistKeyDown(
+										e,
+										tabs,
+										state.bottomView,
+										(next) => setState((s) => { s.bottomView = next; }),
+										(next) => {
+											const host = e.currentTarget;
+											const idx = tabs.indexOf(next);
+											host.querySelectorAll<HTMLButtonElement>('[role="tab"]')[idx]?.focus();
+										},
+									);
+								}}
+							>
 								<button
 									role="tab"
 									aria-selected={state.bottomView === "problems" ? "true" : "false"}

@@ -58,12 +58,30 @@ export function requestClose(windowId: number): boolean {
 	}
 }
 
+/** Builds the interpolation-free command to locate windows matching `title` (C3-D12). */
+export function windowsTitledCommand(title: string, platform: NodeJS.Platform = process.platform): {
+	cmd: string[];
+	env?: Record<string, string>;
+} {
+	if (platform === "win32") {
+		return {
+			cmd: [
+				"powershell.exe",
+				"-NoProfile",
+				"-Command",
+				"Get-Process | Where-Object { $_.MainWindowTitle -eq $env:SSL_STUDIO_WINDOW_TITLE } | ForEach-Object { $_.Id }",
+			],
+			env: { SSL_STUDIO_WINDOW_TITLE: title },
+		};
+	}
+	return {
+		cmd: ["xdotool", "search", "--name", `^${escapeWindowTitleRegex(title)}$`],
+	};
+}
+
 /** The ids of the windows with this exact title. */
 export function windowsTitled(title: string): number[] {
-	if (WINDOWS) {
-		const ids = powershell(`Get-Process | Where-Object { $_.MainWindowTitle -eq '${title.replace(/'/g, "''")}' } | ForEach-Object { $_.Id }`);
-		return ids.split(/\r?\n/).map(Number).filter(Boolean);
-	}
-	const found = Bun.spawnSync(["xdotool", "search", "--name", `^${escapeWindowTitleRegex(title)}$`]);
-	return found.stdout.toString().split("\n").map(Number).filter(Boolean);
+	const { cmd, env } = windowsTitledCommand(title);
+	const found = Bun.spawnSync(cmd, env ? { env: { ...process.env, ...env } } : undefined);
+	return found.stdout.toString().split(/\r?\n/).map(Number).filter(Boolean);
 }

@@ -3,7 +3,7 @@
 // (docs/features/integrated-terminal-and-selftest.md).
 // Cross-platform CI safe (Linux, macOS, Windows): cleans up all processes before rmSync.
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { BOUNDARY, contrast, TEXT } from "../src/shared/contrast";
@@ -42,9 +42,9 @@ import {
 	TerminalManager,
 } from "../src/bun/terminal";
 import { startWebHost } from "../src/bun/web";
-import { SELFTEST_XDG_DIRS, selftestEnv, wipeSelftestScratch } from "../scripts/selftest";
+import { SELFTEST_XDG_DIRS, selftestEnv, stopLeftoverAppCommand, wipeSelftestScratch } from "../scripts/selftest";
 import { CLIPBOARD_NOTE, consoleNotes, passOn, readErrBlock, UNEXPLAINED_NOTE } from "../scripts/selftestConsole";
-import { closeUnsupported, escapeWindowTitleRegex, requestClose } from "../scripts/window-close";
+import { closeUnsupported, escapeWindowTitleRegex, requestClose, windowsTitledCommand } from "../scripts/window-close";
 import darkClassic from "../src/view/themes/studio-dark.json";
 import lightClassic from "../src/view/themes/studio-light.json";
 
@@ -52,7 +52,7 @@ const REPO_ROOT = resolve(import.meta.dir, "..");
 const readSrc = (rel: string) => readFileSync(join(REPO_ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 
 function makeTempDir(prefix: string): string {
-	return mkdtempSync(join(tmpdir(), prefix));
+	return realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
 }
 
 function safeRmDir(dir: string): void {
@@ -1313,6 +1313,311 @@ describe("IDE Self-Test Runners & Hygiene (scripts/selftest*.ts, window-close.ts
 			const txt = readSrc(rel);
 			expect(txt, rel).not.toMatch(/\bBAL-\d+\b|analytical\s+balance/i);
 			expect(txt, rel).not.toMatch(/OPENCODE_SERVER_PASSWORD\s*=\s*["'][A-Za-z0-9]{12,}["']/);
+		}
+	});
+});
+
+// ============================================================================
+// Cycle 3 Adversarial QA Ratchets (C3-D1 .. C3-D6, C3-D12)
+// ============================================================================
+describe("Integrated Terminal & Self-Test — Cycle 3 Adversarial Ratchets", () => {
+	test("[REQ-03][REQ-12][CTR-02][ERR-02][ERR-08] C3-D1: terminalCreate, openExternal, and revealInFileManager reject .git, .ssl-studio, symlink targets, relative paths, control chars, and non-strings", async () => {
+		const root = makeTempDir("ssl-c3-d1-");
+		const wsDir = join(root, "ws");
+		const gitDir = join(wsDir, ".git");
+		const hooksDir = join(gitDir, "hooks");
+		const scratchDir = join(wsDir, ".ssl-studio");
+		const dotDotScratchDir = join(wsDir, "..notes", ".ssl-studio");
+		const subDir = join(wsDir, "sub");
+		mkdirSync(hooksDir, { recursive: true });
+		mkdirSync(scratchDir, { recursive: true });
+		mkdirSync(dotDotScratchDir, { recursive: true });
+		mkdirSync(subDir, { recursive: true });
+		const gitHook = join(hooksDir, "pre-commit");
+		const scratchFile = join(scratchDir, "settings.json");
+		const dotDotScratchFile = join(dotDotScratchDir, "settings.json");
+		writeFileSync(gitHook, "#!/bin/sh\necho hi\n");
+		writeFileSync(scratchFile, "{}");
+		writeFileSync(dotDotScratchFile, "{}");
+		const gitLink = join(wsDir, "git-link");
+		const scratchLink = join(wsDir, "scratch-link");
+		const dotDotScratchLink = join(wsDir, "dotdot-scratch-link");
+		let symlinksOk = false;
+		try {
+			symlinkSync(gitDir, gitLink, "dir");
+			symlinkSync(scratchDir, scratchLink, "dir");
+			symlinkSync(dotDotScratchDir, dotDotScratchLink, "dir");
+			symlinksOk = true;
+		} catch {
+			// Symlinks may require elevated privileges on some Windows hosts.
+		}
+
+		const { host } = makeFakeHost({ restrictPaths: true });
+		const be = createBackend(host, wsDir);
+		try {
+			await be.ready;
+
+			// .git (direct & nested) rejected across all 3 RPCs
+			await expect(be.api.terminalCreate({ cwd: gitDir })).rejects.toThrow(/\.git|git/i);
+			await expect(be.api.terminalCreate({ cwd: hooksDir })).rejects.toThrow(/\.git|git/i);
+			await expect(be.api.openExternal(gitHook)).rejects.toThrow(/\.git|git/i);
+			await expect(be.api.revealInFileManager(gitHook)).rejects.toThrow(/\.git|git/i);
+
+			// .ssl-studio (direct, nested, & inside `..notes` directory name — C3-P2-D1) rejected across all 3 RPCs
+			await expect(be.api.terminalCreate({ cwd: scratchDir })).rejects.toThrow(/\.ssl-studio|scratch/i);
+			await expect(be.api.openExternal(scratchFile)).rejects.toThrow(/\.ssl-studio|scratch/i);
+			await expect(be.api.revealInFileManager(scratchFile)).rejects.toThrow(/\.ssl-studio|scratch/i);
+			await expect(be.api.terminalCreate({ cwd: dotDotScratchDir })).rejects.toThrow(/\.ssl-studio|scratch/i);
+			await expect(be.api.openExternal(dotDotScratchFile)).rejects.toThrow(/\.ssl-studio|scratch/i);
+			await expect(be.api.revealInFileManager(dotDotScratchFile)).rejects.toThrow(/\.ssl-studio|scratch/i);
+
+			if (symlinksOk) {
+				await expect(be.api.terminalCreate({ cwd: gitLink })).rejects.toThrow(/\.git|git/i);
+				await expect(be.api.openExternal(join(gitLink, "hooks", "pre-commit"))).rejects.toThrow(/\.git|git/i);
+				await expect(be.api.revealInFileManager(join(gitLink, "hooks", "pre-commit"))).rejects.toThrow(/\.git|git/i);
+				await expect(be.api.terminalCreate({ cwd: scratchLink })).rejects.toThrow(/\.ssl-studio|scratch/i);
+				await expect(be.api.openExternal(join(scratchLink, "settings.json"))).rejects.toThrow(/\.ssl-studio|scratch/i);
+				await expect(be.api.revealInFileManager(join(scratchLink, "settings.json"))).rejects.toThrow(/\.ssl-studio|scratch/i);
+				await expect(be.api.terminalCreate({ cwd: dotDotScratchLink })).rejects.toThrow(/\.ssl-studio|scratch/i);
+				await expect(be.api.openExternal(join(dotDotScratchLink, "settings.json"))).rejects.toThrow(/\.ssl-studio|scratch/i);
+				await expect(be.api.revealInFileManager(join(dotDotScratchLink, "settings.json"))).rejects.toThrow(/\.ssl-studio|scratch/i);
+			}
+
+			// Relative paths, NUL/control chars, empty string, and non-string RPC inputs rejected cleanly
+			for (const bad of [".", "sub", "README.md", `${subDir}\0evil`, `${subDir}\nevil`, "", 123 as any, null as any]) {
+				await expect(be.api.terminalCreate({ cwd: bad })).rejects.toThrow();
+				await expect(be.api.openExternal(bad)).rejects.toThrow();
+				await expect(be.api.revealInFileManager(bad)).rejects.toThrow();
+			}
+		} finally {
+			be.dispose();
+			await Bun.sleep(100);
+			safeRmDir(root);
+		}
+	});
+
+	test("[CTR-02][CTR-13][REQ-02][REQ-16][KNOB-09] C3-D2: sanitizeTerminalEnv & selftestEnv strip mixed-case OPENCODE_* and SSL_STUDIO_* env secrets on Windows & POSIX", () => {
+		const raw = {
+			PATH: "/usr/bin",
+			opencode_server_password: "secret-lower",
+			Opencode_Password: "secret-mixed",
+			OPENCODE_API_KEY: "sk-test-token-1234567890",
+			ssl_studio_selftest: "/tmp/r.json",
+			SSL_STUDIO_OPENCODE: "cmd",
+			SSL_STUDIO_FOLDER: "/ws",
+			Ssl_Studio_Web_Token: "tok-1234",
+			USER: "dev",
+		};
+		for (const platform of ["win32", "linux", "darwin"] as const) {
+			const clean = sanitizeTerminalEnv(raw, platform);
+			expect(clean.PATH).toBe("/usr/bin");
+			expect(clean.USER).toBe("dev");
+			for (const key of Object.keys(clean)) {
+				expect(key.toUpperCase().startsWith("OPENCODE_"), `${platform} leaked ${key}`).toBe(false);
+				expect(key.toUpperCase().startsWith("SSL_STUDIO_"), `${platform} leaked ${key}`).toBe(false);
+			}
+		}
+
+		const scratch = makeTempDir("ssl-c3-d2-");
+		try {
+			const env = selftestEnv({
+				root: scratch,
+				scratch,
+				report: join(scratch, "selftest.json"),
+				folder: join(scratch, "ws"),
+				close: false,
+				cycle: false,
+				baseEnv: {
+					KEEP_VAR: "ok",
+					ssl_studio_selftest_close: "1",
+					Ssl_Studio_Selftest_Cycle: "1",
+					ssl_studio_opencode: "stale",
+					fake_mode: "plan",
+					OPENCODE_SERVER_PASSWORD: "secret-pw",
+					opencode_password: "secret-pw-2",
+					OPENCODE_CONFIG_CONTENT: '{"apiKey":"x"}',
+					xdg_config_home: "/stale/xdg",
+				},
+			}) as Record<string, string | undefined>;
+			expect(env.KEEP_VAR).toBe("ok");
+			expect(env.ssl_studio_selftest_close).toBeUndefined();
+			expect(env.Ssl_Studio_Selftest_Cycle).toBeUndefined();
+			expect(env.ssl_studio_opencode).toBeUndefined();
+			expect(env.fake_mode).toBeUndefined();
+			expect(env.OPENCODE_SERVER_PASSWORD).toBeUndefined();
+			expect(env.opencode_password).toBeUndefined();
+			expect(env.OPENCODE_CONFIG_CONTENT).toBeUndefined();
+			expect(env.xdg_config_home).toBeUndefined();
+			expect(env.XDG_CONFIG_HOME).toBe(join(scratch, "config"));
+		} finally {
+			safeRmDir(scratch);
+		}
+	});
+
+	test("[REQ-07][CTR-06][REQ-03][CTR-04] C3-D3 & C3-D6: isSafeTerminalLink delegates to strict HTTP(S) validation and formatReadOnlyTerminalAdvisory strips C1 VT controls", () => {
+		// C3-D3: reject userinfo, control chars, backslash authority confusion, empty host
+		expect(isSafeTerminalLink("https://user:pass@evil.com/path")).toBe(false);
+		expect(isSafeTerminalLink("https://evil.com\t/path")).toBe(false);
+		expect(isSafeTerminalLink("https://evil.com\\@trusted.com")).toBe(false);
+		expect(isSafeTerminalLink("https://")).toBe(false);
+		expect(isSafeTerminalLink("https://example.com/docs?q=1#top")).toBe(true);
+
+		// C3-D6: strip 8-bit C1 VT controls (CSI \u009b, OSC \u009d, DCS \u0090, ST \u009c)
+		const adv = formatReadOnlyTerminalAdvisory("Ref\u009b31mLib\u009d52;c;YQ==\u009c\u0090");
+		expect(adv).not.toMatch(/[\u0080-\u009f]/);
+		expect(adv).toContain('"Ref31mLib52;c;YQ=="');
+	});
+
+	test("[REQ-02][CTR-03][ERR-04][ERR-05] C3-D4: POSIX piped-fallback (forcePipe) creates its own PGID and reaps background child processes on kill/disposeAll", async () => {
+		if (process.platform === "win32") return;
+		const dir = makeTempDir("ssl-c3-d4-");
+		let out = "";
+		let childPid = 0;
+		const manager = new TerminalManager(
+			{
+				onData: (_id, d) => {
+					out += d;
+				},
+				onExit: () => {},
+			},
+			{ forcePipe: true, killGraceMs: 250 },
+		);
+		try {
+			const info = manager.create({ cols: 80, rows: 24 }, dir);
+			expect(info.pty).toBe(false);
+			manager.write(info.id, "sleep 30 & echo CHILD_PID=$!\n");
+			const found = await waitFor(() => /CHILD_PID=\d+/.test(out), 5_000, 30);
+			expect(found).toBe(true);
+			childPid = Number(/CHILD_PID=(\d+)/.exec(out)?.[1] ?? 0);
+			expect(childPid).toBeGreaterThan(0);
+
+			manager.kill(info.id);
+			const reaped = await waitFor(() => {
+				try {
+					process.kill(childPid, 0);
+					return false;
+				} catch (err: any) {
+					return err?.code === "ESRCH";
+				}
+			}, 3_000, 40);
+			expect(reaped).toBe(true);
+		} finally {
+			manager.disposeAll();
+			if (childPid > 0) {
+				try {
+					process.kill(childPid, "SIGKILL");
+				} catch {
+					// Already gone.
+				}
+			}
+			await Bun.sleep(100);
+			safeRmDir(dir);
+		}
+	}, 20_000);
+
+	test("[KNOB-02][KNOB-04][CTR-01][ERR-06] C3-D5: TerminalManager bounds write payloads, caps PTY bridge buffers, sanitizes/caps title, and guards non-string inputs", () => {
+		const dir = makeTempDir("ssl-c3-d5-");
+		const manager = new TerminalManager({ onData: () => {}, onExit: () => {} }, { forcePipe: true, killGraceMs: 200 });
+		try {
+			// Non-string title/profileId must not throw TypeError; control chars/newlines stripped & length capped
+			const dirtyTitle = `sh\nFAKE_LOG\r\x1b[31m\u009b2J${"A".repeat(200)}`;
+			const t1 = manager.create({ title: dirtyTitle, profileId: 42 as any }, dir);
+			expect(t1.title).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+			expect(t1.title.length).toBeLessThanOrEqual(120);
+
+			const t2 = manager.create({ title: 123 as any }, dir);
+			expect(typeof t2.title).toBe("string");
+			expect(t2.title.length).toBeGreaterThan(0);
+
+			// Oversized write rejected cleanly by UTF-8 byte length (both ASCII and 3-byte UTF-8, C3-D5 & C3-P2-D2)
+			expect(() => manager.write(t1.id, "X".repeat(300 * 1024))).toThrow(/maximum|size|limit/i);
+			expect(() => manager.write(t1.id, "中".repeat(100 * 1024))).toThrow(/maximum|size|limit/i);
+			// Multi-byte UTF-8 write within the 256 KiB byte cap (240 KiB) succeeds cleanly without dropping/splitting
+			expect(() => manager.write(t1.id, `# ${"中".repeat(80 * 1024)}\n`)).not.toThrow();
+			// Non-string write/resize/kill ignored safely
+			expect(() => manager.write(123 as any, "hi")).not.toThrow();
+			expect(() => manager.write(t1.id, 456 as any)).not.toThrow();
+			expect(() => manager.resize(123 as any, 80, 24)).not.toThrow();
+			expect(() => manager.kill(123 as any)).not.toThrow();
+
+			// PY_PTY_BRIDGE enforces upper bounds on in_buf and master_out
+			const termSrc = readSrc("src/bun/terminal.ts");
+			expect(termSrc).toContain("MAX_IN_BUF");
+			expect(termSrc).toContain("MAX_MASTER_OUT");
+		} finally {
+			manager.disposeAll();
+			safeRmDir(dir);
+		}
+	});
+
+	test("[CTR-11][CTR-13][REQ-15][REQ-16] C3-D12: PowerShell commands avoid -like/quote injection and web.ts redacts RPC errors incl. auth token", async () => {
+		// PowerShell scripts must use env vars + literal comparison, never interpolated single-quoted `-like`
+		const selftestSrc = readSrc("scripts/selftest.ts");
+		expect(selftestSrc).not.toContain("$_.Path -like '");
+		expect(selftestSrc).toContain("SSL_STUDIO_STOP_PREFIX");
+		const winCloseSrc = readSrc("scripts/window-close.ts");
+		expect(winCloseSrc).not.toContain("$_.MainWindowTitle -eq '");
+		expect(winCloseSrc).toContain("SSL_STUDIO_WINDOW_TITLE");
+
+		// Exercise stopLeftoverAppCommand & windowsTitledCommand directly with wildcards and Unicode smart quotes
+		const trickyRoot = "C:\\work\\[demo]\\‘quote’\\ssl-studio";
+		const stopWin = stopLeftoverAppCommand(trickyRoot, "win32");
+		expect(stopWin.cmd.join(" ")).not.toContain("[demo]");
+		expect(stopWin.cmd.join(" ")).not.toContain("-like");
+		expect(stopWin.cmd.join(" ")).toContain("StartsWith($env:SSL_STUDIO_STOP_PREFIX");
+		expect(stopWin.env?.SSL_STUDIO_STOP_PREFIX).toContain("[demo]");
+		expect(stopWin.env?.SSL_STUDIO_STOP_PREFIX?.endsWith("\\")).toBe(true);
+
+		const titleWin = windowsTitledCommand("SSL ‘Studio’ $env:PATH", "win32");
+		expect(titleWin.cmd.join(" ")).not.toContain("Studio");
+		expect(titleWin.cmd.join(" ")).toContain("-eq $env:SSL_STUDIO_WINDOW_TITLE");
+		expect(titleWin.env?.SSL_STUDIO_WINDOW_TITLE).toBe("SSL ‘Studio’ $env:PATH");
+
+		// startWebHost RPC error replies must redact both auth token and embedded secrets
+		const root = makeTempDir("ssl-c3-d12-web-");
+		const distDir = join(root, "dist");
+		const wsDir = join(root, "ws");
+		mkdirSync(distDir, { recursive: true });
+		mkdirSync(wsDir, { recursive: true });
+		writeFileSync(join(distDir, "index.html"), "<!doctype html><html><head></head><body></body></html>");
+		const secretToken = "web-secret-token-9876543210";
+		const host = startWebHost({ port: 0, dist: distDir, folder: wsDir, token: secretToken, quit: () => {} });
+		const port = host.server.port!;
+		const ws = new WebSocket(`ws://127.0.0.1:${port}/backend?token=${encodeURIComponent(secretToken)}`, {
+			headers: { Origin: `http://127.0.0.1:${port}` },
+		} as any);
+		try {
+			await new Promise<void>((res, rej) => {
+				ws.addEventListener("open", () => res(), { once: true });
+				ws.addEventListener("error", () => rej(new Error("ws open failed")), { once: true });
+			});
+			const replyPromise = new Promise<any>((res) => {
+				ws.addEventListener(
+					"message",
+					(ev) => res(JSON.parse(typeof ev.data === "string" ? ev.data : Buffer.from(ev.data as any).toString("utf8"))),
+					{ once: true },
+				);
+			});
+			// Trigger an RPC error whose message echoes the requested path containing both the web token and a Bearer/API token
+			ws.send(
+				JSON.stringify({
+					id: 1,
+					method: "terminalCreate",
+					args: [{ cwd: join(root, `outside-${secretToken}-sk-proj-abcdefghijklmnopqrstuvwxyz1234`) }],
+				}),
+			);
+			const reply = await replyPromise;
+			expect(typeof reply.error).toBe("string");
+			expect(reply.error).not.toContain(secretToken);
+			expect(reply.error).not.toContain("sk-proj-abcdefghijklmnopqrstuvwxyz1234");
+			expect(reply.error).toContain("[REDACTED]");
+		} finally {
+			try {
+				ws.close();
+			} catch {}
+			host.stop();
+			await Bun.sleep(100);
+			safeRmDir(root);
 		}
 	});
 });

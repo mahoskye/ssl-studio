@@ -8,13 +8,15 @@ import { snapshot } from "solid-js";
 import { findHeadingLine } from "../../shared/markdownEdit";
 import { isFenceClose, matchFenceOpen } from "../../shared/markdownFences";
 import { docByName, namedLink } from "../../shared/namedLinks";
-import { isInside, resolvePath } from "../../shared/paths";
-import type { DocFile } from "../../shared/protocol";
+import { isInside, relativeTo, resolvePath } from "../../shared/paths";
+import type { DocFile, Workspace } from "../../shared/protocol";
+import { parseSafeHttpUrl } from "../../shared/safeUrl";
 import { backend } from "../backend";
 import { finishMarkdown, type NameResolver, type TicketRef } from "../editor/markdownHtml";
 import { searchFor } from "../panels/Search";
+import { isAllowedContextPath } from "../plan/assist";
 import { docs } from "../project";
-import { canonical, documents, isInsideWorkspace, openFile, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
+import { canonical, documents, folderForPath, isInsideWorkspace, openFile, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 
 /**
  * A reply is a model's words, and may repeat text it was shown. Nothing in it
@@ -29,6 +31,7 @@ const FORBIDDEN = [
 const FORBIDDEN_ATTRS = [
 	"style", "background", "poster", "src", "srcset", "ping",
 	"action", "formaction", "popover", "popovertarget", "command", "commandfor",
+	"target",
 	// How the window's own styles and scripts find things (see replyKeepsAttribute).
 	"id", "name",
 ];
@@ -39,7 +42,8 @@ export const REPLY_PURIFY_CONFIG = {
 	ALLOW_DATA_ATTR: false,
 	// The hyphens are escaped: unescaped, `.-:` was a range (it took in `/` and the digits and left `-` out), so a
 	// link to `docs/spec.md` or `spec2.md` lost its address while `ms-msdt:` and `search-ms:` kept theirs.
-	ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|ticket|wiki|file-ref):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
+	// Require `//` + non-slash/backslash host on `http(s):` and `file-ref://`, and reject protocol-relative `//`, UNC `\\`, and mixed `/\`/`\/`.
+	ALLOWED_URI_REGEXP: /^(?:(?:https?:\/\/[^/\\]|(?:mailto|ticket|wiki):|file-ref:\/\/)|(?![/\\]{2})[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
 };
 
 /**
@@ -51,7 +55,14 @@ export const REPLY_PURIFY_CONFIG = {
  */
 export function replyKeepsAttribute(tag: string, name: string, value: string): boolean {
 	const attr = name.toLowerCase();
-	if (attr === "id" || attr === "name") return false;
+	if (attr === "id" || attr === "name" || attr === "target") return false;
+	if (attr === "href") {
+		if (typeof value !== "string" || /[\u0000-\u001f\u007f-\u009f]/.test(value)) return false;
+		const trimmed = value.trim();
+		if (/^[/\\]{2}/.test(trimmed)) return false;
+		if (/^https?:/i.test(trimmed)) return parseSafeHttpUrl(trimmed) !== null;
+		return true;
+	}
 	if (attr === "class") {
 		const element = tag.toLowerCase();
 		return (element === "code" && /^language-[\w+#.-]+$/.test(value)) || (element === "span" && /^task-box(?: checked)?$/.test(value));
@@ -82,7 +93,7 @@ let replySanitizer: typeof DOMPurify | undefined;
 function sanitizer(): typeof DOMPurify {
 	if (!replySanitizer) {
 		replySanitizer = typeof window === "undefined" ? DOMPurify : DOMPurify(window);
-		if (replySanitizer !== DOMPurify) {
+		if (replySanitizer !== DOMPurify && typeof replySanitizer.addHook === "function") {
 			replySanitizer.addHook("uponSanitizeAttribute", (node, data) => {
 				if (!replyKeepsAttribute(node.nodeName, data.attrName, data.attrValue)) data.keepAttr = false;
 			});
@@ -176,11 +187,21 @@ export function buildReplyLinkIndex(all: readonly DocFile[], root?: string): Rep
 	return { fingerprint: sigParts.join("\n"), tickets, named };
 }
 
+/** Post-processes already-DOMPurify-sanitized reply HTML without running KaTeX `renderMath` (CTR-09, C3-10). */
+export function finishReplyHtml(cleanHtml: string, index?: ReplyLinkIndex): string {
+	const resolved = index ?? buildReplyLinkIndex(docs(), state.workspace?.root);
+	return finishMarkdown(cleanHtml, {
+		tickets: resolved.tickets.length ? resolved.tickets : undefined,
+		named: resolved.named,
+		math: false,
+	});
+}
+
 /** Clean HTML for a reply. Resolves [[wikilinks]], ticket keys, and workspace file paths as safe clickable links. */
 export function renderReply(text: string, index?: ReplyLinkIndex): string {
 	const resolved = index ?? buildReplyLinkIndex(docs(), state.workspace?.root);
 	const clean = sanitizer().sanitize(replyMarkup(text), REPLY_PURIFY_CONFIG);
-	return finishMarkdown(clean, { tickets: resolved.tickets.length ? resolved.tickets : undefined, named: resolved.named });
+	return finishReplyHtml(clean, resolved);
 }
 
 function safeDecode(value: string): string {
@@ -204,6 +225,18 @@ export function followReplyKeyDown(e: KeyboardEvent) {
 	searchFor(tag.startsWith("#") ? tag : `#${tag}`, { include: "", exclude: "", wholeWord: true });
 }
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+/** True when `targetPath` lives inside an open workspace folder and has no hidden dotfile, `.git`, `.ssl-studio`, or traversal segment (CTR-08, C3-02). */
+function isSafeReplyTarget(targetPath: string, ws: Workspace): boolean {
+	if (!targetPath || CONTROL_CHAR_RE.test(targetPath)) return false;
+	if (!isInsideWorkspace(targetPath, ws)) return false;
+	const owner = folderForPath(targetPath, ws);
+	if (!owner) return false;
+	const ownerRel = relativeTo(owner.path, targetPath).replace(/\\/g, "/");
+	return isAllowedContextPath(ownerRel);
+}
+
 /** A link in a reply never navigates the app: workspace files, [[wikilinks]], ticket keys, #tags, and #L10-L20 / #heading anchors open cleanly. */
 export async function followReplyLink(e: MouseEvent) {
 	const targetEl = e.target as HTMLElement | null;
@@ -224,12 +257,21 @@ export async function followReplyLink(e: MouseEvent) {
 	if (!link) return;
 	e.preventDefault();
 	let href = link.getAttribute("href") ?? "";
+	if (!href || CONTROL_CHAR_RE.test(href)) return;
 	const ws = snapshot(state).workspace;
 	const root = ws?.root;
 	const curWsKey = workspaceKey(ws);
 	const startReset = workspaceResetEpoch();
 	const sameWs = () => workspaceResetEpoch() === startReset && workspaceKey(snapshot(state).workspace) === curWsKey;
-	if (/^https?:/i.test(href)) return void window.open(href, "_blank", "noopener");
+	const trimmedHref = href.trim();
+	if (/^[/\\]{2}/.test(trimmedHref)) return;
+	if (/^https?:/i.test(trimmedHref)) {
+		const safe = parseSafeHttpUrl(href);
+		if (safe && typeof window !== "undefined" && typeof window.open === "function") {
+			window.open(safe, "_blank", "noopener,noreferrer");
+		}
+		return;
+	}
 
 	// Ticket key link injected by finishMarkdown (`data-ticket` or `ticket:` href)
 	const rawTicket = link.getAttribute("data-ticket") || (/^ticket:(.+)$/i.exec(href)?.[1] ?? "");
@@ -240,13 +282,13 @@ export async function followReplyLink(e: MouseEvent) {
 		return;
 	}
 
-	// Wikilink (`wiki:...`)
-	if (href.startsWith("wiki:") && root) {
+	// Wikilink (`wiki:...`, case-insensitive matching ALLOWED_URI_REGEXP)
+	if (/^wiki:/i.test(href) && root) {
 		const inner = safeDecode(href.slice(5));
 		const parsed = namedLink(inner);
 		if (!parsed) return;
 		const found = docByName(parsed.name, docs(), root);
-		if (!found) return;
+		if (!found || (ws && !isSafeReplyTarget(found.path, ws))) return;
 		if (parsed.heading) {
 			const open = documents.get(canonical(found.path));
 			const text = open ? open.model.getValue() : await backend.read(found.path).then((r) => r.text, () => "");
@@ -259,9 +301,9 @@ export async function followReplyLink(e: MouseEvent) {
 		return;
 	}
 
-	// Internal `file-ref://` links generated from `file.ssl:42` or backticked paths (decoded once only).
+	// Internal `file-ref://` links generated from `file.ssl:42` or backticked paths (decoded once only, case-insensitive).
 	let alreadyDecoded = false;
-	if (href.startsWith("file-ref://")) {
+	if (/^file-ref:\/\//i.test(href)) {
 		href = safeDecode(href.slice("file-ref://".length));
 		alreadyDecoded = true;
 	}
@@ -276,6 +318,7 @@ export async function followReplyLink(e: MouseEvent) {
 	const rawHash = hashAt >= 0 ? href.slice(hashAt + 1) : "";
 	const rawPathNoQuery = rawPath.split("?")[0]!;
 	let relative = (alreadyDecoded ? rawPathNoQuery : safeDecode(rawPathNoQuery)).replace(/\\/g, "/");
+	if (CONTROL_CHAR_RE.test(relative)) return;
 
 	let lineNum: number | undefined;
 	let endLineNum: number | undefined;
@@ -285,26 +328,33 @@ export async function followReplyLink(e: MouseEvent) {
 		if (colonRange[2]) endLineNum = Number(colonRange[2]);
 		relative = relative.slice(0, colonRange.index);
 	}
+	if (!relative || CONTROL_CHAR_RE.test(relative)) return;
 
 	const folders = workspaceFolders(ws);
 	const cleanRel = relative.replace(/^\/+/, "");
 	let target = "";
+	const aliasCandidates: string[] = [];
 
-	// 1. Multi-root `<folderName>/<subpath>` prefix match (e.g. `Lib/src/Helper.ssl`).
+	// 1. Multi-root `<folderName>/<subpath>` prefix match across ALL matching folder aliases (handles duplicate custom aliases; C3-12).
 	const slashIdx = cleanRel.indexOf("/");
 	if (slashIdx > 0 && folders.length > 1) {
 		const prefix = cleanRel.slice(0, slashIdx).toLowerCase();
 		const rest = cleanRel.slice(slashIdx + 1);
-		const folder = folders.find((f) => f.name.toLowerCase() === prefix);
-		if (folder && rest) {
-			const candidate = resolvePath(folder.path, rest);
-			if (isInside(folder.path, candidate)) target = candidate;
+		if (rest) {
+			for (const folder of folders) {
+				if (folder.name.toLowerCase() !== prefix) continue;
+				const candidate = resolvePath(folder.path, rest);
+				if (isInside(folder.path, candidate) && isSafeReplyTarget(candidate, ws)) {
+					aliasCandidates.push(candidate);
+				}
+			}
+			if (aliasCandidates.length) target = aliasCandidates[0]!;
 		}
 	}
 
-	// 2. Direct Primary-root resolution (rejecting `..` traversals outside the workspace).
+	// 2. Direct Primary-root resolution (rejecting `..` traversals and dotfiles/metadata outside allowed context paths).
 	const primaryCandidate = resolvePath(root, relative);
-	const primaryValid = isInside(root, primaryCandidate);
+	const primaryValid = isInside(root, primaryCandidate) && isSafeReplyTarget(primaryCandidate, ws);
 	if (!target && primaryValid) target = primaryCandidate;
 
 	// 3. Verify or fall back via workspace file listing across ALL open folders (supports bare basenames and secondary-root relative paths; B1).
@@ -312,8 +362,15 @@ export async function followReplyLink(e: MouseEvent) {
 	if (needsLookup) {
 		const allFiles = await backend.files().catch(() => []);
 		if (!sameWs()) return;
-		const inWs = allFiles.filter((f) => isInsideWorkspace(f, ws));
-		if (target && inWs.some((f) => canonical(f) === canonical(target))) {
+		const inWs = allFiles.filter((f) => isSafeReplyTarget(f, ws));
+		const aliasHit = aliasCandidates.length
+			? aliasCandidates
+					.map((cand) => inWs.find((f) => canonical(f) === canonical(cand)))
+					.find((hit): hit is string => Boolean(hit))
+			: undefined;
+		if (aliasHit) {
+			target = aliasHit;
+		} else if (target && inWs.some((f) => canonical(f) === canonical(target))) {
 			target = inWs.find((f) => canonical(f) === canonical(target))!;
 		} else if (!relative.includes("/")) {
 			const lower = relative.toLowerCase();
@@ -326,7 +383,7 @@ export async function followReplyLink(e: MouseEvent) {
 			let folderHit: string | undefined;
 			for (const f of folders) {
 				const cand = resolvePath(f.path, cleanRel);
-				if (isInside(f.path, cand)) {
+				if (isInside(f.path, cand) && isSafeReplyTarget(cand, ws)) {
 					const found = inWs.find((file) => canonical(file) === canonical(cand));
 					if (found) {
 						folderHit = found;
@@ -339,7 +396,7 @@ export async function followReplyLink(e: MouseEvent) {
 		}
 	}
 
-	if (!target || !isInsideWorkspace(target, ws)) return;
+	if (!target || !isSafeReplyTarget(target, ws)) return;
 
 	if (!lineNum && rawHash) {
 		const lineHash = /^L(\d+)(?:-L?(\d+))?$/i.exec(rawHash.trim());

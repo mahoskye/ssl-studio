@@ -9,6 +9,7 @@ import { lstatSync, realpathSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import type { ServerWebSocket } from "bun";
 import type { BackendEvents, Call, LspState, Push, Reply } from "../shared/protocol";
+import { redactSecrets } from "../shared/redact";
 import { createBackend, dispatch } from "./backend";
 import { fileKey } from "./workspace";
 
@@ -684,7 +685,7 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 						}
 					}
 				} catch (e: any) {
-					reply = { id: call.id, error: String(e?.message ?? e) };
+					reply = { id: call.id, error: redactSecrets(String(e?.message ?? e), [token]) };
 				} finally {
 					const releaseSession = (sid: string | null) => {
 						if (sid && activeAgentSessions.get(sid) === callCtx.token) activeAgentSessions.delete(sid);

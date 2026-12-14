@@ -15,12 +15,23 @@ import { consoleNotes, passOn } from "./selftestConsole";
 
 export const SELFTEST_XDG_DIRS = ["config", "data", "state", "cache"] as const;
 
+const SELFTEST_XDG_ENV_KEYS = new Set(["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]);
+
 export function selftestEnv(opts: { root: string; scratch: string; report: string; folder: string; close: boolean; cycle: boolean; baseEnv?: NodeJS.ProcessEnv }) {
-	const cleaned: Record<string, string | undefined> = { ...(opts.baseEnv ?? process.env) };
-	delete cleaned.SSL_STUDIO_SELFTEST_CLOSE;
-	delete cleaned.SSL_STUDIO_SELFTEST_CYCLE;
-	delete cleaned.SSL_STUDIO_OPENCODE;
-	delete cleaned.FAKE_MODE;
+	const cleaned: Record<string, string | undefined> = {};
+	for (const [k, v] of Object.entries(opts.baseEnv ?? process.env)) {
+		if (k === "__proto__") continue;
+		const upper = k.toUpperCase();
+		if (
+			upper.startsWith("SSL_STUDIO_") ||
+			upper.startsWith("OPENCODE_") ||
+			upper === "FAKE_MODE" ||
+			SELFTEST_XDG_ENV_KEYS.has(upper)
+		) {
+			continue;
+		}
+		cleaned[k] = v;
+	}
 	return {
 		...cleaned,
 		XDG_CONFIG_HOME: join(opts.scratch, "config"),
@@ -34,19 +45,38 @@ export function selftestEnv(opts: { root: string; scratch: string; report: strin
 	};
 }
 
+/** Builds the shell/interpolation-free command to stop leftover build processes for `root` (C3-D12). */
+export function stopLeftoverAppCommand(root: string, platform: NodeJS.Platform = process.platform): {
+	cmd: string[];
+	env?: Record<string, string>;
+} {
+	const built = join(root, "build");
+	if (platform === "win32") {
+		const prefix = `${built.replace(/[\\/]+$/, "")}\\`;
+		return {
+			cmd: [
+				"powershell.exe",
+				"-NoProfile",
+				"-Command",
+				"Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($env:SSL_STUDIO_STOP_PREFIX, [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force",
+			],
+			env: { SSL_STUDIO_STOP_PREFIX: prefix },
+		};
+	}
+	// From the start of the command line: this script's own does not begin with the build folder.
+	return {
+		cmd: ["pkill", "-KILL", "-f", `^${built.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/`],
+	};
+}
+
 /**
  * Stops what is left of the app when a run is over and it is still there. The launcher starts the app as a process
  * of its own, which outlives the one that was started here: a run that failed, or ran out of time, left the app
  * standing on the screen with its window. Only an app from this checkout's own build is stopped.
  */
 export function stopLeftoverApp(root: string) {
-	const built = join(root, "build");
-	if (process.platform === "win32") {
-		Bun.spawnSync(["powershell.exe", "-NoProfile", "-Command", `Get-Process | Where-Object { $_.Path -like '${built.replace(/'/g, "''")}\\*' } | Stop-Process -Force`]);
-	} else {
-		// From the start of the command line: this script's own does not begin with the build folder.
-		Bun.spawnSync(["pkill", "-KILL", "-f", `^${built.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/`]);
-	}
+	const { cmd, env } = stopLeftoverAppCommand(root);
+	Bun.spawnSync(cmd, env ? { env: { ...process.env, ...env } } : undefined);
 }
 
 export function wipeSelftestScratch(scratch: string) {

@@ -5,11 +5,12 @@ import { Icon, type IconName } from "../Icon";
 import { createEffect, createMemo, createSignal, For, Show, untrack } from "solid-js";
 import { monaco } from "../editor/monaco";
 import { docAuditData } from "../docAudit";
-import { diagnostics, type Diagnostic } from "../lsp/session";
-import { activePath, canonical, displayName, isInsideWorkspace, isUntitled, onWorkspaceFullReset, openFile, relativeInWorkspace, state } from "../state";
+import { diagnostics, isSafeDiagnosticUri, normalizeSeverity, type Diagnostic } from "../lsp/session";
+import { activePath, canonical, displayName, isInsideWorkspace, isUntitled, onWorkspaceFullReset, openFile, relativeInWorkspace, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { docIssueCode } from "../../shared/contextMenu";
-import { baseName, dirName } from "../../shared/paths";
-import { FilterBox, filterKey, filterMenuItem, filterToggle } from "../FilterBox";
+import { baseName, dirName, hasControlChars, hasDotGitSegment, hasScratchSegment } from "../../shared/paths";
+import { FilterBox, filterKey, filterMenuItem, filterShortcutLabel, filterToggle } from "../FilterBox";
+import { isMacPlatform } from "../keys";
 import { Menu } from "../Menu";
 import { focusRowsBelow, Row, Rows, type Point } from "./Rows";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
@@ -23,6 +24,8 @@ import {
 	INITIAL_PROBLEMS_FOLD_STATE,
 	isProjectProblemsOpen,
 	isSeverityFiltered,
+	MAX_PROBLEMS_PER_FILE,
+	MAX_PROBLEMS_TABLE_ROWS,
 	nextTableSort,
 	partitionProblems,
 	reduceProblemsFoldState,
@@ -44,6 +47,26 @@ const CLASS = ["", "error", "warning", "info", "hint"];
 /** What a severity mark means, in a word: read out, and shown on hover. */
 export const SEVERITY = ["", "Error", "Warning", "Note", "Hint"];
 
+/** True when a diagnostic URI is allowed to surface and open from Problems (blocks `.git`, `.ssl-studio`, and non-file/untitled schemes). */
+export function isSafeProblemUri(uri: string): boolean {
+	return isSafeDiagnosticUri(uri);
+}
+
+/** Platform-aware tooltip for the Problems filter funnel button (`Cmd+F` on macOS, `Ctrl+F` elsewhere). */
+export const problemsFilterButtonTitle = (mac = isMacPlatform()): string =>
+	`Filter Problems by text, active file, severity, or source (${filterShortcutLabel(mac)})`;
+
+/** Captures workspace identity & full-reset epoch before async Problems menu actions so mid-action switches abort cleanly. */
+export function captureProblemsWorkspaceGuard() {
+	const startRoot = state.workspace?.root ?? "";
+	const startKey = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
+	return () =>
+		(state.workspace?.root ?? "") === startRoot &&
+		workspaceKey() === startKey &&
+		workspaceResetEpoch() === startEpoch;
+}
+
 /** Resolves a diagnostic URI to a path `openFile()` understands, preserving `untitled:` buffers verbatim. */
 export function problemPath(uri: string): string {
 	return isUntitled(uri) ? uri : monaco.Uri.parse(uri).fsPath;
@@ -63,11 +86,13 @@ export function collectMergedProblems(): { uri: string; path: string; canonPath:
 	const byPath = new Map<string, { uri: string; path: string; canonPath: string; list: Diagnostic[] }>();
 	const seenKeys = new Set<string>();
 	for (const [uri, list] of Object.entries(diagnostics)) {
-		if (!list?.length) continue;
+		if (!list?.length || !isSafeProblemUri(uri)) continue;
 		const path = problemPath(uri);
 		const fsPath = canonical(path);
 		const entry = byPath.get(fsPath) ?? { uri, path, canonPath: fsPath, list: [] };
-		for (const d of list) {
+		for (const raw of list) {
+			const sev = normalizeSeverity(raw.severity);
+			const d: Diagnostic = raw.severity === sev ? raw : { ...raw, severity: sev };
 			const dedupKey = problemDedupKey(fsPath, d.line, d.column ?? 1, d.code ?? "", d.message);
 			if (seenKeys.has(dedupKey)) continue;
 			seenKeys.add(dedupKey);
@@ -78,7 +103,10 @@ export function collectMergedProblems(): { uri: string; path: string; canonPath:
 	// Fold workspace-wide doc audit issues (broken #heading anchors, malformed YAML, ADR 0008 tables,
 	// code citations, duplicate headings, schema drift, orphan & stale docs) into Problems under
 	// `source: "docs"`, deduplicated against already-open file diagnostics.
+	const hasWorkspace = Boolean(state.workspace?.root);
 	for (const issue of docAuditData().issues) {
+		if (!issue.path || hasControlChars(issue.path) || hasDotGitSegment(issue.path) || hasScratchSegment(issue.path)) continue;
+		if (hasWorkspace && !isInsideWorkspace(issue.path)) continue;
 		const fsPath = canonical(issue.path);
 		const code = docIssueCode(issue.kind);
 		const col = issue.column ?? 1;
@@ -138,9 +166,10 @@ export const scopedCounts = (): { active: ProblemTally; project: ProblemTally; t
 
 /** The mark for a severity, named for assistive tech. */
 export function SeverityMark(props: { severity: number }) {
+	const sev = () => normalizeSeverity(props.severity);
 	return (
-		<span class={`sev ${CLASS[props.severity]}`} role="img" aria-label={SEVERITY[props.severity]} title={SEVERITY[props.severity]}>
-			<Show when={MARK[props.severity]}>{(name) => <Icon name={name()} />}</Show>
+		<span class={`sev ${CLASS[sev()]}`} role="img" aria-label={SEVERITY[sev()]} title={SEVERITY[sev()]}>
+			<Show when={MARK[sev()]}>{(name) => <Icon name={name()} />}</Show>
 		</span>
 	);
 }
@@ -263,7 +292,7 @@ export function ProblemsHeaderActions() {
 				floating
 				class={isProblemsFiltering() ? "bottom-action docs-filter-menu on" : "bottom-action docs-filter-menu"}
 				label={isProblemsFiltering() ? "Filter Problems: a filter is on" : "Filter Problems"}
-				title="Filter Problems by text, active file, severity, or source (Ctrl+F)"
+				title={problemsFilterButtonTitle()}
 				items={() => [
 					filterMenuItem(problemsFilterBox, undefined, "Filter by Text…"),
 					...(activePath()
@@ -328,6 +357,47 @@ export function ProblemsHeaderActions() {
 	);
 }
 
+const relForProblemUri = (uri: string) => {
+	if (isUntitled(uri)) return displayName(uri);
+	return relativeInWorkspace(problemPath(uri));
+};
+
+/** Context menu for a Problems row (Open / Copy message / Copy full / Copy code), guarded against mid-menu workspace resets. */
+export async function openProblemMenu(uri: string, diag: Diagnostic, at: Point) {
+	const sameWorkspace = captureProblemsWorkspaceGuard();
+	const sev = normalizeSeverity(diag.severity);
+	const OPEN = "Open";
+	const COPY_MSG = "Copy message";
+	const COPY_FULL = "Copy message with location";
+	const COPY_CODE = diag.code ? `Copy rule code (${diag.code})` : "";
+	const items: RowMenuEntry[] = [
+		OPEN,
+		"separator",
+		COPY_MSG,
+		COPY_FULL,
+		...(COPY_CODE ? [COPY_CODE] : []),
+	];
+	const picked = await chooseFromMenu(`${SEVERITY[sev]} at line ${diag.line}`, items, at);
+	if (!picked || !sameWorkspace()) return;
+	if (picked === OPEN) {
+		if (!isSafeProblemUri(uri)) return;
+		await openFile(problemPath(uri), {
+			reveal: { line: diag.line, column: diag.column, endLine: diag.endLine, endColumn: diag.endColumn },
+		});
+		return;
+	}
+	const { copyText } = await import("../commands");
+	if (!sameWorkspace()) return;
+	const display = relForProblemUri(uri);
+	if (picked === COPY_MSG) {
+		await copyText(formatProblemCopyText(diag, display, "message"), "Copied problem message.");
+	} else if (picked === COPY_FULL) {
+		await copyText(formatProblemCopyText(diag, display, "full"), "Copied problem with location.");
+	} else if (COPY_CODE && picked === COPY_CODE) {
+		await copyText(formatProblemCopyText(diag, display, "code"), `Copied rule code ${diag.code}.`);
+	}
+}
+
 export function Problems() {
 	const mergedFiles = createMemo(collectMergedProblems);
 
@@ -375,41 +445,7 @@ export function Problems() {
 		{ defer: true },
 	);
 
-	const rel = (uri: string) => {
-		if (isUntitled(uri)) return displayName(uri);
-		return relativeInWorkspace(problemPath(uri));
-	};
-
-	const openProblemMenu = async (uri: string, diag: Diagnostic, at: Point) => {
-		const OPEN = "Open";
-		const COPY_MSG = "Copy message";
-		const COPY_FULL = "Copy message with location";
-		const COPY_CODE = diag.code ? `Copy rule code (${diag.code})` : "";
-		const items: RowMenuEntry[] = [
-			OPEN,
-			"separator",
-			COPY_MSG,
-			COPY_FULL,
-			...(COPY_CODE ? [COPY_CODE] : []),
-		];
-		const picked = await chooseFromMenu(`${SEVERITY[diag.severity]} at line ${diag.line}`, items, at);
-		if (!picked) return;
-		if (picked === OPEN) {
-			await openFile(problemPath(uri), {
-				reveal: { line: diag.line, column: diag.column, endLine: diag.endLine, endColumn: diag.endColumn },
-			});
-			return;
-		}
-		const { copyText } = await import("../commands");
-		const display = rel(uri);
-		if (picked === COPY_MSG) {
-			await copyText(formatProblemCopyText(diag, display, "message"), "Copied problem message.");
-		} else if (picked === COPY_FULL) {
-			await copyText(formatProblemCopyText(diag, display, "full"), "Copied problem with location.");
-		} else if (COPY_CODE && picked === COPY_CODE) {
-			await copyText(formatProblemCopyText(diag, display, "code"), `Copied rule code ${diag.code}.`);
-		}
-	};
+	const rel = relForProblemUri;
 
 	const openCanonPaths = createMemo(() => {
 		const set = new Set<string>();
@@ -610,14 +646,15 @@ export function Problems() {
 										<Show when={currentOpen() && curGroup()}>
 											{(group) => (
 												<div role="listbox" aria-label={`Problems in ${file().name}`}>
-													<For each={group().list} keyed={(d) => problemRowKey(group().uri, d)}>
+													<For each={group().list.slice(0, MAX_PROBLEMS_PER_FILE)} keyed={(d) => problemRowKey(group().uri, d)}>
 														{(d) => (
 															<Row
 																class="tree-row problem"
 																key={problemRowKey(group().uri, d())}
 																style={{ "padding-left": "22px" }}
-																title={`${SEVERITY[d().severity]}: ${d().message}${d().code ? ` [${d().code}]` : ""} (line ${d().line}, column ${d().column})`}
+																title={`${SEVERITY[normalizeSeverity(d().severity)]}: ${d().message}${d().code ? ` [${d().code}]` : ""} (line ${d().line}, column ${d().column})`}
 																onActivate={() => {
+																	if (!isSafeProblemUri(group().uri)) return;
 																	const diag = d();
 																	void openFile(problemPath(group().uri), {
 																		reveal: { line: diag.line, column: diag.column, endLine: diag.endLine, endColumn: diag.endColumn },
@@ -636,6 +673,9 @@ export function Problems() {
 															</Row>
 														)}
 													</For>
+													<Show when={group().list.length > MAX_PROBLEMS_PER_FILE}>
+														<p class="hint">Showing first {MAX_PROBLEMS_PER_FILE} of {group().list.length} problems in this file.</p>
+													</Show>
 												</div>
 											)}
 										</Show>
@@ -720,14 +760,15 @@ export function Problems() {
 													</button>
 													<Show when={fileOpen()}>
 														<div role="listbox" aria-label={rel(uri())}>
-															<For each={sorted()} keyed={(d) => problemRowKey(uri(), d)}>
+															<For each={sorted().slice(0, MAX_PROBLEMS_PER_FILE)} keyed={(d) => problemRowKey(uri(), d)}>
 																{(d) => (
 																	<Row
 																		class="tree-row problem"
 																		key={problemRowKey(uri(), d())}
 																		style={{ "padding-left": "22px" }}
-																		title={`${SEVERITY[d().severity]}: ${d().message}${d().code ? ` [${d().code}]` : ""} (line ${d().line}, column ${d().column})`}
+																		title={`${SEVERITY[normalizeSeverity(d().severity)]}: ${d().message}${d().code ? ` [${d().code}]` : ""} (line ${d().line}, column ${d().column})`}
 																		onActivate={() => {
+																			if (!isSafeProblemUri(uri())) return;
 																			const diag = d();
 																			void openFile(problemPath(uri()), {
 																				reveal: { line: diag.line, column: diag.column, endLine: diag.endLine, endColumn: diag.endColumn },
@@ -746,6 +787,9 @@ export function Problems() {
 																	</Row>
 																)}
 															</For>
+															<Show when={sorted().length > MAX_PROBLEMS_PER_FILE}>
+																<p class="hint">Showing first {MAX_PROBLEMS_PER_FILE} of {sorted().length} problems in this file.</p>
+															</Show>
 														</div>
 													</Show>
 												</div>
@@ -793,7 +837,7 @@ export function Problems() {
 							}
 						>
 							<div role="listbox" aria-label="Problems table">
-								<For each={tableRows()}>
+								<For each={tableRows().slice(0, MAX_PROBLEMS_TABLE_ROWS)}>
 									{(item, index) => {
 										const showProjectBreak = () =>
 											tableSort().key === "priority" &&
@@ -810,8 +854,9 @@ export function Problems() {
 												<Row
 													class={`problems-table-row${item.isCurrent ? " current" : ""}`}
 													key={problemRowKey(item.uri, item.diagnostic)}
-													title={`${SEVERITY[item.diagnostic.severity]}: ${item.diagnostic.message}${item.diagnostic.code ? ` [${item.diagnostic.code}]` : ""} — ${item.relPath}:${item.diagnostic.line}:${item.diagnostic.column}`}
-													onActivate={() =>
+													title={`${SEVERITY[normalizeSeverity(item.diagnostic.severity)]}: ${item.diagnostic.message}${item.diagnostic.code ? ` [${item.diagnostic.code}]` : ""} — ${item.relPath}:${item.diagnostic.line}:${item.diagnostic.column}`}
+													onActivate={() => {
+														if (!isSafeProblemUri(item.uri)) return;
 														void openFile(problemPath(item.uri), {
 															reveal: {
 																line: item.diagnostic.line,
@@ -819,8 +864,8 @@ export function Problems() {
 																endLine: item.diagnostic.endLine,
 																endColumn: item.diagnostic.endColumn,
 															},
-														})
-													}
+														});
+													}}
 													onMenu={(at) => void openProblemMenu(item.uri, item.diagnostic, at)}
 												>
 													<span class="pt-cell pt-sev">
@@ -843,6 +888,9 @@ export function Problems() {
 										);
 									}}
 								</For>
+								<Show when={tableRows().length > MAX_PROBLEMS_TABLE_ROWS}>
+									<p class="hint">Showing first {MAX_PROBLEMS_TABLE_ROWS} of {tableRows().length} problems. Filter to narrow results.</p>
+								</Show>
 							</div>
 						</Show>
 					</div>
