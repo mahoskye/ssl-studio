@@ -2,7 +2,7 @@
 // 27-theme WCAG AA contrast, and source-invariant assurance tests for
 // Working Documents, Tickets & Exports.
 // Spec: docs/features/working-documents-tickets-and-exports.md
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
@@ -10,11 +10,13 @@ import { BOUNDARY, contrast, TEXT } from "../src/shared/contrast";
 import { normalizeMenuEntries, placeMenu, placeSubmenu } from "../src/shared/contextMenu";
 import { applyMultiSelectClick } from "../src/shared/docSelection";
 import { checkTables } from "../src/shared/docTables";
+import { inlineExportStyles } from "../src/shared/docExport";
 import { withFrontMatter } from "../src/shared/frontMatter";
 import { MENU_BAR } from "../src/shared/menuBar";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import { docsExportCapabilities, isActiveWorkDoc } from "../src/shared/projectDocs";
 import { DEFAULT_SETTINGS, type DocFile, type Project } from "../src/shared/protocol";
+import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import { foldedFrom, moveIndex, treeStep, typeAhead, withFold } from "../src/view/panels/rowMoves";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
@@ -103,6 +105,9 @@ if (typeof (globalThis as any).self === "undefined") {
 }
 if (typeof (globalThis as any).navigator === "undefined") {
 	(globalThis as any).navigator = { platform: "Linux x86_64", userAgent: "bun-test", clipboard: {} };
+}
+if (typeof (globalThis as any).HTMLElement === "undefined") {
+	(globalThis as any).HTMLElement = class {};
 }
 if (typeof (globalThis as any).MutationObserver === "undefined") {
 	(globalThis as any).MutationObserver = class {
@@ -263,16 +268,50 @@ mock.module("monaco-editor/editor/contrib/semanticTokens/browser/documentSemanti
 mock.module("monaco-editor/editor/editor.worker?worker", () => ({ default: class {} }));
 mock.module(`${resolve(REPO_ROOT, "src/view/editor/markdownLive.worker.ts")}?worker`, () => ({ default: class {} }));
 
+const dialogsRealUrl = "../src/view/dialogs.tsx";
+const { createFileBrowserState: realCreateFileBrowserState } = (await import(`${dialogsRealUrl}?wdocsReal`)) as typeof import("../src/view/dialogs");
+
+// Full DialogQueue.unified-backed dialogs.tsx override so 3-OS alphabetical/non-alphabetical CI
+// never sees missing exports or a poisoned dialog stub (C3-D12).
+let activeTestOverlay: DialogOverlay | null = null;
+const testDialogQueue = DialogQueue.unified((ov) => {
+	activeTestOverlay = ov;
+});
+const drainTestDialogs = () => {
+	while (activeTestOverlay) testDialogQueue.finishOverlay(activeTestOverlay, null);
+};
+let dialogSuiteActive = true;
 let askHandler: (prompt: string, initial?: string) => Promise<string | null> | string | null = () => null;
 let chooseHandler: (prompt: string, options?: string[], opts?: any) => Promise<string | null> | string | null = () => null;
 let quickPickHandler: (options: any) => Promise<any> | any = () => null;
-mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), () => ({
-	ask: async (prompt: string, initial?: string) => askHandler(prompt, initial),
-	choose: async (prompt: string, options?: string[], opts?: any) => chooseHandler(prompt, options, opts),
-	quickPick: async (options: any) => quickPickHandler(options),
-	quickPickMany: async () => null,
-	browseWorkspaceFile: async () => null,
-}));
+let quickPickManyHandler: (options: any) => Promise<any> | any = () => null;
+function workingDocsDialogsExports() {
+	return {
+		currentDialogOverlay: () => activeTestOverlay,
+		finishDialogOverlay: (overlay: DialogOverlay, value: unknown) => testDialogQueue.finishOverlay(overlay, value),
+		createFileBrowserState: realCreateFileBrowserState,
+		ask: (prompt: string, initial = "", options?: { secret?: boolean }) =>
+			dialogSuiteActive ? Promise.resolve(askHandler(prompt, initial)) : testDialogQueue.ask(prompt, initial, options),
+		choose: (prompt: string, options: string[] = [], opts?: { danger?: string; details?: Record<string, string> }) =>
+			dialogSuiteActive ? Promise.resolve(chooseHandler(prompt, options, opts)) : testDialogQueue.choose(prompt, options, opts),
+		quickPick: (options: any) =>
+			dialogSuiteActive
+				? Promise.resolve(options?.canPickMany ? quickPickManyHandler(options) : quickPickHandler(options))
+				: options?.canPickMany
+					? testDialogQueue.quickPickMany(options)
+					: testDialogQueue.quickPick(options),
+		quickPickMany: (options: any) =>
+			dialogSuiteActive ? Promise.resolve(quickPickManyHandler(options)) : testDialogQueue.quickPickMany(options),
+		browseWorkspaceFile: (options: any) =>
+			dialogSuiteActive ? Promise.resolve(null) : testDialogQueue.browseWorkspaceFile(options),
+		Dialogs: () => null,
+		FileBrowserModal: () => null,
+	};
+}
+function installWorkingDocsDialogsMock() {
+	mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), workingDocsDialogsExports);
+}
+installWorkingDocsDialogsMock();
 
 const { connect, disconnectForTest } = await import("../src/view/backend");
 const { closeReview } = await import("../src/view/editor/Review");
@@ -288,9 +327,11 @@ const {
 	openFile,
 	setState,
 	state,
+	workspaceKey,
+	workspaceResetEpoch,
 } = await import("../src/view/state");
 const { useDocAudit, docAuditData } = await import("../src/view/docAudit");
-const { createFileWithText, docs, newDocIn, useProject } = await import("../src/view/project");
+const { createFileWithText, docs, newDocIn, newFolderIn, useProject } = await import("../src/view/project");
 const { recall, remember } = await import("../src/view/graph/canvas");
 const { DocMark, FileMark } = await import("../src/view/FileMark");
 const { itemsOf } = await import("../src/view/MenuBar");
@@ -302,7 +343,35 @@ const origWorkspace = snapshot(state).workspace;
 const origProject = snapshot(state).project;
 const origSettings = structuredClone(snapshot(state).settings);
 
+beforeAll(() => {
+	dialogSuiteActive = true;
+	installWorkingDocsDialogsMock();
+});
+
+beforeEach(() => {
+	dialogSuiteActive = true;
+	installWorkingDocsDialogsMock();
+});
+
+afterEach(() => {
+	drainTestDialogs();
+	closeReview();
+	for (const n of [...state.messages]) dismiss(n.id);
+	for (const doc of [...documents.values()]) {
+		if (!doc.binary) doc.model.dispose();
+	}
+	documents.clear();
+	forgetKeptRecord();
+	askHandler = () => null;
+	chooseHandler = () => null;
+	quickPickHandler = () => null;
+	quickPickManyHandler = () => null;
+	flush();
+});
+
 afterAll(() => {
+	dialogSuiteActive = false;
+	drainTestDialogs();
 	closeReview();
 	for (const n of [...state.messages]) dismiss(n.id);
 	for (const doc of [...documents.values()]) {
@@ -338,7 +407,11 @@ async function withMockBackend<T>(
 			async message(ws, raw) {
 				const call = JSON.parse(String(raw)) as { id: number; method: string; args: unknown[] };
 				try {
-					const result = await handler(call.method, call.args);
+					const rawResult = await handler(call.method, call.args);
+					const result =
+						call.method === "settings" && (rawResult === undefined || rawResult === null)
+							? { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, problems: [] }
+							: rawResult;
 					ws.send(JSON.stringify({ id: call.id, result }));
 				} catch (err: any) {
 					ws.send(JSON.stringify({ id: call.id, error: String(err?.message ?? err) }));
@@ -455,7 +528,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		]) {
 			const idx = src.indexOf(fnName);
 			expect(idx, `${fnName} exists`).toBeGreaterThan(-1);
-			const head = src.slice(idx, idx + 280);
+			const head = src.slice(idx, idx + 340);
 			expect(head, `${fnName} guards read-only`).toMatch(/isPrimaryReadOnly\(\)|isPathReadOnly\(/);
 		}
 	});
@@ -544,7 +617,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		const endIdx = src.indexOf("export async function openReleaseReadiness");
 		const fn = src.slice(startIdx, endIdx);
 		expect(fn).toContain("const startRoot = root()");
-		expect(fn).toContain("root() !== startRoot");
+		expect(fn).toContain("sameWorkspace(startRoot, startWsKey, startEpoch)");
 	});
 
 	test("B8 [REQ-07][ERR-03]: closeoutTicket aborts cleanly without writing STATE.md or clearing activeTicket when setStatus fails", async () => {
@@ -624,7 +697,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 
 		const impLegacy = src.slice(src.indexOf("export async function importLegacyDoc("), src.indexOf("export async function importDocxDrop("));
 		expect(impLegacy).toContain("const startRoot = root()");
-		expect(impLegacy).toContain("root() !== startRoot");
+		expect(impLegacy).toContain("sameWorkspace(startRoot, startWsKey, startEpoch)");
 
 		const impDrop = src.slice(src.indexOf("export async function importDocxDrop("), src.indexOf("export async function onboardBrownfieldWorkspace("));
 		expect(impDrop).toContain("const startRoot = root()");
@@ -969,7 +1042,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			pdSrc.indexOf("export async function exportTicketPacket("),
 		);
 		expect(expDoc).toContain("startRoot");
-		expect(expDoc).toContain("!== startRoot");
+		expect(expDoc).toContain("sameWorkspace(startRoot, startWsKey, startEpoch)");
 
 		const cmdSrc = readSrc("src/view/commands.ts");
 		for (const [idNeedle, nextNeedle] of [
@@ -1267,7 +1340,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			const s = docsSrc.indexOf(startNeedle);
 			const e = docsSrc.indexOf(endNeedle, s);
 			const fn = docsSrc.slice(s, e);
-			expect(fn, `${startNeedle} breaks mid-loop on workspace/key switch`).toContain("if (!sameWorkspace(startRoot, startWsKey)) break;");
+			expect(fn, `${startNeedle} breaks mid-loop on workspace/key/epoch switch`).toContain("if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;");
 		}
 	});
 
@@ -1348,10 +1421,10 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			const fn = docsSrc.slice(s, e);
 			expect(fn, `${startNeedle} guards root switch`).toMatch(/sameWorkspace\((?:startRoot|root),|!== (?:startRoot|root)/);
 		}
-		// Tag onMenu guards sameWorkspace(startRoot, startWsKey) after chooseFromMenu
+		// Tag onMenu guards sameWorkspace(startRoot, startWsKey, startEpoch) after chooseFromMenu
 		const tagMenuStart = docsSrc.indexOf("const RENAME_TAG =");
 		const tagMenuEnd = docsSrc.indexOf("</Row>", tagMenuStart);
-		expect(docsSrc.slice(tagMenuStart - 160, tagMenuEnd)).toContain("sameWorkspace(startRoot, startWsKey)");
+		expect(docsSrc.slice(tagMenuStart - 200, tagMenuEnd)).toContain("sameWorkspace(startRoot, startWsKey, startEpoch)");
 
 		// archiveAllDoneTickets & bulkArchive guard activeTicket clear and post-loop state/notify on root switch
 		const archAll = docsSrc.slice(
@@ -1385,7 +1458,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			expect(e, `${endNeedle} exists`).toBeGreaterThan(s);
 			const fn = cmdSrc.slice(s, e);
 			expect(fn, `${startNeedle} captures startRoot`).toContain("startRoot");
-			expect(fn, `${startNeedle} checks !== startRoot`).toContain("!== startRoot");
+			expect(fn, `${startNeedle} guards sameCmdWorkspace(startRoot, startWsKey, startEpoch)`).toContain("sameCmdWorkspace(startRoot, startWsKey, startEpoch)");
 		}
 	});
 
@@ -1450,20 +1523,20 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			pdSrc.indexOf("export async function renameTagAcrossWorkspace("),
 			pdSrc.indexOf("export async function setActiveTicket("),
 		);
-		expect(renameTag.slice(renameTag.lastIndexOf("if (changedCount)") - 80, renameTag.lastIndexOf("if (changedCount)"))).toContain("!== startRoot");
+		expect(renameTag.slice(renameTag.lastIndexOf("if (changedCount)") - 90, renameTag.lastIndexOf("if (changedCount)"))).toContain("sameWorkspace(startRoot, startWsKey, startEpoch)");
 
 		const setActive = pdSrc.slice(
 			pdSrc.indexOf("export async function setActiveTicket("),
 			pdSrc.indexOf("export async function pickActiveTicket("),
 		);
 		expect(setActive).toContain("startRoot");
-		expect(setActive).toMatch(/sameWorkspace\(startRoot,|!== startRoot/);
+		expect(setActive).toContain("sameWorkspace(startRoot, startWsKey, startEpoch)");
 
 		const fp = pdSrc.slice(
 			pdSrc.indexOf("async function followPaths("),
 			pdSrc.indexOf("async function followPlanPaths("),
 		);
-		expect(fp).toMatch(/if \(!sameWorkspace\(wsRoot, startWsKey\)\) return;|if \(!state\.workspace \|\| root\(\) !== wsRoot\) return;/);
+		expect(fp).toContain("if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;");
 		expect(fp).not.toContain("if (before === null || !state.workspace || root() !== wsRoot) continue;");
 	});
 });
@@ -1974,7 +2047,9 @@ describe("5. View Source-Invariant Contracts [REQ-17][REQ-18][CTR-08][CTR-10][CT
 		expect(docCheckSrc).toContain("backend.tomlProblem");
 
 		const pdSrc = readSrc("src/view/projectDocs.ts");
-		expect(pdSrc).toContain("DOMPurify.sanitize");
+		expect(pdSrc).toContain("sanitizeRendered");
+		expect(pdSrc).toContain("sanitizeMermaidSvg");
+		expect(pdSrc).not.toContain("DOMPurify.sanitize");
 		expect(pdSrc).toContain("export async function followRename(");
 		expect(pdSrc).toContain("export async function renameHeadingAcrossWorkspace(");
 		expect(pdSrc).toContain("export async function renameTagAcrossWorkspace(");
@@ -2259,9 +2334,10 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 		expect(labelsDesktop).toContain("Generate table doc from SQL…");
 		expect(labelsDesktop).toContain("Update catalogs");
 		expect(labelsDesktop).toContain("Release Readiness…");
-		// Nested-RO docs/ & docs/exports items are hidden on desktop
+		// Nested-RO docs/ & docs/exports items are hidden on desktop (including C3-P5-3 Project state… which writes docs/STATE.md)
 		expect(labelsDesktop).not.toContain("New ticket…");
 		expect(labelsDesktop).not.toContain("New document…");
+		expect(labelsDesktop).not.toContain("Project state…");
 		expect(labelsDesktop).not.toContain("Export Release Bundle…");
 		expect(labelsDesktop).not.toContain("Export Traceability Matrix (RTM)…");
 		// Browser host still allows Blob Release Bundle & RTM downloads
@@ -2303,6 +2379,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 			.map((e) => e.label);
 		expect(labelsSchemaDbRo).not.toContain("Generate table doc from SQL…");
 		expect(labelsSchemaDbRo).toContain("New ticket…");
+		expect(labelsSchemaDbRo).toContain("Project state…");
 
 		// Case 3: Only `docs/tickets/archive` is nested-RO -> hasArchivableDoneTickets === false & countArchivableDocs excludes tickets (but keeps writable spec)
 		setState((s) => {
@@ -3159,7 +3236,1665 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 			expect(e, `${endNeedle} exists`).toBeGreaterThan(s);
 			const fn = docsSrc.slice(s, e);
 			expect(fn, `${startNeedle} captures startWsKey`).toContain("const startWsKey = workspaceKey(state.workspace);");
-			expect(fn, `${startNeedle} checks sameWorkspace(startRoot, startWsKey)`).toContain("sameWorkspace(startRoot, startWsKey)");
+			expect(fn, `${startNeedle} captures startEpoch`).toContain("const startEpoch = workspaceResetEpoch();");
+			expect(fn, `${startNeedle} checks sameWorkspace(startRoot, startWsKey, startEpoch)`).toContain("sameWorkspace(startRoot, startWsKey, startEpoch)");
 		}
+	});
+});
+
+// =============================================================================
+// 7. Cycle 3 Adversarial QA View Ratchets (C3-D1, C3-D5, C3-D7, C3-D9, C3-D11, C3-D12)
+// =============================================================================
+
+describe("7. Cycle 3 Adversarial QA View Ratchets [REQ-02][REQ-07][REQ-09][REQ-16][REQ-19][REQ-20][REQ-21][REQ-22][CTR-06][CTR-07][CTR-12][STATE-02][STATE-09][ERR-02][ERR-12]", () => {
+	test("C3-D1 [REQ-20][REQ-21][CTR-12][ERR-12]: export HTML uses hardened sanitizeRendered/sanitizeMermaidSvg, unspoofable Mermaid tokens, no duplicate highlight pass, and sandboxed print iframe", async () => {
+		const {
+			renderedKeepsElement,
+			renderedKeepsStyle,
+			renderedKeepsSvgDataSrc,
+			RENDERED_PURIFY_CONFIG,
+		} = await import("../src/view/editor/cmLiveShared");
+		const { sanitizeMermaidSvg } = await import("../src/view/editor/cmMermaid");
+
+		// Hardened policy blocks `<style>`, `<form>`, `<svg>`, `<math>`, `background`, `srcset`, `srcdoc`, `action`, non-checkbox `<input>`, CSS `url()`, and scripted SVG data URIs.
+		for (const tag of ["style", "form", "button", "svg", "math", "iframe", "feimage"]) {
+			expect(RENDERED_PURIFY_CONFIG.FORBID_TAGS).toContain(tag);
+		}
+		for (const attr of ["background", "srcset", "action", "formaction", "srcdoc"]) {
+			expect(RENDERED_PURIFY_CONFIG.FORBID_ATTR).toContain(attr);
+		}
+		expect(renderedKeepsElement("input", "text")).toBe(false);
+		expect(renderedKeepsElement("input", "submit")).toBe(false);
+		expect(renderedKeepsElement("input", "checkbox")).toBe(true);
+
+		const styleData = { attrName: "style", attrValue: "background-image:url(https://evil.test/x.png);color:red", keepAttr: true };
+		renderedKeepsStyle(styleData);
+		expect(styleData.attrValue).not.toMatch(/url\s*\(/i);
+
+		const badSvgData = {
+			attrName: "src",
+			attrValue: `data:image/svg+xml;base64,${Buffer.from("<svg><script>alert(1)</script></svg>", "utf8").toString("base64")}`,
+			keepAttr: true,
+		};
+		renderedKeepsSvgDataSrc(badSvgData);
+		expect(badSvgData.keepAttr).toBe(false);
+
+		const cleanMermaid = sanitizeMermaidSvg('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect width="10" height="10"/></svg>');
+		expect(cleanMermaid).not.toContain("<script");
+		expect(cleanMermaid).toContain("<rect");
+
+		// Structural check on `renderCleanHtmlForExport` & `printHtmlDocument`:
+		const pdSrc = readSrc("src/view/projectDocs.ts");
+		const renderFn = pdSrc.slice(
+			pdSrc.indexOf("export async function renderCleanHtmlForExport("),
+			pdSrc.indexOf("function downloadBlobFile("),
+		);
+		expect(renderFn).toContain("sanitizeRendered(rawHtml)");
+		expect(renderFn).toContain("sanitizeMermaidSvg(svg)");
+		expect(renderFn).not.toContain("DOMPurify.sanitize");
+		expect(renderFn).not.toContain("data-export-mermaid");
+		expect(renderFn).not.toContain("==([^=\\n]+)==");
+
+		const printFn = pdSrc.slice(
+			pdSrc.indexOf("function printHtmlDocument("),
+			pdSrc.indexOf("export async function exportDocAs("),
+		);
+		expect(printFn).toContain('frame.setAttribute("sandbox", "allow-same-origin allow-modals")');
+		expect(printFn).not.toContain("allow-scripts");
+
+		// End-to-end quote-aware export style pass (C3-P2-1): clean title attr with embedded `style='...' onmouseover=...` must NEVER break out!
+		const postSanitizeTable = inlineExportStyles(
+			`<table title="x style='a' onmouseover=alert(1) z=" data-style="keep"><tr><td title="a > b" style="text-align:right">val</td></tr></table>`,
+		);
+		expect(postSanitizeTable).toContain(`title="x style='a' onmouseover=alert(1) z="`);
+		expect(postSanitizeTable).toContain(`data-style="keep"`);
+		expect(postSanitizeTable).toMatch(/^<table style="border-collapse:collapse;[^"]+" title="x style='a' onmouseover=alert\(1\) z=" data-style="keep">/);
+		const tdMatch = /<td\b[^>]*>val<\/td>/.exec(postSanitizeTable);
+		expect(tdMatch).toBeNull(); // quoted `a > b` means naive `[^>]*` won't capture full tag, confirming real scanner handled `>` inside quotes!
+		expect(postSanitizeTable).toContain(`<td title="a > b" style="border:1px solid #d4d4d8;padding:6px 10px;text-align:left;vertical-align:top;text-align:right">val</td>`);
+
+		// C3-D7 view site: exportDeploymentManifest uses safeExportCsvRow for appended git commit rows
+		const depFn = pdSrc.slice(
+			pdSrc.indexOf("export async function exportDeploymentManifest("),
+			pdSrc.indexOf("export async function closeoutTicket("),
+		);
+		expect(depFn).toContain("safeExportCsvRow(");
+	});
+
+	test("C3-D5 [REQ-02][REQ-07][REQ-16][REQ-20][REQ-21][REQ-22][CTR-07][STATE-02]: same-Primary workspace reset (workspaceResetEpoch) cancels in-flight useProject, editDocFrontMatter, setStatus, tickTask, unlinkSchemaDocSql, closeoutTicket, exportDocAs, importDocxDrop, newFolderIn & splitTicketSubticket", async () => {
+		const pendingResets: Promise<void>[] = [];
+		const triggerSamePrimaryReset = () => {
+			const ws = snapshot(state).workspace!;
+			const p = handleRemoteWorkspaceChange(
+				{
+					root: ws.root,
+					name: ws.name,
+					folders: (ws.folders ?? []).map((f) => ({ ...f })),
+					...(ws.workspaceFile ? { workspaceFile: ws.workspaceFile } : {}),
+				},
+				"reset",
+			).catch(() => {});
+			pendingResets.push(p);
+			flush();
+		};
+		const drainResets = async () => {
+			await Promise.all(pendingResets.splice(0));
+		};
+
+		// 1. useProject discards stale docs() response resolved AFTER a same-Primary `"reset"`!
+		const epochBefore = workspaceResetEpoch();
+		let releaseFirstDocs!: () => void;
+		let docsCall = 0;
+		await withMockBackend(
+			(method) => {
+				if (method === "docs") {
+					docsCall++;
+					if (docsCall === 1) {
+						return new Promise<DocFile[]>((res) => {
+							releaseFirstDocs = () =>
+								res([{ path: `${ROOT}/docs/stale.md`, name: "stale.md", group: "docs", exists: true }]);
+						});
+					}
+					return [{ path: `${ROOT}/docs/fresh.md`, name: "fresh.md", group: "docs", exists: true }];
+				}
+				return null;
+			},
+			async () => {
+				let stop!: () => void;
+				createRoot((dispose) => {
+					stop = dispose;
+					useProject();
+				});
+				try {
+					await new Promise((r) => setTimeout(r, 200));
+					expect(docsCall).toBe(1);
+					// Same Primary root & same workspaceKey — ONLY workspaceResetEpoch() increments!
+					triggerSamePrimaryReset();
+					expect(workspaceResetEpoch()).toBeGreaterThan(epochBefore);
+					releaseFirstDocs();
+					await new Promise((r) => setTimeout(r, 220));
+					expect(docs().some((d) => d.name === "stale.md")).toBe(false);
+					expect(docs().some((d) => d.name === "fresh.md")).toBe(true);
+					await drainResets();
+				} finally {
+					stop();
+				}
+			},
+		);
+
+		// 2. editDocFrontMatter, setStatus, tickTask, unlinkSchemaDocSql, newFolderIn, and importDocxDrop abort cleanly with 0 writes on same-Primary `"reset"`.
+		const docPath = `${ROOT}/docs/tickets/LIMS-77.md`;
+		let writes = 0;
+		let creates = 0;
+		let statusRes = true;
+		let editRes = true;
+		let folderRes = true;
+		askHandler = async () => {
+			triggerSamePrimaryReset();
+			return "sub-folder";
+		};
+		await withMockBackend(
+			(method) => {
+				if (method === "read") {
+					triggerSamePrimaryReset();
+					return { binary: false, text: "---\nticket: LIMS-77\nstatus: open\nsource: schema/a.sql\n---\n\n- [ ] Task one\n" };
+				}
+				if (method === "write") {
+					writes++;
+					return { mtime: 1 };
+				}
+				if (method === "create") {
+					creates++;
+					return null;
+				}
+				if (method === "importDocxBytes") {
+					triggerSamePrimaryReset();
+					return { path: `${ROOT}/docs/imported.md`, images: [] };
+				}
+				return null;
+			},
+			async () => {
+				editRes = await docsPanel.editDocFrontMatter(docPath, "status", (t) => t.replace("open", "done"));
+				statusRes = await viewDocs.setStatus(docPath, "done");
+				await viewDocs.tickTask(docPath, 0);
+				await viewDocs.unlinkSchemaDocSql(docPath);
+				folderRes = await newFolderIn("docs", false);
+				const dropRes = await viewDocs.importDocxDrop({
+					fileName: "drop.docx",
+					base64: "UEs=",
+					destDir: `${ROOT}/docs`,
+				});
+				expect(dropRes).toBeNull();
+				await drainResets();
+			},
+		);
+		expect(editRes).toBe(false);
+		expect(statusRes).toBe(false);
+		expect(folderRes).toBe(false);
+		expect(writes).toBe(0);
+		expect(creates).toBe(0);
+
+		// 3. Structural guarantee: ZERO 2-arg `sameWorkspace(a, b)` or legacy `root() !== startRoot` checks remain in projectDocs.ts / Docs.tsx,
+		//    and commands.ts export-ticket-packet / export-deployment-manifest check workspaceResetEpoch().
+		for (const rel of ["src/view/projectDocs.ts", "src/view/panels/Docs.tsx"]) {
+			const src = readSrc(rel);
+			const body = src.slice(src.indexOf("const sameWorkspace") + 260);
+			expect(body, `${rel} must not contain 2-arg sameWorkspace calls`).not.toMatch(/sameWorkspace\([^,\n]+,[^,\n)]+\)/);
+			expect(body, `${rel} must not contain root() !== startRoot checks`).not.toMatch(/root\(\)\s*!==\s*(?:startRoot|wsRoot)/);
+		}
+		const cmdSrc = readSrc("src/view/commands.ts");
+		for (const [idNeedle, nextNeedle] of [
+			['id: "export-ticket-packet"', 'id: "export-deployment-manifest"'],
+			['id: "export-deployment-manifest"', 'id: "closeout-ticket"'],
+		] as const) {
+			const block = cmdSrc.slice(cmdSrc.indexOf(idNeedle), cmdSrc.indexOf(nextNeedle));
+			expect(block, `${idNeedle} checks workspaceResetEpoch`).toContain("workspaceResetEpoch() !== startEpoch");
+		}
+	});
+
+	test("C3-D9 [REQ-07][REQ-09][REQ-19][REQ-22][CTR-06][ERR-02]: nested Read-Only pre-flight checks block link/unlink, importTickets, importLegacyDoc, onboardBrownfieldWorkspace & generateTestExecutionProtocol", async () => {
+		const nestedRoSetup = (roRel: string) => {
+			resetViewState({ readOnly: false });
+			const roPath = `${ROOT}/${roRel}`;
+			setState((s) => {
+				s.workspace = {
+					root: ROOT,
+					name: "proj",
+					folders: [
+						{ path: ROOT, name: "proj", primary: true, readOnly: false },
+						{ path: roPath, name: roRel, readOnly: true },
+					],
+				};
+			});
+			flush();
+			return roPath;
+		};
+
+		// 1. importLegacyDoc refuses after picking `specs` when `docs/specs` is nested RO without calling importDocFile.
+		nestedRoSetup("docs/specs");
+		let importDocFileCalls = 0;
+		quickPickHandler = async () => "specs";
+		await withMockBackend(
+			(method) => {
+				if (method === "importDocFile") {
+					importDocFileCalls++;
+					return { path: `${ROOT}/docs/specs/x.md`, images: [], kind: "md" };
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.importLegacyDoc(undefined, `${ROOT}/external.md`);
+			},
+		);
+		expect(importDocFileCalls).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// 2. generateTestExecutionProtocol refuses nested RO `docs/tests` BEFORE phase/environment QuickPicks!
+		nestedRoSetup("docs/tests");
+		const ticketPath = `${ROOT}/docs/tickets/LIMS-88.md`;
+		const ticketDoc: DocFile = {
+			path: ticketPath,
+			name: "LIMS-88.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-88",
+			title: "RO Protocol Test",
+			status: "open",
+		};
+		let phasePickCalls = 0;
+		quickPickHandler = async () => {
+			phasePickCalls++;
+			return "OQ";
+		};
+		await withMockBackend(
+			(method) => {
+				if (method === "docs") return [ticketDoc];
+				return null;
+			},
+			async () => {
+				let stop!: () => void;
+				createRoot((dispose) => {
+					stop = dispose;
+					useProject();
+				});
+				await new Promise((r) => setTimeout(r, 200));
+				try {
+					await viewDocs.generateTestExecutionProtocol(ticketPath);
+				} finally {
+					stop();
+				}
+			},
+		);
+		expect(phasePickCalls).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// 3. onboardBrownfieldWorkspace refuses nested RO `docs/registries` before prompting QuickPick!
+		nestedRoSetup("docs/registries");
+		let onboardPickCalls = 0;
+		quickPickHandler = async () => {
+			onboardPickCalls++;
+			return "onboard";
+		};
+		await withMockBackend(
+			(method) => {
+				if (method === "files") return [`${ROOT}/src/main.ssl`];
+				if (method === "read") throw new Error("ENOENT");
+				return null;
+			},
+			async () => {
+				await viewDocs.onboardBrownfieldWorkspace();
+			},
+		);
+		expect(onboardPickCalls).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// 4. linkDocumentToTicket & unlinkDocumentFromTicket refuse nested RO target doc without writing!
+		const roKnowledge = nestedRoSetup("docs/knowledge");
+		const roTarget: DocFile = {
+			path: `${roKnowledge}/reference/locked.md`,
+			name: "locked.md",
+			group: "knowledge",
+			kind: "reference",
+			exists: true,
+			title: "Locked Ref",
+		};
+		let linkWrites = 0;
+		quickPickHandler = async () => roTarget;
+		await withMockBackend(
+			(method, args) => {
+				if (method === "docs") return [ticketDoc, roTarget];
+				if (method === "read") {
+					const p = String(args[0] ?? "");
+					if (p === ticketPath) return { binary: false, text: "---\nticket: LIMS-88\n---\n\n# LIMS-88\n" };
+					return { binary: false, text: "---\nticket: LIMS-88\n---\n\n# Locked\n" };
+				}
+				if (method === "write") {
+					linkWrites++;
+					return { mtime: 1 };
+				}
+				return null;
+			},
+			async () => {
+				let stop!: () => void;
+				createRoot((dispose) => {
+					stop = dispose;
+					useProject();
+				});
+				await new Promise((r) => setTimeout(r, 200));
+				try {
+					await viewDocs.linkDocumentToTicket(ticketPath, "LIMS-88");
+					await viewDocs.unlinkDocumentFromTicket(ticketPath, "LIMS-88", roTarget);
+				} finally {
+					stop();
+				}
+			},
+		);
+		expect(linkWrites).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// 5. importTickets skips nested RO ticket subfolder without writing!
+		const roSub = nestedRoSetup("docs/tickets/LIMS-RO");
+		const roTicketPath = `${roSub}/LIMS-RO.md`;
+		const roTicketDoc: DocFile = {
+			path: roTicketPath,
+			name: "LIMS-RO.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-RO",
+			ticketFolder: roSub,
+			title: "Old",
+			status: "open",
+		};
+		let ticketImportWrites = 0;
+		askHandler = async () => `${ROOT}/export.csv`;
+		chooseHandler = async () => "Update existing";
+		await withMockBackend(
+			(method, args) => {
+				if (method === "docs") return [roTicketDoc];
+				if (method === "read") {
+					const p = String(args[0] ?? "");
+					if (p.endsWith("export.csv")) return { binary: false, text: "Issue key,Summary,Status\nLIMS-RO,Updated,Done\n" };
+					return { binary: false, text: "---\nticket: LIMS-RO\nstatus: open\ntitle: Old\n---\n\n# LIMS-RO: Old\n" };
+				}
+				if (method === "write") {
+					ticketImportWrites++;
+					return { mtime: 1 };
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.importTickets();
+			},
+		);
+		expect(ticketImportWrites).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+	});
+
+	test("C3-D11 [REQ-02][STATE-09]: Rows, RowMenu (window + panel), and FilterBox guard IME composition (isComposing / keyCode === 229) behaviorally and structurally", async () => {
+		const { filterKey, filterToggle, handleFilterBoxKeyDown } = await import("../src/view/FilterBox");
+
+		// 1. Behavioral IME dispatch verification on FilterBox keydown & Ctrl+F filterKey:
+		let filterVal = "abc";
+		let dismissed = 0;
+		let customKeys = 0;
+		let disposeFb: (() => void) | undefined;
+		try {
+			let toggle!: ReturnType<typeof filterToggle>;
+			createRoot((dispose) => {
+				disposeFb = dispose;
+				toggle = filterToggle(
+					() => filterVal,
+					(v) => {
+						filterVal = v;
+					},
+				);
+			});
+			// Composing Ctrl+F (isComposing: true or keyCode 229) must NOT open filter box!
+			const mkKey = (overrides: Record<string, any>) =>
+				({
+					key: "f",
+					ctrlKey: false,
+					metaKey: false,
+					shiftKey: false,
+					altKey: false,
+					isComposing: false,
+					keyCode: 0,
+					target: { closest: () => null },
+					currentTarget: { value: filterVal },
+					preventDefault() {},
+					stopPropagation() {},
+					...overrides,
+				}) as any;
+			expect(filterKey(mkKey({ key: "f", ctrlKey: true, isComposing: true }), toggle)).toBe(false);
+			expect(filterKey(mkKey({ key: "f", ctrlKey: true, keyCode: 229 }), toggle)).toBe(false);
+			expect(filterKey(mkKey({ key: "f", ctrlKey: true }), toggle)).toBe(true);
+			expect(toggle.shown()).toBe(true);
+
+			const handlers = {
+				toggle,
+				onInput: (v: string) => {
+					filterVal = v;
+				},
+				onDismiss: () => {
+					dismissed++;
+				},
+				onKeyDown: () => {
+					customKeys++;
+				},
+			};
+			// Composing Escape & ArrowDown are ignored (never clear filterVal or fire onKeyDown).
+			handleFilterBoxKeyDown(mkKey({ key: "Escape", isComposing: true, keyCode: 27 }), handlers);
+			handleFilterBoxKeyDown(mkKey({ key: "ArrowDown", isComposing: false, keyCode: 229 }), handlers);
+			expect(filterVal).toBe("abc");
+			expect(customKeys).toBe(0);
+			expect(dismissed).toBe(0);
+
+			// Non-composing Escape clears text first, then dismisses on second Escape; ArrowDown forwards!
+			handleFilterBoxKeyDown(mkKey({ key: "ArrowDown", keyCode: 40 }), handlers);
+			expect(customKeys).toBe(1);
+			handleFilterBoxKeyDown(mkKey({ key: "Escape", keyCode: 27, currentTarget: { value: filterVal } }), handlers);
+			expect(filterVal).toBe("");
+			expect(dismissed).toBe(0);
+			handleFilterBoxKeyDown(mkKey({ key: "Escape", keyCode: 27, currentTarget: { value: "" } }), handlers);
+			expect(dismissed).toBe(1);
+			expect(toggle.shown()).toBe(false);
+		} finally {
+			disposeFb?.();
+		}
+
+		// 2. Structural IME guards on Rows.tsx, RowMenu.tsx (window + panel), and FilterBox.tsx:
+		const rowsSrc = readSrc("src/view/panels/Rows.tsx");
+		const rowMenuSrc = readSrc("src/view/panels/RowMenu.tsx");
+		const filterBoxSrc = readSrc("src/view/FilterBox.tsx");
+
+		const rowsKey = rowsSrc.slice(rowsSrc.indexOf("const onKeyDown = (e: KeyboardEvent)"), rowsSrc.indexOf("const inRow ="));
+		expect(rowsKey).toContain("if (e.isComposing || e.keyCode === 229) return;");
+
+		const rmWinKey = rowMenuSrc.slice(rowMenuSrc.indexOf("const onWindowKey = (e: KeyboardEvent)"), rowMenuSrc.indexOf("const onLeave ="));
+		expect(rmWinKey).toContain("if (e.isComposing || e.keyCode === 229) return;");
+
+		const rmPanelKey = rowMenuSrc.slice(rowMenuSrc.indexOf("const onPanelKeyDown = ("), rowMenuSrc.indexOf("const renderItems = ("));
+		expect(rmPanelKey).toContain("if (e.isComposing || e.keyCode === 229) return;");
+
+		expect(filterBoxSrc).toContain("onKeyDown={(e) => handleFilterBoxKeyDown(e, props)}");
+	});
+
+	test("C3-P2-4 [REQ-07][REQ-12][REQ-14][REQ-19][CTR-07][ERR-02]: same-Primary reset cancels linkNonTicketToTicket, renameTagAcrossWorkspace, trashTicket, archiveTicket, commands & schemaHover; commands enforce nested-RO pre-flight before QuickPick", async () => {
+		const pendingResets: Promise<void>[] = [];
+		const triggerSamePrimaryReset = () => {
+			const ws = snapshot(state).workspace!;
+			pendingResets.push(
+				handleRemoteWorkspaceChange(
+					{
+						root: ws.root,
+						name: ws.name,
+						folders: (ws.folders ?? []).map((f) => ({ ...f })),
+						...(ws.workspaceFile ? { workspaceFile: ws.workspaceFile } : {}),
+					},
+					"reset",
+				).catch(() => {}),
+			);
+			flush();
+		};
+		const drainResets = async () => {
+			await Promise.all(pendingResets.splice(0));
+		};
+
+		// 1. linkNonTicketToTicket aborts mid-initial-read AND mid-re-read on same-Primary reset with 0 writes & 0 stale toasts.
+		resetViewState({ readOnly: false });
+		const specPath = `${ROOT}/docs/specs/s1.md`;
+		const ticketDoc: DocFile = {
+			path: `${ROOT}/docs/tickets/LIMS-91.md`,
+			name: "LIMS-91.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-91",
+			title: "Reset Link Ticket",
+			status: "open",
+		};
+		let writes = 0;
+		let pickCalls = 0;
+		quickPickHandler = async () => {
+			pickCalls++;
+			return ticketDoc;
+		};
+		await withMockBackend(
+			(method) => {
+				if (method === "read") {
+					triggerSamePrimaryReset();
+					return { binary: false, text: "---\nstatus: draft\n---\n# Spec\n" };
+				}
+				if (method === "write") {
+					writes++;
+					return { mtime: 1 };
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.linkNonTicketToTicket(specPath);
+				await drainResets();
+			},
+		);
+		expect(pickCalls).toBe(0);
+		expect(writes).toBe(0);
+
+		// 2. renameTagAcrossWorkspace aborts mid-read on same-Primary reset with 0 writes & 0 toasts.
+		resetViewState({ readOnly: false });
+		const taggedDoc: DocFile = {
+			path: `${ROOT}/docs/knowledge/reference/note.md`,
+			name: "note.md",
+			group: "knowledge",
+			kind: "reference",
+			exists: true,
+			tags: ["legacy"],
+		};
+		askHandler = async () => "modern";
+		chooseHandler = async (_p, opts) => opts?.[0] ?? null;
+		await withMockBackend(
+			(method) => {
+				if (method === "docs") return [taggedDoc];
+				if (method === "read") {
+					triggerSamePrimaryReset();
+					return { binary: false, text: "---\ntags: [legacy]\n---\nBody #legacy\n" };
+				}
+				if (method === "write") {
+					writes++;
+					return { mtime: 1 };
+				}
+				return null;
+			},
+			async () => {
+				let stop!: () => void;
+				createRoot((dispose) => {
+					stop = dispose;
+					useProject();
+				});
+				try {
+					await new Promise((r) => setTimeout(r, 200));
+					await viewDocs.renameTagAcrossWorkspace("legacy");
+					await drainResets();
+				} finally {
+					stop();
+				}
+			},
+		);
+		expect(writes).toBe(0);
+
+		// 3. Layout-2 trashTicket aborts after first backend.trash(file.path) if workspace resets mid-trash -> NEVER trashes sibling folder or emits stale toast!
+		resetViewState({ readOnly: false });
+		const l2Ticket: DocFile = {
+			path: `${ROOT}/docs/tickets/LIMS-92.md`,
+			name: "LIMS-92.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-92",
+			title: "Layout 2 Ticket",
+			ticketFolder: `${ROOT}/docs/tickets/LIMS-92`,
+			ticketFileCount: 1,
+		};
+		const trashed: string[] = [];
+		chooseHandler = async (_p, opts) => opts?.[0] ?? null;
+		await withMockBackend(
+			(method, args) => {
+				if (method === "linksTo" || method === "namesIn") return [];
+				if (method === "trash") {
+					trashed.push(String(args[0]));
+					triggerSamePrimaryReset();
+					return true;
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.trashTicket(l2Ticket);
+				await drainResets();
+			},
+		);
+		expect(trashed).toEqual([l2Ticket.path]);
+		expect(state.messages.some((m) => /Moved .* to the trash/i.test(m.text))).toBe(false);
+
+		// 4. commands.ts nested-RO pre-flight blocks `set-doc-status`, `archive-ticket`, `unarchive-ticket`, `promote-question` BEFORE QuickPick!
+		const { runCommand } = await import("../src/view/commands");
+		const nestedRoDoc = `${ROOT}/docs/specs/locked.md`;
+		resetViewState({ readOnly: false });
+		setState((s) => {
+			s.workspace = {
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/docs/specs`, name: "specs", readOnly: true },
+					{ path: `${ROOT}/docs/tickets`, name: "tickets", readOnly: true },
+					{ path: `${ROOT}/docs/knowledge/decisions`, name: "decisions", readOnly: true },
+				],
+			};
+			s.groups = [{ tabs: [nestedRoDoc], active: nestedRoDoc }];
+			s.activeGroup = 0;
+		});
+		flush();
+		pickCalls = 0;
+		quickPickHandler = async () => {
+			pickCalls++;
+			return null;
+		};
+		for (const cmdId of ["set-doc-status", "archive-ticket", "unarchive-ticket", "promote-question"] as const) {
+			runCommand(cmdId);
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		expect(pickCalls).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// 5. Structural guard on commands.ts dynamic imports & schemaHover.ts addSelectionToRegistry:
+		const cmdSrc = readSrc("src/view/commands.ts");
+		for (const fnNeedle of ["open-schema-at-cursor", "add-selection-to-registry", "async function runProjectDocAction("]) {
+			const idx = cmdSrc.indexOf(fnNeedle);
+			expect(idx, fnNeedle).toBeGreaterThan(-1);
+			expect(cmdSrc.slice(idx, idx + 450), `${fnNeedle} guards sameCmdWorkspace`).toContain("sameCmdWorkspace(");
+		}
+		const shSrc = readSrc("src/view/editor/schemaHover.ts");
+		const addSelBlock = shSrc.slice(shSrc.indexOf("export async function addSelectionToRegistry("));
+		expect(addSelBlock).toContain("workspaceResetEpoch() !== startEpoch");
+		expect(addSelBlock).toContain("workspaceKey(state.workspace) !== startWsKey");
+	});
+
+	test("C3-P3-1 & C3-P3-2 [REQ-07][CTR-07][CTR-08][ERR-02]: two-step ticket renames/unarchive/archiveAllDoneTickets roll back & abort on mid-rename reset, and Layout-2 nested-RO ticketFolder blocks before prompts", async () => {
+		const pendingResets: Promise<void>[] = [];
+		const triggerSamePrimaryReset = () => {
+			const ws = snapshot(state).workspace!;
+			pendingResets.push(
+				handleRemoteWorkspaceChange(
+					{
+						root: ws.root,
+						name: ws.name,
+						folders: (ws.folders ?? []).map((f) => ({ ...f })),
+						...(ws.workspaceFile ? { workspaceFile: ws.workspaceFile } : {}),
+					},
+					"reset",
+				).catch(() => {}),
+			);
+			flush();
+		};
+		const drainResets = async () => {
+			await Promise.all(pendingResets.splice(0));
+		};
+
+		// 1. Layout-2 `unarchiveTicket` with same-Primary reset during first `backend.rename`:
+		//    must roll back primary (`toPrimary -> fromPrimary`), NEVER execute second `rename(fromSibling, toSibling)`, and emit 0 toasts.
+		resetViewState({ readOnly: false });
+		const archivedL2: DocFile = {
+			path: `${ROOT}/docs/tickets/archive/LIMS-93.md`,
+			name: "LIMS-93.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-93",
+			title: "Archived L2",
+			status: "done",
+			ticketFolder: `${ROOT}/docs/tickets/archive/LIMS-93`,
+		};
+		let renames: [string, string][] = [];
+		chooseHandler = async (_p, opts) => opts?.[0] ?? null;
+		await withMockBackend(
+			(method, args) => {
+				if (method === "list" || method === "docs") return [];
+				if (method === "rename") {
+					const pair: [string, string] = [String(args[0]), String(args[1])];
+					renames.push(pair);
+					if (renames.length === 1) triggerSamePrimaryReset();
+					return true;
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.unarchiveTicket(archivedL2);
+				await drainResets();
+			},
+		);
+		expect(renames).toEqual([
+			[`${ROOT}/docs/tickets/archive/LIMS-93.md`, `${ROOT}/docs/tickets/LIMS-93.md`],
+			[`${ROOT}/docs/tickets/LIMS-93.md`, `${ROOT}/docs/tickets/archive/LIMS-93.md`],
+		]);
+		expect(state.messages.some((m) => /Restored|error/i.test(m.text) || m.kind === "error")).toBe(false);
+
+		// 2. Layout-1 `renameTicket` with same-Primary reset during first `backend.rename(oldFolder, newFolder)`:
+		//    must roll back `newFolder -> oldFolder`, NEVER rename inner doc `movedDoc -> renamedDoc`, and emit 0 toasts.
+		resetViewState({ readOnly: false });
+		const l1Ticket: DocFile = {
+			path: `${ROOT}/docs/tickets/LIMS-94/LIMS-94.md`,
+			name: "LIMS-94.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-94",
+			title: "Bundle L1",
+			ticketFolder: `${ROOT}/docs/tickets/LIMS-94`,
+		};
+		renames = [];
+		askHandler = async () => "LIMS-940";
+		await withMockBackend(
+			(method, args) => {
+				if (method === "docs") return [l1Ticket];
+				if (method === "rename") {
+					const pair: [string, string] = [String(args[0]), String(args[1])];
+					renames.push(pair);
+					if (renames.length === 1) triggerSamePrimaryReset();
+					return true;
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.renameTicket(l1Ticket);
+				await drainResets();
+			},
+		);
+		expect(renames).toEqual([
+			[`${ROOT}/docs/tickets/LIMS-94`, `${ROOT}/docs/tickets/LIMS-940`],
+			[`${ROOT}/docs/tickets/LIMS-940`, `${ROOT}/docs/tickets/LIMS-94`],
+		]);
+		expect(state.messages.some((m) => /Renamed/i.test(m.text) || m.kind === "error")).toBe(false);
+
+		// 3. Layout-2 `renameTicket` with same-Primary reset + rejection during rename emits 0 stale error toasts.
+		resetViewState({ readOnly: false });
+		const l2Ticket: DocFile = {
+			path: `${ROOT}/docs/tickets/LIMS-95.md`,
+			name: "LIMS-95.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-95",
+			title: "Sibling L2",
+			ticketFolder: `${ROOT}/docs/tickets/LIMS-95`,
+		};
+		renames = [];
+		askHandler = async () => "LIMS-950";
+		await withMockBackend(
+			(method, args) => {
+				if (method === "docs") return [l2Ticket];
+				if (method === "rename") {
+					const pair: [string, string] = [String(args[0]), String(args[1])];
+					renames.push(pair);
+					if (renames.length === 1) {
+						triggerSamePrimaryReset();
+						throw new Error("EIO mid-reset");
+					}
+					return true;
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.renameTicket(l2Ticket);
+				await drainResets();
+			},
+		);
+		expect(renames).toEqual([[`${ROOT}/docs/tickets/LIMS-95.md`, `${ROOT}/docs/tickets/LIMS-950.md`]]);
+		expect(state.messages.some((m) => m.kind === "error" && /EIO mid-reset/.test(m.text))).toBe(false);
+
+		// 4. Layout-2 `archiveAllDoneTickets` (`Docs.tsx`) rolls back primary & breaks on mid-rename same-Primary reset!
+		resetViewState({ readOnly: false });
+		const doneL2: DocFile = {
+			path: `${ROOT}/docs/tickets/LIMS-96.md`,
+			name: "LIMS-96.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-96",
+			title: "Done L2",
+			status: "done",
+			ticketFolder: `${ROOT}/docs/tickets/LIMS-96`,
+		};
+		renames = [];
+		chooseHandler = async (_p, opts) => opts?.[0] ?? null;
+		await withMockBackend(
+			(method, args) => {
+				if (method === "docs") return [doneL2];
+				if (method === "list") return [];
+				if (method === "rename") {
+					const pair: [string, string] = [String(args[0]), String(args[1])];
+					renames.push(pair);
+					if (renames.length === 1) triggerSamePrimaryReset();
+					return true;
+				}
+				return null;
+			},
+			async () => {
+				let stop!: () => void;
+				createRoot((dispose) => {
+					stop = dispose;
+					useProject();
+				});
+				try {
+					await new Promise((r) => setTimeout(r, 200));
+					await docsPanel.archiveAllDoneTickets();
+					await drainResets();
+				} finally {
+					stop();
+				}
+			},
+		);
+		expect(renames).toEqual([
+			[`${ROOT}/docs/tickets/LIMS-96.md`, `${ROOT}/docs/tickets/archive/LIMS-96.md`],
+			[`${ROOT}/docs/tickets/archive/LIMS-96.md`, `${ROOT}/docs/tickets/LIMS-96.md`],
+		]);
+		expect(state.messages.some((m) => /Archived \d+ done/i.test(m.text))).toBe(false);
+
+		// 5. C3-P3-2: Layout-2 ticket with writable `.md` and nested Read-Only `ticketFolder` blocks BEFORE modals
+		//    in `renameTicket`, `archiveTicket`, `unarchiveTicket`, AND is excluded from `archive-ticket`/`unarchive-ticket` QuickPicks!
+		resetViewState({ readOnly: false });
+		const roActiveFolder = `${ROOT}/docs/tickets/LIMS-97`;
+		const roArchivedFolder = `${ROOT}/docs/tickets/archive/LIMS-98`;
+		setState((s) => {
+			s.workspace = {
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: roActiveFolder, name: "LIMS-97", readOnly: true },
+					{ path: roArchivedFolder, name: "LIMS-98", readOnly: true },
+				],
+			};
+		});
+		flush();
+		const activeRoL2: DocFile = {
+			path: `${ROOT}/docs/tickets/LIMS-97.md`,
+			name: "LIMS-97.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-97",
+			title: "Locked Folder Ticket",
+			status: "open",
+			ticketFolder: roActiveFolder,
+		};
+		const archivedRoL2: DocFile = {
+			path: `${ROOT}/docs/tickets/archive/LIMS-98.md`,
+			name: "LIMS-98.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-98",
+			title: "Locked Archive Folder Ticket",
+			status: "done",
+			ticketFolder: roArchivedFolder,
+		};
+		let modalCalls = 0;
+		askHandler = async () => {
+			modalCalls++;
+			return "LIMS-970";
+		};
+		chooseHandler = async () => {
+			modalCalls++;
+			return "Archive";
+		};
+		quickPickHandler = async () => {
+			modalCalls++;
+			return null;
+		};
+		await viewDocs.renameTicket(activeRoL2);
+		await viewDocs.archiveTicket(activeRoL2);
+		await viewDocs.unarchiveTicket(archivedRoL2);
+		expect(modalCalls).toBe(0);
+
+		const { runCommand } = await import("../src/view/commands");
+		await withMockBackend(
+			(method) => (method === "docs" ? [activeRoL2, archivedRoL2] : null),
+			async () => {
+				let stop!: () => void;
+				createRoot((dispose) => {
+					stop = dispose;
+					useProject();
+				});
+				try {
+					await new Promise((r) => setTimeout(r, 200));
+					runCommand("archive-ticket");
+					runCommand("unarchive-ticket");
+					await new Promise((r) => setTimeout(r, 20));
+				} finally {
+					stop();
+				}
+			},
+		);
+		expect(modalCalls).toBe(0);
+	});
+
+	test("C3-P4-1, C3-P4-2 & C3-P4-3 [REQ-07][REQ-16][REQ-17][CTR-07][CTR-08][ERR-02]: bulkArchive helpers, createTicketFolder, archiveSpecOrDecision, followPlanPaths, put() & all catch blocks abort cleanly on same-Primary reset", async () => {
+		const pendingResets: Promise<void>[] = [];
+		const triggerSamePrimaryReset = () => {
+			const ws = snapshot(state).workspace!;
+			pendingResets.push(
+				handleRemoteWorkspaceChange(
+					{
+						root: ws.root,
+						name: ws.name,
+						folders: (ws.folders ?? []).map((f) => ({ ...f })),
+						...(ws.workspaceFile ? { workspaceFile: ws.workspaceFile } : {}),
+					},
+					"reset",
+				).catch(() => {}),
+			);
+			flush();
+		};
+		const drainResets = async () => {
+			await Promise.all(pendingResets.splice(0));
+		};
+
+		// 1. C3-P4-1a: `archiveTicketFilesAtomic` (used by `bulkArchive` & `archiveAllDoneTickets`) Layout-2 ticket where rename #1 triggers same-Primary reset -> rolls back primary, zero sibling rename, zero retargetScopedFolder, returns "aborted"!
+		resetViewState({ readOnly: false });
+		const l2Bulk: DocFile = {
+			path: `${ROOT}/docs/tickets/LIMS-201.md`,
+			name: "LIMS-201.md",
+			group: "tickets",
+			exists: true,
+			ticket: "LIMS-201",
+			title: "Bulk L2",
+			status: "done",
+			ticketFolder: `${ROOT}/docs/tickets/LIMS-201`,
+		};
+		let renames: [string, string][] = [];
+		let retargets = 0;
+		let linksToCalls = 0;
+		const wsKey1 = workspaceKey(state.workspace);
+		const epoch1 = workspaceResetEpoch();
+		let ticketRes: Awaited<ReturnType<typeof docsPanel.archiveTicketFilesAtomic>> | undefined;
+		await withMockBackend(
+			(method, args) => {
+				if (method === "list" || method === "docs") return [];
+				if (method === "rename") {
+					const pair: [string, string] = [String(args[0]), String(args[1])];
+					renames.push(pair);
+					if (renames.length === 1) triggerSamePrimaryReset();
+					return true;
+				}
+				return null;
+			},
+			async () => {
+				ticketRes = await docsPanel.archiveTicketFilesAtomic(
+					l2Bulk,
+					`${ROOT}/docs/tickets/archive`,
+					ROOT,
+					wsKey1,
+					epoch1,
+					() => {
+						retargets++;
+					},
+				);
+				await drainResets();
+			},
+		);
+		expect(ticketRes as any).toEqual({ status: "aborted" });
+		expect(renames).toEqual([
+			[`${ROOT}/docs/tickets/LIMS-201.md`, `${ROOT}/docs/tickets/archive/LIMS-201.md`],
+			[`${ROOT}/docs/tickets/archive/LIMS-201.md`, `${ROOT}/docs/tickets/LIMS-201.md`],
+		]);
+		expect(retargets).toBe(0);
+
+		// 2. C3-P4-1b: `archiveSingleDocAtomic` (used by `bulkArchive` docsToArchive) where rename triggers same-Primary reset -> returns "aborted", zero toasts!
+		resetViewState({ readOnly: false });
+		const specBulk: DocFile = {
+			path: `${ROOT}/docs/specs/spec-201.md`,
+			name: "spec-201.md",
+			group: "specs",
+			exists: true,
+			title: "Spec 201",
+			status: "draft",
+		};
+		renames = [];
+		const wsKey2 = workspaceKey(state.workspace);
+		const epoch2 = workspaceResetEpoch();
+		let docRes: Awaited<ReturnType<typeof docsPanel.archiveSingleDocAtomic>> | undefined;
+		await withMockBackend(
+			(method, args) => {
+				if (method === "list" || method === "docs") return [];
+				if (method === "rename") {
+					renames.push([String(args[0]), String(args[1])]);
+					triggerSamePrimaryReset();
+					return true;
+				}
+				return null;
+			},
+			async () => {
+				docRes = await docsPanel.archiveSingleDocAtomic(specBulk, ROOT, wsKey2, epoch2);
+				await drainResets();
+			},
+		);
+		expect(docRes as any).toEqual({ status: "aborted" });
+		expect(renames).toEqual([[`${ROOT}/docs/specs/spec-201.md`, `${ROOT}/docs/specs/archive/spec-201.md`]]);
+		expect(state.messages.some((m) => /Archived/i.test(m.text) || m.kind === "error")).toBe(false);
+
+		// Also verify `bulkArchive` delegates to `archiveTicketFilesAtomic` + `archiveSingleDocAtomic` and guards every `followRename` catch with `sameWorkspace`.
+		const docsSrc = readSrc("src/view/panels/Docs.tsx");
+		const bulkBlock = docsSrc.slice(
+			docsSrc.indexOf("const bulkArchive = async () => {"),
+			docsSrc.indexOf("const focusedTicketPaths ="),
+		);
+		expect(bulkBlock).toContain("archiveTicketFilesAtomic(");
+		expect(bulkBlock).toContain("archiveSingleDocAtomic(");
+		expect(bulkBlock.match(/catch \(e: any\) \{\s*if \(!sameWorkspace\(root, startWsKey, startEpoch\)\) break;/g)?.length).toBe(2);
+
+		// 3. C3-P4-2a: `createTicketFolder` blocks nested-RO destination `folderPath` BEFORE opening choose()!
+		resetViewState({ readOnly: false });
+		const roDestFolder = `${ROOT}/docs/tickets/LIMS-202`;
+		setState((s) => {
+			s.workspace = {
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: roDestFolder, name: "LIMS-202", readOnly: true },
+				],
+			};
+		});
+		flush();
+		let chooseCalls = 0;
+		chooseHandler = async (_p, opts) => {
+			chooseCalls++;
+			return opts?.[0] ?? null;
+		};
+		expect(await viewDocs.createTicketFolder(`${ROOT}/docs/tickets/LIMS-202.md`)).toBeNull();
+		expect(chooseCalls).toBe(0);
+
+		// 4. C3-P4-2b: `createTicketFolder` mid-rename same-Primary reset (resolving & throwing) returns null, 0 linksTo, 0 toasts!
+		for (const shouldThrow of [false, true]) {
+			resetViewState({ readOnly: false });
+			linksToCalls = 0;
+			chooseHandler = async (_p, opts) => opts?.[0] ?? null;
+			let res: string | null = "sentinel";
+			await withMockBackend(
+				(method) => {
+					if (method === "docs") return [];
+					if (method === "linksTo") {
+						linksToCalls++;
+						return [];
+					}
+					if (method === "rename") {
+						triggerSamePrimaryReset();
+						if (shouldThrow) throw new Error("EIO createTicketFolder");
+						return true;
+					}
+					return null;
+				},
+				async () => {
+					res = await viewDocs.createTicketFolder(`${ROOT}/docs/tickets/LIMS-203.md`);
+					await drainResets();
+				},
+			);
+			expect(res).toBeNull();
+			expect(linksToCalls).toBe(0);
+			expect(state.messages.some((m) => /Moved|EIO createTicketFolder/i.test(m.text) || m.kind === "error")).toBe(false);
+		}
+
+		// 5. C3-P4-2c: `archiveSpecOrDecision` mid-rename same-Primary reset (resolving & throwing) emits 0 toasts, 0 editDocFrontMatter reads, 0 followRename!
+		for (const shouldThrow of [false, true]) {
+			resetViewState({ readOnly: false });
+			linksToCalls = 0;
+			let reads = 0;
+			chooseHandler = async (_p, opts) => opts?.[0] ?? null;
+			await withMockBackend(
+				(method) => {
+					if (method === "list" || method === "docs") return [];
+					if (method === "read") {
+						reads++;
+						return { binary: false, text: "---\nstatus: draft\n---\n# Spec\n" };
+					}
+					if (method === "linksTo") {
+						linksToCalls++;
+						return [];
+					}
+					if (method === "rename") {
+						triggerSamePrimaryReset();
+						if (shouldThrow) throw new Error("EIO archiveSpec");
+						return true;
+					}
+					return null;
+				},
+				async () => {
+					await docsPanel.archiveSpecOrDecision(specBulk);
+					await drainResets();
+				},
+			);
+			expect(reads).toBe(0);
+			expect(linksToCalls).toBe(0);
+			expect(state.messages.some((m) => /Archived|EIO archiveSpec/i.test(m.text) || m.kind === "error")).toBe(false);
+		}
+
+		// 6. C3-P4-3a: `followRename` -> `followPlanPaths` resets mid-read -> 0 stale "Update plan" modals & 0 toasts!
+		resetViewState({ readOnly: false });
+		const planPath = `${ROOT}/design/flow.plan.json`;
+		const planDoc: DocFile = { path: planPath, name: "flow.plan.json", group: "plans", exists: true };
+		const fromScript = `${ROOT}/src/old.ssl`;
+		const toScript = `${ROOT}/src/new.ssl`;
+		chooseCalls = 0;
+		chooseHandler = async (_p, opts) => {
+			chooseCalls++;
+			return opts?.[0] ?? null;
+		};
+		await withMockBackend(
+			(method) => {
+				if (method === "linksTo" || method === "namesIn") return [];
+				if (method === "docs") return [planDoc];
+				if (method === "read") {
+					triggerSamePrimaryReset();
+					return {
+						binary: false,
+						text: JSON.stringify({
+							version: 1,
+							title: "Flow",
+							targets: ["src/old.ssl"],
+							nodes: [],
+							edges: [],
+						}),
+					};
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.followRename(fromScript, toScript, [planDoc]);
+				await drainResets();
+			},
+		);
+		expect(chooseCalls).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error")).toBe(false);
+
+		// 7. C3-P4-3b: `followRename` -> `followPaths` `put()` rejects while workspace resets -> 0 stale error toasts!
+		resetViewState({ readOnly: false });
+		const refDoc = `${ROOT}/docs/guide.md`;
+		let writeCalls = 0;
+		chooseHandler = async (_p, opts) => opts?.[0] ?? null;
+		await withMockBackend(
+			(method) => {
+				if (method === "linksTo") {
+					return [{ path: refDoc, line: 1, column: 10, href: "../src/old.ssl", rest: "", from: "doc", kind: "markdown" }];
+				}
+				if (method === "docs" || method === "namesIn" || method === "files") return [];
+				if (method === "read") return { binary: false, text: "See [Old](../src/old.ssl).\n" };
+				if (method === "historyKeep") return true;
+				if (method === "write") {
+					writeCalls++;
+					triggerSamePrimaryReset();
+					throw new Error("EIO followWrite");
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.followRename(fromScript, toScript, []);
+				await drainResets();
+			},
+		);
+		expect(writeCalls).toBe(1);
+		expect(state.messages.some((m) => /EIO followWrite/i.test(m.text) || m.kind === "error")).toBe(false);
+	});
+
+	test("C3-P5-1, C3-P5-2 & C3-P5-3 [REQ-01][REQ-02][REQ-06][REQ-13][REQ-16][REQ-17][CTR-06][CTR-07][STATE-06][ERR-02]: await->modal guards, editDocFrontMatter/ER/newPlan/templater reset guards, and docs/STATE.md RO parity", async () => {
+		const pendingResets: Promise<void>[] = [];
+		const triggerSamePrimaryReset = () => {
+			const ws = snapshot(state).workspace!;
+			pendingResets.push(
+				handleRemoteWorkspaceChange(
+					{
+						root: ws.root,
+						name: ws.name,
+						folders: (ws.folders ?? []).map((f) => ({ ...f })),
+						...(ws.workspaceFile ? { workspaceFile: ws.workspaceFile } : {}),
+					},
+					"reset",
+				).catch(() => {}),
+			);
+			flush();
+		};
+		const drainResets = async () => {
+			await Promise.all(pendingResets.splice(0));
+		};
+
+		// 1. C3-P5-1a: `followRename` -> `followPaths` own-link scan resets during `backend.read` -> 0 stale modals!
+		resetViewState({ readOnly: false });
+		let chooseCalls = 0;
+		chooseHandler = async (_p, opts) => {
+			chooseCalls++;
+			return opts?.[0] ?? null;
+		};
+		await withMockBackend(
+			(method) => {
+				if (method === "linksTo" || method === "namesIn" || method === "docs" || method === "files") return [];
+				if (method === "read") {
+					triggerSamePrimaryReset();
+					return { binary: false, text: "See [Ref](./sibling.md).\n" };
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.followRename(`${ROOT}/docs/old.md`, `${ROOT}/docs/sub/old.md`, []);
+				await drainResets();
+			},
+		);
+		expect(chooseCalls).toBe(0);
+
+		// 2. C3-P5-1b: `followRename` -> `followNames` bare-name `wasThere()` resets during `backend.files` -> 0 stale modals!
+		resetViewState({ readOnly: false });
+		chooseCalls = 0;
+		const refDoc = `${ROOT}/docs/guide.md`;
+		const beforeList: DocFile[] = [
+			{ path: `${ROOT}/docs/shot.png`, name: "shot.png", group: "docs", exists: true },
+			{ path: refDoc, name: "guide.md", group: "docs", exists: true },
+		];
+		await withMockBackend(
+			(method) => {
+				if (method === "linksTo" || method === "docs") return [];
+				if (method === "namesIn") {
+					return [{ path: refDoc, line: 1, name: "shot.png", embed: true }];
+				}
+				if (method === "files") {
+					triggerSamePrimaryReset();
+					return [`${ROOT}/docs/assets/shot.png`, refDoc];
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.followRename(`${ROOT}/docs/shot.png`, `${ROOT}/docs/assets/shot.png`, beforeList);
+				await drainResets();
+			},
+		);
+		expect(chooseCalls).toBe(0);
+
+		// 3. C3-P5-1c: `generateSqlFromSchemaDoc` existing-SQL read resets during `backend.read` -> 0 danger overwrite modals!
+		resetViewState({ readOnly: false });
+		chooseCalls = 0;
+		const schemaMd = `${ROOT}/schema/database/ORDERS.md`;
+		const schemaSql = `${ROOT}/schema/database/ORDERS.sql`;
+		const tableMd =
+			"---\ntitle: ORDERS\nsource: schema/database/ORDERS.sql\n---\n\n# ORDERS\n\n| Column | Type | Null | Notes |\n| --- | --- | --- | --- |\n| ORDER_ID | NUMBER | NO | PK |\n";
+		await withMockBackend(
+			(method, args) => {
+				if (method === "read") {
+					const p = String(args[0] ?? "");
+					if (p === schemaMd) return { binary: false, text: tableMd };
+					if (p === schemaSql) {
+						triggerSamePrimaryReset();
+						return { binary: false, text: "CREATE TABLE ORDERS (OLD_COL VARCHAR2(10));\n" };
+					}
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.generateSqlFromSchemaDoc(schemaMd);
+				await drainResets();
+			},
+		);
+		expect(chooseCalls).toBe(0);
+
+		// 4. C3-P5-1d: `linkSchemaDocToSql` initial doc read resets during `backend.read` -> 0 stale QuickPicks!
+		resetViewState({ readOnly: false });
+		let quickPickCalls = 0;
+		quickPickHandler = async () => {
+			quickPickCalls++;
+			return null;
+		};
+		await withMockBackend(
+			(method) => {
+				if (method === "read") {
+					triggerSamePrimaryReset();
+					return { binary: false, text: tableMd };
+				}
+				return null;
+			},
+			async () => {
+				await viewDocs.linkSchemaDocToSql(schemaMd);
+				await drainResets();
+			},
+		);
+		expect(quickPickCalls).toBe(0);
+
+		// 5. C3-P5-2a: `editDocFrontMatter` closed-file reset during `backend.write` (resolve & reject) -> returns false, 0 throws, 0 historyChanged!
+		for (const shouldThrow of [false, true]) {
+			resetViewState({ readOnly: false });
+			const fired: string[] = [];
+			const unsub = historyChanged.listen((p) => fired.push(p));
+			let res: boolean | undefined;
+			let threw = false;
+			try {
+				await withMockBackend(
+					(method) => {
+						if (method === "read") return { binary: false, text: "---\nstatus: open\n---\n# T\n" };
+						if (method === "historyKeep") return true;
+						if (method === "write") {
+							triggerSamePrimaryReset();
+							if (shouldThrow) throw new Error("EIO editFM");
+							return { mtime: 1 };
+						}
+						return null;
+					},
+					async () => {
+						try {
+							res = await docsPanel.editDocFrontMatter(`${ROOT}/docs/tickets/LIMS-250.md`, "status", (t) =>
+								t.replace("open", "done"),
+							);
+						} catch {
+							threw = true;
+						}
+						await drainResets();
+					},
+				);
+			} finally {
+				unsub();
+			}
+			expect(threw).toBe(false);
+			expect(res as boolean | undefined).toBe(false);
+			expect(fired).toEqual([]);
+		}
+
+		// 6. C3-P5-2b: `generate-er-diagram` and `new-plan` commands reset during `backend.write` (resolve & reject) -> 0 historyChanged & 0 stale toasts!
+		const { runCommand } = await import("../src/view/commands");
+		for (const shouldThrow of [false, true]) {
+			resetViewState({ readOnly: false });
+			const fired: string[] = [];
+			const unsub = historyChanged.listen((p) => fired.push(p));
+			let erWriteCalls = 0;
+			quickPickHandler = async () => "save";
+			try {
+				await withMockBackend(
+					(method, args) => {
+						if (method === "files") return [schemaSql];
+						if (method === "sizes") return {};
+						if (method === "read") {
+							const p = String(args[0] ?? "");
+							if (p === schemaSql) return { binary: false, text: "CREATE TABLE ORDERS (ORDER_ID NUMBER NOT NULL);\n" };
+							throw new Error("ENOENT");
+						}
+						if (method === "write") {
+							erWriteCalls++;
+							triggerSamePrimaryReset();
+							if (shouldThrow) throw new Error("EIO erWrite");
+							return { mtime: 1 };
+						}
+						return null;
+					},
+					async () => {
+						runCommand("generate-er-diagram");
+						await new Promise((r) => setTimeout(r, 40));
+						await drainResets();
+					},
+				);
+			} finally {
+				unsub();
+			}
+			expect(erWriteCalls).toBe(1);
+			expect(fired).toEqual([]);
+			expect(state.messages.some((m) => /EIO erWrite|Saved Mermaid|Updated Mermaid/i.test(m.text) || m.kind === "error")).toBe(false);
+		}
+
+		resetViewState({ readOnly: false });
+		let planWriteCalls = 0;
+		askHandler = async () => "my-reset-plan";
+		await withMockBackend(
+			(method) => {
+				if (method === "sizes") return {};
+				if (method === "write") {
+					planWriteCalls++;
+					triggerSamePrimaryReset();
+					throw new Error("EIO newPlan");
+				}
+				return null;
+			},
+			async () => {
+				runCommand("new-plan");
+				await new Promise((r) => setTimeout(r, 40));
+				await drainResets();
+			},
+		);
+		expect(planWriteCalls).toBe(1);
+		expect(state.messages.some((m) => /EIO newPlan/i.test(m.text) || m.kind === "error")).toBe(false);
+
+		// 7. Bonus templater ratchet: `createWithText` + `newNoteFromTemplate` reset during `backend.write` reject -> 0 historyChanged, 0 trash, 0 stale error toasts!
+		resetViewState({ readOnly: false });
+		const { createWithText } = await import("../src/view/templater");
+		const tplFired: string[] = [];
+		const tplUnsub = historyChanged.listen((p) => tplFired.push(p));
+		let tplTrashCalls = 0;
+		try {
+			await createWithText(
+				{
+					create: async () => undefined as any,
+					write: async () => {
+						triggerSamePrimaryReset();
+						throw new Error("EIO tplWrite");
+					},
+					sizes: async () => ({ [`${ROOT}/docs/new.md`]: 0 }),
+					trash: async () => {
+						tplTrashCalls++;
+						return undefined as any;
+					},
+				},
+				`${ROOT}/docs/new.md`,
+				"# New\n",
+			);
+			await drainResets();
+		} finally {
+			tplUnsub();
+		}
+		expect(tplTrashCalls).toBe(0);
+		expect(tplFired).toEqual([]);
+
+		// 8. C3-P5-3: `buildDocsHeaderMenuItems` hides "Project state…" when `docs/` is RO and keeps it when only `docs/tickets/` is RO!
+		resetViewState({ readOnly: false });
+		setState((s) => {
+			s.workspace = {
+				root: ROOT,
+				name: "proj",
+				folders: [
+					{ path: ROOT, name: "proj", primary: true, readOnly: false },
+					{ path: `${ROOT}/docs/tickets`, name: "tickets", readOnly: true },
+				],
+			};
+		});
+		flush();
+		const labelsTicketsOnlyRo = docsPanel
+			.buildDocsHeaderMenuItems({ inApp: true })
+			.filter((e): e is { label: string; run: () => void } => e !== "separator")
+			.map((e) => e.label);
+		expect(labelsTicketsOnlyRo).not.toContain("New ticket…");
+		expect(labelsTicketsOnlyRo).toContain("Project state…");
+	});
+
+	test("C3-P6-1, C3-P6-2, C3-P6-3 & C3-P6-4 [REQ-02][REQ-13][CTR-07][STATE-02]: import-mermaid-plan, pickTemplate, createWithText/manageTemplates create-reject, and docAudit microtasks guard workspace resets", async () => {
+		const pendingResets: Promise<void>[] = [];
+		const triggerSamePrimaryReset = () => {
+			const ws = snapshot(state).workspace!;
+			pendingResets.push(
+				handleRemoteWorkspaceChange(
+					{
+						root: ws.root,
+						name: ws.name,
+						folders: (ws.folders ?? []).map((f) => ({ ...f })),
+						...(ws.workspaceFile ? { workspaceFile: ws.workspaceFile } : {}),
+					},
+					"reset",
+				).catch(() => {}),
+			);
+			flush();
+		};
+		const drainResets = async () => {
+			await Promise.all(pendingResets.splice(0));
+		};
+
+		// 1. C3-P6-1: `import-mermaid-plan` resets during `backend.write` (resolve & reject) -> 0 historyChanged & 0 stale error/success toasts!
+		const { runCommand } = await import("../src/view/commands");
+		for (const shouldThrow of [false, true]) {
+			resetViewState({ readOnly: false });
+			const fired: string[] = [];
+			const unsub = historyChanged.listen((p) => fired.push(p));
+			let planImportWrites = 0;
+			quickPickHandler = async () => ({
+				from: "text",
+				source: "flowchart TD\n  A[Start] --> B[End]",
+				name: "Imported Flow",
+			});
+			askHandler = async () => "imported-flow";
+			try {
+				await withMockBackend(
+					(method) => {
+						if (method === "sizes") return {};
+						if (method === "write") {
+							planImportWrites++;
+							triggerSamePrimaryReset();
+							if (shouldThrow) throw new Error("EIO importPlan");
+							return { mtime: 1 };
+						}
+						return null;
+					},
+					async () => {
+						runCommand("import-mermaid-plan");
+						await new Promise((r) => setTimeout(r, 40));
+						await drainResets();
+					},
+				);
+			} finally {
+				unsub();
+			}
+			expect(planImportWrites).toBe(1);
+			expect(fired).toEqual([]);
+			expect(state.messages.some((m) => /EIO importPlan|Imported Mermaid|not imported/i.test(m.text) || m.kind === "error")).toBe(false);
+		}
+
+		// 2. C3-P6-2: `newNoteFromTemplate` -> `pickTemplate` resets during `loadMarkdownTemplates` (`backend.list`) -> 0 stale QuickPicks!
+		resetViewState({ readOnly: false });
+		const { createWithText, manageTemplates, newNoteFromTemplate } = await import("../src/view/templater");
+		const { DEFAULT_TEMPLATES } = await import("../src/shared/templater");
+		let tplQuickPickCalls = 0;
+		quickPickHandler = async () => {
+			tplQuickPickCalls++;
+			return null;
+		};
+		await withMockBackend(
+			(method) => {
+				if (method === "list") {
+					triggerSamePrimaryReset();
+					return [{ name: "custom.md", path: `${ROOT}/docs/templates/custom.md`, kind: "file" }];
+				}
+				if (method === "read") return { binary: false, text: "# Custom\n" };
+				return null;
+			},
+			async () => {
+				await newNoteFromTemplate();
+				await drainResets();
+			},
+		);
+		expect(tplQuickPickCalls).toBe(0);
+
+		// 3. C3-P6-3: `createWithText` & `manageTemplates(DEFAULT_TEMPLATES[0])` reset during `api.create` rejection -> no throw, 0 historyChanged, 0 stale error toasts!
+		resetViewState({ readOnly: false });
+		const createFired: string[] = [];
+		const createUnsub = historyChanged.listen((p) => createFired.push(p));
+		let createThrew = false;
+		try {
+			await createWithText(
+				{
+					create: async () => {
+						triggerSamePrimaryReset();
+						throw new Error("EACCES tplCreate");
+					},
+					write: async () => undefined as any,
+					sizes: async () => ({}),
+					trash: async () => undefined as any,
+				},
+				`${ROOT}/docs/templates/t.md`,
+				"# T\n",
+			);
+			await drainResets();
+		} catch {
+			createThrew = true;
+		} finally {
+			createUnsub();
+		}
+		expect(createThrew).toBe(false);
+		expect(createFired).toEqual([]);
+
+		resetViewState({ readOnly: false });
+		const manageFired: string[] = [];
+		const manageUnsub = historyChanged.listen((p) => manageFired.push(p));
+		let manageCreateCalls = 0;
+		try {
+			await withMockBackend(
+				(method) => {
+					if (method === "sizes") return {};
+					if (method === "create") {
+						manageCreateCalls++;
+						triggerSamePrimaryReset();
+						throw new Error("EACCES manageCreate");
+					}
+					return null;
+				},
+				async () => {
+					await manageTemplates(DEFAULT_TEMPLATES[0]);
+					await drainResets();
+				},
+			);
+		} finally {
+			manageUnsub();
+		}
+		expect(manageCreateCalls).toBe(1);
+		expect(manageFired).toEqual([]);
+		expect(state.messages.some((m) => /EACCES manageCreate|Could not save custom template/i.test(m.text) || m.kind === "error")).toBe(false);
+
+		// Also verify `createFileWithText` (`project.ts`) returns false cleanly on `backend.create` rejection across reset!
+		resetViewState({ readOnly: false });
+		let cftRes: boolean | undefined;
+		let cftThrew = false;
+		await withMockBackend(
+			(method) => {
+				if (method === "create") {
+					triggerSamePrimaryReset();
+					throw new Error("EACCES createFile");
+				}
+				return null;
+			},
+			async () => {
+				try {
+					cftRes = await createFileWithText(`${ROOT}/docs/x.md`, "# X\n");
+				} catch {
+					cftThrew = true;
+				}
+				await drainResets();
+			},
+		);
+		expect(cftThrew).toBe(false);
+		expect(cftRes as boolean | undefined).toBe(false);
+
+		// 4. C3-P6-4: Every `import("./docAudit")` `.then(...)` microtask in `src/view/projectDocs.ts` checks `sameWorkspace(...)`.
+		const projDocsSrc = readSrc("src/view/projectDocs.ts");
+		const auditImports = [...projDocsSrc.matchAll(/import\("\.\/docAudit"\)\.then\(([\s\S]{0,140})\)/g)];
+		expect(auditImports.length).toBeGreaterThanOrEqual(4);
+		for (const m of auditImports) {
+			expect(m[1], `docAudit microtask must guard sameWorkspace: ${m[0]}`).toContain("sameWorkspace(");
+		}
+	});
+
+	test("C3-D12 [CTR-06][CTR-07]: dialogs.tsx test override exposes full DialogQueue.unified API and withMockBackend defaults settings RPC", async () => {
+		const dialogsExports = workingDocsDialogsExports();
+		for (const key of [
+			"currentDialogOverlay",
+			"finishDialogOverlay",
+			"createFileBrowserState",
+			"ask",
+			"choose",
+			"quickPick",
+			"quickPickMany",
+			"browseWorkspaceFile",
+			"Dialogs",
+			"FileBrowserModal",
+		] as const) {
+			expect(typeof (dialogsExports as any)[key], `dialogs.tsx export ${key}`).toBe("function");
+		}
+		dialogSuiteActive = false;
+		try {
+			const pending = dialogsExports.ask("Prompt");
+			const ov = dialogsExports.currentDialogOverlay();
+			expect(ov).not.toBeNull();
+			dialogsExports.finishDialogOverlay(ov!, { button: "OK", value: "accepted" });
+			expect(await pending).toBe("accepted");
+			expect(dialogsExports.currentDialogOverlay()).toBeNull();
+		} finally {
+			dialogSuiteActive = true;
+			drainTestDialogs();
+		}
+		await withMockBackend(
+			() => null,
+			async () => {
+				const { backend } = await import("../src/view/backend");
+				const loaded = await backend.settings();
+				expect(loaded.effective).toEqual(DEFAULT_SETTINGS);
+				expect(loaded.effective).not.toBe(DEFAULT_SETTINGS);
+			},
+		);
 	});
 });

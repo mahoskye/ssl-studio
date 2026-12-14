@@ -1,7 +1,7 @@
 // The chart supplies the cases: every path through its decisions is one. The agent writes
 // them as an SSL test script for you to run in STARLIMS (skill ssl-unit-test), checked and
 // reviewed like anything else it writes. Nothing here runs SSL, and the review says so.
-import { snapshot } from "solid-js";
+import { snapshot, untrack } from "solid-js";
 import { backend, fileExists } from "../backend";
 import { agent, currentModelNow, start } from "../agent/store";
 import { fenced, pickPrimarySslBlock } from "../agent/tidy";
@@ -11,15 +11,15 @@ import { session } from "../lsp/session";
 import { ticketForFile } from "../../shared/workContext";
 import { docs } from "../project";
 import { catalogsKeptFor, workPrompt } from "../projectDocs";
-import { applyText, canonical, documents, historyChanged, isPathReadOnly, notify, openFile, setState, state, workspaceKey } from "../state";
+import { applyText, canonical, documents, historyChanged, isPathReadOnly, notify, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { baseName, joinPath } from "../../shared/paths";
 import { TEMPLATES } from "../../shared/houseStyle";
 import { MAX_ATTEMPTS, modelIsLocal, patternsFrom, placeholderIn, procedureText, retryPrompt, sameText, scriptProblem } from "./build";
 import { builtOf, MAX_PATHS, pathsMissing, planPaths, recordTests, testsPrompt } from "./built";
-import { readingOf } from "./drift";
+import { readingOf, resolvePlanScriptPath } from "./drift";
 import { read, readScript, spansIn } from "./buildRun";
 import type { Plan } from "./model";
-import { askAgent, begin, confirmPaidAutomation, currentAssistEpoch, planOf, readOnlyPlanMessage, readPlanDoc, savePlan, specPath, updateAssist } from "./run";
+import { askAgent, begin, createPaidTurnGuard, currentAssistEpoch, planOf, readOnlyPlanMessage, readPlanDoc, savePlan, specPath, updateAssist } from "./run";
 
 const TOOL_LIMIT = 2;
 
@@ -30,11 +30,20 @@ function testFile(path: string, plan: Plan) {
 	return `${script.slice(0, at + 1)}${baseName(path).replace(/\.plan\.json$/i, "")}Tests.ssl`;
 }
 
-async function codeUnderTest(plan: Plan, root: string, startWs = workspaceKey()) {
+async function codeUnderTest(
+	plan: Plan,
+	root: string,
+	startWs = workspaceKey(),
+	startEpoch = untrack(workspaceResetEpoch),
+) {
 	const code: { name: string; callAs: string; text: string }[] = [];
-	const stillHere = () => snapshot(state).workspace?.root === root && workspaceKey() === startWs;
+	const stillHere = () =>
+		snapshot(state).workspace?.root === root &&
+		workspaceKey() === startWs &&
+		untrack(workspaceResetEpoch) === startEpoch;
 	for (const unit of builtOf(plan)!.units) {
 		if (!stillHere()) return [];
+		if (scriptProblem(unit.script) || !resolvePlanScriptPath(root, unit.script)) continue;
 		const text = await readScript(unit.script, root);
 		if (!stillHere()) return [];
 		const found = text === null ? null : procedureText(text, await spansIn(text), unit.name);
@@ -66,11 +75,19 @@ export function writeTests(path: string) {
 		const epoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
 		const startWs = workspaceKey();
+		const startResetEpoch = untrack(workspaceResetEpoch);
 		if (!root) return;
-		const active = () => epoch === currentAssistEpoch() && snapshot(state).workspace?.root === root && workspaceKey() === startWs;
+		const active = () =>
+			epoch === currentAssistEpoch() &&
+			snapshot(state).workspace?.root === root &&
+			workspaceKey() === startWs &&
+			untrack(workspaceResetEpoch) === startResetEpoch;
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
-		if (!builtOf(plan)?.units.length) return notify("Accept a build first: the tests are written from its code.");
+		const built = builtOf(plan);
+		if (!built?.units.length) return notify("Accept a build first: the tests are written from its code.");
+		const badUnit = built.units.find((u) => Boolean(scriptProblem(u.script)));
+		if (badUnit) return notify(`Cannot read ${badUnit.script} for tests: ${scriptProblem(badUnit.script)}.`, "error");
 		const file = testFile(path, plan);
 		// It goes beside the code it tests, wherever the plan's record says that is: held to what a build may write.
 		const why = scriptProblem(file);
@@ -86,9 +103,10 @@ export function writeTests(path: string) {
 		const skills = ((await backend.agent("skills", []).catch(() => [])) as { id: string }[]).map((s) => s.id);
 		if (!active()) return;
 		if (!skills.includes("ssl-unit-test")) return notify("The style guide's ssl-unit-test skill is not installed, and writing the tests needs it.", "error");
-		if (!(await confirmPaidAutomation("Write tests", MAX_ATTEMPTS, active))) return;
+		const ensurePaid = createPaidTurnGuard("Write tests", MAX_ATTEMPTS, active);
+		if (!(await ensurePaid(MAX_ATTEMPTS))) return;
 		updateAssist(path, { progress: "Reading the code under test…" });
-		const code = await codeUnderTest(plan, root);
+		const code = await codeUnderTest(plan, root, startWs, startResetEpoch);
 		if (!active()) return;
 		if (!code.length) return notify("The procedures this chart built are not there now.");
 		const specText = await readPlanDoc(specPath(path));
@@ -105,6 +123,7 @@ export function writeTests(path: string) {
 		let problems: string[] = [];
 		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
 			if (!active()) return;
+			if (!(await ensurePaid(MAX_ATTEMPTS - attempt + 1))) return;
 			const reply = await askAgent(path, `Write the tests (try ${attempt} of ${MAX_ATTEMPTS})`, prompt, ["ssl-unit-test"], TOOL_LIMIT);
 			if (!active()) return;
 			if (reply === null) {

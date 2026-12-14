@@ -9,12 +9,13 @@
 // Reader: pure-TS ZIP central-directory + WordprocessingML parser converting .docx
 // archives back into clean Markdown + extracted image payloads.
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { localDay } from "../shared/dates";
 import { imageType } from "../shared/fileKind";
 import { frontMatter, one } from "../shared/frontMatter";
 import { linkAddress } from "../shared/htmlToMarkdown";
+import { isGitMetadataPath, isPathInsideRoot, resolveRealPath } from "./workspace";
 
 const ILLEGAL_XML_RE =
 	/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
@@ -288,13 +289,13 @@ const EMU_PER_PX = 9525; // 914400 EMU/in at 96 DPI
 const MAX_IMAGE_EMU_W = 5943600; // ~6.5 inches (letter page minus margins)
 const MAX_IMAGE_EMU_H = 7772400; // ~8.5 inches
 
-const IMAGE_MIME_BY_EXT: Record<string, string> = {
+const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = Object.assign(Object.create(null), {
 	png: "image/png",
 	jpg: "image/jpeg",
 	jpeg: "image/jpeg",
 	gif: "image/gif",
 	bmp: "image/bmp",
-};
+});
 
 const EMBED_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|bmp|webp|svg|ico|avif)$/i;
 
@@ -447,26 +448,40 @@ function parseSizeAndAlt(raw: string): { alt: string; width?: number; height?: n
 	return { alt: trimmed };
 }
 
-const ESCAPES_RELATIVE = /^\.\.(?:[\\/]|$)/;
-
 export function isWithinRoot(rootDir: string | readonly string[], candidate: string): boolean {
 	if (Array.isArray(rootDir)) {
 		return rootDir.some((r) => isWithinRoot(r, candidate));
 	}
-	const resolvedRoot = resolve(rootDir as string);
-	const resolvedCand = resolve(candidate);
-	const rel = relative(resolvedRoot, resolvedCand);
-	if (ESCAPES_RELATIVE.test(rel) || isAbsolute(rel)) return false;
+	const rootStr = rootDir as string;
+	if (isPathInsideRoot(rootStr, candidate, false)) return true;
+	// Support symlinked-ancestor workspace roots (e.g. macOS `/var -> /private/var`) while
+	// still blocking escaping symlinks and non-existent leaves behind escaping symlink dirs (C3-D3).
 	try {
-		const realRoot = realpathSync(resolvedRoot);
-		const realCand = realpathSync(resolvedCand);
-		const realRel = relative(realRoot, realCand);
-		if (ESCAPES_RELATIVE.test(realRel) || isAbsolute(realRel)) return false;
+		const realRoot = realpathSync.native(resolve(rootStr));
+		if (isPathInsideRoot(realRoot, candidate, false)) return true;
+		const realCand = resolveRealPath(resolve(candidate));
+		return isPathInsideRoot(realRoot, realCand, false);
 	} catch {
-		// Fall back to lexical check when realpathSync isn't applicable.
+		return false;
 	}
-	return true;
 }
+
+function isGitMetadataUnderAny(roots: readonly string[], candidate: string): boolean {
+	for (const r of roots) {
+		const resolvedR = resolve(r);
+		let realR = resolvedR;
+		try {
+			realR = realpathSync.native(resolvedR);
+		} catch {
+			// Fall back to resolved path when root does not exist on disk.
+		}
+		if (isGitMetadataPath(resolvedR, realR, candidate)) return true;
+	}
+	return false;
+}
+
+const ownString = (map: Record<string, string>, key: string): string | undefined =>
+	Object.prototype.hasOwnProperty.call(map, key) && typeof map[key] === "string" && map[key] ? map[key] : undefined;
 
 // --- Docx build context (relationships, media, footnotes) --------------------
 
@@ -548,11 +563,11 @@ function lookupRasterizedPayload(
 ): string | null {
 	if (!map) return null;
 	const base = basename(cleanPath);
-	const direct = map[rawRef] ?? map[cleanPath] ?? map[base];
+	const direct = ownString(map, rawRef) ?? ownString(map, cleanPath) ?? ownString(map, base);
 	if (direct) return direct;
 	const targets = new Set([rawRef.toLowerCase(), cleanPath.toLowerCase(), base.toLowerCase()]);
 	for (const [k, v] of Object.entries(map)) {
-		if (!v) continue;
+		if (typeof v !== "string" || !v) continue;
 		const normK = k.trim().replace(/\\/g, "/").toLowerCase();
 		if (targets.has(normK) || targets.has(basename(normK))) return v;
 	}
@@ -735,6 +750,7 @@ function createDocxContext(
 
 			for (const cand of candidates) {
 				if (!isWithinRoot(boundaries, cand)) continue;
+				if (isGitMetadataUnderAny(boundaries, cand)) continue;
 				try {
 					if (!existsSync(cand)) continue;
 					const st = statSync(cand);
@@ -753,7 +769,7 @@ function createDocxContext(
 			const map = ctx.mermaidPngs;
 			if (!map) return null;
 			const trimmed = source.trim();
-			const raw = map[trimmed] ?? map[`mermaid-${idx}`];
+			const raw = ownString(map, trimmed) ?? ownString(map, `mermaid-${idx}`);
 			if (!raw) return null;
 			const b64 = raw.replace(/^data:image\/png;base64,/i, "").replace(/\s+/g, "");
 			if (!b64 || b64.length > MAX_EMBED_BASE64_CHARS) return null;
@@ -3060,14 +3076,21 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 				// kept for it in the text. Only a picture the app shows is taken out: the file was written under
 				// whatever name the document gave it, and `x.html` or an `.svg` with a script in it came to lie in the
 				// attachments folder.
-				const base = (basename(hit.name) || "image.png").replace(/[^A-Za-z0-9._-]+/g, "-");
+				const rawBase = (basename(hit.name) || "image.png")
+					.replace(/[\x00-\x1f\x7f]/g, "")
+					.replace(/[^A-Za-z0-9._-]+/g, "-")
+					.replace(/^[.\s]+|[.\s]+$/g, "");
+				const rawExt = extname(rawBase);
+				let stem = (rawExt ? rawBase.slice(0, -rawExt.length) : rawBase).replace(/^[.\s]+|[.\s]+$/g, "") || "image";
+				if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:[. ]|$)/i.test(stem)) stem = `_${stem}`;
+				if (stem.length > 100) stem = stem.slice(0, 100).replace(/[.\s]+$/g, "") || "image";
+				const base = `${stem}${rawExt}`;
 				if (!imageType(base)) {
 					leftOutMedia.push(base);
 					extractedByZipPath.set(zipKey, "");
 					return null;
 				}
-				const ext = extname(base);
-				const stem = ext ? base.slice(0, -ext.length) : base;
+				const ext = rawExt;
 				let imgName = base;
 				let suffix = 2;
 				while (usedImgNames.has(imgName.toLowerCase())) {

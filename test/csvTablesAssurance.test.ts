@@ -3,11 +3,12 @@
 // `schemaIndex`, `schemaList`, `sqlSchema`, `viewModes`, `languages`, `outline`,
 // `statusBar`, `fileIcon`, `reviewFlow`).
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { linksTo, listDocs, readProject } from "../src/bun/project";
 import { WorkspaceFiles } from "../src/bun/workspace";
+import { splitTableRow } from "../src/shared/markdownTables";
 import { workText } from "../src/shared/workContext";
 import {
 	addCsvColumnEdits,
@@ -30,6 +31,7 @@ import {
 	reorderCsvColumnsEdits,
 	rowSpan,
 	tableTextToWrite,
+	tableToMarkdown,
 	tally,
 	type CsvDelimiter,
 	type CsvTextEdit,
@@ -912,7 +914,7 @@ CREATE VIEW dbo.V_OPEN_SAMPLES AS SELECT SAMPLE_ID FROM dbo.SAMPLES WHERE STATUS
 	});
 
 	test("[D4][Q2][REQ-02][REQ-18] Backend listDocs, linksTo, and workText honor .tab/.tsv delimiter preference when header contains a bare comma", async () => {
-		const root = mkdtempSync(join(tmpdir(), "ssl-studio-d4-tab-"));
+		const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-d4-tab-")));
 		try {
 			mkdirSync(join(root, ".ssl-studio"), { recursive: true });
 			mkdirSync(join(root, "docs", "registries"), { recursive: true });
@@ -957,6 +959,189 @@ CREATE VIEW dbo.V_OPEN_SAMPLES AS SELECT SAMPLE_ID FROM dbo.SAMPLES WHERE STATUS
 			expect(prompt).toContain("scripts/main.ssl");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+// =============================================================================
+// 11. Cycle 3 Red->Green Ratchet Suite (C3-3, C3-4, C3-7, C3-9, C3-10, Symlinks)
+// =============================================================================
+
+describe("Cycle 3 Red->Green Ratchets (Shared Core)", () => {
+	test("[C3-3][REQ-12][KNOB-02][KNOB-05][KNOB-06][KNOB-07][KNOB-08][KNOB-09][KNOB-10][STATE-07][CTR-02] TableViewStateStore resists __proto__/constructor/toString pollution and csvFormat preserves literal __proto__ values", () => {
+		// 1. TableViewStateStore ignores __proto__ keys without mutating prototype and checks own properties on read
+		const poisonedJson = JSON.stringify({
+			version: 1,
+			entries: {
+				["__proto__"]: { hasHeader: false, colWidths: { 0: 220 }, updatedAt: 42 },
+				"docs/files.csv": { colWidths: { 0: 180 }, updatedAt: 50 },
+			},
+		});
+		const parsed = parseTableViewStateStore(poisonedJson);
+		expect(Object.getPrototypeOf(parsed.entries)).toBe(Object.prototype);
+		expect(Object.prototype).not.toHaveProperty("hasHeader");
+		expect(getTableViewState(parsed, "__proto__", 3)).toBeNull();
+		expect(getTableViewState(parsed, "constructor", 3)).toBeNull();
+		expect(getTableViewState(parsed, "toString", 3)).toBeNull();
+		expect(getTableViewState(parsed, "hasHeader", 3)).toBeNull();
+		expect(getTableViewState(parsed, "docs/files.csv", 3)?.colWidths).toEqual({ 0: 180 });
+
+		// Upserting "__proto__" must not pollute prototype or store a rogue prototype setter
+		const afterUpsert = upsertTableViewState(parsed, "__proto__", { hasHeader: false }, 99);
+		expect(Object.getPrototypeOf(afterUpsert.entries)).toBe(Object.prototype);
+		expect(getTableViewState(afterUpsert, "__proto__", 3)).toBeNull();
+		expect(getTableViewState(afterUpsert, "constructor", 3)).toBeNull();
+		// Real filenames containing __proto__ still persist normally
+		const withRealFile = upsertTableViewState(parsed, "__proto__.csv", { hasHeader: false }, 100);
+		expect(getTableViewState(withRealFile, "__proto__.csv", 3)?.hasHeader).toBe(false);
+
+		// 2. csvFormat preserves literal "__proto__", "constructor", "toString", "hasOwnProperty" badge values without prototype mutation
+		const rawValues = JSON.parse(
+			'{"__proto__":"error","constructor":"warn","toString":"active","hasOwnProperty":"done"}',
+		) as Record<string, unknown>;
+		const cfg = effectiveCsvTableConfig({
+			badgeFormatting: true,
+			rules: [{ columns: ["prop_name"], values: rawValues as any, fallback: "none" }],
+		});
+		const rule = ruleForColumn(cfg, "prop_name");
+		expect(rule).not.toBeNull();
+		expect(Object.getPrototypeOf(rule!.values)).toBe(Object.prototype);
+		expect(Object.hasOwn(rule!.values, "__proto__")).toBe(true);
+		expect(badgeToneForValue(rule, "__proto__")).toBe("error");
+		expect(badgeToneForValue(rule, "constructor")).toBe("warn");
+		expect(badgeToneForValue(rule, "toString")).toBe("active");
+		expect(badgeToneForValue(rule, "hasOwnProperty")).toBe("done");
+		expect(isUnrecognizedBadgeValue(rule, "__proto__")).toBe(false);
+
+		const cloned = cloneCsvTableConfig(cfg);
+		expect(badgeToneForValue(ruleForColumn(cloned, "prop_name"), "__proto__")).toBe("error");
+
+		const ensured = ensureRuleForColumn(
+			{ badgeFormatting: true, rules: [] },
+			"js_key",
+			["__proto__", "constructor", "toString", "hasOwnProperty"],
+		);
+		const ensuredRule = ensured.config.rules[ensured.ruleIndex]!;
+		expect(Object.getPrototypeOf(ensuredRule.values)).toBe(Object.prototype);
+		expect(Object.hasOwn(ensuredRule.values, "__proto__")).toBe(true);
+		expect(badgeToneForValue(ensuredRule, "__proto__")).toBe("waiting");
+		expect(isUnrecognizedBadgeValue(ensuredRule, "__proto__")).toBe(false);
+	});
+
+	test("[C3-4][REQ-16][CTR-09] generateMermaidErDiagram sanitizes FK relationship labels against newline, fence, Mermaid directive, and HTML injection", () => {
+		const hostileTables = [
+			{
+				tableName: "parent_tbl",
+				columns: [{ name: "id", type: "INT", constraints: "PRIMARY KEY" }],
+			},
+			{
+				tableName: "child_tbl",
+				columns: [{ name: "bad_col", type: "INT", constraints: "" }],
+				foreignKeys: [
+					{
+						column: 'bad_col\n```\n<script>alert(1)</script>\n%<%init:{"theme":"dark"}%% "quoted"',
+						refTable: "parent_tbl",
+						refColumn: "id\r\n```html\n<img src=x onerror=alert(1)>",
+					},
+				],
+			},
+		];
+		const er = generateMermaidErDiagram(hostileTables);
+		// Exactly one opening ```mermaid and one closing ``` fence
+		const fenceLines = er.split("\n").filter((l) => l.trim().startsWith("```"));
+		expect(fenceLines).toEqual(["```mermaid", "```"]);
+		// Every relationship line is single-line with no injected directives or HTML tags
+		const relLines = er.split("\n").filter((l) => l.includes("||--o{"));
+		expect(relLines).toHaveLength(1);
+		expect(relLines[0]).not.toContain("```");
+		expect(relLines[0]).not.toContain("%%");
+		expect(relLines[0]).not.toContain("<script");
+		expect(relLines[0]).not.toContain("<img");
+		expect(relLines[0]).toMatch(/^\s+parent_tbl \|\|--o\{ child_tbl : "[^"]+"$/);
+	});
+
+	test("[C3-7][REQ-07][CTR-06] pasteNotice and fillNotice format platform-appropriate Cmd+Z on macOS and Ctrl+Z on Windows/Linux", () => {
+		expect(pasteNotice(2, 3, 0)).toContain("Ctrl+Z to undo");
+		expect(pasteNotice(2, 3, 0, "Cmd")).toContain("Cmd+Z to undo");
+		expect(pasteNotice(2, 3, 0, "Cmd")).not.toContain("Ctrl+Z");
+
+		expect(fillNotice(4, 0, false)).toContain("Ctrl+Z to undo");
+		expect(fillNotice(4, 0, false, "Cmd")).toContain("Cmd+Z to undo");
+		expect(fillNotice(4, 0, true, "Cmd")).toContain("Copied 4 cells (Cmd+Z to undo).");
+		expect(fillNotice(4, 0, false, "Cmd")).not.toContain("Ctrl+Z");
+	});
+
+	test("[C3-9][REQ-02][REQ-07][REQ-08][CTR-01] tableToMarkdown and cellsToMarkdownTable escape backslash-pipe sequences and bare CR so GFM rows never split", () => {
+		const headers = ["expr", "notes"];
+		const rows = [
+			["foo\\|bar", "line1\rline2"],
+			["a\\\\|b", "plain|pipe"],
+		];
+		for (const md of [tableToMarkdown(headers, rows), cellsToMarkdownTable(headers, rows)]) {
+			const lines = md.split("\n");
+			expect(lines).toHaveLength(4);
+			expect(md).not.toContain("\r");
+			// Every row must parse back into exactly 2 cells via SSL Studio's GFM splitTableRow
+			expect(splitTableRow(lines[0]!)).toHaveLength(2);
+			expect(splitTableRow(lines[2]!)).toHaveLength(2);
+			expect(splitTableRow(lines[3]!)).toHaveLength(2);
+			expect(lines[2]).toContain("line1<br>line2");
+		}
+	});
+
+	test("[C3-10][REQ-01][REQ-02][REQ-18][CTR-01] outline('csv', text, filePath) honors .tsv/.tab delimiter preference when headers hold a bare comma", () => {
+		const tsv = "id\tLast, First\tstatus\n1\tDoe, Jane\tdone\n";
+		expect(outline("csv", tsv, "items.tsv").map((i) => i.name)).toEqual(["id", "Last, First", "status"]);
+		expect(outline("csv", tsv, "items.tab").map((i) => i.name)).toEqual(["id", "Last, First", "status"]);
+		// Without path, existing comma CSV still works identically
+		expect(outline("csv", "id,status\n1,done\n").map((i) => i.name)).toEqual(["id", "status"]);
+	});
+
+	test("[C3-11][REQ-07][REQ-08][CTR-01] Option A: TableView CSV/TSV clipboard & row serializers preserve formula-leading cells verbatim (ADR 0002)", () => {
+		const headers = ["expr", "sign", "mention", "dash"];
+		const rows = [
+			["=SUM(A1:A2)", "+1", "@tag", "-cmd|' /C calc'!A0"],
+			["-42", "-3.14", "\t=indented", "—"],
+		];
+		// Clipboard TSV round-trip keeps every formula prefix verbatim
+		const tsv = cellsToClipboardText([headers, ...rows]);
+		const parsedClip = parseClipboardGrid(tsv);
+		expect(parsedClip[0]).toEqual(headers);
+		expect(parsedClip[1]).toEqual(rows[0]);
+		expect(parsedClip[2]).toEqual(rows[1]);
+
+		// CSV row serialization round-trip keeps every formula prefix verbatim
+		const csvText = [csvRow(headers, ","), ...rows.map((r) => csvRow(r, ","))].join("\n") + "\n";
+		const parsedCsv = parseCsv(csvText);
+		expect(parsedCsv.rows.map((r) => r.map((c) => c.text))).toEqual(rows);
+	});
+
+	test("[C3-SYMLINK][REQ-02][REQ-13][REQ-18][CTR-10][CTR-11] POSIX symlinked-ancestor workspace root discovers CSV/TSV/TAB registries cleanly", async () => {
+		if (process.platform === "win32") return;
+		const outer = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-csv-symlink-")));
+		try {
+			const realRoot = join(outer, "private-var", "proj");
+			const aliasParent = join(outer, "var-link");
+			mkdirSync(join(realRoot, ".ssl-studio"), { recursive: true });
+			mkdirSync(join(realRoot, "docs", "registries"), { recursive: true });
+			mkdirSync(join(realRoot, "scripts"), { recursive: true });
+			writeFileSync(join(realRoot, ".ssl-studio", "project.toml"), 'name = "Symlinked CSV"\n');
+			writeFileSync(join(realRoot, "scripts", "entry.ssl"), ":PROCEDURE Entry;\n:ENDPROC;\n");
+			writeFileSync(join(realRoot, "docs", "registries", "files.tsv"), "path\tstatus\nscripts/entry.ssl\tdone\n");
+			symlinkSync(join(outer, "private-var"), aliasParent, "dir");
+
+			const aliasedRoot = join(aliasParent, "proj");
+			const files = new WorkspaceFiles(aliasedRoot);
+			const proj = await readProject(aliasedRoot);
+			const docs = await listDocs(files, proj);
+			const reg = docs.find((d) => d.name === "files.tsv");
+			expect(reg).toBeDefined();
+			expect(reg!.rows).toBe(1);
+
+			const refs = await linksTo(files, join(aliasedRoot, "scripts", "entry.ssl"));
+			expect(refs.some((r) => r.path.endsWith("files.tsv"))).toBe(true);
+		} finally {
+			rmSync(outer, { recursive: true, force: true });
 		}
 	});
 });

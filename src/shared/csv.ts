@@ -778,7 +778,10 @@ export function tableToTsv(headers: readonly string[], rows: readonly (readonly 
 
 /** Exports tabular headers and rows as a clean GitHub-Flavored Markdown pipe table. */
 export function tableToMarkdown(headers: readonly string[], rows: readonly (readonly string[])[]): string {
-	const esc = (v: string) => v.replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
+	const esc = (v: string) =>
+		v
+			.replace(/(\\*)(\|)/g, (_, bs: string) => `${bs}${bs}\\|`)
+			.replace(/\r\n|\r|\n/g, "<br>");
 	const head = `| ${headers.map(esc).join(" | ")} |`;
 	const sep = `| ${headers.map(() => "---").join(" | ")} |`;
 	const body = rows.map((row) => `| ${headers.map((_, i) => esc(row[i] ?? "")).join(" | ")} |`);

@@ -560,7 +560,8 @@ describe("Pass-2 adversarial audit fixes — Plan, Graph, Backend & Notices", ()
 
 	test("src/bun/backend.ts importDocFile strips case-sensitive extname(src) so uppercase extensions do not leave double extensions", () => {
 		const src = readRepo("src/bun/backend.ts");
-		expect(src).toContain('const rawStem = basename(src, extname(src)).replace(/[\\\\/:*?"<>|]+/g, "-").trim() || "imported";');
+		expect(src).toContain('const rawStem = sanitizeImportStem(basename(src, extname(src)), "imported", 120);');
+		expect(src).toContain("function sanitizeImportStem(");
 		expect(src).not.toContain("basename(src, ext).replace(");
 	});
 

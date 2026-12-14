@@ -37,14 +37,14 @@ export async function loadGraph(progress: (done: number, total: number) => void,
 	throwIfAborted(signal);
 	await session.waitReady();
 	throwIfAborted(signal);
+	const toPath = (uri: string) => monaco.Uri.parse(uri).fsPath;
+	const scratch = (path: string) => /[\\/]\.ssl-studio[\\/]/.test(path);
 	if (session.supports("ssl/callGraph")) {
 		// One request (L2): data sources, :INCLUDEs and unresolved targets too.
 		progress(0, 1);
 		const result = await session.request("ssl/callGraph", {});
 		throwIfAborted(signal);
 		progress(1, 1);
-		const toPath = (uri: string) => monaco.Uri.parse(uri).fsPath;
-		const scratch = (path: string) => /[\\/]\.ssl-studio[\\/]/.test(path);
 		const scriptPaths = (result?.nodes ?? []).filter((n: any) => n.kind === "script" && n.location?.uri).map((n: any) => toPath(n.location.uri)).filter((path: string) => !scratch(path));
 		const sizes = new Map(Object.entries(await backend.sizes(scriptPaths).catch(() => ({}))));
 		throwIfAborted(signal);
@@ -55,7 +55,7 @@ export async function loadGraph(progress: (done: number, total: number) => void,
 	}
 	const symbols = await session.workspaceSymbols("");
 	throwIfAborted(signal);
-	const uris = [...new Set(symbols.filter((s) => s.kind === 12 || s.kind === 6).map((s) => s.location.uri))];
+	const uris = [...new Set(symbols.filter((s) => s.kind === 12 || s.kind === 6).map((s) => s.location.uri))].filter((uri) => !scratch(toPath(uri)));
 	const scripts: ScriptIn[] = [];
 	const targets: { uri: string; id: string; line: number; character: number }[] = [];
 	await pool(
@@ -66,6 +66,7 @@ export async function loadGraph(progress: (done: number, total: number) => void,
 			const model = await session.ensureModel(uri);
 			if (!model || signal?.aborted) return;
 			const path = model.uri.fsPath;
+			if (scratch(path)) return;
 			const procedures: ProcIn[] = [];
 			const walk = (list: monaco.languages.DocumentSymbol[], region?: string) => {
 				for (const s of list) {
@@ -103,7 +104,10 @@ export async function loadGraph(progress: (done: number, total: number) => void,
 					throw err;
 				})) as { uri: string; range: { start: { line: number } } }[];
 			if (signal?.aborted) return;
-			for (const r of refs ?? []) calls.push({ callee: t.id, path: monaco.Uri.parse(r.uri).fsPath, line: r.range.start.line });
+			for (const r of refs ?? []) {
+				const refPath = toPath(r.uri);
+				if (!scratch(refPath)) calls.push({ callee: t.id, path: refPath, line: r.range.start.line });
+			}
 			progress(++done, Math.min(targets.length, MAX_PROCEDURES));
 		},
 		signal,

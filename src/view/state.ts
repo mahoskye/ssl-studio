@@ -3294,6 +3294,8 @@ export function fileRenamed(oldPath: string, newPath: string) {
 }
 
 const isScript = (path: string) => /\.(srvscr|ssl|ds)(\.txt)?$/i.test(path);
+/** True for workspace SSL/DS scripts that affect Call Graph, excluding `.ssl-studio/` scratch files (`C3-BG-Q1`). */
+export const isCallGraphScriptPath = (path: string) => isScript(path) && !/[\\/]\.ssl-studio[\\/]/.test(path);
 
 /**
  * Tells the language server of scripts that have come to be at a path, or under it, without being written by a
@@ -3302,12 +3304,18 @@ const isScript = (path: string) => /\.(srvscr|ssl|ds)(\.txt)?$/i.test(path);
  */
 export async function scriptsCameTo(to: string, from?: string, kind: "file" | "dir" = "dir") {
 	to = canonical(to);
+	const startEpoch = workspaceResetEpoch();
 	// One file is itself, a script or not: only a folder's scripts have to be looked for.
 	const found = kind === "file" ? [to] : (await backend.files().catch(() => [] as string[])).map(canonical);
+	if (workspaceResetEpoch() !== startEpoch) return;
 	const here = found.filter((path) => (path === to || isInside(to, path)) && isScript(path));
+	if (from && kind === "file" && isCallGraphScriptPath(from) && !isCallGraphScriptPath(to)) {
+		scriptsChanged.fire(from, startEpoch);
+	}
 	for (const path of here) {
 		if (from) session.fileChanged(canonical(from) + path.slice(to.length), false);
 		session.fileChanged(path, true);
+		scriptsChanged.fire(path, startEpoch);
 	}
 	if (here.length) recheckPlans();
 }
@@ -3352,6 +3360,11 @@ export async function heldFromBefore(to: string): Promise<boolean> {
 /** A file or folder went to the trash: its tabs close, except those holding edits nobody saved. */
 export function fileRemoved(removed: string) {
 	removed = canonical(removed);
+	if (isCallGraphScriptPath(removed)) scriptsChanged.fire(removed);
+	if (/\.plan\.md$/i.test(removed)) {
+		bumpPlanDocVersion();
+		recheckPlans();
+	}
 	const dirtyNow = snapshot(state).dirty;
 	// A file whose unsaved edits stay open is still somewhere to go.
 	pathChanges.gone.forEach((told) => told((path) => (path === removed || isInside(removed, path)) && !dirtyNow[path]));
@@ -3501,6 +3514,7 @@ export async function save(
 ): Promise<Saved> {
 	// What is being typed in an open cell is part of what is saved.
 	commitPendingEdits();
+	const startEpoch = workspaceResetEpoch();
 	const curStart = snapshot(state);
 	const resolvedPath = path === undefined ? (curStart.groups[curStart.activeGroup]?.active ?? null) : path;
 	if (!resolvedPath) return false;
@@ -3626,6 +3640,7 @@ export async function save(
 		disposeDoc(doc);
 		session.saved(realDoc.model);
 		historyChanged.fire(target);
+		scriptsChanged.fire(target, startEpoch);
 		options.onPromoted?.(target);
 		return true;
 	}
@@ -3685,6 +3700,11 @@ export async function save(
 	});
 	session.saved(doc.model);
 	historyChanged.fire(path);
+	scriptsChanged.fire(path, startEpoch);
+	if (/\.plan\.md$/i.test(path)) {
+		bumpPlanDocVersion();
+		recheckPlans();
+	}
 	// project.toml chooses the docs folders, model, and style; workspace/folder settings.json and .ssl-workspace choose layered settings (`C3-5`).
 	const curWsAfterSave = snapshot(state).workspace;
 	if (isProjectTomlFile(path, curWsAfterSave)) {
@@ -3730,6 +3750,31 @@ export const historyChanged = (() => {
 		listen: (l: (path: string) => void) => (listeners.add(l), () => listeners.delete(l)),
 	};
 })();
+
+/**
+ * Notifies Call Graph when a workspace SSL/DS script changes on disk via local save,
+ * move/copy, removal, or WebSocket peer/watcher `fileChanged` (`C3-BG-Q1` Option A).
+ * Filters out `.ssl-studio/` scratch files, non-script docs/configs, external paths,
+ * and stale events from earlier workspace epochs.
+ */
+export const scriptsChanged = (() => {
+	const listeners = new Set<(info: { path: string; epoch: number }) => void>();
+	return {
+		fire: (path: string, epoch = workspaceResetEpoch()) => {
+			if (!path || !isCallGraphScriptPath(path)) return;
+			const ws = snapshot(state).workspace;
+			if (!ws || epoch !== workspaceResetEpoch() || !isInsideWorkspace(path, ws)) return;
+			const payload = { path: canonical(path), epoch };
+			for (const l of listeners) l(payload);
+		},
+		listen: (l: (info: { path: string; epoch: number }) => void) => (listeners.add(l), () => listeners.delete(l)),
+	};
+})();
+
+const [planDocRev, setPlanDocRev] = createSignal(0);
+/** Reactive counter bumped whenever a `.plan.md` companion doc is created, edited, saved, or removed (C3-6). */
+export const planDocVersion = () => planDocRev();
+export const bumpPlanDocVersion = () => setPlanDocRev((v) => v + 1);
 
 /**
  * How long a save waits for the language server to format its changed lines, in milliseconds. The server is the only
@@ -4070,10 +4115,16 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 	const doc = docs.get(path);
 	// The kinds of file the server asks to be told about.
 	const script = isScript(path);
+	const planCompanion = /\.plan\.md$/i.test(path);
+	if (planCompanion) {
+		bumpPlanDocVersion();
+		recheckPlans();
+	}
 	if (!doc && !script) return;
 	const told = (exists: boolean) => {
 		if (!script) return;
 		session.fileChanged(path, exists);
+		scriptsChanged.fire(path, startEpoch);
 		recheckPlans();
 	};
 	let file;

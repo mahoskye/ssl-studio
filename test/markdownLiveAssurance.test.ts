@@ -9,7 +9,15 @@ import { bareNameTarget, fileLinks, hrefWritten, linkBeingWritten, linkChoices, 
 import { aggregateDocIssues, applyMultiSelectClick, hasAnyDocIssue } from "../src/shared/docSelection";
 import { sectionFolder, typedDocument, typedParts } from "../src/shared/docSections";
 import { closedHtmlCommentSpans, commentBlockHideLines, isStandaloneHtmlComment } from "../src/shared/htmlComments";
-import { addToFrontMatterList, withFrontMatter } from "../src/shared/frontMatter";
+import {
+	addToFrontMatterList,
+	frontMatter,
+	frontMatterRefusal,
+	isReservedFrontMatterKey,
+	removeFromFrontMatterList,
+	replaceInFrontMatterList,
+	withFrontMatter,
+} from "../src/shared/frontMatter";
 import { decodeHtmlEntities, htmlToMarkdown, linkAddress, looksLikeRichHtml, tsvToMarkdownTable } from "../src/shared/htmlToMarkdown";
 import { parseListLine } from "../src/shared/listIndent";
 import { diffInlineWords, diffMarkdownBlocks, draftCommitMessage, formatTicketChangelog, segmentMarkdownBlocks } from "../src/shared/markdownDiff";
@@ -557,5 +565,59 @@ describe("Templater engine & seeded state-machine tests [REQ-15] [CTR-09] [STATE
 		expect(finalTbl).not.toBeNull();
 		expect(finalTbl!.rows.length).toBeGreaterThanOrEqual(2);
 		expect(finalTbl!.alignments.length).toBeGreaterThanOrEqual(1);
+	});
+});
+
+// =============================================================================
+// 6. Cycle 3 Adversarial Ratchets (MD-C3-D2, MD-C3-D6)
+// =============================================================================
+
+describe("Cycle 3 shared security & path ratchets [REQ-07] [REQ-11] [CTR-03] [CTR-04] [CTR-13] [ERR-01] [ERR-02] [ERR-03]", () => {
+	test("[MD-C3-D2] [REQ-11] [CTR-04] [ERR-01] [ERR-02] [ERR-03] frontMatter prevents prototype pollution and never throws TypeError on reserved or Object.prototype keys", () => {
+		const protoListDoc = "---\n__proto__:\n  - boom\n---\nbody";
+		const fmList = frontMatter(protoListDoc);
+		expect(Object.getPrototypeOf(fmList.values)).toBeNull();
+		expect(Object.keys(fmList.values)).toEqual([]);
+		expect(({} as Record<string, unknown>).boom).toBeUndefined();
+
+		const mixedDoc = "---\ntags:\n  - safe\n__proto__:\n  - orphan\nconstructor: evil\nprototype: bad\ntitle: Clean\n---\nbody";
+		const fmMixed = frontMatter(mixedDoc);
+		expect(Object.getPrototypeOf(fmMixed.values)).toBeNull();
+		expect(fmMixed.values.title).toBe("Clean");
+		expect(fmMixed.values.tags).toEqual(["safe"]);
+		expect(Object.hasOwn(fmMixed.values, "__proto__")).toBe(false);
+		expect(Object.hasOwn(fmMixed.values, "constructor")).toBe(false);
+		expect(Object.hasOwn(fmMixed.values, "prototype")).toBe(false);
+
+		const simpleDoc = "---\ntitle: Hello\n---\nbody";
+		for (const reserved of ["__proto__", "constructor", "prototype", "__PROTO__", "Constructor"]) {
+			expect(isReservedFrontMatterKey(reserved)).toBe(true);
+			expect(withFrontMatter(simpleDoc, reserved, "x")).toBeNull();
+			expect(addToFrontMatterList(simpleDoc, reserved, "x")).toBeNull();
+			expect(removeFromFrontMatterList(simpleDoc, reserved, "x")).toBeNull();
+			expect(replaceInFrontMatterList(simpleDoc, reserved, "a", "b")).toBeNull();
+			expect(frontMatterRefusal(simpleDoc, reserved)).toContain("reserved");
+		}
+
+		// Non-reserved Object.prototype property names (`toString`, `valueOf`) work cleanly without hitting Object.prototype functions.
+		const addedToString = addToFrontMatterList(simpleDoc, "toString", "alpha");
+		expect(addedToString).toContain("toString: [alpha]");
+		const removedToString = removeFromFrontMatterList(addedToString!, "toString", "alpha");
+		expect(removedToString).not.toContain("toString:");
+		const addedValueOf = addToFrontMatterList(simpleDoc, "valueOf", "beta");
+		expect(addedValueOf).toContain("valueOf: [beta]");
+	});
+
+	test("[MD-C3-D6] [REQ-07] [CTR-03] [CTR-13] linkFile & linkLeads reject Windows UNC paths and resolve leading-backslash paths safely inside root", () => {
+		expect(linkFile("\\\\server\\share\\secret.md")).toBe("");
+		expect(linkLeads("\\\\server\\share\\secret.md", "/ws/docs/a.md", "/ws")).toBeNull();
+		expect(linkLeads("//server/share/secret.md", "/ws/docs/a.md", "/ws")).toBeNull();
+		expect(linkLeads("mailto:test@example.com", "/ws/docs/a.md", "/ws")).toBeNull();
+		expect(linkLeads("javascript:alert(1)", "/ws/docs/a.md", "/ws")).toBeNull();
+		expect(linkLeads("data:text/html,<script>alert(1)</script>", "/ws/docs/a.md", "/ws")).toBeNull();
+
+		// Single leading backslash is treated as workspace-root-relative (matching leading `/`), while traversal out of root is rejected.
+		expect(linkLeads("\\docs\\target.md", "/ws/docs/sub/a.md", "/ws")).toEqual({ file: "/ws/docs/target.md" });
+		expect(linkLeads("\\..\\outside.md", "/ws/docs/a.md", "/ws")).toBeNull();
 	});
 });

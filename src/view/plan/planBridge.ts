@@ -128,7 +128,15 @@ export function pendingField(
 	};
 	const shown = createMemo(() => ({ key: props.resetKey ?? "", value: props.value }), { equals: (a, b) => a.key === b.key && a.value === b.value });
 	createEffect(shown, (next) => {
-		if (typedFor !== null && typedFor !== next.key) hand(typedFor, typed);
+		if (typedFor !== null) {
+			if (typedFor !== next.key) {
+				hand(typedFor, typed);
+			} else if (next.value !== typed) {
+				// External or peer update arrived for the same field while actively typing:
+				// preserve the uncommitted draft rather than silently clobbering user input (C3-6).
+				return;
+			}
+		}
 		// What the plan holds is shown again: nothing typed is left to hand over.
 		typedFor = null;
 		setDraft(next.value);

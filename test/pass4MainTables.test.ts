@@ -47,7 +47,7 @@ import {
 	type SuggestionMark,
 } from "../src/shared/tablePower";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "ssl-studio-p4m-tables-")));
+const base = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-p4m-tables-")));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, rel), "utf8").replace(/\r\n/g, "\n");

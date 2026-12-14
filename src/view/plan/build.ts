@@ -8,6 +8,7 @@ import { decisionsOf, hashText, planTargetsOf, readBlocks, type NodeMap, type Sp
 import { nodeDocsOf, type Plan } from "./model";
 import { isLocalModelRef } from "../../shared/agentModels";
 import { languageFor } from "../../shared/languages";
+import { hasControlChars } from "../../shared/paths";
 
 /** `kept`: already built, and the chart has not touched it. It is never sent to the agent or reprinted. */
 export type UnitStatus = "pending" | "running" | "passed" | "stuck" | "skipped" | "kept";
@@ -378,9 +379,10 @@ export const scriptOf = (unit: SpecUnit, plan: Plan) =>
  * the project's own settings, and the review offered to create that file, or to rewrite it, as SSL.
  */
 export function scriptProblem(script: string): string | null {
+	if (hasControlChars(script)) return "it names no file";
 	const norm = script.trim().replace(/\\/g, "/");
 	const parts = norm.split("/").filter((part) => part && part !== ".");
-	if (!parts.length || norm.includes("\0")) return "it names no file";
+	if (!parts.length) return "it names no file";
 	if (norm.startsWith("/") || /^[A-Za-z]:/.test(norm) || parts.includes("..")) return "it is not a path inside the workspace";
 	if (parts.some((part) => part.startsWith("."))) return "it is hidden, or in a hidden folder";
 	if (languageFor(norm) !== "ssl") return "it is not an SSL file (.ssl, .srvscr or .ds)";

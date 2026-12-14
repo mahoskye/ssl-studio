@@ -2,10 +2,13 @@
 // README.md and an AGENTS.md at its root. The IDE writes all three once, from
 // the templates below, and after that only reads them: project.toml is edited
 // as text, so its comments survive.
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmdirSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
+import { renameReplacing } from "./atomic";
 import { decode, decodePart, textOf } from "./encoding";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse as parsePath, relative, resolve, sep } from "node:path";
 import { CATALOG_FILE, catalogStale, fenced, hasCatalogPlace } from "../shared/catalog";
 import { checkCodeCitations } from "../shared/codeCitations";
 import { csvDelimiterForPath, parseCsv, tally, type Table } from "../shared/csv";
@@ -25,7 +28,7 @@ import { classifyTicketEntries, type ScannedTicketEntry } from "../shared/ticket
 import type { AuditCitationIssue, DocAuditResult, DocFile, LinkTo, ManifestFile, NameIn, OpenTaskItem, Project, SchemaDriftItem, Settings, UndocumentedSchemaRef, WorkspaceDocIssue } from "../shared/protocol";
 import { workspaceDir } from "./paths";
 import { isLocalModelRef } from "./agent";
-import { assertPathInsideRoot, isPathInsideRoot, withSep, WorkspaceFiles } from "./workspace";
+import { assertPathInsideRoot, fileKey, foldsCase, foldVolume, isDotGitSegment, isGitMetadataPath, isPathInsideRoot, markProcessOwnWrite, withSep, WorkspaceFiles } from "./workspace";
 
 export const PROJECT_FILE = "project.toml";
 export const DOC_LIMIT = 500;
@@ -38,15 +41,24 @@ const PLACEHOLDER: Record<string, string> = {
 };
 
 const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
-/** A folder inside the project: relative, and never climbing out of it. */
+/** A folder inside the project: relative, never climbing out of it, never touching `.git` metadata. */
 const folder = (value: unknown, fallback: string) => {
 	const said = text(value);
-	if (!said || isAbsolute(said)) return fallback;
+	if (!said || said.includes("\0") || isAbsolute(said) || /^[\\/]/.test(said) || /^[a-zA-Z]:/.test(said)) return fallback;
 	// "./docs" and "docs/" are "docs": one spelling, so that a path made from it is the path the files have.
 	const parts = said.split(/[\\/]+/).filter((part) => part && part !== ".");
-	if (parts.includes("..")) return fallback;
+	if (parts.includes("..") || parts.some((part) => isDotGitSegment(part))) return fallback;
 	return parts.length ? parts.join("/") : ".";
 };
+
+/** Normalizes a relative `templatesFolder` setting, rejecting traversal (`..`), absolute/UNC/drive paths, NUL bytes, and `.git`. */
+function safeTemplatesRel(raw: string | undefined): string {
+	const trimmed = (raw ?? "").trim();
+	if (!trimmed || trimmed.includes("\0") || isAbsolute(trimmed) || /^[\\/]/.test(trimmed) || /^[a-zA-Z]:/.test(trimmed)) return "";
+	const parts = trimmed.split(/[\\/]+/).filter((part) => part && part !== ".");
+	if (!parts.length || parts.includes("..") || parts.some((part) => isDotGitSegment(part))) return "";
+	return parts.join("/");
+}
 
 export async function readProject(root: string): Promise<Project> {
 	const path = join(workspaceDir(root), PROJECT_FILE);
@@ -99,8 +111,9 @@ const fileStamp = (st: { size: number; mtimeMs: number; ctimeMs: number; ino: nu
 	`${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
 
 const ESCAPES_RELATIVE = /^\.\.(?:[\\/]|$)/;
-const foldFsPath = (p: string) => (process.platform === "win32" || process.platform === "darwin" ? p.toLowerCase() : p);
-const isUnderDir = (path: string, dir: string) => foldFsPath(path).startsWith(withSep(foldFsPath(dir)));
+const foldForRoot = (root: string, p: string) => (foldsCase(root) ? p.toLowerCase() : foldVolume(p));
+const isUnderDir = (root: string, path: string, dir: string) =>
+	foldForRoot(root, resolve(path)).startsWith(withSep(foldForRoot(root, resolve(dir))));
 
 /** Lexical + realpath containment check ensuring `target` stays inside `root` (blocks `..`, escaping symlinks, and dangling symlink escapes). */
 export function isInsideWorkspace(root: string, target: string): boolean {
@@ -711,14 +724,38 @@ const COMMENT_PATH_RE = /(?:(?:\.\.?\/|\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+
  */
 export async function linksTo(files: WorkspaceFiles, target: string): Promise<LinkTo[]> {
 	const root = files.root;
-	// A file system that does not tell case apart names one file either way.
-	const fold = (path: string) => (process.platform === "linux" ? path : path.toLowerCase());
+	// Ask the workspace volume whether names fold rather than assuming by OS (supports case-sensitive APFS/WSL, MD-C3-D3).
+	const fold = foldsCase(root) ? (p: string) => p.toLowerCase() : (p: string) => foldVolume(p);
 	const resolvedTarget = resolve(target);
-	const wanted = fold(resolvedTarget);
+	const targetParsed = parsePath(resolvedTarget);
+	const targetRootFolded = fold(targetParsed.root);
+	const targetSegsFolded = resolvedTarget
+		.slice(targetParsed.root.length)
+		.split(/[\\/]+/)
+		.filter(Boolean)
+		.map(fold);
 	const targetRel = relative(root, resolvedTarget).split(sep).join("/");
 	const found: LinkTo[] = [];
 	const PLAN_JSON = /\.plan\.json$/i;
-	const leadsThere = (leads: string) => fold(leads) === wanted || fold(leads).startsWith(wanted + sep);
+	/**
+	 * Returns `""` for exact target match, `sep + suffix` when `leads` is inside folder `target`,
+	 * or `null` otherwise. Segment-by-segment comparison avoids index mis-slicing on Unicode
+	 * length-changing case folds (e.g. `İ` -> `i\u0307`, MD-C3-D3).
+	 */
+	const tailUnderTarget = (leads: string): string | null => {
+		const resolvedLeads = resolve(leads);
+		const leadsParsed = parsePath(resolvedLeads);
+		if (fold(leadsParsed.root) !== targetRootFolded) return null;
+		const leadsSegs = resolvedLeads
+			.slice(leadsParsed.root.length)
+			.split(/[\\/]+/)
+			.filter(Boolean);
+		if (leadsSegs.length < targetSegsFolded.length) return null;
+		for (let i = 0; i < targetSegsFolded.length; i++) {
+			if (fold(leadsSegs[i]!) !== targetSegsFolded[i]) return null;
+		}
+		return leadsSegs.length === targetSegsFolded.length ? "" : sep + leadsSegs.slice(targetSegsFolded.length).join(sep);
+	};
 
 	let docRead = 0;
 	let codeRead = 0;
@@ -785,7 +822,8 @@ export async function linksTo(files: WorkspaceFiles, target: string): Promise<Li
 					if (!filePart) continue;
 					const isRel = /^\.{1,2}[\\/]/.test(filePart);
 					const leads = isRel ? resolve(dirname(path), filePart) : join(root, filePart);
-					if (!leadsThere(leads)) continue;
+					const rest = tailUnderTarget(leads);
+					if (rest === null) continue;
 					const quoted = JSON.stringify(rawRef);
 					const inner = quoted.slice(1, -1);
 					let hitLine = -1;
@@ -832,7 +870,7 @@ export async function linksTo(files: WorkspaceFiles, target: string): Promise<Li
 						line: hitLine,
 						column: hitCol,
 						href: hitHref,
-						rest: leads.slice(resolvedTarget.length),
+						rest,
 						from: isRel ? "doc" : "root",
 						kind: "plan",
 					});
@@ -854,7 +892,8 @@ export async function linksTo(files: WorkspaceFiles, target: string): Promise<Li
 					const isTop = normalized.startsWith("/");
 					const isRel = /^\.{1,2}\//.test(normalized);
 					const leads = isTop ? join(root, normalized) : isRel ? resolve(dirname(path), normalized) : join(root, normalized);
-					if (!leadsThere(leads)) continue;
+					const rest = tailUnderTarget(leads);
+					if (rest === null) continue;
 					const slice = text.slice(cell.start, cell.end);
 					const innerOffset = slice.indexOf(raw);
 					if (innerOffset < 0) continue;
@@ -864,7 +903,7 @@ export async function linksTo(files: WorkspaceFiles, target: string): Promise<Li
 						line,
 						column,
 						href: raw,
-						rest: leads.slice(resolvedTarget.length),
+						rest,
 						from: isTop ? "top" : isRel ? "doc" : "root",
 						kind: "registry",
 					});
@@ -957,14 +996,15 @@ export async function linksTo(files: WorkspaceFiles, target: string): Promise<Li
 					const isTop = filePart.startsWith("/");
 					const isRel = /^\.{1,2}\//.test(filePart);
 					const leads = isTop ? join(root, filePart) : isRel ? resolve(dirname(path), filePart) : join(root, filePart);
-					if (!leadsThere(leads)) return;
+					const rest = tailUnderTarget(leads);
+					if (rest === null) return;
 					seenCols.add(col);
 					found.push({
 						path,
 						line: li + 1,
 						column: col,
 						href: filePart,
-						rest: leads.slice(resolvedTarget.length),
+						rest,
 						from: isTop ? "top" : isRel ? "doc" : "root",
 						kind: "code",
 					});
@@ -990,13 +1030,15 @@ export async function linksTo(files: WorkspaceFiles, target: string): Promise<Li
 		for (const named of frontPaths(text)) {
 			const isRel = /^\.{1,2}[\\/]/.test(named.value);
 			const leads = isRel ? resolve(dirname(path), named.value) : join(root, named.value);
-			if (leadsThere(leads)) found.push({ path, line: named.line, column: named.column, href: named.value, rest: leads.slice(resolvedTarget.length), from: isRel ? "doc" : "root", kind: "markdown" });
+			const rest = tailUnderTarget(leads);
+			if (rest !== null) found.push({ path, line: named.line, column: named.column, href: named.value, rest, from: isRel ? "doc" : "root", kind: "markdown" });
 		}
 		if (!text.includes("](") && !text.includes("]:")) continue;
 		for (const link of linksIn(path, text, "F")) {
 			if (!link.line) continue;
 			const leads = linkTarget(root, path, link.file);
-			if (leadsThere(leads)) found.push({ path, line: link.line, column: link.column, href: link.href, rest: leads.slice(resolvedTarget.length), from: link.file.startsWith("/") ? "top" : "doc", kind: "markdown" });
+			const rest = tailUnderTarget(leads);
+			if (rest !== null) found.push({ path, line: link.line, column: link.column, href: link.href, rest, from: link.file.startsWith("/") ? "top" : "doc", kind: "markdown" });
 		}
 	}
 	return found;
@@ -1099,13 +1141,13 @@ export function docsTruncated(
 	const area = (name: DocArea) => join(docs, DOC_FOLDERS[name]);
 	const templatesDir = join(docs, "templates");
 	const exportsDir = join(docs, "exports");
-	const customTemplatesRel = (options?.templatesFolder ?? "").trim().replace(/\\/g, "/").replace(/^[./]+|\/+$/g, "");
+	const customTemplatesRel = safeTemplatesRel(options?.templatesFolder);
 	const customTemplatesDir = customTemplatesRel ? join(root, customTemplatesRel) : "";
 	const inArea = (path: string) =>
-		(Object.keys(DOC_FOLDERS) as DocArea[]).some((name) => isUnderDir(path, area(name))) ||
-		isUnderDir(path, templatesDir) ||
-		isUnderDir(path, exportsDir) ||
-		Boolean(customTemplatesDir && isUnderDir(path, customTemplatesDir));
+		(Object.keys(DOC_FOLDERS) as DocArea[]).some((name) => isUnderDir(root, path, area(name))) ||
+		isUnderDir(root, path, templatesDir) ||
+		isUnderDir(root, path, exportsDir) ||
+		Boolean(customTemplatesDir && isUnderDir(root, path, customTemplatesDir));
 
 	const out: { folder: string; limit: number; total: number }[] = [];
 	const seen = new Set<string>();
@@ -1237,13 +1279,13 @@ export async function listDocs(
 	const area = (name: DocArea) => join(docs, DOC_FOLDERS[name]);
 	const templatesDir = join(docs, "templates");
 	const exportsDir = join(docs, "exports");
-	const customTemplatesRel = (options?.templatesFolder ?? "").trim().replace(/\\/g, "/").replace(/^[./]+|\/+$/g, "");
+	const customTemplatesRel = safeTemplatesRel(options?.templatesFolder);
 	const customTemplatesDir = customTemplatesRel ? join(root, customTemplatesRel) : "";
 	const inArea = (path: string) =>
-		(Object.keys(DOC_FOLDERS) as DocArea[]).some((name) => isUnderDir(path, area(name))) ||
-		isUnderDir(path, templatesDir) ||
-		isUnderDir(path, exportsDir) ||
-		Boolean(customTemplatesDir && isUnderDir(path, customTemplatesDir));
+		(Object.keys(DOC_FOLDERS) as DocArea[]).some((name) => isUnderDir(root, path, area(name))) ||
+		isUnderDir(root, path, templatesDir) ||
+		isUnderDir(root, path, exportsDir) ||
+		Boolean(customTemplatesDir && isUnderDir(root, path, customTemplatesDir));
 
 	// Keep summaries indexed during this listing pass so the broken-wikilink check reuses them with zero extra I/O.
 	const passSummaries = new Map<string, CachedMdSummary>();
@@ -1733,8 +1775,9 @@ const isFolder = (path: string) => {
  * already is (where the tests are kept in the code's own folder, that folder has the code's catalog).
  */
 function catalogued(area: (typeof CATALOG_AREAS)[number], folder: string, root: string, seen: readonly string[]): boolean {
-	if ((area === "schema" || isFileArea(area)) && resolve(folder) === resolve(root)) return false;
-	return !seen.includes(resolve(folder));
+	const folderF = foldForRoot(root, resolve(folder));
+	if ((area === "schema" || isFileArea(area)) && folderF === foldForRoot(root, resolve(root))) return false;
+	return !seen.some((s) => foldForRoot(root, resolve(s)) === folderF);
 }
 
 /**
@@ -1820,6 +1863,41 @@ const withKinds = (catalog: string) =>
 	// Under what the folder is for, and before the line that says the list below is the app's: these are not that list.
 	catalog.replace(/\n\n(The list between the two markers)/, `\n\n${SCHEMAS.map((kind) => `- \`${kind.id}/\`: ${kind.about}`).join("\n")}\n\n$1`);
 
+function canonicalSetupRoot(root: string): string {
+	const abs = resolve(root);
+	try {
+		return fileKey(realpathSync.native(abs));
+	} catch {
+		return fileKey(abs);
+	}
+}
+
+async function writeNewFileAtomic(targetPath: string, content: string): Promise<boolean> {
+	if (existsSync(targetPath)) return false;
+	const dir = dirname(targetPath);
+	mkdirSync(dir, { recursive: true });
+	const temp = join(dir, `.${process.pid}.${randomBytes(6).toString("hex")}.ssl-studio-tmp`);
+	let created = false;
+	try {
+		await writeFile(temp, content, { encoding: "utf8", flag: "wx" });
+		created = true;
+		if (existsSync(targetPath)) return false;
+		markProcessOwnWrite(targetPath);
+		await renameReplacing(temp, targetPath);
+		created = false;
+		markProcessOwnWrite(targetPath);
+		return true;
+	} finally {
+		if (created) {
+			try {
+				rmSync(temp, { force: true });
+			} catch {
+				// Best-effort cleanup of temp file.
+			}
+		}
+	}
+}
+
 /**
  * Writes what a project needs and does not have. Never overwrites. With
  * `dryRun` nothing is written: the answer is what would be, for the user to
@@ -1828,9 +1906,21 @@ const withKinds = (catalog: string) =>
 export async function setupProject(
 	root: string,
 	dryRun = false,
-	options?: { assertWritable?: (targetPath: string) => void },
+	options?: {
+		assertWritable?: (targetPath: string) => void;
+		isCancelled?: () => boolean;
+		writeIfMissing?: (targetPath: string, content: string) => Promise<boolean>;
+	},
 ): Promise<string[]> {
 	const project = await readProject(root);
+	if (options?.isCancelled?.()) return [];
+	const resolvedRoot = resolve(root);
+	let realRoot = resolvedRoot;
+	try {
+		realRoot = realpathSync.native(resolvedRoot);
+	} catch {
+		// Keep resolvedRoot fallback.
+	}
 	// What is to be written is worked out and checked first, and only then written. A target that turns out to be
 	// outside the folder (through a link, or a path in project.toml) used to be found half-way, with the first
 	// files already written and nothing recorded for Undo to take back.
@@ -1847,7 +1937,7 @@ export async function setupProject(
 	const start = (dir: string, area: "docs" | "tests" | "code" | "schema") => {
 		const dirFull = join(root, dir);
 		// There already, or about to be: a folder made on the way to another area's catalog inside it is not a new one.
-		if (existsSync(dirFull) || plan.some(([path]) => path.startsWith(dirFull + sep))) return;
+		if (existsSync(dirFull) || plan.some(([path]) => isUnderDir(root, path, dirFull))) return;
 		// The schema folder's names the kinds it can hold; a kind's folder is made with the first thing described in it.
 		want(join(dirFull, CATALOG_FILE), area === "schema" ? withKinds(catalogTemplate("schema")) : catalogTemplate(area));
 	};
@@ -1859,14 +1949,20 @@ export async function setupProject(
 	for (const path of new WorkspaceFiles(root).files()) if ((scripts = SCRIPT.test(path))) break;
 	if (!scripts) start(project.code, "code");
 	// Tests kept in the code's own folder: the folder is the code's, whichever of the two makes it.
-	start(project.tests, resolve(root, project.tests) === resolve(root, project.code) ? "code" : "tests");
+	start(project.tests, foldForRoot(root, resolve(root, project.tests)) === foldForRoot(root, resolve(root, project.code)) ? "code" : "tests");
 	// Two areas in one folder ask for the same catalog: the first asked for is the one written.
-	const targets = plan.filter(([path], i) => plan.findIndex(([other]) => other === path) === i);
-	// Every target and the folder it goes in, before the first write. A link that leads nowhere counts as outside.
+	const targets = plan.filter(([path], i) => {
+		const key = foldForRoot(root, resolve(path));
+		return plan.findIndex(([other]) => foldForRoot(root, resolve(other)) === key) === i;
+	});
+	// Every target and the folder it goes in, before the first write (including preview, so nested RO/`.git` fail fast).
 	for (const [path] of targets) {
 		assertPathInsideRoot(root, dirname(path), false);
 		assertPathInsideRoot(root, path, true);
-		if (!dryRun && options?.assertWritable) {
+		if (isGitMetadataPath(resolvedRoot, realRoot, dirname(path)) || isGitMetadataPath(resolvedRoot, realRoot, path)) {
+			throw new Error("cannot write Git repository metadata (.git)");
+		}
+		if (options?.assertWritable) {
 			options.assertWritable(dirname(path));
 			options.assertWritable(path);
 		}
@@ -1876,22 +1972,35 @@ export async function setupProject(
 	const wrote = new Map<string, string>();
 	try {
 		for (const [path, content] of targets) {
+			if (options?.isCancelled?.()) break;
 			// Never overwrites: something may have come to be there since the plan was made.
 			if (existsSync(path)) continue;
 			const dir = dirname(path);
 			assertPathInsideRoot(root, dir, false);
+			if (isGitMetadataPath(resolvedRoot, realRoot, dir) || isGitMetadataPath(resolvedRoot, realRoot, path)) {
+				throw new Error("cannot write Git repository metadata (.git)");
+			}
 			options?.assertWritable?.(dir);
-			mkdirSync(dir, { recursive: true });
-			assertPathInsideRoot(root, path, true);
 			options?.assertWritable?.(path);
-			await Bun.write(path, content);
-			wrote.set(path, content);
+			if (options?.writeIfMissing) {
+				const didWrite = await options.writeIfMissing(path, content);
+				if (didWrite) wrote.set(path, content);
+			} else {
+				mkdirSync(dir, { recursive: true });
+				assertPathInsideRoot(root, path, true);
+				options?.assertWritable?.(path);
+				const didWrite = await writeNewFileAtomic(path, content);
+				if (didWrite) wrote.set(path, content);
+			}
 		}
 	} finally {
 		// Also when a write failed part of the way: what was written before it can still be taken back.
-		lastSetup.set(root, wrote);
+		// Never clobber an earlier undo record when 0 files were written (C3-D6).
+		if (wrote.size > 0) {
+			lastSetup.set(canonicalSetupRoot(root), wrote);
+		}
 	}
-	return made;
+	return [...wrote.keys()].map((path) => relative(root, path));
 }
 
 /** What the last "Set up project" wrote in each folder, exactly as written, for taking it back. */
@@ -1905,17 +2014,33 @@ const lastSetup = new Map<string, Map<string, string>>();
  */
 export async function undoSetup(
 	root: string,
-	options?: { isReadOnly?: (targetPath: string) => boolean; holdsRoot?: (dirPath: string) => boolean },
+	options?: {
+		isReadOnly?: (targetPath: string) => boolean;
+		holdsRoot?: (dirPath: string) => boolean;
+		isCancelled?: () => boolean;
+		isGitMetadata?: (targetPath: string) => boolean;
+	},
 ): Promise<{ removed: string[]; kept: string[] }> {
-	const wrote = lastSetup.get(root);
-	lastSetup.delete(root);
+	const setupKey = canonicalSetupRoot(root);
+	const wrote = lastSetup.get(setupKey);
+	lastSetup.delete(setupKey);
+	const resolvedRoot = resolve(root);
+	let realRoot = resolvedRoot;
+	try {
+		realRoot = realpathSync.native(resolvedRoot);
+	} catch {
+		// Keep resolvedRoot fallback.
+	}
 	const removed: string[] = [];
 	const kept: string[] = [];
 	const name = (path: string) => relative(root, path);
+	const blocked = (p: string) =>
+		Boolean(options?.isReadOnly?.(p) || options?.isGitMetadata?.(p) || isGitMetadataPath(resolvedRoot, realRoot, p));
 	for (const [path, content] of wrote ?? []) {
+		if (options?.isCancelled?.()) break;
 		assertPathInsideRoot(root, path, true);
 		if (!existsSync(path)) continue;
-		if (options?.isReadOnly?.(path) || lstatSync(path).isSymbolicLink()) {
+		if (blocked(path) || lstatSync(path).isSymbolicLink()) {
 			kept.push(name(path));
 			continue;
 		}
@@ -1923,18 +2048,22 @@ export async function undoSetup(
 			kept.push(name(path));
 			continue;
 		}
+		if (options?.isCancelled?.()) break;
 		assertPathInsideRoot(root, path, true);
-		if (options?.isReadOnly?.(path)) {
+		if (blocked(path) || lstatSync(path).isSymbolicLink()) {
 			kept.push(name(path));
 			continue;
 		}
+		markProcessOwnWrite(path);
 		unlinkSync(path);
+		markProcessOwnWrite(path);
 		removed.push(name(path));
 		// The folder it was in, and the one above, when the file was all they held.
-		// Never remove a mounted workspace folder root or a read-only directory.
+		// Never remove a mounted workspace folder root, `.git` metadata, or a read-only directory.
 		for (let dir = dirname(path); isPathInsideRoot(root, dir, true); dir = dirname(dir)) {
-			if (options?.holdsRoot?.(dir) || options?.isReadOnly?.(dir)) break;
+			if (options?.isCancelled?.() || options?.holdsRoot?.(dir) || blocked(dir)) break;
 			if (lstatSync(dir).isSymbolicLink() || readdirSync(dir).length) break;
+			markProcessOwnWrite(dir);
 			rmdirSync(dir);
 		}
 	}
@@ -2155,9 +2284,16 @@ export async function readExport(path: string): Promise<string> {
 	if (/^~[\\/]/.test(path)) path = join(homedir(), path.slice(2));
 	if (!/\.(csv|tsv|json)$/i.test(path)) throw new Error("An export is a .csv, .tsv or .json file.");
 	if (!isAbsolute(path)) throw new Error(`${path} is not a whole path.`);
+	let st: ReturnType<typeof statSync>;
+	try {
+		st = statSync(path);
+	} catch (e: any) {
+		if (e?.code === "ENOENT" || e?.code === "ENOTDIR") throw new Error(`${path} is not there.`);
+		throw e;
+	}
+	if (!st.isFile()) throw new Error(`${path} is not a regular file.`);
+	if (st.size > EXPORT_BYTES) throw new Error(`${path} is too large to read here: more than 20 MB.`);
 	const file = Bun.file(path);
-	if (!(await file.exists())) throw new Error(`${path} is not there.`);
-	if (file.size > EXPORT_BYTES) throw new Error(`${path} is too large to read here: more than 20 MB.`);
 	// Read as what it is written in: a table saved from a spreadsheet on Windows is seldom UTF-8.
 	return decode(new Uint8Array(await file.arrayBuffer())).text;
 }
@@ -2421,7 +2557,8 @@ export async function docAudit(
 	const truncatedFolders: { folder: string; limit: number }[] = [];
 	const docsList = await listDocs(files, project, { templatesFolder: options?.templatesFolder, truncatedOut: truncatedFolders });
 	const docByPath = new Map<string, DocFile>();
-	const fold = (p: string) => (process.platform === "linux" ? resolve(p) : resolve(p).toLowerCase());
+	const caseFold = foldsCase(root);
+	const fold = (p: string) => (caseFold ? resolve(p).toLowerCase() : foldVolume(resolve(p)));
 	for (const d of docsList) docByPath.set(fold(d.path), d);
 	const docNameIndex = buildDocNameIndex(docsList, root);
 
@@ -2458,10 +2595,11 @@ export async function docAudit(
 			} catch {
 				// Keep raw string if invalid percent sequence.
 			}
+			cleaned = cleaned.replace(/\\/g, "/");
 			if (!cleaned || !IMAGE_ASSET_RE.test(cleaned)) return;
 			const target = linkTarget(root, mdPath, cleaned);
 			usedImagePaths.add(fold(target));
-			if (allowBasenameMatch && !cleaned.includes("/") && !cleaned.includes("\\")) {
+			if (allowBasenameMatch && !cleaned.includes("/")) {
 				usedImageNames.add(basename(cleaned).toLowerCase());
 			}
 		};

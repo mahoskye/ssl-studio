@@ -78,9 +78,10 @@ import {
 } from "../../shared/markdownTables";
 import { listEnter } from "../../shared/markdownText";
 import { backend } from "../backend";
+import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
 import { showPanel } from "../panels/registry";
-import { canonical, folderForPath, notify, openLinePicker, state as appState } from "../state";
+import { canonical, folderForPath, notify, openLinePicker, state as appState, workspaceResetEpoch } from "../state";
 import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, type HistoryFallback } from "./cmLiveShared";
 import { IMAGE_FILE_RE, saveImageAttachment } from "./imageResolve";
 import {
@@ -810,6 +811,7 @@ export function resolveSmartPasteText(opts: {
 
 async function cmPaste(view: EditorView, plainOnly = false) {
 	if (view.state.readOnly) return;
+	const startEpoch = workspaceResetEpoch();
 	let plain: string | null = null;
 	let html = "";
 	if (!plainOnly && typeof navigator.clipboard?.read === "function") {
@@ -830,9 +832,9 @@ async function cmPaste(view: EditorView, plainOnly = false) {
 	if (plain === null) {
 		plain = await navigator.clipboard?.readText().catch(() => null);
 	}
-	if (!view.dom.isConnected || view.state.readOnly) return;
+	if (workspaceResetEpoch() !== startEpoch || !view.dom.isConnected || view.state.readOnly) return;
 	if (plain === null || plain === undefined) {
-		return notify("This window was not allowed to read the clipboard. Paste with Ctrl+V.");
+		return notify(`This window was not allowed to read the clipboard. Paste with ${displayKeyForPlatform("ctrl+v", isMacPlatform())}.`);
 	}
 	const main = view.state.selection.main;
 	const selected = view.state.sliceDoc(main.from, main.to);
@@ -953,39 +955,66 @@ export function buildDroppedPathMarkdown(opts: {
 	return { snippet: altKey ? `![[${relRaw.replace(/\\/g, "/")}]]` : `[${safeName}](${rel})` };
 }
 
+/**
+ * Saves one or more pasted/dropped image files into the owning folder's attachments directory and inserts their
+ * Markdown snippets into `view`. Aborts cleanly across `workspaceResetEpoch()` or file-path drift (MD-C3-P2-4).
+ */
+export async function saveAndInsertImageAttachments(
+	view: EditorView,
+	files: File[],
+	filePath: () => string,
+	pos?: number,
+): Promise<boolean> {
+	const startEpoch = workspaceResetEpoch();
+	const startFile = filePath();
+	const snippets: string[] = [];
+	for (const file of files) {
+		if (workspaceResetEpoch() !== startEpoch || filePath() !== startFile || !view.dom.isConnected || view.state.readOnly) {
+			return false;
+		}
+		const saved = await saveImageAttachment(file, startFile);
+		if (workspaceResetEpoch() !== startEpoch || filePath() !== startFile || !view.dom.isConnected || view.state.readOnly) {
+			return false;
+		}
+		if (saved) snippets.push(saved.markdown);
+	}
+	if (!snippets.length || workspaceResetEpoch() !== startEpoch || filePath() !== startFile || !view.dom.isConnected || view.state.readOnly) {
+		return false;
+	}
+	const docLen = view.state.doc.length;
+	const at = Math.max(0, Math.min(pos ?? view.state.selection.main.from, docLen));
+	const to = Math.max(at, Math.min(pos ?? view.state.selection.main.to, docLen));
+	const insert = snippets.join("\n");
+	view.dispatch({
+		changes: { from: at, to, insert },
+		selection: EditorSelection.cursor(at + insert.length),
+		scrollIntoView: true,
+		userEvent: "input.paste",
+	});
+	view.focus();
+	return true;
+}
+
 export function cmSmartPasteExtension(filePath: () => string): Extension {
 	let plainPasteUntil = 0;
 	let lastPasteAt = 0;
 
-	const saveAndInsertImages = async (view: EditorView, files: File[], pos?: number) => {
-		const snippets: string[] = [];
-		for (const file of files) {
-			const saved = await saveImageAttachment(file, filePath());
-			if (saved) snippets.push(saved.markdown);
-		}
-		if (!snippets.length || !view.dom.isConnected || view.state.readOnly) return;
-		const docLen = view.state.doc.length;
-		const at = Math.max(0, Math.min(pos ?? view.state.selection.main.from, docLen));
-		const to = Math.max(at, Math.min(pos ?? view.state.selection.main.to, docLen));
-		const insert = snippets.join("\n");
-		view.dispatch({
-			changes: { from: at, to, insert },
-			selection: EditorSelection.cursor(at + insert.length),
-			scrollIntoView: true,
-			userEvent: "input.paste",
-		});
-		view.focus();
-	};
+	const saveAndInsertImages = (view: EditorView, files: File[], pos?: number) =>
+		saveAndInsertImageAttachments(view, files, filePath, pos);
 
 	return EditorView.domEventHandlers({
 		keydown(event, view) {
 			if (!view.state.facet(EditorView.editable)) return false;
 			if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "v") {
 				const pressedAt = performance.now();
+				const startEpoch = workspaceResetEpoch();
+				const startFile = filePath();
 				plainPasteUntil = pressedAt + 400;
 				// If the host webview does not emit a native `paste` event for Ctrl+Shift+V, fall back to clipboard readText.
 				setTimeout(() => {
 					if (
+						workspaceResetEpoch() === startEpoch &&
+						filePath() === startFile &&
 						lastPasteAt < pressedAt &&
 						view.dom.isConnected &&
 						!view.state.readOnly &&

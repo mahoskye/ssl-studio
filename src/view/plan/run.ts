@@ -2,7 +2,7 @@
 // workspace, the agent asks and suggests, then writes a spec for review. The code
 // is not touched here. As in the tidy steps, the agent has no file tools: what it
 // needs arrives in the prompt, and what it returns is applied after you agree.
-import { createStore, snapshot, untrack } from "solid-js";
+import { createEffect, createSignal, createStore, snapshot, untrack } from "solid-js";
 import { backend, fileExists } from "../backend";
 import { ask, agent, currentModelNow, interrupt, start } from "../agent/store";
 import { choose } from "../dialogs";
@@ -10,14 +10,15 @@ import { openReview, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { session } from "../lsp/session";
 import { describeElement } from "../panels/Reference";
-import { applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, keepTab, notify, readOnlyFolderForPath, save, setState, state, workspaceKey } from "../state";
+import { applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, keepTab, notify, planDocVersion, readOnlyFolderForPath, save, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 import { workPrompt } from "../projectDocs";
 import { docs } from "../project";
-import { isInside, joinPath, relativeTo } from "../../shared/paths";
+import { isInside, relativeTo, resolvePath } from "../../shared/paths";
 import { workFor } from "../../shared/workContext";
 import { addQuestions, answerQuestion, applySuggestion, formatSurvey, isAllowedContextPath, looksCut, nounsOf, openQuestions, overLimit, parseContext, parseQuestions, parseSpec, parseSuggestions, planHash, planHashMatches, planTargetsOf, printSpec, readBlocks, refinePrompt, specHash, specPrompt, unaccounted, type ContextRequest, type Suggestion, type Survey } from "./assist";
 import { modelIsLocal, sameText, type BuildRun } from "./build";
 import { builtOf, revisionText, settledNodes } from "./built";
+import { resolvePlanScriptPath } from "./drift";
 import { parsePlan, printPlan, type Plan } from "./model";
 
 export { isAllowedContextPath };
@@ -74,24 +75,68 @@ export async function readPlanDoc(file: string): Promise<string | null> {
 }
 
 /**
+ * Returns a workspace-scoped display/context path for any Primary or Secondary
+ * workspace file when allowed (non-hidden, non-`.git`, non-`.ssl-studio`), or null.
+ */
+function allowedWorkspaceContextRel(fullPath: string, ws = snapshot(state).workspace): string | null {
+	if (!ws || !fullPath) return null;
+	const folders = workspaceFolders(ws);
+	const owner = folderForPath(fullPath, ws) ?? folders.find((f) => isInside(f.path, fullPath));
+	if (!owner) return null;
+	const relInOwner = relativeTo(owner.path, fullPath).replace(/\\/g, "/");
+	if (!isAllowedContextPath(relInOwner)) return null;
+	if (canonical(owner.path) === canonical(ws.root)) return relInOwner;
+	return `${owner.name}/${relInOwner}`;
+}
+
+/** Resolves a `CONTEXT FILE` request against Primary or `<SecondaryFolderName>/<rel>`, rejecting hidden/outside paths. */
+function resolveWorkspaceContextFile(requested: string, ws = snapshot(state).workspace): string | null {
+	if (!ws || !requested) return null;
+	const trimmed = requested.trim().replace(/\\/g, "/");
+	if (!isAllowedContextPath(trimmed)) return null;
+	const slash = trimmed.indexOf("/");
+	if (slash > 0) {
+		const prefix = trimmed.slice(0, slash);
+		const rest = trimmed.slice(slash + 1);
+		const secondary = workspaceFolders(ws).find(
+			(f) => !f.primary && f.name.toLowerCase() === prefix.toLowerCase(),
+		);
+		if (secondary && rest && isAllowedContextPath(rest)) {
+			const full = resolvePath(secondary.path, rest);
+			if (isInside(secondary.path, full)) return full;
+		}
+	}
+	const full = resolvePath(ws.root, trimmed);
+	return isInside(ws.root, full) ? full : null;
+}
+
+/**
  * Builds lean, non-duplicative context options (ticket, step/target `.ssl` scripts,
  * and `.plan.json`/`.plan.md` when no workspace ticket already embeds them) for Plan→Agent handoffs.
- * Returns `null` if the active workspace changes while checking files on disk.
+ * Returns `null` if the active workspace changes or resets while checking files on disk.
  */
 export async function planAgentHandoffOptions(
 	planPath: string,
 	plan: Plan,
 	focusScripts?: readonly string[],
 ): Promise<{ cleanContext: true; ticket?: string; attachFiles: string[]; withGoverningDocs: boolean } | null> {
-	const root = snapshot(state).workspace?.root ?? "";
+	const ws = snapshot(state).workspace;
+	const root = ws?.root ?? "";
 	const startWs = workspaceKey();
-	const stillHere = () => (snapshot(state).workspace?.root ?? "") === root && workspaceKey() === startWs;
+	const startEpoch = untrack(workspaceResetEpoch);
+	const stillHere = () =>
+		(snapshot(state).workspace?.root ?? "") === root &&
+		workspaceKey() === startWs &&
+		untrack(workspaceResetEpoch) === startEpoch;
+	const folders = workspaceFolders(ws);
+	const folderPaths = folders.map((f) => f.path);
+	const planOwner = (ws ? folderForPath(planPath, ws) : null) ?? folders.find((f) => isInside(f.path, planPath));
+	const planRoot = planOwner?.path ?? root;
 	const attachFiles: string[] = [];
 	const seen = new Set<string>();
 	const addIfExists = async (candidate: string): Promise<boolean> => {
-		if (!root || !candidate || !isInside(root, candidate)) return false;
-		const relPath = relativeTo(root, candidate).replace(/\\/g, "/");
-		if (!isAllowedContextPath(relPath)) return false;
+		const curWs = snapshot(state).workspace;
+		if (!root || !candidate || !allowedWorkspaceContextRel(candidate, curWs)) return false;
 		const key = canonical(candidate);
 		if (seen.has(key)) return false;
 		if (documents.get(key) || (await fileExists(candidate))) {
@@ -133,8 +178,15 @@ export async function planAgentHandoffOptions(
 	const attachCandidates = async (list: readonly string[]): Promise<boolean> => {
 		for (const script of list) {
 			if (attachedScripts >= scriptCap) break;
-			const full = root && isInside(root, script) ? script : root ? joinPath(root, script) : script;
-			if (await addIfExists(full)) attachedScripts++;
+			const resolved =
+				(planRoot ? resolvePlanScriptPath(planRoot, script, folderPaths) : null) ??
+				(root && planRoot !== root ? resolvePlanScriptPath(root, script, folderPaths) : null);
+			if (resolved && (await addIfExists(resolved))) {
+				attachedScripts++;
+			} else if (root && planRoot !== root) {
+				const fallback = resolvePlanScriptPath(root, script, folderPaths);
+				if (fallback && fallback !== resolved && (await addIfExists(fallback))) attachedScripts++;
+			}
 			if (!stillHere()) return false;
 		}
 		return true;
@@ -174,25 +226,49 @@ export function readOnlyPlanMessage(path: string, action: string, targetPath?: s
 	return `“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to ${action}.`;
 }
 
+/**
+ * Per-run paid-model confirmation guard (`AGENTS.md`, `Q3`, `C3-2`).
+ * Re-checked upfront and before every automated LLM turn so switching from local/unset
+ * to a paid model (or switching between paid models) mid-run never spends money without
+ * explicit `choose()` approval.
+ */
+export function createPaidTurnGuard(action: string, maxTurns: number, active: () => boolean) {
+	const confirmed = new Set<string>();
+	return async (remainingTurns = maxTurns): Promise<boolean> => {
+		while (true) {
+			if (!active()) return false;
+			const model = currentModelNow();
+			if (!model) return true;
+			const key = model.trim().toLowerCase();
+			if (confirmed.has(key)) return true;
+			if (snapshot(agent).status.state !== "ready" || !snapshot(agent).models.length) {
+				await start();
+				if (!active()) return false;
+			}
+			if (snapshot(agent).status.state !== "ready") {
+				notify("The agent is not running yet. Start opencode to run this action.", "error");
+				return false;
+			}
+			const latest = currentModelNow();
+			if (!latest) return true;
+			const latestKey = latest.trim().toLowerCase();
+			if (confirmed.has(latestKey)) return true;
+			if (modelIsLocal(snapshot(agent).models, latest, snapshot(state).settings.agentOwnModels)) return true;
+			const RUN = `Run ${action}`;
+			const turnsText = remainingTurns === 1 ? "1 turn" : `up to ${remainingTurns} turns`;
+			const ans = await choose(
+				`${latest} is not a local model and may cost money. Run ${action} (${turnsText})?`,
+				[RUN],
+			);
+			if (!active() || ans !== RUN) return false;
+			confirmed.add(latestKey);
+		}
+	};
+}
+
 /** Confirms multi-turn automation on a non-local paid model via `choose()` before spending tokens (AGENTS.md, Q3). */
-export async function confirmPaidAutomation(action: string, maxTurns: number, active: () => boolean): Promise<boolean> {
-	const model = currentModelNow();
-	if (!model) return true;
-	if (snapshot(agent).status.state !== "ready" || !snapshot(agent).models.length) {
-		await start();
-		if (!active()) return false;
-	}
-	if (snapshot(agent).status.state !== "ready") {
-		notify("The agent is not running yet. Start opencode to run this action.", "error");
-		return false;
-	}
-	if (modelIsLocal(snapshot(agent).models, model, snapshot(state).settings.agentOwnModels)) return true;
-	const RUN = `Run ${action}`;
-	const ans = await choose(
-		`${model} is not a local model and may cost money. Run ${action} (up to ${maxTurns} turns)?`,
-		[RUN],
-	);
-	return active() && ans === RUN;
+export function confirmPaidAutomation(action: string, maxTurns: number, active: () => boolean): Promise<boolean> {
+	return createPaidTurnGuard(action, maxTurns, active)(maxTurns);
 }
 
 export const planOf = (path: string): Plan | undefined => {
@@ -228,10 +304,16 @@ export function surveySaid(text: string, nothing: boolean, unsearched: readonly 
 
 /** Survey before you build: the agent cannot look, so SSL Studio does. */
 export async function survey(plan: Plan): Promise<string> {
-	const root = snapshot(state).workspace?.root;
+	const ws = snapshot(state).workspace;
+	const root = ws?.root;
 	const startWs = workspaceKey();
-	const stillHere = () => snapshot(state).workspace?.root === root && workspaceKey() === startWs;
-	if (!root) return "Nothing in the workspace matched.";
+	const startEpoch = untrack(workspaceResetEpoch);
+	const stillHere = () =>
+		snapshot(state).workspace?.root === root &&
+		workspaceKey() === startWs &&
+		untrack(workspaceResetEpoch) === startEpoch;
+	if (!root || !ws) return "Nothing in the workspace matched.";
+	const folderPaths = workspaceFolders(ws).map((f) => f.path);
 	const found: Survey = { calls: [], targets: [], symbols: [], hits: [], callGraph: [] };
 	/** The words whose text search was cut short with nothing found (`surveySaid`). */
 	const unsearched: string[] = [];
@@ -239,18 +321,25 @@ export async function survey(plan: Plan): Promise<string> {
 		if (!stillHere()) return "";
 		const symbols = await session.workspaceSymbols(word).catch(() => []);
 		if (!stillHere()) return "";
+		const curWs = snapshot(state).workspace;
 		for (const s of symbols) {
-			const fRel = rel(fileOf(s.location.uri), root);
-			if (!isAllowedContextPath(fRel)) continue;
+			const fRel = allowedWorkspaceContextRel(fileOf(s.location.uri), curWs);
+			if (!fRel) continue;
 			if (PROCEDURES.has(s.kind) && !found.symbols.some((f) => f.name === s.name)) found.symbols.push({ name: s.name, file: fRel });
 		}
 		// Asked for with whether the scan read every file. One word at a time, as before: the backend is one thread.
 		// A search that fails or gives no answer is, as before, one that found nothing.
 		const scan = await backend.searchScan(word, { caseSensitive: false }).catch(() => null);
 		if (!stillHere()) return "";
-		const shown = (scan?.hits ?? []).filter((x) => !/\.(plan\.json|plan\.md|tidy\.md)$/i.test(x.path) && isAllowedContextPath(rel(x.path, root))).slice(0, 3);
-		for (const h of shown) {
-			found.hits.push({ word, file: rel(h.path, root), line: h.line, text: h.text.trim().slice(0, 120) });
+		const scanWs = snapshot(state).workspace;
+		const scanHits = scan?.hits ?? [];
+		const shown = scanHits
+			.filter((x) => !/\.(plan\.json|plan\.md|tidy\.md)$/i.test(x.path))
+			.map((x) => ({ hit: x, file: allowedWorkspaceContextRel(x.path, scanWs) }))
+			.filter((x): x is { hit: (typeof scanHits)[number]; file: string } => Boolean(x.file))
+			.slice(0, 3);
+		for (const { hit: h, file } of shown) {
+			found.hits.push({ word, file, line: h.line, text: h.text.trim().slice(0, 120) });
 		}
 		if (scan?.timedOut && !shown.length) unsearched.push(word);
 	}
@@ -262,7 +351,7 @@ export async function survey(plan: Plan): Promise<string> {
 		if (!name) continue;
 		const symbol = (await session.workspaceSymbols(name).catch(() => [])).find((s) => s.name.toLowerCase() === name.toLowerCase());
 		if (!stillHere()) return "";
-		if (!symbol || !isAllowedContextPath(rel(fileOf(symbol.location.uri), root))) continue;
+		if (!symbol || !allowedWorkspaceContextRel(fileOf(symbol.location.uri), snapshot(state).workspace)) continue;
 		const start = symbol.location.range.start.line;
 		const code = await readLines(symbol.location.uri, start, start + 12);
 		if (!stillHere()) return "";
@@ -276,16 +365,17 @@ export async function survey(plan: Plan): Promise<string> {
 	}
 	found.callGraph = [...new Set(found.callGraph)].slice(0, 20);
 	for (const target of planTargetsOf(plan)) {
-		if (snapshot(state).workspace?.root !== root) return "";
-		if (!isAllowedContextPath(target)) continue;
 		if (!stillHere()) return "";
-		const text = await backend.read(joinPath(root, target)).then(
+		const targetFull = resolvePlanScriptPath(root, target, folderPaths);
+		const targetRel = targetFull ? allowedWorkspaceContextRel(targetFull, snapshot(state).workspace) : null;
+		if (!targetFull || !targetRel) continue;
+		const text = await backend.read(targetFull).then(
 			(f) => f.text,
 			() => null,
 		);
 		if (!stillHere()) return "";
 		if (text === null) {
-			found.targets.push({ path: target, outline: null });
+			found.targets.push({ path: targetRel, outline: null });
 			continue;
 		}
 		// Read as scratch text: looking must not put its findings in Problems.
@@ -293,7 +383,7 @@ export async function survey(plan: Plan): Promise<string> {
 		const walk = (list: monaco.languages.DocumentSymbol[], depth: number) => list.forEach((s) => (lines.push(`${"  ".repeat(depth)}${s.name}`), walk(s.children ?? [], depth + 1)));
 		walk((await session.analyze(text).catch(() => ({ symbols: [] }))).symbols, 1);
 		if (!stillHere()) return "";
-		found.targets.push({ path: target, outline: lines.join("\n") });
+		found.targets.push({ path: targetRel, outline: lines.join("\n") });
 	}
 	const nothing = !found.calls.length && !found.targets.length && !found.symbols.length && !found.hits.length && !found.callGraph.length;
 	return surveySaid(formatSurvey(found), nothing, unsearched);
@@ -302,19 +392,24 @@ export async function survey(plan: Plan): Promise<string> {
 const MAX_CONTEXT_CHARS = 8000;
 
 /** Answers an agent's `CONTEXT` block from the workspace and the server. */
-async function readContext(requests: ContextRequest[]): Promise<string> {
+export async function readContext(requests: ContextRequest[]): Promise<string> {
 	const root = snapshot(state).workspace?.root;
 	const startWs = workspaceKey();
-	const stillHere = () => snapshot(state).workspace?.root === root && workspaceKey() === startWs;
+	const startEpoch = untrack(workspaceResetEpoch);
+	const stillHere = () =>
+		snapshot(state).workspace?.root === root &&
+		workspaceKey() === startWs &&
+		untrack(workspaceResetEpoch) === startEpoch;
 	if (!root) return "";
 	const parts = ["CONTEXT YOU ASKED FOR:"];
 	for (const r of requests) {
 		if (!stillHere()) return "";
 		if (r.file) {
-			if (!isAllowedContextPath(r.file)) {
+			const full = resolveWorkspaceContextFile(r.file, snapshot(state).workspace);
+			if (!full) {
 				parts.push(`FILE ${r.file}:`, "(blocked: hidden or outside-workspace paths cannot be read automatically)");
 			} else {
-				const text = await backend.read(joinPath(root, r.file)).then(
+				const text = await backend.read(full).then(
 					(f) => f.text,
 					() => null,
 				);
@@ -325,8 +420,9 @@ async function readContext(requests: ContextRequest[]): Promise<string> {
 		if (r.procedure) {
 			const symbols = await session.workspaceSymbols(r.procedure).catch(() => []);
 			if (!stillHere()) return "";
+			const curWs = snapshot(state).workspace;
 			const symbol = symbols.find(
-				(s) => s.name.toLowerCase() === r.procedure!.toLowerCase() && isAllowedContextPath(rel(fileOf(s.location.uri), root)),
+				(s) => s.name.toLowerCase() === r.procedure!.toLowerCase() && Boolean(allowedWorkspaceContextRel(fileOf(s.location.uri), curWs)),
 			);
 			const code = symbol && (await readLines(symbol.location.uri, symbol.location.range.start.line, symbol.location.range.end.line));
 			if (!stillHere()) return "";
@@ -411,6 +507,7 @@ export const begin = (path: string, running: AssistState["running"], work: () =>
 	if (inFlight.has(path) || latestAssistOf(path).running) return Promise.resolve();
 	const root = snapshot(state).workspace?.root;
 	const startWs = workspaceKey();
+	const startResetEpoch = untrack(workspaceResetEpoch);
 	if (!root) return Promise.resolve(notify("Open a folder first."));
 	const epoch = assistEpoch;
 	inFlight.add(path);
@@ -426,7 +523,7 @@ export const begin = (path: string, running: AssistState["running"], work: () =>
 	}
 	return task
 		.catch((e: any) => {
-			if (epoch !== assistEpoch || snapshot(state).workspace?.root !== root || workspaceKey() !== startWs) return;
+			if (epoch !== assistEpoch || snapshot(state).workspace?.root !== root || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startResetEpoch) return;
 			if (e instanceof Stopped) notify("Stopped. Nothing was changed.");
 			else notify(`${e?.message ?? e}`, "error");
 		})
@@ -457,11 +554,17 @@ export function refine(path: string) {
 		const epoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
 		const startWs = workspaceKey();
+		const startResetEpoch = untrack(workspaceResetEpoch);
 		if (!root) return;
-		const active = () => epoch === currentAssistEpoch() && snapshot(state).workspace?.root === root && workspaceKey() === startWs;
+		const active = () =>
+			epoch === currentAssistEpoch() &&
+			snapshot(state).workspace?.root === root &&
+			workspaceKey() === startWs &&
+			untrack(workspaceResetEpoch) === startResetEpoch;
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
-		if (!(await confirmPaidAutomation("Refine", 4, active))) return;
+		const ensurePaid = createPaidTurnGuard("Refine", 4, active);
+		if (!(await ensurePaid(4))) return;
 		update(path, { progress: "Surveying the workspace…" });
 		const found = await survey(plan);
 		if (!active()) return;
@@ -472,6 +575,7 @@ export function refine(path: string) {
 		let extra: string | undefined;
 		let blocks: Record<string, string> = {};
 		for (let round = 0; round < 4; round++) {
+			if (!(await ensurePaid(4 - round))) return;
 			const text = await askAgent(path, "Refine the plan", refinePrompt(plan, found, together(work, extra)), skills, ASSIST_TOOL_LIMIT);
 			if (!active() || text === null) return;
 			blocks = readBlocks(text);
@@ -511,13 +615,19 @@ export function writeSpec(path: string) {
 		const epoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
 		const startWs = workspaceKey();
+		const startResetEpoch = untrack(workspaceResetEpoch);
 		if (!root) return;
-		const active = () => epoch === currentAssistEpoch() && snapshot(state).workspace?.root === root && workspaceKey() === startWs;
+		const active = () =>
+			epoch === currentAssistEpoch() &&
+			snapshot(state).workspace?.root === root &&
+			workspaceKey() === startWs &&
+			untrack(workspaceResetEpoch) === startResetEpoch;
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
 		const open = openQuestions(plan);
 		if (open.length) return notify(`Answer ${open.length === 1 ? "the open question" : `the ${open.length} open questions`} first.`);
-		if (!(await confirmPaidAutomation("Write plan doc", 2, active))) return;
+		const ensurePaid = createPaidTurnGuard("Write plan doc", 2, active);
+		if (!(await ensurePaid(2))) return;
 		update(path, { progress: "Surveying the workspace…" });
 		const found = await survey(plan);
 		if (!active()) return;
@@ -537,11 +647,13 @@ export function writeSpec(path: string) {
 		const revision = revisionText(plan, original ? original.split("\n## Units")[0]!.trim() : null);
 		const work = await workOf(path, plan, active);
 		if (!active()) return;
+		if (!(await ensurePaid(2))) return;
 		let text = await askAgent(path, "Write the plan doc", specPrompt(plan, found, limits, together(work, revision)), skills, ASSIST_TOOL_LIMIT);
 		if (!active() || text === null) return;
 		let parsed = parseSpec(text);
 		const lacking = () => [!parsed.spec && "SPEC", !revision && !parsed.units.length && "UNITS", !revision && !parsed.map.length && "MAP"].filter(Boolean);
 		if (lacking().length) {
+			if (!(await ensurePaid(1))) return;
 			text = await askAgent(path, "Write the plan doc", specPrompt(plan, found, limits, [work, revision, `Your last reply lacked these blocks, or they did not parse as JSON: ${lacking().join(", ")}. Reply again with every block.`].filter(Boolean).join("\n\n")), skills, ASSIST_TOOL_LIMIT);
 			if (!active() || text === null) return;
 			parsed = parseSpec(text);
@@ -645,6 +757,51 @@ export async function specState(path: string): Promise<"none" | "current" | "sta
 	if (text === null) return "none";
 	const plan = planOf(path);
 	return plan && planHashMatches(specHash(text), plan) ? "current" : "stale";
+}
+
+/**
+ * Reactive version counter that ticks whenever the companion `.plan.md` changes on disk,
+ * is saved/removed (`planDocVersion()`), or is edited/closed live in an open editor tab (`C3-6`).
+ */
+export function createPlanDocTicker(planPath: () => string): () => number {
+	const [openTick, setOpenTick] = createSignal(0);
+	createEffect(
+		() => planPath(),
+		(p) => {
+			const companion = specPath(p);
+			if (!companion || companion === p) return;
+			const targetCanon = canonical(companion);
+			const watched = new Map<monaco.editor.ITextModel, monaco.IDisposable>();
+			const unwatch = (m: monaco.editor.ITextModel) => {
+				const sub = watched.get(m);
+				if (!sub) return;
+				watched.delete(m);
+				sub.dispose();
+			};
+			const watch = (m: monaco.editor.ITextModel) => {
+				if (watched.has(m) || m.uri.scheme !== "file") return;
+				if (canonical(m.uri.fsPath) !== targetCanon) return;
+				const onChange = m.onDidChangeContent(() => setOpenTick((v) => v + 1));
+				const onDispose = m.onWillDispose(() => {
+					unwatch(m);
+					setOpenTick((v) => v + 1);
+				});
+				watched.set(m, {
+					dispose() {
+						onChange.dispose();
+						onDispose.dispose();
+					},
+				});
+			};
+			monaco.editor.getModels().forEach(watch);
+			const created = monaco.editor.onDidCreateModel(watch);
+			return () => {
+				created.dispose();
+				for (const m of [...watched.keys()]) unwatch(m);
+			};
+		},
+	);
+	return () => planDocVersion() + openTick();
 }
 
 export function acceptSuggestion(path: string, key: string) {

@@ -187,15 +187,32 @@ export function relativePath(fromDir: string, to: string): string {
 /** The folders no listing of a workspace shows: version control, what is installed or built, and the app's own. */
 export const UNLISTED = [".git", "node_modules", ".ssl-studio", ".hutch", "dist", "build"] as const;
 
+/** True when `p` contains ASCII control characters (including NUL, CR, LF, DEL). */
+export const hasControlChars = (p: string): boolean => /[\x00-\x1f\x7f]/.test(p);
+
+/**
+ * True when any path segment names Git repository metadata (`.git`), matching
+ * case-insensitively and ignoring Win32 NTFS ADS suffixes (`:stream`) and
+ * trailing dots/spaces (`C3-1`).
+ */
+export function hasDotGitSegment(p: string): boolean {
+	if (!p) return false;
+	return p
+		.replace(/\\/g, "/")
+		.split("/")
+		.filter(Boolean)
+		.some((seg) => seg.replace(/:.*$/, "").replace(/[. ]+$/, "").toLowerCase() === ".git");
+}
+
 /**
  * Whether a workspace-relative path requested or attached for agent context may
- * be auto-read: rejects non-strings, empty values, NUL bytes, absolute paths,
+ * be auto-read: rejects non-strings, empty values, NUL/control chars, absolute paths,
  * drive-letter paths, traversal (`..`), and hidden dot-prefixed segments.
  */
 export function isAllowedContextPath(rel: string): boolean {
 	if (typeof rel !== "string") return false;
 	const trimmed = rel.trim();
-	if (!trimmed || trimmed.includes("\0")) return false;
+	if (!trimmed || hasControlChars(trimmed)) return false;
 	const norm = trimmed.replace(/\\/g, "/");
 	if (norm.startsWith("/") || /^[A-Za-z]:/.test(norm)) return false;
 	const segments = norm.split("/").filter((s) => s.length > 0);

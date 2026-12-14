@@ -4,7 +4,8 @@
 // - Runs dynamic `<% tp.* %>` expressions using SSL Studio's native `ask()` and `choose()` dialogs
 // - Provides Insert Template, New Note from Template, Customize Template, Insert Callout, and Insert Image actions.
 import { snapshot } from "solid-js";
-import { addToFrontMatterList, frontMatter, withFrontMatter } from "../shared/frontMatter";
+import { linkWritten } from "../shared/docLinks";
+import { addToFrontMatterList, frontMatter, isReservedFrontMatterKey, withFrontMatter } from "../shared/frontMatter";
 import { buildCalloutBlock, CALLOUT_PRESETS } from "../shared/markdownEdit";
 import { baseName, dirName, isInside, joinPath, relativePath, relativeTo, resolvePath } from "../shared/paths";
 import { slug } from "../shared/projectDocs";
@@ -25,9 +26,10 @@ import { ask, browseWorkspaceFile, choose, quickPick, type QuickPickOption } fro
 import { activeEditor } from "./editor/EditorGroup";
 import { listWorkspaceImages } from "./editor/imageResolve";
 import { activeLiveEditor } from "./editor/liveBridge";
+import { displayKeyForPlatform, isMacPlatform } from "./keys";
 import { isMarkdown } from "./project";
 import { ticketAtHand } from "./projectDocs";
-import { activePath, applyText, canonical, documents, fileRemoved, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, openFile, setMarkdownMode, setState, state, workspaceKey } from "./state";
+import { activePath, applyText, canonical, documents, fileRemoved, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, markdownMode, notify, openFile, setMarkdownMode, setState, state, workspaceKey, workspaceResetEpoch } from "./state";
 
 /** Ensures a Markdown file is editable without pulling users out of Source mode if they prefer it. */
 function ensureEditableMarkdown(path: string, group?: number) {
@@ -45,15 +47,30 @@ function ensureEditableMarkdown(path: string, group?: number) {
  * browser host) it stays, as before.
  */
 export async function createWithText(api: Pick<BackendApi, "create" | "write" | "sizes" | "trash">, dest: string, text: string): Promise<void> {
-	await api.create(dest, "file");
+	const startRoot = state.workspace?.root ?? null;
+	const startWsKey = state.workspace ? workspaceKey(state.workspace) : null;
+	const startEpoch = workspaceResetEpoch();
+	const sameWs = () =>
+		startRoot === null
+			? workspaceResetEpoch() === startEpoch
+			: Boolean(state.workspace && state.workspace.root === startRoot && workspaceKey(state.workspace) === startWsKey && workspaceResetEpoch() === startEpoch);
+	try {
+		await api.create(dest, "file");
+	} catch (e) {
+		if (!sameWs()) return;
+		throw e;
+	}
+	if (!sameWs()) return;
 	try {
 		await api.write(dest, text);
 	} catch (e) {
+		if (!sameWs()) return;
 		const sizes = await api.sizes([dest]).catch(() => null);
-		if (sizes?.[dest] === 0) await api.trash(dest).catch(() => {});
+		if (sizes?.[dest] === 0 && sameWs()) await api.trash(dest).catch(() => {});
+		if (!sameWs()) return;
 		throw e;
 	}
-	historyChanged.fire(canonical(dest));
+	if (sameWs()) historyChanged.fire(canonical(dest));
 }
 
 /** Absolute path to the workspace templates folder (`<docs>/templates` by default, or `settings.templatesFolder`). */
@@ -67,7 +84,7 @@ export function templatesFolderPath(): string | null {
 		if (isInside(root, resolved)) return resolved;
 	}
 	const docsRel = s.project?.docs ?? "docs";
-	return joinPath(root, ...docsRel.split(/[\\/]/).filter((p) => p && p !== "."), "templates");
+	return joinPath(root, ...docsRel.split(/[\\/]/).filter((p) => p && p !== "." && p !== ".."), "templates");
 }
 
 /** Recursively discovers `.md` / `.markdown` templates under `dir` (up to depth 4). */
@@ -134,15 +151,16 @@ function activeSelectionText(): string {
 	return model && !model.isDisposed() && sel && !sel.isEmpty() ? model.getValueInRange(sel) : "";
 }
 
-/** Returns the open document only if the workspace, active tab, and Monaco model still match the captured snapshot. */
-export function activeDocIfCurrent(startRoot: string | undefined, canonPath: string) {
+/** Returns the open document only if the workspace, reset epoch, active tab, and Monaco model still match the captured snapshot. */
+export function activeDocIfCurrent(startRoot: string | undefined, canonPath: string, startEpoch?: number) {
+	if (startEpoch !== undefined && workspaceResetEpoch() !== startEpoch) return null;
 	if (state.workspace?.root !== startRoot || activePath() !== canonPath) return null;
 	const docObj = documents.get(canonPath);
 	return docObj && !docObj.model.isDisposed() ? docObj : null;
 }
 
-function buildContext(targetPath: string | null, explicitTitle?: string): TemplaterContext {
-	const root = state.workspace?.root ?? "";
+export function buildTemplaterContext(targetPath: string | null, explicitTitle?: string): TemplaterContext {
+	const root = (targetPath ? folderForPath(targetPath)?.path : undefined) ?? state.workspace?.root ?? "";
 	const fileName = targetPath ? baseName(targetPath) : `${slug(explicitTitle || "Untitled") || "Untitled"}.md`;
 	const title = explicitTitle?.trim() || fileName.replace(/\.(md|markdown)$/i, "");
 	const rel = targetPath && root ? relativeTo(root, targetPath).split("\\").join("/") : fileName;
@@ -175,7 +193,13 @@ function buildContext(targetPath: string | null, explicitTitle?: string): Templa
 
 /** Lets the user choose a template (workspace custom templates listed first, then built-in defaults). */
 async function pickTemplate(title: string): Promise<MarkdownTemplate | null> {
+	const startRoot = state.workspace?.root ?? null;
+	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
 	const all = await loadMarkdownTemplates();
+	if ((startRoot !== null && state.workspace?.root !== startRoot) || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) {
+		return null;
+	}
 	const items: QuickPickOption<MarkdownTemplate>[] = all.map((tpl) => ({
 		value: tpl,
 		label: tpl.name,
@@ -255,13 +279,14 @@ export async function insertMarkdownTemplate(explicit?: MarkdownTemplate): Promi
 	}
 	const startRoot = state.workspace?.root;
 	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
 	const canonPath = canonical(path);
-	if (!activeDocIfCurrent(startRoot, canonPath)) return;
+	if (!activeDocIfCurrent(startRoot, canonPath, startEpoch)) return;
 
 	// Pick template BEFORE switching Read -> Live so cancelling leaves view mode untouched.
 	const tpl = explicit ?? (await pickTemplate("Insert template at cursor"));
-	if (!tpl || workspaceKey() !== startWs || isPathReadOnly(path)) return;
-	const docBeforeRender = activeDocIfCurrent(startRoot, canonPath);
+	if (!tpl || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch || isPathReadOnly(path)) return;
+	const docBeforeRender = activeDocIfCurrent(startRoot, canonPath, startEpoch);
 	if (!docBeforeRender) return;
 
 	const existing = docBeforeRender.model.getValue();
@@ -279,18 +304,18 @@ export async function insertMarkdownTemplate(explicit?: MarkdownTemplate): Promi
 		: hasBodyContent
 			? stripRawTemplateFrontmatter(tpl.content)
 			: tpl.content;
-	const renderedRaw = await renderTemplate(sourceContent, buildContext(path));
-	if (renderedRaw.cancelled || workspaceKey() !== startWs || isPathReadOnly(path)) return;
-	if (!activeDocIfCurrent(startRoot, canonPath)) return;
+	const renderedRaw = await renderTemplate(sourceContent, buildTemplaterContext(path));
+	if (renderedRaw.cancelled || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch || isPathReadOnly(path)) return;
+	if (!activeDocIfCurrent(startRoot, canonPath, startEpoch)) return;
 
 	if (!activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent) {
 		ensureEditableMarkdown(path, state.activeGroup);
 		for (let i = 0; i < 12 && !activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent; i++) {
 			await new Promise((r) => requestAnimationFrame(r));
-			if (!activeDocIfCurrent(startRoot, canonPath) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
+			if (!activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 		}
 	}
-	const docObj = activeDocIfCurrent(startRoot, canonPath);
+	const docObj = activeDocIfCurrent(startRoot, canonPath, startEpoch);
 	if (!docObj || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 
 	const latestBeforeInsert = docObj.model.getValue();
@@ -312,14 +337,14 @@ export async function insertMarkdownTemplate(explicit?: MarkdownTemplate): Promi
 	const livePosAfterInsert = liveAfterInsert?.getPosition() ?? null;
 
 	const mergedKeys: string[] = [];
-	const docAfterInsert = activeDocIfCurrent(startRoot, canonPath);
+	const docAfterInsert = activeDocIfCurrent(startRoot, canonPath, startEpoch);
 	if (hadExistingFmNow && tplHasFm && docAfterInsert) {
 		const tplFm = frontMatter(renderedRaw.text);
 		const beforeMerge = docAfterInsert.model.getValue();
 		const currentFm = frontMatter(beforeMerge);
 		if (currentFm.lines > 0) {
 			const missingEntries = Object.entries(tplFm.values).filter(
-				([k, v]) => k !== "title" && !(k in currentFm.values) && (Array.isArray(v) ? v.length > 0 : Boolean(v)),
+				([k, v]) => k !== "title" && !isReservedFrontMatterKey(k) && !Object.hasOwn(currentFm.values, k) && (Array.isArray(v) ? v.length > 0 : Boolean(v)),
 			);
 			if (missingEntries.length) {
 				let updated = beforeMerge;
@@ -357,6 +382,8 @@ export async function insertMarkdownTemplate(explicit?: MarkdownTemplate): Promi
 export async function newNoteFromTemplate(explicit?: MarkdownTemplate): Promise<void> {
 	const root = state.workspace?.root;
 	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
+	const staleWs = () => state.workspace?.root !== root || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch;
 	if (!root) {
 		notify("Open a folder first.");
 		return;
@@ -366,7 +393,7 @@ export async function newNoteFromTemplate(explicit?: MarkdownTemplate): Promise<
 		return;
 	}
 	const tpl = explicit ?? (await pickTemplate("New note from template"));
-	if (!tpl || state.workspace?.root !== root || workspaceKey() !== startWs) return;
+	if (!tpl || staleWs()) return;
 
 	const docsRel = (state.project?.docs ?? "docs").replace(/^[./\\]+|[\\/]+$/g, "");
 	const schemaRel = (state.project?.schema ?? "schema").replace(/^[./\\]+|[\\/]+$/g, "");
@@ -384,19 +411,19 @@ export async function newNoteFromTemplate(explicit?: MarkdownTemplate): Promise<
 	}
 
 	const title = (await ask(`Title for new ${tpl.name}`))?.trim();
-	if (!title || state.workspace?.root !== root || workspaceKey() !== startWs) return;
+	if (!title || staleWs()) return;
 	// Share variable map between `fileName` and `content` so prompts aren't repeated.
 	const sharedVars = new Map<string, string>();
 	let stemName = slug(title) || "untitled";
 	if (tpl.fileName) {
-		const renderedName = await renderTemplate(tpl.fileName, buildContext(joinPath(root, docsRel, `${stemName}.md`), title), sharedVars);
-		if (renderedName.cancelled || state.workspace?.root !== root || workspaceKey() !== startWs) return;
+		const renderedName = await renderTemplate(tpl.fileName, buildTemplaterContext(joinPath(root, docsRel, `${stemName}.md`), title), sharedVars);
+		if (renderedName.cancelled || staleWs()) return;
 		const cleanStem = renderedName.text.trim().replace(/\.(md|markdown)$/i, "").replace(/[\\/:*?"<>|]+/g, "-").replace(/^-+|-+$/g, "");
 		if (cleanStem) stemName = cleanStem;
 	}
 	const defaultFile = `${defaultFolder ? `${defaultFolder}/` : ""}${stemName}.md`;
 	const targetRel = (await ask("Where to save the new note (path in workspace)", defaultFile))?.trim();
-	if (!targetRel || state.workspace?.root !== root || workspaceKey() !== startWs) return;
+	if (!targetRel || staleWs()) return;
 
 	const cleanRel = targetRel.replace(/\\/g, "/").replace(/^\/+/, "");
 	const withExt = /\.(md|markdown)$/i.test(cleanRel) ? cleanRel : `${cleanRel}.md`;
@@ -414,15 +441,15 @@ export async function newNoteFromTemplate(explicit?: MarkdownTemplate): Promise<
 	// whether the file is there, not read: a file the read refuses (a text too large to open) was taken for no
 	// file, the template's questions were asked, and only then did making the file fail with "already exists".
 	const alreadyExists = await fileExists(dest);
-	if (state.workspace?.root !== root || workspaceKey() !== startWs) return;
+	if (staleWs()) return;
 	if (alreadyExists) {
 		notify(`${withExt} already exists — opened it instead.`);
 		await openFile(dest);
 		return;
 	}
 
-	const rendered = await renderTemplate(tpl.content, buildContext(dest, title), sharedVars);
-	if (rendered.cancelled || state.workspace?.root !== root || workspaceKey() !== startWs) return;
+	const rendered = await renderTemplate(tpl.content, buildTemplaterContext(dest, title), sharedVars);
+	if (rendered.cancelled || staleWs()) return;
 	if (isPathReadOnly(dest)) {
 		notify("Cannot create a note inside a read-only workspace folder.", "error");
 		return;
@@ -430,7 +457,7 @@ export async function newNoteFromTemplate(explicit?: MarkdownTemplate): Promise<
 
 	try {
 		await createWithText(backend, dest, rendered.text);
-		if (state.workspace?.root !== root || workspaceKey() !== startWs) return;
+		if (staleWs()) return;
 		setState((s) => { s.treeVersion += 1; });
 		ensureEditableMarkdown(canonical(dest));
 		const reveal = (() => {
@@ -440,6 +467,7 @@ export async function newNoteFromTemplate(explicit?: MarkdownTemplate): Promise<
 		})();
 		await openFile(dest, reveal ? { reveal } : {});
 	} catch (e: any) {
+		if (staleWs()) return;
 		notify(`Could not create note from template: ${e?.message ?? e}`, "error");
 	}
 }
@@ -461,12 +489,14 @@ export async function manageTemplates(copyBuiltin?: MarkdownTemplate): Promise<v
 	}
 	const startRoot = root;
 	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
+	const staleWs = () => state.workspace?.root !== startRoot || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch;
 
 	if (copyBuiltin) {
 		const fileName = `${copyBuiltin.id}.md`;
 		const dest = joinPath(dir, fileName);
 		const exists = await fileExists(dest);
-		if (state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
+		if (staleWs()) return;
 		if (!exists) {
 			if (isPathReadOnly(dest)) {
 				notify("This templates folder is read-only. Unlock it to customize templates.", "error");
@@ -481,8 +511,10 @@ export async function manageTemplates(copyBuiltin?: MarkdownTemplate): Promise<v
 			];
 			const header = `<!-- template: ${attrs.join(" ")} -->\n`;
 			try {
-				await createWithText(backend, dest, header + copyBuiltin.content);
-				if (state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
+				await createWithText(backend, dest, header + copyBuiltin.content).catch((e) => {
+					if (!staleWs()) throw e;
+				});
+				if (staleWs()) return;
 				setState((s) => { s.treeVersion += 1; });
 				notify(`Saved customizable copy to ${relativeTo(startRoot, dest)}.`);
 			} catch (e: any) {
@@ -490,7 +522,7 @@ export async function manageTemplates(copyBuiltin?: MarkdownTemplate): Promise<v
 				return;
 			}
 		}
-		if (state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
+		if (staleWs()) return;
 		ensureEditableMarkdown(canonical(dest));
 		await openFile(dest);
 		return;
@@ -501,7 +533,7 @@ export async function manageTemplates(copyBuiltin?: MarkdownTemplate): Promise<v
 		| { kind: "customize" }
 		| { kind: "custom"; tpl: MarkdownTemplate };
 	const customTemplates = (await loadMarkdownTemplates()).filter((t) => t.source === "workspace" && t.path);
-	if (state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
+	if (staleWs()) return;
 	const items: QuickPickOption<ManageAction>[] = [
 		{
 			value: { kind: "blank" },
@@ -530,7 +562,7 @@ export async function manageTemplates(copyBuiltin?: MarkdownTemplate): Promise<v
 		placeholder: "Choose a template action or search custom templates…",
 		items,
 	});
-	if (!action || state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
+	if (!action || staleWs()) return;
 
 	if (action.kind === "custom" && action.tpl.path) {
 		const chosenCustom = action.tpl;
@@ -554,20 +586,24 @@ export async function manageTemplates(copyBuiltin?: MarkdownTemplate): Promise<v
 				},
 			],
 		});
-		if (!sub || state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
+		if (!sub || staleWs()) return;
 		if (sub === "edit") {
 			ensureEditableMarkdown(canonical(customPath));
 			await openFile(customPath);
 		} else if (sub === "delete") {
 			if ((await choose(`Move template ${relativeTo(startRoot, customPath)} to trash?`, ["Move to trash"], { danger: "Move to trash" })) === "Move to trash") {
-				if (state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
+				if (staleWs()) return;
 				if (isPathReadOnly(customPath)) {
 					notify("This templates folder is read-only. Unlock it to delete templates.", "error");
 					return;
 				}
 				try {
-					await backend.trash(customPath);
-					if (state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
+					let trashed = false;
+					await backend.trash(customPath).then(
+						() => { trashed = true; },
+						(e) => { if (!staleWs()) throw e; },
+					);
+					if (!trashed || staleWs()) return;
 					fileRemoved(customPath);
 					setState((s) => { s.treeVersion += 1; });
 					notify(`Moved ${chosenCustom.name} to trash.`);
@@ -591,16 +627,16 @@ export async function manageTemplates(copyBuiltin?: MarkdownTemplate): Promise<v
 				description: t.description,
 			})),
 		});
-		if (found && state.workspace?.root === startRoot && workspaceKey() === startWs) await manageTemplates(found);
+		if (found && !staleWs()) await manageTemplates(found);
 		return;
 	}
 
 	const name = (await ask("Name of the new custom template (e.g. Incident Report)"))?.trim();
-	if (!name || state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
+	if (!name || staleWs()) return;
 	const id = slug(name).toLowerCase() || "custom-template";
 	const dest = joinPath(dir, `${id}.md`);
 	const exists = await fileExists(dest);
-	if (state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
+	if (staleWs()) return;
 	if (!exists) {
 		if (isPathReadOnly(dest)) {
 			notify("This templates folder is read-only. Unlock it to create templates.", "error");
@@ -625,15 +661,17 @@ status: draft
 - 
 `;
 		try {
-			await createWithText(backend, dest, starter);
-			if (state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
+			await createWithText(backend, dest, starter).catch((e) => {
+				if (!staleWs()) throw e;
+			});
+			if (staleWs()) return;
 			setState((s) => { s.treeVersion += 1; });
 		} catch (e: any) {
 			notify(`Could not create custom template: ${e?.message ?? e}`, "error");
 			return;
 		}
 	}
-	if (state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
+	if (staleWs()) return;
 	ensureEditableMarkdown(canonical(dest));
 	await openFile(dest);
 }
@@ -656,8 +694,9 @@ export async function insertCalloutInteractive(presetType?: string): Promise<voi
 	}
 	const startRoot = state.workspace?.root;
 	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
 	const canonPath = canonical(path);
-	if (!activeDocIfCurrent(startRoot, canonPath)) return;
+	if (!activeDocIfCurrent(startRoot, canonPath, startEpoch)) return;
 
 	// Pick callout type BEFORE switching Read -> Live so cancelling leaves view mode untouched.
 	let type = presetType;
@@ -673,7 +712,7 @@ export async function insertCalloutInteractive(presetType?: string): Promise<voi
 				description: p.about,
 			})),
 		});
-		if (!picked || !activeDocIfCurrent(startRoot, canonPath) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
+		if (!picked || !activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 		type = picked;
 	}
 
@@ -681,10 +720,10 @@ export async function insertCalloutInteractive(presetType?: string): Promise<voi
 		ensureEditableMarkdown(path);
 		for (let i = 0; i < 12 && !activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent; i++) {
 			await new Promise((r) => requestAnimationFrame(r));
-			if (!activeDocIfCurrent(startRoot, canonPath) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
+			if (!activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 		}
 	}
-	if (!activeDocIfCurrent(startRoot, canonPath) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
+	if (!activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 
 	const selected = activeSelectionText();
 	const { insert, cursorOffset } = buildCalloutBlock(type, "", selected);
@@ -704,22 +743,20 @@ export async function insertImageInteractive(): Promise<void> {
 	}
 	const startRoot = state.workspace?.root;
 	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
 	const canonPath = canonical(path);
-	if (!activeDocIfCurrent(startRoot, canonPath)) return;
+	if (!activeDocIfCurrent(startRoot, canonPath, startEpoch)) return;
 
 	// Scope candidate images and file browser strictly to the document's owning folder root (CTR-13).
 	const ownerRoot = folderForPath(path)?.path ?? startRoot;
 	const images = await listWorkspaceImages(ownerRoot);
-	if (!activeDocIfCurrent(startRoot, canonPath) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
+	if (!activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 	let targetSrc = "";
 	let defaultAlt = "";
 
 	const formatLocalTarget = (abs: string) => {
 		const rel = relativePath(dirName(path), abs);
-		targetSrc = rel
-			.split("/")
-			.map((s) => encodeURIComponent(s))
-			.join("/");
+		targetSrc = linkWritten(rel);
 		defaultAlt = baseName(abs).replace(/\.[^.]+$/, "").replace(/[-_]+/g, " ");
 	};
 
@@ -748,7 +785,7 @@ export async function insertImageInteractive(): Promise<void> {
 		value: { kind: "url" },
 		label: "Enter remote image URL…",
 		icon: "file-media",
-		description: "Paste an https:// image URL (tip: you can also paste screenshots with Ctrl+V)",
+		description: `Paste an https:// image URL (tip: you can also paste screenshots with ${displayKeyForPlatform("ctrl+v", isMacPlatform())})`,
 		divide: !ownerRoot && images.length > 0,
 	});
 
@@ -758,7 +795,7 @@ export async function insertImageInteractive(): Promise<void> {
 		placeholder: images.length ? "Search workspace images or browse files…" : "Browse workspace files or enter a URL…",
 		items,
 	});
-	if (!picked || !activeDocIfCurrent(startRoot, canonPath) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
+	if (!picked || !activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 
 	if (picked.kind === "image") {
 		formatLocalTarget(picked.path);
@@ -773,25 +810,25 @@ export async function insertImageInteractive(): Promise<void> {
 			})),
 			pinnedLabel: "Image",
 		});
-		if (!chosen || !activeDocIfCurrent(startRoot, canonPath) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
+		if (!chosen || !activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 		formatLocalTarget(chosen.path);
 	} else {
 		const typed = (await ask("Image URL (https://…)", "https://"))?.trim();
-		if (!typed || !activeDocIfCurrent(startRoot, canonPath) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
+		if (!typed || !activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 		targetSrc = typed;
 	}
 
 	const alt = await ask("Optional caption / alt text (add |400 to set width, e.g. Architecture|400)", defaultAlt);
-	if (alt === null || !activeDocIfCurrent(startRoot, canonPath) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
+	if (alt === null || !activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 
 	if (!activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent) {
 		ensureEditableMarkdown(path);
 		for (let i = 0; i < 12 && !activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent; i++) {
 			await new Promise((r) => requestAnimationFrame(r));
-			if (!activeDocIfCurrent(startRoot, canonPath) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
+			if (!activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 		}
 	}
-	if (!activeDocIfCurrent(startRoot, canonPath) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
+	if (!activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 
 	const snippet = `![${alt.trim()}](${targetSrc})`;
 	insertIntoActiveEditor(snippet, snippet.length);

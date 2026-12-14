@@ -392,12 +392,34 @@ export function matchPathsForChoices(
 	};
 }
 
+/** Creates a null-prototype decision-choice map so prototype keys (`__proto__`, `toString`, `constructor`) never collide. */
+export const emptyChoices = (): TestBranchChoices => Object.create(null) as TestBranchChoices;
+
+/** Safe own-property lookup for a decision's chosen branch label. */
+export const choiceFor = (choices: TestBranchChoices | undefined | null, decisionId: string): string | undefined =>
+	choices && Object.prototype.hasOwnProperty.call(choices, decisionId) && typeof choices[decisionId] === "string" ? choices[decisionId] : undefined;
+
+/** Returns a new null-prototype choice map with `decisionId` set to `branchLabel`. */
+export const setChoice = (choices: TestBranchChoices, decisionId: string, branchLabel: string): TestBranchChoices => {
+	const next = emptyChoices();
+	for (const [k, v] of Object.entries(choices)) if (typeof v === "string") next[k] = v;
+	next[decisionId] = branchLabel;
+	return next;
+};
+
+/** Returns a new null-prototype choice map with `decisionId` removed. */
+export const deleteChoice = (choices: TestBranchChoices, decisionId: string): TestBranchChoices => {
+	const next = emptyChoices();
+	for (const [k, v] of Object.entries(choices)) if (k !== decisionId && typeof v === "string") next[k] = v;
+	return next;
+};
+
 /** Extracts interactive branch choices from a full flowchart journey (skipping mechanical loop-entry gates unless non-looping). */
 export function choicesFromPath(plan: Plan, path: PlanPath): TestBranchChoices {
 	const bd = journeyBreakdown(plan, path);
 	const business = bd.items.filter((it) => !it.isLoopGate);
 	const chosen = business.length > 0 ? business : bd.items;
-	const out: TestBranchChoices = {};
+	const out = emptyChoices();
 	for (const item of chosen) out[item.nodeId] = item.answer;
 	return out;
 }
@@ -405,7 +427,7 @@ export function choicesFromPath(plan: Plan, path: PlanPath): TestBranchChoices {
 /** Extracts invariant first-visit decision choices that hold on every journey reaching `nodeId`. */
 export function choicesFromStep(nodeId: string, paths: PlanPath[]): TestBranchChoices {
 	const hitting = paths.filter((p) => p.steps.some((s) => s.id === nodeId));
-	if (!hitting.length) return {};
+	if (!hitting.length) return emptyChoices();
 	const firstMaps = hitting.map((p) => {
 		const pos = p.steps.findIndex((s) => s.id === nodeId);
 		const m = new Map<string, string>();
@@ -418,7 +440,7 @@ export function choicesFromStep(nodeId: string, paths: PlanPath[]): TestBranchCh
 		}
 		return m;
 	});
-	const out: TestBranchChoices = {};
+	const out = emptyChoices();
 	for (const [decId, lbl] of firstMaps[0]!.entries()) {
 		const lower = lbl.toLowerCase();
 		if (firstMaps.every((m) => m.get(decId)?.toLowerCase() === lower)) {

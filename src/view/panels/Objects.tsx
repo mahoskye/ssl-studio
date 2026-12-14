@@ -192,7 +192,7 @@ export function useSymbols() {
 					if (doc.model.isDisposed()) return;
 					const val = doc.model.getValue();
 					setCsvColumns(csvColumnOutline(val, path ?? undefined));
-					setSymbols(outline("csv", val).map((item) => asSymbol(item, doc.model)));
+					setSymbols(outline("csv", val, path ?? undefined).map((item) => asSymbol(item, doc.model)));
 					setSymbolsReadyPath(canonPath);
 					setReading("read");
 				};

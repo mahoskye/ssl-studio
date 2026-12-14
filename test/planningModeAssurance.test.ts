@@ -69,6 +69,7 @@ import {
 	offsetFor,
 	onDiamond,
 	placeEdgeLabel,
+	planKeysForPlatform,
 	rerouteMovedEdge,
 	routeLength,
 	sizeNode,
@@ -78,12 +79,16 @@ import {
 	type LayoutDirection,
 } from "../src/view/plan/chart";
 import {
+	choiceFor,
 	choicesFromPath,
 	choicesFromStep,
 	decisionDisplayLabel,
+	deleteChoice,
+	emptyChoices,
 	matchPathsForChoices,
 	planFocusAround,
 	planTextOutline,
+	setChoice,
 	syncChoiceInGiven,
 } from "../src/view/plan/textModel";
 import {
@@ -1241,5 +1246,212 @@ describe("Planning Mode — Seeded Deterministic State Machines", () => {
 		takeBack(run, givenKeys, plan);
 		expect(run.accepted).toEqual([]);
 		expect(unitsToReview(run, plan)).toHaveLength(3);
+	});
+});
+
+// =============================================================================
+// Cycle 3 Adversarial Ratchets (Pure Engine: C3-3, C3-5, C3-10)
+// =============================================================================
+
+describe("Cycle 3 Adversarial Ratchets — Prototype Keys, Mermaid Injection & Platform Shortcuts", () => {
+	test("[C3-3][REQ-01][REQ-06][REQ-09][REQ-11][REQ-13][CTR-08] Prototype-key node/group/unit IDs (__proto__, constructor, prototype, toString, valueOf, hasOwnProperty) never collide or crash", () => {
+		const protoPlan: Plan = {
+			version: 1,
+			title: "Prototype Safety",
+			targets: ["src/Proto.ssl"],
+			groups: [
+				{ id: "constructor", name: "Intake" },
+				{ id: "toString", name: "Formatting" },
+				{ id: "__proto__", name: "Validation" },
+				{ id: "hasOwnProperty", name: "Export" },
+			],
+			nodes: [
+				{ id: "start", kind: "start", text: "Begin" },
+				{ id: "constructor", kind: "decision", text: "Valid input?", group: "constructor" },
+				{ id: "toString", kind: "step", text: "Format value", group: "toString" },
+				{ id: "__proto__", kind: "decision", text: "Needs review?", group: "__proto__" },
+				{ id: "valueOf", kind: "step", text: "Compute score", group: "hasOwnProperty" },
+				{ id: "hasOwnProperty", kind: "end", text: "Finish" },
+			],
+			edges: [
+				{ from: "start", to: "constructor" },
+				{ from: "constructor", to: "toString", label: "Yes" },
+				{ from: "constructor", to: "hasOwnProperty", label: "No" },
+				{ from: "toString", to: "__proto__" },
+				{ from: "__proto__", to: "valueOf", label: "Yes" },
+				{ from: "__proto__", to: "hasOwnProperty", label: "No" },
+				{ from: "valueOf", to: "hasOwnProperty" },
+			],
+		};
+
+		// 1. built.ts: changesSince, settledNodes, recordBuilt, settleBuilt, classifyUnits, driftOf
+		const specUnits = [
+			{ name: "toString", script: "src/Proto.ssl", nodes: ["toString", "__proto__"], calls: [] },
+			{ name: "constructor", script: "src/Proto.ssl", nodes: ["constructor"], calls: [] },
+			{ name: "__proto__", script: "src/Proto.ssl", nodes: ["valueOf"], calls: [] },
+		];
+		const builtPlan = recordBuilt(
+			protoPlan,
+			specUnits.map((u) => ({ ...u, status: "passed" as const, attempts: 1 })),
+			specUnits,
+		);
+		const built = builtOf(builtPlan)!;
+		expect(Object.hasOwn(built.nodes, "__proto__")).toBe(true);
+		expect(Object.hasOwn(built.nodes, "toString")).toBe(true);
+		expect(Object.hasOwn(built.nodes, "constructor")).toBe(true);
+		// Unbuilt node `hasOwnProperty` must be classified as `added`, NEVER `changed` via Object.prototype.hasOwnProperty!
+		const ch = changesSince(builtPlan);
+		expect(ch.added).toContain("hasOwnProperty");
+		expect(ch.changed).toEqual([]);
+		expect(settledNodes(builtPlan)).not.toContain("hasOwnProperty");
+
+		// Settle all nodes including `hasOwnProperty` and `__proto__`
+		const settleRun: BuildRun = {
+			version: 1,
+			planHash: planHash(builtPlan),
+			model: "ollama/qwen3",
+			status: "built",
+			tokens: 100,
+			cost: 0,
+			budget: { tokens: 100_000 },
+			units: specUnits.map((u) => ({ ...u, status: "passed", attempts: 1 })),
+			map: protoPlan.nodes.map((n) => ({ node: n.id, becomes: "handled" })),
+			accepted: ["src/Proto.ssl"],
+		};
+		const settled = settleBuilt(builtPlan, settleRun);
+		expect(changesSince(settled)).toEqual({ changed: [], added: [], removed: [] });
+		expect(Object.hasOwn(builtOf(settled)!.nodes, "__proto__")).toBe(true);
+
+		// driftOf and classifyUnits with plain `{}` moved map must NOT treat Object.prototype.toString/constructor as moved scripts!
+		const readings = new Map([
+			[
+				"src/Proto.ssl",
+				{
+					name: "Proto",
+					procedures: [
+						{ name: "toString", line: 1 },
+						{ name: "constructor", line: 5 },
+						{ name: "__proto__", line: 9 },
+					],
+					edges: [],
+				},
+			],
+		]);
+		const driftItems = driftOf(settled, readings, {});
+		expect(driftItems).toEqual([]);
+
+		const reRun: BuildRun = {
+			...settleRun,
+			units: specUnits.map((u) => ({ ...u, status: "pending", attempts: 0 })),
+		};
+		classifyUnits(reRun, settled, {});
+		for (const u of reRun.units) {
+			expect(u.script).toBe("src/Proto.ssl");
+			expect(u.status).toBe("kept");
+		}
+
+		// 2. assist.ts: copyPlanSelection & pastePlanSelection across plans with prototype group IDs
+		const clip = copyPlanSelection(protoPlan, new Set(["constructor", "toString", "__proto__", "valueOf"]), "/ws/A.plan.json")!;
+		expect(clip).not.toBeNull();
+		const targetPlan: Plan = {
+			version: 1,
+			title: "Target",
+			groups: [
+				{ id: "g1", name: "Intake" },
+				{ id: "g2", name: "Formatting" },
+				{ id: "g3", name: "Validation" },
+				{ id: "g4", name: "Export" },
+			],
+			nodes: [{ id: "n1", kind: "start", text: "Start" }],
+			edges: [],
+		};
+		const pasted = pastePlanSelection(targetPlan, clip, "DOWN", 36, "/ws/B.plan.json");
+		expect(pasted.pastedIds).toHaveLength(4);
+		expect(pasted.plan.nodes.find((n) => n.text === "Valid input?")?.group).toBe("g1");
+		expect(pasted.plan.nodes.find((n) => n.text === "Format value")?.group).toBe("g2");
+		expect(pasted.plan.nodes.find((n) => n.text === "Needs review?")?.group).toBe("g3");
+		expect(pasted.plan.nodes.find((n) => n.text === "Compute score")?.group).toBe("g4");
+		// Pasting a node whose group ID isn't in clip.groupNames must NEVER read Object.prototype.toString
+		const clipMissingGroup = { ...clip, groupNames: {} };
+		const pastedNoCrash = pastePlanSelection(targetPlan, clipMissingGroup, "DOWN", 36, "/ws/B.plan.json");
+		expect(pastedNoCrash.pastedIds).toHaveLength(4);
+
+		// 3. textModel.ts: choicesFromPath, choicesFromStep, choiceFor, setChoice, deleteChoice
+		const { paths } = planPaths(protoPlan);
+		const valueOfPath = paths.find((p) => p.steps.some((s) => s.id === "valueOf"))!;
+		const cPath = choicesFromPath(protoPlan, valueOfPath);
+		expect(choiceFor(cPath, "constructor")).toBe("Yes");
+		expect(choiceFor(cPath, "__proto__")).toBe("Yes");
+		expect(choiceFor(cPath, "toString")).toBeUndefined();
+		expect(choiceFor(cPath, "valueOf")).toBeUndefined();
+		const cStep = choicesFromStep("valueOf", paths);
+		expect(choiceFor(cStep, "constructor")).toBe("Yes");
+		expect(choiceFor(cStep, "__proto__")).toBe("Yes");
+		expect(choiceFor({}, "toString")).toBeUndefined();
+		expect(choiceFor({}, "constructor")).toBeUndefined();
+		const updated = setChoice(emptyChoices(), "__proto__", "No");
+		expect(choiceFor(updated, "__proto__")).toBe("No");
+		expect(choiceFor(deleteChoice(updated, "__proto__"), "__proto__")).toBeUndefined();
+		expect(matchPathsForChoices(protoPlan, paths, cPath).matchingPathIndices.length).toBeGreaterThan(0);
+	});
+
+	test("[C3-5][REQ-11][CTR-08][ERR-08] planToMermaid blocks %%{init:...}%% directive injection and syncPlanMermaidInMarkdown neutralizes spoofed markers", () => {
+		const directiveRegex = /%{2}\{\s*(?:(\w+)\s*:|(\w+))\s*(?:(\w+)|((?:(?!\}%{2}).|\r?\n)*))?\s*(?:\}%{2})?/gi;
+		const hostilePlan: Plan = {
+			version: 1,
+			title: "Directive Safety",
+			groups: [{ id: "g1", name: "Stage %%{init: {'theme':'forest'}}%%" }],
+			nodes: [
+				{ id: "n1", kind: "start", text: "Start" },
+				{ id: "n2", kind: "decision", text: "Check %%{init: {'securityLevel':'loose'}}%% 100%", group: "g1" },
+				{ id: "n3", kind: "end", text: "Done" },
+			],
+			edges: [
+				{ from: "n1", to: "n2" },
+				{ from: "n2", to: "n3", label: "%%{init: {'theme':'dark'}}%% it's ok" },
+			],
+		};
+		const mmd = planToMermaid(hostilePlan, "DOWN");
+		expect(directiveRegex.test(mmd)).toBe(false);
+		expect(mmd).not.toContain("%%{");
+		expect(mmd).toContain("#37;");
+
+		// Lossless round-trip of % and ' through mermaidToPlan
+		const roundTripped = mermaidToPlan(mmd, "Directive Safety");
+		expect(roundTripped).not.toBeNull();
+		expect(roundTripped!.groups[0]?.name).toBe("Stage %%{init: {'theme':'forest'}}%%");
+		expect(roundTripped!.nodes.find((n) => n.text.includes("100%"))?.text).toBe("Check %%{init: {'securityLevel':'loose'}}%% 100%");
+		expect(roundTripped!.edges.find((e) => e.label?.includes("ok"))?.label).toBe("%%{init: {'theme':'dark'}}%% it's ok");
+
+		// syncPlanMermaidInMarkdown sanitizes hostile planName and stray markers in mermaidBlock cleanly
+		const baseDoc = "# Ticket\n\nIntro paragraph.\n";
+		const hostileName = "Plan <!-- plan-mermaid:start --> `bad`\n<!-- plan-mermaid:end -->";
+		const first = syncPlanMermaidInMarkdown(baseDoc, mmd, hostileName);
+		expect(first).not.toContain("<!-- plan-mermaid:start --> `bad`");
+		expect((first.match(/<!-- plan-mermaid:start -->/g) ?? []).length).toBe(1);
+		expect((first.match(/<!-- plan-mermaid:end -->/g) ?? []).length).toBe(1);
+		const second = syncPlanMermaidInMarkdown(first, mmd, hostileName);
+		expect(second).toBe(first);
+
+		// Direct caller passing a stray end marker OR nested spoofed marker inside mermaidBlock cannot break future syncs
+		const hostileBlock = "flowchart TD\n  a --> b\n<!-- plan-mermaid:end -->\n<!-- plan-mermaid:<!-- plan-mermaid:end -->end -->\n  b --> c";
+		const s1 = syncPlanMermaidInMarkdown(baseDoc, hostileBlock, "<!<!----Safe<script>.plan.json");
+		expect((s1.match(/<!-- plan-mermaid:end -->/g) ?? []).length).toBe(1);
+		expect(s1).not.toContain("<script>");
+		expect(s1).not.toContain("<!<!--");
+		const s2 = syncPlanMermaidInMarkdown(s1, "flowchart TD\n  x --> y", "Safe.plan.json");
+		expect(s2).toContain("x --> y");
+		expect(s2).not.toContain("a --> b");
+		expect((s2.match(/<!-- plan-mermaid:end -->/g) ?? []).length).toBe(1);
+	});
+
+	test("[C3-10][REQ-06] planKeysForPlatform renders dynamic Cmd+ on macOS and Ctrl+ on Linux/Windows without binding Tab", () => {
+		const macKeys = planKeysForPlatform(true);
+		const winKeys = planKeysForPlatform(false);
+		expect(macKeys.some(([k]) => k === "Cmd+Z, Cmd+Y")).toBe(true);
+		expect(macKeys.some(([k]) => /\bCtrl\+/i.test(k))).toBe(false);
+		expect(winKeys.some(([k]) => k === "Ctrl+Z, Ctrl+Y")).toBe(true);
+		expect(macKeys.some(([k]) => /\btab\b/i.test(k))).toBe(false);
+		expect(winKeys.some(([k]) => /\btab\b/i.test(k))).toBe(false);
 	});
 });

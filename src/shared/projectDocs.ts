@@ -522,8 +522,20 @@ export type DocKind =
 	| "schema-interface"
 	| "schema-file"
 	| "schema";
-const KNOWLEDGE_DOC_KIND: Record<string, DocKind> = { decisions: "decision", questions: "question", snippets: "snippet", prompts: "prompt", reference: "reference" };
-const SCHEMA_DOC_KIND: Record<string, DocKind> = { database: "schema-database", interfaces: "schema-interface", files: "schema-file" };
+const KNOWLEDGE_DOC_KIND: Record<string, DocKind> = Object.assign(Object.create(null), {
+	decisions: "decision",
+	questions: "question",
+	snippets: "snippet",
+	prompts: "prompt",
+	reference: "reference",
+});
+const SCHEMA_DOC_KIND: Record<string, DocKind> = Object.assign(Object.create(null), {
+	database: "schema-database",
+	interfaces: "schema-interface",
+	files: "schema-file",
+});
+const ownProp = <T>(record: Record<string, T>, key: string): T | undefined =>
+	Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
 export function docKindOf(file: Pick<DocFile, "name" | "group"> & Partial<Pick<DocFile, "kind" | "catalog">>): DocKind | null {
 	const base = baseName(file.name.replace(/\\/g, "/")).toLowerCase();
 	if (file.group === "registries" && /\.(csv|tsv|tab)$/.test(base)) return "registry";
@@ -537,9 +549,9 @@ export function docKindOf(file: Pick<DocFile, "name" | "group"> & Partial<Pick<D
 		case "specs":
 			return "spec";
 		case "knowledge":
-			return KNOWLEDGE_DOC_KIND[file.kind ?? ""] ?? null;
+			return ownProp(KNOWLEDGE_DOC_KIND, file.kind ?? "") ?? null;
 		case "schema":
-			return SCHEMA_DOC_KIND[file.kind ?? ""] ?? "schema";
+			return ownProp(SCHEMA_DOC_KIND, file.kind ?? "") ?? "schema";
 		default:
 			return null;
 	}

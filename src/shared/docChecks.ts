@@ -529,12 +529,15 @@ export function orphanDocChecks(
 		if (file.group === "knowledge" && file.kind === "decisions" && (file.supersedes?.length || file.supersededBy?.length)) continue;
 		if (isLinkedByMeta(file.path)) continue;
 
+		const kindKey = (file.kind ?? "").toLowerCase();
 		const kindLabel =
 			file.group === "schema"
 				? "schema doc"
 				: file.group === "docs"
 					? "document"
-					: KNOWLEDGE_LABEL[(file.kind ?? "").toLowerCase()] ?? "knowledge note";
+					: Object.prototype.hasOwnProperty.call(KNOWLEDGE_LABEL, kindKey)
+						? KNOWLEDGE_LABEL[kindKey]!
+						: "knowledge note";
 		out.push({
 			path: file.path,
 			line: 1,

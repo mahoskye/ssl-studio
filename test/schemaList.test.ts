@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listDocs, readProject, setupProject } from "../src/bun/project";
@@ -12,7 +12,7 @@ import { schemaList, schemaRowTitle } from "../src/shared/schemaList";
 
 const made: string[] = [];
 const fresh = (name: string) => {
-	const root = mkdtempSync(join(tmpdir(), `ssl-studio-${name}-`));
+	const root = realpathSync.native(mkdtempSync(join(tmpdir(), `ssl-studio-${name}-`)));
 	made.push(root);
 	return root;
 };

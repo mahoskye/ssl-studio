@@ -634,7 +634,7 @@ describe("B3-10: a change of columns or rows is edits of the places it touches",
 		expect(count(tv, "getFullModelRange()")).toBe(1);
 		expect(count(tv, "applyFullText(")).toBe(1);
 		expect(tv).toMatch(/const applyFullText = \(nextText: string, message\?: string\) => \{\n\t\tif \((?:isModelGone\(\) \|\| )?!model\) return;\n\t\tconst fullRange = model\.getFullModelRange\(\);/);
-		expect(tv).toContain("applyFullText(next, `Converted file delimiter to ${delimiterLabel(target)} (Ctrl+Z to undo).`);");
+		expect(tv).toContain("applyFullText(next, `Converted file delimiter to ${delimiterLabel(target)} (${tableModKeyLabel()}+Z to undo).`);");
 	});
 });
 
@@ -995,11 +995,11 @@ describe("B3-9: a check that is stopped says so, and is not stopped by what happ
 		);
 		expect(tv).toContain("begunCheck = { runId, columnName: colName };");
 		expect(tv).toContain("if (begunCheck?.runId === runId) begunCheck = null;");
-		// Its four callers: the check's own column gone, another file or folder, another check, and the view's end.
+		// Its callers: the check's own column gone, another file or folder (effect + synchronous workspace reset), another check, and the view's end.
 		expect(tv).toMatch(/if \(checkedColumn\.at\(\) >= 0\) return;\n\t\tcheckedColumn = null;\n\t\tstopCodeCheck\("column"\);/);
 		expect(tv).toMatch(/stopCodeCheck\("file"\);\n\t\t\tclearCodeCheck\(\);/);
 		expect(tv).toMatch(/stopCodeCheck\("replaced"\);\n\t\tconst runId = \+\+checkRunId;/);
-		expect(count(tv, "stopCodeCheck(")).toBe(3);
+		expect(count(tv, "stopCodeCheck(")).toBe(4);
 		expect(tv).toMatch(
 			/const running = begunCheck && begunCheck\.runId === checkRunId \? begunCheck : null;\n\t\tdisposed = true;\n\t\tcheckRunId\+\+;[^]*?if \(running\) queueMicrotask\(\(\) => notify\(codeCheckStopped\(running\.columnName, "closed"\)\)\);/,
 		);

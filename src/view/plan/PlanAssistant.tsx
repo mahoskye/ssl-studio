@@ -10,7 +10,7 @@ import { agent, currentModel, resume } from "../agent/store";
 import { choose } from "../dialogs";
 import { showPanel } from "../panels/registry";
 import { promoteToKnowledge } from "../projectDocs";
-import { canonical, documents, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, openFile, state, workspaceKey } from "../state";
+import { canonical, documents, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, openFile, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { baseName, joinPath } from "../../shared/paths";
 import { buildDriftAgentDraft, buildPlanAgentDraft, buildTestsAgentDraft, decisionsOf, describeSuggestion, planHashMatches, planTargetsOf, testsHashMatches, type Decision } from "./assist";
 import { planTestsOf, type Plan, type PlanNode, type PlanTestInput, type PlanTestPatch } from "./model";
@@ -18,11 +18,11 @@ import { modelCostNote, unbuiltNodes, unitsToReview } from "./build";
 import { anyChanges, builtOf, chartChanges, journeyDraft, pathSummary, planPaths, type BuiltUnit, type Drift, type PlanPath } from "./built";
 import { CODE_INDICATOR_WORDS, type CodeIndicator } from "./chart";
 import { recheckPlan } from "./check";
-import { driftFor, openProcedure, openScript } from "./drift";
+import { driftFor, openProcedure, openScript, resolvePlanScriptPath, workspaceResetTick } from "./drift";
 import { TestCaseList, type TestCaseDraft } from "./PlanTests";
 import { writeTests } from "./testScript";
-import { answerUnit, discardRun, loadRun, retryUnit, reviewBuild, scriptsToReview, startBuild, stopBuild } from "./buildRun";
-import { acceptAll, acceptSuggestion, answer, assistOf, declineSuggestion, dismissWarning, planAgentHandoffOptions, refine, specPath, specState, stopAssist, writeSpec } from "./run";
+import { answerUnit, discardRun, loadRun, retryUnit, reviewBuild, runFile, scriptsToReview, startBuild, stopBuild } from "./buildRun";
+import { acceptAll, acceptSuggestion, answer, assistOf, createPlanDocTicker, declineSuggestion, dismissWarning, planAgentHandoffOptions, refine, specPath, specState, stopAssist, writeSpec } from "./run";
 
 const CODE_ORDER: readonly CodeIndicator[] = ["green", "yellow", "red", "blue", "grey"];
 
@@ -77,62 +77,116 @@ export function resolveDriftOpenAction(
 	return null;
 }
 
-/** Local draft input for decided answers so unrelated plan edits never overwrite in-progress typing, while unchanged commits snap back after flush, Escape reverts cleanly, and save/close flushes pending typing. */
-export function DraftAnswerInput(props: { value: string; ariaLabel: string; disabled?: boolean; onCommit: (value: string) => void }) {
+/**
+ * Reactive controller for `DraftAnswerInput`: preserves active typing across external peer
+ * `props.value` updates on the same `resetKey`, clears/resyncs cleanly when `resetKey` changes
+ * (plan switch or workspace reset), commits cleanly on change/blur/pending-edit flush without
+ * double-committing, and reverts on Escape (`C3-6`).
+ */
+export function createDraftAnswer(props: { value: string; resetKey?: string; disabled?: boolean; onCommit: (value: string) => void }) {
 	const [draft, setDraft] = createDraft(() => props.value);
+	const [dirtyDraft, setDirtyDraft] = createSignal<string | null>(null);
 	let dirty = false;
 	let latestText = "";
+	let activeKey = untrack(() => props.resetKey ?? "");
 	createEffect(
-		() => props.value,
-		() => {
+		() => [props.resetKey ?? "", props.value] as const,
+		([nextKey, nextVal]) => {
+			if (nextKey !== activeKey) {
+				activeKey = nextKey;
+				dirty = false;
+				latestText = "";
+				setDirtyDraft(null);
+				setDraft(nextVal);
+				return;
+			}
+			if (dirty && nextVal !== latestText) return;
 			dirty = false;
+			setDirtyDraft(null);
 		},
 		{ defer: true },
 	);
+	const commit = (el?: { value: string; isConnected: boolean }) => {
+		if (props.disabled) {
+			dirty = false;
+			setDirtyDraft(null);
+			return;
+		}
+		const val = el ? el.value : latestText;
+		const wasDirty = dirty;
+		dirty = false;
+		setDirtyDraft(null);
+		if (wasDirty) props.onCommit(val);
+		if (el) {
+			onSettled(() => {
+				if (!el.isConnected) return;
+				const cur = untrack(() => props.value);
+				setDraft(cur);
+				if (el.value !== cur) el.value = cur;
+			});
+		}
+	};
 	onCleanup(
 		holdsPendingEdit(
 			() => {
 				if (!dirty || props.disabled) return;
 				dirty = false;
+				setDirtyDraft(null);
 				props.onCommit(latestText);
 			},
 			() => dirty,
 		),
 	);
+	return {
+		shown: () => dirtyDraft() ?? draft(),
+		isDirty: () => dirty,
+		handleInput(text: string) {
+			dirty = true;
+			latestText = text;
+			setDirtyDraft(text);
+			setDraft(text);
+		},
+		handleEscape(): string {
+			dirty = false;
+			setDirtyDraft(null);
+			const cur = untrack(() => props.value);
+			setDraft(cur);
+			return cur;
+		},
+		handleChange(el: { value: string; isConnected: boolean }) {
+			if (props.disabled) return;
+			dirty = true;
+			latestText = el.value;
+			commit(el);
+		},
+		handleBlur(el: { value: string; isConnected: boolean }) {
+			if (!dirty) return;
+			commit(el);
+		},
+	};
+}
+
+/** Local draft input for decided answers so unrelated plan edits never overwrite in-progress typing, while unchanged commits snap back after flush, Escape reverts cleanly, and save/close flushes pending typing. */
+export function DraftAnswerInput(props: { value: string; resetKey?: string; ariaLabel: string; disabled?: boolean; onCommit: (value: string) => void }) {
+	const ctl = createDraftAnswer(props);
 	return (
 		<input
-			value={draft()}
+			value={ctl.shown()}
 			aria-label={props.ariaLabel}
 			disabled={Boolean(props.disabled)}
 			readonly={Boolean(props.disabled)}
-			onInput={(e) => {
-				dirty = true;
-				latestText = e.currentTarget.value;
-				setDraft(latestText);
-			}}
+			onInput={(e) => ctl.handleInput(e.currentTarget.value)}
 			onKeyDown={(e) => {
+				if (e.isComposing || e.keyCode === 229) return;
 				if (e.key === "Escape") {
 					e.preventDefault();
 					e.stopPropagation();
-					dirty = false;
-					const cur = untrack(() => props.value);
-					setDraft(cur);
-					e.currentTarget.value = cur;
+					e.currentTarget.value = ctl.handleEscape();
 					e.currentTarget.blur();
 				}
 			}}
-			onChange={(e) => {
-				if (props.disabled) return;
-				dirty = false;
-				const el = e.currentTarget;
-				props.onCommit(el.value);
-				onSettled(() => {
-					if (!el.isConnected) return;
-					const cur = untrack(() => props.value);
-					setDraft(cur);
-					if (el.value !== cur) el.value = cur;
-				});
-			}}
+			onChange={(e) => ctl.handleChange(e.currentTarget)}
+			onBlur={(e) => ctl.handleBlur(e.currentTarget)}
 		/>
 	);
 }
@@ -164,6 +218,7 @@ export function StuckUnitAnswerInput(props: { resetKey?: string; ariaLabel: stri
 				readonly={Boolean(props.disabled)}
 				onInput={(e) => setVal(e.currentTarget.value)}
 				onKeyDown={(e) => {
+					if (e.isComposing || e.keyCode === 229) return;
 					if (e.key === "Enter") {
 						e.preventDefault();
 						submit();
@@ -212,6 +267,41 @@ export function PlanAssistant(props: {
 		unmounted = true;
 	});
 	const isReadOnly = () => isPathReadOnly(props.path) || isPrimaryReadOnly();
+	const isPlanDocReadOnly = () => isReadOnly() || isPathReadOnly(specPath(props.path));
+	const isRunStateReadOnly = () => {
+		if (isReadOnly()) return true;
+		const root = state.workspace?.root;
+		return Boolean(root && isPathReadOnly(runFile(props.path, root)));
+	};
+	const isBuildTargetsReadOnly = () => {
+		if (isRunStateReadOnly()) return true;
+		const root = state.workspace?.root;
+		if (!root) return false;
+		const r = run();
+		const scripts = new Set<string>([
+			...planTargets(),
+			...(built()?.units.map((u) => u.script) ?? []),
+			...(r && !stale()
+				? r.units
+						.filter((u) => u.status !== "kept")
+						.map((u) => u.script)
+						.filter((s): s is string => typeof s === "string" && Boolean(s.trim()))
+				: []),
+		]);
+		for (const s of scripts) {
+			const full = resolvePlanScriptPath(root, s);
+			if (full && isPathReadOnly(full)) return true;
+		}
+		return false;
+	};
+	const isWriteTestsReadOnly = () => {
+		if (isReadOnly()) return true;
+		const root = state.workspace?.root;
+		const firstScript = built()?.units[0]?.script;
+		if (!root || !firstScript) return false;
+		const full = resolvePlanScriptPath(root, firstScript);
+		return Boolean(full && isPathReadOnly(full));
+	};
 	const isKnowledgeDirReadOnly = (kind: "questions" | "decisions") => {
 		const root = state.workspace?.root;
 		if (!root || isPrimaryReadOnly()) return true;
@@ -280,8 +370,9 @@ export function PlanAssistant(props: {
 		},
 	);
 
+	const companionVersion = createPlanDocTicker(() => props.path);
 	const [spec] = createAsyncQuery(
-		() => [props.path, props.text, a().specVersion, workspaceKey()] as const,
+		() => [props.path, props.text, a().specVersion, companionVersion(), workspaceKey(), workspaceResetTick()] as const,
 		([path]) => specState(path),
 	);
 
@@ -291,13 +382,14 @@ export function PlanAssistant(props: {
 		const r = run();
 		if (!r) return;
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const startPath = props.path;
 		// The units that passed and have not been given to their script: a script can be accepted and still have one waiting.
 		const done = unitsToReview(r, props.plan).length;
 		const spent = `${r.tokens.toLocaleString()} tokens${r.cost ? `, cost ${r.cost.toFixed(2)}` : ""}`;
 		const what = done ? `${done} built ${done === 1 ? "unit" : "units"} not yet accepted (${spent})` : `its progress (${spent})`;
 		const ans = await choose(`Discard this build? It throws away ${what}, and that cannot be brought back. Code already accepted stays.`, [DISCARD], { danger: DISCARD });
-		if (!unmounted && ans === DISCARD && workspaceKey() === startWs && props.path === startPath && !isReadOnly()) discardRun(startPath);
+		if (!unmounted && ans === DISCARD && workspaceKey() === startWs && untrack(workspaceResetEpoch) === startEpoch && props.path === startPath && !isRunStateReadOnly()) discardRun(startPath);
 	};
 
 	const specHint = createUniqueId();
@@ -450,33 +542,36 @@ export function PlanAssistant(props: {
 		}
 		const startRoot = snapshot(state).workspace?.root ?? "";
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const draft = buildPlanAgentDraft(props.plan, { planLabel: baseName(props.path), driftItems: drift().items });
 		const opts = await planAgentHandoffOptions(props.path, props.plan);
-		if (unmounted || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
+		if (unmounted || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
-		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
+		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		openAgentWithDraft(draft, opts);
 	};
 
 	const fixDriftWithAgent = async () => {
 		const startRoot = snapshot(state).workspace?.root ?? "";
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const draft = buildDriftAgentDraft(props.plan, drift().items, { planLabel: baseName(props.path) });
 		const opts = await planAgentHandoffOptions(props.path, props.plan);
-		if (unmounted || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
+		if (unmounted || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
-		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
+		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		openAgentWithDraft(draft, opts);
 	};
 
 	const draftTestsWithAgent = async () => {
 		const startRoot = snapshot(state).workspace?.root ?? "";
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const draft = buildTestsAgentDraft(props.plan, { planLabel: baseName(props.path) });
 		const opts = await planAgentHandoffOptions(props.path, props.plan);
-		if (unmounted || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
+		if (unmounted || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
-		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
+		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		openAgentWithDraft(draft, opts);
 	};
 
@@ -488,7 +583,7 @@ export function PlanAssistant(props: {
 					<button
 						type="button"
 						class={["pa-build-trigger", { primary: isRunning() || !heroSettled(), settled: heroSettled(), stuck: hasStuckOnly() }]}
-						disabled={isRunning() || heroSettled() || (isReadOnly() && canRealBuild())}
+						disabled={isRunning() || heroSettled() || (isBuildTargetsReadOnly() && canRealBuild())}
 						title={
 							isRunning()
 								? a().progress || "Assistant is working…"
@@ -554,8 +649,8 @@ export function PlanAssistant(props: {
 						</button>
 						<button
 							type="button"
-							disabled={Boolean(a().running) || open().length > 0 || isReadOnly()}
-							title={isReadOnly() ? "Unlock this read-only folder to write a plan doc" : "Turn this flowchart and your settled answers into a companion .plan.md breakdown to review before any code is built"}
+							disabled={Boolean(a().running) || open().length > 0 || isPlanDocReadOnly()}
+							title={isPlanDocReadOnly() ? "Unlock this read-only folder to write a plan doc" : "Turn this flowchart and your settled answers into a companion .plan.md breakdown to review before any code is built"}
 							aria-describedby={open().length ? specHint : undefined}
 							onClick={() => void writeSpec(props.path)}
 						>
@@ -672,6 +767,7 @@ export function PlanAssistant(props: {
 											disabled={isReadOnly()}
 											readonly={isReadOnly()}
 											onKeyDown={(e) => {
+												if (e.isComposing || e.keyCode === 229) return;
 												if (e.key === "Enter") {
 													const val = e.currentTarget.value.trim();
 													if (!val) return;
@@ -750,6 +846,7 @@ export function PlanAssistant(props: {
 											</p>
 											<DraftAnswerInput
 												value={q().answer ?? ""}
+												resetKey={`${props.path}#${workspaceResetTick()}`}
 												ariaLabel={q().question}
 												disabled={isReadOnly()}
 												onCommit={(val) => answer(props.path, q().question, val)}
@@ -874,7 +971,7 @@ export function PlanAssistant(props: {
 								<p class="hint">Built, and the chart has not changed since.</p>
 							</Show>
 							<Show when={canRealBuild()}>
-								<button type="button" class="primary" disabled={isReadOnly()} onClick={() => void startBuild(props.path)}>
+								<button type="button" class="primary" disabled={isBuildTargetsReadOnly()} onClick={() => void startBuild(props.path)}>
 									{run() && !stale() ? "Carry on building" : built()?.units.length ? "Rebuild what changed" : "Build"}
 								</button>
 							</Show>
@@ -914,12 +1011,12 @@ export function PlanAssistant(props: {
 														<StuckUnitAnswerInput
 															resetKey={props.path}
 															ariaLabel={unit().question!}
-															disabled={isReadOnly()}
+															disabled={isRunStateReadOnly()}
 															onSubmit={(val) => answerUnit(props.path, unit().name, val)}
 														/>
 													</Show>
 													<Show when={unit().status === "stuck" && !a().running && !(unit().question && !unit().answer)}>
-														<button type="button" disabled={isReadOnly()} onClick={() => retryUnit(props.path, unit().name)}>
+														<button type="button" disabled={isRunStateReadOnly()} onClick={() => retryUnit(props.path, unit().name)}>
 															Try again
 														</button>
 													</Show>
@@ -942,7 +1039,7 @@ export function PlanAssistant(props: {
 											</p>
 										</Show>
 										<Show when={!a().running}>
-											<button type="button" class="link" disabled={isReadOnly()} onClick={() => void discard()}>
+											<button type="button" class="link" disabled={isRunStateReadOnly()} onClick={() => void discard()}>
 												Discard this build
 											</button>
 										</Show>
@@ -1144,8 +1241,8 @@ export function PlanAssistant(props: {
 								<button
 									type="button"
 									class="pa-action-btn"
-									disabled={Boolean(a().running) || isReadOnly()}
-									title={isReadOnly() ? "Unlock this read-only folder to generate a test script" : "Ask the assistant to generate a runnable STARLIMS SSL test script covering every flowchart journey and business test case, for review before saving"}
+									disabled={Boolean(a().running) || isWriteTestsReadOnly()}
+									title={isWriteTestsReadOnly() ? "Unlock this read-only folder to generate a test script" : "Ask the assistant to generate a runnable STARLIMS SSL test script covering every flowchart journey and business test case, for review before saving"}
 									onClick={() => void writeTests(props.path)}
 								>
 									Write the test script

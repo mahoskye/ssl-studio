@@ -471,7 +471,7 @@ function makeMermaidIdMapper(prefix: string, taken: Set<string>) {
 	};
 }
 
-/** Escapes node/subgraph text cleanly for Mermaid double-quoted labels. */
+/** Escapes node/subgraph text cleanly for Mermaid double-quoted labels (including `%` to block `%%{...}%%` directive injection). */
 function escapeMermaidLabel(raw: string): string {
 	const text = raw.trim();
 	if (!text) return "(untitled)";
@@ -481,23 +481,27 @@ function escapeMermaidLabel(raw: string): string {
 		.replace(/\t+/g, " ")
 		.replace(/&/g, "&amp;")
 		.replace(/\\/g, "#92;")
+		.replace(/%/g, "#37;")
 		.replace(/\|/g, "#124;")
 		.replace(/`{3,}/g, (m) => "#96;".repeat(m.length))
 		.replace(/"/g, "#quot;")
+		.replace(/'/g, "#39;")
 		.replace(/</g, "&lt;")
 		.replace(/>/g, "&gt;")
 		.replace(/\n/g, "<br/>");
 }
 
-/** Formats an edge label for Mermaid `-->|...|`, quoting/escaping when punctuation is present. */
+/** Formats an edge label for Mermaid `-->|...|`, quoting/escaping when punctuation is present (including `%` and `'`). */
 function formatMermaidEdgeLabel(raw: string): string {
 	const clean = raw.trim().replace(/\r?\n/g, " ").replace(/\s+/g, " ");
 	if (!clean) return "";
-	if (!/[|"<>\[\]{}();%\\&]/.test(clean) && !/`{3,}/.test(clean)) return clean;
+	if (!/[|"'<>\[\]{}();%\\&]/.test(clean) && !/`{3,}/.test(clean)) return clean;
 	const escaped = clean
 		.replace(/&/g, "&amp;")
 		.replace(/\\/g, "#92;")
+		.replace(/%/g, "#37;")
 		.replace(/"/g, "#quot;")
+		.replace(/'/g, "#39;")
 		.replace(/\|/g, "#124;")
 		.replace(/`{3,}/g, (m) => "#96;".repeat(m.length))
 		.replace(/</g, "&lt;")
@@ -579,6 +583,17 @@ const PLAN_MERMAID_START = "<!-- plan-mermaid:start -->";
 const PLAN_MERMAID_END = "<!-- plan-mermaid:end -->";
 const PLAN_MERMAID_RE = /(<!--\s*plan-mermaid:start(?:\s+[^>]*)?\s*-->)[\s\S]*?(<!--\s*plan-mermaid:end\s*-->)/;
 
+const PLAN_MERMAID_MARKER_STRIP_RE = /<!--\s*plan-mermaid:(?:start(?:\s+[^>]*)?|end)\s*-->/gi;
+
+function stripPlanMermaidMarkers(text: string): string {
+	let prev = text;
+	for (;;) {
+		const next = prev.replace(PLAN_MERMAID_MARKER_STRIP_RE, "");
+		if (next === prev) return next;
+		prev = next;
+	}
+}
+
 /**
  * Surgically updates the Mermaid chart between `<!-- plan-mermaid:start -->` and
  * `<!-- plan-mermaid:end -->` markers in a Markdown spec or ticket (ADR 0002),
@@ -587,7 +602,7 @@ const PLAN_MERMAID_RE = /(<!--\s*plan-mermaid:start(?:\s+[^>]*)?\s*-->)[\s\S]*?(
  */
 export function syncPlanMermaidInMarkdown(markdown: string, mermaidBlock: string, planName?: string): string {
 	const eol = markdown.includes("\r\n") ? "\r\n" : "\n";
-	const raw = mermaidBlock.trim().replace(/\r?\n/g, eol);
+	const raw = stripPlanMermaidMarkers(mermaidBlock.trim()).replace(/\r?\n/g, eol);
 	const alreadyFenced = /^(`{3,})[^\r\n]*\r?\n[\s\S]*\r?\n\1$/.test(raw);
 	let fenced: string;
 	if (alreadyFenced) {
@@ -603,8 +618,13 @@ export function syncPlanMermaidInMarkdown(markdown: string, mermaidBlock: string
 		return markdown.replace(PLAN_MERMAID_RE, (_match, open: string, close: string) => `${open}${eol}${fenced}${eol}${close}`);
 	}
 
-	const heading = planName?.trim()
-		? `## Flow${eol}${eol}_Synced from \`${planName.trim()}\`._`
+	const safePlanName = planName
+		?.replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+		.replace(/[<>]/g, "")
+		.replace(/`/g, "'")
+		.trim();
+	const heading = safePlanName
+		? `## Flow${eol}${eol}_Synced from \`${safePlanName}\`._`
 		: "## Flow";
 	const section = `${heading}${eol}${eol}${PLAN_MERMAID_START}${eol}${fenced}${eol}${PLAN_MERMAID_END}${eol}`;
 	if (!markdown.trim()) return section;
@@ -941,6 +961,8 @@ function unescapeMermaidLabel(raw: string): string {
 		.replace(/(?:&#|(?<!&amp;)#)124;/gi, "|")
 		.replace(/(?:&#|(?<!&amp;)#)96;/gi, "`")
 		.replace(/(?:&#|(?<!&amp;)#)92;/gi, "\\")
+		.replace(/(?:&#|(?<!&amp;)#)37;/gi, "%")
+		.replace(/(?:&#|(?<!&amp;)#)39;/gi, "'")
 		.replace(/&lt;/gi, "<")
 		.replace(/&gt;/gi, ">")
 		.replace(/&amp;/gi, "&")
@@ -1526,7 +1548,7 @@ export function copyPlanSelection(plan: Plan, ids: ReadonlySet<string>, sourcePl
 	if (!nodes.length) return null;
 	const keptIds = new Set(nodes.map((n) => n.id));
 	const edges = plan.edges.filter((e) => keptIds.has(e.from) && keptIds.has(e.to) && !e.pending && !e.removing);
-	const groupNames: Record<string, string> = {};
+	const groupNames: Record<string, string> = Object.create(null);
 	for (const g of plan.groups) {
 		if (nodes.some((n) => n.group === g.id)) groupNames[g.id] = g.name;
 	}
@@ -1590,7 +1612,10 @@ export function pastePlanSelection(
 
 		let resolvedGroup: string | undefined;
 		if (typeof src.group === "string" && src.group) {
-			const copiedName = clip.groupNames?.[src.group];
+			const copiedName =
+				clip.groupNames && Object.prototype.hasOwnProperty.call(clip.groupNames, src.group) && typeof clip.groupNames[src.group] === "string"
+					? clip.groupNames[src.group]
+					: undefined;
 			if (samePlan && copiedName !== undefined && stageNames.get(src.group) === copiedName) {
 				resolvedGroup = src.group;
 			} else if (copiedName) {
@@ -1669,6 +1694,7 @@ export function findMatchingPlanNodeLine(
 	scriptPath: string,
 	procName?: string,
 	root?: string | null,
+	displayPath?: string | null,
 ): number | null {
 	const { plan } = parsePlan(planText);
 	if (!plan) return null;
@@ -1697,13 +1723,13 @@ export function findMatchingPlanNodeLine(
 		const parts = trimmed.split(".").filter(Boolean);
 		if (parts.length <= 1) return true;
 		const scriptPart = parts.slice(0, -1).join("/");
-		return codeMatchesRef(scriptPath, scriptPart, root) || parts.slice(0, -1).some((p) => p.toLowerCase() === scriptStem);
+		return codeMatchesRef(scriptPath, scriptPart, root, displayPath) || parts.slice(0, -1).some((p) => p.toLowerCase() === scriptStem);
 	};
 
 	const refMatchesScript = (ref: string): boolean => {
 		const trimmed = ref.trim();
 		if (!trimmed) return false;
-		if (codeMatchesRef(scriptPath, trimmed, root)) return true;
+		if (codeMatchesRef(scriptPath, trimmed, root, displayPath)) return true;
 		const parts = trimmed.split(".").filter(Boolean);
 		if (parts.some((p) => p.toLowerCase() === scriptStem)) return true;
 		return false;
@@ -1713,7 +1739,7 @@ export function findMatchingPlanNodeLine(
 	if (procLower) {
 		for (const u of rawBuilt) {
 			if (typeof u?.name !== "string" || u.name.toLowerCase() !== procLower) continue;
-			if (typeof u.script === "string" && u.script && !codeMatchesRef(scriptPath, u.script, root)) continue;
+			if (typeof u.script === "string" && u.script && !codeMatchesRef(scriptPath, u.script, root, displayPath)) continue;
 			const ln = firstNodeLine(u.nodes);
 			if (ln) return ln;
 		}
@@ -1728,7 +1754,7 @@ export function findMatchingPlanNodeLine(
 
 	// 3. Any built unit on this script
 	for (const u of rawBuilt) {
-		if (typeof u?.script === "string" && u.script && codeMatchesRef(scriptPath, u.script, root)) {
+		if (typeof u?.script === "string" && u.script && codeMatchesRef(scriptPath, u.script, root, displayPath)) {
 			const ln = firstNodeLine(u.nodes);
 			if (ln) return ln;
 		}

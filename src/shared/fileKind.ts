@@ -4,7 +4,7 @@
 // as something else. No DOM and no file system: bytes and names in, words out.
 
 /** The pictures a web view shows, by the end of their name. An SVG is text, and is edited as text. */
-const IMAGE_TYPES: Readonly<Record<string, string>> = {
+const IMAGE_TYPES: Readonly<Record<string, string>> = Object.assign(Object.create(null), {
 	png: "image/png",
 	jpg: "image/jpeg",
 	jpeg: "image/jpeg",
@@ -13,7 +13,7 @@ const IMAGE_TYPES: Readonly<Record<string, string>> = {
 	bmp: "image/bmp",
 	ico: "image/x-icon",
 	avif: "image/avif",
-};
+});
 
 /** The kind of picture a file is by its name ("image/png"), or null when it is not one this can show. */
 export function imageType(path: string): string | null {
@@ -74,9 +74,17 @@ export function utf16Kind(bytes: Uint8Array): "utf-16le" | "utf-16be" | null {
 	return unmarkedUtf16(bytes);
 }
 
+const ENCODING_NAMES: Readonly<Record<string, string>> = Object.assign(Object.create(null), {
+	"utf-8": "UTF-8",
+	"utf-8-bom": "UTF-8 with BOM",
+	"utf-16le": "UTF-16 LE",
+	"utf-16be": "UTF-16 BE",
+	"windows-1252": "Windows-1252",
+});
+
 /** What a file is written in, as it is said to a person. */
 export function encodingName(encoding: string): string {
-	return ({ "utf-8": "UTF-8", "utf-8-bom": "UTF-8 with BOM", "utf-16le": "UTF-16 LE", "utf-16be": "UTF-16 BE", "windows-1252": "Windows-1252" } as Record<string, string>)[encoding] ?? encoding;
+	return ENCODING_NAMES[encoding] ?? encoding;
 }
 
 /** A size as a person reads it: "340 bytes", "12 KB", "1.4 MB". */

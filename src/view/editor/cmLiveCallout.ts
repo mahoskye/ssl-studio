@@ -22,7 +22,8 @@ import {
 	type ParsedCallout,
 } from "../../shared/markdownEdit";
 import { listEnter } from "../../shared/markdownText";
-import { onWorkspaceFullReset } from "../state";
+import { displayKeyForPlatform, isMacPlatform } from "../keys";
+import { onWorkspaceFullReset, workspaceResetEpoch } from "../state";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
 import { extractImageFiles } from "./cmKeymap";
 import {
@@ -594,7 +595,7 @@ export class CalloutWidget extends WidgetType {
 			ta.className = "cm-callout-body-input";
 			ta.rows = 1;
 			ta.spellcheck = true;
-			ta.placeholder = "Write callout text, lists, or - [ ] tasks… (Ctrl+Enter or Esc to finish)";
+			ta.placeholder = `Write callout text, lists, or - [ ] tasks… (${displayKeyForPlatform("ctrl+enter", isMacPlatform())} or Esc to finish)`;
 			ta.value = ctrl.bodyMarkdown;
 
 			const completer = createTextareaCompleter(ta, {
@@ -633,12 +634,14 @@ export class CalloutWidget extends WidgetType {
 			});
 
 			const saveAndInsertCalloutImages = async (files: File[]) => {
+				const startEpoch = workspaceResetEpoch();
 				const snippets: string[] = [];
 				for (const file of files) {
 					const saved = await saveImageAttachment(file, ctrl.filePath);
+					if (workspaceResetEpoch() !== startEpoch) return;
 					if (saved) snippets.push(saved.markdown);
 				}
-				if (!snippets.length || !root.isConnected || !ta.isConnected || ctrl.readMode) return;
+				if (!snippets.length || !root.isConnected || !ta.isConnected || ctrl.readMode || workspaceResetEpoch() !== startEpoch) return;
 				const insert = snippets.join("\n");
 				const curS = ta.selectionStart ?? ta.value.length;
 				const curE = ta.selectionEnd ?? curS;
@@ -728,6 +731,7 @@ export class CalloutWidget extends WidgetType {
 			ta.addEventListener("mousedown", (e) => e.stopPropagation());
 
 			ta.addEventListener("keydown", (e) => {
+				if (e.isComposing || e.keyCode === 229) return;
 				if (completer.handleKeyDown(e)) return;
 				if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "v") {
 					plainPasteUntil = performance.now() + 400;
@@ -930,6 +934,7 @@ export class CalloutWidget extends WidgetType {
 			commitCallout({ title: titleInput.value, keepEmptyBodyLine: true });
 		});
 		titleInput.addEventListener("keydown", (e) => {
+			if (e.isComposing || e.keyCode === 229) return;
 			if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "z") {
 				e.preventDefault();
 				e.stopPropagation();
@@ -1029,13 +1034,17 @@ export class CalloutWidget extends WidgetType {
 			if (!images.length) return;
 			e.preventDefault();
 			e.stopPropagation();
+			const startEpoch = workspaceResetEpoch();
+			const startFile = ctrl.filePath;
 			void (async () => {
 				const snippets: string[] = [];
 				for (const file of images) {
-					const saved = await saveImageAttachment(file, ctrl.filePath);
+					if (workspaceResetEpoch() !== startEpoch || ctrl.filePath !== startFile || !root.isConnected || ctrl.readMode) return;
+					const saved = await saveImageAttachment(file, startFile);
+					if (workspaceResetEpoch() !== startEpoch || ctrl.filePath !== startFile || !root.isConnected || ctrl.readMode) return;
 					if (saved) snippets.push(saved.markdown);
 				}
-				if (!snippets.length || !root.isConnected || ctrl.readMode) return;
+				if (!snippets.length || !root.isConnected || ctrl.readMode || workspaceResetEpoch() !== startEpoch || ctrl.filePath !== startFile) return;
 				const base = ctrl.bodyTextarea ? ctrl.bodyTextarea.value : ctrl.bodyMarkdown;
 				const nextBody = base.trim() ? `${base.replace(/\n+$/, "")}\n\n${snippets.join("\n")}` : snippets.join("\n");
 				commitCallout({ body: nextBody, keepEmptyBodyLine: ctrl.editingBody });

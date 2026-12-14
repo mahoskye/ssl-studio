@@ -31,7 +31,7 @@ import { searchableText, sslFacts } from "../lsp/facts";
 import { session } from "../lsp/session";
 import { docs, isMarkdown } from "../project";
 import { isMacPlatform } from "../keys";
-import { activeDoc, activePath, canonical, documents, notify, onWorkspaceFullReset, openFile, state, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, canonical, documents, notify, onWorkspaceFullReset, openFile, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { activeEditor } from "./EditorGroup";
 import { activeLiveEditor } from "./liveBridge";
 import { monaco } from "./monaco";
@@ -1546,6 +1546,9 @@ export async function openSchemaAtCursor(): Promise<void> {
 
 /** Command Palette action: appends the selected constant/setting/table identifier to a CSV registry pre-linked to the active ticket. */
 export async function addSelectionToRegistry(): Promise<void> {
+	const startRoot = state.workspace?.root;
+	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	const editor = activeEditor();
 	const model = editor?.getModel();
 	const sel = editor?.getSelection();
@@ -1558,6 +1561,13 @@ export async function addSelectionToRegistry(): Promise<void> {
 	const { docs: allDocs } = await import("../project");
 	const { ticketForFile } = await import("../../shared/workContext");
 	const { ticketAtHand, addRegistryRowForTicket } = await import("../projectDocs");
+	if (
+		state.workspace?.root !== startRoot ||
+		workspaceKey(state.workspace) !== startWsKey ||
+		workspaceResetEpoch() !== startEpoch
+	) {
+		return;
+	}
 	const key =
 		state.settings.activeTicket?.trim() ||
 		ticketForFile(allDocs(), activePath(), state.workspace?.root) ||

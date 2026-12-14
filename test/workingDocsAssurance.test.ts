@@ -2,9 +2,9 @@
 // for Working Documents, Tickets & Exports.
 // Spec: docs/features/working-documents-tickets-and-exports.md
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { marked } from "marked";
 import { createBackend, type Host } from "../src/bun/backend";
 import { isWithinRoot, markdownToDocx, parseDocxToMarkdown } from "../src/bun/docx";
@@ -26,11 +26,15 @@ import { WorkspaceFiles } from "../src/bun/workspace";
 import { adfToMarkdown } from "../src/shared/adf";
 import { CATALOG_END, CATALOG_START, catalogEndMissing, catalogUnderOpenFence, withCatalog } from "../src/shared/catalog";
 import { parseCsv } from "../src/shared/csv";
-import { docChecks, staleDocChecks } from "../src/shared/docChecks";
+import { docChecks, orphanDocChecks, staleDocChecks } from "../src/shared/docChecks";
 import { aggregateDocIssues, hasAnyDocIssue } from "../src/shared/docSelection";
+import { encodingName, imageType } from "../src/shared/fileKind";
 import {
+	assembleDeploymentManifestCsv,
 	assembleDeploymentManifestMarkdown,
 	assembleDeploymentRunbook,
+	assembleReleaseBundleCsv,
+	assembleRtmCsv,
 	assembleRtmMarkdown,
 	assembleTestExecutionProtocol,
 	assembleTicketPacketMarkdown,
@@ -39,8 +43,10 @@ import {
 	clipTableCell,
 	detectChecksumDrift,
 	evaluateTicketReadiness,
+	inlineExportStyles,
 	isTestRunStale,
 	markdownToJira,
+	neutralizeCsvFormula,
 	parseTestRunDocument,
 } from "../src/shared/docExport";
 import { checkTables, cellText, shownLength } from "../src/shared/docTables";
@@ -72,7 +78,8 @@ const REPO_ROOT = resolve(import.meta.dir, "..");
 
 const tempDirs: string[] = [];
 function makeTmp(prefix = "ssl-wdocs-"): string {
-	const dir = mkdtempSync(join(tmpdir(), prefix));
+	// Resolve native canonical path so Windows 8.3 short paths (`RUNNER~1`) & macOS `/var -> /private/var` never drift (C3-D12).
+	const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
 	tempDirs.push(dir);
 	return dir;
 }
@@ -1490,6 +1497,636 @@ describe("10. Cycle 2 Backend Nested-RO, Multi-Root & Capability Ratchets", () =
 			expect(existsSync(join(handbookDir, "docs", "attachments"))).toBe(false);
 		} finally {
 			b.dispose();
+		}
+	});
+});
+
+// =============================================================================
+// 7. Cycle 3 Adversarial QA Ratchets (C3-D1..D4, C3-D6..D8, C3-D10, C3-D12)
+// =============================================================================
+
+describe("7. Cycle 3 Adversarial QA Ratchets [REQ-01][REQ-04][REQ-18][REQ-20][REQ-21][REQ-22][KNOB-03][CTR-01][CTR-06][CTR-08][CTR-11][CTR-12][STATE-01][STATE-07][ERR-02][ERR-05][ERR-06][ERR-07][ERR-12]", () => {
+	test("C3-D1 [REQ-20][REQ-21][CTR-12][ERR-12]: buildPrintableHtml emits strict CSP meta and inlineExportStyles merges existing style attrs without duplicates", () => {
+		const html = buildPrintableHtml("Controlled Spec", "<p>Body</p>", "v1.0");
+		expect(html).toContain('http-equiv="Content-Security-Policy"');
+		expect(html).toContain("default-src 'none'");
+		expect(html).toContain("img-src data: blob:");
+		expect(html).toContain("form-action 'none'");
+		expect(html).toContain("base-uri 'none'");
+
+		const styled = inlineExportStyles(
+			'<div class="md-callout tone-warn" style="margin-top:4px"><table style="margin-bottom:20px"><tr><th style="text-align:right">Amount</th><td style="text-align:right">42</td></tr></table></div>',
+		);
+		// Every styled opening tag must carry at most ONE `style=` attribute while preserving existing rules.
+		for (const tag of styled.match(/<(?:div|table|th|td|pre|blockquote)\b[^>]*>/gi) ?? []) {
+			const styleCount = (tag.match(/\bstyle\s*=/gi) ?? []).length;
+			expect(styleCount, `tag has duplicate style attr: ${tag}`).toBe(1);
+		}
+		expect(styled).toContain("text-align:right");
+		expect(styled).toContain("border-collapse:collapse");
+		expect(styled).toContain("margin-top:4px");
+	});
+
+	test("C3-D2 [REQ-22][CTR-12][ERR-06][ERR-12]: importDocFile HTML path refuses to write raw .svg payloads to attachments/", async () => {
+		const root = makeTmp("ssl-c3-d2-");
+		const destDir = join(root, "docs");
+		const attachDir = join(root, "docs", "attachments");
+		mkdirSync(destDir, { recursive: true });
+		const svgB64 = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "utf8").toString("base64");
+		const pngB64 = ONE_PX_PNG.toString("base64");
+		const srcHtml = join(root, "legacy.html");
+		writeFileSync(
+			srcHtml,
+			`<html><body><h1>Legacy</h1><img alt="evil" src="data:image/svg+xml;base64,${svgB64}" /><img alt="ok" src="data:image/png;base64,${pngB64}" /></body></html>`,
+		);
+
+		const b = createBackend(makeHost(), root);
+		try {
+			const res = await b.api.importDocFile({ sourcePath: srcHtml, destDir, onConflict: "overwrite" });
+			expect(res).not.toBeNull();
+			expect(res!.images).toHaveLength(1);
+			expect(res!.images[0]!.endsWith(".png")).toBe(true);
+			const files = existsSync(attachDir) ? readdirSync(attachDir) : [];
+			expect(files.some((f) => f.toLowerCase().endsWith(".svg"))).toBe(false);
+			const md = readFileSync(res!.path, "utf8");
+			expect(md).not.toContain("data:image/svg+xml");
+			expect(md).not.toContain("<script>");
+		} finally {
+			b.dispose();
+		}
+	});
+
+	test("C3-D3 & C3-D12 [REQ-20][REQ-22][CTR-06][CTR-11][ERR-05][ERR-07]: isWithinRoot handles symlinked-ancestor workspaces, rejects escaping non-existent leaves, and blocks .git reads in docx/import/readExport", async () => {
+		const outer = makeTmp("ssl-c3-d3-");
+		const realWs = join(outer, "real-ws");
+		const outsideDir = join(outer, "outside");
+		mkdirSync(join(realWs, "docs"), { recursive: true });
+		mkdirSync(join(realWs, ".git"), { recursive: true });
+		mkdirSync(outsideDir, { recursive: true });
+		writeFileSync(join(realWs, "docs", "img.png"), ONE_PX_PNG);
+		writeFileSync(join(realWs, "docs", "spec.md"), "---\ntitle: Spec\n---\n\n# Spec\n\n![ok](img.png)\n");
+		writeFileSync(join(realWs, ".git", "logo.png"), ONE_PX_PNG);
+		writeFileSync(join(realWs, ".git", "secret.md"), "# Secret\n");
+		writeFileSync(join(realWs, ".git", "tickets.csv"), "Key,Summary\nT-1,Secret\n");
+		mkdirSync(join(realWs, "dir.csv"), { recursive: true });
+
+		// Browser host (`restricted()`) blocks `.git` reads in importDocFile & readExport, and readExport rejects directories.
+		const browserBackend = createBackend(makeHost({ kind: "browser", restrictPaths: true }), realWs);
+		try {
+			await expect(
+				browserBackend.api.importDocFile({ sourcePath: join(realWs, ".git", "secret.md"), destDir: join(realWs, "docs") }),
+			).rejects.toThrow(/\.git/i);
+			await expect(browserBackend.api.readExport(join(realWs, ".git", "tickets.csv"))).rejects.toThrow(/\.git/i);
+			await expect(browserBackend.api.readExport(join(realWs, "dir.csv"))).rejects.toThrow(/regular file/i);
+		} finally {
+			browserBackend.dispose();
+		}
+		await expect(readExport(join(realWs, "dir.csv"))).rejects.toThrow(/regular file/i);
+
+		// markdownToDocx refuses to embed `.git/logo.png`.
+		const gitDocx = markdownToDocx({
+			title: "Git Guard",
+			markdown: "![git](../.git/logo.png)\n",
+			baseDir: join(realWs, "docs"),
+			workspaceRoot: realWs,
+		});
+		const parsedGit = parseDocxToMarkdown(gitDocx, "git.docx");
+		expect(parsedGit.images).toHaveLength(0);
+
+		// POSIX symlinked-ancestor workspace (`/var -> /private/var` pattern) + escaping non-existent leaf + symlink into `.git`.
+		if (process.platform !== "win32") {
+			const symWs = join(outer, "sym-ws");
+			symlinkSync(realWs, symWs, "dir");
+			const escapeDir = join(realWs, "docs", "escape-dir");
+			symlinkSync(outsideDir, escapeDir, "dir");
+			const gitImgLink = join(realWs, "docs", "git-link.png");
+			symlinkSync(join(realWs, ".git", "logo.png"), gitImgLink, "file");
+
+			expect(isWithinRoot(symWs, join(realWs, "docs", "img.png"))).toBe(true);
+			expect(isWithinRoot(realWs, join(symWs, "docs", "img.png"))).toBe(true);
+			expect(isWithinRoot(realWs, join(escapeDir, "nonexistent.png"))).toBe(false);
+			expect(isWithinRoot(symWs, join(symWs, "docs", "escape-dir", "nonexistent.png"))).toBe(false);
+
+			// Symlinked `.git` image is never embedded in `.docx`.
+			const linkGitDocx = markdownToDocx({
+				title: "Git Link Guard",
+				markdown: "![link](git-link.png)\n",
+				baseDir: join(symWs, "docs"),
+				workspaceRoot: symWs,
+			});
+			expect(parseDocxToMarkdown(linkGitDocx, "link.docx").images).toHaveLength(0);
+
+			// Full backend opened via symlinked-ancestor root: listDocs, docAudit, exportDocx, importDocFile all succeed cleanly.
+			const symBackend = createBackend(makeHost(), symWs);
+			try {
+				const listed = await symBackend.api.docs();
+				expect(listed.some((d) => d.name === "spec.md")).toBe(true);
+				const audit = await symBackend.api.docAudit();
+				expect(audit.unusedAttachments).toEqual([]);
+				const exported = await symBackend.api.exportDocx({
+					path: join(symWs, "docs", "exports", "out.docx"),
+					title: "Symlinked Export",
+					markdown: "![ok](img.png)\n",
+					baseDir: join(symWs, "docs"),
+				});
+				expect(existsSync(exported.path)).toBe(true);
+				const roundTripped = parseDocxToMarkdown(new Uint8Array(readFileSync(exported.path)), "out.docx");
+				expect(roundTripped.images).toHaveLength(1);
+				const imported = await symBackend.api.importDocFile({
+					sourcePath: exported.path,
+					destDir: join(symWs, "docs"),
+					onConflict: "overwrite",
+				});
+				expect(imported).not.toBeNull();
+				expect(existsSync(imported!.path)).toBe(true);
+			} finally {
+				symBackend.dispose();
+			}
+		}
+	});
+
+	test("C3-D4 [REQ-04][REQ-18][REQ-20][CTR-01][CTR-11][ERR-12]: prototype keys (toString/constructor/__proto__) never crash docx or corrupt docKindOf/docChecks/docTables", () => {
+		const docxBytes = markdownToDocx({
+			title: "Proto Safety",
+			markdown: "![img](toString)\n\n```mermaid\nconstructor\n```\n\n![img2](__proto__)\n",
+			rasterizedImages: {},
+			mermaidPngs: {},
+		});
+		expect(docxBytes.byteLength).toBeGreaterThan(100);
+		expect(docxBytes[0]).toBe(0x50);
+		expect(docxBytes[1]).toBe(0x4b);
+
+		expect(docKindOf({ name: "a.md", group: "knowledge", kind: "constructor" })).toBeNull();
+		expect(docKindOf({ name: "a.md", group: "knowledge", kind: "toString" })).toBeNull();
+		expect(docKindOf({ name: "a.md", group: "schema", kind: "__proto__" })).toBe("schema");
+		expect(docKindOf({ name: "a.md", group: "schema", kind: "valueOf" })).toBe("schema");
+
+		const orphans = orphanDocChecks(
+			[{ path: "/ws/docs/knowledge/constructor/a.md", name: "a.md", group: "knowledge", kind: "constructor", exists: true }],
+			new Set<string>(),
+		);
+		expect(orphans).toHaveLength(1);
+		expect(orphans[0]!.message).toContain("Unreferenced knowledge note:");
+		expect(orphans[0]!.message).not.toContain("function Object");
+
+		expect(cellText("&constructor;")).toBe("\ufffd");
+		expect(cellText("&toString;")).toBe("\ufffd");
+		expect(cellText("&valueOf;")).toBe("\ufffd");
+		expect(cellText("&hasOwnProperty;")).toBe("\ufffd");
+		expect(cellText("&__proto__;")).not.toContain("function");
+		expect(shownLength(cellText("&constructor;"))).toBe(1);
+		expect(shownLength(cellText("&valueOf;"))).toBe(1);
+		expect(checkTables("| Key | Value |\n| --- | --- |\n| &constructor; | &toString; |\n")).toEqual([]);
+	});
+
+	test("C3-D6 [REQ-01][REQ-22][CTR-06][CTR-08][STATE-01][STATE-07][ERR-02][ERR-05]: setupProject/setupUndo emit peer sync, reject nested-RO preview & .git folders, preserve undo across no-op setup, and serialize import overwrite", async () => {
+		const root = makeTmp("ssl-c3-d6-");
+		// 1. project.toml pointing folders at `.git/hooks` or drive prefix falls back safely.
+		mkdirSync(join(root, ".ssl-studio"), { recursive: true });
+		writeFileSync(
+			join(root, ".ssl-studio", "project.toml"),
+			'[project]\nname = "Safe"\n\n[folders]\ndocs = ".git/hooks"\nschema = "C:\\\\evil"\ntests = "ok\\u0000bad"\n',
+		);
+		const proj = await readProject(root);
+		expect(proj.docs).toBe("docs");
+		expect(proj.schema).toBe("schema");
+		expect(proj.tests).toBe("tests");
+
+		// 2. Peer sync on setupProject + setupUndo, and no-op second setup does NOT clobber undo record.
+		const wsRoot = makeTmp("ssl-c3-d6-peer-");
+		const peerEvents: { event: string; payload: any }[] = [];
+		const b = createBackend(
+			makeHost({
+				emitPeer: (event, payload) => {
+					peerEvents.push({ event, payload });
+				},
+			}),
+			wsRoot,
+		);
+		try {
+			const made = await b.api.setupProject();
+			expect(made.length).toBeGreaterThan(0);
+			const setupPeers = peerEvents.filter((e) => e.event === "fileChanged");
+			expect(setupPeers.length).toBeGreaterThan(0);
+
+			// Second setupProject creates 0 files and must NOT erase the earlier undo record!
+			const second = await b.api.setupProject();
+			expect(second).toEqual([]);
+
+			peerEvents.length = 0;
+			const undone = await b.api.setupUndo();
+			expect(undone.removed.length).toBe(made.length);
+			const undoPeers = peerEvents.filter((e) => e.event === "fileChanged");
+			expect(undoPeers.length).toBeGreaterThan(0);
+		} finally {
+			b.dispose();
+		}
+
+		// 3. setupPreview fails fast when a target folder is mounted nested read-only.
+		const nestedRoot = makeTmp("ssl-c3-d6-ro-");
+		const nestedDocs = join(nestedRoot, "docs");
+		mkdirSync(nestedDocs, { recursive: true });
+		const bRo = createBackend(makeHost(), nestedRoot);
+		try {
+			await bRo.api.addWorkspaceFolder(nestedDocs, { readOnly: true });
+			// docs/ already exists, so remove it? Better: mark `.ssl-studio` nested RO so project.toml target is RO!
+			const studioDir = join(nestedRoot, ".ssl-studio");
+			mkdirSync(studioDir, { recursive: true });
+			await bRo.api.addWorkspaceFolder(studioDir, { readOnly: true });
+			await expect(bRo.api.setupPreview()).rejects.toThrow(/read-only/i);
+		} finally {
+			bRo.dispose();
+		}
+
+		// 4. Overwrite import snapshots & writes under serialized lock (`ws.alone`) and emits peer historyChanged.
+		const impRoot = makeTmp("ssl-c3-d6-imp-");
+		const impDocs = join(impRoot, "docs");
+		mkdirSync(impDocs, { recursive: true });
+		const existingMd = join(impDocs, "report.md");
+		writeFileSync(existingMd, "# Original v1\n");
+		const docxBytes = markdownToDocx({ title: "Imported v2", markdown: "# Imported v2\n\nBody.\n" });
+		const impPeer: { event: string; payload: any }[] = [];
+		const bImp = createBackend(
+			makeHost({
+				emitPeer: (event, payload) => {
+					impPeer.push({ event, payload });
+				},
+			}),
+			impRoot,
+		);
+		try {
+			// 4a. Direct overwrite snapshots `# Original v1` with `source === "import"` and emits peer historyChanged.
+			const firstImport = await bImp.api.importDocxBytes({
+				fileName: "report.docx",
+				base64: Buffer.from(docxBytes).toString("base64"),
+				destDir: impDocs,
+				onConflict: "overwrite",
+			});
+			expect(firstImport.path).toBe(existingMd);
+			const snapsAfterFirst = await bImp.api.history(existingMd);
+			const importSnap = snapsAfterFirst.find((s) => s.source === "import");
+			expect(importSnap).toBeDefined();
+			expect(await bImp.api.snapshot(existingMd, importSnap!.id)).toBe("# Original v1\n");
+			expect(impPeer.some((e) => e.event === "historyChanged")).toBe(true);
+
+			// 4b. Concurrent write + overwrite import on the same target serialize cleanly under `ws.alone` without corrupting disk or losing history.
+			const [writeRes, importRes] = await Promise.all([
+				bImp.api.write(existingMd, "# Concurrent v1.5\n"),
+				bImp.api.importDocxBytes({
+					fileName: "report.docx",
+					base64: Buffer.from(docxBytes).toString("base64"),
+					destDir: impDocs,
+					onConflict: "overwrite",
+				}),
+			]);
+			expect(writeRes.mtime).toBeGreaterThan(0);
+			expect(importRes.path).toBe(existingMd);
+			const finalDisk = readFileSync(existingMd, "utf8");
+			expect(finalDisk.includes("Imported v2") || finalDisk.includes("Concurrent v1.5")).toBe(true);
+			const snapsAfterRace = await bImp.api.history(existingMd);
+			expect(snapsAfterRace.length).toBeGreaterThanOrEqual(2);
+			const snapBodies = await Promise.all(snapsAfterRace.map((s) => bImp.api.snapshot(existingMd, s.id)));
+			expect(snapBodies.some((body) => body?.includes("Concurrent v1.5"))).toBe(true);
+		} finally {
+			bImp.dispose();
+		}
+	});
+
+	test("C3-D7 [REQ-21][CTR-12][ERR-12]: stakeholder CSV exports neutralize Excel/Sheets formula injection while preserving numbers and em-dashes", () => {
+		expect(neutralizeCsvFormula("=CMD|' /C calc'!A0")).toBe("'=CMD|' /C calc'!A0");
+		expect(neutralizeCsvFormula("+1+1")).toBe("'+1+1");
+		expect(neutralizeCsvFormula("@SUM(A1:A5)")).toBe("'@SUM(A1:A5)");
+		expect(neutralizeCsvFormula("-cmd|' /C calc'!A0")).toBe("'-cmd|' /C calc'!A0");
+		expect(neutralizeCsvFormula("-1+1")).toBe("'-1+1");
+		expect(neutralizeCsvFormula("\t=1+1")).toBe("'\t=1+1");
+		expect(neutralizeCsvFormula(" =SUM(A1)")).toBe("' =SUM(A1)");
+		expect(neutralizeCsvFormula("-42")).toBe("-42");
+		expect(neutralizeCsvFormula("-3.14")).toBe("-3.14");
+		expect(neutralizeCsvFormula("—")).toBe("—");
+		expect(neutralizeCsvFormula("DEMO-101")).toBe("DEMO-101");
+
+		const manifestCsv = assembleDeploymentManifestCsv({
+			projectName: "Lab",
+			ticketKey: "DEMO-1",
+			ticketTitle: '=HYPERLINK("http://evil.test")',
+			generatedOn: "2026-12-14",
+			scopeTickets: [{ key: "DEMO-1", title: "Demo" }],
+			scripts: [{ ref: "+src/run.ssl", kind: "Server Script", ticket: "DEMO-1" }],
+			sqlArtifacts: [{ path: "@schema/a.sql", kind: "Table", source: "-1+1" }],
+			registries: [{ title: "Settings", headers: ["Setting", "Status", "Notes"], rows: [["=EVIL()", "planned", "\t=2+2"]] }],
+		});
+		const mRows = parseCsv(manifestCsv).rows;
+		expect(mRows.some((r) => r.some((c) => c.text === "'+src/run.ssl"))).toBe(true);
+		expect(mRows.some((r) => r.some((c) => c.text === "'@schema/a.sql"))).toBe(true);
+		expect(mRows.some((r) => r.some((c) => c.text === "'-1+1"))).toBe(true);
+		expect(mRows.some((r) => r.some((c) => c.text === "'=EVIL()"))).toBe(true);
+		expect(mRows.some((r) => r.some((c) => c.text === "'\t=2+2"))).toBe(true);
+
+		const bundleCsv = assembleReleaseBundleCsv({
+			projectName: "Lab",
+			releaseName: "=R2026",
+			generatedOn: "2026-12-14",
+			tickets: [{ key: "DEMO-1", title: "+Injected" }],
+			scripts: [{ ref: "src/ok.ssl", kind: "Server Script", ticket: "DEMO-1" }],
+			sqlArtifacts: [],
+			registries: [],
+		});
+		const bRows = parseCsv(bundleCsv).rows;
+		expect(bRows[0]![0]!.text).toBe("'=R2026");
+
+		const rtmCsv = assembleRtmCsv([
+			{
+				ticket: "DEMO-1",
+				title: "=SUM(1,2)",
+				status: "open",
+				release: "—",
+				priority: "-42",
+				acceptanceCriteria: "1/1",
+				specs: [],
+				plans: [],
+				codeScripts: [],
+				testScripts: [],
+				planTests: [],
+				decisions: [],
+				registries: [],
+				approval: "—",
+				changeControl: "@CC-1",
+				headSha: "abc1234",
+			},
+		]);
+		const rRows = parseCsv(rtmCsv).rows;
+		expect(rRows[0]![1]!.text).toBe("'=SUM(1,2)");
+		expect(rRows[0]![3]!.text).toBe("—");
+		expect(rRows[0]![4]!.text).toBe("-42");
+		expect(rRows[0]![14]!.text).toBe("'@CC-1");
+	});
+
+	test("C3-D8 [REQ-20][REQ-22][CTR-06][ERR-06][ERR-12]: import/export sanitizes Win32 reserved names, trailing dots, >255-byte names, and wikilink delimiters in image embeds", async () => {
+		const root = makeTmp("ssl-c3-d8-");
+		const destDir = join(root, "docs");
+		mkdirSync(destDir, { recursive: true });
+		writeFileSync(join(destDir, "pic.png"), ONE_PX_PNG);
+		const imgDocx = markdownToDocx({
+			title: "With Image",
+			markdown: "# With Image\n\n![pic](pic.png)\n",
+			baseDir: destDir,
+			workspaceRoot: root,
+		});
+		const imgDocxB64 = Buffer.from(imgDocx).toString("base64");
+
+		const b = createBackend(makeHost(), root);
+		try {
+			// Win32 reserved name `CON.docx` -> `_CON.md`
+			const conRes = await b.api.importDocxBytes({ fileName: "CON.docx", base64: imgDocxB64, destDir, onConflict: "overwrite" });
+			expect(basename(conRes.path)).toBe("_CON.md");
+
+			// Dot-only `..docx` -> `imported.md`
+			const dotRes = await b.api.importDocxBytes({ fileName: "..docx", base64: imgDocxB64, destDir, onConflict: "overwrite" });
+			expect(basename(dotRes.path)).toBe("imported.md");
+
+			// >255-byte filename -> truncated cleanly well below 255 bytes
+			const longName = `${"a".repeat(300)}.docx`;
+			const longRes = await b.api.importDocxBytes({ fileName: longName, base64: imgDocxB64, destDir, onConflict: "overwrite" });
+			expect(Buffer.byteLength(basename(longRes.path), "utf8")).toBeLessThanOrEqual(200);
+
+			// Wikilink delimiters (`[`, `]`, `|`) in stem must NEVER break `![[...]]` image embeds!
+			const bracketRes = await b.api.importDocxBytes({
+				fileName: "Report [v1] | Final.docx",
+				base64: imgDocxB64,
+				destDir,
+				onConflict: "overwrite",
+			});
+			expect(bracketRes.images).toHaveLength(1);
+			const embedName = basename(bracketRes.images[0]!);
+			expect(embedName).not.toMatch(/[\[\]|]/);
+			const importedMd = readFileSync(bracketRes.path, "utf8");
+			expect(importedMd).toContain(`![[${embedName}]]`);
+
+			// exportDocx rejects Win32 reserved names & >255-byte names
+			await expect(
+				b.api.exportDocx({ path: join(destDir, "CON.docx"), title: "Bad", markdown: "# Bad\n" }),
+			).rejects.toThrow(/Invalid export filename/i);
+			await expect(
+				b.api.exportDocx({ path: join(destDir, `${"x".repeat(260)}.docx`), title: "Long", markdown: "# Long\n" }),
+			).rejects.toThrow(/Invalid export filename/i);
+		} finally {
+			b.dispose();
+		}
+	});
+
+	test("C3-D10 [REQ-18][KNOB-03][CTR-06]: templatesFolder rejects traversal/absolute paths and docAudit normalizes Windows backslashes in image refs", async () => {
+		const root = makeTmp("ssl-c3-d10-");
+		mkdirSync(join(root, "docs", "attachments"), { recursive: true });
+		writeFileSync(join(root, "docs", "guide.md"), "# Guide\n\n![shot](attachments\\shot.png)\n");
+		writeFileSync(join(root, "docs", "attachments", "shot.png"), ONE_PX_PNG);
+		const wf = new WorkspaceFiles(root);
+		const proj = await readProject(root);
+
+		// Hostile `templatesFolder: "../docs"` or `"docs/sub/.."` or `"/etc"` must NOT hide plain `docs/guide.md`!
+		for (const badTpl of ["../docs", "docs/sub/..", "/etc", "C:\\docs", ".git/templates"]) {
+			const listed = await listDocs(wf, proj, { templatesFolder: badTpl });
+			expect(listed.some((d) => d.name === "guide.md"), `templatesFolder=${badTpl} hid guide.md`).toBe(true);
+			expect(docsTruncated(wf, proj, { templatesFolder: badTpl })).toEqual([]);
+		}
+
+		// Backslash image reference `attachments\shot.png` must count as USED in docAudit (zero false unused attachment).
+		const audit = await docAudit(wf, proj);
+		expect(audit.unusedAttachments).toEqual([]);
+	});
+
+	test("C3-P2-1 [REQ-20][REQ-21][CTR-12][ERR-12]: inlineExportStyles uses quote-aware HTML5 scanning (blocks attribute-breakout XSS, preserves data-style and quoted >)", () => {
+		// 1. Attribute-breakout XSS vector inside clean title="..." attribute on <table>
+		const xssTable = `<table title="x style='a' onmouseover=alert(1) z="><tr><td>ok</td></tr></table>`;
+		const styledTable = inlineExportStyles(xssTable);
+		expect(styledTable).toContain(`title="x style='a' onmouseover=alert(1) z="`);
+		// The only opening <table ...> tag must carry exactly two attributes: style and title (never onmouseover!).
+		const tableTag = styledTable.slice(0, styledTable.indexOf("><tr>") + 1);
+		expect(tableTag.startsWith('<table style="border-collapse:collapse;')).toBe(true);
+		expect(tableTag.endsWith(`title="x style='a' onmouseover=alert(1) z=">`)).toBe(true);
+
+		// 2. Spoofed callout class/style/onfocus inside title="..." on <div> must be left completely untouched!
+		const xssDiv = `<div title="class='md-callout' style='a' onfocus=alert(1) autofocus tabindex=0 z=">hi</div>`;
+		expect(inlineExportStyles(xssDiv)).toBe(xssDiv);
+
+		// 3. Hyphenated `data-style="x"` must stay intact and NOT be rewritten as `style`!
+		const dataStyleOut = inlineExportStyles(`<table data-style="x"><tr><td>ok</td></tr></table>`);
+		expect(dataStyleOut).toContain(`data-style="x"`);
+		expect(dataStyleOut).toMatch(/^<table style="border-collapse:collapse;[^"]+" data-style="x">/);
+
+		// 4. Quoted `>` inside attribute value before real `style="..."` must merge into ONE `style` attr!
+		const gtOut = inlineExportStyles(`<td title="a > b" style="text-align:right">val</td>`);
+		expect(gtOut).toContain(`title="a > b"`);
+		expect(gtOut.match(/\bstyle="/gi)?.length).toBe(1);
+		expect(gtOut).toContain("text-align:right");
+		expect(gtOut).toContain("border:1px solid #d4d4d8;");
+
+		// 5. Real callout merges tone colors + existing style cleanly; HTML comments are never rewritten.
+		const calloutOut = inlineExportStyles(`<div class="md-callout tone-warn" style="color:red">warn</div>`);
+		expect(calloutOut.match(/\bstyle="/gi)?.length).toBe(1);
+		expect(calloutOut).toContain("border-left:4px solid #d97706;");
+		expect(calloutOut).toContain("color:red");
+
+		const comment = `<!-- <table title="x"> -->`;
+		expect(inlineExportStyles(comment)).toBe(comment);
+
+		// 6. C3-P3-3: non-standard tag names containing `_` or `:` (HTML5 §13.2.5.8) never drop out and scan inside quoted attributes!
+		const underscoreTag = `<foo_bar title="<table style='a' onmouseover=alert(1)>">ok</foo_bar>`;
+		expect(inlineExportStyles(underscoreTag)).toBe(underscoreTag);
+		const colonTag = `<ns:widget title="<div class='md-callout' style='a' onfocus=alert(1)>">ok</ns:widget>`;
+		expect(inlineExportStyles(colonTag)).toBe(colonTag);
+	});
+
+	test("C3-P2-2 [REQ-20][REQ-22][CTR-11][ERR-12]: null-prototype IMAGE_TYPES, encodingName, and IMAGE_MIME_BY_EXT block .constructor/.__proto__ allowlist bypass", () => {
+		// 1. fileKind.ts allowlist & encoding lookup never inherit Object.prototype
+		expect(imageType("evil.constructor")).toBeNull();
+		expect(imageType("evil.__proto__")).toBeNull();
+		expect(imageType("evil.toString")).toBeNull();
+		expect(imageType("evil.valueOf")).toBeNull();
+		expect(imageType("valid.png")).toBe("image/png");
+		expect(encodingName("constructor")).toBe("constructor");
+		expect(encodingName("__proto__")).toBe("__proto__");
+		expect(encodingName("utf-8")).toBe("UTF-8");
+
+		// 2. markdownToDocx refuses to embed arbitrary workspace files named `evil.constructor`
+		const root = makeTmp("ssl-c3-p2-2-");
+		const docsDir = join(root, "docs");
+		mkdirSync(docsDir, { recursive: true });
+		writeFileSync(join(docsDir, "evil.constructor"), "not-an-image-payload");
+		const outDocx = markdownToDocx({
+			title: "Proto Media",
+			markdown: "# Proto\n\n![evil](evil.constructor)\n",
+			baseDir: docsDir,
+			workspaceRoot: root,
+		});
+		const parsedOut = parseDocxToMarkdown(outDocx, "proto.docx");
+		expect(parsedOut.images).toEqual([]);
+		expect(Buffer.from(outDocx).toString("latin1")).not.toContain("function Object");
+
+		// 3. Malicious .docx ZIP with word/media/image1.constructor and image2.__proto__ is blocked into leftOutMedia warnings!
+		const makeStoredZip = (files: Record<string, string | Uint8Array>): Uint8Array => {
+			const crcTable = new Uint32Array(256);
+			for (let n = 0; n < 256; n++) {
+				let c = n;
+				for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+				crcTable[n] = c >>> 0;
+			}
+			const crc32 = (buf: Uint8Array) => {
+				let c = 0xffffffff;
+				for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+				return (c ^ 0xffffffff) >>> 0;
+			};
+			const locals: Uint8Array[] = [];
+			const centrals: Uint8Array[] = [];
+			let offset = 0;
+			for (const [name, raw] of Object.entries(files)) {
+				const nameBytes = Buffer.from(name, "utf8");
+				const data = typeof raw === "string" ? Buffer.from(raw, "utf8") : raw;
+				const crc = crc32(data);
+				const local = new Uint8Array(30 + nameBytes.length + data.length);
+				const lv = new DataView(local.buffer);
+				lv.setUint32(0, 0x04034b50, true);
+				lv.setUint16(4, 20, true);
+				lv.setUint16(8, 0, true);
+				lv.setUint32(14, crc, true);
+				lv.setUint32(18, data.length, true);
+				lv.setUint32(22, data.length, true);
+				lv.setUint16(26, nameBytes.length, true);
+				local.set(nameBytes, 30);
+				local.set(data, 30 + nameBytes.length);
+				locals.push(local);
+
+				const central = new Uint8Array(46 + nameBytes.length);
+				const cv = new DataView(central.buffer);
+				cv.setUint32(0, 0x02014b50, true);
+				cv.setUint16(4, 20, true);
+				cv.setUint16(6, 20, true);
+				cv.setUint16(10, 0, true);
+				cv.setUint32(16, crc, true);
+				cv.setUint32(20, data.length, true);
+				cv.setUint32(24, data.length, true);
+				cv.setUint16(28, nameBytes.length, true);
+				cv.setUint32(42, offset, true);
+				central.set(nameBytes, 46);
+				centrals.push(central);
+				offset += local.length;
+			}
+			const cdSize = centrals.reduce((s, b) => s + b.length, 0);
+			const eocd = new Uint8Array(22);
+			const ev = new DataView(eocd.buffer);
+			ev.setUint32(0, 0x06054b50, true);
+			ev.setUint16(8, centrals.length, true);
+			ev.setUint16(10, centrals.length, true);
+			ev.setUint32(12, cdSize, true);
+			ev.setUint32(16, offset, true);
+			const total = offset + cdSize + eocd.length;
+			const out = new Uint8Array(total);
+			let pos = 0;
+			for (const b of [...locals, ...centrals, eocd]) {
+				out.set(b, pos);
+				pos += b.length;
+			}
+			return out;
+		};
+		const evilDocx = makeStoredZip({
+			"word/document.xml": `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:body><w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p><w:p><w:r><w:drawing><a:blip r:embed="rId2"/></w:drawing></w:r></w:p></w:body></w:document>`,
+			"word/_rels/document.xml.rels": `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.constructor"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image2.__proto__"/></Relationships>`,
+			"word/media/image1.constructor": "evil-payload-1",
+			"word/media/image2.__proto__": "evil-payload-2",
+		});
+		const parsedEvil = parseDocxToMarkdown(evilDocx, "evil.docx");
+		expect(parsedEvil.images).toEqual([]);
+		expect(parsedEvil.warnings?.some((w) => w.includes("image1.constructor"))).toBe(true);
+		expect(parsedEvil.warnings?.some((w) => w.includes("image2.__proto__"))).toBe(true);
+	});
+
+	test("C3-P2-3 [REQ-01][REQ-18][REQ-20][KNOB-03][CTR-06][ERR-05][ERR-07]: exportDocx blocks ADS/Win32-illegal/CON-space/unsafe segments, project/templatesFolder reject UNC & root-backslash, and pickExport blocks .git", async () => {
+		const root = makeTmp("ssl-c3-p2-3-");
+		const destDir = join(root, "docs");
+		mkdirSync(destDir, { recursive: true });
+		mkdirSync(join(root, ".git"), { recursive: true });
+		const gitExport = join(root, ".git", "export.json");
+		writeFileSync(gitExport, '{"secret": true}\n');
+		mkdirSync(join(root, ".ssl-studio"), { recursive: true });
+		writeFileSync(
+			join(root, ".ssl-studio", "project.toml"),
+			'[project]\nname = "CrossOS"\n\n[folders]\ndocs = "\\\\\\\\server\\\\share\\\\docs"\nschema = "\\\\etc\\\\passwd"\n',
+		);
+
+		// 1. project.toml folder() & safeTemplatesRel() reject UNC (`\\server\share`) and root-backslash (`\etc\passwd`) on all 3 OSes!
+		const proj = await readProject(root);
+		expect(proj.docs).toBe("docs");
+		expect(proj.schema).toBe("schema");
+		writeFileSync(join(destDir, "note.md"), "# Note\n");
+		const wf = new WorkspaceFiles(root);
+		for (const badTpl of ["\\\\server\\share\\tpl", "\\docs", "\\etc\\passwd"]) {
+			const listed = await listDocs(wf, proj, { templatesFolder: badTpl });
+			expect(listed.some((d) => d.name === "note.md"), `templatesFolder=${badTpl} hid note.md`).toBe(true);
+			expect(docsTruncated(wf, proj, { templatesFolder: badTpl })).toEqual([]);
+		}
+
+		// 2. exportDocx blocks NTFS ADS, Windows illegal chars, `CON .docx`, backslash leaf, and unsafe intermediate segment `CON/report.docx`.
+		const bApp = createBackend(makeHost({ kind: "app", pick: async () => gitExport }), root);
+		const bBrowser = createBackend(makeHost({ kind: "browser", restrictPaths: true, pick: async () => gitExport }), root);
+		try {
+			for (const badPath of [
+				join(destDir, "foo:stream.docx"),
+				join(destDir, "CON .docx"),
+				join(destDir, "a?.docx"),
+				join(destDir, "a|b.docx"),
+				`${destDir}/sub\\CON.docx`,
+				join(destDir, "CON", "report.docx"),
+			]) {
+				await expect(
+					bApp.api.exportDocx({ path: badPath, title: "Bad", markdown: "# Bad\n" }),
+				).rejects.toThrow(/Invalid export filename/i);
+			}
+
+			// 3. pickExport refuses `.git/export.json` inside workspace on BOTH app and browser hosts!
+			await expect(bApp.api.pickExport()).rejects.toThrow(/\.git/i);
+			await expect(bBrowser.api.pickExport()).rejects.toThrow(/\.git/i);
+		} finally {
+			bApp.dispose();
+			bBrowser.dispose();
 		}
 	});
 });

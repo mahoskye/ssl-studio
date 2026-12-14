@@ -82,6 +82,16 @@ const STARLIMS_STATUS_VALUES: Record<string, BadgeTone> = {
 	Disposed: "off",
 };
 
+function setOwnTone(obj: Record<string, BadgeTone>, key: string, tone: BadgeTone): void {
+	Object.defineProperty(obj, key, { value: tone, enumerable: true, writable: true, configurable: true });
+}
+
+function cloneBadgeValues(raw: Record<string, BadgeTone>): Record<string, BadgeTone> {
+	const out: Record<string, BadgeTone> = {};
+	for (const [k, v] of Object.entries(raw)) setOwnTone(out, k, v);
+	return out;
+}
+
 /** Case-insensitively deduplicates a badge value -> tone map (later case-colliding entries override earlier ones). */
 function dedupeBadgeValues(raw: Record<string, unknown>): Record<string, BadgeTone> {
 	const out: Record<string, BadgeTone> = {};
@@ -91,9 +101,9 @@ function dedupeBadgeValues(raw: Record<string, unknown>): Record<string, BadgeTo
 		if (!key || typeof v !== "string" || !VALID_BADGE_TONES.has(v)) continue;
 		const lower = key.toLowerCase();
 		const prev = keyByLower.get(lower);
-		if (prev !== undefined && prev !== key) delete out[prev];
+		if (prev !== undefined && prev !== key && Object.hasOwn(out, prev)) delete out[prev];
 		keyByLower.set(lower, key);
-		out[key] = v as BadgeTone;
+		setOwnTone(out, key, v as BadgeTone);
 	}
 	return out;
 }
@@ -155,7 +165,7 @@ export function cloneCsvTableConfig(config: CsvTableConfig): CsvTableConfig {
 		badgeFormatting: config.badgeFormatting,
 		rules: config.rules.map((r) => ({
 			columns: [...r.columns],
-			values: { ...r.values },
+			values: cloneBadgeValues(r.values),
 			fallback: r.fallback ?? "waiting",
 		})),
 	};
@@ -302,7 +312,7 @@ export function ensureRuleForColumn(
 		const low = trimmed.toLowerCase();
 		if (seen.has(low)) continue;
 		seen.add(low);
-		values[trimmed] = "waiting";
+		setOwnTone(values, trimmed, "waiting");
 		if (seen.size >= 25) break;
 	}
 	next.rules.push({ columns: [headerName.trim()], values, fallback: "waiting" });

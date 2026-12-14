@@ -26,8 +26,8 @@ export type DocLink = {
 	column: number;
 };
 
-/** A link that leaves the files: the web, a mail address, a drive, another host. */
-const ELSEWHERE = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
+/** A link that leaves the files: the web, a mail address, a drive, another host (including UNC \\host\share). */
+const ELSEWHERE = /^(?:[a-z][a-z0-9+.-]*:|\/\/|\\\\)/i;
 
 /** The file a link names, as written: without its "?" and "#" parts, and with "%20" read as a space. "" when it names none. */
 export function linkFile(href: string): string {
@@ -75,7 +75,8 @@ export function linkLeads(href: string, from: string, root: string | null | unde
 	}
 	const file = linkFile(written);
 	if (!file || !root) return null;
-	const target = file.startsWith("/") ? resolvePath(root, file.replace(/^\/+/, "")) : resolvePath(dirName(from), file);
+	const isRooted = file.startsWith("/") || file.startsWith("\\");
+	const target = isRooted ? resolvePath(root, file.replace(/^[/\\]+/, "")) : resolvePath(dirName(from), file);
 	if (!isInside(root, target)) return null;
 	const lines = linkedLines(written);
 	return { file: target, ...(lines ? { lines } : {}) };

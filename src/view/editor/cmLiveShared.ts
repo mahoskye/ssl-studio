@@ -192,33 +192,34 @@ const RENDERED_FORBID_TAGS = [
 	"style", "link", "meta", "base",
 	"form", "button", "select", "option", "optgroup", "datalist", "textarea",
 	"script", "iframe", "frame", "frameset", "object", "embed",
-	"dialog", "area", "map",
+	"dialog", "area", "map", "canvas", "marquee", "blink", "template", "slot",
+	"noscript", "noembed", "noframes", "xmp", "plaintext",
+	"animate", "set", "animatetransform", "animatemotion", "animatecolor", "discard", "mpath",
+	"feimage", "cursor", "color-profile", "font-face-uri",
 	"svg", "math",
 ];
 
 /**
- * Attributes that send, or open something over the page, on the elements that are left; and `autoplay`, with which
- * a `<video>` or an `<audio>` that names an address began to play it as soon as the document was read. Its
- * `controls` stay: what the document shows can still be started by the reader.
+ * Attributes that send, fetch outside CSS (like legacy HTML `background="..."` on tables), or open something over
+ * the page, on the elements that are left; and `autoplay`, with which a `<video>` or an `<audio>` that names an
+ * address began to play it as soon as the document was read. Its `controls` stay: what the document shows can still
+ * be started by the reader.
  */
-const RENDERED_FORBID_ATTR = ["action", "formaction", "ping", "usemap", "popover", "popovertarget", "command", "commandfor", "autoplay"];
+const RENDERED_FORBID_ATTR = [
+	"action", "formaction", "ping", "usemap", "ismap",
+	"background", "srcset", "imagesrcset", "dynsrc", "lowsrc", "srcdoc",
+	"popover", "popovertarget", "popovertargetaction", "command", "commandfor", "autoplay",
+];
 
 export const RENDERED_PURIFY_CONFIG = { FORBID_TAGS: RENDERED_FORBID_TAGS, FORBID_ATTR: RENDERED_FORBID_ATTR };
-
-/**
- * The CSS functions that load from an address: `url()` and its newer spelling `src()`, and the two that take the
- * address as a bare string, `image-set("…")` (found under a vendor prefix too, which ends the same) and
- * `image("…")`. A string in an `image-set()` can come from a variable set elsewhere, so the function goes
- * whatever it holds.
- */
-const STYLE_FETCHERS = ["url(", "src(", "image-set(", "image("];
 
 /**
  * A piece of a `style` attribute as the browser reads the names in it: line ends made one, each escape replaced by
  * the character it stands for (`u\72l(`, `\75 rl(` and `\URL(` are all `url(`), and lower case. A CR after an
  * escape's digits is the one space the escape takes with it, as it is after the browser has made line ends one.
+ * Comments are intentionally NOT stripped here so unclosed or quote-wrapped `/*` tokens can never hide a trailing fetcher.
  */
-function cssRead(text: string): string {
+export function cssRead(text: string): string {
 	return text
 		.replace(/\r\n?|\f/g, "\n")
 		.replace(/\\(?:([0-9a-fA-F]{1,6})[ \t\n]?|([\s\S]))/g, (_all, hex: string | undefined, char: string | undefined) => {
@@ -227,6 +228,128 @@ function cssRead(text: string): string {
 			return code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? "\ufffd" : String.fromCodePoint(code);
 		})
 		.toLowerCase();
+}
+
+/**
+ * Strips real CSS `/* ... *\/` comments while respecting quoted strings (`"..."` / `'...'`).
+ * Any unclosed `/*` outside quotes is flagged via `unclosed: true` and its tail is preserved (never silently deleted).
+ */
+function stripCssCommentsQuoteAware(text: string): { text: string; unclosed: boolean } {
+	let out = "";
+	let quote = "";
+	let unclosed = false;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i]!;
+		if (quote) {
+			out += ch;
+			if (ch === "\\" && i + 1 < text.length) {
+				out += text[++i]!;
+			} else if (ch === quote || ch === "\n") {
+				quote = "";
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			out += ch;
+			continue;
+		}
+		if (ch === "/" && text[i + 1] === "*") {
+			const end = text.indexOf("*/", i + 2);
+			if (end < 0) {
+				unclosed = true;
+				out += text.slice(i);
+				break;
+			}
+			i = end + 1;
+			continue;
+		}
+		out += ch;
+	}
+	return { text: out, unclosed };
+}
+
+const LOCAL_SVG_FRAGMENT_RE = /^#[a-z0-9_.:-]+$/i;
+
+function decodedCssHasExternalFetch(read: string, allowLocalFragmentUrl: boolean): boolean {
+	if (read.includes("image-set(") || read.includes("image(") || read.includes("src(") || read.includes("@import")) {
+		return true;
+	}
+	let pos = 0;
+	while (pos < read.length) {
+		const idx = read.indexOf("url(", pos);
+		if (idx < 0) return false;
+		if (!allowLocalFragmentUrl) return true;
+		let j = idx + 4;
+		let quote = "";
+		let closed = -1;
+		while (j < read.length) {
+			const ch = read[j]!;
+			if (quote) {
+				if (ch === "\\" && j + 1 < read.length) {
+					j += 2;
+					continue;
+				}
+				if (ch === quote) quote = "";
+			} else if (ch === '"' || ch === "'") {
+				quote = ch;
+			} else if (ch === ")") {
+				closed = j;
+				break;
+			}
+			j++;
+		}
+		if (closed < 0) return true;
+		let arg = read.slice(idx + 4, closed).trim();
+		if (arg.length >= 2 && ((arg[0] === '"' && arg.at(-1) === '"') || (arg[0] === "'" && arg.at(-1) === "'"))) {
+			arg = arg.slice(1, -1).trim();
+		}
+		if (!LOCAL_SVG_FRAGMENT_RE.test(arg)) return true;
+		pos = closed + 1;
+	}
+	return false;
+}
+
+/**
+ * True when a CSS fragment contains any external resource fetcher (`url()`, `src()`, `image-set()`, `image()`, `@import`).
+ * Checks both raw escape-decoded text (so `'/*'` inside strings or unclosed comments can never hide a trailing fetch)
+ * and quote-aware comment-stripped text (so comments between tokens can never smuggle a fetch either).
+ */
+export function cssHasExternalFetch(text: string, allowLocalFragmentUrl = false): boolean {
+	if (decodedCssHasExternalFetch(cssRead(text), allowLocalFragmentUrl)) return true;
+	const { text: stripped } = stripCssCommentsQuoteAware(text);
+	if (stripped !== text && decodedCssHasExternalFetch(cssRead(stripped), allowLocalFragmentUrl)) return true;
+	return false;
+}
+
+/** SVG/CSS presentation attributes whose values can trigger external fetches via `url(...)` / `image-set(...)`. */
+export const SVG_URL_PRESENTATION_ATTRS = new Set([
+	"fill",
+	"stroke",
+	"filter",
+	"clip-path",
+	"mask",
+	"marker",
+	"marker-start",
+	"marker-mid",
+	"marker-end",
+	"cursor",
+	"shape-outside",
+	"list-style",
+	"list-style-image",
+	"border-image",
+	"background",
+	"background-image",
+]);
+
+/** Matches any SVG presentation attribute that can embed an external `url(...)` reference. */
+export const SVG_URL_PRESENTATION_ATTR_RE =
+	/\s+(fill|stroke|filter|clip-path|mask|marker|marker-start|marker-mid|marker-end|cursor|shape-outside|list-style|list-style-image|border-image|background|background-image)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/gi;
+
+/** True when an SVG presentation attribute contains a disallowed external `url(...)` or CSS fetcher. */
+export function svgAttrHasExternalFetch(attrName: string, attrValue: string): boolean {
+	if (!SVG_URL_PRESENTATION_ATTRS.has(attrName.toLowerCase())) return false;
+	return cssHasExternalFetch(attrValue, true);
 }
 
 /** The declarations of a `style` attribute: cut at each `;` that is not in a string, in brackets or in a comment. */
@@ -268,11 +391,160 @@ function styleDeclarations(style: string): string[] {
  */
 export function styleWithoutFetches(style: string): string {
 	const all = styleDeclarations(style);
-	const kept = all.filter((declaration) => {
-		const read = cssRead(declaration);
-		return !STYLE_FETCHERS.some((name) => read.includes(name));
-	});
+	const kept = all.filter((declaration) => !cssHasExternalFetch(declaration, false));
 	return kept.length === all.length ? style : kept.join(";");
+}
+
+/**
+ * SVG-safe variant of `styleWithoutFetches`: preserves pure local SVG fragment references (`url(#arrowhead)`)
+ * while removing all external/data `url(...)`, `src(...)`, `image-set(...)`, `image(...)`, and `@import` fetches.
+ */
+export function styleWithoutExternalFetches(style: string): string {
+	const all = styleDeclarations(style);
+	const kept = all.filter((declaration) => !cssHasExternalFetch(declaration, true));
+	return kept.length === all.length ? style : kept.join(";");
+}
+
+/**
+ * Sanitizes a `<style>` stylesheet (e.g. inside Mermaid SVG output) so `@import`, `image-set()`, `image()`,
+ * `src()`, and any `url(...)` other than local SVG fragment references (`url(#id)`) are stripped, even when
+ * obfuscated with CSS hex/character escapes or comments. Fail-closed: if any external fetcher survives, returns "".
+ */
+export function sanitizeSvgStylesheet(css: string): string {
+	if (!css.trim()) return "";
+	const { text: stripped, unclosed } = stripCssCommentsQuoteAware(css);
+	let malformed = unclosed;
+
+	const sanitizeBlock = (src: string): string => {
+		let out = "";
+		let i = 0;
+		let segStart = 0;
+
+		const flushDecls = (chunk: string): string => {
+			if (!chunk.trim()) return chunk;
+			const decls = styleDeclarations(chunk);
+			const kept = decls.filter((d) => !d.includes("<") && !cssHasExternalFetch(d, true));
+			return kept.join(";");
+		};
+
+		while (i < src.length) {
+			const ch = src[i]!;
+			if (ch === '"' || ch === "'") {
+				const q = ch;
+				i++;
+				let closed = false;
+				while (i < src.length) {
+					if (src[i] === "\\" && i + 1 < src.length) {
+						i += 2;
+						continue;
+					}
+					if (src[i] === q) {
+						i++;
+						closed = true;
+						break;
+					}
+					i++;
+				}
+				if (!closed) malformed = true;
+				continue;
+			}
+			if (ch === "}") {
+				malformed = true;
+				return "";
+			}
+			if (ch === "@") {
+				// Inspect escaped at-rule name (`@import`, `@\69mport`, etc.)
+				let j = i + 1;
+				while (j < src.length && !/[\s;{(]/.test(src[j]!)) {
+					if (src[j] === "\\" && j + 1 < src.length) j += 2;
+					else j++;
+				}
+				const atName = cssRead(src.slice(i, j));
+				if (atName === "@import") {
+					out += flushDecls(src.slice(segStart, i));
+					// Skip through terminating `;` (respecting quotes & parens) or end of block.
+					let k = j;
+					let depth = 0;
+					let q = "";
+					while (k < src.length) {
+						const c = src[k]!;
+						if (q) {
+							if (c === "\\" && k + 1 < src.length) {
+								k += 2;
+								continue;
+							}
+							if (c === q) q = "";
+						} else if (c === '"' || c === "'") {
+							q = c;
+						} else if (c === "(" || c === "[") {
+							depth++;
+						} else if (c === ")" || c === "]") {
+							depth = Math.max(0, depth - 1);
+						} else if (c === ";" && depth === 0) {
+							k++;
+							break;
+						} else if ((c === "\n" || c === "}") && depth === 0) {
+							break;
+						}
+						k++;
+					}
+					i = k;
+					segStart = i;
+					continue;
+				}
+			}
+			if (ch === "{") {
+				const header = src.slice(segStart, i);
+				let depth = 1;
+				let j = i + 1;
+				let q = "";
+				let hasNestedBrace = false;
+				while (j < src.length && depth > 0) {
+					const c = src[j]!;
+					if (q) {
+						if (c === "\\" && j + 1 < src.length) {
+							j += 2;
+							continue;
+						}
+						if (c === q) q = "";
+					} else if (c === '"' || c === "'") {
+						q = c;
+					} else if (c === "{") {
+						hasNestedBrace = true;
+						depth++;
+					} else if (c === "}") {
+						depth--;
+						if (depth === 0) break;
+					}
+					j++;
+				}
+				if (depth !== 0) {
+					malformed = true;
+					return "";
+				}
+				const body = src.slice(i + 1, j);
+				const safeHeader = header.includes("<") || cssHasExternalFetch(header, true) ? "" : header;
+				const safeBody = hasNestedBrace ? sanitizeBlock(body) : flushDecls(body);
+				if (safeHeader) {
+					out += `${safeHeader}{${safeBody}}`;
+				}
+				i = j < src.length ? j + 1 : src.length;
+				segStart = i;
+				continue;
+			}
+			i++;
+		}
+		if (segStart < src.length) {
+			out += flushDecls(src.slice(segStart));
+		}
+		return out;
+	};
+
+	const cleaned = sanitizeBlock(stripped);
+	// Fail-closed verification: drop malformed/unbalanced stylesheets, any `<` (which breaks out of HTML5 foreign-content `<svg><style>`),
+	// or any surviving external CSS fetcher (MD-C3-P11-1).
+	if (malformed || cleaned.includes("<") || cssHasExternalFetch(cleaned, true)) return "";
+	return cleaned;
 }
 
 /**
@@ -297,6 +569,533 @@ export function renderedKeepsElement(tag: string, type: string | null | undefine
 	return tag.toLowerCase() !== "input" || (type ?? "").trim().toLowerCase() === "checkbox";
 }
 
+const SVG_FORBID_TAGS = [
+	"script",
+	"style",
+	"foreignObject",
+	"foreignobject",
+	"iframe",
+	"object",
+	"embed",
+	"link",
+	"meta",
+	"base",
+	"animate",
+	"set",
+	"animateTransform",
+	"animatetransform",
+	"animateMotion",
+	"animatemotion",
+	"animateColor",
+	"animatecolor",
+	"discard",
+	"mpath",
+	"feImage",
+	"feimage",
+	"cursor",
+	"color-profile",
+	"font-face-uri",
+	"noscript",
+	"noembed",
+	"noframes",
+	"xmp",
+	"plaintext",
+];
+const SVG_FORBID_ATTR = [
+	"ping",
+	"action",
+	"formaction",
+	"background",
+	"poster",
+	"srcset",
+	"imagesrcset",
+	"dynsrc",
+	"lowsrc",
+	"srcdoc",
+	"usemap",
+	"ismap",
+	"popover",
+	"popovertarget",
+	"popovertargetaction",
+	"command",
+	"commandfor",
+];
+let svgPurifier: typeof DOMPurify | undefined;
+
+function getSvgPurifier(): typeof DOMPurify {
+	if (!svgPurifier) {
+		svgPurifier = typeof window === "undefined" ? DOMPurify : DOMPurify(window);
+		if (svgPurifier !== DOMPurify && svgPurifier.isSupported) {
+			svgPurifier.addHook("uponSanitizeAttribute", (_node, data) => {
+				const name = data.attrName.toLowerCase();
+				if (name === "style") {
+					const kept = styleWithoutExternalFetches(data.attrValue);
+					if (kept.trim()) data.attrValue = kept;
+					else data.keepAttr = false;
+					return;
+				}
+				if (svgAttrHasExternalFetch(name, data.attrValue)) {
+					data.keepAttr = false;
+					return;
+				}
+				if (name === "href" || name === "xlink:href" || name === "src") {
+					if (!LOCAL_SVG_FRAGMENT_RE.test(data.attrValue.trim())) {
+						data.keepAttr = false;
+					}
+				}
+			});
+		}
+	}
+	return svgPurifier;
+}
+
+export type HtmlTagAttr = {
+	name: string;
+	value: string;
+	hasValue: boolean;
+	quote: '"' | "'" | "";
+};
+
+export type HtmlMarkupStreamOptions = {
+	/** Lower-case tag names to strip completely (including inner content for non-void tags). */
+	forbidTags: ReadonlySet<string>;
+	/** Optional CSS sanitizer for `<style>` rawtext content; if omitted, `<style>` is dropped completely. */
+	sanitizeStyleCss?: (css: string) => string;
+	/** Per-attribute filter called on every kept opening tag. */
+	filterAttr: (tag: string, attr: HtmlTagAttr) => { keep: boolean; value?: string };
+};
+
+const HTML5_ASCII_ENTITIES: Record<string, string> = {
+	tab: "\t",
+	newline: "\n",
+	excl: "!",
+	quot: '"',
+	num: "#",
+	dollar: "$",
+	percnt: "%",
+	amp: "&",
+	apos: "'",
+	lpar: "(",
+	rpar: ")",
+	ast: "*",
+	midast: "*",
+	plus: "+",
+	comma: ",",
+	period: ".",
+	sol: "/",
+	colon: ":",
+	semi: ";",
+	lt: "<",
+	equals: "=",
+	gt: ">",
+	quest: "?",
+	commat: "@",
+	lsqb: "[",
+	lbrack: "[",
+	bsol: "\\",
+	rsqb: "]",
+	rbrack: "]",
+	hat: "^",
+	lowbar: "_",
+	underbar: "_",
+	grave: "`",
+	diacriticalgrave: "`",
+	lcub: "{",
+	lbrace: "{",
+	verbar: "|",
+	vert: "|",
+	verticalline: "|",
+	rcub: "}",
+	rbrace: "}",
+};
+
+const HTML_VOID_TAGS = new Set([
+	"area",
+	"base",
+	"br",
+	"col",
+	"embed",
+	"hr",
+	"img",
+	"input",
+	"link",
+	"meta",
+	"mglyph",
+	"param",
+	"source",
+	"track",
+	"wbr",
+]);
+
+/**
+ * Decodes numeric (`&#...;`, `&#x...;`, `&#X...;`, with optional `;`), legacy case-insensitive semicolon-less
+ * (`&quot`, `&amp`, `&lt`, `&gt`), and ALL WHATWG HTML5 ASCII punctuation/whitespace named entities
+ * (`&lpar;`, `&rpar;`, `&bsol;`, `&colon;`, `&commat;`, etc.) for security attribute checks (MD-C3-P9-4 / MD-C3-P10-3 / MD-C3-P11-2).
+ */
+export function decodeBasicHtmlEntities(raw: string): string {
+	if (!raw.includes("&")) return raw;
+	return raw.replace(
+		/&(?:#[xX]([0-9a-fA-F]+);?|#(\d+);?|([a-zA-Z]+);|(quot|amp|lt|gt)(?![a-zA-Z0-9]))/gi,
+		(m, hx?: string, dec?: string, named?: string, legacy?: string) => {
+			if (hx !== undefined || dec !== undefined) {
+				const cp = Number.parseInt(hx ?? dec!, hx !== undefined ? 16 : 10);
+				return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+			}
+			const key = (named ?? legacy ?? "").toLowerCase();
+			return Object.hasOwn(HTML5_ASCII_ENTITIES, key) ? HTML5_ASCII_ENTITIES[key]! : m;
+		},
+	);
+}
+
+/** Finds the exact WHATWG HTML5 §13.2.5.45-50 comment end (`<!-->`, `<!--->`, `-->`, `--!>`, or EOF) (MD-C3-P11-2). */
+function findHtmlCommentEnd(markup: string, start: number): number {
+	const len = markup.length;
+	const body = start + 4;
+	if (body >= len) return len;
+	if (markup[body] === ">") return body + 1;
+	if (markup[body] === "-" && markup[body + 1] === ">") return body + 2;
+	for (let k = body; k < len; k++) {
+		if (markup[k] === "-" && markup[k + 1] === "-") {
+			if (markup[k + 2] === ">") return k + 3;
+			if (markup[k + 2] === "!" && markup[k + 3] === ">") return k + 4;
+		}
+	}
+	return len;
+}
+
+/** Finds the HTML5 rawtext end tag `</tag` followed by whitespace, `/`, `>`, or EOF (handles `</style foo>` & unclosed EOF). */
+function findRawTextClose(markup: string, start: number, tagLower: string): { rawEnd: number; afterClose: number } {
+	const len = markup.length;
+	const needleLen = tagLower.length;
+	let k = start;
+	while (k < len) {
+		const lt = markup.indexOf("</", k);
+		if (lt < 0) return { rawEnd: len, afterClose: len };
+		const candidate = markup.slice(lt + 2, lt + 2 + needleLen).toLowerCase();
+		const after = markup[lt + 2 + needleLen];
+		if (candidate === tagLower && (after === undefined || after === ">" || after === "/" || /[\s]/.test(after))) {
+			const gt = markup.indexOf(">", lt + 2 + needleLen);
+			return { rawEnd: lt, afterClose: gt < 0 ? len : gt + 1 };
+		}
+		k = lt + 2;
+	}
+	return { rawEnd: len, afterClose: len };
+}
+
+/**
+ * Single-pass HTML5 element, rawtext (`<style>`/`<script>`), and opening-tag attribute sanitizer (MD-C3-P9-4 / MD-C3-P10-3):
+ * - Eliminates regex tag pre-passes completely so unquoted apostrophes (`<style title=a'b>`, `<dialog title=a'b open>`,
+ *   `<script title=a'b>`), `/` attribute separators (`<table/background=...>`), quote-adjacent attrs (`id="x"background=...`),
+ *   unquoted `style=...`, `</style foo>`, and unclosed rawtext `<style>`/`<script>` to EOF are all handled by one exact HTML5 scanner.
+ * - Preserves text nodes, HTML comments, and unmodified allowed tags byte-for-byte verbatim.
+ */
+export function sanitizeHtmlMarkupStream(markup: string, options: HtmlMarkupStreamOptions): string {
+	const len = markup.length;
+	let out = "";
+	let i = 0;
+	const skipTagStack: string[] = [];
+
+	const emitTag = (rawTag: string, tagLower: string, rawSlice: string, attrs: HtmlTagAttr[], selfClosing: boolean, closed: boolean): string => {
+		const origSelfClosing = rawSlice.endsWith("/>");
+		if (attrs.length === 0 && selfClosing === origSelfClosing) return rawSlice;
+		let changed = selfClosing !== origSelfClosing;
+		const keptAttrs: HtmlTagAttr[] = [];
+		for (const attr of attrs) {
+			const res = options.filterAttr(tagLower, attr);
+			if (!res.keep) {
+				changed = true;
+				continue;
+			}
+			if (res.value !== undefined && res.value !== attr.value) {
+				changed = true;
+				keptAttrs.push({ ...attr, value: res.value, hasValue: true });
+			} else {
+				keptAttrs.push(attr);
+			}
+		}
+		if (!changed) return rawSlice;
+		let rebuilt = `<${rawTag}`;
+		for (const attr of keptAttrs) {
+			if (!attr.hasValue) {
+				rebuilt += ` ${attr.name}`;
+			} else {
+				rebuilt += ` ${attr.name}="${attr.value.replace(/"/g, "&quot;")}"`;
+			}
+		}
+		rebuilt += selfClosing ? "/>" : closed ? ">" : "";
+		return rebuilt;
+	};
+
+	while (i < len) {
+		if (markup[i] !== "<") {
+			const nextLt = markup.indexOf("<", i + 1);
+			const end = nextLt < 0 ? len : nextLt;
+			if (skipTagStack.length === 0) out += markup.slice(i, end);
+			i = end;
+			continue;
+		}
+		// HTML5 comments (including abrupt `<!-->`, `<!--->`, and bang-closed `--!>`, MD-C3-P11-2)
+		if (markup.startsWith("<!--", i)) {
+			const after = findHtmlCommentEnd(markup, i);
+			if (skipTagStack.length === 0) out += markup.slice(i, after);
+			i = after;
+			continue;
+		}
+		// Bogus HTML5 comments (`<!...>` other than `<!--`) & XML processing instructions (`<?...>`) — drop cleanly.
+		if (markup[i + 1] === "!" || markup[i + 1] === "?") {
+			const gt = markup.indexOf(">", i + 2);
+			i = gt < 0 ? len : gt + 1;
+			continue;
+		}
+		// Closing tag `</tag...>`
+		if (markup[i + 1] === "/") {
+			let j = i + 2;
+			while (j < len && /[A-Za-z0-9:_-]/.test(markup[j]!)) j++;
+			const closeTag = markup.slice(i + 2, j).toLowerCase();
+			const gt = markup.indexOf(">", j);
+			const after = gt < 0 ? len : gt + 1;
+			if (skipTagStack.length > 0) {
+				for (let k = skipTagStack.length - 1; k >= 0; k--) {
+					if (skipTagStack[k] === closeTag) {
+						skipTagStack.length = k;
+						break;
+					}
+				}
+			} else if (!options.forbidTags.has(closeTag) && closeTag !== "script" && closeTag !== "style") {
+				out += markup.slice(i, after);
+			}
+			i = after;
+			continue;
+		}
+		// Opening tag must begin with `<[A-Za-z]`
+		const first = markup[i + 1];
+		if (!first || !/[A-Za-z]/.test(first)) {
+			if (skipTagStack.length === 0) out += "<";
+			i++;
+			continue;
+		}
+		let j = i + 2;
+		while (j < len && /[A-Za-z0-9:_-]/.test(markup[j]!)) j++;
+		const rawTag = markup.slice(i + 1, j);
+		const afterName = markup[j];
+		if (afterName !== undefined && afterName !== ">" && afterName !== "/" && !/[\s]/.test(afterName)) {
+			if (skipTagStack.length === 0) out += "<";
+			i++;
+			continue;
+		}
+
+		const attrs: HtmlTagAttr[] = [];
+		let selfClosing = false;
+		let closed = false;
+		while (j < len) {
+			const c = markup[j]!;
+			if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f") {
+				j++;
+				continue;
+			}
+			if (c === "/") {
+				if (markup[j + 1] === ">") {
+					selfClosing = true;
+					closed = true;
+					j += 2;
+					break;
+				}
+				// HTML5 treats stray `/` inside an opening tag as an attribute separator (`<table/background=...>`).
+				j++;
+				continue;
+			}
+			if (c === ">") {
+				closed = true;
+				j++;
+				break;
+			}
+			const nameStart = j;
+			while (j < len && !/[\s=/>]/.test(markup[j]!)) j++;
+			const attrName = markup.slice(nameStart, j);
+			if (!attrName) {
+				j++;
+				continue;
+			}
+			let k = j;
+			while (k < len && /[\s]/.test(markup[k]!)) k++;
+			if (markup[k] === "=") {
+				k++;
+				while (k < len && /[\s]/.test(markup[k]!)) k++;
+				let value = "";
+				let quote: '"' | "'" | "" = "";
+				if (markup[k] === '"' || markup[k] === "'") {
+					quote = markup[k] as '"' | "'";
+					k++;
+					const valStart = k;
+					while (k < len && markup[k] !== quote) k++;
+					value = markup.slice(valStart, k);
+					if (k < len && markup[k] === quote) k++;
+				} else {
+					const valStart = k;
+					while (k < len && !/[\s>]/.test(markup[k]!)) {
+						if (markup[k] === "/" && markup[k + 1] === ">") break;
+						k++;
+					}
+					value = markup.slice(valStart, k);
+				}
+				attrs.push({ name: attrName, value, hasValue: true, quote });
+				j = k;
+			} else {
+				attrs.push({ name: attrName, value: "", hasValue: false, quote: "" });
+				j = k;
+			}
+		}
+
+		const tagLower = rawTag.toLowerCase();
+
+		// Legacy rawtext / plaintext HTML containers (`<plaintext>`, `<xmp>`, `<noembed>`, `<noframes>`, `<noscript>`):
+		// drop completely to EOF (for `<plaintext>`) or to HTML5 `</tag[\s/>]` when forbidden (MD-C3-P12-1).
+		if (options.forbidTags.has(tagLower) && tagLower === "plaintext") {
+			i = len;
+			break;
+		}
+		if (
+			options.forbidTags.has(tagLower) &&
+			(tagLower === "xmp" || tagLower === "noembed" || tagLower === "noframes" || tagLower === "noscript")
+		) {
+			if (selfClosing) {
+				i = j;
+				continue;
+			}
+			const { afterClose } = findRawTextClose(markup, j, tagLower);
+			i = afterClose;
+			continue;
+		}
+
+		// Rawtext elements (`<style>` and `<script>`):
+		// - For self-closing `<style/>`: if a `</style>` follows with NO `<` in between (`<style/>body{...}</style>`),
+		//   drop through `</style>`; otherwise drop ONLY `<style/>` and continue scanning following markup as HTML/SVG
+		//   so `<svg><style/><foreignObject><img...>` is ALWAYS sanitized (MD-C3-P11-2).
+		// - For non-self-closing `<style>`/`<script>`, scan to HTML5 `</tag[\s/>]` or EOF; reject any `<` inside `<style>`.
+		if (tagLower === "script" || tagLower === "style") {
+			const { rawEnd, afterClose } = findRawTextClose(markup, j, tagLower);
+			if (tagLower === "style" && selfClosing) {
+				i = rawEnd < len && !markup.slice(j, rawEnd).includes("<") ? afterClose : j;
+				continue;
+			}
+			if (tagLower === "script" && selfClosing && rawEnd === len) {
+				i = j;
+				continue;
+			}
+			if (skipTagStack.length === 0 && tagLower === "style" && options.sanitizeStyleCss && !options.forbidTags.has("style")) {
+				const cleanCss = options.sanitizeStyleCss(markup.slice(j, rawEnd));
+				if (cleanCss.trim() && !cleanCss.includes("<")) {
+					const cleanOpen = emitTag(rawTag, "style", markup.slice(i, j), attrs, false, true);
+					out += `${cleanOpen}${cleanCss}</style>`;
+				}
+			}
+			i = afterClose;
+			continue;
+		}
+
+		// Forbidden elements (void or paired)
+		if (options.forbidTags.has(tagLower)) {
+			if (!selfClosing && !HTML_VOID_TAGS.has(tagLower)) {
+				skipTagStack.push(tagLower);
+			}
+			i = j;
+			continue;
+		}
+
+		// Allowed element: emit only when outside any skipped forbidden container
+		if (skipTagStack.length === 0) {
+			out += emitTag(rawTag, tagLower, markup.slice(i, j), attrs, selfClosing, closed);
+		}
+		i = j;
+	}
+	return out;
+}
+
+const SVG_FORBID_TAG_SET = new Set(SVG_FORBID_TAGS.map((t) => t.toLowerCase()));
+const SVG_FORBID_ATTR_SET = new Set(SVG_FORBID_ATTR);
+
+function stripUnsafeSvgMarkup(svg: string): string {
+	return sanitizeHtmlMarkupStream(svg, {
+		forbidTags: SVG_FORBID_TAG_SET,
+		filterAttr: (_tag, attr) => {
+			const name = attr.name.toLowerCase();
+			const localAttr = name.includes(":") ? name.slice(name.indexOf(":") + 1) : name;
+			if (name.startsWith("on") || SVG_FORBID_ATTR_SET.has(localAttr)) return { keep: false };
+			const decoded = decodeBasicHtmlEntities(attr.value);
+			if (name === "style") {
+				const kept = styleWithoutExternalFetches(decoded).trim();
+				return kept ? { keep: true, value: kept } : { keep: false };
+			}
+			if (svgAttrHasExternalFetch(localAttr, decoded)) return { keep: false };
+			if (localAttr === "href" || localAttr === "src") {
+				return LOCAL_SVG_FRAGMENT_RE.test(decoded.trim()) ? { keep: true } : { keep: false };
+			}
+			return { keep: true };
+		},
+	}).trim();
+}
+
+/** True when an `<svg ...>...</svg>` root contains at least one remaining child element (rejects script-only empty shells). */
+function svgHasDrawableContent(svg: string): boolean {
+	const withoutComments = svg.replace(/<!--[\s\S]*?-->/g, "");
+	const openMatch = /<svg\b[^>]*>/i.exec(withoutComments);
+	if (!openMatch || openMatch[0].endsWith("/>")) return false;
+	const closeIdx = withoutComments.search(/<\/svg\s*>/i);
+	if (closeIdx < 0 || closeIdx <= openMatch.index + openMatch[0].length) return false;
+	const inner = withoutComments.slice(openMatch.index + openMatch[0].length, closeIdx).trim();
+	return /<[a-z]/i.test(inner);
+}
+
+/**
+ * Sanitizes local, inline `data:image/svg+xml`, or pasted SVG markup (MD-C3-D5 / MD-C3-P2-3 / CTR-02 / ERR-06):
+ * uses a dedicated `DOMPurify(window)` instance when a real DOM is available, followed by a strict defense-in-depth
+ * pass forbidding `<script>`, `<style>`, `<foreignObject>`, external presentation-attribute `url(...)`, and external
+ * `href`/`xlink:href`/`src` while preserving pure local SVG fragment refs (`#id`). Returns `""` when empty, missing
+ * an `<svg>` root, or reduced to an empty `<svg></svg>` shell (e.g. script-only SVGs).
+ */
+export function sanitizeSvgMarkup(rawSvg: string): string {
+	if (!rawSvg || !rawSvg.trim()) return "";
+	const purifier = getSvgPurifier();
+	const purified = purifier.isSupported
+		? purifier.sanitize(rawSvg, {
+				USE_PROFILES: { svg: true, svgFilters: true },
+				ADD_TAGS: ["use"],
+				FORBID_TAGS: SVG_FORBID_TAGS,
+				FORBID_ATTR: SVG_FORBID_ATTR,
+			})
+		: rawSvg;
+	const trimmed = stripUnsafeSvgMarkup(purified);
+	if (!trimmed || !svgHasDrawableContent(trimmed)) return "";
+	return trimmed;
+}
+
+/** Decodes a `data:image/svg+xml` URL payload (base64 or URI-encoded). */
+export function decodeSvgDataUrl(dataUrl: string): string | null {
+	const comma = dataUrl.indexOf(",");
+	if (comma < 0) return null;
+	const header = dataUrl.slice(0, comma).toLowerCase();
+	const payload = dataUrl.slice(comma + 1);
+	try {
+		if (header.includes(";base64")) {
+			return atob(payload.replace(/\s+/g, ""));
+		}
+		return decodeURIComponent(payload);
+	} catch {
+		return null;
+	}
+}
+
+/** Sanitizes inline `data:image/svg+xml` `src` attributes inside rendered Markdown callouts/tables/embeds. */
+export function renderedKeepsSvgDataSrc(data: { attrName: string; attrValue: string; keepAttr: boolean }): void {
+	if (data.attrName !== "src") return;
+	const trimmed = data.attrValue.trim();
+	if (!/^data:image\/svg\+xml\b/i.test(trimmed)) return;
+	const decoded = decodeSvgDataUrl(trimmed);
+	const clean = decoded ? sanitizeSvgMarkup(decoded) : "";
+	if (clean) data.attrValue = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(clean)}`;
+	else data.keepAttr = false;
+}
+
 let renderedSanitizer: typeof DOMPurify | undefined;
 
 /** A sanitiser of the rendered documents' own: the rule above is a hook, and a hook on the shared one would run for every other caller of it. */
@@ -309,6 +1108,7 @@ function sanitizer(): typeof DOMPurify {
 				if (!renderedKeepsElement(data.tagName, type)) node.parentNode?.removeChild(node);
 			});
 			renderedSanitizer.addHook("uponSanitizeAttribute", (_node, data) => renderedKeepsStyle(data));
+			renderedSanitizer.addHook("uponSanitizeAttribute", (_node, data) => renderedKeepsSvgDataSrc(data));
 		}
 	}
 	return renderedSanitizer;
@@ -329,6 +1129,10 @@ export function clickedLink(target: unknown, within?: unknown): string | null {
 	let el: Element | null = !from ? null : from.nodeType === 1 ? (from as Element) : (from.parentElement ?? null);
 	for (; el && el !== within; el = el.parentElement) {
 		if (el.localName === "a" || el.localName === "area") return el.getAttribute("href") ?? el.getAttribute("xlink:href") ?? "";
+		if (el.namespaceURI === "http://www.w3.org/1998/Math/MathML") {
+			const mathHref = el.getAttribute("href") ?? el.getAttribute("xlink:href");
+			if (mathHref !== null) return mathHref;
+		}
 	}
 	return null;
 }

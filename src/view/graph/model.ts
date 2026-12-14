@@ -654,8 +654,23 @@ export function computeImpactAnalysis(graph: Graph, seedNodeIds: string[], maxHo
 	};
 }
 
+function sanitizeMdLine(raw: string): string {
+	return String(raw ?? "").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
 function escapeMdCell(raw: string): string {
-	return raw.replace(/\r?\n/g, " ").replace(/\s+/g, " ").replace(/\|/g, "\\|").trim();
+	return sanitizeMdLine(raw).replace(/\|/g, "\\|");
+}
+
+function formatMdInlineCode(raw: string, escapePipes = false): string {
+	const clean = escapePipes ? escapeMdCell(raw) : sanitizeMdLine(raw);
+	let maxTicks = 0;
+	for (const m of clean.matchAll(/`+/g)) {
+		if (m[0].length > maxTicks) maxTicks = m[0].length;
+	}
+	const fence = "`".repeat(maxTicks + 1);
+	const pad = clean.startsWith("`") || clean.endsWith("`") ? " " : "";
+	return `${fence}${pad}${clean}${pad}${fence}`;
 }
 
 function clipMdText(raw: string, max: number): string {
@@ -667,20 +682,22 @@ function formatImpactTargetCell(node: Pick<ListedProc, "name" | "path">): string
 	const file = node.path ? node.path.split(/[\\/]/).pop() ?? node.path : "";
 	const name = escapeMdCell(node.name);
 	const cleanFile = escapeMdCell(file);
+	const codeName = formatMdInlineCode(node.name, true);
+	const withFile = cleanFile && cleanFile.toLowerCase() !== name.toLowerCase() ? `${codeName} (${cleanFile})` : codeName;
+	if (withFile.length <= 98) return withFile;
 	const plain = cleanFile && cleanFile.toLowerCase() !== name.toLowerCase() ? `${name} (${cleanFile})` : name;
-	if (plain.length > 94) return clipMdText(plain, 94);
-	return cleanFile && cleanFile.toLowerCase() !== name.toLowerCase() ? `\`${name}\` (${cleanFile})` : `\`${name}\``;
+	return clipMdText(plain, 94);
 }
 
-const IMPACT_KIND_LABEL: Record<ListedProc["kind"], string> = {
+const IMPACT_KIND_LABEL: Record<string, string> = Object.assign(Object.create(null), {
 	procedure: "Procedure",
 	datasource: "Data source",
 	unresolved: "Unresolved",
 	top: "Top level",
 	class: "Class",
-};
+});
 
-const DOC_GROUP_LABEL: Record<string, string> = {
+const DOC_GROUP_LABEL: Record<string, string> = Object.assign(Object.create(null), {
 	tickets: "Ticket",
 	specs: "Spec",
 	plans: "Plan",
@@ -689,20 +706,21 @@ const DOC_GROUP_LABEL: Record<string, string> = {
 	registries: "Registry",
 	docs: "Doc",
 	project: "Project",
-};
+});
 
 /**
  * Formats an `ImpactReport` into crisp, ADR 0008-compliant Markdown
  * (every table has <= 4 columns, headings <= 16 chars, non-last cells <= 20 chars, last cell <= 100 chars).
  */
 export function formatImpactMarkdown(analysis: ImpactReport): string {
-	const target =
+	const rawTarget =
 		analysis.targetLabel?.trim() ||
 		(analysis.seeds.length === 1
 			? analysis.seeds[0]!.name
 			: analysis.seedScripts.length === 1
 				? analysis.seedScripts[0]!.split(/[\\/]/).pop() ?? analysis.seedScripts[0]!
 				: `${analysis.seedScripts.length} scripts`);
+	const target = sanitizeMdLine(rawTarget);
 
 	const lines: string[] = [
 		`## Impact Analysis: ${target}`,
@@ -732,7 +750,7 @@ export function formatImpactMarkdown(analysis: ImpactReport): string {
 	} else {
 		lines.push("| Hop | Kind | Target |", "| --- | --- | --- |");
 		for (const n of downAll) {
-			const kind = IMPACT_KIND_LABEL[n.kind] ?? "Procedure";
+			const kind = Object.hasOwn(IMPACT_KIND_LABEL, n.kind) ? IMPACT_KIND_LABEL[n.kind]! : "Procedure";
 			lines.push(`| ${n.hop} | ${kind} | ${formatImpactTargetCell(n)} |`);
 		}
 	}
@@ -742,7 +760,8 @@ export function formatImpactMarkdown(analysis: ImpactReport): string {
 		lines.push("None referenced.");
 	} else {
 		for (const t of analysis.schemaTables) {
-			lines.push(`- \`${t.name}\`${t.path ? ` (${t.path})` : ""}`);
+			const cleanPath = t.path ? sanitizeMdLine(t.path) : "";
+			lines.push(`- ${formatMdInlineCode(t.name)}${cleanPath ? ` (${cleanPath})` : ""}`);
 		}
 	}
 
@@ -752,7 +771,8 @@ export function formatImpactMarkdown(analysis: ImpactReport): string {
 	} else {
 		lines.push("| Kind | Document |", "| --- | --- |");
 		for (const doc of analysis.governingDocs) {
-			const kind = clipMdText(escapeMdCell(DOC_GROUP_LABEL[doc.group] ?? doc.group ?? "Doc"), 18);
+			const groupLabel = Object.hasOwn(DOC_GROUP_LABEL, doc.group) ? DOC_GROUP_LABEL[doc.group]! : (doc.group ?? "Doc");
+			const kind = clipMdText(escapeMdCell(groupLabel), 18);
 			const desc = clipMdText(escapeMdCell(doc.reason ? `${doc.label} (${doc.reason})` : doc.label), 94);
 			lines.push(`| ${kind} | ${desc} |`);
 		}
@@ -763,7 +783,7 @@ export function formatImpactMarkdown(analysis: ImpactReport): string {
 		lines.push("None linked.");
 	} else {
 		for (const ts of analysis.testScripts) {
-			lines.push(`- \`${ts}\``);
+			lines.push(`- ${formatMdInlineCode(ts)}`);
 		}
 	}
 

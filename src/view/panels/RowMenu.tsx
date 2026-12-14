@@ -354,6 +354,7 @@ export function RowMenu() {
 				}
 				if (menu.keep) {
 					const onWindowKey = (e: KeyboardEvent) => {
+						if (e.isComposing || e.keyCode === 229) return;
 						const used = () => (e.preventDefault(), e.stopPropagation());
 						const res = stepKeptMenuKey(
 							e.key,
@@ -427,6 +428,7 @@ export function RowMenu() {
 				}
 
 				const onPanelKeyDown = (depth: number, entries: ResolvedMenuEntry[], e: KeyboardEvent & { currentTarget: HTMLDivElement }) => {
+					if (e.isComposing || e.keyCode === 229) return;
 					const items = [...e.currentTarget.querySelectorAll<HTMLButtonElement>("[role=menuitem]:not(:disabled), [role=menuitemcheckbox]:not(:disabled)")];
 					const active = document.activeElement as HTMLButtonElement | null;
 					const at = active ? items.indexOf(active) : -1;

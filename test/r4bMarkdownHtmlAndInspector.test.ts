@@ -858,13 +858,13 @@ describe("Round 4B — MarkdownInspector.tsx source-level regression invariants"
 		expect(saveIdx).toBeGreaterThan(pushEditIdx);
 		expect(fnBody).toContain("computeMinimalTextChange");
 		expect(fnBody).toContain("canonical(forPath) !== origPath");
-		expect(fnBody).toContain("if (path() !== origPath || workspaceKey() !== startWs) return;");
+		expect(fnBody).toContain("if (path() !== origPath || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;");
 	});
 
 	test("hoverFileButton guards async preview with monotonic hoverSeq across cancel, hide, path switch & cleanup", () => {
 		expect(inspectorSrc).toContain("let hoverSeq = 0;");
 		expect(inspectorSrc).toContain("const seq = ++hoverSeq;");
-		expect(inspectorSrc).toContain("if (seq !== hoverSeq || !preview) return;");
+		expect(inspectorSrc).toContain("if (seq !== hoverSeq || workspaceResetEpoch() !== startEpoch || !preview) return;");
 		expect(inspectorSrc).toMatch(/const cancelHover = \(\) => \{\s*hoverSeq\+\+;/);
 		expect(inspectorSrc).toMatch(/const scheduleHideHover = \(\) => \{\s*hoverSeq\+\+;/);
 	});
@@ -873,12 +873,12 @@ describe("Round 4B — MarkdownInspector.tsx source-level regression invariants"
 		const scalarMatch = /const editScalarPropertyInteractive = async[\s\S]*?\n\t\};/.exec(inspectorSrc);
 		expect(scalarMatch).not.toBeNull();
 		expect(scalarMatch![0]).toContain("const origPath = path();");
-		expect(scalarMatch![0]).toContain("if (path() !== origPath || isRead()) return;");
+		expect(scalarMatch![0]).toContain("if (workspaceResetEpoch() !== startEpoch || path() !== origPath || isRead()) return;");
 
 		const addMatch = /const addPropertyValueInteractive = async[\s\S]*?\n\t\};/.exec(inspectorSrc);
 		expect(addMatch).not.toBeNull();
 		expect(addMatch![0]).toContain("const origPath = path();");
-		expect(addMatch![0]).toContain("if (!val || path() !== origPath || isRead()) return;");
+		expect(addMatch![0]).toContain("if (!val || workspaceResetEpoch() !== startEpoch || path() !== origPath || isRead()) return;");
 		expect(addMatch![0]).toContain("hasUnclosedFrontMatter(cur)");
 		expect(addMatch![0]).toContain("addToFrontMatterList(cur, key, val)");
 	});

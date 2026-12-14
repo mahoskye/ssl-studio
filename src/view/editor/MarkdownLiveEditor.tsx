@@ -26,6 +26,7 @@ import { gitRepos, gitStatus, gitVersion } from "../git";
 import { backend } from "../backend";
 import { choose } from "../dialogs";
 import { Icon } from "../Icon";
+import { displayKeyForPlatform, isMacPlatform, shellKeysLabel } from "../keys";
 import { Modal, modalOpen } from "../modal";
 import { noteCursor } from "../navigation";
 import {
@@ -59,6 +60,7 @@ import {
 	state,
 	takeReveal,
 	workspaceKey,
+	workspaceResetEpoch,
 } from "../state";
 import { shouldPreserveExternalFocusOnMount } from "../shellEffects";
 import { createWithText, insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate } from "../templater";
@@ -136,6 +138,11 @@ function safeDecodeFragment(raw: string): string {
 export function selShortcutTitle(label: string, commandId: string): string {
 	const keys = markdownKeysLabel(commandId);
 	return keys ? `${label} (${keys})` : label;
+}
+
+/** True only for non-composing Read-mode `Ctrl+F` / `Cmd+F` (never hijacks `Ctrl+Shift+F` global search, MD-C3-D8). */
+export function shouldOpenReadFind(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "isComposing" | "keyCode">, isRead: boolean): boolean {
+	return !e.isComposing && e.keyCode !== 229 && isRead && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f";
 }
 
 type HoverCardState = HoverPreviewData & {
@@ -614,7 +621,9 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 
 	// --- Navigation, Link Following, Checkbox Toggling & Note Creation -------
 	const followHeadingInFile = async (targetPath: string, heading: string) => {
+		const startEpoch = workspaceResetEpoch();
 		const content = await readFileText(targetPath);
+		if (workspaceResetEpoch() !== startEpoch) return;
 		const line = findHeadingLine(content, heading);
 		if (canonical(targetPath) === props.path && line) {
 			jumpToLine(line);
@@ -670,15 +679,16 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			return;
 		}
 		const startWs = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const picked = await choose(`No note named “${parsed.name}” exists yet. Create ${relativeTo(ownerRoot, dest)}?`, ["Create note"]);
-		if (picked !== "Create note" || workspaceKey() !== startWs) return;
+		if (picked !== "Create note" || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 		if (isPathReadOnly(dest)) {
 			notify("Cannot create a note inside a read-only workspace folder.", "error");
 			return;
 		}
 		try {
 			await createWithText(backend, dest, `# ${parsed.name.replace(/\.md$/i, "")}\n\n`);
-			if (workspaceKey() !== startWs) return;
+			if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 			setState((s) => {
 				s.treeVersion += 1;
 			});
@@ -845,8 +855,9 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		clearTimeout(hideTimer);
 		clearTimeout(hoverTimer);
 		const seq = ++hoverSeq;
+		const startEpoch = workspaceResetEpoch();
 		hoverTimer = setTimeout(async () => {
-			if (seq !== hoverSeq || !target.anchor.isConnected || !cmView) return;
+			if (seq !== hoverSeq || workspaceResetEpoch() !== startEpoch || !target.anchor.isConnected || !cmView) return;
 			const resolved = resolveHoverPath(target);
 			if (!resolved) return;
 			const preview = await buildHoverPreview(resolved.path, {
@@ -854,7 +865,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				line: resolved.line,
 				ticket: resolved.ticket,
 			});
-			if (!preview || seq !== hoverSeq || !target.anchor.isConnected || !cmView) return;
+			if (!preview || seq !== hoverSeq || workspaceResetEpoch() !== startEpoch || !target.anchor.isConnected || !cmView) return;
 			const rect = target.anchor.getBoundingClientRect();
 			openMeasuredHoverCard(preview, rect, resolved.path);
 		}, 320);
@@ -1024,16 +1035,18 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 
 	const formatCodeBlockAt = async (lineNumber: number): Promise<"changed" | "unchanged" | "error"> => {
 		if (!cmView || isRead()) return "error";
+		const startEpoch = workspaceResetEpoch();
 		const docText = cmView.state.doc.toString();
 		const fence = fenceAtLine(docText, lineNumber);
 		if (!fence || fence.bodyStartLine > fence.bodyEndLine) return "unchanged";
 		const res = await formatCodeFence(fence, props.path, "\n");
+		if (workspaceResetEpoch() !== startEpoch) return "unchanged";
 		if (!res.ok) {
 			notify(`Could not format ${fence.rawLang || "code"} block: ${res.error}`, "error");
 			return "error";
 		}
 		if (!res.changed) return "unchanged";
-		if (!cmView || cmView.state.doc.toString() !== docText) return "unchanged";
+		if (!cmView || isRead() || cmView.state.doc.toString() !== docText) return "unchanged";
 		const from = cmView.state.doc.line(fence.bodyStartLine).from;
 		const to = cmView.state.doc.line(fence.bodyEndLine).to;
 		cmView.dispatch({
@@ -1055,6 +1068,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		const inFolder = Boolean(state.workspace && isInsideWorkspace(props.path));
 		const box = hostEl.getBoundingClientRect();
 		const at = e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : { x: box.left + 24, y: box.top + 24 };
+
+		const mac = isMacPlatform();
+		const platKey = (k: string) => displayKeyForPlatform(k, mac);
+		const shellKey = (id: string) => shellKeysLabel(id, state.settings.keys, mac) || undefined;
 
 		if (isRead()) {
 			const selection = window.getSelection();
@@ -1080,22 +1097,23 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			const NAME = "Copy file name";
 			const SHOW = "Show in the Explorer";
 			const items: RowMenuEntry[] = [
-				...(words.trim() ? [{ label: COPY, value: COPY, keys: "Ctrl+C" }] : []),
+				...(words.trim() ? [{ label: COPY, value: COPY, keys: platKey("ctrl+c") }] : []),
 				...(linkEl ? [OPEN, COPY_LINK] : []),
 				...(targetHeading ? [COPY_HEADING_LINK] : []),
 				"separator",
-				{ label: FIND_DOC, value: FIND_DOC, keys: "Ctrl+F" },
+				{ label: FIND_DOC, value: FIND_DOC, keys: platKey("ctrl+f") },
 				PRINT_PDF,
 				"separator",
-				...(!isReadOnlyFile() ? [{ label: EDIT, value: EDIT, keys: "Ctrl+E" }] : []),
+				...(!isReadOnlyFile() ? [{ label: EDIT, value: EDIT, keys: shellKey("toggle-markdown-mode") }] : []),
 				TO_SOURCE,
 				"separator",
 				...submenuOrInline("Copy path", [PATH, ...(inFolder ? [RELATIVE] : []), NAME]),
 				...(inFolder ? [SHOW] : []),
 			];
 			const startWs = workspaceKey();
+			const startEpoch = workspaceResetEpoch();
 			const picked = await chooseFromMenu(`Actions for ${baseName(props.path)}`, items, at);
-			if (!picked || workspaceKey() !== startWs) return;
+			if (!picked || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 			const { copyPath, copyText } = await import("../commands");
 			if (picked === COPY) await copyText(words, "Copied the selected text.");
 			else if (picked === OPEN && linkEl) {
@@ -1190,13 +1208,13 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			"separator",
 			...(hasSelection
 				? [
-						{ label: CUT, value: CUT, keys: "Ctrl+X" },
-						{ label: COPY, value: COPY, keys: "Ctrl+C" },
+						{ label: CUT, value: CUT, keys: platKey("ctrl+x") },
+						{ label: COPY, value: COPY, keys: platKey("ctrl+c") },
 					]
 				: []),
-			{ label: PASTE, value: PASTE, keys: "Ctrl+V" },
-			{ label: PASTE_PLAIN, value: PASTE_PLAIN, keys: "Ctrl+Shift+V" },
-			{ label: SELECT_ALL, value: SELECT_ALL, keys: "Ctrl+A" },
+			{ label: PASTE, value: PASTE, keys: platKey("ctrl+v") },
+			{ label: PASTE_PLAIN, value: PASTE_PLAIN, keys: platKey("ctrl+shift+v") },
+			{ label: SELECT_ALL, value: SELECT_ALL, keys: platKey("ctrl+a") },
 			"separator",
 			{
 				label: "Format",
@@ -1223,14 +1241,14 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 					EDIT_YAML,
 				],
 			},
-			{ label: FORMAT_DOC, value: FORMAT_DOC, keys: "Ctrl+Shift+I" },
+			{ label: FORMAT_DOC, value: FORMAT_DOC, keys: shellKey("format") },
 			"separator",
 			ASK_AGENT,
 			"separator",
 			{
 				label: "View",
 				children: [
-					{ label: TO_READ, value: TO_READ, keys: "Ctrl+E" },
+					{ label: TO_READ, value: TO_READ, keys: shellKey("toggle-markdown-mode") },
 					TO_SOURCE,
 				],
 			},
@@ -1239,8 +1257,9 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		];
 
 		const startWs = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const picked = await chooseFromMenu(`Actions for ${baseName(props.path)}`, items, at);
-		if (!picked || !cmView || workspaceKey() !== startWs) return;
+		if (!picked || !cmView || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 
 		if (picked === FIX_BROKEN && brokenHit?.instead) {
 			if (isRead() || isReadOnlyFile()) {
@@ -1268,7 +1287,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				} else {
 					await backend.create(missingTargetPath, "file");
 				}
-				if (workspaceKey() !== startWs) return;
+				if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 				setState((s) => {
 					s.treeVersion += 1;
 				});
@@ -1659,15 +1678,20 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 						}
 						const startRoot = state.workspace?.root;
 						const startWs = workspaceKey();
+						const startEpoch = workspaceResetEpoch();
 						if (!startRoot) return;
 						const { ask } = await import("../dialogs");
 						const { slug, snippetTemplate } = await import("../../shared/projectDocs");
 						const title = (await ask(`Save ${lang.toUpperCase()} snippet to docs/knowledge/snippets/ as`))?.trim();
 						if (!title || !slug(title) || !state.workspace || !state.project) return;
-						if (state.workspace.root !== startRoot || workspaceKey() !== startWs) return;
+						if (state.workspace.root !== startRoot || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 						const ext = lang === "sql" ? "sql" : "ssl";
-						const docsParts = state.project.docs.split(/[\\/]/).filter((p) => p && p !== ".");
+						const docsParts = state.project.docs.split(/[\\/]/).filter((p) => p && p !== "." && p !== "..");
 						const dest = joinPath(state.workspace.root, ...docsParts, DOC_FOLDERS.knowledge, "snippets", `${slug(title)}.${ext}`);
+						if (!isInside(state.workspace.root, dest)) {
+							notify("Snippet path must stay inside the workspace.", "error");
+							return;
+						}
 						if (isPathReadOnly(dest)) {
 							notify("Cannot save a snippet inside a read-only workspace folder.", "error");
 							return;
@@ -1675,7 +1699,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 						const header = snippetTemplate({ title, language: ext });
 						try {
 							await createWithText(backend, dest, `${header.replace(/\n*$/, "\n\n")}${code}\n`);
-							if (state.workspace?.root !== startRoot || workspaceKey() !== startWs) return;
+							if (state.workspace?.root !== startRoot || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 							setState((s) => {
 								s.treeVersion += 1;
 							});
@@ -1844,6 +1868,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		});
 
 		const onKeyDownGlobal = (e: KeyboardEvent) => {
+			if (e.isComposing || e.keyCode === 229) return;
 			if (modalOpen()) return;
 			if (e.key === "Escape" && selBubble()) {
 				setSelBubble(null);
@@ -2005,13 +2030,18 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 				return;
 			}
 			let stale = false;
+			const startEpoch = workspaceResetEpoch();
 			backend.gitBase(path, "index").then(
 				(baseText) => {
-					if (stale) return;
+					if (stale || workspaceResetEpoch() !== startEpoch) return;
 					gitBaseLines = baseText === null ? null : baseText.split(/\r?\n/);
 					redrawGitMarks();
 				},
-				() => {},
+				() => {
+					if (stale || workspaceResetEpoch() !== startEpoch) return;
+					gitBaseLines = null;
+					redrawGitMarks();
+				},
 			);
 			return () => {
 				stale = true;
@@ -2081,7 +2111,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			onFocusOut={() => readAssist.scheduleReadAssistDeferred()}
 			onContextMenu={(e) => void onContextMenu(e)}
 			onKeyDown={(e) => {
-				if (isRead() && (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f" && cmView) {
+				if (shouldOpenReadFind(e, isRead()) && cmView) {
 					e.preventDefault();
 					openSearchPanel(cmView);
 				}

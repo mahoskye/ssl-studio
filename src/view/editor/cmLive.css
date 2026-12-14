@@ -204,6 +204,25 @@
 	justify-content: safe center;
 }
 
+.cm-md-mermaid-stage.is-error {
+	flex-direction: column;
+	align-items: stretch;
+	justify-content: flex-start;
+	gap: var(--space-2);
+}
+
+.cm-md-mermaid-stage.is-error pre {
+	margin: 0;
+	max-width: 100%;
+	overflow-x: auto;
+	padding: var(--space-2) var(--space-3);
+	border-radius: var(--radius-sm);
+	background: color-mix(in srgb, var(--editor-fg, var(--fg)) 4%, transparent);
+	font-family: var(--code-font);
+	font-size: var(--text-sm);
+	line-height: 1.45;
+}
+
 .cm-md-mermaid-stage svg {
 	max-width: 100%;
 	height: auto;
@@ -217,8 +236,8 @@
 
 .cm-md-mermaid-error {
 	font-size: var(--text-sm);
-	color: var(--error);
-	margin-bottom: var(--space-2);
+	color: var(--editor-error, var(--error));
+	overflow-wrap: anywhere;
 }
 
 /* Note / section transclusion embeds (`![[doc]]`, `![[doc#Heading]]`) */

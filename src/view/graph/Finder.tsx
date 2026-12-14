@@ -240,6 +240,7 @@ export function Finder(props: {
 					onInput={(e) => (setText(e.currentTarget.value), setAt(0))}
 					onBlur={() => (setText(""), setOpen(false))}
 					onKeyDown={(e) => {
+						if (e.isComposing || e.keyCode === 229) return;
 						const list = found();
 						if (e.key === "ArrowDown" || e.key === "ArrowUp") {
 							e.preventDefault();

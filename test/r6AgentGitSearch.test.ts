@@ -187,7 +187,7 @@ describe("Wave 2 — Capture-phase keybinding guards & Round 6 MenuBar / Command
 
 	test("registers all Round 6 commands in commands.ts and exposes required doc/git/plan entries in MENU_BAR", () => {
 		const cmdSource = readFileSync(join(import.meta.dir, "../src/view/commands.ts"), "utf8");
-		const registeredIds = new Set([...cmdSource.matchAll(/\{ id: "([a-z0-9-]+)"/g)].map((m) => m[1]!));
+		const registeredIds = new Set([...cmdSource.matchAll(/\{\s*id:\s*"([a-z0-9-]+)"/g)].map((m) => m[1]!));
 
 		const requiredCommands = [
 			"record-doc-approval",

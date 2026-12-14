@@ -21,12 +21,13 @@ import { Minimap, type MapBox } from "../graph/Minimap";
 import { pictureName, savePicture } from "../graph/picture";
 import { Icon } from "../Icon";
 import { ICON } from "../icons";
+import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { diagnostics } from "../lsp/session";
 import { Menu, type MenuItem } from "../Menu";
 import { showPanel } from "../panels/registry";
 import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import { docs, isMarkdown } from "../project";
-import { activePath, applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, setFolderReadOnly, setPlanMode, setState, state, workspaceKey } from "../state";
+import { activePath, applyText, canonical, documents, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, openedForALook, openFile, planMode, readOnlyFolderForPath, setFolderReadOnly, setPlanMode, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { PlanTextView } from "./PlanTextView";
 import {
 	alignPlanNodes,
@@ -43,6 +44,7 @@ import {
 	marqueeNodeIds,
 	pasteSteps,
 	planHashMatches,
+	planTargetsOf,
 	planToMermaid,
 	previewPlan,
 	syncPlanMermaidInMarkdown,
@@ -69,13 +71,13 @@ import {
 	floatBarHalfWidth,
 	edgeMidpoint,
 	fitRegionBounds,
-	KEYS,
 	labelPoint,
 	LINE,
 	MARK_WORDS,
 	nodeUnder,
 	offsetFor,
 	placeEdgeLabel,
+	planKeysForPlatform,
 	rerouteMovedEdge,
 	routeLength,
 	routeOf,
@@ -91,7 +93,7 @@ import {
 	type Sized,
 } from "./chart";
 import { recheckPlan } from "./check";
-import { driftFor, openProcedure, openReference, openScript, resolveLinkedDocPath, resolvePlanScriptPath, resolveReference } from "./drift";
+import { driftFor, movedScriptOf, openProcedure, openReference, openScript, resolveLinkedDocPath, resolvePlanScriptPath, resolveReference, workspaceResetTick } from "./drift";
 import {
 	addAfter,
 	addBranch,
@@ -135,7 +137,7 @@ import {
 } from "./model";
 import { builderRequests, registerPlanBridge, requestPlanPaletteTab, type ScheduledBuildScope } from "./planBridge";
 import "./planCanvas.css";
-import { assistOf, planAgentHandoffOptions, specPath, specState } from "./run";
+import { assistOf, createPlanDocTicker, planAgentHandoffOptions, specPath, specState } from "./run";
 import { writeTests } from "./testScript";
 
 type Box = { id: string; x: number; y: number; width: number; height: number; node?: PlanNode; lines: string[]; group?: string; memberCount?: number; pillWidth?: number };
@@ -1271,13 +1273,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				return;
 			}
 			const startWs = workspaceKey();
+			const startEpoch = untrack(workspaceResetEpoch);
 			void backend.read(full).then(
 				() => {
-					if (unmounted || workspaceKey() !== startWs) return;
+					if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 					void openFile(full);
 				},
 				() => {
-					if (unmounted || workspaceKey() !== startWs) return;
+					if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 					notify(`Linked document "${item.ref}" was not found in this workspace.`);
 				},
 			);
@@ -1295,8 +1298,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			value: `doc:${i}`,
 		}));
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const picked = await chooseFromMenu(`Linked docs for ${node.text.trim() || node.id}`, items, { x: e.clientX, y: e.clientY });
-		if (unmounted || workspaceKey() !== startWs) return;
+		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		if (picked?.startsWith("doc:")) {
 			const hit = linked[Number(picked.slice(4))];
 			if (hit) openLinkedDoc(hit);
@@ -1310,14 +1314,35 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const dir = kind === "specs" ? joinPath(root, ...docsParts, "specs") : joinPath(root, ...docsParts, "knowledge", kind);
 		return isPathReadOnly(dir);
 	};
+	const companionVersion = createPlanDocTicker(() => props.path);
 	const [planSpecState] = createAsyncQuery(
-		() => [props.path, text(), assistOf(props.path).specVersion, workspaceKey()] as const,
+		() => [props.path, text(), assistOf(props.path).specVersion, companionVersion(), workspaceKey(), workspaceResetTick()] as const,
 		([path]) => specState(path),
+	);
+	createEffect(
+		() => workspaceResetTick(),
+		() => {
+			cancelActiveDrag?.();
+			setEditing(null);
+			setLinking(null);
+			setPeeked(null);
+		},
+		{ defer: true },
 	);
 	const buildPlanDisabled = () => {
 		if (planSpecState() !== "current") return false;
 		const root = state.workspace?.root;
-		return isReadOnly() || isPrimaryReadOnly() || Boolean(root && isPathReadOnly(joinPath(root, ".ssl-studio", "plans")));
+		if (isReadOnly() || isPrimaryReadOnly()) return true;
+		if (root && isPathReadOnly(joinPath(root, ".ssl-studio", "plans"))) return true;
+		const p = plan();
+		if (root && p) {
+			const scripts = new Set<string>([...planTargetsOf(p), ...(builtOf(p)?.units.map((u) => u.script) ?? [])]);
+			for (const s of scripts) {
+				const full = resolvePlanScriptPath(root, s);
+				if (full && isPathReadOnly(full)) return true;
+			}
+		}
+		return false;
 	};
 	const writeTestsDisabled = () => {
 		const p = plan();
@@ -1326,7 +1351,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (isReadOnly() || isPrimaryReadOnly()) return true;
 		const root = state.workspace?.root;
 		const firstScript = units[0]?.script;
-		return Boolean(root && firstScript && isPathReadOnly(joinPath(root, firstScript)));
+		if (!root || !firstScript) return false;
+		const full = resolvePlanScriptPath(root, firstScript);
+		return Boolean(full && isPathReadOnly(full));
 	};
 	const notifyReadOnly = () => {
 		const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
@@ -1358,6 +1385,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			return;
 		}
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
+		const staleWs = () => unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch;
 		const mermaid = planToMermaid(p, direction());
 		const allDocs = docs().filter((d) => d.exists && !isCatalog(d));
 		const items: QuickPickOption<string>[] = [];
@@ -1383,7 +1412,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				documents.has(canonical(pairedSpec)) ||
 				Boolean(pairedDoc) ||
 				(await fileExists(pairedSpec));
-			if (unmounted || workspaceKey() !== startWs) return;
+			if (staleWs()) return;
 			if (pairedExists) {
 				pushCand(pairedSpec, `Plan doc: ${pairedDoc ? docDisplayName(pairedDoc) : baseName(pairedSpec)}`, {
 					icon: "file",
@@ -1416,7 +1445,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			placeholder: "Filter specs and tickets…",
 			items,
 		});
-		if (!pickedPath || unmounted || workspaceKey() !== startWs) return;
+		if (!pickedPath || staleWs()) return;
 		const target = { path: pickedPath };
 		if (isPathReadOnly(target.path)) {
 			const folder = readOnlyFolderForPath(target.path) ?? folderForPath(target.path);
@@ -1433,10 +1462,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		try {
 			before = openDoc ? openDoc.model.getValue() : (await backend.read(target.path)).text;
 		} catch (e: any) {
+			if (staleWs()) return;
 			notify(`Could not read ${baseName(target.path)}: ${e?.message ?? e}`, "error");
 			return;
 		}
-		if (unmounted || workspaceKey() !== startWs) return;
+		if (staleWs()) return;
 		const planLabel = baseName(props.path);
 		const next = syncPlanMermaidInMarkdown(before, mermaid, planLabel);
 		if (next === before) {
@@ -1459,18 +1489,20 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			}
 			try {
 				await backend.historyKeep(target.path).catch(() => {});
-				if (unmounted || workspaceKey() !== startWs) return;
+				if (staleWs()) return;
 				if (isPathReadOnly(target.path)) {
 					const folder = readOnlyFolderForPath(target.path) ?? folderForPath(target.path);
 					notify(`“${folder?.name ?? baseName(target.path)}” is marked read-only. Unlock the folder to sync Mermaid into it.`, "error");
 					return;
 				}
 				await backend.write(target.path, next, true);
+				if (staleWs()) return;
 				historyChanged.fire(canon);
 				setState((s) => {
 					s.treeVersion += 1;
 				});
 			} catch (e: any) {
+				if (staleWs()) return;
 				notify(`Could not update ${baseName(target.path)}: ${e?.message ?? e}`, "error");
 				return;
 			}
@@ -1507,19 +1539,21 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	const openAgentWithPrompt = async (draft: string, curPlan: Plan, extraScripts?: readonly string[]) => {
 		const startRoot = snapshot(state).workspace?.root ?? "";
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const opts = await planAgentHandoffOptions(props.path, curPlan, extraScripts);
-		if (unmounted || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
+		if (unmounted || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
-		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
+		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		openAgentWithDraft(draft, opts);
 	};
 	const runPlanBuild = async () => {
 		const startRoot = snapshot(state).workspace?.root ?? "";
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const p = plan();
 		if (!p) return;
 		const st = await specState(props.path);
-		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs) return;
+		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		if (st === "current") {
 			void startBuild(props.path);
 			return;
@@ -1541,7 +1575,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				driftItems: drift.items,
 			}),
 			p,
-			stepUnits.map((u) => drift.moved[u.name] ?? u.script),
+			stepUnits.map((u) => movedScriptOf(drift.moved, u.name) ?? u.script),
 		);
 	};
 	const runBuildStage = async (groupIdOrName: string) => {
@@ -1592,6 +1626,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	};
 	const showStepInGraph = async (node: PlanNode) => {
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		let scriptRel = "";
 		let procName: string | undefined;
 		const firstUnit = linksOf(node.id)[0];
@@ -1601,7 +1636,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			procName = firstUnit.name;
 		} else if (nodeRef) {
 			const resolved = await resolveReference(nodeRef);
-			if (unmounted || workspaceKey() !== startWs) return;
+			if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 			if (resolved) {
 				scriptRel = resolved.script;
 				procName = resolved.name;
@@ -1611,9 +1646,13 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			notify(`No code reference or built unit was found for "${node.text.trim() || node.id}".`);
 			return;
 		}
-		const fullPath = state.workspace?.root ? resolvePlanScriptPath(state.workspace.root, scriptRel) : scriptRel;
+		const fullPath = state.workspace?.root ? resolvePlanScriptPath(state.workspace.root, scriptRel) : null;
+		if (!fullPath) {
+			notify(`Script "${scriptRel}" is outside this workspace or not allowed.`, "error");
+			return;
+		}
 		const { openGraphFocusedOn } = await import("../graph/GraphView");
-		if (unmounted || workspaceKey() !== startWs) return;
+		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		openGraphFocusedOn(fullPath, procName);
 	};
 	const createDocForStep = async (kind: "questions" | "decisions" | "specs", node: PlanNode) => {
@@ -1628,8 +1667,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const p = plan();
 		if (!p) return;
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const { newSpec, promoteToKnowledge } = await import("../projectDocs");
-		if (unmounted || workspaceKey() !== startWs) return;
+		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
 		const stepLabel = node.text.trim() || node.id;
 		const nodeNotes = textOf(node.notes).trim();
@@ -1648,7 +1688,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				sourcePlan: planRel,
 			});
 		}
-		if (!createdPath || unmounted || workspaceKey() !== startWs || isReadOnly()) return;
+		if (!createdPath || unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch || isReadOnly()) return;
 		const rel = relativeTo(state.workspace?.root, createdPath).replace(/\\/g, "/");
 		const latest = plan();
 		if (!latest || !apply(addNodeDoc(latest, node.id, rel))) return;
@@ -1802,8 +1842,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const at = id ?? selected();
 		if (!p || !at) return notify("Select a step to place into a stage group.");
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const name = (await ask("Stage group name (e.g. Validation, Approval)"))?.trim();
-		if (unmounted || workspaceKey() !== startWs || isReadOnly()) return;
+		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch || isReadOnly()) return;
 		const latest = plan();
 		if (!latest) return;
 		if (name && latest.nodes.some((n) => n.id === at)) apply(setGroup(latest, at, name), at);
@@ -1815,8 +1856,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const g = p?.groups.find((x) => x.id === groupId);
 		if (!p || !g) return;
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const next = await ask("Rename stage (leave empty to ungroup)", g.name);
-		if (unmounted || workspaceKey() !== startWs || isReadOnly()) return;
+		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch || isReadOnly()) return;
 		const latest = plan();
 		if (!latest) return;
 		const curGroup = latest.groups.find((x) => x.id === groupId);
@@ -1917,9 +1959,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const p = plan();
 		if (!p) return;
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const button = !e || e.detail > 0 ? null : (e.currentTarget as HTMLElement);
 		const ref = (await ask("Procedure, script or data source this calls"))?.trim();
-		if (unmounted || workspaceKey() !== startWs || isReadOnly()) return;
+		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch || isReadOnly()) return;
 		const latest = plan();
 		if (!latest) return;
 		if (ref) applyEdit(addCall(latest, ref, afterId ?? selected() ?? undefined));
@@ -1978,6 +2021,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	};
 
 	const onKey = (e: KeyboardEvent) => {
+		if (e.isComposing || e.keyCode === 229) return;
 		if (editing() || e.target !== canvas) return;
 		const mod = e.ctrlKey || e.metaKey;
 		const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
@@ -2483,7 +2527,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			...(n.kind === "decision" ? [{ label: TO_STEP, value: TO_STEP, disabled: ro }] : []),
 			...(n.kind !== "decision" && canDup ? [{ label: TO_DECISION, value: TO_DECISION, disabled: ro }] : []),
 			{ label: STAGE, value: STAGE, disabled: ro },
-			...(canDup ? [{ label: DUP, value: DUP, disabled: ro }, { label: COPY, value: COPY, keys: "Ctrl+C" }] : []),
+			...(canDup ? [{ label: DUP, value: DUP, disabled: ro }, { label: COPY, value: COPY, keys: displayKeyForPlatform("ctrl+c", isMacPlatform()) }] : []),
 			...alignGroup,
 			...(hasOffset ? [{ label: RESET_POS, value: RESET_POS, keys: "R", disabled: ro }] : []),
 		];
@@ -2527,8 +2571,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			{ label: DEL, value: DEL, keys: "Del", danger: true, disabled: ro },
 		];
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const picked = await chooseFromMenu(`Actions for ${n.text || n.kind}`, items, { x: e.clientX, y: e.clientY });
-		if (unmounted || workspaceKey() !== startWs) return;
+		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		if (!picked) return refocus();
 		if (handleAlignChoice(picked)) return;
 		if (picked === EDIT) beginInlineEdit({ node: n.id });
@@ -2578,8 +2623,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			{ label: DEL, value: DEL, keys: "Del", danger: true, disabled: ro },
 		];
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const picked = await chooseFromMenu("Actions for connection", items, { x: e.clientX, y: e.clientY });
-		if (unmounted || workspaceKey() !== startWs) return;
+		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		if (!picked) return refocus();
 		if (picked === LABEL) beginInlineEdit({ from: line.from, to: line.to });
 		else if (picked === INSERT) insertBetween(line.from, line.to);
@@ -2608,8 +2654,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			BUILD_STAGE,
 		];
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const picked = await chooseFromMenu(`Stage ${groupName}`, items, { x: e.clientX, y: e.clientY });
-		if (unmounted || workspaceKey() !== startWs) return;
+		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		if (picked === RENAME) void renameStageAsk(groupId);
 		else if (picked === COLOR) cycleRegionColor(groupName, 1);
 		else if (picked === RESET_STAGE) resetGroupPos(groupId);
@@ -2642,13 +2689,14 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			? docs().find((d) => d.group === "tickets" && d.exists && d.ticket?.toLowerCase() === ticketVal.toLowerCase()) ?? null
 			: null;
 		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const specFile = specPath(props.path);
 		const hasSpec =
 			specFile !== props.path &&
 			(documents.has(canonical(specFile)) ||
 				docs().some((d) => d.exists && canonical(d.path) === canonical(specFile)) ||
 				(await fileExists(specFile)));
-		if (unmounted || workspaceKey() !== startWs) return;
+		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		const docItems: RowMenuEntry[] = [
 			...(ticketDoc ? [OPEN_TICKET] : []),
 			...(hasSpec ? [OPEN_SPEC] : []),
@@ -2658,7 +2706,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const items: RowMenuEntry[] = [
 			{ label: ADD_STEP, value: ADD_STEP, disabled: ro },
 			{ label: ADD_DECISION, value: ADD_DECISION, disabled: ro },
-			...(hasCopiedSteps() ? [{ label: PASTE, value: PASTE, keys: "Ctrl+V", disabled: ro }] : []),
+			...(hasCopiedSteps() ? [{ label: PASTE, value: PASTE, keys: displayKeyForPlatform("ctrl+v", isMacPlatform()), disabled: ro }] : []),
 			...alignGroup,
 			"separator",
 			{ label: BUILD_PLAN, value: BUILD_PLAN, disabled: buildPlanDisabled() },
@@ -2682,7 +2730,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			},
 		];
 		const picked = await chooseFromMenu("Flowchart actions", items, { x: e.clientX, y: e.clientY });
-		if (unmounted || workspaceKey() !== startWs) return;
+		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		if (!picked) return;
 		if (handleAlignChoice(picked)) return;
 		if (picked === ADD_STEP) addNext();
@@ -3157,6 +3205,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		<div
 			class={["plan", { compact: compact(), tight: tight() }]}
 			onKeyDown={(e) => {
+				if (e.isComposing || e.keyCode === 229) return;
 				if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
 					e.preventDefault();
 					e.stopPropagation();
@@ -3188,7 +3237,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 							where: curPlan().groups.find((g) => g.id === n.group)?.name ?? (n.kind === "call" ? "step" : n.kind),
 						}))}
 						label="Find a step by its words and select it"
-						title="Type part of a step's words to jump right to it (Ctrl+F)"
+						title={`Type part of a step's words to jump right to it (${displayKeyForPlatform("ctrl+f", isMacPlatform())})`}
 						placeholder="Find a step…"
 						none={(typed) => `No step has “${typed}” in its words.`}
 						onChoose={goTo}
@@ -3206,8 +3255,9 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 								const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
 								if (!folder) return;
 								const startWs = workspaceKey();
+								const startEpoch = untrack(workspaceResetEpoch);
 								void choose(`Unlock “${folder.name}” so files inside it can be edited?`, ["Make Writable"]).then((ans) => {
-									if (unmounted || workspaceKey() !== startWs) return;
+									if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 									if (ans === "Make Writable") void setFolderReadOnly(folder.path, false);
 								});
 							}}
@@ -3868,7 +3918,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 																		mark() ? MARK_WORDS[mark()!] : "",
 																		changedOnly().has(nid) && mark() !== "changed" ? MARK_WORDS.changed : "",
 																		...(trouble() ?? []),
-																		linksOf(nid).length > 0 || textOf(node().ref).trim() ? "Code linked — expand Implementation in Palette or Ctrl+click to inspect." : "",
+																		linksOf(nid).length > 0 || textOf(node().ref).trim() ? `Code linked — expand Implementation in Palette or ${isMacPlatform() ? "Cmd" : "Ctrl"}+click to inspect.` : "",
 																	]
 																		.filter(Boolean)
 																		.join("\n")}
@@ -4173,7 +4223,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 													<button type="button" title="Zoom to Selection (Shift+2)" onClick={() => (zoomToSelection(), refocus())}>
 														<Icon name="zoom-in" />
 													</button>
-													<button type="button" title="Copy selected steps (Ctrl+C)" onClick={() => (copySelection(), refocus())}>
+													<button type="button" title={`Copy selected steps (${displayKeyForPlatform("ctrl+c", isMacPlatform())})`} onClick={() => (copySelection(), refocus())}>
 														<Icon name="copy" />
 													</button>
 													<button type="button" class="danger" disabled={isReadOnly()} title={`Delete ${mb().count} selected steps (Del)`} onClick={() => (remove(), refocus())}>
@@ -4416,7 +4466,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 						<Show when={keysOpen()}>
 							<div class="plan-keys" id={keysId} role="group" aria-label="The chart's keys">
 								<dl>
-									<For each={KEYS}>
+									<For each={planKeysForPlatform()}>
 										{([keys, what]) => (
 											<>
 												<dt>{keys}</dt>

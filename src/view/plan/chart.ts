@@ -3,6 +3,7 @@
 // which edges are loops, what ELK is asked to lay out, where an edge meets a
 // decision's diamond and carries its label, which way out comes next, and what
 // a node or an edge is called when it is announced. Nothing here reads SSL.
+import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import type { Measure, Point, Rect, Size } from "../graph/canvas";
 import type { NodeKind, Plan, PlanEdge, PlanGroup, PlanNode, PlanOffset, RouteOffsets } from "./model";
 
@@ -1088,3 +1089,9 @@ export const KEYS: readonly (readonly [keys: string, what: string])[] = [
 	["Esc", "Cancel, then clear the selection"],
 	["?", "Show or hide this list"],
 ];
+
+/** Platform-formatted chart key list (renders `Cmd+Z, Cmd+Y` on macOS and `Ctrl+Z, Ctrl+Y` on Linux/Windows; C3-Q1). */
+export function planKeysForPlatform(mac = isMacPlatform()): readonly (readonly [keys: string, what: string])[] {
+	const undoRedo = `${displayKeyForPlatform("ctrl+z", mac)}, ${displayKeyForPlatform("ctrl+y", mac)}`;
+	return KEYS.map(([keys, what]) => (keys === "Ctrl+Z, Ctrl+Y" ? ([undoRedo, what] as const) : ([keys, what] as const)));
+}

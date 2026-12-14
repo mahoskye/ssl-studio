@@ -14,6 +14,9 @@ export type Built = { units: BuiltUnit[]; nodes: Record<string, string>; tests?:
 const isObject = (v: unknown): v is Record<string, any> => typeof v === "object" && v !== null && !Array.isArray(v);
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((s): s is string => typeof s === "string") : []);
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+const safeStringMap = (): Record<string, string> => Object.create(null) as Record<string, string>;
+const ownString = (map: Record<string, unknown> | undefined | null, key: string): string | undefined =>
+	map && Object.prototype.hasOwnProperty.call(map, key) && typeof map[key] === "string" ? (map[key] as string) : undefined;
 
 /** What the plan says is built, if anything. A hand edit that no longer reads counts as nothing built. */
 export function builtOf(plan: Plan): Built | null {
@@ -34,8 +37,12 @@ export function builtOf(plan: Plan): Built | null {
 			? { script: raw.tests.script, hash: typeof raw.tests.hash === "string" ? raw.tests.hash : "" }
 			: undefined;
 	if (!units.length && !tests) return null;
+	const nodes = safeStringMap();
+	for (const [id, print] of Object.entries(raw.nodes)) {
+		if (typeof print === "string") nodes[id] = print;
+	}
 	const { tests: _rawTests, ...rest } = raw;
-	return { ...rest, units, nodes: raw.nodes, ...(tests ? { tests } : {}) } as Built;
+	return { ...rest, units, nodes, ...(tests ? { tests } : {}) } as Built;
 }
 
 /**
@@ -49,7 +56,11 @@ export function nodePrint(plan: Plan, id: string): string {
 }
 
 /** Every node of a plan as a build sees it, by id: what a run keeps of the plan it is begun from (`BuildRun.prints`). */
-export const nodePrints = (plan: Plan): Record<string, string> => Object.fromEntries(plan.nodes.map((n) => [n.id, nodePrint(plan, n.id)]));
+export const nodePrints = (plan: Plan): Record<string, string> => {
+	const out = safeStringMap();
+	for (const n of plan.nodes) out[n.id] = nodePrint(plan, n.id);
+	return out;
+};
 
 /**
  * The nodes a run's code was built from, each as it stood then: the prints the run keeps. A run with none, made
@@ -74,8 +85,13 @@ export function changesSince(plan: Plan): Changes {
 	if (!built) return NONE;
 	const ids = new Set(plan.nodes.map((n) => n.id));
 	return {
-		changed: plan.nodes.filter((n) => built.nodes[n.id] && built.nodes[n.id] !== nodePrint(plan, n.id)).map((n) => n.id),
-		added: plan.nodes.filter((n) => !built.nodes[n.id]).map((n) => n.id),
+		changed: plan.nodes
+			.filter((n) => {
+				const prior = ownString(built.nodes, n.id);
+				return prior !== undefined && prior !== nodePrint(plan, n.id);
+			})
+			.map((n) => n.id),
+		added: plan.nodes.filter((n) => ownString(built.nodes, n.id) === undefined).map((n) => n.id),
 		removed: Object.keys(built.nodes).filter((id) => !ids.has(id)),
 	};
 }
@@ -90,7 +106,7 @@ export function settledNodes(plan: Plan): string[] {
 	const built = builtOf(plan);
 	if (!built) return [];
 	const { changed } = changesSince(plan);
-	return plan.nodes.filter((n) => built.nodes[n.id] && !changed.includes(n.id)).map((n) => n.id);
+	return plan.nodes.filter((n) => ownString(built.nodes, n.id) !== undefined && !changed.includes(n.id)).map((n) => n.id);
 }
 
 const refsIn = (plan: Plan, nodes: string[]) =>
@@ -108,7 +124,7 @@ export function classifyUnits(run: BuildRun, plan: Plan, moved: Record<string, s
 	for (const unit of run.units) {
 		const prior = built.units.find((u) => same(u.name, unit.name));
 		if (!prior) continue;
-		unit.script = moved[prior.name] ?? prior.script;
+		unit.script = ownString(moved, prior.name) ?? prior.script;
 		const nodes = [...new Set([...prior.nodes, ...(unit.nodes ?? [])])];
 		const known = new Set([...prior.calls, ...refsIn(plan, prior.nodes)].map(lastPart));
 		const wants = requiredCalls(unit, plan, [...run.units, ...built.units]).filter((c) => !same(lastPart(c), unit.name));
@@ -116,7 +132,7 @@ export function classifyUnits(run: BuildRun, plan: Plan, moved: Record<string, s
 		if (nodes.some((n) => touched.has(n)) || (unit.parameters && parameters(unit.parameters) !== parameters(prior.parameters)) || wants.some((c) => !known.has(lastPart(c)))) unit.change = true;
 		else unit.status = "kept";
 	}
-	for (const prior of built.units) if (!run.units.some((u) => same(u.name, prior.name))) run.units.push({ ...prior, script: moved[prior.name] ?? prior.script, status: "kept", attempts: 0 });
+	for (const prior of built.units) if (!run.units.some((u) => same(u.name, prior.name))) run.units.push({ ...prior, script: ownString(moved, prior.name) ?? prior.script, status: "kept", attempts: 0 });
 	// What was settled before, a start or an end with no unit of its own, is still accounted for.
 	for (const node of settledNodes(plan)) if (!run.map.some((m) => m.node === node)) run.map.push({ node, becomes: "built earlier, and untouched" });
 }
@@ -128,7 +144,7 @@ export function classifyUnits(run: BuildRun, plan: Plan, moved: Record<string, s
  * has lost since is recorded, and so shows as removed since it was built.
  */
 export function recordBuilt(plan: Plan, accepted: BuildUnit[], all: SpecUnit[], from: Record<string, string> = nodePrints(plan)): Plan {
-	const built = builtOf(plan) ?? { units: [], nodes: {} };
+	const built = builtOf(plan) ?? { units: [], nodes: safeStringMap() };
 	const claimed = new Set(accepted.flatMap((u) => u.nodes ?? []));
 	const units: BuiltUnit[] = built.units.map((u) => ({ ...u, nodes: u.nodes.filter((n) => !claimed.has(n)) }));
 	const names = new Set(all.map((u) => lastPart(u.name)));
@@ -144,8 +160,12 @@ export function recordBuilt(plan: Plan, accepted: BuildUnit[], all: SpecUnit[], 
 		if (at >= 0) units[at] = record;
 		else units.push(record);
 	}
-	const nodes = { ...built.nodes };
-	for (const id of claimed) if (typeof from[id] === "string") nodes[id] = from[id];
+	const nodes = safeStringMap();
+	for (const [id, print] of Object.entries(built.nodes)) if (typeof print === "string") nodes[id] = print;
+	for (const id of claimed) {
+		const print = ownString(from, id);
+		if (print !== undefined) nodes[id] = print;
+	}
 	return { ...plan, built: { ...built, units, nodes } };
 }
 
@@ -157,13 +177,16 @@ export function recordBuilt(plan: Plan, accepted: BuildUnit[], all: SpecUnit[], 
  * removed. Where nothing says what the run was built from, nothing is settled.
  */
 export function settleBuilt(plan: Plan, run: BuildRun): Plan {
-	const built = builtOf(plan) ?? { units: [], nodes: {} };
+	const built = builtOf(plan) ?? { units: [], nodes: safeStringMap() };
 	const from = builtFrom(run, plan);
 	if (!from) return plan;
 	const ids = new Set(Object.keys(from));
-	const nodes: Record<string, string> = {};
-	for (const [id, print] of Object.entries(built.nodes)) if (ids.has(id)) nodes[id] = print;
-	for (const { node } of run.map) if (typeof from[node] === "string") nodes[node] = from[node];
+	const nodes = safeStringMap();
+	for (const [id, print] of Object.entries(built.nodes)) if (ids.has(id) && typeof print === "string") nodes[id] = print;
+	for (const { node } of run.map) {
+		const print = ownString(from, node);
+		if (print !== undefined) nodes[node] = print;
+	}
 	return { ...plan, built: { ...built, units: built.units.map((u) => ({ ...u, nodes: u.nodes.filter((n) => ids.has(n)) })), nodes } };
 }
 
@@ -231,14 +254,15 @@ export function driftOf(plan: Plan, readings: Map<string, Reading | null>, moved
 	for (const unit of builtOf(plan)?.units ?? []) {
 		const nodes = unit.nodes.filter((n) => ids.has(n));
 		const node = nodes[0];
-		const script = moved[unit.name] ?? unit.script;
+		const movedScript = ownString(moved, unit.name);
+		const script = movedScript ?? unit.script;
 		const reading = readings.get(script);
 		const procedure = reading?.procedures.find((p) => same(p.name, unit.name));
 		if (!procedure) {
 			out.push({ kind: "gone", unit: unit.name, node, severity: "warning", message: text(node) ? `The chart's "${text(node)}" was built as ${unit.name} in ${script}, and that procedure has gone.` : `${unit.name} was built in ${script}, and that procedure has gone.` });
 			continue;
 		}
-		if (moved[unit.name]) out.push({ kind: "moved", unit: unit.name, node, severity: "info", message: `${unit.name} is now in ${script}; the chart recorded ${unit.script}.` });
+		if (movedScript) out.push({ kind: "moved", unit: unit.name, node, severity: "info", message: `${unit.name} is now in ${script}; the chart recorded ${unit.script}.` });
 		if (!nodes.length) out.push({ kind: "orphan", unit: unit.name, severity: "info", message: `${unit.name} no longer carries any step of the chart. Its code is still there, in ${script}.` });
 		const made = (reading?.edges ?? []).filter((e) => same(e.from, unit.name));
 		const expected = [...new Set([...refsIn(plan, nodes), ...unit.calls])];

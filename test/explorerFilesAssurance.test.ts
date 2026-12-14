@@ -1245,8 +1245,9 @@ describe("Cycle 3 Adversarial QA Ratchets — Root Copy, Lock-Race RO, Multi-Tab
 			expect(tab2.fileEvents).toContain(renamed);
 			expect(tab2.fileEvents).toContain(copied);
 			expect(tab2.fileEvents).toContain(img);
-			// Originating Tab 1 MUST NOT receive redundant RPC self-echoes.
-			expect(tab1.fileEvents).toEqual([]);
+			// Originating Tab 1 MUST NOT receive redundant RPC self-echoes for any of its mutations
+			// (filter out pre-watch setup files like Init.ssl that macOS FSEvents may deliver asynchronously).
+			expect(tab1.fileEvents.filter((p) => p === created || p === renamed || p === copied || p === img)).toEqual([]);
 		} finally {
 			tab1?.ws.close();
 			tab2?.ws.close();

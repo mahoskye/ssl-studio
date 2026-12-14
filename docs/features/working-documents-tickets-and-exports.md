@@ -1,6 +1,6 @@
 # Feature Specification: Working Documents, Tickets & Exports
 
-**Status:** Active | **Area:** Working Documents, Tickets, Catalogs, Registries & Exports | **Last Verified:** 2026-12-06
+**Status:** Active | **Area:** Working Documents, Tickets, Catalogs, Registries & Exports | **Last Verified:** 2026-12-14
 
 **Related Docs:** [ADR 0002](../adr/0002-text-is-the-source-of-truth.md), [ADR 0006](../adr/0006-a-project-has-settings-a-readme-and-an-agents-file.md), [ADR 0007](../adr/0007-design-is-held-to-a-standard-that-serves-starlims-work.md), [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md), [ADR 0009](../adr/0009-nothing-is-lost-or-destroyed-without-a-say.md), [ADR 0010](../adr/0010-everything-works-from-the-keyboard.md), [ADR 0012](../adr/0012-a-projects-work-is-written-down.md), [ADR 0013](../adr/0013-the-agent-is-told-the-work-a-question-is-for.md), [ADR 0014](../adr/0014-tickets-come-in-from-an-export.md), [ADR 0015](../adr/0015-what-is-not-ssl-is-read-here.md), [ADR 0016](../adr/0016-an-export-is-read-where-it-lies-and-comes-across-as-markdown.md), [ADR 0017](../adr/0017-documents-link-to-each-other-and-the-links-are-kept-true.md), [ADR 0018](../adr/0018-a-check-is-not-built-on-a-reader-that-is-wrong.md), [ADR 0019](../adr/0019-a-file-is-written-back-in-what-it-was-written-in.md), [ADR 0025](../adr/0025-documents-link-by-name-as-well-as-by-path.md), [ADR 0026](../adr/0026-schema-is-kept-by-kind-and-prompts-are-kept.md), [ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md), [ADR 0030](../adr/0030-ticket-bundle-folders-and-selective-docs-visibility.md), [ADR 0031](../adr/0031-manual-catalog-reconciliation.md), [ADR 0032](../adr/0032-design-precedents-and-interaction-standards.md), [ADR 0033](../adr/0033-single-spec-definition-and-plan-docs.md), [ADR 0050](../adr/0050-a-filter-is-out-of-sight-until-it-is-asked-for.md), [ADR 0051](../adr/0051-the-docs-panel-marks-a-document-by-its-kind.md), [ADR 0056](../adr/0056-multi-root-workspaces.md), [WORKING-DOCUMENTS.md](../WORKING-DOCUMENTS.md), [multi-root-workspaces.md](multi-root-workspaces.md), [settings-themes-and-customizations.md](settings-themes-and-customizations.md), [shell-chrome-menus-and-navigation.md](shell-chrome-menus-and-navigation.md), [code-editor-lsp-and-formatting.md](code-editor-lsp-and-formatting.md), [explorer-and-workspace-files.md](explorer-and-workspace-files.md), [source-control-and-review.md](source-control-and-review.md), [search-and-replace.md](search-and-replace.md), [local-history-and-snapshots.md](local-history-and-snapshots.md), [markdown-live-preview-and-inspector.md](markdown-live-preview-and-inspector.md).
 
@@ -94,7 +94,7 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `CTR-04` | Text-first edits | `put()`/`editDocFrontMatter` edit live open models via `applyText` + `save(k, {format:false})`. |
 | `CTR-05` | YAML fidelity | `withFrontMatter`/`addToFrontMatterList` refuse multi-line/unclosed YAML via `frontMatterRefusal`. |
 | `CTR-06` | Path/RO security | Primary owns Docs; backend enforces `assertWritable`, `isInsideWorkspace`, browser restrictions. |
-| `CTR-07` | Async root guard | `useProject`, `useDocAudit`, `Docs.tsx`, `projectDocs.ts` check `startRoot`/`seq` and reset. |
+| `CTR-07` | Async root guard | `useProject`, `useDocAudit`, `Docs`, `projectDocs` guard `startRoot`, `workspaceKey`, and `epoch`. |
 | `CTR-08` | Safe refactors | Rename/archive move files before status update, clear `activeTicket` first, re-read buffers. |
 | `CTR-09` | Bulk invariants | `isBulkSelectable` excludes `project`/catalogs; `drawnSelectable` uses observer; tracks `failed++`. |
 | `CTR-10` | Quiet UI & marks | `Docs.tsx` uses `<FilterBox>`, funnel, `.docs-filter-chips`, `<DocMark>`, `RowMenu` guards. |
@@ -135,7 +135,7 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `ERR-09` | Archive collision | Archive/unarchive/rename check collisions & dirty saves first; Layout 2 move rolls back on fail. |
 | `ERR-10` | Manifest race | `updateManifest` aborts if `files.csv` changed while the checksum-drift dialog stood open. |
 | `ERR-11` | Folder cap hit | Exceeding `DOC_LIMIT`/`SCHEMA_DOC_LIMIT` truncates deterministically and shows truncation banner. |
-| `ERR-12` | Export/HTML XSS | `renderCleanHtmlForExport` sanitizes via DOMPurify; `parseDocxToMarkdown` escapes MD & bad URLs. |
+| `ERR-12` | Export/HTML XSS | `sanitizeRendered`, CSP meta, sandboxed print, CSV formula guard, no raw `.svg` import writes. |
 
 ---
 
@@ -153,12 +153,18 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | 2026-12-04 | Pass 6 QA PASS | Promoted Active | Fresh Pass 6 qa-evaluator PASS (68/68); 4,953 Bun 1.4.4 tests, 30/30 mutations, 4-pt visual. |
 | 2026-12-06 | Cycle 2 C2-D1..12 | Hardening ratchet | Fixed nested-RO setup/undo/import/Docs/MenuBar, linksTo, templatesFolder, reset, RowMenu & AA. |
 | 2026-12-06 | Cycle 2 QA Pass 2 | Ratchet C2-P2-1..5 | Fix badge CSS cascade, MenuBar/Docs RO parity, nested import anchor & Docs workspaceKey guards. |
+| 2026-12-14 | Cycle 3 C3-D1..12 | Hardening ratchet | Hardened export HTML/CSP/CSV, SVG/docx/.git/proto guards, epoch/peer/RO/IME & 3-OS CI hygiene. |
+| 2026-12-14 | Cycle 3 Pass 2 | Ratchet C3-P2-1..4 | Quote-aware inlineExportStyles, null-proto imageType/docx, ADS/UNC/.git, epoch & RO commands. |
+| 2026-12-14 | Cycle 3 Pass 4 | Ratchet C3-P3-1..3 | Guard two-step ticket renames/unarchive/bulk archive, RO ticketFolder, HTML5 tag-name scan. |
+| 2026-12-14 | Cycle 3 Pass 5 | Ratchet C3-P4-1..3 | Guard bulkArchive, createTicketFolder, archiveSpecOrDecision, followPlanPaths & all catches. |
+| 2026-12-14 | Cycle 3 Pass 6 | Ratchet C3-P5-1..3 | Guard follow/SQL modals, editDocFrontMatter/ER/newPlan/templater resets & docs/STATE.md RO. |
+| 2026-12-14 | Cycle 3 Pass 7 | Ratchet C3-P6-1..4 | Guard import-mermaid-plan, pickTemplate, createWithText/project create & docAudit microtasks. |
 
 ---
 
 ## 6. Verification & Traceability
 
-All 68 requirements, knobs, contracts, state flows, and failure modes passed independent `qa-evaluator` verification (Cycle 2, 2026-12-06) under the Default-FAIL contract.
+All 68 requirements, knobs, contracts, state flows, and failure modes passed independent `qa-evaluator` verification (Cycle 3, 2026-12-14) under the Default-FAIL contract.
 
 | ID | Status | Proof Kind | Proof |
 | --- | --- | --- | --- |
@@ -235,4 +241,4 @@ All 68 requirements, knobs, contracts, state flows, and failure modes passed ind
 
 ## 7. Open Questions & Ambiguities
 
-None. Product-intent questions `Q1`–`Q5` and all 9 previously inferred behavior groups were confirmed by the user on 2026-12-04 and folded into Sections 2–4 above. Cycle 1 defects `B1`–`B10` & `D1`–`D15`, Cycle 2 defects `C2-D1`–`C2-D12` & `C2-P2-1`–`C2-P2-5`, holistic `CTR-07` `workspaceKey()` guards, nested Read-Only multi-root safety, real Solid 2.0.3 `createRoot` mounts, and 27-theme Docs WCAG AA contrast are ratcheted in `test/workingDocsAssurance.test.ts` and `test/workingDocsViewAssurance.test.ts`.
+None. Product-intent questions `Q1`–`Q5` and all 9 previously inferred behavior groups were confirmed by the user on 2026-12-04 and folded into Sections 2–4 above. Cycle 1 defects `B1`–`B10` & `D1`–`D15`, Cycle 2 defects `C2-D1`–`C2-D12` & `C2-P2-1`–`C2-P2-5`, Cycle 3 defects `C3-D1`–`C3-D12`, `C3-P2-1`–`C3-P2-4`, `C3-P3-1`–`C3-P3-3`, `C3-P4-1`–`C3-P4-3`, `C3-P5-1`–`C3-P5-3`, & `C3-P6-1`–`C3-P6-4` (quote-aware HTML5 export styling/CSP/sandbox/CSV formula guards, null-prototype media/image/encoding allowlists, SVG import refusal, symlinked-ancestor/ADS/UNC/`.git` confinement, comprehensive `workspaceResetEpoch()` guards across all two-step renames, bulk archives, follow-rename/SQL/templater/plan-import/command modals, `create`/`write`/`editDocFrontMatter`, `docAudit` microtasks, and catch blocks, peer sync & serialized overwrite locks, nested-RO `ticketFolder`/`STATE.md`/folder/command pre-flight checks, IME guards, and 3-OS CI hygiene), real Solid 2.0.3 `createRoot` mounts, and 27-theme Docs WCAG AA contrast are ratcheted in `test/workingDocsAssurance.test.ts` and `test/workingDocsViewAssurance.test.ts`.

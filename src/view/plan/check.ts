@@ -10,7 +10,7 @@ import { backend } from "../backend";
 import { monaco } from "../editor/monaco";
 import { publishFindings, session } from "../lsp/session";
 import { docs } from "../project";
-import { canonical, documents, state, workspaceKey } from "../state";
+import { bumpPlanDocVersion, canonical, documents, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { checkPlanDocs, checkPlanRefs, planTargetsOf, refMatchesWorkspace, type PlanDocCheckOptions, type WorkspaceSymbolHit } from "./assist";
 import { builtOf, driftFindings } from "./built";
 import { clearDrift, driftFor, readDrift } from "./drift";
@@ -30,7 +30,13 @@ export const recheckPlan = (uri: string) => rechecks.get(uri)?.();
 /** A file changed on disk: the server takes a moment to read it again. */
 export const recheckPlans = () => rechecks.forEach((_soon, uri) => recheckPlan(uri));
 
-async function knownRefs(plan: Plan, workspaceFiles: readonly string[], root = state.workspace?.root, wsKey = workspaceKey()): Promise<Set<string> | null> {
+async function knownRefs(
+	plan: Plan,
+	workspaceFiles: readonly string[],
+	root = state.workspace?.root,
+	wsKey = workspaceKey(),
+	wsEpoch = workspaceResetEpoch(),
+): Promise<Set<string> | null> {
 	const refs = [
 		...new Set(
 			plan.nodes
@@ -42,14 +48,14 @@ async function knownRefs(plan: Plan, workspaceFiles: readonly string[], root = s
 	const known = new Set<string>();
 	try {
 		for (const ref of refs) {
-			if (state.workspace?.root !== root || workspaceKey() !== wsKey) return null;
+			if (state.workspace?.root !== root || workspaceKey() !== wsKey || workspaceResetEpoch() !== wsEpoch) return null;
 			const queryName =
 				ref.includes("/") || ref.includes("\\") || /\.(ssl|srvscr|ds)$/i.test(ref)
 					? baseName(ref).replace(/\.(ssl|srvscr|ds)$/i, "")
 					: (ref.split(".").filter(Boolean).at(-1) ?? "");
 			if (!queryName) continue;
 			const found = await session.workspaceSymbols(queryName);
-			if (state.workspace?.root !== root || workspaceKey() !== wsKey) return null;
+			if (state.workspace?.root !== root || workspaceKey() !== wsKey || workspaceResetEpoch() !== wsEpoch) return null;
 			const hits: WorkspaceSymbolHit[] = found.map((s) => ({
 				name: s.name,
 				kind: s.kind,
@@ -89,6 +95,7 @@ export function trackPlan(model: monaco.editor.ITextModel) {
 		const version = model.getVersionId();
 		const root = state.workspace?.root;
 		const wsKey = workspaceKey();
+		const wsEpoch = workspaceResetEpoch();
 		const text = model.getValue();
 		const parsed = parsePlan(text);
 		if (parsed.error !== undefined) {
@@ -101,9 +108,9 @@ export function trackPlan(model: monaco.editor.ITextModel) {
 		}
 		const plan = parsed.plan;
 		const workspaceFiles = root ? await backend.files().catch(() => null) : null;
-		if (seq !== runSeq || model.isDisposed() || model.getVersionId() !== version || state.workspace?.root !== root || workspaceKey() !== wsKey) return;
-		const [known, drift, specText] = await Promise.all([knownRefs(plan, workspaceFiles ?? [], root, wsKey), readDrift(uri, plan), readSpec()]);
-		if (seq !== runSeq || model.isDisposed() || model.getVersionId() !== version || state.workspace?.root !== root || workspaceKey() !== wsKey) return;
+		if (seq !== runSeq || model.isDisposed() || model.getVersionId() !== version || state.workspace?.root !== root || workspaceKey() !== wsKey || workspaceResetEpoch() !== wsEpoch) return;
+		const [known, drift, specText] = await Promise.all([knownRefs(plan, workspaceFiles ?? [], root, wsKey, wsEpoch), readDrift(uri, plan), readSpec()]);
+		if (seq !== runSeq || model.isDisposed() || model.getVersionId() !== version || state.workspace?.root !== root || workspaceKey() !== wsKey || workspaceResetEpoch() !== wsEpoch) return;
 		// The server cannot compare while it is still indexing: ask again, up to a bounded retry cap.
 		if ((builtOf(plan) || planTargetsOf(plan).length > 0) && !driftFor(uri).checked && session.supports("ssl/callGraph")) {
 			if (indexRetries < MAX_INDEX_RETRIES) {
@@ -157,15 +164,23 @@ export function trackPlan(model: monaco.editor.ITextModel) {
 	const watch = (other: monaco.editor.ITextModel) => {
 		if (other === model || watched.has(other)) return;
 		let delay: number | null = null;
+		const isCompanion = Boolean(companionCanon && other.uri.scheme === "file" && canonical(other.uri.fsPath) === companionCanon);
 		if (other.getLanguageId() === "ssl") delay = 1500;
-		else if (companionCanon && other.uri.scheme === "file" && canonical(other.uri.fsPath) === companionCanon) delay = 400;
+		else if (isCompanion) delay = 400;
 		if (delay === null) return;
 		const wait = delay;
 		const onChange = other.onDidChangeContent(() => {
 			indexRetries = 0;
+			if (isCompanion) bumpPlanDocVersion();
 			soon(wait);
 		});
-		const onDispose = other.onWillDispose(() => unwatch(other));
+		const onDispose = other.onWillDispose(() => {
+			unwatch(other);
+			if (isCompanion) {
+				bumpPlanDocVersion();
+				soon(200);
+			}
+		});
 		watched.set(other, {
 			dispose() {
 				onChange.dispose();

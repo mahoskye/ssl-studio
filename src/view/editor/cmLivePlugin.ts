@@ -25,7 +25,8 @@ import { isLikelyHexColorTag } from "../../shared/tags";
 import { ticketMatcher } from "../../shared/ticketRefs";
 import { docs } from "../project";
 import { noteCursor } from "../navigation";
-import { canonical, documents, folderForPath, notify, onWorkspaceFullReset, openFile, state as appState } from "../state";
+import { canonical, documents, folderForPath, notify, onWorkspaceFullReset, openFile, state as appState, workspaceResetEpoch } from "../state";
+import { safeDecodeUriComponent } from "../panels/markdownBridge";
 import { currentThemeVersion } from "../themes/themes";
 import { CalloutWidget } from "./cmLiveCallout";
 import { MermaidLivePreviewWidget, MermaidWidget } from "./cmMermaid";
@@ -282,7 +283,7 @@ export function widgetRangeNow(view: Pick<EditorView, "posAtDOM" | "state">, dom
 	return { from, to: Math.min(from + length, end) };
 }
 
-class ImageWidget extends WidgetType {
+export class ImageWidget extends WidgetType {
 	/**
 	 * How many times the picture has had cause to be drawn again when this widget was made (`pictureDrawnAgain`):
 	 * its file was not found and the workspace's files have changed since, or the file it was read from changed.
@@ -471,8 +472,9 @@ class ImageWidget extends WidgetType {
 		};
 		// Not found the last time it was asked for: drawn as not found until the answer says otherwise (see pictureWasMissing).
 		let missing = pictureWasMissing(this.spec.src, this.filePath) ? showMissing() : null;
+		const startEpoch = workspaceResetEpoch();
 		void loadImageUrl(this.spec.src, this.filePath).then((loaded) => {
-			if (!wrap.isConnected) return;
+			if (!wrap.isConnected || workspaceResetEpoch() !== startEpoch) return;
 			if (loaded) {
 				resolvedUrl = loaded.url;
 				resolvedPath = loaded.filePath;
@@ -841,7 +843,7 @@ class HiddenFenceWidget extends WidgetType {
 }
 
 /** Obsidian-style embedded note / heading transclusion (`![[doc]]`, `![[doc#Heading]]`). */
-class TransclusionWidget extends WidgetType {
+export class TransclusionWidget extends WidgetType {
 	constructor(
 		private readonly inner: string,
 		private readonly sourcePath: string,
@@ -939,6 +941,7 @@ class TransclusionWidget extends WidgetType {
 		let loadSeq = 0;
 		const loadEmbed = () => {
 			const seq = ++loadSeq;
+			const startEpoch = workspaceResetEpoch();
 			if (isSelfDoc) {
 				setStatusMsg("cm-md-embed-missing", "Cannot embed a document inside itself (use ![[#Heading]] to embed a section).");
 				return;
@@ -953,12 +956,12 @@ class TransclusionWidget extends WidgetType {
 			void (async () => {
 				let usedPath = primaryPath;
 				let preview = await buildHoverPreview(primaryPath, { heading, maxLines: 120, visited: hostVisited });
-				if (seq !== loadSeq || !body.isConnected) return;
+				if (seq !== loadSeq || workspaceResetEpoch() !== startEpoch || !body.isConnected) return;
 				if (!preview && secondaryPath) {
 					usedPath = secondaryPath;
 					preview = await buildHoverPreview(secondaryPath, { heading, maxLines: 120, visited: hostVisited });
 				}
-				if (seq !== loadSeq || !body.isConnected) return;
+				if (seq !== loadSeq || workspaceResetEpoch() !== startEpoch || !body.isConnected) return;
 				if (!preview) {
 					setStatusMsg("cm-md-embed-missing", `Could not read “${this.inner}”.`);
 					return;
@@ -1042,45 +1045,41 @@ class TransclusionWidget extends WidgetType {
 				return;
 			}
 			const href = link.getAttribute("href") ?? "";
-			if (/^https?:\/\//i.test(href)) {
-				void window.open(href, "_blank", "noopener");
+			const targetRoot = (targetPath ? folderForPath(targetPath)?.path : undefined) ?? ownerRoot;
+			if (!targetPath || !href) return;
+			const leads = linkLeads(href, targetPath, targetRoot);
+			if (!leads) return;
+			if ("web" in leads) {
+				void window.open(leads.web, "_blank", "noopener");
 				return;
 			}
-			const targetRoot = (targetPath ? folderForPath(targetPath)?.path : undefined) ?? ownerRoot;
-			if (targetPath && targetRoot && href) {
-				if (href.startsWith("#")) {
-					const anc = href.slice(1).trim();
-					if (anc) {
-						void buildHoverPreview(targetPath, { heading: anc, maxLines: 1 }).then((p) => {
-							void openFile(targetPath!, p?.line ? { reveal: { line: p.line } } : {});
-						});
-					}
-					return;
+			if ("heading" in leads) {
+				const anc = leads.heading.trim();
+				if (anc) {
+					const startEpoch = workspaceResetEpoch();
+					const navPath = targetPath;
+					void buildHoverPreview(navPath, { heading: anc, maxLines: 1 }).then((p) => {
+						if (workspaceResetEpoch() !== startEpoch) return;
+						void openFile(navPath, p?.line ? { reveal: { line: p.line } } : {});
+					});
 				}
-				const hashAt = href.indexOf("#");
-				const rawFile = hashAt >= 0 ? href.slice(0, hashAt) : href;
-				const rawHash = hashAt >= 0 ? href.slice(hashAt + 1) : "";
-				let clean = rawFile.split("?")[0] ?? "";
-				try {
-					clean = decodeURIComponent(clean);
-				} catch {
-					// Keep raw path on malformed percent escapes.
+				return;
+			}
+			if (leads.lines) {
+				void openFile(leads.file, { reveal: leads.lines });
+			} else if (href.includes("#")) {
+				const rawHash = safeDecodeUriComponent(href.slice(href.indexOf("#") + 1)).trim();
+				if (rawHash) {
+					const startEpoch = workspaceResetEpoch();
+					void buildHoverPreview(leads.file, { heading: rawHash, maxLines: 1 }).then((p) => {
+						if (workspaceResetEpoch() !== startEpoch) return;
+						void openFile(leads.file, p?.line ? { reveal: { line: p.line } } : {});
+					});
+				} else {
+					void openFile(leads.file);
 				}
-				const dest = clean.startsWith("/")
-					? resolvePath(targetRoot, clean.replace(/^\/+/, ""))
-					: resolvePath(dirName(targetPath), clean);
-				if (isInside(targetRoot, dest)) {
-					const lineHash = /^L(\d+)(?:-L?(\d+))?$/i.exec(rawHash.trim());
-					if (lineHash) {
-						void openFile(dest, { reveal: { line: Number(lineHash[1]), ...(lineHash[2] ? { endLine: Number(lineHash[2]) } : {}) } });
-					} else if (rawHash) {
-						void buildHoverPreview(dest, { heading: rawHash, maxLines: 1 }).then((p) => {
-							void openFile(dest, p?.line ? { reveal: { line: p.line } } : {});
-						});
-					} else {
-						void openFile(dest);
-					}
-				}
+			} else {
+				void openFile(leads.file);
 			}
 		});
 
