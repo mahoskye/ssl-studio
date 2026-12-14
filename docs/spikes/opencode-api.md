@@ -838,3 +838,24 @@ figures are what the model reported for a prompt of a line or two, once
 each.
 
 The range is now `>=2.2.5 <2.4.0`.
+
+## 14. Checked against 2.5.1 (2026-12-14)
+
+Probed read-only against `opencode v2.5.1` (`opencode serve --stdio --port 0` in a scratch directory with throwaway password; zero paid providers or credentials logged).
+
+What held, unchanged:
+
+- `serve --stdio --port 0` JSON URL line, Basic auth (`opencode:<pw>`), `GET /api/info` (`version: "2.5.1"`, `capabilities.persistentPty: true`), and `GET /openapi.json` (171 operations).
+- All list endpoints (`GET /api/agent`, `GET /api/skill`, `GET /api/command`, `GET /api/model`) return `{ location, data: [...] }` and warm lazily after the first request to a location (~1–2 s).
+- `POST /api/session` accepts `agent`, `model: { providerID, id, variant? }`, `location`, `metadata`, `permissions`; `POST /api/session/{id}/prompt` accepts `text`, `files`, `agents`, `skills`, `delivery`; `POST /api/session/{id}/command` executes slash commands with `name` and `text` (`$ARGUMENTS`).
+- `POST /api/location/reload` reloads configuration and directory customizations in place.
+
+Verified discovery and `OPENCODE_CONFIG_CONTENT` schemas:
+
+- **Native directory discovery:** `.opencode/agents/*.md`, `.opencode/skills/<slug>/SKILL.md`, and `.opencode/commands/*.md` (and their `~/.config/opencode/` equivalents) appear natively on `/api/agent`, `/api/skill`, and `/api/command`.
+- **Config overlay (`Config.InfoEncoded`):** supports `skills: string[]` (extra skill directories), `instructions: string[]` (extra always-on instruction files), `agents: Record<id, Config.AgentEncoded>` (`model`, `system`, `description`, `mode`, `hidden`, `color`, `steps`, `disabled`, `permissions`, `request`), `commands: Record<id, Config.CommandEncoded>` (`template`, `description`, `agent`, `model`, `subagent`), `permissions`, and `mcp`.
+- **Strict MCP schema (`additionalProperties: false`):** `config.mcp` is `{ timeout?, servers: Record<id, Mcp.LocalConfigEncoded | Mcp.RemoteConfigEncoded> }` (not top-level `config.mcp.<id>`). Local servers accept `{ type: "local", command: string[], cwd?, environment?, disabled? }`; remote servers accept `{ type: "remote", url, headers?, disabled? }`. There is no `enabled` property.
+- **Interactive approvals:** `POST /api/session/{id}/permission/{requestID}/reply` takes `{ decision: "once" | "always" | "reject", message?: string | null }`; `POST /api/session/{id}/form/{formID}/reply` submits form answers; `GET /api/experimental/skill/{skillID}/file/*` serves skill bundle assets.
+
+The supported range is widened to `>=2.2.5 <2.6.0`.
+

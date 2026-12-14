@@ -218,6 +218,7 @@ const styleProfileMod = await import("../src/view/StyleProfile");
 const { hasSeparateStyleFolderLayer, higherLayerStyleOverride, openStyleProfile, StyleProfile, useStyleProfileState } = styleProfileMod;
 const { AgentSettingsSection } = await import("../src/view/settings/AgentSettingsSection");
 const {
+	applyStructuredFields,
 	buildMcpConfigFromForm,
 	bumpCustomizationsVersion,
 	CustomizationsHost,
@@ -227,6 +228,7 @@ const {
 	isCustomizationTargetReadOnly,
 	isMcpFormTargetReadOnly,
 	openCustomizationsHub,
+	parseDrawerFields,
 } = await import("../src/view/settings/CustomizationsView");
 const { SettingsJsonEditor, useSettingsJsonState } = await import("../src/view/settings/SettingsJsonEditor");
 const { areAllWorkspaceFoldersReadOnly, parseLimitInput, StorageLimitsSection, useStorageLimitsState } = await import(
@@ -896,7 +898,7 @@ describe("Cycle 2 Behavioral Ratchets — Precedence, Nested RO, Async Races, Th
 		expect(scopeDisplayedSettings("folder", layers, { ...effective, fontSize: 18 }).fontSize).toBe(18);
 	});
 
-	test("[DEF-5][STATE-05][REQ-03][REQ-11][REQ-16] nested RO .ssl-studio and .agents folders lock Settings, StyleProfile, and Customizations targets even when Primary is writable", () => {
+	test("[DEF-5][STATE-05][REQ-03][REQ-11][REQ-16] nested RO .ssl-studio and .opencode folders lock Settings, StyleProfile, and Customizations targets even when Primary is writable", () => {
 		const nestedRoWs: Workspace = {
 			id: "/ws/primary",
 			root: "/ws/primary",
@@ -904,7 +906,7 @@ describe("Cycle 2 Behavioral Ratchets — Precedence, Nested RO, Async Races, Th
 			folders: [
 				{ path: "/ws/primary", name: "Primary", primary: true },
 				{ path: "/ws/primary/.ssl-studio", name: "Locked Config", readOnly: true },
-				{ path: "/ws/primary/.agents/skills", name: "Locked Skills", readOnly: true },
+				{ path: "/ws/primary/.opencode/skills", name: "Locked Skills", readOnly: true },
 				{ path: "/ws/secondary", name: "Secondary" },
 			],
 		};
@@ -914,7 +916,7 @@ describe("Cycle 2 Behavioral Ratchets — Precedence, Nested RO, Async Races, Th
 		expect(isWorkspaceSettingsReadOnly(nestedRoWs)).toBe(true);
 		expect(isFolderSettingsReadOnly("/ws/secondary", nestedRoWs)).toBe(false);
 
-		// Customizations targets: `.agents/skills` and `.ssl-studio/mcp.json` are locked, while `.agents/rules` stays writable!
+		// Customizations targets: `.opencode/skills` and `.ssl-studio/mcp.json` are locked, while `.opencode/rules` & `.opencode/agents` stay writable (ADR 0057)!
 		expect(isCustomizationTargetReadOnly("skill", nestedRoWs)).toBe(true);
 		expect(isCustomizationTargetReadOnly("mcp", nestedRoWs)).toBe(true);
 		expect(isCustomizationTargetReadOnly("instruction", nestedRoWs)).toBe(false);
@@ -2207,5 +2209,58 @@ describe("Cycle 3 Adversarial QA Ratchets — StyleProfile Resets/Leak, Disk Rel
 		expect(settingsContainerIdx).toBeGreaterThan(-1);
 		expect(kbMedIdx).toBeGreaterThan(settingsContainerIdx);
 		expect(kbNarrowIdx).toBeGreaterThan(kbMedIdx);
+	});
+
+	test("[P1-4][P3-10][REQ-17] Structured Customizations drawer preserves typing (-, comma, space, newline, Backspace), keeps unknown YAML keys, and hoists cust-model-options datalist", () => {
+		const rawAgent = [
+			"---",
+			"name: SSL Auditor",
+			"description: Initial",
+			"mode: primary",
+			"color: '#2563eb'",
+			"steps: 10",
+			"permissions:",
+			"  read: allow",
+			"skills: [ssl-tidy-guards]",
+			"tools: [read]",
+			"---",
+			"",
+			"Line 1",
+		].join("\n");
+
+		const f0 = parseDrawerFields("agent", rawAgent, "ssl-auditor");
+		expect(f0.toolsText).toBe("read");
+
+		// Simulate typing comma + space to add a second tool, trailing space in name, and trailing newline in body
+		const f1 = { ...f0, name: "SSL Auditor ", toolsText: "read, ", body: "Line 1\n" };
+		const draft1 = applyStructuredFields(rawAgent, "agent", f1);
+		expect(f1.toolsText).toBe("read, ");
+		expect(f1.body).toBe("Line 1\n");
+		// Preserves opencode extra frontmatter keys untouched
+		expect(draft1).toContain("color: '#2563eb'");
+		expect(draft1).toContain("steps: 10");
+		expect(draft1).toContain("permissions:\n  read: allow");
+
+		const f2 = { ...f1, toolsText: "read, grep" };
+		const draft2 = applyStructuredFields(draft1, "agent", f2);
+		expect(draft2).toContain("tools: [read, grep]");
+
+		// Skill slug hyphen typing & clearing description via Backspace never strips `-` or refills defaults
+		const sk0 = parseDrawerFields("skill", "---\nname: my\ndescription: old\n---\n\nBody", "my");
+		const sk1 = { ...sk0, name: "my-", description: "" };
+		const skDraft = applyStructuredFields("---\nname: my\ndescription: old\n---\n\nBody", "skill", sk1);
+		expect(sk1.name).toBe("my-");
+		expect(sk1.description).toBe("");
+		expect(skDraft).toContain("name: my-");
+		expect(skDraft).not.toContain("Describe what this skill helps with.");
+
+		// P3-10: <datalist id="cust-model-options"> is hoisted above per-kind branches so BOTH Agent and Prompt inputs reach it
+		const src = readSrc("src/view/settings/CustomizationsView.tsx");
+		const datalistIdx = src.indexOf('<datalist id="cust-model-options">');
+		const agentShowIdx = src.indexOf('<Show when={d().kind === "agent"}>');
+		const promptShowIdx = src.indexOf('<Show when={d().kind === "prompt"}>');
+		expect(datalistIdx).toBeGreaterThan(-1);
+		expect(agentShowIdx).toBeGreaterThan(datalistIdx);
+		expect(promptShowIdx).toBeGreaterThan(datalistIdx);
 	});
 });

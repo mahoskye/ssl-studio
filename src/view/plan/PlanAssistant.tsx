@@ -20,7 +20,7 @@ import { CODE_INDICATOR_WORDS, type CodeIndicator } from "./chart";
 import { recheckPlan } from "./check";
 import { driftFor, openProcedure, openScript, resolvePlanScriptPath, workspaceResetTick } from "./drift";
 import { TestCaseList, type TestCaseDraft } from "./PlanTests";
-import { writeTests } from "./testScript";
+import { updateAffectedTests, writeTests } from "./testScript";
 import { answerUnit, discardRun, loadRun, retryUnit, reviewBuild, runFile, scriptsToReview, startBuild, stopBuild } from "./buildRun";
 import { acceptAll, acceptSuggestion, answer, assistOf, createPlanDocTicker, declineSuggestion, dismissWarning, planAgentHandoffOptions, refine, specPath, specState, stopAssist, writeSpec } from "./run";
 
@@ -297,10 +297,14 @@ export function PlanAssistant(props: {
 	const isWriteTestsReadOnly = () => {
 		if (isReadOnly()) return true;
 		const root = state.workspace?.root;
-		const firstScript = built()?.units[0]?.script;
-		if (!root || !firstScript) return false;
-		const full = resolvePlanScriptPath(root, firstScript);
-		return Boolean(full && isPathReadOnly(full));
+		const b = built();
+		if (!root || !b) return false;
+		const candidates = [b.tests?.script, b.units[0]?.script].filter((s): s is string => typeof s === "string" && Boolean(s.trim()));
+		for (const script of candidates) {
+			const full = resolvePlanScriptPath(root, script);
+			if (full && isPathReadOnly(full)) return true;
+		}
+		return false;
 	};
 	const isKnowledgeDirReadOnly = (kind: "questions" | "decisions") => {
 		const root = state.workspace?.root;
@@ -537,7 +541,8 @@ export function PlanAssistant(props: {
 			return;
 		}
 		if (spec() === "current" && canRealBuild()) {
-			void startBuild(props.path);
+			const activeRun = run();
+			void startBuild(props.path, activeRun && !stale() ? activeRun.scope : undefined);
 			return;
 		}
 		const startRoot = snapshot(state).workspace?.root ?? "";
@@ -971,7 +976,15 @@ export function PlanAssistant(props: {
 								<p class="hint">Built, and the chart has not changed since.</p>
 							</Show>
 							<Show when={canRealBuild()}>
-								<button type="button" class="primary" disabled={isBuildTargetsReadOnly()} onClick={() => void startBuild(props.path)}>
+								<button
+									type="button"
+									class="primary"
+									disabled={isBuildTargetsReadOnly()}
+									onClick={() => {
+										const activeRun = run();
+										void startBuild(props.path, activeRun && !stale() ? activeRun.scope : undefined);
+									}}
+								>
 									{run() && !stale() ? "Carry on building" : built()?.units.length ? "Rebuild what changed" : "Build"}
 								</button>
 							</Show>
@@ -1143,6 +1156,7 @@ export function PlanAssistant(props: {
 									heading={`Business test cases (${customTests().length})`}
 									emptyText="Add business test cases here or on any selected step, then click any case to inspect or edit all details."
 									readOnly={isReadOnly()}
+									driftItems={drift().items}
 									externalDraft={draftReq()}
 									onConsumeDraft={() => setDraftReq(null)}
 									onHighlightPath={(idx) => setShownPath(idx)}
@@ -1238,15 +1252,28 @@ export function PlanAssistant(props: {
 									</button>
 								}
 							>
-								<button
-									type="button"
-									class="pa-action-btn"
-									disabled={Boolean(a().running) || isWriteTestsReadOnly()}
-									title={isWriteTestsReadOnly() ? "Unlock this read-only folder to generate a test script" : "Ask the assistant to generate a runnable STARLIMS SSL test script covering every flowchart journey and business test case, for review before saving"}
-									onClick={() => void writeTests(props.path)}
-								>
-									Write the test script
-								</button>
+								<div class="pa-test-script-acts">
+									<button
+										type="button"
+										class="pa-action-btn"
+										disabled={Boolean(a().running) || isWriteTestsReadOnly()}
+										title={isWriteTestsReadOnly() ? "Unlock this read-only folder to generate a test script" : "Ask the assistant to generate a runnable STARLIMS SSL test script covering every flowchart journey and business test case, for review before saving"}
+										onClick={() => void writeTests(props.path)}
+									>
+										Write the test script
+									</button>
+									<Show when={Boolean(built()?.tests?.script?.trim())}>
+										<button
+											type="button"
+											class="pa-action-btn"
+											disabled={Boolean(a().running) || isWriteTestsReadOnly()}
+											title={isWriteTestsReadOnly() ? "Unlock this read-only folder to update the test script" : "Update only journeys affected by recent chart or code changes while preserving unaffected passing tests"}
+											onClick={() => void updateAffectedTests(props.path)}
+										>
+											Update affected tests
+										</button>
+									</Show>
+								</div>
 							</Show>
 
 							<Show when={built()?.tests && typeof built()!.tests!.script === "string" && built()!.tests!.script.trim().length > 0 ? built()!.tests! : null}>

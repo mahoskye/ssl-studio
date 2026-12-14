@@ -18,7 +18,7 @@ import { applyText, canonical, documents, historyChanged, isPathReadOnly, isPrim
 import { joinPath, relativeTo } from "../../shared/paths";
 import { TEMPLATES } from "../../shared/houseStyle";
 import { hashText, planHash, planHashMatches, specHash } from "./assist";
-import { assembleScript, bannerFor, cutShort, DEFAULT_TOKEN_BUDGET, givenFromAccepted, giveTo, isGiven, judgeUnit, MAX_ATTEMPTS, mendRun, modelIsLocal, newRun, nextCostBudget, nextStep, overBudget, patternsFrom, procedureSpans, procedureText, questionIn, raiseBudget, readCostBudget, readSpecFile, requeueRunning, requiredCalls, retryPrompt, reviewPrompt, reviewStale, runFileName, sameText, scriptOf, scriptProblem, settleAccepted, shownOf, spentUp, stillShown, takeBack, takenBack, textPrint, unbudgeted, unbuiltNodes, unitPrompt, unitsToReview, unwritableUnit, type BuildRun, type BuildUnit, type Edge } from "./build";
+import { assembleScript, bannerFor, cutShort, DEFAULT_TOKEN_BUDGET, givenFromAccepted, giveTo, isGiven, judgeUnit, MAX_ATTEMPTS, mendRun, modelIsLocal, newRun, nextCostBudget, nextStep, overBudget, patternsFrom, procedureSpans, procedureText, questionIn, raiseBudget, readCostBudget, readSpecFile, requeueRunning, requiredCalls, retryPrompt, reviewPrompt, reviewStale, runFileName, sameText, scopeRunUnits, scriptOf, scriptProblem, settleAccepted, shownOf, spentUp, stillShown, takeBack, takenBack, textPrint, unbudgeted, unbuiltNodes, unitPrompt, unitsToReview, unwritableUnit, type BuildRun, type BuildScope, type BuildUnit, type Edge } from "./build";
 import { builtFrom, builtOf, changeText, classifyUnits, nodePrints, recordBuilt, settleBuilt } from "./built";
 import { driftFor, resolvePlanScriptPath } from "./drift";
 import type { Plan } from "./model";
@@ -417,8 +417,31 @@ async function secondOpinion(path: string, root: string, runEpoch: number, start
 	else delete run.review;
 }
 
+/** True when `path` has a current approved `.plan.md` containing at least one unit mapped to `scope` (ADR 0057). */
+export async function hasScopedSpecUnits(path: string, scope: BuildScope): Promise<boolean> {
+	const plan = planOf(path);
+	if (!plan) return false;
+	const specText = await readPlanDoc(specPath(path));
+	if (!specText || !planHashMatches(specHash(specText), plan)) return false;
+	const { units, map } = readSpecFile(specText);
+	if (!units.length) return false;
+	const preview = newRun({ hash: planHash(plan), model: "", scope }, units, map);
+	return scopeRunUnits(preview, plan, scope).matched.length > 0;
+}
+
+const sameScope = (a?: BuildScope, b?: BuildScope): boolean => {
+	if (!a && !b) return true;
+	if (!a || !b || a.kind !== b.kind) return false;
+	return a.kind === "node" && b.kind === "node" ? a.nodeId === b.nodeId : a.kind === "stage" && b.kind === "stage" ? a.groupId === b.groupId : false;
+};
+
+/** Targeted single-step or single-stage build from an approved `.plan.md` (ADR 0057). */
+export function startScopedBuild(path: string, scope: BuildScope) {
+	return startBuild(path, scope);
+}
+
 /** Stage 4. Runs unattended from an approved plan doc, or carries on from where a run stopped. */
-export function startBuild(path: string) {
+export function startBuild(path: string, scope?: BuildScope) {
 	const initRoot = snapshot(state).workspace?.root;
 	const ro = readOnlyPlanMessage(path, "build from this plan", initRoot ? runFile(path, initRoot) : undefined);
 	if (ro) return Promise.resolve(notify(ro, "error"));
@@ -444,6 +467,20 @@ export function startBuild(path: string) {
 		if (!planHashMatches(specHash(specText), plan)) return notify("The plan has changed since its plan doc was approved. Write the plan doc again first.");
 		const { units, map } = readSpecFile(specText);
 		if (!units.length && !builtOf(plan)) return notify("The plan doc lists nothing to build.");
+		const priorNames = new Set((builtOf(plan)?.units ?? []).map((u) => u.name.toLowerCase()));
+		let scopedCount = 0;
+		const previewScopedUnits = (() => {
+			if (!scope) return null;
+			const probe = newRun({ hash, model: "", scope }, units, map);
+			classifyUnits(probe, plan, driftFor((documents.get(canonical(path)) ?? documents.get(path))?.model.uri.toString()).moved);
+			const res = scopeRunUnits(probe, plan, scope, priorNames);
+			scopedCount = res.matched.length;
+			return probe.units;
+		})();
+		if (scope && scopedCount === 0) {
+			const label = scope.label?.trim() || (scope.kind === "node" ? scope.nodeId : scope.groupId);
+			return notify(`No plan doc units are mapped to ${label}. Write the plan doc again or draft this in Agent.`);
+		}
 		// Before opencode is started or anything is asked: a script this build may not write (`scriptProblem`) or a
 		// nested read-only target script / run file folder. A run already begun holds the scripts it was begun with,
 		// so correcting the plan doc does not reach it.
@@ -475,7 +512,8 @@ export function startBuild(path: string) {
 			return false;
 		};
 		const stored = latestAssistOf(path).run;
-		if (stored && planHashMatches(stored.planHash, plan) ? cannotWrite(stored.units, true) : cannotWrite(units)) return;
+		const carriesOn = (r: BuildRun | null): r is BuildRun => Boolean(r && planHashMatches(r.planHash, plan) && sameScope(r.scope, scope));
+		if (carriesOn(stored) ? cannotWrite(stored.units, true) : cannotWrite(previewScopedUnits ?? units)) return;
 		// Whether the model costs money is read from opencode's list of models, and on a fresh launch nothing has asked
 		// for that list yet: it was empty here, the chosen model was not found in it, and a model not found counted as
 		// local, so a build on a paid model began with no cost budget. opencode is started first, as the first turn
@@ -487,13 +525,15 @@ export function startBuild(path: string) {
 		const model = currentModelNow();
 		// With no model chosen and no local one found, opencode refuses the turn: it never falls back on a paid model.
 		const local = !model || modelIsLocal(snapshot(agent).models, model, snapshot(state).settings.agentOwnModels);
-		const carriesOn = (r: BuildRun | null): r is BuildRun => Boolean(r && planHashMatches(r.planHash, plan));
 		const before = latestAssistOf(path).run;
 		let cost: number | undefined;
 		// Asked for a new run, and for one carried on that has no cost budget: it was begun on a local model, or
 		// before the model was known to be one that may cost money.
 		if (!local && !(carriesOn(before) && before.budget.cost !== undefined)) {
-			const answer = await askUser(`${model} may cost money. Stop the build at what cost?`, "1");
+			const scopeNote = scope
+				? ` (${scopedCount} scoped ${scopedCount === 1 ? "unit" : "units"} for ${scope.label?.trim() || (scope.kind === "node" ? scope.nodeId : scope.groupId)})`
+				: "";
+			const answer = await askUser(`${model} may cost money${scopeNote}. Stop the build at what cost?`, "1");
 			if (!active() || answer === null) return;
 			cost = Number(answer);
 			if (!Number.isFinite(cost) || cost <= 0) return notify("Give the budget as a number above zero.");
@@ -530,8 +570,11 @@ export function startBuild(path: string) {
 			requeueRunning(run);
 			if (cannotWrite(run.units, true)) return;
 		} else {
-			run = newRun({ hash, model, prints: nodePrints(plan) }, units, map, cost === undefined ? {} : { cost });
+			run = newRun({ hash, model, prints: nodePrints(plan), ...(scope ? { scope } : {}) }, units, map, cost === undefined ? {} : { cost });
 			classifyUnits(run, plan, driftFor((documents.get(canonical(path)) ?? documents.get(path))?.model.uri.toString()).moved);
+			if (scope) {
+				scopeRunUnits(run, plan, scope, priorNames);
+			}
 			// What is already built is built where it is now, which the plan's own record says: the same rule holds there.
 			if (cannotWrite(run.units)) return;
 		}
@@ -607,15 +650,22 @@ export function startBuild(path: string) {
 		publish(path, run, root, runEpoch, startWs, startResetEpoch);
 		stopping.delete(path);
 		if (run.status === "built" && run.units.every((u) => u.status === "kept")) {
-			const latest = planOf(path);
-			if (latest && !savePlan(path, settleBuilt(latest, run))) {
-				notify("Nothing in the code needed to change, but the plan could not be updated.", "error");
+			if (!run.scope) {
+				const latest = planOf(path);
+				if (latest && !savePlan(path, settleBuilt(latest, run))) {
+					notify("Nothing in the code needed to change, but the plan could not be updated.", "error");
+				} else {
+					notify("Nothing in the code needed to change. The chart is recorded as built.");
+				}
 			} else {
-				notify("Nothing in the code needed to change. The chart is recorded as built.");
+				notify("Nothing in the scoped units needed to change.");
 			}
 		} else if (run.status === "built") {
 			const stuck = run.units.filter((u) => u.status !== "passed" && u.status !== "kept").length;
 			notify(stuck ? `The build is done, but ${stuck} ${stuck === 1 ? "unit is" : "units are"} stuck. Nothing has been written.` : "The build is ready to review. Nothing has been written.");
+			if (run.scope && !stuck && scriptsToReview(run, plan).length > 0) {
+				void reviewBuild(path);
+			}
 		}
 	}).finally(() => ended());
 }
@@ -704,7 +754,7 @@ function recordAccepted(path: string, script: string, runOverride?: BuildRun | n
 	// Only what the script has been given: a unit of it that passed later, and waits for review, is not built yet.
 	const accepted = run.units.filter((u) => u.status === "passed" && isGiven(u, plan) && scriptOf(u, plan) === script);
 	const recorded = recordBuilt(plan, plain(accepted), plain(run.units), builtFrom(run, plan) ?? {});
-	const finished = !scriptsToReview(run, plan).length && run.units.every((u) => u.status === "passed" || u.status === "kept");
+	const finished = !run.scope && !scriptsToReview(run, plan).length && run.units.every((u) => u.status === "passed" || u.status === "kept");
 	savePlan(path, finished ? settleBuilt(recorded, run) : recorded);
 }
 

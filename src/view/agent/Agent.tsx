@@ -11,10 +11,48 @@ import type { monaco } from "../editor/monaco";
 import { searchableText, searchableTextNow } from "../lsp/facts";
 import { review, openReview, type Check } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
-import { parseCustomAgentDocument, parsePromptFileDocument, parseSkillDocument, type AgentCustomizationsSnapshot } from "../../shared/agentCustomizations";
+import {
+	matchesApplyToGlob,
+	parseCustomAgentDocument,
+	parsePromptFileDocument,
+	parseSkillDocument,
+	substitutePromptArguments,
+	type AgentCustomizationsSnapshot,
+	type AgentPermissionProfile,
+	type InstructionItem,
+} from "../../shared/agentCustomizations";
 import { isLocalModelRef, parseModelRef } from "../../shared/agentModels";
 import { activeDoc, activePath, applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, relativeInWorkspace, save, scriptsCameTo, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
-import { activeThreadWorkspaceKey, agent, ask, chatSessionEpoch, chooseModel, clearEntries, clearSavedThreads, currentModel, currentModelNow, deleteThread, effectiveAgentModels, interrupt, isSessionBreak, pinThread, resetChatSession, resume, safely, setAgent, start, startNewThread, stop, switchThread, syncWorkspaceThreads, type Entry } from "./store";
+import {
+	activeThreadWorkspaceKey,
+	agent,
+	ask,
+	cancelForm,
+	chatSessionEpoch,
+	chooseModel,
+	chooseReasoningVariant,
+	clearEntries,
+	clearSavedThreads,
+	currentModel,
+	currentModelNow,
+	deleteThread,
+	effectiveAgentModels,
+	interrupt,
+	isSessionBreak,
+	pinThread,
+	replyForm,
+	replyPermission,
+	resetChatSession,
+	resume,
+	safely,
+	setAgent,
+	start,
+	startNewThread,
+	stop,
+	switchThread,
+	syncWorkspaceThreads,
+	type Entry,
+} from "./store";
 import {
 	applySimpleUnifiedDiff,
 	composeQuestion,
@@ -39,7 +77,17 @@ import { extractPlanTestCasesFromMarkdown, formatAgentThreadMarkdown, planMarkdo
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { summarizePlanForPrompt } from "../../shared/planSummary";
 import { DOC_FOLDERS, frontValue, isCatalog, promptText, registryTitle, slug } from "../../shared/projectDocs";
-import type { AgentModel, DocFile, TicketGitCommit, Workspace, WorkspaceGitRepo } from "../../shared/protocol";
+import type {
+	AgentFormPrompt,
+	AgentModel,
+	AgentPermissionPrompt,
+	AgentRuntimeAgentInfo,
+	AgentRuntimeCommandInfo,
+	DocFile,
+	TicketGitCommit,
+	Workspace,
+	WorkspaceGitRepo,
+} from "../../shared/protocol";
 import { keysIn, ticketColumn } from "../../shared/registryTickets";
 import { extractSchemaPreview, hasSchemaTables, referencedSchemaTables } from "../../shared/schemaIndex";
 import { renderTemplate } from "../../shared/templater";
@@ -109,6 +157,22 @@ const [draft, setDraft] = createSignal("");
 const [withSelection, setWithSelection] = createSignal(true);
 const [activeReplyIndex, setActiveReplyIndex] = createSignal<ReplyLinkIndex | undefined>(undefined);
 const [withWork, setWithWork] = createSignal(recall("agent.withWork") !== "no");
+type AttachedSkillCtx = {
+	id: string;
+	name: string;
+	path?: string;
+	runtimeId?: string;
+};
+type ActiveCustomAgentCtx = {
+	id: string;
+	slug: string;
+	name: string;
+	path?: string;
+	model?: string;
+	permissionProfile?: AgentPermissionProfile;
+	skills?: string[];
+	runtimeOnly?: boolean;
+};
 type AgentContextState = {
 	root: string | null;
 	pickedTicket: string | null;
@@ -119,8 +183,8 @@ type AgentContextState = {
 	withGitDiff: boolean;
 	withGoverningDocs: boolean;
 	attachedFiles: { path: string; rel: string }[];
-	attachedSkills: { id: string; name: string; path: string }[];
-	activeCustomAgent: { id: string; name: string; path: string } | null;
+	attachedSkills: AttachedSkillCtx[];
+	activeCustomAgent: ActiveCustomAgentCtx | null;
 };
 const [agentCtx, setAgentCtx] = createStore<AgentContextState>({
 	root: null,
@@ -135,12 +199,38 @@ const [agentCtx, setAgentCtx] = createStore<AgentContextState>({
 	attachedSkills: [],
 	activeCustomAgent: null,
 });
+type RuntimeSkillItem = { id: string; name: string; description?: string; path?: string };
+const [runtimeAgents, setRuntimeAgents] = createSignal<AgentRuntimeAgentInfo[]>([]);
+const [runtimeSkills, setRuntimeSkills] = createSignal<RuntimeSkillItem[]>([]);
+const [runtimeCommands, setRuntimeCommands] = createSignal<AgentRuntimeCommandInfo[]>([]);
+const [latestCustomSnap, setLatestCustomSnap] = createSignal<AgentCustomizationsSnapshot | null>(null);
+const [personaModelHint, setPersonaModelHint] = createSignal<string>("");
 const [sentTick, setSentTick] = createSignal(0);
 const [wsResetTick, setWsResetTick] = createSignal(0);
 /** Synchronous preparing lock held across async context assembly before `ask()` sets `agent.busy`. */
 const [preparing, setPreparing] = createSignal(false);
 let preparingLock = false;
 let preparingEpoch = 0;
+
+/** Parses a single-line `/command [args]` composer draft for the inline slash-command picker. */
+export function parseSlashDraft(text: string): { query: string; commandSlug: string; args: string } | null {
+	if (!text.startsWith("/") || text.includes("\n") || text.includes("\r")) return null;
+	const match = /^\/([A-Za-z0-9._-]*)(?:\s+([\s\S]*))?$/.exec(text);
+	if (!match) return null;
+	const commandSlug = match[1] ?? "";
+	const args = (match[2] ?? "").trim();
+	return { query: commandSlug.toLowerCase(), commandSlug, args };
+}
+
+/** Returns discovered instruction rules whose `applyTo` glob matches `activeRelPath` (workspace-relative). */
+export function matchingInstructionsForFile(
+	instructions: readonly InstructionItem[],
+	activeRelPath: string,
+): InstructionItem[] {
+	const rel = activeRelPath.replace(/\\/g, "/").replace(/^\/+/, "").trim();
+	if (!rel) return [];
+	return instructions.filter((inst) => Boolean(inst.applyTo?.trim()) && matchesApplyToGlob(rel, inst.applyTo!));
+}
 
 const CODE_FILE_RE = /\.(ssl|srvscr|ds|sql|ddl|pks|pkb|xfd|xml|js|ts|css|html)$/i;
 
@@ -350,6 +440,11 @@ function ensureAgentWorkspace(): boolean {
 	setActiveReplyIndex(undefined);
 	setDraft("");
 	setWithSelection(true);
+	setPersonaModelHint("");
+	setRuntimeAgents([]);
+	setRuntimeSkills([]);
+	setRuntimeCommands([]);
+	setLatestCustomSnap(null);
 	setAgentCtx((s) => {
 		s.root = curKey;
 		s.pickedTicket = null;
@@ -381,6 +476,11 @@ onWorkspaceFullReset(() => {
 	setActiveReplyIndex(undefined);
 	setDraft("");
 	setWithSelection(true);
+	setPersonaModelHint("");
+	setRuntimeAgents([]);
+	setRuntimeSkills([]);
+	setRuntimeCommands([]);
+	setLatestCustomSnap(null);
 	setAgentCtx((s) => {
 		s.root = null;
 		s.pickedTicket = null;
@@ -721,10 +821,13 @@ type PreparedContextSnapshot = {
 	gitRepos?: readonly WorkspaceGitRepo[];
 	activeCustomAgent?: AgentContextState["activeCustomAgent"];
 	attachedSkills?: AgentContextState["attachedSkills"];
+	matchingRules?: readonly InstructionItem[];
+	runtimeAgentIds?: ReadonlySet<string>;
+	runtimeSkillIds?: ReadonlySet<string>;
 };
 
 /**
- * Computes the exact pending context delta (persona/skills, ticket work, Git diff,
+ * Computes the exact pending context delta (persona/skills, applyTo rules, ticket work, Git diff,
  * governing docs, schema, referenced tables, registries, STATE.md, attached files)
  * with content-hash change detection and incremental `MAX_WORK_PROMPT_CHARS` budgeting
  * so slices that don't fit are never marked sent.
@@ -754,10 +857,24 @@ async function prepareContextDelta(
 	const gitReposNow = contextSnapshot !== undefined ? contextSnapshot.gitRepos : untrack(gitRepos);
 	const customAgent = contextSnapshot?.activeCustomAgent !== undefined ? contextSnapshot.activeCustomAgent : ctxNow.activeCustomAgent;
 	const attachedSkills = contextSnapshot?.attachedSkills !== undefined ? contextSnapshot.attachedSkills : ctxNow.attachedSkills;
+	const runtimeAgentIds = contextSnapshot?.runtimeAgentIds;
+	const runtimeSkillIds = contextSnapshot?.runtimeSkillIds;
+	const activeRelForRules =
+		activePathNow && wsNow && isInsideWorkspace(activePathNow, wsNow)
+			? relativeInWorkspace(activePathNow, wsNow).replace(/\\/g, "/")
+			: activePathNow && root && isInside(root, activePathNow)
+				? relativeTo(root, activePathNow).replace(/\\/g, "/")
+				: "";
+	const matchingRules =
+		contextSnapshot?.matchingRules !== undefined
+			? contextSnapshot.matchingRules
+			: matchingInstructionsForFile(untrack(latestCustomSnap)?.instructions ?? [], activeRelForRules);
 	const { addSlice, finish } = createContextAccumulator(alreadySent, MAX_WORK_PROMPT_CHARS, cut);
 
-	// 0. Selected Custom Agent persona & explicitly attached Skills come first so bulky optional slices never crowd them out (ADR 0053, ADR 0004).
-	if (customAgent) {
+	// 0. Selected Custom Agent persona & explicitly attached Skills come first so bulky optional slices never crowd them out (ADR 0053, ADR 0057).
+	// When opencode has natively loaded the agent or skill, pass its native ID in `ask()` instead of truncating a duplicate inline copy.
+	const agentLoadedNatively = Boolean(customAgent && runtimeAgentIds?.has(customAgent.slug.toLowerCase()));
+	if (customAgent && customAgent.path && !agentLoadedNatively) {
 		try {
 			const res = await backend.customizationRead(customAgent.path);
 			const parsed = parseCustomAgentDocument(res.text, customAgent.name);
@@ -773,6 +890,12 @@ async function prepareContextDelta(
 		}
 	}
 	for (const sk of attachedSkills) {
+		const isNative =
+			(sk.runtimeId && runtimeSkillIds?.has(sk.runtimeId.toLowerCase())) ||
+			runtimeSkillIds?.has(sk.id.toLowerCase()) ||
+			runtimeSkillIds?.has(sk.name.toLowerCase());
+		if (isNative) continue;
+		if (!sk.path) continue;
 		try {
 			const res = await backend.customizationRead(sk.path);
 			const parsed = parseSkillDocument(res.text, sk.name);
@@ -785,6 +908,22 @@ async function prepareContextDelta(
 			}
 		} catch {
 			// Skip if skill file was removed.
+		}
+	}
+	// 0b. File-scoped instruction rules (`applyTo` frontmatter globs) matching the active editor file (ADR 0057).
+	for (const inst of matchingRules.slice(0, 4)) {
+		try {
+			const res = await backend.customizationRead(inst.path);
+			const clean = frontMatter(res.text).body.trim() || res.text.trim();
+			if (clean) {
+				addSlice(
+					`rule:${inst.id}`,
+					`rule:${inst.name}`,
+					`INSTRUCTION RULE (${inst.name}, applyTo: ${inst.applyTo}):\n${cut(clean, 1800)}`,
+				);
+			}
+		} catch {
+			// Skip if rule file was removed.
 		}
 	}
 
@@ -933,6 +1072,37 @@ async function runAskAbout(
 		sentContext = { session: chatSession, root: curKey, hashes: new Map() };
 	}
 
+	const rtAgents = untrack(runtimeAgents);
+	const rtSkills = untrack(runtimeSkills);
+	const isAgentReady = snapshot(agent).status.state === "ready";
+	const rtAgentIdSet = new Set(isAgentReady ? rtAgents.map((a) => a.id.toLowerCase()) : []);
+	const rtSkillByLower = new Map<string, string>();
+	if (isAgentReady) {
+		for (const rs of rtSkills) {
+			rtSkillByLower.set(rs.id.toLowerCase(), rs.id);
+			if (rs.name) rtSkillByLower.set(rs.name.toLowerCase(), rs.id);
+		}
+	}
+	const resolvedNativeSkillIds: string[] = [];
+	const rtSkillIdSet = new Set<string>();
+	for (const sk of ctx.attachedSkills) {
+		const hit =
+			(sk.runtimeId && rtSkillByLower.get(sk.runtimeId.toLowerCase())) ||
+			rtSkillByLower.get(sk.id.toLowerCase()) ||
+			rtSkillByLower.get(sk.name.toLowerCase());
+		if (hit) {
+			if (!resolvedNativeSkillIds.includes(hit)) resolvedNativeSkillIds.push(hit);
+			rtSkillIdSet.add(hit.toLowerCase());
+			rtSkillIdSet.add(sk.id.toLowerCase());
+			rtSkillIdSet.add(sk.name.toLowerCase());
+			if (sk.runtimeId) rtSkillIdSet.add(sk.runtimeId.toLowerCase());
+		}
+	}
+	const activeRuntimeAgent =
+		ctx.activeCustomAgent && isAgentReady
+			? rtAgents.find((a) => a.id.toLowerCase() === ctx.activeCustomAgent!.slug.toLowerCase())?.id
+			: undefined;
+
 	const prepared = await prepareContextDelta(
 		ticket,
 		workOpts,
@@ -952,6 +1122,9 @@ async function runAskAbout(
 			gitRepos: untrack(gitRepos),
 			activeCustomAgent: ctx.activeCustomAgent,
 			attachedSkills: ctx.attachedSkills,
+			matchingRules: matchingInstructionsForFile(untrack(latestCustomSnap)?.instructions ?? [], file),
+			runtimeAgentIds: rtAgentIdSet,
+			runtimeSkillIds: rtSkillIdSet,
 		},
 	);
 	if (!sameWorkspace()) return false;
@@ -964,8 +1137,27 @@ async function runAskAbout(
 		return false;
 	}
 	const text = composeQuestion(question, context && { ...context, file }, prepared.text || undefined);
-	const withWhat = [context ? `${file} ${context.label}` : "", ...prepared.labels].filter(Boolean).join("; ");
+	const nativeLabels = [
+		...(activeRuntimeAgent && ctx.activeCustomAgent ? [`agent:${ctx.activeCustomAgent.name}`] : []),
+		...resolvedNativeSkillIds.map((id) => `skill:${id}`),
+	];
+	const withWhat = [context ? `${file} ${context.label}` : "", ...nativeLabels, ...prepared.labels].filter(Boolean).join("; ");
 	const isCatalogPrompt = /INDEX\.md|Update catalogs/i.test(question);
+	const reasoningVariant = curState.settings.agentReasoningVariant?.trim() || undefined;
+	// If the user explicitly sends a single-line `/command [args]` matching an opencode runtime-only command (no local Hub file),
+	// dispatch it through `POST /api/session/{id}/command` so opencode expands and executes its native command template (P2-8).
+	const runtimeCommandCall = (() => {
+		if (!isAgentReady) return undefined;
+		const parsedCmd = parseSlashDraft(question.trim());
+		if (!parsedCmd?.commandSlug) return undefined;
+		const slugLower = parsedCmd.commandSlug.toLowerCase();
+		const hasHubPrompt = (untrack(latestCustomSnap)?.prompts ?? []).some(
+			(p) => p.command.replace(/^\//, "").toLowerCase() === slugLower,
+		);
+		if (hasHubPrompt) return undefined;
+		const rtCmd = untrack(runtimeCommands).find((c) => c.name.toLowerCase() === slugLower);
+		return rtCmd ? { name: rtCmd.name, ...(parsedCmd.args ? { args: parsedCmd.args } : {}) } : undefined;
+	})();
 	// Hand off synchronously to `ask()`, which sets `agent.busy = true` before its first await,
 	// so switching workspaces mid-turn cannot leave the new workspace stuck on "Preparing context…".
 	releasePreparing?.();
@@ -973,6 +1165,11 @@ async function runAskAbout(
 		title: "SSL Studio chat",
 		keep: true,
 		sessionID: chatSession ?? undefined,
+		...(resolvedNativeSkillIds.length ? { skills: resolvedNativeSkillIds } : {}),
+		...(activeRuntimeAgent ? { agent: activeRuntimeAgent } : {}),
+		...(runtimeCommandCall ? { command: runtimeCommandCall } : {}),
+		...(ctx.activeCustomAgent?.permissionProfile ? { permissionProfile: ctx.activeCustomAgent.permissionProfile } : {}),
+		...(reasoningVariant ? { variant: reasoningVariant } : {}),
 		show: withWhat ? `${question}  (with ${withWhat})` : question,
 		turn: {
 			ticket: ticket || undefined,
@@ -1736,7 +1933,18 @@ function EntryView(props: { entry: Entry }) {
 	return (
 		<div class={["entry", props.entry.role, { streaming: Boolean(props.entry.streaming) }]} aria-busy={props.entry.streaming ? "true" : undefined}>
 			<Show when={props.entry.role === "agent"} fallback={<pre>{props.entry.text}</pre>}>
-				<div class="md" innerHTML={html()} onClick={(e) => void followReplyLink(e)} onKeyDown={followReplyKeyDown} />
+				<Show when={props.entry.reasoning?.trim()}>
+					<details class="agent-reasoning">
+						<summary class="agent-reasoning-summary">
+							<Icon name="lightbulb" />
+							<span>{props.entry.streaming && !props.entry.text.trim() ? "Thinking…" : "Reasoning"}</span>
+						</summary>
+						<pre class="agent-reasoning-body">{props.entry.reasoning}</pre>
+					</details>
+				</Show>
+				<Show when={props.entry.text.trim() || !props.entry.reasoning?.trim()}>
+					<div class="md" innerHTML={html()} onClick={(e) => void followReplyLink(e)} onKeyDown={followReplyKeyDown} />
+				</Show>
 				<Show when={!props.entry.streaming && props.entry.text.trim()}>
 					<div class="agent-reply-actions" role="group" aria-label="Capture reply">
 						<button type="button" class="link" title="Copy reply as Markdown" onClick={copyReply}>
@@ -1800,6 +2008,164 @@ function EntryView(props: { entry: Entry }) {
 				</Show>
 			</Show>
 		</div>
+	);
+}
+
+/** Inline approval card for opt-in interactive/read-only opencode `permission.asked` events (`shell` never allows "always"). */
+function PermissionApprovalCard(props: { prompt: AgentPermissionPrompt }) {
+	const [submitting, setSubmitting] = createSignal(false);
+	const decide = async (decision: "once" | "always" | "reject") => {
+		if (submitting()) return;
+		setSubmitting(true);
+		try {
+			await replyPermission(props.prompt.sessionID, props.prompt.id, decision);
+		} finally {
+			setSubmitting(false);
+		}
+	};
+	return (
+		<div class="agent-approval-card" role="alertdialog" aria-label={`Permission requested: ${props.prompt.action}`}>
+			<div class="agent-approval-head">
+				<Icon name="shield" />
+				<strong>Permission requested</strong>
+				<span class="agent-approval-badge">{props.prompt.action}</span>
+			</div>
+			<Show when={props.prompt.message}>
+				<p class="agent-approval-msg">{props.prompt.message}</p>
+			</Show>
+			<Show when={props.prompt.resources.length > 0}>
+				<ul class="agent-approval-resources">
+					<For each={props.prompt.resources.slice(0, 8)}>
+						{(res) => (
+							<li>
+								<code>{res}</code>
+							</li>
+						)}
+					</For>
+				</ul>
+			</Show>
+			<div class="agent-approval-actions">
+				<button type="button" class="primary" disabled={submitting()} onClick={() => void decide("once")}>
+					Allow once
+				</button>
+				<Show when={props.prompt.allowAlways}>
+					<button type="button" disabled={submitting()} onClick={() => void decide("always")}>
+						Allow always
+					</button>
+				</Show>
+				<button type="button" disabled={submitting()} onClick={() => void decide("reject")}>
+					Deny
+				</button>
+			</div>
+		</div>
+	);
+}
+
+/** Inline question form card for opt-in interactive opencode `form.created` events. */
+function FormPromptCard(props: { form: AgentFormPrompt }) {
+	const initial: Record<string, unknown> = {};
+	for (const f of props.form.fields) {
+		if (f.type === "boolean") initial[f.key] = false;
+		else if (f.options?.length) initial[f.key] = f.options[0]!.value;
+		else initial[f.key] = "";
+	}
+	const [values, setValues] = createStore<Record<string, unknown>>(initial);
+	const [submitting, setSubmitting] = createSignal(false);
+	const submit = async (e: Event) => {
+		e.preventDefault();
+		if (submitting()) return;
+		setSubmitting(true);
+		try {
+			await replyForm(props.form.sessionID, props.form.id, { ...snapshot(values) });
+		} finally {
+			setSubmitting(false);
+		}
+	};
+	const cancel = async () => {
+		if (submitting()) return;
+		setSubmitting(true);
+		try {
+			await cancelForm(props.form.sessionID, props.form.id);
+		} finally {
+			setSubmitting(false);
+		}
+	};
+	return (
+		<form class="agent-approval-card agent-form-card" onSubmit={(e) => void submit(e)} aria-label={props.form.title}>
+			<div class="agent-approval-head">
+				<Icon name="question" />
+				<strong>{props.form.title}</strong>
+			</div>
+			<div class="agent-form-fields">
+				<For each={props.form.fields}>
+					{(field) => (
+						<label class="agent-form-field">
+							<span class="agent-form-label">
+								{field.title}
+								<Show when={field.required}> *</Show>
+							</span>
+							<Show when={field.description}>
+								<span class="agent-form-desc">{field.description}</span>
+							</Show>
+							<Show
+								when={field.type === "boolean"}
+								fallback={
+									<Show
+										when={Boolean(field.options?.length)}
+										fallback={
+											<input
+												type={field.type === "number" ? "number" : "text"}
+												required={Boolean(field.required)}
+												value={String(values[field.key] ?? "")}
+												onInput={(e) => {
+													const raw = e.currentTarget.value;
+													setValues((s) => {
+														s[field.key] = field.type === "number" ? (raw === "" ? "" : Number(raw)) : raw;
+													});
+												}}
+											/>
+										}
+									>
+										<select
+											value={String(values[field.key] ?? "")}
+											onChange={(e) => {
+												const val = e.currentTarget.value;
+												setValues((s) => {
+													s[field.key] = val;
+												});
+											}}
+										>
+											<For each={field.options ?? []}>
+												{(opt) => <option value={opt.value}>{opt.label}</option>}
+											</For>
+										</select>
+									</Show>
+								}
+							>
+								<input
+									type="checkbox"
+									checked={Boolean(values[field.key])}
+									onChange={(e) => {
+										const checked = e.currentTarget.checked;
+										setValues((s) => {
+											s[field.key] = checked;
+										});
+									}}
+								/>
+							</Show>
+						</label>
+					)}
+				</For>
+			</div>
+			<div class="agent-approval-actions">
+				<button type="submit" class="primary" disabled={submitting()}>
+					Submit
+				</button>
+				<button type="button" disabled={submitting()} onClick={() => void cancel()}>
+					Cancel
+				</button>
+			</div>
+		</form>
 	);
 }
 
@@ -2026,6 +2392,14 @@ export function AgentPanel() {
 	};
 	/** True whenever the configured/active model is non-local — works both pre-start and after live `agentOwnModels` Settings edits (B8, Q2, Defect 2). */
 	const configuredPaidModel = () => configuredPaidModelFor(currentModel(), agent.models, state.settings.agentOwnModels);
+	const activeModelVariants = createMemo(() => modelOf(currentModel())?.variants ?? []);
+	const activeRelPath = createMemo(() => {
+		const p = activePath();
+		const ws = state.workspace;
+		if (!p || !ws || !isInsideWorkspace(p, ws)) return "";
+		return relativeInWorkspace(p, ws).replace(/\\/g, "/");
+	});
+	const matchingRules = createMemo(() => matchingInstructionsForFile(latestCustomSnap()?.instructions ?? [], activeRelPath()));
 	// Real measured next-turn delta size & token budget (approx 1 token ≈ 4 chars), debounced (350ms) and decoupled from cursor-selection moves.
 	const rawDeltaSrc = createMemo(
 		() => {
@@ -2041,6 +2415,10 @@ export function AgentPanel() {
 			const files = agentCtx.attachedFiles.map((f) => ({ path: f.path, rel: f.rel }));
 			const customAgent = agentCtx.activeCustomAgent ? { ...agentCtx.activeCustomAgent } : null;
 			const skills = agentCtx.attachedSkills.map((sk) => ({ ...sk }));
+			const rules = matchingRules();
+			const ready = agent.status.state === "ready";
+			const rtAgentIds = ready ? runtimeAgents().map((a) => a.id.toLowerCase()) : [];
+			const rtSkillIds = ready ? runtimeSkills().map((s) => s.id.toLowerCase()) : [];
 			const allDocs = docs();
 			const curPath = activePath() ?? "";
 			const curDoc = activeDoc();
@@ -2068,9 +2446,15 @@ export function AgentPanel() {
 				files,
 				filesKey: files.map((f) => `${f.path}|${f.rel}`).join("\n"),
 				activeCustomAgent: customAgent,
-				customAgentKey: customAgent ? `${customAgent.id}|${customAgent.path}` : "",
+				customAgentKey: customAgent ? `${customAgent.id}|${customAgent.slug}|${customAgent.path ?? ""}` : "",
 				attachedSkills: skills,
-				skillsKey: skills.map((sk) => `${sk.id}|${sk.path}`).join("\n"),
+				skillsKey: skills.map((sk) => `${sk.id}|${sk.path ?? ""}|${sk.runtimeId ?? ""}`).join("\n"),
+				matchingRules: rules,
+				rulesKey: rules.map((r) => `${r.id}|${r.applyTo ?? ""}`).join("\n"),
+				rtAgentIds,
+				rtAgentKey: rtAgentIds.join(","),
+				rtSkillIds,
+				rtSkillKey: rtSkillIds.join(","),
 				customVer: customizationsVersion(),
 				tree: state.treeVersion,
 				sent: sentTick(),
@@ -2101,6 +2485,9 @@ export function AgentPanel() {
 						a.filesKey === b.filesKey &&
 						a.customAgentKey === b.customAgentKey &&
 						a.skillsKey === b.skillsKey &&
+						a.rulesKey === b.rulesKey &&
+						a.rtAgentKey === b.rtAgentKey &&
+						a.rtSkillKey === b.rtSkillKey &&
 						a.customVer === b.customVer &&
 						a.tree === b.tree &&
 						a.sent === b.sent &&
@@ -2157,6 +2544,9 @@ export function AgentPanel() {
 					gitRepos: src.gitReposSnapshot,
 					activeCustomAgent: src.activeCustomAgent,
 					attachedSkills: src.attachedSkills,
+					matchingRules: src.matchingRules,
+					runtimeAgentIds: new Set(src.rtAgentIds),
+					runtimeSkillIds: new Set(src.rtSkillIds),
 				},
 			);
 			return { chars: prepared.text.length, breakdown: prepared.breakdown, dropped: prepared.dropped };
@@ -2679,11 +3069,11 @@ export function AgentPanel() {
 		);
 		box?.focus();
 	};
-	const [customSnap, setCustomSnap] = createSignal<AgentCustomizationsSnapshot | null>(null);
+	const customSnap = latestCustomSnap;
 	onCleanup(
 		onWorkspaceFullReset(() => {
 			setNotSent("");
-			setCustomSnap(null);
+			setLatestCustomSnap(null);
 			deltaSrcInitialized = false;
 			setDebouncedDeltaSrc(null);
 		}),
@@ -2697,10 +3087,10 @@ export function AgentPanel() {
 			const startReset = workspaceResetEpoch();
 			void backend.customizations().then(
 				(snap) => {
-					if (!cancelled && !unmounted && sameWorkspaceSession(startKey, startRoot, startReset)) setCustomSnap(snap);
+					if (!cancelled && !unmounted && sameWorkspaceSession(startKey, startRoot, startReset)) setLatestCustomSnap(snap);
 				},
 				() => {
-					if (!cancelled && !unmounted && sameWorkspaceSession(startKey, startRoot, startReset)) setCustomSnap(null);
+					if (!cancelled && !unmounted && sameWorkspaceSession(startKey, startRoot, startReset)) setLatestCustomSnap(null);
 				},
 			);
 			return () => {
@@ -2708,6 +3098,110 @@ export function AgentPanel() {
 			};
 		},
 	);
+	createEffect(
+		() => [agent.status.state, workspaceKey(state.workspace) ?? "", state.workspace?.root ?? "", customizationsVersion(), wsResetTick()] as const,
+		([st, expectedKey, expectedRoot]) => {
+			if (st !== "ready") {
+				setRuntimeAgents([]);
+				setRuntimeSkills([]);
+				setRuntimeCommands([]);
+				return;
+			}
+			let cancelled = false;
+			const startKey = expectedKey ? canonical(expectedKey) : null;
+			const startRoot = expectedRoot ? canonical(expectedRoot) : null;
+			const startReset = workspaceResetEpoch();
+			void Promise.allSettled([
+				backend.agent("agents", []) as Promise<AgentRuntimeAgentInfo[]>,
+				backend.agent("skills", [[]]) as Promise<RuntimeSkillItem[]>,
+				backend.agent("commands", []) as Promise<AgentRuntimeCommandInfo[]>,
+			]).then(([agRes, skRes, cmdRes]) => {
+				if (cancelled || unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
+				setRuntimeAgents(agRes.status === "fulfilled" && Array.isArray(agRes.value) ? agRes.value : []);
+				setRuntimeSkills(skRes.status === "fulfilled" && Array.isArray(skRes.value) ? skRes.value : []);
+				setRuntimeCommands(cmdRes.status === "fulfilled" && Array.isArray(cmdRes.value) ? cmdRes.value : []);
+			});
+			return () => {
+				cancelled = true;
+			};
+		},
+	);
+
+	const activatePersona = async (persona: ActiveCustomAgentCtx | null) => {
+		setPersonaModelHint("");
+		setAgentCtx((s) => {
+			s.activeCustomAgent = persona;
+		});
+		sentContext = { session: null, root: lastWorkspaceKey, hashes: new Map() };
+		setSentTick((n) => n + 1);
+		resetChatSession();
+		if (!persona) return;
+		// Auto-attach declared persona skills (matching Hub skills or opencode runtime skills).
+		const wantedSkills = persona.skills ?? [];
+		if (wantedSkills.length) {
+			const hubSkills = untrack(customSnap)?.skills ?? [];
+			const rtSkills = untrack(runtimeSkills);
+			const toAdd: AttachedSkillCtx[] = [];
+			for (const ref of wantedSkills) {
+				const lower = ref.trim().toLowerCase();
+				if (!lower) continue;
+				const hubHit = hubSkills.find((sk) => sk.name.toLowerCase() === lower || sk.id.toLowerCase() === lower);
+				const rtHit = rtSkills.find((rs) => rs.id.toLowerCase() === lower || rs.name.toLowerCase() === lower);
+				if (hubHit) {
+					toAdd.push({
+						id: hubHit.id,
+						name: hubHit.name,
+						path: hubHit.path,
+						...(rtHit ? { runtimeId: rtHit.id } : {}),
+					});
+				} else if (rtHit) {
+					toAdd.push({
+						id: `runtime:${rtHit.id}`,
+						name: rtHit.name || rtHit.id,
+						runtimeId: rtHit.id,
+					});
+				}
+			}
+			if (toAdd.length) {
+				setAgentCtx((s) => {
+					for (const item of toAdd) {
+						if (!s.attachedSkills.some((x) => x.id === item.id || x.name.toLowerCase() === item.name.toLowerCase())) {
+							s.attachedSkills.push(item);
+						}
+					}
+				});
+			}
+		}
+		// Handle persona model hint safely: auto-switch ONLY if confirmed local; otherwise show a one-click confirmation chip.
+		const hinted = persona.model?.trim() ?? "";
+		if (hinted) {
+			const parsedHint = parseModelRef(hinted);
+			const parsedCur = parseModelRef(currentModelNow());
+			if (parsedHint && parsedHint.normalized !== parsedCur?.normalized) {
+				const eff = effectiveAgentModels(snapshot(agent).models, snapshot(state).settings.agentOwnModels);
+				const localInCatalog = eff.find((m) => parseModelRef(modelRef(m))?.normalized === parsedHint.normalized && m.local);
+				if (localInCatalog) {
+					const switched = await chooseModel(modelRef(localInCatalog));
+					if (switched) notify(`Switched to persona model ${modelRef(localInCatalog)}.`);
+				} else {
+					setPersonaModelHint(hinted);
+				}
+			}
+		}
+	};
+
+	const availableSkillCount = createMemo(() => {
+		const seen = new Set<string>();
+		for (const sk of customSnap()?.skills ?? []) seen.add(sk.name.toLowerCase());
+		for (const rs of runtimeSkills()) seen.add((rs.name || rs.id).toLowerCase());
+		return seen.size;
+	});
+
+	const availableAgentCount = createMemo(() => {
+		const hub = customSnap()?.agents ?? [];
+		const rtVisible = runtimeAgents().filter((a) => !a.hidden);
+		return hub.length + rtVisible.length;
+	});
 
 	const pickSkill = async () => {
 		const startWs = snapshot(state).workspace;
@@ -2715,8 +3209,48 @@ export function AgentPanel() {
 		const startKey = startRawKey ? canonical(startRawKey) : null;
 		const startRoot = startWs?.root ? canonical(startWs.root) : null;
 		const startReset = workspaceResetEpoch();
-		const skills = customSnap()?.skills ?? [];
-		if (!skills.length) {
+		const hubSkills = customSnap()?.skills ?? [];
+		const rtSkills = runtimeSkills();
+		const rtByLower = new Map<string, RuntimeSkillItem>();
+		for (const rs of rtSkills) {
+			rtByLower.set(rs.id.toLowerCase(), rs);
+			if (rs.name) rtByLower.set(rs.name.toLowerCase(), rs);
+		}
+		type SkillChoice = {
+			key: string;
+			ctx: AttachedSkillCtx;
+			badge: { text: string; tone: "active" | "muted" };
+			detail: string;
+		};
+		const choices: SkillChoice[] = [];
+		const seenLower = new Set<string>();
+		for (const sk of hubSkills) {
+			const rtHit = rtByLower.get(sk.name.toLowerCase()) ?? rtByLower.get(sk.id.toLowerCase());
+			seenLower.add(sk.name.toLowerCase());
+			if (rtHit) seenLower.add(rtHit.id.toLowerCase());
+			choices.push({
+				key: sk.id,
+				ctx: { id: sk.id, name: sk.name, path: sk.path, ...(rtHit ? { runtimeId: rtHit.id } : {}) },
+				badge: {
+					text: rtHit ? `${sk.scope === "workspace" ? "Workspace" : "User"} · opencode` : sk.scope === "workspace" ? "Workspace" : "User",
+					tone: sk.scope === "workspace" ? "active" : "muted",
+				},
+				detail: sk.description,
+			});
+		}
+		for (const rs of rtSkills) {
+			const lowerId = rs.id.toLowerCase();
+			const lowerName = (rs.name || rs.id).toLowerCase();
+			if (seenLower.has(lowerId) || seenLower.has(lowerName)) continue;
+			seenLower.add(lowerId);
+			choices.push({
+				key: `runtime:${rs.id}`,
+				ctx: { id: `runtime:${rs.id}`, name: rs.name || rs.id, runtimeId: rs.id },
+				badge: { text: "opencode", tone: "muted" },
+				detail: rs.description || "Loaded in opencode runtime",
+			});
+		}
+		if (!choices.length) {
 			const picked = await choose("No Agent Skills (SKILL.md) found yet. Open Agent Customizations to create one?", ["Open Customizations"]);
 			if (unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
 			if (picked === "Open Customizations") openCustomizations("skills");
@@ -2725,14 +3259,14 @@ export function AgentPanel() {
 		const already = new Set(snapshot(agentCtx).attachedSkills.map((s) => s.id));
 		const picked = await quickPick<string>({
 			title: "Attach Agent Skill to next turn",
-			placeholder: "Search discovered Workspace and User skills…",
+			placeholder: "Search discovered Workspace, User, and opencode skills…",
 			items: [
-				...skills.map((sk) => ({
-					label: sk.name,
-					value: sk.id,
-					checked: already.has(sk.id),
-					badge: { text: sk.scope === "workspace" ? "Workspace" : "User", tone: sk.scope === "workspace" ? "active" : "muted" },
-					detail: sk.description,
+				...choices.map((c) => ({
+					label: c.ctx.name,
+					value: c.key,
+					checked: already.has(c.key),
+					badge: c.badge,
+					detail: c.detail,
 					icon: "extensions" as const,
 				})),
 				{ label: "Configure Agent Customizations…", value: "__open__", icon: "gear", divide: true },
@@ -2740,12 +3274,12 @@ export function AgentPanel() {
 		});
 		if (!picked || unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
 		if (picked === "__open__") return openCustomizations("skills");
-		const found = skills.find((s) => s.id === picked);
+		const found = choices.find((c) => c.key === picked);
 		if (!found) return;
 		setAgentCtx((s) => {
-			const exists = s.attachedSkills.some((x) => x.id === found.id);
-			if (exists) s.attachedSkills = s.attachedSkills.filter((x) => x.id !== found.id);
-			else s.attachedSkills.push({ id: found.id, name: found.name, path: found.path });
+			const exists = s.attachedSkills.some((x) => x.id === found.ctx.id);
+			if (exists) s.attachedSkills = s.attachedSkills.filter((x) => x.id !== found.ctx.id);
+			else s.attachedSkills.push(found.ctx);
 		});
 	};
 
@@ -2755,23 +3289,77 @@ export function AgentPanel() {
 		const startKey = startRawKey ? canonical(startRawKey) : null;
 		const startRoot = startWs?.root ? canonical(startWs.root) : null;
 		const startReset = workspaceResetEpoch();
-		const list = customSnap()?.agents ?? [];
-		if (!list.length) {
+		const hubList = customSnap()?.agents ?? [];
+		const rtList = runtimeAgents().filter((a) => !a.hidden);
+		const rtById = new Map(rtList.map((a) => [a.id.toLowerCase(), a]));
+		type AgentChoice = {
+			key: string;
+			ctx: ActiveCustomAgentCtx;
+			badge: { text: string; tone: "active" | "muted" };
+			detail: string;
+		};
+		const choices: AgentChoice[] = [];
+		const seenSlugs = new Set<string>();
+		for (const a of hubList) {
+			const slugLower = (a.slug || a.name).toLowerCase();
+			seenSlugs.add(slugLower);
+			const loaded = rtById.has(slugLower);
+			const metaBits = [
+				a.permissionProfile && a.permissionProfile !== "sandbox" ? `profile:${a.permissionProfile}` : "",
+				a.model ? `model:${a.model}` : "",
+				a.skills?.length ? `${a.skills.length} ${a.skills.length === 1 ? "skill" : "skills"}` : "",
+				a.description,
+			].filter(Boolean);
+			choices.push({
+				key: a.id,
+				ctx: {
+					id: a.id,
+					slug: a.slug || a.name,
+					name: a.name,
+					path: a.path,
+					...(a.model ? { model: a.model } : {}),
+					...(a.permissionProfile ? { permissionProfile: a.permissionProfile } : {}),
+					...(a.skills?.length ? { skills: a.skills } : {}),
+				},
+				badge: {
+					text: loaded ? `${a.scope === "workspace" ? "Workspace" : "User"} · opencode` : a.scope === "workspace" ? "Workspace" : "User",
+					tone: a.scope === "workspace" ? "active" : "muted",
+				},
+				detail: metaBits.join(" · "),
+			});
+		}
+		for (const ra of rtList) {
+			if (seenSlugs.has(ra.id.toLowerCase())) continue;
+			seenSlugs.add(ra.id.toLowerCase());
+			choices.push({
+				key: `runtime:${ra.id}`,
+				ctx: {
+					id: `runtime:${ra.id}`,
+					slug: ra.id,
+					name: ra.name || ra.id,
+					...(ra.model ? { model: ra.model } : {}),
+					runtimeOnly: true,
+				},
+				badge: { text: `opencode · ${ra.mode}`, tone: "muted" },
+				detail: ra.description || "Built-in or discovered opencode agent",
+			});
+		}
+		if (!choices.length) {
 			openCustomizations("agents");
 			return;
 		}
 		const curId = snapshot(agentCtx).activeCustomAgent?.id ?? "";
 		const picked = await quickPick<string>({
-			title: "Select Custom Agent Persona",
-			placeholder: "Choose a custom *.agent.md persona…",
+			title: "Select Agent Persona",
+			placeholder: "Choose a custom agent or opencode runtime agent…",
 			items: [
 				{ label: "Default SSL Studio Assistant", value: "__default__", checked: !curId, icon: "sparkle" },
-				...list.map((a) => ({
-					label: a.name,
-					value: a.id,
-					checked: curId === a.id,
-					badge: { text: a.scope === "workspace" ? "Workspace" : "User", tone: a.scope === "workspace" ? "active" : "muted" },
-					detail: a.description,
+				...choices.map((c) => ({
+					label: c.ctx.name,
+					value: c.key,
+					checked: curId === c.key,
+					badge: c.badge,
+					detail: c.detail,
 					icon: "hubot" as const,
 				})),
 				{ label: "Configure Custom Agents…", value: "__open__", icon: "gear", divide: true },
@@ -2780,11 +3368,170 @@ export function AgentPanel() {
 		if (!picked || unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
 		if (picked === "__open__") return openCustomizations("agents");
 		if (picked === "__default__") {
-			setAgentCtx((s) => { s.activeCustomAgent = null; });
+			await activatePersona(null);
 			return;
 		}
-		const found = list.find((a) => a.id === picked);
-		if (found) setAgentCtx((s) => { s.activeCustomAgent = { id: found.id, name: found.name, path: found.path }; });
+		const found = choices.find((c) => c.key === picked);
+		if (found) await activatePersona(found.ctx);
+	};
+
+	// Inline `/` slash-command picker (ADR 0057): blends Hub prompts/commands + opencode runtime commands with `$ARGUMENTS` expansion.
+	type SlashItem = {
+		key: string;
+		command: string;
+		slug: string;
+		title: string;
+		description: string;
+		badge: string;
+		path?: string;
+		agent?: string;
+		hasArguments?: boolean;
+	};
+	const allSlashItems = createMemo((): SlashItem[] => {
+		const out: SlashItem[] = [];
+		const seen = new Set<string>();
+		for (const pf of customSnap()?.prompts ?? []) {
+			const slug = pf.command.replace(/^\//, "").toLowerCase();
+			if (!slug || seen.has(slug)) continue;
+			seen.add(slug);
+			out.push({
+				key: pf.id,
+				command: pf.command.startsWith("/") ? pf.command : `/${pf.command}`,
+				slug,
+				title: pf.title,
+				description: pf.description,
+				badge: pf.source === "opencode" ? "opencode" : pf.scope === "workspace" ? "Workspace" : "User",
+				path: pf.path,
+				agent: pf.agent,
+				hasArguments: pf.hasArguments,
+			});
+		}
+		for (const rc of runtimeCommands()) {
+			const slug = rc.name.replace(/^\//, "").toLowerCase();
+			if (!slug || seen.has(slug)) continue;
+			seen.add(slug);
+			out.push({
+				key: `runtime:${slug}`,
+				command: `/${rc.name.replace(/^\//, "")}`,
+				slug,
+				title: rc.name,
+				description: rc.description || "opencode runtime command",
+				badge: "opencode",
+			});
+		}
+		return out.sort((a, b) => a.slug.localeCompare(b.slug));
+	});
+	const [slashDismissedFor, setSlashDismissedFor] = createSignal<string | null>(null);
+	const [slashIndex, setSlashIndex] = createSignal(0);
+	const parsedSlash = createMemo(() => {
+		const d = draft();
+		if (slashDismissedFor() === d) return null;
+		return parseSlashDraft(d);
+	});
+	const slashMatches = createMemo(() => {
+		const parsed = parsedSlash();
+		if (!parsed) return [] as SlashItem[];
+		const q = parsed.query;
+		const list = allSlashItems();
+		if (!q) return list.slice(0, 10);
+		return list
+			.filter((item) => item.slug.includes(q) || item.title.toLowerCase().includes(q) || item.description.toLowerCase().includes(q))
+			.sort((a, b) => Number(b.slug.startsWith(q)) - Number(a.slug.startsWith(q)) || a.slug.localeCompare(b.slug))
+			.slice(0, 10);
+	});
+	createEffect(
+		() => [parsedSlash()?.query ?? "", slashMatches().length] as const,
+		([, len]) => {
+			setSlashIndex((idx) => (len === 0 ? 0 : Math.min(idx, len - 1)));
+		},
+	);
+	const applySlashCommand = async (item: SlashItem, rawArgs: string) => {
+		const startWs = snapshot(state).workspace;
+		const startRawKey = workspaceKey(startWs);
+		const startKey = startRawKey ? canonical(startRawKey) : null;
+		const startRoot = startWs?.root ? canonical(startWs.root) : null;
+		const startReset = workspaceResetEpoch();
+		if (item.path) {
+			try {
+				const res = await backend.customizationRead(item.path);
+				if (unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
+				const parsed = parsePromptFileDocument(res.text, item.slug);
+				const expanded = substitutePromptArguments(parsed.body || res.text, rawArgs);
+				if (parsed.agent) {
+					const hubHit = (untrack(customSnap)?.agents ?? []).find(
+						(a) => a.slug.toLowerCase() === parsed.agent!.toLowerCase() || a.name.toLowerCase() === parsed.agent!.toLowerCase(),
+					);
+					const rtHit = untrack(runtimeAgents).find((a) => a.id.toLowerCase() === parsed.agent!.toLowerCase());
+					if (hubHit) {
+						await activatePersona({
+							id: hubHit.id,
+							slug: hubHit.slug || hubHit.name,
+							name: hubHit.name,
+							path: hubHit.path,
+							...(hubHit.model ? { model: hubHit.model } : {}),
+							...(hubHit.permissionProfile ? { permissionProfile: hubHit.permissionProfile } : {}),
+							...(hubHit.skills?.length ? { skills: hubHit.skills } : {}),
+						});
+					} else if (rtHit) {
+						await activatePersona({
+							id: `runtime:${rtHit.id}`,
+							slug: rtHit.id,
+							name: rtHit.name || rtHit.id,
+							...(rtHit.model ? { model: rtHit.model } : {}),
+							runtimeOnly: true,
+						});
+					}
+					// Re-check workspace & mount state after awaiting persona/model prompt so a switch never leaks drafts (P2-8).
+					if (unmounted || !sameWorkspaceSession(startKey, startRoot, startReset)) return;
+				}
+				setSlashDismissedFor(expanded);
+				setDraft(expanded);
+				setNotSent("");
+				box?.focus();
+			} catch (e: any) {
+				notify(`Could not load command ${item.command}: ${String(e?.message ?? e)}`, "error");
+			}
+			return;
+		}
+		const literal = `${item.command}${rawArgs ? ` ${rawArgs}` : ""}`;
+		setSlashDismissedFor(literal);
+		setDraft(literal);
+		setNotSent("");
+		box?.focus();
+	};
+	const onComposerKeyDown = (e: KeyboardEvent) => {
+		if (e.isComposing || e.keyCode === 229) return;
+		const matches = slashMatches();
+		const parsed = parsedSlash();
+		if (parsed && matches.length > 0) {
+			if (e.key === "ArrowDown") {
+				e.preventDefault();
+				setSlashIndex((i) => (i + 1) % matches.length);
+				return;
+			}
+			if (e.key === "ArrowUp") {
+				e.preventDefault();
+				setSlashIndex((i) => (i - 1 + matches.length) % matches.length);
+				return;
+			}
+			if (e.key === "Escape") {
+				e.preventDefault();
+				setSlashDismissedFor(draft());
+				return;
+			}
+			if ((e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey))) {
+				const chosen = matches[slashIndex()] ?? matches[0];
+				if (chosen) {
+					e.preventDefault();
+					void applySlashCommand(chosen, parsed.args);
+					return;
+				}
+			}
+		}
+		if (shouldSendOnComposerKeyDown(e)) {
+			e.preventDefault();
+			send();
+		}
 	};
 
 	const promptMenuItems = (): MenuItem[] => {
@@ -2991,6 +3738,19 @@ export function AgentPanel() {
 				<span>
 					{agent.status.state === "ready" ? `opencode ${agent.status.version}` : agent.status.state === "starting" ? "Starting opencode…" : agent.status.state === "failed" ? "opencode failed" : state.info?.opencode?.ok ? "opencode is not running" : state.info?.opencode?.version ? `opencode ${state.info.opencode.version} cannot be used` : "opencode not found"}
 				</span>
+				<span class="spacer" />
+				<button
+					type="button"
+					class="agent-mode-pill"
+					title="Configure opencode server mode (private process, local background service, or remote URL) in Settings"
+					onClick={() => void import("../commands").then((m) => m.openSettings("agent"))}
+				>
+					{agent.status.serverMode === "service" || (agent.status.state !== "ready" && state.settings.agentUseBackgroundService && !state.settings.agentServerUrl)
+						? "Local service"
+						: agent.status.serverMode === "remote" || Boolean(state.settings.agentServerUrl)
+							? "Remote"
+							: "Private"}
+				</button>
 			</div>
 			{/* Why it is off, when it is there and cannot be used: a version outside the range the adapter was written for. */}
 			<Show when={agent.status.message || (state.info?.opencode && !state.info.opencode.ok && state.info.opencode.message)}>
@@ -3034,6 +3794,31 @@ export function AgentPanel() {
 						</For>
 					</select>
 				</label>
+				<Show when={activeModelVariants().length > 0 || Boolean(state.settings.agentReasoningVariant)}>
+					<label class="agent-variant-row">
+						<span>Reasoning</span>
+						<select
+							aria-label="Reasoning variant"
+							value={state.settings.agentReasoningVariant ?? ""}
+							onChange={(e) => void safely("The reasoning variant was not changed", () => chooseReasoningVariant(e.currentTarget.value))}
+						>
+							<option value="">Default</option>
+							<Show
+								when={
+									Boolean(state.settings.agentReasoningVariant) &&
+									!activeModelVariants().includes(state.settings.agentReasoningVariant!)
+								}
+							>
+								<option value={state.settings.agentReasoningVariant!}>
+									{state.settings.agentReasoningVariant} (saved)
+								</option>
+							</Show>
+							<For each={activeModelVariants()}>
+								{(v) => <option value={v}>{v}</option>}
+							</For>
+						</select>
+					</label>
+				</Show>
 				<Show when={usable().some((m) => !m.local)}>
 					<p class="agent-note">$ marks a model that is not local. Its prompts may cost money, and choosing one asks first.</p>
 				</Show>
@@ -3147,7 +3932,13 @@ export function AgentPanel() {
 						</Show>
 					)}
 				</For>
-				<Show when={isBusy() && !agent.entries.some((e) => e.streaming)}>
+				<For each={agent.pendingPermissions}>
+					{(p) => <PermissionApprovalCard prompt={p} />}
+				</For>
+				<For each={agent.pendingForms}>
+					{(f) => <FormPromptCard form={f} />}
+				</For>
+				<Show when={isBusy() && !agent.entries.some((e) => e.streaming) && agent.pendingPermissions.length === 0 && agent.pendingForms.length === 0}>
 					<p class="agent-waiting" role="status">
 						{preparing() && !agent.busy
 							? "Preparing context…"
@@ -3158,13 +3949,38 @@ export function AgentPanel() {
 				</Show>
 			</div>
 			<form class="composer" onSubmit={(e) => (e.preventDefault(), send())}>
+				<Show when={parsedSlash() && slashMatches().length > 0}>
+					<div class="agent-slash-menu" role="listbox" aria-label="Slash commands">
+						<For each={slashMatches()}>
+							{(item, idx) => (
+								<button
+									type="button"
+									role="option"
+									aria-selected={idx() === slashIndex() ? "true" : "false"}
+									class={["agent-slash-item", { active: idx() === slashIndex() }]}
+									onMouseEnter={() => setSlashIndex(idx())}
+									onMouseDown={(e) => e.preventDefault()}
+									onClick={() => void applySlashCommand(item, parsedSlash()?.args ?? "")}
+								>
+									<span class="agent-slash-cmd">{item.command}</span>
+									<span class="agent-slash-desc">{item.description || item.title}</span>
+									<span class="agent-slash-badge">{item.badge}</span>
+								</button>
+							)}
+						</For>
+					</div>
+				</Show>
 				<textarea
 					ref={box}
 					aria-label="Question for the agent"
-					placeholder={`Ask about this code (${composerSendShortcutLabel()})`}
+					placeholder={`Ask about this code or type / for commands (${composerSendShortcutLabel()})`}
 					value={draft()}
-					onInput={(e) => (setDraft(e.currentTarget.value), setNotSent(""))}
-					onKeyDown={(e) => shouldSendOnComposerKeyDown(e) && (e.preventDefault(), send())}
+					onInput={(e) => {
+						setSlashDismissedFor(null);
+						setDraft(e.currentTarget.value);
+						setNotSent("");
+					}}
+					onKeyDown={onComposerKeyDown}
 				/>
 				<Show when={notSent()}>
 					<p class="composer-note" role="status">
@@ -3312,21 +4128,59 @@ export function AgentPanel() {
 						<button
 							type="button"
 							class="agent-ctx-chip"
-							title={`Attach a discovered SKILL.md bundle (${customSnap()?.skills.length ?? 0} available)`}
+							title={`Attach a discovered SKILL.md or opencode runtime skill (${availableSkillCount()} available)`}
 							onClick={() => void pickSkill()}
 						>
 							+ Skill…
 						</button>
-						<Show when={(customSnap()?.agents.length ?? 0) > 0 || agentCtx.activeCustomAgent}>
+						<Show when={availableAgentCount() > 0 || agentCtx.activeCustomAgent}>
 							<button
 								type="button"
 								class={["agent-ctx-chip", { active: Boolean(agentCtx.activeCustomAgent) }]}
 								aria-pressed={agentCtx.activeCustomAgent ? "true" : "false"}
-								title="Select a custom *.agent.md persona for this turn"
+								title={
+									agentCtx.activeCustomAgent
+										? `Active persona: ${agentCtx.activeCustomAgent.name}${agentCtx.activeCustomAgent.permissionProfile && agentCtx.activeCustomAgent.permissionProfile !== "sandbox" ? ` (${agentCtx.activeCustomAgent.permissionProfile})` : ""}`
+										: "Select a custom agent persona or opencode agent"
+								}
 								onClick={() => void pickCustomAgent()}
 							>
 								<Icon name="hubot" />
-								<span>{agentCtx.activeCustomAgent ? agentCtx.activeCustomAgent.name : "Persona…"}</span>
+								<span>
+									{agentCtx.activeCustomAgent
+										? `${agentCtx.activeCustomAgent.name}${agentCtx.activeCustomAgent.permissionProfile && agentCtx.activeCustomAgent.permissionProfile !== "sandbox" ? ` · ${agentCtx.activeCustomAgent.permissionProfile}` : ""}`
+										: "Persona…"}
+								</span>
+							</button>
+						</Show>
+						<Show when={personaModelHint()}>
+							{(hint) => (
+								<button
+									type="button"
+									class="agent-ctx-chip agent-ctx-hint"
+									title={`Persona suggests model ${hint()}. Click to confirm switching models.`}
+									onClick={() => {
+										const target = hint();
+										void safely("The model was not changed", async () => {
+											const ok = await chooseModel(target);
+											if (ok) setPersonaModelHint("");
+										});
+									}}
+								>
+									<Icon name="sparkle" />
+									<span>Use {hint()}…</span>
+								</button>
+							)}
+						</Show>
+						<Show when={matchingRules().length > 0}>
+							<button
+								type="button"
+								class="agent-ctx-chip active"
+								title={`File-scoped applyTo instruction rules active for ${activeRelPath()}: ${matchingRules().map((r) => `${r.name} (${r.applyTo})`).join(", ")}. Click to view in Customizations.`}
+								onClick={() => openCustomizations("instructions")}
+							>
+								<Icon name="book" />
+								<span>Rules ({matchingRules().length})</span>
 							</button>
 						</Show>
 						<For each={agentCtx.attachedSkills}>

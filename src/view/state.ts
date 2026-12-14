@@ -4456,6 +4456,8 @@ on("settingsChanged", () => {
 	const prevOwnModels = JSON.stringify(prevSettings.agentOwnModels ?? []);
 	const prevServerUrl = prevSettings.agentServerUrl ?? "";
 	const prevServerConfig = prevSettings.agentServerConfig ?? "";
+	const prevReasoningVariant = prevSettings.agentReasoningVariant ?? "";
+	const prevUseBgService = Boolean(prevSettings.agentUseBackgroundService);
 	void loadSettings().then(() => {
 		if (workspaceResetEpoch() !== startEpoch || snapshot(state).workspace?.root !== startRoot) return;
 		const nextSettings = snapshot(state).settings;
@@ -4465,8 +4467,10 @@ on("settingsChanged", () => {
 		const ownChanged = JSON.stringify(nextSettings.agentOwnModels ?? []) !== prevOwnModels;
 		const serverChanged =
 			(nextSettings.agentServerUrl ?? "") !== prevServerUrl ||
-			(nextSettings.agentServerConfig ?? "") !== prevServerConfig;
-		if (modelChanged || serverChanged) {
+			(nextSettings.agentServerConfig ?? "") !== prevServerConfig ||
+			Boolean(nextSettings.agentUseBackgroundService) !== prevUseBgService;
+		const variantChanged = (nextSettings.agentReasoningVariant ?? "") !== prevReasoningVariant;
+		if (modelChanged || serverChanged || variantChanged) {
 			resetChatSession(false);
 		}
 		if (ownChanged && !serverChanged) {

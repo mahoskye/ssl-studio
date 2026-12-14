@@ -231,8 +231,9 @@ describe("Agent Customizations parsers, templates, discovery, and MCP trust secu
 		expect(merged.activeToolServers).toEqual(["trusted-docs"]);
 		const parsed = JSON.parse(merged.configJson!);
 		expect(parsed.provider.ollama.url).toBe("http://127.0.0.1:11434");
-		expect(Object.keys(parsed.mcp)).toEqual(["trusted-docs"]);
-		expect(parsed.mcp["trusted-docs"].command).toEqual(["bun", "run", "docs-mcp"]);
+		expect(Object.keys(parsed.mcp.servers)).toEqual(["trusted-docs"]);
+		expect(parsed.mcp.servers["trusted-docs"].command).toEqual(["bun", "run", "docs-mcp"]);
+		expect(Object.hasOwn(parsed.mcp.servers["trusted-docs"], "enabled")).toBe(false);
 
 		// When all servers are untrusted or disabled, base config is untouched and zero MCP tools are enabled.
 		const none = mergeMcpIntoOpencodeConfig(baseCfg, [entries[0]!, entries[1]!]);
@@ -366,8 +367,9 @@ describe("Agent Customizations parsers, templates, discovery, and MCP trust secu
 			]);
 			expect(merged.activeToolServers).toEqual(["shared"]);
 			const mergedObj = JSON.parse(merged.configJson!);
-			expect(Object.keys(mergedObj.mcp)).toEqual(["shared"]);
-			expect(mergedObj.mcp.shared.url).toBe("https://user.example/mcp");
+			expect(Object.keys(mergedObj.mcp.servers)).toEqual(["shared"]);
+			expect(mergedObj.mcp.servers.shared.url).toBe("https://user.example/mcp");
+			expect(Object.hasOwn(mergedObj.mcp.servers.shared, "enabled")).toBe(false);
 
 			// 7. parseMcpConfigJson validates IDs and http(s): protocols on disk reads.
 			const filtered = parseMcpConfigJson(JSON.stringify({

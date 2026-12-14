@@ -7,10 +7,26 @@
 // back as text the UI turns into reviewed edits (ADR 0002). The service
 // password is generated here, held in memory and never logged or stored.
 import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { Subprocess } from "bun";
-import type { AgentModel, AgentReply, AgentStatus } from "../shared/protocol";
-import { mergeMcpIntoOpencodeConfig, validateAgentServerUrl, type McpServerEntry } from "../shared/agentCustomizations";
-import { extractReplyParts, type AgentRuntime } from "./agentRuntime";
+import type {
+	AgentModel,
+	AgentPermissionProfile,
+	AgentReply,
+	AgentRuntimeAgentInfo,
+	AgentRuntimeCommandInfo,
+	AgentServerMode,
+	AgentStatus,
+	OpencodeServiceStatus,
+} from "../shared/protocol";
+import {
+	buildOpencodeConfigOverlay,
+	validateAgentServerUrl,
+	type OpencodeOverlayInput,
+} from "../shared/agentCustomizations";
+import { extractReplyParts, type AgentAskInput, type AgentRuntime, type AgentRuntimeConfig, type AgentSkillInfo } from "./agentRuntime";
 import { compareVersions, OPENCODE_RANGE, opencodeCommand, verbatim } from "./tools";
 import { isLocalModelRef, LOCAL_PROVIDERS, parseModelRef } from "../shared/agentModels";
 import { createRedactedLineStream } from "../shared/outputChannels";
@@ -37,6 +53,78 @@ const NO_TOOLS_OF_ITS_OWN = ["read", "glob", "grep", "subagent", "skill"];
  */
 const MCP_RESOURCE_TOOLS = new Set(["opencode_list_mcp_resources", "opencode_read_mcp_resource", "opencode_watch_mcp_event"]);
 const DENY = ["shell", "webfetch", "websearch", "external_directory", "question", "edit", "browser", "experimental_image_generate", "opencode_list_mcp_resources", "opencode_read_mcp_resource", "opencode_watch_mcp_event", ...NO_TOOLS_OF_ITS_OWN];
+const INTERACTIVE_ASK_ACTIONS = ["edit", "shell", "webfetch", "websearch", "question"] as const;
+const MAX_SERVICE_STATE_BYTES = 64 * 1024;
+
+export type OpencodePermissionRule = { action: string; resource: string; effect: "allow" | "deny" | "ask" };
+
+/**
+ * Computes the opencode session permission ruleset for the requested execution profile (ADR 0004, ADR 0057).
+ * - Automation turns and `"sandbox"` (default) enforce the full 16-action deny ruleset (opening MCP resource tools only when opted-in).
+ * - `"read-only"` allows workspace read/search/skill/subagent tools and asks on `question`, keeping writes/shell/web denied.
+ * - `"interactive"` allows workspace read/search/skill/subagent tools and requires explicit user approval (`ask`) for `edit`, `shell`, `webfetch`, `websearch`, and `question`, while keeping `external_directory`, `browser`, and `experimental_image_generate` denied.
+ */
+export function buildSessionPermissions(
+	profile: AgentPermissionProfile = "sandbox",
+	allowMcpTools = false,
+	isAutomation = false,
+): OpencodePermissionRule[] {
+	// Fail-closed: only explicit "read-only" or "interactive" on non-automation turns unlock extra tools;
+	// empty strings, unknown strings, and automation turns ALWAYS enforce the full 16-action sandbox.
+	const effectiveProfile: AgentPermissionProfile =
+		!isAutomation && (profile === "read-only" || profile === "interactive") ? profile : "sandbox";
+	if (effectiveProfile === "sandbox") {
+		const denied = allowMcpTools ? DENY.filter((action) => !MCP_RESOURCE_TOOLS.has(action)) : DENY;
+		return denied.map((action) => ({ action, resource: "*", effect: "deny" }));
+	}
+	const rules: OpencodePermissionRule[] = [];
+	const alwaysDenied = ["external_directory", "browser", "experimental_image_generate"];
+	if (!allowMcpTools) alwaysDenied.push(...MCP_RESOURCE_TOOLS);
+	if (effectiveProfile === "read-only") {
+		alwaysDenied.push("shell", "edit", "webfetch", "websearch");
+		for (const action of alwaysDenied) rules.push({ action, resource: "*", effect: "deny" });
+		rules.push({ action: "question", resource: "*", effect: "ask" });
+		for (const action of NO_TOOLS_OF_ITS_OWN) rules.push({ action, resource: "*", effect: "allow" });
+		return rules;
+	}
+	// interactive
+	for (const action of alwaysDenied) rules.push({ action, resource: "*", effect: "deny" });
+	for (const action of INTERACTIVE_ASK_ACTIONS) rules.push({ action, resource: "*", effect: "ask" });
+	for (const action of NO_TOOLS_OF_ITS_OWN) rules.push({ action, resource: "*", effect: "allow" });
+	return rules;
+}
+
+/** Resolves the default opencode local background service state path (`$XDG_STATE_HOME/opencode/service.json`). */
+export function defaultOpencodeServiceStatePath(home = homedir()): string {
+	const xdgState = process.env.XDG_STATE_HOME?.trim();
+	const stateBase = xdgState || join(home, ".local", "state");
+	return join(stateBase, "opencode", "service.json");
+}
+
+/** Reads local opencode background service coordinates at runtime only (password stays strictly in memory). */
+export function readLocalOpencodeServiceFile(statePath = defaultOpencodeServiceStatePath()): {
+	url: string;
+	password: string;
+	version?: string;
+	pid?: number;
+} | null {
+	try {
+		if (!existsSync(statePath)) return null;
+		const st = statSync(statePath);
+		if (!st.isFile() || st.size > MAX_SERVICE_STATE_BYTES) return null;
+		const parsed = JSON.parse(readFileSync(statePath, "utf8"));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+		const rawUrl = typeof parsed.url === "string" ? parsed.url.trim() : "";
+		const password = typeof parsed.password === "string" ? parsed.password : "";
+		if (!rawUrl) return null;
+		const url = validateAgentServerUrl(rawUrl, true, password ? [password] : undefined);
+		const version = typeof parsed.version === "string" && parsed.version.trim() ? parsed.version.trim() : undefined;
+		const pid = typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : undefined;
+		return { url, password, ...(version ? { version } : {}), ...(pid !== undefined ? { pid } : {}) };
+	} catch {
+		return null;
+	}
+}
 /** Providers that run on the user's own machines. Anything else may bill. */
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 const TURN_TIMEOUT_MS = 15 * 60_000;
@@ -61,24 +149,7 @@ const SKILLS_STEADY_MS = 2_000;
 export const UNGUARDED_TOOLS = ["worktree_create", "session_move"];
 const UNGUARDED = new RegExp(`\\b(${UNGUARDED_TOOLS.join("|")})\\b`);
 
-export type AgentOptions = {
-	serverConfig?: string;
-	serverUrl?: string;
-	model?: string;
-	ownModels?: string[];
-	/** Explicitly user-confirmed model refs (e.g. from user settings) permitted even when non-local. */
-	confirmedModels?: string[];
-	/** Explicitly permits the configured non-local model for this adapter instance. */
-	allowPaidModel?: boolean;
-	/** Trusted/configured MCP servers discovered by CustomizationsStore (only trusted & enabled servers are passed to opencode). */
-	mcpServers?: McpServerEntry[];
-	/** For tests: overrides startup URL wait timeout (default 30 s). */
-	startupTimeoutMs?: number;
-	/** For tests: overrides per-request API timeout (default 60 s). */
-	apiTimeoutMs?: number;
-	/** For tests: overrides SSE reconnect delay (default 1000 ms). */
-	reconnectDelayMs?: number;
-};
+export type AgentOptions = AgentRuntimeConfig;
 
 type Waiter = {
 	resolve: (outcome: AgentReply["outcome"]) => void;
@@ -355,12 +426,16 @@ export class Agent implements AgentRuntime {
 	private dyingProcs = new Set<Subprocess<"pipe", "pipe", "pipe">>();
 	private base = "";
 	private auth = "";
+	private serverMode: AgentServerMode = "private";
 	private status: AgentStatus = { state: "off" };
 	private starting?: Promise<void>;
 	private startEpoch = 0;
 	private workspaceEpoch = 0;
 	private skillsWarm = false;
 	private sessions = new Set<string>();
+	private interactiveSessions = new Set<string>();
+	private pendingPermissions = new Map<string, Map<string, string>>();
+	private pendingForms = new Map<string, Set<string>>();
 	private sessionModels = new Map<string, string>();
 	private seenMessages = new Map<string, Set<string>>();
 	private activeSessions = new Map<string, symbol>();
@@ -379,16 +454,54 @@ export class Agent implements AgentRuntime {
 		private onOutput?: (line: string) => void,
 	) {}
 
+	private computeOverlay(opts: AgentOptions) {
+		const overlay: OpencodeOverlayInput = {
+			...(opts.opencodeOverlay ?? {}),
+			mcpServers: opts.mcpServers ?? opts.opencodeOverlay?.mcpServers ?? [],
+		};
+		return buildOpencodeConfigOverlay(opts.serverConfig, overlay);
+	}
+
+	private locationQuery(): string {
+		const root = this.root();
+		return root ? `?location[directory]=${encodeURIComponent(root)}` : "";
+	}
+
+	private clearPendingApprovals(sessionID: string, notifyServer = true): void {
+		const perms = this.pendingPermissions.get(sessionID);
+		this.pendingPermissions.delete(sessionID);
+		const forms = this.pendingForms.get(sessionID);
+		this.pendingForms.delete(sessionID);
+		if (!notifyServer || !this.base) return;
+		const encSession = encodeURIComponent(sessionID);
+		if (perms) {
+			for (const reqID of perms.keys()) {
+				void this.api("POST", `/api/session/${encSession}/permission/${encodeURIComponent(reqID)}/reply`, { decision: "reject" }).catch(() => {});
+			}
+		}
+		if (forms) {
+			for (const formID of forms) {
+				void this.api("DELETE", `/api/session/${encSession}/form/${encodeURIComponent(formID)}`).catch(() => {});
+			}
+		}
+	}
+
 	configure(options: AgentOptions) {
 		if (this.disposed) return;
-		const prevMerged = mergeMcpIntoOpencodeConfig(this.options.serverConfig, this.options.mcpServers ?? []);
-		const nextMerged = mergeMcpIntoOpencodeConfig(options.serverConfig, options.mcpServers ?? []);
-		const changed =
+		const prevMerged = this.computeOverlay(this.options);
+		const nextMerged = this.computeOverlay(options);
+		const transportChanged =
+			options.serverUrl !== this.options.serverUrl ||
+			Boolean(options.useBackgroundService) !== Boolean(this.options.useBackgroundService);
+		const overlayChanged =
 			prevMerged.configJson !== nextMerged.configJson ||
 			prevMerged.activeToolServers.join("\0") !== nextMerged.activeToolServers.join("\0") ||
-			options.serverUrl !== this.options.serverUrl;
+			Boolean(this.options.opencodeOverlay?.disableProjectConfig) !== Boolean(options.opencodeOverlay?.disableProjectConfig);
+		const usesPrivateEnv = this.serverMode === "private";
 		this.options = options;
-		if (changed && this.status.state !== "off") this.stop();
+		if ((transportChanged || (usesPrivateEnv && overlayChanged)) && this.status.state !== "off") {
+			this.stop();
+		}
 	}
 
 	async workspaceChanged(restartPrivateServer = false) {
@@ -403,16 +516,20 @@ export class Agent implements AgentRuntime {
 		this.activeSessions.clear();
 		const ids = [...this.sessions];
 		this.sessions.clear();
+		this.interactiveSessions.clear();
 		this.sessionModels.clear();
 		this.seenMessages.clear();
 		for (const id of ids) {
+			this.clearPendingApprovals(id, true);
 			void this.api("DELETE", `/api/session/${encodeURIComponent(id)}`).catch(() => {});
 		}
-		// When switching to a different folder, clear workspace-scoped MCP config and stop a private opencode child
+		// When switching to a different folder, clear workspace-scoped overlay and stop a private opencode child
 		// so the old workspace's cwd and MCP servers never leak into the newly opened workspace.
 		if (restartPrivateServer) {
 			this.options.mcpServers = undefined;
-			if (!this.options.serverUrl && this.status.state !== "off") {
+			this.options.opencodeOverlay = undefined;
+			this.skillsWarm = false;
+			if (!this.options.serverUrl && !this.options.useBackgroundService && this.status.state !== "off") {
 				this.stop();
 			}
 		}
@@ -424,20 +541,30 @@ export class Agent implements AgentRuntime {
 	}
 
 	async call(method: string, args: unknown[]): Promise<unknown> {
-		if (this.disposed && method !== "status" && method !== "stop" && method !== "closeSession") {
+		if (this.disposed && method !== "status" && method !== "stop" && method !== "closeSession" && method !== "serviceStatus") {
 			throw new Error("agent is disposed");
 		}
 		switch (method) {
 			case "status":
 				return this.status;
+			case "serviceStatus":
+				return this.serviceStatus();
 			case "start":
 				await this.ensure();
 				return this.status;
 			case "stop":
 				this.stop();
 				return this.status;
+			case "reload":
+				return this.reload();
 			case "models":
 				return this.models();
+			case "agents":
+				return this.agents();
+			case "commands":
+				return this.commands();
+			case "mcpStatus":
+				return this.mcpStatus();
 			case "skills": {
 				const wanted = Array.isArray(args[0]) ? args[0].filter((x): x is string => typeof x === "string") : [];
 				return this.skills(wanted);
@@ -454,7 +581,65 @@ export class Agent implements AgentRuntime {
 				if (typeof sessionID !== "string" || !this.sessions.has(sessionID)) {
 					throw new Error("unknown agent session");
 				}
+				this.clearPendingApprovals(sessionID, true);
 				return this.api("POST", `/api/session/${encodeURIComponent(sessionID)}/interrupt`);
+			}
+			case "replyPermission": {
+				const payload = args[0] as { sessionID?: string; requestID?: string; decision?: string; message?: string } | undefined;
+				const sessionID = typeof payload?.sessionID === "string" ? payload.sessionID : "";
+				const requestID = typeof payload?.requestID === "string" ? payload.requestID : "";
+				const rawDecision = typeof payload?.decision === "string" ? payload.decision : "";
+				if (!sessionID || !this.sessions.has(sessionID) || !this.interactiveSessions.has(sessionID) || !requestID) {
+					throw new Error("unknown or non-interactive agent permission request");
+				}
+				const pending = this.pendingPermissions.get(sessionID);
+				if (!pending || !pending.has(requestID)) {
+					throw new Error("unknown or already-resolved agent permission request");
+				}
+				if (rawDecision !== "once" && rawDecision !== "always" && rawDecision !== "reject") {
+					throw new Error("invalid permission decision");
+				}
+				const action = (pending.get(requestID) ?? "").trim().toLowerCase();
+				// Never permit "always" for shell commands (ADR 0004 / ADR 0057 / opencode-api.md).
+				const decision = action === "shell" && rawDecision === "always" ? "once" : rawDecision;
+				pending.delete(requestID);
+				const message = typeof payload?.message === "string" && payload.message.trim() ? payload.message.trim().slice(0, 500) : undefined;
+				await this.api("POST", `/api/session/${encodeURIComponent(sessionID)}/permission/${encodeURIComponent(requestID)}/reply`, {
+					decision,
+					...(message ? { message } : {}),
+				});
+				return { ok: true, decision };
+			}
+			case "replyForm": {
+				const payload = args[0] as { sessionID?: string; formID?: string; answer?: Record<string, unknown> } | undefined;
+				const sessionID = typeof payload?.sessionID === "string" ? payload.sessionID : "";
+				const formID = typeof payload?.formID === "string" ? payload.formID : "";
+				if (
+					!sessionID ||
+					!this.sessions.has(sessionID) ||
+					!this.interactiveSessions.has(sessionID) ||
+					!formID ||
+					!this.pendingForms.get(sessionID)?.has(formID) ||
+					!payload?.answer ||
+					typeof payload.answer !== "object" ||
+					Array.isArray(payload.answer)
+				) {
+					throw new Error("invalid or non-interactive agent form reply");
+				}
+				this.pendingForms.get(sessionID)?.delete(formID);
+				await this.api("POST", `/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(formID)}/reply`, {
+					answer: payload.answer,
+				});
+				return { ok: true };
+			}
+			case "cancelForm": {
+				const payload = args[0] as { sessionID?: string; formID?: string } | undefined;
+				const sessionID = typeof payload?.sessionID === "string" ? payload.sessionID : "";
+				const formID = typeof payload?.formID === "string" ? payload.formID : "";
+				if (!sessionID || !this.sessions.has(sessionID) || !formID) return false;
+				this.pendingForms.get(sessionID)?.delete(formID);
+				await this.api("DELETE", `/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(formID)}`).catch(() => {});
+				return true;
 			}
 			case "closeSession": {
 				const sessionID = args[0];
@@ -468,6 +653,7 @@ export class Agent implements AgentRuntime {
 	}
 
 	closeSession(sessionID: string): void {
+		this.clearPendingApprovals(sessionID, true);
 		const waiter = this.waiters.get(sessionID);
 		if (waiter) {
 			waiter.abort?.abort();
@@ -476,6 +662,7 @@ export class Agent implements AgentRuntime {
 		}
 		this.activeSessions.delete(sessionID);
 		this.sessions.delete(sessionID);
+		this.interactiveSessions.delete(sessionID);
 		this.sessionModels.delete(sessionID);
 		this.seenMessages.delete(sessionID);
 		if (this.base) {
@@ -516,23 +703,46 @@ export class Agent implements AgentRuntime {
 				if (!LOOPBACK_HOSTS.has(host) && !serverPassword.trim()) {
 					throw new Error("Remote agent server requires OPENCODE_SERVER_PASSWORD to be set in the environment.");
 				}
+				this.serverMode = "remote";
 				this.base = validatedUrl;
 				this.auth = basicAuth(serverPassword);
 				this.activeSecrets = [...runSecrets];
+			} else if (this.options.useBackgroundService) {
+				const svc = readLocalOpencodeServiceFile(this.options.serviceStatePath);
+				if (!svc) {
+					throw new Error(
+						"Local opencode background service is not running (service.json not found or invalid). Run `opencode service start`, or disable 'Attach to local opencode background service' in Settings to use a private server.",
+					);
+				}
+				if (svc.password) runSecrets.push(svc.password);
+				this.serverMode = "service";
+				this.base = svc.url;
+				this.auth = basicAuth(svc.password);
+				this.activeSecrets = [...runSecrets];
 			} else {
+				this.serverMode = "private";
 				const password = randomBytes(24).toString("base64url");
 				runSecrets.push(password);
 				this.activeSecrets = [...runSecrets];
 				const env: Record<string, string> = {};
 				for (const [k, v] of Object.entries(process.env)) {
 					const upper = k.toUpperCase();
-					if (v !== undefined && upper !== "OPENCODE_SERVER_PASSWORD" && upper !== "OPENCODE_CONFIG_CONTENT" && upper !== "OPENCODE_PASSWORD") {
+					if (
+						v !== undefined &&
+						upper !== "OPENCODE_SERVER_PASSWORD" &&
+						upper !== "OPENCODE_CONFIG_CONTENT" &&
+						upper !== "OPENCODE_PASSWORD" &&
+						upper !== "OPENCODE_DISABLE_PROJECT_CONFIG"
+					) {
 						env[k] = v;
 					}
 				}
 				env.OPENCODE_PASSWORD = password;
-				const merged = mergeMcpIntoOpencodeConfig(this.options.serverConfig, this.options.mcpServers ?? []);
+				const merged = this.computeOverlay(this.options);
 				if (merged.configJson) env.OPENCODE_CONFIG_CONTENT = merged.configJson;
+				if (this.options.opencodeOverlay?.disableProjectConfig) {
+					env.OPENCODE_DISABLE_PROJECT_CONFIG = "1";
+				}
 				// The npm shim under a path with a space is a line written out for cmd.exe: Windows is given it as written.
 				const proc = Bun.spawn(this.command, { env, stdin: "pipe", stdout: "pipe", stderr: "pipe", cwd: this.root() ?? undefined, windowsVerbatimArguments: verbatim(this.command) });
 				spawned = proc;
@@ -563,6 +773,9 @@ export class Agent implements AgentRuntime {
 						}
 						this.waiters.clear();
 						this.sessions.clear();
+						this.interactiveSessions.clear();
+						this.pendingPermissions.clear();
+						this.pendingForms.clear();
 						this.sessionModels.clear();
 						this.seenMessages.clear();
 						this.setStatus({ state: "failed", message: "opencode stopped." });
@@ -600,7 +813,7 @@ export class Agent implements AgentRuntime {
 				throw new Error(sseResult.error || "opencode event stream was rejected.");
 			}
 			if (this.status.state === "starting") {
-				this.setStatus({ state: "ready", version });
+				this.setStatus({ state: "ready", version, serverMode: this.serverMode });
 			}
 		} catch (e: any) {
 			const failMessage = redactSecrets(String(e?.message ?? e), runSecrets.length ? runSecrets : this.activeSecrets);
@@ -633,6 +846,9 @@ export class Agent implements AgentRuntime {
 		this.waiters.clear();
 		this.activeSessions.clear();
 		this.sessions.clear();
+		this.interactiveSessions.clear();
+		this.pendingPermissions.clear();
+		this.pendingForms.clear();
 		this.sessionModels.clear();
 		this.seenMessages.clear();
 		if (this.proc) {
@@ -830,7 +1046,7 @@ export class Agent implements AgentRuntime {
 					waiter.resolve("failed");
 				}
 				this.waiters.clear();
-				const alive = Boolean(this.options.serverUrl) || isProcAlive(this.proc);
+				const alive = Boolean(this.options.serverUrl) || Boolean(this.options.useBackgroundService) || isProcAlive(this.proc);
 				if (!nonRetryable && alive && attempt < 3) {
 					const delay = this.options.reconnectDelayMs ?? 1000;
 					const timer = setTimeout(() => {
@@ -867,12 +1083,14 @@ export class Agent implements AgentRuntime {
 					.find((m) => m?.type === "idle");
 				const outcome = /^(succeeded|failed|interrupted)$/.exec(String(idle?.outcome))?.[1] as AgentReply["outcome"] | undefined;
 				if (!outcome) {
-					// Cancel any pending form that arrived while the SSE stream was down so the turn does not hang for 15 min.
-					const forms = ((await this.api("GET", `/api/session/${encodeURIComponent(sessionID)}/form`).catch(() => null))?.data ?? []) as any[];
-					if (Array.isArray(forms)) {
-						for (const f of forms) {
-							if (typeof f?.id === "string" && f.id) {
-								void this.api("DELETE", `/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(f.id)}`).catch(() => {});
+					if (!this.interactiveSessions.has(sessionID)) {
+						// Cancel any pending form that arrived while the SSE stream was down so non-interactive turns never hang.
+						const forms = ((await this.api("GET", `/api/session/${encodeURIComponent(sessionID)}/form`).catch(() => null))?.data ?? []) as any[];
+						if (Array.isArray(forms)) {
+							for (const f of forms) {
+								if (typeof f?.id === "string" && f.id) {
+									void this.api("DELETE", `/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(f.id)}`).catch(() => {});
+								}
 							}
 						}
 					}
@@ -888,23 +1106,100 @@ export class Agent implements AgentRuntime {
 	}
 
 	private dispatch(event: { type: string; data?: any }) {
-		const sessionID = event.data?.sessionID ?? event.data?.form?.sessionID;
+		const sessionID = event.data?.sessionID ?? event.data?.form?.sessionID ?? event.data?.request?.sessionID;
 		if (typeof sessionID !== "string" || !sessionID || !this.sessions.has(sessionID)) return;
+		const isInteractive = this.interactiveSessions.has(sessionID);
+
+		if (event.type === "permission.asked") {
+			const req = event.data?.request ?? event.data;
+			const reqID = typeof req?.id === "string" ? req.id : "";
+			const action = typeof req?.action === "string" ? req.action : "unknown";
+			const resources = Array.isArray(req?.resources) ? req.resources.filter((r: unknown): r is string => typeof r === "string") : [];
+			const message = typeof req?.message === "string" ? req.message : undefined;
+			if (!reqID) return;
+			if (!isInteractive) {
+				void this.api("POST", `/api/session/${encodeURIComponent(sessionID)}/permission/${encodeURIComponent(reqID)}/reply`, { decision: "reject" }).catch(() => {});
+				return;
+			}
+			let map = this.pendingPermissions.get(sessionID);
+			if (!map) {
+				map = new Map();
+				this.pendingPermissions.set(sessionID, map);
+			}
+			const isShellAction = action.trim().toLowerCase() === "shell";
+			map.set(reqID, action);
+			this.emit("permission.asked", {
+				id: reqID,
+				sessionID,
+				action,
+				resources,
+				...(message ? { message } : {}),
+				allowAlways: !isShellAction,
+			});
+			return;
+		}
+		if (event.type === "permission.replied") {
+			const reqID = typeof event.data?.requestID === "string" ? event.data.requestID : typeof event.data?.id === "string" ? event.data.id : "";
+			if (reqID) this.pendingPermissions.get(sessionID)?.delete(reqID);
+		}
+		if (event.type === "form.created") {
+			const form = event.data?.form;
+			const formID = typeof form?.id === "string" ? form.id : "";
+			if (!formID) return;
+			if (!isInteractive) {
+				void this.api("DELETE", `/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(formID)}`).catch(() => {});
+				return;
+			}
+			let set = this.pendingForms.get(sessionID);
+			if (!set) {
+				set = new Set();
+				this.pendingForms.set(sessionID, set);
+			}
+			set.add(formID);
+			const fields = Array.isArray(form?.fields)
+				? form.fields.map((f: any) => ({
+						key: String(f?.key ?? ""),
+						title: String(f?.title ?? f?.key ?? "Field"),
+						...(typeof f?.description === "string" ? { description: f.description } : {}),
+						type: String(f?.type ?? "string"),
+						...(Array.isArray(f?.options)
+							? {
+									options: f.options.map((o: any) =>
+										typeof o === "string"
+											? { value: o, label: o }
+											: {
+													value: String(o?.value ?? o?.label ?? ""),
+													label: String(o?.label ?? o?.value ?? ""),
+													...(typeof o?.description === "string" ? { description: o.description } : {}),
+												},
+									),
+								}
+							: {}),
+						...(typeof f?.required === "boolean" ? { required: f.required } : {}),
+					}))
+				: [];
+			this.emit("form.created", {
+				id: formID,
+				sessionID,
+				title: typeof form?.title === "string" && form.title.trim() ? form.title.trim() : "Agent Question",
+				fields,
+			});
+			return;
+		}
+		if (event.type === "form.replied" || event.type === "form.cancelled") {
+			const formID = typeof event.data?.formID === "string" ? event.data.formID : typeof event.data?.id === "string" ? event.data.id : "";
+			if (formID) this.pendingForms.get(sessionID)?.delete(formID);
+		}
+
 		this.emit(event.type, event.data);
 		this.guard(sessionID, event);
 		const end = /^session\.execution\.(succeeded|failed|interrupted)$/.exec(event.type);
 		if (end) {
+			this.clearPendingApprovals(sessionID, false);
 			const waiting = this.waiters.get(sessionID);
 			if (waiting && end[1] === "failed") waiting.failure = failureText(event.data, this.activeSecrets);
 			waiting?.resolve(end[1] as AgentReply["outcome"]);
 			this.waiters.delete(sessionID);
-		}
-		// A form would hold the turn forever (M0); `question` is denied, so cancel any other.
-		if (event.type === "form.created") {
-			const formID = event.data?.form?.id;
-			if (typeof formID === "string" && formID.length > 0) {
-				void this.api("DELETE", `/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(formID)}`).catch(() => {});
-			}
 		}
 	}
 
@@ -941,9 +1236,123 @@ export class Agent implements AgentRuntime {
 		void this.api("POST", `/api/session/${encodeURIComponent(sessionID)}/interrupt`).catch(() => {});
 	}
 
+	async serviceStatus(): Promise<OpencodeServiceStatus> {
+		const svc = readLocalOpencodeServiceFile(this.options.serviceStatePath);
+		if (!svc) return { available: false };
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), 2_000);
+		timer.unref?.();
+		try {
+			const res = await fetch(`${svc.url}/api/info`, {
+				headers: { Authorization: basicAuth(svc.password) },
+				redirect: "error",
+				signal: controller.signal,
+			});
+			if (!res.ok) return { available: false };
+			const text = await readBoundedResponseText(res, MAX_API_INFO_BYTES, false, "opencode service /api/info");
+			const parsed = text ? JSON.parse(text) : null;
+			const version = String(parsed?.data?.version ?? parsed?.version ?? svc.version ?? "").trim() || undefined;
+			return {
+				available: true,
+				url: svc.url,
+				...(version ? { version } : {}),
+				...(svc.pid !== undefined ? { pid: svc.pid } : {}),
+			};
+		} catch {
+			return { available: false };
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	async reload(): Promise<boolean> {
+		if (this.disposed || this.status.state !== "ready" || !this.base) return false;
+		this.skillsWarm = false;
+		try {
+			await this.api("POST", "/api/location/reload");
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	async agents(): Promise<AgentRuntimeAgentInfo[]> {
+		await this.ensure();
+		const sEpoch = this.startEpoch;
+		const abortSignal = this.reqAbort?.signal;
+		const path = `/api/agent${this.locationQuery()}`;
+		const fetchOnce = async (): Promise<any[]> => {
+			if (this.disposed || this.startEpoch !== sEpoch || abortSignal?.aborted) return [];
+			return ((await this.api("GET", path, undefined, undefined, abortSignal))?.data ?? []) as any[];
+		};
+		let list = await fetchOnce();
+		if (list.length === 0) {
+			const deadline = Date.now() + 2_500;
+			while (list.length === 0 && Date.now() < deadline && !this.disposed && this.startEpoch === sEpoch && !abortSignal?.aborted) {
+				await abortableSleep(150, abortSignal);
+				list = await fetchOnce();
+			}
+		}
+		return list
+			.map((a): AgentRuntimeAgentInfo => {
+				const id = String(a?.id ?? "").trim();
+				const rawMode = String(a?.mode ?? "primary").toLowerCase();
+				const mode = rawMode === "subagent" || rawMode === "all" ? rawMode : "primary";
+				const model =
+					a?.model && typeof a.model === "object" && a.model.providerID && a.model.id
+						? `${String(a.model.providerID)}/${String(a.model.id)}`
+						: undefined;
+				return {
+					id,
+					name: String(a?.name ?? id).trim() || id,
+					...(typeof a?.description === "string" && a.description.trim() ? { description: a.description.trim() } : {}),
+					mode,
+					hidden: Boolean(a?.hidden),
+					...(model ? { model } : {}),
+				};
+			})
+			.filter((a) => Boolean(a.id))
+			.sort((a, b) => Number(a.hidden) - Number(b.hidden) || a.name.localeCompare(b.name));
+	}
+
+	async commands(): Promise<AgentRuntimeCommandInfo[]> {
+		await this.ensure();
+		const path = `/api/command${this.locationQuery()}`;
+		const list = ((await this.api("GET", path, undefined, undefined, this.reqAbort?.signal))?.data ?? []) as any[];
+		return list
+			.map((c): AgentRuntimeCommandInfo => ({
+				name: String(c?.name ?? "").trim(),
+				...(typeof c?.description === "string" && c.description.trim() ? { description: c.description.trim() } : {}),
+			}))
+			.filter((c) => Boolean(c.name))
+			.sort((a, b) => a.name.localeCompare(b.name));
+	}
+
+	async mcpStatus(): Promise<Record<string, unknown>> {
+		if (this.disposed || this.status.state !== "ready" || !this.base) return {};
+		try {
+			const res = await this.api("GET", `/api/mcp${this.locationQuery()}`);
+			const data = res?.data ?? res;
+			return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+		} catch {
+			return {};
+		}
+	}
+
 	async models(): Promise<AgentModel[]> {
 		await this.ensure();
-		const list = ((await this.api("GET", "/api/model"))?.data ?? []) as any[];
+		const sEpoch = this.startEpoch;
+		const abortSignal = this.reqAbort?.signal;
+		const path = `/api/model${this.locationQuery()}`;
+		let list = ((await this.api("GET", path, undefined, undefined, abortSignal))?.data ?? []) as any[];
+		// opencode v2.5+ warms location models lazily after the first touch (~0.5-1.5s).
+		if (list.length === 0) {
+			const deadline = Date.now() + 2_500;
+			while (list.length === 0 && Date.now() < deadline && !this.disposed && this.startEpoch === sEpoch && !abortSignal?.aborted) {
+				await abortableSleep(150, abortSignal);
+				list = ((await this.api("GET", path, undefined, undefined, abortSignal))?.data ?? []) as any[];
+			}
+		}
 		// Models the user says run on their own machines, whatever the provider (case-insensitive, trimmed).
 		const own = new Set(
 			(this.options.ownModels ?? [])
@@ -969,29 +1378,36 @@ export class Agent implements AgentRuntime {
 	}
 
 	/**
-	 * A server that has just started fills its skill list in stages (on 2.2.5:
-	 * none, then the two built-ins, then all, within about 1.5 s), so the list
+	 * A server that has just started fills its skill list in stages (on 2.2.5+:
+	 * none, then the built-ins, then all, within about 1.5 s), so the list
 	 * counts once it stops growing, or holds the skills asked for.
 	 */
-	async skills(wanted: string[] = []): Promise<{ id: string; name: string; description?: string }[]> {
+	async skills(wanted: string[] = []): Promise<AgentSkillInfo[]> {
 		await this.ensure();
 		const sEpoch = this.startEpoch;
 		const abortSignal = this.reqAbort?.signal;
+		const path = `/api/skill${this.locationQuery()}`;
 		const ensureActive = () => {
 			if (this.disposed) throw new Error("agent is disposed");
 			if (this.startEpoch !== sEpoch || abortSignal?.aborted) throw new Error("opencode stopped while loading skills.");
 		};
+		const mapSkill = (s: any): AgentSkillInfo => ({
+			id: String(s?.id ?? ""),
+			name: String(s?.name ?? s?.id ?? ""),
+			...(typeof s?.description === "string" ? { description: s.description } : {}),
+			...(typeof s?.path === "string" && s.path.trim() ? { path: s.path.trim() } : {}),
+		});
 		ensureActive();
 		if (this.skillsWarm && wanted.length === 0) {
-			const list = ((await this.api("GET", "/api/skill", undefined, undefined, abortSignal))?.data ?? []) as any[];
-			return list.map((s) => ({ id: s.id, name: s.name ?? s.id, description: s.description }));
+			const list = ((await this.api("GET", path, undefined, undefined, abortSignal))?.data ?? []) as any[];
+			return list.map(mapSkill).filter((s) => Boolean(s.id));
 		}
 		const end = Date.now() + SKILLS_WAIT_MS;
 		let last = -1;
 		let steadySince = Date.now();
 		for (;;) {
 			ensureActive();
-			const list = ((await this.api("GET", "/api/skill", undefined, undefined, abortSignal))?.data ?? []) as any[];
+			const list = ((await this.api("GET", path, undefined, undefined, abortSignal))?.data ?? []) as any[];
 			ensureActive();
 			if (list.length !== last) {
 				last = list.length;
@@ -1002,7 +1418,7 @@ export class Agent implements AgentRuntime {
 			const settled = Date.now() - steadySince >= SKILLS_STEADY_MS;
 			if (found || settled || Date.now() >= end) {
 				if (settled || found) this.skillsWarm = true;
-				return list.map((s) => ({ id: s.id, name: s.name ?? s.id, description: s.description }));
+				return list.map(mapSkill).filter((s) => Boolean(s.id));
 			}
 			await abortableSleep(100, abortSignal);
 		}
@@ -1048,6 +1464,10 @@ export class Agent implements AgentRuntime {
 		const root = this.root();
 		if (!root) throw new Error("Open a folder first.");
 		let sessionID = input.sessionID && this.sessions.has(input.sessionID) ? input.sessionID : "";
+		// Automation turns MUST NEVER reuse an interactive session (P0 fail-closed isolation).
+		if (input.automation && sessionID && this.interactiveSessions.has(sessionID)) {
+			throw new Error("Automation turns cannot reuse an interactive agent session.");
+		}
 		const createdNow = !sessionID;
 		const turnLock = Symbol("turn");
 		let lockedSessionID: string | null = null;
@@ -1086,17 +1506,25 @@ export class Agent implements AgentRuntime {
 				}
 			}
 			if (!sessionID) {
-				const model = await this.model();
+				const baseModel = await this.model();
 				ensureTurnStillValid("the agent session could be created");
-				const modelKey = `${model.providerID}/${model.id}`;
-				const mergedMcp = mergeMcpIntoOpencodeConfig(this.options.serverConfig, this.options.mcpServers ?? []);
-				const allowMcpTools = mergedMcp.activeToolServers.length > 0;
-				const sessionDeny = allowMcpTools ? DENY.filter((action) => !MCP_RESOURCE_TOOLS.has(action)) : DENY;
+				const requestedVariant = (input.variant ?? this.options.reasoningVariant ?? "").trim();
+				const model = requestedVariant ? { ...baseModel, variant: requestedVariant } : baseModel;
+				const modelKey = `${baseModel.providerID}/${baseModel.id}`;
+				const mergedOverlay = this.computeOverlay(this.options);
+				const allowMcpTools = mergedOverlay.activeToolServers.length > 0;
+				const profile: AgentPermissionProfile =
+					!input.automation && (input.permissionProfile === "read-only" || input.permissionProfile === "interactive")
+						? input.permissionProfile
+						: "sandbox";
+				const permissions = buildSessionPermissions(profile, allowMcpTools, Boolean(input.automation));
+				const chosenAgent = typeof input.agent === "string" && input.agent.trim() ? input.agent.trim() : undefined;
 				const created = await this.api("POST", "/api/session", {
 					title: input.title ?? "SSL Studio",
 					location: { directory: root },
 					model,
-					permissions: sessionDeny.map((action) => ({ action, resource: "*", effect: "deny" })),
+					...(chosenAgent ? { agent: chosenAgent } : {}),
+					permissions,
 				});
 				const createdID = created?.data?.id;
 				if (typeof createdID !== "string" || !createdID.trim()) {
@@ -1118,9 +1546,12 @@ export class Agent implements AgentRuntime {
 				this.activeSessions.set(sessionID, turnLock);
 				lockedSessionID = sessionID;
 				this.sessions.add(sessionID);
+				if (!input.automation && (profile === "read-only" || profile === "interactive")) {
+					this.interactiveSessions.add(sessionID);
+				}
 				this.sessionModels.set(sessionID, modelKey);
 				this.setStatus({ ...this.status, model: modelKey });
-				this.emit("session", { sessionID, title: input.title, model });
+				this.emit("session", { sessionID, title: input.title, model, ...(chosenAgent ? { agent: chosenAgent } : {}), profile });
 			}
 			if (this.waiters.has(sessionID)) {
 				throw new Error("A request is already in progress on this session.");
@@ -1178,13 +1609,24 @@ export class Agent implements AgentRuntime {
 					}, turnTimeout);
 
 					try {
-						await this.api(
-							"POST",
-							`/api/session/${encSession}/prompt`,
-							{ text: input.text, ...(input.skills?.length ? { skills: input.skills.map((id) => ({ id })) } : {}) },
-							Math.min(Math.max(PROMPT_TIMEOUT_MS, turnTimeout), turnTimeout + 5_000),
-							turnAbort.signal,
-						);
+						const cmdName = !input.automation && input.command?.name?.trim() ? input.command.name.trim().replace(/^\/+/, "") : "";
+						if (cmdName) {
+							await this.api(
+								"POST",
+								`/api/session/${encSession}/command`,
+								{ name: cmdName, text: input.command?.args ?? "" },
+								Math.min(Math.max(PROMPT_TIMEOUT_MS, turnTimeout), turnTimeout + 5_000),
+								turnAbort.signal,
+							);
+						} else {
+							await this.api(
+								"POST",
+								`/api/session/${encSession}/prompt`,
+								{ text: input.text, ...(input.skills?.length ? { skills: input.skills.map((id) => ({ id })) } : {}) },
+								Math.min(Math.max(PROMPT_TIMEOUT_MS, turnTimeout), turnTimeout + 5_000),
+								turnAbort.signal,
+							);
+						}
 					} catch (err) {
 						if (!settled) throw err;
 					}
@@ -1243,6 +1685,10 @@ export class Agent implements AgentRuntime {
 				const text = assistant
 					.flatMap((m) => (Array.isArray(m.content) ? m.content : []).filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text))
 					.join("\n");
+				const reasoning = parts
+					.filter((p): p is { type: "reasoning"; text: string } => p.type === "reasoning" && p.text.length > 0)
+					.map((p) => p.text)
+					.join("\n");
 				const tokens = assistant.reduce((t, m) => ({ input: t.input + (m.tokens?.input ?? 0), output: t.output + (m.tokens?.output ?? 0) }), { input: 0, output: 0 });
 				const cost = assistant.reduce((c, m) => c + (m.cost ?? 0), 0);
 				const assistantErrorRaw = assistant
@@ -1263,6 +1709,7 @@ export class Agent implements AgentRuntime {
 				return {
 					sessionID,
 					text: waiter.blocked ? "" : text,
+					...(!waiter.blocked && reasoning ? { reasoning } : {}),
 					outcome: waiter.blocked || waiter.overLimit ? "interrupted" : outcome,
 					tokens,
 					cost,
@@ -1277,7 +1724,9 @@ export class Agent implements AgentRuntime {
 				}
 				// Clean up non-kept sessions AND any freshly created `keep: true` session that threw before returning its ID to the caller.
 				if ((!input.keep || (createdNow && !returnedReply)) && this.workspaceEpoch === wsEpoch && this.sessions.has(sessionID)) {
+					this.clearPendingApprovals(sessionID, true);
 					this.sessions.delete(sessionID);
+					this.interactiveSessions.delete(sessionID);
 					this.sessionModels.delete(sessionID);
 					this.seenMessages.delete(sessionID);
 					if (this.startEpoch === sEpoch) {
@@ -1294,7 +1743,7 @@ export class Agent implements AgentRuntime {
 }
 
 /** `sessionID` continues a kept session; otherwise each ask is a fresh one. */
-export type AskInput = { text: string; title?: string; skills?: string[]; keep?: boolean; sessionID?: string; timeoutMs?: number; toolLimit?: number };
+export type AskInput = AgentAskInput;
 
 /** `serve --stdio` prints `{"url": ...}` as its first line. */
 export async function firstUrl(

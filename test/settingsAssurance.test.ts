@@ -188,7 +188,7 @@ describe("Layered Settings, Security Boundaries & Atomicity [REQ-01][REQ-06][CTR
 
 	test("[CTR-01][CTR-02][KNOB-02][KNOB-04][KNOB-05][KNOB-06][KNOB-07][KNOB-08][KNOB-09][KNOB-10][KNOB-11][KNOB-12] USER_ONLY alignment, SETTING_RULES clamping (fontSize 8..40), KNOB-05/KNOB-06 defaults, and raw preservation", async () => {
 		expect([...USER_ONLY_SETTINGS].sort()).toEqual([...USER_ONLY_SETTING_KEYS].map(String).sort());
-		expect(USER_ONLY_SETTINGS.size).toBe(13);
+		expect(USER_ONLY_SETTINGS.size).toBe(15);
 		// KNOB-05: Opt-in formatting defaults (ADR 0054)
 		expect(defaultValueForSetting("formatOnSave")).toBe(false);
 		expect(defaultValueForSetting("indentOnType")).toBe(false);

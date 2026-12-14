@@ -42,14 +42,28 @@ function run(sessionID: string, text: string) {
 			sessions.get(sessionID).interruptWanted = true;
 			return;
 		}
-		send("session.step.started", { sessionID, agent: "build", model: sessions.get(sessionID).model, assistantMessageID: messageID, started: Date.now() });
+		send("session.step.started", { sessionID, agent: sessions.get(sessionID).agent ?? "build", model: sessions.get(sessionID).model, assistantMessageID: messageID, started: Date.now() });
+		if (process.env.FAKE_MODE === "reasoning") {
+			const thought = "Inspecting SSL parameters and guards.";
+			send("session.reasoning.started", { sessionID, assistantMessageID: messageID, ordinal: 0 });
+			send("session.reasoning.delta", { sessionID, assistantMessageID: messageID, ordinal: 0, delta: thought });
+			send("session.reasoning.ended", { sessionID, assistantMessageID: messageID, ordinal: 0, text: thought });
+		}
 		for (const delta of answer.match(/.{1,20}/gs) ?? []) send("session.text.delta", { sessionID, assistantMessageID: messageID, ordinal: 0, delta });
 		send("session.text.ended", { sessionID, assistantMessageID: messageID, ordinal: 0, text: answer });
-		const tokens = { input: 100, output: 20, reasoning: 0, cache: { read: 0, write: 0 } };
+		const tokens = { input: 100, output: 20, reasoning: process.env.FAKE_MODE === "reasoning" ? 12 : 0, cache: { read: 0, write: 0 } };
 		send("session.step.ended", { sessionID, assistantMessageID: messageID, finish: "stop", rawFinish: "stop", tokens, cost: 0 });
 		sessions.get(sessionID).messages.push(
 			{ type: "user", text },
-			{ type: "assistant", content: [{ type: "text", text: answer }], tokens, cost: 0 },
+			{
+				type: "assistant",
+				content: [
+					...(process.env.FAKE_MODE === "reasoning" ? [{ type: "reasoning", text: "Inspecting SSL parameters and guards." }] : []),
+					{ type: "text", text: answer },
+				],
+				tokens,
+				cost: 0,
+			},
 			{ type: "idle", outcome: "succeeded" },
 		);
 		send("session.execution.succeeded", { sessionID });
@@ -129,8 +143,27 @@ const server = Bun.serve({
 			const after = Number(process.env.FAKE_SKILLS_AFTER_MS ?? 0);
 			const age = Date.now() - started;
 			const ids = age >= after ? SKILLS : age >= after / 2 ? ["opencode", "report"] : [];
-			return Response.json({ data: ids.map((id) => ({ id, name: id })) });
+			return Response.json({ data: ids.map((id) => ({ id, name: id, description: `Skill ${id}` })) });
 		}
+		if (path === "/api/agent") {
+			return Response.json({
+				data: [
+					{ id: "build", name: "Build", description: "Default build agent", mode: "primary", hidden: false },
+					{ id: "plan", name: "Plan", description: "Read-only planning agent", mode: "primary", hidden: false },
+					{ id: "explore", name: "Explore", description: "Fast codebase explorer", mode: "subagent", hidden: false },
+				],
+			});
+		}
+		if (path === "/api/command") {
+			return Response.json({
+				data: [
+					{ name: "review", description: "Review uncommitted changes" },
+					{ name: "init", description: "Guided AGENTS.md setup" },
+				],
+			});
+		}
+		if (path === "/api/mcp") return Response.json({ data: {} });
+		if (path === "/api/location/reload" && req.method === "POST") return new Response(null, { status: 204 });
 		if (path === "/api/event")
 			return new Response(
 				new ReadableStream({
@@ -160,6 +193,13 @@ const server = Bun.serve({
 				session.prompts.push(body);
 				run(session.id, body.text);
 				return Response.json({ data: { id: `inb_${++n}`, sessionID: session.id, type: "user", payload: { text: body.text }, delivery: "queue" } });
+			}
+			if (m[2] === "/command") {
+				const body = await req.json();
+				session.commands ??= [];
+				session.commands.push(body);
+				run(session.id, `/${body.name}${body.text ? ` ${body.text}` : ""}`);
+				return Response.json({ data: { id: `cmd_${++n}`, sessionID: session.id, name: body.name, text: body.text ?? "" } });
 			}
 			if (m[2]?.startsWith("/message")) return Response.json({ data: session.messages });
 			if (m[2] === "/interrupt") {

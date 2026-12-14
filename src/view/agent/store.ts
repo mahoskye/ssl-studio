@@ -1,7 +1,16 @@
 // The Agent panel's state: opencode's status, models, the conversation.
 import { createStore, snapshot } from "solid-js";
 import { isLocalModelRef } from "../../shared/agentModels";
-import type { AgentModel, AgentReply, AgentStatus, AgentThreadRecord, AgentThreadSummary } from "../../shared/protocol";
+import type {
+	AgentFormPrompt,
+	AgentModel,
+	AgentPermissionProfile,
+	AgentPermissionPrompt,
+	AgentReply,
+	AgentStatus,
+	AgentThreadRecord,
+	AgentThreadSummary,
+} from "../../shared/protocol";
 import { backend, on } from "../backend";
 import { canonical, log, notify, onWorkspaceFullReset, saveSetting, state, workspaceKey } from "../state";
 import { choose } from "../dialogs";
@@ -18,6 +27,7 @@ export type Entry = {
 	id: number;
 	role: "user" | "agent" | "note";
 	text: string;
+	reasoning?: string;
 	sessionID?: string;
 	streaming?: boolean;
 	meta?: string;
@@ -275,6 +285,10 @@ export const [agent, setAgent] = createStore({
 	stopping: false,
 	/** The kept session the chat continues, if any. */
 	chatSession: null as string | null,
+	/** Pending interactive permission requests from opencode (opt-in read-only/interactive profiles). */
+	pendingPermissions: [] as AgentPermissionPrompt[],
+	/** Pending interactive form/question prompts from opencode. */
+	pendingForms: [] as AgentFormPrompt[],
 });
 
 /**
@@ -307,9 +321,19 @@ export function sessionBreakDue(entries: readonly { role: Entry["role"]; text: s
 }
 
 /** Ends the conversation's session: the next question starts a new one. What is on screen of the old one is marked off. */
-function dropChatSession(s: { chatSession: string | null; entries: Entry[] }, closeRemote = true) {
+function dropChatSession(
+	s: {
+		chatSession: string | null;
+		entries: Entry[];
+		pendingPermissions: AgentPermissionPrompt[];
+		pendingForms: AgentFormPrompt[];
+	},
+	closeRemote = true,
+) {
 	const prevSession = s.chatSession;
 	s.chatSession = null;
+	s.pendingPermissions = [];
+	s.pendingForms = [];
 	chatEpoch++;
 	if (closeRemote && prevSession) {
 		void backend.agent("closeSession", [prevSession]).catch(() => {});
@@ -1291,6 +1315,49 @@ on("agent", ({ type, data }) => {
 	if (type === "guard") {
 		if (eventSid) finishStreaming(eventSid);
 		addEntry({ role: "note", text: `Stopped the turn: the agent reached for ${d?.tool}, which opencode runs without asking permission.`, sessionID: d?.sessionID });
+	} else if (type === "permission.asked") {
+		const req = d as AgentPermissionPrompt;
+		if (!req?.id || !req?.sessionID) return;
+		setAgent((s) => {
+			if (!s.pendingPermissions.some((p) => p.id === req.id && p.sessionID === req.sessionID)) {
+				s.pendingPermissions.push(req);
+			}
+		});
+	} else if (type === "permission.replied") {
+		const reqId = typeof d?.requestID === "string" ? d.requestID : typeof d?.id === "string" ? d.id : "";
+		if (reqId) {
+			setAgent((s) => {
+				s.pendingPermissions = s.pendingPermissions.filter((p) => p.id !== reqId);
+			});
+		}
+	} else if (type === "form.created") {
+		const form = d as AgentFormPrompt;
+		if (!form?.id || !form?.sessionID) return;
+		setAgent((s) => {
+			if (!s.pendingForms.some((f) => f.id === form.id && f.sessionID === form.sessionID)) {
+				s.pendingForms.push(form);
+			}
+		});
+	} else if (type === "form.replied" || type === "form.cancelled") {
+		const formId = typeof d?.formID === "string" ? d.formID : typeof d?.id === "string" ? d.id : "";
+		if (formId) {
+			setAgent((s) => {
+				s.pendingForms = s.pendingForms.filter((f) => f.id !== formId);
+			});
+		}
+	} else if (type === "session.reasoning.delta") {
+		if (typeof d?.delta !== "string" || !d.delta) return;
+		const sid = eventSid;
+		let id = streaming.get(sid);
+		if (id === undefined) {
+			id = addEntry({ role: "agent", text: "", reasoning: "", sessionID: sid || undefined, streaming: true, ...(activeTurn?.meta ? { turn: activeTurn.meta } : {}) });
+			streaming.set(sid, id);
+		}
+		if (activeTurn) activeTurn.streamedEntryId = id;
+		setAgent((s) => {
+			const hit = s.entries.find((e) => e.id === id);
+			if (hit) hit.reasoning = (hit.reasoning ?? "") + d.delta;
+		});
 	} else if (type === "session.text.delta") {
 		if (typeof d?.delta !== "string" || !d.delta) return;
 		const sid = eventSid;
@@ -1310,6 +1377,10 @@ on("agent", ({ type, data }) => {
 		addEntry({ role: "note", text: `tool: ${d?.input?.code ? "execute (code)" : (JSON.stringify(d?.input) ?? "").slice(0, 120)}`, sessionID: d?.sessionID });
 	} else if (/^session\.execution\.(succeeded|failed|interrupted)$/.test(type)) {
 		finishStreaming(eventSid);
+		setAgent((s) => {
+			s.pendingPermissions = s.pendingPermissions.filter((p) => p.sessionID !== eventSid);
+			s.pendingForms = s.pendingForms.filter((f) => f.sessionID !== eventSid);
+		});
 	}
 });
 
@@ -1450,12 +1521,95 @@ export async function chooseModel(ref: string): Promise<boolean> {
 	return true;
 }
 
+/** Saves the user's preferred reasoning variant (e.g. "off", "low", "high") and resets the active session so the next turn uses it. */
+export async function chooseReasoningVariant(variant: string): Promise<boolean> {
+	const clean = variant.trim();
+	const saved = await saveSetting({ agentReasoningVariant: clean || null }, "user");
+	if (!saved) return false;
+	setAgent((s) => {
+		dropChatSession(s);
+	});
+	return true;
+}
+
+/** Sends a user decision for an interactive opencode `permission.asked` prompt (`shell` never allows `"always"`). */
+export async function replyPermission(
+	sessionID: string,
+	requestID: string,
+	decision: "once" | "always" | "reject",
+	message?: string,
+): Promise<boolean> {
+	const existing = snapshot(agent).pendingPermissions.find((p) => p.id === requestID && p.sessionID === sessionID);
+	const safeDecision = existing && !existing.allowAlways && decision === "always" ? "once" : decision;
+	try {
+		await backend.agent("replyPermission", [{ sessionID, requestID, decision: safeDecision, ...(message ? { message } : {}) }]);
+		setAgent((s) => {
+			s.pendingPermissions = s.pendingPermissions.filter((p) => !(p.id === requestID && p.sessionID === sessionID));
+		});
+		return true;
+	} catch (e) {
+		const msg = errorText(e);
+		if (/unknown agent permission request|not running/i.test(msg)) {
+			setAgent((s) => {
+				s.pendingPermissions = s.pendingPermissions.filter((p) => !(p.id === requestID && p.sessionID === sessionID));
+			});
+		}
+		notify(`Could not reply to permission prompt: ${msg}`, "error");
+		return false;
+	}
+}
+
+/** Submits a user answer to an interactive opencode `form.created` prompt. */
+export async function replyForm(
+	sessionID: string,
+	formID: string,
+	answer: Record<string, unknown>,
+): Promise<boolean> {
+	try {
+		await backend.agent("replyForm", [{ sessionID, formID, answer }]);
+		setAgent((s) => {
+			s.pendingForms = s.pendingForms.filter((f) => !(f.id === formID && f.sessionID === sessionID));
+		});
+		return true;
+	} catch (e) {
+		const msg = errorText(e);
+		if (/invalid agent form reply|unknown|not running/i.test(msg)) {
+			setAgent((s) => {
+				s.pendingForms = s.pendingForms.filter((f) => !(f.id === formID && f.sessionID === sessionID));
+			});
+		}
+		notify(`Could not submit agent form: ${msg}`, "error");
+		return false;
+	}
+}
+
+/** Cancels an interactive opencode `form.created` prompt. */
+export async function cancelForm(sessionID: string, formID: string): Promise<boolean> {
+	try {
+		await backend.agent("cancelForm", [{ sessionID, formID }]);
+		setAgent((s) => {
+			s.pendingForms = s.pendingForms.filter((f) => !(f.id === formID && f.sessionID === sessionID));
+		});
+		return true;
+	} catch (e) {
+		setAgent((s) => {
+			s.pendingForms = s.pendingForms.filter((f) => !(f.id === formID && f.sessionID === sessionID));
+		});
+		notify(`Could not cancel agent form: ${errorText(e)}`, "error");
+		return false;
+	}
+}
+
 /** One prompt; streams into the conversation (unless `channel: "automation"`); returns the reply. */
 export async function ask(
 	text: string,
 	options: {
 		title?: string;
 		skills?: string[];
+		agent?: string;
+		command?: { name: string; args?: string };
+		variant?: string;
+		permissionProfile?: AgentPermissionProfile;
 		show?: string;
 		keep?: boolean;
 		sessionID?: string;
@@ -1526,13 +1680,41 @@ export async function ask(
 			log(`agent turn failed: ${msg}`, "agent", "error");
 			return null;
 		}
-		const reply = (await backend.agent("ask", [{ text, title: options.title, skills: options.skills, keep: options.keep, sessionID: options.sessionID, toolLimit: options.toolLimit }])) as AgentReply;
+		const reply = (await backend.agent("ask", [
+			{
+				text,
+				title: options.title,
+				skills: options.skills,
+				keep: options.keep,
+				sessionID: options.sessionID,
+				toolLimit: options.toolLimit,
+				...(options.agent ? { agent: options.agent } : {}),
+				...(options.command ? { command: options.command } : {}),
+				...(options.variant ? { variant: options.variant } : {}),
+				...(options.permissionProfile ? { permissionProfile: options.permissionProfile } : {}),
+				...(channel === "automation" ? { automation: true } : {}),
+			},
+		])) as AgentReply;
 		if (!stillCurrent()) return null;
 		const cost = reply.cost ? `, cost ${reply.cost}` : "";
 		const outcome = reply.outcome === "interrupted" && turns.stopping ? "stopped by you" : reply.outcome;
 		if (channel === "chat") {
-			if (turnState.streamedEntryId === null && typeof reply.text === "string" && reply.text.length > 0) {
-				addEntry({ role: "agent", text: reply.text, sessionID: reply.sessionID, ...(options.turn ? { turn: options.turn } : {}) });
+			if (turnState.streamedEntryId === null && typeof reply.text === "string" && (reply.text.length > 0 || Boolean(reply.reasoning))) {
+				addEntry({
+					role: "agent",
+					text: reply.text,
+					...(reply.reasoning ? { reasoning: reply.reasoning } : {}),
+					sessionID: reply.sessionID,
+					...(options.turn ? { turn: options.turn } : {}),
+				});
+			} else if (turnState.streamedEntryId !== null) {
+				const streamedId = turnState.streamedEntryId;
+				setAgent((s) => {
+					const hit = s.entries.find((e) => e.id === streamedId);
+					if (!hit) return;
+					if (reply.reasoning && !hit.reasoning) hit.reasoning = reply.reasoning;
+					if (reply.text && !hit.text) hit.text = reply.text;
+				});
 			}
 			addEntry({ role: "note", text: `${outcome} · ${reply.tokens?.input ?? 0} in / ${reply.tokens?.output ?? 0} out tokens${cost}${reply.error ? ` · ${reply.error}` : ""}` });
 			// A local model's context drops what does not fit without a word: the reply then answers a question it only half saw.
@@ -1586,6 +1768,8 @@ export async function ask(
 			setAgent((s) => {
 				s.busy = false;
 				s.stopping = false;
+				s.pendingPermissions = [];
+				s.pendingForms = [];
 			});
 		}
 		if (stillCurrent() && channel === "chat") persistCurrentThread();

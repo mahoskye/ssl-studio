@@ -1549,6 +1549,7 @@ export function Palette() {
 																				plan={curPlan()}
 																				allPaths={plan.allPaths()}
 																				activePathIndex={plan.activePathIndex()}
+																				driftItems={driftFor(plan.planUri() ?? "").items}
 																				open={planTestsOpen()}
 																				readOnly={plan.readOnly()}
 																				writeTestsDisabled={plan.writeTestsDisabled?.()}
@@ -1921,6 +1922,7 @@ export function Palette() {
 																							node={node()}
 																							allPaths={plan.allPaths()}
 																							activePathIndex={plan.activePathIndex()}
+																							driftItems={driftFor(plan.planUri() ?? "").items}
 																							open={nodeTestsOpen()}
 																							readOnly={plan.readOnly()}
 																							onToggle={() => setNodeTestsOpen((o) => !o)}

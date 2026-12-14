@@ -321,7 +321,7 @@ describe("Agent Backend Lifecycle, Sandbox, Guards & Error Recovery", () => {
 		const agent = new Agent((type, data) => events.push({ type, data }), () => ws, FAKE_BIN);
 		const statusOf = async (a: Agent) => (await a.call("status", [])) as AgentStatus;
 		try {
-			await withEnv({ FAKE_VERSION: "2.4.0" }, async () => {
+			await withEnv({ FAKE_VERSION: "2.6.0" }, async () => {
 				await expect(agent.call("start", [])).rejects.toThrow(/outside the supported range/);
 				expect((await statusOf(agent)).state).toBe("failed");
 			});
@@ -331,7 +331,7 @@ describe("Agent Backend Lifecycle, Sandbox, Guards & Error Recovery", () => {
 			expect(events.at(-1)).toEqual({ type: "status", data: { state: "off" } });
 
 			// Re-fail, then trigger configure() change (serverConfig) -> must also clear stale "failed" to "off".
-			await withEnv({ FAKE_VERSION: "2.4.0" }, async () => {
+			await withEnv({ FAKE_VERSION: "2.6.0" }, async () => {
 				await expect(agent.call("start", [])).rejects.toThrow(/outside the supported range/);
 				expect((await statusOf(agent)).state).toBe("failed");
 			});
@@ -886,7 +886,7 @@ describe("SQLite AgentThreadsStore — B9 Recovery, Q1 Save Workspace As Migrati
 
 describe("Tools Discovery & Content-Length Framing (REQ-20, CTR-12)", () => {
 	test("[REQ-20][ERR-01] compareVersions, shimCommand, verbatim, opencodeCommand, and findOpencode enforce version/URL rules", async () => {
-		expect(OPENCODE_RANGE).toEqual({ min: "2.2.5", below: "2.4.0" });
+		expect(OPENCODE_RANGE).toEqual({ min: "2.2.5", below: "2.6.0" });
 		expect(compareVersions("2.2.5", "2.2.5")).toBe(0);
 		expect(compareVersions("2.3.9", "2.4.0")).toBeLessThan(0);
 		expect(compareVersions("2.4.0", "2.4.0")).toBe(0);
@@ -1136,7 +1136,11 @@ describe("Public Repo, Secrets Hygiene & Source-Invariant Contracts (CTR-11, CTR
 			const content = readFileSync(resolve(import.meta.dir, "..", rel), "utf8");
 			expect(content).not.toMatch(/sk-[A-Za-z0-9]{20,}/);
 			expect(content).not.toMatch(/ghp_[A-Za-z0-9]{20,}/);
-			expect(content).not.toContain("service.json");
+			// Only runtime local-service discovery in src/bun/agent.ts may reference the runtime service state filename (AGENTS.md: read at run time only, never commit credentials).
+			if (rel !== "src/bun/agent.ts") {
+				expect(content).not.toContain("service.json");
+			}
+			expect(content).not.toMatch(/"password"\s*:\s*"[^"]{8,}"/);
 			if (rel.startsWith("src/view/agent/")) {
 				expect(content).not.toMatch(/^\s*import\b[^;]*\bfrom\s+["']\.\.\/commands["']/m);
 			}
@@ -1667,7 +1671,9 @@ describe("Cycle 3 Adversarial QA Backend Ratchets (C3-01..C3-04, C3-06..C3-09, C
 		const outObj = JSON.parse(merged.configJson!);
 		expect(Object.hasOwn(outObj, "__proto__")).toBe(false);
 		expect(Object.hasOwn(outObj.mcp, "constructor")).toBe(false);
-		expect(Object.keys(outObj.mcp.safe.environment)).toEqual(["OK"]);
+		expect(Object.hasOwn(outObj.mcp.servers, "constructor")).toBe(false);
+		expect(Object.keys(outObj.mcp.servers.safe.environment)).toEqual(["OK"]);
+		expect(Object.hasOwn(outObj.mcp.servers.safe, "enabled")).toBe(false);
 	});
 
 	test("[C3-09][CTR-02][CTR-03][ERR-01] validateAgentServerUrl never echoes credentials on malformed URLs and remote password rejects whitespace-only", async () => {

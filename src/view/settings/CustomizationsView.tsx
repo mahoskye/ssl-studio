@@ -1,19 +1,29 @@
-// VS Code-aligned Agent Customizations Hub (ADR 0053):
-// Manage Instructions (AGENTS.md & rules), Agent Skills (SKILL.md), Custom Agents
-// (*.agent.md), Prompt Files (*.prompt.md & docs/knowledge/prompts), and MCP Servers
-// (User + Workspace mcp.json with explicit SHA-256 fingerprint trust gate).
+// Blended opencode-first Agent Customizations Studio (ADR 0053, ADR 0057):
+// Manage Instructions (AGENTS.md & applyTo rules), Agent Skills (SKILL.md + references/scripts),
+// Custom Agents (.opencode/agents/*.md & *.agent.md), Prompt / Slash Commands (.opencode/commands/*.md),
+// and MCP Servers (User + Workspace mcp.json & opencode.json with SHA-256 trust gating).
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show, snapshot } from "solid-js";
 import {
 	formatShellArgs,
+	mergeStructuredCustomizationDocument,
+	parseCustomAgentDocument,
+	parseInstructionDocument,
+	parsePromptFileDocument,
 	parseShellArgs,
+	parseSkillDocument,
+	sanitizeCustomizationSlug,
 	type AgentCustomizationsSnapshot,
+	type AgentMode,
+	type AgentPermissionProfile,
 	type CustomizationKind,
 	type CustomizationScope,
 	type McpServerConfig,
 	type McpServerEntry,
 	type McpTransport,
+	type SkillBundleAsset,
 } from "../../shared/agentCustomizations";
-import type { Workspace } from "../../shared/protocol";
+import type { AgentRuntimeAgentInfo, AgentRuntimeCommandInfo, Workspace } from "../../shared/protocol";
+import { agent as agentStore } from "../agent/store";
 import { backend, on } from "../backend";
 import { onOpenCustomizations, openSettings, type CustomizationsTab } from "../commands";
 import { ask, choose } from "../dialogs";
@@ -29,7 +39,7 @@ function joinUnder(root: string, ...parts: string[]): string {
 	return [base, ...parts].join(sep);
 }
 
-/** True when creating a workspace customization of `kind` is blocked by Primary RO or a nested RO `.agents`/`.ssl-studio` folder (DEF-5). */
+/** True when creating a workspace customization of `kind` is blocked by Primary RO or a nested RO `.opencode`/`.ssl-studio` folder (DEF-5, ADR 0057). */
 export function isCustomizationTargetReadOnly(kind: CustomizationKind | "mcp", ws: Workspace | null): boolean {
 	if (!ws) return false;
 	if (isPrimaryReadOnly(ws)) return true;
@@ -37,12 +47,12 @@ export function isCustomizationTargetReadOnly(kind: CustomizationKind | "mcp", w
 		kind === "mcp"
 			? joinUnder(ws.root, ".ssl-studio", "mcp.json")
 			: kind === "skill"
-				? joinUnder(ws.root, ".agents", "skills")
+				? joinUnder(ws.root, ".opencode", "skills")
 				: kind === "agent"
-					? joinUnder(ws.root, ".agents", "agents")
+					? joinUnder(ws.root, ".opencode", "agents")
 					: kind === "prompt"
-						? joinUnder(ws.root, ".agents", "prompts")
-						: joinUnder(ws.root, ".agents", "rules");
+						? joinUnder(ws.root, ".opencode", "commands")
+						: joinUnder(ws.root, ".opencode", "rules");
 	return isPathReadOnly(subPath, ws);
 }
 
@@ -92,19 +102,148 @@ export function buildMcpConfigFromForm(form: McpFormState): McpServerConfig {
 }
 
 const TABS: { id: CustomizationsTab; label: string; icon: IconName; subtitle: string }[] = [
-	{ id: "instructions", label: "Instructions", icon: "book", subtitle: "Always-on project rules (AGENTS.md, .agents/rules/*.md, .github/instructions/)" },
-	{ id: "skills", label: "Skills", icon: "extensions", subtitle: "Open-standard SKILL.md bundles discovered from .agents/skills/ and User skills" },
-	{ id: "agents", label: "Custom Agents", icon: "hubot", subtitle: "Reusable *.agent.md personas with dedicated instructions, skills, and model hints" },
-	{ id: "prompts", label: "Prompt Files", icon: "note", subtitle: "Reusable /slash prompts from docs/knowledge/prompts/ and .agents/prompts/" },
-	{ id: "mcp", label: "MCP Servers", icon: "plug", subtitle: "Model Context Protocol servers in User & Workspace mcp.json with explicit trust gating" },
+	{ id: "instructions", label: "Instructions", icon: "book", subtitle: "Always-on AGENTS.md and applyTo glob rules (.opencode/rules/, .agents/rules/, User rules)" },
+	{ id: "skills", label: "Skills", icon: "extensions", subtitle: "Open-standard SKILL.md bundles shared with opencode (.opencode/skills/, .agents/skills/, User)" },
+	{ id: "agents", label: "Custom Agents", icon: "hubot", subtitle: "opencode-compatible personas (.opencode/agents/*.md & *.agent.md) with model, skills & permission profiles" },
+	{ id: "prompts", label: "Prompts & Commands", icon: "note", subtitle: "Reusable /slash commands with $ARGUMENTS (.opencode/commands/, docs/knowledge/prompts/, .agents/prompts/)" },
+	{ id: "mcp", label: "MCP Servers", icon: "plug", subtitle: "Model Context Protocol servers across mcp.json and opencode.json with workspace SHA-256 trust gating" },
 ];
+
+type RuntimeSkillEntry = { id: string; name: string; description?: string; path?: string };
+
+export type StructuredDrawerFields = {
+	name: string;
+	description: string;
+	body: string;
+	mode: AgentMode;
+	model: string;
+	permissionProfile: AgentPermissionProfile;
+	skills: string[];
+	toolsText: string;
+	title: string;
+	agent: string;
+	applyTo: string;
+};
+
+/** Parses raw customization Markdown into editable structured form strings (called on open, Revert, or Raw->Structured switch). */
+export function parseDrawerFields(kind: CustomizationKind, rawText: string, sourceSlug: string): StructuredDrawerFields {
+	const base: StructuredDrawerFields = {
+		name: "",
+		description: "",
+		body: "",
+		mode: "primary",
+		model: "",
+		permissionProfile: "sandbox",
+		skills: [],
+		toolsText: "",
+		title: "",
+		agent: "",
+		applyTo: "",
+	};
+	switch (kind) {
+		case "agent": {
+			const ag = parseCustomAgentDocument(rawText, sourceSlug);
+			return {
+				...base,
+				name: ag.name,
+				description: ag.description,
+				body: ag.body,
+				mode: ag.mode ?? "primary",
+				model: ag.model ?? "",
+				permissionProfile: ag.permissionProfile ?? "sandbox",
+				skills: [...ag.skills],
+				toolsText: ag.tools.join(", "),
+			};
+		}
+		case "skill": {
+			const sk = parseSkillDocument(rawText, sourceSlug);
+			return { ...base, name: sk.name, description: sk.description, body: sk.body };
+		}
+		case "prompt": {
+			const pf = parsePromptFileDocument(rawText, sourceSlug);
+			return {
+				...base,
+				name: pf.command.replace(/^\//, ""),
+				title: pf.title,
+				description: pf.description,
+				agent: pf.agent ?? "",
+				model: pf.model ?? "",
+				body: pf.body,
+			};
+		}
+		case "instruction": {
+			const inst = parseInstructionDocument(rawText, sourceSlug);
+			return {
+				...base,
+				name: inst.name,
+				description: inst.description ?? "",
+				applyTo: inst.applyTo ?? "",
+				body: inst.body,
+			};
+		}
+	}
+}
+
+/** Applies edited structured form fields onto `existingRaw` while preserving unknown YAML keys and in-progress typing (P1-4). */
+export function applyStructuredFields(existingRaw: string, kind: CustomizationKind, fields: StructuredDrawerFields): string {
+	switch (kind) {
+		case "agent":
+			return mergeStructuredCustomizationDocument(existingRaw, {
+				kind: "agent",
+				name: fields.name,
+				description: fields.description,
+				mode: fields.mode,
+				model: fields.model.trim() || undefined,
+				permissionProfile: fields.permissionProfile,
+				skills: fields.skills,
+				tools: fields.toolsText
+					.split(",")
+					.map((v) => v.trim())
+					.filter(Boolean),
+				body: fields.body,
+			});
+		case "skill":
+			return mergeStructuredCustomizationDocument(existingRaw, {
+				kind: "skill",
+				name: fields.name,
+				description: fields.description,
+				body: fields.body,
+			});
+		case "prompt":
+			return mergeStructuredCustomizationDocument(existingRaw, {
+				kind: "prompt",
+				name: fields.name,
+				title: fields.title,
+				description: fields.description,
+				agent: fields.agent.trim() || undefined,
+				model: fields.model.trim() || undefined,
+				body: fields.body,
+			});
+		case "instruction":
+			return mergeStructuredCustomizationDocument(existingRaw, {
+				kind: "instruction",
+				name: fields.name,
+				description: fields.description,
+				applyTo: fields.applyTo.trim() || undefined,
+				body: fields.body,
+			});
+	}
+}
 
 type EditorDrawerState = {
 	path: string;
 	scope: CustomizationScope;
+	kind: CustomizationKind;
+	sourceSlug: string;
+	readonly?: boolean;
+	plainMarkdown?: boolean;
+	mode: "structured" | "raw";
 	original: string;
 	draft: string;
+	fields: StructuredDrawerFields;
 	saving: boolean;
+	assets?: SkillBundleAsset[];
+	selectedAsset?: { path: string; relPath: string; text: string } | null;
 };
 
 type McpFormState = {
@@ -131,6 +270,10 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 	const [drawer, setDrawer] = createSignal<EditorDrawerState | null>(null);
 	const [mcpForm, setMcpForm] = createSignal<McpFormState | null>(null);
 	const [wsResetNonce, setWsResetNonce] = createSignal(0);
+	const [runtimeAgents, setRuntimeAgents] = createSignal<AgentRuntimeAgentInfo[]>([]);
+	const [runtimeSkills, setRuntimeSkills] = createSignal<RuntimeSkillEntry[]>([]);
+	const [runtimeCommands, setRuntimeCommands] = createSignal<AgentRuntimeCommandInfo[]>([]);
+	const [reloadingOpencode, setReloadingOpencode] = createSignal(false);
 	let loadSeq = 0;
 	let drawerSeq = 0;
 	let disposed = false;
@@ -140,12 +283,33 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 			drawerSeq++;
 			setDrawer((cur) => (cur?.scope === "workspace" ? null : cur));
 			setMcpForm((cur) => (cur?.scope === "workspace" ? null : cur));
+			setRuntimeAgents([]);
+			setRuntimeSkills([]);
+			setRuntimeCommands([]);
 			setWsResetNonce((n) => n + 1);
 		}),
 	);
 	onCleanup(() => {
 		disposed = true;
 	});
+
+	const loadRuntimeCatalog = async (seq: number, startEpoch: number, startWsKey: string | null) => {
+		if (snapshot(agentStore).status.state !== "ready") {
+			setRuntimeAgents([]);
+			setRuntimeSkills([]);
+			setRuntimeCommands([]);
+			return;
+		}
+		const [ag, sk, cmd] = await Promise.all([
+			backend.agent("agents", []).catch(() => []),
+			backend.agent("skills", []).catch(() => []),
+			backend.agent("commands", []).catch(() => []),
+		]);
+		if (disposed || seq !== loadSeq || workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
+		setRuntimeAgents(Array.isArray(ag) ? (ag as AgentRuntimeAgentInfo[]) : []);
+		setRuntimeSkills(Array.isArray(sk) ? (sk as RuntimeSkillEntry[]) : []);
+		setRuntimeCommands(Array.isArray(cmd) ? (cmd as AgentRuntimeCommandInfo[]) : []);
+	};
 
 	const load = async () => {
 		const seq = ++loadSeq;
@@ -157,6 +321,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 			const snap = await backend.customizations();
 			if (disposed || seq !== loadSeq || workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			setData(snap);
+			void loadRuntimeCatalog(seq, startEpoch, startWsKey);
 		} catch (e: any) {
 			if (disposed || seq !== loadSeq || workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey) return;
 			setError(String(e?.message ?? e));
@@ -165,10 +330,25 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		}
 	};
 
+	const reloadOpencode = async () => {
+		if (reloadingOpencode()) return;
+		setReloadingOpencode(true);
+		try {
+			const ok = await backend.agent("reload", []);
+			if (disposed) return;
+			await load();
+			notify(ok ? "Reloaded opencode customizations." : "opencode is not running — refreshed local customization files.");
+		} catch (e: any) {
+			if (!disposed) notify(`Could not reload opencode: ${String(e?.message ?? e)}`, "error");
+		} finally {
+			if (!disposed) setReloadingOpencode(false);
+		}
+	};
+
 	let prevWorkspaceKey = workspaceKey(snapshot(state).workspace) ?? "";
 	createEffect(
-		() => [workspaceKey(state.workspace) ?? "", wsResetNonce(), reloadNonce(), state.centerView === "customizations" || modalOpen()] as const,
-		([wsKey, , , visible]) => {
+		() => [workspaceKey(state.workspace) ?? "", wsResetNonce(), reloadNonce(), agentStore.status.state, state.centerView === "customizations" || modalOpen()] as const,
+		([wsKey, , , , visible]) => {
 			if (wsKey !== prevWorkspaceKey) {
 				prevWorkspaceKey = wsKey;
 				drawerSeq++;
@@ -238,23 +418,95 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		}
 	};
 
-	const openInlineEditor = async (path: string) => {
+	const loadedAgentIds = createMemo(() => new Set(runtimeAgents().map((a) => a.id.toLowerCase())));
+	const loadedSkillNames = createMemo(() => {
+		const s = new Set<string>();
+		for (const sk of runtimeSkills()) {
+			if (sk.id) s.add(sk.id.toLowerCase());
+			if (sk.name) s.add(sk.name.toLowerCase());
+		}
+		return s;
+	});
+	const loadedCommandNames = createMemo(() => new Set(runtimeCommands().map((c) => c.name.toLowerCase())));
+	const allAvailableSkillNames = createMemo(() => {
+		const names = new Set<string>();
+		for (const sk of data()?.skills ?? []) names.add(sk.name);
+		for (const sk of runtimeSkills()) if (sk.id) names.add(sk.id);
+		return [...names].sort((a, b) => a.localeCompare(b));
+	});
+	const externalRuntimeAgents = createMemo(() => {
+		const localSlugs = new Set((data()?.agents ?? []).map((a) => a.slug.toLowerCase()));
+		return runtimeAgents().filter((a) => !a.hidden && !localSlugs.has(a.id.toLowerCase()));
+	});
+	const externalRuntimeSkills = createMemo(() => {
+		const localNames = new Set((data()?.skills ?? []).map((s) => s.name.toLowerCase()));
+		return runtimeSkills().filter((s) => !localNames.has(s.name.toLowerCase()) && !localNames.has(s.id.toLowerCase()));
+	});
+	const availableModelRefs = createMemo(() =>
+		agentStore.models.map((m) => `${m.providerID}/${m.id}`),
+	);
+
+	let contentEl: HTMLDivElement | undefined;
+	let drawerEl: HTMLDivElement | undefined;
+
+	const openInlineEditor = async (
+		path: string,
+		meta: { kind: CustomizationKind; slug?: string; readonly?: boolean; plainMarkdown?: boolean },
+	) => {
 		const seq = ++drawerSeq;
 		const startEpoch = workspaceResetEpoch();
 		const startWsKey = workspaceKey(snapshot(state).workspace);
 		try {
-			const res = await backend.customizationRead(path);
+			const [res, assets] = await Promise.all([
+				backend.customizationRead(path),
+				meta.kind === "skill" ? backend.customizationSkillAssets(path).catch(() => []) : Promise.resolve([]),
+			]);
 			if (disposed || seq !== drawerSeq) return;
 			if (res.scope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
-			setDrawer({ path: res.path, scope: res.scope, original: res.text, draft: res.text, saving: false });
+			const slug = meta.slug || "custom";
+			setDrawer({
+				path: res.path,
+				scope: res.scope,
+				kind: meta.kind,
+				sourceSlug: slug,
+				...(meta.readonly ? { readonly: true } : {}),
+				...(meta.plainMarkdown ? { plainMarkdown: true } : {}),
+				mode: meta.plainMarkdown ? "raw" : "structured",
+				original: res.text,
+				draft: res.text,
+				fields: parseDrawerFields(meta.kind, res.text, slug),
+				saving: false,
+				...(assets.length ? { assets } : {}),
+				selectedAsset: null,
+			});
+			queueMicrotask(() => {
+				if (disposed) return;
+				if (drawerEl?.scrollIntoView) drawerEl.scrollIntoView({ block: "nearest" });
+				else contentEl?.scrollTo?.({ top: 0 });
+			});
 		} catch (e: any) {
 			if (!disposed && seq === drawerSeq) notify(`Could not open customization file: ${String(e?.message ?? e)}`, "error");
 		}
 	};
 
+	const openSkillAsset = async (asset: SkillBundleAsset) => {
+		const cur = drawer();
+		if (!cur) return;
+		const savedPath = cur.path;
+		try {
+			const res = await backend.customizationReadAsset(asset.path);
+			if (disposed) return;
+			setDrawer((prev) =>
+				prev && prev.path === savedPath ? { ...prev, selectedAsset: { path: res.path, relPath: asset.relPath, text: res.text } } : prev,
+			);
+		} catch (e: any) {
+			if (!disposed) notify(`Could not open skill asset: ${String(e?.message ?? e)}`, "error");
+		}
+	};
+
 	const wsReadOnly = () => isPrimaryReadOnly();
-	const isItemLocked = (path: string, scope: CustomizationScope, ws: Workspace | null = state.workspace) =>
-		scope === "workspace" && (isPrimaryReadOnly(ws) || isPathReadOnly(path, ws));
+	const isItemLocked = (path: string, scope: CustomizationScope, ws: Workspace | null = state.workspace, readonlyItem = false) =>
+		readonlyItem || (scope === "workspace" && (isPrimaryReadOnly(ws) || isPathReadOnly(path, ws)));
 	const createBlockedFor = (kind: CustomizationKind | "mcp") =>
 		scopeFilter() === "workspace" && isCustomizationTargetReadOnly(kind, state.workspace);
 	const wsMcpLocked = () => isCustomizationTargetReadOnly("mcp", state.workspace);
@@ -265,8 +517,8 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		const startEpoch = workspaceResetEpoch();
 		const startWs = snapshot(state).workspace;
 		const startWsKey = workspaceKey(startWs);
-		if (isItemLocked(cur.path, cur.scope, startWs)) {
-			notify("This workspace customization is read-only — unlock its folder to save changes.", "error");
+		if (isItemLocked(cur.path, cur.scope, startWs, Boolean(cur.readonly))) {
+			notify("This customization is read-only — duplicate it to User or Workspace scope to save changes.", "error");
 			return;
 		}
 		const savedPath = cur.path;
@@ -306,7 +558,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		if (canWriteWorkspace && scopeFilter() === "all") {
 			const pickedScope = await choose(
 				`Where should the new ${kind} be saved?`,
-				["Workspace (.agents/)", "User (~/.config/ssl-studio/)"],
+				["Workspace (.opencode/)", "User (~/.config/opencode/)"],
 			);
 			if (!pickedScope || disposed) return;
 			scope = pickedScope.startsWith("Workspace") ? "workspace" : "user";
@@ -315,7 +567,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 			skill: "Skill name (lowercase kebab-case, e.g. starlims-sql-audit)",
 			agent: "Custom Agent name (e.g. SSL Code Reviewer)",
 			instruction: "Instruction rule name (e.g. sql-security)",
-			prompt: "Prompt command name (e.g. review-script)",
+			prompt: "Slash command name (e.g. review-script)",
 		};
 		const name = await ask(labelMap[kind], "");
 		if (!name || !name.trim() || disposed) return;
@@ -341,14 +593,59 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 			if (disposed) return;
 			if (scope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
 			bumpCustomizationsVersion();
-			notify(`Created ${kind} “${name.trim()}”.`);
-			if (scope === "workspace") {
-				void openFile(created.path);
-			} else {
-				void openInlineEditor(created.path);
-			}
+			notify(`Created ${kind} “${name.trim()}” in ${scope === "workspace" ? ".opencode/" : "~/.config/opencode/"}.`);
+			void openInlineEditor(created.path, { kind, slug: sanitizeCustomizationSlug(name.trim()) || name.trim() });
 		} catch (e: any) {
 			if (!disposed) notify(`Could not create ${kind}: ${String(e?.message ?? e)}`, "error");
+		}
+	};
+
+	const duplicateItem = async (
+		path: string,
+		kind: CustomizationKind,
+		targetScope: CustomizationScope,
+		title: string,
+		askForName: boolean,
+	) => {
+		const startEpoch = workspaceResetEpoch();
+		const startWs = snapshot(state).workspace;
+		const startWsKey = workspaceKey(startWs);
+		if (targetScope === "workspace") {
+			if (!startWs) {
+				notify("Open a workspace first to copy into Workspace scope.", "error");
+				return;
+			}
+			if (isCustomizationTargetReadOnly(kind, startWs)) {
+				notify("Workspace .opencode folder is read-only — unlock it to copy into Workspace scope.", "error");
+				return;
+			}
+		}
+		let newName: string | undefined;
+		if (askForName) {
+			const entered = await ask(`Duplicate “${title}” as:`, `${sanitizeCustomizationSlug(title) || title}-copy`);
+			if (!entered || !entered.trim() || disposed) return;
+			newName = entered.trim();
+		}
+		if (targetScope === "workspace") {
+			const liveWs = snapshot(state).workspace;
+			if (workspaceResetEpoch() !== startEpoch || workspaceKey(liveWs) !== startWsKey) {
+				notify("Workspace changed — copy cancelled.");
+				return;
+			}
+			if (isCustomizationTargetReadOnly(kind, liveWs)) {
+				notify("Workspace .opencode folder is read-only — unlock it to copy into Workspace scope.", "error");
+				return;
+			}
+		}
+		try {
+			const created = await backend.customizationDuplicate(path, targetScope, newName);
+			if (disposed) return;
+			if (targetScope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return;
+			bumpCustomizationsVersion();
+			notify(`Copied “${title}” to ${targetScope === "workspace" ? "Workspace (.opencode/)" : "User (~/.config/opencode/)"}.`);
+			void openInlineEditor(created.path, { kind, slug: sanitizeCustomizationSlug(newName ?? title) || title });
+		} catch (e: any) {
+			if (!disposed) notify(`Could not copy “${title}”: ${String(e?.message ?? e)}`, "error");
 		}
 	};
 
@@ -589,6 +886,18 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 					))}
 				</div>
 				<div class="cust-top-actions">
+					<Show when={agentStore.status.state === "ready"}>
+						<button
+							type="button"
+							class="settings-icon-action"
+							disabled={reloadingOpencode()}
+							title="Reload opencode configuration and customizations in place"
+							onClick={() => void reloadOpencode()}
+						>
+							<Icon name="sync" />
+							<span>{reloadingOpencode() ? "Reloading…" : "Reload opencode"}</span>
+						</button>
+					</Show>
 					<button type="button" class="settings-icon-action" title="Refresh customizations" onClick={() => void load()}>
 						<Icon name="refresh" />
 					</button>
@@ -623,6 +932,9 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 								onClick={() => {
 									setActiveTab(tab.id);
 									setMcpForm(null);
+									// Close clean (unsaved-free) editor drawer on tab switch so items from other tabs do not linger.
+									setDrawer((cur) => (cur && cur.draft !== cur.original ? cur : null));
+									contentEl?.scrollTo?.({ top: 0 });
 								}}
 							>
 								<Icon name={tab.icon} />
@@ -634,7 +946,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 				</nav>
 
 				{/* Right content pane */}
-				<div class="cust-content">
+				<div class="cust-content" ref={(el) => (contentEl = el)}>
 					<div class="cust-section-head">
 						<div class="cust-section-title">
 							<h3>
@@ -675,12 +987,36 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 						</Show>
 					</div>
 
-					{/* Inline Editor Drawer (for User files or quick inspection) */}
+					{/* Inline Structured + Raw Markdown Editor Drawer */}
 					<Show when={drawer()}>
 						{(d) => {
-							const drawerLocked = () => isItemLocked(d().path, d().scope);
+							const drawerLocked = () => isItemLocked(d().path, d().scope, state.workspace, Boolean(d().readonly));
+							const updateDraft = (next: string) => {
+								if (drawerLocked()) return;
+								setDrawer((prev) => (prev && prev.path === d().path ? { ...prev, draft: next } : prev));
+							};
+							const updateFields = (patch: Partial<StructuredDrawerFields>) => {
+								if (drawerLocked()) return;
+								setDrawer((prev) => {
+									if (!prev || prev.path !== d().path) return prev;
+									const nextFields = { ...prev.fields, ...patch };
+									return {
+										...prev,
+										fields: nextFields,
+										draft: applyStructuredFields(prev.draft, prev.kind, nextFields),
+									};
+								});
+							};
+							const toggleAgentSkill = (name: string) => {
+								if (drawerLocked()) return;
+								const cur = d().fields.skills;
+								const exists = cur.some((s) => s.toLowerCase() === name.toLowerCase());
+								updateFields({
+									skills: exists ? cur.filter((s) => s.toLowerCase() !== name.toLowerCase()) : [...cur, name],
+								});
+							};
 							return (
-								<div class="cust-drawer" role="region" aria-label={drawerLocked() ? "View customization file (read-only)" : "Edit customization file"}>
+								<div class="cust-drawer" ref={(el) => (drawerEl = el)} role="region" aria-label={drawerLocked() ? "View customization file (read-only)" : "Edit customization file"}>
 									<div class="cust-drawer-head">
 										<div class="cust-drawer-meta">
 											<Icon name="file-code" />
@@ -693,11 +1029,50 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 											</Show>
 										</div>
 										<div class="cust-drawer-acts">
+											<Show when={!d().plainMarkdown}>
+												<div class="cust-mode-toggle" role="group" aria-label="Editor mode">
+													<button
+														type="button"
+														class={["cust-mode-btn", { active: d().mode === "structured" }]}
+														aria-pressed={d().mode === "structured" ? "true" : "false"}
+														onClick={() =>
+															setDrawer((prev) =>
+																prev && prev.path === d().path
+																	? {
+																			...prev,
+																			mode: "structured",
+																			fields:
+																				prev.mode === "raw"
+																					? parseDrawerFields(prev.kind, prev.draft, prev.sourceSlug)
+																					: prev.fields,
+																		}
+																	: prev,
+															)
+														}
+													>
+														Structured
+													</button>
+													<button
+														type="button"
+														class={["cust-mode-btn", { active: d().mode === "raw" }]}
+														aria-pressed={d().mode === "raw" ? "true" : "false"}
+														onClick={() => setDrawer((prev) => (prev && prev.path === d().path ? { ...prev, mode: "raw" } : prev))}
+													>
+														Raw Markdown
+													</button>
+												</div>
+											</Show>
 											<Show when={!drawerLocked()}>
 												<button
 													type="button"
 													disabled={d().draft === d().original || d().saving}
-													onClick={() => setDrawer({ ...d(), draft: d().original })}
+													onClick={() =>
+														setDrawer({
+															...d(),
+															draft: d().original,
+															fields: parseDrawerFields(d().kind, d().original, d().sourceSlug),
+														})
+													}
 												>
 													Revert
 												</button>
@@ -715,19 +1090,376 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 											</button>
 										</div>
 									</div>
-									<textarea
-										class="cust-drawer-editor"
-										spellcheck="false"
-										readonly={drawerLocked()}
-										value={d().draft}
-										onInput={(e) => !drawerLocked() && setDrawer({ ...d(), draft: e.currentTarget.value })}
-										onKeyDown={(e) => {
-											if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-												e.preventDefault();
-												if (!drawerLocked()) void saveDrawer();
-											}
-										}}
-									/>
+
+									<Show
+										when={d().mode === "structured" && !d().plainMarkdown}
+										fallback={
+											<textarea
+												class="cust-drawer-editor"
+												spellcheck="false"
+												readonly={drawerLocked()}
+												value={d().draft}
+												onInput={(e) => updateDraft(e.currentTarget.value)}
+												onKeyDown={(e) => {
+													if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+														e.preventDefault();
+														if (!drawerLocked()) void saveDrawer();
+													}
+												}}
+											/>
+										}
+									>
+										<div
+											class="cust-structured-form"
+											onKeyDown={(e) => {
+												if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+													e.preventDefault();
+													if (!drawerLocked()) void saveDrawer();
+												}
+											}}
+										>
+											<datalist id="cust-model-options">
+												<For each={availableModelRefs()}>{(ref) => <option value={ref} />}</For>
+											</datalist>
+
+											<Show when={d().kind === "agent"}>
+												<>
+													<div class="cust-mcp-grid">
+														<label>
+															<span>Agent name</span>
+															<input
+																type="text"
+																disabled={drawerLocked()}
+																value={d().fields.name}
+																onInput={(e) => updateFields({ name: e.currentTarget.value })}
+															/>
+														</label>
+														<label>
+															<span>Mode</span>
+															<select
+																disabled={drawerLocked()}
+																value={d().fields.mode}
+																onChange={(e) => updateFields({ mode: e.currentTarget.value as AgentMode })}
+															>
+																<option value="primary">primary (interactive persona)</option>
+																<option value="subagent">subagent (specialist helper)</option>
+																<option value="all">all (primary + subagent)</option>
+															</select>
+														</label>
+														<label>
+															<span>Execution profile</span>
+															<select
+																disabled={drawerLocked()}
+																value={d().fields.permissionProfile}
+																onChange={(e) =>
+																	updateFields({ permissionProfile: e.currentTarget.value as AgentPermissionProfile })
+																}
+															>
+																<option value="sandbox">Sandbox (ReviewView only, no shell/file tools)</option>
+																<option value="read-only">Read-only (workspace read/search/skills)</option>
+																<option value="interactive">Interactive (ask before edit/shell/web)</option>
+															</select>
+														</label>
+													</div>
+													<div class="cust-mcp-grid">
+														<label>
+															<span>Description</span>
+															<input
+																type="text"
+																disabled={drawerLocked()}
+																value={d().fields.description}
+																onInput={(e) => updateFields({ description: e.currentTarget.value })}
+															/>
+														</label>
+														<label>
+															<span>Preferred model (optional)</span>
+															<input
+																type="text"
+																list="cust-model-options"
+																disabled={drawerLocked()}
+																placeholder="e.g. ollama/qwen3:14b"
+																value={d().fields.model}
+																onInput={(e) => updateFields({ model: e.currentTarget.value })}
+															/>
+														</label>
+														<label>
+															<span>Tools hint (comma-separated)</span>
+															<input
+																type="text"
+																disabled={drawerLocked()}
+																placeholder="e.g. read, grep, glob"
+																value={d().fields.toolsText}
+																onInput={(e) => updateFields({ toolsText: e.currentTarget.value })}
+															/>
+														</label>
+													</div>
+													<Show when={allAvailableSkillNames().length > 0}>
+														<div class="cust-field-block">
+															<span class="cust-field-label">Auto-attached skills</span>
+															<div class="cust-chip-picker">
+																<For each={allAvailableSkillNames()}>
+																	{(skName) => {
+																		const active = () =>
+																			d().fields.skills.some((s) => s.toLowerCase() === skName.toLowerCase());
+																		return (
+																			<button
+																				type="button"
+																				disabled={drawerLocked()}
+																				class={["cust-pick-chip", { active: active() }]}
+																				aria-pressed={active() ? "true" : "false"}
+																				onClick={() => toggleAgentSkill(skName)}
+																			>
+																				<Icon name={active() ? "check" : "add"} />
+																				<span>{skName}</span>
+																			</button>
+																		);
+																	}}
+																</For>
+															</div>
+														</div>
+													</Show>
+													<label class="cust-field-block">
+														<span class="cust-field-label">System prompt &amp; instructions (Markdown)</span>
+														<textarea
+															class="cust-drawer-editor"
+															spellcheck="false"
+															readonly={drawerLocked()}
+															value={d().fields.body}
+															onInput={(e) => updateFields({ body: e.currentTarget.value })}
+														/>
+													</label>
+												</>
+											</Show>
+
+											<Show when={d().kind === "skill"}>
+												<>
+													<div class="cust-mcp-grid">
+														<label>
+															<span>Skill name (slug)</span>
+															<input
+																type="text"
+																disabled={drawerLocked()}
+																value={d().fields.name}
+																onInput={(e) => updateFields({ name: e.currentTarget.value })}
+															/>
+														</label>
+														<label>
+															<span>Description (when to use)</span>
+															<input
+																type="text"
+																disabled={drawerLocked()}
+																value={d().fields.description}
+																onInput={(e) => updateFields({ description: e.currentTarget.value })}
+															/>
+														</label>
+													</div>
+													<label class="cust-field-block">
+														<span class="cust-field-label">Skill instructions (SKILL.md body)</span>
+														<textarea
+															class="cust-drawer-editor"
+															spellcheck="false"
+															readonly={drawerLocked()}
+															value={d().fields.body}
+															onInput={(e) => updateFields({ body: e.currentTarget.value })}
+														/>
+													</label>
+												</>
+											</Show>
+
+											<Show when={d().kind === "prompt"}>
+												<>
+													<div class="cust-mcp-grid">
+														<label>
+															<span>Slash command (without /)</span>
+															<input
+																type="text"
+																disabled={drawerLocked()}
+																value={d().fields.name}
+																onInput={(e) => updateFields({ name: e.currentTarget.value })}
+															/>
+														</label>
+														<label>
+															<span>Title</span>
+															<input
+																type="text"
+																disabled={drawerLocked()}
+																value={d().fields.title}
+																onInput={(e) => updateFields({ title: e.currentTarget.value })}
+															/>
+														</label>
+														<label>
+															<span>Default agent (optional)</span>
+															<input
+																type="text"
+																list="cust-agent-options"
+																disabled={drawerLocked()}
+																placeholder="e.g. plan or custom-slug"
+																value={d().fields.agent}
+																onInput={(e) => updateFields({ agent: e.currentTarget.value })}
+															/>
+														</label>
+													</div>
+													<datalist id="cust-agent-options">
+														<For each={data()?.agents ?? []}>{(a) => <option value={a.slug}>{a.name}</option>}</For>
+														<For each={externalRuntimeAgents()}>{(a) => <option value={a.id}>{a.name}</option>}</For>
+													</datalist>
+													<div class="cust-mcp-grid">
+														<label>
+															<span>Description</span>
+															<input
+																type="text"
+																disabled={drawerLocked()}
+																value={d().fields.description}
+																onInput={(e) => updateFields({ description: e.currentTarget.value })}
+															/>
+														</label>
+														<label>
+															<span>Model hint (optional)</span>
+															<input
+																type="text"
+																list="cust-model-options"
+																disabled={drawerLocked()}
+																placeholder="e.g. ollama/qwen3:14b"
+																value={d().fields.model}
+																onInput={(e) => updateFields({ model: e.currentTarget.value })}
+															/>
+														</label>
+													</div>
+													<div class="cust-field-block">
+														<div class="cust-field-head">
+															<span class="cust-field-label">Prompt template (supports <code>$ARGUMENTS</code>, <code>$1</code>, <code>$2</code>)</span>
+															<Show when={!drawerLocked()}>
+																<button
+																	type="button"
+																	class="cust-mini-btn"
+																	onClick={() =>
+																		updateFields({
+																			body: `${d().fields.body ? `${d().fields.body}\n\n` : ""}$ARGUMENTS`,
+																		})
+																	}
+																>
+																	<Icon name="add" /> Insert $ARGUMENTS
+																</button>
+															</Show>
+														</div>
+														<textarea
+															class="cust-drawer-editor"
+															spellcheck="false"
+															readonly={drawerLocked()}
+															value={d().fields.body}
+															onInput={(e) => updateFields({ body: e.currentTarget.value })}
+														/>
+													</div>
+												</>
+											</Show>
+
+											<Show when={d().kind === "instruction"}>
+												<>
+													<div class="cust-mcp-grid">
+														<label>
+															<span>Rule name</span>
+															<input
+																type="text"
+																disabled={drawerLocked()}
+																value={d().fields.name}
+																onInput={(e) => updateFields({ name: e.currentTarget.value })}
+															/>
+														</label>
+														<label>
+															<span>Description</span>
+															<input
+																type="text"
+																disabled={drawerLocked()}
+																value={d().fields.description}
+																onInput={(e) => updateFields({ description: e.currentTarget.value })}
+															/>
+														</label>
+														<label>
+															<span>applyTo file glob (empty = always on)</span>
+															<input
+																type="text"
+																disabled={drawerLocked()}
+																placeholder="e.g. **/*.ssl, **/*.srvscr"
+																value={d().fields.applyTo}
+																onInput={(e) => updateFields({ applyTo: e.currentTarget.value })}
+															/>
+														</label>
+													</div>
+													<Show when={!drawerLocked()}>
+														<div class="cust-chip-picker">
+															{(
+																[
+																	["", "Always on"],
+																	["**/*.ssl, **/*.srvscr", "SSL scripts"],
+																	["docs/**/*.md", "Docs Markdown"],
+																	["**/*.sql", "SQL files"],
+																] as const
+															).map(([glob, label]) => (
+																<button
+																	type="button"
+																	class={["cust-pick-chip", { active: d().fields.applyTo.trim() === glob }]}
+																	onClick={() => updateFields({ applyTo: glob })}
+																>
+																	<span>{label}</span>
+																</button>
+															))}
+														</div>
+													</Show>
+													<label class="cust-field-block">
+														<span class="cust-field-label">Instructions (Markdown)</span>
+														<textarea
+															class="cust-drawer-editor"
+															spellcheck="false"
+															readonly={drawerLocked()}
+															value={d().fields.body}
+															onInput={(e) => updateFields({ body: e.currentTarget.value })}
+														/>
+													</label>
+												</>
+											</Show>
+										</div>
+									</Show>
+
+									{/* Skill Bundle Assets Inspector (references/ & scripts/) */}
+									<Show when={d().kind === "skill" && (d().assets?.length ?? 0) > 0}>
+										<div class="cust-assets-box">
+											<div class="cust-assets-head">
+												<Icon name="files" />
+												<span>Skill bundle files ({d().assets!.length})</span>
+											</div>
+											<div class="cust-assets-list">
+												<For each={d().assets!}>
+													{(asset) => (
+														<button
+															type="button"
+															class={["cust-asset-btn", { active: d().selectedAsset?.path === asset.path }]}
+															onClick={() => void openSkillAsset(asset)}
+														>
+															<Icon name={asset.folder === "scripts" ? "terminal" : "book"} />
+															<span>{asset.relPath}</span>
+														</button>
+													)}
+												</For>
+											</div>
+											<Show when={d().selectedAsset}>
+												{(sel) => (
+													<div class="cust-asset-preview">
+														<div class="cust-asset-preview-head">
+															<span class="mono">{sel().relPath}</span>
+															<button
+																type="button"
+																title="Close asset preview"
+																onClick={() => setDrawer((prev) => (prev && prev.path === d().path ? { ...prev, selectedAsset: null } : prev))}
+															>
+																<Icon name="close" />
+															</button>
+														</div>
+														<pre class="cust-asset-code">{sel().text}</pre>
+													</div>
+												)}
+											</Show>
+										</div>
+									</Show>
 								</div>
 							);
 						}}
@@ -740,46 +1472,83 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 								each={instructions()}
 								fallback={
 									<p class="settings-empty">
-										{loading() ? "Scanning instructions…" : "No instruction files found yet. Add AGENTS.md or create a scoped rule under .agents/rules/."}
+										{loading() ? "Scanning instructions…" : "No instruction files found yet. Add AGENTS.md or create a scoped rule under .opencode/rules/."}
 									</p>
 								}
 							>
-								{(item) => (
-									<div class="cust-card">
-										<div class="cust-card-head">
-											<span class="cust-card-title">{item.name}</span>
-											<span class={`settings-pill ${item.scope === "workspace" ? "accent" : "muted"}`}>
-												{item.scope === "workspace" ? "Workspace" : "User"}
-											</span>
-											<Show when={item.applyTo}>
-												<span class="settings-pill mono">applyTo: {item.applyTo}</span>
-											</Show>
-										</div>
-										<Show when={item.description}>
-											<p class="cust-card-desc">{item.description}</p>
-										</Show>
-										<div class="cust-card-foot">
-											<span class="cust-card-path" title={item.path}>{item.relPath} · {item.lines} lines</span>
-											<div class="cust-card-acts">
-												<Show when={item.scope === "workspace"}>
-													<button type="button" onClick={() => void openFile(item.path)}>
-														<Icon name="go-to-file" />
-														<span>Open</span>
-													</button>
+								{(item) => {
+									const locked = () => isItemLocked(item.path, item.scope, state.workspace, Boolean(item.readonly));
+									const copyTargetScope: CustomizationScope = item.scope === "workspace" ? "user" : "workspace";
+									const canCopyToOther = () =>
+										item.kind === "rule" && (copyTargetScope === "user" || (Boolean(state.workspace) && !isCustomizationTargetReadOnly("instruction", state.workspace)));
+									return (
+										<div class="cust-card">
+											<div class="cust-card-head">
+												<span class="cust-card-title">{item.name}</span>
+												<span class={`settings-pill ${item.scope === "workspace" ? "accent" : "muted"}`}>
+													{item.scope === "workspace" ? "Workspace" : "User"}
+												</span>
+												<Show when={item.source}>
+													<span class="settings-pill muted">{item.source}</span>
 												</Show>
-												<button type="button" onClick={() => void openInlineEditor(item.path)}>
-													<Icon name={isItemLocked(item.path, item.scope) ? "eye" : "edit"} />
-													<span>{isItemLocked(item.path, item.scope) ? "View" : "Edit"}</span>
-												</button>
-												<Show when={item.kind === "rule" && !isItemLocked(item.path, item.scope)}>
-													<button type="button" title="Delete rule" aria-label={`Delete ${item.name}`} onClick={() => void deleteItem(item.path, item.name, item.scope)}>
-														<Icon name="trash" />
-													</button>
+												<Show when={item.applyTo} fallback={<span class="settings-pill ok">Always on</span>}>
+													<span class="settings-pill mono">applyTo: {item.applyTo}</span>
 												</Show>
 											</div>
+											<Show when={item.description}>
+												<p class="cust-card-desc">{item.description}</p>
+											</Show>
+											<div class="cust-card-foot">
+												<span class="cust-card-path" title={item.path}>{item.relPath} · {item.lines} lines</span>
+												<div class="cust-card-acts">
+													<Show when={item.scope === "workspace"}>
+														<button type="button" onClick={() => void openFile(item.path)}>
+															<Icon name="go-to-file" />
+															<span>Open</span>
+														</button>
+													</Show>
+													<button
+														type="button"
+														onClick={() =>
+															void openInlineEditor(item.path, {
+																kind: "instruction",
+																slug: item.name,
+																readonly: item.readonly,
+																plainMarkdown: item.kind !== "rule",
+															})
+														}
+													>
+														<Icon name={locked() ? "eye" : "edit"} />
+														<span>{locked() ? "View" : "Edit"}</span>
+													</button>
+													<Show when={canCopyToOther()}>
+														<button
+															type="button"
+															title={copyTargetScope === "user" ? "Copy rule to User (~/.config/opencode/rules/)" : "Copy rule to Workspace (.opencode/rules/)"}
+															onClick={() => void duplicateItem(item.path, "instruction", copyTargetScope, item.name, false)}
+														>
+															<Icon name="copy" />
+															<span>{copyTargetScope === "user" ? "To User" : "To Workspace"}</span>
+														</button>
+													</Show>
+													<Show when={item.kind === "rule" && !locked()}>
+														<button
+															type="button"
+															title="Duplicate rule"
+															aria-label={`Duplicate ${item.name}`}
+															onClick={() => void duplicateItem(item.path, "instruction", item.scope, item.name, true)}
+														>
+															<Icon name="new-file" />
+														</button>
+														<button type="button" title="Delete rule" aria-label={`Delete ${item.name}`} onClick={() => void deleteItem(item.path, item.name, item.scope)}>
+															<Icon name="trash" />
+														</button>
+													</Show>
+												</div>
+											</div>
 										</div>
-									</div>
-								)}
+									);
+								}}
 							</For>
 						</div>
 					</Show>
@@ -791,50 +1560,114 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 								each={skills()}
 								fallback={
 									<p class="settings-empty">
-										{loading() ? "Scanning skills…" : "No Agent Skills (SKILL.md) found yet. Create one to standardize recurring STARLIMS workflows."}
+										{loading() ? "Scanning skills…" : "No Agent Skills (SKILL.md) found yet. Create one in .opencode/skills/ to standardize recurring STARLIMS workflows."}
 									</p>
 								}
 							>
-								{(skill) => (
-									<div class="cust-card">
-										<div class="cust-card-head">
-											<span class="cust-card-title">{skill.name}</span>
-											<span class={`settings-pill ${skill.scope === "workspace" ? "accent" : "muted"}`}>
-												{skill.scope === "workspace" ? "Workspace" : "User"}
-											</span>
-											<span class="settings-pill muted">{skill.source}</span>
-											<Show when={skill.hasScripts}>
-												<span class="settings-pill mono">scripts/</span>
-											</Show>
-											<Show when={skill.hasReferences}>
-												<span class="settings-pill mono">references/</span>
-											</Show>
-										</div>
-										<p class="cust-card-desc">{skill.description}</p>
-										<div class="cust-card-foot">
-											<span class="cust-card-path" title={skill.path}>{skill.relPath}</span>
-											<div class="cust-card-acts">
-												<Show when={skill.scope === "workspace"}>
-													<button type="button" onClick={() => void openFile(skill.path)}>
-														<Icon name="go-to-file" />
-														<span>Open</span>
-													</button>
+								{(skill) => {
+									const locked = () => isItemLocked(skill.path, skill.scope, state.workspace, Boolean(skill.readonly));
+									const inOpencode = () => agentStore.status.state === "ready" && loadedSkillNames().has(skill.name.toLowerCase());
+									const copyTargetScope: CustomizationScope = skill.scope === "workspace" ? "user" : "workspace";
+									const canCopyToOther = () =>
+										copyTargetScope === "user" || (Boolean(state.workspace) && !isCustomizationTargetReadOnly("skill", state.workspace));
+									return (
+										<div class="cust-card">
+											<div class="cust-card-head">
+												<span class="cust-card-title">{skill.name}</span>
+												<span class={`settings-pill ${skill.scope === "workspace" ? "accent" : "muted"}`}>
+													{skill.scope === "workspace" ? "Workspace" : "User"}
+												</span>
+												<span class="settings-pill muted">{skill.source}</span>
+												<Show when={inOpencode()}>
+													<span class="settings-pill ok" title="Loaded in running opencode runtime">
+														<Icon name="pass" /> opencode
+													</span>
 												</Show>
-												<button type="button" onClick={() => void openInlineEditor(skill.path)}>
-													<Icon name={isItemLocked(skill.path, skill.scope) ? "eye" : "edit"} />
-													<span>{isItemLocked(skill.path, skill.scope) ? "View" : "Edit"}</span>
-												</button>
-												<Show when={!isItemLocked(skill.path, skill.scope)}>
-													<button type="button" title="Delete skill" aria-label={`Delete skill ${skill.name}`} onClick={() => void deleteItem(skill.path, skill.name, skill.scope)}>
-														<Icon name="trash" />
-													</button>
+												<Show when={skill.readonly}>
+													<span class="settings-pill lock"><Icon name="lock" /> External</span>
+												</Show>
+												<Show when={skill.hasScripts}>
+													<span class="settings-pill mono">scripts/</span>
+												</Show>
+												<Show when={skill.hasReferences}>
+													<span class="settings-pill mono">references/</span>
 												</Show>
 											</div>
+											<p class="cust-card-desc">{skill.description}</p>
+											<div class="cust-card-foot">
+												<span class="cust-card-path" title={skill.path}>{skill.relPath}</span>
+												<div class="cust-card-acts">
+													<Show when={skill.scope === "workspace"}>
+														<button type="button" onClick={() => void openFile(skill.path)}>
+															<Icon name="go-to-file" />
+															<span>Open</span>
+														</button>
+													</Show>
+													<button
+														type="button"
+														onClick={() => void openInlineEditor(skill.path, { kind: "skill", slug: skill.name, readonly: skill.readonly })}
+													>
+														<Icon name={locked() ? "eye" : "edit"} />
+														<span>{locked() ? "View" : "Edit"}</span>
+													</button>
+													<Show when={skill.readonly}>
+														<button
+															type="button"
+															title="Fork a writable copy into User ~/.config/opencode/skills/"
+															onClick={() => void duplicateItem(skill.path, "skill", "user", skill.name, false)}
+														>
+															<Icon name="copy" />
+															<span>Customize in User</span>
+														</button>
+													</Show>
+													<Show when={!skill.readonly && canCopyToOther()}>
+														<button
+															type="button"
+															title={copyTargetScope === "user" ? "Copy skill bundle to User (~/.config/opencode/skills/)" : "Copy skill bundle to Workspace (.opencode/skills/)"}
+															onClick={() => void duplicateItem(skill.path, "skill", copyTargetScope, skill.name, false)}
+														>
+															<Icon name="copy" />
+															<span>{copyTargetScope === "user" ? "To User" : "To Workspace"}</span>
+														</button>
+													</Show>
+													<Show when={!locked()}>
+														<button
+															type="button"
+															title="Duplicate skill"
+															aria-label={`Duplicate skill ${skill.name}`}
+															onClick={() => void duplicateItem(skill.path, "skill", skill.scope, skill.name, true)}
+														>
+															<Icon name="new-file" />
+														</button>
+														<button type="button" title="Delete skill" aria-label={`Delete skill ${skill.name}`} onClick={() => void deleteItem(skill.path, skill.name, skill.scope)}>
+															<Icon name="trash" />
+														</button>
+													</Show>
+												</div>
+											</div>
 										</div>
-									</div>
-								)}
+									);
+								}}
 							</For>
 						</div>
+						<Show when={agentStore.status.state === "ready" && externalRuntimeSkills().length > 0}>
+							<details class="cust-runtime-box">
+								<summary>
+									<Icon name="extensions" />
+									<span>Also loaded in opencode runtime ({externalRuntimeSkills().length})</span>
+								</summary>
+								<div class="cust-runtime-list">
+									<For each={externalRuntimeSkills()}>
+										{(sk) => (
+											<div class="cust-runtime-row">
+												<span class="mono">{sk.id}</span>
+												<span class="cust-runtime-desc">{sk.description || "Built-in or external opencode skill"}</span>
+											</div>
+										)}
+									</For>
+								</div>
+							</details>
+						</Show>
 					</Show>
 
 					{/* 3. Custom Agents */}
@@ -844,99 +1677,200 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 								each={agents()}
 								fallback={
 									<p class="settings-empty">
-										{loading() ? "Scanning custom agents…" : "No Custom Agents (*.agent.md) defined yet. Create a specialist persona like SSL Reviewer or Migration Auditor."}
+										{loading() ? "Scanning custom agents…" : "No Custom Agents defined yet. Create an opencode-compatible specialist persona under .opencode/agents/."}
 									</p>
 								}
 							>
-								{(agent) => (
-									<div class="cust-card">
-										<div class="cust-card-head">
-											<span class="cust-card-title">{agent.name}</span>
-											<span class={`settings-pill ${agent.scope === "workspace" ? "accent" : "muted"}`}>
-												{agent.scope === "workspace" ? "Workspace" : "User"}
-											</span>
-											<Show when={agent.model}>
-												<span class="settings-pill mono">{agent.model}</span>
+								{(agent) => {
+									const locked = () => isItemLocked(agent.path, agent.scope, state.workspace, Boolean(agent.readonly));
+									const inOpencode = () => agentStore.status.state === "ready" && loadedAgentIds().has(agent.slug.toLowerCase());
+									const copyTargetScope: CustomizationScope = agent.scope === "workspace" ? "user" : "workspace";
+									const canCopyToOther = () =>
+										copyTargetScope === "user" || (Boolean(state.workspace) && !isCustomizationTargetReadOnly("agent", state.workspace));
+									return (
+										<div class="cust-card">
+											<div class="cust-card-head">
+												<span class="cust-card-title">{agent.name}</span>
+												<span class={`settings-pill ${agent.scope === "workspace" ? "accent" : "muted"}`}>
+													{agent.scope === "workspace" ? "Workspace" : "User"}
+												</span>
+												<span class="settings-pill muted">{agent.source}</span>
+												<Show when={agent.mode}>
+													<span class="settings-pill mono">{agent.mode}</span>
+												</Show>
+												<Show when={agent.permissionProfile && agent.permissionProfile !== "sandbox"}>
+													<span class="settings-pill lock">
+														<Icon name="shield" /> {agent.permissionProfile}
+													</span>
+												</Show>
+												<Show when={inOpencode()}>
+													<span class="settings-pill ok" title="Registered in running opencode runtime">
+														<Icon name="pass" /> opencode
+													</span>
+												</Show>
+												<Show when={agent.model}>
+													<span class="settings-pill mono">{agent.model}</span>
+												</Show>
+											</div>
+											<p class="cust-card-desc">{agent.description}</p>
+											<Show when={agent.skills.length > 0}>
+												<div class="cust-tags">
+													<For each={agent.skills}>{(sk) => <span class="settings-pill mono">skill:{sk}</span>}</For>
+												</div>
 											</Show>
-										</div>
-										<p class="cust-card-desc">{agent.description}</p>
-										<Show when={agent.skills.length > 0}>
-											<div class="cust-tags">
-												<For each={agent.skills}>{(sk) => <span class="settings-pill mono">skill:{sk}</span>}</For>
-											</div>
-										</Show>
-										<div class="cust-card-foot">
-											<span class="cust-card-path" title={agent.path}>{agent.relPath}</span>
-											<div class="cust-card-acts">
-												<Show when={agent.scope === "workspace"}>
-													<button type="button" onClick={() => void openFile(agent.path)}>
-														<Icon name="go-to-file" />
-														<span>Open</span>
+											<div class="cust-card-foot">
+												<span class="cust-card-path" title={agent.path}>{agent.relPath}</span>
+												<div class="cust-card-acts">
+													<Show when={agent.scope === "workspace"}>
+														<button type="button" onClick={() => void openFile(agent.path)}>
+															<Icon name="go-to-file" />
+															<span>Open</span>
+														</button>
+													</Show>
+													<button
+														type="button"
+														onClick={() => void openInlineEditor(agent.path, { kind: "agent", slug: agent.slug, readonly: agent.readonly })}
+													>
+														<Icon name={locked() ? "eye" : "edit"} />
+														<span>{locked() ? "View" : "Edit"}</span>
 													</button>
-												</Show>
-												<button type="button" onClick={() => void openInlineEditor(agent.path)}>
-													<Icon name={isItemLocked(agent.path, agent.scope) ? "eye" : "edit"} />
-													<span>{isItemLocked(agent.path, agent.scope) ? "View" : "Edit"}</span>
-												</button>
-												<Show when={!isItemLocked(agent.path, agent.scope)}>
-													<button type="button" title="Delete custom agent" aria-label={`Delete agent ${agent.name}`} onClick={() => void deleteItem(agent.path, agent.name, agent.scope)}>
-														<Icon name="trash" />
-													</button>
-												</Show>
+													<Show when={canCopyToOther()}>
+														<button
+															type="button"
+															title={copyTargetScope === "user" ? "Copy agent to User (~/.config/opencode/agents/)" : "Copy agent to Workspace (.opencode/agents/)"}
+															onClick={() => void duplicateItem(agent.path, "agent", copyTargetScope, agent.slug, false)}
+														>
+															<Icon name="copy" />
+															<span>{copyTargetScope === "user" ? "To User" : "To Workspace"}</span>
+														</button>
+													</Show>
+													<Show when={!locked()}>
+														<button
+															type="button"
+															title="Duplicate custom agent"
+															aria-label={`Duplicate agent ${agent.name}`}
+															onClick={() => void duplicateItem(agent.path, "agent", agent.scope, agent.slug, true)}
+														>
+															<Icon name="new-file" />
+														</button>
+														<button type="button" title="Delete custom agent" aria-label={`Delete agent ${agent.name}`} onClick={() => void deleteItem(agent.path, agent.name, agent.scope)}>
+															<Icon name="trash" />
+														</button>
+													</Show>
+												</div>
 											</div>
 										</div>
-									</div>
-								)}
+									);
+								}}
 							</For>
 						</div>
+						<Show when={agentStore.status.state === "ready" && externalRuntimeAgents().length > 0}>
+							<details class="cust-runtime-box">
+								<summary>
+									<Icon name="hubot" />
+									<span>Built-in &amp; runtime opencode agents ({externalRuntimeAgents().length})</span>
+								</summary>
+								<div class="cust-runtime-list">
+									<For each={externalRuntimeAgents()}>
+										{(ag) => (
+											<div class="cust-runtime-row">
+												<span class="mono">{ag.id}</span>
+												<span class="settings-pill muted">{ag.mode}</span>
+												<span class="cust-runtime-desc">{ag.description || ag.name}</span>
+											</div>
+										)}
+									</For>
+								</div>
+							</details>
+						</Show>
 					</Show>
 
-					{/* 4. Prompt Files */}
+					{/* 4. Prompt Files & Commands */}
 					<Show when={activeTab() === "prompts"}>
 						<div class="cust-list">
 							<For
 								each={prompts()}
 								fallback={
 									<p class="settings-empty">
-										{loading() ? "Scanning prompt files…" : "No prompt files found. Create reusable /slash prompts under .agents/prompts/ or docs/knowledge/prompts/."}
+										{loading() ? "Scanning prompt files…" : "No prompt commands found. Create reusable /slash commands under .opencode/commands/ or docs/knowledge/prompts/."}
 									</p>
 								}
 							>
-								{(prompt) => (
-									<div class="cust-card">
-										<div class="cust-card-head">
-											<span class="settings-pill mono accent">{prompt.command}</span>
-											<span class="cust-card-title">{prompt.title}</span>
-											<span class={`settings-pill ${prompt.scope === "workspace" ? "accent" : "muted"}`}>
-												{prompt.scope === "workspace" ? "Workspace" : "User"}
-											</span>
-											<span class="settings-pill muted">{prompt.source}</span>
-										</div>
-										<Show when={prompt.description}>
-											<p class="cust-card-desc">{prompt.description}</p>
-										</Show>
-										<div class="cust-card-foot">
-											<span class="cust-card-path" title={prompt.path}>{prompt.relPath}</span>
-											<div class="cust-card-acts">
-												<Show when={prompt.scope === "workspace"}>
-													<button type="button" onClick={() => void openFile(prompt.path)}>
-														<Icon name="go-to-file" />
-														<span>Open</span>
-													</button>
+								{(prompt) => {
+									const locked = () => isItemLocked(prompt.path, prompt.scope, state.workspace, Boolean(prompt.readonly));
+									const slug = prompt.command.replace(/^\//, "");
+									const inOpencode = () => agentStore.status.state === "ready" && loadedCommandNames().has(slug.toLowerCase());
+									const copyTargetScope: CustomizationScope = prompt.scope === "workspace" ? "user" : "workspace";
+									const canCopyToOther = () =>
+										copyTargetScope === "user" || (Boolean(state.workspace) && !isCustomizationTargetReadOnly("prompt", state.workspace));
+									return (
+										<div class="cust-card">
+											<div class="cust-card-head">
+												<span class="settings-pill mono accent">{prompt.command}</span>
+												<span class="cust-card-title">{prompt.title}</span>
+												<span class={`settings-pill ${prompt.scope === "workspace" ? "accent" : "muted"}`}>
+													{prompt.scope === "workspace" ? "Workspace" : "User"}
+												</span>
+												<span class="settings-pill muted">{prompt.source}</span>
+												<Show when={prompt.agent}>
+													<span class="settings-pill mono">@{prompt.agent}</span>
 												</Show>
-												<button type="button" onClick={() => void openInlineEditor(prompt.path)}>
-													<Icon name={isItemLocked(prompt.path, prompt.scope) ? "eye" : "edit"} />
-													<span>{isItemLocked(prompt.path, prompt.scope) ? "View" : "Edit"}</span>
-												</button>
-												<Show when={prompt.source !== "knowledge" && !isItemLocked(prompt.path, prompt.scope)}>
-													<button type="button" title="Delete prompt" aria-label={`Delete prompt ${prompt.title}`} onClick={() => void deleteItem(prompt.path, prompt.title, prompt.scope)}>
-														<Icon name="trash" />
-													</button>
+												<Show when={prompt.hasArguments}>
+													<span class="settings-pill mono">$ARGUMENTS</span>
+												</Show>
+												<Show when={inOpencode()}>
+													<span class="settings-pill ok" title="Loaded in running opencode runtime">
+														<Icon name="pass" /> opencode
+													</span>
 												</Show>
 											</div>
+											<Show when={prompt.description}>
+												<p class="cust-card-desc">{prompt.description}</p>
+											</Show>
+											<div class="cust-card-foot">
+												<span class="cust-card-path" title={prompt.path}>{prompt.relPath}</span>
+												<div class="cust-card-acts">
+													<Show when={prompt.scope === "workspace"}>
+														<button type="button" onClick={() => void openFile(prompt.path)}>
+															<Icon name="go-to-file" />
+															<span>Open</span>
+														</button>
+													</Show>
+													<button
+														type="button"
+														onClick={() => void openInlineEditor(prompt.path, { kind: "prompt", slug, readonly: prompt.readonly })}
+													>
+														<Icon name={locked() ? "eye" : "edit"} />
+														<span>{locked() ? "View" : "Edit"}</span>
+													</button>
+													<Show when={canCopyToOther()}>
+														<button
+															type="button"
+															title={copyTargetScope === "user" ? "Copy command to User (~/.config/opencode/commands/)" : "Copy command to Workspace (.opencode/commands/)"}
+															onClick={() => void duplicateItem(prompt.path, "prompt", copyTargetScope, slug, false)}
+														>
+															<Icon name="copy" />
+															<span>{copyTargetScope === "user" ? "To User" : "To Workspace"}</span>
+														</button>
+													</Show>
+													<Show when={prompt.source !== "knowledge" && !locked()}>
+														<button
+															type="button"
+															title="Duplicate prompt command"
+															aria-label={`Duplicate prompt ${prompt.title}`}
+															onClick={() => void duplicateItem(prompt.path, "prompt", prompt.scope, slug, true)}
+														>
+															<Icon name="new-file" />
+														</button>
+														<button type="button" title="Delete prompt" aria-label={`Delete prompt ${prompt.title}`} onClick={() => void deleteItem(prompt.path, prompt.title, prompt.scope)}>
+															<Icon name="trash" />
+														</button>
+													</Show>
+												</div>
+											</div>
 										</div>
-									</div>
-								)}
+									);
+								}}
 							</For>
 						</div>
 					</Show>
@@ -1078,6 +2012,9 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 											<span class={`settings-pill ${entry.scope === "workspace" ? "accent" : "muted"}`}>
 												{entry.scope === "workspace" ? "Workspace" : "User"}
 											</span>
+											<Show when={entry.sourceKind === "opencode-json"}>
+												<span class="settings-pill muted">opencode.json</span>
+											</Show>
 											<Show
 												when={entry.trusted}
 												fallback={
@@ -1108,7 +2045,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 													<input
 														type="checkbox"
 														checked={!entry.disabled}
-														disabled={isItemLocked(entry.sourceFile, entry.scope)}
+														disabled={Boolean(entry.readonly) || isItemLocked(entry.sourceFile, entry.scope)}
 														onChange={(e) => void toggleMcpField(entry, { disabled: !e.currentTarget.checked })}
 													/>
 													<span>Enabled</span>
@@ -1117,7 +2054,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 													<input
 														type="checkbox"
 														checked={Boolean(entry.allowTools)}
-														disabled={!entry.trusted || Boolean(entry.disabled) || isItemLocked(entry.sourceFile, entry.scope)}
+														disabled={Boolean(entry.readonly) || !entry.trusted || Boolean(entry.disabled) || isItemLocked(entry.sourceFile, entry.scope)}
 														onChange={(e) => void toggleMcpField(entry, { allowTools: e.currentTarget.checked })}
 													/>
 													<span>Allow MCP tools</span>
@@ -1134,7 +2071,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 														<span>{entry.trusted ? "Revoke Trust" : "Trust Server…"}</span>
 													</button>
 												</Show>
-												<Show when={!isItemLocked(entry.sourceFile, entry.scope)}>
+												<Show when={!entry.readonly && !isItemLocked(entry.sourceFile, entry.scope)}>
 													<button type="button" onClick={() => openEditMcpForm(entry)}>
 														<Icon name="edit" />
 														<span>Edit</span>

@@ -335,7 +335,11 @@ export function diffUserJsonSideEffects(
 	nextEffectiveModel: string | undefined,
 ): { resetChat: boolean; clearDebugAuth: boolean; restartLsp: boolean } {
 	return {
-		resetChat: nextUser.agentModel !== prevUser.agentModel || nextEffectiveModel !== prevEffectiveModel,
+		resetChat:
+			nextUser.agentModel !== prevUser.agentModel ||
+			nextEffectiveModel !== prevEffectiveModel ||
+			nextUser.agentReasoningVariant !== prevUser.agentReasoningVariant ||
+			nextUser.agentUseBackgroundService !== prevUser.agentUseBackgroundService,
 		clearDebugAuth:
 			nextUser.debugServerUrl !== prevUser.debugServerUrl ||
 			nextUser.debugServerAuthMode !== prevUser.debugServerAuthMode,
@@ -564,7 +568,12 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 		const saved = Boolean(await saveSetting({ [key]: value } as SettingsPatch, "user"));
 		await refreshLayers();
 		if (key === "lspPath" && saved) await restartLsp();
-		else if (key === "agentServerUrl" && saved) await refreshInfo();
+		else if ((key === "agentServerUrl" || key === "agentUseBackgroundService") && saved) {
+			resetChatSession();
+			await refreshInfo();
+		} else if (key === "agentReasoningVariant" && saved) {
+			resetChatSession();
+		}
 		return saved;
 	};
 
@@ -2009,6 +2018,10 @@ export function SettingsDialog() {
 			setSettingsQuery("");
 			setJsonMode(false);
 			setActiveCategory("debug");
+		} else if (trimmed.toLowerCase() === "agent") {
+			setSettingsQuery("");
+			setJsonMode(false);
+			setActiveCategory("agent");
 		} else {
 			setSettingsQuery(raw);
 			setJsonMode(false);

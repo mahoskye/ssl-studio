@@ -1,9 +1,9 @@
 # Agent integration (running document)
 
-**Status:** Living design and tracking document (started 2026-11-21; updated 2026-11-29).
+**Status:** Living design and tracking document (started 2026-11-21; updated 2026-12-14 for [ADR 0057](adr/0057-opencode-blended-customizations-and-hybrid-agent-runtime.md)).
 **Scope:** How agents integrate across SSL Studio's flowchart, Assistant tab, code generation, review, and test workflows.
 
-Targeted single-step and stage-level autonomous builds are staged behind the Agent composer handoff until execution policy settles. Whole-plan builds (`startBuild`) and test-script generation (`writeTests`) run when an approved companion `.plan.md` or accepted build is ready, while every other trigger hands a scoped implementation brief into the Agent panel with the ticket, `.plan.json`, `.plan.md`, and target `.ssl` files pre-attached — never spending tokens automatically (per `AGENTS.md`).
+Whole-plan builds (`startBuild`), single-step and single-stage targeted builds (`startScopedBuild`), and full or targeted STARLIMS test-script updates (`writeTests`, `updateAffectedTests`) run automatically when an approved companion `.plan.md` (with mapped units) or accepted build is ready; otherwise triggers hand a scoped implementation brief into the Agent panel with the ticket, `.plan.json`, `.plan.md`, and target `.ssl` files pre-attached — never spending tokens automatically (per `AGENTS.md`).
 
 ## Code status indicator
 
@@ -32,12 +32,12 @@ Users think about building from different places depending on whether they are s
 | Surface | Trigger | Scope | Behaviour |
 | --- | --- | --- | --- |
 | Assistant tab | Primary button | Whole plan / delta | Runs build if `.plan.md` is current; opens review if scripts wait; else drafts in Agent |
-| Node right-click | Build / rebuild | Single step | Opens Agent draft with step context, ticket, plan, and target `.ssl` scripts attached |
-| Stage right-click | Build stage | Steps in stage | Opens Agent draft scoped to stage ID with plan, spec, and target scripts attached |
+| Node right-click | Build / rebuild | Single step | Runs `startScopedBuild` if `.plan.md` is current & maps the step; else drafts in Agent |
+| Stage right-click | Build stage | Steps in stage | Runs `startScopedBuild` for stage units if `.plan.md` is current; else drafts in Agent |
 | Canvas right-click | Build plan | Whole plan | Runs build when `.plan.md` is current; otherwise opens grounded Agent draft |
 | Clean indicator | Status pill menu | Whole plan / check | Runs drift check, starts build, or opens grounded Agent draft |
 | Chart `•••` menu | Build plan | Whole plan | Runs build when `.plan.md` is current; otherwise opens grounded Agent draft |
-| Selected step | Step action btn | Single step | Opens drift fix draft when code drifted, or step implementation/rebuild draft in Agent |
+| Selected step | Step action btn | Single step | Fixes drift, runs `startScopedBuild` when `.plan.md` maps step, or drafts in Agent |
 | Plan inspector | Build plan btn | Whole plan | Runs build when `.plan.md` is current; otherwise opens grounded Agent draft |
 
 ### Trigger and handoff behaviour (current)
@@ -76,20 +76,15 @@ The flowchart defines the largest, cleanest grouping of test cases for a STARLIM
 - **Plan `Tests` section:** Collapsible summary in the Plan inspector showing all business test cases across the plan (`+ Add test` with optional step link), a one-click `Walk journeys on chart` bar, and a direct link to the generated STARLIMS test script if one exists.
 - **Canvas journey walkthrough bar:** When any journey is highlighted (from Selected step, Plan, Assistant, or the `•••` menu), a compact floating bar at the top of the chart shows `Journey #N of M`, the milestone summary, Previous/Next stepping, and a Clear button.
 
-### Scheduled for the next agent pass
+### Implemented in ADR 0057 (opencode v2.5 blended integration)
 
-- **Targeted STARLIMS test updates:** When a step, decision, or custom business test case changes, ask the agent to add or update only the affected test procedures in `<Plan>Tests.ssl` rather than rewriting the whole test file.
-- **Manual STARLIMS run notes:** Since SSL runs inside STARLIMS, allow recording which journeys and business test cases were last verified in STARLIMS and flagging stale cases when a step turns Yellow.
-
-## Open questions for the next agent pass
-
-- **Single-step build scope:** When triggering an autonomous build from a single Grey or Yellow step, should the agent edit the owning procedure directly, or refresh the `.plan.md` first and confirm the diff?
-- **Stage-level builds:** Should building a stage generate/update only procedures mapped to nodes in that stage while leaving neighbouring stages untouched?
-- **Spec gate vs quick build:** Should `Trigger new build` automatically run a lightweight spec update when the chart has minor edits, or always stop for spec approval first?
-- **Model selection & budget:** Keep local models as default for `Refine` and drafts (per `AGENTS.md`), and require explicit confirmation with an estimated unit count before running a paid model on a multi-unit build.
-- **Review granularity:** Support accepting or rejecting changes per step/procedure inside `openReview` when multiple steps are rebuilt together.
+- **Targeted single-step and stage-level builds (`startScopedBuild`):** When `.plan.md` matches the current plan hash and maps units to the selected step or stage, only those units are rebuilt (leaving untouched units `kept`), with exact scoped unit counts in paid-model budget prompts and `ReviewView` opened only for touched scripts.
+- **Targeted STARLIMS test updates (`updateAffectedTests`):** When `<Plan>Tests.ssl` already exists, asks the agent (`ssl-unit-test`) to update or add only procedures covering changed, added, drifted, or selected nodes while keeping unaffected passing tests intact.
+- **Manual STARLIMS run notes (`plan.tests[].lastRun`):** Records manual STARLIMS execution results (`passed` / `failed` / `blocked`, date, optional note, and `planHash`) directly in `.plan.json` via undoable edits and flags `Stale` whenever the plan or linked step drifts.
 
 ## Related documents
+
+- [ADR 0057](adr/0057-opencode-blended-customizations-and-hybrid-agent-runtime.md) — opencode v2.5 blended customizations, hybrid runtime profiles, and targeted planning builds.
 
 - [Planning mode](PLANNING-MODE.md) — original five-stage planning architecture and file format.
 - [Roadmap](ROADMAP.md) — overall project milestones and on-hold explorations.
