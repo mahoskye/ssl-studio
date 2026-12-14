@@ -2232,7 +2232,16 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 
 			await withMockBackendWs(
 				(method) => {
-					if (method === "sizes") return { [shadowedPath]: 80, [secPath]: 120, [secOnlyPath]: 90 };
+					if (method === "sizes") {
+						return {
+							[shadowedPath]: 80,
+							[shadowedPath.replace(/\\/g, "/")]: 80,
+							[secPath]: 120,
+							[secPath.replace(/\\/g, "/")]: 120,
+							[secOnlyPath]: 90,
+							[secOnlyPath.replace(/\\/g, "/")]: 90,
+						};
+					}
 					if (method === "docs") {
 						return [
 							{
@@ -2281,7 +2290,7 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 						flush();
 						const bridge = graphBridgeMod.activeGraphBridge()!;
 						expect(bridge.filterMode()).toBe("around");
-						expect(bridge.focusId?.()).toBe(`${secPath}#RealSecProc`);
+						expect(bridge.focusId?.()?.replace(/\\/g, "/")).toBe(`${secPath.replace(/\\/g, "/")}#RealSecProc`);
 					} finally {
 						dispose();
 						flush();
