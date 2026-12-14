@@ -2299,8 +2299,9 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 			);
 
 			// Part B: Legacy loadGraph fallback filters `.ssl-studio/` scratch files in both scripts and call references (C3-BG-10)
-			const scratchPath = join(primaryRoot, ".ssl-studio", "Scratch.ssl");
-			const realPath = join(primaryRoot, "src", "Real.ssl");
+			// Use forward-slashed synthetic paths so mock makeFakeModel().uri.fsPath and Uri.parse(uri).fsPath agree across Windows and POSIX.
+			const scratchPath = "/ws/mr-app/.ssl-studio/Scratch.ssl";
+			const realPath = "/ws/mr-app/src/Real.ssl";
 			const scratchUri = makeUri("file", scratchPath).toString();
 			const realUri = makeUri("file", realPath).toString();
 			const realModel = makeFakeModel(":PROCEDURE Run;\n:ENDPROC;\n", "ssl", realPath);
