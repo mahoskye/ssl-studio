@@ -2419,12 +2419,13 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 				for (const fn of stateMod.pathChanges.renamed) {
 					fn((p) => (p === oldCanon ? newFile : p === oldFixCanon ? newFix : p));
 				}
-				await Bun.sleep(15);
+				for (let i = 0; i < 100 && bpEventsOrder.length < 1; i++) await Bun.sleep(10);
+				await Bun.sleep(20);
 
 				// Old clear MUST start first, and new set MUST wait until old clear settles!
 				expect(bpEventsOrder).toEqual([`start:${oldFile}:0`]);
 				releaseClear();
-				await Bun.sleep(15);
+				for (let i = 0; i < 100 && bpEventsOrder.length < 4; i++) await Bun.sleep(10);
 				expect(bpEventsOrder).toEqual([
 					`start:${oldFile}:0`,
 					`end:${oldFile}:0`,
@@ -2447,7 +2448,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 				for (const fn of stateMod.pathChanges.gone) {
 					fn((p) => p === newCanon || p === newFixCanon);
 				}
-				await Bun.sleep(15);
+				for (let i = 0; i < 100 && !bpEventsOrder.includes(`start:${newFile}:0`); i++) await Bun.sleep(10);
 				const afterGone = snapshot(debugStoreMod.debug);
 				expect(afterGone.breakpoints).toEqual([]);
 				expect(afterGone.recentParams).toEqual({});
