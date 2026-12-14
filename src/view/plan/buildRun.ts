@@ -2,7 +2,7 @@
 // approved spec, one unit at a time and without stopping, and you review the result.
 // Nothing is written while it runs: results collect in a pending change set, kept in
 // `.ssl-studio/plans/`, so closing the app loses nothing, paid work included.
-import { snapshot } from "solid-js";
+import { snapshot, untrack } from "solid-js";
 import { backend, fileExists } from "../backend";
 import { agent, currentModelNow, interrupt, start } from "../agent/store";
 import { fenced, pickPrimarySslBlock } from "../agent/tidy";
@@ -14,13 +14,13 @@ import { session } from "../lsp/session";
 import { cut, MAX_WORK_PROMPT_CHARS, ticketForFile } from "../../shared/workContext";
 import { docs } from "../project";
 import { catalogsKeptFor, workPrompt } from "../projectDocs";
-import { applyText, canonical, documents, historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, openFile, setState, state, workspaceKey } from "../state";
+import { applyText, canonical, documents, historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { joinPath, relativeTo } from "../../shared/paths";
 import { TEMPLATES } from "../../shared/houseStyle";
 import { hashText, planHash, planHashMatches, specHash } from "./assist";
 import { assembleScript, bannerFor, cutShort, DEFAULT_TOKEN_BUDGET, givenFromAccepted, giveTo, isGiven, judgeUnit, MAX_ATTEMPTS, mendRun, modelIsLocal, newRun, nextCostBudget, nextStep, overBudget, patternsFrom, procedureSpans, procedureText, questionIn, raiseBudget, readCostBudget, readSpecFile, requeueRunning, requiredCalls, retryPrompt, reviewPrompt, reviewStale, runFileName, sameText, scriptOf, scriptProblem, settleAccepted, shownOf, spentUp, stillShown, takeBack, takenBack, textPrint, unbudgeted, unbuiltNodes, unitPrompt, unitsToReview, unwritableUnit, type BuildRun, type BuildUnit, type Edge } from "./build";
 import { builtFrom, builtOf, changeText, classifyUnits, nodePrints, recordBuilt, settleBuilt } from "./built";
-import { driftFor } from "./drift";
+import { driftFor, resolvePlanScriptPath } from "./drift";
 import type { Plan } from "./model";
 import { askAgent, begin, currentAssistEpoch, latestAssistOf, planOf, readOnlyPlanMessage, readPlanDoc, savePlan, specPath, survey, updateAssist } from "./run";
 
@@ -69,8 +69,17 @@ const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 /** The save of each run's file that is under way: the next one waits for it. */
 const saving = new Map<string, Promise<unknown>>();
 
-function publish(path: string, run: BuildRun | null, expectedRoot?: string, expectedEpoch?: number, expectedWsKey?: string | null): boolean {
+function publish(
+	path: string,
+	run: BuildRun | null,
+	expectedRoot?: string,
+	expectedEpoch?: number,
+	expectedWsKey?: string | null,
+	expectedResetEpoch?: number,
+): boolean {
+	const resetEpochNow = untrack(workspaceResetEpoch);
 	if (expectedEpoch !== undefined && expectedEpoch !== currentAssistEpoch()) return false;
+	if (expectedResetEpoch !== undefined && expectedResetEpoch !== resetEpochNow) return false;
 	const ws = snapshot(state).workspace;
 	const root = ws?.root;
 	const wsKeyNow = workspaceKey();
@@ -84,11 +93,13 @@ function publish(path: string, run: BuildRun | null, expectedRoot?: string, expe
 	const text = JSON.stringify(run, null, 1);
 	const epochAtWrite = expectedEpoch ?? currentAssistEpoch();
 	const wsKeyAtWrite = expectedWsKey ?? wsKeyNow;
+	const resetAtWrite = expectedResetEpoch ?? resetEpochNow;
 	const next = (saving.get(file) ?? Promise.resolve())
 		.then(() => {
 			const curWs = snapshot(state).workspace;
 			if (
 				epochAtWrite !== currentAssistEpoch() ||
+				resetAtWrite !== untrack(workspaceResetEpoch) ||
 				curWs?.root !== root ||
 				workspaceKey() !== wsKeyAtWrite ||
 				isPathReadOnly(path, curWs) ||
@@ -100,7 +111,12 @@ function publish(path: string, run: BuildRun | null, expectedRoot?: string, expe
 			return backend.write(file, text);
 		})
 		.catch(() => {
-			if (epochAtWrite === currentAssistEpoch() && snapshot(state).workspace?.root === root && workspaceKey() === wsKeyAtWrite) {
+			if (
+				epochAtWrite === currentAssistEpoch() &&
+				resetAtWrite === untrack(workspaceResetEpoch) &&
+				snapshot(state).workspace?.root === root &&
+				workspaceKey() === wsKeyAtWrite
+			) {
 				notify("Could not save the build's progress.", "error");
 			}
 		});
@@ -149,11 +165,12 @@ export async function recheckAccepted(path: string) {
 	const epoch = currentAssistEpoch();
 	const root = snapshot(state).workspace?.root;
 	const startWs = workspaceKey();
+	const startResetEpoch = untrack(workspaceResetEpoch);
 	const run = latestAssistOf(path).run;
 	const plan = planOf(path);
 	if (!root || !run || !plan) return;
 	const gone = await unitsTakenBack(run, plan, root);
-	if (!gone.length || epoch !== currentAssistEpoch() || snapshot(state).workspace?.root !== root || workspaceKey() !== startWs) return;
+	if (!gone.length || epoch !== currentAssistEpoch() || snapshot(state).workspace?.root !== root || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startResetEpoch) return;
 	const prints = new Set(gone.map((u) => u.given!));
 	if (mutate(path, (r) => takeBack(r, prints, plan))) notify(TAKEN_BACK(scriptsOf(gone, plan)));
 }
@@ -163,6 +180,7 @@ export async function loadRun(path: string) {
 	const epoch = currentAssistEpoch();
 	const root = snapshot(state).workspace?.root;
 	const startWs = workspaceKey();
+	const startResetEpoch = untrack(workspaceResetEpoch);
 	if (!root) return;
 	// A run already taken up is not read again. Whether its accepted scripts still hold their code is: this is
 	// called each time the plan's assistant comes up, which is when "Review" is offered or is not.
@@ -172,7 +190,7 @@ export async function loadRun(path: string) {
 		(f) => f.text,
 		() => null,
 	);
-	if (!text || epoch !== currentAssistEpoch() || snapshot(state).workspace?.root !== root || workspaceKey() !== startWs || latestAssistOf(path).run) return;
+	if (!text || epoch !== currentAssistEpoch() || snapshot(state).workspace?.root !== root || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startResetEpoch || latestAssistOf(path).run) return;
 	try {
 		const raw: unknown = JSON.parse(text);
 		if (raw === null) return;
@@ -198,10 +216,10 @@ export async function loadRun(path: string) {
 		const gone = await unitsTakenBack(run, plan, root);
 		// Scripts may have been read meanwhile: the folder, the run and the plan are looked at again.
 		const still = planOf(path);
-		if (epoch !== currentAssistEpoch() || snapshot(state).workspace?.root !== root || workspaceKey() !== startWs || latestAssistOf(path).run || !still || !planHashMatches(run.planHash, still)) return;
+		if (epoch !== currentAssistEpoch() || snapshot(state).workspace?.root !== root || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startResetEpoch || latestAssistOf(path).run || !still || !planHashMatches(run.planHash, still)) return;
 		if (gone.length) {
 			takeBack(run, new Set(gone.map((u) => u.given!)), plan);
-			publish(path, run, root, epoch, startWs);
+			publish(path, run, root, epoch, startWs, startResetEpoch);
 			notify(TAKEN_BACK(scriptsOf(gone, plan)));
 		} else {
 			settleAccepted(run, plan);
@@ -216,10 +234,11 @@ export async function loadRun(path: string) {
 	}
 }
 
-/** A script as it stands: its buffer if it is open, so accepted and unsaved work is built on, not overwritten. */
+/** A script as it stands: its buffer if it is open, so accepted and unsaved work is built on, not overwritten. Confined to open workspace roots (`C3-1`). */
 export function readScript(script: string, root = snapshot(state).workspace?.root): Promise<string | null> {
 	if (!root) return Promise.resolve(null);
-	const full = joinPath(root, script);
+	const full = resolvePlanScriptPath(root, script);
+	if (!full) return Promise.resolve(null);
 	const doc = documents.get(canonical(full)) ?? documents.get(full);
 	if (doc) return Promise.resolve(doc.binary || doc.model.isDisposed() ? null : doc.model.getValue());
 	return backend.read(full).then(
@@ -249,12 +268,16 @@ const modelNow = () => snapshot(state).settings.agentModel || currentModelNow();
 /** Whether this build's next turn would go to a model that may cost money, with no cost budget agreed to (`unbudgeted`). */
 const noBudgetFor = (run: BuildRun) => unbudgeted(run, snapshot(agent).models, modelNow(), snapshot(state).settings.agentOwnModels);
 
-async function buildUnit(path: string, root: string, runEpoch: number, startWs: string | null, plan: Plan, spec: string, run: BuildRun, unit: BuildUnit, callable: string, skills: string[]) {
-	const active = () => runEpoch === currentAssistEpoch() && snapshot(state).workspace?.root === root && workspaceKey() === startWs;
+async function buildUnit(path: string, root: string, runEpoch: number, startWs: string | null, startResetEpoch: number, plan: Plan, spec: string, run: BuildRun, unit: BuildUnit, callable: string, skills: string[]) {
+	const active = () =>
+		runEpoch === currentAssistEpoch() &&
+		snapshot(state).workspace?.root === root &&
+		workspaceKey() === startWs &&
+		untrack(workspaceResetEpoch) === startResetEpoch;
 	if (!active()) return;
 	unit.status = "running";
 	delete unit.problems;
-	publish(path, run, root, runEpoch, startWs);
+	publish(path, run, root, runEpoch, startWs, startResetEpoch);
 	const script = scriptOf(unit, plan);
 	const existing = await readScript(script, root);
 	if (!active()) return;
@@ -285,7 +308,7 @@ async function buildUnit(path: string, root: string, runEpoch: number, startWs: 
 		// cost budget is agreed to: the unit waits, and the build stops and says why (`startBuild`).
 		if (noBudgetFor(run)) {
 			unit.status = "pending";
-			return publish(path, run, root, runEpoch, startWs);
+			return publish(path, run, root, runEpoch, startWs, startResetEpoch);
 		}
 		unit.attempts = attempt;
 		const spent = latestAssistOf(path);
@@ -297,7 +320,7 @@ async function buildUnit(path: string, root: string, runEpoch: number, startWs: 
 		run.cost += now.cost - before.cost;
 		if (stopping.has(path)) {
 			unit.status = "pending";
-			return publish(path, run, root, runEpoch, startWs);
+			return publish(path, run, root, runEpoch, startWs, startResetEpoch);
 		}
 		if (reply === null) {
 			// A dropped stream cannot recover the turn: it is simply asked again. Not past the budget, though: what the
@@ -306,7 +329,7 @@ async function buildUnit(path: string, root: string, runEpoch: number, startWs: 
 			problems = ["The agent did not finish its turn."];
 			if (cutShort(run, attempt)) {
 				unit.status = "pending";
-				return publish(path, run, root, runEpoch, startWs);
+				return publish(path, run, root, runEpoch, startWs, startResetEpoch);
 			}
 			continue;
 		}
@@ -316,7 +339,7 @@ async function buildUnit(path: string, root: string, runEpoch: number, startWs: 
 			unit.status = "stuck";
 			unit.question = question;
 			unit.problems = [`It needs your answer: ${question}`];
-			return publish(path, run, root, runEpoch, startWs);
+			return publish(path, run, root, runEpoch, startWs, startResetEpoch);
 		}
 		const withUnit = code ? await read(assembleScript(existing, banner, [...others, { ...unit, code }], plan, spans)) : null;
 		if (!active()) return;
@@ -341,23 +364,27 @@ async function buildUnit(path: string, root: string, runEpoch: number, startWs: 
 			delete unit.draft;
 			// Its script may have been accepted already, with this unit stuck: it now has a unit to review again.
 			settleAccepted(run, plan);
-			return publish(path, run, root, runEpoch, startWs);
+			return publish(path, run, root, runEpoch, startWs, startResetEpoch);
 		}
 		// Out of budget with tries still to come: it waits, and is not stuck (`cutShort`).
 		if (cutShort(run, attempt)) {
 			unit.status = "pending";
-			return publish(path, run, root, runEpoch, startWs);
+			return publish(path, run, root, runEpoch, startWs, startResetEpoch);
 		}
 		prompt = retryPrompt(base, code, problems);
 	}
 	unit.status = "stuck";
 	unit.problems = problems;
 	if (code) unit.draft = code;
-	publish(path, run, root, runEpoch, startWs);
+	publish(path, run, root, runEpoch, startWs, startResetEpoch);
 }
 
-async function secondOpinion(path: string, root: string, runEpoch: number, startWs: string | null, plan: Plan, spec: string, run: BuildRun) {
-	const active = () => runEpoch === currentAssistEpoch() && snapshot(state).workspace?.root === root && workspaceKey() === startWs;
+async function secondOpinion(path: string, root: string, runEpoch: number, startWs: string | null, startResetEpoch: number, plan: Plan, spec: string, run: BuildRun) {
+	const active = () =>
+		runEpoch === currentAssistEpoch() &&
+		snapshot(state).workspace?.root === root &&
+		workspaceKey() === startWs &&
+		untrack(workspaceResetEpoch) === startResetEpoch;
 	if (!active()) return;
 	const passed = run.units.filter((u) => u.status === "passed");
 	if (!passed.length || overBudget(run)) return;
@@ -401,8 +428,13 @@ export function startBuild(path: string) {
 		const runEpoch = currentAssistEpoch();
 		const root = snapshot(state).workspace?.root;
 		const startWs = workspaceKey();
+		const startResetEpoch = untrack(workspaceResetEpoch);
 		if (!root) return;
-		const active = () => runEpoch === currentAssistEpoch() && snapshot(state).workspace?.root === root && workspaceKey() === startWs;
+		const active = () =>
+			runEpoch === currentAssistEpoch() &&
+			snapshot(state).workspace?.root === root &&
+			workspaceKey() === startWs &&
+			untrack(workspaceResetEpoch) === startResetEpoch;
 		const plan = planOf(path);
 		if (!plan) return notify("Fix the plan's text first.");
 		const specText = await readPlanDoc(specPath(path));
@@ -430,7 +462,11 @@ export function startBuild(path: string) {
 			for (const unit of units) {
 				if (unit.status === "kept") continue;
 				const script = scriptOf(unit, plan);
-				const full = joinPath(root, script);
+				const full = resolvePlanScriptPath(root, script);
+				if (!full) {
+					notify(`The build cannot write ${script}: path is outside the open workspace or targets reserved metadata.`, "error");
+					return true;
+				}
 				if (isPathReadOnly(full, ws)) {
 					notify(readOnlyPlanMessage(path, `write ${script}`, full) ?? `${script} is in a read-only workspace folder.`, "error");
 					return true;
@@ -502,7 +538,7 @@ export function startBuild(path: string) {
 		building.set(path, run);
 		ended = () => {
 			if (building.get(path) === run) building.delete(path);
-			if (runEpoch !== currentAssistEpoch()) return;
+			if (runEpoch !== currentAssistEpoch() || untrack(workspaceResetEpoch) !== startResetEpoch) return;
 			// However the build ended, nothing is being built now. A build that left without saying so (the folder was
 			// changed under it, or something outside a unit threw) must not leave the run saying that it is.
 			const stored = latestAssistOf(path).run;
@@ -510,7 +546,7 @@ export function startBuild(path: string) {
 			requeueRunning(run);
 			if (run.status === "running") run.status = "stopped";
 			// The file is the other folder's to write when the folder has changed: only what is shown is put right.
-			if (!publish(path, run, root, runEpoch, startWs) && runEpoch === currentAssistEpoch()) updateAssist(path, { run: plain(run) });
+			if (!publish(path, run, root, runEpoch, startWs, startResetEpoch) && runEpoch === currentAssistEpoch() && untrack(workspaceResetEpoch) === startResetEpoch) updateAssist(path, { run: plain(run) });
 		};
 		stopping.delete(path);
 		run.status = "running";
@@ -521,7 +557,7 @@ export function startBuild(path: string) {
 		const callable = await survey(plan);
 		if (!active()) return;
 		const spec = specText.split("\n## Units")[0]!.trim();
-		publish(path, run, root, runEpoch, startWs);
+		publish(path, run, root, runEpoch, startWs, startResetEpoch);
 		for (;;) {
 			if (!active()) return;
 			if (stopping.has(path)) {
@@ -544,7 +580,7 @@ export function startBuild(path: string) {
 			}
 			const unit = next.unit;
 			try {
-				await buildUnit(path, root, runEpoch, startWs, plan, spec, run, unit, callable, ["ssl-new-procedure"]);
+				await buildUnit(path, root, runEpoch, startWs, startResetEpoch, plan, spec, run, unit, callable, ["ssl-new-procedure"]);
 			} catch (e: any) {
 				if (!active()) return;
 				// A unit is marked as being built before its first turn. When building it threw (the language server
@@ -565,10 +601,10 @@ export function startBuild(path: string) {
 		// It is asked for what has passed since it was last asked, whichever call that passed in (`passedPrint`).
 		if (run.status === "built" && run.reviewOf !== passedPrint(run.units, plan)) {
 			updateAssist(path, { progress: "Asking for a second opinion…" });
-			await secondOpinion(path, root, runEpoch, startWs, plan, spec, run);
+			await secondOpinion(path, root, runEpoch, startWs, startResetEpoch, plan, spec, run);
 		}
 		if (!active()) return;
-		publish(path, run, root, runEpoch, startWs);
+		publish(path, run, root, runEpoch, startWs, startResetEpoch);
 		stopping.delete(path);
 		if (run.status === "built" && run.units.every((u) => u.status === "kept")) {
 			const latest = planOf(path);
@@ -604,7 +640,8 @@ const mutate = (path: string, change: (run: BuildRun) => void): BuildRun | null 
 
 /** Puts a stuck unit, and those waiting on it, back in the queue. */
 export function retryUnit(path: string, name: string) {
-	const ro = readOnlyPlanMessage(path, "update build units");
+	const root = snapshot(state).workspace?.root;
+	const ro = readOnlyPlanMessage(path, "update build units", root ? runFile(path, root) : undefined);
 	if (ro) return void notify(ro, "error");
 	mutate(path, (run) => {
 		for (const unit of run.units) {
@@ -617,7 +654,8 @@ export function retryUnit(path: string, name: string) {
 }
 
 export function answerUnit(path: string, name: string, answer: string) {
-	const ro = readOnlyPlanMessage(path, "answer build unit questions");
+	const root = snapshot(state).workspace?.root;
+	const ro = readOnlyPlanMessage(path, "answer build unit questions", root ? runFile(path, root) : undefined);
 	if (ro) return void notify(ro, "error");
 	mutate(path, (run) => {
 		const unit = run.units.find((u) => u.name === name);
@@ -635,7 +673,8 @@ export function answerUnit(path: string, name: string, answer: string) {
 }
 
 export function discardRun(path: string) {
-	const ro = readOnlyPlanMessage(path, "discard this build");
+	const root = snapshot(state).workspace?.root;
+	const ro = readOnlyPlanMessage(path, "discard this build", root ? runFile(path, root) : undefined);
 	if (ro) {
 		notify(ro, "error");
 		return false;
@@ -674,7 +713,15 @@ export async function reviewBuild(path: string) {
 	const epoch = currentAssistEpoch();
 	const startRoot = snapshot(state).workspace?.root;
 	const startWs = workspaceKey();
-	const active = () => Boolean(startRoot && epoch === currentAssistEpoch() && snapshot(state).workspace?.root === startRoot && workspaceKey() === startWs);
+	const startResetEpoch = untrack(workspaceResetEpoch);
+	const active = () =>
+		Boolean(
+			startRoot &&
+				epoch === currentAssistEpoch() &&
+				snapshot(state).workspace?.root === startRoot &&
+				workspaceKey() === startWs &&
+				untrack(workspaceResetEpoch) === startResetEpoch,
+		);
 	// First, so that a script whose accepting was undone is among those reviewed (`recheckAccepted`).
 	await recheckAccepted(path);
 	if (!active()) return;
@@ -713,7 +760,8 @@ export async function reviewBuild(path: string) {
 		...(local ? [{ label: "A draft from a local model", ok: null, detail: `${run.model ? `${run.model}: ` : ""}read it as you would a first attempt` }] : []),
 	];
 	const left = scriptsToReview(run, plan).length;
-	const reviewTarget = joinPath(root, script);
+	const reviewTarget = resolvePlanScriptPath(root, script);
+	if (!reviewTarget) return notify(`The build cannot write ${script}: path is outside the open workspace or targets reserved metadata.`, "error");
 	openReview({
 		title: `Build: ${script}${left > 1 ? ` (1 of ${left})` : ""}`,
 		path: reviewTarget,
@@ -725,7 +773,8 @@ export async function reviewBuild(path: string) {
 		acceptLabel: existing === null ? "Accept and create the file" : "Accept into the editor",
 		onAccept: async (final) => {
 			if (!active()) return;
-			const full = joinPath(root, script);
+			const full = resolvePlanScriptPath(root, script);
+			if (!full) throw new Error(`${script} is outside the open workspace or targets reserved metadata.`);
 			if (isPathReadOnly(full, snapshot(state).workspace) || isPathReadOnly(path, snapshot(state).workspace)) {
 				throw new Error(readOnlyPlanMessage(path, `write ${script}`, full) ?? `${script} is in a read-only workspace folder.`);
 			}

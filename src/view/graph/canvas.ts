@@ -441,6 +441,103 @@ export function smoothEdgePoint(points: readonly Point[], length: number, radius
 	return tail ?? here;
 }
 
+/** Approximate total arc-length of `cleanEdgePoints(points)`. */
+export function edgeArcLength(points: readonly Point[]): number {
+	const pts = cleanEdgePoints(points);
+	let total = 0;
+	for (let i = 1; i < pts.length; i++) {
+		total += Math.hypot(pts[i]!.x - pts[i - 1]!.x, pts[i]!.y - pts[i - 1]!.y);
+	}
+	return total;
+}
+
+function rectOverlapArea(a: Rect, b: Rect, pad = 0): number {
+	const ox = Math.min(a.x + a.width + pad, b.x + b.width + pad) - Math.max(a.x, b.x);
+	const oy = Math.min(a.y + a.height + pad, b.y + b.height + pad) - Math.max(a.y, b.y);
+	return ox > 0 && oy > 0 ? ox * oy : 0;
+}
+
+/**
+ * Picks a non-overlapping pill rectangle `{ x, y, width, height }` along `points`
+ * starting near `startAt`, searching fine 4px candidate offsets across the full safe
+ * span `[minDist, maxDist]` ordered by proximity to `startAt`. If no padded slot fits,
+ * relaxes padding cleanly and falls back to minimum overlap area rather than snapping
+ * directly onto an earlier pill (`C3-BG-P2-01`).
+ */
+export function placeEdgeBadge(
+	points: readonly Point[],
+	width: number,
+	height: number,
+	placed: readonly Rect[],
+	startAt = 30,
+	pad = 3,
+): Rect | undefined {
+	if (points.length < 2) return undefined;
+	const total = edgeArcLength(points);
+	const margin = Math.max(12, width / 2 + 4);
+	const minDist = Math.min(total / 2, margin);
+	const maxDist = Math.max(minDist, total - margin);
+	const clampedStart = Math.max(minDist, Math.min(maxDist, startAt));
+
+	// Build fine candidate distances across [minDist, maxDist] ordered by closeness to startAt.
+	const distSet = new Set<number>([clampedStart, minDist, maxDist, total / 2]);
+	for (let d = minDist; d <= maxDist; d += 4) distSet.add(Math.round(d * 10) / 10);
+	const candidates = [...distSet]
+		.filter((d) => d >= minDist - 0.01 && d <= maxDist + 0.01)
+		.sort((a, b) => Math.abs(a - clampedStart) - Math.abs(b - clampedStart) || a - b)
+		.map((d) => {
+			const p = smoothEdgePoint(points, d);
+			return { x: p.x - width / 2, y: p.y - height / 2, width, height };
+		});
+
+	const collides = (r: Rect, p: number) =>
+		placed.some(
+			(o) => r.x < o.x + o.width + p && r.x + r.width + p > o.x && r.y < o.y + o.height + p && r.y + r.height + p > o.y,
+		);
+
+	for (const tryPad of pad > 1 ? [pad, 1, 0] : pad > 0 ? [pad, 0] : [0]) {
+		for (const rect of candidates) {
+			if (!collides(rect, tryPad)) return rect;
+		}
+	}
+
+	// Dense short-edge fallback: choose candidate with minimum total overlap area.
+	let best = candidates[0]!;
+	let bestArea = Infinity;
+	for (const rect of candidates) {
+		const area = placed.reduce((sum, o) => sum + rectOverlapArea(rect, o, 0), 0);
+		if (area < bestArea) {
+			bestArea = area;
+			best = rect;
+		}
+	}
+	return best;
+}
+
+/**
+ * Places badges for a batch of edges by scheduling shortest edges first so long edges
+ * yield tight port-exit real estate to short parallel edges (`C3-BG-P2-01`).
+ */
+export function placeEdgeBadges(
+	edges: readonly { points: readonly Point[]; width: number; height: number }[],
+	startAt = 30,
+	pad = 3,
+): (Rect | undefined)[] {
+	const results: (Rect | undefined)[] = new Array(edges.length).fill(undefined);
+	const order = edges
+		.map((e, index) => ({ index, len: e.points.length >= 2 ? edgeArcLength(e.points) : Infinity }))
+		.sort((a, b) => a.len - b.len || a.index - b.index);
+	const placed: Rect[] = [];
+	for (const { index } of order) {
+		const item = edges[index]!;
+		if (item.points.length < 2) continue;
+		const rect = placeEdgeBadge(item.points, item.width, item.height, placed, startAt, pad);
+		results[index] = rect;
+		if (rect) placed.push(rect);
+	}
+	return results;
+}
+
 // --- the map of a picture larger than its view -------------------------------------
 
 /** The part of the content a view shows, in the content's own units. */

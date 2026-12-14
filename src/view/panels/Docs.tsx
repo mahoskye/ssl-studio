@@ -11,7 +11,7 @@ import { localDay } from "../../shared/dates";
 import { docChecks, type DocCheck } from "../../shared/docChecks";
 import { aggregateDocIssues, applyMultiSelectClick, hasAnyDocIssue, type DocIssueSummary } from "../../shared/docSelection";
 import { addToFrontMatterList, frontMatter, frontMatterRefusal, one, withFrontMatter } from "../../shared/frontMatter";
-import { CATALOG_AREAS, DOC_FOLDERS, docMatches, docsExportCapabilities, isActiveWorkDoc, isCatalog, KNOWLEDGE, progress, progressShort, projectDocLabel, registryTitle, SCHEMAS, statusChoices, toneOf } from "../../shared/projectDocs";
+import { CATALOG_AREAS, DOC_FOLDERS, docMatches, docsExportCapabilities, isActiveWorkDoc, isCatalog, KNOWLEDGE, progress, progressShort, projectDocLabel, registryTitle, SCHEMAS, STATE_FILE, statusChoices, toneOf } from "../../shared/projectDocs";
 import { normalizeTag, tagSearchPattern, workspaceTags } from "../../shared/tags";
 import { descendantTickets, ticketWork } from "../../shared/workContext";
 import { docs, docsError, docsLoading, newDoc, newDocIn, newFolderIn, setUpProject } from "../project";
@@ -62,7 +62,7 @@ import { folderParts, folderSaid, IMPORT_TICKETS, kindOf, NEW_DOCUMENT, NEW_FOLD
 import { baseName, dirName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import { schemaList, schemaRowTitle } from "../../shared/schemaList";
 import { isArchivedTicket as isArchivedTicketPath, shownRows, workList, type WorkSort } from "../../shared/workList";
-import { activePath, applyText, canonical, documents, fileRenamed, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, onWorkspaceFullReset, openFile, openToSide, save, saveSetting, setState, state, workspaceKey } from "../state";
+import { activePath, applyText, canonical, documents, fileRenamed, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, onWorkspaceFullReset, openFile, openToSide, save, saveSetting, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { gitStatus } from "../git";
 import { docAuditData, refreshDocAudit } from "../docAudit";
 import { changeLetter } from "../../shared/gitStatus";
@@ -127,8 +127,13 @@ export function isDocTargetReadOnly(targetPath?: string): boolean {
 	return isPrimaryReadOnly() || Boolean(targetPath && isPathReadOnly(targetPath));
 }
 
-const sameWorkspace = (startRoot: string | undefined, startKey: string | null) =>
-	Boolean(startRoot && state.workspace?.root === startRoot && workspaceKey(state.workspace) === startKey);
+const sameWorkspace = (startRoot: string | undefined, startKey: string | null, startEpoch: number) =>
+	Boolean(
+		startRoot &&
+			state.workspace?.root === startRoot &&
+			workspaceKey(state.workspace) === startKey &&
+			workspaceResetEpoch() === startEpoch,
+	);
 
 /** True when at least one out-of-sync or missing catalog lives inside a writable folder (C2-N2). */
 export function canUpdateCatalogIssues(issues: readonly DocCheck[]): boolean {
@@ -193,7 +198,7 @@ export function buildDocsHeaderMenuItems(options?: { inApp?: boolean }): MenuIte
 	const schemaRo = isDocTargetReadOnly(schemaDir);
 	const schemaDbRo = isDocTargetReadOnly(schemaDir ? joinPath(schemaDir, "database") : "");
 	const templatesRo = isDocTargetReadOnly(templatesFolderPath() ?? (docsDir ? joinPath(docsDir, "templates") : ""));
-	const stateRo = isDocTargetReadOnly(root ? joinPath(root, "STATE.md") : "");
+	const stateRo = isDocTargetReadOnly(docsDir ? joinPath(docsDir, STATE_FILE) : "");
 	const canUpdateAnyCatalog = !docsRo || !schemaRo || !isDocTargetReadOnly(codeDir) || !isDocTargetReadOnly(testsDir);
 	const canStartFolderCatalog = !docsRo || !isDocTargetReadOnly(codeDir) || !isDocTargetReadOnly(testsDir);
 	const caps = docsExportCapabilities({
@@ -212,7 +217,7 @@ export function buildDocsHeaderMenuItems(options?: { inApp?: boolean }): MenuIte
 					]
 				: []),
 			...(!specsRo ? [{ label: "New spec…", run: () => void newSpec() }] : []),
-			...(!plansRo ? [{ label: "New plan…", run: () => void import("../commands").then((m) => m.runCommand("new-plan")) }] : []),
+			...(!plansRo ? [{ label: "New plan…", run: () => { const ep = workspaceResetEpoch(); void import("../commands").then((m) => { if (workspaceResetEpoch() === ep) m.runCommand("new-plan"); }); } }] : []),
 		],
 		[
 			...(!isDocTargetReadOnly(knowledgeDir ? joinPath(knowledgeDir, "decisions") : "") ? [{ label: "New decision…", run: () => void newKnowledge("decisions") }] : []),
@@ -273,11 +278,13 @@ export async function editDocFrontMatter(path: string, field: string, transform:
 	if (isDocTargetReadOnly(path)) throw new Error("Cannot modify a document inside a read-only workspace folder.");
 	const startRoot = state.workspace?.root;
 	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
+	const stillSame = () => (startRoot ? sameWorkspace(startRoot, startWsKey, startEpoch) : workspaceResetEpoch() === startEpoch);
 	const key = canonical(path);
 	const open = documents.get(key);
 	const liveOpen = open && !open.binary && !open.model.isDisposed() ? open : undefined;
 	const cur = open?.binary ? null : liveOpen ? liveOpen.model.getValue() : await backend.read(path).then((r) => (r.binary ? null : r.text), () => null);
-	if (startRoot && !sameWorkspace(startRoot, startWsKey)) return false;
+	if (!stillSame()) return false;
 	if (isDocTargetReadOnly(path)) throw new Error("Cannot modify a document inside a read-only workspace folder.");
 	if (cur === null) throw new Error(await whyNotRead(path));
 	const next = transform(cur);
@@ -287,13 +294,18 @@ export async function editDocFrontMatter(path: string, field: string, transform:
 		const clean = !state.dirty[key];
 		if (!applyText(key, next)) throw new Error(`Could not update open buffer for ${baseName(path)}.`);
 		if (clean && !(await save(key, { format: false }))) {
+			if (!stillSame()) return false;
 			throw new Error(`${baseName(path)} was changed in the editor and could not be saved.`);
 		}
+		if (!stillSame()) return false;
 	} else {
 		await backend.historyKeep(path).catch(() => {});
-		if (startRoot && !sameWorkspace(startRoot, startWsKey)) return false;
+		if (!stillSame()) return false;
 		if (isDocTargetReadOnly(path)) throw new Error("Cannot modify a document inside a read-only workspace folder.");
-		await backend.write(path, next);
+		await backend.write(path, next).catch((e) => {
+			if (stillSame()) throw e;
+		});
+		if (!stillSame()) return false;
 		historyChanged.fire(key);
 	}
 	return true;
@@ -327,15 +339,17 @@ export function createDocsFilterController() {
 	onCleanup(stopWsReset);
 	let prevRoot: string | undefined;
 	let prevWsKey: string | null | undefined;
+	let prevEpoch: number | undefined;
 	let seenWs = false;
 	createEffect(
-		() => [state.workspace?.root, workspaceKey(state.workspace), state.treeVersion, state.settings.templatesFolder ?? "", docs().length] as const,
-		([root, wsKey]) => {
+		() => [state.workspace?.root, workspaceKey(state.workspace), workspaceResetEpoch(), state.treeVersion, state.settings.templatesFolder ?? "", docs().length] as const,
+		([root, wsKey, epoch]) => {
 			const seq = ++truncSeq;
-			const switched = seenWs && (root !== prevRoot || wsKey !== prevWsKey);
+			const switched = seenWs && (root !== prevRoot || wsKey !== prevWsKey || epoch !== prevEpoch);
 			seenWs = true;
 			prevRoot = root;
 			prevWsKey = wsKey;
+			prevEpoch = epoch;
 			if (switched) {
 				resetPanelUiState();
 			}
@@ -345,13 +359,18 @@ export function createDocsFilterController() {
 					truncSeq++;
 				};
 			}
+			const stillCurrent = () =>
+				seq === truncSeq &&
+				state.workspace?.root === root &&
+				workspaceKey(state.workspace) === wsKey &&
+				workspaceResetEpoch() === epoch;
 			void backend
 				.docsTruncated()
 				.then((list) => {
-					if (seq === truncSeq) setTruncated(list);
+					if (stillCurrent()) setTruncated(list);
 				})
 				.catch(() => {
-					if (seq === truncSeq) setTruncated([]);
+					if (stillCurrent()) setTruncated([]);
 				});
 			return () => {
 				truncSeq++;
@@ -492,7 +511,15 @@ function DocRow(props: { file: DocFile; depth?: number }) {
 				if (!props.file.exists || isDocTargetReadOnly(props.file.path) || (e.key !== "F2" && e.key !== "Delete")) return false;
 				const own = Boolean(state.project && canonical(props.file.path) === canonical(state.project.path));
 				if (own) return false;
-				void (e.key === "F2" ? import("./Explorer").then((m) => m.renameFile(props.file.path)) : import("./Explorer").then((m) => m.trashFile(props.file.path)));
+				const startRoot = state.workspace?.root;
+				const startWsKey = workspaceKey(state.workspace);
+				const startEpoch = workspaceResetEpoch();
+				const filePath = props.file.path;
+				void import("./Explorer").then((m) => {
+					if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+					if (e.key === "F2") void m.renameFile(filePath);
+					else void m.trashFile(filePath);
+				});
 				return true;
 			}}
 		>
@@ -569,10 +596,130 @@ const ARCHIVE_RETIRE = "Archive / Retire…";
 const RENAME = "Rename…";
 const TRASH = "Move to trash…";
 
+/** Atomically moves a ticket (single-file, Layout 1 folder, or Layout 2 file+sibling folder) into `ticketArchiveDir` with workspace-reset & RO rollback guards. */
+export async function archiveTicketFilesAtomic(
+	file: DocFile,
+	ticketArchiveDir: string,
+	root: string,
+	startWsKey: string | null,
+	startEpoch: number,
+	retargetScopedFolder: (from: string, to: string) => void,
+): Promise<
+	| { status: "aborted" }
+	| { status: "skipped"; label: string }
+	| { status: "moved"; fromPrimary: string; toPrimary: string; fromSibling: string | null; toSibling: string | null; beforeDocs: DocFile[] }
+> {
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+	const isLayout1 = Boolean(file.ticketFolder && isInside(file.ticketFolder, file.path));
+	const isLayout2 = Boolean(file.ticketFolder && !isLayout1);
+	const fromPrimary = isLayout1 ? file.ticketFolder! : file.path;
+	const label = file.ticket || baseName(fromPrimary);
+	const toPrimary = joinPath(ticketArchiveDir, baseName(fromPrimary));
+	const fromSibling = isLayout2 ? file.ticketFolder! : null;
+	const toSibling = fromSibling ? joinPath(ticketArchiveDir, baseName(fromSibling)) : null;
+	if (isDocTargetReadOnly(fromPrimary) || isDocTargetReadOnly(toPrimary) || (fromSibling && isDocTargetReadOnly(fromSibling)) || (toSibling && isDocTargetReadOnly(toSibling))) {
+		return { status: "skipped", label };
+	}
+	const archiveEntries = await backend.list(ticketArchiveDir).catch(() => []);
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+	const existingNames = new Set(archiveEntries.map((e) => e.name.toLowerCase()));
+	if (existingNames.has(baseName(toPrimary).toLowerCase()) || (toSibling && existingNames.has(baseName(toSibling).toLowerCase()))) {
+		return { status: "skipped", label };
+	}
+	const dirtyTargets = Object.keys(state.dirty).filter(
+		(p) =>
+			state.dirty[p] &&
+			(p === canonical(fromPrimary) ||
+				isInside(fromPrimary, p) ||
+				Boolean(fromSibling && (p === canonical(fromSibling) || isInside(fromSibling, p)))),
+	);
+	let allSaved = true;
+	for (const p of dirtyTargets) {
+		if (!(await save(p))) {
+			allSaved = false;
+			break;
+		}
+	}
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+	if (!allSaved) return { status: "skipped", label };
+	const beforeDocs = await backend.docs().catch(() => docs().slice());
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+	if (isDocTargetReadOnly(fromPrimary) || isDocTargetReadOnly(toPrimary) || (fromSibling && isDocTargetReadOnly(fromSibling)) || (toSibling && isDocTargetReadOnly(toSibling))) {
+		return { status: "skipped", label };
+	}
+	try {
+		await backend.rename(fromPrimary, toPrimary);
+		if (sameWorkspace(root, startWsKey, startEpoch)) fileRenamed(fromPrimary, toPrimary);
+		if (fromSibling && toSibling) {
+			if (!sameWorkspace(root, startWsKey, startEpoch) || isDocTargetReadOnly(fromSibling) || isDocTargetReadOnly(toSibling)) {
+				await backend.rename(toPrimary, fromPrimary).catch(() => {});
+				if (sameWorkspace(root, startWsKey, startEpoch)) fileRenamed(toPrimary, fromPrimary);
+				if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+				return { status: "skipped", label };
+			}
+			try {
+				await backend.rename(fromSibling, toSibling);
+				if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+				fileRenamed(fromSibling, toSibling);
+				retargetScopedFolder(fromSibling, toSibling);
+			} catch (err) {
+				await backend.rename(toPrimary, fromPrimary).catch(() => {});
+				if (sameWorkspace(root, startWsKey, startEpoch)) fileRenamed(toPrimary, fromPrimary);
+				throw err;
+			}
+		} else if (isLayout1 && sameWorkspace(root, startWsKey, startEpoch)) {
+			retargetScopedFolder(fromPrimary, toPrimary);
+		}
+	} catch {
+		if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+		return { status: "skipped", label };
+	}
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+	return { status: "moved", fromPrimary, toPrimary, fromSibling, toSibling, beforeDocs };
+}
+
+/** Moves a single spec or decision into its local `archive/` subfolder with workspace-reset and RO guards. */
+export async function archiveSingleDocAtomic(
+	file: DocFile,
+	root: string,
+	startWsKey: string | null,
+	startEpoch: number,
+): Promise<{ status: "aborted" } | { status: "skipped"; label: string } | { status: "moved"; dest: string; beforeDocs: DocFile[] }> {
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+	const label = file.title || baseName(file.path);
+	const archiveDir = joinPath(dirName(file.path), "archive");
+	const dest = joinPath(archiveDir, baseName(file.path));
+	if (isDocTargetReadOnly(file.path) || isDocTargetReadOnly(dest)) return { status: "skipped", label };
+	const existing = await backend.list(archiveDir).catch(() => []);
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+	if (existing.some((e) => e.name.toLowerCase() === baseName(dest).toLowerCase())) return { status: "skipped", label };
+	const key = canonical(file.path);
+	if (state.dirty[key]) {
+		const saved = await save(key);
+		if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+		if (!saved) return { status: "skipped", label };
+	}
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+	const beforeDocs = await backend.docs().catch(() => docs().slice());
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+	if (isDocTargetReadOnly(file.path) || isDocTargetReadOnly(dest)) return { status: "skipped", label };
+	try {
+		await backend.rename(file.path, dest);
+		if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+		fileRenamed(file.path, dest);
+	} catch {
+		if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+		return { status: "skipped", label };
+	}
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return { status: "aborted" };
+	return { status: "moved", dest, beforeDocs };
+}
+
 /** Moves a spec or decision into a local `archive/` subfolder after ADR 0009 confirmation, following links. */
-async function archiveSpecOrDecision(file: DocFile): Promise<void> {
+export async function archiveSpecOrDecision(file: DocFile): Promise<void> {
 	const root = state.workspace?.root;
 	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	const archiveDir = joinPath(dirName(file.path), "archive");
 	if (isPrimaryReadOnly() || isPathReadOnly(file.path) || isPathReadOnly(archiveDir)) {
 		notify("Cannot archive a document inside a read-only workspace folder.", "error");
@@ -582,7 +729,7 @@ async function archiveSpecOrDecision(file: DocFile): Promise<void> {
 	const dest = joinPath(archiveDir, baseName(file.path));
 	const relArchive = relativeTo(root, archiveDir).split("\\").join("/");
 	const existing = await backend.list(archiveDir).catch(() => []);
-	if (!sameWorkspace(root, startWsKey)) return;
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 	if (existing.some((e) => e.name.toLowerCase() === baseName(dest).toLowerCase())) {
 		notify(`Cannot archive: ${baseName(dest)} already exists in ${relArchive}/.`, "error");
 		return;
@@ -597,23 +744,29 @@ async function archiveSpecOrDecision(file: DocFile): Promise<void> {
 		needsStatus ? [ARCHIVE_MARK, ARCHIVE_KEEP] : ["Archive"],
 	);
 	if (!picked) return;
-	if (!sameWorkspace(root, startWsKey)) return;
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 	if (isDocTargetReadOnly(file.path) || isDocTargetReadOnly(dest)) {
 		notify("Cannot archive a document inside a read-only workspace folder.", "error");
 		return;
 	}
 	const key = canonical(file.path);
-	if (state.dirty[key] && !(await save(key))) {
-		notify("Save unsaved edits before archiving this document.", "error");
-		return;
+	if (state.dirty[key]) {
+		const saved = await save(key);
+		if (!sameWorkspace(root, startWsKey, startEpoch)) return;
+		if (!saved) {
+			notify("Save unsaved edits before archiving this document.", "error");
+			return;
+		}
 	}
-	if (!sameWorkspace(root, startWsKey)) return;
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 	const beforeDocs = await backend.docs().catch(() => docs().slice());
-	if (!sameWorkspace(root, startWsKey) || isDocTargetReadOnly(file.path) || isDocTargetReadOnly(dest)) return;
+	if (!sameWorkspace(root, startWsKey, startEpoch) || isDocTargetReadOnly(file.path) || isDocTargetReadOnly(dest)) return;
 	try {
 		await backend.rename(file.path, dest);
+		if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 		fileRenamed(file.path, dest);
 	} catch (e: any) {
+		if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 		setState((s) => {
 			s.treeVersion += 1;
 		});
@@ -621,14 +774,15 @@ async function archiveSpecOrDecision(file: DocFile): Promise<void> {
 		return;
 	}
 	// Update status on the moved path directly without invoking the interactive supersede wizard mid-archive.
-	if (picked === ARCHIVE_MARK && sameWorkspace(root, startWsKey)) {
+	if (picked === ARCHIVE_MARK && sameWorkspace(root, startWsKey, startEpoch)) {
 		try {
 			await editDocFrontMatter(dest, "status", (text) => withFrontMatter(text, "status", targetStatus));
 		} catch (e: any) {
+			if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 			notify(`Archived, but could not update status on ${baseName(dest)}: ${e?.message ?? e}`, "error");
 		}
 	}
-	if (!sameWorkspace(root, startWsKey)) return;
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 	setState((s) => {
 		s.treeVersion += 1;
 	});
@@ -636,15 +790,18 @@ async function archiveSpecOrDecision(file: DocFile): Promise<void> {
 	try {
 		await followRename(file.path, dest, beforeDocs);
 	} catch (e: any) {
+		if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 		notify(`Archived ${file.title || baseName(file.path)}, but could not update links: ${e?.message ?? e}`, "error");
 	}
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 	notify(`Archived ${file.title || baseName(file.path)} to ${relArchive}/.`);
 }
 
 /** Batch-archives all non-archived tickets whose status is done into `<tickets>/archive/` after ADR 0009 confirmation. */
-async function archiveAllDoneTickets(): Promise<void> {
+export async function archiveAllDoneTickets(): Promise<void> {
 	const root = state.workspace?.root;
 	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	const project = state.project;
 	if (isPrimaryReadOnly()) {
 		notify("Cannot archive tickets inside a read-only workspace folder.", "error");
@@ -676,93 +833,37 @@ async function archiveAllDoneTickets(): Promise<void> {
 	if ((await choose(`Move ${doneTickets.length} done ${doneTickets.length === 1 ? "ticket" : "tickets"} (${preview}) into ${relArchive}/?`, [GO])) !== GO) {
 		return;
 	}
-	if (!sameWorkspace(root, startWsKey)) return;
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 	if (isDocTargetReadOnly(ticketsRoot) || isDocTargetReadOnly(archiveDir)) {
 		notify("Cannot archive tickets inside a read-only workspace folder.", "error");
 		return;
 	}
 	const { retargetScopedFolder } = await import("./Explorer");
-	if (!sameWorkspace(root, startWsKey)) return;
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 	let archived = 0;
 	const skipped: string[] = [];
 	for (const file of doneTickets) {
-		if (!sameWorkspace(root, startWsKey)) break;
-		const isLayout1 = Boolean(file.ticketFolder && isInside(file.ticketFolder, file.path));
-		const isLayout2 = Boolean(file.ticketFolder && !isLayout1);
-		const fromPrimary = isLayout1 ? file.ticketFolder! : file.path;
-		const toPrimary = joinPath(archiveDir, baseName(fromPrimary));
-		const fromSibling = isLayout2 ? file.ticketFolder! : null;
-		const toSibling = fromSibling ? joinPath(archiveDir, baseName(fromSibling)) : null;
-		if (isDocTargetReadOnly(fromPrimary) || isDocTargetReadOnly(toPrimary) || (fromSibling && isDocTargetReadOnly(fromSibling)) || (toSibling && isDocTargetReadOnly(toSibling))) {
-			skipped.push(file.ticket || baseName(fromPrimary));
+		const moved = await archiveTicketFilesAtomic(file, archiveDir, root, startWsKey, startEpoch, retargetScopedFolder);
+		if (moved.status === "aborted") break;
+		if (moved.status === "skipped") {
+			skipped.push(moved.label);
 			continue;
 		}
-
-		const archiveEntries = await backend.list(archiveDir).catch(() => []);
-		if (!sameWorkspace(root, startWsKey)) break;
-		const existingNames = new Set(archiveEntries.map((e) => e.name.toLowerCase()));
-		if (existingNames.has(baseName(toPrimary).toLowerCase()) || (toSibling && existingNames.has(baseName(toSibling).toLowerCase()))) {
-			skipped.push(file.ticket || baseName(fromPrimary));
-			continue;
-		}
-		// Save any unsaved buffers inside the ticket/folder first.
-		const dirtyTargets = Object.keys(state.dirty).filter(
-			(p) =>
-				state.dirty[p] &&
-				(p === canonical(fromPrimary) ||
-					isInside(fromPrimary, p) ||
-					Boolean(fromSibling && (p === canonical(fromSibling) || isInside(fromSibling, p)))),
-		);
-		let allSaved = true;
-		for (const p of dirtyTargets) {
-			if (!(await save(p))) {
-				allSaved = false;
-				break;
-			}
-		}
-		if (!sameWorkspace(root, startWsKey)) break;
-		if (!allSaved) {
-			skipped.push(file.ticket || baseName(fromPrimary));
-			continue;
-		}
-		const beforeDocs = await backend.docs().catch(() => docs().slice());
-		if (!sameWorkspace(root, startWsKey)) break;
-		if (isDocTargetReadOnly(fromPrimary) || isDocTargetReadOnly(toPrimary) || (fromSibling && isDocTargetReadOnly(fromSibling)) || (toSibling && isDocTargetReadOnly(toSibling))) {
-			skipped.push(file.ticket || baseName(fromPrimary));
-			continue;
-		}
-		try {
-			await backend.rename(fromPrimary, toPrimary);
-			fileRenamed(fromPrimary, toPrimary);
-			if (fromSibling && toSibling) {
-				try {
-					await backend.rename(fromSibling, toSibling);
-					fileRenamed(fromSibling, toSibling);
-					retargetScopedFolder(fromSibling, toSibling);
-				} catch (err) {
-					await backend.rename(toPrimary, fromPrimary).catch(() => {});
-					fileRenamed(toPrimary, fromPrimary);
-					throw err;
-				}
-			} else if (isLayout1) {
-				retargetScopedFolder(fromPrimary, toPrimary);
-			}
-		} catch {
-			skipped.push(file.ticket || baseName(fromPrimary));
-			continue;
-		}
+		if (!sameWorkspace(root, startWsKey, startEpoch)) break;
 		archived++;
-		if (sameWorkspace(root, startWsKey) && !isWorkspaceSettingsReadOnly() && file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
+		if (sameWorkspace(root, startWsKey, startEpoch) && !isWorkspaceSettingsReadOnly() && file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
 			await saveSetting({ activeTicket: null }, "workspace").catch(() => {});
 		}
+		if (!sameWorkspace(root, startWsKey, startEpoch)) break;
 		try {
-			const coMoved = fromSibling && toSibling ? [{ from: fromSibling, to: toSibling }] : undefined;
-			await followRename(fromPrimary, toPrimary, beforeDocs, coMoved);
+			const coMoved = moved.fromSibling && moved.toSibling ? [{ from: moved.fromSibling, to: moved.toSibling }] : undefined;
+			await followRename(moved.fromPrimary, moved.toPrimary, moved.beforeDocs, coMoved);
 		} catch (e: any) {
-			notify(`Archived ${file.ticket || baseName(fromPrimary)}, but could not update links: ${e?.message ?? e}`, "error");
+			if (!sameWorkspace(root, startWsKey, startEpoch)) break;
+			notify(`Archived ${file.ticket || baseName(moved.fromPrimary)}, but could not update links: ${e?.message ?? e}`, "error");
 		}
 	}
-	if (!sameWorkspace(root, startWsKey)) return;
+	if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 	if (archived) {
 		setState((s) => {
 			s.treeVersion += 1;
@@ -967,6 +1068,7 @@ export function buildDocRowMenuItems(file: DocFile, options?: { inApp?: boolean 
 async function rowMenu(file: DocFile, at: Point) {
 	const startRoot = state.workspace?.root;
 	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	const catalog = isCatalog(file);
 	const isTicket = file.group === "tickets" && !catalog;
 	const UPDATE = catalog ? "Update catalogs" : "Update file manifest";
@@ -999,12 +1101,13 @@ async function rowMenu(file: DocFile, at: Point) {
 	const items = buildDocRowMenuItems(file);
 	if (!items) return;
 	const picked = await chooseFromMenu(`Actions for ${file.ticket ?? file.title ?? file.name}`, items, at);
-	if (!picked || !sameWorkspace(startRoot, startWsKey)) return;
+	if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	if (picked === OPEN) await openFile(file.path, { keep: true });
 	else if (picked === SIDE) await openToSide(file.path);
 	else if (picked === CREATE) await setUpProject();
 	else if (picked === SET_ACTIVE_TICKET && file.ticket) {
 		const { setActiveTicket } = await import("../projectDocs");
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		await setActiveTicket(isFocusedTicket ? null : file.ticket);
 	}
 	else if (picked === RECORD_APPROVAL) await recordDocApproval(file.path);
@@ -1038,14 +1141,35 @@ async function rowMenu(file: DocFile, at: Point) {
 	else if (picked === UNARCHIVE_TICKET) await unarchiveTicket(file);
 	else if (picked === CREATE_TICKET_FOLDER) await createTicketFolder(file.path);
 	else if (picked === NEW_TICKET_FILE && file.ticketFolder) await newTicketFile(file.ticketFolder, file.ticket ?? file.name);
-	else if (picked === SHOW_TICKET_FOLDER && file.ticketFolder) (await import("./Explorer")).browseFolderInExplorer(file.ticketFolder, `${file.ticket ?? file.name} files`);
+	else if (picked === SHOW_TICKET_FOLDER && file.ticketFolder) {
+		const exp = await import("./Explorer");
+		if (sameWorkspace(startRoot, startWsKey, startEpoch)) exp.browseFolderInExplorer(file.ticketFolder, `${file.ticket ?? file.name} files`);
+	}
 	else if (picked === UPDATE) await (catalog ? updateCatalogs() : updateManifest());
 	else if (picked.startsWith(STATE)) await setStatus(file.path, picked.slice(STATE.length));
-	else if (picked === PATH || picked === RELATIVE || picked === NAME) await (await import("../commands")).copyPath(picked === PATH ? "whole" : picked === NAME ? "name" : "relative", file.path);
+	else if (picked === PATH || picked === RELATIVE || picked === NAME) {
+		const cmds = await import("../commands");
+		if (sameWorkspace(startRoot, startWsKey, startEpoch)) await cmds.copyPath(picked === PATH ? "whole" : picked === NAME ? "name" : "relative", file.path);
+	}
 	// The tree's own steps, asking and all: loaded when asked for, since the Explorer is another panel.
-	else if (picked === SHOW) (await import("./Explorer")).showInExplorer(file.path);
-	else if (picked === RENAME) await (isTicket ? renameTicket(file) : (await import("./Explorer")).renameFile(file.path));
-	else if (picked === TRASH) await (isTicket ? trashTicket(file) : (await import("./Explorer")).trashFile(file.path));
+	else if (picked === SHOW) {
+		const exp = await import("./Explorer");
+		if (sameWorkspace(startRoot, startWsKey, startEpoch)) exp.showInExplorer(file.path);
+	}
+	else if (picked === RENAME) {
+		if (isTicket) await renameTicket(file);
+		else {
+			const exp = await import("./Explorer");
+			if (sameWorkspace(startRoot, startWsKey, startEpoch)) await exp.renameFile(file.path);
+		}
+	}
+	else if (picked === TRASH) {
+		if (isTicket) await trashTicket(file);
+		else {
+			const exp = await import("./Explorer");
+			if (sameWorkspace(startRoot, startWsKey, startEpoch)) await exp.trashFile(file.path);
+		}
+	}
 }
 
 /** A row for one of the working documents: its title where it has one, and its state. */
@@ -1124,9 +1248,19 @@ function ItemRow(props: {
 				}
 				if (isDocTargetReadOnly(props.file.path) || (e.key !== "F2" && e.key !== "Delete")) return false;
 				const isTicket = props.file.group === "tickets" && !isCatalog(props.file);
-				void (e.key === "F2"
-					? isTicket ? renameTicket(props.file) : import("./Explorer").then((m) => m.renameFile(props.file.path))
-					: isTicket ? trashTicket(props.file) : import("./Explorer").then((m) => m.trashFile(props.file.path)));
+				const startRoot = state.workspace?.root;
+				const startWsKey = workspaceKey(state.workspace);
+				const startEpoch = workspaceResetEpoch();
+				const file = props.file;
+				if (isTicket) {
+					void (e.key === "F2" ? renameTicket(file) : trashTicket(file));
+				} else {
+					void import("./Explorer").then((m) => {
+						if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+						if (e.key === "F2") void m.renameFile(file.path);
+						else void m.trashFile(file.path);
+					});
+				}
 				return true;
 			}}
 		>
@@ -1278,6 +1412,7 @@ async function headMenu(section: DocSection, title: string, at: Point) {
 	const project = state.project;
 	const root = state.workspace?.root;
 	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	if (!project || !root) return;
 	const folder = sectionFolder(section, project);
 	const hasDoneTickets = section === "work" && hasArchivableDoneTickets(docs());
@@ -1286,7 +1421,7 @@ async function headMenu(section: DocSection, title: string, at: Point) {
 		? [SHOW_FOLDER]
 		: sectionMenuEntries(section, { archiveAllDone: hasDoneTickets ? ARCHIVE_ALL_DONE : undefined });
 	const picked = await chooseFromMenu(`Actions for ${title}, in ${folderSaid(folder)}`, entries, at);
-	if (!picked || !sameWorkspace(root, startWsKey)) return;
+	if (!picked || !sameWorkspace(root, startWsKey, startEpoch)) return;
 	if (picked === ARCHIVE_ALL_DONE) return void archiveAllDoneTickets();
 	const kind = kindOf(section) ?? KNOWLEDGE.find((known) => picked === newOfKind(known));
 	// From the schema's own heading, the kind is the one whose entry was picked; from a kind's heading, that kind.
@@ -1303,14 +1438,20 @@ async function headMenu(section: DocSection, title: string, at: Point) {
 			() => true,
 			() => false,
 		);
-		if (there) (await import("./Explorer")).showInExplorer(path);
-		else notify(`${folderSaid(folder)} is not there yet: the first document or folder made here makes it.`);
+		if (!sameWorkspace(root, startWsKey, startEpoch)) return;
+		if (there) {
+			const exp = await import("./Explorer");
+			if (sameWorkspace(root, startWsKey, startEpoch)) exp.showInExplorer(path);
+		} else notify(`${folderSaid(folder)} is not there yet: the first document or folder made here makes it.`);
 	} else if (picked === NEW_DOCUMENT) await newDocIn(folder);
 	else if (picked === NEW_TICKET) await newTicket();
 	else if (picked === IMPORT_TICKETS) await importTickets();
 	else if (picked === NEW_SPEC) await newSpec();
 	else if (picked === NEW_REGISTRY) await newRegistry();
-	else if (picked === NEW_PLAN) (await import("../commands")).runCommand("new-plan");
+	else if (picked === NEW_PLAN) {
+		const cmds = await import("../commands");
+		if (sameWorkspace(root, startWsKey, startEpoch)) cmds.runCommand("new-plan");
+	}
 	else if (schema) await newSchema(schema.id, schemaFolderOf(section));
 	else if (kind) await newKnowledge(kind.id);
 }
@@ -1609,10 +1750,12 @@ export function Docs() {
 	const issuesByPath = createMemo(() => aggregateDocIssues(docs(), allDocChecks(), docAuditData(), canonical));
 	const askAgentToReconcile = () => {
 		const startRoot = state.workspace?.root;
+		const startWsKey = workspaceKey(state.workspace);
+		const startEpoch = workspaceResetEpoch();
 		void staleCatalogSummaryAsync().then(({ prompt }) => {
-			if (!prompt || state.workspace?.root !== startRoot) return;
+			if (!prompt || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 			void import("../agent/Agent").then((m) => {
-				if (state.workspace?.root !== startRoot) return;
+				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 				m.openAgentWithDraft(prompt, { cleanContext: true });
 			});
 		});
@@ -1698,6 +1841,7 @@ export function Docs() {
 		if (!targets.length) return;
 		const startRoot = state.workspace?.root;
 		const startWsKey = workspaceKey(state.workspace);
+		const startEpoch = workspaceResetEpoch();
 		const statusPool = [...new Set([...targets.flatMap((d) => statusChoices(d)), "open", "in progress", "waiting", "review", "done", "draft", "approved", "decided", "answered", "retired", "superseded"])];
 		const picked = await quickPick<string>({
 			title: `Set status for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"}`,
@@ -1708,26 +1852,26 @@ export function Docs() {
 				badge: { text: st, tone: toneOf(st) },
 			})),
 		});
-		if (!picked || !sameWorkspace(startRoot, startWsKey)) return;
+		if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		if (targets.length > 1) {
 			const GO = `Set status on ${targets.length} documents`;
 			if ((await choose(`Set status to "${picked}" on ${targets.length} documents (${previewNames(targets)})?`, [GO])) !== GO) {
 				return;
 			}
-			if (!sameWorkspace(startRoot, startWsKey)) return;
+			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		}
 		const todayStr = localDay();
 		let changed = 0;
 		let failed = 0;
 		for (const doc of targets) {
-			if (!sameWorkspace(startRoot, startWsKey)) break;
+			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 			try {
 				// The status is set whether or not the day it was answered can be: an `answered:` the document writes
 				// over several lines is left as it is, and said.
 				let answeredLeft = false;
 				if (targets.length === 1) {
 					await setStatus(doc.path, picked);
-					if (!sameWorkspace(startRoot, startWsKey)) break;
+					if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 					changed++;
 				} else if (
 					await editDocFrontMatter(doc.path, "status", (text) => {
@@ -1746,15 +1890,15 @@ export function Docs() {
 				) {
 					changed++;
 				}
-				if (!sameWorkspace(startRoot, startWsKey)) break;
+				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 				if (answeredLeft) notify(`${baseName(doc.path)} has its status, but not the day it was answered: its answered: is written over several lines. Change it in the text.`, "error");
 			} catch (e: any) {
-				if (!sameWorkspace(startRoot, startWsKey)) break;
+				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 				failed++;
 				notify(`Could not update ${baseName(doc.path)}: ${e?.message ?? e}`, "error");
 			}
 		}
-		if (!sameWorkspace(startRoot, startWsKey)) return;
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		if (targets.length > 1) {
 			if (changed) {
 				setState((s) => {
@@ -1779,6 +1923,7 @@ export function Docs() {
 		if (!targets.length) return;
 		const startRoot = state.workspace?.root;
 		const startWsKey = workspaceKey(state.workspace);
+		const startEpoch = workspaceResetEpoch();
 		const existingTags = tags();
 		let raw: string | null = null;
 		if (existingTags.length) {
@@ -1802,12 +1947,12 @@ export function Docs() {
 				placeholder: "Search existing tags or add a new tag…",
 				items,
 			});
-			if (!chosen || !sameWorkspace(startRoot, startWsKey)) return;
+			if (!chosen || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 			raw = chosen === "__new__" ? (await ask(`New tag for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (without #)`))?.trim() ?? null : chosen;
 		} else {
 			raw = (await ask(`Add tag to ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (without #)`))?.trim() ?? null;
 		}
-		if (!raw || !sameWorkspace(startRoot, startWsKey)) return;
+		if (!raw || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		const tag = normalizeTag(raw, { fromYaml: true });
 		if (!tag) return notify("Enter a valid tag name (letters, digits, _, -, /).", "error");
 		if (targets.length > 1) {
@@ -1815,22 +1960,22 @@ export function Docs() {
 			if ((await choose(`Add tag #${tag} to ${targets.length} documents (${previewNames(targets)})?`, [GO])) !== GO) {
 				return;
 			}
-			if (!sameWorkspace(startRoot, startWsKey)) return;
+			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		}
 		let changed = 0;
 		let failed = 0;
 		for (const doc of targets) {
-			if (!sameWorkspace(startRoot, startWsKey)) break;
+			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 			try {
 				if (await editDocFrontMatter(doc.path, "tags", (text) => addToFrontMatterList(text, "tags", tag))) changed++;
-				if (!sameWorkspace(startRoot, startWsKey)) break;
+				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 			} catch (e: any) {
-				if (!sameWorkspace(startRoot, startWsKey)) break;
+				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 				failed++;
 				notify(`Could not update ${baseName(doc.path)}: ${e?.message ?? e}`, "error");
 			}
 		}
-		if (!sameWorkspace(startRoot, startWsKey)) return;
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		if (changed) {
 			setState((s) => {
 				s.treeVersion += 1;
@@ -1851,6 +1996,7 @@ export function Docs() {
 		if (!targets.length) return;
 		const startRoot = state.workspace?.root;
 		const startWsKey = workspaceKey(state.workspace);
+		const startEpoch = workspaceResetEpoch();
 		const existingReleases = releases();
 		let val: string | null = null;
 		if (existingReleases.length) {
@@ -1873,33 +2019,33 @@ export function Docs() {
 				placeholder: "Search existing releases or enter a new one…",
 				items,
 			});
-			if (!chosen || !sameWorkspace(startRoot, startWsKey)) return;
+			if (!chosen || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 			val = chosen === "__new__" ? (await ask(`Set release for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (e.g. R2026.12)`))?.trim() ?? null : chosen;
 		} else {
 			val = (await ask(`Set release for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (e.g. R2026.12)`))?.trim() ?? null;
 		}
-		if (!val || !sameWorkspace(startRoot, startWsKey)) return;
+		if (!val || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		if (targets.length > 1) {
 			const GO = `Set release on ${targets.length} documents`;
 			if ((await choose(`Set release: "${val}" on ${targets.length} documents (${previewNames(targets)})?`, [GO])) !== GO) {
 				return;
 			}
-			if (!sameWorkspace(startRoot, startWsKey)) return;
+			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		}
 		let changed = 0;
 		let failed = 0;
 		for (const doc of targets) {
-			if (!sameWorkspace(startRoot, startWsKey)) break;
+			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 			try {
 				if (await editDocFrontMatter(doc.path, "release", (text) => withFrontMatter(text, "release", val))) changed++;
-				if (!sameWorkspace(startRoot, startWsKey)) break;
+				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 			} catch (e: any) {
-				if (!sameWorkspace(startRoot, startWsKey)) break;
+				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 				failed++;
 				notify(`Could not update ${baseName(doc.path)}: ${e?.message ?? e}`, "error");
 			}
 		}
-		if (!sameWorkspace(startRoot, startWsKey)) return;
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		if (changed) {
 			setState((s) => {
 				s.treeVersion += 1;
@@ -1920,6 +2066,7 @@ export function Docs() {
 		if (!targets.length) return;
 		const startRoot = state.workspace?.root;
 		const startWsKey = workspaceKey(state.workspace);
+		const startEpoch = workspaceResetEpoch();
 		const field = await quickPick<"change-control" | "gxp-impact">({
 			title: `Governance field for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"}`,
 			searchable: false,
@@ -1938,7 +2085,7 @@ export function Docs() {
 				},
 			],
 		});
-		if (!field || !sameWorkspace(startRoot, startWsKey)) return;
+		if (!field || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		let value: string | null = null;
 		if (field === "change-control") {
 			value = (await ask(`Change-control ID for ${targets.length} ${targets.length === 1 ? "document" : "documents"} (e.g. CC-2026-042)`))?.trim() ?? null;
@@ -1956,28 +2103,28 @@ export function Docs() {
 				],
 			});
 		}
-		if (!value || !sameWorkspace(startRoot, startWsKey)) return;
+		if (!value || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		if (targets.length > 1) {
 			const GO = `Set ${field} on ${targets.length} documents`;
 			if ((await choose(`Set ${field}: "${value}" on ${targets.length} documents (${previewNames(targets)})?`, [GO])) !== GO) {
 				return;
 			}
-			if (!sameWorkspace(startRoot, startWsKey)) return;
+			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		}
 		let changed = 0;
 		let failed = 0;
 		for (const doc of targets) {
-			if (!sameWorkspace(startRoot, startWsKey)) break;
+			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 			try {
 				if (await editDocFrontMatter(doc.path, field, (text) => withFrontMatter(text, field, value))) changed++;
-				if (!sameWorkspace(startRoot, startWsKey)) break;
+				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 			} catch (e: any) {
-				if (!sameWorkspace(startRoot, startWsKey)) break;
+				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 				failed++;
 				notify(`Could not update ${baseName(doc.path)}: ${e?.message ?? e}`, "error");
 			}
 		}
-		if (!sameWorkspace(startRoot, startWsKey)) return;
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		if (changed) {
 			setState((s) => {
 				s.treeVersion += 1;
@@ -1994,6 +2141,7 @@ export function Docs() {
 	const bulkBundleOrRtm = async () => {
 		const startRoot = state.workspace?.root;
 		const startWsKey = workspaceKey(state.workspace);
+		const startEpoch = workspaceResetEpoch();
 		const tickets = selectedDocs().filter((d) => d.group === "tickets" && !isCatalog(d) && d.ticket);
 		if (!tickets.length) {
 			notify("Select at least one ticket to export a Release Bundle or RTM.");
@@ -2018,17 +2166,18 @@ export function Docs() {
 				},
 			],
 		});
-		if (!picked || !sameWorkspace(startRoot, startWsKey)) return;
+		if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		if (picked === "bundle") await exportReleaseBundle(undefined, { tickets });
 		else if (picked === "rtm") await exportRtm(undefined, { tickets });
 	};
 
 	const bulkArchive = async () => {
-		const root = state.workspace?.root;
-		const startWsKey = workspaceKey(state.workspace);
-		const project = state.project;
 		const rawTargets = selectedDocs();
 		if (isPrimaryReadOnly() || bulkTargetsReadOnly(rawTargets)) return notify("Cannot archive documents inside a read-only workspace folder.", "error");
+		const root = state.workspace?.root;
+		const startWsKey = workspaceKey(state.workspace);
+		const startEpoch = workspaceResetEpoch();
+		const project = state.project;
 		if (!root || !project) return;
 		const docsParts = folderParts(project.docs ?? "docs");
 		const ticketArchiveDir = joinPath(root, ...docsParts, DOC_FOLDERS.tickets, "archive");
@@ -2055,138 +2204,60 @@ export function Docs() {
 			notify("Select writable active tickets, specs, or decisions to archive.");
 			return;
 		}
-		const combined = [...ticketsToArchive, ...docsToArchive];
+		const preview = previewNames([...ticketsToArchive, ...docsToArchive]);
 		const GO = `Archive ${total} ${total === 1 ? "document" : "documents"}`;
-		if ((await choose(`Move ${total} selected ${total === 1 ? "document" : "documents"} (${previewNames(combined)}) into archive/?`, [GO])) !== GO) {
+		if ((await choose(`Move ${total} selected ${total === 1 ? "document" : "documents"} (${preview}) into archive/?`, [GO])) !== GO) {
 			return;
 		}
-		if (!sameWorkspace(root, startWsKey)) return;
+		if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 		const { retargetScopedFolder } = await import("./Explorer");
-		if (!sameWorkspace(root, startWsKey)) return;
+		if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 		let archived = 0;
 		const archivedOriginals = new Set<string>();
 		const skipped: string[] = [];
 
 		for (const file of ticketsToArchive) {
-			if (!sameWorkspace(root, startWsKey)) break;
-			const isLayout1 = Boolean(file.ticketFolder && isInside(file.ticketFolder, file.path));
-			const isLayout2 = Boolean(file.ticketFolder && !isLayout1);
-			const fromPrimary = isLayout1 ? file.ticketFolder! : file.path;
-			const toPrimary = joinPath(ticketArchiveDir, baseName(fromPrimary));
-			const fromSibling = isLayout2 ? file.ticketFolder! : null;
-			const toSibling = fromSibling ? joinPath(ticketArchiveDir, baseName(fromSibling)) : null;
-			if (isDocTargetReadOnly(fromPrimary) || isDocTargetReadOnly(toPrimary) || (fromSibling && isDocTargetReadOnly(fromSibling)) || (toSibling && isDocTargetReadOnly(toSibling))) {
-				skipped.push(file.ticket || baseName(fromPrimary));
+			const moved = await archiveTicketFilesAtomic(file, ticketArchiveDir, root, startWsKey, startEpoch, retargetScopedFolder);
+			if (moved.status === "aborted") break;
+			if (moved.status === "skipped") {
+				skipped.push(moved.label);
 				continue;
 			}
-			const archiveEntries = await backend.list(ticketArchiveDir).catch(() => []);
-			if (!sameWorkspace(root, startWsKey)) break;
-			const existingNames = new Set(archiveEntries.map((e) => e.name.toLowerCase()));
-			if (existingNames.has(baseName(toPrimary).toLowerCase()) || (toSibling && existingNames.has(baseName(toSibling).toLowerCase()))) {
-				skipped.push(file.ticket || baseName(fromPrimary));
-				continue;
-			}
-			const dirtyTargets = Object.keys(state.dirty).filter(
-				(p) =>
-					state.dirty[p] &&
-					(p === canonical(fromPrimary) ||
-						isInside(fromPrimary, p) ||
-						Boolean(fromSibling && (p === canonical(fromSibling) || isInside(fromSibling, p)))),
-			);
-			let allSaved = true;
-			for (const p of dirtyTargets) {
-				if (!(await save(p))) {
-					allSaved = false;
-					break;
-				}
-			}
-			if (!sameWorkspace(root, startWsKey)) break;
-			if (!allSaved) {
-				skipped.push(file.ticket || baseName(fromPrimary));
-				continue;
-			}
-			const beforeDocs = await backend.docs().catch(() => docs().slice());
-			if (!sameWorkspace(root, startWsKey)) break;
-			if (isDocTargetReadOnly(fromPrimary) || isDocTargetReadOnly(toPrimary) || (fromSibling && isDocTargetReadOnly(fromSibling)) || (toSibling && isDocTargetReadOnly(toSibling))) {
-				skipped.push(file.ticket || baseName(fromPrimary));
-				continue;
-			}
-			try {
-				await backend.rename(fromPrimary, toPrimary);
-				fileRenamed(fromPrimary, toPrimary);
-				if (fromSibling && toSibling) {
-					try {
-						await backend.rename(fromSibling, toSibling);
-						fileRenamed(fromSibling, toSibling);
-						retargetScopedFolder(fromSibling, toSibling);
-					} catch (err) {
-						await backend.rename(toPrimary, fromPrimary).catch(() => {});
-						fileRenamed(toPrimary, fromPrimary);
-						throw err;
-					}
-				} else if (isLayout1) {
-					retargetScopedFolder(fromPrimary, toPrimary);
-				}
-			} catch {
-				skipped.push(file.ticket || baseName(fromPrimary));
-				continue;
-			}
+			if (!sameWorkspace(root, startWsKey, startEpoch)) break;
 			archived++;
 			archivedOriginals.add(file.path);
-			if (sameWorkspace(root, startWsKey) && !isWorkspaceSettingsReadOnly() && file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
+			if (sameWorkspace(root, startWsKey, startEpoch) && !isWorkspaceSettingsReadOnly() && file.ticket && state.settings.activeTicket?.trim().toLowerCase() === file.ticket.toLowerCase()) {
 				await saveSetting({ activeTicket: null }, "workspace").catch(() => {});
 			}
+			if (!sameWorkspace(root, startWsKey, startEpoch)) break;
 			try {
-				const coMoved = fromSibling && toSibling ? [{ from: fromSibling, to: toSibling }] : undefined;
-				await followRename(fromPrimary, toPrimary, beforeDocs, coMoved);
+				const coMoved = moved.fromSibling && moved.toSibling ? [{ from: moved.fromSibling, to: moved.toSibling }] : undefined;
+				await followRename(moved.fromPrimary, moved.toPrimary, moved.beforeDocs, coMoved);
 			} catch (e: any) {
-				notify(`Archived ${file.ticket || baseName(fromPrimary)}, but could not update links: ${e?.message ?? e}`, "error");
+				if (!sameWorkspace(root, startWsKey, startEpoch)) break;
+				notify(`Archived ${file.ticket || baseName(moved.fromPrimary)}, but could not update links: ${e?.message ?? e}`, "error");
 			}
 		}
 
 		for (const file of docsToArchive) {
-			if (!sameWorkspace(root, startWsKey)) break;
-			const archiveDir = joinPath(dirName(file.path), "archive");
-			const dest = joinPath(archiveDir, baseName(file.path));
-			if (isDocTargetReadOnly(file.path) || isDocTargetReadOnly(dest)) {
-				skipped.push(file.title || baseName(file.path));
+			const moved = await archiveSingleDocAtomic(file, root, startWsKey, startEpoch);
+			if (moved.status === "aborted") break;
+			if (moved.status === "skipped") {
+				skipped.push(moved.label);
 				continue;
 			}
-			const existing = await backend.list(archiveDir).catch(() => []);
-			if (!sameWorkspace(root, startWsKey)) break;
-			if (existing.some((e) => e.name.toLowerCase() === baseName(dest).toLowerCase())) {
-				skipped.push(file.title || baseName(file.path));
-				continue;
-			}
-			const key = canonical(file.path);
-			if (state.dirty[key] && !(await save(key))) {
-				skipped.push(file.title || baseName(file.path));
-				continue;
-			}
-			if (!sameWorkspace(root, startWsKey)) break;
-			const beforeDocs = await backend.docs().catch(() => docs().slice());
-			if (!sameWorkspace(root, startWsKey)) break;
-			if (isDocTargetReadOnly(file.path) || isDocTargetReadOnly(dest)) {
-				skipped.push(file.title || baseName(file.path));
-				continue;
-			}
-			try {
-				await backend.rename(file.path, dest);
-				fileRenamed(file.path, dest);
-			} catch {
-				skipped.push(file.title || baseName(file.path));
-				continue;
-			}
+			if (!sameWorkspace(root, startWsKey, startEpoch)) break;
 			archived++;
 			archivedOriginals.add(file.path);
 			try {
-				await followRename(file.path, dest, beforeDocs);
+				await followRename(file.path, moved.dest, moved.beforeDocs);
 			} catch (e: any) {
+				if (!sameWorkspace(root, startWsKey, startEpoch)) break;
 				notify(`Archived ${file.title || baseName(file.path)}, but could not update links: ${e?.message ?? e}`, "error");
 			}
 		}
 
-		if (!sameWorkspace(root, startWsKey)) return;
+		if (!sameWorkspace(root, startWsKey, startEpoch)) return;
 		if (archivedOriginals.size) {
 			setSelectedPaths((prev) => {
 				const next = new Set(prev);
@@ -2328,6 +2399,7 @@ export function Docs() {
 	const openBulkMenu = async (at: Point) => {
 		const startRoot = state.workspace?.root;
 		const startWsKey = workspaceKey(state.workspace);
+		const startEpoch = workspaceResetEpoch();
 		const n = selectedDocs().length;
 		if (!n) return;
 		const STATUS = `Set status (${n} selected)…`;
@@ -2355,7 +2427,7 @@ export function Docs() {
 					CLEAR,
 				];
 		const picked = await chooseFromMenu(`${n} selected documents`, entries, at);
-		if (!picked || !sameWorkspace(startRoot, startWsKey)) return;
+		if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		if (picked === STATUS) await bulkSetStatus();
 		else if (picked === TAG) await bulkAddTag();
 		else if (picked === RELEASE) await bulkSetRelease();
@@ -2538,10 +2610,14 @@ export function Docs() {
 							title={`Open ${truncated()[0]?.folder ?? ""} in Explorer`}
 							onClick={() => {
 								const root = state.workspace?.root;
+								const startWsKey = workspaceKey(state.workspace);
+								const startEpoch = workspaceResetEpoch();
 								const first = truncated()[0];
 								if (!root || !first) return;
 								const full = joinPath(root, ...folderParts(first.folder));
-								void import("./Explorer").then((m) => m.showInExplorer(full));
+								void import("./Explorer").then((m) => {
+									if (sameWorkspace(root, startWsKey, startEpoch)) m.showInExplorer(full);
+								});
 							}}
 						>
 							Explorer
@@ -2709,6 +2785,7 @@ export function Docs() {
 										const tag = bucket().tag;
 										const startRoot = state.workspace?.root;
 										const startWsKey = workspaceKey(state.workspace);
+										const startEpoch = workspaceResetEpoch();
 										void (async () => {
 											const FILTER = activeTag()?.toLowerCase() === tag.toLowerCase() ? "Clear tag filter" : `Filter Docs by #${tag}`;
 											const SEARCH = `Search workspace for #${tag} (YAML + prose)`;
@@ -2716,13 +2793,13 @@ export function Docs() {
 											const docsDirFull = startRoot ? joinPath(startRoot, ...folderParts(state.project?.docs ?? "docs")) : undefined;
 											const tagItems: RowMenuEntry[] = isDocTargetReadOnly(docsDirFull) ? [FILTER, SEARCH] : [FILTER, SEARCH, "separator", RENAME_TAG];
 											const picked = await chooseFromMenu(`Tag #${tag}`, tagItems, at);
-											if (!picked || !sameWorkspace(startRoot, startWsKey)) return;
+											if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 											if (picked === FILTER) setActiveTag((cur) => (cur?.toLowerCase() === tag.toLowerCase() ? null : tag));
 											else if (picked === SEARCH) {
 												searchFor(tagSearchPattern(tag), { regex: true, include: "", exclude: "" });
 											} else if (picked === RENAME_TAG) {
 												const { renameTagAcrossWorkspace } = await import("../projectDocs");
-												await renameTagAcrossWorkspace(tag);
+												if (sameWorkspace(startRoot, startWsKey, startEpoch)) await renameTagAcrossWorkspace(tag);
 											}
 										})();
 									}}

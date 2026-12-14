@@ -3,7 +3,7 @@
 // and source-invariant assurance tests for Markdown Live Preview & Inspector.
 // Spec: docs/features/markdown-live-preview-and-inspector.md
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { history } from "@codemirror/commands";
@@ -49,6 +49,8 @@ const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
 for (const key of GLOBAL_KEYS) {
 	savedDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
 }
+
+class FakeElement {}
 
 function makeFakeElement(tag = "div") {
 	const attrs = new Map<string, string>();
@@ -128,6 +130,26 @@ function makeFakeElement(tag = "div") {
 			return child;
 		},
 		append(...nodes: any[]) {
+			for (const n of nodes) el.appendChild(n);
+		},
+		prepend(...nodes: any[]) {
+			for (let i = nodes.length - 1; i >= 0; i--) {
+				const n = nodes[i];
+				if (n && typeof n === "object") {
+					n.parentElement = el;
+					n.parentNode = el;
+					children.unshift(n);
+				}
+			}
+		},
+		replaceChildren(...nodes: any[]) {
+			for (const c of children) {
+				if (c && typeof c === "object") {
+					c.parentElement = null;
+					c.parentNode = null;
+				}
+			}
+			children.length = 0;
 			for (const n of nodes) el.appendChild(n);
 		},
 		remove() {
@@ -220,6 +242,7 @@ function makeFakeElement(tag = "div") {
 			return out;
 		},
 	};
+	Object.setPrototypeOf(el, FakeElement.prototype);
 	return el;
 }
 
@@ -303,6 +326,8 @@ const fakeBody = makeFakeElement("body");
 (globalThis as any).Event = FakeEvent;
 (globalThis as any).KeyboardEvent = FakeEvent;
 (globalThis as any).MouseEvent = FakeEvent;
+(globalThis as any).Element = FakeElement;
+(globalThis as any).HTMLElement = FakeElement;
 if (typeof (globalThis as any).Node === "undefined") {
 	(globalThis as any).Node = class {};
 }
@@ -348,12 +373,16 @@ mock.module(`${resolve(REPO_ROOT, "src/view/editor/markdownLive.worker.ts")}?wor
 	default: class {},
 }));
 
-// Real DialogQueue-backed dialogs.tsx override so alphabetical CI never inherits an earlier suite's stub.
+const dialogsRealUrl = "../src/view/dialogs.tsx";
+const { createFileBrowserState: realCreateFileBrowserState } = (await import(`${dialogsRealUrl}?mdLiveReal`)) as typeof import("../src/view/dialogs");
+
+// Real DialogQueue-backed dialogs.tsx override so alphabetical CI never inherits an earlier suite's stub (MD-C3-D9).
 let activeTestOverlay: DialogOverlay | null = null;
 const testDialogQueue = DialogQueue.unified((ov) => {
 	activeTestOverlay = ov;
 });
 const currentDialogOverlay = () => activeTestOverlay;
+const finishDialogOverlay = (overlay: DialogOverlay, value: unknown) => testDialogQueue.finishOverlay(overlay, value);
 function finishDialogOverlayForTest(value: unknown): boolean {
 	const cur = activeTestOverlay;
 	if (!cur) return false;
@@ -369,6 +398,8 @@ async function waitForDialog(timeoutMs = 1000): Promise<DialogOverlay | null> {
 }
 mock.module(resolve(REPO_ROOT, "src/view/dialogs.tsx"), () => ({
 	currentDialogOverlay,
+	finishDialogOverlay,
+	createFileBrowserState: realCreateFileBrowserState,
 	ask: (title: string, value = "", options?: { secret?: boolean }) => testDialogQueue.ask(title, value, options),
 	choose: (title: string, buttons: string[], options?: { danger?: string; details?: Record<string, string> }) =>
 		testDialogQueue.choose(title, buttons, options),
@@ -402,8 +433,9 @@ const {
 	cmToggleComment,
 	LIVE_COMMANDS,
 	runTableAction,
+	saveAndInsertImageAttachments,
 } = await import("../src/view/editor/cmKeymap");
-const { buildRelativeLinkCompletions, buildSlashCommandSnippet, cmMarkdownCompletion, placeCompleterPopup } = await import("../src/view/editor/cmCompletion");
+const { buildRelativeLinkCompletions, buildSlashCommandSnippet, cmMarkdownCompletion, createTextareaCompleter, placeCompleterPopup, readTargetText } = await import("../src/view/editor/cmCompletion");
 const {
 	clickedLink,
 	docsLinkSignature,
@@ -413,13 +445,25 @@ const {
 	pressBecomes,
 	renderedKeepsElement,
 	renderedKeepsStyle,
+	renderedKeepsSvgDataSrc,
 	RENDERED_PURIFY_CONFIG,
+	sanitizeSvgStylesheet,
+	styleWithoutExternalFetches,
 	styleWithoutFetches,
 } = await import("../src/view/editor/cmLiveShared");
 const { calloutCommitText, CalloutWidget, findCalloutTaskBracketOffset } = await import("../src/view/editor/cmLiveCallout");
 const { extraCellsNote, mergeTsvIntoTable, parseTsvGrid, TableWidget } = await import("../src/view/editor/cmLiveTable");
-const { DetailsWidget, HeadingCopyLinkWidget, settleFolds, widgetRangeNow } = await import("../src/view/editor/cmLivePlugin");
-const { extractMermaidErrorLine, resolveMermaidSvgDimensions } = await import("../src/view/editor/cmMermaid");
+const { DetailsWidget, HeadingCopyLinkWidget, ImageWidget, settleFolds, TransclusionWidget, widgetRangeNow } = await import("../src/view/editor/cmLivePlugin");
+const {
+	extractMermaidErrorLine,
+	MERMAID_FORBID_HTML_ATTR,
+	MERMAID_FORBID_HTML_TAGS,
+	MERMAID_SECURE_KEYS,
+	resolveMermaidSvgDimensions,
+	sanitizeMermaidSource,
+	sanitizeMermaidSvg,
+	withMermaidRenderSandbox,
+} = await import("../src/view/editor/cmMermaid");
 const { markdownKeysLabel } = await import("../src/view/editor/editorKeys");
 const {
 	buildHeadingWikiLink,
@@ -445,7 +489,7 @@ const {
 	linkifyMentionInText,
 	resolveSourceWikiPlace,
 } = await import("../src/view/editor/markdownLinks");
-const { invalidateImageCache, listWorkspaceImages, pictureDrawnAgain, resolveImageTarget, saveImageAttachment } = await import("../src/view/editor/imageResolve");
+const { hydrateImagesInElement, imageCacheStats, invalidateImageCache, listWorkspaceImages, loadImageUrl, pictureDrawnAgain, resolveImageTarget, sanitizeSvgMarkup, saveImageAttachment } = await import("../src/view/editor/imageResolve");
 const {
 	activeMarkdownTab,
 	chooseDefaultLinksTab,
@@ -471,12 +515,13 @@ const {
 } = await import("../src/view/panels/markdownBridge");
 const { emitSplitScrollSync, liveEditorAt, onSplitScrollSync, registerLiveEditor, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor, unregisterLiveEditor } = await import("../src/view/editor/liveBridge");
 const { mdOutline, setMdOutline } = await import("../src/view/editor/mdOutline");
-const { MarkdownLiveEditor, selShortcutTitle } = await import("../src/view/editor/MarkdownLiveEditor");
-const { activeDocIfCurrent, createWithText, insertCalloutInteractive, insertImageInteractive, newNoteFromTemplate, templatesFolderPath } = await import("../src/view/templater");
+const { MarkdownLiveEditor, selShortcutTitle, shouldOpenReadFind } = await import("../src/view/editor/MarkdownLiveEditor");
+const { activeDocIfCurrent, buildTemplaterContext, createWithText, insertCalloutInteractive, insertImageInteractive, newNoteFromTemplate, templatesFolderPath } = await import("../src/view/templater");
 const { applyMinimalModelEdit, Objects, outlineMenuItems } = await import("../src/view/panels/Objects");
 const { recall } = await import("../src/view/graph/canvas");
-const { isUnlinkedMentionInOwnerScope, MarkdownInspector, shouldYamlBoxUndoModel, unfinishedSearchNote } = await import("../src/view/panels/MarkdownInspector");
+const { isUnlinkedMentionInOwnerScope, MarkdownInspector, resolveTicketFilePath, shouldYamlBoxUndoModel, unfinishedSearchNote } = await import("../src/view/panels/MarkdownInspector");
 const { clampPaletteHeight, formatSnippetForEditor, Palette } = await import("../src/view/panels/Palette");
+const { displayKeyForPlatform, isMacPlatform, shellKeysLabel } = await import("../src/view/keys");
 const { renameHeadingAcrossWorkspace } = await import("../src/view/projectDocs");
 const { LIVE_EDITOR_COMMANDS, MARKDOWN_COMMANDS, MARKDOWN_KEYS } = await import("../src/shared/editorKeymap");
 const {
@@ -489,7 +534,10 @@ const {
 	setMarkdownMode,
 	setState,
 	state,
+	workspaceResetEpoch,
 } = await import("../src/view/state");
+const { WorkspaceCollection } = await import("../src/bun/workspaceCollection");
+const { WorkspaceFiles } = await import("../src/bun/workspace");
 
 const origWorkspace = state.workspace;
 const origSettings = structuredClone(DEFAULT_SETTINGS);
@@ -646,8 +694,18 @@ function installMockBackend(handlers: Record<string, (...args: any[]) => any>) {
 					return;
 				}
 				try {
-					const result = fn(...args);
-					this.emit("message", { data: JSON.stringify({ id: msg.id, result }) });
+					Promise.resolve(fn(...args)).then(
+						(result) => {
+							if (this.readyState === 1) {
+								this.emit("message", { data: JSON.stringify({ id: msg.id, result }) });
+							}
+						},
+						(err: any) => {
+							if (this.readyState === 1) {
+								this.emit("message", { data: JSON.stringify({ id: msg.id, error: String(err?.message ?? err) }) });
+							}
+						},
+					);
 				} catch (err: any) {
 					this.emit("message", { data: JSON.stringify({ id: msg.id, error: String(err?.message ?? err) }) });
 				}
@@ -1909,7 +1967,7 @@ describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ
 	});
 
 	test("[C2-MD-02] [CTR-13] [ERR-06] [REQ-06] [REQ-07] [REQ-13] [REQ-14] multi-root Primary-at-index-1+ scopes backend linksTo, image resolution, image listing, and Secondary heading rename with RO Primary", async () => {
-		const tmp = mkdtempSync(join(tmpdir(), "ssl-md-multiroot-"));
+		const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-md-multiroot-")));
 		const secRoot = join(tmp, "secondary");
 		const priRoot = join(tmp, "primary");
 		mkdirSync(join(secRoot, "docs"), { recursive: true });
@@ -2407,14 +2465,2048 @@ describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ
 		expect(liveSrc).not.toContain('title="Highlight ==text== (Ctrl+Alt+H)"');
 		expect(liveSrc).not.toContain('title="Insert Markdown link (Ctrl+K)"');
 
-		// 4. C2-MD-16: Read-mode context menu checks workspaceKey() after await and re-checks isReadOnlyFile() before switching to Live mode
+		// 4. C2-MD-16: Read-mode context menu checks workspaceKey() + workspaceResetEpoch() after await and re-checks isReadOnlyFile() before switching to Live mode
 		const readMenuStart = liveSrc.indexOf('const EDIT = "Edit in Live view";');
 		expect(readMenuStart).toBeGreaterThan(-1);
 		const readMenuEnd = liveSrc.indexOf("const main = cmView.state.selection.main;", readMenuStart);
 		const readMenuBlock = liveSrc.slice(readMenuStart, readMenuEnd);
 		expect(readMenuBlock).toContain("const startWs = workspaceKey();");
-		expect(readMenuBlock).toContain("if (!picked || workspaceKey() !== startWs) return;");
+		expect(readMenuBlock).toContain("const startEpoch = workspaceResetEpoch();");
+		expect(readMenuBlock).toContain("if (!picked || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;");
 		expect(readMenuBlock).toMatch(/else if \(picked === EDIT\) \{\s*if \(isReadOnlyFile\(\)\) return;/);
 		expect(readMenuBlock).toContain("headingWikiLinkForDoc(");
+	});
+});
+
+// =============================================================================
+// Cycle 3 Adversarial Ratchets (MD-C3-D1 .. MD-C3-D9)
+// =============================================================================
+
+describe("Cycle 3 adversarial ratchets (MD-C3-D1..MD-C3-D9) [REQ-01][REQ-03][REQ-04][REQ-05][REQ-06][REQ-07][REQ-08][REQ-09][REQ-11][REQ-13][REQ-15][KNOB-05][CTR-02][CTR-03][CTR-04][CTR-07][CTR-10][CTR-13][CTR-15][STATE-05][STATE-07][ERR-06][ERR-11]", () => {
+	test("[MD-C3-D1] [MD-C3-P2-1] [MD-C3-P2-2] [CTR-02] [CTR-03] [REQ-05] Mermaid SVG & CSS sanitizers block quote-comment bypasses, HTML-label <img>, SVG presentation url(), whitespace </style >, and lock themeCSS/dompurifyConfig", () => {
+		const poisoned = [
+			`<svg id="m1" xmlns="http://www.w3.org/2000/svg">`,
+			`<style>`,
+			`@import url("https://evil.invalid/a.css");`,
+			`@\\69mport "https://evil.invalid/b.css";`,
+			`.nodeLabel { background-image: url("https://evil.invalid/mermaid-leak.png"); color: #222; }`,
+			`.esc { background: \\75rl(https://evil.invalid/esc.png); fill: #fff; }`,
+			`.set { background-image: image-set("https://evil.invalid/set.png" 1x); stroke: #111; }`,
+			`.qcmt { content: '/*' url(https://evil.invalid/qcmt.png); opacity: 0.9; }`,
+			`.edgePath path { marker-end: url(#arrowhead); fill: url('#mermaid-grad-1'); }`,
+			`</style >`,
+			`<g style="background:url(https://evil.invalid/inline.png); content: '/*' url(https://evil.invalid/inline-qcmt.png); fill:url(#local-fill); stroke:#333">`,
+			`<foreignObject><div xmlns="http://www.w3.org/1999/xhtml"><p><img src="https://evil.invalid/mermaid-node-img.png" width="20"/>Hello</p></div></foreignObject>`,
+			`<rect fill="url(https://evil.invalid/g.svg#a)" filter="url(https://evil.invalid/f.svg#f)" mask="url(https://evil.invalid/m.svg#m)" clip-path="url(https://evil.invalid/c.svg#c)" marker-end="url(https://evil.invalid/mk.svg#k)" stroke="url(#ok-grad)"/>`,
+			`<image href="https://evil.invalid/img.png" xlink:href="https://evil.invalid/img2.png" width="10" height="10"/>`,
+			`<use href="#safe-symbol"/>`,
+			`<use href="https://evil.invalid/bad.svg#x"/>`,
+			`<a href="javascript:alert(1)">bad</a>`,
+			`</g>`,
+			`<script>alert(1)</script>`,
+			`</svg>`,
+		].join("\n");
+
+		const clean = sanitizeMermaidSvg(poisoned);
+		expect(clean).not.toContain("evil.invalid");
+		expect(clean).not.toContain("@import");
+		expect(clean).not.toContain("image-set");
+		expect(clean).not.toContain("<script");
+		expect(clean).not.toContain("alert(1)");
+		expect(clean).not.toContain("<img");
+		expect(clean).not.toContain("javascript:");
+		expect(clean).toContain("url(#arrowhead)");
+		expect(clean).toContain("url('#mermaid-grad-1')");
+		expect(clean).toContain("fill:url(#local-fill)");
+		expect(clean).toContain("stroke:#333");
+		expect(clean).toContain("stroke=\"url(#ok-grad)\"");
+		expect(clean).toContain("color: #222");
+		expect(clean).toContain("opacity: 0.9");
+		expect(clean).toContain("#safe-symbol");
+
+		// MD-C3-P2-1: Quote-wrapped `/*` and unclosed `/*` comments NEVER hide trailing url() fetches
+		for (const payload of [
+			`content: '/*' url(https://evil.invalid/bypass.png); color: green`,
+			`content: "/*" url(https://evil.invalid/bypass.png); color: green`,
+			`color: red /* open; background: url(https://evil.invalid/open.png)`,
+		]) {
+			const keptStrict = styleWithoutFetches(payload);
+			expect(keptStrict.toLowerCase()).not.toContain("url(");
+			expect(keptStrict).not.toContain("evil.invalid");
+			const keptSvg = styleWithoutExternalFetches(payload);
+			expect(keptSvg.toLowerCase()).not.toContain("url(");
+			expect(keptSvg).not.toContain("evil.invalid");
+		}
+		expect(styleWithoutFetches(`content: '/*' url(https://evil.invalid/bypass.png); color: green`).trim()).toBe("color: green");
+		expect(sanitizeSvgStylesheet(".a { color: red; /* open; background: url(https://evil.invalid/x.png) }")).toBe("");
+		expect(sanitizeSvgStylesheet(".a { color: red; .b { background: url(https://evil.invalid/x.png)")).toBe("");
+		expect(styleWithoutExternalFetches("fill: url(#g1); background: \\75rl(https://evil.invalid/x.png)")).toBe("fill: url(#g1)");
+
+		// Verify Mermaid initialize locks down themeCSS, dompurifyConfig, fontFamily & altFontFamily inside `secure`,
+		// runs pre-render sanitizeMermaidSource(), and uses inert DOMParser
+		const mermaidSrc = readSrc("src/view/editor/cmMermaid.ts");
+		expect(mermaidSrc).toMatch(/MERMAID_SECURE_KEYS\s*=\s*\[[\s\S]*?"themeCSS"[\s\S]*?"dompurifyConfig"[\s\S]*?"fontFamily"[\s\S]*?"altFontFamily"[\s\S]*?"actorFontFamily"[\s\S]*?"ticketBaseUrl"[\s\S]*?\]/);
+		expect(mermaidSrc).toContain("secure: MERMAID_SECURE_KEYS");
+		expect(mermaidSrc).toContain("dompurifyConfig:");
+		expect(mermaidSrc).toContain("const safeCode = sanitizeMermaidSource(trimmed);");
+		expect(mermaidSrc).toContain("withMermaidRenderSandbox(id, () => mermaidMod!.render(id, safeCode))");
+		expect(mermaidSrc).toContain("DOMParser");
+		expect(mermaidSrc).not.toContain("holder.innerHTML = out");
+		expect(mermaidSrc).toContain("sanitizeMermaidSvg(rawSvg)");
+	});
+
+	test("[MD-C3-P3-1] [MD-C3-P4-1] [MD-C3-P4-2] [MD-C3-P4-3] [MD-C3-P5-1] [MD-C3-P5-2] [MD-C3-P5-3] [MD-C3-P12-1] [MD-C3-P12-2] [MD-C3-P12-3] [MD-C3-P12-4] [MD-C3-P13-1] [MD-C3-P13-2] [MD-C3-P13-3] [MD-C3-P13-4] [MD-C3-P14-1] [MD-C3-P14-2] [MD-C3-P15-1] [MD-C3-P15-2] [MD-C3-P15-3] [CTR-02] [REQ-05] [REQ-06] [ERR-08] sanitizeMermaidSource mirrors Mermaid preprocessing, blocks @{ img }/anchors/plain-apos/directives/properties/details/style fetches, SMIL/feImage/rawtext tags, and Mermaid error cards stack vertically", () => {
+		// 1. Single-line flowchart @{ img: ..., label: ... } preserves label and removes img URL
+		const single = sanitizeMermaidSource(`flowchart LR\n  P@{ img: "https://evil.invalid/shape-img.png", label: "PicNode" } --> Q[Done]`);
+		expect(single).not.toContain("evil.invalid");
+		expect(single).toContain(`P@{ label: "PicNode" } --> Q[Done]`);
+
+		// 2. Standalone @{ img: ... } omits empty @{} cleanly so node still renders
+		const onlyImg = sanitizeMermaidSource(`flowchart LR\n  P@{ img: "https://evil.invalid/only.png" } --> Q[Done]`);
+		expect(onlyImg).not.toContain("evil.invalid");
+		expect(onlyImg).not.toContain("@{");
+		expect(onlyImg).toContain("P --> Q[Done]");
+
+		// 3. Quoted, mixed-case, Unicode/hex/backslash-escaped, and nested flow-mapping img keys
+		for (const variant of [
+			`P@{ "img": "https://evil.invalid/dq.png", shape: rect }`,
+			`P@{ 'img': 'https://evil.invalid/sq.png', shape: rect }`,
+			`P@{ IMG : https://evil.invalid/upper.png, shape: rect }`,
+			`P@{ "\\u0069mg": "https://evil.invalid/u.png", shape: rect }`,
+			`P@{ "\\u0049mg": "https://evil.invalid/u49.png", shape: rect }`,
+			`P@{ "\\x69mg": "https://evil.invalid/x.png", shape: rect }`,
+			`P@{ "i\\m\\g": "https://evil.invalid/bs.png", shape: rect }`,
+			`P@{ <<: { img: "https://evil.invalid/nest.png" }, shape: rect }`,
+		]) {
+			const clean = sanitizeMermaidSource(`flowchart LR\n  ${variant} --> Q[Ok]`);
+			expect(clean).not.toContain("evil.invalid");
+			expect(clean).toContain("shape: rect");
+		}
+
+		// 4. MD-C3-P4-1: YAML anchor/alias indirection (`&k img` / `*k : ...`) fails closed in BOTH flow & block forms
+		const aliasFlow = sanitizeMermaidSource(
+			`flowchart LR\n  P@{ a: &k img, *k : "https://evil.invalid/adv05-alias-flow.png", label: "Adv05Flow" } --> Q[Ok]`,
+		);
+		expect(aliasFlow).not.toContain("evil.invalid");
+		expect(aliasFlow).not.toContain("@{");
+		expect(aliasFlow).toContain("P --> Q[Ok]");
+
+		const aliasBlock = sanitizeMermaidSource([
+			"flowchart LR",
+			"  R@{",
+			"    a: &k img",
+			'    *k : "https://evil.invalid/adv05-alias-block.png"',
+			"  } --> S[Ok]",
+		].join("\n"));
+		expect(aliasBlock).not.toContain("evil.invalid");
+		expect(aliasBlock).not.toContain("@{");
+		expect(aliasBlock).toContain("R --> S[Ok]");
+
+		const aliasCompact = sanitizeMermaidSource(`flowchart LR\n  P@{a:&k img,*k:"https://evil.invalid/compact.png"} --> Q[Ok]`);
+		expect(aliasCompact).not.toContain("evil.invalid");
+		expect(aliasCompact).not.toContain("@{");
+
+		// 5. Multi-line @{ ... } with block scalar, comments, multi-line key-before-colon, and explicit `? img` split key
+		const multiBlock = sanitizeMermaidSource([
+			"flowchart LR",
+			"  P@{",
+			"    # comment",
+			"    img: |",
+			"      https://evil.invalid/block.png",
+			'    label: "Kept"',
+			"    shape: rounded",
+			"  } --> Q[Ok]",
+		].join("\n"));
+		expect(multiBlock).not.toContain("evil.invalid");
+		expect(multiBlock).toContain('label: "Kept"');
+		expect(multiBlock).toContain("shape: rounded");
+
+		const multiSplitExplicit = sanitizeMermaidSource([
+			"flowchart LR",
+			"  P@{",
+			"    ? img # sneaky comment",
+			'    : "https://evil.invalid/split.png"',
+			'    label: "DroppedFailClosed"',
+			"  } --> Q[Ok]",
+		].join("\n"));
+		expect(multiSplitExplicit).not.toContain("evil.invalid");
+		expect(multiSplitExplicit).not.toContain("@{");
+
+		const multiNewlineColon = sanitizeMermaidSource([
+			"flowchart LR",
+			"  P@{",
+			'    "img"',
+			'    : "https://evil.invalid/ml-colon.png"',
+			"  } --> Q[Ok]",
+		].join("\n"));
+		expect(multiNewlineColon).not.toContain("evil.invalid");
+		expect(multiNewlineColon).not.toContain("@{");
+
+		// 6. MD-C3-P4-2: Mid-line `%%`, `5%%{x}%%`, unclosed `5%%{x`, same-line unpaired `"`, and fake unclosed `@{` NEVER blind `@{ img }`
+		for (const payload of [
+			`flowchart LR\n  A[100%% ok] --> P@{ img: "https://evil.invalid/adv04-inline-pct.png", label: "Adv04" }`,
+			`flowchart LR\n  A[5%%{x}%%] --> P@{ img: "https://evil.invalid/adv04-pct-brace.png", label: "Adv04b" }`,
+			`flowchart LR\n  A[5" pipe] --> P@{ img: "https://evil.invalid/adv04-same-line-quote.png", label: "Adv04c" }`,
+			`flowchart LR\n  A["fake @{ unclosed"] --> P@{ img: "https://evil.invalid/adv04-fake-at.png", label: "Adv04d" }`,
+			`flowchart LR\n  A[5" pipe]\n  P@{ img: "https://evil.invalid/stray.png", label: "Safe" } --> A`,
+		]) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).toContain("label:");
+		}
+		// Unclosed `%%{x` matches Mermaid's own optional-close directiveRegex and removes the tail cleanly (zero evil.invalid)
+		expect(sanitizeMermaidSource(`flowchart LR\n  A[5%%{x] --> P@{ img: "https://evil.invalid/adv04-unclosed-dir.png", label: "Adv04u" }`)).not.toContain("evil.invalid");
+
+		// 7. Kanban @{ img: ... } strips img while preserving sibling keys
+		const kanban = sanitizeMermaidSource(`kanban\n  Todo\n    t1[Task]@{ img: "https://evil.invalid/k.png", assigned: "Dev" }`);
+		expect(kanban).not.toContain("evil.invalid");
+		expect(kanban).toContain(`assigned: "Dev"`);
+
+		// 8. MD-C3-P4-3: Sequence diagram properties/details (standalone AND `;`-chained after `'`, `"`, `%%`, `{`, `%%{init}%%`)
+		const seq = sanitizeMermaidSource([
+			"sequenceDiagram",
+			"  participant Alice",
+			'  properties Alice: {"icon": "https://evil.invalid/seq-icon.png", "class": "safe"}',
+			'  properties Alice: {"\\u0069con": "https://evil.invalid/esc-icon.png"}',
+			'  properties Alice: {"icon": "@local-badge"}',
+			"  details Alice: app-root",
+			'  Alice->>Bob: 100%% ok; properties Alice: {"icon": "https://evil.invalid/adv09-seq-pct.png"}',
+			'  Carol->>Dave: 5" pipe; properties Carol: {"icon": "https://evil.invalid/adv09-seq-quote.png"}',
+			`  Alice->>Bob: it's ok; properties Alice: {"icon": "https://evil.invalid/adv10-seq-sq.png"}`,
+			`  Alice->>Bob: it's 100%% {5" pipe; details Alice: qa-secret-details`,
+			'  %%{init: {}}%% properties Alice: {"icon": "https://evil.invalid/after-dir.png"}',
+			'  Alice->>Bob: ok; properties Alice: {"icon": "https://evil.invalid/semi;colon.png", "class": "kept-semi"}',
+			"  Alice->>Bob: Hi",
+		].join("\n"));
+		expect(seq).not.toContain("evil.invalid");
+		expect(seq).not.toContain("details Alice");
+		expect(seq).not.toContain("qa-secret-details");
+		expect(seq).toContain('"class":"safe"');
+		expect(seq).toContain('"class":"kept-semi"');
+		expect(seq).toContain('"@local-badge"');
+		expect(seq).toContain("Alice->>Bob: 100%% ok");
+		expect(seq).toContain(`Alice->>Bob: it's ok`);
+
+		// 9. Flowchart style / classDef / linkStyle (including comma targets & `;` chaining after `'`, `"`, `%%`)
+		const styled = sanitizeMermaidSource([
+			`flowchart LR; A[it's 100%% 5" ok] --> B[Two]; style A,B fill:#eef,background-image:url(https://evil.invalid/bg.png)`,
+			"  classDef bad fill:url(https://evil.invalid/c.svg#a)",
+			"  classDef good fill:#ffe,stroke:#333",
+			"  linkStyle 0,1 stroke:#333,filter:url(https://evil.invalid/l.svg#f)",
+		].join("\n"));
+		expect(styled).not.toContain("evil.invalid");
+		expect(styled).toContain("style A,B fill:#eef");
+		expect(styled).not.toContain("classDef bad");
+		expect(styled).toContain("classDef good fill:#ffe,stroke:#333");
+		expect(styled).toContain("linkStyle 0,1 stroke:#333");
+
+		// 10. MD-C3-P5-1: Mermaid preprocessDiagram() directive & comment-line differentials (RT-03, RT-05..08, RT-14..16, nested directives, split style/url)
+		const rtCases = [
+			`flowchart LR\n  P@{ i%%{a}%%mg: "https://evil.invalid/rt03-dir-yaml-key.png", label: "RT03" } --> Q[Ok]`,
+			`sequenceDiagram\n  participant Alice\n  %%{init: {}}%% %%{init: {}}%% properties Alice: {"icon": "https://evil.invalid/rt05-double-dir.png"}`,
+			`sequenceDiagram\n  Alice->>Bob: hi; %%{init: {}}%% properties Alice: {"icon": "https://evil.invalid/rt06-semi-dir.png"}`,
+			`sequenceDiagram\n  properties Bob: {"i%%{a}%%con": "https://evil.invalid/rt07-json-dir.png"}`,
+			`sequenceDiagram\n  %%{init:\n  {}}%% properties Alice: {"icon": "https://evil.invalid/rt08-ml-dir.png"}`,
+			`sequenceDiagram\n  participant Alice\n  det%%{a}%%ails Alice: qa-secret-details`,
+			`sequenceDiagram\n  prop%%{a}%%erties Alice: {"icon": "https://evil.invalid/rt15-split-prop.png"}`,
+			`flowchart LR\n  P@{\n    ? img\n    %% comment\n    : "https://evil.invalid/rt16-explicit-pct.png"\n  } --> Q[Ok]`,
+			`flowchart LR\n  A[Hi] --> B[Ok]\n  sty%%{a}%%le A fill:u%%{a}%%rl(https://evil.invalid/split-style.png)`,
+			`flowchart LR\n  A[Hi] --> B[Ok]\n  class%%{a}%%Def bad fill:u%%{a}%%rl(https://evil.invalid/split-class.png)`,
+			`sequenceDiagram\n  det%%%{a}%%%{b}%%ails Alice: qa-secret-details`,
+		];
+		for (const payload of rtCases) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("qa-secret-details");
+			expect(cleaned).not.toMatch(/details\s+Alice/i);
+		}
+		// Standalone whole-line init directive is preserved at the top while body is sanitized
+		const withSafeDir = sanitizeMermaidSource(`%%{init: {'theme': 'forest'}}%%\nflowchart LR\n  A --> B`);
+		expect(withSafeDir).toBe(`%%{init: {'theme': 'forest'}}%%\nflowchart LR\n  A --> B`);
+
+		// 11. MD-C3-P5-2: Plain-scalar apostrophe (`it's`) / inch mark (`5"`) / block-scalar quote inside `@{ ... }` followed by a 2nd `@{ ... }` NEVER leaks `img:`
+		for (const rtApos of [
+			`flowchart LR\n  P@{ label: it's ok, img: "https://evil.invalid/rt01-plain-apos.png" } --> Q@{ shape: rect, label: "Q" }`,
+			`flowchart LR\n  P@{ label: 5" pipe, img: "https://evil.invalid/rt01-inch.png" } --> Q@{ shape: rect, label: "Q" }`,
+			`flowchart LR\n  P@{ label: 'foo " bar', img: "https://evil.invalid/rt01-sq-dq.png" } --> Q@{ shape: rect }`,
+			`flowchart LR\n  P@{\n    label: |\n      say "hello\n    img: "https://evil.invalid/rt01-block-q.png"\n  } --> Q@{ shape: rect }`,
+		]) {
+			const cleaned = sanitizeMermaidSource(rtApos);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).toContain("Q@{ shape: rect");
+		}
+
+		// 12. MD-C3-P5-3: Mermaid error card uses vertical `.is-error` flex-column layout with scrollable `<pre>` and editor-polarity error color
+		const mermaidSrc = readSrc("src/view/editor/cmMermaid.ts");
+		expect(mermaidSrc).toContain('stage.classList.add("is-error")');
+		expect(mermaidSrc).toContain('stage.classList.remove("is-error")');
+		const liveCss = readSrc("src/view/editor/cmLive.css");
+		const errRuleIdx = liveCss.indexOf(".cm-md-mermaid-stage.is-error {");
+		expect(errRuleIdx).toBeGreaterThan(-1);
+		const errRuleBlock = liveCss.slice(errRuleIdx, liveCss.indexOf("}", errRuleIdx) + 1);
+		expect(errRuleBlock).toContain("flex-direction: column;");
+		expect(errRuleBlock).toContain("align-items: stretch;");
+		expect(liveCss).toContain(".cm-md-mermaid-stage.is-error pre {");
+		expect(liveCss).toContain("color: var(--editor-error, var(--error));");
+
+		// 13. MD-C3-P6-1..5: Exact shapeData lexer, 2-key properties allowlist, Unicode/control whitespace, and keyword-chained statements
+		const p6Vectors = [
+			// MD-C3-P6-1: `#` inside `@{ ... }` must NOT swallow closing `}` + subsequent `Q@{ img }`
+			`flowchart LR\n  P@{ label: ok # } --> Q@{ img: "https://evil.invalid/v1-fixed-hash.png" }\n  R("a}")`,
+			// MD-C3-P6-2: Multi-line plain-scalar `"` enclosing `}` inside `@{ ... }` matches Mermaid's JISON shapeData lexer
+			`flowchart LR\n  P@{\n    label: x" } "\n    img: "https://evil.invalid/v2-ml-plain-inch.png"\n  } --> Q[Ok]`,
+			// MD-C3-P6-3: DOMPurify HTML-comment/tag key-reassembly payloads in sequence `properties` dropped by strict 2-key allowlist
+			`sequenceDiagram\n  properties Alice: {"i<!--x-->con": "https://evil.invalid/v3a.png"}`,
+			`sequenceDiagram\n  properties Alice: {"i<script></script>con": "https://evil.invalid/v3b.png"}`,
+			`sequenceDiagram\n  properties Alice: {"i<img src=x>con": "https://evil.invalid/v3c.png"}`,
+			// MD-C3-P6-4: Unicode NBSP (`\u00a0`) & Form-Feed (`\f`) whitespace across sequence & stateDiagram-v2
+			`sequenceDiagram\n\u00a0properties Alice: {"icon": "https://evil.invalid/v4a.png"}`,
+			`sequenceDiagram\n\u00a0details Alice: qa-secret-v4b`,
+			`sequenceDiagram\n\fproperties Alice: {"icon": "https://evil.invalid/v4c.png"}`,
+			`stateDiagram-v2\n  s1 --> s2\n\u00a0classDef bad fill:url(https://evil.invalid/v28.png)\n  class s1 bad`,
+			// MD-C3-P6-5: Keyword-chained `properties` / `details` without `;`
+			`sequenceDiagram\n  box Green\n  participant Alice\n  end properties Alice: {"icon": "https://evil.invalid/v9a.png"}`,
+			`sequenceDiagram\n  box Green\n  participant Alice\n  end details Alice: qa-secret-v9b`,
+			`sequenceDiagram properties Alice: {"icon": "https://evil.invalid/v9d.png"}`,
+			`sequenceDiagram details Alice: qa-secret-v9e`,
+			`sequenceDiagram\n  box Green\n  participant Bob\n  end details Bob: qa-secret-v9f`,
+			`sequenceDiagram\n  autonumber off details Alice: qa-secret-auto`,
+			`sequenceDiagram\n  activate Alice details Alice: qa-secret-act`,
+		];
+		for (const payload of p6Vectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("qa-secret-");
+		}
+		// Leading `end` / `sequenceDiagram` headers are preserved cleanly when trailing `details` / `properties` are stripped
+		expect(sanitizeMermaidSource(`sequenceDiagram details Alice: qa-secret-v9e`)).toBe("sequenceDiagram");
+		expect(sanitizeMermaidSource(`sequenceDiagram\n  box Green\n  participant Bob\n  end details Bob: qa-secret-v9f`)).toContain("  end");
+		// Non-sequence flowchart labels mentioning "details about: item" stay intact
+		const flowWithDetailsWord = `flowchart LR\n  A[Show details about: item] --> B[End]`;
+		expect(sanitizeMermaidSource(flowWithDetailsWord)).toBe(flowWithDetailsWord);
+
+		// 14. Safe @{ shape, label }, literal quoted "@{" text, and safe semicolons in labels remain byte-for-byte untouched
+		const safe = `flowchart LR\n  A["Email user@{host}; v2"] --> B@{ shape: cyl, label: "Database" }\n  style B fill:#eef,stroke:#333`;
+		expect(sanitizeMermaidSource(safe)).toBe(safe);
+
+		// 15. MD-C3-P7-1..3: accDescr { x:y } chaining, `;,`/`;` classDef continuations, themeVariables lock, and cleanupText() HTML attribute quotes
+		expect(MERMAID_SECURE_KEYS).toContain("themeVariables");
+		expect(MERMAID_SECURE_KEYS).toContain("themeCSS");
+		expect(MERMAID_SECURE_KEYS).toContain("dompurifyConfig");
+
+		const p7AccDescrAndSemicolonVectors = [
+			`stateDiagram-v2\n  s1 --> s2\n  accDescr { x:y } classDef bad background-image:url(https://evil.invalid/p7-a3-state.png),fill:url(https://evil.invalid/p7-a3-fill.svg#a)\n  class s1 bad`,
+			`stateDiagram\n  s1 --> s2\n  accDescr { x:y }classDef bad background-image:url(https://evil.invalid/p7-v1-nospace.png)\n  class s1 bad`,
+			`stateDiagram-v2\n  s1 --> s2\n  accDescr {\n    x:y\n  } classDef bad background-image:url(https://evil.invalid/p7-ml-accdescr.png)\n  class s1 bad`,
+			`stateDiagram-v2\n  s1 --> s2\n  classDef bad fill:#fff;,background-image:url(https://evil.invalid/r3-01-state-sc.png)\n  class s1 bad`,
+			`stateDiagram-v2\n  s1 --> s2\n  classDef bad fill:#fff; background-image:url(https://evil.invalid/r3-01-state-sp.png)\n  class s1 bad`,
+			`stateDiagram-v2\n  s1 --> s2\n  classDef bad ;,background-image:url(https://evil.invalid/r3-01-state-empty.png)\n  class s1 bad`,
+			`block-beta\n  a["ok"]\n  classDef bad fill:#fff;,background-image:url(https://evil.invalid/r3-01-block-sc.png)\n  class a bad`,
+			`stateDiagram-v2\n  state "A:B" as S { s1 --> s2 } classDef bad background-image:url(https://evil.invalid/p7-comp.png)`,
+			`sequenceDiagram\n  accDescr { x:y } details Alice: qa-secret-details`,
+			`sequenceDiagram\n  accDescr { x:y } properties Alice: {"icon": "https://evil.invalid/p7-seq-prop.png"}`,
+			`sequenceDiagram\n  accDescr { x:y; z:w } properties Alice: {"icon": "https://evil.invalid/p7-seq-semi.png;a=1"}`,
+			`sequenceDiagram\n  Alice->>Bob: hi; accDescr { x:y } details Alice: qa-secret-chained`,
+		];
+		for (const payload of p7AccDescrAndSemicolonVectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("qa-secret-");
+		}
+		// Safe `fill:#fff` declaration survives `;,` stripping in stateDiagram-v2 & block-beta
+		const semiStateClean = sanitizeMermaidSource(
+			`stateDiagram-v2\n  s1 --> s2\n  classDef bad fill:#fff;,background-image:url(https://evil.invalid/r3-01-state-sc.png)\n  class s1 bad`,
+		);
+		expect(semiStateClean).toContain("classDef bad fill:#fff");
+		expect(semiStateClean).not.toContain("evil.invalid");
+
+		// Benign sequence message mentioning `accDescr { x:y } details` after `:` stays untouched
+		const benignSeqMsg = `sequenceDiagram\n  Alice->>Bob: accDescr { x:y } details Alice: keep this message`;
+		expect(sanitizeMermaidSource(benignSeqMsg)).toBe(benignSeqMsg);
+		const benignFlowAcc = `flowchart LR\n  A["accDescr { x:y }"] --> B`;
+		expect(sanitizeMermaidSource(benignFlowAcc)).toBe(benignFlowAcc);
+
+		// MD-C3-P7-3: cleanupText() HTML attribute quotes inside `@{ ... }` (1-line, multi-line, directive-smuggled) strip `img` cleanly and preserve node + edge
+		const ct1 = sanitizeMermaidSource(`flowchart LR\n  P@{ label: "<x k="}">", img: "https://evil.invalid/r2-13-ct1.png" } --> Q[Ok]`);
+		expect(ct1).not.toContain("evil.invalid");
+		expect(ct1).not.toMatch(/\bimg\s*:/i);
+		expect(ct1).toContain("--> Q[Ok]");
+		expect(ct1).toContain("<x k='}'>");
+
+		const ct2 = sanitizeMermaidSource(
+			`flowchart LR\n  P@{\n    label: "<x k="}">"\n    img: "https://evil.invalid/r2-13-ct2.png"\n  } --> Q[Ok]`,
+		);
+		expect(ct2).not.toContain("evil.invalid");
+		expect(ct2).not.toMatch(/\bimg\s*:/i);
+		expect(ct2).toContain("--> Q[Ok]");
+
+		const ct3 = sanitizeMermaidSource(
+			`flowchart LR\n  P@{ label: "<x k=%%{a}%%"}">", img: "https://evil.invalid/r2-13-ct3.png" } --> Q[Ok]`,
+		);
+		expect(ct3).not.toContain("evil.invalid");
+		expect(ct3).toContain("--> Q[Ok]");
+		expect(ct3).toContain("<x k='}'>");
+
+		// 16. MD-C3-P8-1 & MD-C3-P8-2: Legacy HTML `background="..."`, overlay tags (`<dialog>`, `<area>`, `<map>`, etc.), and DOMPurify 3.5.0 attr/tag parity
+		for (const attr of [
+			"background",
+			"srcset",
+			"imagesrcset",
+			"dynsrc",
+			"lowsrc",
+			"srcdoc",
+			"ping",
+			"action",
+			"formaction",
+			"usemap",
+			"ismap",
+			"popover",
+			"popovertarget",
+			"popovertargetaction",
+			"command",
+			"commandfor",
+			"autoplay",
+		]) {
+			expect(RENDERED_PURIFY_CONFIG.FORBID_ATTR).toContain(attr);
+			expect(MERMAID_FORBID_HTML_ATTR).toContain(attr);
+		}
+		expect(MERMAID_FORBID_HTML_ATTR).toContain("poster");
+		expect(MERMAID_FORBID_HTML_ATTR).toContain("src");
+		expect(MERMAID_FORBID_HTML_ATTR).toContain("style");
+		for (const tag of ["dialog", "area", "map", "canvas", "marquee", "blink", "template", "slot"]) {
+			expect(RENDERED_PURIFY_CONFIG.FORBID_TAGS).toContain(tag);
+			expect(MERMAID_FORBID_HTML_TAGS).toContain(tag);
+		}
+		const svgWithTableBgAndDialog =
+			'<svg><foreignObject><table background="https://evil.invalid/x1a-tbl.png"><tbody background="r2-rel-tbody.png"><tr background=\'https://evil.invalid/r2-tr.png\'><td background="x1a-rel-td.png" title="a > b">set background=none</td><th background=r2-rel-th.png>H</th></tr></tbody></table><dialog open>OVERLAY</dialog><div popover>POP</div></foreignObject></svg>';
+		const cleanTableSvg = sanitizeMermaidSvg(svgWithTableBgAndDialog);
+		expect(cleanTableSvg).not.toContain("evil.invalid");
+		expect(cleanTableSvg).not.toContain("x1a-rel-td.png");
+		expect(cleanTableSvg).not.toContain("r2-rel-tbody.png");
+		expect(cleanTableSvg).not.toContain("r2-rel-th.png");
+		expect(cleanTableSvg).not.toContain("<dialog");
+		expect(cleanTableSvg).not.toContain("OVERLAY");
+		expect(cleanTableSvg).not.toMatch(/<div[^>]*\bpopover\b/i);
+		// Text content mentioning `background=none` and quoted `>` in title survive intact
+		expect(cleanTableSvg).toContain("set background=none");
+		expect(cleanTableSvg).toContain('title="a > b"');
+		expect(cleanTableSvg).toContain("POP");
+
+		// 17. MD-C3-P8-3 & MD-C3-P8-4: `;;` / `; ;` / `;/*x*/;` style continuations, `block-beta` `a["a:b"] style`, and chained multi-line `accDescr {` + `}details` / `}properties`
+		const p8Layer1Vectors = [
+			`stateDiagram-v2\n  s1 --> s2\n  classDef bad fill:#fff;;background-image:url(https://evil.invalid/x2a-dsemi.png)\n  class s1 bad`,
+			`block-beta\n  a["ok"]\n  classDef bad fill:#fff; ;background-image:url(https://evil.invalid/x2b-spsemi.png)\n  class a bad`,
+			`stateDiagram-v2\n  s1 --> s2\n  classDef bad fill:#fff;/*x*/;background-image:url(https://evil.invalid/x2d-cmt.png)\n  class s1 bad`,
+			`block-beta\n  a["a:b"] style a fill:url(https://evil.invalid/x3c-blk.png)`,
+			`block-beta\n  a[it's:ok] style a fill:url(https://evil.invalid/x3d-apos.png)`,
+			`sequenceDiagram\n  Alice->>Bob: hi; accDescr {\n    x:y\n  }details Alice: qa-secret-details`,
+			`sequenceDiagram\n  Alice->>Bob: hi; accDescr {\n    x:y\n  }properties Alice: {"icon": "https://evil.invalid/x4b-ml-prop.png"}`,
+			`sequenceDiagram\n  Alice->>Bob: accDescr { literal }; accDescr {\n    x:y\n  }details Alice: qa-secret-second`,
+		];
+		for (const payload of p8Layer1Vectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("qa-secret-");
+		}
+		expect(sanitizeMermaidSource(`block-beta\n  a["a:b"] style a fill:url(https://evil.invalid/x3c-blk.png)`)).toContain(`a["a:b"]`);
+		expect(sanitizeMermaidSource(`stateDiagram-v2\n  s1 --> s2\n  classDef bad fill:#fff;;background-image:url(https://evil.invalid/x2a-dsemi.png)\n  class s1 bad`)).toContain("classDef bad fill:#fff");
+		// Benign prose inside brackets or sequence messages remains untouched
+		const benignBracketStyle = `flowchart LR\n  A[note: style x background-image:url(https://example.com/a.png)] --> B`;
+		expect(sanitizeMermaidSource(benignBracketStyle)).toBe(benignBracketStyle);
+		const benignMsgBrace = `sequenceDiagram\n  Alice->>Bob: keep }details Alice: literal`;
+		expect(sanitizeMermaidSource(benignMsgBrace)).toBe(benignMsgBrace);
+
+		// 18. MD-C3-P9-1: Mermaid KaTeX MathML (`<math>`) renders intact while `<maction>`, `<annotation-xml>`, `<mglyph>`, and MathML `href` are stripped
+		expect(MERMAID_FORBID_HTML_TAGS).not.toContain("math");
+		expect(MERMAID_FORBID_HTML_TAGS).toContain("maction");
+		expect(MERMAID_FORBID_HTML_TAGS).toContain("annotation-xml");
+		expect(MERMAID_FORBID_HTML_TAGS).toContain("mglyph");
+		const mermaidKatexSvg =
+			'<svg><foreignObject><span class="katex"><math xmlns="http://www.w3.org/1998/Math/MathML" href="javascript:alert(1)"><mrow><msup><mi href="https://evil.invalid/m">x</mi><mn>2</mn></msup></mrow><maction actiontype="statusline">ACT</maction><annotation-xml encoding="text/html"><img src="https://evil.invalid/ax.png"/></annotation-xml><mglyph src="https://evil.invalid/mg.png"/></math></span></foreignObject></svg>';
+		const cleanKatexSvg = sanitizeMermaidSvg(mermaidKatexSvg);
+		expect(cleanKatexSvg).toContain('<math xmlns="http://www.w3.org/1998/Math/MathML">');
+		expect(cleanKatexSvg).toContain("<mi>x</mi>");
+		expect(cleanKatexSvg).toContain("<mn>2</mn>");
+		expect(cleanKatexSvg).not.toContain("javascript:");
+		expect(cleanKatexSvg).not.toContain("evil.invalid");
+		expect(cleanKatexSvg).not.toContain("<maction");
+		expect(cleanKatexSvg).not.toContain("<annotation-xml");
+		expect(cleanKatexSvg).not.toContain("<mglyph");
+
+		// 19. MD-C3-P9-2: Unclosed `accDescr {` in box/participant/state/label or without closing `}` never poisons subsequent statements
+		const p9AccDescrPoisonVectors = [
+			`sequenceDiagram\n  box accDescr {\n  participant Alice\n  end\n  details Alice: qa-secret-details\n  properties Alice: {"icon": "https://evil.invalid/p9-a1-box-accdescr.png"}\n  Alice->>Alice: ping`,
+			`sequenceDiagram\n  participant A as accDescr {\n  details A: qa-secret-details\n  properties A: {"icon": "https://evil.invalid/p9-a2-part-accdescr.png"}`,
+			`stateDiagram-v2\n  state "accDescr {" as s1\n  s1 --> s2\n  classDef bad background-image:url(https://evil.invalid/p9-a3b-state.png),fill:url(p9-rel-a3b-state.png)\n  class s1 bad`,
+			`flowchart LR\n  A["accDescr {"] --> B[Ok]\n  style A fill:url(https://evil.invalid/a3-flow-accdescr.png)`,
+			`sequenceDiagram\n  accDescr {\n  details Alice: qa-secret-unclosed`,
+		];
+		for (const payload of p9AccDescrPoisonVectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("p9-rel-");
+			expect(cleaned).not.toContain("qa-secret-");
+		}
+
+		// 20. MD-C3-P9-3: block-beta `:2` spans, parenthesized labels (`a("a:b")style`, `a(a:b) style`), flowchart `A:::foo`, and CSS-escaped/bare `;` continuations in classDef
+		const p9StyleVectors = [
+			`block-beta\n  columns 3\n  a["ok"]:2 style a fill:url(https://evil.invalid/p9-a4-blk-span.png),background-image:url(p9-rel-a4-blk.png)\n  b["end"]`,
+			`block-beta\n  a("a:b")style a fill:url(https://evil.invalid/p9-a5-blk-nospace.png)`,
+			`block-beta\n  a(a:b) style a fill:url(https://evil.invalid/p9-a5-blk-unq.png)`,
+			`stateDiagram-v2\n  s1 --> s2\n  classDef bad1 fill:#fff; \\66ill:#eee; background-image:url(https://evil.invalid/p9-a6-esc.png)\n  classDef bad2 fill:#fff; foo; background-image:url(p9-rel-a7-bare.png)\n  class s1 bad1\n  class s2 bad2`,
+			`flowchart LR\n  A:::foo style A fill:url(https://evil.invalid/a8-triplecolon.png)`,
+		];
+		for (const payload of p9StyleVectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("p9-rel-");
+		}
+		expect(sanitizeMermaidSource(`block-beta\n  columns 3\n  a["ok"]:2 style a fill:url(https://evil.invalid/p9-a4-blk-span.png)`)).toContain(`a["ok"]:2`);
+		expect(sanitizeMermaidSource(`flowchart LR\n  A:::foo style A fill:url(https://evil.invalid/a8-triplecolon.png)`)).toContain("A:::foo");
+
+		// 21. MD-C3-P9-4: Exact HTML5 opening-tag attribute tokenizer strips `/`, quote-adjacent, unquoted `style=...`, unquoted apostrophe, and entity-escaped payloads across BOTH sanitizeMermaidSvg and sanitizeSvgMarkup
+		const p9Html5Vectors = [
+			`<svg><foreignObject><table/background="https://evil.invalid/a10-slash.png"><tr><td>hi</td></tr></table></foreignObject></svg>`,
+			`<svg><foreignObject><table id="x"background="https://evil.invalid/a10-nospace.png"><tr><td id="y"style=background:url(https://evil.invalid/a10-unqstyle.png)>hi</td></tr></table><div id="z"popover>POP</div></foreignObject></svg>`,
+			`<svg><foreignObject><div style=background:url(https://evil.invalid/a10-unqstyle2.png)>hi</div></foreignObject></svg>`,
+			`<svg><foreignObject><table title=a'b background="https://evil.invalid/a10-apos.png"><tr><td>hi</td></tr></table></foreignObject></svg>`,
+			`<svg><foreignObject><a href="&#106;avascript:alert(1)">Link</a><div style="background:&#117;rl(https://evil.invalid/a10-ent.png)">E</div></foreignObject></svg>`,
+		];
+		for (const raw of p9Html5Vectors) {
+			const cleaned = sanitizeMermaidSvg(raw);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("javascript:");
+			expect(cleaned).not.toMatch(/<div[^>]*\bpopover\b/i);
+		}
+		const svgUnquotedStyle = `<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" id="r"style=background:url(https://evil.invalid/svg-unq.png) /><rect/background="https://evil.invalid/svg-sl.png" width="5" height="5"/></svg>`;
+		const cleanSvgUnquoted = sanitizeSvgMarkup(svgUnquotedStyle);
+		expect(cleanSvgUnquoted).not.toContain("evil.invalid");
+		expect(cleanSvgUnquoted).toContain("<rect");
+
+		// 22. MD-C3-P10-1: Zero cross-line `inAccDescr` poisoning from `accTitle: ...; accDescr {`, `box x; accDescr {`, or quoted `"; accDescr {"`
+		const p10AccDescrVectors = [
+			`sequenceDiagram\n  accTitle: hello; accDescr {\n  details Alice: studio-code-tokens\n  properties Alice: {"icon": "https://evil.invalid/c1.png", "class": "qa-c1-class"}`,
+			`stateDiagram-v2\n  state "x; accDescr {" as s1\n  s1 --> s2\n  classDef bad fill:#123456,background-image:url(https://evil.invalid/c2.png)\n  class s1 bad\n  state "}" as s3`,
+			`sequenceDiagram\n  box x; accDescr {\n  participant Alice\n  end\n  details Alice: qa-secret-c3\n  properties Alice: {"icon": "https://evil.invalid/c3.png"}`,
+			`flowchart LR\n  A["hi; accDescr {"] --> B[Ok]\n  style A fill:url(https://evil.invalid/c4.png)\n  C["}"]`,
+			`sequenceDiagram\n  accDescr {\n    x:y }details Alice: qa-secret-c5`,
+			`sequenceDiagram\n  accDescr {\n    x:y }properties Alice: {"icon": "https://evil.invalid/c6.png;a=1"}`,
+		];
+		for (const payload of p10AccDescrVectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("studio-code-tokens");
+			expect(cleaned).not.toContain("qa-secret-");
+		}
+		const c1Clean = sanitizeMermaidSource(p10AccDescrVectors[0]!);
+		expect(c1Clean).toContain('"class":"qa-c1-class"');
+		const c2Clean = sanitizeMermaidSource(p10AccDescrVectors[1]!);
+		expect(c2Clean).toContain("classDef bad fill:#123456");
+
+		// 23. MD-C3-P10-2: block-beta `:2style` (no space) and CSS keywords (`direction:ltr`, `columns:2`, `content:"-->"`) in `;`-separated `classDef`
+		const p10StyleVectors = [
+			`block-beta\n  columns 3\n  a["ok"]:2style a fill:#123456,background-image:url(https://evil.invalid/c7-nospace.png)`,
+			`stateDiagram-v2\n  s1 --> s2\n  classDef bad fill:#123456; direction:ltr;, stroke:#654321, background-image:url(https://evil.invalid/c8-dir.png)\n  class s1 bad`,
+			`block-beta\n  a["ok"]\n  classDef bad fill:#123456; columns:2; content:"-->"; background-image:url(https://evil.invalid/c9-cols.png)\n  class a bad`,
+		];
+		for (const payload of p10StyleVectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).toContain("fill:#123456");
+		}
+		expect(sanitizeMermaidSource(p10StyleVectors[1]!)).toContain("stroke:#654321");
+
+		// 24. MD-C3-P10-3: Single-pass HTML5 stream sanitizer seals unquoted `'` on `<style>`/`<dialog>`/`<maction>`/`<annotation-xml>`/`<script>`, `</style foo>`, unclosed `<style>`, `<style/>`, and `&lpar;`/`&rpar;`/`&bsol;`
+		const p10Html5Vectors = [
+			`<svg><style title=a'b>body{background:url(https://evil.invalid/s1.png); color:red}</style><rect/></svg>`,
+			`<svg><style>body{background:url(https://evil.invalid/s2.png)}`,
+			`<svg><style>body{background:url(https://evil.invalid/s3.png)}</style foo><rect/></svg>`,
+			`<svg><style/>body{background:url(https://evil.invalid/s4.png)}</style><rect/></svg>`,
+			`<svg><foreignObject><dialog title=a'b open>OVERLAY</dialog><maction title=a'b>ACT</maction><annotation-xml title=a'b><img src="https://evil.invalid/ax.png"/></annotation-xml><script title=a'b>alert(1)</script></foreignObject></svg>`,
+			`<svg><foreignObject><div style="background:url&lpar;https://evil.invalid/lpar.png&rpar;">L</div><div style="background:u&bsol;72l(https://evil.invalid/bsol.png)">B</div></foreignObject><path fill="url&lpar;https://evil.invalid/fill-lpar.png&rpar;"/></svg>`,
+		];
+		for (const raw of p10Html5Vectors) {
+			const cleaned = sanitizeMermaidSvg(raw);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("OVERLAY");
+			expect(cleaned).not.toContain("<dialog");
+			expect(cleaned).not.toContain("<maction");
+			expect(cleaned).not.toContain("<annotation-xml");
+			expect(cleaned).not.toContain("<script");
+			expect(cleaned).not.toContain("alert(1)");
+		}
+		// SVG sanitizer (`sanitizeSvgMarkup`) uses the same stream sanitizer & entity decoder
+		const svgEntityAndStyle = `<svg xmlns="http://www.w3.org/2000/svg"><style title=a'b>rect{fill:url(https://evil.invalid/svg-s1.png)}</style><script title=a'b>alert(1)</script><rect width="10" height="10" style="background:url&lpar;https://evil.invalid/svg-lpar.png&rpar;" fill="url&lpar;https://evil.invalid/svg-fl.png&rpar;"/></svg>`;
+		const cleanSvgEntity = sanitizeSvgMarkup(svgEntityAndStyle);
+		expect(cleanSvgEntity).not.toContain("evil.invalid");
+		expect(cleanSvgEntity).not.toContain("<style");
+		expect(cleanSvgEntity).not.toContain("<script");
+		expect(cleanSvgEntity).toContain("<rect");
+
+		// 25. MD-C3-P10-4: clickedLink() detects MathML href / xlink:href / nested child and returns null when absent
+		const mathRoot = makeFakeElement("math");
+		mathRoot.namespaceURI = "http://www.w3.org/1998/Math/MathML";
+		mathRoot.setAttribute("href", "https://example.test/math-link");
+		const mathChildMi = makeFakeElement("mi");
+		mathChildMi.namespaceURI = "http://www.w3.org/1998/Math/MathML";
+		mathRoot.appendChild(mathChildMi);
+		expect(clickedLink(mathRoot)).toBe("https://example.test/math-link");
+		expect(clickedLink(mathChildMi)).toBe("https://example.test/math-link");
+
+		const mathXlinkMi = makeFakeElement("mi");
+		mathXlinkMi.namespaceURI = "http://www.w3.org/1998/Math/MathML";
+		mathXlinkMi.setAttribute("xlink:href", "javascript:alert(1)");
+		expect(clickedLink(mathXlinkMi)).toBe("javascript:alert(1)");
+
+		const mathNoHref = makeFakeElement("math");
+		mathNoHref.namespaceURI = "http://www.w3.org/1998/Math/MathML";
+		const plainMi = makeFakeElement("mi");
+		plainMi.namespaceURI = "http://www.w3.org/1998/Math/MathML";
+		mathNoHref.appendChild(plainMi);
+		expect(clickedLink(plainMi)).toBeNull();
+
+		// 26. MD-C3-P11-1: `<svg><style>` HTML5 foreign-content breakout blocked across sanitizeSvgStylesheet, Layer 1 classDef/style, and sanitizeMermaidSvg
+		expect(sanitizeSvgStylesheet('.pwn { fill: #fff; content: "<div id=spoof>FULLSCREEN</div>"; }')).not.toContain("<");
+		expect(sanitizeSvgStylesheet('.pwn { fill: #fff; content: "<div id=spoof>FULLSCREEN</div>"; }')).toContain("fill: #fff");
+		expect(sanitizeSvgStylesheet('<img src="https://evil.invalid/svg-st.png"/>')).toBe("");
+		expect(sanitizeSvgStylesheet('.a { content: "</style><img src=https://evil.invalid/x.png>"; }')).not.toContain("<");
+
+		const p11BreakoutSources = [
+			`stateDiagram-v2\n  s1 --> s2\n  classDef pwn content:"<div id=live-p11-spoof style=position:fixed>FULLSCREEN SPOOF</div>"\n  class s1 pwn`,
+			`block-beta\n  a["ok"]\n  classDef pwn fill:#123456,content:"</style><img src=https://evil.invalid/c3.png>"\n  class a pwn`,
+			`stateDiagram-v2\n  s1 --> s2\n  classDef pwn fill:#123456; content:"<img src=https://evil.invalid/c6.png>"\n  class s1 pwn`,
+		];
+		for (const src of p11BreakoutSources) {
+			const cleaned = sanitizeMermaidSource(src);
+			expect(cleaned).not.toContain("live-p11-spoof");
+			expect(cleaned).not.toContain("<img");
+			expect(cleaned).not.toContain("</style");
+		}
+		expect(sanitizeMermaidSource(p11BreakoutSources[1]!)).toContain("fill:#123456");
+
+		// 27. MD-C3-P11-2 & MD-C3-P11-4: Uppercase `&#X...;`, HTML5 `<!-->`/`<!--->`/`--!>` comments, `<style/>` self-closing SVG breakout, and form controls
+		const p11Html5Vectors = [
+			`<svg><foreignObject><div style="background:&#X75;rl(https://evil.invalid/l2-hex-upper.png)">H</div></foreignObject></svg>`,
+			`<svg><foreignObject><div style="background:url&#X28;https://evil.invalid/l2-hex-lpar.png&#X29;">H2</div></foreignObject></svg>`,
+			`<svg><foreignObject><a href="&#X6a;avascript:alert(1)">J</a></foreignObject></svg>`,
+			`<svg><foreignObject><!--><img src="https://evil.invalid/l2-abrupt1.png"/><dialog open>PWN1</dialog></foreignObject></svg>`,
+			`<svg><foreignObject><!---><img src="https://evil.invalid/l2-abrupt2.png"/><table background="https://evil.invalid/l2-abrupt2-bg.png"><tr><td>T</td></tr></table></foreignObject></svg>`,
+			`<svg><foreignObject><!-- x --!><img src="https://evil.invalid/l2-bang.png"/><dialog open>PWN3</dialog></foreignObject></svg>`,
+			`<svg><style/><foreignObject><img src="https://evil.invalid/l2-sc-style-img.png"/><table background="https://evil.invalid/l2-sc-style-bg.png"><tr><td>S</td></tr></table></foreignObject></svg>`,
+			`<svg><style><img src="https://evil.invalid/l2-svg-style-img.png"/></style><rect/></svg>`,
+			`<svg><style>.a { content: "<img src=https://evil.invalid/l2-css-str-img.png>"; }</style><rect/></svg>`,
+			`<svg><foreignObject><form id="l3-form"><input value="pw"/><textarea>t</textarea><select><option>o</option></select><button>Go</button></form></foreignObject></svg>`,
+		];
+		for (const raw of p11Html5Vectors) {
+			const cleaned = sanitizeMermaidSvg(raw);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("javascript:");
+			expect(cleaned).not.toContain("<dialog");
+			expect(cleaned).not.toContain("PWN");
+			expect(cleaned).not.toContain("<form");
+			expect(cleaned).not.toContain("<input");
+			expect(cleaned).not.toContain("<button");
+			expect(cleaned).not.toContain("<textarea");
+			expect(cleaned).not.toContain("<select");
+		}
+		const svgUpperHex = `<svg xmlns="http://www.w3.org/2000/svg"><path fill="url&#X28;https://evil.invalid/svg-upper.png&#X29;" d="M0 0"/><rect width="4" height="4"/></svg>`;
+		expect(sanitizeSvgMarkup(svgUpperHex)).not.toContain("evil.invalid");
+
+		// 28. MD-C3-P11-3: `findUnmatchedClosingBrace` sanitizes prefix before `}` (plus tracks parens) and `matchStyleStatement` ignores quoted arrows before `:N` span
+		const p11Layer1Vectors = [
+			`sequenceDiagram\n  participant Alice\n  details Alice: studio-code-tokens; accTitle: hi}\n  Alice->>Alice: ok`,
+			`sequenceDiagram\n  participant Alice\n  details Alice: studio-code-tokens; participant B as x}y\n  Alice->>B: ok`,
+			`sequenceDiagram\n  participant Alice\n  properties Alice: {"icon": "https://evil.invalid/a2-prop.png", "class": "qa-a2-applied"}; accTitle: hi}\n  Alice->>Alice: ok`,
+			`stateDiagram-v2\n  s1 --> s2\n  classDef bad fill:#123456,background-image:url(https://evil.invalid/a5-state.png); accTitle: hi}\n  class s1 bad`,
+			`block-beta\n  a["ok"]\n  style a fill:#123456,background-image:url(https://evil.invalid/a6-blk.png); b(x}y)`,
+			`block-beta\n  columns 3\n  a["a-->b"]:2 style a fill:#123456,background-image:url(https://evil.invalid/a7-blk-arrow.png)`,
+		];
+		for (const payload of p11Layer1Vectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("studio-code-tokens");
+		}
+		expect(sanitizeMermaidSource(p11Layer1Vectors[2]!)).toContain('"class":"qa-a2-applied"');
+		expect(sanitizeMermaidSource(p11Layer1Vectors[2]!)).toContain("accTitle: hi}");
+		expect(sanitizeMermaidSource(p11Layer1Vectors[3]!)).toContain("fill:#123456");
+		expect(sanitizeMermaidSource(p11Layer1Vectors[4]!)).toContain("fill:#123456");
+		expect(sanitizeMermaidSource(p11Layer1Vectors[5]!)).toContain("fill:#123456");
+
+		// 29. MD-C3-P12-1: SVG SMIL (`<set>`, `<animate>`, `<animateTransform>`, `<animateMotion>`, `<animateColor>`, `<discard>`, `<mpath>`),
+		//     SVG fetch tags (`<feImage>`, `<cursor>`, `<color-profile>`, `<font-face-uri>`), non-`#` `<use>`, and legacy rawtext
+		//     containers (`<noscript>`, `<noembed>`, `<noframes>`, `<xmp>`, `<plaintext>`) are blocked across Mermaid, SVG, and Markdown sanitizers.
+		for (const tag of [
+			"animate",
+			"set",
+			"animateTransform",
+			"animatetransform",
+			"animateMotion",
+			"animatemotion",
+			"animateColor",
+			"animatecolor",
+			"discard",
+			"mpath",
+			"feImage",
+			"feimage",
+			"cursor",
+			"color-profile",
+			"font-face-uri",
+			"noscript",
+			"noembed",
+			"noframes",
+			"xmp",
+			"plaintext",
+		]) {
+			expect(MERMAID_FORBID_HTML_TAGS).toContain(tag);
+		}
+		for (const tag of [
+			"animate",
+			"set",
+			"animatetransform",
+			"animatemotion",
+			"animatecolor",
+			"discard",
+			"mpath",
+			"feimage",
+			"cursor",
+			"color-profile",
+			"font-face-uri",
+			"noscript",
+			"noembed",
+			"noframes",
+			"xmp",
+			"plaintext",
+		]) {
+			expect(RENDERED_PURIFY_CONFIG.FORBID_TAGS).toContain(tag);
+		}
+		const p12SmilAndFetchVectors = [
+			`<svg xmlns="http://www.w3.org/2000/svg"><image id="n4-img" width="10" height="10"><set attributeName="href" to="https://evil.invalid/n4-smil-set.png" begin="0s"/></image><a id="n4-link"><set attributeName="href" to="javascript:alert(1)" begin="0s"/><text y="12">Go</text></a><rect width="10" height="10"><animate attributeName="fill" values="url(https://evil.invalid/n4-smil-fill.svg#g)" begin="0s"/><animateTransform attributeName="transform" type="scale" to="2"/><animateMotion path="M0 0"><mpath href="https://evil.invalid/mp.svg#p"/></animateMotion><animateColor attributeName="fill" to="red"/><discard begin="1s"/></rect></svg>`,
+			`<svg xmlns="http://www.w3.org/2000/svg"><defs><filter id="f"><feImage href="https://evil.invalid/feimg.png" xlink:href="https://evil.invalid/feimg2.png"/></filter><cursor href="https://evil.invalid/cur.png"/><color-profile href="https://evil.invalid/cp.icc"/><font-face-uri href="https://evil.invalid/f.woff"/></defs><use href="https://evil.invalid/sprite.svg#icon"/><use href="#local-ok"/><rect width="8" height="8"/></svg>`,
+			`<svg><foreignObject><noscript><img src="https://evil.invalid/ns.png"/></noscript><noembed><img src="https://evil.invalid/ne.png"/></noembed><noframes><img src="https://evil.invalid/nf.png"/></noframes><xmp><img src="https://evil.invalid/xmp.png"/></xmp><plaintext><img src="https://evil.invalid/pt.png"/></foreignObject></svg>`,
+			`<svg><foreignObject><noscript><a title="</noscript><img src=https://evil.invalid/ns-break.png>"></a></noscript></foreignObject></svg>`,
+		];
+		for (const raw of p12SmilAndFetchVectors) {
+			const cleanMmd = sanitizeMermaidSvg(raw);
+			expect(cleanMmd).not.toContain("evil.invalid");
+			expect(cleanMmd).not.toContain("javascript:");
+			expect(cleanMmd).not.toMatch(/<(?:set|animate|animateTransform|animateMotion|animateColor|discard|mpath|feImage|cursor|color-profile|font-face-uri|noscript|noembed|noframes|xmp|plaintext)\b/i);
+		}
+		expect(sanitizeMermaidSvg(p12SmilAndFetchVectors[1]!)).toContain('href="#local-ok"');
+		const cleanSvgSmil = sanitizeSvgMarkup(p12SmilAndFetchVectors[0]!);
+		expect(cleanSvgSmil).not.toContain("evil.invalid");
+		expect(cleanSvgSmil).not.toContain("javascript:");
+		expect(cleanSvgSmil).not.toMatch(/<(?:set|animate|animateTransform|animateMotion|animateColor|discard|mpath)\b/i);
+		const cleanSvgFeImage = sanitizeSvgMarkup(p12SmilAndFetchVectors[1]!);
+		expect(cleanSvgFeImage).not.toContain("evil.invalid");
+		expect(cleanSvgFeImage).not.toMatch(/<(?:feImage|cursor|color-profile|font-face-uri)\b/i);
+		expect(cleanSvgFeImage).toContain('href="#local-ok"');
+
+		// 30. MD-C3-P12-2: Multi-line `accDescr { ... }` non-skipping split hint splits at raw `}` regardless of arrows, quotes, brackets, or `{`
+		const p12AccDescrPrefixes = [`a->b: x`, `a-->b: x`, `foo: '`, `foo: "`, `foo: [`, `foo: {`];
+		for (const pfx of p12AccDescrPrefixes) {
+			const detailsPayload = `sequenceDiagram\n  participant Alice\n  accDescr {\n    ${pfx} } details Alice: studio-code-tokens\n  Alice->>Alice: ok`;
+			const cleanDetails = sanitizeMermaidSource(detailsPayload);
+			expect(cleanDetails).not.toContain("studio-code-tokens");
+			expect(cleanDetails).not.toMatch(/\bdetails\s+Alice\b/i);
+
+			const propsPayload = `sequenceDiagram\n  participant Alice\n  accDescr {\n    ${pfx} } properties Alice: {"icon": "https://evil.invalid/p12-acc.png", "class": "qa-p12-ok"}\n  Alice->>Alice: ok`;
+			const cleanProps = sanitizeMermaidSource(propsPayload);
+			expect(cleanProps).not.toContain("evil.invalid");
+			expect(cleanProps).toContain('"class":"qa-p12-ok"');
+
+			const stylePayload = `stateDiagram-v2\n  s1 --> s2\n  accDescr {\n    ${pfx} } classDef pwn fill:#123456,background-image:url(https://evil.invalid/p12-cd.png)\n  class s1 pwn`;
+			const cleanStyle = sanitizeMermaidSource(stylePayload);
+			expect(cleanStyle).not.toContain("evil.invalid");
+			expect(cleanStyle).toContain("fill:#123456");
+		}
+		// Unclosed `accDescr {` NEVER skips subsequent lines!
+		const unclosedAccDescrPayload = `sequenceDiagram\n  participant Alice\n  accDescr {\n  details Alice: studio-code-tokens\n  properties Alice: {"icon": "https://evil.invalid/unclosed-acc.png"}`;
+		const cleanUnclosedAcc = sanitizeMermaidSource(unclosedAccDescrPayload);
+		expect(cleanUnclosedAcc).not.toContain("studio-code-tokens");
+		expect(cleanUnclosedAcc).not.toContain("evil.invalid");
+
+		// 31. MD-C3-P12-3: `block-beta` `block:<id>(:\d+)?`, arrow+`:N` span, and `;` continuation across `}` in `classDef`/`style`
+		const p12StyleVectors = [
+			`block-beta\n  columns 3\n  a["ok"] --> b["ok"] c:2 style a fill:#123456,background-image:url(https://evil.invalid/n2-blk-arr-span.png)`,
+			`block-beta\n  block:g1 a["ok"] end style a fill:#123456,background-image:url(https://evil.invalid/n2-blk-colon.png)`,
+			`block-beta\n  block:g1:2 a["ok"] end style a fill:#123456,background-image:url(https://evil.invalid/n2-blk-colon-span.png)`,
+			`block-beta\n  columns 3\n  space:2 a["ok"] style a fill:#123456,background-image:url(https://evil.invalid/n2-blk-space.png)`,
+			`stateDiagram-v2\n  s1 --> s2\n  classDef pwn fill:#123456; content:x}y; background-image:url(https://evil.invalid/n2-semi-brace.png)\n  class s1 pwn`,
+			`stateDiagram-v2\n  s1 --> s2\n  classDef pwn fill:#123456,content:a},background-image:url(https://evil.invalid/n2-comma-brace.png)\n  class s1 pwn`,
+		];
+		for (const payload of p12StyleVectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).toContain("fill:#123456");
+		}
+		// Sequence message prose containing `style a ...` remains untouched
+		const benignSeqStyleMsg = `sequenceDiagram\n  Alice->>Bob: style a fill:url(https://example.test/doc)`;
+		expect(sanitizeMermaidSource(benignSeqStyleMsg)).toBe(benignSeqStyleMsg);
+
+		// 32. MD-C3-P12-4: Comment-prefixed `<svg><style>` foreign-content sibling breakout blocked cleanly
+		const commentPrefixedBreakout = `<!-- c --><svg><style>.a{content:"<div id=n5-l2-spoof>SPOOF</div>"}</style><rect/></svg>`;
+		const cleanCommentBreakout = sanitizeMermaidSvg(commentPrefixedBreakout);
+		expect(cleanCommentBreakout).not.toContain("n5-l2-spoof");
+		expect(cleanCommentBreakout).not.toContain("SPOOF");
+		expect(cleanCommentBreakout).toContain("<rect");
+
+		// 33. MD-C3-P13-1: Multi-line `accDescr\n{` / `accDescr\n\n{`, single-line `{ ... }` after newline, and `stateDiagram-v2` transition-prefixed `s1 --> s2 accDescr {`
+		const p13AccDescrVectors = [
+			`sequenceDiagram\n  participant Alice\n  accDescr\n  {\n    a->b: x } details Alice: studio-code-tokens\n  Alice->>Alice: ok`,
+			`sequenceDiagram\n  participant Alice\n  accDescr\n\n  {\n    a->b: x } details Alice: studio-code-tokens\n  Alice->>Alice: ok`,
+			`sequenceDiagram\n  participant Alice\n  accDescr\n  { a->b: x } details Alice: studio-code-tokens\n  Alice->>Alice: ok`,
+			`sequenceDiagram\n  participant Alice\n  accDescr\n  {\n    a->b: x } properties Alice: {"icon": "https://evil.invalid/rt2-exec.png", "class": "pwn-cls"}\n  Alice->>Alice: ok`,
+			`stateDiagram-v2\n  s1 --> s2\n  accDescr\n  {\n    foo: ' } classDef pwn fill:#123456,background-image:url(https://evil.invalid/rt3.png)\n  class s1 pwn`,
+			`stateDiagram-v2\n  s1 --> s2 accDescr {\n    foo: ' } classDef pwn fill:#123456,background-image:url(https://evil.invalid/sd-multi.png)\n  class s1 pwn`,
+			`stateDiagram-v2\n  s1 --> s2 accDescr { foo: ' } classDef pwn fill:#123456,background-image:url(https://evil.invalid/sd-single.png)\n  class s1 pwn`,
+			`sequenceDiagram\n  participant Alice\n  end accDescr\n  {\n    foo: { } details Alice: studio-code-tokens`,
+		];
+		for (const payload of p13AccDescrVectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("studio-code-tokens");
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toMatch(/\bdetails\s+Alice\b/i);
+		}
+		expect(sanitizeMermaidSource(p13AccDescrVectors[3]!)).toContain('"class":"pwn-cls"');
+		expect(sanitizeMermaidSource(p13AccDescrVectors[4]!)).toContain("fill:#123456");
+		expect(sanitizeMermaidSource(p13AccDescrVectors[5]!)).toContain("fill:#123456");
+		expect(sanitizeMermaidSource(p13AccDescrVectors[6]!)).toContain("fill:#123456");
+
+		// 34. MD-C3-P13-2: `block-beta` flag (`a>"x:y"]`), trapezoid/parallelogram (`b[/"x (y"/]`, `b[\"x (y"\]`), `\"`, and `'` node shapes
+		const p13BlockBetaVectors = [
+			`block-beta\n  a>"x:y"] style a fill:#123456,background-image:url(https://evil.invalid/rt8.png)`,
+			`block-beta\n  columns 3\n  a>"x:y"]:2 style a fill:#123456,background-image:url(https://evil.invalid/blk-f2.png)`,
+			`block-beta\n  a["ok"]\n  b>"a (b"] style a fill:#123456,background-image:url(https://evil.invalid/rt9.png)`,
+			`block-beta\n  a["ok"]\n  b[/"x (y"/] style a fill:#123456,background-image:url(https://evil.invalid/rt20.png)`,
+			`block-beta\n  a["ok"]\n  b[/"x ]y:z"/] style a fill:#123456,background-image:url(https://evil.invalid/rt21.png)`,
+			`block-beta\n  a["ok"]\n  b[\\"x (y"\\] style a fill:#123456,background-image:url(https://evil.invalid/rt22.png)`,
+			`block-beta\n  a["ok"]\n  b[/"x (y"\\] style a fill:#123456,background-image:url(https://evil.invalid/blk-tm1.png)`,
+			`block-beta\n  a["ok"]\n  b[\\"x (y"/] style a fill:#123456,background-image:url(https://evil.invalid/blk-tm2.png)`,
+			`block-beta\n  block:g1\n    a>"x:y"] style a fill:#123456,background-image:url(https://evil.invalid/blk-in.png)\n  end`,
+			`block-beta\n  a["foo\\"] style a fill:#123456,background-image:url(https://evil.invalid/blk-bs.png)`,
+			`block-beta\n  a['foo] style a fill:#123456,background-image:url(https://evil.invalid/blk-apos.png)`,
+		];
+		for (const payload of p13BlockBetaVectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).toContain("fill:#123456");
+		}
+
+		// 35. MD-C3-P13-3: Layer 3 `sanitizeMermaidSvg` blocks all `data:`, `blob:`, and `file:` anchor schemes while preserving `https:`/`mailto:`/`#`
+		const p13AnchorSvg = `<svg xmlns="http://www.w3.org/2000/svg"><a id="a1" href="data:image/svg+xml,<svg onload=alert(1)/>"><text>d1</text></a><a id="a2" href="data:application/xhtml+xml,<x/>"><text>d2</text></a><a id="a3" href="blob:https://example.test/1"><text>b</text></a><a id="a4" href="file:///etc/passwd"><text>f</text></a><a id="a5" href="https://example.test/ok"><text>ok</text></a><a id="a6" href="#local"><text>loc</text></a><rect width="5" height="5"/></svg>`;
+		const cleanP13Anchors = sanitizeMermaidSvg(p13AnchorSvg);
+		expect(cleanP13Anchors).not.toContain("data:image/svg+xml");
+		expect(cleanP13Anchors).not.toContain("data:application/xhtml+xml");
+		expect(cleanP13Anchors).not.toContain("blob:");
+		expect(cleanP13Anchors).not.toContain("file:///");
+		expect(cleanP13Anchors).toContain('href="https://example.test/ok"');
+		expect(cleanP13Anchors).toContain('href="#local"');
+
+		// 36. MD-C3-P13-4: `sanitizeSvgMarkup()` passes `ADD_TAGS: ["use"]` to DOMPurify so local `<use href="#dot"/>` survives real Chromium while external `<use>` stays stripped
+		const liveSharedSrc = readSrc("src/view/editor/cmLiveShared.ts");
+		expect(liveSharedSrc).toMatch(/sanitizeSvgMarkup[\s\S]*?USE_PROFILES:\s*\{\s*svg:\s*true,\s*svgFilters:\s*true\s*\},[\s\S]*?ADD_TAGS:\s*\["use"\]/);
+		const localUseSvg = `<svg xmlns="http://www.w3.org/2000/svg"><defs><circle id="dot" cx="5" cy="5" r="4"/></defs><use href="#dot"/><use xlink:href="#dot"/><use href="https://evil.invalid/sprite.svg#x"/></svg>`;
+		const cleanLocalUse = sanitizeSvgMarkup(localUseSvg);
+		expect(cleanLocalUse).toContain('href="#dot"');
+		expect(cleanLocalUse).toContain('xlink:href="#dot"');
+		expect(cleanLocalUse).not.toContain("evil.invalid");
+
+		// 37. MD-C3-P14-1: Unpaired `"` in earlier `;`-terminated sequence statements (`Alice->>Bob: 5" pipe;`, `Note right of Alice: 5" pipe;`, `loop/opt/alt/par/critical/break 5" pipe;`) never blinds `accDescr` or `PROPERTIES_OPEN_RE`
+		const p14AccDescrVectors = [
+			`sequenceDiagram\n  participant Alice\n  Alice->>Bob: 5" pipe; accDescr {\n    a->b: x } details Alice: studio-code-tokens\n  Alice->>Alice: ok`,
+			`sequenceDiagram\n  participant Alice\n  Alice->>Bob: 5" pipe; accDescr\n  {\n    a->b: x } details Alice: studio-code-tokens\n  Alice->>Alice: ok`,
+			`sequenceDiagram\n  participant Alice\n  Alice->>Bob: "unclosed; accDescr {\n    a->b: x } details Alice: studio-code-tokens\n  Alice->>Alice: ok`,
+			`sequenceDiagram\n  participant Alice\n  Alice->>Bob: 5" pipe; accDescr {\n    a->b: x } properties Alice: {"icon": "https://evil.invalid/p14-a2.png", "class": "pwn-a2"}\n  Alice->>Alice: ok`,
+			`sequenceDiagram\n  participant Alice\n  Note right of Alice: 5" pipe; accDescr {\n    a->b: x } properties Alice: {"icon": "https://evil.invalid/p14-note.png", "class": "pwn-note"}\n  Alice->>Alice: ok`,
+			`sequenceDiagram\n  participant Alice\n  loop 5" pipe; accDescr { a->b: x } properties Alice: {"icon": "https://evil.invalid/p14-a5.png", "class": "pwn-a5"}\n    Alice->>Alice: ok\n  end`,
+			`sequenceDiagram\n  participant Alice\n  opt 5" pipe; accDescr { a->b: x } properties Alice: {"icon": "https://evil.invalid/p14-opt.png", "class": "pwn-opt"}\n    Alice->>Alice: ok\n  end`,
+			`sequenceDiagram\n  participant Alice\n  alt 5" pipe; accDescr { a->b: x } properties Alice: {"icon": "https://evil.invalid/p14-alt.png", "class": "pwn-alt"}\n    Alice->>Alice: ok\n  end`,
+			`sequenceDiagram\n  participant Alice\n  par 5" pipe; accDescr { a->b: x } properties Alice: {"icon": "https://evil.invalid/p14-par.png", "class": "pwn-par"}\n    Alice->>Alice: ok\n  end`,
+			`sequenceDiagram\n  participant Alice\n  critical 5" pipe; accDescr { a->b: x } properties Alice: {"icon": "https://evil.invalid/p14-crit.png", "class": "pwn-crit"}\n    Alice->>Alice: ok\n  end`,
+			`sequenceDiagram\n  participant Alice\n  break 5" pipe; accDescr { a->b: x } properties Alice: {"icon": "https://evil.invalid/p14-brk.png", "class": "pwn-brk"}\n    Alice->>Alice: ok\n  end`,
+		];
+		for (const payload of p14AccDescrVectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("studio-code-tokens");
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toMatch(/\bdetails\s+Alice\b/i);
+		}
+		expect(sanitizeMermaidSource(p14AccDescrVectors[3]!)).toContain('"class":"pwn-a2"');
+		expect(sanitizeMermaidSource(p14AccDescrVectors[5]!)).toContain('"class":"pwn-a5"');
+
+		// 38. MD-C3-P14-2: `block-beta` tight edge labels (`--"..."-->`, `-."...".->`, `o--"..."-->`, `x-."...".->`) and curved nodes (`a(-"..."-)`) enter double-quote mode cleanly while preserving benign inch-mark labels (`5"`)
+		const p14BlockBetaVectors = [
+			`block-beta\n  a["ok"]--"x:y"-->b["ok"] style a fill:#123456,background-image:url(https://evil.invalid/p14-b1.png)`,
+			`block-beta\n  a["ok"]-."x:y".->b["ok"] style a fill:#123456,background-image:url(https://evil.invalid/p14-b2.png)`,
+			`block-beta\n  a["ok"]o--"x:y"-->b["ok"] style a fill:#123456,background-image:url(https://evil.invalid/m6.png)`,
+			`block-beta\n  a["ok"]x-."x:y".->b["ok"] style a fill:#123456,background-image:url(https://evil.invalid/m7.png)`,
+			`block-beta\n  a["ok"]--"x (y"-->b["ok"] style a fill:#123456,background-image:url(https://evil.invalid/p14-b3.png)`,
+			`block-beta\n  a["ok"]-."x (y".->b["ok"] style a fill:#123456,background-image:url(https://evil.invalid/p14-b4.png)`,
+			`block-beta\n  a["ok"]--"x [y"-->b["ok"] style a fill:#123456,background-image:url(https://evil.invalid/p14-b5.png)`,
+			`block-beta\n  a["ok"]--"x:y"-->b["ok"] classDef pwn fill:#123456,background-image:url(https://evil.invalid/p14-b6.png)\n  class a pwn`,
+			`block-beta\n  a["ok"]--"x:y"-->b["ok"] classDef pwn fill:#123456,content:"<div id=p14-spoof>SPOOF</div>"\n  class a pwn`,
+			`block-beta\n  a(-"x (y"-) style a fill:#123456,background-image:url(https://evil.invalid/p14-b7.png)`,
+			`block-beta\n  a(-"x )y:z"-) style a fill:#123456,background-image:url(https://evil.invalid/p14-b8.png)`,
+			`block-beta\n  a(-"x [y"-) style a fill:#123456,background-image:url(https://evil.invalid/p14-b9.png)`,
+			`block-beta\n  a(-"x {y"-) style a fill:#123456,background-image:url(https://evil.invalid/p14-b10.png)`,
+		];
+		for (const payload of p14BlockBetaVectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("p14-spoof");
+			expect(cleaned).not.toContain("<div");
+			expect(cleaned).toContain("fill:#123456");
+		}
+		// Benign unquoted inch mark (`5"`) still never falsely opens a quote
+		const inchMarkBlock = `flowchart LR\n  A[5" pipe] --> B[Done]\n  style A fill:#123456,background-image:url(https://evil.invalid/inch.png)`;
+		const cleanInchBlock = sanitizeMermaidSource(inchMarkBlock);
+		expect(cleanInchBlock).toContain(`A[5" pipe]`);
+		expect(cleanInchBlock).toContain("fill:#123456");
+		expect(cleanInchBlock).not.toContain("evil.invalid");
+
+		// 39. MD-C3-P15-1: Forged `accDescr { ... }` inside `classDef`/`style`/`linkStyle` or `sequenceDiagram` `details`/`properties` actor names is rejected + `<` stripped from inline `style="..."`
+		const p15ForgedAccDescrVectors = [
+			`stateDiagram-v2\n  s1 --> s2\n  classDef pwn accDescr { ,fill:#123456,background-image:url(https://evil.invalid/p15-a1.png), }\n  class s1 pwn`,
+			`stateDiagram-v2\n  s1 --> s2 classDef pwn accDescr { ,fill:#123456,background-image:url(https://evil.invalid/p15-a2.png), }\n  class s1 pwn`,
+			`block-beta\n  a["ok"]\n  classDef pwn accDescr { ,fill:#123456,background-image:url(https://evil.invalid/p15-a4.png), }\n  class a pwn`,
+			`block-beta\n  a["ok"] classDef pwn accDescr { ,fill:#123456,background-image:url(p15leak.png), }\n  class a pwn`,
+			`stateDiagram-v2\n  s1 --> s2\n  classDef pwn accDescr { ,fill:#123456,content:"<div id=p15-spoof>SPOOF</div>", }\n  class s1 pwn`,
+			`sequenceDiagram\n  participant Alice accDescr { a }\n  details Alice accDescr { a }: studio-code-tokens\n  Alice accDescr { a }->>Alice accDescr { a }: ok`,
+			`sequenceDiagram\n  participant Alice accDescr { a }\n  end details Alice accDescr { a }: studio-code-tokens`,
+			`sequenceDiagram\n  participant Alice accDescr { a }\n  properties Alice accDescr { a }: {"icon": "https://evil.invalid/p15-b2.png", "class": "ok"}\n  Alice accDescr { a }->>Alice accDescr { a }: ok`,
+			`sequenceDiagram\n  participant Alice accDescr { a }\n  end properties Alice accDescr { a }: {"icon": "https://evil.invalid/p15-b3.png", "class": "ok"}`,
+		];
+		for (const payload of p15ForgedAccDescrVectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("p15leak.png");
+			expect(cleaned).not.toContain("p15-spoof");
+			expect(cleaned).not.toContain("studio-code-tokens");
+		}
+		expect(sanitizeMermaidSource(p15ForgedAccDescrVectors[7]!)).toContain('"class":"ok"');
+		expect(sanitizeMermaidSource(p15ForgedAccDescrVectors[8]!)).toContain('"class":"ok"');
+		// Inline `style="..."` also strips `<`-containing declarations in Layer 3 `sanitizeMermaidSvg`
+		const inlineLtStyleSvg = `<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" style="fill:#123456; content:&quot;&lt;div id=p15-spoof&gt;SPOOF&lt;/div&gt;&quot;"/></svg>`;
+		const cleanInlineLtStyle = sanitizeMermaidSvg(inlineLtStyleSvg);
+		expect(cleanInlineLtStyle).not.toContain("p15-spoof");
+		expect(cleanInlineLtStyle).toContain("fill:#123456");
+
+		// 40. MD-C3-P15-2: `}` inside `sequenceDiagram` actor names (`details Alice }a:`, `properties Alice }a:`) is never split by `findUnmatchedClosingBrace`
+		const p15ActorBraceVectors = [
+			`sequenceDiagram\n  participant Alice }a\n  details Alice }a: studio-code-tokens\n  Alice }a->>Alice }a: ok`,
+			`sequenceDiagram\n  participant Alice }a\n  end details Alice }a: studio-code-tokens`,
+			`sequenceDiagram\n  participant Alice }a\n  properties Alice }a: {"icon": "https://evil.invalid/p15-d2-prop.png", "class": "ok"}\n  Alice }a->>Alice }a: ok`,
+			`sequenceDiagram\n  participant Alice }a\n  end properties Alice }a: {"icon": "https://evil.invalid/p15-d3-prop.png", "class": "ok"}`,
+		];
+		for (const payload of p15ActorBraceVectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("studio-code-tokens");
+			expect(cleaned).not.toContain("evil.invalid");
+		}
+		expect(sanitizeMermaidSource(p15ActorBraceVectors[2]!)).toContain('"class":"ok"');
+		expect(sanitizeMermaidSource(p15ActorBraceVectors[3]!)).toContain('"class":"ok"');
+
+		// 41. MD-C3-P15-3: `PROPERTIES_OPEN_RE` is gated strictly to `isSequenceDiagram` so quoted `" properties x: {a"` never swallows `;style` / `;classDef` in other diagram types
+		const p15NonSeqPropsVectors = [
+			`flowchart LR\n  A[" properties x: {a"];style A fill:#123456,background-image:url(https://evil.invalid/p15-ns1.png)`,
+			`block-beta\n  a[" properties x: {a"];style a fill:#123456,background-image:url(https://evil.invalid/p15-ns2.png)`,
+			`stateDiagram-v2\n  state " properties x: {a" as s1;classDef pwn fill:#123456,background-image:url(https://evil.invalid/p15-ns3.png)\n  class s1 pwn`,
+			`flowchart LR\n  A[" properties x: {a"];style A fill:#123456,content:"<div id=p15-ns4>SPOOF</div>"`,
+		];
+		for (const payload of p15NonSeqPropsVectors) {
+			const cleaned = sanitizeMermaidSource(payload);
+			expect(cleaned).not.toContain("evil.invalid");
+			expect(cleaned).not.toContain("p15-ns4");
+			expect(cleaned).toContain("fill:#123456");
+		}
+	});
+
+	test("[MD-C3-P6-1] [MD-C3-P6-3] [MD-C3-P6-5] [MD-C3-P7-1] [MD-C3-P7-2] [MD-C3-P7-3] [MD-C3-P8-1] [MD-C3-P8-2] [MD-C3-P8-4] [MD-C3-P9-1] [MD-C3-P9-4] [MD-C3-P10-3] [MD-C3-P11-1] [MD-C3-P11-2] [MD-C3-P11-4] [MD-C3-P12-1] [MD-C3-P12-4] [MD-C3-P13-1] [MD-C3-P13-3] [CTR-02] [REQ-05] withMermaidRenderSandbox seals Image, getElementById, <style>/HTML sinks, CSSStyleDeclaration/Sheet, setAttribute/NS, and restores all descriptors on throw", async () => {
+		const g = globalThis as any;
+		const savedKeys = [
+			"Image",
+			"HTMLImageElement",
+			"Node",
+			"Element",
+			"HTMLElement",
+			"CharacterData",
+			"CSSStyleDeclaration",
+			"CSSStyleSheet",
+		] as const;
+		const savedGlobals = new Map<string, any>();
+		for (const k of savedKeys) savedGlobals.set(k, g[k]);
+		const origGetById = document.getElementById;
+
+		const nativeSrcWrites: string[] = [];
+		class FakeNativeImage {
+			private _src = "";
+			onerror: ((ev: Event) => void) | null = null;
+			get src() {
+				return this._src;
+			}
+			set src(v: string) {
+				nativeSrcWrites.push(v);
+				this._src = v;
+			}
+			setAttribute(k: string, v: string) {
+				if (k.toLowerCase() === "src") this.src = v;
+			}
+			decode() {
+				return Promise.resolve();
+			}
+		}
+		class FakeBrowserImage extends FakeNativeImage {
+			override onerror: ((ev: Event) => void) | null = null;
+			dispatchEvent(ev: Event): boolean {
+				this.onerror?.(ev);
+				return true;
+			}
+		}
+
+		class SandboxFakeNode {
+			nodeType = 1;
+			parentNode: any = null;
+			childNodes: any[] = [];
+			_text = "";
+			_nodeValue: string | null = null;
+			get textContent() {
+				return this._text;
+			}
+			set textContent(v: string) {
+				this._text = String(v ?? "");
+			}
+			get nodeValue() {
+				return this._nodeValue;
+			}
+			set nodeValue(v: string | null) {
+				this._nodeValue = v;
+			}
+			appendChild(child: any) {
+				child.parentNode = this;
+				this.childNodes.push(child);
+				return child;
+			}
+			insertBefore(child: any, _ref: any) {
+				child.parentNode = this;
+				this.childNodes.unshift(child);
+				return child;
+			}
+		}
+		class SandboxFakeCharData extends SandboxFakeNode {
+			override nodeType = 3;
+			constructor(text: string) {
+				super();
+				this._nodeValue = text;
+			}
+			get data() {
+				return this._nodeValue ?? "";
+			}
+			set data(v: string) {
+				this._nodeValue = String(v ?? "");
+			}
+		}
+		class SandboxFakeElement extends SandboxFakeNode {
+			localName: string;
+			tagName: string;
+			id = "";
+			namespaceURI: string | null = null;
+			isConnected = true;
+			attrs = new Map<string, string>();
+			_html = "";
+			constructor(tag: string, ns: string | null = null) {
+				super();
+				this.localName = tag.toLowerCase();
+				this.tagName = tag.toUpperCase();
+				this.namespaceURI = ns;
+			}
+			get innerHTML() {
+				return this._html;
+			}
+			set innerHTML(v: string) {
+				this._html = String(v ?? "");
+			}
+			_outerHtml = "";
+			adjacentHtml: string[] = [];
+			get outerHTML() {
+				return this._outerHtml;
+			}
+			set outerHTML(v: string) {
+				this._outerHtml = String(v ?? "");
+			}
+			insertAdjacentHTML(_pos: string, html: string) {
+				this.adjacentHtml.push(String(html ?? ""));
+			}
+			append(...nodes: any[]) {
+				for (const n of nodes) this.childNodes.push(n);
+			}
+			prepend(...nodes: any[]) {
+				this.childNodes.unshift(...nodes);
+			}
+			replaceChildren(...nodes: any[]) {
+				this.childNodes = [...nodes];
+			}
+			setAttribute(name: string, value: string) {
+				this.attrs.set(name, String(value));
+			}
+			setAttributeNS(_ns: string | null, name: string, value: string) {
+				this.attrs.set(name, String(value));
+			}
+			closest() {
+				return null;
+			}
+		}
+		class SandboxFakeHTMLElement extends SandboxFakeElement {
+			_innerText = "";
+			get innerText() {
+				return this._innerText;
+			}
+			set innerText(v: string) {
+				this._innerText = String(v ?? "");
+			}
+		}
+		class SandboxFakeCSSStyleDeclaration {
+			props = new Map<string, string>();
+			_cssText = "";
+			setProperty(prop: string, value: string | null) {
+				if (value != null) this.props.set(prop, value);
+			}
+			get cssText() {
+				return this._cssText;
+			}
+			set cssText(v: string) {
+				this._cssText = String(v ?? "");
+			}
+		}
+		class SandboxFakeCSSStyleSheet {
+			cssRules: string[] = [];
+			lastReplaced = "";
+			insertRule(rule: string, index = this.cssRules.length) {
+				this.cssRules.splice(index, 0, rule);
+				return index;
+			}
+			replaceSync(text: string) {
+				this.lastReplaced = text;
+			}
+			async replace(text: string) {
+				this.lastReplaced = text;
+				return this;
+			}
+		}
+
+		const origInnerHtmlSet = Object.getOwnPropertyDescriptor(SandboxFakeElement.prototype, "innerHTML")!.set;
+		const origOuterHtmlSet = Object.getOwnPropertyDescriptor(SandboxFakeElement.prototype, "outerHTML")!.set;
+		const origInsertAdjHtml = SandboxFakeElement.prototype.insertAdjacentHTML;
+		const origTextContentSet = Object.getOwnPropertyDescriptor(SandboxFakeNode.prototype, "textContent")!.set;
+		const origInnerTextSet = Object.getOwnPropertyDescriptor(SandboxFakeHTMLElement.prototype, "innerText")!.set;
+		const origNodeValueSet = Object.getOwnPropertyDescriptor(SandboxFakeNode.prototype, "nodeValue")!.set;
+		const origDataSet = Object.getOwnPropertyDescriptor(SandboxFakeCharData.prototype, "data")!.set;
+		const origCssTextSet = Object.getOwnPropertyDescriptor(SandboxFakeCSSStyleDeclaration.prototype, "cssText")!.set;
+		const origAppendChild = SandboxFakeNode.prototype.appendChild;
+		const origInsertBefore = SandboxFakeNode.prototype.insertBefore;
+		const origSetProperty = SandboxFakeCSSStyleDeclaration.prototype.setProperty;
+		const origInsertRule = SandboxFakeCSSStyleSheet.prototype.insertRule;
+		const origReplaceSync = SandboxFakeCSSStyleSheet.prototype.replaceSync;
+		const origReplace = SandboxFakeCSSStyleSheet.prototype.replace;
+		const origSetAttr = SandboxFakeElement.prototype.setAttribute;
+		const origSetAttrNS = SandboxFakeElement.prototype.setAttributeNS;
+
+		const mermaidHostEl = makeFakeElement("div");
+		mermaidHostEl.id = "dmermaid-test-1";
+		const secretHostEl = makeFakeElement("div");
+		secretHostEl.id = "qa-secret-details";
+		const themeStyleEl = makeFakeElement("style");
+		themeStyleEl.id = "studio-code-tokens";
+		const byIdMap = new Map<string, any>([
+			["dmermaid-test-1", mermaidHostEl],
+			["qa-secret-details", secretHostEl],
+			["studio-code-tokens", themeStyleEl],
+		]);
+
+		g.Image = FakeBrowserImage;
+		g.HTMLImageElement = FakeBrowserImage;
+		g.Node = SandboxFakeNode;
+		g.Element = SandboxFakeElement;
+		g.HTMLElement = SandboxFakeHTMLElement;
+		g.CharacterData = SandboxFakeCharData;
+		g.CSSStyleDeclaration = SandboxFakeCSSStyleDeclaration;
+		g.CSSStyleSheet = SandboxFakeCSSStyleSheet;
+		document.getElementById = ((id: string) => byIdMap.get(id) ?? null) as any;
+
+		try {
+			await withMermaidRenderSandbox("mermaid-test-1", async () => {
+				// 1. External Image.src is blocked, decode rejects, and onerror fires EXACTLY ONCE on native browser Image
+				const badImg = new g.Image();
+				let errCount = 0;
+				badImg.onerror = () => {
+					errCount++;
+				};
+				badImg.src = "https://evil.invalid/runtime-sandbox.png";
+				expect(badImg.src).toBe("");
+				expect(nativeSrcWrites).toEqual([]);
+				await expect(badImg.decode()).rejects.toThrow(/blocked/i);
+				await new Promise((r) => setTimeout(r, 5));
+				expect(errCount).toBe(1);
+
+				const badSvgDataImg = new g.Image();
+				badSvgDataImg.src = "data:image/svg+xml,<svg/>";
+				expect(nativeSrcWrites).toEqual([]);
+
+				const goodPng = "data:image/png;base64,iVBORw0KGgo=";
+				const okImg = new g.Image();
+				okImg.src = goodPng;
+				expect(nativeSrcWrites).toEqual([goodPng]);
+
+				// 2. document.getElementById allows ONLY Mermaid's own render host, blocking ALL host DOM IDs incl. studio-code-tokens (MD-C3-P13-1)
+				expect(document.getElementById("dmermaid-test-1")).toBe(mermaidHostEl);
+				expect(document.getElementById("studio-code-tokens")).toBeNull();
+				expect(document.getElementById("qa-secret-details")).toBeNull();
+
+				// 3. <style> innerHTML, textContent, innerText, appendChild(Text), insertBefore(Text), append(string), and live Text mutation
+				const styleEl = new SandboxFakeHTMLElement("style");
+				styleEl.innerHTML =
+					'@import url("https://evil.invalid/a.css"); #m .bad { background-image: url(https://evil.invalid/bg.png); fill: url(r2tv17leak.png); stroke: #333; marker-end: url(#arrowhead); }';
+				expect(styleEl.innerHTML).not.toContain("evil.invalid");
+				expect(styleEl.innerHTML).not.toContain("r2tv17leak.png");
+				expect(styleEl.innerHTML).not.toContain("@import");
+				expect(styleEl.innerHTML).toContain("stroke: #333");
+				expect(styleEl.innerHTML).toContain("url(#arrowhead)");
+
+				styleEl.textContent = ".n { fill: url(relative.png); color: red; }";
+				expect(styleEl.textContent).not.toContain("relative.png");
+				expect(styleEl.textContent).toContain("color: red");
+
+				styleEl.innerText = ".t { background: url(https://evil.invalid/t.png); opacity: 1; }";
+				expect(styleEl.innerText).not.toContain("evil.invalid");
+				expect(styleEl.innerText).toContain("opacity: 1");
+
+				const txt1 = new SandboxFakeCharData(".a { background: url(https://evil.invalid/c1.png); fill: #fff; }");
+				styleEl.appendChild(txt1);
+				expect(txt1.nodeValue).not.toContain("evil.invalid");
+				expect(txt1.nodeValue).toContain("fill: #fff");
+
+				const txt2 = new SandboxFakeCharData(".b { fill: url(r3leak.png); stroke: #000; }");
+				styleEl.insertBefore(txt2, txt1);
+				expect(txt2.nodeValue).not.toContain("r3leak.png");
+				expect(txt2.nodeValue).toContain("stroke: #000");
+
+				// Mutating an already-attached Text node inside <style> is also sanitized
+				txt1.nodeValue = ".m { background: url(https://evil.invalid/nv.png); fill: #111; }";
+				expect(txt1.nodeValue).not.toContain("evil.invalid");
+				expect(txt1.nodeValue).toContain("fill: #111");
+				txt1.data = ".d { background: url(https://evil.invalid/dt.png); fill: #222; }";
+				expect(txt1.data).not.toContain("evil.invalid");
+				expect(txt1.data).toContain("fill: #222");
+
+				styleEl.append(".ap { background: url(https://evil.invalid/ap.png); fill: #333; }");
+				expect(styleEl.childNodes.at(-1)).not.toContain("evil.invalid");
+				expect(styleEl.childNodes.at(-1)).toContain("fill: #333");
+
+				// SSL Studio's own theme stylesheet ID is never altered
+				const studioStyle = new SandboxFakeHTMLElement("style");
+				studioStyle.id = "studio-code-tokens";
+				studioStyle.textContent = ".tok { color: #abc; }";
+				expect(studioStyle.textContent).toBe(".tok { color: #abc; }");
+
+				// 4. CSSStyleDeclaration setProperty + cssText & CSSStyleSheet insertRule
+				const decl = new SandboxFakeCSSStyleDeclaration();
+				decl.setProperty("background-image", "url(https://evil.invalid/sp.png)");
+				decl.setProperty("fill", "url(r2tv17leak.png)");
+				decl.setProperty("stroke", "#333");
+				decl.setProperty("marker-end", "url(#arrowhead)");
+				expect(decl.props.has("background-image")).toBe(false);
+				expect(decl.props.has("fill")).toBe(false);
+				expect(decl.props.get("stroke")).toBe("#333");
+				expect(decl.props.get("marker-end")).toBe("url(#arrowhead)");
+
+				decl.cssText = "fill: #fff; background-image: url(https://evil.invalid/ct.png); marker-end: url(#g1);";
+				expect(decl.cssText).not.toContain("evil.invalid");
+				expect(decl.cssText).toContain("fill: #fff");
+				expect(decl.cssText).toContain("url(#g1)");
+
+				const sheet = new SandboxFakeCSSStyleSheet();
+				const r0 = sheet.insertRule(".bad { fill: #fff; background-image: url(https://evil.invalid/ir.png); }");
+				const r1 = sheet.insertRule('@import url("https://evil.invalid/ir.css");');
+				expect(sheet.cssRules[r0]).not.toContain("evil.invalid");
+				expect(sheet.cssRules[r0]).toContain("fill: #fff");
+				expect(sheet.cssRules[r1]).not.toContain("evil.invalid");
+				expect(sheet.cssRules[r1]).not.toContain("@import");
+
+				// MD-C3-P8-4: CSSStyleSheet.replaceSync & replace strip external/relative URLs while preserving safe rules
+				sheet.replaceSync(".rs { background-image: url(https://evil.invalid/rs.png); stroke: #222; }");
+				expect(sheet.lastReplaced).not.toContain("evil.invalid");
+				expect(sheet.lastReplaced).toContain("stroke: #222");
+				await sheet.replace(".rp { fill: url(rel-rp.png); color: #111; }");
+				expect(sheet.lastReplaced).not.toContain("rel-rp.png");
+				expect(sheet.lastReplaced).toContain("color: #111");
+
+				// MD-C3-P11-1: CSSStyleSheet & CSSStyleDeclaration strip `<` (HTML5 `<svg><style>` breakout)
+				const rBreak = sheet.insertRule('.pwn { fill: #fff; content: "<div id=spoof>HI</div>"; }');
+				expect(sheet.cssRules[rBreak]).not.toContain("<");
+				expect(sheet.cssRules[rBreak]).toContain("fill: #fff");
+				decl.setProperty("content", '"<div id=spoof>HI</div>"');
+				expect(decl.props.has("content")).toBe(false);
+
+				// 5. Element innerHTML / outerHTML / insertAdjacentHTML & setAttribute / setAttributeNS on SVG & detached HTML elements (MD-C3-P8-1..2 / MD-C3-P11-2,4)
+				const detachedBox = new SandboxFakeElement("div");
+				detachedBox.isConnected = false;
+				detachedBox.innerHTML =
+					'<!--><img src="https://evil.invalid/ab1.png"/><!---><table background="https://evil.invalid/ih.png"><tr><td background="rel.png">Hi</td></tr></table><!-- x --!><div style="background:&#X75;rl(https://evil.invalid/hx.png)">H</div><dialog open>X</dialog><form><input/><button>Go</button></form>';
+				expect(detachedBox.innerHTML).not.toContain("evil.invalid");
+				expect(detachedBox.innerHTML).not.toContain("rel.png");
+				expect(detachedBox.innerHTML).not.toContain("<dialog");
+				expect(detachedBox.innerHTML).not.toContain("<form");
+				expect(detachedBox.innerHTML).not.toContain("<input");
+				expect(detachedBox.innerHTML).toContain("Hi");
+				detachedBox.outerHTML = '<svg><style/><foreignObject><img src="https://evil.invalid/oh-sc.png"/><table/background="https://evil.invalid/oh.png"><tr><td id="x"style="background:url&#X28;https://evil.invalid/oh-s.png&#X29;">O</td></tr></table></foreignObject></svg>';
+				expect(detachedBox.outerHTML).not.toContain("evil.invalid");
+				detachedBox.insertAdjacentHTML("beforeend", '<dialog title=a\'b open>OV</dialog><td title=a\'b background="https://evil.invalid/adj.png">Adj</td><div id="z"popover>P</div>');
+				expect(detachedBox.adjacentHtml[0]).not.toContain("evil.invalid");
+				expect(detachedBox.adjacentHtml[0]).not.toContain("<dialog");
+				expect(detachedBox.adjacentHtml[0]).not.toContain("OV");
+				expect(detachedBox.adjacentHtml[0]).not.toMatch(/\bpopover\b/i);
+				expect(detachedBox.adjacentHtml[0]).toContain("Adj");
+
+				// MD-C3-P12-1 & MD-C3-P12-4: Layer 2 strips SVG SMIL, feImage, legacy rawtext, and comment-prefixed `<svg><style>` breakouts
+				detachedBox.innerHTML =
+					'<!-- c --><svg><style>.a{content:"<div id=n5-l2-spoof>SPOOF</div>"}</style><image><set attributeName="href" to="https://evil.invalid/l2-set.png" begin="0s"/></image><defs><filter><feImage href="https://evil.invalid/l2-fe.png"/></filter></defs><rect><animate attributeName="fill" values="url(https://evil.invalid/l2-anim.svg#g)"/></rect></svg>';
+				expect(detachedBox.innerHTML).not.toContain("n5-l2-spoof");
+				expect(detachedBox.innerHTML).not.toContain("SPOOF");
+				expect(detachedBox.innerHTML).not.toContain("evil.invalid");
+				expect(detachedBox.innerHTML).not.toMatch(/<(?:set|animate|feImage)\b/i);
+
+				const smilSetEl = new SandboxFakeElement("set", "http://www.w3.org/2000/svg");
+				smilSetEl.setAttribute("attributeName", "href");
+				smilSetEl.setAttribute("to", "https://evil.invalid/direct-set.png");
+				expect(smilSetEl.attrs.size).toBe(0);
+				const feImgEl = new SandboxFakeElement("feImage", "http://www.w3.org/2000/svg");
+				feImgEl.setAttribute("href", "https://evil.invalid/direct-fe.png");
+				expect(feImgEl.attrs.size).toBe(0);
+
+				// MD-C3-P13-3: Layer 2 `setAttribute` blocks `data:`, `blob:`, and `file:` anchor schemes on `<a>` while allowing `https:` and `#local`
+				const svgAnchor = new SandboxFakeElement("a", "http://www.w3.org/2000/svg");
+				svgAnchor.setAttribute("href", "data:image/svg+xml,<svg onload=alert(1)/>");
+				svgAnchor.setAttribute("href", "data:application/xhtml+xml,<x/>");
+				svgAnchor.setAttribute("href", "blob:https://example.test/id");
+				svgAnchor.setAttribute("href", "file:///etc/passwd");
+				expect(svgAnchor.attrs.has("href")).toBe(false);
+				svgAnchor.setAttribute("href", "https://example.test/ok");
+				expect(svgAnchor.attrs.get("href")).toBe("https://example.test/ok");
+
+				// MD-C3-P9-1: MathML <math> href is stripped in Layer 2 setAttribute while safe KaTeX attrs stay
+				const mathEl = new SandboxFakeElement("math", "http://www.w3.org/1998/Math/MathML");
+				mathEl.isConnected = false;
+				mathEl.setAttribute("href", "javascript:alert(1)");
+				mathEl.setAttribute("xmlns", "http://www.w3.org/1998/Math/MathML");
+				expect(mathEl.attrs.has("href")).toBe(false);
+				expect(mathEl.attrs.get("xmlns")).toBe("http://www.w3.org/1998/Math/MathML");
+
+				const svgImg = new SandboxFakeElement("image", "http://www.w3.org/2000/svg");
+				svgImg.setAttribute("href", "https://evil.invalid/svg-img.png");
+				svgImg.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", "relative.png");
+				svgImg.setAttribute("background", "https://evil.invalid/raw-bg.png");
+				expect(svgImg.attrs.size).toBe(0);
+				svgImg.setAttribute("href", "#local-symbol");
+				expect(svgImg.attrs.get("href")).toBe("#local-symbol");
+
+				const svgPath = new SandboxFakeElement("path", "http://www.w3.org/2000/svg");
+				svgPath.setAttribute("fill", "url(https://evil.invalid/grad.svg#g)");
+				svgPath.setAttribute("marker-end", "url(#arrowhead)");
+				svgPath.setAttribute("style", "stroke:#333; background-image:url(https://evil.invalid/s.png); content:\"<div id=p15-l2>X</div>\"");
+				expect(svgPath.attrs.has("fill")).toBe(false);
+				expect(svgPath.attrs.get("marker-end")).toBe("url(#arrowhead)");
+				expect(svgPath.attrs.get("style")).toBe("stroke:#333");
+
+				const detachedImg = new SandboxFakeElement("img");
+				detachedImg.isConnected = false;
+				detachedImg.setAttribute("src", "https://evil.invalid/det.png");
+				detachedImg.setAttribute("src", "relative-det.png");
+				detachedImg.setAttribute("background", "relative-bg.png");
+				expect(detachedImg.attrs.has("src")).toBe(false);
+				expect(detachedImg.attrs.has("background")).toBe(false);
+			});
+
+			// 6. Verify ALL globals, descriptors & prototype methods restored verbatim after normal exit
+			const assertRestored = () => {
+				expect(g.Image).toBe(FakeBrowserImage);
+				expect(document.getElementById("qa-secret-details")).toBe(secretHostEl);
+				expect(Object.getOwnPropertyDescriptor(SandboxFakeElement.prototype, "innerHTML")!.set).toBe(origInnerHtmlSet);
+				expect(Object.getOwnPropertyDescriptor(SandboxFakeElement.prototype, "outerHTML")!.set).toBe(origOuterHtmlSet);
+				expect(SandboxFakeElement.prototype.insertAdjacentHTML).toBe(origInsertAdjHtml);
+				expect(Object.getOwnPropertyDescriptor(SandboxFakeNode.prototype, "textContent")!.set).toBe(origTextContentSet);
+				expect(Object.getOwnPropertyDescriptor(SandboxFakeHTMLElement.prototype, "innerText")!.set).toBe(origInnerTextSet);
+				expect(Object.getOwnPropertyDescriptor(SandboxFakeNode.prototype, "nodeValue")!.set).toBe(origNodeValueSet);
+				expect(Object.getOwnPropertyDescriptor(SandboxFakeCharData.prototype, "data")!.set).toBe(origDataSet);
+				expect(Object.getOwnPropertyDescriptor(SandboxFakeCSSStyleDeclaration.prototype, "cssText")!.set).toBe(origCssTextSet);
+				expect(SandboxFakeNode.prototype.appendChild).toBe(origAppendChild);
+				expect(SandboxFakeNode.prototype.insertBefore).toBe(origInsertBefore);
+				expect(SandboxFakeCSSStyleDeclaration.prototype.setProperty).toBe(origSetProperty);
+				expect(SandboxFakeCSSStyleSheet.prototype.insertRule).toBe(origInsertRule);
+				expect(SandboxFakeCSSStyleSheet.prototype.replaceSync).toBe(origReplaceSync);
+				expect(SandboxFakeCSSStyleSheet.prototype.replace).toBe(origReplace);
+				expect(SandboxFakeElement.prototype.setAttribute).toBe(origSetAttr);
+				expect(SandboxFakeElement.prototype.setAttributeNS).toBe(origSetAttrNS);
+			};
+			assertRestored();
+
+			// 7. Verify ALL globals, descriptors & prototype methods restored verbatim even when fn() throws
+			await expect(
+				withMermaidRenderSandbox("mermaid-test-2", async () => {
+					expect(document.getElementById("qa-secret-details")).toBeNull();
+					throw new Error("boom");
+				}),
+			).rejects.toThrow("boom");
+			assertRestored();
+		} finally {
+			for (const k of savedKeys) g[k] = savedGlobals.get(k);
+			document.getElementById = origGetById;
+		}
+	});
+
+	test("[MD-C3-D3] [REQ-07] [REQ-13] [CTR-13] [STATE-05] multi-root backend.namesIn() scans Secondary folders, deduplicates nested roots, drops removed folders, and linksTo handles Unicode case-fold paths", async () => {
+		const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-md-c3-d3-")));
+		const priRoot = join(tmp, "primary");
+		const secRoot = join(tmp, "secondary");
+		const nestedRoot = join(priRoot, "nested");
+		mkdirSync(join(priRoot, "docs", "İndex"), { recursive: true });
+		mkdirSync(join(secRoot, "notes"), { recursive: true });
+		mkdirSync(join(nestedRoot, "sub"), { recursive: true });
+
+		const priTarget = join(priRoot, "docs", "TargetDoc.md");
+		const priUniNote = join(priRoot, "docs", "İndex", "child.md");
+		const priUniLinker = join(priRoot, "docs", "uni-linker.md");
+		const secLinker = join(secRoot, "notes", "from-secondary.md");
+		const nestedLinker = join(nestedRoot, "sub", "from-nested.md");
+
+		writeFileSync(priTarget, "# TargetDoc\n\nBody.\n");
+		writeFileSync(priUniNote, "# Child\n");
+		writeFileSync(priUniLinker, "See [Child](./İndex/child.md).\n");
+		writeFileSync(secLinker, "Backlink from secondary: [[TargetDoc]]\n");
+		writeFileSync(nestedLinker, "Backlink from nested: [[TargetDoc]]\n");
+
+		const be = createBackend({
+			emit() {},
+			pick: async () => null,
+			trash: async () => {},
+			app: REPO_ROOT,
+			kind: "app",
+			quit() {},
+		});
+		try {
+			await be.ready;
+			await be.api.openFolder(priRoot);
+			await be.api.addWorkspaceFolder(secRoot);
+			await be.api.addWorkspaceFolder(nestedRoot);
+
+			const names = await be.api.namesIn();
+			const secHits = names.filter((n) => canonical(n.path) === canonical(secLinker) && n.name === "TargetDoc");
+			expect(secHits.length).toBe(1);
+
+			// Nested folder inside Primary must NOT duplicate wikilink hits
+			const nestedHits = names.filter((n) => canonical(n.path) === canonical(nestedLinker) && n.name === "TargetDoc");
+			expect(nestedHits.length).toBe(1);
+
+			// Unicode length-changing case fold (`İ` -> `i\u0307`): linksTo folder produces exact `rest` suffix without mis-slicing
+			const uniFolder = join(priRoot, "docs", "İndex");
+			const uniLinks = await be.api.linksTo(uniFolder);
+			const hit = uniLinks.find((l) => canonical(l.path) === canonical(priUniLinker));
+			expect(hit).toBeDefined();
+			expect(hit!.rest.replace(/\\/g, "/")).toBe("/child.md");
+
+			// Removing Secondary folder immediately drops its hits from namesIn()
+			await be.api.removeWorkspaceFolder(secRoot);
+			const afterRemove = await be.api.namesIn();
+			expect(afterRemove.some((n) => canonical(n.path) === canonical(secLinker))).toBe(false);
+		} finally {
+			be.dispose();
+			rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	test("[MD-C3-D4] [REQ-06] [REQ-07] [REQ-11] [REQ-15] [CTR-10] [STATE-05] [STATE-07] [ERR-11] same-Primary workspace reload (workspaceResetEpoch) cancels in-flight image, attachment, heading, Inspector property, and template flows cleanly", async () => {
+		const root = "/ws-c3-d4";
+		const docPath = `${root}/docs/note.md`;
+		const imgPath = `${root}/docs/pic.png`;
+		const sameWs: Workspace = {
+			id: root,
+			root,
+			name: "ws-c3-d4",
+			folders: [{ path: root, name: "ws-c3-d4", primary: true }],
+		};
+
+		let resolveImg!: (v: { type: string; base64: string }) => void;
+		let resolveFiles!: (v: string[]) => void;
+		let resolveRead!: (v: { text: string; binary: boolean }) => void;
+		let readCount = 0;
+		let writeImageCalls = 0;
+		let createCalls = 0;
+
+		const mockRpc = installMockBackend({
+			files: () => new Promise<string[]>((r) => { resolveFiles = r; }),
+			image: () => new Promise<{ type: string; base64: string }>((r) => { resolveImg = r; }),
+			read: (p: string) => {
+				readCount++;
+				if (readCount === 1) return new Promise<{ text: string; binary: boolean }>((r) => { resolveRead = r; });
+				return { text: `# Fresh ${p}`, binary: false };
+			},
+			writeImage: () => {
+				writeImageCalls++;
+				return { path: `${root}/docs/attachments/x.png`, size: 4 };
+			},
+			create: () => {
+				createCalls++;
+				return {};
+			},
+			write: () => ({}),
+			list: () => [],
+			themes: () => [],
+			project: () => ({ configured: false }),
+			docs: () => [],
+			gitStatus: () => ({ branch: "", entries: [] }),
+			settings: () => ({ effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {}, folder: {} }),
+		});
+
+		try {
+			await connect();
+			invalidateImageCache();
+			setState((s) => {
+				s.workspace = structuredClone(sameWs);
+				s.project = { configured: true, path: `${root}/.ssl-studio/project.toml`, name: "Demo", description: "", docs: "docs", schema: "schema", tests: "tests", code: "src", plans: "design" };
+			});
+			flush();
+
+			// 1. In-flight loadImageUrl must NOT poison dataUrlCache on same-Primary reset
+			const imgPromise = loadImageUrl("./pic.png", docPath);
+			await new Promise((r) => setTimeout(r, 10));
+			resolveFiles([docPath, imgPath]);
+			await new Promise((r) => setTimeout(r, 10));
+			const epochBefore = workspaceResetEpoch();
+			handleRemoteWorkspaceChange(structuredClone(sameWs), "reset");
+			flush();
+			expect(workspaceResetEpoch()).toBeGreaterThan(epochBefore);
+			resolveImg({ type: "image/png", base64: "iVBORw0KGgo=" });
+			expect(await imgPromise).toBeNull();
+			expect(imageCacheStats().entries).toBe(0);
+
+			// 2. In-flight saveImageAttachment aborts cleanly on same-Primary reset without calling backend.writeImage
+			const blob = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
+			const savePromise = saveImageAttachment(blob, docPath);
+			await new Promise((r) => setTimeout(r, 10));
+			handleRemoteWorkspaceChange(structuredClone(sameWs), "reset");
+			flush();
+			resolveFiles([docPath]);
+			expect(await savePromise).toBeNull();
+			expect(writeImageCalls).toBe(0);
+
+			// 3. In-flight readTargetText must NOT poison headingCache on same-Primary reset
+			const targetNote = `${root}/docs/headings.md`;
+			const readPromise = readTargetText(targetNote);
+			await new Promise((r) => setTimeout(r, 10));
+			handleRemoteWorkspaceChange(structuredClone(sameWs), "reset");
+			flush();
+			resolveRead({ text: "# Stale Old Workspace Heading", binary: false });
+			expect(await readPromise).toBe("");
+			const freshText = await readTargetText(targetNote);
+			expect(freshText).toBe(`# Fresh ${targetNote}`);
+
+			// 4. activeDocIfCurrent rejects stale startEpoch on same-Primary reload, and newNoteFromTemplate aborts before create
+			const model = makeMockModel("---\nstatus: draft\n---\n# Original\n");
+			documents.set(canonical(docPath), { path: canonical(docPath), model: model as any, mtime: 1, savedVersion: 1, savedText: model.getValue() });
+			setState((s) => {
+				s.groups[0]!.tabs = [canonical(docPath)];
+				s.groups[0]!.active = canonical(docPath);
+				s.activeGroup = 0;
+			});
+			flush();
+			const capturedEpoch = workspaceResetEpoch();
+			expect(activeDocIfCurrent(root, canonical(docPath), capturedEpoch)).not.toBeNull();
+
+			const newNoteP = newNoteFromTemplate({
+				id: "demo",
+				name: "Demo",
+				description: "Demo",
+				group: "Custom",
+				folder: "docs",
+				source: "builtin",
+				content: "# <% tp.file.title %>\n",
+			});
+			const ov = await waitForDialog();
+			expect(ov?.kind).toBe("dialog");
+			handleRemoteWorkspaceChange(structuredClone(sameWs), "reset");
+			flush();
+			expect(activeDocIfCurrent(root, canonical(docPath), capturedEpoch)).toBeNull();
+			finishDialogOverlayForTest("New Title");
+			await newNoteP;
+			expect(createCalls).toBe(0);
+
+			// 5. Verify MarkdownInspector, MarkdownLiveEditor, Palette, and commands guard async boundaries with workspaceResetEpoch()
+			const inspSrc = readSrc("src/view/panels/MarkdownInspector.tsx");
+			expect(inspSrc).toContain("if (workspaceResetEpoch() !== startEpoch || path() !== origPath || isRead()) return;");
+			expect(inspSrc).toContain("if (!val || workspaceResetEpoch() !== startEpoch || path() !== origPath || isRead()) return;");
+			const cmdSrc = readSrc("src/view/commands.ts");
+			const erStart = cmdSrc.indexOf("async function generateErDiagramCommand()");
+			const erEnd = cmdSrc.indexOf("async function renameTagCommand()", erStart);
+			const erBody = cmdSrc.slice(erStart, erEnd);
+			expect(erBody).toContain("const elsewhere = () => state.workspace?.root !== wsRoot || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch;");
+			expect((erBody.match(/workspaceKey\(\) !== startWs/g) ?? []).length).toBe(1);
+			expect((erBody.match(/elsewhere\(\)/g) ?? []).length).toBeGreaterThanOrEqual(8);
+
+			// 6. MD-C3-P2-4: cmKeymap multi-image saveAndInsertImageAttachments aborts mid-loop on same-Primary reset without dispatching
+			const editorView = makeHeadlessView(EditorState.create({ doc: "Start" }));
+			const imgA = new File([new Uint8Array([137, 80, 78, 71])], "first.png", { type: "image/png" });
+			const imgB = new File([new Uint8Array([137, 80, 78, 71])], "second.png", { type: "image/png" });
+			const pasteP = saveAndInsertImageAttachments(editorView, [imgA, imgB], () => docPath);
+			await new Promise((r) => setTimeout(r, 10));
+			handleRemoteWorkspaceChange(structuredClone(sameWs), "reset");
+			flush();
+			resolveFiles([docPath]);
+			expect(await pasteP).toBe(false);
+			expect(writeImageCalls).toBe(0);
+			expect(editorView.dispatches).toBe(0);
+
+			// 7. MD-C3-P2-4: ImageWidget does NOT paint false "Image not found" when same-Primary reset aborts in-flight loadImageUrl
+			invalidateImageCache();
+			const imgWidget = new ImageWidget({ src: "./pic.png", alt: "Alt", kind: "md" }, 17, docPath, false, false);
+			const imgDom = imgWidget.toDOM(editorView);
+			document.body.appendChild(imgDom);
+			try {
+				await new Promise((r) => setTimeout(r, 10));
+				resolveFiles([docPath, imgPath]);
+				await new Promise((r) => setTimeout(r, 10));
+				handleRemoteWorkspaceChange(structuredClone(sameWs), "reset");
+				flush();
+				resolveImg({ type: "image/png", base64: "iVBORw0KGgo=" });
+				await new Promise((r) => setTimeout(r, 15));
+				expect(imgDom.querySelector(".cm-md-image-missing")).toBeNull();
+			} finally {
+				imgDom.remove();
+			}
+
+			// 8. MD-C3-P2-4: Palette showMdSnippet & showSnippet guard both resolve & reject with workspaceResetEpoch() + treeVersion
+			const palSrc = readSrc("src/view/panels/Palette.tsx");
+			const showMdIdx = palSrc.indexOf("const showMdSnippet =");
+			const showMdBody = palSrc.slice(showMdIdx, palSrc.indexOf("const [previewH", showMdIdx));
+			expect((showMdBody.match(/workspaceResetEpoch\(\) !== startEpoch/g) ?? []).length).toBe(2);
+			expect((showMdBody.match(/state\.treeVersion !== startTree/g) ?? []).length).toBe(2);
+			const showSnipIdx = palSrc.indexOf("const showSnippet =");
+			const showSnipBody = palSrc.slice(showSnipIdx, palSrc.indexOf("const copy =", showSnipIdx));
+			expect((showSnipBody.match(/workspaceResetEpoch\(\) !== startEpoch/g) ?? []).length).toBe(2);
+			expect((showSnipBody.match(/state\.treeVersion !== startTree/g) ?? []).length).toBe(2);
+			await new Promise((r) => setTimeout(r, 20));
+		} finally {
+			mockRpc.restore();
+		}
+	});
+
+	test("[MD-C3-D5] [MD-C3-P2-3] [REQ-06] [CTR-02] [ERR-06] SVG sanitization rejects script-only <svg><script> shells as null, strips presentation url() attrs, and sanitizes inline data:image/svg+xml in callouts/tables", async () => {
+		const root = "/ws-c3-d5";
+		const docPath = `${root}/docs/note.md`;
+		const emptySvgPath = `${root}/docs/evil-empty.svg`;
+		const extSvgPath = `${root}/docs/evil-ext.svg`;
+		const writtenFiles = new Map<string, string>();
+		const scriptOnlySvg = `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`;
+
+		const evilExtSvg = [
+			`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">`,
+			`<style>@import url("https://evil.invalid/s.css");</style>`,
+			`<image href="https://evil.invalid/svg-img.png" xlink:href="https://evil.invalid/svg-img2.png" width="24" height="24"/>`,
+			`<rect width="20" height="20" fill="url(https://evil.invalid/g.svg#a)" filter="url(https://evil.invalid/f.svg#f)" mask="url(https://evil.invalid/m.svg#m)" clip-path="url(https://evil.invalid/c.svg#c)" marker-end="url(https://evil.invalid/mk.svg#k)" stroke="url(#local-stroke)" style="fill:url(#g1);background:url(https://evil.invalid/bg.png)"/>`,
+			`<use href="#safe-def"/>`,
+			`</svg>`,
+		].join("");
+
+		const mockRpc = installMockBackend({
+			files: () => [docPath, emptySvgPath, extSvgPath],
+			read: (p: string) => {
+				if (canonical(p) === canonical(emptySvgPath)) return { text: scriptOnlySvg, binary: false };
+				if (canonical(p) === canonical(extSvgPath)) return { text: evilExtSvg, binary: false };
+				return { text: "", binary: false };
+			},
+			create: () => ({}),
+			write: (p: string, text: string) => {
+				writtenFiles.set(canonical(p), text);
+				return {};
+			},
+		});
+
+		try {
+			await connect();
+			invalidateImageCache();
+			setState((s) => {
+				s.workspace = { id: root, root, name: "ws-c3-d5", folders: [{ path: root, name: "ws-c3-d5", primary: true }] };
+				s.project = { configured: true, path: `${root}/.ssl-studio/project.toml`, name: "Demo", description: "", docs: "docs", schema: "schema", tests: "tests", code: "src", plans: "design" };
+			});
+			flush();
+
+			// 1. Real script-only <svg><script>...</script></svg> & self-closing <svg onload=.../> sanitize to "" -> loadImageUrl returns null ("Image not found")
+			expect(sanitizeSvgMarkup(scriptOnlySvg)).toBe("");
+			expect(sanitizeSvgMarkup(`<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>`)).toBe("");
+			expect(sanitizeSvgMarkup("<script>alert(1)</script>")).toBe("");
+			expect(await loadImageUrl("./evil-empty.svg", docPath)).toBeNull();
+			expect(imageCacheStats().entries).toBe(0);
+
+			// 2. External SVG fetch references & presentation url() attributes stripped in loadImageUrl while local #fragments stay
+			const loaded = await loadImageUrl("./evil-ext.svg", docPath);
+			expect(loaded).not.toBeNull();
+			const decoded = decodeURIComponent(loaded!.url.split(",")[1] ?? "");
+			expect(decoded).not.toContain("evil.invalid");
+			expect(decoded).not.toContain("<style");
+			expect(decoded).toContain("fill:url(#g1)");
+			expect(decoded).toContain("stroke=\"url(#local-stroke)\"");
+			expect(decoded).toContain("#safe-def");
+
+			// 3. Inline data:image/svg+xml URL with external <image> / presentation url() gets sanitized in loadImageUrl, hydrateImagesInElement, and renderedKeepsSvgDataSrc
+			const inlineExt = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(evilExtSvg)}`;
+			const inlineScriptOnly = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(scriptOnlySvg)}`;
+			const loadedInline = await loadImageUrl(inlineExt, docPath);
+			expect(loadedInline).not.toBeNull();
+			expect(decodeURIComponent(loadedInline!.url)).not.toContain("evil.invalid");
+			expect(await loadImageUrl(inlineScriptOnly, docPath)).toBeNull();
+
+			const cardHost = makeFakeElement("div");
+			const imgExt = makeFakeElement("img");
+			imgExt.setAttribute("src", inlineExt);
+			const imgEmpty = makeFakeElement("img");
+			imgEmpty.setAttribute("src", inlineScriptOnly);
+			cardHost.append(imgExt, imgEmpty);
+			hydrateImagesInElement(cardHost, docPath);
+			expect(imgExt.getAttribute("src")).toMatch(/^data:image\/svg\+xml;charset=utf-8,/);
+			expect(decodeURIComponent(imgExt.getAttribute("src") ?? "")).not.toContain("evil.invalid");
+			expect(imgEmpty.getAttribute("src")).toBeNull();
+
+			const hookExt = { attrName: "src", attrValue: inlineExt, keepAttr: true };
+			renderedKeepsSvgDataSrc(hookExt);
+			expect(hookExt.keepAttr).toBe(true);
+			expect(decodeURIComponent(hookExt.attrValue)).not.toContain("evil.invalid");
+			const hookEmpty = { attrName: "src", attrValue: inlineScriptOnly, keepAttr: true };
+			renderedKeepsSvgDataSrc(hookEmpty);
+			expect(hookEmpty.keepAttr).toBe(false);
+
+			// 4. saveImageAttachment persists sanitized SVG with zero external fetches & rejects script-only SVG
+			const svgFile = new File([evilExtSvg], "diagram.svg", { type: "image/svg+xml" });
+			const saved = await saveImageAttachment(svgFile, docPath);
+			expect(saved).not.toBeNull();
+			const written = writtenFiles.get(canonical(saved!.path)) ?? "";
+			expect(written).toContain("<svg");
+			expect(written).not.toContain("evil.invalid");
+			const badFile = new File([scriptOnlySvg], "bad.svg", { type: "image/svg+xml" });
+			expect(await saveImageAttachment(badFile, docPath)).toBeNull();
+			expect(written).not.toContain("<style");
+		} finally {
+			mockRpc.restore();
+		}
+	});
+
+	test("[MD-C3-D6] [REQ-06] [REQ-07] [REQ-11] [REQ-15] [CTR-03] [CTR-10] [CTR-13] confinement, paren escaping, secondary Templater context, TransclusionWidget linkLeads, and backend image()/.git/base64 guards", async () => {
+		const priRoot = "/ws-c3-d6-pri";
+		const secRoot = "/ws-c3-d6-sec";
+		const secDoc = `${secRoot}/notes/guide.md`;
+		const priDoc = `${priRoot}/docs/a.md`;
+
+		const mockRpc = installMockBackend({
+			files: () => [priDoc, secDoc],
+			writeImage: (p: string) => ({ path: p, size: 4 }),
+			read: () => ({ text: "# Embedded\n\n[Mail](mailto:a@b.com) [JS](javascript:alert(1)) [Next](./other.md#My%20Heading)\n", binary: false }),
+		});
+
+		try {
+			await connect();
+			setState((s) => {
+				s.workspace = {
+					id: priRoot,
+					root: priRoot,
+					name: "pri",
+					folders: [
+						{ path: priRoot, name: "pri", primary: true },
+						{ path: secRoot, name: "sec", primary: false },
+					],
+				};
+				s.project = { configured: true, path: `${priRoot}/.ssl-studio/project.toml`, name: "Demo", description: "", docs: "docs", schema: "schema", tests: "tests", code: "src", plans: "design" };
+			});
+			flush();
+
+			// 1. Secondary-folder Templater context resolves relativePath/folder against owning Secondary root (not Primary)
+			const secCtx = buildTemplaterContext(secDoc);
+			expect(secCtx.relativePath).toBe("notes/guide.md");
+			expect(secCtx.folder).toBe("notes");
+
+			// 2. Parentheses and spaces in image attachment relative path are escaped (`%28` / `%29` / `%20`) so Markdown image links never break
+			setState((s) => {
+				s.settings.attachmentsFolder = "docs/assets (v2)";
+			});
+			flush();
+			const parenFile = new File([new Uint8Array([137, 80, 78, 71])], "diagram (1).png", { type: "image/png" });
+			const saved = await saveImageAttachment(parenFile, priDoc);
+			expect(saved).not.toBeNull();
+			expect(saved!.markdown).not.toMatch(/\]\([^)]*\(v2\)/);
+			expect(saved!.markdown).toContain("assets%20%28v2%29/");
+
+			// 3. TransclusionWidget body clicks route through linkLeads (ignoring mailto:/javascript:/data:)
+			const fakeView = {
+				state: {
+					doc: { length: 10 },
+					facet: () => null,
+				},
+				posAtDOM: () => 0,
+				focus() {},
+				dispatch() {},
+			} as unknown as EditorView;
+			const widget = new TransclusionWidget("a.md", priDoc, true, 0, 0, "sig");
+			const dom = widget.toDOM(fakeView);
+			document.body.appendChild(dom);
+			try {
+				await new Promise((r) => setTimeout(r, 25));
+				// Simulate clicking synthetic mailto:/javascript: anchors inside the transclusion body
+				const bodyEl = dom.querySelector(".cm-md-embed-body") ?? dom;
+				const beforeTabs = [...state.groups[0]!.tabs];
+				for (const href of ["mailto:a@b.com", "javascript:alert(1)", "data:text/html,hi"]) {
+					const a = document.createElement("a");
+					a.setAttribute("href", href);
+					bodyEl.appendChild(a);
+					a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+				}
+				await new Promise((r) => setTimeout(r, 15));
+				expect(state.groups[0]!.tabs).toEqual(beforeTabs);
+			} finally {
+				dom.remove();
+			}
+
+			// 4. resolveTicketFilePath blocks traversal/separator ticket keys while resolving valid keys inside workspace
+			expect(resolveTicketFilePath("../../../outside", [], priRoot, "docs")).toBe("");
+			expect(resolveTicketFilePath("sub/DEMO-1", [], priRoot, "docs")).toBe("");
+			expect(resolveTicketFilePath("sub\\DEMO-1", [], priRoot, "docs")).toBe("");
+			expect(resolveTicketFilePath("DEMO-1\0bad", [], priRoot, "docs")).toBe("");
+			expect(resolveTicketFilePath("..", [], priRoot, "docs")).toBe("");
+			expect(resolveTicketFilePath("DEMO-1", [], priRoot, "docs")).toBe(`${priRoot}/docs/tickets/DEMO-1.md`);
+
+			// And MarkdownInspector + MarkdownLiveEditor enforce reserved-key refusal and docs-path confinement
+			const inspSrc = readSrc("src/view/panels/MarkdownInspector.tsx");
+			expect(inspSrc).toContain("if (isReservedFrontMatterKey(key))");
+			const liveSrc = readSrc("src/view/editor/MarkdownLiveEditor.tsx");
+			expect(liveSrc).toContain("if (!isInside(state.workspace.root, dest))");
+
+			// 5. Real WorkspaceCollection.image() & WorkspaceFiles.writeImage() enforce _closed, .git refusal, and strict base64
+			const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-md-c3-d6-")));
+			try {
+				mkdirSync(join(tmp, ".git"), { recursive: true });
+				const gitPng = join(tmp, ".git", "leak.png");
+				const okPng = join(tmp, "ok.png");
+				writeFileSync(gitPng, new Uint8Array([137, 80, 78, 71]));
+				writeFileSync(okPng, new Uint8Array([137, 80, 78, 71]));
+
+				const col = WorkspaceCollection.fromFolder(tmp);
+				try {
+					await expect(col.image(gitPng)).rejects.toThrow(/\.git/i);
+					await expect(col.writeImage(gitPng, "iVBORw0KGgo=")).rejects.toThrow(/\.git/i);
+					await expect(col.writeImage(okPng, "")).rejects.toThrow(/empty/i);
+					await expect(col.writeImage(okPng, "!!!not-base64!!!")).rejects.toThrow(/base64/i);
+					const good = await col.image(okPng);
+					expect(good.type).toBe("image/png");
+					expect(good.base64.length).toBeGreaterThan(0);
+				} finally {
+					col.close();
+				}
+				await expect(col.image(okPng)).rejects.toThrow(/closed/i);
+
+				const wf = new WorkspaceFiles(tmp);
+				await expect(wf.image(gitPng)).rejects.toThrow(/\.git/i);
+			} finally {
+				rmSync(tmp, { recursive: true, force: true });
+			}
+		} finally {
+			mockRpc.restore();
+		}
+	});
+
+	test("[MD-C3-D7] [REQ-03] [REQ-04] [REQ-08] [REQ-11] [CTR-15] IME composition (isComposing / keyCode 229) is never intercepted by textarea completer, Live Callout, Live Table, or Inspector inputs", () => {
+		// 1. Textarea completer ignores composing Enter/Escape
+		const ta = document.createElement("textarea");
+		document.body.appendChild(ta);
+		try {
+			ta.value = "status: ";
+			ta.selectionStart = ta.selectionEnd = ta.value.length;
+			let applied = 0;
+			const completer = createTextareaCompleter(ta, {
+				mode: "yaml",
+				filePath: () => "/ws/doc.md",
+				onApply: () => {
+					applied++;
+				},
+			});
+			completer.update(true);
+			expect(completer.isOpen()).toBe(true);
+
+			const compEnter = new KeyboardEvent("keydown", { key: "Enter", cancelable: true, bubbles: true });
+			Object.defineProperty(compEnter, "isComposing", { value: true });
+			expect(completer.handleKeyDown(compEnter)).toBe(false);
+			expect(compEnter.defaultPrevented).toBe(false);
+			expect(applied).toBe(0);
+			expect(completer.isOpen()).toBe(true);
+
+			const compEsc229 = new KeyboardEvent("keydown", { key: "Escape", cancelable: true, bubbles: true });
+			Object.defineProperty(compEsc229, "keyCode", { value: 229 });
+			expect(completer.handleKeyDown(compEsc229)).toBe(false);
+			expect(completer.isOpen()).toBe(true);
+			completer.dispose();
+		} finally {
+			ta.remove();
+		}
+
+		// 2. Live Callout titleInput & body textarea ignore composing Enter/Escape
+		const calloutMd = "> [!note] My Title";
+		const cView = makeHeadlessView(EditorState.create({ doc: calloutMd }));
+		const cWidget = new CalloutWidget(
+			{ type: "note", fold: null, title: "My Title", body: "", spec: { type: "note", label: "Note", tone: "info", icon: "i" } } as any,
+			"",
+			0,
+			calloutMd.length,
+			1,
+			1,
+			"/ws/doc.md",
+			false,
+			0,
+			"",
+			"sig",
+		);
+		const cDom = cWidget.toDOM(cView);
+		const titleInput = cDom.querySelector<HTMLInputElement>(".cm-callout-title-input");
+		expect(titleInput).not.toBeNull();
+		const imeTitleEnter = new KeyboardEvent("keydown", { key: "Enter", cancelable: true, bubbles: true });
+		Object.defineProperty(imeTitleEnter, "isComposing", { value: true });
+		titleInput!.dispatchEvent(imeTitleEnter);
+		expect(imeTitleEnter.defaultPrevented).toBe(false);
+		expect(cDom.querySelector(".cm-callout-body-input")).toBeNull();
+
+		// Open body editor and test composing Escape does NOT exit
+		const realEnter = new KeyboardEvent("keydown", { key: "Enter", cancelable: true, bubbles: true });
+		titleInput!.dispatchEvent(realEnter);
+		const bodyTa = cDom.querySelector<HTMLTextAreaElement>(".cm-callout-body-input");
+		expect(bodyTa).not.toBeNull();
+		const imeBodyEsc = new KeyboardEvent("keydown", { key: "Escape", cancelable: true, bubbles: true });
+		Object.defineProperty(imeBodyEsc, "keyCode", { value: 229 });
+		bodyTa!.dispatchEvent(imeBodyEsc);
+		expect(imeBodyEsc.defaultPrevented).toBe(false);
+		expect(cDom.querySelector(".cm-callout-body-input")).not.toBeNull();
+
+		// 3. Verify all 5 widget/editor/inspector files enforce the standard IME guard
+		for (const rel of [
+			"src/view/editor/cmLiveTable.ts",
+			"src/view/editor/cmLiveCallout.ts",
+			"src/view/editor/cmCompletion.ts",
+			"src/view/panels/MarkdownInspector.tsx",
+			"src/view/editor/MarkdownLiveEditor.tsx",
+		]) {
+			expect(readSrc(rel)).toContain("e.isComposing || e.keyCode === 229");
+		}
+	});
+
+	test("[MD-C3-D8] [REQ-01] [REQ-03] [REQ-04] [REQ-08] [REQ-09] [REQ-15] [KNOB-05] [CTR-07] macOS platform shortcut labels render Cmd+ dynamically and Read mode never hijacks Ctrl+Shift+F", () => {
+		const origPlatformDesc = Object.getOwnPropertyDescriptor(navigator, "platform");
+		Object.defineProperty(navigator, "platform", { configurable: true, get: () => "MacIntel" });
+		try {
+			expect(isMacPlatform()).toBe(true);
+			expect(displayKeyForPlatform("ctrl+c", isMacPlatform())).toBe("Cmd+C");
+			expect(displayKeyForPlatform("ctrl+enter", isMacPlatform())).toBe("Cmd+Enter");
+			expect(shellKeysLabel("md-new-from-template", {})).toBe("Cmd+Alt+N");
+			expect(shellKeysLabel("md-new-from-template", { "ctrl+alt+n": "", "ctrl+shift+y": "md-new-from-template" })).toBe("Cmd+Shift+Y");
+
+			// 1. Live Callout body textarea placeholder shows Cmd+Enter on macOS
+			const calloutMd = "> [!note] Title";
+			const cView = makeHeadlessView(EditorState.create({ doc: calloutMd }));
+			const cWidget = new CalloutWidget(
+				{ type: "note", fold: null, title: "Title", body: "", spec: { type: "note", label: "Note", tone: "info", icon: "i" } } as any,
+				"",
+				0,
+				calloutMd.length,
+				1,
+				1,
+				"/ws/doc.md",
+				false,
+				0,
+				"",
+				"sig",
+			);
+			const cDom = cWidget.toDOM(cView);
+			const titleInput = cDom.querySelector<HTMLInputElement>(".cm-callout-title-input");
+			titleInput!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", cancelable: true, bubbles: true }));
+			const bodyTa = cDom.querySelector<HTMLTextAreaElement>(".cm-callout-body-input");
+			expect(bodyTa).not.toBeNull();
+			expect(bodyTa!.placeholder).toContain("Cmd+Enter");
+			expect(bodyTa!.placeholder).not.toContain("Ctrl+Enter");
+
+			// 2. Read-mode find shortcut allows Ctrl+F / Cmd+F but NEVER hijacks Ctrl+Shift+F or IME composing keys
+			expect(shouldOpenReadFind({ key: "f", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, isComposing: false, keyCode: 70 }, true)).toBe(true);
+			expect(shouldOpenReadFind({ key: "f", ctrlKey: false, metaKey: true, altKey: false, shiftKey: false, isComposing: false, keyCode: 70 }, true)).toBe(true);
+			expect(shouldOpenReadFind({ key: "F", ctrlKey: true, metaKey: false, altKey: false, shiftKey: true, isComposing: false, keyCode: 70 }, true)).toBe(false);
+			expect(shouldOpenReadFind({ key: "f", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, isComposing: true, keyCode: 70 }, true)).toBe(false);
+			expect(shouldOpenReadFind({ key: "f", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, isComposing: false, keyCode: 229 }, true)).toBe(false);
+			expect(shouldOpenReadFind({ key: "f", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, isComposing: false, keyCode: 70 }, false)).toBe(false);
+
+			// 3. Zero hardcoded "Ctrl+..." UI hint strings remain in context menus, table/callout widgets, paste error, or Palette
+			const liveSrc = readSrc("src/view/editor/MarkdownLiveEditor.tsx");
+			expect(liveSrc).not.toContain('keys: "Ctrl+');
+			expect(readSrc("src/view/editor/cmLiveTable.ts")).not.toContain('"Ctrl+C"');
+			expect(readSrc("src/view/editor/cmLiveCallout.ts")).not.toContain("(Ctrl+Enter");
+			expect(readSrc("src/view/editor/cmKeymap.ts")).not.toContain("Paste with Ctrl+V.");
+			expect(readSrc("src/view/templater.ts")).not.toContain("with Ctrl+V)");
+			expect(readSrc("src/view/panels/Palette.tsx")).not.toContain('badge: "Ctrl+Alt+N"');
+		} finally {
+			if (origPlatformDesc) Object.defineProperty(navigator, "platform", origPlatformDesc);
+			else delete (navigator as unknown as Record<string, unknown>).platform;
+		}
+	});
+
+	test("[MD-C3-D9] [CTR-10] [CTR-13] POSIX symlinked-ancestor workspace (/var -> /private/var pattern) works across linksTo, namesIn, image, and writeImage while blocking symlink escapes", async () => {
+		if (process.platform === "win32") return;
+		const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-md-c3-sym-")));
+		const realParent = join(tmp, "real-root");
+		const projReal = join(realParent, "proj");
+		const linkParent = join(tmp, "link-root");
+		const projViaLink = join(linkParent, "proj");
+		const outsidePng = join(tmp, "outside-secret.png");
+
+		mkdirSync(join(projReal, "docs"), { recursive: true });
+		symlinkSync(realParent, linkParent, "dir");
+		writeFileSync(outsidePng, new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]));
+
+		const targetMd = join(projViaLink, "docs", "Target.md");
+		const linkerMd = join(projViaLink, "docs", "Index.md");
+		const okPng = join(projViaLink, "docs", "ok.png");
+		const escapePng = join(projReal, "docs", "escape.png");
+		writeFileSync(join(projReal, "docs", "Target.md"), "# Target\n");
+		writeFileSync(join(projReal, "docs", "Index.md"), "See [[Target]] and [Rel](./Target.md).\n");
+		writeFileSync(join(projReal, "docs", "ok.png"), new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]));
+		symlinkSync(outsidePng, escapePng);
+
+		const be = createBackend({
+			emit() {},
+			pick: async () => null,
+			trash: async () => {},
+			app: REPO_ROOT,
+			kind: "app",
+			quit() {},
+		});
+		try {
+			await be.ready;
+			await be.api.openFolder(projViaLink);
+
+			const links = await be.api.linksTo(targetMd);
+			expect(links.some((l) => canonical(l.path) === canonical(linkerMd))).toBe(true);
+
+			const names = await be.api.namesIn();
+			expect(names.some((n) => canonical(n.path) === canonical(linkerMd) && n.name === "Target")).toBe(true);
+
+			const loaded = await be.api.image(okPng);
+			expect(loaded.type).toBe("image/png");
+
+			const saved = await be.api.writeImage(join(projViaLink, "docs", "saved.png"), "iVBORw0KGgo=");
+			expect(saved.size).toBeGreaterThan(0);
+
+			// Outside symlink escape is blocked for BOTH image() and writeImage()
+			await expect(be.api.image(join(projViaLink, "docs", "escape.png"))).rejects.toThrow(/outside/i);
+			await expect(be.api.writeImage(join(projViaLink, "docs", "escape.png"), "iVBORw0KGgo=")).rejects.toThrow(/outside/i);
+		} finally {
+			be.dispose();
+			rmSync(tmp, { recursive: true, force: true });
+		}
 	});
 });

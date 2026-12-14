@@ -4,8 +4,10 @@
 // (docs/features/blocks-view-and-call-graph.md).
 import { describe, expect, test } from "bun:test";
 import { checkTables } from "../src/shared/docTables";
-import { DEFAULT_SETTINGS, type WorkspaceFolder } from "../src/shared/protocol";
+import { DEFAULT_SETTINGS, type DocFile, type WorkspaceFolder } from "../src/shared/protocol";
+import { codeMatchesRef, docsGoverningFile } from "../src/shared/workContext";
 import { isPathInReadOnlyFolder } from "../src/shared/workspaceFile";
+import { findMatchingPlanNodeLine } from "../src/view/plan/assist";
 import {
 	baseIndentOf,
 	buildTree,
@@ -24,6 +26,7 @@ import {
 	extractScriptCalls,
 	foldsOf,
 	formatStaysWithin,
+	hasInlineEditDrifted,
 	indentForDrop,
 	insertionLineFor,
 	keepDepth,
@@ -67,7 +70,10 @@ import {
 	outOfSight,
 	PAN_PX,
 	pictureName,
+	placeEdgeBadge,
+	placeEdgeBadges,
 	reveal,
+	type Rect,
 	secondClick,
 	smoothEdgePath,
 	smoothEdgePoint,
@@ -1274,5 +1280,196 @@ describe("Call Graph — Loading, Pre-Layout Pairwise, Unfold Gate, Canvas & Imp
 		expect(picks.some((p) => "path" in p && p.path === UNRESOLVED)).toBe(false);
 		// Empty graph with no tickets returns empty list cleanly
 		expect(buildImpactPickTargets({ scripts: [], nodes: [], edges: [], topLevel: [] }, [], displayPath)).toEqual([]);
+	});
+});
+
+describe("Cycle 3 Adversarial Pure-Model Ratchets (C3-BG-04, C3-BG-05, C3-BG-08, C3-BG-11)", () => {
+	test("[C3-BG-04][REQ-03][REQ-18][CTR-10][STATE-08] Prototype pollution keys (__proto__, constructor, toString, hasOwnProperty) never leak or throw in parseParamDefaults or formatImpactMarkdown", () => {
+		const lines = [
+			":PROCEDURE ProtoSafe;",
+			"  :PARAMETERS constructor, toString, valueOf, __proto__ := 'safe';",
+			"  :DEFAULT hasOwnProperty, 'own';",
+			":ENDPROC;",
+		];
+		const children: Node[] = [
+			{ key: "stmt:2", kind: "text", start: 2, end: 2, keyword: "PARAMETERS", children: [] },
+			{ key: "stmt:3", kind: "text", start: 3, end: 3, keyword: "DEFAULT", children: [] },
+		];
+		const parsed = parseParamDefaults(lines, children);
+		expect(Object.getPrototypeOf(parsed.defaults)).toBeNull();
+		expect(parsed.params).toEqual(["constructor", "toString", "valueOf", "__proto__"]);
+		expect(parsed.defaults.constructor).toBeUndefined();
+		expect(parsed.defaults.toString).toBeUndefined();
+		expect(parsed.defaults.valueOf).toBeUndefined();
+		expect(parsed.defaults["__proto__"]).toBe("'safe'");
+		expect(parsed.defaults["hasownproperty"]).toBe("'own'");
+		expect(parsed.defaults["hasOwnProperty"]).toBeUndefined();
+		expect(({} as any).polluted).toBeUndefined();
+
+		// formatImpactMarkdown handles prototype-named doc.group and unknown/prototype node kinds without throwing
+		const g = assemble(
+			[
+				{ path: "/ws/src/Proto.ssl", bytes: 200, procedures: [{ name: "constructor", startLine: 1, endLine: 4 }, { name: "__proto__", startLine: 6, endLine: 9 }] },
+			],
+			[{ callee: "/ws/src/Proto.ssl#__proto__", path: "/ws/src/Proto.ssl", line: 2 }],
+		);
+		const base = computeImpactAnalysis(g, ["/ws/src/Proto.ssl#constructor"], 2);
+		const md = formatImpactMarkdown({
+			...base,
+			downstream: base.downstream.map((d) => ({ ...d, kind: "toString" as any })),
+			governingDocs: [
+				{ label: "Proto Doc", group: "constructor", path: "/ws/docs/proto.md", reason: "proto" },
+				{ label: "Own Doc", group: "toString", path: "/ws/docs/own.md", reason: "own" },
+			],
+		});
+		expect(md).toContain("| 1 | Procedure |");
+		expect(md).toContain("| constructor | Proto Doc (proto) |");
+		expect(md).toContain("| toString | Own Doc (own) |");
+		expect(checkTables(md)).toEqual([]);
+	});
+
+	test("[C3-BG-05][REQ-18][KNOB-07][CTR-07] Multi-root custom secondary folder display names match governing docs, ticket refs, and plan node lines", () => {
+		const secFile = "/opt/repos/starlims-core/src/Helpers.ssl";
+		const secRoot = "/opt/repos/starlims-core";
+		const otherFile = "/opt/repos/other-lib/src/Helpers.ssl";
+		const otherRoot = "/opt/repos/other-lib";
+
+		// Custom folder display name `SharedLib` differs from disk basename `starlims-core`
+		expect(codeMatchesRef(secFile, "SharedLib/src/Helpers.ssl", secRoot, "SharedLib/src/Helpers.ssl")).toBe(true);
+		expect(codeMatchesRef(secFile, "SharedLib/src/Helpers", secRoot, "SharedLib/src/Helpers.ssl")).toBe(true);
+		// Must not falsely match another secondary folder with same relative path under a different display name
+		expect(codeMatchesRef(otherFile, "SharedLib/src/Helpers.ssl", otherRoot, "OtherLib/src/Helpers.ssl")).toBe(false);
+
+		const docsList: DocFile[] = [
+			{
+				path: "/ws/app/docs/tickets/TKT-501.md",
+				name: "TKT-501.md",
+				group: "tickets",
+				exists: true,
+				ticket: "TKT-501",
+				title: "SharedLib Refactor",
+				codeRefs: ["SharedLib/src/Helpers.ssl"],
+			} as DocFile,
+		];
+		const govSec = docsGoverningFile(docsList, secFile, secRoot, [], "SharedLib/src/Helpers.ssl");
+		expect(govSec.map((g) => g.file.ticket)).toEqual(["TKT-501"]);
+		const govOther = docsGoverningFile(docsList, otherFile, otherRoot, [], "OtherLib/src/Helpers.ssl");
+		expect(govOther).toEqual([]);
+
+		const planText = JSON.stringify(
+			{
+				version: 1,
+				title: "SharedLib Plan",
+				nodes: [{ id: "n1", kind: "step", text: "Clean helper", ref: "Helpers.CleanCode" }],
+				edges: [],
+				built: { units: [{ name: "CleanCode", script: "SharedLib/src/Helpers.ssl", nodes: ["n1"] }] },
+			},
+			null,
+			2,
+		);
+		expect(findMatchingPlanNodeLine(planText, secFile, "CleanCode", secRoot, "SharedLib/src/Helpers.ssl")).toBeGreaterThan(0);
+	});
+
+	test("[C3-BG-08][REQ-18][CTR-10] formatImpactMarkdown sanitizes newlines and backticks in targetLabel, node names, schema tables, and test scripts", () => {
+		const g = assemble(
+			[
+				{
+					path: "/ws/src/Main.ssl",
+					bytes: 100,
+					procedures: [
+						{ name: "Caller`One\n## Inject", startLine: 1, endLine: 4 },
+						{ name: "Target", startLine: 6, endLine: 9 },
+					],
+				},
+			],
+			[{ callee: "/ws/src/Main.ssl#Target", path: "/ws/src/Main.ssl", line: 2 }],
+		);
+		const base = computeImpactAnalysis(g, ["/ws/src/Main.ssl#Target"], 2);
+		const md = formatImpactMarkdown({
+			...base,
+			targetLabel: "MyTarget\n## Injected Heading\n- spoofed bullet",
+			schemaTables: [{ name: "TBL`ONE\n## FakeTable", path: "docs/schema/T.md\n## EvilPath" }],
+			testScripts: ["tests/Test`One.ssl\n- spoofed test"],
+		});
+		const lines = md.split("\n");
+		expect(lines[0]).toBe("## Impact Analysis: MyTarget ## Injected Heading - spoofed bullet");
+		expect(lines.some((l) => l.startsWith("## Injected") || l.startsWith("## FakeTable") || l.startsWith("## EvilPath"))).toBe(false);
+		expect(lines.some((l) => l.startsWith("- spoofed"))).toBe(false);
+		// Multi-backtick fence wraps embedded backticks safely without breaking Markdown inline code
+		expect(md).toContain("``TBL`ONE ## FakeTable``");
+		expect(md).toContain("``tests/Test`One.ssl - spoofed test``");
+		expect(md).toContain("``Caller`One ## Inject``");
+		expect(checkTables(md)).toEqual([]);
+	});
+
+	test("[C3-BG-11][C3-BG-P2-01][REQ-15][CTR-11] placeEdgeBadges & placeEdgeBadge stagger parallel folded edges (incl. 77px ELK RIGHT layout) with zero pairwise overlap and min-overlap fallback", () => {
+		const placed: Rect[] = [];
+		const pad = 3;
+		for (const y of [100, 110, 120, 130]) {
+			const rect = placeEdgeBadge(
+				[
+					{ x: 0, y },
+					{ x: 240, y },
+				],
+				28,
+				16,
+				placed,
+				30,
+				pad,
+			);
+			expect(rect).toBeDefined();
+			for (const prev of placed) {
+				const overlaps =
+					rect!.x < prev.x + prev.width + pad &&
+					rect!.x + rect!.width + pad > prev.x &&
+					rect!.y < prev.y + prev.height + pad &&
+					rect!.y + rect!.height + pad > prev.y;
+				expect(overlaps).toBe(false);
+			}
+			placed.push(rect!);
+		}
+		expect(placed.length).toBe(4);
+
+		// C3-BG-P2-01 exact live Chromium reproduction: 4 parallel edges leaving tests/DueDatesTests in ELK RIGHT (~77px short span + 446px long span)
+		const realElkRight = placeEdgeBadges(
+			[
+				{ points: [{ x: 310, y: 89 }, { x: 386.9, y: 85 }], width: 27, height: 16 }, // "67"
+				{ points: [{ x: 310, y: 117 }, { x: 386.9, y: 135 }, { x: 754.2, y: 135 }], width: 27, height: 16 }, // "30"
+				{ points: [{ x: 310, y: 98 }, { x: 386.9, y: 96 }], width: 20, height: 16 }, // "4"
+				{ points: [{ x: 310, y: 108 }, { x: 386.9, y: 108 }], width: 20, height: 16 }, // "2"
+			],
+			30,
+			3,
+		);
+		expect(realElkRight.every(Boolean)).toBe(true);
+		for (let i = 0; i < realElkRight.length; i++) {
+			for (let j = i + 1; j < realElkRight.length; j++) {
+				const a = realElkRight[i]!;
+				const b = realElkRight[j]!;
+				const overlaps = a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+				expect(overlaps, `Badges ${i} and ${j} overlapped: ${JSON.stringify(a)} vs ${JSON.stringify(b)}`).toBe(false);
+			}
+		}
+
+		// Dense ultra-short parallel edges: minimum-overlap fallback spreads pills along the edge instead of stacking on startAt
+		const denseShort = placeEdgeBadges(
+			[
+				{ points: [{ x: 0, y: 100 }, { x: 48, y: 100 }], width: 24, height: 16 },
+				{ points: [{ x: 0, y: 104 }, { x: 48, y: 104 }], width: 24, height: 16 },
+			],
+			24,
+			3,
+		);
+		expect(denseShort[0]).toBeDefined();
+		expect(denseShort[1]).toBeDefined();
+		expect(Math.abs(denseShort[0]!.x - denseShort[1]!.x)).toBeGreaterThanOrEqual(8);
+	});
+
+	test("[C3-BG-03][REQ-05][STATE-02][STATE-09][ERR-06] hasInlineEditDrifted detects peer-sync version increments and workspaceResetEpoch bumps even when treeVersionId catches up", () => {
+		expect(hasInlineEditDrifted(5, 5, 2, 2)).toBe(false);
+		expect(hasInlineEditDrifted(-1, 5, 2, 2)).toBe(false);
+		expect(hasInlineEditDrifted(5, 6, 2, 2)).toBe(true);
+		expect(hasInlineEditDrifted(5, 5, 2, 3)).toBe(true);
+		expect(hasInlineEditDrifted(-1, 5, 2, 3)).toBe(true);
 	});
 });

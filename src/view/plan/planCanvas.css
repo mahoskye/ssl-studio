@@ -724,9 +724,22 @@
 	margin: 0 2px;
 }
 
-.plan.compact .plan-float-bar button,
-.plan.tight .plan-float-bar button {
+.plan.compact .plan-float-bar button {
 	padding: 0 5px;
+}
+
+.plan.tight .plan-float-bar {
+	gap: 1px;
+	padding: 2px 3px;
+}
+
+.plan.tight .plan-float-bar button {
+	padding: 0 3px;
+	min-height: 22px;
+}
+
+.plan.tight .plan-float-bar .plan-float-sep {
+	margin: 0 1px;
 }
 
 .plan.compact .plan-float-bar button:has(.codicon-glyph) > span:not(.codicon-glyph),
@@ -1185,6 +1198,8 @@
 
 .plan-impl-toggle {
 	width: 100%;
+	min-width: 0;
+	overflow: hidden;
 	display: flex;
 	align-items: center;
 	gap: 5px;
@@ -1195,18 +1210,28 @@
 	text-align: left;
 }
 
+.plan-impl-toggle .spacer {
+	min-width: 0;
+	flex: 1 1 0;
+}
+
 .plan-impl-toggle:hover {
 	color: var(--strong-fg);
 	background: var(--hover);
 }
 
 .plan-impl-label {
+	flex: none;
 	font-weight: 600;
 	letter-spacing: 0.04em;
 	text-transform: uppercase;
 }
 
 .plan-impl-meta {
+	flex: 0 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
 	font-size: var(--text-xs);
 	color: var(--muted);
 	white-space: nowrap;
@@ -1397,7 +1422,14 @@
 	min-width: 0;
 }
 
+.plan-impl-code-head .spacer {
+	flex: 1 1 0;
+	min-width: 0;
+}
+
 .plan-impl-code-title {
+	flex: 0 1 auto;
+	min-width: 0;
 	font: 600 11px var(--code-font);
 	color: var(--strong-fg);
 	overflow: hidden;
@@ -1406,10 +1438,13 @@
 }
 
 .plan-impl-code-loc {
+	flex: 0 1 auto;
+	min-width: 0;
 	font: 400 10.5px var(--code-font);
 	color: var(--muted);
+	overflow: hidden;
+	text-overflow: ellipsis;
 	white-space: nowrap;
-	flex: none;
 }
 
 .plan-impl-open {
@@ -2309,9 +2344,11 @@ rect.plan-code-dot.red,
 
 .plan-test-head-row {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	justify-content: space-between;
-	gap: 6px;
+	gap: 4px 6px;
+	min-width: 0;
 }
 
 .plan-test-add-btn {
@@ -2331,9 +2368,11 @@ rect.plan-code-dot.red,
 
 .plan-test-head-btns {
 	display: inline-flex;
+	flex-wrap: wrap;
 	align-items: center;
 	gap: 4px;
-	flex: none;
+	max-width: 100%;
+	min-width: 0;
 }
 
 .plan-test-add-btn.subtle {
@@ -3364,11 +3403,12 @@ rect.plan-code-dot.red,
 
 .plan-text-around-cols {
 	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+	grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
 	gap: 12px;
 }
 
 .plan-text-around-cols > section {
+	min-width: 0;
 	border: 1px solid var(--border);
 	border-radius: var(--radius-md);
 	padding: 10px 12px;
@@ -3914,6 +3954,10 @@ rect.plan-code-dot.red,
 }
 
 .plan-text-builder textarea {
+	width: 100%;
+	min-width: 0;
+	max-width: 100%;
+	box-sizing: border-box;
 	padding: 7px 9px;
 	font-size: var(--text-xs);
 	line-height: 1.5;
@@ -3989,8 +4033,12 @@ rect.plan-code-dot.red,
 
 .plan-text-builder-cols {
 	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+	grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
 	gap: 12px;
+}
+
+.plan-text-builder-cols > * {
+	min-width: 0;
 }
 
 .plan-text-anchor-pill {

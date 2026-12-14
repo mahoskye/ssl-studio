@@ -491,6 +491,7 @@ export function buildPrintableHtml(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; form-action 'none'; base-uri 'none'" />
 <title>${escapeHtml(title)}</title>
 <style>
   :root { color-scheme: light; }
@@ -1897,28 +1898,217 @@ export function transformMarkdownFootnotes(markdown: string, target: "html" | "j
 	return `${replaced.join("\n").trimEnd()}\n\n<section class="md-footnotes"><ol>${items}</ol></section>\n`;
 }
 
+type ParsedHtmlAttr = {
+	lower: string;
+	rawStart: number;
+	rawEnd: number;
+	value: string;
+};
+
+const INLINE_EXPORT_TAG_STYLES: Readonly<Record<string, string>> = Object.assign(Object.create(null), {
+	table: "border-collapse:collapse;width:100%;margin:0 0 12px;font-size:13.5px;",
+	th: "border:1px solid #d4d4d8;background:#f4f4f5;padding:6px 10px;text-align:left;font-weight:600;",
+	td: "border:1px solid #d4d4d8;padding:6px 10px;text-align:left;vertical-align:top;",
+	pre: "background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:10px 12px;font-family:Consolas,Menlo,monospace;font-size:12.5px;overflow-x:auto;",
+	blockquote: "margin:0 0 12px;padding:8px 14px;border-left:3px solid #94a3b8;background:#f8fafc;color:#334155;",
+});
+
+const isAsciiWs = (code: number) => code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d;
+
+function isAsciiAlpha(code: number): boolean {
+	return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+function defaultStyleForExportTag(lowerTag: string, attrs: readonly ParsedHtmlAttr[]): string | null {
+	const direct = INLINE_EXPORT_TAG_STYLES[lowerTag];
+	if (direct) return direct;
+	if (lowerTag !== "div") return null;
+	const classAttr = attrs.find((a) => a.lower === "class");
+	if (!classAttr) return null;
+	const tokens = classAttr.value.trim().split(/\s+/).filter(Boolean);
+	if (!tokens.includes("md-callout")) return null;
+	let border = "#2563eb";
+	let bg = "#eff6ff";
+	if (tokens.includes("tone-warn") || tokens.includes("tone-warning")) (border = "#d97706"), (bg = "#fffbeb");
+	else if (tokens.includes("tone-danger") || tokens.includes("tone-error")) (border = "#dc2626"), (bg = "#fef2f2");
+	else if (
+		tokens.includes("tone-ok") ||
+		tokens.includes("tone-tip") ||
+		tokens.includes("tone-success") ||
+		tokens.includes("tone-done")
+	) {
+		border = "#16a34a";
+		bg = "#f0fdf4";
+	} else if (tokens.includes("tone-accent") || tokens.includes("tone-important")) (border = "#7c3aed"), (bg = "#f5f3ff");
+	else if (tokens.includes("tone-quote") || tokens.includes("tone-muted")) (border = "#64748b"), (bg = "#f8fafc");
+	return `margin:0 0 12px;padding:10px 14px;border:1px solid #cbd5e1;border-left:4px solid ${border};border-radius:6px;background:${bg};`;
+}
+
 /**
  * Adds minimal inline styles to tables, code blocks, and callouts in HTML fragments
  * copied to the clipboard (`html-copy`) so Word, Outlook, Teams, and Confluence Cloud
  * preserve borders, shading, and callout accents without a `<style>` tag.
+ * Uses a quote-aware HTML5 opening-tag scanner (never regex over raw attributes) so
+ * quoted attribute values containing `style='...'`, `class='...'`, or `>` can never
+ * break out of quotes or corrupt adjacent attributes (C3-P2-1).
  */
 export function inlineExportStyles(html: string): string {
-	return html
-		.replace(/<table(?=[ >])/g, '<table style="border-collapse:collapse;width:100%;margin:0 0 12px;font-size:13.5px;"')
-		.replace(/<th(?=[ >])/g, '<th style="border:1px solid #d4d4d8;background:#f4f4f5;padding:6px 10px;text-align:left;font-weight:600;"')
-		.replace(/<td(?=[ >])/g, '<td style="border:1px solid #d4d4d8;padding:6px 10px;text-align:left;vertical-align:top;"')
-		.replace(/<pre(?=[ >])/g, '<pre style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:10px 12px;font-family:Consolas,Menlo,monospace;font-size:12.5px;overflow-x:auto;"')
-		.replace(/<blockquote(?=[ >])/g, '<blockquote style="margin:0 0 12px;padding:8px 14px;border-left:3px solid #94a3b8;background:#f8fafc;color:#334155;"')
-		.replace(/<div class="([^"]*md-callout[^"]*)"/g, (_, cls: string) => {
-			let border = "#2563eb";
-			let bg = "#eff6ff";
-			if (/tone-warn|tone-warning/.test(cls)) (border = "#d97706"), (bg = "#fffbeb");
-			else if (/tone-danger|tone-error/.test(cls)) (border = "#dc2626"), (bg = "#fef2f2");
-			else if (/tone-ok|tone-tip|tone-success|tone-done/.test(cls)) (border = "#16a34a"), (bg = "#f0fdf4");
-			else if (/tone-accent|tone-important/.test(cls)) (border = "#7c3aed"), (bg = "#f5f3ff");
-			else if (/tone-quote|tone-muted/.test(cls)) (border = "#64748b"), (bg = "#f8fafc");
-			return `<div class="${cls}" style="margin:0 0 12px;padding:10px 14px;border:1px solid #cbd5e1;border-left:4px solid ${border};border-radius:6px;background:${bg};"`;
-		});
+	const len = html.length;
+	let out = "";
+	let lastEmit = 0;
+	let i = 0;
+
+	while (i < len) {
+		const lt = html.indexOf("<", i);
+		if (lt < 0) break;
+
+		// Skip HTML comments verbatim so nothing inside `<!-- ... -->` is ever rewritten.
+		if (html.startsWith("<!--", lt)) {
+			const endComment = html.indexOf("-->", lt + 4);
+			i = endComment < 0 ? len : endComment + 3;
+			continue;
+		}
+
+		// Opening tag must start with ASCII letter.
+		if (lt + 1 >= len || !isAsciiAlpha(html.charCodeAt(lt + 1))) {
+			i = lt + 1;
+			continue;
+		}
+
+		// Scan tag name per HTML5 §13.2.5.8 (stops at ASCII whitespace, `/`, or `>`) so non-standard
+		// tag names containing `_` or `:` never drop out and rescan inside their quoted attributes (C3-P3-3).
+		let p = lt + 2;
+		while (p < len) {
+			const c = html.charCodeAt(p);
+			if (isAsciiWs(c) || c === 0x3e /* > */ || c === 0x2f /* / */) break;
+			p++;
+		}
+		const tagNameEnd = p;
+		if (p >= len) break;
+
+		const attrs: ParsedHtmlAttr[] = [];
+		let selfCloseSlash = -1;
+		let tagClose = -1;
+
+		while (p < len) {
+			while (p < len && isAsciiWs(html.charCodeAt(p))) p++;
+			if (p >= len) break;
+			const ch = html.charCodeAt(p);
+			if (ch === 0x3e /* > */) {
+				tagClose = p;
+				break;
+			}
+			if (ch === 0x2f /* / */) {
+				if (p + 1 < len && html.charCodeAt(p + 1) === 0x3e /* > */) {
+					selfCloseSlash = p;
+					tagClose = p + 1;
+					break;
+				}
+				p++;
+				continue;
+			}
+
+			const attrStart = p;
+			while (p < len) {
+				const c = html.charCodeAt(p);
+				if (isAsciiWs(c) || c === 0x3d /* = */ || c === 0x3e /* > */ || c === 0x2f /* / */) break;
+				p++;
+			}
+			const attrNameEnd = p;
+			const lower = html.slice(attrStart, attrNameEnd).toLowerCase();
+			if (!lower) {
+				p++;
+				continue;
+			}
+
+			let valStart = p;
+			let valEnd = p;
+			let rawEnd = attrNameEnd;
+			let q = p;
+			while (q < len && isAsciiWs(html.charCodeAt(q))) q++;
+			if (q < len && html.charCodeAt(q) === 0x3d /* = */) {
+				q++;
+				while (q < len && isAsciiWs(html.charCodeAt(q))) q++;
+				if (q < len && (html.charCodeAt(q) === 0x22 /* " */ || html.charCodeAt(q) === 0x27 /* ' */)) {
+					const quote = html.charCodeAt(q);
+					valStart = q + 1;
+					const closeQuote = html.indexOf(String.fromCharCode(quote), valStart);
+					if (closeQuote < 0) {
+						// Unterminated quote: leave remainder untouched and abort tag parse safely.
+						p = len;
+						break;
+					}
+					valEnd = closeQuote;
+					rawEnd = closeQuote + 1;
+					p = closeQuote + 1;
+				} else {
+					valStart = q;
+					while (q < len) {
+						const c = html.charCodeAt(q);
+						if (isAsciiWs(c) || c === 0x3e /* > */) break;
+						q++;
+					}
+					valEnd = q;
+					rawEnd = q;
+					p = q;
+				}
+			} else {
+				p = attrNameEnd;
+			}
+
+			attrs.push({
+				lower,
+				rawStart: attrStart,
+				rawEnd,
+				value: html.slice(valStart, valEnd),
+			});
+		}
+
+		if (tagClose < 0) {
+			// Unterminated tag: leave rest of string verbatim.
+			break;
+		}
+
+		const lowerTag = html.slice(lt + 1, tagNameEnd).toLowerCase();
+		const defaultStyle = defaultStyleForExportTag(lowerTag, attrs);
+		if (defaultStyle) {
+			out += html.slice(lastEmit, lt);
+			const rawTagName = html.slice(lt + 1, tagNameEnd);
+			const styleAttrs = attrs.filter((a) => a.lower === "style");
+			const mergedExisting = styleAttrs
+				.map((a) => a.value.trim())
+				.filter(Boolean)
+				.join(";");
+			const mergedStyle = mergedExisting ? `${defaultStyle}${mergedExisting}` : defaultStyle;
+			const escapedStyle = mergedStyle.replace(/"/g, "&quot;");
+			const parts: string[] = [];
+			if (styleAttrs.length > 0) {
+				let emittedStyle = false;
+				for (const attr of attrs) {
+					if (attr.lower === "style") {
+						if (!emittedStyle) {
+							parts.push(`style="${escapedStyle}"`);
+							emittedStyle = true;
+						}
+					} else {
+						parts.push(html.slice(attr.rawStart, attr.rawEnd));
+					}
+				}
+			} else {
+				parts.push(`style="${escapedStyle}"`);
+				for (const attr of attrs) {
+					parts.push(html.slice(attr.rawStart, attr.rawEnd));
+				}
+			}
+			const attrStr = parts.length ? ` ${parts.join(" ")}` : "";
+			out += selfCloseSlash >= 0 ? `<${rawTagName}${attrStr} />` : `<${rawTagName}${attrStr}>`;
+			lastEmit = tagClose + 1;
+		}
+		i = tagClose + 1;
+	}
+
+	if (lastEmit === 0) return html;
+	return out + html.slice(lastEmit);
 }
 
 /** Assembles a complete stakeholder release packet Markdown dossier for a ticket. */
@@ -2898,17 +3088,38 @@ export function assembleDeploymentManifestMarkdown(input: DeploymentManifestInpu
 	return parts.join("\n").trimEnd() + "\n";
 }
 
+/**
+ * Neutralizes spreadsheet formula injection (CWE-1236) in stakeholder CSV exports
+ * (Excel / Google Sheets / LibreOffice Calc / ServiceNow) while keeping plain numbers,
+ * negative numbers (`-5`, `-3.14`), and em-dash placeholders (`—`) untouched.
+ */
+export function neutralizeCsvFormula(cell: string): string {
+	if (!cell) return cell;
+	if (cell.startsWith("\t") || cell.startsWith("\r")) return `'${cell}`;
+	const trimmed = cell.trimStart();
+	if (!trimmed) return cell;
+	const first = trimmed[0]!;
+	if (first === "=" || first === "+" || first === "@") return `'${cell}`;
+	if (first === "-" && !/^-\d+(?:\.\d+)?$/.test(trimmed)) return `'${cell}`;
+	return cell;
+}
+
+/** Formats one CSV row for stakeholder export with spreadsheet formula neutralization. */
+export function safeExportCsvRow(cells: readonly string[], delimiter: Parameters<typeof csvRow>[1] = ","): string {
+	return csvRow(cells.map(neutralizeCsvFormula), delimiter);
+}
+
 /** Assembles a flat CSV transport manifest suitable for CAB / ServiceNow / Excel import. */
 export function assembleDeploymentManifestCsv(input: DeploymentManifestInput): string {
-	const rows: string[] = [csvRow(["Category", "Artifact", "Ticket", "Status", "Notes"], ",")];
+	const rows: string[] = [safeExportCsvRow(["Category", "Artifact", "Ticket", "Status", "Notes"], ",")];
 	for (const s of input.scripts) {
-		rows.push(csvRow([s.kind, s.ref, s.ticket, "planned", ""], ","));
+		rows.push(safeExportCsvRow([s.kind, s.ref, s.ticket, "planned", ""], ","));
 	}
 	for (const ts of input.testScripts ?? []) {
-		rows.push(csvRow(["Test Script", ts.ref, ts.ticket, "planned", ""], ","));
+		rows.push(safeExportCsvRow(["Test Script", ts.ref, ts.ticket, "planned", ""], ","));
 	}
 	for (const sql of input.sqlArtifacts) {
-		rows.push(csvRow([sql.kind, sql.path, sql.ticket?.trim() || input.ticketKey, "planned", sql.source], ","));
+		rows.push(safeExportCsvRow([sql.kind, sql.path, sql.ticket?.trim() || input.ticketKey, "planned", sql.source], ","));
 	}
 	for (const reg of input.registries) {
 		const lowerHeaders = reg.headers.map((h) => h.trim().toLowerCase());
@@ -2927,7 +3138,7 @@ export function assembleDeploymentManifestCsv(input: DeploymentManifestInput): s
 							.map((h, i) => (i === 0 || i === statusIdx || i === ticketIdx || !r[i] ? "" : `${h}: ${r[i]}`))
 							.filter(Boolean)
 							.join("; ");
-			rows.push(csvRow([`Registry: ${reg.title}`, item, t, st, extra], ","));
+			rows.push(safeExportCsvRow([`Registry: ${reg.title}`, item, t, st, extra], ","));
 		}
 	}
 	return `${rows.join("\n")}\n`;
@@ -3249,22 +3460,22 @@ export function assembleReleaseBundleCsv(input: ReleaseBundleInput): string {
 		deduplicateReleaseBundleArtifacts(input);
 	const shaOf = (p: string) => checksumMap.get(normPathKey(p))?.sha256 ?? "";
 	const release = input.releaseName;
-	const rows: string[] = [csvRow(["Release", "Category", "Artifact", "Tickets", "Status", "SHA-256", "Notes"], ",")];
+	const rows: string[] = [safeExportCsvRow(["Release", "Category", "Artifact", "Tickets", "Status", "SHA-256", "Notes"], ",")];
 
 	for (const s of scriptMap.values()) {
-		rows.push(csvRow([release, s.kind, s.ref, s.tickets.join("; "), "planned", shaOf(s.ref), ""], ","));
+		rows.push(safeExportCsvRow([release, s.kind, s.ref, s.tickets.join("; "), "planned", shaOf(s.ref), ""], ","));
 	}
 	for (const ts of testScriptMap.values()) {
-		rows.push(csvRow([release, "Test Script", ts.ref, ts.tickets.join("; "), "planned", shaOf(ts.ref), ""], ","));
+		rows.push(safeExportCsvRow([release, "Test Script", ts.ref, ts.tickets.join("; "), "planned", shaOf(ts.ref), ""], ","));
 	}
 	for (const pt of dedupedPlanTests) {
 		const note = [pt.plan ? `Plan: ${pt.plan}` : "", pt.given ? `Given ${pt.given}` : "", pt.expect ? `Expect ${pt.expect}` : ""]
 			.filter(Boolean)
 			.join("; ");
-		rows.push(csvRow([release, "Business Test", pt.name, pt.ticket ?? "", "planned", "", note], ","));
+		rows.push(safeExportCsvRow([release, "Business Test", pt.name, pt.ticket ?? "", "planned", "", note], ","));
 	}
 	for (const sql of sqlMap.values()) {
-		rows.push(csvRow([release, sql.kind, sql.path, sql.tickets.join("; "), "planned", shaOf(sql.path), sql.sources.join("; ")], ","));
+		rows.push(safeExportCsvRow([release, sql.kind, sql.path, sql.tickets.join("; "), "planned", shaOf(sql.path), sql.sources.join("; ")], ","));
 	}
 	for (const reg of regMap.values()) {
 		const lowerHeaders = reg.headers.map((h) => h.trim().toLowerCase());
@@ -3284,7 +3495,7 @@ export function assembleReleaseBundleCsv(input: ReleaseBundleInput): string {
 							.map((h, i) => (i === 0 || i === statusIdx || i === ticketIdx || i === shaIdx || !r[i] ? "" : `${h}: ${r[i]}`))
 							.filter(Boolean)
 							.join("; ");
-			rows.push(csvRow([release, `Registry: ${reg.title}`, item, t, st, sha, extra], ","));
+			rows.push(safeExportCsvRow([release, `Registry: ${reg.title}`, item, t, st, sha, extra], ","));
 		}
 	}
 	return `${rows.join("\n")}\n`;
@@ -3568,7 +3779,7 @@ export function assembleRtmCsv(rows: readonly RtmRow[]): string {
 		"Git SHA",
 	];
 	const headers = hasValidation ? [...baseHeaders, "Validation Status", "Validation Runs"] : baseHeaders;
-	const out: string[] = [csvRow(headers, ",")];
+	const out: string[] = [safeExportCsvRow(headers, ",")];
 	for (const r of rows) {
 		const baseCols = [
 			r.ticket,
@@ -3589,7 +3800,7 @@ export function assembleRtmCsv(rows: readonly RtmRow[]): string {
 			r.headSha,
 		];
 		const cols = hasValidation ? [...baseCols, r.validationStatus ?? "", (r.validationRuns ?? []).join("; ")] : baseCols;
-		out.push(csvRow(cols, ","));
+		out.push(safeExportCsvRow(cols, ","));
 	}
 	return `${out.join("\n")}\n`;
 }

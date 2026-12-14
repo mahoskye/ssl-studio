@@ -48,7 +48,7 @@ const ENTITIES: Record<string, string> = {
  */
 const shownEntities = (text: string) =>
 	text.replace(/&(?:#(\d{1,7})|#[Xx]([0-9A-Fa-f]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));/g, (_whole, dec?: string, hex?: string, name?: string) => {
-		if (name !== undefined) return ENTITIES[name] ?? "\ufffd";
+		if (name !== undefined) return Object.prototype.hasOwnProperty.call(ENTITIES, name) ? ENTITIES[name]! : "\ufffd";
 		const code = dec !== undefined ? Number.parseInt(dec, 10) : Number.parseInt(hex!, 16);
 		return code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? "\ufffd" : String.fromCodePoint(code);
 	});

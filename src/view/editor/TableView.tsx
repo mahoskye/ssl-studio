@@ -22,6 +22,7 @@ import {
 	csvDelimiterOf,
 	csvDuplicateKeys,
 	csvEditsKeepingDelimiter,
+	csvFirstRecordCell,
 	csvRow,
 	deleteCsvColumnEdits,
 	deleteCsvRowsEdits,
@@ -175,6 +176,7 @@ import {
 	state,
 	takeReveal,
 	workspaceKey,
+	workspaceResetEpoch,
 	type Reveal,
 } from "../state";
 import { CsvCodeCheckDialog } from "./CsvCodeCheckDialog";
@@ -199,6 +201,27 @@ export function currentKeyOs(): KeyOs {
 /** Platform-appropriate primary modifier label for TableView menus ("Cmd" on macOS, "Ctrl" elsewhere). */
 export function tableModKeyLabel(): "Cmd" | "Ctrl" {
 	return currentKeyOs() === "mac" ? "Cmd" : "Ctrl";
+}
+
+/** True while an IME composition session is in progress (`isComposing` or legacy `keyCode === 229`; ADR 0034). */
+export function isImeComposing(e: Pick<KeyboardEvent, "isComposing" | "keyCode">): boolean {
+	return Boolean(e.isComposing || e.keyCode === 229);
+}
+
+/**
+ * True when an active cell or ghost-row editor has become stranded — because its owning folder turned read-only,
+ * its column was deleted or hidden externally, or its row was deleted — and must close so grid keys never lock up.
+ */
+export function shouldCloseActiveEditor(
+	ed: { ghost: boolean; row?: number; column: number } | null,
+	ctx: { readOnly: boolean; colCount: number; rowCount: number; hiddenCols: ReadonlySet<number> },
+): boolean {
+	if (!ed) return false;
+	if (ctx.readOnly) return true;
+	if (ed.column < 0 || ed.column >= ctx.colCount) return true;
+	if (ctx.hiddenCols.has(ed.column)) return true;
+	if (!ed.ghost && (ed.row === undefined || ed.row < 0 || ed.row >= ctx.rowCount)) return true;
+	return false;
 }
 
 /** Decides whether an open column-filter popover should close or remeasure when `.table-scroll` scrolls. */
@@ -243,22 +266,24 @@ export async function disableColumnBadgeSetting(
 	isDisposed: () => boolean,
 ): Promise<boolean> {
 	const startWsKey = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
+	const stale = () => isDisposed() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch;
 	const next = removeColumnFromRules(config, colName);
 	try {
 		const layers = state.workspace ? await backend.settings() : null;
-		if (isDisposed() || workspaceKey() !== startWsKey) return false;
+		if (stale()) return false;
 		const wsDefinesCsvTable = Boolean(layers && "csvTable" in layers.workspace);
 		if (wsDefinesCsvTable && isWorkspaceSettingsReadOnly()) {
-			notify("The Primary workspace folder is read-only. Unlock it to change project CSV badge formatting.", "error");
+			notify("Project settings are in a read-only folder. Unlock the folder to change project CSV badge formatting.", "error");
 			return false;
 		}
 		const scope = wsDefinesCsvTable ? "workspace" : "user";
 		const saved = await saveSetting({ csvTable: next }, scope);
-		if (!saved || isDisposed() || workspaceKey() !== startWsKey) return false;
+		if (!saved || stale()) return false;
 		notify(`Turned off badge formatting for “${colName}”.`);
 		return true;
 	} catch (e: any) {
-		if (!isDisposed() && workspaceKey() === startWsKey) {
+		if (!stale()) {
 			notify(`Could not update column formatting: ${e?.message ?? e}`, "error");
 		}
 		return false;
@@ -278,6 +303,9 @@ export async function exportTableRowsToFile(opts: {
 }): Promise<boolean> {
 	const startRoot = state.workspace?.root;
 	const startWsKey = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
+	const stale = () =>
+		opts.isDisposed() || state.workspace?.root !== startRoot || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch;
 	const root = opts.owningRoot;
 	const stem = baseName(opts.path).replace(/\.(csv|tsv|tab|txt|psv)$/i, "") || "table";
 	const suffix = opts.hasActiveFilters ? "filtered" : "export";
@@ -295,7 +323,7 @@ export async function exportTableRowsToFile(opts: {
 			defaultDest,
 		)
 	)?.trim();
-	if (!entered || opts.isDisposed() || state.workspace?.root !== startRoot || workspaceKey() !== startWsKey) return false;
+	if (!entered || stale()) return false;
 	const isAbs = entered.startsWith("/") || entered.startsWith("\\") || /^[a-zA-Z]:[\\/]/.test(entered);
 	const baseDir = inWorkspace && root ? root : curDir;
 	const dest = isAbs ? entered : resolvePath(baseDir, entered);
@@ -307,10 +335,10 @@ export async function exportTableRowsToFile(opts: {
 	// Asked whether the file is there, not read: a text too large to open is refused by the read (the backend reads
 	// none over 20 MB), was taken for no file, and was written over with the export without the question.
 	const exists = await fileExists(dest);
-	if (opts.isDisposed() || state.workspace?.root !== startRoot || workspaceKey() !== startWsKey) return false;
+	if (stale()) return false;
 	if (exists) {
 		const ok = await choose(`Overwrite existing file “${relativeTo(root, dest)}”?`, ["Overwrite"], { danger: "Overwrite" });
-		if (ok !== "Overwrite" || opts.isDisposed() || state.workspace?.root !== startRoot || workspaceKey() !== startWsKey) return false;
+		if (ok !== "Overwrite" || stale()) return false;
 		if (isPathReadOnly(dest)) {
 			const folder = readOnlyFolderForPath(dest) ?? folderForPath(dest);
 			notify(`“${folder?.name ?? baseName(dest)}” is marked read-only. Unlock the folder to export there.`, "error");
@@ -318,9 +346,11 @@ export async function exportTableRowsToFile(opts: {
 		}
 	}
 	const delim: CsvDelimiter = opts.fmt === "tsv" ? "\t" : ",";
+	const firstRecordRow = (cells: readonly string[]) =>
+		cells.length === 1 && cells[0] === "" ? '""' : cells.map((c) => csvFirstRecordCell(c, delim)).join(delim);
 	const lines = opts.hasHeader
-		? [csvRow(opts.headers, delim), ...opts.bodyRows.map((r) => csvRow(r, delim))]
-		: opts.bodyRows.map((r) => csvRow(r, delim));
+		? [firstRecordRow(opts.headers), ...opts.bodyRows.map((r) => csvRow(r, delim))]
+		: opts.bodyRows.map((r, i) => (i === 0 ? firstRecordRow(r) : csvRow(r, delim)));
 	const content = `${lines.join("\n")}\n`;
 	const destKey = canonical(dest);
 	const openDest = documents.get(destKey);
@@ -333,21 +363,21 @@ export async function exportTableRowsToFile(opts: {
 			const wasClean = !state.dirty[destKey];
 			if (!applyText(destKey, content)) return false;
 			if (wasClean && !(await save(destKey, { format: false }))) return false;
-			if (opts.isDisposed() || state.workspace?.root !== startRoot || workspaceKey() !== startWsKey) return false;
+			if (stale()) return false;
 		} else {
 			if (exists) await backend.historyKeep(dest).catch(() => {});
-			if (opts.isDisposed() || state.workspace?.root !== startRoot || workspaceKey() !== startWsKey) return false;
+			if (stale()) return false;
 			await backend.write(dest, content);
 			historyChanged.fire(destKey);
 		}
-		if (opts.isDisposed() || state.workspace?.root !== startRoot || workspaceKey() !== startWsKey) return false;
+		if (stale()) return false;
 		setState((s) => {
 			s.treeVersion += 1;
 		});
 		notify(`Exported ${opts.bodyRows.length} ${opts.bodyRows.length === 1 ? "row" : "rows"} to ${relativeTo(root, dest)}.`);
 		return true;
 	} catch (e: any) {
-		if (!opts.isDisposed() && state.workspace?.root === startRoot && workspaceKey() === startWsKey) {
+		if (!stale()) {
 			notify(`Could not export file: ${e?.message ?? e}`, "error");
 		}
 		return false;
@@ -597,16 +627,20 @@ export function resolveWorkspaceFileLink(root: string, rawVal: string): string |
 	const trimmed = rawVal.trim();
 	if (!root || !trimmed) return null;
 	if (/^(?:https?:|mailto:|ftp:)/i.test(trimmed)) return null;
-	if (/[\r\n<>|*?"]/.test(trimmed) || trimmed === "." || trimmed === "..") return null;
+	if (/[\0\r\n<>|*?"]/.test(trimmed) || trimmed === "." || trimmed === "..") return null;
+	if (trimmed.startsWith("\\") && !trimmed.startsWith("\\\\")) return null;
 	const looksLikePath = /[\\/]/.test(trimmed) || /\.[A-Za-z0-9]{1,10}$/.test(trimmed);
 	if (!looksLikePath) return null;
 	if (ABSOLUTE_PATH_RE.test(trimmed)) {
 		if (!isInside(root, trimmed) || isInside(trimmed, root)) return null;
-		if (trimmed.includes("..") && !trimmed.startsWith("\\\\") && !trimmed.startsWith("//")) {
-			const drive = /^[a-zA-Z]:(?=[\\/])/.exec(trimmed);
-			const normalized = drive
-				? resolvePath(`${drive[0]}${trimmed[2]}`, trimmed.slice(3))
-				: resolvePath("/", trimmed);
+		if (trimmed.includes("..")) {
+			const unc = /^([\\/]{2}[^\\/]+[\\/][^\\/]+)(?:[\\/](.*))?$/.exec(trimmed);
+			const drive = !unc ? /^[a-zA-Z]:(?=[\\/])/.exec(trimmed) : null;
+			const normalized = unc
+				? resolvePath(unc[1]!, unc[2] ?? "")
+				: drive
+					? resolvePath(`${drive[0]}${trimmed[2]}`, trimmed.slice(3))
+					: resolvePath("/", trimmed);
 			if (!isInside(root, normalized) || isInside(normalized, root)) return null;
 			return normalized;
 		}
@@ -752,8 +786,11 @@ export function TableView(props: { path: string; group?: number }) {
 		if (editGuard.changed()) {
 			const ed = untrack(editing);
 			if (ed && !ed.ghost) {
-				setEditing(null);
+				setEditingRaw(null);
 				notify("The file changed under the cell being edited. The edit was closed and nothing was written.");
+				if (rootEl?.contains(document.activeElement)) queueMicrotask(() => rootEl?.focus());
+			} else if (ed && ed.ghost && parseCurrentCsv(next).header.length <= ed.column) {
+				setEditingRaw(null);
 				if (rootEl?.contains(document.activeElement)) queueMicrotask(() => rootEl?.focus());
 			}
 		}
@@ -917,7 +954,7 @@ export function TableView(props: { path: string; group?: number }) {
 		(active) => {
 			if (!active) return;
 			const onKeyDown = (e: KeyboardEvent) => {
-				if (e.key !== "Escape" || e.defaultPrevented) return;
+				if (isImeComposing(e) || e.key !== "Escape" || e.defaultPrevented) return;
 				if (editing() || filterMenu() || colDrag() || rowDrag() || fillDrag() || modalOpen() || rowMenuOpen()) return;
 				const target = e.target as Node | null;
 				if (!target || !rootEl?.contains(target)) return;
@@ -1054,8 +1091,8 @@ export function TableView(props: { path: string; group?: number }) {
 
 	const [wsResetTick, setWsResetTick] = createSignal(0);
 	createEffect(
-		() => [props.path, state.workspace?.root, workspaceKey(), wsResetTick(), viewStateStorageKey(), viewStateFileKey()] as const,
-		([, , , , storageKey, fileKey]) => {
+		() => [props.path, state.workspace?.root, workspaceKey(), workspaceResetEpoch(), wsResetTick(), viewStateStorageKey(), viewStateFileKey()] as const,
+		([, , , , , storageKey, fileKey]) => {
 			// A check of the file or the folder that was shown before is of no use to this one.
 			stopCodeCheck("file");
 			clearCodeCheck();
@@ -1326,10 +1363,13 @@ export function TableView(props: { path: string; group?: number }) {
 		},
 	);
 
-	// Prune column filters, frozen/hidden columns, widths, custom order, grouping, popovers, or code-check state if columns were removed in Text view.
+	// Prune column filters, frozen/hidden columns, widths, custom order, grouping, popovers, active editor, or code-check state if columns were removed in Text view or folder turned read-only.
 	createEffect(
 		() => ({
 			count: table().header.length,
+			rowCount: table().rows.length,
+			ro: isReadOnly(),
+			ed: editing(),
 			cur: colFilters(),
 			frozen: frozenCols(),
 			curHidden: hiddenCols(),
@@ -1341,7 +1381,7 @@ export function TableView(props: { path: string; group?: number }) {
 			curGroup: groupByCol(),
 			chk: codeCheck(),
 		}),
-		({ count, cur, frozen, curHidden, curWidths, curOrder, ac, menu, curSort, curGroup, chk }) => {
+		({ count, rowCount, ro, ed, cur, frozen, curHidden, curWidths, curOrder, ac, menu, curSort, curGroup, chk }) => {
 			let stale = false;
 			for (const col of cur.keys()) {
 				if (col < 0 || col >= count) stale = true;
@@ -1360,6 +1400,13 @@ export function TableView(props: { path: string; group?: number }) {
 					nextHidden = prunedHidden;
 					setHiddenCols(prunedHidden);
 				}
+			}
+			if (shouldCloseActiveEditor(ed, { readOnly: ro, colCount: count, rowCount, hiddenCols: nextHidden })) {
+				if (multilineTimer !== undefined) {
+					clearTimeout(multilineTimer);
+					multilineTimer = undefined;
+				}
+				setEditingRaw(null);
 			}
 			const widthKeys = Object.keys(curWidths);
 			if (widthKeys.some((k) => Number(k) < 0 || Number(k) >= count)) {
@@ -1381,7 +1428,9 @@ export function TableView(props: { path: string; group?: number }) {
 					setColOrder(prunedOrder);
 				}
 			}
-			if (ac && (ac.column < 0 || ac.column >= count)) {
+			if (ac && ro && ac.ghost) {
+				setActiveCell(null);
+			} else if (ac && (ac.column < 0 || ac.column >= count)) {
 				const fallbackCol = visualColumnOrder(count, prunedFrozen, nextOrder.length ? nextOrder : undefined, nextHidden)[0];
 				if (fallbackCol === undefined) setActiveCell(null);
 				else setActiveCell(ac.ghost ? { ghost: true, column: fallbackCol } : { ghost: false, row: ac.row, column: fallbackCol });
@@ -1596,6 +1645,9 @@ export function TableView(props: { path: string; group?: number }) {
 		const target = trackedColumn(spec.column);
 		checkedColumn = target;
 
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
+		const staleWs = () => workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch;
 		setChecking({ done: 0, total: terms.length, columnName: colName });
 		try {
 			// One scan after another, each asked whether it read every file (`scanValuesInTurn`): six ran at once on the
@@ -1605,13 +1657,15 @@ export function TableView(props: { path: string; group?: number }) {
 				(term) => termLookupKey(term, spec.caseSensitive),
 				(term) => backend.searchScan(term, options),
 				{ counts, unfinished },
-				() => disposed || runId !== checkRunId,
-				(done) => setChecking({ done, total: terms.length, columnName: colName }),
+				() => disposed || runId !== checkRunId || staleWs(),
+				(done) => {
+					if (!disposed && !staleWs()) setChecking({ done, total: terms.length, columnName: colName });
+				},
 			);
 			const isCurrentRun = !disposed && runId === checkRunId;
 			const isUserCancelled = !disposed && userCancelledRunId === runId;
 			if (isUserCancelled) userCancelledRunId = 0;
-			if (target.at() >= 0 && (isCurrentRun || (isUserCancelled && completed > 0))) {
+			if (!staleWs() && target.at() >= 0 && (isCurrentRun || (isUserCancelled && completed > 0))) {
 				setCodeCheck({
 					column: target.at(),
 					columnName: colName,
@@ -1627,7 +1681,7 @@ export function TableView(props: { path: string; group?: number }) {
 		} catch (e: any) {
 			if (runId === checkRunId) {
 				checkRunId++;
-				if (!disposed) {
+				if (!disposed && !staleWs()) {
 					setChecking(null);
 					notify(`Code check failed: ${e?.message ?? e}`, "error");
 				}
@@ -1684,8 +1738,8 @@ export function TableView(props: { path: string; group?: number }) {
 	{
 		let seq = 0;
 		createEffect(
-			() => [state.workspace?.root, workspaceKey(), state.treeVersion, hasPathColumn()] as const,
-			([root, wsKey, , needed]) => {
+			() => [state.workspace?.root, workspaceKey(), workspaceResetEpoch(), state.treeVersion, hasPathColumn()] as const,
+			([root, wsKey, wsEpoch, , needed]) => {
 				const mySeq = ++seq;
 				if (!root || !needed) {
 					setWsFileSet(null);
@@ -1693,7 +1747,7 @@ export function TableView(props: { path: string; group?: number }) {
 				}
 				void backend.files().then(
 					(files) => {
-						if (disposed || mySeq !== seq || workspaceKey() !== wsKey) return;
+						if (disposed || mySeq !== seq || workspaceKey() !== wsKey || workspaceResetEpoch() !== wsEpoch) return;
 						// Cap at backend's 20,000 limit: if saturated, skip missing-file warnings rather than false-positiving.
 						if (files.length >= 20_000) {
 							setWsFileSet(null);
@@ -1702,7 +1756,7 @@ export function TableView(props: { path: string; group?: number }) {
 						setWsFileSet(new Set(files.map(canonical)));
 					},
 					() => {
-						if (!disposed && mySeq === seq && workspaceKey() === wsKey) setWsFileSet(null);
+						if (!disposed && mySeq === seq && workspaceKey() === wsKey && workspaceResetEpoch() === wsEpoch) setWsFileSet(null);
 					},
 				);
 				return () => {
@@ -1714,6 +1768,35 @@ export function TableView(props: { path: string; group?: number }) {
 	onCleanup(
 		onWorkspaceFullReset(() => {
 			if (disposed) return;
+			if (persistTimer !== undefined) {
+				clearTimeout(persistTimer);
+				persistTimer = undefined;
+			}
+			pendingPersist = null;
+			if (multilineTimer !== undefined) {
+				clearTimeout(multilineTimer);
+				multilineTimer = undefined;
+			}
+			if (revealTimer !== undefined) {
+				clearTimeout(revealTimer);
+				revealTimer = undefined;
+			}
+			cancelActiveDrag?.();
+			cancelActiveResize?.();
+			cancelActiveRowDrag?.();
+			cancelActiveCellDrag?.();
+			cancelActiveFillDrag?.();
+			stopCodeCheck("file");
+			clearCodeCheck();
+			setEditingRaw(null);
+			setActiveCell(null);
+			setCellAnchor(null);
+			setFormatDialog({ open: false });
+			setCheckDialog({ open: false, column: 0 });
+			setColFilters(new Map());
+			filterBox.clear();
+			setOnlyTicket(null);
+			setPinnedRow(null);
 			setWsResetTick((v) => v + 1);
 			setWsFileSet(null);
 			setFilterMenu(null);
@@ -1801,7 +1884,7 @@ export function TableView(props: { path: string; group?: number }) {
 							type="button"
 							tabindex={cellTabIndex()}
 							class="link table-cell-link table-url-link"
-							title={`Open ${seg.url} in browser (Click or Ctrl+Click)`}
+							title={`Open ${seg.url} in browser (Click or ${tableModKeyLabel()}+Click)`}
 							onClick={(e) => (e.stopPropagation(), openExternalUrl(seg.url))}
 							onDblClick={(e) => e.stopPropagation()}
 						>
@@ -1873,7 +1956,7 @@ export function TableView(props: { path: string; group?: number }) {
 								type="button"
 								tabindex={cellTabIndex()}
 								class="link table-cell-link table-url-link"
-								title={`Open ${seg.url} in browser (Click or Ctrl+Click)`}
+								title={`Open ${seg.url} in browser (Click or ${tableModKeyLabel()}+Click)`}
 								onClick={(e) => (e.stopPropagation(), openExternalUrl(seg.url))}
 								onDblClick={(e) => e.stopPropagation()}
 							>
@@ -2200,6 +2283,7 @@ export function TableView(props: { path: string; group?: number }) {
 				closeFilterMenu(false);
 			};
 			const onKeyDown = (e: KeyboardEvent) => {
+				if (isImeComposing(e)) return;
 				if (e.key === "Escape") {
 					e.preventDefault();
 					e.stopPropagation();
@@ -2851,7 +2935,7 @@ export function TableView(props: { path: string; group?: number }) {
 			}
 		}
 		const count = applyCellUpdates(updates);
-		if (count > 0) notify(`Cleared ${count} ${count === 1 ? "cell" : "cells"} (Ctrl+Z to undo).`);
+		if (count > 0) notify(`Cleared ${count} ${count === 1 ? "cell" : "cells"} (${tableModKeyLabel()}+Z to undo).`);
 	};
 
 	const fillDownSelection = () => {
@@ -2895,7 +2979,7 @@ export function TableView(props: { path: string; group?: number }) {
 			}
 		}
 		const count = applyCellUpdates(updates);
-		if (count > 0) notify(`Filled down ${count} ${count === 1 ? "cell" : "cells"} (Ctrl+Z to undo).`);
+		if (count > 0) notify(`Filled down ${count} ${count === 1 ? "cell" : "cells"} (${tableModKeyLabel()}+Z to undo).`);
 	};
 
 	/** Excel-style Ctrl+R fill-right across rectangular selection (or from cell directly to the left). */
@@ -2940,7 +3024,7 @@ export function TableView(props: { path: string; group?: number }) {
 			}
 		}
 		const count = applyCellUpdates(updates);
-		if (count > 0) notify(`Filled right ${count} ${count === 1 ? "cell" : "cells"} (Ctrl+Z to undo).`);
+		if (count > 0) notify(`Filled right ${count} ${count === 1 ? "cell" : "cells"} (${tableModKeyLabel()}+Z to undo).`);
 	};
 
 	/** Excel-style bottom-right fill handle pointer drag with smart series progression (Alt = literal copy). */
@@ -3058,6 +3142,7 @@ export function TableView(props: { path: string; group?: number }) {
 		};
 
 		const onKey = (ev: KeyboardEvent) => {
+			if (isImeComposing(ev)) return;
 			if (ev.key === "Escape") {
 				ev.preventDefault();
 				ev.stopPropagation();
@@ -3141,7 +3226,7 @@ export function TableView(props: { path: string; group?: number }) {
 				setCellAnchor({ row: startRowItem.index, column: startCol });
 				focusCell(endRowItem.index, endCol, { keepAnchor: true });
 			}
-			const said = fillNotice(changed, leftAlone, useLiteral);
+			const said = fillNotice(changed, leftAlone, useLiteral, tableModKeyLabel());
 			if (said) notify(said);
 		};
 
@@ -3326,7 +3411,7 @@ export function TableView(props: { path: string; group?: number }) {
 				const count = applyCellUpdates(updates);
 				setEditing(null);
 				focusCell(row, column, { keepAnchor: true });
-				if (count > 0) notify(`Updated ${count} ${count === 1 ? "cell" : "cells"} in selection (Ctrl+Z to undo).`);
+				if (count > 0) notify(`Updated ${count} ${count === 1 ? "cell" : "cells"} in selection (${tableModKeyLabel()}+Z to undo).`);
 				return;
 			}
 			changeCell(row, column, value);
@@ -3622,6 +3707,7 @@ export function TableView(props: { path: string; group?: number }) {
 		};
 
 		const onKey = (ev: KeyboardEvent) => {
+			if (isImeComposing(ev)) return;
 			if (ev.key === "Escape" && dragging) {
 				ev.preventDefault();
 				ev.stopPropagation();
@@ -3804,7 +3890,7 @@ export function TableView(props: { path: string; group?: number }) {
 		model.pushStackElement();
 		model.pushEditOperations([], ops, () => null);
 		model.pushStackElement();
-		notify(`Updated ${cellEdits.length} ${cellEdits.length === 1 ? "row" : "rows"} (Ctrl+Z to undo).`);
+		notify(`Updated ${cellEdits.length} ${cellEdits.length === 1 ? "row" : "rows"} (${tableModKeyLabel()}+Z to undo).`);
 	};
 
 	const bulkDeleteSelected = async () => {
@@ -3815,8 +3901,10 @@ export function TableView(props: { path: string; group?: number }) {
 		}
 		const targetBefore = visibleSelectedRows();
 		if (!targetBefore.length) return;
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		if ((await choose(`Delete ${targetBefore.length} selected ${targetBefore.length === 1 ? "row" : "rows"}?`, ["Delete rows"], { danger: "Delete rows" })) !== "Delete rows") return;
-		if (isModelGone() || !guardWritable()) return;
+		if (isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch || !guardWritable()) return;
 		const raw = model.getValue();
 		const fresh = parseCurrentCsv(raw);
 		const targetRows = visibleSelectedRows().filter((r) => r >= 0 && r < fresh.rows.length);
@@ -3834,7 +3922,7 @@ export function TableView(props: { path: string; group?: number }) {
 		setPinnedRow(null);
 		clearFindSelectionScope();
 		clearRowHeights();
-		applyTextEdits(edits, `Deleted ${targetRows.length} ${targetRows.length === 1 ? "row" : "rows"} (Ctrl+Z to undo).`);
+		applyTextEdits(edits, `Deleted ${targetRows.length} ${targetRows.length === 1 ? "row" : "rows"} (${tableModKeyLabel()}+Z to undo).`);
 	};
 
 	const statusCol = createMemo(() => {
@@ -3875,16 +3963,19 @@ export function TableView(props: { path: string; group?: number }) {
 			{ label: "Enter custom value…", value: { kind: "custom" }, icon: "edit", divide: suggestions.length > 0 },
 			{ label: "Clear value", value: { kind: "clear" }, icon: "discard", danger: true },
 		];
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
+		const staleWs = () => workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch;
 		const picked = await quickPick<StatusPick>({
 			title: `Set “${headerName(col)}” for ${visCount} selected ${visCount === 1 ? "row" : "rows"}`,
 			placeholder: `Pick a value for ${headerName(col) || "status"}…`,
 			items,
 		});
-		if (!picked || isModelGone() || !guardWritable()) return;
+		if (!picked || isModelGone() || staleWs() || !guardWritable()) return;
 		if (picked.kind === "clear") return bulkSetColumn(col, "");
 		if (picked.kind === "custom") {
 			const custom = await ask(`Value for “${headerName(col)}”`);
-			if (custom !== null && !isModelGone() && guardWritable()) bulkSetColumn(col, custom);
+			if (custom !== null && !isModelGone() && !staleWs() && guardWritable()) bulkSetColumn(col, custom);
 			return;
 		}
 		bulkSetColumn(col, picked.value);
@@ -3919,16 +4010,19 @@ export function TableView(props: { path: string; group?: number }) {
 			{ label: "Enter custom ticket key…", value: { kind: "custom" }, icon: "edit", divide: items.length > 0 },
 			{ label: "Clear ticket", value: { kind: "clear" }, icon: "discard", danger: true },
 		);
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
+		const staleWs = () => workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch;
 		const picked = await quickPick<TicketPick>({
 			title: `Assign ticket for ${visCount} selected ${visCount === 1 ? "row" : "rows"}`,
 			placeholder: "Type a ticket key or title…",
 			items,
 		});
-		if (!picked || isModelGone() || !guardWritable()) return;
+		if (!picked || isModelGone() || staleWs() || !guardWritable()) return;
 		if (picked.kind === "clear") return bulkSetColumn(col, "");
 		if (picked.kind === "custom") {
 			const custom = await ask("Ticket key (e.g. LIMS-101)");
-			if (custom !== null && !isModelGone() && guardWritable()) bulkSetColumn(col, custom.trim());
+			if (custom !== null && !isModelGone() && !staleWs() && guardWritable()) bulkSetColumn(col, custom.trim());
 			return;
 		}
 		bulkSetColumn(col, picked.key);
@@ -3952,15 +4046,18 @@ export function TableView(props: { path: string; group?: number }) {
 				detail: `Column ${i + 1} · ${nonEmpty}/${t.rows.length} filled`,
 			};
 		});
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
+		const staleWs = () => workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch;
 		const col = await quickPick<number>({
 			title: `Fill column for ${visCount} selected ${visCount === 1 ? "row" : "rows"}`,
 			placeholder: "Choose a column to fill…",
 			items,
 		});
-		if (col === null || isModelGone() || !guardWritable()) return;
+		if (col === null || isModelGone() || staleWs() || !guardWritable()) return;
 		const colName = headerName(col) || `Column ${col + 1}`;
 		const val = await ask(`Value for “${colName}” across ${visCount} selected ${visCount === 1 ? "row" : "rows"}`, "");
-		if (val === null || isModelGone() || !guardWritable()) return;
+		if (val === null || isModelGone() || staleWs() || !guardWritable()) return;
 		bulkSetColumn(col, val);
 	};
 
@@ -3990,12 +4087,14 @@ export function TableView(props: { path: string; group?: number }) {
 				detail: `${distinct.size} ${distinct.size === 1 ? "group" : "groups"}`,
 			});
 		});
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const picked = await quickPick<GroupPick>({
 			title: "Group rows by column",
 			placeholder: "Choose a column to group by…",
 			items,
 		});
-		if (picked === null || isModelGone()) return;
+		if (picked === null || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
 		if (picked === "clear") {
 			setGroupByCol(null);
 			setCollapsedGroups(new Set<string>());
@@ -4010,16 +4109,19 @@ export function TableView(props: { path: string; group?: number }) {
 			notifyReadOnly();
 			return;
 		}
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
+		const staleWs = () => workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch;
 		const name = (await ask("New column name"))?.trim();
-		if (!name || isModelGone() || !guardWritable()) return;
+		if (!name || isModelGone() || staleWs() || !guardWritable()) return;
 		const defVal = await ask(`Default value for existing rows in “${name}” (leave blank for empty)`, "");
 		if (defVal === null) return;
-		if (isModelGone() || !guardWritable()) return;
+		if (isModelGone() || staleWs() || !guardWritable()) return;
 		// One cell put into each record, and nothing that is there written anew.
 		const raw = model.getValue();
 		const added = addCsvColumnEdits(raw, parseCurrentCsv(raw), name, defVal);
 		const edits = added ? keptEdits(added) : null;
-		if (edits) applyTextEdits(edits, `Added column “${name}” (Ctrl+Z to undo).`);
+		if (edits) applyTextEdits(edits, `Added column “${name}” (${tableModKeyLabel()}+Z to undo).`);
 	};
 
 	const renameColumnInteractive = async (col: number) => {
@@ -4028,9 +4130,11 @@ export function TableView(props: { path: string; group?: number }) {
 			notifyReadOnly();
 			return;
 		}
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const oldName = headerName(col);
 		const nextName = (await ask(`Rename column “${oldName || `Column ${col + 1}`}” to`, oldName))?.trim();
-		if (!nextName || nextName === oldName || isModelGone() || !guardWritable()) return;
+		if (!nextName || nextName === oldName || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch || !guardWritable()) return;
 		// The one cell of the header.
 		const renamed = renameCsvColumnEdits(parseCurrentCsv(model.getValue()), col, nextName);
 		const edits = renamed ? keptEdits(renamed) : null;
@@ -4043,9 +4147,11 @@ export function TableView(props: { path: string; group?: number }) {
 			notifyReadOnly();
 			return;
 		}
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const name = headerName(col) || `Column ${col + 1}`;
 		if ((await choose(`Delete column “${name}” and all of its values?`, ["Delete column"], { danger: "Delete column" })) !== "Delete column") return;
-		if (isModelGone() || !guardWritable()) return;
+		if (isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch || !guardWritable()) return;
 		const raw = model.getValue();
 		const fresh = parseCurrentCsv(raw);
 		// That cell and one delimiter out of each record that has it, and no other part of the text.
@@ -4106,7 +4212,7 @@ export function TableView(props: { path: string; group?: number }) {
 		clearFindSelectionScope();
 		clearRowHeights();
 		closeFilterMenu(false);
-		applyTextEdits(edits, `Deleted column “${name}” (Ctrl+Z to undo).`);
+		applyTextEdits(edits, `Deleted column “${name}” (${tableModKeyLabel()}+Z to undo).`);
 		const afterAlt = model.getAlternativeVersionId();
 		if (afterAlt !== beforeAlt) {
 			const afterSnap: ColumnUiSnapshot = {
@@ -4136,12 +4242,14 @@ export function TableView(props: { path: string; group?: number }) {
 		}
 		const sorts = order();
 		if (!sorts.length) return;
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		if (hasActiveFilters()) {
 			const ok = await choose(
 				"Filters are active. Applying sort writes the sorted order for all rows in the file (including hidden rows).",
 				["Apply sort to file"],
 			);
-			if (ok !== "Apply sort to file" || isModelGone() || !guardWritable()) return;
+			if (ok !== "Apply sort to file" || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch || !guardWritable()) return;
 		}
 		const raw = model.getValue();
 		const t = parseCurrentCsv(raw);
@@ -4172,7 +4280,7 @@ export function TableView(props: { path: string; group?: number }) {
 		clearFindSelectionScope();
 		clearRowHeights();
 		applyTextEdit(edit);
-		notify("Saved row sort order to file (Ctrl+Z to undo).");
+		notify(`Saved row sort order to file (${tableModKeyLabel()}+Z to undo).`);
 		queueMicrotask(() => rootEl?.focus());
 	};
 
@@ -4229,12 +4337,14 @@ export function TableView(props: { path: string; group?: number }) {
 				detail: c.detail,
 				icon: "table",
 			}));
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const target = await quickPick<CsvDelimiter>({
 			title: `Convert file delimiter from ${delimiterLabel(cur)}`,
 			placeholder: "Choose target delimiter…",
 			items,
 		});
-		if (!target || isModelGone() || !guardWritable()) return;
+		if (!target || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch || !guardWritable()) return;
 		const raw = model.getValue();
 		const fresh = parseCurrentCsv(raw);
 		const next = convertCsvDelimiter(raw, fresh, target);
@@ -4247,7 +4357,7 @@ export function TableView(props: { path: string; group?: number }) {
 		// The one writer that does not ask `keptEdits`: it is the one that means to change what the file is read with.
 		// And the one that writes the whole text: the delimiter is in every record. What is not a delimiter is
 		// written as it was (`convertCsvDelimiter`).
-		applyFullText(next, `Converted file delimiter to ${delimiterLabel(target)} (Ctrl+Z to undo).`);
+		applyFullText(next, `Converted file delimiter to ${delimiterLabel(target)} (${tableModKeyLabel()}+Z to undo).`);
 		const afterAlt = model.getAlternativeVersionId();
 		if (afterAlt !== beforeAlt) {
 			setDelimiterOverride(after);
@@ -4297,17 +4407,19 @@ export function TableView(props: { path: string; group?: number }) {
 	const syncDatabaseRegistryFromSchema = async () => {
 		const root = state.workspace?.root;
 		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		if (!model || !root || !isPrimaryDatabaseRegistry()) return;
 		if (isReadOnly()) {
 			notifyReadOnly();
 			return;
 		}
+		const staleSync = () => isModelGone() || state.workspace?.root !== root || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch;
 		const fileLabel = baseName(props.path);
 		const schemaRel = state.project?.schema ?? "schema";
 		const schemaDir = joinPath(root, ...schemaRel.split(/[\\/]/).filter((p) => p && p !== "."));
 		try {
 			const allFiles = await backend.files();
-			if (isModelGone() || state.workspace?.root !== root || workspaceKey() !== startWsKey) return;
+			if (staleSync()) return;
 			const sqlFiles = allFiles.filter((f) => isInside(schemaDir, f) && /\.(sql|ddl|pks|pkb)$/i.test(f));
 			if (!sqlFiles.length) {
 				notify(`No SQL files found under ${schemaRel}/ to sync from.`);
@@ -4341,7 +4453,7 @@ export function TableView(props: { path: string; group?: number }) {
 			for (const file of sqlFiles) {
 				const relFile = relativeTo(root, file).split("\\").join("/");
 				const res = await textOrWhy(() => backend.read(file), relFile, root);
-				if (isModelGone() || state.workspace?.root !== root || workspaceKey() !== startWsKey) return;
+				if (staleSync()) return;
 				if ("why" in res) {
 					unread.push({ file: relFile, why: res.why });
 					continue;
@@ -4416,7 +4528,7 @@ export function TableView(props: { path: string; group?: number }) {
 				if (picked !== "Append rows") return;
 				doAppend = true;
 			}
-			if (isModelGone() || state.workspace?.root !== root || workspaceKey() !== startWsKey || !guardWritable()) return;
+			if (staleSync() || !guardWritable()) return;
 
 			const nl = model.getEOL();
 			const textNow = model.getValue();
@@ -4497,9 +4609,9 @@ export function TableView(props: { path: string; group?: number }) {
 			if (doAppend && discovered.length) parts.push(`added ${discovered.length} SQL ${discovered.length === 1 ? "object" : "objects"}`);
 			if (markedCount) parts.push(`marked ${markedCount} as “gone”`);
 			const summary = parts.join(" and ");
-			notify(`${summary.charAt(0).toUpperCase()}${summary.slice(1)} in ${fileLabel} (Ctrl+Z to undo).${!doMarkGone ? droppedMsg : ""}`);
+			notify(`${summary.charAt(0).toUpperCase()}${summary.slice(1)} in ${fileLabel} (${tableModKeyLabel()}+Z to undo).${!doMarkGone ? droppedMsg : ""}`);
 		} catch (e: any) {
-			if (!disposed && state.workspace?.root === root && workspaceKey() === startWsKey) {
+			if (!disposed && state.workspace?.root === root && workspaceKey() === startWsKey && workspaceResetEpoch() === startEpoch) {
 				notify(`Could not sync schema SQL: ${e?.message ?? e}`, "error");
 			}
 		}
@@ -4513,6 +4625,8 @@ export function TableView(props: { path: string; group?: number }) {
 			notifyReadOnly();
 			return;
 		}
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const grid = parseClipboardGrid(raw);
 		if (!grid.length) return;
 		const cols = visibleColumns();
@@ -4544,7 +4658,7 @@ export function TableView(props: { path: string; group?: number }) {
 				.filter(Boolean)
 				.join(" and ");
 			const ok = await choose(`Filters are active. Pasting ${grid.length} rows will ${summary}.`, ["Paste here"]);
-			if (ok !== "Paste here" || isModelGone() || !guardWritable()) return;
+			if (ok !== "Paste here" || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch || !guardWritable()) return;
 		}
 
 		const curText = model.getValue();
@@ -4638,7 +4752,7 @@ export function TableView(props: { path: string; group?: number }) {
 		// The notice gave the size of what was copied as the size of what was pasted. The widest row is found by a
 		// loop (`greatest`): with the rows spread into `Math.max`, a paste of 130,000 rows landed and then threw here.
 		const fit = pasteFit(greatest(grid, (r) => r.length), startVisCol, cols.length);
-		notify(pasteNotice(grid.length, fit.cols, fit.leftOut));
+		notify(pasteNotice(grid.length, fit.cols, fit.leftOut, tableModKeyLabel()));
 	};
 
 	// --- In-table Find & Replace (Ctrl+F / Ctrl+H) --------------------------
@@ -4920,7 +5034,7 @@ export function TableView(props: { path: string; group?: number }) {
 		const changed = applyCellUpdates(updates);
 		if (!changed) return;
 		setFindMatchIdx(0);
-		notify(`Replaced in ${changed} ${changed === 1 ? "cell" : "cells"} (Ctrl+Z to undo).`);
+		notify(`Replaced in ${changed} ${changed === 1 ? "cell" : "cells"} (${tableModKeyLabel()}+Z to undo).`);
 	};
 
 	/** Jumps to the next (`delta = 1`, F8) or previous (`delta = -1`, Shift+F8) inline validation issue. */
@@ -5367,8 +5481,10 @@ export function TableView(props: { path: string; group?: number }) {
 			})),
 			...(hiddenList.length > 1 ? ["separator" as const, { label: "Show all columns", value: "show-all" }] : []),
 		];
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const picked = await chooseFromMenu("Hidden columns", items, at);
-		if (!picked || isModelGone()) return;
+		if (!picked || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
 		if (picked === "show-all") showAllCols();
 		else if (picked.startsWith("show:")) showCol(Number(picked.slice(5)));
 	};
@@ -5593,7 +5709,7 @@ export function TableView(props: { path: string; group?: number }) {
 			columnsAcross.set(colSnapshotTransitionKey(afterAlt, beforeAlt), moves.undone);
 			columnsAcross.set(colSnapshotTransitionKey(beforeAlt, afterAlt), moves.made);
 		}
-		notify("Saved column order to file (Ctrl+Z to undo).");
+		notify(`Saved column order to file (${tableModKeyLabel()}+Z to undo).`);
 		queueMicrotask(() => rootEl?.focus());
 	};
 
@@ -5680,6 +5796,7 @@ export function TableView(props: { path: string; group?: number }) {
 		};
 
 		const onKey = (ev: KeyboardEvent) => {
+			if (isImeComposing(ev)) return;
 			if (ev.key === "Escape" && dragging) {
 				ev.preventDefault();
 				ev.stopPropagation();
@@ -5703,7 +5820,7 @@ export function TableView(props: { path: string; group?: number }) {
 
 	/** Arrow / Shift+Arrow / Page / Home / End / Alt+Arrow keys index `displayRows()` across virtualized windows; ContextMenu / Shift+F10 opens cell actions (ADR 0010). */
 	const onCellKey = (e: KeyboardEvent, row: number, column: number, cellEl?: HTMLElement) => {
-		if (editing()) return;
+		if (isImeComposing(e) || editing()) return;
 		const targetEl = e.target as HTMLElement | null;
 		const onInnerButton = targetEl !== e.currentTarget && Boolean(targetEl?.closest("button"));
 		if (isContextMenuKey(e)) {
@@ -5845,7 +5962,7 @@ export function TableView(props: { path: string; group?: number }) {
 	 */
 	const keyToActiveCell = (e: KeyboardEvent): boolean => {
 		const keyOs = currentKeyOs();
-		if (editing() || modalOpen() || !keyActsOnCell(e, keyOs)) return false;
+		if (isImeComposing(e) || editing() || modalOpen() || !keyActsOnCell(e, keyOs)) return false;
 		const ac = activeCell();
 		if (!ac) {
 			const isNavKey =
@@ -5890,7 +6007,7 @@ export function TableView(props: { path: string; group?: number }) {
 	};
 
 	const onGhostKey = (e: KeyboardEvent, column: number) => {
-		if (editing()) return;
+		if (isImeComposing(e) || editing()) return;
 		if (isContextMenuKey(e)) {
 			e.preventDefault();
 			e.stopPropagation();
@@ -6035,8 +6152,10 @@ export function TableView(props: { path: string; group?: number }) {
 			{ label: "Delete row", value: "delete", danger: true, disabled: ro },
 		];
 
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const picked = await chooseFromMenu(`Actions for ${col}, row ${row + 1}`, items, at);
-		if (!picked || isModelGone()) return;
+		if (!picked || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
 		if (picked === "open-schema" && schemaDoc) {
 			void openFile(schemaDoc.path);
 		} else if (picked === "open-file" && fileLink) {
@@ -6185,8 +6304,10 @@ export function TableView(props: { path: string; group?: number }) {
 				: []),
 		];
 
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const picked = await chooseFromMenu(`Actions for column ${col}`, items, at);
-		if (!picked || isModelGone()) return;
+		if (!picked || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
 		if (picked === "sort-asc") setOrder((prev) => setColumnSortDirection(prev, column, false, false));
 		else if (picked === "sort-desc") setOrder((prev) => setColumnSortDirection(prev, column, true, false));
 		else if (picked === "sort-add-asc") setOrder((prev) => setColumnSortDirection(prev, column, false, true));
@@ -6255,8 +6376,10 @@ export function TableView(props: { path: string; group?: number }) {
 			"separator",
 			{ label: hasRule ? `Configure “${shortLabel(col)}” badges…` : `Format “${shortLabel(col)}” as badges…`, value: "badges" },
 		];
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const picked = await chooseFromMenu(`Actions for new row (${col})`, items, at);
-		if (!picked || isModelGone()) return;
+		if (!picked || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
 		if (picked === "edit-ghost") {
 			if (!guardWritable()) return;
 			setEditing({ ghost: true, column });
@@ -6369,8 +6492,10 @@ export function TableView(props: { path: string; group?: number }) {
 			...submenuOrInline("Column layout", layoutResetEntries),
 		];
 
+		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const picked = await chooseFromMenu("Table actions", items, at);
-		if (!picked || isModelGone()) return;
+		if (!picked || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
 		if (picked === "find") {
 			openFind(false);
 		} else if (picked === "filter-rows") {
@@ -6466,6 +6591,7 @@ export function TableView(props: { path: string; group?: number }) {
 				void pasteGridAt(raw);
 			}}
 			onKeyDown={(e) => {
+				if (isImeComposing(e)) return;
 				// A key pressed on the table itself, not on a cell in it, goes to the active cell.
 				if (e.target === e.currentTarget && keyToActiveCell(e)) return;
 				// F8 / Shift+F8: jump to next/previous inline validation issue across the table.
@@ -6747,7 +6873,7 @@ export function TableView(props: { path: string; group?: number }) {
 							type="button"
 							class="link table-reorder-apply"
 							disabled={isReadOnly()}
-							title={readOnlyTip("Write the current row sort order into the CSV file (Ctrl+Z undoes)")}
+							title={readOnlyTip(`Write the current row sort order into the CSV file (${tableModKeyLabel()}+Z undoes)`)}
 							onClick={() => void applySortToFile()}
 						>
 							Apply sort to file
@@ -6765,7 +6891,7 @@ export function TableView(props: { path: string; group?: number }) {
 							type="button"
 							class="link table-reorder-apply"
 							disabled={isReadOnly()}
-							title={readOnlyTip("Write the current column order into the CSV file (Ctrl+Z undoes)")}
+							title={readOnlyTip(`Write the current column order into the CSV file (${tableModKeyLabel()}+Z undoes)`)}
 							onClick={applyColumnOrderToFile}
 						>
 							Apply to file
@@ -6798,7 +6924,7 @@ export function TableView(props: { path: string; group?: number }) {
 						class={["icon-btn table-find-open-btn", { active: findOpen() }]}
 						aria-label="Find and replace in table"
 						aria-pressed={findOpen() ? "true" : "false"}
-						title="Find & replace in table (Ctrl+F / Ctrl+H)"
+						title={`Find & replace in table (${tableModKeyLabel()}+F / ${tableModKeyLabel()}+H)`}
 						onClick={() => (findOpen() ? closeFind() : openFind(false))}
 					>
 						<Icon name="search" />
@@ -6839,7 +6965,7 @@ export function TableView(props: { path: string; group?: number }) {
 							class="icon-btn table-find-icon-btn"
 							aria-expanded={replaceOpen() ? "true" : "false"}
 							aria-label={replaceOpen() ? "Hide replace" : "Show replace"}
-							title={replaceOpen() ? "Hide replace" : "Show replace (Ctrl+H)"}
+							title={replaceOpen() ? "Hide replace" : `Show replace (${tableModKeyLabel()}+H)`}
 							onClick={() => setReplaceOpen((v) => !v)}
 						>
 							<Icon name={replaceOpen() ? "chevron-down" : "chevron-right"} />
@@ -6858,6 +6984,7 @@ export function TableView(props: { path: string; group?: number }) {
 								revealFirstMatchAfterFlush();
 							}}
 							onKeyDown={(e) => {
+								if (isImeComposing(e)) return;
 								if (e.key === "Enter") {
 									e.preventDefault();
 									findStep(e.shiftKey ? -1 : 1);
@@ -7002,6 +7129,7 @@ export function TableView(props: { path: string; group?: number }) {
 								value={replaceText()}
 								onInput={(e) => setReplaceText(e.currentTarget.value)}
 								onKeyDown={(e) => {
+									if (isImeComposing(e)) return;
 									if (e.key === "Enter") {
 										e.preventDefault();
 										if (e.ctrlKey || e.metaKey || e.altKey) replaceAll();
@@ -7026,7 +7154,7 @@ export function TableView(props: { path: string; group?: number }) {
 								type="button"
 								class="table-find-btn"
 								disabled={isReadOnly() || findMatches().length === 0}
-								title={readOnlyTip("Replace all matches in one undoable edit (Ctrl+Enter)")}
+								title={readOnlyTip(`Replace all matches in one undoable edit (${tableModKeyLabel()}+Enter)`)}
 								onClick={replaceAll}
 							>
 								Replace all
@@ -7162,6 +7290,7 @@ export function TableView(props: { path: string; group?: number }) {
 											onPointerDown={(e) => onHeaderPointerDown(e, col(), visIdx)}
 											onContextMenu={(e) => void onHeaderContextMenu(e, col())}
 											onKeyDown={(e) => {
+												if (isImeComposing(e)) return;
 												if (isContextMenuKey(e)) {
 													e.preventDefault();
 													e.stopPropagation();
@@ -7192,6 +7321,7 @@ export function TableView(props: { path: string; group?: number }) {
 														sortBy(col(), e.shiftKey);
 													}}
 													onKeyDown={(e) => {
+														if (isImeComposing(e)) return;
 														if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
 															e.preventDefault();
 															const targetCol = col();
@@ -7519,7 +7649,7 @@ export function TableView(props: { path: string; group?: number }) {
 																										title={
 																											fl().missing
 																												? `${value().trim()} — file not found in workspace`
-																												: `Open ${value().trim()} (Click or Ctrl+Click)`
+																												: `Open ${value().trim()} (Click or ${tableModKeyLabel()}+Click)`
 																										}
 																										onClick={(e) => (e.stopPropagation(), void openFile(fl().path))}
 																										onDblClick={(e) => e.stopPropagation()}
@@ -7535,7 +7665,7 @@ export function TableView(props: { path: string; group?: number }) {
 																								type="button"
 																								tabindex={cellTabIndex()}
 																								class="link table-cell-link"
-																								title={`Open schema doc: ${relativeTo(state.workspace?.root, doc().path)} (Click or Ctrl+Click)`}
+																								title={`Open schema doc: ${relativeTo(state.workspace?.root, doc().path)} (Click or ${tableModKeyLabel()}+Click)`}
 																								onClick={(e) => (e.stopPropagation(), void openFile(doc().path))}
 																								onDblClick={(e) => e.stopPropagation()}
 																							>
@@ -7604,7 +7734,7 @@ export function TableView(props: { path: string; group?: number }) {
 																			class="table-cell-multiline"
 																			value={initVal}
 																			rows={Math.min(6, Math.max(2, initVal.split(/\r?\n/).length))}
-																			aria-label={`${headerName(targetCol) || "Cell"}, row ${rowIdx + 1} (Ctrl+Enter to save)`}
+																			aria-label={`${headerName(targetCol) || "Cell"}, row ${rowIdx + 1} (${tableModKeyLabel()}+Enter to save)`}
 																			ref={(el) =>
 																				queueMicrotask(() => {
 																					if (!el.isConnected) return;
@@ -7619,6 +7749,7 @@ export function TableView(props: { path: string; group?: number }) {
 																			}
 																			onKeyDown={(e) => {
 																				e.stopPropagation();
+																				if (isImeComposing(e)) return;
 																				if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
 																					e.preventDefault();
 																					finish(e.currentTarget.value, cellRange()?.isMulti ? "range" : "down");
@@ -7663,6 +7794,7 @@ export function TableView(props: { path: string; group?: number }) {
 																		}}
 																		onKeyDown={(e) => {
 																			e.stopPropagation();
+																			if (isImeComposing(e)) return;
 																			const opts = pickerOptions();
 																			if (pickerOpen() && opts.length > 0) {
 																				if (e.key === "ArrowDown") {
@@ -7807,7 +7939,7 @@ export function TableView(props: { path: string; group?: number }) {
 																	value={seed}
 																	rows={Math.min(6, Math.max(2, seed.split(/\r?\n/).length))}
 																	placeholder={colLabel()}
-																	aria-label={`New row, ${colLabel()} (Ctrl+Enter to save)`}
+																	aria-label={`New row, ${colLabel()} (${tableModKeyLabel()}+Enter to save)`}
 																	ref={(el) =>
 																		queueMicrotask(() => {
 																			if (!el.isConnected) return;
@@ -7818,6 +7950,7 @@ export function TableView(props: { path: string; group?: number }) {
 																	}
 																	onKeyDown={(e) => {
 																		e.stopPropagation();
+																		if (isImeComposing(e)) return;
 																		if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
 																			e.preventDefault();
 																			finish(e.currentTarget.value, "down");
@@ -7862,6 +7995,7 @@ export function TableView(props: { path: string; group?: number }) {
 																}}
 																onKeyDown={(e) => {
 																	e.stopPropagation();
+																	if (isImeComposing(e)) return;
 																	const opts = pickerOptions();
 																	if (pickerOpen() && opts.length > 0) {
 																		if (e.key === "ArrowDown") {
@@ -7950,7 +8084,7 @@ export function TableView(props: { path: string; group?: number }) {
 					<button type="button" class="table-bulk-btn" disabled={isReadOnly()} title={readOnlyTip()} onClick={() => void bulkFillAnyColumn()}>
 						Set column…
 					</button>
-					<button type="button" class="table-bulk-btn" title="Copy selected rows as TSV for Excel/Sheets (Ctrl+C)" onClick={() => void copySelectedAsTsv()}>
+					<button type="button" class="table-bulk-btn" title={`Copy selected rows as TSV for Excel/Sheets (${tableModKeyLabel()}+C)`} onClick={() => void copySelectedAsTsv()}>
 						Copy TSV
 					</button>
 					<button type="button" class="table-bulk-btn" onClick={() => void copySelectedAsCsv()}>

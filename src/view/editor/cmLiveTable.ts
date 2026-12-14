@@ -36,7 +36,8 @@ import {
 import { baseName, isInside, relativeTo, resolvePath } from "../../shared/paths";
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { backend, fileExists, inApp } from "../backend";
-import { canonical, folderForPath, historyChanged, isPathReadOnly, notify, setState, state as appState, workspaceKey } from "../state";
+import { displayKeyForPlatform, isMacPlatform } from "../keys";
+import { canonical, folderForPath, historyChanged, isPathReadOnly, notify, setState, state as appState, workspaceKey, workspaceResetEpoch } from "../state";
 import { createWithText } from "../templater";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
 import {
@@ -372,9 +373,10 @@ export class TableWidget extends WidgetType {
 				const docsRel = (appState.project?.docs ?? "docs").replace(/^[./\\]+|[\\/]+$/g, "");
 				const defaultRel = isPrimary ? `${docsRel}/exports/${filename}` : `exports/${filename}`;
 				const startWs = workspaceKey();
+				const startEpoch = workspaceResetEpoch();
 				const { ask, choose } = await import("../dialogs");
 				const picked = (await ask("Export table CSV to (path in workspace)", defaultRel))?.trim();
-				if (!picked || workspaceKey() !== startWs) return;
+				if (!picked || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 				const cleanRel = picked.replace(/\\/g, "/").replace(/^\/+/, "");
 				const dest = resolvePath(exportRoot, cleanRel);
 				if (!isInside(exportRoot, dest)) {
@@ -387,7 +389,7 @@ export class TableWidget extends WidgetType {
 				}
 				try {
 					const exists = await fileExists(dest);
-					if (workspaceKey() !== startWs) return;
+					if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 					if (exists) {
 						const OVERWRITE = "Overwrite file";
 						if (
@@ -397,7 +399,7 @@ export class TableWidget extends WidgetType {
 						) {
 							return;
 						}
-						if (workspaceKey() !== startWs) return;
+						if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 					}
 					if (isPathReadOnly(dest)) {
 						notify("Cannot export CSV inside a read-only workspace folder.", "error");
@@ -405,13 +407,13 @@ export class TableWidget extends WidgetType {
 					}
 					if (exists) {
 						await backend.historyKeep(dest).catch(() => {});
-						if (workspaceKey() !== startWs) return;
+						if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 						await backend.write(dest, csvText);
 						historyChanged.fire(canonical(dest));
 					} else {
 						await createWithText(backend, dest, csvText);
 					}
-					if (workspaceKey() !== startWs) return;
+					if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 					setState((s) => {
 						s.treeVersion += 1;
 					});
@@ -615,13 +617,14 @@ export class TableWidget extends WidgetType {
 				return btn;
 			};
 
+			const copyKey = displayKeyForPlatform("ctrl+c", isMacPlatform());
 			if (ctrl.selectedRange) {
 				const rCount = ctrl.selectedRange.maxRow - ctrl.selectedRange.minRow + 1;
 				const cCount = ctrl.selectedRange.maxCol - ctrl.selectedRange.minCol + 1;
 				const badge = document.createElement("span");
 				badge.className = "cm-tbl-range-badge";
 				badge.textContent = `${rCount}x${cCount} selected`;
-				badge.title = "Press Ctrl+C to copy selected cells as TSV, or Esc to clear selection";
+				badge.title = `Press ${copyKey} to copy selected cells as TSV, or Esc to clear selection`;
 				hoverBarEl.appendChild(badge);
 			}
 
@@ -645,7 +648,7 @@ export class TableWidget extends WidgetType {
 					{
 						icon: "\uebcc",
 						label: "TSV",
-						title: ctrl.selectedRange ? "Copy selected cells as TSV (Ctrl+C)" : "Copy entire table as TSV (Excel / Sheets)",
+						title: ctrl.selectedRange ? `Copy selected cells as TSV (${copyKey})` : "Copy entire table as TSV (Excel / Sheets)",
 					},
 					() => void copyDelimited("tsv", ctrl.selectedRange),
 				),
@@ -934,6 +937,7 @@ export class TableWidget extends WidgetType {
 				});
 
 				ta.addEventListener("keydown", (e) => {
+					if (e.isComposing || e.keyCode === 229) return;
 					if (completer.handleKeyDown(e)) return;
 					if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "v") {
 						plainPasteUntil = performance.now() + 400;
@@ -1381,9 +1385,10 @@ export class TableWidget extends WidgetType {
 			const DEL_ROW = "Delete row";
 			const DEL_COL = "Delete column";
 
+			const copyKey = displayKeyForPlatform("ctrl+c", isMacPlatform());
 			const entries: RowMenuEntry[] = ctrl.readMode
 				? [
-						{ label: COPY_TSV, value: COPY_TSV, keys: hasRange ? "Ctrl+C" : undefined },
+						{ label: COPY_TSV, value: COPY_TSV, keys: hasRange ? copyKey : undefined },
 						COPY_CSV,
 						"separator",
 						EXPORT_CSV,
@@ -1420,17 +1425,18 @@ export class TableWidget extends WidgetType {
 						{ label: DEL_ROW, value: DEL_ROW, danger: true, disabled: row <= 0 || t.rows.length <= 1 },
 						{ label: DEL_COL, value: DEL_COL, danger: true, disabled: t.alignments.length <= 1 },
 						"separator",
-						{ label: COPY_TSV, value: COPY_TSV, keys: hasRange ? "Ctrl+C" : undefined },
+						{ label: COPY_TSV, value: COPY_TSV, keys: hasRange ? copyKey : undefined },
 						COPY_CSV,
 						EXPORT_CSV,
 					];
 
 			const at = { x: e.clientX, y: e.clientY };
 			const box = ctrl.activeTextarea && ctrl.activeTextarea.isConnected ? ctrl.activeTextarea : undefined;
+			const startEpoch = workspaceResetEpoch();
 			void (async () => {
 				const { chooseFromMenu } = await import("../panels/RowMenu");
 				const picked = await chooseFromMenu("Table actions", entries, at, box ? { box } : {});
-				if (!picked || !root.isConnected) return;
+				if (!picked || !root.isConnected || workspaceResetEpoch() !== startEpoch) return;
 				if (picked === COPY_TSV) return void copyDelimited("tsv", ctrl.selectedRange);
 				if (picked === COPY_CSV) return void copyDelimited("csv", ctrl.selectedRange);
 				if (picked === EXPORT_CSV) return void exportCsv(ctrl.selectedRange);

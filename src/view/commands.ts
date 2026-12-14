@@ -35,7 +35,7 @@ import { TEMPLATES } from "../shared/houseStyle";
 import { askAbout, attachFileToAgent } from "./agent/Agent";
 import { startTidy } from "./agent/tidy";
 import { isDebugSessionActive, isDebugSteppingActive } from "./debug/store";
-import { baseName, dirName, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
+import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
 import { defaultLayout, type DocFile, type Settings, type SettingsPatch } from "../shared/protocol";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
@@ -561,8 +561,32 @@ export const commands: Command[] = [
 	{ id: "new-layout", label: "New file layout…", detail: "A file the project reads or writes, described in the schema folder", run: () => void newSchema("files") },
 	{ id: "generate-schema-doc", label: "Generate table doc from SQL…", detail: "Turn CREATE TABLE DDL under schema/ into a Markdown column reference", run: () => void generateSchemaDocFromSql() },
 	{ id: "generate-er-diagram", label: "Schema: Generate Mermaid ER Diagram…", detail: "Parse workspace SQL DDL into a Mermaid erDiagram block", run: () => void generateErDiagramCommand() },
-	{ id: "open-schema-at-cursor", label: "Schema: Open schema doc for table at cursor…", detail: "Jump from a table or message name in SSL/SQL to its documented schema/ file", run: () => void import("./editor/schemaHover").then((m) => m.openSchemaAtCursor()) },
-	{ id: "add-selection-to-registry", label: "Registry: Add selection to registry for active ticket…", detail: "Append the selected constant, setting, or table name to a CSV registry linked to the active ticket", run: () => void import("./editor/schemaHover").then((m) => m.addSelectionToRegistry()) },
+	{
+		id: "open-schema-at-cursor",
+		label: "Schema: Open schema doc for table at cursor…",
+		detail: "Jump from a table or message name in SSL/SQL to its documented schema/ file",
+		run: () => {
+			const startRoot = state.workspace?.root;
+			const startWsKey = workspaceKey(state.workspace);
+			const startEpoch = workspaceResetEpoch();
+			void import("./editor/schemaHover").then((m) => {
+				if (sameCmdWorkspace(startRoot, startWsKey, startEpoch)) return m.openSchemaAtCursor();
+			});
+		},
+	},
+	{
+		id: "add-selection-to-registry",
+		label: "Registry: Add selection to registry for active ticket…",
+		detail: "Append the selected constant, setting, or table name to a CSV registry linked to the active ticket",
+		run: () => {
+			const startRoot = state.workspace?.root;
+			const startWsKey = workspaceKey(state.workspace);
+			const startEpoch = workspaceResetEpoch();
+			void import("./editor/schemaHover").then((m) => {
+				if (sameCmdWorkspace(startRoot, startWsKey, startEpoch)) return m.addSelectionToRegistry();
+			});
+		},
+	},
 	{ id: "switch-active-ticket", label: "Ticket: Switch active working ticket…", detail: "Set or clear the workspace active ticket coordinating Agent, Git, Search, Docs & Graph", run: () => void pickActiveTicket() },
 	{ id: "open-active-ticket-side", label: "Ticket: Open active ticket to side", detail: "Pin the active working ticket beside your code in a split editor", run: () => void openActiveTicketToSide() },
 	{ id: "open-governing-doc", label: "Docs: Open governing doc for active file…", detail: "Jump from the active code or SQL file to a governing plan, spec, ticket, decision, or schema doc", run: () => void openGoverningDocCommand() },
@@ -598,6 +622,7 @@ export const commands: Command[] = [
 	{ id: "export-ticket-packet", label: "Export ticket release packet…", detail: "Bundle the active ticket, specs, plans, decisions, questions, and registry rows", run: async () => {
 		const startRoot = state.workspace?.root;
 		const startWsKey = workspaceKey(state.workspace);
+		const startEpoch = workspaceResetEpoch();
 		const key = ticketAtHand();
 		const ticketDoc = key ? docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase()) : undefined;
 		const caps = docsExportCapabilities({
@@ -625,12 +650,13 @@ export const commands: Command[] = [
 				...(caps.canExportTextOrHtml ? [{ label: "Markdown (.md)", value: "markdown" as const, detail: "Combined Markdown packet", icon: "file" as const }] : []),
 			],
 		});
-		if (!fmt || state.workspace?.root !== startRoot || workspaceKey(state.workspace) !== startWsKey) return;
+		if (!fmt || state.workspace?.root !== startRoot || workspaceKey(state.workspace) !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
 		await exportTicketPacket(ticketDoc.path, key, fmt);
 	} },
 	{ id: "export-deployment-manifest", label: "Export deployment / transport manifest…", detail: "Aggregate scripts, SQL/DDL, local Git commits, registry rows, rollback checklist & DEV->PROD sign-off", run: async () => {
 		const startRoot = state.workspace?.root;
 		const startWsKey = workspaceKey(state.workspace);
+		const startEpoch = workspaceResetEpoch();
 		const key = ticketAtHand();
 		const ticketDoc = key ? docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === key.toLowerCase()) : undefined;
 		const caps = docsExportCapabilities({
@@ -659,7 +685,7 @@ export const commands: Command[] = [
 				...(caps.canExportTextOrHtml ? [{ label: "HTML (.html)", value: "html" as const, detail: "Standalone printable manifest", icon: "file" as const }] : []),
 			],
 		});
-		if (!fmt || state.workspace?.root !== startRoot || workspaceKey(state.workspace) !== startWsKey) return;
+		if (!fmt || state.workspace?.root !== startRoot || workspaceKey(state.workspace) !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
 		await exportDeploymentManifest(ticketDoc.path, key, fmt);
 	} },
 	{ id: "closeout-ticket", label: "Ticket: Close out active ticket…", detail: "Review readiness, mark done, record milestone in STATE.md / README.md & check catalogs", run: () => {
@@ -1080,6 +1106,23 @@ async function openProjectSettings() {
 	await openFile(state.project.path);
 }
 
+const WIN32_RESERVED_PLAN_STEM_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:[. ]|$)/i;
+
+/**
+ * Sanitizes a plan filename stem across Linux, macOS, and Windows: strips control
+ * chars and `.plan.json`, replaces path/illegal delimiters, rejects `.git`/dot-only
+ * stems, strips leading/trailing dots & spaces, and neutralizes Win32 reserved device names (`C3-1`).
+ */
+export function sanitizePlanStem(raw: string): string {
+	const stripped = raw.replace(/[\x00-\x1f\x7f]/g, "").trim().replace(/\.plan\.json$/i, "");
+	if (!stripped) return "";
+	if (stripped.split(/[\\/]+/).some((seg) => hasDotGitSegment(seg))) return "";
+	let stem = stripped.replace(/[\\/:*?"<>|]+/g, "-").replace(/^[.\s]+|[.\s]+$/g, "");
+	if (!stem || /^\.+$/.test(stem) || hasDotGitSegment(stem)) return "";
+	if (WIN32_RESERVED_PLAN_STEM_RE.test(stem)) stem = `_${stem}`;
+	return stem;
+}
+
 /** A new plan in the project's plans folder (`design/` by default), opened as its chart (ADR 0005). */
 export async function newPlanCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
@@ -1087,6 +1130,9 @@ export async function newPlanCommand() {
 	const startWs = workspaceKey();
 	const startEpoch = workspaceResetEpoch();
 	const planDir = folderParts(state.project?.plans ?? "design");
+	if (planDir.some((seg) => seg === ".." || hasDotGitSegment(seg))) {
+		return notify("The configured plans folder is not allowed.", "error");
+	}
 	const planDirPath = joinPath(startRoot, ...planDir);
 	if (isPrimaryReadOnly() || isPathReadOnly(planDirPath)) {
 		const folder = readOnlyFolderForPath(planDirPath) ?? readOnlyFolderForPath(startRoot);
@@ -1095,9 +1141,12 @@ export async function newPlanCommand() {
 	const elsewhere = () => state.workspace?.root !== startRoot || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch;
 	const name = (await ask("Name of the new plan"))?.trim();
 	if (!name || elsewhere()) return;
-	const safeStem = name.replace(/\.plan\.json$/i, "").replace(/[\\/:*?"<>|]+/g, "-").trim();
+	const safeStem = sanitizePlanStem(name);
 	if (!safeStem) return notify("Enter a valid plan name.", "error");
 	const path = joinPath(startRoot, ...planDir, `${safeStem}.plan.json`);
+	if (!isInside(startRoot, path) || hasDotGitSegment(relativeTo(startRoot, path))) {
+		return notify("Enter a valid plan name.", "error");
+	}
 	if (isPathReadOnly(path)) {
 		const folder = readOnlyFolderForPath(path);
 		return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock it to create a plan.`, "error");
@@ -1116,6 +1165,7 @@ export async function newPlanCommand() {
 		try {
 			await backend.write(path, printPlan(ticket ? { ...newPlan(name), ticket } : newPlan(name)));
 		} catch (e: any) {
+			if (elsewhere()) return;
 			return notify(String(e?.message ?? e), "error");
 		}
 		if (elsewhere()) return;
@@ -1177,11 +1227,15 @@ async function upsertMarkdownToc() {
 	const doc = activeDoc();
 	if (!path || !doc || !isMarkdown(path)) return notify("Open a Markdown document first.");
 	if (isPathReadOnly(path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
+	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
 	const { upsertTocBlock } = await import("../shared/markdownEdit");
+	if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed() || isPathReadOnly(path)) return;
 	const before = doc.model.getValue();
 	const { text, updated } = upsertTocBlock(before);
 	if (!updated) return notify("No H2–H4 headings found (or table of contents is already up to date).");
 	const { applyText } = await import("./state");
+	if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed() || isPathReadOnly(path)) return;
 	if (!applyText(path, text)) return;
 	notify("Updated table of contents.");
 }
@@ -1651,7 +1705,7 @@ async function generateErDiagramCommand() {
 		const open = documents.get(canonical(p));
 		const rel = relativeTo(wsRoot, p);
 		const got = open ? { text: open.model.getValue() } : await textOrWhy(() => backend.read(p), rel, wsRoot);
-		if (state.workspace?.root !== wsRoot || workspaceKey() !== startWs) return;
+		if (elsewhere()) return;
 		if ("why" in got) unread.push({ file: rel, why: got.why });
 		else if (got.text.trim()) sqlChunks.push(got.text.trimEnd());
 	}
@@ -1711,7 +1765,7 @@ async function generateErDiagramCommand() {
 			},
 		],
 	});
-	if (!picked || state.workspace?.root !== wsRoot || workspaceKey() !== startWs) return;
+	if (!picked || elsewhere()) return;
 	if (picked === "copy") {
 		await copyText(diagram, `Copied Mermaid ER diagram (${tables.length} ${tables.length === 1 ? "table" : "tables"}).`);
 		return;
@@ -1758,13 +1812,17 @@ async function generateErDiagramCommand() {
 	} else {
 		const destRel = relativeTo(wsRoot, dest);
 		const got = await textOrWhy(() => backend.read(dest), destRel, wsRoot);
-		if (state.workspace?.root !== wsRoot || workspaceKey() !== startWs) return;
+		if (elsewhere()) return;
 		if ("text" in got) existing = got.text;
 		// A file that is there and could not be read (a text too large to open) was taken for no file: the diagram
 		// was written over the whole of it, with nothing asked and nothing kept of what it held.
-		else if (await fileExists(dest)) return notify(`${unreadFilesSaid([{ file: destRel, why: got.why }])} The diagram was not saved: nothing was written.`, "error");
+		else {
+			const existsNow = await fileExists(dest);
+			if (elsewhere()) return;
+			if (existsNow) return notify(`${unreadFilesSaid([{ file: destRel, why: got.why }])} The diagram was not saved: nothing was written.`, "error");
+		}
 	}
-	if (state.workspace?.root !== wsRoot || workspaceKey() !== startWs) return;
+	if (elsewhere()) return;
 
 	let nextText = `# Database ER Diagram\n\n${diagram}\n`;
 	let modeNote = "Saved Mermaid ER diagram to";
@@ -1781,7 +1839,7 @@ async function generateErDiagramCommand() {
 				[APPEND, REPLACE],
 				{ danger: REPLACE },
 			);
-			if (!answer || state.workspace?.root !== wsRoot || workspaceKey() !== startWs) return;
+			if (!answer || elsewhere()) return;
 			if (answer === APPEND) {
 				const eol = existing.includes("\r\n") ? "\r\n" : "\n";
 				const normDiagram = diagram.replace(/\r?\n/g, eol);
@@ -1810,27 +1868,40 @@ async function generateErDiagramCommand() {
 			if (wasClean && !(await save(destKey, { format: false }))) return;
 		} else {
 			if (existing !== null) await backend.historyKeep(dest).catch(() => {});
-			if (state.workspace?.root !== wsRoot || workspaceKey() !== startWs) return;
+			if (elsewhere()) return;
 			await backend.write(dest, nextText);
+			if (elsewhere()) return;
 			historyChanged.fire(destKey);
 		}
 	} catch (e: any) {
+		if (elsewhere()) return;
 		return notify(String(e?.message ?? e), "error");
 	}
-	if (state.workspace?.root !== wsRoot || workspaceKey() !== startWs) return;
+	if (elsewhere()) return;
 	setState((s) => { s.treeVersion += 1; });
 	await openFile(dest);
+	if (elsewhere()) return;
 	notify(`${modeNote} ${relativeTo(wsRoot, dest)}.`);
+}
+
+function sameCmdWorkspace(startRoot: string | undefined, startWsKey: string | null, startEpoch: number): boolean {
+	return (
+		state.workspace?.root === startRoot &&
+		workspaceKey(state.workspace) === startWsKey &&
+		workspaceResetEpoch() === startEpoch
+	);
 }
 
 async function renameTagCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
+	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to rename tags.", "error");
 	const startRoot = state.workspace.root;
+	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
 	const buckets = workspaceTags(docs());
 	if (!buckets.length) {
 		const typed = (await ask("Tag to rename across workspace (without #)"))?.trim();
-		if (typed && state.workspace?.root === startRoot && workspaceResetEpoch() === startEpoch) await renameTagAcrossWorkspace(typed);
+		if (typed && sameCmdWorkspace(startRoot, startWsKey, startEpoch)) await renameTagAcrossWorkspace(typed);
 		return;
 	}
 	const picked = await quickPick<string>({
@@ -1843,25 +1914,34 @@ async function renameTagCommand() {
 			icon: "tag",
 		})),
 	});
-	if (!picked || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
+	if (!picked || !sameCmdWorkspace(startRoot, startWsKey, startEpoch)) return;
 	await renameTagAcrossWorkspace(picked);
 }
 
 async function promoteQuestionCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
+	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to promote a question.", "error");
 	const startRoot = state.workspace.root;
+	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
+	const decisionsDir = joinPath(startRoot, ...folderParts(state.project?.docs ?? "docs"), "knowledge", "decisions");
+	if (isPathReadOnly(decisionsDir)) {
+		return notify("The decisions folder is read-only. Unlock it to promote a question.", "error");
+	}
 	const p = activePath();
 	const allDocs = docs();
 	const activeListed = p ? allDocs.find((d) => d.exists && canonical(d.path) === canonical(p)) : undefined;
 	if (activeListed?.group === "knowledge" && activeListed.kind === "questions") {
+		if (isPathReadOnly(activeListed.path)) {
+			return notify("Cannot promote a question inside a read-only workspace folder.", "error");
+		}
 		await promoteQuestionToDecision(activeListed.path);
 		return;
 	}
 	const questions = allDocs
-		.filter((d) => d.exists && !isCatalog(d) && d.group === "knowledge" && d.kind === "questions")
+		.filter((d) => d.exists && !isCatalog(d) && d.group === "knowledge" && d.kind === "questions" && !isPathReadOnly(d.path))
 		.sort((a, b) => Number(toneOf(b.status) === "done") - Number(toneOf(a.status) === "done") || a.name.localeCompare(b.name));
-	if (!questions.length) return notify("No question documents exist in this project yet.");
+	if (!questions.length) return notify("No writable question documents exist in this project yet.");
 	const chosen = await quickPick<DocFile>({
 		title: "Promote question to decision (ADR)",
 		placeholder: "Filter questions…",
@@ -1873,7 +1953,7 @@ async function promoteQuestionCommand() {
 			icon: "question",
 		})),
 	});
-	if (!chosen || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
+	if (!chosen || !sameCmdWorkspace(startRoot, startWsKey, startEpoch)) return;
 	await promoteQuestionToDecision(chosen.path);
 }
 
@@ -1894,8 +1974,14 @@ async function linkDocToTicketCommand() {
 
 async function archiveActiveTicketCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
+	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to archive a ticket.", "error");
 	const startRoot = state.workspace.root;
+	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
+	const archiveDir = joinPath(startRoot, ...folderParts(state.project?.docs ?? "docs"), "tickets", "archive");
+	if (isPathReadOnly(archiveDir)) {
+		return notify("The tickets archive folder is read-only. Unlock it to archive a ticket.", "error");
+	}
 	const allDocs = docs();
 	const p = activePath();
 	const openTicket = p
@@ -1913,8 +1999,17 @@ async function archiveActiveTicketCommand() {
 		await archiveTicket(activeTicket);
 		return;
 	}
-	const candidates = allDocs.filter((d) => d.exists && d.group === "tickets" && !isCatalog(d) && d.ticket && !isArchivedTicket(d));
-	if (!candidates.length) return notify("No active tickets found to archive.");
+	const candidates = allDocs.filter(
+		(d) =>
+			d.exists &&
+			d.group === "tickets" &&
+			!isCatalog(d) &&
+			d.ticket &&
+			!isArchivedTicket(d) &&
+			!isPathReadOnly(d.path) &&
+			(!d.ticketFolder || !isPathReadOnly(d.ticketFolder)),
+	);
+	if (!candidates.length) return notify("No writable active tickets found to archive.");
 	const chosen = await quickPick<DocFile>({
 		title: "Archive ticket",
 		placeholder: "Filter active tickets…",
@@ -1926,14 +2021,20 @@ async function archiveActiveTicketCommand() {
 			icon: "checklist",
 		})),
 	});
-	if (!chosen || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
+	if (!chosen || !sameCmdWorkspace(startRoot, startWsKey, startEpoch)) return;
 	await archiveTicket(chosen);
 }
 
 async function unarchiveTicketCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
+	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to unarchive a ticket.", "error");
 	const startRoot = state.workspace.root;
+	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
+	const ticketsDir = joinPath(startRoot, ...folderParts(state.project?.docs ?? "docs"), "tickets");
+	if (isPathReadOnly(ticketsDir)) {
+		return notify("The tickets folder is read-only. Unlock it to unarchive a ticket.", "error");
+	}
 	const allDocs = docs();
 	const p = activePath();
 	const openArchived = p
@@ -1943,8 +2044,16 @@ async function unarchiveTicketCommand() {
 		await unarchiveTicket(openArchived);
 		return;
 	}
-	const archived = allDocs.filter((d) => d.exists && d.group === "tickets" && !isCatalog(d) && isArchivedTicket(d));
-	if (!archived.length) return notify("No archived tickets were found in tickets/archive/.");
+	const archived = allDocs.filter(
+		(d) =>
+			d.exists &&
+			d.group === "tickets" &&
+			!isCatalog(d) &&
+			isArchivedTicket(d) &&
+			!isPathReadOnly(d.path) &&
+			(!d.ticketFolder || !isPathReadOnly(d.ticketFolder)),
+	);
+	if (!archived.length) return notify("No writable archived tickets were found in tickets/archive/.");
 	const chosen = await quickPick<DocFile>({
 		title: "Unarchive ticket",
 		placeholder: "Filter archived tickets…",
@@ -1956,14 +2065,16 @@ async function unarchiveTicketCommand() {
 			icon: "checklist",
 		})),
 	});
-	if (!chosen || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
+	if (!chosen || !sameCmdWorkspace(startRoot, startWsKey, startEpoch)) return;
 	await unarchiveTicket(chosen);
 }
 
 async function setDocStatusCommand() {
 	const p = activePath();
 	if (!p || !isMarkdown(p)) return notify("Open a Markdown document first.");
+	if (isPathReadOnly(p)) return notify("This document is in a read-only workspace folder. Unlock it to change status.", "error");
 	const startRoot = state.workspace?.root;
+	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
 	const listed = docs().find((d) => d.exists && canonical(d.path) === canonical(p));
 	const choices = statusChoices(listed);
@@ -1981,15 +2092,17 @@ async function setDocStatusCommand() {
 			{ label: "Custom status…", value: CUSTOM, icon: "edit", divide: true },
 		],
 	});
-	if (!picked || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
+	if (!picked || !sameCmdWorkspace(startRoot, startWsKey, startEpoch) || isPathReadOnly(p)) return;
 	const nextStatus = picked === CUSTOM ? (await ask("New status"))?.trim() : picked;
-	if (!nextStatus || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
+	if (!nextStatus || !sameCmdWorkspace(startRoot, startWsKey, startEpoch) || isPathReadOnly(p)) return;
 	await setStatus(p, nextStatus);
 }
 
 async function createOrAddTicketFolderCommand() {
 	if (!state.workspace) return notify("Open a folder first.");
+	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to modify ticket folders.", "error");
 	const startRoot = state.workspace.root;
+	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
 	const allDocs = docs();
 	const p = activePath();
@@ -2003,8 +2116,17 @@ async function createOrAddTicketFolderCommand() {
 		}
 	}
 	if (!target) {
-		const tickets = allDocs.filter((d) => d.exists && d.group === "tickets" && !isCatalog(d) && d.ticket && !isArchivedTicket(d));
-		if (!tickets.length) return notify("No tickets exist in this project yet.");
+		const tickets = allDocs.filter(
+			(d) =>
+				d.exists &&
+				d.group === "tickets" &&
+				!isCatalog(d) &&
+				d.ticket &&
+				!isArchivedTicket(d) &&
+				!isPathReadOnly(d.path) &&
+				(!d.ticketFolder || !isPathReadOnly(d.ticketFolder)),
+		);
+		if (!tickets.length) return notify("No writable tickets exist in this project yet.");
 		target =
 			(await quickPick<DocFile>({
 				title: "Ticket folder: choose ticket",
@@ -2018,16 +2140,16 @@ async function createOrAddTicketFolderCommand() {
 				})),
 			})) ?? undefined;
 	}
-	if (!target || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
+	if (!target || !sameCmdWorkspace(startRoot, startWsKey, startEpoch)) return;
 	if (target.ticketFolder) {
 		await newTicketFile(target.ticketFolder, target.ticket || baseName(target.path));
 		return;
 	}
 	const made = await createTicketFolder(target.path);
-	if (made && state.workspace?.root === startRoot && workspaceResetEpoch() === startEpoch) {
+	if (made && sameCmdWorkspace(startRoot, startWsKey, startEpoch)) {
 		const ADD_FILE = "Add companion file now…";
 		const answer = await choose(`Created ticket folder for ${target.ticket || baseName(target.path)}.`, [ADD_FILE]);
-		if (answer === ADD_FILE && state.workspace?.root === startRoot && workspaceResetEpoch() === startEpoch) await newTicketFile(made, target.ticket || baseName(target.path));
+		if (answer === ADD_FILE && sameCmdWorkspace(startRoot, startWsKey, startEpoch)) await newTicketFile(made, target.ticket || baseName(target.path));
 	}
 }
 
@@ -2035,9 +2157,10 @@ async function openGoverningDocCommand() {
 	const p = activePath();
 	if (!p) return notify("Open a file first.");
 	const startRoot = state.workspace?.root;
+	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
 	const incoming = await backend.linksTo(p).catch(() => []);
-	if (state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
+	if (!sameCmdWorkspace(startRoot, startWsKey, startEpoch)) return;
 	const gov = docsGoverningFile(docs(), p, startRoot, incoming);
 	if (!gov.length) return notify("No governing documents are linked to this file yet.");
 	if (gov.length === 1) {
@@ -2066,7 +2189,7 @@ async function openGoverningDocCommand() {
 			};
 		}),
 	});
-	if (!chosen || state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch) return;
+	if (!chosen || !sameCmdWorkspace(startRoot, startWsKey, startEpoch)) return;
 	await openFile(chosen.file.path, chosen.line ? { reveal: { line: chosen.line } } : {});
 }
 
@@ -2079,7 +2202,11 @@ type R6ProjectDocsApi = {
 };
 
 async function runProjectDocAction(name: keyof R6ProjectDocsApi) {
+	const startRoot = state.workspace?.root;
+	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
 	const mod = (await import("./projectDocs")) as unknown as R6ProjectDocsApi;
+	if (!sameCmdWorkspace(startRoot, startWsKey, startEpoch)) return;
 	const fn = mod[name];
 	if (typeof fn !== "function") {
 		notify(`Action "${name}" is not available in this build.`, "error");
@@ -2325,8 +2452,14 @@ export async function importMermaidPlanCommand() {
 	const finalPlan: Plan = ticket && !plan.ticket ? { ...plan, ticket } : plan;
 
 	const planDir = folderParts(state.project?.plans ?? "design");
-	const safeStem = title.replace(/\.plan\.json$/i, "").replace(/[\\/:*?"<>|]+/g, "-").trim() || "imported-plan";
+	if (planDir.some((seg) => seg === ".." || hasDotGitSegment(seg))) {
+		return notify("The configured plans folder is not allowed.", "error");
+	}
+	const safeStem = sanitizePlanStem(title) || "imported-plan";
 	const dest = joinPath(wsRoot, ...planDir, `${safeStem}.plan.json`);
+	if (!isInside(wsRoot, dest) || hasDotGitSegment(relativeTo(wsRoot, dest))) {
+		return notify("The imported plan path is not allowed.", "error");
+	}
 	if (isPathReadOnly(dest)) {
 		const folder = readOnlyFolderForPath(dest);
 		return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock it to import a plan.`, "error");
@@ -2368,14 +2501,17 @@ export async function importMermaidPlanCommand() {
 			if (elsewhere()) return;
 			if (isPathReadOnly(dest)) throw new Error(`${destRel} is in a read-only workspace folder.`);
 			await backend.write(dest, text);
+			if (elsewhere()) return;
 			historyChanged.fire(destKey);
 		}
 	} catch (e: any) {
+		if (elsewhere()) return;
 		return notify(`The plan was not imported: ${String(e?.message ?? e)}`, "error");
 	}
 	if (elsewhere()) return;
 	setState((s) => { s.treeVersion += 1; });
 	await openFile(dest, { keep: true });
+	if (elsewhere()) return;
 	notify(`Imported Mermaid flowchart to ${destRel} (${finalPlan.nodes.length} nodes).${saved ? "" : " It is open with the plan in it, and not saved yet."}`);
 }
 

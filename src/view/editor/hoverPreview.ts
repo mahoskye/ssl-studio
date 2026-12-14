@@ -15,7 +15,7 @@ import { keysIn } from "../../shared/registryTickets";
 import { backend } from "../backend";
 import { isPlanPath, parsePlan } from "../plan/model";
 import { docs } from "../project";
-import { canonical, documents, folderForPath, state } from "../state";
+import { canonical, documents, folderForPath, state, workspaceResetEpoch } from "../state";
 import { sanitizeRendered } from "./cmLiveShared";
 import { languageFor } from "./languages";
 import { resolveCodeLanguage } from "./markdownCode";
@@ -52,8 +52,10 @@ async function readText(path: string): Promise<string> {
 	const key = canonical(path);
 	const open = documents.get(key);
 	if (open) return open.model.getValue();
+	const startEpoch = workspaceResetEpoch();
 	try {
 		const res = await backend.read(path);
+		if (workspaceResetEpoch() !== startEpoch) return "";
 		return res.binary ? "" : res.text;
 	} catch {
 		return "";

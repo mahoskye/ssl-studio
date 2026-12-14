@@ -131,7 +131,7 @@ describe("Reference panel workspace knowledge matching", () => {
 describe("MENU_BAR command coverage and view architecture guards", () => {
 	test("every MENU_BAR command id exists in commands.ts and new Round 5 commands + Ctrl+Shift+O are registered", () => {
 		const cmdSource = readFileSync(join(import.meta.dir, "../src/view/commands.ts"), "utf8");
-		const registeredIds = new Set([...cmdSource.matchAll(/\{ id: "([a-z0-9-]+)"/g)].map((m) => m[1]!));
+		const registeredIds = new Set([...cmdSource.matchAll(/\{\s*id:\s*"([a-z0-9-]+)"/g)].map((m) => m[1]!));
 
 		const menuCmdIds = MENU_BAR.flatMap((m) => flattenBarEntries(m.entries)).flatMap((e) => ("command" in e ? [e.command] : []));
 		expect(menuCmdIds.filter((id) => !registeredIds.has(id))).toEqual([]);

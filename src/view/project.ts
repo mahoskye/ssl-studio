@@ -9,7 +9,7 @@ import { joinPath } from "../shared/paths";
 import { backend } from "./backend";
 import { ask, choose } from "./dialogs";
 import { showPanel } from "./panels/registry";
-import { canonical, fileRemoved, heldFromBefore, historyChanged, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "./state";
+import { canonical, fileRemoved, heldFromBefore, historyChanged, isPathReadOnly, isPrimaryReadOnly, loadProject, loadSettings, notify, onWorkspaceFullReset, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "./state";
 
 /**
  * Creates a brand-new file with `text`, removes any 0-byte orphan if writing fails,
@@ -23,7 +23,12 @@ export async function createFileWithText(dest: string, text: string): Promise<bo
 		startRoot === null
 			? workspaceResetEpoch() === startEpoch
 			: Boolean(state.workspace && state.workspace.root === startRoot && workspaceKey(state.workspace) === startWsKey && workspaceResetEpoch() === startEpoch);
-	await backend.create(dest, "file");
+	try {
+		await backend.create(dest, "file");
+	} catch (e) {
+		if (!sameWs()) return false;
+		throw e;
+	}
 	if (!sameWs() || isPathReadOnly(dest)) return false;
 	try {
 		await backend.write(dest, text);
@@ -63,20 +68,30 @@ export function useProject() {
 	let seq = 0;
 	let prevRoot: string | undefined;
 	let prevWsKey: string | null | undefined;
+	let prevEpoch: number | undefined;
+	const stopWsReset = onWorkspaceFullReset(() => {
+		clearTimeout(timer);
+		seq++;
+		setDocs([]);
+		setDocsError("");
+		setDocsLoading(Boolean(state.workspace?.root));
+	});
 	onCleanup(() => {
+		stopWsReset();
 		clearTimeout(timer);
 		seq++;
 	});
 	const source = createMemo(
-		() => [state.workspace?.root, workspaceKey(state.workspace), state.treeVersion, state.settings.templatesFolder ?? ""] as const,
-		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] },
+		() => [state.workspace?.root, workspaceKey(state.workspace), workspaceResetEpoch(), state.treeVersion, state.settings.templatesFolder ?? ""] as const,
+		{ equals: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] },
 	);
-	createEffect(source, ([root, wsKey]) => {
+	createEffect(source, ([root, wsKey, epoch]) => {
 		clearTimeout(timer);
 		const mySeq = ++seq;
-		const rootChanged = root !== prevRoot || wsKey !== prevWsKey;
+		const rootChanged = root !== prevRoot || wsKey !== prevWsKey || epoch !== prevEpoch;
 		prevRoot = root;
 		prevWsKey = wsKey;
+		prevEpoch = epoch;
 		if (!root) {
 			setDocs([]);
 			setDocsLoading(false);
@@ -91,17 +106,23 @@ export function useProject() {
 			setDocsError("");
 		}
 		setDocsLoading(true);
+		const stillSame = () =>
+			mySeq === seq &&
+			state.workspace?.root === root &&
+			workspaceKey(state.workspace) === wsKey &&
+			workspaceResetEpoch() === epoch;
 		// A save or a burst of file events asks once.
 		timer = setTimeout(() => {
+			if (!stillSame()) return;
 			void backend.docs().then(
 				(list) => {
-					if (mySeq !== seq) return;
+					if (!stillSame()) return;
 					setDocs(list);
 					setDocsError("");
 					setDocsLoading(false);
 				},
 				(e) => {
-					if (mySeq !== seq) return;
+					if (!stillSame()) return;
 					setDocs([]);
 					setDocsError(String(e?.message ?? e));
 					setDocsLoading(false);
@@ -259,27 +280,38 @@ export async function newFolderIn(folder: string, first: boolean | ((made: strin
 	if (!state.workspace || !state.project) return notify("Open a folder first."), false;
 	if (isPrimaryReadOnly()) return notify("The Primary workspace folder is read-only. Unlock it to create a folder.", "error"), false;
 	const startRoot = state.workspace.root;
+	const startWsKey = workspaceKey(state.workspace);
+	const startEpoch = workspaceResetEpoch();
+	const sameWs = () => {
+		const ws = snapshot(state).workspace;
+		return Boolean(ws && ws.root === startRoot && workspaceKey(ws) === startWsKey && workspaceResetEpoch() === startEpoch);
+	};
 	const into = folderParts(folder);
 	if (isPathReadOnly(joinPath(startRoot, ...into))) {
 		return notify("This document folder is read-only. Unlock it to create a folder.", "error"), false;
 	}
 	const typed = (await ask(`Name of the new folder in ${folderSaid(into.join("/"))}`))?.trim();
 	if (!typed) return false;
-	if (!state.workspace || state.workspace.root !== startRoot) return false;
+	if (!sameWs()) return false;
 	const named = typedParts(typed);
 	if ("problem" in named) return notify(named.problem, "error"), false;
+	const targetDir = joinPath(startRoot, ...into, ...named.parts);
+	if (isPrimaryReadOnly() || isPathReadOnly(targetDir)) {
+		return notify("This document folder is read-only. Unlock it to create a folder.", "error"), false;
+	}
 	const made = [...into, ...named.parts].join("/");
 	try {
-		await backend.create(joinPath(startRoot, ...into, ...named.parts), "dir");
+		await backend.create(targetDir, "dir");
 	} catch (e: any) {
+		if (!sameWs()) return false;
 		return notify(String(e?.message ?? e), "error"), false;
 	}
-	if (!snapshot(state).workspace || snapshot(state).workspace?.root !== startRoot) return false;
+	if (!sameWs()) return false;
 	setState((s) => {
 		s.treeVersion += 1;
 	});
 	if (first && (await (typeof first === "function" ? first(made) : newDocIn(made)))) return true;
-	if (!state.workspace || state.workspace.root !== startRoot) return true;
+	if (!sameWs()) return true;
 	notify(`Made the folder ${made}/. It is empty, so this list does not show it yet; the Explorer does.`);
 	return true;
 }

@@ -815,20 +815,32 @@ const relFromRoot = (filePath: string, root?: string | null) => {
  * - STARLIMS dotted module name (`DueDates.DueDateConstants`, `DueDates.Holidays`), or
  * - bare script stem (`SetSampleDueDates`).
  */
-export function codeMatchesRef(filePath: string, ref: string, root?: string | null): boolean {
+export function codeMatchesRef(filePath: string, ref: string, root?: string | null, displayPath?: string | null): boolean {
 	const clean = slashes(ref).trim().replace(/^\/+/, "").replace(/^\.\//, "").toLowerCase();
 	if (!clean) return false;
 	const full = slashes(filePath).toLowerCase();
 	const rel = relFromRoot(filePath, root).toLowerCase();
-	if (rel === clean || full === clean || rel.endsWith(`/${clean}`) || full.endsWith(`/${clean}`)) return true;
+	const disp = displayPath ? slashes(displayPath).trim().replace(/^\/+/, "").toLowerCase() : "";
+	if (
+		rel === clean ||
+		full === clean ||
+		rel.endsWith(`/${clean}`) ||
+		full.endsWith(`/${clean}`) ||
+		(disp && (disp === clean || disp.endsWith(`/${clean}`)))
+	) {
+		return true;
+	}
 
 	const base = rel.slice(rel.lastIndexOf("/") + 1);
 	const stem = stripExt(base);
 	const relNoExt = stripExt(rel);
+	const dispNoExt = disp ? stripExt(disp) : "";
 
-	// Extensionless slash path (e.g. `DueDates/WorkCalendar` -> `src/DueDates/WorkCalendar.ssl`).
+	// Extensionless slash path (e.g. `DueDates/WorkCalendar` -> `src/DueDates/WorkCalendar.ssl`,
+	// or multi-root `SharedLib/src/Helpers` -> `<secondary>/src/Helpers.ssl`).
 	if (clean.includes("/")) {
 		if (relNoExt === clean || relNoExt.endsWith(`/${clean}`)) return true;
+		if (dispNoExt && (dispNoExt === clean || dispNoExt.endsWith(`/${clean}`))) return true;
 		// When the reference explicitly includes a folder path, NEVER fall back to bare basename matching across other folders.
 		return false;
 	}
@@ -872,6 +884,7 @@ export function docsGoverningFile(
 	filePath: string,
 	root?: string | null,
 	incomingLinks: readonly { path: string; line?: number }[] = [],
+	displayPath?: string | null,
 ): GoverningDoc[] {
 	if (!filePath) return [];
 	const targetCanon = slashes(filePath).toLowerCase();
@@ -897,11 +910,11 @@ export function docsGoverningFile(
 	const matchedRegistries: DocFile[] = [];
 	for (const file of existing) {
 		if (slashes(file.path).toLowerCase() === targetCanon) continue;
-		if (file.source && (pathMatchesRef(filePath, file.source, file.path) || codeMatchesRef(filePath, file.source, root))) {
+		if (file.source && (pathMatchesRef(filePath, file.source, file.path) || codeMatchesRef(filePath, file.source, root, displayPath))) {
 			add(file, file.group === "schema" ? "schema source:" : "source:");
 			continue;
 		}
-		if (file.codeRefs?.some((ref) => codeMatchesRef(filePath, ref, root))) {
+		if (file.codeRefs?.some((ref) => codeMatchesRef(filePath, ref, root, displayPath))) {
 			const reason =
 				file.group === "plans"
 					? "plan target"
@@ -915,7 +928,7 @@ export function docsGoverningFile(
 			if (file.group === "specs") matchedSpecs.push(file);
 			if (file.group === "registries") matchedRegistries.push(file);
 		}
-		if (file.testScripts?.some((ref) => codeMatchesRef(filePath, ref, root))) {
+		if (file.testScripts?.some((ref) => codeMatchesRef(filePath, ref, root, displayPath))) {
 			add(file, file.group === "plans" ? "plan test script" : "test script");
 			if (file.group === "plans" && !matchedPlans.includes(file)) matchedPlans.push(file);
 			if (file.group === "specs" && !matchedSpecs.includes(file)) matchedSpecs.push(file);
@@ -982,7 +995,7 @@ export function docsGoverningFile(
 	for (const reg of matchedRegistries) {
 		if (!reg.ticketCodeRefs) continue;
 		for (const [k, scripts] of Object.entries(reg.ticketCodeRefs)) {
-			if (scripts.some((s) => codeMatchesRef(filePath, s, root))) linkedTicketKeys.add(k.toLowerCase());
+			if (scripts.some((s) => codeMatchesRef(filePath, s, root, displayPath))) linkedTicketKeys.add(k.toLowerCase());
 		}
 	}
 	for (const t of tickets) {

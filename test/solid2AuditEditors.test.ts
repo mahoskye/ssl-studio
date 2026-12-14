@@ -650,7 +650,7 @@ describe("Solid 2 strict-read and TableView flush() audit guards", () => {
 
 		const blocksView = readSrc("../src/view/blocks/BlocksView.tsx");
 		expect(blocksView).toContain('lspRunning: state.lsp.state === "running"');
-		expect(blocksView).toContain("const { path, wsRoot, allDocs } = untrack(() => ({");
+		expect(blocksView).toContain("const { path, wsRoot, allDocs, startEpoch } = untrack(() => ({");
 
 		const mdLive = readSrc("../src/view/editor/MarkdownLiveEditor.tsx");
 		expect(mdLive).toContain("else if (!assistFrame) assistFrame = requestAnimationFrame(applyReadAssist);");

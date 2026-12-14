@@ -52,3 +52,33 @@
 	border-color: var(--accent);
 	background: color-mix(in srgb, var(--accent) 10%, var(--side-bg));
 }
+
+.graph-stale-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	min-height: var(--target);
+	max-width: 100%;
+	padding: 0 var(--space-3);
+	border-radius: 999px;
+	border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
+	background: color-mix(in srgb, var(--accent) 10%, var(--tab-bg));
+	color: var(--strong-fg);
+	font-size: var(--text-sm);
+	font-weight: 500;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.graph-stale-btn:hover:not(:disabled),
+.graph-stale-btn:focus-visible:not(:disabled) {
+	border-color: var(--accent);
+	background: color-mix(in srgb, var(--accent) 16%, var(--tab-bg));
+	color: var(--strong-fg);
+}
+
+.graph-stale-btn:disabled {
+	opacity: 0.55;
+	cursor: default;
+}

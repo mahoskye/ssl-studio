@@ -1328,12 +1328,26 @@ export type ParamDefaults = {
 };
 
 /**
+ * True when an open inline Blocks editor's underlying document or workspace epoch
+ * changed after `beginEdit()` (e.g. via WebSocket peer `fileChanged` or split-pane edit),
+ * even if `treeVersionId` has since caught up (`C3-BG-03`).
+ */
+export function hasInlineEditDrifted(
+	startVersion: number,
+	currentVersion: number,
+	startEpoch: number,
+	currentEpoch: number,
+): boolean {
+	return startEpoch !== currentEpoch || (startVersion >= 0 && currentVersion !== startVersion);
+}
+
+/**
  * Reads parameter names and default values straight from LSP-tagged `:PARAMETERS` and `:DEFAULT`
  * statements inside a procedure or top-level script body (zero SSL parsing; relies on server keywords).
  */
 export function parseParamDefaults(lines: string[], children: Node[]): ParamDefaults {
 	const params: string[] = [];
-	const defaults: Record<string, string> = {};
+	const defaults: Record<string, string> = Object.create(null);
 	const seen = new Set<string>();
 	for (const n of children) {
 		if (n.kind !== "text") continue;

@@ -19,7 +19,7 @@ import { extractTags, isLikelyHexColorTag, workspaceTags } from "../../shared/ta
 import { ticketMatcher } from "../../shared/ticketRefs";
 import { backend } from "../backend";
 import { docs } from "../project";
-import { canonical, documents, folderForPath, openFile, state, workspaceKey } from "../state";
+import { canonical, documents, folderForPath, openFile, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { buildRelativeLinkCompletions } from "./cmCompletion";
 import { listWorkspaceImages } from "./imageResolve";
 import { marksFor } from "./markdownLive";
@@ -828,8 +828,9 @@ export function registerMarkdownLinks() {
 					from.focus();
 				} else if (place.heading) {
 					const startWs = workspaceKey();
+					const startEpoch = workspaceResetEpoch();
 					void readDocTextForCompletion(place.file).then((text) => {
-						if (workspaceKey() !== startWs) return;
+						if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 						const line = text ? findHeadingLine(text, place.heading!) : null;
 						void openFile(place.file, line ? { reveal: { line } } : {});
 					});

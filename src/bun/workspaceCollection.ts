@@ -391,8 +391,13 @@ export class WorkspaceCollection {
 		return this.ownerOf(path).files.read(path);
 	}
 
-	image(path: string) {
-		return this.ownerOf(path).files.image(path);
+	async image(path: string) {
+		if (this._closed) throw new Error("Workspace closed or changed.");
+		const full = this.assertNotGitMetadata(path, "read");
+		return this.ownerOf(full).files.image(full, () => {
+			if (this._closed) throw new Error("Workspace closed or changed.");
+			this.assertNotGitMetadata(full, "read");
+		});
 	}
 
 	write(path: string, text: string, asText = false, encoding?: string) {
@@ -409,7 +414,7 @@ export class WorkspaceCollection {
 		});
 	}
 
-	writeImage(path: string, base64: string) {
+	async writeImage(path: string, base64: string) {
 		const full = this.assertWritable(path, "write");
 		return this.ownerOf(full).files.writeImage(full, base64, () => {
 			this.assertWritable(full, "write");

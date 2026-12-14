@@ -3,7 +3,8 @@
 // contrast, and architectural contract assurance tests for Blocks View & Call Graph
 // (docs/features/blocks-view-and-call-graph.md).
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createEffect, createMemo, createRoot, createSignal, flush, onCleanup, snapshot, untrack } from "solid-js";
 import { contrast, TEXT } from "../src/shared/contrast";
@@ -117,6 +118,8 @@ function makeFakeModel(initial: string, language = "ssl", fsPath = "/ws/Sample.s
 		getVersionId: () => ver,
 		getAlternativeVersionId: () => ver,
 		getLineCount: () => text.split("\n").length,
+		getLinesContent: () => text.split("\n"),
+		getOptions: () => ({ insertSpaces: true, tabSize: 4 }),
 		getLineContent: (n: number) => text.split("\n")[n - 1] ?? "",
 		getLineMaxColumn: (n: number) => (text.split("\n")[n - 1] ?? "").length + 1,
 		getEOL: () => "\n",
@@ -356,9 +359,11 @@ let blocksViewMod: typeof import("../src/view/blocks/BlocksView");
 let graphBridgeMod: typeof import("../src/view/graph/graphBridge");
 let graphViewMod: typeof import("../src/view/graph/GraphView");
 let finderMod: typeof import("../src/view/graph/Finder");
+let loadGraphMod: typeof import("../src/view/graph/load");
 let minimapMod: typeof import("../src/view/graph/Minimap");
 let pictureMod: typeof import("../src/view/graph/picture");
 let paletteMod: typeof import("../src/view/panels/Palette");
+let projectMod: typeof import("../src/view/project");
 let registryMod: typeof import("../src/view/panels/registry");
 let reviewMod: typeof import("../src/view/editor/Review");
 let sessionMod: typeof import("../src/view/lsp/session");
@@ -539,9 +544,11 @@ beforeAll(async () => {
 	graphBridgeMod = await import("../src/view/graph/graphBridge");
 	graphViewMod = await import("../src/view/graph/GraphView");
 	finderMod = await import("../src/view/graph/Finder");
+	loadGraphMod = await import("../src/view/graph/load");
 	minimapMod = await import("../src/view/graph/Minimap");
 	pictureMod = await import("../src/view/graph/picture");
 	paletteMod = await import("../src/view/panels/Palette");
+	projectMod = await import("../src/view/project");
 	registryMod = await import("../src/view/panels/registry");
 	reviewMod = await import("../src/view/editor/Review");
 	sessionMod = await import("../src/view/lsp/session");
@@ -1594,18 +1601,19 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 		// Verify GraphView & Palette async unmount/workspace-switch guards
 		const graphSrc = readSrc("src/view/graph/GraphView.tsx");
 		const menuFn = between(graphSrc, "const openGraphNodeMenu =", "const legend = createMemo");
-		expect(menuFn).toContain("const stillHere = () => !closed && currentFoldKey() === startWs && currentFoldersSig() === startFolders;");
+		expect(menuFn).toContain("const stillHere = () => !closed && currentFoldKey() === startWs && workspaceResetEpoch() === startEpoch && currentFoldersSig() === startFolders;");
 		expect(menuFn.split("if (!stillHere()) return;").length).toBeGreaterThanOrEqual(5);
 
 		const schemaFn = between(graphSrc, "const schemaTablesForScript =", "createEffect(");
-		expect(schemaFn).toContain("closed || currentFoldKey() !== startWs");
+		expect(schemaFn).toContain("workspaceResetEpoch() !== startEpoch");
+		expect(schemaFn).toContain("schemaScanSeq !== startScan");
 
 		const openDocFn = between(graphSrc, "const openGoverningDoc =", "let handledFocusReq = 0;");
-		expect(openDocFn).toContain("closed || currentFoldKey() !== startWs");
+		expect(openDocFn).toContain("workspaceResetEpoch() !== startEpoch");
 
 		const paletteSrc = readSrc("src/view/panels/Palette.tsx");
 		const showSnipFn = between(paletteSrc, "const showSnippet = (file: DocFile) => {", "const copy = async");
-		expect(showSnipFn).toContain("if (paletteDisposed || untrack(wsKey) !== startWs || state.treeVersion !== startTree) return;");
+		expect(showSnipFn).toContain("if (paletteDisposed || workspaceResetEpoch() !== startEpoch || untrack(wsKey) !== startWs || state.treeVersion !== startTree) return;");
 		expect(showSnipFn.indexOf("paletteDisposed")).toBeLessThan(showSnipFn.indexOf("snippetCache.set("));
 	});
 
@@ -1981,5 +1989,791 @@ describe("Architectural Contracts, Spec Defaults & Public Repo Hygiene (CTR-01..
 				expect(rx.test(content), `Forbidden pattern ${rx} found in ${rel}`).toBe(false);
 			}
 		}
+	});
+});
+
+// =============================================================================
+// 6. CYCLE 3 ADVERSARIAL RUNTIME, SECURITY, IME, MULTI-ROOT & SYMLINK RATCHETS
+// =============================================================================
+describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)", () => {
+	test("[C3-BG-01][REQ-19][CTR-06][CTR-07][STATE-05][STATE-09][ERR-08] savePicture aborts cleanly on same-Primary workspaceResetEpoch() bump during ask or overwrite choose", async () => {
+		const root = join("/ws", "same-primary-svg");
+		const wsSame: Workspace = { root, name: "SamePrimary", folders: [{ path: root, name: "SamePrimary", primary: true, readOnly: false }] };
+		const svg = new MiniSvgNode("svg");
+		svg.appendChild(new MiniSvgNode("g", { transform: "translate(0,0)" }));
+		(globalThis as any).getComputedStyle = () => ({ getPropertyValue: (k: string) => (k === "--bg" ? "#ffffff" : "") });
+		(globalThis as any).XMLSerializer = class {
+			serializeToString(n: MiniSvgNode) {
+				return n.serialize();
+			}
+		};
+
+		const calls: string[] = [];
+		await withMockBackendWs(
+			(method) => {
+				calls.push(method);
+				if (method === "create") return undefined;
+				if (method === "write") return undefined;
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+				if (method === "project") return null;
+				if (method === "files") return [];
+				if (method === "sizes") return {};
+				return null;
+			},
+			async (pushEvent) => {
+				stateMod.setState((s) => {
+					s.workspace = wsSame;
+				});
+				flush();
+
+				// 1. Trigger same-Primary full workspace reset while savePicture waits on askPrompt
+				const p1 = pictureMod.savePicture(svg as any, { width: 160, height: 100 }, "docs/graph.svg", localPrompts);
+				expect(await waitForOverlay()).not.toBeNull();
+				const epochBefore = stateMod.workspaceResetEpoch();
+				// Full reset: close workspace then re-open exact same Primary root -> same workspaceKey(), bumped epoch!
+				pushEvent("workspaceChanged", { workspace: null, settings: { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) }, project: null, files: [] });
+				await new Promise((r) => setTimeout(r, 15));
+				pushEvent("workspaceChanged", { workspace: wsSame, settings: { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) }, project: null, files: [] });
+				await new Promise((r) => setTimeout(r, 15));
+				expect(stateMod.workspaceResetEpoch()).toBeGreaterThan(epochBefore);
+				expect(stateMod.state.workspace?.root).toBe(root);
+				calls.length = 0;
+
+				dismissCurrentOverlay("docs/stale-after-reset.svg");
+				await p1;
+				expect(calls.filter((m) => m === "create" || m === "write")).toEqual([]);
+			},
+		);
+
+		// 2. Trigger same-Primary reset while savePicture waits on overwrite choosePrompt
+		const calls2: string[] = [];
+		await withMockBackendWs(
+			(method) => {
+				calls2.push(method);
+				if (method === "create") throw new Error("already exists");
+				if (method === "historyKeep" || method === "write") return undefined;
+				if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+				if (method === "project") return null;
+				if (method === "files") return [];
+				return null;
+			},
+			async (pushEvent) => {
+				stateMod.setState((s) => {
+					s.workspace = wsSame;
+				});
+				flush();
+				const p2 = pictureMod.savePicture(svg as any, { width: 160, height: 100 }, "docs/existing.svg", localPrompts);
+				expect(await waitForOverlay()).not.toBeNull();
+				dismissCurrentOverlay("docs/existing.svg");
+				// Wait for "already exists" overwrite prompt
+				const confirmOverlay = await waitForOverlay();
+				expect(confirmOverlay).not.toBeNull();
+				const epochBefore = stateMod.workspaceResetEpoch();
+				pushEvent("workspaceChanged", { workspace: null, settings: { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) }, project: null, files: [] });
+				await new Promise((r) => setTimeout(r, 15));
+				pushEvent("workspaceChanged", { workspace: wsSame, settings: { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) }, project: null, files: [] });
+				await new Promise((r) => setTimeout(r, 15));
+				expect(stateMod.workspaceResetEpoch()).toBeGreaterThan(epochBefore);
+				calls2.length = 0;
+
+				dismissCurrentOverlay("Replace");
+				await p2;
+				expect(calls2.filter((m) => m === "historyKeep" || m === "write")).toEqual([]);
+			},
+		);
+	});
+
+	test("[C3-BG-01][C3-BG-02][REQ-11][REQ-14][STATE-05][STATE-06][STATE-09] Mounted GraphView re-refreshes automatically on same-Primary full workspace reset and resets transient state cleanly", async () => {
+		const root = join("/ws", "graph-same-reset");
+		const scriptA = join(root, "src", "Alpha.ssl");
+		const wsSame: Workspace = { root, name: "AlphaWs", folders: [{ path: root, name: "AlphaWs", primary: true, readOnly: false }] };
+		let loadCount = 0;
+		const origCaps = sessionMod.session.capabilities;
+		const origReq = sessionMod.session.request.bind(sessionMod.session);
+		const origReady = (sessionMod.session as any).waitReady.bind(sessionMod.session);
+		const origReset = (sessionMod.session as any).reset.bind(sessionMod.session);
+		const origEnsureStarted = (sessionMod.session as any).ensureStarted.bind(sessionMod.session);
+		sessionMod.session.capabilities = { experimental: { ssl: { callGraph: 1 } } };
+		(sessionMod.session as any).waitReady = async () => {};
+		(sessionMod.session as any).reset = () => {
+			origReset();
+			sessionMod.session.capabilities = { experimental: { ssl: { callGraph: 1 } } };
+		};
+		(sessionMod.session as any).ensureStarted = async () => {};
+		(sessionMod.session as any).request = async (method: string) => {
+			if (method === "ssl/callGraph") {
+				loadCount++;
+				return {
+					indexing: false,
+					nodes: [
+						{ id: "s:a", kind: "script", name: "Alpha", location: { uri: makeUri("file", scriptA).toString() } },
+						{ id: "p:a", kind: "procedure", name: "RunAlpha", parent: "s:a", location: { uri: makeUri("file", scriptA).toString(), range: { start: { line: 0 }, end: { line: 2 } } } },
+					],
+					edges: [],
+				};
+			}
+			return null;
+		};
+
+		try {
+			await withMockBackendWs(
+				(method) => {
+					if (method === "sizes") return { [scriptA]: 100 };
+					if (method === "lspState") return { state: "running" };
+					if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+					if (method === "project") return null;
+					if (method === "files") return [];
+					return null;
+				},
+				async (pushEvent) => {
+					stateMod.setState((s) => {
+						s.workspace = wsSame;
+						s.centerView = "graph";
+						s.lsp = { state: "running" };
+					});
+					flush();
+
+					const diags = await captureSolidDiagnostics(async () => {
+						const dispose = createRoot((d) => {
+							graphViewMod.GraphView();
+							return d;
+						});
+						try {
+							flush();
+							await new Promise((r) => setTimeout(r, 30));
+							flush();
+							expect(loadCount).toBe(1);
+							const bridge = graphBridgeMod.activeGraphBridge()!;
+							bridge.focusTarget(`${scriptA}#`);
+							flush();
+							expect(bridge.filterMode()).toBe("around");
+
+							// Same-Primary full reset while LSP stays "running" must clear filter AND trigger a fresh loadGraph()!
+							const before = loadCount;
+							const epochBefore = stateMod.workspaceResetEpoch();
+							pushEvent("workspaceChanged", { workspace: wsSame, reason: "reset" });
+							await new Promise((r) => setTimeout(r, 60));
+							// Re-enter Graph view to read bridge after reset (handleRemoteWorkspaceChange resets centerView -> "editors")
+							stateMod.setState((s) => {
+								s.centerView = "graph";
+							});
+							flush();
+
+							expect(stateMod.workspaceResetEpoch()).toBeGreaterThan(epochBefore);
+							const refreshedBridge = graphBridgeMod.activeGraphBridge()!;
+							expect(refreshedBridge.filterMode()).toBe("all");
+							expect(loadCount).toBeGreaterThan(before);
+						} finally {
+							dispose();
+							flush();
+						}
+					});
+					expect(diags).toEqual([]);
+				},
+			);
+		} finally {
+			sessionMod.session.capabilities = origCaps;
+			(sessionMod.session as any).request = origReq;
+			(sessionMod.session as any).waitReady = origReady;
+			(sessionMod.session as any).reset = origReset;
+			(sessionMod.session as any).ensureStarted = origEnsureStarted;
+		}
+	});
+
+	test("[C3-BG-05][C3-BG-10][REQ-11][REQ-12][REQ-18][CTR-07][CTR-08] Multi-root custom secondary display name ticket matching, openGraphFocusedOn exact-path precedence, and legacy loadGraph .ssl-studio/ scratch filter", async () => {
+		const primaryRoot = join("/ws", "mr-app");
+		const secRoot = join("/opt", "repos", "starlims-core");
+		const shadowedPath = join(primaryRoot, "sub", "sharedlib", "src", "Helpers.ssl");
+		const secPath = join(secRoot, "src", "Helpers.ssl");
+		const secOnlyPath = join(secRoot, "src", "CoreOnly.ssl");
+		const wsMr: Workspace = {
+			root: primaryRoot,
+			name: "MrApp",
+			folders: [
+				{ path: primaryRoot, name: "MrApp", primary: true, readOnly: false },
+				{ path: secRoot, name: "SharedLib", primary: false, readOnly: false },
+			],
+		};
+
+		const origCaps = sessionMod.session.capabilities;
+		const origReq = sessionMod.session.request.bind(sessionMod.session);
+		const origReady = (sessionMod.session as any).waitReady.bind(sessionMod.session);
+		const origWsSyms = (sessionMod.session as any).workspaceSymbols.bind(sessionMod.session);
+		const origEnsure = (sessionMod.session as any).ensureModel.bind(sessionMod.session);
+		const origDocSyms = (sessionMod.session as any).documentSymbols.bind(sessionMod.session);
+
+		try {
+			// Part A: Multi-root custom display name + openGraphFocusedOn exact-path precedence
+			sessionMod.session.capabilities = { experimental: { ssl: { callGraph: 1 } } };
+			(sessionMod.session as any).waitReady = async () => {};
+			(sessionMod.session as any).request = async (method: string) => {
+				if (method === "ssl/callGraph") {
+					return {
+						indexing: false,
+						nodes: [
+							// Shadowed path appears BEFORE secPath in scripts list and has 2 procedures (distinct tally!)
+							{ id: "s:shadow", kind: "script", name: "Helpers", location: { uri: makeUri("file", shadowedPath).toString() } },
+							{ id: "p:shadow1", kind: "procedure", name: "ShadowOne", parent: "s:shadow", location: { uri: makeUri("file", shadowedPath).toString(), range: { start: { line: 0 }, end: { line: 2 } } } },
+							{ id: "p:shadow2", kind: "procedure", name: "ShadowTwo", parent: "s:shadow", location: { uri: makeUri("file", shadowedPath).toString(), range: { start: { line: 4 }, end: { line: 6 } } } },
+							// Exact secPath appears AFTER shadowedPath and has a unique procedure `RealSecProc`
+							{ id: "s:sec", kind: "script", name: "Helpers", location: { uri: makeUri("file", secPath).toString() } },
+							{ id: "p:sec", kind: "procedure", name: "RealSecProc", parent: "s:sec", location: { uri: makeUri("file", secPath).toString(), range: { start: { line: 0 }, end: { line: 2 } } } },
+							// Secondary-only script referenced via custom display name `SharedLib/src/CoreOnly.ssl`
+							{ id: "s:seconly", kind: "script", name: "CoreOnly", location: { uri: makeUri("file", secOnlyPath).toString() } },
+							{ id: "p:seconly", kind: "procedure", name: "CoreHelper", parent: "s:seconly", location: { uri: makeUri("file", secOnlyPath).toString(), range: { start: { line: 0 }, end: { line: 2 } } } },
+						],
+						edges: [
+							{ from: "p:shadow1", to: "p:shadow2", kind: "DoProc", sites: [{ uri: makeUri("file", shadowedPath).toString(), line: 1 }] },
+						],
+					};
+				}
+				return null;
+			};
+
+			await withMockBackendWs(
+				(method) => {
+					if (method === "sizes") return { [shadowedPath]: 80, [secPath]: 120, [secOnlyPath]: 90 };
+					if (method === "docs") {
+						return [
+							{
+								path: join(primaryRoot, "docs", "tickets", "TKT-901.md"),
+								name: "TKT-901.md",
+								group: "tickets",
+								exists: true,
+								ticket: "TKT-901",
+								title: "SharedLib helpers",
+								codeRefs: ["SharedLib/src/CoreOnly.ssl"],
+							},
+						];
+					}
+					if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+					if (method === "project") return null;
+					if (method === "files") return [];
+					return null;
+				},
+				async () => {
+					stateMod.setState((s) => {
+						s.workspace = wsMr;
+						s.centerView = "graph";
+						s.lsp = { state: "running" };
+					});
+					flush();
+
+					const dispose = createRoot((d) => {
+						projectMod.useProject();
+						graphViewMod.GraphView();
+						return d;
+					});
+					try {
+						flush();
+						// Wait for useProject debounce (150ms) + loadGraph()
+						await new Promise((r) => setTimeout(r, 240));
+						flush();
+
+						// Custom display name `SharedLib/src/Helpers.ssl` matches secondary disk path `/opt/repos/starlims-core/src/Helpers.ssl`
+						expect(projectMod.docs().length).toBe(1);
+						graphViewMod.setGraphTicketHighlight("TKT-901");
+						flush();
+						expect(graphViewMod.graphHighlightedCount()).toBe(1);
+
+						// openGraphFocusedOn exact-path precedence picks secPath (`RealSecProc`) instead of shadowedPath earlier in g.scripts!
+						graphViewMod.openGraphFocusedOn(secPath, "RealSecProc");
+						flush();
+						const bridge = graphBridgeMod.activeGraphBridge()!;
+						expect(bridge.filterMode()).toBe("around");
+						expect(bridge.focusId?.()).toBe(`${secPath}#RealSecProc`);
+					} finally {
+						dispose();
+						flush();
+					}
+				},
+			);
+
+			// Part B: Legacy loadGraph fallback filters `.ssl-studio/` scratch files in both scripts and call references (C3-BG-10)
+			const scratchPath = join(primaryRoot, ".ssl-studio", "Scratch.ssl");
+			const realPath = join(primaryRoot, "src", "Real.ssl");
+			const scratchUri = makeUri("file", scratchPath).toString();
+			const realUri = makeUri("file", realPath).toString();
+			const realModel = makeFakeModel(":PROCEDURE Run;\n:ENDPROC;\n", "ssl", realPath);
+			sessionMod.session.capabilities = {};
+			(sessionMod.session as any).waitReady = async () => {};
+			(sessionMod.session as any).workspaceSymbols = async () => [
+				{ kind: 12, name: "ScratchProc", location: { uri: scratchUri } },
+				{ kind: 12, name: "Run", location: { uri: realUri } },
+			];
+			(sessionMod.session as any).ensureModel = async (uri: string) => (uri === realUri ? realModel : makeFakeModel(":PROCEDURE ScratchProc;\n:ENDPROC;\n", "ssl", scratchPath));
+			(sessionMod.session as any).documentSymbols = async (model: any) => [
+				{
+					name: model.uri.fsPath.includes("Real") ? "Run" : "ScratchProc",
+					kind: 11,
+					range: { startLineNumber: 1, endLineNumber: 2 },
+					selectionRange: { startLineNumber: 1, startColumn: 1 },
+				},
+			];
+			(sessionMod.session as any).request = async (method: string) => {
+				if (method === "textDocument/references") {
+					return [
+						{ uri: scratchUri, range: { start: { line: 0 } } },
+						{ uri: realUri, range: { start: { line: 1 } } },
+					];
+				}
+				return [];
+			};
+			const legacy = await loadGraphMod.loadGraph(() => {});
+			expect(legacy.scripts.map((s) => s.path)).toEqual([realPath]);
+			expect(legacy.edges.every((e) => !e.from.includes(".ssl-studio") && !e.to.includes(".ssl-studio"))).toBe(true);
+		} finally {
+			sessionMod.session.capabilities = origCaps;
+			(sessionMod.session as any).request = origReq;
+			(sessionMod.session as any).waitReady = origReady;
+			(sessionMod.session as any).workspaceSymbols = origWsSyms;
+			(sessionMod.session as any).ensureModel = origEnsure;
+			(sessionMod.session as any).documentSymbols = origDocSyms;
+		}
+	});
+
+	test("[C3-BG-06][C3-BG-07][C3-BG-11][REQ-08][REQ-16][CTR-11] Dynamic macOS shortcut labels, Keys Finder row, and IME composition guard on Graph window Ctrl+F", async () => {
+		const navDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+		try {
+			Object.defineProperty(globalThis, "navigator", { value: { platform: "MacIntel" }, configurable: true, writable: true });
+			const macBlocks = blocksViewMod.blocksShortcutLabels();
+			expect(macBlocks.find).toBe("Cmd+F");
+			expect(macBlocks.undo).toBe("Cmd+Z");
+			expect(macBlocks.moveUp).toBe("Move up (Option+Up)");
+			expect(macBlocks.moveDown).toBe("Move down (Option+Down)");
+			expect(macBlocks.filter).toBe("Filter regions and procedures (Cmd+F)");
+			expect(macBlocks.overview).toContain("Cmd+F");
+			expect(macBlocks.overview).toContain("Option+Up/Down");
+			expect(macBlocks.overview).toContain("Cmd+Z");
+			expect(macBlocks.overview).not.toContain("Ctrl+");
+
+			const macGraphKeys = graphViewMod.graphKeysRows();
+			expect(macGraphKeys[0]?.[0]).toBe("Cmd+F");
+
+			Object.defineProperty(globalThis, "navigator", { value: { platform: "Linux x86_64" }, configurable: true, writable: true });
+			const linuxBlocks = blocksViewMod.blocksShortcutLabels();
+			expect(linuxBlocks.find).toBe("Ctrl+F");
+			expect(linuxBlocks.moveUp).toBe("Move up (Alt+Up)");
+			expect(graphViewMod.graphKeysRows()[0]?.[0]).toBe("Ctrl+F");
+		} finally {
+			if (navDesc) Object.defineProperty(globalThis, "navigator", navDesc);
+			else delete (globalThis as any).navigator;
+		}
+
+		// Runtime IME guard on GraphView window-level Ctrl+F listener (onWindowKey)
+		stateMod.setState((s) => {
+			s.centerView = "graph";
+			s.lsp = { state: "stopped" };
+		});
+		flush();
+		const dispose = createRoot((d) => {
+			graphViewMod.GraphView();
+			return d;
+		});
+		try {
+			flush();
+			const keyListeners = [...(windowListeners.get("keydown") ?? [])];
+			expect(keyListeners.length).toBeGreaterThan(0);
+			let prevented = 0;
+			const composingEvt = {
+				ctrlKey: true,
+				metaKey: false,
+				shiftKey: false,
+				altKey: false,
+				key: "f",
+				isComposing: true,
+				keyCode: 70,
+				target: null,
+				preventDefault: () => { prevented++; },
+				stopPropagation: () => {},
+			};
+			const keyCode229Evt = { ...composingEvt, isComposing: false, keyCode: 229 };
+			for (const fn of keyListeners) {
+				fn(composingEvt);
+				fn(keyCode229Evt);
+			}
+			expect(prevented).toBe(0);
+		} finally {
+			dispose();
+			flush();
+		}
+	});
+
+	test("[C3-BG-02][C3-BG-03][C3-BG-04][C3-BG-06][C3-BG-09][C3-BG-11] Hardening contract verification across BlocksView, GraphView, Finder, and EditorGroup", () => {
+		const blocksSrc = readSrc("src/view/blocks/BlocksView.tsx");
+		const graphSrc = readSrc("src/view/graph/GraphView.tsx");
+		const finderSrc = readSrc("src/view/graph/Finder.tsx");
+		const editorGroupSrc = readSrc("src/view/editor/EditorGroup.tsx");
+
+		// C3-BG-03: peer-sync/external-edit version anchor prevents silent overwrite of open inline edit
+		expect(between(blocksSrc, "const beginEdit =", "const commitCondition =")).toContain("editStartVersion = model && !model.isDisposed() ? model.getVersionId() : -1;");
+		expect(between(blocksSrc, "const commitCondition =", "const commitEdit =")).toContain("hasInlineEditDrifted(editStartVersion, model.getVersionId(), editStartEpoch, workspaceResetEpoch())");
+		expect(between(blocksSrc, "const commitEdit =", "const drop =")).toContain("hasInlineEditDrifted(editStartVersion, model.getVersionId(), editStartEpoch, workspaceResetEpoch())");
+		expect(blocksSrc).toContain("The text changed while you were editing this block. Copy your text or press Escape to drop it.");
+
+		// C3-BG-P2-02: both wrap() and addNewRegion() abort inside their regionNameRefusal re-prompt loops on unmount/path-switch/epoch-bump
+		for (const fnBody of [
+			between(blocksSrc, "const wrap = async (n: Node) => {", "const remove = async (n: Node) => {"),
+			between(blocksSrc, "const addNewRegion = async () => {", "const scrollToLocalProcedure ="),
+		]) {
+			expect(fnBody).toContain("const stillAlive = () => !blocksDisposed && props.path === startPath && workspaceResetEpoch() === startEpoch && !model.isDisposed() && doc()?.model === model;");
+			expect(fnBody.split("if (!stillAlive()) return;").length - 1).toBeGreaterThanOrEqual(3);
+			expect(fnBody.indexOf("if (!stillAlive()) return;")).toBeLessThan(fnBody.indexOf("while (name !== null && regionNameRefusal("));
+		}
+
+		// C3-BG-02: BlocksView clears editing() on path switch and full workspace reset
+		const pathReset = between(blocksSrc, "() => props.path,", "{ defer: true },");
+		expect(pathReset).toContain("setEditing(null);");
+		const epochReset = between(blocksSrc, "() => blocksResetEpoch(),", "{ defer: true },");
+		expect(epochReset).toContain("setEditing(null);");
+		expect(epochReset).toContain("setFilterText(\"\");");
+
+		// C3-BG-04: GraphView uses null-prototype actions/KIND_WORDS and Object.hasOwn guards
+		expect(graphSrc).toContain("Object.assign(Object.create(null), {");
+		expect(graphSrc).toContain("Object.hasOwn(actions, key)");
+		expect(graphSrc).toContain("Object.hasOwn(KIND_WORDS, kind)");
+		expect(blocksSrc).toContain("Object.hasOwn(d, key)");
+
+		// C3-BG-06: IME composition guards across BlocksView, Finder, and GraphView
+		expect(blocksSrc.split("if (e.isComposing || e.keyCode === 229) return;").length - 1).toBeGreaterThanOrEqual(5);
+		expect(finderSrc).toContain("if (e.isComposing || e.keyCode === 229) return;");
+		expect(graphSrc.split("if (e.isComposing || e.keyCode === 229) return;").length - 1).toBeGreaterThanOrEqual(6);
+
+		// C3-BG-09 & C3-BG-11: Escape focus restoration (incl. List-mode Finder) + Keys close button
+		expect(graphSrc).toContain("const closeKeys =");
+		expect(graphSrc).toContain("const closeLegend =");
+		expect(graphSrc).toContain("const closeImpact =");
+		expect(graphSrc).toContain('aria-label="Close keys"');
+		expect(graphSrc).toContain('graphRootEl?.querySelector<HTMLElement>(".graph-find-open")');
+
+		// C3-BG-01: EditorGroup app.show-in-call-graph checks workspaceResetEpoch() across async imports
+		const showInGraph = between(editorGroupSrc, 'id: "app.show-in-call-graph"', "let disposeGitMarks:");
+		expect(showInGraph).toContain("workspaceResetEpoch() !== startEpoch");
+	});
+
+	test("[C3-BG-12][REQ-10][REQ-19][CTR-06][CTR-07][ERR-09] POSIX symlinked-ancestor workspace roots enforce nested Read-Only guards and relativeInWorkspace cleanly", async () => {
+		const tmpBase = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-bg-sym-")));
+		try {
+			const realRoot = join(tmpBase, "real-ws");
+			const nestedRoDir = join(realRoot, "src", "locked");
+			mkdirSync(nestedRoDir, { recursive: true });
+			const writableFile = join(realRoot, "src", "Open.ssl");
+			const lockedFile = join(nestedRoDir, "Frozen.ssl");
+			writeFileSync(writableFile, ":PROCEDURE OpenProc;\n:ENDPROC;\n");
+			writeFileSync(lockedFile, ":PROCEDURE FrozenProc;\n:ENDPROC;\n");
+
+			const linkRoot = join(tmpBase, "link-ws");
+			let hasSymlink = false;
+			if (process.platform !== "win32") {
+				symlinkSync(realRoot, linkRoot, "dir");
+				hasSymlink = true;
+			}
+
+			const activeRoot = hasSymlink ? realpathSync.native(linkRoot) : realRoot;
+			stateMod.setState((s) => {
+				s.workspace = {
+					root: activeRoot,
+					name: "SymWs",
+					folders: [
+						{ path: activeRoot, name: "SymWs", primary: true, readOnly: false },
+						{ path: nestedRoDir, name: "Locked", primary: false, readOnly: true },
+					],
+				};
+			});
+			flush();
+
+			expect(stateMod.isInsideWorkspace(writableFile)).toBe(true);
+			expect(stateMod.isInsideWorkspace(lockedFile)).toBe(true);
+			expect(stateMod.isPathReadOnly(writableFile)).toBe(false);
+			expect(stateMod.isPathReadOnly(lockedFile)).toBe(true);
+			expect(stateMod.relativeInWorkspace(lockedFile).replace(/\\/g, "/")).toBe("Locked/Frozen.ssl");
+
+			// savePicture into nested RO subfolder must refuse fail-closed with zero writes
+			const svg = new MiniSvgNode("svg");
+			svg.appendChild(new MiniSvgNode("g", { transform: "translate(0,0)" }));
+			(globalThis as any).getComputedStyle = () => ({ getPropertyValue: (k: string) => (k === "--bg" ? "#ffffff" : "") });
+			(globalThis as any).XMLSerializer = class {
+				serializeToString(n: MiniSvgNode) {
+					return n.serialize();
+				}
+			};
+			let writeAttempted = false;
+			await withMockBackendWs(
+				(method) => {
+					if (method === "create" || method === "write") writeAttempted = true;
+					return null;
+				},
+				async () => {
+					const p = pictureMod.savePicture(svg as any, { width: 120, height: 80 }, "src/locked/out.svg", localPrompts);
+					expect(await waitForOverlay()).not.toBeNull();
+					dismissCurrentOverlay("src/locked/out.svg");
+					await p;
+				},
+			);
+			expect(writeAttempted).toBe(false);
+		} finally {
+			rmSync(tmpBase, { recursive: true, force: true });
+		}
+	});
+
+	test("[C3-BG-Q1][REQ-11][CTR-07][CTR-08][CTR-11][STATE-05][ERR-02] Call Graph Option A quiet stale indicator reacts to local save & peer fileChanged for workspace SSL/DS scripts only, clears on successful Refresh / reset / close, and passes 27-theme WCAG AA", async () => {
+		// 1. Pure path filter covers all 6 SSL/DS extensions case-insensitively and excludes .ssl-studio/ & non-scripts
+		for (const ok of [
+			"/ws/src/Order.ssl",
+			"/ws/src/Legacy.SRVSCR",
+			"/ws/src/Query.ds",
+			"/ws/src/Export.ssl.txt",
+			"/ws/src/Old.srvscr.txt",
+			"/ws/src/Lookup.DS.TXT",
+		]) {
+			expect(stateMod.isCallGraphScriptPath(ok)).toBe(true);
+		}
+		for (const bad of [
+			"/ws/.ssl-studio/Scratch.ssl",
+			"/ws\\.ssl-studio\\Scratch.ds",
+			"/ws/docs/notes.md",
+			"/ws/.ssl-studio/settings.json",
+			"/ws/docs/registries/codes.csv",
+		]) {
+			expect(stateMod.isCallGraphScriptPath(bad)).toBe(false);
+		}
+
+		// 2. Runtime mounted GraphView lifecycle: local save, peer fileChanged, mid-flight edit, failed refresh, reset & close
+		const rootPrimary = join("/ws", "stale-primary");
+		const rootSec = join("/ws", "stale-sec");
+		const scriptPrimary = join(rootPrimary, "src", "Main.ssl");
+		const scriptSecDs = join(rootSec, "src", "Lookup.ds");
+		const scratchScript = join(rootPrimary, ".ssl-studio", "Scratch.ssl");
+		const docFile = join(rootPrimary, "docs", "Notes.md");
+		const externalScript = join("/outside", "Other.ssl");
+		const wsMr: Workspace = {
+			root: rootPrimary,
+			name: "StalePrimary",
+			folders: [
+				{ path: rootPrimary, name: "StalePrimary", primary: true, readOnly: false },
+				{ path: rootSec, name: "StaleSec", primary: false, readOnly: false },
+			],
+		};
+
+		let callGraphCount = 0;
+		let failNextLoad = false;
+		let holdNextLoad: ((v: any) => void) | null = null;
+		const sampleGraphResponse = () => ({
+			indexing: false,
+			nodes: [
+				{ id: "s:main", kind: "script", name: "Main", location: { uri: makeUri("file", scriptPrimary).toString() } },
+				{ id: "p:main", kind: "procedure", name: "RunMain", parent: "s:main", location: { uri: makeUri("file", scriptPrimary).toString(), range: { start: { line: 0 }, end: { line: 2 } } } },
+			],
+			edges: [],
+		});
+
+		const origCaps = sessionMod.session.capabilities;
+		const origReq = sessionMod.session.request.bind(sessionMod.session);
+		const origReady = (sessionMod.session as any).waitReady.bind(sessionMod.session);
+		const origReset = (sessionMod.session as any).reset.bind(sessionMod.session);
+		const origEnsureStarted = (sessionMod.session as any).ensureStarted.bind(sessionMod.session);
+		sessionMod.session.capabilities = { experimental: { ssl: { callGraph: 1 } } };
+		(sessionMod.session as any).waitReady = async () => {};
+		(sessionMod.session as any).reset = () => {
+			origReset();
+			sessionMod.session.capabilities = { experimental: { ssl: { callGraph: 1 } } };
+		};
+		(sessionMod.session as any).ensureStarted = async () => {};
+		(sessionMod.session as any).request = async (method: string) => {
+			if (method === "ssl/callGraph") {
+				callGraphCount++;
+				if (failNextLoad) {
+					failNextLoad = false;
+					throw new Error("simulated callGraph error");
+				}
+				if (holdNextLoad) {
+					const held = new Promise((r) => {
+						holdNextLoad = r;
+					});
+					return held;
+				}
+				return sampleGraphResponse();
+			}
+			return null;
+		};
+
+		try {
+			await withMockBackendWs(
+				(method, args) => {
+					if (method === "sizes") return { [scriptPrimary]: 100 };
+					if (method === "lspState") return { state: "running" };
+					if (method === "write") return { mtime: Date.now() };
+					if (method === "read") {
+						const p = String(args[0] ?? "");
+						return { text: p.endsWith(".ds") ? "SELECT 1" : ":PROCEDURE RunMain;\n:ENDPROC;\n", mtime: Date.now(), binary: false };
+					}
+					if (method === "settings") return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+					if (method === "project") return null;
+					if (method === "files") return [];
+					return null;
+				},
+				async (pushEvent) => {
+					const mainModel = makeFakeModel(":PROCEDURE RunMain;\n:ENDPROC;\n", "ssl", scriptPrimary);
+					stateMod.documents.set(scriptPrimary, {
+						path: scriptPrimary,
+						model: mainModel,
+						mtime: 1,
+						savedVersion: 1,
+						savedText: mainModel.getValue(),
+						binary: false,
+					} as any);
+					stateMod.setState((s) => {
+						s.workspace = wsMr;
+						s.centerView = "graph";
+						s.lsp = { state: "running" };
+					});
+					flush();
+
+					const dispose = createRoot((d) => {
+						graphViewMod.GraphView();
+						return d;
+					});
+					try {
+						flush();
+						await new Promise((r) => setTimeout(r, 35));
+						flush();
+						const bridge = graphBridgeMod.activeGraphBridge()!;
+						expect(callGraphCount).toBe(1);
+						expect(bridge.scriptsStale?.()).toBe(false);
+
+						// Non-SSL docs, .ssl-studio/ scratch, external paths & stale prior-epoch events must NOT mark stale
+						stateMod.scriptsChanged.fire(docFile);
+						stateMod.scriptsChanged.fire(scratchScript);
+						stateMod.scriptsChanged.fire(externalScript);
+						stateMod.scriptsChanged.fire(scriptPrimary, stateMod.workspaceResetEpoch() - 1);
+						pushEvent("fileChanged", { path: docFile });
+						pushEvent("fileChanged", { path: scratchScript });
+						await new Promise((r) => setTimeout(r, 30));
+						flush();
+						expect(bridge.scriptsStale?.()).toBe(false);
+
+						// Local save of open workspace SSL script marks stale WITHOUT auto-refreshing
+						mainModel.setValue(":PROCEDURE RunMain;\n  x := 1;\n:ENDPROC;\n");
+						const saved = await stateMod.save(scriptPrimary, { format: false });
+						expect(saved).toBe(true);
+						flush();
+						expect(bridge.scriptsStale?.()).toBe(true);
+						expect(callGraphCount).toBe(1);
+
+						// Failed Refresh leaves stale indicator active
+						failNextLoad = true;
+						bridge.refresh();
+						await new Promise((r) => setTimeout(r, 35));
+						flush();
+						expect(callGraphCount).toBe(2);
+						expect(bridge.scriptsStale?.()).toBe(true);
+
+						// Successful Refresh clears stale indicator
+						bridge.refresh();
+						await new Promise((r) => setTimeout(r, 35));
+						flush();
+						expect(callGraphCount).toBe(3);
+						expect(bridge.scriptsStale?.()).toBe(false);
+
+						// WebSocket peer `fileChanged` on secondary-folder `.ds` marks stale WITHOUT auto-refreshing
+						pushEvent("fileChanged", { path: scriptSecDs });
+						await new Promise((r) => setTimeout(r, 35));
+						flush();
+						expect(bridge.scriptsStale?.()).toBe(true);
+						expect(callGraphCount).toBe(3);
+
+						// Script change arriving mid-flight during Refresh keeps stale=true when older snapshot returns
+						let resolveHeld!: (v: any) => void;
+						holdNextLoad = (v: any) => {
+							resolveHeld(v);
+						};
+						const origReqInner = (sessionMod.session as any).request;
+						(sessionMod.session as any).request = (method: string) => {
+							if (method === "ssl/callGraph") {
+								callGraphCount++;
+								return new Promise((r) => {
+									resolveHeld = r;
+								});
+							}
+							return origReqInner(method);
+						};
+						bridge.refresh();
+						await new Promise((r) => setTimeout(r, 10));
+						stateMod.scriptsChanged.fire(scriptPrimary);
+						resolveHeld(sampleGraphResponse());
+						(sessionMod.session as any).request = origReqInner;
+						holdNextLoad = null;
+						await new Promise((r) => setTimeout(r, 30));
+						flush();
+						expect(bridge.scriptsStale?.()).toBe(true);
+
+						// Full workspace reset clears stale indicator
+						pushEvent("workspaceChanged", { workspace: wsMr, reason: "reset" });
+						await new Promise((r) => setTimeout(r, 50));
+						stateMod.setState((s) => {
+							s.centerView = "graph";
+						});
+						flush();
+						expect(graphBridgeMod.activeGraphBridge()?.scriptsStale?.()).toBe(false);
+
+						// Mark stale via scriptsCameTo when renaming a script away to a non-script (Main.ssl -> Main.txt), then close clears stale
+						await stateMod.scriptsCameTo(join(rootPrimary, "src", "Main.txt"), scriptPrimary, "file");
+						flush();
+						expect(graphBridgeMod.activeGraphBridge()?.scriptsStale?.()).toBe(true);
+						stateMod.setState((s) => {
+							s.workspace = null;
+						});
+						flush();
+						expect(graphBridgeMod.activeGraphBridge()?.scriptsStale?.()).toBe(false);
+					} finally {
+						dispose();
+						flush();
+					}
+				},
+			);
+		} finally {
+			sessionMod.session.capabilities = origCaps;
+			(sessionMod.session as any).request = origReq;
+			(sessionMod.session as any).waitReady = origReady;
+			(sessionMod.session as any).reset = origReset;
+			(sessionMod.session as any).ensureStarted = origEnsureStarted;
+		}
+
+		// 3. 27-theme WCAG AA contrast (>= 4.5:1) for `.graph-stale-btn` rest (10%) & hover (16%) on `--tab-bg`
+		const extraCss = readSrc("src/view/graph/graphExtra.css");
+		expect(extraCss).toContain(".graph-stale-btn");
+		expect(extraCss).toContain("color: var(--strong-fg);");
+		const graphSrc = readSrc("src/view/graph/GraphView.tsx");
+		expect(graphSrc).toContain('aria-label="Scripts changed — Refresh Call Graph"');
+		expect(graphSrc).toContain('<Icon name="refresh" />');
+
+		const allThemes = [
+			{
+				id: "classic-dark",
+				tabBg: "#16181d",
+				acc: dark.colors["focusBorder"]!,
+				strong: dark.colors["tab.activeForeground"]!,
+			},
+			{
+				id: "classic-light",
+				tabBg: "#eceef1",
+				acc: light.colors["focusBorder"]!,
+				strong: light.colors["tab.activeForeground"]!,
+			},
+			...allOklchThemes().map((t) => ({
+				id: t.id,
+				tabBg: t.studio.editorStripBg ?? t.studio.tabBg,
+				acc: t.studio.editorAccent ?? t.colors["focusBorder"]!,
+				strong: t.studio.editorStrong ?? t.studio.strongFg,
+			})),
+		];
+		const contrastFailures: string[] = [];
+		for (const t of allThemes) {
+			const restRatio = contrast(t.strong, mixHex(t.acc, 0.1, t.tabBg));
+			const hoverRatio = contrast(t.strong, mixHex(t.acc, 0.16, t.tabBg));
+			if (restRatio < TEXT) contrastFailures.push(`${t.id} graph-stale-btn rest: ${restRatio.toFixed(2)}`);
+			if (hoverRatio < TEXT) contrastFailures.push(`${t.id} graph-stale-btn hover: ${hoverRatio.toFixed(2)}`);
+		}
+		expect(contrastFailures).toEqual([]);
 	});
 });

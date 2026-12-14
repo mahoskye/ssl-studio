@@ -164,6 +164,7 @@ export function Rows(props: {
 		});
 	};
 	const onKeyDown = (e: KeyboardEvent) => {
+		if (e.isComposing || e.keyCode === 229) return;
 		const target = e.target as HTMLElement;
 		const list = rowsIn(el);
 		if (target === el) {

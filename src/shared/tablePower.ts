@@ -247,6 +247,12 @@ export function sanitizeTableViewState(raw: unknown, colCount?: number): TableVi
 	return snap;
 }
 
+function setOwnEntry<T extends object, V>(obj: T, key: string, value: V): void {
+	Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+const isDangerousStoreKey = (key: string): boolean => key === "__proto__" || key === "constructor" || key === "prototype";
+
 /** Parses a JSON string from `localStorage` into a safe `TableViewStateStore`. */
 export function parseTableViewStateStore(rawJson: string | null): TableViewStateStore {
 	if (!rawJson) return { version: 1, entries: {} };
@@ -257,14 +263,14 @@ export function parseTableViewStateStore(rawJson: string | null): TableViewState
 		}
 		const entries: Record<string, PersistedTableViewEntry> = {};
 		for (const [key, val] of Object.entries(parsed.entries as Record<string, unknown>)) {
-			if (!key || !val || typeof val !== "object") continue;
+			if (!key || isDangerousStoreKey(key) || !val || typeof val !== "object") continue;
 			const clean = sanitizeTableViewState(val);
 			if (!clean || isDefaultTableViewState(clean)) continue;
 			const ts = (val as Record<string, unknown>).updatedAt;
-			entries[key] = {
+			setOwnEntry(entries, key, {
 				...clean,
 				updatedAt: typeof ts === "number" && Number.isFinite(ts) ? ts : 0,
-			};
+			});
 		}
 		return { version: 1, entries };
 	} catch {
@@ -283,14 +289,17 @@ export function upsertTableViewState(
 	now = Date.now(),
 	maxFiles = TABLE_VIEW_STATE_MAX_FILES,
 ): TableViewStateStore {
-	const entries: Record<string, PersistedTableViewEntry> = { ...store.entries };
-	if (!fileKey) return { version: 1, entries };
+	const entries: Record<string, PersistedTableViewEntry> = {};
+	for (const [k, v] of Object.entries(store.entries)) {
+		if (!isDangerousStoreKey(k)) setOwnEntry(entries, k, v);
+	}
+	if (!fileKey || isDangerousStoreKey(fileKey)) return { version: 1, entries };
 	const clean = next ? sanitizeTableViewState(next) : null;
 	if (!clean || isDefaultTableViewState(clean)) {
-		delete entries[fileKey];
+		if (Object.hasOwn(entries, fileKey)) delete entries[fileKey];
 		return { version: 1, entries };
 	}
-	entries[fileKey] = { ...clean, updatedAt: now };
+	setOwnEntry(entries, fileKey, { ...clean, updatedAt: now });
 	const keys = Object.keys(entries);
 	if (keys.length > maxFiles) {
 		const victims = keys
@@ -310,6 +319,7 @@ export function getTableViewState(
 	fileKey: string,
 	colCount?: number,
 ): TableViewStateSnapshot | null {
+	if (!fileKey || isDangerousStoreKey(fileKey) || !Object.hasOwn(store.entries, fileKey)) return null;
 	const raw = store.entries[fileKey];
 	if (!raw) return null;
 	const clean = sanitizeTableViewState(raw, colCount);
@@ -675,7 +685,7 @@ export function cellsToMarkdownTable(headers: readonly string[], rows: readonly 
 	if (colCount === 0) return "";
 	const esc = (raw: string) =>
 		raw
-			.replace(/\|/g, "\\|")
+			.replace(/(\\*)(\|)/g, (_, bs: string) => `${bs}${bs}\\|`)
 			.replace(/\r\n|\r|\n/g, "<br>");
 	const resolvedHeaders = Array.from({ length: colCount }, (_, i) => {
 		const h = headers[i];
@@ -1270,8 +1280,8 @@ export function pasteFit(gridCols: number, startVisCol: number, shownCols: numbe
 }
 
 /** What is said after a paste: the cells that were pasted, and the copied columns that were not, when there are any. */
-export function pasteNotice(rows: number, cols: number, leftOut: number): string {
-	const pasted = `Pasted ${rows} × ${cols} cells (Ctrl+Z to undo).`;
+export function pasteNotice(rows: number, cols: number, leftOut: number, modKey: "Ctrl" | "Cmd" = "Ctrl"): string {
+	const pasted = `Pasted ${rows} × ${cols} cells (${modKey}+Z to undo).`;
 	if (leftOut <= 0) return pasted;
 	return leftOut === 1
 		? `${pasted} The last column copied was left out: there is no column for it after the last one shown.`
@@ -1282,9 +1292,9 @@ export function pasteNotice(rows: number, cols: number, leftOut: number): string
  * What is said after a drag-fill: the cells that were written, and those left as they were because the series
  * ended (`generateFillSeries` does not count a numbered name below zero). Empty when there is nothing to say.
  */
-export function fillNotice(changed: number, leftAlone: number, literal: boolean): string {
+export function fillNotice(changed: number, leftAlone: number, literal: boolean, modKey: "Ctrl" | "Cmd" = "Ctrl"): string {
 	const cells = (n: number) => `${n} ${n === 1 ? "cell" : "cells"}`;
-	const filled = changed > 0 ? `${literal ? "Copied" : "Filled"} ${cells(changed)} (Ctrl+Z to undo).` : "";
+	const filled = changed > 0 ? `${literal ? "Copied" : "Filled"} ${cells(changed)} (${modKey}+Z to undo).` : "";
 	if (leftAlone <= 0) return filled;
 	const left = `${cells(leftAlone)} ${leftAlone === 1 ? "was" : "were"} left as ${leftAlone === 1 ? "it was" : "they were"}: a numbered name or a zero-padded number does not count below zero.`;
 	return filled ? `${filled} ${left}` : left;

@@ -20,6 +20,7 @@ import { monaco } from "../editor/monaco";
 import { regionColor } from "../editor/regions";
 import { review } from "../editor/Review";
 import { Icon, type IconName } from "../Icon";
+import { shellKeysLabel } from "../keys";
 import { activeGraphBridge } from "../graph/graphBridge";
 import {
 	graphHighlightedCount,
@@ -32,7 +33,7 @@ import {
 import { recall, remember } from "../graph/canvas";
 import { buildDriftAgentDraft, openQuestions } from "../plan/assist";
 import { CODE_INDICATOR_WORDS } from "../plan/chart";
-import { driftFor, resolveLinkedDocPath } from "../plan/drift";
+import { driftFor, movedScriptOf, resolveLinkedDocPath } from "../plan/drift";
 import { addNodeDoc, nodeDocsOf, printPlan, removeNodeDoc, SHAPE_DRAG, type NodeKind, type Plan } from "../plan/model";
 import { PlanAssistant } from "../plan/PlanAssistant";
 import { NodeImplementation, PlanImplementation } from "../plan/PlanCodeDrilldown";
@@ -41,7 +42,7 @@ import "../plan/planExtra.css";
 import { NodeTests, PlanTests } from "../plan/PlanTests";
 import { assistOf, planAgentHandoffOptions } from "../plan/run";
 import { docs, isMarkdown } from "../project";
-import { activeDoc, activePath, applyText, holdsPendingEdit, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, planMode, setMarkdownMode, state, workspaceKey } from "../state";
+import { activeDoc, activePath, applyText, holdsPendingEdit, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, planMode, setMarkdownMode, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, loadMarkdownTemplates, manageTemplates, newNoteFromTemplate } from "../templater";
 import { IconButton, Row, RowGroup, Rows, setFolds } from "./Rows";
 import { SectionSplitter } from "./SectionSplitter";
@@ -200,11 +201,22 @@ async function ensureEditableMd() {
 	}
 	const startRoot = state.workspace?.root;
 	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
 	if (!activeLiveEditor() && !activeEditor()?.getDomNode()?.offsetParent) {
 		if (markdownMode(path) === "read") {
 			setMarkdownMode(path, state.settings.livePreview === false ? "source" : "live");
 			await new Promise((r) => setTimeout(r, 40));
-			if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || workspaceKey() !== startWs || activePath() !== path || isPathReadOnly(path)) return null;
+			if (
+				state.centerView !== "editors" ||
+				review() ||
+				state.workspace?.root !== startRoot ||
+				workspaceKey() !== startWs ||
+				workspaceResetEpoch() !== startEpoch ||
+				activePath() !== path ||
+				isPathReadOnly(path)
+			) {
+				return null;
+			}
 		}
 	}
 	const live = activeLiveEditor();
@@ -256,13 +268,14 @@ export async function insertSnippet(file: DocFile, readSnippet: (f: DocFile) => 
 	if (isPathReadOnly(startDoc.path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
 	const startRoot = state.workspace?.root;
 	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
 	const path = activePath();
 	let live = activeLiveEditor();
 	if (!live && path && isMarkdown(path) && !activeEditor()?.getDomNode()?.offsetParent) {
 		if (markdownMode(path) === "read") {
 			setMarkdownMode(path, state.settings.livePreview === false ? "source" : "live");
 			await new Promise((r) => setTimeout(r, 40));
-			if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || workspaceKey() !== startWs || activePath() !== path) return;
+			if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch || activePath() !== path) return;
 			live = activeLiveEditor();
 		}
 	}
@@ -273,7 +286,7 @@ export async function insertSnippet(file: DocFile, readSnippet: (f: DocFile) => 
 	} catch (e: any) {
 		return notify(`The snippet could not be read: ${e?.message ?? e}`, "error");
 	}
-	if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || workspaceKey() !== startWs || activePath() !== path) return;
+	if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch || activePath() !== path) return;
 	const curDoc = activeDoc();
 	if (!curDoc || curDoc.binary) return;
 	if (isPathReadOnly(curDoc.path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
@@ -389,16 +402,17 @@ export function Palette() {
 	let askedMdSnippet = "";
 	const showMdSnippet = (file: DocFile) => {
 		const startWs = untrack(wsKey);
+		const startEpoch = workspaceResetEpoch();
 		const startTree = state.treeVersion;
 		askedMdSnippet = file.path;
 		setShownMd({ kind: "snippet", file, text: null, note: file.summary });
 		void snippetText(file).then(
 			(text) => {
-				if (paletteDisposed || untrack(wsKey) !== startWs || state.treeVersion !== startTree) return;
+				if (paletteDisposed || workspaceResetEpoch() !== startEpoch || untrack(wsKey) !== startWs || state.treeVersion !== startTree) return;
 				if (askedMdSnippet === file.path) setShownMd({ kind: "snippet", file, text, note: file.summary });
 			},
 			() => {
-				if (paletteDisposed || untrack(wsKey) !== startWs) return;
+				if (paletteDisposed || workspaceResetEpoch() !== startEpoch || untrack(wsKey) !== startWs || state.treeVersion !== startTree) return;
 				if (askedMdSnippet === file.path) setShownMd({ kind: "snippet", file, text: "", note: "It could not be read." });
 			},
 		);
@@ -521,25 +535,27 @@ export function Palette() {
 			});
 		}
 		const startWs = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const picked = await quickPick<string>({
 			title: "Highlight Call Graph scripts for ticket",
 			placeholder: "Filter tickets by key, title, or status…",
 			items,
 		});
-		if (!picked || workspaceKey() !== startWs) return;
+		if (!picked || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 		setGraphTicketHighlight(picked === CLEAR ? null : picked);
 	};
 	const fixPlanDriftWithAgent = async (planPath: string, curPlan: Plan, planUri?: string, focusItems?: readonly ReturnType<typeof driftFor>["items"][number][], focusScripts?: readonly string[]) => {
 		const startRoot = snapshot(state).workspace?.root ?? "";
 		const startWs = untrack(wsKey);
+		const startEpoch = workspaceResetEpoch();
 		const drift = driftFor(planUri ?? "");
 		const items = focusItems?.length ? focusItems : drift.items;
 		if (!items.length) return notify("No drift between chart and code right now.");
 		const planRel = relativeTo(startRoot, planPath).replace(/\\/g, "/");
 		const opts = await planAgentHandoffOptions(planPath, curPlan, focusScripts);
-		if (paletteDisposed || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || untrack(wsKey) !== startWs) return;
+		if (paletteDisposed || !opts || (snapshot(state).workspace?.root ?? "") !== startRoot || untrack(wsKey) !== startWs || workspaceResetEpoch() !== startEpoch) return;
 		const { openAgentWithDraft } = await import("../agent/Agent");
-		if (paletteDisposed || (snapshot(state).workspace?.root ?? "") !== startRoot || untrack(wsKey) !== startWs) return;
+		if (paletteDisposed || (snapshot(state).workspace?.root ?? "") !== startRoot || untrack(wsKey) !== startWs || workspaceResetEpoch() !== startEpoch) return;
 		openAgentWithDraft(buildDriftAgentDraft(curPlan, items, { planLabel: planRel }), opts);
 	};
 	const setPlanTab = (tab: "design" | "assistant") => {
@@ -759,17 +775,18 @@ export function Palette() {
 	let asked = "";
 	const showSnippet = (file: DocFile) => {
 		const startWs = untrack(wsKey);
+		const startEpoch = workspaceResetEpoch();
 		const startTree = state.treeVersion;
 		asked = file.path;
 		const label = file.title || file.name;
 		void snippetText(file).then(
 			(text) => {
-				if (paletteDisposed || untrack(wsKey) !== startWs || state.treeVersion !== startTree) return;
+				if (paletteDisposed || workspaceResetEpoch() !== startEpoch || untrack(wsKey) !== startWs || state.treeVersion !== startTree) return;
 				snippetCache.set(file.path, text);
 				if (asked === file.path) setShown({ label, note: file.summary, text, path: file.path });
 			},
 			() => {
-				if (paletteDisposed || untrack(wsKey) !== startWs) return;
+				if (paletteDisposed || workspaceResetEpoch() !== startEpoch || untrack(wsKey) !== startWs || state.treeVersion !== startTree) return;
 				if (asked === file.path) setShown({ label, note: "It could not be read.", text: "", path: file.path });
 			},
 		);
@@ -914,7 +931,7 @@ export function Palette() {
 													setShownMd({
 														kind: "item",
 														title: "New note from template",
-														badge: "Ctrl+Alt+N",
+														badge: shellKeysLabel("md-new-from-template", state.settings.keys) || undefined,
 														desc: "Pick any built-in or workspace template, answer its Templater prompts, and create a new Markdown file.",
 														preview: "---\ntitle: <% tp.file.title %>\ncreated: <% tp.date.now(\"YYYY-MM-DD\") %>\n---\n\n# <% tp.file.title %>",
 														actionLabel: "Create…",
@@ -925,14 +942,19 @@ export function Palette() {
 													setShownMd({
 														kind: "item",
 														title: "New note from template",
-														badge: "Ctrl+Alt+N",
+														badge: shellKeysLabel("md-new-from-template", state.settings.keys) || undefined,
 														desc: "Pick any built-in or workspace template, answer its Templater prompts, and create a new Markdown file.",
 														preview: "---\ntitle: <% tp.file.title %>\ncreated: <% tp.date.now(\"YYYY-MM-DD\") %>\n---\n\n# <% tp.file.title %>",
 														actionLabel: "Create…",
 														onAction: () => void newNoteFromTemplate(),
 													})
 												}
-												title="Create a new document from any workspace or built-in template (Ctrl+Alt+N)"
+												title={(() => {
+													const key = shellKeysLabel("md-new-from-template", state.settings.keys);
+													return key
+														? `Create a new document from any workspace or built-in template (${key})`
+														: "Create a new document from any workspace or built-in template";
+												})()}
 											>
 												<Icon name="new-file" class="icon" />
 												<span class="label">New note from template…</span>
@@ -1636,13 +1658,14 @@ export function Palette() {
 																			return;
 																		}
 																		const startWs = untrack(wsKey);
+																		const startEpoch = untrack(workspaceResetEpoch);
 																		void backend.read(full).then(
 																			() => {
-																				if (paletteDisposed || untrack(wsKey) !== startWs) return;
+																				if (paletteDisposed || untrack(wsKey) !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 																				void openFile(full);
 																			},
 																			() => {
-																				if (paletteDisposed || untrack(wsKey) !== startWs) return;
+																				if (paletteDisposed || untrack(wsKey) !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 																				notify(`Linked document "${item.ref}" was not found in this workspace.`);
 																			},
 																		);
@@ -1694,7 +1717,7 @@ export function Palette() {
 																									cur,
 																									plan.planUri(),
 																									items,
-																									plan.selectedLinks().map((u) => moved[u.name] ?? u.script),
+																									plan.selectedLinks().map((u) => movedScriptOf(moved, u.name) ?? u.script),
 																								);
 																							} else {
 																								const curNode = node();
@@ -1835,6 +1858,7 @@ export function Palette() {
 																									setDocPickerIdx(0);
 																								}}
 																								onKeyDown={(e) => {
+																									if (e.isComposing || e.keyCode === 229) return;
 																									const opts = visibleLinkableDocs();
 																									if (e.key === "Escape") {
 																										e.preventDefault();

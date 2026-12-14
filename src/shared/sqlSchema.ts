@@ -3468,9 +3468,19 @@ export function generateMermaidErDiagram(tables: readonly SqlTableDef[]): string
 		}
 	}
 
+	const sanitizeRelLabel = (raw: string): string => {
+		let out = raw
+			.replace(/[\r\n]+/g, " ")
+			.replace(/[`<>]/g, "")
+			.replace(/"/g, "'");
+		while (out.includes("%%")) out = out.replace(/%%/g, "");
+		return out.replace(/\s+/g, " ").trim();
+	};
+
 	const rels = relOrder.map((pairKey) => {
 		const { parent, entity, labels } = relByPair.get(pairKey)!;
-		return `    ${parent} ||--o{ ${entity} : "${labels.join(", ").replace(/"/g, "'")}"`;
+		const safeLabel = sanitizeRelLabel(labels.join(", ")) || "ref";
+		return `    ${parent} ||--o{ ${entity} : "${safeLabel}"`;
 	});
 
 	return ["```mermaid", "erDiagram", ...lines, ...rels, "```"].join("\n");

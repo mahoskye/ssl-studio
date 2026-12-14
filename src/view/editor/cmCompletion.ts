@@ -27,7 +27,7 @@ import { extractSchemaColumns, findSchemaDocForIdentifier } from "../../shared/s
 import { extractTags, isLikelyHexColorTag, workspaceTags } from "../../shared/tags";
 import { backend } from "../backend";
 import { docs } from "../project";
-import { canonical, documents, folderForPath, onWorkspaceFullReset, state, workspaceKey } from "../state";
+import { canonical, documents, folderForPath, onWorkspaceFullReset, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { focusLiveWidgetAt } from "./cmLiveShared";
 import { listWorkspaceImages } from "./imageResolve";
 
@@ -140,7 +140,7 @@ export function buildSlashCommandSnippet(
 const HEADING_CACHE_MAX = 60;
 const headingCache = new Map<string, { at: number; text: string }>();
 const LINKABLE_FILE_RE = /\.(md|markdown|ssl|ds|sql|xfd)$/i;
-let linkFilesCache: { at: number; treeVer: number; key: string; files: string[] } | null = null;
+let linkFilesCache: { at: number; epoch: number; treeVer: number; key: string; files: string[] } | null = null;
 onWorkspaceFullReset(() => {
 	headingCache.clear();
 	linkFilesCache = null;
@@ -150,18 +150,26 @@ async function listWorkspaceLinkFiles(root: string): Promise<string[]> {
 	const now = Date.now();
 	const ver = state.treeVersion;
 	const key = workspaceKey() ?? root;
-	if (linkFilesCache && linkFilesCache.key === key && linkFilesCache.treeVer === ver && now - linkFilesCache.at < 5000) {
+	const epoch = workspaceResetEpoch();
+	if (
+		linkFilesCache &&
+		linkFilesCache.key === key &&
+		linkFilesCache.epoch === epoch &&
+		linkFilesCache.treeVer === ver &&
+		now - linkFilesCache.at < 5000
+	) {
 		return linkFilesCache.files;
 	}
 	try {
 		const all = await backend.files();
 		const filtered = all.filter((p) => LINKABLE_FILE_RE.test(p));
-		if ((workspaceKey() ?? state.workspace?.root) === key) {
-			linkFilesCache = { at: now, treeVer: ver, key, files: filtered };
+		if (workspaceResetEpoch() !== epoch || (workspaceKey() ?? state.workspace?.root) !== key) {
+			return [];
 		}
+		linkFilesCache = { at: now, epoch, treeVer: ver, key, files: filtered };
 		return filtered;
 	} catch {
-		return linkFilesCache?.key === key ? linkFilesCache.files : [];
+		return linkFilesCache?.key === key && linkFilesCache.epoch === epoch ? linkFilesCache.files : [];
 	}
 }
 
@@ -211,7 +219,7 @@ export function buildRelativeLinkCompletions(opts: {
 	return items;
 }
 
-async function readTargetText(path: string): Promise<string> {
+export async function readTargetText(path: string): Promise<string> {
 	const key = canonical(path);
 	const open = documents.get(key);
 	if (open) return open.model.getValue();
@@ -221,8 +229,10 @@ async function readTargetText(path: string): Promise<string> {
 		headingCache.set(key, cached);
 		return cached.text;
 	}
+	const epoch = workspaceResetEpoch();
 	try {
 		const res = await backend.read(path);
+		if (workspaceResetEpoch() !== epoch) return "";
 		headingCache.delete(key);
 		headingCache.set(key, { at: Date.now(), text: res.text });
 		while (headingCache.size > HEADING_CACHE_MAX) {
@@ -349,6 +359,7 @@ function applySlashCommand(view: EditorView, cmd: SlashCommandDef, from: number,
 
 function markdownCompletionSource(filePath: () => string) {
 	return async (context: CompletionContext): Promise<CompletionResult | null> => {
+		const startEpoch = workspaceResetEpoch();
 		const line = context.state.doc.lineAt(context.pos);
 		const col = context.pos - line.from;
 		const before = line.text.slice(0, col);
@@ -404,6 +415,7 @@ function markdownCompletionSource(filePath: () => string) {
 				const tableDoc = findSchemaDocForIdentifier(tbl, allDocs);
 				if (tableDoc) {
 					const raw = await readTargetText(tableDoc.path);
+					if (workspaceResetEpoch() !== startEpoch) return null;
 					const cols = raw ? extractSchemaColumns(tableDoc, raw) : [];
 					const tblLower = tbl.toLowerCase();
 					const scoped = cols.filter((c) => c.table.toLowerCase() === tblLower || c.table.toLowerCase().endsWith(`.${tblLower}`));
@@ -498,6 +510,7 @@ function markdownCompletionSource(filePath: () => string) {
 		if (imgEmbedMatch && (ownerRoot || root) && !insideBackticks(before.slice(0, imgEmbedMatch.index))) {
 			const typed = imgEmbedMatch[1]!;
 			const images = await listWorkspaceImages(ownerRoot);
+			if (workspaceResetEpoch() !== startEpoch) return null;
 			const docOpts = root ? nameChoices(allDocs.filter((f) => canonical(f.path) !== here), here, root, allDocs) : [];
 			const from = context.pos - typed.length;
 			const rest = /^[^[\]|#]*/.exec(after)![0].length;
@@ -535,7 +548,10 @@ function markdownCompletionSource(filePath: () => string) {
 				targetText = fullText;
 			} else if (root) {
 				const found = docByName(docName, allDocs, root);
-				if (found) targetText = await readTargetText(found.path);
+				if (found) {
+					targetText = await readTargetText(found.path);
+					if (workspaceResetEpoch() !== startEpoch) return null;
+				}
 			}
 			const headings = documentHeadings(targetText);
 			if (!headings.length) return null;
@@ -576,6 +592,7 @@ function markdownCompletionSource(filePath: () => string) {
 			const from = context.pos - linkTyped.length;
 			const rest = /^[^()<>\s]*/.exec(after)![0].length;
 			const workspaceFiles = await listWorkspaceLinkFiles(ownerRoot);
+			if (workspaceResetEpoch() !== startEpoch) return null;
 			const items = buildRelativeLinkCompletions({ here, ownerRoot, docs: allDocs, workspaceFiles });
 			const options: Completion[] = items.map((item) => ({
 				label: item.label,
@@ -1049,6 +1066,7 @@ export function createTextareaCompleter(
 	};
 
 	const handleKeyDown = (e: KeyboardEvent): boolean => {
+		if (e.isComposing || e.keyCode === 229) return false;
 		if ((e.ctrlKey || e.metaKey) && e.code === "Space") {
 			e.preventDefault();
 			e.stopPropagation();

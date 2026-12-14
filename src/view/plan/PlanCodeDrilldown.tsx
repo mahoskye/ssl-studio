@@ -5,12 +5,13 @@
 // and live read-only SSL previews (all ranges from starlims-lsp, ADR 0003).
 import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from "solid-js";
 import { baseName, dirName } from "../../shared/paths";
+import { monaco } from "../editor/monaco";
 import { Icon } from "../Icon";
 import { IconButton } from "../panels/Rows";
-import { holdsPendingEdit } from "../state";
+import { holdsPendingEdit, scriptsChanged, workspaceKey, workspaceResetEpoch } from "../state";
 import { planTargetsOf } from "./assist";
 import { nodeCodeDetails, type BuiltUnit } from "./built";
-import { readProcedurePreview, type ProcedurePreview } from "./drift";
+import { readProcedurePreview, workspaceResetTick, type ProcedurePreview } from "./drift";
 import type { Plan, PlanNode } from "./model";
 import { pendingField } from "./planBridge";
 
@@ -67,12 +68,47 @@ export function NodeImplementation(props: {
 	const [loading, setLoading] = createSignal(false);
 	const [missing, setMissing] = createSignal(false);
 
-	// Reset custom call selection whenever the selected node changes.
+	// Reset custom call selection whenever the selected node or reactive workspace reset tick changes.
 	const nodeId = createMemo(() => props.node.id);
 	createEffect(
-		() => nodeId(),
+		() => [nodeId(), workspaceResetTick()] as const,
 		() => {
 			setPickedTarget(null);
+		},
+	);
+
+	// Refresh live SSL preview when target scripts change on disk (`scriptsChanged`) or in a split editor tab (C3-6).
+	const [codeTick, setCodeTick] = createSignal(0);
+	createEffect(
+		() => props.open,
+		(isOpen) => {
+			if (!isOpen) return;
+			const unsubScripts = scriptsChanged.listen(() => setCodeTick((t) => t + 1));
+			const watched = new Map<monaco.editor.ITextModel, monaco.IDisposable>();
+			const unwatch = (m: monaco.editor.ITextModel) => {
+				const sub = watched.get(m);
+				if (!sub) return;
+				watched.delete(m);
+				sub.dispose();
+			};
+			const watch = (m: monaco.editor.ITextModel) => {
+				if (watched.has(m) || m.getLanguageId() !== "ssl") return;
+				const onChange = m.onDidChangeContent(() => setCodeTick((t) => t + 1));
+				const onDispose = m.onWillDispose(() => unwatch(m));
+				watched.set(m, {
+					dispose() {
+						onChange.dispose();
+						onDispose.dispose();
+					},
+				});
+			};
+			monaco.editor.getModels().forEach(watch);
+			const created = monaco.editor.onDidCreateModel(watch);
+			return () => {
+				unsubScripts();
+				created.dispose();
+				for (const m of [...watched.keys()]) unwatch(m);
+			};
 		},
 	);
 
@@ -80,8 +116,8 @@ export function NodeImplementation(props: {
 
 	let fetchSeq = 0;
 	createEffect(
-		() => [props.open, activeTarget(), props.planUri] as const,
-		([isOpen, target, uri]) => {
+		() => [props.open, activeTarget(), props.planUri, workspaceKey(), workspaceResetTick(), codeTick()] as const,
+		([isOpen, target, uri, startWs, startTick]) => {
 			if (!isOpen || !target) {
 				setPreview(null);
 				setLoading(false);
@@ -89,11 +125,11 @@ export function NodeImplementation(props: {
 				return;
 			}
 			const seq = ++fetchSeq;
-			setPreview(null);
+			const startEpoch = workspaceResetEpoch();
 			setLoading(true);
 			setMissing(false);
 			void readProcedurePreview(uri, { name: target.name, script: target.script, hintScript: target.hintScript }).then((res) => {
-				if (seq !== fetchSeq) return;
+				if (seq !== fetchSeq || untrack(workspaceKey) !== startWs || untrack(workspaceResetTick) !== startTick || workspaceResetEpoch() !== startEpoch) return;
 				setLoading(false);
 				setPreview(res);
 				setMissing(!res);
@@ -217,7 +253,7 @@ export function NodeImplementation(props: {
 									</span>
 									<Show when={preview()} keyed>
 										{(pv) => (
-											<span class="plan-impl-code-loc">
+											<span class="plan-impl-code-loc" title={`${baseName(pv.script)}:${pv.line}-${pv.endLine}`}>
 												{baseName(pv.script)}:{pv.line}-{pv.endLine}
 											</span>
 										)}
@@ -429,6 +465,7 @@ export function PlanImplementation(props: {
 							disabled={Boolean(props.readOnly)}
 							placeholder="Sample/Release.ssl"
 							onKeyDown={(e) => {
+								if (e.isComposing || e.keyCode === 229) return;
 								if (e.key === "Escape") {
 									e.preventDefault();
 									e.stopPropagation();

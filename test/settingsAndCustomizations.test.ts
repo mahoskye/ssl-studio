@@ -426,9 +426,12 @@ describe("Agent Customizations parsers, templates, discovery, and MCP trust secu
 				if (prevPwd !== undefined) process.env.OPENCODE_SERVER_PASSWORD = prevPwd;
 			}
 
-			// 12. plan/run.ts survey() guards plan.targets with isAllowedContextPath.
+			// 12. plan/run.ts survey() guards plan.targets with resolvePlanScriptPath + allowedWorkspaceContextRel (which delegates to isAllowedContextPath).
 			const runSrc = repoRead("src/view/plan/run.ts");
-			expect(runSrc).toContain("for (const target of planTargetsOf(plan)) {\n\t\tif (snapshot(state).workspace?.root !== root) return \"\";\n\t\tif (!isAllowedContextPath(target)) continue;");
+			expect(runSrc).toContain(
+				"for (const target of planTargetsOf(plan)) {\n\t\tif (!stillHere()) return \"\";\n\t\tconst targetFull = resolvePlanScriptPath(root, target, folderPaths);\n\t\tconst targetRel = targetFull ? allowedWorkspaceContextRel(targetFull, snapshot(state).workspace) : null;\n\t\tif (!targetFull || !targetRel) continue;",
+			);
+			expect(runSrc).toContain("isAllowedContextPath(relInOwner)");
 		});
 	});
 });

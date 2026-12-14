@@ -2,19 +2,21 @@
 // Supports remote URLs, data URLs, relative paths, root-relative paths, Obsidian bare attachment names
 // (`![[diagram.png]]` resolved across relative folder, attachments/, assets/, and workspace files),
 // and safe sanitized local SVG diagrams.
-import DOMPurify from "dompurify";
-import { pictureFolders } from "../../shared/docLinks";
+import { linkWritten, pictureFolders } from "../../shared/docLinks";
 import { imageType } from "../../shared/fileKind";
 import { baseName, dirName, isInside, joinPath, relativePath, relativeTo, resolvePath } from "../../shared/paths";
 import { backend } from "../backend";
 import { docs } from "../project";
-import { canonical, folderForPath, historyChanged, isPathReadOnly, notify, onWorkspaceFullReset, setState, state, workspaceKey } from "../state";
+import { canonical, folderForPath, historyChanged, isPathReadOnly, notify, onWorkspaceFullReset, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { decodeSvgDataUrl, sanitizeSvgMarkup } from "./cmLiveShared";
+
+export { sanitizeSvgMarkup };
 
 const IMAGE_CACHE_MAX_ENTRIES = 40;
 const IMAGE_CACHE_MAX_CHARS = 40 * 1024 * 1024;
 const dataUrlCache = new Map<string, string>();
 let dataUrlCacheChars = 0;
-let workspaceFilesCache: { key: string; treeVer: number; at: number; files: string[] } | null = null;
+let workspaceFilesCache: { key: string; epoch: number; treeVer: number; at: number; files: string[] } | null = null;
 
 /**
  * What is known of a picture a document shows, kept under the document's path and the address as written: the
@@ -140,16 +142,24 @@ onWorkspaceFullReset(() => invalidateImageCache());
 async function listWorkspaceFiles(): Promise<string[]> {
 	const root = state.workspace?.root;
 	const key = workspaceKey() ?? root;
+	const epoch = workspaceResetEpoch();
 	if (!root || !key) return [];
 	const treeVer = state.treeVersion;
-	if (workspaceFilesCache && workspaceFilesCache.key === key && workspaceFilesCache.treeVer === treeVer && Date.now() - workspaceFilesCache.at < 6000) {
+	if (
+		workspaceFilesCache &&
+		workspaceFilesCache.key === key &&
+		workspaceFilesCache.epoch === epoch &&
+		workspaceFilesCache.treeVer === treeVer &&
+		Date.now() - workspaceFilesCache.at < 6000
+	) {
 		return workspaceFilesCache.files;
 	}
 	try {
 		const files = await backend.files();
-		if ((workspaceKey() ?? state.workspace?.root) === key) {
-			workspaceFilesCache = { key, treeVer, at: Date.now(), files };
+		if (workspaceResetEpoch() !== epoch || (workspaceKey() ?? state.workspace?.root) !== key) {
+			return [];
 		}
+		workspaceFilesCache = { key, epoch, treeVer, at: Date.now(), files };
 		return files;
 	} catch {
 		return [];
@@ -184,10 +194,13 @@ export async function resolveImageTarget(src: string, docPath: string): Promise<
 	})();
 
 	const docInWorkspace = Boolean(docPath && !docPath.startsWith("untitled:") && isInside(root, docPath));
+	const isUnc = decoded.startsWith("\\\\") || decoded.startsWith("//");
+	if (isUnc) return null;
 	const isWinAbs = /^[a-zA-Z]:[\\/]/.test(decoded);
+	const isRooted = decoded.startsWith("/") || decoded.startsWith("\\");
 	const hasTraversal = decoded.split(/[\\/]/).includes("..");
-	const direct = decoded.startsWith("/")
-		? resolvePath(root, decoded.replace(/^\/+/, ""))
+	const direct = isRooted
+		? resolvePath(root, decoded.replace(/^[/\\]+/, ""))
 		: isWinAbs
 			? decoded
 			: docInWorkspace
@@ -195,11 +208,13 @@ export async function resolveImageTarget(src: string, docPath: string): Promise<
 				: resolvePath(root, decoded);
 
 	// Reject explicit path traversal or rooted paths that escape the owning workspace folder root.
-	if ((decoded.startsWith("/") || isWinAbs || hasTraversal) && !isInside(root, direct)) {
+	if ((isRooted || isWinAbs || hasTraversal) && !isInside(root, direct)) {
 		return null;
 	}
 
+	const startEpoch = workspaceResetEpoch();
 	const files = await listWorkspaceFiles();
+	if (workspaceResetEpoch() !== startEpoch) return null;
 	const byLower = new Map(files.map((f) => [f.toLowerCase(), f]));
 
 	if (isInside(root, direct)) {
@@ -222,7 +237,7 @@ export async function resolveImageTarget(src: string, docPath: string): Promise<
 	}
 
 	// Fallback: first image inside the owning workspace folder matching basename (preferring closer path), never cross-root or traversal.
-	if (!decoded.startsWith("/") && !isWinAbs && !hasTraversal) {
+	if (!isRooted && !isWinAbs && !hasTraversal) {
 		const matches = files.filter((f) => isInside(root, f) && baseName(f).toLowerCase() === wantedName);
 		if (matches.length) {
 			matches.sort((a, b) => relativePath(docDir, a).length - relativePath(docDir, b).length);
@@ -239,15 +254,25 @@ export async function resolveImageTarget(src: string, docPath: string): Promise<
 export async function loadImageUrl(src: string, docPath: string): Promise<{ url: string; filePath?: string } | null> {
 	// Counted before it is asked for: a file that changes while the answer is on its way is a change since.
 	const filesThen = state.treeVersion;
-	const loaded = await readImageUrl(src, docPath);
+	const startEpoch = workspaceResetEpoch();
+	const loaded = await readImageUrl(src, docPath, startEpoch);
+	if (workspaceResetEpoch() !== startEpoch) return null;
 	pictureAnswered(src, docPath, loaded, filesThen);
 	return loaded;
 }
 
-async function readImageUrl(src: string, docPath: string): Promise<{ url: string; filePath?: string } | null> {
+async function readImageUrl(src: string, docPath: string, startEpoch: number): Promise<{ url: string; filePath?: string } | null> {
 	const resolved = await resolveImageTarget(src, docPath);
-	if (!resolved) return null;
-	if (resolved.url) return { url: resolved.url };
+	if (workspaceResetEpoch() !== startEpoch || !resolved) return null;
+	if (resolved.url) {
+		if (/^data:image\/svg\+xml/i.test(resolved.url)) {
+			const rawSvg = decodeSvgDataUrl(resolved.url);
+			const cleanSvg = rawSvg ? sanitizeSvgMarkup(rawSvg) : "";
+			if (!cleanSvg) return null;
+			return { url: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(cleanSvg)}` };
+		}
+		return { url: resolved.url };
+	}
 	const target = resolved.filePath;
 	if (!target) return null;
 
@@ -257,8 +282,9 @@ async function readImageUrl(src: string, docPath: string): Promise<{ url: string
 	if (/\.svg$/i.test(target)) {
 		try {
 			const res = await backend.read(target);
-			if (!res.text.trim()) return null;
-			const cleanSvg = DOMPurify.sanitize(res.text, { USE_PROFILES: { svg: true, svgFilters: true } });
+			if (workspaceResetEpoch() !== startEpoch) return null;
+			const cleanSvg = sanitizeSvgMarkup(res.text);
+			if (!cleanSvg) return null;
 			const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(cleanSvg)}`;
 			cacheSetImage(target, dataUrl);
 			return { url: dataUrl, filePath: target };
@@ -270,6 +296,7 @@ async function readImageUrl(src: string, docPath: string): Promise<{ url: string
 	if (!imageType(target)) return null;
 	try {
 		const { type, base64 } = await backend.image(target);
+		if (workspaceResetEpoch() !== startEpoch) return null;
 		const dataUrl = `data:${type};base64,${base64}`;
 		cacheSetImage(target, dataUrl);
 		return { url: dataUrl, filePath: target };
@@ -283,12 +310,21 @@ const hydratedImages = new WeakMap<HTMLImageElement, { src: string; docPath: str
 
 /** Hydrates any local workspace `<img src="...">` elements rendered inside callouts, tables, or hover cards. */
 export function hydrateImagesInElement(container: HTMLElement, docPath: string) {
+	const startEpoch = workspaceResetEpoch();
 	for (const img of container.querySelectorAll<HTMLImageElement>("img")) {
 		const rawSrc = img.getAttribute("src")?.trim() ?? "";
-		if (!rawSrc || /^https?:\/\//i.test(rawSrc) || /^data:image\//i.test(rawSrc)) continue;
+		if (!rawSrc || /^https?:\/\//i.test(rawSrc)) continue;
+		if (/^data:image\/svg\+xml\b/i.test(rawSrc)) {
+			const decoded = decodeSvgDataUrl(rawSrc);
+			const clean = decoded ? sanitizeSvgMarkup(decoded) : "";
+			if (clean) img.setAttribute("src", `data:image/svg+xml;charset=utf-8,${encodeURIComponent(clean)}`);
+			else img.removeAttribute("src");
+			continue;
+		}
+		if (/^data:image\//i.test(rawSrc)) continue;
 		hydratedImages.set(img, { src: rawSrc, docPath, again: pictureDrawnAgain(rawSrc, docPath) });
 		void loadImageUrl(rawSrc, docPath).then((loaded) => {
-			if (!img.isConnected) return;
+			if (!img.isConnected || workspaceResetEpoch() !== startEpoch) return;
 			if (loaded) img.src = loaded.url;
 		});
 	}
@@ -301,6 +337,7 @@ export function hydrateImagesInElement(container: HTMLElement, docPath: string) 
  * workspace's files change; a picture that has had no cause asks for nothing.
  */
 export function rehydrateImages(root: ParentNode = document) {
+	const startEpoch = workspaceResetEpoch();
 	for (const img of root.querySelectorAll<HTMLImageElement>("img")) {
 		const drawn = hydratedImages.get(img);
 		if (!drawn) continue;
@@ -308,7 +345,7 @@ export function rehydrateImages(root: ParentNode = document) {
 		if (again === drawn.again) continue;
 		drawn.again = again;
 		void loadImageUrl(drawn.src, drawn.docPath).then((loaded) => {
-			if (img.isConnected && loaded) img.src = loaded.url;
+			if (img.isConnected && workspaceResetEpoch() === startEpoch && loaded) img.src = loaded.url;
 		});
 	}
 }
@@ -416,8 +453,9 @@ export async function saveImageAttachment(file: File | Blob, docPath: string): P
 	}
 
 	const startWs = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
 	const existing = new Set((await listWorkspaceFiles()).map((f) => f.toLowerCase()));
-	if (workspaceKey() !== startWs) return null;
+	if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return null;
 	let candidate = resolvePath(destDir, `${stem}.${ext}`);
 	let n = 2;
 	while (existing.has(candidate.toLowerCase())) {
@@ -436,13 +474,17 @@ export async function saveImageAttachment(file: File | Blob, docPath: string): P
 		let savedPath = candidate;
 		if (ext === "svg") {
 			const rawSvg = await file.text();
-			if (workspaceKey() !== startWs || isPathReadOnly(candidate)) return null;
-			const cleanSvg = DOMPurify.sanitize(rawSvg, { USE_PROFILES: { svg: true, svgFilters: true } });
-			if (!cleanSvg.trim()) {
+			if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch || isPathReadOnly(candidate)) return null;
+			const cleanSvg = sanitizeSvgMarkup(rawSvg);
+			if (!cleanSvg) {
 				notify("The dropped SVG was empty after sanitization.", "error");
 				return null;
 			}
 			await backend.create(candidate, "file");
+			if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch || isPathReadOnly(candidate)) {
+				await backend.trash(candidate).catch(() => {});
+				return null;
+			}
 			try {
 				await backend.write(candidate, cleanSvg);
 			} catch (writeErr) {
@@ -450,28 +492,27 @@ export async function saveImageAttachment(file: File | Blob, docPath: string): P
 				if (sizes?.[candidate] === 0) await backend.trash(candidate).catch(() => {});
 				throw writeErr;
 			}
+			if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return null;
 			historyChanged.fire(canonical(candidate));
 			cacheSetImage(candidate, `data:image/svg+xml;charset=utf-8,${encodeURIComponent(cleanSvg)}`);
 		} else {
 			const base64 = arrayBufferToBase64(await file.arrayBuffer());
-			if (workspaceKey() !== startWs || isPathReadOnly(candidate)) return null;
+			if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch || isPathReadOnly(candidate)) return null;
 			const saved = await backend.writeImage(candidate, base64);
 			savedPath = saved.path;
+			if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return null;
 			historyChanged.fire(canonical(savedPath));
 			const dataUrl = `data:${file.type || `image/${ext === "jpg" ? "jpeg" : ext}`};base64,${base64}`;
 			cacheSetImage(savedPath, dataUrl);
 		}
-		if (workspaceKey() !== startWs) return null;
+		if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return null;
 		workspaceFilesCache = null;
 		setState((s) => {
 			s.treeVersion += 1;
 		});
 		const rel = docInWorkspace ? relativePath(dirName(docPath), savedPath) : `/${relativeTo(root, savedPath)}`;
 		const alt = meaningfulName ? meaningfulName.replace(/[-_]+/g, " ") : "";
-		const encodedRel = rel
-			.split("/")
-			.map((seg) => (seg ? encodeURIComponent(seg) : ""))
-			.join("/");
+		const encodedRel = linkWritten(rel);
 		return { markdown: `![${alt}](${encodedRel})`, path: savedPath, rel };
 	} catch (e: any) {
 		notify(`Could not save image: ${e?.message ?? e}`, "error");

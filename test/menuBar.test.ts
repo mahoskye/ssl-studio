@@ -59,7 +59,7 @@ describe("the menu bar's menus", () => {
 	test("every command a menu runs (including inside submenus) is one of the app's commands", () => {
 		// The command list is not loaded here (it brings the editor with it): its ids are read from where they are written.
 		const source = readFileSync(join(import.meta.dir, "../src/view/commands.ts"), "utf8");
-		const ids = new Set([...source.matchAll(/\{ id: "([a-z0-9-]+)"/g)].map((found) => found[1]));
+		const ids = new Set([...source.matchAll(/\{\s*id:\s*"([a-z0-9-]+)"/g)].map((found) => found[1]));
 		expect(ids.size).toBeGreaterThan(50);
 		const asked = MENU_BAR.flatMap((menu) => flattenBarEntries(menu.entries)).flatMap((entry) => ("command" in entry ? [entry.command] : []));
 		expect(asked.filter((id) => !ids.has(id))).toEqual([]);

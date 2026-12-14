@@ -2776,6 +2776,8 @@ describe("Cycle 2 Behavioral Ratchets (D1, D3, D4, D5, D7, D8) [REQ-01] [REQ-05]
 						// 1a. C2P4-D1: exportRtm("docx") mid-gitHeadSha under both [A, B] -> [A, C] and identical A -> A full resets -> zero dialogs, zero exportDocx!
 						for (const nextWs of [wsAC, wsAB] as const) {
 							resetToAB();
+							for (let i = 0; i < 30 && docs().length === 0; i++) await new Promise((r) => setTimeout(r, 15));
+							expect(docs().length).toBeGreaterThan(0);
 							holdMethod = "gitHeadSha";
 							releaseHold = null;
 							const p = exportRtm("docx");

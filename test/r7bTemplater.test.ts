@@ -304,8 +304,9 @@ describe("Round 7B src/view/templater.ts invariants (P0-2, P1-6, P1-7, P1-8, P2-
 			const nextExport = src.indexOf("export async function ", start + 1);
 			const body = nextExport > -1 ? src.slice(start, nextExport) : src.slice(start);
 			expect(body).toContain("const startRoot = state.workspace?.root");
+			expect(body).toContain("const startEpoch = workspaceResetEpoch()");
 			expect(body).toContain("const canonPath = canonical(path)");
-			expect(body).toContain("activeDocIfCurrent(startRoot, canonPath)");
+			expect(body).toContain("activeDocIfCurrent(startRoot, canonPath, startEpoch)");
 		}
 	});
 

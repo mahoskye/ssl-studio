@@ -23,9 +23,10 @@ import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onC
 import { level } from "../../shared/houseStyle";
 import { backend } from "../backend";
 import { regionColor } from "../editor/regions";
-import { canonical, documents, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, openToSide, primaryFolder, readOnlyFolderForPath, relativeInWorkspace, restartLsp, setState, state, workspaceFolders, workspaceKey } from "../state";
+import { canonical, documents, folderForPath, isCallGraphScriptPath, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, openToSide, primaryFolder, readOnlyFolderForPath, relativeInWorkspace, restartLsp, scriptsChanged, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
+import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { relativeInWorkspace as relativeInWs } from "../../shared/workspaceFile";
-import { canvasMeasure, clearLabels, clearOf, fitShare, fitView, legibleScale, mapArea, nodeClicks, outOfSight, nearest, recall, remember, reveal, smoothEdgePath, smoothEdgePoint, wheelZoom, zoomAt, type Click, type Point } from "./canvas";
+import { canvasMeasure, clearLabels, clearOf, fitShare, fitView, legibleScale, mapArea, nodeClicks, outOfSight, nearest, placeEdgeBadges, recall, remember, reveal, smoothEdgePath, wheelZoom, zoomAt, type Click, type Point } from "./canvas";
 import { loadGraph } from "./load";
 import { Minimap, type MapBox } from "./Minimap";
 import { Finder } from "./Finder";
@@ -87,7 +88,8 @@ const FOLD_HEIGHT = 46;
 /** A line's width for the number of places it stands for: each doubling adds the same, up to a limit that stays a line. */
 const lineWidth = (count: number) => Math.min(3.4, 1 + Math.log2(Math.max(1, count)) * 0.6);
 /** The graph's keys and what the pointer does, as its menu lists them. */
-const GRAPH_KEYS: readonly (readonly [keys: string, what: string])[] = [
+export const graphKeysRows = (): readonly (readonly [keys: string, what: string])[] => [
+	[displayKeyForPlatform("ctrl+f", isMacPlatform()), "Find a procedure by name and show its callers and callees"],
 	["Arrow keys", "Move between nodes; the calls of the one you are on are lit"],
 	["Enter", "Open a procedure; unfold a folded script or folder"],
 	["F", "Show only the node's callers and callees"],
@@ -108,7 +110,14 @@ const NARROW_UNDER = 740;
 const BADGE_AT = 30;
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-const KIND_WORDS: Record<string, string> = { procedure: "procedure", datasource: "data source", unresolved: "a target the language server could not resolve", top: "code outside any procedure", class: "the class itself" };
+const KIND_WORDS: Record<string, string> = Object.assign(Object.create(null), {
+	procedure: "procedure",
+	datasource: "data source",
+	unresolved: "a target the language server could not resolve",
+	top: "code outside any procedure",
+	class: "the class itself",
+});
+const kindWordOf = (kind: string): string => (Object.hasOwn(KIND_WORDS, kind) ? KIND_WORDS[kind]! : "procedure");
 
 const [ticketHighlightKey, setTicketHighlightKeySignal] = createSignal<string | null>(null);
 const [ticketHighlightCount, setTicketHighlightCount] = createSignal(0);
@@ -171,6 +180,8 @@ export function resetGraphState(): void {
 
 export function GraphView() {
 	const [graph, setGraph] = createSignal<(Graph & { truncated: boolean }) | null>(null);
+	const [scriptsStale, setScriptsStale] = createSignal(false);
+	let scriptChangeSeq = 0;
 	const [progress, setProgress] = createSignal("");
 	const [failed, setFailed] = createSignal("");
 	const [filter, setFilter] = createSignal<Filter>({ mode: "all", depth: 1 });
@@ -193,7 +204,17 @@ export function GraphView() {
 	/** The node the keyboard is on: the one Tab lands on, and the arrow keys move from. */
 	const [current, setCurrent] = createSignal<string | null>(null);
 	const rel = (path: string) => (path === UNRESOLVED ? UNRESOLVED : relativeInWorkspace(path));
+	const scriptRootFor = (scriptPath: string) => folderForPath(scriptPath)?.path ?? state.workspace?.root;
+	const scriptMatchesRef = (scriptPath: string, ref: string) => codeMatchesRef(scriptPath, ref, scriptRootFor(scriptPath), rel(scriptPath));
+	const governingDocsFor = (allDocs: readonly DocFile[], scriptPath: string, links: readonly { path: string; line?: number }[] = []) =>
+		docsGoverningFile(allDocs, scriptPath, scriptRootFor(scriptPath), links, rel(scriptPath));
 	const nodeEls = new Map<string, SVGGElement>();
+	let graphRootEl: HTMLDivElement | undefined;
+	let impactBtnEl: HTMLButtonElement | undefined;
+	let legendBtnEl: HTMLButtonElement | undefined;
+	let keysReturnEl: HTMLElement | SVGElement | null = null;
+	let legendReturnEl: HTMLElement | SVGElement | null = null;
+	let impactReturnEl: HTMLElement | SVGElement | null = null;
 	let svg: SVGSVGElement | undefined;
 	let fittedFor = "";
 	let layoutRun = 0;
@@ -281,6 +302,7 @@ export function GraphView() {
 			const fn = () => focusFinder?.();
 			activeGraphFinderFocus = fn;
 			const onWindowKey = (e: KeyboardEvent) => {
+				if (e.isComposing || e.keyCode === 229) return;
 				if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "f") return;
 				if (document.querySelector(".overlay")) return;
 				const target = e.target as HTMLElement | null;
@@ -324,10 +346,13 @@ export function GraphView() {
 		const allDocs = docs();
 		if (!hasSchemaTables(allDocs)) return [];
 		const startWs = currentFoldKey();
+		const startEpoch = workspaceResetEpoch();
+		const startFolders = currentFoldersSig();
+		const startScan = schemaScanSeq;
 		const text = await readScriptText(filePath);
-		if (closed || currentFoldKey() !== startWs || !text) return [];
+		if (closed || schemaScanSeq !== startScan || currentFoldKey() !== startWs || workspaceResetEpoch() !== startEpoch || currentFoldersSig() !== startFolders || !text) return [];
 		const matched = referencedSchemaTables(await searchableFileText(text, filePath), allDocs, 16);
-		if (closed || currentFoldKey() !== startWs) return [];
+		if (closed || schemaScanSeq !== startScan || currentFoldKey() !== startWs || workspaceResetEpoch() !== startEpoch || currentFoldersSig() !== startFolders) return [];
 		if (matched.length) {
 			setSchemaTablesByScript((prev) => {
 				const next = new Map(prev);
@@ -387,16 +412,18 @@ export function GraphView() {
 
 	const openGoverningDoc = async (docPath: string, scriptPath?: string, procName?: string, explicitLine?: number) => {
 		const startWs = currentFoldKey();
+		const startEpoch = workspaceResetEpoch();
+		const startFolders = currentFoldersSig();
 		if (isPlanPath(docPath) && scriptPath) {
 			const planText = await readScriptText(docPath);
-			if (closed || currentFoldKey() !== startWs) return;
-			const nodeLine = planText ? findMatchingPlanNodeLine(planText, scriptPath, procName, state.workspace?.root) : null;
+			if (closed || currentFoldKey() !== startWs || workspaceResetEpoch() !== startEpoch || currentFoldersSig() !== startFolders) return;
+			const nodeLine = planText ? findMatchingPlanNodeLine(planText, scriptPath, procName, scriptRootFor(scriptPath), rel(scriptPath)) : null;
 			if (nodeLine) {
 				await openFile(docPath, { reveal: { line: nodeLine, column: 1 } });
 				return;
 			}
 		}
-		if (closed || currentFoldKey() !== startWs) return;
+		if (closed || currentFoldKey() !== startWs || workspaceResetEpoch() !== startEpoch || currentFoldersSig() !== startFolders) return;
 		await openFile(docPath, explicitLine ? { reveal: { line: explicitLine } } : {});
 	};
 
@@ -410,12 +437,11 @@ export function GraphView() {
 			untrack(() => {
 				const targetCanon = canonical(req.scriptPath);
 				const reqRel = relativeInWorkspace(req.scriptPath).replace(/\\/g, "/").toLowerCase();
-				const matchedScript = g.scripts.find((s) => {
-					if (s.path === UNRESOLVED) return false;
-					if (canonical(s.path) === targetCanon) return true;
-					const sRel = rel(s.path).replace(/\\/g, "/").toLowerCase();
-					return sRel === reqRel || sRel.endsWith(`/${reqRel}`);
-				});
+				const realScripts = g.scripts.filter((s) => s.path !== UNRESOLVED);
+				const matchedScript =
+					realScripts.find((s) => canonical(s.path) === targetCanon) ??
+					realScripts.find((s) => rel(s.path).replace(/\\/g, "/").toLowerCase() === reqRel) ??
+					realScripts.find((s) => rel(s.path).replace(/\\/g, "/").toLowerCase().endsWith(`/${reqRel}`));
 				if (!matchedScript) {
 					notify(`Could not find ${baseName(req.scriptPath)} in the Call Graph yet.`);
 					return;
@@ -461,10 +487,9 @@ export function GraphView() {
 		if (!key) return new Set<string>();
 		const allDocs = docs();
 		const refs = scriptsForTicket(allDocs, key, { includeDescendants: true });
-		const root = state.workspace?.root;
 		const matched = new Set<string>();
 		for (const s of graph()?.scripts ?? []) {
-			if (refs.some((r) => codeMatchesRef(s.path, r, root))) matched.add(s.path);
+			if (refs.some((r) => scriptMatchesRef(s.path, r))) matched.add(s.path);
 		}
 		return matched;
 	});
@@ -501,21 +526,57 @@ export function GraphView() {
 	);
 	const keysId = createUniqueId();
 	const legendId = createUniqueId();
-	const toggleKeys = () => {
-		const next = !keysOpen();
-		setKeysOpen(next);
-		if (next) {
-			setLegendOpen(false);
-			setImpactOpen(false);
+	const activeFocusEl = () =>
+		document.activeElement instanceof HTMLElement || document.activeElement instanceof SVGElement ? document.activeElement : null;
+	const restoreFocusTo = (preferred: HTMLElement | SVGElement | null, fallback?: HTMLElement | SVGElement | null) => {
+		const candidates = [preferred, fallback, nodeEls.get(cursor() ?? "") ?? null, graphRootEl?.querySelector<HTMLElement>(".graph-find-open") ?? null];
+		for (const el of candidates) {
+			if (el && el.isConnected && !el.hasAttribute("disabled")) {
+				el.focus();
+				return;
+			}
 		}
 	};
-	const toggleLegend = () => {
-		const next = !legendOpen();
-		setLegendOpen(next);
-		if (next) {
-			setKeysOpen(false);
-			setImpactOpen(false);
+	const closeKeys = (restoreFocus = false) => {
+		if (!keysOpen()) return;
+		const target = keysReturnEl;
+		keysReturnEl = null;
+		setKeysOpen(false);
+		if (restoreFocus) restoreFocusTo(target);
+	};
+	const closeLegend = (restoreFocus = false) => {
+		if (!legendOpen()) return;
+		const target = legendReturnEl;
+		legendReturnEl = null;
+		setLegendOpen(false);
+		if (restoreFocus) restoreFocusTo(target, legendBtnEl ?? null);
+	};
+	const closeImpact = (restoreFocus = false) => {
+		if (!impactOpen()) return;
+		const target = impactReturnEl;
+		impactReturnEl = null;
+		setImpactOpen(false);
+		if (restoreFocus) restoreFocusTo(target, impactBtnEl ?? null);
+	};
+	const toggleKeys = () => {
+		if (keysOpen()) {
+			closeKeys(true);
+			return;
 		}
+		keysReturnEl = activeFocusEl();
+		setKeysOpen(true);
+		setLegendOpen(false);
+		setImpactOpen(false);
+	};
+	const toggleLegend = () => {
+		if (legendOpen()) {
+			closeLegend(true);
+			return;
+		}
+		legendReturnEl = activeFocusEl() ?? legendBtnEl ?? null;
+		setLegendOpen(true);
+		setKeysOpen(false);
+		setImpactOpen(false);
 	};
 
 	/** Governing docs per script path, computed in both Canvas and List modes. */
@@ -523,10 +584,9 @@ export function GraphView() {
 		const map = new Map<string, ReturnType<typeof docsGoverningFile>>();
 		const allDocs = docs();
 		if (!allDocs.length) return map;
-		const root = state.workspace?.root;
 		for (const s of graph()?.scripts ?? []) {
 			if (!s.path || s.path === UNRESOLVED) continue;
-			const gov = docsGoverningFile(allDocs, s.path, root);
+			const gov = governingDocsFor(allDocs, s.path);
 			if (gov.length) map.set(s.path, gov);
 		}
 		return map;
@@ -538,6 +598,7 @@ export function GraphView() {
 			notify("No call graph nodes available for impact analysis.");
 			return;
 		}
+		if (!impactOpen()) impactReturnEl = activeFocusEl() ?? impactBtnEl ?? null;
 		const hops = opts?.hops ?? impactHops();
 		const run = ++impactRunSeq;
 		setImpactSeeds({ ids: seedIds, label, ticketKey: opts?.ticketKey });
@@ -547,14 +608,13 @@ export function GraphView() {
 
 		const base = computeImpactAnalysis(g, seedIds, hops);
 		const allDocs = docs();
-		const root = state.workspace?.root;
 
 		// Aggregate governing docs across seed scripts first, then transitively affected scripts.
 		const govMap = new Map<string, ImpactDocSummary>();
 		const testScriptSet = new Set<string>();
 		const orderedScripts = [...new Set([...base.seedScripts, ...base.affectedScripts])];
 		for (const scriptPath of orderedScripts) {
-			const gov = docsGoverningFile(allDocs, scriptPath, root);
+			const gov = governingDocsFor(allDocs, scriptPath);
 			for (const entry of gov) {
 				const key = canonical(entry.file.path);
 				if (!govMap.has(key)) {
@@ -631,8 +691,8 @@ export function GraphView() {
 	};
 
 	const runTicketImpactAnalysis = async (explicitKey?: string) => {
-		const g = graph();
-		if (!g) {
+		const initialGraph = graph();
+		if (!initialGraph) {
 			notify("Build the call graph first.");
 			return;
 		}
@@ -641,15 +701,17 @@ export function GraphView() {
 			runImpactAnalysis([seed.id], focusName() || seed.id);
 			return;
 		}
+		const startWs = currentFoldKey();
+		const startEpoch = workspaceResetEpoch();
+		const startFolders = currentFoldersSig();
 		let key = seed.kind === "ticket" ? seed.key : "";
 		if (!key) {
 			const ticketDocs = docs().filter((d) => d.exists && d.group === "tickets" && d.ticket);
-			const targets = buildImpactPickTargets(g, ticketDocs, rel);
+			const targets = buildImpactPickTargets(initialGraph, ticketDocs, rel);
 			if (!targets.length) {
 				notify("No scripts, procedures, or tickets are available in the call graph to analyze yet.");
 				return;
 			}
-			const startWs = workspaceKey() || state.workspace?.root || "";
 			const options: QuickPickOption<ImpactPickTarget>[] = targets.map((t) => ({
 				value: t,
 				label: t.label,
@@ -664,7 +726,8 @@ export function GraphView() {
 				items: options,
 				empty: "No matching tickets, scripts, or procedures.",
 			});
-			if (!picked || (workspaceKey() || state.workspace?.root || "") !== startWs) return;
+			if (!picked || closed || currentFoldKey() !== startWs || workspaceResetEpoch() !== startEpoch || currentFoldersSig() !== startFolders) return;
+			if (!graph()) return;
 			if (picked.kind === "script") {
 				runImpactAnalysis([`${picked.path}#`], rel(picked.path));
 				return;
@@ -675,9 +738,10 @@ export function GraphView() {
 			}
 			key = picked.key;
 		}
+		const curGraph = graph();
+		if (!curGraph || closed || currentFoldKey() !== startWs || workspaceResetEpoch() !== startEpoch || currentFoldersSig() !== startFolders) return;
 		const refs = scriptsForTicket(docs(), key, { includeDescendants: true });
-		const root = state.workspace?.root;
-		const matches = g.scripts.filter((s) => refs.some((r) => codeMatchesRef(s.path, r, root)));
+		const matches = curGraph.scripts.filter((s) => refs.some((r) => scriptMatchesRef(s.path, r)));
 		if (!matches.length) {
 			notify(`No Call Graph scripts matched ${key} yet.`);
 			return;
@@ -719,6 +783,9 @@ export function GraphView() {
 			return;
 		}
 		const startWs = currentFoldKey();
+		const startEpoch = workspaceResetEpoch();
+		const startFolders = currentFoldersSig();
+		const stillHere = () => !closed && currentFoldKey() === startWs && workspaceResetEpoch() === startEpoch && currentFoldersSig() === startFolders;
 		const allTickets = docs().filter((d) => d.exists && d.group === "tickets" && d.ticket);
 		let key = impactSeeds()?.ticketKey?.trim() || state.settings.activeTicket?.trim() || ticketHighlightKey()?.trim() || "";
 		if (key) {
@@ -746,7 +813,7 @@ export function GraphView() {
 				return;
 			}
 			const picked = await pickTicketQuickPick("Append Impact Analysis to ticket");
-			if (!picked?.ticket || closed || currentFoldKey() !== startWs) return;
+			if (!picked?.ticket || !stillHere()) return;
 			if (isPathReadOnly(picked.path)) {
 				const folder = readOnlyFolderForPath(picked.path) ?? primaryFolder();
 				notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to update tickets.`);
@@ -754,9 +821,9 @@ export function GraphView() {
 			}
 			key = picked.ticket;
 		}
-		if (!key || closed || currentFoldKey() !== startWs) return;
+		if (!key || !stillHere()) return;
 		const { appendNoteToTicket } = await import("../projectDocs");
-		if (closed || currentFoldKey() !== startWs) return;
+		if (!stillHere()) return;
 		await appendNoteToTicket(key, formatImpactMarkdown(report));
 	};
 
@@ -793,10 +860,12 @@ export function GraphView() {
 	const currentFoldersSig = () => workspaceFolders().map((f) => `${f.name}:${canonical(f.path)}`).join("\u0000");
 
 	const refresh = async (startPrimaryRoot = untrack(() => state.workspace?.root ?? "")) => {
-		const { startRoot, startFolders } = untrack(() => ({
+		const { startRoot, startFolders, startEpoch } = untrack(() => ({
 			startRoot: workspaceKey() || startPrimaryRoot,
 			startFolders: currentFoldersSig(),
+			startEpoch: workspaceResetEpoch(),
 		}));
+		const startScriptSeq = scriptChangeSeq;
 		const run = ++refreshSeq;
 		refreshAbort?.abort();
 		const controller = new AbortController();
@@ -806,13 +875,13 @@ export function GraphView() {
 		try {
 			const read = await loadGraph(
 				(done, total) => {
-					if (run === refreshSeq && !controller.signal.aborted) {
+					if (run === refreshSeq && !controller.signal.aborted && workspaceResetEpoch() === startEpoch) {
 						setProgress(`Finding calls: ${done} of ${total} procedures`);
 					}
 				},
 				controller.signal,
 			);
-			if (run !== refreshSeq || controller.signal.aborted || currentFoldKey() !== startRoot || currentFoldersSig() !== startFolders) return;
+			if (closed || run !== refreshSeq || controller.signal.aborted || currentFoldKey() !== startRoot || currentFoldersSig() !== startFolders || workspaceResetEpoch() !== startEpoch) return;
 			// The first picture of a large workspace is of its scripts: every one folded.
 			if (foldedFor !== startRoot) {
 				// What was folded here last time, if anything was kept; otherwise the opening picture: of a large
@@ -829,12 +898,13 @@ export function GraphView() {
 			}
 			foldedFor = startRoot;
 			setGraph(read);
+			setScriptsStale(scriptChangeSeq !== startScriptSeq);
 		} catch (e: any) {
-			if (run !== refreshSeq || controller.signal.aborted || currentFoldKey() !== startRoot || currentFoldersSig() !== startFolders) return;
+			if (closed || run !== refreshSeq || controller.signal.aborted || currentFoldKey() !== startRoot || currentFoldersSig() !== startFolders || workspaceResetEpoch() !== startEpoch) return;
 			setFailed(`Could not read the calls from the language server: ${e?.message ?? e}`);
 		} finally {
 			if (refreshAbort === controller) refreshAbort = null;
-			if (run === refreshSeq && !controller.signal.aborted) setProgress("");
+			if (run === refreshSeq && !controller.signal.aborted && workspaceResetEpoch() === startEpoch) setProgress("");
 		}
 	};
 	const rootAndLsp = createMemo(() => [state.workspace?.root ?? "", state.lsp.state] as const, {
@@ -850,12 +920,24 @@ export function GraphView() {
 				refreshAbort?.abort();
 				refreshAbort = null;
 				setProgress("");
+				if (!root) setScriptsStale(false);
 			}
 		},
 	);
-	// In multi-root workspaces (ADR 0056), adding, removing, or renaming a folder or swapping .ssl-workspace
-	// collections must re-read the call graph, clear stale focus/impact state for removed folders, and re-run openingFolds.
-	const workspaceFoldersMemo = createMemo(() => `${currentFoldKey()}\u0000${currentFoldersSig()}`);
+	onCleanup(
+		scriptsChanged.listen(({ path, epoch }) => {
+			if (closed || epoch !== workspaceResetEpoch()) return;
+			if (!untrack(() => state.workspace?.root) || !untrack(() => isInsideWorkspace(path))) return;
+			if (!isCallGraphScriptPath(path)) return;
+			scriptChangeSeq++;
+			if (untrack(graph)) setScriptsStale(true);
+		}),
+	);
+	// In multi-root workspaces (ADR 0056), adding, removing, or renaming a folder, swapping .ssl-workspace
+	// collections, or triggering a same-Primary full workspace reset must re-read the call graph, clear stale
+	// focus/impact/gate state, and re-run openingFolds.
+	const [graphResetEpoch, setGraphResetEpoch] = createSignal(0);
+	const workspaceFoldersMemo = createMemo(() => `${currentFoldKey()}\u0000${currentFoldersSig()}\u0000${graphResetEpoch()}`);
 	let prevFolderPaths = new Set(untrack(() => workspaceFolders().map((f) => canonical(f.path))));
 	onCleanup(
 		onWorkspaceFullReset(() => {
@@ -865,21 +947,39 @@ export function GraphView() {
 			schemaScanSeq++;
 			impactRunSeq++;
 			layoutRun++;
+			gate.opens();
+			heldUnseen = false;
+			onScreen = null;
+			keepFor = null;
+			showNext = null;
 			foldedFor = "";
 			fittedFor = "";
 			agreedNodes = 0;
 			prevFolderPaths = new Set();
+			keysReturnEl = null;
+			legendReturnEl = null;
+			impactReturnEl = null;
 			setGraph(null);
+			setScriptsStale(false);
 			setLayout(null);
+			setFailed("");
+			setProgress("");
+			setPointed(null);
+			setWalked(null);
+			setPointedLine(null);
 			setFilter({ mode: "all", depth: 1 });
 			setCurrent(null);
 			setFolded(new Set<string>());
 			setFoldedDirs(new Set<string>());
 			setSchemaTablesByScript(new Map());
+			setKeysOpen(false);
+			setLegendOpen(false);
 			setImpactOpen(false);
 			setImpactReport(null);
 			setImpactSeeds(null);
+			setImpactScanning(false);
 			resetGraphState();
+			setGraphResetEpoch((v) => v + 1);
 		}),
 	);
 	createEffect(
@@ -892,6 +992,7 @@ export function GraphView() {
 			prevFolderPaths = nextFolderPaths;
 			if (removedAny) {
 				impactRunSeq++;
+				setImpactScanning(false);
 				setImpactOpen(false);
 				setImpactReport(null);
 				setImpactSeeds(null);
@@ -1208,29 +1309,35 @@ export function GraphView() {
 						for (const c of n.children ?? []) walk(c, x, y);
 					};
 					walk(result, 0, 0);
-					const lines: Line[] = (result.edges ?? []).filter((e: any) => String(e.id).startsWith("e")).map((e: any) => {
-						const edge: DrawnEdge = drawnEdges[Number(String(e.id).slice(1))]!;
-						const section = e.sections?.[0];
-						const relation = relationOf(edge.kind);
-						const count = Math.max(1, edge.sites.length);
-						const points: Point[] = section ? [section.startPoint, ...(section.bendPoints ?? []), section.endPoint] : [];
-						// A line that stands for several places says how many, just after it leaves: there each line still has its own room.
-						const width = Math.ceil(measure(String(count))) + 12;
-						const near = smoothEdgePoint(points, BADGE_AT);
-						return {
-							badge: count > 1 && points.length ? { x: near.x - width / 2, y: near.y - 8, width, height: 16 } : undefined,
-							id: e.id,
-							d: smoothEdgePath(points),
-							from: edge.from,
-							to: edge.to,
-							cross: edge.crossScript,
-							count,
-							relation,
-							froms: edge.froms,
-							tos: edge.tos,
-							title: `${lineWords(g, edge, RELATION_WORDS[relation], relFrom)}${count > 1 ? `, from ${count} places` : ""}${edge.froms || edge.tos ? ". Point at it to see which." : ""}`,
-						};
-					});
+					const rawLines: { e: any; edge: DrawnEdge; relation: Relation; count: number; points: Point[]; width: number }[] = (result.edges ?? [])
+						.filter((e: any) => String(e.id).startsWith("e"))
+						.map((e: any) => {
+							const edge: DrawnEdge = drawnEdges[Number(String(e.id).slice(1))]!;
+							const section = e.sections?.[0];
+							const relation = relationOf(edge.kind);
+							const count = Math.max(1, edge.sites.length);
+							const points: Point[] = section ? [section.startPoint, ...(section.bendPoints ?? []), section.endPoint] : [];
+							const width = Math.ceil(measure(String(count))) + 12;
+							return { e, edge, relation, count, points, width };
+						});
+					// Schedule shortest edges first so long edges yield tight port-exit room to short parallel edges (C3-BG-P2-01).
+					const badges = placeEdgeBadges(
+						rawLines.map((item) => ({ points: item.count > 1 ? item.points : [], width: item.width, height: 16 })),
+						BADGE_AT,
+					);
+					const lines: Line[] = rawLines.map(({ e, edge, relation, count, points }, i) => ({
+						badge: badges[i],
+						id: e.id,
+						d: smoothEdgePath(points),
+						from: edge.from,
+						to: edge.to,
+						cross: edge.crossScript,
+						count,
+						relation,
+						froms: edge.froms,
+						tos: edge.tos,
+						title: `${lineWords(g, edge, RELATION_WORDS[relation], relFrom)}${count > 1 ? `, from ${count} places` : ""}${edge.froms || edge.tos ? ". Point at it to see which." : ""}`,
+					}));
 					// The nodes are drawn afresh: the one the keyboard was on takes the focus again.
 					const hadFocus = Boolean(svg && svg.contains(document.activeElement));
 					nodeEls.clear();
@@ -1288,7 +1395,11 @@ export function GraphView() {
 		if (!keep) return null;
 		const size = pictureSize(keep, scripts, { folded: dirs, of: folderOf });
 		if (!asksFirst(size.nodes, agreedNodes)) return null;
+		const startWs = currentFoldKey();
+		const startEpoch = workspaceResetEpoch();
+		const startFolders = currentFoldersSig();
 		return chooseAnswer(unfoldQuestion(what, size), ["Unfold"]).then((answer) => {
+			if (closed || currentFoldKey() !== startWs || workspaceResetEpoch() !== startEpoch || currentFoldersSig() !== startFolders) return false;
 			if (answer !== "Unfold") return false;
 			agreedNodes = size.nodes;
 			return true;
@@ -1315,7 +1426,11 @@ export function GraphView() {
 	 */
 	const askLarger = (size: PictureSize, now: Picked) => {
 		if (closed) return;
+		const startWs = currentFoldKey();
+		const startEpoch = workspaceResetEpoch();
+		const startFolders = currentFoldersSig();
 		void chooseAnswer(unfoldQuestion(shownWords(gate.asked(), now), size), ["Show"]).then((answer) => {
+			if (closed || currentFoldKey() !== startWs || workspaceResetEpoch() !== startEpoch || currentFoldersSig() !== startFolders) return;
 			const taken = gate.answer(answer === "Show");
 			// The view was closed, or another workspace opened, while it was asked: the picture asked about is gone.
 			if (closed || !taken) return;
@@ -1332,7 +1447,7 @@ export function GraphView() {
 		const next = new Set(folded());
 		if (next.delete(path)) {
 			const ask = asked ? null : unfoldAsk(`Unfold ${baseName(path)}`, next, foldedDirs());
-			if (ask) return void ask.then((yes) => yes && folded().has(path) && toggleFold(path, true));
+			if (ask) return void ask.then((yes) => yes && !closed && folded().has(path) && toggleFold(path, true));
 			setCurrent(g.nodes.find((n) => n.path === path)?.id ?? `${path}#`);
 		} else {
 			next.add(path);
@@ -1350,7 +1465,7 @@ export function GraphView() {
 			setCurrent(dirId(folder));
 		} else {
 			const ask = asked ? null : unfoldAsk(`Unfold ${folder}`, folded(), next);
-			if (ask) return void ask.then((yes) => yes && foldedDirs().has(folder) && toggleDir(folder, true));
+			if (ask) return void ask.then((yes) => yes && !closed && foldedDirs().has(folder) && toggleDir(folder, true));
 			setCurrent(null);
 		}
 		showNext = folder;
@@ -1368,7 +1483,7 @@ export function GraphView() {
 	const foldAll = (all: boolean, asked = false) => {
 		if (!all && !asked) {
 			const ask = unfoldAsk("Unfold all", new Set(), new Set());
-			if (ask) return void ask.then((yes) => yes && foldAll(false, true));
+			if (ask) return void ask.then((yes) => yes && !closed && foldAll(false, true));
 		}
 		fittedFor = "";
 		setCurrent(null);
@@ -1519,6 +1634,7 @@ export function GraphView() {
 		});
 	};
 	const onKey = (e: KeyboardEvent) => {
+		if (e.isComposing || e.keyCode === 229) return;
 		if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
 			e.preventDefault();
 			e.stopPropagation();
@@ -1546,7 +1662,7 @@ export function GraphView() {
 		}
 		const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
 		const step = (dx: number, dy: number) => moveTo(here ? nearest(procs(), here, dx, dy) : procs()[0]);
-		const actions: Record<string, () => void> = {
+		const actions: Record<string, () => void> = Object.assign(Object.create(null), {
 			ArrowUp: () => step(0, -1),
 			ArrowDown: () => step(0, 1),
 			ArrowLeft: () => step(-1, 0),
@@ -1563,12 +1679,12 @@ export function GraphView() {
 			"0": fitOrWhole,
 			"?": toggleKeys,
 			Escape: () => {
-				setKeysOpen(false);
-				setLegendOpen(false);
-				setImpactOpen(false);
+				if (keysOpen()) closeKeys(true);
+				if (legendOpen()) closeLegend(true);
+				if (impactOpen()) closeImpact(true);
 			},
-		};
-		const action = actions[key];
+		});
+		const action = Object.hasOwn(actions, key) ? actions[key] : undefined;
 		if (action) {
 			e.preventDefault();
 			action();
@@ -1591,7 +1707,7 @@ export function GraphView() {
 		const ticketNote = litKey && b.path && highlightedTicketPaths().has(b.path) ? `, governed by ${litKey}` : "";
 		const tablesNote = schemaNoteOf(b.path);
 		if (b.kind === "fold") return `${b.label}: ${b.path === UNRESOLVED ? "what the language server could not resolve" : "script"}, ${b.note}, folded${filter().focus === `${b.path}#` ? ", the focus" : ""}${ticketNote}${tablesNote}`;
-		const kind = KIND_WORDS[b.kind === "top" ? (graph()?.scripts.find((s) => s.path === b.path)?.isClass ? "class" : "top") : (b.nodeKind ?? "procedure")];
+		const kind = kindWordOf(b.kind === "top" ? (graph()?.scripts.find((s) => s.path === b.path)?.isClass ? "class" : "top") : (b.nodeKind ?? "procedure"));
 		const where = b.path && b.path !== UNRESOLVED ? `${kind} in ${rel(b.path)}` : kind;
 		return `${b.label}: ${where}${filter().focus === b.id ? ", the focus" : ""}${ticketNote}${tablesNote}`;
 	};
@@ -1679,12 +1795,14 @@ export function GraphView() {
 						const hasTickets = docs().some((d) => d.exists && d.group === "tickets" && d.ticket);
 						if (!hasTickets) return notify("No tickets found in docs/tickets/ yet.");
 						const startWs = currentFoldKey();
+						const startEpoch = workspaceResetEpoch();
+						const startFolders = currentFoldersSig();
+						const stillHere = () => !closed && currentFoldKey() === startWs && workspaceResetEpoch() === startEpoch && currentFoldersSig() === startFolders;
 						const ticket = await pickTicketQuickPick("Focus Call Graph on scripts governed by ticket");
-						if (!ticket?.ticket || currentFoldKey() !== startWs) return;
+						if (!ticket?.ticket || !stillHere()) return;
 						const refs = scriptsForTicket(docs(), ticket.ticket, { includeDescendants: true });
-						const root = state.workspace?.root;
 						const g = graph();
-						const matches = (g?.scripts ?? []).filter((s) => refs.some((r) => codeMatchesRef(s.path, r, root)));
+						const matches = (g?.scripts ?? []).filter((s) => refs.some((r) => scriptMatchesRef(s.path, r)));
 						if (!matches.length) {
 							notify(`No Call Graph scripts found for ${ticket.ticket} yet.`);
 							return;
@@ -1706,7 +1824,7 @@ export function GraphView() {
 								placeholder: "Filter scripts…",
 								items: scriptItems,
 							});
-							if (!pickedScript || currentFoldKey() !== startWs) return;
+							if (!pickedScript || !stillHere()) return;
 							chosen = pickedScript;
 						}
 						focus(`${chosen.path}#`);
@@ -1726,8 +1844,9 @@ export function GraphView() {
 		if (target.kind === "dir" || target.kind === "folder" || target.kind === "region" || !boxPath || boxPath === "(unresolved)") return;
 		const opener = document.activeElement instanceof SVGElement ? document.activeElement : null;
 		const startWs = currentFoldKey();
+		const startEpoch = workspaceResetEpoch();
 		const startFolders = currentFoldersSig();
-		const stillHere = () => !closed && currentFoldKey() === startWs && currentFoldersSig() === startFolders;
+		const stillHere = () => !closed && currentFoldKey() === startWs && workspaceResetEpoch() === startEpoch && currentFoldersSig() === startFolders;
 		void (async () => {
 			const { chooseFromMenu } = await import("../panels/RowMenu");
 			if (!stillHere()) return;
@@ -1736,7 +1855,7 @@ export function GraphView() {
 				schemaTablesForScript(boxPath).catch(() => [] as DocFile[]),
 			]);
 			if (!stillHere()) return;
-			const gov = docsGoverningFile(docs(), boxPath, state.workspace?.root, links);
+			const gov = governingDocsFor(docs(), boxPath, links);
 			const isDs = /\.ds$/i.test(boxPath);
 			const OPEN_ITEM = isDs ? "Open data source" : "Open script";
 			const OPEN_SIDE = "Open to the side";
@@ -1894,6 +2013,7 @@ export function GraphView() {
 				mode,
 				setMode: choose,
 				filterMode: () => filter().mode,
+				focusId: () => filter().focus,
 				setFilterMode: (next) => setFilter({ ...filter(), mode: next }),
 				folding,
 				allFolded,
@@ -1916,6 +2036,7 @@ export function GraphView() {
 				},
 				fit: fitOrWhole,
 				refresh: () => void refresh(),
+				scriptsStale,
 				tally,
 				legend,
 				targets: () => {
@@ -2017,9 +2138,13 @@ export function GraphView() {
 		<CenterTabStrip title="Call graph" icon="references" onClose={() => setState((s) => { s.centerView = "editors"; })}>
 			<div
 				class="graph"
-				ref={watchWidth}
+				ref={(el) => {
+					graphRootEl = el;
+					watchWidth(el);
+				}}
 				style={{ position: "relative" }}
 				onKeyDown={(e) => {
+					if (e.isComposing || e.keyCode === 229) return;
 					if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
 						e.preventDefault();
 						e.stopPropagation();
@@ -2029,9 +2154,9 @@ export function GraphView() {
 					if (e.key === "Escape" && (impactOpen() || legendOpen() || keysOpen())) {
 						e.preventDefault();
 						e.stopPropagation();
-						setImpactOpen(false);
-						setLegendOpen(false);
-						setKeysOpen(false);
+						if (impactOpen()) closeImpact(true);
+						if (legendOpen()) closeLegend(true);
+						if (keysOpen()) closeKeys(true);
 					}
 				}}
 			>
@@ -2078,14 +2203,28 @@ export function GraphView() {
 					<Finder
 						choices={findable()}
 						label="Find a procedure and show its callers and callees"
-						title="Type a procedure's name: the graph shows the one you choose with what calls it and what it calls (Ctrl+F)"
+						title={`Type a procedure's name: the graph shows the one you choose with what calls it and what it calls (${displayKeyForPlatform("ctrl+f", isMacPlatform())})`}
 						placeholder="Find a procedure…"
 						none={(typed) => `No procedure's name has “${typed}” in it.`}
 						onChoose={find}
 						onRef={(fn) => (focusFinder = fn)}
 						onEscape={() => {
-							const el = nodeEls.get(cursor() ?? "");
-							if (el?.isConnected) el.focus();
+							const nodeEl = mode() === "graph" ? nodeEls.get(cursor() ?? "") : undefined;
+							if (nodeEl?.isConnected) {
+								nodeEl.focus();
+								return;
+							}
+							const restore = () => {
+								const btn = graphRootEl?.querySelector<HTMLElement>(".graph-find-open");
+								if (btn?.isConnected) {
+									btn.focus();
+									return;
+								}
+								const listHead = graphRootEl?.querySelector<HTMLElement>(".graph-list-head");
+								if (listHead?.isConnected) listHead.focus();
+							};
+							restore();
+							if (document.activeElement === document.body) queueMicrotask(restore);
 						}}
 					/>
 				</Show>
@@ -2134,13 +2273,14 @@ export function GraphView() {
 				</Show>
 				<Show when={graph()?.nodes.length}>
 					<button
+						ref={impactBtnEl}
 						type="button"
 						class={{ on: impactOpen() }}
 						aria-expanded={impactOpen() ? "true" : "false"}
 						title="Run transitive Impact / Blast-Radius Analysis across callers, callees, data sources, schemas, and docs"
 						onClick={() => {
 							if (impactOpen() && impactReport()) {
-								setImpactOpen(false);
+								closeImpact(true);
 								return;
 							}
 							void runTicketImpactAnalysis();
@@ -2154,6 +2294,7 @@ export function GraphView() {
 				</Show>
 				<Show when={mode() === "graph" && legend().length}>
 					<button
+						ref={legendBtnEl}
 						class={["graph-legend-btn", { on: legendOpen() }]}
 						aria-expanded={legendOpen() ? "true" : "false"}
 						aria-controls={legendId}
@@ -2164,6 +2305,19 @@ export function GraphView() {
 						<Show when={!narrow()}>
 							<span>Legend</span>
 						</Show>
+					</button>
+				</Show>
+				<Show when={scriptsStale() && graph() && !reading()}>
+					<button
+						type="button"
+						class="graph-stale-btn"
+						aria-label="Scripts changed — Refresh Call Graph"
+						title="Workspace scripts changed since this call graph was built. Click to refresh."
+						disabled={state.lsp.state !== "running"}
+						onClick={() => void refresh()}
+					>
+						<Icon name="refresh" />
+						<span>{narrow() ? "Refresh" : "Scripts changed — Refresh"}</span>
 					</button>
 				</Show>
 				<Show when={mode() === "graph"}>
@@ -2557,7 +2711,7 @@ export function GraphView() {
 							<Show when={!reading() && tally()}>
 								<span class="hint">{tally()}</span>
 							</Show>
-							<button class="graph-legend-close" aria-label="Close legend" onClick={() => setLegendOpen(false)}>
+							<button type="button" class="graph-legend-close" aria-label="Close legend" onClick={() => closeLegend(true)}>
 								<Icon name="close" />
 							</button>
 						</div>
@@ -2580,8 +2734,14 @@ export function GraphView() {
 					</div>
 					<Show when={keysOpen()}>
 						<div class="plan-keys" id={keysId} role="group" aria-label="The graph's keys">
+							<div class="graph-legend-head">
+								<strong>Keys</strong>
+								<button type="button" class="graph-legend-close" style={{ "margin-left": "auto" }} aria-label="Close keys" title="Close (Esc)" onClick={() => closeKeys(true)}>
+									<Icon name="close" />
+								</button>
+							</div>
 							<dl>
-								<For each={GRAPH_KEYS}>
+								<For each={graphKeysRows()}>
 									{([keys, what]) => (
 										<>
 											<dt>{keys}</dt>
@@ -2634,6 +2794,7 @@ export function GraphView() {
 											class="graph-list-head"
 											tabindex={canMenu() ? 0 : undefined}
 											onKeyDown={(e) => {
+												if (e.isComposing || e.keyCode === 229) return;
 												if (!canMenu()) return;
 												if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
 													e.preventDefault();
@@ -2726,6 +2887,7 @@ export function GraphView() {
 														: undefined
 												}
 												onKeyDown={(e) => {
+													if (e.isComposing || e.keyCode === 229) return;
 													if (!isRealScript) return;
 													if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
 														e.preventDefault();
@@ -2784,7 +2946,7 @@ export function GraphView() {
 																		<li>
 																			<span class="hint">{RELATION_WORDS[call.relation]}</span> <Proc proc={call} />
 																			<span class="hint">
-																				{[call.kind === "procedure" || call.kind === "class" ? "" : KIND_WORDS[call.kind], call.crossScript && call.path !== UNRESOLVED ? `in ${rel(call.path)}` : "", call.count > 1 ? `from ${call.count} places` : ""].filter(Boolean).join(", ")}
+																				{[call.kind === "procedure" || call.kind === "class" ? "" : kindWordOf(call.kind), call.crossScript && call.path !== UNRESOLVED ? `in ${rel(call.path)}` : "", call.count > 1 ? `from ${call.count} places` : ""].filter(Boolean).join(", ")}
 																			</span>
 																		</li>
 																	)}
@@ -2870,9 +3032,11 @@ export function GraphView() {
 							role="dialog"
 							aria-label={`Impact analysis for ${report().targetLabel || "selection"}`}
 							onKeyDown={(e) => {
+								if (e.isComposing || e.keyCode === 229) return;
 								if (e.key === "Escape") {
+									e.preventDefault();
 									e.stopPropagation();
-									setImpactOpen(false);
+									closeImpact(true);
 								}
 							}}
 							style={{
@@ -2952,7 +3116,7 @@ export function GraphView() {
 										class="graph-legend-close"
 										aria-label="Close impact analysis"
 										title="Close (Esc)"
-										onClick={() => setImpactOpen(false)}
+										onClick={() => closeImpact(true)}
 									>
 										<Icon name="close" />
 									</button>

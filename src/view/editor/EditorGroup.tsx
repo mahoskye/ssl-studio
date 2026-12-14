@@ -525,16 +525,22 @@ export function EditorGroup(props: { index: number }) {
 				const p = snapshot(state).groups[props.index]?.active;
 				if (!p) return;
 				const line = ed.getPosition()?.lineNumber ?? 1;
+				const startRoot = state.workspace?.root;
+				const startEpoch = workspaceResetEpoch();
+				const startModel = ed.getModel();
 				void (async () => {
 					let list = canonical(p) === canonical(activePath() ?? "") ? symbols() : [];
-					if (!list.length && ed.getModel()) {
+					if (!list.length && startModel && !startModel.isDisposed()) {
 						const { session } = await import("../lsp/session");
-						list = await session.documentSymbols(ed.getModel()!).catch(() => []);
+						if (state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch || startModel.isDisposed()) return;
+						list = await session.documentSymbols(startModel).catch(() => []);
 					}
+					if (state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch || (startModel && startModel.isDisposed())) return;
 					const proc = [...symbolPath(list, line)]
 						.reverse()
 						.find((s) => s.kind === monaco.languages.SymbolKind.Function || s.kind === monaco.languages.SymbolKind.Method);
 					const { openGraphFocusedOn } = await import("../graph/GraphView");
+					if (state.workspace?.root !== startRoot || workspaceResetEpoch() !== startEpoch || (startModel && startModel.isDisposed())) return;
 					openGraphFocusedOn(p, proc?.name);
 				})();
 			},

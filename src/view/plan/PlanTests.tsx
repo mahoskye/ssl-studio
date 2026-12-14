@@ -744,6 +744,19 @@ type JourneyFilter =
 	| { kind: "branch"; label: string; targetId: string; pathIndices: Set<number> }
 	| { kind: "outcome"; nodeId: string; text: string; pathIndices: Set<number> };
 
+/** Empty-state guidance matching the rendered add-button label (`Quick add` when Text Builder is available, `Add test` otherwise; C3-12). */
+export function testEmptyCopy(scope: "step" | "plan", readOnly: boolean, hasTextBuilder: boolean): string {
+	const action = hasTextBuilder ? "Quick add" : "Add test";
+	if (scope === "step") {
+		return readOnly
+			? "No custom test cases on this step yet. Pick any journey below to inspect it."
+			: `No custom test cases on this step yet. Click ${action} or pick any journey below to add details.`;
+	}
+	return readOnly
+		? "No custom test cases yet. Pick any journey below to inspect it."
+		: `No custom test cases yet. Click ${action} or pick any journey below to add scenario details.`;
+}
+
 export function NodeTests(props: {
 	plan: Plan;
 	node: PlanNode;
@@ -868,7 +881,7 @@ export function NodeTests(props: {
 						paths={props.allPaths.paths}
 						activePathIndex={props.activePathIndex}
 						heading="Test cases for this step"
-						emptyText={props.readOnly ? "No custom test cases on this step yet. Pick any journey below to inspect it." : "No custom test cases on this step yet. Click Add test or pick any journey below to add details."}
+						emptyText={props.readOnly ? testEmptyCopy("step", true, false) : testEmptyCopy("step", false, Boolean(props.onOpenTextBuilder))}
 						defaultNodeId={props.node.id}
 						hideStepBadge
 						readOnly={props.readOnly}
@@ -1204,7 +1217,7 @@ export function PlanTests(props: {
 						paths={pathsResult().paths}
 						activePathIndex={props.activePathIndex}
 						heading="Business test cases"
-						emptyText={props.readOnly ? "No custom test cases yet. Pick any journey below to inspect it." : "No custom test cases yet. Click Add test or pick any journey below to add scenario details."}
+						emptyText={props.readOnly ? testEmptyCopy("plan", true, false) : testEmptyCopy("plan", false, Boolean(props.onOpenTextBuilder))}
 						readOnly={props.readOnly}
 						externalDraft={draftReq()}
 						onConsumeDraft={() => setDraftReq(null)}

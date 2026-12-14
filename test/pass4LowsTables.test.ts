@@ -14,7 +14,7 @@ import * as power from "../src/shared/tablePower";
 import { generateFillSeries } from "../src/shared/tablePower";
 import { existsBy } from "../src/view/backend";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "ssl-studio-p4l-tables-")));
+const base = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-studio-p4l-tables-")));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, rel), "utf8").replace(/\r\n/g, "\n");

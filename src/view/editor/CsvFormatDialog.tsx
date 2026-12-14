@@ -20,7 +20,7 @@ import type { SettingsScope } from "../../shared/protocol";
 import { backend } from "../backend";
 import { Icon } from "../Icon";
 import { Modal } from "../modal";
-import { isWorkspaceSettingsReadOnly, notify, saveSetting, state, workspaceKey } from "../state";
+import { isWorkspaceSettingsReadOnly, notify, onWorkspaceFullReset, saveSetting, state, workspaceKey, workspaceResetEpoch } from "../state";
 
 export type DraftEntry = { id: number; value: string; tone: BadgeTone };
 export type DraftRule = {
@@ -60,13 +60,49 @@ export function fromDraft(badgeFormatting: boolean, rules: readonly DraftRule[])
 			if (!key) continue;
 			const lower = key.toLowerCase();
 			const prevKey = keyByLower.get(lower);
-			if (prevKey !== undefined && prevKey !== key) delete values[prevKey];
+			if (prevKey !== undefined && prevKey !== key && Object.hasOwn(values, prevKey)) delete values[prevKey];
 			keyByLower.set(lower, key);
-			values[key] = e.tone;
+			Object.defineProperty(values, key, { value: e.tone, enumerable: true, writable: true, configurable: true });
 		}
 		out.push({ columns, values, fallback: r.fallback });
 	}
 	return { badgeFormatting, rules: out };
+}
+
+/** Saves CSV column formatting rules with read-only project-settings refusal and workspace-reset epoch guards. */
+export async function saveCsvFormatConfig(opts: {
+	scope: SettingsScope;
+	enabled: boolean;
+	rules: readonly DraftRule[];
+	isMounted: () => boolean;
+	onSuccess: () => void;
+}): Promise<boolean> {
+	if (!opts.isMounted()) return false;
+	const startWsKey = workspaceKey();
+	const startEpoch = workspaceResetEpoch();
+	const targetScope: SettingsScope = opts.scope;
+	if (targetScope === "workspace" && isWorkspaceSettingsReadOnly()) {
+		notify("Project settings are in a read-only folder. Unlock the folder or choose “Save for you” to save CSV formatting.", "error");
+		return false;
+	}
+	try {
+		const next = fromDraft(opts.enabled, opts.rules);
+		const saved = await saveSetting({ csvTable: next }, targetScope);
+		if (!opts.isMounted() || !saved) return false;
+		if (targetScope === "workspace" && (workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch)) return false;
+		notify(
+			next.badgeFormatting
+				? `Saved CSV column formatting (${next.rules.length} ${next.rules.length === 1 ? "rule" : "rules"}).`
+				: "Turned off CSV column badge formatting.",
+		);
+		opts.onSuccess();
+		return true;
+	} catch (e: any) {
+		if (opts.isMounted() && (targetScope !== "workspace" || (workspaceKey() === startWsKey && workspaceResetEpoch() === startEpoch))) {
+			notify(`Could not save CSV column formatting: ${e?.message ?? e}`, "error");
+		}
+		return false;
+	}
 }
 
 export function CsvFormatDialog(props: {
@@ -97,14 +133,28 @@ export function CsvFormatDialog(props: {
 	onCleanup(() => {
 		mounted = false;
 	});
+	onCleanup(
+		onWorkspaceFullReset(() => {
+			if (mounted) props.onClose();
+		}),
+	);
 
 	onSettled(() => {
 		if (!state.workspace || isWorkspaceSettingsReadOnly()) return;
 		const startWsKey = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		let alive = true;
 		void backend.settings().then(
 			(layers) => {
-				if (alive && mounted && !scopeTouched && workspaceKey() === startWsKey && !isWorkspaceSettingsReadOnly() && "csvTable" in layers.workspace) {
+				if (
+					alive &&
+					mounted &&
+					!scopeTouched &&
+					workspaceKey() === startWsKey &&
+					workspaceResetEpoch() === startEpoch &&
+					!isWorkspaceSettingsReadOnly() &&
+					"csvTable" in layers.workspace
+				) {
 					setScope("workspace");
 				}
 			},
@@ -203,24 +253,15 @@ export function CsvFormatDialog(props: {
 
 	const save = async () => {
 		if (saving() || !mounted) return;
-		const startWsKey = workspaceKey();
-		const targetScope: SettingsScope = scope() === "workspace" && workspaceReadOnly() ? "user" : scope();
-		if (targetScope === "workspace" && isWorkspaceSettingsReadOnly()) {
-			notify("The Primary workspace folder is read-only. Unlock it or choose “Save for you” to save CSV formatting.", "error");
-			return;
-		}
 		setSaving(true);
 		try {
-			const next = fromDraft(enabled(), rules());
-			const saved = await saveSetting({ csvTable: next }, targetScope);
-			if (!mounted || !saved) return;
-			if (targetScope === "workspace" && workspaceKey() !== startWsKey) return;
-			notify(next.badgeFormatting ? `Saved CSV column formatting (${next.rules.length} ${next.rules.length === 1 ? "rule" : "rules"}).` : "Turned off CSV column badge formatting.");
-			props.onClose();
-		} catch (e: any) {
-			if (mounted && (targetScope !== "workspace" || workspaceKey() === startWsKey)) {
-				notify(`Could not save CSV column formatting: ${e?.message ?? e}`, "error");
-			}
+			await saveCsvFormatConfig({
+				scope: scope(),
+				enabled: enabled(),
+				rules: rules(),
+				isMounted: () => mounted,
+				onSuccess: props.onClose,
+			});
 		} finally {
 			if (mounted) setSaving(false);
 		}
@@ -382,12 +423,12 @@ export function CsvFormatDialog(props: {
 			<div class="csv-fmt-foot">
 				<Show when={state.workspace} fallback={<span class="settings-scope">Saved for you</span>}>
 					<div class="csv-fmt-scope" role="radiogroup" aria-label="Where to save CSV formatting">
-						<label title={workspaceReadOnly() ? "The Primary workspace folder is read-only. Unlock it to save project settings." : undefined}>
+						<label title={workspaceReadOnly() ? "Project settings are in a read-only folder. Unlock the folder to save project settings." : undefined}>
 							<input
 								type="radio"
 								name="csv-fmt-scope"
 								disabled={workspaceReadOnly()}
-								checked={!workspaceReadOnly() && scope() === "workspace"}
+								checked={scope() === "workspace"}
 								onChange={() => {
 									scopeTouched = true;
 									setScope("workspace");
@@ -399,7 +440,7 @@ export function CsvFormatDialog(props: {
 							<input
 								type="radio"
 								name="csv-fmt-scope"
-								checked={workspaceReadOnly() || scope() === "user"}
+								checked={scope() === "user"}
 								onChange={() => {
 									scopeTouched = true;
 									setScope("user");

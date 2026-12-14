@@ -39,7 +39,7 @@ export const outlineOf: Record<string, string> = {
 /** As many items as an outline holds at one level: a file of ten thousand rows is not an outline. */
 const MOST = 500;
 
-export function outline(language: string | undefined, text: string): OutlineItem[] {
+export function outline(language: string | undefined, text: string, filePath?: string): OutlineItem[] {
 	const lines = text.split(/\r?\n/);
 	switch (language) {
 		case "markdown":
@@ -57,7 +57,7 @@ export function outline(language: string | undefined, text: string): OutlineItem
 		case "yaml":
 			return yaml(lines);
 		case "csv":
-			return csvColumnOutline(text).map((col) => ({
+			return csvColumnOutline(text, filePath).map((col) => ({
 				name: col.name,
 				kind: "key" as const,
 				line: 1,

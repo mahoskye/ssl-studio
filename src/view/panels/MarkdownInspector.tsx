@@ -14,6 +14,7 @@ import {
 	formatFrontMatterInnerReplacement,
 	frontMatter,
 	frontMatterInnerSpan,
+	isReservedFrontMatterKey,
 	one,
 	removeFrontMatterKey,
 	removeFromFrontMatterList,
@@ -91,7 +92,7 @@ import {
 	unlinkSchemaDocSql,
 	withTitleFrontMatter,
 } from "../projectDocs";
-import { activePath, canonical, documents, folderForPath, historyChanged, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, save, setState, state, workspaceKey } from "../state";
+import { activePath, canonical, documents, folderForPath, historyChanged, holdsPendingEdit, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, save, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { createWithText } from "../templater";
 import {
 	chooseDefaultLinksTab,
@@ -175,6 +176,22 @@ const PROPERTY_DESCRIPTIONS: Record<string, string> = {
 	"gxp-impact": "Regulatory / GxP impact level",
 };
 
+/** Resolves a ticket key to an in-workspace file path, blocking path separators, `..`, NUL, and escapes (MD-C3-D6). */
+export function resolveTicketFilePath(
+	key: string,
+	allDocs: readonly ReturnType<typeof docs>[number][],
+	wsRoot: string | null | undefined,
+	docsDir: string | null | undefined,
+): string {
+	const trimmed = key.trim();
+	if (!trimmed || /[/\\\0]/.test(trimmed) || trimmed === "." || trimmed === ".." || trimmed.includes("..")) return "";
+	const found = allDocs.find((d) => d.group === "tickets" && d.exists && d.ticket?.toLowerCase() === trimmed.toLowerCase());
+	if (found) return found.path;
+	if (!wsRoot || !docsDir) return "";
+	const parts = docsDir.split(/[\\/]/).filter((p) => p && p !== "." && p !== "..");
+	const candidate = joinPath(wsRoot, ...parts, DOC_FOLDERS.tickets, `${trimmed}.md`);
+	return isInside(wsRoot, candidate) ? candidate : "";
+}
 /** Tracks the latest focus request sequence already acted upon across panel mounts. */
 let lastConsumedFocusSeq = 0;
 const [inspectorResetEpoch, setInspectorResetEpoch] = createSignal(0);
@@ -1011,7 +1028,9 @@ export function MarkdownInspector() {
 	};
 
 	const followHeadingInFile = async (targetPath: string, heading: string) => {
+		const startEpoch = workspaceResetEpoch();
 		const content = await readFileText(targetPath);
+		if (workspaceResetEpoch() !== startEpoch) return;
 		const line = findHeadingLine(content, heading);
 		if (canonical(targetPath) === path() && line) {
 			jumpToLine(line);
@@ -1070,15 +1089,16 @@ export function MarkdownInspector() {
 			return;
 		}
 		const startWs = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		const picked = await choose(`No note named "${parsed.name}" exists yet. Create ${relativeTo(ownerRoot, dest)}?`, ["Create note"]);
-		if (picked !== "Create note" || workspaceKey() !== startWs) return;
+		if (picked !== "Create note" || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 		if (isPathReadOnly(dest)) {
 			notify("Cannot create a note inside a read-only workspace folder.", "error");
 			return;
 		}
 		try {
 			await createWithText(backend, dest, `# ${parsed.name.replace(/\.md$/i, "")}\n\n`);
-			if (workspaceKey() !== startWs) return;
+			if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 			setState((s) => {
 				s.treeVersion += 1;
 			});
@@ -1088,13 +1108,7 @@ export function MarkdownInspector() {
 		}
 	};
 
-	const ticketFile = (key: string) => {
-		const found = docs().find((d) => d.group === "tickets" && d.exists && d.ticket?.toLowerCase() === key.trim().toLowerCase());
-		if (found) return found.path;
-		if (!state.workspace || !state.project) return "";
-		const parts = state.project.docs.split(/[\\/]/).filter((p) => p && p !== ".");
-		return joinPath(state.workspace.root, ...parts, DOC_FOLDERS.tickets, `${key.trim()}.md`);
-	};
+	const ticketFile = (key: string) => resolveTicketFilePath(key, docs(), state.workspace?.root, state.project?.docs);
 
 	const targetOf = (key: string, value: string): { file?: string; web?: string; display?: string } => {
 		if (/^https?:\/\//i.test(value)) return { web: value };
@@ -1126,7 +1140,11 @@ export function MarkdownInspector() {
 	const go = (target: { file?: string; web?: string }) =>
 		target.web ? void window.open(target.web, "_blank", "noopener") : target.file ? void openFile(target.file) : undefined;
 
-	const isListProperty = (key: string) => LIST_PROP_KEYS.has(key) || Array.isArray(front().values[key]);
+	const isListProperty = (key: string) => {
+		const lower = key.toLowerCase();
+		const vals = front().values;
+		return LIST_PROP_KEYS.has(lower) || (Object.hasOwn(vals, lower) && Array.isArray(vals[lower]));
+	};
 
 	const pickValueForProperty = async (key: string): Promise<string | null> => {
 		const p = path();
@@ -1346,13 +1364,14 @@ export function MarkdownInspector() {
 	const editScalarPropertyInteractive = async (key: string, currentVal: string) => {
 		if (isRead()) return;
 		const origPath = path();
+		const startEpoch = workspaceResetEpoch();
 		if (!origPath) return;
 		if (!QUICKPICK_SCALAR_KEYS.has(key)) {
 			startInlinePropertyEdit(key, currentVal);
 			return;
 		}
 		const nextVal = await pickValueForProperty(key);
-		if (path() !== origPath || isRead()) return;
+		if (workspaceResetEpoch() !== startEpoch || path() !== origPath || isRead()) return;
 		if (!nextVal || nextVal === currentVal) return;
 		const d = activeMdDoc();
 		if (!d) return;
@@ -1385,6 +1404,7 @@ export function MarkdownInspector() {
 	const addPropertyValueInteractive = async (explicitKey?: string) => {
 		if (isRead()) return;
 		const origPath = path();
+		const startEpoch = workspaceResetEpoch();
 		if (!origPath) return;
 		let key = explicitKey;
 		if (!key) {
@@ -1429,20 +1449,28 @@ export function MarkdownInspector() {
 				placeholder: "Filter document or governance properties…",
 				items,
 			});
-			if (!picked || path() !== origPath || isRead()) return;
+			if (!picked || workspaceResetEpoch() !== startEpoch || path() !== origPath || isRead()) return;
 			if (picked === APPROVAL_ACTION) {
 				await recordDocApproval(origPath);
 				return;
 			}
 			if (picked === CUSTOM_KEY) {
 				key = (await ask("Property name (e.g. owner, version, system)"))?.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
-				if (!key || path() !== origPath || isRead()) return;
+				if (!key || workspaceResetEpoch() !== startEpoch || path() !== origPath || isRead()) return;
+				if (isReservedFrontMatterKey(key)) {
+					notify(`"${key}" is a reserved key name and cannot be added as a YAML property.`, "error");
+					return;
+				}
 			} else {
 				key = picked;
 			}
 		}
+		if (isReservedFrontMatterKey(key)) {
+			notify(`"${key}" is a reserved key name and cannot be added as a YAML property.`, "error");
+			return;
+		}
 		const val = await pickValueForProperty(key);
-		if (!val || path() !== origPath || isRead()) return;
+		if (!val || workspaceResetEpoch() !== startEpoch || path() !== origPath || isRead()) return;
 		const d = activeMdDoc();
 		if (!d) return;
 		const cur = d.model.getValue();
@@ -1486,6 +1514,7 @@ export function MarkdownInspector() {
 	const linkifyUnlinkedMention = async (mention: UnlinkedMentionItem, forPath?: string) => {
 		const origPath = path();
 		const startWs = workspaceKey();
+		const startEpoch = workspaceResetEpoch();
 		if (!origPath) return;
 		if (!forPath || canonical(forPath) !== origPath) return;
 		const root = state.workspace?.root;
@@ -1503,7 +1532,7 @@ export function MarkdownInspector() {
 		const key = canonical(mention.path);
 		const openDoc = documents.get(key);
 		const curText = openDoc ? openDoc.model.getValue() : await readFileText(mention.path);
-		if (path() !== origPath || workspaceKey() !== startWs) return;
+		if (path() !== origPath || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 		if (!isUnlinkedMentionInOwnerScope(origPath, mention.path, owningRoot(origPath), state.workspace?.root)) return;
 		if (isPathReadOnly(mention.path)) {
 			notify("Cannot edit a file inside a read-only workspace folder.", "error");
@@ -1540,11 +1569,11 @@ export function MarkdownInspector() {
 				if (!wasDirty) await save(key);
 			} else {
 				await backend.historyKeep(mention.path).catch(() => {});
-				if (workspaceKey() !== startWs || isPathReadOnly(mention.path)) return;
+				if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch || isPathReadOnly(mention.path)) return;
 				await backend.write(mention.path, next);
 				historyChanged.fire(key);
 			}
-			if (workspaceKey() !== startWs) return;
+			if (workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
 			setState((s) => {
 				s.treeVersion += 1;
 			});
@@ -1643,13 +1672,14 @@ export function MarkdownInspector() {
 	const hoverFileButton = (targetPath: string | undefined, anchor: HTMLElement, extra: { line?: number; ticket?: string } = {}) => {
 		if (!targetPath) return;
 		const seq = ++hoverSeq;
+		const startEpoch = workspaceResetEpoch();
 		clearTimeout(hideTimer);
 		clearTimeout(hoverTimer);
 		const rect = anchor.getBoundingClientRect();
 		hoverTimer = setTimeout(async () => {
-			if (seq !== hoverSeq) return;
+			if (seq !== hoverSeq || workspaceResetEpoch() !== startEpoch) return;
 			const preview = await buildHoverPreview(targetPath, { line: extra.line, ticket: extra.ticket });
-			if (seq !== hoverSeq || !preview) return;
+			if (seq !== hoverSeq || workspaceResetEpoch() !== startEpoch || !preview) return;
 			const anchorRect: RectBox = { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom };
 			const estW = Math.min(440, Math.max(220, window.innerWidth - 24));
 			const placed = placeAnchoredMenu(anchorRect, { width: estW, height: 220 }, { width: window.innerWidth, height: window.innerHeight }, 12, 8);
@@ -1661,12 +1691,12 @@ export function MarkdownInspector() {
 				anchorRect,
 			});
 			requestAnimationFrame(() => {
-				if (seq !== hoverSeq) return;
+				if (seq !== hoverSeq || workspaceResetEpoch() !== startEpoch) return;
 				if (hoverBodyEl) {
 					hydrateImagesInElement(hoverBodyEl, targetPath);
 					hydrateMathInElement(hoverBodyEl);
 					void colourCode(hoverBodyEl).then(() => {
-						if (hoverCard()?.path === preview.path) requestAnimationFrame(clampHoverCard);
+						if (workspaceResetEpoch() === startEpoch && hoverCard()?.path === preview.path) requestAnimationFrame(clampHoverCard);
 					});
 				}
 				clampHoverCard();
@@ -1696,6 +1726,7 @@ export function MarkdownInspector() {
 					setEditingProp((cur) => (cur ? { ...cur, draft: v } : null));
 				}}
 				onKeyDown={(e) => {
+					if (e.isComposing || e.keyCode === 229) return;
 					if (e.key === "Escape") {
 						cancelled = true;
 						e.preventDefault();
@@ -2044,6 +2075,7 @@ export function MarkdownInspector() {
 											if (e.currentTarget.isConnected) stepYamlBox(e.currentTarget.value, "leave");
 										}}
 										onKeyDown={(e) => {
+											if (e.isComposing || e.keyCode === 229) return;
 											if (yamlCompleter?.handleKeyDown(e)) return;
 											if (e.key === "Escape") {
 												e.preventDefault();

@@ -3,7 +3,7 @@ import { openInSystemApp, revealPathInFileManager, systemPrefersDark } from "./s
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { existsSync, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
-import type { BackendApi, BackendEvents, HistoryStats, Info, KeptText, LinkTo, LspState, SnapshotSource, Workspace, WorkspaceGitRepo } from "../shared/protocol";
+import type { BackendApi, BackendEvents, HistoryStats, Info, KeptText, LinkTo, LspState, NameIn, SnapshotSource, Workspace, WorkspaceGitRepo } from "../shared/protocol";
 import { linkWritten } from "../shared/docLinks";
 import { htmlToMarkdown, openTags } from "../shared/htmlToMarkdown";
 import { isWorkspaceFilePath, sameWorkspaceId } from "../shared/workspaceFile";
@@ -42,6 +42,61 @@ import { TerminalManager } from "./terminal";
 
 const IMPORT_MAX_BYTES = 20 * 1024 * 1024;
 const ALLOWED_IMPORT_EXTS = new Set([".docx", ".html", ".htm", ".md", ".markdown"]);
+const WIN32_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:[. ]|$)/i;
+const WIN32_ILLEGAL_SEGMENT_RE = /[:*?"<>|]/;
+
+function truncateUtf8Bytes(s: string, maxBytes: number): string {
+	if (Buffer.byteLength(s, "utf8") <= maxBytes) return s;
+	let out = "";
+	let used = 0;
+	for (const ch of s) {
+		const b = Buffer.byteLength(ch, "utf8");
+		if (used + b > maxBytes) break;
+		out += ch;
+		used += b;
+	}
+	return out;
+}
+
+/**
+ * Sanitizes an imported document or image stem across all 3 OSes and Obsidian wikilinks:
+ * strips control chars, path/wikilink delimiters (`[`, `]`, `|`), leading/trailing dots & spaces,
+ * caps UTF-8 byte length well below `NAME_MAX`, and neutralizes Win32 reserved device names (C3-D8).
+ */
+function sanitizeImportStem(raw: string, fallback = "imported", maxBytes = 120): string {
+	let stem = raw
+		.replace(/[\x00-\x1f\x7f]/g, "")
+		.replace(/[\\/:*?"<>|\[\]]+/g, "-")
+		.replace(/^[.\s]+|[.\s]+$/g, "");
+	stem = truncateUtf8Bytes(stem, maxBytes).replace(/^[.\s]+|[.\s]+$/g, "");
+	if (!stem) stem = fallback;
+	if (WIN32_RESERVED_NAME_RE.test(stem)) stem = `_${stem}`;
+	return stem;
+}
+
+function assertSafeExportSegment(segment: string): void {
+	if (
+		!segment ||
+		segment === "." ||
+		segment === ".." ||
+		/[\x00-\x1f\x7f]/.test(segment) ||
+		WIN32_ILLEGAL_SEGMENT_RE.test(segment) ||
+		WIN32_RESERVED_NAME_RE.test(segment) ||
+		/[. ]$/.test(segment) ||
+		Buffer.byteLength(segment, "utf8") > 255
+	) {
+		throw new Error(`Invalid export filename: ${segment.slice(0, 80)}`);
+	}
+}
+
+function assertSafeExportFilename(rawPath: string): void {
+	if (!rawPath || /[\\/]$/.test(rawPath)) {
+		throw new Error("Invalid export filename.");
+	}
+	const parts = rawPath.split(/[\\/]/);
+	const base = parts[parts.length - 1] ?? "";
+	assertSafeExportSegment(base);
+}
 /**
  * How long the view has to answer a close that unsaved text stands in the way of, in milliseconds. It answers in
  * a few (it has the text kept, and closes the app): one that has not by now will not.
@@ -1697,18 +1752,55 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		setupProject: async () => {
 			const ws = need();
 			ws.assertWritable(ws.root);
-			return setupProject(ws.root, false, {
+			const made = await setupProject(ws.root, false, {
+				assertWritable: (targetPath) => ws.assertWritable(targetPath),
+				isCancelled: () => disposed || workspace !== ws || ws.closed,
+				writeIfMissing: async (targetPath, content) => {
+					let written = false;
+					await ws.alone(
+						targetPath,
+						async (write) => {
+							if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
+							if (existsSync(targetPath)) return;
+							await write(content);
+							written = true;
+						},
+						"write",
+					);
+					return written;
+				},
+			});
+			if (made.length && !disposed && workspace === ws && !ws.closed) {
+				emitPeerFileChanged(ws, ...made.map((rel) => join(ws.root, rel)));
+			}
+			return made;
+		},
+		setupPreview: async () => {
+			const ws = need();
+			return setupProject(ws.root, true, {
 				assertWritable: (targetPath) => ws.assertWritable(targetPath),
 			});
 		},
-		setupPreview: async () => setupProject(need().root, true),
 		setupUndo: async () => {
 			const ws = need();
 			ws.assertWritable(ws.root);
-			return undoSetup(ws.root, {
+			const res = await undoSetup(ws.root, {
 				isReadOnly: (targetPath) => ws.isReadOnly(targetPath),
 				holdsRoot: (dirPath) => ws.holdsRoot(dirPath),
+				isCancelled: () => disposed || workspace !== ws || ws.closed,
+				isGitMetadata: (targetPath) => {
+					try {
+						ws.assertNotGitMetadata(targetPath, "remove");
+						return false;
+					} catch {
+						return true;
+					}
+				},
 			});
+			if (res.removed.length && !disposed && workspace === ws && !ws.closed) {
+				emitPeerFileChanged(ws, ...res.removed.map((rel) => join(ws.root, rel)));
+			}
+			return res;
 		},
 		unsavedChanged: async (count) => {
 			if (closing) return;
@@ -1883,7 +1975,12 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		},
 		exportDocx: async (request) => {
 			const ws = need();
+			assertSafeExportFilename(request.path);
 			const full = ws.assertWritable(request.path);
+			const ownerRoot = ws.ownerOf(full).path;
+			for (const seg of relative(ownerRoot, full).split(/[\\/]+/).filter(Boolean)) {
+				assertSafeExportSegment(seg);
+			}
 			if (extname(full).toLowerCase() !== ".docx") {
 				throw new Error(`Export path must end with .docx: ${relative(ws.root, full)}`);
 			}
@@ -1918,7 +2015,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const ws = need();
 			const rawSrc = request.sourcePath?.trim() || (await host.pick("file", "docx,html,htm,md,markdown"));
 			if (!rawSrc || disposed || workspace !== ws) return null;
-			const src = restricted() ? ws.inside(rawSrc) : rawSrc;
+			const src = restricted() ? ws.assertNotGitMetadata(rawSrc, "read") : rawSrc;
+			if (!restricted() && ws.findOwner(src)) ws.assertNotGitMetadata(src, "read");
 			const ext = extname(src).toLowerCase();
 			if (!ALLOWED_IMPORT_EXTS.has(ext)) {
 				throw new Error(`Unsupported document format: ${ext || "(none)"}. Only .docx, .html, .htm, .md, and .markdown files can be imported.`);
@@ -1955,7 +2053,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				return ws.assertWritable(join(destOwnerRoot, "docs", "attachments"));
 			};
 			const kind: "docx" | "html" | "md" = ext === ".docx" ? "docx" : ext === ".html" || ext === ".htm" ? "html" : "md";
-			const rawStem = basename(src, extname(src)).replace(/[\\/:*?"<>|]+/g, "-").trim() || "imported";
+			const rawStem = sanitizeImportStem(basename(src, extname(src)), "imported", 120);
+			const imgPrefix = sanitizeImportStem(rawStem, "imported", 64);
 			const baseDestPath = ws.assertWritable(join(destDir, `${rawStem}.md`));
 			const mode = request.onConflict ?? "copy";
 
@@ -1976,8 +2075,9 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const docx = kind === "docx" ? (parseDocxToMarkdown(new Uint8Array(await Bun.file(src).arrayBuffer()), basename(src)) as ReturnType<typeof parseDocxToMarkdown> & { warnings?: string[] }) : null;
 			if (disposed || workspace !== ws || ws.closed) return null;
 
+			// Only extract raster images matching IMAGE_TYPES — never write raw untrusted `.svg` payloads to disk (C3-D2).
 			const DATA_SRC_RE =
-				/(\bsrc\s*=\s*)(?:"data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,([^"]+)"|'data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,([^']+)'|data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,([^\s>]+))/i;
+				/(\bsrc\s*=\s*)(?:"data:image\/(png|jpeg|jpg|gif|webp);base64,([^"]+)"|'data:image\/(png|jpeg|jpg|gif|webp);base64,([^']+)'|data:image\/(png|jpeg|jpg|gif|webp);base64,([^\s>]+))/i;
 			const rawText = kind === "docx" ? "" : decode(new Uint8Array(await Bun.file(src).arrayBuffer())).text;
 			if (disposed || workspace !== ws || ws.closed) return null;
 
@@ -2007,34 +2107,13 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				}
 				if (mode === "copy") {
 					destPath = reserveUniquePath(destDir, rawStem, ".md");
-				} else if (mode === "overwrite") {
-					ws.assertWritable(baseDestPath, "write");
-					let prevText: string | null = null;
-					try {
-						const before = await ws.read(baseDestPath);
-						if (disposed || workspace !== ws || ws.closed) return null;
-						if (!before.binary) prevText = before.text;
-					} catch (e: any) {
-						if (disposed || workspace !== ws || ws.closed) return null;
-						if (e?.code !== "ENOENT") throw new Error(copyNotKept(basename(baseDestPath), String(e?.message ?? e)));
-					}
-					if (prevText !== null) {
-						// Fail closed if pre-overwrite safety snapshot cannot be written (ADR 0009, 0021; C3-D4, C3-D12).
-						ws.assertWritable(baseDestPath, "write");
-						try {
-							await historyFor(ws, baseDestPath).keep(baseDestPath, prevText, undefined, "import");
-						} catch (e: any) {
-							throw new Error(copyNotKept(basename(baseDestPath), String(e?.message ?? e)));
-						}
-						keptOverwriteHistory = true;
-					}
 				}
 			}
 			if (disposed || workspace !== ws || ws.closed) return null;
 
 			const savedImages: string[] = [];
 			const reservedImgs = new Set<string>();
-			try {
+			const runImportBody = async (writeTarget: (text: string) => Promise<unknown>) => {
 				if (docx) {
 					const parsed = docx;
 					let md = parsed.markdown;
@@ -2043,9 +2122,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 						if (disposed || workspace !== ws || ws.closed) return null;
 						for (const img of parsed.images) {
 							if (disposed || workspace !== ws || ws.closed) return null;
-							const safeImg = `${rawStem}-${img.name.replace(/[^A-Za-z0-9._-]+/g, "-")}`;
-							const imgExt = extname(safeImg);
-							const imgStem = imgExt ? safeImg.slice(0, -imgExt.length) : safeImg;
+							const cleanImgBase = img.name.replace(/[\x00-\x1f\x7f]/g, "").replace(/[^A-Za-z0-9._-]+/g, "-");
+							const imgExt = extname(cleanImgBase);
+							const cleanImgStem = sanitizeImportStem(imgExt ? cleanImgBase.slice(0, -imgExt.length) : cleanImgBase, "image", 64);
+							const imgStem = sanitizeImportStem(`${imgPrefix}-${cleanImgStem}`, "image", 140);
 							const imgPath = reserveUniquePath(targetAttachDir, imgStem, imgExt, reservedImgs);
 							const finalName = basename(imgPath);
 							await ws.writeBytes(imgPath, img.bytes);
@@ -2056,10 +2136,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					}
 					if (disposed || workspace !== ws || ws.closed) return null;
 					ws.assertWritable(destPath, "write");
-					await ws.write(destPath, md.endsWith("\n") ? md : `${md}\n`);
-					emitPeerFileChanged(ws, destPath, ...savedImages);
-					if (keptOverwriteHistory) emitPeerHistoryChanged(ws, baseDestPath);
-					return { path: destPath, images: savedImages, kind: "docx", ...(parsed.warnings?.length ? { warnings: parsed.warnings } : {}) };
+					await writeTarget(md.endsWith("\n") ? md : `${md}\n`);
+					return { path: destPath, images: savedImages, kind: "docx" as const, ...(parsed.warnings?.length ? { warnings: parsed.warnings } : {}) };
 				}
 
 				if (kind === "html") {
@@ -2069,7 +2147,6 @@ export function createBackend(host: Host, initial?: string | string[]) {
 						jpg: ".jpg",
 						gif: ".gif",
 						webp: ".webp",
-						"svg+xml": ".svg",
 					};
 					let rewritten = "";
 					let lastIdx = 0;
@@ -2089,7 +2166,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 							const subtype = (srcMatch[2] ?? srcMatch[4] ?? srcMatch[6] ?? "png").toLowerCase();
 							const b64 = (srcMatch[3] ?? srcMatch[5] ?? srcMatch[7] ?? "").replace(/\s+/g, "");
 							const imgExt = EXT_MAP[subtype] ?? ".png";
-							const imgPath = reserveUniquePath(targetAttachDir, `${rawStem}-image-${++imgIdx}`, imgExt, reservedImgs);
+							const imgPath = reserveUniquePath(targetAttachDir, sanitizeImportStem(`${imgPrefix}-image-${++imgIdx}`, "image", 140), imgExt, reservedImgs);
 							const imgBytes = decodeBase64Capped(b64, IMPORT_MAX_BYTES, basename(imgPath));
 							await ws.writeBytes(imgPath, imgBytes);
 							if (disposed || workspace !== ws || ws.closed) return null;
@@ -2106,17 +2183,56 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					const md = htmlToMarkdown(rewritten);
 					if (disposed || workspace !== ws || ws.closed) return null;
 					ws.assertWritable(destPath, "write");
-					await ws.write(destPath, md.endsWith("\n") ? md : `${md}\n`);
-					emitPeerFileChanged(ws, destPath, ...savedImages);
-					if (keptOverwriteHistory) emitPeerHistoryChanged(ws, baseDestPath);
-					return { path: destPath, images: savedImages, kind: "html" };
+					await writeTarget(md.endsWith("\n") ? md : `${md}\n`);
+					return { path: destPath, images: savedImages, kind: "html" as const };
 				}
 				if (disposed || workspace !== ws || ws.closed) return null;
 				ws.assertWritable(destPath, "write");
-				await ws.write(destPath, rawText.endsWith("\n") ? rawText : `${rawText}\n`);
-				emitPeerFileChanged(ws, destPath);
+				await writeTarget(rawText.endsWith("\n") ? rawText : `${rawText}\n`);
+				return { path: destPath, images: [] as string[], kind: "md" as const };
+			};
+
+			try {
+				let res: { path: string; images: string[]; kind: "docx" | "html" | "md"; warnings?: string[] } | null;
+				if (mode === "overwrite") {
+					// Serialize overwrite read -> pre-overwrite history snapshot -> write under `ws.alone` (zero TOCTOU; C3-D6).
+					res = await ws.alone(
+						baseDestPath,
+						async (write) => {
+							if (disposed || workspace !== ws || ws.closed) return null;
+							if (pathTaken(baseDestPath)) {
+								ws.assertWritable(baseDestPath, "write");
+								let prevText: string | null = null;
+								try {
+									const before = await ws.read(baseDestPath);
+									if (disposed || workspace !== ws || ws.closed) return null;
+									if (!before.binary) prevText = before.text;
+								} catch (e: any) {
+									if (disposed || workspace !== ws || ws.closed) return null;
+									if (e?.code !== "ENOENT") throw new Error(copyNotKept(basename(baseDestPath), String(e?.message ?? e)));
+								}
+								if (prevText !== null) {
+									// Fail closed if pre-overwrite safety snapshot cannot be written (ADR 0009, 0021; C3-D4, C3-D12).
+									ws.assertWritable(baseDestPath, "write");
+									try {
+										await historyFor(ws, baseDestPath).keep(baseDestPath, prevText, undefined, "import");
+									} catch (e: any) {
+										throw new Error(copyNotKept(basename(baseDestPath), String(e?.message ?? e)));
+									}
+									keptOverwriteHistory = true;
+								}
+							}
+							return runImportBody((text) => write(text));
+						},
+						"write",
+					);
+				} else {
+					res = await runImportBody((text) => ws.write(destPath, text));
+				}
+				if (!res) return null;
+				emitPeerFileChanged(ws, destPath, ...savedImages);
 				if (keptOverwriteHistory) emitPeerHistoryChanged(ws, baseDestPath);
-				return { path: destPath, images: [], kind: "md" };
+				return res;
 			} catch (writeErr) {
 				if (keptOverwriteHistory) emitPeerHistoryChanged(ws, baseDestPath);
 				throw writeErr;
@@ -2144,7 +2260,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				return ws.assertWritable(join(destOwnerRoot, "docs", "attachments"));
 			};
 			const ext = extname(request.fileName);
-			const rawStem = basename(request.fileName, ext).replace(/[\\/:*?"<>|]+/g, "-").trim() || "imported";
+			const rawStem = sanitizeImportStem(basename(request.fileName, ext), "imported", 120);
+			const imgPrefix = sanitizeImportStem(rawStem, "imported", 64);
 			const baseDestPath = ws.assertWritable(join(destDir, `${rawStem}.md`));
 			const mode = request.onConflict ?? "copy";
 
@@ -2172,43 +2289,23 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				}
 				if (mode === "copy") {
 					destPath = reserveUniquePath(destDir, rawStem, ".md");
-				} else if (mode === "overwrite") {
-					ws.assertWritable(baseDestPath, "write");
-					let prevText: string | null = null;
-					try {
-						const before = await ws.read(baseDestPath);
-						if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
-						if (!before.binary) prevText = before.text;
-					} catch (e: any) {
-						if (disposed || workspace !== ws || ws.closed) throw e;
-						if (e?.code !== "ENOENT") throw new Error(copyNotKept(basename(baseDestPath), String(e?.message ?? e)));
-					}
-					if (prevText !== null) {
-						// Fail closed if pre-overwrite safety snapshot cannot be written (ADR 0009, 0021; C3-D4, C3-D12).
-						ws.assertWritable(baseDestPath, "write");
-						try {
-							await historyFor(ws, baseDestPath).keep(baseDestPath, prevText, undefined, "import");
-						} catch (e: any) {
-							throw new Error(copyNotKept(basename(baseDestPath), String(e?.message ?? e)));
-						}
-						keptOverwriteHistory = true;
-					}
 				}
 			}
 			if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
 
-			let md = parsed.markdown;
 			const savedImages: string[] = [];
 			const reservedImgs = new Set<string>();
-			try {
+			const runDocxBody = async (writeTarget: (text: string) => Promise<unknown>) => {
+				let md = parsed.markdown;
 				if (parsed.images.length) {
 					const targetAttachDir = attachDir ?? (await resolveAttachDir());
 					if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
 					for (const img of parsed.images) {
 						if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
-						const safeImg = `${rawStem}-${img.name.replace(/[^A-Za-z0-9._-]+/g, "-")}`;
-						const imgExt = extname(safeImg);
-						const imgStem = imgExt ? safeImg.slice(0, -imgExt.length) : safeImg;
+						const cleanImgBase = img.name.replace(/[\x00-\x1f\x7f]/g, "").replace(/[^A-Za-z0-9._-]+/g, "-");
+						const imgExt = extname(cleanImgBase);
+						const cleanImgStem = sanitizeImportStem(imgExt ? cleanImgBase.slice(0, -imgExt.length) : cleanImgBase, "image", 64);
+						const imgStem = sanitizeImportStem(`${imgPrefix}-${cleanImgStem}`, "image", 140);
 						const imgPath = reserveUniquePath(targetAttachDir, imgStem, imgExt, reservedImgs);
 						const finalName = basename(imgPath);
 						await ws.writeBytes(imgPath, img.bytes);
@@ -2219,10 +2316,50 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				}
 				if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
 				ws.assertWritable(destPath, "write");
-				await ws.write(destPath, md.endsWith("\n") ? md : `${md}\n`);
+				await writeTarget(md.endsWith("\n") ? md : `${md}\n`);
+				return { path: destPath, images: savedImages, ...(parsed.warnings?.length ? { warnings: parsed.warnings } : {}) };
+			};
+
+			try {
+				let res: { path: string; images: string[]; warnings?: string[] };
+				if (mode === "overwrite") {
+					// Serialize overwrite read -> pre-overwrite history snapshot -> write under `ws.alone` (zero TOCTOU; C3-D6).
+					res = await ws.alone(
+						baseDestPath,
+						async (write) => {
+							if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
+							if (pathTaken(baseDestPath)) {
+								ws.assertWritable(baseDestPath, "write");
+								let prevText: string | null = null;
+								try {
+									const before = await ws.read(baseDestPath);
+									if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
+									if (!before.binary) prevText = before.text;
+								} catch (e: any) {
+									if (disposed || workspace !== ws || ws.closed) throw e;
+									if (e?.code !== "ENOENT") throw new Error(copyNotKept(basename(baseDestPath), String(e?.message ?? e)));
+								}
+								if (prevText !== null) {
+									// Fail closed if pre-overwrite safety snapshot cannot be written (ADR 0009, 0021; C3-D4, C3-D12).
+									ws.assertWritable(baseDestPath, "write");
+									try {
+										await historyFor(ws, baseDestPath).keep(baseDestPath, prevText, undefined, "import");
+									} catch (e: any) {
+										throw new Error(copyNotKept(basename(baseDestPath), String(e?.message ?? e)));
+									}
+									keptOverwriteHistory = true;
+								}
+							}
+							return runDocxBody((text) => write(text));
+						},
+						"write",
+					);
+				} else {
+					res = await runDocxBody((text) => ws.write(destPath, text));
+				}
 				emitPeerFileChanged(ws, destPath, ...savedImages);
 				if (keptOverwriteHistory) emitPeerHistoryChanged(ws, baseDestPath);
-				return { path: destPath, images: savedImages, ...(parsed.warnings?.length ? { warnings: parsed.warnings } : {}) };
+				return res;
 			} catch (writeErr) {
 				if (keptOverwriteHistory) emitPeerHistoryChanged(ws, baseDestPath);
 				throw writeErr;
@@ -2240,6 +2377,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		formatDocument: (request) => formatDocument(request, workspace?.findOwner(request.path)?.path ?? workspace?.root ?? null),
 		linksTo: async (path) => {
 			const ws = need();
+			if (ws.closed) return [];
 			// Scan every workspace folder containing `path` (Primary first) so nested roots
 			// never blind rename link-following to links in Primary README, plans, schema, or code.
 			const containing = ws.folders.filter((folder) => {
@@ -2253,12 +2391,15 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const rootsToScan = containing.length
 				? [...containing.filter((f) => f === ws.primary), ...containing.filter((f) => f !== ws.primary)]
 				: [ws.primary];
-			if (rootsToScan.length === 1) return linksTo(rootsToScan[0]!.files, path);
 			const out: LinkTo[] = [];
 			const seen = new Set<string>();
 			for (const folder of rootsToScan) {
-				if (disposed || workspace !== ws) break;
-				for (const hit of await linksTo(folder.files, path)) {
+				if (disposed || workspace !== ws || ws.closed) return [];
+				if (!ws.folders.includes(folder)) continue;
+				const hits = await linksTo(folder.files, path);
+				if (disposed || workspace !== ws || ws.closed) return [];
+				if (!ws.folders.includes(folder)) continue;
+				for (const hit of hits) {
 					const k = `${fileKey(hit.path)}:${hit.line}:${hit.column}:${hit.kind ?? "markdown"}:${hit.href}`;
 					if (seen.has(k)) continue;
 					seen.add(k);
@@ -2276,7 +2417,27 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			// Report only paths still confined to the workspace (never echo anything outside it).
 			return { repos: scan.repos.filter((p) => ws.findOwner(p) !== null), truncated: scan.truncated };
 		},
-		namesIn: async () => namesIn(need().primary.files),
+		namesIn: async () => {
+			const ws = need();
+			if (ws.closed) return [];
+			const folders = [ws.primary, ...ws.folders.filter((f) => f !== ws.primary)];
+			const out: NameIn[] = [];
+			const seen = new Set<string>();
+			for (const folder of folders) {
+				if (disposed || workspace !== ws || ws.closed) return [];
+				if (!ws.folders.includes(folder)) continue;
+				const hits = await namesIn(folder.files);
+				if (disposed || workspace !== ws || ws.closed) return [];
+				if (!ws.folders.includes(folder)) continue;
+				for (const hit of hits) {
+					const k = `${fileKey(hit.path)}:${hit.line}:${hit.column}:${hit.name}`;
+					if (seen.has(k)) continue;
+					seen.add(k);
+					out.push(hit);
+				}
+			}
+			return out;
+		},
 		settings: (folderRoot) => settings.load(folderRoot),
 		saveSettings: async (scope, patch, folderRoot) => {
 			const res = await settings.save(scope, patch, folderRoot);
@@ -2352,14 +2513,22 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		// An export is read from where the person says it is: a download is not in the project's folder.
 		pickExport: async () => {
 			const path = await host.pick("file", EXPORT_TYPES);
-			return path ? { path, text: await readExport(path) } : null;
+			if (!path) return null;
+			if (restricted()) {
+				need().assertNotGitMetadata(path, "read");
+			} else if (isAbsolute(path) && workspace?.findOwner(path)) {
+				workspace.assertNotGitMetadata(path, "read");
+			}
+			return { path, text: await readExport(path) };
 		},
 		readExport: async (path) => {
+			let cleaned = path.trim().replace(/^(["'])(.*)\1$/, "$2");
+			if (/^~[\\/]/.test(cleaned)) cleaned = join(homedir(), cleaned.slice(2));
 			if (restricted()) {
-				let cleaned = path.trim().replace(/^(["'])(.*)\1$/, "$2");
-				if (/^~[\\/]/.test(cleaned)) cleaned = join(homedir(), cleaned.slice(2));
 				if (!isAbsolute(cleaned)) throw new Error(`${path} is not a whole path.`);
-				need().inside(cleaned);
+				need().assertNotGitMetadata(cleaned, "read");
+			} else if (isAbsolute(cleaned) && workspace?.findOwner(cleaned)) {
+				workspace.assertNotGitMetadata(cleaned, "read");
 			}
 			return readExport(path);
 		},

@@ -81,6 +81,13 @@ function stripInlineComment(raw: string): string {
 const TEMPLATE_HEADER_RE = /^\s*<!--\s*template\b[\s\S]*?-->\s*$/i;
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/** JS prototype keys refused in frontmatter parsing and mutation helpers to prevent prototype pollution (MD-C3-D2). */
+export const RESERVED_FRONT_MATTER_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
+export function isReservedFrontMatterKey(key: string): boolean {
+	return RESERVED_FRONT_MATTER_KEYS.has(key.trim().toLowerCase());
+}
+
 /**
  * A value between double quotes, as JSON writes a string, with the two separator characters JSON leaves as they
  * are (U+2028, U+2029) written as escapes. They end a line for a regular expression's dot and for older YAML
@@ -137,13 +144,13 @@ export function leadingTemplateLines(lines: readonly string[]): number {
 }
 
 export function frontMatter(text: string): FrontMatter {
-	const none = { values: {}, lines: 0, body: text };
+	const none = { values: Object.create(null) as Record<string, string | string[]>, lines: 0, body: text };
 	const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
 	const start = leadingTemplateLines(lines);
 	if (lines[start]?.trim() !== "---") return none;
 	const end = lines.findIndex((line, i) => i > start && /^(---|\.\.\.)\s*$/.test(line));
 	if (end < 0) return none;
-	const values: Record<string, string | string[]> = {};
+	const values: Record<string, string | string[]> = Object.create(null);
 	let listKey = "";
 	for (const line of lines.slice(start + 1, end)) {
 		if (!line.trim() || line.trim().startsWith("#")) continue;
@@ -156,8 +163,9 @@ export function frontMatter(text: string): FrontMatter {
 		const pair = /^([A-Za-z0-9_-]+)\s*:\s*([^\r\n]*)$/.exec(line);
 		if (!pair) continue;
 		const key = pair[1]!.toLowerCase();
-		const value = stripInlineComment(pair[2]!);
 		listKey = "";
+		if (isReservedFrontMatterKey(key)) continue;
+		const value = stripInlineComment(pair[2]!);
 		if (!value) {
 			values[key] = [];
 			listKey = key;
@@ -170,9 +178,10 @@ export function frontMatter(text: string): FrontMatter {
 }
 
 /** A value as one string: a list's items joined. */
-export const one = (value: string | string[] | undefined) => (Array.isArray(value) ? value.join(", ") : (value ?? "")).trim();
+export const one = (value: string | string[] | undefined) => (Array.isArray(value) ? value.join(", ") : typeof value === "string" ? value : "").trim();
 /** A value as a list: one value is a list of one, and "a, b" is two. */
-export const many = (value: string | string[] | undefined) => (Array.isArray(value) ? value : (value ?? "").split(",")).map((v) => v.trim()).filter(Boolean);
+export const many = (value: string | string[] | undefined) =>
+	(Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : []).map((v) => v.trim()).filter(Boolean);
 
 /**
  * Markdown as the words it says: a link as its text, emphasis without its
@@ -281,10 +290,14 @@ function isSingleQuotedScalar(raw: string): boolean {
 
 /** Reads a frontmatter list key without splitting a single quoted scalar that contains a comma. */
 function readFrontMatterListValues(text: string, key: string): string[] {
+	const lowerKey = key.toLowerCase();
+	if (isReservedFrontMatterKey(lowerKey)) return [];
 	const fm = frontMatter(text);
-	const val = fm.values[key.toLowerCase()];
+	if (!Object.hasOwn(fm.values, lowerKey)) return [];
+	const val = fm.values[lowerKey];
 	if (val === undefined) return [];
 	if (Array.isArray(val)) return val.map((v) => v.trim()).filter(Boolean);
+	if (typeof val !== "string") return [];
 	const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
 	const openIdx = leadingTemplateLines(lines);
 	const close = lines[openIdx]?.trim() === "---" ? lines.findIndex((line, i) => i > openIdx && /^(---|\.\.\.)\s*$/.test(line)) : -1;
@@ -378,6 +391,7 @@ function valueExtent(lines: readonly { text: string }[], at: number, close: numb
 }
 
 function writeFrontMatterRaw(text: string, key: string, serializedVal: string): string | null {
+	if (isReservedFrontMatterKey(key)) return null;
 	const eol = text.includes("\r\n") ? "\r\n" : "\n";
 	// Each line with where it is in the text: only the one line is rewritten, so every other line keeps its own end.
 	const lines: { text: string; start: number; end: number }[] = [];
@@ -443,6 +457,7 @@ export function withFrontMatter(text: string, key: string, value: string): strin
  * lays out over several lines, and a block whose opening `---` is never closed.
  */
 export function frontMatterRefusal(text: string, field: string): string {
+	if (isReservedFrontMatterKey(field)) return `"${field}" is a reserved key name and cannot be used as a property.`;
 	return frontMatter(text).lines ? `its ${field}: is written over several lines. Change it in the text.` : "its front matter is not closed (no closing ---). Close it in the text.";
 }
 
@@ -454,6 +469,7 @@ export function frontMatterRefusal(text: string, field: string): string {
  * that run on) is left alone: null says the item could not be added.
  */
 export function addToFrontMatterList(text: string, key: string, item: string): string | null {
+	if (isReservedFrontMatterKey(key)) return null;
 	const wanted = item.trim();
 	if (!wanted) return text;
 	const existing = readFrontMatterListValues(text, key);
@@ -495,6 +511,7 @@ export function addToFrontMatterList(text: string, key: string, item: string): s
  * not a plain dash list: it cannot be edited a line at a time.
  */
 export function removeFromFrontMatterList(text: string, key: string, item: string): string | null {
+	if (isReservedFrontMatterKey(key)) return null;
 	const target = item.trim().toLowerCase();
 	if (!target) return text;
 	const fm = frontMatter(text);
@@ -557,6 +574,7 @@ export function removeFromFrontMatterList(text: string, key: string, item: strin
  * Null when the value runs over several lines and is not a plain dash list.
  */
 export function replaceInFrontMatterList(text: string, key: string, oldItem: string, newItem: string): string | null {
+	if (isReservedFrontMatterKey(key)) return null;
 	const target = oldItem.trim().toLowerCase();
 	const next = newItem.trim();
 	if (!target || !next) return text;

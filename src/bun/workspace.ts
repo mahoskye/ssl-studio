@@ -924,36 +924,55 @@ export class WorkspaceFiles {
 		});
 	}
 
-	/** A picture's bytes, to be shown. Only what is a picture by its name, and not one too large to send. */
-	async image(path: string) {
+	/** A picture's bytes, to be shown. Only what is a picture by its name, confined, non-`.git`, and not too large to send. */
+	async image(path: string, check?: () => void) {
+		check?.();
 		const full = this.inside(path);
+		if (isGitMetadataPath(this.root, this.realRoot, full)) {
+			throw new Error("cannot read Git repository metadata (.git)");
+		}
 		const type = imageType(full);
 		if (!type) throw new Error(`${relative(this.root, full)} is not a picture this can show.`);
 		const st = statSync(full);
 		if (!st.isFile()) throw new Error(`${relative(this.root, full)} is not a file.`);
 		if (st.size > IMAGE_MAX_BYTES) throw new Error(`${relative(this.root, full)} is ${sizeText(st.size)}: too large to show here (the most is ${sizeText(IMAGE_MAX_BYTES)}).`);
-		return { type, base64: Buffer.from(await Bun.file(full).arrayBuffer()).toString("base64") };
+		const bytes = Buffer.from(await Bun.file(full).arrayBuffer());
+		check?.();
+		return { type, base64: bytes.toString("base64") };
 	}
 
-	/** Saves a pasted or dropped picture inside the workspace atomically, refusing non-image extensions or oversized payloads. */
+	/** Saves a pasted or dropped picture inside the workspace atomically, refusing non-image extensions, `.git`, invalid base64, or oversized payloads. */
 	async writeImage(path: string, base64: string, check?: () => void) {
 		const full = this.inside(path);
+		if (isGitMetadataPath(this.root, this.realRoot, full)) {
+			throw new Error("cannot write Git repository metadata (.git)");
+		}
 		if (!imageType(full)) throw new Error(`${relative(this.root, full)} is not a supported image format.`);
 		const maxB64 = Math.ceil((IMAGE_MAX_BYTES * 4) / 3) + 4;
 		if (base64.length > maxB64 * 2) {
 			throw new Error(`${relative(this.root, full)} is too large to save (the most is ${sizeText(IMAGE_MAX_BYTES)}).`);
 		}
 		const compact = /\s/.test(base64) ? base64.replace(/\s+/g, "") : base64;
+		if (!compact.length) {
+			throw new Error(`${relative(this.root, full)} image payload is empty.`);
+		}
+		if (compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+			throw new Error(`${relative(this.root, full)} image payload is not valid base64.`);
+		}
 		const pad = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
 		const estimated = Math.floor((compact.length * 3) / 4) - pad;
 		if (estimated > IMAGE_MAX_BYTES) {
 			throw new Error(`${relative(this.root, full)} is ${sizeText(estimated)}: too large to save (the most is ${sizeText(IMAGE_MAX_BYTES)}).`);
 		}
 		const bytes = Buffer.from(compact, "base64");
+		if (!bytes.length) throw new Error(`${relative(this.root, full)} image payload is empty.`);
 		if (bytes.length > IMAGE_MAX_BYTES) throw new Error(`${relative(this.root, full)} is ${sizeText(bytes.length)}: too large to save (the most is ${sizeText(IMAGE_MAX_BYTES)}).`);
 		return writes.run(fileKey(full), async () => {
 			check?.();
 			this.inside(full);
+			if (isGitMetadataPath(this.root, this.realRoot, full)) {
+				throw new Error("cannot write Git repository metadata (.git)");
+			}
 			await this.atomicWriteFile(full, bytes, undefined, check);
 			return { path: full, size: bytes.length };
 		});

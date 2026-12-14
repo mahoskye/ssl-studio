@@ -1,7 +1,7 @@
 // View, behavioral, real Solid 2.0.3 createRoot mounted, 27-theme WCAG AA contrast,
 // multi-root, read-only, async-race, and public hygiene assurance tests for
 // CSV Registries & Table Editor (docs/features/csv-registries-and-table-editor.md).
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
@@ -53,9 +53,11 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 		expect(settledBlock).toMatch(/scopeTouched/);
 		expect(settledBlock).toContain("workspaceKey()");
 
-		const saveBlock = extractFnBody(fmtSrc, "const save = async () => {", 1100);
-		expect(saveBlock).toMatch(/const\s+saved\s*=\s*await\s+saveSetting\(/);
-		expect(saveBlock).toMatch(/if\s*\(\s*!mounted\s*\|\|\s*!saved\s*\)\s*return/);
+		const saveCfgBlock = extractFnBody(fmtSrc, "export async function saveCsvFormatConfig(", 1200);
+		expect(saveCfgBlock).toMatch(/const\s+saved\s*=\s*await\s+saveSetting\(/);
+		expect(saveCfgBlock).toMatch(/if\s*\(\s*!opts\.isMounted\(\)\s*\|\|\s*!saved\s*\)\s*return/);
+		const saveBlock = extractFnBody(fmtSrc, "const save = async () => {", 500);
+		expect(saveBlock).toContain("saveCsvFormatConfig(");
 
 		const footBlock = extractFnBody(fmtSrc, '<div class="csv-fmt-foot">', 900);
 		expect(footBlock).toMatch(/disabled=\{workspaceReadOnly\(\)\}/);
@@ -624,6 +626,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 			clear: () => memStorage.clear(),
 		};
 		(globalThis as any).location = loc;
+		const winListeners = new Map<string, Set<EventListener>>();
 		(globalThis as any).window = {
 			Error,
 			Map,
@@ -631,8 +634,21 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 			innerWidth: 1280,
 			innerHeight: 900,
 			location: loc,
-			addEventListener() {},
-			removeEventListener() {},
+			addEventListener(type: string, fn: EventListener) {
+				let set = winListeners.get(type);
+				if (!set) {
+					set = new Set();
+					winListeners.set(type, set);
+				}
+				set.add(fn);
+			},
+			removeEventListener(type: string, fn: EventListener) {
+				winListeners.get(type)?.delete(fn);
+			},
+			dispatchEvent(ev: Event) {
+				for (const fn of [...(winListeners.get(ev.type) ?? [])]) fn(ev);
+				return !ev.defaultPrevented;
+			},
 			getSelection: () => null,
 			open: () => null,
 			matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
@@ -858,6 +874,23 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		prevSettings = structuredClone(snapshot(stateMod.state).settings);
 	});
 
+	const trackedDisposers: Array<() => void> = [];
+	function trackRoot<T>(fn: (dispose: () => void) => T): { value: T; dispose: () => void } {
+		let dispose!: () => void;
+		let disposed = false;
+		const safeDispose = () => {
+			if (disposed) return;
+			disposed = true;
+			dispose();
+		};
+		const value = createRoot((d) => {
+			dispose = d;
+			trackedDisposers.push(safeDispose);
+			return fn(safeDispose);
+		});
+		return { value, dispose: safeDispose };
+	}
+
 	beforeEach(() => {
 		if (activeOverlay) finishDialog(null);
 		memStorage.clear();
@@ -876,6 +909,16 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 			s.messages = [];
 			s.treeVersion = 0;
 		});
+		flush();
+	});
+
+	afterEach(() => {
+		while (trackedDisposers.length) {
+			try {
+				trackedDisposers.pop()?.();
+			} catch {}
+		}
+		if (activeOverlay) finishDialog(null);
 		flush();
 	});
 
@@ -1235,14 +1278,10 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				flush();
 				const diags = await captureSolidDiagnostics(async () => {
 					deferFiles = true;
-					let disposeTv!: () => void;
-					createRoot((d) => {
-						disposeTv = d;
-						tableMod.TableView({ path: filesCsvPath, group: 0 });
-					});
+					const tvMount = trackRoot(() => tableMod.TableView({ path: filesCsvPath, group: 0 }));
 					flush();
 					await new Promise((r) => setTimeout(r, 20));
-					disposeTv();
+					tvMount.dispose();
 					filesDeferred?.resolve([join(rootA, "src", "a.ssl")]);
 					filesDeferred = null;
 					await new Promise((r) => setTimeout(r, 20));
@@ -1251,14 +1290,12 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 					// 3. Mounted CsvFormatDialog unmounted / workspace switched while backend.settings() is pending
 					deferSettings = true;
 					let closeCount = 0;
-					let disposeDlg!: () => void;
-					createRoot((d) => {
-						disposeDlg = d;
+					const dlgMount = trackRoot(() =>
 						fmtDialogMod.CsvFormatDialog({
 							table: parseCsv("path,status\nsrc/a.ssl,active\n"),
 							onClose: () => { closeCount++; },
-						});
-					});
+						}),
+					);
 					flush();
 					await new Promise((r) => setTimeout(r, 20));
 					stateMod.setState((s) => { s.workspace = wsAC; });
@@ -1266,7 +1303,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 					settingsDeferred?.resolve({ user: {}, workspace: { csvTable: DEFAULT_CSV_TABLE_CONFIG }, effective: structuredClone(DEFAULT_SETTINGS) });
 					settingsDeferred = null;
 					await new Promise((r) => setTimeout(r, 20));
-					disposeDlg();
+					dlgMount.dispose();
 					expect(closeCount).toBe(0);
 				});
 				expect(diags).toEqual([]);
@@ -1474,24 +1511,16 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		const path2 = join("/ws", "b.csv");
 		stateMod.documents.set(stateMod.canonical(path1), { path: path1, model: makeFakeModel("a,b\n1,2\n"), mtime: 1, savedVersion: 1, binary: false } as any);
 		stateMod.documents.set(stateMod.canonical(path2), { path: path2, model: makeFakeModel("x,y\n3,4\n"), mtime: 1, savedVersion: 1, binary: false } as any);
-		let d1!: () => void;
-		let d2!: () => void;
-		createRoot((d) => {
-			d1 = d;
-			tableMod.TableView({ path: path1, group: 0 });
-		});
+		const m1 = trackRoot(() => tableMod.TableView({ path: path1, group: 0 }));
 		flush();
-		createRoot((d) => {
-			d2 = d;
-			tableMod.TableView({ path: path2, group: 0 });
-		});
+		const m2 = trackRoot(() => tableMod.TableView({ path: path2, group: 0 }));
 		flush();
-		d1();
+		m1.dispose();
 		flush();
 		expect(liveBridgeMod.hasTableFind()).toBe(true);
 		expect(liveBridgeMod.openTableFind(false)).toBe(true);
 		expect(liveBridgeMod.jumpToTableColumn(1)).toBe(true);
-		d2();
+		m2.dispose();
 		flush();
 		expect(liveBridgeMod.hasTableFind()).toBe(false);
 	});
@@ -1529,15 +1558,11 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		const csvPath = join("/ws", "disposed.csv");
 		const model = makeFakeModel("id,status\nEQ-01,active\n", "csv");
 		stateMod.documents.set(stateMod.canonical(csvPath), { path: csvPath, model, mtime: 1, savedVersion: 1, binary: false } as any);
-		let dispose!: () => void;
-		createRoot((d) => {
-			dispose = d;
-			tableMod.TableView({ path: csvPath, group: 0 });
-		});
+		const mounted = trackRoot(() => tableMod.TableView({ path: csvPath, group: 0 }));
 		flush();
 		model.dispose();
 		expect(() => liveBridgeMod.openTableFind(false)).not.toThrow();
-		expect(() => dispose()).not.toThrow();
+		expect(() => mounted.dispose()).not.toThrow();
 	});
 
 	test("[C2-D8][REQ-16][CTR-11] isPrimaryDatabaseRegistryPath uses longest-prefix folder ownership so nested Secondary inside Primary is never misclassified as Primary", () => {
@@ -1618,26 +1643,16 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 
 		const diags = await captureSolidDiagnostics(() => {
 			for (const [idx, p] of [csvA, tabRo, tsvSec].entries()) {
-				let dispose!: () => void;
-				createRoot((d) => {
-					dispose = d;
-					tableMod.TableView({ path: p, group: idx });
-				});
+				const m = trackRoot(() => tableMod.TableView({ path: p, group: idx }));
 				flush();
-				dispose();
+				m.dispose();
 				flush();
 			}
 			const sampleTable = parseCsv("object,status\nSAMPLES,active\nBATCHES,done\n");
-			let dFmt!: () => void;
-			createRoot((d) => {
-				dFmt = d;
-				fmtDialogMod.CsvFormatDialog({ table: sampleTable, initialColumn: "status", onClose() {} });
-			});
+			const mFmt = trackRoot(() => fmtDialogMod.CsvFormatDialog({ table: sampleTable, initialColumn: "status", onClose() {} }));
 			flush();
-			dFmt();
-			let dChk!: () => void;
-			createRoot((d) => {
-				dChk = d;
+			mFmt.dispose();
+			const mChk = trackRoot(() =>
 				chkDialogMod.CsvCodeCheckDialog({
 					table: sampleTable,
 					filteredRows: sampleTable.rows,
@@ -1647,10 +1662,10 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 					defaultExclude: "docs/**",
 					onRun() {},
 					onClose() {},
-				});
-			});
+				}),
+			);
 			flush();
-			dChk();
+			mChk.dispose();
 		});
 		expect(diags).toEqual([]);
 
@@ -1716,16 +1731,450 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				language: "csv",
 			});
 			flush();
-			let disposeRev!: () => void;
-			createRoot((d) => {
-				disposeRev = d;
-				reviewMod.ReviewView();
-			});
+			const mounted = trackRoot(() => reviewMod.ReviewView());
 			flush();
-			disposeRev();
+			mounted.dispose();
 			reviewMod.closeReview();
 			flush();
 		});
 		expect(diags).toEqual([]);
+	});
+
+	// =========================================================================
+	// Cycle 3 Red->Green Behavioral Ratchets (C3-1, C3-2, C3-3, C3-5..C3-9)
+	// =========================================================================
+
+	test("[C3-1][REQ-04][REQ-05][REQ-09][REQ-10][STATE-02][STATE-08] TableView guards IME composition (isComposing / keyCode 229) across every keydown handler", () => {
+		// 1. Exported IME helper recognizes both standard isComposing and legacy keyCode 229
+		const isIme = (tableMod as any).isImeComposing as ((e: { isComposing?: boolean; keyCode?: number }) => boolean) | undefined;
+		expect(typeof isIme).toBe("function");
+		expect(isIme!({ isComposing: true, keyCode: 13 })).toBe(true);
+		expect(isIme!({ isComposing: false, keyCode: 229 })).toBe(true);
+		expect(isIme!({ isComposing: false, keyCode: 13 })).toBe(false);
+
+		// 2. Every interactive keydown handler in TableView.tsx invokes isImeComposing before acting
+		const tvSrc = readSrc("src/view/editor/TableView.tsx");
+		const keyAnchors = [
+			"const onCellKey = (e: KeyboardEvent,",
+			"const keyToActiveCell = (e: KeyboardEvent): boolean => {",
+			"const onGhostKey = (e: KeyboardEvent,",
+			'placeholder="Find in table…"',
+			'aria-label="Replace with"',
+			'class="table-cell-multiline"',
+			'role="combobox"',
+		];
+		for (const anchor of keyAnchors) {
+			const slice = extractFnBody(tvSrc, anchor, 1800);
+			expect(slice, `Missing isImeComposing guard near: ${anchor}`).toContain("isImeComposing(");
+		}
+		// Window Escape handlers (find/selection + filter popover) also guard IME composition
+		expect(extractFnBody(tvSrc, "const hasSelectionOrFind =", 650)).toContain("isImeComposing(");
+		expect(extractFnBody(tvSrc, "const hasFilterMenu =", 650)).toContain("isImeComposing(");
+	});
+
+	test("[C3-2][REQ-12][REQ-15][REQ-16][REQ-18][CTR-03][CTR-11][STATE-04][STATE-07][ERR-09] same-Primary untitled [A,B]->[A,C] workspaceResetEpoch() aborts in-flight export, badge save, and CsvFormatDialog save without relying on workspaceKey changes", async () => {
+		const rootA = join("/ws", "same-prim-a");
+		const rootB = join("/ws", "same-prim-b");
+		const rootC = join("/ws", "same-prim-c");
+		// Intentionally NO `id` and NO `file` -> workspaceKeyOf returns the EXACT SAME rootA for both!
+		const wsAB: Workspace = {
+			root: rootA,
+			name: "Lab A",
+			folders: [
+				{ path: rootA, name: "Lab A", primary: true },
+				{ path: rootB, name: "Lab B" },
+			],
+		};
+		const wsAC: Workspace = {
+			root: rootA,
+			name: "Lab A",
+			folders: [
+				{ path: rootA, name: "Lab A", primary: true },
+				{ path: rootC, name: "Lab C" },
+			],
+		};
+		expect(stateMod.workspaceKey(wsAB)).toBe(stateMod.workspaceKey(wsAC));
+
+		const srcCsv = join(rootA, "docs", "registries", "files.csv");
+		const writes: string[] = [];
+		const saveCalls: Array<{ scope: string; patch: any }> = [];
+		let deferSettings = false;
+		let deferSaveSettings = false;
+		let settingsDeferred: { resolve: (v: any) => void } | null = null;
+		let saveSettingsDeferred: { resolve: (v: any) => void } | null = null;
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "workspace") return wsAB;
+				if (method === "sizes") return {};
+				if (method === "files") return [];
+				if (method === "recent" || method === "docs" || method === "problems" || method === "themes") return [];
+				if (method === "project") return { docs: "docs", registries: "docs/registries", tickets: "docs/tickets", schema: "schema", plans: "plans" };
+				if (method === "gitStatus") return { branch: "", dirty: false, entries: [] };
+				if (method === "write") {
+					writes.push(String(args[0]));
+					return { mtime: 2 };
+				}
+				if (method === "settings") {
+					if (deferSettings) {
+						deferSettings = false;
+						return new Promise((resolve) => {
+							settingsDeferred = { resolve };
+						});
+					}
+					return { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) };
+				}
+				if (method === "saveSettings") {
+					saveCalls.push({ scope: String(args[0]), patch: args[1] });
+					if (deferSaveSettings) {
+						deferSaveSettings = false;
+						return new Promise((resolve) => {
+							saveSettingsDeferred = { resolve };
+						});
+					}
+					return structuredClone(DEFAULT_SETTINGS);
+				}
+				return null;
+			},
+			async (pushEvent) => {
+				stateMod.setState((s) => {
+					s.workspace = wsAB;
+					s.messages = [];
+				});
+				flush();
+
+				// 1. exportTableRowsToFile suspended mid-ask while untitled [A,B]->[A,C] reset increments workspaceResetEpoch()
+				const expP = tableMod.exportTableRowsToFile({
+					path: srcCsv,
+					owningRoot: rootA,
+					headers: ["id"],
+					bodyRows: [["EQ-1"]],
+					hasHeader: true,
+					hasActiveFilters: false,
+					fmt: "csv",
+					isDisposed: () => false,
+				});
+				expect(await waitForDialog()).toBeTruthy();
+				const epochBefore = stateMod.workspaceResetEpoch();
+				pushEvent("workspaceChanged", { workspace: wsAC, reason: "reset" });
+				await new Promise((r) => setTimeout(r, 30));
+				flush();
+				expect(stateMod.workspaceResetEpoch()).toBeGreaterThan(epochBefore);
+				finishDialog("docs/registries/leaked-epoch.csv");
+				expect(await expP).toBe(false);
+				expect(writes).toHaveLength(0);
+
+				// 2. disableColumnBadgeSetting suspended mid-backend.settings() aborts when workspaceResetEpoch() bumps
+				stateMod.setState((s) => { s.workspace = wsAB; s.messages = []; });
+				flush();
+				deferSettings = true;
+				const badgeP = tableMod.disableColumnBadgeSetting("status", DEFAULT_CSV_TABLE_CONFIG, () => false);
+				await new Promise((r) => setTimeout(r, 20));
+				pushEvent("workspaceChanged", { workspace: wsAC, reason: "reset" });
+				await new Promise((r) => setTimeout(r, 30));
+				flush();
+				settingsDeferred?.resolve({ user: {}, workspace: { csvTable: DEFAULT_CSV_TABLE_CONFIG }, effective: structuredClone(DEFAULT_SETTINGS) });
+				settingsDeferred = null;
+				expect(await badgeP).toBe(false);
+				expect(saveCalls).toHaveLength(0);
+
+				// 3. saveCsvFormatConfig suspended mid-saveSetting aborts without false success toast or closing dialog on epoch bump
+				const saveFmt = (fmtDialogMod as any).saveCsvFormatConfig as
+					| ((opts: { scope: "user" | "workspace"; enabled: boolean; rules: any[]; isMounted: () => boolean; onSuccess: () => void }) => Promise<boolean>)
+					| undefined;
+				expect(typeof saveFmt).toBe("function");
+				let closed = false;
+				stateMod.setState((s) => { s.workspace = wsAB; s.messages = []; });
+				flush();
+				deferSaveSettings = true;
+				const fmtP = saveFmt!({
+					scope: "workspace",
+					enabled: true,
+					rules: [],
+					isMounted: () => true,
+					onSuccess: () => { closed = true; },
+				});
+				await new Promise((r) => setTimeout(r, 20));
+				pushEvent("workspaceChanged", { workspace: wsAC, reason: "reset" });
+				await new Promise((r) => setTimeout(r, 30));
+				flush();
+				saveSettingsDeferred?.resolve(structuredClone(DEFAULT_SETTINGS));
+				saveSettingsDeferred = null;
+				expect(await fmtP).toBe(false);
+				expect(closed).toBe(false);
+				expect(stateMod.state.messages.some((m) => m.text.includes("Saved CSV column formatting"))).toBe(false);
+
+				// 4. Mounted TableView clears pending persist timer, dialogs, active code check & ephemeral state on onWorkspaceFullReset
+				const tvSrc = readSrc("src/view/editor/TableView.tsx");
+				const resetBlock = extractFnBody(tvSrc, "onWorkspaceFullReset(() => {", 1200);
+				expect(resetBlock).toContain("pendingPersist = null");
+				expect(resetBlock).toContain("stopCodeCheck");
+				expect(resetBlock).toContain("setFormatDialog");
+				expect(resetBlock).toContain("setCheckDialog");
+				expect(resetBlock).toContain("setEditingRaw(null)");
+				expect(resetBlock).toContain("cancelActiveDrag?.()");
+				expect(resetBlock).toContain("cancelActiveFillDrag?.()");
+				expect(tvSrc).toContain("workspaceResetEpoch");
+			},
+		);
+	});
+
+	test("[C3-3][REQ-12][KNOB-02] CsvFormatDialog.fromDraft preserves literal __proto__/constructor/toString/hasOwnProperty without prototype pollution", () => {
+		const cfg = fmtDialogMod.fromDraft(true, [
+			{
+				id: 1,
+				columnsText: "prop",
+				fallback: "none",
+				search: "",
+				entries: [
+					{ id: 10, value: "__proto__", tone: "error" },
+					{ id: 11, value: "constructor", tone: "warn" },
+					{ id: 12, value: "toString", tone: "active" },
+					{ id: 13, value: "hasOwnProperty", tone: "done" },
+				],
+			},
+		]);
+		const vals = cfg.rules[0]!.values;
+		expect(Object.getPrototypeOf(vals)).toBe(Object.prototype);
+		expect(Object.hasOwn(vals, "__proto__")).toBe(true);
+		expect(vals["__proto__"]).toBe("error");
+		expect(Object.getOwnPropertyDescriptor(vals, "constructor")?.value).toBe("warn");
+		expect(Object.getOwnPropertyDescriptor(vals, "toString")?.value).toBe("active");
+		expect(Object.getOwnPropertyDescriptor(vals, "hasOwnProperty")?.value).toBe("done");
+	});
+
+	test("[C3-5][REQ-04][REQ-06][CTR-04][CTR-12][STATE-02][ERR-06] live read-only transition or external column removal closes stranded ghost and body cell editors", () => {
+		const shouldClose = (tableMod as any).shouldCloseActiveEditor as
+			| ((ed: { ghost: boolean; row?: number; column: number } | null, ctx: { readOnly: boolean; colCount: number; rowCount: number; hiddenCols: ReadonlySet<number> }) => boolean)
+			| undefined;
+		expect(typeof shouldClose).toBe("function");
+		expect(shouldClose!(null, { readOnly: true, colCount: 2, rowCount: 2, hiddenCols: new Set() })).toBe(false);
+		// Live RO toggle closes BOTH ghost and body editors
+		expect(shouldClose!({ ghost: true, column: 0 }, { readOnly: true, colCount: 2, rowCount: 2, hiddenCols: new Set() })).toBe(true);
+		expect(shouldClose!({ ghost: false, row: 0, column: 0 }, { readOnly: true, colCount: 2, rowCount: 2, hiddenCols: new Set() })).toBe(true);
+		// External column delete closes ghost and body editors past colCount
+		expect(shouldClose!({ ghost: true, column: 2 }, { readOnly: false, colCount: 2, rowCount: 2, hiddenCols: new Set() })).toBe(true);
+		expect(shouldClose!({ ghost: false, row: 0, column: 2 }, { readOnly: false, colCount: 2, rowCount: 2, hiddenCols: new Set() })).toBe(true);
+		// External row delete closes body editor past rowCount, keeps ghost editor alive when column still exists
+		expect(shouldClose!({ ghost: false, row: 3, column: 0 }, { readOnly: false, colCount: 2, rowCount: 2, hiddenCols: new Set() })).toBe(true);
+		expect(shouldClose!({ ghost: true, column: 0 }, { readOnly: false, colCount: 2, rowCount: 0, hiddenCols: new Set() })).toBe(false);
+		// Hiding the edited column closes the editor
+		expect(shouldClose!({ ghost: true, column: 1 }, { readOnly: false, colCount: 2, rowCount: 2, hiddenCols: new Set([1]) })).toBe(true);
+
+		// Wired into TableView's reactive prune effect so live setFolderReadOnly / model edits clear editing() immediately
+		const tvSrc = readSrc("src/view/editor/TableView.tsx");
+		const pruneBlock = extractFnBody(tvSrc, "// Prune column filters", 3200);
+		expect(pruneBlock).toContain("shouldCloseActiveEditor(");
+		expect(pruneBlock).toContain("setEditingRaw(null)");
+	});
+
+	test("[C3-6][REQ-12][KNOB-02][CTR-12][ERR-07] CsvFormatDialog refuses workspace-scope save when workspace settings become read-only instead of silently downgrading to user scope", async () => {
+		const rootA = join("/ws", "fmt-ro-root");
+		const nestedStudio = join(rootA, ".ssl-studio");
+		const wsNestedRo: Workspace = {
+			id: "fmt-nested-ro",
+			root: rootA,
+			name: "FmtRO",
+			folders: [
+				{ path: rootA, name: "FmtRO", primary: true, readOnly: false },
+				{ path: nestedStudio, name: "StudioConfig", readOnly: true },
+			],
+		};
+		const saveCalls: Array<{ scope: string; patch: any }> = [];
+		const saveFmt = (fmtDialogMod as any).saveCsvFormatConfig as
+			| ((opts: { scope: "user" | "workspace"; enabled: boolean; rules: any[]; isMounted: () => boolean; onSuccess: () => void }) => Promise<boolean>)
+			| undefined;
+		expect(typeof saveFmt).toBe("function");
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "saveSettings") {
+					saveCalls.push({ scope: String(args[0]), patch: args[1] });
+					return structuredClone(DEFAULT_SETTINGS);
+				}
+				return null;
+			},
+			async () => {
+				stateMod.setState((s) => {
+					s.workspace = wsNestedRo;
+					s.messages = [];
+				});
+				flush();
+				expect(stateMod.isWorkspaceSettingsReadOnly()).toBe(true);
+
+				let closed = false;
+				const ok = await saveFmt!({
+					scope: "workspace",
+					enabled: true,
+					rules: [],
+					isMounted: () => true,
+					onSuccess: () => { closed = true; },
+				});
+				expect(ok).toBe(false);
+				expect(closed).toBe(false);
+				expect(saveCalls).toHaveLength(0);
+				expect(stateMod.state.messages.some((m) => m.kind === "error" && m.text.includes("read-only"))).toBe(true);
+
+				// Radio UI keeps "Save for you" unchecked while scope() === "workspace" so clicking it actually switches scope
+				const fmtSrc = readSrc("src/view/editor/CsvFormatDialog.tsx");
+				expect(fmtSrc).not.toContain('scope() === "workspace" && workspaceReadOnly() ? "user"');
+				expect(fmtSrc).not.toContain('checked={workspaceReadOnly() || scope() === "user"}');
+			},
+		);
+	});
+
+	test("[C3-7][REQ-04][REQ-07][REQ-10][REQ-13][CTR-06] TableView has zero hardcoded Ctrl+ UI labels and renders dynamic Cmd+ on macOS", () => {
+		currentPlatform = "MacIntel";
+		expect(tableMod.tableModKeyLabel()).toBe("Cmd");
+		currentPlatform = "Linux x86_64";
+		expect(tableMod.tableModKeyLabel()).toBe("Ctrl");
+
+		// Strip comments from TableView.tsx and verify zero hardcoded "Ctrl+" remains in code/UI strings
+		const tvSrc = readSrc("src/view/editor/TableView.tsx");
+		const withoutComments = tvSrc.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+		const hardcodedCtrl = withoutComments.match(/Ctrl\+/g) ?? [];
+		expect(hardcodedCtrl).toEqual([]);
+	});
+
+	test("[C3-8][REQ-13][REQ-18][CTR-10][ERR-08] resolveWorkspaceFileLink rejects NUL bytes and Windows drive-relative paths and normalizes UNC .. segments", () => {
+		const posixRoot = "/ws/proj";
+		const winRoot = "C:\\ws\\proj";
+		const uncRoot = "\\\\server\\share\\proj";
+
+		// NUL byte rejected
+		expect(tableMod.resolveWorkspaceFileLink(posixRoot, "src/ok.ssl\0.txt")).toBeNull();
+		// Single leading backslash (Windows drive-relative rooted path) rejected
+		expect(tableMod.resolveWorkspaceFileLink(posixRoot, "\\foo\\bar.ssl")).toBeNull();
+		expect(tableMod.resolveWorkspaceFileLink(winRoot, "\\foo\\bar.ssl")).toBeNull();
+		// UNC internal `..` normalized cleanly inside root
+		expect(tableMod.resolveWorkspaceFileLink(uncRoot, "\\\\server\\share\\proj\\sub\\..\\ok.ssl")).toBe("\\\\server\\share\\proj\\ok.ssl");
+		expect(tableMod.resolveWorkspaceFileLink(uncRoot, "//server/share/proj/sub/../ok.ssl")).toBe("//server/share/proj/ok.ssl");
+		// UNC traversal escaping root rejected
+		expect(tableMod.resolveWorkspaceFileLink(uncRoot, "\\\\server\\share\\proj\\..\\escape.ssl")).toBeNull();
+		expect(tableMod.resolveWorkspaceFileLink(uncRoot, "\\\\server\\share\\..\\escape.ssl")).toBeNull();
+	});
+
+	test("[C3-9][REQ-02][REQ-08][CTR-01][CTR-05] exportTableRowsToFile quotes bare commas/semicolons/pipes in record 1 of TSV exports so delimiter auto-detection stays tab", async () => {
+		const rootA = join("/ws", "exp-tsv");
+		const srcPath = join(rootA, "docs", "registries", "items.tsv");
+		const ws: Workspace = {
+			id: "ws-exp-tsv",
+			root: rootA,
+			name: "ExpTsv",
+			folders: [{ path: rootA, name: "ExpTsv", primary: true }],
+		};
+		const written: Array<{ path: string; text: string }> = [];
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "sizes") return {};
+				if (method === "write") {
+					written.push({ path: String(args[0]), text: String(args[1]) });
+					return { mtime: 1 };
+				}
+				return null;
+			},
+			async () => {
+				stateMod.setState((s) => { s.workspace = ws; });
+				flush();
+
+				// Headerful TSV with bare comma in header
+				const p1 = tableMod.exportTableRowsToFile({
+					path: srcPath,
+					owningRoot: rootA,
+					headers: ["id", "Last, First", "status"],
+					bodyRows: [["1", "Doe, Jane", "done"]],
+					hasHeader: true,
+					hasActiveFilters: false,
+					fmt: "tsv",
+					isDisposed: () => false,
+				});
+				expect(await waitForDialog()).toBeTruthy();
+				finishDialog("docs/registries/out-hdr.tsv");
+				expect(await p1).toBe(true);
+				expect(written).toHaveLength(1);
+				// Even parsed WITHOUT extension hint, record 1 detects tab delimiter cleanly
+				const parsed1 = parseCsv(written[0]!.text);
+				expect(parsed1.delimiter).toBe("\t");
+				expect(parsed1.header.map((c) => c.text)).toEqual(["id", "Last, First", "status"]);
+
+				// Headerless TSV with bare semicolon/comma in row 0
+				const p2 = tableMod.exportTableRowsToFile({
+					path: srcPath,
+					owningRoot: rootA,
+					headers: ["Column 1", "Column 2"],
+					bodyRows: [["a,b;c", "val"]],
+					hasHeader: false,
+					hasActiveFilters: false,
+					fmt: "tsv",
+					isDisposed: () => false,
+				});
+				expect(await waitForDialog()).toBeTruthy();
+				finishDialog("docs/registries/out-nohdr.tsv");
+				expect(await p2).toBe(true);
+				expect(written).toHaveLength(2);
+				const parsed2 = parseCsv(written[1]!.text, { hasHeader: false });
+				expect(parsed2.delimiter).toBe("\t");
+				expect(parsed2.rows[0]!.map((c) => c.text)).toEqual(["a,b;c", "val"]);
+			},
+		);
+	});
+
+	test("[C3-11][REQ-07][REQ-08][CTR-01] Option A: exportTableRowsToFile preserves formula-leading cells (=SUM, +1, @tag, -expr) verbatim across CSV and TSV exports", async () => {
+		const rootA = join("/ws", "exp-verbatim");
+		const srcPath = join(rootA, "docs", "registries", "formulas.csv");
+		const ws: Workspace = {
+			id: "ws-exp-verbatim",
+			root: rootA,
+			name: "ExpVerbatim",
+			folders: [{ path: rootA, name: "ExpVerbatim", primary: true }],
+		};
+		const written: Array<{ path: string; text: string }> = [];
+		const formulaRows = [
+			["=SUM(A1:A2)", "+1", "@tag", "-cmd|' /C calc'!A0"],
+			["=HYPERLINK(\"https://example.test\")", "-42", "plain", "—"],
+		];
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "sizes") return {};
+				if (method === "write") {
+					written.push({ path: String(args[0]), text: String(args[1]) });
+					return { mtime: 1 };
+				}
+				return null;
+			},
+			async () => {
+				stateMod.setState((s) => { s.workspace = ws; });
+				flush();
+
+				for (const fmt of ["csv", "tsv"] as const) {
+					const p = tableMod.exportTableRowsToFile({
+						path: srcPath,
+						owningRoot: rootA,
+						headers: ["formula", "num", "mention", "note"],
+						bodyRows: formulaRows,
+						hasHeader: true,
+						hasActiveFilters: false,
+						fmt,
+						isDisposed: () => false,
+					});
+					expect(await waitForDialog()).toBeTruthy();
+					finishDialog(`docs/registries/out-verbatim.${fmt}`);
+					expect(await p).toBe(true);
+				}
+
+				expect(written).toHaveLength(2);
+				for (const [idx, fmt] of (["csv", "tsv"] as const).entries()) {
+					const parsed = parseCsv(written[idx]!.text, { prefer: fmt === "tsv" ? "\t" : "," });
+					expect(parsed.rows.map((r) => r.map((c) => c.text))).toEqual(formulaRows);
+					// No apostrophe prefix injected on formula-leading cells
+					expect(parsed.rows[0]![0]!.text).toBe("=SUM(A1:A2)");
+					expect(parsed.rows[0]![1]!.text).toBe("+1");
+					expect(parsed.rows[0]![2]!.text).toBe("@tag");
+					expect(parsed.rows[0]![3]!.text).toBe("-cmd|' /C calc'!A0");
+				}
+			},
+		);
 	});
 });

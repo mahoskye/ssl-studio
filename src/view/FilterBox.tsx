@@ -72,6 +72,7 @@ export const filterMenuItem = (toggle: FilterToggle, before?: () => void, label 
  * True when the key was taken.
  */
 export function filterKey(e: KeyboardEvent, toggle: FilterToggle): boolean {
+	if (e.isComposing || e.keyCode === 229) return false;
 	if (e.key.toLowerCase() !== "f" || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return false;
 	const at = e.target as HTMLElement | null;
 	if (at?.closest("input, textarea, select, [contenteditable='true'], .monaco-editor, .cm-editor")) return false;
@@ -79,6 +80,32 @@ export function filterKey(e: KeyboardEvent, toggle: FilterToggle): boolean {
 	e.stopPropagation();
 	toggle.open();
 	return true;
+}
+
+/** Handles FilterBox keydown events while yielding to active IME composition (`isComposing` / `keyCode === 229`). */
+export function handleFilterBoxKeyDown(
+	e: KeyboardEvent & { currentTarget: HTMLInputElement },
+	handlers: {
+		toggle: FilterToggle;
+		onInput: (value: string) => void;
+		onDismiss?: (box: HTMLInputElement) => void;
+		onKeyDown?: (e: KeyboardEvent & { currentTarget: HTMLInputElement }) => void;
+	},
+): void {
+	if (e.isComposing || e.keyCode === 229) return;
+	if (e.key === "Escape") {
+		e.preventDefault();
+		e.stopPropagation();
+		if (e.currentTarget.value !== "") {
+			handlers.onInput("");
+			return;
+		}
+		const box = e.currentTarget;
+		handlers.onDismiss?.(box);
+		handlers.toggle.clear();
+		return;
+	}
+	handlers.onKeyDown?.(e);
 }
 
 /**
@@ -111,21 +138,7 @@ export function FilterBox(props: {
 				style={props.style}
 				onInput={(e) => props.onInput(e.currentTarget.value)}
 				onBlur={() => props.toggle.settle()}
-				onKeyDown={(e) => {
-					if (e.key === "Escape") {
-						e.preventDefault();
-						e.stopPropagation();
-						if (e.currentTarget.value !== "") {
-							props.onInput("");
-							return;
-						}
-						const box = e.currentTarget;
-						props.onDismiss?.(box);
-						props.toggle.clear();
-						return;
-					}
-					props.onKeyDown?.(e);
-				}}
+				onKeyDown={(e) => handleFilterBoxKeyDown(e, props)}
 			/>
 		</Show>
 	);

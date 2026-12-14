@@ -13,19 +13,23 @@ import { Icon } from "../Icon";
 import type { IconName } from "../icons";
 import { IconButton } from "../panels/Rows";
 import { docs } from "../project";
-import { notify, openFile, state, workspaceKey } from "../state";
+import { notify, openFile, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { journeyDraft, pathSummary, shortPhrase, type PlanPath } from "./built";
 import { CODE_INDICATOR_WORDS, type CodeIndicator } from "./chart";
 import { resolveLinkedDocPath } from "./drift";
 import { nodeDocsOf, planTestsOf, type Plan, type PlanNode, type PlanTestCase, type PlanTestInput, type PlanTestPatch } from "./model";
 import "./planExtra.css";
 import {
+	choiceFor,
 	choicesFromPath,
 	choicesFromStep,
 	decisionDisplayLabel,
+	deleteChoice,
+	emptyChoices,
 	matchPathsForChoices,
 	planFocusAround,
 	planTextOutline,
+	setChoice,
 	syncChoiceInGiven,
 	type PlanFocusNeighbor,
 	type PlanFocusTarget,
@@ -138,7 +142,7 @@ export function PlanTextView(props: {
 	const [builderOpen, setBuilderOpen] = createSignal(false);
 	const [editingTestId, setEditingTestId] = createSignal<string | null>(null);
 	const [anchorNodeId, setAnchorNodeId] = createSignal<string | null>(null);
-	const [choices, setChoices] = createSignal<TestBranchChoices>({});
+	const [choices, setChoices] = createSignal<TestBranchChoices>(emptyChoices());
 	const [linkedJourney, setLinkedJourney] = createSignal<number | null>(null);
 	const [title, setTitle] = createSignal("");
 	const [given, setGiven] = createSignal("");
@@ -197,7 +201,7 @@ export function PlanTextView(props: {
 		setBuilderOpen(false);
 		setEditingTestId(null);
 		setAnchorNodeId(null);
-		setChoices({});
+		setChoices(emptyChoices());
 		setLinkedJourney(null);
 		setTitle("");
 		setGiven("");
@@ -240,7 +244,7 @@ export function PlanTextView(props: {
 			setExpectAuto(true);
 		} else {
 			setAnchorNodeId(null);
-			setChoices({});
+			setChoices(emptyChoices());
 			setTitle("");
 			setGiven("");
 			setExpect("");
@@ -258,7 +262,7 @@ export function PlanTextView(props: {
 		setEditingTestId(tc.id);
 		setAnchorNodeId(tc.node ?? null);
 		const jPath = tc.journey && tc.journey >= 1 && tc.journey <= props.allPaths.paths.length ? props.allPaths.paths[tc.journey - 1] : null;
-		setChoices(jPath ? choicesFromPath(props.plan, jPath) : {});
+		setChoices(jPath ? choicesFromPath(props.plan, jPath) : emptyChoices());
 		setLinkedJourney(tc.journey ?? null);
 		setTitle(tc.title);
 		setGiven(tc.given ?? "");
@@ -294,14 +298,12 @@ export function PlanTextView(props: {
 
 	const toggleBranchChoice = (decisionId: string, branchLabel: string) => {
 		const cur = choices();
-		const same = cur[decisionId]?.toLowerCase() === branchLabel.toLowerCase();
-		const next: TestBranchChoices = { ...cur };
+		const same = choiceFor(cur, decisionId)?.toLowerCase() === branchLabel.toLowerCase();
 		const label = decisionDisplayLabel(outline(), decisionId);
+		const next = same ? deleteChoice(cur, decisionId) : setChoice(cur, decisionId, branchLabel);
 		if (same) {
-			delete next[decisionId];
 			setGiven((g) => syncChoiceInGiven(g, label, null));
 		} else {
-			next[decisionId] = branchLabel;
 			setGiven((g) => syncChoiceInGiven(g, label, branchLabel));
 		}
 		setChoices(next);
@@ -319,7 +321,7 @@ export function PlanTextView(props: {
 		for (const decId of Object.keys(cur)) {
 			nextGiven = syncChoiceInGiven(nextGiven, decisionDisplayLabel(outline(), decId), null);
 		}
-		setChoices({});
+		setChoices(emptyChoices());
 		setGiven(nextGiven);
 		setLinkedJourney(null);
 		if (expectAuto()) setExpect("");
@@ -499,13 +501,14 @@ export function PlanTextView(props: {
 				return;
 			}
 			const startWs = workspaceKey();
+			const startEpoch = untrack(workspaceResetEpoch);
 			void backend.read(full).then(
 				() => {
-					if (textViewDisposed || workspaceKey() !== startWs) return;
+					if (textViewDisposed || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 					void openFile(full);
 				},
 				() => {
-					if (textViewDisposed || workspaceKey() !== startWs) return;
+					if (textViewDisposed || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 					notify(`Linked document "${item.ref}" was not found in this workspace.`);
 				},
 			);
@@ -604,7 +607,7 @@ export function PlanTextView(props: {
 		const isPeeked = () => props.peekedId === nid() && !isSelected();
 		const isFocused = () => focusActive("node", nid());
 		const isAnchor = () => builderOpen() && anchorNodeId() === nid();
-		const chosenBranch = () => choices()[nid()];
+		const chosenBranch = () => choiceFor(choices(), nid());
 		const ruledOut = () =>
 			hasActiveFilter() &&
 			choiceMatch().matchingPathIndices.length > 0 &&
@@ -802,6 +805,7 @@ export function PlanTextView(props: {
 			tabindex={0}
 			aria-label={`${props.plan.title || "Plan"}, text outline`}
 			onKeyDown={(e) => {
+				if (e.isComposing || e.keyCode === 229) return;
 				if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
 					e.preventDefault();
 					e.stopPropagation();

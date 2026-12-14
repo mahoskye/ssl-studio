@@ -3,13 +3,15 @@
 // and adversarial assurance tests for Planning Mode & Flowcharts
 // (docs/features/planning-mode-and-flowcharts.md).
 import { afterAll, describe, expect, mock, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createRoot, createSignal, flush, snapshot } from "solid-js";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { checkTables } from "../src/shared/docTables";
 import { allOklchThemes } from "../src/shared/oklchTheme";
 import { DEFAULT_SETTINGS, type Workspace } from "../src/shared/protocol";
+import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
 
@@ -94,6 +96,9 @@ const noopProxy = (base: Record<string, any> = {}): any =>
 		},
 	});
 
+const activeMockModels = new Set<any>();
+const modelCreateListeners = new Set<(m: any) => void>();
+
 mock.module("monaco-editor/editor/editor.api", () => ({
 	Range: class {
 		constructor(
@@ -129,15 +134,31 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 	editor: noopProxy({
 		createModel(text: string, lang: string, uri: any) {
 			let value = text;
+			let version = 1;
 			let disposed = false;
-			return {
+			const changeListeners = new Set<() => void>();
+			const disposeListeners = new Set<() => void>();
+			const model = {
 				uri,
 				getLanguageId: () => lang,
 				getValue: () => value,
-				setValue: (next: string) => { value = next; },
+				getVersionId: () => version,
+				getLineMaxColumn: (ln: number) => (value.split("\n")[ln - 1]?.length ?? 0) + 1,
+				setValue: (next: string) => {
+					value = next;
+					version++;
+					for (const cb of [...changeListeners]) cb();
+				},
 				getEOL: () => "\n",
 				isDisposed: () => disposed,
-				dispose: () => { disposed = true; },
+				dispose: () => {
+					if (disposed) return;
+					for (const cb of [...disposeListeners]) cb();
+					disposed = true;
+					activeMockModels.delete(model);
+					changeListeners.clear();
+					disposeListeners.clear();
+				},
 				pushStackElement() {},
 				getPositionAt(offset: number) {
 					const before = value.slice(0, offset).split("\n");
@@ -164,14 +185,30 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 						})();
 						value = value.slice(0, startOff) + ed.text + value.slice(endOff);
 					}
+					version++;
+					for (const cb of [...changeListeners]) cb();
 					return [];
 				},
-				onDidChangeContent: () => ({ dispose() {} }),
+				onDidChangeContent: (cb: () => void) => {
+					changeListeners.add(cb);
+					return { dispose: () => void changeListeners.delete(cb) };
+				},
+				onWillDispose: (cb: () => void) => {
+					disposeListeners.add(cb);
+					return { dispose: () => void disposeListeners.delete(cb) };
+				},
 			};
+			activeMockModels.add(model);
+			for (const cb of [...modelCreateListeners]) cb(model);
+			return model;
+		},
+		onDidCreateModel: (cb: (m: any) => void) => {
+			modelCreateListeners.add(cb);
+			return { dispose: () => void modelCreateListeners.delete(cb) };
 		},
 		setModelMarkers() {},
 		getModelMarkers: () => [],
-		getModels: () => [],
+		getModels: () => [...activeMockModels],
 		defineTheme() {},
 		setTheme() {},
 	}),
@@ -197,6 +234,7 @@ let onAgentAskHook: (() => Promise<void> | void) | null = null;
 let openWorkspaceResult: Workspace | null = null;
 const chooseCalls: string[] = [];
 const askDialogCalls: string[] = [];
+const readCalls: string[] = [];
 const writeCalls: { path: string; text: string }[] = [];
 const historyKeepCalls: string[] = [];
 const searchScanHits: { path: string; line: number; text: string }[] = [];
@@ -206,29 +244,55 @@ let agentStartState = "ready";
 let agentSkills: { id: string }[] = [{ id: "ssl-unit-test" }, { id: "ssl-new-procedure" }];
 let agentReplyText = "";
 
+// Full DialogQueue.unified export isolation so 3-OS alphabetical CI order never poisons downstream view tests (C3-11).
+const [planDialogOverlay, setPlanDialogOverlay] = createSignal<DialogOverlay | null>(null);
+const planDialogQueue = DialogQueue.unified(setPlanDialogOverlay);
+let planTestActive = true;
+
 mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
-	ask: async (title: string, initial?: string) => {
+	currentDialogOverlay: () => planDialogOverlay(),
+	finishDialogOverlay: (overlay: DialogOverlay, value: any) => planDialogQueue.finishOverlay(overlay, value),
+	ask: async (title: string, initial = "", options?: { secret?: boolean }) => {
+		if (!planTestActive) return planDialogQueue.ask(title, initial, options);
 		askDialogCalls.push(title);
 		if (askHandler) return await askHandler(title, initial);
 		return "1";
 	},
-	choose: async (title: string, choices?: readonly string[]) => {
+	choose: async (title: string, choices: readonly string[] = [], opts?: any) => {
+		if (!planTestActive) return planDialogQueue.choose(title, choices as string[], opts);
 		chooseCalls.push(title);
 		if (chooseHandler) return await chooseHandler(title, choices);
 		return chooseAnswer;
 	},
 	quickPick: async (opts: any) => {
+		if (!planTestActive) return opts?.canPickMany ? planDialogQueue.quickPickMany(opts) : planDialogQueue.quickPick(opts);
 		if (quickPickHandler) return await quickPickHandler(opts);
 		return null;
 	},
-	quickPickMany: async () => null,
-	browseWorkspaceFile: async () => null,
+	quickPickMany: async (opts: any) => planDialogQueue.quickPickMany(opts),
+	browseWorkspaceFile: async (opts: any) => planDialogQueue.browseWorkspaceFile({ ...opts, exclude: new Set(opts?.exclude ?? []) }),
+	Dialogs: () => null,
+	FileBrowserModal: () => null,
 }));
 
 const { connect, disconnectForTest } = await import("../src/view/backend");
 const { agent, setAgent } = await import("../src/view/agent/store");
 const { closeReview, review } = await import("../src/view/editor/Review");
-const { canonical, commitPendingEdits, documents, forgetKeptRecord, historyChanged, openWorkspaceFile, setState, state, workspaceKey } = await import("../src/view/state");
+const {
+	canonical,
+	commitPendingEdits,
+	documents,
+	fileChangedOnDisk,
+	forgetKeptRecord,
+	historyChanged,
+	openWorkspaceFile,
+	planDocVersion,
+	scriptsChanged,
+	setState,
+	state,
+	workspaceKey,
+	workspaceResetEpoch,
+} = await import("../src/view/state");
 const { monaco } = await import("../src/view/editor/monaco");
 const { session } = await import("../src/view/lsp/session");
 
@@ -265,6 +329,7 @@ class TestRpcSocket extends EventTarget {
 				const { method, args } = msg;
 				if (method === "read") {
 					const p = String(args[0]);
+					readCalls.push(p);
 					if (!diskFiles.has(p)) throw new Error(`ENOENT: no such file or directory, open '${p}'`);
 					result = { path: p, text: diskFiles.get(p)!, binary: false };
 				} else if (method === "write") {
@@ -350,9 +415,11 @@ const {
 	answer,
 	assistOf,
 	confirmPaidAutomation,
+	createPlanDocTicker,
 	currentAssistEpoch,
 	latestAssistOf,
 	planAgentHandoffOptions,
+	readContext,
 	refine,
 	resetAssists,
 	stopAssist,
@@ -361,22 +428,23 @@ const {
 	updateAssist,
 	writeSpec,
 } = await import("../src/view/plan/run");
-const { discardRun, resetBuildRuns, reviewBuild, startBuild } = await import("../src/view/plan/buildRun");
+const { answerUnit, discardRun, loadRun, readScript, resetBuildRuns, retryUnit, reviewBuild, runFile, startBuild } = await import("../src/view/plan/buildRun");
 const { writeTests } = await import("../src/view/plan/testScript");
-const { driftFor, readDrift, resolveLinkedDocPath, resolvePlanScriptPath, resolveReference, scriptUri } = await import("../src/view/plan/drift") as any;
+const { driftFor, openProcedure, openScript, readDrift, readProcedurePreview, resolveLinkedDocPath, resolvePlanScriptPath, resolveReference, scriptUri } = await import("../src/view/plan/drift") as any;
+const { trackPlan } = await import("../src/view/plan/check");
 const { parsePlan, printPlan } = await import("../src/view/plan/model");
 const { addQuestions, planHash, printSpec } = await import("../src/view/plan/assist");
 const { recordBuilt } = await import("../src/view/plan/built");
 const { activePlanBridge, builderRequests, pendingField, registerPlanBridge, requestPlanPaletteTab, planPaletteTabRequest } = await import("../src/view/plan/planBridge");
 const { PlanView, planPictureSuggestedPath } = await import("../src/view/plan/PlanView");
 const { PlanTextView, planTextUndoAction, resolveBuilderSaveMode } = await import("../src/view/plan/PlanTextView");
-const { DraftAnswerInput, PlanAssistant, StuckUnitAnswerInput, resolveDriftOpenAction, safeDecisionsOf } = await import("../src/view/plan/PlanAssistant");
+const { createDraftAnswer, DraftAnswerInput, PlanAssistant, StuckUnitAnswerInput, resolveDriftOpenAction, safeDecisionsOf } = await import("../src/view/plan/PlanAssistant");
 const { NodeImplementation, PlanImplementation, targetsField } = await import("../src/view/plan/PlanCodeDrilldown");
-const { NodeTests, PlanTests, TestCaseList } = await import("../src/view/plan/PlanTests");
+const { NodeTests, PlanTests, TestCaseList, testEmptyCopy } = await import("../src/view/plan/PlanTests");
 const { Palette } = await import("../src/view/panels/Palette");
 const { recall } = await import("../src/view/graph/canvas");
 const { savePicture } = await import("../src/view/graph/picture");
-const { flowchartSourceRows, importMermaidPlanCommand, newPlanCommand } = await import("../src/view/commands");
+const { flowchartSourceRows, importMermaidPlanCommand, newPlanCommand, sanitizePlanStem } = await import("../src/view/commands");
 
 async function captureSolidDiagnostics(fn: () => void | Promise<void>): Promise<string[]> {
 	const diags: string[] = [];
@@ -415,8 +483,11 @@ function setupPlanWorkspace(opts: { readOnly?: boolean; model?: string; localMod
 			m?.dispose?.();
 		} catch {}
 	}
+	activeMockModels.clear();
+	modelCreateListeners.clear();
 	documents.clear();
 	diskFiles.clear();
+	readCalls.length = 0;
 	writeCalls.length = 0;
 	historyKeepCalls.length = 0;
 	chooseCalls.length = 0;
@@ -507,6 +578,9 @@ function setupPlanWorkspace(opts: { readOnly?: boolean; model?: string; localMod
 }
 
 afterAll(() => {
+	// Release local dialog overrides so downstream alphabetical CI files fall through to real DialogQueue.unified (C3-11).
+	planTestActive = false;
+	chooseAnswer = null;
 	resetAssists();
 	resetBuildRuns();
 	closeReview();
@@ -517,6 +591,8 @@ afterAll(() => {
 	onHistoryKeepHook = null;
 	onAgentAskHook = null;
 	openWorkspaceResult = null;
+	const pendingOv = planDialogOverlay();
+	if (pendingOv) planDialogQueue.finishOverlay(pendingOv, null);
 	setState((s) => {
 		s.workspace = savedWorkspace;
 		s.settings = structuredClone(savedSettings);
@@ -538,6 +614,8 @@ afterAll(() => {
 			m?.dispose?.();
 		} catch {}
 	}
+	activeMockModels.clear();
+	modelCreateListeners.clear();
 	documents.clear();
 	storage.clear();
 	disconnectForTest();
@@ -703,9 +781,11 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		expect(typeof resolvePlanScriptPath).toBe("function");
 		// Relative Primary path joins root cleanly
 		expect(resolvePlanScriptPath("/ws", "src/Sample.ssl")).toBe("/ws/src/Sample.ssl");
-		// Absolute secondary POSIX & Windows paths stay untouched (never /ws//shared/...)
+		// Absolute secondary POSIX & Windows paths stay untouched when in workspace roots (never /ws//shared/...)
 		expect(resolvePlanScriptPath("/ws", "/shared/Helpers/Calc.ssl")).toBe("/shared/Helpers/Calc.ssl");
-		expect(resolvePlanScriptPath("C:\\ws", "D:\\shared\\Calc.ssl")).toBe("D:\\shared\\Calc.ssl");
+		expect(resolvePlanScriptPath("C:\\ws", "D:\\shared\\Calc.ssl", ["C:\\ws", "D:\\shared"])).toBe("D:\\shared\\Calc.ssl");
+		// Unregistered outside roots are refused fail-closed (C3-1)
+		expect(resolvePlanScriptPath("C:\\ws", "D:\\evil\\Calc.ssl", ["C:\\ws", "D:\\shared"])).toBeNull();
 		expect(scriptUri("/shared/Helpers/Calc.ssl", "/ws")).toBe("file:///shared/Helpers/Calc.ssl");
 
 		const planViewSrc = readSrc("src/view/plan/PlanView.tsx");
@@ -1934,9 +2014,9 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		expect(drilldownSrc).toMatch(/if \(e\.key === "Escape"\)[\s\S]{0,180}scripts\.revert\(\)[\s\S]{0,80}el\.blur\(\)/);
 
 		const assistantSrc = readSrc("src/view/plan/PlanAssistant.tsx");
-		const draftFn = between(assistantSrc, "export function DraftAnswerInput(", "export function StuckUnitAnswerInput(");
+		const draftFn = between(assistantSrc, "export function createDraftAnswer(", "export function StuckUnitAnswerInput(");
 		expect(draftFn).toContain("holdsPendingEdit(");
-		expect(draftFn).toMatch(/if \(e\.key === "Escape"\)[\s\S]{0,180}e\.currentTarget\.blur\(\)/);
+		expect(draftFn).toMatch(/if \(e\.key === "Escape"\)[\s\S]{0,240}e\.currentTarget\.blur\(\)/);
 		const stuckFn = between(assistantSrc, "export function StuckUnitAnswerInput(", "export function PlanAssistant(");
 		expect(stuckFn).toContain("() => props.resetKey");
 		expect(stuckFn).toContain('e.key === "Escape"');
@@ -2142,11 +2222,776 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		expect(writeCalls.length).toBe(0);
 		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
 
-		// 2. P3-1: PlanAssistant includes workspaceKey() in spec query key and checks unmounted across async handlers
+		// 2. P3-1 + C3-4/C3-6: PlanAssistant tracks companionVersion(), workspaceKey() & reactive workspaceResetTick() and guards unmounted across async handlers
 		const assistantSrc = readSrc("src/view/plan/PlanAssistant.tsx");
-		expect(assistantSrc).toContain("() => [props.path, props.text, a().specVersion, workspaceKey()] as const");
+		expect(assistantSrc).toContain("() => [props.path, props.text, a().specVersion, companionVersion(), workspaceKey(), workspaceResetTick()] as const");
 		expect(assistantSrc).toContain("let unmounted = false;");
 		expect(assistantSrc).toContain("if (!unmounted && ans === DISCARD");
 		expect(assistantSrc).toContain("if (unmounted || !opts ||");
+	});
+});
+
+// =============================================================================
+// Cycle 3 Adversarial Ratchets (C3-1 through C3-12)
+// =============================================================================
+
+describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
+	test("[C3-1][CTR-07][REQ-24][ERR-09] Path confinement, .git refusal, writeTests unit-script guard, savePicture, sanitizePlanStem, and POSIX symlinked-ancestor FS coverage", async () => {
+		setupPlanWorkspace();
+
+		// 1. resolvePlanScriptPath blocks escapes, UNC, leading-\, control chars, and .git while preserving valid Primary/Secondary/Unicode paths
+		expect(resolvePlanScriptPath("/ws", "/etc/passwd")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "C:\\Windows\\win.ini")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "\\\\evil\\share\\a.ssl")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "\\foo\\bar.ssl")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "C:rel.ssl")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "../../etc/passwd")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "src/../../outside.ssl")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", ".git/config")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "sub/.git/HEAD")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "src/../.git/hooks/pre-commit")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", ".GIT./config")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", ".git::$DATA/config")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", ".ssl-studio/settings.json")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "sub/.ssl-studio/plans/run.json")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", ".SSL-STUDIO./settings.json")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", ".ssl-studio::$DATA/settings.json")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "src/a\0b.ssl")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "src/a\nb.ssl")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "/shared/sub/../.git/config")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "/shared/.ssl-studio/cache.ssl")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "/shared/../../etc/passwd")).toBeNull();
+		expect(resolvePlanScriptPath("/ws", "src/İnfo.ssl")).toBe("/ws/src/İnfo.ssl");
+		expect(resolvePlanScriptPath("/ws", "/shared/Helpers/Calc.ssl")).toBe("/shared/Helpers/Calc.ssl");
+
+		// openScript refuses .git / .ssl-studio / outside paths with error toast
+		setState((s) => { s.messages = []; });
+		await openScript("../../etc/passwd");
+		await openScript(".git/config");
+		await openScript(".ssl-studio/settings.json");
+		expect(state.messages.filter((m) => m.kind === "error").length).toBe(3);
+
+		// buildRun.ts readScript & loadRun refuse outside/.git/.ssl-studio script paths without calling backend.read
+		diskFiles.set("/etc/passwd", "root:x:0:0");
+		diskFiles.set("/ws/.git/config", "[core]");
+		diskFiles.set("/ws/.ssl-studio/settings.json", "{}");
+		readCalls.length = 0;
+		expect(await readScript("../../etc/passwd", "/ws")).toBeNull();
+		expect(await readScript(".git/config", "/ws")).toBeNull();
+		expect(await readScript(".ssl-studio/settings.json", "/ws")).toBeNull();
+		expect(readCalls).toEqual([]);
+
+		// loadRun calling unitsTakenBack on a tampered .run.json referencing ../../etc/passwd must not read outside files
+		const envRun = setupPlanWorkspace();
+		const runPlan = parsePlan(documents.get(canonical(envRun.planPath))!.model.getValue()).plan!;
+		diskFiles.set("/etc/passwd", "root:x:0:0");
+		diskFiles.set(
+			runFile(envRun.planPath, "/ws"),
+			JSON.stringify({
+				version: 1,
+				planHash: planHash(runPlan),
+				model: "ollama/qwen3",
+				status: "built",
+				tokens: 10,
+				cost: 0,
+				budget: { tokens: 100_000 },
+				map: [{ node: "n2", becomes: "Leak" }],
+				accepted: ["../../etc/passwd"],
+				units: [{ name: "Leak", script: "../../etc/passwd", nodes: ["n2"], status: "passed", attempts: 1, given: "abc", was: ["xyz"] }],
+			}),
+		);
+		readCalls.length = 0;
+		await loadRun(envRun.planPath);
+		expect(readCalls.some((p) => p.includes("passwd"))).toBe(false);
+
+		// 2. resolveLinkedDocPath blocks .git/.ssl-studio metadata, control chars, and leading-\
+		expect(resolveLinkedDocPath("/ws", ".git/config")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", "sub/.git/HEAD")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", "docs/../.git/config")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", ".GIT./config")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", ".ssl-studio/settings.json")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", "docs/../.ssl-studio/plans/a.json")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", ".SSL-STUDIO./settings.json")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", "docs/a\nb.md")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", "docs/a\rb.md")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", "\\docs\\note.md")).toBeNull();
+		expect(resolveLinkedDocPath("/ws", "docs/İnfo.md")).toBe("/ws/docs/İnfo.md");
+
+		// 3. writeTests refuses built plans containing an unsafe secondary built unit script (.git/config or traversal) before reading or calling agent
+		const badBuiltPlan = setupPlanWorkspace({ built: true });
+		const doc = documents.get(canonical(badBuiltPlan.planPath))!;
+		const p = parsePlan(doc.model.getValue()).plan!;
+		(p.built as any).units.push({ name: "LeakSecret", script: ".git/config", nodes: ["n2"], calls: [] });
+		doc.model.setValue(printPlan(p));
+		diskFiles.set("/ws/.git/config", "[core]\nrepositoryformatversion = 0");
+		setState((s) => { s.messages = []; });
+		await writeTests(badBuiltPlan.planPath);
+		expect(agentAskCalls).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /\.git\/config/i.test(m.text))).toBe(true);
+
+		// 4. savePicture rejects .git metadata and control chars before backend.create
+		const fakeSvg = {
+			querySelector: () => ({
+				cloneNode: () => ({
+					children: [],
+					setAttribute() {},
+					removeAttribute() {},
+					querySelectorAll: () => [],
+				}),
+				children: [],
+				querySelectorAll: () => [],
+			}),
+		} as any;
+		const origGetComputed = (globalThis as any).getComputedStyle;
+		const origXmlSer = (globalThis as any).XMLSerializer;
+		(globalThis as any).getComputedStyle = () => ({ getPropertyValue: () => "#ffffff" });
+		(globalThis as any).XMLSerializer = class { serializeToString() { return "<g/>"; } };
+		try {
+			const createBefore = diskFiles.size;
+			for (const bad of [".git/out.svg", "sub/.git/out.svg", ".GIT./out.svg", "out\x01.svg", "out\0.svg"]) {
+				setState((s) => { s.messages = []; });
+				await savePicture(fakeSvg, { width: 100, height: 80 }, "docs/pic.svg", {
+					ask: async () => bad,
+					choose: async () => null,
+				});
+				expect(state.messages.some((m) => m.kind === "error")).toBe(true);
+			}
+			expect(diskFiles.size).toBe(createBefore);
+		} finally {
+			(globalThis as any).getComputedStyle = origGetComputed;
+			(globalThis as any).XMLSerializer = origXmlSer;
+		}
+
+		// 5. sanitizePlanStem, newPlanCommand, and importMermaidPlanCommand sanitize/reject .git, .., trailing dots, control chars, Win32 reserved names
+		expect(sanitizePlanStem(".git")).toBe("");
+		expect(sanitizePlanStem(".GIT.")).toBe("");
+		expect(sanitizePlanStem(".git/hooks")).toBe("");
+		expect(sanitizePlanStem("..")).toBe("");
+		expect(sanitizePlanStem(".")).toBe("");
+		expect(sanitizePlanStem("\x00\x01")).toBe("");
+		expect(sanitizePlanStem("CON")).toBe("_CON");
+		expect(sanitizePlanStem("nul.plan.json")).toBe("_nul");
+		expect(sanitizePlanStem("COM1.foo")).toBe("_COM1.foo");
+		expect(sanitizePlanStem("My Plan...  ")).toBe("My Plan");
+		expect(sanitizePlanStem("Good\x07Name")).toBe("GoodName");
+
+		writeCalls.length = 0;
+		askHandler = async () => ".git";
+		await newPlanCommand();
+		askHandler = async () => "..";
+		await newPlanCommand();
+		expect(writeCalls.length).toBe(0);
+
+		askHandler = async () => "CON";
+		await newPlanCommand();
+		expect(writeCalls.some((w) => w.path === "/ws/design/_CON.plan.json")).toBe(true);
+
+		// 6. Real POSIX symlinked-ancestor filesystem coverage via realpathSync.native(mkdtempSync(...)) (C3-11)
+		if (process.platform !== "win32") {
+			const realBase = realpathSync.native(mkdtempSync(join(tmpdir(), "ssl-plan-sym-")));
+			try {
+				const realWs = join(realBase, "real", "workspace");
+				const linkParent = join(realBase, "link");
+				mkdirSync(join(realWs, "src"), { recursive: true });
+				mkdirSync(join(realWs, "docs"), { recursive: true });
+				writeFileSync(join(realWs, "src", "Calc.ssl"), ":PROCEDURE Calc;\n:ENDPROC;\n");
+				writeFileSync(join(realWs, "docs", "Spec.md"), "# Spec\n");
+				symlinkSync(join(realBase, "real"), linkParent);
+				const symWsRoot = join(linkParent, "workspace");
+				expect(resolvePlanScriptPath(symWsRoot, "src/Calc.ssl", [symWsRoot])).toBe(join(symWsRoot, "src", "Calc.ssl"));
+				expect(resolvePlanScriptPath(symWsRoot, "../outside.ssl", [symWsRoot])).toBeNull();
+				expect(resolvePlanScriptPath(symWsRoot, ".git/config", [symWsRoot])).toBeNull();
+				expect(resolveLinkedDocPath(symWsRoot, "docs/Spec.md")).toBe(join(symWsRoot, "docs", "Spec.md"));
+				expect(resolveLinkedDocPath(symWsRoot, ".git/HEAD")).toBeNull();
+			} finally {
+				rmSync(realBase, { recursive: true, force: true });
+			}
+		}
+	});
+
+	test("[C3-2][CTR-04][ERR-05][REQ-18][REQ-19][REQ-23] Mid-run and unset-to-paid model switches require fresh choose() confirmation before firing paid turns", async () => {
+		// 1. refine: starts on local model -> turn 1 asks CONTEXT and switches settings.agentModel to paid -> turn 2 MUST prompt choose() and abort on decline
+		const rEnv = setupPlanWorkspace({ model: "ollama/qwen3:32b", localModel: true });
+		setAgent((s) => {
+			s.models = [
+				{ providerID: "ollama", id: "qwen3:32b", local: true } as any,
+				{ providerID: "openai", id: "gpt-4o", local: false } as any,
+			];
+		});
+		agentReplyText = '<<<CONTEXT\n[{"file":"src/SampleFlow.ssl"}]\n>>>CONTEXT';
+		onAgentAskHook = () => {
+			// Mid-run switch from local to paid before turn 2!
+			setState((s) => { s.settings.agentModel = "openai/gpt-4o"; });
+		};
+		chooseAnswer = null; // Decline paid turn 2
+		await refine(rEnv.planPath);
+		expect(agentAskCalls).toBe(1);
+		expect(chooseCalls.some((c) => c.includes("openai/gpt-4o"))).toBe(true);
+
+		// 2. writeSpec: starts with empty agentModel ("") -> switches to paid during survey() -> MUST prompt before turn 1 and fire 0 paid turns on decline
+		const sEnv = setupPlanWorkspace({ model: "", localModel: false });
+		setAgent((s) => {
+			s.models = [{ providerID: "openai", id: "gpt-4o", local: false } as any];
+		});
+		(session as any).workspaceSymbols = async () => {
+			setState((s) => { s.settings.agentModel = "openai/gpt-4o"; });
+			return [];
+		};
+		chooseAnswer = null;
+		await writeSpec(sEnv.planPath);
+		expect(agentAskCalls).toBe(0);
+		expect(chooseCalls.some((c) => c.includes("openai/gpt-4o"))).toBe(true);
+		(session as any).workspaceSymbols = async () => [];
+
+		// 3. writeTests: starts on local model -> attempt 1 returns invalid SSL and switches to paid -> attempt 2 MUST prompt and fire 0 paid turns on decline
+		const tEnv = setupPlanWorkspace({ built: true, model: "ollama/qwen3:32b", localModel: true });
+		setAgent((s) => {
+			s.models = [
+				{ providerID: "ollama", id: "qwen3:32b", local: true } as any,
+				{ providerID: "openai", id: "gpt-4o", local: false } as any,
+			];
+		});
+		agentReplyText = "no ssl block here";
+		onAgentAskHook = () => {
+			setState((s) => { s.settings.agentModel = "openai/gpt-4o"; });
+		};
+		chooseAnswer = null;
+		await writeTests(tEnv.planPath);
+		expect(agentAskCalls).toBe(1);
+		expect(chooseCalls.some((c) => c.includes("openai/gpt-4o"))).toBe(true);
+	});
+
+	test("[C3-3][REQ-13][REQ-09] Runtime drift/preview and PlanTextView mount safely with prototype-key node and unit names", async () => {
+		const protoPlanText = JSON.stringify({
+			version: 1,
+			title: "Runtime Proto",
+			targets: ["src/Proto.ssl"],
+			groups: [{ id: "constructor", name: "Intake" }],
+			nodes: [
+				{ id: "start", kind: "start", text: "Start" },
+				{ id: "toString", kind: "decision", text: "Check toString?", group: "constructor" },
+				{ id: "__proto__", kind: "step", text: "Run proto step" },
+				{ id: "end", kind: "end", text: "Done" },
+			],
+			edges: [
+				{ from: "start", to: "toString" },
+				{ from: "toString", to: "__proto__", label: "Yes" },
+				{ from: "toString", to: "end", label: "No" },
+				{ from: "__proto__", to: "end" },
+			],
+		});
+		const env = setupPlanWorkspace({ planText: protoPlanText });
+		const doc = documents.get(canonical(env.planPath))!;
+		let p = parsePlan(doc.model.getValue()).plan!;
+		p = recordBuilt(
+			p,
+			[
+				{ name: "toString", script: "src/Proto.ssl", nodes: ["toString"], status: "passed", attempts: 1 },
+				{ name: "constructor", script: "src/Proto.ssl", nodes: ["__proto__"], status: "passed", attempts: 1 },
+			],
+			[
+				{ name: "toString", nodes: ["toString"] },
+				{ name: "constructor", nodes: ["__proto__"] },
+			],
+		);
+		doc.model.setValue(printPlan(p));
+		diskFiles.set("/ws/src/Proto.ssl", ":PROCEDURE toString;\n:ENDPROC;\n:PROCEDURE constructor;\n:ENDPROC;\n");
+		(session as any).supports = (cap: string) => cap === "ssl/callGraph";
+		(session as any).scriptCalls = async () => ({
+			name: "Proto",
+			procedures: [
+				{ name: "toString", line: 1 },
+				{ name: "constructor", line: 3 },
+			],
+			edges: [],
+		});
+
+		const uri = doc.model.uri.toString();
+		const items = await readDrift(uri, p);
+		// Must produce zero bogus "moved" or "gone" drift from Object.prototype.toString/constructor!
+		expect(items.filter((d: any) => d.kind === "moved" || d.kind === "gone")).toEqual([]);
+		await openProcedure(uri, { name: "toString", script: "src/Proto.ssl", nodes: ["toString"], calls: [] });
+		const prev = await readProcedurePreview(uri, { name: "toString", script: "src/Proto.ssl" });
+		expect(prev === null || typeof prev.script === "string").toBe(true);
+
+		const diags = await captureSolidDiagnostics(() => {
+			const dispose = createRoot((d) => {
+				PlanTextView({
+					plan: p,
+					selectedId: "toString",
+					peekedId: null,
+					onPathNodes: null,
+					allPaths: { paths: [], truncated: false },
+					activePathIndex: null,
+					codeStateOf: () => "green",
+					troubleOf: () => undefined,
+					onSelectNode() {},
+					onPeekNode() {},
+					onShowOnChart() {},
+					onStepPath() {},
+					onClearPath() {},
+					onHighlightPath() {},
+					onAddTestCase() {},
+					onUpdateTestCase() {},
+					onRemoveTestCase() {},
+				});
+				return d;
+			});
+			flush();
+			dispose();
+		});
+		expect(diags).toEqual([]);
+		(session as any).supports = () => false;
+	});
+
+	test("[C3-4][REQ-13][REQ-17][REQ-18][REQ-23][REQ-24][STATE-10][CTR-07][CTR-13] Same-Primary workspaceResetEpoch() aborts in-flight plan ops and Secondary-folder plans/symbols/hits work end-to-end", async () => {
+		const env = setupPlanWorkspace();
+		const plan = parsePlan(documents.get(canonical(env.planPath))!.model.getValue()).plan!;
+
+		// Helper to bump workspaceResetEpoch() with IDENTICAL Primary root & IDENTICAL workspaceKey() (same .ssl-workspace reload)
+		const bumpSamePrimaryEpoch = async () => {
+			const curWs = snapshot(state).workspace!;
+			openWorkspaceResult = structuredClone(curWs);
+			const beforeEpoch = workspaceResetEpoch();
+			const beforeKey = workspaceKey();
+			await openWorkspaceFile("/ws/demo.ssl-workspace");
+			expect(workspaceKey()).toBe(beforeKey);
+			expect(workspaceResetEpoch()).toBeGreaterThan(beforeEpoch);
+		};
+
+		// 1. survey() aborts cleanly on same-Primary workspaceResetEpoch() bump
+		let surveyTripped = false;
+		(session as any).workspaceSymbols = async () => {
+			if (!surveyTripped) {
+				surveyTripped = true;
+				await bumpSamePrimaryEpoch();
+			}
+			return [{ name: "StaleProc", kind: 12, location: { uri: "file:///ws/src/SampleFlow.ssl", range: { start: { line: 0 }, end: { line: 2 } } } }];
+		};
+		const staleSurvey = await survey(plan);
+		expect(staleSurvey).toBe("");
+		(session as any).workspaceSymbols = async () => [];
+
+		// 2. readContext() aborts cleanly on same-Primary workspaceResetEpoch() bump
+		let ctxTripped = false;
+		(session as any).workspaceSymbols = async () => {
+			if (!ctxTripped) {
+				ctxTripped = true;
+				await bumpSamePrimaryEpoch();
+			}
+			return [{ name: "Calc", kind: 12, location: { uri: "file:///ws/src/SampleFlow.ssl", range: { start: { line: 0 }, end: { line: 2 } } } }];
+		};
+		const staleCtx = await readContext([{ procedure: "Calc" }]);
+		expect(staleCtx).toBe("");
+		(session as any).workspaceSymbols = async () => [];
+
+		// 3. Multi-root Secondary-folder planAgentHandoffOptions & survey & readContext support Secondary folders while blocking .git/.ssl-studio
+		setupPlanWorkspace();
+		const secPlanPath = "/shared/design/Sub.plan.json";
+		const secScriptPath = "/shared/src/Helper.ssl";
+		const secPlan = parsePlan(
+			JSON.stringify({
+				version: 1,
+				title: "Shared Helper Flow",
+				targets: [secScriptPath],
+				groups: [],
+				nodes: [
+					{ id: "n1", kind: "start", text: "Start" },
+					{ id: "n2", kind: "step", text: "Run Helper calc" },
+					{ id: "n3", kind: "end", text: "Done" },
+				],
+				edges: [
+					{ from: "n1", to: "n2" },
+					{ from: "n2", to: "n3" },
+				],
+			}),
+		).plan!;
+		diskFiles.set(secPlanPath, printPlan(secPlan));
+		diskFiles.set(secScriptPath, ":PROCEDURE HelperCalc;\n:ENDPROC;\n");
+		diskFiles.set("/shared/.git/config", "secret");
+		diskFiles.set("/shared/.ssl-studio/cache.ssl", ":PROCEDURE Hidden;\n:ENDPROC;\n");
+
+		const handoff = await planAgentHandoffOptions(secPlanPath, secPlan);
+		expect(handoff).not.toBeNull();
+		expect(handoff!.attachFiles).toContain(secPlanPath);
+		expect(handoff!.attachFiles).toContain(secScriptPath);
+		expect(handoff!.attachFiles.some((f) => f.includes("/ws//shared"))).toBe(false);
+
+		(session as any).workspaceSymbols = async () => [
+			{ name: "HelperCalc", kind: 12, location: { uri: "file:///shared/src/Helper.ssl", range: { start: { line: 0 }, end: { line: 1 } } } },
+			{ name: "Hidden", kind: 12, location: { uri: "file:///shared/.ssl-studio/cache.ssl", range: { start: { line: 0 }, end: { line: 1 } } } },
+		];
+		searchScanHits.push(
+			{ path: "/shared/src/Helper.ssl", line: 1, text: ":PROCEDURE HelperCalc;" },
+			{ path: "/shared/.git/config", line: 1, text: "Helper secret" },
+		);
+		const mrSurvey = await survey(secPlan);
+		expect(mrSurvey).toContain("SharedLib/src/Helper.ssl");
+		expect(mrSurvey).not.toContain(".git/config");
+		expect(mrSurvey).not.toContain(".ssl-studio");
+
+		const mrCtx = await readContext([
+			{ file: "SharedLib/src/Helper.ssl" },
+			{ file: "SharedLib/.git/config" },
+		]);
+		expect(mrCtx).toContain(":PROCEDURE HelperCalc;");
+		expect(mrCtx).toContain("(blocked:");
+		(session as any).workspaceSymbols = async () => [];
+
+		// 4. Mounted reactive same-Primary reload proof (PlanView, PlanAssistant, NodeImplementation all react to workspaceResetTick() even when workspaceKey() is identical!)
+		const reactEnv = setupPlanWorkspace({ built: true });
+		const reactDoc = documents.get(canonical(reactEnv.planPath))!;
+		const reactPlan = parsePlan(reactDoc.model.getValue()).plan!;
+		const reactNode = reactPlan.nodes.find((n) => n.id === "n2")!;
+		let previewFetches = 0;
+		(session as any).scratchTree = async (txt: string) => {
+			previewFetches++;
+			return [{ kind: "procedure", name: "ValidateFields", range: { start: { line: 0 }, end: { line: txt.split("\n").length - 1 } } }];
+		};
+		const reactDiags = await captureSolidDiagnostics(async () => {
+			const disposeMounted = createRoot((d) => {
+				PlanView({ path: reactEnv.planPath, group: 0, mode: "chart" });
+				PlanAssistant({
+					path: reactEnv.planPath,
+					plan: reactPlan,
+					text: reactDoc.model.getValue(),
+					allPaths: { paths: [], truncated: false },
+					activePathIndex: null,
+					onSelect() {},
+					onAddTestCase() {},
+					onUpdateTestCase() {},
+					onRemoveTestCase() {},
+				});
+				NodeImplementation({
+					plan: reactPlan,
+					planUri: reactDoc.model.uri.toString(),
+					node: reactNode,
+					open: true,
+					onToggle() {},
+					onOpenUnit() {},
+					onOpenRef() {},
+					onOpenScript() {},
+				});
+				return d;
+			});
+			flush();
+			await new Promise((r) => setTimeout(r, 15));
+			const bridge = activePlanBridge();
+			expect(bridge).not.toBeNull();
+			bridge!.selectNode("n2");
+			flush();
+			bridge!.toggleConnect();
+			flush();
+			expect(bridge!.linking()).toBe(true);
+
+			const specReadsBefore = readCalls.filter((p) => p.endsWith("SampleFlow.plan.md")).length;
+			const previewsBefore = previewFetches;
+			expect(specReadsBefore).toBeGreaterThanOrEqual(2); // PlanView + PlanAssistant
+			expect(previewsBefore).toBeGreaterThan(0);
+
+			// Same-Primary reload: identical workspaceKey(), ONLY workspaceResetEpoch()/workspaceResetTick() increments!
+			await bumpSamePrimaryEpoch();
+			flush();
+			await new Promise((r) => setTimeout(r, 20));
+
+			// PlanView's reactive effect MUST clear linking; PlanView & PlanAssistant MUST re-read .plan.md; NodeImplementation MUST re-fetch preview!
+			expect(bridge!.linking()).toBe(false);
+			const specReadsAfter = readCalls.filter((p) => p.endsWith("SampleFlow.plan.md")).length;
+			expect(specReadsAfter).toBeGreaterThanOrEqual(specReadsBefore + 2);
+			expect(previewFetches).toBeGreaterThan(previewsBefore);
+
+			disposeMounted();
+		});
+		expect(reactDiags).toEqual([]);
+
+		// 5. trackPlan guards workspaceResetEpoch() and disposes cleanly
+		const tpModel = monaco.editor.createModel(printPlan(secPlan), "json", monaco.Uri.file("/ws/design/TrackTest.plan.json"));
+		trackPlan(tpModel);
+		tpModel.dispose();
+		const checkSrc = readSrc("src/view/plan/check.ts");
+		expect(checkSrc).toContain("workspaceResetEpoch() !== wsEpoch");
+	});
+
+	test("[C3-6][REQ-13][REQ-16][REQ-17][STATE-02][STATE-07] Peer fileChanged refreshes .plan.md & SSL previews without clobbering active pendingField / DraftAnswerInput typing", async () => {
+		const env = setupPlanWorkspace();
+		const companionPath = "/ws/design/SampleFlow.plan.md";
+
+		// 1. fileChangedOnDisk on closed .plan.md bumps planDocVersion() & createPlanDocTicker
+		let ticker!: () => number;
+		const disposeTicker = createRoot((d) => {
+			ticker = createPlanDocTicker(() => env.planPath);
+			return d;
+		});
+		flush();
+		const beforeRev = planDocVersion();
+		const beforeTick = ticker();
+		diskFiles.set(companionPath, "# Updated spec\n");
+		await fileChangedOnDisk(companionPath);
+		expect(planDocVersion()).toBeGreaterThan(beforeRev);
+		expect(ticker()).toBeGreaterThan(beforeTick);
+
+		// Live edit in open companion .plan.md Monaco model also bumps ticker
+		const beforeOpenTick = ticker();
+		const specModel = monaco.editor.createModel("# Spec v1", "markdown", monaco.Uri.file(companionPath));
+		specModel.setValue("# Spec v2");
+		flush();
+		expect(ticker()).toBeGreaterThan(beforeOpenTick);
+		specModel.dispose();
+		disposeTicker();
+
+		// 2. NodeImplementation refreshes preview on scriptsChanged and open SSL model edits
+		const sslPath = "/ws/src/SampleFlow.ssl";
+		diskFiles.set(sslPath, ":PROCEDURE ValidateFields;\n\t/* v1;\n:ENDPROC;\n");
+		const envBuilt = setupPlanWorkspace({ built: true });
+		let readCount = 0;
+		(session as any).scratchTree = async (txt: string) => {
+			readCount++;
+			return [{ kind: "procedure", name: "ValidateFields", range: { start: { line: 0 }, end: { line: txt.split("\n").length - 1 } } }];
+		};
+		const planBuilt = parsePlan(documents.get(canonical(envBuilt.planPath))!.model.getValue()).plan!;
+		const nodeBuilt = planBuilt.nodes.find((n) => n.id === "n2")!;
+		const disposeImpl = createRoot((d) => {
+			NodeImplementation({
+				plan: planBuilt,
+				planUri: documents.get(canonical(envBuilt.planPath))!.model.uri.toString(),
+				node: nodeBuilt,
+				open: true,
+				onToggle() {},
+				onOpenUnit() {},
+				onOpenRef() {},
+				onOpenScript() {},
+			});
+			return d;
+		});
+		flush();
+		await new Promise((r) => setTimeout(r, 10));
+		const afterInitial = readCount;
+		expect(afterInitial).toBeGreaterThan(0);
+		scriptsChanged.fire(sslPath, workspaceResetEpoch());
+		flush();
+		await new Promise((r) => setTimeout(r, 10));
+		expect(readCount).toBeGreaterThan(afterInitial);
+		// Live edit in open SSL Monaco model also refreshes NodeImplementation preview (zero Solid diagnostics)
+		const sslModel = monaco.editor.createModel(":PROCEDURE ValidateFields;\n\t/* v2;\n:ENDPROC;\n", "ssl", monaco.Uri.file(sslPath));
+		const beforeEditCount = readCount;
+		sslModel.setValue(":PROCEDURE ValidateFields;\n\t/* v3;\n:ENDPROC;\n");
+		flush();
+		await new Promise((r) => setTimeout(r, 10));
+		expect(readCount).toBeGreaterThan(beforeEditCount);
+		sslModel.dispose();
+		disposeImpl();
+
+		// 3. pendingField preserves active typing when external peer update changes props.value on the SAME resetKey
+		const [remoteVal, setRemoteVal] = createSignal("Initial label");
+		const committed: string[] = [];
+		let field!: ReturnType<typeof pendingField>;
+		const disposeField = createRoot((d) => {
+			field = pendingField(
+				{
+					get value() { return remoteVal(); },
+					get resetKey() { return "n2"; },
+					onCommit: (v) => void committed.push(v),
+				},
+				{ hold: () => () => {} },
+			);
+			return d;
+		});
+		flush();
+		field.type("User actively typing");
+		flush();
+		// Simulate peer fileChangedOnDisk updating props.value while user is still typing
+		setRemoteVal("Remote peer edit");
+		flush();
+		expect(field.draft()).toBe("User actively typing");
+		expect(committed).toEqual([]);
+		// Escape reverts to latest remote value
+		expect(field.revert()).toBe("Remote peer edit");
+		flush();
+		expect(field.draft()).toBe("Remote peer edit");
+		disposeField();
+
+		// 4. createDraftAnswer / DraftAnswerInput: real input/peer/blur/change/resetKey/escape/flush state machine (zero Solid diagnostics)
+		const [ansVal, setAnsVal] = createSignal("Old answer");
+		const [ansKey, setAnsKey] = createSignal("/ws/design/PlanA.plan.json#0");
+		const ansCommits: string[] = [];
+		let ctl!: ReturnType<typeof createDraftAnswer>;
+		const ansDiags = await captureSolidDiagnostics(() => {
+			const disposeAns = createRoot((d) => {
+				ctl = createDraftAnswer({
+					get value() { return ansVal(); },
+					get resetKey() { return ansKey(); },
+					onCommit: (v) => void ansCommits.push(v),
+				});
+				DraftAnswerInput({
+					get value() { return ansVal(); },
+					get resetKey() { return ansKey(); },
+					ariaLabel: "Decided answer",
+					onCommit() {},
+				});
+				return d;
+			});
+			flush();
+
+			// (a) Active typing preserved across peer props.value update on the same resetKey
+			ctl.handleInput("User typing");
+			flush();
+			setAnsVal("Peer changed answer");
+			flush();
+			expect(ctl.shown()).toBe("User typing");
+			expect(ctl.isDirty()).toBe(true);
+			expect(ansCommits).toEqual([]);
+
+			// (b) User edits back to "Old answer" and blurs (browser skips onChange) -> handleBlur commits and clears dirtyDraft!
+			ctl.handleInput("Old answer");
+			flush();
+			const blurEl = { value: "Old answer", isConnected: true };
+			ctl.handleBlur(blurEl);
+			flush();
+			expect(ansCommits).toEqual(["Old answer"]);
+			expect(ctl.isDirty()).toBe(false);
+
+			// (c) Normal onChange followed by onBlur commits ONCE (never double-commits)
+			ansCommits.length = 0;
+			ctl.handleInput("Committed once");
+			flush();
+			const changeEl = { value: "Committed once", isConnected: true };
+			ctl.handleChange(changeEl);
+			ctl.handleBlur(changeEl);
+			flush();
+			expect(ansCommits).toEqual(["Committed once"]);
+			expect(ctl.isDirty()).toBe(false);
+
+			// (d) Switching plans (resetKey changes) discards uncommitted Plan A typing so it NEVER leaks into Plan B!
+			ansCommits.length = 0;
+			ctl.handleInput("Plan A unsaved draft");
+			flush();
+			setAnsKey("/ws/design/PlanB.plan.json#0");
+			setAnsVal("Plan B existing answer");
+			flush();
+			expect(ctl.shown()).toBe("Plan B existing answer");
+			expect(ctl.isDirty()).toBe(false);
+			expect(ansCommits).toEqual([]);
+
+			// (e) Escape reverts cleanly and subsequent blur does NOT commit
+			ctl.handleInput("Cancelled edit");
+			flush();
+			expect(ctl.handleEscape()).toBe("Plan B existing answer");
+			flush();
+			ctl.handleBlur({ value: "Plan B existing answer", isConnected: true });
+			flush();
+			expect(ctl.isDirty()).toBe(false);
+			expect(ansCommits).toEqual([]);
+
+			// (f) Pending-edit flush commits unsaved typing before save/close
+			ctl.handleInput("Flush before save");
+			flush();
+			commitPendingEdits();
+			flush();
+			expect(ansCommits).toEqual(["Flush before save"]);
+			expect(ctl.isDirty()).toBe(false);
+
+			disposeAns();
+		});
+		expect(ansDiags).toEqual([]);
+	});
+
+	test("[C3-7][REQ-20][REQ-23][REQ-24][CTR-06][ERR-09] Nested Read-Only .ssl-studio/plans and src/ enforce fail-closed notifications in buildRun.ts and disable UI controls in PlanAssistant & PlanView", () => {
+		const env = setupPlanWorkspace({
+			built: true,
+			extraFolders: [
+				{ path: "/ws/.ssl-studio/plans", name: "LockedPlans", primary: false, readOnly: true },
+			],
+		});
+		updateAssist(env.planPath, {
+			run: {
+				version: 1,
+				planHash: planHash(parsePlan(documents.get(canonical(env.planPath))!.model.getValue()).plan!),
+				model: "ollama/qwen3",
+				status: "stopped",
+				tokens: 100,
+				cost: 0,
+				budget: { tokens: 100_000 },
+				units: [{ name: "ValidateFields", script: "src/SampleFlow.ssl", nodes: ["n2"], status: "stuck", attempts: 1, question: "Which status?" }],
+				map: [],
+				accepted: [],
+			},
+		});
+		flush();
+
+		// retryUnit, answerUnit, discardRun emit explicit RO error notifications when .ssl-studio/plans is nested RO
+		setState((s) => { s.messages = []; });
+		flush();
+		retryUnit(env.planPath, "ValidateFields");
+		flush();
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		setState((s) => { s.messages = []; });
+		flush();
+		answerUnit(env.planPath, "ValidateFields", "ACTIVE");
+		flush();
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		setState((s) => { s.messages = []; });
+		flush();
+		expect(discardRun(env.planPath)).toBe(false);
+		flush();
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+		expect(writeCalls.length).toBe(0);
+		expect(runFile(env.planPath, "/ws")).toContain(".ssl-studio/plans/");
+
+		// PlanAssistant & PlanView disable controls when nested RO target script folder (/ws/src) is locked
+		const assistantSrc = readSrc("src/view/plan/PlanAssistant.tsx");
+		expect(assistantSrc).toContain("isRunStateReadOnly()");
+		expect(assistantSrc).toContain("isBuildTargetsReadOnly()");
+		expect(assistantSrc).toContain("isWriteTestsReadOnly()");
+		const planViewSrc = readSrc("src/view/plan/PlanView.tsx");
+		const buildDisabledFn = between(planViewSrc, "const buildPlanDisabled = () => {", "const writeTestsDisabled = () => {");
+		expect(buildDisabledFn).toContain("planTargetsOf(p)");
+		expect(buildDisabledFn).toContain("resolvePlanScriptPath(root, s)");
+	});
+
+	test("[C3-8][C3-9][C3-10][C3-12][CTR-12][CTR-05][REQ-06][REQ-15] Narrow CSS overflow guards, IME composition guards, dynamic Cmd+/Ctrl+ hints, and NodeTests empty-state copy parity", () => {
+		// C3-8: Narrow-viewport CSS rules
+		const css = readSrc("src/view/plan/planCanvas.css");
+		expect(css).toContain("minmax(min(240px, 100%), 1fr)");
+		expect(css).not.toContain("minmax(240px, 1fr)");
+		const implLocBlock = between(css, ".plan-impl-code-loc {", ".plan-impl-open {");
+		expect(implLocBlock).toContain("min-width: 0");
+		expect(implLocBlock).toContain("text-overflow: ellipsis");
+		const implMetaBlock = between(css, ".plan-impl-meta {", ".plan-impl-meta.linked {");
+		expect(implMetaBlock).toContain("min-width: 0");
+		expect(implMetaBlock).toContain("text-overflow: ellipsis");
+		const testHeadRowBlock = between(css, ".plan-test-head-row {", ".plan-test-add-btn {");
+		expect(testHeadRowBlock).toContain("flex-wrap: wrap");
+		expect(testHeadRowBlock).toContain("min-width: 0");
+		const testHeadBtnsBlock = between(css, ".plan-test-head-btns {", ".plan-test-add-btn.subtle {");
+		expect(testHeadBtnsBlock).toContain("flex-wrap: wrap");
+		expect(testHeadBtnsBlock).toContain("min-width: 0");
+		expect(css).toContain(".plan.tight .plan-float-bar");
+
+		// C3-9: IME composition guards (isComposing || keyCode === 229) across ALL plan keyboard handlers
+		const assistantSrc = readSrc("src/view/plan/PlanAssistant.tsx");
+		expect(assistantSrc.match(/if \(e\.isComposing \|\| e\.keyCode === 229\) return;/g)?.length).toBeGreaterThanOrEqual(3);
+		expect(readSrc("src/view/plan/PlanCodeDrilldown.tsx")).toContain("if (e.isComposing || e.keyCode === 229) return;");
+		expect(readSrc("src/view/plan/PlanTextView.tsx")).toContain("if (e.isComposing || e.keyCode === 229) return;");
+		expect(readSrc("src/view/panels/Palette.tsx")).toContain("if (e.isComposing || e.keyCode === 229) return;");
+		const planViewSrc = readSrc("src/view/plan/PlanView.tsx");
+		expect(planViewSrc.match(/if \(e\.isComposing \|\| e\.keyCode === 229\) return;/g)?.length).toBeGreaterThanOrEqual(3);
+
+		// C3-10: Zero hardcoded Ctrl+ strings in user-facing JSX/menus of PlanView.tsx
+		expect(planViewSrc).not.toContain('keys: "Ctrl+C"');
+		expect(planViewSrc).not.toContain('keys: "Ctrl+V"');
+		expect(planViewSrc).not.toContain("(Ctrl+F)");
+		expect(planViewSrc).not.toContain("(Ctrl+C)");
+		expect(planViewSrc).not.toContain("Ctrl+click");
+		expect(planViewSrc).toContain("<For each={planKeysForPlatform()}>");
+
+		// C3-12: NodeTests / PlanTests empty-state copy matches rendered button label ("Quick add" vs "Add test")
+		expect(testEmptyCopy("step", false, true)).toContain("Click Quick add");
+		expect(testEmptyCopy("step", false, false)).toContain("Click Add test");
+		expect(testEmptyCopy("step", true, true)).not.toContain("Click");
+		expect(testEmptyCopy("plan", false, true)).toContain("Click Quick add");
+		expect(testEmptyCopy("plan", false, false)).toContain("Click Add test");
+		expect(testEmptyCopy("plan", true, false)).not.toContain("Click");
 	});
 });

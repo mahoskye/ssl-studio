@@ -23,7 +23,8 @@ import { lspAnswering, session } from "../lsp/session";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { noteCursor } from "../navigation";
 import { docs, isMarkdown } from "../project";
-import { canonical, documents, effectiveSettingsForPath, folderForPath, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, readOnlyFolderForPath, relativeInWorkspace, setState, state, workspaceKey } from "../state";
+import { canonical, documents, effectiveSettingsForPath, folderForPath, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, readOnlyFolderForPath, relativeInWorkspace, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
 import {
 	baseIndentOf,
@@ -41,6 +42,7 @@ import {
 	extractScriptCalls,
 	foldsOf,
 	formatStaysWithin,
+	hasInlineEditDrifted,
 	indentForDrop,
 	insertionLineFor,
 	keepDepth,
@@ -119,6 +121,22 @@ export function resetBlocksSessionCache(): void {
 	setBlocksResetEpoch((v) => v + 1);
 }
 onWorkspaceFullReset(resetBlocksSessionCache);
+
+/** Dynamic platform-aware shortcut hints for Blocks View controls (C3-Q1). */
+export function blocksShortcutLabels(mac = isMacPlatform()) {
+	const find = displayKeyForPlatform("ctrl+f", mac);
+	const undo = displayKeyForPlatform("ctrl+z", mac);
+	const alt = mac ? "Option" : "Alt";
+	return {
+		find,
+		undo,
+		alt,
+		moveUp: `Move up (${alt}+Up)`,
+		moveDown: `Move down (${alt}+Down)`,
+		filter: `Filter regions and procedures (${find})`,
+		overview: `Script structure overview. ${find} filters; ${alt}+Up/Down reorders; Enter toggles code; ${undo} undoes.`,
+	};
+}
 
 /** Respects `prefers-reduced-motion: reduce` before smooth-scrolling cards into view (CTR-11). */
 export function preferredScrollBehavior(): ScrollBehavior {
@@ -199,6 +217,9 @@ export function BlocksView(props: { path: string; group: number }) {
 		setCodeOpenVersion((v) => v + 1);
 	};
 
+	let blocksDisposed = false;
+	let editStartVersion = -1;
+	let editStartEpoch = -1;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let reqSeq = 0;
 	let treeVersionId = -1;
@@ -208,6 +229,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		setVersion((v) => v + 1);
 	};
 	onCleanup(() => {
+		blocksDisposed = true;
 		reqSeq++;
 		clearTimeout(timer);
 		timer = undefined;
@@ -227,10 +249,13 @@ export function BlocksView(props: { path: string; group: number }) {
 			collapsedRoot = root;
 		},
 	);
-	// Reset workbench filter and any in-flight drag state when switching to another file.
+	// Reset workbench filter, open inline editor, and any in-flight drag state when switching to another file.
 	createEffect(
 		() => props.path,
 		() => {
+			editStartVersion = -1;
+			editStartEpoch = -1;
+			setEditing(null);
 			setFilterText("");
 			setFilterOpen(false);
 			setRawBannerOpen(false);
@@ -254,7 +279,7 @@ export function BlocksView(props: { path: string; group: number }) {
 			return () => sub.dispose();
 		},
 	);
-	const pathAndLsp = createMemo(() => `${props.path}\u0000${state.lsp.state}`);
+	const pathAndLsp = createMemo(() => `${props.path}\u0000${state.lsp.state}\u0000${blocksResetEpoch()}`);
 	createEffect(
 		() => ({ key: pathAndLsp(), path: props.path }),
 		({ path }) => {
@@ -284,7 +309,8 @@ export function BlocksView(props: { path: string; group: number }) {
 				return;
 			}
 			const startVersion = model.getVersionId();
-			const stale = () => req !== reqSeq || model.isDisposed() || untrack(doc)?.model !== model || model.getVersionId() !== startVersion;
+			const startEpoch = workspaceResetEpoch();
+			const stale = () => blocksDisposed || req !== reqSeq || workspaceResetEpoch() !== startEpoch || model.isDisposed() || untrack(doc)?.model !== model || model.getVersionId() !== startVersion;
 			void (async () => {
 				try {
 					await session.waitReady().catch(() => {});
@@ -400,13 +426,20 @@ export function BlocksView(props: { path: string; group: number }) {
 		// Citation, decision, and agent-ask commands operate on the block's full line span.
 		const editor = editors[props.group];
 		const model = doc()?.model;
+		const startPath = props.path;
+		const startWs = workspaceRoot();
+		const startEpoch = workspaceResetEpoch();
 		if (model && !model.isDisposed()) {
 			const lineCount = model.getLineCount();
 			const start = Math.max(1, Math.min(n.start, lineCount));
 			const end = Math.max(start, Math.min(n.end, lineCount));
 			editor?.setSelection(new monaco.Range(start, 1, end, model.getLineMaxColumn(end)));
 		}
-		void import("../commands").then((m) => m.runCommand(commandId));
+		void import("../commands").then((m) => {
+			if (blocksDisposed || untrack(() => props.path) !== startPath || untrack(() => workspaceRoot()) !== startWs || workspaceResetEpoch() !== startEpoch) return;
+			if (model && (model.isDisposed() || untrack(doc)?.model !== model)) return;
+			return m.runCommand(commandId);
+		});
 	};
 
 	// Workspace ticket lookup for clickable ticket pills in file banners & comments.
@@ -450,33 +483,40 @@ export function BlocksView(props: { path: string; group: number }) {
 
 	// Governing Plan & Doc citation trace data for subtle badges on procedure and region cards.
 	const govFingerprint = createMemo(() => {
-		const gov = docsGoverningFile(docs(), props.path, state.workspace?.root);
-		return `${props.path}|${state.workspace?.root ?? ""}|${state.treeVersion}|${gov.map((g) => g.file.path).join(",")}`;
+		const folderRoot = folderForPath(props.path)?.path ?? state.workspace?.root;
+		const relInWs = relativeInWorkspace(props.path);
+		const gov = docsGoverningFile(docs(), props.path, folderRoot, [], relInWs);
+		return `${props.path}|${workspaceRoot() ?? ""}|${blocksResetEpoch()}|${state.treeVersion}|${gov.map((g) => g.file.path).join(",")}`;
 	});
 	const [traceData] = createAsyncQuery(govFingerprint, async () => {
-		const { path, wsRoot, allDocs } = untrack(() => ({
+		const { path, wsRoot, allDocs, startEpoch } = untrack(() => ({
 			path: props.path,
 			wsRoot: state.workspace?.root,
 			allDocs: docs(),
+			startEpoch: workspaceResetEpoch(),
 		}));
 		const { folderRoot, relInWs } = untrack(() => ({
 			folderRoot: folderForPath(path)?.path ?? wsRoot,
-			relInWs: relativeInWorkspace(path).replace(/\\/g, "/").toLowerCase(),
+			relInWs: relativeInWorkspace(path).replace(/\\/g, "/"),
 		}));
-		const gov = docsGoverningFile(allDocs, path, wsRoot);
+		const relInWsLower = relInWs.toLowerCase();
+		const gov = docsGoverningFile(allDocs, path, folderRoot, [], relInWs);
 		const planByProc = new Map<string, BlockPlanBadge[]>();
 		const citations: BlockDocCitation[] = [];
 		const canonSelf = canonical(path);
+		const stillHere = () => !blocksDisposed && workspaceResetEpoch() === startEpoch && untrack(() => props.path) === path;
 		const matchesScriptRef = (ref: string) => {
-			if (codeMatchesRef(path, ref, wsRoot)) return true;
-			if (folderRoot && folderRoot !== wsRoot && codeMatchesRef(path, ref, folderRoot)) return true;
+			if (codeMatchesRef(path, ref, folderRoot, relInWs)) return true;
+			if (wsRoot && wsRoot !== folderRoot && codeMatchesRef(path, ref, wsRoot, relInWs)) return true;
 			const cleanRef = ref.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
-			return Boolean(relInWs && cleanRef === relInWs);
+			return Boolean(relInWsLower && cleanRef === relInWsLower);
 		};
 
 		for (const g of gov) {
+			if (!stillHere()) return { planByProc: new Map<string, BlockPlanBadge[]>(), citations: [] as BlockDocCitation[] };
 			if (g.file.group === "plans") {
 				const raw = await readWorkspaceText(g.file.path);
+				if (!stillHere()) return { planByProc: new Map<string, BlockPlanBadge[]>(), citations: [] as BlockDocCitation[] };
 				if (!raw) continue;
 				try {
 					const parsed = JSON.parse(raw) as {
@@ -516,6 +556,7 @@ export function BlocksView(props: { path: string; group: number }) {
 				}
 			} else if (isMarkdown(g.file.path)) {
 				const text = await readWorkspaceText(g.file.path);
+				if (!stillHere()) return { planByProc: new Map<string, BlockPlanBadge[]>(), citations: [] as BlockDocCitation[] };
 				if (!text) continue;
 				const docTitle =
 					g.file.ticket && g.file.title && !g.file.title.startsWith(g.file.ticket)
@@ -608,21 +649,22 @@ export function BlocksView(props: { path: string; group: number }) {
 		{ defer: true },
 	);
 	const [scriptCalls] = createAsyncQuery(
-		() => (state.lsp.state === "running" && session.supports("ssl/callGraph") ? `${props.path}\u0000${read()}\u0000${callsRetry()}` : ""),
+		() => (state.lsp.state === "running" && session.supports("ssl/callGraph") ? `${props.path}\u0000${blocksResetEpoch()}\u0000${read()}\u0000${callsRetry()}` : ""),
 		async (): Promise<Map<string, ProcCallInfo>> => {
-			const { path, model, attempt, startWs } = untrack(() => ({
+			const { path, model, attempt, startWs, startEpoch } = untrack(() => ({
 				path: props.path,
 				model: doc()?.model,
 				attempt: callsRetry(),
 				startWs: workspaceRoot(),
+				startEpoch: workspaceResetEpoch(),
 			}));
 			if (!model || model.isDisposed()) return new Map();
 			const res = await session.request("ssl/callGraph", { textDocument: { uri: model.uri.toString() } }).catch(() => null);
-			if (callsDisposed || untrack(() => props.path) !== path || untrack(() => workspaceRoot()) !== startWs) return new Map();
+			if (callsDisposed || blocksDisposed || untrack(() => props.path) !== path || untrack(() => workspaceRoot()) !== startWs || workspaceResetEpoch() !== startEpoch) return new Map();
 			if (res?.indexing && attempt < 5) {
 				clearTimeout(callsRetryTimer);
 				callsRetryTimer = setTimeout(() => {
-					if (!callsDisposed && untrack(() => props.path) === path && untrack(() => workspaceRoot()) === startWs) {
+					if (!callsDisposed && !blocksDisposed && untrack(() => props.path) === path && untrack(() => workspaceRoot()) === startWs && workspaceResetEpoch() === startEpoch) {
 						setCallsRetry((v) => v + 1);
 					}
 				}, 600);
@@ -726,6 +768,8 @@ export function BlocksView(props: { path: string; group: number }) {
 	 * as the procedure does.
 	 */
 	const formatLines = async (start: number, end: number, raw: Span[] = []) => {
+		const startPath = props.path;
+		const startEpoch = workspaceResetEpoch();
 		const model = doc()?.model;
 		if (!model || model.isDisposed() || isPathReadOnly(props.path)) return;
 		try {
@@ -736,11 +780,13 @@ export function BlocksView(props: { path: string; group: number }) {
 			const kept: monaco.editor.IIdentifiedSingleEditOperation[] = [];
 			for (const run of cutOut({ start: Math.max(1, start), end: Math.min(end, model.getLineCount()) }, raw)) {
 				const edits = await session.formatRanges(model, [[run.start - 1, run.end - 1]], model.getOptions());
-				if (model.isDisposed() || isPathReadOnly(props.path) || model.getVersionId() !== version) return;
+				if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model || isPathReadOnly(startPath) || model.getVersionId() !== version) return;
 				const before = model.getLinesContent();
 				if (edits.length && formatStaysWithin(before, linesWithEdits(before, edits), run)) kept.push(...edits);
 			}
-			if (kept.length && !isPathReadOnly(props.path)) model.pushEditOperations([], kept, () => null);
+			if (kept.length && !blocksDisposed && props.path === startPath && workspaceResetEpoch() === startEpoch && !model.isDisposed() && doc()?.model === model && !isPathReadOnly(startPath)) {
+				model.pushEditOperations([], kept, () => null);
+			}
 		} catch {
 			// The edit stands unformatted; format on save will tidy it.
 		} finally {
@@ -749,8 +795,12 @@ export function BlocksView(props: { path: string; group: number }) {
 	};
 	/** Formats the lines an edit made here left (`editedLines`, model.ts), then reads the tree again. */
 	const formatEdited = async (span: Span, raw: Span[] = []) => {
+		const startPath = props.path;
+		const startEpoch = workspaceResetEpoch();
+		const startModel = doc()?.model;
 		noteOwnEdit();
 		await formatLines(span.start, span.end, raw);
+		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || !startModel || startModel.isDisposed() || doc()?.model !== startModel) return;
 		editedHere();
 	};
 	const parentOf = (target: Node, from: Node | null = tree.root): Node | null => {
@@ -778,10 +828,12 @@ export function BlocksView(props: { path: string; group: number }) {
 		const swapped = swapLines(model.getLinesContent(), step.a, step.b);
 		// Code the server could not read moves as it is written, and is not formatted where it lands.
 		const raw = rawSpans(tree.root, swapped).map((span) => spanAfterSwap(span, step.a, step.b));
+		const startPath = props.path;
+		const startEpoch = workspaceResetEpoch();
 		replaceLines(swapped.start, swapped.end, swapped.lines.join("\n"), false);
 		noteOwnEdit();
 		await formatLines(swapped.start, swapped.end, raw);
-		if (model.isDisposed() || doc()?.model !== model) return;
+		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
 		// The block that was moved stays the selected one. The selected block is the one the text cursor is in,
 		// and the one edit that swaps the two left the cursor where the block used to be, inside its neighbour:
 		// a second Alt+Up or Alt+Down then moved the neighbour, which put the first block back. Moved down, the
@@ -793,21 +845,26 @@ export function BlocksView(props: { path: string; group: number }) {
 	const wrap = async (n: Node) => {
 		const model = doc()?.model;
 		if (!canChange(model) || !within(n)) return;
+		const startPath = props.path;
+		const startEpoch = workspaceResetEpoch();
 		const beforeVer = model.getVersionId();
 		// The card goes into the region whole: a doc block left outside it would no longer be its procedure's.
 		const parent = parentOf(n);
 		const card = parent ? cardOf(parent, n) : { start: n.start, end: n.end };
 		// A name that cannot be a region's name is refused before anything is changed (`regionNameRefusal`), and
 		// asked for again with what was typed, so that only what is in the way has to go.
+		const stillAlive = () => !blocksDisposed && props.path === startPath && workspaceResetEpoch() === startEpoch && !model.isDisposed() && doc()?.model === model;
 		let name = await ask("Name of the new region");
+		if (!stillAlive()) return;
 		while (name !== null && regionNameRefusal(name)) {
 			notify(regionNameRefusal(name)!);
 			name = await ask("Name of the new region", name);
+			if (!stillAlive()) return;
 		}
 		if (name === null) return;
 		name = name.trim();
 		if (!name) return;
-		if (model.isDisposed() || doc()?.model !== model) return;
+		if (!stillAlive()) return;
 		if (isPathReadOnly(props.path)) {
 			const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
 			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit blocks.`);
@@ -818,11 +875,14 @@ export function BlocksView(props: { path: string; group: number }) {
 		const raw = rawSpans(tree.root, card).map((span) => ({ start: span.start + 1, end: span.end + 1 }));
 		replaceLines(card.start, card.end, `/* region ${name};\n${body}\n/* endregion;`, false);
 		await formatLines(card.start, card.end + 2, raw);
+		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
 		editedHere();
 	};
 	const remove = async (n: Node) => {
 		const model = doc()?.model;
 		if (!canChange(model) || !within(n)) return;
+		const startPath = props.path;
+		const startEpoch = workspaceResetEpoch();
 		const beforeVer = model.getVersionId();
 		// A procedure goes with the doc block and the annotation drawn as part of its card: left behind, they
 		// stood above whatever came next. A doc block or an annotation asked to go on its own goes alone.
@@ -830,7 +890,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		const card = n.kind === "procedure" && parent ? cardOf(parent, n) : { start: n.start, end: n.end };
 		const what = n.name ? `${n.name}${card.start < n.start ? " and its doc block" : ""}` : `lines ${n.start}-${n.end}`;
 		if ((await choose(`Delete ${what}? Undo brings it back.`, ["Delete"], { danger: "Delete" })) !== "Delete") return;
-		if (model.isDisposed() || doc()?.model !== model) return;
+		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
 		if (isPathReadOnly(props.path)) {
 			const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
 			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit blocks.`);
@@ -893,6 +953,9 @@ export function BlocksView(props: { path: string; group: number }) {
 		}
 		const open = editing();
 		if (open && open !== key) return notify("Another edit is still open here. Confirm it, or press Escape to drop it, first.");
+		const model = doc()?.model;
+		editStartVersion = model && !model.isDisposed() ? model.getVersionId() : -1;
+		editStartEpoch = workspaceResetEpoch();
 		setEditing(key);
 	};
 	/** Replaces only the condition, then formats the statement's own line: one undo takes back both. */
@@ -909,6 +972,9 @@ export function BlocksView(props: { path: string; group: number }) {
 		// A field nothing was changed in has nothing to keep, and closes; so does one whose file has been closed.
 		const gone = !model || model.isDisposed();
 		if (!isTreeFresh(model)) return void (gone || value.trim() === headerParts(n)?.condition ? setEditing(null) : notify(staleNotice(staleReason(state.lsp.state, session.answering), "edit")));
+		if (hasInlineEditDrifted(editStartVersion, model.getVersionId(), editStartEpoch, workspaceResetEpoch())) {
+			return void (value.trim() === headerParts(n)?.condition ? setEditing(null) : notify("The text changed while you were editing this block. Copy your text or press Escape to drop it."));
+		}
 		setEditing(null);
 		const parts = headerParts(n);
 		const condition = value.trim();
@@ -933,6 +999,10 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (!isTreeFresh(model) || !within(n)) {
 			const unchanged = within(n) && text === lines(n).replace(/\r\n/g, "\n");
 			return void (gone || unchanged ? setEditing(null) : notify(staleNotice(staleReason(state.lsp.state, session.answering), "edit")));
+		}
+		if (hasInlineEditDrifted(editStartVersion, model.getVersionId(), editStartEpoch, workspaceResetEpoch())) {
+			const unchanged = text === lines(n).replace(/\r\n/g, "\n");
+			return void (unchanged ? setEditing(null) : notify("The text changed while you were editing this block. Copy your text or press Escape to drop it."));
 		}
 		setEditing(null);
 		const was = lines(n).replace(/\r\n/g, "\n");
@@ -1040,12 +1110,14 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (targetLine === null) return;
 		const moved = relocateCard(content, card, targetLine);
 		if (!moved) return;
+		const startPath = props.path;
+		const startEpoch = workspaceResetEpoch();
 		const autoFormat = Boolean(effectiveSettingsForPath(props.path).formatOnSave);
 		const raw = autoFormat ? rawSpans(tree.root, { start: moved.start, end: moved.end }).map(moved.mapSpan) : [];
 		replaceLines(moved.start, moved.end, moved.lines.join("\n"), !autoFormat);
 		noteOwnEdit();
 		if (autoFormat) await formatLines(moved.start, moved.start + moved.lines.length - 1, raw);
-		if (model.isDisposed() || doc()?.model !== model) return;
+		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
 		const focusOffset = Math.max(0, payload.focusStart - card.start);
 		const height = Math.max(0, card.end - payload.focusStart);
 		select({ start: moved.newStart + focusOffset, end: moved.newStart + focusOffset + height });
@@ -1078,17 +1150,20 @@ export function BlocksView(props: { path: string; group: number }) {
 	};
 	const dropSnippetFile = async (snippetPath: string, line: number) => {
 		const startPath = props.path;
-		const startVer = doc()?.model.getVersionId();
+		const startModel = doc()?.model;
+		const startVer = startModel?.getVersionId();
+		const startEpoch = workspaceResetEpoch();
 		let text: string;
 		try {
 			const res = await backend.read(snippetPath);
 			if (res.binary) return;
 			text = res.text;
 		} catch (e: any) {
-			return notify(`The snippet could not be read: ${e?.message ?? e}`, "error");
+			if (!blocksDisposed && workspaceResetEpoch() === startEpoch) notify(`The snippet could not be read: ${e?.message ?? e}`, "error");
+			return;
 		}
 		const model = doc()?.model;
-		if (props.path !== startPath || !model || model.isDisposed() || model.getVersionId() !== startVer) return;
+		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || !startModel || !model || model !== startModel || model.isDisposed() || model.getVersionId() !== startVer) return;
 		insertRawAt(line, text);
 	};
 	const endLine = () => (doc()?.model.getLineCount() ?? 0) + 1;
@@ -1181,15 +1256,20 @@ export function BlocksView(props: { path: string; group: number }) {
 	const addNewRegion = async () => {
 		const model = doc()?.model;
 		if (!canChange(model)) return;
+		const startPath = props.path;
+		const startEpoch = workspaceResetEpoch();
+		const stillAlive = () => !blocksDisposed && props.path === startPath && workspaceResetEpoch() === startEpoch && !model.isDisposed() && doc()?.model === model;
 		let name = await ask("Name of the new region");
+		if (!stillAlive()) return;
 		while (name !== null && regionNameRefusal(name, "added")) {
 			notify(regionNameRefusal(name, "added")!);
 			name = await ask("Name of the new region", name);
+			if (!stillAlive()) return;
 		}
 		if (name === null) return;
 		name = name.trim();
 		if (!name) return;
-		if (model.isDisposed() || doc()?.model !== model) return;
+		if (!stillAlive()) return;
 		if (isPathReadOnly(props.path)) {
 			const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
 			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit blocks.`);
@@ -1238,6 +1318,9 @@ export function BlocksView(props: { path: string; group: number }) {
 			return;
 		}
 		void (async () => {
+			const startPath = props.path;
+			const startWs = workspaceRoot();
+			const startEpoch = workspaceResetEpoch();
 			const items: QuickPickOption<CardCallerRef>[] = callers.map((c) => ({
 				value: c,
 				label: c.name,
@@ -1250,7 +1333,7 @@ export function BlocksView(props: { path: string; group: number }) {
 				placeholder: "Filter callers…",
 				items,
 			});
-			if (!picked) return;
+			if (!picked || blocksDisposed || untrack(() => props.path) !== startPath || untrack(() => workspaceRoot()) !== startWs || workspaceResetEpoch() !== startEpoch) return;
 			if (picked.local && !picked.name.endsWith(" (main)")) scrollToLocalProcedure(picked.name, anchorLine);
 			else if (picked.local) {
 				leaveBlocksForNav(anchorLine);
@@ -1298,6 +1381,8 @@ export function BlocksView(props: { path: string; group: number }) {
 		});
 	};
 
+	const shortcutLabels = () => blocksShortcutLabels();
+
 	const moreMenuItems = (node: Node): MenuItem[] => {
 		select(node);
 		const items: MenuItem[] = [];
@@ -1305,7 +1390,15 @@ export function BlocksView(props: { path: string; group: number }) {
 			const { docNode } = cardGroupOf(node);
 			items.push({
 				label: `Show ${node.name || "procedure"} in Call Graph`,
-				run: () => void import("../graph/GraphView").then((m) => m.openGraphFocusedOn(props.path, node.name)),
+				run: () => {
+					const startPath = props.path;
+					const startWs = workspaceRoot();
+					const startEpoch = workspaceResetEpoch();
+					void import("../graph/GraphView").then((m) => {
+						if (blocksDisposed || untrack(() => props.path) !== startPath || untrack(() => workspaceRoot()) !== startWs || workspaceResetEpoch() !== startEpoch) return;
+						m.openGraphFocusedOn(startPath, node.name);
+					});
+				},
 			});
 			if (docNode) {
 				items.push({
@@ -1328,10 +1421,10 @@ export function BlocksView(props: { path: string; group: number }) {
 
 	const Tools = (t: { node: Node }) => (
 		<span class="block-tools" onClick={(e) => e.stopPropagation()} onDblClick={(e) => e.stopPropagation()}>
-			<button type="button" tabindex={-1} title="Move up (Alt+Up)" aria-label="Move up" onClick={() => void move(t.node, -1)}>
+			<button type="button" tabindex={-1} title={shortcutLabels().moveUp} aria-label="Move up" onClick={() => void move(t.node, -1)}>
 				<Icon name="arrow-up" />
 			</button>
-			<button type="button" tabindex={-1} title="Move down (Alt+Down)" aria-label="Move down" onClick={() => void move(t.node, 1)}>
+			<button type="button" tabindex={-1} title={shortcutLabels().moveDown} aria-label="Move down" onClick={() => void move(t.node, 1)}>
 				<Icon name="arrow-down" />
 			</button>
 			<button type="button" tabindex={-1} title="Show in text" aria-label="Show in text" onClick={() => select(t.node, true)}>
@@ -1576,6 +1669,7 @@ export function BlocksView(props: { path: string; group: number }) {
 	};
 	const editable = (n: Node) => (n.kind === "text" && !isNonEditableCloser(n)) || n.kind === "raw";
 	const onKey = (e: KeyboardEvent) => {
+		if (e.isComposing || e.keyCode === 229) return;
 		// An edit kept open because it could not be made yet is dropped with Escape from anywhere in the view, as
 		// its notice says: the editor's own Escape only hears the key while the keyboard is in it.
 		if (editing() && e.key === "Escape") return e.preventDefault(), e.stopPropagation(), void setEditing(null);
@@ -1647,6 +1741,20 @@ export function BlocksView(props: { path: string; group: number }) {
 	createEffect(
 		() => blocksResetEpoch(),
 		() => {
+			reqSeq++;
+			treeVersionId = -1;
+			clearTimeout(callsRetryTimer);
+			callsRetryTimer = undefined;
+			setCallsRetry(0);
+			editStartVersion = -1;
+			editStartEpoch = -1;
+			setEditing(null);
+			setFilterText("");
+			setFilterOpen(false);
+			setRawBannerOpen(false);
+			setDraggingCard(null);
+			setCardDrop(null);
+			setDropAt(null);
 			restoredScrollForPath = null;
 			setCollapseVersion((v) => v + 1);
 			setCodeOpenVersion((v) => v + 1);
@@ -1676,10 +1784,14 @@ export function BlocksView(props: { path: string; group: number }) {
 			if (key) queueMicrotask(() => scroller?.querySelector(".selected")?.scrollIntoView({ block: "nearest" }));
 		},
 	);
-	// Leaving an edit gives the keys back to the view.
+	// Leaving an edit gives the keys back to the view and clears the edit start version anchor.
 	createEffect(
 		() => editing(),
 		(now, before) => {
+			if (!now) {
+				editStartVersion = -1;
+				editStartEpoch = -1;
+			}
 			if (before && !now) scroller?.focus({ preventScroll: true });
 		},
 		{ defer: true },
@@ -1706,6 +1818,7 @@ export function BlocksView(props: { path: string; group: number }) {
 							onClick={(e) => e.stopPropagation()}
 							onDblClick={(e) => e.stopPropagation()}
 							onKeyDown={(e) => {
+								if (e.isComposing || e.keyCode === 229) return;
 								if (e.key === "Escape") {
 									e.preventDefault();
 									e.stopPropagation();
@@ -1748,6 +1861,9 @@ export function BlocksView(props: { path: string; group: number }) {
 								return;
 							}
 							void (async () => {
+								const startPath = props.path;
+								const startWs = workspaceRoot();
+								const startEpoch = workspaceResetEpoch();
 								const items: QuickPickOption<BlockPlanBadge>[] = list.map((pl) => ({
 									value: pl,
 									label: pl.title,
@@ -1760,10 +1876,9 @@ export function BlocksView(props: { path: string; group: number }) {
 									placeholder: "Filter governing plans…",
 									items,
 								});
-								if (picked) {
-									leaveBlocksForNav(p.node.start);
-									void openFile(picked.path);
-								}
+								if (!picked || blocksDisposed || untrack(() => props.path) !== startPath || untrack(() => workspaceRoot()) !== startWs || workspaceResetEpoch() !== startEpoch) return;
+								leaveBlocksForNav(p.node.start);
+								void openFile(picked.path);
 							})();
 						}}
 					>
@@ -1790,6 +1905,9 @@ export function BlocksView(props: { path: string; group: number }) {
 										return;
 									}
 									void (async () => {
+										const startPath = props.path;
+										const startWs = workspaceRoot();
+										const startEpoch = workspaceResetEpoch();
 										const items: QuickPickOption<BlockDocCitation>[] = cur.map((c) => ({
 											value: c,
 											label: c.docTitle,
@@ -1803,10 +1921,9 @@ export function BlocksView(props: { path: string; group: number }) {
 											placeholder: "Filter citing documents…",
 											items,
 										});
-										if (picked) {
-											leaveBlocksForNav(p.node.start);
-											void openFile(picked.docPath, { reveal: { line: picked.docLine } });
-										}
+										if (!picked || blocksDisposed || untrack(() => props.path) !== startPath || untrack(() => workspaceRoot()) !== startWs || workspaceResetEpoch() !== startEpoch) return;
+										leaveBlocksForNav(p.node.start);
+										void openFile(picked.docPath, { reveal: { line: picked.docLine } });
 									})();
 								}}
 							>
@@ -1894,6 +2011,7 @@ export function BlocksView(props: { path: string; group: number }) {
 								rows={p.node.end - p.node.start + 1}
 								onInput={(e) => fitEdit(e.currentTarget)}
 								onKeyDown={(e) => {
+									if (e.isComposing || e.keyCode === 229) return;
 									if (e.key === "Escape") {
 										e.preventDefault();
 										e.stopPropagation();
@@ -1941,6 +2059,7 @@ export function BlocksView(props: { path: string; group: number }) {
 									rows={p.node.end - p.node.start + 1}
 									onInput={(e) => fitEdit(e.currentTarget)}
 									onKeyDown={(e) => {
+										if (e.isComposing || e.keyCode === 229) return;
 										if (e.key === "Escape") {
 											e.preventDefault();
 											e.stopPropagation();
@@ -2558,7 +2677,11 @@ export function BlocksView(props: { path: string; group: number }) {
 													<div class="wb-chips">
 														<For each={s().params}>
 															{(param) => {
-																const def = () => s().defaults[param.toLowerCase()];
+																const def = () => {
+																	const d = s().defaults;
+																	const k = param.toLowerCase();
+																	return Object.hasOwn(d, k) ? d[k] : undefined;
+																};
 																return (
 																	<span class="wb-chip code" title={def() ? `${param} (default: ${def()})` : param}>
 																		<span>{param}</span>
@@ -2822,7 +2945,10 @@ export function BlocksView(props: { path: string; group: number }) {
 													{(param) => {
 														const key = param.toLowerCase();
 														const tip = () => paramMap().get(key);
-														const def = () => paramDefaults().defaults[key];
+														const def = () => {
+															const d = paramDefaults().defaults;
+															return Object.hasOwn(d, key) ? d[key] : undefined;
+														};
 														const title = () => {
 															const bits = [param];
 															if (def()) bits.push(`default: ${def()}`);
@@ -3194,7 +3320,7 @@ export function BlocksView(props: { path: string; group: number }) {
 	return (
 		<div class="blocks" onKeyDown={onKey}>
 			<div class="blocks-bar">
-				<span class="wb-stats" title="Script structure overview. Ctrl+F filters; Alt+Up/Down reorders; Enter toggles code; Ctrl+Z undoes.">
+				<span class="wb-stats" title={shortcutLabels().overview}>
 					{statsLabel() || "Script workbench"}
 				</span>
 				<Show when={totalDiag().errors > 0}>
@@ -3232,6 +3358,7 @@ export function BlocksView(props: { path: string; group: number }) {
 								value={filterText()}
 								onInput={(e) => setFilterText(e.currentTarget.value)}
 								onKeyDown={(e) => {
+									if (e.isComposing || e.keyCode === 229) return;
 									if (e.key === "Escape") {
 										e.preventDefault();
 										e.stopPropagation();
@@ -3264,7 +3391,7 @@ export function BlocksView(props: { path: string; group: number }) {
 						</div>
 					</Show>
 					<Show when={!filterOpen() && !filterText().length}>
-						<button type="button" class="blocks-bar-btn icon-only" title="Filter regions and procedures (Ctrl+F)" aria-label="Filter regions and procedures" onClick={openWorkbenchFilter}>
+						<button type="button" class="blocks-bar-btn icon-only" title={shortcutLabels().filter} aria-label="Filter regions and procedures" onClick={openWorkbenchFilter}>
 							<Icon name="search" />
 						</button>
 					</Show>
