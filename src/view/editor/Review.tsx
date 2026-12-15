@@ -8,9 +8,11 @@ import { DEFAULT_CODE_FONT, resolveFontStack } from "../../shared/fonts";
 import { frontMatter } from "../../shared/frontMatter";
 import { diffMarkdownBlocks, diffPlainTextHtml, type MarkdownDiffRow } from "../../shared/markdownDiff";
 import { initialReviewLayout, reviewLayoutKey, type ReviewFormat, type ReviewLayout } from "../../shared/menuBar";
+import { formatDiagnosticWithHint } from "../../shared/sslStarterPack";
 import { Icon } from "../Icon";
 import { createEffect, createMemo, createSignal, For, onSettled, Show, snapshot, untrack } from "solid-js";
 import { choose } from "../dialogs";
+import { session } from "../lsp/session";
 import { modalOpen } from "../modal";
 import { rowMenuOpen } from "../panels/RowMenu";
 import { canonical, focusEditor, isInsideWorkspace, isPathReadOnly, keepTab, relativeInWorkspace, setState, state, notify, workspaceResetEpoch } from "../state";
@@ -62,7 +64,11 @@ export type Review = {
 	onAccept: (text: string) => void | Promise<void>;
 	onReject?: () => void | Promise<void>;
 	/** Optional repair handoff shown when a check fails (`ok === false`) or Accept is blocked (ADR 0058). Drafts only — never auto-sends. */
-	onFixWithAgent?: (proposedText: string) => void;
+	onFixWithAgent?: (proposedText: string, live?: { checks?: Check[]; note: string | undefined }) => void;
+	/** Suppresses zero-token starlims-lsp Quick Fix (e.g. Tidy Step 5 comment-only reviews where code token edits must not occur). */
+	disableQuickFix?: boolean;
+	/** Optional callback invoked after Quick Fix edits the proposal so caller-specific checks (e.g. No SSL errors, Tidy delta, Plan build) stay accurate. */
+	onRefreshChecks?: (proposedText: string) => Promise<{ checks: Check[]; note?: string; hasNote?: boolean } | null>;
 };
 
 export type ComparisonInput = {
@@ -80,8 +86,75 @@ const [review, setReview] = createSignal<Review | null>(null);
 /** Synchronous mirror of `review()` so Solid 2 deferred writes never cause stale read-after-write in `reviewFlow` or `closeComparison`. */
 let currentReview: Review | null = null;
 /** True when the Review header should offer the non-sending "Fix with Agent" draft button (ADR 0058, DEF-3). */
-export function canShowFixWithAgent(r: Pick<Review, "compare" | "onFixWithAgent" | "checks" | "blocked">, isReadOnly: boolean): boolean {
-	return Boolean(!r.compare && !isReadOnly && r.onFixWithAgent && (r.checks?.some((c) => c.ok === false) || r.blocked));
+export function canShowFixWithAgent(
+	r: Pick<Review, "compare" | "onFixWithAgent" | "checks" | "blocked">,
+	isReadOnly: boolean,
+	checksOverride?: Check[],
+): boolean {
+	const activeChecks = checksOverride ?? r.checks;
+	return Boolean(!r.compare && !isReadOnly && r.onFixWithAgent && (activeChecks?.some((c) => c.ok === false) || r.blocked));
+}
+/** True when the Review header should offer the zero-token starlims-lsp "Quick Fix (N)" button (Phase B, ADR 0059). */
+export function canShowQuickFix(
+	r: Pick<Review, "compare" | "language" | "disableQuickFix" | "blocked">,
+	isReadOnly: boolean,
+	fixCount: number,
+): boolean {
+	return Boolean(!r.compare && !r.disableQuickFix && !r.blocked && !isReadOnly && r.language === "ssl" && fixCount > 0);
+}
+
+/**
+ * Rebuilds standard SSL proposal checks (`No SSL errors` / `SSL language server check` / `No errors`)
+ * from a fresh `session.analyze()` result using the exact caller severity rules (`ok: errs.length === 0`).
+ * When `updateNote` is true (Agent proposals), updates the diagnostic bullet note (clearing to `undefined` when clean).
+ */
+export function refreshSslProposalChecks(
+	baseChecks: readonly Check[],
+	analysis: { diagnostics: readonly { code?: string; severity: number; message: string; line: number }[]; timedOut: boolean } | null,
+	updateNote: boolean,
+): { checks: Check[]; note?: string; hasNote?: boolean } {
+	if (!analysis || analysis.timedOut) {
+		return {
+			checks: baseChecks.map((c) =>
+				c.label === "No SSL errors" || c.label === "SSL language server check"
+					? { label: "SSL language server check", ok: null, detail: "Language server did not answer; verify manually." }
+					: c.label === "No errors"
+						? { label: "No errors", ok: null, detail: "Language server did not answer; verify manually." }
+						: c,
+			),
+			...(updateNote ? { note: undefined, hasNote: false } : {}),
+		};
+	}
+	const errs = analysis.diagnostics.filter((d) => d.severity === 1);
+	const warns = analysis.diagnostics.filter((d) => d.severity === 2);
+	const checks = baseChecks.map((c) => {
+		if (c.label === "No SSL errors" || c.label === "SSL language server check") {
+			return {
+				label: "No SSL errors",
+				ok: errs.length === 0,
+				detail: errs.length
+					? `${errs.length} error${errs.length === 1 ? "" : "s"} — Line ${errs[0]!.line}: ${errs[0]!.message}`
+					: warns.length
+						? `${warns.length} warning${warns.length === 1 ? "" : "s"}`
+						: "0 errors, 0 warnings",
+			};
+		}
+		if (c.label === "No errors") {
+			return {
+				label: "No errors",
+				ok: errs.length === 0,
+				detail: `${errs.length + warns.length} errors and warnings`,
+			};
+		}
+		return c;
+	});
+	if (!updateNote) return { checks, hasNote: false };
+	const topFindings = [...errs, ...warns].slice(0, 12);
+	return {
+		checks,
+		hasNote: true,
+		note: topFindings.length ? topFindings.map((d) => `- ${formatDiagnosticWithHint(d)}`).join("\n") : undefined,
+	};
 }
 export const currentReviewSync = (): Review | null => currentReview;
 export { review };
@@ -301,6 +374,10 @@ export function ReviewView() {
 	const [size, setSize] = createSignal("");
 	/** Live proposed text synced from Monaco so Rendered / Table views reflect in-review edits. */
 	const [liveProposed, setLiveProposed] = createSignal(r.proposed);
+	const [liveChecks, setLiveChecks] = createSignal<Check[] | undefined>(r.checks);
+	const [liveNote, setLiveNote] = createSignal<string | undefined>(r.note);
+	const [quickFixState, setQuickFixState] = createSignal<{ text: string; fixedCount: number; source: string } | null>(null);
+	const [quickFixing, setQuickFixing] = createSignal(false);
 	/** Explicit per-format diff layout (ADR 0027): Markdown defaults to Rendered, CSV to Table, code to Split. */
 	const [diffLayout, setDiffLayout] = createSignal<ReviewLayout>(initialReviewLayout(reviewFormat, recall(layoutKey)));
 	const [mdOnlyChanged, setMdOnlyChanged] = createSignal(false);
@@ -320,7 +397,8 @@ export function ReviewView() {
 	const blockedReason = createMemo(
 		() => r.blocked ?? (targetIsReadOnly() ? "This file is in a read-only workspace folder. Unlock the folder to apply changes." : undefined),
 	);
-	const canFixWithAgent = createMemo(() => canShowFixWithAgent(r, isReadOnly()));
+	const canFixWithAgent = createMemo(() => canShowFixWithAgent(r, isReadOnly(), liveChecks()));
+	const canQuickFix = createMemo(() => canShowQuickFix(r, isReadOnly(), quickFixState()?.fixedCount ?? 0));
 	const leftLabel = r.compare?.left ?? r.sides?.left ?? "Now";
 	const rightLabel = r.compare?.right ?? r.sides?.right ?? "Proposed";
 	const label = r.acceptLabel ?? "Accept";
@@ -385,6 +463,9 @@ export function ReviewView() {
 		const original = monaco.editor.createModel(r.original, r.language);
 		const proposed = (proposedModel = monaco.editor.createModel(r.proposed, r.language));
 		if (r.original.includes("\n")) proposed.setEOL(original.getEndOfLineSequence());
+		// Keep liveProposed synced to proposedModel's normalized EOL (e.g. CRLF from Windows/Designer originals)
+		// BEFORE the Quick Fix probe runs so applyQuickFix's source-equality guard matches cleanly (ADR 0059).
+		setLiveProposed(proposed.getValue());
 		// The Code font is given here as well as in the effect below: that effect's first run comes before this
 		// editor exists, so until a setting changed both sides showed Monaco's own font.
 		const codeFont = resolveFontStack(state.settings.codeFont, DEFAULT_CODE_FONT);
@@ -407,7 +488,14 @@ export function ReviewView() {
 		for (const side of [diff.getOriginalEditor(), diff.getModifiedEditor()]) side.createContextKey("isWeb", true);
 		// How large the change is, kept up to date as the right side is edited.
 		const sized = diff.onDidUpdateDiff(() => setSize(changeSize(diff.getLineChanges())));
-		const synced = proposed.onDidChangeContent(() => setLiveProposed(proposed.getValue()));
+		const synced = proposed.onDidChangeContent(() => {
+			setLiveProposed(proposed.getValue());
+			// When Ctrl+Z undoes back to the untouched proposal, restore the initial check badges and note immediately.
+			if (proposed.getAlternativeVersionId() === untouched) {
+				setLiveChecks(r.checks);
+				setLiveNote(r.note);
+			}
+		});
 		const stopHoverSevs = [diff.getOriginalEditor(), diff.getModifiedEditor()].map((side) => observeMarkerHoverSeverity(side));
 		untouched = proposed.getAlternativeVersionId();
 		// Escape needs the keyboard in here. Typing somewhere else (the agent's composer) is left alone.
@@ -445,6 +533,8 @@ export function ReviewView() {
 		};
 		if (canCloseOnWindowEscape) window.addEventListener("keydown", onWindowEscape);
 		return () => {
+			mountedAlive = false;
+			probeSeq++;
 			const activeBeforeUnmount = document.activeElement;
 			const reviewIsland = root?.closest?.(".virtual-group") ?? root;
 			const hadFocus = Boolean(activeBeforeUnmount && reviewIsland?.contains(activeBeforeUnmount));
@@ -490,12 +580,80 @@ export function ReviewView() {
 		},
 	);
 
+	// Probe starlims-lsp `source.fixAll` on editable SSL proposals so safe mechanical issues
+	// can be fixed in milliseconds with zero LLM tokens before falling back to Fix with Agent.
+	let probeSeq = 0;
+	let mountedAlive = true;
+	let isQuickFixing = false;
+	createEffect(
+		() => ({
+			text: liveProposed(),
+			readOnly: isReadOnly(),
+			running: state.lsp.state === "running",
+			fixAllReady: session.supportsFixAll(),
+		}),
+		({ text, readOnly, running, fixAllReady }) => {
+			const seq = ++probeSeq;
+			// Clear any prior quick-fix snapshot synchronously so edits never leave a stale clickable button during debounce.
+			setQuickFixState(null);
+			if (r.compare || r.disableQuickFix || r.blocked || readOnly || r.language !== "ssl" || !running || !fixAllReady) {
+				return;
+			}
+			const timer = setTimeout(() => {
+				const scratchName = r.path ? baseName(r.path) : "proposal.ssl";
+				void session
+					.scratchFixAll(text, scratchName)
+					.then((res) => {
+						if (!mountedAlive || seq !== probeSeq || !res.supported || res.fixedCount <= 0 || res.text === text) {
+							if (mountedAlive && seq === probeSeq) setQuickFixState(null);
+							return;
+						}
+						setQuickFixState({ text: res.text, fixedCount: res.fixedCount, source: text });
+					})
+					.catch(() => {
+						if (mountedAlive && seq === probeSeq) setQuickFixState(null);
+					});
+			}, 120);
+			return () => clearTimeout(timer);
+		},
+	);
+
+	const applyQuickFix = async () => {
+		if (isBusy || isRejecting || isQuickFixing || busy() || rejecting() || quickFixing() || isReadOnly() || !proposedModel || proposedModel.isDisposed()) return;
+		const qf = quickFixState();
+		if (!qf || qf.fixedCount <= 0) return;
+		const currentText = proposedModel.getValue();
+		if (currentText !== qf.source) return;
+		isQuickFixing = true;
+		setQuickFixing(true);
+		try {
+			proposedModel.pushStackElement();
+			proposedModel.pushEditOperations([], [{ range: proposedModel.getFullModelRange(), text: qf.text }], () => null);
+			proposedModel.pushStackElement();
+			setQuickFixState(null);
+			// Capture the model's actual post-edit text (after Monaco EOL normalization, e.g. CRLF) before async check refresh.
+			const appliedText = proposedModel.getValue();
+			if (r.onRefreshChecks && state.lsp.state === "running") {
+				const refreshed = await r.onRefreshChecks(appliedText).catch(() => null);
+				if (!mountedAlive || !proposedModel || proposedModel.isDisposed() || proposedModel.getValue() !== appliedText || !refreshed) {
+					return;
+				}
+				setLiveChecks(refreshed.checks);
+				if (refreshed.hasNote) setLiveNote(refreshed.note);
+			}
+		} finally {
+			isQuickFixing = false;
+			if (mountedAlive) setQuickFixing(false);
+		}
+	};
+
 	// Undoing every edit counts as not edited: the version id goes back with the text.
 	const edited = () => !isReadOnly() && Boolean(proposedModel && !proposedModel.isDisposed() && proposedModel.getAlternativeVersionId() !== untouched);
 	let isBusy = false;
 	let isRejecting = false;
 	const accept = async () => {
 		if (isBusy || isRejecting || busy() || rejecting() || r.blocked || !proposedModel) return;
+		if (isQuickFixing || quickFixing()) return;
 		if (blockedReason()) return;
 		isBusy = true;
 		setBusy(true);
@@ -511,6 +669,7 @@ export function ReviewView() {
 	};
 	const reject = async () => {
 		if (isBusy || isRejecting || busy() || rejecting()) return;
+		if (isQuickFixing || quickFixing()) return;
 		isRejecting = true;
 		setRejecting(true);
 		try {
@@ -590,15 +749,28 @@ export function ReviewView() {
 								</button>
 							}
 						>
+							<Show when={canQuickFix()}>
+								<button
+									type="button"
+									class="review-quickfix-btn"
+									disabled={busy() || rejecting() || quickFixing()}
+									title="Apply safe preferred starlims-lsp auto-fixes to the proposed SSL locally (0 LLM tokens, undoable)"
+									onClick={() => void applyQuickFix()}
+								>
+									<Icon name="lightbulb" />
+									<span>Quick Fix ({quickFixState()?.fixedCount})</span>
+								</button>
+							</Show>
 							<Show when={canFixWithAgent()}>
 								<button
 									type="button"
 									class="review-fix-btn"
-									disabled={busy() || rejecting()}
+									disabled={busy() || rejecting() || quickFixing()}
 									title="Draft a fix prompt in the Agent panel with these failed checks (does not send automatically)"
 									onClick={() =>
 										r.onFixWithAgent?.(
 											proposedModel && !proposedModel.isDisposed() ? proposedModel.getValue() : liveProposed(),
+											{ checks: liveChecks(), note: liveNote() },
 										)
 									}
 								>
@@ -606,10 +778,10 @@ export function ReviewView() {
 									<span>Fix with Agent</span>
 								</button>
 							</Show>
-							<button class="primary" disabled={Boolean(blockedReason()) || busy() || rejecting()} title={blockedReason() ?? (busy() ? "Accepting…" : effect)} onClick={() => void accept()}>
+							<button class="primary" disabled={Boolean(blockedReason()) || busy() || rejecting() || quickFixing()} title={blockedReason() ?? (busy() ? "Accepting…" : effect)} onClick={() => void accept()}>
 								{label}
 							</button>
-							<button disabled={busy() || rejecting()} title={busy() ? "Wait for the accept to finish." : `${rejectLabel}: close this review and change nothing (Esc)`} onClick={() => void reject()}>
+							<button disabled={busy() || rejecting() || quickFixing()} title={busy() ? "Wait for the accept to finish." : `${rejectLabel}: close this review and change nothing (Esc)`} onClick={() => void reject()}>
 								{rejectLabel}
 							</button>
 						</Show>
@@ -620,14 +792,14 @@ export function ReviewView() {
 						Not accepted: {error().replace(/\.$/, "")}. Nothing was lost: the proposed text is still here. Try again, or reject.
 					</p>
 				</Show>
-				<Show when={r.checks?.length || r.note || blockedReason()}>
+				<Show when={liveChecks()?.length || liveNote() || blockedReason()}>
 					<div class="review-info">
 						<Show when={blockedReason()}>
 							<p class="review-blocked">{blockedReason()}</p>
 						</Show>
-						<Show when={r.checks?.length}>
+						<Show when={liveChecks()?.length}>
 							<ul class="checks">
-								<For each={r.checks}>
+								<For each={liveChecks()}>
 									{(c) => (
 										<li class={c.ok === null ? "unknown" : c.ok ? "pass" : "fail"} title={c.detail}>
 											{c.ok === null ? "?" : <Icon name={c.ok ? "check" : "close"} />}
@@ -641,8 +813,8 @@ export function ReviewView() {
 								</For>
 							</ul>
 						</Show>
-						<Show when={r.note}>
-							<pre class="review-note">{r.note}</pre>
+						<Show when={liveNote()}>
+							<pre class="review-note">{liveNote()}</pre>
 						</Show>
 					</div>
 				</Show>

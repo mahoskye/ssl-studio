@@ -313,6 +313,15 @@ export type TextEdit = { range: { start: { line: number; character: number }; en
 export function applyTextEdits(text: string, edits: readonly TextEdit[]): string {
 	const starts = [0];
 	for (let i = 0; i < text.length; i++) if (text[i] === "\n") starts.push(i + 1);
+	const isValidRange = (r: TextEdit["range"]) =>
+		Boolean(
+			r &&
+				Number.isInteger(r.start?.line) &&
+				Number.isInteger(r.start?.character) &&
+				Number.isInteger(r.end?.line) &&
+				Number.isInteger(r.end?.character) &&
+				(r.start.line < r.end.line || (r.start.line === r.end.line && r.start.character <= r.end.character)),
+		);
 	const offset = (at: { line: number; character: number }) => {
 		const line = Math.max(0, at.line);
 		if (line >= starts.length) return text.length;
@@ -326,7 +335,9 @@ export function applyTextEdits(text: string, edits: readonly TextEdit[]): string
 		return Math.min(starts[line]! + Math.max(0, at.character), end);
 	};
 	const placed = edits
+		.filter((e) => Boolean(e && typeof e.newText === "string" && isValidRange(e.range)))
 		.map((e, listed) => ({ from: offset(e.range.start), to: offset(e.range.end), text: e.newText, listed }))
+		.filter((e) => e.from <= e.to)
 		.sort((a, b) => b.from - a.from || b.to - a.to || b.listed - a.listed);
 	let out = text;
 	for (const e of placed) out = out.slice(0, e.from) + e.text + out.slice(e.to);

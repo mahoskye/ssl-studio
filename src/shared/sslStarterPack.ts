@@ -51,66 +51,191 @@ export const SSL_ESSENTIALS_GUARDRAIL = [
 	"- SQL safety: SQLExecute uses named ?sVar? markers (never a values array arg); LSelect/LSelect1/LSearch/RunSQL/GetDataSet use positional ? with a values array in the signature slot; GetSSLDataset and SQL .ds use @name.",
 ].join("\n");
 
+// Keys match starlims-lsp's canonical rule codes in internal/providers/diagnostic_codes.go 1:1.
 const DIAGNOSTIC_HINTS: Record<string, string> = {
+	// Comments
+	comment_termination:
+		"SSL comments end with ';'. Add the missing ';' terminator so the comment does not swallow following code.",
 	comment_text_after_terminator:
 		"SSL comments end at the FIRST semicolon; remove any ';' inside comment text (use ',' or '-' instead) and end the comment with a single ';'.",
+	comment_swallows_code:
+		"An unclosed '/*' comment is swallowing code on following lines; terminate the comment with ';' on the line where it belongs.",
 	c_style_comment_closer:
 		"SSL comments close with ';' alone, never '*/' or '; */'.",
-	missing_semicolon:
-		"End every SSL statement, condition line (:IF cond;, :WHILE cond;, :FOR i := 1 :TO n;), and comment with ';'.",
+
+	// Keywords, syntax & blocks
+	keyword_uppercase:
+		"SSL keywords are case-sensitive and must be uppercase (e.g. :IF, :ENDIF, :PROCEDURE, :RETURN).",
+	unknown_keyword:
+		"Use valid uppercase colon-prefixed SSL keywords (:FOR closes with :NEXT;, :CLASS has no :ENDCLASS;).",
+	endfor_invalid:
+		"SSL :FOR loops close with :NEXT;, never :ENDFOR;.",
+	endclass_invalid:
+		"SSL :CLASS runs to the end of the file and has no :ENDCLASS; closer; remove :ENDCLASS;.",
+	unexpected_token:
+		"Check for a missing ';' statement terminator, unbalanced delimiters, or stray punctuation near this token.",
+	unterminated_string:
+		"Close the string literal with its matching delimiter (\", ', or ]) before the end of the statement.",
+	unclosed_block:
+		"Close every opened SSL block (:IF/:ENDIF;, :FOR/:NEXT;, :WHILE/:ENDWHILE;, :BEGINCASE/:ENDCASE;, :TRY/:ENDTRY;, :PROCEDURE/:ENDPROC;).",
+	unmatched_block_end:
+		"Remove the stray block closer or add the missing opening keyword (:IF, :FOR, :WHILE, :BEGINCASE, :TRY, :PROCEDURE).",
+	mismatched_block_end:
+		"Match each block closer with its nearest open block (:IF/:ENDIF;, :FOR/:NEXT;, :WHILE/:ENDWHILE;, :BEGINCASE/:ENDCASE;, :TRY/:ENDTRY;).",
+
+	// Operators & comparisons
+	assignment_in_condition:
+		"Use == (exact comparison) or = inside :IF/:WHILE/:CASE conditions, never the := assignment operator.",
+	bare_logical_operator:
+		"SSL logical operators require dots: .AND., .OR., and .NOT. (never bare AND, OR, NOT).",
+	not_preferred_operator:
+		"Prefer != over <> or # for inequality in STARLIMS 12 SSL.",
+	invalid_operator_sequence:
+		"Use valid SSL operators (:= for assignment, == for exact equality, != for inequality — never === or !==).",
+	equals_vs_strict_equals:
+		"Use == for exact string equality; = performs prefix matching on strings in SSL.",
+	equals_empty_string:
+		"Use Empty(sVal) or sVal == \"\" for empty-string checks; `sVal = \"\"` is always .T. because every string starts with \"\".",
+	parenthesize_negated_comparison:
+		"Parenthesize negated comparisons as `.NOT. (a == b)` because `.NOT.` binds tightly.",
+	nil_not_empty_string:
+		"Compare absent values with NIL or Empty(v), not \"\" when the value may be NIL.",
+	nil_in_operations:
+		"Guard values that may be NIL with Empty() or `v != NIL` before string/numeric operations.",
+
+	// Declarations & variables
+	parameters_first:
+		"Place :PARAMETERS as the very first declaration statement in a script or :PROCEDURE.",
+	default_after_parameters:
+		"Place :DEFAULT statements immediately after :PARAMETERS and before :DECLARE.",
+	default_on_declare_line:
+		"Never put :DEFAULT on a :DECLARE line; :DEFAULT applies only to :PARAMETERS immediately after :PARAMETERS.",
+	declare_initializer:
+		"SSL :DECLARE accepts bare variable names only (no := initializer); assign initial values in separate statements.",
+	empty_parameters:
+		"Omit :PARAMETERS when a script or procedure takes no parameters.",
+	undeclared_variable:
+		"Declare every local variable with :DECLARE (bare identifiers only, no := initializer) before use, or verify parameter spelling.",
+	unused_variable:
+		"Remove unused :DECLARE locals or use them in the procedure body.",
+	redeclare_is_noop:
+		"Remove the duplicate :DECLARE; redeclaring a variable in SSL is a no-op and does not reset its value.",
+	hungarian_type_mismatch:
+		"Align the variable's Hungarian prefix (s string, n numeric, b boolean, d date, a array, o object, fn code block, v variant) with the type assigned to it.",
+
+	// Calls, procedures & classes
 	direct_procedure_call:
 		"Bare Name(...) calls built-in functions only; invoke same-file procedures with DoProc(\"Name\", {args}) or external scripts with ExecFunction(\"Category.Script.Name\", {args}).",
 	doproc_in_class:
 		"DoProc cannot call bare procedure names inside :CLASS methods; use Me:Method(...) or Base:Method(...).",
 	doproc_args_not_array_literal:
 		"Pass arguments to DoProc/ExecFunction inside an SSL brace array literal {arg1, arg2}, or omit the second argument when passing none.",
-	undeclared_variable:
-		"Declare every local variable with :DECLARE (bare identifiers only, no := initializer) before use, or verify parameter spelling.",
-	unused_variable:
-		"Remove unused :DECLARE locals or use them in the procedure body.",
-	hungarian_type_mismatch:
-		"Align the variable's Hungarian prefix (s string, n numeric, b boolean, d date, a array, o object, fn code block, v variant) with the type assigned to it.",
+	execfunction_class_target:
+		"Never call ExecFunction against a :CLASS file; instantiate it with CreateUdObject(\"Category.ClassName\", {args}) and call methods via oObj:Method().",
+	execfunction_missing_quotes:
+		"Pass the target script/procedure name to ExecFunction/DoProc as a quoted string literal (e.g. \"Category.Script.Proc\").",
+	class_instantiation_curly:
+		"Instantiate built-in SSL classes with curly braces (ClassName{}), never parentheses (ClassName()).",
+	createudobject_builtin_misuse:
+		"Instantiate built-in classes with curly braces (e.g. Email{}) instead of CreateUdObject().",
+	dot_property_access:
+		"Access SSL and .NET object members with colon notation (oObj:Prop), never dot notation (oObj.Prop).",
+	unqualified_field_read:
+		"Inside :CLASS methods, qualify class field reads with Me:fieldName (or Base:fieldName for inherited fields).",
+	unqualified_field_assignment:
+		"Inside :CLASS methods, qualify class field assignments with Me:fieldName := ... (or Base:fieldName := ...).",
+	constructor_return_value:
+		"Do not return a value from :PROCEDURE Constructor; constructors initialize Me: fields and return implicitly.",
+	inherit_qualified_name:
+		"Specify :INHERIT with a qualified Category.ClassName path.",
+	me_outside_class:
+		"Me: is only valid inside methods of a :CLASS file.",
+	base_outside_class:
+		"Base: is only valid inside methods of a :CLASS file that declares :INHERIT.",
+	base_requires_inherit:
+		"Base: requires an :INHERIT declaration in the :CLASS file.",
+	one_class_per_file:
+		"Declare only one :CLASS per file (a :CLASS runs to the end of the file).",
+
+	// Control flow & error handling
+	prefer_exitcase:
+		"End each :CASE and :OTHERWISE branch with :EXITCASE; as its final direct statement.",
+	exitcase_last_in_branch:
+		"Place :EXITCASE; as the final direct statement of its :CASE/:OTHERWISE branch (never inside an :IF or followed by more statements).",
+	exitcase_after_return:
+		"Remove unreachable :EXITCASE; placed immediately after :RETURN;.",
+	try_requires_handler:
+		"Every :TRY block must have at least one :CATCH or :FINALLY clause before :ENDTRY;.",
+	try_structure:
+		"Structure error blocks as :TRY; ... :CATCH; ... :FINALLY; ... :ENDTRY; with properly nested clauses.",
+	single_catch:
+		"SSL :TRY blocks allow at most one :CATCH; clause.",
+	single_finally:
+		"SSL :TRY blocks allow at most one :FINALLY; clause.",
+	finally_empty:
+		"Remove empty :FINALLY; clauses or add cleanup logic.",
+	catch_order_before_finally:
+		"Place :CATCH; before :FINALLY; inside a :TRY block.",
+	return_in_finally:
+		"Never place :RETURN inside :FINALLY; save the result and return after :ENDTRY; instead.",
+	exitfor_in_finally:
+		"Never place :EXITFOR inside :FINALLY; set a flag and exit the loop after :ENDTRY; instead.",
+	exitwhile_in_finally:
+		"Never place :EXITWHILE inside :FINALLY; set a flag and exit the loop after :ENDTRY; instead.",
+	loop_in_finally:
+		"Never place :LOOP inside :FINALLY; control loop flow after :ENDTRY; instead.",
+	deprecated_keyword:
+		"Replace legacy :ERROR/:RESUME error handling with structured :TRY/:CATCH/:FINALLY/:ENDTRY;.",
+	mixed_error_handling_families:
+		"Do not mix legacy :ERROR/:RESUME with :TRY/:CATCH in the same script; standardize on :TRY/:CATCH/:FINALLY/:ENDTRY;.",
+	error_handler_structure:
+		"Replace legacy :ERROR/:RESUME structure with :TRY/:CATCH/:ENDTRY; and call GetLastSSLError() + ClearLastSSLError().",
+	iif_guard_ineffective:
+		"IIf(bCond, vTrue, vFalse) evaluates BOTH branches eagerly; replace with :IF/:ELSE/:ENDIF; when guarding NIL, division by zero, or array bounds.",
+
+	// Arrays & formatting
+	zero_based_array_index:
+		"SSL arrays are 1-based (start at index 1 through ALen(aArr)); only .NET collections accessed via colon (e.g. oDs:Tables[0]) are 0-based.",
+	array_index_whole_number:
+		"Use a 1-based integer expression for SSL array indexing.",
+	spaced_skip_commas:
+		"Remove spaces between consecutive skip-commas (write `,,` instead of `, ,`).",
+	trailing_skip_commas:
+		"Remove redundant trailing skip-commas before the closing ')'.",
+	format_arg_not_array:
+		"Pass format arguments as an SSL brace array literal `{arg1, arg2}`.",
+
+	// SQL & data sources
+	sql_injection:
+		"Parameterize SQL values instead of concatenating variables into the SQL string (?sVar? for SQLExecute, positional '?' + values array for LSelect/RunSQL/LSearch).",
 	invalid_sql_param:
 		"Every ?varName? placeholder in SQLExecute must match an in-scope declared variable or parameter.",
 	named_sql_param_unsupported:
 		"Only SQLExecute supports ?varName? placeholders; use positional '?' with a values array for LSelect/LSelect1/LSearch/RunSQL/GetDataSet, or '@name' for GetSSLDataset.",
-	zero_based_array_index:
-		"SSL arrays are 1-based (start at index 1 through ALen(aArr)); only .NET collections accessed via colon (e.g. oDs:Tables[0]) are 0-based.",
-	assignment_in_condition:
-		"Use == (exact comparison) or = inside :IF/:WHILE/:CASE conditions, never the := assignment operator.",
-	bare_logical_operator:
-		"SSL logical operators require dots: .AND., .OR., and .NOT. (never bare AND, OR, NOT).",
-	missing_exitcase:
-		"End each :CASE and :OTHERWISE branch with :EXITCASE; as its final direct statement.",
-	exitcase_not_last:
-		"Place :EXITCASE; as the final direct statement of its :CASE/:OTHERWISE branch (never inside an :IF or followed by more statements).",
-	try_missing_handler:
-		"Every :TRY block must have at least one :CATCH or :FINALLY clause before :ENDTRY;.",
-	control_flow_in_finally:
-		"Never place :RETURN, :EXITFOR, :EXITWHILE, or :LOOP inside :FINALLY; return after :ENDTRY; instead.",
-	default_on_declare:
-		"Never put :DEFAULT on a :DECLARE line; :DEFAULT applies only to :PARAMETERS immediately after :PARAMETERS.",
-	default_order:
-		"Place :PARAMETERS first in a script/procedure and :DEFAULT statements immediately after :PARAMETERS (before :DECLARE).",
-	builtin_class_createudobject:
-		"Instantiate built-in classes with curly braces (e.g. Email{}) instead of CreateUdObject().",
-	class_instantiation_parens:
-		"Instantiate built-in SSL classes with curly braces (ClassName{}), never parentheses (ClassName()).",
-	dot_member_access:
-		"Access SSL and .NET object members with colon notation (oObj:Prop), never dot notation (oObj.Prop).",
-	iif_guard_ineffective:
-		"IIf(bCond, vTrue, vFalse) evaluates BOTH branches eagerly; replace with :IF/:ELSE/:ENDIF; when guarding NIL, division by zero, or array bounds.",
-	equals_string_prefix:
-		"Use == for exact string equality; = performs prefix matching on strings in SSL.",
-	unqualified_class_field:
-		"Inside :CLASS methods, qualify class fields with Me:fieldName (or Base:fieldName for inherited fields).",
-	unknown_keyword:
-		"Use valid uppercase colon-prefixed SSL keywords (:FOR closes with :NEXT;, not :ENDFOR;).",
-	legacy_error_resume:
-		"Replace legacy :ERROR/:RESUME error handling with structured :TRY/:CATCH/:FINALLY/:ENDTRY;.",
-	unclosed_block:
-		"Close every opened SSL block (:IF/:ENDIF;, :FOR/:NEXT;, :WHILE/:ENDWHILE;, :BEGINCASE/:ENDCASE;, :TRY/:ENDTRY;, :PROCEDURE/:ENDPROC;).",
+	complex_sql_placeholder:
+		"SQLExecute ?var? placeholders accept simple variable names only; assign expressions or member reads to a local variable first.",
+	udobject_array_in_clause:
+		"Copy an object's array property to a local variable before using it in an SQLExecute `IN (?aIds?)` clause.",
+	runsql_non_dml:
+		"Use LSelect/LSelect1/SQLExecute for SELECT queries; RunSQL is for DML statements (INSERT/UPDATE/DELETE).",
+	no_default_statements_in_datasource:
+		"Data sources (.ds) use inline `:PARAMETERS sName := default;` instead of separate `:DEFAULT` statements.",
+	datasource_default_required:
+		"Every parameter in a data source (.ds) `:PARAMETERS` list must include an inline `:=` default value.",
+	inline_default_outside_datasource:
+		"Inline `:=` defaults on `:PARAMETERS` are valid only in `.ds` files; use separate `:DEFAULT` lines in server scripts.",
+	datasource_sql_semicolon:
+		"Remove statement-terminating semicolons from SQL data-source bodies.",
+	datasource_undeclared_placeholder:
+		"Declare every `@paramName` used in a SQL data source in its header `:PARAMETERS` list with an inline `:=` default.",
+	datasource_sql_question_placeholder:
+		"SQL data-source bodies use `@paramName` placeholders (declared in `:PARAMETERS`), not positional `?`.",
+	builder_directive_outside_datasource:
+		"Data-source builder directives (:DSN, :TABLENAME, :NULLASBLANK, :INVARIANTDATECOLUMNS) are only valid in `.ds` files.",
 };
+
+/** Canonical list of all starlims-lsp rule codes with built-in repair hints. */
+export const DIAGNOSTIC_HINT_CODES: readonly string[] = Object.freeze(Object.keys(DIAGNOSTIC_HINTS));
 
 /** Returns a concise STARLIMS-specific repair hint for a known starlims-lsp diagnostic rule code, or null. */
 export function diagnosticFixHint(code: string | undefined): string | null {
@@ -150,7 +275,9 @@ export function formatDiagnosticsForPrompt(
 	if (!actionable.length) return "";
 	const errors = actionable.filter((d) => d.severity === 1).length;
 	const warnings = actionable.length - errors;
-	const isSslLsp = /\.(ssl|srvscr|ds)$/i.test(fileLabel) || actionable.every((d) => d.source === "starlims-lsp");
+	const isSslLsp =
+		/\.(ssl|srvscr|ds)$/i.test(fileLabel) ||
+		actionable.every((d) => d.source === "ssl-lsp" || d.source === "starlims-lsp");
 	const labelPrefix = isSslLsp ? "LIVE STARLIMS-LSP DIAGNOSTICS" : "LIVE DIAGNOSTICS";
 	const header = `${labelPrefix} FOR ${fileLabel} (${errors} error${errors === 1 ? "" : "s"}, ${warnings} warning${warnings === 1 ? "" : "s"}):`;
 	const lines: string[] = [header];

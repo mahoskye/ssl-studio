@@ -7,7 +7,7 @@ import { backend, fileExists } from "../backend";
 import { agent, currentModelNow, interrupt, start } from "../agent/store";
 import { fenced, pickPrimarySslBlock } from "../agent/tidy";
 import { ask as askUser, choose } from "../dialogs";
-import { openReview, type Check } from "../editor/Review";
+import { openReview, refreshSslProposalChecks, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { measure } from "../editor/textmate";
 import { session } from "../lsp/session";
@@ -15,7 +15,7 @@ import { cut, MAX_WORK_PROMPT_CHARS, ticketForFile } from "../../shared/workCont
 import { docs } from "../project";
 import { catalogsKeptFor, workPrompt } from "../projectDocs";
 import { applyText, canonical, documents, historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
-import { joinPath, relativeTo } from "../../shared/paths";
+import { baseName, joinPath, relativeTo } from "../../shared/paths";
 import { TEMPLATES } from "../../shared/houseStyle";
 import { fallbackSkillPrompt } from "../../shared/sslStarterPack";
 import { hashText, planHash, planHashMatches, specHash } from "./assist";
@@ -830,6 +830,10 @@ export async function reviewBuild(path: string) {
 		checks,
 		note: opinionNote(run, plan),
 		acceptLabel: existing === null ? "Accept and create the file" : "Accept into the editor",
+		onRefreshChecks: async (nextText) => {
+			const refreshed = await session.analyze(nextText, baseName(reviewTarget)).catch(() => null);
+			return refreshSslProposalChecks(checks, refreshed, false);
+		},
 		onAccept: async (final) => {
 			if (!active()) return;
 			const full = resolvePlanScriptPath(root, script);

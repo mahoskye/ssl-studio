@@ -697,16 +697,21 @@ export async function runStep(index: number) {
 				language: "ssl",
 				checks: stepChecks,
 				note: markdown || undefined,
+				disableQuickFix: Boolean(step.commentsOnly),
+				onRefreshChecks: async (nextText) => ({
+					checks: await checks(text, nextText, Boolean(step.commentsOnly), baseName(path)),
+					hasNote: false,
+				}),
 				effect: "Accepting puts the right side into the editor as one edit you can undo. The file is not saved.",
-				onFixWithAgent: (editedProposed) => {
+				onFixWithAgent: (editedProposed, live) => {
 					void import("./Agent").then((m) =>
 						m.draftFixWithAgent({
 							path,
 							title: `Tidy ${index + 1}/6 ${step.title}`,
-							checks: stepChecks,
+							checks: live?.checks ?? stepChecks,
 							proposed: editedProposed,
 							language: "ssl",
-							note: markdown || undefined,
+							note: live ? live.note : (markdown || undefined),
 						}),
 					);
 				},
