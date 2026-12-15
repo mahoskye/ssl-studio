@@ -377,6 +377,11 @@ async function withMockBackendWs<T>(
 	fn: (pushEvent: (event: string, payload: unknown) => void) => Promise<T>,
 ): Promise<T> {
 	const clients = new Set<any>();
+	// Calls the mock is still answering, and when it last heard one: teardown waits for the app to go quiet
+	// instead of cutting off whatever the last pushed event set going (slow macOS runners took longer than a
+	// fixed sleep, and the cut-off calls failed the run).
+	let inFlight = 0;
+	let lastActivity = Date.now();
 	const server = Bun.serve({
 		port: 0,
 		fetch(req, srv) {
@@ -392,11 +397,16 @@ async function withMockBackendWs<T>(
 			},
 			async message(ws, raw) {
 				const call = JSON.parse(String(raw)) as { id: number; method: string; args: unknown[] };
+				inFlight++;
+				lastActivity = Date.now();
 				try {
 					const result = await handler(call.method, call.args);
 					ws.send(JSON.stringify({ id: call.id, result }));
 				} catch (e: any) {
 					ws.send(JSON.stringify({ id: call.id, error: String(e?.message ?? e) }));
+				} finally {
+					inFlight--;
+					lastActivity = Date.now();
 				}
 			},
 		},
@@ -411,6 +421,11 @@ async function withMockBackendWs<T>(
 		await backendMod.connect();
 		return await fn(pushEvent);
 	} finally {
+		// Quiet means nothing being answered and nothing new for 50 ms; give up after 5 s rather than hang.
+		const giveUpAt = Date.now() + 5000;
+		while (Date.now() < giveUpAt && (inFlight > 0 || Date.now() - lastActivity < 50)) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
 		backendMod.disconnectForTest();
 		(globalThis as any).location.host = prevHost;
 		server.stop(true);
@@ -814,7 +829,12 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 				flush();
 				expect(graphViewMod.graphTicketHighlight()).toBe("EQ-01");
 				pushEvent("workspaceChanged", { workspace: wsAC, reason: "reset" });
-				await new Promise((r) => setTimeout(r, 40));
+				// Wait for the reset itself rather than a fixed 40 ms, which a slow runner can outlast.
+				const resetBy = Date.now() + 5000;
+				while (resetCount < 1 && Date.now() < resetBy) {
+					await new Promise((r) => setTimeout(r, 10));
+					flush();
+				}
 				flush();
 				expect(resetCount).toBeGreaterThanOrEqual(1);
 				expect(instance).toBeGreaterThan(1);
