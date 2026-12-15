@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Closing the SSL Loop: opencode v2.5, Starter Pack, and LSP 3.16 Quick Fixes · SSL Studio</title>
+<meta name="description" content="How ADRs 0057, 0058, and 0059 unified opencode v2.5 customizations, bundled a 28-item STARLIMS 12 Starter Pack, added LSP 3.16 codeAction/documentHighlight/selectionRange to starlims-lsp, synced 82 canonical diagnostic hints, and wired zero-token Quick Fixes in ReviewView (14–15 December 2026).">
+<style>
+:root {
+	--bg: #fbf8f3;
+	--surface: #ffffff;
+	--fg: #23201c;
+	--muted: #6b645a;
+	--rule: #e6dfd3;
+	--accent: #a4471d;
+	--accent-fg: #ffffff;
+	--accent-soft: #f6e6db;
+	--code-bg: #f1ece4;
+	--good: #2f6f3e;
+	--good-soft: #e3f0e4;
+	--warn: #8a5a00;
+	--warn-soft: #f8edd3;
+	--danger: #9e2a2b;
+	--danger-soft: #fae4e4;
+	--shadow: 0 1px 2px rgba(40, 30, 20, .06), 0 4px 16px rgba(40, 30, 20, .05);
+	color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+	:root:not([data-theme="light"]) {
+		--bg: #1b1916;
+		--surface: #24211d;
+		--fg: #ece6dc;
+		--muted: #a49b8e;
+		--rule: #38332c;
+		--accent: #e88a5a;
+		--accent-fg: #1b1916;
+		--accent-soft: #3a2a20;
+		--code-bg: #2c2823;
+		--good: #8fcf9c;
+		--good-soft: #1f3324;
+		--warn: #e2b55c;
+		--warn-soft: #3a2f18;
+		--danger: #f28b8b;
+		--danger-soft: #3d2020;
+		--shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 4px 16px rgba(0, 0, 0, .25);
+		color-scheme: dark;
+	}
+}
+:root[data-theme="dark"] {
+	--bg: #1b1916;
+	--surface: #24211d;
+	--fg: #ece6dc;
+	--muted: #a49b8e;
+	--rule: #38332c;
+	--accent: #e88a5a;
+	--accent-fg: #1b1916;
+	--accent-soft: #3a2a20;
+	--code-bg: #2c2823;
+	--good: #8fcf9c;
+	--good-soft: #1f3324;
+	--warn: #e2b55c;
+	--warn-soft: #3a2f18;
+	--danger: #f28b8b;
+	--danger-soft: #3d2020;
+	--shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 4px 16px rgba(0, 0, 0, .25);
+	color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--fg);
+	font: 17px/1.65 Charter, "Bitstream Charter", "Sitka Text", Cambria, Georgia, serif;
+}
+.ui { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif; }
+code, kbd, pre { font-family: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace; font-size: .86em; }
+code { background: var(--code-bg); padding: .1em .35em; border-radius: 4px; overflow-wrap: anywhere; }
+pre.code-block {
+	margin: 12px 0 0;
+	padding: 14px 16px;
+	background: var(--code-bg);
+	border: 1px solid var(--rule);
+	border-radius: 8px;
+	overflow-x: auto;
+	font-size: 13.5px;
+	line-height: 1.55;
+}
+kbd {
+	display: inline-block;
+	padding: .05em .4em;
+	border: 1px solid var(--rule);
+	border-bottom-width: 2px;
+	border-radius: 5px;
+	background: var(--surface);
+	font-size: .8em;
+	line-height: 1.4;
+	white-space: nowrap;
+}
+a { color: var(--accent); text-underline-offset: 2px; }
+a:hover { text-decoration-thickness: 2px; }
+
+.wrap { max-width: 720px; margin: 0 auto; padding: 0 16px; }
+header.masthead { padding: 56px 0 28px; border-bottom: 1px solid var(--rule); }
+.kicker { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); font-weight: 600; margin: 0 0 14px; }
+.kicker a { color: inherit; text-decoration: none; }
+.kicker a:hover { text-decoration: underline; }
+h1 { font-size: clamp(30px, 5.4vw, 44px); line-height: 1.12; letter-spacing: -.01em; margin: 0 0 16px; font-weight: 700; }
+.dek { font-size: 20px; line-height: 1.5; color: var(--muted); margin: 0 0 22px; }
+.byline { font-size: 14px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.byline span { min-width: 0; }
+
+.stats {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 12px;
+	margin: 28px 0 8px;
+}
+.stat { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 14px 14px 12px; box-shadow: var(--shadow); }
+.stat b { display: block; font-size: 26px; line-height: 1.1; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+.stat span { display: block; font-size: 13px; color: var(--muted); margin-top: 6px; line-height: 1.35; }
+@media (max-width: 640px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+nav.toc { margin: 32px 0 8px; padding: 18px 20px; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; }
+nav.toc h2 { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
+nav.toc ol { margin: 0; padding-left: 22px; font-size: 15px; line-height: 1.7; columns: 2; column-gap: 28px; }
+nav.toc li { break-inside: avoid; }
+@media (max-width: 640px) { nav.toc ol { columns: 1; } }
+
+article h2 {
+	font-size: 27px;
+	line-height: 1.25;
+	margin: 56px 0 14px;
+	letter-spacing: -.005em;
+	scroll-margin-top: 16px;
+}
+article h2 .num { color: var(--accent); font-weight: 600; margin-right: 8px; font-size: .8em; }
+article h3 { font-size: 19px; margin: 32px 0 8px; line-height: 1.35; }
+article p, article li { margin: 0 0 1em; }
+article ul, article ol { padding-left: 24px; margin: 0 0 1.2em; }
+article li { margin-bottom: .55em; }
+article li::marker { color: var(--muted); }
+
+.adr { font-size: 12px; font-weight: 600; letter-spacing: .03em; color: var(--accent); background: var(--accent-soft); padding: 2px 7px; border-radius: 999px; white-space: nowrap; vertical-align: 2px; margin-left: 4px; }
+.pill-good { font-size: 12px; font-weight: 600; color: var(--good); background: var(--good-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.pill-warn { font-size: 12px; font-weight: 600; color: var(--warn); background: var(--warn-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.pill-danger { font-size: 12px; font-weight: 700; color: var(--danger); background: var(--danger-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+
+.callout { border-left: 3px solid var(--accent); background: var(--surface); padding: 14px 18px; margin: 1.6em 0; border-radius: 0 8px 8px 0; box-shadow: var(--shadow); }
+.callout p:last-child { margin-bottom: 0; }
+.callout .label { display: block; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); font-weight: 700; margin-bottom: 4px; }
+.callout.lesson { border-left-color: var(--warn); }
+.callout.lesson .label { color: var(--warn); }
+
+.compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 1.4em 0; }
+.compare > div { border-radius: 8px; padding: 12px 14px; font-size: 15px; line-height: 1.5; min-width: 0; }
+.compare .before { background: var(--warn-soft); }
+.compare .before.p0 { background: var(--danger-soft); }
+.compare .after { background: var(--good-soft); }
+.compare h4 { margin: 0 0 4px; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; }
+.compare .before h4 { color: var(--warn); }
+.compare .before.p0 h4 { color: var(--danger); }
+.compare .after h4 { color: var(--good); }
+.compare p { margin: 0; }
+@media (max-width: 560px) { .compare { grid-template-columns: 1fr; } }
+
+.interactive-box { margin: 1.6em 0; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 18px 20px; box-shadow: var(--shadow); }
+.tab-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.tab-btn {
+	font: 600 13px/1.2 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+	padding: 7px 12px;
+	border-radius: 999px;
+	border: 1px solid var(--rule);
+	background: var(--bg);
+	color: var(--fg);
+	cursor: pointer;
+	transition: border-color .15s, background-color .15s, color .15s;
+}
+.tab-btn:hover { border-color: var(--accent); }
+.tab-btn[aria-selected="true"], .tab-btn[aria-pressed="true"] {
+	background: var(--accent);
+	border-color: var(--accent);
+	color: var(--accent-fg);
+}
+.tab-btn:focus-visible, .theme-toggle:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.sub-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 12px; }
+.sub-header h3 { margin: 0; font-size: 20px; }
+
+.sub-cards { display: grid; gap: 10px; margin-top: 12px; }
+.sub-card { background: var(--bg); border: 1px solid var(--rule); border-radius: 8px; padding: 12px 14px; font-size: 14px; line-height: 1.48; overflow-wrap: anywhere; }
+.sub-card-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 6px 10px; margin-bottom: 4px; }
+.sub-card-top strong { font-size: 15px; color: var(--fg); }
+.sub-card-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.sub-card p { margin: 4px 0 0; color: var(--muted); font-size: 13.8px; }
+
+.badge-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+.line-del { background: var(--danger-soft); color: var(--danger); display: block; margin: 0 -16px; padding: 0 16px; }
+.line-add { background: var(--good-soft); color: var(--good); display: block; margin: 0 -16px; padding: 0 16px; }
+.line-warn { background: var(--warn-soft); color: var(--warn); display: block; margin: 0 -16px; padding: 0 16px; }
+
+.bug-list { display: grid; gap: 12px; }
+.bug-card { border: 1px solid var(--rule); border-radius: 8px; background: var(--bg); overflow: hidden; overflow-wrap: anywhere; }
+.bug-card-body { padding: 13px 15px; }
+.bug-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.bug-card h4 { margin: 0 0 6px; font-size: 16.5px; line-height: 1.3; }
+.bug-card p { margin: 0; font-size: 15px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+.bug-ratchet { padding: 9px 15px; background: var(--good-soft); border-top: 1px solid var(--rule); font-size: 13.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.bug-ratchet strong { color: var(--good); }
+
+figure.bar { margin: 1.6em 0; padding: 16px 18px; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; box-shadow: var(--shadow); }
+figure.bar figcaption { font-size: 14px; color: var(--muted); margin-bottom: 12px; }
+.barrow { display: grid; grid-template-columns: 152px 1fr auto; align-items: center; gap: 10px; margin: 9px 0; font-size: 13.5px; }
+.barrow .track { position: relative; height: 18px; background: var(--code-bg); border-radius: 5px; overflow: hidden; }
+.barrow .fill { height: 100%; border-radius: 5px; }
+.barrow .val { font-size: 13px; font-weight: 600; color: var(--fg); white-space: nowrap; font-variant-numeric: tabular-nums; text-align: right; }
+.barrow .fill.a { background: #a4471d; }
+.barrow .fill.b { background: #2f6f3e; }
+.barrow .fill.c { background: #5a6f8f; }
+.barrow .fill.d { background: #7a4962; }
+@media (max-width: 520px) { .barrow { grid-template-columns: 1fr auto; row-gap: 4px; font-size: 12.5px; } .barrow .track { grid-column: 1 / -1; height: 14px; } }
+
+.wave-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 1.2em 0; }
+.wave-item { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 12px 14px; font-size: 14.5px; line-height: 1.45; }
+.wave-item strong { display: block; margin-bottom: 3px; }
+.wave-item span { color: var(--muted); font-size: 13.5px; }
+@media (max-width: 560px) { .wave-grid { grid-template-columns: 1fr; } }
+
+footer { margin: 64px 0 0; padding: 28px 0 56px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 14px; }
+footer p { margin: 0 0 .6em; }
+.theme-toggle {
+	position: absolute; top: 12px; right: 12px;
+	border: 1px solid var(--rule); background: var(--surface); color: var(--fg);
+	border-radius: 999px; padding: 6px 12px; font-size: 13px; cursor: pointer; box-shadow: var(--shadow);
+}
+.theme-toggle:hover { border-color: var(--accent); }
+@media (max-width: 480px) { body { font-size: 16.5px; } .dek { font-size: 18px; } header.masthead { padding-top: 52px; } .interactive-box { padding: 14px; } }
+@media print { .theme-toggle, .tab-row { display: none; } }
+</style>
+</head>
+<body>
+<button class="theme-toggle ui" type="button" aria-label="Switch between light and dark">Theme</button>
+
+<div class="wrap">
+<header class="masthead">
+	<p class="kicker ui"><a href="../">SSL Studio</a> · AI &amp; LSP Architecture · 14–15 December 2026</p>
+	<h1>Closing the SSL loop: opencode v2.5, Starter Pack, and zero-token LSP Quick Fixes</h1>
+	<p class="dek">With Cycle 3 complete, we turned straight to the workflow developers feel on every turn: blending SSL Studio natively with <code>opencode v2.5</code>, teaching agents idiomatic STARLIMS 12 SSL with a built-in Starter Pack and live diagnostic feedback, and pushing mechanical repairs down into <code>starlims-lsp</code> itself via standard LSP 3.16 code actions, document highlights, and selection ranges.</p>
+	<div class="byline ui">
+		<span>ADRs 0057, 0058 &amp; 0059</span>
+		<span>ssl-studio PRs #23–#25 &middot; starlims-lsp PR #386</span>
+		<span>Independent read-only QA PASS on both repositories</span>
+	</div>
+	<div class="stats ui" role="list">
+		<div class="stat" role="listitem"><b>18,412</b><span>insertions across 107 files in two repositories (<code>ssl-studio</code> + <code>starlims-lsp</code>)</span></div>
+		<div class="stat" role="listitem"><b>82 / 82</b><span><code>DIAGNOSTIC_HINTS</code> synced 1:1 with <code>starlims-lsp</code>&rsquo;s 154 canonical rule codes</span></div>
+		<div class="stat" role="listitem"><b>28</b><span>Phase B edge cases ratcheted across 6 QA passes (18 in Go LSP &middot; 10 in SSL Studio)</span></div>
+		<div class="stat" role="listitem"><b>5,790</b><span>passing Bun 1.4.4 tests (<code>239</code> files, <code>1,180,629</code> assertions) + <code>106</code> new Go LSP tests</span></div>
+	</div>
+</header>
+
+<nav class="toc ui" aria-label="Contents">
+	<h2>Contents</h2>
+	<ol>
+		<li><a href="#why-both">Why agents and the LSP had to move together</a></li>
+		<li><a href="#three-adrs">Interactive explorer: ADRs 0057, 0058 &amp; 0059</a></li>
+		<li><a href="#loop-demo">Interactive walkthrough: zero-token Quick Fix before LLM repair</a></li>
+		<li><a href="#lsp-316">What landed in starlims-lsp (PR #386)</a></li>
+		<li><a href="#ratchets">14 adversarial QA catches that almost shipped</a></li>
+		<li><a href="#compat">Backward compatibility &amp; safety boundaries</a></li>
+		<li><a href="#checks">Verification &amp; 3-OS CI evidence</a></li>
+	</ol>
+</nav>
+
+<article>
+
+<h2 id="why-both"><span class="num ui">1</span>Why agents and the LSP had to move together</h2>
+<p>Right after Cycle 3 wrapped, we hit an architectural fork: should we upgrade <code>starlims-lsp</code> first, or refine our prompts, skills, and custom agents so LLMs actually write idiomatic STARLIMS 12 SSL? The honest answer turned out to be <strong>both, in a deliberate sequence</strong>.</p>
+<p>Fixing the agent layer first (<span class="adr ui">ADR 0057</span> and <span class="adr ui">ADR 0058</span>) solved an immediate bottleneck: SSL Studio had been writing customizations to <code>.agents/</code> while <code>opencode v2.5</code> read <code>.opencode/</code>, fresh workspaces had no starter SSL skills or rules, and <code>composeQuestion()</code> still told tool-enabled personas they could not read files. Wiring live <code>starlims-lsp</code> diagnostics and rule-code hints directly into chat, Tidy, Planning Mode, and <code>ReviewView</code> closed the prompt feedback loop immediately.</p>
+<p>Then came the surprise that made Phase B (<span class="adr ui">ADR 0059</span>) obvious. Auditing our new <code>DIAGNOSTIC_HINTS</code> table against <code>starlims-lsp/internal/providers/diagnostic_codes.go</code> turned up <strong>13 drifted rule slugs</strong> (for example, <code>missing_exitcase</code> instead of <code>prefer_exitcase</code>, and <code>dot_member_access</code> instead of <code>dot_property_access</code>). Worse, we were asking paid or local LLMs to spend tokens repairing purely mechanical syntax mistakes—lowercase <code>:if</code>, bare <code>AND</code>, <code>oObj.Prop</code>, <code>Email()</code>, <code>:ENDFOR</code>—that the language server already pinpoints with lexer accuracy. By <span class="adr ui">ADR 0003</span>, SSL Studio never parses SSL itself; the right fix belonged in <code>starlims-lsp</code>.</p>
+
+<div class="callout ui">
+	<span class="label">Architectural principle</span>
+	<p>Never burn LLM tokens on deterministic syntax repairs. Let <code>starlims-lsp</code> own mechanical quick fixes (<code>source.fixAll</code>), scope-aware highlights, and AST selection ranges—then hand only the remaining semantic or architectural checks to the agent.</p>
+</div>
+
+<h2 id="three-adrs"><span class="num ui">2</span>Interactive explorer: ADRs 0057, 0058 &amp; 0059</h2>
+<p>Switch between the three milestones shipped since Cycle 3 to inspect what changed in each repository, which files landed, and how many fresh-context QA passes each took to clear:</p>
+
+<div class="interactive-box ui">
+	<div class="tab-row" role="tablist" aria-label="Post-Cycle-3 ADRs" id="adrTabs">
+		<button class="tab-btn" role="tab" aria-selected="true" data-adr="a57" type="button">ADR 0057 · opencode v2.5 Blend</button>
+		<button class="tab-btn" role="tab" aria-selected="false" data-adr="a58" type="button">ADR 0058 · SSL Starter Pack</button>
+		<button class="tab-btn" role="tab" aria-selected="false" data-adr="a59" type="button">ADR 0059 · LSP 3.16 &amp; Quick Fix</button>
+	</div>
+	<div id="adrView" role="tabpanel" aria-live="polite"></div>
+</div>
+
+<figure class="bar ui">
+	<figcaption>Code &amp; test-backing footprint across the four PRs (insertions by milestone)</figcaption>
+	<div class="barrow"><span>ADR 0057 (PR #23)</span><div class="track"><div class="fill c" style="width: 100%"></div></div><span class="val">+8,125 &middot; 44 files</span></div>
+	<div class="barrow"><span>LSP 3.16 (LSP #386)</span><div class="track"><div class="fill b" style="width: 51.0%"></div></div><span class="val">+4,147 &middot; 22 files</span></div>
+	<div class="barrow"><span>ADR 0058 (PR #24)</span><div class="track"><div class="fill d" style="width: 45.7%"></div></div><span class="val">+3,711 &middot; 24 files</span></div>
+	<div class="barrow"><span>ADR 0059 (PR #25)</span><div class="track"><div class="fill a" style="width: 29.9%"></div></div><span class="val">+2,429 &middot; 17 files</span></div>
+</figure>
+
+<h2 id="loop-demo"><span class="num ui">3</span>Interactive walkthrough: zero-token Quick Fix before LLM repair</h2>
+<p>Step through a realistic STARLIMS SSL proposal inside <code>ReviewView</code> to see how Phase A (<span class="adr ui">ADR 0058</span>) and Phase B (<span class="adr ui">ADR 0059</span>) work together without ever touching the underlying file until you click <strong>Accept</strong>:</p>
+
+<div class="interactive-box ui">
+	<div class="tab-row" role="tablist" aria-label="ReviewView Quick Fix progression" id="demoTabs">
+		<button class="tab-btn" role="tab" aria-selected="true" data-stage="raw" type="button">1. Agent proposal lands</button>
+		<button class="tab-btn" role="tab" aria-selected="false" data-stage="quickfix" type="button">2. Click Quick Fix (5) · 0 tokens</button>
+		<button class="tab-btn" role="tab" aria-selected="false" data-stage="handoff" type="button">3. Explicit intent &amp; Undo</button>
+	</div>
+	<div id="demoView" role="tabpanel" aria-live="polite"></div>
+</div>
+
+<h2 id="lsp-316"><span class="num ui">4</span>What landed in starlims-lsp (PR #386)</h2>
+<p>In <a href="https://github.com/mahoskye/starlims-lsp/pull/386"><code>mahoskye/starlims-lsp#386</code></a>, we added three standard LSP 3.16 providers backed by normative catalog specifications (<code>catalog/features/{code_actions,document_highlight,selection_range}.md</code>), regenerated feature docs, and <strong>106 new Go test/subtest passes</strong> under <code>go test -count=1 -race ./...</code>:</p>
+
+<div class="wave-grid ui">
+	<div class="wave-item">
+		<strong><code>textDocument/codeAction</code></strong>
+		<span>15 safe preferred quick fixes (<code>isPreferred: true</code>), explicit-intent <code>equals_vs_strict_equals</code> (<code>isPreferred: false</code>), indented <code>/* @ssl-disable-next-line &lt;code&gt;;</code> merge/insert suppressions, and atomic non-overlapping <code>source.fixAll</code>.</span>
+	</div>
+	<div class="wave-item">
+		<strong><code>textDocument/documentHighlight</code></strong>
+		<span>Reuses scope- and role-aware reference resolution across variables, parameters, procedures, direct calls, class fields/methods, and <code>:REGION</code> labels with accurate <code>Read</code> vs. <code>Write</code> classification (including end-of-word cursor positions).</span>
+	</div>
+	<div class="wave-item">
+		<strong><code>textDocument/selectionRange</code></strong>
+		<span>AST-backed expand/shrink selection via <code>BuildSyntaxTree</code> and lexer tokens: inner string content &rarr; quoted literal &rarr; expression/statement &rarr; block &rarr; procedure &rarr; document.</span>
+	</div>
+	<div class="wave-item">
+		<strong>Strict safety boundaries</strong>
+		<span>Every fix is driven strictly by lexer/parser diagnostics—never regex. SSL comments, SQL strings (<code>"..."</code>/<code>'...'</code>/<code>[...]</code>), <code>:REGION</code> raw SQL/HTML payloads, <code>{|x| ...}</code> codeblock literals, <code>oProxy:And</code> members, and plain/hybrid <code>.ds</code> SQL bodies stay byte-for-byte untouched.</span>
+	</div>
+</div>
+
+<p>On the client side (<a href="https://github.com/mahoskye/ssl-studio/pull/25"><code>mahoskye/ssl-studio#25</code></a>), SSL Studio wires three capability-gated Monaco providers in <code>src/view/lsp/session.ts</code>, translates LSP 3.16 <code>DocumentHighlightKind</code> (<code>1/2/3</code>) into Monaco&rsquo;s <code>0/1/2</code> enum, flattens nested <code>SelectionRange</code> chains with cycle protection, registers Command Palette <strong>SSL: Fix All Auto-Fixable Issues</strong> (<code>ssl-fix-all</code>) applying edits as a single undoable <code>applyText()</code> edit, and probes <code>session.scratchFixAll()</code> on editable, unblocked SSL proposals inside <code>ReviewView</code>.</p>
+
+<h2 id="ratchets"><span class="num ui">5</span>14 adversarial QA catches that almost shipped</h2>
+<p>Neither repository passed on the first try. Fresh-context read-only <code>qa-evaluator</code> runs took <strong>4 passes on <code>starlims-lsp</code> (18 edge cases ratcheted)</strong> and <strong>2 passes on <code>ssl-studio</code> (10 findings ratcheted)</strong> before both returned clean <code>VERDICT: PASS</code>. Filter the standout defects below by where they lived:</p>
+
+<div class="interactive-box ui">
+	<div class="tab-row" role="group" aria-label="Filter QA catches" id="bugFilters">
+		<button class="tab-btn" aria-pressed="true" data-filter="all" type="button">All (14)</button>
+		<button class="tab-btn" aria-pressed="false" data-filter="lsp" type="button">starlims-lsp Lexer &amp; Syntax (6)</button>
+		<button class="tab-btn" aria-pressed="false" data-filter="safety" type="button">LSP Client Security &amp; Ranges (4)</button>
+		<button class="tab-btn" aria-pressed="false" data-filter="review" type="button">ReviewView, CRLF &amp; Concurrency (4)</button>
+	</div>
+	<div class="bug-list" id="bugList"></div>
+</div>
+
+<h2 id="compat"><span class="num ui">6</span>Backward compatibility &amp; safety boundaries</h2>
+<p>Because <code>starlims-lsp v0.34.0</code> has not been tagged yet, SSL Studio keeps <code>LSP_PIN</code> at <code>0.33.1</code> while wiring every new provider strictly behind server capability checks (<code>codeActionProvider</code>, <code>documentHighlightProvider</code>, <code>selectionRangeProvider</code>). Against a pinned <code>0.33.1</code> server, all three providers short-circuit with zero JSON-RPC traffic, <code>ReviewView</code> omits <strong>Quick Fix (N)</strong> silently, and running <strong>SSL: Fix All Auto-Fixable Issues</strong> displays a plain non-error notice explaining that the connected server does not advertise <code>source.fixAll</code> yet. Pointing <code>STARLIMS_LSP</code> at a local build—or upgrading to <code>0.34.0+</code> once released—lights up every feature automatically.</p>
+
+<div class="compare ui">
+	<div class="before"><h4>Before Pass 1 QA · Implicit cross-file trust &amp; stale caps</h4><p><code>translateLspCodeActions</code> trusted any non-read-only <code>file://</code> URI (including files outside the workspace), accepted inverted/fractional coordinates, and <code>LspSession.handleDown()</code> kept old <code>capabilities</code> across server restarts.</p></div>
+	<div class="after"><h4>After Pass 2 QA · Single-doc fence &amp; atomic edits</h4><p>Code actions are strictly confined to the active open model (<code>sameDocUri</code>), reject <code>disabled</code> actions, resource ops (<code>create</code>/<code>rename</code>/<code>delete</code>), and malformed edit arrays atomically, prefer <code>documentChanges</code> over <code>changes</code>, honor <code>CancellationToken</code>, and clear <code>capabilities</code>/<code>server</code> in <code>handleDown()</code>.</p></div>
+</div>
+
+<h2 id="checks"><span class="num ui">7</span>Verification &amp; 3-OS CI evidence</h2>
+<p>Every check ran on pinned Bun <code>1.4.4</code> and Go race detector before both PRs were opened, followed by full GitHub Actions CI across all three desktop operating systems:</p>
+<ul>
+	<li><strong><code>starlims-lsp</code> (<a href="https://github.com/mahoskye/starlims-lsp/pull/386">PR #386</a>):</strong> <code>make catalog-check</code>, <code>go vet ./...</code>, and <code>go test -count=1 -race ./...</code> green across all 7 Go packages (<code>106</code> new provider + server tests, including a 7-case negative-safety suite for comments, SQL strings, <code>:REGION</code> payloads, codeblocks, and <code>.ds</code> SQL bodies); live <code>--stdio</code> JSON-RPC probes verified; GitHub Actions <code>Test/test</code> passed.</li>
+	<li><strong><code>ssl-studio</code> (<a href="https://github.com/mahoskye/ssl-studio/pull/25">PR #25</a>):</strong> <code>tsc --noEmit</code> clean, <code>vite build</code> clean (<code>3,019</code> modules), <code>audit_spec_traceability.py --strict-tables --fail-on-unverified</code> PASS (<code>76/76</code> on <code>code-editor-lsp-and-formatting.md</code> + <code>66/66</code> on <code>agent-integration-and-tidy.md</code>), full Bun 1.4.4 suite <strong>5,790 pass / 0 fail</strong> across <code>239</code> files (<code>1,180,629</code> assertions), plus reverse-order mock-isolation check (<code>242/242</code>).</li>
+	<li><strong>Live visual &amp; contrast verification:</strong> 4-point browser matrix (<code>1440&times;900</code> &amp; <code>720&times;800</code> &times; Slate Dusk Dark &amp; Paper Light) against live <code>STARLIMS_LSP=../starlims-lsp/bin/starlims-lsp</code> verifying <code>Ctrl+.</code> lightbulb actions, <code>2</code> Read + <code>3</code> Write document highlights, AST smart selection, and single-step <code>Ctrl+Z</code> undo; 27-theme + Split Warm interior contrast sweep for <code>.review-quickfix-btn</code> (minimum <code>10.48:1</code> resting / <code>8.76:1</code> hover vs. <code>4.5:1</code> WCAG AA).</li>
+	<li><strong>GitHub Actions 3-OS CI:</strong> <code>ubuntu-latest</code> (<code>3m58s</code>), <code>macos-latest</code> (<code>5m0s</code>), and <code>windows-latest</code> (<code>5m26s</code>) all passed on the first run.</li>
+</ul>
+
+<div class="callout lesson ui">
+	<span class="label">What&rsquo;s next</span>
+	<p>Once <code>starlims-lsp#386</code> merges and tags <code>v0.34.0</code>, a one-line <code>LSP_PIN</code> bump in SSL Studio ships zero-token Quick Fixes, Read/Write highlights, and AST Smart Select out of the box to every workspace.</p>
+</div>
+
+</article>
+
+<footer class="ui">
+	<p><a href="../">&larr; Back to all SSL Studio writing</a></p>
+	<p><a href="https://github.com/mahoskye/ssl-studio">SSL Studio repository</a> · <a href="https://github.com/mahoskye/starlims-lsp">starlims-lsp repository</a></p>
+</footer>
+</div>
+
+<script>
+(() => {
+	// Light/dark theme toggle matching site/index.html
+	const root = document.documentElement;
+	const button = document.querySelector(".theme-toggle");
+	let saved = null;
+	try { saved = localStorage.getItem("blog-theme"); } catch {}
+	if (saved === "light" || saved === "dark") root.dataset.theme = saved;
+	const current = () => root.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+	const label = () => { button.textContent = current() === "dark" ? "Light" : "Dark"; };
+	label();
+	button.addEventListener("click", () => {
+		const next = current() === "dark" ? "light" : "dark";
+		root.dataset.theme = next;
+		try { localStorage.setItem("blog-theme", next); } catch {}
+		label();
+	});
+	matchMedia("(prefers-color-scheme: dark)").addEventListener("change", label);
+
+	// 1. Interactive 3-ADR Explorer
+	const adrs = {
+		a57: {
+			title: "ADR 0057 · opencode v2.5 Blended Customizations & Hybrid Runtime",
+			badge: "Merged · PR #23",
+			summary: "44 files (+8,125 / -584 lines) · 1,694-line opencodeBlendAssurance.test.ts · 7 QA passes to PASS",
+			items: [
+				{ name: "opencode-first storage & discovery", tag: "Storage", meta: ".opencode/ + ~/.config/opencode/", note: "New skills, agents, /commands, and rules write straight to native opencode folders while still discovering .agents/, .github/, and docs/knowledge/prompts/ cleanly." },
+				{ name: "Hybrid v2.5 runtime & live reload", tag: "Runtime", meta: ">=2.2.5 <2.6.0", note: "Default private server, opt-in local background service attachment (memory-only password), reasoning variant picker, streamed reasoning disclosure, and in-place POST /api/location/reload." },
+				{ name: "Permission profiles & inline approvals", tag: "Safety", meta: "sandbox · read-only · interactive", note: "Automation stays strictly sandboxed; interactive Custom Agents can opt into read-only or approval-gated interactive profiles with inline cards (shell never offers 'always')." },
+				{ name: "Scoped Planning Mode builds", tag: "Planning", meta: "Single step · stage · tests", note: "Build or update tests for selected steps without rebuilding untouched procedures, and record manual STARLIMS run results that flag drift automatically." }
+			]
+		},
+		a58: {
+			title: "ADR 0058 · SSL Studio Starter Pack & LSP Feedback Loop",
+			badge: "Merged · PR #24",
+			summary: "24 files (+3,711 / -110 lines) · 832-line sslStarterPackAndPromptsAssurance.test.ts · 3 QA passes to PASS",
+			items: [
+				{ name: "Curated 28-item STARLIMS 12 Starter Pack", tag: "Starter Pack", meta: "12 skills · 5 agents · 8 cmds · 3 rules", note: "One-click install into User or Workspace scope (never clobbering edits by default); every shipped SSL example is validated against starlims-lsp --validate --strict --hungarian-types." },
+				{ name: "Profile-aware composeQuestion() framing", tag: "Prompts", meta: "Zero contradiction", note: "Stopped telling read-only and interactive personas they cannot read files, while preserving strict ReviewView diff output for sandboxed sessions." },
+				{ name: "Live Diagnostics (N) chip & Tidy fallbacks", tag: "Context", meta: "18,000-char budget", note: "Hash-tracked live LSP errors and warnings enter chat with rule-code fix hints; Tidy and Planning Mode fall back to compact built-in guidance before Starter Pack install." },
+				{ name: "ReviewView SSL checks & Fix with Agent", tag: "Review", meta: "Non-sending draft", note: "Agent SSL proposals run session.analyze() before Accept, show No SSL errors checks, and offer a one-click Fix with Agent draft handoff that never auto-spends tokens." }
+			]
+		},
+		a59: {
+			title: "ADR 0059 · LSP 3.16 Code Actions, Highlights, Selection & Rule Sync",
+			badge: "CI Green · PR #25 & LSP #386",
+			summary: "39 files across 2 repos (+6,570 / -102 lines) · 1,522-line Phase B Bun suite + 106 Go tests · 6 QA passes to PASS",
+			items: [
+				{ name: "starlims-lsp 3.16 provider trio", tag: "starlims-lsp #386", meta: "15 safe fixes + 2 nav APIs", note: "Added textDocument/codeAction (quickfix + atomic source.fixAll), textDocument/documentHighlight (Read/Write), and AST-backed textDocument/selectionRange with catalog specs." },
+				{ name: "1:1 DIAGNOSTIC_HINTS rule-code sync", tag: "Rule Sync", meta: "82 / 82 canonical codes", note: "Replaced 13 drifted slugs with canonical keys verified verbatim against starlims-lsp diagnostic_codes.go (154 total codes) and recognized source === 'ssl-lsp'." },
+				{ name: "Capability-gated Monaco providers & ssl-fix-all", tag: "Editor", meta: "0.33.1 compatible", note: "Ctrl+. lightbulb, Read/Write symbol highlights, Smart Select, and Command Palette 'SSL: Fix All Auto-Fixable Issues' light up automatically on 0.34.0+ and no-op cleanly on 0.33.1." },
+				{ name: "Zero-token Quick Fix (N) in ReviewView", tag: "Review", meta: "0 tokens · undoable", note: "Editable SSL proposals probe scratchFixAll, fix mechanical issues locally (CRLF-safe), refresh caller check badges in place, and restore original checks on Ctrl+Z." }
+			]
+		}
+	};
+
+	const adrTabs = Array.from(document.querySelectorAll("#adrTabs [role='tab']"));
+	const adrView = document.getElementById("adrView");
+	const renderAdr = (key) => {
+		const a = adrs[key];
+		adrTabs.forEach((b) => b.setAttribute("aria-selected", String(b.dataset.adr === key)));
+		adrView.innerHTML = `
+			<div class="sub-header">
+				<h3>${a.title}</h3>
+				<span class="pill-good">${a.badge}</span>
+			</div>
+			<div style="font-size:13.5px;color:var(--muted);margin-bottom:8px;">${a.summary}</div>
+			<div class="sub-cards">
+				${a.items.map((item) => `
+					<div class="sub-card">
+						<div class="sub-card-top">
+							<strong>${item.name}</strong>
+							<div class="sub-card-meta">
+								<span class="adr">${item.tag}</span>
+								<span class="pill-warn">${item.meta}</span>
+							</div>
+						</div>
+						<p>${item.note}</p>
+					</div>
+				`).join("")}
+			</div>
+		`;
+	};
+	adrTabs.forEach((b) => b.addEventListener("click", () => renderAdr(b.dataset.adr)));
+	renderAdr("a59");
+
+	// 2. Interactive ReviewView Quick Fix Walkthrough
+	const stages = {
+		raw: {
+			badges: `<span class="pill-danger">No SSL errors: 4 errors, 2 findings</span> <span class="adr">Quick Fix (5)</span> <span class="pill-warn">Fix with Agent</span>`,
+			caption: "An agent proposes a STARLIMS SSL procedure with 5 mechanical style/syntax mistakes plus 1 explicit-intent string equality comparison (<code>=</code> vs <code>==</code>). <code>ReviewView</code> probes <code>session.scratchFixAll()</code> after a 120ms settle and lights up <strong>Quick Fix (5)</strong>.",
+			code: `:PROCEDURE CheckOrder;
+:DECLARE bOk, sCode, oObj, sProp;
+bOk := .T.;
+sCode := "AB";
+<span class="line-del">:if bOk AND sCode &lt;&gt; "ZZ";</span>
+<span class="line-del">    oObj := Email();</span>
+<span class="line-del">    sProp := oObj.Subject;</span>
+<span class="line-warn">    bOk := sCode = "A";   /* explicit-intent warning: prefix = vs exact == ;</span>
+:ENDIF;
+:RETURN bOk;
+:ENDPROC;`
+		},
+		quickfix: {
+			badges: `<span class="pill-good">No SSL errors: 1 warning</span> <span class="pill-good">0 LLM tokens spent</span>`,
+			caption: "One click on <strong>Quick Fix (5)</strong> applies <code>starlims-lsp</code>&rsquo;s atomic non-overlapping <code>source.fixAll</code> edit directly to the right-hand Monaco diff model (preserving CRLF on Windows/Designer files), then calls <code>onRefreshChecks()</code>. All 5 mechanical errors vanish in milliseconds, <strong>No SSL errors</strong> flips green (warnings tolerated), and stale diagnostic bullets are pruned cleanly.",
+			code: `:PROCEDURE CheckOrder;
+:DECLARE bOk, sCode, oObj, sProp;
+bOk := .T.;
+sCode := "AB";
+<span class="line-add">:IF bOk .AND. sCode != "ZZ";</span>
+<span class="line-add">    oObj := Email{};</span>
+<span class="line-add">    sProp := oObj:Subject;</span>
+<span class="line-warn">    bOk := sCode = "A";   /* deliberately untouched by source.fixAll ;</span>
+:ENDIF;
+:RETURN bOk;
+:ENDPROC;`
+		},
+		handoff: {
+			badges: `<span class="pill-good">Single-step Ctrl+Z restores checks</span> <span class="adr">Explicit Ctrl+. for ==</span>`,
+			caption: "Because <code>equals_vs_strict_equals</code> can change prefix-matching semantics in STARLIMS SSL, <code>starlims-lsp</code> keeps it as an explicit-intent <code>Ctrl+.</code> action (<code>isPreferred: false</code>)—never silently rewriting it in <code>source.fixAll</code>. If semantic failures remain, <strong>Fix with Agent</strong> forwards only the live post-Quick-Fix checks and never resurrects cleared notes. Pressing <kbd>Ctrl+Z</kbd> back to untouched restores the initial check badges and note immediately.",
+			code: `/* Ctrl+. on line 8 offers two explicit opt-in choices (never run by Quick Fix): ;
+   1. Replace '=' with '==' (strict equality)  [isPreferred: false]
+   2. Insert /* @ssl-disable-next-line equals_vs_strict_equals;  [valid SSL comment honored by starlims-lsp]
+
+/* Tidy Step 5 (Comments) sets disableQuickFix: true so code tokens
+   are never mutated during a comments-only pass. ;`
+		}
+	};
+
+	const demoTabs = Array.from(document.querySelectorAll("#demoTabs [role='tab']"));
+	const demoView = document.getElementById("demoView");
+	const renderStage = (key) => {
+		const s = stages[key];
+		demoTabs.forEach((b) => b.setAttribute("aria-selected", String(b.dataset.stage === key)));
+		demoView.innerHTML = `
+			<div class="badge-bar">${s.badges}</div>
+			<p style="margin:0;font-size:14.5px;color:var(--muted);line-height:1.5;">${s.caption}</p>
+			<pre class="code-block"><code>${s.code}</code></pre>
+		`;
+	};
+	demoTabs.forEach((b) => b.addEventListener("click", () => renderStage(b.dataset.stage)));
+	renderStage("raw");
+
+	// 3. Filterable Adversarial QA Ratchet Deck (14 representative catches across both repos)
+	const bugs = [
+		{ cat: "lsp", tag: "starlims-lsp · Pass 1–3", sev: "P1", area: "code_actions.go", title: "c_style_comment_closer corrupted /*/; and trailing /* foo */*/; comments", desc: "Naive substring matching stripped the wrong slash on degenerate /*/; comments or left a trailing */ unremoved on repeated closers.", ratchet: "Anchored edits strictly to exact lexer token spans and ratcheted both /*/; and /* foo */*/; cases in internal/providers/code_actions_test.go." },
+		{ cat: "lsp", tag: "starlims-lsp · Pass 2", sev: "P1", area: "code_actions.go", title: "prefer_exitcase split single-line :CASE x; DoWork(); :ENDCASE; onto broken lines", desc: "Inserting a newline + indented :EXITCASE; inside a single-line :CASE ... :ENDCASE; branch produced invalid indentation and layout.", ratchet: "Detected single-line branch boundaries and formatted inline vs. multi-line :EXITCASE; insertions cleanly with dedicated test coverage." },
+		{ cat: "lsp", tag: "starlims-lsp · Pass 2", sev: "P1", area: "code_actions.go", title: "direct_procedure_call rewrote self-calls when users overrode rule severity to 'error'", desc: "Self-calls inside a same-named procedure may intentionally wrap an uncataloged vendor built-in; gating only on DiagnosticSeverity allowed config overrides to trigger an unsafe DoProc rewrite.", ratchet: "Refused self-call rewrites structurally regardless of configured severity override, documented in catalog/features/code_actions.md." },
+		{ cat: "lsp", tag: "starlims-lsp · Pass 1–3", sev: "P1", area: "code_actions.go", title: "Hybrid .ds SQL banners, -- comments, and multi-line strings broke suppression comments", desc: "Inserting /* @ssl-disable-next-line ...; inside a multi-line string, comment, :REGION closer, or SQL-mode .ds header corrupted the literal or broke header splitting.", ratchet: "Suppressed disable-next-line actions inside multi-line token interiors and SQL .ds headers, and isolated SQL bodies and CRLF last-line EOLs." },
+		{ cat: "lsp", tag: "starlims-lsp · Pass 2–3", sev: "P1", area: "document_highlight.go", title: "documentHighlight missed end-of-word cursors and asymmetric :PROCEDURE/:REGION/:CLASS refs", desc: "Placing the cursor at the right boundary of an identifier returned empty highlights, and :PROCEDURE declarations, direct calls, and :REGION names did not highlight symmetrically.", ratchet: "Resolved boundary cursor lookups and unified symbol/region/class role matching across Read and Write highlights." },
+		{ cat: "lsp", tag: "starlims-lsp · Pass 3", sev: "P2", area: "selection_range.go", title: "Unterminated nested bracket strings and :PARAMETERS inline defaults skewed selection ranges", desc: "Unclosed nested [...] literals and inline parameter defaults produced jagged or dropped parent spans in selectionRange.", ratchet: "Guarded tok.Unterminated bracket boundaries and inline default AST spans in selection_range.go with regression tests." },
+
+		{ cat: "safety", tag: "ssl-studio · Pass 1", sev: "P1", area: "lsp/session.ts", title: "translateLspCodeActions permitted external file:// URIs, disabled actions & double edits", desc: "isPathReadOnly('/etc/hosts') returned false, CodeAction.disabled was ignored, malformed/resource-op WorkspaceEdits could half-apply, and having both changes and documentChanges double-applied edits.", ratchet: "Confined code actions strictly to the open model (sameDocUri), rejected .git/scratch/disabled/resource ops atomically, and enforced documentChanges precedence." },
+		{ cat: "safety", tag: "ssl-studio · Pass 1", sev: "P1", area: "lsp/edits.ts & session.ts", title: "Inverted (start > end) and fractional (0.5) LSP ranges corrupted buffer text", desc: "isValidLspRange and applyTextEdits accepted inverted or non-integer coordinates (corrupting 'abcdef' into 'abcdeXcdef'), and provideSelectionRanges skipped model.validateRange and length checks.", ratchet: "Enforced integer ordered ranges in isValidLspRange and applyTextEdits (preserving existing negative-integer clamping), added validateRange clamping, and rejected raw.length !== positions.length." },
+		{ cat: "safety", tag: "ssl-studio · Pass 1", sev: "P2", area: "lsp/session.ts & commands.ts", title: "LspSession.handleDown() leaked 0.34.0 capabilities on restart & fixAll raced init", desc: "Switching binaries from 0.34.0 to 0.33.1 kept stale capabilities until next initialize, and fixAllActiveSslDocument checked supportsFixAll() synchronously before awaiting fixAllEdits().", ratchet: "Cleared server/capabilities in handleDown(), awaited session.fixAllEdits(model) directly, and added res.cancelled + workspaceResetEpoch() guards." },
+		{ cat: "safety", tag: "ssl-studio · Pass 1", sev: "P3", area: "lsp/session.ts", title: "hasFixAllCapability treated empty codeActionKinds: [] as true and ignored CancellationToken", desc: "An explicit empty kinds array returned true while 'source.fixAll.*' sub-kinds returned false, and all three new Monaco providers ignored token.isCancellationRequested.", ratchet: "Fixed hasFixAllCapability ([] -> false, 'source.fixAll.*' -> true) and added pre- and post-await CancellationToken checks across all 3 providers." },
+
+		{ cat: "review", tag: "ssl-studio · Pass 1", sev: "P1", area: "editor/Review.tsx", title: "ReviewView Quick Fix silently no-oped on every CRLF (Windows/Designer) file", desc: "proposed.setEOL(original.getEndOfLineSequence()) ran before onDidChangeContent subscribed, leaving liveProposed() as LF while proposedModel.getValue() was CRLF—tripping applyQuickFix's source-equality guard.", ratchet: "Synced setLiveProposed(proposed.getValue()) immediately after setEOL, captured post-edit appliedText, and ratcheted a mounted CRLF ReviewView test." },
+		{ cat: "review", tag: "ssl-studio · Pass 1", sev: "P1", area: "Review.tsx & callers", title: "Quick Fix looked for fictional 'starlims-lsp' check label & resurrected cleared notes", desc: "Real callers emit 'No SSL errors', 'SSL language server check', or 'No errors' (with ok: errs === 0), and updatedNote ?? reviewNote resurrected stale error bullets when all findings cleared.", ratchet: "Exported refreshSslProposalChecks(), wired caller-specific onRefreshChecks across Agent/Tidy/Build/Tests, passed non-resurrecting live note handoffs, and suppressed Quick Fix on Tidy Step 5 and blocked diffs." },
+		{ cat: "review", tag: "ssl-studio · Pass 1", sev: "P2", area: "editor/Review.tsx", title: "Solid 2 deferred signals allowed same-tick Accept/Reject during Quick Fix & stale Ctrl+Z badges", desc: "Without a synchronous let isQuickFixing mirror, same-tick Accept/Reject could race an active Quick Fix; edits left the stale Quick Fix button clickable during the 120ms debounce; and Ctrl+Z left green checks stale.", ratchet: "Added synchronous isQuickFixing lock, cleared quickFixState synchronously before debounce, and restored r.checks/r.note on Ctrl+Z back to untouched." },
+		{ cat: "review", tag: "ssl-studio · ADR 0058", sev: "P1", area: "shared/sslStarterPack.ts", title: "13 DIAGNOSTIC_HINTS slugs drifted from starlims-lsp & source 'ssl-lsp' was unrecognized", desc: "Hints like missing_exitcase and dot_member_access never matched starlims-lsp's canonical codes (prefer_exitcase, dot_property_access), and formatDiagnosticsForPrompt did not recognize source === 'ssl-lsp'.", ratchet: "Synced all 82 hints 1:1 with diagnostic_codes.go (automated cross-repo check asserts 0 unknown codes) and recognized 'ssl-lsp' in prompt headers." }
+	];
+
+	const filterBtns = Array.from(document.querySelectorAll("#bugFilters .tab-btn"));
+	const bugList = document.getElementById("bugList");
+	const renderBugs = (filter) => {
+		filterBtns.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.filter === filter)));
+		const shown = filter === "all" ? bugs : bugs.filter((b) => b.cat === filter);
+		bugList.innerHTML = shown.map((b) => `
+			<div class="bug-card">
+				<div class="bug-card-body">
+					<div class="bug-meta">
+						<span class="${b.sev === "P0" ? "pill-danger" : b.sev === "P1" ? "adr" : "pill-warn"}">${b.sev}</span>
+						<span>${b.tag}</span>
+						<span>&middot;</span>
+						<span>${b.area}</span>
+					</div>
+					<h4>${b.title}</h4>
+					<p>${b.desc}</p>
+				</div>
+				<div class="bug-ratchet"><strong>Ratchet:</strong> ${b.ratchet}</div>
+			</div>
+		`).join("");
+	};
+	filterBtns.forEach((b) => b.addEventListener("click", () => renderBugs(b.dataset.filter)));
+	renderBugs("all");
+})();
+</script>
+</body>
+</html>
