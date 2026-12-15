@@ -401,3 +401,30 @@ among the built-in classes.
 procedures of the scripts it `:INCLUDE`s and what it inherits; `Base:`
 lists what it inherits. A method is offered as a snippet with its
 parameters as placeholders, which the editor already inserts as one.
+
+## Added on 2026-12-14 (ADR 0059)
+
+Three standard LSP 3.16 requests implemented in `starlims-lsp` (catalog entries
+`feature.code_actions`, `feature.document_highlight`, `feature.selection_range`)
+and wired capability-gated in SSL Studio so pinned `0.33.1` degrades cleanly
+while `0.34.0+` or a local `STARLIMS_LSP` build lights them up automatically:
+
+| Request | Method | Capability |
+| --- | --- | --- |
+| L14 | `codeAction` | `codeActionProvider` |
+| L15 | `documentHighlight` | `documentHighlightProvider` |
+| L16 | `selectionRange` | `selectionRangeProvider` |
+
+### L14: code actions (`textDocument/codeAction`)
+
+**Why:** SSL Studio's editor (`Ctrl+.`), Command Palette (`SSL: Fix All Auto-Fixable Issues`), and `ReviewView` (**Quick Fix (N)**) need deterministic, lexer/parser-backed repairs for mechanical SSL mistakes without duplicating any SSL parsing in the IDE (ADR 0003) or spending LLM tokens.
+
+**Behavior:** advertises `codeActionKinds: ["quickfix", "source.fixAll"]`. Safe mechanical fixes are marked `isPreferred: true` and aggregated non-overlapping into atomic `source.fixAll`; explicit-intent fixes (`equals_vs_strict_equals`) and `@ssl-disable-next-line` suppressions are `isPreferred: false` and excluded from `source.fixAll`.
+
+### L15: document highlight (`textDocument/documentHighlight`)
+
+**Why:** moving the cursor onto a variable, parameter, or same-file procedure should highlight every in-scope occurrence with `Read` vs `Write` distinction without leaking into shadowed procedures, comments, plain strings, `:member` accesses, or SQL data-source bodies.
+
+### L16: selection range (`textDocument/selectionRange`)
+
+**Why:** AST-aware expand/shrink selection (`Shift+Alt+Right` / `Shift+Alt+Left`) backed by `BuildSyntaxTree` and lexer tokens lets authors select inner string contents, tokens, statements, branches, control-flow blocks, and whole procedures cleanly.

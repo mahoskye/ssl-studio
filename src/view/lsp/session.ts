@@ -310,6 +310,8 @@ export class LspSession {
 		this.starting = false;
 		this.startKey = "";
 		this.readyFlag = false;
+		this.server = null;
+		this.capabilities = {};
 		setLspReadyEpoch(0);
 		this.initialized = null;
 		this.resetVersions();
@@ -392,6 +394,14 @@ export class LspSession {
 							hover: { contentFormat: ["markdown", "plaintext"] },
 							signatureHelp: { signatureInformation: { documentationFormat: ["markdown", "plaintext"] } },
 							rename: { prepareSupport: true },
+							codeAction: {
+								codeActionLiteralSupport: {
+									codeActionKind: { valueSet: ["quickfix", "source.fixAll"] },
+								},
+								isPreferredSupport: true,
+							},
+							documentHighlight: {},
+							selectionRange: {},
 							publishDiagnostics: { relatedInformation: false },
 							foldingRange: { lineFoldingOnly: true },
 							semanticTokens: { requests: { full: true }, tokenTypes: LEGEND.tokenTypes, tokenModifiers: LEGEND.tokenModifiers, formats: ["relative"] },
@@ -449,6 +459,96 @@ export class LspSession {
 		const name = method.replace(/^ssl\//, "");
 		const version = this.capabilities.experimental?.ssl?.[name];
 		return version === 1;
+	}
+
+	/** Whether the connected server advertises `textDocument/codeAction`. */
+	supportsCodeActions(): boolean {
+		lspReadyEpoch();
+		return hasCodeActionCapability(this.capabilities);
+	}
+
+	/** Whether the connected server advertises `source.fixAll` code actions. */
+	supportsFixAll(): boolean {
+		lspReadyEpoch();
+		return hasFixAllCapability(this.capabilities);
+	}
+
+	/** Whether the connected server advertises `textDocument/documentHighlight`. */
+	supportsDocumentHighlight(): boolean {
+		lspReadyEpoch();
+		return hasDocumentHighlightCapability(this.capabilities);
+	}
+
+	/** Whether the connected server advertises `textDocument/selectionRange`. */
+	supportsSelectionRange(): boolean {
+		lspReadyEpoch();
+		return hasSelectionRangeCapability(this.capabilities);
+	}
+
+	/**
+	 * Fetches atomic non-overlapping preferred `source.fixAll` edits for an open SSL model.
+	 * Returns `supported: false` cleanly against older servers (e.g. starlims-lsp 0.33.1),
+	 * and `cancelled: true` if the model changed/disposed or the LSP session restarted mid-flight.
+	 */
+	async fixAllEdits(model: monaco.editor.ITextModel): Promise<{ edits: { range: Range; newText: string }[]; fixedCount: number; supported: boolean; cancelled?: boolean }> {
+		await this.ready();
+		if (model.isDisposed()) {
+			return { edits: [], fixedCount: 0, supported: true, cancelled: true };
+		}
+		if (!this.supportsFixAll()) {
+			return { edits: [], fixedCount: 0, supported: false };
+		}
+		const uri = model.uri.toString();
+		const version = model.getVersionId();
+		const myEpoch = this.epoch;
+		const lastLine = Math.max(1, model.getLineCount());
+		const wholeRange = toLspRange(new monaco.Range(1, 1, lastLine, model.getLineMaxColumn(lastLine)));
+		const raw = await this.request("textDocument/codeAction", {
+			textDocument: { uri },
+			range: wholeRange,
+			context: { diagnostics: [], only: ["source.fixAll"] },
+		});
+		if (model.isDisposed() || model.getVersionId() !== version || this.epoch !== myEpoch) {
+			return { edits: [], fixedCount: 0, supported: true, cancelled: true };
+		}
+		return pickSourceFixAllResult(raw, uri);
+	}
+
+	/**
+	 * Runs `source.fixAll` against scratch SSL text (not in an open editor tab, e.g. ReviewView)
+	 * and returns the updated text and fixed diagnostic count. Zero LLM tokens; returns unchanged
+	 * with `supported: false` when the connected server does not advertise `source.fixAll`.
+	 */
+	async scratchFixAll(text: string, name = "text.ssl"): Promise<{ text: string; fixedCount: number; supported: boolean }> {
+		await this.ready();
+		if (!this.supportsFixAll()) {
+			return { text, fixedCount: 0, supported: false };
+		}
+		const myEpoch = this.epoch;
+		const ending = (SCRATCH_EXT.exec(name)?.[1] ?? ".ssl").toLowerCase();
+		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/fixall-${++this.scratchCount}${ending}`).toString();
+		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
+		try {
+			const lines = text.split("\n");
+			const lastLineIdx = Math.max(0, lines.length - 1);
+			const lastLineLen = (lines[lastLineIdx] ?? "").replace(/\r$/, "").length;
+			const raw = await this.client.request("textDocument/codeAction", {
+				textDocument: { uri },
+				range: { start: { line: 0, character: 0 }, end: { line: lastLineIdx, character: lastLineLen } },
+				context: { diagnostics: [], only: ["source.fixAll"] },
+			});
+			if (this.epoch !== myEpoch || !this.readyFlag) {
+				return { text, fixedCount: 0, supported: true };
+			}
+			const { edits, fixedCount } = pickSourceFixAllResult(raw, uri);
+			if (!edits.length) return { text, fixedCount: 0, supported: true };
+			const next = applyTextEdits(text, edits);
+			return { text: next, fixedCount: next === text ? 0 : Math.max(1, fixedCount), supported: true };
+		} finally {
+			if (this.epoch === myEpoch && this.readyFlag) {
+				this.client.notify("textDocument/didClose", { textDocument: { uri } });
+			}
+		}
 	}
 
 	/** The server's semantic tokens in Monaco's form; null from a server without them. */
@@ -1114,6 +1214,216 @@ export function linesFromFormatted(model: monaco.editor.ITextModel, formatted: s
 	});
 }
 
+/** True when LSP server capabilities advertise `textDocument/codeAction`. */
+export function hasCodeActionCapability(caps: Record<string, any> | null | undefined): boolean {
+	return Boolean(caps?.codeActionProvider);
+}
+
+/** True when LSP server capabilities advertise `source.fixAll` code actions (boolean true, omitted kinds, or matching kind/sub-kind). */
+export function hasFixAllCapability(caps: Record<string, any> | null | undefined): boolean {
+	const cap = caps?.codeActionProvider;
+	if (!cap) return false;
+	if (cap === true) return true;
+	if (typeof cap !== "object") return false;
+	const kinds = cap.codeActionKinds;
+	if (kinds === undefined) return true;
+	if (!Array.isArray(kinds) || kinds.length === 0) return false;
+	return kinds.some(
+		(k: unknown) => typeof k === "string" && (k === "source.fixAll" || k === "source" || k.startsWith("source.fixAll.")),
+	);
+}
+
+/** True when LSP server capabilities advertise `textDocument/documentHighlight`. */
+export function hasDocumentHighlightCapability(caps: Record<string, any> | null | undefined): boolean {
+	return Boolean(caps?.documentHighlightProvider);
+}
+
+/** True when LSP server capabilities advertise `textDocument/selectionRange`. */
+export function hasSelectionRangeCapability(caps: Record<string, any> | null | undefined): boolean {
+	return Boolean(caps?.selectionRangeProvider);
+}
+
+/** Translates LSP 3.16 DocumentHighlightKind (1=Text, 2=Read, 3=Write) into Monaco's 0-based enum (0=Text, 1=Read, 2=Write). */
+export function toMonacoHighlightKind(lspKind?: number): monaco.languages.DocumentHighlightKind {
+	const H = monaco.languages.DocumentHighlightKind;
+	if (lspKind === 3) return (typeof H?.Write === "number" ? H.Write : 2) as monaco.languages.DocumentHighlightKind;
+	if (lspKind === 2) return (typeof H?.Read === "number" ? H.Read : 1) as monaco.languages.DocumentHighlightKind;
+	return (typeof H?.Text === "number" ? H.Text : 0) as monaco.languages.DocumentHighlightKind;
+}
+
+function isValidLspRange(r: any): r is Range {
+	return Boolean(
+		r &&
+			Number.isInteger(r.start?.line) &&
+			Number.isInteger(r.start?.character) &&
+			Number.isInteger(r.end?.line) &&
+			Number.isInteger(r.end?.character) &&
+			r.start.line >= 0 &&
+			r.start.character >= 0 &&
+			r.end.line >= 0 &&
+			r.end.character >= 0 &&
+			(r.start.line < r.end.line || (r.start.line === r.end.line && r.start.character <= r.end.character)),
+	);
+}
+
+/** Flattens a nested LSP SelectionRange parent chain into Monaco's innermost-to-outermost array, bounded to prevent cycles. */
+export function flattenLspSelectionRange(sr: any, maxDepth = 128): monaco.languages.SelectionRange[] {
+	const out: monaco.languages.SelectionRange[] = [];
+	const seen = new Set<unknown>();
+	let cur = sr;
+	while (cur && typeof cur === "object" && out.length < maxDepth && !seen.has(cur)) {
+		seen.add(cur);
+		if (isValidLspRange(cur.range)) {
+			out.push({ range: toRange(cur.range) });
+		}
+		cur = cur.parent;
+	}
+	return out;
+}
+
+function sameDocUri(a: string, b: string): boolean {
+	if (a === b) return true;
+	try {
+		const pa = monaco.Uri.parse(a);
+		const pb = monaco.Uri.parse(b);
+		if (pa.toString() === pb.toString()) return true;
+		if (pa.scheme === "file" && pb.scheme === "file") {
+			if (pa.fsPath === pb.fsPath) return true;
+			// On Windows drive paths (e.g. C:\..., /C:/..., c:/...), treat drive-letter casing identically.
+			const na = pa.fsPath.replace(/^\/([A-Za-z]:[\\/])/, "$1");
+			const nb = pb.fsPath.replace(/^\/([A-Za-z]:[\\/])/, "$1");
+			if (/^[A-Za-z]:[\\/]/.test(na) && /^[A-Za-z]:[\\/]/.test(nb)) {
+				return na[0]!.toLowerCase() === nb[0]!.toLowerCase() && na.slice(1) === nb.slice(1);
+			}
+		}
+	} catch {
+		return false;
+	}
+	return false;
+}
+
+/**
+ * Atomically extracts per-URI text edits from an LSP `WorkspaceEdit`.
+ * Per LSP 3.16, prefers `documentChanges` over `changes` when present to avoid double-application.
+ * Returns `null` if ANY entry is a resource operation (`create`/`rename`/`delete`) or contains a malformed edit,
+ * so partially corrupted edits are never half-applied.
+ */
+function collectWorkspaceChanges(edit: any): [string, { range: Range; newText: string }[]][] | null {
+	if (!edit || typeof edit !== "object") return null;
+	const byUri = new Map<string, { range: Range; newText: string }[]>();
+	const pushEdits = (uri: unknown, list: unknown): boolean => {
+		if (typeof uri !== "string" || !uri || !Array.isArray(list)) return false;
+		const valid: { range: Range; newText: string }[] = [];
+		for (const e of list) {
+			if (!e || !isValidLspRange(e.range) || typeof e.newText !== "string") return false;
+			valid.push({ range: e.range, newText: e.newText });
+		}
+		if (valid.length) byUri.set(uri, [...(byUri.get(uri) ?? []), ...valid]);
+		return true;
+	};
+	if (Array.isArray(edit.documentChanges)) {
+		for (const change of edit.documentChanges) {
+			if (!change || typeof change !== "object") return null;
+			// Reject resource operations (create/rename/delete) atomically.
+			if (typeof change.kind === "string") return null;
+			if (!pushEdits(change.textDocument?.uri, change.edits)) return null;
+		}
+		return [...byUri.entries()];
+	}
+	if (edit.changes && typeof edit.changes === "object") {
+		for (const [uri, list] of Object.entries(edit.changes)) {
+			if (!pushEdits(uri, list)) return null;
+		}
+		return [...byUri.entries()];
+	}
+	return null;
+}
+
+/** Extracts atomic same-document text edits for `targetUri` from a `source.fixAll` response array. */
+export function pickSourceFixAllResult(raw: unknown, targetUri: string): { edits: { range: Range; newText: string }[]; fixedCount: number; supported: boolean } {
+	if (!Array.isArray(raw)) return { edits: [], fixedCount: 0, supported: true };
+	const action = raw.find(
+		(a: any) =>
+			a &&
+			typeof a === "object" &&
+			!a.disabled &&
+			typeof a.kind === "string" &&
+			(a.kind === "source.fixAll" || a.kind.startsWith("source.fixAll.")) &&
+			a.edit,
+	);
+	if (!action) return { edits: [], fixedCount: 0, supported: true };
+	const entries = collectWorkspaceChanges(action.edit);
+	if (!entries || !entries.length) return { edits: [], fixedCount: 0, supported: true };
+	const edits: { range: Range; newText: string }[] = [];
+	for (const [uri, list] of entries) {
+		// Reject any source.fixAll action that tries to modify another document.
+		if (!sameDocUri(uri, targetUri)) return { edits: [], fixedCount: 0, supported: true };
+		edits.push(...list);
+	}
+	const fixedCount = Array.isArray(action.diagnostics) && action.diagnostics.length > 0 ? action.diagnostics.length : edits.length;
+	return { edits, fixedCount, supported: true };
+}
+
+/** Converts an LSP CodeAction list into Monaco CodeActions, restricting edits strictly to the open model with RO/URI/disabled/atomicity guards. */
+export function translateLspCodeActions(
+	raw: unknown,
+	model: monaco.editor.ITextModel,
+	isReadOnlyPath: (fsPath: string) => boolean,
+): monaco.languages.CodeAction[] {
+	if (!Array.isArray(raw)) return [];
+	const modelUriStr = model.uri.toString();
+	if (!isAllowedDocumentUri(modelUriStr) || isGitDocumentUri(modelUriStr) || isScratchUri(modelUriStr)) return [];
+	if (model.uri.scheme === "file" && isReadOnlyPath(model.uri.fsPath)) return [];
+	const out: monaco.languages.CodeAction[] = [];
+	for (const item of raw) {
+		if (!item || typeof item !== "object" || typeof item.title !== "string" || !item.title.trim()) continue;
+		// Never expose or apply disabled LSP 3.16 CodeActions as executable edits.
+		if (item.disabled) continue;
+		if (!item.edit) continue;
+		const entries = collectWorkspaceChanges(item.edit);
+		if (!entries || !entries.length) continue;
+		const workspaceEdits: monaco.languages.IWorkspaceTextEdit[] = [];
+		let unsafe = false;
+		for (const [uri, list] of entries) {
+			if (!isAllowedDocumentUri(uri) || isGitDocumentUri(uri) || isScratchUri(uri)) {
+				unsafe = true;
+				break;
+			}
+			// Restrict code action edits strictly to the current open model (zero cross-file or outside-workspace risk).
+			if (!sameDocUri(uri, modelUriStr)) {
+				unsafe = true;
+				break;
+			}
+			for (const e of list) {
+				workspaceEdits.push({ resource: model.uri, textEdit: { range: model.validateRange(toRange(e.range)), text: e.newText }, versionId: undefined });
+			}
+		}
+		if (unsafe || !workspaceEdits.length) continue;
+		const diags: monaco.editor.IMarkerData[] | undefined = Array.isArray(item.diagnostics)
+			? item.diagnostics
+					.filter((d: any) => d && isValidLspRange(d.range))
+					.map((d: any) => ({
+						startLineNumber: d.range.start.line + 1,
+						startColumn: d.range.start.character + 1,
+						endLineNumber: d.range.end.line + 1,
+						endColumn: d.range.end.character + 1,
+						severity: markerSeverity[normalizeSeverity(d.severity)] ?? monaco.MarkerSeverity.Error,
+						message: typeof d.message === "string" ? d.message : String(d.message ?? ""),
+						code: d.code == null ? undefined : String(typeof d.code === "object" ? d.code.value : d.code),
+						source: typeof d.source === "string" ? d.source : undefined,
+					}))
+			: undefined;
+		out.push({
+			title: item.title,
+			kind: typeof item.kind === "string" ? item.kind : undefined,
+			isPreferred: Boolean(item.isPreferred),
+			...(diags?.length ? { diagnostics: diags } : {}),
+			edit: { edits: workspaceEdits },
+		});
+	}
+	return out;
+}
+
 /**
  * Puts the language server behind the editor's own features for SSL: completion, hover, going to a definition,
  * rename and the rest.
@@ -1388,6 +1698,76 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 				})),
 				dispose() {},
 			};
+		},
+	});
+	monaco.languages.registerCodeActionProvider(
+		"ssl",
+		{
+			async provideCodeActions(model, range, context, token) {
+				const empty = { actions: [] as monaco.languages.CodeAction[], dispose() {} };
+				if (token?.isCancellationRequested || !isServed(model) || model.isDisposed() || !session.supportsCodeActions()) return empty;
+				if (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath)) return empty;
+				const version = model.getVersionId();
+				const startEpoch = session.currentEpoch;
+				const raw = await quiet(
+					session.request("textDocument/codeAction", {
+						...doc(model),
+						range: toLspRange(range),
+						context: {
+							diagnostics: [],
+							...(context?.only ? { only: [context.only] } : {}),
+						},
+					}),
+					null,
+				);
+				if (token?.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version || session.currentEpoch !== startEpoch) return empty;
+				if (model.uri.scheme === "file" && session.isPathReadOnly(model.uri.fsPath)) return empty;
+				return {
+					actions: translateLspCodeActions(raw, model, session.isPathReadOnly),
+					dispose() {},
+				};
+			},
+		},
+		{ providedCodeActionKinds: ["quickfix", "source.fixAll"] },
+	);
+	monaco.languages.registerDocumentHighlightProvider("ssl", {
+		async provideDocumentHighlights(model, position, token) {
+			if (token?.isCancellationRequested || !isServed(model) || model.isDisposed() || !session.supportsDocumentHighlight()) return [];
+			const version = model.getVersionId();
+			const startEpoch = session.currentEpoch;
+			const raw = await quiet(session.request("textDocument/documentHighlight", { ...doc(model), position: toPosition(position) }), null);
+			if (token?.isCancellationRequested || !Array.isArray(raw) || model.isDisposed() || model.getVersionId() !== version || session.currentEpoch !== startEpoch) return [];
+			return raw
+				.filter((h: any) => h && isValidLspRange(h.range))
+				.map((h: any) => ({
+					range: model.validateRange(toRange(h.range)),
+					kind: toMonacoHighlightKind(h.kind),
+				}));
+		},
+	});
+	monaco.languages.registerSelectionRangeProvider("ssl", {
+		async provideSelectionRanges(model, positions, token) {
+			if (token?.isCancellationRequested || !isServed(model) || model.isDisposed() || !session.supportsSelectionRange() || !positions.length) return [];
+			const version = model.getVersionId();
+			const startEpoch = session.currentEpoch;
+			const raw = await quiet(
+				session.request("textDocument/selectionRange", {
+					...doc(model),
+					positions: positions.map(toPosition),
+				}),
+				null,
+			);
+			if (
+				token?.isCancellationRequested ||
+				!Array.isArray(raw) ||
+				raw.length !== positions.length ||
+				model.isDisposed() ||
+				model.getVersionId() !== version ||
+				session.currentEpoch !== startEpoch
+			) {
+				return [];
+			}
+			return raw.map((sr: any) => flattenLspSelectionRange(sr).map((item) => ({ range: model.validateRange(item.range) })));
 		},
 	});
 }

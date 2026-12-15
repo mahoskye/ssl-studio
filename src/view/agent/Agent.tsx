@@ -10,7 +10,7 @@ import { activeLiveEditor, liveSelectionVersion } from "../editor/liveBridge";
 import type { monaco } from "../editor/monaco";
 import { searchableText, searchableTextNow } from "../lsp/facts";
 import { diagnostics as lspDiagnostics, session as lspSession } from "../lsp/session";
-import { review, openReview, type Check } from "../editor/Review";
+import { review, openReview, refreshSslProposalChecks, type Check } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import {
 	matchesApplyToGlob,
@@ -1513,16 +1513,24 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 		...(checks.length ? { checks } : {}),
 		...(reviewNote ? { note: reviewNote } : {}),
 		...(blocked ? { blocked } : {}),
+		...(!blocked && (targetLang === "ssl" || /\.(ssl|srvscr|ds)$/i.test(targetPath))
+			? {
+					onRefreshChecks: async (nextText: string) => {
+						const refreshed = await lspSession.analyze(nextText, baseName(targetPath)).catch(() => null);
+						return refreshSslProposalChecks(checks, refreshed, true);
+					},
+				}
+			: {}),
 		...(!targetReadOnly
 			? {
-					onFixWithAgent: (editedProposed: string) =>
+					onFixWithAgent: (editedProposed: string, live?: { checks?: Check[]; note: string | undefined }) =>
 						draftFixWithAgent({
 							path: targetPath,
 							title: `Agent proposal: ${rel}`,
-							checks,
+							checks: live?.checks ?? checks,
 							proposed: editedProposed,
 							language: languageFor(targetPath),
-							note: reviewNote,
+							note: live ? live.note : reviewNote,
 							blocked,
 							attachPath: Boolean(documents.has(canonical(targetPath)) || original.length > 0),
 						}),

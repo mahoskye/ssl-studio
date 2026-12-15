@@ -5,7 +5,7 @@ import { snapshot, untrack } from "solid-js";
 import { backend, fileExists } from "../backend";
 import { agent, currentModelNow, start } from "../agent/store";
 import { fenced, pickPrimarySslBlock } from "../agent/tidy";
-import { openReview, type Check } from "../editor/Review";
+import { openReview, refreshSslProposalChecks, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { session } from "../lsp/session";
 import { cut, ticketForFile } from "../../shared/workContext";
@@ -243,15 +243,19 @@ function runTestsWrite(path: string, targeted: boolean, explicitNodeIds?: readon
 				checks,
 				note: reviewNote,
 				acceptLabel: existing === null ? "Accept and create the file" : "Accept into the editor",
-				onFixWithAgent: (editedProposed) => {
+				onRefreshChecks: async (nextText) => {
+					const refreshed = await session.analyze(nextText, baseName(fullTarget)).catch(() => null);
+					return refreshSslProposalChecks(checks, refreshed, false);
+				},
+				onFixWithAgent: (editedProposed, live) => {
 					void import("../agent/Agent").then((m) =>
 						m.draftFixWithAgent({
 							path: fullTarget,
 							title: `Tests: ${file}`,
-							checks,
+							checks: live?.checks ?? checks,
 							proposed: editedProposed,
 							language: "ssl",
-							note: reviewNote,
+							note: live ? live.note : reviewNote,
 							attachPath: existing !== null,
 						}),
 					);

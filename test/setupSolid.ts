@@ -35,11 +35,12 @@ mock.module("solid-js", () => solidClient);
 const webPath = resolve(import.meta.dir, "../node_modules/@solidjs/web/dist/web.js");
 const webClient = await import(pathToFileURL(webPath).href);
 
+const captureJsx = (type: unknown, props: unknown) => ((globalThis as any).__sslCaptureJsx ? { type, props } : null);
 const jsxShim = {
 	...webClient,
-	jsx: () => null,
-	jsxs: () => null,
-	jsxDEV: () => null,
+	jsx: captureJsx,
+	jsxs: captureJsx,
+	jsxDEV: captureJsx,
 	Fragment: () => null,
 };
 mock.module("@solidjs/web", () => jsxShim);

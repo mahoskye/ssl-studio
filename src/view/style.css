@@ -972,6 +972,8 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .review-effect { margin: var(--space-1) 0 0; color: var(--muted); font-size: var(--text-md); }
 .review-actions { flex: 0 1 auto; min-width: 0; max-width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .review-actions > button { white-space: nowrap; min-height: var(--target); }
+.review-actions > button.review-quickfix-btn { display: inline-flex; align-items: center; gap: 5px; border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: color-mix(in srgb, var(--accent) 12%, var(--panel-bg)); color: var(--strong-fg); }
+.review-actions > button.review-quickfix-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 20%, var(--panel-bg)); }
 .review-actions > button.review-fix-btn { display: inline-flex; align-items: center; gap: 5px; border-color: color-mix(in srgb, var(--warning) 55%, var(--border)); background: color-mix(in srgb, var(--warning) 12%, var(--panel-bg)); color: var(--strong-fg); }
 .review-actions > button.review-fix-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--warning) 20%, var(--panel-bg)); }
 .review-actions button:disabled { opacity: .45; cursor: not-allowed; }

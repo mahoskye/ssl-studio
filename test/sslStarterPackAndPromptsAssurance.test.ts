@@ -596,7 +596,7 @@ describe("ADR 0058: Profile-aware composeQuestion, live diagnostics hints & Revi
 		const formatted = formatDiagnosticsForPrompt(
 			[
 				{ line: 30, severity: 3, code: "style_note", message: "Info note should be excluded" },
-				{ line: 18, column: 4, severity: 2, code: "missing_exitcase", message: "Missing :EXITCASE" },
+				{ line: 18, column: 4, severity: 2, code: "prefer_exitcase", message: "Missing :EXITCASE" },
 				{ line: 5, column: 2, severity: 1, code: "direct_procedure_call", message: "Direct call Foo()" },
 			],
 			"src/DueDates/Calc.ssl",
@@ -605,7 +605,7 @@ describe("ADR 0058: Profile-aware composeQuestion, live diagnostics hints & Revi
 		expect(formatted).not.toContain("Info note should be excluded");
 		// Error on line 5 must appear before Warning on line 18, both with rule-code hints.
 		const errIdx = formatted.indexOf("ERROR Line 5:2 [direct_procedure_call]");
-		const warnIdx = formatted.indexOf("WARN Line 18:4 [missing_exitcase]");
+		const warnIdx = formatted.indexOf("WARN Line 18:4 [prefer_exitcase]");
 		expect(errIdx).toBeGreaterThan(-1);
 		expect(warnIdx).toBeGreaterThan(errIdx);
 		expect(formatted).toContain("Hint: Bare Name(...)");
@@ -623,10 +623,10 @@ describe("ADR 0058: Profile-aware composeQuestion, live diagnostics hints & Revi
 		expect(docDiag).not.toContain("STARLIMS-LSP");
 
 		// Respects maxItems cap with overflow summary.
-		const many = Array.from({ length: 10 }, (_, idx) => ({ line: idx + 1, severity: 1, code: "missing_semicolon", message: `Err ${idx + 1}` }));
+		const many = Array.from({ length: 10 }, (_, idx) => ({ line: idx + 1, severity: 1, code: "comment_termination", message: `Err ${idx + 1}` }));
 		const capped = formatDiagnosticsForPrompt(many, "big.ssl", 3, 5000);
 		expect(capped).toContain("and 7 more diagnostic(s)");
-		expect(formatDiagnosticWithHint({ line: 9, severity: 1, code: "try_missing_handler", message: "Bare TRY" })).toContain(":CATCH");
+		expect(formatDiagnosticWithHint({ line: 9, severity: 1, code: "try_requires_handler", message: "Bare TRY" })).toContain(":CATCH");
 	});
 
 	test("[REQ-09][REQ-11] buildReviewFixPrompt extracts only failed checks, includes diagnostic notes & blocked reason, and caps huge code", () => {
@@ -788,7 +788,8 @@ describe("ADR 0058: Tidy & Planning Mode upgraded prompts, retry hints & gracefu
 		expect(cssSrc).toContain(".quickpick-dialog .item .label { flex: 0 1 auto; min-width: 0;");
 		expect(cssSrc).toContain(".quickpick-dialog .item:has(> .detail) .label { flex: 0 0 auto; max-width: 58%; }");
 		expect(cssSrc).toContain(".agent-slash-cmd { flex: 0 1 auto; min-width: 0; max-width: 65%;");
-		expect(reviewSrc).toContain("canShowFixWithAgent(r, isReadOnly())");
+		expect(reviewSrc).toContain("canShowFixWithAgent(r, isReadOnly()");
+		expect(reviewSrc).toContain("canShowQuickFix(r, isReadOnly()");
 	});
 });
 

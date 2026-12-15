@@ -22,6 +22,7 @@ import { headingWikiLinkForDoc } from "./editor/markdownHtml";
 import { runMonacoMarkdownAction } from "./editor/markdownKeys";
 import { backend, fileExists, inApp } from "./backend";
 import { monaco } from "./editor/monaco";
+import { applyTextEdits } from "./lsp/edits";
 import { session, sslFormatFailure } from "./lsp/session";
 import { symbols } from "./panels/Objects";
 import { symbolPath } from "./editor/regions";
@@ -534,6 +535,7 @@ export const commands: Command[] = [
 	{ id: "change-indentation", label: "Change Indentation…", detail: "Tabs or spaces, the tab size, converting the file's indentation, or detecting it from the content", run: () => void import("./StatusBar").then((m) => m.chooseIndentation()) },
 	{ id: "change-line-ends", label: "Change End of Line Sequence…", detail: "LF or CRLF for every line of the active file", run: () => void import("./StatusBar").then((m) => m.chooseLineEnds()) },
 	{ id: "format", label: "Format document", detail: "SSL via language server; SQL, JS/TS, XML/XFD, HTML, CSS, JSON, YAML & Markdown", run: () => void formatActiveDocument() },
+	{ id: "ssl-fix-all", label: "SSL: Fix All Auto-Fixable Issues", detail: "Apply all safe preferred starlims-lsp quick fixes in the active SSL file", run: () => void fixAllActiveSslDocument() },
 	{ id: "copy-designer", label: "Copy for Designer", detail: "Selection, procedure or file, formatted", run: () => void copyForDesigner() },
 	{ id: "copy-code-citation", label: "Copy Markdown code citation", detail: "Copy a [file#L10-L25](path#L10-L25) link for the active file and selection", run: () => void copyCodeCitation(false) },
 	{ id: "copy-code-citation-excerpt", label: "Copy Markdown code citation + excerpt", detail: "Copy a Markdown code citation followed by a fenced excerpt of the selected lines", run: () => void copyCodeCitation(true) },
@@ -993,6 +995,47 @@ async function formatActiveDocument() {
 	if (doc.model.getAlternativeVersionId() === before && !hadRecentFormatError(doc.model)) {
 		notify(`${displayName(path)} is already formatted.`);
 	}
+}
+
+/** Applies all non-overlapping preferred `source.fixAll` edits from starlims-lsp to the active SSL file as one undoable edit. */
+export async function fixAllActiveSslDocument() {
+	const path = activePath();
+	const doc = activeDoc();
+	if (!path || !doc || doc.binary) return notify("Open an SSL file to fix.");
+	if (isPathReadOnly(path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
+	if (doc.model.getLanguageId() !== "ssl") return notify("SSL: Fix All applies only to SSL files.");
+	if (state.lsp.state !== "running") {
+		return notify("The language server is not running; restart it to run SSL Quick Fixes.", "error");
+	}
+	const model = doc.model;
+	const version = model.getVersionId();
+	const startWsEpoch = workspaceResetEpoch();
+	let res: { edits: { range: { start: { line: number; character: number }; end: { line: number; character: number } }; newText: string }[]; fixedCount: number; supported: boolean; cancelled?: boolean };
+	try {
+		res = await session.fixAllEdits(model);
+	} catch (err: any) {
+		const msg = String(err?.message ?? err).trim();
+		return notify(`Could not run SSL Fix All: ${msg || "the language server did not answer"}`, "error");
+	}
+	if (res.cancelled || workspaceResetEpoch() !== startWsEpoch || model.isDisposed() || model.getVersionId() !== version) return;
+	if (state.lsp.state !== "running") return;
+	if (isPathReadOnly(path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
+	if (!res.supported) {
+		return notify("The connected starlims-lsp version does not advertise source.fixAll code actions yet.");
+	}
+	if (!res.edits.length) {
+		return notify(`No auto-fixable SSL issues found in ${displayName(path)}.`);
+	}
+	const current = model.getValue();
+	const next = applyTextEdits(current, res.edits);
+	if (next === current) {
+		return notify(`No auto-fixable SSL issues found in ${displayName(path)}.`);
+	}
+	if (!applyText(path, next)) {
+		return notify(`Could not apply SSL fixes to ${displayName(path)}.`, "error");
+	}
+	const count = Math.max(1, res.fixedCount);
+	notify(`Fixed ${count} auto-fixable SSL ${count === 1 ? "issue" : "issues"} in ${displayName(path)}.`);
 }
 
 /** Runs a command by id. `remember` puts it among the recently used, for the command list. */
