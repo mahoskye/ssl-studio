@@ -227,8 +227,11 @@ const {
 	CustomizationsWorkspace,
 	isCustomizationTargetReadOnly,
 	isMcpFormTargetReadOnly,
+	isStarterPackWorkspaceReadOnly,
 	openCustomizationsHub,
 	parseDrawerFields,
+	runSslMcpSetupFlow,
+	runStarterPackInstallFlow,
 } = await import("../src/view/settings/CustomizationsView");
 const { SettingsJsonEditor, useSettingsJsonState } = await import("../src/view/settings/SettingsJsonEditor");
 const { areAllWorkspaceFoldersReadOnly, parseLimitInput, StorageLimitsSection, useStorageLimitsState } = await import(
@@ -2262,5 +2265,175 @@ describe("Cycle 3 Adversarial QA Ratchets — StyleProfile Resets/Leak, Disk Rel
 		expect(datalistIdx).toBeGreaterThan(-1);
 		expect(agentShowIdx).toBeGreaterThan(datalistIdx);
 		expect(promptShowIdx).toBeGreaterThan(datalistIdx);
+	});
+
+	test("[ADR-0058][REQ-21][REQ-22][DEF-8] CustomizationsView Starter Pack QuickPick & User ssl-mcp-server behavioral flows guard RO, overwrite confirm, workspace switch, and disposal", async () => {
+		expect(isStarterPackWorkspaceReadOnly(null)).toBe(true);
+		expect(
+			isStarterPackWorkspaceReadOnly({
+				root: "/ws",
+				name: "ws",
+				folders: [{ path: "/ws", name: "ws", primary: true }],
+			}),
+		).toBe(false);
+		expect(
+			isStarterPackWorkspaceReadOnly({
+				root: "/ws",
+				name: "ws",
+				folders: [{ path: "/ws", name: "ws", primary: true, readOnly: true }],
+			}),
+		).toBe(true);
+		expect(
+			isStarterPackWorkspaceReadOnly({
+				root: "/ws",
+				name: "ws",
+				folders: [
+					{ path: "/ws", name: "ws", primary: true },
+					{ path: "/ws/.opencode/rules", name: "rules", readOnly: true },
+				],
+			}),
+		).toBe(true);
+
+		const installCalls: { scope: string; opts: any }[] = [];
+		const mcpSetupCalls: (string | undefined)[] = [];
+		let reloadCount = 0;
+		const busyStates: boolean[] = [];
+
+		await withMockBackendWs(
+			(method, args) => {
+				if (method === "customizationInstallStarterPack") {
+					installCalls.push({ scope: String(args[0]), opts: args[1] });
+					return { scope: args[0], written: ["/ws/.opencode/agents/ssl-author.md"], skipped: [], total: 28 };
+				}
+				if (method === "mcpSetupSslServer") {
+					mcpSetupCalls.push(args[0] as string | undefined);
+					return { configured: true, id: "ssl-reference", command: "node", args: ["/opt/ssl-mcp/dist/index.js"], entryPath: "/opt/ssl-mcp/dist/index.js", runtime: "node" };
+				}
+				return null;
+			},
+			async () => {
+				setState((s) => {
+					s.workspace = { root: "/ws-a", name: "A", folders: [{ path: "/ws-a", name: "A", primary: true }] };
+					s.messages = [];
+				});
+				flush();
+
+				// 1. Missing-items install into Workspace via QuickPick -> executes RPC & reloads
+				const p1 = runStarterPackInstallFlow({
+					snapshotData: null,
+					isDisposed: () => false,
+					reload: async () => {
+						reloadCount++;
+					},
+					setBusy: (b) => busyStates.push(b),
+				});
+				await new Promise((r) => setTimeout(r, 10));
+				const ov1 = currentDialogOverlay();
+				expect(ov1?.kind).toBe("pick");
+				finishDialogOverlay(ov1!, "workspace-missing");
+				expect(await p1).toBe(true);
+				expect(installCalls).toEqual([{ scope: "workspace", opts: { overwrite: false } }]);
+				expect(reloadCount).toBe(1);
+
+				// 2. Overwrite requires danger confirmation — cancelling aborts before RPC!
+				const p2 = runStarterPackInstallFlow({
+					snapshotData: null,
+					isDisposed: () => false,
+					reload: async () => {
+						reloadCount++;
+					},
+					setBusy: (b) => busyStates.push(b),
+				});
+				await new Promise((r) => setTimeout(r, 10));
+				finishDialogOverlay(currentDialogOverlay()!, "workspace-overwrite");
+				await new Promise((r) => setTimeout(r, 10));
+				const confirmOv = currentDialogOverlay();
+				expect(confirmOv?.kind).toBe("dialog");
+				expect((confirmOv as any)?.danger).toBe("Overwrite Starter Pack");
+				finishDialogOverlay(confirmOv!, null); // Cancel!
+				expect(await p2).toBe(false);
+				expect(installCalls.length).toBe(1);
+
+				// 2b. Confirming overwrite proceeds with overwrite: true!
+				const p2b = runStarterPackInstallFlow({
+					snapshotData: null,
+					isDisposed: () => false,
+					reload: async () => {
+						reloadCount++;
+					},
+					setBusy: (b) => busyStates.push(b),
+				});
+				await new Promise((r) => setTimeout(r, 10));
+				finishDialogOverlay(currentDialogOverlay()!, "workspace-overwrite");
+				await new Promise((r) => setTimeout(r, 10));
+				finishDialogOverlay(currentDialogOverlay()!, { button: "Overwrite Starter Pack", value: "" });
+				expect(await p2b).toBe(true);
+				expect(installCalls.at(-1)).toEqual({ scope: "workspace", opts: { overwrite: true } });
+
+				// 3. Workspace switch mid-QuickPick cancels Workspace install before any RPC!
+				const beforeSwitchCalls = installCalls.length;
+				const p3 = runStarterPackInstallFlow({
+					snapshotData: null,
+					isDisposed: () => false,
+					reload: async () => {
+						reloadCount++;
+					},
+					setBusy: (b) => busyStates.push(b),
+				});
+				await new Promise((r) => setTimeout(r, 10));
+				setState((s) => {
+					s.workspace = { root: "/ws-b", name: "B", folders: [{ path: "/ws-b", name: "B", primary: true }] };
+				});
+				flush();
+				finishDialogOverlay(currentDialogOverlay()!, "workspace-missing");
+				expect(await p3).toBe(false);
+				expect(installCalls.length).toBe(beforeSwitchCalls);
+
+				// 4. Post-await load() disposal suppresses stale toast notification (DEF-8)
+				let disposedNow = false;
+				const msgCountBeforeDispose = snapshot(state).messages.length;
+				const p4 = runStarterPackInstallFlow({
+					snapshotData: null,
+					isDisposed: () => disposedNow,
+					reload: async () => {
+						disposedNow = true;
+					},
+					setBusy: (b) => busyStates.push(b),
+				});
+				await new Promise((r) => setTimeout(r, 10));
+				finishDialogOverlay(currentDialogOverlay()!, "user-missing");
+				expect(await p4).toBe(false);
+				expect(snapshot(state).messages.length).toBe(msgCountBeforeDispose);
+
+				// 5. Browser-host ssl-mcp-server flow prompts path, handles cancel, and connects on valid path
+				const pMcpCancel = runSslMcpSetupFlow({
+					inAppHost: false,
+					isDisposed: () => false,
+					reload: async () => {
+						reloadCount++;
+					},
+					setBusy: (b) => busyStates.push(b),
+				});
+				await new Promise((r) => setTimeout(r, 10));
+				const askCancelOv = currentDialogOverlay();
+				expect(askCancelOv?.kind).toBe("dialog");
+				finishDialogOverlay(askCancelOv!, null);
+				expect(await pMcpCancel).toBe(false);
+				expect(mcpSetupCalls.length).toBe(0);
+
+				const pMcpOk = runSslMcpSetupFlow({
+					inAppHost: false,
+					isDisposed: () => false,
+					reload: async () => {
+						reloadCount++;
+					},
+					setBusy: (b) => busyStates.push(b),
+				});
+				await new Promise((r) => setTimeout(r, 10));
+				finishDialogOverlay(currentDialogOverlay()!, { button: "OK", value: "/opt/ssl-mcp-server" });
+				expect(await pMcpOk).toBe(true);
+				expect(mcpSetupCalls).toEqual(["/opt/ssl-mcp-server"]);
+			},
+		);
 	});
 });

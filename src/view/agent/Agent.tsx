@@ -9,6 +9,7 @@ import { activeEditor } from "../editor/EditorGroup";
 import { activeLiveEditor, liveSelectionVersion } from "../editor/liveBridge";
 import type { monaco } from "../editor/monaco";
 import { searchableText, searchableTextNow } from "../lsp/facts";
+import { diagnostics as lspDiagnostics, session as lspSession } from "../lsp/session";
 import { review, openReview, type Check } from "../editor/Review";
 import { customizationsVersion, openCustomizationsHub as openCustomizations } from "../settings/CustomizationsView";
 import {
@@ -55,6 +56,7 @@ import {
 } from "./store";
 import {
 	applySimpleUnifiedDiff,
+	buildReviewFixPrompt,
 	composeQuestion,
 	composerSend,
 	createContextAccumulator,
@@ -66,6 +68,7 @@ import {
 	type FencedBlock,
 	type PreparedContextResult,
 } from "./logic";
+import { formatDiagnosticsForPrompt, formatDiagnosticWithHint, type DiagnosticLike } from "../../shared/sslStarterPack";
 import { buildReplyLinkIndex, followReplyKeyDown, followReplyLink, renderReply, type ReplyLinkIndex } from "./markdown";
 import { notePath, proposalOf, resetTidy, runStep, showReview, startTidy, STEPS, tidy } from "./tidy";
 import { isAllowedContextPath } from "../plan/assist";
@@ -111,10 +114,13 @@ export type AgentDraftOptions = {
 	ticket?: string;
 	attachFiles?: string[];
 	withGoverningDocs?: boolean;
+	withDiagnostics?: boolean;
 };
 
 /** Pending draft handed into AgentPanel from another panel (e.g. Plan handoffs, stale catalog reconciliation). */
 const [pendingDraft, setPendingDraft] = createSignal<(AgentDraftOptions & { text: string; originRoot: string; originResetEpoch: number; seq: number }) | null>(null);
+/** Read-only view of the currently queued Agent composer draft (never auto-sends). */
+export const pendingAgentDraft = () => pendingDraft();
 let draftSeq = 0;
 
 /** Opens the Agent panel and pre-fills the composer box with `text` (never auto-sends). */
@@ -128,9 +134,44 @@ export function openAgentWithDraft(text: string, opts?: AgentDraftOptions) {
 		ticket: opts?.ticket,
 		attachFiles: opts?.attachFiles,
 		withGoverningDocs: opts?.withGoverningDocs,
+		withDiagnostics: opts?.withDiagnostics,
 		seq: ++draftSeq,
 	});
 	showPanel("agent");
+}
+
+/**
+ * Opens the Agent panel with a pre-filled repair prompt from a failed ReviewView check
+ * (never auto-sends or auto-spends tokens; ADR 0058).
+ */
+export function draftFixWithAgent(input: {
+	path?: string;
+	title: string;
+	checks: readonly Check[];
+	proposed: string;
+	language?: string;
+	note?: string;
+	blocked?: string;
+	/** Set false for brand-new unsaved files so no phantom ENOENT file chip is attached. */
+	attachPath?: boolean;
+}) {
+	const ws = snapshot(state).workspace;
+	const safePath = input.path && ws && isAllowedWorkspaceFile(input.path, ws) ? input.path : undefined;
+	const fileLabel = safePath && ws ? relativeInWorkspace(safePath, ws).replace(/\\/g, "/") : input.path ? baseName(input.path) : undefined;
+	const text = buildReviewFixPrompt({
+		title: input.title,
+		fileLabel,
+		checks: input.checks,
+		proposed: input.proposed,
+		language: input.language,
+		note: input.note,
+		blocked: input.blocked,
+	});
+	const shouldAttach = input.attachPath !== false && Boolean(safePath);
+	openAgentWithDraft(text, {
+		...(shouldAttach && safePath ? { attachFiles: [safePath] } : {}),
+		withDiagnostics: true,
+	});
 }
 
 /** Attaches a workspace text file to the next Agent turn context and focuses the Agent panel. */
@@ -176,6 +217,7 @@ type ActiveCustomAgentCtx = {
 type AgentContextState = {
 	root: string | null;
 	pickedTicket: string | null;
+	withDiagnostics: boolean;
 	withSchema: boolean;
 	withRefTables: boolean;
 	withRegistries: boolean;
@@ -189,6 +231,7 @@ type AgentContextState = {
 const [agentCtx, setAgentCtx] = createStore<AgentContextState>({
 	root: null,
 	pickedTicket: null,
+	withDiagnostics: true,
 	withSchema: false,
 	withRefTables: false,
 	withRegistries: false,
@@ -448,6 +491,7 @@ function ensureAgentWorkspace(): boolean {
 	setAgentCtx((s) => {
 		s.root = curKey;
 		s.pickedTicket = null;
+		s.withDiagnostics = true;
 		s.withSchema = false;
 		s.withRefTables = false;
 		s.withRegistries = false;
@@ -484,6 +528,7 @@ onWorkspaceFullReset(() => {
 	setAgentCtx((s) => {
 		s.root = null;
 		s.pickedTicket = null;
+		s.withDiagnostics = true;
 		s.withSchema = false;
 		s.withRefTables = false;
 		s.withRegistries = false;
@@ -806,6 +851,7 @@ export async function buildGitDiffSlice(
 
 type PreparedContext = PreparedContextResult;
 type ExtraContextFlags = {
+	withDiagnostics?: boolean;
 	withGitDiff: boolean;
 	withGoverningDocs: boolean;
 	withRefTables: boolean;
@@ -817,6 +863,7 @@ type PreparedContextSnapshot = {
 	allDocs?: readonly DocFile[];
 	activePath?: string | null;
 	activeDoc?: ReturnType<typeof activeDoc>;
+	activeDiagnostics?: readonly DiagnosticLike[];
 	gitStatus?: ReturnType<typeof gitStatus>;
 	gitRepos?: readonly WorkspaceGitRepo[];
 	activeCustomAgent?: AgentContextState["activeCustomAgent"];
@@ -827,8 +874,8 @@ type PreparedContextSnapshot = {
 };
 
 /**
- * Computes the exact pending context delta (persona/skills, applyTo rules, ticket work, Git diff,
- * governing docs, schema, referenced tables, registries, STATE.md, attached files)
+ * Computes the exact pending context delta (persona/skills, applyTo rules, live LSP diagnostics,
+ * ticket work, Git diff, governing docs, schema, referenced tables, registries, STATE.md, attached files)
  * with content-hash change detection and incremental `MAX_WORK_PROMPT_CHARS` budgeting
  * so slices that don't fit are never marked sent.
  */
@@ -839,6 +886,7 @@ async function prepareContextDelta(
 	flags: ExtraContextFlags = (() => {
 		const ctx = snapshot(agentCtx);
 		return {
+			withDiagnostics: ctx.withDiagnostics,
 			withGitDiff: ctx.withGitDiff,
 			withGoverningDocs: ctx.withGoverningDocs,
 			withRefTables: ctx.withRefTables,
@@ -924,6 +972,24 @@ async function prepareContextDelta(
 			}
 		} catch {
 			// Skip if rule file was removed.
+		}
+	}
+
+	// 0c. Live diagnostics (errors & warnings) for the active allowed workspace editor file (ADR 0058, DEF-4).
+	if (flags.withDiagnostics && activePathNow && isAllowedWorkspaceFile(activePathNow, wsNow)) {
+		const rawDiags: readonly DiagnosticLike[] =
+			contextSnapshot?.activeDiagnostics !== undefined
+				? contextSnapshot.activeDiagnostics
+				: activeDocNow && !activeDocNow.binary && !activeDocNow.model.isDisposed()
+					? (untrack(() => lspDiagnostics[activeDocNow.model.uri.toString()]) ?? [])
+					: [];
+		const actionable = rawDiags.filter((d) => d.severity <= 2);
+		if (actionable.length > 0) {
+			const fileLabel = activeRelForRules || baseName(activePathNow);
+			const diagText = formatDiagnosticsForPrompt(actionable, fileLabel, 25, 2400);
+			if (diagText) {
+				addSlice(`diagnostics:${canonical(activePathNow)}`, `diagnostics (${actionable.length})`, diagText);
+			}
 		}
 	}
 
@@ -1103,11 +1169,17 @@ async function runAskAbout(
 			? rtAgents.find((a) => a.id.toLowerCase() === ctx.activeCustomAgent!.slug.toLowerCase())?.id
 			: undefined;
 
+	const activeDocForAsk = path ? documents.get(path) : undefined;
+	const activeDiagsForAsk =
+		path && isAllowedWorkspaceFile(path, wsNow) && activeDocForAsk && !activeDocForAsk.binary && !activeDocForAsk.model.isDisposed()
+			? (untrack(() => lspDiagnostics[activeDocForAsk.model.uri.toString()]) ?? [])
+			: [];
 	const prepared = await prepareContextDelta(
 		ticket,
 		workOpts,
 		sentContext.hashes,
 		{
+			withDiagnostics: ctx.withDiagnostics,
 			withGitDiff: ctx.withGitDiff,
 			withGoverningDocs: ctx.withGoverningDocs,
 			withRefTables: ctx.withRefTables,
@@ -1117,7 +1189,8 @@ async function runAskAbout(
 			workspace: wsNow,
 			allDocs: untrack(docs),
 			activePath: path,
-			activeDoc: path ? documents.get(path) : undefined,
+			activeDoc: activeDocForAsk,
+			activeDiagnostics: activeDiagsForAsk,
 			gitStatus: untrack(gitStatus),
 			gitRepos: untrack(gitRepos),
 			activeCustomAgent: ctx.activeCustomAgent,
@@ -1136,7 +1209,9 @@ async function runAskAbout(
 		notify("The agent is still working on the last request.");
 		return false;
 	}
-	const text = composeQuestion(question, context && { ...context, file }, prepared.text || undefined);
+	const text = composeQuestion(question, context && { ...context, file }, prepared.text || undefined, {
+		permissionProfile: ctx.activeCustomAgent?.permissionProfile ?? "sandbox",
+	});
 	const nativeLabels = [
 		...(activeRuntimeAgent && ctx.activeCustomAgent ? [`agent:${ctx.activeCustomAgent.name}`] : []),
 		...resolvedNativeSkillIds.map((id) => `skill:${id}`),
@@ -1365,11 +1440,39 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 			notify("The reply contains a unified diff patch that could not be cleanly applied; Accept is blocked.", "error");
 		}
 	}
-	if (!blocked && isPathReadOnly(targetPath, snapshot(state).workspace)) {
+	const targetReadOnly = isPathReadOnly(targetPath, snapshot(state).workspace);
+	if (!blocked && targetReadOnly) {
 		blocked = `${rel} is inside a read-only workspace folder. You can inspect this diff, but accepting edits is disabled.`;
 	}
 
-	if (!blocked && (targetLang === "markdown" || /\.(md|markdown)$/i.test(targetPath))) {
+	let reviewNote: string | undefined;
+	if (!blocked && (targetLang === "ssl" || /\.(ssl|srvscr|ds)$/i.test(targetPath))) {
+		const analysis = await lspSession.analyze(proposed, baseName(targetPath)).catch(() => null);
+		if (!stillSameWs()) return;
+		if (!analysis || analysis.timedOut) {
+			checks.push({
+				label: "SSL language server check",
+				ok: null,
+				detail: "Language server did not answer; verify manually.",
+			});
+		} else {
+			const errs = analysis.diagnostics.filter((d) => d.severity === 1);
+			const warns = analysis.diagnostics.filter((d) => d.severity === 2);
+			checks.push({
+				label: "No SSL errors",
+				ok: errs.length === 0,
+				detail: errs.length
+					? `${errs.length} error${errs.length === 1 ? "" : "s"} — Line ${errs[0]!.line}: ${errs[0]!.message}`
+					: warns.length
+						? `${warns.length} warning${warns.length === 1 ? "" : "s"}`
+						: "0 errors, 0 warnings",
+			});
+			const topFindings = [...errs, ...warns].slice(0, 12);
+			if (topFindings.length) {
+				reviewNote = topFindings.map((d) => `- ${formatDiagnosticWithHint(d)}`).join("\n");
+			}
+		}
+	} else if (!blocked && (targetLang === "markdown" || /\.(md|markdown)$/i.test(targetPath))) {
 		const tableFindings = checkTables(proposed);
 		if (tableFindings.length) {
 			checks.push({
@@ -1408,7 +1511,23 @@ export async function reviewProposedEdit(replyText: string, preferredPath?: stri
 		proposed,
 		language: languageFor(targetPath),
 		...(checks.length ? { checks } : {}),
+		...(reviewNote ? { note: reviewNote } : {}),
 		...(blocked ? { blocked } : {}),
+		...(!targetReadOnly
+			? {
+					onFixWithAgent: (editedProposed: string) =>
+						draftFixWithAgent({
+							path: targetPath,
+							title: `Agent proposal: ${rel}`,
+							checks,
+							proposed: editedProposed,
+							language: languageFor(targetPath),
+							note: reviewNote,
+							blocked,
+							attachPath: Boolean(documents.has(canonical(targetPath)) || original.length > 0),
+						}),
+				}
+			: {}),
 		effect: documents.get(canonical(targetPath))
 			? `Accepting puts the right side into ${rel} as one undoable editor edit (not saved yet).`
 			: `Accepting saves the right side to ${rel} on disk.`,
@@ -2263,6 +2382,7 @@ export function AgentPanel() {
 					setWithSelection(false);
 					setAgentCtx((s) => {
 						s.pickedTicket = "";
+						s.withDiagnostics = false;
 						s.withSchema = false;
 						s.withRefTables = false;
 						s.withRegistries = false;
@@ -2272,6 +2392,11 @@ export function AgentPanel() {
 						s.attachedFiles = [];
 						s.attachedSkills = [];
 						s.activeCustomAgent = null;
+					});
+				}
+				if (handed.withDiagnostics !== undefined) {
+					setAgentCtx((s) => {
+						s.withDiagnostics = Boolean(handed.withDiagnostics);
 					});
 				}
 				const handoffTicket = handed.ticket?.trim();
@@ -2400,6 +2525,14 @@ export function AgentPanel() {
 		return relativeInWorkspace(p, ws).replace(/\\/g, "/");
 	});
 	const matchingRules = createMemo(() => matchingInstructionsForFile(latestCustomSnap()?.instructions ?? [], activeRelPath()));
+	const activeFileDiagnostics = createMemo(() => {
+		const p = activePath();
+		const ws = state.workspace;
+		const doc = activeDoc();
+		if (!p || !ws || !isAllowedWorkspaceFile(p, ws) || !doc || doc.binary || doc.model.isDisposed()) return [] as DiagnosticLike[];
+		const list = lspDiagnostics[doc.model.uri.toString()] ?? [];
+		return list.filter((d) => d.severity <= 2);
+	});
 	// Real measured next-turn delta size & token budget (approx 1 token ≈ 4 chars), debounced (350ms) and decoupled from cursor-selection moves.
 	const rawDeltaSrc = createMemo(
 		() => {
@@ -2416,6 +2549,7 @@ export function AgentPanel() {
 			const customAgent = agentCtx.activeCustomAgent ? { ...agentCtx.activeCustomAgent } : null;
 			const skills = agentCtx.attachedSkills.map((sk) => ({ ...sk }));
 			const rules = matchingRules();
+			const activeDiags = activeFileDiagnostics();
 			const ready = agent.status.state === "ready";
 			const rtAgentIds = ready ? runtimeAgents().map((a) => a.id.toLowerCase()) : [];
 			const rtSkillIds = ready ? runtimeSkills().map((s) => s.id.toLowerCase()) : [];
@@ -2429,6 +2563,11 @@ export function AgentPanel() {
 				wsKey: rawKey,
 				workspaceSnapshot: ws,
 				ticket: sendWork ? targetTicket : "",
+				withDiag: agentCtx.withDiagnostics,
+				activeDiags,
+				diagKey: agentCtx.withDiagnostics
+					? activeDiags.map((d) => `${d.severity}:${d.line}:${d.column ?? 0}:${d.code ?? ""}:${d.message}`).join("\n")
+					: "",
 				schema: agentCtx.withSchema,
 				refTables: agentCtx.withRefTables,
 				refTableKey: agentCtx.withRefTables ? detectedRefTables().map((d) => canonical(d.path)).join(",") : "",
@@ -2471,6 +2610,8 @@ export function AgentPanel() {
 						a.root === b.root &&
 						a.wsKey === b.wsKey &&
 						a.ticket === b.ticket &&
+						a.withDiag === b.withDiag &&
+						a.diagKey === b.diagKey &&
 						a.schema === b.schema &&
 						a.refTables === b.refTables &&
 						a.refTableKey === b.refTableKey &&
@@ -2530,6 +2671,7 @@ export function AgentPanel() {
 				},
 				already,
 				{
+					withDiagnostics: src.withDiag,
 					withGitDiff: src.gitDiff,
 					withGoverningDocs: src.govDocs,
 					withRefTables: src.refTables,
@@ -2540,6 +2682,7 @@ export function AgentPanel() {
 					allDocs: src.docsSnapshot,
 					activePath: src.curPath || null,
 					activeDoc: src.activeDocSnapshot,
+					activeDiagnostics: src.activeDiags,
 					gitStatus: src.gitStatusSnapshot,
 					gitRepos: src.gitReposSnapshot,
 					activeCustomAgent: src.activeCustomAgent,
@@ -4047,6 +4190,22 @@ export function AgentPanel() {
 				</Show>
 				<Show when={Boolean(state.workspace)}>
 					<div class="agent-ctx-chips" role="group" aria-label="Optional extra project context">
+						<Show when={activeFileDiagnostics().length > 0}>
+							<button
+								type="button"
+								class={["agent-ctx-chip", { active: agentCtx.withDiagnostics, "agent-ctx-diag": agentCtx.withDiagnostics }]}
+								aria-pressed={agentCtx.withDiagnostics ? "true" : "false"}
+								title={
+									agentCtx.withDiagnostics
+										? `Including ${activeFileDiagnostics().length} live ${/\.(ssl|srvscr|ds)$/i.test(activeRelPath()) ? "starlims-lsp " : ""}diagnostic${activeFileDiagnostics().length === 1 ? "" : "s"} for ${activeRelPath() || "active file"}. Click to exclude.`
+										: `Include ${activeFileDiagnostics().length} live ${/\.(ssl|srvscr|ds)$/i.test(activeRelPath()) ? "starlims-lsp " : ""}diagnostic${activeFileDiagnostics().length === 1 ? "" : "s"} in the next turn.`
+								}
+								onClick={() => setAgentCtx((s) => { s.withDiagnostics = !s.withDiagnostics; })}
+							>
+								<Icon name={activeFileDiagnostics().some((d) => d.severity === 1) ? "error" : "warning"} />
+								<span>Diagnostics ({activeFileDiagnostics().length})</span>
+							</button>
+						</Show>
 						<Show when={detectedRefTables().length > 0 || agentCtx.withRefTables}>
 							<button
 								type="button"

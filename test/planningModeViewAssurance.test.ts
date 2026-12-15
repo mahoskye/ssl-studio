@@ -3156,4 +3156,85 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 		const paletteSrc = readSrc("src/view/panels/Palette.tsx");
 		expect(paletteSrc.match(/driftItems=\{driftFor\(plan\.planUri\(\) \?\? ""\)\.items\}/g)?.length).toBe(2);
 	});
+
+	test("[ADR-0058][REQ-19][REQ-20][REQ-21] Build & Test stages fall back cleanly when Starter Pack skills are uninstalled, inject SSL essentials + LSP fix hints on retry, and attach Fix with Agent", async () => {
+		const savedSkills = agentSkills;
+		try {
+			// Starter Pack NOT installed in opencode yet — neither startBuild nor writeTests should abort!
+			agentSkills = [];
+
+			// 1. startBuild injects built-in ssl-new-procedure fallback + SSL essentials guardrail + LSP rule fix hint on retry
+			const env = setupPlanWorkspace({ model: "ollama/qwen3" });
+			diskFiles.delete("/ws/src/SampleFlow.ssl");
+			const buildPrompts: { text: string; skills: any }[] = [];
+			let buildAttempt = 0;
+			onAgentAskHook = (input: any) => {
+				buildPrompts.push({ text: String(input?.text ?? ""), skills: input?.skills });
+				buildAttempt++;
+				agentReplyText =
+					buildAttempt === 1
+						? "```ssl\n:PROCEDURE ValidateFields;\n\tBadHelper();\n\t:RETURN .T.;\n:ENDPROC;\n```"
+						: "```ssl\n/* ValidateFields.;\n:PROCEDURE ValidateFields;\n\t:RETURN .T.;\n:ENDPROC;\n```";
+			};
+			(session as any).analyze = async (text: string) => ({
+				diagnostics: text.includes("BadHelper(")
+					? [{ line: 2, severity: 1, code: "direct_procedure_call", message: "Direct call BadHelper" }]
+					: [],
+				symbols: text.includes(":PROCEDURE ValidateFields") ? [{ name: "ValidateFields", kind: 11, children: [] }] : [],
+				timedOut: false,
+			});
+			(session as any).scratchCalls = async () => [];
+			(session as any).scratchTree = async () => [];
+			await startBuild(env.planPath);
+			expect(buildPrompts.length).toBeGreaterThanOrEqual(2);
+			expect(buildPrompts[0]!.skills ?? []).toEqual([]);
+			expect(buildPrompts[0]!.text).toContain("STARLIMS 12 SSL NON-NEGOTIABLES");
+			expect(buildPrompts[0]!.text).toContain("BUILT-IN STARTER SKILL (ssl-new-procedure)");
+			// Retry prompt carries diagnosticFixHint guidance for direct_procedure_call!
+			expect(buildPrompts[1]!.text).toContain("DoProc");
+			expect(latestAssistOf(env.planPath).run?.units[0]?.status).toBe("passed");
+			closeReview();
+
+			// 2. writeTests falls back to built-in ssl-unit-test when uninstalled and wires non-sending onFixWithAgent when LSP findings remain
+			const testEnv = setupPlanWorkspace({ built: true, model: "ollama/qwen3" });
+			const testPrompts: { text: string; skills: any }[] = [];
+			agentReplyText = "```ssl\n:PROCEDURE RunTests;\n\tBadHelper();\n\t:RETURN {};\n:ENDPROC;\n:PROCEDURE TestPath1;\n\t:RETURN .T.;\n:ENDPROC;\n```";
+			onAgentAskHook = (input: any) => {
+				testPrompts.push({ text: String(input?.text ?? ""), skills: input?.skills });
+			};
+			(session as any).analyze = async () => ({
+				diagnostics: [{ line: 2, severity: 1, code: "direct_procedure_call", message: "Direct call BadHelper" }],
+				symbols: [
+					{ name: "RunTests", kind: 11, children: [] },
+					{ name: "TestPath1", kind: 11, children: [] },
+				],
+				timedOut: false,
+			});
+			(session as any).scratchCalls = async () => [];
+			(session as any).scratchTree = async () => [{ kind: "procedure", name: "ValidateFields", range: { start: { line: 0 }, end: { line: 2 } } }];
+			await writeTests(testEnv.planPath);
+			expect(testPrompts.length).toBeGreaterThanOrEqual(2);
+			expect(testPrompts[0]!.skills ?? []).toEqual([]);
+			expect(testPrompts[0]!.text).toContain("STARLIMS 12 SSL NON-NEGOTIABLES");
+			expect(testPrompts[0]!.text).toContain("BUILT-IN STARTER SKILL (ssl-unit-test)");
+			expect(testPrompts[1]!.text).toContain("DoProc");
+			const testRev = review();
+			expect(testRev).not.toBeNull();
+			expect(typeof testRev!.onFixWithAgent).toBe("function");
+
+			// DEF-6: Clicking onFixWithAgent for a brand-new (existing === null) test script drafts the repair prompt
+			// WITHOUT attaching a phantom non-existent file chip!
+			const agentMod = await import("../src/view/agent/Agent");
+			testRev!.onFixWithAgent!(testRev!.proposed);
+			await new Promise((r) => setTimeout(r, 15));
+			flush();
+			const queuedDraft = agentMod.pendingAgentDraft();
+			expect(queuedDraft).not.toBeNull();
+			expect(queuedDraft?.text).toContain("Tests: src/SampleFlowTests.ssl");
+			expect(queuedDraft?.attachFiles).toBeUndefined();
+			closeReview();
+		} finally {
+			agentSkills = savedSkills;
+		}
+	});
 });

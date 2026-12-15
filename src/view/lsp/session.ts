@@ -527,10 +527,11 @@ export class LspSession {
 	 * empty because nothing is known, not because nothing was found, and must not
 	 * be read as a pass.
 	 */
-	async analyze(text: string): Promise<{ diagnostics: { code?: string; severity: number; message: string; line: number }[]; symbols: monaco.languages.DocumentSymbol[]; timedOut: boolean }> {
+	async analyze(text: string, name = "text.ssl"): Promise<{ diagnostics: { code?: string; severity: number; message: string; line: number }[]; symbols: monaco.languages.DocumentSymbol[]; timedOut: boolean }> {
 		await this.ready();
 		const myEpoch = this.epoch;
-		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/scratch-${++this.scratchCount}.ssl`).toString();
+		const ending = (SCRATCH_EXT.exec(name)?.[1] ?? ".ssl").toLowerCase();
+		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/scratch-${++this.scratchCount}${ending}`).toString();
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const published = new Promise<any[] | null>((resolve) => {
 			this.scratchWaiters.set(uri, resolve);

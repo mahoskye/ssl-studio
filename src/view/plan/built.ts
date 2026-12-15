@@ -6,6 +6,7 @@
 import { hashText, planHashMatches, testsHash, type SpecUnit } from "./assist";
 import { lastPart, requiredCalls, scriptOf, type BuildRun, type BuildUnit } from "./build";
 import { planTestsOf, type Finding, type Plan, type PlanNode, type PlanTestCase } from "./model";
+import { SSL_ESSENTIALS_GUARDRAIL } from "../../shared/sslStarterPack";
 
 export type BuiltUnit = { name: string; script: string; parameters?: string[]; nodes: string[]; calls: string[] };
 /** Kept in the plan's text under "built". Not part of `planHash`: recording a build does not make its spec stale. */
@@ -858,7 +859,7 @@ export function pathsMissing(code: string, count: number): number[] {
 
 const NO_TOOLS = "You are inside SSL Studio. You cannot read, search or write files, and you cannot run anything: everything you need is below. Do not call any tool. Your whole answer is your reply, as text. SSL Studio checks it with the language server, and the user reviews it and runs it in STARLIMS.";
 
-export function testsPrompt(plan: Plan, file: string, paths: PlanPath[], code: { name: string; callAs: string; text: string }[], spec: string, patterns = ""): string {
+export function testsPrompt(plan: Plan, file: string, paths: PlanPath[], code: { name: string; callAs: string; text: string }[], spec: string, patterns = "", skillGuidance = ""): string {
 	const custom = planTestsOf(plan);
 	const nodeName = (id?: string) => (id ? plan.nodes.find((n) => n.id === id)?.text.trim() : undefined);
 	return [
@@ -866,6 +867,9 @@ export function testsPrompt(plan: Plan, file: string, paths: PlanPath[], code: {
 		NO_TOOLS,
 		`Write the SSL test script ${file}, following the skill ssl-unit-test. One test procedure for each path through the chart below, and its first comment says which: "Path 3: ...". Test what the caller receives. A step you cannot test without data says what it needs in the file's banner.`,
 		"No placeholder and no commented-out call: if a path cannot be reached through what the code offers, its test says so in a comment and reports a failure. Reply with the whole script in one ```ssl block.",
+		...(skillGuidance ? ["", skillGuidance] : []),
+		"",
+		SSL_ESSENTIALS_GUARDRAIL,
 		"",
 		"THE PATHS:",
 		...paths.map(pathLine),
@@ -935,6 +939,7 @@ export function targetedTestsPrompt(
 	code: { name: string; callAs: string; text: string }[],
 	spec: string,
 	patterns = "",
+	skillGuidance = "",
 ): string {
 	const custom = planTestsOf(plan);
 	const nodeName = (id?: string) => (id ? plan.nodes.find((n) => n.id === id)?.text.trim() : undefined);
@@ -947,6 +952,9 @@ export function targetedTestsPrompt(
 		NO_TOOLS,
 		`Update the existing SSL test script ${file}, following the skill ssl-unit-test. Focus your updates on the affected paths below (${affectedPathNumbers.map((n) => `Path ${n}`).join(", ") || "all paths"}) and keep all unaffected existing test procedures intact unless they call a changed signature.`,
 		`Every path from 1 to ${allPaths.length} must still be covered ("Path N: ...") and RunTests must still invoke them. Reply with the complete updated script in one \`\`\`ssl block so the user can review a clean diff.`,
+		...(skillGuidance ? ["", skillGuidance] : []),
+		"",
+		SSL_ESSENTIALS_GUARDRAIL,
 		"",
 		"AFFECTED PATHS TO UPDATE OR ADD:",
 		...(affectedLines.length ? affectedLines : allPaths.map(pathLine)),

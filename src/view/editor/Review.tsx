@@ -61,6 +61,8 @@ export type Review = {
 	/** May fail: the review then stays open and shows the error. */
 	onAccept: (text: string) => void | Promise<void>;
 	onReject?: () => void | Promise<void>;
+	/** Optional repair handoff shown when a check fails (`ok === false`) or Accept is blocked (ADR 0058). Drafts only — never auto-sends. */
+	onFixWithAgent?: (proposedText: string) => void;
 };
 
 export type ComparisonInput = {
@@ -77,7 +79,10 @@ export type ComparisonInput = {
 const [review, setReview] = createSignal<Review | null>(null);
 /** Synchronous mirror of `review()` so Solid 2 deferred writes never cause stale read-after-write in `reviewFlow` or `closeComparison`. */
 let currentReview: Review | null = null;
-/** Reads the synchronous active review mirror for ownership checks without Solid 2 flush lag. */
+/** True when the Review header should offer the non-sending "Fix with Agent" draft button (ADR 0058, DEF-3). */
+export function canShowFixWithAgent(r: Pick<Review, "compare" | "onFixWithAgent" | "checks" | "blocked">, isReadOnly: boolean): boolean {
+	return Boolean(!r.compare && !isReadOnly && r.onFixWithAgent && (r.checks?.some((c) => c.ok === false) || r.blocked));
+}
 export const currentReviewSync = (): Review | null => currentReview;
 export { review };
 
@@ -315,6 +320,7 @@ export function ReviewView() {
 	const blockedReason = createMemo(
 		() => r.blocked ?? (targetIsReadOnly() ? "This file is in a read-only workspace folder. Unlock the folder to apply changes." : undefined),
 	);
+	const canFixWithAgent = createMemo(() => canShowFixWithAgent(r, isReadOnly()));
 	const leftLabel = r.compare?.left ?? r.sides?.left ?? "Now";
 	const rightLabel = r.compare?.right ?? r.sides?.right ?? "Proposed";
 	const label = r.acceptLabel ?? "Accept";
@@ -584,6 +590,22 @@ export function ReviewView() {
 								</button>
 							}
 						>
+							<Show when={canFixWithAgent()}>
+								<button
+									type="button"
+									class="review-fix-btn"
+									disabled={busy() || rejecting()}
+									title="Draft a fix prompt in the Agent panel with these failed checks (does not send automatically)"
+									onClick={() =>
+										r.onFixWithAgent?.(
+											proposedModel && !proposedModel.isDisposed() ? proposedModel.getValue() : liveProposed(),
+										)
+									}
+								>
+									<Icon name="wand" />
+									<span>Fix with Agent</span>
+								</button>
+							</Show>
 							<button class="primary" disabled={Boolean(blockedReason()) || busy() || rejecting()} title={blockedReason() ?? (busy() ? "Accepting…" : effect)} onClick={() => void accept()}>
 								{label}
 							</button>
