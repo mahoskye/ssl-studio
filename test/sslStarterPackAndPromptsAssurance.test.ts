@@ -333,6 +333,21 @@ describe("ADR 0058: CustomizationsStore.installStarterPack & backend RPC", () =>
 				await expect(danglingStore.installStarterPack("workspace", { overwrite: true })).rejects.toThrow(/dangling symlink/i);
 				expect(existsSync(redirectedTarget)).toBe(false);
 
+				// 6b. macOS /var -> /private/var symlinked-ancestor workspace parity: in-root dangling symlink must still skip cleanly!
+				const symAncestorBase = makeTempDir("ssl-starter-sym-anc-");
+				const realParent = join(symAncestorBase, "private-var");
+				const aliasParent = join(symAncestorBase, "var");
+				const wsReal = join(realParent, "ws");
+				mkdirSync(join(wsReal, ".opencode", "agents"), { recursive: true });
+				symlinkSync(realParent, aliasParent);
+				const wsViaAlias = join(aliasParent, "ws");
+				symlinkSync("./redirected.md", join(wsViaAlias, ".opencode", "agents", "ssl-author.md"));
+				const aliasStore = new CustomizationsStore(() => wsViaAlias, () => home);
+				const aliasRes = await aliasStore.installStarterPack("workspace", { overwrite: false });
+				expect(aliasRes.written.length).toBe(27);
+				expect(aliasRes.skipped).toContain(join(wsViaAlias, ".opencode", "agents", "ssl-author.md"));
+				expect(existsSync(join(wsReal, ".opencode", "agents", "redirected.md"))).toBe(false);
+
 				// 7. P2-DEF-1: Dangling in-root parent directory symlinks abort in preflight with ZERO partial writes (Workspace & User)!
 				const wsDanglingRulesParent = makeTempDir("ssl-starter-dangling-rules-");
 				mkdirSync(join(wsDanglingRulesParent, ".opencode"), { recursive: true });
@@ -438,13 +453,17 @@ describe("ADR 0058: ssl-mcp-server local setup helper (User scope only)", () => 
 			writeFileSync(join(unrelatedMcp, "dist", "index.js"), "export {};\n", "utf8");
 			expect(() => detectSslMcpServerEntry(unrelatedMcp, home)).toThrow(/Could not find ssl-mcp-server/i);
 
-			// Opencode config macro in folder name MUST be rejected so {env:...}/{file:...} never enters mcp.json!
+			// Opencode config macro in folder path MUST be rejected on all OSes so {env:...}/{file:...} never enters mcp.json!
 			const macroBase = makeTempDir("ssl-mcp-macro-base-");
 			const macroDir = join(macroBase, "mcp-{env:HOME}");
-			mkdirSync(join(macroDir, "dist"), { recursive: true });
-			writeFileSync(join(macroDir, "package.json"), JSON.stringify({ name: "ssl-mcp-server" }), "utf8");
-			writeFileSync(join(macroDir, "dist", "index.js"), "export {};\n", "utf8");
 			expect(() => detectSslMcpServerEntry(macroDir, home)).toThrow(/macro/i);
+			if (process.platform !== "win32") {
+				// On POSIX where ':' is valid in filenames, also verify rejection when the macro directory exists on disk.
+				mkdirSync(join(macroDir, "dist"), { recursive: true });
+				writeFileSync(join(macroDir, "package.json"), JSON.stringify({ name: "ssl-mcp-server" }), "utf8");
+				writeFileSync(join(macroDir, "dist", "index.js"), "export {};\n", "utf8");
+				expect(() => detectSslMcpServerEntry(macroDir, home)).toThrow(/macro/i);
+			}
 
 			if (process.platform !== "win32") {
 				// Escaping child symlink parent/ssl-mcp-server -> outside-evil MUST be rejected!

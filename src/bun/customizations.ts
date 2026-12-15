@@ -1746,7 +1746,8 @@ export class CustomizationsStore {
 				}
 				if (lst?.isSymbolicLink()) {
 					const target = resolveRealPath(dest.path, dest.path);
-					if (!isContainedWithin(dest.container, target, true)) {
+					const realContainer = resolveRealPath(dest.container, dest.container);
+					if (!isContainedWithin(realContainer, target, true)) {
 						throw new Error(`${dest.path} points outside its allowed customization folder.`);
 					}
 					let targetStat: ReturnType<typeof statSync> | null = null;
