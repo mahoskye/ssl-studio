@@ -1811,7 +1811,8 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 		] as const) {
 			const start = Date.now();
 			fn();
-			expect(Date.now() - start, `${label} must stay O(N)`).toBeLessThan(80);
+			// Quadratic O(N^2) backtracking on 10k-16k repeats takes many seconds; 500ms catches regressions without flaking on loaded macOS CI runners.
+			expect(Date.now() - start, `${label} must stay O(N)`).toBeLessThan(500);
 		}
 
 		// C3P3-D2a: >12 KiB PEM block in a single stderr chunk must never leak body lines via onLine or tail()

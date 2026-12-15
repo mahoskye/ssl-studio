@@ -144,12 +144,14 @@ import {
 import {
 	MAX_PATHS,
 	MAX_PATH_STEPS,
+	affectedPathsForNodes,
 	anyChanges,
 	builtOf,
 	changesSince,
 	chartChanges,
 	classifyUnits,
 	driftOf,
+	isPlanTestRunStale,
 	journeyBreakdown,
 	journeyDraft,
 	nodeCodeDetails,
@@ -163,6 +165,7 @@ import {
 	recordTests,
 	settleBuilt,
 	settledNodes,
+	targetedTestsPrompt,
 	testsPrompt,
 } from "../src/view/plan/built";
 import {
@@ -177,6 +180,7 @@ import {
 	mendRun,
 	modelCostNote,
 	modelIsLocal,
+	newRun,
 	nextCostBudget,
 	nodeStatuses,
 	overCost,
@@ -192,6 +196,7 @@ import {
 	reviewStale,
 	runFileName,
 	sameText,
+	scopeRunUnits,
 	scriptProblem,
 	settleAccepted,
 	shownOf,
@@ -1453,5 +1458,136 @@ describe("Cycle 3 Adversarial Ratchets — Prototype Keys, Mermaid Injection & P
 		expect(winKeys.some(([k]) => k === "Ctrl+Z, Ctrl+Y")).toBe(true);
 		expect(macKeys.some(([k]) => /\btab\b/i.test(k))).toBe(false);
 		expect(winKeys.some(([k]) => /\btab\b/i.test(k))).toBe(false);
+	});
+});
+
+describe("ADR 0057 Planning Mode: manual STARLIMS run notes, scoped builds & targeted tests", () => {
+	function makeScopedPlan(): Plan {
+		return {
+			version: 1,
+			title: "Release Flow",
+			targets: ["Sample/Release.ssl"],
+			groups: [
+				{ id: "g1", name: "Validate" },
+				{ id: "g2", name: "Commit" },
+			],
+			nodes: [
+				{ id: "n1", kind: "start", text: "Receive sample" },
+				{ id: "n2", kind: "decision", text: "Valid ID?", group: "g1" },
+				{ id: "n3", kind: "step", text: "Reject invalid", group: "g1" },
+				{ id: "n4", kind: "step", text: "Mark released", group: "g2" },
+				{ id: "n5", kind: "end", text: "Done" },
+			],
+			edges: [
+				{ from: "n1", to: "n2" },
+				{ from: "n2", to: "n3", label: "no" },
+				{ from: "n3", to: "n5" },
+				{ from: "n2", to: "n4", label: "yes" },
+				{ from: "n4", to: "n5" },
+			],
+		};
+	}
+
+	test("[REQ-10][CTR-09] PlanTestLastRun parses/prints/updates/clears cleanly without perturbing planHash or testsHash, and detects staleness", () => {
+		const base = makeScopedPlan();
+		const withTest = addPlanTest(base, { title: "Valid release", node: "n4", journey: 2, expect: "Done" });
+		const basePlanHash = planHash(withTest);
+		const baseTestsHash = testsHash(withTest);
+		const tc = planTestsOf(withTest)[0]!;
+
+		// Recording a manual STARLIMS run preserves both planHash and testsHash
+		const marked = updatePlanTest(withTest, tc.id, {
+			lastRun: { result: "passed", at: "2026-12-14T10:00:00Z", note: "RunTests green in DEV", planHash: basePlanHash },
+		});
+		expect(planHash(marked)).toBe(basePlanHash);
+		expect(testsHash(marked)).toBe(baseTestsHash);
+
+		// Lossless parsePlan/printPlan round-trip
+		const reparsed = parsePlan(printPlan(marked)).plan!;
+		const tcMarked = planTestsOf(reparsed)[0]!;
+		expect(tcMarked.lastRun).toEqual({
+			result: "passed",
+			at: "2026-12-14T10:00:00Z",
+			note: "RunTests green in DEV",
+			planHash: basePlanHash,
+		});
+		expect(isPlanTestRunStale(tcMarked, reparsed)).toBe(false);
+
+		// Drift on linked node marks run stale immediately
+		expect(isPlanTestRunStale(tcMarked, reparsed, [{ node: "n4" }])).toBe(true);
+		expect(isPlanTestRunStale(tcMarked, reparsed, [{ node: "n3" }])).toBe(false);
+
+		// Editing the plan changes planHash -> run becomes stale
+		const edited = setText(reparsed, "n4", "Mark released & audit");
+		expect(isPlanTestRunStale(planTestsOf(edited)[0]!, edited)).toBe(true);
+
+		// Clearing with null removes lastRun cleanly
+		const cleared = updatePlanTest(reparsed, tc.id, { lastRun: null });
+		expect(planTestsOf(cleared)[0]!.lastRun).toBeUndefined();
+
+		// Malformed lastRun result is sanitized away during parsePlan
+		const rawBad = JSON.parse(printPlan(marked));
+		rawBad.tests[0].lastRun = { result: "unknown-value", at: "2026-12-14" };
+		const sanitized = parsePlan(JSON.stringify(rawBad)).plan!;
+		expect(planTestsOf(sanitized)[0]!.lastRun).toBeUndefined();
+	});
+
+	test("[REQ-17][REQ-20][REQ-21] scopeRunUnits isolates single-step and single-stage builds while marking untouched units kept", () => {
+		const plan = makeScopedPlan();
+		const units = [
+			{ name: "ValidateId", script: "Sample/Release.ssl", nodes: ["n2", "n3"], calls: [] },
+			{ name: "MarkReleased", script: "Sample/Release.ssl", nodes: ["n4"], calls: ["ValidateId"] },
+		];
+		const map = [
+			{ node: "n2", becomes: "ValidateId" },
+			{ node: "n3", becomes: "ValidateId" },
+			{ node: "n4", becomes: "MarkReleased" },
+		];
+
+		// Single-node scope: n4 -> only MarkReleased pending (and change:true when previously built); ValidateId kept
+		const nodeRun = newRun({ hash: planHash(plan), model: "ollama/qwen3:14b", scope: { kind: "node", nodeId: "n4" } }, units, map);
+		const nodeRes = scopeRunUnits(nodeRun, plan, { kind: "node", nodeId: "n4" }, new Set(["markreleased"]));
+		expect(nodeRes.matched.map((u) => u.name)).toEqual(["MarkReleased"]);
+		expect(nodeRun.units.find((u) => u.name === "MarkReleased")).toMatchObject({ status: "pending", change: true });
+		expect(nodeRun.units.find((u) => u.name === "ValidateId")?.status).toBe("kept");
+
+		// Single-stage scope: g1 (Validate) -> only ValidateId pending; MarkReleased kept
+		const stageRun = newRun({ hash: planHash(plan), model: "ollama/qwen3:14b", scope: { kind: "stage", groupId: "g1" } }, units, map);
+		const stageRes = scopeRunUnits(stageRun, plan, { kind: "stage", groupId: "g1" });
+		expect(stageRes.targetNodeIds.sort()).toEqual(["n2", "n3"]);
+		expect(stageRes.matched.map((u) => u.name)).toEqual(["ValidateId"]);
+		expect(stageRun.units.find((u) => u.name === "ValidateId")?.status).toBe("pending");
+		expect(stageRun.units.find((u) => u.name === "MarkReleased")?.status).toBe("kept");
+
+		// Unmapped node yields 0 matched units
+		const emptyRun = newRun({ hash: planHash(plan), model: "ollama/qwen3:14b", scope: { kind: "node", nodeId: "n1" } }, units, map);
+		expect(scopeRunUnits(emptyRun, plan, { kind: "node", nodeId: "n1" }).matched).toEqual([]);
+	});
+
+	test("[REQ-23] affectedPathsForNodes & targetedTestsPrompt narrow updates to journeys touching changed nodes", () => {
+		const plan = makeScopedPlan();
+		const all = planPaths(plan);
+		expect(all.paths.length).toBe(2);
+
+		const onlyReject = affectedPathsForNodes(plan, ["n3"], all);
+		expect(onlyReject.pathNumbers).toEqual([1]);
+		const onlyRelease = affectedPathsForNodes(plan, ["n4"], all);
+		expect(onlyRelease.pathNumbers).toEqual([2]);
+		const sharedDecision = affectedPathsForNodes(plan, ["n2"], all);
+		expect(sharedDecision.pathNumbers).toEqual([1, 2]);
+
+		const prompt = targetedTestsPrompt(
+			plan,
+			"ReleaseTests.ssl",
+			":PROCEDURE RunTests;\n:RETURN {};\n:ENDPROC;\n",
+			onlyRelease.pathNumbers,
+			all.paths,
+			[{ name: "MarkReleased", callAs: "Release.MarkReleased", text: ":PROCEDURE MarkReleased;\n:ENDPROC;" }],
+			"# Release Flow",
+		);
+		expect(prompt).toContain("PLAN STAGE: targeted test update");
+		expect(prompt).toContain("Path 2");
+		expect(prompt).toContain("EXISTING TEST SCRIPT (ReleaseTests.ssl):");
+		expect(prompt).toContain("keep all unaffected existing test procedures intact");
 	});
 });

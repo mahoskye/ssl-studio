@@ -54,7 +54,7 @@ import {
 } from "./assist";
 import { shouldPreserveExternalFocusOnMount } from "../shellEffects";
 import { nodeStatuses } from "./build";
-import { startBuild } from "./buildRun";
+import { hasScopedSpecUnits, startBuild, startScopedBuild } from "./buildRun";
 import { builtOf, chartChanges, pathsForNode, pathSummary, planPaths, unitsOfNode } from "./built";
 import {
 	applyRouteOffsets,
@@ -138,7 +138,7 @@ import {
 import { builderRequests, registerPlanBridge, requestPlanPaletteTab, type ScheduledBuildScope } from "./planBridge";
 import "./planCanvas.css";
 import { assistOf, createPlanDocTicker, planAgentHandoffOptions, specPath, specState } from "./run";
-import { writeTests } from "./testScript";
+import { updateAffectedTests, writeTests } from "./testScript";
 
 type Box = { id: string; x: number; y: number; width: number; height: number; node?: PlanNode; lines: string[]; group?: string; memberCount?: number; pillWidth?: number };
 type Line = {
@@ -1346,14 +1346,18 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	};
 	const writeTestsDisabled = () => {
 		const p = plan();
-		const units = p ? builtOf(p)?.units : undefined;
+		const b = p ? builtOf(p) : null;
+		const units = b?.units;
 		if (!units?.length) return false;
 		if (isReadOnly() || isPrimaryReadOnly()) return true;
 		const root = state.workspace?.root;
-		const firstScript = units[0]?.script;
-		if (!root || !firstScript) return false;
-		const full = resolvePlanScriptPath(root, firstScript);
-		return Boolean(full && isPathReadOnly(full));
+		if (!root) return false;
+		const candidates = [b?.tests?.script, units[0]?.script].filter((s): s is string => typeof s === "string" && Boolean(s.trim()));
+		for (const script of candidates) {
+			const full = resolvePlanScriptPath(root, script);
+			if (full && isPathReadOnly(full)) return true;
+		}
+		return false;
 	};
 	const notifyReadOnly = () => {
 		const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
@@ -1562,10 +1566,20 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		await openAgentWithPrompt(buildPlanAgentDraft(p, { planLabel: planRel, driftItems: driftFor(planUri() ?? "").items }), p);
 	};
 	const runBuildStep = async (nodeId: string) => {
+		const startRoot = snapshot(state).workspace?.root ?? "";
+		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const p = plan();
 		const node = p?.nodes.find((n) => n.id === nodeId);
 		if (!p || !node) return;
-		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
+		const scope = { kind: "node" as const, nodeId: node.id, label: node.text.trim() || node.id };
+		if (!buildPlanDisabled() && (await hasScopedSpecUnits(props.path, scope))) {
+			if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
+			void startScopedBuild(props.path, scope);
+			return;
+		}
+		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
+		const planRel = relativeTo(startRoot, props.path).replace(/\\/g, "/");
 		const stepUnits = linksOf(node.id);
 		const drift = driftFor(planUri() ?? "");
 		await openAgentWithPrompt(
@@ -1579,10 +1593,20 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		);
 	};
 	const runBuildStage = async (groupIdOrName: string) => {
+		const startRoot = snapshot(state).workspace?.root ?? "";
+		const startWs = workspaceKey();
+		const startEpoch = untrack(workspaceResetEpoch);
 		const p = plan();
 		const group = p?.groups.find((g) => g.id === groupIdOrName || g.name === groupIdOrName);
 		if (!p || !group) return;
-		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");
+		const scope = { kind: "stage" as const, groupId: group.id, label: group.name };
+		if (!buildPlanDisabled() && (await hasScopedSpecUnits(props.path, scope))) {
+			if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
+			void startScopedBuild(props.path, scope);
+			return;
+		}
+		if (unmounted || (snapshot(state).workspace?.root ?? "") !== startRoot || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
+		const planRel = relativeTo(startRoot, props.path).replace(/\\/g, "/");
 		await openAgentWithPrompt(
 			buildStageAgentDraft(p, group.id, {
 				planLabel: planRel,
@@ -1605,8 +1629,13 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	const runWriteTests = async (nodeId?: string) => {
 		const p = plan();
 		if (!p) return;
-		if (!nodeId && (builtOf(p)?.units.length ?? 0) > 0) {
+		const built = builtOf(p);
+		if (!nodeId && (built?.units.length ?? 0) > 0) {
 			void writeTests(props.path);
+			return;
+		}
+		if (nodeId && (built?.units.length ?? 0) > 0 && built?.tests?.script?.trim() && !writeTestsDisabled()) {
+			void updateAffectedTests(props.path, [nodeId]);
 			return;
 		}
 		const planRel = relativeTo(state.workspace?.root, props.path).replace(/\\/g, "/");

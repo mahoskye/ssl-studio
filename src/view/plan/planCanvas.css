@@ -4142,6 +4142,92 @@ rect.plan-code-dot.red,
 	background: color-mix(in srgb, var(--accent) 7%, var(--side-bg));
 }
 
+/* Manual STARLIMS run notes & targeted test script actions (ADR 0057) */
+.plan-test-run-pill {
+	display: inline-flex;
+	align-items: center;
+	padding: 0 6px;
+	border-radius: 999px;
+	font-size: 10.5px;
+	font-weight: 600;
+	line-height: 1.5;
+	color: var(--strong-fg);
+	border: 1px solid var(--border);
+	background: var(--panel-bg);
+}
+.plan-test-run-pill.passed {
+	border-color: color-mix(in srgb, var(--ok) 48%, var(--border));
+	background: color-mix(in srgb, var(--ok) 16%, var(--side-bg));
+}
+.plan-test-run-pill.failed {
+	border-color: color-mix(in srgb, var(--error) 48%, var(--border));
+	background: color-mix(in srgb, var(--error) 16%, var(--side-bg));
+}
+.plan-test-run-pill.blocked {
+	border-color: color-mix(in srgb, var(--warning) 48%, var(--border));
+	background: color-mix(in srgb, var(--warning) 16%, var(--side-bg));
+}
+.plan-test-run-summary {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 5px;
+	min-width: 0;
+}
+.plan-test-run-date {
+	font-family: var(--code-font);
+	font-size: 10.5px;
+	color: var(--muted);
+}
+.plan-test-run-bar {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	margin-top: 4px;
+	padding-top: 6px;
+	border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+.plan-test-run-note-input {
+	width: 100%;
+	min-width: 0;
+	box-sizing: border-box;
+	padding: 3px 6px;
+	font-size: var(--text-xs);
+	background: var(--input-bg);
+	color: var(--input-fg);
+	border: 1px solid var(--input-border);
+	border-radius: var(--radius-sm);
+}
+.plan-test-run-btns,
+.pa-test-script-acts {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 5px;
+}
+.plan-test-run-btn {
+	padding: 2px 7px;
+	min-height: 0;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--panel-bg);
+	color: var(--fg);
+	font-size: 11px;
+	cursor: pointer;
+}
+.plan-test-run-btn:hover {
+	background: var(--hover);
+	color: var(--strong-fg);
+}
+.plan-test-run-btn.passed:hover {
+	border-color: var(--ok);
+}
+.plan-test-run-btn.failed:hover {
+	border-color: var(--error);
+}
+.plan-test-run-btn.blocked:hover {
+	border-color: var(--warning);
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.plan-node.unit-running rect.plan-code-dot.blue {
 		animation: none;

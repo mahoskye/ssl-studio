@@ -4,13 +4,14 @@
 import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
 import { validateAgentServerUrl } from "../../shared/agentCustomizations";
 import { isLocalModelRef, parseModelRef } from "../../shared/agentModels";
-import type { Settings, SettingsScope } from "../../shared/protocol";
+import type { OpencodeServiceStatus, Settings, SettingsScope } from "../../shared/protocol";
 import {
 	isSettingDefinedInScope,
 	SETTINGS_SCHEMA_MAP,
 	type SettingsLayers,
 } from "../../shared/settingsSchema";
 import { resetChatSession } from "../agent/store";
+import { backend } from "../backend";
 import { openCustomizations } from "../commands";
 import { choose } from "../dialogs";
 import { Icon } from "../Icon";
@@ -101,6 +102,29 @@ export function AgentSettingsSection(props: {
 	const isMod = (key: keyof Settings) => isSettingDefinedInScope(key, props.layers, "user");
 
 	const ownModelsText = () => (state.settings.agentOwnModels ?? []).join(", ");
+	const [serviceInfo, setServiceInfo] = createSignal<OpencodeServiceStatus | null>(null);
+	let sectionDisposed = false;
+	onCleanup(() => {
+		sectionDisposed = true;
+	});
+	const refreshServiceStatus = () => {
+		void backend
+			.agent("serviceStatus", [])
+			.then((res) => {
+				if (!sectionDisposed && res && typeof res === "object") {
+					setServiceInfo(res as OpencodeServiceStatus);
+				}
+			})
+			.catch(() => {
+				if (!sectionDisposed) setServiceInfo({ available: false });
+			});
+	};
+	createEffect(
+		() => props.visibleKeys.has("agentUseBackgroundService"),
+		(vis) => {
+			if (vis) refreshServiceStatus();
+		},
+	);
 
 	return (
 		<div class="settings-subsection">
@@ -201,6 +225,47 @@ export function AgentSettingsSection(props: {
 				</div>
 			</Show>
 
+			<Show when={props.visibleKeys.has("agentReasoningVariant")}>
+				<div class={["settings-item", { modified: isMod("agentReasoningVariant") && !lockedInWorkspace(), locked: lockedInWorkspace() }]}>
+					<div class="settings-item-head">
+						<span class="settings-item-cat">Agent &amp; AI</span>
+						<label class="settings-item-title" for="set-agent-reasoning-variant">{meta("agentReasoningVariant").label}</label>
+						<Show when={lockedInWorkspace()}>
+							<span class="settings-pill lock"><Icon name="lock" /> User only</span>
+						</Show>
+						<Show when={!lockedInWorkspace() && isMod("agentReasoningVariant")}>
+							<button
+								type="button"
+								class="settings-reset-btn"
+								title="Reset Reasoning variant"
+								onClick={() => {
+									void props.onSaveUser("agentReasoningVariant", null).then((ok) => {
+										if (ok) resetChatSession();
+									});
+								}}
+							>
+								<Icon name="discard" />
+							</button>
+						</Show>
+					</div>
+					<p class="settings-item-desc">{meta("agentReasoningVariant").description}</p>
+					<div class="settings-item-control wide">
+						<FieldInput
+							id="set-agent-reasoning-variant"
+							disabled={lockedInWorkspace()}
+							placeholder="Leave empty for model default (e.g. off, low, medium, high, thinking)"
+							value={state.settings.agentReasoningVariant ?? ""}
+							onCommit={async (raw) => {
+								const trimmed = raw.trim();
+								const saved = await props.onSaveUser("agentReasoningVariant", trimmed || null);
+								if (saved) resetChatSession();
+								return saved;
+							}}
+						/>
+					</div>
+				</div>
+			</Show>
+
 			<Show when={props.visibleKeys.has("agentOwnModels")}>
 				<div class={["settings-item", { modified: isMod("agentOwnModels") && !lockedInWorkspace(), locked: lockedInWorkspace() }]}>
 					<div class="settings-item-head">
@@ -235,6 +300,66 @@ export function AgentSettingsSection(props: {
 								return props.onSaveUser("agentOwnModels", list.length ? list : null);
 							}}
 						/>
+					</div>
+				</div>
+			</Show>
+
+			<Show when={props.visibleKeys.has("agentUseBackgroundService")}>
+				<div class={["settings-item", { modified: isMod("agentUseBackgroundService") && !lockedInWorkspace(), locked: lockedInWorkspace() }]}>
+					<div class="settings-item-head">
+						<span class="settings-item-cat">Agent &amp; AI</span>
+						<label class="settings-item-title" for="set-agent-bg-service">{meta("agentUseBackgroundService").label}</label>
+						<Show when={lockedInWorkspace()}>
+							<span class="settings-pill lock"><Icon name="lock" /> User only</span>
+						</Show>
+						<Show when={serviceInfo()?.available}>
+							<span class="settings-pill ok">
+								<Icon name="pass" /> Running{serviceInfo()?.version ? ` v${serviceInfo()!.version}` : ""}
+							</span>
+						</Show>
+						<Show when={serviceInfo() !== null && !serviceInfo()?.available}>
+							<span class="settings-pill muted">Not running</span>
+						</Show>
+						<Show when={!lockedInWorkspace() && isMod("agentUseBackgroundService")}>
+							<button
+								type="button"
+								class="settings-reset-btn"
+								title="Reset local background service preference"
+								onClick={() => {
+									void props.onSaveUser("agentUseBackgroundService", null).then((ok) => {
+										if (ok) resetChatSession();
+									});
+								}}
+							>
+								<Icon name="discard" />
+							</button>
+						</Show>
+					</div>
+					<p class="settings-item-desc">{meta("agentUseBackgroundService").description}</p>
+					<div class="settings-item-control">
+						<label class="settings-check">
+							<input
+								id="set-agent-bg-service"
+								type="checkbox"
+								disabled={lockedInWorkspace() || Boolean(state.settings.agentServerUrl?.trim())}
+								checked={Boolean(state.settings.agentUseBackgroundService)}
+								onChange={(e) => {
+									const next = e.currentTarget.checked;
+									void props.onSaveUser("agentUseBackgroundService", next ? true : null).then((ok) => {
+										if (ok) resetChatSession();
+									});
+								}}
+							/>
+							<span>
+								{state.settings.agentServerUrl?.trim()
+									? "Disabled while an External opencode server URL is set"
+									: "Attach to local opencode background service instead of private server"}
+							</span>
+						</label>
+						<button type="button" class="settings-icon-action" title="Check local opencode service" onClick={refreshServiceStatus}>
+							<Icon name="refresh" />
+							<span>Check</span>
+						</button>
 					</div>
 				</div>
 			</Show>

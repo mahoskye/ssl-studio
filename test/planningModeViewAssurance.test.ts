@@ -230,7 +230,7 @@ let askHandler: ((title: string, initial?: string) => Promise<string | null> | s
 let chooseHandler: ((title: string, choices?: readonly string[]) => Promise<string | null> | string | null) | null = null;
 let quickPickHandler: ((opts: any) => Promise<any> | any) | null = null;
 let onHistoryKeepHook: ((path: string) => Promise<void> | void) | null = null;
-let onAgentAskHook: (() => Promise<void> | void) | null = null;
+let onAgentAskHook: ((input?: any) => Promise<void> | void) | null = null;
 let openWorkspaceResult: Workspace | null = null;
 const chooseCalls: string[] = [];
 const askDialogCalls: string[] = [];
@@ -376,7 +376,7 @@ class TestRpcSocket extends EventTarget {
 					if (sub === "skills") result = agentSkills;
 					else if (sub === "ask") {
 						agentAskCalls++;
-						if (onAgentAskHook) await onAgentAskHook();
+						if (onAgentAskHook) await onAgentAskHook(args[1]?.[0]);
 						result = { outcome: "succeeded", text: agentReplyText, tokens: { input: 100, output: 50 }, cost: 0.01 };
 					} else if (sub === "status" || sub === "start") {
 						result = { state: agentStartState };
@@ -428,8 +428,8 @@ const {
 	updateAssist,
 	writeSpec,
 } = await import("../src/view/plan/run");
-const { answerUnit, discardRun, loadRun, readScript, resetBuildRuns, retryUnit, reviewBuild, runFile, startBuild } = await import("../src/view/plan/buildRun");
-const { writeTests } = await import("../src/view/plan/testScript");
+const { answerUnit, discardRun, hasScopedSpecUnits, loadRun, readScript, resetBuildRuns, retryUnit, reviewBuild, runFile, startBuild, startScopedBuild } = await import("../src/view/plan/buildRun");
+const { updateAffectedTests, writeTests } = await import("../src/view/plan/testScript");
 const { driftFor, openProcedure, openScript, readDrift, readProcedurePreview, resolveLinkedDocPath, resolvePlanScriptPath, resolveReference, scriptUri } = await import("../src/view/plan/drift") as any;
 const { trackPlan } = await import("../src/view/plan/check");
 const { parsePlan, printPlan } = await import("../src/view/plan/model");
@@ -2993,5 +2993,167 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 		expect(testEmptyCopy("plan", false, true)).toContain("Click Quick add");
 		expect(testEmptyCopy("plan", false, false)).toContain("Click Add test");
 		expect(testEmptyCopy("plan", true, false)).not.toContain("Click");
+	});
+
+	test("[ADR-0057][REQ-17][REQ-20][REQ-23][REQ-24][CTR-04][CTR-06] startScopedBuild & updateAffectedTests enforce RO, paid prompts, unit scoping, and targeted test diff review", async () => {
+		const twoStagePlanText = JSON.stringify({
+			version: 1,
+			title: "Two Stage Flow",
+			targets: ["src/TwoStage.ssl"],
+			groups: [
+				{ id: "g1", name: "Intake" },
+				{ id: "g2", name: "Publish" },
+			],
+			nodes: [
+				{ id: "n1", kind: "start", text: "Start" },
+				{ id: "n2", kind: "step", text: "Validate intake", group: "g1" },
+				{ id: "n3", kind: "step", text: "Publish result", group: "g2" },
+				{ id: "n4", kind: "end", text: "Done" },
+			],
+			edges: [
+				{ from: "n1", to: "n2" },
+				{ from: "n2", to: "n3" },
+				{ from: "n3", to: "n4" },
+			],
+		});
+		const parsedTwo = parsePlan(twoStagePlanText).plan!;
+		const twoSpec = printSpec(
+			"# Two Stage Flow\n## Units summary\nTwo units.",
+			[
+				{ name: "ValidateIntake", script: "src/TwoStage.ssl", nodes: ["n2"] },
+				{ name: "PublishResult", script: "src/TwoStage.ssl", nodes: ["n3"] },
+			],
+			[
+				{ node: "n2", becomes: "ValidateIntake" },
+				{ node: "n3", becomes: "PublishResult" },
+			],
+			planHash(parsedTwo),
+		);
+
+		// 1. Read-Only plan refuses startScopedBuild and updateAffectedTests upfront with ZERO LLM calls
+		const roEnv = setupPlanWorkspace({ readOnly: true, planText: twoStagePlanText, planDoc: twoSpec, built: true });
+		await startScopedBuild(roEnv.planPath, { kind: "node", nodeId: "n2", label: "Validate intake" });
+		await updateAffectedTests(roEnv.planPath, ["n2"]);
+		expect(agentAskCalls).toBe(0);
+		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
+
+		// 2. hasScopedSpecUnits returns true for mapped node/stage and false for unmapped start node
+		const env = setupPlanWorkspace({ planText: twoStagePlanText, planDoc: twoSpec, model: "openrouter/paid-pro" });
+		expect(await hasScopedSpecUnits(env.planPath, { kind: "node", nodeId: "n2" })).toBe(true);
+		expect(await hasScopedSpecUnits(env.planPath, { kind: "stage", groupId: "g2" })).toBe(true);
+		expect(await hasScopedSpecUnits(env.planPath, { kind: "node", nodeId: "n1" })).toBe(false);
+
+		// 3. Paid model scoped build prompts with exact scoped unit count; declining skips LLM completely
+		askHandler = () => null;
+		await startScopedBuild(env.planPath, { kind: "node", nodeId: "n2", label: "Validate intake" });
+		expect(askDialogCalls.some((q) => q.includes("1 scoped unit") && q.includes("Validate intake"))).toBe(true);
+		expect(agentAskCalls).toBe(0);
+
+		// 4. Local model scoped build builds ONLY ValidateIntake (leaving PublishResult "kept")
+		const localEnv = setupPlanWorkspace({ planText: twoStagePlanText, planDoc: twoSpec, model: "ollama/qwen3" });
+		const promptsSeen: string[] = [];
+		agentReplyText = "```ssl\n/* ValidateIntake.;\n:PROCEDURE ValidateIntake;\n\t:RETURN .T.;\n:ENDPROC;\n```";
+		onAgentAskHook = (input: any) => {
+			promptsSeen.push(String(input?.text ?? ""));
+		};
+		(session as any).analyze = async (text: string) => ({
+			diagnostics: [],
+			symbols: text.includes(":PROCEDURE ValidateIntake") ? [{ name: "ValidateIntake", kind: 11, children: [] }] : [],
+			timedOut: false,
+		});
+		(session as any).scratchCalls = async () => [];
+		(session as any).scratchTree = async () => [];
+		await startScopedBuild(localEnv.planPath, { kind: "node", nodeId: "n2", label: "Validate intake" });
+		const buildPrompts = promptsSeen.filter((p) => p.startsWith("PLAN STAGE: build "));
+		expect(buildPrompts.length).toBe(1);
+		expect(buildPrompts[0]).toContain("PLAN STAGE: build ValidateIntake");
+		expect(buildPrompts.some((p) => p.includes("PLAN STAGE: build PublishResult"))).toBe(false);
+		const run = latestAssistOf(localEnv.planPath).run!;
+		expect(run.scope).toEqual({ kind: "node", nodeId: "n2", label: "Validate intake" });
+		expect(run.units.find((u) => u.name === "ValidateIntake")?.status).toBe("passed");
+		expect(run.units.find((u) => u.name === "PublishResult")?.status).toBe("kept");
+		closeReview();
+
+		// 5. updateAffectedTests reads existing <Plan>Tests.ssl, sends targeted update prompt, and opens Review
+		const testEnv = setupPlanWorkspace({ built: true, model: "ollama/qwen3" });
+		const existingTestsPath = "/ws/src/SampleFlowTests.ssl";
+		diskFiles.set(existingTestsPath, "/* Existing tests;\n:PROCEDURE RunTests;\n\t:RETURN {};\n:ENDPROC;\n");
+		const targetedPrompts: string[] = [];
+		agentReplyText = "```ssl\n/* Path 1: updated;\n:PROCEDURE RunTests;\n\t:RETURN {};\n:ENDPROC;\n:PROCEDURE TestPath1;\n\t/* Path 1: validate;\n\t:RETURN .T.;\n:ENDPROC;\n```";
+		onAgentAskHook = (input: any) => {
+			targetedPrompts.push(String(input?.text ?? ""));
+		};
+		(session as any).analyze = async () => ({
+			diagnostics: [],
+			symbols: [
+				{ name: "RunTests", kind: 11, children: [] },
+				{ name: "TestPath1", kind: 11, children: [] },
+			],
+			timedOut: false,
+		});
+		(session as any).scratchTree = async () => [{ kind: "procedure", name: "ValidateFields", range: { start: { line: 0 }, end: { line: 2 } } }];
+		(session as any).scratchCalls = async () => [];
+		await updateAffectedTests(testEnv.planPath, ["n2"]);
+		expect(targetedPrompts.length).toBe(1);
+		expect(targetedPrompts[0]).toContain("PLAN STAGE: targeted test update");
+		expect(targetedPrompts[0]).toContain("EXISTING TEST SCRIPT (SampleFlowTests.ssl):");
+		expect(review()?.title).toBe("Tests: src/SampleFlowTests.ssl");
+		closeReview();
+
+		// 6. P1-6 ratchet: resuming a paused scoped build preserves run.scope and NEVER converts into a full-plan build
+		const pausedEnv = setupPlanWorkspace({ planText: twoStagePlanText, planDoc: twoSpec, model: "ollama/qwen3" });
+		const pausedScope = { kind: "stage" as const, groupId: "g1", label: "Intake" };
+		updateAssist(pausedEnv.planPath, {
+			run: {
+				version: 1,
+				planHash: planHash(parsedTwo),
+				scope: pausedScope,
+				model: "ollama/qwen3",
+				status: "stopped",
+				tokens: 50,
+				cost: 0,
+				budget: { tokens: 100_000 },
+				units: [
+					{ name: "ValidateIntake", script: "src/TwoStage.ssl", nodes: ["n2"], status: "pending", attempts: 0 },
+					{ name: "PublishResult", script: "src/TwoStage.ssl", nodes: ["n3"], status: "kept", attempts: 0 },
+				],
+				map: [
+					{ node: "n2", becomes: "ValidateIntake" },
+					{ node: "n3", becomes: "PublishResult" },
+				],
+				accepted: [],
+			},
+		});
+		const resumePrompts: string[] = [];
+		agentReplyText = "```ssl\n/* ValidateIntake.;\n:PROCEDURE ValidateIntake;\n\t:RETURN .T.;\n:ENDPROC;\n```";
+		onAgentAskHook = (input: any) => {
+			resumePrompts.push(String(input?.text ?? ""));
+		};
+		(session as any).analyze = async (text: string) => ({
+			diagnostics: [],
+			symbols: text.includes(":PROCEDURE ValidateIntake") ? [{ name: "ValidateIntake", kind: 11, children: [] }] : [],
+			timedOut: false,
+		});
+		(session as any).scratchCalls = async () => [];
+		(session as any).scratchTree = async () => [];
+		await startBuild(pausedEnv.planPath, latestAssistOf(pausedEnv.planPath).run?.scope);
+		const resumedBuildPrompts = resumePrompts.filter((p) => p.startsWith("PLAN STAGE: build "));
+		expect(resumedBuildPrompts.length).toBe(1);
+		expect(resumedBuildPrompts[0]).toContain("PLAN STAGE: build ValidateIntake");
+		expect(latestAssistOf(pausedEnv.planPath).run?.scope).toEqual(pausedScope);
+		expect(latestAssistOf(pausedEnv.planPath).run?.units.find((u) => u.name === "PublishResult")?.status).toBe("kept");
+		closeReview();
+
+		// P1-6 & P2-9 source invariants: PlanAssistant forwards activeRun.scope on Carry on / Workflow,
+		// StepTests/PlanTests forward driftItems from Palette, and writeTests RO checks inspect built.tests?.script
+		const assistantSrc = readSrc("src/view/plan/PlanAssistant.tsx");
+		expect(assistantSrc.match(/startBuild\(props\.path,\s*activeRun && !stale\(\) \? activeRun\.scope : undefined\)/g)?.length).toBe(2);
+		expect(assistantSrc).toContain("b.tests?.script");
+		const planViewSrc = readSrc("src/view/plan/PlanView.tsx");
+		expect(planViewSrc).toContain("b?.tests?.script");
+		const planTestsSrc = readSrc("src/view/plan/PlanTests.tsx");
+		expect(planTestsSrc.match(/driftItems=\{props\.driftItems\}/g)?.length).toBe(3);
+		const paletteSrc = readSrc("src/view/panels/Palette.tsx");
+		expect(paletteSrc.match(/driftItems=\{driftFor\(plan\.planUri\(\) \?\? ""\)\.items\}/g)?.length).toBe(2);
 	});
 });

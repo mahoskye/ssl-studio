@@ -151,8 +151,10 @@ export function frontMatter(text: string): FrontMatter {
 	const end = lines.findIndex((line, i) => i > start && /^(---|\.\.\.)\s*$/.test(line));
 	if (end < 0) return none;
 	const values: Record<string, string | string[]> = Object.create(null);
+	const blockLines = lines.slice(start + 1, end);
 	let listKey = "";
-	for (const line of lines.slice(start + 1, end)) {
+	for (let idx = 0; idx < blockLines.length; idx++) {
+		const line = blockLines[idx]!;
 		if (!line.trim() || line.trim().startsWith("#")) continue;
 		// `[^\r\n]` and not a dot: a dot stops at U+2028 and U+2029, which are characters of a value here, not line ends.
 		const item = /^\s*-\s+([^\r\n]*)$/.exec(line);
@@ -166,6 +168,48 @@ export function frontMatter(text: string): FrontMatter {
 		listKey = "";
 		if (isReservedFrontMatterKey(key)) continue;
 		const value = stripInlineComment(pair[2]!);
+		const blockScalar = /^([|>])([-+])?(?:[1-9])?$/.exec(value);
+		if (blockScalar) {
+			const style = blockScalar[1]!;
+			const collected: string[] = [];
+			let baseIndent: number | null = null;
+			while (idx + 1 < blockLines.length) {
+				const next = blockLines[idx + 1]!;
+				if (!next.trim()) {
+					collected.push("");
+					idx++;
+					continue;
+				}
+				const indentMatch = /^(\s+)/.exec(next);
+				if (!indentMatch) break;
+				const indentLen = indentMatch[1]!.length;
+				if (baseIndent === null) baseIndent = indentLen;
+				if (indentLen < baseIndent) break;
+				collected.push(next.slice(baseIndent));
+				idx++;
+			}
+			while (collected.length && collected.at(-1) === "") collected.pop();
+			if (style === ">") {
+				// YAML folded scalar: join consecutive non-empty lines with a space, keeping blank lines as paragraph breaks.
+				const paras: string[] = [];
+				let cur: string[] = [];
+				for (const l of collected) {
+					if (!l.trim()) {
+						if (cur.length) {
+							paras.push(cur.join(" "));
+							cur = [];
+						}
+					} else {
+						cur.push(l.trim());
+					}
+				}
+				if (cur.length) paras.push(cur.join(" "));
+				values[key] = paras.join("\n\n").trim();
+			} else {
+				values[key] = collected.join("\n").trim();
+			}
+			continue;
+		}
 		if (!value) {
 			values[key] = [];
 			listKey = key;

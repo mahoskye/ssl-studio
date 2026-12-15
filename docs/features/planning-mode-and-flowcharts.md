@@ -44,20 +44,20 @@ Observable, testable requirements backed by ADRs `0002`–`0011`, `0013`, `0027`
 | `REQ-07` | Canvas nav & keys | Wheel / keys / `?` | Zooms/pans, Fit/Whole (`0`), Minimap, `FAR_UNDER` labels, `Finder`, `Keys`, no `Tab` bind. |
 | `REQ-08` | Stages & doc links | Stage / doc badge | Adds/renames stages (`regionColor`), links/creates step docs, jumps to code & Call Graph. |
 | `REQ-09` | Text & Focus view | Switch to `Text` | Shows structured outline, Focus view, click-branch Test Builder, doc chips & `Ctrl+Z/Y`. |
-| `REQ-10` | Business tests | Add / walk journeys | Edits `plan.tests` in JSON, enumerates `planPaths` (`<=24`), highlights journeys on chart. |
+| `REQ-10` | Business tests | Add / walk / mark | Edits `plan.tests` + `lastRun` STARLIMS notes w/ stale detection; walks `planPaths` (`<=24`). |
 | `REQ-11` | Mermaid & SVG | Export / import cmd | Copies/syncs Mermaid (`TD`/`LR`, markers), imports via QuickPick & saves clean SVG picture. |
 | `REQ-12` | Static & LSP check | Edit / index settle | Checks flow/labels/refs/docs via LSP into Problems (`OWNER="plan"`, retry `<=6x`). |
 | `REQ-13` | Drift & code view | Check / expand Impl | Computes built/manual/region drift via LSP; previews procedure code & target scripts. |
 | `REQ-14` | 5-state code dot | Render node / step | Shows Grey/Blue/Green/Yellow/Red dot + badge + aria/tooltip + legend (never color alone). |
 | `REQ-15` | Palette plan mode | Active plan tab | Swaps Palette to `Design`/`Assistant` via `planBridge`, auto-rail, `pendingField` commit. |
 | `REQ-16` | 5-card Assistant | Open `Assistant` | Renders Workflow, Refine, Build, Code & Tests cards, Q&A drafts, stuck answers & promote. |
-| `REQ-17` | 8 build triggers | Any Build trigger | Runs `startBuild` when `.plan.md` matches hash; else opens non-sending Agent draft. |
+| `REQ-17` | 8 build triggers | Any Build trigger | Runs whole/scoped `startBuild` when `.plan.md` matches hash & units; else opens Agent draft. |
 | `REQ-18` | Stage 2 Refine | Click `Refine` | Surveys workspace (`surveySaid`), runs `<=4` context rounds, adds questions & ghost edits. |
 | `REQ-19` | Stage 3 Plan doc | `Write plan doc` | Blocks on open Qs; drafts `.plan.md` (`SPEC`/`UNITS`/`MAP`, limits, hash) via Review. |
 | `REQ-20` | Stage 4 Build loop | `startBuild` | Builds units (`<=3` tries, `judgeUnit`, budgets, `.ssl-studio/plans/`), resumes cleanly. |
 | `REQ-21` | Incremental build | Rebuild changes | Keeps untouched procs (`kept`), rebuilds changed nodes, preserves unlisted built procs. |
 | `REQ-22` | Stage 5 Review | `reviewBuild` | Runs second opinion, opens per-script Review w/ stale/`takenBack` guards & reject reason. |
-| `REQ-23` | Test script gen | `writeTests` | Generates `<Name>Tests.ssl` (`ssl-unit-test`, `RunTests`, `pathsMissing`) via Review. |
+| `REQ-23` | Test script gen | `writeTests`/upd | Generates or updates affected `<Name>Tests.ssl` journeys (`ssl-unit-test`, `RunTests`) via Review. |
 | `REQ-24` | RO & multi-root | RO / secondary root | Blocks RO mutations & LLM runs fail-closed; resolves secondary-root refs w/o corruption. |
 
 **Behavioral details:**
@@ -154,6 +154,7 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-06` | Cycle 2 P2 fixes | P1-1..3, P2-1..P3-1 | Fixed buildRun ended/resume RO, Palette/PlanTests RO gates, Assistant unmount & CI invariants. |
 | `2026-12-14` | Cycle 3 ratchet | C3-1..C3-12 | Confinement/.git, paid guard, proto, epoch/MR, Mermaid, peer sync, RO, 720px CSS, IME, Mac keys. |
 | `2026-12-14` | Cycle 3 P2 fixes | P2-1..P2-6 | Reactive resetTick, .ssl-studio/readScript, DraftAnswer key/blur, test-head wrap & markers. |
+| `2026-12-14` | ADR 0057 plan AI | Scoped & run notes | Added single-step/stage `startScopedBuild`, `updateAffectedTests`, and `lastRun` stale notes. |
 
 ---
 

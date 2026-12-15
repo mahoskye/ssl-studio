@@ -9,6 +9,13 @@ export type PlanNode = { id: string; kind: NodeKind; text: string; ref?: string;
 export type RouteOffsets = Record<string, number>;
 export type PlanEdge = { from: string; to: string; label?: string; route?: RouteOffsets; [key: string]: unknown };
 export type PlanGroup = { id: string; name: string; offset?: PlanOffset; [key: string]: unknown };
+export type PlanTestRunResult = "passed" | "failed" | "blocked";
+export type PlanTestLastRun = {
+	at: string;
+	result: PlanTestRunResult;
+	note?: string;
+	planHash?: string;
+};
 /** A plain-English business test case written by an analyst or developer on a step or across the plan. */
 export type PlanTestCase = {
 	id: string;
@@ -20,18 +27,53 @@ export type PlanTestCase = {
 	expect?: string;
 	/** Additional details, sample data, edge cases, or verification notes. */
 	notes?: string;
+	/** Optional manual STARLIMS verification run record (ADR 0057). */
+	lastRun?: PlanTestLastRun;
 	[key: string]: unknown;
 };
-export type PlanTestInput = { title: string; node?: string; journey?: number; given?: string; expect?: string; notes?: string };
-export type PlanTestPatch = { title?: string; node?: string; journey?: number | null; given?: string; expect?: string; notes?: string };
+export type PlanTestInput = {
+	title: string;
+	node?: string;
+	journey?: number;
+	given?: string;
+	expect?: string;
+	notes?: string;
+	lastRun?: PlanTestLastRun;
+};
+export type PlanTestPatch = {
+	title?: string;
+	node?: string;
+	journey?: number | null;
+	given?: string;
+	expect?: string;
+	notes?: string;
+	lastRun?: PlanTestLastRun | null;
+};
 /** Fields this version does not know are kept as they are. */
 export type Plan = { version: number; title: string; groups: PlanGroup[]; nodes: PlanNode[]; edges: PlanEdge[]; tests?: PlanTestCase[]; [key: string]: unknown };
 
 const KINDS = new Set<string>(["start", "end", "step", "decision", "call"]);
+const TEST_RUN_RESULTS = new Set<string>(["passed", "failed", "blocked"]);
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const isSerializable = (value: unknown): boolean => value !== undefined && typeof value !== "function" && typeof value !== "symbol";
 const optString = (value: unknown): string | undefined =>
 	typeof value === "string" ? value : typeof value === "number" || typeof value === "boolean" ? String(value) : undefined;
+
+function sanitizeTestLastRun(value: unknown): PlanTestLastRun | undefined {
+	if (!isObject(value)) return undefined;
+	const result = typeof value.result === "string" ? value.result.trim().toLowerCase() : "";
+	if (!TEST_RUN_RESULTS.has(result)) return undefined;
+	const at = typeof value.at === "string" && value.at.trim() ? value.at.trim().slice(0, 64) : "";
+	if (!at) return undefined;
+	const note = typeof value.note === "string" && value.note.trim() ? value.note.trim().slice(0, 400) : undefined;
+	const planHash = typeof value.planHash === "string" && value.planHash.trim() ? value.planHash.trim().slice(0, 64) : undefined;
+	return {
+		at,
+		result: result as PlanTestRunResult,
+		...(note ? { note } : {}),
+		...(planHash ? { planHash } : {}),
+	};
+}
 
 function validOffset(value: unknown): PlanOffset | undefined {
 	if (!isObject(value)) return undefined;
@@ -155,8 +197,14 @@ export function parsePlan(text: string): { plan: Plan; error?: undefined } | { p
 		edges,
 	};
 	if ("tests" in out) {
-		if (Array.isArray(out.tests)) out.tests = out.tests.filter(isObject);
-		else delete out.tests;
+		if (Array.isArray(out.tests)) {
+			out.tests = out.tests.filter(isObject).map((t) => {
+				if (!("lastRun" in t)) return t;
+				const clean = sanitizeTestLastRun(t.lastRun);
+				const { lastRun: _old, ...rest } = t;
+				return clean ? { ...rest, lastRun: clean } : rest;
+			});
+		} else delete out.tests;
 	}
 	if ("decisions" in out) {
 		if (Array.isArray(out.decisions)) out.decisions = out.decisions.filter(isObject);
@@ -210,7 +258,7 @@ export function printPlan(plan: Plan): string {
 		rows("groups", groups, ["id", "name", "offset"]),
 		rows("nodes", nodes, ["id", "kind", "text", "ref", "group", "notes", "docs", "offset"]),
 		rows("edges", edges, ["from", "to", "label", "route"]),
-		...(cleanTests.length ? [rows("tests", cleanTests, ["id", "title", "node", "journey", "given", "expect", "notes"])] : []),
+		...(cleanTests.length ? [rows("tests", cleanTests, ["id", "title", "node", "journey", "given", "expect", "notes", "lastRun"])] : []),
 		...restLines,
 		...(isObject(built) ? [printBuilt(built)] : isSerializable(built) ? [`  "built": ${JSON.stringify(built)}`] : []),
 	];
@@ -361,6 +409,7 @@ export function addPlanTest(plan: Plan, input: PlanTestInput): Plan {
 	if (!title) return plan;
 	const current = testEntries(plan);
 	const journey = typeof input.journey === "number" && Number.isInteger(input.journey) && input.journey > 0 ? input.journey : undefined;
+	const lastRun = sanitizeTestLastRun(input.lastRun);
 	const entry: PlanTestCase = {
 		id: nextTestId(current),
 		title,
@@ -369,6 +418,7 @@ export function addPlanTest(plan: Plan, input: PlanTestInput): Plan {
 		...(input.given?.trim() ? { given: input.given.trim() } : {}),
 		...(input.expect?.trim() ? { expect: input.expect.trim() } : {}),
 		...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
+		...(lastRun ? { lastRun } : {}),
 	};
 	return { ...plan, tests: [...current, entry] };
 }
@@ -391,7 +441,13 @@ export function updatePlanTest(plan: Plan, id: string, patch: PlanTestPatch): Pl
 		const given = patch.given !== undefined ? patch.given.trim() : t.given;
 		const expect = patch.expect !== undefined ? patch.expect.trim() : t.expect;
 		const notes = patch.notes !== undefined ? patch.notes.trim() : t.notes;
-		const { node: _n, journey: _j, given: _g, expect: _e, notes: _no, ...rest } = t;
+		const lastRun =
+			patch.lastRun === null
+				? undefined
+				: patch.lastRun !== undefined
+					? sanitizeTestLastRun(patch.lastRun)
+					: sanitizeTestLastRun(t.lastRun);
+		const { node: _n, journey: _j, given: _g, expect: _e, notes: _no, lastRun: _lr, ...rest } = t;
 		return {
 			...rest,
 			title,
@@ -400,6 +456,7 @@ export function updatePlanTest(plan: Plan, id: string, patch: PlanTestPatch): Pl
 			...(given ? { given } : {}),
 			...(expect ? { expect } : {}),
 			...(notes ? { notes } : {}),
+			...(lastRun ? { lastRun } : {}),
 		} as PlanTestCase;
 	});
 	return { ...plan, tests: next };

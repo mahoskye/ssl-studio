@@ -298,14 +298,17 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { effective, user } = await settings.load();
 			if (disposed) return;
 			const confirmedModels = typeof user.agentModel === "string" && user.agentModel.trim() ? [user.agentModel.trim()] : [];
-			const mcpServers = customizations.listMcpServers();
+			const opencodeOverlay = customizations.buildOpencodeOverlay();
 			agent.configure({
 				serverConfig: effective.agentServerConfig,
 				serverUrl: effective.agentServerUrl,
+				useBackgroundService: effective.agentUseBackgroundService,
 				model: effective.agentModel,
+				reasoningVariant: effective.agentReasoningVariant,
 				ownModels: effective.agentOwnModels,
 				confirmedModels,
-				mcpServers,
+				mcpServers: opencodeOverlay.mcpServers,
+				opencodeOverlay,
 			});
 			debug.configure({
 				serverUrl: effective.debugServerUrl,
@@ -2605,16 +2608,33 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		customizationRead: async (path) => customizations.read(path),
 		customizationSave: async (path, text) => {
 			await customizations.save(path, text);
+			await syncAgentConfig().catch(() => {});
+			await agent.reload().catch(() => {});
 			if (!disposed) host.emit("customizationsChanged", {});
 		},
 		customizationCreate: async (request) => {
 			const res = await customizations.create(request);
+			await syncAgentConfig().catch(() => {});
+			await agent.reload().catch(() => {});
 			if (!disposed) host.emit("customizationsChanged", { scope: request.scope });
 			return res;
 		},
+		customizationDuplicate: async (path, targetScope, newName) => {
+			const res = await customizations.duplicate(path, targetScope, newName);
+			await syncAgentConfig().catch(() => {});
+			await agent.reload().catch(() => {});
+			if (!disposed) host.emit("customizationsChanged", { scope: targetScope });
+			return res;
+		},
+		customizationSkillAssets: async (skillPath) => customizations.listSkillAssets(skillPath),
+		customizationReadAsset: async (assetPath) => customizations.readSkillAsset(assetPath),
 		customizationDelete: async (path) => {
 			const removed = await customizations.remove(path);
-			if (removed && !disposed) host.emit("customizationsChanged", {});
+			if (removed) {
+				await syncAgentConfig().catch(() => {});
+				await agent.reload().catch(() => {});
+				if (!disposed) host.emit("customizationsChanged", {});
+			}
 			return removed;
 		},
 		mcpSave: async (scope, server) => {

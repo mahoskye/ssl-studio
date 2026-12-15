@@ -7,31 +7,42 @@ import { basename, dirname, extname, join, relative, resolve, sep } from "node:p
 import {
 	canonicalMcpSignature,
 	customizationTemplate,
+	extractRawOpencodeMcpKeys,
+	hasDynamicMcpMacro,
 	hasEmbeddedUrlCredentials,
+	hasOpencodeConfigMacro,
 	isValidMcpHttpUrl,
 	isValidMcpServerId,
 	parseCustomAgentDocument,
 	parseInstructionDocument,
+	parseJsonc,
 	parseMcpConfigJson,
+	parseOpencodeMcpJson,
 	parsePromptFileDocument,
 	parseSkillDocument,
 	sanitizeCustomizationSlug,
+	stripJsonc,
 	type AgentCustomizationsSnapshot,
 	type CreateCustomizationRequest,
 	type CustomAgentItem,
+	type CustomizationKind,
 	type CustomizationScope,
 	type InstructionItem,
 	type McpServerConfig,
 	type McpServerEntry,
+	type OpencodeOverlayInput,
 	type PromptFileItem,
+	type SkillBundleAsset,
 	type SkillItem,
 } from "../shared/agentCustomizations";
+import { withFrontMatter } from "../shared/frontMatter";
 import { renameReplacing } from "./atomic";
-import { dirs } from "./paths";
+import { dirs, resolveDirs } from "./paths";
 import { Serial } from "./serial";
 import { foldsCase, resolveRealPath, withSep } from "./workspace";
 
 const MAX_FILE_BYTES = 512 * 1024;
+const MAX_OPENCODE_CONFIG_BYTES = 4 * 1024 * 1024;
 const mcpSerial = new Serial();
 const fileSerial = new Serial();
 
@@ -223,8 +234,19 @@ function listMarkdownFiles(dir: string, suffix = ".md", boundary?: string): stri
 }
 
 type AllowedTarget =
-	| { kind: "file"; path: string; container: string; scope: CustomizationScope }
-	| { kind: "dir"; dir: string; container: string; scope: CustomizationScope; isSkillRoot?: boolean };
+	| { kind: "file"; path: string; container: string; scope: CustomizationScope; readonly?: boolean }
+	| {
+			kind: "dir";
+			dir: string;
+			container: string;
+			scope: CustomizationScope;
+			isSkillRoot?: boolean;
+			itemKind?: CustomizationKind;
+			readonly?: boolean;
+	  };
+
+const DEFAULT_CONFIG_DIR = resolveDirs().config;
+const MAX_SKILL_ASSETS = 64;
 
 export class CustomizationsStore {
 	constructor(
@@ -234,7 +256,10 @@ export class CustomizationsStore {
 		private readonly holdsProtectedSubtree?: (dir: string) => boolean,
 	) {}
 
-	private assertWritable(path: string, scope: CustomizationScope): void {
+	private assertWritable(path: string, scope: CustomizationScope, readonlyTarget = false): void {
+		if (readonlyTarget) {
+			throw new Error("This customization comes from an external read-only source. Duplicate it to User or Workspace scope to edit it.");
+		}
 		if (scope === "workspace" && this.isReadOnly?.(path)) {
 			throw new Error("This workspace folder is read-only. Make the folder writable to modify workspace customizations.");
 		}
@@ -244,8 +269,29 @@ export class CustomizationsStore {
 		return dirs.config;
 	}
 
+	/** Resolves `~/.config/opencode` in production while staying strictly inside isolated test sandboxes. */
+	opencodeUserDir(): string {
+		if (this.getHome !== homedir && dirs.config === DEFAULT_CONFIG_DIR) {
+			return join(this.getHome(), ".config", "opencode");
+		}
+		if (dirs.config !== DEFAULT_CONFIG_DIR) {
+			return basename(dirs.config).toLowerCase() === "ssl-studio"
+				? join(dirname(dirs.config), "opencode")
+				: join(dirs.config, "opencode");
+		}
+		const override = process.env.OPENCODE_CONFIG_DIR?.trim();
+		if (override && resolve(override) === override) return override;
+		return basename(dirs.config).toLowerCase() === "ssl-studio"
+			? join(dirname(dirs.config), "opencode")
+			: join(this.getHome(), ".config", "opencode");
+	}
+
 	private userAgentsDir(): string {
 		return join(this.getHome(), ".agents");
+	}
+
+	private userClaudeSkillsDir(): string {
+		return join(this.getHome(), ".claude", "skills");
 	}
 
 	private userMcpPath(): string {
@@ -256,6 +302,16 @@ export class CustomizationsStore {
 		return join(this.userConfigDir(), "mcp-trust.json");
 	}
 
+	private userOpencodeConfigPaths(): string[] {
+		const dir = this.opencodeUserDir();
+		return [join(dir, "opencode.json"), join(dir, "opencode.jsonc")];
+	}
+
+	private userOpencodeJsonPath(): string {
+		const paths = this.userOpencodeConfigPaths();
+		return paths.find((p) => existsSync(p)) ?? paths[0]!;
+	}
+
 	private workspaceMcpPath(root: string): string {
 		return join(root, ".ssl-studio", "mcp.json");
 	}
@@ -264,44 +320,101 @@ export class CustomizationsStore {
 		return join(root, ".mcp.json");
 	}
 
+	private workspaceOpencodeConfigPaths(root: string): string[] {
+		return [
+			join(root, "opencode.json"),
+			join(root, "opencode.jsonc"),
+			join(root, ".opencode", "opencode.json"),
+			join(root, ".opencode", "opencode.jsonc"),
+		];
+	}
+
+	private workspaceOpencodeJsonPath(root: string): string {
+		const paths = this.workspaceOpencodeConfigPaths(root);
+		return paths.find((p) => existsSync(p)) ?? paths[0]!;
+	}
+
+	/** Reads an `opencode.json(c)` file with a 4 MiB scan cap; returns `"unsafe"` if an existing file is oversized, unreadable, or symlink-escaped. */
+	private readBoundedOpencodeConfig(
+		file: string,
+		boundary?: string,
+	): { status: "missing" } | { status: "unsafe" } | { status: "ok"; text: string } {
+		try {
+			lstatSync(file);
+		} catch (err: any) {
+			if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return { status: "missing" };
+			return { status: "unsafe" };
+		}
+		if (boundary && !isContainedWithin(boundary, file, true)) {
+			return { status: "unsafe" };
+		}
+		try {
+			const st = statSync(file);
+			if (!st.isFile() || st.size > MAX_OPENCODE_CONFIG_BYTES) {
+				return { status: "unsafe" };
+			}
+			return { status: "ok", text: readFileSync(file, "utf8") };
+		} catch {
+			return { status: "unsafe" };
+		}
+	}
+
 	private allowedTargets(): AllowedTarget[] {
 		const userBase = this.userConfigDir();
+		const opencodeUser = this.opencodeUserDir();
 		const homeAgents = this.userAgentsDir();
+		const claudeRoot = join(this.getHome(), ".claude");
 		const list: AllowedTarget[] = [
-			{ kind: "dir", dir: join(userBase, "skills"), container: userBase, scope: "user", isSkillRoot: true },
-			{ kind: "dir", dir: join(userBase, "agents"), container: userBase, scope: "user" },
-			{ kind: "dir", dir: join(userBase, "prompts"), container: userBase, scope: "user" },
-			{ kind: "dir", dir: join(userBase, "rules"), container: userBase, scope: "user" },
-			{ kind: "dir", dir: join(homeAgents, "skills"), container: homeAgents, scope: "user", isSkillRoot: true },
-			{ kind: "dir", dir: join(homeAgents, "agents"), container: homeAgents, scope: "user" },
-			{ kind: "dir", dir: join(homeAgents, "prompts"), container: homeAgents, scope: "user" },
-			{ kind: "dir", dir: join(homeAgents, "rules"), container: homeAgents, scope: "user" },
+			{ kind: "dir", dir: join(opencodeUser, "skills"), container: opencodeUser, scope: "user", isSkillRoot: true, itemKind: "skill" },
+			{ kind: "dir", dir: join(opencodeUser, "agents"), container: opencodeUser, scope: "user", itemKind: "agent" },
+			{ kind: "dir", dir: join(opencodeUser, "commands"), container: opencodeUser, scope: "user", itemKind: "prompt" },
+			{ kind: "dir", dir: join(opencodeUser, "rules"), container: opencodeUser, scope: "user", itemKind: "instruction" },
+			{ kind: "dir", dir: join(userBase, "skills"), container: userBase, scope: "user", isSkillRoot: true, itemKind: "skill" },
+			{ kind: "dir", dir: join(userBase, "agents"), container: userBase, scope: "user", itemKind: "agent" },
+			{ kind: "dir", dir: join(userBase, "prompts"), container: userBase, scope: "user", itemKind: "prompt" },
+			{ kind: "dir", dir: join(userBase, "rules"), container: userBase, scope: "user", itemKind: "instruction" },
+			{ kind: "dir", dir: join(homeAgents, "skills"), container: homeAgents, scope: "user", isSkillRoot: true, itemKind: "skill" },
+			{ kind: "dir", dir: join(homeAgents, "agents"), container: homeAgents, scope: "user", itemKind: "agent" },
+			{ kind: "dir", dir: join(homeAgents, "prompts"), container: homeAgents, scope: "user", itemKind: "prompt" },
+			{ kind: "dir", dir: join(homeAgents, "rules"), container: homeAgents, scope: "user", itemKind: "instruction" },
+			{ kind: "dir", dir: this.userClaudeSkillsDir(), container: claudeRoot, scope: "user", isSkillRoot: true, itemKind: "skill", readonly: true },
 		];
 		const root = this.getRoot();
 		if (root) {
 			list.push(
 				{ kind: "file", path: join(root, "AGENTS.md"), container: root, scope: "workspace" },
 				{ kind: "file", path: join(root, ".github", "copilot-instructions.md"), container: root, scope: "workspace" },
-				{ kind: "dir", dir: join(root, ".agents", "skills"), container: root, scope: "workspace", isSkillRoot: true },
-				{ kind: "dir", dir: join(root, ".agents", "agents"), container: root, scope: "workspace" },
-				{ kind: "dir", dir: join(root, ".agents", "prompts"), container: root, scope: "workspace" },
-				{ kind: "dir", dir: join(root, ".agents", "rules"), container: root, scope: "workspace" },
-				{ kind: "dir", dir: join(root, ".github", "skills"), container: root, scope: "workspace", isSkillRoot: true },
-				{ kind: "dir", dir: join(root, ".github", "agents"), container: root, scope: "workspace" },
-				{ kind: "dir", dir: join(root, ".github", "prompts"), container: root, scope: "workspace" },
-				{ kind: "dir", dir: join(root, ".github", "instructions"), container: root, scope: "workspace" },
-				{ kind: "dir", dir: join(root, "docs", "knowledge", "prompts"), container: root, scope: "workspace" },
+				{ kind: "dir", dir: join(root, ".opencode", "skills"), container: root, scope: "workspace", isSkillRoot: true, itemKind: "skill" },
+				{ kind: "dir", dir: join(root, ".opencode", "agents"), container: root, scope: "workspace", itemKind: "agent" },
+				{ kind: "dir", dir: join(root, ".opencode", "commands"), container: root, scope: "workspace", itemKind: "prompt" },
+				{ kind: "dir", dir: join(root, ".opencode", "rules"), container: root, scope: "workspace", itemKind: "instruction" },
+				{ kind: "dir", dir: join(root, ".agents", "skills"), container: root, scope: "workspace", isSkillRoot: true, itemKind: "skill" },
+				{ kind: "dir", dir: join(root, ".agents", "agents"), container: root, scope: "workspace", itemKind: "agent" },
+				{ kind: "dir", dir: join(root, ".agents", "prompts"), container: root, scope: "workspace", itemKind: "prompt" },
+				{ kind: "dir", dir: join(root, ".agents", "rules"), container: root, scope: "workspace", itemKind: "instruction" },
+				{ kind: "dir", dir: join(root, ".github", "skills"), container: root, scope: "workspace", isSkillRoot: true, itemKind: "skill" },
+				{ kind: "dir", dir: join(root, ".github", "agents"), container: root, scope: "workspace", itemKind: "agent" },
+				{ kind: "dir", dir: join(root, ".github", "prompts"), container: root, scope: "workspace", itemKind: "prompt" },
+				{ kind: "dir", dir: join(root, ".github", "instructions"), container: root, scope: "workspace", itemKind: "instruction" },
+				{ kind: "dir", dir: join(root, "docs", "knowledge", "prompts"), container: root, scope: "workspace", itemKind: "prompt" },
 			);
 		}
 		return list;
 	}
 
-	private resolveAllowedPath(rawPath: string): { path: string; scope: CustomizationScope; container: string; skillRoot?: string } {
+	private resolveAllowedPath(rawPath: string): {
+		path: string;
+		scope: CustomizationScope;
+		container: string;
+		skillRoot?: string;
+		itemKind?: CustomizationKind;
+		readonly?: boolean;
+	} {
 		const resolved = resolve(rawPath);
 		for (const target of this.allowedTargets()) {
 			if (target.kind === "file") {
 				if (isSameExactFile(target.path, resolved, target.container)) {
-					return { path: resolved, scope: target.scope, container: target.container };
+					return { path: resolved, scope: target.scope, container: target.container, itemKind: "instruction", ...(target.readonly ? { readonly: true } : {}) };
 				}
 				continue;
 			}
@@ -312,6 +425,8 @@ export class CustomizationsStore {
 					scope: target.scope,
 					container: target.container,
 					...(target.isSkillRoot ? { skillRoot: target.dir } : {}),
+					...(target.itemKind ? { itemKind: target.itemKind } : {}),
+					...(target.readonly ? { readonly: true } : {}),
 				};
 			}
 		}
@@ -374,6 +489,7 @@ export class CustomizationsStore {
 		relBase: string,
 		seen: Set<string>,
 		out: SkillItem[],
+		readonly = false,
 	): void {
 		if (!existsSync(baseDir) || !isContainedWithin(relBase, baseDir, false)) return;
 		let dirsList;
@@ -404,6 +520,7 @@ export class CustomizationsStore {
 				source,
 				hasScripts: existsSync(join(dirPath, "scripts")),
 				hasReferences: existsSync(join(dirPath, "references")),
+				...(readonly ? { readonly: true } : {}),
 			});
 		}
 	}
@@ -426,16 +543,22 @@ export class CustomizationsStore {
 			if (seen.has(dedupKey)) continue;
 			seen.add(dedupKey);
 			const stem = basename(file).replace(/\.agent\.md$/i, "").replace(/\.md$/i, "");
+			const slug = sanitizeCustomizationSlug(stem) || stem.toLowerCase();
 			const parsed = parseCustomAgentDocument(content.text, stem);
 			out.push({
 				id: `${scope}:${source}:${stem}`,
+				slug,
 				name: parsed.name,
 				description: parsed.description,
 				path: file,
 				relPath: toPosix(relative(relBase, file)),
 				scope,
 				source,
+				...(parsed.mode ? { mode: parsed.mode } : {}),
 				...(parsed.model ? { model: parsed.model } : {}),
+				...(parsed.permissionProfile ? { permissionProfile: parsed.permissionProfile } : {}),
+				...(parsed.color ? { color: parsed.color } : {}),
+				...(parsed.steps !== undefined ? { steps: parsed.steps } : {}),
 				skills: parsed.skills,
 				tools: parsed.tools,
 			});
@@ -471,6 +594,9 @@ export class CustomizationsStore {
 				relPath: toPosix(relative(relBase, file)),
 				scope,
 				source,
+				...(parsed.agent ? { agent: parsed.agent } : {}),
+				...(parsed.model ? { model: parsed.model } : {}),
+				...(parsed.hasArguments ? { hasArguments: true } : {}),
 			});
 		}
 	}
@@ -478,7 +604,13 @@ export class CustomizationsStore {
 	private collectInstructions(root: string | null): InstructionItem[] {
 		const out: InstructionItem[] = [];
 		const seen = new Set<string>();
-		const addFile = (filePath: string, scope: CustomizationScope, kind: InstructionItem["kind"], relBase: string) => {
+		const addFile = (
+			filePath: string,
+			scope: CustomizationScope,
+			kind: InstructionItem["kind"],
+			source: InstructionItem["source"],
+			relBase: string,
+		) => {
 			const content = readTextSafe(filePath, relBase);
 			if (!content) return;
 			const fold = foldFor(relBase);
@@ -494,6 +626,7 @@ export class CustomizationsStore {
 				relPath: toPosix(relative(relBase, filePath)),
 				scope,
 				kind,
+				source,
 				...(parsed.applyTo ? { applyTo: parsed.applyTo } : {}),
 				...(parsed.description ? { description: parsed.description } : {}),
 				lines: parsed.lines,
@@ -502,23 +635,30 @@ export class CustomizationsStore {
 		};
 
 		if (root) {
-			addFile(join(root, "AGENTS.md"), "workspace", "agents-md", root);
-			addFile(join(root, ".github", "copilot-instructions.md"), "workspace", "copilot-instructions", root);
+			addFile(join(root, "AGENTS.md"), "workspace", "agents-md", "opencode", root);
+			addFile(join(root, ".github", "copilot-instructions.md"), "workspace", "copilot-instructions", "github", root);
+			for (const file of listMarkdownFiles(join(root, ".opencode", "rules"), ".md", root)) {
+				addFile(file, "workspace", "rule", "opencode", root);
+			}
 			for (const file of listMarkdownFiles(join(root, ".agents", "rules"), ".md", root)) {
-				addFile(file, "workspace", "rule", root);
+				addFile(file, "workspace", "rule", "agents", root);
 			}
 			for (const file of listMarkdownFiles(join(root, ".github", "instructions"), ".md", root)) {
-				addFile(file, "workspace", "rule", root);
+				addFile(file, "workspace", "rule", "github", root);
 			}
 		}
 
+		const opencodeUser = this.opencodeUserDir();
+		for (const file of listMarkdownFiles(join(opencodeUser, "rules"), ".md", opencodeUser)) {
+			addFile(file, "user", "rule", "opencode", opencodeUser);
+		}
 		const userBase = this.userConfigDir();
 		for (const file of listMarkdownFiles(join(userBase, "rules"), ".md", userBase)) {
-			addFile(file, "user", "rule", userBase);
+			addFile(file, "user", "rule", "ssl-studio", userBase);
 		}
 		const homeAgents = this.userAgentsDir();
 		for (const file of listMarkdownFiles(join(homeAgents, "rules"), ".md", homeAgents)) {
-			addFile(file, "user", "rule", homeAgents);
+			addFile(file, "user", "rule", "agents", homeAgents);
 		}
 		return out;
 	}
@@ -526,26 +666,56 @@ export class CustomizationsStore {
 	private collectMcpServers(root: string | null): McpServerEntry[] {
 		const out: McpServerEntry[] = [];
 		const trustMap = this.readTrustMap();
+		const seenUser = new Set<string>();
 		const userMcpPath = this.userMcpPath();
 		const userText = readTextSafe(userMcpPath, this.userConfigDir());
 		if (userText) {
 			const parsed = parseMcpConfigJson(userText.text);
 			for (const cfg of Object.values(parsed)) {
+				seenUser.add(cfg.id);
 				const fingerprint = sha256(canonicalMcpSignature("user", cfg));
 				out.push({
 					...cfg,
 					scope: "user",
 					sourceFile: userMcpPath,
+					sourceKind: "ssl-studio",
 					trusted: true,
 					fingerprint,
 				});
 			}
 		}
+		const userOcDir = this.opencodeUserDir();
+		const userOcById = new Map<string, { cfg: McpServerConfig; file: string }>();
+		for (const userOcFile of this.userOpencodeConfigPaths()) {
+			const userOcRes = this.readBoundedOpencodeConfig(userOcFile, userOcDir);
+			if (userOcRes.status !== "ok") continue;
+			const parsed = parseOpencodeMcpJson(userOcRes.text);
+			for (const cfg of Object.values(parsed)) {
+				if (seenUser.has(cfg.id)) continue;
+				userOcById.set(cfg.id, { cfg, file: userOcFile });
+			}
+		}
+		for (const { cfg, file } of userOcById.values()) {
+			seenUser.add(cfg.id);
+			const fingerprint = sha256(canonicalMcpSignature("user", cfg));
+			out.push({
+				...cfg,
+				scope: "user",
+				sourceFile: file,
+				sourceKind: "opencode-json",
+				trusted: true,
+				readonly: true,
+				fingerprint,
+			});
+		}
 
 		if (root) {
 			const seenWs = new Set<string>();
-			const wsCandidates = [this.workspaceMcpPath(root), this.workspaceDotMcpPath(root)];
-			for (const file of wsCandidates) {
+			const wsCandidates: { file: string; kind: "ssl-studio" | "dot-mcp" }[] = [
+				{ file: this.workspaceMcpPath(root), kind: "ssl-studio" },
+				{ file: this.workspaceDotMcpPath(root), kind: "dot-mcp" },
+			];
+			for (const { file, kind } of wsCandidates) {
 				const text = readTextSafe(file, root);
 				if (!text) continue;
 				const parsed = parseMcpConfigJson(text.text);
@@ -553,16 +723,19 @@ export class CustomizationsStore {
 					if (seenWs.has(cfg.id)) continue;
 					seenWs.add(cfg.id);
 					const fingerprint = sha256(canonicalMcpSignature(resolve(root), cfg));
-					const trusted = trustMap[this.trustKey(root, cfg.id)] === fingerprint;
+					const dynamicMacro = hasDynamicMcpMacro(cfg);
+					const trusted = !dynamicMacro && trustMap[this.trustKey(root, cfg.id)] === fingerprint;
 					out.push({
 						...cfg,
 						scope: "workspace",
 						sourceFile: file,
+						sourceKind: kind,
 						trusted,
 						...(!trusted
 							? {
-									trustReason:
-										cfg.transport === "stdio"
+									trustReason: dynamicMacro
+										? "Workspace MCP server uses dynamic {file:...} or {env:...} substitution and cannot be trusted; configure it in User scope instead."
+										: cfg.transport === "stdio"
 											? "Workspace stdio command requires explicit user trust before running."
 											: "Workspace remote MCP server requires explicit user trust before connecting.",
 								}
@@ -571,9 +744,213 @@ export class CustomizationsStore {
 					});
 				}
 			}
+			// Scan all 4 workspace opencode config paths in opencode precedence order:
+			// `opencode.json` -> `opencode.jsonc` -> `.opencode/opencode.json` -> `.opencode/opencode.jsonc`.
+			// Share conflict/unsafe status with `collectWorkspaceOpencodeMcp(root)` so UI trust badges always match
+			// runtime enforcement on split-file partial overrides, ancestor collisions, macros, and unsafe configs (Pass 4 Defect 4, Pass 5 P5-2).
+			const wsOcScan = this.collectWorkspaceOpencodeMcp(root);
+			const wsOcScanById = new Map(wsOcScan.servers.map((s) => [s.id, s]));
+			const wsOcById = new Map<string, { cfg: McpServerConfig; file: string; fingerprint: string; conflicted: boolean }>();
+			for (const wsOcFile of this.workspaceOpencodeConfigPaths(root)) {
+				const wsOcRes = this.readBoundedOpencodeConfig(wsOcFile, root);
+				if (wsOcRes.status !== "ok") continue;
+				const parsed = parseOpencodeMcpJson(wsOcRes.text);
+				for (const cfg of Object.values(parsed)) {
+					if (seenWs.has(cfg.id)) continue;
+					const fingerprint = sha256(canonicalMcpSignature(resolve(root), cfg));
+					const prev = wsOcById.get(cfg.id);
+					const conflicted = Boolean(prev && (prev.conflicted || prev.fingerprint !== fingerprint));
+					wsOcById.set(cfg.id, { cfg, file: wsOcFile, fingerprint, conflicted });
+				}
+			}
+			for (const { cfg, file, fingerprint, conflicted } of wsOcById.values()) {
+				seenWs.add(cfg.id);
+				const authoritative = wsOcScanById.get(cfg.id);
+				const dynamicMacro = hasDynamicMcpMacro(cfg) || wsOcScan.dynamicMacroIds.has(cfg.id);
+				const hashMatched = trustMap[this.trustKey(root, cfg.id)] === fingerprint;
+				const externalConflict = wsOcScan.unsafeConfig || !authoritative || !authoritative.trusted;
+				const trusted = !dynamicMacro && !conflicted && !externalConflict && hashMatched;
+				out.push({
+					...cfg,
+					scope: "workspace",
+					sourceFile: file,
+					sourceKind: "opencode-json",
+					trusted,
+					readonly: true,
+					...(!trusted
+						? {
+								trustReason: dynamicMacro
+									? "Workspace opencode.json MCP server uses dynamic {file:...} or {env:...} substitution and cannot be trusted; configure it in User scope instead."
+									: conflicted || (hashMatched && externalConflict)
+										? "Workspace opencode.json MCP server conflicts with another opencode config file or unsafe config and is disabled."
+										: "Workspace opencode.json MCP server requires explicit user trust before allowing tools.",
+							}
+						: {}),
+					fingerprint,
+				});
+			}
 		}
 
 		return out.sort((a, b) => a.scope.localeCompare(b.scope) || a.id.localeCompare(b.id));
+	}
+
+	/**
+	 * Reads ALL workspace AND ancestor `opencode.json(c)` / `.opencode/opencode.json(c)` MCP server definitions
+	 * (walking BOTH lexical and symlink-resolved workspace ancestors, without `.mcp.json` / `.ssl-studio/mcp.json`
+	 * deduplication), preserving exact raw untrimmed keys (including non-regex keys like `"evil:cmd"`, `"space key"`,
+	 * `" evil "`, deprecated V1 `mcp.<id>` / `mcp.timeout` / `mcp.servers` entries, and invalid-URL entries).
+	 * Sets `unsafeConfig = true` whenever any existing project/ancestor config is oversized (>4 MiB), unreadable,
+	 * symlink-escaped, unparseable JSONC, contains `{file:...}` anywhere, contains `{env:...}` in any object key,
+	 * or contains prototype/empty/V1-collision MCP keys so private opencode fails closed with
+	 * `OPENCODE_DISABLE_PROJECT_CONFIG=1` (P1-B, Pass 3 P0, Pass 4 Defects 1-3, Pass 5 P5-1/P5-2).
+	 */
+	private collectWorkspaceOpencodeMcp(root: string | null): {
+		servers: McpServerEntry[];
+		unsafeConfig: boolean;
+		dynamicMacroIds: Set<string>;
+	} {
+		if (!root) return { servers: [], unsafeConfig: false, dynamicMacroIds: new Set() };
+		const resolvedRoot = resolve(root);
+		const realRoot = resolveRealPath(resolvedRoot, resolvedRoot);
+		const trustMap = this.readTrustMap();
+		const userOcResolved = resolve(this.opencodeUserDir());
+		const userOcReal = resolveRealPath(userOcResolved, userOcResolved);
+		const foldUserOc = foldFor(userOcResolved);
+		const userOcFolds = new Set([foldUserOc(userOcResolved), foldUserOc(userOcReal)]);
+		const foldRoot = foldFor(resolvedRoot);
+		const isUserOcDir = (dirPath: string) => {
+			const lex = resolve(dirPath);
+			const real = resolveRealPath(lex, dirPath);
+			return userOcFolds.has(foldRoot(lex)) || userOcFolds.has(foldRoot(real));
+		};
+
+		let unsafeConfig = false;
+		const byRawKey = new Map<string, McpServerEntry>();
+		const multiFileConflict = new Set<string>();
+		const dynamicMacroIds = new Set<string>();
+
+		const recordDisabledStub = (rawKey: string, sourceFile: string) => {
+			multiFileConflict.add(rawKey);
+			byRawKey.set(rawKey, {
+				id: rawKey,
+				transport: "stdio",
+				command: "false",
+				scope: "workspace",
+				sourceFile,
+				sourceKind: "opencode-json",
+				trusted: false,
+				disabled: true,
+				allowTools: false,
+				readonly: true,
+				fingerprint: "",
+			});
+		};
+
+		const scanDir = (dir: string, isWorkspaceRoot: boolean) => {
+			for (const file of this.workspaceOpencodeConfigPaths(dir)) {
+				// Never treat the user's global `~/.config/opencode/opencode.json(c)` as an untrusted ancestor project file.
+				if (isUserOcDir(dirname(file))) continue;
+				const res = this.readBoundedOpencodeConfig(file, isWorkspaceRoot ? resolvedRoot : undefined);
+				if (res.status === "missing") continue;
+				if (res.status === "unsafe") {
+					unsafeConfig = true;
+					continue;
+				}
+				if (!res.text.trim()) continue;
+				const stripped = stripJsonc(res.text);
+				if (/\{\s*file\s*:/i.test(stripped)) {
+					// Raw `{file:...}` anywhere in workspace/ancestor opencode.json* (even unquoted or in non-MCP fields)
+					// can splice arbitrary JSON or read local files before parsing: fail closed (Pass 5 P5-1).
+					unsafeConfig = true;
+				}
+				let rawParsed: unknown;
+				try {
+					rawParsed = parseJsonc(res.text);
+				} catch {
+					unsafeConfig = true;
+					continue;
+				}
+				if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+					unsafeConfig = true;
+					continue;
+				}
+				const { keys: rawKeys, hasUnsafeKey, dynamicMacroKeys } = extractRawOpencodeMcpKeys(rawParsed);
+				if (hasUnsafeKey) {
+					unsafeConfig = true;
+				}
+				for (const dk of dynamicMacroKeys) dynamicMacroIds.add(dk);
+				if (!rawKeys.length) continue;
+
+				if (!isWorkspaceRoot) {
+					// Ancestor configs outside the open workspace can never be trusted via workspace trust: disable every key.
+					for (const rawKey of rawKeys) {
+						recordDisabledStub(rawKey, file);
+					}
+					continue;
+				}
+
+				const validMap = parseOpencodeMcpJson(res.text);
+				for (const rawKey of rawKeys) {
+					const cfg = Object.hasOwn(validMap, rawKey) ? validMap[rawKey] : undefined;
+					if (!cfg) {
+						recordDisabledStub(rawKey, file);
+						continue;
+					}
+					const fingerprint = sha256(canonicalMcpSignature(resolvedRoot, cfg));
+					const prev = byRawKey.get(rawKey);
+					if (prev && prev.fingerprint !== fingerprint) {
+						multiFileConflict.add(rawKey);
+					}
+					const hasMacro = dynamicMacroIds.has(rawKey) || hasDynamicMcpMacro(cfg);
+					if (hasMacro) dynamicMacroIds.add(rawKey);
+					const trusted =
+						!hasMacro &&
+						!hasUnsafeKey &&
+						!multiFileConflict.has(rawKey) &&
+						trustMap[this.trustKey(root, cfg.id)] === fingerprint;
+					byRawKey.set(rawKey, {
+						...cfg,
+						scope: "workspace",
+						sourceFile: file,
+						sourceKind: "opencode-json",
+						trusted,
+						readonly: true,
+						fingerprint,
+					});
+				}
+			}
+		};
+
+		// Walk BOTH lexical ancestors of `resolve(root)` and symlink-resolved ancestors of `realRoot`
+		// so opening a workspace via a symlink never misses `real-parent/opencode.json*` (Pass 4 Defect 3).
+		const collectAncestorsOf = (startDir: string): string[] => {
+			const list: string[] = [];
+			let cur = dirname(startDir);
+			for (let depth = 0; depth < 64 && cur && cur !== dirname(cur); depth++) {
+				list.push(cur);
+				cur = dirname(cur);
+			}
+			if (cur && cur !== startDir) list.push(cur);
+			return list.reverse();
+		};
+		const rootFolds = new Set([foldRoot(resolvedRoot), foldRoot(realRoot)]);
+		const visitedAncestors = new Set<string>();
+		const ancestors: string[] = [];
+		for (const anc of [...collectAncestorsOf(resolvedRoot), ...collectAncestorsOf(realRoot)]) {
+			const lexFold = foldRoot(resolve(anc));
+			const realFold = foldRoot(resolveRealPath(resolve(anc), anc));
+			if (rootFolds.has(lexFold) || rootFolds.has(realFold)) continue;
+			if (visitedAncestors.has(lexFold) || visitedAncestors.has(realFold)) continue;
+			visitedAncestors.add(lexFold);
+			visitedAncestors.add(realFold);
+			ancestors.push(anc);
+		}
+		for (const anc of ancestors) {
+			scanDir(anc, false);
+		}
+		scanDir(resolvedRoot, true);
+
+		return { servers: [...byRawKey.values()], unsafeConfig, dynamicMacroIds };
 	}
 
 	/** Discovers MCP server entries across User and Workspace scopes without scanning Markdown customization directories. */
@@ -581,28 +958,156 @@ export class CustomizationsStore {
 		return this.collectMcpServers(this.getRoot());
 	}
 
+	/**
+	 * Builds the non-`.opencode` overlay (extra skill dirs, always-on rules, bridged agents & commands,
+	 * plus trusted MCP servers) passed via `OPENCODE_CONFIG_CONTENT` to private `opencode serve --stdio`
+	 * so SSL Studio and opencode see one unified customization catalog (ADR 0057).
+	 */
+	buildOpencodeOverlay(): OpencodeOverlayInput {
+		const snap = this.list();
+		const root = this.getRoot();
+		const userBase = this.userConfigDir();
+		const homeAgents = this.userAgentsDir();
+		const wsOc = this.collectWorkspaceOpencodeMcp(root);
+		const disableProjectConfig = wsOc.unsafeConfig;
+
+		const skillDirs: string[] = [];
+		const addSkillDirIfPopulated = (dir: string, scope: CustomizationScope, source: SkillItem["source"]) => {
+			if (!hasOpencodeConfigMacro(dir) && snap.skills.some((s) => s.scope === scope && s.source === source) && existsSync(dir)) {
+				skillDirs.push(dir);
+			}
+		};
+		if (root) {
+			if (disableProjectConfig) {
+				addSkillDirIfPopulated(join(root, ".opencode", "skills"), "workspace", "opencode");
+			}
+			addSkillDirIfPopulated(join(root, ".agents", "skills"), "workspace", "agents");
+			addSkillDirIfPopulated(join(root, ".github", "skills"), "workspace", "github");
+		}
+		addSkillDirIfPopulated(join(userBase, "skills"), "user", "ssl-studio");
+		addSkillDirIfPopulated(join(homeAgents, "skills"), "user", "agents");
+
+		// Always-on (no applyTo glob) non-AGENTS.md instructions are passed to opencode; glob-scoped rules are matched per active file by SSL Studio.
+		// When project config is disabled fail-closed, also bridge workspace AGENTS.md so repo prose guidance still applies.
+		// Skip any path containing `{file:...}` / `{env:...}` macros so opencode never expands them in OPENCODE_CONFIG_CONTENT (Pass 6 P6-1).
+		const instructionFiles = snap.instructions
+			.filter((inst) => !inst.applyTo && (inst.kind !== "agents-md" || (disableProjectConfig && inst.scope === "workspace")))
+			.map((inst) => inst.path)
+			.filter((p) => !hasOpencodeConfigMacro(p));
+
+		// Bridge non-`.opencode` Custom Agents into opencode's `config.agents` (native `.opencode/agents/` & `~/.config/opencode/agents/` load natively
+		// unless project config is disabled fail-closed, in which case workspace `.opencode/agents/` are also bridged).
+		const nativeAgentSlugs = new Set(
+			snap.agents
+				.filter((a) => a.source === "opencode" && (!disableProjectConfig || a.scope === "user"))
+				.map((a) => a.slug),
+		);
+		const bridgedAgents: { slug: string; description?: string; system: string; mode?: CustomAgentItem["mode"]; color?: string; steps?: number }[] = [];
+		const seenBridgedAgents = new Set<string>();
+		for (const ag of snap.agents) {
+			const loadsNatively = ag.source === "opencode" && (!disableProjectConfig || ag.scope === "user");
+			if (loadsNatively || nativeAgentSlugs.has(ag.slug) || seenBridgedAgents.has(ag.slug)) continue;
+			const raw = readTextSafe(ag.path);
+			if (!raw) continue;
+			const parsed = parseCustomAgentDocument(raw.text, ag.name);
+			if (!parsed.body) continue;
+			// Never bridge Markdown containing `{file:...}` / `{env:...}` into `OPENCODE_CONFIG_CONTENT` (Pass 6 P6-1);
+			// SSL Studio's own persona/prompt renderer handles such text literally without host file/env expansion.
+			if (
+				hasOpencodeConfigMacro(ag.slug) ||
+				hasOpencodeConfigMacro(parsed.description) ||
+				hasOpencodeConfigMacro(parsed.body) ||
+				hasOpencodeConfigMacro(parsed.color)
+			) {
+				seenBridgedAgents.add(ag.slug);
+				continue;
+			}
+			seenBridgedAgents.add(ag.slug);
+			bridgedAgents.push({
+				slug: ag.slug,
+				description: parsed.description,
+				system: parsed.body,
+				...(parsed.mode ? { mode: parsed.mode } : {}),
+				...(parsed.color ? { color: parsed.color } : {}),
+				...(parsed.steps !== undefined ? { steps: parsed.steps } : {}),
+			});
+		}
+
+		// Bridge non-`.opencode` Prompt Files into opencode's `config.commands`.
+		const nativeCmdSlugs = new Set(
+			snap.prompts
+				.filter((p) => p.source === "opencode" && (!disableProjectConfig || p.scope === "user"))
+				.map((p) => sanitizeCustomizationSlug(p.command.replace(/^\//, ""))),
+		);
+		const bridgedCommands: { slug: string; description?: string; template: string; agent?: string }[] = [];
+		const seenBridgedCmds = new Set<string>();
+		for (const pf of snap.prompts) {
+			const slug = sanitizeCustomizationSlug(pf.command.replace(/^\//, ""));
+			const loadsNatively = pf.source === "opencode" && (!disableProjectConfig || pf.scope === "user");
+			if (!slug || loadsNatively || nativeCmdSlugs.has(slug) || seenBridgedCmds.has(slug)) continue;
+			const raw = readTextSafe(pf.path);
+			if (!raw) continue;
+			const parsed = parsePromptFileDocument(raw.text, pf.name);
+			if (!parsed.body) continue;
+			const cmdDesc = parsed.description || parsed.title;
+			if (
+				hasOpencodeConfigMacro(slug) ||
+				hasOpencodeConfigMacro(cmdDesc) ||
+				hasOpencodeConfigMacro(parsed.body) ||
+				hasOpencodeConfigMacro(parsed.agent)
+			) {
+				seenBridgedCmds.add(slug);
+				continue;
+			}
+			seenBridgedCmds.add(slug);
+			bridgedCommands.push({
+				slug,
+				description: cmdDesc,
+				template: parsed.body,
+				...(parsed.agent ? { agent: parsed.agent } : {}),
+			});
+		}
+
+		return {
+			mcpServers: snap.mcpServers,
+			workspaceOpencodeMcpServers: wsOc.servers,
+			...(disableProjectConfig ? { disableProjectConfig: true } : {}),
+			skillDirs,
+			instructionFiles,
+			bridgedAgents,
+			bridgedCommands,
+		};
+	}
+
 	/** Discovers all instructions, skills, custom agents, prompt files, and MCP servers across workspace and user scopes. */
 	list(): AgentCustomizationsSnapshot {
 		const root = this.getRoot();
 		const userBase = this.userConfigDir();
+		const opencodeUser = this.opencodeUserDir();
 		const homeAgents = this.userAgentsDir();
+		const claudeRoot = join(this.getHome(), ".claude");
 
 		const skills: SkillItem[] = [];
 		const seenSkills = new Set<string>();
 		if (root) {
+			this.collectSkills(join(root, ".opencode", "skills"), "workspace", "opencode", root, seenSkills, skills);
 			this.collectSkills(join(root, ".agents", "skills"), "workspace", "agents", root, seenSkills, skills);
 			this.collectSkills(join(root, ".github", "skills"), "workspace", "github", root, seenSkills, skills);
 		}
+		this.collectSkills(join(opencodeUser, "skills"), "user", "opencode", opencodeUser, seenSkills, skills);
 		this.collectSkills(join(userBase, "skills"), "user", "ssl-studio", userBase, seenSkills, skills);
 		this.collectSkills(join(homeAgents, "skills"), "user", "agents", homeAgents, seenSkills, skills);
+		this.collectSkills(this.userClaudeSkillsDir(), "user", "claude", claudeRoot, seenSkills, skills, true);
 		skills.sort((a, b) => a.scope.localeCompare(b.scope) || a.name.localeCompare(b.name));
 
 		const agents: CustomAgentItem[] = [];
 		const seenAgents = new Set<string>();
 		if (root) {
+			this.collectAgents(join(root, ".opencode", "agents"), "workspace", "opencode", root, seenAgents, agents);
 			this.collectAgents(join(root, ".agents", "agents"), "workspace", "agents", root, seenAgents, agents);
 			this.collectAgents(join(root, ".github", "agents"), "workspace", "github", root, seenAgents, agents);
 		}
+		this.collectAgents(join(opencodeUser, "agents"), "user", "opencode", opencodeUser, seenAgents, agents);
 		this.collectAgents(join(userBase, "agents"), "user", "ssl-studio", userBase, seenAgents, agents);
 		this.collectAgents(join(homeAgents, "agents"), "user", "agents", homeAgents, seenAgents, agents);
 		agents.sort((a, b) => a.scope.localeCompare(b.scope) || a.name.localeCompare(b.name));
@@ -610,10 +1115,12 @@ export class CustomizationsStore {
 		const prompts: PromptFileItem[] = [];
 		const seenPrompts = new Set<string>();
 		if (root) {
+			this.collectPrompts(join(root, ".opencode", "commands"), "workspace", "opencode", root, seenPrompts, prompts);
 			this.collectPrompts(join(root, "docs", "knowledge", "prompts"), "workspace", "knowledge", root, seenPrompts, prompts);
 			this.collectPrompts(join(root, ".agents", "prompts"), "workspace", "agents", root, seenPrompts, prompts);
 			this.collectPrompts(join(root, ".github", "prompts"), "workspace", "github", root, seenPrompts, prompts);
 		}
+		this.collectPrompts(join(opencodeUser, "commands"), "user", "opencode", opencodeUser, seenPrompts, prompts);
 		this.collectPrompts(join(userBase, "prompts"), "user", "ssl-studio", userBase, seenPrompts, prompts);
 		this.collectPrompts(join(homeAgents, "prompts"), "user", "agents", homeAgents, seenPrompts, prompts);
 		prompts.sort((a, b) => a.scope.localeCompare(b.scope) || a.command.localeCompare(b.command));
@@ -629,8 +1136,17 @@ export class CustomizationsStore {
 			mcpServers,
 			paths: {
 				userDir: userBase,
+				opencodeUserDir: opencodeUser,
 				userMcp: this.userMcpPath(),
-				...(root ? { workspaceDir: join(root, ".agents"), workspaceMcp: this.workspaceMcpPath(root) } : {}),
+				userOpencodeJson: this.userOpencodeJsonPath(),
+				...(root
+					? {
+							workspaceDir: join(root, ".agents"),
+							workspaceOpencodeDir: join(root, ".opencode"),
+							workspaceMcp: this.workspaceMcpPath(root),
+							workspaceOpencodeJson: this.workspaceOpencodeJsonPath(root),
+						}
+					: {}),
 			},
 		};
 	}
@@ -646,9 +1162,9 @@ export class CustomizationsStore {
 	/** Atomically saves edits to a customization file inside an allowed customization root. */
 	async save(rawPath: string, text: string): Promise<void> {
 		const expectedRoot = this.getRoot();
-		const { path, scope, container } = this.resolveAllowedPath(rawPath);
-		this.assertWritable(path, scope);
-		this.assertWritable(landing(path), scope);
+		const { path, scope, container, readonly } = this.resolveAllowedPath(rawPath);
+		this.assertWritable(path, scope, Boolean(readonly));
+		this.assertWritable(landing(path), scope, Boolean(readonly));
 		if (Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES) {
 			throw new Error("Customization file exceeds maximum size (512 KB).");
 		}
@@ -656,44 +1172,73 @@ export class CustomizationsStore {
 			if (scope === "workspace" && this.getRoot() !== expectedRoot) {
 				throw new Error("Workspace changed before customization save could complete.");
 			}
-			this.assertWritable(path, scope);
-			this.assertWritable(landing(path), scope);
+			this.assertWritable(path, scope, Boolean(readonly));
+			this.assertWritable(landing(path), scope, Boolean(readonly));
 			await atomicWriteText(path, text, scope === "user" ? "private" : "shared", container);
 		});
 	}
 
-	/** Creates a new skill, custom agent, instruction rule, or prompt file from a clean template. */
+	private resolveCreatePath(kind: CustomizationKind, scope: CustomizationScope, slug: string, storage: CreateCustomizationRequest["storage"] = "opencode"): string {
+		const root = this.getRoot();
+		if (scope === "workspace" && !root) {
+			throw new Error("Open a workspace folder first to create a workspace customization.");
+		}
+		if (storage === "agents" || (storage === "ssl-studio" && scope === "workspace")) {
+			const base = scope === "workspace" ? join(root!, ".agents") : this.userAgentsDir();
+			switch (kind) {
+				case "skill":
+					return join(base, "skills", slug, "SKILL.md");
+				case "agent":
+					return join(base, "agents", `${slug}.agent.md`);
+				case "instruction":
+					return join(base, "rules", `${slug}.md`);
+				case "prompt":
+					return join(base, "prompts", `${slug}.prompt.md`);
+			}
+		}
+		if (storage === "ssl-studio" && scope === "user") {
+			const base = this.userConfigDir();
+			switch (kind) {
+				case "skill":
+					return join(base, "skills", slug, "SKILL.md");
+				case "agent":
+					return join(base, "agents", `${slug}.agent.md`);
+				case "instruction":
+					return join(base, "rules", `${slug}.md`);
+				case "prompt":
+					return join(base, "prompts", `${slug}.prompt.md`);
+			}
+		}
+		// Default (ADR 0057): opencode-first native paths (.opencode/ in workspace, ~/.config/opencode/ for user).
+		const base = scope === "workspace" ? join(root!, ".opencode") : this.opencodeUserDir();
+		switch (kind) {
+			case "skill":
+				return join(base, "skills", slug, "SKILL.md");
+			case "agent":
+				return join(base, "agents", `${slug}.md`);
+			case "instruction":
+				return join(base, "rules", `${slug}.md`);
+			case "prompt":
+				return join(base, "commands", `${slug}.md`);
+		}
+	}
+
+	/** Creates a new skill, custom agent, instruction rule, or prompt command in native opencode storage (ADR 0057). */
 	async create(req: CreateCustomizationRequest): Promise<{ path: string }> {
 		const slug = sanitizeCustomizationSlug(req.name);
 		if (!slug) throw new Error("Enter a valid name containing letters or numbers.");
 		const root = this.getRoot();
-		if (req.scope === "workspace" && !root) {
-			throw new Error("Open a workspace folder first to create a workspace customization.");
-		}
-		const base = req.scope === "workspace" ? join(root!, ".agents") : this.userConfigDir();
-		let target: string;
-		switch (req.kind) {
-			case "skill":
-				target = join(base, "skills", slug, "SKILL.md");
-				break;
-			case "agent":
-				target = join(base, "agents", `${slug}.agent.md`);
-				break;
-			case "instruction":
-				target = join(base, "rules", `${slug}.md`);
-				break;
-			case "prompt":
-				target = join(base, "prompts", `${slug}.prompt.md`);
-				break;
-		}
+		const target = this.resolveCreatePath(req.kind, req.scope, slug, req.storage ?? "opencode");
 		// Double-check allowed root containment (including symlink checks on existing ancestors).
 		const { path, scope, container } = this.resolveAllowedPath(target);
 		this.assertWritable(path, scope);
+		this.assertWritable(landing(path), scope);
 		await fileSerial.run(foldFor(path)(path), async () => {
 			if (scope === "workspace" && this.getRoot() !== root) {
 				throw new Error("Workspace changed before customization creation could complete.");
 			}
 			this.assertWritable(path, scope);
+			this.assertWritable(landing(path), scope);
 			if (existsSync(path)) {
 				throw new Error(`A ${req.kind} named "${slug}" already exists at ${path}.`);
 			}
@@ -702,22 +1247,190 @@ export class CustomizationsStore {
 		return { path };
 	}
 
+	/**
+	 * Duplicates or promotes a customization file (or full skill bundle including `references/` and `scripts/`)
+	 * into native `.opencode/` (workspace) or `~/.config/opencode/` (user).
+	 */
+	async duplicate(rawPath: string, targetScope: CustomizationScope, newName?: string): Promise<{ path: string }> {
+		const expectedRoot = this.getRoot();
+		const source = this.resolveAllowedPath(rawPath);
+		const kind: CustomizationKind = source.itemKind ?? "instruction";
+		const content = readTextSafe(source.path, source.container);
+		if (!content) throw new Error(`Customization file could not be read: ${basename(source.path)}`);
+
+		const isSkillBundle = Boolean(source.skillRoot && basename(source.path).toLowerCase() === "skill.md");
+		const fallbackStem = isSkillBundle
+			? basename(dirname(source.path))
+			: basename(source.path).replace(/\.(agent|prompt|instructions)\.md$/i, "").replace(/\.md$/i, "");
+		const baseSlug = sanitizeCustomizationSlug(newName?.trim() || fallbackStem);
+		if (!baseSlug) throw new Error("Enter a valid name containing letters or numbers.");
+
+		let candidateSlug = baseSlug;
+		let targetPath = this.resolveCreatePath(kind, targetScope, candidateSlug, "opencode");
+		if (!newName?.trim() && existsSync(targetPath)) {
+			for (let i = 2; i <= 50; i++) {
+				const nextSlug = `${baseSlug.slice(0, 58)}-copy${i === 2 ? "" : `-${i}`}`;
+				const nextPath = this.resolveCreatePath(kind, targetScope, nextSlug, "opencode");
+				if (!existsSync(nextPath)) {
+					candidateSlug = nextSlug;
+					targetPath = nextPath;
+					break;
+				}
+			}
+		}
+
+		const dest = this.resolveAllowedPath(targetPath);
+		this.assertWritable(dest.path, dest.scope);
+		this.assertWritable(landing(dest.path), dest.scope);
+		// Keep same-scope / renamed duplicates from colliding on frontmatter `name:` / `/command` IDs (P2-7).
+		let outText = content.text;
+		if (candidateSlug !== sanitizeCustomizationSlug(fallbackStem) && (kind === "skill" || kind === "prompt" || kind === "agent")) {
+			const renamed = withFrontMatter(outText, "name", candidateSlug);
+			if (renamed !== null) outText = renamed;
+		}
+		await fileSerial.run(foldFor(dest.path)(dest.path), async () => {
+			if (dest.scope === "workspace" && this.getRoot() !== expectedRoot) {
+				throw new Error("Workspace changed before customization copy could complete.");
+			}
+			this.assertWritable(dest.path, dest.scope);
+			this.assertWritable(landing(dest.path), dest.scope);
+			if (existsSync(dest.path)) {
+				throw new Error(`A ${kind} named "${candidateSlug}" already exists at ${dest.path}.`);
+			}
+			const access: FileAccess = dest.scope === "user" ? "private" : "shared";
+			const srcDir = dirname(source.path);
+			const dstDir = dirname(dest.path);
+			const assets = isSkillBundle ? this.listSkillAssets(source.path) : [];
+			// Verify every destination bundle asset path is writable BEFORE creating any files (fail-closed nested RO).
+			for (const asset of assets) {
+				const dstAsset = join(dstDir, asset.relPath);
+				if (!isContainedWithin(dstDir, dstAsset, true, dest.container)) continue;
+				this.assertWritable(dstAsset, dest.scope);
+				this.assertWritable(landing(dstAsset), dest.scope);
+			}
+			await atomicWriteText(dest.path, outText, access, dest.container);
+
+			if (isSkillBundle) {
+				for (const asset of assets) {
+					const rawAsset = readTextSafe(asset.path, srcDir);
+					if (!rawAsset) continue;
+					const dstAsset = join(dstDir, asset.relPath);
+					if (!isContainedWithin(dstDir, dstAsset, true, dest.container)) continue;
+					this.assertWritable(dstAsset, dest.scope);
+					this.assertWritable(landing(dstAsset), dest.scope);
+					await atomicWriteText(dstAsset, rawAsset.text, access, dest.container);
+				}
+			}
+		});
+		return { path: dest.path };
+	}
+
+	/** Lists sibling reference and script files inside an allowed skill bundle (strictly symlink-confined and bounded). */
+	listSkillAssets(skillPath: string): SkillBundleAsset[] {
+		const resolved = this.resolveAllowedPath(skillPath);
+		if (!resolved.skillRoot || basename(resolved.path).toLowerCase() !== "skill.md") return [];
+		const skillDir = dirname(resolved.path);
+		if (!isContainedWithin(resolved.skillRoot, skillDir, true, resolved.container)) return [];
+		const out: SkillBundleAsset[] = [];
+		const walk = (folderRoot: string, dir: string, folder: "references" | "scripts", depth: number) => {
+			if (depth > 4 || out.length >= MAX_SKILL_ASSETS) return;
+			try {
+				if (lstatSync(dir).isSymbolicLink()) return;
+			} catch {
+				return;
+			}
+			if (!existsSync(dir) || !isContainedWithin(skillDir, dir, true, resolved.container)) return;
+			if (dir !== folderRoot && !isContainedWithin(folderRoot, dir, true, resolved.container)) return;
+			let entries;
+			try {
+				entries = readdirSync(dir, { withFileTypes: true });
+			} catch {
+				return;
+			}
+			for (const entry of entries) {
+				if (out.length >= MAX_SKILL_ASSETS) break;
+				if (entry.isSymbolicLink()) continue;
+				const full = join(dir, entry.name);
+				if (entry.isDirectory()) {
+					walk(folderRoot, full, folder, depth + 1);
+				} else if (entry.isFile()) {
+					if (!isContainedWithin(folderRoot, full, true, resolved.container)) continue;
+					try {
+						const st = statSync(full);
+						if (!st.isFile() || st.size > MAX_FILE_BYTES) continue;
+						out.push({
+							relPath: toPosix(relative(skillDir, full)),
+							path: full,
+							folder,
+							size: st.size,
+						});
+					} catch {
+						// Ignore unreadable asset.
+					}
+				}
+			}
+		};
+		const refsRoot = join(skillDir, "references");
+		const scriptsRoot = join(skillDir, "scripts");
+		walk(refsRoot, refsRoot, "references", 0);
+		walk(scriptsRoot, scriptsRoot, "scripts", 0);
+		return out.sort((a, b) => a.relPath.localeCompare(b.relPath));
+	}
+
+	/** Reads a bounded UTF-8 file inside an allowed skill's `references/` or `scripts/` folder. */
+	readSkillAsset(rawPath: string): { path: string; text: string } {
+		const resolved = resolve(rawPath);
+		for (const target of this.allowedTargets()) {
+			if (target.kind !== "dir" || !target.isSkillRoot) continue;
+			if (!isContainedWithin(target.dir, resolved, true, target.container)) continue;
+			const rel = toPosix(relative(target.dir, resolved));
+			const parts = rel.split("/").filter(Boolean);
+			if (parts.length < 3 || (parts[1] !== "references" && parts[1] !== "scripts")) continue;
+			// Confine skill dir, asset folder (`references/`/`scripts/`), and leaf strictly inside THIS skill's folder
+			// and reject any symlink segment on `references/`/`scripts/` or below (blocks `references -> ../skill-b` pivots; P2-7, P2-C).
+			const skillDir = join(target.dir, parts[0]!);
+			const assetFolderDir = join(skillDir, parts[1]!);
+			if (!isContainedWithin(target.dir, skillDir, true, target.container)) continue;
+			if (!isContainedWithin(skillDir, assetFolderDir, true, target.container)) continue;
+			if (!isContainedWithin(assetFolderDir, resolved, true, target.container)) continue;
+			let hasSymlinkSegment = false;
+			let cursor = skillDir;
+			for (let i = 1; i < parts.length; i++) {
+				cursor = join(cursor, parts[i]!);
+				try {
+					if (lstatSync(cursor).isSymbolicLink()) {
+						hasSymlinkSegment = true;
+						break;
+					}
+				} catch {
+					hasSymlinkSegment = true;
+					break;
+				}
+			}
+			if (hasSymlinkSegment) continue;
+			const content = readTextSafe(resolved, assetFolderDir);
+			if (!content) throw new Error(`Skill asset could not be read: ${basename(resolved)}`);
+			return { path: resolved, text: content.text };
+		}
+		throw new Error(`Path is outside allowed skill asset folders: ${rawPath}`);
+	}
+
 	/** Deletes a customization file (or dedicated skill folder when deleting `<skillsRoot>/<slug>/SKILL.md`) inside an allowed root. */
 	async remove(rawPath: string): Promise<boolean> {
 		const expectedRoot = this.getRoot();
-		const { path, scope, skillRoot } = this.resolveAllowedPath(rawPath);
-		this.assertWritable(path, scope);
+		const { path, scope, skillRoot, readonly } = this.resolveAllowedPath(rawPath);
+		this.assertWritable(path, scope, Boolean(readonly));
 		return fileSerial.run(foldFor(path)(path), async () => {
 			if (scope === "workspace" && this.getRoot() !== expectedRoot) {
 				throw new Error("Workspace changed before customization removal could complete.");
 			}
-			this.assertWritable(path, scope);
+			this.assertWritable(path, scope, Boolean(readonly));
 			if (!existsSync(path)) return false;
 			if (skillRoot && basename(path).toLowerCase() === "skill.md") {
 				const skillDir = dirname(path);
 				const fold = foldFor(skillRoot);
 				if (fold(dirname(skillDir)) === fold(resolve(skillRoot))) {
-					this.assertWritable(skillDir, scope);
+					this.assertWritable(skillDir, scope, Boolean(readonly));
 					if (scope === "workspace" && this.holdsProtectedSubtree?.(skillDir)) {
 						throw new Error("Refusing to remove a skill directory containing a workspace folder root or read-only folder.");
 					}
@@ -906,8 +1619,18 @@ export class CustomizationsStore {
 		if (!root) throw new Error("No workspace open.");
 		if (!isValidMcpServerId(id)) throw new Error("Invalid MCP server ID.");
 		if (!/^[0-9a-f]{64}$/.test(fingerprint)) throw new Error("Invalid MCP trust fingerprint.");
+		const trimmedId = id.trim();
+		if (trusted) {
+			const current = this.collectMcpServers(root).find((m) => m.scope === "workspace" && m.id === trimmedId);
+			const wsOc = this.collectWorkspaceOpencodeMcp(root);
+			if ((current && hasDynamicMcpMacro(current)) || wsOc.dynamicMacroIds.has(trimmedId)) {
+				throw new Error(
+					"Refusing to trust a workspace MCP server that uses dynamic {file:...} or {env:...} substitution; configure it in User scope instead.",
+				);
+			}
+		}
 		const trustFile = this.userMcpTrustPath();
-		const key = this.trustKey(root, id.trim());
+		const key = this.trustKey(root, trimmedId);
 		await mcpSerial.run(foldFor(trustFile)(trustFile), async () => {
 			if (this.getRoot() !== root) {
 				throw new Error("Workspace changed before MCP trust update could complete.");

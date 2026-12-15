@@ -43,9 +43,14 @@ export type BuildUnit = SpecUnit & {
 	was?: string[];
 };
 export type RunStatus = "running" | "stopped" | "budget" | "built";
+export type BuildScope =
+	| { kind: "node"; nodeId: string; label?: string }
+	| { kind: "stage"; groupId: string; label?: string };
 export type BuildRun = {
 	version: 1;
 	planHash: string;
+	/** Optional target scope for single-step or single-stage builds (ADR 0057). */
+	scope?: BuildScope;
 	/**
 	 * Each node of the plan this run was begun from, as a build sees it (`nodePrints`, built.ts). The hash says only
 	 * whether the chart is still that plan, and the chart can be changed between a build and the accepting of it:
@@ -88,10 +93,11 @@ export function readSpecFile(text: string): { units: SpecUnit[]; map: NodeMap[] 
 	return { units: Array.isArray(units) ? units.filter((u) => typeof u?.name === "string") : [], map: Array.isArray(map) ? map.filter((m) => typeof m?.node === "string") : [] };
 }
 
-export function newRun(plan: { hash: string; model: string; prints?: Record<string, string> }, units: SpecUnit[], map: NodeMap[], budget: { cost?: number; tokens?: number } = {}): BuildRun {
+export function newRun(plan: { hash: string; model: string; prints?: Record<string, string>; scope?: BuildScope }, units: SpecUnit[], map: NodeMap[], budget: { cost?: number; tokens?: number } = {}): BuildRun {
 	return {
 		version: 1,
 		planHash: plan.hash,
+		...(plan.scope ? { scope: plan.scope } : {}),
 		...(plan.prints ? { prints: plan.prints } : {}),
 		model: plan.model,
 		status: "running",
@@ -102,6 +108,38 @@ export function newRun(plan: { hash: string; model: string; prints?: Record<stri
 		map,
 		accepted: [],
 	};
+}
+
+/**
+ * Restricts a build run to units touching a single step or stage (ADR 0057):
+ * untouched units are marked `"kept"` so they are never sent to the agent or reprinted,
+ * while matched units are queued as `"pending"` (with `change: true` if already built).
+ */
+export function scopeRunUnits(
+	run: BuildRun,
+	plan: Plan,
+	scope: BuildScope,
+	priorUnitNames: ReadonlySet<string> = new Set(),
+): { matched: BuildUnit[]; targetNodeIds: string[] } {
+	const targetNodeIds =
+		scope.kind === "node"
+			? plan.nodes.some((n) => n.id === scope.nodeId)
+				? [scope.nodeId]
+				: []
+			: plan.nodes.filter((n) => n.group === scope.groupId).map((n) => n.id);
+	const targetSet = new Set(targetNodeIds);
+	const matched: BuildUnit[] = [];
+	for (const unit of run.units) {
+		const touches = (unit.nodes ?? []).some((id) => targetSet.has(id));
+		if (touches) {
+			unit.status = "pending";
+			if (priorUnitNames.has(unit.name.toLowerCase())) unit.change = true;
+			matched.push(unit);
+		} else {
+			unit.status = "kept";
+		}
+	}
+	return { matched, targetNodeIds };
 }
 
 const isRecord = (value: unknown): value is Record<string, any> => typeof value === "object" && value !== null && !Array.isArray(value);

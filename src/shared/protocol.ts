@@ -4,9 +4,12 @@
 
 import type {
 	AgentCustomizationsSnapshot,
+	AgentMode,
+	AgentPermissionProfile,
 	CreateCustomizationRequest,
 	CustomizationScope,
 	McpServerConfig,
+	SkillBundleAsset,
 } from "./agentCustomizations";
 import type { CsvTableConfig } from "./csvFormat";
 import type {
@@ -371,6 +374,8 @@ export type Settings = {
 	stylePreset: "house" | "server";
 	/** Agent: "providerID/modelID" for new sessions; a local model by default. */
 	agentModel?: string;
+	/** Agent: optional reasoning variant ID supported by the active model (User-only, ADR 0057). */
+	agentReasoningVariant?: string;
 	/**
 	 * Models ("providerID/modelID") on a remote provider that run on the user's
 	 * own machines: treated as local, so they need no cost prompt.
@@ -384,6 +389,8 @@ export type Settings = {
 	agentServerConfig?: string;
 	/** Attach to a running opencode server instead of starting one ("url"; password from OPENCODE_SERVER_PASSWORD). */
 	agentServerUrl?: string;
+	/** When true (and agentServerUrl is empty), attach to the local opencode background service instead of spawning private serve --stdio (User-only, ADR 0057). */
+	agentUseBackgroundService?: boolean;
 	/** Primary STARLIMS Dev Debug Bridge URL (https://... or loopback http://127.0.0.1:...); User-only (ADR 0055). */
 	debugServerUrl?: string;
 	/** Authentication mode for STARLIMS Dev Debug Bridge; User-only (ADR 0055). */
@@ -727,6 +734,12 @@ export interface BackendApi {
 	customizationSave(path: string, text: string): Promise<void>;
 	/** Creates a new Skill, Custom Agent, Instruction Rule, or Prompt File from a starter template. */
 	customizationCreate(request: CreateCustomizationRequest): Promise<{ path: string }>;
+	/** Duplicates or promotes a customization (including skill references/scripts) to targetScope (ADR 0057). */
+	customizationDuplicate(path: string, targetScope: CustomizationScope, newName?: string): Promise<{ path: string }>;
+	/** Lists sibling reference/script files inside a skill bundle directory (ADR 0057). */
+	customizationSkillAssets(skillPath: string): Promise<SkillBundleAsset[]>;
+	/** Reads a bounded UTF-8 text asset inside a skill's `references/` or `scripts/` folder (ADR 0057). */
+	customizationReadAsset(assetPath: string): Promise<{ path: string; text: string }>;
 	/** Deletes a customization file (or skill folder when deleting a SKILL.md) inside an allowed directory. */
 	customizationDelete(path: string): Promise<boolean>;
 	/** Creates or updates an MCP server entry in User or Workspace `mcp.json`. */
@@ -836,7 +849,54 @@ export type BackendEvents = {
 };
 
 export type AgentModel = { providerID: string; id: string; name: string; local: boolean; tools: boolean; variants: string[] };
-export type AgentStatus = { state: "off" | "starting" | "ready" | "failed"; version?: string; message?: string; model?: string };
+export type AgentServerMode = "private" | "service" | "remote";
+export type AgentStatus = {
+	state: "off" | "starting" | "ready" | "failed";
+	version?: string;
+	message?: string;
+	model?: string;
+	serverMode?: AgentServerMode;
+};
+export type OpencodeServiceStatus = {
+	available: boolean;
+	version?: string;
+	url?: string;
+	pid?: number;
+};
+export type AgentRuntimeAgentInfo = {
+	id: string;
+	name: string;
+	description?: string;
+	mode: AgentMode;
+	hidden: boolean;
+	model?: string;
+};
+export type AgentRuntimeCommandInfo = {
+	name: string;
+	description?: string;
+};
+export type AgentPermissionPrompt = {
+	id: string;
+	sessionID: string;
+	action: string;
+	resources: string[];
+	message?: string;
+	allowAlways: boolean;
+};
+export type AgentFormField = {
+	key: string;
+	title: string;
+	description?: string;
+	type: string;
+	options?: { value: string; label: string; description?: string }[];
+	required?: boolean;
+};
+export type AgentFormPrompt = {
+	id: string;
+	sessionID: string;
+	title: string;
+	fields: AgentFormField[];
+};
 export type AgentReplyPart =
 	| { type: "text"; text: string }
 	| { type: "reasoning"; text: string }
@@ -844,6 +904,7 @@ export type AgentReplyPart =
 export type AgentReply = {
 	sessionID: string;
 	text: string;
+	reasoning?: string;
 	outcome: "succeeded" | "failed" | "interrupted" | "timeout";
 	tokens?: { input: number; output: number };
 	cost?: number;
@@ -852,6 +913,7 @@ export type AgentReply = {
 	blocked?: string;
 	parts?: AgentReplyPart[];
 };
+export type { AgentPermissionProfile };
 
 export type AgentThreadTurnMeta = {
 	ticket?: string;

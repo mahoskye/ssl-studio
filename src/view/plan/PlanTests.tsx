@@ -8,9 +8,9 @@ import { baseName } from "../../shared/paths";
 import { Icon } from "../Icon";
 import { IconButton } from "../panels/Rows";
 import { isPrimaryReadOnly } from "../state";
-import { testsHashMatches } from "./assist";
-import { builtOf, journeyBreakdown, journeyDraft, journeyOptionLabel, nodeTestContext, pathsForNode, pathStory, pathSummary, planPaths, shortPhrase, type JourneyBreakdownItem, type PlanPath } from "./built";
-import { planTestsOf, type Plan, type PlanNode, type PlanTestCase, type PlanTestInput, type PlanTestPatch } from "./model";
+import { planHash, testsHashMatches } from "./assist";
+import { builtOf, isPlanTestRunStale, journeyBreakdown, journeyDraft, journeyOptionLabel, nodeTestContext, pathsForNode, pathStory, pathSummary, planPaths, shortPhrase, type Drift, type JourneyBreakdownItem, type PlanPath } from "./built";
+import { planTestsOf, type Plan, type PlanNode, type PlanTestCase, type PlanTestInput, type PlanTestPatch, type PlanTestRunResult } from "./model";
 import type { ScheduledBuildScope } from "./planBridge";
 
 export type TestCaseDraft = {
@@ -264,6 +264,8 @@ export function TestCaseList(props: {
 	hideStepBadge?: boolean;
 	hideAddButton?: boolean;
 	readOnly?: boolean;
+	/** Optional live code-drift items so manual STARLIMS run notes flag Stale when linked steps drift. */
+	driftItems?: readonly Drift[];
 	/** Whether clicking a linked step badge switches selection ("jump") or spotlights on chart without moving away ("peek"). */
 	stepAction?: "jump" | "peek";
 	/** Optional external draft request (e.g. from clicking "Add test details" on a flowchart journey). */
@@ -280,6 +282,25 @@ export function TestCaseList(props: {
 	const [adding, setAdding] = createSignal<TestCaseDraft | null>(null);
 	const [expandedId, setExpandedId] = createSignal<string | null>(null);
 	const [editingId, setEditingId] = createSignal<string | null>(null);
+	const [runNoteDraft, setRunNoteDraft] = createSignal<Record<string, string>>({});
+
+	const recordManualRun = (test: PlanTestCase, result: PlanTestRunResult) => {
+		const note = (runNoteDraft()[test.id] ?? "").trim();
+		props.onUpdateTestCase(test.id, {
+			lastRun: {
+				at: new Date().toISOString().slice(0, 10),
+				result,
+				...(note ? { note } : {}),
+				planHash: planHash(props.plan),
+			},
+		});
+		setRunNoteDraft((prev) => {
+			if (!(test.id in prev)) return prev;
+			const next = { ...prev };
+			delete next[test.id];
+			return next;
+		});
+	};
 
 	const actionableNodes = createMemo(() => props.plan.nodes.filter((n) => n.kind !== "start" && n.kind !== "end" && !n.pending));
 	const nodeText = (id?: string) => (id ? props.plan.nodes.find((n) => n.id === id)?.text.trim() : undefined);
@@ -445,8 +466,25 @@ export function TestCaseList(props: {
 												</Show>
 											</div>
 
-											<Show when={!isOpen() && (item().expect || item().journey || (!props.hideStepBadge && stepName()))}>
+											<Show when={!isOpen() && (item().expect || item().journey || item().lastRun || (!props.hideStepBadge && stepName()))}>
 												<div class="plan-test-case-preview" onClick={() => setExpandedId(item().id)}>
+													<Show when={item().lastRun}>
+														{(lr) => {
+															const staleRun = () => isPlanTestRunStale(item(), props.plan, props.driftItems);
+															return (
+																<>
+																	<span class={`plan-test-run-pill ${lr().result}`} title={`Manual STARLIMS run (${lr().at})${lr().note ? `: ${lr().note}` : ""}`}>
+																		{lr().result === "passed" ? "Passed" : lr().result === "failed" ? "Failed" : "Blocked"}
+																	</span>
+																	<Show when={staleRun()}>
+																		<span class="plan-test-stale" title="The plan or linked step changed since this STARLIMS run">
+																			Stale
+																		</span>
+																	</Show>
+																</>
+															);
+														}}
+													</Show>
 													<Show when={!props.hideStepBadge && stepName()}>
 														<span class="plan-test-case-badge">{stepName()}</span>
 													</Show>
@@ -525,6 +563,68 @@ export function TestCaseList(props: {
 														<div class="plan-test-detail-row">
 															<span class="plan-test-kw notes">Notes</span>
 															<p class="plan-test-detail-val">{item().notes}</p>
+														</div>
+													</Show>
+
+													<Show when={item().lastRun}>
+														{(lr) => {
+															const staleRun = () => isPlanTestRunStale(item(), props.plan, props.driftItems);
+															return (
+																<div class="plan-test-detail-row">
+																	<span class="plan-test-kw notes">STARLIMS</span>
+																	<div class="plan-test-run-summary">
+																		<span class={`plan-test-run-pill ${lr().result}`}>
+																			{lr().result === "passed" ? "Passed" : lr().result === "failed" ? "Failed" : "Blocked"}
+																		</span>
+																		<span class="plan-test-run-date">{lr().at}</span>
+																		<Show when={staleRun()}>
+																			<span class="plan-test-stale" title="The plan or linked step changed since this STARLIMS run">
+																				Stale
+																			</span>
+																		</Show>
+																		<Show when={lr().note}>
+																			<p class="plan-test-detail-val">{lr().note}</p>
+																		</Show>
+																	</div>
+																</div>
+															);
+														}}
+													</Show>
+
+													<Show when={!props.readOnly}>
+														<div class="plan-test-run-bar" role="group" aria-label={`Record STARLIMS run for ${item().title}`}>
+															<input
+																type="text"
+																class="plan-test-run-note-input"
+																placeholder="Optional STARLIMS run note (e.g. env, sample ID)…"
+																value={runNoteDraft()[item().id] ?? ""}
+																onInput={(e) => {
+																	const val = e.currentTarget.value;
+																	const id = item().id;
+																	setRunNoteDraft((prev) => ({ ...prev, [id]: val }));
+																}}
+															/>
+															<div class="plan-test-run-btns">
+																<button type="button" class="plan-test-run-btn passed" onClick={() => recordManualRun(item(), "passed")}>
+																	Passed
+																</button>
+																<button type="button" class="plan-test-run-btn failed" onClick={() => recordManualRun(item(), "failed")}>
+																	Failed
+																</button>
+																<button type="button" class="plan-test-run-btn blocked" onClick={() => recordManualRun(item(), "blocked")}>
+																	Blocked
+																</button>
+																<Show when={item().lastRun}>
+																	<button
+																		type="button"
+																		class="plan-test-run-btn"
+																		title="Clear manual STARLIMS run note"
+																		onClick={() => props.onUpdateTestCase(item().id, { lastRun: null })}
+																	>
+																		Clear
+																	</button>
+																</Show>
+															</div>
 														</div>
 													</Show>
 
@@ -762,6 +862,7 @@ export function NodeTests(props: {
 	node: PlanNode;
 	allPaths: { paths: PlanPath[]; truncated: boolean };
 	activePathIndex: number | null;
+	driftItems?: readonly Drift[];
 	open: boolean;
 	readOnly?: boolean;
 	onToggle: () => void;
@@ -880,6 +981,7 @@ export function NodeTests(props: {
 						cases={stepCases()}
 						paths={props.allPaths.paths}
 						activePathIndex={props.activePathIndex}
+						driftItems={props.driftItems}
 						heading="Test cases for this step"
 						emptyText={props.readOnly ? testEmptyCopy("step", true, false) : testEmptyCopy("step", false, Boolean(props.onOpenTextBuilder))}
 						defaultNodeId={props.node.id}
@@ -902,6 +1004,7 @@ export function NodeTests(props: {
 							cases={sharedCases()}
 							paths={props.allPaths.paths}
 							activePathIndex={props.activePathIndex}
+							driftItems={props.driftItems}
 							heading={`Also covered by other tests (${sharedCases().length})`}
 							emptyText=""
 							defaultNodeId={props.node.id}
@@ -1145,6 +1248,7 @@ export function PlanTests(props: {
 	plan: Plan;
 	allPaths?: { paths: PlanPath[]; truncated: boolean };
 	activePathIndex: number | null;
+	driftItems?: readonly Drift[];
 	open: boolean;
 	readOnly?: boolean;
 	writeTestsDisabled?: boolean;
@@ -1216,6 +1320,7 @@ export function PlanTests(props: {
 						cases={cases()}
 						paths={pathsResult().paths}
 						activePathIndex={props.activePathIndex}
+						driftItems={props.driftItems}
 						heading="Business test cases"
 						emptyText={props.readOnly ? testEmptyCopy("plan", true, false) : testEmptyCopy("plan", false, Boolean(props.onOpenTextBuilder))}
 						readOnly={props.readOnly}

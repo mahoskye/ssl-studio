@@ -31,8 +31,10 @@ export const USER_ONLY_SETTING_KEYS: ReadonlySet<keyof Settings> = new Set<keyof
 	"lspPath",
 	"agentServerUrl",
 	"agentServerConfig",
+	"agentUseBackgroundService",
 	"agentOwnModels",
 	"agentModel",
+	"agentReasoningVariant",
 	"debugServerUrl",
 	"debugServerAuthMode",
 	"debugAdapterCommand",
@@ -94,7 +96,9 @@ export const SETTINGS_SCHEMA: readonly SettingMeta[] = [
 
 	// Agent & AI
 	{ key: "agentModel", category: "agent", label: "Default agent model", description: "Model reference (providerID/modelID) used for new Agent sessions; local models need no cost confirmation", scope: "user", keywords: ["ai", "llm", "ollama", "opencode", "model"], userOnlyReason: "Billing and default model trust can only be configured in User settings." },
+	{ key: "agentReasoningVariant", category: "agent", label: "Reasoning variant", description: "Optional reasoning effort variant (e.g. off, low, medium, high, thinking) passed to models that support variants", scope: "user", keywords: ["ai", "thinking", "reasoning", "effort", "variant", "opencode"], userOnlyReason: "Model reasoning settings can only be configured in User settings." },
 	{ key: "agentOwnModels", category: "agent", label: "Self-hosted models", description: "Comma-separated providerID/modelID entries running on your own infrastructure (treated as local with no cost prompt)", scope: "user", keywords: ["ai", "local", "self-hosted", "billing", "models"], userOnlyReason: "Self-hosted billing exemptions can only be configured in User settings." },
+	{ key: "agentUseBackgroundService", category: "agent", label: "Attach to local opencode background service", description: "Connect to the running local opencode background service (~/.local/state/opencode/service.json) instead of spawning a private server", scope: "user", keywords: ["opencode", "service", "daemon", "background", "attach", "local"], userOnlyReason: "Server process selection can only be configured in User settings." },
 	{ key: "agentServerUrl", category: "agent", label: "External opencode server URL", description: "Optional http://127.0.0.1:... or https://... URL to attach to an existing opencode server instead of spawning a private one", scope: "user", keywords: ["opencode", "remote", "server", "url"], userOnlyReason: "Remote server URLs can only be configured in User settings." },
 	{ key: "agentServerConfig", category: "agent", label: "Private opencode JSON config", description: "Optional JSON passed as OPENCODE_CONFIG_CONTENT to SSL Studio's private opencode server (never modifies global opencode config)", scope: "user", keywords: ["opencode", "json", "provider", "config"], userOnlyReason: "Server process configuration can only be configured in User settings." },
 
@@ -160,6 +164,7 @@ export function defaultValueForSetting(key: keyof Settings): unknown {
 		case "templatesFolder":
 		case "lspPath":
 		case "agentModel":
+		case "agentReasoningVariant":
 		case "agentServerUrl":
 		case "agentServerConfig":
 		case "activeTicket":
@@ -180,6 +185,7 @@ export function defaultValueForSetting(key: keyof Settings): unknown {
 			return true;
 		case "wordWrap":
 		case "indentOnType":
+		case "agentUseBackgroundService":
 			return false;
 		case "rulerMargin":
 			return RULER_MARGIN;

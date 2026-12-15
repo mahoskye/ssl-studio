@@ -299,7 +299,9 @@ const {
 	activeThreadWorkspaceKey,
 	agent,
 	ask,
+	cancelForm,
 	chooseModel,
+	chooseReasoningVariant,
 	clearEntries,
 	clearSavedThreads,
 	deleteThread,
@@ -307,6 +309,8 @@ const {
 	migrateWorkspaceThreadsKey,
 	persistCurrentThread,
 	pinThread,
+	replyForm,
+	replyPermission,
 	resetChatSession,
 	SESSION_BREAK,
 	setAgent,
@@ -359,7 +363,9 @@ const {
 	configuredPaidModelFor,
 	currentAgentContext,
 	isDocAreaReadOnly,
+	matchingInstructionsForFile,
 	openAgentWithDraft,
+	parseSlashDraft,
 	primaryDocTargetDir,
 	pruneAttachedFilesForWorkspace,
 	resolveGitDiffRepo,
@@ -4918,5 +4924,274 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		expect(snapshot(agent).entries.some((e) => e.text === "Tab 1 A1")).toBe(true);
 		expect(snapshot(agent).threads.map((t) => t.id)).toContain("t1");
 		expect(snapshot(agent).threads.map((t) => t.id)).toContain("t2");
+	});
+});
+
+describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme AA", () => {
+	test("[REQ-06][REQ-08] parseSlashDraft & matchingInstructionsForFile handle slash queries, args, and applyTo scoping", () => {
+		expect(parseSlashDraft("/")).toEqual({ query: "", commandSlug: "", args: "" });
+		expect(parseSlashDraft("/rev")).toEqual({ query: "rev", commandSlug: "rev", args: "" });
+		expect(parseSlashDraft("/Review-SSL src/Due.ssl check guards")).toEqual({
+			query: "review-ssl",
+			commandSlug: "Review-SSL",
+			args: "src/Due.ssl check guards",
+		});
+		expect(parseSlashDraft("not a slash")).toBeNull();
+		expect(parseSlashDraft("/review\nsecond line")).toBeNull();
+		expect(parseSlashDraft("/bad!cmd")).toBeNull();
+
+		const instructions = [
+			{ id: "1", name: "AGENTS.md", path: "/ws/AGENTS.md", relPath: "AGENTS.md", scope: "workspace" as const, kind: "agents-md" as const, source: "opencode" as const, lines: 10, size: 100 },
+			{ id: "2", name: "SSL Rules", path: "/ws/.opencode/rules/ssl.md", relPath: ".opencode/rules/ssl.md", scope: "workspace" as const, kind: "rule" as const, source: "opencode" as const, applyTo: "**/*.ssl", lines: 8, size: 80 },
+			{ id: "3", name: "Docs Rules", path: "/ws/.opencode/rules/docs.md", relPath: ".opencode/rules/docs.md", scope: "workspace" as const, kind: "rule" as const, source: "opencode" as const, applyTo: "docs/**/*.md", lines: 5, size: 50 },
+		];
+		expect(matchingInstructionsForFile(instructions, "scripts/DueDates.ssl").map((i) => i.name)).toEqual(["SSL Rules"]);
+		expect(matchingInstructionsForFile(instructions, "docs/specs/Release.md").map((i) => i.name)).toEqual(["Docs Rules"]);
+		expect(matchingInstructionsForFile(instructions, "README.txt")).toEqual([]);
+		expect(matchingInstructionsForFile(instructions, "")).toEqual([]);
+	});
+
+	test("[REQ-02][REQ-03][REQ-04][STATE-03] store handles reasoning deltas, permission/form approvals, shell allowAlways refusal, and chooseReasoningVariant", async () => {
+		const calls: { method: string; args: unknown[] }[] = [];
+		let savedPatch = null as Record<string, unknown> | null;
+		let finishAsk: ((reply: AgentReply) => void) | null = null;
+		rpcHandler = (method, args) => {
+			calls.push({ method, args });
+			if (method === "saveSettings") {
+				savedPatch = args[1] as Record<string, unknown>;
+				return { ...snapshot(state).settings, ...savedPatch };
+			}
+			if (method === "agent") {
+				const op = args[0];
+				const opArgs = (args[1] ?? []) as any[];
+				if (op === "ask") {
+					return new Promise<AgentReply>((resolve) => {
+						finishAsk = resolve;
+					});
+				}
+				if (op === "replyPermission") return { ok: true, decision: opArgs[0]?.decision };
+				if (op === "replyForm") return { ok: true };
+				if (op === "cancelForm") return true;
+				if (op === "closeSession") return true;
+			}
+			return null;
+		};
+
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.5.1", serverMode: "private" };
+			s.entries = [];
+			s.pendingPermissions = [];
+			s.pendingForms = [];
+			s.chatSession = "ses_old";
+		});
+		flush();
+
+		// 1. chooseReasoningVariant saves User setting and drops chatSession
+		await chooseReasoningVariant("high");
+		flush();
+		expect(savedPatch).toEqual({ agentReasoningVariant: "high" });
+		expect(snapshot(agent).chatSession).toBeNull();
+
+		// 2. Rogue permission.asked while NO turn is active is dropped cleanly
+		activeSocket!.push("agent", {
+			type: "permission.asked",
+			data: { id: "rogue_1", sessionID: "ses_rogue", action: "shell", resource: "ls", allowAlways: false },
+		});
+		flush();
+		expect(snapshot(agent).pendingPermissions.length).toBe(0);
+
+		// 3. During an active interactive ask(), session binding routes reasoning deltas, permission & form prompts
+		const askPromise = ask("Explain guards", { show: "Explain guards", variant: "high", permissionProfile: "interactive" });
+		for (let i = 0; i < 30 && !finishAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		activeSocket!.push("agent", { type: "session", data: { sessionID: "ses_live" } });
+		activeSocket!.push("agent", {
+			type: "permission.asked",
+			data: {
+				id: "req_sh_1",
+				sessionID: "ses_live",
+				action: "shell",
+				resource: "ls",
+				allowAlways: false,
+			},
+		});
+		flush();
+		expect(snapshot(agent).pendingPermissions.length).toBe(1);
+		expect(snapshot(agent).pendingPermissions[0]!.allowAlways).toBe(false);
+		await replyPermission("ses_live", "req_sh_1", "always");
+		flush();
+		const permRpc = calls.find((c) => c.method === "agent" && c.args[0] === "replyPermission");
+		expect((permRpc?.args[1] as any[])?.[0]?.decision).toBe("once");
+		expect(snapshot(agent).pendingPermissions.length).toBe(0);
+
+		activeSocket!.push("agent", {
+			type: "form.created",
+			data: {
+				id: "form_live_1",
+				sessionID: "ses_live",
+				title: "Choose environment",
+				fields: [{ key: "env", title: "Env", type: "string" }],
+			},
+		});
+		flush();
+		expect(snapshot(agent).pendingForms.length).toBe(1);
+		await replyForm("ses_live", "form_live_1", { env: "test" });
+		flush();
+		expect(snapshot(agent).pendingForms.length).toBe(0);
+
+		activeSocket!.push("agent", {
+			type: "form.created",
+			data: { id: "form_live_2", sessionID: "ses_live", title: "Cancel me", fields: [] },
+		});
+		flush();
+		expect(snapshot(agent).pendingForms.length).toBe(1);
+		await cancelForm("ses_live", "form_live_2");
+		flush();
+		expect(snapshot(agent).pendingForms.length).toBe(0);
+
+		// Stream reasoning delta + text delta and finish turn
+		activeSocket!.push("agent", { type: "session.reasoning.delta", data: { sessionID: "ses_live", delta: "Step 1: checked guards." } });
+		activeSocket!.push("agent", { type: "session.text.delta", data: { sessionID: "ses_live", delta: "Final reasoned reply." } });
+		flush();
+		finishAsk!({
+			outcome: "succeeded",
+			text: "Final reasoned reply.",
+			reasoning: "Step 1: checked guards.",
+			sessionID: "ses_live",
+			tokens: { input: 20, output: 10 },
+			cost: 0,
+		});
+		const res = await askPromise;
+		flush();
+		expect(res?.outcome).toBe("succeeded");
+		const agentEntry = snapshot(agent).entries.find((e) => e.role === "agent" && e.text === "Final reasoned reply.");
+		expect(agentEntry?.reasoning).toBe("Step 1: checked guards.");
+	});
+
+	test("[CTR-13] ADR 0057 new Agent, Customizations & Plan run surfaces meet 27-theme WCAG AA contrast & narrow CSS rules", () => {
+		const styleCss = readFileSync(resolve(import.meta.dir, "../src/view/style.css"), "utf8");
+		const planCss = readFileSync(resolve(import.meta.dir, "../src/view/plan/planCanvas.css"), "utf8");
+		for (const sel of [
+			".agent-mode-pill",
+			".agent-reasoning",
+			".agent-approval-card",
+			".agent-slash-menu",
+			".agent-slash-item",
+			".cust-mode-btn",
+			".cust-pick-chip",
+			".cust-assets-box",
+		]) {
+			expect(styleCss).toContain(sel);
+		}
+		for (const sel of [".plan-test-run-pill", ".plan-test-run-bar", ".pa-test-script-acts"]) {
+			expect(planCss).toContain(sel);
+		}
+		// Visual defect ratchets (V1, V4): narrow 720px wrapping on drawer actions & bounded context chips
+		expect(styleCss).toMatch(/\.cust-drawer-acts\s*\{[^}]*flex-wrap:\s*wrap/);
+		expect(styleCss).toMatch(/\.cust-mode-toggle\s*\{[^}]*flex-wrap:\s*wrap/);
+		expect(styleCss).toMatch(/\.agent-ctx-chips\s*\{[^}]*max-height:/);
+		expect(styleCss).toMatch(/\.agent-ctx-chips\s*\{[^}]*overflow-y:\s*auto/);
+		const parseHex = (h: string): [number, number, number] => {
+			const clean = h.replace("#", "");
+			return [parseInt(clean.slice(0, 2), 16), parseInt(clean.slice(2, 4), 16), parseInt(clean.slice(4, 6), 16)];
+		};
+		const blendHex = (fg: string, bg: string, pct: number) => {
+			const [r1, g1, b1] = parseHex(fg);
+			const [r2, g2, b2] = parseHex(bg);
+			const p = pct / 100;
+			const ch = (a: number, b: number) => Math.round(a * p + b * (1 - p)).toString(16).padStart(2, "0");
+			return `#${ch(r1, r2)}${ch(g1, g2)}${ch(b1, b2)}`;
+		};
+		const themes = [
+			...allOklchThemes().map((t) => ({ id: t.id, s: t.studio })),
+			...([
+				["studio-dark", darkTheme],
+				["studio-light", lightTheme],
+			] as const).map(([id, raw]) => {
+				const c = (raw as any).colors as Record<string, string>;
+				return {
+					id,
+					s: {
+						sideBg: c["sideBar.background"],
+						panelBg: c["panel.background"] ?? c["sideBar.background"],
+						fg: c["foreground"] ?? c["editor.foreground"] ?? c["sideBar.foreground"],
+						strongFg: c["tab.activeForeground"],
+						muted: c["descriptionForeground"],
+						accent: c["focusBorder"] ?? c["button.background"],
+						selected: c["list.activeSelectionBackground"],
+						ok: c["testing.iconPassed"],
+						error: c["editorError.foreground"],
+						warning: c["editorWarning.foreground"],
+					},
+				};
+			}),
+		];
+		expect(themes.length).toBe(27);
+		const failures: string[] = [];
+		for (const { id, s } of themes) {
+			// P3-11 + Pass 2 P3 polish: Check ALL actual style.css & planCanvas.css color-mix pairs across all 27 themes
+			const pairs: [string, string, string][] = [
+				[".agent-approval-card (fg on 8% warning/sideBg)", s.fg, blendHex(s.warning, s.sideBg, 8)],
+				[".agent-form-card (fg on 8% accent/sideBg)", s.fg, blendHex(s.accent, s.sideBg, 8)],
+				[".agent-form-desc (muted on 8% accent/sideBg)", s.muted, blendHex(s.accent, s.sideBg, 8)],
+				[".agent-reasoning-summary (fg on 3% fg/sideBg)", s.fg, blendHex(s.fg, s.sideBg, 3)],
+				[".agent-reasoning-body (muted on 3% fg/sideBg)", s.muted, blendHex(s.fg, s.sideBg, 3)],
+				[".agent-mode-pill (fg on 6% fg/sideBg)", s.fg, blendHex(s.fg, s.sideBg, 6)],
+				[".agent-ctx-hint (strongFg on 14% warning/sideBg)", s.strongFg, blendHex(s.warning, s.sideBg, 14)],
+				[".agent-slash-cmd (accent on panelBg)", s.accent, s.panelBg],
+				[".agent-slash-item.active (strongFg on selected)", s.strongFg, s.selected],
+				[".cust-pick-chip.active (strongFg on 16% accent/sideBg)", s.strongFg, blendHex(s.accent, s.sideBg, 16)],
+				[".plan-test-run-pill.passed (strongFg on 16% ok/sideBg)", s.strongFg, blendHex(s.ok, s.sideBg, 16)],
+				[".plan-test-run-pill.failed (strongFg on 16% error/sideBg)", s.strongFg, blendHex(s.error, s.sideBg, 16)],
+				[".plan-test-run-pill.blocked (strongFg on 16% warning/sideBg)", s.strongFg, blendHex(s.warning, s.sideBg, 16)],
+			];
+			for (const [label, fg, bg] of pairs) {
+				const ratio = contrast(fg, bg);
+				if (ratio < TEXT) failures.push(`${id} :: ${label} = ${ratio.toFixed(2)}:1`);
+			}
+		}
+		expect(failures).toEqual([]);
+	});
+
+	test("[P1-5][P2-8][REQ-03][REQ-07][REQ-08][STATE-09] peer settingsChanged resets chatSession on reasoningVariant/backgroundService, and Agent.tsx guards Hub skill dedup & slash workspace race", async () => {
+		// P1-5: sibling-tab settingsChanged on agentReasoningVariant & agentUseBackgroundService resets chatSession
+		let servedSettings = { ...snapshot(state).settings, agentReasoningVariant: "", agentUseBackgroundService: false };
+		rpcHandler = (method) => {
+			if (method === "settings") {
+				return { effective: servedSettings, user: servedSettings, workspace: {}, folder: {}, folders: {} };
+			}
+			if (method === "agent") return true;
+			return null;
+		};
+		setState((s) => {
+			s.settings = { ...servedSettings };
+		});
+		setAgent((s) => {
+			s.chatSession = "ses_peer_var";
+		});
+		flush();
+
+		servedSettings = { ...servedSettings, agentReasoningVariant: "high" };
+		activeSocket!.push("settingsChanged", {});
+		await new Promise((r) => setTimeout(r, 25));
+		flush();
+		expect(snapshot(agent).chatSession).toBeNull();
+
+		setAgent((s) => {
+			s.chatSession = "ses_peer_svc";
+		});
+		flush();
+		servedSettings = { ...servedSettings, agentUseBackgroundService: true };
+		activeSocket!.push("settingsChanged", {});
+		await new Promise((r) => setTimeout(r, 25));
+		flush();
+		expect(snapshot(agent).chatSession).toBeNull();
+
+		// P2-8: Agent.tsx skips inline duplicate skill injection by name/id too, and re-checks sameWorkspaceSession after await activatePersona
+		const agentSrc = readFileSync(resolve(import.meta.dir, "../src/view/agent/Agent.tsx"), "utf8");
+		expect(agentSrc).toContain("runtimeSkillIds?.has(sk.name.toLowerCase())");
+		expect(agentSrc).toContain("rtSkillIdSet.add(sk.name.toLowerCase())");
+		const slashIdx = agentSrc.indexOf("const applySlashCommand");
+		const slashBody = agentSrc.slice(slashIdx, slashIdx + 2400);
+		expect(slashBody.match(/sameWorkspaceSession\(startKey, startRoot, startReset\)/g)?.length).toBeGreaterThanOrEqual(2);
 	});
 });

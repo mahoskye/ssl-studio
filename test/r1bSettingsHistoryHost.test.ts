@@ -42,8 +42,10 @@ describe("settings security, shape safety, atomic saves, and themes", () => {
 		expect([...USER_ONLY_SETTINGS].sort()).toEqual([
 			"agentModel",
 			"agentOwnModels",
+			"agentReasoningVariant",
 			"agentServerConfig",
 			"agentServerUrl",
+			"agentUseBackgroundService",
 			"debugAdapterArgs",
 			"debugAdapterCommand",
 			"debugDefaultBackend",

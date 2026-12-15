@@ -5,7 +5,7 @@
 // nothing here reads SSL (ADR 0003): procedures and calls are the server's.
 import { hashText, planHashMatches, testsHash, type SpecUnit } from "./assist";
 import { lastPart, requiredCalls, scriptOf, type BuildRun, type BuildUnit } from "./build";
-import { planTestsOf, type Finding, type Plan, type PlanNode } from "./model";
+import { planTestsOf, type Finding, type Plan, type PlanNode, type PlanTestCase } from "./model";
 
 export type BuiltUnit = { name: string; script: string; parameters?: string[]; nodes: string[]; calls: string[] };
 /** Kept in the plan's text under "built". Not part of `planHash`: recording a build does not make its spec stale. */
@@ -879,6 +879,95 @@ export function testsPrompt(plan: Plan, file: string, paths: PlanPath[], code: {
 					}),
 				]
 			: []),
+		"",
+		"THE CODE UNDER TEST:",
+		...code.flatMap((c) => [`${c.name}, called from another script as ExecFunction("${c.callAs}", {...}):`, "```ssl", c.text, "```"]),
+		"",
+		"THE SPEC:",
+		spec,
+		...(patterns ? ["", "HOW SSL DOES COMMON THINGS. Use only keywords and calls you see here or in the code:", patterns] : []),
+	].join("\n");
+}
+
+/** True when a manual STARLIMS run note on a plan test case is stale due to plan hash changes, edited/removed linked step, or code drift (ADR 0057). */
+export function isPlanTestRunStale(
+	test: PlanTestCase,
+	plan: Plan,
+	drift?: readonly { node?: string }[],
+): boolean {
+	const lr = test.lastRun;
+	if (!lr) return false;
+	if (lr.planHash && !planHashMatches(lr.planHash, plan)) return true;
+	if (test.node) {
+		const changes = changesSince(plan);
+		if (changes.changed.includes(test.node) || changes.removed.includes(test.node)) return true;
+		if (drift?.some((d) => d.node === test.node)) return true;
+	}
+	return false;
+}
+
+/** Returns 1-based journey numbers and paths that pass through any node in `nodeIds`. */
+export function affectedPathsForNodes(
+	plan: Plan,
+	nodeIds: readonly string[],
+	all: { paths: PlanPath[]; truncated: boolean } = planPaths(plan),
+): { pathNumbers: number[]; paths: PlanPath[] } {
+	const wanted = new Set(nodeIds.filter(Boolean));
+	if (!wanted.size) return { pathNumbers: [], paths: [] };
+	const pathNumbers: number[] = [];
+	const paths: PlanPath[] = [];
+	all.paths.forEach((p, idx) => {
+		if (p.steps.some((s) => wanted.has(s.id))) {
+			pathNumbers.push(idx + 1);
+			paths.push(p);
+		}
+	});
+	return { pathNumbers, paths };
+}
+
+/** Targeted update prompt for an existing `<Plan>Tests.ssl` script: updates/adds only affected journeys while preserving passing tests (ADR 0057). */
+export function targetedTestsPrompt(
+	plan: Plan,
+	file: string,
+	existingScript: string,
+	affectedPathNumbers: readonly number[],
+	allPaths: PlanPath[],
+	code: { name: string; callAs: string; text: string }[],
+	spec: string,
+	patterns = "",
+): string {
+	const custom = planTestsOf(plan);
+	const nodeName = (id?: string) => (id ? plan.nodes.find((n) => n.id === id)?.text.trim() : undefined);
+	const affectedSet = new Set(affectedPathNumbers);
+	const affectedLines = allPaths
+		.map((p, idx) => (affectedSet.has(idx + 1) ? pathLine(p, idx) : null))
+		.filter((line): line is string => Boolean(line));
+	return [
+		`PLAN STAGE: targeted test update for ${plan.title || "the plan"}`,
+		NO_TOOLS,
+		`Update the existing SSL test script ${file}, following the skill ssl-unit-test. Focus your updates on the affected paths below (${affectedPathNumbers.map((n) => `Path ${n}`).join(", ") || "all paths"}) and keep all unaffected existing test procedures intact unless they call a changed signature.`,
+		`Every path from 1 to ${allPaths.length} must still be covered ("Path N: ...") and RunTests must still invoke them. Reply with the complete updated script in one \`\`\`ssl block so the user can review a clean diff.`,
+		"",
+		"AFFECTED PATHS TO UPDATE OR ADD:",
+		...(affectedLines.length ? affectedLines : allPaths.map(pathLine)),
+		"",
+		"ALL PLAN PATHS (for numbering):",
+		...allPaths.map(pathLine),
+		...(custom.length
+			? [
+					"",
+					"BUSINESS TEST CASES WRITTEN ON THE PLAN:",
+					...custom.map((t) => {
+						const step = nodeName(t.node);
+						return `- ${t.title}${step ? ` (step: ${step})` : ""}${t.journey ? ` (Path ${t.journey})` : ""}${t.given ? ` | Given: ${t.given}` : ""}${t.expect ? ` | Expect: ${t.expect}` : ""}${t.notes ? ` | Notes: ${t.notes}` : ""}`;
+					}),
+				]
+			: []),
+		"",
+		`EXISTING TEST SCRIPT (${file}):`,
+		"```ssl",
+		existingScript.trim(),
+		"```",
 		"",
 		"THE CODE UNDER TEST:",
 		...code.flatMap((c) => [`${c.name}, called from another script as ExecFunction("${c.callAs}", {...}):`, "```ssl", c.text, "```"]),

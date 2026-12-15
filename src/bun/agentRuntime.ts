@@ -2,13 +2,30 @@
 // Decouples backend policy, workspace lifecycle, and RPC handlers from any single
 // transport (starting with OpencodeRuntime in src/bun/agent.ts; ready for direct
 // provider, ACP, or debugger-integrated runtimes).
-import type { McpServerEntry } from "../shared/agentCustomizations";
-import type { AgentModel, AgentReply, AgentReplyPart } from "../shared/protocol";
+import type { AgentPermissionProfile, McpServerEntry, OpencodeOverlayInput } from "../shared/agentCustomizations";
+import type {
+	AgentModel,
+	AgentReply,
+	AgentReplyPart,
+	AgentRuntimeAgentInfo,
+	AgentRuntimeCommandInfo,
+	OpencodeServiceStatus,
+} from "../shared/protocol";
 
 export type AgentAskInput = {
 	text: string;
 	title?: string;
 	skills?: string[];
+	/** Optional opencode native agent ID (e.g. "plan", "build", or a custom agent slug). */
+	agent?: string;
+	/** Optional opencode runtime slash command (`POST /api/session/{id}/command`) when invoking an opencode-only command. */
+	command?: { name: string; args?: string };
+	/** Optional reasoning variant ID supported by the active model. */
+	variant?: string;
+	/** Opt-in execution profile ("sandbox" default, "read-only", or "interactive"; automation turns always stay non-interactive). */
+	permissionProfile?: AgentPermissionProfile;
+	/** When true, marks this turn as unattended automation (never pauses on permissions or forms). */
+	automation?: boolean;
 	keep?: boolean;
 	sessionID?: string;
 	timeoutMs?: number;
@@ -18,11 +35,16 @@ export type AgentAskInput = {
 export type AgentRuntimeConfig = {
 	serverConfig?: string;
 	serverUrl?: string;
+	useBackgroundService?: boolean;
 	model?: string;
+	reasoningVariant?: string;
 	ownModels?: string[];
 	confirmedModels?: string[];
 	allowPaidModel?: boolean;
-	mcpServers?: McpServerEntry[];
+	mcpServers?: readonly McpServerEntry[];
+	opencodeOverlay?: OpencodeOverlayInput;
+	/** Optional override path for local opencode service discovery file (used by tests). */
+	serviceStatePath?: string;
 	startupTimeoutMs?: number;
 	apiTimeoutMs?: number;
 	reconnectDelayMs?: number;
@@ -32,6 +54,7 @@ export type AgentSkillInfo = {
 	id: string;
 	name: string;
 	description?: string;
+	path?: string;
 };
 
 export interface AgentRuntime {
@@ -40,6 +63,10 @@ export interface AgentRuntime {
 	call(method: string, args: unknown[]): Promise<unknown>;
 	models(): Promise<AgentModel[]>;
 	skills(wanted?: string[]): Promise<AgentSkillInfo[]>;
+	agents(): Promise<AgentRuntimeAgentInfo[]>;
+	commands(): Promise<AgentRuntimeCommandInfo[]>;
+	reload(): Promise<boolean>;
+	serviceStatus(): Promise<OpencodeServiceStatus>;
 	ask(input: AgentAskInput): Promise<AgentReply>;
 	closeSession(sessionID: string): void;
 	stop(): void;

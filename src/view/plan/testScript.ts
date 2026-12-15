@@ -8,15 +8,15 @@ import { fenced, pickPrimarySslBlock } from "../agent/tidy";
 import { openReview, type Check } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { session } from "../lsp/session";
-import { ticketForFile } from "../../shared/workContext";
+import { cut, ticketForFile } from "../../shared/workContext";
 import { docs } from "../project";
 import { catalogsKeptFor, workPrompt } from "../projectDocs";
 import { applyText, canonical, documents, historyChanged, isPathReadOnly, notify, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { baseName, joinPath } from "../../shared/paths";
 import { TEMPLATES } from "../../shared/houseStyle";
 import { MAX_ATTEMPTS, modelIsLocal, patternsFrom, placeholderIn, procedureText, retryPrompt, sameText, scriptProblem } from "./build";
-import { builtOf, MAX_PATHS, pathsMissing, planPaths, recordTests, testsPrompt } from "./built";
-import { readingOf, resolvePlanScriptPath } from "./drift";
+import { affectedPathsForNodes, builtOf, changesSince, MAX_PATHS, pathsMissing, planPaths, recordTests, targetedTestsPrompt, testsPrompt } from "./built";
+import { driftFor, readingOf, resolvePlanScriptPath } from "./drift";
 import { read, readScript, spansIn } from "./buildRun";
 import type { Plan } from "./model";
 import { askAgent, begin, createPaidTurnGuard, currentAssistEpoch, planOf, readOnlyPlanMessage, readPlanDoc, savePlan, specPath, updateAssist } from "./run";
@@ -69,7 +69,20 @@ function problemsIn(code: string | null, reading: Awaited<ReturnType<typeof read
 }
 
 export function writeTests(path: string) {
-	const ro = readOnlyPlanMessage(path, "write tests for this plan");
+	return runTestsWrite(path, false);
+}
+
+/**
+ * Targeted update mode for an existing `<Plan>Tests.ssl` (ADR 0057): reads the existing script,
+ * identifies journeys touching `nodeIds` (or changed/added/drifted nodes when omitted), and asks
+ * the agent to update/add only those procedures while preserving unaffected passing tests.
+ */
+export function updateAffectedTests(path: string, nodeIds?: readonly string[]) {
+	return runTestsWrite(path, true, nodeIds);
+}
+
+function runTestsWrite(path: string, targeted: boolean, explicitNodeIds?: readonly string[]) {
+	const ro = readOnlyPlanMessage(path, targeted ? "update tests for this plan" : "write tests for this plan");
 	if (ro) return Promise.resolve(notify(ro, "error"));
 	return begin(path, "tests", async () => {
 		const epoch = currentAssistEpoch();
@@ -88,14 +101,19 @@ export function writeTests(path: string) {
 		if (!built?.units.length) return notify("Accept a build first: the tests are written from its code.");
 		const badUnit = built.units.find((u) => Boolean(scriptProblem(u.script)));
 		if (badUnit) return notify(`Cannot read ${badUnit.script} for tests: ${scriptProblem(badUnit.script)}.`, "error");
-		const file = testFile(path, plan);
+		const recordedTestScript = built.tests?.script?.trim();
+		const file = targeted && recordedTestScript && !scriptProblem(recordedTestScript) ? recordedTestScript : testFile(path, plan);
 		// It goes beside the code it tests, wherever the plan's record says that is: held to what a build may write.
 		const why = scriptProblem(file);
 		if (why) return notify(`The tests cannot be written to ${file}: ${why}.`, "error");
 		const roTarget = readOnlyPlanMessage(path, `write tests to ${file}`, joinPath(root, file));
 		if (roTarget) return notify(roTarget, "error");
-		const { paths, truncated } = planPaths(plan);
+		const allPathsResult = planPaths(plan);
+		const { paths, truncated } = allPathsResult;
 		if (!paths.length) return notify("Nothing leads from a start through this chart.");
+		const existingBefore = targeted ? await readScript(file, root) : null;
+		if (!active()) return;
+		const useTargeted = Boolean(targeted && existingBefore && existingBefore.trim().length > 0);
 		if (snapshot(agent).status.state !== "ready") await start();
 		if (!active()) return;
 		const opencode = snapshot(agent).status;
@@ -103,7 +121,7 @@ export function writeTests(path: string) {
 		const skills = ((await backend.agent("skills", []).catch(() => [])) as { id: string }[]).map((s) => s.id);
 		if (!active()) return;
 		if (!skills.includes("ssl-unit-test")) return notify("The style guide's ssl-unit-test skill is not installed, and writing the tests needs it.", "error");
-		const ensurePaid = createPaidTurnGuard("Write tests", MAX_ATTEMPTS, active);
+		const ensurePaid = createPaidTurnGuard(useTargeted ? "Update affected tests" : "Write tests", MAX_ATTEMPTS, active);
 		if (!(await ensurePaid(MAX_ATTEMPTS))) return;
 		updateAssist(path, { progress: "Reading the code under test…" });
 		const code = await codeUnderTest(plan, root, startWs, startResetEpoch);
@@ -115,7 +133,31 @@ export function writeTests(path: string) {
 		const ticketKey = (typeof plan.ticket === "string" && plan.ticket.trim()) || ticketForFile(docs(), path, root);
 		const work = ticketKey ? await workPrompt(ticketKey, { specs: false, plans: false }).catch(() => null) : null;
 		if (!active()) return;
-		const rawBase = testsPrompt(plan, baseName(file), paths, code, spec, patternsFrom(TEMPLATES));
+		let rawBase: string;
+		let affectedNumbers: number[] = [];
+		if (useTargeted && existingBefore) {
+			const changes = changesSince(plan);
+			const uri = (documents.get(canonical(path)) ?? documents.get(path))?.model.uri.toString();
+			const driftNodes = driftFor(uri).items.map((d) => d.node).filter((id): id is string => Boolean(id));
+			const targetNodes =
+				explicitNodeIds && explicitNodeIds.length
+					? [...explicitNodeIds]
+					: [...new Set([...changes.changed, ...changes.added, ...driftNodes])];
+			affectedNumbers = affectedPathsForNodes(plan, targetNodes, allPathsResult).pathNumbers;
+			if (!affectedNumbers.length) affectedNumbers = paths.map((_, idx) => idx + 1);
+			rawBase = targetedTestsPrompt(
+				plan,
+				baseName(file),
+				cut(existingBefore, 18_000),
+				affectedNumbers,
+				paths,
+				code,
+				spec,
+				patternsFrom(TEMPLATES),
+			);
+		} else {
+			rawBase = testsPrompt(plan, baseName(file), paths, code, spec, patternsFrom(TEMPLATES));
+		}
 		const base = work ? `${rawBase}\n\n${work.text}` : rawBase;
 		let prompt = base;
 		let best: string | null = null;
@@ -124,7 +166,10 @@ export function writeTests(path: string) {
 		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
 			if (!active()) return;
 			if (!(await ensurePaid(MAX_ATTEMPTS - attempt + 1))) return;
-			const reply = await askAgent(path, `Write the tests (try ${attempt} of ${MAX_ATTEMPTS})`, prompt, ["ssl-unit-test"], TOOL_LIMIT);
+			const turnTitle = useTargeted
+				? `Update affected tests (try ${attempt} of ${MAX_ATTEMPTS})`
+				: `Write the tests (try ${attempt} of ${MAX_ATTEMPTS})`;
+			const reply = await askAgent(path, turnTitle, prompt, ["ssl-unit-test"], TOOL_LIMIT);
 			if (!active()) return;
 			if (reply === null) {
 				problems = ["The agent did not finish its turn."];
