@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
 	canonicalMcpSignature,
 	customizationTemplate,
@@ -36,6 +36,8 @@ import {
 	type SkillItem,
 } from "../shared/agentCustomizations";
 import { withFrontMatter } from "../shared/frontMatter";
+import { hasControlChars } from "../shared/paths";
+import { STARTER_PACK_ITEMS, type StarterPackInstallResult } from "../shared/sslStarterPack";
 import { renameReplacing } from "./atomic";
 import { dirs, resolveDirs } from "./paths";
 import { Serial } from "./serial";
@@ -1641,4 +1643,321 @@ export class CustomizationsStore {
 			await atomicWriteText(trustFile, JSON.stringify(map, null, 2) + "\n", "private", this.userConfigDir());
 		});
 	}
+
+	/**
+	 * Installs the curated SSL Studio Starter Pack (skills, agents, commands, rules) into native
+	 * opencode storage (`~/.config/opencode/` for User or `<root>/.opencode/` for Workspace; ADR 0058).
+	 * Preflights every target for confinement and writability before writing; skips existing files by default.
+	 */
+	async installStarterPack(
+		scope: CustomizationScope,
+		opts?: { overwrite?: boolean; ids?: readonly string[] },
+	): Promise<StarterPackInstallResult> {
+		if (scope !== "user" && scope !== "workspace") {
+			throw new Error(`Invalid scope "${String(scope)}": expected "user" or "workspace".`);
+		}
+		const expectedRoot = this.getRoot();
+		if (scope === "workspace" && !expectedRoot) {
+			throw new Error("Open a workspace folder first to install the Starter Pack into Workspace scope.");
+		}
+		const overwrite = Boolean(opts?.overwrite);
+		const wantedIds = opts?.ids?.length ? new Set(opts.ids.map((s) => s.trim().toLowerCase()).filter(Boolean)) : null;
+		const items = wantedIds
+			? STARTER_PACK_ITEMS.filter(
+					(it) => wantedIds.has(it.id.toLowerCase()) || wantedIds.has(it.slug.toLowerCase()),
+				)
+			: [...STARTER_PACK_ITEMS];
+		if (!items.length) {
+			throw new Error("No matching Starter Pack items selected.");
+		}
+
+		const serialKey = `starter-pack:${scope}:${scope === "workspace" ? foldFor(expectedRoot!)(expectedRoot!) : "user"}`;
+		const written: string[] = [];
+		const skipped: string[] = [];
+		const access: FileAccess = scope === "user" ? "private" : "shared";
+
+		const assertParentDirWritable = (filePath: string) => {
+			let cur = resolve(dirname(filePath));
+			while (!existsSync(cur)) {
+				let lst: ReturnType<typeof lstatSync> | null = null;
+				try {
+					lst = lstatSync(cur);
+				} catch (e: any) {
+					if (e?.code === "EACCES" || e?.code === "EPERM" || e?.code === "ELOOP") {
+						throw new Error(`Cannot install Starter Pack: parent directory ${cur} is not accessible.`);
+					}
+					lst = null;
+				}
+				if (lst?.isSymbolicLink()) {
+					throw new Error(`Cannot install Starter Pack: parent directory ${cur} is a dangling symlink.`);
+				}
+				const parent = dirname(cur);
+				if (parent === cur) break;
+				cur = parent;
+			}
+			const existing = cur;
+			let st: ReturnType<typeof statSync>;
+			try {
+				st = statSync(existing);
+			} catch {
+				throw new Error(`Cannot write Starter Pack files: parent directory ${existing} is not accessible.`);
+			}
+			if (!st.isDirectory()) {
+				throw new Error(`Cannot install Starter Pack: ${existing} is not a directory.`);
+			}
+			if (process.platform !== "win32") {
+				try {
+					accessSync(existing, constants.W_OK | constants.X_OK);
+				} catch (e: any) {
+					if (e?.code === "EACCES" || e?.code === "EPERM" || e?.code === "EROFS") {
+						throw new Error(`Cannot write Starter Pack files in read-only directory ${existing}.`);
+					}
+					throw e;
+				}
+				if ((st.mode & 0o222) === 0) {
+					throw new Error(`Cannot write Starter Pack files in read-only directory ${existing}.`);
+				}
+			}
+		};
+
+		await fileSerial.run(serialKey, async () => {
+			if (scope === "workspace" && this.getRoot() !== expectedRoot) {
+				throw new Error("Workspace changed before Starter Pack installation could complete.");
+			}
+			// Resolve and validate the entire install plan inside the serialized lock before writing any file (DEF-2).
+			const plan = items.map((item) => {
+				const rawTarget = this.resolveCreatePath(item.kind, scope, item.slug, "opencode");
+				const dest = this.resolveAllowedPath(rawTarget);
+				return { item, dest };
+			});
+			const toWrite: { item: (typeof items)[number]; dest: ReturnType<CustomizationsStore["resolveAllowedPath"]> }[] = [];
+			const toSkip: string[] = [];
+			for (const entry of plan) {
+				const { dest } = entry;
+				this.assertWritable(dest.path, dest.scope, Boolean(dest.readonly));
+				let lst: ReturnType<typeof lstatSync> | null = null;
+				try {
+					lst = lstatSync(dest.path);
+				} catch {
+					lst = null;
+				}
+				if (lst?.isDirectory()) {
+					throw new Error(`Cannot install Starter Pack: ${dest.path} is a directory.`);
+				}
+				if (lst?.isSymbolicLink()) {
+					const target = resolveRealPath(dest.path, dest.path);
+					if (!isContainedWithin(dest.container, target, true)) {
+						throw new Error(`${dest.path} points outside its allowed customization folder.`);
+					}
+					let targetStat: ReturnType<typeof statSync> | null = null;
+					try {
+						targetStat = statSync(dest.path);
+					} catch {
+						targetStat = null;
+					}
+					if (targetStat?.isDirectory()) {
+						throw new Error(`Cannot install Starter Pack: ${dest.path} links to a directory.`);
+					}
+					if (!overwrite) {
+						// Existing symlinks (including dangling in-root symlinks) count as present and are never written through.
+						toSkip.push(dest.path);
+						continue;
+					}
+					if (!targetStat) {
+						throw new Error(`Cannot overwrite dangling symlink ${dest.path}. Remove it and try again.`);
+					}
+				} else if (lst && !lst.isFile()) {
+					throw new Error(`Cannot install Starter Pack: ${dest.path} is not a regular file.`);
+				} else if (!overwrite && lst) {
+					toSkip.push(dest.path);
+					continue;
+				}
+
+				const land = landing(dest.path);
+				this.assertWritable(land, dest.scope, Boolean(dest.readonly));
+				if (isOsReadOnly(land)) {
+					throw new Error(`${dest.path} is read-only, so it is not written over. Make the file writable and try again.`);
+				}
+				assertParentDirWritable(dest.path);
+				if (land !== dest.path) assertParentDirWritable(land);
+				toWrite.push(entry);
+			}
+
+			skipped.push(...toSkip);
+			for (const { item, dest } of toWrite) {
+				await atomicWriteText(dest.path, item.content, access, dest.container);
+				written.push(dest.path);
+			}
+		});
+
+		return {
+			scope,
+			written,
+			skipped,
+			total: items.length,
+		};
+	}
+
+	/**
+	 * Validates a user-selected `ssl-mcp-server` (or `ssl-style-guide`) checkout path and saves
+	 * it as `ssl-reference` in User scope (`~/.config/ssl-studio/mcp.json`, `allowTools: true`; ADR 0058).
+	 */
+	async configureSslMcpServer(rawPath: string): Promise<{
+		id: string;
+		command: string;
+		args: string[];
+		entryPath: string;
+		runtime: "node" | "bun";
+	}> {
+		const detected = detectSslMcpServerEntry(rawPath, this.getHome());
+		const id = "ssl-reference";
+		await this.saveMcpServer("user", {
+			id,
+			transport: "stdio",
+			command: detected.command,
+			args: detected.args,
+			disabled: false,
+			allowTools: true,
+		});
+		return {
+			id,
+			command: detected.command,
+			args: detected.args,
+			entryPath: detected.entryPath,
+			runtime: detected.runtime,
+		};
+	}
+}
+
+/**
+ * Validates a user-picked local directory (either `ssl-mcp-server` itself or a parent `ssl-style-guide`
+ * checkout) or entrypoint file and returns a safe stdio launch configuration (`node` for built `dist/index.js`,
+ * `bun run` for `bin/ssl-mcp-server.ts` or `src/index.ts`; ADR 0058). Never hardcodes local paths.
+ */
+export function detectSslMcpServerEntry(
+	rawPath: string,
+	homeDir: string = homedir(),
+): { command: string; args: string[]; entryPath: string; runtime: "node" | "bun"; serverDir: string } {
+	if (typeof rawPath !== "string" || !rawPath.trim()) {
+		throw new Error("Choose the folder where ssl-mcp-server is located.");
+	}
+	if (hasControlChars(rawPath) || /[\u0080-\u009f]/.test(rawPath)) {
+		throw new Error("Path contains invalid control characters.");
+	}
+	let cleaned = rawPath.trim().replace(/^(["'])(.*)\1$/, "$2").trim();
+	if (/^~[\\/]/.test(cleaned)) cleaned = join(homeDir, cleaned.slice(2));
+	else if (cleaned === "~") cleaned = homeDir;
+	if (!cleaned) {
+		throw new Error("Choose the folder where ssl-mcp-server is located.");
+	}
+	if (!isAbsolute(cleaned)) {
+		throw new Error("Enter an absolute folder or file path to ssl-mcp-server.");
+	}
+	if (hasOpencodeConfigMacro(cleaned)) {
+		throw new Error("Path contains an opencode config macro ({env:...} or {file:...}), which is not allowed.");
+	}
+	const abs = resolve(cleaned);
+	let st;
+	try {
+		st = statSync(abs);
+	} catch {
+		throw new Error(`Folder or file does not exist: ${cleaned}`);
+	}
+
+	const candidateDirs: { dir: string; childOf: string | null }[] = [];
+	if (st.isFile()) {
+		const base = basename(abs).toLowerCase();
+		const parent = dirname(abs);
+		let chosenDir: string;
+		if (base === "package.json") {
+			chosenDir = parent;
+		} else if (base === "index.js" && basename(parent).toLowerCase() === "dist") {
+			chosenDir = dirname(parent);
+		} else if (
+			(base === "index.ts" && basename(parent).toLowerCase() === "src") ||
+			(base === "ssl-mcp-server.ts" && basename(parent).toLowerCase() === "bin")
+		) {
+			chosenDir = dirname(parent);
+		} else {
+			throw new Error(
+				"Select the ssl-mcp-server folder (or its package.json, dist/index.js, bin/ssl-mcp-server.ts, or src/index.ts).",
+			);
+		}
+		if (!isContainedWithin(chosenDir, abs, true)) {
+			throw new Error("Selected file resolves outside its ssl-mcp-server directory.");
+		}
+		candidateDirs.push({ dir: chosenDir, childOf: null });
+	} else if (st.isDirectory()) {
+		candidateDirs.push({ dir: abs, childOf: null }, { dir: join(abs, "ssl-mcp-server"), childOf: abs });
+	} else {
+		throw new Error(`Not a folder or regular file: ${cleaned}`);
+	}
+
+	const entryCandidates: { rel: string[]; runtime: "node" | "bun"; command: string; argsFor: (p: string) => string[] }[] = [
+		{ rel: ["dist", "index.js"], runtime: "node", command: "node", argsFor: (p) => [p] },
+		{ rel: ["bin", "ssl-mcp-server.ts"], runtime: "bun", command: "bun", argsFor: (p) => ["run", p] },
+		{ rel: ["src", "index.ts"], runtime: "bun", command: "bun", argsFor: (p) => ["run", p] },
+	];
+
+	for (const { dir, childOf } of candidateDirs) {
+		if (!existsSync(dir)) continue;
+		try {
+			if (!statSync(dir).isDirectory()) continue;
+		} catch {
+			continue;
+		}
+		if (childOf && !isContainedWithin(childOf, dir, true)) continue;
+		const pkgPath = join(dir, "package.json");
+		const pkgRaw = readTextSafe(pkgPath, dir);
+		if (!pkgRaw) continue;
+		let pkg: Record<string, unknown>;
+		try {
+			const parsed = JSON.parse(pkgRaw.text);
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+			pkg = parsed as Record<string, unknown>;
+		} catch {
+			continue;
+		}
+		const pkgName = typeof pkg.name === "string" ? pkg.name.toLowerCase() : "";
+		const pkgDesc = typeof pkg.description === "string" ? pkg.description.toLowerCase() : "";
+		const hasMcpDep = Boolean(
+			pkg.dependencies &&
+				typeof pkg.dependencies === "object" &&
+				Object.keys(pkg.dependencies as Record<string, unknown>).some((k) => k.toLowerCase().includes("modelcontextprotocol")),
+		);
+		const hasSslMcpName = pkgName.includes("ssl-mcp") || pkgName.includes("ssl-reference") || pkgName.includes("starlims");
+		const hasStarlimsDesc =
+			pkgDesc.includes("starlims") ||
+			(pkgDesc.includes("ssl") && (pkgDesc.includes("mcp") || pkgDesc.includes("reference") || pkgDesc.includes("style")));
+		const looksLikeSslMcp = hasSslMcpName || (hasMcpDep && (pkgName.includes("ssl") || hasStarlimsDesc));
+		if (!looksLikeSslMcp) continue;
+
+		for (const cand of entryCandidates) {
+			const entry = join(dir, ...cand.rel);
+			if (!existsSync(entry) || !isContainedWithin(dir, entry, true)) continue;
+			try {
+				if (!statSync(entry).isFile()) continue;
+			} catch {
+				continue;
+			}
+			const realDir = resolveRealPath(dir, dir);
+			const realEntry = resolveRealPath(entry, entry);
+			if (!isContainedWithin(realDir, realEntry, true)) continue;
+			if (childOf && !isContainedWithin(resolveRealPath(childOf, childOf), realDir, true)) continue;
+			if (hasOpencodeConfigMacro(realDir) || hasOpencodeConfigMacro(realEntry)) {
+				throw new Error("Path contains an opencode config macro ({env:...} or {file:...}), which is not allowed.");
+			}
+			return {
+				command: cand.command,
+				args: cand.argsFor(realEntry),
+				entryPath: realEntry,
+				runtime: cand.runtime,
+				serverDir: realDir,
+			};
+		}
+	}
+
+	throw new Error(
+		"Could not find ssl-mcp-server in that folder. Select a local ssl-mcp-server directory (or ssl-style-guide checkout) containing package.json and dist/index.js, bin/ssl-mcp-server.ts, or src/index.ts.",
+	);
 }

@@ -2637,10 +2637,28 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			}
 			return removed;
 		},
+		customizationInstallStarterPack: async (scope, options) => {
+			const res = await customizations.installStarterPack(scope, options);
+			if (res.written.length > 0) {
+				await syncAgentConfig().catch(() => {});
+				await agent.reload().catch(() => {});
+				if (!disposed) host.emit("customizationsChanged", { scope });
+			}
+			return res;
+		},
 		mcpSave: async (scope, server) => {
 			await customizations.saveMcpServer(scope, server);
 			await syncAgentConfig();
 			if (!disposed) host.emit("customizationsChanged", { scope });
+		},
+		mcpSetupSslServer: async (dirPath) => {
+			const chosen = typeof dirPath === "string" && dirPath.trim() ? dirPath.trim() : await host.pick("folder");
+			if (!chosen) return { configured: false, cancelled: true };
+			const configured = await customizations.configureSslMcpServer(chosen);
+			await syncAgentConfig();
+			await agent.reload().catch(() => {});
+			if (!disposed) host.emit("customizationsChanged", { scope: "user" });
+			return { configured: true, ...configured };
 		},
 		mcpDelete: async (scope, id) => {
 			const removed = await customizations.deleteMcpServer(scope, id);

@@ -2,7 +2,9 @@
 // state, so the tests can run them against the recorded fake of opencode
 // (test/agentPanel.test.ts). store.ts, tidy.ts and Agent.tsx supply the
 // dialogs, the toasts and the backend.
+import type { AgentPermissionProfile } from "../../shared/agentCustomizations";
 import { scanFencedBlocks, wrapInCodeFence } from "../../shared/markdownFences";
+import { SSL_ESSENTIALS_GUARDRAIL } from "../../shared/sslStarterPack";
 
 export const errorText = (e: unknown) => String((e as { message?: unknown } | null)?.message ?? e);
 
@@ -142,13 +144,116 @@ function fenceLangFor(file: string): string {
 
 /**
  * A question as it is sent: the work it is for, then the question, then the
- * code it is about. The agent has no file tools here, and is told so.
+ * code it is about. Adapts tool/edit framing to the active persona's
+ * execution profile (`sandbox` default, `read-only`, or `interactive`; ADR 0058).
  */
-export function composeQuestion(question: string, code?: { file: string; label: string; code: string } | null, work?: string): string {
+export function composeQuestion(
+	question: string,
+	code?: { file: string; label: string; code: string } | null,
+	work?: string,
+	options?: { permissionProfile?: AgentPermissionProfile },
+): string {
+	const profile: AgentPermissionProfile = options?.permissionProfile ?? "sandbox";
 	const parts = [...(work ? [work, "", "THE QUESTION:"] : []), question];
 	if (code) parts.push("", `About this code from ${code.file}, ${code.label}:`, wrapInCodeFence(code.code, fenceLangFor(code.file)));
-	if (code || work) parts.push("", `You cannot read files in this session; answer from ${code && work ? "the code and the documents above" : code ? "the code above" : "the documents above"}.`);
+	if (profile === "read-only") {
+		parts.push(
+			"",
+			"You are in read-only mode in SSL Studio: you can read and search workspace files to verify facts, but you cannot edit files or run shell commands. When proposing edits, return one complete fenced code block or a single-file unified diff for Review diff.",
+		);
+	} else if (profile === "interactive") {
+		parts.push(
+			"",
+			"You are in interactive mode in SSL Studio: workspace read/search is available, and file edits or shell commands ask the user for approval first. Prefer minimal, targeted edits.",
+		);
+	} else if (code || work) {
+		parts.push(
+			"",
+			`You cannot read files in this session; answer from ${code && work ? "the code and the documents above" : code ? "the code above" : "the documents above"}.`,
+		);
+	}
 	return parts.join("\n");
+}
+
+/**
+ * Formats a non-sending repair prompt for ReviewView's "Fix with Agent" action (ADR 0058):
+ * lists failed checks, optional diagnostic detail notes, and the current proposed code block.
+ */
+export function buildReviewFixPrompt(input: {
+	title: string;
+	fileLabel?: string;
+	checks: readonly { label: string; ok: boolean | null; detail?: string }[];
+	proposed: string;
+	language?: string;
+	note?: string;
+	blocked?: string;
+	maxCodeChars?: number;
+}): string {
+	const failed = input.checks.filter((c) => c.ok === false);
+	const target = input.fileLabel?.trim() || input.title;
+	const maxChars = input.maxCodeChars ?? 6000;
+	const lang = input.language?.trim() || (input.fileLabel ? fenceLangFor(input.fileLabel) : "");
+	const trimmedCode = input.proposed.trim();
+	const snippet =
+		trimmedCode.length > maxChars
+			? `${trimmedCode.slice(0, maxChars)}\n/* … truncated (${trimmedCode.length - maxChars} chars omitted);`
+			: trimmedCode;
+	const lines: string[] = [
+		`Fix the failed checks from "${input.title}"${input.fileLabel ? ` on \`${input.fileLabel}\`` : ""} and return one clean updated ${lang ? `\`\`\`${lang}` : "fenced code"} block ready for Review diff:`,
+	];
+	if (input.blocked?.trim()) {
+		lines.push("", `Blocked reason: ${input.blocked.trim()}`);
+	}
+	if (failed.length) {
+		lines.push("", "Failed checks:");
+		for (const c of failed) {
+			lines.push(`- ${c.label}${c.detail ? `: ${c.detail}` : ""}`);
+		}
+	}
+	if (input.note?.trim()) {
+		lines.push("", "Diagnostic details:", input.note.trim());
+	}
+	if (snippet) {
+		lines.push("", `Current proposed text for ${target}:`, wrapInCodeFence(snippet, lang));
+	}
+	return lines.join("\n");
+}
+
+/** Pure Tidy prompt builder (shared by `tidy.ts` and unit tests with zero Monaco/DOM dependency; ADR 0058). */
+export function buildTidyPrompt(input: {
+	step: { skill: string; title: string; kind: "note" | "code" | "report" };
+	index: number;
+	fileRel: string;
+	noteRel: string;
+	text: string;
+	note: string | null;
+	found?: string;
+	workContext?: string;
+	baselineDiagnostics?: string;
+	skillFallback?: string;
+}): string {
+	const reply =
+		input.step.kind === "note"
+			? "Reply with the complete context note in one ```markdown block, and nothing else."
+			: input.step.kind === "code"
+				? "Reply with the whole file after this step's changes in one ```ssl block (or the single word UNCHANGED when nothing should change), then this step's change-log entry for the context note in one ```markdown block."
+				: "Reply with the verification report in one ```markdown block.";
+	return [
+		`Run step ${input.index + 1} of 6 of the SSL cleanup sequence (skill ${input.step.skill}) on the file below.`,
+		"You are inside SSL Studio. In this session you cannot read, search or write files: everything the step needs is below, and SSL Studio will save what you return after the user reviews it. Work only from this message.",
+		reply,
+		...(input.skillFallback ? ["", input.skillFallback] : []),
+		...(input.step.kind === "code" ? ["", SSL_ESSENTIALS_GUARDRAIL] : []),
+		"",
+		`FILE ${input.fileRel} (${input.text.split("\n").length} lines, complete):`,
+		"```ssl",
+		input.text,
+		"```",
+		...(input.baselineDiagnostics ? ["", input.baselineDiagnostics] : []),
+		...(input.note ? ["", `CONTEXT NOTE ${input.noteRel}:`, "```markdown", input.note, "```"] : []),
+		...(input.found ? ["", "CALLERS SSL Studio found (language server references, and a text search for the script name; scope: the open workspace):", "```", input.found, "```"] : []),
+		...(input.workContext ? ["", input.workContext] : []),
+	].join("\n");
 }
 
 /**

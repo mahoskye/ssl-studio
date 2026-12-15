@@ -291,8 +291,8 @@ mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => ({
 }));
 
 const { connect, disconnectForTest } = await import("../src/view/backend");
-const { closeReview, currentReviewSync, openReview, review } = await import("../src/view/editor/Review");
-const { session } = await import("../src/view/lsp/session");
+const { canShowFixWithAgent, closeReview, currentReviewSync, openReview, review } = await import("../src/view/editor/Review");
+const { clearUriDiagnostics, publishFindings, session } = await import("../src/view/lsp/session");
 const { canonical, documents, forgetKeptRecord, historyChanged, openFolder, setState, state, workspaceResetEpoch } = await import("../src/view/state");
 const { runCommand } = await import("../src/view/commands");
 const {
@@ -5193,5 +5193,216 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 		const slashIdx = agentSrc.indexOf("const applySlashCommand");
 		const slashBody = agentSrc.slice(slashIdx, slashIdx + 2400);
 		expect(slashBody.match(/sameWorkspaceSession\(startKey, startRoot, startReset\)/g)?.length).toBeGreaterThanOrEqual(2);
+	});
+
+	test("[ADR-0058][REQ-11][REQ-14][REQ-09] Tidy fallback + baseline LSP, live Diagnostics chip injection, reviewProposedEdit SSL/DS check + non-sending Fix with Agent", async () => {
+		const ws = makeWorkspace({ root: "/ws-adr58" });
+		const sslPath = "/ws-adr58/src/Calc.ssl";
+		const dsPath = "/ws-adr58/src/SampleQuery.ds";
+		const original = ":PROCEDURE Calc;\n\t:RETURN 1;\n:ENDPROC;\n";
+		const model = createFakeModel(original, "ssl", makeUri("file", sslPath));
+		const dsModel = createFakeModel("SELECT * FROM ORDERS WHERE ORDNO = ?sOrdNo?;", "ssl", makeUri("file", dsPath));
+		documents.set(canonical(sslPath), {
+			path: sslPath,
+			model: model as any,
+			savedVersion: model.getAlternativeVersionId(),
+			savedText: original,
+			mtime: 1,
+		});
+		documents.set(canonical(dsPath), {
+			path: dsPath,
+			model: dsModel as any,
+			savedVersion: dsModel.getAlternativeVersionId(),
+			savedText: dsModel.getValue(),
+			mtime: 1,
+		});
+		setState((s) => {
+			s.workspace = ws;
+			s.groups = [{ tabs: [canonical(sslPath), canonical(dsPath)], active: canonical(sslPath), preview: null }];
+			s.activeGroup = 0;
+		});
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.5.1" };
+			s.models = [{ providerID: "ollama", id: "qwen3:14b", name: "Qwen3", local: true, tools: true, variants: [] }];
+		});
+		flush();
+
+		const origAnalyze = session.analyze.bind(session);
+		const analyzeNames: string[] = [];
+		const askCalls: { prompt: string; opts: any }[] = [];
+		session.analyze = (async (text: string, name = "text.ssl") => {
+			analyzeNames.push(name);
+			if (text.includes("BadCall(")) {
+				return {
+					diagnostics: [{ line: 2, severity: 1, code: "direct_procedure_call", message: "Direct call BadCall" }],
+					symbols: [],
+					timedOut: false,
+				};
+			}
+			return {
+				diagnostics: [{ line: 2, severity: 2, code: "unused_variable", message: "Unused local sTmp" }],
+				symbols: [],
+				timedOut: false,
+			};
+		}) as any;
+
+		rpcHandler = (method, args) => {
+			if (method === "read") throw new Error("ENOENT");
+			if (method === "searchScan") return { hits: [], timedOut: false };
+			if (method === "agent" && args[0] === "skills") return []; // Starter Pack NOT installed in opencode yet!
+			if (method === "agent" && args[0] === "ask") {
+				const raw = Array.isArray(args[1]) ? args[1][0] : args[1];
+				const req = raw && typeof raw === "object" ? (raw as Record<string, any>) : { text: String(raw ?? "") };
+				askCalls.push({ prompt: String(req.text ?? ""), opts: req });
+				return { sessionID: "s-adr58", outcome: "succeeded", text: "```markdown\n# Tidy context\nMapped Calc.ssl.\n```" };
+			}
+			return null;
+		};
+
+		try {
+			// 1. Tidy Step 1 runs cleanly without ssl-tidy-context installed in opencode, injecting fallback + baseline LSP diagnostics!
+			startTidy();
+			await runStep(0);
+			flush();
+			expect(askCalls.length).toBe(1);
+			expect(askCalls[0]!.opts?.skills).toBeUndefined();
+			expect(askCalls[0]!.prompt).toContain("BUILT-IN STARTER SKILL (ssl-tidy-context)");
+			expect(askCalls[0]!.prompt).toContain("LIVE STARLIMS-LSP DIAGNOSTICS FOR src/Calc.ssl");
+			expect(askCalls[0]!.prompt).toContain("unused_variable");
+			closeReview();
+			resetTidy();
+
+			// 2. askAbout() injects live LSP errors/warnings (ignoring Info/Hint) with fix hints & sandbox profile framing
+			publishFindings(model as any, "starlims-lsp", [
+				{ line: 2, column: 2, endLine: 2, endColumn: 10, severity: 1, code: "direct_procedure_call", message: "Direct call Foo()" },
+				{ line: 3, column: 1, endLine: 3, endColumn: 8, severity: 3, code: "info_only", message: "Should be skipped" },
+			]);
+			flush();
+			await askAbout("Fix the errors in this file", false, false);
+			flush();
+			expect(askCalls.length).toBe(2);
+			expect(askCalls[1]!.prompt).toContain("LIVE STARLIMS-LSP DIAGNOSTICS FOR src/Calc.ssl");
+			expect(askCalls[1]!.prompt).toContain("direct_procedure_call");
+			expect(askCalls[1]!.prompt).toContain("DoProc");
+			expect(askCalls[1]!.prompt).not.toContain("info_only");
+			expect(askCalls[1]!.prompt).toContain("You cannot read files in this session; answer from the documents above.");
+			clearUriDiagnostics(model.uri.toString());
+
+			// 3. reviewProposedEdit validates proposed SSL with starlims-lsp and provides non-sending Fix with Agent handoff!
+			chooseHandler = (_p, buttons) => buttons[0] ?? null;
+			await reviewProposedEdit("```ssl\n:PROCEDURE Calc;\n\tBadCall();\n:ENDPROC;\n```", sslPath);
+			flush();
+			const rev = currentReviewSync();
+			expect(rev).not.toBeNull();
+			const sslCheck = rev!.checks?.find((c) => c.label === "No SSL errors");
+			expect(sslCheck?.ok).toBe(false);
+			expect(sslCheck?.detail).toContain("Direct call BadCall");
+			expect(rev!.note).toContain("DoProc");
+			expect(typeof rev!.onFixWithAgent).toBe("function");
+
+			const askCountBeforeFix = askCalls.length;
+			rev!.onFixWithAgent!(rev!.proposed);
+			flush();
+			// Fix with Agent drafts only — NEVER auto-sends or spends tokens!
+			expect(askCalls.length).toBe(askCountBeforeFix);
+			closeReview();
+
+			// 4. reviewProposedEdit on a .ds file passes the .ds filename to session.analyze (not hardcoded text.ssl)
+			analyzeNames.length = 0;
+			await reviewProposedEdit("```ssl\nSELECT * FROM ORDERS WHERE ORDNO = ?sOrdNo?;\n```", dsPath);
+			flush();
+			expect(analyzeNames).toContain("SampleQuery.ds");
+			closeReview();
+
+			// 5. DEF-3: Read-only folder review omits onFixWithAgent even when a unified diff patch ALSO fails,
+			// and canShowFixWithAgent hides the button whenever isReadOnly becomes true reactively!
+			setState((s) => {
+				s.workspace = makeWorkspace({
+					root: "/ws-adr58",
+					folders: [
+						{ path: "/ws-adr58", name: "Primary", primary: true },
+						{ path: "/ws-adr58/src", name: "SrcRO", primary: false, readOnly: true },
+					],
+				});
+			});
+			flush();
+			await reviewProposedEdit("```ssl\n:PROCEDURE Calc;\n\t:RETURN 2;\n:ENDPROC;\n```", sslPath);
+			flush();
+			const roRev = currentReviewSync();
+			expect(roRev?.blocked).toContain("read-only");
+			expect(roRev?.onFixWithAgent).toBeUndefined();
+			closeReview();
+
+			await reviewProposedEdit("```diff\n--- a/src/Calc.ssl\n+++ b/src/Calc.ssl\n@@ -99,1 +99,1 @@\n-MISSING\n+NEW\n```", sslPath);
+			flush();
+			const roDiffRev = currentReviewSync();
+			expect(roDiffRev?.blocked).toBeTruthy();
+			expect(roDiffRev?.onFixWithAgent).toBeUndefined();
+			closeReview();
+
+			const dummyFix = () => {};
+			expect(canShowFixWithAgent({ checks: [{ label: "No SSL errors", ok: false }], onFixWithAgent: dummyFix }, false)).toBe(true);
+			expect(canShowFixWithAgent({ checks: [{ label: "No SSL errors", ok: false }], onFixWithAgent: dummyFix }, true)).toBe(false);
+			expect(canShowFixWithAgent({ compare: { left: "A", right: "B" }, checks: [{ label: "Err", ok: false }], onFixWithAgent: dummyFix }, false)).toBe(false);
+
+			// 6. DEF-4: Hidden `.ssl-studio/*` and outside-workspace files NEVER leak diagnostics into Agent prompts;
+			// allowed non-SSL workspace docs get "LIVE DIAGNOSTICS FOR ..." (never falsely labeled STARLIMS-LSP).
+			setState((s) => {
+				s.workspace = ws;
+			});
+			const hiddenSettingsPath = "/ws-adr58/.ssl-studio/settings.json";
+			const outsidePath = "/outside-ws/Secret.ssl";
+			const docMdPath = "/ws-adr58/docs/Spec.md";
+			const hiddenModel = createFakeModel("{ bad json", "json", makeUri("file", hiddenSettingsPath));
+			const outsideModel = createFakeModel(":PROCEDURE Sec;\n:ENDPROC;\n", "ssl", makeUri("file", outsidePath));
+			const docMdModel = createFakeModel("# Spec\n", "markdown", makeUri("file", docMdPath));
+			documents.set(canonical(hiddenSettingsPath), { path: hiddenSettingsPath, model: hiddenModel as any, savedVersion: 1, savedText: "{ bad json", mtime: 1 });
+			documents.set(canonical(outsidePath), { path: outsidePath, model: outsideModel as any, savedVersion: 1, savedText: outsideModel.getValue(), mtime: 1 });
+			documents.set(canonical(docMdPath), { path: docMdPath, model: docMdModel as any, savedVersion: 1, savedText: "# Spec\n", mtime: 1 });
+			publishFindings(hiddenModel as any, "docs", [{ line: 1, column: 1, endLine: 1, endColumn: 5, severity: 1, code: "json", source: "docs", message: "SECRET_SETTINGS_ERROR" }]);
+			publishFindings(outsideModel as any, "starlims-lsp", [{ line: 1, column: 1, endLine: 1, endColumn: 5, severity: 1, code: "missing_semicolon", source: "starlims-lsp", message: "OUTSIDE_SECRET_ERROR" }]);
+			publishFindings(docMdModel as any, "docs", [{ line: 1, column: 1, endLine: 1, endColumn: 5, severity: 1, code: "table", source: "docs", message: "Overwide table cell" }]);
+
+			try {
+				setState((s) => {
+					s.groups = [{ tabs: [canonical(hiddenSettingsPath)], active: canonical(hiddenSettingsPath), preview: null }];
+				});
+				flush();
+				const beforeHidden = askCalls.length;
+				await askAbout("Check settings", false, false);
+				flush();
+				expect(askCalls.length).toBe(beforeHidden + 1);
+				expect(askCalls.at(-1)!.prompt).not.toContain("SECRET_SETTINGS_ERROR");
+
+				setState((s) => {
+					s.groups = [{ tabs: [canonical(outsidePath)], active: canonical(outsidePath), preview: null }];
+				});
+				flush();
+				const beforeOutside = askCalls.length;
+				await askAbout("Check outside", false, false);
+				flush();
+				expect(askCalls.length).toBe(beforeOutside + 1);
+				expect(askCalls.at(-1)!.prompt).not.toContain("OUTSIDE_SECRET_ERROR");
+
+				setState((s) => {
+					s.groups = [{ tabs: [canonical(docMdPath)], active: canonical(docMdPath), preview: null }];
+				});
+				flush();
+				const beforeMd = askCalls.length;
+				await askAbout("Check spec doc", false, false);
+				flush();
+				expect(askCalls.length).toBe(beforeMd + 1);
+				expect(askCalls.at(-1)!.prompt).toContain("LIVE DIAGNOSTICS FOR docs/Spec.md");
+				expect(askCalls.at(-1)!.prompt).toContain("Overwide table cell");
+				expect(askCalls.at(-1)!.prompt).not.toContain("STARLIMS-LSP");
+			} finally {
+				clearUriDiagnostics(hiddenModel.uri.toString());
+				clearUriDiagnostics(outsideModel.uri.toString());
+				clearUriDiagnostics(docMdModel.uri.toString());
+			}
+		} finally {
+			clearUriDiagnostics(model.uri.toString());
+			session.analyze = origAnalyze;
+		}
 	});
 });

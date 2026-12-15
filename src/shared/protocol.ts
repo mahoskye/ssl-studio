@@ -11,6 +11,7 @@ import type {
 	McpServerConfig,
 	SkillBundleAsset,
 } from "./agentCustomizations";
+import type { SslMcpSetupResult, StarterPackInstallResult } from "./sslStarterPack";
 import type { CsvTableConfig } from "./csvFormat";
 import type {
 	DebugBackendKind,
@@ -742,8 +743,12 @@ export interface BackendApi {
 	customizationReadAsset(assetPath: string): Promise<{ path: string; text: string }>;
 	/** Deletes a customization file (or skill folder when deleting a SKILL.md) inside an allowed directory. */
 	customizationDelete(path: string): Promise<boolean>;
+	/** Installs curated SSL Studio Starter Pack skills, agents, commands, and rules into User or Workspace opencode storage (ADR 0058). */
+	customizationInstallStarterPack(scope: CustomizationScope, options?: { overwrite?: boolean; ids?: string[] }): Promise<StarterPackInstallResult>;
 	/** Creates or updates an MCP server entry in User or Workspace `mcp.json`. */
 	mcpSave(scope: CustomizationScope, server: McpServerConfig): Promise<void>;
+	/** Picks (or accepts) a local `ssl-mcp-server` checkout and configures `ssl-reference` in User `mcp.json` (ADR 0058). */
+	mcpSetupSslServer(dirPath?: string): Promise<SslMcpSetupResult>;
 	/** Deletes an MCP server entry from User or Workspace `mcp.json`. */
 	mcpDelete(scope: CustomizationScope, id: string): Promise<boolean>;
 	/** Explicitly trusts or revokes trust for a workspace MCP server's SHA-256 fingerprint in User config. */

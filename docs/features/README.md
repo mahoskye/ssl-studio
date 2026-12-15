@@ -53,7 +53,7 @@ panels.
 | --- | --- | --- | --- |
 | `W1` | [Multi-Root](multi-root-workspaces.md) | `PASS (59/59)` | Multi-root workspaces, RO locks, multi-window (0056) |
 | `W1` | [Debugger & SQL](debugger-and-datasource-runner.md) | `PASS (77/77)` | Pluggable DAP, breakpoints, local SQL runner (0038, 0055) |
-| `W1` | [Settings & Themes](settings-themes-and-customizations.md) | `PASS (66/66)` | Layered settings, Style Profile, themes, agent config (0053) |
+| `W1` | [Settings & Themes](settings-themes-and-customizations.md) | `PASS (68/68)` | Layered settings, Style Profile, themes, starter pack (0053, 0058) |
 | `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | `PASS (61/61)` | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
 | `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | `PASS (76/76)` | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
 | `W2` | [Explorer & Files](explorer-and-workspace-files.md) | `PASS (68/68)` | File tree, watcher, atomic file ops, lossless moves (0009, 0021) |
@@ -87,11 +87,11 @@ below:
    `src/shared/{debugProtocol,sqlDataSource}.ts`, `src/view/debug/store.ts`,
    `src/view/panels/{Debug,DebugConsole}.tsx`, `src/view/editor/debugMarks.ts`,
    `src/view/settings/DebugSettingsSection.tsx`. ADRs: `0038`, `0055`.
-3. **`settings-themes-and-customizations`** (`docs/features/settings-themes-and-customizations.md` — **PASS 66/66**):
+3. **`settings-themes-and-customizations`** (`docs/features/settings-themes-and-customizations.md` — **PASS 68/68**):
    `src/bun/{settings,customizations}.ts`,
-   `src/shared/{settingsSchema,styleProfile,houseStyle,oklchTheme,contrast,fonts,agentCustomizations}.ts`,
+   `src/shared/{settingsSchema,styleProfile,houseStyle,oklchTheme,contrast,fonts,agentCustomizations,sslStarterPack}.ts`,
    `src/view/{Settings,StyleProfile}.tsx`, `src/view/settings/*`,
-   `src/view/themes/*`, `src/view/uiScale.ts`. ADRs: `0006`, `0027`, `0039`, `0041`, `0053`, `0054`.
+   `src/view/themes/*`, `src/view/uiScale.ts`. ADRs: `0006`, `0027`, `0039`, `0041`, `0053`, `0054`, `0058`.
 4. **`shell-chrome-menus-and-navigation`** (`docs/features/shell-chrome-menus-and-navigation.md` — **PASS 61/61**):
    `src/bun/{index,web,window,backend}.ts` (shell chrome/recent),
    `src/shared/{menuBar,contextMenu,statusBar,quickPrefix,navHistory,tabOrder,middleClickGuard,viewModes}.ts`,
@@ -142,13 +142,13 @@ below:
     ADRs: `0002`, `0003`, `0011`, `0032`.
 14. **`planning-mode-and-flowcharts`** (`docs/features/planning-mode-and-flowcharts.md` — **PASS 69/69**):
     `src/shared/planSummary.ts`, `src/view/plan/*`, `Palette.tsx` (plan shapes).
-    ADRs: `0005`, `0011`, `0032`, `0033`.
+    ADRs: `0005`, `0011`, `0032`, `0033`, `0058`.
 
 ### Wave 4 — Agent, Diagnostics, Reference & Terminal
 15. **`agent-integration-and-tidy`** (`docs/features/agent-integration-and-tidy.md` — **PASS 66/66**):
     `src/bun/{agent,agentRuntime,agentThreads,tools,frames}.ts`,
-    `src/shared/agentModels.ts`, `src/view/agent/*`.
-    ADRs: `0004`, `0013`, `0052`, `0053`, `0056`.
+    `src/shared/{agentModels,sslStarterPack}.ts`, `src/view/agent/*`.
+    ADRs: `0004`, `0013`, `0052`, `0053`, `0056`, `0057`, `0058`.
 16. **`health-problems-and-output`** (`docs/features/health-problems-and-output.md` — **PASS 65/65**):
     `src/shared/{outline,outputChannels,jsonCheck,xmlCheck}.ts`,
     `src/view/panels/{Health,healthModel,Problems,problemsModel,Output,Objects}.*`.

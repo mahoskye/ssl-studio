@@ -23,10 +23,11 @@ import {
 	type SkillBundleAsset,
 } from "../../shared/agentCustomizations";
 import type { AgentRuntimeAgentInfo, AgentRuntimeCommandInfo, Workspace } from "../../shared/protocol";
+import { summarizeStarterPackInstall } from "../../shared/sslStarterPack";
 import { agent as agentStore } from "../agent/store";
-import { backend, on } from "../backend";
+import { backend, inApp, on } from "../backend";
 import { onOpenCustomizations, openSettings, type CustomizationsTab } from "../commands";
-import { ask, choose } from "../dialogs";
+import { ask, choose, quickPick } from "../dialogs";
 import { closeComparison, closeReplaceableReview } from "../editor/Review";
 import { Icon, type IconName } from "../Icon";
 import { Modal } from "../modal";
@@ -54,6 +55,156 @@ export function isCustomizationTargetReadOnly(kind: CustomizationKind | "mcp", w
 						? joinUnder(ws.root, ".opencode", "commands")
 						: joinUnder(ws.root, ".opencode", "rules");
 	return isPathReadOnly(subPath, ws);
+}
+
+/** True when installing the Starter Pack into Workspace `.opencode/` is blocked by missing workspace, Primary RO, or any nested RO `.opencode/*` folder (ADR 0058). */
+/**
+ * Interactive Starter Pack QuickPick & installation flow used by `CustomizationsView` (ADR 0058).
+ * Guards workspace switches, nested read-only `.opencode`, overwrite confirmation, and post-await disposal.
+ */
+export async function runStarterPackInstallFlow(deps: {
+	snapshotData: AgentCustomizationsSnapshot | null;
+	isDisposed: () => boolean;
+	reload: () => Promise<void>;
+	setBusy: (busy: boolean) => void;
+}): Promise<boolean> {
+	const startEpoch = workspaceResetEpoch();
+	const startWs = snapshot(state).workspace;
+	const startWsKey = workspaceKey(startWs);
+	const canWriteWs = Boolean(startWs) && !isStarterPackWorkspaceReadOnly(startWs);
+	const userSummary = summarizeStarterPackInstall(deps.snapshotData, "user");
+	const wsSummary = startWs ? summarizeStarterPackInstall(deps.snapshotData, "workspace") : null;
+	type ActionId = "user-missing" | "workspace-missing" | "user-overwrite" | "workspace-overwrite";
+	const picked = await quickPick<ActionId>({
+		title: "SSL Studio Starter Pack (12 skills · 5 agents · 8 commands · 3 rules)",
+		placeholder: "Choose where to install or update the STARLIMS 12 Starter Pack…",
+		items: [
+			{
+				label: "Install missing items to User (~/.config/opencode/)",
+				value: "user-missing",
+				icon: "sparkle",
+				badge: { text: "Recommended", tone: "active" },
+				detail: `${userSummary.installed}/${userSummary.total} installed in User · preserves existing files`,
+			},
+			...(canWriteWs && wsSummary
+				? [
+						{
+							label: "Install missing items to Workspace (.opencode/)",
+							value: "workspace-missing" as const,
+							icon: "folder" as const,
+							detail: `${wsSummary.installed}/${wsSummary.total} installed in Workspace · shares with this repo, skips existing files`,
+						},
+					]
+				: []),
+			{
+				label: "Update / overwrite all Starter Pack files in User (~/.config/opencode/)",
+				value: "user-overwrite",
+				icon: "sync",
+				divide: true,
+				detail: "Replaces existing Starter Pack files in User scope with the latest built-in versions",
+			},
+			...(canWriteWs
+				? [
+						{
+							label: "Update / overwrite all Starter Pack files in Workspace (.opencode/)",
+							value: "workspace-overwrite" as const,
+							icon: "sync" as const,
+							detail: "Replaces existing Starter Pack files in Workspace .opencode/ with the latest built-in versions",
+						},
+					]
+				: []),
+		],
+	});
+	if (!picked || deps.isDisposed()) return false;
+	const scope: CustomizationScope = picked.startsWith("workspace") ? "workspace" : "user";
+	const overwrite = picked.endsWith("overwrite");
+	if (overwrite) {
+		const CONFIRM = "Overwrite Starter Pack";
+		const confirmed = await choose(
+			`Overwrite all ${userSummary.total} SSL Studio Starter Pack files in ${scope === "workspace" ? "Workspace (.opencode/)" : "User (~/.config/opencode/)"}? Any local edits to those starter files will be replaced.`,
+			[CONFIRM],
+			{ danger: CONFIRM },
+		);
+		if (confirmed !== CONFIRM || deps.isDisposed()) return false;
+	}
+	if (scope === "workspace") {
+		const liveWs = snapshot(state).workspace;
+		if (workspaceResetEpoch() !== startEpoch || workspaceKey(liveWs) !== startWsKey) {
+			notify("Workspace changed — Starter Pack installation cancelled.");
+			return false;
+		}
+		if (isStarterPackWorkspaceReadOnly(liveWs)) {
+			notify("Workspace .opencode folder is read-only — unlock it or install to User scope instead.", "error");
+			return false;
+		}
+	}
+	deps.setBusy(true);
+	try {
+		const res = await backend.customizationInstallStarterPack(scope, { overwrite });
+		if (deps.isDisposed()) return false;
+		if (scope === "workspace" && (workspaceResetEpoch() !== startEpoch || workspaceKey(snapshot(state).workspace) !== startWsKey)) return false;
+		bumpCustomizationsVersion();
+		await deps.reload();
+		if (deps.isDisposed()) return false;
+		const targetLabel = scope === "workspace" ? ".opencode/" : "~/.config/opencode/";
+		notify(
+			res.written.length > 0
+				? `Installed ${res.written.length} Starter Pack ${res.written.length === 1 ? "file" : "files"} in ${targetLabel}${res.skipped.length ? ` (${res.skipped.length} existing kept)` : ""}.`
+				: `All ${res.total} Starter Pack files are already present in ${targetLabel}.`,
+		);
+		return true;
+	} catch (e: any) {
+		if (!deps.isDisposed()) notify(`Could not install Starter Pack: ${String(e?.message ?? e)}`, "error");
+		return false;
+	} finally {
+		if (!deps.isDisposed()) deps.setBusy(false);
+	}
+}
+
+/**
+ * Interactive local `ssl-mcp-server` setup flow used by `CustomizationsView` (ADR 0058).
+ * Prompts for a local path in browser host, uses native folder picker in desktop app, and guards disposal.
+ */
+export async function runSslMcpSetupFlow(deps: {
+	inAppHost: boolean;
+	isDisposed: () => boolean;
+	reload: () => Promise<void>;
+	setBusy: (busy: boolean) => void;
+}): Promise<boolean> {
+	let chosenPath: string | undefined;
+	if (!deps.inAppHost) {
+		const entered = await ask(
+			"Enter the local folder path to ssl-mcp-server (or an ssl-style-guide checkout) to connect in User mcp.json:",
+			"",
+		);
+		if (!entered || !entered.trim() || deps.isDisposed()) return false;
+		chosenPath = entered.trim();
+	}
+	deps.setBusy(true);
+	try {
+		const res = await backend.mcpSetupSslServer(chosenPath);
+		if (deps.isDisposed() || !res.configured) return false;
+		bumpCustomizationsVersion();
+		await deps.reload();
+		if (deps.isDisposed()) return false;
+		notify(`Connected "${res.id}" MCP server (${res.runtime}) in User ~/.config/ssl-studio/mcp.json.`);
+		return true;
+	} catch (e: any) {
+		if (!deps.isDisposed()) notify(`Could not connect ssl-mcp-server: ${String(e?.message ?? e)}`, "error");
+		return false;
+	} finally {
+		if (!deps.isDisposed()) deps.setBusy(false);
+	}
+}
+
+export function isStarterPackWorkspaceReadOnly(ws: Workspace | null): boolean {
+	if (!ws) return true;
+	return (
+		isCustomizationTargetReadOnly("skill", ws) ||
+		isCustomizationTargetReadOnly("agent", ws) ||
+		isCustomizationTargetReadOnly("prompt", ws) ||
+		isCustomizationTargetReadOnly("instruction", ws)
+	);
 }
 
 /** True when the MCP form's target file (existing `sourceFile` such as `.mcp.json` or new `.ssl-studio/mcp.json`) is read-only (N-2). */
@@ -274,6 +425,8 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 	const [runtimeSkills, setRuntimeSkills] = createSignal<RuntimeSkillEntry[]>([]);
 	const [runtimeCommands, setRuntimeCommands] = createSignal<AgentRuntimeCommandInfo[]>([]);
 	const [reloadingOpencode, setReloadingOpencode] = createSignal(false);
+	const [installingStarter, setInstallingStarter] = createSignal(false);
+	const [configuringSslMcp, setConfiguringSslMcp] = createSignal(false);
 	let loadSeq = 0;
 	let drawerSeq = 0;
 	let disposed = false;
@@ -343,6 +496,31 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 		} finally {
 			if (!disposed) setReloadingOpencode(false);
 		}
+	};
+
+	const starterStatus = createMemo(() => {
+		const sf = scopeFilter();
+		return summarizeStarterPackInstall(data(), sf === "all" ? undefined : sf);
+	});
+
+	const openStarterPackMenu = async () => {
+		if (installingStarter()) return;
+		await runStarterPackInstallFlow({
+			snapshotData: data(),
+			isDisposed: () => disposed,
+			reload: load,
+			setBusy: setInstallingStarter,
+		});
+	};
+
+	const setupSslMcpServer = async () => {
+		if (configuringSslMcp()) return;
+		await runSslMcpSetupFlow({
+			inAppHost: inApp,
+			isDisposed: () => disposed,
+			reload: load,
+			setBusy: setConfiguringSslMcp,
+		});
 	};
 
 	let prevWorkspaceKey = workspaceKey(snapshot(state).workspace) ?? "";
@@ -886,6 +1064,22 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 					))}
 				</div>
 				<div class="cust-top-actions">
+					<button
+						type="button"
+						class="settings-icon-action"
+						disabled={installingStarter()}
+						title="Install or update the curated STARLIMS 12 SSL Starter Pack (12 skills, 5 agents, 8 commands, 3 rules)"
+						onClick={() => void openStarterPackMenu()}
+					>
+						<Icon name="sparkle" />
+						<span>
+							{installingStarter()
+								? "Installing…"
+								: starterStatus().missing > 0
+									? `Starter Pack (${starterStatus().installed}/${starterStatus().total})`
+									: "Starter Pack"}
+						</span>
+					</button>
 					<Show when={agentStore.status.state === "ready"}>
 						<button
 							type="button"
@@ -980,10 +1174,21 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 							</button>
 						</Show>
 						<Show when={activeTab() === "mcp"}>
-							<button type="button" class="primary" disabled={createBlockedFor("mcp")} title={createBlockedFor("mcp") ? "Workspace MCP folder is read-only — unlock it or switch to User scope" : undefined} onClick={openNewMcpForm}>
-								<Icon name="add" />
-								<span>Add MCP Server…</span>
-							</button>
+							<div class="cust-section-acts">
+								<button
+									type="button"
+									disabled={configuringSslMcp()}
+									title="Connect a local ssl-mcp-server checkout (or ssl-style-guide folder) to User ~/.config/ssl-studio/mcp.json"
+									onClick={() => void setupSslMcpServer()}
+								>
+									<Icon name="plug" />
+									<span>{configuringSslMcp() ? "Connecting…" : "Connect ssl-mcp-server…"}</span>
+								</button>
+								<button type="button" class="primary" disabled={createBlockedFor("mcp")} title={createBlockedFor("mcp") ? "Workspace MCP folder is read-only — unlock it or switch to User scope" : undefined} onClick={openNewMcpForm}>
+									<Icon name="add" />
+									<span>Add MCP Server…</span>
+								</button>
+							</div>
 						</Show>
 					</div>
 

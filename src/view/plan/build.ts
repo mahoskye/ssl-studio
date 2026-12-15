@@ -9,6 +9,7 @@ import { nodeDocsOf, type Plan } from "./model";
 import { isLocalModelRef } from "../../shared/agentModels";
 import { languageFor } from "../../shared/languages";
 import { hasControlChars } from "../../shared/paths";
+import { diagnosticFixHint, SSL_ESSENTIALS_GUARDRAIL } from "../../shared/sslStarterPack";
 
 /** `kept`: already built, and the chart has not touched it. It is never sent to the agent or reprinted. */
 export type UnitStatus = "pending" | "running" | "passed" | "stuck" | "skipped" | "kept";
@@ -356,7 +357,12 @@ export function judgeUnit(j: Judged): string[] {
 	const was = count(j.before);
 	const added = new Set<string>();
 	for (const [code, n] of count(j.after)) if (n > (was.get(code) ?? 0)) added.add(code);
-	for (const f of j.after) if (f.severity <= 2 && added.has(f.code ?? "?")) problems.push(`Line ${f.line}: ${f.code ?? "finding"}: ${f.message}`);
+	for (const f of j.after) {
+		if (f.severity <= 2 && added.has(f.code ?? "?")) {
+			const hint = diagnosticFixHint(f.code);
+			problems.push(`Line ${f.line}: ${f.code ?? "finding"}: ${f.message}${hint ? ` (Hint: ${hint})` : ""}`);
+		}
+	}
 	const name = j.unit.name.toLowerCase();
 	if (j.existing.some((s) => s.name.toLowerCase() === name)) problems.push(`${j.unit.name} already exists in this script.`);
 	const found = j.symbols.find((s) => s.name.toLowerCase() === name);
@@ -695,7 +701,7 @@ export function patternsFrom(templates: { label: string; group: string; body: ()
 		.join("\n");
 }
 
-export function unitPrompt(plan: Plan, spec: string, unit: BuildUnit, built: BuildUnit[], callable: string, patterns = "", changing = ""): string {
+export function unitPrompt(plan: Plan, spec: string, unit: BuildUnit, built: BuildUnit[], callable: string, patterns = "", changing = "", skillGuidance = ""): string {
 	const nodes = plan.nodes.filter((n) => unit.nodes?.includes(n.id));
 	const refDocs = [...new Set(nodes.flatMap((n) => nodeDocsOf(n)))];
 	const decided = decisionsOf(plan).filter((d) => typeof d.answer === "string" && d.answer.trim());
@@ -704,6 +710,9 @@ export function unitPrompt(plan: Plan, spec: string, unit: BuildUnit, built: Bui
 		NO_TOOLS,
 		`Write the SSL procedure ${unit.name} from the spec, following the skill ssl-new-procedure. It must really do each step below: no placeholder, no commented-out call, no "implement this later". Call only what exists below or what the spec says will be built. If you need a fact only the user knows, do not guess: reply with a block between lines <<<QUESTIONS and >>>QUESTIONS holding a JSON list of {"question":"..."}.`,
 		"Otherwise reply with that procedure only, its doc comment included, in one ```ssl block. Do not reprint other procedures.",
+		...(skillGuidance ? ["", skillGuidance] : []),
+		"",
+		SSL_ESSENTIALS_GUARDRAIL,
 		"",
 		"THE UNIT:",
 		JSON.stringify({ name: unit.name, script: unit.script, parameters: unit.parameters, calls: unit.calls }),

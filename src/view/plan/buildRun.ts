@@ -17,6 +17,7 @@ import { catalogsKeptFor, workPrompt } from "../projectDocs";
 import { applyText, canonical, documents, historyChanged, isPathReadOnly, isPrimaryReadOnly, notify, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { joinPath, relativeTo } from "../../shared/paths";
 import { TEMPLATES } from "../../shared/houseStyle";
+import { fallbackSkillPrompt } from "../../shared/sslStarterPack";
 import { hashText, planHash, planHashMatches, specHash } from "./assist";
 import { assembleScript, bannerFor, cutShort, DEFAULT_TOKEN_BUDGET, givenFromAccepted, giveTo, isGiven, judgeUnit, MAX_ATTEMPTS, mendRun, modelIsLocal, newRun, nextCostBudget, nextStep, overBudget, patternsFrom, procedureSpans, procedureText, questionIn, raiseBudget, readCostBudget, readSpecFile, requeueRunning, requiredCalls, retryPrompt, reviewPrompt, reviewStale, runFileName, sameText, scopeRunUnits, scriptOf, scriptProblem, settleAccepted, shownOf, spentUp, stillShown, takeBack, takenBack, textPrint, unbudgeted, unbuiltNodes, unitPrompt, unitsToReview, unwritableUnit, type BuildRun, type BuildScope, type BuildUnit, type Edge } from "./build";
 import { builtFrom, builtOf, changeText, classifyUnits, nodePrints, recordBuilt, settleBuilt } from "./built";
@@ -268,7 +269,7 @@ const modelNow = () => snapshot(state).settings.agentModel || currentModelNow();
 /** Whether this build's next turn would go to a model that may cost money, with no cost budget agreed to (`unbudgeted`). */
 const noBudgetFor = (run: BuildRun) => unbudgeted(run, snapshot(agent).models, modelNow(), snapshot(state).settings.agentOwnModels);
 
-async function buildUnit(path: string, root: string, runEpoch: number, startWs: string | null, startResetEpoch: number, plan: Plan, spec: string, run: BuildRun, unit: BuildUnit, callable: string, skills: string[]) {
+async function buildUnit(path: string, root: string, runEpoch: number, startWs: string | null, startResetEpoch: number, plan: Plan, spec: string, run: BuildRun, unit: BuildUnit, callable: string, skills: string[], skillGuidance = "") {
 	const active = () =>
 		runEpoch === currentAssistEpoch() &&
 		snapshot(state).workspace?.root === root &&
@@ -296,7 +297,7 @@ async function buildUnit(path: string, root: string, runEpoch: number, startWs: 
 	const ticketKey = (typeof plan.ticket === "string" && plan.ticket.trim()) || ticketForFile(docs(), path, root);
 	const work = ticketKey ? await workPrompt(ticketKey, { specs: false, plans: false }).catch(() => null) : null;
 	if (!active()) return;
-	const rawBase = unitPrompt(plan, spec, unit, known, callable, patternsFrom(TEMPLATES), current ? changeText(plan, unit, current) : "");
+	const rawBase = unitPrompt(plan, spec, unit, known, callable, patternsFrom(TEMPLATES), current ? changeText(plan, unit, current) : "", skillGuidance);
 	const base = work ? `${rawBase}\n\n${work.text}` : rawBase;
 	const units = run.units;
 	let prompt = base;
@@ -593,9 +594,17 @@ export function startBuild(path: string, scope?: BuildScope) {
 		};
 		stopping.delete(path);
 		run.status = "running";
-		const skills = ((await backend.agent("skills", []).catch(() => [])) as { id: string }[]).map((s) => s.id);
+		const rawSkills = await backend.agent("skills", []).catch(() => []);
 		if (!active()) return;
-		if (!skills.includes("ssl-new-procedure")) return notify("The style guide's ssl-new-procedure skill is not installed, and building needs it.", "error");
+		const skills = Array.isArray(rawSkills)
+			? rawSkills.map((s) => (s as { id?: string } | null)?.id ?? "").filter(Boolean)
+			: [];
+		const hasProcSkill = skills.some((s) => s.toLowerCase() === "ssl-new-procedure");
+		const unitSkills = hasProcSkill ? ["ssl-new-procedure"] : [];
+		const unitSkillFallback = hasProcSkill ? "" : (fallbackSkillPrompt("ssl-new-procedure") ?? "");
+		if (!hasProcSkill) {
+			notify("Using built-in ssl-new-procedure guidance (install the SSL Starter Pack in Customizations to customize it).");
+		}
 		updateAssist(path, { progress: "Surveying the workspace…" });
 		const callable = await survey(plan);
 		if (!active()) return;
@@ -623,7 +632,7 @@ export function startBuild(path: string, scope?: BuildScope) {
 			}
 			const unit = next.unit;
 			try {
-				await buildUnit(path, root, runEpoch, startWs, startResetEpoch, plan, spec, run, unit, callable, ["ssl-new-procedure"]);
+				await buildUnit(path, root, runEpoch, startWs, startResetEpoch, plan, spec, run, unit, callable, unitSkills, unitSkillFallback);
 			} catch (e: any) {
 				if (!active()) return;
 				// A unit is marked as being built before its first turn. When building it threw (the language server

@@ -14,6 +14,7 @@ import { catalogsKeptFor, workPrompt } from "../projectDocs";
 import { applyText, canonical, documents, historyChanged, isPathReadOnly, notify, openFile, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { baseName, joinPath } from "../../shared/paths";
 import { TEMPLATES } from "../../shared/houseStyle";
+import { diagnosticFixHint, fallbackSkillPrompt } from "../../shared/sslStarterPack";
 import { MAX_ATTEMPTS, modelIsLocal, patternsFrom, placeholderIn, procedureText, retryPrompt, sameText, scriptProblem } from "./build";
 import { affectedPathsForNodes, builtOf, changesSince, MAX_PATHS, pathsMissing, planPaths, recordTests, targetedTestsPrompt, testsPrompt } from "./built";
 import { driftFor, readingOf, resolvePlanScriptPath } from "./drift";
@@ -58,7 +59,12 @@ async function codeUnderTest(
 
 function problemsIn(code: string | null, reading: Awaited<ReturnType<typeof read>> | null, count: number): string[] {
 	if (!code || !reading) return ["Your reply had no ```ssl block, so nothing was written."];
-	const problems = reading.findings.filter((f) => f.severity <= 2).map((f) => `Line ${f.line}: ${f.code ?? "finding"}: ${f.message}`);
+	const problems = reading.findings
+		.filter((f) => f.severity <= 2)
+		.map((f) => {
+			const hint = diagnosticFixHint(f.code);
+			return `Line ${f.line}: ${f.code ?? "finding"}: ${f.message}${hint ? ` (Hint: ${hint})` : ""}`;
+		});
 	const placeholder = placeholderIn(code);
 	if (placeholder) problems.push(`This is a placeholder, not a test: ${placeholder}`);
 	if (!reading.symbols.some((s) => s.name.toLowerCase() === "runtests")) problems.push("The script has no RunTests procedure.");
@@ -118,9 +124,17 @@ function runTestsWrite(path: string, targeted: boolean, explicitNodeIds?: readon
 		if (!active()) return;
 		const opencode = snapshot(agent).status;
 		if (opencode.state !== "ready") return notify(opencode.message || "opencode is not ready, so tests cannot be written.", "error");
-		const skills = ((await backend.agent("skills", []).catch(() => [])) as { id: string }[]).map((s) => s.id);
+		const rawSkills = await backend.agent("skills", []).catch(() => []);
 		if (!active()) return;
-		if (!skills.includes("ssl-unit-test")) return notify("The style guide's ssl-unit-test skill is not installed, and writing the tests needs it.", "error");
+		const skills = Array.isArray(rawSkills)
+			? rawSkills.map((s) => (s as { id?: string } | null)?.id ?? "").filter(Boolean)
+			: [];
+		const hasTestSkill = skills.some((s) => s.toLowerCase() === "ssl-unit-test");
+		const testSkills = hasTestSkill ? ["ssl-unit-test"] : [];
+		const testSkillFallback = hasTestSkill ? "" : (fallbackSkillPrompt("ssl-unit-test") ?? "");
+		if (!hasTestSkill) {
+			notify("Using built-in ssl-unit-test guidance (install the SSL Starter Pack in Customizations to customize it).");
+		}
 		const ensurePaid = createPaidTurnGuard(useTargeted ? "Update affected tests" : "Write tests", MAX_ATTEMPTS, active);
 		if (!(await ensurePaid(MAX_ATTEMPTS))) return;
 		updateAssist(path, { progress: "Reading the code under test…" });
@@ -154,9 +168,10 @@ function runTestsWrite(path: string, targeted: boolean, explicitNodeIds?: readon
 				code,
 				spec,
 				patternsFrom(TEMPLATES),
+				testSkillFallback,
 			);
 		} else {
-			rawBase = testsPrompt(plan, baseName(file), paths, code, spec, patternsFrom(TEMPLATES));
+			rawBase = testsPrompt(plan, baseName(file), paths, code, spec, patternsFrom(TEMPLATES), testSkillFallback);
 		}
 		const base = work ? `${rawBase}\n\n${work.text}` : rawBase;
 		let prompt = base;
@@ -169,7 +184,7 @@ function runTestsWrite(path: string, targeted: boolean, explicitNodeIds?: readon
 			const turnTitle = useTargeted
 				? `Update affected tests (try ${attempt} of ${MAX_ATTEMPTS})`
 				: `Write the tests (try ${attempt} of ${MAX_ATTEMPTS})`;
-			const reply = await askAgent(path, turnTitle, prompt, ["ssl-unit-test"], TOOL_LIMIT);
+			const reply = await askAgent(path, turnTitle, prompt, testSkills, TOOL_LIMIT);
 			if (!active()) return;
 			if (reply === null) {
 				problems = ["The agent did not finish its turn."];
@@ -216,6 +231,9 @@ function runTestsWrite(path: string, targeted: boolean, explicitNodeIds?: readon
 				await offer(final, true);
 			};
 			const fullTarget = joinPath(root, file);
+			const reviewNote = problems.length
+				? `The agent did not get these right in ${MAX_ATTEMPTS} tries:\n\n${problems.map((p) => `- ${p}`).join("\n")}`
+				: undefined;
 			const opened = openReview({
 				title: `Tests: ${file}`,
 				path: fullTarget,
@@ -223,8 +241,21 @@ function runTestsWrite(path: string, targeted: boolean, explicitNodeIds?: readon
 				proposed: text,
 				language: "ssl",
 				checks,
-				note: problems.length ? `The agent did not get these right in ${MAX_ATTEMPTS} tries:\n\n${problems.map((p) => `- ${p}`).join("\n")}` : undefined,
+				note: reviewNote,
 				acceptLabel: existing === null ? "Accept and create the file" : "Accept into the editor",
+				onFixWithAgent: (editedProposed) => {
+					void import("../agent/Agent").then((m) =>
+						m.draftFixWithAgent({
+							path: fullTarget,
+							title: `Tests: ${file}`,
+							checks,
+							proposed: editedProposed,
+							language: "ssl",
+							note: reviewNote,
+							attachPath: existing !== null,
+						}),
+					);
+				},
 				onAccept: async (final) => {
 					if (!active()) return;
 					const full = joinPath(root, file);

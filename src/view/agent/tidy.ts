@@ -9,15 +9,16 @@
 import { createStore, snapshot } from "solid-js";
 import { localDay } from "../../shared/dates";
 import { scanFencedBlocks, stripFencedBlocks } from "../../shared/markdownFences";
+import { fallbackSkillPrompt, formatDiagnosticsForPrompt } from "../../shared/sslStarterPack";
 import { backend } from "../backend";
 import { closeReview, currentReviewSync, openReview, type Check, type Review } from "../editor/Review";
 import { monaco } from "../editor/monaco";
 import { codeOnly } from "../editor/textmate";
-import { session } from "../lsp/session";
+import { diagnostics as lspDiagnostics, session } from "../lsp/session";
 import { applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, keepTab, log, notify, onWorkspaceFullReset, relativeInWorkspace, save, setState, state, workspaceResetEpoch } from "../state";
 import { isAllowedContextPath } from "../plan/assist";
 import { agent, ask, interrupt, safely } from "./store";
-import type { StepState } from "./logic";
+import { buildTidyPrompt, type StepState } from "./logic";
 import { baseName, isInside, joinPath, relativeTo } from "../../shared/paths";
 import type { Workspace } from "../../shared/protocol";
 import { ticketForFile } from "../../shared/workContext";
@@ -376,27 +377,30 @@ async function callers(path: string, model: monaco.editor.ITextModel, root: stri
 	return callersSaid(lines, base(path), Boolean(scan?.timedOut));
 }
 
-function prompt(step: (typeof STEPS)[number], index: number, path: string, root: string, text: string, note: string | null, found?: string, workContext?: string, ws?: Workspace | null) {
-	const reply =
-		step.kind === "note"
-			? "Reply with the complete context note in one ```markdown block, and nothing else."
-			: step.kind === "code"
-				? "Reply with the whole file after this step's changes in one ```ssl block (or the single word UNCHANGED when nothing should change), then this step's change-log entry for the context note in one ```markdown block."
-				: "Reply with the verification report in one ```markdown block.";
-	const noteRel = relativeTo(root, notePath(path, root, ws)).replace(/\\/g, "/");
-	return [
-		`Run step ${index + 1} of 6 of the SSL cleanup sequence (skill ${step.skill}) on the file below.`,
-		"You are inside SSL Studio. In this session you cannot read, search or write files: everything the step needs is below, and SSL Studio will save what you return after the user reviews it. Work only from this message.",
-		reply,
-		"",
-		`FILE ${rel(path, root, ws)} (${text.split("\n").length} lines, complete):`,
-		"```ssl",
+export function prompt(
+	step: (typeof STEPS)[number],
+	index: number,
+	path: string,
+	root: string,
+	text: string,
+	note: string | null,
+	found?: string,
+	workContext?: string,
+	ws?: Workspace | null,
+	extra?: { baselineDiagnostics?: string; skillFallback?: string },
+) {
+	return buildTidyPrompt({
+		step,
+		index,
+		fileRel: rel(path, root, ws),
+		noteRel: relativeTo(root, notePath(path, root, ws)).replace(/\\/g, "/"),
 		text,
-		"```",
-		...(note ? ["", `CONTEXT NOTE ${noteRel}:`, "```markdown", note, "```"] : []),
-		...(found ? ["", "CALLERS SSL Studio found (language server references, and a text search for the script name; scope: the open workspace):", "```", found, "```"] : []),
-		...(workContext ? ["", workContext] : []),
-	].join("\n");
+		note,
+		found,
+		workContext,
+		baselineDiagnostics: extra?.baselineDiagnostics,
+		skillFallback: extra?.skillFallback,
+	});
 }
 
 function procedureShape(symbols: monaco.languages.DocumentSymbol[]): string[] {
@@ -453,8 +457,8 @@ export function evaluateTidyChecks(
 	return result;
 }
 
-async function checks(before: string, after: string, commentsOnly: boolean): Promise<Check[]> {
-	const [a, b] = await Promise.all([session.analyze(before), session.analyze(after)]);
+async function checks(before: string, after: string, commentsOnly: boolean, name = "text.ssl"): Promise<Check[]> {
+	const [a, b] = await Promise.all([session.analyze(before, name), session.analyze(after, name)]);
 	return evaluateTidyChecks(a, b, before, after, commentsOnly);
 }
 
@@ -597,18 +601,49 @@ export async function runStep(index: number) {
 			const text = doc.model.getValue();
 			const found = step.kind === "note" ? await callers(path, doc.model, pinnedRoot, pinnedWs) : undefined;
 			if (mine !== generation || !stillSameWorkspace()) return;
+			const baselineSnap = await session.analyze(text, baseName(path)).catch(() => null);
+			if (mine !== generation || !stillSameWorkspace()) return;
+			const rawBaseline =
+				baselineSnap && !baselineSnap.timedOut
+					? baselineSnap.diagnostics
+					: (lspDiagnostics?.[doc.model.uri.toString()] ?? []);
+			const baselineDiagnostics =
+				formatDiagnosticsForPrompt(rawBaseline, rel(path, pinnedRoot, pinnedWs), 25, 2400) ||
+				(baselineSnap && !baselineSnap.timedOut
+					? `LIVE STARLIMS-LSP DIAGNOSTICS FOR ${rel(path, pinnedRoot, pinnedWs)}: 0 errors, 0 warnings.`
+					: "");
+			const rawSkills = await backend.agent("skills", []).catch(() => []);
+			if (mine !== generation || !stillSameWorkspace()) return;
+			const loadedSkills = Array.isArray(rawSkills)
+				? rawSkills.map((s) => (s as { id?: string } | null)?.id ?? "").filter(Boolean)
+				: [];
+			const hasSkill = loadedSkills.some((id) => id.toLowerCase() === step.skill.toLowerCase());
+			const skillFallback = hasSkill ? undefined : (fallbackSkillPrompt(step.skill) ?? undefined);
+			if (!hasSkill && skillFallback) {
+				log(
+					`Tidy ${step.title}: ${step.skill} is not installed in opencode; using SSL Studio built-in starter guidance (install the SSL Starter Pack in Customizations to edit it).`,
+					"agent",
+					"info",
+				);
+			}
 			// Only attach governing ticket context on Step 0 (Context) using this script's actual linked ticket — never an unrelated active ticket!
 			const ownerRoot = folderForPath(path, pinnedWs)?.path ?? pinnedRoot;
 			const scriptTicket = index === 0 ? ticketForFile(docs(), path, ownerRoot) : "";
 			const work = scriptTicket ? await workPrompt(scriptTicket, { specs: false }).catch(() => null) : null;
 			if (mine !== generation || !stillSameWorkspace()) return;
-			const reply = await ask(prompt(step, index, path, pinnedRoot, text, note, found, work?.text, pinnedWs), {
-				title: `Tidy ${step.title}: ${rel(path, pinnedRoot, pinnedWs)}`,
-				skills: [step.skill],
-				show: `Tidy step ${index + 1}, ${step.title.toLowerCase()}: ${rel(path, pinnedRoot, pinnedWs)}`,
-				toolLimit: 4,
-				channel: "automation",
-			});
+			const reply = await ask(
+				prompt(step, index, path, pinnedRoot, text, note, found, work?.text, pinnedWs, {
+					baselineDiagnostics: baselineDiagnostics || undefined,
+					skillFallback,
+				}),
+				{
+					title: `Tidy ${step.title}: ${rel(path, pinnedRoot, pinnedWs)}`,
+					...(hasSkill ? { skills: [step.skill] } : {}),
+					show: `Tidy step ${index + 1}, ${step.title.toLowerCase()}: ${rel(path, pinnedRoot, pinnedWs)}`,
+					toolLimit: 4,
+					channel: "automation",
+				},
+			);
 			if (mine !== generation || !stillSameWorkspace()) return;
 			if (!reply) return mark("failed", "The request did not go through: see Output → Agent for details.");
 			if (reply.outcome !== "succeeded") return mark("failed", reply.outcome === "interrupted" ? `Stopped before it finished${reply.error ? `: ${reply.error}` : "."}` : `The reply ${reply.outcome === "timeout" ? "timed out" : "failed"}${reply.error ? `: ${reply.error}` : "."}`);
@@ -651,6 +686,8 @@ export async function runStep(index: number) {
 				return;
 			}
 			const proposed = code.endsWith("\n") || !text.endsWith("\n") ? code : code + "\n";
+			const stepChecks = await checks(text, proposed, Boolean(step.commentsOnly), baseName(path));
+			if (mine !== generation || !stillSameWorkspace()) return;
 			let noteAppended = false;
 			await propose({
 				title: `Tidy ${index + 1}/6 ${step.title}`,
@@ -658,9 +695,21 @@ export async function runStep(index: number) {
 				original: text,
 				proposed,
 				language: "ssl",
-				checks: await checks(text, proposed, Boolean(step.commentsOnly)),
+				checks: stepChecks,
 				note: markdown || undefined,
 				effect: "Accepting puts the right side into the editor as one edit you can undo. The file is not saved.",
+				onFixWithAgent: (editedProposed) => {
+					void import("./Agent").then((m) =>
+						m.draftFixWithAgent({
+							path,
+							title: `Tidy ${index + 1}/6 ${step.title}`,
+							checks: stepChecks,
+							proposed: editedProposed,
+							language: "ssl",
+							note: markdown || undefined,
+						}),
+					);
+				},
 				onAccept: async (final) => {
 					if (mine !== generation || !stillSameWorkspace()) {
 						throw new Error("The workspace or tidy session changed while this tidy step was running.");
