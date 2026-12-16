@@ -1394,16 +1394,11 @@ describe(`ADR 0059: live JSON-RPC integration with starlims-lsp ${LSP_PIN}`, () 
 			});
 		});
 
-	afterAll(() => {
-		try {
-			if (proc) {
-				sendMsg({ jsonrpc: "2.0", id: nextId++, method: "shutdown", params: null });
-				sendMsg({ jsonrpc: "2.0", method: "exit" });
-				proc.kill();
-			}
-		} catch {
-			// Best-effort cleanup.
-		}
+	// Stopped with nothing written to it: a `shutdown` still on its way when the process ends is an EPIPE that no
+	// `try` here sees, and on Windows it failed the run between two test files.
+	afterAll(async () => {
+		proc?.kill();
+		await proc?.exited;
 		proc = null;
 	});
 
