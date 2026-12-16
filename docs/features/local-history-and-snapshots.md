@@ -48,11 +48,10 @@ and confirmed product decisions (`Q1`–`Q5`).
 | `REQ-02` | Mandatory keep copy | Discard/Rep/Import | `keep()` bypasses `2 MiB` cap (`discard`/`replace`/`import`/`restore`); fail-closed where required. |
 | `REQ-03` | Dedup & gzip blobs | Any write | Content-addressed SHA-256 `blobs` reused across edits/files; gzipped (`>=128 B` & smaller). |
 | `REQ-04` | Line-delta summary | Snapshot write | Computes `+N −M` vs predecessor (LCS `<=250k`, multiset fallback, `<=512 KiB`, ignores EOL-only). |
-| `REQ-05` | Manual checkpoints | Bookmark / RPC | Pins & labels (`<=120` chars) current text; promotes identical newest SQLite or legacy snap in-place. |
+| `REQ-05` | Manual checkpoints | Bookmark / RPC | Pins & labels (`<=120` chars) current text; promotes identical newest snap in-place. |
 | `REQ-06` | Labels & pin toggle | Row hover / menu | Edits label (auto-pins non-empty label) & toggles `pinned`; pinned resist auto-prune & def clear. |
 | `REQ-07` | Retention & budgets | Snapshot write | Enforces 100 normal, 5 large, 90d real-epoch TTL, 128 MiB budget, orphan GC & incremental vacuum. |
 | `REQ-08` | Rename migration | `backend.rename` | Same-root and cross-root file/folder renames migrate full history (blobs/pins/labels) or seed. |
-| `REQ-09` | Legacy `.txt` read | Old buckets exist | Transparently lists, reads, stats (file+ws), deletes, clears & migrates legacy `.txt` files. |
 | `REQ-10` | Unified timeline | Open ws file | Interleaves local snapshots & `<=50` Git commits newest-first w/ seq tie-break, grouped by day. |
 | `REQ-11` | Header funnel filter | Funnel menu / chip | Filters All, Local, Git, Pinned & all 6 sources (incl. `Before Restore`) w/ counts & chip (0050). |
 | `REQ-12` | Diff & undo restore | Click / Enter row | Opens `ReviewView` vs Current; Restore applies 1 undoable edit & keeps `Before Restore` snapshot. |
@@ -97,12 +96,11 @@ and confirmed product decisions (`Q1`–`Q5`).
   `midA * midB <= 250_000` and an O(N) multiset fallback above that, normalizes
   CRLF/CR to LF so pure EOL edits yield `{ added: 0, removed: 0 }`, and omits
   delta badges when both counts are zero.
-- For `REQ-05` and `REQ-06` (`B6`, `Q5a`), labels are trimmed and capped at
+- For `REQ-05` and `REQ-06` (`Q5a`), labels are trimmed and capped at
   `120` characters (blank normalizes to `undefined`/`null`). Calling
-  `checkpoint()` on text identical to the newest SQLite or legacy `.txt`
-  snapshot promotes it in-place (`pinned = 1`, migrating and removing the
-  legacy `.txt` file without duplication, preserving existing label when no new
-  label is supplied). Adding a non-empty label to an unpinned snapshot in
+  `checkpoint()` on text identical to the newest snapshot
+  promotes it in-place (`pinned = 1`, without duplication, preserving the
+  existing label when no new label is supplied). Adding a non-empty label to an unpinned snapshot in
   `History.tsx` auto-pins it, and clearing the label preserves the pinned state
   until explicitly unpinned.
 - For `REQ-07`, every write transaction enforces four pruning steps while
@@ -117,24 +115,20 @@ and confirmed product decisions (`Q1`–`Q5`).
 - For `REQ-08` (`B9`, `Q3`, `C3-D2`, `C3-D11`), `backend.api.trash()` leaves
   local history intact so snapshots remain inspectable if a file is
   recreated/restored at the same path. `History` canonicalizes workspace roots
-  via `resolveRealPath` (transparently reading pre-upgrade symlink-alias DBs
-  read-only and adopting them on first write so macOS `/var` -> `/private/var`
+  via `resolveRealPath` (so macOS `/var` -> `/private/var`
   aliases never split history, `C3-D11`), and `historyKey`/`rename`/`migrateTo`
   match folder prefixes segment-wise so Unicode length-changing case folds
   (e.g. `İ` U+0130) never crop filenames or collide across files (`C3-D2`).
   Same-root `rename()` migrates both exact file rows and nested folder
-  descendants plus exact legacy file buckets, counting actual `res.changes`.
+  descendants, counting actual `res.changes`.
   Cross-root `rename()` calls `History.migrateTo(target, fromFull, toFull)`
   (serialized in canonical sorted `dbPath` order to prevent deadlocks), copying
   blobs, snapshots, labels, pins, deltas, and sources for exact files and folder
-  subtrees (plus legacy `.txt` entries) into the destination DB first before
+  subtrees into the destination DB first before
   deleting and vacuuming the source DB; if zero prior snapshots existed in the
   source DB, it falls back to seeding one `"save"` snapshot in the destination.
-- For `REQ-09` (`B5`), legacy `<base>/<rootKey>/<relKey>/<time>-<seq>.txt`
-  snapshots appear in `list()`, `read()`, and `stats()` (both per-file and
-  workspace-wide, counting legacy-only files in `workspaceFiles`) without
-  creating a `.sqlite` file, delete cleanly via `remove()` / `clearFile()` /
-  `clearWorkspace()`, and migrate into SQLite on `setLabel()` or `checkpoint()`.
+- `REQ-09` is withdrawn: snapshots kept as `.txt` files before SQLite are not
+  listed, read, moved or cleared (ADR 0060). The files stay on disk.
 - For `REQ-10` and `REQ-11` (`Q2`), `mergeHistoryTimeline` orders items by
   `time DESC, seq DESC` (snapshot `seq >= 0`, Git commits `-(i + 1)` preserving
   git-log order below same-millisecond snapshots). Git log queries up to `50`
@@ -332,6 +326,7 @@ and interactive controls live in the History panel UI.
 | `2026-12-13` | Cycle 3 P2-D1..D5 | Pass 2 findings | WAL-safe VACUUM INTO adopt, schema/alias legacy, replaceable nav, fail-closed RO, revCache gen. |
 | `2026-12-13` | Cycle 3 P3-D1..D4 | Pass 3 findings | Rename merges alias legacy, post-adopt close guard, closeTab/stepTab dismiss & base compare guard. |
 | `2026-12-13` | Cycle 3 QA PASS | — | Fresh Pass 4 qa-evaluator PASS (55/55) on Bun 1.4.4, 18-file CI sweep & live Chromium. |
+| `2026-12-16` | ADR 0060 | Old snapshot files | `.txt` snapshots and databases under a symlink's path are no longer read. |
 
 ---
 
@@ -350,14 +345,13 @@ deterministic test execution and independent `qa-evaluator` verification.
 | `REQ-06` | `PASS` | `unit, live-ui` | `test/localHistoryAssurance.test.ts`, `test/historySqlite.test.ts`; QA Chrome verified |
 | `REQ-07` | `PASS` | `unit, state-machine` | `test/localHistoryAssurance.test.ts` (8-row pairwise + 85-step FSM + D2 GC) |
 | `REQ-08` | `PASS` | `unit, contract` | `test/localHistoryAssurance.test.ts`, `test/multiRootAssurance.test.ts` (Q3/B9/D2/D5/D8) |
-| `REQ-09` | `PASS` | `unit` | `test/localHistoryAssurance.test.ts`, `test/historySqlite.test.ts` (B5/B6/D5/D6) |
 | `REQ-10` | `PASS` | `unit, live-ui` | `test/localHistoryViewAssurance.test.ts` (B4/D7), `test/historySqlite.test.ts`; QA Chrome |
 | `REQ-11` | `PASS` | `pairwise, live-ui` | `test/localHistoryViewAssurance.test.ts` (20-row pairwise, Q2); QA Chrome verified |
 | `REQ-12` | `PASS` | `unit, live-ui` | `test/localHistoryAssurance.test.ts`, `test/localHistoryViewAssurance.test.ts`; QA Chrome |
 | `REQ-13` | `PASS` | `unit, live-ui` | `test/localHistoryViewAssurance.test.ts` (Q4 + 20-row pairwise + 75-step FSM); QA Chrome |
 | `REQ-14` | `PASS` | `pairwise, live-ui` | `test/localHistoryViewAssurance.test.ts` (B3/D4 + 20-row pairwise + FSM); QA Chrome |
 | `REQ-15` | `PASS` | `unit, live-ui` | `test/localHistoryAssurance.test.ts`, `test/localHistoryViewAssurance.test.ts`; QA verified |
-| `REQ-16` | `PASS` | `unit, live-ui` | `test/localHistoryAssurance.test.ts` (B5/D3), `test/localHistoryViewAssurance.test.ts`; QA |
+| `REQ-16` | `PASS` | `unit, live-ui` | `test/localHistoryAssurance.test.ts` (D3), `test/localHistoryViewAssurance.test.ts`; QA |
 | `REQ-17` | `PASS` | `unit, live-ui` | `test/localHistoryAssurance.test.ts` (Q3), `test/localHistoryViewAssurance.test.ts` (B2) |
 | `REQ-18` | `PASS` | `unit, live-ui` | `test/localHistoryViewAssurance.test.ts` (B2 + 75-step FSM); QA Chrome verified |
 | `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/localHistoryViewAssurance.test.ts` (20-row pairwise); QA Chrome verified |

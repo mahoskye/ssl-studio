@@ -1,4 +1,4 @@
-// Records the language server's document symbols and folding ranges for the
+// Records the language server's document symbols and syntax trees for the
 // fixtures into test/data, so blocks-mode tests run without the server.
 //
 //   STARLIMS_LSP=... bun scripts/record-structure.ts
@@ -108,7 +108,8 @@ export async function recordStructure(opts: { rootDir?: string; lspCommand?: str
 			out[toPosixRelative(root, path)] = {
 				text,
 				symbols: await request("textDocument/documentSymbol", { textDocument: { uri } }),
-				folds: await request("textDocument/foldingRange", { textDocument: { uri } }),
+				// Only the nodes: the answer also names the file by its full path on this computer.
+				tree: { nodes: (await request("ssl/syntaxTree", { textDocument: { uri } }))?.nodes ?? [] },
 			};
 		}
 		return { server: version, files: out };

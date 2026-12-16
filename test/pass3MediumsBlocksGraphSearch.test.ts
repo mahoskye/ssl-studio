@@ -12,7 +12,8 @@ import { createBackend, type Host } from "../src/bun/backend";
 import { WorkspaceFiles } from "../src/bun/workspace";
 import { SEARCH_LIMIT } from "../src/shared/searchPattern";
 import { cardMove, cardOf, coveredLines, neighbour, pathTo, procedureGroups, staleNotice, staleReason, swapLines, treeFromSyntax, type Node, type SyntaxNodeIn } from "../src/view/blocks/model";
-import { assemble, procId, type CallIn, type ScriptIn } from "../src/view/graph/model";
+import { procId, type ScriptIn } from "../src/view/graph/model";
+import { assemble, type CallIn } from "./assembleGraph";
 import { ASK_ABOVE, asksFirst, openedFoldedNote, openingFolds, pictureSize, unfoldQuestion } from "../src/view/graph/unfold";
 import { searchShortfall, shortfallBlocksReplace, shortfallCount, timedOutEmpty } from "../src/view/panels/searchLines";
 

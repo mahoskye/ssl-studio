@@ -43,7 +43,6 @@ describe("Wave 1.8 — Canonical summarizePlanForPrompt & workContext integratio
 				{ question: "What is the max lookahead window?", answer: "" },
 				{ question: "How should missing turnaround be logged?" },
 			],
-			openQuestions: ["Legacy open question"],
 			tests: [
 				{ id: "T1", title: "Skips Sunday", given: "Friday receipt", expect: "Monday due date" },
 			],
@@ -66,10 +65,9 @@ describe("Wave 1.8 — Canonical summarizePlanForPrompt & workContext integratio
 		expect(summary).toContain("[call] Load lab holidays (DueDates.Holidays.Load) [docs: docs/specs/Holidays.md]");
 		expect(summary).toContain("[step] Legacy label fallback");
 		expect(summary).toContain("Linked docs: docs/specs/Holidays.md");
-		// Only unanswered decisions + legacy openQuestions appear; answered decision is excluded.
+		// Only unanswered decisions appear; the answered one is excluded.
 		expect(summary).toContain("What is the max lookahead window?");
 		expect(summary).toContain("How should missing turnaround be logged?");
-		expect(summary).toContain("Legacy open question");
 		expect(summary).not.toContain("Should rush samples count Saturday?");
 		expect(summary).toContain("T1: Skips Sunday (given: Friday receipt) => Monday due date");
 

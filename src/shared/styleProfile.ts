@@ -25,8 +25,8 @@ export const HOUSE_STYLE = {
 };
 
 /**
- * The server's documented defaults (starlims-lsp 0.30.0,
- * docs/configuration/CONFIGURATION.md section 10.4), shown for unset fields.
+ * The server's documented defaults (docs/configuration/CONFIGURATION.md in
+ * starlims-lsp, section 10.4), shown for unset fields.
  */
 export const SERVER_DEFAULTS = {
 	format: {

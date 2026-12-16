@@ -604,7 +604,7 @@ export function ReviewView() {
 				void session
 					.scratchFixAll(text, scratchName)
 					.then((res) => {
-						if (!mountedAlive || seq !== probeSeq || !res.supported || res.fixedCount <= 0 || res.text === text) {
+						if (!mountedAlive || seq !== probeSeq || res.fixedCount <= 0 || res.text === text) {
 							if (mountedAlive && seq === probeSeq) setQuickFixState(null);
 							return;
 						}

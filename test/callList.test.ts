@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { assemble, callList, fromCallGraph, procId, TOP_LEVEL, UNRESOLVED, visible } from "../src/view/graph/model";
+import { callList, fromCallGraph, procId, TOP_LEVEL, UNRESOLVED, visible } from "../src/view/graph/model";
+import { assemble } from "./assembleGraph";
 
 const scripts = [
 	{ path: "/w/Orders.ssl", bytes: 1800, procedures: [{ name: "Count", region: "Queries", startLine: 28, endLine: 42 }, { name: "Title", startLine: 50, endLine: 70 }] },

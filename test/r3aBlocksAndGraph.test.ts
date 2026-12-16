@@ -2,7 +2,8 @@ import { afterAll, describe, expect, mock, test } from "bun:test";
 import { resolve } from "node:path";
 import { coveredLines, neighbour, treeFromSyntax, type SyntaxNodeIn } from "../src/view/blocks/model";
 import { zoomAt } from "../src/view/graph/canvas";
-import { assemble, foldId, fromCallGraph, procId, scriptOf, visible, type Graph } from "../src/view/graph/model";
+import { foldId, fromCallGraph, procId, scriptOf, visible, type Graph } from "../src/view/graph/model";
+import { assemble } from "./assembleGraph";
 
 // --- Compatible headless browser & Monaco shims (mirrors r2aLspAndMonaco / r2cEditorTabsState) ---
 const savedGlobals = {
@@ -316,7 +317,7 @@ describe("R3A blocks/model — multi-line error nodes starting on previous node'
 
 // --- 2. Graph model repairs ------------------------------------------------------
 
-describe("R3A graph/model — assemble(), scriptOf(), and visible()", () => {
+describe("R3A graph/model — scriptOf(), and visible()", () => {
 	test("assemble() adds ScriptIn for top-level-only caller scripts missing from scripts", () => {
 		const inputScripts = [
 			{

@@ -180,7 +180,7 @@ describe("a build stopped at its budget", () => {
 	];
 	/** Mark has passed, at a cost over the budget of 1; the other two wait. */
 	const stopped = (): BuildRun => {
-		const run = newRun({ hash: "h", model: "openrouter/paid-model" }, units, [], { cost: 1 });
+		const run = newRun({ hash: "h", model: "openrouter/paid-model", prints: {} }, units, [], { cost: 1 });
 		Object.assign(run.units[0]!, { status: "passed", code: ":PROCEDURE Mark;\n:ENDPROC;", attempts: 1 });
 		run.cost = 1.5;
 		run.tokens = 30_000;
@@ -271,7 +271,7 @@ describe("a build stopped at its budget", () => {
 	});
 
 	test("within its budget a run is asked nothing and builds the next unit", () => {
-		const run = newRun({ hash: "h", model: "ollama/qwen3" }, units, []);
+		const run = newRun({ hash: "h", model: "ollama/qwen3", prints: {} }, units, []);
 		expect(spentUp(run)).toBeNull();
 		expect(nextStep(run)).toMatchObject({ unit: { name: "Mark" } });
 	});

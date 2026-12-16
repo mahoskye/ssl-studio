@@ -10,7 +10,6 @@ import { isPathInReadOnlyFolder } from "../src/shared/workspaceFile";
 import { findMatchingPlanNodeLine } from "../src/view/plan/assist";
 import {
 	baseIndentOf,
-	buildTree,
 	canRelocateSpan,
 	cardMove,
 	cardOf,
@@ -82,7 +81,6 @@ import {
 } from "../src/view/graph/canvas";
 import {
 	aroundFocus,
-	assemble,
 	buildImpactPickTargets,
 	callList,
 	computeImpactAnalysis,
@@ -108,6 +106,7 @@ import {
 	type Filter,
 	type Graph,
 } from "../src/view/graph/model";
+import { assemble } from "./assembleGraph";
 import {
 	ASK_ABOVE,
 	asksFirst,
@@ -279,23 +278,12 @@ function buildMultiRootGraph(): Graph {
 // 1. BLOCKS MODEL — PROJECTION, LINE COVERAGE, RAW PROTECTION & WORKBENCH CARDS
 // =============================================================================
 describe("Blocks Model — Projection, Coverage, Raw Spans & Cards", () => {
-	test("[REQ-01][REQ-02][CTR-01][CTR-02] treeFromSyntax & fallback buildTree cover every line 1..N exactly once with raw error nodes", () => {
+	test("[REQ-01][REQ-02][CTR-01][CTR-02] treeFromSyntax covers every line 1..N exactly once with raw error nodes", () => {
 		const { lines, syntax } = sampleWorkbenchScript();
 		const root = treeFromSyntax(lines, syntax, (name) => (name === "ValidateBatch" ? ["sBatchId"] : undefined));
 		expect(coveredLines(root)).toEqual(Array.from({ length: lines.length }, (_, i) => i + 1));
 		const raws = rawSpans(root, { start: 1, end: lines.length });
 		expect(raws).toEqual([{ start: 22, end: 22 }]);
-
-		// Fallback buildTree when server lacks ssl/syntaxTree
-		const fallback = buildTree(
-			lines,
-			[
-				{ name: "ValidateBatch", kind: 12, startLine: 11, endLine: 18 },
-				{ name: "NormalizeCode", kind: 12, startLine: 20, endLine: 24 },
-			],
-			[{ startLine: 7, endLine: 25, kind: "region" }],
-		);
-		expect(coveredLines(fallback)).toEqual(Array.from({ length: lines.length }, (_, i) => i + 1));
 	});
 
 	test("[REQ-02][CTR-02][CTR-03] property fuzz: random nested/overlapping/error trees always cover 1..N without gaps or overlaps and cutOut shields raw spans", () => {
@@ -924,7 +912,7 @@ describe("Blocks Model — Projection, Coverage, Raw Spans & Cards", () => {
 // 2. CALL GRAPH MODEL, PRE-LAYOUT PAIRWISE, LAYOUT GATE, CANVAS & IMPACT
 // =============================================================================
 describe("Call Graph — Loading, Pre-Layout Pairwise, Unfold Gate, Canvas & Impact", () => {
-	test("[REQ-11][CTR-08][STATE-07][STATE-08] fromCallGraph filters .ssl-studio scratch, merges unresolved targets, preserves L4 class relations & handles legacy assemble + cycles", () => {
+	test("[REQ-11][CTR-08][STATE-07][STATE-08] fromCallGraph filters .ssl-studio scratch, merges unresolved targets, preserves L4 class relations & ends on mutual recursion", () => {
 		const g = buildMultiRootGraph();
 		// Scratch scripts under .ssl-studio/ must be excluded completely
 		expect(g.scripts.some((s) => s.path.includes(".ssl-studio"))).toBe(false);
@@ -945,8 +933,8 @@ describe("Call Graph — Loading, Pre-Layout Pairwise, Unfold Gate, Canvas & Imp
 		expect(g.edges.some((e) => relationOf(e.kind) === "creates")).toBe(true);
 		expect(g.edges.some((e) => relationOf(e.kind) === "method")).toBe(true);
 
-		// Legacy assemble fallback + mutual recursion cycle safety
-		const legacy = assemble(
+		// Mutual recursion: the walk round a focus ends
+		const cyclic = assemble(
 			[
 				{
 					path: "/ws/A.ssl",
@@ -962,7 +950,7 @@ describe("Call Graph — Loading, Pre-Layout Pairwise, Unfold Gate, Canvas & Imp
 				{ callee: "/ws/A.ssl#Ping", path: "/ws/A.ssl", line: 8 },
 			],
 		);
-		const cyclicFocus = visible(legacy, { mode: "around", focus: "/ws/A.ssl#Ping", depth: 20, direction: "both" });
+		const cyclicFocus = visible(cyclic, { mode: "around", focus: "/ws/A.ssl#Ping", depth: 20, direction: "both" });
 		expect(cyclicFocus.nodes.has("/ws/A.ssl#Ping")).toBe(true);
 		expect(cyclicFocus.nodes.has("/ws/A.ssl#Pong")).toBe(true);
 	});

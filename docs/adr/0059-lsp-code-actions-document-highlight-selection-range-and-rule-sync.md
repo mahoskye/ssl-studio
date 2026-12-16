@@ -1,6 +1,6 @@
 # ADR 0059: Capability-Gated LSP Code Actions, Document Highlight, Selection Range & Rule Sync
 
-- **Status:** Accepted; amended 2026-12-16 (see [Amendments](#amendments))
+- **Status:** Accepted; amended 2026-12-16 (see [Amendments](#amendments)); compatibility with `starlims-lsp 0.33.1` superseded by [ADR 0060](0060-only-current-versions-are-supported.md)
 - **Date:** 2026-12-14
 - **Related:** [ADR 0002](0002-text-is-the-source-of-truth.md), [ADR 0003](0003-the-language-server-owns-ssl.md), [ADR 0058](0058-ssl-starter-pack-profile-aware-prompts-and-lsp-feedback-loop.md), [LSP-REQUESTS.md](../LSP-REQUESTS.md)
 

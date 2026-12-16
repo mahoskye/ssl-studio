@@ -59,7 +59,7 @@ panels.
 | `W2` | [Explorer & Files](explorer-and-workspace-files.md) | `PASS (68/68)` | File tree, watcher, atomic file ops, lossless moves (0009, 0021) |
 | `W2` | [Git & Review](source-control-and-review.md) | `PASS (59/59)` | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
 | `W2` | [Search & Replace](search-and-replace.md) | `PASS (62/62)` | Workspace regex/glob search, safe replace & RO skips (0050) |
-| `W2` | [Local History](local-history-and-snapshots.md) | `PASS (55/55)` | SQLite snapshots, size limits, timeline diff & restore (0052) |
+| `W2` | [Local History](local-history-and-snapshots.md) | `PASS (54/54)` | SQLite snapshots, size limits, timeline diff & restore (0052) |
 | `W3` | [Markdown Live](markdown-live-preview-and-inspector.md) | `PASS (64/64)` | CM6 live preview, inspector, wiki links, templater (0028, 0041) |
 | `W3` | [Working Docs](working-documents-tickets-and-exports.md) | `PASS (68/68)` | `project.toml`, tickets/specs/catalogs, imports, DOCX (0012–0031) |
 | `W3` | [CSV & Tables](csv-registries-and-table-editor.md) | `PASS (61/61)` | Lossless text-backed CSV/TSV/TAB grid, registry checks (0019) |
@@ -117,7 +117,7 @@ below:
 8. **`search-and-replace`** (`docs/features/search-and-replace.md` — **PASS 62/62**):
    `src/shared/searchPattern.ts`, `src/view/panels/{Search,searchLines}.*`,
    `src/view/asyncQuery.ts`. ADRs: `0009`, `0021`, `0032`, `0050`.
-9. **`local-history-and-snapshots`** (`docs/features/local-history-and-snapshots.md` — **PASS 55/55**):
+9. **`local-history-and-snapshots`** (`docs/features/local-history-and-snapshots.md` — **PASS 54/54**):
    `src/bun/history.ts`, `src/view/panels/{History,historyTimeline}.*`.
    ADRs: `0009`, `0052`.
 

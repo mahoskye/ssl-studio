@@ -7,9 +7,9 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { minimalReplace } from "../src/view/lsp/edits";
-import { batchOffsetPlanNodes, checkPlanDocs, legacyPlanHash, lineToKeep, marqueeMoved, marqueeNodeIds, planHash, planHashMatches, printSpec, testsHash, testsHashMatches, toggleSelection, type NodeRect } from "../src/view/plan/assist";
+import { batchOffsetPlanNodes, checkPlanDocs, lineToKeep, marqueeMoved, marqueeNodeIds, planHash, planHashMatches, printSpec, testsHash, testsHashMatches, toggleSelection, type NodeRect } from "../src/view/plan/assist";
 import { modelCostNote, modelIsLocal, newRun, nextUnit, requeueRunning } from "../src/view/plan/build";
-import { builtOf, chartChanges, recordBuilt, recordTests } from "../src/view/plan/built";
+import { nodePrints, builtOf, chartChanges, recordBuilt, recordTests } from "../src/view/plan/built";
 import { addNodeDoc, addPlanTest, nodeAtLine, nodeLines, parsePlan, printPlan, resetPlanLayout, setEdgeLabel, setEdgeRoute, setGroup, setGroupOffset, setNodeOffset, setText, updatePlanTest, type Plan } from "../src/view/plan/model";
 
 const plan = (): Plan =>
@@ -92,54 +92,26 @@ describe("the plan's hash is of what the plan says, not of where it is drawn", (
 	});
 });
 
-describe("a hash stored before layout was left out of it still reads as current", () => {
-	// The plan as it stood when its doc, its build and its tests were written: a node already dragged, a stage in use.
-	const then = () => setNodeOffset(plan(), "n3", { x: 24, y: 12 });
-	const stored = () => legacyPlanHash(then());
-
-	test("the older hash is what was stored: whole nodes and edges, layout included", () => {
-		const p = then();
-		// The function as it was, written out again here: a stored hash can only be matched by making it the same way.
-		let hash = 5381;
-		const text = JSON.stringify([p.title, p.goal, p.nodes, p.edges, [["Which table?", "SAMPLES"]]]);
-		for (let i = 0; i < text.length; i++) hash = ((hash * 33) ^ text.charCodeAt(i)) >>> 0;
-		expect(legacyPlanHash(p)).toBe(hash.toString(16));
-		expect(legacyPlanHash(p)).not.toBe(planHash(p));
-	});
-	test("a plan doc, a build run and a test script that hold it are current", () => {
-		const p = then();
-		expect(planHashMatches(stored(), p)).toBe(true);
-		expect(checkPlanDocs(p, { specText: printSpec("The spec", [], [], stored()) }).map((f) => f.code)).not.toContain("plan-stale-spec");
-		// A run of this very chart: what it has not reached is not shown as a change.
-		const built = recordBuilt(p, [{ name: "Tell", script: "Sample/Release.ssl", nodes: ["n6"], status: "passed", attempts: 1 }], [{ name: "Tell", nodes: ["n6"] }]);
-		const reworked = setText(built, "n6", "Tell the lab by e-mail");
-		expect(chartChanges(reworked, newRun({ hash: legacyPlanHash(reworked), model: "m" }, [], [])).changed).toEqual([]);
-		expect(chartChanges(reworked, newRun({ hash: stored(), model: "m" }, [], [])).changed).toEqual(["n6"]);
-		expect(testsHashMatches(stored(), p)).toBe(true);
-	});
-	test("after a node is dragged the new hash is unchanged, and what is written from then on stays current", () => {
-		const p = then();
+describe("whether a stored hash is of the plan as it stands", () => {
+	test("what is written stays current when a node is dragged", () => {
+		const p = setNodeOffset(plan(), "n3", { x: 24, y: 12 });
 		const dragged = setNodeOffset(p, "n5", { x: 60, y: 0 });
 		expect(planHash(dragged)).toBe(planHash(p));
 		expect(planHashMatches(planHash(p), dragged)).toBe(true);
 		expect(testsHashMatches(testsHash(p), dragged)).toBe(true);
+		expect(checkPlanDocs(dragged, { specText: printSpec("The spec", [], [], planHash(p)) }).map((f) => f.code)).not.toContain("plan-stale-spec");
 	});
-	test("an older hash of a plan nothing had been moved in survives the first drag", () => {
-		const untouched = plan();
-		const old = legacyPlanHash(untouched);
-		const dragged = setEdgeRoute(setNodeOffset(untouched, "n5", { x: 60, y: 0 }), "n1", "n2", { "1h": 12 });
-		expect(legacyPlanHash(dragged)).not.toBe(old);
-		expect(planHashMatches(old, dragged)).toBe(true);
-		expect(testsHashMatches(old, dragged)).toBe(true);
+	test("a run of this very chart shows nothing it has not reached as a change", () => {
+		const p = plan();
+		const built = recordBuilt(p, [{ name: "Tell", script: "Sample/Release.ssl", nodes: ["n6"], status: "passed", attempts: 1 }], [{ name: "Tell", nodes: ["n6"] }]);
+		const reworked = setText(built, "n6", "Tell the lab by e-mail");
+		expect(chartChanges(reworked, newRun({ hash: planHash(reworked), model: "m", prints: nodePrints(reworked) }, [], [])).changed).toEqual([]);
+		expect(chartChanges(reworked, newRun({ hash: planHash(p), model: "m", prints: nodePrints(p) }, [], [])).changed).toEqual(["n6"]);
 	});
-	test("after the words change, neither kind matches", () => {
-		const p = then();
+	test("after the words change, it does not match", () => {
+		const p = plan();
 		const changed = setText(p, "n2", "Read the sample and its results");
-		expect(planHash(changed)).not.toBe(planHash(p));
-		expect(legacyPlanHash(changed)).not.toBe(legacyPlanHash(p));
-		expect(planHashMatches(stored(), changed)).toBe(false);
 		expect(planHashMatches(planHash(p), changed)).toBe(false);
-		expect(checkPlanDocs(changed, { specText: printSpec("The spec", [], [], stored()) }).map((f) => f.code)).toContain("plan-stale-spec");
 		expect(checkPlanDocs(changed, { specText: printSpec("The spec", [], [], planHash(p)) }).map((f) => f.code)).toContain("plan-stale-spec");
 	});
 	test("no hash at all matches nothing", () => {
@@ -212,7 +184,7 @@ describe("whether a model is known to cost nothing", () => {
 
 describe("a unit left marked as being built", () => {
 	const run = () => {
-		const r = newRun({ hash: "h", model: "m" }, [{ name: "Mark" }, { name: "Notify" }, { name: "Release", calls: ["Mark"] }], []);
+		const r = newRun({ hash: "h", model: "m", prints: {} }, [{ name: "Mark" }, { name: "Notify" }, { name: "Release", calls: ["Mark"] }], []);
 		r.units[0]!.status = "passed";
 		r.units[1]!.status = "running";
 		return r;

@@ -422,13 +422,16 @@ describe("hoverSeverity.ts multi-line normalization, linked codes, and line scop
 				]),
 			);
 			const row: any = { dataset: {} };
-			const markerEl: any = {
-				closest: (sel: string) => (sel === ".hover-row" ? row : null),
+			const messageEl: any = {
 				querySelectorAll: () => [
 					// Simulates Monaco rendering `<br>` where textContent lacks newline but innerText has `\n`.
 					{ innerText: "Line 1\nLine 2", textContent: "Line 1Line 2" },
 					{ innerText: "starlims-lspSSL01", textContent: "starlims-lspSSL01" },
 				],
+			};
+			const markerEl: any = {
+				closest: (sel: string) => (sel === ".hover-row" ? row : null),
+				querySelector: (sel: string) => (sel.includes(".marker-message") ? messageEl : null),
 			};
 			const root: any = {
 				querySelector: () => root,

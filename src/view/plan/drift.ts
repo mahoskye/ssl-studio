@@ -195,14 +195,12 @@ export async function readDrift(uri: string, plan: Plan): Promise<Drift[]> {
 			return [];
 		}
 		const readings = new Map<string, Reading | null>();
-		if (session.supports("ssl/callGraph")) {
-			for (const script of existingTargets) {
-				const reading = await readingOf(script, root);
-				if (!isDriftCurrent(uri, seq, root, wsKey, epoch, resetEpoch)) return [];
-				// Script exists on disk/editor, so a null reading means the LSP is still indexing.
-				if (!reading) return driftFor(uri).items;
-				readings.set(script, reading);
-			}
+		for (const script of existingTargets) {
+			const reading = await readingOf(script, root);
+			if (!isDriftCurrent(uri, seq, root, wsKey, epoch, resetEpoch)) return [];
+			// Script exists on disk/editor, so a null reading means the server cannot say yet.
+			if (!reading) return driftFor(uri).items;
+			readings.set(script, reading);
 		}
 		const regionInfo = plan.groups.length ? await collectTargetRegions(existingTargets, root, wsKey, epoch, resetEpoch) : { regions: new Set<string>(), checked: [] };
 		if (!isDriftCurrent(uri, seq, root, wsKey, epoch, resetEpoch)) return [];
@@ -217,7 +215,6 @@ export async function readDrift(uri: string, plan: Plan): Promise<Drift[]> {
 	}
 
 	const readings = new Map<string, Reading | null>();
-	const supportsCallGraph = session.supports("ssl/callGraph");
 	for (const script of new Set(built.units.map((u) => u.script))) {
 		const text = await readWorkspaceText(script, root);
 		if (!isDriftCurrent(uri, seq, root, wsKey, epoch, resetEpoch)) return [];
@@ -226,29 +223,15 @@ export async function readDrift(uri: string, plan: Plan): Promise<Drift[]> {
 			readings.set(script, null);
 			continue;
 		}
-		if (!supportsCallGraph) continue;
 		const reading = await readingOf(script, root);
 		if (!isDriftCurrent(uri, seq, root, wsKey, epoch, resetEpoch)) return [];
-		// Script exists, so a null reading means the LSP is still indexing.
+		// Script exists, so a null reading means the server cannot say yet.
 		if (!reading) return driftFor(uri).items;
 		readings.set(script, reading);
-	}
-	// If the server doesn't support call graphs and all built scripts still exist on disk, only check stage regions.
-	if (!supportsCallGraph && readings.size === 0) {
-		const items: Drift[] = [];
-		if (plan.groups.length) {
-			const regionScripts = [...new Set([...targets, ...built.units.map((u) => u.script)])];
-			const regionInfo = await collectTargetRegions(regionScripts, root, wsKey, epoch, resetEpoch);
-			if (!isDriftCurrent(uri, seq, root, wsKey, epoch, resetEpoch)) return [];
-			if (regionInfo.checked.length) items.push(...stageRegionDrift(plan, regionInfo.regions, regionInfo.checked));
-		}
-		setDrift(uri, { items, moved: {}, checked: true });
-		return items;
 	}
 	// A procedure not where it was may have moved rather than gone.
 	const moved: Record<string, string> = {};
 	for (const unit of built.units) {
-		if (!supportsCallGraph && !readings.has(unit.script)) continue;
 		if (readings.get(unit.script)?.procedures.some((p) => p.name.toLowerCase() === unit.name.toLowerCase())) continue;
 		const symbols = await session.workspaceSymbols(unit.name).catch(() => []);
 		if (!isDriftCurrent(uri, seq, root, wsKey, epoch, resetEpoch)) return [];

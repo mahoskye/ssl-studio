@@ -255,17 +255,7 @@ export class DebugStateStore {
 			this.workspaceIdFileKey === this.rootFileKey && !isForeignRootOnPosix
 				? historyKey(this.root, this.root).rootKey
 				: createHash("sha256").update(this.workspaceIdFileKey).digest("hex").slice(0, 16);
-		const normalizedPath = join(dirs.data, "debug", `${key}.sqlite`);
-		// Preserve backwards compatibility if an existing DB was written under the pre-normalization workspaceId hash.
-		if (!existsSync(normalizedPath) && opts?.workspaceId && this.workspaceIdFileKey !== this.rootFileKey) {
-			const legacyKey = createHash("sha256").update(opts.workspaceId).digest("hex").slice(0, 16);
-			const legacyPath = join(dirs.data, "debug", `${legacyKey}.sqlite`);
-			if (legacyPath !== normalizedPath && existsSync(legacyPath)) {
-				this.dbPath = legacyPath;
-				return;
-			}
-		}
-		this.dbPath = normalizedPath;
+		this.dbPath = join(dirs.data, "debug", `${key}.sqlite`);
 	}
 
 	private assertRoot(expectedRoot?: string): boolean {

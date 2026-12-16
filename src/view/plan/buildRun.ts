@@ -20,7 +20,7 @@ import { TEMPLATES } from "../../shared/houseStyle";
 import { fallbackSkillPrompt } from "../../shared/sslStarterPack";
 import { hashText, planHash, planHashMatches, specHash } from "./assist";
 import { assembleScript, bannerFor, cutShort, DEFAULT_TOKEN_BUDGET, givenFromAccepted, giveTo, isGiven, judgeUnit, MAX_ATTEMPTS, mendRun, modelIsLocal, newRun, nextCostBudget, nextStep, overBudget, patternsFrom, procedureSpans, procedureText, questionIn, raiseBudget, readCostBudget, readSpecFile, requeueRunning, requiredCalls, retryPrompt, reviewPrompt, reviewStale, runFileName, sameText, scopeRunUnits, scriptOf, scriptProblem, settleAccepted, shownOf, spentUp, stillShown, takeBack, takenBack, textPrint, unbudgeted, unbuiltNodes, unitPrompt, unitsToReview, unwritableUnit, type BuildRun, type BuildScope, type BuildUnit, type Edge } from "./build";
-import { builtFrom, builtOf, changeText, classifyUnits, nodePrints, recordBuilt, settleBuilt } from "./built";
+import { builtOf, changeText, classifyUnits, nodePrints, recordBuilt, settleBuilt } from "./built";
 import { driftFor, resolvePlanScriptPath } from "./drift";
 import type { Plan } from "./model";
 import { askAgent, begin, currentAssistEpoch, latestAssistOf, planOf, readOnlyPlanMessage, readPlanDoc, savePlan, specPath, survey, updateAssist } from "./run";
@@ -202,12 +202,8 @@ export async function loadRun(path: string) {
 		if (!plan || !planHashMatches(mended.planHash, plan)) return;
 		const run: BuildRun = {
 			...mended,
-			// A run saved before layout was left out of the hash holds the older kind. It is of this plan, so it takes
-			// the kind that moving a node does not change: the next drag would otherwise put a build already paid for
-			// out of reach.
-			planHash: planHash(plan),
-			// What it was built from, for the record made when it is accepted (`builtFrom`). It is of this plan, so these
-			// are this plan's, whatever the file holds: a run saved before they were kept holds none.
+			// What it was built from, for the record made when it is accepted (`BuildRun.prints`). It is of this plan, so these
+			// are this plan's, whatever the file holds.
 			prints: nodePrints(plan),
 		};
 		for (const unit of run.units) if (unit.status === "running") unit.status = "pending";
@@ -426,7 +422,7 @@ export async function hasScopedSpecUnits(path: string, scope: BuildScope): Promi
 	if (!specText || !planHashMatches(specHash(specText), plan)) return false;
 	const { units, map } = readSpecFile(specText);
 	if (!units.length) return false;
-	const preview = newRun({ hash: planHash(plan), model: "", scope }, units, map);
+	const preview = newRun({ hash: planHash(plan), model: "", prints: nodePrints(plan), scope }, units, map);
 	return scopeRunUnits(preview, plan, scope).matched.length > 0;
 }
 
@@ -472,7 +468,7 @@ export function startBuild(path: string, scope?: BuildScope) {
 		let scopedCount = 0;
 		const previewScopedUnits = (() => {
 			if (!scope) return null;
-			const probe = newRun({ hash, model: "", scope }, units, map);
+			const probe = newRun({ hash, model: "", prints: nodePrints(plan), scope }, units, map);
 			classifyUnits(probe, plan, driftFor((documents.get(canonical(path)) ?? documents.get(path))?.model.uri.toString()).moved);
 			const res = scopeRunUnits(probe, plan, scope, priorNames);
 			scopedCount = res.matched.length;
@@ -562,11 +558,6 @@ export function startBuild(path: string, scope?: BuildScope) {
 		let run: BuildRun;
 		if (carriesOn(held)) {
 			run = plain(held);
-			// A run from before layout was left out of the hash holds the older kind. It is of this plan, so it takes
-			// the kind that moving a node does not change.
-			run.planHash = hash;
-			// And one from before a run kept its plan's nodes holds none: they are this plan's (`builtFrom`).
-			run.prints ??= nodePrints(plan);
 			raiseBudget(run, { cost, tokens: moreTokens });
 			requeueRunning(run);
 			if (cannotWrite(run.units, true)) return;
@@ -751,7 +742,7 @@ export const scriptsToReview = (run: BuildRun, plan: Plan): string[] => [...new 
 
 /**
  * The links, in the plan's text: an undoable edit, saved when you save the plan.
- * Each step is recorded as the run was built from it (`builtFrom`), which need not be how the chart has it now: a
+ * Each step is recorded as the run was built from it (`BuildRun.prints`), which need not be how the chart has it now: a
  * review stays open for as long as you like, and the chart can be changed under it. Recorded as the chart then
  * stood, a step changed since the build counted as built, and was never built. Where nothing says what the run was
  * built from, the procedures are linked to their steps and no step is recorded as built.
@@ -762,7 +753,7 @@ function recordAccepted(path: string, script: string, runOverride?: BuildRun | n
 	if (!plan || !run) return;
 	// Only what the script has been given: a unit of it that passed later, and waits for review, is not built yet.
 	const accepted = run.units.filter((u) => u.status === "passed" && isGiven(u, plan) && scriptOf(u, plan) === script);
-	const recorded = recordBuilt(plan, plain(accepted), plain(run.units), builtFrom(run, plan) ?? {});
+	const recorded = recordBuilt(plan, plain(accepted), plain(run.units), plain(run.prints));
 	const finished = !run.scope && !scriptsToReview(run, plan).length && run.units.every((u) => u.status === "passed" || u.status === "kept");
 	savePlan(path, finished ? settleBuilt(recorded, run) : recorded);
 }

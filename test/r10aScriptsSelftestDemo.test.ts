@@ -271,8 +271,8 @@ const read = createFrameReader((body) => {
 	} else if (m.method === "textDocument/documentSymbol") {
 		seen.push(m.params.textDocument.uri);
 		process.stdout.write(frame(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: [{ name: m.params.textDocument.uri, root: seen[0] }] })));
-	} else if (m.method === "textDocument/foldingRange") {
-		process.stdout.write(frame(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: [{ startLine: 0, endLine: 1 }] })));
+	} else if (m.method === "ssl/syntaxTree") {
+		process.stdout.write(frame(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { version: 1, nodes: [] } })));
 	}
 });
 for await (const chunk of Bun.stdin.stream()) read(chunk);
@@ -281,9 +281,10 @@ for await (const chunk of Bun.stdin.stream()) read(chunk);
 			const recorded = await recordStructure({ rootDir: ws, lspCommand: ["bun", okServer], lspVersion: "test-1.0" });
 			expect(recorded.server).toBe("test-1.0");
 			expect(Object.keys(recorded.files)).toEqual(["Mod/Alpha.ssl"]);
-			const entry = recorded.files["Mod/Alpha.ssl"] as { symbols: { name: string; root: string }[]; folds: unknown[] };
+			const entry = recorded.files["Mod/Alpha.ssl"] as { symbols: { name: string; root: string }[]; tree: { nodes: unknown[] } };
 			expect(entry.symbols[0]?.root).toBe(pathToFileURL(ws).href);
 			expect(entry.symbols[0]?.name).toBe(pathToFileURL(alphaPath).href);
+			expect(entry.tree.nodes).toEqual([]);
 
 			// 2. JSON-RPC m.error rejects pending request
 			const errServer = join(dir, "err-lsp.ts");

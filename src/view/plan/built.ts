@@ -63,20 +63,6 @@ export const nodePrints = (plan: Plan): Record<string, string> => {
 	return out;
 };
 
-/**
- * The nodes a run's code was built from, each as it stood then: the prints the run keeps. A run with none, made
- * before runs kept them, is of the plan in front of it for as long as its hash says so, and that plan's nodes are
- * then what it was built from. Past that nothing says what it was built from, and the answer is null.
- *
- * What a plan records as built was once taken from the chart as it stood when a script was accepted. A step whose
- * words were changed between the build and the accepting was recorded as built in its new words: nothing had
- * changed since, "Rebuild what changed" kept its procedure, and the change was never built.
- */
-export function builtFrom(run: Pick<BuildRun, "planHash" | "prints">, plan: Plan): Record<string, string> | null {
-	if (run.prints) return run.prints;
-	return planHashMatches(run.planHash, plan) ? nodePrints(plan) : null;
-}
-
 export type Changes = { changed: string[]; added: string[]; removed: string[] };
 const NONE: Changes = { changed: [], added: [], removed: [] };
 
@@ -140,7 +126,7 @@ export function classifyUnits(run: BuildRun, plan: Plan, moved: Record<string, s
 
 /**
  * Records accepted units: the plan's links, and each node as it stood. A node belongs to the unit that last built it.
- * "As it stood" is `from`, the nodes the units were built from (`builtFrom`), which is not always the plan they are
+ * "As it stood" is `from`, the nodes the units were built from (`BuildRun.prints`), which is not always the plan they are
  * recorded in. A node `from` does not hold was not on the chart that was built, and is not recorded; one the chart
  * has lost since is recorded, and so shows as removed since it was built.
  */
@@ -172,15 +158,14 @@ export function recordBuilt(plan: Plan, accepted: BuildUnit[], all: SpecUnit[], 
 
 /**
  * The whole run is accepted: what the spec only described is settled too, and removed nodes are forgotten.
- * Both are read from the plan the run was built from (`builtFrom`), as `recordBuilt` reads it: every node of the
+ * Both are read from the plan the run was built from (`BuildRun.prints`), as `recordBuilt` reads it: every node of the
  * map was once printed as the chart had it at this moment, a step changed since the build among them. Forgotten
  * are the nodes that plan no longer had. One taken off the chart after the build was built, and stays, to show as
- * removed. Where nothing says what the run was built from, nothing is settled.
+ * removed.
  */
 export function settleBuilt(plan: Plan, run: BuildRun): Plan {
 	const built = builtOf(plan) ?? { units: [], nodes: safeStringMap() };
-	const from = builtFrom(run, plan);
-	if (!from) return plan;
+	const from = run.prints;
 	const ids = new Set(Object.keys(from));
 	const nodes = safeStringMap();
 	for (const [id, print] of Object.entries(built.nodes)) if (ids.has(id) && typeof print === "string") nodes[id] = print;

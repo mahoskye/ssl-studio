@@ -98,7 +98,7 @@ describe("the judge, on what went wrong in the spike", () => {
 });
 
 describe("a run", () => {
-	const make = () => newRun({ hash: "h", model: "ollama/x" }, units(), map());
+	const make = () => newRun({ hash: "h", model: "ollama/x", prints: {} }, units(), map());
 	test("starts with every unit pending, within a token budget", () => {
 		const run = make();
 		expect(run.units.map((u) => u.status)).toEqual(["pending", "pending", "pending"]);
@@ -126,7 +126,7 @@ describe("a run", () => {
 		expect(nextUnit(run)).toBeNull();
 	});
 	test("stops at its budget, tokens or cost", () => {
-		const run = newRun({ hash: "h", model: "paid" }, units(), map(), { cost: 1, tokens: 100 });
+		const run = newRun({ hash: "h", model: "paid", prints: {} }, units(), map(), { cost: 1, tokens: 100 });
 		run.tokens = 100;
 		expect(overBudget(run)).toBe(true);
 		run.tokens = 0;
@@ -144,7 +144,7 @@ describe("a run", () => {
 
 describe("the chart during a run", () => {
 	test("a node shows the worst of its units", () => {
-		const run = newRun({ hash: "h", model: "m" }, [...units(), { name: "Extra", nodes: ["n3"] }], map());
+		const run = newRun({ hash: "h", model: "m", prints: {} }, [...units(), { name: "Extra", nodes: ["n3"] }], map());
 		run.units[0]!.status = "passed";
 		run.units[3]!.status = "stuck";
 		const statuses = nodeStatuses(run);
@@ -153,7 +153,7 @@ describe("the chart during a run", () => {
 		expect(nodeStatuses(null).size).toBe(0);
 	});
 	test("no success while a node has nothing to show", () => {
-		const run = newRun({ hash: "h", model: "m" }, units(), map());
+		const run = newRun({ hash: "h", model: "m", prints: {} }, units(), map());
 		for (const u of run.units) u.status = "passed";
 		expect(unbuiltNodes(plan(), run)).toEqual([]);
 		run.units[1]!.status = "stuck";
@@ -161,7 +161,7 @@ describe("the chart during a run", () => {
 	});
 	test("a node the map explains, with no unit, counts as said", () => {
 		const p = { ...plan(), nodes: [{ id: "n1", kind: "start" as const, text: "s" }, { id: "n9", kind: "step" as const, text: "Forgotten" }] };
-		expect(unbuiltNodes(p, newRun({ hash: "h", model: "m" }, [], map()))).toEqual(["Forgotten"]);
+		expect(unbuiltNodes(p, newRun({ hash: "h", model: "m", prints: {} }, [], map()))).toEqual(["Forgotten"]);
 	});
 });
 

@@ -1,21 +1,10 @@
-// Pass 4, "already on main", P10: the packaged app runs on the Bun that Electrobun bundles (1.4.4) and the tests
-// ran on another (1.3.3). The two read TOML with different readers, which throw different things: the older one
-// an error with its place, the newer one a sentence and no place. What the IDE said of a mistake in project.toml
-// was made from the older one's error, so the app that ships marked the file's last line under the reader's own
-// words. These tests hold what is said to the text alone, and they pass on both runtimes: where the two readers
-// do not agree on what TOML is, the test says so and is skipped on the one it cannot be true on.
+// Pass 4, "already on main", P10: Bun's TOML reader says what is wrong in a sentence, and not where. These tests
+// hold what the IDE says of a mistake in project.toml: the line it is on, in plain words.
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readProject, tomlProblem } from "../src/bun/project";
-
-/**
- * Whether this is the reader the app ships with. Bun 1.3.3's takes for TOML a good deal that is not (a value with
- * no quotes, a line that is no key, a table started twice, a value on the line after its key) and refuses dates;
- * the one in 1.4.4 does neither.
- */
-const SHIPPED_READER = Bun.semver.order(Bun.version, "1.4.0") >= 0;
 
 const ONE_TO_A_LINE = "A key is followed by = and a value, one to a line.";
 const NO_VALUE = "The value is missing: it comes after the =, on the same line.";
@@ -98,9 +87,7 @@ describe("a mistake in a TOML document, on the runtime that ships and on the one
 		});
 	});
 
-	// Only on the reader that ships: the older one takes every one of these texts for TOML, or reads on past the
-	// mistake to a later line (the next test), so there is nothing the same to say of them on it.
-	test.skipIf(!SHIPPED_READER)("what only the reader that ships refuses is said as plainly (Bun 1.4 and later)", () => {
+	test("what is not TOML is said as plainly", () => {
 		expect(
 			said({
 				"no value, a table after it": '[project]\nname = \n\n[folders]\ndocs = "docs"\n',
@@ -150,30 +137,6 @@ describe("a mistake in a TOML document, on the runtime that ships and on the one
 		expect(tomlProblem("a = 1\nb = [1 2]\nc = 3\n")).toEqual({ message: "This line does not read as TOML (the reader says: Expected ',' or ']' in an array but found '2').", line: 2, column: 1 });
 	});
 
-	// Only on the older reader: a record of why a run on it says nothing of what the app does with these files.
-	test.skipIf(SHIPPED_READER)("the reader before it takes several mistakes for TOML, so nothing is marked there (Bun 1.3 only)", () => {
-		expect(
-			said({
-				"no value, a table after it": '[project]\nname = \n\n[folders]\ndocs = "docs"\n',
-				"a value with no quotes": '[style]\npreset = house\n\n[folders]\ndocs = "docs"\n',
-				"a stray character": "a = 1\n?\nc = 3\n",
-				"a table started twice": "[x]\na = 1\n[y]\nb = 1\n[x]\nc = 1\n",
-				"a backslash that starts no code": 'a = 1\nb = "work\\docs"\nc = 3\n',
-				// It reads a table's name with no ] when the text ends there, so the line after is the first it refuses.
-				"a table's name not closed": "a = 1\n[x\nb = 2\n",
-			}),
-		).toEqual({
-			"no value, a table after it": "reads",
-			"a value with no quotes": "reads",
-			"a stray character": "reads",
-			"a table started twice": "reads",
-			"a backslash that starts no code": "reads",
-			"a table's name not closed": "3:1 close bracket was expected here, not b.",
-		});
-		// And it refuses what is right: a date.
-		expect(tomlProblem("due = 2026-01-15\n")).not.toBeNull();
-	});
-
 	test("what is right is not marked, plain or unusual", () => {
 		const right: Record<string, string> = {
 			"as the template writes it": '# note\n\n[project]\nname = "Due dates"\ndescription = "Sets due dates. A demo."\n\n[folders]\ndocs = "docs"      # notes\ncode = "src"\n\n[agent]\n# model = "ollama/qwen3:14b"\n\n[style]\npreset = "house"\n',
@@ -191,10 +154,8 @@ describe("a mistake in a TOML document, on the runtime that ships and on the one
 			"numbers and true and false": "a = 1_000\nb = 0x1F\nc = -1.5e3\nd = true\ne = false\n",
 			"comments alone": "# nothing here yet\n",
 			"tables with nothing in them": "[project]\n[folders]\n",
+			"dates and times": "d = 2024-02-20\ne = 2024-02-20T10:30:00Z\nf = 10:30:00\n",
 		};
-		// Dates are TOML, and the older reader refuses them: it marked a right document (ADR 0018), which the reader
-		// that ships does not.
-		if (SHIPPED_READER) right["dates and times"] = "d = 2024-02-20\ne = 2024-02-20T10:30:00Z\nf = 10:30:00\n";
 		expect(said(right)).toEqual(Object.fromEntries(Object.keys(right).map((name) => [name, "reads"])));
 	});
 });
@@ -274,8 +235,8 @@ describe("where a TOML mistake is, found from the text and not from what the rea
 		expect(long.problem!.message.endsWith(LONG)).toBe(true);
 		expect(long.times).toBeLessThan(300);
 		expect(long.handed).toBeLessThan(10_000_000);
-		// The words before that are the reader's, put plainly; on the reader that ships they are those of the mistake.
-		if (SHIPPED_READER) expect(long.problem!.message).toBe(NO_VALUE + LONG);
+		// The words before that are those of the mistake, put plainly.
+		expect(long.problem!.message).toBe(NO_VALUE + LONG);
 		// Past half a million characters the text is read once and no more: no place is known, so the mark is at the
 		// top and the message says why.
 		const vast = asked(file(13000, 6500));
@@ -301,17 +262,15 @@ describe("a project.toml that does not read", () => {
 
 	test("is told as the editor tells it, with its line, and the defaults apply", async () => {
 		// The Docs panel shows this after "project.toml could not be read, so the defaults apply:". It was the
-		// reader's own sentence: "Unterminated basic string (single-line)" on one runtime, "TOML Parse error:
-		// Unterminated string; newlines must be escaped in basic strings" on the other.
+		// reader's own sentence: "TOML Parse error: Unterminated string; newlines must be escaped in basic strings".
 		const broken = await project('[project]\nname = "Due dates\n\n[folders]\ndocs = "notes"\n');
 		expect(broken).toMatchObject({ configured: true, docs: "docs", error: "line 2: This string is not closed." });
 		expect((await project('[project]\nname = "P"\nname = "Q"\n')).error).toBe("line 3: name is set twice.");
 		expect((await project('[project]\nname = "P"\n[folders]\ndocs = "notes"\n')).error).toBeUndefined();
 	});
 
-	// What the stricter reader means for a project: these files loaded on Bun 1.3 (two of them wrongly, without a
-	// word) and are refused whole by the app that ships. Refused, they must at least be told plainly.
-	test.skipIf(!SHIPPED_READER)("what the reader that ships refuses is refused whole, and told (Bun 1.4 and later)", async () => {
+	// A file the reader refuses is refused whole, so it must at least be told plainly.
+	test("what the reader refuses is refused whole, and told", async () => {
 		const bare = await project('[project]\nname = "P"\n\n[style]\npreset = house\n');
 		expect(bare).toMatchObject({ error: 'line 5: "house" does not read as a value: text goes in quotes.' });
 		expect(bare.stylePreset).toBeUndefined();
@@ -322,8 +281,7 @@ describe("a project.toml that does not read", () => {
 	});
 
 	test("a file saved with a byte order mark is read like any other", async () => {
-		// The mark never reaches the TOML reader: Bun.file's text() drops it. The older reader, handed one, returns an
-		// empty document and no error, so a project saved by an editor that writes the mark would lose its settings.
+		// The mark never reaches the TOML reader: Bun.file's text() drops it.
 		expect(await project(Buffer.from('\uFEFF[project]\nname = "Marked"\n[folders]\ndocs = "notes"\n'))).toMatchObject({ name: "Marked", docs: "notes" });
 	});
 });

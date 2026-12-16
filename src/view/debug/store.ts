@@ -625,7 +625,7 @@ function startWorkspaceHydration(seq: number, canonRoot: string, rawRoot: string
 					: Array.isArray(persisted.selectedFixtures)
 						? persisted.selectedFixtures.filter((f) => insideWs(f))
 						: null;
-			// Ensure hydrated breakpoints have unique IDs (guards legacy persisted IDs).
+			// Ensure hydrated breakpoints have unique IDs.
 			const seenIds = new Set<string>();
 			const safeBps = rawBps
 				.filter((b) => insideWs(b.path))

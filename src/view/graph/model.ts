@@ -1,15 +1,12 @@
 // Graph mode's data: scripts, their regions and procedures, and the calls
-// between procedures. Built from the language server's workspace symbols,
-// document symbols and references: the server resolves DoProc and
-// ExecFunction targets, so a reference from another procedure is a call.
-// Data sources and :INCLUDE edges wait for the server's call graph (L2).
+// between procedures, class relations and data sources. It comes whole from the
+// language server's call graph (`ssl/callGraph`, L2 in docs/LSP-REQUESTS.md).
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
 import type { WorkspaceFolder } from "../../shared/protocol";
 import { folderForPath as findFolderForPath, isInsideAnyRoot } from "../../shared/workspaceFile";
 
 export type ProcIn = { name: string; region?: string; startLine: number; endLine: number };
 export type ScriptIn = { path: string; bytes: number; procedures: ProcIn[]; /** A class file, as the server says. */ isClass?: boolean; /** The script's name, as the server gives it. */ name?: string };
-export type CallIn = { callee: string; path: string; line: number };
 
 export type GraphNodeKind = "procedure" | "datasource" | "unresolved";
 export type GraphNode = { id: string; name: string; path: string; region?: string; line: number; kind?: GraphNodeKind };
@@ -21,8 +18,7 @@ export const procId = (path: string, name: string) => `${path}#${name}`;
 /**
  * What an edge says, from the server's kind for it. DoProc, ExecFunction,
  * RunDS and Include are calls. CreateUdObject, Method and Inherit are the
- * three class relations, sent since starlims-lsp 0.31.0 (L4 in
- * docs/LSP-REQUESTS.md). An older server sends none, and none is drawn.
+ * three class relations (L4 in docs/LSP-REQUESTS.md).
  */
 export type Relation = "call" | "inherits" | "creates" | "method";
 export const relationOf = (kind?: string): Relation => {
@@ -30,28 +26,6 @@ export const relationOf = (kind?: string): Relation => {
 	return k.startsWith("inherit") ? "inherits" : k.startsWith("create") ? "creates" : k.startsWith("method") ? "method" : "call";
 };
 export const RELATION_WORDS: Record<Relation, string> = { call: "calls", inherits: "inherits", creates: "creates an object of", method: "calls the method" };
-
-/** Joins call sites to the procedures that contain them. A site outside any procedure counts as its script's top level. */
-export function assemble(scripts: ScriptIn[], calls: CallIn[]): Graph {
-	const nodes: GraphNode[] = scripts.flatMap((s) => s.procedures.map((p) => ({ id: procId(s.path, p.name), name: p.name, path: s.path, region: p.region, line: p.startLine })));
-	const byPath = new Map(scripts.map((s) => [s.path, s]));
-	const edges = new Map<string, GraphEdge>();
-	const topLevel = new Set<string>();
-	for (const call of calls) {
-		const script = byPath.get(call.path);
-		const caller = script?.procedures.find((p) => p.startLine <= call.line && call.line <= p.endLine);
-		const from = caller ? procId(call.path, caller.name) : `${call.path}#`;
-		if (!caller) topLevel.add(call.path);
-		if (from === call.callee) continue; // recursion, or the declaration itself
-		const key = `${from}→${call.callee}`;
-		const edge = edges.get(key) ?? { from, to: call.callee, crossScript: scriptOf(call.callee) !== call.path, sites: [] };
-		edge.sites.push({ path: call.path, line: call.line });
-		edges.set(key, edge);
-	}
-	const extra = [...topLevel].filter((path) => !byPath.has(path)).sort((a, b) => a.localeCompare(b));
-	const allScripts = extra.length ? [...scripts, ...extra.map((path): ScriptIn => ({ path, bytes: 0, procedures: [] }))] : scripts;
-	return { scripts: allScripts, nodes, edges: [...edges.values()], topLevel: [...topLevel] };
-}
 
 /** Around a focus: what it calls, what calls it, or both (when nothing is said). */
 export type Direction = "both" | "callers" | "callees";
@@ -168,7 +142,7 @@ export function callList(graph: Graph, edges: GraphEdge[]): ListedScript[] {
 // unresolved targets; edges are DoProc, ExecFunction, RunDS and Include, from
 // the procedure holding the call or from the file for code outside every
 // procedure. Include edges run between scripts' top levels here. The class
-// edges (since 0.31.0): CreateUdObject and Inherit end at a class file,
+// edges: CreateUdObject and Inherit end at a class file,
 // which is that script's top level here, and Method at a method.
 
 type Pos = { line: number; character: number };

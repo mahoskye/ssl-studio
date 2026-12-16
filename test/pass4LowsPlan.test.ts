@@ -11,6 +11,7 @@ import { join, resolve } from "node:path";
 import { createRoot, createSignal, flush } from "solid-js";
 import { DEFAULT_SETTINGS } from "../src/shared/protocol";
 import { copySteps, pasteSteps, planHash, printSpec } from "../src/view/plan/assist";
+import { nodePrints } from "../src/view/plan/built";
 import type { BuildRun } from "../src/view/plan/build";
 import { parsePlan, printPlan, setGroup, type Plan } from "../src/view/plan/model";
 
@@ -460,6 +461,7 @@ describe("a build, with opencode faked", () => {
 	const waitingRun = (plan: Plan): BuildRun => ({
 		version: 1,
 		planHash: planHash(plan),
+		prints: nodePrints(plan),
 		model: "ollama/qwen3",
 		status: "stopped",
 		tokens: 0,

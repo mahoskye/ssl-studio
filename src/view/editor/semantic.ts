@@ -17,7 +17,7 @@ export type Legend = { tokenTypes: string[]; tokenModifiers: string[] };
 
 /** What Monaco is told. A server's indices are translated to these, so rule names are known. */
 export const LEGEND: Legend = {
-	// `label` since starlims-lsp 0.32.0, which names what a `:LABEL` declares. It is last there too.
+	// `label` names what a `:LABEL` declares. It is last there too.
 	tokenTypes: ["function", "method", "parameter", "variable", "property", "class", "label"],
 	tokenModifiers: ["declaration", "defaultLibrary", "readonly", "public", "unknown"],
 };

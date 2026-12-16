@@ -1,14 +1,8 @@
-// The blocks view's tree, built from what the language server already
-// gives: document symbols (comment regions, procedures and their
-// parameters) and folding ranges (control flow, comments, :REGION text).
-// No SSL is parsed here (ADR 0003). When the server offers a syntax tree
-// (L1 in docs/LSP-REQUESTS.md) it replaces these two sources.
+// The blocks view's tree, built from the language server's syntax tree (L1 in
+// docs/LSP-REQUESTS.md). No SSL is parsed here (ADR 0003).
 //
 // Everything is line ranges, 1-based and inclusive. The tree covers the
 // file exactly: every line belongs to one leaf, in order (ADR 0002).
-
-export type SymbolIn = { name: string; kind: number; startLine: number; endLine: number; children?: SymbolIn[] };
-export type FoldIn = { startLine: number; endLine: number; kind?: string };
 
 export type NodeKind = "file" | "region" | "procedure" | "block" | "comment" | "text" | "blank" | "raw";
 export type Node = {
@@ -36,58 +30,6 @@ export type Node = {
 
 /** A one-line statement's place: 1-based line, Monaco columns (end exclusive), and its keyword. */
 export type Header = { line: number; startColumn: number; endColumn: number; keyword: string };
-
-// LSP SymbolKind, 1-based as the server sends it.
-const NAMESPACE = 3;
-const PROCEDURE_KINDS = new Set([6, 9, 12]); // Method, Constructor, Function
-
-type Container = { kind: Exclude<NodeKind, "file" | "text" | "blank">; start: number; end: number; name?: string; params?: string[] };
-
-function containers(symbols: SymbolIn[], folds: FoldIn[]): Container[] {
-	const out: Container[] = [];
-	const walk = (list: SymbolIn[]) => {
-		for (const s of list) {
-			if (s.kind === NAMESPACE) out.push({ kind: "region", start: s.startLine, end: s.endLine, name: s.name });
-			else if (PROCEDURE_KINDS.has(s.kind))
-				out.push({ kind: "procedure", start: s.startLine, end: s.endLine, name: s.name, params: (s.children ?? []).map((c) => c.name) });
-			walk(s.children ?? []);
-		}
-	};
-	walk(symbols);
-	for (const f of folds) {
-		if (f.endLine <= f.startLine) continue;
-		// A fold that is a symbol's own range adds nothing.
-		if (out.some((c) => c.start === f.startLine && Math.abs(c.end - f.endLine) <= 1)) continue;
-		out.push({ kind: f.kind === "comment" ? "comment" : "block", start: f.startLine, end: f.endLine });
-	}
-	// Outer first: earlier start, then longer.
-	return out.sort((a, b) => a.start - b.start || b.end - a.end);
-}
-
-/** Lines are 1-based here; symbol and fold lines come 0-based from the server. */
-export function buildTree(lines: string[], symbols: SymbolIn[], folds: FoldIn[]): Node {
-	const count = lines.length;
-	const root: Node = { kind: "file", start: 1, end: count, children: [], key: "file" };
-	const list = containers(symbols, folds)
-		.map((c) => ({ ...c, start: c.start + 1, end: Math.min(count, c.end + 1) }))
-		.filter((c) => c.start >= 1 && c.start <= count && c.end >= c.start);
-
-	// Nest by containment; a range that overlaps without nesting is dropped.
-	const stack: Node[] = [root];
-	for (const c of list) {
-		while (stack.length > 1 && c.start > stack.at(-1)!.end) stack.pop();
-		const parent = stack.at(-1)!;
-		if (c.end > parent.end) continue;
-		const last = parent.children.at(-1);
-		if (last && c.start <= last.end) continue;
-		const node: Node = { ...c, children: [], key: `${c.kind}:${c.name ?? ""}:${c.start}` };
-		parent.children.push(node);
-		stack.push(node);
-	}
-	fill(root, lines);
-	nameFolds(root);
-	return root;
-}
 
 const LEAVES = new Set<NodeKind>(["text", "blank", "raw"]);
 

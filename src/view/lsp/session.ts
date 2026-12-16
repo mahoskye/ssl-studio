@@ -487,16 +487,12 @@ export class LspSession {
 
 	/**
 	 * Fetches atomic non-overlapping preferred `source.fixAll` edits for an open SSL model.
-	 * Returns `supported: false` cleanly against older servers (e.g. starlims-lsp 0.33.1),
-	 * and `cancelled: true` if the model changed/disposed or the LSP session restarted mid-flight.
+	 * Returns `cancelled: true` if the model changed/disposed or the LSP session restarted mid-flight.
 	 */
-	async fixAllEdits(model: monaco.editor.ITextModel): Promise<{ edits: { range: Range; newText: string }[]; fixedCount: number; supported: boolean; cancelled?: boolean }> {
+	async fixAllEdits(model: monaco.editor.ITextModel): Promise<{ edits: { range: Range; newText: string }[]; fixedCount: number; cancelled?: boolean }> {
 		await this.ready();
 		if (model.isDisposed()) {
-			return { edits: [], fixedCount: 0, supported: true, cancelled: true };
-		}
-		if (!this.supportsFixAll()) {
-			return { edits: [], fixedCount: 0, supported: false };
+			return { edits: [], fixedCount: 0, cancelled: true };
 		}
 		const uri = model.uri.toString();
 		const version = model.getVersionId();
@@ -509,21 +505,17 @@ export class LspSession {
 			context: { diagnostics: [], only: ["source.fixAll"] },
 		});
 		if (model.isDisposed() || model.getVersionId() !== version || this.epoch !== myEpoch) {
-			return { edits: [], fixedCount: 0, supported: true, cancelled: true };
+			return { edits: [], fixedCount: 0, cancelled: true };
 		}
 		return pickSourceFixAllResult(raw, uri);
 	}
 
 	/**
 	 * Runs `source.fixAll` against scratch SSL text (not in an open editor tab, e.g. ReviewView)
-	 * and returns the updated text and fixed diagnostic count. Zero LLM tokens; returns unchanged
-	 * with `supported: false` when the connected server does not advertise `source.fixAll`.
+	 * and returns the updated text and fixed diagnostic count. Zero LLM tokens.
 	 */
-	async scratchFixAll(text: string, name = "text.ssl"): Promise<{ text: string; fixedCount: number; supported: boolean }> {
+	async scratchFixAll(text: string, name = "text.ssl"): Promise<{ text: string; fixedCount: number }> {
 		await this.ready();
-		if (!this.supportsFixAll()) {
-			return { text, fixedCount: 0, supported: false };
-		}
 		const myEpoch = this.epoch;
 		const ending = (SCRATCH_EXT.exec(name)?.[1] ?? ".ssl").toLowerCase();
 		const uri = monaco.Uri.file(`${this.root}/.ssl-studio/fixall-${++this.scratchCount}${ending}`).toString();
@@ -538,12 +530,12 @@ export class LspSession {
 				context: { diagnostics: [], only: ["source.fixAll"] },
 			});
 			if (this.epoch !== myEpoch || !this.readyFlag) {
-				return { text, fixedCount: 0, supported: true };
+				return { text, fixedCount: 0 };
 			}
 			const { edits, fixedCount } = pickSourceFixAllResult(raw, uri);
-			if (!edits.length) return { text, fixedCount: 0, supported: true };
+			if (!edits.length) return { text, fixedCount: 0 };
 			const next = applyTextEdits(text, edits);
-			return { text: next, fixedCount: next === text ? 0 : Math.max(1, fixedCount), supported: true };
+			return { text: next, fixedCount: next === text ? 0 : Math.max(1, fixedCount) };
 		} finally {
 			if (this.epoch === myEpoch && this.readyFlag) {
 				this.client.notify("textDocument/didClose", { textDocument: { uri } });
@@ -551,7 +543,7 @@ export class LspSession {
 		}
 	}
 
-	/** The server's semantic tokens in Monaco's form; null from a server without them. */
+	/** The server's semantic tokens in Monaco's form; null while the server offers none yet. */
 	async semanticTokens(model: monaco.editor.ITextModel) {
 		await this.ready();
 		const legend = this.capabilities.semanticTokensProvider?.legend;
@@ -564,7 +556,7 @@ export class LspSession {
 
 	/**
 	 * Where an open document's comments, strings and keywords are, as the server's lexer reads them
-	 * (`ssl/lexicalTokens`, since starlims-lsp 0.32.0). Null from a server without the request, for a document it
+	 * (`ssl/lexicalTokens`). Null while the server offers nothing yet, for a document it
 	 * does not hold, and for one that changed while it was asked: the ranges would be of another text.
 	 */
 	async lexicalTokens(model: monaco.editor.ITextModel): Promise<LexToken[] | null> {
@@ -1181,7 +1173,7 @@ export const sslFormatFailure = (model: monaco.editor.ITextModel) => formatFailu
 export const renameRefusal = (from: string, to: string) =>
 	from ? `The language server would not rename “${from}” to “${to}”. Nothing was changed.` : `The language server would not take “${to}” as the new name. Nothing was changed.`;
 
-/** How the server opens a refusal it gives a reason for (since starlims-lsp 0.35.0). */
+/** How the server opens a refusal it gives a reason for. */
 const REFUSED = /^cannot rename:\s*/i;
 
 /**
@@ -1348,8 +1340,8 @@ function collectWorkspaceChanges(edit: any): [string, { range: Range; newText: s
 }
 
 /** Extracts atomic same-document text edits for `targetUri` from a `source.fixAll` response array. */
-export function pickSourceFixAllResult(raw: unknown, targetUri: string): { edits: { range: Range; newText: string }[]; fixedCount: number; supported: boolean } {
-	if (!Array.isArray(raw)) return { edits: [], fixedCount: 0, supported: true };
+export function pickSourceFixAllResult(raw: unknown, targetUri: string): { edits: { range: Range; newText: string }[]; fixedCount: number } {
+	if (!Array.isArray(raw)) return { edits: [], fixedCount: 0 };
 	const action = raw.find(
 		(a: any) =>
 			a &&
@@ -1359,17 +1351,17 @@ export function pickSourceFixAllResult(raw: unknown, targetUri: string): { edits
 			(a.kind === "source.fixAll" || a.kind.startsWith("source.fixAll.")) &&
 			a.edit,
 	);
-	if (!action) return { edits: [], fixedCount: 0, supported: true };
+	if (!action) return { edits: [], fixedCount: 0 };
 	const entries = collectWorkspaceChanges(action.edit);
-	if (!entries || !entries.length) return { edits: [], fixedCount: 0, supported: true };
+	if (!entries || !entries.length) return { edits: [], fixedCount: 0 };
 	const edits: { range: Range; newText: string }[] = [];
 	for (const [uri, list] of entries) {
 		// Reject any source.fixAll action that tries to modify another document.
-		if (!sameDocUri(uri, targetUri)) return { edits: [], fixedCount: 0, supported: true };
+		if (!sameDocUri(uri, targetUri)) return { edits: [], fixedCount: 0 };
 		edits.push(...list);
 	}
 	const fixedCount = Array.isArray(action.diagnostics) && action.diagnostics.length > 0 ? action.diagnostics.length : edits.length;
-	return { edits, fixedCount, supported: true };
+	return { edits, fixedCount };
 }
 
 /** Converts an LSP CodeAction list into Monaco CodeActions, restricting edits strictly to the open model with RO/URI/disabled/atomicity guards. */

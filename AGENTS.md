@@ -21,6 +21,13 @@
   style settings choose among the server's options; they do not reimplement
   them.
 
+## Only current versions
+
+- Support and test one version of each thing: the pinned `starlims-lsp`, the
+  Bun that Electrobun ships, and the form the app writes its files in today.
+  Do not add a fallback or a reader for an older one, and bring an old branch
+  up to date rather than supporting it as it is (ADR 0060).
+
 ## Text is the source of truth
 
 - The blocks and graph views are projections of the text. An edit in either

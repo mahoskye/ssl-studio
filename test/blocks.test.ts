@@ -1,14 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import { buildTree, coveredLines, neighbour, pathTo, swapLines, type FoldIn, type Node, type SymbolIn } from "../src/view/blocks/model";
+import { coveredLines, neighbour, pathTo, procedureGroups, splitHeader, swapLines, treeFromSyntax, type Node, type SyntaxNodeIn } from "../src/view/blocks/model";
 import data from "./data/structure.json";
 
-const toSymbols = (list: any[]): SymbolIn[] =>
-	list.map((s) => ({ name: s.name, kind: s.kind, startLine: s.range.start.line, endLine: s.range.end.line, children: toSymbols(s.children ?? []) }));
-
+/** A recorded file's tree, as the blocks view makes it: the server's syntax tree, and parameter names from its outline. */
 const tree = (name: string) => {
 	const f = (data as any).files[name];
-	const lines = f.text.split(/\r?\n/);
-	return { lines, root: buildTree(lines, toSymbols(f.symbols), f.folds as FoldIn[]) };
+	const lines: string[] = f.text.split(/\r?\n/);
+	const params = new Map<string, string[]>();
+	const walk = (list: any[]) => {
+		for (const s of list) {
+			if (s.kind === 12 || s.kind === 6) params.set(s.name, (s.children ?? []).map((c: any) => c.name));
+			else walk(s.children ?? []);
+		}
+	};
+	walk(f.symbols);
+	return { lines, root: treeFromSyntax(lines, f.tree.nodes as SyntaxNodeIn[], (procedure) => params.get(procedure)) };
 };
 
 const kinds = (n: Node): any => {
@@ -30,8 +36,8 @@ describe("blocks tree from the recorded server data", () => {
 			file: [
 				"comment",
 				{ "region Validation": ["comment", { "procedure IsUsableId": ["block"] }] },
-				{ "region Labels": ["comment", { "procedure StatusLabel": ["block"] }] },
-				"block",
+				{ "region Labels": ["comment", { "procedure StatusLabel": [{ block: ["block", "block", "block"] }] }] },
+				"block sqlPending",
 			],
 		});
 		const proc = root.children.find((c) => c.name === "Validation")!.children.find((c) => c.kind === "procedure")!;
@@ -45,16 +51,6 @@ describe("blocks tree from the recorded server data", () => {
 	});
 });
 
-test("overlapping ranges do not break coverage", () => {
-	const lines = ["a", "b", "c", "d", "e"];
-	const root = buildTree(lines, [], [
-		{ startLine: 0, endLine: 2 },
-		{ startLine: 1, endLine: 3 },
-		{ startLine: 4, endLine: 9 },
-	]);
-	expect(coveredLines(root)).toEqual([1, 2, 3, 4, 5]);
-});
-
 test("swapping siblings keeps what is between them", () => {
 	const lines = ["p1", "p1 end", "", "p2", "p2 end"];
 	expect(swapLines(lines, { start: 1, end: 2 }, { start: 4, end: 5 })).toEqual({ start: 1, end: 5, lines: ["p2", "p2 end", "", "p1", "p1 end"] });
@@ -62,8 +58,6 @@ test("swapping siblings keeps what is between them", () => {
 	const [, validation, labels] = root.children.filter((c) => c.kind !== "blank");
 	expect(neighbour(root, validation!, 1)).toBe(labels);
 });
-
-import { procedureGroups, splitHeader, treeFromSyntax, type SyntaxNodeIn } from "../src/view/blocks/model";
 
 describe("blocks tree from ssl/syntaxTree (shape version 1)", () => {
 	const r = (a: number, b: number, endChar = 9) => ({ start: { line: a, character: 0 }, end: { line: b, character: endChar } });

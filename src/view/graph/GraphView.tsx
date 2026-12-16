@@ -33,7 +33,7 @@ import { Finder } from "./Finder";
 import { Menu, type MenuItem } from "../Menu";
 import { savePicture } from "./picture";
 import { registerGraphBridge } from "./graphBridge";
-import { lspAnswering, session } from "../lsp/session";
+import { lspAnswering } from "../lsp/session";
 import { aroundFocus, buildImpactPickTargets, callList, choices, computeImpactAnalysis, formatImpactMarkdown, isTestScriptInWorkspace, resolveImpactSeedMode, sameStep, dirId, graphIdle, keptFolds, resolveWorkspaceDisplayPath, withoutUnresolved, fold, gather, isFolderEnd, FOLD_ABOVE, foldId, isDir, isFold, RELATION_WORDS, scriptOf, ticketSubgraphFilter, topLabel, UNRESOLVED, visible, type Direction, type DrawnEdge, type Filter, type FocusLink, type Graph, type ImpactDocSummary, type ImpactNode, type ImpactPickTarget, type ImpactReport, type ListedProc, relationOf, type Relation } from "./model";
 import { asksFirst, chosenKey, layoutGate, openedFoldedNote, openingFolds, openingSize, pictureSize, shownWords, sizeOf, unfoldQuestion, type Chosen, type PictureSize } from "./unfold";
 import { baseName, dirName, joinPath } from "../../shared/paths";
@@ -2348,9 +2348,6 @@ export function GraphView() {
 			</Show>
 			<Show when={graph()?.nodes.length}>
 				<Show when={mode() === "graph"}>
-					<Show when={!session.supports("ssl/callGraph")}>
-						<p class="hint graph-help">Data sources and :INCLUDEs appear once the server offers its call graph.</p>
-					</Show>
 					<div class="graph-stage">
 					<svg
 						class="graph-canvas"
