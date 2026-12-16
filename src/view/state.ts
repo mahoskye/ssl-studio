@@ -4441,9 +4441,7 @@ export async function handleRemoteWorkspaceChange(
 }
 
 // Keep workspace folder state in sync when another window/tab or backend updates workspace metadata.
-on("workspaceChanged", ({ workspace, reason }) => {
-	void handleRemoteWorkspaceChange(workspace, reason);
-});
+on("workspaceChanged", ({ workspace, reason }) => handleRemoteWorkspaceChange(workspace, reason));
 
 // Keep settings, themes, Agent chat session, and per-folder caches in sync when a sibling browser tab saves settings (`C3-11`, `C3-05`).
 on("settingsChanged", () => {
@@ -4458,7 +4456,7 @@ on("settingsChanged", () => {
 	const prevServerConfig = prevSettings.agentServerConfig ?? "";
 	const prevReasoningVariant = prevSettings.agentReasoningVariant ?? "";
 	const prevUseBgService = Boolean(prevSettings.agentUseBackgroundService);
-	void loadSettings().then(() => {
+	return loadSettings().then(() => {
 		if (workspaceResetEpoch() !== startEpoch || snapshot(state).workspace?.root !== startRoot) return;
 		const nextSettings = snapshot(state).settings;
 		const nextLive = nextSettings.livePreview !== false;
