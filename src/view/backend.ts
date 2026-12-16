@@ -10,7 +10,7 @@ function deliver(push: Push) {
 	if (!current?.length) return;
 	for (const listener of [...current]) {
 		try {
-			(listener as (p: unknown) => void)(push.payload);
+			letGoIfDisconnected((listener as (p: unknown) => unknown)(push.payload));
 		} catch {
 			// One failing listener must not prevent delivery to others.
 		}
@@ -27,6 +27,31 @@ export function on<K extends keyof BackendEvents>(event: K, listener: Listener<K
 }
 
 type Caller = (method: string, args: unknown[]) => Promise<unknown>;
+
+/**
+ * A call that could not be answered because the connection to the Bun process closed or was replaced. The user is
+ * told about a lost connection once (`onConnectionLost`); each call it took down is not news of its own.
+ */
+export class ConnectionClosedError extends Error {
+	override name = "ConnectionClosedError";
+}
+
+export function isConnectionClosed(error: unknown): boolean {
+	return error instanceof ConnectionClosedError;
+}
+
+/**
+ * For work started by an event and not awaited by anyone: a call cut off by a closed connection is let go, and
+ * anything else still surfaces as before. Without it, a reset that was halfway through its calls when the
+ * connection closed (or a test's mock backend was torn down) became an unhandled rejection.
+ */
+export function letGoIfDisconnected(work: unknown): void {
+	if (work && typeof (work as PromiseLike<unknown>).then === "function") {
+		Promise.resolve(work).catch((error) => {
+			if (!isConnectionClosed(error)) throw error;
+		});
+	}
+}
 
 /** Told when the browser host's connection drops: nothing works until the page is reloaded. */
 const lost: (() => void)[] = [];
@@ -74,7 +99,7 @@ async function connectSocket(): Promise<Caller> {
 	let replaced = false;
 
 	const failAll = (reason: string) => {
-		for (const waiter of pending.values()) waiter.reject(new Error(reason));
+		for (const waiter of pending.values()) waiter.reject(new ConnectionClosedError(reason));
 		pending.clear();
 	};
 
@@ -97,7 +122,7 @@ async function connectSocket(): Promise<Caller> {
 	const closeThis = () => {
 		replaced = true;
 		open = false;
-		if (!opened) rejectHandshake(new Error("The connection to SSL Studio was replaced."));
+		if (!opened) rejectHandshake(new ConnectionClosedError("The connection to SSL Studio was replaced."));
 		failAll("The connection to SSL Studio was replaced.");
 		try {
 			if (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN) {
@@ -170,7 +195,7 @@ async function connectSocket(): Promise<Caller> {
 	return (method, args) =>
 		new Promise((resolve, reject) => {
 			if (replaced || !open || socket.readyState !== WebSocket.OPEN) {
-				return reject(new Error("The connection to SSL Studio was lost. Reload the page."));
+				return reject(new ConnectionClosedError("The connection to SSL Studio was lost. Reload the page."));
 			}
 			const id = next++;
 			pending.set(id, { resolve, reject });
