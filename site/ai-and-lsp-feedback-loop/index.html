@@ -322,7 +322,7 @@ footer p { margin: 0 0 .6em; }
 <div class="wave-grid ui">
 	<div class="wave-item">
 		<strong><code>textDocument/codeAction</code></strong>
-		<span>15 safe preferred quick fixes (<code>isPreferred: true</code>), explicit-intent <code>equals_vs_strict_equals</code> (<code>isPreferred: false</code>), indented <code>/* @ssl-disable-next-line &lt;code&gt;;</code> merge/insert suppressions, and atomic non-overlapping <code>source.fixAll</code>.</span>
+		<span>12 safe preferred quick fixes (<code>isPreferred: true</code>; 15 in 0.34.0, see <a href="#compat">the update below</a>), explicit-intent <code>equals_vs_strict_equals</code> (<code>isPreferred: false</code>), indented <code>/* @ssl-disable-next-line &lt;code&gt;;</code> merge/insert suppressions, and atomic non-overlapping <code>source.fixAll</code>.</span>
 	</div>
 	<div class="wave-item">
 		<strong><code>textDocument/documentHighlight</code></strong>
@@ -354,7 +354,11 @@ footer p { margin: 0 0 .6em; }
 </div>
 
 <h2 id="compat"><span class="num ui">6</span>Backward compatibility &amp; safety boundaries</h2>
-<p>Because <code>starlims-lsp v0.34.0</code> has not been tagged yet, SSL Studio keeps <code>LSP_PIN</code> at <code>0.33.1</code> while wiring every new provider strictly behind server capability checks (<code>codeActionProvider</code>, <code>documentHighlightProvider</code>, <code>selectionRangeProvider</code>). Against a pinned <code>0.33.1</code> server, all three providers short-circuit with zero JSON-RPC traffic, <code>ReviewView</code> omits <strong>Quick Fix (N)</strong> silently, and running <strong>SSL: Fix All Auto-Fixable Issues</strong> displays a plain non-error notice explaining that the connected server does not advertise <code>source.fixAll</code> yet. Pointing <code>STARLIMS_LSP</code> at a local build—or upgrading to <code>0.34.0+</code> once released—lights up every feature automatically.</p>
+<div class="callout ui">
+	<span class="label">Update, 16 December 2026</span>
+	<p>SSL Studio now pins <code>starlims-lsp 0.35.0</code>, so everything here is on in every build. We skipped <code>0.34.0</code>: its Fix All could change what a script does. Three fixes (<code>prefer_exitcase</code>, <code>unqualified_field_read</code> and <code>unqualified_field_assignment</code>) are now offered one at a time with <code>Ctrl+.</code>, and <code>source.fixAll</code> makes the other 12. The paragraph below describes the state when this was written.</p>
+</div>
+<p>Because <code>starlims-lsp v0.34.0</code> had not been tagged yet, SSL Studio kept <code>LSP_PIN</code> at <code>0.33.1</code> while wiring every new provider strictly behind server capability checks (<code>codeActionProvider</code>, <code>documentHighlightProvider</code>, <code>selectionRangeProvider</code>). Against a pinned <code>0.33.1</code> server, all three providers short-circuit with zero JSON-RPC traffic, <code>ReviewView</code> omits <strong>Quick Fix (N)</strong> silently, and running <strong>SSL: Fix All Auto-Fixable Issues</strong> displays a plain non-error notice explaining that the connected server does not advertise <code>source.fixAll</code> yet. Pointing <code>STARLIMS_LSP</code> at a local build—or upgrading to <code>0.34.0+</code> once released—lights up every feature automatically.</p>
 
 <div class="compare ui">
 	<div class="before"><h4>Before Pass 1 QA · Implicit cross-file trust &amp; stale caps</h4><p><code>translateLspCodeActions</code> trusted any non-read-only <code>file://</code> URI (including files outside the workspace), accepted inverted/fractional coordinates, and <code>LspSession.handleDown()</code> kept old <code>capabilities</code> across server restarts.</p></div>
@@ -371,8 +375,8 @@ footer p { margin: 0 0 .6em; }
 </ul>
 
 <div class="callout lesson ui">
-	<span class="label">What&rsquo;s next</span>
-	<p>Once <code>starlims-lsp#386</code> merges and tags <code>v0.34.0</code>, a one-line <code>LSP_PIN</code> bump in SSL Studio ships zero-token Quick Fixes, Read/Write highlights, and AST Smart Select out of the box to every workspace.</p>
+	<span class="label">Since then</span>
+	<p><code>starlims-lsp#386</code> merged, and the <code>LSP_PIN</code> bump to <code>0.35.0</code> ships zero-token Quick Fixes, Read/Write highlights, and AST Smart Select out of the box to every workspace.</p>
 </div>
 
 </article>
@@ -431,7 +435,7 @@ footer p { margin: 0 0 .6em; }
 			badge: "CI Green · PR #25 & LSP #386",
 			summary: "39 files across 2 repos (+6,570 / -102 lines) · 1,522-line Phase B Bun suite + 106 Go tests · 6 QA passes to PASS",
 			items: [
-				{ name: "starlims-lsp 3.16 provider trio", tag: "starlims-lsp #386", meta: "15 safe fixes + 2 nav APIs", note: "Added textDocument/codeAction (quickfix + atomic source.fixAll), textDocument/documentHighlight (Read/Write), and AST-backed textDocument/selectionRange with catalog specs." },
+				{ name: "starlims-lsp 3.16 provider trio", tag: "starlims-lsp #386", meta: "12 safe fixes + 2 nav APIs", note: "Added textDocument/codeAction (quickfix + atomic source.fixAll), textDocument/documentHighlight (Read/Write), and AST-backed textDocument/selectionRange with catalog specs." },
 				{ name: "1:1 DIAGNOSTIC_HINTS rule-code sync", tag: "Rule Sync", meta: "82 / 82 canonical codes", note: "Replaced 13 drifted slugs with canonical keys verified verbatim against starlims-lsp diagnostic_codes.go (154 total codes) and recognized source === 'ssl-lsp'." },
 				{ name: "Capability-gated Monaco providers & ssl-fix-all", tag: "Editor", meta: "0.33.1 compatible", note: "Ctrl+. lightbulb, Read/Write symbol highlights, Smart Select, and Command Palette 'SSL: Fix All Auto-Fixable Issues' light up automatically on 0.34.0+ and no-op cleanly on 0.33.1." },
 				{ name: "Zero-token Quick Fix (N) in ReviewView", tag: "Review", meta: "0 tokens · undoable", note: "Editable SSL proposals probe scratchFixAll, fix mechanical issues locally (CRLF-safe), refresh caller check badges in place, and restore original checks on Ctrl+Z." }

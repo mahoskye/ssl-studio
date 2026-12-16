@@ -181,8 +181,8 @@ raise-only (it raises, or lets an error out, and returns no failure value),
 or a field on the diagnostic that says "this is the required exception", so
 the IDE can show it as confirmed and not as a finding.
 
-**Released in starlims-lsp 0.32.0 (2026-11-25)**, SSL Studio's pinned
-version (mahoskye/starlims-lsp#371, PR #376). The note is left off a
+**Released in starlims-lsp 0.32.0 (2026-11-25)**
+(mahoskye/starlims-lsp#371, PR #376). The note is left off a
 `/*@private;` procedure that holds a `RaiseError` which leaves it: one that
 no `:TRY` with a `:CATCH`, and no `:ERROR` handler of that procedure,
 catches. A helper that raises nothing itself and only lets an error pass is
@@ -224,8 +224,8 @@ are left alone. The same release reports junk after a block keyword
 as `unexpected_token`; both used to pass. The demo project is still clean
 under it.
 
-**The rest is answered in starlims-lsp 0.33.0 (2026-11-27)**, SSL Studio's
-pinned version, after a run of each on STARLIMS 12; #372 is closed:
+**The rest is answered in starlims-lsp 0.33.0 (2026-11-27)**, after a run of
+each on STARLIMS 12; #372 is closed:
 
 - **The third row** is the warning `iif_guard_ineffective`, for the shape
   that fails at run time. `IIf` works out both of its value arguments, so
@@ -253,9 +253,9 @@ view's range format met an answer that reached past the lines it asked for.
 Filed on `starlims-lsp` as one issue. It asks for no feature of the IDE:
 ordinary semantic tokens, and a defect mended.
 
-**Both are released in starlims-lsp 0.32.0 (2026-11-25)**, SSL Studio's
-pinned version (mahoskye/starlims-lsp#375, PR #376). The two readers named
-above are gone from the IDE.
+**Both are released in starlims-lsp 0.32.0 (2026-11-25)**
+(mahoskye/starlims-lsp#375, PR #376). The two readers named above are gone
+from the IDE.
 
 | Request | Issue |
 | --- | --- |
@@ -345,8 +345,8 @@ as for STARLIMS. That answer is not applied
 Found by the second review of the editor, and checked against the server's
 own specification at 0.32.0 before they were reported: each answer breaks
 a rule the server's catalog states. Three defects, no feature of the IDE.
-**All three are answered in starlims-lsp 0.33.1 (2026-11-27)**, SSL
-Studio's pinned version; #378, #379 and #380 are closed. The IDE needed no
+**All three are answered in starlims-lsp 0.33.1 (2026-11-27)**; #378, #379
+and #380 are closed. The IDE needed no
 change, since it applies what the server answers. `test/lspDefectsAnswered.test.ts`
 asks the pinned server each case; every one of its tests fails on 0.33.0.
 
@@ -406,8 +406,11 @@ parameters as placeholders, which the editor already inserts as one.
 
 Three standard LSP 3.16 requests implemented in `starlims-lsp` (catalog entries
 `feature.code_actions`, `feature.document_highlight`, `feature.selection_range`)
-and wired capability-gated in SSL Studio so pinned `0.33.1` degrades cleanly
-while `0.34.0+` or a local `STARLIMS_LSP` build lights them up automatically:
+and wired capability-gated in SSL Studio, so a server without them degrades
+cleanly. **All three are released in starlims-lsp 0.34.0 (2026-12-15)**
+(mahoskye/starlims-lsp#386). SSL Studio's pinned version is **0.35.0**
+(2026-12-15): 0.34.0 was skipped, because its Fix All could change what a
+script does.
 
 | Request | Method | Capability |
 | --- | --- | --- |
@@ -419,7 +422,7 @@ while `0.34.0+` or a local `STARLIMS_LSP` build lights them up automatically:
 
 **Why:** SSL Studio's editor (`Ctrl+.`), Command Palette (`SSL: Fix All Auto-Fixable Issues`), and `ReviewView` (**Quick Fix (N)**) need deterministic, lexer/parser-backed repairs for mechanical SSL mistakes without duplicating any SSL parsing in the IDE (ADR 0003) or spending LLM tokens.
 
-**Behavior:** advertises `codeActionKinds: ["quickfix", "source.fixAll"]`. Safe mechanical fixes are marked `isPreferred: true` and aggregated non-overlapping into atomic `source.fixAll`; explicit-intent fixes (`equals_vs_strict_equals`) and `@ssl-disable-next-line` suppressions are `isPreferred: false` and excluded from `source.fixAll`.
+**Behavior:** advertises `codeActionKinds: ["quickfix", "source.fixAll"]`. Safe mechanical fixes are marked `isPreferred: true` and aggregated non-overlapping into atomic `source.fixAll`; explicit-intent fixes (`equals_vs_strict_equals`, and since 0.35.0 `prefer_exitcase`, `unqualified_field_read` and `unqualified_field_assignment`) and `@ssl-disable-next-line` suppressions are `isPreferred: false` and excluded from `source.fixAll`.
 
 ### L15: document highlight (`textDocument/documentHighlight`)
 
@@ -428,3 +431,25 @@ while `0.34.0+` or a local `STARLIMS_LSP` build lights them up automatically:
 ### L16: selection range (`textDocument/selectionRange`)
 
 **Why:** AST-aware expand/shrink selection (`Shift+Alt+Right` / `Shift+Alt+Left`) backed by `BuildSyntaxTree` and lexer tokens lets authors select inner string contents, tokens, statements, branches, control-flow blocks, and whole procedures cleanly.
+
+## What 0.35.0 changed (2026-12-15)
+
+None of it was asked for here. It comes from an audit of 0.34.0, and the IDE
+shows or applies it as it comes. `test/lsp035Answers.test.ts` asks the pinned
+server the first three.
+
+- **Fix All makes 12 fixes, not 15.** A missing `:EXITCASE;` and an
+  unqualified class field are offered one at a time only, because repairing
+  them can change what a script does (ADR 0059, Amendments).
+- **A rename can be refused with a reason.** A new name already in use where
+  the symbol is used is an error that names it, and the IDE shows it. Labels,
+  class names, module paths and region names are refused with no reason, so
+  the editor says "Nothing to rename here." A `?name?` placeholder is renamed
+  with its variable.
+- **Names inside a code block are read.** Go to definition, rename, highlights
+  and inlay hints work in `{|x| ...}`, and calls there are in the call graph.
+- **Formatted SQL inside strings changes once.** Its whitespace, line breaks
+  and the casing of names differ from what 0.33.1 wrote. Nothing outside
+  strings does.
+- **False findings are gone:** `comment_swallows_code` on a line commented out
+  with `/*/`, and `unused_variable` for a variable read only in a code block.

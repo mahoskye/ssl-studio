@@ -1,6 +1,6 @@
 # ADR 0059: Capability-Gated LSP Code Actions, Document Highlight, Selection Range & Rule Sync
 
-- **Status:** Accepted
+- **Status:** Accepted; amended 2026-12-16 (see [Amendments](#amendments))
 - **Date:** 2026-12-14
 - **Related:** [ADR 0002](0002-text-is-the-source-of-truth.md), [ADR 0003](0003-the-language-server-owns-ssl.md), [ADR 0058](0058-ssl-starter-pack-profile-aware-prompts-and-lsp-feedback-loop.md), [LSP-REQUESTS.md](../LSP-REQUESTS.md)
 
@@ -31,3 +31,35 @@ Because `starlims-lsp` owns every SSL language fact ([ADR 0003](0003-the-languag
 - Mechanical SSL mistakes (`:if`, `AND`/`OR`/`NOT`, `:ENDFOR`, `oObj.Prop`, `<>`/`#`, `Email()`, `CreateUdObject("Email")`, same-file bare procedure calls, `DoProc` in `:CLASS`, unqualified class fields, missing `:EXITCASE;`) can be fixed in milliseconds via `Ctrl+.`, Command Palette, or `ReviewView` without spending LLM tokens.
 - Zero SSL parsing or heuristic rewriting exists in SSL Studio; every edit comes from `starlims-lsp`.
 - Older pinned `0.33.1` servers degrade gracefully with no errors or broken UI chrome.
+
+## Amendments
+
+What stands above is the decision as it was taken. This section says what has
+changed since.
+
+### 2026-12-16: the pin is 0.35.0, and Fix All makes 12 fixes
+
+`LSP_PIN` moved from `0.33.1` to `0.35.0`, so code actions, document highlight
+and selection range are on in every build. `0.34.0` was skipped: its Fix All
+could change what a script does.
+
+The server now puts a fix in `source.fixAll` only when the script still does
+the same thing afterwards. Three of the fifteen do not meet that. They are
+offered one at a time with `Ctrl+.`, are not preferred, and are in neither
+**SSL: Fix All Auto-Fixable Issues** nor **Quick Fix (N)**:
+
+- **`prefer_exitcase`:** adding `:EXITCASE;` ends a block that may be meant to
+  run several matching branches.
+- **`unqualified_field_read` and `unqualified_field_assignment`:** adding `Me:`
+  moves the method from a local to the class's field. The fix takes every use
+  in the method with it.
+
+So the first consequence above no longer holds for unqualified class fields
+and a missing `:EXITCASE;`: `ReviewView` and the Command Palette do not repair
+them, and `Ctrl+.` does when asked. SSL Studio needed no change for this, since
+it applies what the server sends. `test/lsp035Answers.test.ts` asks the pinned
+server which twelve it makes and that these three are left alone.
+
+A rename can now be refused with a reason, such as a name already in use.
+The reason is shown as the app's other refusals are, in a notice that opens
+"Cannot rename:" (`renameFailure`, `src/view/lsp/session.ts`).
