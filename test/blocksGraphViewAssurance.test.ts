@@ -442,6 +442,20 @@ const localPrompts = {
 		localDialogQueue.choose(title, buttons, options),
 };
 
+/**
+ * Waits until `ready()` holds, flushing Solid between looks, for at most `timeoutMs` (under the 5 s a test may take). A fixed sleep here was a
+ * guess at how long the app takes, and slow macOS runners outlasted it. It does not throw: the `expect` after it
+ * says what was not reached.
+ */
+async function waitUntil(ready: () => boolean, timeoutMs = 3000) {
+	const deadline = Date.now() + timeoutMs;
+	flush();
+	while (!ready() && Date.now() < deadline) {
+		await new Promise((r) => setTimeout(r, 10));
+		flush();
+	}
+}
+
 async function waitForOverlay(timeoutMs = 300) {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
@@ -830,11 +844,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 				expect(graphViewMod.graphTicketHighlight()).toBe("EQ-01");
 				pushEvent("workspaceChanged", { workspace: wsAC, reason: "reset" });
 				// Wait for the reset itself rather than a fixed 40 ms, which a slow runner can outlast.
-				const resetBy = Date.now() + 5000;
-				while (resetCount < 1 && Date.now() < resetBy) {
-					await new Promise((r) => setTimeout(r, 10));
-					flush();
-				}
+				await waitUntil(() => resetCount >= 1);
 				flush();
 				expect(resetCount).toBeGreaterThanOrEqual(1);
 				expect(instance).toBeGreaterThan(1);
@@ -1198,7 +1208,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 					});
 					flush();
 					pushEvent("workspaceChanged", { workspace: wsAC, reason: "reset" });
-					await new Promise((r) => setTimeout(r, 40));
+					await waitUntil(() => resetObserved >= 1);
 					flush();
 					expect(resetObserved).toBeGreaterThanOrEqual(1);
 				},
@@ -1521,7 +1531,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 						});
 						try {
 							flush();
-							await new Promise((r) => setTimeout(r, 40));
+							await waitUntil(() => graphBridgeMod.activeGraphBridge() !== null);
 							flush();
 
 							const bridge = graphBridgeMod.activeGraphBridge()!;
@@ -1597,15 +1607,16 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 				return d;
 			});
 			flush();
-			await new Promise((r) => setTimeout(r, 20));
+			await waitUntil(() => requestedUris.some((u) => u.includes("First.ssl")));
 			expect(requestedUris.some((u) => u.includes("First.ssl"))).toBe(true);
 
 			// Switch props.path to Second.ssl BEFORE First.ssl's callGraph resolves with indexing: true
 			setActiveScript(path2);
 			flush();
-			await new Promise((r) => setTimeout(r, 20));
+			await waitUntil(() => requestedUris.some((u) => u.includes("Second.ssl")));
 			const countBeforeResolve = requestedUris.length;
 			resolveFirstCallGraph({ indexing: true, scripts: [], calls: [] });
+			// A check that nothing more is asked for, so a fixed wait stays: a slow runner cannot fail it.
 			await new Promise((r) => setTimeout(r, 680));
 			// Zero stale retry requests for First.ssl should have fired!
 			expect(requestedUris.slice(countBeforeResolve).some((u) => u.includes("First.ssl"))).toBe(false);
@@ -2052,9 +2063,9 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 				const epochBefore = stateMod.workspaceResetEpoch();
 				// Full reset: close workspace then re-open exact same Primary root -> same workspaceKey(), bumped epoch!
 				pushEvent("workspaceChanged", { workspace: null, settings: { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) }, project: null, files: [] });
-				await new Promise((r) => setTimeout(r, 15));
+				await waitUntil(() => stateMod.state.workspace === null);
 				pushEvent("workspaceChanged", { workspace: wsSame, settings: { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) }, project: null, files: [] });
-				await new Promise((r) => setTimeout(r, 15));
+				await waitUntil(() => stateMod.workspaceResetEpoch() > epochBefore && stateMod.state.workspace?.root === root);
 				expect(stateMod.workspaceResetEpoch()).toBeGreaterThan(epochBefore);
 				expect(stateMod.state.workspace?.root).toBe(root);
 				calls.length = 0;
@@ -2090,9 +2101,9 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 				expect(confirmOverlay).not.toBeNull();
 				const epochBefore = stateMod.workspaceResetEpoch();
 				pushEvent("workspaceChanged", { workspace: null, settings: { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) }, project: null, files: [] });
-				await new Promise((r) => setTimeout(r, 15));
+				await waitUntil(() => stateMod.state.workspace === null);
 				pushEvent("workspaceChanged", { workspace: wsSame, settings: { user: {}, workspace: {}, effective: structuredClone(DEFAULT_SETTINGS) }, project: null, files: [] });
-				await new Promise((r) => setTimeout(r, 15));
+				await waitUntil(() => stateMod.workspaceResetEpoch() > epochBefore && stateMod.state.workspace?.root === root);
 				expect(stateMod.workspaceResetEpoch()).toBeGreaterThan(epochBefore);
 				calls2.length = 0;
 
@@ -2160,7 +2171,7 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 						});
 						try {
 							flush();
-							await new Promise((r) => setTimeout(r, 30));
+							await waitUntil(() => loadCount >= 1 && graphBridgeMod.activeGraphBridge() !== null);
 							flush();
 							expect(loadCount).toBe(1);
 							const bridge = graphBridgeMod.activeGraphBridge()!;
@@ -2172,12 +2183,12 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 							const before = loadCount;
 							const epochBefore = stateMod.workspaceResetEpoch();
 							pushEvent("workspaceChanged", { workspace: wsSame, reason: "reset" });
-							await new Promise((r) => setTimeout(r, 60));
+							await waitUntil(() => stateMod.workspaceResetEpoch() > epochBefore);
 							// Re-enter Graph view to read bridge after reset (handleRemoteWorkspaceChange resets centerView -> "editors")
 							stateMod.setState((s) => {
 								s.centerView = "graph";
 							});
-							flush();
+							await waitUntil(() => loadCount > before && graphBridgeMod.activeGraphBridge()?.filterMode() === "all");
 
 							expect(stateMod.workspaceResetEpoch()).toBeGreaterThan(epochBefore);
 							const refreshedBridge = graphBridgeMod.activeGraphBridge()!;
@@ -2292,8 +2303,8 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 					});
 					try {
 						flush();
-						// Wait for useProject debounce (150ms) + loadGraph()
-						await new Promise((r) => setTimeout(r, 240));
+						// Wait for useProject's debounce (150 ms) and loadGraph() to land, however long that takes here
+						await waitUntil(() => projectMod.docs().length === 1 && (graphBridgeMod.activeGraphBridge()?.targets().length ?? 0) > 0);
 						flush();
 
 						// Custom display name `SharedLib/src/Helpers.ssl` matches secondary disk path `/opt/repos/starlims-core/src/Helpers.ssl`
@@ -2644,7 +2655,7 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 					});
 					try {
 						flush();
-						await new Promise((r) => setTimeout(r, 35));
+						await waitUntil(() => callGraphCount >= 1 && (graphBridgeMod.activeGraphBridge()?.targets().length ?? 0) > 0);
 						flush();
 						const bridge = graphBridgeMod.activeGraphBridge()!;
 						expect(callGraphCount).toBe(1);
@@ -2657,6 +2668,7 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 						stateMod.scriptsChanged.fire(scriptPrimary, stateMod.workspaceResetEpoch() - 1);
 						pushEvent("fileChanged", { path: docFile });
 						pushEvent("fileChanged", { path: scratchScript });
+						// A check that nothing marks stale, so a fixed wait stays: a slow runner cannot fail it.
 						await new Promise((r) => setTimeout(r, 30));
 						flush();
 						expect(bridge.scriptsStale?.()).toBe(false);
@@ -2672,21 +2684,23 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 						// Failed Refresh leaves stale indicator active
 						failNextLoad = true;
 						bridge.refresh();
-						await new Promise((r) => setTimeout(r, 35));
+						await waitUntil(() => callGraphCount >= 2);
+						// The failed load is handled a few microtasks after the call: let them run.
+						await new Promise((r) => setTimeout(r, 10));
 						flush();
 						expect(callGraphCount).toBe(2);
 						expect(bridge.scriptsStale?.()).toBe(true);
 
 						// Successful Refresh clears stale indicator
 						bridge.refresh();
-						await new Promise((r) => setTimeout(r, 35));
+						await waitUntil(() => callGraphCount >= 3 && bridge.scriptsStale?.() === false);
 						flush();
 						expect(callGraphCount).toBe(3);
 						expect(bridge.scriptsStale?.()).toBe(false);
 
 						// WebSocket peer `fileChanged` on secondary-folder `.ds` marks stale WITHOUT auto-refreshing
 						pushEvent("fileChanged", { path: scriptSecDs });
-						await new Promise((r) => setTimeout(r, 35));
+						await waitUntil(() => bridge.scriptsStale?.() === true);
 						flush();
 						expect(bridge.scriptsStale?.()).toBe(true);
 						expect(callGraphCount).toBe(3);
@@ -2707,7 +2721,7 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 							return origReqInner(method);
 						};
 						bridge.refresh();
-						await new Promise((r) => setTimeout(r, 10));
+						await waitUntil(() => callGraphCount >= 4);
 						stateMod.scriptsChanged.fire(scriptPrimary);
 						resolveHeld(sampleGraphResponse());
 						(sessionMod.session as any).request = origReqInner;
@@ -2717,11 +2731,16 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 						expect(bridge.scriptsStale?.()).toBe(true);
 
 						// Full workspace reset clears stale indicator
+						const epochBeforeStaleReset = stateMod.workspaceResetEpoch();
+						const loadsBeforeStaleReset = callGraphCount;
 						pushEvent("workspaceChanged", { workspace: wsMr, reason: "reset" });
-						await new Promise((r) => setTimeout(r, 50));
+						await waitUntil(() => stateMod.workspaceResetEpoch() > epochBeforeStaleReset);
 						stateMod.setState((s) => {
 							s.centerView = "graph";
 						});
+						// The reset reloads the graph: wait for that load to land, or it clears the stale mark set below.
+						await waitUntil(() => callGraphCount > loadsBeforeStaleReset && graphBridgeMod.activeGraphBridge()?.scriptsStale?.() === false);
+						await new Promise((r) => setTimeout(r, 10));
 						flush();
 						expect(graphBridgeMod.activeGraphBridge()?.scriptsStale?.()).toBe(false);
 
