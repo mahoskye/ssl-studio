@@ -621,8 +621,8 @@ describe("Backend & Shared Spec Contracts (CTR-01..14, ERR-01..12, KNOB-05/07)",
 		for (let i = 0; i < bytes.length; i += 7) read(bytes.subarray(i, i + 7));
 		expect(received).toEqual([valid1, valid2]);
 
-		// CTR-02 & KNOB-05: pinned 0.33.1 and configured lspPath first in search order.
-		expect(LSP_PIN).toBe("0.33.1");
+		// CTR-02 & KNOB-05: pinned 0.35.0 and configured lspPath first in search order.
+		expect(LSP_PIN).toBe("0.35.0");
 		const candidates = lspCandidates("/custom/starlims-lsp");
 		expect(candidates[0]).toBe("/custom/starlims-lsp");
 
@@ -1164,9 +1164,9 @@ describe("Cycle 3 Adversarial Regressions (Backend, Themes & Shared): C3-2, C3-3
 		mkdirSync(binDir, { recursive: true });
 		const fakeBin = join(binDir, process.platform === "win32" ? "fake-lsp.cmd" : "fake-lsp.sh");
 		if (process.platform === "win32") {
-			writeFileSync(fakeBin, `@echo off\nif "%1"=="--version" (echo starlims-lsp 0.33.1 & exit /b 0)\nping -n 30 127.0.0.1 >nul\n`);
+			writeFileSync(fakeBin, `@echo off\nif "%1"=="--version" (echo starlims-lsp ${LSP_PIN} & exit /b 0)\nping -n 30 127.0.0.1 >nul\n`);
 		} else {
-			writeFileSync(fakeBin, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "starlims-lsp 0.33.1"; exit 0; fi\nsleep 30\n`);
+			writeFileSync(fakeBin, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "starlims-lsp ${LSP_PIN}"; exit 0; fi\nsleep 30\n`);
 			chmodSync(fakeBin, 0o755);
 		}
 		const prevDirs = { ...dirs };

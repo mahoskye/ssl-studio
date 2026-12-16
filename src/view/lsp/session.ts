@@ -1169,21 +1169,29 @@ export function completionContext(context?: { triggerKind?: number; triggerChara
 	return context?.triggerCharacter ? { triggerKind, triggerCharacter: context.triggerCharacter } : { triggerKind };
 }
 
+/** Why the language server last failed to format a document, by its URI; none once it formats it. */
+const formatFailures = new Map<string, string>();
+export const sslFormatFailure = (model: monaco.editor.ITextModel) => formatFailures.get(model.uri.toString());
+
 /**
  * What is said of a rename the server answered with no edits. It answers so for a new name it will not take (a
  * keyword, the name of a built-in function, something that is no name), and gives no reason. Which of its rules
  * said no is not for the app to guess, which knows no SSL: this says what was asked, and that nothing changed.
  */
-/** Why the language server last failed to format a document, by its URI; none once it formats it. */
-const formatFailures = new Map<string, string>();
-export const sslFormatFailure = (model: monaco.editor.ITextModel) => formatFailures.get(model.uri.toString());
-
 export const renameRefusal = (from: string, to: string) =>
 	from ? `The language server would not rename “${from}” to “${to}”. Nothing was changed.` : `The language server would not take “${to}” as the new name. Nothing was changed.`;
 
-/** What is said of a rename that failed: the server's own words where it gave any (a reason, should it come to give one). */
+/** How the server opens a refusal it gives a reason for (since starlims-lsp 0.35.0). */
+const REFUSED = /^cannot rename:\s*/i;
+
+/**
+ * What is said of a rename that failed: the server's own words where it gave any. A refusal with a reason, as for a
+ * name already in use, opens with "cannot rename:", and is said as the app's own refusals are, not twice over.
+ */
 export const renameFailure = (err: unknown) => {
 	const said = String((err as { message?: unknown } | null)?.message ?? "").trim();
+	const reason = said.replace(REFUSED, "");
+	if (reason && reason !== said) return `Cannot rename: ${reason}${/[.!?]$/.test(reason) ? "" : "."}`;
 	return said ? `Nothing was renamed: ${said}` : "Nothing was renamed: the language server did not answer.";
 };
 

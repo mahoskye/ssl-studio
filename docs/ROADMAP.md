@@ -169,7 +169,7 @@ from the keyboard, and says what it is).
   its doc block as one; the call graph marks class files and draws
   inheritance. Both use what the server's syntax tree already marks.
 - **Classes in the call graph (L4).** In the language server since 0.31.0
-  (mahoskye/starlims-lsp#373), the pinned version: an edge for an object
+  (mahoskye/starlims-lsp#373): an edge for an object
   created, a method called and a class inherited. The graph draws each with
   its own line, names them in its key and its list, and counts them apart
   from calls. The IDE no longer works inheritance out by itself.
@@ -926,10 +926,25 @@ which supersedes one point of ADR 0009.
   ticked rows came in above the table and pushed every row down, so the
   next click meant for a checkbox could land on the bar's Delete. It is
   under the rows now.
-- **starlims-lsp 0.33.1** is the pinned version. Rename refuses `.T.`,
+- **starlims-lsp 0.33.1** became the pinned version. Rename refuses `.T.`,
   `.F.`, `.AND.`, `.OR.` and `.NOT.`; text such as `°` in a string no
   longer moves signature help or a SQL placeholder's hover; `Me:` in a
   class of the workspace lists its own members (L11 to L13).
+
+## starlims-lsp 0.35.0 (2026-12-16)
+
+The pin moved from 0.33.1, past 0.34.0
+([LSP-REQUESTS](LSP-REQUESTS.md), [ADR 0059](adr/0059-lsp-code-actions-document-highlight-selection-range-and-rule-sync.md)).
+
+- **On in every build now:** quick fixes on `Ctrl+.`, **SSL: Fix All
+  Auto-Fixable Issues**, **Quick Fix (N)** in a review, highlights of the
+  name under the cursor, and Smart Select by the syntax tree.
+- **Fix All makes 12 fixes, not 15.** The other three can change what a
+  script does and are offered one at a time.
+- **A refused rename says why,** when the new name is already in use.
+- **Names inside a code block** can be followed, renamed and highlighted.
+- **Formatted SQL inside strings changes once** in a project formatted before
+  ([INSTALL](INSTALL.md)).
 
 ## Planned
 

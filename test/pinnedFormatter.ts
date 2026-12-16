@@ -19,8 +19,8 @@ export function pinnedServer(): string | null {
 	return null;
 }
 
-/** The language server over its standard streams, asked to format one text at a time. */
-export function formatter(path: string) {
+/** The language server over its standard streams, asked about one text at a time. `settings` are its `ssl` settings, where a test needs some. */
+export function formatter(path: string, settings?: object) {
 	const child = spawn(path, ["--stdio"], { stdio: ["pipe", "pipe", "ignore"] });
 	let buffer = Buffer.alloc(0);
 	let next = 0;
@@ -55,7 +55,7 @@ export function formatter(path: string) {
 			send({ id, method, params });
 		});
 	let count = 0;
-	const started = request("initialize", { processId: null, rootUri: "file:///ws", capabilities: {} }).then(() => send({ method: "initialized", params: {} }));
+	const started = request("initialize", { processId: null, rootUri: "file:///ws", capabilities: {}, ...(settings && { initializationOptions: { ssl: settings } }) }).then(() => send({ method: "initialized", params: {} }));
 	return {
 		/** As `LspSession.formatText` does it: the text opened under a name of its own, formatted, closed. */
 		async format(text: string, ending = ".ssl"): Promise<string> {

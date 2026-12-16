@@ -1119,6 +1119,16 @@ describe("The code editor's everyday editing: completion ranges, format on save,
 			};
 			expect(await provider.provideRenameEdits(model, at, "IF")).toEqual({ edits: [], rejectReason: "Nothing was renamed: “IF” is a keyword." });
 			expect(told).toEqual(["Nothing was renamed: “IF” is a keyword."]);
+			// A refusal with a reason (a name already in use, since starlims-lsp 0.35.0) is one sentence, not "Nothing was
+			// renamed: cannot rename: ...".
+			told.length = 0;
+			answer = () => {
+				throw new Error("cannot rename: 'nCount' is already used where this symbol is");
+			};
+			expect(await provider.provideRenameEdits(model, at, "nCount")).toEqual({ edits: [], rejectReason: "Cannot rename: 'nCount' is already used where this symbol is." });
+			expect(told).toEqual(["Cannot rename: 'nCount' is already used where this symbol is."]);
+			expect(renameFailure(new Error("Cannot rename: in use."))).toBe("Cannot rename: in use.");
+			expect(renameFailure(new Error("cannot rename: "))).toBe("Nothing was renamed: cannot rename:");
 			expect(renameFailure(null)).toBe("Nothing was renamed: the language server did not answer.");
 			expect(renameFailure(new Error("  "))).toBe("Nothing was renamed: the language server did not answer.");
 

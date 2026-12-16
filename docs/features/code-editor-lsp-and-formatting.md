@@ -28,7 +28,7 @@ Observable, testable requirements backed by ADRs `0002`, `0003`, `0015`, `0019`,
 | ID | Behavior | Trigger | Expected outcome |
 | --- | --- | --- | --- |
 | `REQ-01` | LSP owns SSL | Any SSL feature | Every SSL token, diagnostic, symbol, fold, hover, completion, rename & format comes from LSP. |
-| `REQ-02` | LSP start & watch | Open WS / crash | Resolves pinned `0.33.1`, spawns `--stdio`, restarts `<=3/60s`, detects `5s` silence. |
+| `REQ-02` | LSP start & watch | Open WS / crash | Resolves pinned `0.35.0`, spawns `--stdio`, restarts `<=3/60s`, detects `5s` silence. |
 | `REQ-03` | LSP doc sync | Open/edit/save/cls | Syncs `file:`/`untitled:` SSL & `.ds` models; serves scoped `workspace/configuration`. |
 | `REQ-04` | SSL IntelliSense | Type / hover / fix | Completion (`:`), hover, sig help, def, refs, codeAction/fixAll, highlights & smart select. |
 | `REQ-05` | SSL rename | `F2` / rename cmd | Runs `prepareRename`, blocks RO targets, applies edits, reports refusals clearly. |
@@ -87,7 +87,7 @@ Feature-owned knobs (`KNOB-*`) and contracts (`CTR-*`). Global Settings UI, them
 | `KNOB-11` | `.prettierrc` rc | Static JSON/YAML | Upward search to folder root; Prettier-only (not SQL); clamped/typed 19 safe keys. |
 | `KNOB-12` | Caps & timers | Module constants | `answerWait` `5s`; `KEEP_AFTER` `1s`; `FORMAT_WHOLE_UP_TO` `400k`; `MAX_WIDENED_LINES` `600`. |
 | `CTR-01` | LSP framing | `Content-Length` | `MAX_HEADER_BYTES` `64 KiB`, `MAX_MESSAGE_BYTES` `64 MiB`; strict length + resync. |
-| `CTR-02` | LSP pin & search | `0.33.1` | `lspPath -> STARLIMS_LSP -> app/bin -> vendor -> PATH -> ~/dev`; `5s` `--version` check. |
+| `CTR-02` | LSP pin & search | `0.35.0` | `lspPath -> STARLIMS_LSP -> app/bin -> vendor -> PATH -> ~/dev`; `5s` `--version` check. |
 | `CTR-03` | LSP process tree | `--stdio` child | Windows `.cmd/.bat` via `cmd.exe` + `taskkill /T /F /PID`; `2s` stop grace; exit kill. |
 | `CTR-04` | Web LSP mux | `createLspRoutes` | Rewrites req IDs, caches/replays `initialize`, dedupes server reqs, restarts at `0` tabs. |
 | `CTR-05` | Custom LSP v1 | `experimental.ssl` | `ssl/syntaxTree`, `ssl/callGraph`, `ssl/lexicalTokens` capability-gated (`LSP-REQUESTS`). |
@@ -162,6 +162,7 @@ Append-only log of changes from the initial design.
 | `2026-12-08` | Cycle 3 Pass 3 fix | 1 QA defect | macOS Settings legacy cmd+ conflict/cleanup via applyGlobalShortcutRebind & Cmd+C refusal label. |
 | `2026-12-14` | ADR 0059 LSP 3.16 | Code actions & UX | Capability-gated `codeAction`/`fixAll`, `documentHighlight`, `selectionRange` & `ssl-fix-all` cmd. |
 | `2026-12-14` | Phase B QA ratchet | LSP safety guards | Single-doc codeAction fence, atomic WorkspaceEdit, integer/ordered ranges, cancel & cap reset. |
+| `2026-12-16` | LSP pin `0.35.0` | Pin `0.33.1` | Fix All makes 12 fixes, not 15; a refused rename gives its reason; SQL in strings reformats once. |
 
 ---
 

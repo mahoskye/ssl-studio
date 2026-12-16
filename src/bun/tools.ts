@@ -6,7 +6,7 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { validateAgentServerUrl } from "../shared/agentCustomizations";
 import type { ToolStatus } from "../shared/protocol";
 
-export const LSP_PIN = "0.33.1";
+export const LSP_PIN = "0.35.0";
 export const OPENCODE_RANGE = { min: "2.2.5", below: "2.6.0" };
 const MAX_TOOL_STDOUT_BYTES = 64 * 1024;
 

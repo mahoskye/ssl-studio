@@ -5,18 +5,20 @@
 // 4. Behavioral ReviewView mount tests (CRLF EOL sync, Quick Fix check refresh, non-resurrecting note handoff,
 //    synchronous isQuickFixing re-entry lock, debounce stale clear, Ctrl+Z restore, Tidy Step 5 disableQuickFix)
 // 5. Behavioral Command Palette `fixAllActiveSslDocument` tests + 27-theme WCAG AA contrast sweep
-// 6. Live JSON-RPC stdio round-trip against locally built ../starlims-lsp/bin/starlims-lsp (when present)
+// 6. Live JSON-RPC stdio round-trip against the pinned starlims-lsp (when present)
 import { afterAll, describe, expect, mock, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
 import { createFrameReader, frame } from "../src/bun/frames";
+import { LSP_PIN } from "../src/bun/tools";
 import { DIAGNOSTIC_HINT_CODES, diagnosticFixHint, formatDiagnosticsForPrompt } from "../src/shared/sslStarterPack";
 import { allOklchThemes, studioVars } from "../src/shared/oklchTheme";
 import { contrast, TEXT } from "../src/shared/contrast";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
 import { applyTextEdits } from "../src/view/lsp/edits";
+import { pinnedServer } from "./pinnedFormatter";
 
 function parseHexRgb(hex: string): [number, number, number] {
 	const raw = hex.replace("#", "").trim();
@@ -1347,10 +1349,11 @@ describe("ADR 0059: ReviewView Quick Fix behavioral mount, check refresh, Comman
 	});
 });
 
-// Live JSON-RPC stdio round-trip against locally built ../starlims-lsp/bin/starlims-lsp when available.
-const localLspBin = resolve(import.meta.dir, "..", "..", "starlims-lsp", "bin", process.platform === "win32" ? "starlims-lsp.exe" : "starlims-lsp");
+// Live JSON-RPC stdio round-trip against the pinned server (vendor/ or STARLIMS_LSP). It asked a build in the sibling
+// checkout, which is whatever was last built there.
+const pinnedLsp = pinnedServer();
 
-describe("ADR 0059: live JSON-RPC integration with built ../starlims-lsp/bin/starlims-lsp", () => {
+describe(`ADR 0059: live JSON-RPC integration with starlims-lsp ${LSP_PIN}`, () => {
 	let proc: ReturnType<typeof Bun.spawn> | null = null;
 	let nextId = 1;
 	const pending = new Map<number, (msg: any) => void>();
@@ -1391,21 +1394,16 @@ describe("ADR 0059: live JSON-RPC integration with built ../starlims-lsp/bin/sta
 			});
 		});
 
-	afterAll(() => {
-		try {
-			if (proc) {
-				sendMsg({ jsonrpc: "2.0", id: nextId++, method: "shutdown", params: null });
-				sendMsg({ jsonrpc: "2.0", method: "exit" });
-				proc.kill();
-			}
-		} catch {
-			// Best-effort cleanup.
-		}
+	// Stopped with nothing written to it: a `shutdown` still on its way when the process ends is an EPIPE that no
+	// `try` here sees, and on Windows it failed the run between two test files.
+	afterAll(async () => {
+		proc?.kill();
+		await proc?.exited;
 		proc = null;
 	});
 
-	test.skipIf(!existsSync(localLspBin))("end-to-end initialize, codeAction/source.fixAll, documentHighlight, and selectionRange over stdio", async () => {
-		proc = Bun.spawn([localLspBin, "--stdio"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+	test.skipIf(!pinnedLsp)("end-to-end initialize, codeAction/source.fixAll, documentHighlight, and selectionRange over stdio", async () => {
+		proc = Bun.spawn([pinnedLsp!, "--stdio"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 		const reader = createFrameReader((body) => {
 			const msg = JSON.parse(body);
 			if (typeof msg.id === "number" && pending.has(msg.id)) {
