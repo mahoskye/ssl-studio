@@ -113,3 +113,31 @@ export async function searchableFileText(text: string, path: string): Promise<st
 	const lexical = language === "ssl" ? await orNull(session.scratchLexical(text, baseName(path))) : null;
 	return plain(text, language, lexical, path);
 }
+
+/** Whether a piece of a text lies in a comment: its line (from 1), its first character (from 0) and its length, as a `LinkTo` has them. */
+export type InComment = (line: number, column: number, length: number) => boolean;
+
+/**
+ * Where the comments of a text are, for the links kept in them. The text is a file's, open or not. The server is
+ * asked only while it runs and answers: a file is not held back from being moved or deleted by one that does not,
+ * and the grammar's comments stand in for its answer.
+ *
+ * A data source's body may be SSL or SQL, and only the server can tell. Without its answer a place there is in a
+ * comment only if it is one in both: the grammar takes SQL's `/* ... *\/` for an SSL comment that runs on to a `;`.
+ */
+export async function commentsIn(text: string, path: string): Promise<InComment> {
+	const language = languageFor(path);
+	const asks = language === "ssl" && lspReadyEpoch() > 0 && session.answering;
+	const lexical = asks ? await orNull(session.scratchLexical(text, baseName(path))) : null;
+	const eitherLanguage = language === "ssl" && !lexical && isDataSourceName(path);
+	const readings = eitherLanguage
+		? [withoutComments(text, "ssl", null, (lines) => sslCommentSpans(lines)), withoutComments(text, "sql", null)]
+		: [plain(text, language, lexical, path)];
+	const was = text.split(/\r?\n/);
+	const now = readings.map((reading) => reading.split(/\r?\n/));
+	// A comment is written over with spaces and nothing else is changed, so what was there and is now blank was in one.
+	return (line, column, length) => {
+		const piece = was[line - 1]?.slice(column, column + length) ?? "";
+		return piece.trim() !== "" && now.every((lines) => lines[line - 1]!.slice(column, column + length).trim() === "");
+	};
+}

@@ -718,8 +718,10 @@ const COMMENT_PATH_RE = /(?:(?:\.\.?\/|\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+
 /**
  * The links across the workspace's Markdown documents, `.plan.json` files (`targets`, `node.docs`,
  * `built.units[].script`, `built.tests.script`, `scripts`, `testScripts`), CSV/TSV registries under
- * `registries/`, and comment-only lines/blocks in `.ssl`/`.srvscr`/`.ds`/`.sql` files that lead
- * to a file or into a folder: what a rename leaves pointing at the old name.
+ * `registries/`, and comment-only lines/blocks in `.sql` files that lead to a file or into a folder:
+ * what a rename leaves pointing at the old name.
+ * In `.ssl`/`.srvscr`/`.ds` files every path that leads there is given, in a comment or not: those are
+ * candidates, which the view's `linksTo` (`src/view/linksTo.ts`) keeps or drops by the language server's word.
  * Skips frozen `docs/exports/` and `*\/exports/` snapshot folders.
  */
 export async function linksTo(files: WorkspaceFiles, target: string): Promise<LinkTo[]> {
@@ -735,6 +737,8 @@ export async function linksTo(files: WorkspaceFiles, target: string): Promise<Li
 		.filter(Boolean)
 		.map(fold);
 	const targetRel = relative(root, resolvedTarget).split(sep).join("/");
+	// Every path that leads to the target says its name: a code line without it is not searched for paths at all.
+	const targetName = basename(resolvedTarget).toLowerCase();
 	const found: LinkTo[] = [];
 	const PLAN_JSON = /\.plan\.json$/i;
 	/**
@@ -913,14 +917,15 @@ export async function linksTo(files: WorkspaceFiles, target: string): Promise<Li
 		}
 
 		if (isCode) {
-			// Respect ADR 0003: never parse SSL syntax — only inspect comment-only lines/blocks.
+			// SQL: comment-only lines and blocks. SSL: every line, read as no SSL at all (ADR 0003). Where a script's
+			// comments are is the language server's to say, and only the view can ask it.
 			const isSql = /\.sql$/i.test(path);
 			const lines = text.split(/\r?\n/);
 			let inBlock = false;
 			for (let li = 0; li < lines.length; li++) {
 				const rawLine = lines[li]!;
 				const trimmed = rawLine.trim();
-				let commentOnly = false;
+				let commentOnly = !isSql;
 				let commentSlice = rawLine;
 				if (isSql) {
 					if (inBlock) {
@@ -949,44 +954,8 @@ export async function linksTo(files: WorkspaceFiles, target: string): Promise<Li
 							commentOnly = true;
 						}
 					}
-				} else {
-					// SSL / .srvscr / .ds: `/* ... ;` (or `/* ... */`) and `// ...` comment-only lines/blocks.
-					if (inBlock) {
-						const semiIdx = rawLine.indexOf(";");
-						const starIdx = rawLine.indexOf("*/");
-						const closeIdx =
-							semiIdx >= 0 && starIdx >= 0 ? Math.min(semiIdx, starIdx) : semiIdx >= 0 ? semiIdx : starIdx;
-						const closeLen = closeIdx === starIdx && starIdx >= 0 ? 2 : 1;
-						if (closeIdx >= 0) {
-							inBlock = false;
-							if (!rawLine.slice(closeIdx + closeLen).trim()) {
-								commentOnly = true;
-								commentSlice = rawLine.slice(0, closeIdx);
-							}
-						} else {
-							commentOnly = true;
-						}
-					} else if (trimmed.startsWith("//")) {
-						commentOnly = true;
-					} else if (trimmed.startsWith("/*")) {
-						const openIdx = rawLine.indexOf("/*");
-						const semiIdx = rawLine.indexOf(";", openIdx + 2);
-						const starIdx = rawLine.indexOf("*/", openIdx + 2);
-						const closeIdx =
-							semiIdx >= 0 && starIdx >= 0 ? Math.min(semiIdx, starIdx) : semiIdx >= 0 ? semiIdx : starIdx;
-						const closeLen = closeIdx === starIdx && starIdx >= 0 ? 2 : 1;
-						if (closeIdx >= 0) {
-							if (!rawLine.slice(closeIdx + closeLen).trim()) {
-								commentOnly = true;
-								commentSlice = rawLine.slice(0, closeIdx);
-							}
-						} else {
-							inBlock = true;
-							commentOnly = true;
-						}
-					}
 				}
-				if (!commentOnly) continue;
+				if (!commentOnly || !rawLine.toLowerCase().includes(targetName)) continue;
 				const seenCols = new Set<number>();
 				const tryPushToken = (rawTok: string, col: number) => {
 					const before = rawLine.slice(Math.max(0, col - 8), col);

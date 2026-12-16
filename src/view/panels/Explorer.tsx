@@ -9,6 +9,7 @@ import { createEffect, createMemo, createSignal, createStore, For, onSettled, re
 import type { DocFile, Entry, WorkspaceFolder } from "../../shared/protocol";
 import { level } from "../../shared/houseStyle";
 import { backend, inApp } from "../backend";
+import { linksTo } from "../linksTo";
 import { ask, choose, quickPick } from "../dialogs";
 import {
 	activePath,
@@ -875,7 +876,7 @@ async function trash(entry: Entry): Promise<string | null> {
 	const allDocs = docs();
 	const root = state.workspace.root;
 	const [incoming, allNames, nestedGitRepos] = await Promise.all([
-		backend.linksTo(entry.path).catch(() => []),
+		linksTo(entry.path).catch(() => []),
 		backend.namesIn().catch(() => []),
 		entry.kind === "dir"
 			? backend.nestedRepos(entry.path).catch(() => ({ repos: [] as string[], truncated: true }))

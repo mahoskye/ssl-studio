@@ -3,9 +3,12 @@
 // Working Documents, Tickets & Exports.
 // Spec: docs/features/working-documents-tickets-and-exports.md
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
+import { linksTo as backendLinksTo } from "../src/bun/project";
+import { WorkspaceFiles } from "../src/bun/workspace";
 import { BOUNDARY, contrast, TEXT } from "../src/shared/contrast";
 import { normalizeMenuEntries, placeMenu, placeSubmenu } from "../src/shared/contextMenu";
 import { applyMultiSelectClick } from "../src/shared/docSelection";
@@ -20,6 +23,7 @@ import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import { foldedFrom, moveIndex, treeStep, typeAhead, withFold } from "../src/view/panels/rowMoves";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
+import { formatter, pinnedServer } from "./pinnedFormatter";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const readSrc = (rel: string) => readFileSync(resolve(REPO_ROOT, rel), "utf8").replace(/\r\n/g, "\n");
@@ -338,6 +342,8 @@ const { itemsOf } = await import("../src/view/MenuBar");
 const { chooseFromMenu, RowMenu, rowMenuOpen } = await import("../src/view/panels/RowMenu");
 const viewDocs = await import("../src/view/projectDocs");
 const docsPanel = await import("../src/view/panels/Docs");
+const { linksTo } = await import("../src/view/linksTo");
+const sessionModule = await import("../src/view/lsp/session");
 
 const origWorkspace = snapshot(state).workspace;
 const origProject = snapshot(state).project;
@@ -4896,5 +4902,201 @@ describe("7. Cycle 3 Adversarial QA View Ratchets [REQ-02][REQ-07][REQ-09][REQ-1
 				expect(loaded.effective).not.toBe(DEFAULT_SETTINGS);
 			},
 		);
+	});
+});
+
+// =============================================================================
+// Links kept in script comments: which places are comments is the language server's to say (ADR 0003)
+// =============================================================================
+
+describe("links in script comments follow a rename by the language server's comments [REQ-17]", () => {
+	const { session } = sessionModule;
+	const server = pinnedServer();
+	const OLD = "docs/specs/old-rule.md";
+	const NEW = "docs/specs/new-rule.md";
+	const SCRIPT = [
+		"/* The rule */ and its reasons are in", // 1: the comment goes on past the `*/`, to its `;`
+		`   ${OLD} */ and ${OLD}`, // 2
+		`   and, last, ${OLD};`, // 3
+		'sHelp := "How to read it:', // 4: a string that runs over lines
+		`/* ${OLD}`, // 5: in the string
+		`${OLD};`, // 6: in the string
+		'";', // 7
+		`nDays := 1; /* counted as in ../${OLD};`, // 8: a comment after code
+		`sPath := "${OLD}";`, // 9
+		"",
+	];
+	const FOLLOWED = SCRIPT.map((line, i) => ([1, 2, 7].includes(i) ? line.replaceAll(OLD, NEW) : line));
+	let dir = "";
+
+	beforeAll(async () => {
+		const { loadGrammar } = await import("../src/view/editor/textmate");
+		const savedFetch = globalThis.fetch;
+		const shipped = (name: string) => readFileSync(resolve(REPO_ROOT, "src/view/public", name));
+		(globalThis as any).fetch = async (url: string) => new Response(shipped(String(url).includes("onig.wasm") ? "onig.wasm" : "grammar/ssl.tmLanguage.json"));
+		try {
+			await loadGrammar();
+		} finally {
+			globalThis.fetch = savedFetch;
+		}
+	});
+
+	const put = (rel: string, text: string) => {
+		mkdirSync(resolve(dir, rel, ".."), { recursive: true });
+		writeFileSync(join(dir, rel), text);
+	};
+	const onDisk = (rel: string) => readFileSync(join(dir, rel), "utf8");
+
+	beforeEach(() => {
+		resetViewState();
+		dir = realpathSync(mkdtempSync(join(tmpdir(), "ssl-studio-comment-links-")));
+		put(NEW, "# Rule\n");
+		setState((s) => {
+			s.workspace = { root: dir, name: "links", folders: [{ path: dir, name: "links", primary: true, readOnly: false }] };
+		});
+		flush();
+		chooseHandler = (_said, options) => options?.[0] ?? null;
+	});
+	afterEach(() => {
+		rmSync(dir, { recursive: true, force: true });
+		resetViewState();
+	});
+
+	/** The real finder over real files; only the window's connection to it is the mock's. */
+	const overDisk = <T,>(fn: () => Promise<T>) =>
+		withMockBackend((method, args) => {
+			if (method === "linksTo") return backendLinksTo(new WorkspaceFiles(dir), String(args[0]));
+			if (method === "read") return { path: String(args[0]), text: readFileSync(String(args[0]), "utf8"), binary: false, mtime: 1 };
+			if (method === "write") {
+				writeFileSync(String(args[0]), String(args[1]));
+				return { mtime: 2 };
+			}
+			if (method === "docs" || method === "namesIn" || method === "files") return [];
+			return null;
+		}, fn);
+	const rename = () => overDisk(() => viewDocs.followRename(join(dir, OLD), join(dir, NEW), []));
+	const found = () => overDisk(async () => (await linksTo(join(dir, OLD))).map((link) => [link.line, link.column]));
+
+	/** The view's session with `lexical` answering for the server. */
+	async function withServer(lexical: (text: string, ending: string) => Promise<unknown[]>, fn: () => Promise<void>) {
+		const client = session.client as any;
+		const texts = new Map<string, string>();
+		client.notify = (method: string, params: any) => {
+			if (method === "textDocument/didOpen") texts.set(params.textDocument.uri, params.textDocument.text);
+		};
+		client.request = async (method: string, params: any) => {
+			if (method === "initialize") return { serverInfo: { name: "starlims-lsp" }, capabilities: { experimental: { ssl: { lexicalTokens: 1 } } } };
+			if (method !== "ssl/lexicalTokens") return null;
+			const uri = String(params.textDocument.uri);
+			return { version: 1, tokens: await lexical(texts.get(uri)!, uri.slice(uri.lastIndexOf("."))) };
+		};
+		try {
+			await session.start(dir);
+			await fn();
+		} finally {
+			delete client.notify;
+			delete client.request;
+			session.reset();
+		}
+	}
+
+	/** The same checks whoever says where the comments are. */
+	async function followsCommentsOnly(served: boolean) {
+		for (const eol of ["\n", "\r\n"]) {
+			put("src/Rule.ssl", SCRIPT.join(eol));
+			expect(await found()).toEqual([
+				[2, 3],
+				[2, 3 + OLD.length + 8],
+				[3, 14],
+				[8, SCRIPT[7]!.indexOf("../")],
+			]);
+			await rename();
+			expect(onDisk("src/Rule.ssl")).toBe(FOLLOWED.join(eol));
+		}
+		rmSync(join(dir, "src"), { recursive: true });
+		// A data source whose body is SQL has SQL's comments, and an SQL file keeps its own reader.
+		// Without the server nothing says that the body is SQL: only what is a comment in SSL too is followed.
+		const query = (path: string, dashed = path) => `select ID -- see ${dashed}\nfrom SAMPLES /* and\n${path} */ where NOTE = '${OLD}'\n`;
+		put("src/Late.ds", query(OLD));
+		put("schema/late.sql", `-- ${OLD}\nselect '${OLD}' from SAMPLES\n`);
+		await rename();
+		expect(onDisk("src/Late.ds")).toBe(query(NEW, served ? NEW : OLD));
+		expect(onDisk("schema/late.sql")).toBe(`-- ${NEW}\nselect '${OLD}' from SAMPLES\n`);
+	}
+
+	test.skipIf(!server)("by the pinned server's own answers: past a `*/` inside a comment, after code, and never in a string", async () => {
+		const lsp = formatter(server!);
+		let asked = 0;
+		try {
+			await withServer((text, ending) => (asked++, lsp.lexical(text, ending)), () => followsCommentsOnly(true));
+		} finally {
+			lsp.stop();
+		}
+		expect(asked).toBeGreaterThan(0);
+	}, 30_000);
+
+	test("with no server running, by the grammar's comments", async () => {
+		session.reset();
+		await followsCommentsOnly(false);
+	});
+
+	test("a server that runs and does not answer is not waited for", async () => {
+		Object.defineProperty(session, "answering", { configurable: true, get: () => false });
+		try {
+			await withServer(() => new Promise(() => {}), () => followsCommentsOnly(false));
+		} finally {
+			delete (session as any).answering;
+		}
+	});
+
+	test("the server's word stands over the grammar's", async () => {
+		put("src/Rule.ssl", SCRIPT.join("\n"));
+		const second = { kind: "comment", range: { start: { line: 8, character: 0 }, end: { line: 8, character: 99 } } };
+		await withServer(async () => [second], async () => {
+			expect(await found()).toEqual([[9, 10]]);
+		});
+	});
+
+	test("what is typed in an open script while the server is asked is kept", async () => {
+		put("src/Rule.ssl", `/* ${OLD};\n`);
+		const path = join(dir, "src", "Rule.ssl");
+		const comment = { kind: "comment", range: { start: { line: 0, character: 0 }, end: { line: 0, character: OLD.length + 4 } } };
+		let confirmed = false;
+		let typed = false;
+		chooseHandler = (_said, options) => ((confirmed = true), options?.[0] ?? null);
+		await withServer(
+			async () => {
+				if (confirmed && !typed) {
+					typed = true;
+					const model = documents.get(canonical(path))!.model;
+					model.setValue(`${model.getValue()}nTyped := 1;\n`);
+				}
+				return [comment];
+			},
+			() =>
+				overDisk(async () => {
+					await openFile(path);
+					await viewDocs.followRename(join(dir, OLD), join(dir, NEW), []);
+					expect(typed).toBe(true);
+					expect(documents.get(canonical(path))!.model.getValue()).toBe(`/* ${NEW};\nnTyped := 1;\n`);
+				}),
+		);
+	});
+
+	test("no part of the view asks the backend past `linksTo`, and neither reader looks for an SSL comment's end", () => {
+		const past = (readdirSync(resolve(REPO_ROOT, "src/view"), { recursive: true }) as string[])
+			.filter((file) => /\.tsx?$/.test(file) && readSrc(`src/view/${file}`).includes("backend.linksTo("))
+			.map((file) => file.replaceAll("\\", "/"));
+		expect(past).toEqual(["linksTo.ts"]);
+		const finder = readSrc("src/bun/project.ts");
+		const rewriter = readSrc("src/view/projectDocs.ts");
+		for (const fn of [
+			finder.slice(finder.indexOf("export async function linksTo("), finder.indexOf("export async function namesIn(")),
+			rewriter.slice(rewriter.indexOf("function rewriteCodeCommentPaths("), rewriter.indexOf("async function followPaths(")),
+		]) {
+			expect(fn.length).toBeGreaterThan(500);
+			expect(fn).not.toContain('indexOf(";"');
+			expect(fn).not.toContain('startsWith("//")');
+		}
 	});
 });
