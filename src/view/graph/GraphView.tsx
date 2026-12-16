@@ -22,6 +22,7 @@ import ELK from "elkjs/lib/elk.bundled.js";
 import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, Show, untrack } from "solid-js";
 import { level } from "../../shared/houseStyle";
 import { backend } from "../backend";
+import { linksTo } from "../linksTo";
 import { regionColor } from "../editor/regions";
 import { canonical, documents, folderForPath, isCallGraphScriptPath, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openFile, openToSide, primaryFolder, readOnlyFolderForPath, relativeInWorkspace, restartLsp, scriptsChanged, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
@@ -1851,7 +1852,7 @@ export function GraphView() {
 			const { chooseFromMenu } = await import("../panels/RowMenu");
 			if (!stillHere()) return;
 			const [links, schemaTables] = await Promise.all([
-				backend.linksTo(boxPath).catch(() => []),
+				linksTo(boxPath).catch(() => []),
 				schemaTablesForScript(boxPath).catch(() => [] as DocFile[]),
 			]);
 			if (!stillHere()) return;

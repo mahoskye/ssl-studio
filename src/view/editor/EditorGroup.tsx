@@ -35,7 +35,7 @@ import { sslCommentSpans } from "./textmate";
 import { tabLabels } from "./tabs";
 import { Menu, type MenuItem } from "../Menu";
 import { shellKeysLabel } from "../keys";
-import { backend } from "../backend";
+import { linksTo } from "../linksTo";
 import { docs, isMarkdown, isTable } from "../project";
 import { DOC_FOLDERS, isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
 import { docsGoverningFile, ticketForFile } from "../../shared/workContext";
@@ -1037,7 +1037,7 @@ export function EditorGroup(props: { index: number }) {
 			if (!isGovernableFile() || !p) return null;
 			return { path: p, fp: docsFingerprint() };
 		},
-		({ path }) => backend.linksTo(path).catch(() => []),
+		({ path }) => linksTo(path).catch(() => []),
 	);
 	const governingRaw = createMemo(() => {
 		const p = active();
