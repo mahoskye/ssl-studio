@@ -1008,13 +1008,9 @@ export function runLocalSqlDataSource(options: LocalSqlRunOptions): LocalSqlRunO
 					const query = db.query(bound.sql);
 					try {
 						const rawNames = query.columnNames;
-						const declaredCount = query.declaredTypes.length;
-						const colCount = Math.max(rawNames.length, declaredCount);
+						const colCount = rawNames.length;
 						if (colCount > 0) {
-							// Bun 1.3 deduplicates `query.columnNames` (`declaredCount > rawNames.length`);
-							// Bun 1.4+ returns all column names including duplicates (`new Set(rawNames).size < rawNames.length`).
-							const hasDuplicateColumns =
-								declaredCount > rawNames.length || new Set(rawNames).size < rawNames.length;
+							const hasDuplicateColumns = new Set(rawNames).size < rawNames.length;
 							let columns = rawNames;
 							const renderedRows: unknown[][] = [];
 							const nullCells: boolean[][] = [];

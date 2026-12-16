@@ -258,46 +258,17 @@ const meaningOf = (plan: Plan) => [
 
 /**
  * The plan as the spec was written from: words and structure, not who answered what when, and not where a node
- * or a wire is drawn. A node's offset, a wire's route and a node's group were once part of this (see
- * `legacyPlanHash`), so dragging a node made the plan doc, the build and the test script out of date, and the
- * advice was then to write and build them again. Of a node it takes what `nodePrint` in `built.ts` takes: its
- * kind, words, target and notes. Documents linked to a node are left out there too.
+ * or a wire is drawn: dragging a node must not make the plan doc, the build and the test script out of date. Of
+ * a node it takes what `nodePrint` in `built.ts` takes: its kind, words, target and notes. Documents linked to a
+ * node are left out there too.
  */
 export function planHash(plan: Plan): string {
 	return hashText(JSON.stringify(meaningOf(plan)));
 }
 
-/**
- * The hash as it was made before layout was left out of it. Plan docs, build runs and test scripts written
- * then hold this one, and must still read as current: nothing new is written with it.
- */
-export function legacyPlanHash(plan: Plan): string {
-	return hashText(JSON.stringify([plan.title, plan.goal, plan.nodes, plan.edges, decisionsOf(plan).map((d) => [d.question, d.answer])]));
-}
-
-/** The plan with no node offset and no wire route: how most plans stood when an older hash was taken of them. */
-const undrawn = (plan: Plan): Plan => ({
-	...plan,
-	nodes: plan.nodes.map((n) => {
-		if (!("offset" in n)) return n;
-		const { offset: _drawn, ...rest } = n;
-		return rest as PlanNode;
-	}),
-	edges: plan.edges.map((e) => {
-		if (!("route" in e)) return e;
-		const { route: _drawn, ...rest } = e;
-		return rest as PlanEdge;
-	}),
-});
-
-/**
- * Whether a hash kept in a plan doc, a build run or a recorded test script is of this plan as it now stands.
- * It may be of either kind. An older one is also taken as current when it is of this plan before anything in
- * it was moved by hand, so a plan written before the change does not go out of date at the first drag.
- */
+/** Whether a hash kept in a plan doc, a build run or a recorded test script is of this plan as it now stands. */
 export function planHashMatches(stored: string | null | undefined, plan: Plan): boolean {
-	if (!stored) return false;
-	return stored === planHash(plan) || stored === legacyPlanHash(plan) || stored === legacyPlanHash(undrawn(plan));
+	return Boolean(stored) && stored === planHash(plan);
 }
 
 /**
@@ -310,10 +281,9 @@ export function testsHash(plan: Plan): string {
 	return hashText(JSON.stringify([meaningOf(plan), cases]));
 }
 
-/** Whether a recorded test script is of this plan and its test cases. A script recorded before the cases counted holds a plan hash. */
+/** Whether a recorded test script is of this plan and its test cases. */
 export function testsHashMatches(stored: string | null | undefined, plan: Plan): boolean {
-	if (!stored) return false;
-	return stored === testsHash(plan) || stored === legacyPlanHash(plan) || stored === legacyPlanHash(undrawn(plan));
+	return Boolean(stored) && stored === testsHash(plan);
 }
 
 export function hashText(text: string): string {

@@ -1233,7 +1233,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 		(sessionMod.session.client as any).request = async (method: string) => {
 			if (method === "initialize") {
 				return {
-					serverInfo: { name: "starlims-lsp", version: "0.33.1" },
+					serverInfo: { name: "starlims-lsp", version: "0.35.0" },
 					capabilities: { experimental: { ssl: { callGraph: 1, syntaxTree: 1 } } },
 				};
 			}
@@ -1913,7 +1913,7 @@ describe("Architectural Contracts, Spec Defaults & Public Repo Hygiene (CTR-01..
 		expect(blocksSrc).toContain("if (!e.defaultPrevented)");
 		expect(blocksSrc).toContain('session.request("ssl/syntaxTree"');
 		expect(blocksSrc).toContain("session.formatRanges(");
-		expect(readSrc("src/view/graph/load.ts")).toContain('session.supports("ssl/callGraph")');
+		expect(readSrc("src/view/graph/load.ts")).toContain('session.request("ssl/callGraph"');
 		expect(graphSrc).toContain("loadGraph(");
 
 		// All write paths enforce isPathReadOnly(props.path) and beginEdit
@@ -2200,7 +2200,7 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 		}
 	});
 
-	test("[C3-BG-05][C3-BG-10][REQ-11][REQ-12][REQ-18][CTR-07][CTR-08] Multi-root custom secondary display name ticket matching, openGraphFocusedOn exact-path precedence, and legacy loadGraph .ssl-studio/ scratch filter", async () => {
+	test("[C3-BG-05][C3-BG-10][REQ-11][REQ-12][REQ-18][CTR-07][CTR-08] Multi-root custom secondary display name ticket matching, openGraphFocusedOn exact-path precedence, and loadGraph .ssl-studio/ scratch filter", async () => {
 		const primaryRoot = join("/ws", "mr-app");
 		const secRoot = join("/opt", "repos", "starlims-core");
 		const shadowedPath = join(primaryRoot, "sub", "sharedlib", "src", "Helpers.ssl");
@@ -2218,9 +2218,6 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 		const origCaps = sessionMod.session.capabilities;
 		const origReq = sessionMod.session.request.bind(sessionMod.session);
 		const origReady = (sessionMod.session as any).waitReady.bind(sessionMod.session);
-		const origWsSyms = (sessionMod.session as any).workspaceSymbols.bind(sessionMod.session);
-		const origEnsure = (sessionMod.session as any).ensureModel.bind(sessionMod.session);
-		const origDocSyms = (sessionMod.session as any).documentSymbols.bind(sessionMod.session);
 
 		try {
 			// Part A: Multi-root custom display name + openGraphFocusedOn exact-path precedence
@@ -2318,47 +2315,29 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 				},
 			);
 
-			// Part B: Legacy loadGraph fallback filters `.ssl-studio/` scratch files in both scripts and call references (C3-BG-10)
-			// Use forward-slashed synthetic paths so mock makeFakeModel().uri.fsPath and Uri.parse(uri).fsPath agree across Windows and POSIX.
-			const scratchPath = "/ws/mr-app/.ssl-studio/Scratch.ssl";
+			// Part B: loadGraph leaves out `.ssl-studio/` scratch files, as scripts and as callers (C3-BG-10)
+			// Forward-slashed synthetic paths, so Uri.parse(uri).fsPath agrees across Windows and POSIX.
+			const scratchUri = makeUri("file", "/ws/mr-app/.ssl-studio/Scratch.ssl").toString();
 			const realPath = "/ws/mr-app/src/Real.ssl";
-			const scratchUri = makeUri("file", scratchPath).toString();
 			const realUri = makeUri("file", realPath).toString();
-			const realModel = makeFakeModel(":PROCEDURE Run;\n:ENDPROC;\n", "ssl", realPath);
-			sessionMod.session.capabilities = {};
-			(sessionMod.session as any).waitReady = async () => {};
-			(sessionMod.session as any).workspaceSymbols = async () => [
-				{ kind: 12, name: "ScratchProc", location: { uri: scratchUri } },
-				{ kind: 12, name: "Run", location: { uri: realUri } },
-			];
-			(sessionMod.session as any).ensureModel = async (uri: string) => (uri === realUri ? realModel : makeFakeModel(":PROCEDURE ScratchProc;\n:ENDPROC;\n", "ssl", scratchPath));
-			(sessionMod.session as any).documentSymbols = async (model: any) => [
-				{
-					name: model.uri.fsPath.includes("Real") ? "Run" : "ScratchProc",
-					kind: 11,
-					range: { startLineNumber: 1, endLineNumber: 2 },
-					selectionRange: { startLineNumber: 1, startColumn: 1 },
-				},
-			];
-			(sessionMod.session as any).request = async (method: string) => {
-				if (method === "textDocument/references") {
-					return [
-						{ uri: scratchUri, range: { start: { line: 0 } } },
-						{ uri: realUri, range: { start: { line: 1 } } },
-					];
-				}
-				return [];
-			};
-			const legacy = await loadGraphMod.loadGraph(() => {});
-			expect(legacy.scripts.map((s) => s.path)).toEqual([realPath]);
-			expect(legacy.edges.every((e) => !e.from.includes(".ssl-studio") && !e.to.includes(".ssl-studio"))).toBe(true);
+			const at = (uri: string) => ({ uri, range: { start: { line: 0 }, end: { line: 1 } } });
+			(sessionMod.session as any).request = async () => ({
+				indexing: false,
+				nodes: [
+					{ id: "s:scratch", kind: "script", name: "Scratch", location: { uri: scratchUri } },
+					{ id: "p:scratch", kind: "procedure", name: "ScratchProc", parent: "s:scratch", location: at(scratchUri) },
+					{ id: "s:real", kind: "script", name: "Real", location: { uri: realUri } },
+					{ id: "p:real", kind: "procedure", name: "Run", parent: "s:real", location: at(realUri) },
+				],
+				edges: [{ from: "p:scratch", to: "p:real", kind: "DoProc", sites: [{ uri: scratchUri, line: 1 }] }],
+			});
+			const kept = await loadGraphMod.loadGraph(() => {});
+			expect(kept.scripts.map((s) => s.path.replace(/\\/g, "/"))).toEqual([realPath]);
+			expect(kept.edges.every((e) => !e.from.includes(".ssl-studio") && !e.to.includes(".ssl-studio"))).toBe(true);
 		} finally {
 			sessionMod.session.capabilities = origCaps;
 			(sessionMod.session as any).request = origReq;
 			(sessionMod.session as any).waitReady = origReady;
-			(sessionMod.session as any).workspaceSymbols = origWsSyms;
-			(sessionMod.session as any).ensureModel = origEnsure;
-			(sessionMod.session as any).documentSymbols = origDocSyms;
 		}
 	});
 

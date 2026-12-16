@@ -4495,7 +4495,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 	padding-right: 8px !important;
 }
 
-/* Hide Monaco 0.58+'s inline severity icon so our ::before gutter badge owns all 4 severities without duplicate icons. */
+/* Hide Monaco's inline severity icon so our ::before gutter badge owns all 4 severities without duplicate icons. */
 .monaco-editor .monaco-hover .hover-row > .marker.hover-contents > .marker-severity {
 	display: none;
 }

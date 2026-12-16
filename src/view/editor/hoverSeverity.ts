@@ -90,7 +90,7 @@ export function matchMarkerSeverity(
 	return findMarkerSeverity(messageText, detailText, markers, lineNumber) ?? fallback;
 }
 
-/** Reads Monaco 0.58+'s `.marker-severity` codicon span when present as an exact/fallback severity signal. */
+/** Reads Monaco's `.marker-severity` codicon span when present as an exact/fallback severity signal. */
 export function severityFromIcon(iconEl: Element | null | undefined): HoverSeverity | null {
 	if (!iconEl) return null;
 	const hasClass = (cls: string) =>
@@ -106,22 +106,19 @@ export function severityFromIcon(iconEl: Element | null | undefined): HoverSever
 	return null;
 }
 
-/** Resolves the severity of a rendered Monaco `.marker.hover-contents` DOM node (both Monaco 0.58+ and legacy layouts). */
+/** Resolves the severity of a rendered Monaco `.marker.hover-contents` DOM node. */
 export function resolveMarkerHoverSeverity(
 	el: HTMLElement,
 	markers: readonly MarkerLike[],
 	lineNumber?: number | null,
 ): HoverSeverity {
 	const msgContainer = el.querySelector?.<HTMLElement>(":scope > .marker-message") ?? null;
-	const spans = msgContainer
-		? msgContainer.querySelectorAll<HTMLElement>(":scope > span")
-		: el.querySelectorAll<HTMLElement>(":scope > span:not(.marker-severity)");
-	const msg = readText(spans[0]) || readText(msgContainer) || readText(el);
-	const detail = readText(spans[1]);
+	const spans = msgContainer?.querySelectorAll<HTMLElement>(":scope > span");
+	const msg = readText(spans?.[0]) || readText(msgContainer) || readText(el);
+	const detail = readText(spans?.[1]);
 	const iconSev = severityFromIcon(el.querySelector?.(":scope > .marker-severity"));
-	// Monaco 0.58+ renders unambiguous codicons for Error, Warning, and Hint (`severity-ignore`);
-	// match against model markers for legacy DOM and for `codicon-info` (distinguishing Hint vs Info,
-	// without ever upgrading a `codicon-info` row to Error or Warning).
+	// Monaco renders unambiguous codicons for Error, Warning, and Hint (`severity-ignore`); a `codicon-info` row
+	// is matched against the model's markers (Hint or Info, and never upgraded to Error or Warning).
 	if (iconSev === "error" || iconSev === "warning" || iconSev === "hint") return iconSev;
 	const candidates = iconSev === "info" ? markers.filter((m) => m.severity <= 2) : markers;
 	return matchMarkerSeverity(msg, detail, candidates, lineNumber, iconSev ?? "warning");

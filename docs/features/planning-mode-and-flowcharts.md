@@ -95,7 +95,7 @@ Feature-owned knobs (`KNOB-*`) and contracts (`CTR-*`). Cross-cutting contracts 
 | `CTR-06` | RO & Review guard | ADR 0056 | Fail-closed RO on edits/sync/automation; `openReview` passes `path`; keep fails (`B2`-`B7`). |
 | `CTR-07` | Safe & MR paths | ADR 0056 | `isAllowedContextPath`/`scriptProblem` block bad paths; MR refs never double-join (`B6`). |
 | `CTR-08` | JSON & line map | `model.ts` | `printPlan` keeps unknown keys; structural scanner maps `nodeLines`/`nodeAtLine`. |
-| `CTR-09` | Hash stability | `assist.ts` | `planHash`/`testsHash` ignore layout/built/questions; legacy hash compat preserved. |
+| `CTR-09` | Hash stability | `assist.ts` | `planHash`/`testsHash` ignore layout/built/questions; only the current hash is read. |
 | `CTR-10` | Solid 2 & ELK | Source contracts | `++layoutRun`, non-keyed Palette `<Show>`, keyed edit `<Show>`, `nodeFor`, `props.group`. |
 | `CTR-11` | Drag/copy/bridge | Source contracts | `applyText` count, `lineToKeep`, `marqueeMoved`, `SUGGESTED_ONLY`, `holdsPendingEdit`. |
 | `CTR-12` | 27-theme AA & UI | ADR 0007, 0027 | `var(--accent-fg)`, `.plan-impl-code` AA, z-index order, reduced motion, 5-state cues. |
@@ -156,6 +156,7 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-14` | Cycle 3 P2 fixes | P2-1..P2-6 | Reactive resetTick, .ssl-studio/readScript, DraftAnswer key/blur, test-head wrap & markers. |
 | `2026-12-14` | ADR 0057 plan AI | Scoped & run notes | Added single-step/stage `startScopedBuild`, `updateAffectedTests`, and `lastRun` stale notes. |
 | `2026-12-14` | ADR 0058 prompts | Skill fallback | Added starter skill fallback, SSL guardrail, LSP retry hints & Review Fix button. |
+| `2026-12-16` | ADR 0060 | Older plan hash | A doc, build or test script counts as current only by the hash written today. |
 
 ---
 

@@ -502,8 +502,8 @@ describe("ADR 0059: DIAGNOSTIC_HINTS 1:1 sync with starlims-lsp canonical rule c
 });
 
 describe("ADR 0059: capability gating, single-doc safety & LSP 3.16 -> Monaco translation contracts", () => {
-	test("[REQ-04] capability helpers distinguish 0.33.1 (absent) from 0.34.0+, handle empty kinds [] and sub-kinds", () => {
-		// 0.33.1 capabilities (no codeAction/documentHighlight/selectionRange)
+	test("[REQ-04] capability helpers read what the server announces, handle empty kinds [] and sub-kinds", () => {
+		// Nothing announced: no server yet, or one that has stopped
 		expect(hasCodeActionCapability({})).toBe(false);
 		expect(hasFixAllCapability({})).toBe(false);
 		expect(hasDocumentHighlightCapability({})).toBe(false);
@@ -692,7 +692,6 @@ describe("ADR 0059: capability gating, single-doc safety & LSP 3.16 -> Monaco tr
 			},
 		];
 		const picked = pickSourceFixAllResult(raw, "file:///C:/ws/a.ssl");
-		expect(picked.supported).toBe(true);
 		expect(picked.fixedCount).toBe(2);
 		expect(picked.edits.length).toBe(2);
 
@@ -749,7 +748,7 @@ describe("ADR 0059: capability gating, single-doc safety & LSP 3.16 -> Monaco tr
 describe("ADR 0059: behavioral LspSession lifecycle, fixAllEdits, scratchFixAll & provider cancellation/clamping", () => {
 	test("[P2-1] LspSession.handleDown() (reset / server crash) clears stale capabilities and server info", () => {
 		const s = new LspSession();
-		s.server = { name: "starlims-lsp", version: "0.34.0" };
+		s.server = { name: "starlims-lsp", version: "0.35.0" };
 		s.capabilities = {
 			codeActionProvider: { codeActionKinds: ["quickfix", "source.fixAll"] },
 			documentHighlightProvider: true,
@@ -760,7 +759,7 @@ describe("ADR 0059: behavioral LspSession lifecycle, fixAllEdits, scratchFixAll 
 		expect(s.supportsDocumentHighlight()).toBe(true);
 		expect(s.supportsSelectionRange()).toBe(true);
 
-		// Simulate server down (e.g. restarting/switching binary from 0.34.0 -> 0.33.1).
+		// Simulate server down (e.g. restarting).
 		(s as any).handleDown("restarting");
 		expect(s.server).toBeNull();
 		expect(s.capabilities).toEqual({});
@@ -771,7 +770,7 @@ describe("ADR 0059: behavioral LspSession lifecycle, fixAllEdits, scratchFixAll 
 		s.reset();
 	});
 
-	test("[P3] LspSession.fixAllEdits handles happy path, 0.33.1 unsupported, disposed model, version drift, and epoch restart", async () => {
+	test("[P3] LspSession.fixAllEdits handles happy path, disposed model, version drift, and epoch restart", async () => {
 		const s = new LspSession();
 		(s as any).readyFlag = true;
 		(s as any).initialized = Promise.resolve();
@@ -794,7 +793,6 @@ describe("ADR 0059: behavioral LspSession lifecycle, fixAllEdits, scratchFixAll 
 
 		// Happy path
 		const ok = await s.fixAllEdits(model);
-		expect(ok.supported).toBe(true);
 		expect(ok.cancelled).toBeUndefined();
 		expect(ok.fixedCount).toBe(1);
 		expect(ok.edits.length).toBe(1);
@@ -834,21 +832,14 @@ describe("ADR 0059: behavioral LspSession lifecycle, fixAllEdits, scratchFixAll 
 		const restarted = await epochPromise;
 		expect(restarted.cancelled).toBe(true);
 
-		// 0.33.1 unsupported -> supported: false
-		s.capabilities = { hoverProvider: true };
-		const oldRes = await s.fixAllEdits(model);
-		expect(oldRes.supported).toBe(false);
-
-		// Disposed model -> cancelled: true (NOT supported: false!)
-		s.capabilities = { codeActionProvider: true };
+		// Disposed model -> cancelled: true
 		model.dispose();
 		const disposedRes = await s.fixAllEdits(model);
-		expect(disposedRes.supported).toBe(true);
 		expect(disposedRes.cancelled).toBe(true);
 		s.reset();
 	});
 
-	test("[P3] LspSession.scratchFixAll sends didOpen/didClose cleanly on success, error, epoch drift, and skips on 0.33.1", async () => {
+	test("[P3] LspSession.scratchFixAll sends didOpen/didClose cleanly on success, error, and epoch drift", async () => {
 		const s = new LspSession();
 		(s as any).root = "/ws";
 		(s as any).readyFlag = true;
@@ -858,13 +849,7 @@ describe("ADR 0059: behavioral LspSession lifecycle, fixAllEdits, scratchFixAll 
 			notices.push({ method, uri: params?.textDocument?.uri ?? "" });
 		};
 
-		// 1. 0.33.1 unsupported -> zero didOpen
-		s.capabilities = {};
-		const unsupported = await s.scratchFixAll(":if bOk;\n", "a.ssl");
-		expect(unsupported).toEqual({ text: ":if bOk;\n", fixedCount: 0, supported: false });
-		expect(notices).toEqual([]);
-
-		// 2. Happy path -> didOpen, codeAction, didClose
+		// 1. Happy path -> didOpen, codeAction, didClose
 		s.capabilities = { codeActionProvider: { codeActionKinds: ["quickfix", "source.fixAll"] } };
 		(s.client as any).request = async (_method: string, params: any) => [
 			{
@@ -875,11 +860,11 @@ describe("ADR 0059: behavioral LspSession lifecycle, fixAllEdits, scratchFixAll 
 			},
 		];
 		const fixed = await s.scratchFixAll(":if bOk;\n", "sample.ssl");
-		expect(fixed).toEqual({ text: ":IF bOk;\n", fixedCount: 1, supported: true });
+		expect(fixed).toEqual({ text: ":IF bOk;\n", fixedCount: 1 });
 		expect(notices.map((n) => n.method)).toEqual(["textDocument/didOpen", "textDocument/didClose"]);
 		expect(notices[0]!.uri).toBe(notices[1]!.uri);
 
-		// 3. Request rejection MUST still send didClose in finally!
+		// 2. Request rejection MUST still send didClose in finally!
 		notices.length = 0;
 		(s.client as any).request = async () => {
 			throw new Error("boom");
@@ -887,7 +872,7 @@ describe("ADR 0059: behavioral LspSession lifecycle, fixAllEdits, scratchFixAll 
 		await expect(s.scratchFixAll(":if bOk;\n", "sample.ssl")).rejects.toThrow("boom");
 		expect(notices.map((n) => n.method)).toEqual(["textDocument/didOpen", "textDocument/didClose"]);
 
-		// 4. Epoch drift mid-flight returns unchanged text and suppresses stale didClose.
+		// 3. Epoch drift mid-flight returns unchanged text and suppresses stale didClose.
 		notices.length = 0;
 		(s.client as any).request = async (_method: string, params: any) => {
 			(s as any).epoch++;
@@ -900,7 +885,7 @@ describe("ADR 0059: behavioral LspSession lifecycle, fixAllEdits, scratchFixAll 
 			];
 		};
 		const stale = await s.scratchFixAll(":if bOk;\n", "sample.ssl");
-		expect(stale).toEqual({ text: ":if bOk;\n", fixedCount: 0, supported: true });
+		expect(stale).toEqual({ text: ":if bOk;\n", fixedCount: 0 });
 		expect(notices.map((n) => n.method)).toEqual(["textDocument/didOpen"]);
 		s.reset();
 	});
@@ -916,7 +901,7 @@ describe("ADR 0059: behavioral LspSession lifecycle, fixAllEdits, scratchFixAll 
 		const origReq = session.request.bind(session);
 		const prevRo = session.isPathReadOnly;
 		try {
-			// 0.33.1 capabilities -> all 3 short-circuit with zero LSP requests
+			// Nothing announced -> all 3 short-circuit with zero LSP requests
 			let reqCount = 0;
 			(session as any).request = async () => {
 				reqCount++;
@@ -1073,9 +1058,9 @@ describe("ADR 0059: ReviewView Quick Fix behavioral mount, check refresh, Comman
 		(session as any).scratchFixAll = async (text: string) => {
 			scratchSeenTexts.push(text);
 			if (text.includes(":if bOk;")) {
-				return { text: text.replace(":if bOk;", ":IF bOk;"), fixedCount: 1, supported: true };
+				return { text: text.replace(":if bOk;", ":IF bOk;"), fixedCount: 1 };
 			}
-			return { text, fixedCount: 0, supported: true };
+			return { text, fixedCount: 0 };
 		};
 		setState((s) => {
 			s.lsp = { state: "running" };
@@ -1204,7 +1189,7 @@ describe("ADR 0059: ReviewView Quick Fix behavioral mount, check refresh, Comman
 		}
 	});
 
-	test("[P2-1][P3] fixAllActiveSslDocument awaits fixAllEdits without premature supportsFixAll check, applies 1 edit, and handles RO / 0.33.1 / cancelled cleanly", async () => {
+	test("[P2-1][P3] fixAllActiveSslDocument awaits fixAllEdits without premature supportsFixAll check, applies 1 edit, and handles RO / cancelled cleanly", async () => {
 		expect(commands.some((c) => c.id === "ssl-fix-all" && c.label === "SSL: Fix All Auto-Fixable Issues")).toBe(true);
 
 		const origFixAllEdits = session.fixAllEdits.bind(session);
@@ -1250,7 +1235,6 @@ describe("ADR 0059: ReviewView Quick Fix behavioral mount, check refresh, Comman
 			(session as any).fixAllEdits = async () => {
 				awaitedFixAll = true;
 				return {
-					supported: true,
 					fixedCount: 1,
 					edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: ":IF" }],
 				};
@@ -1263,22 +1247,16 @@ describe("ADR 0059: ReviewView Quick Fix behavioral mount, check refresh, Comman
 
 			// 2. Cancelled mid-flight (edit or restart) exits silently with ZERO false "No auto-fixable SSL issues found" notice!
 			const beforeCount = snapshot(state).messages.length;
-			(session as any).fixAllEdits = async () => ({ edits: [], fixedCount: 0, supported: true, cancelled: true });
+			(session as any).fixAllEdits = async () => ({ edits: [], fixedCount: 0, cancelled: true });
 			await fixAllActiveSslDocument();
 			flush();
 			expect(snapshot(state).messages.length).toBe(beforeCount);
 
-			// 3. 0.33.1 unsupported server shows clear non-error guidance.
-			(session as any).fixAllEdits = async () => ({ edits: [], fixedCount: 0, supported: false });
-			await fixAllActiveSslDocument();
-			flush();
-			expect(lastNotice()).toContain("does not advertise source.fixAll");
-
-			// 4. Read-only folder is refused before calling LSP.
+			// 3. Read-only folder is refused before calling LSP.
 			let roCalled = false;
 			(session as any).fixAllEdits = async () => {
 				roCalled = true;
-				return { edits: [], fixedCount: 0, supported: true };
+				return { edits: [], fixedCount: 0 };
 			};
 			setState((s) => {
 				s.groups[0]!.active = roPath;

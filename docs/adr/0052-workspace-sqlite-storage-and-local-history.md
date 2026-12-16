@@ -1,6 +1,8 @@
 # ADR 0052: Workspace SQLite storage and local history
 
-**Status:** Accepted
+**Status:** Accepted; one point superseded by
+[ADR 0060](0060-only-current-versions-are-supported.md)
+(old `.txt` snapshots are no longer read)
 **Date:** 2026-11-27
 **Decided by:** the user, requesting an upgrade of local history storage to
 SQLite, an audit of other areas that benefit from local database storage, and

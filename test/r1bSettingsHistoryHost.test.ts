@@ -284,8 +284,8 @@ describe("settings security, shape safety, atomic saves, and themes", () => {
 	});
 });
 
-describe("local history serialization, numeric sorting, stray file safety, and byte cap", () => {
-	test("concurrent saves serialize cleanly, sort >10 same-ms numerically, ignore stray .txt, and avoid seq overwrite", async () => {
+describe("local history serialization, numeric sorting, and byte cap", () => {
+	test("concurrent saves serialize cleanly, sort >10 same-ms numerically, and avoid seq overwrite", async () => {
 		const ws = join(rootTmp, "hist-ws");
 		const base = join(rootTmp, "hist-base");
 		mkdirSync(ws, { recursive: true });
@@ -313,21 +313,14 @@ describe("local history serialization, numeric sorting, stray file safety, and b
 			]);
 			expect(await history.read(file, "5000-12")).toBe("version-12");
 
-			// Place stray .txt files in a legacy bucket and remove 5000-0; next seq for 5000 must be 13, not 12.
-			const { rootKey, relKey } = historyKey(ws, file);
-			const bucketDir = join(base, rootKey, relKey);
-			mkdirSync(bucketDir, { recursive: true });
-			writeFileSync(join(bucketDir, "notes.txt"), "stray");
-			writeFileSync(join(bucketDir, "bad-seq.txt"), "stray");
+			// Remove 5000-0; next seq for 5000 must be 13, not 12.
 			expect(await history.remove(file, "5000-0")).toBe(true);
 
 			await history.record(file, "version-13", 5000);
 			const after = history.list(file);
 			expect(after[0]?.id).toBe("5000-13");
-			expect(after.some((s) => s.id === "notes" || s.id === "bad-seq")).toBe(false);
 			expect(await history.read(file, "5000-12")).toBe("version-12");
 			expect(await history.read(file, "5000-13")).toBe("version-13");
-			expect(readdirSync(bucketDir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
 		} finally {
 			history.close();
 		}

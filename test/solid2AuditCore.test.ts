@@ -5,7 +5,7 @@ import { DEFAULT_SETTINGS } from "../src/shared/protocol";
 import { createAsyncQuery } from "../src/view/asyncQuery";
 import { planHash } from "../src/view/plan/assist";
 import type { BuildRun } from "../src/view/plan/build";
-import { builtOf } from "../src/view/plan/built";
+import { builtOf, nodePrints } from "../src/view/plan/built";
 import { printPlan, type Plan } from "../src/view/plan/model";
 
 // --- Headless browser & Monaco shims (compatible superset of r2cEditorTabsState.test.ts / r8cStateKeysQuickPick.test.ts) ---
@@ -583,6 +583,7 @@ describe("SolidJS 2.0.3 audit — plan/buildRun.ts", () => {
 		return {
 			version: 1,
 			planHash: planHash(plan),
+			prints: nodePrints(plan),
 			model: "local/qwen",
 			status: "built",
 			tokens: 100,
@@ -709,6 +710,7 @@ describe("SolidJS 2.0.3 audit — plan/buildRun.ts", () => {
 		const savedRun: BuildRun = {
 			version: 1,
 			planHash: planHash(plan),
+			prints: nodePrints(plan),
 			model: "local/qwen",
 			status: "built",
 			tokens: 50,
@@ -751,67 +753,6 @@ describe("SolidJS 2.0.3 audit — plan/buildRun.ts", () => {
 		}
 	});
 
-	// Pass 3: a run saved before layout was left out of the plan's hash holds the older kind of hash.
-	test("loadRun() takes up a run saved with the older kind of hash, and a node dragged afterwards does not put it out of reach", async () => {
-		const { legacyPlanHash, planHashMatches } = await import("../src/view/plan/assist");
-		const { setNodeOffset } = await import("../src/view/plan/model");
-		const planPath = "/ws/design/Older.plan.json";
-		// A node had already been dragged when the run was saved: its place is part of the older hash.
-		const plan: Plan = setNodeOffset(
-			{
-				version: 1,
-				title: "Older",
-				groups: [],
-				nodes: [
-					{ id: "n1", kind: "start", text: "Start" },
-					{ id: "n2", kind: "step", text: "Run" },
-					{ id: "n3", kind: "end", text: "End" },
-				],
-				edges: [
-					{ from: "n1", to: "n2" },
-					{ from: "n2", to: "n3" },
-				],
-				targets: ["src/Run.ssl"],
-			},
-			"n2",
-			{ x: 24, y: 12 },
-		);
-		const saved: BuildRun = {
-			version: 1,
-			planHash: legacyPlanHash(plan),
-			model: "local/qwen",
-			status: "stopped",
-			tokens: 50,
-			cost: 0,
-			budget: { tokens: 400_000 },
-			units: [{ name: "DoRun", script: "src/Run.ssl", nodes: ["n2"], status: "passed", attempts: 1, code: ":PROCEDURE DoRun;\n:ENDPROC;\n" }],
-			map: [],
-			accepted: [],
-		};
-		const rFile = runFile(planPath, "/ws");
-		rpcHandler = (method, args) => {
-			if (method === "read" && String(args[0]) === planPath) return { text: printPlan(plan), mtime: 1, encoding: "utf-8" };
-			if (method === "read" && String(args[0]) === rFile) return { text: JSON.stringify(saved), mtime: 2, encoding: "utf-8" };
-			if (method === "read") throw new Error("ENOENT");
-			return null;
-		};
-		try {
-			await openFile(planPath);
-			flush();
-			await loadRun(planPath);
-			const loaded = latestAssistOf(planPath).run;
-			expect(loaded?.units.map((u) => u.name)).toEqual(["DoRun"]);
-			// It is of this plan, and from here on holds the kind of hash that moving a node does not change.
-			expect(loaded?.planHash).toBe(planHash(planOf(planPath)!));
-			const draggedAgain = setNodeOffset(plan, "n2", { x: 96, y: 48 });
-			expect(planHashMatches(loaded?.planHash, draggedAgain)).toBe(true);
-			expect(planHashMatches(saved.planHash, draggedAgain)).toBe(false);
-		} finally {
-			updateAssist(planPath, { run: null });
-			flush();
-		}
-	});
-
 	// Pass 3: the build's own loop, from "New build" to its end, with opencode and the language server faked.
 	// No model is asked anything: every reply is written here.
 	describe("a build, with opencode faked", () => {
@@ -838,6 +779,7 @@ describe("SolidJS 2.0.3 audit — plan/buildRun.ts", () => {
 		const waitingRun = (plan: Plan): BuildRun => ({
 			version: 1,
 			planHash: planHash(plan),
+			prints: nodePrints(plan),
 			model: "ollama/qwen3",
 			status: "stopped",
 			tokens: 0,

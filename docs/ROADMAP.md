@@ -931,6 +931,14 @@ which supersedes one point of ADR 0009.
   longer moves signature help or a SQL placeholder's hover; `Me:` in a
   class of the workspace lists its own members (L11 to L13).
 
+## Only current versions (2026-12-16)
+
+Code that served an older language server, Bun 1.3 or an earlier form of the
+app's own files is gone
+([ADR 0060](adr/0060-only-current-versions-are-supported.md)). Snapshots kept
+as `.txt` files before 2026-11-27 are no longer listed in History; the files
+stay on disk.
+
 ## starlims-lsp 0.35.0 (2026-12-16)
 
 The pin moved from 0.33.1, past 0.34.0

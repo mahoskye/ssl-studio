@@ -1011,7 +1011,7 @@ export async function fixAllActiveSslDocument() {
 	const model = doc.model;
 	const version = model.getVersionId();
 	const startWsEpoch = workspaceResetEpoch();
-	let res: { edits: { range: { start: { line: number; character: number }; end: { line: number; character: number } }; newText: string }[]; fixedCount: number; supported: boolean; cancelled?: boolean };
+	let res: { edits: { range: { start: { line: number; character: number }; end: { line: number; character: number } }; newText: string }[]; fixedCount: number; cancelled?: boolean };
 	try {
 		res = await session.fixAllEdits(model);
 	} catch (err: any) {
@@ -1021,9 +1021,6 @@ export async function fixAllActiveSslDocument() {
 	if (res.cancelled || workspaceResetEpoch() !== startWsEpoch || model.isDisposed() || model.getVersionId() !== version) return;
 	if (state.lsp.state !== "running") return;
 	if (isPathReadOnly(path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
-	if (!res.supported) {
-		return notify("The connected starlims-lsp version does not advertise source.fixAll code actions yet.");
-	}
 	if (!res.edits.length) {
 		return notify(`No auto-fixable SSL issues found in ${displayName(path)}.`);
 	}

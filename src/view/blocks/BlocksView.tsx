@@ -28,7 +28,6 @@ import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
 import {
 	baseIndentOf,
-	buildTree,
 	canRelocateSpan,
 	cardMove,
 	cardOf,
@@ -74,7 +73,6 @@ import {
 	type Node,
 	type ProcCallInfo,
 	type Span,
-	type SymbolIn,
 } from "./model";
 
 import { ticketRefsIn, type TicketSegment } from "../../shared/editorDocHelpers";
@@ -147,16 +145,6 @@ function codeOpenFor(path: string): Set<string> {
 	let set = codeOpenByPath.get(path);
 	if (!set) codeOpenByPath.set(path, (set = new Set()));
 	return set;
-}
-
-function toSymbols(list: monaco.languages.DocumentSymbol[]): SymbolIn[] {
-	return list.map((s) => ({
-		name: s.name,
-		kind: s.kind + 1,
-		startLine: s.range.startLineNumber - 1,
-		endLine: s.range.endLineNumber - 1,
-		children: toSymbols(s.children ?? []),
-	}));
 }
 
 /** Theme-coloured HTML for a few lines of SSL, through the same tokenizer as the editor. */
@@ -319,28 +307,18 @@ export function BlocksView(props: { path: string; group: number }) {
 						setFailed(null);
 						return;
 					}
-					let root: Node;
-					if (session.supports("ssl/syntaxTree")) {
-						// The server's own parse (L1): statement-level chips, arms, unreadable spans.
-						const [result, symbols] = await Promise.all([
-							session.request("ssl/syntaxTree", { textDocument: { uri: model.uri.toString() } }),
-							session.documentSymbols(model).catch(() => []),
-						]);
-						if (stale()) return;
-						// Parameter names come from the outline, which lists them per procedure.
-						const params = new Map<string, string[]>();
-						const walk = (list: monaco.languages.DocumentSymbol[]) =>
-							list.forEach((s) => (s.kind === monaco.languages.SymbolKind.Function || s.kind === monaco.languages.SymbolKind.Method ? params.set(s.name, (s.children ?? []).map((c) => c.name)) : walk(s.children ?? [])));
-						walk(symbols);
-						root = treeFromSyntax(model.getLinesContent(), result?.nodes ?? [], (name) => params.get(name));
-					} else {
-						const [symbols, folds] = await Promise.all([
-							session.documentSymbols(model),
-							session.request("textDocument/foldingRange", { textDocument: { uri: model.uri.toString() } }).then((f) => f ?? []),
-						]);
-						if (stale()) return;
-						root = buildTree(model.getLinesContent(), toSymbols(symbols), folds);
-					}
+					// The server's own parse (L1): statement-level chips, arms, unreadable spans.
+					const [result, symbols] = await Promise.all([
+						session.request("ssl/syntaxTree", { textDocument: { uri: model.uri.toString() } }),
+						session.documentSymbols(model).catch(() => []),
+					]);
+					if (stale()) return;
+					// Parameter names come from the outline, which lists them per procedure.
+					const params = new Map<string, string[]>();
+					const walk = (list: monaco.languages.DocumentSymbol[]) =>
+						list.forEach((s) => (s.kind === monaco.languages.SymbolKind.Function || s.kind === monaco.languages.SymbolKind.Method ? params.set(s.name, (s.children ?? []).map((c) => c.name)) : walk(s.children ?? [])));
+					walk(symbols);
+					const root = treeFromSyntax(model.getLinesContent(), result?.nodes ?? [], (name) => params.get(name));
 					// The answer is for the text as it was when asked: a file closed, edited, or swapped since is not this one.
 					if (stale()) return;
 					treeVersionId = startVersion;

@@ -1,235 +1,916 @@
 {
- "server": "0.28.2",
+ "server": "0.35.0",
  "files": {
-  "Sample/Untidy.ssl": {
-   "text": "/* A deliberately untidy script, for trying format and diagnostics;\n:PROCEDURE untidy;\n:PARAMETERS a,b;\n:IF a>b;\nx:=a;\n:ELSE;\nx:=b;\n:ENDIF;\n:RETURN x;\n:ENDPROC;\n",
+  "Regions.ssl": {
+   "text": "/********************************************************************************\nDescription.. : Spike fixture: regions, procedures and control flow.\nParameters... : -\nReturns...... : -\nAuthor....... :\nDate......... : 2026-10-31\n********************************************************************************\n_______________________________________________________________________________\nModification. :\nAuthor....... :\nDate......... :\n_______________________________________________________________________________\n********************************************************************************/;\n\n/* region Validation;\n\n/*\n    Checks that a sample id is present and well formed.\n\n    sSampleId - the id to check\n    Returns .T. when the id is usable\n;\n:PROCEDURE IsUsableId;\n:PARAMETERS sSampleId;\n:DEFAULT sSampleId, \"\";\n\n:IF Empty(sSampleId);\n    :RETURN .F.;\n:ENDIF;\n\n:RETURN Len(sSampleId) <= 20;\n:ENDPROC;\n\n/* endregion;\n\n/* region Labels;\n\n/*\n    The label text for a status code.\n\n    nStatus - the status code\n    Returns the label\n;\n:PROCEDURE StatusLabel;\n:PARAMETERS nStatus;\n\n:DECLARE sLabel;\n\n:BEGINCASE;\n:CASE nStatus == 1;\n    sLabel := \"Logged\";\n:CASE nStatus == 2;\n    sLabel := \"Released\";\n:OTHERWISE;\n    sLabel := \"Unknown\";\n:ENDCASE;\n\n:RETURN sLabel;\n:ENDPROC;\n\n/* endregion;\n\n:REGION sqlPending;\n    SELECT ORDNO FROM ORDERS WHERE STATUS = ?\n:ENDREGION;\n",
    "symbols": [
     {
-     "name": "untidy",
-     "detail": "(a, b)",
-     "kind": 12,
+     "name": "Validation",
+     "detail": "region",
+     "kind": 3,
      "range": {
       "start": {
-       "line": 1,
+       "line": 14,
        "character": 0
       },
       "end": {
-       "line": 9,
+       "line": 33,
        "character": 0
       }
      },
      "selectionRange": {
       "start": {
-       "line": 1,
-       "character": 11
+       "line": 14,
+       "character": 10
       },
       "end": {
-       "line": 1,
-       "character": 17
+       "line": 14,
+       "character": 20
       }
      },
      "children": [
       {
-       "name": "a",
-       "detail": "parameter",
-       "kind": 13,
+       "name": "IsUsableId",
+       "detail": "(sSampleId)",
+       "kind": 12,
        "range": {
         "start": {
-         "line": 2,
-         "character": 12
+         "line": 22,
+         "character": 0
         },
         "end": {
-         "line": 2,
-         "character": 13
+         "line": 31,
+         "character": 0
         }
        },
        "selectionRange": {
         "start": {
-         "line": 2,
-         "character": 12
+         "line": 22,
+         "character": 11
         },
         "end": {
-         "line": 2,
-         "character": 13
+         "line": 22,
+         "character": 21
         }
-       }
+       },
+       "children": [
+        {
+         "name": "sSampleId",
+         "detail": "parameter",
+         "kind": 13,
+         "range": {
+          "start": {
+           "line": 23,
+           "character": 12
+          },
+          "end": {
+           "line": 23,
+           "character": 21
+          }
+         },
+         "selectionRange": {
+          "start": {
+           "line": 23,
+           "character": 12
+          },
+          "end": {
+           "line": 23,
+           "character": 21
+          }
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "name": "Labels",
+     "detail": "region",
+     "kind": 3,
+     "range": {
+      "start": {
+       "line": 35,
+       "character": 0
       },
+      "end": {
+       "line": 60,
+       "character": 0
+      }
+     },
+     "selectionRange": {
+      "start": {
+       "line": 35,
+       "character": 10
+      },
+      "end": {
+       "line": 35,
+       "character": 16
+      }
+     },
+     "children": [
       {
-       "name": "b",
-       "detail": "parameter",
-       "kind": 13,
+       "name": "StatusLabel",
+       "detail": "(nStatus)",
+       "kind": 12,
        "range": {
         "start": {
-         "line": 2,
-         "character": 14
+         "line": 43,
+         "character": 0
         },
         "end": {
-         "line": 2,
-         "character": 15
+         "line": 58,
+         "character": 0
         }
        },
        "selectionRange": {
         "start": {
-         "line": 2,
-         "character": 14
+         "line": 43,
+         "character": 11
         },
         "end": {
-         "line": 2,
-         "character": 15
+         "line": 43,
+         "character": 22
         }
-       }
+       },
+       "children": [
+        {
+         "name": "nStatus",
+         "detail": "parameter",
+         "kind": 13,
+         "range": {
+          "start": {
+           "line": 44,
+           "character": 12
+          },
+          "end": {
+           "line": 44,
+           "character": 19
+          }
+         },
+         "selectionRange": {
+          "start": {
+           "line": 44,
+           "character": 12
+          },
+          "end": {
+           "line": 44,
+           "character": 19
+          }
+         }
+        }
+       ]
       }
      ]
     }
    ],
-   "folds": [
-    {
-     "startLine": 1,
-     "endLine": 9,
-     "kind": "region"
-    },
-    {
-     "startLine": 3,
-     "endLine": 7,
-     "kind": "region"
-    }
-   ]
-  },
-  "Sample/Report.ssl": {
-   "text": "/********************************************************************************\nDescription.. : Sample script for SSL Studio: calls into Orders.\nParameters... : -\nReturns...... : -\nAuthor....... :\nDate......... : 2026-11-01\n********************************************************************************\n_______________________________________________________________________________\nModification. :\nAuthor....... :\nDate......... :\n_______________________________________________________________________________\n********************************************************************************/;\n\n/*\n * Procedure: CustomerSummary\n * Description: A one-line summary of a customer's open orders.\n * Parameters:\n *   sCustomer - the customer code\n * Returns: the summary text\n;\n:PROCEDURE CustomerSummary;\n\t:PARAMETERS sCustomer;\n\n\t:DECLARE nOpen, sTitle;\n\n\tnOpen := ExecFunction(\"Sample.Orders.CountOpenOrders\", {sCustomer});\n\tsTitle := DoProc(\"ReportTitle\", {sCustomer});\n\n\t:RETURN sTitle + \": \" + LimsString(nOpen) + \" open\";\n:ENDPROC;\n\n/*\n * Procedure: ReportTitle\n * Description: The report's title line.\n * Parameters:\n *   sCustomer - the customer code\n * Returns: the title\n;\n:PROCEDURE ReportTitle;\n\t:PARAMETERS sCustomer;\n\n\t:RETURN \"Customer \" + sCustomer;\n:ENDPROC;\n",
-   "symbols": [
-    {
-     "name": "CustomerSummary",
-     "detail": "(sCustomer)",
-     "kind": 12,
-     "range": {
-      "start": {
-       "line": 21,
-       "character": 0
-      },
-      "end": {
-       "line": 30,
-       "character": 0
-      }
-     },
-     "selectionRange": {
-      "start": {
-       "line": 21,
-       "character": 11
-      },
-      "end": {
-       "line": 21,
-       "character": 26
-      }
-     },
-     "children": [
-      {
-       "name": "sCustomer",
-       "detail": "parameter",
-       "kind": 13,
-       "range": {
-        "start": {
-         "line": 22,
-         "character": 13
-        },
-        "end": {
-         "line": 22,
-         "character": 22
-        }
+   "tree": {
+    "nodes": [
+     {
+      "kind": "banner",
+      "range": {
+       "start": {
+        "line": 0,
+        "character": 0
        },
-       "selectionRange": {
-        "start": {
-         "line": 22,
-         "character": 13
-        },
-        "end": {
-         "line": 22,
-         "character": 22
-        }
+       "end": {
+        "line": 12,
+        "character": 82
        }
       }
-     ]
-    },
-    {
-     "name": "ReportTitle",
-     "detail": "(sCustomer)",
-     "kind": 12,
-     "range": {
-      "start": {
-       "line": 39,
-       "character": 0
-      },
-      "end": {
-       "line": 43,
-       "character": 0
-      }
      },
-     "selectionRange": {
-      "start": {
-       "line": 39,
-       "character": 11
-      },
-      "end": {
-       "line": 39,
-       "character": 22
-      }
-     },
-     "children": [
-      {
-       "name": "sCustomer",
-       "detail": "parameter",
-       "kind": 13,
-       "range": {
-        "start": {
-         "line": 40,
-         "character": 13
-        },
-        "end": {
-         "line": 40,
-         "character": 22
-        }
+     {
+      "kind": "blankLines",
+      "range": {
+       "start": {
+        "line": 13,
+        "character": 0
        },
-       "selectionRange": {
-        "start": {
-         "line": 40,
-         "character": 13
-        },
-        "end": {
-         "line": 40,
-         "character": 22
-        }
+       "end": {
+        "line": 13,
+        "character": 0
        }
       }
-     ]
-    }
-   ],
-   "folds": [
-    {
-     "startLine": 21,
-     "endLine": 30,
-     "kind": "region"
-    },
-    {
-     "startLine": 39,
-     "endLine": 43,
-     "kind": "region"
-    },
-    {
-     "startLine": 0,
-     "endLine": 12,
-     "kind": "comment"
-    },
-    {
-     "startLine": 14,
-     "endLine": 20,
-     "kind": "comment"
-    },
-    {
-     "startLine": 32,
-     "endLine": 38,
-     "kind": "comment"
-    }
-   ]
+     },
+     {
+      "kind": "region",
+      "range": {
+       "start": {
+        "line": 14,
+        "character": 0
+       },
+       "end": {
+        "line": 33,
+        "character": 13
+       }
+      },
+      "name": "Validation",
+      "nameRange": {
+       "start": {
+        "line": 14,
+        "character": 10
+       },
+       "end": {
+        "line": 14,
+        "character": 20
+       }
+      },
+      "headerRange": {
+       "start": {
+        "line": 14,
+        "character": 0
+       },
+       "end": {
+        "line": 14,
+        "character": 21
+       }
+      },
+      "closerRange": {
+       "start": {
+        "line": 33,
+        "character": 0
+       },
+       "end": {
+        "line": 33,
+        "character": 13
+       }
+      },
+      "children": [
+       {
+        "kind": "blankLines",
+        "range": {
+         "start": {
+          "line": 15,
+          "character": 0
+         },
+         "end": {
+          "line": 15,
+          "character": 0
+         }
+        }
+       },
+       {
+        "kind": "docBlock",
+        "range": {
+         "start": {
+          "line": 16,
+          "character": 0
+         },
+         "end": {
+          "line": 21,
+          "character": 1
+         }
+        }
+       },
+       {
+        "kind": "procedure",
+        "range": {
+         "start": {
+          "line": 22,
+          "character": 0
+         },
+         "end": {
+          "line": 31,
+          "character": 9
+         }
+        },
+        "keyword": "PROCEDURE",
+        "name": "IsUsableId",
+        "nameRange": {
+         "start": {
+          "line": 22,
+          "character": 11
+         },
+         "end": {
+          "line": 22,
+          "character": 21
+         }
+        },
+        "headerRange": {
+         "start": {
+          "line": 22,
+          "character": 0
+         },
+         "end": {
+          "line": 22,
+          "character": 22
+         }
+        },
+        "closerRange": {
+         "start": {
+          "line": 31,
+          "character": 0
+         },
+         "end": {
+          "line": 31,
+          "character": 9
+         }
+        },
+        "children": [
+         {
+          "kind": "parameters",
+          "range": {
+           "start": {
+            "line": 23,
+            "character": 0
+           },
+           "end": {
+            "line": 23,
+            "character": 22
+           }
+          },
+          "keyword": "PARAMETERS"
+         },
+         {
+          "kind": "default",
+          "range": {
+           "start": {
+            "line": 24,
+            "character": 0
+           },
+           "end": {
+            "line": 24,
+            "character": 23
+           }
+          },
+          "keyword": "DEFAULT"
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 25,
+            "character": 0
+           },
+           "end": {
+            "line": 25,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "if",
+          "range": {
+           "start": {
+            "line": 26,
+            "character": 0
+           },
+           "end": {
+            "line": 28,
+            "character": 7
+           }
+          },
+          "keyword": "IF",
+          "closerRange": {
+           "start": {
+            "line": 28,
+            "character": 0
+           },
+           "end": {
+            "line": 28,
+            "character": 7
+           }
+          },
+          "children": [
+           {
+            "kind": "branch",
+            "range": {
+             "start": {
+              "line": 26,
+              "character": 0
+             },
+             "end": {
+              "line": 27,
+              "character": 16
+             }
+            },
+            "keyword": "IF",
+            "headerRange": {
+             "start": {
+              "line": 26,
+              "character": 0
+             },
+             "end": {
+              "line": 26,
+              "character": 21
+             }
+            },
+            "children": [
+             {
+              "kind": "statement",
+              "range": {
+               "start": {
+                "line": 27,
+                "character": 4
+               },
+               "end": {
+                "line": 27,
+                "character": 16
+               }
+              },
+              "keyword": "RETURN"
+             }
+            ]
+           }
+          ]
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 29,
+            "character": 0
+           },
+           "end": {
+            "line": 29,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "statement",
+          "range": {
+           "start": {
+            "line": 30,
+            "character": 0
+           },
+           "end": {
+            "line": 30,
+            "character": 29
+           }
+          },
+          "keyword": "RETURN"
+         }
+        ]
+       },
+       {
+        "kind": "blankLines",
+        "range": {
+         "start": {
+          "line": 32,
+          "character": 0
+         },
+         "end": {
+          "line": 32,
+          "character": 0
+         }
+        }
+       }
+      ]
+     },
+     {
+      "kind": "blankLines",
+      "range": {
+       "start": {
+        "line": 34,
+        "character": 0
+       },
+       "end": {
+        "line": 34,
+        "character": 0
+       }
+      }
+     },
+     {
+      "kind": "region",
+      "range": {
+       "start": {
+        "line": 35,
+        "character": 0
+       },
+       "end": {
+        "line": 60,
+        "character": 13
+       }
+      },
+      "name": "Labels",
+      "nameRange": {
+       "start": {
+        "line": 35,
+        "character": 10
+       },
+       "end": {
+        "line": 35,
+        "character": 16
+       }
+      },
+      "headerRange": {
+       "start": {
+        "line": 35,
+        "character": 0
+       },
+       "end": {
+        "line": 35,
+        "character": 17
+       }
+      },
+      "closerRange": {
+       "start": {
+        "line": 60,
+        "character": 0
+       },
+       "end": {
+        "line": 60,
+        "character": 13
+       }
+      },
+      "children": [
+       {
+        "kind": "blankLines",
+        "range": {
+         "start": {
+          "line": 36,
+          "character": 0
+         },
+         "end": {
+          "line": 36,
+          "character": 0
+         }
+        }
+       },
+       {
+        "kind": "docBlock",
+        "range": {
+         "start": {
+          "line": 37,
+          "character": 0
+         },
+         "end": {
+          "line": 42,
+          "character": 1
+         }
+        }
+       },
+       {
+        "kind": "procedure",
+        "range": {
+         "start": {
+          "line": 43,
+          "character": 0
+         },
+         "end": {
+          "line": 58,
+          "character": 9
+         }
+        },
+        "keyword": "PROCEDURE",
+        "name": "StatusLabel",
+        "nameRange": {
+         "start": {
+          "line": 43,
+          "character": 11
+         },
+         "end": {
+          "line": 43,
+          "character": 22
+         }
+        },
+        "headerRange": {
+         "start": {
+          "line": 43,
+          "character": 0
+         },
+         "end": {
+          "line": 43,
+          "character": 23
+         }
+        },
+        "closerRange": {
+         "start": {
+          "line": 58,
+          "character": 0
+         },
+         "end": {
+          "line": 58,
+          "character": 9
+         }
+        },
+        "children": [
+         {
+          "kind": "parameters",
+          "range": {
+           "start": {
+            "line": 44,
+            "character": 0
+           },
+           "end": {
+            "line": 44,
+            "character": 20
+           }
+          },
+          "keyword": "PARAMETERS"
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 45,
+            "character": 0
+           },
+           "end": {
+            "line": 45,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "statement",
+          "range": {
+           "start": {
+            "line": 46,
+            "character": 0
+           },
+           "end": {
+            "line": 46,
+            "character": 16
+           }
+          },
+          "keyword": "DECLARE"
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 47,
+            "character": 0
+           },
+           "end": {
+            "line": 47,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "case",
+          "range": {
+           "start": {
+            "line": 48,
+            "character": 0
+           },
+           "end": {
+            "line": 55,
+            "character": 9
+           }
+          },
+          "keyword": "BEGINCASE",
+          "headerRange": {
+           "start": {
+            "line": 48,
+            "character": 0
+           },
+           "end": {
+            "line": 48,
+            "character": 11
+           }
+          },
+          "closerRange": {
+           "start": {
+            "line": 55,
+            "character": 0
+           },
+           "end": {
+            "line": 55,
+            "character": 9
+           }
+          },
+          "children": [
+           {
+            "kind": "branch",
+            "range": {
+             "start": {
+              "line": 49,
+              "character": 0
+             },
+             "end": {
+              "line": 50,
+              "character": 23
+             }
+            },
+            "keyword": "CASE",
+            "headerRange": {
+             "start": {
+              "line": 49,
+              "character": 0
+             },
+             "end": {
+              "line": 49,
+              "character": 19
+             }
+            },
+            "children": [
+             {
+              "kind": "statement",
+              "range": {
+               "start": {
+                "line": 50,
+                "character": 4
+               },
+               "end": {
+                "line": 50,
+                "character": 23
+               }
+              }
+             }
+            ]
+           },
+           {
+            "kind": "branch",
+            "range": {
+             "start": {
+              "line": 51,
+              "character": 0
+             },
+             "end": {
+              "line": 52,
+              "character": 25
+             }
+            },
+            "keyword": "CASE",
+            "headerRange": {
+             "start": {
+              "line": 51,
+              "character": 0
+             },
+             "end": {
+              "line": 51,
+              "character": 19
+             }
+            },
+            "children": [
+             {
+              "kind": "statement",
+              "range": {
+               "start": {
+                "line": 52,
+                "character": 4
+               },
+               "end": {
+                "line": 52,
+                "character": 25
+               }
+              }
+             }
+            ]
+           },
+           {
+            "kind": "branch",
+            "range": {
+             "start": {
+              "line": 53,
+              "character": 0
+             },
+             "end": {
+              "line": 54,
+              "character": 24
+             }
+            },
+            "keyword": "OTHERWISE",
+            "headerRange": {
+             "start": {
+              "line": 53,
+              "character": 0
+             },
+             "end": {
+              "line": 53,
+              "character": 11
+             }
+            },
+            "children": [
+             {
+              "kind": "statement",
+              "range": {
+               "start": {
+                "line": 54,
+                "character": 4
+               },
+               "end": {
+                "line": 54,
+                "character": 24
+               }
+              }
+             }
+            ]
+           }
+          ]
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 56,
+            "character": 0
+           },
+           "end": {
+            "line": 56,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "statement",
+          "range": {
+           "start": {
+            "line": 57,
+            "character": 0
+           },
+           "end": {
+            "line": 57,
+            "character": 15
+           }
+          },
+          "keyword": "RETURN"
+         }
+        ]
+       },
+       {
+        "kind": "blankLines",
+        "range": {
+         "start": {
+          "line": 59,
+          "character": 0
+         },
+         "end": {
+          "line": 59,
+          "character": 0
+         }
+        }
+       }
+      ]
+     },
+     {
+      "kind": "blankLines",
+      "range": {
+       "start": {
+        "line": 61,
+        "character": 0
+       },
+       "end": {
+        "line": 61,
+        "character": 0
+       }
+      }
+     },
+     {
+      "kind": "textRegion",
+      "range": {
+       "start": {
+        "line": 62,
+        "character": 0
+       },
+       "end": {
+        "line": 64,
+        "character": 11
+       }
+      },
+      "keyword": "REGION",
+      "name": "sqlPending",
+      "nameRange": {
+       "start": {
+        "line": 62,
+        "character": 8
+       },
+       "end": {
+        "line": 62,
+        "character": 18
+       }
+      },
+      "headerRange": {
+       "start": {
+        "line": 62,
+        "character": 0
+       },
+       "end": {
+        "line": 62,
+        "character": 19
+       }
+      },
+      "closerRange": {
+       "start": {
+        "line": 64,
+        "character": 0
+       },
+       "end": {
+        "line": 64,
+        "character": 11
+       }
+      },
+      "children": [
+       {
+        "kind": "text",
+        "range": {
+         "start": {
+          "line": 62,
+          "character": 19
+         },
+         "end": {
+          "line": 64,
+          "character": 0
+         }
+        }
+       }
+      ]
+     }
+    ]
+   }
   },
   "Sample/Orders.ssl": {
    "text": "/********************************************************************************\nDescription.. : Sample script for SSL Studio: order helpers.\nParameters... : -\nReturns...... : -\nAuthor....... :\nDate......... : 2026-11-01\n********************************************************************************\n_______________________________________________________________________________\nModification. : Added CountOpenOrders.\nAuthor....... :\nDate......... : 2026-11-01\n_______________________________________________________________________________\nModification. : First version.\nAuthor....... :\nDate......... : 2026-10-31\n_______________________________________________________________________________\n********************************************************************************/;\n\n/* region Queries;\n\n/*\n * Procedure: CountOpenOrders\n * Description: Counts the orders still open for a customer.\n * Parameters:\n *   sCustomer - the customer code\n * Returns: the number of open orders\n;\n:PROCEDURE CountOpenOrders;\n\t:PARAMETERS sCustomer;\n\t:DEFAULT sCustomer, \"\";\n\n\t:DECLARE nCount;\n\n\t:IF Empty(sCustomer);\n\t\t:RETURN 0;\n\t:ENDIF;\n\n\tnCount := LSearch(\"SELECT COUNT(*) FROM ORDERS WHERE CUSTNO = ? AND STATUS = ?\", 0, \"DATABASE\", {sCustomer, \"Open\"});\n\n\t:RETURN nCount;\n:ENDPROC;\n\n/* endregion;\n\n/* region Formatting;\n\n/*\n * Procedure: OrderTitle\n * Description: A short title for an order.\n * Parameters:\n *   sOrdNo - the order number\n *   nItems - how many items it has\n * Returns: the title\n;\n:PROCEDURE OrderTitle;\n\t:PARAMETERS sOrdNo, nItems;\n\n\t:DECLARE sTitle, i;\n\n\tsTitle := \"Order \" + sOrdNo;\n\n\t:FOR i := 1 :TO nItems;\n\t\tsTitle := sTitle + \".\";\n\t:NEXT;\n\n\t:TRY;\n\t\tsTitle := Upper(sTitle);\n\t:CATCH;\n\t\tsTitle := \"Order\";\n\t:ENDTRY;\n\n\t:RETURN sTitle;\n:ENDPROC;\n\n/* endregion;\n",
@@ -418,273 +1099,1471 @@
      ]
     }
    ],
-   "folds": [
-    {
-     "startLine": 27,
-     "endLine": 40,
-     "kind": "region"
-    },
-    {
-     "startLine": 54,
-     "endLine": 72,
-     "kind": "region"
-    },
-    {
-     "startLine": 18,
-     "endLine": 42,
-     "kind": "region"
-    },
-    {
-     "startLine": 44,
-     "endLine": 74,
-     "kind": "region"
-    },
-    {
-     "startLine": 33,
-     "endLine": 35,
-     "kind": "region"
-    },
-    {
-     "startLine": 61,
-     "endLine": 63,
-     "kind": "region"
-    },
-    {
-     "startLine": 65,
-     "endLine": 69,
-     "kind": "region"
-    },
-    {
-     "startLine": 0,
-     "endLine": 16,
-     "kind": "comment"
-    },
-    {
-     "startLine": 20,
-     "endLine": 26,
-     "kind": "comment"
-    },
-    {
-     "startLine": 46,
-     "endLine": 53,
-     "kind": "comment"
-    }
-   ]
+   "tree": {
+    "nodes": [
+     {
+      "kind": "banner",
+      "range": {
+       "start": {
+        "line": 0,
+        "character": 0
+       },
+       "end": {
+        "line": 16,
+        "character": 82
+       }
+      }
+     },
+     {
+      "kind": "blankLines",
+      "range": {
+       "start": {
+        "line": 17,
+        "character": 0
+       },
+       "end": {
+        "line": 17,
+        "character": 0
+       }
+      }
+     },
+     {
+      "kind": "region",
+      "range": {
+       "start": {
+        "line": 18,
+        "character": 0
+       },
+       "end": {
+        "line": 42,
+        "character": 13
+       }
+      },
+      "name": "Queries",
+      "nameRange": {
+       "start": {
+        "line": 18,
+        "character": 10
+       },
+       "end": {
+        "line": 18,
+        "character": 17
+       }
+      },
+      "headerRange": {
+       "start": {
+        "line": 18,
+        "character": 0
+       },
+       "end": {
+        "line": 18,
+        "character": 18
+       }
+      },
+      "closerRange": {
+       "start": {
+        "line": 42,
+        "character": 0
+       },
+       "end": {
+        "line": 42,
+        "character": 13
+       }
+      },
+      "children": [
+       {
+        "kind": "blankLines",
+        "range": {
+         "start": {
+          "line": 19,
+          "character": 0
+         },
+         "end": {
+          "line": 19,
+          "character": 0
+         }
+        }
+       },
+       {
+        "kind": "docBlock",
+        "range": {
+         "start": {
+          "line": 20,
+          "character": 0
+         },
+         "end": {
+          "line": 26,
+          "character": 1
+         }
+        }
+       },
+       {
+        "kind": "procedure",
+        "range": {
+         "start": {
+          "line": 27,
+          "character": 0
+         },
+         "end": {
+          "line": 40,
+          "character": 9
+         }
+        },
+        "keyword": "PROCEDURE",
+        "name": "CountOpenOrders",
+        "nameRange": {
+         "start": {
+          "line": 27,
+          "character": 11
+         },
+         "end": {
+          "line": 27,
+          "character": 26
+         }
+        },
+        "headerRange": {
+         "start": {
+          "line": 27,
+          "character": 0
+         },
+         "end": {
+          "line": 27,
+          "character": 27
+         }
+        },
+        "closerRange": {
+         "start": {
+          "line": 40,
+          "character": 0
+         },
+         "end": {
+          "line": 40,
+          "character": 9
+         }
+        },
+        "children": [
+         {
+          "kind": "parameters",
+          "range": {
+           "start": {
+            "line": 28,
+            "character": 1
+           },
+           "end": {
+            "line": 28,
+            "character": 23
+           }
+          },
+          "keyword": "PARAMETERS"
+         },
+         {
+          "kind": "default",
+          "range": {
+           "start": {
+            "line": 29,
+            "character": 1
+           },
+           "end": {
+            "line": 29,
+            "character": 24
+           }
+          },
+          "keyword": "DEFAULT"
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 30,
+            "character": 0
+           },
+           "end": {
+            "line": 30,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "statement",
+          "range": {
+           "start": {
+            "line": 31,
+            "character": 1
+           },
+           "end": {
+            "line": 31,
+            "character": 17
+           }
+          },
+          "keyword": "DECLARE"
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 32,
+            "character": 0
+           },
+           "end": {
+            "line": 32,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "if",
+          "range": {
+           "start": {
+            "line": 33,
+            "character": 1
+           },
+           "end": {
+            "line": 35,
+            "character": 8
+           }
+          },
+          "keyword": "IF",
+          "closerRange": {
+           "start": {
+            "line": 35,
+            "character": 1
+           },
+           "end": {
+            "line": 35,
+            "character": 8
+           }
+          },
+          "children": [
+           {
+            "kind": "branch",
+            "range": {
+             "start": {
+              "line": 33,
+              "character": 1
+             },
+             "end": {
+              "line": 34,
+              "character": 12
+             }
+            },
+            "keyword": "IF",
+            "headerRange": {
+             "start": {
+              "line": 33,
+              "character": 1
+             },
+             "end": {
+              "line": 33,
+              "character": 22
+             }
+            },
+            "children": [
+             {
+              "kind": "statement",
+              "range": {
+               "start": {
+                "line": 34,
+                "character": 2
+               },
+               "end": {
+                "line": 34,
+                "character": 12
+               }
+              },
+              "keyword": "RETURN"
+             }
+            ]
+           }
+          ]
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 36,
+            "character": 0
+           },
+           "end": {
+            "line": 36,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "statement",
+          "range": {
+           "start": {
+            "line": 37,
+            "character": 1
+           },
+           "end": {
+            "line": 37,
+            "character": 118
+           }
+          }
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 38,
+            "character": 0
+           },
+           "end": {
+            "line": 38,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "statement",
+          "range": {
+           "start": {
+            "line": 39,
+            "character": 1
+           },
+           "end": {
+            "line": 39,
+            "character": 16
+           }
+          },
+          "keyword": "RETURN"
+         }
+        ]
+       },
+       {
+        "kind": "blankLines",
+        "range": {
+         "start": {
+          "line": 41,
+          "character": 0
+         },
+         "end": {
+          "line": 41,
+          "character": 0
+         }
+        }
+       }
+      ]
+     },
+     {
+      "kind": "blankLines",
+      "range": {
+       "start": {
+        "line": 43,
+        "character": 0
+       },
+       "end": {
+        "line": 43,
+        "character": 0
+       }
+      }
+     },
+     {
+      "kind": "region",
+      "range": {
+       "start": {
+        "line": 44,
+        "character": 0
+       },
+       "end": {
+        "line": 74,
+        "character": 13
+       }
+      },
+      "name": "Formatting",
+      "nameRange": {
+       "start": {
+        "line": 44,
+        "character": 10
+       },
+       "end": {
+        "line": 44,
+        "character": 20
+       }
+      },
+      "headerRange": {
+       "start": {
+        "line": 44,
+        "character": 0
+       },
+       "end": {
+        "line": 44,
+        "character": 21
+       }
+      },
+      "closerRange": {
+       "start": {
+        "line": 74,
+        "character": 0
+       },
+       "end": {
+        "line": 74,
+        "character": 13
+       }
+      },
+      "children": [
+       {
+        "kind": "blankLines",
+        "range": {
+         "start": {
+          "line": 45,
+          "character": 0
+         },
+         "end": {
+          "line": 45,
+          "character": 0
+         }
+        }
+       },
+       {
+        "kind": "docBlock",
+        "range": {
+         "start": {
+          "line": 46,
+          "character": 0
+         },
+         "end": {
+          "line": 53,
+          "character": 1
+         }
+        }
+       },
+       {
+        "kind": "procedure",
+        "range": {
+         "start": {
+          "line": 54,
+          "character": 0
+         },
+         "end": {
+          "line": 72,
+          "character": 9
+         }
+        },
+        "keyword": "PROCEDURE",
+        "name": "OrderTitle",
+        "nameRange": {
+         "start": {
+          "line": 54,
+          "character": 11
+         },
+         "end": {
+          "line": 54,
+          "character": 21
+         }
+        },
+        "headerRange": {
+         "start": {
+          "line": 54,
+          "character": 0
+         },
+         "end": {
+          "line": 54,
+          "character": 22
+         }
+        },
+        "closerRange": {
+         "start": {
+          "line": 72,
+          "character": 0
+         },
+         "end": {
+          "line": 72,
+          "character": 9
+         }
+        },
+        "children": [
+         {
+          "kind": "parameters",
+          "range": {
+           "start": {
+            "line": 55,
+            "character": 1
+           },
+           "end": {
+            "line": 55,
+            "character": 28
+           }
+          },
+          "keyword": "PARAMETERS"
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 56,
+            "character": 0
+           },
+           "end": {
+            "line": 56,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "statement",
+          "range": {
+           "start": {
+            "line": 57,
+            "character": 1
+           },
+           "end": {
+            "line": 57,
+            "character": 20
+           }
+          },
+          "keyword": "DECLARE"
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 58,
+            "character": 0
+           },
+           "end": {
+            "line": 58,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "statement",
+          "range": {
+           "start": {
+            "line": 59,
+            "character": 1
+           },
+           "end": {
+            "line": 59,
+            "character": 29
+           }
+          }
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 60,
+            "character": 0
+           },
+           "end": {
+            "line": 60,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "for",
+          "range": {
+           "start": {
+            "line": 61,
+            "character": 1
+           },
+           "end": {
+            "line": 63,
+            "character": 7
+           }
+          },
+          "keyword": "FOR",
+          "headerRange": {
+           "start": {
+            "line": 61,
+            "character": 1
+           },
+           "end": {
+            "line": 61,
+            "character": 24
+           }
+          },
+          "closerRange": {
+           "start": {
+            "line": 63,
+            "character": 1
+           },
+           "end": {
+            "line": 63,
+            "character": 7
+           }
+          },
+          "children": [
+           {
+            "kind": "statement",
+            "range": {
+             "start": {
+              "line": 62,
+              "character": 2
+             },
+             "end": {
+              "line": 62,
+              "character": 25
+             }
+            }
+           }
+          ]
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 64,
+            "character": 0
+           },
+           "end": {
+            "line": 64,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "try",
+          "range": {
+           "start": {
+            "line": 65,
+            "character": 1
+           },
+           "end": {
+            "line": 69,
+            "character": 9
+           }
+          },
+          "keyword": "TRY",
+          "closerRange": {
+           "start": {
+            "line": 69,
+            "character": 1
+           },
+           "end": {
+            "line": 69,
+            "character": 9
+           }
+          },
+          "children": [
+           {
+            "kind": "branch",
+            "range": {
+             "start": {
+              "line": 65,
+              "character": 1
+             },
+             "end": {
+              "line": 66,
+              "character": 26
+             }
+            },
+            "keyword": "TRY",
+            "headerRange": {
+             "start": {
+              "line": 65,
+              "character": 1
+             },
+             "end": {
+              "line": 65,
+              "character": 6
+             }
+            },
+            "children": [
+             {
+              "kind": "statement",
+              "range": {
+               "start": {
+                "line": 66,
+                "character": 2
+               },
+               "end": {
+                "line": 66,
+                "character": 26
+               }
+              }
+             }
+            ]
+           },
+           {
+            "kind": "branch",
+            "range": {
+             "start": {
+              "line": 67,
+              "character": 1
+             },
+             "end": {
+              "line": 68,
+              "character": 20
+             }
+            },
+            "keyword": "CATCH",
+            "headerRange": {
+             "start": {
+              "line": 67,
+              "character": 1
+             },
+             "end": {
+              "line": 67,
+              "character": 8
+             }
+            },
+            "children": [
+             {
+              "kind": "statement",
+              "range": {
+               "start": {
+                "line": 68,
+                "character": 2
+               },
+               "end": {
+                "line": 68,
+                "character": 20
+               }
+              }
+             }
+            ]
+           }
+          ]
+         },
+         {
+          "kind": "blankLines",
+          "range": {
+           "start": {
+            "line": 70,
+            "character": 0
+           },
+           "end": {
+            "line": 70,
+            "character": 0
+           }
+          }
+         },
+         {
+          "kind": "statement",
+          "range": {
+           "start": {
+            "line": 71,
+            "character": 1
+           },
+           "end": {
+            "line": 71,
+            "character": 16
+           }
+          },
+          "keyword": "RETURN"
+         }
+        ]
+       },
+       {
+        "kind": "blankLines",
+        "range": {
+         "start": {
+          "line": 73,
+          "character": 0
+         },
+         "end": {
+          "line": 73,
+          "character": 0
+         }
+        }
+       }
+      ]
+     }
+    ]
+   }
   },
-  "Regions.ssl": {
-   "text": "/********************************************************************************\nDescription.. : Spike fixture: regions, procedures and control flow.\nParameters... : -\nReturns...... : -\nAuthor....... :\nDate......... : 2026-10-31\n********************************************************************************\n_______________________________________________________________________________\nModification. :\nAuthor....... :\nDate......... :\n_______________________________________________________________________________\n********************************************************************************/;\n\n/* region Validation;\n\n/*\n    Checks that a sample id is present and well formed.\n\n    sSampleId - the id to check\n    Returns .T. when the id is usable\n;\n:PROCEDURE IsUsableId;\n:PARAMETERS sSampleId;\n:DEFAULT sSampleId, \"\";\n\n:IF Empty(sSampleId);\n    :RETURN .F.;\n:ENDIF;\n\n:RETURN Len(sSampleId) <= 20;\n:ENDPROC;\n\n/* endregion;\n\n/* region Labels;\n\n/*\n    The label text for a status code.\n\n    nStatus - the status code\n    Returns the label\n;\n:PROCEDURE StatusLabel;\n:PARAMETERS nStatus;\n\n:DECLARE sLabel;\n\n:BEGINCASE;\n:CASE nStatus == 1;\n    sLabel := \"Logged\";\n:CASE nStatus == 2;\n    sLabel := \"Released\";\n:OTHERWISE;\n    sLabel := \"Unknown\";\n:ENDCASE;\n\n:RETURN sLabel;\n:ENDPROC;\n\n/* endregion;\n\n:REGION sqlPending;\n    SELECT ORDNO FROM ORDERS WHERE STATUS = ?\n:ENDREGION;\n",
+  "Sample/Report.ssl": {
+   "text": "/********************************************************************************\nDescription.. : Sample script for SSL Studio: calls into Orders.\nParameters... : -\nReturns...... : -\nAuthor....... :\nDate......... : 2026-11-01\n********************************************************************************\n_______________________________________________________________________________\nModification. :\nAuthor....... :\nDate......... :\n_______________________________________________________________________________\n********************************************************************************/;\n\n/*\n * Procedure: CustomerSummary\n * Description: A one-line summary of a customer's open orders.\n * Parameters:\n *   sCustomer - the customer code\n * Returns: the summary text\n;\n:PROCEDURE CustomerSummary;\n\t:PARAMETERS sCustomer;\n\n\t:DECLARE nOpen, sTitle;\n\n\tnOpen := ExecFunction(\"Sample.Orders.CountOpenOrders\", {sCustomer});\n\tsTitle := DoProc(\"ReportTitle\", {sCustomer});\n\n\t:RETURN sTitle + \": \" + LimsString(nOpen) + \" open\";\n:ENDPROC;\n\n/*\n * Procedure: ReportTitle\n * Description: The report's title line.\n * Parameters:\n *   sCustomer - the customer code\n * Returns: the title\n;\n:PROCEDURE ReportTitle;\n\t:PARAMETERS sCustomer;\n\n\t:RETURN \"Customer \" + sCustomer;\n:ENDPROC;\n",
    "symbols": [
     {
-     "name": "Validation",
-     "detail": "region",
-     "kind": 3,
+     "name": "CustomerSummary",
+     "detail": "(sCustomer)",
+     "kind": 12,
      "range": {
       "start": {
-       "line": 14,
+       "line": 21,
        "character": 0
       },
       "end": {
-       "line": 33,
+       "line": 30,
        "character": 0
       }
      },
      "selectionRange": {
       "start": {
-       "line": 14,
-       "character": 10
+       "line": 21,
+       "character": 11
       },
       "end": {
-       "line": 14,
-       "character": 20
+       "line": 21,
+       "character": 26
       }
      },
      "children": [
       {
-       "name": "IsUsableId",
-       "detail": "(sSampleId)",
-       "kind": 12,
+       "name": "sCustomer",
+       "detail": "parameter",
+       "kind": 13,
        "range": {
         "start": {
          "line": 22,
-         "character": 0
+         "character": 13
         },
         "end": {
-         "line": 31,
-         "character": 0
+         "line": 22,
+         "character": 22
         }
        },
        "selectionRange": {
         "start": {
          "line": 22,
-         "character": 11
+         "character": 13
         },
         "end": {
          "line": 22,
-         "character": 21
+         "character": 22
         }
-       },
-       "children": [
-        {
-         "name": "sSampleId",
-         "detail": "parameter",
-         "kind": 13,
-         "range": {
-          "start": {
-           "line": 23,
-           "character": 12
-          },
-          "end": {
-           "line": 23,
-           "character": 21
-          }
-         },
-         "selectionRange": {
-          "start": {
-           "line": 23,
-           "character": 12
-          },
-          "end": {
-           "line": 23,
-           "character": 21
-          }
-         }
-        }
-       ]
+       }
       }
      ]
     },
     {
-     "name": "Labels",
-     "detail": "region",
-     "kind": 3,
+     "name": "ReportTitle",
+     "detail": "(sCustomer)",
+     "kind": 12,
      "range": {
       "start": {
-       "line": 35,
+       "line": 39,
        "character": 0
       },
       "end": {
-       "line": 60,
+       "line": 43,
        "character": 0
       }
      },
      "selectionRange": {
       "start": {
-       "line": 35,
-       "character": 10
+       "line": 39,
+       "character": 11
       },
       "end": {
-       "line": 35,
-       "character": 16
+       "line": 39,
+       "character": 22
       }
      },
      "children": [
       {
-       "name": "StatusLabel",
-       "detail": "(nStatus)",
-       "kind": 12,
+       "name": "sCustomer",
+       "detail": "parameter",
+       "kind": 13,
        "range": {
         "start": {
-         "line": 43,
-         "character": 0
+         "line": 40,
+         "character": 13
         },
         "end": {
-         "line": 58,
-         "character": 0
+         "line": 40,
+         "character": 22
         }
        },
        "selectionRange": {
         "start": {
-         "line": 43,
-         "character": 11
+         "line": 40,
+         "character": 13
         },
         "end": {
-         "line": 43,
+         "line": 40,
          "character": 22
         }
-       },
-       "children": [
-        {
-         "name": "nStatus",
-         "detail": "parameter",
-         "kind": 13,
-         "range": {
-          "start": {
-           "line": 44,
-           "character": 12
-          },
-          "end": {
-           "line": 44,
-           "character": 19
-          }
-         },
-         "selectionRange": {
-          "start": {
-           "line": 44,
-           "character": 12
-          },
-          "end": {
-           "line": 44,
-           "character": 19
-          }
-         }
-        }
-       ]
+       }
       }
      ]
     }
    ],
-   "folds": [
+   "tree": {
+    "nodes": [
+     {
+      "kind": "banner",
+      "range": {
+       "start": {
+        "line": 0,
+        "character": 0
+       },
+       "end": {
+        "line": 12,
+        "character": 82
+       }
+      }
+     },
+     {
+      "kind": "blankLines",
+      "range": {
+       "start": {
+        "line": 13,
+        "character": 0
+       },
+       "end": {
+        "line": 13,
+        "character": 0
+       }
+      }
+     },
+     {
+      "kind": "docBlock",
+      "range": {
+       "start": {
+        "line": 14,
+        "character": 0
+       },
+       "end": {
+        "line": 20,
+        "character": 1
+       }
+      }
+     },
+     {
+      "kind": "procedure",
+      "range": {
+       "start": {
+        "line": 21,
+        "character": 0
+       },
+       "end": {
+        "line": 30,
+        "character": 9
+       }
+      },
+      "keyword": "PROCEDURE",
+      "name": "CustomerSummary",
+      "nameRange": {
+       "start": {
+        "line": 21,
+        "character": 11
+       },
+       "end": {
+        "line": 21,
+        "character": 26
+       }
+      },
+      "headerRange": {
+       "start": {
+        "line": 21,
+        "character": 0
+       },
+       "end": {
+        "line": 21,
+        "character": 27
+       }
+      },
+      "closerRange": {
+       "start": {
+        "line": 30,
+        "character": 0
+       },
+       "end": {
+        "line": 30,
+        "character": 9
+       }
+      },
+      "children": [
+       {
+        "kind": "parameters",
+        "range": {
+         "start": {
+          "line": 22,
+          "character": 1
+         },
+         "end": {
+          "line": 22,
+          "character": 23
+         }
+        },
+        "keyword": "PARAMETERS"
+       },
+       {
+        "kind": "blankLines",
+        "range": {
+         "start": {
+          "line": 23,
+          "character": 0
+         },
+         "end": {
+          "line": 23,
+          "character": 0
+         }
+        }
+       },
+       {
+        "kind": "statement",
+        "range": {
+         "start": {
+          "line": 24,
+          "character": 1
+         },
+         "end": {
+          "line": 24,
+          "character": 24
+         }
+        },
+        "keyword": "DECLARE"
+       },
+       {
+        "kind": "blankLines",
+        "range": {
+         "start": {
+          "line": 25,
+          "character": 0
+         },
+         "end": {
+          "line": 25,
+          "character": 0
+         }
+        }
+       },
+       {
+        "kind": "statement",
+        "range": {
+         "start": {
+          "line": 26,
+          "character": 1
+         },
+         "end": {
+          "line": 26,
+          "character": 69
+         }
+        }
+       },
+       {
+        "kind": "statement",
+        "range": {
+         "start": {
+          "line": 27,
+          "character": 1
+         },
+         "end": {
+          "line": 27,
+          "character": 46
+         }
+        }
+       },
+       {
+        "kind": "blankLines",
+        "range": {
+         "start": {
+          "line": 28,
+          "character": 0
+         },
+         "end": {
+          "line": 28,
+          "character": 0
+         }
+        }
+       },
+       {
+        "kind": "statement",
+        "range": {
+         "start": {
+          "line": 29,
+          "character": 1
+         },
+         "end": {
+          "line": 29,
+          "character": 53
+         }
+        },
+        "keyword": "RETURN"
+       }
+      ]
+     },
+     {
+      "kind": "blankLines",
+      "range": {
+       "start": {
+        "line": 31,
+        "character": 0
+       },
+       "end": {
+        "line": 31,
+        "character": 0
+       }
+      }
+     },
+     {
+      "kind": "docBlock",
+      "range": {
+       "start": {
+        "line": 32,
+        "character": 0
+       },
+       "end": {
+        "line": 38,
+        "character": 1
+       }
+      }
+     },
+     {
+      "kind": "procedure",
+      "range": {
+       "start": {
+        "line": 39,
+        "character": 0
+       },
+       "end": {
+        "line": 43,
+        "character": 9
+       }
+      },
+      "keyword": "PROCEDURE",
+      "name": "ReportTitle",
+      "nameRange": {
+       "start": {
+        "line": 39,
+        "character": 11
+       },
+       "end": {
+        "line": 39,
+        "character": 22
+       }
+      },
+      "headerRange": {
+       "start": {
+        "line": 39,
+        "character": 0
+       },
+       "end": {
+        "line": 39,
+        "character": 23
+       }
+      },
+      "closerRange": {
+       "start": {
+        "line": 43,
+        "character": 0
+       },
+       "end": {
+        "line": 43,
+        "character": 9
+       }
+      },
+      "children": [
+       {
+        "kind": "parameters",
+        "range": {
+         "start": {
+          "line": 40,
+          "character": 1
+         },
+         "end": {
+          "line": 40,
+          "character": 23
+         }
+        },
+        "keyword": "PARAMETERS"
+       },
+       {
+        "kind": "blankLines",
+        "range": {
+         "start": {
+          "line": 41,
+          "character": 0
+         },
+         "end": {
+          "line": 41,
+          "character": 0
+         }
+        }
+       },
+       {
+        "kind": "statement",
+        "range": {
+         "start": {
+          "line": 42,
+          "character": 1
+         },
+         "end": {
+          "line": 42,
+          "character": 33
+         }
+        },
+        "keyword": "RETURN"
+       }
+      ]
+     }
+    ]
+   }
+  },
+  "Sample/Untidy.ssl": {
+   "text": "/* A deliberately untidy script, for trying format and diagnostics;\n:PROCEDURE untidy;\n:PARAMETERS a,b;\n:IF a>b;\nx:=a;\n:ELSE;\nx:=b;\n:ENDIF;\n:RETURN x;\n:ENDPROC;\n",
+   "symbols": [
     {
-     "startLine": 22,
-     "endLine": 31,
-     "kind": "region"
-    },
-    {
-     "startLine": 43,
-     "endLine": 58,
-     "kind": "region"
-    },
-    {
-     "startLine": 14,
-     "endLine": 33,
-     "kind": "region"
-    },
-    {
-     "startLine": 35,
-     "endLine": 60,
-     "kind": "region"
-    },
-    {
-     "startLine": 26,
-     "endLine": 28,
-     "kind": "region"
-    },
-    {
-     "startLine": 48,
-     "endLine": 55,
-     "kind": "region"
-    },
-    {
-     "startLine": 62,
-     "endLine": 64,
-     "kind": "region"
-    },
-    {
-     "startLine": 0,
-     "endLine": 12,
-     "kind": "comment"
-    },
-    {
-     "startLine": 16,
-     "endLine": 21,
-     "kind": "comment"
-    },
-    {
-     "startLine": 37,
-     "endLine": 42,
-     "kind": "comment"
+     "name": "untidy",
+     "detail": "(a, b)",
+     "kind": 12,
+     "range": {
+      "start": {
+       "line": 1,
+       "character": 0
+      },
+      "end": {
+       "line": 9,
+       "character": 0
+      }
+     },
+     "selectionRange": {
+      "start": {
+       "line": 1,
+       "character": 11
+      },
+      "end": {
+       "line": 1,
+       "character": 17
+      }
+     },
+     "children": [
+      {
+       "name": "a",
+       "detail": "parameter",
+       "kind": 13,
+       "range": {
+        "start": {
+         "line": 2,
+         "character": 12
+        },
+        "end": {
+         "line": 2,
+         "character": 13
+        }
+       },
+       "selectionRange": {
+        "start": {
+         "line": 2,
+         "character": 12
+        },
+        "end": {
+         "line": 2,
+         "character": 13
+        }
+       }
+      },
+      {
+       "name": "b",
+       "detail": "parameter",
+       "kind": 13,
+       "range": {
+        "start": {
+         "line": 2,
+         "character": 14
+        },
+        "end": {
+         "line": 2,
+         "character": 15
+        }
+       },
+       "selectionRange": {
+        "start": {
+         "line": 2,
+         "character": 14
+        },
+        "end": {
+         "line": 2,
+         "character": 15
+        }
+       }
+      }
+     ]
     }
-   ]
+   ],
+   "tree": {
+    "nodes": [
+     {
+      "kind": "docBlock",
+      "range": {
+       "start": {
+        "line": 0,
+        "character": 0
+       },
+       "end": {
+        "line": 0,
+        "character": 67
+       }
+      }
+     },
+     {
+      "kind": "procedure",
+      "range": {
+       "start": {
+        "line": 1,
+        "character": 0
+       },
+       "end": {
+        "line": 9,
+        "character": 9
+       }
+      },
+      "keyword": "PROCEDURE",
+      "name": "untidy",
+      "nameRange": {
+       "start": {
+        "line": 1,
+        "character": 11
+       },
+       "end": {
+        "line": 1,
+        "character": 17
+       }
+      },
+      "headerRange": {
+       "start": {
+        "line": 1,
+        "character": 0
+       },
+       "end": {
+        "line": 1,
+        "character": 18
+       }
+      },
+      "closerRange": {
+       "start": {
+        "line": 9,
+        "character": 0
+       },
+       "end": {
+        "line": 9,
+        "character": 9
+       }
+      },
+      "children": [
+       {
+        "kind": "parameters",
+        "range": {
+         "start": {
+          "line": 2,
+          "character": 0
+         },
+         "end": {
+          "line": 2,
+          "character": 16
+         }
+        },
+        "keyword": "PARAMETERS"
+       },
+       {
+        "kind": "if",
+        "range": {
+         "start": {
+          "line": 3,
+          "character": 0
+         },
+         "end": {
+          "line": 7,
+          "character": 7
+         }
+        },
+        "keyword": "IF",
+        "closerRange": {
+         "start": {
+          "line": 7,
+          "character": 0
+         },
+         "end": {
+          "line": 7,
+          "character": 7
+         }
+        },
+        "children": [
+         {
+          "kind": "branch",
+          "range": {
+           "start": {
+            "line": 3,
+            "character": 0
+           },
+           "end": {
+            "line": 4,
+            "character": 5
+           }
+          },
+          "keyword": "IF",
+          "headerRange": {
+           "start": {
+            "line": 3,
+            "character": 0
+           },
+           "end": {
+            "line": 3,
+            "character": 8
+           }
+          },
+          "children": [
+           {
+            "kind": "statement",
+            "range": {
+             "start": {
+              "line": 4,
+              "character": 0
+             },
+             "end": {
+              "line": 4,
+              "character": 5
+             }
+            }
+           }
+          ]
+         },
+         {
+          "kind": "branch",
+          "range": {
+           "start": {
+            "line": 5,
+            "character": 0
+           },
+           "end": {
+            "line": 6,
+            "character": 5
+           }
+          },
+          "keyword": "ELSE",
+          "headerRange": {
+           "start": {
+            "line": 5,
+            "character": 0
+           },
+           "end": {
+            "line": 5,
+            "character": 6
+           }
+          },
+          "children": [
+           {
+            "kind": "statement",
+            "range": {
+             "start": {
+              "line": 6,
+              "character": 0
+             },
+             "end": {
+              "line": 6,
+              "character": 5
+             }
+            }
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "kind": "statement",
+        "range": {
+         "start": {
+          "line": 8,
+          "character": 0
+         },
+         "end": {
+          "line": 8,
+          "character": 10
+         }
+        },
+        "keyword": "RETURN"
+       }
+      ]
+     }
+    ]
+   }
   }
  }
 }

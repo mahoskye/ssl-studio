@@ -55,10 +55,9 @@ export type BuildRun = {
 	/**
 	 * Each node of the plan this run was begun from, as a build sees it (`nodePrints`, built.ts). The hash says only
 	 * whether the chart is still that plan, and the chart can be changed between a build and the accepting of it:
-	 * what is then recorded as built is these, and not the chart as it stands by then. A run made before they were
-	 * kept is given them where it is taken up again (`loadRun`, `startBuild`), which is only ever with its own plan.
+	 * what is then recorded as built is these, and not the chart as it stands by then.
 	 */
-	prints?: Record<string, string>;
+	prints: Record<string, string>;
 	model: string;
 	status: RunStatus;
 	tokens: number;
@@ -94,12 +93,12 @@ export function readSpecFile(text: string): { units: SpecUnit[]; map: NodeMap[] 
 	return { units: Array.isArray(units) ? units.filter((u) => typeof u?.name === "string") : [], map: Array.isArray(map) ? map.filter((m) => typeof m?.node === "string") : [] };
 }
 
-export function newRun(plan: { hash: string; model: string; prints?: Record<string, string>; scope?: BuildScope }, units: SpecUnit[], map: NodeMap[], budget: { cost?: number; tokens?: number } = {}): BuildRun {
+export function newRun(plan: { hash: string; model: string; prints: Record<string, string>; scope?: BuildScope }, units: SpecUnit[], map: NodeMap[], budget: { cost?: number; tokens?: number } = {}): BuildRun {
 	return {
 		version: 1,
 		planHash: plan.hash,
 		...(plan.scope ? { scope: plan.scope } : {}),
-		...(plan.prints ? { prints: plan.prints } : {}),
+		prints: plan.prints,
 		model: plan.model,
 		status: "running",
 		tokens: 0,

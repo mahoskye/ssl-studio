@@ -1,11 +1,10 @@
 // Local history: snapshots of workspace files kept outside the workspace in a
 // per-workspace SQLite database with gzipped content-addressed deduplication
-// (ADR 0052; ARCHITECTURE, "Settings and state"). Legacy `.txt` buckets from
-// earlier versions remain readable transparently.
+// (ADR 0052, ADR 0060; ARCHITECTURE, "Settings and state").
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import type { HistoryStats, Snapshot, SnapshotSource } from "../shared/protocol";
 import { dirs } from "./paths";
@@ -29,8 +28,7 @@ const GZIP_MIN_BYTES = 128;
 /** Maximum text length for automatic line-delta computation on save. */
 const MAX_DELTA_CHARS = 512 * 1024;
 
-const SNAPSHOT_FILE = /^(\d+)-(\d+)\.txt$/;
-const SNAPSHOT_ID = /^(\d+)-(\d+)$/;
+const SNAPSHOT_ID = /^\d+-\d+$/;
 const CASE_INSENSITIVE = process.platform === "win32" || process.platform === "darwin";
 
 const hash16 = (text: string) => createHash("sha1").update(text).digest("hex").slice(0, 16);
@@ -231,15 +229,6 @@ function decodeBlob(encoding: string, data: Uint8Array, maxBytes = MAX_DECODE_BY
 	throw new Error("Corrupt compressed snapshot data");
 }
 
-/** Reads a legacy `.txt` snapshot while enforcing the same `MAX_DECODE_BYTES` ceiling as SQLite blobs (`C3-P2-D4`). */
-async function readLegacyText(filePath: string, maxBytes = MAX_DECODE_BYTES): Promise<string> {
-	const st = statSync(filePath);
-	if (st.size > maxBytes) {
-		throw new Error("Corrupt or oversized snapshot data");
-	}
-	return Bun.file(filePath).text();
-}
-
 function validSource(value: unknown): SnapshotSource {
 	switch (value) {
 		case "save":
@@ -294,9 +283,6 @@ export class History {
 	private normalizedRoot: string;
 	readonly rootKey: string;
 	readonly dbPath: string;
-	private aliasRootKey: string | null;
-	private aliasDbPath: string | null;
-	private activeDbPath: string;
 	private db: Database | null = null;
 	private dbIdentity: { dev: number; ino: number } | null = null;
 	private closed = false;
@@ -316,10 +302,6 @@ export class History {
 		this.normalizedRoot = realOrResolved(this.lexicalRoot);
 		this.rootKey = historyKey(this.normalizedRoot, this.normalizedRoot).rootKey;
 		this.dbPath = join(this.base, `${this.rootKey}.sqlite`);
-		const lexKey = historyKey(this.lexicalRoot, this.lexicalRoot).rootKey;
-		this.aliasRootKey = lexKey !== this.rootKey ? lexKey : null;
-		this.aliasDbPath = this.aliasRootKey ? join(this.base, `${this.aliasRootKey}.sqlite`) : null;
-		this.activeDbPath = this.dbPath;
 		this.keepLimit = Math.max(1, options?.keep ?? DEFAULT_KEEP);
 		this.keepLargeLimit = Math.max(1, options?.keepLarge ?? DEFAULT_KEEP_LARGE);
 		this.maxAgeMs = options?.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
@@ -332,48 +314,12 @@ export class History {
 		const normReal = this.normalizedRoot.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
 		const normLex = this.lexicalRoot.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
 		const normAbs = abs.replace(/\\/g, "/");
-		let keyed: { rootKey: string; relKey: string; rel: string };
-		if (relativeWithinRoot(normReal, normAbs, CASE_INSENSITIVE) !== null) {
-			keyed = historyKey(this.normalizedRoot, abs);
-		} else {
-			const lexRel = relativeWithinRoot(normLex, normAbs, CASE_INSENSITIVE);
-			if (lexRel !== null) {
-				keyed = historyKey(this.normalizedRoot, lexRel ? join(this.normalizedRoot, lexRel) : this.normalizedRoot);
-			} else {
-				const realTarget = realOrResolved(abs);
-				if (relativeWithinRoot(normReal, realTarget.replace(/\\/g, "/"), CASE_INSENSITIVE) !== null) {
-					keyed = historyKey(this.normalizedRoot, realTarget);
-				} else {
-					keyed = historyKey(this.normalizedRoot, abs);
-				}
-			}
-		}
-		const legacyDir = join(this.base, keyed.rootKey, keyed.relKey);
-		const legacyDirs = this.aliasRootKey ? [legacyDir, join(this.base, this.aliasRootKey, keyed.relKey)] : [legacyDir];
-		return {
-			rootKey: keyed.rootKey,
-			relKey: keyed.relKey,
-			rel: keyed.rel,
-			legacyDir,
-			legacyDirs,
-		};
-	}
-
-	private legacyRoots(): string[] {
-		const primary = join(this.base, this.rootKey);
-		return this.aliasRootKey ? [primary, join(this.base, this.aliasRootKey)] : [primary];
-	}
-
-	private listLegacyDirs(dirsToScan: readonly string[]): Array<Snapshot & { seq: number; filePath: string }> {
-		const byId = new Map<string, Snapshot & { seq: number; filePath: string }>();
-		for (const dir of dirsToScan) {
-			for (const item of this.listLegacy(dir)) {
-				if (!byId.has(item.id)) {
-					byId.set(item.id, { ...item, filePath: join(dir, `${item.id}.txt`) });
-				}
-			}
-		}
-		return [...byId.values()];
+		if (relativeWithinRoot(normReal, normAbs, CASE_INSENSITIVE) !== null) return historyKey(this.normalizedRoot, abs);
+		const lexRel = relativeWithinRoot(normLex, normAbs, CASE_INSENSITIVE);
+		if (lexRel !== null) return historyKey(this.normalizedRoot, lexRel ? join(this.normalizedRoot, lexRel) : this.normalizedRoot);
+		const realTarget = realOrResolved(abs);
+		const inside = relativeWithinRoot(normReal, realTarget.replace(/\\/g, "/"), CASE_INSENSITIVE) !== null;
+		return historyKey(this.normalizedRoot, inside ? realTarget : abs);
 	}
 
 	/** Closes the active SQLite fd without permanently retiring this History instance. */
@@ -389,20 +335,20 @@ export class History {
 	}
 
 	/** Moves a corrupted SQLite DB aside to `.corrupt-<ts>`, clears WAL/SHM sidecars, and notifies once (Q1). */
-	private quarantineCorruptDb(reason: string, targetPath = this.activeDbPath): string {
+	private quarantineCorruptDb(reason: string): string {
 		this.closeHandle();
 		const stamp = Date.now();
-		let quarantinePath = `${targetPath}.corrupt-${stamp}`;
+		let quarantinePath = `${this.dbPath}.corrupt-${stamp}`;
 		let n = 1;
 		while (existsSync(quarantinePath)) {
-			quarantinePath = `${targetPath}.corrupt-${stamp}-${n++}`;
+			quarantinePath = `${this.dbPath}.corrupt-${stamp}-${n++}`;
 		}
-		if (existsSync(targetPath)) {
+		if (existsSync(this.dbPath)) {
 			try {
-				renameSync(targetPath, quarantinePath);
+				renameSync(this.dbPath, quarantinePath);
 			} catch {
 				try {
-					rmSync(targetPath, { force: true });
+					rmSync(this.dbPath, { force: true });
 				} catch {
 					// Best-effort recovery.
 				}
@@ -410,7 +356,7 @@ export class History {
 		}
 		for (const suffix of ["-wal", "-shm"]) {
 			try {
-				rmSync(`${targetPath}${suffix}`, { force: true });
+				rmSync(`${this.dbPath}${suffix}`, { force: true });
 			} catch {
 				// Best-effort sidecar cleanup.
 			}
@@ -421,116 +367,6 @@ export class History {
 			// Never let a notice callback abort DB recovery.
 		}
 		return quarantinePath;
-	}
-
-	/**
-	 * Seamlessly adopts a pre-upgrade symlink-alias DB (`<aliasRootKey>.sqlite`) onto the canonical
-	 * realpath DB (`<rootKey>.sqlite`) before the first mutation (`C3-D11`, `C3-P2-D1`).
-	 * Uses SQLite `VACUUM INTO` into a temp file + atomic rename so uncheckpointed `-wal` frames
-	 * are preserved even while another reader holds a WAL lock (`busy === 1`), and only unlinks
-	 * the alias files when a final `wal_checkpoint(TRUNCATE)` completes cleanly with `busy === 0`.
-	 */
-	private adoptAliasDbIfNeeded(): void {
-		if (this.closed || !this.aliasDbPath || existsSync(this.dbPath) || !existsSync(this.aliasDbPath)) return;
-		if (this.db && this.activeDbPath === this.aliasDbPath) this.closeHandle();
-		mkdirSync(this.base, { recursive: true });
-		const tempPath = `${this.dbPath}.adopt-${process.pid}-${Date.now()}.tmp`;
-		let cleanCheckpoint = false;
-		try {
-			const tmp = new Database(this.aliasDbPath);
-			try {
-				tmp.exec("PRAGMA busy_timeout = 5000;");
-				const escaped = tempPath.replace(/'/g, "''");
-				tmp.exec(`VACUUM INTO '${escaped}'`);
-				try {
-					// Avoid 5s stall when another reader holds WAL lock during optional cleanup; VACUUM INTO already preserved all frames.
-					tmp.exec("PRAGMA busy_timeout = 0;");
-					const ckpt = tmp
-						.query<{ busy: number; log: number; checkpointed: number }, []>("PRAGMA wal_checkpoint(TRUNCATE);")
-						.get();
-					cleanCheckpoint = Boolean(ckpt && ckpt.busy === 0 && ckpt.checkpointed === ckpt.log);
-				} catch {
-					cleanCheckpoint = false;
-				}
-			} finally {
-				tmp.close();
-			}
-			if (this.closed) {
-				rmSync(tempPath, { force: true });
-				return;
-			}
-			try {
-				renameSync(tempPath, this.dbPath);
-			} catch {
-				copyFileSync(tempPath, this.dbPath);
-				rmSync(tempPath, { force: true });
-			}
-		} catch (err) {
-			rmSync(tempPath, { force: true });
-			if (isCorruptSqliteError(err)) {
-				this.quarantineCorruptDb(String((err as any)?.message ?? err), this.aliasDbPath);
-				return;
-			}
-			throw err;
-		}
-		if (cleanCheckpoint) {
-			for (const suffix of ["", "-wal", "-shm"]) {
-				try {
-					rmSync(`${this.aliasDbPath}${suffix}`, { force: true });
-				} catch {
-					// Best-effort cleanup of fully checkpointed alias files.
-				}
-			}
-		}
-		this.activeDbPath = this.dbPath;
-	}
-
-	private openReadonlyAliasDb(path: string): Database | null {
-		const openCheck = (readonlyMode: boolean): Database | null => {
-			const db = readonlyMode ? new Database(path, { readonly: true }) : new Database(path, { create: false });
-			try {
-				db.exec("PRAGMA busy_timeout = 5000;");
-				if (!readonlyMode) db.exec("PRAGMA query_only = ON;");
-				const hasSchema =
-					db
-						.query<{ c: number }, []>(
-							"SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table' AND name IN ('snapshots', 'blobs')",
-						)
-						.get()?.c === 2;
-				if (!hasSchema) {
-					db.close();
-					return null;
-				}
-				try {
-					const st = statSync(path);
-					this.dbIdentity = { dev: st.dev, ino: st.ino };
-				} catch {
-					this.dbIdentity = null;
-				}
-				this.activeDbPath = path;
-				this.db = db;
-				return db;
-			} catch (err) {
-				try {
-					db.close();
-				} catch {
-					// Best-effort close on failed readonly open.
-				}
-				throw err;
-			}
-		};
-		try {
-			return openCheck(true);
-		} catch (err) {
-			// On macOS, opening a cleanly-closed WAL-mode SQLite DB in strict readonly mode without an
-			// existing -shm sidecar throws SQLITE_CANTOPEN (errno 14). Retry with create:false + query_only=ON
-			// so SQLite can map -shm for reading without ever creating or mutating any database content.
-			const code = String((err as any)?.code ?? "").toUpperCase();
-			if (code === "SQLITE_CANTOPEN" || (err as any)?.errno === 14) {
-				return openCheck(false);
-			}
-			throw err;
-		}
 	}
 
 	private openAndInitDb(): Database {
@@ -581,7 +417,6 @@ export class History {
 			} catch {
 				this.dbIdentity = null;
 			}
-			this.activeDbPath = this.dbPath;
 			this.db = db;
 			return db;
 		} catch (err) {
@@ -594,33 +429,23 @@ export class History {
 		}
 	}
 
-	private ensureDb(create: boolean, forMutation = create): Database | null {
+	private ensureDb(create: boolean): Database | null {
 		if (this.closed) return null;
-		if (forMutation) this.adoptAliasDbIfNeeded();
-		if (this.closed) return null;
-		const useReadonlyAlias = !forMutation && !existsSync(this.dbPath) && Boolean(this.aliasDbPath && existsSync(this.aliasDbPath));
-		const targetPath = useReadonlyAlias ? this.aliasDbPath! : this.dbPath;
 		if (this.db) {
 			try {
-				const st = statSync(targetPath);
-				if (
-					this.activeDbPath === targetPath &&
-					st.isFile() &&
-					(!this.dbIdentity || (st.dev === this.dbIdentity.dev && st.ino === this.dbIdentity.ino))
-				) {
-					return this.db;
-				}
+				const st = statSync(this.dbPath);
+				if (st.isFile() && (!this.dbIdentity || (st.dev === this.dbIdentity.dev && st.ino === this.dbIdentity.ino))) return this.db;
 			} catch {
 				// DB file or parent directory was deleted or replaced while open; close stale fd and reopen below.
 			}
 			this.closeHandle();
 		}
-		if (!create && !existsSync(targetPath)) return null;
+		if (!create && !existsSync(this.dbPath)) return null;
 		try {
-			return useReadonlyAlias ? this.openReadonlyAliasDb(targetPath) : this.openAndInitDb();
+			return this.openAndInitDb();
 		} catch (err) {
 			if (isCorruptSqliteError(err)) {
-				this.quarantineCorruptDb(String((err as any)?.message ?? err), targetPath);
+				this.quarantineCorruptDb(String((err as any)?.message ?? err));
 				if (create && !this.closed) return this.openAndInitDb();
 				return null;
 			}
@@ -634,73 +459,29 @@ export class History {
 		this.closeHandle();
 	}
 
-	private listLegacy(legacyDir: string): Array<Snapshot & { seq: number }> {
-		if (!existsSync(legacyDir)) return [];
-		let names: string[];
-		try {
-			names = readdirSync(legacyDir);
-		} catch (e: any) {
-			if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return [];
-			throw e;
-		}
-		const entries: Array<Snapshot & { seq: number }> = [];
-		for (const f of names) {
-			const m = SNAPSHOT_FILE.exec(f);
-			if (!m) continue;
-			const time = Number(m[1]);
-			const seq = Number(m[2]);
-			if (!Number.isSafeInteger(time) || !Number.isSafeInteger(seq)) continue;
-			try {
-				const size = statSync(join(legacyDir, f)).size;
-				entries.push({ id: `${m[1]}-${m[2]}`, time, size, source: "save", seq });
-			} catch (e: any) {
-				if (e?.code === "ENOENT") continue;
-				throw e;
-			}
-		}
-		return entries;
-	}
-
 	list(path: string): Snapshot[] {
 		if (this.closed) return [];
-		const { relKey, legacyDirs } = this.bucket(path);
-		const byId = new Map<string, Snapshot & { seq: number }>();
-
-		for (const item of this.listLegacyDirs(legacyDirs)) {
-			const { filePath: _filePath, ...snap } = item;
-			byId.set(item.id, snap);
-		}
-
+		const { relKey } = this.bucket(path);
 		const db = this.ensureDb(false);
-		if (db) {
-			try {
-				const rows = db
-					.query<SnapshotRow, [string]>(
-						"SELECT id, time, seq, size, sha256, source, label, pinned, added_lines, removed_lines FROM snapshots WHERE rel_key = ? ORDER BY time DESC, seq DESC",
-					)
-					.all(relKey);
-				for (const row of rows) {
-					byId.set(row.id, { ...rowToSnapshot(row), seq: row.seq });
-				}
-			} catch (err) {
-				if (isCorruptSqliteError(err)) {
-					this.quarantineCorruptDb(String((err as any)?.message ?? err));
-				} else {
-					throw err;
-				}
-			}
+		if (!db) return [];
+		try {
+			return db
+				.query<SnapshotRow, [string]>(
+					"SELECT id, time, seq, size, sha256, source, label, pinned, added_lines, removed_lines FROM snapshots WHERE rel_key = ? ORDER BY time DESC, seq DESC",
+				)
+				.all(relKey)
+				.map(rowToSnapshot);
+		} catch (err) {
+			if (!isCorruptSqliteError(err)) throw err;
+			this.quarantineCorruptDb(String((err as any)?.message ?? err));
+			return [];
 		}
-		if (this.closed) return [];
-
-		const merged = [...byId.values()];
-		merged.sort((a, b) => b.time - a.time || b.seq - a.seq);
-		return merged.map(({ seq: _seq, ...snap }) => snap);
 	}
 
 	async read(path: string, id: string): Promise<string> {
 		if (typeof id !== "string" || !SNAPSHOT_ID.test(id)) throw new Error("bad snapshot id");
 		if (this.closed) throw new Error("history store closed");
-		const { relKey, legacyDirs } = this.bucket(path);
+		const { relKey } = this.bucket(path);
 		const db = this.ensureDb(false);
 		if (db) {
 			try {
@@ -719,13 +500,7 @@ export class History {
 			}
 		}
 		if (this.closed) throw new Error("history store closed");
-		for (const dir of legacyDirs) {
-			const candidate = join(dir, `${id}.txt`);
-			if (existsSync(candidate)) {
-				return readLegacyText(candidate);
-			}
-		}
-		return readLegacyText(join(legacyDirs[0]!, `${id}.txt`));
+		throw new Error(`no snapshot ${id}`);
 	}
 
 	/**
@@ -770,16 +545,16 @@ export class History {
 		return res.snapshot;
 	}
 
-	/** Updates a snapshot's label and/or pinned state (migrating a legacy `.txt` snapshot into SQLite if needed). */
+	/** Updates a snapshot's label and/or pinned state. Says whether there was one to update. */
 	async setLabel(path: string, id: string, label: string | null, pinned?: boolean): Promise<boolean> {
 		if (typeof id !== "string" || !SNAPSHOT_ID.test(id)) throw new Error("bad snapshot id");
 		if (this.closed) return false;
-		const { relKey, rel, legacyDirs } = this.bucket(path);
+		const { relKey } = this.bucket(path);
 		const cleanLabel = typeof label === "string" && label.trim() ? label.trim().slice(0, 120) : null;
 		const cleanPinned = typeof pinned === "boolean" ? pinned : undefined;
 		return historySerial.run(this.dbPath, async () => {
 			if (this.closed) return false;
-			const db = this.ensureDb(false, true);
+			const db = this.ensureDb(false);
 			if (db) {
 				try {
 					const existing = db
@@ -798,56 +573,19 @@ export class History {
 					}
 				}
 			}
-			if (this.closed) return false;
-			// Transparent migration if user labels/pins a legacy `.txt` snapshot (checking both canonical and alias legacy roots).
-			const legacyFile = legacyDirs.map((dir) => join(dir, `${id}.txt`)).find((candidate) => existsSync(candidate));
-			if (!legacyFile) return false;
-			const m = SNAPSHOT_ID.exec(id)!;
-			const time = Number(m[1]);
-			const seq = Number(m[2]);
-			const text = await readLegacyText(legacyFile);
-			if (this.closed) return false;
-			const blob = encodeBlob(text);
-			const migrateLegacy = () => {
-				const targetDb = this.ensureDb(true);
-				if (!targetDb) return false;
-				const tx = targetDb.transaction(() => {
-					targetDb
-						.query("INSERT OR IGNORE INTO blobs (sha256, raw_bytes, stored_bytes, encoding, data) VALUES (?, ?, ?, ?, ?)")
-						.run(blob.sha256, blob.rawBytes, blob.storedBytes, blob.encoding, blob.data);
-					targetDb
-						.query(
-							"INSERT OR REPLACE INTO snapshots (id, rel_key, rel_path, time, seq, size, sha256, source, label, pinned, added_lines, removed_lines) VALUES (?, ?, ?, ?, ?, ?, ?, 'save', ?, ?, NULL, NULL)",
-						)
-						.run(id, relKey, rel, time, seq, blob.rawBytes, blob.sha256, cleanLabel, cleanPinned ? 1 : 0);
-				});
-				tx();
-				return true;
-			};
-			try {
-				if (!migrateLegacy()) return false;
-			} catch (err) {
-				if (isCorruptSqliteError(err)) {
-					this.quarantineCorruptDb(String((err as any)?.message ?? err));
-					if (!migrateLegacy()) return false;
-				} else {
-					throw err;
-				}
-			}
-			for (const dir of legacyDirs) rmSync(join(dir, `${id}.txt`), { force: true });
-			return true;
+			return false;
 		});
 	}
 
-	/** Deletes a single snapshot (from SQLite and/or legacy `.txt`) and collects any orphaned blob. */
+	/** Deletes a single snapshot and collects any orphaned blob. */
 	async remove(path: string, id: string): Promise<boolean> {
 		if (typeof id !== "string" || !SNAPSHOT_ID.test(id)) throw new Error("bad snapshot id");
 		if (this.closed) return false;
-		const { relKey, legacyDirs } = this.bucket(path);
+		const { relKey } = this.bucket(path);
 		return historySerial.run(this.dbPath, async () => {
 			if (this.closed) return false;
 			let removed = false;
-			const db = this.ensureDb(false, true);
+			const db = this.ensureDb(false);
 			if (db) {
 				try {
 					let changed = 0;
@@ -869,14 +607,6 @@ export class History {
 					}
 				}
 			}
-			if (this.closed) return removed;
-			for (const dir of legacyDirs) {
-				const legacyFile = join(dir, `${id}.txt`);
-				if (existsSync(legacyFile)) {
-					rmSync(legacyFile, { force: true });
-					removed = true;
-				}
-			}
 			return removed;
 		});
 	}
@@ -884,11 +614,11 @@ export class History {
 	/** Clears history for a single file (preserving pinned snapshots by default). Returns count removed. */
 	async clearFile(path: string, keepPinned = true): Promise<number> {
 		if (this.closed) return 0;
-		const { relKey, legacyDirs } = this.bucket(path);
+		const { relKey } = this.bucket(path);
 		return historySerial.run(this.dbPath, async () => {
 			if (this.closed) return 0;
 			let removed = 0;
-			const db = this.ensureDb(false, true);
+			const db = this.ensureDb(false);
 			if (db) {
 				try {
 					let changed = 0;
@@ -910,17 +640,6 @@ export class History {
 					}
 				}
 			}
-			if (this.closed) return removed;
-			const seenLegacy = new Set<string>();
-			for (const dir of legacyDirs) {
-				for (const legacy of this.listLegacy(dir)) {
-					rmSync(join(dir, `${legacy.id}.txt`), { force: true });
-					if (!seenLegacy.has(legacy.id)) {
-						seenLegacy.add(legacy.id);
-						removed++;
-					}
-				}
-			}
 			return removed;
 		});
 	}
@@ -928,7 +647,7 @@ export class History {
 	/**
 	 * Clears local history across the workspace (preserving pinned snapshots by default, and skipping
 	 * any snapshots belonging to nested read-only subpath prefixes in `excludedPrefixes` or matched by
-	 * `isPathExcluded`, failing closed for internal symlinks and unmarked legacy `.txt` buckets; `C3-D5`, `C3-P2-D3`).
+	 * `isPathExcluded`, failing closed for internal symlinks; `C3-D5`, `C3-P2-D3`).
 	 * Returns count removed.
 	 */
 	async clearWorkspace(
@@ -954,7 +673,7 @@ export class History {
 		return historySerial.run(this.dbPath, async () => {
 			if (this.closed) return 0;
 			let removed = 0;
-			const db = this.ensureDb(false, true);
+			const db = this.ensureDb(false);
 			if (db) {
 				try {
 					let changed = 0;
@@ -989,49 +708,6 @@ export class History {
 					}
 				}
 			}
-			if (this.closed) return removed;
-			const seenLegacy = new Set<string>();
-			for (const legacyRoot of this.legacyRoots()) {
-				if (!existsSync(legacyRoot)) continue;
-				try {
-					if (!hasExclusions) {
-						for (const bucketName of readdirSync(legacyRoot)) {
-							for (const item of this.listLegacy(join(legacyRoot, bucketName))) {
-								const k = `${bucketName}\0${item.id}`;
-								if (!seenLegacy.has(k)) {
-									seenLegacy.add(k);
-									removed++;
-								}
-							}
-						}
-						rmSync(legacyRoot, { recursive: true, force: true });
-					} else {
-						for (const bucketName of readdirSync(legacyRoot)) {
-							const bucketDir = join(legacyRoot, bucketName);
-							const pathMarker = join(bucketDir, "PATH");
-							// Fail closed when nested RO exclusions are active: unmarked legacy buckets cannot be proven writable (C3-P2-D3).
-							if (!existsSync(pathMarker)) continue;
-							try {
-								const storedRel = readFileSync(pathMarker, "utf8").trim().replace(/\\/g, "/");
-								if (!storedRel || isExcluded(storedRel)) continue;
-							} catch {
-								continue;
-							}
-							const items = this.listLegacy(bucketDir);
-							for (const legacy of items) {
-								rmSync(join(bucketDir, `${legacy.id}.txt`), { force: true });
-								const k = `${bucketName}\0${legacy.id}`;
-								if (!seenLegacy.has(k)) {
-									seenLegacy.add(k);
-									removed++;
-								}
-							}
-						}
-					}
-				} catch {
-					// Best-effort cleanup of legacy directory.
-				}
-			}
 			return removed;
 		});
 	}
@@ -1046,7 +722,7 @@ export class History {
 			if (this.closed) return 0;
 			let moved = 0;
 			let deletedAny = false;
-			const db = this.ensureDb(false, true);
+			const db = this.ensureDb(false);
 			if (db) {
 				try {
 					const tx = db.transaction(() => {
@@ -1114,51 +790,13 @@ export class History {
 					}
 				}
 			}
-			if (this.closed) return moved;
-			// Best-effort move/merge of ALL legacy file buckets (canonical + pre-upgrade alias roots) without clobbering existing destination snapshots (C3-P3-D1).
-			for (const prevDir of prev.legacyDirs) {
-				if (prevDir === next.legacyDir) {
-					try {
-						const marker = join(next.legacyDir, "PATH");
-						if (existsSync(marker)) writeFileSync(marker, next.rel);
-					} catch {
-						// Best-effort PATH marker update on case-only rename.
-					}
-					continue;
-				}
-				if (!existsSync(prevDir)) continue;
-				try {
-					if (!existsSync(next.legacyDir)) {
-						const count = this.listLegacy(prevDir).length;
-						mkdirSync(dirname(next.legacyDir), { recursive: true });
-						renameSync(prevDir, next.legacyDir);
-						moved += count;
-						const marker = join(next.legacyDir, "PATH");
-						if (existsSync(marker)) writeFileSync(marker, next.rel);
-					} else {
-						for (const item of this.listLegacy(prevDir)) {
-							const srcFile = join(prevDir, `${item.id}.txt`);
-							const dstFile = join(next.legacyDir, `${item.id}.txt`);
-							if (!existsSync(dstFile)) {
-								renameSync(srcFile, dstFile);
-								moved++;
-							} else {
-								rmSync(srcFile, { force: true });
-							}
-						}
-						rmSync(prevDir, { recursive: true, force: true });
-					}
-				} catch {
-					// Ignore cross-device or missing legacy folder errors.
-				}
-			}
 			return moved;
 		});
 	}
 
 	/**
-	 * Migrates full snapshot history (blobs, labels, pins, deltas, sources — exact files, moved folder
-	 * subtrees, and legacy `.txt` entries) from this workspace folder's SQLite store to `target` on a
+	 * Migrates full snapshot history (blobs, labels, pins, deltas, sources — exact files and moved folder
+	 * subtrees) from this workspace folder's SQLite store to `target` on a
 	 * cross-root rename (Q3). Acquires per-DB serial locks in canonical path order to avoid deadlocks.
 	 */
 	async migrateTo(target: History, oldPath: string, newPath: string): Promise<number> {
@@ -1185,19 +823,9 @@ export class History {
 						}
 					>;
 				};
-				type LegacyMigrated = {
-					filePath: string;
-					id: string;
-					time: number;
-					seq: number;
-					toRelKey: string;
-					toRelPath: string;
-					blob: ReturnType<typeof encodeBlob>;
-				};
 
 				const entries: MigratedEntry[] = [];
-				const sqlIdsByKey = new Map<string, Set<string>>();
-				const srcDb = this.ensureDb(false, true);
+				const srcDb = this.ensureDb(false);
 				if (srcDb) {
 					try {
 						const targets: Array<{ fromKey: string; toKey: string; toRel: string }> = [
@@ -1234,7 +862,6 @@ export class History {
 								.all(item.fromKey);
 							if (rows.length > 0) {
 								entries.push({ fromRelKey: item.fromKey, toRelKey: item.toKey, toRelPath: item.toRel, rows });
-								sqlIdsByKey.set(item.fromKey, new Set(rows.map((r) => r.id)));
 							}
 						}
 					} catch (err) {
@@ -1245,70 +872,7 @@ export class History {
 						}
 					}
 				}
-				if (this.closed || target.closed) return 0;
-
-				// Also migrate legacy `.txt` snapshots (exact file and nested folder buckets whose PATH matches).
-				const legacyToMove: LegacyMigrated[] = [];
-				const seenLegacyIds = new Map<string, Set<string>>();
-				const collectLegacyBucket = async (dir: string, fromKey: string, toRelKey: string, toRelPath: string) => {
-					const existingIds = sqlIdsByKey.get(fromKey);
-					let seen = seenLegacyIds.get(fromKey);
-					if (!seen) {
-						seen = new Set();
-						seenLegacyIds.set(fromKey, seen);
-					}
-					for (const snap of this.listLegacy(dir)) {
-						if (existingIds?.has(snap.id) || seen.has(snap.id)) continue;
-						seen.add(snap.id);
-						const filePath = join(dir, `${snap.id}.txt`);
-						try {
-							const text = await readLegacyText(filePath);
-							legacyToMove.push({
-								filePath,
-								id: snap.id,
-								time: snap.time,
-								seq: snap.seq,
-								toRelKey,
-								toRelPath,
-								blob: encodeBlob(text),
-							});
-						} catch {
-							// Skip vanished or oversized legacy file.
-						}
-					}
-				};
-				for (const dir of prev.legacyDirs) {
-					await collectLegacyBucket(dir, prev.relKey, next.relKey, next.rel);
-				}
-				if (prev.rel) {
-					for (const legacyRoot of this.legacyRoots()) {
-						if (!existsSync(legacyRoot)) continue;
-						try {
-							for (const bucketName of readdirSync(legacyRoot)) {
-								if (bucketName === prev.relKey) continue;
-								const bucketDir = join(legacyRoot, bucketName);
-								const pathMarker = join(bucketDir, "PATH");
-								if (!existsSync(pathMarker)) continue;
-								let storedRel = "";
-								try {
-									storedRel = readFileSync(pathMarker, "utf8").trim().replace(/\\/g, "/");
-								} catch {
-									continue;
-								}
-								const suffix = stripRelativePrefix(storedRel, prev.rel, CASE_INSENSITIVE);
-								if (suffix === null) continue;
-								const updatedRel = next.rel ? `${next.rel}/${suffix}` : suffix;
-								const updatedKey = historyKey(target.normalizedRoot, join(target.normalizedRoot, updatedRel)).relKey;
-								await collectLegacyBucket(bucketDir, bucketName, updatedKey, updatedRel);
-							}
-						} catch {
-							// Best-effort legacy folder scan.
-						}
-					}
-				}
-
-				if (this.closed || target.closed) return 0;
-				if (entries.length === 0 && legacyToMove.length === 0) return 0;
+				if (this.closed || target.closed || entries.length === 0) return 0;
 
 				// 1. Write into destination DB first so source data is never lost if destination fails or closes (D5).
 				const writeDest = (): { committed: boolean; inserted: number } => {
@@ -1345,18 +909,6 @@ export class History {
 								if (res.changes === 0) skippedCollision = true;
 							}
 						}
-						for (const item of legacyToMove) {
-							dstDb
-								.query("INSERT OR IGNORE INTO blobs (sha256, raw_bytes, stored_bytes, encoding, data) VALUES (?, ?, ?, ?, ?)")
-								.run(item.blob.sha256, item.blob.rawBytes, item.blob.storedBytes, item.blob.encoding, item.blob.data);
-							const res = dstDb
-								.query(
-									"INSERT OR IGNORE INTO snapshots (id, rel_key, rel_path, time, seq, size, sha256, source, label, pinned, added_lines, removed_lines) VALUES (?, ?, ?, ?, ?, ?, ?, 'save', NULL, 0, NULL, NULL)",
-								)
-								.run(item.id, item.toRelKey, item.toRelPath, item.time, item.seq, item.blob.rawBytes, item.blob.sha256);
-							inserted += res.changes;
-							if (res.changes === 0) skippedCollision = true;
-						}
 						if (skippedCollision) target.gcBlobs(dstDb);
 					});
 					tx();
@@ -1377,27 +929,22 @@ export class History {
 				if (!destResult.committed) return 0;
 
 				// 2. Clean source SQLite rows and orphan blobs ONLY after destination commit succeeds.
-				if (entries.length > 0) {
-					const activeSrc = this.ensureDb(false, true);
-					if (activeSrc) {
-						try {
-							const tx = activeSrc.transaction(() => {
-								for (const entry of entries) {
-									activeSrc.query("DELETE FROM snapshots WHERE rel_key = ?").run(entry.fromRelKey);
-								}
-								this.gcBlobs(activeSrc);
-							});
-							tx();
-							this.vacuumIncremental(activeSrc);
-						} catch (err) {
-							if (isCorruptSqliteError(err)) {
-								this.quarantineCorruptDb(String((err as any)?.message ?? err));
+				const activeSrc = this.ensureDb(false);
+				if (activeSrc) {
+					try {
+						const tx = activeSrc.transaction(() => {
+							for (const entry of entries) {
+								activeSrc.query("DELETE FROM snapshots WHERE rel_key = ?").run(entry.fromRelKey);
 							}
+							this.gcBlobs(activeSrc);
+						});
+						tx();
+						this.vacuumIncremental(activeSrc);
+					} catch (err) {
+						if (isCorruptSqliteError(err)) {
+							this.quarantineCorruptDb(String((err as any)?.message ?? err));
 						}
 					}
-				}
-				for (const item of legacyToMove) {
-					rmSync(item.filePath, { force: true });
 				}
 				return destResult.inserted;
 			}),
@@ -1419,12 +966,9 @@ export class History {
 		if (this.closed) return out;
 
 		const targetRelKey = path ? this.bucket(path).relKey : null;
-		const sqlRelKeys = new Set<string>();
-		const sqlIdsByRel = new Map<string, Set<string>>();
 
 		const db = this.ensureDb(false);
-		const measuredPath = db ? this.activeDbPath : this.dbPath;
-		out.dbBytes = fileSizeOrZero(measuredPath) + fileSizeOrZero(`${measuredPath}-wal`);
+		out.dbBytes = fileSizeOrZero(this.dbPath) + fileSizeOrZero(`${this.dbPath}-wal`);
 		if (db) {
 			try {
 				const wsSnap = db
@@ -1435,19 +979,6 @@ export class History {
 				const wsBlob = db
 					.query<{ stored: number }, []>("SELECT COALESCE(SUM(stored_bytes), 0) AS stored FROM blobs")
 					.get();
-
-				const tmpRelKeys = new Set<string>();
-				const tmpIdsByRel = new Map<string, Set<string>>();
-				const allPairs = db.query<{ rel_key: string; id: string }, []>("SELECT rel_key, id FROM snapshots").all();
-				for (const pair of allPairs) {
-					tmpRelKeys.add(pair.rel_key);
-					let ids = tmpIdsByRel.get(pair.rel_key);
-					if (!ids) {
-						ids = new Set();
-						tmpIdsByRel.set(pair.rel_key, ids);
-					}
-					ids.add(pair.id);
-				}
 
 				let fileSnaps = 0;
 				let fileRaw = 0;
@@ -1476,8 +1007,6 @@ export class History {
 				out.fileSnapshots = fileSnaps;
 				out.fileRawBytes = fileRaw;
 				out.fileStoredBytes = fileStored;
-				for (const key of tmpRelKeys) sqlRelKeys.add(key);
-				for (const [key, ids] of tmpIdsByRel) sqlIdsByRel.set(key, ids);
 			} catch (err) {
 				if (isCorruptSqliteError(err)) {
 					this.quarantineCorruptDb(String((err as any)?.message ?? err));
@@ -1487,52 +1016,7 @@ export class History {
 				}
 			}
 		}
-		if (this.closed) {
-			out.dbBytes = 0;
-			return out;
-		}
-
-		// Include all unmigrated legacy `.txt` buckets across canonical and alias legacy roots (B5, C3-P2-D1).
-		const seenLegacyIdsByRel = new Map<string, Set<string>>();
-		const countedLegacyFiles = new Set<string>();
-		for (const legacyRoot of this.legacyRoots()) {
-			if (!existsSync(legacyRoot)) continue;
-			let bucketNames: string[] = [];
-			try {
-				bucketNames = readdirSync(legacyRoot);
-			} catch {
-				bucketNames = [];
-			}
-			for (const bucketName of bucketNames) {
-				const legacy = this.listLegacy(join(legacyRoot, bucketName));
-				if (!legacy.length) continue;
-				const existingIds = sqlIdsByRel.get(bucketName);
-				let seenIds = seenLegacyIdsByRel.get(bucketName);
-				if (!seenIds) {
-					seenIds = new Set();
-					seenLegacyIdsByRel.set(bucketName, seenIds);
-				}
-				let unmigratedCount = 0;
-				for (const item of legacy) {
-					if (existingIds?.has(item.id) || seenIds.has(item.id)) continue;
-					seenIds.add(item.id);
-					unmigratedCount++;
-					out.workspaceSnapshots++;
-					out.workspaceRawBytes += item.size;
-					out.workspaceStoredBytes += item.size;
-					if (targetRelKey && bucketName === targetRelKey) {
-						out.fileSnapshots++;
-						out.fileRawBytes += item.size;
-						out.fileStoredBytes += item.size;
-					}
-				}
-				if (unmigratedCount > 0 && !sqlRelKeys.has(bucketName) && !countedLegacyFiles.has(bucketName)) {
-					countedLegacyFiles.add(bucketName);
-					out.workspaceFiles++;
-				}
-			}
-		}
-
+		if (this.closed) out.dbBytes = 0;
 		return out;
 	}
 
@@ -1555,7 +1039,7 @@ export class History {
 		now: number,
 		opts: { source: SnapshotSource; label?: string; pinned?: boolean; promoteDuplicate?: boolean; throwOnClosed?: boolean },
 	): Promise<{ written: boolean; snapshot: Snapshot }> {
-		const { relKey, rel, legacyDirs } = this.bucket(path);
+		const { relKey, rel } = this.bucket(path);
 		const safeSource = validSource(opts.source);
 		return historySerial.run(this.dbPath, async () => {
 			if (this.closed) {
@@ -1577,40 +1061,34 @@ export class History {
 				}
 				const blob = encodeBlob(text);
 
-				// Inspect newest snapshot (checking both SQLite and legacy `.txt` files across canonical/alias roots).
-				const latestSql = db
+				// Inspect the newest snapshot.
+				const latest = db
 					.query<SnapshotRow, [string]>(
 						"SELECT id, time, seq, size, sha256, source, label, pinned, added_lines, removed_lines FROM snapshots WHERE rel_key = ? ORDER BY time DESC, seq DESC LIMIT 1",
 					)
 					.get(relKey);
-				const legacyList = this.listLegacyDirs(legacyDirs).sort((a, b) => b.time - a.time || b.seq - a.seq);
-				const latestLegacy = legacyList[0] ?? null;
-
-				const legacyIsNewer =
-					latestLegacy !== null &&
-					(!latestSql || latestLegacy.time > latestSql.time || (latestLegacy.time === latestSql.time && latestLegacy.seq > latestSql.seq));
 
 				let prevText: string | null = null;
-				if (!legacyIsNewer && latestSql) {
-					if (latestSql.sha256 === blob.sha256) {
+				if (latest) {
+					if (latest.sha256 === blob.sha256) {
 						if (opts.promoteDuplicate) {
-							const nextLabel = opts.label !== undefined ? opts.label : latestSql.label;
-							const nextPinned = opts.pinned ? 1 : latestSql.pinned;
+							const nextLabel = opts.label !== undefined ? opts.label : latest.label;
+							const nextPinned = opts.pinned ? 1 : latest.pinned;
 							db.query("UPDATE snapshots SET label = ?, pinned = ? WHERE rel_key = ? AND id = ?").run(
 								nextLabel,
 								nextPinned,
 								relKey,
-								latestSql.id,
+								latest.id,
 							);
-							const updated: SnapshotRow = { ...latestSql, label: nextLabel, pinned: nextPinned };
+							const updated: SnapshotRow = { ...latest, label: nextLabel, pinned: nextPinned };
 							return { written: false, snapshot: rowToSnapshot(updated) };
 						}
-						return { written: false, snapshot: rowToSnapshot(latestSql) };
+						return { written: false, snapshot: rowToSnapshot(latest) };
 					}
-					if (text.length <= MAX_DELTA_CHARS && latestSql.size <= MAX_DELTA_CHARS) {
+					if (text.length <= MAX_DELTA_CHARS && latest.size <= MAX_DELTA_CHARS) {
 						const prevBlob = db
 							.query<{ encoding: string; data: Uint8Array }, [string]>("SELECT encoding, data FROM blobs WHERE sha256 = ?")
-							.get(latestSql.sha256);
+							.get(latest.sha256);
 						if (prevBlob) {
 							try {
 								prevText = decodeBlob(prevBlob.encoding, prevBlob.data, MAX_DELTA_CHARS);
@@ -1619,77 +1097,18 @@ export class History {
 							}
 						}
 					}
-				} else if (latestLegacy) {
-					const legacyFile = latestLegacy.filePath;
-					let legacyText: string | null = null;
-					try {
-						legacyText = await readLegacyText(legacyFile, MAX_DECODE_BYTES);
-					} catch {
-						// Legacy snapshot removed concurrently or oversized; continue recording.
-						legacyText = null;
-					}
-					// Re-verify store wasn't closed or rotated while awaiting legacy file I/O (D6).
-					if (this.closed || this.db !== db) {
-						if (opts.throwOnClosed) throw new Error("history store closed");
-						return {
-							written: false,
-							snapshot: { id: `${now}-0`, time: now, size: blob.rawBytes, source: safeSource },
-						};
-					}
-					if (legacyText !== null) {
-						if (legacyText === text) {
-							if (!opts.promoteDuplicate) {
-								const { seq: _seq, filePath: _filePath, ...snap } = latestLegacy;
-								return { written: false, snapshot: snap };
-							}
-							// B6: Promote identical newest legacy `.txt` snapshot in-place into SQLite without duplicating.
-							const nextLabel = opts.label ?? null;
-							const nextPinned = opts.pinned ? 1 : 0;
-							const migrateTx = db.transaction(() => {
-								db.query("INSERT OR IGNORE INTO blobs (sha256, raw_bytes, stored_bytes, encoding, data) VALUES (?, ?, ?, ?, ?)").run(
-									blob.sha256,
-									blob.rawBytes,
-									blob.storedBytes,
-									blob.encoding,
-									blob.data,
-								);
-								db.query(
-									"INSERT OR REPLACE INTO snapshots (id, rel_key, rel_path, time, seq, size, sha256, source, label, pinned, added_lines, removed_lines) VALUES (?, ?, ?, ?, ?, ?, ?, 'save', ?, ?, NULL, NULL)",
-								).run(latestLegacy.id, relKey, rel, latestLegacy.time, latestLegacy.seq, blob.rawBytes, blob.sha256, nextLabel, nextPinned);
-							});
-							migrateTx();
-							for (const dir of legacyDirs) rmSync(join(dir, `${latestLegacy.id}.txt`), { force: true });
-							const promoted: SnapshotRow = {
-								id: latestLegacy.id,
-								time: latestLegacy.time,
-								seq: latestLegacy.seq,
-								size: blob.rawBytes,
-								sha256: blob.sha256,
-								source: "save",
-								label: nextLabel,
-								pinned: nextPinned,
-								added_lines: null,
-								removed_lines: null,
-							};
-							return { written: false, snapshot: rowToSnapshot(promoted) };
-						}
-						if (text.length <= MAX_DELTA_CHARS && legacyText.length <= MAX_DELTA_CHARS) {
-							prevText = legacyText;
-						}
-					}
 				}
 
 				// Compute line delta against immediate predecessor when within fast bounds.
 				const delta = prevText !== null ? computeLineDelta(prevText, text) : null;
 
-				// Compute next sequence number for `now` across both SQLite and legacy `.txt`.
-				const sqlMax = db
+				// Compute next sequence number for `now`.
+				const maxSeq = db
 					.query<{ maxSeq: number | null }, [string, number]>(
 						"SELECT MAX(seq) AS maxSeq FROM snapshots WHERE rel_key = ? AND time = ?",
 					)
 					.get(relKey, now)?.maxSeq;
-				const legacySameMs = legacyList.filter((s) => s.time === now).map((s) => s.seq);
-				const nextSeq = Math.max(-1, sqlMax ?? -1, ...legacySameMs) + 1;
+				const nextSeq = (maxSeq ?? -1) + 1;
 				const id = `${now}-${nextSeq}`;
 				const pinnedInt = opts.pinned ? 1 : 0;
 				const labelVal = opts.label ?? null;

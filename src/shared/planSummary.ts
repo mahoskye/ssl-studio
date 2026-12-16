@@ -18,7 +18,6 @@ type RawPlan = {
 	testScripts?: unknown;
 	nodes?: unknown;
 	decisions?: unknown;
-	openQuestions?: unknown;
 	tests?: unknown;
 	built?: {
 		units?: unknown;
@@ -51,7 +50,7 @@ function addUnique(list: string[], seen: Set<string>, raw: string) {
  * - `title`, `ticket`, `goal`
  * - `targets` (both `string[]` and `{ script?, path?, procedures? }[]`)
  * - `nodes[]` (`n.text` with fallback `n.label`, `n.kind`, `n.ref`, `n.docs`)
- * - Unanswered `decisions[]` (`!d.answer`, plus fallback legacy `openQuestions`)
+ * - Unanswered `decisions[]` (`!d.answer`)
  * - `tests[]` (`id`, `title`/`name`, `given`, `expect`)
  * - `built.units[].script` and `built.tests.script`
  *
@@ -78,7 +77,7 @@ export function summarizePlanForPrompt(rawJson: string): string | null {
 	if (ticket) lines.push(`Ticket: ${ticket}`);
 	if (goal) lines.push(`Goal: ${cutCompact(goal, 280)}`);
 
-	// Targets (`string[]` or `{ script?, path?, procedures? }[]`, plus legacy `scripts[]`)
+	// Targets (`string[]` or `{ script?, path?, procedures? }[]`, and `scripts[]`)
 	const targets: string[] = [];
 	const targetSeen = new Set<string>();
 	const pushTarget = (entry: RawPlanTarget) => {
@@ -151,7 +150,7 @@ export function summarizePlanForPrompt(rawJson: string): string | null {
 	if (steps.length) lines.push(`Steps: ${steps.join(" → ")}`);
 	if (allNodeDocs.length) lines.push(`Linked docs: ${allNodeDocs.slice(0, 12).join("; ")}`);
 
-	// Unanswered `decisions[]` (where `!d.answer`) + fallback legacy `openQuestions[]`
+	// Unanswered `decisions[]` (where `!d.answer`)
 	const unanswered: string[] = [];
 	const questionSeen = new Set<string>();
 	if (Array.isArray(plan.decisions)) {
@@ -160,12 +159,6 @@ export function summarizePlanForPrompt(rawJson: string): string | null {
 			const q = str(d.question);
 			const a = str(d.answer);
 			if (q && !a) addUnique(unanswered, questionSeen, cutCompact(q, 180));
-		}
-	}
-	if (Array.isArray(plan.openQuestions)) {
-		for (const q of plan.openQuestions) {
-			const s = str(q);
-			if (s) addUnique(unanswered, questionSeen, cutCompact(s, 180));
 		}
 	}
 	if (unanswered.length) lines.push(`Open decisions: ${unanswered.slice(0, 6).join("; ")}`);

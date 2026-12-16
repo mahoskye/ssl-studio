@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { planHash, testsHash, unaccounted, specPrompt, type SpecUnit } from "../src/view/plan/assist";
 import { assembleScript, newRun, nextUnit, nodeStatuses, procedureBodySpan, procedureSpans, procedureText, reviewPrompt, scriptEntrySpan, unbuiltNodes, unitPrompt, type BuildRun, type BuildUnit } from "../src/view/plan/build";
-import { anyChanges, builtOf, changesSince, changeText, chartChanges, classifyUnits, driftFindings, driftOf, journeyBreakdown, journeyDraft, journeyOptionLabel, nodeCodeDetails, nodePrint, nodeTestContext, pathLine, pathsForNode, pathsMissing, planPaths, recordBuilt, recordTests, revisionText, settleBuilt, settledNodes, testsPrompt, unitsOfNode, type Reading } from "../src/view/plan/built";
+import { anyChanges, builtOf, changesSince, changeText, chartChanges, classifyUnits, driftFindings, driftOf, journeyBreakdown, journeyDraft, journeyOptionLabel, nodeCodeDetails, nodePrint, nodePrints, nodeTestContext, pathLine, pathsForNode, pathsMissing, planPaths, recordBuilt, recordTests, revisionText, settleBuilt, settledNodes, testsPrompt, unitsOfNode, type Reading } from "../src/view/plan/built";
 import { checkPlan, parsePlan, printPlan, setText, type Plan } from "../src/view/plan/model";
 
 const plan = (): Plan => ({
@@ -33,7 +33,7 @@ const specUnits = (): SpecUnit[] => [
 ];
 const asUnits = (list = specUnits()): BuildUnit[] => list.map((u) => ({ ...u, status: "passed", attempts: 1, code: `:PROCEDURE ${u.name};\n:ENDPROC;` }));
 const built = () => recordBuilt(plan(), asUnits(), specUnits());
-const runOf = (p: Plan, units = specUnits(), map: { node: string; becomes: string }[] = []): BuildRun => newRun({ hash: planHash(p), model: "m" }, units, map);
+const runOf = (p: Plan, units = specUnits(), map: { node: string; becomes: string }[] = []): BuildRun => newRun({ hash: planHash(p), model: "m", prints: nodePrints(p) }, units, map);
 
 describe("recording a build", () => {
 	test("links each node to the procedure that carries it", () => {

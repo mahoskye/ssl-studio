@@ -60,7 +60,7 @@ function makeHost(): Host {
 	};
 }
 
-describe("SQLite local history — compression, deduplication, deltas, checkpoints, pruning, rename & legacy", () => {
+describe("SQLite local history — compression, deduplication, deltas, checkpoints, pruning & rename", () => {
 	test("lazy initialization creates no database on read-only list/stats until first write", () => {
 		const ws = join(rootTmp, "lazy-ws");
 		const base = join(rootTmp, "lazy-base");
@@ -272,42 +272,6 @@ describe("SQLite local history — compression, deduplication, deltas, checkpoin
 			expect(await hist.clearFile(fileA, false)).toBe(1);
 			expect(hist.list(fileA)).toEqual([]);
 			expect(hist.stats().workspaceStoredBytes).toBe(0);
-		} finally {
-			hist.close();
-		}
-	});
-
-	test("transparently reads, lists, labels/migrates, and deletes legacy .txt snapshots", async () => {
-		const ws = join(rootTmp, "legacy-ws");
-		const base = join(rootTmp, "legacy-base");
-		mkdirSync(ws, { recursive: true });
-		const file = join(ws, "Legacy.ssl");
-		const { rootKey, relKey } = historyKey(ws, file);
-		const legacyDir = join(base, rootKey, relKey);
-		mkdirSync(legacyDir, { recursive: true });
-		writeFileSync(join(legacyDir, "1000-0.txt"), ":RETURN 'legacy-1';\n");
-		writeFileSync(join(legacyDir, "2000-0.txt"), ":RETURN 'legacy-2';\n");
-		writeFileSync(join(legacyDir, "PATH"), "Legacy.ssl");
-
-		const hist = new History(ws, base);
-		try {
-			// Legacy snapshots appear in list() and read() even before SQLite DB exists.
-			const initial = hist.list(file);
-			expect(initial.map((s) => s.id)).toEqual(["2000-0", "1000-0"]);
-			expect(await hist.read(file, "1000-0")).toBe(":RETURN 'legacy-1';\n");
-
-			// Labeling a legacy snapshot migrates it into SQLite and removes its `.txt` file.
-			expect(await hist.setLabel(file, "2000-0", "Migrated milestone", true)).toBe(true);
-			expect(existsSync(join(legacyDir, "2000-0.txt"))).toBe(false);
-			const afterLabel = hist.list(file);
-			expect(afterLabel[0]!.label).toBe("Migrated milestone");
-			expect(afterLabel[0]!.pinned).toBe(true);
-			expect(await hist.read(file, "2000-0")).toBe(":RETURN 'legacy-2';\n");
-
-			// Deleting the remaining legacy snapshot removes it from disk.
-			expect(await hist.remove(file, "1000-0")).toBe(true);
-			expect(existsSync(join(legacyDir, "1000-0.txt"))).toBe(false);
-			expect(hist.list(file).map((s) => s.id)).toEqual(["2000-0"]);
 		} finally {
 			hist.close();
 		}

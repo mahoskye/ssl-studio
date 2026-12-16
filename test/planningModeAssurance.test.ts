@@ -110,7 +110,6 @@ import {
 	formatSurvey,
 	hasCopiedSteps,
 	isAllowedContextPath,
-	legacyPlanHash,
 	lineToKeep,
 	looksCut,
 	manualPlanDrift,
@@ -142,6 +141,7 @@ import {
 	unaccounted,
 } from "../src/view/plan/assist";
 import {
+	nodePrints,
 	MAX_PATHS,
 	MAX_PATH_STEPS,
 	affectedPathsForNodes,
@@ -789,7 +789,6 @@ describe("Planning Mode — Stages 2–5 Pure Logic, Budgets, Hashes & Safety", 
 		// Manual layout, built record, and questions do NOT invalidate planHash
 		const moved = setNodeOffset(plan, "n2", { x: 48, y: 24 });
 		expect(planHashMatches(h0, moved)).toBe(true);
-		expect(planHashMatches(legacyPlanHash(plan), moved)).toBe(true);
 		expect(testsHashMatches(t0, moved)).toBe(true);
 
 		// Semantic node text change DOES invalidate planHash
@@ -967,6 +966,7 @@ describe("Planning Mode — Stages 2–5 Pure Logic, Budgets, Hashes & Safety", 
 		const run: BuildRun = {
 			version: 1,
 			planHash: planHash(plan),
+			prints: nodePrints(plan),
 			model: "ollama/qwen3",
 			status: "built",
 			tokens: 1000,
@@ -1190,6 +1190,7 @@ describe("Planning Mode — Seeded Deterministic State Machines", () => {
 		const run: BuildRun = {
 			version: 1,
 			planHash: planHash(plan),
+			prints: nodePrints(plan),
 			model: "ollama/qwen3",
 			status: "running",
 			tokens: 0,
@@ -1314,6 +1315,7 @@ describe("Cycle 3 Adversarial Ratchets — Prototype Keys, Mermaid Injection & P
 		const settleRun: BuildRun = {
 			version: 1,
 			planHash: planHash(builtPlan),
+			prints: nodePrints(builtPlan),
 			model: "ollama/qwen3",
 			status: "built",
 			tokens: 100,
@@ -1545,14 +1547,14 @@ describe("ADR 0057 Planning Mode: manual STARLIMS run notes, scoped builds & tar
 		];
 
 		// Single-node scope: n4 -> only MarkReleased pending (and change:true when previously built); ValidateId kept
-		const nodeRun = newRun({ hash: planHash(plan), model: "ollama/qwen3:14b", scope: { kind: "node", nodeId: "n4" } }, units, map);
+		const nodeRun = newRun({ hash: planHash(plan), model: "ollama/qwen3:14b", prints: nodePrints(plan), scope: { kind: "node", nodeId: "n4" } }, units, map);
 		const nodeRes = scopeRunUnits(nodeRun, plan, { kind: "node", nodeId: "n4" }, new Set(["markreleased"]));
 		expect(nodeRes.matched.map((u) => u.name)).toEqual(["MarkReleased"]);
 		expect(nodeRun.units.find((u) => u.name === "MarkReleased")).toMatchObject({ status: "pending", change: true });
 		expect(nodeRun.units.find((u) => u.name === "ValidateId")?.status).toBe("kept");
 
 		// Single-stage scope: g1 (Validate) -> only ValidateId pending; MarkReleased kept
-		const stageRun = newRun({ hash: planHash(plan), model: "ollama/qwen3:14b", scope: { kind: "stage", groupId: "g1" } }, units, map);
+		const stageRun = newRun({ hash: planHash(plan), model: "ollama/qwen3:14b", prints: nodePrints(plan), scope: { kind: "stage", groupId: "g1" } }, units, map);
 		const stageRes = scopeRunUnits(stageRun, plan, { kind: "stage", groupId: "g1" });
 		expect(stageRes.targetNodeIds.sort()).toEqual(["n2", "n3"]);
 		expect(stageRes.matched.map((u) => u.name)).toEqual(["ValidateId"]);
@@ -1560,7 +1562,7 @@ describe("ADR 0057 Planning Mode: manual STARLIMS run notes, scoped builds & tar
 		expect(stageRun.units.find((u) => u.name === "MarkReleased")?.status).toBe("kept");
 
 		// Unmapped node yields 0 matched units
-		const emptyRun = newRun({ hash: planHash(plan), model: "ollama/qwen3:14b", scope: { kind: "node", nodeId: "n1" } }, units, map);
+		const emptyRun = newRun({ hash: planHash(plan), model: "ollama/qwen3:14b", prints: nodePrints(plan), scope: { kind: "node", nodeId: "n1" } }, units, map);
 		expect(scopeRunUnits(emptyRun, plan, { kind: "node", nodeId: "n1" }).matched).toEqual([]);
 	});
 

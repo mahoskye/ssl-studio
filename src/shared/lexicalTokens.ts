@@ -1,6 +1,6 @@
 // What starlims-lsp says of a script's text, and what the IDE does with it. The IDE reads no SSL of its own
 // (ADR 0003): where a comment or a string is and which word is a keyword come from the server's
-// `ssl/lexicalTokens` (shape version 1, since 0.32.0), and what kind of name a word is from its semantic tokens.
+// `ssl/lexicalTokens` (shape version 1), and what kind of name a word is from its semantic tokens.
 // Nothing here reads SSL: it only places the server's ranges in the text they were read from.
 
 import { extractCommentSpans } from "./editorDocHelpers";
@@ -11,7 +11,7 @@ export type LexRange = { start: LexPosition; end: LexPosition };
 export type LexToken = { kind: string; range: LexRange };
 /** One semantic token, with the names its legend gives its type and modifiers. */
 export type NameToken = { line: number; character: number; length: number; type: string; modifiers: string[] };
-/** What the server said of one text. A part is null where it could not say: no server, an older one, or a text that changed while it was asked. */
+/** What the server said of one text. A part is null where it could not say: no server yet, or a text that changed while it was asked. */
 export type SslFacts = { lexical: LexToken[] | null; names: NameToken[] | null };
 
 export const NO_FACTS: SslFacts = { lexical: null, names: null };

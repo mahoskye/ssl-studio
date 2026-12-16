@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { flush, snapshot } from "solid-js";
 import { DEFAULT_SETTINGS } from "../src/shared/protocol";
-import { buildTree, editedLines, treeFromSyntax, type Node, type SyntaxNodeIn } from "../src/view/blocks/model";
+import { editedLines, treeFromSyntax, type Node, type SyntaxNodeIn } from "../src/view/blocks/model";
 import { secondClick, wheelZoom, zoomAt } from "../src/view/graph/canvas";
 
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, "..", rel), "utf8").replace(/\r\n/g, "\n");
@@ -556,14 +556,6 @@ describe("Blocks — a fold stays on its block when lines are added or removed a
 		expect(names).toEqual(["procedure:Run", "procedure:Run/block:IF", "procedure:Run/block:IF#2", "procedure:Run#2", "procedure:Run#2/block:IF", "procedure:Stop"]);
 		expect(new Set(names).size).toBe(names.length);
 		for (const node of everyNode(root).slice(1)) expect(node.fold === undefined).toBe(node.kind === "text" || node.kind === "blank" || node.kind === "raw");
-	});
-
-	test("the tree built from symbols and folding ranges (a server with no syntax tree) names its folds the same way", () => {
-		const text = (above: number) => [...Array(above).fill("nCount := 0;"), ":PROCEDURE Run;", ":IF bMore;", "nCount := 1;", ":ENDIF;", ":ENDPROC;"];
-		const tree = (above: number) => buildTree(text(above), [{ name: "Run", kind: 12, startLine: above, endLine: above + 4 }], [{ startLine: above + 1, endLine: above + 3 }]);
-		// A folding range has no keyword: the block is one of the blocks of its procedure.
-		expect(folds(tree(0))).toEqual(["procedure:Run", "procedure:Run/block:"]);
-		expect(folds(tree(3))).toEqual(folds(tree(0)));
 	});
 
 	test("BlocksView keeps its folds by that name (source only: the view needs a DOM and Monaco to run)", () => {

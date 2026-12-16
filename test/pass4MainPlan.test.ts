@@ -326,7 +326,7 @@ const { closeReview, review } = await import("../src/view/editor/Review");
 const { session } = await import("../src/view/lsp/session");
 const { documents, openFile, setState, state } = await import("../src/view/state");
 const { resetRecentTabs } = await import("../src/view/recentTabs");
-const { latestAssistOf, planOf, savePlan, updateAssist } = await import("../src/view/plan/run");
+const { latestAssistOf, planOf, savePlan } = await import("../src/view/plan/run");
 const { discardRun, loadRun, reviewBuild, runFile, startBuild } = await import("../src/view/plan/buildRun");
 const { resetTidy } = await import("../src/view/agent/tidy");
 const { setAgent } = await import("../src/view/agent/store");
@@ -683,7 +683,7 @@ describe("accepting a build after the chart was changed", () => {
 		const plan = releasePlan();
 		const passed: BuildUnit[] = oneScript.map((u) => ({ ...u, status: "passed", attempts: 1, code: `:PROCEDURE ${u.name};\n:ENDPROC;` }));
 		// Built and accepted in an earlier session, and nothing changed since.
-		const builtBefore = built.settleBuilt(built.recordBuilt(plan, passed, oneScript), newRun({ hash: planHash(plan), model: "m" }, oneScript, everyNode));
+		const builtBefore = built.settleBuilt(built.recordBuilt(plan, passed, oneScript), newRun({ hash: planHash(plan), model: "m", prints: built.nodePrints(plan) }, oneScript, everyNode));
 		expect(built.changesSince(builtBefore)).toEqual(NOTHING);
 		await setUp({
 			plan: builtBefore,
@@ -703,10 +703,11 @@ describe("accepting a build after the chart was changed", () => {
 		expect(built.changesSince(planNow())).toEqual({ changed: ["n3"], added: [], removed: [] });
 	});
 
-	/** A finished build as its file held it before a run kept its plan's prints. */
+	/** A finished build, as its file holds it. */
 	const finishedRun = (plan: Plan, more: Partial<BuildRun> = {}): BuildRun => ({
 		version: 1,
 		planHash: planHash(plan),
+		prints: built.nodePrints(plan),
 		model: "ollama/qwen3",
 		status: "built",
 		tokens: 100,
@@ -718,9 +719,8 @@ describe("accepting a build after the chart was changed", () => {
 		...more,
 	});
 
-	test("a build saved by an earlier version is taken up, and is recorded as built from the chart it was read with", async () => {
+	test("a build taken up from its file is recorded as built from the chart it was read with", async () => {
 		const saved = finishedRun(releasePlan());
-		expect("prints" in saved).toBe(false);
 		const asBuilt = await setUp({ runFileText: JSON.stringify(saved) });
 		await loadRun(planPath);
 		expect(unitsNow()).toEqual([
@@ -736,7 +736,7 @@ describe("accepting a build after the chart was changed", () => {
 
 	test("what a build's file says of the chart is not taken on trust: the chart it is read with is", async () => {
 		// The file's prints are not those of this plan: written by hand, or damaged.
-		const saved = finishedRun(releasePlan(), { prints: { n1: "0", n2: "0", n3: "0", n4: "0", n9: "0" } } as Partial<BuildRun>);
+		const saved = finishedRun(releasePlan(), { prints: { n1: "0", n2: "0", n3: "0", n4: "0", n9: "0" } });
 		await setUp({ runFileText: JSON.stringify(saved) });
 		await loadRun(planPath);
 		await accept(await openTheReview());
@@ -752,32 +752,6 @@ describe("accepting a build after the chart was changed", () => {
 		expect(recordNow().units.map((u) => u.name)).toEqual(["Mark", "Notify"]);
 		expect(Object.keys(recordNow().nodes).sort()).toEqual(["n1", "n2", "n3", "n4"]);
 		expect(built.changesSince(planNow())).toEqual(NOTHING);
-	});
-
-	test("a run that was begun without the prints is given them when it is carried on", async () => {
-		const asBuilt = await setUp();
-		const stopped = finishedRun(asBuilt, { status: "stopped" });
-		Object.assign(stopped.units[1]!, { status: "pending", attempts: 0, code: undefined });
-		updateAssist(planPath, { run: stopped });
-		await startBuild(planPath);
-		expect(prompts.map(unitAsked)).toEqual(["Notify", null]);
-		const open = await openTheReview();
-		reword("n2", "Mark the sample and bill the customer");
-		await accept(open);
-		expect(built.changesSince(planNow())).toEqual({ changed: ["n2"], added: [], removed: [] });
-	});
-
-	test("where nothing says what a run was built from, no step is recorded as built in words it was not built from", async () => {
-		// A run put in place with no prints, and never read from its file or carried on: the app makes none such.
-		const asBuilt = await setUp();
-		updateAssist(planPath, { run: finishedRun(asBuilt) });
-		const open = await openTheReview();
-		reword("n2", "Mark the sample and bill the customer");
-		await accept(open);
-		// The procedures are linked to their steps, since their code is in the script. No step is marked as built.
-		expect(recordNow().units.map((u) => u.name)).toEqual(["Mark", "Notify"]);
-		expect(recordNow().nodes).toEqual({});
-		expect(built.anyChanges(built.changesSince(planNow()))).toBe(true);
 	});
 });
 
@@ -814,24 +788,14 @@ describe("the record of a build is of the plan the run was begun from", () => {
 	test("a run keeps one print for each node of its plan, and a run begun without them holds none", () => {
 		const p = plan();
 		expect(runFrom(p).prints).toEqual({ n1: built.nodePrint(p, "n1"), n2: built.nodePrint(p, "n2"), n3: built.nodePrint(p, "n3"), n4: built.nodePrint(p, "n4") });
-		expect("prints" in newRun({ hash: "h", model: "m" }, [], [])).toBe(false);
 		// They are kept in the run's file with the rest of it.
 		expect(JSON.parse(JSON.stringify(runFrom(p))).prints).toEqual(built.nodePrints(p));
-	});
-
-	test("what a run was built from: its own prints, or the plan in front of it while its hash says it is of that plan", () => {
-		const p = plan();
-		const later = setText(p, "n2", "Mark it, in a transaction");
-		expect(built.builtFrom(runFrom(p), later)).toEqual(built.nodePrints(p));
-		const older = newRun({ hash: planHash(p), model: "m" }, spec, map);
-		expect(built.builtFrom(older, p)).toEqual(built.nodePrints(p));
-		expect(built.builtFrom(older, later)).toBeNull();
 	});
 
 	test("an accepted unit's steps are recorded as the run has them, not as the chart has them by then", () => {
 		const p = plan();
 		const later = setText(p, "n2", "Mark it, in a transaction");
-		const recorded = built.recordBuilt(later, passed(), spec, built.builtFrom(runFrom(p), later)!);
+		const recorded = built.recordBuilt(later, passed(), spec, runFrom(p).prints);
 		expect(built.builtOf(recorded)!.nodes).toEqual({ n2: built.nodePrint(p, "n2"), n3: built.nodePrint(p, "n3") });
 		expect(built.changesSince(recorded).changed).toEqual(["n2"]);
 		// Given nothing, it records the plan in front of it, as it did: a plan and a run that are of one chart.
@@ -873,15 +837,5 @@ describe("the record of a build is of the plan the run was begun from", () => {
 		// And a step put on the chart since is new: no run has built it.
 		const added: Plan = { ...first, nodes: [...first.nodes, { id: "n5", kind: "step", text: "Write the log" }] };
 		expect(built.changesSince(built.settleBuilt(added, runFrom(plan()))).added).toEqual(["n5"]);
-	});
-
-	test("a run that holds no prints and is not of this chart settles nothing", () => {
-		const p = plan();
-		const first = built.recordBuilt(p, passed().slice(0, 1), spec);
-		const later = setText(first, "n3", "Tell the lab, and the customer");
-		const older = newRun({ hash: planHash(p), model: "m" }, spec, map);
-		expect(built.settleBuilt(later, older)).toBe(later);
-		// While it is of this chart, it settles as it always did.
-		expect(built.builtOf(built.settleBuilt(first, older))!.nodes).toEqual(built.nodePrints(p));
 	});
 });

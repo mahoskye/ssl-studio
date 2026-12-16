@@ -1,6 +1,6 @@
 // Deterministic backend assurance tests for Local History & Snapshots
 // (docs/features/local-history-and-snapshots.md).
-// Covers: B5-B9, Q1-Q3, Q5b, pairwise storage matrix (8 rows, 40/40 pairs),
+// Covers: B7-B9, Q1-Q3, Q5b, pairwise storage matrix (8 rows, 40/40 pairs),
 // seeded SQLite state-machine oracle, and full black-box contracts for
 // REQ-01..09, REQ-15..18, KNOB-03..07, CTR-01..06, CTR-11, STATE-05..07,
 // STATE-09..10, ERR-01..04, ERR-09.
@@ -87,74 +87,7 @@ function makeHost() {
 	return { host, notices, trashed, peerHistory };
 }
 
-describe("Phase 2 Red->Green Backend Ratchets (B5-B9, Q1-Q3)", () => {
-	test("[B5][REQ-09][REQ-16] History.stats() counts legacy .txt files in both workspace-wide and per-file stats", async () => {
-		const ws = fresh("b5-ws");
-		const base = fresh("b5-base");
-		const fileA = join(ws, "Alpha.ssl");
-		const fileB = join(ws, "Beta.ssl");
-		const keyA = historyKey(ws, fileA);
-		const keyB = historyKey(ws, fileB);
-		const dirA = join(base, keyA.rootKey, keyA.relKey);
-		const dirB = join(base, keyB.rootKey, keyB.relKey);
-		mkdirSync(dirA, { recursive: true });
-		mkdirSync(dirB, { recursive: true });
-		writeFileSync(join(dirA, "1000-0.txt"), ":RETURN 'a1';\n");
-		writeFileSync(join(dirA, "2000-0.txt"), ":RETURN 'a2';\n");
-		writeFileSync(join(dirB, "3000-0.txt"), ":RETURN 'b1';\n");
-
-		const hist = new History(ws, base);
-		try {
-			// Workspace-only stats (no path argument) must include ALL legacy buckets.
-			const wsOnly = hist.stats();
-			expect(wsOnly.workspaceFiles).toBe(2);
-			expect(wsOnly.workspaceSnapshots).toBe(3);
-			expect(wsOnly.workspaceRawBytes).toBe(Buffer.byteLength(":RETURN 'a1';\n:RETURN 'a2';\n:RETURN 'b1';\n"));
-			expect(wsOnly.workspaceStoredBytes).toBe(wsOnly.workspaceRawBytes);
-
-			// Per-file stats for a legacy-only file must also report workspaceFiles >= 1 (never 0).
-			const forA = hist.stats(fileA);
-			expect(forA.fileSnapshots).toBe(2);
-			expect(forA.workspaceFiles).toBe(2);
-			expect(forA.workspaceSnapshots).toBe(3);
-
-			// Once one snapshot is migrated to SQLite, stats must never double-count it or miscount files.
-			expect(await hist.setLabel(fileA, "2000-0", "Migrated", true)).toBe(true);
-			const afterMigrate = hist.stats(fileA);
-			expect(afterMigrate.fileSnapshots).toBe(2);
-			expect(afterMigrate.workspaceFiles).toBe(2);
-			expect(afterMigrate.workspaceSnapshots).toBe(3);
-		} finally {
-			hist.close();
-		}
-	});
-
-	test("[B6][REQ-05][REQ-09] History.checkpoint() promotes identical newest legacy .txt snapshot in place without duplicating", async () => {
-		const ws = fresh("b6-ws");
-		const base = fresh("b6-base");
-		const file = join(ws, "LegacyRule.ssl");
-		const { rootKey, relKey } = historyKey(ws, file);
-		const legacyDir = join(base, rootKey, relKey);
-		mkdirSync(legacyDir, { recursive: true });
-		writeFileSync(join(legacyDir, "1000-0.txt"), ":RETURN 'old';\n");
-		writeFileSync(join(legacyDir, "2000-0.txt"), ":RETURN 'latest';\n");
-
-		const hist = new History(ws, base);
-		try {
-			const promoted = await hist.checkpoint(file, ":RETURN 'latest';\n", "Baseline", 3000);
-			expect(promoted.id).toBe("2000-0");
-			expect(promoted.pinned).toBe(true);
-			expect(promoted.label).toBe("Baseline");
-			expect(existsSync(join(legacyDir, "2000-0.txt"))).toBe(false);
-			expect(existsSync(join(legacyDir, "1000-0.txt"))).toBe(true);
-			const list = hist.list(file);
-			expect(list.map((s) => s.id)).toEqual(["2000-0", "1000-0"]);
-			expect(await hist.read(file, "2000-0")).toBe(":RETURN 'latest';\n");
-		} finally {
-			hist.close();
-		}
-	});
-
+describe("Phase 2 Red->Green Backend Ratchets (B7-B9, Q1-Q3)", () => {
 	test("[B7][CTR-03][STATE-10] History.close() prevents post-close queued writes or reads from reopening SQLite handles", async () => {
 		const ws = fresh("b7-ws");
 		const base = fresh("b7-base");
@@ -1018,15 +951,10 @@ describe("Pass 1 QA Bug Ratchets (D1-D3) — Red -> Green", () => {
 		}
 	});
 
-	test("[D3][ERR-09][REQ-16] History.stats() resets partial SQL counts and dedup sets on mid-query SQLITE_CORRUPT so legacy totals stay exact", async () => {
+	test("[D3][ERR-09][REQ-16] History.stats() resets partial SQL counts and dedup sets on mid-query SQLITE_CORRUPT", async () => {
 		const ws = fresh("d3-midcorrupt-ws");
 		const base = fresh("d3-midcorrupt-base");
-		const file = join(ws, "LegacyAndSql.ssl");
-		const { rootKey, relKey } = historyKey(ws, file);
-		const legacyDir = join(base, rootKey, relKey);
-		mkdirSync(legacyDir, { recursive: true });
-		const legacyPayload = ":RETURN 'legacy-only';\n";
-		writeFileSync(join(legacyDir, "1000-0.txt"), legacyPayload);
+		const file = join(ws, "Rule.ssl");
 
 		let quarantined = 0;
 		const hist = new History(ws, base, { onQuarantine: () => quarantined++ });
@@ -1058,13 +986,13 @@ describe("Pass 1 QA Bug Ratchets (D1-D3) — Red -> Green", () => {
 			const st = hist.stats(file);
 			expect(quarantined).toBe(1);
 			expect(st.dbBytes).toBe(0);
-			// Must contain ONLY the clean legacy snapshot counts — zero stale SQL counts leaked!
-			expect(st.fileSnapshots).toBe(1);
-			expect(st.workspaceFiles).toBe(1);
-			expect(st.workspaceSnapshots).toBe(1);
-			expect(st.fileRawBytes).toBe(Buffer.byteLength(legacyPayload, "utf8"));
-			expect(st.workspaceRawBytes).toBe(Buffer.byteLength(legacyPayload, "utf8"));
-			expect(st.workspaceStoredBytes).toBe(Buffer.byteLength(legacyPayload, "utf8"));
+			// The counts read before the error are of a database that is gone: none of them is reported.
+			expect(st.fileSnapshots).toBe(0);
+			expect(st.workspaceFiles).toBe(0);
+			expect(st.workspaceSnapshots).toBe(0);
+			expect(st.fileRawBytes).toBe(0);
+			expect(st.workspaceRawBytes).toBe(0);
+			expect(st.workspaceStoredBytes).toBe(0);
 		} finally {
 			hist.close();
 		}
@@ -1072,7 +1000,7 @@ describe("Pass 1 QA Bug Ratchets (D1-D3) — Red -> Green", () => {
 });
 
 describe("Pass 2 QA Bug Ratchets (D5-D6) — Red -> Green", () => {
-	test("[D5][REQ-08][REQ-09][CTR-03][STATE-10] History.migrateTo() never deletes source SQLite or legacy snapshots when target closes during async legacy read", async () => {
+	test("[D5][REQ-08][REQ-09][CTR-03][STATE-10] History.migrateTo() never deletes source snapshots when target closes while it waits for its turn", async () => {
 		const rootA = fresh("d5-src-root");
 		const rootB = fresh("d5-dst-root");
 		const base = fresh("d5-base");
@@ -1085,28 +1013,17 @@ describe("Pass 2 QA Bug Ratchets (D5-D6) — Red -> Green", () => {
 			const cp = await histA.checkpoint(srcFile, ":RETURN 'sql-pinned';\n", "Critical Milestone", 3000);
 			expect(cp.pinned).toBe(true);
 
-			// Seed an unmigrated legacy `.txt` snapshot on source so migrateTo suspends on Bun.file().text().
-			const { rootKey, relKey } = historyKey(rootA, srcFile);
-			const legacyDir = join(base, rootKey, relKey);
-			mkdirSync(legacyDir, { recursive: true });
-			const legacyPath = join(legacyDir, "1000-0.txt");
-			writeFileSync(legacyPath, ":RETURN 'legacy-v0';\n");
-
-			// Start migration, yield microtasks so migrateTo enters serial locks and suspends on legacy read, then close target.
+			// Start migration, and close the target before it has written anything.
 			const migratePromise = histA.migrateTo(histB, srcFile, dstFile);
-			await Promise.resolve();
-			await Promise.resolve();
 			histB.close();
 			const moved = await migratePromise;
 
-			// Destination never committed -> moved MUST be 0 AND ALL 3 source snapshots + legacy file MUST remain intact!
+			// Destination never committed -> moved MUST be 0 AND both source snapshots MUST remain intact!
 			expect(moved).toBe(0);
 			const remaining = histA.list(srcFile);
-			expect(remaining.length).toBe(3);
+			expect(remaining.length).toBe(2);
 			expect(remaining.find((s) => s.id === cp.id)?.pinned).toBe(true);
-			expect(existsSync(legacyPath)).toBe(true);
 			expect(await histA.read(srcFile, cp.id)).toBe(":RETURN 'sql-pinned';\n");
-			expect(await histA.read(srcFile, "1000-0")).toBe(":RETURN 'legacy-v0';\n");
 
 			// Reopening target root confirms destination received 0 partial rows.
 			const verifyB = new History(rootB, base);
@@ -1121,47 +1038,32 @@ describe("Pass 2 QA Bug Ratchets (D5-D6) — Red -> Green", () => {
 		}
 	});
 
-	test("[D6][CTR-03][STATE-10][REQ-01][REQ-09] History.record() and checkpoint() handle close() mid-await during legacy .txt read without hitting closed DB handle", async () => {
+	test("[D6][CTR-03][STATE-10][REQ-01][REQ-09] History.record() and checkpoint() handle close() while they wait for their turn without hitting closed DB handle", async () => {
 		const ws1 = fresh("d6-record-ws");
 		const base1 = fresh("d6-record-base");
 		const file1 = join(ws1, "RecordRace.ssl");
-		const { rootKey: rk1, relKey: fk1 } = historyKey(ws1, file1);
-		const legacyDir1 = join(base1, rk1, fk1);
-		mkdirSync(legacyDir1, { recursive: true });
-		const legacyFile1 = join(legacyDir1, "1000-0.txt");
-		writeFileSync(legacyFile1, ":RETURN 'legacy-1';\n");
 
 		const hist1 = new History(ws1, base1);
 		try {
 			const recordPromise = hist1.record(file1, ":RETURN 'next-2';\n", 2000);
-			await Promise.resolve();
 			hist1.close();
 			// record() MUST resolve quietly to false (no "Cannot use a closed database" throw).
 			await expect(recordPromise).resolves.toBe(false);
-			expect(existsSync(legacyFile1)).toBe(true);
 		} finally {
 			hist1.close();
 		}
 
-		// Same race for checkpoint() promoting an identical newest legacy `.txt` snapshot:
+		// Same race for checkpoint():
 		const ws2 = fresh("d6-cp-ws");
 		const base2 = fresh("d6-cp-base");
 		const file2 = join(ws2, "CheckpointRace.ssl");
-		const { rootKey: rk2, relKey: fk2 } = historyKey(ws2, file2);
-		const legacyDir2 = join(base2, rk2, fk2);
-		mkdirSync(legacyDir2, { recursive: true });
-		const legacyFile2 = join(legacyDir2, "1000-0.txt");
-		writeFileSync(legacyFile2, ":RETURN 'legacy-same';\n");
 
 		const hist2 = new History(ws2, base2);
 		try {
-			const cpPromise = hist2.checkpoint(file2, ":RETURN 'legacy-same';\n", "Milestone", 2000);
-			await Promise.resolve();
+			const cpPromise = hist2.checkpoint(file2, ":RETURN 'same';\n", "Milestone", 2000);
 			hist2.close();
-			// checkpoint() MUST reject with clean "history store closed" (NOT SQLite's "Cannot use a closed database")
-			// and preserve the legacy `.txt` file untouched.
+			// checkpoint() MUST reject with clean "history store closed" (NOT SQLite's "Cannot use a closed database").
 			await expect(cpPromise).rejects.toThrow("history store closed");
-			expect(existsSync(legacyFile2)).toBe(true);
 		} finally {
 			hist2.close();
 		}
@@ -1221,37 +1123,27 @@ describe("Pass 3 QA Bug Ratchet (D8) — Red -> Green", () => {
 		try {
 			await histA2.record(src2, ":RETURN 'v1';\n", 2000);
 			const cp = await histA2.checkpoint(src2, ":RETURN 'v2-pinned';\n", "Keep Safe", 3000);
-			const { rootKey: rkA2, relKey: fkA2 } = historyKey(rootA2, src2);
-			const legacyDirA2 = join(base2, rkA2, fkA2);
-			mkdirSync(legacyDirA2, { recursive: true });
-			const legacyFileA2 = join(legacyDirA2, "1000-0.txt");
-			writeFileSync(legacyFileA2, ":RETURN 'legacy-v0';\n");
-
 			const moved = await histA2.migrateTo(histB2, src2, dst2);
 			expect(moved).toBe(0);
 			expect(qB2).toContain(".sqlite.corrupt-");
 			expect(existsSync(qB2)).toBe(true);
 			expect(existsSync(dbPathB2)).toBe(false);
 			expect((histB2 as any).db).toBeNull();
-			// ALL 3 source snapshots (including pinned + legacy .txt) MUST survive intact!
-			expect(histA2.list(src2).length).toBe(3);
+			// Both source snapshots (including pinned) MUST survive intact!
+			expect(histA2.list(src2).length).toBe(2);
 			expect(histA2.list(src2).find((s) => s.id === cp.id)?.pinned).toBe(true);
-			expect(existsSync(legacyFileA2)).toBe(true);
 		} finally {
 			histA2.close();
 			histB2.close();
 		}
 
-		// Case 3: migrateTo() when source's onQuarantine closes source over corrupt source .sqlite (with legacy .txt)
+		// Case 3: migrateTo() when source's onQuarantine closes source over corrupt source .sqlite
 		const rootA3 = fresh("d8-mig-src-3");
 		const rootB3 = fresh("d8-mig-dst-3");
 		const base3 = fresh("d8-mig-base-3");
-		const src3 = join(rootA3, "LegacySrc.ssl");
-		const dst3 = join(rootB3, "LegacySrc.ssl");
-		const { rootKey: rkA3, relKey: fkA3 } = historyKey(rootA3, src3);
-		mkdirSync(join(base3, rkA3, fkA3), { recursive: true });
-		const legacyFileA3 = join(base3, rkA3, fkA3, "1000-0.txt");
-		writeFileSync(legacyFileA3, ":RETURN 'legacy-survives';\n");
+		const src3 = join(rootA3, "Rule.ssl");
+		const dst3 = join(rootB3, "Rule.ssl");
+		const { rootKey: rkA3 } = historyKey(rootA3, src3);
 		writeFileSync(join(base3, `${rkA3}.sqlite`), "CORRUPT SOURCE DB FOR D8 MIGRATE");
 
 		let histA3!: History;
@@ -1261,7 +1153,6 @@ describe("Pass 3 QA Bug Ratchet (D8) — Red -> Green", () => {
 			const moved = await histA3.migrateTo(histB3, src3, dst3);
 			expect(moved).toBe(0);
 			expect((histA3 as any).db).toBeNull();
-			expect(existsSync(legacyFileA3)).toBe(true);
 			expect(histB3.list(dst3)).toEqual([]);
 		} finally {
 			histA3.close();
@@ -1269,20 +1160,16 @@ describe("Pass 3 QA Bug Ratchet (D8) — Red -> Green", () => {
 		}
 	});
 
-	test("[D8][CTR-03][STATE-10][ERR-09] Post-ensureDb(false) onQuarantine -> close() never deletes or moves legacy .txt files in remove, clearFile, clearWorkspace, or rename", async () => {
+	test("[D8][CTR-03][STATE-10][ERR-09] onQuarantine -> close() in remove, clearFile, clearWorkspace, or rename answers false/0 and holds no handle", async () => {
 		const runCase = async (
 			tag: string,
 			action: (hist: History, file: string, movedFile: string) => Promise<number | boolean>,
 		) => {
-			const ws = fresh(`d8-legacy-${tag}`);
-			const base = fresh(`d8-legacy-base-${tag}`);
+			const ws = fresh(`d8-closes-${tag}`);
+			const base = fresh(`d8-closes-base-${tag}`);
 			const file = join(ws, "Rule.ssl");
 			const movedFile = join(ws, "Renamed.ssl");
-			const { rootKey, relKey } = historyKey(ws, file);
-			const legacyDir = join(base, rootKey, relKey);
-			mkdirSync(legacyDir, { recursive: true });
-			const legacyFile = join(legacyDir, "1000-0.txt");
-			writeFileSync(legacyFile, `:RETURN '${tag}';\n`);
+			const { rootKey } = historyKey(ws, file);
 			writeFileSync(join(base, `${rootKey}.sqlite`), `CORRUPT DB FOR ${tag}`);
 
 			let hist!: History;
@@ -1291,7 +1178,6 @@ describe("Pass 3 QA Bug Ratchet (D8) — Red -> Green", () => {
 				const res = await action(hist, file, movedFile);
 				expect(res === false || res === 0, `${tag} must return false/0`).toBe(true);
 				expect((hist as any).db, `${tag} must not hold db`).toBeNull();
-				expect(existsSync(legacyFile), `${tag} must not delete or move legacy .txt after close()`).toBe(true);
 			} finally {
 				hist.close();
 			}
@@ -1934,7 +1820,7 @@ describe("Cycle 3 Adversarial QA Bug Ratchets (C3-D1..D5, C3-D11..D12)", () => {
 	});
 
 	test.skipIf(process.platform === "win32")(
-		"[C3-D11][CTR-02][REQ-17] POSIX symlinked-ancestor workspace (/var -> /private/var pattern) unifies SQLite history across symlink and realpath aliases and adopts legacy alias DBs cleanly",
+		"[C3-D11][CTR-02][REQ-17] POSIX symlinked-ancestor workspace (/var -> /private/var pattern) unifies SQLite history across symlink and realpath aliases",
 		async () => {
 			const container = fresh("c3d11-sym");
 			const realWs = join(container, "real-ws");
@@ -1947,7 +1833,7 @@ describe("Cycle 3 Adversarial QA Bug Ratchets (C3-D1..D5, C3-D11..D12)", () => {
 			const fileViaReal = join(realWs, "Rule.ssl");
 			writeFileSync(fileViaReal, ":RETURN 'sym';\n");
 
-			// 1. Opening via symlink and opening via realpath share one DB & one file history
+			// Opening via symlink and opening via realpath share one DB & one file history
 			const hLink = new History(linkWs, base);
 			const hReal = new History(realWs, base);
 			try {
@@ -1960,38 +1846,6 @@ describe("Cycle 3 Adversarial QA Bug Ratchets (C3-D1..D5, C3-D11..D12)", () => {
 			} finally {
 				hLink.close();
 				hReal.close();
-			}
-
-			// 2. Backwards compatibility: pre-existing DB keyed by lexical symlink rootKey is readable without writing on read, and adopted on write
-			const baseLegacy = fresh("c3d11-legacy-base");
-			const aliasKey = historyKey(linkWs, linkWs).rootKey;
-			const realKey = historyKey(realWs, realWs).rootKey;
-			expect(aliasKey).not.toBe(realKey);
-			// Seed a valid DB at the old alias path
-			const seed = new History(realWs, baseLegacy);
-			await seed.record(fileViaReal, ":RETURN 'pre-upgrade';\n", 5000);
-			seed.close();
-			const canonicalDbPath = join(baseLegacy, `${realKey}.sqlite`);
-			const aliasDbPath = join(baseLegacy, `${aliasKey}.sqlite`);
-			for (const suffix of ["-wal", "-shm"]) rmSync(`${canonicalDbPath}${suffix}`, { force: true });
-			writeFileSync(aliasDbPath, readFileSync(canonicalDbPath));
-			rmSync(canonicalDbPath, { force: true });
-
-			const hUpgrade = new History(linkWs, baseLegacy);
-			try {
-				// Read-only list sees pre-upgrade snapshot WITHOUT creating canonicalDbPath yet (CTR-01 lazy init!)
-				const beforeList = hUpgrade.list(fileViaLink);
-				expect(beforeList.length).toBe(1);
-				expect(await hUpgrade.read(fileViaLink, beforeList[0]!.id)).toBe(":RETURN 'pre-upgrade';\n");
-				expect(existsSync(canonicalDbPath)).toBe(false);
-
-				// First write adopts aliasDbPath -> canonicalDbPath seamlessly preserving prior snapshot!
-				await hUpgrade.record(fileViaLink, ":RETURN 'post-upgrade';\n", 6000);
-				expect(existsSync(canonicalDbPath)).toBe(true);
-				const afterList = hUpgrade.list(fileViaReal);
-				expect(afterList.length).toBe(2);
-			} finally {
-				hUpgrade.close();
 			}
 		},
 	);
@@ -2035,144 +1889,9 @@ describe("Cycle 3 Adversarial QA Bug Ratchets (C3-D1..D5, C3-D11..D12)", () => {
 	});
 
 	test.skipIf(process.platform === "win32")(
-		"[C3-P2-D1][REQ-09][REQ-17][CTR-01][CTR-02][ERR-09] Alias DB adoption preserves uncheckpointed WAL frames under active readonly readers, handles schema-less alias DBs cleanly, and exposes legacy .txt buckets under aliasRootKey",
+		"[C3-P2-D3][REQ-09][REQ-15][REQ-17][CTR-05][ERR-03] Workspace-wide historyClear fails closed for internal symlinks targeting a nested RO folder",
 		async () => {
-			const container = fresh("c3p2d1");
-			const realWs = join(container, "real-ws");
-			const linkWs = join(container, "link-ws");
-			mkdirSync(realWs, { recursive: true });
-			symlinkSync(realWs, linkWs);
-			const fileViaLink = join(linkWs, "Rule.ssl");
-			const fileViaReal = join(realWs, "Rule.ssl");
-			writeFileSync(fileViaReal, ":RETURN 0;\n");
-
-			const aliasKey = historyKey(linkWs, linkWs).rootKey;
-			const realKey = historyKey(realWs, realWs).rootKey;
-			expect(aliasKey).not.toBe(realKey);
-
-			// (a) Active readonly transaction holding WAL lock during alias DB adoption must NEVER lose uncheckpointed WAL snapshots!
-			const baseWal = fresh("c3p2d1-wal");
-			const aliasDbPath = join(baseWal, `${aliasKey}.sqlite`);
-			const seed = new History(realWs, baseWal);
-			await seed.record(fileViaReal, ":RETURN 'base';\n", 500);
-			seed.close();
-			const canonicalSeedPath = join(baseWal, `${realKey}.sqlite`);
-			for (const suffix of ["-wal", "-shm"]) rmSync(`${canonicalSeedPath}${suffix}`, { force: true });
-			writeFileSync(aliasDbPath, readFileSync(canonicalSeedPath));
-			rmSync(canonicalSeedPath, { force: true });
-
-			// Open a writer + readonly reader on aliasDbPath so newly inserted rows stay in -wal with busy=1
-			const writerDb = new Database(aliasDbPath);
-			writerDb.exec("PRAGMA journal_mode = WAL;");
-			const readerDb = new Database(aliasDbPath, { readonly: true });
-			readerDb.exec("BEGIN; SELECT COUNT(*) FROM snapshots;");
-			const { relKey } = historyKey(realWs, fileViaReal);
-			const blob1 = Buffer.from(":RETURN 'wal-1';\n", "utf8");
-			const blob2 = Buffer.from(":RETURN 'wal-2';\n", "utf8");
-			writerDb.query("INSERT OR IGNORE INTO blobs VALUES ('sha-wal-1', ?, ?, 'raw', ?)").run(blob1.byteLength, blob1.byteLength, blob1);
-			writerDb.query("INSERT OR IGNORE INTO blobs VALUES ('sha-wal-2', ?, ?, 'raw', ?)").run(blob2.byteLength, blob2.byteLength, blob2);
-			writerDb.query("INSERT INTO snapshots VALUES ('1000-0', ?, 'Rule.ssl', 1000, 0, ?, 'sha-wal-1', 'save', NULL, 0, NULL, NULL)").run(relKey, blob1.byteLength);
-			writerDb.query("INSERT INTO snapshots VALUES ('2000-0', ?, 'Rule.ssl', 2000, 0, ?, 'sha-wal-2', 'save', NULL, 0, NULL, NULL)").run(relKey, blob2.byteLength);
-			writerDb.close();
-
-			const hAdopt = new History(linkWs, baseWal);
-			try {
-				await hAdopt.record(fileViaLink, ":RETURN 'post-adopt';\n", 3000);
-				const ids = hAdopt.list(fileViaReal).map((s) => s.id);
-				expect(ids).toContain("1000-0");
-				expect(ids).toContain("2000-0");
-				expect(ids).toContain("3000-0");
-				expect(await hAdopt.read(fileViaReal, "2000-0")).toBe(":RETURN 'wal-2';\n");
-			} finally {
-				readerDb.close();
-				hAdopt.close();
-			}
-
-			// (b) Empty / schema-less valid SQLite DB at aliasDbPath must NOT throw uncaught SQLITE_ERROR on list()/stats()
-			const baseEmpty = fresh("c3p2d1-empty");
-			const emptyAliasPath = join(baseEmpty, `${aliasKey}.sqlite`);
-			const emptyDb = new Database(emptyAliasPath, { create: true });
-			emptyDb.exec("CREATE TABLE unrelated (k TEXT);");
-			emptyDb.close();
-
-			const hEmpty = new History(linkWs, baseEmpty);
-			try {
-				expect(hEmpty.list(fileViaLink)).toEqual([]);
-				expect(hEmpty.stats(fileViaLink).workspaceSnapshots).toBe(0);
-			} finally {
-				hEmpty.close();
-			}
-
-			// (c) Pre-upgrade legacy .txt bucket stored under <base>/<aliasRootKey>/<relKey>/ must be visible in list(), read(), and stats()
-			const baseLegacy = fresh("c3p2d1-legacy");
-			const aliasLegacyDir = join(baseLegacy, aliasKey, relKey);
-			mkdirSync(aliasLegacyDir, { recursive: true });
-			writeFileSync(join(aliasLegacyDir, "7000-0.txt"), ":RETURN 'alias-legacy';\n");
-
-			const hLegacy = new History(linkWs, baseLegacy);
-			try {
-				const listed = hLegacy.list(fileViaLink);
-				expect(listed.map((s) => s.id)).toContain("7000-0");
-				expect(await hLegacy.read(fileViaLink, "7000-0")).toBe(":RETURN 'alias-legacy';\n");
-				const st = hLegacy.stats(fileViaLink);
-				expect(st.fileSnapshots).toBe(1);
-				expect(st.workspaceSnapshots).toBe(1);
-				expect(st.workspaceFiles).toBe(1);
-
-				// [C3-P3-D1][REQ-08][REQ-09] Same-root rename() merges ALL legacy .txt buckets (canonical + pre-upgrade alias roots) cleanly without clobbering existing destination snapshots
-				const canonicalSrcLegacyDir = join(baseLegacy, realKey, relKey);
-				mkdirSync(canonicalSrcLegacyDir, { recursive: true });
-				writeFileSync(join(canonicalSrcLegacyDir, "7500-0.txt"), ":RETURN 'canonical-legacy';\n");
-				const renamedViaReal = join(realWs, "RenamedRule.ssl");
-				const renamedViaLink = join(linkWs, "RenamedRule.ssl");
-				const { relKey: dstRelKey } = historyKey(realWs, renamedViaReal);
-				const dstLegacyDir = join(baseLegacy, realKey, dstRelKey);
-				mkdirSync(dstLegacyDir, { recursive: true });
-				writeFileSync(join(dstLegacyDir, "8000-0.txt"), ":RETURN 'existing-dst';\n");
-
-				const movedCount = await hLegacy.rename(fileViaLink, renamedViaLink);
-				expect(movedCount).toBe(2);
-				expect(hLegacy.list(fileViaLink)).toEqual([]);
-				const afterRename = hLegacy.list(renamedViaLink);
-				expect(afterRename.map((s) => s.id)).toContain("7000-0");
-				expect(afterRename.map((s) => s.id)).toContain("7500-0");
-				expect(afterRename.map((s) => s.id)).toContain("8000-0");
-				expect(await hLegacy.read(renamedViaLink, "7000-0")).toBe(":RETURN 'alias-legacy';\n");
-				expect(await hLegacy.read(renamedViaLink, "7500-0")).toBe(":RETURN 'canonical-legacy';\n");
-				expect(await hLegacy.read(renamedViaLink, "8000-0")).toBe(":RETURN 'existing-dst';\n");
-			} finally {
-				hLegacy.close();
-			}
-
-			// [C3-P3-D2][CTR-03][STATE-10][ERR-09] Synchronous onQuarantine -> close() during corrupt alias adoption never opens canonical DB or leaks db handle
-			const baseCorruptAlias = fresh("c3p3d2-corrupt-alias");
-			const corruptAliasPath = join(baseCorruptAlias, `${aliasKey}.sqlite`);
-			const canonicalPath = join(baseCorruptAlias, `${realKey}.sqlite`);
-			writeFileSync(corruptAliasPath, "CORRUPT ALIAS BYTES FOR C3-P3-D2");
-			let quarantinedPath = "";
-			let hClosed!: History;
-			hClosed = new History(linkWs, baseCorruptAlias, {
-				onQuarantine: (qPath) => {
-					quarantinedPath = qPath;
-					hClosed.close();
-				},
-			});
-			try {
-				const wrote = await hClosed.record(fileViaLink, ":RETURN 'should-not-write';\n", 9000);
-				expect(quarantinedPath).toContain(".sqlite.corrupt-");
-				expect(wrote).toBe(false);
-				expect(existsSync(canonicalPath)).toBe(false);
-				expect((hClosed as any).db).toBeNull();
-			} finally {
-				hClosed.close();
-			}
-		},
-	);
-
-	test.skipIf(process.platform === "win32")(
-		"[C3-P2-D3][REQ-09][REQ-15][REQ-17][CTR-05][ERR-03] Workspace-wide historyClear fails closed for legacy buckets without PATH marker and for internal symlinks targeting a nested RO folder",
-		async () => {
-			await withTempDirs(async ({ data, root }) => {
+			await withTempDirs(async ({ root }) => {
 				const parentDir = join(root, "c3p2d3-parent");
 				const roRealDir = join(parentDir, "ro-real");
 				const symlinkToRo = join(parentDir, "alias-to-ro");
@@ -2193,21 +1912,13 @@ describe("Cycle 3 Adversarial QA Bug Ratchets (C3-D1..D5, C3-D11..D12)", () => {
 					await backend.api.write(roViaSymFile, ":RETURN 'secret-via-sym';\n");
 					expect((await backend.api.history(roViaSymFile)).length).toBe(1);
 
-					// Seed a legacy .txt bucket WITHOUT a PATH marker under parentDir's history root
-					const { rootKey, relKey } = historyKey(parentDir, roDirectFile);
-					const legacyNoPathDir = join(data, "history", rootKey, relKey);
-					mkdirSync(legacyNoPathDir, { recursive: true });
-					const legacyNoPathFile = join(legacyNoPathDir, "9000-0.txt");
-					writeFileSync(legacyNoPathFile, ":RETURN 'legacy-no-path';\n");
-
 					// Mount roRealDir as Read-Only
 					await backend.api.addWorkspaceFolder(roRealDir, { readOnly: true });
 
-					// Workspace clear MUST clear Open.ssl, but MUST preserve BOTH the symlinked RO snapshot AND the legacy no-PATH snapshot!
+					// Workspace clear MUST clear Open.ssl, but MUST preserve the symlinked RO snapshot!
 					const removed = await backend.api.historyClear(undefined, true);
 					expect(removed).toBe(1);
 					expect(await backend.api.history(writableFile)).toEqual([]);
-					expect(existsSync(legacyNoPathFile)).toBe(true);
 
 					// Remove RO mount and verify symlinked RO snapshot survived in parent DB
 					await backend.api.removeWorkspaceFolder(roRealDir);
@@ -2220,22 +1931,4 @@ describe("Cycle 3 Adversarial QA Bug Ratchets (C3-D1..D5, C3-D11..D12)", () => {
 			});
 		},
 	);
-
-	test("[C3-P2-D4][REQ-03][REQ-09][ERR-09] Legacy .txt snapshot reads enforce MAX_DECODE_BYTES ceiling cleanly", async () => {
-		const ws = fresh("c3p2d4-ws");
-		const base = fresh("c3p2d4-base");
-		const file = join(ws, "HugeLegacy.ssl");
-		const { rootKey, relKey } = historyKey(ws, file);
-		const legacyDir = join(base, rootKey, relKey);
-		mkdirSync(legacyDir, { recursive: true });
-		// 33 MiB legacy .txt file (> 32 MiB MAX_DECODE_BYTES ceiling)
-		writeFileSync(join(legacyDir, "1000-0.txt"), Buffer.alloc(33 * 1024 * 1024, 0x78));
-
-		const hist = new History(ws, base);
-		try {
-			await expect(hist.read(file, "1000-0")).rejects.toThrow(/oversized/i);
-		} finally {
-			hist.close();
-		}
-	});
 });

@@ -10,8 +10,9 @@ version (mahoskye/starlims-lsp#359, #360, PR #361). The server advertises them a
 its `docs/features/custom-requests.md`). SSL Studio reads shape version 1
 (`treeFromSyntax` in `src/view/blocks/model.ts`, `fromCallGraph` in
 `src/view/graph/model.ts`, tested on that shape), and the self-test calls
-both against the bundled server. With an older server that lacks them, it
-keeps using document symbols, folding ranges and references.
+both against the bundled server. Only the pinned server is supported: there
+is no second way to build either view
+([ADR 0060](adr/0060-only-current-versions-are-supported.md)).
 
 ## L1: a syntax tree request (needed for blocks mode, M3)
 
@@ -122,8 +123,6 @@ file's top-level box is labelled as the class
 
 **No reading of its own:** until 0.31.0 the IDE worked inheritance out by
 itself, from the `:INHERIT` statement the syntax tree marks. That is gone.
-With an older server the graph marks class files and draws no class
-relation.
 
 ### L5: a class header and doc blocks in the syntax tree
 
@@ -302,9 +301,9 @@ and `label`, each with `declaration`.
 - The Call Graph leaves out the IDE's own scratch documents, which the
   server counts while they are open.
 
-**With an older server** the comments are the ones highlighting reads from
-the grammar, and a keyword is not known to be one: a table called `REGION`
-is linked from `:REGION`. With no server nothing is known of a word.
+**Until the server has answered** the comments are the ones highlighting
+reads from the grammar, and a keyword is not known to be one: a table called
+`REGION` is linked from `:REGION`. With no server nothing is known of a word.
 
 **Not the server's to say:** where the comments are in the SQL of a data
 source. It reads such a body as no SSL and answers no tokens in it, and

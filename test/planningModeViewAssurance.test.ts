@@ -434,7 +434,7 @@ const { driftFor, openProcedure, openScript, readDrift, readProcedurePreview, re
 const { trackPlan } = await import("../src/view/plan/check");
 const { parsePlan, printPlan } = await import("../src/view/plan/model");
 const { addQuestions, planHash, printSpec } = await import("../src/view/plan/assist");
-const { recordBuilt } = await import("../src/view/plan/built");
+const { nodePrints, recordBuilt } = await import("../src/view/plan/built");
 const { activePlanBridge, builderRequests, pendingField, registerPlanBridge, requestPlanPaletteTab, planPaletteTabRequest } = await import("../src/view/plan/planBridge");
 const { PlanView, planPictureSuggestedPath } = await import("../src/view/plan/PlanView");
 const { PlanTextView, planTextUndoAction, resolveBuilderSaveMode } = await import("../src/view/plan/PlanTextView");
@@ -683,6 +683,7 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		updateAssist(planPath, {
 			run: {
 				planHash: planHash(planObj),
+				prints: nodePrints(planObj),
 				model: "ollama/qwen3",
 				started: "2026-12-05T00:00:00Z",
 				status: "done",
@@ -1779,6 +1780,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		updateAssist(p4, {
 			run: {
 				planHash: planHash(obj4),
+				prints: nodePrints(obj4),
 				model: "ollama/qwen3",
 				started: "2026-12-06T00:00:00Z",
 				status: "built",
@@ -1820,6 +1822,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		updateAssist(p5, {
 			run: {
 				planHash: planHash(obj5),
+				prints: nodePrints(obj5),
 				model: "ollama/qwen3",
 				started: "2026-12-06T00:00:00Z",
 				status: "built",
@@ -2179,6 +2182,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		updateAssist(planPath, {
 			run: {
 				planHash: planHash(planObj),
+				prints: nodePrints(planObj),
 				model: "cloud/pro",
 				started: "2026-12-06T00:00:00Z",
 				status: "budget",
@@ -2290,6 +2294,7 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 			JSON.stringify({
 				version: 1,
 				planHash: planHash(runPlan),
+				prints: nodePrints(runPlan),
 				model: "ollama/qwen3",
 				status: "built",
 				tokens: 10,
@@ -2906,6 +2911,7 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 			run: {
 				version: 1,
 				planHash: planHash(parsePlan(documents.get(canonical(env.planPath))!.model.getValue()).plan!),
+				prints: nodePrints(parsePlan(documents.get(canonical(env.planPath))!.model.getValue()).plan!),
 				model: "ollama/qwen3",
 				status: "stopped",
 				tokens: 100,
@@ -3107,6 +3113,7 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 			run: {
 				version: 1,
 				planHash: planHash(parsedTwo),
+				prints: nodePrints(parsedTwo),
 				scope: pausedScope,
 				model: "ollama/qwen3",
 				status: "stopped",
