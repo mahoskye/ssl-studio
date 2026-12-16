@@ -458,11 +458,15 @@ describe("Wave 1.5 & 1.7 — project.ts exports skip, unified linksTo, 1 MB read
 			const testLinks = await linksTo(ws, join(dir, "tests", "TestCalc.ssl"));
 			expect(testLinks.filter((l) => l.kind === "plan").length).toBe(2);
 
-			// linksTo for docs/specs/Due-soon-report.md finds code comment (ignoring runtime string!), plan, registry, and SKIPS exports/
+			// linksTo for docs/specs/Due-soon-report.md finds plan, registry, and SKIPS exports/. In a script it gives every path
+			// that leads there, the runtime string's too: which is in a comment is for the view to ask the language server
+			// (`src/view/linksTo.ts`; the string is dropped there, test/workingDocsViewAssurance.test.ts).
 			const specLinks = await linksTo(ws, join(dir, "docs", "specs", "Due-soon-report.md"));
 			expect(specLinks.some((l) => l.path.includes("exports"))).toBe(false);
-			expect(specLinks.filter((l) => l.kind === "code")).toHaveLength(1);
-			expect(specLinks.find((l) => l.kind === "code")?.line).toBe(1);
+			expect(specLinks.filter((l) => l.kind === "code").map((l) => [l.line, l.column, l.href])).toEqual([
+				[1, 9, "docs/specs/Due-soon-report.md"],
+				[2, 13, "docs/specs/Due-soon-report.md"],
+			]);
 			expect(specLinks.some((l) => l.kind === "registry")).toBe(true);
 			expect(specLinks.some((l) => l.kind === "plan")).toBe(true);
 

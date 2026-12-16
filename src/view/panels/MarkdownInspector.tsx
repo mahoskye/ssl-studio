@@ -31,6 +31,7 @@ import { filterSchemaUsageGroups, groupSchemaUsages, type SchemaUsageCategory } 
 import { tagSearchPattern, workspaceTags } from "../../shared/tags";
 import { descendantTickets, docLinkedTickets, ticketWork } from "../../shared/workContext";
 import { backend, inApp } from "../backend";
+import { linksTo } from "../linksTo";
 import { ask, browseWorkspaceFile, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { createTextareaCompleter, type TextareaCompleter } from "../editor/cmCompletion";
 import { guardRenderedLinks } from "../editor/cmLiveShared";
@@ -802,7 +803,7 @@ export function MarkdownInspector() {
 			const key = `${src.wsKey}\0${src.path}`;
 			const files = untrack(docs);
 			try {
-				const [byPath, byName] = await Promise.all([backend.linksTo(src.path), backend.namesIn()]);
+				const [byPath, byName] = await Promise.all([linksTo(src.path), backend.namesIn()]);
 				const hits = linkedFrom(
 					canonical(src.path),
 					byPath.map((link) => ({ path: canonical(link.path), line: link.line })),

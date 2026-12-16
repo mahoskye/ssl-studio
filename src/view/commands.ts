@@ -21,6 +21,7 @@ import { docsGoverningFile } from "../shared/workContext";
 import { headingWikiLinkForDoc } from "./editor/markdownHtml";
 import { runMonacoMarkdownAction } from "./editor/markdownKeys";
 import { backend, fileExists, inApp } from "./backend";
+import { linksTo } from "./linksTo";
 import { monaco } from "./editor/monaco";
 import { applyTextEdits } from "./lsp/edits";
 import { session, sslFormatFailure } from "./lsp/session";
@@ -2199,7 +2200,7 @@ async function openGoverningDocCommand() {
 	const startRoot = state.workspace?.root;
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
-	const incoming = await backend.linksTo(p).catch(() => []);
+	const incoming = await linksTo(p).catch(() => []);
 	if (!sameCmdWorkspace(startRoot, startWsKey, startEpoch)) return;
 	const gov = docsGoverningFile(docs(), p, startRoot, incoming);
 	if (!gov.length) return notify("No governing documents are linked to this file yet.");

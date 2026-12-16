@@ -135,6 +135,8 @@ import {
 	type WorkTextOptions,
 } from "../shared/workContext";
 import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
+import { linksTo } from "./linksTo";
+import { commentsIn, type InComment } from "./lsp/facts";
 import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, folderForPath, historyChanged, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, notify, openFile, revert, save, saveSetting, setState, state, workspaceKey, workspaceResetEpoch } from "./state";
 
 const today = () => localDay();
@@ -1470,73 +1472,61 @@ function rewriteRegistryPathsInCsv(
 }
 
 /**
- * Surgically rewrites old path strings ONLY on comment-only lines/blocks in `.ssl`/`.srvscr`/`.ds`/`.sql`
- * files using exact range offsets (no SSL parser, pure range edit per ADR 0002 & ADR 0003).
+ * A code file's text as it stands, with where its comments are. While the language server was asked the document
+ * may have been typed in: it is then asked again, so that what is written back never undoes the typing. Null when
+ * there is no text, or it would not hold still.
+ */
+async function currentWithComments(path: string): Promise<{ text: string; inComment: InComment } | null> {
+	for (let tries = 0; tries < 3; tries++) {
+		const text = await current(path);
+		if (text === null) return null;
+		const inComment = await commentsIn(text, path);
+		if ((await current(path)) === text) return { text, inComment };
+	}
+	return null;
+}
+
+/**
+ * Surgically rewrites old path strings ONLY in the comments of `.ssl`/`.srvscr`/`.ds` files, which are where the
+ * language server says (`inComment`, ADR 0003), and on comment-only lines/blocks of `.sql` files, using exact range
+ * offsets (pure range edit per ADR 0002).
  */
 function rewriteCodeCommentPaths(
 	text: string,
 	codePath: string,
 	hits: readonly { link: LinkTo; pair: NormalizedMovePair }[],
 	wsRoot: string,
+	inComment: InComment,
 ): { text: string; done: number } {
 	if (!hits.length) return { text, done: 0 };
 	const isSql = /\.sql$/i.test(codePath);
 	const parts = text.split(/(\r?\n)/);
 	const lineCount = Math.ceil(parts.length / 2);
 
-	// Track comment-only lines/blocks without parsing any SSL/SQL syntax.
+	// SQL: where each comment-only line's comment ends. An SSL text's comments are `inComment`'s to say.
 	const commentEndCol = new Map<number, number>();
 	let inBlock = false;
-	for (let li = 0; li < lineCount; li++) {
+	for (let li = 0; isSql && li < lineCount; li++) {
 		const rawLine = parts[li * 2] ?? "";
 		const trimmed = rawLine.trim();
-		if (isSql) {
-			if (inBlock) {
-				const closeIdx = rawLine.indexOf("*/");
-				if (closeIdx >= 0) {
-					inBlock = false;
-					if (!rawLine.slice(closeIdx + 2).trim()) commentEndCol.set(li + 1, closeIdx);
-				} else {
-					commentEndCol.set(li + 1, rawLine.length);
-				}
-			} else if (trimmed.startsWith("--")) {
+		if (inBlock) {
+			const closeIdx = rawLine.indexOf("*/");
+			if (closeIdx >= 0) {
+				inBlock = false;
+				if (!rawLine.slice(closeIdx + 2).trim()) commentEndCol.set(li + 1, closeIdx);
+			} else {
 				commentEndCol.set(li + 1, rawLine.length);
-			} else if (trimmed.startsWith("/*")) {
-				const openIdx = rawLine.indexOf("/*");
-				const closeIdx = rawLine.indexOf("*/", openIdx + 2);
-				if (closeIdx >= 0) {
-					if (!rawLine.slice(closeIdx + 2).trim()) commentEndCol.set(li + 1, closeIdx);
-				} else {
-					inBlock = true;
-					commentEndCol.set(li + 1, rawLine.length);
-				}
 			}
-		} else {
-			if (inBlock) {
-				const semiIdx = rawLine.indexOf(";");
-				const starIdx = rawLine.indexOf("*/");
-				const closeIdx = semiIdx >= 0 && starIdx >= 0 ? Math.min(semiIdx, starIdx) : semiIdx >= 0 ? semiIdx : starIdx;
-				const closeLen = closeIdx === starIdx && starIdx >= 0 ? 2 : 1;
-				if (closeIdx >= 0) {
-					inBlock = false;
-					if (!rawLine.slice(closeIdx + closeLen).trim()) commentEndCol.set(li + 1, closeIdx);
-				} else {
-					commentEndCol.set(li + 1, rawLine.length);
-				}
-			} else if (trimmed.startsWith("//")) {
+		} else if (trimmed.startsWith("--")) {
+			commentEndCol.set(li + 1, rawLine.length);
+		} else if (trimmed.startsWith("/*")) {
+			const openIdx = rawLine.indexOf("/*");
+			const closeIdx = rawLine.indexOf("*/", openIdx + 2);
+			if (closeIdx >= 0) {
+				if (!rawLine.slice(closeIdx + 2).trim()) commentEndCol.set(li + 1, closeIdx);
+			} else {
+				inBlock = true;
 				commentEndCol.set(li + 1, rawLine.length);
-			} else if (trimmed.startsWith("/*")) {
-				const openIdx = rawLine.indexOf("/*");
-				const semiIdx = rawLine.indexOf(";", openIdx + 2);
-				const starIdx = rawLine.indexOf("*/", openIdx + 2);
-				const closeIdx = semiIdx >= 0 && starIdx >= 0 ? Math.min(semiIdx, starIdx) : semiIdx >= 0 ? semiIdx : starIdx;
-				const closeLen = closeIdx === starIdx && starIdx >= 0 ? 2 : 1;
-				if (closeIdx >= 0) {
-					if (!rawLine.slice(closeIdx + closeLen).trim()) commentEndCol.set(li + 1, closeIdx);
-				} else {
-					inBlock = true;
-					commentEndCol.set(li + 1, rawLine.length);
-				}
 			}
 		}
 	}
@@ -1549,13 +1539,11 @@ function rewriteCodeCommentPaths(
 	const ordered = [...unique.values()].sort((a, b) => b.link.line - a.link.line || b.link.column - a.link.column);
 	let done = 0;
 	for (const { link, pair } of ordered) {
-		const maxCol = commentEndCol.get(link.line);
-		if (maxCol === undefined) continue;
 		const idx = (link.line - 1) * 2;
 		const rawLine = parts[idx];
 		if (rawLine === undefined) continue;
-		if (link.column < 0 || link.column + link.href.length > maxCol) continue;
-		if (!rawLine.startsWith(link.href, link.column)) continue;
+		if (link.column < 0 || !rawLine.startsWith(link.href, link.column)) continue;
+		if (isSql ? link.column + link.href.length > (commentEndCol.get(link.line) ?? -1) : !inComment(link.line, link.column, link.href.length)) continue;
 		const target = `${pair.to}${link.rest}`;
 		const fromTop = relativeTo(wsRoot, target).split("\\").join("/");
 		let instead: string;
@@ -1603,7 +1591,7 @@ async function followPaths(
 			links = cached;
 		} else {
 			try {
-				links = await backend.linksTo(pair.from);
+				links = await linksTo(pair.from);
 			} catch {
 				continue;
 			}
@@ -1983,10 +1971,7 @@ async function followRegistryPaths(
 	}
 }
 
-/**
- * Surgically rewrites old path strings ONLY on comment-only lines/blocks in `.ssl`/`.srvscr`/`.ds`/`.sql`
- * files after ADR 0009 confirmation (no SSL parser, pure range edit per ADR 0002 & ADR 0003).
- */
+/** Rewrites old paths in the comments of code files (`rewriteCodeCommentPaths`) after ADR 0009 confirmation. */
 async function followCodeCommentLinks(
 	rawPairs: readonly { from: string; to: string }[],
 	codeHits: readonly { link: LinkTo; pair: NormalizedMovePair }[],
@@ -2013,10 +1998,10 @@ async function followCodeCommentLinks(
 	const updates: { path: string; hits: { link: LinkTo; pair: NormalizedMovePair }[]; count: number }[] = [];
 	for (const bucket of byFile.values()) {
 		if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
-		const before = await current(bucket.path);
+		const before = await currentWithComments(bucket.path);
 		if (before === null) continue;
-		const res = rewriteCodeCommentPaths(before, bucket.path, bucket.hits, wsRoot);
-		if (res.done > 0 && res.text !== before) {
+		const res = rewriteCodeCommentPaths(before.text, bucket.path, bucket.hits, wsRoot, before.inComment);
+		if (res.done > 0 && res.text !== before.text) {
 			updates.push({ path: bucket.path, hits: bucket.hits, count: res.done });
 		}
 	}
@@ -2025,7 +2010,7 @@ async function followCodeCommentLinks(
 	const totalHits = updates.reduce((sum, u) => sum + u.count, 0);
 	const primary = pairs[0]!;
 	const where = updates.length === 1 ? relativeTo(wsRoot, updates[0]!.path) : `${updates.length} code files`;
-	const said = `${totalHits === 1 ? "One comment link" : `${totalHits} comment links`} in ${where} still ${totalHits === 1 ? "references" : "reference"} ${baseName(primary.from)}. Only comment lines will be edited.`;
+	const said = `${totalHits === 1 ? "One comment link" : `${totalHits} comment links`} in ${where} still ${totalHits === 1 ? "references" : "reference"} ${baseName(primary.from)}. Only comments will be edited.`;
 	const go = updates.length === 1 ? "Update comment" : `Update ${totalHits} comments`;
 	if ((await choose(said, [go])) !== go) return;
 	if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
@@ -2035,11 +2020,11 @@ async function followCodeCommentLinks(
 	for (const item of updates) {
 		if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 		if (isPathReadOnly(item.path)) continue;
-		const freshBefore = await current(item.path);
+		const fresh = await currentWithComments(item.path);
 		if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
-		if (freshBefore === null || isPathReadOnly(item.path)) continue;
-		const res = rewriteCodeCommentPaths(freshBefore, item.path, item.hits, wsRoot);
-		if (res.done <= 0 || res.text === freshBefore) continue;
+		if (fresh === null || isPathReadOnly(item.path)) continue;
+		const res = rewriteCodeCommentPaths(fresh.text, item.path, item.hits, wsRoot, fresh.inComment);
+		if (res.done <= 0 || res.text === fresh.text) continue;
 		try {
 			await put(item.path, res.text, true);
 			if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
@@ -2078,7 +2063,7 @@ export async function followRename(from: string, to: string, beforeDocs?: DocFil
 	for (const pair of normalized) {
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		try {
-			const links = await backend.linksTo(pair.from);
+			const links = await linksTo(pair.from);
 			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 			preloadedByPair.set(pair.fromCanon, links);
 			for (const link of links) {
@@ -3112,8 +3097,8 @@ export async function trashTicket(file: DocFile): Promise<void> {
 	const allDocs = docs();
 	const isSelf = (p: string) => canonical(p) === canonical(file.path) || isInside(canonical(folder), canonical(p));
 	const [incomingDoc, incomingFolder, allNames] = await Promise.all([
-		backend.linksTo(file.path).catch(() => []),
-		backend.linksTo(folder).catch(() => []),
+		linksTo(file.path).catch(() => []),
+		linksTo(folder).catch(() => []),
 		backend.namesIn().catch(() => []),
 	]);
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
